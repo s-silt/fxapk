@@ -43,6 +43,8 @@ from fxapk.dynamic.runtime_input import RuntimeReadFailure, input_receipt, read_
 from fxapk.core.observations import evidence_identity
 from fxapk.core import infra, pipeline
 from fxapk.core.textutil import host_from_url
+from fxapk.core.coverage_lattice import INPUT_GAP_RANK, STEP_GAP_RANK, StageReceipt
+from fxapk.core.coverage_lattice import join as coverage_join
 from fxapk.core.models import (
     FINDING_KIND_OBSERVATION,
     Confidence,
@@ -2689,20 +2691,13 @@ def runtime_scope_verified(report: Report, payload: object, evidence_namespace: 
 
 
 # 多轮/重复合并时缺口的严重度：先前轮次记下的缺口不得被后一轮的正常结局覆盖抹掉。
-_INPUT_GAP_RANK = {"partial": 1, "unavailable": 2}
-_STEP_GAP_RANK = {"skipped": 1, "error": 2}
-
-
-def _gap_rank(entry: object, ranks: Mapping[str, int]) -> int:
-    status = entry.get("status") if isinstance(entry, Mapping) else None
-    return ranks.get(status, 0) if isinstance(status, str) else 0
-
-
+# 序关系与 join 见 fxapk.core.coverage_lattice；此处只做与既有持久化字典的适配。
 def _retain_input_receipt(prior: object, current: dict[str, Any]) -> dict[str, Any]:
     """保留更严重（同级则更早）的读取缺口回执；无先前缺口时用本轮回执。"""
-    prior_rank = _gap_rank(prior, _INPUT_GAP_RANK)
-    if prior_rank and prior_rank >= _gap_rank(current, _INPUT_GAP_RANK) and isinstance(prior, Mapping):
-        return dict(prior)
+    p = StageReceipt.from_entry(prior, INPUT_GAP_RANK)
+    kept = coverage_join(p, StageReceipt.from_entry(current, INPUT_GAP_RANK))
+    if kept is not None and kept is p:
+        return dict(prior)  # type: ignore[arg-type]
     return current
 
 
@@ -2713,8 +2708,8 @@ def _retain_merge_steps(prior: object, current: dict[str, dict[str, str]]) -> di
         if isinstance(name, str) and isinstance(entry, Mapping)
     } if isinstance(prior, Mapping) else {}
     for name, entry in current.items():
-        prior_rank = _gap_rank(merged.get(name), _STEP_GAP_RANK)
-        if not prior_rank or prior_rank < _gap_rank(entry, _STEP_GAP_RANK):
+        p = StageReceipt.from_entry(merged.get(name), STEP_GAP_RANK)
+        if coverage_join(p, StageReceipt.from_entry(entry, STEP_GAP_RANK)) is not p or p is None:
             merged[name] = entry
     return merged
 
