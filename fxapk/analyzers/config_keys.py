@@ -8,6 +8,8 @@
 - 数据源（都走 AnalysisContext 公开接口，禁止 import androguard）：
     1. ctx.manifest_xml 里所有 <meta-data> 的 android:name / android:value
        （resource 引用 @xxx 记为 value="@资源引用"）。安全解析防 XXE。
+       受保护云/SaaS 精确键若仅为资源引用（android:resource 任意值，或 android:value="@..."），按来源标记
+       整条丢弃：不产脱敏候选，也不回落为原值线索 / Finding（不解析引用）。
     2. uni-app：assets/apps/*/www/manifest.json —— 提 id(__UNI__*)/name/version/
        description/developer；含 'confusion' 字段 → Finding(MEDIUM, 代码加密)。
     3. assets/data/dcloud_control.xml、dcloud_uniplugins.json、res/values/strings.xml
@@ -197,6 +199,8 @@ class _ConfigKey:
     value: str
     source: str  # manifest|resource
     location: str  # meta-data 名 / 文件路径
+    #: 仅资源引用（manifest android:resource，或 android:value="@..."），非字面量值。
+    reference: bool = False
 
 
 class ConfigKeysAnalyzer(BaseAnalyzer):
@@ -250,11 +254,13 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 "，".join(f"{k}×{v}" for k, v in sorted(input_errors.items())),
             )
 
-        # 受保护云键值缺失 / 空 / 纯空白：不是存在的凭据，不产脱敏候选标记，也不计入键值数。
+        # 受保护云键值缺失 / 空 / 纯空白，或 manifest 仅资源引用：不是存在的凭据字面量，
+        # 不产脱敏候选标记，也不回落为原值线索，不计入键值数。无关键不受影响。
         keys = [
             ck
             for ck in keys
-            if ck.value.strip() or not self._is_protected_cloud_config_key(ck.name, protected_cloud_keys)
+            if not self._is_protected_cloud_config_key(ck.name, protected_cloud_keys)
+            or (ck.value.strip() and not ck.reference)
         ]
         # 去重（同 name+value+location 只保留一条）。
         keys = self._dedup(keys)
@@ -309,12 +315,17 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             value = _android_attr(elem, "value")
             resource = _android_attr(elem, "resource")
             display = self._normalize_value(value, resource)
+            # 与 _normalize_value 同一取值优先级：无 value 取 resource（一律是引用），value 以 @ 开头亦是引用。
+            reference = (value is None and resource is not None) or (
+                value is not None and value.strip().startswith("@")
+            )
             keys.append(
                 _ConfigKey(
                     name=name.strip(),
                     value=display,
                     source="manifest",
                     location=f"meta-data[{name.strip()}]",
+                    reference=reference,
                 )
             )
         return keys

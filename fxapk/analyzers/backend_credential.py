@@ -10,6 +10,8 @@ JDBC password、云 AccessKey。提取它们 = 对证物做取证分析，是「
 （只取高精度结构化凭据形态，误报近零）。
 
 云/SaaS 精确上下文检测器（rules/cloud_credential_providers.yaml）覆盖范围与限制：
+- 仅 ``platform == "android"`` 的上下文启用（缺 ``platform`` 属性的旧上下文按 android 兼容）；Web 等其他平台不加载云规则、
+  不扫云候选、不做仅云新增读取（如 WebContext 的 web/*.json 不产 APK 云凭据候选），legacy 扫描与读取不变。
 - 只扫 DEX 字符串池与 APK 内**打包明文**资源（assets/、res/raw/ 等）。不解析 resources.arsc；
   res/ 下除 res/raw/ 外的编译资源（res/values 字符串已编入 ARSC，res/xml 等为二进制 AXML）与
   AndroidManifest.xml 一律跳过，故 res/values/strings.xml 中的厂商键不在覆盖范围内。
@@ -557,6 +559,11 @@ def _select_cloud_candidates(
         return _xml_cloud_candidates(text, provider_rules)
     return _regex_cloud_candidates(text, provider_rules)
 
+def _is_android_context(ctx: object) -> bool:
+    """云/SaaS 识别只对 Android APK 证据生效；缺 platform / 空串按 android 兼容（同 registry 兜底）。"""
+    return str(getattr(ctx, "platform", "android") or "android").strip().lower() == "android"
+
+
 class BackendCredentialAnalyzer(BaseAnalyzer):
     """抠 APK 内硬编码后端 / 管理凭据，产出 category=BACKEND_CREDENTIAL 的高敏取证线索。"""
 
@@ -576,7 +583,8 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
         patterns, where, evidence = self._load_rules()
-        provider_rules = self._load_cloud_provider_rules()
+        # 非 Android 上下文：云规则为空即不扫云候选、不枚举仅云新增读取，legacy 路径照旧。
+        provider_rules = self._load_cloud_provider_rules() if _is_android_context(ctx) else []
         if not patterns and not provider_rules:
             logger.info("[%s] 无可用后端凭据规则，跳过", self.name)
             return result

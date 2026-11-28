@@ -57,7 +57,9 @@ from fxapk.report.letters import build_letters
 
 
 class _Ctx:
-    def __init__(self, dex=None, files=None, contents=None, manifest_xml: str = "", sizes=None) -> None:
+    def __init__(
+        self, dex=None, files=None, contents=None, manifest_xml: str = "", sizes=None, platform=None
+    ) -> None:
         self._dex = list(dex or [])
         self._files = list(files or [])
         self._contents = dict(contents or {})
@@ -65,6 +67,9 @@ class _Ctx:
         self._sizes = dict(sizes or {})
         self.reads: list[str] = []
         self.manifest_xml = manifest_xml
+        # 缺省不设 platform 属性：覆盖旧上下文按 android 兼容的路径。
+        if platform is not None:
+            self.platform = platform
 
     def declared_size(self, path: str):
         if path in self._sizes:
@@ -1303,3 +1308,108 @@ def test_ini_narrow_section_name_rejects_embedded_space_whole_document() -> None
     blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (ok_val, head_val, mid_val):
         assert secret not in blob
+
+
+_PLATFORM_JSON_DECOY = "SYNTH_INVALID_PLATFORM_JSON_DECOY_1111"
+_PLATFORM_TOML_DECOY = "SYNTH_INVALID_PLATFORM_TOML_DECOY_2222"
+_PLATFORM_DEX_DECOY = "SYNTH_INVALID_PLATFORM_DEX_DECOY_33333"
+
+
+def _platform_gate_ctx(platform: str) -> _Ctx:
+    legacy_basic = "Authorization: Basic " + base64.b64encode(b"admin:LegacyPass123").decode("ascii")
+    contents = {
+        "web/config.json": json.dumps(
+            {"aliyun_access_key_secret": _PLATFORM_JSON_DECOY, "auth_header": legacy_basic}
+        ).encode("utf-8"),
+        # 仅云新增读取面（.toml）：非 Android 不得读取
+        "web/cloud.toml": f'aliyun_access_key_secret = "{_PLATFORM_TOML_DECOY}"\n'.encode("utf-8"),
+    }
+    return _Ctx(
+        dex=[f'qiniu_secret_key = "{_PLATFORM_DEX_DECOY}"'],
+        files=list(contents),
+        contents=contents,
+        platform=platform,
+    )
+
+
+def test_cloud_recognition_gated_to_android_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    android_ctx = _platform_gate_ctx("android")
+    android = BackendCredentialAnalyzer().analyze(android_ctx)
+    assert {lead.value: sorted(e.location for e in lead.source_refs) for lead in android.leads} == {
+        "Basic admin:LegacyPass123": ["web/config.json"],
+        "aliyun:aliyun_access_key_secret=[REDACTED]": ["web/cloud.toml", "web/config.json"],
+        "qiniu:qiniu_secret_key=[REDACTED]": ["dex_strings"],
+    }
+    assert android_ctx.reads == ["web/config.json", "web/cloud.toml"]
+
+    loads: list[int] = []
+    real_load = BackendCredentialAnalyzer._load_cloud_provider_rules
+
+    def counting_load(self):
+        loads.append(1)
+        return real_load(self)
+
+    monkeypatch.setattr(BackendCredentialAnalyzer, "_load_cloud_provider_rules", counting_load)
+    web_ctx = _platform_gate_ctx("web")
+    web = BackendCredentialAnalyzer().analyze(web_ctx)
+    assert loads == []
+    # legacy 照旧命中同一 web/*.json；云精确键诱饵不产候选，仅云 .toml 不读
+    assert [lead.value for lead in web.leads] == ["Basic admin:LegacyPass123"]
+    assert web_ctx.reads == ["web/config.json"]
+    assert web.meta["backend_credential_count"] == 1
+    assert "dex_strings_truncated" not in web.meta
+    assert "backend_credential_budget_exhausted" not in web.meta
+    blob = json.dumps(
+        [lead.value + (lead.notes or "") for lead in web.leads]
+        + [e.snippet for lead in web.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    for decoy in (_PLATFORM_JSON_DECOY, _PLATFORM_TOML_DECOY, _PLATFORM_DEX_DECOY):
+        assert decoy not in blob
+    assert "[REDACTED]" not in blob
+
+
+def test_android_empty_cloud_rules_do_not_enumerate_cloud_only_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(BackendCredentialAnalyzer, "_load_cloud_provider_rules", lambda self: [])
+    ctx = _platform_gate_ctx("android")
+    result = BackendCredentialAnalyzer().analyze(ctx)
+    assert [lead.value for lead in result.leads] == ["Basic admin:LegacyPass123"]
+    assert ctx.reads == ["web/config.json"]
+
+
+def test_manifest_reference_only_protected_cloud_keys_emit_nothing() -> None:
+    present_val = "SYNTH_INVALID_CK_REF_PRESENT_VALUE_1234"
+    protected_refs = (
+        ("tencent_secret_key", 'android:resource="2131755026"'),
+        ("aliyun_access_key_secret", 'android:resource="@7F0E0012"'),
+        ("agora_app_certificate", 'android:value="@string/synth_agora_cert"'),
+    )
+    manifest_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.synth">\n'
+        "  <application>\n"
+        + "".join(f'    <meta-data android:name="{name}" {attr}/>\n' for name, attr in protected_refs)
+        + f'    <meta-data android:name="upyun_secret_key" android:value="{present_val}"/>\n'
+        '    <meta-data android:name="APP_UNLISTED_META_RES" android:resource="2131755099"/>\n'
+        '    <meta-data android:name="APP_UNLISTED_META_REF" android:value="@string/app_plain"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    result = ConfigKeysAnalyzer().analyze(_Ctx(manifest_xml=manifest_xml))
+    # 受保护键仅引用 → 整条丢弃；字面量受保护键照常脱敏；无关键保持原行为（含数字 resource 原样值）
+    assert [lead.value for lead in result.leads] == [
+        "upyun_secret_key=[REDACTED]",
+        "APP_UNLISTED_META_RES=2131755099",
+        "APP_UNLISTED_META_REF=@资源引用",
+    ]
+    assert result.findings == []
+    assert result.meta["config_key_count"] == 3
+    blob = json.dumps(
+        [lead.value + (lead.notes or "") + (lead.subject or "") for lead in result.leads]
+        + [e.location + e.snippet for lead in result.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    for name, _attr in protected_refs:
+        assert name not in blob
+    for token in ("2131755026", "7F0E0012", "synth_agora_cert", present_val, present_val[:6]):
+        assert token not in blob
