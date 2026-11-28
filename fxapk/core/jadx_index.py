@@ -64,6 +64,11 @@ REASON_PERMISSION_DENIED = "permission_denied"
 REASON_ATOMIC_CREATE_UNSUPPORTED = "atomic_create_unsupported"
 REASON_LOCK_CONTENDED = "lock_contended"
 REASON_IO_ERROR = "io_error"
+REASON_UNSUPPORTED_STRUCTURE_BACKEND = "unsupported_structure_backend"
+
+_NON_CACHEABLE_STRUCTURE_BACKENDS = frozenset(
+    {"tree_sitter", "tree_sitter_partial_fallback"}
+)
 
 # 输入与身份校验的稳定 reason code。
 REASON_INVALID_ROLE = "invalid_role"
@@ -1076,6 +1081,16 @@ class JadxIndexStore:
         else:
             _fail(REASON_MALFORMED, "$.scan")
 
+        # 显式 AST 扫描（tree_sitter / tree_sitter_partial_fallback）在 v1 缓存中
+        # 仅作 inspect-only，不得复用或发布持久化 v1 索引；CLI 默认 regex 与缺依赖
+        # 回退（regex_fallback）不受影响。
+        for item in scans.values():
+            if item.structure_backend in _NON_CACHEABLE_STRUCTURE_BACKENDS:
+                return CacheUnavailable(
+                    REASON_UNSUPPORTED_STRUCTURE_BACKEND,
+                    item.structure_backend,
+                )
+
         existing = self.load_index(index_key)
         if isinstance(existing, LoadedIndex):
             return IndexBuildResult(
@@ -1222,6 +1237,11 @@ class ShardScanResult:
     #: 结构段 classes 列表（JSON 形态的 dict，内层为 list——发布时直接 canonical 编码）。
     structure: tuple[Mapping[str, object], ...] = ()
     structure_limit_hit: bool = False
+    #: 结构段来源（不落盘、不参与 key）：``regex`` 默认；``tree_sitter`` 全部文件经 AST；
+    #: ``tree_sitter_partial_fallback`` 部分文件因语法错误/超预算退回正则；
+    #: ``regex_fallback`` 请求 AST 但可选后端不可用或版本不支持。
+    structure_backend: str = "regex"
+    structure_backend_reason: str = ""
 
 
 # -- 结构提取（P1-B）：有界启发式，只认 JADX 风格的良构输出 --------------------
@@ -1866,6 +1886,84 @@ def _extract_file_structure(
     return classes, limited
 
 
+def _extract_file_structure_ast(
+    relative: str, text: str, data: bytes, limits: Limits
+) -> tuple[list[dict[str, object]], bool] | None:
+    """AST 版结构提取，记录形状与正则路径一致；调用点直接映射 ``AstMethod.calls``。
+
+    返回 ``None`` 表示该文件应退回正则路径（后端不可用、语法错误、超预算或方法行区间重叠）。
+    """
+    from fxapk.core.jadx_ast import parse_java_source
+
+    max_methods_total = min(
+        limits.max_classes_per_file * limits.max_methods_per_class,
+        limits.max_postings_total,
+        4096,
+    )
+    parsed = parse_java_source(
+        data,
+        max_types=limits.max_classes_per_file,
+        max_methods_per_type=limits.max_methods_per_class,
+        max_methods_total=max_methods_total,
+        max_calls_per_method=limits.max_calls_per_method,
+        max_calls_total=limits.max_postings_total,
+        max_identifier_len=limits.max_identifier_len,
+        max_evidence=limits.max_postings_total,
+    )
+    if parsed is None:
+        return None
+    lines = text.splitlines()
+    line_count = len(lines)
+    occupied = bytearray(line_count + 1)
+    total_span = 0
+    for item in parsed.types:
+        for method in item.methods:
+            if method.arity > _MAX_DECLARED_ARITY:
+                continue
+            start = method.start_line
+            end = method.end_line
+            if start < 1 or end < start or end > line_count:
+                return None
+            total_span += end - start + 1
+            if total_span > line_count:
+                return None
+            for line_no in range(start, end + 1):
+                if occupied[line_no]:
+                    return None
+                occupied[line_no] = 1
+    limited = False
+    classes: list[dict[str, object]] = []
+    for item in parsed.types:
+        qualified = (f"{parsed.package}." if parsed.package else "") + "$".join(item.chain)
+        methods: list[dict[str, object]] = []
+        for method in item.methods:
+            if method.arity > _MAX_DECLARED_ARITY:
+                limited = True
+                continue
+            calls = [
+                {
+                    "callee": call.callee,
+                    "line": call.line,
+                    "qualifier": call.qualifier,
+                    "scope": call.scope,
+                }
+                for call in method.calls
+            ]
+            methods.append(
+                {
+                    "name": method.name,
+                    "arity": method.arity,
+                    "start_line": method.start_line,
+                    "end_line": method.end_line,
+                    "body_digest": _method_body_digest(lines, method.start_line, method.end_line),
+                    "calls": calls,
+                }
+            )
+        classes.append({"name": qualified, "path": relative, "methods": methods})
+    classes.sort(key=lambda c: (str(c["name"]), str(c["path"])))
+    # 字符串/调用证据计数触界不影响结构段；只有类型/方法/调用截断才降级 coverage。
+    return classes, limited or parsed.declarations_limited
+
 def _scan_relative_path(root: Path, path: Path) -> str:
     relative = path.relative_to(root).as_posix()
     return unicodedata.normalize("NFC", relative)
@@ -1877,7 +1975,10 @@ def scan_java_sources(
     *,
     lineage: DexLineage,
     limits: Limits,
+    structure_backend: str = "regex",
 ) -> ShardScanResult:
+    if structure_backend not in ("regex", "tree_sitter"):
+        _fail(REASON_MALFORMED, "$.structure_backend")
     if not isinstance(lineage, DexLineage):
         _fail(REASON_MALFORMED, "$.lineage")
     if not isinstance(limits, Limits):
@@ -1950,6 +2051,15 @@ def scan_java_sources(
     truncated = 0
     scanned = 0
     bytes_scanned = 0
+    backend_reason = ""
+    use_ast = False
+    ast_fallback_files = 0
+    if structure_backend == "tree_sitter":
+        from fxapk.core.jadx_ast import backend_status
+
+        status = backend_status()
+        use_ast = status.available
+        backend_reason = status.reason
 
     for relative, path in selected:
         if posting_limit_hit:
@@ -2020,7 +2130,15 @@ def scan_java_sources(
             if posting_limit_hit:
                 break
 
-        file_classes, file_limited = _extract_file_structure(relative, text, limits)
+        ast_structure = (
+            _extract_file_structure_ast(relative, text, data, limits) if use_ast else None
+        )
+        if ast_structure is not None:
+            file_classes, file_limited = ast_structure
+        else:
+            if use_ast:
+                ast_fallback_files += 1
+            file_classes, file_limited = _extract_file_structure(relative, text, limits)
         for class_record in file_classes:
             identity = (str(class_record["name"]), str(class_record["path"]))
             if identity in structure_identities:
@@ -2056,6 +2174,20 @@ def scan_java_sources(
         scan_limit_hit=scan_limit_hit,
         structure=tuple(structures),
         structure_limit_hit=structure_limit_hit,
+        structure_backend=(
+            "regex"
+            if structure_backend == "regex"
+            else "regex_fallback"
+            if not use_ast
+            else "tree_sitter_partial_fallback"
+            if ast_fallback_files
+            else "tree_sitter"
+        ),
+        structure_backend_reason=(
+            f"{backend_reason};fallback_files={ast_fallback_files}"
+            if use_ast and ast_fallback_files
+            else backend_reason
+        ),
     )
 
 

@@ -57,6 +57,9 @@ review = ["pyelftools>=0.31,<1", "capstone>=5,<6", "cryptography>=42.0", "unicor
 # 串案学习排序仅在独立标签门槛通过后才惰性导入；普通分析/评测不安装重量级 ML 栈。
 # 锁住次版本，避免求解器或默认值漂移在同一训练数据上静默改变模型产物。
 ml = ["scikit-learn>=1.8,<1.9"]
+# JADX 产出 Java 源码的可选 AST 结构后端（官方 py-tree-sitter + tree-sitter-java）。惰性引入并校验
+# 版本区间（须与 fxapk/core/jadx_ast.py 的 _SUPPORTED 一致）；缺失/不支持时退回既有正则路径。
+jadx = ["tree-sitter>=0.23,<0.26", "tree-sitter-java>=0.23,<0.24"]
 
 [project.scripts]
 fxapk = "fxapk.cli:main"
