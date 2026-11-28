@@ -21,6 +21,7 @@ from fxapk.config.fetch import fetch_config_object
 from fxapk.core import appframework, config_probe_run
 from fxapk.core.appcrypto import CryptoRecipe
 from fxapk.core.attribution import build_domain_control, build_endpoint_attribution, cluster_fronting
+from fxapk.core.coverage_lattice import STEP_GAP_RANK, StageReceipt
 from fxapk.core.models import (
     ANALYSIS_MODE_AUTHORIZED_ACTIVE,
     ANALYSIS_MODE_PASSIVE,
@@ -1039,6 +1040,14 @@ def _stage_credibility(state: _PipelineState) -> None:
     state.meta["analysis_environment"] = _run_environment()  # 系统/解释器锚点（白名单，无机器身份）
 
 
+def _manifest_analysis_error(row: dict) -> bool:
+    """仅 manifest 行且状态恰为 ``error``；``skipped`` 等其他状态不算清单分析失败。"""
+    if row.get("name") != "manifest":
+        return False
+    receipt = StageReceipt.from_entry(row, STEP_GAP_RANK)
+    return receipt is not None and receipt.rank == STEP_GAP_RANK["error"]
+
+
 def _stage_visibility(state: _PipelineState) -> None:
     """把各分析器散落的可见性事实归一成「哪些结论有资格下」，写 meta["visibility"]。
 
@@ -1051,8 +1060,7 @@ def _stage_visibility(state: _PipelineState) -> None:
     """
     from fxapk.core import visibility
 
-    if any(row.get("name") == "manifest" and row.get("status") == "error"
-           for row in state.analyzer_status):
+    if any(_manifest_analysis_error(row) for row in state.analyzer_status):
         state.meta["manifest_analysis_failed"] = True
     state.meta["visibility"] = visibility.assess({"meta": state.meta})
 

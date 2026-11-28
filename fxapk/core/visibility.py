@@ -34,6 +34,8 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from fxapk.core.coverage_lattice import INPUT_GAP_RANK, STEP_GAP_RANK
+
 logger = logging.getLogger(__name__)
 
 # --- 来源可见性取值 -------------------------------------------------------
@@ -806,7 +808,7 @@ def _runtime_visibility(meta: dict) -> tuple[str, list[str]]:
     """
     why: list[str] = []
     runtime_input = meta.get("runtime_report_input")
-    if isinstance(runtime_input, dict) and runtime_input.get("status") in {"unavailable", "partial"}:
+    if isinstance(runtime_input, dict) and runtime_input.get("status") in INPUT_GAP_RANK:
         if runtime_input.get("reason") == RUNTIME_REPORT_NOT_LISTED:
             return VIS_PARTIAL, [
                 "抓包已执行，但本次结果未列出 runtime_report.json；运行时输入不可用，不能将缺失解释为无行为"
@@ -816,7 +818,7 @@ def _runtime_visibility(meta: dict) -> tuple[str, list[str]]:
     if isinstance(merge_steps, dict):
         gaps = sorted(
             str(name) for name, entry in merge_steps.items()
-            if isinstance(entry, dict) and entry.get("status") in {"error", "skipped"}
+            if isinstance(entry, dict) and entry.get("status") in STEP_GAP_RANK
         )
         if gaps:
             return VIS_PARTIAL, [
