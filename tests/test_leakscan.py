@@ -34,6 +34,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -1313,3 +1314,83 @@ def test_global_fixture_segment_contract() -> None:
     from tests.doc_addresses import assert_global_fixture_contract
 
     assert_global_fixture_contract()
+
+
+# ---------------------------------------------------------------------------
+# 钉住的第三方数据文件：仅在精确路径 + 原始字节 SHA256 证明成立时过滤 domain
+# ---------------------------------------------------------------------------
+
+_PINNED = ("fxapk/rules/public_suffix_list.dat", "fxapk/rules/MPL-2.0.txt")
+
+
+def _new_file_diff(rel: str, data: bytes) -> str:
+    """按 git 生成完整新文件 diff：单 hunk、保留真实行终止符、缺尾换行带标记。"""
+    lines = re.findall(r"[^\n]*\n|[^\n]+", data.decode("utf-8"))
+    body = "".join("+" + line for line in lines)
+    if not lines[-1].endswith("\n"):
+        body += "\n\\ No newline at end of file\n"
+    count = "" if len(lines) == 1 else f",{len(lines)}"
+    return (
+        f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n"
+        f"--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1{count} @@\n{body}"
+    )
+
+
+def _non_domain(findings: list[leakscan.Finding]) -> list[tuple[str, int, str]]:
+    return [(f.rule, f.line_no, f.value) for f in findings if f.rule != "domain"]
+
+
+@pytest.mark.parametrize("rel", _PINNED)
+def test_pinned_pristine_files_suppress_domain_only(rel: str, tmp_path: Path) -> None:
+    data = (_REPO_ROOT / rel).read_bytes()
+    pinned = leakscan.scan_diff(_new_file_diff(rel, data))
+    baseline = leakscan.scan_diff(_new_file_diff(rel + ".copy", data))
+    assert [f for f in baseline if f.rule == "domain"], "基线须有域名命中，否则本测试是空测"
+    assert not [f for f in pinned if f.rule == "domain"]
+    assert _non_domain(pinned) == _non_domain(baseline), "只许过滤 domain"
+
+    full = leakscan.scan_paths([_REPO_ROOT / rel])
+    assert not [f for f in full if f.rule == "domain"]
+    copy = tmp_path / Path(rel).name
+    copy.write_bytes(data)
+    unpinned = leakscan.scan_paths([copy])
+    assert [f for f in unpinned if f.rule == "domain"], "仓库外同字节副本不得匹配"
+    assert _non_domain(full) == _non_domain(unpinned)
+
+
+@pytest.mark.parametrize("rel", _PINNED)
+def test_pinned_files_tamper_wrong_path_and_appended_values_are_detected(
+    rel: str, tmp_path: Path, monkeypatch
+) -> None:
+    data = (_REPO_ROOT / rel).read_bytes()
+    tampered = bytes([data[0] ^ 0x01]) + data[1:]
+    appended = data + f'api_key = "{_SECRET_VALUE}"\nHOST = "{_PUBLIC_IPV4}"\n'.encode()
+    pristine_diff = _new_file_diff(rel, data)
+    diffs = {
+        "tamper": _new_file_diff(rel, tampered),
+        "wrong_path": _new_file_diff("fxapk/rules/x_" + Path(rel).name, data),
+        "appended": _new_file_diff(rel, appended),
+        "trailing_hunk": pristine_diff + f'@@ -0,0 +99,1 @@\n+HOST = "{_PUBLIC_IPV4}"\n',
+        "no_terminator": pristine_diff.rstrip("\n"),
+        "crlf": pristine_diff.replace("\n", "\r\n"),
+    }
+    for name, diff in diffs.items():
+        findings = leakscan.scan_diff(diff)
+        assert [f for f in findings if f.rule == "domain"], name
+    for name in ("appended", "trailing_hunk"):
+        rules = _rules(leakscan.scan_diff(diffs[name]))
+        assert "ip" in rules, name
+    assert "secret" in _rules(leakscan.scan_diff(diffs["appended"]))
+
+    root = tmp_path.resolve()
+    monkeypatch.setattr(leakscan, "_REPO_ROOT", root)
+    target = root / rel
+    target.parent.mkdir(parents=True)
+    target.write_bytes(data)
+    assert not [f for f in leakscan.scan_paths([target]) if f.rule == "domain"]
+    for name, content in (("tamper", tampered), ("appended", appended)):
+        target.write_bytes(content)
+        findings = leakscan.scan_paths([target])
+        assert [f for f in findings if f.rule == "domain"], name
+    rules = _rules(leakscan.scan_paths([target]))
+    assert {"ip", "secret"} <= rules

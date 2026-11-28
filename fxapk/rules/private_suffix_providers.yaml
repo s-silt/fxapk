@@ -1,0 +1,29 @@
+# private_suffix_providers.yaml —— 小型私有租户后缀补充索引（供 core/tld_policy.provider_suffix_label）。
+#
+# ★来源与许可：本文件仅引用本仓已核对的厂商地址形态解析器（本项目自写数据，随项目 MIT 发布），
+#   不复制原始后缀字面量，不使用行内泄漏扫描豁免；不是 Public Suffix List（MPL-2.0）私有段的
+#   复制或派生，也不来自 cdncheck。每条 source_id 指回本仓已核对的既有规则实现：
+#   - core/origin_check.py#baidu_bos：对象存储已核对地域桶地址形态；
+#   - core/infra.py#_TENANT_DISTRIBUTION_PATTERNS：云分发默认租户域形态。
+#   同目录 public_suffix_list.dat 为独立分发的 MPL-2.0 原始文件（见 THIRD_PARTY_NOTICES.md 与
+#   MPL-2.0.txt），由 core/tld_policy.private_suffix_boundary 单独按有界二进制方式读取私有段做纯边界
+#   切分，不并入也不复制到本 MIT 文件。
+# ★租户切分：主机名必须恰为单个租户标签加后缀，且满足对应解析器的单标签约束；
+#   多段前缀、后缀本身或标签不合形态一律返回 None，不回落到更短后缀。
+# ★语义：租户标签只是地址里的一段，不是账户、运营者或源站；两个主机名同后缀不说明同一租户，
+#   同一标签也不说明同一主体。只做离线标注，不发起 DNS/HTTP/富化或存活检测。
+
+schema_version: provider-suffix-private/1
+license: MIT
+upstream_copied: false
+separate_licensed_datasets:
+  - id: publicsuffix-private-section
+    file: public_suffix_list.dat
+    license: MPL-2.0
+    notice: THIRD_PARTY_NOTICES.md
+    merged_into_mit_yaml: false
+    consumed_by: "core/tld_policy.py#private_suffix_boundary"
+
+entries:
+  - {resolver: origin_check.storage_address, product: baidu_bos, provider: 百度智能云 BOS, role: object_storage, source_id: "core/origin_check.py#baidu_bos"}
+  - {resolver: infra.tenant_distribution, provider_match: "Amazon Web Services, Inc.", provider: Amazon CloudFront, role: cdn, source_id: "core/infra.py#_TENANT_DISTRIBUTION_PATTERNS"}

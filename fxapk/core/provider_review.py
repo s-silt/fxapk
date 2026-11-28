@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from fxapk.core import tld_policy
 from fxapk.core.source_status import normalize_source_status_map
 from fxapk.core.source_catalog import source_access_summary
 
@@ -107,6 +108,11 @@ def _role_review(role: str, target: Mapping[str, Any], sources: Mapping[str, Any
         origin = _mapping(target.get("origin"))
         name = origin.get("edge_provider")
         names = [name.strip()] if isinstance(name, str) and name.strip() else []
+        if not names and target.get("kind") == "domain" and isinstance(target.get("value"), str):
+            # Local suffix rule only: a product-role label, never origin/operator/tenant.
+            match = tld_policy.provider_suffix_label(target["value"])
+            if match is not None and match.role in {"cdn", "waf"}:
+                names = [match.provider]
         observed_status = "partial" if names else "unknown"
     if role == "service_operator":
         # Infrastructure/closure completeness is never operator identity proof.

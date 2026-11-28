@@ -1,0 +1,53 @@
+# cdn_provider_snapshot.yaml —— 离线服务商接入后缀 → 产品角色标注索引（供 core/tld_policy.provider_suffix_label）。
+#
+# ★来源与许可：
+#   - 本文件本身及 entries 对同目录 providers.yaml 的引用为本项目自写数据，随项目 MIT 发布；
+#     后缀只来自 providers.yaml 的规范条目，本文件不收任何原始后缀字面量。
+#   - providers.yaml#cdn.aliyun 与 providers.yaml#cdn.tencent 的本地规范事实另经已钉死版本的
+#     projectdiscovery/cdncheck v1.3.3（commit f070c9bf504f3d31772050d22f4fbf02b095cabe，
+#     cmd/generate-index/provider.yaml 的 common.fqdn，MIT 许可；声明见同目录 THIRD_PARTY_NOTICES.md
+#     与 cdncheck-MIT.txt）独立佐证；未从 cdncheck 复制任何条目，也不含其自动生成的 IP/CIDR 列表。
+#   - cdn.aliyun 规范条目的 provenance 只标 public_docs、未列 URL，故该条 require_public_docs_url: false。
+#   - 同目录 public_suffix_list.dat 为独立分发的 Public Suffix List（MPL-2.0，见 THIRD_PARTY_NOTICES.md
+#     与 MPL-2.0.txt），不并入也不复制到本 MIT 规则文件。
+# ★语义：命中只表示主机名以该服务商文档化的接入后缀结尾，是离线产品角色标注；不是源站、运营者、
+#   租户或账户归属，也不触发 DNS/HTTP/富化。未命中保持 unknown（返回 None），不代表未使用对应服务商。
+# ★匹配：标签级严格点边界，小写与单个末点归一；后缀左侧至少须有一个标签，不做租户切分。
+#   租户切分只用于 private_suffix_providers.yaml。
+
+schema_version: provider-suffix-snapshot/1
+license: MIT
+source_dataset: providers.yaml
+upstream_sources:
+  - id: providers.yaml
+    license: MIT
+    scope: local_canonical_references
+  - id: cdncheck-v1.3.3
+    license: MIT
+    repo: projectdiscovery/cdncheck
+    version: v1.3.3
+    commit: f070c9bf504f3d31772050d22f4fbf02b095cabe
+    path: cmd/generate-index/provider.yaml
+    section: common.fqdn
+    notice: THIRD_PARTY_NOTICES.md
+    use: independent_corroboration
+    corroborates: ["providers.yaml#cdn.aliyun", "providers.yaml#cdn.tencent"]
+    entries_copied: false
+    generated_ip_feeds_included: false
+separate_licensed_datasets:
+  - id: publicsuffix-private-section
+    file: public_suffix_list.dat
+    license: MPL-2.0
+    notice: THIRD_PARTY_NOTICES.md
+    merged_into_mit_yaml: false
+
+entries:
+  - {provider_id: cdn.tencent, role: cdn, source_id: "providers.yaml#cdn.tencent", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.aliyun, role: cdn, source_id: "providers.yaml#cdn.aliyun", signal: cname_suffix, require_public_docs_url: false}
+  - {provider_id: cdn.huawei, role: cdn, source_id: "providers.yaml#cdn.huawei", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.baidu_bos, role: cdn, source_id: "providers.yaml#cdn.baidu_bos", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.qiniu, role: cdn, source_id: "providers.yaml#cdn.qiniu", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.upyun, role: cdn, source_id: "providers.yaml#cdn.upyun", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.kingsoft, role: cdn, source_id: "providers.yaml#cdn.kingsoft", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: waf.huawei, role: waf, source_id: "providers.yaml#waf.huawei", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: waf.tencent, role: waf, source_id: "providers.yaml#waf.tencent", signal: cname_suffix, require_public_docs_url: true}

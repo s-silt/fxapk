@@ -10,3 +10,5 @@ tests/fixtures/rea_trace/inline.html -text
 # The shell entry requires LF and the runner compares checkout and staged bytes.
 /.githooks/pre-commit text eol=lf
 /tools/fixed_jadx_gate.py text eol=lf
+/fxapk/rules/public_suffix_list.dat -text
+/fxapk/rules/MPL-2.0.txt -text
