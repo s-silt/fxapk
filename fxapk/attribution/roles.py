@@ -416,3 +416,37 @@ class RoleClassifier:
             negative_features=negative_features,
             missing_evidence=tuple(definition.supporting - present),
         )
+
+
+_SUFFIX_EDGE_ROLES = frozenset({"cdn", "waf"})
+
+
+def public_cdn_suffix_feature(target: NetworkEntity) -> RoleFeature | None:
+    """Opt-in adapter: local known CDN/WAF suffix label -> PUBLIC_CDN context.
+
+    Pure offline lookup of the target's own host name; no DNS/HTTP. PUBLIC_CDN
+    is context for edge roles and a blocker for origin/relay, so this never
+    makes a target edge/cloaking eligible and never names an origin, operator
+    or tenant. No timestamp or provenance reference is attached because the
+    label is a local rule match, not an external observation.
+    """
+    if not isinstance(target, NetworkEntity):
+        raise TypeError("target must be NetworkEntity")
+    if target.kind.value not in {"DOMAIN", "HOST"}:
+        return None
+    from fxapk.core import tld_policy
+
+    match = tld_policy.provider_suffix_label(target.value)
+    if match is None or match.role not in _SUFFIX_EDGE_ROLES:
+        return None
+    return RoleFeature(
+        signal=RoleSignal.PUBLIC_CDN,
+        evidence=AttributionEvidence(
+            id=f"provider_suffix:{match.dataset}:{match.suffix}",
+            source="local_provider_suffix_rules",
+            type="provider_suffix_label",
+            target=target,
+            value=match.role,
+            confidence=0.5,
+        ),
+    )

@@ -1,0 +1,30 @@
+# cdn_provider_snapshot.yaml —— 离线服务商接入后缀 → 产品角色标注索引（供 core/tld_policy.provider_suffix_label）。
+#
+# ★来源与许可：本文件仅存对同目录 providers.yaml（本项目自写数据，随项目 MIT 发布）中已核对
+#   edge_providers 条目的引用，不复制原始后缀字面量，不使用行内泄漏扫描豁免。
+#   未复制 projectdiscovery/cdncheck 的映射或其自动生成的 IP 表，也未复制或派生 Public Suffix List（MPL-2.0）。
+#   仅引用 provenance.source=public_docs 且带官方文档链接、列入 provider-fingerprints.md 已接入规则表的条目。
+# ★语义：命中只表示主机名以该服务商文档化的接入后缀结尾，是离线产品角色标注；不是源站、运营者、
+#   租户或账户归属，也不触发 DNS/HTTP/富化。未命中保持 unknown（返回 None），不代表未使用对应服务商。
+# ★匹配：标签级严格点边界，小写与单个末点归一；后缀左侧至少须有一个标签，不做租户切分。
+#   租户切分只用于 private_suffix_providers.yaml。
+
+schema_version: provider-suffix-snapshot/1
+license: MIT
+upstream_copied: false
+source_dataset: providers.yaml
+unmet_upstream_requests:
+  - id: cdncheck-v1.3.3
+    reason: "离线环境无本地 cdncheck 输入且无法核对完整 pinned commit SHA 与 LICENSE 原文，未复制或编造上游快照"
+  - id: publicsuffix-private-section
+    reason: "Public Suffix List 私有段为 MPL-2.0 许可，不并入 MIT 规则文件，亦未复制或宣称 MIT 变体"
+
+entries:
+  - {provider_id: cdn.tencent, role: cdn, source_id: "providers.yaml#cdn.tencent", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.huawei, role: cdn, source_id: "providers.yaml#cdn.huawei", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.baidu_bos, role: cdn, source_id: "providers.yaml#cdn.baidu_bos", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.qiniu, role: cdn, source_id: "providers.yaml#cdn.qiniu", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.upyun, role: cdn, source_id: "providers.yaml#cdn.upyun", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.kingsoft, role: cdn, source_id: "providers.yaml#cdn.kingsoft", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: waf.huawei, role: waf, source_id: "providers.yaml#waf.huawei", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: waf.tencent, role: waf, source_id: "providers.yaml#waf.tencent", signal: cname_suffix, require_public_docs_url: true}
