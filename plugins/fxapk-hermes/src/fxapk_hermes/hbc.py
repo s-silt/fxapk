@@ -1,0 +1,156 @@
+"""Hermes bytecode（HBC）v89 静态字符串表的有界解析。
+
+独立实现：仅依据 Hermes v0.12.0 ``BytecodeFileFormat.h`` / ``BytecodeVersion.h``
+记载的字段顺序与位宽自行编写，未复制上游代码。只读字符串表，**绝不执行**字节码、
+不解码指令。任何不受支持或不确定的变体（非 v89、delta 包、长度/文件哈希/计数
+不一致、越界、非严格编码）一律抛 :class:`HbcError`，由调用方降级为显式覆盖缺口。
+
+布局（小端、紧凑）：
+
+- 128 字节头：magic u64、version u32、sourceHash[20]（源码哈希，不是内容摘要，
+  不校验）、19 个 u32（fileLength、globalCodeIndex、functionCount、
+  stringKindCount、identifierCount、stringCount、overflowStringCount、
+  stringStorageSize、bigInt×2、regExp×2、三个 buffer 尺寸、segmentID、
+  cjsModuleCount、functionSourceCount、debugInfoOffset）、options u8、padding[19]。
+- 头之后依次：functionCount×16 字节函数头、stringKindCount×4 字节 string kind
+  游程、identifierCount×4 字节标识符哈希、stringCount×4 字节小条目
+  （bit0 isUTF16、bit1–23 offset、bit24–31 length；length=0xFF 时 offset 为溢出
+  表下标）、overflowStringCount×8 字节溢出条目（offset u32、length u32）、
+  stringStorageSize 字节字符串存储。各段尺寸均为 4 的倍数，4 字节段对齐不产生填充。
+- 文件尾 20 字节 fileHash = SHA1(其前全部字节)；fileLength 含文件尾。
+
+上限：输入 ≤ ``MAX_FILE_BYTES``；函数数、字符串条目数 ≤ ``MAX_FUNCTIONS`` /
+``MAX_STRINGS``；全部输出合计 ≤ ``MAX_OUTPUT_UNITS`` 个代码单元（UTF-8 字节或
+UTF-16 单元），在解码前扣减。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+
+__all__ = ("HbcError", "extract_strings")
+
+MAGIC = 0x1F1903C103BC1FC6
+DELTA_MAGIC = MAGIC ^ 0xFFFF_FFFF_FFFF_FFFF
+SUPPORTED_VERSION = 89
+
+HEADER_SIZE = 128
+FUNCTION_HEADER_SIZE = 16
+FOOTER_SIZE = 20
+
+MAX_FILE_BYTES = 64 << 20
+MAX_FUNCTIONS = 1 << 20
+MAX_STRINGS = 1 << 20
+MAX_OUTPUT_UNITS = 1 << 24
+
+_HEADER = struct.Struct("<QI20s19IB19s")
+_U32 = struct.Struct("<I")
+_OVERFLOW_ENTRY = struct.Struct("<II")
+
+_KIND_IDENTIFIER_BIT = 1 << 31
+_KIND_COUNT_MASK = _KIND_IDENTIFIER_BIT - 1
+_SMALL_OFFSET_MASK = (1 << 23) - 1
+_SMALL_LENGTH_OVERFLOW = 0xFF
+
+
+class HbcError(Exception):
+    """结构校验失败或变体不受支持。reason 是稳定令牌，不带路径与原始异常文本。"""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def extract_strings(data: bytes) -> tuple[str, ...]:
+    """按字符串表顺序返回 v89 文件的全部字符串；任何异常结构抛 :class:`HbcError`。"""
+    if not isinstance(data, bytes):
+        raise HbcError("invalid_input")
+    size = len(data)
+    if size > MAX_FILE_BYTES:
+        raise HbcError("file_too_large")
+    if size < 8:
+        raise HbcError("not_hbc")
+    (magic,) = struct.unpack_from("<Q", data, 0)
+    if magic == DELTA_MAGIC:
+        raise HbcError("unsupported_variant")
+    if magic != MAGIC:
+        raise HbcError("not_hbc")
+    if size < HEADER_SIZE + FOOTER_SIZE:
+        raise HbcError("truncated")
+
+    fields = _HEADER.unpack_from(data, 0)
+    version = fields[1]
+    (
+        file_length,
+        global_code_index,
+        function_count,
+        string_kind_count,
+        identifier_count,
+        string_count,
+        overflow_count,
+        storage_size,
+    ) = fields[3:11]
+    debug_info_offset = fields[21]
+
+    if version != SUPPORTED_VERSION:
+        raise HbcError("unsupported_version")
+    if file_length != size:
+        raise HbcError("length_mismatch")
+    body_end = size - FOOTER_SIZE
+    view = memoryview(data)
+    if hashlib.sha1(view[:body_end]).digest() != data[body_end:]:
+        raise HbcError("file_hash_mismatch")
+    if function_count == 0 or global_code_index >= function_count or debug_info_offset > body_end:
+        raise HbcError("inconsistent_header")
+    if (
+        function_count > MAX_FUNCTIONS
+        or string_count > MAX_STRINGS
+        or string_kind_count > string_count
+        or identifier_count > string_count
+        or overflow_count > string_count
+    ):
+        raise HbcError("count_out_of_bounds")
+
+    kinds_start = HEADER_SIZE + function_count * FUNCTION_HEADER_SIZE
+    hashes_start = kinds_start + string_kind_count * _U32.size
+    small_start = hashes_start + identifier_count * _U32.size
+    overflow_start = small_start + string_count * _U32.size
+    storage_start = overflow_start + overflow_count * _OVERFLOW_ENTRY.size
+    storage_end = storage_start + storage_size
+    if storage_end > body_end:
+        raise HbcError("span_out_of_bounds")
+
+    total = identifiers = 0
+    for (datum,) in _U32.iter_unpack(view[kinds_start:hashes_start]):
+        count = datum & _KIND_COUNT_MASK
+        total += count
+        if datum & _KIND_IDENTIFIER_BIT:
+            identifiers += count
+    if total != string_count or identifiers != identifier_count:
+        raise HbcError("string_kind_mismatch")
+
+    storage = view[storage_start:storage_end]
+    budget = MAX_OUTPUT_UNITS
+    strings: list[str] = []
+    for (word,) in _U32.iter_unpack(view[small_start:overflow_start]):
+        is_utf16 = word & 1
+        offset = (word >> 1) & _SMALL_OFFSET_MASK
+        length = word >> 24
+        if length == _SMALL_LENGTH_OVERFLOW:
+            if offset >= overflow_count:
+                raise HbcError("overflow_index_out_of_bounds")
+            offset, length = _OVERFLOW_ENTRY.unpack_from(
+                view, overflow_start + offset * _OVERFLOW_ENTRY.size
+            )
+        budget -= length
+        if budget < 0:
+            raise HbcError("output_budget_exceeded")
+        end = offset + (length * 2 if is_utf16 else length)
+        if end > storage_size:
+            raise HbcError("string_out_of_bounds")
+        try:
+            strings.append(str(storage[offset:end], "utf-16-le" if is_utf16 else "utf-8"))
+        except UnicodeDecodeError:
+            raise HbcError("invalid_encoding") from None
+    return tuple(strings)
