@@ -21,6 +21,12 @@ from pathlib import Path
 
 import typer
 
+from fxapk.commands._shared import (
+    _exit_if_report_delivery_failed,
+    _parse_formats,
+    _print_summary,
+    _write_reports,
+)
 from fxapk.core.redact import safe_exception_text
 from fxapk.core.models import AnalysisConfig
 from fxapk.core.webctx import load_web_evidence
@@ -80,14 +86,8 @@ def analyze_web(
     ),
 ) -> None:
     """分析已落盘的网页证据目录，产出与 ``analyze`` 同构的报告。"""
-    # 复用 analyze 的报告写出与摘要打印：report 文件名/格式/`.sha256` 旁文件是**同一份契约**，
-    # 各写一份必然漂移。函数体内惰性 import：cli.py 在模块级注册本命令，顶层反向 import 会成环。
-    from fxapk.cli import (
-        _exit_if_report_delivery_failed,
-        _parse_formats,
-        _print_summary,
-        _write_reports,
-    )
+    # 复用 analyze 的报告写出与摘要打印（commands/_shared.py）：report 文件名/格式/`.sha256`
+    # 旁文件是**同一份契约**，各写一份必然漂移。
     from fxapk.core import pipeline
 
     formats = _parse_formats(fmt)
