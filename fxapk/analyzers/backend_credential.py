@@ -13,11 +13,14 @@ JDBC password、云 AccessKey。提取它们 = 对证物做取证分析，是「
 - 只扫 DEX 字符串池与 APK 内**打包明文**资源（assets/、res/raw/ 等）。不解析 resources.arsc；
   res/ 下除 res/raw/ 外的编译资源（res/values 字符串已编入 ARSC，res/xml 等为二进制 AXML）与
   AndroidManifest.xml 一律跳过，故 res/values/strings.xml 中的厂商键不在覆盖范围内。
-- 只认完整语法：JSON 经 json.loads 取完整键 + 字符串标量（畸形 JSON 不回退正则）；.xml 只认完整
-  ``<string name="键">值</string>``；其余文本只认整行 ``键 = "值"`` 完整引号字面量。JS 属性读取、
-  表达式、非字面量与不支持语法一律不判。输出只含固定脱敏标记，不含原值、前缀或长度。
-- 命中按 provider:key 分组为一条线索，每处出现以 (source, location, 序号) 记入 source_refs；
-  backend_credential_count 是分组线索数，不是不同凭据数。尚余缺口见 STAGE2_INTEGRATION_GAPS。
+- 只认完整语法：JSON 经 json.loads（object_pairs_hook 保序处理重复键）取完整键 + 字符串标量（已知 .json
+  畸形不回退正则）；.toml 经标准库 tomllib 只取实际 TOML 字段（不扫多行字符串正文，畸形不回退正则）；
+  .xml 只认完整 ``<string name="键">值</string>``；其余纯文本只认整行 ``键 = "值"`` 完整引号字面量，
+  .txt 与未知后缀/DEX 按内容形态中性路由。JS 属性读取、表达式、非字面量与不支持语法一律不判。
+  输出只含固定脱敏标记，不含原值、前缀或长度。
+- 命中按 provider:key 分组为一条线索，在单文本候选/节点与单组引用上限内以 (source, location, 序号)
+  确定性记入 source_refs（超限置 backend_credential_budget_exhausted）；backend_credential_count 是分组线索数，
+  不是不同凭据数。尚余缺口见 STAGE2_INTEGRATION_GAPS。
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+import tomllib
 import xml.parsers.expat as expat
 from typing import TYPE_CHECKING
 
@@ -101,12 +105,10 @@ _NON_CREDENTIAL_LITERALS: frozenset[str] = frozenset(
     {"true", "false", "null", "none", "undefined"}
 )
 _PLAIN_CLOUD_SUFFIXES: tuple[str, ...] = (
-    ".toml",
     ".ini",
     ".cfg",
     ".conf",
     ".properties",
-    ".txt",
     ".kv",
     ".env",
     ".yaml",
@@ -256,7 +258,7 @@ def load_cloud_credential_providers(data: object = None) -> list[CloudProviderRu
     return rules
 
 def _is_res_raw_resource(low_path: str) -> bool:
-    """匹配精确 Android res/raw/ 或 res/raw-<valid-qualifier>/ 目录边界下的文件。"""
+    """匹配 res/raw/ 或形如 res/raw-<qualifier-shape>/ 目录边界下的文件（仅校验目录形态，非 Android 限定符白名单）。"""
     parts = low_path.split("/")
     return (
         len(parts) >= 3
@@ -289,19 +291,15 @@ def _is_cloud_literal(rule: CloudProviderRule, raw_val: str) -> bool:
     return raw_val.lower() not in _NON_CREDENTIAL_LITERALS and bool(rule.value_regex.fullmatch(raw_val))
 
 
-def _json_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
-    """JSON 完整键 + 字符串标量候选；允许单个前导 UTF-8 BOM，超限或畸形 JSON 直接放弃，不回退正则。
+class _JsonObject:
+    __slots__ = ("pairs",)
 
-    返回 (候选, 是否因节点/候选上限遗漏证据)。
-    """
-    if len(text) > _MAX_CLOUD_SCAN_CHARS:
-        return [], False
-    if text.startswith("\ufeff"):
-        text = text[1:]
-    try:
-        tree = json.loads(text, parse_constant=reject_nonfinite_json_constant)
-    except (ValueError, RecursionError):
-        return [], False
+    def __init__(self, pairs: list[tuple[str, object]]) -> None:
+        self.pairs = pairs
+
+
+def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """有界迭代遍历结构化映射/数组节点，提取精确键 + 字符串标量候选。"""
     key_rules = {k.lower(): r for r in rules for k in r.config_keys}
     out: _CloudCandidates = []
     pending: list[object] = [tree]
@@ -311,21 +309,62 @@ def _json_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_
             return out, True
         node = pending.pop()
         visited += 1
-        if isinstance(node, dict):
-            children: list[object] = []
-            for key, item in node.items():
-                if isinstance(item, str):
-                    rule = key_rules.get(key.lower())
-                    if rule is not None and _is_cloud_literal(rule, item):
-                        if len(out) >= _MAX_CLOUD_CANDIDATES_PER_TEXT:
-                            return out, True
-                        out.append((rule, key, item))
-                elif isinstance(item, (dict, list)):
-                    children.append(item)
-            pending.extend(reversed(children))
+        if isinstance(node, _JsonObject):
+            pairs = node.pairs
+        elif isinstance(node, dict):
+            pairs = node.items()
         elif isinstance(node, list):
-            pending.extend(reversed([item for item in node if isinstance(item, (dict, list))]))
+            pending.extend(reversed([item for item in node if isinstance(item, (_JsonObject, dict, list))]))
+            continue
+        else:
+            continue
+        children: list[object] = []
+        for key, item in pairs:
+            if not isinstance(key, str):
+                continue
+            if isinstance(item, str):
+                rule = key_rules.get(key.lower())
+                if rule is not None and _is_cloud_literal(rule, item):
+                    if len(out) >= _MAX_CLOUD_CANDIDATES_PER_TEXT:
+                        return out, True
+                    out.append((rule, key, item))
+            elif isinstance(item, (_JsonObject, dict, list)):
+                children.append(item)
+        pending.extend(reversed(children))
     return out, False
+
+
+def _json_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """JSON 完整键 + 字符串标量候选；保序处理重复对象键、允许单个前导 UTF-8 BOM，超限或畸形 JSON 直接放弃，不回退正则。
+
+    返回 (候选, 是否因节点/候选上限遗漏证据)。
+    """
+    if len(text) > _MAX_CLOUD_SCAN_CHARS:
+        return [], False
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        tree = json.loads(
+            text,
+            parse_constant=reject_nonfinite_json_constant,
+            object_pairs_hook=_JsonObject,
+        )
+    except (ValueError, RecursionError):
+        return [], False
+    return _walk_cloud_tree(tree, rules)
+
+
+def _toml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """TOML 实际字段 + 字符串标量候选：用标准库 tomllib 解析，不扫多行字符串正文，畸形 TOML 不回退正则。"""
+    if len(text) > _MAX_CLOUD_SCAN_CHARS:
+        return [], False
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        tree = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError):
+        return [], False
+    return _walk_cloud_tree(tree, rules)
 
 
 def _xml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
@@ -379,12 +418,14 @@ def _select_cloud_candidates(
     low_loc: str,
     provider_rules: list[CloudProviderRule],
 ) -> tuple[_CloudCandidates, bool]:
-    """按已知文件后缀优先路由，仅对未知后缀资源或 DEX 片段使用内容形态启发式。"""
+    """按已知结构化/纯文本后缀优先路由，对 .txt、未知后缀资源与 DEX 片段使用内容形态启发式。"""
     if source == "resource":
         if low_loc.endswith(".json"):
             return _json_cloud_candidates(text, provider_rules)
         if low_loc.endswith(".xml"):
             return _xml_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(".toml"):
+            return _toml_cloud_candidates(text, provider_rules)
         if low_loc.endswith(_PLAIN_CLOUD_SUFFIXES):
             return _regex_cloud_candidates(text, provider_rules)
     body = text[1:] if text.startswith("\ufeff") else text
@@ -424,15 +465,14 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
         # 云/SaaS：脱敏分组值 -> 有上限的确定性出现引用
         cloud_hits: _CloudHits = {}
         _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
-        cloud_dex_truncated = False
-        cloud_dex_budget = False
+        cloud_dex_lost = False
         for s in dex_strings:
-            truncated, budget = self._scan_text(
+            truncated, exhausted = self._scan_text(
                 s, "dex", "dex_strings", patterns, hits, provider_rules=provider_rules, cloud_hits=cloud_hits
             )
-            cloud_dex_truncated = cloud_dex_truncated or truncated
-            cloud_dex_budget = cloud_dex_budget or budget
-        if cloud_dex_truncated:
+            cloud_dex_lost = cloud_dex_lost or truncated or exhausted
+        if cloud_dex_lost:
+            # DEX 云超字符预算 / 候选、引用上限遗漏：属 DEX 覆盖缺口，不记资源预算。
             result.meta["dex_strings_truncated"] = True
         resource_coverage = self._scan_resources(
             ctx, patterns, hits, provider_rules=provider_rules, cloud_hits=cloud_hits
@@ -450,9 +490,6 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                 result.meta["backend_credential_oversize_skipped"] = value
             elif suffix == "budget_exhausted":
                 result.meta["backend_credential_budget_exhausted"] = value
-        if cloud_dex_budget:
-            # DEX 云候选/引用上限遗漏证据：与资源预算缺口取或，绝不清除已置位标记。
-            result.meta["backend_credential_budget_exhausted"] = 1
 
         for value in sorted(hits.keys() | cloud_hits.keys()):
             try:
@@ -614,6 +651,22 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                 budget_hit = True
                 logger.warning("[%s] 文本资源扫描达总预算，停止", self.name)
                 break
+            if not legacy:
+                # 仅云新增路径：读前用中央目录声明大小拦截，查不到/非法即保守跳过，绝不先膨胀再判长。
+                try:
+                    declared = ctx.declared_size(path)
+                except Exception:
+                    declared = None
+                    logger.exception("[%s] 读取资源声明大小失败：%s", self.name, path)
+                if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
+                    read_failed += 1
+                    continue
+                if declared > _MAX_RESOURCE_BYTES:
+                    oversize += 1
+                    continue
+                if declared > _MAX_TOTAL_RESOURCE_BYTES - total:
+                    budget_hit = True
+                    continue
             try:
                 data = ctx.read_file(path)
             except Exception:
@@ -623,11 +676,21 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                 continue
             if not data:
                 continue  # 空文件不是覆盖缺口，静默跳过
-            if len(data) > _MAX_RESOURCE_BYTES:
+            if not legacy:
+                # 实际返回字节一律计入预算（即便读后超限被跳过），防声明大小失真。
+                total += len(data)
+                if len(data) > _MAX_RESOURCE_BYTES:
+                    oversize += 1
+                    continue
+                if total > _MAX_TOTAL_RESOURCE_BYTES:
+                    budget_hit = True
+                    continue
+            elif len(data) > _MAX_RESOURCE_BYTES:
                 # 超大资源被整个跳过，是覆盖缺口而非「未命中」。
                 oversize += 1
                 continue
-            total += len(data)
+            else:
+                total += len(data)
             text = (
                 data.decode("utf-8", errors="replace")
                 if isinstance(data, (bytes, bytearray))
