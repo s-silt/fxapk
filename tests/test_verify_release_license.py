@@ -218,6 +218,12 @@ def test_sdist_rejects_invalid_member_name_before_filtering(monkeypatch: pytest.
         name = "../outside"
         size = 0
 
+        def issym(self) -> bool:
+            return False
+
+        def islnk(self) -> bool:
+            return False
+
         def isdir(self) -> bool:
             return False
 
@@ -240,6 +246,34 @@ def test_sdist_rejects_invalid_member_name_before_filtering(monkeypatch: pytest.
     with pytest.raises(ValueError, match="non-canonical"):
         verify_release_license.sdist_contents(Path("pkg-1.0.0.tar.gz"))
 
+
+
+@pytest.mark.parametrize("link_type", [tarfile.SYMTYPE, tarfile.LNKTYPE])
+def test_sdist_rejects_link_members_before_filtering(
+    monkeypatch: pytest.MonkeyPatch, link_type: bytes,
+) -> None:
+    member = tarfile.TarInfo("pkg-1.0.0/extra.txt")
+    member.type = link_type
+    member.linkname = "LICENSE"
+
+    class _StubArchive:
+        def __enter__(self) -> _StubArchive:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def __iter__(self):
+            yield member
+
+        def extractfile(self, _: tarfile.TarInfo) -> None:
+            raise AssertionError("link member must be rejected before extraction")
+
+    monkeypatch.setattr(verify_release_license.gzip, "open", lambda *_, **__: io.BytesIO(b""))
+    monkeypatch.setattr(verify_release_license.tarfile, "open", lambda *_, **__: _StubArchive())
+
+    with pytest.raises(ValueError, match="link member"):
+        verify_release_license.sdist_contents(Path("pkg-1.0.0.tar.gz"))
 
 def test_wheel_rejects_altered_or_case_ambiguous_member_names(monkeypatch: pytest.MonkeyPatch) -> None:
     class _StubZipInfo:

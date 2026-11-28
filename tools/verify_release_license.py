@@ -122,6 +122,8 @@ def sdist_contents(path: Path) -> tuple[bytes, bytes]:
         for count, member in enumerate(archive, start=1):
             if count > MAX_MEMBERS:
                 raise ValueError("sdist exceeds member count budget")
+            if member.issym() or member.islnk():
+                raise ValueError(f"unsupported sdist link member: {member.name!r}")
             name = _validate_member_name(
                 member.name,
                 is_dir=member.isdir(),
