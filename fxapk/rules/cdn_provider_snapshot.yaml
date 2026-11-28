@@ -2,10 +2,12 @@
 #
 # ★来源与许可：
 #   - 本文件本身及 entries 对同目录 providers.yaml 的引用为本项目自写数据，随项目 MIT 发布；
-#   - curated_suffixes 精选自已钉死版本的 projectdiscovery/cdncheck v1.3.3
-#     （commit f070c9bf504f3d31772050d22f4fbf02b095cabe，cmd/generate-index/provider.yaml 的
-#     common.fqdn 手工维护条目，MIT 许可；完整声明见同目录 THIRD_PARTY_NOTICES.md 与 cdncheck-MIT.txt）。
-#     仅收入边界清晰、角色无歧义的固定服务商接入后缀；不包含任何自动生成的 IP/CIDR 列表或通用/歧义根域。
+#     后缀只来自 providers.yaml 的规范条目，本文件不收任何原始后缀字面量。
+#   - providers.yaml#cdn.aliyun 与 providers.yaml#cdn.tencent 的本地规范事实另经已钉死版本的
+#     projectdiscovery/cdncheck v1.3.3（commit f070c9bf504f3d31772050d22f4fbf02b095cabe，
+#     cmd/generate-index/provider.yaml 的 common.fqdn，MIT 许可；声明见同目录 THIRD_PARTY_NOTICES.md
+#     与 cdncheck-MIT.txt）独立佐证；未从 cdncheck 复制任何条目，也不含其自动生成的 IP/CIDR 列表。
+#   - cdn.aliyun 规范条目的 provenance 只标 public_docs、未列 URL，故该条 require_public_docs_url: false。
 #   - 同目录 public_suffix_list.dat 为独立分发的 Public Suffix List（MPL-2.0，见 THIRD_PARTY_NOTICES.md
 #     与 MPL-2.0.txt），不并入也不复制到本 MIT 规则文件。
 # ★语义：命中只表示主机名以该服务商文档化的接入后缀结尾，是离线产品角色标注；不是源站、运营者、
@@ -28,6 +30,9 @@ upstream_sources:
     path: cmd/generate-index/provider.yaml
     section: common.fqdn
     notice: THIRD_PARTY_NOTICES.md
+    use: independent_corroboration
+    corroborates: ["providers.yaml#cdn.aliyun", "providers.yaml#cdn.tencent"]
+    entries_copied: false
     generated_ip_feeds_included: false
 separate_licensed_datasets:
   - id: publicsuffix-private-section
@@ -38,6 +43,7 @@ separate_licensed_datasets:
 
 entries:
   - {provider_id: cdn.tencent, role: cdn, source_id: "providers.yaml#cdn.tencent", signal: cname_suffix, require_public_docs_url: true}
+  - {provider_id: cdn.aliyun, role: cdn, source_id: "providers.yaml#cdn.aliyun", signal: cname_suffix, require_public_docs_url: false}
   - {provider_id: cdn.huawei, role: cdn, source_id: "providers.yaml#cdn.huawei", signal: cname_suffix, require_public_docs_url: true}
   - {provider_id: cdn.baidu_bos, role: cdn, source_id: "providers.yaml#cdn.baidu_bos", signal: cname_suffix, require_public_docs_url: true}
   - {provider_id: cdn.qiniu, role: cdn, source_id: "providers.yaml#cdn.qiniu", signal: cname_suffix, require_public_docs_url: true}
@@ -45,11 +51,3 @@ entries:
   - {provider_id: cdn.kingsoft, role: cdn, source_id: "providers.yaml#cdn.kingsoft", signal: cname_suffix, require_public_docs_url: true}
   - {provider_id: waf.huawei, role: waf, source_id: "providers.yaml#waf.huawei", signal: cname_suffix, require_public_docs_url: true}
   - {provider_id: waf.tencent, role: waf, source_id: "providers.yaml#waf.tencent", signal: cname_suffix, require_public_docs_url: true}
-
-curated_suffixes:
-  - {suffix: "cloudfront.net", provider: "Amazon CloudFront", role: cdn, source_id: "cdncheck@f070c9bf504f3d31772050d22f4fbf02b095cabe#common.fqdn.amazon", upstream_license: MIT}  # leak-scan: allow reviewed pinned cdncheck v1.3.3 common.fqdn.amazon CloudFront CDN suffix (cloudfront.net), not case infrastructure
-  - {suffix: "edgekey.net", provider: "Akamai", role: cdn, source_id: "cdncheck@f070c9bf504f3d31772050d22f4fbf02b095cabe#common.fqdn.akamai", upstream_license: MIT}  # leak-scan: allow reviewed pinned cdncheck v1.3.3 common.fqdn.akamai Akamai CDN suffix (edgekey.net), not case infrastructure
-  - {suffix: "akamaiedge.net", provider: "Akamai", role: cdn, source_id: "cdncheck@f070c9bf504f3d31772050d22f4fbf02b095cabe#common.fqdn.akamai", upstream_license: MIT}  # leak-scan: allow reviewed pinned cdncheck v1.3.3 common.fqdn.akamai Akamai CDN suffix (akamaiedge.net), not case infrastructure
-  - {suffix: "fastly.net", provider: "Fastly", role: cdn, source_id: "cdncheck@f070c9bf504f3d31772050d22f4fbf02b095cabe#common.fqdn.fastly", upstream_license: MIT}  # leak-scan: allow reviewed pinned cdncheck v1.3.3 common.fqdn.fastly Fastly CDN suffix (fastly.net), not case infrastructure
-  - {suffix: "edgecastcdn.net", provider: "Edgecast", role: cdn, source_id: "cdncheck@f070c9bf504f3d31772050d22f4fbf02b095cabe#common.fqdn.edgecast", upstream_license: MIT}  # leak-scan: allow reviewed pinned cdncheck v1.3.3 common.fqdn.edgecast Edgecast CDN suffix (edgecastcdn.net), not case infrastructure
-  - {suffix: "impervadns.net", provider: "Imperva", role: waf, source_id: "cdncheck@f070c9bf504f3d31772050d22f4fbf02b095cabe#common.fqdn.incapsula", upstream_license: MIT}  # leak-scan: allow reviewed pinned cdncheck v1.3.3 common.fqdn.incapsula Imperva WAF suffix (impervadns.net), not case infrastructure

@@ -25,9 +25,12 @@ and is **not** relicensed under MIT.
 - Original source (pinned):
   https://github.com/projectdiscovery/cdncheck/blob/f070c9bf504f3d31772050d22f4fbf02b095cabe/cmd/generate-index/provider.yaml
 - License: MIT. Full notice: `cdncheck-MIT.txt`, reproduced below.
-- Use: fxapk includes selected, curated CDN-domain entries from the pinned
-  `provider.yaml`. No generated feeds (IP/CIDR indexes or other generated
-  outputs of cdncheck) are included.
+- Use: fxapk copies no entries from the pinned `provider.yaml`. Its
+  `common.fqdn` section independently corroborates the locally maintained,
+  canonical Aliyun and Tencent CDN facts in `providers.yaml`
+  (`providers.yaml#cdn.aliyun`, `providers.yaml#cdn.tencent`), which
+  `cdn_provider_snapshot.yaml` references by id. No generated feeds (IP/CIDR
+  indexes or other generated outputs of cdncheck) are included.
 
 ```
 MIT License

@@ -215,49 +215,44 @@ def test_private_suffix_boundary_rejects_oversized_and_missing_markers(
         tld_policy._load_psl_private_rules.cache_clear()
 
 
-@pytest.mark.parametrize(
-    ("host", "expected_suffix", "expected_provider", "expected_role"),
-    [
-        ("a.b.cloudfront.net", "cloudfront.net", "Amazon CloudFront", "cdn"),  # leak-scan: allow actual-label test proof for pinned cdncheck common.fqdn.amazon CloudFront CDN suffix
-        ("app.edgekey.net", "edgekey.net", "Akamai", "cdn"),  # leak-scan: allow actual-label test proof for pinned cdncheck common.fqdn.akamai Akamai edgekey.net CDN suffix
-        ("app.akamaiedge.net", "akamaiedge.net", "Akamai", "cdn"),  # leak-scan: allow actual-label test proof for pinned cdncheck common.fqdn.akamai Akamai akamaiedge.net CDN suffix
-        ("app.fastly.net", "fastly.net", "Fastly", "cdn"),  # leak-scan: allow actual-label test proof for pinned cdncheck common.fqdn.fastly Fastly CDN suffix
-        ("app.edgecastcdn.net", "edgecastcdn.net", "Edgecast", "cdn"),  # leak-scan: allow actual-label test proof for pinned cdncheck common.fqdn.edgecast Edgecast CDN suffix
-        ("app.impervadns.net", "impervadns.net", "Imperva", "waf"),  # leak-scan: allow actual-label test proof for pinned cdncheck common.fqdn.incapsula Imperva WAF suffix
-    ],
-)
-def test_selected_cdncheck_provider_is_never_origin(
-        monkeypatch: pytest.MonkeyPatch,
-        host: str,
-        expected_suffix: str,
-        expected_provider: str,
-        expected_role: str) -> None:
+@pytest.mark.parametrize("provider_id", ["cdn.aliyun", "cdn.tencent"])
+def test_canonical_cn_cdn_suffix_role_is_never_origin(
+        monkeypatch: pytest.MonkeyPatch, provider_id: str) -> None:
     pytest.importorskip("yaml")
     real_tables = (tld_policy._build_snapshot_rules(), tld_policy._build_private_rules())
     monkeypatch.setattr(tld_policy, "_load_provider_suffix_tables", lambda: real_tables)
+    providers = tld_policy._load_bounded_rule_yaml(tld_policy._CANONICAL_PROVIDERS_FILE)
+    canonical = next(p for p in providers["edge_providers"] if p.get("id") == provider_id)
+    expected_suffixes = {item["value"].lstrip(".").lower()
+                         for item in canonical["signals"]["dns"]["cname_suffix"]}
+    source_id = f"providers.yaml#{provider_id}"
+    rules = [r for r in real_tables[0] if r.source_id == source_id]
+    assert expected_suffixes and {r.suffix for r in rules} == expected_suffixes
 
-    match = tld_policy.provider_suffix_label(host)
-    assert match is not None
-    assert match.suffix == expected_suffix
-    assert match.provider == expected_provider
-    assert match.role == expected_role
-    assert match.dataset == "cdn_provider_snapshot"
-    assert match.tenant_label is None
-
-    # Bare suffix and partial label must not match
-    assert tld_policy.provider_suffix_label(expected_suffix) is None
-    assert tld_policy.provider_suffix_label(f"not{expected_suffix}") is None
-
-    target = _dom(host)
-    feature = public_cdn_suffix_feature(target)
-    assert feature is not None and feature.signal is RoleSignal.PUBLIC_CDN
     origin_signals = [RoleSignal.BUSINESS_API, RoleSignal.STABLE_IP, RoleSignal.HISTORICAL_DNS,
                       RoleSignal.BUSINESS_CERTIFICATE, RoleSignal.LOGIN_ENDPOINT]
-    out = {a.role: a for a in RoleClassifier().assess(
-        target, [feature, *(_ev(target, s) for s in origin_signals)])}
-    assert not out[InfrastructureRole.ORIGIN_CANDIDATE].eligible
-    assert out[InfrastructureRole.ORIGIN_CANDIDATE].negative_signals == (RoleSignal.PUBLIC_CDN,)
-    assert not out[InfrastructureRole.EDGE_CANDIDATE].eligible
+    for rule in rules:
+        host = f"app.{rule.suffix}"
+        match = tld_policy.provider_suffix_label(host)
+        assert match is not None
+        assert match.suffix == rule.suffix
+        assert match.provider == canonical["name"]
+        assert match.role == "cdn"
+        assert match.source_id == source_id
+        assert match.dataset == "cdn_provider_snapshot"
+        assert match.tenant_label is None
+        # Bare suffix and partial label must not match
+        assert tld_policy.provider_suffix_label(rule.suffix) is None
+        assert tld_policy.provider_suffix_label(f"not{rule.suffix}") is None
+
+        target = _dom(host)
+        feature = public_cdn_suffix_feature(target)
+        assert feature is not None and feature.signal is RoleSignal.PUBLIC_CDN
+        out = {a.role: a for a in RoleClassifier().assess(
+            target, [feature, *(_ev(target, s) for s in origin_signals)])}
+        assert not out[InfrastructureRole.ORIGIN_CANDIDATE].eligible
+        assert out[InfrastructureRole.ORIGIN_CANDIDATE].negative_signals == (RoleSignal.PUBLIC_CDN,)
+        assert not out[InfrastructureRole.EDGE_CANDIDATE].eligible
 
 
 def test_cloudfront_private_resolver_precedence_preserved(
@@ -266,7 +261,7 @@ def test_cloudfront_private_resolver_precedence_preserved(
     real_tables = (tld_policy._build_snapshot_rules(), tld_policy._build_private_rules())
     monkeypatch.setattr(tld_policy, "_load_provider_suffix_tables", lambda: real_tables)
 
-    match = tld_policy.provider_suffix_label("d111111abcdef8.cloudfront.net")  # leak-scan: allow actual-label test proof that private CloudFront tenant resolver takes precedence over pinned cloudfront.net snapshot suffix
+    match = tld_policy.provider_suffix_label("d111111abcdef8.cloudfront.net")  # leak-scan: allow synthetic CloudFront default-distribution fixture for core/infra.py#_TENANT_DISTRIBUTION_PATTERNS tenant resolver, not case infrastructure
     assert match is not None
     assert match.dataset == "private_suffix_providers"
     assert match.provider == "Amazon CloudFront"
