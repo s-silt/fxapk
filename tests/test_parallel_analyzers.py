@@ -169,6 +169,7 @@ def test_extra_dex_paths_reach_analyzer_through_parallel_path(
     monkeypatch.delenv("FXAPK_NO_PARALLEL", raising=False)
     monkeypatch.delenv("FXAPK_MAX_WORKERS", raising=False)
     monkeypatch.setattr(parallel, "_decide_workers", lambda *a, **k: 2)
+    monkeypatch.setattr(parallel, "_available_bytes", lambda: 64 * 1024 * _MB)  # 内存前置放行
     monkeypatch.setattr(
         parallel, "discover_analyzers", lambda: [_DexSpy(n) for n in ("s1", "s2", "s3")]
     )
@@ -611,6 +612,34 @@ def test_env_max_workers_one_short_circuits_before_build_snapshot(
     out = parallel._analyze_parallel(_fake(platform="android", apk_path="/x.apk"), eligible)
     assert built["flag"] is False  # 短路在 build_snapshot 之前，省 689ms 白跑
     assert len(out) == 3
+
+
+def test_low_memory_preflight_skips_snapshot_pickle_and_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """env 未设 + 可用内存与 worker 基线在快照=0 时已证 <=1：真封顶决策下不建快照、不 pickle、不建池。"""
+    _set_mem(monkeypatch, cpu=8, avail=500 * _MB)
+    assert parallel._decide_workers(0, 3) == 1  # 真实封顶：快照=0 已是 1
+
+    def _no_build(c):  # type: ignore[no-untyped-def]
+        raise AssertionError("低内存前置应在 build_snapshot 之前回退")
+
+    class _NoPickle:
+        def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
+            raise AssertionError(f"低内存前置不应 pickle（pickle.{name}）")
+
+    class _NoPool:
+        def __init__(self, *a, **k) -> None:  # type: ignore[no-untyped-def]
+            raise AssertionError("低内存前置不应建进程池")
+
+    monkeypatch.setattr("fxapk.core.snapshot.build_snapshot", _no_build)
+    monkeypatch.setattr(parallel, "pickle", _NoPickle())
+    monkeypatch.setattr(parallel.multiprocessing, "Pool", _NoPool)
+    eligible = [("a", _Spy("a")), ("b", _Spy("b")), ("c", _Spy("c"))]
+    ctx = _fake(package_name="com.low", platform="android", apk_path="/x.apk")
+
+    out = parallel._analyze_parallel(ctx, eligible)
+    assert out == parallel._analyze_serial(ctx, eligible)
 
 
 def test_cgroup_v2_limit_caps(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1123,3 +1152,64 @@ def test_prefetch_preserves_extra_decoder_cost_without_charging_a_later_scope_ea
 
     assert [row[1].meta["readable"] for row in serial] == [[True, False], [True]]
     assert _budget_bytes(serial) == _budget_bytes(from_prefetch) == _budget_bytes(from_lazy)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_memory_cap_input_equals_full_pickle_size_on_both_fallback_branches(
+    monkeypatch: pytest.MonkeyPatch, workers: int,
+) -> None:
+    """封顶公式的快照体积改为流式计数后须与 ``len(pickle.dumps(snapshot))`` 逐字节相等；
+    workers<=1 仍回退串行（分析器看到原 ctx），>1 仍用同一快照建池。"""
+    from fxapk.core import snapshot as snapshot_mod
+    from fxapk.core.models import AnalyzerResult
+
+    class _Probe:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def analyze(self, ctx):  # type: ignore[no-untyped-def]
+            r = AnalyzerResult(analyzer=self.name)
+            r.meta = {"ctx_type": type(ctx).__name__}
+            return r
+
+    eligible = [(n, _Probe(n)) for n in ("a", "b", "c")]
+    by_name = dict(eligible)
+    seen: dict[str, object] = {}
+    pool_calls: list[int] = []
+    real_build = snapshot_mod.build_snapshot
+
+    def build(ctx):  # type: ignore[no-untyped-def]
+        seen["snapshot"] = real_build(ctx)
+        return seen["snapshot"]
+
+    def decide(snapshot_size, name_count, env_n=None):  # type: ignore[no-untyped-def]
+        seen["size"] = snapshot_size
+        return workers
+
+    def run_pool(snapshot, names, n):  # type: ignore[no-untyped-def]
+        assert snapshot is seen["snapshot"]
+        pool_calls.append(n)
+        return [parallel._invoke_analyzer(snapshot, name, by_name[name]) for name in names]
+
+    monkeypatch.delenv("FXAPK_MAX_WORKERS", raising=False)
+    monkeypatch.setattr(parallel, "_available_bytes", lambda: 64 * 1024 * _MB)  # 内存前置放行
+    monkeypatch.setattr(parallel.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(snapshot_mod, "build_snapshot", build)
+    monkeypatch.setattr(parallel, "_decide_workers", decide)
+    monkeypatch.setattr(parallel, "_run_pool", run_pool)
+
+    big = b"\x00" * (256 * 1024)  # > pickle 帧目标 64KiB：覆盖 Pickler 大对象直写分支
+    ctx = _fake(
+        platform="android", apk_path="/x/synthetic.apk",
+        dex_strings=[f"Lcom/example/C{i};" for i in range(20_000)],
+        files={"assets/big.json": big, "assets/small.json": b"{}"},
+    )
+    rows = parallel._analyze_parallel(ctx, eligible)
+
+    snapshot = seen["snapshot"]
+    assert snapshot._files["assets/big.json"] == big  # type: ignore[attr-defined]
+    assert list(snapshot.dex_strings())[-1] == "Lcom/example/C19999;"  # type: ignore[attr-defined]
+    assert seen["size"] == len(pickle.dumps(snapshot))
+    expected = "SnapshotContext" if workers > 1 else "FakeContext"
+    assert [row[1].meta["ctx_type"] for row in rows] == [expected] * 3
+    assert pool_calls == ([workers] if workers > 1 else [])
