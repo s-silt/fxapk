@@ -454,7 +454,8 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
         jadx_baseline_index=getattr(ctx, "jadx_baseline_index", None),
         permissions=list(ctx.permissions()),
         components=ctx.components(),
-        dex_strings=tuple(record.value for record in records),
+        # records 非 None 时 SnapshotContext 只由 records 派生 dex 字符串；不再额外物化一份等长 tuple。
+        dex_strings=(),
         records=records,
         file_list=file_list,
         native_libs=list(ctx.native_libs()),

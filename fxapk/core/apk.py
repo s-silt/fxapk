@@ -864,6 +864,7 @@ class ApkContext:
         jadx_cache_root: str | None = None,
         jadx_baseline_index: str | None = None,
         parser_execution: dict[str, Any] | None = None,
+        central_directory_sizes: dict[str, int] | None = None,
     ) -> None:
         # apk: androguard.core.apk.APK；dex_objs: list[DEX]
         self._apk = apk
@@ -907,6 +908,10 @@ class ApkContext:
         # hiddenapi_relax_report 的 since 参数）。缺省 0：单样本路径本就无前账。
         self.hiddenapi_flags_baseline: int = hiddenapi_flags_baseline or 0
         self.parser_execution = dict(parser_execution or {})
+        # load 前置闸已读过的中央目录声明大小：直接作 _declared_sizes 缓存，不再重开 zip。
+        # None（未提供/前置扫描打不开）→ 保持惰性构建原行为。
+        if central_directory_sizes is not None:
+            self.__dict__["_declared_sizes"] = central_directory_sizes
 
     # ---- 标量属性 -------------------------------------------------------
 
@@ -1186,6 +1191,7 @@ class ApkContext:
         实现（可能是标准库 zipfile 或 androguard 自研 ZipEntry，视内部路径而定），不直接依赖它
         ——改用标准库单独对 apk_path 开一次只读句柄，接口稳定。只在有 apk_path 时可用；打不开 /
         无 apk_path 时返回空 dict（查不到视为「无法判断」，read_file 照原逻辑放行，不误伤）。
+        load 路径由构造参数 ``central_directory_sizes`` 预置（复用前置闸那次 infolist）。
         """
         if not self.apk_path:
             return {}
@@ -1552,18 +1558,31 @@ def _is_dex_entry_name(name: str) -> bool:
     return _ANDROGUARD_DEX_NAME_RE.match(name) is not None
 
 
-def _reject_if_dex_budget_exceeded(path: str) -> None:
+def _read_central_directory(path: str, *, log_failure: bool) -> list[zipfile.ZipInfo] | None:
+    """只读打开一次 zip 取中央目录条目（不解压）；打不开/非 zip → None。"""
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return zf.infolist()
+    except Exception:  # noqa: BLE001 - 打不开/非 zip：交 androguard 走既有错误路径，不在此提前判死
+        if log_failure:
+            logger.debug("[apk] zip 炸弹前置扫描失败（忽略，交 androguard）：%s", path, exc_info=True)
+        return None
+
+
+def _reject_if_dex_budget_exceeded(
+    path: str, infos: list[zipfile.ZipInfo] | None = None
+) -> None:
     """按声明大小预检 DEX 聚合预算，防单条不超限、总量击穿内存的矩阵炸弹。
 
     androguard ``get_all_dex()`` 一次性解压全部 classes*.dex，循环前内存已付出；
     预算必须在它之前按中央目录声明拦（与 _reject_if_zip_bomb 同一 Level 1 思路）。
     无效 Manifest 降级路径同样走到 get_all_dex，此闸两路共保。
+    ``infos``：调用方已读的中央目录（load 路径与 _reject_if_zip_bomb 共用）；缺省自行读取。
     """
-    try:
-        with zipfile.ZipFile(path) as zf:
-            infos = zf.infolist()
-    except Exception:  # noqa: BLE001 - 打不开/非 zip：交既有错误路径，不在此提前判死
-        return
+    if infos is None:
+        infos = _read_central_directory(path, log_failure=False)
+        if infos is None:  # 打不开/非 zip：交既有错误路径，不在此提前判死
+            return
     total = 0
     count = 0
     for info in infos:
@@ -1583,7 +1602,7 @@ def _reject_if_dex_budget_exceeded(path: str) -> None:
         )
 
 
-def _reject_if_zip_bomb(path: str) -> None:
+def _reject_if_zip_bomb(path: str, infos: list[zipfile.ZipInfo] | None = None) -> None:
     """交给 androguard 全量解析前的 zip 炸弹前置拦截（Level 1：信中央目录声明大小）。
 
     Level 2（按实际解压产出封顶）见 :func:`_install_bounded_zip_extract_shim`，两者互补。
@@ -1598,13 +1617,12 @@ def _reject_if_zip_bomb(path: str) -> None:
     条目只 **warning + 跳过**（read_file 的逐条闸本就拒读它们），分析照常进行。
 
     打不开/非 zip → 不在此判死，交由 androguard 报既有领域错误。
+    ``infos``：调用方已读的中央目录（load 路径共用一次 infolist）；缺省自行读取。
     """
-    try:
-        with zipfile.ZipFile(path) as zf:
-            infos = zf.infolist()
-    except Exception:  # noqa: BLE001 - 打不开/非 zip：交 androguard 走既有错误路径，不在此提前判死
-        logger.debug("[apk] zip 炸弹前置扫描失败（忽略，交 androguard）：%s", path, exc_info=True)
-        return
+    if infos is None:
+        infos = _read_central_directory(path, log_failure=True)
+        if infos is None:
+            return
 
     deferred: list[str] = []
     for info in infos:
@@ -1650,9 +1668,19 @@ def _load_apk_inprocess(
     # 样本时，不取基线就会把前一个样本的放行记录算到这一个头上。在任何 DEX 解析之前抓。
     hiddenapi_baseline = hiddenapi_flags_snapshot()
     # zip 炸弹前置拦截：在 androguard 全量解析（内部解压 DEX/manifest）前先按声明大小拒炸弹。
-    _reject_if_zip_bomb(path)
     # DEX 聚合预算（codex 复审 P2）：单条不超限、总量击穿内存的矩阵炸弹在 get_all_dex 前拦。
-    _reject_if_dex_budget_exceeded(path)
+    # 两闸与 ApkContext 的 read_file 声明大小闸共用同一次中央目录读取（每档案一次 infolist）；
+    # 首次打不开（罕见）→ 沿用原口径：zip 炸弹闸放行，DEX 聚合预算独立再试读一次，仍打不开才放行；
+    # 声明大小表留给 ApkContext 惰性构建。
+    central_infos = _read_central_directory(path, log_failure=True)
+    central_sizes: dict[str, int] | None = None
+    if central_infos is not None:
+        _reject_if_zip_bomb(path, central_infos)
+        _reject_if_dex_budget_exceeded(path, central_infos)
+        central_sizes = {info.filename: info.file_size for info in central_infos}
+        del central_infos  # 只留声明大小表，ZipInfo 列表不随 androguard 解析常驻
+    else:
+        _reject_if_dex_budget_exceeded(path)
     from androguard.core.apk import APK
     from androguard.core.dex import DEX
 
@@ -1773,6 +1801,7 @@ def _load_apk_inprocess(
         hiddenapi_flags_baseline=hiddenapi_baseline,
         jadx_cache_root=jadx_cache_root,
         jadx_baseline_index=jadx_baseline_index,
+        central_directory_sizes=central_sizes,
     )
 
 
