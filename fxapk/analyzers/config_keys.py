@@ -250,6 +250,12 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 "，".join(f"{k}×{v}" for k, v in sorted(input_errors.items())),
             )
 
+        # 受保护云键值缺失 / 空 / 纯空白：不是存在的凭据，不产脱敏候选标记，也不计入键值数。
+        keys = [
+            ck
+            for ck in keys
+            if ck.value.strip() or not self._is_protected_cloud_config_key(ck.name, protected_cloud_keys)
+        ]
         # 去重（同 name+value+location 只保留一条）。
         keys = self._dedup(keys)
 

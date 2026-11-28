@@ -15,7 +15,12 @@
    不置全局覆盖键；覆盖标记只置 1 不报遗漏条数；
 7. 仅云新增资源读前按声明大小拦截（超单资源上限 / 未知大小 / 超剩余总预算均不读、记覆盖缺口），不扩展 legacy；
    DEX 超字符预算 / 单文本候选上限只置 dex_strings_truncated，资源遗漏只置资源覆盖键，互不污染；
-8. 中性 .txt 首个非空行（允许 BOM）为 INI 式 [section] 头时按纯文本扫描，不当 JSON 数组；.json 严格不回退。
+8. 中性 .txt 首个非空行（允许 BOM）为 INI 式 [section] 头时按 INI 实际选项判定，不当 JSON 数组；.json 严格不回退。
+9. .ini 与显式 [section] 头 .txt 按 configparser 默认行语法区分实际选项与缩进续行：续行正文不抽取、被续行延展的
+   多行值不当完整字面量，重复选项每次出现均保留，缺 section 头或无法识别的行整份放弃；
+10. JSON/TOML 超解析器递归深度属实际未扫到的输入：资源记 backend_credential_budget_exhausted、DEX 记
+    dex_strings_truncated，与语法畸形（放弃但不置覆盖键）及单组引用输出截断区分；
+11. ConfigKeys 受保护云键值缺失 / 空 / 纯空白时不产脱敏候选标记。
 """
 
 from __future__ import annotations
@@ -526,7 +531,7 @@ def test_extension_first_routing_and_json_malformed_nonfallback() -> None:
     unknown_val = "SYNTH_INVALID_UNKNOWN_JSON_VALUE_3333"
     dex_json_val = "SYNTH_INVALID_DEX_JSON_VALUE_44444444"
     contents = {
-        # 以 [section] 开头且以 [footer] 结尾：.toml 走 tomllib，.ini 走锚定字面量扫描，绝不误判为 JSON
+        # 以 [section] 开头且以 [footer] 结尾：.toml 走 tomllib，.ini 走 INI 实际选项判定，绝不误判为 JSON
         "assets/config/cloud.toml": f'[cloud]\nqiniu_secret_key = "{toml_val}"\n[footer]',
         "assets/config/cloud.ini": f'[cloud]\nupyun_secret_key = "{ini_val}"\n[footer]',
         # 未知扩展名资源与 DEX 片段走内容形态启发式
@@ -953,7 +958,7 @@ def test_txt_leading_section_header_is_config_not_json_array() -> None:
     literal_val = "SYNTH_INVALID_TXT_BAD_ARRAY_L_555555"
     strict_val = "SYNTH_INVALID_JSON_SECTION_STRICT_66"
     contents = {
-        # 前导 BOM + 空行后首个非空行为 [section]，末行 [footer] 以 ] 收尾：仍按纯文本整行字面量
+        # 前导 BOM + 空行后首个非空行为 [section]，末行 [footer] 以 ] 收尾：按 INI 实际选项判定，不当 JSON 数组
         "assets/config/sectioned.txt": (
             b"\xef\xbb\xbf" + f'\n[cloud.prod]\nupyun_secret_key = "{section_val}"\n[footer]\n'.encode("utf-8")
         ),
@@ -980,3 +985,150 @@ def test_txt_leading_section_header_is_config_not_json_array() -> None:
     blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (section_val, array_val, quoted_val, object_val, literal_val, strict_val):
         assert secret not in blob
+
+
+def test_ini_continuation_lines_and_multiline_values_are_not_literals() -> None:
+    dup_a = "SYNTH_INVALID_INI_DUP_VALUE_A_111111"
+    dup_b = "SYNTH_INVALID_INI_DUP_VALUE_B_222222"
+    cont_val = "SYNTH_INVALID_INI_CONTINUATION_33333"
+    gap_val = "SYNTH_INVALID_INI_BLANK_GAP_CONT_4444"
+    multi_val = "SYNTH_INVALID_INI_MULTILINE_HEAD_5555"
+    txt_cont_val = "SYNTH_INVALID_TXT_SECTION_CONT_666666"
+    txt_val = "SYNTH_INVALID_TXT_SECTION_REAL_777777"
+    malformed_val = "SYNTH_INVALID_INI_MALFORMED_88888888"
+    sectionless_val = "SYNTH_INVALID_INI_SECTIONLESS_999999"
+    contents = {
+        "assets/config/cloud.ini": (
+            "[cloud]\n"
+            f'qiniu_secret_key = "{dup_a}"\n'
+            "description = first line\n"
+            f'  upyun_secret_key = "{cont_val}"\n'
+            "notes =\n"
+            "\n"
+            "; 空行与整行注释不截断值\n"
+            f'    aliyun_access_key_secret = "{gap_val}"\n'
+            f'tencent_secret_key = "{multi_val}"\n'
+            "  continued tail\n"
+            "[cloud]\n"
+            f'qiniu_secret_key = "{dup_b}"\n'
+        ).encode("utf-8"),
+        "assets/config/sectioned_cont.txt": (
+            b"\xef\xbb\xbf"
+            + (
+                "[cloud.prod]\n"
+                f'rongcloud_app_secret = "{txt_cont_val}"\n'
+                "\tcontinued tail\n"
+                f'agora_app_certificate = "{txt_val}"\n'
+            ).encode("utf-8")
+        ),
+        # 无分隔符的行 / 缺 section 头：畸形 INI，整份放弃且不回退正则
+        "assets/config/malformed.ini": (
+            f'[cloud]\nhuaweicloud_sdk_sk = "{malformed_val}"\nthis line has no delimiter\n'
+        ).encode("utf-8"),
+        "assets/config/sectionless.ini": f'huaweicloud_sdk_sk = "{sectionless_val}"\n'.encode("utf-8"),
+    }
+    result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
+    qiniu_marker = "qiniu:qiniu_secret_key=[REDACTED]"
+    agora_marker = "agora:agora_app_certificate=[REDACTED]"
+    by_val = {lead.value: lead for lead in result.leads}
+    assert set(by_val) == {qiniu_marker, agora_marker}
+    # 重复实际选项每次出现均保留
+    assert [(e.source, e.location, e.snippet) for e in by_val[qiniu_marker].source_refs] == [
+        ("resource", "assets/config/cloud.ini", f"{qiniu_marker} #1"),
+        ("resource", "assets/config/cloud.ini", f"{qiniu_marker} #2"),
+    ]
+    assert [e.location for e in by_val[agora_marker].source_refs] == ["assets/config/sectioned_cont.txt"]
+    assert "backend_credential_budget_exhausted" not in result.meta
+    blob = json.dumps(
+        [lead.value + lead.notes for lead in result.leads]
+        + [e.snippet for lead in result.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    for secret in (dup_a, dup_b, cont_val, gap_val, multi_val, txt_cont_val, txt_val, malformed_val, sectionless_val):
+        assert secret not in blob
+
+
+def test_structured_recursion_limit_is_source_specific_coverage_not_syntax_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sentinel = "SYNTH_DEEP_NESTING_SENTINEL"
+    valid = "SYNTH_INVALID_DEEP_NEST_VALUE_123456"
+    real_json_loads = bc_mod.json.loads
+    real_toml_loads = bc_mod.tomllib.loads
+
+    # 仅对含哨兵的小夹具模拟解析器递归超限，其余输入走真实解析器
+    def json_loads(text, **kwargs):
+        if isinstance(text, str) and sentinel in text:
+            raise RecursionError("synthetic nesting depth")
+        return real_json_loads(text, **kwargs)
+
+    def toml_loads(text, **kwargs):
+        if isinstance(text, str) and sentinel in text:
+            raise RecursionError("synthetic nesting depth")
+        return real_toml_loads(text, **kwargs)
+
+    monkeypatch.setattr(bc_mod.json, "loads", json_loads)
+    monkeypatch.setattr(bc_mod.tomllib, "loads", toml_loads)
+    deep_doc = json.dumps({"qiniu_secret_key": valid, "pad": sentinel})
+
+    json_res = {
+        "assets/config/deep.json": deep_doc.encode("utf-8"),
+        "assets/config/ok.json": json.dumps({"upyun_secret_key": valid}).encode("utf-8"),
+    }
+    res = BackendCredentialAnalyzer().analyze(_Ctx(files=list(json_res), contents=json_res))
+    assert [lead.value for lead in res.leads] == ["upyun:upyun_secret_key=[REDACTED]"]
+    assert _REFS_CAPPED not in res.leads[0].notes
+    assert res.meta["backend_credential_budget_exhausted"] == 1
+    assert "dex_strings_truncated" not in res.meta
+
+    toml_res = {"assets/config/deep.toml": f'[cloud]\nqiniu_secret_key = "{valid}"\n# {sentinel}\n'.encode("utf-8")}
+    toml = BackendCredentialAnalyzer().analyze(_Ctx(files=list(toml_res), contents=toml_res))
+    assert toml.leads == []
+    assert toml.meta["backend_credential_budget_exhausted"] == 1
+    assert "dex_strings_truncated" not in toml.meta
+
+    dex = BackendCredentialAnalyzer().analyze(_Ctx(dex=[deep_doc]))
+    assert dex.leads == []
+    assert dex.meta["dex_strings_truncated"] is True
+    assert "backend_credential_budget_exhausted" not in dex.meta
+
+    # 语法畸形仍整份放弃且不置覆盖键
+    bad_res = {
+        "assets/config/bad.json": ('{"qiniu_secret_key": "' + valid + '", ').encode("utf-8"),
+        "assets/config/bad.toml": f'[broken\nqiniu_secret_key = "{valid}"\n'.encode("utf-8"),
+    }
+    bad = BackendCredentialAnalyzer().analyze(
+        _Ctx(dex=['{"upyun_secret_key": "' + valid + '",}'], files=list(bad_res), contents=bad_res)
+    )
+    assert bad.leads == []
+    assert "backend_credential_budget_exhausted" not in bad.meta
+    assert "dex_strings_truncated" not in bad.meta
+
+
+def test_config_keys_protected_cloud_key_absent_or_blank_value_emits_no_marker() -> None:
+    present_val = "SYNTH_INVALID_CK_PRESENT_VALUE_123456"
+    manifest_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.synth">\n'
+        "  <application>\n"
+        '    <meta-data android:name="tencent_secret_key"/>\n'
+        '    <meta-data android:name="aliyun_access_key_secret" android:value=""/>\n'
+        '    <meta-data android:name="qiniu_secret_key" android:value="   "/>\n'
+        f'    <meta-data android:name="upyun_secret_key" android:value="{present_val}"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    result = ConfigKeysAnalyzer().analyze(_Ctx(manifest_xml=manifest_xml))
+    assert [lead.value for lead in result.leads] == ["upyun_secret_key=[REDACTED]"]
+    assert result.findings == []
+    assert result.meta["config_key_count"] == 1
+    assert [(e.source, e.location, e.snippet) for e in result.leads[0].source_refs] == [
+        ("manifest", "meta-data[upyun_secret_key]", "upyun_secret_key=[REDACTED]")
+    ]
+    blob = json.dumps(
+        [lead.value + lead.notes for lead in result.leads]
+        + [e.snippet for lead in result.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    assert present_val not in blob
+    assert present_val[:6] not in blob

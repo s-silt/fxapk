@@ -15,15 +15,17 @@ JDBC password、云 AccessKey。提取它们 = 对证物做取证分析，是「
   AndroidManifest.xml 一律跳过，故 res/values/strings.xml 中的厂商键不在覆盖范围内。
 - 只认完整语法：JSON 经 json.loads（object_pairs_hook 保序处理重复键）取完整键 + 字符串标量（已知 .json
   畸形不回退正则）；.toml 经标准库 tomllib 只取实际 TOML 字段（不扫多行字符串正文，畸形不回退正则）；
-  .xml 只认完整 ``<string name="键">值</string>``；其余纯文本只认整行 ``键 = "值"`` 完整引号字面量，
-  .txt 与未知后缀/DEX 按内容形态中性路由；.txt 首个非空行（允许前导 BOM）恰为 INI 式 ``[section]`` 头时按纯文本
-  整行字面量扫描，不判为 JSON 数组（.json/.xml/.toml 仍严格解析，畸形不回退）。JS 属性读取、表达式、非字面量与
-  不支持语法一律不判。输出只含固定脱敏标记，不含原值、前缀或长度。
+  .xml 只认完整 ``<string name="键">值</string>``；.ini 与首个非空行（允许前导 BOM）恰为 INI 式 ``[section]`` 头的
+  .txt 按标准库 configparser 默认行语法（无插值）区分 section 头 / 实际选项 / 缩进续行：续行正文绝不抽取，被续行
+  延展的多行值不当完整字面量，重复选项每次实际出现均保留，缺 section 头或无法识别的行整份放弃、不回退正则；
+  其余纯文本后缀只认整行 ``键 = "值"`` 完整引号字面量；其余 .txt 与未知后缀/DEX 按内容形态中性路由（.json/.xml/.toml
+  仍严格解析，畸形不回退）。JS 属性读取、表达式、非字面量与不支持语法一律不判。输出只含固定脱敏标记，不含原值、前缀或长度。
 - 命中按 provider:key 分组为一条线索；source_refs 是有上限、按 (source, location, 序号) 确定性排序取最小者的
   脱敏出现引用，不是不同凭据，backend_credential_count 是分组线索数，也不是不同凭据数。
-- 覆盖键只记实际未扫到的输入：单文本候选/节点上限、DEX 超字符预算（dex_strings_truncated）、资源读失败 /
-  超大 / 总预算（backend_credential_*）。所有输入都已扫过、仅单组引用达上限属输出截断，只在该线索标题注明
-  「来源引用已截断」，不置任何全局覆盖键。
+- 覆盖键只记实际未扫到的输入：单文本候选/节点上限、JSON/TOML 超解析器递归深度（RecursionError）在 DEX 侧置
+  dex_strings_truncated、在资源侧置 backend_credential_budget_exhausted；DEX 超字符预算（dex_strings_truncated）、
+  资源读失败 / 超大 / 总预算（backend_credential_*）。语法畸形属判定失败：整份放弃，不置覆盖键。所有输入都已扫过、
+  仅单组引用达上限属输出截断，只在该线索标题注明「来源引用已截断」，不置任何全局覆盖键。
 - 仅云新增资源的声明大小检查是本分析器的读前守卫，不约束上下文自身的快照预取 / 解压。
   尚余缺口见 STAGE2_INTEGRATION_GAPS。
 """
@@ -110,7 +112,6 @@ _NON_CREDENTIAL_LITERALS: frozenset[str] = frozenset(
     {"true", "false", "null", "none", "undefined"}
 )
 _PLAIN_CLOUD_SUFFIXES: tuple[str, ...] = (
-    ".ini",
     ".cfg",
     ".conf",
     ".properties",
@@ -124,8 +125,8 @@ _PLAIN_CLOUD_SUFFIXES: tuple[str, ...] = (
     ".htm",
 )
 _XML_ASCII_WS = " \t\r\n"
-# .txt 首个非空行的 INI 式 section 头：字母/下划线开头，无引号、空白、逗号、花括号，排除 JSON 裸字面量。
-_TXT_SECTION_HEADER_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_.-]{0,63}\]")
+# INI 式 section 头（.txt 首个非空行判定与 INI 实际选项判定共用）：字母/下划线开头，无引号、空白、逗号、花括号。
+_INI_SECTION_HEADER_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_.-]{0,63}\]")
 _JSON_BARE_LITERALS: frozenset[str] = frozenset({"true", "false", "null"})
 _RES_RAW_DIR_RE = re.compile(r"^raw(?:-[a-z0-9]+(?:\+[a-z0-9]+)*)*$")
 _CLOUD_COMPLIANCE = (
@@ -359,7 +360,10 @@ def _json_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_
             parse_constant=reject_nonfinite_json_constant,
             object_pairs_hook=_JsonObject,
         )
-    except (ValueError, RecursionError):
+    except RecursionError:
+        # 嵌套超解析器递归深度：输入未判定，属实际未扫到的覆盖缺口（区别于语法畸形）。
+        return [], True
+    except ValueError:
         return [], False
     return _walk_cloud_tree(tree, rules)
 
@@ -372,7 +376,10 @@ def _toml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_
         text = text[1:]
     try:
         tree = tomllib.loads(text)
-    except (tomllib.TOMLDecodeError, ValueError, RecursionError):
+    except RecursionError:
+        # 嵌套超解析器递归深度：输入未判定，属实际未扫到的覆盖缺口（区别于语法畸形）。
+        return [], True
+    except (tomllib.TOMLDecodeError, ValueError):
         return [], False
     return _walk_cloud_tree(tree, rules)
 
@@ -422,13 +429,69 @@ def _regex_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[
     return out, False
 
 
+def _ini_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """INI 实际选项候选（.ini 与显式 ``[section]`` 头的 .txt），按标准库 configparser 默认行语法（无插值）判定。
+
+    逐行区分 section 头、``键 = 值`` / ``键: 值`` 实际选项与比所属选项缩进更深的续行（空行、整行注释不截断值）。
+    只取未被续行延展的单行完整引号字面量选项，续行正文绝不抽取；重复选项每次实际出现均保留。缺 section 头、
+    section 头不合窄语法或无分隔符的行即畸形：整份放弃，不回退正则，不记覆盖缺口。候选超上限仍校验全文，畸形优先。
+    """
+    if len(text) > _MAX_CLOUD_SCAN_CHARS:
+        return [], False
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    key_rules = {k.lower(): r for r in rules for k in r.config_keys}
+    out: _CloudCandidates = []
+    overflow = False
+    in_section = False
+    option_open = False  # 是否有可被续行延展的当前选项（section 头后复位）
+    indent_level = 0
+    pending: tuple[CloudProviderRule, str, str] | None = None  # 当前选项的完整候选，遇续行作废
+    for line in text.split("\n"):
+        value = line.strip()
+        if not value or value.startswith(("#", ";")):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if option_open and indent > indent_level:
+            pending = None
+            continue
+        if pending is not None:
+            if len(out) < _MAX_CLOUD_CANDIDATES_PER_TEXT:
+                out.append(pending)
+            else:
+                overflow = True
+            pending = None
+        indent_level = indent
+        if value.startswith("["):
+            if not _INI_SECTION_HEADER_RE.fullmatch(value):
+                return [], False
+            in_section, option_open = True, False
+            continue
+        delims = [i for i in (value.find("="), value.find(":")) if i >= 0]
+        if not in_section or not delims or min(delims) == 0:
+            return [], False
+        option_open = True
+        rule = key_rules.get(value[: min(delims)].rstrip().strip("\"'").lower())
+        if rule is None:
+            continue
+        m = rule.kv_regex.fullmatch(line)
+        if m is not None and _is_cloud_literal(rule, m.group("val")):
+            pending = (rule, m.group("key"), m.group("val"))
+    if pending is not None:
+        if len(out) < _MAX_CLOUD_CANDIDATES_PER_TEXT:
+            out.append(pending)
+        else:
+            overflow = True
+    return out, overflow
+
+
 def _starts_with_txt_section_header(stripped: str) -> bool:
     """去 BOM、去首尾空白后的首行是否恰为 INI 式 ``[section]`` 头（非 JSON 数组首行）。"""
     if not stripped.startswith("["):
         return False
     end = stripped.find("\n")
     first = (stripped if end < 0 else stripped[:end]).rstrip(" \t\r")
-    return bool(_TXT_SECTION_HEADER_RE.fullmatch(first)) and first[1:-1] not in _JSON_BARE_LITERALS
+    return bool(_INI_SECTION_HEADER_RE.fullmatch(first)) and first[1:-1] not in _JSON_BARE_LITERALS
 
 
 def _select_cloud_candidates(
@@ -445,13 +508,15 @@ def _select_cloud_candidates(
             return _xml_cloud_candidates(text, provider_rules)
         if low_loc.endswith(".toml"):
             return _toml_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(".ini"):
+            return _ini_cloud_candidates(text, provider_rules)
         if low_loc.endswith(_PLAIN_CLOUD_SUFFIXES):
             return _regex_cloud_candidates(text, provider_rules)
     body = text[1:] if text.startswith("\ufeff") else text
     stripped = body.strip()
     if source == "resource" and low_loc.endswith(".txt") and _starts_with_txt_section_header(stripped):
-        # 显式 [section] 头的 .txt 是配置文本，即便末行恰以 ] 结尾也不当 JSON 数组。
-        return _regex_cloud_candidates(text, provider_rules)
+        # 显式 [section] 头的 .txt 是 INI 配置文本：按实际选项判定，即便末行恰以 ] 结尾也不当 JSON 数组。
+        return _ini_cloud_candidates(text, provider_rules)
     if stripped.startswith(("{", "[")) and stripped.endswith(("}", "]")):
         return _json_cloud_candidates(text, provider_rules)
     if stripped.startswith("<") and stripped.endswith(">"):
