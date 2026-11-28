@@ -173,6 +173,18 @@ def _available_bytes() -> int:
     return min(avail, cg) if cg is not None else avail
 
 
+def _memory_workers(snapshot_size: int, cpu_cap: int, avail: int) -> tuple[int, int]:
+    """内存封顶纯算（_decide_workers 与 _analyze_parallel 前置共用同一口径，防漂移）。
+
+    返回 ``(workers, per_worker)``，不含超阈砍半与日志；探测/计算异常原样上抛由调用方兜底。
+    workers 随 snapshot_size 单调不增，故 snapshot_size=0 的结果是任意快照下的上界。
+    """
+    per_worker = _worker_base_bytes() + int(_SNAPSHOT_FACTOR * snapshot_size)
+    budget = max(0, avail - _PARENT_RESERVE_BYTES)
+    mem_cap = int(budget * _mem_safety() / per_worker) if per_worker > 0 else cpu_cap
+    return min(cpu_cap, max(1, mem_cap)), per_worker
+
+
 def _decide_workers(snapshot_size: int, name_count: int, env_n: object = _UNSET) -> int:
     """据 CPU / 可用内存 / env 决定进程池 worker 数。纯计算、绝不抛（异常→保守兜底）。返回 >=1，
     调用方对 <=1 回退串行。env_n 缺省自行读 FXAPK_MAX_WORKERS（便于单测）；_analyze_parallel 传入
@@ -187,10 +199,7 @@ def _decide_workers(snapshot_size: int, name_count: int, env_n: object = _UNSET)
     # (2) 按可用内存封顶。
     try:
         avail = _available_bytes()
-        per_worker = _worker_base_bytes() + int(_SNAPSHOT_FACTOR * snapshot_size)
-        budget = max(0, avail - _PARENT_RESERVE_BYTES)
-        mem_cap = int(budget * _mem_safety() / per_worker) if per_worker > 0 else cpu_cap
-        workers = min(cpu_cap, max(1, mem_cap))
+        workers, per_worker = _memory_workers(snapshot_size, cpu_cap, avail)
         if 1 < workers < cpu_cap:
             logger.info(
                 "内存受限：worker %d→%d（可用 %dMB，单 worker 估 %dMB）",
@@ -216,10 +225,30 @@ def _parse_max_workers_env() -> int | None:
     return _parse_int_env(_ENV_MAX_WORKERS)
 
 
+class _ByteCounter:
+    """只计数不留存的 pickle 写出端：Pickler 按 ~64KiB 帧/大对象直写，峰值不含整份 pickle 拷贝。"""
+
+    __slots__ = ("size",)
+
+    def __init__(self) -> None:
+        self.size = 0
+
+    def write(self, data: bytes) -> int:
+        n = memoryview(data).nbytes
+        self.size += n
+        return n
+
+
 def _sizeof_pickle(snapshot: object) -> int:
-    """快照 pickle 体积（字节）——与父侧真实 IPC 序列化口径一致，作内存封顶公式输入。"""
+    """快照 pickle 体积（字节）——与父侧真实 IPC 序列化口径一致，作内存封顶公式输入。
+
+    流式计数：与 ``len(pickle.dumps(snapshot))`` 逐字节同值（同协议、同帧切分），但不在
+    内存决策（可能回退串行）之前先物化整份 pickle 字节。
+    """
     try:
-        return len(pickle.dumps(snapshot))
+        sink = _ByteCounter()
+        pickle.Pickler(sink).dump(snapshot)
+        return sink.size
     except Exception:  # noqa: BLE001 — 体积估算失败按 0（退化为仅 base 估算，绝不炸）
         logger.debug("快照 pickle 体积估算失败，按 0 处理", exc_info=True)
         return 0
@@ -417,8 +446,9 @@ def _run_pool(snapshot: object, names: list[str], workers: int) -> list[tuple]:
 def _analyze_parallel(ctx: object, eligible: list) -> list[tuple]:
     """进程池并行跑（snapshot 发各 worker，绕 GIL 在多核真并行）。worker 数按 CPU+可用内存封顶；<=1 回退串行。
 
-    执行顺序契约（钉死，勿打乱）：env 前置短路 → build_snapshot → _decide_workers →
-    workers<=1 回退串行（**不发**『并行执行』INFO，否则审计日志说进程池却走了串行）→ 否则发 INFO + 建池。
+    执行顺序契约（钉死，勿打乱）：env 前置短路 → env 未设时内存前置（快照=0 已证 <=1 则回退）→
+    build_snapshot → _decide_workers → workers<=1 回退串行（**不发**『并行执行』INFO，否则审计日志
+    说进程池却走了串行）→ 否则发 INFO + 建池。
     """
     from fxapk.core.snapshot import build_snapshot
 
@@ -429,6 +459,17 @@ def _analyze_parallel(ctx: object, eligible: list) -> list[tuple]:
     if env_n is not None and min(cpu_cap, env_n) <= 1:
         logger.debug("FXAPK_MAX_WORKERS=%d → 回退串行", env_n)
         return _analyze_serial(ctx, eligible)
+    # 内存前置：env 未设且可用内存 + worker 基线在快照=0 时已证 <=1 → 任意快照都 <=1，
+    # 在 build_snapshot / pickle 计数之前回退（低内存机上二者本身就是峰值）。探测失败不在此判，
+    # 交下方 _decide_workers 的原固定兜底。
+    if env_n is None:
+        try:
+            upper, _ = _memory_workers(0, cpu_cap, _available_bytes())
+        except Exception:  # noqa: BLE001 — 与 _decide_workers 同口径：探测失败不炸，留给原兜底
+            upper = cpu_cap
+        if upper <= 1:
+            logger.debug("可用内存在快照=0 时已不足 2 worker → 回退串行（未建快照）")
+            return _analyze_serial(ctx, eligible)
 
     snapshot = build_snapshot(ctx)
     workers = _decide_workers(_sizeof_pickle(snapshot), len(names), env_n=env_n)
