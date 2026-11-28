@@ -8,17 +8,52 @@ JDBC password、云 AccessKey。提取它们 = 对证物做取证分析，是「
 约束：只用 AnalysisContext 公开接口、规则数据化（rules/backend_credentials.yaml）、正则字符类
 有界无 ReDoS、资源扫描带上限、never-throw try/except + logging、全 type hints、宁缺毋滥
 （只取高精度结构化凭据形态，误报近零）。
+
+云/SaaS 精确上下文检测器（rules/cloud_credential_providers.yaml）覆盖范围与限制：
+- 仅 ``platform == "android"`` 的上下文启用（缺 ``platform`` 属性的旧上下文按 android 兼容）；Web 等其他平台不加载云规则、
+  不扫云候选、不做仅云新增读取（如 WebContext 的 web/*.json 不产 APK 云凭据候选），legacy 扫描与读取不变。
+- 只扫 DEX 字符串池与 APK 内**打包明文**资源（assets/、res/raw/ 等）。不解析 resources.arsc；
+  res/ 下除 res/raw/ 外的编译资源（res/values 字符串已编入 ARSC，res/xml 等为二进制 AXML）与
+  AndroidManifest.xml 一律跳过，故 res/values/strings.xml 中的厂商键不在覆盖范围内。
+- 只认完整语法：JSON 经 json.loads（object_pairs_hook 保序处理重复键）取完整键 + 字符串标量（已知 .json
+  畸形不回退正则）；JSON 数值 token 经 parse_int/parse_float 映射为固定哨兵、不做 int/float 转换、从不作候选（超长整数
+  不致整份放弃或误报覆盖完整），NaN/Infinity 仍拒绝；.toml 经标准库 tomllib 只取实际 TOML 字段（不扫多行字符串正文，
+  畸形不回退正则）；.xml 只认完整 ``<string name="键">值</string>``；.ini 与首个非空行（允许前导 BOM）恰为 INI 式
+  ``[section]`` 头的 .txt 按标准库 configparser 默认行语法（无插值）区分 section 头 / 实际选项 / 缩进续行：续行正文绝不
+  抽取，被续行延展的多行值不当完整字面量，重复选项每次实际出现均保留，缺 section 头或无法识别的行整份放弃、不回退正则；
+  选项名按原样（含引号）比较、不去引号，带引号的选项名不匹配注册表键；
+  section 名只认窄语法 ``[A-Za-z_][A-Za-z0-9_.-]{0,63}``，非 configparser 全语法：含空白、冒号、数字开头等不合该字符集
+  的 section 名（如 ``[cloud prod]``）不支持，出现即整份文档放弃；.properties 按逻辑行判定：物理行尾（去行尾回车后）奇数个
+  反斜杠即续到下一物理行，被续行延展的选项及其续行均不作字面量，# / ! 注释行不续行，偶数个反斜杠不续行，不解码转义；
+  其独立行与其余纯文本后缀（.cfg/.conf/.kv/.env）只认
+  整行 ``键 = "值"`` 完整引号字面量；其余 .txt 与未知后缀/DEX 按内容形态中性路由（.json/.xml/.toml 仍严格解析，畸形不
+  回退）。JS 属性读取、表达式、非字面量与不支持语法一律不判。输出只含固定脱敏标记，不含原值、前缀或长度。
+- 打包源码 / 非配置文档类资源（.js/.mjs/.cjs/.jsx/.ts/.tsx、.yaml/.yml 与 .html/.htm/.csv）不是受支持的云配置输入：
+  云检测器对其不跑整行正则或内容形态启发式，仅云新增路径（res/raw-<qualifier>/）读前即排除；不解析 JS/TS/YAML/HTML/CSV。
+  legacy 扫描及其资源顺序 / 预算不变（assets/ 等 legacy 资源照旧读取并跑 legacy 规则）。
+- 命中按 provider:key 分组为一条线索；source_refs 是有上限、按 (source, location, 序号) 确定性排序取最小者的
+  脱敏出现引用，不是不同凭据，backend_credential_count 是分组线索数，也不是不同凭据数。
+- 覆盖键只记实际未扫到的输入：单文本候选/节点上限、JSON/TOML 超解析器递归深度（RecursionError）在 DEX 侧置
+  dex_strings_truncated、在资源侧置 backend_credential_budget_exhausted；DEX 超字符预算（dex_strings_truncated）、
+  资源读失败 / 超大 / 总预算（backend_credential_*）。语法畸形属判定失败：整份放弃，不置覆盖键。所有输入都已扫过、
+  仅单组引用达上限属输出截断，只在该线索标题注明「来源引用已截断」，不置任何全局覆盖键。
+- 仅云新增资源的声明大小检查是本分析器的读前守卫，不约束上下文自身的快照预取 / 解压。
+  尚余缺口见 STAGE2_INTEGRATION_GAPS。
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import re
 from dataclasses import dataclass
+import tomllib
+import xml.parsers.expat as expat
 from typing import TYPE_CHECKING
 
 from fxapk.analyzers._common import (
+    BINARY_RESOURCE_SUFFIXES,
     TEXT_RESOURCE_PREFIXES,
     TEXT_RESOURCE_SUFFIXES,
     collect_dex_strings,
@@ -26,8 +61,11 @@ from fxapk.analyzers._common import (
     str_or_empty,
     truncate,
 )
+from fxapk.core.leads import APPROVED_CLOUD_CREDENTIAL_PREFIXES, cloud_credential_provider_routing
+from fxapk.core.json_contract import reject_nonfinite_json_constant
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Lead, LeadCategory
 from fxapk.core.registry import BaseAnalyzer, load_rules
+from fxapk.core.xmlutil import UnsafeXmlError, safe_fromstring
 
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
@@ -47,6 +85,84 @@ _DECODE_BASIC = "base64_userpass"
 _DEFAULT_WHERE = "无直接调证对象（凭据供有权机关依法登录取证 / 据服务器归属向云厂商调镜像与日志）"
 _COMPLIANCE = "高敏：硬编码后端/管理凭据，仅供有权机关依法登录取证 / 调服务器镜像与日志，严禁未授权使用"
 
+_CLOUD_PROVIDER_RULES_NAME = "cloud_credential_providers"
+_FORBIDDEN_GENERIC_KEYS: frozenset[str] = frozenset(
+    {
+        "key",
+        "api_key",
+        "apikey",
+        "secret",
+        "secret_key",
+        "secretkey",
+        "token",
+        "access_token",
+        "auth_token",
+        "password",
+        "passwd",
+        "pwd",
+        "private_key",
+        "client_secret",
+        "app_key",
+        "app_secret",
+        "credential",
+        "credentials",
+        "access_key",
+        "access_key_id",
+    }
+)
+_CONFIG_KEY_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{6,96}$")
+_MAX_CONFIG_KEYS_PER_PROVIDER = 16
+_MAX_CLOUD_SCAN_CHARS = 4_000_000
+_MAX_CLOUD_CANDIDATES_PER_TEXT = 256
+_MAX_CLOUD_JSON_NODES = 100_000
+_MAX_CLOUD_REFS_PER_HIT = 64
+_CLOUD_VALUE_CHARS = r"[A-Za-z0-9._+/=-]{16,128}"
+_CLOUD_VALUE_RE = re.compile(rf"^{_CLOUD_VALUE_CHARS}$")
+_REDACTED_MARKER = "[REDACTED]"
+_NON_CREDENTIAL_LITERALS: frozenset[str] = frozenset(
+    {"true", "false", "null", "none", "undefined"}
+)
+_PLAIN_CLOUD_SUFFIXES: tuple[str, ...] = (
+    ".cfg",
+    ".conf",
+    ".kv",
+    ".env",
+)
+_PROPERTIES_COMMENT_PREFIXES: tuple[str, ...] = ("#", "!")
+_PROPERTIES_WS = " \t\f"
+# 打包源码 / 非配置文档类资源不是受支持的云配置输入：云检测器不读（仅云新增路径）、不跑整行正则或内容形态启发式。
+_UNSUPPORTED_CLOUD_SUFFIXES: tuple[str, ...] = (
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jsx",
+    ".ts",
+    ".tsx",
+    ".yaml",
+    ".yml",
+    ".html",
+    ".htm",
+    ".csv",
+)
+_XML_ASCII_WS = " \t\r\n"
+# INI 式 section 头（.txt 首个非空行判定与 INI 实际选项判定共用）：字母/下划线开头，无引号、空白、逗号、花括号。
+# 刻意窄于 configparser（其接受任意 [...]）：含空白、冒号、数字开头等不合该字符集的 section 名不支持，INI 内出现即整份放弃。
+_INI_SECTION_HEADER_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_.-]{0,63}\]")
+_JSON_BARE_LITERALS: frozenset[str] = frozenset({"true", "false", "null"})
+_RES_RAW_DIR_RE = re.compile(r"^raw(?:-[a-z0-9]+(?:\+[a-z0-9]+)*)*$")
+_CLOUD_COMPLIANCE = (
+    "高敏：静态候选云/SaaS凭据配置（精确上下文键名，未验证厂商归属与有效性，"
+    "仅供有权机关结合主体依法核实归属与调取服务访问日志，禁止直接使用该候选凭据或作自动登录验证）"
+)
+STAGE2_INTEGRATION_GAPS: tuple[str, ...] = (
+    "config_keys_cross_analyzer_dedup",
+    "digest_redact_value_double_masks_fixed_redacted_marker",
+)
+# 脱敏分组值 -> (title, 保留的 (source, location, 同位置序号) 引用, 每位置已见次数；合计即全部出现次数)
+_CloudHits = dict[str, tuple[str, list[tuple[str, str, int]], dict[tuple[str, str], int]]]
+# 输入均已扫过、仅单组引用达上限时追加到线索标题（不含原值/标识符，只含保留条数）。
+_CLOUD_REFS_CAPPED_NOTE = "（来源引用已截断：仅列确定性排序最小的 {kept} 条，非全部出现）"
+_CloudCandidates = list[tuple["CloudProviderRule", str, str]]
 
 @dataclass
 class _Pattern:
@@ -54,6 +170,440 @@ class _Pattern:
     title: str
     regex: re.Pattern[str]
     decode: str = ""
+
+
+
+@dataclass(frozen=True)
+class CloudProviderRule:
+    """本地防御性云/SaaS凭据上下文规则（仅静态匹配，不作在线验证或归属背书）。"""
+
+    provider_id: str
+    label: str
+    service_category: str
+    verification_status: str
+    config_keys: tuple[str, ...]
+    value_regex: re.Pattern[str]
+    kv_regex: re.Pattern[str]
+    where_to_request: str
+    evidence_to_obtain: tuple[str, ...]
+
+
+def is_contextual_config_key(key: str) -> bool:
+    """校验配置键名是否含显式厂商/服务上下文，拒绝通用键名。"""
+    if not isinstance(key, str):
+        return False
+    cleaned = key.strip()
+    if not _CONFIG_KEY_NAME_RE.fullmatch(cleaned):
+        return False
+    lowered = cleaned.lower()
+    if lowered in _FORBIDDEN_GENERIC_KEYS:
+        return False
+    parts = [p for p in re.split(r"[_.-]+", lowered) if p]
+    return len(parts) >= 2
+
+
+def redact_credential_value(raw_value: str) -> str:
+    """返回固定脱敏标记，不泄露原始值的任何前缀或长度。"""
+    del raw_value
+    return _REDACTED_MARKER
+
+
+def format_cloud_provider_hit(provider_id: str, config_key: str, raw_value: str) -> str:
+    """格式化云/SaaS上下文凭据命中值（provider_id:config_key=脱敏摘要）。"""
+    return f"{provider_id.strip().lower()}:{config_key.strip().lower()}={redact_credential_value(raw_value)}"
+
+
+
+def is_cloud_provider_hit_value(value: object) -> bool:
+    """判断线索值是否为固定脱敏云/SaaS凭据标记（provider_id:config_key=[REDACTED]）。"""
+    if not isinstance(value, str) or ":" not in value or not value.endswith(f"={_REDACTED_MARKER}"):
+        return False
+    provider_id, rest = value.split(":", 1)
+    if provider_id not in APPROVED_CLOUD_CREDENTIAL_PREFIXES or "=" not in rest:
+        return False
+    config_key, marker = rest.split("=", 1)
+    return (
+        marker == _REDACTED_MARKER
+        and is_contextual_config_key(config_key)
+        and config_key.startswith(APPROVED_CLOUD_CREDENTIAL_PREFIXES[provider_id])
+    )
+
+def load_cloud_credential_providers(data: object = None) -> list[CloudProviderRule]:
+    """加载并校验 cloud_credential_providers.yaml 中的 7 家云/SaaS 厂商精确上下文规则。"""
+    from fxapk.core.textutil import as_str_list
+
+    if data is None:
+        try:
+            data = load_rules(_CLOUD_PROVIDER_RULES_NAME)
+        except Exception:
+            logger.warning("[backend_credential] 读取云凭据提供方规则失败，跳过")
+            return []
+    if not isinstance(data, dict):
+        return []
+    rules: list[CloudProviderRule] = []
+    for entry in data.get("providers") or []:
+        if not isinstance(entry, dict):
+            continue
+        provider_id = str_or_empty(entry.get("provider_id")).lower()
+        if provider_id not in APPROVED_CLOUD_CREDENTIAL_PREFIXES:
+            continue
+        label = str_or_empty(entry.get("label")) or provider_id
+        service_category = str_or_empty(entry.get("service_category")) or "cloud_saas"
+        raw_keys = as_str_list(entry.get("config_keys"))
+        valid_keys = tuple(
+            dict.fromkeys(
+                k.strip()
+                for k in raw_keys[:_MAX_CONFIG_KEYS_PER_PROVIDER]
+                if is_contextual_config_key(k)
+                and k.strip().lower().startswith(APPROVED_CLOUD_CREDENTIAL_PREFIXES[provider_id])
+            )
+        )
+        if not valid_keys:
+            continue
+        try:
+            keys_alt = "|".join(re.escape(k) for k in valid_keys)
+            # 整行完整键值：键前后只允许同种引号，值必须是闭合的同种引号字面量，行尾只允许 , 或 ;。
+            kv_regex = re.compile(
+                rf'(?im)^[ \t]{{0,8}}(?P<kq>["\']?)(?P<key>{keys_alt})(?P=kq)[ \t]{{0,8}}[:=][ \t]{{0,8}}'
+                rf'(?P<vq>["\'])(?P<val>{_CLOUD_VALUE_CHARS})(?P=vq)[ \t]{{0,8}}[,;]?[ \t]{{0,8}}\r?$'
+            )
+        except re.error:
+            logger.warning("[backend_credential] 云凭据规则正则编译失败，跳过：%s", provider_id)
+            continue
+        # 路由按注册表标签区分候选服务方；仅条目级显式覆盖优先（顶层通用文案不再压过厂商路由）。
+        routed_where, routed_evidence = cloud_credential_provider_routing(label)
+        provider_where = str_or_empty(entry.get("where_to_request")) or routed_where
+        provider_evidence = tuple(as_str_list(entry.get("evidence_to_obtain"))) or routed_evidence
+        rules.append(
+            CloudProviderRule(
+                provider_id=provider_id,
+                label=label,
+                service_category=service_category,
+                verification_status="unverified",
+                config_keys=valid_keys,
+                value_regex=_CLOUD_VALUE_RE,
+                kv_regex=kv_regex,
+                where_to_request=provider_where,
+                evidence_to_obtain=provider_evidence,
+            )
+        )
+    return rules
+
+def _is_res_raw_resource(low_path: str) -> bool:
+    """匹配 res/raw/ 或形如 res/raw-<qualifier-shape>/ 目录边界下的文件（仅校验目录形态，非 Android 限定符白名单）。"""
+    parts = low_path.split("/")
+    return (
+        len(parts) >= 3
+        and parts[0] == "res"
+        and bool(_RES_RAW_DIR_RE.fullmatch(parts[1]))
+        and all(seg and seg not in (".", "..") for seg in parts[2:])
+    )
+
+
+def _is_plaintext_cloud_resource(low_path: str) -> bool:
+    """云检测器只扫打包明文配置：排除清单 AXML、二进制 ARSC、JS/TS/YAML/HTML/HTM/CSV 源码与非配置文档及 res/ 下非 res/raw[-qualifier]/ 的编译资源。"""
+    if (
+        low_path == "androidmanifest.xml"
+        or low_path.endswith(".arsc")
+        or low_path.endswith(_UNSUPPORTED_CLOUD_SUFFIXES)
+    ):
+        return False
+    if low_path.startswith("res/"):
+        return _is_res_raw_resource(low_path)
+    return True
+
+
+def _is_cloud_only_resource(low_path: str) -> bool:
+    """仅云检测器新增的明文资源（res/raw-<qualifier>/、.toml）；不扩展 legacy 过滤器。"""
+    return (
+        (_is_res_raw_resource(low_path) or low_path.endswith(".toml"))
+        and not low_path.endswith(BINARY_RESOURCE_SUFFIXES)
+        and _is_plaintext_cloud_resource(low_path)
+    )
+
+
+def _is_cloud_literal(rule: CloudProviderRule, raw_val: str) -> bool:
+    """完整字面量须符合厂商值形态且非布尔/空值字面量；须在占用候选上限前判定。"""
+    return raw_val.lower() not in _NON_CREDENTIAL_LITERALS and bool(rule.value_regex.fullmatch(raw_val))
+
+
+class _JsonObject:
+    __slots__ = ("pairs",)
+
+    def __init__(self, pairs: list[tuple[str, object]]) -> None:
+        self.pairs = pairs
+
+
+# JSON 数值从不作候选：固定哨兵代替 int/float 转换，超长整数不触发 int 位数上限 ValueError 而整份放弃。
+_JSON_NUMBER = object()
+
+
+def _json_number_sentinel(token: str) -> object:
+    """JSON 数值 token 一律映射为固定哨兵（不转换、不转字符串）；NaN/Infinity 仍由 parse_constant 拒绝。"""
+    del token
+    return _JSON_NUMBER
+
+
+def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """有界迭代遍历结构化映射/数组节点，提取精确键 + 字符串标量候选。"""
+    key_rules = {k.lower(): r for r in rules for k in r.config_keys}
+    out: _CloudCandidates = []
+    pending: list[object] = [tree]
+    visited = 0
+    while pending:
+        if visited >= _MAX_CLOUD_JSON_NODES:
+            return out, True
+        node = pending.pop()
+        visited += 1
+        if isinstance(node, _JsonObject):
+            pairs = node.pairs
+        elif isinstance(node, dict):
+            pairs = node.items()
+        elif isinstance(node, list):
+            pending.extend(reversed([item for item in node if isinstance(item, (_JsonObject, dict, list))]))
+            continue
+        else:
+            continue
+        children: list[object] = []
+        for key, item in pairs:
+            if not isinstance(key, str):
+                continue
+            if isinstance(item, str):
+                rule = key_rules.get(key.lower())
+                if rule is not None and _is_cloud_literal(rule, item):
+                    if len(out) >= _MAX_CLOUD_CANDIDATES_PER_TEXT:
+                        return out, True
+                    out.append((rule, key, item))
+            elif isinstance(item, (_JsonObject, dict, list)):
+                children.append(item)
+        pending.extend(reversed(children))
+    return out, False
+
+
+def _json_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """JSON 完整键 + 字符串标量候选；保序处理重复对象键、允许单个前导 UTF-8 BOM，超限或畸形 JSON 直接放弃，不回退正则。
+
+    数值 token 不转换（固定哨兵），从不作候选；NaN/Infinity 仍按畸形拒绝。
+
+    返回 (候选, 是否因节点/候选上限遗漏证据)。
+    """
+    if len(text) > _MAX_CLOUD_SCAN_CHARS:
+        return [], False
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        tree = json.loads(
+            text,
+            parse_constant=reject_nonfinite_json_constant,
+            parse_float=_json_number_sentinel,
+            parse_int=_json_number_sentinel,
+            object_pairs_hook=_JsonObject,
+        )
+    except RecursionError:
+        # 嵌套超解析器递归深度：输入未判定，属实际未扫到的覆盖缺口（区别于语法畸形）。
+        return [], True
+    except ValueError:
+        return [], False
+    return _walk_cloud_tree(tree, rules)
+
+
+def _toml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """TOML 实际字段 + 字符串标量候选：用标准库 tomllib 解析，不扫多行字符串正文，畸形 TOML 不回退正则。"""
+    if len(text) > _MAX_CLOUD_SCAN_CHARS:
+        return [], False
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    try:
+        tree = tomllib.loads(text)
+    except RecursionError:
+        # 嵌套超解析器递归深度：输入未判定，属实际未扫到的覆盖缺口（区别于语法畸形）。
+        return [], True
+    except (tomllib.TOMLDecodeError, ValueError):
+        return [], False
+    return _walk_cloud_tree(tree, rules)
+
+
+def _xml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """明文 .xml 候选：经 safe_fromstring 安全解析，只取无嵌套子节点的完整 <string name="精确键">字面量</string>。"""
+    if len(text) > _MAX_CLOUD_SCAN_CHARS:
+        return [], False
+    try:
+        root = safe_fromstring(text)
+    except (UnsafeXmlError, expat.ExpatError):
+        return [], False
+    key_rules = {k.lower(): r for r in rules for k in r.config_keys}
+    out: _CloudCandidates = []
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1] if isinstance(elem.tag, str) else ""
+        if tag.lower() != "string" or len(elem) > 0:
+            continue
+        raw_name = elem.attrib.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        rule = key_rules.get(raw_name.lower())
+        if rule is None or not isinstance(elem.text, str):
+            continue
+        val = elem.text.strip(_XML_ASCII_WS)
+        if not _is_cloud_literal(rule, val):
+            continue
+        if len(out) >= _MAX_CLOUD_CANDIDATES_PER_TEXT:
+            return out, True
+        out.append((rule, raw_name, val))
+    return out, False
+
+
+def _regex_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """明文锚定字面量候选：仅匹配整行完整键值与闭合引号字面量。"""
+    lowered_text = text.lower()
+    active_rules = [r for r in rules if any(k.lower() in lowered_text for k in r.config_keys)]
+    out: _CloudCandidates = []
+    for rule in active_rules:
+        for m in rule.kv_regex.finditer(text):
+            val = m.group("val")
+            if not _is_cloud_literal(rule, val):
+                continue
+            if len(out) >= _MAX_CLOUD_CANDIDATES_PER_TEXT:
+                return out, True
+            out.append((rule, m.group("key"), val))
+    return out, False
+
+
+def _properties_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """.properties 候选：按逻辑行判定，只对未被续行延展的独立物理行做整行完整键值 fullmatch。
+
+    物理行尾（去行尾回车后）奇数个反斜杠即续到下一物理行；被续行延展的选项及其全部续行均不作字面量，
+    续行结束后的下一独立行照常判定。# / ! 开头的注释行不续行；偶数个反斜杠不续行；不解码转义、不拼接逻辑行。
+    """
+    lowered_text = text.lower()
+    active_rules = [r for r in rules if any(k.lower() in lowered_text for k in r.config_keys)]
+    if not active_rules:
+        return [], False
+    independent: list[str] = []
+    continuing = False
+    for line in text.split("\n"):
+        body = line[:-1] if line.endswith("\r") else line
+        odd_tail = (len(body) - len(body.rstrip("\\"))) % 2 == 1
+        if continuing:
+            continuing = odd_tail
+            continue
+        if body.lstrip(_PROPERTIES_WS).startswith(_PROPERTIES_COMMENT_PREFIXES):
+            continue
+        continuing = odd_tail
+        if not continuing:
+            independent.append(line)
+    out: _CloudCandidates = []
+    for rule in active_rules:
+        for line in independent:
+            m = rule.kv_regex.fullmatch(line)
+            if m is None or not _is_cloud_literal(rule, m.group("val")):
+                continue
+            if len(out) >= _MAX_CLOUD_CANDIDATES_PER_TEXT:
+                return out, True
+            out.append((rule, m.group("key"), m.group("val")))
+    return out, False
+
+
+def _ini_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """INI 实际选项候选（.ini 与显式 ``[section]`` 头的 .txt），按标准库 configparser 默认行语法（无插值）判定。
+
+    逐行区分 section 头、``键 = 值`` / ``键: 值`` 实际选项与比所属选项缩进更深的续行（空行、整行注释不截断值）。
+    只取未被续行延展的单行完整引号字面量选项，续行正文绝不抽取；重复选项每次实际出现均保留。选项名按原样（含引号）
+    比较、不去引号：带引号的选项名不匹配注册表键。缺 section 头、
+    section 头不合窄语法（``[A-Za-z_][A-Za-z0-9_.-]{0,63}``，非 configparser 全语法，含空白、冒号、数字开头等不合该字符集的 section 名不支持）或无分隔符的行
+    即畸形：整份放弃，不回退正则，不记覆盖缺口。候选超上限仍校验全文，畸形优先。
+    """
+    if len(text) > _MAX_CLOUD_SCAN_CHARS:
+        return [], False
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    key_rules = {k.lower(): r for r in rules for k in r.config_keys}
+    out: _CloudCandidates = []
+    overflow = False
+    in_section = False
+    option_open = False  # 是否有可被续行延展的当前选项（section 头后复位）
+    indent_level = 0
+    pending: tuple[CloudProviderRule, str, str] | None = None  # 当前选项的完整候选，遇续行作废
+    for line in text.split("\n"):
+        value = line.strip()
+        if not value or value.startswith(("#", ";")):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if option_open and indent > indent_level:
+            pending = None
+            continue
+        if pending is not None:
+            if len(out) < _MAX_CLOUD_CANDIDATES_PER_TEXT:
+                out.append(pending)
+            else:
+                overflow = True
+            pending = None
+        indent_level = indent
+        if value.startswith("["):
+            if not _INI_SECTION_HEADER_RE.fullmatch(value):
+                return [], False
+            in_section, option_open = True, False
+            continue
+        delims = [i for i in (value.find("="), value.find(":")) if i >= 0]
+        if not in_section or not delims or min(delims) == 0:
+            return [], False
+        option_open = True
+        rule = key_rules.get(value[: min(delims)].rstrip().lower())
+        if rule is None:
+            continue
+        m = rule.kv_regex.fullmatch(line)
+        if m is not None and _is_cloud_literal(rule, m.group("val")):
+            pending = (rule, m.group("key"), m.group("val"))
+    if pending is not None:
+        if len(out) < _MAX_CLOUD_CANDIDATES_PER_TEXT:
+            out.append(pending)
+        else:
+            overflow = True
+    return out, overflow
+
+
+def _starts_with_txt_section_header(stripped: str) -> bool:
+    """去 BOM、去首尾空白后的首行是否恰为 INI 式 ``[section]`` 头（非 JSON 数组首行）。"""
+    if not stripped.startswith("["):
+        return False
+    end = stripped.find("\n")
+    first = (stripped if end < 0 else stripped[:end]).rstrip(" \t\r")
+    return bool(_INI_SECTION_HEADER_RE.fullmatch(first)) and first[1:-1] not in _JSON_BARE_LITERALS
+
+
+def _select_cloud_candidates(
+    text: str,
+    source: str,
+    low_loc: str,
+    provider_rules: list[CloudProviderRule],
+) -> tuple[_CloudCandidates, bool]:
+    """按已知结构化/纯文本后缀优先路由，对 .txt、未知后缀资源与 DEX 片段使用内容形态启发式。"""
+    if source == "resource":
+        if low_loc.endswith(".json"):
+            return _json_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(".xml"):
+            return _xml_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(".toml"):
+            return _toml_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(".ini"):
+            return _ini_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(".properties"):
+            return _properties_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(_PLAIN_CLOUD_SUFFIXES):
+            return _regex_cloud_candidates(text, provider_rules)
+    body = text[1:] if text.startswith("\ufeff") else text
+    stripped = body.strip()
+    if source == "resource" and low_loc.endswith(".txt") and _starts_with_txt_section_header(stripped):
+        # 显式 [section] 头的 .txt 是 INI 配置文本：按实际选项判定，即便末行恰以 ] 结尾也不当 JSON 数组。
+        return _ini_cloud_candidates(text, provider_rules)
+    if stripped.startswith(("{", "[")) and stripped.endswith(("}", "]")):
+        return _json_cloud_candidates(text, provider_rules)
+    if stripped.startswith("<") and stripped.endswith(">"):
+        return _xml_cloud_candidates(text, provider_rules)
+    return _regex_cloud_candidates(text, provider_rules)
+
+def _is_android_context(ctx: object) -> bool:
+    """云/SaaS 识别只对 Android APK 证据生效；缺 platform / 空串按 android 兼容（同 registry 兜底）。"""
+    return str(getattr(ctx, "platform", "android") or "android").strip().lower() == "android"
 
 
 class BackendCredentialAnalyzer(BaseAnalyzer):
@@ -75,16 +625,29 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
         patterns, where, evidence = self._load_rules()
-        if not patterns:
+        # 非 Android 上下文：云规则为空即不扫云候选、不枚举仅云新增读取，legacy 路径照旧。
+        provider_rules = self._load_cloud_provider_rules() if _is_android_context(ctx) else []
+        if not patterns and not provider_rules:
             logger.info("[%s] 无可用后端凭据规则，跳过", self.name)
             return result
-
-        # value -> (title, source, location)
+        provider_rule_map = {r.provider_id: r for r in provider_rules}
+        # legacy: value -> (title, source, location)，保首条（行为不变）
         hits: dict[str, tuple[str, str, str]] = {}
+        # 云/SaaS：脱敏分组值 -> 有上限的确定性出现引用
+        cloud_hits: _CloudHits = {}
         _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
+        cloud_dex_lost = False
         for s in dex_strings:
-            self._scan_text(s, "dex", "dex_strings", patterns, hits)
-        resource_coverage = self._scan_resources(ctx, patterns, hits)
+            truncated, exhausted = self._scan_text(
+                s, "dex", "dex_strings", patterns, hits, provider_rules=provider_rules, cloud_hits=cloud_hits
+            )
+            cloud_dex_lost = cloud_dex_lost or truncated or exhausted
+        if cloud_dex_lost:
+            # DEX 云超字符预算 / 单文本候选上限遗漏：属 DEX 覆盖缺口，不记资源预算；单组引用上限不在此列。
+            result.meta["dex_strings_truncated"] = True
+        resource_coverage = self._scan_resources(
+            ctx, patterns, hits, provider_rules=provider_rules, cloud_hits=cloud_hits
+        )
         # 只写实际发生的覆盖缺口；缺失键即「没发生过这类缺口」（见 core/coverage.py 的约定）。
         # ★键名写成字面量而非 coverage_meta_key(self.name, ...) 动态拼：meta_scan 契约要求
         #   「声明的键」与「代码里静态可见的写入」双向对齐，动态拼键会让扫描器只看到 <dynamic>、
@@ -99,15 +662,43 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
             elif suffix == "budget_exhausted":
                 result.meta["backend_credential_budget_exhausted"] = value
 
-        for value, (title, source, location) in sorted(hits.items()):
+        for value in sorted(hits.keys() | cloud_hits.keys()):
             try:
-                result.leads.append(self._build_lead(value, title, source, location, where, evidence))
+                if value not in cloud_hits:
+                    title, source, location = hits[value]
+                    result.leads.append(self._build_lead(value, title, source, location, where, evidence))
+                    continue
+                title, occurrences, counts = cloud_hits[value]
+                if sum(counts.values()) > len(occurrences):
+                    title += _CLOUD_REFS_CAPPED_NOTE.format(kept=len(occurrences))
+                pid = value.split(":", 1)[0]
+                prule = provider_rule_map.get(pid)
+                if prule:
+                    hit_where, cloud_evidence = prule.where_to_request, prule.evidence_to_obtain
+                else:
+                    hit_where, cloud_evidence = cloud_credential_provider_routing(pid)
+                # 仅精确键名 + 固定标记，归属与有效性未核：不与结构化 legacy 凭据同档。
+                refs = self._cloud_source_refs(value, occurrences)
+                result.leads.append(
+                    self._build_lead(
+                        value,
+                        title,
+                        refs[0].source,
+                        refs[0].location,
+                        hit_where,
+                        list(cloud_evidence),
+                        compliance=_CLOUD_COMPLIANCE,
+                        confidence=Confidence.MEDIUM,
+                        source_refs=refs,
+                    )
+                )
             except Exception:
                 logger.exception("[%s] 构建线索失败（已跳过）", self.name)
 
+        # 分组线索数（云候选按 provider:key 分组），不是不同凭据数。
         result.meta["backend_credential_count"] = len(result.leads)
         if result.leads:
-            logger.info("[%s] 抠出硬编码后端/管理凭据 %d 条（高敏）", self.name, len(result.leads))
+            logger.info("[%s] 硬编码后端/管理凭据线索 %d 条（分组计数，高敏）", self.name, len(result.leads))
         return result
 
     def _scan_text(
@@ -117,18 +708,70 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
         location: str,
         patterns: list[_Pattern],
         hits: dict[str, tuple[str, str, str]],
-    ) -> None:
-        """从一段文本抽硬编码凭据，去重累积。绝不抛。"""
-        if not text or not _ANCHOR_RE.search(text):
-            return
+        provider_rules: list[CloudProviderRule] | None = None,
+        cloud_hits: _CloudHits | None = None,
+    ) -> tuple[bool, bool]:
+        """从一段文本抽硬编码凭据，去重累积。返回 (超云扫描字符预算而跳过云检测, 云候选/节点上限遗漏证据)。绝不抛。"""
+        if not text:
+            return False, False
+        if _ANCHOR_RE.search(text):
+            try:
+                for p in patterns:
+                    for m in p.regex.finditer(text):
+                        value = self._extract_value(p, m)
+                        if value:
+                            hits.setdefault(value, (p.title, source, location))
+            except Exception:
+                logger.exception("[%s] 扫描文本失败：%s", self.name, location)
+        if provider_rules and cloud_hits is not None:
+            return self._scan_cloud_provider_text(text, source, location, provider_rules, cloud_hits)
+        return False, False
+
+    def _scan_cloud_provider_text(
+        self,
+        text: str,
+        source: str,
+        location: str,
+        provider_rules: list[CloudProviderRule],
+        cloud_hits: _CloudHits,
+    ) -> tuple[bool, bool]:
+        """按精确厂商前缀上下文配置键名提取固定脱敏云/SaaS凭据标记，保留有上限的确定性出现引用。绝不抛。
+
+        返回 (DEX 超字符预算跳过, 候选/节点上限遗漏证据)。单组引用上限只截断输出，不算遗漏。
+        """
         try:
-            for p in patterns:
-                for m in p.regex.finditer(text):
-                    value = self._extract_value(p, m)
-                    if value:
-                        hits.setdefault(value, (p.title, source, location))
+            low_loc = location.lower()
+            if source == "resource" and not _is_plaintext_cloud_resource(low_loc):
+                return False, False
+            if len(text) > _MAX_CLOUD_SCAN_CHARS:
+                return source == "dex", False
+            candidates, exhausted = _select_cloud_candidates(text, source, low_loc, provider_rules)
+            for rule, matched_key, raw_val in candidates:
+                canonical_key = matched_key.strip().lower()
+                redacted_hit = format_cloud_provider_hit(rule.provider_id, canonical_key, raw_val)
+                title = f"{rule.label}（精确上下文配置键：{canonical_key}，未验证归属）"
+                _title, occurrences, counts = cloud_hits.setdefault(redacted_hit, (title, [], {}))
+                # 序号只依赖 (source, location) 内出现次序，与原值及 APK 成员列举顺序无关。
+                n = counts.get((source, location), 0) + 1
+                counts[(source, location)] = n
+                ref = (source, location, n)
+                if len(occurrences) < _MAX_CLOUD_REFS_PER_HIT:
+                    occurrences.append(ref)
+                    continue
+                # 超上限：保留排序最小的 N 条；出现已全部计入 counts，渲染时据此在标题注明截断，不记覆盖缺口。
+                worst = max(occurrences)
+                if ref < worst:
+                    occurrences[occurrences.index(worst)] = ref
+            return False, exhausted
         except Exception:
-            logger.exception("[%s] 扫描文本失败：%s", self.name, location)
+            logger.exception("[%s] 扫描云凭据配置失败：%s", self.name, location)
+            return False, False
+
+    @staticmethod
+    def _cloud_source_refs(value: str, occurrences: list[tuple[str, str, int]]) -> list[Evidence]:
+        """每条保留引用一条证据：(source, location, 同位置序号)，与原值无关、排序确定。"""
+        snippet = truncate(value, 120)
+        return [Evidence(source=s, location=loc, snippet=f"{snippet} #{n}") for s, loc, n in sorted(occurrences)]
 
     @staticmethod
     def _extract_value(p: _Pattern, m: re.Match[str]) -> str:
@@ -146,28 +789,56 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
         return m.group(0)
 
     def _scan_resources(
-        self, ctx: "AnalysisContext", patterns: list[_Pattern], hits: dict[str, tuple[str, str, str]]
+        self,
+        ctx: "AnalysisContext",
+        patterns: list[_Pattern],
+        hits: dict[str, tuple[str, str, str]],
+        provider_rules: list[CloudProviderRule] | None = None,
+        cloud_hits: _CloudHits | None = None,
     ) -> dict[str, int]:
-        """扫描 APK 内文本资源（H5/JS/json/配置里的硬编码凭据）。绝不抛。"""
+        """扫描 APK 内文本资源（H5/JS/json/配置里的硬编码凭据）。绝不抛。
+
+        先按既有 legacy 过滤器与顺序扫描（预算不变），再用剩余预算扫仅云检测器新增的明文资源。
+        """
         try:
             files = [p for p in ctx.list_files() if isinstance(p, str)]
         except Exception:
             logger.exception("[%s] 读取 list_files 失败", self.name)
             return {"list_failed": 1}
+        cloud_rules = provider_rules if provider_rules and cloud_hits is not None else None
+        legacy_files: list[str] = []
+        cloud_only_files: list[str] = []
+        for path in files:
+            if is_text_resource(path, suffixes=TEXT_RESOURCE_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES):
+                legacy_files.append(path)
+            elif cloud_rules and _is_cloud_only_resource(path.lower()):
+                cloud_only_files.append(path)
         total = 0
         read_failed = 0
         oversize = 0
         budget_hit = False
-        for path in files:
+        for legacy, path in [(True, p) for p in legacy_files] + [(False, p) for p in cloud_only_files]:
             if total >= _MAX_TOTAL_RESOURCE_BYTES:
                 # 达到总预算＝剩余资源根本没看，必须向下游暴露这个缺口。
                 budget_hit = True
                 logger.warning("[%s] 文本资源扫描达总预算，停止", self.name)
                 break
-            if not is_text_resource(
-                path, suffixes=TEXT_RESOURCE_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
-            ):
-                continue
+            if not legacy:
+                # 仅云新增路径：读前用中央目录声明大小拦截，查不到/非法即保守跳过，绝不先膨胀再判长。
+                try:
+                    declared = ctx.declared_size(path)
+                except Exception:
+                    declared = None
+                    logger.exception("[%s] 读取资源声明大小失败：%s", self.name, path)
+                if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
+                    read_failed += 1
+                    continue
+                if declared > _MAX_RESOURCE_BYTES:
+                    oversize += 1
+                    continue
+                if declared > _MAX_TOTAL_RESOURCE_BYTES - total:
+                    budget_hit = True
+                    continue
             try:
                 data = ctx.read_file(path)
             except Exception:
@@ -175,19 +846,45 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                 read_failed += 1
                 logger.exception("[%s] 读取资源失败：%s", self.name, path)
                 continue
+            if data is None and not legacy:
+                # 仅云已准入读取返回 None＝没读到，计读失败；b"" 是成功读到的空文件，不记。
+                read_failed += 1
+                logger.warning("[%s] 读取资源返回空值：%s", self.name, path)
+                continue
             if not data:
                 continue  # 空文件不是覆盖缺口，静默跳过
-            if len(data) > _MAX_RESOURCE_BYTES:
+            if not legacy:
+                # 实际返回字节一律计入预算（即便读后超限被跳过），防声明大小失真。
+                total += len(data)
+                if len(data) > _MAX_RESOURCE_BYTES:
+                    oversize += 1
+                    continue
+                if total > _MAX_TOTAL_RESOURCE_BYTES:
+                    budget_hit = True
+                    continue
+            elif len(data) > _MAX_RESOURCE_BYTES:
                 # 超大资源被整个跳过，是覆盖缺口而非「未命中」。
                 oversize += 1
                 continue
-            total += len(data)
+            else:
+                total += len(data)
             text = (
                 data.decode("utf-8", errors="replace")
                 if isinstance(data, (bytes, bytearray))
                 else str(data)
             )
-            self._scan_text(text, "resource", path, patterns, hits)
+            if legacy:
+                _truncated, exhausted = self._scan_text(
+                    text, "resource", path, patterns, hits, provider_rules=provider_rules, cloud_hits=cloud_hits
+                )
+            elif cloud_rules and cloud_hits is not None:
+                # 仅云：不跑 legacy 规则，避免扩展 legacy 扫描面。
+                _truncated, exhausted = self._scan_cloud_provider_text(
+                    text, "resource", path, cloud_rules, cloud_hits
+                )
+            else:
+                exhausted = False
+            budget_hit = budget_hit or exhausted
 
         return {
             key: value
@@ -207,17 +904,21 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
         location: str,
         where: str,
         evidence: list[str],
+        *,
+        compliance: str = _COMPLIANCE,
+        confidence: Confidence = Confidence.HIGH,
+        source_refs: list[Evidence] | None = None,
     ) -> Lead:
-        ev = Evidence(source=source, location=location, snippet=truncate(value, 120))
+        refs = source_refs or [Evidence(source=source, location=location, snippet=truncate(value, 120))]
         return Lead(
             category=LeadCategory.BACKEND_CREDENTIAL,
             value=value,
             subject=None,
             where_to_request=where,
             evidence_to_obtain=list(evidence),
-            confidence=Confidence.HIGH,
-            source_refs=[ev],
-            notes=f"{_COMPLIANCE}（{title}）",
+            confidence=confidence,
+            source_refs=refs,
+            notes=f"{compliance}（{title}）",
             advice="建议调证",
         )
 
@@ -254,3 +955,6 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                 )
             )
         return patterns, where, evidence
+
+    def _load_cloud_provider_rules(self) -> list[CloudProviderRule]:
+        return load_cloud_credential_providers()
