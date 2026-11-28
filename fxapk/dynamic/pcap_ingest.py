@@ -21,7 +21,6 @@ import logging
 import math
 import socket
 import struct
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,6 +30,24 @@ from fxapk.core import runtime_inventory as _inv
 # ★同包相对导入：runtime_evidence 是纯函数模块、不 import 任何兄弟模块，
 #   所以这条边永远不会成环（它是判据的叶子，谁都能引它、它谁都不引）。
 from . import runtime_evidence
+
+# 低层离线帧解码与来源标签助手已拆到叶子子模块；原名再导出，保留 pcap_ingest.<name> 调用/patch 面。
+from ._pcap_attribution import (  # noqa: F401 — re-export
+    _SOURCE,
+    _UNATTRIBUTED_SOURCE,
+    _aggregate_source,
+    _endpoint_source,
+)
+from ._pcap_wire import (  # noqa: F401 — re-export
+    _iter_frames,
+    _iter_pcapng,
+    _parse_ipv4,
+    _parse_ipv6,
+    _parse_tcp,
+    _parse_udp,
+    _pcapng_if_tsresol,
+    _strip_link,
+)
 from fxapk.core.atomic import atomic_write_text
 from fxapk.core.models import (
     DOWNGRADE_SNI_MASQUERADE,
@@ -67,15 +84,6 @@ META_WRITE_CATEGORIES = {
     'capture_signals': 'signal',
 }
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
-
-_SOURCE = "runtime-pcap"
-
-#: 做过 UID 归因、且结论是「不属于目标应用」时改钉的来源。仍是 runtime*（``is_runtime_seen``
-#: 不变、报告照常标"运行时出现"），但不在 :data:`fxapk.core.models.OBSERVED_CONTACT_SOURCES`
-#: 里，故 ``is_runtime_contact`` 为假、不会渲染成"已抓到通信的确认 C2"。
-#: 与 ``dynamic.merge._RUNTIME_DERIVED_SOURCE`` 同值同义——那边管的是合成/写串的来源，
-#: 这边管的是**归因否定**的来源，两条降档通道汇到同一档。
-_UNATTRIBUTED_SOURCE = "runtime-derived"
 
 #: 公开别名。``capture`` 在 UID 归因产出后要按同一组常量重标已建好的端点证据
 #: （见 ``capture._annotate_runtime_endpoints``）——跨模块比对来源标签必须共用常量，
@@ -459,29 +467,6 @@ def _apply_inventory_attribution_projection(meta: dict, target_ips: list[str]) -
         )
 
 
-def _endpoint_source(proto: str, ip: str, port: object, app_attr: dict[str, dict] | None) -> str:
-    """按 UID 归因结果决定该远端证据的来源标签。
-
-    ★三态，不是两态——与 :func:`_attr_block` 同一条哲学（「没做归因」≠「做了归因、结论是否」）：
-
-    - **没有归因表**（未采 socket 快照）→ 维持 ``runtime-pcap``。工具连这个问题都没问过，
-      属信息缺失，不因缺信息反向降档，否则等于把"不知道"写成"不是"。
-    - **有归因表但该远端不在其中** → 同上，维持原样。
-    - **有归因表且明确判定 ``is_target_app`` 不为真** → 降为 ``runtime-derived``。
-      这是**否定证据**，不是缺失：工具已经算出这条流不属于目标应用（unattributed / 属他进程 /
-      仅 probable），此时若仍按 observed-contact 渲染，就是把别的应用的流量说成本样本实连。
-
-    ★这条降档存在的理由（2026-08-12 实证）：同一次全设备抓包并入两个样本的报告后，
-      工具已判 ``is_target_app=false`` 的流量在报告中仍显示为"已抓到通信的确认 C2"；
-      同批次另有一处把 ``unattributed`` 的 17 个包写成"命中 0"，一处把 24 个端点里
-      18 个 ``unattributed`` 的一律给了 contact。三次同源，根因都在**来源标签不带归因结论**。
-    """
-    # ★判据本身在 runtime_evidence（唯一真源），本函数只负责把 verdict 映射成来源标签。
-    #   此前判据在这里与 capture 各写一份、靠注释同步——同一份 pcap 经不同路径得到相反结论。
-    verdict = runtime_evidence.verdict_for_endpoint(app_attr, proto, ip, port)
-    return _UNATTRIBUTED_SOURCE if runtime_evidence.is_denied(verdict) else _SOURCE
-
-
 def _sni_carriers(summary: PcapSummary) -> dict[str, set[str]]:
     """SNI 域名 → 承载它的归因键（``proto/ip:port``）集合。
 
@@ -500,27 +485,6 @@ def _sni_carriers(summary: PcapSummary) -> dict[str, set[str]]:
             carriers.setdefault(name, set()).add(f"{re_.proto}/{re_.ip}:{re_.port}")
     return carriers
 
-
-def _aggregate_source(carriers: set[str] | None, app_attr: dict[str, dict] | None) -> str:
-    """按**一组**承载连接的归因结果，决定该证据的来源标签。
-
-    用在两类被聚合的对象上：SNI 域名（承载 = 出现过该 SNI 的全部远端）与按裸 IP 折叠的端点
-    （承载 = 该 IP 的全部端口）。与 :func:`_endpoint_source` 同为三态，只是判据从单个远端
-    变成集合：
-
-    - 无归因表 / 没有承载连接（DNS 查询名）→ 维持 ``runtime-pcap``。
-    - 任一承载端点确属目标应用 → 维持。目标确实连过，哪怕别的进程也连了同一个名字/同一台机器。
-    - 有承载端点未被归因（不在表内）→ 维持。缺信息不反向降档，同 :func:`_endpoint_source` 第 2 态。
-    - 全部承载端点都被归因、且无一属目标 → 降为 ``runtime-derived``。
-
-    ★域名不是归因表的键，但不能因此一概按无法归因处理：SNI 是**某条具体连接**里的字段，
-      那条连接有 ``proto/ip:port``、查得到归因。此前域名侧固定钉 ``runtime-pcap``，
-      于是同一条被判非目标的连接，IP 侧降了档、它的 SNI 域名却仍渲染成"已抓到通信"。
-    ★按裸 IP 折叠的端点同理：只看首个被迭代到的端口，结论会随 flow 顺序摇摆。
-    """
-    # ★同上：量词在 runtime_evidence 里定义一次，这里只做 verdict → 来源标签的映射。
-    verdict = runtime_evidence.verdict_for_carriers(app_attr, carriers or ())
-    return _UNATTRIBUTED_SOURCE if runtime_evidence.is_denied(verdict) else _SOURCE
 
 # TLS GREASE 值（JA3 计算须剔除）：0x0a0a, 0x1a1a, …, 0xfafa。
 _GREASE = {(b << 8) | b for b in range(0x0A, 0x100, 0x10)}
@@ -709,215 +673,6 @@ def parse_pcap_bytes(data: bytes) -> PcapSummary:
         summ.parse_status = "truncated"
         summ.error = "capture truncated mid-file (a record/block claims more bytes than present)"
     return summ
-
-
-# ---------------------------------------------------------------------------
-# 帧迭代：经典 pcap + pcapng（best-effort）
-# ---------------------------------------------------------------------------
-
-
-def _iter_frames(data: bytes, diag: dict[str, object] | None = None) -> Iterator[tuple[float, int, bytes]]:
-    if len(data) < 24:
-        return
-    magic = data[:4]
-    # 经典 pcap 有微秒(a1b2c3d4 / d4c3b2a1)与纳秒(a1b23c4d / 4d3cb2a1)两种精度魔数,
-    # 小数字段除数不同:µs→1e6、ns→1e9。混用会让 observed_at 偏移最多近千秒。
-    if magic == b"\xa1\xb2\xc3\xd4":
-        endian, frac_div = ">", 1e6
-    elif magic == b"\xa1\xb2\x3c\x4d":
-        endian, frac_div = ">", 1e9
-    elif magic == b"\xd4\xc3\xb2\xa1":
-        endian, frac_div = "<", 1e6
-    elif magic == b"\x4d\x3c\xb2\xa1":
-        endian, frac_div = "<", 1e9
-    elif magic == b"\x0a\x0d\x0d\x0a":
-        yield from _iter_pcapng(data, diag)
-        return
-    else:
-        logger.info("[pcap] 非 pcap/pcapng（magic=%s），跳过", magic.hex())
-        return
-    linktype = struct.unpack(endian + "I", data[20:24])[0]
-    off = 24
-    n = len(data)
-    while off + 16 <= n:
-        ts_sec, ts_usec_or_nsec, incl, _orig = struct.unpack(endian + "IIII", data[off : off + 16])
-        off += 16
-        if incl < 0 or off + incl > n:
-            if diag is not None:  # 记录声明字节数超出实际 = 文件中途截断（有效头、非坏 magic）
-                diag["truncated"] = True
-            break
-        frame = data[off : off + incl]
-        off += incl
-        yield (float(ts_sec) + ts_usec_or_nsec / frac_div, linktype, frame)
-
-
-def _pcapng_if_tsresol(idb_body: bytes, endian: str) -> float:
-    """从 IDB 选项解析 if_tsresol(code 9) → 时间戳除数。缺省 1e6（微秒）。
-
-    值字节 v：MSB=0 → 10^(v&0x7f) 秒的负幂（如 v=6→µs=1e6、v=9→ns=1e9）；MSB=1 → 2^(v&0x7f)。
-    没有它就默认微秒——旧代码对所有 EPB 硬编码 /1e6，遇纳秒(if_tsresol=9)的 pcapng 会把时间戳放大 1000×，
-    与 socket 时间线形成假「已知冲突」、把本应 confirmed 的五元组归因误降级。
-    """
-    # IDB body: linktype(2) reserved(2) snaplen(4) 之后是 options(TLV: code(2) len(2) value 4字节对齐)。
-    opt = 8
-    while opt + 4 <= len(idb_body):
-        code, length = struct.unpack(endian + "HH", idb_body[opt : opt + 4])
-        opt += 4
-        if code == 0:  # opt_endofopt
-            break
-        if code == 9 and length >= 1:  # if_tsresol
-            v = idb_body[opt]
-            return float(2 ** (v & 0x7F)) if (v & 0x80) else float(10 ** (v & 0x7F))
-        opt += (length + 3) & ~3  # 4 字节对齐
-    return 1e6
-
-
-def _iter_pcapng(data: bytes, diag: dict[str, object] | None = None) -> Iterator[tuple[float, int, bytes]]:
-    """最小 pcapng：按 section 跟踪字节序 + 每接口 linktype/if_tsresol，产出 Enhanced/Simple Packet Block 的帧。"""
-    n = len(data)
-    if n < 12:
-        return
-    endian = "<"  # 占位，遇首个 SHB 即按其 byte-order magic 重定
-    linktypes: list[int] = []
-    tsresols: list[float] = []
-    off = 0
-    while off + 8 <= n:
-        # SHB 的 block type 0x0A0D0D0A 字节序无关（回文）——每遇 SHB 重定本 section 字节序 + 重置接口表
-        # （pcapng 允许多 section 用不同字节序；旧代码只在首个 SHB 判一次，后续异序 section 被误解或停止）。
-        if data[off : off + 4] == b"\x0a\x0d\x0d\x0a":
-            if off + 12 > n:
-                if diag is not None:
-                    diag["truncated"] = True
-                break
-            endian = "<" if data[off + 8 : off + 12] == b"\x4d\x3c\x2b\x1a" else ">"
-            linktypes = []
-            tsresols = []
-        btype, blen = struct.unpack(endian + "II", data[off : off + 8])
-        if blen < 12 or off + blen > n:
-            if diag is not None and off + blen > n:  # 块长越界=中途截断（blen<12 是坏块结构，非截断，不误标）
-                diag["truncated"] = True
-            break
-        body = data[off + 8 : off + blen - 4]
-        if btype == 0x00000001:  # IDB: linktype(2) reserved(2) snaplen(4) options...
-            if len(body) >= 2:
-                linktypes.append(struct.unpack(endian + "H", body[:2])[0])
-                tsresols.append(_pcapng_if_tsresol(body, endian))
-        elif btype == 0x00000006:  # EPB: interface_id(4) ts_hi(4) ts_lo(4) caplen(4) origlen(4) data
-            if len(body) >= 20:
-                if_id, ts_hi, ts_lo, caplen, _orig = struct.unpack(endian + "IIIII", body[:20])
-                # 非法 interface_id（越界或尚无 IDB）= malformed 块：跳过，不借用接口 0 的 linktype/tsresol 误解。
-                # linktypes/tsresols 逐 IDB 成对追加，len 一致，故 if_id 合法即两者都可安全索引。
-                if if_id < len(linktypes):
-                    frame = body[20 : 20 + caplen]
-                    yield (((ts_hi << 32) | ts_lo) / tsresols[if_id], linktypes[if_id], frame)
-        elif btype == 0x00000003:  # Simple Packet Block：无时间戳 → 0.0（下游按 <=0 = 未知处理，不当真时刻）
-            lt = linktypes[0] if linktypes else 1
-            if len(body) >= 4:
-                yield (0.0, lt, body[4:])
-        off += blen
-
-
-# ---------------------------------------------------------------------------
-# 链路层 → IP → L4
-# ---------------------------------------------------------------------------
-
-
-def _strip_link(linktype: int, frame: bytes) -> tuple[int | None, bytes]:
-    """剥链路层，返回 (ethertype, ip_payload)。ethertype 0x0800=IPv4 0x86dd=IPv6。"""
-    if linktype == 1:  # Ethernet
-        if len(frame) < 14:
-            return None, b""
-        et = struct.unpack("!H", frame[12:14])[0]
-        payload = frame[14:]
-        while et == 0x8100 and len(payload) >= 4:  # 802.1Q VLAN
-            et = struct.unpack("!H", payload[2:4])[0]
-            payload = payload[4:]
-        return et, payload
-    if linktype in (101, 12, 14):  # RAW IP
-        if not frame:
-            return None, b""
-        ver = frame[0] >> 4
-        return (0x0800 if ver == 4 else 0x86DD if ver == 6 else None), frame
-    if linktype == 113:  # Linux SLL（v1，16 字节头）
-        if len(frame) < 16:
-            return None, b""
-        return struct.unpack("!H", frame[14:16])[0], frame[16:]
-    if linktype == 276:  # Linux SLL2（-i any 在 libpcap>=1.10 / tcpdump>=4.99 下的产物，20 字节头）
-        if len(frame) < 20:
-            return None, b""
-        # SLL2：protocol(EtherType) 在头部 offset 0，IP 载荷从 offset 20 起。
-        return struct.unpack("!H", frame[0:2])[0], frame[20:]
-    if linktype == 0:  # BSD loopback
-        if len(frame) < 4:
-            return None, b""
-        fam = struct.unpack("=I", frame[:4])[0]
-        return (0x0800 if fam == 2 else 0x86DD), frame[4:]
-    return None, b""
-
-
-def _parse_ipv4(b: bytes) -> tuple[int, str, str, bytes] | None:
-    """解析 IPv4 头，返回 ``(protocol, src, dst, L4 载荷)``。
-
-    ★载荷必须按头里的 ``total_length`` 截断，不能一路切到帧尾：抓包工具会在 IP 数据之后
-    追加自己的元数据（PCAPdroid 的 ``dump_extensions`` 就在帧尾附 UID/包名），那段字节
-    若继续喂给 TCP/TLS 解析，碰上 ``0x16`` 开头就会被读成 ClientHello，解出**伪 SNI**。
-    实测样本里目标的 30124/30139 后端因此被绑上了 zhihu.com / bilibili.com。  # leak-scan: allow SNI 伪装判据说明：借用的知名域名是被冒用方，非本方资产
-
-    ``total_length`` 不可信（小于头长，或大于实际字节）时退回按实际字节切——宁可少截
-    也不能因为一个坏字段把整包丢掉。
-    """
-    if len(b) < 20:
-        return None
-    ihl = (b[0] & 0x0F) * 4
-    if ihl < 20 or len(b) < ihl:
-        return None
-    total_length = struct.unpack("!H", b[2:4])[0]
-    end = total_length if ihl <= total_length <= len(b) else len(b)
-    return b[9], socket.inet_ntoa(b[12:16]), socket.inet_ntoa(b[16:20]), b[ihl:end]
-
-
-def _parse_ipv6(b: bytes) -> tuple[int, str, str, bytes] | None:
-    """解析 IPv6 头，返回 ``(next-header, src, dst, L4 载荷)``；扩展头从简（非 6/17 即跳过）。
-
-    与 IPv4 同理按 ``payload_length`` 截断——见 :func:`_parse_ipv4` 的说明。
-    """
-    if len(b) < 40:
-        return None
-    src = socket.inet_ntop(socket.AF_INET6, b[8:24])
-    dst = socket.inet_ntop(socket.AF_INET6, b[24:40])
-    next_header = b[6]
-    payload_length = struct.unpack("!H", b[4:6])[0]
-    end = 40 + payload_length
-    # ★payload_length==0 只在 next-header 是 Hop-by-Hop(0) 时才可能是 Jumbogram
-    #   （RFC 2675：真实长度在逐跳选项里）。普通的零载荷 IPv6 包同样合法且常见，
-    #   把它一律当 Jumbogram 退回全帧，等于又把抓包工具的帧尾元数据喂回给 L4 解析。
-    if payload_length == 0:
-        if next_header == 0:
-            end = len(b)          # 可能是 Jumbogram，本层不解扩展头，保守取全部
-        else:
-            end = 40              # 确实没有载荷
-    elif end > len(b):
-        end = len(b)              # 抓包截断或字段坏 → 退回实际字节
-    return next_header, src, dst, b[40:end]
-
-
-def _parse_tcp(b: bytes) -> tuple[int, int, int, int, bytes] | None:
-    if len(b) < 20:
-        return None
-    sport, dport = struct.unpack("!HH", b[:4])
-    seq = struct.unpack("!I", b[4:8])[0]  # 序列号：跨段 TLS 握手重组用
-    flags = b[13]  # TCP 标志字节（FIN/SYN/RST/PSH/ACK…）
-    off = (b[12] >> 4) * 4
-    if off < 20 or len(b) < off:
-        return sport, dport, seq, flags, b""
-    return sport, dport, seq, flags, b[off:]
-
-
-def _parse_udp(b: bytes) -> tuple[int, int, bytes] | None:
-    if len(b) < 8:
-        return None
-    sport, dport = struct.unpack("!HH", b[:4])
-    return sport, dport, b[8:]
 
 
 # ---------------------------------------------------------------------------
