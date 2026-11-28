@@ -10,10 +10,12 @@
 5. 既有 legacy 后端凭据（Basic-Auth / DB DSN / JDBC / AKIA / LTAI）工作流、HIGH 置信度与指导文案保持不变；
 6. 只认完整键值语法（JSON 完整键 + 字符串标量且保序处理重复键、TOML 经 tomllib 解析实际字段、
    assets 明文 XML 完整 <string>、整行引号字面量），编译资源（res/values、res/xml、AndroidManifest.xml）
-   不扫；同组键在单文本与单组上限内保留确定性 source_refs（单组引用上限 64 条，按 (source, location, 同位置序号)
-   排序取最小者，非不同凭据数；覆盖标记只置 1 不报遗漏条数）；
+   不扫；同组键保留有上限的确定性脱敏 source_refs（单组引用上限 64 条，按 (source, location, 同位置序号)
+   排序取最小者，非不同凭据数）；输入均已扫过而仅单组引用达上限属输出截断，只在该线索标题注明「来源引用已截断」，
+   不置全局覆盖键；覆盖标记只置 1 不报遗漏条数；
 7. 仅云新增资源读前按声明大小拦截（超单资源上限 / 未知大小 / 超剩余总预算均不读、记覆盖缺口），不扩展 legacy；
-   DEX 候选/引用上限只置 dex_strings_truncated，资源遗漏只置资源覆盖键，互不污染。
+   DEX 超字符预算 / 单文本候选上限只置 dex_strings_truncated，资源遗漏只置资源覆盖键，互不污染；
+8. 中性 .txt 首个非空行（允许 BOM）为 INI 式 [section] 头时按纯文本扫描，不当 JSON 数组；.json 严格不回退。
 """
 
 from __future__ import annotations
@@ -707,7 +709,8 @@ def test_capped_refs_deterministic_across_member_order(monkeypatch: pytest.Monke
         result = BackendCredentialAnalyzer().analyze(_Ctx(files=order, contents=data))
         assert [lead.value for lead in result.leads] == [marker]
         assert [(e.source, e.location, e.snippet) for e in result.leads[0].source_refs] == expected
-        assert result.meta["backend_credential_budget_exhausted"] == 1
+        assert "backend_credential_budget_exhausted" not in result.meta
+        assert "来源引用已截断：仅列确定性排序最小的 2 条" in result.leads[0].notes
         blob = json.dumps([e.snippet for e in result.leads[0].source_refs])
         assert "SYNTH" not in blob
 
@@ -772,11 +775,12 @@ def test_dex_and_resource_cap_coverage_do_not_cross_taint(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(bc_mod, "_MAX_CLOUD_REFS_PER_HIT", 1)
     dex_ref = BackendCredentialAnalyzer().analyze(_Ctx(dex=[dex_line, dex_line], files=list(res), contents=res))
-    assert dex_ref.meta["dex_strings_truncated"] is True
+    # 两条 DEX 串都已扫过，仅单组引用达上限：输出截断，不是 DEX / 资源覆盖缺口
+    assert "dex_strings_truncated" not in dex_ref.meta
     assert "backend_credential_budget_exhausted" not in dex_ref.meta
-    assert {lead.value for lead in dex_ref.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]",
-        "tencent_cloud:tencent_secret_key=[REDACTED]",
+    assert {lead.value: "来源引用已截断" in lead.notes for lead in dex_ref.leads} == {
+        "qiniu:qiniu_secret_key=[REDACTED]": True,
+        "tencent_cloud:tencent_secret_key=[REDACTED]": False,
     }
 
     monkeypatch.setattr(bc_mod, "_MAX_CLOUD_REFS_PER_HIT", 64)
@@ -784,6 +788,7 @@ def test_dex_and_resource_cap_coverage_do_not_cross_taint(monkeypatch: pytest.Mo
     dex_cand = BackendCredentialAnalyzer().analyze(
         _Ctx(dex=[dex_line + "\n" + dex_line], files=list(res), contents=res)
     )
+    # 单文本候选上限确实漏扫：仍是 DEX 覆盖缺口
     assert dex_cand.meta["dex_strings_truncated"] is True
     assert "backend_credential_budget_exhausted" not in dex_cand.meta
 
@@ -875,4 +880,103 @@ def test_json_duplicate_exact_fields_preserve_sources() -> None:
         ensure_ascii=False,
     )
     for secret in (val_a, val_b, val_c):
+        assert secret not in blob
+
+
+_REFS_CAPPED = "来源引用已截断"
+
+
+def test_ref_cap_after_full_scan_is_output_truncation_not_coverage() -> None:
+    assert bc_mod._MAX_CLOUD_REFS_PER_HIT == 64
+    qiniu_line = 'qiniu_secret_key = "SYNTH_INVALID_QINIU_SHORT_123456"'
+    tencent_val = "SYNTH_INVALID_CAP_VALID_VALUE_123456"
+    upyun_val = "SYNTH_INVALID_INI_SECTION_VALUE_22222"
+    qiniu_marker = "qiniu:qiniu_secret_key=[REDACTED]"
+    tencent_marker = "tencent_cloud:tencent_secret_key=[REDACTED]"
+    upyun_marker = "upyun:upyun_secret_key=[REDACTED]"
+
+    # 恰好 64 次：不截断
+    exact = BackendCredentialAnalyzer().analyze(_Ctx(dex=[qiniu_line] * 64))
+    assert len(exact.leads[0].source_refs) == 64
+    assert _REFS_CAPPED not in exact.leads[0].notes
+
+    # 65 条 DEX 串全部遍历：无全局 DEX 缺口，线索标题注明引用截断
+    dex_only = BackendCredentialAnalyzer().analyze(_Ctx(dex=[qiniu_line] * 65))
+    assert "dex_strings_truncated" not in dex_only.meta
+    assert "backend_credential_budget_exhausted" not in dex_only.meta
+    [dex_lead] = dex_only.leads
+    assert [e.snippet for e in dex_lead.source_refs] == [f"{qiniu_marker} #{n}" for n in range(1, 65)]
+    assert f"{_REFS_CAPPED}：仅列确定性排序最小的 64 条" in dex_lead.notes
+
+    # 仅资源：单文件 65 次（未达候选上限）不记资源预算；另一组不受影响
+    res = {
+        "assets/cap/many.txt": "\n".join([f'tencent_secret_key = "{tencent_val}"'] * 65).encode("utf-8"),
+        "assets/cap/one.txt": f'upyun_secret_key = "{upyun_val}"'.encode("utf-8"),
+    }
+    res_only = BackendCredentialAnalyzer().analyze(_Ctx(files=list(res), contents=res))
+    assert "backend_credential_budget_exhausted" not in res_only.meta
+    assert "dex_strings_truncated" not in res_only.meta
+    by_val = {lead.value: lead for lead in res_only.leads}
+    assert set(by_val) == {tencent_marker, upyun_marker}
+    assert len(by_val[tencent_marker].source_refs) == 64
+    assert _REFS_CAPPED in by_val[tencent_marker].notes
+    assert len(by_val[upyun_marker].source_refs) == 1
+    assert _REFS_CAPPED not in by_val[upyun_marker].notes
+
+    # DEX + 资源同组合计 70 次：两侧都不置全局缺口，按排序保留 40 条 DEX + 24 条资源
+    mixed_res = {"assets/cap/qiniu.txt": "\n".join([qiniu_line] * 30).encode("utf-8")}
+    mixed = BackendCredentialAnalyzer().analyze(
+        _Ctx(dex=[qiniu_line] * 40, files=list(mixed_res), contents=mixed_res)
+    )
+    assert "dex_strings_truncated" not in mixed.meta
+    assert "backend_credential_budget_exhausted" not in mixed.meta
+    [mixed_lead] = mixed.leads
+    sources = [e.source for e in mixed_lead.source_refs]
+    assert sources == ["dex"] * 40 + ["resource"] * 24
+    assert mixed_lead.source_refs[-1].snippet == f"{qiniu_marker} #24"
+    assert _REFS_CAPPED in mixed_lead.notes
+
+    blob = json.dumps(
+        [lead.notes for r in (dex_only, res_only, mixed) for lead in r.leads]
+        + [e.snippet for r in (dex_only, res_only, mixed) for lead in r.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    for secret in ("SYNTH_INVALID_QINIU_SHORT_123456", tencent_val, upyun_val):
+        assert secret not in blob
+
+
+def test_txt_leading_section_header_is_config_not_json_array() -> None:
+    section_val = "SYNTH_INVALID_TXT_SECTION_VALUE_11111"
+    array_val = "SYNTH_INVALID_TXT_JSON_ARRAY_2222222"
+    quoted_val = "SYNTH_INVALID_TXT_BAD_ARRAY_Q_333333"
+    object_val = "SYNTH_INVALID_TXT_BAD_ARRAY_O_444444"
+    literal_val = "SYNTH_INVALID_TXT_BAD_ARRAY_L_555555"
+    strict_val = "SYNTH_INVALID_JSON_SECTION_STRICT_66"
+    contents = {
+        # 前导 BOM + 空行后首个非空行为 [section]，末行 [footer] 以 ] 收尾：仍按纯文本整行字面量
+        "assets/config/sectioned.txt": (
+            b"\xef\xbb\xbf" + f'\n[cloud.prod]\nupyun_secret_key = "{section_val}"\n[footer]\n'.encode("utf-8")
+        ),
+        # 合法 JSON 数组 .txt：仍走 JSON
+        "assets/config/array.txt": json.dumps([{"qiniu_secret_key": array_val}]).encode("utf-8"),
+        # 首元素为引号 / 对象 / JSON 字面量的畸形数组：不是 section 头，JSON 失败且不回退正则
+        "assets/config/bad_quoted.txt": f'["cloud"]\ntencent_secret_key = "{quoted_val}"\n]'.encode("utf-8"),
+        "assets/config/bad_object.txt": (
+            f'[{{"a": 1}},\naliyun_access_key_secret = "{object_val}"\n]'.encode("utf-8")
+        ),
+        "assets/config/bad_literal.txt": f'[true]\nrongcloud_app_secret = "{literal_val}"\n]'.encode("utf-8"),
+        # .json 严格：即便以 [section] 开头也不回退
+        "assets/config/sectioned.json": f'[cloud]\nagora_app_certificate = "{strict_val}"\n[footer]'.encode("utf-8"),
+    }
+    result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
+    assert {lead.value for lead in result.leads} == {
+        "upyun:upyun_secret_key=[REDACTED]",
+        "qiniu:qiniu_secret_key=[REDACTED]",
+    }
+    assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
+        "upyun:upyun_secret_key=[REDACTED]": ["assets/config/sectioned.txt"],
+        "qiniu:qiniu_secret_key=[REDACTED]": ["assets/config/array.txt"],
+    }
+    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    for secret in (section_val, array_val, quoted_val, object_val, literal_val, strict_val):
         assert secret not in blob
