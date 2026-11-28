@@ -85,13 +85,21 @@ def url_host_tld_ok(host: str) -> bool:
 logger = logging.getLogger(__name__)
 
 _MAX_RULE_BYTES: int = 256 * 1024
+_MAX_PSL_BYTES: int = 512 * 1024
 _MAX_RULE_ENTRIES: int = 256
 _ALLOWED_PROVIDER_ROLES: frozenset[str] = frozenset({"cdn", "waf", "object_storage"})
 _DNS_LABEL_RE: re.Pattern[str] = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _SNAPSHOT_RULE_FILE: str = "cdn_provider_snapshot.yaml"
 _PRIVATE_RULE_FILE: str = "private_suffix_providers.yaml"
 _CANONICAL_PROVIDERS_FILE: str = "providers.yaml"
+_PSL_FILE: str = "public_suffix_list.dat"
+_PSL_PRIVATE_BEGIN: str = "// ===BEGIN PRIVATE DOMAINS==="
+_PSL_PRIVATE_END: str = "// ===END PRIVATE DOMAINS==="
 
+try:
+    import idna as _idna
+except ImportError:
+    _idna = None
 
 @dataclass(frozen=True, slots=True)
 class ProviderSuffixMatch:
@@ -276,6 +284,41 @@ def _build_snapshot_rules() -> tuple[_SnapshotSuffixRule, ...]:
                 )
             )
 
+    curated = snapshot.get("curated_suffixes")
+    if isinstance(curated, list):
+        if len(entries) + len(curated) > _MAX_RULE_ENTRIES:
+            return ()
+        for item in curated:
+            if not isinstance(item, dict):
+                continue
+            raw_suffix = item.get("suffix")
+            provider_name = item.get("provider")
+            role = item.get("role")
+            source_id = item.get("source_id")
+            if (
+                not isinstance(raw_suffix, str)
+                or not isinstance(provider_name, str)
+                or not provider_name.strip()
+                or not isinstance(role, str)
+                or role not in _ALLOWED_PROVIDER_ROLES
+                or not isinstance(source_id, str)
+                or not source_id.strip()
+            ):
+                continue
+            norm_suffix = _normalize_host(raw_suffix.lstrip("."))
+            if not norm_suffix or norm_suffix in seen_suffixes:
+                continue
+            seen_suffixes.add(norm_suffix)
+            rules.append(
+                _SnapshotSuffixRule(
+                    suffix=norm_suffix,
+                    provider=provider_name.strip(),
+                    role=role,
+                    source_id=source_id.strip(),
+                    provenance_urls=(),
+                )
+            )
+
     rules.sort(key=lambda r: (-r.suffix.count("."), -len(r.suffix), r.suffix, r.source_id))
     return tuple(rules)
 
@@ -425,3 +468,231 @@ def provider_suffix_label(host: str) -> ProviderSuffixMatch | None:
             )
 
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _PrivateSuffixRules:
+    exact: frozenset[tuple[str, ...]]
+    wildcard_tails: frozenset[tuple[str, ...]]
+    wildcard_patterns: tuple[tuple[str, ...], ...]
+    exceptions: frozenset[tuple[str, ...]]
+
+
+_EMPTY_PSL_RULES = _PrivateSuffixRules(frozenset(), frozenset(), (), frozenset())
+
+
+def _normalize_idna_label(label: str) -> str | None:
+    """规整单个 DNS 标签：ASCII 直检，非 ASCII 优先经 idna（不可用时退回 stdlib idna）。"""
+    if not label:
+        return None
+    if label.isascii():
+        lowered = label.lower()
+        return lowered if _DNS_LABEL_RE.fullmatch(lowered) else None
+    try:
+        if _idna is not None:
+            ascii_label = _idna.encode(label, uts46=True).decode("ascii").lower()
+        else:
+            ascii_label = label.encode("idna").decode("ascii").lower()
+    except (UnicodeError, ValueError):
+        return None
+    return ascii_label if _DNS_LABEL_RE.fullmatch(ascii_label) else None
+
+
+def _normalize_psl_host(host: str) -> tuple[str, ...] | None:
+    """规整 PSL 查询主机名为小写 ASCII DNS 标签元组（支持 IDNA，最多剥除单个末点）。"""
+    if not isinstance(host, str) or not host:
+        return None
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in host):
+        return None
+    if any(ch in "/:@?#" for ch in host):
+        return None
+    raw = host[:-1] if host.endswith(".") else host
+    if not raw or raw.startswith(".") or raw.endswith(".") or ".." in raw:
+        return None
+    raw_labels = raw.split(".")
+    if len(raw_labels) < 2:
+        return None
+    labels: list[str] = []
+    total_len = len(raw_labels) - 1
+    for lbl in raw_labels:
+        norm = _normalize_idna_label(lbl)
+        if norm is None:
+            return None
+        total_len += len(norm)
+        if total_len > 253:
+            return None
+        labels.append(norm)
+    return tuple(labels)
+
+
+def _parse_psl_private_rule(line: str) -> tuple[str, tuple[str, ...]] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("//"):
+        return None
+    token = stripped.split()[0]
+    is_exception = token.startswith("!")
+    body = token[1:] if is_exception else token
+    if not body or body.startswith(".") or body.endswith(".") or ".." in body:
+        return None
+    raw_labels = body.split(".")
+    if len(raw_labels) < 2:
+        return None
+
+    labels: list[str] = []
+    total_len = len(raw_labels) - 1
+    for lbl in raw_labels:
+        if lbl == "*":
+            if is_exception:
+                return None
+            total_len += 1
+            if total_len > 253:
+                return None
+            labels.append("*")
+            continue
+        norm = _normalize_idna_label(lbl)
+        if norm is None:
+            return None
+        total_len += len(norm)
+        if total_len > 253:
+            return None
+        labels.append(norm)
+
+    rule_labels = tuple(labels)
+    if is_exception:
+        return ("exception", rule_labels)
+    if "*" not in rule_labels:
+        return ("exact", rule_labels)
+    if rule_labels[0] == "*" and "*" not in rule_labels[1:]:
+        return ("wildcard_tail", rule_labels[1:])
+    return ("wildcard_pattern", rule_labels)
+
+
+def _parse_psl_private_section(raw: bytes) -> _PrivateSuffixRules:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        logger.warning("PSL 私有段解码失败（%s）：rules/%s", type(exc).__name__, _PSL_FILE)
+        return _EMPTY_PSL_RULES
+
+    exact: set[tuple[str, ...]] = set()
+    wildcard_tails: set[tuple[str, ...]] = set()
+    wildcard_patterns: list[tuple[str, ...]] = []
+    seen_patterns: set[tuple[str, ...]] = set()
+    exceptions: set[tuple[str, ...]] = set()
+
+    found_begin = False
+    found_end = False
+    in_private = False
+
+    for line in text.splitlines():
+        marker = line.strip()
+        if marker == _PSL_PRIVATE_BEGIN:
+            if found_begin:
+                logger.warning("PSL 私有段存在重复起始标记：rules/%s", _PSL_FILE)
+                return _EMPTY_PSL_RULES
+            found_begin = True
+            in_private = True
+            continue
+        if marker == _PSL_PRIVATE_END:
+            if not in_private or found_end:
+                logger.warning("PSL 私有段结束标记异常：rules/%s", _PSL_FILE)
+                return _EMPTY_PSL_RULES
+            in_private = False
+            found_end = True
+            continue
+        if not in_private:
+            continue
+
+        parsed = _parse_psl_private_rule(line)
+        if parsed is None:
+            continue
+        kind, rule_labels = parsed
+        if kind == "exact":
+            exact.add(rule_labels)
+        elif kind == "wildcard_tail":
+            wildcard_tails.add(rule_labels)
+        elif kind == "exception":
+            exceptions.add(rule_labels)
+        elif rule_labels not in seen_patterns:
+            seen_patterns.add(rule_labels)
+            wildcard_patterns.append(rule_labels)
+
+    if not (found_begin and found_end):
+        logger.warning("PSL 私有段起止标记不完整：rules/%s", _PSL_FILE)
+        return _EMPTY_PSL_RULES
+
+    return _PrivateSuffixRules(
+        exact=frozenset(exact),
+        wildcard_tails=frozenset(wildcard_tails),
+        wildcard_patterns=tuple(wildcard_patterns),
+        exceptions=frozenset(exceptions),
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_psl_private_rules() -> _PrivateSuffixRules:
+    """经 importlib.resources 有界二进制读取（<=512 KiB）PSL 私有段。"""
+    try:
+        resource = importlib.resources.files("fxapk") / "rules" / _PSL_FILE
+        with resource.open("rb") as fh:
+            raw = fh.read(_MAX_PSL_BYTES + 1)
+    except FileNotFoundError:
+        logger.warning("PSL 文件不存在：rules/%s", _PSL_FILE)
+        return _EMPTY_PSL_RULES
+    except (OSError, ModuleNotFoundError) as exc:
+        logger.warning("定位/读取 PSL 资源失败（%s）：rules/%s", type(exc).__name__, _PSL_FILE)
+        return _EMPTY_PSL_RULES
+
+    if len(raw) > _MAX_PSL_BYTES:
+        logger.warning("PSL 文件超过上限（> %d 字节）：rules/%s", _MAX_PSL_BYTES, _PSL_FILE)
+        return _EMPTY_PSL_RULES
+
+    return _parse_psl_private_section(raw)
+
+
+def _match_psl_private_boundary(
+    labels: tuple[str, ...], rules: _PrivateSuffixRules
+) -> tuple[str, str | None] | None:
+    n = len(labels)
+    for start in range(n - 1):
+        tail = labels[start:]
+        if tail in rules.exceptions:
+            return (".".join(tail[1:]), ".".join(tail))
+
+    for length in range(n, 1, -1):
+        candidate = labels[n - length:]
+        matched = (
+            candidate in rules.exact
+            or candidate[1:] in rules.wildcard_tails
+            or (
+                bool(rules.wildcard_patterns)
+                and any(
+                    len(pat) == length
+                    and all(p == "*" or p == c for p, c in zip(pat, candidate))
+                    for pat in rules.wildcard_patterns
+                )
+            )
+        )
+        if matched:
+            suffix = ".".join(candidate)
+            registrable = ".".join(labels[n - length - 1:]) if n > length else None
+            return (suffix, registrable)
+
+    return None
+
+
+def private_suffix_boundary(host: str) -> tuple[str, str | None] | None:
+    """离线、纯函数的 PSL 私有后缀边界计算。
+
+    仅读取 ``public_suffix_list.dat`` 中 ``===BEGIN PRIVATE DOMAINS===`` 至
+    ``===END PRIVATE DOMAINS===`` 私有段（有界二进制读取 <= 512 KiB），按 PSL 规范做
+    最长标签精确/通配/异常匹配：
+    - 未命中私有段规则或输入非法时返回 ``None``；
+    - 命中时返回 ``(private_suffix, registrable_domain)``，若主机名本身即私有后缀
+      （左侧无更多标签）则 ``registrable_domain`` 为 ``None``；
+    - 不返回租户身份或归属，不改动全局 TLD 判定集合（``BARE_STRICT_TLDS`` / ``URL_HOST_TLDS``）。
+    """
+    labels = _normalize_psl_host(host)
+    if labels is None:
+        return None
+    return _match_psl_private_boundary(labels, _load_psl_private_rules())

@@ -4,3 +4,7 @@ include examples/ui-plan.example.json
 include tools/TOOLCHAIN.md
 include tools/TOOLCHAIN.en.md
 include tools/toolchain-requirements.txt
+include fxapk/rules/public_suffix_list.dat
+include fxapk/rules/MPL-2.0.txt
+include fxapk/rules/cdncheck-MIT.txt
+include fxapk/rules/THIRD_PARTY_NOTICES.md

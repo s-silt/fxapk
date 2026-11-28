@@ -62,9 +62,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import io
 import logging
+import os
 import re
 import token
 import tokenize
@@ -1148,7 +1150,90 @@ def scan_diff(diff_text: str, *, source_root: "Path | None" = None) -> list[Find
                 domain_text = None if tokenized is None else tokenized.get(1, "")
         findings.extend(_scan_line(line, path, line_no, domain_text=domain_text))
     findings.extend(_bulk_exemption_findings(iter_exemptions(diff_text)))
+    pinned = _pinned_diff_paths(diff_text)
+    if pinned:
+        findings = [f for f in findings if not (f.rule == "domain" and f.path in pinned)]
     return findings
+
+
+#: 精确钉住的第三方数据文件（仓库相对路径 → 原始字节 SHA256）。只对这两份文件、只在
+#: 字节完全吻合时过滤 ``domain`` finding；其余判据照常。证明不成立即回到普通域名判据。
+_PINNED_DOMAIN_FILES: dict[str, str] = {
+    "fxapk/rules/public_suffix_list.dat":
+        "1031f51ef0e253ed7fb74c5864232068a27c7456b52890df0a8c1ba837a812e4",
+    "fxapk/rules/MPL-2.0.txt":
+        "66a3107d5ad6a058aab753eaac2047ccb2ed0e39465dd0fe5844da3e300d5172",
+}
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_PIN_HUNK_RE = re.compile(r"@@ -0,0 \+1(?:,(?P<count>\d+))? @@\n")
+_NO_EOL_MARKER = "\\ No newline at end of file"
+
+
+def _pin_matches(rel: str, data: bytes) -> bool:
+    expected = _PINNED_DOMAIN_FILES.get(rel)
+    return expected is not None and hashlib.sha256(data).hexdigest() == expected
+
+
+def _pinned_diff_paths(diff_text: str) -> frozenset[str]:
+    """diff 中可证明为钉住文件完整原字节的新文件路径；任何歧义都不给证明。"""
+    lines = re.findall(r"[^\n]*\n|[^\n]+", diff_text)
+    targets = [_DIFF_TARGET_RE.match(line.rstrip("\r\n")) for line in lines]
+    proven: set[str] = set()
+    for rel in _PINNED_DOMAIN_FILES:
+        hits = [i for i, t in enumerate(targets) if t is not None and t.group("path") == rel]
+        if len(hits) != 1:
+            continue
+        i = hits[0]
+        if lines[i] != f"+++ b/{rel}\n" or i < 1 or lines[i - 1] != "--- /dev/null\n":
+            continue
+        hunk = _PIN_HUNK_RE.fullmatch(lines[i + 1]) if i + 1 < len(lines) else None
+        if hunk is None:
+            continue
+        count = int(hunk.group("count") or "1")
+        start = i + 2
+        body = lines[start:start + count]
+        if count < 1 or len(body) != count or not all(b.startswith("+") for b in body):
+            continue
+        end = start + count
+        content = [b[1:] for b in body]
+        if end < len(lines) and lines[end].rstrip("\n") == _NO_EOL_MARKER:
+            if not content[-1].endswith("\n"):
+                continue
+            content[-1] = content[-1][:-1]
+            end += 1
+        elif not content[-1].endswith("\n"):
+            continue
+        # 到下一个文件头之前不许再有任何 + 行（否则会被归到本路径名下）。
+        nxt = next((j for j in range(end, len(lines)) if targets[j] is not None), len(lines))
+        if any(line.startswith("+") for line in lines[end:nxt]):
+            continue
+        # iter_added_lines 用 splitlines 切行；切法不一致即归属可能错位，不给证明。
+        region = "".join(lines[i - 1:nxt])
+        if region.splitlines(True) != lines[i - 1:nxt]:
+            continue
+        try:
+            data = "".join(content).encode("utf-8")
+        except UnicodeEncodeError:
+            logger.debug("[leakscan] 钉住文件 diff 内容无法按 UTF-8 编码，不给证明")
+            continue
+        if _pin_matches(rel, data):
+            proven.add(rel)
+    return frozenset(proven)
+
+
+def _pinned_full_path(path: Path, data: bytes) -> bool:
+    """全树模式：路径必须是仓库内精确相对身份（链上无符号链接）且字节即钉住原字节。"""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        absolute = Path(os.path.abspath(path))
+        resolved = path.resolve(strict=True)
+        if os.path.normcase(str(absolute)) != os.path.normcase(str(resolved)):
+            return False
+        rel = resolved.relative_to(_REPO_ROOT.resolve()).as_posix()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return _pin_matches(rel, data)
 
 
 #: 递归全树扫描时整个跳过的目录名（编译缓存 / 虚拟环境 / 构建产物，全是派生物）。
@@ -1224,14 +1309,17 @@ def scan_paths(
     findings: list[Finding] = []
     for path in expand_paths(paths, errors):
         try:
-            text = path.read_bytes().decode("utf-8", errors="replace")
+            data = path.read_bytes()
         except OSError as exc:
             message = f"读不到文件（{type(exc).__name__}），未扫描：{path}"
             if errors is not None:
                 errors.append(message)
             logger.warning("[leakscan] %s", message)
             continue
-        findings.extend(scan_text(text, path.as_posix()))
+        file_findings = scan_text(data.decode("utf-8", errors="replace"), path.as_posix())
+        if _pinned_full_path(path, data):
+            file_findings = [f for f in file_findings if f.rule != "domain"]
+        findings.extend(file_findings)
     return findings
 
 
