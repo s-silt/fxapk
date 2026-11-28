@@ -154,3 +154,131 @@ def test_tar_budget_rejects_cumulative_overrun_after_exact_limit(
         assert reader.read(3) == b"def"
         with pytest.raises(ValueError, match="decompression budget"):
             reader.read(2)
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "is_dir", "orig_name", "required_root"),
+    [
+        ("pkg-1.0.0/PKG-INFO", False, None, "pkg-1.0.0"),
+        ("pkg-1.0.0/src/pkg/", True, None, "pkg-1.0.0"),
+        ("pkg-1.0.0.dist-info/METADATA", False, "pkg-1.0.0.dist-info/METADATA", None),
+        ("pkg/sub/", True, "pkg/sub/", None),
+    ],
+)
+def test_accepts_canonical_member_names(
+    raw_name: str, is_dir: bool, orig_name: str | None, required_root: str | None,
+) -> None:
+    assert (
+        verify_release_license._validate_member_name(
+            raw_name,
+            is_dir=is_dir,
+            orig_name=orig_name,
+            required_root=required_root,
+        )
+        == raw_name
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_name", "is_dir", "orig_name", "required_root"),
+    [
+        ("", False, None, None),
+        ("pkg/bad\x00name", False, None, None),
+        ("pkg\\PKG-INFO", False, None, None),
+        ("/pkg/PKG-INFO", False, None, None),
+        ("C:pkg/PKG-INFO", False, None, None),
+        ("pkg:alt/PKG-INFO", False, None, None),
+        ("pkg//PKG-INFO", False, None, None),
+        ("pkg/sub//", True, None, None),
+        ("pkg/./PKG-INFO", False, None, None),
+        ("pkg/../PKG-INFO", False, None, None),
+        ("pkg/PKG-INFO/", False, None, None),
+        ("pkg/PKG-INFO.", False, None, None),
+        ("pkg/PKG-INFO ", False, None, None),
+        ("pkg ./PKG-INFO", False, None, None),
+        ("pkg./PKG-INFO", False, None, None),
+        ("pkg/PKG-INFO", False, "pkg\\PKG-INFO", None),
+        ("other-1.0.0/PKG-INFO", False, None, "pkg-1.0.0"),
+    ],
+)
+def test_rejects_noncanonical_member_names(
+    raw_name: str, is_dir: bool, orig_name: str | None, required_root: str | None,
+) -> None:
+    with pytest.raises(ValueError):
+        verify_release_license._validate_member_name(
+            raw_name,
+            is_dir=is_dir,
+            orig_name=orig_name,
+            required_root=required_root,
+        )
+
+
+def test_sdist_rejects_invalid_member_name_before_filtering(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _StubMember:
+        name = "../outside"
+        size = 0
+
+        def isdir(self) -> bool:
+            return False
+
+        def isreg(self) -> bool:
+            raise AssertionError("name validation must run before filtering")
+
+    class _StubArchive:
+        def __enter__(self) -> _StubArchive:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def __iter__(self):
+            yield _StubMember()
+
+    monkeypatch.setattr(verify_release_license.gzip, "open", lambda *_, **__: io.BytesIO(b""))
+    monkeypatch.setattr(verify_release_license.tarfile, "open", lambda *_, **__: _StubArchive())
+
+    with pytest.raises(ValueError, match="non-canonical"):
+        verify_release_license.sdist_contents(Path("pkg-1.0.0.tar.gz"))
+
+
+def test_wheel_rejects_altered_or_case_ambiguous_member_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _StubZipInfo:
+        def __init__(self, filename: str, orig_filename: str) -> None:
+            self.filename = filename
+            self.orig_filename = orig_filename
+            self.external_attr = 0
+            self.file_size = 0
+
+        def is_dir(self) -> bool:
+            return self.filename.endswith("/")
+
+    class _StubZip:
+        entries: list[_StubZipInfo] = []
+
+        def __init__(self, *_: object) -> None:
+            pass
+
+        def __enter__(self) -> _StubZip:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def infolist(self) -> list[_StubZipInfo]:
+            return self.entries
+
+        def open(self, *_: object) -> io.BytesIO:
+            raise AssertionError("name validation must run before opening members")
+
+    monkeypatch.setattr(verify_release_license.zipfile, "ZipFile", _StubZip)
+
+    _StubZip.entries = [_StubZipInfo("pkg-1.0.0.dist-info/METADATA", "pkg-1.0.0.dist-info\\METADATA")]
+    with pytest.raises(ValueError, match="non-canonical"):
+        verify_release_license.wheel_contents(Path("pkg-1.0.0-py3-none-any.whl"))
+
+    _StubZip.entries = [
+        _StubZipInfo("pkg-1.0.0.dist-info/METADATA", "pkg-1.0.0.dist-info/METADATA"),
+        _StubZipInfo("pkg-1.0.0.dist-info/metadata", "pkg-1.0.0.dist-info/metadata"),
+    ]
+    with pytest.raises(ValueError, match="ambiguous"):
+        verify_release_license.wheel_contents(Path("pkg-1.0.0-py3-none-any.whl"))

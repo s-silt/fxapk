@@ -55,12 +55,52 @@ class _TarBudget(io.BufferedIOBase):
         return data
 
 
+def _validate_member_name(
+    raw_name: str,
+    *,
+    is_dir: bool,
+    orig_name: str | None = None,
+    required_root: str | None = None,
+) -> str:
+    if orig_name is not None and orig_name != raw_name:
+        raise ValueError(f"non-canonical archive member name: {raw_name!r}")
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name or ":" in raw_name:
+        raise ValueError(f"unsafe archive member name: {raw_name!r}")
+    if raw_name.startswith("/"):
+        raise ValueError(f"absolute archive member name: {raw_name!r}")
+    has_trailing_slash = raw_name.endswith("/")
+    if has_trailing_slash and not is_dir:
+        raise ValueError(f"non-directory member has trailing slash: {raw_name!r}")
+    trimmed = raw_name[:-1] if has_trailing_slash else raw_name
+    if not trimmed or trimmed.endswith("/"):
+        raise ValueError(f"non-canonical archive member name: {raw_name!r}")
+    parts = trimmed.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"non-canonical archive member name: {raw_name!r}")
+    if any(part != part.rstrip(" .") for part in parts):
+        raise ValueError(f"ambiguous archive member name: {raw_name!r}")
+    if required_root is not None and parts[0] != required_root:
+        raise ValueError(f"archive member outside expected root {required_root!r}: {raw_name!r}")
+    return raw_name
+
+
 def wheel_contents(path: Path) -> tuple[bytes, bytes]:
     prefix = path.name.removesuffix("-py3-none-any.whl") + ".dist-info"
     with zipfile.ZipFile(path) as archive:
         entries = archive.infolist()
         if len(entries) > MAX_MEMBERS:
             raise ValueError("wheel exceeds member count budget")
+        seen_folded: dict[str, str] = {}
+        for item in entries:
+            name = _validate_member_name(
+                item.filename,
+                is_dir=item.is_dir(),
+                orig_name=item.orig_filename,
+            )
+            folded = name.rstrip("/").casefold()
+            prior = seen_folded.setdefault(folded, name)
+            if prior != name:
+                raise ValueError(f"ambiguous archive member names: {prior!r} vs {name!r}")
 
         def read(name: str) -> bytes:
             members = [item for item in entries if item.filename == name]
@@ -77,19 +117,29 @@ def sdist_contents(path: Path) -> tuple[bytes, bytes]:
     prefix = path.name.removesuffix(".tar.gz")
     expected = (f"{prefix}/PKG-INFO", f"{prefix}/LICENSE")
     found: dict[str, bytes] = {}
+    seen_folded: dict[str, str] = {}
     with gzip.open(path, "rb") as stream, tarfile.open(fileobj=_TarBudget(stream), mode="r|") as archive:
         for count, member in enumerate(archive, start=1):
             if count > MAX_MEMBERS:
                 raise ValueError("sdist exceeds member count budget")
-            if member.name not in expected:
+            name = _validate_member_name(
+                member.name,
+                is_dir=member.isdir(),
+                required_root=prefix,
+            )
+            folded = name.rstrip("/").casefold()
+            prior = seen_folded.setdefault(folded, name)
+            if prior != name:
+                raise ValueError(f"ambiguous archive member names: {prior!r} vs {name!r}")
+            if name not in expected:
                 continue
-            if member.name in found or not member.isreg() or member.issparse():
-                raise ValueError(f"expected one regular {member.name}")
+            if name in found or not member.isreg() or member.issparse():
+                raise ValueError(f"expected one regular {name}")
             reader = archive.extractfile(member)
             if reader is None:
-                raise ValueError(f"could not read {member.name}")
+                raise ValueError(f"could not read {name}")
             with reader:
-                found[member.name] = _read_member(reader, member.size, member.name)
+                found[name] = _read_member(reader, member.size, name)
     for name in expected:
         if name not in found:
             raise ValueError(f"expected one regular {name}")
