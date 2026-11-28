@@ -20,7 +20,12 @@
    多行值不当完整字面量，重复选项每次出现均保留，缺 section 头或无法识别的行整份放弃；
 10. JSON/TOML 超解析器递归深度属实际未扫到的输入：资源记 backend_credential_budget_exhausted、DEX 记
     dex_strings_truncated，与语法畸形（放弃但不置覆盖键）及单组引用输出截断区分；
-11. ConfigKeys 受保护云键值缺失 / 空 / 纯空白时不产脱敏候选标记。
+11. ConfigKeys 受保护云键值缺失 / 空 / 纯空白时不产脱敏候选标记；
+12. 打包源码与非配置文档（.js/.mjs/.cjs/.jsx/.ts/.tsx/.yaml/.yml/.html/.htm/.csv）不是云配置输入：不跑整行正则 / 启发式，
+    仅云新增路径读前即排除，legacy 照旧；显式 JSON / .properties / .env / INI 配置仍命中；
+13. JSON 数值 token 映射为非字符串固定哨兵（不转换、不作候选）：超长整数兄弟节点不致整份放弃或置覆盖键，
+    保留严格数值语法校验、NaN/Infinity 拒绝与真实嵌套递归超限覆盖；
+14. INI section 名窄语法：含空白等不合窄字符集的 section 名（configparser 接受）刻意整份放弃。
 """
 
 from __future__ import annotations
@@ -1132,3 +1137,169 @@ def test_config_keys_protected_cloud_key_absent_or_blank_value_emits_no_marker()
     )
     assert present_val not in blob
     assert present_val[:6] not in blob
+
+
+def test_packaged_source_and_yaml_documents_are_not_cloud_config_input() -> None:
+    legacy_basic_js = "Authorization: Basic " + base64.b64encode(b"admin:LegacyPass123").decode("ascii")
+    legacy_basic_html = "Authorization: Basic " + base64.b64encode(b"ops:KpqwzxMnnv319").decode("ascii")
+    code_val = "SYNTH_INVALID_CODE_HELP_STRING_11111"
+    yaml_val = "SYNTH_INVALID_YAML_DOC_BLOCK_2222222"
+    html_val = "SYNTH_INVALID_HTML_DOC_SNIPPET_66666"
+    csv_val = "SYNTH_INVALID_CSV_ROW_SNIPPET_777777"
+    json_val = "SYNTH_INVALID_EXPLICIT_JSON_CFG_33333"
+    props_val = "SYNTH_INVALID_EXPLICIT_PROPS_CFG_4444"
+    env_val = "SYNTH_INVALID_EXPLICIT_ENV_CFG_888888"
+    raw_ini_val = "SYNTH_INVALID_RAW_QUALIFIED_INI_55555"
+    # 代码里的帮助文本：内部行恰为整行完整键值字面量
+    code_help = f'const HELP = `\nqiniu_secret_key = "{code_val}"\n`;\n'
+    # YAML 文档块：注释示例与实际映射行均为完整键值形态
+    yaml_doc = f'# example:\n#   upyun_secret_key: "{yaml_val}"\nupyun_secret_key: "{yaml_val}"\n'
+    # HTML / CSV 非配置文档片段：含整行键值与 <string> 片段，均不应触发云检测
+    html_doc = (
+        f'<script>\naliyun_access_key_secret = "{html_val}"\n</script>\n'
+        f'<string name="aliyun_access_key_secret">{html_val}</string>\n'
+    )
+    csv_doc = f'key,value\nagora_app_certificate = "{csv_val}"\n'
+    contents = {
+        **{f"assets/www/help{suffix}": code_help for suffix in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".TSX")},
+        "assets/www/legacy.js": f"{code_help}{legacy_basic_js}\n",
+        "assets/www/legacy.html": f"{html_doc}<!-- {legacy_basic_html} -->\n",
+        "assets/www/page.html": html_doc,
+        "assets/www/snippet.HTM": html_doc,
+        "assets/data/export.csv": csv_doc,
+        "assets/docs/sample.yaml": yaml_doc,
+        "assets/docs/sample.yml": yaml_doc,
+        # res/raw-<qualifier>/ 中：.js/.html/.htm/.csv 命中既有 legacy TEXT_RESOURCE_SUFFIXES（照旧读取但不触发云检测）；
+        # .ts/.yaml/.yml 既不在 legacy 资格内也不属仅云配置，读前即排除
+        "res/raw-v24/help.js": code_help,
+        "res/raw-v24/help.ts": code_help,
+        "res/raw-zh/doc.yaml": yaml_doc,
+        "res/raw-zh/doc.yml": yaml_doc,
+        "res/raw-v24/page.html": html_doc,
+        "res/raw-zh/snippet.htm": html_doc,
+        "res/raw-v24/export.csv": csv_doc,
+        # 显式受支持配置正例
+        "assets/config/cloud.json": json.dumps({"aliyun_access_key_secret": json_val}),
+        "assets/config/cloud.properties": f'tencent_secret_key = "{props_val}"\n',
+        "assets/config/cloud.env": f'huaweicloud_sdk_sk = "{env_val}"\n',
+        "res/raw-v24/cloud.ini": f'[cloud]\nrongcloud_app_secret = "{raw_ini_val}"\n',
+    }
+    data = {p: t.encode("utf-8") for p, t in contents.items()}
+    ctx = _Ctx(files=list(contents), contents=data)
+    result = BackendCredentialAnalyzer().analyze(ctx)
+    assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
+        "Basic admin:LegacyPass123": ["assets/www/legacy.js"],
+        "Basic ops:KpqwzxMnnv319": ["assets/www/legacy.html"],
+        "aliyun:aliyun_access_key_secret=[REDACTED]": ["assets/config/cloud.json"],
+        "tencent_cloud:tencent_secret_key=[REDACTED]": ["assets/config/cloud.properties"],
+        "huawei_cloud:huaweicloud_sdk_sk=[REDACTED]": ["assets/config/cloud.env"],
+        "rongcloud:rongcloud_app_secret=[REDACTED]": ["res/raw-v24/cloud.ini"],
+    }
+    for legacy_admitted in (
+        "res/raw-v24/help.js",
+        "res/raw-v24/page.html",
+        "res/raw-zh/snippet.htm",
+        "res/raw-v24/export.csv",
+    ):
+        assert legacy_admitted in ctx.reads
+    for excluded in (
+        "res/raw-v24/help.ts",
+        "res/raw-zh/doc.yaml",
+        "res/raw-zh/doc.yml",
+    ):
+        assert excluded not in ctx.reads
+    assert "res/raw-v24/cloud.ini" in ctx.reads
+    # legacy 资源照旧读取（顺序在仅云资源之前）
+    assert ctx.reads.index("assets/www/legacy.js") < ctx.reads.index("res/raw-v24/cloud.ini")
+    assert ctx.reads.index("assets/www/legacy.html") < ctx.reads.index("res/raw-v24/cloud.ini")
+    for key in (
+        "backend_credential_budget_exhausted",
+        "backend_credential_read_failed",
+        "backend_credential_oversize_skipped",
+    ):
+        assert key not in result.meta
+    blob = json.dumps(
+        [lead.value + lead.notes for lead in result.leads]
+        + [e.snippet for lead in result.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    for secret in (code_val, yaml_val, html_val, csv_val, json_val, props_val, env_val, raw_ini_val):
+        assert secret not in blob
+
+
+def test_json_numeric_tokens_never_candidates_and_do_not_drop_document() -> None:
+    sibling_val = "SYNTH_INVALID_JSON_NUMERIC_SIBLING_11"
+    num_sibling_val = "SYNTH_INVALID_JSON_NUM_KEY_SIBLING_44"
+    dex_val = "SYNTH_INVALID_DEX_NUMERIC_SIBLING_222"
+    nan_val = "SYNTH_INVALID_JSON_NAN_SIBLING_3333333"
+    bad_num_val = "SYNTH_INVALID_JSON_BAD_NUM_SIBLING_555"
+    # 哨兵本身非字符串，且超长整数不触发 CPython 默认 int 位数上限（4300）；夹具仅数 KB
+    long_int = "7" * 20
+    assert not isinstance(bc_mod._json_number_sentinel(long_int), str)
+    giant_int = "9" * 5000
+
+    def numeric_doc(key: str, val: str) -> str:
+        return (
+            '{"build": ' + giant_int + ', "ratio": -1.5e999, "' + key + '": "' + val + '", '
+            '"list": [' + giant_int + ", 0.25]}"
+        )
+
+    contents = {
+        "assets/config/numeric_sibling.json": numeric_doc("qiniu_secret_key", sibling_val),
+        # 合法 JSON 数值作为精确键值：整份文档正常解析，但数值本身不作候选、不转成字符串，同文档字符串兄弟键仍命中
+        "assets/config/numeric_value.json": (
+            '{"upyun_secret_key": '
+            + long_int
+            + ', "agora_app_certificate": '
+            + giant_int
+            + ', "tencent_secret_key": 1.5e300, "rongcloud_app_secret": "'
+            + num_sibling_val
+            + '"}'
+        ),
+        # 非法数值语法（前导零 / 缺小数位）与 NaN / Infinity 仍按严格 JSON 拒绝：整份放弃且不置覆盖键
+        "assets/config/bad_leading_zero.json": '{"aliyun_access_key_secret": "' + bad_num_val + '", "n": 01}',
+        "assets/config/bad_trailing_dot.json": '{"aliyun_access_key_secret": "' + bad_num_val + '", "n": 1.}',
+        "assets/config/nan.json": '{"aliyun_access_key_secret": "' + nan_val + '", "x": NaN}',
+        "assets/config/inf.json": '{"aliyun_access_key_secret": "' + nan_val + '", "x": -Infinity}',
+    }
+    result = BackendCredentialAnalyzer().analyze(
+        _Ctx(
+            dex=[numeric_doc("huaweicloud_sdk_sk", dex_val)],
+            files=list(contents),
+            contents={p: t.encode("utf-8") for p, t in contents.items()},
+        )
+    )
+    assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
+        "qiniu:qiniu_secret_key=[REDACTED]": ["assets/config/numeric_sibling.json"],
+        "rongcloud:rongcloud_app_secret=[REDACTED]": ["assets/config/numeric_value.json"],
+        "huawei_cloud:huaweicloud_sdk_sk=[REDACTED]": ["dex_strings"],
+    }
+    assert "backend_credential_budget_exhausted" not in result.meta
+    assert "dex_strings_truncated" not in result.meta
+    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    for secret in (sibling_val, num_sibling_val, dex_val, nan_val, bad_num_val, long_int):
+        assert secret not in blob
+
+def test_ini_narrow_section_name_rejects_embedded_space_whole_document() -> None:
+    ok_val = "SYNTH_INVALID_INI_NARROW_SECTION_OK_1"
+    head_val = "SYNTH_INVALID_INI_SPACED_HEADER_22222"
+    mid_val = "SYNTH_INVALID_INI_SPACED_MID_DOC_33333"
+    contents = {
+        "assets/config/narrow.ini": f'[cloud.prod-1]\nqiniu_secret_key = "{ok_val}"\n',
+        # configparser 接受 [cloud prod]；本分析器窄语法刻意拒绝，整份放弃
+        "assets/config/spaced.ini": f'[cloud prod]\nupyun_secret_key = "{head_val}"\n',
+        # 后出现的含空白 section 名使前段合法选项随整份文档一并放弃
+        "assets/config/spaced_mid.ini": (
+            f'[cloud]\ntencent_secret_key = "{mid_val}"\n[cloud prod]\nagora_app_certificate = "{mid_val}"\n'
+        ),
+    }
+    result = BackendCredentialAnalyzer().analyze(
+        _Ctx(files=list(contents), contents={p: t.encode("utf-8") for p, t in contents.items()})
+    )
+    assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
+        "qiniu:qiniu_secret_key=[REDACTED]": ["assets/config/narrow.ini"],
+    }
+    assert "backend_credential_budget_exhausted" not in result.meta
+    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    for secret in (ok_val, head_val, mid_val):
+        assert secret not in blob

@@ -14,12 +14,18 @@ JDBC password、云 AccessKey。提取它们 = 对证物做取证分析，是「
   res/ 下除 res/raw/ 外的编译资源（res/values 字符串已编入 ARSC，res/xml 等为二进制 AXML）与
   AndroidManifest.xml 一律跳过，故 res/values/strings.xml 中的厂商键不在覆盖范围内。
 - 只认完整语法：JSON 经 json.loads（object_pairs_hook 保序处理重复键）取完整键 + 字符串标量（已知 .json
-  畸形不回退正则）；.toml 经标准库 tomllib 只取实际 TOML 字段（不扫多行字符串正文，畸形不回退正则）；
-  .xml 只认完整 ``<string name="键">值</string>``；.ini 与首个非空行（允许前导 BOM）恰为 INI 式 ``[section]`` 头的
-  .txt 按标准库 configparser 默认行语法（无插值）区分 section 头 / 实际选项 / 缩进续行：续行正文绝不抽取，被续行
-  延展的多行值不当完整字面量，重复选项每次实际出现均保留，缺 section 头或无法识别的行整份放弃、不回退正则；
-  其余纯文本后缀只认整行 ``键 = "值"`` 完整引号字面量；其余 .txt 与未知后缀/DEX 按内容形态中性路由（.json/.xml/.toml
-  仍严格解析，畸形不回退）。JS 属性读取、表达式、非字面量与不支持语法一律不判。输出只含固定脱敏标记，不含原值、前缀或长度。
+  畸形不回退正则）；JSON 数值 token 经 parse_int/parse_float 映射为固定哨兵、不做 int/float 转换、从不作候选（超长整数
+  不致整份放弃或误报覆盖完整），NaN/Infinity 仍拒绝；.toml 经标准库 tomllib 只取实际 TOML 字段（不扫多行字符串正文，
+  畸形不回退正则）；.xml 只认完整 ``<string name="键">值</string>``；.ini 与首个非空行（允许前导 BOM）恰为 INI 式
+  ``[section]`` 头的 .txt 按标准库 configparser 默认行语法（无插值）区分 section 头 / 实际选项 / 缩进续行：续行正文绝不
+  抽取，被续行延展的多行值不当完整字面量，重复选项每次实际出现均保留，缺 section 头或无法识别的行整份放弃、不回退正则；
+  section 名只认窄语法 ``[A-Za-z_][A-Za-z0-9_.-]{0,63}``，非 configparser 全语法：含空白、冒号、数字开头等不合该字符集
+  的 section 名（如 ``[cloud prod]``）不支持，出现即整份文档放弃；其余纯文本后缀（.cfg/.conf/.properties/.kv/.env）只认
+  整行 ``键 = "值"`` 完整引号字面量；其余 .txt 与未知后缀/DEX 按内容形态中性路由（.json/.xml/.toml 仍严格解析，畸形不
+  回退）。JS 属性读取、表达式、非字面量与不支持语法一律不判。输出只含固定脱敏标记，不含原值、前缀或长度。
+- 打包源码 / 非配置文档类资源（.js/.mjs/.cjs/.jsx/.ts/.tsx、.yaml/.yml 与 .html/.htm/.csv）不是受支持的云配置输入：
+  云检测器对其不跑整行正则或内容形态启发式，仅云新增路径（res/raw-<qualifier>/）读前即排除；不解析 JS/TS/YAML/HTML/CSV。
+  legacy 扫描及其资源顺序 / 预算不变（assets/ 等 legacy 资源照旧读取并跑 legacy 规则）。
 - 命中按 provider:key 分组为一条线索；source_refs 是有上限、按 (source, location, 序号) 确定性排序取最小者的
   脱敏出现引用，不是不同凭据，backend_credential_count 是分组线索数，也不是不同凭据数。
 - 覆盖键只记实际未扫到的输入：单文本候选/节点上限、JSON/TOML 超解析器递归深度（RecursionError）在 DEX 侧置
@@ -117,15 +123,24 @@ _PLAIN_CLOUD_SUFFIXES: tuple[str, ...] = (
     ".properties",
     ".kv",
     ".env",
+)
+# 打包源码 / 非配置文档类资源不是受支持的云配置输入：云检测器不读（仅云新增路径）、不跑整行正则或内容形态启发式。
+_UNSUPPORTED_CLOUD_SUFFIXES: tuple[str, ...] = (
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".jsx",
+    ".ts",
+    ".tsx",
     ".yaml",
     ".yml",
-    ".csv",
-    ".js",
     ".html",
     ".htm",
+    ".csv",
 )
 _XML_ASCII_WS = " \t\r\n"
 # INI 式 section 头（.txt 首个非空行判定与 INI 实际选项判定共用）：字母/下划线开头，无引号、空白、逗号、花括号。
+# 刻意窄于 configparser（其接受任意 [...]）：含空白、冒号、数字开头等不合该字符集的 section 名不支持，INI 内出现即整份放弃。
 _INI_SECTION_HEADER_RE = re.compile(r"\[[A-Za-z_][A-Za-z0-9_.-]{0,63}\]")
 _JSON_BARE_LITERALS: frozenset[str] = frozenset({"true", "false", "null"})
 _RES_RAW_DIR_RE = re.compile(r"^raw(?:-[a-z0-9]+(?:\+[a-z0-9]+)*)*$")
@@ -280,8 +295,12 @@ def _is_res_raw_resource(low_path: str) -> bool:
 
 
 def _is_plaintext_cloud_resource(low_path: str) -> bool:
-    """云检测器只扫打包明文：排除清单 AXML、二进制 ARSC 及 res/ 下非 res/raw[-qualifier]/ 的编译资源。"""
-    if low_path == "androidmanifest.xml" or low_path.endswith(".arsc"):
+    """云检测器只扫打包明文配置：排除清单 AXML、二进制 ARSC、JS/TS/YAML/HTML/HTM/CSV 源码与非配置文档及 res/ 下非 res/raw[-qualifier]/ 的编译资源。"""
+    if (
+        low_path == "androidmanifest.xml"
+        or low_path.endswith(".arsc")
+        or low_path.endswith(_UNSUPPORTED_CLOUD_SUFFIXES)
+    ):
         return False
     if low_path.startswith("res/"):
         return _is_res_raw_resource(low_path)
@@ -307,6 +326,16 @@ class _JsonObject:
 
     def __init__(self, pairs: list[tuple[str, object]]) -> None:
         self.pairs = pairs
+
+
+# JSON 数值从不作候选：固定哨兵代替 int/float 转换，超长整数不触发 int 位数上限 ValueError 而整份放弃。
+_JSON_NUMBER = object()
+
+
+def _json_number_sentinel(token: str) -> object:
+    """JSON 数值 token 一律映射为固定哨兵（不转换、不转字符串）；NaN/Infinity 仍由 parse_constant 拒绝。"""
+    del token
+    return _JSON_NUMBER
 
 
 def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
@@ -348,6 +377,8 @@ def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_Clo
 def _json_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
     """JSON 完整键 + 字符串标量候选；保序处理重复对象键、允许单个前导 UTF-8 BOM，超限或畸形 JSON 直接放弃，不回退正则。
 
+    数值 token 不转换（固定哨兵），从不作候选；NaN/Infinity 仍按畸形拒绝。
+
     返回 (候选, 是否因节点/候选上限遗漏证据)。
     """
     if len(text) > _MAX_CLOUD_SCAN_CHARS:
@@ -358,6 +389,8 @@ def _json_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_
         tree = json.loads(
             text,
             parse_constant=reject_nonfinite_json_constant,
+            parse_float=_json_number_sentinel,
+            parse_int=_json_number_sentinel,
             object_pairs_hook=_JsonObject,
         )
     except RecursionError:
@@ -434,7 +467,8 @@ def _ini_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_C
 
     逐行区分 section 头、``键 = 值`` / ``键: 值`` 实际选项与比所属选项缩进更深的续行（空行、整行注释不截断值）。
     只取未被续行延展的单行完整引号字面量选项，续行正文绝不抽取；重复选项每次实际出现均保留。缺 section 头、
-    section 头不合窄语法或无分隔符的行即畸形：整份放弃，不回退正则，不记覆盖缺口。候选超上限仍校验全文，畸形优先。
+    section 头不合窄语法（``[A-Za-z_][A-Za-z0-9_.-]{0,63}``，非 configparser 全语法，含空白、冒号、数字开头等不合该字符集的 section 名不支持）或无分隔符的行
+    即畸形：整份放弃，不回退正则，不记覆盖缺口。候选超上限仍校验全文，畸形优先。
     """
     if len(text) > _MAX_CLOUD_SCAN_CHARS:
         return [], False
