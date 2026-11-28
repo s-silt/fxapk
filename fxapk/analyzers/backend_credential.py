@@ -21,8 +21,11 @@ JDBC password、云 AccessKey。提取它们 = 对证物做取证分析，是「
   畸形不回退正则）；.xml 只认完整 ``<string name="键">值</string>``；.ini 与首个非空行（允许前导 BOM）恰为 INI 式
   ``[section]`` 头的 .txt 按标准库 configparser 默认行语法（无插值）区分 section 头 / 实际选项 / 缩进续行：续行正文绝不
   抽取，被续行延展的多行值不当完整字面量，重复选项每次实际出现均保留，缺 section 头或无法识别的行整份放弃、不回退正则；
+  选项名按原样（含引号）比较、不去引号，带引号的选项名不匹配注册表键；
   section 名只认窄语法 ``[A-Za-z_][A-Za-z0-9_.-]{0,63}``，非 configparser 全语法：含空白、冒号、数字开头等不合该字符集
-  的 section 名（如 ``[cloud prod]``）不支持，出现即整份文档放弃；其余纯文本后缀（.cfg/.conf/.properties/.kv/.env）只认
+  的 section 名（如 ``[cloud prod]``）不支持，出现即整份文档放弃；.properties 按逻辑行判定：物理行尾（去行尾回车后）奇数个
+  反斜杠即续到下一物理行，被续行延展的选项及其续行均不作字面量，# / ! 注释行不续行，偶数个反斜杠不续行，不解码转义；
+  其独立行与其余纯文本后缀（.cfg/.conf/.kv/.env）只认
   整行 ``键 = "值"`` 完整引号字面量；其余 .txt 与未知后缀/DEX 按内容形态中性路由（.json/.xml/.toml 仍严格解析，畸形不
   回退）。JS 属性读取、表达式、非字面量与不支持语法一律不判。输出只含固定脱敏标记，不含原值、前缀或长度。
 - 打包源码 / 非配置文档类资源（.js/.mjs/.cjs/.jsx/.ts/.tsx、.yaml/.yml 与 .html/.htm/.csv）不是受支持的云配置输入：
@@ -122,10 +125,11 @@ _NON_CREDENTIAL_LITERALS: frozenset[str] = frozenset(
 _PLAIN_CLOUD_SUFFIXES: tuple[str, ...] = (
     ".cfg",
     ".conf",
-    ".properties",
     ".kv",
     ".env",
 )
+_PROPERTIES_COMMENT_PREFIXES: tuple[str, ...] = ("#", "!")
+_PROPERTIES_WS = " \t\f"
 # 打包源码 / 非配置文档类资源不是受支持的云配置输入：云检测器不读（仅云新增路径）、不跑整行正则或内容形态启发式。
 _UNSUPPORTED_CLOUD_SUFFIXES: tuple[str, ...] = (
     ".js",
@@ -464,11 +468,47 @@ def _regex_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[
     return out, False
 
 
+def _properties_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
+    """.properties 候选：按逻辑行判定，只对未被续行延展的独立物理行做整行完整键值 fullmatch。
+
+    物理行尾（去行尾回车后）奇数个反斜杠即续到下一物理行；被续行延展的选项及其全部续行均不作字面量，
+    续行结束后的下一独立行照常判定。# / ! 开头的注释行不续行；偶数个反斜杠不续行；不解码转义、不拼接逻辑行。
+    """
+    lowered_text = text.lower()
+    active_rules = [r for r in rules if any(k.lower() in lowered_text for k in r.config_keys)]
+    if not active_rules:
+        return [], False
+    independent: list[str] = []
+    continuing = False
+    for line in text.split("\n"):
+        body = line[:-1] if line.endswith("\r") else line
+        odd_tail = (len(body) - len(body.rstrip("\\"))) % 2 == 1
+        if continuing:
+            continuing = odd_tail
+            continue
+        if body.lstrip(_PROPERTIES_WS).startswith(_PROPERTIES_COMMENT_PREFIXES):
+            continue
+        continuing = odd_tail
+        if not continuing:
+            independent.append(line)
+    out: _CloudCandidates = []
+    for rule in active_rules:
+        for line in independent:
+            m = rule.kv_regex.fullmatch(line)
+            if m is None or not _is_cloud_literal(rule, m.group("val")):
+                continue
+            if len(out) >= _MAX_CLOUD_CANDIDATES_PER_TEXT:
+                return out, True
+            out.append((rule, m.group("key"), m.group("val")))
+    return out, False
+
+
 def _ini_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:
     """INI 实际选项候选（.ini 与显式 ``[section]`` 头的 .txt），按标准库 configparser 默认行语法（无插值）判定。
 
     逐行区分 section 头、``键 = 值`` / ``键: 值`` 实际选项与比所属选项缩进更深的续行（空行、整行注释不截断值）。
-    只取未被续行延展的单行完整引号字面量选项，续行正文绝不抽取；重复选项每次实际出现均保留。缺 section 头、
+    只取未被续行延展的单行完整引号字面量选项，续行正文绝不抽取；重复选项每次实际出现均保留。选项名按原样（含引号）
+    比较、不去引号：带引号的选项名不匹配注册表键。缺 section 头、
     section 头不合窄语法（``[A-Za-z_][A-Za-z0-9_.-]{0,63}``，非 configparser 全语法，含空白、冒号、数字开头等不合该字符集的 section 名不支持）或无分隔符的行
     即畸形：整份放弃，不回退正则，不记覆盖缺口。候选超上限仍校验全文，畸形优先。
     """
@@ -507,7 +547,7 @@ def _ini_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_C
         if not in_section or not delims or min(delims) == 0:
             return [], False
         option_open = True
-        rule = key_rules.get(value[: min(delims)].rstrip().strip("\"'").lower())
+        rule = key_rules.get(value[: min(delims)].rstrip().lower())
         if rule is None:
             continue
         m = rule.kv_regex.fullmatch(line)
@@ -546,6 +586,8 @@ def _select_cloud_candidates(
             return _toml_cloud_candidates(text, provider_rules)
         if low_loc.endswith(".ini"):
             return _ini_cloud_candidates(text, provider_rules)
+        if low_loc.endswith(".properties"):
+            return _properties_cloud_candidates(text, provider_rules)
         if low_loc.endswith(_PLAIN_CLOUD_SUFFIXES):
             return _regex_cloud_candidates(text, provider_rules)
     body = text[1:] if text.startswith("\ufeff") else text
@@ -803,6 +845,11 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                 # 单个资源读失败不中断扫描，但要计数——读不到 ≠ 里面没有。
                 read_failed += 1
                 logger.exception("[%s] 读取资源失败：%s", self.name, path)
+                continue
+            if data is None and not legacy:
+                # 仅云已准入读取返回 None＝没读到，计读失败；b"" 是成功读到的空文件，不记。
+                read_failed += 1
+                logger.warning("[%s] 读取资源返回空值：%s", self.name, path)
                 continue
             if not data:
                 continue  # 空文件不是覆盖缺口，静默跳过

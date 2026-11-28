@@ -1413,3 +1413,111 @@ def test_manifest_reference_only_protected_cloud_keys_emit_nothing() -> None:
         assert name not in blob
     for token in ("2131755026", "7F0E0012", "synth_agora_cert", present_val, present_val[:6]):
         assert token not in blob
+
+
+def test_cloud_only_read_none_counts_read_failed_but_empty_file_and_legacy_none_do_not() -> None:
+    valid = "SYNTH_INVALID_CLOUD_ONLY_NONE_READ_111"
+    ok_cfg = f'qiniu_secret_key = "{valid}"\n'.encode("utf-8")
+    # gone_cfg：已准入（声明大小合法）但读取返回 None；empty_cfg：成功读到 b""；legacy_missing.txt：legacy 读到 None
+    files = ["assets/legacy_missing.txt", "res/raw-v24/gone_cfg", "res/raw-v24/empty_cfg", "res/raw-v24/ok_cfg"]
+    contents = {"res/raw-v24/empty_cfg": b"", "res/raw-v24/ok_cfg": ok_cfg}
+    ctx = _Ctx(files=files, contents=contents, sizes={"res/raw-v24/gone_cfg": 32})
+    result = BackendCredentialAnalyzer().analyze(ctx)
+    assert ctx.reads == files
+    assert [lead.value for lead in result.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
+    assert result.meta["backend_credential_read_failed"] == 1
+    assert "backend_credential_oversize_skipped" not in result.meta
+    assert "backend_credential_budget_exhausted" not in result.meta
+
+    # 对照：空文件与 legacy None 均不记读失败
+    control_files = ["assets/legacy_missing.txt", "res/raw-v24/empty_cfg", "res/raw-v24/ok_cfg"]
+    control = BackendCredentialAnalyzer().analyze(_Ctx(files=control_files, contents=contents))
+    assert [lead.value for lead in control.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
+    assert "backend_credential_read_failed" not in control.meta
+    blob = json.dumps([lead.value + lead.notes for lead in result.leads + control.leads], ensure_ascii=False)
+    assert valid not in blob
+
+
+def test_properties_backslash_continuation_lines_are_not_literals() -> None:
+    head_val = "SYNTH_INVALID_PROPS_CONT_HEAD_1111111"
+    cont_val = "SYNTH_INVALID_PROPS_CONT_LINE_2222222"
+    deep_val = "SYNTH_INVALID_PROPS_CONT_DEEP_3333333"
+    crlf_val = "SYNTH_INVALID_PROPS_CONT_CRLF_4444444"
+    indep_val = "SYNTH_INVALID_PROPS_INDEPENDENT_55555"
+    even_val = "SYNTH_INVALID_PROPS_EVEN_BACKSLASH_66"
+    comment_val = "SYNTH_INVALID_PROPS_AFTER_COMMENT_777"
+    contents = {
+        "assets/config/cloud.properties": (
+            # 被续行延展的选项本身及其续行都不是字面量
+            f'qiniu_secret_key = "{head_val}"\\\n'
+            "  tail\n"
+            "description = first \\\n"
+            f'upyun_secret_key = "{cont_val}"\n'
+            # 多级续行：中间行仍为奇数反斜杠，末级续行也不作字面量
+            "notes = a \\\n"
+            "  b \\\\\\\n"
+            f'aliyun_access_key_secret = "{deep_val}"\n'
+            # 续行结束后的独立行仍可判定
+            f'rongcloud_app_secret = "{indep_val}"\n'
+            # CRLF 行尾：去回车后按奇数反斜杠续行
+            "crlf = y \\\r\n"
+            f'huaweicloud_sdk_sk = "{crlf_val}"\r\n'
+            # 偶数个反斜杠不续行
+            "path = C:\\\\\n"
+            f'tencent_secret_key = "{even_val}"\n'
+            # 注释行即便以奇数反斜杠结尾也不续行
+            "# note \\\n"
+            f'agora_app_certificate = "{comment_val}"\n'
+        ).encode("utf-8"),
+    }
+    result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
+    assert {lead.value for lead in result.leads} == {
+        "rongcloud:rongcloud_app_secret=[REDACTED]",
+        "tencent_cloud:tencent_secret_key=[REDACTED]",
+        "agora:agora_app_certificate=[REDACTED]",
+    }
+    assert "backend_credential_budget_exhausted" not in result.meta
+    blob = json.dumps(
+        [lead.value + lead.notes for lead in result.leads]
+        + [e.snippet for lead in result.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    for secret in (head_val, cont_val, deep_val, crlf_val, indep_val, even_val, comment_val):
+        assert secret not in blob
+
+
+def test_ini_and_sectioned_txt_quoted_option_names_do_not_match_registry_keys() -> None:
+    q_ini_double = "SYNTH_INVALID_INI_QUOTED_DOUBLE_11111"
+    q_ini_single = "SYNTH_INVALID_INI_QUOTED_SINGLE_22222"
+    plain_ini = "SYNTH_INVALID_INI_UNQUOTED_PLAIN_3333"
+    q_txt = "SYNTH_INVALID_TXT_QUOTED_OPTION_44444"
+    plain_txt = "SYNTH_INVALID_TXT_UNQUOTED_OPTION_555"
+    cfg_quoted = "SYNTH_INVALID_CFG_QUOTED_KEY_CTRL_666"
+    contents = {
+        "assets/config/quoted.ini": (
+            "[cloud]\n"
+            f'"qiniu_secret_key" = "{q_ini_double}"\n'
+            f"'upyun_secret_key' = \"{q_ini_single}\"\n"
+            f'aliyun_access_key_secret = "{plain_ini}"\n'
+        ).encode("utf-8"),
+        "assets/config/quoted_section.txt": (
+            "[cloud.prod]\n"
+            f'"tencent_secret_key" = "{q_txt}"\n'
+            f'agora_app_certificate = "{plain_txt}"\n'
+        ).encode("utf-8"),
+        # 对照：其他纯文本后缀的通用整行正则策略不变，带引号键仍命中
+        "assets/config/quoted.cfg": f'"rongcloud_app_secret" = "{cfg_quoted}"\n'.encode("utf-8"),
+    }
+    result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
+    assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
+        "aliyun:aliyun_access_key_secret=[REDACTED]": ["assets/config/quoted.ini"],
+        "agora:agora_app_certificate=[REDACTED]": ["assets/config/quoted_section.txt"],
+        "rongcloud:rongcloud_app_secret=[REDACTED]": ["assets/config/quoted.cfg"],
+    }
+    blob = json.dumps(
+        [lead.value + lead.notes for lead in result.leads]
+        + [e.snippet for lead in result.leads for e in lead.source_refs],
+        ensure_ascii=False,
+    )
+    for secret in (q_ini_double, q_ini_single, plain_ini, q_txt, plain_txt, cfg_quoted):
+        assert secret not in blob
