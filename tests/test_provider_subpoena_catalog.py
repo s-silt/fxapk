@@ -133,13 +133,25 @@ def test_match_catalog_providers_rejects_embedded_alias(text: str) -> None:
 @pytest.mark.parametrize("text,pid", [
     ("Amazon EC2", "aws"),
     ("AWS 托管段", "aws"),
-    ("ec2-192-0-2-10.compute-1.amazonaws.com", "aws"),
     ("Microsoft   Azure", "microsoft_azure"),
     ("Cloudflare, Inc.", "cloudflare"),
     ("腾讯云（待核）", "tencent_cloud"),
 ])
 def test_match_catalog_providers_token_positives(text: str, pid: str) -> None:
     assert any(h["provider_id"] == pid for h in match_catalog_providers(text))
+
+
+_LABEL_CATALOG = {"providers": [{"provider_id": "synthetic_cloud", "categories": ["cloud"],
+                                  "match_keywords": ["example"]}]}
+
+
+@pytest.mark.parametrize("text,hit", [
+    ("ec2-192-0-2-10.compute-1.example.com", True),
+    ("host.myexample.com", False),
+    ("host.example.com.test", False),
+])
+def test_match_catalog_providers_domain_label_boundary(text: str, hit: bool) -> None:
+    assert bool(match_catalog_providers(text, _LABEL_CATALOG)) is hit
 
 
 def test_role_markers_ignore_embedded_letters() -> None:

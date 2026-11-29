@@ -379,7 +379,7 @@ def _keyword_pattern(keyword: str) -> re.Pattern[str] | None:
 
     ASCII tokens must not touch letters, digits, ``.``, ``-`` or ``_`` (so ``laws`` and
     ``aws.example.test`` never select AWS); a keyword is also accepted as the label right
-    before a public suffix (``x.amazonaws.com``). Non-ASCII aliases only need non-ASCII-
+    before a public suffix (``host.<keyword>.com``). Non-ASCII aliases only need non-ASCII-
     alphanumeric neighbours. Unsupported keyword shapes never match.
     """
     kw = keyword.strip().lower()
