@@ -1282,7 +1282,7 @@ def _stamp_new_db_application_id(conn: sqlite3.Connection) -> bool:
     """Stamp APPLICATION_ID onto a provably empty DB before enabling WAL."""
     in_tx = False
     try:
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN DEFERRED")
         in_tx = True
         app_id_row = conn.execute("PRAGMA application_id").fetchone()
         if app_id_row is None:
