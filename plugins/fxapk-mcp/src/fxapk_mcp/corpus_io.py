@@ -463,10 +463,14 @@ def read_manifest_entries_with_snapshot(
     except (corpus_catalog.CatalogCorruptError, ValueError) as exc:
         raise CorpusReadError("incomplete or corrupt corpus catalog") from exc
 
+    catalog_by_key = {corpus_catalog.key_of(row): row for row in catalog_rows}
+
     active_entries: list[dict] = []
     for row in manifest_rows:
+        annotation = catalog_by_key.get(corpus_catalog.key_of(row))
+        row_catalog = [annotation] if annotation is not None else []
         try:
-            materialized = corpus_catalog.materialize(row, catalog_rows)
+            materialized = corpus_catalog.materialize(row, row_catalog)
         except ValueError as exc:
             raise CorpusReadError("malformed corpus metadata") from exc
         if materialized.get("record_state") != corpus_catalog.RECORD_ACTIVE:

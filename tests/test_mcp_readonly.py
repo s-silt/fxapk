@@ -765,6 +765,199 @@ def test_report_views_project_only_known_codes_without_raw_values(
     assert _snapshot_tree(corpus_dir) == before
 
 
+def test_blocked_claims_downgrades_contradicted_complete_java_and_handles_legacy_or_invalid(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    from fxapk.core.visibility import PERSISTED_VISIBILITY_INVALID_NOTE
+
+    partial_receipt = {
+        "status": "ok",
+        "complete": False,
+        "scan": {
+            "files_scanned": 4,
+            "files_total": 10,
+            "truncated_files": 2,
+        },
+    }
+
+    # 1. Persisted complete Java (dict and legacy scalar) contradicted by verified partial receipt.
+    for java_entry in (
+        {"visibility": "complete", "why": [f"raw-java-why-{BENIGN_MARKER}"]},
+        "complete",
+    ):
+        report = {
+            "meta": {
+                "jadx_receipt": partial_receipt,
+                "visibility": {
+                    "degraded": False,
+                    "sources": {
+                        "manifest": "complete",
+                        "dex": {"visibility": "complete"},
+                        "java": java_entry,
+                        "native": "complete",
+                        "resource": "complete",
+                        "runtime": "unavailable",
+                    },
+                    "blocked_claims": ["runtime_contact_observed"],
+                    "claims": {
+                        "static_endpoint_exhaustive": {
+                            "eligible": True,
+                            "missing_sources": [],
+                            "unassessed_sources": [],
+                        },
+                        "no_hardcoded_credential": {
+                            "eligible": True,
+                            "missing_sources": [],
+                            "unassessed_sources": [],
+                        },
+                    },
+                },
+            }
+        }
+        projected = mcp_modules.report_views.project_blocked_claims(report)
+        assert projected["status"] == "ok"
+        assert projected["sources"]["java"] == "partial"
+        assert projected["sources"]["manifest"] == "complete"
+        assert projected["degraded"] is True
+        assert projected["blocked_claims"] == [
+            "no_hardcoded_credential",
+            "runtime_contact_observed",
+            "static_endpoint_exhaustive",
+        ]
+        assert projected["claims"]["static_endpoint_exhaustive"] == {
+            "eligible": False,
+            "missing_sources": ["java"],
+            "unassessed_sources": [],
+        }
+        assert projected["claims"]["no_hardcoded_credential"] == {
+            "eligible": False,
+            "missing_sources": ["java"],
+            "unassessed_sources": [],
+        }
+        assert "note" not in projected
+        serialized = json.dumps(projected, ensure_ascii=False)
+        assert BENIGN_MARKER not in serialized
+        assert "raw-java-why" not in serialized
+
+    # 2. Invalid visibility level clamps to unknown with fixed note and zero raw echo.
+    invalid_level_report = {
+        "meta": {
+            "visibility": {
+                "sources": {
+                    "dex": f"raw-invalid-level-{BENIGN_MARKER}",
+                    "java": {
+                        "visibility": "bogus-level",
+                        "why": [f"raw-reason-{BENIGN_MARKER}"],
+                    },
+                },
+                "blocked_claims": [],
+            }
+        }
+    }
+    invalid_proj = mcp_modules.report_views.project_blocked_claims(invalid_level_report)
+    assert invalid_proj["status"] == "ok"
+    assert invalid_proj["sources"]["dex"] == "unknown"
+    assert invalid_proj["sources"]["java"] == "unknown"
+    assert invalid_proj["note"] == PERSISTED_VISIBILITY_INVALID_NOTE
+    invalid_serialized = json.dumps(invalid_proj, ensure_ascii=False)
+    assert BENIGN_MARKER not in invalid_serialized
+    assert "raw-invalid-level" not in invalid_serialized
+    assert "bogus-level" not in invalid_serialized
+    assert "raw-reason" not in invalid_serialized
+
+    # 3. Invalid visibility container fails closed with fixed note and zero raw echo.
+    bad_container_report = {
+        "meta": {
+            "visibility": {
+                "sources": {"dex": "complete"},
+                "blocked_claims": [],
+                "notes": f"raw-bad-notes-{BENIGN_MARKER}",
+            }
+        }
+    }
+    bad_proj = mcp_modules.report_views.project_blocked_claims(bad_container_report)
+    assert bad_proj == {
+        "status": "unavailable",
+        "reason": PERSISTED_VISIBILITY_INVALID_NOTE,
+    }
+    assert BENIGN_MARKER not in json.dumps(bad_proj, ensure_ascii=False)
+
+
+def test_five_layer_attribution_projects_multi_ip_per_ip_roles_anonymously(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    report = {
+        "meta": {
+            "closure": {
+                "targets": [
+                    {
+                        "kind": "domain",
+                        "status": "partial",
+                        "value": "example.invalid",
+                        "layers": {
+                            "runtime_evidence": {"status": "complete"},
+                            "resource_registration": {"status": "partial"},
+                            "bgp_announcement": {"status": "complete"},
+                            "hosting_delivery": {"status": "partial"},
+                            "request_target": {
+                                "status": "complete",
+                                "evidence": {
+                                    "per_ip": {
+                                        "198.51.100.10": {
+                                            "provider_role": "edge_delivery",
+                                            "relationship_status": "supported_by_layer_evidence",
+                                            "provider": "SECRET_EDGE_PROVIDER",
+                                        },
+                                        "203.0.113.20": {
+                                            "provider_role": "hosting_or_network_provider",
+                                            "relationship_status": "candidate",
+                                            "provider": "SECRET_HOSTING_PROVIDER",
+                                        },
+                                    }
+                                },
+                            },
+                        },
+                        "origin": {"required": True, "status": "missing"},
+                        "gaps": ["origin"],
+                    }
+                ]
+            }
+        }
+    }
+
+    projected = mcp_modules.report_views.project_five_layer_attribution(report)
+    assert projected["status"] == "ok"
+    assert projected["target_count"] == 1
+    req = projected["targets"][0]["provider_request"]
+    assert req["category"] == "unresolved"
+    assert req["role"] == "unknown"
+    assert req["relationship_status"] == "unknown"
+    assert req["establishes_business_ownership"] is False
+    assert req["resolved_roles_truncated"] is False
+    assert req["resolved_roles_partial"] is False
+    assert len(req["resolved_roles"]) == 2
+    by_cat = {item["category"]: item for item in req["resolved_roles"]}
+    assert set(by_cat) == {"edge_delivery", "hosting_or_network_provider"}
+    assert by_cat["edge_delivery"]["role"] == "edge_provider"
+    assert by_cat["edge_delivery"]["relationship_status"] == "supported_by_layer_evidence"
+    assert by_cat["edge_delivery"]["establishes_business_ownership"] is False
+    assert len(by_cat["edge_delivery"]["evidence_checklist"]) > 0
+    assert by_cat["hosting_or_network_provider"]["role"] == "hosting_provider"
+    assert by_cat["hosting_or_network_provider"]["relationship_status"] == "candidate"
+    assert by_cat["hosting_or_network_provider"]["establishes_business_ownership"] is False
+    assert len(by_cat["hosting_or_network_provider"]["evidence_checklist"]) > 0
+
+    serialized = json.dumps(projected, ensure_ascii=False, sort_keys=True)
+    for forbidden in (
+        "198.51.100.10",
+        "203.0.113.20",
+        "SECRET_EDGE_PROVIDER",
+        "SECRET_HOSTING_PROVIDER",
+        "example.invalid",
+    ):
+        assert forbidden not in serialized
+
+
 def test_malformed_filters_reject_instead_of_widening(
     tmp_path: Path, mcp_modules: SimpleNamespace
 ) -> None:
@@ -837,6 +1030,93 @@ def test_malformed_filters_reject_instead_of_widening(
 
     assert _snapshot_tree(corpus_dir) == before
 
+
+def test_case_count_counts_all_unique_normalized_cases_past_16_without_labels(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    valid_cases = [f"case-unique-{i:03d}" for i in range(25)]
+    raw_case_ids: list[object] = [
+        *valid_cases,
+        "  case-unique-000  ",  # duplicate after normalization
+        "case-unique-001",  # exact duplicate
+        "",
+        "   ",
+        "../escape-case",
+        "C:windows-drive-case",
+        123,
+    ]
+    entry = {
+        "sample_sha256": ACTIVE_SHA,
+        "package_name": ACTIVE_PKG,
+        "evidence_surface": "static",
+        "record_state": "active",
+        "case_ids": raw_case_ids,
+    }
+
+    res = mcp_modules.projection.corpus_match([entry], sample_sha256=ACTIVE_SHA)
+    assert res["status"] == "ok"
+    assert res["match_count"] == 1
+    match = res["matches"][0]
+    assert match["case_count"] == 25
+    assert match["case_count_exact"] is False
+    assert "case_ids" not in match
+    assert "case_id" not in match
+
+    serialized = json.dumps(res, ensure_ascii=False, sort_keys=True)
+    for cid in valid_cases:
+        assert cid not in serialized
+    assert "escape-case" not in serialized
+    assert "windows-drive-case" not in serialized
+
+
+def test_read_manifest_entries_passes_zero_or_one_annotation_to_materialize(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    corpus_dir = _make_corpus_dir(tmp_path, "linear_materialize")
+    _populate_synthetic_corpus(corpus_dir)
+    before = _snapshot_tree(corpus_dir)
+
+    from fxapk.core import corpus_catalog
+
+    real_materialize = corpus_catalog.materialize
+    seen_lengths: list[int] = []
+
+    def _spy_materialize(entry: dict[str, Any], catalog_entries: list[dict[str, Any]]) -> dict[str, Any]:
+        seen_lengths.append(len(catalog_entries))
+        return real_materialize(entry, catalog_entries)
+
+    monkeypatch.setattr(corpus_catalog, "materialize", _spy_materialize)
+
+    entries, _snapshot = mcp_modules.corpus_io.read_manifest_entries_with_snapshot(corpus_dir)
+    assert seen_lengths
+    assert all(length == 1 for length in seen_lengths)
+    assert [e["sample_sha256"] for e in entries] == [ACTIVE_SHA, TAMPERED_SHA, SYNTHETIC_FLAGGED_SHA]
+    assert _snapshot_tree(corpus_dir) == before
+
+    # Legacy manifest-only corpus (no catalog file): materialize receives empty list (0 annotations).
+    legacy_dir = _make_corpus_dir(tmp_path, "legacy_zero_annotation")
+    _write_jsonl(
+        legacy_dir / "manifest.jsonl",
+        [
+            {
+                "sample_sha256": ACTIVE_SHA,
+                "package_name": ACTIVE_PKG,
+                "ruleset_digest": RULESET_DIGEST,
+                "evidence_surface": "static",
+                "case_id": "legacy-case-001",
+            }
+        ],
+    )
+    legacy_before = _snapshot_tree(legacy_dir)
+    seen_lengths.clear()
+
+    legacy_entries, _legacy_snapshot = mcp_modules.corpus_io.read_manifest_entries_with_snapshot(legacy_dir)
+    assert seen_lengths == [0]
+    assert len(legacy_entries) == 1
+    assert legacy_entries[0]["case_ids"] == ["legacy-case-001"]
+    assert _snapshot_tree(legacy_dir) == legacy_before
 
 def _assert_stdio_tool_result(
     result: Any,

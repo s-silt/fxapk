@@ -29,9 +29,12 @@ from fxapk.core.closure.layers import (
 from fxapk.core.models import EvidenceScope
 from fxapk.core.provider_review import ROLES as PROVIDER_ROLES
 from fxapk.core.visibility import (
-    VISIBILITY_LEVELS,
+    PERSISTED_VISIBILITY_INVALID_NOTE,
     VIS_UNKNOWN,
     _CLAIM_REQUIREMENTS,
+    normalize_saved_visibility_level,
+    persisted_visibility_containers_valid,
+    project_saved_java_visibility,
 )
 from fxapk_mcp.corpus_io import (
     CorpusReadError,
@@ -44,6 +47,7 @@ MAX_PARENTS_PER_COLLECTION = 50_000
 MAX_EVIDENCE_PER_PARENT = 1_000
 MAX_EVIDENCE_MATCHES = 32
 MAX_CLOSURE_TARGETS = 32
+MAX_PER_IP_PROVIDER_ENTRIES = 32
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _EVIDENCE_ID_RE = re.compile(r"[0-9a-f]{16}", re.ASCII)
@@ -356,24 +360,35 @@ def project_blocked_claims(report: Mapping[str, Any]) -> dict[str, Any]:
     meta = report.get("meta")
     if not isinstance(meta, Mapping):
         return {"status": "unavailable", "reason": "visibility metadata missing"}
-    visibility = meta.get("visibility")
-    if not isinstance(visibility, Mapping):
+    if meta.get("visibility") is None:
         return {"status": "unavailable", "reason": "visibility metadata missing"}
 
+    visibility = project_saved_java_visibility(meta if isinstance(meta, dict) else dict(meta))
+    if not isinstance(visibility, dict) or not persisted_visibility_containers_valid(visibility):
+        return {"status": "unavailable", "reason": PERSISTED_VISIBILITY_INVALID_NOTE}
+
     raw_sources = visibility.get("sources")
-    raw_blocked = visibility.get("blocked_claims")
+    raw_blocked = visibility.get("blocked_claims", [])
     if not isinstance(raw_sources, Mapping) or not isinstance(raw_blocked, list):
         return {"status": "unavailable", "reason": "visibility metadata incomplete"}
 
     sources: dict[str, str] = {}
     present_known_sources = 0
+    invalid_level = False
     for src in _KNOWN_SOURCES:
-        info = raw_sources.get(src)
-        if isinstance(info, Mapping):
-            present_known_sources += 1
-            sources[src] = _allow(info.get("visibility"), VISIBILITY_LEVELS, default=VIS_UNKNOWN)
-        else:
+        if src not in raw_sources:
             sources[src] = VIS_UNKNOWN
+            continue
+        present_known_sources += 1
+        info = raw_sources[src]
+        if isinstance(info, Mapping):
+            level, invalid = normalize_saved_visibility_level(info.get("visibility"))
+        elif isinstance(info, str):
+            level, invalid = normalize_saved_visibility_level(info)
+        else:
+            level, invalid = VIS_UNKNOWN, True
+        sources[src] = level
+        invalid_level |= invalid
 
     if present_known_sources == 0:
         return {"status": "unavailable", "reason": "visibility metadata incomplete"}
@@ -409,13 +424,16 @@ def project_blocked_claims(report: Mapping[str, Any]) -> dict[str, Any]:
                 "unassessed_sources": unassessed,
             }
 
-    return {
+    out: dict[str, Any] = {
         "status": "ok",
         "sources": sources,
         "blocked_claims": blocked,
         "claims": claims,
         "degraded": bool(blocked) or visibility.get("degraded") is True,
     }
+    if invalid_level:
+        out["note"] = PERSISTED_VISIBILITY_INVALID_NOTE
+    return out
 
 
 def blocked_claims(
@@ -441,6 +459,27 @@ def blocked_claims(
     return out
 
 
+def _provider_category(raw_role: object) -> str:
+    if raw_role == "edge_delivery":
+        return "edge_delivery"
+    if raw_role == "hosting_or_network_provider":
+        return "hosting_or_network_provider"
+    return "unresolved"
+
+
+def _build_role_profile(category: str, rel_status: str) -> dict[str, Any]:
+    role, checklist, identifiers = _PROVIDER_REQUEST_PROFILES[category]
+    safe_role = role if role in _KNOWN_PROVIDER_ROLES else "unknown"
+    return {
+        "category": category,
+        "role": safe_role,
+        "relationship_status": rel_status if category != "unresolved" else "unknown",
+        "evidence_checklist": list(checklist),
+        "required_identifiers": list(identifiers),
+        "establishes_business_ownership": False,
+    }
+
+
 def _provider_request_guidance(
     request_layer: Mapping[str, Any] | None,
     *,
@@ -454,24 +493,52 @@ def _provider_request_guidance(
     rel_status = _allow(evidence_map.get("relationship_status"), _ALLOWED_RELATIONSHIP_STATUSES)
 
     if request_status == CLOSURE_FAILED:
-        category = "unresolved"
-    elif raw_role == "edge_delivery":
-        category = "edge_delivery"
-    elif raw_role == "hosting_or_network_provider":
-        category = "hosting_or_network_provider"
-    else:
-        category = "unresolved"
+        return _build_role_profile("unresolved", "unknown")
 
-    role, checklist, identifiers = _PROVIDER_REQUEST_PROFILES[category]
-    safe_role = role if role in _KNOWN_PROVIDER_ROLES else "unknown"
-    return {
-        "category": category,
-        "role": safe_role,
-        "relationship_status": rel_status if category != "unresolved" else "unknown",
-        "evidence_checklist": list(checklist),
-        "required_identifiers": list(identifiers),
-        "establishes_business_ownership": False,
-    }
+    top_category = _provider_category(raw_role)
+    if top_category != "unresolved":
+        return _build_role_profile(top_category, rel_status)
+
+    raw_per_ip = evidence_map.get("per_ip")
+    if isinstance(raw_per_ip, Mapping) and raw_per_ip:
+        truncated = False
+        partial = False
+        seen_pairs: set[tuple[str, str]] = set()
+        scanned = 0
+        for item in raw_per_ip.values():
+            if scanned >= MAX_PER_IP_PROVIDER_ENTRIES:
+                truncated = True
+                partial = True
+                break
+            scanned += 1
+            if not isinstance(item, Mapping):
+                partial = True
+                seen_pairs.add(("unresolved", "unknown"))
+                continue
+            item_category = _provider_category(item.get("provider_role"))
+            item_rel = _allow(item.get("relationship_status"), _ALLOWED_RELATIONSHIP_STATUSES)
+            if item_category == "unresolved":
+                partial = True
+                item_rel = "unknown"
+            seen_pairs.add((item_category, item_rel))
+
+        resolved_roles = [
+            _build_role_profile(cat, rel) for cat, rel in sorted(seen_pairs)
+        ]
+        known_categories = {cat for cat, _rel in seen_pairs if cat != "unresolved"}
+        if len(known_categories) == 1 and not partial and not truncated:
+            only_cat = next(iter(known_categories))
+            rels = {rel for cat, rel in seen_pairs if cat == only_cat}
+            top_rel = next(iter(rels)) if len(rels) == 1 else "unknown"
+            out = _build_role_profile(only_cat, top_rel)
+        else:
+            out = _build_role_profile("unresolved", "unknown")
+        out["resolved_roles"] = resolved_roles
+        out["resolved_roles_truncated"] = truncated
+        out["resolved_roles_partial"] = partial
+        return out
+
+    return _build_role_profile("unresolved", "unknown")
 
 
 def _project_closure_target(index: int, target: Mapping[str, Any]) -> dict[str, Any] | None:

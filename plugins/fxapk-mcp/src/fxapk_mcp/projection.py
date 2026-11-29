@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import re
 from typing import Mapping
+from fxapk.core.case_identity import normalize_case_id
 
 MAX_MATCHES = 32
-MAX_CASE_IDS = 16
 MAX_QUERY_LEN = 256
 MAX_ENTRIES_SCANNED = 100_000
 
@@ -51,22 +51,38 @@ def _canonical_ja4(value: object) -> str | None:
 
 
 def _valid_case_id(value: object) -> str | None:
-    if not isinstance(value, str) or not value or len(value) > 128:
+    if not isinstance(value, str):
         return None
-    if "/" in value or "\\" in value or value in {".", ".."}:
+    try:
+        normalized = normalize_case_id(value)
+    except ValueError:
         return None
-    if len(value) >= 2 and value[0].isascii() and value[0].isalpha() and value[1] == ":":
+    if "/" in normalized or "\\" in normalized or normalized in {".", ".."}:
         return None
-    return value
+    if len(normalized) >= 2 and normalized[0].isascii() and normalized[0].isalpha() and normalized[1] == ":":
+        return None
+    return normalized
 
 
-def _case_count(entry: Mapping[str, object]) -> int:
+def _case_count_info(entry: Mapping[str, object]) -> tuple[int, bool]:
     case_ids = entry.get("case_ids")
     if isinstance(case_ids, list):
-        cleaned = {c for raw in case_ids[:MAX_CASE_IDS] if (c := _valid_case_id(raw)) is not None}
-        return len(cleaned)
-    legacy = _valid_case_id(entry.get("case_id"))
-    return 1 if legacy is not None else 0
+        cleaned: set[str] = set()
+        exact = True
+        for raw in case_ids:
+            c = _valid_case_id(raw)
+            if c is not None:
+                cleaned.add(c)
+            else:
+                exact = False
+        return len(cleaned), exact
+    raw_legacy = entry.get("case_id")
+    if raw_legacy is None:
+        return 0, True
+    legacy = _valid_case_id(raw_legacy)
+    if legacy is not None:
+        return 1, True
+    return 0, False
 
 
 def project_entry(entry: Mapping[str, object]) -> dict:
@@ -90,7 +106,9 @@ def project_entry(entry: Mapping[str, object]) -> dict:
         verdict = entry.get("repack_verdict")
     if isinstance(verdict, str) and verdict in _ALLOWED_REPACK_VERDICTS:
         out["repack_verdict"] = verdict
-    out["case_count"] = _case_count(entry)
+    case_count, case_count_exact = _case_count_info(entry)
+    out["case_count"] = case_count
+    out["case_count_exact"] = case_count_exact
     fps = entry.get("passive_ja4")
     if isinstance(fps, list) and len(fps) <= 16:
         valid = sorted({f for f in fps if _canonical_ja4(f) is not None})
