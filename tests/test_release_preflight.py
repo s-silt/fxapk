@@ -133,7 +133,25 @@ def test_workflow_retains_manifest_before_publishing() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
     steps = workflow["jobs"]["publish"]["steps"]
     gate = next(i for i, step in enumerate(steps) if "tools/release_preflight.py" in step.get("run", ""))
-    upload = steps[gate + 1]
+    ordering = []
+    for index, step in enumerate(steps):
+        uses = step.get("uses", "")
+        run = step.get("run", "")
+        if index == gate:
+            ordering.append(("preflight", index))
+        if uses.startswith("actions/upload-artifact@"):
+            ordering.append(("retained manifest", index))
+        if uses.startswith("actions/attest-build-provenance@"):
+            ordering.append(("provenance attestation", index))
+        if uses.startswith("pypa/gh-action-pypi-publish@"):
+            ordering.append(("PyPI publish", index))
+        if "gh release create" in run:
+            ordering.append(("GitHub release", index))
+    names = [name for name, _ in ordering]
+    assert len(names) == len(set(names)) == 5
+    positions = {name: index for name, index in ordering}
+    assert positions["preflight"] < positions["retained manifest"] < positions["provenance attestation"] < positions["PyPI publish"]
+    upload = steps[positions["retained manifest"]]
     path = "release-build-manifest.json"
     assert f"--build-manifest {path}" in steps[gate]["run"]
     assert upload["uses"].startswith("actions/upload-artifact@")
@@ -144,9 +162,8 @@ def test_workflow_retains_manifest_before_publishing() -> None:
     assert upload["with"]["if-no-files-found"] == "error"
     assert not {"if", "continue-on-error"} & upload.keys()
     assert "continue-on-error" not in workflow["jobs"]["publish"]
-    assert steps[gate + 2]["uses"].startswith("pypa/gh-action-pypi-publish@")
-    assert "gh release create" in steps[gate + 3]["run"]
-    assert path not in steps[gate + 3]["run"]
+    assert positions["PyPI publish"] < positions["GitHub release"]
+    assert path not in steps[positions["GitHub release"]]["run"]
 
 
 @pytest.mark.parametrize("annotated", [False, True])

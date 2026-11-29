@@ -30,6 +30,17 @@ mkdir -- "$destination" &&
 不要从待验证的附件或其元数据重建一份再当作可信输入。PyPI 的对照仍是核心包
 元数据核对，不是对 PyPI 实际字节验签。
 
+## 构建来源证明
+
+正式发布在预检和清单留存之后、上传 PyPI 与创建 GitHub Release 之前，用
+`actions/attest-build-provenance`（v4.2.2，固定到提交
+`4d101475d8b20a2381f78447822ac1eab6504dd8`）为 `release-assets/` 中经过 LICENSE
+校验和预检核对的十个 wheel 与 sdist 生成签名来源证明；`SHA256SUMS.txt` 和构建清单
+不在证明主体内。只有 publish job 拥有 `attestations: write`。证明生成失败会阻断发布。
+
+可用 `gh attestation verify <归档> --repo s-silt/fxapk` 核对。已发布版本不补签：
+引入本步骤之前的发布没有来源证明，也不要为它们重新构建或事后生成证明。
+
 ## 不发版的托管回读演练
 
 「Release evidence rehearsal」用 Python 3.11 和 setuptools 77.0.3 构建一次性产物，
