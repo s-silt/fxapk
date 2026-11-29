@@ -175,12 +175,11 @@ def _sanitize_url_path(path: str) -> str:
             continue
         forms = _segment_forms(seg)
         if forms is None:
-            sanitized.append("<redacted>")
-            continue
+            return "/<redacted>"
         keyish = any(part in form for form in forms for part in _SECRET_KEY_PARTS)
         # Decoded forms may hide separators ("%2F", "%3D", ...) that fold a key and its
         # value into one raw segment: redact the whole segment when key-like.
-        if keyish and any(sep in form for form in forms for sep in "=;/\\?#&"):
+        if keyish and any(sep in form for form in forms for sep in "=;/\\?#&:@"):
             sanitized.append("<redacted>")
             continue
         sanitized.append(seg)

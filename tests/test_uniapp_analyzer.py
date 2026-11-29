@@ -468,7 +468,7 @@ def test_uniapp_percent_encoded_path_secrets_are_redacted_and_clean_paths_kept()
         "https://api.example.test/%74oken/<redacted>/info",
         "https://api.example.test/%2574%256Fken/<redacted>",
         "https://api.example.test/x/<redacted>",
-        "https://api.example.test/bad/<redacted>",
+        "https://api.example.test/<redacted>",
         "https://api.example.test/v1/caf%C3%A9/a%2Fb",
     }
     serialized = json.dumps([[ev.snippet, ev.location] for ep in result.endpoints for ev in ep.evidences])
@@ -942,3 +942,15 @@ def test_manifest_skips_every_value_type_under_sensitive_keys() -> None:
     assert "wxSAFE01" in serialized
     assert "harmless" not in serialized
     assert "SYNTH_" not in serialized
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/a/%ff/SYNTHMARK", "/token:SYNTHMARK", "/apikey@SYNTHMARK", "/x/%2574oken%253ASYNTHMARK"],
+)
+def test_sanitize_url_path_redacts_ambiguous_and_colon_at_values(path: str) -> None:
+    assert "SYNTHMARK" not in uniapp_mod._sanitize_url_path(path)
+
+
+def test_sanitize_url_path_keeps_ordinary_path() -> None:
+    assert uniapp_mod._sanitize_url_path("/api/v1:list/user@home") == "/api/v1:list/user@home"
