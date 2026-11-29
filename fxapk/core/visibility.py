@@ -118,7 +118,7 @@ RUNTIME_REPORT_NOT_LISTED = "runtime_report_not_listed"
 #: 每个可见性维度实际消费的 ``report.meta`` 原始信号键。快照会记录本轮见到的键集合，
 #: 让后续刷新能区分「合法新增信号」与「旧报告被裁掉了部分输入」。
 _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
-    "manifest": ("apk_validation_ok", "manifest_analysis_failed", "manifest_parse_reason"),
+    "manifest": ("apk_validation_ok", "manifest_analysis_failed", "manifest_parse_reason", "package_name"),
     "dex": (
         "dex_available", "dex_parse_failed", "dex_scanned", "dex_strings_truncated", "dex_string_pool",
         "is_hardened", "hardening_structural", "extra_dex_visibility", "artifact_lineage", "unpacked",
@@ -713,13 +713,12 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
       不作任何凭据——无 .so 是纯 Java 样本的常态，不是缺口。
     """
     entries: list[dict] = []
+    read_reason: str | None = None
     read_gaps = _file_read_gaps(meta, native=True)
     if read_gaps:
         failed_paths = {item["path"] for item in read_gaps}
-        entries.append({
-            "status": VIS_PARTIAL,
-            "reason": f"{len(failed_paths)} 个 native 文件读取失败（.so 内容未进入本次分析）",
-        })
+        read_reason = _NATIVE_READ_FAILED_NOTE.format(count=len(failed_paths))
+        entries.append({"status": VIS_PARTIAL, "reason": read_reason})
 
     obf = meta.get("native_obfuscation")
     if isinstance(obf, list):
@@ -750,7 +749,17 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
     status, why = _join_visibility(entries)
     if status == VIS_UNKNOWN:
         return status, ["native 面无扫描信号（旧报告，或 native 扫描未运行）——完整性未评估"]
+    # opaque 在格点上压过 partial，但两者可能来自不同文件：读取失败是独立确证的缺口，
+    # 保持 opaque 档位的同时追加其理由（档位理由在前，读取失败在后，顺序确定）。
+    if status == VIS_OPAQUE and read_reason is not None and read_reason not in why:
+        why = [*why, read_reason]
     return status, why
+
+
+_NATIVE_READ_FAILED_NOTE = "{count} 个 native 文件读取失败（.so 内容未进入本次分析）"
+_NATIVE_READ_FAILED_PATTERN = re.compile(
+    re.escape(_NATIVE_READ_FAILED_NOTE).replace(r"\{count\}", r"[1-9][0-9]*")
+)
 
 
 def _attribution_caveat(meta: dict) -> list[str]:
@@ -904,10 +913,19 @@ def _with_read_budget_notes(visibility: dict[str, Any], meta: dict) -> dict[str,
     updated = {}
     for source, files in paths.items():
         entry = sources.get(source)
-        if not files or not isinstance(entry, dict) or entry.get("visibility") != VIS_PARTIAL:
+        if not files or not isinstance(entry, dict):
             continue
+        level = entry.get("visibility")
         seen, why = entry.get("inputs_seen"), entry.get("why")
         if not isinstance(seen, list) or "file_read_visibility" not in seen or not isinstance(why, list):
+            continue
+        # native opaque 可与独立确证的读取失败并存：仅当 why 已携带该读取失败理由时才补预算说明，
+        # 不给只有混淆理由的旧快照凭空添加读取缺口。
+        native_opaque_with_read_gap = (
+            source == "native" and level == VIS_OPAQUE
+            and any(isinstance(w, str) and _NATIVE_READ_FAILED_PATTERN.fullmatch(w) for w in why)
+        )
+        if level != VIS_PARTIAL and not native_opaque_with_read_gap:
             continue
         # When closure had to restore a historical source, its current rows
         # are not a reliable basis for adding a second, potentially conflicting count.

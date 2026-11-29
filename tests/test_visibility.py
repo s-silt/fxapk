@@ -111,10 +111,62 @@ def test_confirmed_incomplete_beats_unobserved_in_missing_sources() -> None:
 
 def test_native_observed_clean_scan_is_complete() -> None:
     """native_obfuscation 键存在（哪怕空列表）= 分析器跑过 → 显式正向观察，complete。"""
-    a = V.assess(_report(native_files_scanned=2))
+    a = V.assess(_report())
     assert a["sources"]["native"]["visibility"] == V.VIS_COMPLETE
     assert "native" not in a["claims"]["static_endpoint_exhaustive"]["missing_sources"]
     assert "native" not in a["claims"]["static_endpoint_exhaustive"]["unassessed_sources"]
+
+
+def test_positive_native_files_scanned_alone_is_complete() -> None:
+    """不依赖空 native_obfuscation 列表：native_files_scanned>0 单独即构成正向观察。"""
+    a = V.assess({"meta": {"native_files_scanned": 2}, "leads": [], "endpoints": [], "findings": []})
+    assert a["sources"]["native"]["visibility"] == V.VIS_COMPLETE
+    assert a["sources"]["native"]["inputs_seen"] == ["native_files_scanned"]
+
+
+def test_package_name_only_manifest_is_complete_and_recorded_as_input() -> None:
+    a = V.assess({"meta": {"package_name": "com.synthetic.example"},
+                  "leads": [], "endpoints": [], "findings": []})
+    manifest = a["sources"]["manifest"]
+    assert manifest["visibility"] == V.VIS_COMPLETE
+    assert manifest["inputs_seen"] == ["package_name"]
+    assert V.input_keys_seen({"package_name": "x"}, "manifest") == ("package_name",)
+
+
+def test_historical_report_without_snapshot_uses_package_name_for_manifest() -> None:
+    """无 meta.visibility 快照的旧报告：刷新快照时按当前 meta 求值，package_name 仍是 manifest 凭据。"""
+    from fxapk.core.closure import refresh_visibility_snapshot
+
+    meta = {"package_name": "com.synthetic.example"}
+    refresh_visibility_snapshot(meta)
+    manifest = meta["visibility"]["sources"]["manifest"]
+    assert manifest["visibility"] == V.VIS_COMPLETE
+    assert manifest["inputs_seen"] == ["package_name"]
+
+
+def test_native_opaque_keeps_independent_read_failure_and_budget_note() -> None:
+    """混淆与读取失败来自不同 .so：保守取 opaque，但两条理由都保留且顺序确定。"""
+    rows = [{"path": "lib/arm64/libread.so", "source": "probe", "reason": "decompression_budget"}]
+    a = V.assess(_report(native_obfuscation=["lib/arm64/libobf.so"], file_read_visibility=rows))
+    native = a["sources"]["native"]
+    assert native["visibility"] == V.VIS_OPAQUE
+    assert native["why"] == [
+        "1 个 .so 疑加密/虚拟化，其中字符串不可读",
+        "1 个 native 文件读取失败（.so 内容未进入本次分析）",
+        "其中 1 个文件因累计解压预算耗尽未读取",
+    ]
+    assert "[native] 其中 1 个文件因累计解压预算耗尽未读取" in a["notes"]
+    assert V.assess(_report(native_obfuscation=["lib/arm64/libobf.so"], file_read_visibility=rows)) == a
+
+
+def test_saved_opaque_without_read_reason_gets_no_budget_note() -> None:
+    saved = {"sources": {"native": {
+        "visibility": V.VIS_OPAQUE, "why": ["fixture persisted note"], "inputs_seen": ["file_read_visibility"],
+    }}, "notes": []}
+    report = _report(visibility=saved, file_read_visibility=[
+        {"path": "lib/arm64/a.so", "source": "probe", "reason": "decompression_budget"},
+    ])
+    assert "累计解压预算" not in str(build_digest(report)["visibility"])
 
 
 def test_manifest_failure_signal_survives_positive_package_name() -> None:
