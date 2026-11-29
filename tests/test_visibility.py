@@ -14,17 +14,49 @@ from fxapk.report.html import render_to_string
 
 
 def _report(**meta) -> dict:
-    return {"meta": meta, "leads": [], "endpoints": [], "findings": [], "analysis_status": "complete"}
+    # 干净基线：manifest/native 面有显式正向观察信号。无信号 ≠ 已确认完整——
+    # 需要「未评估」语义的测试自行 pop 或覆盖这些键。
+    base = {"package_name": "com.synthetic.example", "native_obfuscation": []}
+    return {"meta": {**base, **meta}, "leads": [], "endpoints": [], "findings": [], "analysis_status": "complete"}
+
+
+def test_hardened_context_prefixes_later_dex_gap() -> None:
+    vis, why = V._dex_visibility({
+        "is_hardened": True,
+        "extra_dex_visibility": {"requested": 3, "loaded": 2, "failed": 1},
+    })
+    assert vis == V.VIS_PARTIAL
+    assert len(why) == 2
+    assert why[0].startswith("原包加固，但已并入 2 个")
+    assert "1 个解析失败" in why[1]
+
+
+def test_java_saved_conflict_claims_follow_claim_requirements() -> None:
+    assert V._JAVA_SAVED_CONFLICT_CLAIMS == ("static_endpoint_exhaustive", "no_hardcoded_credential")
+
+
+def test_assess_source_key_order_and_absent_signals_stay_unknown() -> None:
+    sources = V.assess({"meta": {}})["sources"]
+    assert list(sources) == ["manifest", "dex", "java", "native", "resource", "runtime"]
+    for name in ("manifest", "java", "native", "resource"):
+        assert sources[name]["visibility"] == V.VIS_UNKNOWN
+    assert sources["runtime"]["visibility"] == V.VIS_UNAVAILABLE
+
+
+def test_runtime_input_gap_precedes_not_observed() -> None:
+    vis, _ = V._runtime_visibility({"runtime_report_input": {"status": "unavailable"}})
+    assert vis == V.VIS_PARTIAL
 
 
 def test_assess_records_only_inputs_seen_for_each_source() -> None:
     """快照必须自带求值输入出处；否则刷新时无法区分「新增信号」与「旧信号被裁掉」。"""
-    assessment = V.assess(_report(
-        dex_available=True,
-        is_hardened=True,
-        capture_quality={"endpoint_total": 1},
-        unrelated="ignored",
-    ))
+    # 原始 meta：不经 _report() 默认注入 native/manifest 键，出处才可精确断言。
+    assessment = V.assess({"meta": {
+        "dex_available": True,
+        "is_hardened": True,
+        "capture_quality": {"endpoint_total": 1},
+        "unrelated": "ignored",
+    }, "leads": [], "endpoints": [], "findings": [], "analysis_status": "complete"})
 
     assert assessment["schema_version"] == "1.1"
     assert assessment["sources"]["dex"]["inputs_seen"] == [
@@ -45,12 +77,74 @@ def test_clean_static_run_blocks_no_static_claim():
     ``runtime_contact_observed`` 仍被阻断且 degraded=True：纯静态分析确实没资格说
     「已掌握运行时实连去向」，这是如实标注而非缺陷（见动态侧那组测试）。
     """
-    a = V.assess(_report(dex_available=True, resource_files_scanned=42, jadx_receipt=_JADX_OK))
+    a = V.assess(_report(dex_available=True, resource_files_scanned=42, jadx_receipt=_JADX_OK,
+                         native_files_scanned=1))
     assert a["sources"]["dex"]["visibility"] == V.VIS_COMPLETE
     assert a["sources"]["resource"]["visibility"] == V.VIS_COMPLETE
     assert a["sources"]["java"]["visibility"] == V.VIS_COMPLETE
     static_claims = [c for c in a["blocked_claims"] if c != "runtime_contact_observed"]
     assert static_claims == []
+
+
+def test_no_signal_native_and_manifest_are_unobserved_not_complete() -> None:
+    """★无信号 ≠ 已确认完整：native/manifest 面什么信号都没有时是 unobserved（unknown），
+    与「查过、确实看不见」（missing/INSUFFICIENT）分开记——但两者都撑不起穷尽性主张。"""
+    meta = {"dex_available": True, "resource_files_scanned": 1, "jadx_receipt": _JADX_OK}
+    a = V.assess({"meta": meta, "leads": [], "endpoints": [], "findings": []})
+    assert a["sources"]["native"]["visibility"] == V.VIS_UNKNOWN
+    assert a["sources"]["manifest"]["visibility"] == V.VIS_UNKNOWN
+    claim = a["claims"]["static_endpoint_exhaustive"]
+    assert sorted(claim["unassessed_sources"]) == ["manifest", "native"]
+    assert claim["missing_sources"] == [], "未观测不该记成确证缺口"
+    assert "static_endpoint_exhaustive" in a["blocked_claims"]
+
+
+def test_confirmed_incomplete_beats_unobserved_in_missing_sources() -> None:
+    """确证不完整（native opaque）与未观测（manifest 无信号）必须分开落字段。"""
+    meta = {"dex_available": True, "resource_files_scanned": 1, "jadx_receipt": _JADX_OK,
+            "native_obfuscation": ["libexample.so"]}
+    a = V.assess({"meta": meta, "leads": [], "endpoints": [], "findings": []})
+    claim = a["claims"]["static_endpoint_exhaustive"]
+    assert claim["missing_sources"] == ["native"]
+    assert claim["unassessed_sources"] == ["manifest"]
+
+
+def test_native_observed_clean_scan_is_complete() -> None:
+    """native_obfuscation 键存在（哪怕空列表）= 分析器跑过 → 显式正向观察，complete。"""
+    a = V.assess(_report(native_files_scanned=2))
+    assert a["sources"]["native"]["visibility"] == V.VIS_COMPLETE
+    assert "native" not in a["claims"]["static_endpoint_exhaustive"]["missing_sources"]
+    assert "native" not in a["claims"]["static_endpoint_exhaustive"]["unassessed_sources"]
+
+
+def test_manifest_failure_signal_survives_positive_package_name() -> None:
+    """冲突单调性：确证失败（manifest_analysis_failed）在格点上压过完整信号，不可被后者抵消。"""
+    a = V.assess(_report(manifest_analysis_failed=True, manifest_parse_reason="manifest_xml_malformed"))
+    assert a["sources"]["manifest"]["visibility"] == V.VIS_UNAVAILABLE
+    assert any("manifest_xml_malformed" in w for w in a["sources"]["manifest"]["why"])
+    assert "static_endpoint_exhaustive" in a["blocked_claims"]
+
+
+def test_legacy_report_no_visibility_signals_degrades_every_source_to_unknown() -> None:
+    """★Legacy 报告（无任何可见性信号键）：全部六源都是 unobserved/unknown，
+    降级方向必须是「未评估」而非「输入都看得见」——把缺失当完整正是本模块要防的误读。"""
+    legacy = {"meta": {"some_legacy_key": True}, "leads": [], "endpoints": [], "findings": []}
+    a = V.assess(legacy)
+    for source in ("manifest", "native", "resource", "java"):
+        assert a["sources"][source]["visibility"] == V.VIS_UNKNOWN, source
+    # runtime 的 unavailable 是「这条路没走」的既有语义，不是 confirmed incomplete。
+    assert a["sources"]["runtime"]["visibility"] == V.VIS_UNAVAILABLE
+    assert "static_endpoint_exhaustive" in a["blocked_claims"]
+    claim = a["claims"]["static_endpoint_exhaustive"]
+    assert sorted(claim["unassessed_sources"]) == ["java", "manifest", "native", "resource"]
+
+
+def test_zero_native_files_scanned_alone_is_not_a_coverage_signal() -> None:
+    """native_files_scanned=0 口径混杂（管线未见 .so 时也写 0）：单独存在不构成
+    「扫描器运行过」的凭据，也不构成 confirmed incomplete——无 .so 是纯 Java 样本常态。"""
+    a = V.assess({"meta": {"native_files_scanned": 0}, "leads": [], "endpoints": [], "findings": []})
+    assert a["sources"]["native"]["visibility"] == V.VIS_UNKNOWN
+    assert a["sources"]["native"]["inputs_seen"] == ["native_files_scanned"]
 
 
 def test_unassessed_resource_layer_blocks_exhaustiveness_claims():
