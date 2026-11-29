@@ -128,6 +128,7 @@ Zstd 解码窗口最多 64 MiB；Zstd 与 DEFLATE 单次输出最多 1 MiB，同
 正文长度及 SHA-256。即使截断流已吐出全部正文，缺少完整帧尾也判失败；成员后的额外帧或数据拒绝。
 符号链接、reparse point、特殊文件、路径逃逸、Windows 保留名称、大小写或 Unicode
 名称冲突、重复成员、加密及不支持的 ZIP 算法均拒绝。
+归档读取还会拒绝 `orig_filename` 与 `filename` 不一致（含 NUL 截断），并核对实际本地文件头名称；直接引用普通文件时执行常规文件 `lstat`/打开（平台支持时不跟随符号链接）、打开前后 fd 身份核对及同等大小上限，拒绝最终普通引用路径为符号链接（不声明覆盖全部父级路径）。发布校验器 `tools/verify_release_license.py` 另行拒绝 sdist tar 中的符号链接、硬链接和路径逃逸，并按 `_TarBudget` 限制累计解压字节；该 tar 预算独立于 `EvidenceArchive` ZIP 存储层及 `fxapk/core/apk.py` 中的 APK 分析累计解压预算，不跨无关任务共享。
 
 损坏、截断、CRC/SHA 不匹配、资源超限及输出冲突返回稳定错误码，例如
 `archive_member_hash_mismatch`、`archive_decode_failed`、`archive_member_budget`、
