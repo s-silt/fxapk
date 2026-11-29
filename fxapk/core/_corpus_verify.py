@@ -125,7 +125,7 @@ def verify_reports(corpus_dir: str | Path) -> dict:
     # Integrity verification includes the non-derived catalog.  A missing or
     # corrupt case/quarantine/ingest-order row is itself an integrity failure;
     # verifying only report bytes would otherwise return a misleading green.
-    for e in load_materialized_manifest(root):
+    for e in load_materialized_manifest(root, use_derived_index=False):
         rel = _s(e.get("report_path")).strip()
         recorded = _s(e.get("report_bytes_sha256")).strip().lower() or None
         # origin 只在有哈希时才有意义；有哈希却没标来源（手编 manifest）→ "unknown"，不猜。
