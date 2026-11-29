@@ -288,7 +288,103 @@ def _sanitize_case_ioc_projection(entry: dict) -> dict:
     return row
 
 
-def load_materialized_manifest(corpus_dir: str | Path) -> list[dict]:
+DERIVED_INDEX_DIR = ".derived_index"
+
+
+def _derived_index_dir(corpus_dir: str | Path) -> Path:
+    return Path(corpus_dir) / DERIVED_INDEX_DIR
+
+
+def _load_derived_index_backend() -> Any | None:
+    try:
+        from fxapk.core import corpus_sqlite
+    except ImportError:
+        logger.debug("derived corpus index backend unavailable")
+        return None
+    return corpus_sqlite
+
+
+def _derived_index_revision(
+    backend: Any,
+    catalog_rev: str,
+    manifest_rev: str,
+) -> Any:
+    combined = hashlib.sha256(
+        f"catalog:{catalog_rev}\nmanifest:{manifest_rev}\nrelation:{RELATION_INDEX_VERSION}".encode(
+            "utf-8"
+        )
+    ).hexdigest()
+    return backend.CorpusRevision(
+        revision_id=combined,
+        source_fingerprint=f"catalog={catalog_rev};manifest={manifest_rev}",
+        manifest_version=str(RELATION_INDEX_VERSION),
+    )
+
+
+def _try_read_derived_index(
+    root: Path,
+    catalog_rev: str,
+    manifest_rev: str,
+) -> list[dict] | None:
+    backend = _load_derived_index_backend()
+    if backend is None or not backend.is_supported_sqlite_version():
+        return None
+    cache_dir = _derived_index_dir(root)
+    try:
+        if not backend.check_backend_availability(cache_dir).available:
+            return None
+        index = backend.CorpusSqliteIndex(cache_dir)
+        snapshot = index.read_snapshot(
+            expected_revision=_derived_index_revision(
+                backend, catalog_rev, manifest_rev
+            )
+        )
+    except Exception:
+        logger.debug("derived corpus index read fallback")
+        return None
+    if snapshot is None:
+        return None
+    return list(snapshot.rows)
+
+
+def _try_write_derived_index(
+    root: Path,
+    rows: list[dict],
+    catalog_rev: str,
+    manifest_rev: str,
+) -> bool:
+    backend = _load_derived_index_backend()
+    if backend is None or not backend.is_supported_sqlite_version():
+        return False
+    try:
+        if not backend.check_backend_availability(root).available:
+            return True
+        cache_dir = _derived_index_dir(root)
+        if not os.path.lexists(cache_dir):
+            try:
+                os.mkdir(cache_dir, 0o700)
+            except FileExistsError:
+                if not backend.check_backend_availability(cache_dir).available:
+                    return True
+            else:
+                if not backend.check_backend_availability(cache_dir).available:
+                    return True
+        elif not backend.check_backend_availability(cache_dir).available:
+            return True
+        index = backend.CorpusSqliteIndex(cache_dir)
+        index.replace_rows(
+            rows,
+            revision=_derived_index_revision(backend, catalog_rev, manifest_rev),
+        )
+    except Exception:
+        logger.debug("derived corpus index write fallback")
+    return True
+
+def load_materialized_manifest(
+    corpus_dir: str | Path,
+    *,
+    use_derived_index: bool = True,
+) -> list[dict]:
     """Strictly join catalog authority into the derived manifest for queries.
 
     The revision checks avoid observing an old active catalog immediately
@@ -300,6 +396,22 @@ def load_materialized_manifest(corpus_dir: str | Path) -> list[dict]:
     for _attempt in range(5):
         catalog_before = corpus_catalog.catalog_revision(root)
         manifest_before = manifest_revision(root)
+        has_source = not (
+            catalog_before == "missing" and manifest_before == "missing"
+        )
+        if use_derived_index and has_source:
+            cached = _try_read_derived_index(
+                root,
+                catalog_before,
+                manifest_before,
+            )
+            if cached is not None:
+                if (
+                    corpus_catalog.catalog_revision(root) == catalog_before
+                    and manifest_revision(root) == manifest_before
+                ):
+                    return cached
+                continue
         catalog_rows = corpus_catalog.load_catalog_strict(root)
         manifest_entries = load_manifest_strict(root)
         if (
@@ -318,6 +430,18 @@ def load_materialized_manifest(corpus_dir: str | Path) -> list[dict]:
             corpus_catalog.catalog_revision(root) == catalog_before
             and manifest_revision(root) == manifest_before
         ):
+            if use_derived_index and has_source:
+                attempted_io = _try_write_derived_index(
+                    root,
+                    materialized,
+                    catalog_before,
+                    manifest_before,
+                )
+                if attempted_io and (
+                    corpus_catalog.catalog_revision(root) != catalog_before
+                    or manifest_revision(root) != manifest_before
+                ):
+                    continue
             return materialized
     raise TimeoutError("corpus catalog/manifest 在查询期间持续变化，拒绝返回可能过期的结果")
 
