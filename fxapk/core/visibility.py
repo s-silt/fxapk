@@ -137,16 +137,26 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
 }
 
 
+#: 弱正向输入：可记入快照溯源/回执，但不构成旧快照（无 ``inputs_seen``）的维度在场判据——
+#: 仅凭它不能冲掉原始扫描/失败信号已丢失的确证盲区。
+_WEAK_INPUT_KEYS = frozenset({"package_name"})
+
+
 def input_keys_seen(
-    meta: Mapping[str, object], source: str | None = None
+    meta: Mapping[str, object], source: str | None = None, *, receipt: bool = False
 ) -> tuple[str, ...]:
-    """返回本轮求值实际可见的输入键（稳定排序）；``source=None`` 时覆盖全部维度。"""
+    """返回本轮求值实际可见的输入键（稳定排序）；``source=None`` 时覆盖全部维度。
+
+    ``receipt=True``：如实枚举全部输入（快照 ``inputs_seen`` 溯源用）。
+    指定 ``source`` 且非 receipt：旧快照兼容的逐维在场判据，排除弱正向键。
+    """
     names = (
         _INPUT_KEYS_BY_SOURCE.get(source, ())
         if source is not None
         else tuple(key for keys in _INPUT_KEYS_BY_SOURCE.values() for key in keys)
     )
-    return tuple(sorted(key for key in names if key in meta))
+    weak = _WEAK_INPUT_KEYS if source is not None and not receipt else frozenset()
+    return tuple(sorted(key for key in names if key in meta and key not in weak))
 
 
 def _meta(report: Any) -> dict:
@@ -1171,7 +1181,7 @@ def reassess_derived(assessment: dict, meta: dict) -> dict:
         sources["manifest"] = {
             "visibility": manifest_vis,
             "why": manifest_why,
-            "inputs_seen": list(input_keys_seen(meta, "manifest")),
+            "inputs_seen": list(input_keys_seen(meta, "manifest", receipt=True)),
         }
 
     claims, blocked = _derive_claims(sources)
@@ -1230,7 +1240,7 @@ def assess(report: Any) -> dict[str, Any]:
             sources[name] = {
                 "visibility": vis,
                 "why": why,
-                "inputs_seen": list(input_keys_seen(meta, name)),
+                "inputs_seen": list(input_keys_seen(meta, name, receipt=True)),
             }
 
         claims, blocked = _derive_claims(sources)

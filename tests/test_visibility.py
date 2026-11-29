@@ -130,7 +130,9 @@ def test_package_name_only_manifest_is_complete_and_recorded_as_input() -> None:
     manifest = a["sources"]["manifest"]
     assert manifest["visibility"] == V.VIS_COMPLETE
     assert manifest["inputs_seen"] == ["package_name"]
-    assert V.input_keys_seen({"package_name": "x"}, "manifest") == ("package_name",)
+    assert V.input_keys_seen({"package_name": "x"}, "manifest", receipt=True) == ("package_name",)
+    assert V.input_keys_seen({"package_name": "x"}, "manifest") == ()
+    assert V.input_keys_seen({"package_name": "x"}) == ("package_name",)
 
 
 def test_historical_report_without_snapshot_uses_package_name_for_manifest() -> None:
@@ -142,6 +144,25 @@ def test_historical_report_without_snapshot_uses_package_name_for_manifest() -> 
     manifest = meta["visibility"]["sources"]["manifest"]
     assert manifest["visibility"] == V.VIS_COMPLETE
     assert manifest["inputs_seen"] == ["package_name"]
+
+    # 旧快照（无 inputs_seen）的确证 Manifest 盲区：仅剩 package_name 不得冲掉它。
+    legacy = {"package_name": "com.synthetic.example", "visibility": {
+        "schema_version": "1.0",
+        "sources": {"manifest": {"visibility": V.VIS_UNAVAILABLE, "why": ["legacy manifest gap"]}},
+    }}
+    refresh_visibility_snapshot(legacy)
+    restored = legacy["visibility"]["sources"]["manifest"]
+    assert restored["visibility"] == V.VIS_UNAVAILABLE
+    assert V.RESTORED_SOURCE_NOTE in restored["why"]
+    assert legacy["visibility"]["schema_version"] == "1.0"
+    assert "static_endpoint_exhaustive" in legacy["visibility"]["blocked_claims"]
+
+    # 当前显式失败信号压过 package_name，并如实记录全部输入。
+    failed = {"package_name": "com.synthetic.example", "manifest_analysis_failed": True}
+    refresh_visibility_snapshot(failed)
+    current = failed["visibility"]["sources"]["manifest"]
+    assert current["visibility"] == V.VIS_UNAVAILABLE
+    assert current["inputs_seen"] == ["manifest_analysis_failed", "package_name"]
 
 
 def test_native_opaque_keeps_independent_read_failure_and_budget_note() -> None:
