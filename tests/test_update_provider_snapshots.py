@@ -43,6 +43,7 @@ class FakeGit:
         self.smudge: dict[str, bytes] = {}
         self.filters: dict[tuple[str, bool], str] = {}
         self.config_names: list[str] = []
+        self.sizes: dict[str, int] = {}
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, args: Sequence[str], repo_root: Path) -> bytes:
@@ -62,10 +63,15 @@ class FakeGit:
                 return f"{rel}\0filter\0{self.filters.get((rel, staged), 'unspecified')}\0".encode()
             value = self.attrs[(rel, "--cached" in args)]
             return f"{rel}\0text\0{value}\0".encode()
-        if args[:2] == ["cat-file", "blob"]:
-            rel = args[2].removeprefix(":")
+        if args[:4] == ["ls-files", "-s", "-z", "--"]:
+            rel = args[4]
             if rel not in self.index:
-                raise snap.SnapshotConfigError(f"git cat-file failed: {rel} not in index")
+                return b""
+            return f"100644 {snap.git_blob_sha1(self.index[rel])} 0\t{rel}\0".encode()
+        if args[:2] in (["cat-file", "-s"], ["cat-file", "blob"]):
+            rel = self._rel_for_oid(args[2])
+            if args[1] == "-s":
+                return f"{self.sizes.get(rel, len(self.index[rel]))}\n".encode()
             return self.index[rel]
         if args[:2] == ["cat-file", "--filters"]:
             rel = args[2].removeprefix(":")
@@ -73,6 +79,12 @@ class FakeGit:
         if args[0] == "hash-object":
             return snap.git_blob_sha1((repo_root / args[-1]).read_bytes()).encode() + b"\n"
         raise AssertionError(f"unexpected git call {args}")
+
+    def _rel_for_oid(self, oid: str) -> str:
+        for rel, data in self.index.items():
+            if snap.git_blob_sha1(data) == oid:
+                return rel
+        raise AssertionError(f"unknown oid {oid}")
 
 
 @pytest.fixture(autouse=True)
@@ -295,6 +307,36 @@ def test_index_bytes_mismatch_blocks_even_when_checkout_matches(repo: Path) -> N
     report = snap.verify_local_state(repo, leakscan_pins=PINS, git=git)
     assert any(i.startswith("index raw-byte SHA-256 mismatch") for i in report.issues)
     assert report.sync_blocking_issues
+
+
+def test_oversize_index_blob_rejected_before_content_read(repo: Path) -> None:
+    git = _git()
+    git.sizes[snap.PSL_LOCAL_REL] = snap.MAX_PSL_BYTES + 1
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=git)
+    assert any("exceeds" in i and snap.PSL_LOCAL_REL in i for i in report.issues)
+    assert report.sync_blocking_issues
+    psl_oid = snap.git_blob_sha1(PSL_BYTES)
+    content_calls = [
+        c
+        for c in git.calls
+        if (psl_oid in c and "blob" in c)
+        or ("--filters" in c and f":{snap.PSL_LOCAL_REL}" in c)
+    ]
+    assert content_calls == []
+
+
+def test_offline_rejects_wrong_provider_source_id(repo: Path) -> None:
+    _rewrite(
+        repo / snap.CDN_SNAPSHOT_REL,
+        "provider_id: cdn.aliyun, source_id: 'providers.yaml#cdn.aliyun'",
+        "provider_id: cdn.aliyun, source_id: 'providers.yaml#cdn.tencent'",
+    )
+    summary = snap.run_check(repo_root=repo, leakscan_pins=PINS, git=_git(), fetcher=_no_network)
+    assert not summary.ok
+    assert any(
+        "entry cdn.aliyun source_id" in i and "providers.yaml#cdn.aliyun" in i
+        for i in summary.local.issues
+    )
 
 
 def test_checkout_crlf_normalization_is_detected(repo: Path) -> None:
@@ -645,3 +687,54 @@ def test_fetch_short_body_against_content_length_is_fetch_error(repo: Path) -> N
 
 def test_cli_sync_requires_fetch(repo: Path) -> None:
     assert snap.main(["--repo-root", str(repo), "--sync"], fetcher=_no_network, git=_git()) == 2
+
+
+def _patch_leakscan_pins(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(snap, "_PINNED_DOMAIN_FILES", PINS)
+
+
+def test_cli_local_read_permission_error_is_structured_failure(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_leakscan_pins(monkeypatch)
+    target = repo / snap.PSL_LOCAL_REL
+    real_open = Path.open
+
+    def deny(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self == target:
+            raise PermissionError(13, "synthetic denied", str(self))
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", deny)
+    code = snap.main(["--repo-root", str(repo), "--json"], fetcher=_no_network, git=_git())
+    receipt = json.loads(capsys.readouterr().out)
+    assert code == 3
+    assert receipt["ok"] is False and receipt["error_kind"] == "local_io_error"
+    assert "synthetic denied" in receipt["error"]
+
+
+def test_cli_atomic_write_permission_error_is_structured_failure(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_leakscan_pins(monkeypatch)
+    psl = repo / snap.PSL_LOCAL_REL
+    broken = PSL_BYTES.replace(b"\r\n", b"\n")
+    psl.write_bytes(broken)
+
+    def deny(path: Path, data: bytes, mode: int) -> None:
+        raise PermissionError(13, "synthetic write denied", str(path))
+
+    monkeypatch.setattr(snap, "_atomic_replace_public", deny)
+    code = snap.main(
+        ["--repo-root", str(repo), "--source", "psl", "--fetch", "--sync", "--json"],
+        fetcher=lambda url, limit, timeout: PSL_BYTES,
+        git=_git(),
+    )
+    receipt = json.loads(capsys.readouterr().out)
+    assert code == 3
+    assert receipt == {
+        "ok": False,
+        "error_kind": "local_io_error",
+        "error": receipt["error"],
+    } and "synthetic write denied" in receipt["error"]
+    assert psl.read_bytes() == broken

@@ -136,6 +136,10 @@ class BoundedDownloadError(SnapshotError):
     """Raised when an official bounded upstream download fails or exceeds limits."""
 
 
+class LocalIOError(SnapshotError):
+    """Raised for unexpected local stat/open/read/write failures; never a repairable state."""
+
+
 @dataclass(frozen=True, slots=True)
 class NoticesPins:
     psl_commit: str
@@ -237,12 +241,15 @@ def git_blob_sha1(data: bytes) -> str:
 
 
 def _read_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
-    if path.is_symlink():
-        raise SnapshotConfigError(f"refusing symlink: {path}")
-    if not path.is_file():
-        raise SnapshotConfigError(f"missing regular file: {path}")
-    with path.open("rb") as handle:
-        data = handle.read(max_bytes + 1)
+    try:
+        if path.is_symlink():
+            raise SnapshotConfigError(f"refusing symlink: {path}")
+        if not path.is_file():
+            raise SnapshotConfigError(f"missing regular file: {path}")
+        with path.open("rb") as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise LocalIOError(f"local read failed for {path}: {exc}") from exc
     if len(data) > max_bytes:
         raise SnapshotConfigError(f"file exceeds {max_bytes} bytes: {path}")
     return data
@@ -300,9 +307,43 @@ def effective_text_attribute(
     return fields[2].decode("utf-8", errors="replace")
 
 
-def read_index_blob(git: GitRunner, repo_root: Path, rel_path: str) -> bytes:
-    """Return the exact staged blob bytes (no filters applied)."""
-    return git(["cat-file", "blob", f":{rel_path}"], repo_root)
+def staged_blob_oid(git: GitRunner, repo_root: Path, rel_path: str) -> str:
+    """Return the stage-0 regular-file index OID for ``rel_path``."""
+    listing = git(["ls-files", "-s", "-z", "--", rel_path], repo_root)
+    records = [r for r in listing.split(b"\0") if r]
+    if len(records) != 1:
+        raise SnapshotConfigError(f"expected exactly one stage-0 index entry for {rel_path}")
+    meta, sep, path = records[0].partition(b"\t")
+    fields = meta.split(b" ")
+    if (
+        not sep
+        or path.decode("utf-8", errors="replace") != rel_path
+        or len(fields) != 3
+        or fields[0] not in (b"100644", b"100755")
+        or fields[2] != b"0"
+        or not _COMMIT_RE.fullmatch(fields[1].decode("ascii", errors="replace"))
+    ):
+        raise SnapshotConfigError(f"unexpected index entry for {rel_path}")
+    return fields[1].decode("ascii")
+
+
+def read_index_blob(
+    git: GitRunner, repo_root: Path, rel_path: str, *, max_bytes: int
+) -> tuple[str, bytes]:
+    """Return ``(oid, bytes)`` of the stage-0 index blob; size is bounded before any read."""
+    oid = staged_blob_oid(git, repo_root, rel_path)
+    size_text = git(["cat-file", "-s", oid], repo_root).strip()
+    if not size_text.isdigit():
+        raise SnapshotConfigError(f"unexpected git cat-file -s output for {rel_path}")
+    size = int(size_text)
+    if size > max_bytes:
+        raise SnapshotConfigError(
+            f"index blob {oid} for {rel_path} exceeds {max_bytes} bytes ({size})"
+        )
+    data = git(["cat-file", "blob", oid], repo_root)
+    if len(data) != size or git_blob_sha1(data) != oid:
+        raise SnapshotConfigError(f"index blob {oid} for {rel_path} changed while reading")
+    return oid, data
 
 
 _FILTER_ATTR_SAFE = ("unspecified", "unset")
@@ -340,7 +381,11 @@ def configured_filter_drivers(git: GitRunner, repo_root: Path) -> frozenset[str]
 
 
 def filter_conversion_issues(
-    git: GitRunner, repo_root: Path, rel_path: str, index_bytes: bytes | None, checkout: bool
+    git: GitRunner,
+    repo_root: Path,
+    rel_path: str,
+    index_blob: tuple[str, bytes] | None,
+    checkout: bool,
 ) -> list[str]:
     """Prove checkout (smudge) and add (clean) conversions are byte-identical under autocrlf.
 
@@ -375,10 +420,15 @@ def filter_conversion_issues(
                 )
                 continue
             conv = (*prefix, *_NEUTRALIZE_FILTER_ARGS, *_AUTOCRLF_ARGS)
-            if index_bytes is not None:
-                smudged = git(
-                    [*conv, "cat-file", "--filters", f":{rel_path}"], repo_root
-                )
+            if index_blob is not None:
+                index_oid, index_bytes = index_blob
+                if staged_blob_oid(git, repo_root, rel_path) != index_oid:
+                    raise SnapshotConfigError(
+                        f"index entry for {rel_path} changed since its size-checked read"
+                    )
+                # ``:<path>`` makes Git load attributes like a checkout of that index entry
+                # (incl. the staged .gitattributes fallback); ``--path=`` with a bare OID does not.
+                smudged = git([*conv, "cat-file", "--filters", f":{rel_path}"], repo_root)
                 if smudged != index_bytes:
                     issues.append(
                         f"checkout filter under core.autocrlf=true alters {rel_path} with {view} "
@@ -482,7 +532,14 @@ def load_cdn_snapshot_pin(snapshot_path: Path) -> CdnSnapshotPin:
     if isinstance(declared, list):
         for item in declared:  # pyright: ignore[reportUnknownVariableType]
             if isinstance(item, dict) and isinstance(item.get("provider_id"), str):  # pyright: ignore[reportUnknownMemberType]
-                declared_ids.add(str(item["provider_id"]))  # pyright: ignore[reportUnknownArgumentType]
+                pid = str(item["provider_id"])  # pyright: ignore[reportUnknownArgumentType]
+                source_id: object = item.get("source_id")  # pyright: ignore[reportUnknownMemberType]
+                if source_id != f"providers.yaml#{pid}":
+                    raise SnapshotConfigError(
+                        f"{CDN_SNAPSHOT_REL} entry {pid} source_id {source_id!r} "
+                        f"must equal 'providers.yaml#{pid}'"
+                    )
+                declared_ids.add(pid)
     return CdnSnapshotPin(
         version=version.strip(),
         commit=commit,
@@ -620,13 +677,13 @@ def verify_local_state(
             issues.append(f"leakscan pin missing or malformed for {rel}")
             continue
 
-        index_bytes: bytes | None = None
+        index_blob: tuple[str, bytes] | None = None
         try:
-            index_bytes = read_index_blob(git, repo_root, rel)
+            index_blob = read_index_blob(git, repo_root, rel, max_bytes=MAX_PSL_BYTES)
         except SnapshotConfigError as exc:
             issues.append(str(exc))
         else:
-            index_digests[rel] = sha256_bytes(index_bytes)
+            index_digests[rel] = sha256_bytes(index_blob[1])
             if index_digests[rel] != expected:
                 issues.append(
                     f"index raw-byte SHA-256 mismatch for {rel}: "
@@ -653,7 +710,7 @@ def verify_local_state(
         try:
             issues.extend(
                 filter_conversion_issues(
-                    git, repo_root, rel, index_bytes, checkout=rel in checkout_digests
+                    git, repo_root, rel, index_blob, checkout=rel in checkout_digests
                 )
             )
         except SnapshotConfigError as exc:
@@ -1311,18 +1368,26 @@ def main(
         print(f"error: {error}", file=sys.stderr)
         return 2
 
-    summary = run_check(
-        repo_root=args.repo_root,
-        source=args.source,
-        fetch=args.fetch,
-        sync=args.sync,
-        psl_ref=args.psl_ref,
-        cdncheck_ref=args.cdncheck_ref,
-        cdncheck_sha256=args.cdncheck_sha256,
-        timeout=args.timeout,
-        fetcher=fetcher,
-        git=git,
-    )
+    try:
+        summary = run_check(
+            repo_root=args.repo_root,
+            source=args.source,
+            fetch=args.fetch,
+            sync=args.sync,
+            psl_ref=args.psl_ref,
+            cdncheck_ref=args.cdncheck_ref,
+            cdncheck_sha256=args.cdncheck_sha256,
+            timeout=args.timeout,
+            fetcher=fetcher,
+            git=git,
+        )
+    except (LocalIOError, OSError) as exc:
+        receipt = {"ok": False, "error_kind": "local_io_error", "error": str(exc)}
+        if args.json:
+            print(json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2))
+        else:
+            print(f"error: local I/O failure: {exc}", file=sys.stderr)
+        return 3
     if args.json:
         print(json.dumps(summary_to_dict(summary), ensure_ascii=False, sort_keys=True, indent=2))
     else:
