@@ -143,16 +143,18 @@ _CATALOG_ROLE_CN = {"edge_provider": "边缘/CDN（回源配置与边缘日志�
 _INFRA_LEAD_CATEGORIES = frozenset({
     "DOMAIN", "IP", "URL", "ADMIN_PANEL", "SELF_HOSTED_IM", "REMOTE_CONFIG",
 })
-#: 注册商受文前缀（leads.py 域名线索 where 的固定形态）；同串里若并入了 CDN 等其他受文（「；」
-#: 连接）就不再是"仅注册商"。
+#: 注册商受文前缀（leads.py 域名线索 where 的固定形态）；同串里可能用「；」并入 CDN 等其他受文，
+#: 须逐段判断：只出现在注册商段里的厂商不得因注册商身份展开基础设施附录。
 _REGISTRAR_PREFIX = "域名注册商"
 #: SDK_SERVICE 的 value 是 sdks.yaml 规则展示名；sms 类规则名一律带「短信」或 SMS 字样。
 _SMS_LABEL = re.compile(r"短信|(?<![a-z0-9])sms(?![a-z0-9])", re.IGNORECASE)
 _SMS_ROUTE: dict[str, Any] = {"route": "service", "roles": [], "templates": [(None, "sms_channel")]}
 
 
-def _is_registrar_only(recipient: str) -> bool:
-    return recipient.startswith(_REGISTRAR_PREFIX) and "；" not in recipient
+def _non_registrar_text(recipient: str) -> str:
+    """受文按「；」分段后去掉注册商段，剩余段落即独立受文（可能为空）。"""
+    return "；".join(s for s in recipient.split("；")
+                    if not s.strip().startswith(_REGISTRAR_PREFIX))
 
 
 def _letter_catalog() -> dict[str, Any]:
@@ -163,7 +165,6 @@ def catalog_appendix_lines(hint_text: str,
                            attribution: dict[str, Any] | None = None,
                            catalog: dict[str, Any] | None = None,
                            allow_infra: bool = True,
-                           registrar_only: bool = False,
                            sms_service: bool = False) -> list[str]:
     """按受文机关文本离线匹配厂商受理目录，输出文书附录行；无匹配 → 空 list。
 
@@ -175,8 +176,9 @@ def catalog_appendix_lines(hint_text: str,
     ★hint_text **只含受文机关**：Lead.subject 多为注册人/备案主体（常是个人或母品牌公司），
     拿它做关键字会把注册人特征误读成基础设施证据—— registrar/ICP/CONTACT 类线索因此
     绝不该附加任何云/CDN 附录。
-    ``registrar_only``：受文仅为注册商——只保留在同域归因里被独立正向观测到角色的基础设施
-    条目（注册商身份本身不是云/CDN 角色证据，Cloudflare 亦然）。
+    注册商段（「域名注册商」前缀，按「；」分段）：只在注册商段命中、未在其他受文段命中的
+    条目，仅保留同域归因里被独立正向观测到角色的基础设施条目（注册商身份本身不是云/CDN
+    角色证据，Cloudflare 亦然）；其他段明确列出的 CDN 等受文照常保留。
     ``sms_service``：已识别的短信 SDK 线索——只保留目录里带 sms 类别的条目，并且只出短信
     通道清单，既不出基础设施清单也不当作其他服务。
     """
@@ -187,9 +189,12 @@ def catalog_appendix_lines(hint_text: str,
         # 非基础设施语境（CONTACT / 注册商 / ICP / 凭据等线索）：云/CDN/DNS 附录整类不展开，
         # IM/短信/支付等**服务接入方**条目不受影响——它们本就按自己的服务模板出函。
         matches = [m for m in matches if not m.get("roles")]
-    elif registrar_only:
+    else:
+        independent = {m.get("provider_id")
+                       for m in match_catalog_providers(_non_registrar_text(hint_text), catalog)}
         matches = [m for m in matches
-                   if m.get("roles") and observed_catalog_roles(m, attribution)]
+                   if m.get("provider_id") in independent
+                   or (m.get("roles") and observed_catalog_roles(m, attribution))]
     if not matches:
         return []
     lines: list[str] = ["## 厂商调证受理参考（离线目录，经授权人员人工审核后引用）", ""]
@@ -747,7 +752,6 @@ def _lead_to_letter(
         attribution if isinstance(attribution, dict) else None,
         catalog=_letter_catalog(),
         allow_infra=category.strip().upper() in _INFRA_LEAD_CATEGORIES,
-        registrar_only=_is_registrar_only(recipient),
         sms_service=(category.strip().upper() == "SDK_SERVICE"
                      and bool(_SMS_LABEL.search(target))),
     )

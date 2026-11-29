@@ -495,6 +495,22 @@ def test_registrar_with_same_domain_ipless_edge_is_joined_edge_only() -> None:
     assert "资源实例" not in body, "no speculative origin/host request"
 
 
+def test_mixed_registrar_and_cdn_recipient_keeps_cdn_only() -> None:
+    where = "域名注册商：Cloudflare, Inc.；CDN 服务商：Fastly"
+    for att in (None, {"ips": [], "domain_edge_provider": {"name": "Fastly"}}):
+        body = build_letters(_domain_report(where, att))[0]["body_md"]
+        appendix = body.split("厂商调证受理参考", 1)[1]
+        assert "### Fastly" in appendix
+        assert "Cloudflare" not in appendix, "registrar-only brand must not become CDN candidate"
+
+
+def test_mixed_recipient_registrar_brand_kept_when_same_domain_observed() -> None:
+    att = {"ips": [], "domain_edge_provider": {"name": "Cloudflare"}}
+    where = "域名注册商：Cloudflare, Inc.；CDN 服务商：Fastly"
+    appendix = build_letters(_domain_report(where, att))[0]["body_md"].split("厂商调证受理参考", 1)[1]
+    assert "### Fastly" in appendix and "### Cloudflare" in appendix
+
+
 @pytest.mark.parametrize("value,where", [
     ("腾讯云短信 (Tencent Cloud SMS)", "腾讯云计算（北京）有限责任公司"),
     ("阿里云短信 (Aliyun SMS / Dypns)", "阿里云计算有限公司"),
