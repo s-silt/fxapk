@@ -456,12 +456,27 @@ def _parse_envelope(kind: str, stdout: str) -> tuple[Any, bytes]:
     return value, result_bytes
 
 
+# Fixed bootstrap for ``python -I -B -c``: argv[1] is the trusted package root, argv[2:] the worker argv.
+# Values arrive only through argv; nothing is interpolated into this source.
+_WORKER_BOOTSTRAP = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from fxapk.core.isolated_ingest import _worker_main; "
+    "raise SystemExit(_worker_main(sys.argv[2:]))"
+)
+
+
+def _trusted_root() -> str:
+    """Directory containing the ``fxapk`` package this module was loaded from (site-packages or checkout)."""
+    return str(Path(__file__).resolve().parents[2])
+
+
+def _worker_command(request: Path) -> list[str]:
+    return [sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP, _trusted_root(), str(request)]
+
+
 def _worker_env() -> dict[str, str]:
-    env = dict(os.environ)
-    root = str(Path(__file__).resolve().parents[2])
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = root + (os.pathsep + existing if existing else "")
-    return env
+    """Inherited env minus every ``PYTHON*`` override (search paths, startup, home); ``-I`` ignores them too."""
+    return {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
 
 
 _COPY_CHUNK = 1024 * 1024
@@ -511,7 +526,7 @@ def run_isolated(kind: str, inputs: Mapping[str, bytes | Path], limits: IngestLi
             request = temp / "request.json"
             request.write_bytes(_dumps({"version": SCHEMA_VERSION, "kind": kind, "inputs": entries}))
             run = run_owned(
-                [sys.executable, "-B", "-m", "fxapk.core.isolated_ingest", str(request)],
+                _worker_command(request),
                 timeout=bounds.timeout_sec,
                 env=_worker_env(),
                 memory_bytes=bounds.memory_bytes,

@@ -182,3 +182,23 @@ def test_windows_uv_venv_launcher_budget_counts_gate_launcher_worker(monkeypatch
     # Without the redirector only gate + worker exist; the budget does not widen.
     monkeypatch.setattr(isolated_ingest.sys, "prefix", r"C:\uv\python\cpython-3.12")
     assert isolated_ingest.IngestLimits().max_processes == 2
+
+
+def test_worker_launch_is_isolated_with_trusted_root_and_request_as_argv(monkeypatch) -> None:
+    monkeypatch.setenv("PYTHONPATH", "untrusted-search-path")
+    monkeypatch.setenv("PYTHONSTARTUP", "untrusted-startup")
+    monkeypatch.setenv("PYTHONUSERBASE", "untrusted-userbase")
+    monkeypatch.setenv("FXAPK_KEEP_ME", "1")
+    seen = {}
+    monkeypatch.setattr(isolated_ingest, "run_owned",
+                        lambda cmd, **k: seen.update(k, cmd=cmd) or _owned("", codes=("output_limit",)))
+    run_isolated("har", _har_files())
+    cmd = seen["cmd"]
+    root = str(Path(isolated_ingest.__file__).resolve().parents[2])
+    assert cmd[:4] == [sys.executable, "-I", "-B", "-c"]
+    assert cmd[4] == isolated_ingest._WORKER_BOOTSTRAP
+    assert cmd[5] == root and Path(root, "fxapk", "core", "isolated_ingest.py").is_file()
+    assert len(cmd) == 7 and Path(cmd[6]).name == "request.json"
+    assert root not in cmd[4] and cmd[6] not in cmd[4]
+    assert not any(key.upper().startswith("PYTHON") for key in seen["env"])
+    assert seen["env"]["FXAPK_KEEP_ME"] == "1"
