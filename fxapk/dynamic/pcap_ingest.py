@@ -605,6 +605,9 @@ def _has_pcap_magic(data: bytes) -> bool:
 
 
 MAX_CAPTURE_BYTES = 256 * 1024 * 1024
+#: Plain capture files at or above this size are decoded in the owned, bounded child
+#: (``parse_pcap_isolated``); failures there degrade explicitly, never back to in-process.
+ISOLATION_MIN_CAPTURE_BYTES = 32 * 1024 * 1024
 
 
 def parse_pcap(path: str) -> PcapSummary:
@@ -620,8 +623,11 @@ def parse_pcap(path: str) -> PcapSummary:
             return PcapSummary(parse_status="resource_limit" if "budget" in code else "read_error", error=code)
     try:
         file = Path(path)
-        if file.stat().st_size > MAX_CAPTURE_BYTES:
+        size = file.stat().st_size
+        if size > MAX_CAPTURE_BYTES:
             return PcapSummary(parse_status="resource_limit", error="capture exceeds byte budget; split offline before parsing")
+        if size >= ISOLATION_MIN_CAPTURE_BYTES:
+            return parse_pcap_isolated(path)[0]
         with file.open("rb") as stream:
             data = read_limited(stream, MAX_CAPTURE_BYTES)
         if len(data) > MAX_CAPTURE_BYTES:
@@ -630,6 +636,26 @@ def parse_pcap(path: str) -> PcapSummary:
         logger.exception("[pcap] 读取 pcap 失败：%s", path)
         return PcapSummary(parse_status="read_error", error=f"{type(exc).__name__}: {exc}")
     return parse_pcap_bytes(data)
+
+
+def parse_pcap_isolated(path: str, limits: object = None) -> tuple[PcapSummary, dict]:
+    """Opt-in: parse a plain capture file in an owned bounded child.
+
+    Returns the summary plus the isolation receipt. Any unverified run degrades to an
+    explicit ``isolation_failed`` summary; there is no fallback to in-process parsing.
+    """
+    from fxapk.core.isolated_ingest import IngestLimits, build_receipt, run_isolated
+
+    bounds = limits if isinstance(limits, IngestLimits) else IngestLimits(max_input_bytes=MAX_CAPTURE_BYTES)
+    if "::" in path:
+        receipt = build_receipt("pcap", bounds, reason="isolation_unsupported_input")
+        return PcapSummary(parse_status="isolation_failed", error="isolation_unsupported_input"), receipt
+    outcome = run_isolated("pcap", {path: Path(path)}, bounds)
+    if outcome.value is None:
+        reason = str(outcome.receipt.get("reason"))
+        status = "resource_limit" if reason == "input_limit" else "isolation_failed"
+        return PcapSummary(parse_status=status, error=reason), outcome.receipt
+    return outcome.value, outcome.receipt
 
 
 def parse_pcap_bytes(data: bytes) -> PcapSummary:
