@@ -303,6 +303,8 @@ def test_refuses_hardlink_and_symlink_without_modifying_targets(
     hard_dir = _make_private_local_dir(tmp_path / "hardlink_cache")
     victim = tmp_path / "victim.bin"
     victim.write_bytes(b"unrelated-payload")
+    if os.name != "nt":
+        victim.chmod(0o600)
     victim_sha = _sha256_file(victim)
     hard_db = hard_dir / corpus_sqlite.DEFAULT_DB_FILENAME
     os.link(victim, hard_db)
