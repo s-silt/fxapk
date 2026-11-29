@@ -357,19 +357,10 @@ def _try_write_derived_index(
     if backend is None or not backend.is_supported_sqlite_version():
         return False
     try:
-        if not backend.check_backend_availability(root).available:
-            return True
-        cache_dir = _derived_index_dir(root)
-        if not os.path.lexists(cache_dir):
-            try:
-                os.mkdir(cache_dir, 0o700)
-            except FileExistsError:
-                if not backend.check_backend_availability(cache_dir).available:
-                    return True
-            else:
-                if not backend.check_backend_availability(cache_dir).available:
-                    return True
-        elif not backend.check_backend_availability(cache_dir).available:
+        cache_dir = backend.ensure_private_derived_index_dir(
+            root, DERIVED_INDEX_DIR
+        )
+        if cache_dir is None:
             return True
         index = backend.CorpusSqliteIndex(cache_dir)
         index.replace_rows(

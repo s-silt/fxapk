@@ -52,6 +52,7 @@ __all__ = [
     "FORMAT_NAME",
     "SCHEMA_VERSION",
     "check_backend_availability",
+    "ensure_private_derived_index_dir",
     "is_supported_sqlite_version",
 ]
 
@@ -301,6 +302,21 @@ def _is_owner_private_posix(st: os.stat_result) -> bool:
     return True
 
 
+def _has_parent_path_component(raw: str) -> bool:
+    if ".." in Path(raw).parts:
+        return True
+    if os.name == "nt":
+        _, rest = os.path.splitdrive(raw)
+        for part in rest.replace("\\", "/").split("/"):
+            if part == ".." or part.rstrip(" ") == "..":
+                return True
+    else:
+        for part in raw.split("/"):
+            if part == "..":
+                return True
+    return False
+
+
 def _is_safe_cache_dir_path(path: Path) -> bool:
     raw = os.fspath(path)
     if not raw or "\x00" in raw:
@@ -313,6 +329,8 @@ def _is_safe_cache_dir_path(path: Path) -> bool:
         or raw.startswith("\\\\")
         or raw.startswith("//")
     ):
+        return False
+    if _has_parent_path_component(raw):
         return False
     if os.name == "nt":
         _, rest = os.path.splitdrive(raw)
@@ -327,8 +345,19 @@ def _is_safe_cache_dir_path(path: Path) -> bool:
     return True
 
 
+def _resolve_consistent_abs_path(path: Path) -> Path | None:
+    if not _is_safe_cache_dir_path(path):
+        return None
+    abs_path = Path(os.path.abspath(os.fspath(path)))
+    if not _is_safe_cache_dir_path(abs_path):
+        return None
+    return abs_path
+
+
 def _has_ancestor_symlink_or_reparse(path: Path) -> bool:
-    current = Path(os.path.abspath(os.fspath(path)))
+    current = _resolve_consistent_abs_path(path)
+    if current is None:
+        return True
     while True:
         try:
             st = os.lstat(current)
@@ -343,12 +372,36 @@ def _has_ancestor_symlink_or_reparse(path: Path) -> bool:
     return False
 
 
-def _is_owner_private_windows_dir(path: Path) -> bool:
+def _is_owner_private_windows_acl(
+    path: Path,
+    *,
+    require_protected_dacl: bool = True,
+) -> bool:
     if os.name != "nt":
         return True
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return False
+    try:
+        st = os.lstat(abs_path)
+    except OSError:
+        return False
+    if _is_reparse_or_symlink(st):
+        return False
+    if require_protected_dacl:
+        if not stat.S_ISDIR(st.st_mode):
+            return False
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False
+
     try:
         import ctypes
         from ctypes import wintypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
 
         se_file_object = 1
         owner_security_information = 0x00000001
@@ -358,6 +411,9 @@ def _is_owner_private_windows_dir(path: Path) -> bool:
         acl_size_information = 2
         access_allowed_ace_type = 0x00
         access_denied_ace_type = 0x01
+        inherit_only_ace = 0x08
+        token_query = 0x0008
+        token_user_info_class = 1
 
         class _ACL_SIZE_INFORMATION(ctypes.Structure):
             _fields_ = [
@@ -373,11 +429,42 @@ def _is_owner_private_windows_dir(path: Path) -> bool:
                 ("AceSize", ctypes.c_uint16),
             ]
 
-        kernel32 = ctypes.windll.kernel32
-        advapi32 = ctypes.windll.advapi32
+        class _SID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("Sid", ctypes.c_void_p),
+                ("Attributes", wintypes.DWORD),
+            ]
+
+        class _TOKEN_USER(ctypes.Structure):
+            _fields_ = [("User", _SID_AND_ATTRIBUTES)]
+
+        kernel32 = windll.kernel32
+        advapi32 = windll.advapi32
+
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
 
         kernel32.LocalFree.argtypes = [ctypes.c_void_p]
         kernel32.LocalFree.restype = ctypes.c_void_p
+
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
 
         advapi32.GetNamedSecurityInfoW.argtypes = [
             wintypes.LPCWSTR,
@@ -433,11 +520,45 @@ def _is_owner_private_windows_dir(path: Path) -> bool:
                 if str_ptr.value:
                     kernel32.LocalFree(str_ptr)
 
+        token_handle = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(),
+            token_query,
+            ctypes.byref(token_handle),
+        ):
+            return False
+        try:
+            needed = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(
+                token_handle,
+                token_user_info_class,
+                None,
+                0,
+                ctypes.byref(needed),
+            )
+            if needed.value < ctypes.sizeof(_TOKEN_USER):
+                return False
+            token_buf = ctypes.create_string_buffer(needed.value)
+            if not advapi32.GetTokenInformation(
+                token_handle,
+                token_user_info_class,
+                token_buf,
+                needed.value,
+                ctypes.byref(needed),
+            ):
+                return False
+            token_user = _TOKEN_USER.from_buffer(token_buf)
+            current_user_sid = _sid_to_str(ctypes.c_void_p(token_user.User.Sid))
+        finally:
+            kernel32.CloseHandle(token_handle)
+        if not current_user_sid:
+            return False
+
         psid_owner = ctypes.c_void_p()
         pdacl = ctypes.c_void_p()
         psd = ctypes.c_void_p()
         err = advapi32.GetNamedSecurityInfoW(
-            os.path.abspath(os.fspath(path)),
+            os.fspath(abs_path),
             se_file_object,
             owner_security_information | dacl_security_information,
             ctypes.byref(psid_owner),
@@ -461,15 +582,24 @@ def _is_owner_private_windows_dir(path: Path) -> bool:
                 return False
             if (control.value & se_dacl_present) == 0:
                 return False
-            if (control.value & se_dacl_protected) == 0:
+            if require_protected_dacl and (control.value & se_dacl_protected) == 0:
                 return False
 
             owner_sid = _sid_to_str(psid_owner)
             if not owner_sid:
                 return False
+            allowed_owners = frozenset(
+                {
+                    current_user_sid,
+                    "S-1-5-18",      # NT AUTHORITY\SYSTEM
+                    "S-1-5-32-544",  # BUILTIN\Administrators
+                }
+            )
+            if owner_sid not in allowed_owners:
+                return False
             allowed_sids = frozenset(
                 {
-                    owner_sid,
+                    current_user_sid,
                     "S-1-3-4",       # OWNER RIGHTS
                     "S-1-5-18",      # NT AUTHORITY\SYSTEM
                     "S-1-5-32-544",  # BUILTIN\Administrators
@@ -487,6 +617,7 @@ def _is_owner_private_windows_dir(path: Path) -> bool:
             if size_info.AceCount == 0:
                 return False
 
+            has_effective_allow = False
             for idx in range(size_info.AceCount):
                 ace_ptr = ctypes.c_void_p()
                 if not advapi32.GetAce(pdacl, idx, ctypes.byref(ace_ptr)):
@@ -504,23 +635,202 @@ def _is_owner_private_windows_dir(path: Path) -> bool:
                 sid_str = _sid_to_str(sid_ptr)
                 if sid_str is None or sid_str not in allowed_sids:
                     return False
-            return True
+                mask = wintypes.DWORD.from_address(ace_ptr.value + 4).value
+                if (header.AceFlags & inherit_only_ace) == 0 and mask != 0:
+                    has_effective_allow = True
+            return has_effective_allow
         finally:
             kernel32.LocalFree(psd)
     except Exception:
         return False
 
 
-def _is_local_filesystem_windows(path: Path) -> bool:
-    raw = os.fspath(path)
-    if raw.startswith("\\\\?\\UNC\\") or raw.startswith("//?/UNC/"):
-        return False
-    if (raw.startswith("\\\\") or raw.startswith("//")) and not raw.startswith("\\\\?\\"):
-        return False
+def _is_owner_private_windows_dir(path: Path) -> bool:
+    return _is_owner_private_windows_acl(path, require_protected_dacl=True)
 
-    abspath = os.path.abspath(raw)
-    if abspath.startswith("\\\\?\\"):
-        abspath = abspath[4:]
+
+def _is_valid_windows_sid_str(sid: str) -> bool:
+    if not sid.startswith("S-1-"):
+        return False
+    parts = sid[2:].split("-")
+    return len(parts) >= 2 and all(part.isdigit() for part in parts)
+
+
+def _create_private_windows_dir(path: Path) -> str:
+    """Create a directory on Windows with a protected owner-private DACL.
+
+    Returns "created", "exists" (without touching existing ACLs), or "error".
+    """
+    if os.name != "nt":
+        return "error"
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return "error"
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        win_dll = getattr(ctypes, "WinDLL", None)
+        get_last_error = getattr(ctypes, "get_last_error", None)
+        if win_dll is None or get_last_error is None:
+            return "error"
+
+        token_query = 0x0008
+        token_user_info_class = 1
+        sddl_revision_1 = 1
+        error_already_exists = 183
+
+        class _SID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("Sid", ctypes.c_void_p),
+                ("Attributes", wintypes.DWORD),
+            ]
+
+        class _TOKEN_USER(ctypes.Structure):
+            _fields_ = [("User", _SID_AND_ATTRIBUTES)]
+
+        class _SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [
+                ("nLength", wintypes.DWORD),
+                ("lpSecurityDescriptor", ctypes.c_void_p),
+                ("bInheritHandle", wintypes.BOOL),
+            ]
+
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        advapi32 = win_dll("advapi32", use_last_error=True)
+
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        kernel32.CreateDirectoryW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.POINTER(_SECURITY_ATTRIBUTES),
+        ]
+        kernel32.CreateDirectoryW.restype = wintypes.BOOL
+
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(wintypes.ULONG),
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = (
+            wintypes.BOOL
+        )
+
+        token_handle = wintypes.HANDLE()
+        if not advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(),
+            token_query,
+            ctypes.byref(token_handle),
+        ):
+            return "error"
+        current_user_sid: str | None = None
+        try:
+            needed = wintypes.DWORD(0)
+            advapi32.GetTokenInformation(
+                token_handle,
+                token_user_info_class,
+                None,
+                0,
+                ctypes.byref(needed),
+            )
+            if needed.value < ctypes.sizeof(_TOKEN_USER):
+                return "error"
+            token_buf = ctypes.create_string_buffer(needed.value)
+            if not advapi32.GetTokenInformation(
+                token_handle,
+                token_user_info_class,
+                token_buf,
+                needed.value,
+                ctypes.byref(needed),
+            ):
+                return "error"
+            token_user = _TOKEN_USER.from_buffer(token_buf)
+            sid_ptr = ctypes.c_void_p(token_user.User.Sid)
+            if not sid_ptr.value:
+                return "error"
+            str_ptr = ctypes.c_void_p()
+            if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(str_ptr)):
+                return "error"
+            try:
+                if str_ptr.value:
+                    current_user_sid = ctypes.wstring_at(str_ptr.value)
+            finally:
+                if str_ptr.value:
+                    kernel32.LocalFree(str_ptr)
+        finally:
+            kernel32.CloseHandle(token_handle)
+
+        if not current_user_sid or not _is_valid_windows_sid_str(current_user_sid):
+            return "error"
+
+        trustees = ["SY", "BA"]
+        if current_user_sid not in ("S-1-5-18", "S-1-5-32-544"):
+            trustees.append(current_user_sid)
+        sddl = "D:P" + "".join(f"(A;OICI;FA;;;{sid})" for sid in trustees)
+
+        psd = ctypes.c_void_p()
+        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl,
+            sddl_revision_1,
+            ctypes.byref(psd),
+            None,
+        ):
+            return "error"
+        if not psd.value:
+            return "error"
+        try:
+            sa = _SECURITY_ATTRIBUTES()
+            sa.nLength = ctypes.sizeof(_SECURITY_ATTRIBUTES)
+            sa.lpSecurityDescriptor = psd
+            sa.bInheritHandle = False
+            if kernel32.CreateDirectoryW(os.fspath(abs_path), ctypes.byref(sa)):
+                return "created"
+            if int(get_last_error()) == error_already_exists:
+                return "exists"
+            return "error"
+        finally:
+            kernel32.LocalFree(psd)
+    except Exception:
+        return "error"
+
+
+def _is_local_filesystem_windows(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return False
+    abspath = os.fspath(abs_path)
     drive, _ = os.path.splitdrive(abspath)
     if len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
         return False
@@ -528,7 +838,10 @@ def _is_local_filesystem_windows(path: Path) -> bool:
     try:
         import ctypes
 
-        kernel32 = ctypes.windll.kernel32
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        kernel32 = windll.kernel32
         get_drive_type = kernel32.GetDriveTypeW
         get_drive_type.argtypes = [ctypes.c_wchar_p]
         get_drive_type.restype = ctypes.c_uint
@@ -542,8 +855,11 @@ def _is_local_filesystem_linux(path: Path) -> bool:
     mounts_path = "/proc/mounts"
     if not os.path.exists(mounts_path):
         return False
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return False
     try:
-        resolved = os.path.realpath(os.fspath(path))
+        resolved = os.path.realpath(os.fspath(abs_path))
         best_mount = ""
         best_fstype = ""
         with open(mounts_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -575,30 +891,34 @@ def _is_local_filesystem(path: Path) -> bool:
 
 
 def _validate_private_local_dir(cache_dir: Path) -> tuple[bool, str]:
-    if not _is_safe_cache_dir_path(cache_dir):
+    abs_dir = _resolve_consistent_abs_path(cache_dir)
+    if abs_dir is None:
         return False, "cache_dir_unsafe_path"
     try:
-        st = os.lstat(cache_dir)
+        st = os.lstat(abs_dir)
     except OSError:
         return False, "cache_dir_unavailable"
     if _is_reparse_or_symlink(st):
         return False, "cache_dir_symlink_or_reparse"
     if not stat.S_ISDIR(st.st_mode):
         return False, "cache_dir_not_directory"
-    if _has_ancestor_symlink_or_reparse(cache_dir):
+    if _has_ancestor_symlink_or_reparse(abs_dir):
         return False, "cache_dir_ancestor_symlink_or_reparse"
     if not _is_owner_private_posix(st):
         return False, "cache_dir_not_owner_private"
-    if not _is_owner_private_windows_dir(cache_dir):
+    if not _is_owner_private_windows_dir(abs_dir):
         return False, "cache_dir_not_owner_private_windows"
-    if not _is_local_filesystem(cache_dir):
+    if not _is_local_filesystem(abs_dir):
         return False, "cache_dir_not_local_filesystem"
     return True, "ok"
 
 
 def _validate_existing_cache_file(path: Path) -> tuple[bool, str]:
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return False, "cache_file_unsafe_path"
     try:
-        st = os.lstat(path)
+        st = os.lstat(abs_path)
     except FileNotFoundError:
         return True, "missing"
     except OSError:
@@ -612,6 +932,8 @@ def _validate_existing_cache_file(path: Path) -> tuple[bool, str]:
         return False, "cache_file_not_owner_private"
     if st.st_nlink != 1:
         return False, "cache_file_hardlinked"
+    if not _is_owner_private_windows_acl(abs_path, require_protected_dacl=False):
+        return False, "cache_file_not_owner_private_windows"
     return True, "ok"
 
 
@@ -621,10 +943,16 @@ def _sidecar_paths(db_path: Path) -> tuple[Path, Path, Path]:
 
 
 def _validate_cache_paths(cache_dir: Path, db_path: Path) -> tuple[bool, str]:
-    ok, reason = _validate_private_local_dir(cache_dir)
+    abs_dir = _resolve_consistent_abs_path(cache_dir)
+    if abs_dir is None:
+        return False, "cache_dir_unsafe_path"
+    abs_db = _resolve_consistent_abs_path(db_path)
+    if abs_db is None or abs_db.parent != abs_dir:
+        return False, "cache_file_unsafe_path"
+    ok, reason = _validate_private_local_dir(abs_dir)
     if not ok:
         return False, reason
-    for candidate in _sidecar_paths(db_path):
+    for candidate in _sidecar_paths(abs_db):
         ok, reason = _validate_existing_cache_file(candidate)
         if not ok:
             return False, reason
@@ -632,43 +960,79 @@ def _validate_cache_paths(cache_dir: Path, db_path: Path) -> tuple[bool, str]:
 
 
 def _sqlite_uri(db_path: Path, *, read_only: bool) -> str:
-    abs_posix = Path(os.path.abspath(os.fspath(db_path))).as_posix()
+    abs_path = _resolve_consistent_abs_path(db_path)
+    if abs_path is None:
+        raise ValueError("unsafe SQLite database path")
+    abs_posix = abs_path.as_posix()
     if not abs_posix.startswith("/"):
         abs_posix = "/" + abs_posix
     encoded = quote(abs_posix, safe="/:")
-    mode = "ro" if read_only else "rwc"
+    mode = "ro" if read_only else "rw"
     return f"file:{encoded}?mode={mode}"
 
 
+def _classify_writable_db_target(db_path: Path) -> str:
+    """Classify DB target as 'missing', 'empty', 'verified', or 'invalid'."""
+    abs_db = _resolve_consistent_abs_path(db_path)
+    if abs_db is None:
+        return "invalid"
+    ok, reason = _validate_existing_cache_file(abs_db)
+    if not ok:
+        return "invalid"
+    if reason == "missing":
+        return "missing"
+    if _has_ancestor_symlink_or_reparse(abs_db):
+        return "invalid"
+    try:
+        st_lstat = os.lstat(abs_db)
+    except OSError:
+        return "invalid"
+    if (
+        _is_reparse_or_symlink(st_lstat)
+        or not stat.S_ISREG(st_lstat.st_mode)
+        or st_lstat.st_nlink != 1
+    ):
+        return "invalid"
 
-def _verify_writable_db_target(db_path: Path) -> bool:
-    """Verify existing nonempty DB carries our SQLite application marker."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(os.fspath(db_path), flags)
+        fd = os.open(os.fspath(abs_db), flags)
     except FileNotFoundError:
-        return True
+        return "missing"
     except OSError:
-        return False
+        return "invalid"
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            return False
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or not _is_owner_private_posix(st)
+        ):
+            return "invalid"
+        if st_lstat.st_ino != 0 and (st.st_dev, st.st_ino) != (
+            st_lstat.st_dev,
+            st_lstat.st_ino,
+        ):
+            return "invalid"
         if st.st_size == 0:
-            return True
+            return "empty"
         header = os.read(fd, 100)
     except OSError:
-        return False
+        return "invalid"
     finally:
         os.close(fd)
 
     if len(header) < 100 or header[:16] != _SQLITE_HEADER_MAGIC:
-        return False
+        return "invalid"
     app_id = int.from_bytes(header[68:72], "big")
     if app_id == APPLICATION_ID:
-        return True
-    if app_id == 0 and os.path.exists(os.fspath(db_path) + "-wal"):
-        uri = _sqlite_uri(db_path, read_only=True)
+        return "verified"
+    if app_id == 0:
+        wal_path = Path(os.fspath(abs_db) + "-wal")
+        wal_ok, wal_reason = _validate_existing_cache_file(wal_path)
+        if not wal_ok or wal_reason == "missing":
+            return "invalid"
+        uri = _sqlite_uri(abs_db, read_only=True)
         conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(
@@ -683,20 +1047,64 @@ def _verify_writable_db_target(db_path: Path) -> bool:
                 read_only=True,
             )
             row = conn.execute("PRAGMA application_id").fetchone()
-            return row is not None and int(row[0]) == APPLICATION_ID
+            if row is not None and int(row[0]) == APPLICATION_ID:
+                return "verified"
+            return "invalid"
         except sqlite3.Error:
-            return False
+            return "invalid"
         finally:
             if conn is not None:
                 conn.close()
-    return False
+    return "invalid"
+
+
+def _verify_writable_db_target(db_path: Path) -> bool:
+    """Verify existing DB carries our SQLite application marker and safe ACLs."""
+    return _classify_writable_db_target(db_path) in ("missing", "empty", "verified")
+
+
+def _create_exclusive_new_db_file(path: Path) -> bool:
+    """Exclusively create a new 0-byte DB file with private ownership/permissions."""
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return False
+    flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(os.fspath(abs_path), flags, 0o600)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or st.st_size != 0
+            or not _is_owner_private_posix(st)
+        ):
+            return False
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    ok, reason = _validate_existing_cache_file(abs_path)
+    return ok and reason == "ok"
+
 
 def _ensure_private_file_posix(path: Path) -> bool:
     if os.name != "posix":
         return True
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return False
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(os.fspath(path), flags, 0o600)
+        fd = os.open(os.fspath(abs_path), flags, 0o600)
     except OSError:
         return False
     try:
@@ -704,10 +1112,7 @@ def _ensure_private_file_posix(path: Path) -> bool:
         if not stat.S_ISREG(st.st_mode):
             return False
         if not _is_owner_private_posix(st):
-            os.fchmod(fd, 0o600)
-            st = os.fstat(fd)
-            if not _is_owner_private_posix(st):
-                return False
+            return False
         if st.st_nlink != 1:
             return False
     except OSError:
@@ -873,6 +1278,40 @@ def _configure_connection_common(
         conn.execute("PRAGMA foreign_keys = ON")
 
 
+def _stamp_new_db_application_id(conn: sqlite3.Connection) -> bool:
+    """Stamp APPLICATION_ID onto a provably empty DB before enabling WAL."""
+    in_tx = False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        app_id_row = conn.execute("PRAGMA application_id").fetchone()
+        if app_id_row is None:
+            conn.execute("ROLLBACK")
+            return False
+        app_id = int(app_id_row[0])
+        if app_id == APPLICATION_ID:
+            conn.execute("ROLLBACK")
+            return True
+        page_count_row = conn.execute("PRAGMA page_count").fetchone()
+        if (
+            app_id != 0
+            or page_count_row is None
+            or int(page_count_row[0]) != 0
+        ):
+            conn.execute("ROLLBACK")
+            return False
+        conn.execute(f"PRAGMA application_id = {int(APPLICATION_ID)}")
+        conn.execute("COMMIT")
+        in_tx = False
+        return True
+    except sqlite3.Error:
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                _LOGGER.debug("sqlite_stamp_rollback_failed")
+        return False
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
@@ -1025,14 +1464,68 @@ def check_backend_availability(
             sqlite_version=version_str,
         )
 
-    cache_path = Path(os.fspath(cache_dir))
-    db_path = cache_path / clean_name
-    ok, reason = _validate_cache_paths(cache_path, db_path)
+    abs_cache_dir = _resolve_consistent_abs_path(Path(os.fspath(cache_dir)))
+    if abs_cache_dir is None:
+        return BackendAvailability(
+            available=False,
+            reason="cache_dir_unsafe_path",
+            sqlite_version=version_str,
+        )
+    abs_db_path = abs_cache_dir / clean_name
+    ok, reason = _validate_cache_paths(abs_cache_dir, abs_db_path)
     return BackendAvailability(
         available=ok,
         reason=reason,
         sqlite_version=version_str,
     )
+
+
+def ensure_private_derived_index_dir(
+    corpus_root: str | os.PathLike[str],
+    child_name: str,
+    *,
+    db_filename: str = DEFAULT_DB_FILENAME,
+) -> Path | None:
+    """Ensure a fixed derived-index child under a verified private corpus root.
+
+    Creates only the single fixed child directory with a protected owner-private
+    DACL on Windows (mode 0o700 elsewhere), never modifies existing ACLs, and
+    verifies the resulting directory with ``check_backend_availability``.
+    """
+    if (
+        not isinstance(child_name, str)
+        or not child_name
+        or child_name in (".", "..")
+        or "/" in child_name
+        or "\\" in child_name
+        or "\x00" in child_name
+    ):
+        return None
+    abs_root = _resolve_consistent_abs_path(Path(os.fspath(corpus_root)))
+    if abs_root is None:
+        return None
+    if not check_backend_availability(abs_root, db_filename=db_filename).available:
+        return None
+    abs_child = _resolve_consistent_abs_path(abs_root / child_name)
+    if abs_child is None or abs_child.parent != abs_root:
+        return None
+
+    if not os.path.lexists(abs_child):
+        if os.name == "nt":
+            status = _create_private_windows_dir(abs_child)
+            if status == "error":
+                return None
+        else:
+            try:
+                os.mkdir(abs_child, 0o700)
+            except FileExistsError:
+                pass
+            except OSError:
+                return None
+
+    if not check_backend_availability(abs_child, db_filename=db_filename).available:
+        return None
+    return abs_child
 
 
 class CorpusSqliteIndex:
@@ -1045,8 +1538,10 @@ class CorpusSqliteIndex:
         db_filename: str = DEFAULT_DB_FILENAME,
         limits: CacheLimits | None = None,
     ) -> None:
-        self._cache_dir = Path(os.fspath(cache_dir))
+        raw_cache_dir = Path(os.fspath(cache_dir))
         self._db_filename = _validate_db_filename(db_filename)
+        abs_cache_dir = _resolve_consistent_abs_path(raw_cache_dir)
+        self._cache_dir = raw_cache_dir if abs_cache_dir is None else abs_cache_dir
         self._db_path = self._cache_dir / self._db_filename
         self._limits = CacheLimits() if limits is None else limits
 
@@ -1072,11 +1567,26 @@ class CorpusSqliteIndex:
         return self.availability().available
 
     def _open_read_connection(self) -> sqlite3.Connection | None:
-        if not self.is_available():
+        if not is_supported_sqlite_version():
             return None
-        if not os.path.exists(self._db_path):
+        abs_cache_dir = _resolve_consistent_abs_path(self._cache_dir)
+        if abs_cache_dir is None:
             return None
-        uri = _sqlite_uri(self._db_path, read_only=True)
+        abs_db_path = abs_cache_dir / self._db_filename
+        ok, _ = _validate_cache_paths(abs_cache_dir, abs_db_path)
+        if not ok:
+            return None
+        try:
+            st = os.lstat(abs_db_path)
+        except OSError:
+            return None
+        if (
+            _is_reparse_or_symlink(st)
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+        ):
+            return None
+        uri = _sqlite_uri(abs_db_path, read_only=True)
         try:
             conn = sqlite3.connect(
                 uri,
@@ -1098,17 +1608,28 @@ class CorpusSqliteIndex:
         return conn
 
     def _open_write_connection(self) -> sqlite3.Connection | None:
-        if not self.is_available():
+        if not is_supported_sqlite_version():
             return None
-        if not _verify_writable_db_target(self._db_path):
+        abs_cache_dir = _resolve_consistent_abs_path(self._cache_dir)
+        if abs_cache_dir is None:
             return None
-        if not _ensure_private_file_posix(self._db_path):
+        abs_db_path = abs_cache_dir / self._db_filename
+        ok, _ = _validate_cache_paths(abs_cache_dir, abs_db_path)
+        if not ok:
             return None
-        ok, _ = _validate_cache_paths(self._cache_dir, self._db_path)
+        target_state = _classify_writable_db_target(abs_db_path)
+        if target_state == "invalid":
+            return None
+        if target_state == "missing":
+            if not _create_exclusive_new_db_file(abs_db_path):
+                return None
+        elif not _ensure_private_file_posix(abs_db_path):
+            return None
+        ok, _ = _validate_cache_paths(abs_cache_dir, abs_db_path)
         if not ok:
             return None
 
-        uri = _sqlite_uri(self._db_path, read_only=False)
+        uri = _sqlite_uri(abs_db_path, read_only=False)
         try:
             conn = sqlite3.connect(
                 uri,
@@ -1125,6 +1646,10 @@ class CorpusSqliteIndex:
                 busy_timeout_ms=_BUSY_TIMEOUT_WRITE_MS,
                 read_only=False,
             )
+            if target_state in ("missing", "empty"):
+                if not _stamp_new_db_application_id(conn):
+                    conn.close()
+                    return None
             mode_row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
             if mode_row is None or str(mode_row[0]).lower() != "wal":
                 conn.close()

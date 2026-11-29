@@ -338,3 +338,67 @@ def test_refuses_hardlink_and_symlink_without_modifying_targets(
         idx = corpus_sqlite.CorpusSqliteIndex(link_dir)
         assert idx.replace_rows([{"id": "1"}], revision="rev-sym") is None
     assert _sha256_file(sentinel) == sentinel_sha
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+def test_cold_init_failure_before_row_publication_recovers_on_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = _require_private_local_dir(tmp_path / "cold_retry_cache")
+    idx = corpus_sqlite.CorpusSqliteIndex(cache_dir)
+    rev = corpus_sqlite.CorpusRevision(revision_id="rev-cold-retry")
+    rows = [{"id": "row-1", "package_name": "com.example.retry", "status": "ok"}]
+
+    real_ensure_schema = corpus_sqlite._ensure_schema
+    calls = 0
+
+    def _fail_once(conn: sqlite3.Connection) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise sqlite3.OperationalError("simulated cold-init failure")
+        real_ensure_schema(conn)
+
+    monkeypatch.setattr(corpus_sqlite, "_ensure_schema", _fail_once)
+
+    assert idx.replace_rows(rows, revision=rev) is None
+    assert calls == 1
+    assert idx.db_path.is_file()
+    assert corpus_sqlite._verify_writable_db_target(idx.db_path) is True
+    assert idx.read_snapshot(expected_revision=rev) is None
+
+    meta = idx.replace_rows(rows, revision=rev)
+    assert meta is not None
+    assert meta.row_count == 1
+    snap = idx.read_snapshot(expected_revision=rev)
+    assert snap is not None
+    assert list(snap.rows) == rows
+
+
+def test_exclusive_create_and_stamp_fail_closed_on_existing_foreign_db(
+    tmp_path: Path,
+) -> None:
+    cache_dir = _make_private_local_dir(tmp_path / "foreign_stamp_cache")
+    db_path = cache_dir / corpus_sqlite.DEFAULT_DB_FILENAME
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE foreign_tbl (id INTEGER PRIMARY KEY, val TEXT)")
+        conn.execute("INSERT INTO foreign_tbl (id, val) VALUES (1, 'untouched')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    before_sha = _sha256_file(db_path)
+    assert corpus_sqlite._create_exclusive_new_db_file(db_path) is False
+
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        assert corpus_sqlite._stamp_new_db_application_id(conn) is False
+        app_id = conn.execute("PRAGMA application_id").fetchone()
+        assert app_id is not None and int(app_id[0]) == 0
+    finally:
+        conn.close()
+
+    assert _sha256_file(db_path) == before_sha
