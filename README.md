@@ -24,6 +24,8 @@ fxapk digest out/app.json
 
 静态分析不需要设备。发行附件及校验和见[最新发布页](https://github.com/s-silt/fxapk/releases/latest)；源码安装、密钥配置与可选工具见 [USAGE.md](USAGE.md)。
 
+本源码检出的可选 `fxapk[jadx]`（`python -m pip install ".[jadx]"`）安装 `tree-sitter` 与 `tree-sitter-java`（默认仍为正则，仅 API `structure_backend="tree_sitter"` 可选并带有限正则回退，无 CLI 参数）。受保护 Android 云候选仅离线提取、不验密且始终脱敏；完整录制 ClientHello 的被动 JA4 仅作弱语料共享线索，不等于同一主体；本地 CDN/租户提示不等于源站（核心 MIT，原始 PSL 数据单独适用 MPL-2.0，见 [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md)）。可选插件见 [fxapk-hermes](plugins/fxapk-hermes/README.md)（显式 `fxapk hermes inspect local.hbc`，离线 v89、`python -I` 有界静态提取、不自动扫描）与 [fxapk-mcp](plugins/fxapk-mcp/README.md)（本机只读 stdio 服务，启动需显式 `--corpus-root`，无联网、无写入，仅 4 个只读工具，按其 README 源码安装，未包含在基础发行包中）。
+
 ## 常用入口
 
 | 任务 | 命令 |

@@ -16,6 +16,8 @@ fxapk 需要 Python 3.11+ 及 [pyproject.toml](pyproject.toml) 声明的运行�
 | corpus、Phase-1 包与 Phase-2 CLI | 工作树外的案件/语料库目录；人工复核 |
 | `intake-fetch`、`evidence-review`、`recover-runtime` 与恢复观察脚本 | 已保存材料、兼容 fxfetch CLI、`review` extra；JADX 和授权设备工具按任务准备 |
 
+核心代码采用 MIT 许可；原始 PSL 数据单独适用 MPL-2.0，第三方声明见 [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md)。本地 CDN 边缘或租户提示不代表源站（Origin）；受保护 Android 云凭据候选仅做离线脱敏提取，不执行凭据验证；基于可用已录制 ClientHello 的 JA4 仅作参考，弱重合不代表同一行为体。
+
 内置探针位于 `fxapk/dynamic/frida_probes/`：`coldstart-config`、`objstore-config`、
 `native-ssl`、`tls-keylog`、`sms-forward-outbound`、`mqtt-xmpp-im`、
 `telegram-mtproto`、`push-c2-inbound`。其他探针、MCP 服务、自定义表格模板和消息桥接需自备。
@@ -60,6 +62,9 @@ fxapk enrich batch -t targets.txt -o enrich_out
 | jadx、adb、tshark、Frida、frida-dexdump | [工具链安装与路径配置](tools/TOOLCHAIN.md)、[固定 Python 工具版本](tools/toolchain-requirements.txt) |
 | Android UI 插件 | 独立 `fxapk-android-ui`（核心 2.0.0+）；外部 Android CLI、adb 与授权设备；见 [完整指南](ANDROID-UI.md) |
 | mitmproxy | 按工具链文档安装在独立环境，并显式映射可执行文件 |
+| JADX 结构解析可选依赖 | 在本分支/源码检出目录下执行 `python -m pip install ".[jadx]"` 安装 `tree-sitter` 与 `tree-sitter-java`；默认仍为正则，仅 API `structure_backend="tree_sitter"` 可选并带回退（无公开 CLI 参数） |
+| Hermes 字节码静态检查 | [fxapk-hermes](plugins/fxapk-hermes/README.md)：显式 `fxapk hermes inspect local.hbc`，支持 v89，纯本机静态、`python -I` 有界执行，不自动扫描 |
+| 本机只读语料库 MCP 服务 | [fxapk-mcp](plugins/fxapk-mcp/README.md)：本机只读 stdio 服务，启动需 `--corpus-root`，无网络、无写入，仅 4 个只读工具，按其 README 源码安装，未包含在基础发行包中 |
 
 默认 `capture`/`auto` 仍要求 Frida；显式 `capture --mode floor-only` 不用 Frida，
 但需要 adb、设备 root 和设备侧 tcpdump。缺少前置条件可能阻断该步骤，不能保证所有命令自动降级。

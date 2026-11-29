@@ -84,6 +84,8 @@ Use `--report-details` to include the fields below. Without it, the top-level ke
 
 `digest` provides limited redaction: sensitive-category values and fixed patterns for email addresses, domestic phone numbers, identity numbers and long digit strings in lead text. Names, addresses, international phone numbers and explanatory text in findings/visibility/closure/overseas_targets are not guaranteed to be removed. `--no-redact` restores raw values.
 
+Protected Android cloud exact candidates are extracted offline without credential verification and are always redacted for this category.
+
 These outputs preserve sensitive values and need separate review: `jsonl`, `diff`, `lead show/restore/replay`, `corpus events/ls/seen/shared-config/shared-native/shared-build-env/link-candidates`, `probe-leads`, `pcap-leads`, `export` CSV, HTML/PDF, letters, corpus records, `case_correlation.json` and `report.json`. `corpus link-discover/link-explain/link-groups` default to `--evidence-values omit`; explicit `--evidence-values raw` restores values. `link-labels-validate/link-evaluate/link-readiness/link-train` emit aggregates only. Archives can also contain source-directory paths; compression neither redacts them nor authorizes third-party transmission.
 
 ## Evidence archives
@@ -172,6 +174,8 @@ Hunter reads the account's free balance before searching and reserves credits in
   questions. An edge provider may supply account/domain/origin bindings without being the
   Origin or App operator. Legal channels and historical relationships remain unverified.
   `digest.closure.request_targets` is bounded; consult full closure and source receipts for decisions.
+- Offline rule coverage uses a pinned Public Suffix List (`===BEGIN PRIVATE DOMAINS===` for offline provider-suffix labelling, separately under MPL-2.0) and cdncheck-style offline corroboration of locally maintained canonical Aliyun/Tencent CDN facts (no generated IP/CIDR feeds); see [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md). Local CDN or tenant hints are not Origin.
+- Passive JA4 is computed only from complete recorded ClientHello messages and provides weak corpus sharing only — never proof of the same actor.
 
 ## JADX index
 
@@ -187,6 +191,8 @@ Before switching queries to the new directory, check that the new report has `me
 
 The Java scan, persisted index, and query source snapshots have separate coverage indicators: `meta.jadx_receipt.complete` in the report, `coverage` in the index manifest, and `meta.jadx_query_sources.coverage` in the report. Rely on the new directory for complete results within the relevant scope only after confirming that the original inputs match and the relevant coverage is explicitly complete. For `jadx usage`, also check the query receipt's `coverage` for the persisted index and `query_coverage` for the snapshot search; neither substitutes for the other. If the Java scan is marked `false`, any relevant coverage is `partial`, or a required indicator is missing, use the results you have without claiming to have recovered the original scope. Even when coverage is complete, no matches means only that none were found in the material actually observed; it does not establish absence.
 
+From a checkout of this branch/source, optionally install `python -m pip install ".[jadx]"` for `tree-sitter` and `tree-sitter-java`. Regex remains the default; only the Python API exposes `structure_backend="tree_sitter"` with bounded regex fallback and no CLI flag.
+
 ## Corpus
 
 Every `corpus` subcommand needs `--corpus <dir>` or `FXAPK_CORPUS` pointing at a library directory **outside the git worktree**.
@@ -197,6 +203,7 @@ Every `corpus` subcommand needs `--corpus <dir>` or `FXAPK_CORPUS` pointing at a
 - `corpus migrate-catalog` moves the old `manifest.case_id` into `catalog.jsonl`: dry-run first, then `--apply`. **Migration is not reversible — back up the whole directory before `--apply`**: a manifest restored by `corpus restore` is re-materialized into the catalog immediately, and deleting `catalog.jsonl` by hand fail-closes the whole library.
 - `corpus regress` treats an absent or null assessment in a legacy report as not assessed. It counts malformed assessments separately even if the other revision is unreadable, not as evidence of a change in the assessment; use `--all` to identify affected revisions for samples not shown by default. A previously usable assessment becoming unavailable (missing or malformed) still needs review. An absent blocked-claim list does not mean there are no blocked claims. Source reports are not modified. When verified JADX truncation contradicts a saved complete Java assessment, the comparison retains the blocked claims shown by HTML/digest; the index retains the saved fingerprint.
 - `corpus reconcile` is read-only and lists the plan by default; `--apply` only adds immutable reports or merges case relations. Byte conflicts, quarantine records or package-hash changes exit non-zero. Phase 2 always consumes exact package hashes.
+- Passive JA4 matches indicate weak corpus sharing only, never the same actor. For read-only local MCP stdio access to a corpus, see the optional `fxapk-mcp` plugin below (started with `--corpus-root`, no network or writes, not included in the base release).
 
 ## Cross-stage evidence contract and the four states
 
@@ -310,6 +317,11 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 ```
 
 `attach` requires the report `meta.sample_sha256` to equal the bundle's bound APK hash and writes to a new output directory; original report bytes are preserved as `source-report.json` and lead grading/closure are not recomputed. Cache and manifest hashes prove byte equality, not content truth. Queries and evidence bundles are not redacted. Configuration, cache keys and supported scope: [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md).
+
+## Optional Hermes and local MCP plugins
+
+- `fxapk-hermes`: offline static inspection of local Hermes bytecode (v89 only, host-only static candidates, bounded `python -I` subprocess, no automatic scan, never executes bytecode). Run explicitly via `fxapk hermes inspect local.hbc`; not included in the base release. See [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md).
+- `fxapk-mcp`: local read-only MCP stdio server requiring `--corpus-root <corpus-dir>` at startup (e.g., `fxapk-mcp --corpus-root /path/to/corpus`). Exposes four read-only tools with no network listener and no writes; not included in the base release. See [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md).
 
 ## License
 
