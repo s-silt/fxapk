@@ -141,17 +141,18 @@ def test_match_catalog_providers_token_positives(text: str, pid: str) -> None:
     assert any(h["provider_id"] == pid for h in match_catalog_providers(text))
 
 
-_LABEL_CATALOG = {"providers": [{"provider_id": "synthetic_cloud", "categories": ["cloud"],
-                                  "match_keywords": ["example"]}]}
+def _label_catalog(alias: str) -> dict:
+    return {"providers": [{"provider_id": "synthetic_cloud", "categories": ["cloud"],
+                           "match_keywords": [alias]}]}
 
 
-@pytest.mark.parametrize("text,hit", [
-    ("ec2-192-0-2-10.compute-1.example.com", True),
-    ("host.myexample.com", False),
-    ("host.example.com.test", False),
+@pytest.mark.parametrize("text,alias,hit", [
+    ("ec2-192-0-2-10.compute-1.example.com", "example", True),
+    ("host.example.com", "ample", False),
+    ("host.example.com.test", "example", False),
 ])
-def test_match_catalog_providers_domain_label_boundary(text: str, hit: bool) -> None:
-    assert bool(match_catalog_providers(text, _LABEL_CATALOG)) is hit
+def test_match_catalog_providers_domain_label_boundary(text: str, alias: str, hit: bool) -> None:
+    assert bool(match_catalog_providers(text, _label_catalog(alias))) is hit
 
 
 def test_role_markers_ignore_embedded_letters() -> None:
