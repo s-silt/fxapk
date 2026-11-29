@@ -12,11 +12,11 @@ fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 
 3. **分析机 ↔ 测试设备**：adb/Frida/tcpdump/mitmproxy CA（`fxapk/dynamic/`、`fxapk/core/device.py`，subprocess 列表参数 + 超时）；样本在设备上运行，其流量、Frida 回传消息回到主机（`probe_ingest.py`、`pcap_ingest.py`、`tshark_backend.py`、`merge.py`）。
 4. **网页/HAR/CDP → 分析机**：`analyze-web`（默认离线）、`fxapk/analyzers/web_har.py`、`web_evidence.py`；可选 REA 插件（`plugins/fxapk-rea`，默认关闭，需 `FXAPK_ENABLE_REA=1`）。
 5. **DEX 查询隔离进程**：`plugins/fxapk-asc` 由 `fxapk/core/dex_query.py` 以 `python -I -m fxapk_asc.worker` 子进程调用。
-6. **插件加载**：`fxapk/plugins/registry.py` 只加载 `_ALLOWED` 白名单内的 entry point（`android_ui`、`rea`、`flutter`）。
+6. **插件加载与隔离边界**：`fxapk/plugins/registry.py` 只加载 `_ALLOWED` 白名单内的 entry point（`android_ui`、`rea`、`flutter`、`hermes`），并校验发行包名、入口点字符串、`PLUGIN_API_VERSION` 与唯一性（重复入口点拒绝加载）。`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned` 限时限输出）纯离线静态解析 `.hbc`，不执行字节码、不联网；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 进程运行，`--corpus-root` 仅在启动时由宿主指定、不作工具参数，语料库根目录的用户所有权与组/全局不可写校验仅在 POSIX 下由 `_assert_posix_root_permissions` 执行（Windows 上校验本地固定驱动器、绝对路径及无 UNC/重解析点/junction/符号链接，不校验属主 DACL；硬链接校验适用于普通输入文件），有界读取且仅返回白名单窄元数据（无原始路径、密钥或异常堆栈）。
 7. **样本派生数据 → 报告/文书**：Jinja2 HTML（`fxapk/report/html.py`，`select_autoescape`）、PDF（`pdf.py`）、文书（`letters.py`，Markdown 出口 `_md_safe`）、CSV `export`、digest（有限脱敏 `fxapk/core/redact.py`）。
-8. **案件库**：corpus（`fxapk/core/corpus*.py`，库根须在工作树外，fail-closed 哈希校验）、phase2 不可变包（`fxapk/core/phase2/`）、`lead restore|replay`、`regress`。
+8. **案件库与证据归档**：corpus（`fxapk/core/corpus*.py`，库根须在工作树外，fail-closed 哈希校验；`core/atomic.py` 与 `core/corpus_catalog.py` 在 POSIX 上对新建缺失目录用 `0700`、对独占临时文件与锁文件用 `0600`，不静默改写既有目录权限；Windows 上模式位不映射为仅属主 ACL，仅保留独占创建与原子发布，访问隔离依赖父目录 ACL）、`core/evidence_archive.py`（ZIP64/Zstd/DEFLATE 有界读取与原子发布）、phase2 不可变包（`fxapk/core/phase2/`）、`lead restore|replay`、`regress`。
 9. **本机其他进程**：共享分析机上的低权限用户/进程可读写临时目录、缓存（JADX 索引分片、run ledger）、`.env`。
-10. **供应链**：`.github/workflows/ci.yml`、`release.yml`（顶层只读，publish job 声明 `id-token: write` 用 PyPI Trusted Publishing）、`requirements.lock`、提交前泄漏扫描（`fxapk/core/leakscan.py`、`.githooks/`）。
+10. **供应链**：`.github/workflows/ci.yml`、`release.yml`（顶层只读，`publish` job 声明 `id-token: write`/`contents: write`/`attestations: write`，在发布前运行 `tools/verify_release_license.py`、`tools/release_preflight.py`，经 `actions/attest-build-provenance` 为预检核对过的 5 个发行包共 10 份 `.whl`/`.tar.gz` 归档生成构建来源证明并随 `SHA256SUMS.txt` 一并附加到 GitHub Release，而 PyPI Trusted Publishing 仅上传核心 `dist/` 归档，不上传 4 个插件的 `plugin-dist/` 发行包；`fxapk-hermes` 与 `fxapk-mcp` 当前不在该发布归档与证明范围内）、`release-evidence-check.yml`（无发布权限的 PR/手动演练工作流，仅构建并核验上述 10 份归档的许可与清单上传/回读，不发布也不生成来源证明）、`requirements.lock`、提交前泄漏扫描（`fxapk/core/leakscan.py`、`.githooks/`）。
 11. **已保存材料与恢复回执 → 分析机**：`core/fetch_intake.py` 调用可信本机 fxfetch CLI，读取其 handoff、ZIP 与原 APK；`core/offline_review/` 读取哈希绑定的 DEX/ELF/内存/日志，部分任务交给有界子进程；`dynamic/recovery.py` 接收显式 PID/范围的设备回传。输入哈希不证明来源真实性；详细回执、源码和子进程日志含受控原值。
 
 ## 2. 主要组件
@@ -27,7 +27,7 @@ fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 
 | fxapk-Dynamic | `fxapk/dynamic/`、`fxapk/core/device.py` |
 | fxapk-Enrich | `fxapk/enrichers/`、`fxapk/core/enrichment*.py`、`fxapk/core/closure/`、`fxapk/attribution/`、`fxapk/network/`、`fxapk/core/dotenv.py`、`secrets.py` |
 | fxapk-Output | `fxapk/cli.py`、`fxapk/commands/`、`fxapk/report/`、`fxapk/core/corpus*.py`、`fxapk/core/phase2/`、`redact.py` |
-| fxapk-Plugins | `plugins/`（rea、asc、android-ui、flutter）、`fxapk/plugins/`、`fxapk/core/dex_query.py` |
+| fxapk-Plugins | `plugins/`（rea、asc、android-ui、flutter、hermes、mcp）、`fxapk/plugins/`、`fxapk/core/dex_query.py` |
 | Build-Release | `.github/workflows/`、`tools/`、`skills/`、`.githooks/`、`fxapk/core/leakscan.py`、`pyproject.toml`、`requirements.lock` |
 
 ## 3. 入口点与可达者
@@ -57,11 +57,13 @@ fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 
 - 有界解压与 DEX 提取总量上限；AXML 包名交叉校验；nsmap 净化；Jinja2 autoescape；Markdown 出口 `_md_safe`。
 - `CappedSession` 限响应体、拒 requests 隐式重定向、逐跳拦截；FOFA 禁 URL 内嵌凭据/禁降级 HTTP/不跨地址重定向发送密钥；`FXAPK_HTTP_RATE_LIMITS` 准入。
 - 测试在 HTTP 目标层拒绝外网。
-- corpus 须在工作树外 + fail-closed；phase2 不可变清单与覆盖审计。
-- ASC 隔离子进程（`python -I`）；插件 entry point 白名单；REA 默认关闭；`analyze-web` 默认离线。
+- corpus 须在工作树外 + fail-closed；POSIX 下新建语料库缺失目录用 `0700`、独占临时文件与锁文件用 `0600`（Windows 上保留独占创建与原子发布，不宣称提供等效仅属主 ACL）；phase2 不可变清单与覆盖审计。
+- `EvidenceArchive`（`core/evidence_archive.py`）校验 ZIP 成员原始名 `orig_filename == filename`、本地头文件名一致、NFC+casefold 去重及非目录/非加密普通文件约束；`tools/verify_release_license.py` 在发布归档校验范围内对 wheel 同样要求 `orig_filename == filename` 与规范路径，并在 sdist（tar.gz）读取时以 `_TarBudget` 限制解压总量并拒绝符号链接、硬链接与稀疏文件。
+- ASC 与 Hermes 隔离子进程（`python -I`）；插件 entry point 白名单与发行包/入口点精确核验；REA 默认关闭；`analyze-web` 默认离线；`fxapk-mcp` 仅本地 stdio 只读投影且强制启动期 `--corpus-root` 路径收口（根目录属主与组/全局不可写校验按 `_assert_posix_root_permissions` 仅限 POSIX，Windows 校验固定本地盘、绝对路径与无 UNC/重解析点而不查属主 DACL，硬链接校验作用于普通输入文件）。
 - 设备命令走 subprocess 列表参数 + 超时。
-- 离线复核要求逐输入哈希、新输出目录和有限任务数；DEX/模拟/字段恢复 worker 使用进程树所有权、时间、内存和输出限制。恢复只读选定页并核对进程启动标识，失败与未绑定状态传到报告，绝不凭恢复成功提升闭环。macOS 无法强制内存限额时不启动 worker；Linux 以随机继承标记清理嵌套 session，不覆盖主动清除环境并脱组的对抗性逃逸。同 UID 进程环境不可读时，只有可证明早于本次启动才跳过，否则记终止未确认并继续清理已知后代。离线接入和重分析子进程关闭 adb 探测；恢复前须准备已有 adb server，避免其作为作业后代被清理。
-- 泄漏扫描 hook + CI（`leak-scan --base origin/master --strict`）；发布用 OIDC Trusted Publishing、顶层权限只读。
+- 离线复核要求逐输入哈希、新输出目录和有限任务数；DEX/模拟/字段恢复 worker 使用进程树所有权（`core/proctree.py`）、时间、内存和输出限制。`proctree.run_owned`（`_OutputPipes`）将根进程退出与管道 EOF 解耦：先停止整树，再在有界宽限内排空 stdout/stderr（POSIX 非阻塞读），未排空记 `output_drain_unverified`、读异常记 `output_read_failed`、超字节上限记 `output_limit`，避免树外句柄阻塞回收。恢复只读选定页并核对进程启动标识，失败与未绑定状态传到报告，绝不凭恢复成功提升闭环。macOS 无法强制内存限额时不启动 worker；Linux 以随机继承标记清理嵌套 session，不覆盖主动清除环境并脱组的对抗性逃逸。同 UID 进程环境不可读时，只有可证明早于本次启动才跳过，否则记终止未确认并继续清理已知后代。离线接入和重分析子进程关闭 adb 探测；恢复前须准备已有 adb server，避免其作为作业后代被清理。
+- 泄漏扫描 hook + CI（`leak-scan --base origin/master --strict`）：`_PINNED_DOMAIN_FILES` 仅对仓库内两个精确路径（`fxapk/rules/public_suffix_list.dat`、`fxapk/rules/MPL-2.0.txt`）在完整原字节 SHA-256 精确匹配（全树无符号链接、diff 仅限无歧义整文件新增 hunk）时仅放行 `domain` 判据，其余判据（`ip`/`secret`/`person_name`/`contact`/`package`/`exemption`/`bulk_exemption` 等）照常阻断。
+- 发布许可与来源证明预检：`tools/verify_release_license.py` 按 PEP 639 校验当前发布范围内 5 个发行包共 10 份 wheel/sdist 的 `Metadata-Version`（`2.4`/`2.5`/`2.6`）、禁遗留 `License` 字段、精确单条 `License-Expression: MIT` 与 `License-File: LICENSE` 及源码一致的 `LICENSE` 字节；`release.yml`（顶层权限只读）对这 10 份经核验归档执行 `actions/attest-build-provenance` 并连同校验和附加至 GitHub Release，而 PyPI OIDC Trusted Publishing 仅上传核心 `dist/` 归档（不含 4 个 `plugin-dist/` 插件包）；`release-evidence-check.yml` 仅作无发布演练与清单回读，不代表实际发布或覆盖未纳入发布列表的插件。
 
 ## 7. 范围外 / 接受的风险（维护者确认）
 - `doctor`/`auto` 修改已授权测试机（部署 frida-server、装 CA、安装样本、脱壳）是设计行为，不算漏洞。

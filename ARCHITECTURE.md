@@ -10,9 +10,14 @@
 4. `core/closure`、`provider_review`：证据层与服务商角色核验；资源持有者、BGP、承载、CDN、运营主体不混同
 5. `core/phase2`：不可变包清单、覆盖审计、运行历史、冲突复核、报告前材料组合
 6. `commands`：参数和输出适配；报告渲染不反向决定证据是否成立
-7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`）；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
+7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（4 个只读工具、无网络监听、无写入）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
 
 层级 AST 守卫覆盖采集层反向依赖。`run_review` 是纯数据审阅，`preparation` 负责组合；`json_io` 不接受证据身份、不做包 PASS，哈希核验由证据层负责。
+
+内部模块化拆分保持原对外符号再导出与单向依赖：
+- `core/coverage_lattice`：类型化阶段回执（`StageReceipt`）与单调最坏缺口 `join`（`INPUT_GAP_RANK`：`partial < unavailable`；`STEP_GAP_RANK`：`skipped < error`；同级非零缺口保留较早回执），供 `core/pipeline`、`core/visibility`、`dynamic/merge` 复用，防止后段成功抹掉前段缺口。
+- `core/jadx_ast`：可选 `tree-sitter` / `tree-sitter-java`（`jadx` extra，校验支持版本区间）Java AST 声明与调用提取后端，受每字节节点预算约束；不可用、含 `ERROR`/`MISSING` 或超预算时返回 `None` 并退回既有正则路径。
+- 动态与核心内部辅助模块：`dynamic/_pcap_wire`（离线 pcap/pcapng 帧迭代、链路/IP/L4 头解析与 ClientHello JA4 提取，纯标准库叶子，经 `pcap_ingest` 再导出）、`dynamic/_pcap_attribution`（按 UID 归因三态映射 PCAP 证据来源，仅依赖 `runtime_evidence`，经 `pcap_ingest` 再导出）、`dynamic/_capture_procs`（本地路径 ASCII 检查等辅助，经 `capture` 再导出）、`dynamic/_capture_quality`（基于流/MITM/归因与 `runtime_variant` 构建严格业务证据质量，经 `capture` 再导出）、`dynamic/_merge_decrypt`（信封解析辅助，经 `merge` 再导出）、`core/_corpus_verify`（只读语料库存证哈希五档校验，经 `corpus` 再导出）、`commands/_shared`（`analyze` 与 `analyze-web` 共用格式解析、报告写出、`.sha256` 旁文件与退出码，消除 `commands/web` 对 `fxapk.cli` 的反向导入并由 `fxapk.cli` 再导出）。
 
 ## 证据存储
 
@@ -40,7 +45,7 @@
 
 ## 公共名称与真实连接目标
 
-域名的排除理由不能自动扩散到连接 IP：公共域名可被排除，独立承载 IP 仍进入自己的研判与富化路径。SNI/Host 是客户端声明，DNS、证书、代理、CDN、NAT 和抓包位置都可能影响对应关系；不一致应保留并按同连接、同时间、同采集来源复核。
+域名的排除理由不能自动扩散到连接 IP：公共域名可被排除，独立承载 IP 仍进入自己的研判与富化路径。SNI/Host 是客户端声明，DNS、证书、代理、CDN、NAT 和抓包位置都可能影响对应关系；不一致应保留并按同连接、同时间、同采集来源复核。离线后缀快照（`core/tld_policy` 读取 `rules/cdn_provider_snapshot.yaml`、`rules/private_suffix_providers.yaml` 与独立分发的 `rules/public_suffix_list.dat`）仅做确定性产品角色与租户标注，不推断 Origin、运营者或账户归属；离线受保护云/SaaS 凭据快照（`rules/cloud_credential_providers.yaml`）仅在 Android 平台精确上下文下匹配并输出固定脱敏标记。
 
 ## 材料契约
 
@@ -48,7 +53,7 @@
 - 阶段二 Survey 区分旧式 `unassessed` 与绑定完整的 `phase2-survey/1.0`，字段与资源限制见 [PRE-REPORT-WORKFLOW.md](PRE-REPORT-WORKFLOW.md#survey-输入完整性契约)。
 - 网页观察（REA / CDP trace）、DEX 查询回执、native 恢复各自保留原件、哈希与 JSON Pointer；静态线索、xref 和网页候选不晋级为运行时观察。
 - `core/fetch_intake` 经可信本机 fxfetch CLI 消费 `fxfetch.analysis-handoff.v1`，验证 ZIP 副本并分路处理网页和原 APK；不导入 fxfetch 内部模块。`core/offline_review/runner` 统一任务依赖、回执、反馈和报告投影，详细值留在任务回执，`meta.offline_evidence_review` 仅投影元数据。
-- 恢复链读取报告顶层 `analysis_status`；子进程错误、不完整报告、零命中和未执行分别保留。`source_binding_verified=false` 不因哈希一致、JADX 输出或模拟成功变真，恢复状态不重算 closure 或 Phase-2 接受。
+- 恢复链读取报告顶层 `analysis_status`；子进程错误、不完整报告、零命中和未执行分别保留。`source_binding_verified=false` 不因哈希一致、JADX 输出或模拟成功变真，恢复状态不重算 closure 或 Phase-2 接受。被动 JA4 仅由 `dynamic/_pcap_wire` / `dynamic/pcap_ingest` 从严格长度校验的完整 ClientHello（TLS/QUIC）经 `network/fingerprints.ja4_client` 提取，并由 `core/corpus` 仅从 `location="pcap"` 且 `scope="case_evidence"` 的证据投影入 `manifest_entry.passive_ja4`；跨案重叠（`shared_ja4_sightings`）仅产出弱关联（`strength="weak"`、`meaning="descriptive_compatibility_only"`）并抑制高频指纹与默认栈。
 
 ## 验收状态
 
