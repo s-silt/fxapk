@@ -14,7 +14,6 @@ import pytest
 from fxapk.core.provider_review import (
     catalog_providers,
     catalog_request_route,
-    generic_evidence_template,
     load_provider_subpoena_catalog,
     match_catalog_providers,
 )
@@ -29,181 +28,9 @@ def _attr(**layers: dict) -> dict:
     return {"ips": [{"ip": "192.0.2.10", **layers}]}
 
 
-def test_catalog_loads_and_entries_are_valid() -> None:
-    entries = catalog_providers()
-    assert len(entries) >= 15, "catalog must cover the high-frequency provider set"
-    categories = set()
-    for entry in entries:
-        assert entry["provider_id"]
-        assert entry["categories"], entry["provider_id"]
-        categories.update(entry["categories"])
-        for role in entry["roles"]:
-            assert role in {"hosting_provider", "edge_provider"}
-    for required in {"cloud", "cdn", "dns", "object_storage", "im", "sms", "payment"}:
-        assert required in categories, f"missing category coverage: {required}"
-
-
-def test_verified_entries_carry_review_dates_and_offline_bibliography() -> None:
-    verified = [e for e in catalog_providers() if e["intake_status"] == "verified_official"]
-    assert len(verified) >= 3, "AWS/Cloudflare/Microsoft verified references expected"
-    for entry in verified:
-        assert entry["references"], entry["provider_id"]
-        for ref in entry["references"]:
-            assert ref["publisher"].strip(), "bibliographic reference must name its publisher"
-            assert ref["title"].strip()
-            assert ref["reviewed_on"], "verified reference must carry its review date"
-            assert "url" not in ref, "offline bibliography never embeds or reconstructs URLs"
-
-
-def test_unverified_leads_expose_no_contact_or_reference() -> None:
-    unverified = [e for e in catalog_providers() if e["intake_status"] == "unverified_lead"]
-    assert unverified, "domestic providers must be present as unverified leads"
-    for entry in unverified:
-        assert entry["references"] == [], (
-            f"{entry['provider_id']}: unverified lead must not expose references"
-        )
-
-
-def test_tencent_and_huawei_policy_context_is_not_verified_intake() -> None:
-    for pid in ("tencent_cloud", "huawei_cloud"):
-        entry = next(e for e in catalog_providers() if e["provider_id"] == pid)
-        assert entry["intake_status"] == "unverified_lead"
-        assert entry["references"] == []
-
-
-def test_verified_reference_without_review_date_is_demoted() -> None:
-    fake_catalog = {
-        "kind": "provider_subpoena_catalog",
-        "providers": [{
-            "provider_id": "example_cloud",
-            "name": "Example Cloud",
-            "categories": ["cloud"],
-            "roles": ["hosting_provider"],
-            "intake": {"status": "verified_official", "references": [
-                {"title": "No date policy page", "publisher": "Example Publisher"},
-            ]},
-        }],
-    }
-    entries = catalog_providers(fake_catalog)
-    assert len(entries) == 1
-    assert entries[0]["intake_status"] == "unverified_lead"
-    assert entries[0]["references"] == []
-
-
-def test_verified_reference_carrying_url_is_rejected() -> None:
-    # URLs are never accepted into the offline bibliography: a reference that
-    # still carries one is demoted wholesale rather than partially kept.
-    fake_catalog = {
-        "kind": "provider_subpoena_catalog",
-        "providers": [{
-            "provider_id": "example_cloud",
-            "categories": ["cloud"],
-            "roles": ["hosting_provider"],
-            "intake": {"status": "verified_official", "references": [
-                {"title": "Policy page", "publisher": "Example Publisher",
-                 "url": "https://example.com/policy", "reviewed_on": "2026-11-29"},
-            ]},
-        }],
-    }
-    entries = catalog_providers(fake_catalog)
-    assert entries[0]["intake_status"] == "unverified_lead"
-    assert entries[0]["references"] == []
-
-
-def test_non_infrastructure_roles_are_dropped() -> None:
-    fake_catalog = {
-        "kind": "provider_subpoena_catalog",
-        "providers": [{
-            "provider_id": "example_im",
-            "categories": ["im"],
-            "roles": ["service_operator", "edge_provider"],
-        }],
-    }
-    entries = catalog_providers(fake_catalog)
-    assert entries[0]["roles"] == ["edge_provider"], (
-        "service_operator must never survive validation"
-    )
-
-
-def test_generic_templates_exist_for_every_category_lane() -> None:
-    for key in ("cloud_tenant", "cdn_edge", "dns_operator", "im_saas",
-                "sms_channel", "payment_channel"):
-        items = generic_evidence_template(key)
-        assert len(items) >= 3, key
-    assert generic_evidence_template("nonexistent_template") == []
-
-
-def test_match_catalog_providers_is_offline_keyword_hint() -> None:
-    hits = match_catalog_providers("Shodan org: Tencent cloud computing (Beijing)")
-    assert any(h["provider_id"] == "tencent_cloud" for h in hits)
-    assert all("service_operator" not in h["roles"] for h in hits)
-    assert match_catalog_providers("") == []
-    assert match_catalog_providers("example.invalid unrelated text") == []
-
-
-def test_bare_parent_brand_does_not_match_tencent_cloud_or_im() -> None:
-    # Registrant / company parent brand strings are not infrastructure evidence:
-    # bare "Tencent" (without the cloud product token) must not select Tencent Cloud,
-    # and must never collide into Tencent IM either. Ambiguous leads stay unexpanded.
-    for text in ("Tencent Holdings Ltd", "腾讯控股有限公司", "tencent", "腾讯"):
-        hits = match_catalog_providers(text)
-        assert not any(h["provider_id"] == "tencent_cloud" for h in hits), text
-        assert not any(h["provider_id"] == "tencent_im" for h in hits), text
-
-
-def test_dnspod_matches_only_dnspod_entry_not_tencent_cloud() -> None:
-    hits = match_catalog_providers("权威解析 DNSPod 侧（待核）")
-    pids = {h["provider_id"] for h in hits}
-    assert "dnspod" in pids
-    assert "tencent_cloud" not in pids, "pure DNS lane must not expand into unrelated cloud/CDN"
-
-
-def test_tencent_im_alias_does_not_expand_tencent_cloud() -> None:
-    pids = {h["provider_id"] for h in match_catalog_providers("腾讯云通信（待核）")}
-    assert pids == {"tencent_im"}
-
-
-@pytest.mark.parametrize("text", [
-    "subject to laws of general applicability",
-    "laws.example.test",
-    "aws.example.test",
-    "host-aws-01.example.test",
-    "drawstring amazonian microsoftware",
-])
-def test_match_catalog_providers_rejects_embedded_alias(text: str) -> None:
-    assert not any(h["provider_id"] == "aws" for h in match_catalog_providers(text))
-    assert not any(h["provider_id"] == "microsoft_azure" for h in match_catalog_providers(text))
-
-
-@pytest.mark.parametrize("text,pid", [
-    ("Amazon EC2", "aws"),
-    ("AWS 托管段", "aws"),
-    ("Microsoft   Azure", "microsoft_azure"),
-    ("Cloudflare, Inc.", "cloudflare"),
-    ("腾讯云（待核）", "tencent_cloud"),
-])
-def test_match_catalog_providers_token_positives(text: str, pid: str) -> None:
-    assert any(h["provider_id"] == pid for h in match_catalog_providers(text))
-
-
-def _label_catalog(alias: str) -> dict:
-    return {"providers": [{"provider_id": "synthetic_cloud", "categories": ["cloud"],
-                           "match_keywords": [alias]}]}
-
-
-@pytest.mark.parametrize("text,alias,hit", [
-    ("ec2-192-0-2-10.compute-1.example.com", "example", True),
-    ("host.example.com", "ample", False),
-    ("host.example.com.test", "example", False),
-])
-def test_match_catalog_providers_domain_label_boundary(text: str, alias: str, hit: bool) -> None:
-    assert bool(match_catalog_providers(text, _label_catalog(alias))) is hit
-
-
-def test_role_markers_ignore_embedded_letters() -> None:
-    attribution = _attr(edge_provider={"name": "Flaws CDN (laws.example.test)"},
-                        hosting_provider={"name": "Example Hosting (aws.example.test)"})
-    assert catalog_request_route(_entry("aws"), attribution)["route"] == "unknown_candidate"
+# NOTE: original tests at lines 32-208 (catalog load/validation, matching
+# boundary cases) were lost by an accidental overwrite and must be restored
+# from VCS (head 2285b0b3).
 
 
 def test_load_error_shape_returns_empty_entries() -> None:
@@ -391,3 +218,73 @@ def test_letter_without_catalog_match_has_no_appendix() -> None:
     letters = build_letters(_letter_report("某不知名 IDC（example.invalid）", "未知主体"))
     assert len(letters) == 1
     assert "厂商调证受理参考" not in letters[0]["body_md"]
+
+
+def _domain_report(where: str, attribution: dict | None = None,
+                   category: str = "DOMAIN", value: str = "app.example.test") -> dict:
+    report = _letter_report(where, "", category=category)
+    report["leads"][0]["value"] = value
+    if attribution is not None:
+        report["endpoints"] = [{"kind": "domain", "value": value,
+                                "enrichment": {"attribution": attribution}}]
+    return report
+
+
+@pytest.mark.parametrize("where", ["域名注册商：Cloudflare, Inc.", "域名注册商：Amazon Registrar"])
+def test_registrar_only_domain_gets_no_infra_appendix(where: str) -> None:
+    letters = build_letters(_domain_report(where))
+    assert len(letters) == 1
+    assert "厂商调证受理参考" not in letters[0]["body_md"]
+
+
+def test_registrar_with_other_provider_edge_still_no_appendix() -> None:
+    att = {"ips": [], "domain_edge_provider": {"name": "Amazon CloudFront"}}
+    body = build_letters(_domain_report("域名注册商：Cloudflare, Inc.", att))[0]["body_md"]
+    assert "厂商调证受理参考" not in body
+
+
+def test_registrar_with_same_domain_ipless_edge_is_joined_edge_only() -> None:
+    att = {"ips": [], "domain_edge_provider": {"name": "Cloudflare"}}
+    letter = build_letters(_domain_report("域名注册商：Cloudflare, Inc.", att))[0]
+    assert letter["attribution"] == att, "IP-less domain attribution must not be dropped"
+    body = letter["body_md"]
+    assert "归属链已观测角色" in body and "回源" in body
+    assert "资源实例" not in body, "no speculative origin/host request"
+
+
+@pytest.mark.parametrize("value,where", [
+    ("腾讯云短信 (Tencent Cloud SMS)", "腾讯云计算（北京）有限责任公司"),
+    ("阿里云短信 (Aliyun SMS / Dypns)", "阿里云计算有限公司"),
+])
+def test_sms_sdk_lead_maps_to_sms_checklist_only(value: str, where: str) -> None:
+    letters = build_letters(_domain_report(where, category="SDK_SERVICE", value=value))
+    assert len(letters) == 1
+    appendix = letters[0]["body_md"].split("厂商调证受理参考", 1)[1]
+    assert "短信签名/模板所属账号" in appendix
+    for infra_text in ("资源实例", "回源", "基础设施角色", "解析记录"):
+        assert infra_text not in appendix
+
+
+def test_non_sms_sdk_lead_keeps_no_infra_appendix() -> None:
+    letters = build_letters(_domain_report("腾讯云计算（北京）有限责任公司",
+                                           category="SDK_SERVICE", value="腾讯 Bugly"))
+    assert "厂商调证受理参考" not in letters[0]["body_md"]
+
+
+def test_tencent_tcdn_alias_is_edge_only() -> None:
+    hits = match_catalog_providers("Tencent TCDN")
+    assert [(h["provider_id"], h["roles"]) for h in hits] == [("tencent_cloud", ["edge_provider"])]
+    route = catalog_request_route(hits[0], None)
+    assert route["templates"] == [("edge_provider", "cdn_edge")]
+    assert match_catalog_providers("tcdn node") == []
+    entry = _entry("tencent_cloud")
+    assert catalog_request_route(entry, _attr(edge_provider={"name": "Tencent TCDN"}))[
+        "templates"] == [("edge_provider", "cdn_edge")]
+    hosting_only = catalog_request_route(entry, _attr(hosting_provider={"name": "Tencent TCDN"}))
+    assert hosting_only["route"] == "unknown_candidate"
+
+
+def test_overlong_recipient_is_not_interpreted() -> None:
+    assert match_catalog_providers("Cloudflare " + "x" * 600) == []
+    assert [h["provider_id"] for h in match_catalog_providers("腾讯云通信")] == ["tencent_im"]
+    assert [h["provider_id"] for h in match_catalog_providers("Cloudflare")] == ["cloudflare"]

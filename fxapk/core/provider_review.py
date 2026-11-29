@@ -19,6 +19,8 @@ from fxapk.core.source_catalog import source_access_summary
 
 SCHEMA_VERSION = "provider-review-plan/1.0"
 MAX_TARGETS = 200
+#: Recipient/clue text longer than this is not keyword-interpreted at all.
+MAX_HINT_CHARS = 512
 ROLES = ("resource_holder", "origin_network", "hosting_provider", "edge_provider",
          "service_operator")
 SOURCE_FAMILIES = {
@@ -349,11 +351,16 @@ def catalog_providers(catalog: Mapping[str, Any] | None = None) -> list[dict[str
         template_key = entry.get("evidence_template")
         keywords = [k.strip() for k in (entry.get("match_keywords") or [])
                     if isinstance(k, str) and k.strip()]
+        # Edge-identity aliases: only ever select the edge role (never hosting/origin).
+        edge_keywords = ([k.strip() for k in (entry.get("edge_keywords") or [])
+                          if isinstance(k, str) and k.strip()]
+                         if "edge_provider" in roles else [])
         out.append({"provider_id": entry["provider_id"],
                     "name": entry.get("name") if isinstance(entry.get("name"), str) else entry["provider_id"],
                     "market": entry.get("market") if entry.get("market") in {"domestic", "international"} else "unknown",
                     "categories": categories, "roles": roles,
                     "match_keywords": keywords,
+                    "edge_keywords": edge_keywords,
                     "intake_status": status,
                     "references": references,
                     "evidence_template": template_key if isinstance(template_key, str) else ""})
@@ -422,12 +429,16 @@ def match_catalog_providers(text: str,
     """
     if not isinstance(text, str) or not text.strip():
         return []
+    if len(text) > MAX_HINT_CHARS:
+        # Overlong untrusted recipient text: never interpret a truncated, ambiguous
+        # fragment as provider evidence.
+        return []
     lowered = text.lower()
     entries = catalog_providers(catalog)
     spans: list[list[tuple[str, list[tuple[int, int]]]]] = []
     for entry in entries:
         per = []
-        for k in entry["match_keywords"]:
+        for k in [*entry["match_keywords"], *entry.get("edge_keywords", [])]:
             pattern = _keyword_pattern(k)
             found = [m.span() for m in pattern.finditer(lowered)] if pattern else []
             if found:
@@ -442,7 +453,11 @@ def match_catalog_providers(text: str,
                 if any(not any(o[0] <= a and b <= o[1] and o[1] - o[0] > b - a
                                for o in others) for a, b in ss)]
         if hits:
-            out.append({**entry, "matched_keywords": sorted(hits)})
+            matched = {**entry, "matched_keywords": sorted(hits)}
+            if not set(hits) & set(entry["match_keywords"]):
+                # Only an edge-identity alias hit: candidate edge role only.
+                matched["roles"] = ["edge_provider"]
+            out.append(matched)
     return out
 
 
@@ -470,13 +485,14 @@ def observed_catalog_roles(entry: Mapping[str, Any],
     if not att:
         return []
     keywords = entry.get("match_keywords") or []
+    edge_keywords = [*keywords, *(entry.get("edge_keywords") or [])]
     roles = entry.get("roles") or []
     found: set[str] = set()
     # Domain-level edge: already projected offline (CloudFront CNAME / tenant distribution
     # label). Requires no per-IP rows; an IP-less domain with this projection is edge-observed.
     dep = _mapping(att.get("domain_edge_provider"))
     if ("edge_provider" in roles and dep.get("name")
-            and _name_matches(dep.get("name"), keywords)):
+            and _name_matches(dep.get("name"), edge_keywords)):
         found.add("edge_provider")
     ips = att.get("ips")
     for layer in ips if isinstance(ips, list) else []:
@@ -485,7 +501,7 @@ def observed_catalog_roles(entry: Mapping[str, Any],
         edge = _mapping(layer.get("edge_provider"))
         # Unnamed edge (fronting fingerprint only, tier clustered) is not a named observation.
         if ("edge_provider" in roles and edge.get("name")
-                and _name_matches(edge.get("name"), keywords)):
+                and _name_matches(edge.get("name"), edge_keywords)):
             found.add("edge_provider")
         hosting = _mapping(layer.get("hosting_provider"))
         if ("hosting_provider" in roles and hosting.get("name")

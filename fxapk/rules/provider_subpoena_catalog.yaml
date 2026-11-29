@@ -147,6 +147,8 @@ providers:
     # 只收产品域别名：母品牌裸词（tencent / 腾讯）在注册人/联系方式/IM 语境里大量出现，
     # 命中它不能证明任何基础设施角色；dnspod 已单列条目，不再并入本条目防别名重叠。
     match_keywords: [tencent cloud, qcloud, 腾讯云, edgeone]
+    # 专指 CDN 归属形态（同 providers/cdn.yaml）；只选边缘角色，绝不推出托管/源站。不收裸 tcdn。
+    edge_keywords: [tencent tcdn]
     intake:
       status: unverified_lead
       policy_context:
