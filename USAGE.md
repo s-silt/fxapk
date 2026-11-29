@@ -104,6 +104,8 @@
 截断、TLS 忽略验证、关联未知、DOM 快照作为待核来源保留；哈希吻合不证明材料真实性或目标 App 归属。
 采集范围与未分析附件见 `meta.web_capture_visibility`，完整交接回执见 `meta.web_evidence.handoff`。
 
+离线大文件解析：普通 PCAP ≥32 MiB、离线 WebContext HAR 合计 ≥16 MiB 时自动由受控子进程解析，无新增参数；校验失败不交出未核验的解析结果、不回退进程内解析，原因示例包括 `memory_limit_unavailable`（如 macOS）、`output_drain_unverified`、`cleanup_failed`（超时等其他资源失败另有原因码）。归档成员 PCAP 不在此列。
+
 `intake-fetch` 调用独立的兼容 fxfetch CLI，校验已保存 ZIP 与副本哈希，将网页和原始 APK 分路离线分析，不重访来源 URL。`--fxapk` 可指定可信本机分析入口；`--timeout` 默认 600 秒、范围 1–3600，用于子进程与定向复核的共享预算（清理与报告落盘可额外耗时）。默认绑定当前 Python 的入口，离线子进程关闭设备探测；仅源码运行且没有同解释器入口时须指定 `--fxapk`。`--review-manifest` 只匹配一个已分析的原始 APK；没有清单时复核阶段明确 `not_run`。原件、各阶段日志、`intake.json` 和 `index.html` 保存在新目录；ZIP 最大 2 GiB，最多分析 8 个、各不超过 512 MiB 的原始 APK。契约见 [OFFLINE-REVIEW.md](OFFLINE-REVIEW.md)。
 
 `evidence-review` 接收绑定输入 SHA-256 的清单，支持 `native/trace/filesystem/crypto/dex/jni/emulate/recover/acquisition`；输出逐任务回执、`review.json`、`feedback.json`、report/digest/HTML。依赖未验证时后续依赖任务 `not_run`，独立任务继续。三个新入口的终态退出码为 `0/5/6 = ok/partial/failed`；入口参数或前置读取错误退出 2。复核状态不等于 `closure` 或 Phase-2 人工接受，详细回执与日志可能含原值。macOS 无法强制内存限额的阶段明确 `unsupported/platform_memory_limit_unavailable`，不启动子进程；没有可用结果的接入或恢复链为 failed。恢复链因来源未绑定，当前有产物时最多 partial，不会以退出 0 声称恢复全贯通。

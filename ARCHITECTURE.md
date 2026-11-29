@@ -50,6 +50,7 @@
 ## 材料契约
 
 - HAR 正文以有界共享输入进入配置、重定向与请求配方分析，保留条目、正文哈希及截断信息，不执行 JavaScript；部分正文不能提升为完整页面或连接证据。
+- 大文件离线解析：普通 PCAP ≥32 MiB 与离线 WebContext HAR 合计 ≥16 MiB 交由受控子进程，规范结果字节与进程内解析的测试样例一致；校验失败 fail-closed，不回退进程内解析。归档成员 PCAP 与小文件路径不变，边界见 [SECURITY_MODEL.md](SECURITY_MODEL.md)。
 - 阶段二 Survey 区分旧式 `unassessed` 与绑定完整的 `phase2-survey/1.0`，字段与资源限制见 [PRE-REPORT-WORKFLOW.md](PRE-REPORT-WORKFLOW.md#survey-输入完整性契约)。
 - 网页观察（REA / CDP trace）、DEX 查询回执、native 恢复各自保留原件、哈希与 JSON Pointer；静态线索、xref 和网页候选不晋级为运行时观察。
 - `core/fetch_intake` 经可信本机 fxfetch CLI 消费 `fxfetch.analysis-handoff.v1`，验证 ZIP 副本并分路处理网页和原 APK；不导入 fxfetch 内部模块。`core/offline_review/runner` 统一任务依赖、回执、反馈和报告投影，详细值留在任务回执，`meta.offline_evidence_review` 仅投影元数据。
