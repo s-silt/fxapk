@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 import re
 import zipfile
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, cast
 from copy import deepcopy
 from fxapk.core.context import iter_dex_records
 from fxapk.core.file_read import FileReadLedger
@@ -436,7 +436,10 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
     extract_token = _other_extract_total_bytes.set(0)
     capture_failures: dict[str, tuple[str, int]] = {}
     try:
-        bounded_reader = getattr(ctx, "read_file_bounded", None)
+        bounded_reader = cast(
+            Callable[[str, int], "tuple[bytes | None, str | None]"] | None,
+            getattr(ctx, "read_file_bounded", None),
+        )
         if callable(bounded_reader):
             # Capture UniApp targets from this same context in the analyzer's own target
             # order, gates and budget accounting, so the worker never re-opens the APK for
@@ -455,6 +458,8 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                 cap = uniapp_analyzer.bounded_read_cap(used, declared)
                 if cap is None:
                     continue
+                # bounded_read_cap 仅对非负 int declared 返回非 None；cap 非 None 即不变量成立的窄化点。
+                declared_int = cast(int, declared)
                 attempted += 1
                 if path in files:
                     # Duplicate entry: the analyzer re-reads it from this capture.
@@ -479,7 +484,7 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                         files[path] = data
                         if isinstance(ctx, ApkContext) and ctx._last_resource_decode_overhead:
                             decode_overhead[path] = ctx._last_resource_decode_overhead
-                used += uniapp_analyzer.bounded_read_charge(declared, cap, data, reason)
+                used += uniapp_analyzer.bounded_read_charge(declared_int, cap, data, reason)
         for path in file_list:
             if not isinstance(path, str):
                 continue
