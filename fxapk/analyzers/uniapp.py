@@ -365,7 +365,6 @@ class UniAppAnalyzer(BaseAnalyzer):
     name = "uniapp"
     requires = ["apk"]
     meta_key_categories = {
-        "uniapp_detected": "signal",
         "uniapp_appids": "record",
         "uniapp_providers": "record",
         "uniapp_gaps": "coverage",
@@ -392,7 +391,6 @@ class UniAppAnalyzer(BaseAnalyzer):
         raw_platform = getattr(ctx, "platform", None)
         platform = raw_platform.strip().lower() if isinstance(raw_platform, str) else ""
         if platform != "android":
-            result.meta["uniapp_detected"] = False
             result.meta["uniapp_appids"] = []
             result.meta["uniapp_providers"] = []
             result.meta["uniapp_gaps"] = []
@@ -552,7 +550,6 @@ class UniAppAnalyzer(BaseAnalyzer):
         coverage["gaps_count"] = len(gaps)
 
         result.endpoints = collector.endpoints({"url": 0, "domain": 1, "ip": 2})
-        result.meta["uniapp_detected"] = bool(unique_appids or target_paths)
         result.meta["uniapp_appids"] = unique_appids
         result.meta["uniapp_providers"] = unique_providers
         result.meta["uniapp_gaps"] = gaps

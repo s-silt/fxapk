@@ -56,7 +56,8 @@ def test_uniapp_extracts_appid_providers_and_endpoints_without_opening_unrelated
 
     result = UniAppAnalyzer().analyze(ctx)
 
-    assert result.meta["uniapp_detected"] is True
+    assert "uniapp_detected" not in result.meta
+    assert result.meta["uniapp_coverage"]["files_matched"] == 3
     assert sorted(ctx.opened) == [
         "assets/apps/__UNI__ABCDEF1/www/__uniappservice.html",
         "assets/apps/__UNI__ABCDEF1/www/app-service.js",
@@ -95,7 +96,9 @@ def test_uniapp_records_explicit_gaps_for_encrypted_and_truncated_files() -> Non
 
     result = UniAppAnalyzer().analyze(ctx)
 
-    assert result.meta["uniapp_detected"] is True
+    assert "uniapp_detected" not in result.meta
+    assert {a["appid"] for a in result.meta["uniapp_appids"]} == {"__UNI__ENC0001"}
+    assert result.meta["uniapp_coverage"]["files_matched"] == 3
     reasons = {g["path"].rsplit("/", 1)[-1]: g["reason"] for g in result.meta["uniapp_gaps"]}
     assert reasons == {
         "manifest.json": "truncated",
@@ -146,7 +149,8 @@ def test_uniapp_is_registered_and_web_context_is_not_classified_as_apk() -> None
         },
     )
     result = UniAppAnalyzer().analyze(web_ctx)
-    assert result.meta["uniapp_detected"] is False
+    assert "uniapp_detected" not in result.meta
+    assert result.meta["uniapp_coverage"]["files_matched"] == 0
     assert result.endpoints == []
     assert result.meta["uniapp_appids"] == []
 
@@ -254,7 +258,9 @@ def test_uniapp_rejects_unknown_and_non_android_platforms_and_bounds_identifiers
             },
         )
         res = UniAppAnalyzer().analyze(ctx)
-        assert res.meta["uniapp_detected"] is False
+        assert "uniapp_detected" not in res.meta
+        assert res.meta["uniapp_appids"] == []
+        assert res.meta["uniapp_coverage"]["files_matched"] == 0
         assert ctx.opened == []
 
     monkeypatch.setattr(uniapp_mod, "MAX_PROVIDERS", 2)
