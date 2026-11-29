@@ -10,7 +10,7 @@
 4. `core/closure`、`provider_review`：证据层与服务商角色核验；资源持有者、BGP、承载、CDN、运营主体不混同
 5. `core/phase2`：不可变包清单、覆盖审计、运行历史、冲突复核、报告前材料组合
 6. `commands`：参数和输出适配；报告渲染不反向决定证据是否成立
-7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（4 个只读工具、无网络监听、无写入）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
+7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（5 个只读工具、无网络监听、无写入）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
 
 层级 AST 守卫覆盖采集层反向依赖。`run_review` 是纯数据审阅，`preparation` 负责组合；`json_io` 不接受证据身份、不做包 PASS，哈希核验由证据层负责。
 
@@ -50,6 +50,7 @@
 ## 材料契约
 
 - HAR 正文以有界共享输入进入配置、重定向与请求配方分析，保留条目、正文哈希及截断信息，不执行 JavaScript；部分正文不能提升为完整页面或连接证据。
+- 大文件离线解析：普通 PCAP ≥32 MiB 与离线 WebContext HAR 合计 ≥16 MiB 交由受控子进程，规范结果字节与进程内解析的测试样例一致；校验失败 fail-closed，不回退进程内解析。归档成员 PCAP 与小文件路径不变，边界见 [SECURITY_MODEL.md](SECURITY_MODEL.md)。
 - 阶段二 Survey 区分旧式 `unassessed` 与绑定完整的 `phase2-survey/1.0`，字段与资源限制见 [PRE-REPORT-WORKFLOW.md](PRE-REPORT-WORKFLOW.md#survey-输入完整性契约)。
 - 网页观察（REA / CDP trace）、DEX 查询回执、native 恢复各自保留原件、哈希与 JSON Pointer；静态线索、xref 和网页候选不晋级为运行时观察。
 - `core/fetch_intake` 经可信本机 fxfetch CLI 消费 `fxfetch.analysis-handoff.v1`，验证 ZIP 副本并分路处理网页和原 APK；不导入 fxfetch 内部模块。`core/offline_review/runner` 统一任务依赖、回执、反馈和报告投影，详细值留在任务回执，`meta.offline_evidence_review` 仅投影元数据。

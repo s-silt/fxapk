@@ -106,6 +106,8 @@ Truncation, ignored TLS verification, unknown request associations, and rendered
 remain review signals. A matching hash proves neither authenticity nor target-app attribution.
 See `meta.web_capture_visibility` and `meta.web_evidence.handoff` for the full boundaries.
 
+Large offline parsing: plain PCAP files of at least 32 MiB and offline WebContext HAR input totalling at least 16 MiB are parsed automatically in an owned child process, with no new flags. A failed check yields no unverified parsed payload and no in-process fallback; example reasons include `memory_limit_unavailable` (e.g. macOS), `output_drain_unverified` and `cleanup_failed` (timeouts and other resource failures have their own reasons). Archive-member PCAP reads are not covered.
+
 `intake-fetch` invokes an independent compatible fxfetch CLI, verifies the saved ZIP and its copy, and analyzes web evidence and original APKs separately offline without revisiting URLs. `--fxapk` selects the trusted local analyzer; `--timeout` defaults to 600 seconds (1–3600) for the shared subprocess and targeted-review budget (cleanup and publication can add wall time). Defaults bind to the current Python installation and disable device probing in offline children; source-only use without a matching console entry point needs `--fxapk`. Optional `--review-manifest` must match exactly one analyzed original APK; otherwise review is explicitly `not_run`. Originals, logs, `intake.json` and `index.html` remain in a new directory. ZIP limit: 2 GiB; at most eight original APKs, each at most 512 MiB. See [OFFLINE-REVIEW.md](OFFLINE-REVIEW.md).
 
 `evidence-review` accepts SHA-256-bound inputs for `native/trace/filesystem/crypto/dex/jni/emulate/recover/acquisition` tasks. It writes task receipts, `review.json`, `feedback.json` and report/digest/HTML. Unverified dependencies leave dependent tasks `not_run`; independent tasks continue. The three new entry points exit `0/5/6` for `ok/partial/failed`; argument or initial input errors exit 2. These states do not establish closure or Phase-2 acceptance. Detailed receipts and logs may contain raw values. macOS memory-bounded stages return `unsupported/platform_memory_limit_unavailable` without spawning. Intake/recovery with no usable result is failed. Since source binding remains unverified, the current recovery chain with usable output is at most partial; exit 0 does not claim end-to-end runtime acceptance.
@@ -321,7 +323,7 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 ## Optional Hermes and local MCP plugins
 
 - `fxapk-hermes`: offline static inspection of local Hermes bytecode (v89 only, host-only static candidates, bounded `python -I` subprocess, no automatic scan, never executes bytecode). Run explicitly via `fxapk hermes inspect local.hbc`; not included in the base release. See [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md).
-- `fxapk-mcp`: local read-only MCP stdio server requiring `--corpus-root <corpus-dir>` at startup (e.g., `fxapk-mcp --corpus-root /path/to/corpus`). Exposes four read-only tools with no network listener and no writes; not included in the base release. See [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md).
+- `fxapk-mcp`: local read-only MCP stdio server requiring `--corpus-root <corpus-dir>` at startup (e.g., `fxapk-mcp --corpus-root /path/to/corpus`). Exposes five read-only tools with no network listener and no writes; not included in the base release. See [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md).
 
 ## License
 
