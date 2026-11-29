@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fxapk-mcp"
+version = "0.1.0"
+description = "Opt-in read-only MCP stdio server projecting fxapk corpus evidence"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "s-silt" }]
+classifiers = [
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Topic :: Security",
+]
+# Pinned to the official v2.x stable MCPServer API (import-validated against v2.3.0
+# surface: mcp.server.MCPServer, @mcp.tool(), mcp.run(transport="stdio")).
+# Standalone plugin dependency on compatible fxapk core; core remains untouched.
+# No [cli]/dev extras: the server is run as a plain stdio subprocess.
+dependencies = [
+    "fxapk>=2.0.6,<3",
+    "mcp>=2.3,<3",
+]
+
+[project.scripts]
+fxapk-mcp = "fxapk_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["fxapk_mcp*"]
