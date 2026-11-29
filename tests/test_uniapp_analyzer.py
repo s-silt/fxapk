@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
+import io
 import json
+import zlib
+from typing import Any
+
 import pytest
 
 import fxapk.analyzers.uniapp as uniapp_mod
 from fxapk.analyzers.uniapp import UniAppAnalyzer
-from fxapk.core.models import AnalysisConfig
+from fxapk.core import apk as apk_mod, parser_worker
+from fxapk.core.models import AnalysisConfig, ComponentSet
+from fxapk.core.parser_limits import ParserLimits
 from fxapk.core.registry import discover_analyzers
+from fxapk.core.snapshot import SnapshotContext, build_snapshot
 from fxapk.core.webctx import WebContext
 from tests.conftest import FakeContext
 
@@ -23,6 +32,18 @@ class _TrackingContext(FakeContext):
     def read_file(self, path: str) -> bytes | None:
         self.opened.append(path)
         return super().read_file(path)
+
+    # Opt-in BoundedReadContext over the fake: full read, then the cap (logic-level only).
+    def original_declared_size(self, path: str) -> int | None:
+        return self.declared_size(path)
+
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+        data = self.read_file(path)
+        if data is None:
+            return None, "unavailable_context"
+        if len(data) > max_bytes:
+            return None, "actual_over_cap"
+        return data, None
 
 
 def test_uniapp_extracts_appid_providers_and_endpoints_without_opening_unrelated_files() -> None:
@@ -289,3 +310,406 @@ def test_uniapp_rejects_unknown_and_non_android_platforms_and_bounds_identifiers
         g["reason"] == "over_budget" and "p_overlong" in g["path"]
         for g in res.meta["uniapp_gaps"]
     )
+
+
+_COVERAGE_PROJECTION_KEYS = (
+    "uniapp_list_failed",
+    "uniapp_files_truncated",
+    "uniapp_read_failed",
+    "uniapp_content_truncated",
+    "uniapp_oversize_skipped",
+    "uniapp_budget_exhausted",
+    "uniapp_items_truncated",
+)
+
+
+def test_uniapp_accepts_bom_manifest_and_attaches_member_provenance() -> None:
+    manifest_raw = b"\xef\xbb\xbf" + json.dumps(
+        {"id": "__UNI__BOM0001", "api": "https://api.example.test/v1"}
+    ).encode("utf-8")
+    js_raw = b'\xef\xbb\xbfx="https://cdn.example.org/a.js";'
+    ctx = _TrackingContext(
+        files={
+            "assets/apps/__UNI__BOM0001/www/manifest.json": manifest_raw,
+            "assets/apps/__UNI__BOM0001/www/app-service.js": js_raw,
+        }
+    )
+
+    result = UniAppAnalyzer().analyze(ctx)
+
+    assert {(a["appid"], a["source"]) for a in result.meta["uniapp_appids"]} >= {("__UNI__BOM0001", "manifest")}
+    assert result.meta["uniapp_gaps"] == []
+    by_url = {ep.value: ep for ep in result.endpoints if ep.kind == "url"}
+    ev = by_url["https://api.example.test/v1"].evidences[0]
+    assert ev.provenance == {
+        "extractor": "uniapp-v1",
+        "member_path": "assets/apps/__UNI__BOM0001/www/manifest.json",
+        "member_sha256": hashlib.sha256(manifest_raw).hexdigest(),
+    }
+    assert ev.locator == {"json_pointer": "/api"}
+    js_ev = by_url["https://cdn.example.org/a.js"].evidences[0]
+    assert js_ev.provenance["member_sha256"] == hashlib.sha256(js_raw).hexdigest()
+    text = js_raw.decode("utf-8-sig")
+    offset = js_ev.locator["char_offset"]
+    assert js_ev.locator["offset_unit"] == "decoded-text-codepoint"
+    assert text[offset:].startswith("https://cdn.example.org/a.js")
+    for key in _COVERAGE_PROJECTION_KEYS:
+        assert key not in result.meta
+
+
+def test_uniapp_manifest_traversal_enforces_node_and_pointer_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = "assets/apps/__UNI__NODE001/www/manifest.json"
+    long_key = "k" * 400
+    manifest = {
+        "id": "__UNI__NODE001",
+        long_key: "https://long.example.test/x",
+        "ok": "https://ok.example.test/x",
+    }
+    ctx = _TrackingContext(files={path: json.dumps(manifest).encode("utf-8")})
+    result = UniAppAnalyzer().analyze(ctx)
+
+    urls = {ep.value for ep in result.endpoints if ep.kind == "url"}
+    assert urls == {"https://ok.example.test/x"}
+    assert any("pointer length" in g["detail"] for g in result.meta["uniapp_gaps"])
+    assert all(len(g["path"]) <= uniapp_mod.MAX_LOCATION_LEN for g in result.meta["uniapp_gaps"])
+    assert result.meta["uniapp_content_truncated"] == 1
+
+    monkeypatch.setattr(uniapp_mod, "MAX_JSON_NODES", 3)
+    manifest = {"id": "__UNI__NODE001", "a": "https://a.example.test/x", "b": ["https://b.example.test/x"]}
+    ctx = _TrackingContext(files={path: json.dumps(manifest).encode("utf-8")})
+    result = UniAppAnalyzer().analyze(ctx)
+    urls = {ep.value for ep in result.endpoints if ep.kind == "url"}
+    assert urls == {"https://a.example.test/x"}
+    assert any(g["detail"] == "json node limit reached" for g in result.meta["uniapp_gaps"])
+    assert result.meta["uniapp_content_truncated"] == 1
+
+
+def test_uniapp_rejects_unsafe_text_in_ids_pointers_urls_and_member_paths() -> None:
+    manifest_text = (
+        '{"id":"__UNI__SAFE02",'
+        '"sdkConfigs":{"oauth":{"weixin":{"appid":"wx\\ud800bad"},'
+        '"qq":{"appid":"ok-id"}}},'
+        '"evil\\u202ekey":"https://rtl.example.test/x",'
+        '"ctl":"https://ctl.example.test/a\\u0001b"}'
+    )
+    ctx = _TrackingContext(
+        files={
+            "assets/apps/__UNI__SAFE02/www/manifest.json": manifest_text.encode("utf-8"),
+            "assets/apps/__UNI__NL0001/www/manifest.json\n": b'{"id":"__UNI__NL0001"}',
+        }
+    )
+
+    result = UniAppAnalyzer().analyze(ctx)
+
+    assert "assets/apps/__UNI__NL0001/www/manifest.json\n" not in ctx.opened
+    assert [p["identifier"] for p in result.meta["uniapp_providers"]] == ["ok-id"]
+    assert {ep.value for ep in result.endpoints if ep.kind == "url"} == set()
+    serialized = json.dumps(
+        {
+            "meta": result.meta,
+            "loc": [ev.location for ep in result.endpoints for ev in ep.evidences],
+        },
+        ensure_ascii=False,
+    )
+    assert "\u202e" not in serialized
+    assert "\\ud800" not in serialized
+    assert "\x01" not in serialized
+    assert sum(g["reason"] == "unsafe_text" for g in result.meta["uniapp_gaps"]) == 2
+
+
+def test_uniapp_static_providers_require_exact_keys_in_structured_calls() -> None:
+    js_payload = (
+        b'const a = {transport_provider:"leak-one"};\n'
+        b'foo({provider:"leak-two"});\n'
+        b'uniCloud.init({"my_provider":"leak-three",provider:"tcb",spaceId:"tcb-space-1"});\n'
+        b'x.uniCloud.init({provider:"leak-four"});\n'
+        b"uni.login({provider:'weixin'});\n"
+    )
+    ctx = _TrackingContext(files={"assets/apps/__UNI__PROV01/www/app-service.js": js_payload})
+
+    result = UniAppAnalyzer().analyze(ctx)
+
+    pairs = {(p["provider"], p["identifier"]) for p in result.meta["uniapp_providers"]}
+    assert pairs == {("tcb", "tcb-space-1"), ("uni.login", "weixin")}
+
+
+def test_uniapp_skips_xml_namespaces_and_preserves_bounded_literal_punctuation() -> None:
+    html = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+        b'<script>var u = "https://cdn.example.org/v1/list.";</script>'
+    )
+    ctx = _TrackingContext(files={"assets/apps/__UNI__XML001/www/__uniappservice.html": html})
+
+    result = UniAppAnalyzer().analyze(ctx)
+
+    assert {ep.value for ep in result.endpoints if ep.kind == "url"} == {
+        "https://cdn.example.org/v1/list."
+    }
+
+
+def test_uniapp_percent_encoded_path_secrets_are_redacted_and_clean_paths_kept() -> None:
+    manifest = {
+        "id": "__UNI__PCT001",
+        "a": "https://api.example.test/%74oken/RAW_PCT_SECRET/info",
+        "b": "https://api.example.test/%2574%256Fken/RAW_DOUBLE_SECRET",
+        "c": "https://api.example.test/x/api%5Fkey%3DRAW_EQ_SECRET",
+        "d": "https://api.example.test/bad/%ff%fe",
+        "e": "https://api.example.test/v1/caf%C3%A9/a%2Fb",
+    }
+    ctx = _TrackingContext(
+        files={"assets/apps/__UNI__PCT001/www/manifest.json": json.dumps(manifest).encode("utf-8")}
+    )
+
+    result = UniAppAnalyzer().analyze(ctx)
+
+    assert {ep.value for ep in result.endpoints if ep.kind == "url"} == {
+        "https://api.example.test/%74oken/<redacted>/info",
+        "https://api.example.test/%2574%256Fken/<redacted>",
+        "https://api.example.test/x/<redacted>",
+        "https://api.example.test/bad/<redacted>",
+        "https://api.example.test/v1/caf%C3%A9/a%2Fb",
+    }
+    serialized = json.dumps([[ev.snippet, ev.location] for ep in result.endpoints for ev in ep.evidences])
+    for secret in ("RAW_PCT_SECRET", "RAW_DOUBLE_SECRET", "RAW_EQ_SECRET"):
+        assert secret not in serialized
+
+
+def test_uniapp_projects_coverage_suffixes_with_honest_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(uniapp_mod, "MAX_FILES", 3)
+    monkeypatch.setattr(uniapp_mod, "MAX_FILE_BYTES", 64)
+    monkeypatch.setattr(uniapp_mod, "MAX_TOTAL_BYTES", 80)
+    monkeypatch.setattr(uniapp_mod, "MAX_PROVIDERS", 1)
+
+    class _FailContext(_TrackingContext):
+        def read_file(self, path: str) -> bytes | None:
+            if "__UNI__C" in path:
+                self.opened.append(path)
+                raise OSError("boom")
+            return super().read_file(path)
+
+    providers_js = b"uni.login({provider:'weixin'});uni.share({provider:'qq'});"
+    ctx = _FailContext(
+        files={
+            "assets/apps/__UNI__A/www/app-service.js": providers_js,
+            "assets/apps/__UNI__B/www/manifest.json": b"{}" + b" " * 100,
+            "assets/apps/__UNI__C/www/manifest.json": b"{}",
+            "assets/apps/__UNI__D/www/manifest.json": b"{}" + b" " * 40,
+            "assets/apps/__UNI__E/www/manifest.json": b"{}",
+            "assets/apps/__UNI__F/www/manifest.json": b"{}",
+        }
+    )
+
+    result = UniAppAnalyzer().analyze(ctx)
+    meta = result.meta
+
+    # A read (58B), B oversize-by-declaration, C read failed (2B), D would exceed total,
+    # E read (2B) -> MAX_FILES=3 reached, F truncated by file count.
+    assert meta["uniapp_oversize_skipped"] == 1
+    assert meta["uniapp_read_failed"] == 1
+    assert meta["uniapp_budget_exhausted"] is True
+    assert meta["uniapp_files_truncated"] == 1
+    assert meta["uniapp_items_truncated"] == 1
+    assert "uniapp_list_failed" not in meta
+    assert "uniapp_content_truncated" not in meta
+    assert meta["uniapp_coverage"]["files_attempted"] == 3
+    assert meta["uniapp_coverage"]["files_examined"] == 2
+    assert meta["uniapp_coverage"]["bytes_read"] == len(providers_js) + 2
+    assert len(meta["uniapp_providers"]) == 1
+
+
+def test_uniapp_fails_closed_without_bounded_read_capability() -> None:
+    path = "assets/apps/__UNI__NOCAP1/www/manifest.json"
+    result = UniAppAnalyzer().analyze(FakeContext(files={path: b'{"id":"__UNI__NOCAP1"}'}))
+    assert [(g["path"], g["reason"]) for g in result.meta["uniapp_gaps"]] == [(path, "read_failed")]
+    assert "bounded read capability unavailable" in json.dumps(result.meta["uniapp_gaps"])
+    assert result.meta["uniapp_coverage"]["files_attempted"] == 0
+    assert result.meta["uniapp_read_failed"] == 1
+    assert result.endpoints == []
+
+
+class _ShimReader:
+    """Synthetic APK reader: every member is raw-deflated and decoded by the real bounded shim."""
+
+    def __init__(self, files: dict[str, bytes]) -> None:
+        self.files = dict(files)
+        self.calls: list[str] = []
+        self.capped: list[tuple[str, int]] = []
+
+    def get_files(self) -> list[str]:
+        return list(self.files)
+
+    def get_file(self, path: str) -> bytes:
+        self.calls.append(path)
+        data = self.files[path]
+        comp = zlib.compressobj(9, zlib.DEFLATED, -15)
+        raw = comp.compress(data) + comp.flush()
+        name = path.encode()
+        local = {
+            "file_name_length": len(name), "compressed_size": len(raw),
+            "uncompressed_size": len(data), "extra_field_length": 0, "compression_method": 8,
+        }
+        central = {
+            "filename": path, "compressed_size": len(raw), "uncompressed_size": len(data),
+            "relative_offset_of_local_file_header": 0,
+        }
+        try:
+            out, _ = apk_mod._bounded_extract_file_based_on_header_info(
+                io.BytesIO(bytes(30) + name + raw), local, central
+            )
+        except apk_mod.ZipEntryTooLargeError as exc:
+            if exc.member_cap:
+                self.capped.append((path, exc.limit))
+            raise
+        return out
+
+
+_EQ_MANIFEST = "assets/apps/__UNI__EQ0001/www/manifest.json"
+_EQ_SERVICE = "assets/apps/__UNI__EQ0001/www/app-service.js"
+_EQ_FILES = {
+    _EQ_MANIFEST: json.dumps(
+        {"id": "__UNI__EQ0001", "url": "https://api.example.test/v1"}
+    ).encode("utf-8"),
+    # Declaration under-reports: 10 declared, 200 real bytes.
+    _EQ_SERVICE: b'"https://svc.example.test/x"' + b" " * 172,
+}
+_EQ_DECLARED = {_EQ_MANIFEST: len(_EQ_FILES[_EQ_MANIFEST]), _EQ_SERVICE: 10}
+
+
+def _eq_apk_ctx(reader: _ShimReader) -> apk_mod.ApkContext:
+    ctx = apk_mod.ApkContext(
+        reader,
+        [],
+        AnalysisConfig(online=False),
+        apk_path="synthetic.apk",
+        sample_sha256="a" * 64,
+        central_directory_sizes=dict(_EQ_DECLARED),
+    )
+    ctx.__dict__.update(
+        _pkg_decision=("com.test.synthetic", None),
+        manifest_xml="",
+        declared_sizes=dict(_EQ_DECLARED),
+        permissions=lambda: [],
+        components=ComponentSet,
+        certificates=lambda: [],
+    )
+    return ctx
+
+
+def _eq_run(ctx: Any) -> tuple[str, dict[str, Any]]:
+    with apk_mod._analyzer_file_read_scope():
+        result = UniAppAnalyzer().analyze(ctx)
+    payload = json.dumps(
+        {"meta": result.meta, "endpoints": [repr(e) for e in result.endpoints]},
+        sort_keys=True,
+        default=repr,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), result.meta
+
+
+def test_uniapp_member_cap_applies_at_decode_and_digest_matches_serial_snapshot_and_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(uniapp_mod, "MAX_FILE_BYTES", 64)
+    monkeypatch.setattr(uniapp_mod, "MAX_TOTAL_BYTES", 1000)
+
+    # Serial cold: the cap stops the inflate at 64 bytes; the miss is not global poison.
+    reader = _ShimReader(_EQ_FILES)
+    serial = _eq_apk_ctx(reader)
+    serial_digest, meta = _eq_run(serial)
+    assert reader.capped == [(_EQ_SERVICE, 64)]
+    assert meta["uniapp_coverage"]["files_examined"] == 1
+    assert meta["uniapp_oversize_skipped"] == 1
+    assert {g["detail"] for g in meta["uniapp_gaps"]} == {"actual size exceeds per-file bound 64"}
+    assert meta["uniapp_coverage"]["endpoints_extracted"] >= 1
+    assert serial.file_read_ledger.failure_for(_EQ_SERVICE) is None
+    assert _EQ_SERVICE not in serial._read_cache
+    assert serial.read_file(_EQ_SERVICE) == _EQ_FILES[_EQ_SERVICE]
+
+    # Warm: build_snapshot never opens the three UniApp targets (the analyzer's first read is
+    # capped); unrelated text is still prefetched.
+    unrelated = "assets/config/other.json"
+    warm_reader = _ShimReader({**_EQ_FILES, unrelated: b'{"k": 1}'})
+    warm = _eq_apk_ctx(warm_reader)
+    snapshot = build_snapshot(warm)
+    assert warm_reader.calls == [unrelated]
+    assert snapshot._files == {unrelated: b'{"k": 1}'}
+    assert snapshot.original_declared_size(_EQ_SERVICE) == 10
+    monkeypatch.setattr(SnapshotContext, "_ensure_worker_apk", lambda _self: warm_reader)
+    assert _eq_run(warm)[0] == serial_digest
+    assert _eq_run(snapshot)[0] == serial_digest
+    assert warm_reader.capped == [(_EQ_SERVICE, 64), (_EQ_SERVICE, 64)]
+    # Other callers still read lazily with unchanged generic semantics.
+    assert snapshot.read_file(_EQ_SERVICE) == _EQ_FILES[_EQ_SERVICE]
+
+    # Isolated cold snapshot: cap is passed explicitly to the (mocked) process boundary.
+    child_reader = _ShimReader(_EQ_FILES)
+    requests_seen: list[dict[str, Any]] = []
+    monkeypatch.setattr("fxapk.core.integrity.sha256_file", lambda _path: "a" * 64)
+    monkeypatch.setattr(SnapshotContext, "_ensure_worker_apk", lambda _self: child_reader)
+
+    def _loopback(request: dict[str, Any], _limits: ParserLimits) -> dict[str, Any]:
+        requests_seen.append(dict(request))
+        response = contextvars.Context().run(parser_worker._handle_request, dict(request))
+        response["_run_receipt"] = {
+            "ownership_complete": True, "termination_complete": True,
+            "forced_tree_kill": False, "memory_limit_enforced": True,
+        }
+        return response
+
+    monkeypatch.setattr(parser_worker, "_run_operation", _loopback)
+    isolated = SnapshotContext(
+        package_name="com.test.synthetic", manifest_xml="", platform="android",
+        config=AnalysisConfig(online=False), apk_path="synthetic.apk", extra_dex_paths=[],
+        jadx_cache_root=None, jadx_baseline_index=None, permissions=[],
+        components=ComponentSet(), dex_strings=(), file_list=list(_EQ_FILES), native_libs=[],
+        certificates=[], files={}, sample_sha256="a" * 64,
+        parser_limits=ParserLimits(timeout_sec=90, memory_bytes=2 * 1024**3).to_dict(),
+        declared_sizes=dict(_EQ_DECLARED),
+    )
+    assert _eq_run(isolated)[0] == serial_digest
+    assert [r["max_bytes"] for r in requests_seen] == [64, 64]
+    assert child_reader.capped == [(_EQ_SERVICE, 64)]
+    assert isolated.file_read_ledger.failure_for(_EQ_SERVICE) is None
+
+
+def test_member_cap_spans_failed_decode_and_stored_fallback() -> None:
+    # DEFLATED_TAMPERED path: invalid deflate stream yields some output then fails;
+    # the STORED fallback must only get the member cap minus already-decoded bytes.
+    payload = b"A" * 40
+    comp = zlib.compressobj(0, zlib.DEFLATED, -15)  # stored deflate block: decodes 1:1
+    raw = comp.compress(payload) + comp.flush()
+    raw = raw[:-5]  # truncated stream: decodes >=35 bytes, then incomplete -> zlib.error
+    name = b"assets/x.bin"
+    local = {
+        "file_name_length": len(name), "compressed_size": len(raw),
+        "uncompressed_size": len(raw) + 1, "extra_field_length": 0, "compression_method": 99,
+    }
+    central = {
+        "filename": name.decode(), "compressed_size": len(raw),
+        "uncompressed_size": len(raw) + 1, "relative_offset_of_local_file_header": 0,
+    }
+
+    def _extract(limit: int | None) -> tuple[bytes, str]:
+        cell = None if limit is None else apk_mod._MemberReadCap(limit)
+        token = apk_mod._MEMBER_READ_CAP.set(cell)
+        try:
+            return apk_mod._bounded_extract_file_based_on_header_info(
+                io.BytesIO(bytes(30) + name + raw + b"Z"), local, central
+            )
+        finally:
+            apk_mod._MEMBER_READ_CAP.reset(token)
+
+    default_out, indicator = contextvars.Context().run(_extract, None)
+    assert indicator == "STORED_TAMPERED"
+    assert len(default_out) == len(raw) + 1
+    # Fallback alone fits the cap, but inflate already spent part of it.
+    cap = len(raw) + 1
+    with pytest.raises(apk_mod.ZipEntryTooLargeError) as info:
+        contextvars.Context().run(_extract, cap)
+    assert info.value.member_cap and info.value.limit == cap
+    # A cap covering prior work plus the fallback still yields identical bytes.
+    assert contextvars.Context().run(_extract, cap + len(payload))[0] == default_out

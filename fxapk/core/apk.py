@@ -493,10 +493,14 @@ class ZipEntryTooLargeError(RuntimeError):
     entry: str | None
     limit: int
 
-    def __init__(self, entry: str | None, limit: int, *, resource_budget: bool = False) -> None:
+    def __init__(
+        self, entry: str | None, limit: int, *, resource_budget: bool = False, member_cap: bool = False,
+    ) -> None:
         self.entry = entry
         self.limit = limit
         self.resource_budget = resource_budget
+        # True: an opt-in caller's per-member cap (read_file_bounded) stopped the decode.
+        self.member_cap = member_cap
         display_entry = entry if entry is not None else "<未知条目>"
         super().__init__(f"疑 zip 炸弹：条目 {display_entry} 实际解压产出超 {limit} 字节上限")
 
@@ -570,6 +574,52 @@ def _active_resource_budget(path: str) -> _AnalyzerResourceBudget | None:
 
 
 @dataclass
+class _MemberReadCap:
+    """Opt-in per-member decode cap set by ``_read_member_bounded``; ``hit`` marks it tripped.
+
+    ``used`` accumulates decoded output across every attempt for this member (including
+    failed attempts before a fallback), so a fallback never regains the full ``limit``.
+    """
+
+    limit: int
+    hit: bool = False
+    used: int = 0
+
+
+_MEMBER_READ_CAP: ContextVar[_MemberReadCap | None] = ContextVar("member_read_cap", default=None)
+
+
+def _read_member_bounded(
+    ctx: Any, path: str, max_bytes: int, declared: int | None, known: bytes | None,
+) -> tuple[bytes | None, str | None]:
+    """Shared ``read_file_bounded``: gate the original declaration and known bytes, then
+    decode through ``ctx.read_file`` with the inflate output capped at ``max_bytes``.
+
+    Cap denials are analyzer-local: never cached and never written to the ledger, so other
+    analyzers still see the member and real ledger reasons are returned unchanged.
+    """
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative int")
+    if type(declared) is not int or declared < 0:
+        return None, "missing_declaration"
+    if declared > max_bytes:
+        return None, "declared_over_cap"
+    if known is not None and len(known) > max_bytes:
+        return None, "actual_over_cap"
+    cell = _MemberReadCap(max_bytes)
+    token = _MEMBER_READ_CAP.set(cell)
+    try:
+        data = ctx.read_file(path)
+    finally:
+        _MEMBER_READ_CAP.reset(token)
+    if cell.hit or (data is not None and len(data) > max_bytes):
+        return None, "actual_over_cap"
+    if data is None:
+        return None, ctx.file_read_ledger.failure_for(path) or "unavailable_context"
+    return data, None
+
+
+@dataclass
 class _DecodingWork:
     bytes_used: int = 0
 
@@ -597,16 +647,23 @@ def _bounded_extract_file_based_on_header_info(
     entry = raw_entry if isinstance(raw_entry, str) else None
     is_dex = entry is not None and _is_dex_entry_name(entry)
 
-    def _attempt_cap() -> int:
+    def _attempt_cap() -> tuple[int, bool]:
         # The fallback is a new decoding attempt, not another chance to spend
-        # the original remaining allowance.
+        # the original remaining allowance. Returns (cap, bound_by_member_cap).
         charged = None if is_dex else _other_extract_total_bytes.get()
         if charged is None:
-            return _MAX_DECOMPRESSED_FILE_BYTES
-        remaining = _OTHER_TOTAL_LIMIT_BYTES - charged
-        if remaining <= 0:
-            raise ZipEntryTooLargeError(entry, _OTHER_TOTAL_LIMIT_BYTES, resource_budget=True)
-        return min(_MAX_DECOMPRESSED_FILE_BYTES, remaining)
+            cap = _MAX_DECOMPRESSED_FILE_BYTES
+        else:
+            remaining = _OTHER_TOTAL_LIMIT_BYTES - charged
+            if remaining <= 0:
+                raise ZipEntryTooLargeError(entry, _OTHER_TOTAL_LIMIT_BYTES, resource_budget=True)
+            cap = min(_MAX_DECOMPRESSED_FILE_BYTES, remaining)
+        member = None if is_dex else _MEMBER_READ_CAP.get()
+        if member is None:
+            return cap, False
+        # Opt-in budget is per member, not per attempt: prior decoded work is spent.
+        member_left = max(0, member.limit - member.used)
+        return (member_left, True) if member_left <= cap else (cap, False)
 
     def _charge_other_total(nbytes: int) -> None:
         """非 DEX 条目按实际解压产出计入跨条目总预算；超限抛 ZipEntryTooLargeError。
@@ -616,6 +673,9 @@ def _bounded_extract_file_based_on_header_info(
         """
         if is_dex:
             return
+        member = _MEMBER_READ_CAP.get()
+        if member is not None:
+            member.used += nbytes
         current = _other_extract_total_bytes.get()
         if current is None:
             return
@@ -630,24 +690,28 @@ def _bounded_extract_file_based_on_header_info(
             )
             raise ZipEntryTooLargeError(entry, _OTHER_TOTAL_LIMIT_BYTES, resource_budget=True)
 
-    def _raise_too_large(indicator: str, cap: int) -> NoReturn:
+    def _raise_too_large(indicator: str, cap: int, member_bound: bool) -> NoReturn:
         logger.warning(
             "apkInspector 有界解压拒绝（疑 zip 炸弹）：条目 %s 实际产出超 %d 字节上限（%s）",
             entry if entry is not None else "<未知条目>",
             cap,
             indicator,
         )
+        member = None if is_dex else _MEMBER_READ_CAP.get()
+        if member is not None and member_bound:
+            member.hit = True
+            raise ZipEntryTooLargeError(entry, member.limit, member_cap=True)
         raise ZipEntryTooLargeError(entry, cap)
 
     def _bounded_read(size: int, indicator: str) -> bytes:
         # ZIP 头字段正常为无符号整数。若异常调用者传入负数，也不能让 read(-1)
         # 退化为无界读取；改为最多探测 cap + 1 字节。
-        cap = _attempt_cap()
+        cap, member_bound = _attempt_cap()
         read_size = cap + 1 if size < 0 else min(size, cap + 1)
         data = apk_file.read(read_size)
         _charge_other_total(len(data))
         if len(data) > cap:
-            _raise_too_large(indicator, cap)
+            _raise_too_large(indicator, cap, member_bound)
         return data
 
     def _bounded_inflate(
@@ -664,7 +728,7 @@ def _bounded_extract_file_based_on_header_info(
         ``zlib.decompress(whole, -15)`` 一致：短读（EOF）照原样、尾随垃圾忽略、
         不完整流抛 ``zlib.error``。
         """
-        cap = _attempt_cap()
+        cap, member_bound = _attempt_cap()
         c_obj = zlib.decompressobj(-15)
         output = bytearray()
         # 负值按原 read(-1) 语义读到 EOF；ZIP 头字段正常为无符号整数。
@@ -683,7 +747,7 @@ def _bounded_extract_file_based_on_header_info(
                     left -= len(pending)
             remaining = cap + 1 - len(output)
             if remaining <= 0:
-                _raise_too_large(indicator, cap)
+                _raise_too_large(indicator, cap, member_bound)
             decoded = c_obj.decompress(pending, remaining)
             # Charge every returned chunk before any later read or decode can
             # fail, so an attempted fallback only receives the remaining budget.
@@ -691,7 +755,7 @@ def _bounded_extract_file_based_on_header_info(
             output.extend(decoded)
             del decoded
             if len(output) > cap:
-                _raise_too_large(indicator, cap)
+                _raise_too_large(indicator, cap, member_bound)
             pending = c_obj.unconsumed_tail
             if c_obj.eof:
                 break
@@ -1210,6 +1274,16 @@ class ApkContext:
         """
         return self._declared_sizes.get(path)
 
+    def original_declared_size(self, path: str) -> int | None:
+        """Opt-in BoundedReadContext: the central-directory declaration (same as declared_size)."""
+        return self._declared_sizes.get(path)
+
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+        """Opt-in BoundedReadContext: read_file with the decode capped at ``max_bytes``."""
+        return _read_member_bounded(
+            self, path, max_bytes, self._declared_sizes.get(path), self._read_cache.get(path),
+        )
+
     def read_file(self, path: str) -> bytes | None:
         ledger = self.file_read_ledger
         ledger.request(path)
@@ -1259,7 +1333,11 @@ class ApkContext:
                     exc.limit,
                     path,
                 )
-                failure = "decompression_budget" if exc.resource_budget else "actual_decompression_limit"
+                failure = (
+                    "member_cap" if exc.member_cap
+                    else "decompression_budget" if exc.resource_budget
+                    else "actual_decompression_limit"
+                )
                 data = None
             except Exception:
                 # androguard 对缺失文件抛 FileNotPresent；视为正常缺失但仍记录
@@ -1275,6 +1353,9 @@ class ApkContext:
         if failure == "decompression_budget":
             # This resource can still be readable in another analyzer's scope.
             ledger.record_failure(path, failure)
+            return None
+        if failure == "member_cap":
+            # Caller-local cap: no ledger entry, no cached None.
             return None
         extra = max(0, work.bytes_used - (0 if data is None else len(data)))
         self._last_resource_decode_overhead = extra

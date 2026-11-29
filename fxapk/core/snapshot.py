@@ -18,6 +18,7 @@ read_file 正确性保证：预读与惰性读取同用逐分析器预算；未�
 from __future__ import annotations
 
 import logging
+import re
 import zipfile
 from typing import TYPE_CHECKING, Any
 from copy import deepcopy
@@ -216,15 +217,33 @@ class SnapshotContext:
             logger.debug("snapshot 查声明大小失败：%s", path, exc_info=True)
             return None
 
+    def original_declared_size(self, path: str) -> int | None:
+        """Opt-in BoundedReadContext: the ZIP declaration, never ``len(prefetched)``."""
+        try:
+            return self._ensure_declared_sizes().get(path)
+        except Exception:  # noqa: BLE001 — 无法判断
+            logger.debug("snapshot 查原始声明大小失败：%s", path, exc_info=True)
+            return None
+
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+        """Opt-in BoundedReadContext: same gates/reasons as ApkContext.read_file_bounded."""
+        from fxapk.core.apk import _read_member_bounded
+
+        return _read_member_bounded(
+            self, path, max_bytes, self.original_declared_size(path), self._files.get(path),
+        )
+
     def _lazy_read(self, path: str) -> bytes | None:
         from fxapk.core.apk import (
             ZipEntryTooLargeError,
+            _MEMBER_READ_CAP,
             _OTHER_TOTAL_LIMIT_BYTES,
             _active_resource_budget,
             _is_dex_entry_name,
             _measure_other_decoding,
         )
 
+        member = _MEMBER_READ_CAP.get()
         budget = _active_resource_budget(path)
         if budget is not None and budget.exhausted:
             self.file_read_ledger.record_failure(path, "decompression_budget")
@@ -240,6 +259,7 @@ class SnapshotContext:
                     file_path=path,
                     limits=ParserLimits(**self.parser_limits),
                     declared_sizes=self.declared_sizes or {},
+                    max_bytes=None if member is None or _is_dex_entry_name(path) else member.limit,
                 )
             except Exception:  # noqa: BLE001 — isolated read failures become explicit ledger gaps
                 logger.exception("snapshot isolated read worker failed: %s", path)
@@ -250,6 +270,9 @@ class SnapshotContext:
                 self.file_read_ledger.record_failure(path, "decompression_budget")
                 return None
             if data is None:
+                if reason == "member_cap" and member is not None:
+                    member.hit = True  # caller-local: no ledger entry
+                    return None
                 self.file_read_ledger.record_failure(
                     path, reason or "unavailable_context", diagnostic=diagnostic
                 )
@@ -287,7 +310,11 @@ class SnapshotContext:
                     exc.limit,
                     path,
                 )
-                failure = "decompression_budget" if exc.resource_budget else "actual_decompression_limit"
+                failure = (
+                    "member_cap" if exc.member_cap
+                    else "decompression_budget" if exc.resource_budget
+                    else "actual_decompression_limit"
+                )
                 data = None
             except Exception:  # noqa: BLE001 — 同串行，保留可定位缺口
                 logger.debug("snapshot 惰性 read_file 未命中：%s", path, exc_info=True)
@@ -298,6 +325,8 @@ class SnapshotContext:
         elif not budget.admit(data, work.bytes_used, denied=failure == "decompression_budget"):
             self.file_read_ledger.record_failure(path, "decompression_budget")
             return None
+        if failure == "member_cap":
+            return None  # caller-local cap: no ledger entry
         if data is None:
             self.file_read_ledger.record_failure(path, failure or "unavailable_context")
         return data
@@ -364,6 +393,13 @@ class SnapshotContext:
         return self._worker_apk
 
 
+# Members the UniApp analyzer reads via read_file_bounded; kept in sync with
+# fxapk.analyzers.uniapp._UNIAPP_TARGET_RE.
+_UNIAPP_BOUNDED_TARGET_RE = re.compile(
+    r"assets/apps/__UNI__[A-Za-z0-9_-]+/www/(?:manifest\.json|app-service\.js|__uniappservice\.html)"
+)
+
+
 def build_snapshot(ctx: Any) -> SnapshotContext:
     """把真实 ApkContext 物化成可 pickle 的 SnapshotContext（仅 android/APK 用；预读文本资源）。绝不抛。"""
     if isinstance(ctx, SnapshotContext):
@@ -394,6 +430,10 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                 continue
             low = path.lower()
             if low.endswith(".dex") or not low.endswith(_TEXT_SUFFIXES):
+                continue
+            if _UNIAPP_BOUNDED_TARGET_RE.fullmatch(path):
+                # Read first by the UniApp analyzer under its opt-in cap; an eager generic
+                # prefetch would decode it uncapped. Lazy read_file still serves other callers.
                 continue
             if total >= _MAX_SNAPSHOT_TOTAL_BYTES or bad_reads >= _MAX_BAD_PREREAD_READS:
                 break

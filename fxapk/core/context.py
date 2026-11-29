@@ -91,6 +91,20 @@ class AnalysisContext(Protocol):
         ...
 
 
+@runtime_checkable
+class BoundedReadContext(Protocol):
+    """Opt-in capability (not part of AnalysisContext): original ZIP declaration + capped read.
+
+    ``read_file_bounded`` returns ``(bytes, None)`` or ``(None, reason)``. Cap denials
+    (``missing_declaration``/``declared_over_cap``/``actual_over_cap``) are caller-local:
+    the decode stops at ``max_bytes`` output and nothing is cached or ledgered as global.
+    """
+
+    def original_declared_size(self, path: str) -> int | None: ...
+
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]: ...
+
+
 def iter_dex_records(ctx: object) -> Iterator[DexStringRecord]:
     """Adapt new occurrence-aware contexts without tightening old context protocols."""
     getter = getattr(ctx, "dex_string_records", None)

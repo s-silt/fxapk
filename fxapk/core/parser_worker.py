@@ -150,7 +150,7 @@ def _read_request(path: str) -> dict[str, Any]:
         if operation == "load"
         else {
             "version", "operation", "apk_path", "expected_sha256", "file_path",
-            "declared_sizes", "parser_limits",
+            "declared_sizes", "parser_limits", "max_bytes",
         }
     )
     if set(value) != expected:
@@ -663,6 +663,7 @@ def run_parser_read(
     file_path: str,
     limits: ParserLimits,
     declared_sizes: dict[str, int],
+    max_bytes: int | None = None,
 ) -> tuple[bytes | None, str | None, str | None]:
     request = {
         "version": IPC_VERSION,
@@ -674,6 +675,8 @@ def run_parser_read(
             {file_path: declared_sizes[file_path]} if file_path in declared_sizes else {}
         ),
         "parser_limits": limits.to_dict(),
+        # Caller's per-member cap, enforced by the child at actual decode (None = generic limits).
+        "max_bytes": max_bytes,
     }
     try:
         response = _run_operation(request, limits)
@@ -783,6 +786,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         expected_sha256 = request.get("expected_sha256")
         file_path = request.get("file_path")
         declared_sizes = request.get("declared_sizes")
+        max_bytes = request.get("max_bytes")
         if (
             not isinstance(apk_path, str)
             or not isinstance(expected_sha256, str)
@@ -792,8 +796,10 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 not isinstance(key, str) or type(size) is not int or size < 0
                 for key, size in declared_sizes.items()
             )
+            or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0))
         ):
             raise ValueError("parser_invalid_request")
+        from fxapk.core.apk import _MEMBER_READ_CAP, _MemberReadCap
         from fxapk.core.integrity import sha256_file
         from fxapk.core.snapshot import SnapshotContext
 
@@ -828,7 +834,12 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             parser_limits=None,
             declared_sizes=declared_sizes,
         )
-        data = snapshot._lazy_read(file_path)
+        member = None if max_bytes is None else _MemberReadCap(max_bytes)
+        token = _MEMBER_READ_CAP.set(member)
+        try:
+            data = snapshot._lazy_read(file_path)
+        finally:
+            _MEMBER_READ_CAP.reset(token)
         try:
             digest_after_read = sha256_file(apk_path)
         except OSError:
@@ -844,7 +855,10 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             "version": IPC_VERSION,
             "kind": "read_file",
             "data": base64.b64encode(data).decode("ascii") if data is not None else None,
-            "failure_reason": snapshot.file_read_ledger.failure_for(file_path),
+            "failure_reason": (
+                "member_cap" if member is not None and member.hit
+                else snapshot.file_read_ledger.failure_for(file_path)
+            ),
             "parser_limits": limits.to_dict(),
             # Fresh standalone context: this counter is exactly this read's decode work.
             "decode_bytes": snapshot._lazy_other_extract_bytes,
