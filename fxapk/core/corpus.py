@@ -2855,6 +2855,20 @@ def _ja4_id(value: object) -> str | None:
     return value
 
 
+def _ja4_case_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        normalized = corpus_catalog.normalize_case_id(value)
+    except ValueError:
+        return None
+    if "/" in normalized or "\\" in normalized or (
+        len(normalized) >= 2 and normalized[0].isascii() and normalized[0].isalpha() and normalized[1] == ":"
+    ):
+        return None
+    return normalized
+
+
 def shared_ja4_sightings(
     observations: list[Mapping[str, object]],
     *,
@@ -2874,7 +2888,7 @@ def shared_ja4_sightings(
         if not isinstance(obs, Mapping) or obs.get("complete") is not True:
             continue
         fp = obs.get("ja4")
-        case = _ja4_id(obs.get("case"))
+        case = _ja4_case_id(obs.get("case"))
         sample = _ja4_id(obs.get("sample"))
         if not isinstance(fp, str) or not _JA4_CANONICAL_RE.fullmatch(fp) or case is None or sample is None:
             continue
@@ -2926,9 +2940,9 @@ def shared_ja4_from_entries(
             raw_cases = entry.get("case_ids")
             if not isinstance(raw_cases, list) or len(raw_cases) > _JA4_MAX_CASE_IDS:
                 continue
-            cases = [cid for c in raw_cases if (cid := _ja4_id(c)) is not None]
+            cases = [cid for c in raw_cases if (cid := _ja4_case_id(c)) is not None]
         else:
-            legacy_case = _ja4_id(entry.get("case_id"))
+            legacy_case = _ja4_case_id(entry.get("case_id"))
             cases = [legacy_case] if legacy_case is not None else []
         if not cases:
             continue

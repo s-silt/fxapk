@@ -422,9 +422,12 @@ def _ja4_hash(text: str) -> str:
 
 
 def _ja4_alpn(protocols: tuple[bytes, ...]) -> str:
-    if not protocols or not protocols[0]:
+    first = next(
+        (p for p in protocols if not (len(p) == 2 and _is_grease((p[0] << 8) | p[1]))),
+        b"",
+    )
+    if not first:
         return "00"
-    first = protocols[0]
     a, b = chr(first[0]), chr(first[-1])
     if a.isascii() and a.isalnum() and b.isascii() and b.isalnum():
         return a + b

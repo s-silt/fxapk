@@ -1402,7 +1402,8 @@ def _ja4_observed_from_hs(hs: bytes, transport: str) -> str | None:
             "alpn_protocols": alpn_protocols,
             "complete": True,  # 走到这里即本条 handshake 已完整捕获且长度自洽
         })
-    except Exception:  # noqa: BLE001 - 坏 ClientHello 不抛
+    except Exception as exc:  # noqa: BLE001 - 坏 ClientHello 不抛
+        logger.debug("[pcap] JA4 handshake parse unexpected error (%s)", type(exc).__name__)
         return None
 
 
@@ -1417,7 +1418,8 @@ def _ja4_from_tls_record(rec: bytes) -> str | None:
         if rec_len < 1 or rec_len > 16384 or len(rec) < 5 + rec_len:
             return None
         return _ja4_observed_from_hs(rec[5 : 5 + rec_len], "tcp")
-    except Exception:  # noqa: BLE001 - 坏 record 不抛
+    except Exception as exc:  # noqa: BLE001 - 坏 record 不抛
+        logger.debug("[pcap] JA4 TLS record parse unexpected error (%s)", type(exc).__name__)
         return None
 
 
@@ -2104,8 +2106,11 @@ def to_runtime_endpoints(
     #   全部端口聚合判定。若只看首个被迭代到的端口，同一 IP 的 :443 属目标、:9000 属他进程时，
     #   结论会随 flow 顺序摇摆——443 先出现就是 runtime-pcap、9000 先出现就是 runtime-derived。
     ip_carriers: dict[str, set[str]] = {}
+    ip_ja4: dict[str, set[str]] = {}
     for re_ in remotes:
         ip_carriers.setdefault(re_.ip, set()).add(f"{re_.proto}/{re_.ip}:{re_.port}")
+        if re_.ip not in _KNOWN_FANZHA and re_.has_payload and re_.ja4:
+            ip_ja4.setdefault(re_.ip, set()).update(re_.ja4)
     for re in remotes:
         # ★反诈拦截节点排除（Codex fengzhixin 案抓包交接 §6）：涉诈域名被拦后解析至此的拦截页，即便
         #   有双向载荷也非业务接入/落地机，绝不升为 runtime 端点（会污染归因）；仍在 pcap 台账留证。
@@ -2127,8 +2132,9 @@ def to_runtime_endpoints(
         if re.ip in seen:
             continue
         seen.add(re.ip)
+        ip_ja4_sorted = sorted(ip_ja4.get(re.ip, ()))[:16]
         ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
-        ja4 = ("，JA4=" + "/".join(sorted(re.ja4))) if re.ja4 else ""
+        ja4 = ("，JA4=" + "/".join(ip_ja4_sorted)) if ip_ja4_sorted else ""
         sni = ("，SNI=" + "/".join(sorted(re.sni))) if re.sni else ""
         quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
         if re.alpn:
@@ -2147,7 +2153,7 @@ def to_runtime_endpoints(
                             f"out={re.out_bytes}B in={re.in_bytes}B pkts={re.packets}{sni}{ja3}{ja4}{quic}"
                         )[:200],
                         observed_at=re.first_ts or None,
-                        provenance={"passive_ja4": sorted(re.ja4)[:16]} if re.ja4 else {},
+                        provenance={"passive_ja4": ip_ja4_sorted} if ip_ja4_sorted else {},
                     )
                 ],
             )

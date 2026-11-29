@@ -1,3 +1,4 @@
+import logging
 import socket
 import struct
 
@@ -102,8 +103,8 @@ def _ipv4(payload: bytes, src: str, dst: str) -> bytes:
     return hdr + payload
 
 
-def _tcp(payload: bytes, sport: int, dport: int, seq: int = 1000) -> bytes:
-    hdr = struct.pack("!HHIIBBHHH", sport, dport, seq, 0, (5 << 4), 0x18, 65535, 0, 0)
+def _tcp(payload: bytes, sport: int, dport: int, seq: int = 1000, flags: int = 0x18) -> bytes:
+    hdr = struct.pack("!HHIIBBHHH", sport, dport, seq, 0, (5 << 4), flags, 65535, 0, 0)
     return hdr + payload
 
 
@@ -351,3 +352,107 @@ def test_ja4_client_omits_when_supported_versions_grease_only_or_empty():
     assert ja4_client(_fields(supported_versions=(0x1A1A,))) is None
     assert ja4_client(_fields(supported_versions=(0x0A0A, 0x2A2A))) is None
     assert ja4_client(_fields(supported_versions=())) is None
+
+
+def test_to_runtime_endpoints_unions_ja4_across_collapsed_ip_ports_without_promoting_excluded():
+    expected = ja4_client(_fields())
+    dst_ip = "100.64.0.20"
+    no_payload_ip = "100.64.0.21"
+    intercept_ip = sorted(pcap_ingest._KNOWN_FANZHA)[0]
+    http_req = b"GET / HTTP/1.1\r\nHost: benign.example\r\n\r\n"
+    tls_rec = _tls_record(_build_ch_handshake())
+    pkts = [
+        _eth(_ipv4(_tcp(http_req, 50000, 80, seq=1000), "10.0.0.2", dst_ip)),
+        _eth(_ipv4(_tcp(tls_rec, 50001, 443, seq=2000), "10.0.0.2", dst_ip)),
+        _eth(_ipv4(_tcp(b"", 50002, 443, seq=3000, flags=0x02), "10.0.0.2", no_payload_ip)),
+        _eth(_ipv4(_tcp(tls_rec, 50003, 443, seq=4000), "10.0.0.2", intercept_ip)),
+    ]
+    summary = pcap_ingest.parse_pcap_bytes(_pcap(pkts))
+    assert summary.parse_status == "ok"
+
+    stats: dict[str, object] = {}
+    runtime_eps = pcap_ingest.to_runtime_endpoints(summary, stats=stats)
+    ip_eps = [ep for ep in runtime_eps if ep.kind == "ip"]
+    assert [ep.value for ep in ip_eps] == [dst_ip]
+
+    ev = ip_eps[0].evidences[0]
+    assert ev.source == pcap_ingest.RUNTIME_PCAP_SOURCE
+    assert ev.snippet.startswith(f"->{dst_ip}:80/tcp ")
+    assert f"，JA4={expected}" in ev.snippet
+    assert ev.provenance == {"passive_ja4": [expected]}
+    assert stats == {"no_payload_dropped": 1, "intercept_excluded": [intercept_ip]}
+
+
+def test_ja4_helpers_log_fixed_diagnostic_on_unexpected_exception_only(monkeypatch, caplog):
+    hs = _build_ch_handshake()
+    rec = _tls_record(hs)
+
+    with caplog.at_level(logging.DEBUG, logger=pcap_ingest.logger.name):
+        assert pcap_ingest._ja4_observed_from_hs(hs[:-10], "tcp") is None
+        assert pcap_ingest._ja4_from_tls_record(rec[:-10]) is None
+    assert caplog.records == []
+
+    sentinel_message = "simulated parser failure detail for test"
+
+    class _BenignSentinelError(RuntimeError):
+        pass
+
+    def _boom_bridge(_obs):
+        raise _BenignSentinelError(sentinel_message)
+
+    monkeypatch.setattr(pcap_ingest, "ja4_from_observed_client_hello", _boom_bridge)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=pcap_ingest.logger.name):
+        assert pcap_ingest._ja4_observed_from_hs(hs, "tcp") is None
+    assert len(caplog.records) == 1
+    assert caplog.records[0].exc_info is None
+    msg = caplog.records[0].getMessage()
+    assert "_BenignSentinelError" in msg
+    assert sentinel_message not in msg
+    assert "app.example.com" not in msg
+
+    def _boom_hs(_hs, _transport):
+        raise _BenignSentinelError(sentinel_message)
+
+    monkeypatch.setattr(pcap_ingest, "_ja4_observed_from_hs", _boom_hs)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=pcap_ingest.logger.name):
+        assert pcap_ingest._ja4_from_tls_record(rec) is None
+    assert len(caplog.records) == 1
+    assert caplog.records[0].exc_info is None
+    msg2 = caplog.records[0].getMessage()
+    assert "_BenignSentinelError" in msg2
+    assert sentinel_message not in msg2
+    assert "app.example.com" not in msg2
+
+
+def test_ja4_alpn_ignores_grease_and_falls_back_to_00():
+    fp_real = ja4_client(_fields(alpn_protocols=(b"\x0a\x0a", b"h2")))
+    assert fp_real is not None and fp_real.startswith("t13d0204h2_")
+    fp_only = ja4_client(_fields(alpn_protocols=(b"\x0a\x0a", b"\x1a\x1a")))
+    assert fp_only is not None and fp_only.startswith("t13d020400_")
+
+
+def test_ja4_sightings_supports_unicode_dot_case_ids_nfc_collapse_and_rejects_control():
+    fp = ja4_client(_fields())
+    assert fp is not None
+    nfc = "case-\u00e9"
+    nfd = "case-e\u0301"
+    assert shared_ja4_sightings([
+        {"case": "case.1", "sample": "a", "ja4": fp, "complete": True},
+        {"case": nfd, "sample": "b", "ja4": fp, "complete": True},
+        {"case": "bad\x00case", "sample": "c", "ja4": fp, "complete": True},
+    ]) == [
+        {"ja4": fp, "cases": ["case-é", "case.1"], "samples": ["a", "b"], "strength": "weak", "meaning": "descriptive_compatibility_only"}
+    ]
+    assert shared_ja4_sightings([
+        {"case": nfc, "sample": "a", "ja4": fp, "complete": True},
+        {"case": nfd, "sample": "b", "ja4": fp, "complete": True},
+    ]) == []
+    entries = [
+        {"sample_sha256": "a" * 64, "case_ids": ["case.1", "bad\ncase"], "passive_ja4": [fp]},
+        {"sample_sha256": "b" * 64, "case_id": nfd, "passive_ja4": [fp]},
+    ]
+    assert corpus.shared_ja4_from_entries(entries) == [
+        {"ja4": fp, "cases": ["case-é", "case.1"], "samples": ["a" * 64, "b" * 64], "strength": "weak", "meaning": "descriptive_compatibility_only"}
+    ]
