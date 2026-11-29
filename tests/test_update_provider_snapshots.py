@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import stat
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -21,7 +25,11 @@ PSL_BYTES = (
     b"// ===END PRIVATE DOMAINS===\r\n"
 )
 MPL_BYTES = b"Synthetic MPL text\r\nno trailing newline"
-CDN_YAML = b"common:\n  fqdn:\n    synthetic:\n      - edge.example.net\n      - '*.cdn.example.org'\n"
+CDN_YAML = (
+    "common:\n  fqdn:\n    '阿里云 CDN':\n      - edge.example.net\n      - '*.cdn.example.org'\n"
+    "    '腾讯云 CDN':\n      - local-only.example.com\n"
+    "    aliyun:\n      - local-only.example.com\n"
+).encode("utf-8")
 
 
 def _sha(data: bytes) -> str:
@@ -32,10 +40,16 @@ class FakeGit:
     def __init__(self, index: dict[str, bytes], attrs: dict[tuple[str, bool], str]) -> None:
         self.index = index
         self.attrs = attrs
+        self.smudge: dict[str, bytes] = {}
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, args: Sequence[str], repo_root: Path) -> bytes:
         self.calls.append(tuple(args))
+        args = list(args)
+        while args[0] in ("-c", "-C") or args[0].startswith(("--work-tree=", "--git-dir=")):
+            args = args[2:] if args[0] in ("-c", "-C") else args[1:]
+        if args[:2] == ["rev-parse", "--absolute-git-dir"]:
+            return f"{repo_root / '.git'}\n".encode()
         if args[0] == "check-attr":
             rel = args[-1]
             value = self.attrs[(rel, "--cached" in args)]
@@ -45,7 +59,20 @@ class FakeGit:
             if rel not in self.index:
                 raise snap.SnapshotConfigError(f"git cat-file failed: {rel} not in index")
             return self.index[rel]
+        if args[:2] == ["cat-file", "--filters"]:
+            rel = args[2].removeprefix(":")
+            return self.smudge.get(rel, self.index[rel])
+        if args[0] == "hash-object":
+            return snap.git_blob_sha1((repo_root / args[-1]).read_bytes()).encode() + b"\n"
         raise AssertionError(f"unexpected git call {args}")
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_cdncheck_pin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(snap, "CDNCHECK_PINNED_COMMIT", CDN_COMMIT)
+    monkeypatch.setattr(snap, "CDNCHECK_PINNED_BLOB", snap.git_blob_sha1(CDN_YAML))
+    monkeypatch.setattr(snap, "CDNCHECK_PINNED_SHA256", _sha(CDN_YAML))
+    monkeypatch.setattr(snap, "CDNCHECK_PINNED_SIZE", len(CDN_YAML))
 
 
 @pytest.fixture
@@ -69,14 +96,14 @@ def repo(tmp_path: Path) -> Path:
         f'    commit: "{CDN_COMMIT}"\n'
         "    path: cmd/generate-index/provider.yaml\n"
         "    section: common.fqdn\n"
-        '    corroborates: ["providers.yaml#cdn.synthetic"]\n'
+        '    corroborates: ["providers.yaml#cdn.aliyun"]\n'
         "    entries_copied: false\n"
         "    generated_ip_feeds_included: false\n",
         encoding="utf-8",
     )
     (rules / "providers.yaml").write_text(
         "edge_providers:\n"
-        "  - id: cdn.synthetic\n"
+        "  - id: cdn.aliyun\n"
         "    signals:\n"
         "      dns:\n"
         "        cname_suffix:\n"
@@ -220,6 +247,182 @@ def test_cdncheck_commit_override_is_drift(repo: Path) -> None:
         fetcher=lambda url, limit, timeout: CDN_YAML,
     )
     assert summary.drift_detected and not summary.ok
+
+
+def test_cdncheck_same_suffix_under_wrong_provider_is_not_corroborated(repo: Path) -> None:
+    summary = snap.run_check(
+        repo_root=repo,
+        source="cdncheck",
+        fetch=True,
+        leakscan_pins=PINS,
+        git=_git(),
+        fetcher=lambda url, limit, timeout: CDN_YAML,
+    )
+    assert summary.cdncheck is not None
+    (item,) = summary.cdncheck.corroborations
+    # local-only.example.com exists upstream, but only under the wrong vendor ("腾讯云 CDN")
+    # and an ASCII "aliyun" decoy key that is not the official cdncheck key form.
+    assert snap.UPSTREAM_PROVIDER_KEYS == {"cdn.aliyun": "阿里云 CDN", "cdn.tencent": "腾讯云 CDN"}
+    assert item.upstream_key == "阿里云 CDN"
+    assert "local-only.example.com" in item.local_only
+
+
+def test_cdncheck_unmapped_provider_is_uncorroborated(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(snap, "UPSTREAM_PROVIDER_KEYS", {})
+    summary = snap.run_check(
+        repo_root=repo,
+        source="cdncheck",
+        fetch=True,
+        leakscan_pins=PINS,
+        git=_git(),
+        fetcher=lambda url, limit, timeout: CDN_YAML,
+    )
+    assert not summary.ok and summary.cdncheck is not None
+    (item,) = summary.cdncheck.corroborations
+    assert item.upstream_key is None and item.corroborated == ()
+
+
+def test_cdncheck_unpinned_bytes_never_succeed(repo: Path) -> None:
+    tampered = CDN_YAML + b"# extra\n"
+    summary = snap.run_check(
+        repo_root=repo,
+        source="cdncheck",
+        fetch=True,
+        cdncheck_sha256=_sha(tampered),
+        leakscan_pins=PINS,
+        git=_git(),
+        fetcher=lambda url, limit, timeout: tampered,
+    )
+    assert not summary.ok and summary.drift_detected
+    assert summary.cdncheck is not None
+    assert any("tool pin" in issue for issue in summary.cdncheck.issues)
+
+
+def test_psl_repair_not_written_when_cdncheck_drifts(repo: Path) -> None:
+    psl = repo / snap.PSL_LOCAL_REL
+    broken = PSL_BYTES.replace(b"\r\n", b"\n")
+    psl.write_bytes(broken)
+
+    def fetch(url: str, limit: int, timeout: float) -> bytes:
+        return PSL_BYTES if "publicsuffix" in url else CDN_YAML + b"# drift\n"
+
+    summary = snap.run_check(
+        repo_root=repo, fetch=True, sync=True, leakscan_pins=PINS, git=_git(), fetcher=fetch
+    )
+    assert not summary.ok
+    assert summary.psl is not None and summary.psl.action == "blocked_invariant_failure"
+    assert psl.read_bytes() == broken
+
+
+def test_smudge_filter_change_is_detected(repo: Path) -> None:
+    git = _git()
+    git.smudge[snap.MPL_LOCAL_REL] = MPL_BYTES.replace(b"\n", b"\r\n")
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=git)
+    assert any(i.startswith("checkout filter under core.autocrlf=true") for i in report.issues)
+    assert report.sync_blocking_issues
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission semantics")
+@pytest.mark.parametrize(("initial", "expected"), [(0o664, 0o664), (None, 0o644)])
+def test_sync_preserves_public_psl_mode(repo: Path, initial: int | None, expected: int) -> None:
+    psl = repo / snap.PSL_LOCAL_REL
+    if initial is None:
+        psl.unlink()
+    else:
+        psl.write_bytes(b"corrupt")
+        psl.chmod(initial)
+    summary = snap.run_check(
+        repo_root=repo,
+        source="psl",
+        fetch=True,
+        sync=True,
+        leakscan_pins=PINS,
+        git=_git(),
+        fetcher=lambda url, limit, timeout: PSL_BYTES,
+    )
+    assert summary.psl is not None and summary.psl.action == "synced"
+    assert stat.S_IMODE(psl.stat().st_mode) == expected
+
+
+def _real_git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, timeout=30)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize(("attribute", "ok"), [("-text", True), ("text=unset", False)])
+def test_real_git_text_unset_value_is_not_byte_preserving(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, attribute: str, ok: bool
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    lf_psl = PSL_BYTES.replace(b"\r\n", b"\n")
+    lf_mpl = MPL_BYTES.replace(b"\r\n", b"\n")
+    (repo / snap.PSL_LOCAL_REL).write_bytes(lf_psl)
+    (repo / snap.MPL_LOCAL_REL).write_bytes(lf_mpl)
+    notices = repo / snap.NOTICES_REL
+    notices.write_text(
+        notices.read_text(encoding="utf-8").replace(_sha(PSL_BYTES), _sha(lf_psl)),
+        encoding="utf-8",
+    )
+    (repo / ".gitattributes").write_bytes(
+        f"fxapk/rules/public_suffix_list.dat {attribute}\n"
+        f"fxapk/rules/MPL-2.0.txt {attribute}\n".encode()
+    )
+    _real_git(repo, "init", "-q")
+    _real_git(repo, "-c", "core.autocrlf=false", "add", "--", ".gitattributes", "fxapk/rules")
+
+    pins = {snap.PSL_LOCAL_REL: _sha(lf_psl), snap.MPL_LOCAL_REL: _sha(lf_mpl)}
+    report = snap.verify_local_state(repo, leakscan_pins=pins)
+    assert all(v == "unset" for attrs in report.text_attributes.values() for v in attrs.values())
+    assert report.ok is ok, report.issues
+    if not ok:
+        assert any(i.startswith("checkout filter under core.autocrlf=true") for i in report.issues)
+    assert (repo / snap.PSL_LOCAL_REL).read_bytes() == lf_psl
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.parametrize(
+    ("staged", "worktree", "bad_view"),
+    [("text=unset", "-text", "staged"), ("-text", "text=unset", "worktree")],
+)
+def test_real_git_staged_and_worktree_attributes_checked_independently(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, staged: str, worktree: str, bad_view: str
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    lf_psl = PSL_BYTES.replace(b"\r\n", b"\n")
+    lf_mpl = MPL_BYTES.replace(b"\r\n", b"\n")
+    (repo / snap.PSL_LOCAL_REL).write_bytes(lf_psl)
+    (repo / snap.MPL_LOCAL_REL).write_bytes(lf_mpl)
+    notices = repo / snap.NOTICES_REL
+    notices.write_text(
+        notices.read_text(encoding="utf-8").replace(_sha(PSL_BYTES), _sha(lf_psl)),
+        encoding="utf-8",
+    )
+    attributes = repo / ".gitattributes"
+
+    def _attrs(value: str) -> bytes:
+        return (
+            f"fxapk/rules/public_suffix_list.dat {value}\n"
+            f"fxapk/rules/MPL-2.0.txt {value}\n"
+        ).encode()
+
+    attributes.write_bytes(_attrs(staged))
+    _real_git(repo, "init", "-q")
+    _real_git(repo, "-c", "core.autocrlf=false", "add", "--", ".gitattributes", "fxapk/rules")
+    attributes.write_bytes(_attrs(worktree))  # unstaged worktree override
+
+    pins = {snap.PSL_LOCAL_REL: _sha(lf_psl), snap.MPL_LOCAL_REL: _sha(lf_mpl)}
+    report = snap.verify_local_state(repo, leakscan_pins=pins)
+    assert not report.ok
+    checkout_issues = [
+        i for i in report.issues if i.startswith("checkout filter under core.autocrlf=true")
+    ]
+    assert checkout_issues and all(f"with {bad_view} attributes" in i for i in checkout_issues)
+    assert (repo / snap.PSL_LOCAL_REL).read_bytes() == lf_psl
+    assert attributes.read_bytes() == _attrs(worktree)
 
 
 @pytest.mark.parametrize(

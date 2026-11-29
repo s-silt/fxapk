@@ -3,23 +3,28 @@
 Default mode is an offline dry-run (no network, no writes). It verifies, for each file pinned
 in ``fxapk.core.leakscan._PINNED_DOMAIN_FILES`` (the PSL and its MPL-2.0 license text):
 
-- effective ``text`` attribute is ``unset`` (``-text``) per ``git check-attr`` for both the
-  worktree/index attribute sources and ``--cached`` (so wildcards, overrides and index-only
-  ``.gitattributes`` are honoured exactly as Git sees them);
+- effective ``text`` attribute is ``unset`` per ``git check-attr`` for both the worktree/index
+  attribute sources and ``--cached``. ``check-attr`` prints ``unset`` for both ``-text`` and the
+  string value ``text=unset``, so byte preservation is also proven directly: under
+  ``core.autocrlf=true`` the checkout (smudge, ``git cat-file --filters``) conversion of the index
+  blob and the add (clean, ``git hash-object --path``) conversion of the checkout file must both
+  be byte-identical to the unfiltered bytes;
 - exact raw-byte SHA-256 of the index blob (``git cat-file blob :<path>``) and of the
   checkout file both equal the existing leakscan pin;
 - the PSL is UTF-8 with exactly one private-domain section, and the NOTICES SHA-256 pin agrees.
 
 The repository ships no vendored cdncheck snapshot. cdncheck's upstream ``provider.yaml`` at
 the pinned commit is used only as maintenance-side corroboration of local ``providers.yaml``
-facts; nothing is copied and no generated feeds are read.
+facts; nothing is copied and no generated feeds are read. The approved upstream bytes are pinned
+only in this tool (commit, Git blob id, SHA-256, size); any other bytes are never a success.
+Each local provider is compared only against its mapped upstream ``common.fqdn`` key.
 
 ``--fetch`` (explicit maintainer network action) downloads only from official immutable
 ``raw.githubusercontent.com`` commit URLs, bounded in size, without redirects, and prints a
 deterministic diff summary. Unapproved digest or commit drift is surfaced for manual review and
 exits non-zero. ``--sync`` (requires ``--fetch``) writes the exact original PSL bytes only when
-their SHA-256 equals the existing pin. Pins, ``leakscan.py``, ``.gitattributes``, notices,
-YAML metadata and fixtures are never modified.
+their SHA-256 equals the existing pin and every selected source passed. Pins, ``leakscan.py``,
+``.gitattributes``, notices, YAML metadata and fixtures are never modified.
 """
 
 from __future__ import annotations
@@ -30,8 +35,10 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,7 +53,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from fxapk.core.atomic import atomic_write_bytes  # noqa: E402
 from fxapk.core.leakscan import _PINNED_DOMAIN_FILES  # noqa: E402
 
 SourceName = Literal["psl", "cdncheck"]
@@ -78,6 +84,18 @@ PROVIDERS_REL: str = "fxapk/rules/providers.yaml"
 CDNCHECK_LICENSE_REL: str = "fxapk/rules/cdncheck-MIT.txt"
 
 PINNED_RAW_FILES: tuple[str, ...] = (PSL_LOCAL_REL, MPL_LOCAL_REL)
+
+#: Approved cdncheck ``cmd/generate-index/provider.yaml`` bytes (maintenance-only pin).
+CDNCHECK_PINNED_COMMIT: str = "f070c9bf504f3d31772050d22f4fbf02b095cabe"
+CDNCHECK_PINNED_BLOB: str = "b50896e4bf0b989de5bb04a1987584c66a855d60"
+CDNCHECK_PINNED_SHA256: str = "78f82c560567e6d4980dfe3c0f23f0d253b74e8d2495fed180f784b1d6518b49"
+CDNCHECK_PINNED_SIZE: int = 18024
+
+#: providers.yaml id -> cdncheck ``common.fqdn`` key. Unmapped ids are never corroborated.
+UPSTREAM_PROVIDER_KEYS: dict[str, str] = {"cdn.aliyun": "阿里云 CDN", "cdn.tencent": "腾讯云 CDN"}
+
+_PUBLIC_FILE_MODE: int = 0o644
+_AUTOCRLF_ARGS: tuple[str, ...] = ("-c", "core.autocrlf=true", "-c", "core.safecrlf=false")
 
 _PSL_PRIVATE_BEGIN: str = "// ===BEGIN PRIVATE DOMAINS==="
 _PSL_PRIVATE_END: str = "// ===END PRIVATE DOMAINS==="
@@ -168,6 +186,7 @@ class PslCheckResult:
 @dataclass(frozen=True, slots=True)
 class ProviderCorroborationDiff:
     provider_id: str
+    upstream_key: str | None
     corroborated: tuple[str, ...]
     local_only: tuple[str, ...]
 
@@ -202,6 +221,10 @@ class RunSummary:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def git_blob_sha1(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def _read_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
@@ -266,6 +289,70 @@ def effective_text_attribute(
 def read_index_blob(git: GitRunner, repo_root: Path, rel_path: str) -> bytes:
     """Return the exact staged blob bytes (no filters applied)."""
     return git(["cat-file", "blob", f":{rel_path}"], repo_root)
+
+
+def filter_conversion_issues(
+    git: GitRunner, repo_root: Path, rel_path: str, index_bytes: bytes | None, checkout: bool
+) -> list[str]:
+    """Prove checkout (smudge) and add (clean) conversions are byte-identical under autocrlf.
+
+    Each probe runs twice: with the real worktree (worktree ``.gitattributes`` win) and with an
+    empty throwaway ``--work-tree`` so Git falls back to the staged ``.gitattributes`` only.
+    Neither view writes to the checkout or the object store.
+    """
+    issues: list[str] = []
+    git_dir = git(["rev-parse", "--absolute-git-dir"], repo_root).decode("utf-8").strip()
+    with tempfile.TemporaryDirectory(prefix="fxapk-attrs-") as empty_worktree:
+        views: tuple[tuple[str, tuple[str, ...]], ...] = (
+            ("worktree", ()),
+            (
+                "staged",
+                ("-C", empty_worktree, f"--git-dir={git_dir}", f"--work-tree={empty_worktree}"),
+            ),
+        )
+        checkout_file = str((repo_root / rel_path).resolve())
+        for view, prefix in views:
+            if index_bytes is not None:
+                smudged = git(
+                    [*prefix, *_AUTOCRLF_ARGS, "cat-file", "--filters", f":{rel_path}"], repo_root
+                )
+                if smudged != index_bytes:
+                    issues.append(
+                        f"checkout filter under core.autocrlf=true alters {rel_path} with {view} "
+                        f"attributes ({len(index_bytes)} -> {len(smudged)} bytes); expected -text"
+                    )
+            if checkout:
+                raw_oid = git(["hash-object", "--no-filters", "--", checkout_file], repo_root).strip()
+                clean_oid = git(
+                    [*prefix, *_AUTOCRLF_ARGS, "hash-object", f"--path={rel_path}", "--", checkout_file],
+                    repo_root,
+                ).strip()
+                if raw_oid != clean_oid:
+                    issues.append(
+                        f"add filter under core.autocrlf=true alters {rel_path} with {view} "
+                        f"attributes (raw {raw_oid.decode()}, filtered {clean_oid.decode()}); "
+                        "expected -text"
+                    )
+    return issues
+
+
+def _atomic_replace_public(path: Path, data: bytes, mode: int) -> None:
+    """Write ``data`` to a sibling temp file carrying ``mode`` (POSIX), then ``os.replace``."""
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+            if os.name != "nt":
+                os.fchmod(handle.fileno(), mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def parse_notices_pins(notices_path: Path) -> NoticesPins:
@@ -463,6 +550,7 @@ def verify_local_state(
             issues.append(f"leakscan pin missing or malformed for {rel}")
             continue
 
+        index_bytes: bytes | None = None
         try:
             index_bytes = read_index_blob(git, repo_root, rel)
         except SnapshotConfigError as exc:
@@ -492,6 +580,14 @@ def verify_local_state(
                     parse_psl_private_rules(raw)
                 except SnapshotConfigError as exc:
                     checkout_issue = str(exc)
+        try:
+            issues.extend(
+                filter_conversion_issues(
+                    git, repo_root, rel, index_bytes, checkout=rel in checkout_digests
+                )
+            )
+        except SnapshotConfigError as exc:
+            issues.append(str(exc))
         if checkout_issue is not None:
             issues.append(checkout_issue)
             if rel == PSL_LOCAL_REL:
@@ -709,7 +805,10 @@ def evaluate_psl_snapshot(
     elif sync_blocked or local_path.is_symlink():
         action = "blocked_invariant_failure"
     else:
-        atomic_write_bytes(local_path, fetched_bytes)
+        prior_mode = (
+            stat.S_IMODE(local_path.stat().st_mode) if local_path.is_file() else _PUBLIC_FILE_MODE
+        )
+        _atomic_replace_public(local_path, fetched_bytes, prior_mode)
         written = sha256_bytes(_read_regular_bytes(local_path, max_bytes=MAX_PSL_BYTES))
         if written != pinned_sha256:
             issues.append(f"post-sync SHA-256 mismatch: expected {pinned_sha256}, got {written}")
@@ -748,12 +847,13 @@ def evaluate_cdncheck_snapshot(
     url: str,
     pinned_commit: str,
     requested_commit: str,
-    expected_sha256: str | None,
+    cdncheck_sha256_override: str | None,
     fetched_bytes: bytes,
     corroborated_local_suffixes: Mapping[str, tuple[str, ...]],
 ) -> CdncheckResult:
     """Read-only corroboration of local providers.yaml facts against upstream common.fqdn."""
     fetched_sha256 = sha256_bytes(fetched_bytes)
+    expected_sha256 = cdncheck_sha256_override or CDNCHECK_PINNED_SHA256
     issues: list[str] = []
     upstream: dict[str, tuple[str, ...]] = {}
     try:
@@ -762,7 +862,7 @@ def evaluate_cdncheck_snapshot(
         issues.append(str(exc))
 
     commit_drifted = requested_commit != pinned_commit
-    digest_drifted = expected_sha256 is not None and fetched_sha256 != expected_sha256
+    digest_drifted = fetched_sha256 != expected_sha256
     if commit_drifted:
         issues.append(
             f"unapproved cdncheck commit drift: pinned {pinned_commit}, "
@@ -773,16 +873,35 @@ def evaluate_cdncheck_snapshot(
             f"unapproved cdncheck digest drift: expected {expected_sha256}, "
             f"fetched {fetched_sha256}"
         )
+    if (
+        pinned_commit != CDNCHECK_PINNED_COMMIT
+        or requested_commit != CDNCHECK_PINNED_COMMIT
+        or fetched_sha256 != CDNCHECK_PINNED_SHA256
+        or len(fetched_bytes) != CDNCHECK_PINNED_SIZE
+        or git_blob_sha1(fetched_bytes) != CDNCHECK_PINNED_BLOB
+    ):
+        issues.append(
+            "cdncheck bytes do not match the tool pin "
+            f"(commit {CDNCHECK_PINNED_COMMIT}, blob {CDNCHECK_PINNED_BLOB}, "
+            f"sha256 {CDNCHECK_PINNED_SHA256}, {CDNCHECK_PINNED_SIZE} bytes)"
+        )
+        digest_drifted = True
 
     all_upstream = {s for values in upstream.values() for s in values}
-    corroborations = tuple(
-        ProviderCorroborationDiff(
-            provider_id=pid,
-            corroborated=tuple(s for s in suffixes if s in all_upstream),
-            local_only=tuple(s for s in suffixes if s not in all_upstream),
+    corroborations: list[ProviderCorroborationDiff] = []
+    for pid, suffixes in sorted(corroborated_local_suffixes.items()):
+        key = UPSTREAM_PROVIDER_KEYS.get(pid)
+        if key is None:
+            issues.append(f"no upstream provider key mapping for providers.yaml#{pid}")
+        matched = set(upstream.get(key, ())) if key is not None else set[str]()
+        corroborations.append(
+            ProviderCorroborationDiff(
+                provider_id=pid,
+                upstream_key=key,
+                corroborated=tuple(s for s in suffixes if s in matched),
+                local_only=tuple(s for s in suffixes if s not in matched),
+            )
         )
-        for pid, suffixes in sorted(corroborated_local_suffixes.items())
-    )
     for item in corroborations:
         if not item.corroborated:
             issues.append(f"no upstream corroboration for providers.yaml#{item.provider_id}")
@@ -803,7 +922,7 @@ def evaluate_cdncheck_snapshot(
         drift_detected=drift_detected,
         upstream_provider_keys=tuple(upstream),
         upstream_fqdn_count=len(all_upstream),
-        corroborations=corroborations,
+        corroborations=tuple(corroborations),
         action=action,
         issues=tuple(issues),
     )
@@ -838,6 +957,7 @@ def run_check(
     psl_result: PslCheckResult | None = None
     cdn_result: CdncheckResult | None = None
     errors: list[str] = []
+    psl_fetch: tuple[str, str, bytes] | None = None
 
     if source in ("all", "psl"):
         if local.psl_commit is None or local.psl_sha256 is None:
@@ -846,20 +966,9 @@ def run_check(
             requested = local.psl_commit if psl_ref is None else psl_ref
             try:
                 url = build_official_url("psl", requested)
-                fetched = active_fetcher(url, MAX_PSL_BYTES, timeout)
+                psl_fetch = (url, requested, active_fetcher(url, MAX_PSL_BYTES, timeout))
             except (ValueError, SnapshotError) as exc:
                 errors.append(f"PSL fetch error: {exc}")
-            else:
-                psl_result = evaluate_psl_snapshot(
-                    repo_root=repo_root,
-                    url=url,
-                    pinned_commit=local.psl_commit,
-                    requested_commit=requested,
-                    pinned_sha256=local.psl_sha256,
-                    fetched_bytes=fetched,
-                    sync=sync,
-                    sync_blocked=bool(local.sync_blocking_issues),
-                )
 
     if source in ("all", "cdncheck"):
         if local.cdncheck_commit is None:
@@ -876,10 +985,26 @@ def run_check(
                     url=url,
                     pinned_commit=local.cdncheck_commit,
                     requested_commit=requested,
-                    expected_sha256=cdncheck_sha256,
+                    cdncheck_sha256_override=cdncheck_sha256,
                     fetched_bytes=fetched,
                     corroborated_local_suffixes=local.corroborated_local_suffixes,
                 )
+
+    if psl_fetch is not None and local.psl_commit is not None and local.psl_sha256 is not None:
+        url, requested, fetched = psl_fetch
+        other_failed = bool(errors) or (
+            cdn_result is not None and (cdn_result.drift_detected or bool(cdn_result.issues))
+        )
+        psl_result = evaluate_psl_snapshot(
+            repo_root=repo_root,
+            url=url,
+            pinned_commit=local.psl_commit,
+            requested_commit=requested,
+            pinned_sha256=local.psl_sha256,
+            fetched_bytes=fetched,
+            sync=sync,
+            sync_blocked=bool(local.sync_blocking_issues) or other_failed,
+        )
 
     if psl_result is not None and psl_result.action == "synced":
         local = verify_local_state(repo_root, leakscan_pins=leakscan_pins, git=git)
@@ -1011,7 +1136,12 @@ def _build_parser() -> argparse.ArgumentParser:
             "network downloads require explicit --fetch."
         )
     )
-    parser.add_argument("--source", choices=("all", "psl", "cdncheck"), default="all")
+    parser.add_argument(
+        "--source",
+        choices=("all", "psl", "cdncheck"),
+        default="all",
+        help="Sources to fetch/check (default: all). --sync writes only if all selected pass.",
+    )
     parser.add_argument("--repo-root", type=Path, default=_REPO_ROOT)
     parser.add_argument("--fetch", action="store_true", help="Explicit network opt-in (dry-run).")
     parser.add_argument(
@@ -1020,7 +1150,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--psl-ref", default=None, help="40-hex commit for drift inspection.")
     parser.add_argument("--cdncheck-ref", default=None, help="40-hex commit for drift inspection.")
     parser.add_argument("--cdncheck-sha256", default=None, help="Expected provider.yaml SHA-256.")
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_SECONDS,
+        help=f"Per-download network timeout in seconds (default: {DEFAULT_TIMEOUT_SECONDS:g}).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit deterministic JSON summary.")
     return parser
 
