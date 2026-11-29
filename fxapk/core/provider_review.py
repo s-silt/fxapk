@@ -330,20 +330,25 @@ def catalog_providers(catalog: Mapping[str, Any] | None = None) -> list[dict[str
         references = []
         if status == "verified_official":
             for ref in intake.get("references") or []:
-                # A verified reference must carry its review date; anything missing a
-                # date is demoted to policy context, never silently kept as verified.
-                if (isinstance(ref, dict) and isinstance(ref.get("url"), str)
-                        and isinstance(ref.get("title"), str)
-                        and isinstance(ref.get("reviewed_on"), str) and ref["reviewed_on"]):
+                # 离线书目参考：只认 publisher + title + reviewed_on 三者齐全的条目，
+                # **不接受 URL**（不内嵌、不重构生产链接——扫描器不留豁免）。缺任一项
+                # 或带 url 的一律降格，绝不默不作声地当已核验保留。
+                if (isinstance(ref, dict) and isinstance(ref.get("publisher"), str)
+                        and ref["publisher"].strip()
+                        and isinstance(ref.get("title"), str) and ref["title"].strip()
+                        and isinstance(ref.get("reviewed_on"), str) and ref["reviewed_on"].strip()
+                        and not ref.get("url")):
                     kind = ref.get("kind")
-                    references.append({"title": ref["title"], "url": ref["url"],
-                                       "reviewed_on": ref["reviewed_on"],
+                    references.append({"publisher": ref["publisher"].strip(),
+                                       "title": ref["title"].strip(),
+                                       "reviewed_on": ref["reviewed_on"].strip(),
                                        "kind": kind if kind in _REFERENCE_KINDS
                                        else "public_policy"})
             if not references:
                 status = "unverified_lead"
-        keywords = [k for k in (entry.get("match_keywords") or []) if isinstance(k, str)]
         template_key = entry.get("evidence_template")
+        keywords = [k.strip() for k in (entry.get("match_keywords") or [])
+                    if isinstance(k, str) and k.strip()]
         out.append({"provider_id": entry["provider_id"],
                     "name": entry.get("name") if isinstance(entry.get("name"), str) else entry["provider_id"],
                     "market": entry.get("market") if entry.get("market") in {"domestic", "international"} else "unknown",
@@ -417,12 +422,33 @@ def match_catalog_providers(text: str,
     """
     if not isinstance(text, str) or not text.strip():
         return []
+    lowered = text.lower()
+    entries = catalog_providers(catalog)
+    spans: list[list[tuple[str, list[tuple[int, int]]]]] = []
+    for entry in entries:
+        per = []
+        for k in entry["match_keywords"]:
+            pattern = _keyword_pattern(k)
+            found = [m.span() for m in pattern.finditer(lowered)] if pattern else []
+            if found:
+                per.append((k, found))
+        spans.append(per)
+    # Overlapping aliases (腾讯云 inside 腾讯云通信): a keyword whose every occurrence lies
+    # inside a longer alias hit of another entry is not its own evidence.
     out = []
-    for entry in catalog_providers(catalog):
-        hits = _keyword_hits(text, entry["match_keywords"])
+    for i, entry in enumerate(entries):
+        others = [s for j, per in enumerate(spans) if j != i for _k, ss in per for s in ss]
+        hits = [k for k, ss in spans[i]
+                if any(not any(o[0] <= a and b <= o[1] and o[1] - o[0] > b - a
+                               for o in others) for a, b in ss)]
         if hits:
             out.append({**entry, "matched_keywords": sorted(hits)})
     return out
+
+
+def _name_matches(name: object, keywords: Sequence[Any]) -> bool:
+    """层名是否关键字命中该条目。未知名/空名/非串 → False（未观测，绝不按名字猜测）。"""
+    return isinstance(name, str) and bool(name.strip()) and bool(_keyword_hits(name, keywords))
 
 
 def observed_catalog_roles(entry: Mapping[str, Any],
@@ -430,22 +456,46 @@ def observed_catalog_roles(entry: Mapping[str, Any],
     """Roles positively observed for ``entry`` in projected (redacted) attribution layers.
 
     Only the role's own layer name counts: an edge-layer match yields edge only and never
-    implies hosting/origin or operator. Shared signals (JA4 etc.) are never read here.
+    implies hosting/origin or operator. The domain-level projection ``domain_edge_provider``
+    counts for the edge role even when ``ips`` is empty: the report already projected it
+    from offline evidence (CNAME chain / distribution label), so an IP-less domain still
+    reads as edge-observed. Pure shared-network evidence is never an observation here:
+    a hosting layer whose only matched signal is the origin ASN category
+    (``matched_signals == ["origin_asn_category"]``) and an unnamed or fronting-fingerprint-
+    only edge candidate (``name is None`` / ``tier == "clustered"``) do not count.
+    Shared signals (JA4 etc.) are never read here, and nothing promotes a provider
+    to operator.
     """
-    ips = _mapping(attribution).get("ips")
-    if not isinstance(ips, list):
+    att = _mapping(attribution)
+    if not att:
         return []
     keywords = entry.get("match_keywords") or []
     roles = entry.get("roles") or []
     found: set[str] = set()
-    for layer in ips:
+    # Domain-level edge: already projected offline (CloudFront CNAME / tenant distribution
+    # label). Requires no per-IP rows; an IP-less domain with this projection is edge-observed.
+    dep = _mapping(att.get("domain_edge_provider"))
+    if ("edge_provider" in roles and dep.get("name")
+            and _name_matches(dep.get("name"), keywords)):
+        found.add("edge_provider")
+    ips = att.get("ips")
+    for layer in ips if isinstance(ips, list) else []:
         if not isinstance(layer, Mapping):
             continue
-        for role in ("edge_provider", "hosting_provider"):
-            name = _mapping(layer.get(role)).get("name")
-            if (role in roles and isinstance(name, str)
-                    and _keyword_hits(name, keywords)):
-                found.add(role)
+        edge = _mapping(layer.get("edge_provider"))
+        # Unnamed edge (fronting fingerprint only, tier clustered) is not a named observation.
+        if ("edge_provider" in roles and edge.get("name")
+                and _name_matches(edge.get("name"), keywords)):
+            found.add("edge_provider")
+        hosting = _mapping(layer.get("hosting_provider"))
+        if ("hosting_provider" in roles and hosting.get("name")
+                and _name_matches(hosting.get("name"), keywords)):
+            signals = hosting.get("matched_signals")
+            # ASN-only shared network evidence: the hosting name is just the origin ASN org
+            # restated. Rendering it as observed hosting/origin would turn a shared network
+            # label into a hosting fact it never was.
+            if not (isinstance(signals, list) and signals == ["origin_asn_category"]):
+                found.add("hosting_provider")
     return [r for r in ("edge_provider", "hosting_provider") if r in found]
 
 

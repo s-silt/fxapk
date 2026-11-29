@@ -9,7 +9,8 @@
 # 调证受理参考按**已核验官方来源**与**未核实线索**两类分开登记，供文书出口离线引用。
 #
 # 纪律（违反任一条即视同数据腐败，宁可缺项不可编造）：
-#   1. intake.status=verified_official 的条目：references 只登记已核验的官方公开文件/页面，
+#   1. intake.status=verified_official 的条目：references 只登记已核验官方公开出版物的
+#      书目信息（publisher / title / reviewed_on，**不含 URL**——不内嵌、不重构链接），
 #      且每条必须带 reviewed_on（核验日期）；未核验过的一律不得进 references。
 #   2. intake.status=unverified_lead 的条目：**不得**填写任何受理 URL / 邮箱 / 电话 /
 #      实体名称——受理渠道未知就是未知，靠 generic_templates 里的通用取证清单出函，
@@ -99,8 +100,8 @@ providers:
     intake:
       status: verified_official
       references:
-        - title: Amazon Law Enforcement Guidelines
-          url: https://d1.awsstatic.com/certifications/Amazon_LawEnforcement_Guidelines.pdf  # leak-scan: allow public official AWS policy reference, not case data
+        - publisher: Amazon Web Services
+          title: Amazon Law Enforcement Guidelines
           kind: law_enforcement_guidelines
           reviewed_on: "2026-11-29"
     evidence_template: cloud_tenant
@@ -115,8 +116,8 @@ providers:
     intake:
       status: verified_official
       references:
-        - title: Cloudflare Trust Hub — Law Enforcement
-          url: https://www.cloudflare.com/trust-hub/law-enforcement/  # leak-scan: allow public official Cloudflare policy reference, not case data
+        - publisher: Cloudflare, Inc.
+          title: Cloudflare Trust Hub — Law Enforcement
           kind: public_policy
           reviewed_on: "2026-11-29"
     evidence_template: cdn_edge
@@ -131,8 +132,8 @@ providers:
     intake:
       status: verified_official
       references:
-        - title: Microsoft — Government requests for customer data
-          url: https://www.microsoft.com/corporate-responsibility/reports/government-requests/customer-data  # leak-scan: allow public official Microsoft policy reference, not case data
+        - publisher: Microsoft
+          title: Microsoft — Government requests for customer data
           kind: public_policy
           reviewed_on: "2026-11-29"
     evidence_template: cloud_tenant
@@ -143,7 +144,9 @@ providers:
     market: domestic
     categories: [cloud, cdn, object_storage, dns, im, sms]
     roles: [hosting_provider, edge_provider]
-    match_keywords: [tencent, qcloud, 腾讯, dnspod, edgeone]
+    # 只收产品域别名：母品牌裸词（tencent / 腾讯）在注册人/联系方式/IM 语境里大量出现，
+    # 命中它不能证明任何基础设施角色；dnspod 已单列条目，不再并入本条目防别名重叠。
+    match_keywords: [tencent cloud, qcloud, 腾讯云, edgeone]
     intake:
       status: unverified_lead
       policy_context:

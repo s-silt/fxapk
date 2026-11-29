@@ -32,6 +32,7 @@ from fxapk.core.registry import load_rules
 from fxapk.core.provider_review import (
     catalog_request_route,
     generic_evidence_template,
+    load_provider_subpoena_catalog,
     match_catalog_providers,
 )
 from fxapk.core.restore import restore_index, restored_sources_for
@@ -135,16 +136,38 @@ _CATALOG_ROLE_CN = {"edge_provider": "边缘/CDN（回源配置与边缘日志�
                     "hosting_provider": "托管/云租户"}
 
 
-def catalog_appendix_lines(hint_text: str,
-                           attribution: dict[str, Any] | None = None) -> list[str]:
-    """按受文机关/归属文本离线匹配厂商受理目录，输出文书附录行；无匹配 → 空 list。
+#: 可展开云/CDN/DNS（基础设施角色）附录的线索类别。CONTACT / 注册商 / ICP 语境 /
+#: 凭据 / 签名 / 配方等类别永远不得附加基础设施附录；SDK_SERVICE / PAYMENT 等第三方
+#: 服务 lane 各自的 im/sms/payment 模板经 roles==[] 服务条目走自己的路，不受此门控。
+_INFRA_LEAD_CATEGORIES = frozenset({
+    "DOMAIN", "IP", "URL", "ADMIN_PANEL", "SELF_HOSTED_IM", "REMOTE_CONFIG",
+})
 
-    只引用：已核验官方参考（带核验日期）或通用取证清单。绝不编造受理渠道、实体或日期；
-    边缘厂商与源站/运营者严格分层，附录里显式写出该厂商不支撑运营者认定。
+
+def _letter_catalog() -> dict[str, Any]:
+    """每次套打只载一次目录（含 bad-shape 容错），供 match/route/template 全链复用。"""
+    return load_provider_subpoena_catalog()
+
+def catalog_appendix_lines(hint_text: str,
+                           attribution: dict[str, Any] | None = None,
+                           catalog: dict[str, Any] | None = None,
+                           allow_infra: bool = True) -> list[str]:
+    """按受文机关文本离线匹配厂商受理目录，输出文书附录行；无匹配 → 空 list。
+
+    只引用：已核验官方出版物的**离线书目**（publisher/title/reviewed_on，不内嵌、不重构
+    链接）或通用取证清单。绝不编造受理渠道、实体或日期；边缘厂商与源站/运营者严格分层，
+    附录里显式写出该厂商不支撑运营者认定。
     ``attribution`` 为已投影脱敏的五层归因：只有该厂商在某层被正向观测到才按该角色出清单，
     否则保留「角色未确定」的候选路线；JA4 等共享信号不参与路线判定。
+    ★hint_text **只含受文机关**：Lead.subject 多为注册人/备案主体（常是个人或母品牌公司），
+    拿它做关键字会把注册人特征误读成基础设施证据—— registrar/ICP/CONTACT 类线索因此
+    绝不该附加任何云/CDN 附录。
     """
-    matches = match_catalog_providers(hint_text)
+    matches = match_catalog_providers(hint_text, catalog)
+    if not allow_infra:
+        # 非基础设施语境（CONTACT / 注册商 / ICP / 凭据等线索）：云/CDN/DNS 附录整类不展开，
+        # IM/短信/支付等**服务接入方**条目不受影响——它们本就按自己的服务模板出函。
+        matches = [m for m in matches if not m.get("roles")]
     if not matches:
         return []
     lines: list[str] = ["## 厂商调证受理参考（离线目录，经授权人员人工审核后引用）", ""]
@@ -175,18 +198,19 @@ def catalog_appendix_lines(hint_text: str,
             guides = [r for r in refs if r.get("kind") == "law_enforcement_guidelines"]
             policies = [r for r in refs if r.get("kind") != "law_enforcement_guidelines"]
             if guides:
-                lines.append("- 已核验官方受理参考（厂商公开的政府/监管部门数据请求指南）：")
+                lines.append("- 已核验官方受理参考（厂商公开的政府/监管部门数据请求指南，离线书目、不含链接）：")
                 for ref in guides:
                     lines.append(
-                        f"  - {ref['title']}（{ref['url']}，核验日期 {ref['reviewed_on']}）"
+                        f"  - {ref['title']}（{ref['publisher']}，核验日期 {ref['reviewed_on']}）"
                     )
             if policies:
                 lines.append(
-                    "- 官方公开政策参考（仅公开政策，**不证明**已核验的服务受理渠道或法律授权）："
+                    "- 官方政策参考（仅公开政策出版物书目，**不证明**已核验的服务受理渠道或法律授权；"
+                    "本工具不内嵌、不重构链接）："
                 )
                 for ref in policies:
                     lines.append(
-                        f"  - {ref['title']}（{ref['url']}，核验日期 {ref['reviewed_on']}）"
+                        f"  - {ref['title']}（{ref['publisher']}，核验日期 {ref['reviewed_on']}）"
                     )
         else:
             lines.append(
@@ -194,7 +218,7 @@ def catalog_appendix_lines(hint_text: str,
                 "发函前请经授权人员依法人工审核受理主体与渠道；以下为通用取证清单。"
             )
         for role, key in route["templates"]:
-            items = generic_evidence_template(str(key or ""))
+            items = generic_evidence_template(str(key or ""), catalog)
             if not items:
                 continue
             label = f"·{_CATALOG_ROLE_CN[role]}" if role else ""
@@ -688,10 +712,14 @@ def _lead_to_letter(
         masquerade_warning=masquerade_warning,
         manual_restore_warning=restore_warning,
     )
-    # 厂商受理目录附录：按受文机关+归属文本离线匹配；未核实不编渠道，只出通用清单。
+    # 厂商受理目录附录：只按受文机关离线匹配（subject 多为注册人/备案主体，母品牌/人名
+    # 不是基础设施证据）；非基础设施类线索（CONTACT/凭据/签名等）不展开云/CDN/DNS 附录；
+    # 目录每次套打只载一次。
     catalog_lines = catalog_appendix_lines(
-        f"{recipient} {subject}".strip(),
+        recipient,
         attribution if isinstance(attribution, dict) else None,
+        catalog=_letter_catalog(),
+        allow_infra=category.strip().upper() in _INFRA_LEAD_CATEGORIES,
     )
     if catalog_lines:
         body_md = body_md.rstrip() + "\n\n" + "\n".join(catalog_lines).rstrip() + "\n"

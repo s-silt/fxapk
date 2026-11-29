@@ -1,6 +1,7 @@
 """Offline provider evidence request directory tests.
 
-Discipline under test: verified official references must carry review dates;
+Discipline under test: verified official references are offline bibliographic
+records (publisher/title/review date, never embedded or reconstructed URLs);
 unverified leads must never expose contacts, entities, or invented channels;
 edge stays distinct from origin/operator; JA4 is a low-specificity shared
 signal only. All fixtures use reserved example domains, no network.
@@ -42,14 +43,16 @@ def test_catalog_loads_and_entries_are_valid() -> None:
         assert required in categories, f"missing category coverage: {required}"
 
 
-def test_verified_entries_carry_review_dates_and_urls() -> None:
+def test_verified_entries_carry_review_dates_and_offline_bibliography() -> None:
     verified = [e for e in catalog_providers() if e["intake_status"] == "verified_official"]
     assert len(verified) >= 3, "AWS/Cloudflare/Microsoft verified references expected"
     for entry in verified:
         assert entry["references"], entry["provider_id"]
         for ref in entry["references"]:
-            assert ref["url"].startswith("https://")
+            assert ref["publisher"].strip(), "bibliographic reference must name its publisher"
+            assert ref["title"].strip()
             assert ref["reviewed_on"], "verified reference must carry its review date"
+            assert "url" not in ref, "offline bibliography never embeds or reconstructs URLs"
 
 
 def test_unverified_leads_expose_no_contact_or_reference() -> None:
@@ -77,12 +80,32 @@ def test_verified_reference_without_review_date_is_demoted() -> None:
             "categories": ["cloud"],
             "roles": ["hosting_provider"],
             "intake": {"status": "verified_official", "references": [
-                {"title": "No date policy page", "url": "https://example.com/policy"},
+                {"title": "No date policy page", "publisher": "Example Publisher"},
             ]},
         }],
     }
     entries = catalog_providers(fake_catalog)
     assert len(entries) == 1
+    assert entries[0]["intake_status"] == "unverified_lead"
+    assert entries[0]["references"] == []
+
+
+def test_verified_reference_carrying_url_is_rejected() -> None:
+    # URLs are never accepted into the offline bibliography: a reference that
+    # still carries one is demoted wholesale rather than partially kept.
+    fake_catalog = {
+        "kind": "provider_subpoena_catalog",
+        "providers": [{
+            "provider_id": "example_cloud",
+            "categories": ["cloud"],
+            "roles": ["hosting_provider"],
+            "intake": {"status": "verified_official", "references": [
+                {"title": "Policy page", "publisher": "Example Publisher",
+                 "url": "https://example.com/policy", "reviewed_on": "2026-11-29"},
+            ]},
+        }],
+    }
+    entries = catalog_providers(fake_catalog)
     assert entries[0]["intake_status"] == "unverified_lead"
     assert entries[0]["references"] == []
 
@@ -116,6 +139,28 @@ def test_match_catalog_providers_is_offline_keyword_hint() -> None:
     assert all("service_operator" not in h["roles"] for h in hits)
     assert match_catalog_providers("") == []
     assert match_catalog_providers("example.invalid unrelated text") == []
+
+
+def test_bare_parent_brand_does_not_match_tencent_cloud_or_im() -> None:
+    # Registrant / company parent brand strings are not infrastructure evidence:
+    # bare "Tencent" (without the cloud product token) must not select Tencent Cloud,
+    # and must never collide into Tencent IM either. Ambiguous leads stay unexpanded.
+    for text in ("Tencent Holdings Ltd", "腾讯控股有限公司", "tencent", "腾讯"):
+        hits = match_catalog_providers(text)
+        assert not any(h["provider_id"] == "tencent_cloud" for h in hits), text
+        assert not any(h["provider_id"] == "tencent_im" for h in hits), text
+
+
+def test_dnspod_matches_only_dnspod_entry_not_tencent_cloud() -> None:
+    hits = match_catalog_providers("权威解析 DNSPod 侧（待核）")
+    pids = {h["provider_id"] for h in hits}
+    assert "dnspod" in pids
+    assert "tencent_cloud" not in pids, "pure DNS lane must not expand into unrelated cloud/CDN"
+
+
+def test_tencent_im_alias_does_not_expand_tencent_cloud() -> None:
+    pids = {h["provider_id"] for h in match_catalog_providers("腾讯云通信（待核）")}
+    assert pids == {"tencent_im"}
 
 
 @pytest.mark.parametrize("text", [
@@ -168,12 +213,47 @@ def test_load_error_shape_returns_empty_entries() -> None:
     assert entries == []
 
 
-def _letter_report(where: str, subject: str) -> dict:
+def test_cloudfront_domain_edge_without_ips_is_edge_observed() -> None:
+    # CloudFront CNAME / offline tenant distribution label already projected at
+    # domain level: no resolved IPs are needed for the edge-only template.
+    attribution = {"ips": [], "domain_edge_provider": {"name": "Amazon CloudFront"}}
+    route = catalog_request_route(_entry("aws"), attribution)
+    assert route["route"] == "observed"
+    assert route["templates"] == [("edge_provider", "cdn_edge")]
+
+
+def test_cname_plus_asn_only_hosting_is_not_observed_hosting() -> None:
+    # CNAME gives the edge layer; the hosting layer here is only the shared
+    # origin-ASN network label restated — never observed hosting/origin.
+    attribution = {
+        "ips": [{
+            "ip": "192.0.2.10",
+            "edge_provider": {"name": "Amazon CloudFront"},
+            "hosting_provider": {"name": "Amazon EC2",
+                                 "matched_signals": ["origin_asn_category"]},
+        }],
+    }
+    route = catalog_request_route(_entry("aws"), attribution)
+    assert route["route"] == "observed"
+    assert route["templates"] == [("edge_provider", "cdn_edge")], (
+        "ASN-only shared network evidence must not render as observed hosting"
+    )
+
+
+def test_hosting_with_ptr_or_independent_signal_still_observed() -> None:
+    attribution = _attr(hosting_provider={
+        "name": "Amazon EC2", "matched_signals": ["origin_asn_category", "ptr"]})
+    route = catalog_request_route(_entry("aws"), attribution)
+    assert route["route"] == "observed"
+    assert route["templates"] == [("hosting_provider", "cloud_tenant")]
+
+
+def _letter_report(where: str, subject: str, category: str = "IP") -> dict:
     return {
         "meta": {},
         "endpoints": [],
         "leads": [{
-            "category": "IP",
+            "category": category,
             "value": "192.0.2.10",
             "advice": "建议调证",
             "where_to_request": where,
@@ -203,21 +283,40 @@ def test_letter_appends_catalog_appendix(hint: str, expect_name: str) -> None:
     assert expect_name in body
 
 
-def test_letter_appendix_verified_provider_lists_reference_with_date() -> None:
+def test_letter_appendix_verified_reference_is_offline_bibliography() -> None:
     body = build_letters(_letter_report("Amazon AWS", ""))[0]["body_md"]
     assert "已核验官方受理参考" in body
     ref_lines = [ln for ln in body.splitlines() if "Amazon Law Enforcement Guidelines（" in ln]
     assert len(ref_lines) == 1
-    assert "（https://" in ref_lines[0]
+    assert "Amazon Web Services" in ref_lines[0], "publisher renders in the bibliographic line"
     assert "核验日期 2026-11-29）" in ref_lines[0]
+    assert "https://" not in body.split("厂商调证受理参考", 1)[1], (
+        "no URL embedded or reconstructed anywhere in the appendix"
+    )
 
 
 @pytest.mark.parametrize("hint", ["Cloudflare", "Microsoft Azure"])
-def test_policy_only_references_labeled_public_policy(hint: str) -> None:
+def test_policy_only_references_labeled_policy_not_intake(hint: str) -> None:
     body = build_letters(_letter_report(hint, ""))[0]["body_md"]
-    assert "官方公开政策参考" in body
+    assert "官方政策参考" in body
     assert "不证明**已核验的服务受理渠道或法律授权" in body
     assert "已核验官方受理参考" not in body
+
+
+def test_lead_subject_registrant_never_drives_infra_appendix() -> None:
+    # Subject is the registrant/ICP entity — often a person or the parent brand.
+    # It must never be keyword-matched into an infrastructure appendix.
+    letters = build_letters(_letter_report("某注册商（example.invalid）", "腾讯控股有限公司"))
+    assert len(letters) == 1
+    assert "厂商调证受理参考" not in letters[0]["body_md"]
+
+
+def test_contact_lead_never_gets_infra_appendix() -> None:
+    # QQ/WeChat contact leads are not an infrastructure lane: even if the recipient
+    # text mentions a cloud product brand, no cloud/CDN appendix may be expanded.
+    letters = build_letters(_letter_report("腾讯云（待核）", "", category="CONTACT"))
+    assert len(letters) == 1
+    assert "厂商调证受理参考" not in letters[0]["body_md"]
 
 
 @pytest.mark.parametrize("pid,edge_name", [
