@@ -246,13 +246,15 @@ def test_dex_aggregate_budget_rejects_before_androguard(tmp_path: Path) -> None:
 
 def test_invalid_manifest_state_is_machine_checkable_in_report_outputs() -> None:
     """Manifest 盲区只阻断相关主张，并在 closure 重算后保留。"""
-    complete_meta = {
+    base_meta = {
         "jadx_receipt": {"status": "ok", "complete": True},
         "resource_files_scanned": 1,
         "runtime_merged": True,
         "capture_quality": {"dynamic_status": "complete"},
+        "native_obfuscation": [],
     }
-    degraded_meta = {**complete_meta, "apk_validation_ok": False}
+    complete_meta = {**base_meta, "package_name": "com.example.synthetic"}
+    degraded_meta = {**base_meta, "apk_validation_ok": False}
     assessment = visibility.assess({"meta": degraded_meta})
     assert assessment["sources"]["manifest"]["visibility"] == "unavailable"
     assert assessment["sources"]["manifest"]["inputs_seen"] == ["apk_validation_ok"]
