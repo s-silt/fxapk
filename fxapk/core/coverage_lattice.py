@@ -67,11 +67,11 @@ class OrderedVisibilityRule:
     or a terminal ``{"status": str, "why": [...]}`` entry (optionally with ``note``)."""
 
     name: str
-    evaluate: Callable[[Mapping[str, Any]], Mapping[str, Any] | None]
+    evaluate: Callable[[dict[str, Any]], Mapping[str, Any] | None]
 
 
 def evaluate_ordered_rules(
-    meta: Mapping[str, Any],
+    meta: dict[str, Any],
     rules: tuple[OrderedVisibilityRule, ...],
 ) -> tuple[Mapping[str, Any] | None, list[str]]:
     """First terminal entry wins; notes from earlier rules accumulate in order.
