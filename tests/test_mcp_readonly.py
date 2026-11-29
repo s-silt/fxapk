@@ -1102,6 +1102,7 @@ def test_read_manifest_entries_passes_zero_or_one_annotation_to_materialize(
         [
             {
                 "sample_sha256": ACTIVE_SHA,
+                "tool_version": "2.0.6",
                 "package_name": ACTIVE_PKG,
                 "ruleset_digest": RULESET_DIGEST,
                 "evidence_surface": "static",
