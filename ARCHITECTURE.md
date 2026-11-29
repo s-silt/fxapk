@@ -10,7 +10,7 @@
 4. `core/closure`、`provider_review`：证据层与服务商角色核验；资源持有者、BGP、承载、CDN、运营主体不混同
 5. `core/phase2`：不可变包清单、覆盖审计、运行历史、冲突复核、报告前材料组合
 6. `commands`：参数和输出适配；报告渲染不反向决定证据是否成立
-7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（4 个只读工具、无网络监听、无写入）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
+7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（5 个只读工具、无网络监听、无写入）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
 
 层级 AST 守卫覆盖采集层反向依赖。`run_review` 是纯数据审阅，`preparation` 负责组合；`json_io` 不接受证据身份、不做包 PASS，哈希核验由证据层负责。
 

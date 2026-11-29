@@ -321,7 +321,7 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 ## Optional Hermes and local MCP plugins
 
 - `fxapk-hermes`: offline static inspection of local Hermes bytecode (v89 only, host-only static candidates, bounded `python -I` subprocess, no automatic scan, never executes bytecode). Run explicitly via `fxapk hermes inspect local.hbc`; not included in the base release. See [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md).
-- `fxapk-mcp`: local read-only MCP stdio server requiring `--corpus-root <corpus-dir>` at startup (e.g., `fxapk-mcp --corpus-root /path/to/corpus`). Exposes four read-only tools with no network listener and no writes; not included in the base release. See [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md).
+- `fxapk-mcp`: local read-only MCP stdio server requiring `--corpus-root <corpus-dir>` at startup (e.g., `fxapk-mcp --corpus-root /path/to/corpus`). Exposes five read-only tools with no network listener and no writes; not included in the base release. See [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md).
 
 ## License
 

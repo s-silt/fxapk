@@ -51,6 +51,7 @@ EXPECTED_TOOLS = frozenset(
         "evidence_slice",
         "blocked_claims",
         "five_layer_attribution",
+        "provider_roles",
     }
 )
 
@@ -218,6 +219,17 @@ def _build_report_payload(sample_sha256: str) -> dict[str, Any]:
         "endpoints": [
             {
                 "value": f"https://{BENIGN_MARKER}.example/endpoint",
+                "kind": "url",
+                "enrichment": {
+                    "attribution": {
+                        "ips": [
+                            {
+                                "ip": "198.51.100.43",
+                                "edge_provider": {"name": "Cloudflare", "contact": BENIGN_MARKER},
+                            }
+                        ]
+                    }
+                },
                 "evidences": [
                     {
                         "evidence_id": UNKNOWN_CODES_EVIDENCE_ID,
@@ -230,7 +242,16 @@ def _build_report_payload(sample_sha256: str) -> dict[str, Any]:
                         "location": ARBITRARY_PATH_MARKER,
                     }
                 ],
-            }
+            },
+            {
+                "value": f"edge-{BENIGN_MARKER}.example",
+                "kind": "domain",
+                "enrichment": {
+                    "attribution": {
+                        "ips": [{"edge_provider": {"name": f"edge-{BENIGN_MARKER}"}}]
+                    }
+                },
+            },
         ],
         "findings": [],
     }
@@ -386,6 +407,75 @@ def _populate_synthetic_corpus(corpus_dir: Path) -> dict[str, Any]:
         "manifest_rows": manifest_rows,
         "catalog_rows": catalog_rows,
     }
+
+
+BLOCKED_EMPTY_SHA = hashlib.sha256(b"fxapk-mcp-fixture-blocked-empty-v1").hexdigest()
+BLOCKED_ABSENT_SHA = hashlib.sha256(b"fxapk-mcp-fixture-blocked-absent-v1").hexdigest()
+BLOCKED_RECOGNIZED_SHA = hashlib.sha256(b"fxapk-mcp-fixture-blocked-recognized-v1").hexdigest()
+
+
+def _blocked_state_report(sample_sha256: str, blocked: object) -> dict[str, Any]:
+    visibility: dict[str, Any] = {
+        "sources": {"dex": "complete", "manifest": "complete"},
+        "claims": {
+            "static_endpoint_exhaustive": {
+                "eligible": False,
+                "missing_sources": ["java"],
+                "unassessed_sources": ["runtime"],
+            }
+        },
+    }
+    if blocked is not None:
+        visibility["blocked_claims"] = blocked
+    return {"meta": {"sample_sha256": sample_sha256, "visibility": visibility}}
+
+
+def _populate_blocked_states_corpus(corpus_dir: Path) -> None:
+    reports_dir = corpus_dir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    manifest_rows: list[dict[str, Any]] = []
+    catalog_rows: list[dict[str, Any]] = []
+    cases = (
+        ("empty", BLOCKED_EMPTY_SHA, []),
+        ("absent", BLOCKED_ABSENT_SHA, None),
+        (
+            "recognized",
+            BLOCKED_RECOGNIZED_SHA,
+            ["static_endpoint_exhaustive", f"unknown-claim-{BENIGN_MARKER}"],
+        ),
+    )
+    for seq, (name, sha, blocked) in enumerate(cases, start=1):
+        raw = json.dumps(_blocked_state_report(sha, blocked), sort_keys=True).encode("utf-8")
+        (reports_dir / f"{name}.report.json").write_bytes(raw)
+        manifest_rows.append(
+            {
+                "sample_sha256": sha,
+                "tool_version": "2.0.6",
+                "ruleset_digest": RULESET_DIGEST,
+                "evidence_surface": "static",
+                "package_name": f"com.example.fixture.{name}",
+                "relation_status": "unknown",
+                "repack_identity_verdict": "unknown",
+                "passive_ja4": [],
+                "report_path": f"reports/{name}.report.json",
+                "report_bytes_sha256": hashlib.sha256(raw).hexdigest(),
+                "catalog_authority_materialized": True,
+            }
+        )
+        catalog_rows.append(
+            {
+                "sample_sha256": sha,
+                "tool_version": "2.0.6",
+                "ruleset_digest": RULESET_DIGEST,
+                "evidence_surface": "static",
+                "case_ids": [],
+                "record_state": "active",
+                "record_state_reason": None,
+                "ingest_sequence": seq,
+            }
+        )
+    _write_jsonl(corpus_dir / "manifest.jsonl", manifest_rows)
+    _write_jsonl(corpus_dir / "catalog.jsonl", catalog_rows)
 
 
 @pytest.fixture
@@ -958,6 +1048,79 @@ def test_five_layer_attribution_projects_multi_ip_per_ip_roles_anonymously(
         assert forbidden not in serialized
 
 
+def test_provider_roles_projects_observed_roles_from_merged_catalog(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    from fxapk.core.provider_review import catalog_providers
+
+    rv = mcp_modules.report_views
+    entries = catalog_providers()
+    report = _build_report_payload(ACTIVE_SHA)
+
+    full = rv.project_provider_roles(report, catalog_entries=entries)
+    assert full["status"] == "ok"
+    assert full["attributed_endpoint_count"] == 2
+    assert full["unobserved_endpoint_count"] == 1
+    assert full["establishes_origin"] is False
+    assert full["establishes_operator"] is False
+    assert full["observations"] == [
+        {
+            "endpoint_index": 0,
+            "endpoint_kind": "url",
+            "provider_id": "cloudflare",
+            "observed_role": "edge_provider",
+            "role_scope": "edge_layer_only",
+            "basis": "observed_attribution_layer",
+        }
+    ]
+    (cf,) = full["providers"]
+    assert cf["provider_id"] == "cloudflare"
+    assert cf["observed_roles"] == ["edge_provider"]
+    assert cf["intake_status"] == "verified_official"
+    assert cf["references"] and all(
+        ref["kind"] == "public_policy" and ref["reviewed_on"] == "2026-11-29"
+        for ref in cf["references"]
+    )
+    assert [c["role"] for c in cf["request_checklists"]] == ["edge_provider"]
+    assert cf["request_checklists"][0]["evidence_checklist"] == list(rv._EDGE_EVIDENCE_CHECKLIST)
+    serialized = json.dumps(full, ensure_ascii=False)
+    for forbidden in (BENIGN_MARKER, "198.51.100.43", "://", "match_keywords", "hosting_provider\""):
+        assert forbidden not in serialized
+
+    hosting_only = rv.project_provider_roles(
+        report, catalog_entries=entries, role="hosting_provider"
+    )
+    assert hosting_only["observation_count"] == 0
+    assert hosting_only["providers"] == []
+    assert hosting_only["unobserved_endpoint_count"] == 2
+
+    compact = rv.project_provider_roles(report, catalog_entries=entries, compact=True)
+    assert compact["compact"] is True
+    assert "observations" not in compact
+    assert set(compact["providers"][0]) == {
+        "provider_id",
+        "catalog_candidate_roles",
+        "intake_status",
+        "references",
+        "observed_roles",
+        "endpoint_count",
+        "request_checklists",
+    }
+    assert compact["providers"][0]["request_checklists"] == cf["request_checklists"]
+    assert set(compact["providers"][0]["references"][0]) == {"kind", "reviewed_on"}
+
+    assert rv.project_provider_roles({"endpoints": [{"value": "x"}]}, catalog_entries=entries) == {
+        "status": "unavailable",
+        "reason": "endpoint attribution missing",
+    }
+    for bad in ({"role": "origin_network"}, {"provider_id": "../x"}, {"compact": "yes"}):
+        res = rv.provider_roles(Path("unused"), sample_sha256=ACTIVE_SHA, **bad)
+        assert res["status"] == "invalid_query"
+    assert rv.provider_roles(
+        Path("unused"), sample_sha256=ACTIVE_SHA, provider_id="nonexistent_provider"
+    ) == {"status": "invalid_query", "reason": "unknown provider_id"}
+
+
 def test_malformed_filters_reject_instead_of_widening(
     tmp_path: Path, mcp_modules: SimpleNamespace
 ) -> None:
@@ -1143,6 +1306,71 @@ def _assert_stdio_tool_result(
     return structured
 
 
+EDGE_HOSTING_SHA = hashlib.sha256(b"fxapk-mcp-fixture-edge-hosting-v1").hexdigest()
+
+
+def _add_edge_hosting_report(corpus_dir: Path, fixture_meta: dict[str, Any]) -> None:
+    """Append one active report whose endpoint has a Cloudflare edge and an AWS hosting layer."""
+    report = {
+        "meta": {"sample_sha256": EDGE_HOSTING_SHA},
+        "endpoints": [
+            {
+                "value": f"https://{BENIGN_MARKER}.example/split",
+                "kind": "url",
+                "enrichment": {
+                    "attribution": {
+                        "ips": [
+                            {
+                                "ip": "198.51.100.44",
+                                "edge_provider": {"name": "Cloudflare"},
+                                "hosting_provider": {
+                                    "name": "Amazon",
+                                    "category": "cloud",
+                                    "role": "cloud_host",
+                                    "matched_signals": ["rdap_org"],
+                                },
+                            }
+                        ]
+                    }
+                },
+            }
+        ],
+    }
+    data = json.dumps(report, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    (corpus_dir / "reports" / "edge_hosting.report.json").write_bytes(data)
+    manifest_rows = [
+        *fixture_meta["manifest_rows"],
+        {
+            "sample_sha256": EDGE_HOSTING_SHA,
+            "tool_version": "2.0.6",
+            "ruleset_digest": RULESET_DIGEST,
+            "evidence_surface": "static",
+            "package_name": "com.example.fixture.edgehosting",
+            "relation_status": "unknown",
+            "repack_identity_verdict": "unknown",
+            "passive_ja4": [],
+            "report_path": "reports/edge_hosting.report.json",
+            "report_bytes_sha256": hashlib.sha256(data).hexdigest(),
+            "catalog_authority_materialized": True,
+        },
+    ]
+    catalog_rows = [
+        *fixture_meta["catalog_rows"],
+        {
+            "sample_sha256": EDGE_HOSTING_SHA,
+            "tool_version": "2.0.6",
+            "ruleset_digest": RULESET_DIGEST,
+            "evidence_surface": "static",
+            "case_ids": [],
+            "record_state": "active",
+            "record_state_reason": None,
+            "ingest_sequence": 5,
+        },
+    ]
+    _write_jsonl(corpus_dir / "manifest.jsonl", manifest_rows)
+    _write_jsonl(corpus_dir / "catalog.jsonl", catalog_rows)
+
+
 def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
     """Optional real MCP SDK v2.3 stdio subprocess test; skips only when SDK absent."""
     pytest.importorskip("mcp")
@@ -1154,6 +1382,7 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
 
     corpus_dir = _make_corpus_dir(tmp_path, "stdio_corpus")
     fixture_meta = _populate_synthetic_corpus(corpus_dir)
+    _add_edge_hosting_report(corpus_dir, fixture_meta)
     before_corpus = _snapshot_tree(corpus_dir)
 
     cold_dir = _make_corpus_dir(tmp_path, "stdio_cold")
@@ -1256,6 +1485,75 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
                     assert layers_out["target_count"] == 1
                     assert layers_out["targets"][0]["gaps"] == ["bgp_announcement", "origin"]
 
+                    compact_claims = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "blocked_claims", {"sample_sha256": ACTIVE_SHA, "compact": True}
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert compact_claims["compact"] is True
+                    assert compact_claims["blocked_claims_state"] == "recognized"
+                    assert compact_claims["unrecognized_blocked_count"] == 1
+                    assert "sources" not in compact_claims and "claims" not in compact_claims
+
+                    roles_out = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "provider_roles",
+                            {"sample_sha256": ACTIVE_SHA, "role": "edge_provider"},
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert [p["provider_id"] for p in roles_out["providers"]] == ["cloudflare"]
+                    assert roles_out["establishes_origin"] is False
+                    assert "198.51.100.43" not in json.dumps(roles_out)
+
+                    compact_roles = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "provider_roles",
+                            {"sample_sha256": ACTIVE_SHA, "provider_id": "cloudflare", "compact": True},
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert compact_roles["observation_count"] == 1
+                    assert "observations" not in compact_roles
+
+                    _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "provider_roles", {"sample_sha256": ACTIVE_SHA, "role": "origin"}
+                        ),
+                        expected_status="invalid_query",
+                        corpus_root=corpus_dir,
+                    )
+                    split_roles = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "provider_roles", {"sample_sha256": EDGE_HOSTING_SHA, "compact": True}
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    by_pid = {p["provider_id"]: p for p in split_roles["providers"]}
+                    assert set(by_pid) == {"aws", "cloudflare"}
+                    edge_lists = by_pid["cloudflare"]["request_checklists"]
+                    host_lists = by_pid["aws"]["request_checklists"]
+                    assert [c["role"] for c in edge_lists] == ["edge_provider"]
+                    assert [c["role"] for c in host_lists] == ["hosting_provider"]
+                    assert by_pid["aws"]["observed_roles"] == ["hosting_provider"]
+                    assert "edge_provider" in by_pid["aws"]["catalog_candidate_roles"]
+                    assert edge_lists[0]["role_scope"] == "edge_layer_only"
+                    assert host_lists[0]["role_scope"] == "hosting_layer_only"
+                    assert "origin configuration" in edge_lists[0]["evidence_checklist"]
+                    assert "tenant identity" in host_lists[0]["evidence_checklist"]
+                    assert edge_lists[0]["evidence_checklist"] != host_lists[0]["evidence_checklist"]
+                    assert all(
+                        c["establishes_business_ownership"] is False for c in edge_lists + host_lists
+                    )
+                    split_text = json.dumps(split_roles)
+                    for forbidden in ("198.51.100.44", "rdap_org", "match_keywords", "://"):
+                        assert forbidden not in split_text
+
                     # Failure invocations: malformed filter, quarantined sample, digest mismatch.
                     bad_filter_out = _assert_stdio_tool_result(
                         await session.call_tool(
@@ -1328,6 +1626,62 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
             corpus_root=cold_dir,
         )
 
+    async def _exercise_blocked_states() -> None:
+        states_stderr = tmp_path / "mcp_stdio_states_stderr.log"
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-B", "-m", "fxapk_mcp.server", "--corpus-root", str(states_dir)],
+            env=env,
+        )
+        with states_stderr.open("w", encoding="utf-8") as errlog_fh:
+            async with stdio_client(params, errlog=errlog_fh) as (read_stream, write_stream):
+                async with ClientSession(
+                    read_stream,
+                    write_stream,
+                    read_timeout_seconds=20.0,
+                ) as session:
+                    await session.initialize()
+                    expected = {
+                        BLOCKED_EMPTY_SHA: ("explicit_empty", [], 0),
+                        BLOCKED_ABSENT_SHA: ("unavailable", [], 0),
+                        BLOCKED_RECOGNIZED_SHA: ("recognized", ["static_endpoint_exhaustive"], 1),
+                    }
+                    for sha, (state, blocked, unknown_count) in expected.items():
+                        for compact in (False, True):
+                            out = _assert_stdio_tool_result(
+                                await session.call_tool(
+                                    "blocked_claims", {"sample_sha256": sha, "compact": compact}
+                                ),
+                                expected_status="ok",
+                                corpus_root=states_dir,
+                            )
+                            assert out["blocked_claims_state"] == state
+                            assert out["blocked_claims"] == blocked
+                            assert out["unrecognized_blocked_count"] == unknown_count
+                            assert ("claims" in out) is not compact
+                            if blocked:
+                                gap = out["gap_provenance"][0]
+                                assert gap["claim"] == "static_endpoint_exhaustive"
+                                assert gap["provenance"] == "persisted"
+                                assert gap["missing_sources"] == ["java"]
+                                assert ("unassessed_sources" in gap) is not compact
+                            else:
+                                assert out["gap_provenance"] == []
+                    _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "blocked_claims", {"sample_sha256": BLOCKED_EMPTY_SHA, "compact": "1"}
+                        ),
+                        expected_status="invalid_query",
+                        corpus_root=states_dir,
+                    )
+                    _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "provider_roles", {"sample_sha256": BLOCKED_EMPTY_SHA}
+                        ),
+                        expected_status="unavailable",
+                        corpus_root=states_dir,
+                    )
+
     asyncio.run(_exercise_populated())
     _assert_no_text_leaks(
         stderr_path.read_text(encoding="utf-8", errors="replace"),
@@ -1337,3 +1691,9 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
 
     asyncio.run(_exercise_cold_empty())
     assert _snapshot_tree(cold_dir) == before_cold == {}
+
+    states_dir = _make_corpus_dir(tmp_path, "stdio_blocked_states")
+    _populate_blocked_states_corpus(states_dir)
+    before_states = _snapshot_tree(states_dir)
+    asyncio.run(_exercise_blocked_states())
+    assert _snapshot_tree(states_dir) == before_states

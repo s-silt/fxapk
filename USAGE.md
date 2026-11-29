@@ -305,7 +305,7 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 ## 可选 Hermes 与本地 MCP 插件
 
 - `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`，未包含在基础发行包中，安装与边界见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
-- `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 4 个只读查询工具，无网络监听、无写操作，未包含在基础发行包中，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
+- `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 5 个只读查询工具，无网络监听、无写操作，未包含在基础发行包中，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
 
 ## License
 

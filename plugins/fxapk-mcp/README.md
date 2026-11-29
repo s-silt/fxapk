@@ -5,7 +5,7 @@ analysis corpus to MCP hosts.
 
 ## Exposed Tools
 
-Exactly four read-only tools are exposed (all annotated with `readOnlyHint=true`,
+Exactly five read-only tools are exposed (all annotated with `readOnlyHint=true`,
 `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`):
 
 - `corpus_match`: match active corpus samples by exact `sample_sha256`,
@@ -16,6 +16,15 @@ Exactly four read-only tools are exposed (all annotated with `readOnlyHint=true`
   report's `meta.visibility` (optional `report_bytes_sha256`).
 - `five_layer_attribution`: return five-layer closure statuses and fixed
   provider request checklists for one active report (optional `report_bytes_sha256`).
+- `provider_roles`: list offline-catalog providers positively observed per role
+  (`edge_provider` / `hosting_provider`) in one active report's endpoint
+  attribution layers. Optional `role`, `provider_id`, `compact`,
+  `report_bytes_sha256`. Each provider carries `observed_roles`, intake status,
+  reference `kind`/`reviewed_on`, and one fixed curated `request_checklists` entry
+  per observed role (also in compact mode). `catalog_candidate_roles` are
+  possibilities, never observations, and get no checklist. Output never includes
+  contacts, URLs, match keywords, raw endpoint values or IPs, and sets
+  `establishes_origin=false` / `establishes_operator=false`.
 
 ## Properties
 

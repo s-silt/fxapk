@@ -1,9 +1,10 @@
 """fxapk-mcp stdio entrypoint: local-only, read-only, corpus root fixed at startup.
 
-Exposes exactly four read-only projected views over a user-owned local fxapk
+Exposes exactly five read-only projected views over a user-owned local fxapk
 corpus via stdio transport: ``corpus_match``, ``evidence_slice``,
-``blocked_claims``, and ``five_layer_attribution``. No resources, prompts,
-subscriptions, alternate transports, or write surfaces are registered.
+``blocked_claims``, ``five_layer_attribution``, and ``provider_roles``. No
+resources, prompts, subscriptions, alternate transports, or write surfaces are
+registered. ``provider_roles`` reads only the packaged offline provider catalog.
 """
 
 from __future__ import annotations
@@ -18,7 +19,12 @@ from mcp.types import ToolAnnotations
 
 from fxapk_mcp.corpus_io import CorpusRootError, read_manifest_entries, resolve_corpus_root
 from fxapk_mcp.projection import corpus_match
-from fxapk_mcp.report_views import blocked_claims, evidence_slice, five_layer_attribution
+from fxapk_mcp.report_views import (
+    blocked_claims,
+    evidence_slice,
+    five_layer_attribution,
+    provider_roles,
+)
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
     read_only_hint=True,
@@ -104,9 +110,14 @@ def build_server(corpus_root: Path) -> MCPServer:
     def blocked_claims_tool(
         sample_sha256: Any = None,
         report_bytes_sha256: Any = None,
+        compact: Any = None,
     ) -> dict[str, Any]:
         """Return known claim/source visibility codes from one active report.
 
+        ``blocked_claims_state`` is ``unavailable`` (no saved list),
+        ``explicit_empty``, ``recognized`` or ``unrecognized_only``;
+        ``gap_provenance`` gives per-claim origin and known source gaps.
+        ``compact=true`` drops per-source/per-claim detail.
         Read-only projection over a digest-verified archived report under the
         startup corpus root. Never returns raw paths, config or secret values,
         or raw errors.
@@ -116,6 +127,7 @@ def build_server(corpus_root: Path) -> MCPServer:
                 corpus_root,
                 sample_sha256=sample_sha256,
                 report_bytes_sha256=report_bytes_sha256,
+                compact=compact,
             )
         except Exception:
             return {"status": "unavailable", "reason": "report unavailable"}
@@ -139,6 +151,38 @@ def build_server(corpus_root: Path) -> MCPServer:
                 corpus_root,
                 sample_sha256=sample_sha256,
                 report_bytes_sha256=report_bytes_sha256,
+            )
+        except Exception:
+            return {"status": "unavailable", "reason": "report unavailable"}
+
+    @server.tool(
+        name="provider_roles",
+        annotations=_READ_ONLY_ANNOTATIONS,
+    )
+    def provider_roles_tool(
+        sample_sha256: Any = None,
+        report_bytes_sha256: Any = None,
+        role: Any = None,
+        provider_id: Any = None,
+        compact: Any = None,
+    ) -> dict[str, Any]:
+        """Return offline-catalog providers positively observed per role in one active report.
+
+        ``role`` filters to ``edge_provider`` or ``hosting_provider``; ``provider_id``
+        must be a catalog id. Observed roles come only from the matching attribution
+        layer: edge never implies origin, hosting is not verified origin, and no
+        result establishes the operator. Catalog ``intake_status`` and reference
+        ``kind``/``reviewed_on`` describe public references, not intake channels.
+        No contacts, URLs, keywords or endpoint values are returned.
+        """
+        try:
+            return provider_roles(
+                corpus_root,
+                sample_sha256=sample_sha256,
+                report_bytes_sha256=report_bytes_sha256,
+                role=role,
+                provider_id=provider_id,
+                compact=compact,
             )
         except Exception:
             return {"status": "unavailable", "reason": "report unavailable"}

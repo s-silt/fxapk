@@ -142,7 +142,7 @@ REA 插件默认关闭：即使已安装也不导入、不注册命令、不用�
 ### 可选离线/只读插件（Hermes / MCP）
 
 - `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>`，经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 Hermes bytecode v89 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；仅产 host-only 静态候选（无运行时确认），不自动参与 APK 分析流水线。细节见 `plugins/fxapk-hermes/README.md`。
-- `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 4 个只读工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。细节见 `plugins/fxapk-mcp/README.md`。
+- `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 5 个只读工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。细节见 `plugins/fxapk-mcp/README.md`。
 
 ## 8. 环境准备
 

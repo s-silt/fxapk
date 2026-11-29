@@ -1,10 +1,17 @@
 """Bounded, read-only projected views over digest-verified archived reports.
 
-Three pure query helpers over the local corpus:
+Four pure query helpers over the local corpus:
 - ``evidence_slice``: typed allowlisted metadata for a 16-hex ``evidence_id``.
-- ``blocked_claims``: known claim/source visibility codes from ``meta.visibility``.
+- ``blocked_claims``: known claim/source visibility codes from ``meta.visibility``,
+  with blocked-claim state (unavailable / explicit empty / recognized) and
+  per-claim gap provenance; optional bounded compact projection.
 - ``five_layer_attribution``: known closure layer statuses and fixed provider
   request guidance from ``meta.closure.targets``.
+- ``provider_roles``: catalog providers positively observed per role in
+  endpoint attribution layers, matched against the merged offline provider
+  catalog; optional filters by provider id / role and compact projection.
+  Each provider carries one fixed curated request checklist per observed role
+  (edge vs hosting); catalog candidate roles get none.
 
 All report selection uses exact canonical ``sample_sha256`` (and optional exact
 ``report_bytes_sha256``), validates manifest+catalog revision across the read,
@@ -28,6 +35,11 @@ from fxapk.core.closure.layers import (
 )
 from fxapk.core.models import EvidenceScope
 from fxapk.core.provider_review import ROLES as PROVIDER_ROLES
+from fxapk.core.provider_review import (
+    catalog_providers,
+    load_provider_subpoena_catalog,
+    observed_catalog_roles,
+)
 from fxapk.core.visibility import (
     PERSISTED_VISIBILITY_INVALID_NOTE,
     VIS_UNKNOWN,
@@ -48,9 +60,17 @@ MAX_EVIDENCE_PER_PARENT = 1_000
 MAX_EVIDENCE_MATCHES = 32
 MAX_CLOSURE_TARGETS = 32
 MAX_PER_IP_PROVIDER_ENTRIES = 32
+MAX_ATTRIBUTED_ENDPOINTS = 10_000
+MAX_PROVIDER_OBSERVATIONS = 32
+MAX_LABEL_LEN = 160
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _EVIDENCE_ID_RE = re.compile(r"[0-9a-f]{16}", re.ASCII)
+_PROVIDER_ID_RE = re.compile(r"[a-z0-9_]{1,64}", re.ASCII)
+_REVIEWED_ON_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", re.ASCII)
+_UNSAFE_LABEL_RE = re.compile(r"://|@|www\.|[\x00-\x1f]|\+?[0-9][0-9 ()-]{6,}", re.IGNORECASE)
+_QUERY_ROLES = frozenset({"edge_provider", "hosting_provider"})
+_ROLE_SCOPE = {"edge_provider": "edge_layer_only", "hosting_provider": "hosting_layer_only"}
 
 _EVIDENCE_COLLECTIONS = ("leads", "endpoints", "findings")
 _EVIDENCE_BUCKETS = ("source_refs", "evidences")
@@ -139,6 +159,13 @@ _PROVIDER_REQUEST_PROFILES: dict[str, tuple[str, tuple[str, ...], tuple[str, ...
         _REQUIRED_IDENTIFIERS,
     ),
     "unresolved": ("unknown", (), ()),
+}
+
+
+#: Fixed per-observed-role request checklists for ``provider_roles``; never catalog text.
+_OBSERVED_ROLE_CHECKLISTS: dict[str, tuple[str, ...]] = {
+    "edge_provider": _EDGE_EVIDENCE_CHECKLIST,
+    "hosting_provider": _HOSTING_EVIDENCE_CHECKLIST,
 }
 
 
@@ -355,22 +382,44 @@ def evidence_slice(
     return out
 
 
-def project_blocked_claims(report: Mapping[str, Any]) -> dict[str, Any]:
-    """Pure projection of known claim/source visibility codes from ``meta.visibility``."""
+def _valid_compact(value: object) -> bool | None:
+    if value is None:
+        return False
+    return value if isinstance(value, bool) else None
+
+
+def project_blocked_claims(report: Mapping[str, Any], *, compact: bool = False) -> dict[str, Any]:
+    """Pure projection of known claim/source visibility codes from ``meta.visibility``.
+
+    ``blocked_claims_state`` distinguishes a missing ``blocked_claims`` key
+    (``unavailable``), an explicit valid empty list (``explicit_empty``), a list
+    with at least one known code (``recognized``) and a list holding only
+    unknown codes (``unrecognized_only``). ``gap_provenance`` records, per
+    recognized blocked claim, whether it was persisted in the report or added by
+    the saved-Java receipt conflict downgrade, plus its known source gaps.
+    """
     meta = report.get("meta")
     if not isinstance(meta, Mapping):
         return {"status": "unavailable", "reason": "visibility metadata missing"}
-    if meta.get("visibility") is None:
+    saved = meta.get("visibility")
+    if saved is None:
         return {"status": "unavailable", "reason": "visibility metadata missing"}
 
     visibility = project_saved_java_visibility(meta if isinstance(meta, dict) else dict(meta))
     if not isinstance(visibility, dict) or not persisted_visibility_containers_valid(visibility):
         return {"status": "unavailable", "reason": PERSISTED_VISIBILITY_INVALID_NOTE}
 
+    blocked_key_present = "blocked_claims" in visibility
     raw_sources = visibility.get("sources")
     raw_blocked = visibility.get("blocked_claims", [])
     if not isinstance(raw_sources, Mapping) or not isinstance(raw_blocked, list):
         return {"status": "unavailable", "reason": "visibility metadata incomplete"}
+    raw_persisted = saved.get("blocked_claims") if isinstance(saved, Mapping) else None
+    persisted_known = (
+        {c for c in raw_persisted if isinstance(c, str) and c in _KNOWN_CLAIM_CODES}
+        if isinstance(raw_persisted, list)
+        else set()
+    )
 
     sources: dict[str, str] = {}
     present_known_sources = 0
@@ -395,6 +444,17 @@ def project_blocked_claims(report: Mapping[str, Any]) -> dict[str, Any]:
 
     blocked = sorted({c for c in raw_blocked if isinstance(c, str) and c in _KNOWN_CLAIM_CODES})
     blocked_set = set(blocked)
+    unrecognized_count = len(
+        {repr(c) for c in raw_blocked if not (isinstance(c, str) and c in _KNOWN_CLAIM_CODES)}
+    )
+    if not blocked_key_present:
+        blocked_state = "unavailable"
+    elif not raw_blocked:
+        blocked_state = "explicit_empty"
+    elif blocked:
+        blocked_state = "recognized"
+    else:
+        blocked_state = "unrecognized_only"
 
     claims: dict[str, dict[str, Any]] = {}
     raw_claims = visibility.get("claims")
@@ -424,13 +484,32 @@ def project_blocked_claims(report: Mapping[str, Any]) -> dict[str, Any]:
                 "unassessed_sources": unassessed,
             }
 
+    gap_provenance: list[dict[str, Any]] = []
+    for claim in blocked:
+        detail = claims.get(claim)
+        item: dict[str, Any] = {
+            "claim": claim,
+            "provenance": "persisted" if claim in persisted_known else "saved_java_conflict",
+            "claim_detail": "present" if detail is not None else "absent",
+            "missing_sources": detail["missing_sources"] if detail else [],
+        }
+        if not compact:
+            item["unassessed_sources"] = detail["unassessed_sources"] if detail else []
+        gap_provenance.append(item)
+
     out: dict[str, Any] = {
         "status": "ok",
-        "sources": sources,
         "blocked_claims": blocked,
-        "claims": claims,
+        "blocked_claims_state": blocked_state,
+        "unrecognized_blocked_count": unrecognized_count,
+        "gap_provenance": gap_provenance,
         "degraded": bool(blocked) or visibility.get("degraded") is True,
     }
+    if compact:
+        out["compact"] = True
+    else:
+        out["sources"] = sources
+        out["claims"] = claims
     if invalid_level:
         out["note"] = PERSISTED_VISIBILITY_INVALID_NOTE
     return out
@@ -441,8 +520,12 @@ def blocked_claims(
     *,
     sample_sha256: object,
     report_bytes_sha256: object = None,
+    compact: object = None,
 ) -> dict[str, Any]:
     """Return known claim/source visibility codes from one active report's ``meta.visibility``."""
+    compact_flag = _valid_compact(compact)
+    if compact_flag is None:
+        return {"status": "invalid_query", "reason": "invalid compact"}
     report, sha, digest, err = _load_selected_report(
         root,
         sample_sha256=sample_sha256,
@@ -452,7 +535,7 @@ def blocked_claims(
         return err
     assert report is not None and sha is not None and digest is not None
 
-    out = project_blocked_claims(report)
+    out = project_blocked_claims(report, compact=compact_flag)
     if out.get("status") == "ok":
         out["sample_sha256"] = sha
         out["report_bytes_sha256"] = digest
@@ -641,6 +724,220 @@ def five_layer_attribution(
 
     out = project_five_layer_attribution(report)
     if out.get("status") == "ok":
+        out["sample_sha256"] = sha
+        out["report_bytes_sha256"] = digest
+    return out
+
+
+def _safe_label(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or len(text) > MAX_LABEL_LEN or _UNSAFE_LABEL_RE.search(text):
+        return None
+    return text
+
+
+def _observed_role_checklists(observed_roles: set[str]) -> list[dict[str, Any]]:
+    """One fixed curated checklist per positively observed role; candidates get none."""
+    return [
+        {
+            "role": role,
+            "basis": "observed_role",
+            "role_scope": _ROLE_SCOPE[role],
+            "evidence_checklist": list(_OBSERVED_ROLE_CHECKLISTS[role]),
+            "required_identifiers": list(_REQUIRED_IDENTIFIERS),
+            "establishes_business_ownership": False,
+        }
+        for role in sorted(observed_roles)
+        if role in _OBSERVED_ROLE_CHECKLISTS
+    ]
+
+
+def _project_catalog_entry(entry: Mapping[str, Any], *, compact: bool) -> dict[str, Any]:
+    """Catalog intake facts only: never contacts, URLs, keywords or legal entities.
+
+    ``catalog_candidate_roles`` are roles the provider *may* take; they are not
+    observations. ``intake_status`` and reference ``kind``/``reviewed_on`` describe
+    the offline public reference, never a verified intake channel or legal authority.
+    """
+    refs: list[dict[str, str]] = []
+    for ref in entry.get("references") or []:
+        if not isinstance(ref, Mapping):
+            continue
+        reviewed = ref.get("reviewed_on")
+        kind = ref.get("kind")
+        proj = {
+            "kind": kind if kind in {"law_enforcement_guidelines", "public_policy"} else "public_policy",
+            "reviewed_on": reviewed if isinstance(reviewed, str) and _REVIEWED_ON_RE.fullmatch(reviewed) else "unknown",
+        }
+        if not compact:
+            proj["publisher"] = _safe_label(ref.get("publisher")) or "unknown"
+            proj["title"] = _safe_label(ref.get("title")) or "unknown"
+        refs.append(proj)
+    status = entry.get("intake_status")
+    out: dict[str, Any] = {
+        "provider_id": entry["provider_id"],
+        "catalog_candidate_roles": [r for r in entry.get("roles") or [] if r in _QUERY_ROLES],
+        "intake_status": status if status == "verified_official" and refs else "unverified_lead",
+        "references": refs,
+    }
+    if not compact:
+        out["name"] = _safe_label(entry.get("name")) or entry["provider_id"]
+        market = entry.get("market")
+        out["market"] = market if market in {"domestic", "international"} else "unknown"
+    return out
+
+
+def project_provider_roles(
+    report: Mapping[str, Any],
+    *,
+    catalog_entries: list[dict[str, Any]],
+    role: str | None = None,
+    provider_id: str | None = None,
+    compact: bool = False,
+) -> dict[str, Any]:
+    """Pure projection of catalog providers positively observed per endpoint attribution.
+
+    Uses :func:`observed_catalog_roles` (own-layer name match only). An edge
+    observation never implies hosting/origin; a hosting observation is the
+    hosting layer, not a verified origin; neither establishes the operator.
+    Endpoints with attribution but no observed catalog provider stay ``unknown``.
+    """
+    endpoints = report.get("endpoints")
+    if not isinstance(endpoints, list):
+        return {"status": "unavailable", "reason": "endpoint attribution missing"}
+
+    entries = [
+        e for e in catalog_entries
+        if e.get("roles") and (provider_id is None or e.get("provider_id") == provider_id)
+    ]
+    by_id = {e["provider_id"]: e for e in entries}
+    scan_truncated = len(endpoints) > MAX_ATTRIBUTED_ENDPOINTS
+    attributed = 0
+    unobserved = 0
+    total = 0
+    truncated = False
+    observations: list[dict[str, Any]] = []
+    seen_providers: dict[str, dict[str, Any]] = {}
+
+    for index, ep in enumerate(endpoints[:MAX_ATTRIBUTED_ENDPOINTS]):
+        if not isinstance(ep, Mapping):
+            continue
+        enrichment = ep.get("enrichment")
+        att = enrichment.get("attribution") if isinstance(enrichment, Mapping) else None
+        if not isinstance(att, Mapping):
+            continue
+        attributed += 1
+        kind = _allow(ep.get("kind"), _ALLOWED_TARGET_KINDS)
+        hit = False
+        for entry in entries:
+            for observed in observed_catalog_roles(entry, att):
+                if role is not None and observed != role:
+                    continue
+                hit = True
+                total += 1
+                pid = entry["provider_id"]
+                summary = seen_providers.setdefault(pid, {"roles": set(), "endpoint_indices": set()})
+                summary["roles"].add(observed)
+                summary["endpoint_indices"].add(index)
+                if compact:
+                    continue
+                if len(observations) >= MAX_PROVIDER_OBSERVATIONS:
+                    truncated = True
+                    continue
+                observations.append(
+                    {
+                        "endpoint_index": index,
+                        "endpoint_kind": kind,
+                        "provider_id": pid,
+                        "observed_role": observed,
+                        "role_scope": _ROLE_SCOPE[observed],
+                        "basis": "observed_attribution_layer",
+                    }
+                )
+        if not hit:
+            unobserved += 1
+
+    if attributed == 0:
+        return {"status": "unavailable", "reason": "endpoint attribution missing"}
+
+    ordered = sorted(seen_providers)
+    if compact and len(ordered) > MAX_PROVIDER_OBSERVATIONS:
+        truncated = True
+        ordered = ordered[:MAX_PROVIDER_OBSERVATIONS]
+    truncated = truncated or scan_truncated
+    out: dict[str, Any] = {
+        "status": "partial" if truncated else "ok",
+        "attributed_endpoint_count": attributed,
+        "unobserved_endpoint_count": unobserved,
+        "observation_count": total,
+        "truncated": truncated,
+        "establishes_origin": False,
+        "establishes_operator": False,
+        "providers": [
+            {
+                **_project_catalog_entry(by_id[pid], compact=compact),
+                "observed_roles": sorted(seen_providers[pid]["roles"]),
+                "endpoint_count": len(seen_providers[pid]["endpoint_indices"]),
+                "request_checklists": _observed_role_checklists(seen_providers[pid]["roles"]),
+            }
+            for pid in ordered
+        ],
+    }
+    if compact:
+        out["compact"] = True
+    else:
+        out["observations"] = observations
+    return out
+
+
+def provider_roles(
+    root: Path,
+    *,
+    sample_sha256: object,
+    report_bytes_sha256: object = None,
+    role: object = None,
+    provider_id: object = None,
+    compact: object = None,
+) -> dict[str, Any]:
+    """Return catalog providers observed per role in one active report's endpoint attribution."""
+    if role is not None and not (isinstance(role, str) and role in _QUERY_ROLES):
+        return {"status": "invalid_query", "reason": "invalid role"}
+    if provider_id is not None and not (
+        isinstance(provider_id, str) and _PROVIDER_ID_RE.fullmatch(provider_id)
+    ):
+        return {"status": "invalid_query", "reason": "invalid provider_id"}
+    compact_flag = _valid_compact(compact)
+    if compact_flag is None:
+        return {"status": "invalid_query", "reason": "invalid compact"}
+
+    catalog = load_provider_subpoena_catalog()
+    if catalog.get("load_error"):
+        return {"status": "unavailable", "reason": "provider catalog unavailable"}
+    entries = catalog_providers(catalog)
+    if provider_id is not None and not any(
+        e.get("provider_id") == provider_id and e.get("roles") for e in entries
+    ):
+        return {"status": "invalid_query", "reason": "unknown provider_id"}
+
+    report, sha, digest, err = _load_selected_report(
+        root,
+        sample_sha256=sample_sha256,
+        report_bytes_sha256=report_bytes_sha256,
+    )
+    if err is not None:
+        return err
+    assert report is not None and sha is not None and digest is not None
+
+    out = project_provider_roles(
+        report,
+        catalog_entries=entries,
+        role=role,
+        provider_id=provider_id,
+        compact=compact_flag,
+    )
+    if out.get("status") in {"ok", "partial"}:
         out["sample_sha256"] = sha
         out["report_bytes_sha256"] = digest
     return out
