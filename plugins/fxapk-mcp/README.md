@@ -56,3 +56,13 @@ fxapk-mcp --corpus-root /path/to/corpus
 ```
 
 Point an MCP host at the command as a stdio subprocess.
+
+### Older installed cores
+
+The full `provider_roles` tool needs the provider catalog API
+(`load_provider_subpoena_catalog`, `catalog_providers`, `observed_catalog_roles`)
+from a matching `fxapk` checkout. Released cores that predate it, such as
+`fxapk` v2.1.0, still satisfy the dependency range: the server starts, all five
+tools are listed, and the other four tools work unchanged, but `provider_roles`
+returns `{"status": "unavailable"}` with a reason pointing to a matching checkout.
+It never falls back to other data or fabricates observations.

@@ -1697,3 +1697,115 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
     before_states = _snapshot_tree(states_dir)
     asyncio.run(_exercise_blocked_states())
     assert _snapshot_tree(states_dir) == before_states
+
+
+_OLD_CORE_SITECUSTOMIZE = '''\
+"""Synthetic pre-catalog fxapk core: drop only the provider catalog API."""
+import fxapk.core.provider_review as _pr
+
+for _name in ("load_provider_subpoena_catalog", "catalog_providers", "observed_catalog_roles"):
+    delattr(_pr, _name)
+'''
+
+
+def test_mcp_stdio_old_core_without_catalog_api(tmp_path: Path) -> None:
+    """Older core lacking the catalog API: startup and four tools unchanged, provider_roles unavailable."""
+    pytest.importorskip("mcp")
+    try:
+        from mcp import ClientSession
+        from mcp.client.stdio import StdioServerParameters, stdio_client
+    except ImportError:
+        pytest.skip("mcp SDK v2.3 ClientSession/stdio_client unavailable")
+
+    shim_dir = tmp_path / "old_core_shim"
+    shim_dir.mkdir()
+    (shim_dir / "sitecustomize.py").write_text(_OLD_CORE_SITECUSTOMIZE, encoding="utf-8")
+    corpus_dir = _make_corpus_dir(tmp_path, "stdio_old_core")
+    fixture_meta = _populate_synthetic_corpus(corpus_dir)
+    before = _snapshot_tree(corpus_dir)
+    stderr_path = tmp_path / "mcp_stdio_old_core_stderr.log"
+
+    env: dict[str, str] = {}
+    for key in ("TEMP", "TMP", "TMPDIR", "XDG_CACHE_HOME"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    pp_parts = [str(shim_dir.resolve()), str(_PLUGIN_SRC.resolve()), str(_REPO_ROOT.resolve())]
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    if existing_pp:
+        pp_parts.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    async def _exercise() -> None:
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-B", "-m", "fxapk_mcp.server", "--corpus-root", str(corpus_dir)],
+            env=env,
+        )
+        with stderr_path.open("w", encoding="utf-8") as errlog_fh:
+            async with stdio_client(params, errlog=errlog_fh) as (read_stream, write_stream):
+                async with ClientSession(
+                    read_stream, write_stream, read_timeout_seconds=20.0
+                ) as session:
+                    await session.initialize()
+                    tools_res = await session.list_tools()
+                    assert {t.name for t in tools_res.tools} == EXPECTED_TOOLS
+                    for tool in tools_res.tools:
+                        annotations = tool.model_dump(by_alias=True).get("annotations") or {}
+                        assert annotations.get("readOnlyHint") is True
+
+                    match_out = _assert_stdio_tool_result(
+                        await session.call_tool("corpus_match", {"sample_sha256": ACTIVE_SHA}),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert match_out["match_count"] == 1
+                    slice_out = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "evidence_slice",
+                            {"sample_sha256": ACTIVE_SHA, "evidence_id": EVIDENCE_ID},
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert slice_out["report_bytes_sha256"] == fixture_meta["active_report_digest"]
+                    claims_out = _assert_stdio_tool_result(
+                        await session.call_tool("blocked_claims", {"sample_sha256": ACTIVE_SHA}),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert claims_out["blocked_claims"] == [
+                        "runtime_contact_observed",
+                        "static_endpoint_exhaustive",
+                    ]
+                    layers_out = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "five_layer_attribution", {"sample_sha256": ACTIVE_SHA}
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert layers_out["target_count"] == 1
+
+                    roles_out = _assert_stdio_tool_result(
+                        await session.call_tool("provider_roles", {"sample_sha256": ACTIVE_SHA}),
+                        expected_status="unavailable",
+                        corpus_root=corpus_dir,
+                    )
+                    assert set(roles_out) == {"status", "reason"}
+                    assert "matching fxapk checkout" in roles_out["reason"]
+                    _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "provider_roles", {"sample_sha256": ACTIVE_SHA, "role": "origin"}
+                        ),
+                        expected_status="invalid_query",
+                        corpus_root=corpus_dir,
+                    )
+
+    asyncio.run(_exercise())
+    _assert_no_text_leaks(
+        stderr_path.read_text(encoding="utf-8", errors="replace"),
+        corpus_root=corpus_dir,
+    )
+    assert _snapshot_tree(corpus_dir) == before

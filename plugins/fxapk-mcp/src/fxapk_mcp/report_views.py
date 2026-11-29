@@ -27,6 +27,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from fxapk.core import provider_review as _provider_review
 from fxapk.core.closure.layers import (
     CLOSURE_COMPLETE,
     CLOSURE_FAILED,
@@ -35,11 +36,6 @@ from fxapk.core.closure.layers import (
 )
 from fxapk.core.models import EvidenceScope
 from fxapk.core.provider_review import ROLES as PROVIDER_ROLES
-from fxapk.core.provider_review import (
-    catalog_providers,
-    load_provider_subpoena_catalog,
-    observed_catalog_roles,
-)
 from fxapk.core.visibility import (
     PERSISTED_VISIBILITY_INVALID_NOTE,
     VIS_UNKNOWN,
@@ -124,6 +120,26 @@ _ALLOWED_TARGET_KINDS = frozenset({"url", "domain", "ip"})
 _ALLOWED_ORIGIN_STATUSES = frozenset({CLOSURE_COMPLETE, "missing", "not_applicable"})
 _ALLOWED_GAP_CODES = frozenset((*LAYER_NAMES, "origin", "resolved_ip_limit"))
 _ALLOWED_RELATIONSHIP_STATUSES = frozenset({"supported_by_layer_evidence", "candidate", "unknown"})
+
+#: Provider catalog API added after fxapk v2.1.0; resolved on demand so older
+#: installed cores still start and serve the other four tools.
+_CATALOG_API_NAMES = ("load_provider_subpoena_catalog", "catalog_providers", "observed_catalog_roles")
+_CATALOG_API_UNAVAILABLE = {
+    "status": "unavailable",
+    "reason": "installed fxapk core lacks provider catalog API; use a matching fxapk checkout",
+}
+
+
+def _catalog_api() -> tuple[Any, Any, Any] | None:
+    """Return the core catalog functions, or ``None`` when the installed core predates them."""
+    load_name, providers_name, roles_name = _CATALOG_API_NAMES
+    load_catalog: Any = getattr(_provider_review, load_name, None)
+    catalog_providers: Any = getattr(_provider_review, providers_name, None)
+    observed_roles: Any = getattr(_provider_review, roles_name, None)
+    if not (callable(load_catalog) and callable(catalog_providers) and callable(observed_roles)):
+        return None
+    return (load_catalog, catalog_providers, observed_roles)
+
 
 _KNOWN_PROVIDER_ROLES = frozenset(PROVIDER_ROLES)
 _REQUIRED_IDENTIFIERS = (
@@ -799,11 +815,15 @@ def project_provider_roles(
 ) -> dict[str, Any]:
     """Pure projection of catalog providers positively observed per endpoint attribution.
 
-    Uses :func:`observed_catalog_roles` (own-layer name match only). An edge
+    Uses the core ``observed_catalog_roles`` (own-layer name match only). An edge
     observation never implies hosting/origin; a hosting observation is the
     hosting layer, not a verified origin; neither establishes the operator.
     Endpoints with attribution but no observed catalog provider stay ``unknown``.
     """
+    api = _catalog_api()
+    if api is None:
+        return dict(_CATALOG_API_UNAVAILABLE)
+    observed_catalog_roles = api[2]
     endpoints = report.get("endpoints")
     if not isinstance(endpoints, list):
         return {"status": "unavailable", "reason": "endpoint attribution missing"}
@@ -912,6 +932,10 @@ def provider_roles(
     if compact_flag is None:
         return {"status": "invalid_query", "reason": "invalid compact"}
 
+    api = _catalog_api()
+    if api is None:
+        return dict(_CATALOG_API_UNAVAILABLE)
+    load_provider_subpoena_catalog, catalog_providers, _ = api
     catalog = load_provider_subpoena_catalog()
     if catalog.get("load_error"):
         return {"status": "unavailable", "reason": "provider catalog unavailable"}
