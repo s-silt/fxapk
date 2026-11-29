@@ -466,16 +466,21 @@ def _name_matches(name: object, keywords: Sequence[Any]) -> bool:
     return isinstance(name, str) and bool(name.strip()) and bool(_keyword_hits(name, keywords))
 
 
-_NON_HOSTING_ROW_ROLES = frozenset({"cdn", "proxy", "waf", "edge", "edge_provider",
-                                    "reverse_proxy"})
+#: Positively recognised host role/category pairs as emitted by
+#: ``attribution._hosting_provider``. CDN/security_proxy and unknown values never qualify.
+_HOSTING_ROLE_BY_CATEGORY = {"cloud": "cloud_host", "idc": "idc_host",
+                             "hosting_reseller": "hosting_reseller"}
 _SHARED_HOSTING_SIGNALS = frozenset({"origin_asn_category"})
 
 
 def _independent_hosting_row(hosting: Mapping[str, Any]) -> bool:
-    """Hosting row carries evidence beyond the shared origin-ASN label and is not a CDN/proxy row.
+    """Hosting row is an explicitly recognised host layer with corroborating evidence.
 
-    Legacy rows without ``matched_signals``, malformed signal lists, ASN-only rows and rows
-    explicitly categorised as CDN/proxy/edge (``category``/``role``) never admit hosting.
+    Fail closed: ``category`` and ``role`` MUST both be present and form a recognised
+    cloud/IDC/hosting-reseller pair; CDN, proxy, ``security_proxy``, unknown, malformed or
+    conflicting values (including any plural ``categories``/``roles`` disagreeing) never
+    admit hosting. Legacy rows without ``matched_signals``, malformed signal lists and
+    ASN-only rows never admit hosting either.
     """
     signals = hosting.get("matched_signals")
     if not isinstance(signals, list) or not signals:
@@ -484,11 +489,19 @@ def _independent_hosting_row(hosting: Mapping[str, Any]) -> bool:
         return False
     if not any(s not in _SHARED_HOSTING_SIGNALS for s in signals):
         return False
-    for field in ("category", "role", "categories", "roles"):
-        value = hosting.get(field)
-        values = value if isinstance(value, (list, tuple)) else [value]
-        if any(isinstance(v, str) and v.strip().lower() in _NON_HOSTING_ROW_ROLES
-               for v in values):
+    category, role = hosting.get("category"), hosting.get("role")
+    if not isinstance(category, str) or not isinstance(role, str):
+        return False
+    category, role = category.strip().lower(), role.strip().lower()
+    if _HOSTING_ROLE_BY_CATEGORY.get(category) != role:
+        return False
+    for field, expected in (("categories", category), ("roles", role)):
+        if field not in hosting:
+            continue
+        values = hosting[field]
+        if not isinstance(values, (list, tuple)) or not values:
+            return False
+        if not all(isinstance(v, str) and v.strip().lower() == expected for v in values):
             return False
     return True
 
