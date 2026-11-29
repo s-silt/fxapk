@@ -402,3 +402,59 @@ def test_exclusive_create_and_stamp_fail_closed_on_existing_foreign_db(
         conn.close()
 
     assert _sha256_file(db_path) == before_sha
+
+
+def _snapshot_corpus_tree(root: Path) -> dict[str, bytes | None]:
+    return {
+        p.relative_to(root).as_posix(): (p.read_bytes() if p.is_file() else None)
+        for p in sorted(root.rglob("*"))
+    }
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+def test_readonly_reconcile_and_verify_reports_leave_cold_corpus_unchanged(
+    tmp_path: Path,
+) -> None:
+    root = _require_private_local_dir(tmp_path / "corpus")
+    _seed_corpus(root)
+    assert not corpus._derived_index_dir(root).exists()
+
+    inv_dir = tmp_path / "inventory"
+    inv_dir.mkdir()
+    report_file = inv_dir / "unique.report.json"
+    report_file.write_text(
+        _raw(_report(sha="c" * 64, package_name="com.example.gamma")),
+        encoding="utf-8",
+    )
+    inventory_file = inv_dir / "inventory.jsonl"
+    inventory_file.write_text(
+        json.dumps(
+            {"case_id": "case-gamma", "report_path": report_file.name},
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    before = _snapshot_corpus_tree(root)
+
+    plan = corpus.reconcile_inventory(root, inventory_file)
+    assert plan["applied"] is False
+    assert plan["added"] == 0
+    assert plan["case_bound"] == 0
+    assert plan["counts"]["missing_record"] == 1
+    assert len(plan["items"]) == 1
+    assert plan["items"][0]["status"] == "missing_record"
+    assert not corpus._derived_index_dir(root).exists()
+    assert _snapshot_corpus_tree(root) == before
+
+    verified = corpus.verify_reports(root)
+    assert verified["counts"] == {
+        "ok": 1,
+        "mismatch": 0,
+        "unverifiable": 1,
+        "missing": 0,
+        "orphan": 0,
+    }
+    assert not corpus._derived_index_dir(root).exists()
+    assert _snapshot_corpus_tree(root) == before

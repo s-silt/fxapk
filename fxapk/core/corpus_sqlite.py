@@ -937,9 +937,14 @@ def _validate_existing_cache_file(path: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _sidecar_paths(db_path: Path) -> tuple[Path, Path, Path]:
+def _sidecar_paths(db_path: Path) -> tuple[Path, Path, Path, Path]:
     base = os.fspath(db_path)
-    return db_path, Path(base + "-wal"), Path(base + "-shm")
+    return (
+        db_path,
+        Path(base + "-wal"),
+        Path(base + "-shm"),
+        Path(base + "-journal"),
+    )
 
 
 def _validate_cache_paths(cache_dir: Path, db_path: Path) -> tuple[bool, str]:

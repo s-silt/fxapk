@@ -2552,7 +2552,7 @@ def reconcile_inventory(
         package_id = row.get("package_id")
         if isinstance(package_id, str) and package_id:
             item["package_id"] = package_id
-        entries = load_materialized_manifest(root)
+        entries = load_materialized_manifest(root, use_derived_index=False)
         status, reason = _reconcile_record_status(
             root, entries, key, case_id, raw_bytes
         )
@@ -2575,7 +2575,7 @@ def reconcile_inventory(
             # no-write state.  This gives each final status a post-action
             # snapshot and prevents a concurrent quarantine/bind from being
             # reported from a stale hand-joined catalog/manifest pair.
-            entries = load_materialized_manifest(root)
+            entries = load_materialized_manifest(root, use_derived_index=False)
             status, reason = _reconcile_record_status(
                 root, entries, key, case_id, raw_bytes
             )
