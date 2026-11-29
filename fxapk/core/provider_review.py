@@ -7,6 +7,9 @@ an intermediate review worklist, not a formal report or a closure verdict.
 """
 from __future__ import annotations
 
+import functools
+import re
+
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -16,6 +19,8 @@ from fxapk.core.source_catalog import source_access_summary
 
 SCHEMA_VERSION = "provider-review-plan/1.0"
 MAX_TARGETS = 200
+#: Recipient/clue text longer than this is not keyword-interpreted at all.
+MAX_HINT_CHARS = 512
 ROLES = ("resource_holder", "origin_network", "hosting_provider", "edge_provider",
          "service_operator")
 SOURCE_FAMILIES = {
@@ -268,3 +273,306 @@ def build_source_worklist(plan: Mapping[str, Any], *, query_budget: int = 32) ->
             "network_requests": 0, "cost_budget_verified": False,
             "observation_time_review_required": True,
             "service_operator_requires_authorized_first_party_review": True}
+
+
+# ---------------------------------------------------------------------------
+# Offline provider evidence request directory (rules/provider_subpoena_catalog.yaml).
+# Purely offline lookups: no network, no automatic submission, no credentials.
+# ---------------------------------------------------------------------------
+
+#: Valid infrastructure roles; IM/SMS/payment services carry no infrastructure role.
+_CATALOG_ROLES = frozenset({"hosting_provider", "edge_provider"})
+_CATALOG_CATEGORIES = frozenset({
+    "cloud", "cdn", "idc", "dns", "object_storage", "im", "sms", "payment",
+})
+#: Reference kinds; anything else is treated as public policy only.
+_REFERENCE_KINDS = frozenset({"law_enforcement_guidelines", "public_policy"})
+_EDGE_TEMPLATE = "cdn_edge"
+_HOSTING_TEMPLATE = "cloud_tenant"
+
+
+def load_provider_subpoena_catalog() -> dict[str, Any]:
+    """Load the offline provider evidence request directory; bad shape -> empty entries.
+
+    The catalog never supplies contacts or legal entities for unverified leads:
+    those entries must fall back to the generic evidence templates and manual
+    verification of the actual intake channel before any letter is sent.
+    """
+    from fxapk.core.registry import load_rules
+
+    data = load_rules("provider_subpoena_catalog")
+    if not isinstance(data, dict) or data.get("kind") != "provider_subpoena_catalog":
+        return {"schema_version": 1, "kind": "provider_subpoena_catalog",
+                "providers": [], "generic_templates": {}, "load_error": True}
+    return data
+
+
+def catalog_providers(catalog: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Validate and return provider entries; invalid entries dropped, never raised."""
+    cat = dict(load_provider_subpoena_catalog() if catalog is None else catalog)
+    raw = cat.get("providers")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("provider_id"), str):
+            continue
+        roles = [r for r in (entry.get("roles") or [])
+                 if isinstance(r, str) and r in _CATALOG_ROLES]
+        categories = [c for c in (entry.get("categories") or [])
+                      if isinstance(c, str) and c in _CATALOG_CATEGORIES]
+        if not categories:
+            continue
+        intake = entry.get("intake")
+        if not isinstance(intake, dict):
+            intake = {"status": "unverified_lead"}
+        status = intake.get("status")
+        if status not in {"verified_official", "unverified_lead"}:
+            status = "unverified_lead"
+        references = []
+        if status == "verified_official":
+            for ref in intake.get("references") or []:
+                # 离线书目参考：只认 publisher + title + reviewed_on 三者齐全的条目，
+                # **不接受 URL**（不内嵌、不重构生产链接——扫描器不留豁免）。缺任一项
+                # 或带 url 的一律降格，绝不默不作声地当已核验保留。
+                if (isinstance(ref, dict) and isinstance(ref.get("publisher"), str)
+                        and ref["publisher"].strip()
+                        and isinstance(ref.get("title"), str) and ref["title"].strip()
+                        and isinstance(ref.get("reviewed_on"), str) and ref["reviewed_on"].strip()
+                        and not ref.get("url")):
+                    kind = ref.get("kind")
+                    references.append({"publisher": ref["publisher"].strip(),
+                                       "title": ref["title"].strip(),
+                                       "reviewed_on": ref["reviewed_on"].strip(),
+                                       "kind": kind if kind in _REFERENCE_KINDS
+                                       else "public_policy"})
+            if not references:
+                status = "unverified_lead"
+        template_key = entry.get("evidence_template")
+        keywords = [k.strip() for k in (entry.get("match_keywords") or [])
+                    if isinstance(k, str) and k.strip()]
+        # Edge-identity aliases: only ever select the edge role (never hosting/origin).
+        edge_keywords = ([k.strip() for k in (entry.get("edge_keywords") or [])
+                          if isinstance(k, str) and k.strip()]
+                         if "edge_provider" in roles else [])
+        out.append({"provider_id": entry["provider_id"],
+                    "name": entry.get("name") if isinstance(entry.get("name"), str) else entry["provider_id"],
+                    "market": entry.get("market") if entry.get("market") in {"domestic", "international"} else "unknown",
+                    "categories": categories, "roles": roles,
+                    "match_keywords": keywords,
+                    "edge_keywords": edge_keywords,
+                    "intake_status": status,
+                    "references": references,
+                    "evidence_template": template_key if isinstance(template_key, str) else ""})
+    return out
+
+
+def generic_evidence_template(template_key: str,
+                              catalog: Mapping[str, Any] | None = None) -> list[str]:
+    """Return the generic evidence-to-request items for a template key; unknown -> []."""
+    cat = dict(load_provider_subpoena_catalog() if catalog is None else catalog)
+    templates = cat.get("generic_templates")
+    if not isinstance(templates, dict):
+        return []
+    block = templates.get(template_key)
+    if not isinstance(block, dict):
+        return []
+    items = block.get("evidence_to_request")
+    return [str(i) for i in items if isinstance(i, str) and i.strip()] if isinstance(items, list) else []
+
+
+_ASCII_KEYWORD = re.compile(r"[a-z0-9]+(?:[ ]+[a-z0-9]+)*")
+_HOST_SUFFIXES = r"(?:com\.cn|com|net|cn)"
+
+
+@functools.lru_cache(maxsize=512)
+def _keyword_pattern(keyword: str) -> re.Pattern[str] | None:
+    """Conservative matcher: standalone token, or exact registrable domain label.
+
+    ASCII tokens must not touch letters, digits, ``.``, ``-`` or ``_`` (so ``laws`` and
+    ``aws.example.test`` never select AWS); a keyword is also accepted as the label right
+    before a public suffix (``host.<keyword>.com``). Non-ASCII aliases only need non-ASCII-
+    alphanumeric neighbours. Unsupported keyword shapes never match.
+    """
+    kw = keyword.strip().lower()
+    if not kw:
+        return None
+    if kw.isascii():
+        if not _ASCII_KEYWORD.fullmatch(kw):
+            return None
+        body = r"\s+".join(re.escape(w) for w in kw.split())
+        token = rf"(?<![a-z0-9._-]){body}(?![a-z0-9_-]|\.[a-z0-9])"
+        if " " in kw:
+            return re.compile(token)
+        label = rf"(?:(?<![a-z0-9._-])|(?<=[a-z0-9-]\.)){body}\.{_HOST_SUFFIXES}(?![a-z0-9._-])"
+        return re.compile(rf"{token}|{label}")
+    return re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])")
+
+
+def _keyword_hits(text: str, keywords: Sequence[Any]) -> list[str]:
+    lowered = text.lower()
+    hits = []
+    for k in keywords:
+        pattern = _keyword_pattern(k) if isinstance(k, str) else None
+        if pattern is not None and pattern.search(lowered):
+            hits.append(k)
+    return hits
+
+
+def match_catalog_providers(text: str,
+                            catalog: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Match redacted cloud clue text (org/ASN/hostname fragments) to catalog entries.
+
+    Keyword match is a candidate hint only: edge stays distinct from origin, and no
+    entry here is ever the service operator. Deterministic, offline, case-insensitive,
+    token/domain-label bounded (see ``_keyword_pattern``).
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    if len(text) > MAX_HINT_CHARS:
+        # Overlong untrusted recipient text: never interpret a truncated, ambiguous
+        # fragment as provider evidence.
+        return []
+    lowered = text.lower()
+    entries = catalog_providers(catalog)
+    spans: list[list[tuple[str, list[tuple[int, int]]]]] = []
+    for entry in entries:
+        per = []
+        for k in [*entry["match_keywords"], *entry.get("edge_keywords", [])]:
+            pattern = _keyword_pattern(k)
+            found = [m.span() for m in pattern.finditer(lowered)] if pattern else []
+            if found:
+                per.append((k, found))
+        spans.append(per)
+    # Overlapping aliases (腾讯云 inside 腾讯云通信): a keyword whose every occurrence lies
+    # inside a longer alias hit of another entry is not its own evidence.
+    out = []
+    for i, entry in enumerate(entries):
+        others = [s for j, per in enumerate(spans) if j != i for _k, ss in per for s in ss]
+        hits = [k for k, ss in spans[i]
+                if any(not any(o[0] <= a and b <= o[1] and o[1] - o[0] > b - a
+                               for o in others) for a, b in ss)]
+        if hits:
+            matched = {**entry, "matched_keywords": sorted(hits)}
+            if not set(hits) & set(entry["match_keywords"]):
+                # Only an edge-identity alias hit: candidate edge role only.
+                matched["roles"] = ["edge_provider"]
+            out.append(matched)
+    return out
+
+
+def _name_matches(name: object, keywords: Sequence[Any]) -> bool:
+    """层名是否关键字命中该条目。未知名/空名/非串 → False（未观测，绝不按名字猜测）。"""
+    return isinstance(name, str) and bool(name.strip()) and bool(_keyword_hits(name, keywords))
+
+
+#: Positively recognised host role/category pairs as emitted by
+#: ``attribution._hosting_provider``. CDN/security_proxy and unknown values never qualify.
+_HOSTING_ROLE_BY_CATEGORY = {"cloud": "cloud_host", "idc": "idc_host",
+                             "hosting_reseller": "hosting_reseller"}
+_SHARED_HOSTING_SIGNALS = frozenset({"origin_asn_category"})
+
+
+def _independent_hosting_row(hosting: Mapping[str, Any]) -> bool:
+    """Hosting row is an explicitly recognised host layer with corroborating evidence.
+
+    Fail closed: ``category`` and ``role`` MUST both be present and form a recognised
+    cloud/IDC/hosting-reseller pair; CDN, proxy, ``security_proxy``, unknown, malformed or
+    conflicting values (including any plural ``categories``/``roles`` disagreeing) never
+    admit hosting. Legacy rows without ``matched_signals``, malformed signal lists and
+    ASN-only rows never admit hosting either.
+    """
+    signals = hosting.get("matched_signals")
+    if not isinstance(signals, list) or not signals:
+        return False
+    if not all(isinstance(s, str) and s for s in signals):
+        return False
+    if not any(s not in _SHARED_HOSTING_SIGNALS for s in signals):
+        return False
+    category, role = hosting.get("category"), hosting.get("role")
+    if not isinstance(category, str) or not isinstance(role, str):
+        return False
+    category, role = category.strip().lower(), role.strip().lower()
+    if _HOSTING_ROLE_BY_CATEGORY.get(category) != role:
+        return False
+    for field, expected in (("categories", category), ("roles", role)):
+        if field not in hosting:
+            continue
+        values = hosting[field]
+        if not isinstance(values, (list, tuple)) or not values:
+            return False
+        if not all(isinstance(v, str) and v.strip().lower() == expected for v in values):
+            return False
+    return True
+
+
+def observed_catalog_roles(entry: Mapping[str, Any],
+                           attribution: Mapping[str, Any] | None) -> list[str]:
+    """Roles positively observed for ``entry`` in projected (redacted) attribution layers.
+
+    Only the role's own layer name counts: an edge-layer match yields edge only and never
+    implies hosting/origin or operator. The domain-level projection ``domain_edge_provider``
+    counts for the edge role even when ``ips`` is empty: the report already projected it
+    from offline evidence (CNAME chain / distribution label), so an IP-less domain still
+    reads as edge-observed. Pure shared-network evidence is never an observation here:
+    a hosting layer whose only matched signal is the origin ASN category
+    (``matched_signals == ["origin_asn_category"]``) and an unnamed or fronting-fingerprint-
+    only edge candidate (``name is None`` / ``tier == "clustered"``) do not count.
+    Shared signals (JA4 etc.) are never read here, and nothing promotes a provider
+    to operator.
+    """
+    att = _mapping(attribution)
+    if not att:
+        return []
+    keywords = entry.get("match_keywords") or []
+    edge_keywords = [*keywords, *(entry.get("edge_keywords") or [])]
+    roles = entry.get("roles") or []
+    found: set[str] = set()
+    # Domain-level edge: already projected offline (CloudFront CNAME / tenant distribution
+    # label). Requires no per-IP rows; an IP-less domain with this projection is edge-observed.
+    dep = _mapping(att.get("domain_edge_provider"))
+    if ("edge_provider" in roles and dep.get("name")
+            and _name_matches(dep.get("name"), edge_keywords)):
+        found.add("edge_provider")
+    ips = att.get("ips")
+    for layer in ips if isinstance(ips, list) else []:
+        if not isinstance(layer, Mapping):
+            continue
+        edge = _mapping(layer.get("edge_provider"))
+        # Unnamed edge (fronting fingerprint only, tier clustered) is not a named observation.
+        if ("edge_provider" in roles and edge.get("name")
+                and _name_matches(edge.get("name"), edge_keywords)):
+            found.add("edge_provider")
+        hosting = _mapping(layer.get("hosting_provider"))
+        if ("hosting_provider" in roles and hosting.get("name")
+                and _name_matches(hosting.get("name"), keywords)
+                and _independent_hosting_row(hosting)):
+            found.add("hosting_provider")
+    return [r for r in ("edge_provider", "hosting_provider") if r in found]
+
+
+def catalog_request_route(entry: Mapping[str, Any],
+                          attribution: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Pick evidence templates per positively observed role; else an unknown candidate route.
+
+    ``route``: ``service`` (no infrastructure role), ``observed`` or ``unknown_candidate``.
+    ``templates`` is a list of ``(role, template_key)``; role ``None`` for service entries.
+    """
+    own = str(entry.get("evidence_template") or "")
+    roles = [r for r in entry.get("roles") or [] if r in _CATALOG_ROLES]
+    if not roles:
+        return {"route": "service", "roles": [], "templates": [(None, own)]}
+    hosting = own if own and own != _EDGE_TEMPLATE else _HOSTING_TEMPLATE
+
+    def key(role: str) -> str:
+        if role == "edge_provider":
+            return own if own in {_EDGE_TEMPLATE, "dns_operator"} else _EDGE_TEMPLATE
+        return hosting
+
+    observed = observed_catalog_roles(entry, attribution)
+    if observed:
+        return {"route": "observed", "roles": observed,
+                "templates": [(r, key(r)) for r in observed]}
+    ordered = [r for r in ("edge_provider", "hosting_provider") if r in roles]
+    return {"route": "unknown_candidate", "roles": ordered,
+            "templates": [(r, key(r)) for r in ordered]}

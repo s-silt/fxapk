@@ -29,6 +29,13 @@ from fxapk.core import infra
 from fxapk.core.evidence_scope import project_serialized_leads
 from fxapk.core.models import display_lead_category
 from fxapk.core.registry import load_rules
+from fxapk.core.provider_review import (
+    catalog_request_route,
+    observed_catalog_roles,
+    generic_evidence_template,
+    load_provider_subpoena_catalog,
+    match_catalog_providers,
+)
 from fxapk.core.restore import restore_index, restored_sources_for
 
 logger = logging.getLogger(__name__)
@@ -117,6 +124,142 @@ MANUAL_RESTORE_WARNING: str = spans_to_markdown(MANUAL_RESTORE_WARNING_SPANS)
 def manual_restore_warning(sources: list[str]) -> str:
     """有放行来源则给出警示字句，否则空串。"""
     return MANUAL_RESTORE_WARNING if sources else ""
+
+# 厂商调证受理目录附录（fxapk/rules/provider_subpoena_catalog.yaml，离线、无网络）。
+#
+# ★纪律与墓碑/形态存疑同级：受理参考**只有两类状态**——已核验官方（带核验日期的公开
+#   文件/页面）与未核实线索。未核实的一律不给任何受理渠道字样，只出通用取证清单；受理渠道
+#   未知就是未知，编一个联系方式比没有更糟。目录里不存在法人实体字段，是有意的。
+# JA4 属低区分度共享信号，只作旁证，文书中绝不输出原始指纹值或据其得出的识别性结论。
+
+
+_CATALOG_ROLE_CN = {"edge_provider": "边缘/CDN（回源配置与边缘日志）",
+                    "hosting_provider": "托管/云租户"}
+
+
+#: 可展开云/CDN/DNS（基础设施角色）附录的线索类别。CONTACT / 注册商 / ICP 语境 /
+#: 凭据 / 签名 / 配方等类别永远不得附加基础设施附录；SDK_SERVICE / PAYMENT 等第三方
+#: 服务 lane 各自的 im/sms/payment 模板经 roles==[] 服务条目走自己的路，不受此门控。
+_INFRA_LEAD_CATEGORIES = frozenset({
+    "DOMAIN", "IP", "URL", "ADMIN_PANEL", "SELF_HOSTED_IM", "REMOTE_CONFIG",
+})
+#: 注册商受文前缀（leads.py 域名线索 where 的固定形态）；同串里可能用「；」并入 CDN 等其他受文，
+#: 须逐段判断：只出现在注册商段里的厂商不得因注册商身份展开基础设施附录。
+_REGISTRAR_PREFIX = "域名注册商"
+#: SDK_SERVICE 的 value 是 sdks.yaml 规则展示名；sms 类规则名一律带「短信」或 SMS 字样。
+_SMS_LABEL = re.compile(r"短信|(?<![a-z0-9])sms(?![a-z0-9])", re.IGNORECASE)
+_SMS_ROUTE: dict[str, Any] = {"route": "service", "roles": [], "templates": [(None, "sms_channel")]}
+
+
+def _non_registrar_text(recipient: str) -> str:
+    """受文按「；」分段后去掉注册商段，剩余段落即独立受文（可能为空）。"""
+    return "；".join(s for s in recipient.split("；")
+                    if not s.strip().startswith(_REGISTRAR_PREFIX))
+
+
+def _letter_catalog() -> dict[str, Any]:
+    """每次套打只载一次目录（含 bad-shape 容错），供 match/route/template 全链复用。"""
+    return load_provider_subpoena_catalog()
+
+def catalog_appendix_lines(hint_text: str,
+                           attribution: dict[str, Any] | None = None,
+                           catalog: dict[str, Any] | None = None,
+                           allow_infra: bool = True,
+                           sms_service: bool = False) -> list[str]:
+    """按受文机关文本离线匹配厂商受理目录，输出文书附录行；无匹配 → 空 list。
+
+    只引用：已核验官方出版物的**离线书目**（publisher/title/reviewed_on，不内嵌、不重构
+    链接）或通用取证清单。绝不编造受理渠道、实体或日期；边缘厂商与源站/运营者严格分层，
+    附录里显式写出该厂商不支撑运营者认定。
+    ``attribution`` 为已投影脱敏的五层归因：只有该厂商在某层被正向观测到才按该角色出清单，
+    否则保留「角色未确定」的候选路线；JA4 等共享信号不参与路线判定。
+    ★hint_text **只含受文机关**：Lead.subject 多为注册人/备案主体（常是个人或母品牌公司），
+    拿它做关键字会把注册人特征误读成基础设施证据—— registrar/ICP/CONTACT 类线索因此
+    绝不该附加任何云/CDN 附录。
+    注册商段（「域名注册商」前缀，按「；」分段）：只在注册商段命中、未在其他受文段命中的
+    条目，仅保留同域归因里被独立正向观测到角色的基础设施条目（注册商身份本身不是云/CDN
+    角色证据，Cloudflare 亦然）；其他段明确列出的 CDN 等受文照常保留。
+    ``sms_service``：已识别的短信 SDK 线索——只保留目录里带 sms 类别的条目，并且只出短信
+    通道清单，既不出基础设施清单也不当作其他服务。
+    """
+    matches = match_catalog_providers(hint_text, catalog)
+    if sms_service:
+        matches = [m for m in matches if "sms" in m.get("categories", [])]
+    elif not allow_infra:
+        # 非基础设施语境（CONTACT / 注册商 / ICP / 凭据等线索）：云/CDN/DNS 附录整类不展开，
+        # IM/短信/支付等**服务接入方**条目不受影响——它们本就按自己的服务模板出函。
+        matches = [m for m in matches if not m.get("roles")]
+    else:
+        independent = {m.get("provider_id")
+                       for m in match_catalog_providers(_non_registrar_text(hint_text), catalog)}
+        matches = [m for m in matches
+                   if m.get("provider_id") in independent
+                   or (m.get("roles") and observed_catalog_roles(m, attribution))]
+    if not matches:
+        return []
+    lines: list[str] = ["## 厂商调证受理参考（离线目录，经授权人员人工审核后引用）", ""]
+    for entry in matches:
+        name = _md_safe(entry.get("name") or entry.get("provider_id") or "")
+        lines.append(f"### {name}")
+        lines.append("")
+        route = _SMS_ROUTE if sms_service else catalog_request_route(entry, attribution)
+        if entry.get("roles") and not sms_service:
+            roles = "、".join(entry["roles"])
+            lines.append(
+                f"- 基础设施角色（候选）：{roles}——边缘/托管角色**不等于** App 实际运营者；"
+                "运营者认定须另有第一方证据。"
+            )
+            if route["route"] == "observed":
+                seen = "、".join(_CATALOG_ROLE_CN[r] for r in route["roles"])
+                lines.append(
+                    f"- 归属链已观测角色：{seen}。仅按已观测角色出清单；"
+                    "边缘证据不推断源站/托管方，也不推断运营者。"
+                )
+            else:
+                lines.append(
+                    "- 角色**未确定**（候选路线）：归属链未正向观测到该厂商承担的具体角色，"
+                    "以下候选清单须先核实角色再裁剪；JA4 等共享指纹不用于确定路线。"
+                )
+        refs = entry.get("references") or []
+        if entry.get("intake_status") == "verified_official" and refs:
+            guides = [r for r in refs if r.get("kind") == "law_enforcement_guidelines"]
+            policies = [r for r in refs if r.get("kind") != "law_enforcement_guidelines"]
+            if guides:
+                lines.append("- 已核验官方受理参考（厂商公开的政府/监管部门数据请求指南，离线书目、不含链接）：")
+                for ref in guides:
+                    lines.append(
+                        f"  - {ref['title']}（{ref['publisher']}，核验日期 {ref['reviewed_on']}）"
+                    )
+            if policies:
+                lines.append(
+                    "- 官方政策参考（仅公开政策出版物书目，**不证明**已核验的服务受理渠道或法律授权；"
+                    "本工具不内嵌、不重构链接）："
+                )
+                for ref in policies:
+                    lines.append(
+                        f"  - {ref['title']}（{ref['publisher']}，核验日期 {ref['reviewed_on']}）"
+                    )
+        else:
+            lines.append(
+                "- 受理渠道**未核实**：本工具不掌握该厂商已核验的调证受理渠道，"
+                "发函前请经授权人员依法人工审核受理主体与渠道；以下为通用取证清单。"
+            )
+        for role, key in route["templates"]:
+            items = generic_evidence_template(str(key or ""), catalog)
+            if not items:
+                continue
+            label = f"·{_CATALOG_ROLE_CN[role]}" if role else ""
+            lines.append(f"- 通用取证清单{label}（按类别套用，须按个案裁剪）：")
+            for item in items:
+                lines.append(f"  - {_md_collapse(item)}")
+        lines.append("")
+    lines.append(
+        "> 说明：以上匹配仅按归属文本关键字离线命中，属候选提示而非认定；"
+        "JA4 类指纹为低区分度共享信号，不得单独作为调证对象认定依据。"
+        "实际受理渠道未知，以发函前核实为准；仅调取涉案时间段内个案最小必要字段。"
+    )
+    lines.append("")
+    return lines
 
 # SNI 伪装警示（见 Lead.sni_masquerade）。与形态存疑并列渲染在受文机关之前。
 #
@@ -345,7 +488,12 @@ def _attribution_index(report: dict[str, Any]) -> dict[tuple[str, str], dict[str
         if not (isinstance(value, str) and isinstance(enr, dict)):
             continue
         att = enr.get("attribution")
-        if not (isinstance(att, dict) and isinstance(att.get("ips"), list) and att["ips"]):
+        if not isinstance(att, dict):
+            continue
+        ips = att.get("ips")
+        # 仅域名级投影（CNAME/分发标签，ips 为空）同样是真归因，不得丢。
+        dep = att.get("domain_edge_provider")
+        if not ((isinstance(ips, list) and ips) or (isinstance(dep, dict) and dep.get("name"))):
             continue
         if isinstance(kind, str) and kind.strip():
             index[(kind.strip().lower(), infra.match_key(kind, value))] = att
@@ -596,6 +744,19 @@ def _lead_to_letter(
         masquerade_warning=masquerade_warning,
         manual_restore_warning=restore_warning,
     )
+    # 厂商受理目录附录：只按受文机关离线匹配（subject 多为注册人/备案主体，母品牌/人名
+    # 不是基础设施证据）；非基础设施类线索（CONTACT/凭据/签名等）不展开云/CDN/DNS 附录；
+    # 目录每次套打只载一次。
+    catalog_lines = catalog_appendix_lines(
+        recipient,
+        attribution if isinstance(attribution, dict) else None,
+        catalog=_letter_catalog(),
+        allow_infra=category.strip().upper() in _INFRA_LEAD_CATEGORIES,
+        sms_service=(category.strip().upper() == "SDK_SERVICE"
+                     and bool(_SMS_LABEL.search(target))),
+    )
+    if catalog_lines:
+        body_md = body_md.rstrip() + "\n\n" + "\n".join(catalog_lines).rstrip() + "\n"
     return {
         # 结构化回带：消费方不必去正文里捞这句（与 sni_masquerade 同理）。
         "manually_restored": restored_sources,
