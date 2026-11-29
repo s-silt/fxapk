@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlsplit
 
 from fxapk.analyzers._common import EndpointCollector
 from fxapk.analyzers.endpoints import EndpointsAnalyzer
-from fxapk.analyzers.web_evidence import MAX_FILES, _iter_text, coverage_meta_categories_for, coverage_meta_key
+from fxapk.analyzers.web_evidence import MAX_FILES, _iter_text, coverage_meta_categories_for
 from fxapk.core.json_contract import parse_finite_json_float, reject_nonfinite_json_constant
 from fxapk.core.json_io import loads_bounded
 from fxapk.core.models import AnalyzerResult, Evidence
@@ -141,11 +141,29 @@ def _web_ctx_is_small(ctx: "AnalysisContext") -> bool:
 
 
 def _apply_selection_gaps(result: AnalyzerResult, failed: int, truncated: bool) -> None:
+    # Literal HAR-only keys: the static meta contract attributes each write to web_har alone.
     if failed:
-        key = coverage_meta_key("web_har", "read_failed")
-        result.meta[key] = int(result.meta.get(key, 0)) + failed
+        result.meta["web_har_read_failed"] = int(result.meta.get("web_har_read_failed", 0)) + failed
     if truncated:
-        result.meta[coverage_meta_key("web_har", "files_truncated")] = True
+        result.meta["web_har_files_truncated"] = True
+
+
+def _restore_child_meta(result: AnalyzerResult, meta: dict[str, object]) -> None:
+    """Copy the child's ``_decode_har_raw`` meta field by field; these are all keys it can write."""
+    if "web_har_list_failed" in meta:
+        result.meta["web_har_list_failed"] = meta["web_har_list_failed"]
+    if "web_har_files_truncated" in meta:
+        result.meta["web_har_files_truncated"] = meta["web_har_files_truncated"]
+    if "web_har_read_failed" in meta:
+        result.meta["web_har_read_failed"] = meta["web_har_read_failed"]
+    if "web_har_content_truncated" in meta:
+        result.meta["web_har_content_truncated"] = meta["web_har_content_truncated"]
+    if "web_har_items_truncated" in meta:
+        result.meta["web_har_items_truncated"] = meta["web_har_items_truncated"]
+    if "web_har_records" in meta:
+        result.meta["web_har_records"] = meta["web_har_records"]
+    if "web_har_summary" in meta:
+        result.meta["web_har_summary"] = meta["web_har_summary"]
 
 
 def _decode_for_analysis(ctx: "AnalysisContext") -> tuple[AnalyzerResult, tuple[WebBodyInput, ...]]:
@@ -183,9 +201,8 @@ def _decode_for_analysis(ctx: "AnalysisContext") -> tuple[AnalyzerResult, tuple[
         result.meta["web_har_isolation"] = outcome.receipt
         return result, ()
     value = outcome.value
-    result = AnalyzerResult(
-        analyzer="web_har", endpoints=list(value.endpoints), meta=dict(value.meta), error=value.error,
-    )
+    result = AnalyzerResult(analyzer="web_har", endpoints=list(value.endpoints), error=value.error)
+    _restore_child_meta(result, dict(value.meta))
     _apply_selection_gaps(result, failed, truncated)
     result.meta["web_har_isolation"] = outcome.receipt
     return result, value.bodies
