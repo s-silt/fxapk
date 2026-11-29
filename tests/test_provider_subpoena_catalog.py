@@ -1,0 +1,249 @@
+"""Offline provider evidence request directory tests.
+
+Discipline under test: verified official references must carry review dates;
+unverified leads must never expose contacts, entities, or invented channels;
+edge stays distinct from origin/operator; JA4 is a low-specificity shared
+signal only. All fixtures use reserved example domains, no network.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from fxapk.core.provider_review import (
+    catalog_providers,
+    catalog_request_route,
+    generic_evidence_template,
+    load_provider_subpoena_catalog,
+    match_catalog_providers,
+)
+from fxapk.report.letters import build_letters, catalog_appendix_lines
+
+
+def _entry(pid: str) -> dict:
+    return next(e for e in catalog_providers() if e["provider_id"] == pid)
+
+
+def _attr(**layers: dict) -> dict:
+    return {"ips": [{"ip": "192.0.2.10", **layers}]}
+
+
+def test_catalog_loads_and_entries_are_valid() -> None:
+    entries = catalog_providers()
+    assert len(entries) >= 15, "catalog must cover the high-frequency provider set"
+    categories = set()
+    for entry in entries:
+        assert entry["provider_id"]
+        assert entry["categories"], entry["provider_id"]
+        categories.update(entry["categories"])
+        for role in entry["roles"]:
+            assert role in {"hosting_provider", "edge_provider"}
+    for required in {"cloud", "cdn", "dns", "object_storage", "im", "sms", "payment"}:
+        assert required in categories, f"missing category coverage: {required}"
+
+
+def test_verified_entries_carry_review_dates_and_urls() -> None:
+    verified = [e for e in catalog_providers() if e["intake_status"] == "verified_official"]
+    assert len(verified) >= 3, "AWS/Cloudflare/Microsoft verified references expected"
+    for entry in verified:
+        assert entry["references"], entry["provider_id"]
+        for ref in entry["references"]:
+            assert ref["url"].startswith("https://")
+            assert ref["reviewed_on"], "verified reference must carry its review date"
+
+
+def test_unverified_leads_expose_no_contact_or_reference() -> None:
+    unverified = [e for e in catalog_providers() if e["intake_status"] == "unverified_lead"]
+    assert unverified, "domestic providers must be present as unverified leads"
+    for entry in unverified:
+        assert entry["references"] == [], (
+            f"{entry['provider_id']}: unverified lead must not expose references"
+        )
+
+
+def test_tencent_and_huawei_policy_context_is_not_verified_intake() -> None:
+    for pid in ("tencent_cloud", "huawei_cloud"):
+        entry = next(e for e in catalog_providers() if e["provider_id"] == pid)
+        assert entry["intake_status"] == "unverified_lead"
+        assert entry["references"] == []
+
+
+def test_verified_reference_without_review_date_is_demoted() -> None:
+    fake_catalog = {
+        "kind": "provider_subpoena_catalog",
+        "providers": [{
+            "provider_id": "example_cloud",
+            "name": "Example Cloud",
+            "categories": ["cloud"],
+            "roles": ["hosting_provider"],
+            "intake": {"status": "verified_official", "references": [
+                {"title": "No date policy page", "url": "https://example.com/policy"},
+            ]},
+        }],
+    }
+    entries = catalog_providers(fake_catalog)
+    assert len(entries) == 1
+    assert entries[0]["intake_status"] == "unverified_lead"
+    assert entries[0]["references"] == []
+
+
+def test_non_infrastructure_roles_are_dropped() -> None:
+    fake_catalog = {
+        "kind": "provider_subpoena_catalog",
+        "providers": [{
+            "provider_id": "example_im",
+            "categories": ["im"],
+            "roles": ["service_operator", "edge_provider"],
+        }],
+    }
+    entries = catalog_providers(fake_catalog)
+    assert entries[0]["roles"] == ["edge_provider"], (
+        "service_operator must never survive validation"
+    )
+
+
+def test_generic_templates_exist_for_every_category_lane() -> None:
+    for key in ("cloud_tenant", "cdn_edge", "dns_operator", "im_saas",
+                "sms_channel", "payment_channel"):
+        items = generic_evidence_template(key)
+        assert len(items) >= 3, key
+    assert generic_evidence_template("nonexistent_template") == []
+
+
+def test_match_catalog_providers_is_offline_keyword_hint() -> None:
+    hits = match_catalog_providers("Shodan org: Tencent cloud computing (Beijing)")
+    assert any(h["provider_id"] == "tencent_cloud" for h in hits)
+    assert all("service_operator" not in h["roles"] for h in hits)
+    assert match_catalog_providers("") == []
+    assert match_catalog_providers("example.invalid unrelated text") == []
+
+
+def test_load_error_shape_returns_empty_entries() -> None:
+    cat = load_provider_subpoena_catalog()
+    assert cat.get("kind") == "provider_subpoena_catalog"
+    entries = catalog_providers({"providers": "not-a-list"})
+    assert entries == []
+
+
+def _letter_report(where: str, subject: str) -> dict:
+    return {
+        "meta": {},
+        "endpoints": [],
+        "leads": [{
+            "category": "IP",
+            "value": "192.0.2.10",
+            "advice": "建议调证",
+            "where_to_request": where,
+            "subject": subject,
+            "evidence_to_obtain": ["租户实名认证材料"],
+            "source_refs": [{
+                "source": "fixture",
+                "location": "fixture_member",
+                "evidence_id": "ev-fixture-0001",
+                "scope": "case_evidence",
+            }],
+        }],
+    }
+
+
+@pytest.mark.parametrize("hint,expect_name", [
+    ("腾讯云（待核）", "腾讯云"),
+    ("Cloudflare", "Cloudflare"),
+    # Display name passes through the existing safe Markdown escaping.
+    ("Amazon AWS 托管段", "Amazon Web Services \\(AWS\\)"),
+])
+def test_letter_appends_catalog_appendix(hint: str, expect_name: str) -> None:
+    letters = build_letters(_letter_report(hint, ""))
+    assert len(letters) == 1
+    body = letters[0]["body_md"]
+    assert "厂商调证受理参考" in body
+    assert expect_name in body
+
+
+def test_letter_appendix_verified_provider_lists_reference_with_date() -> None:
+    body = build_letters(_letter_report("Amazon AWS", ""))[0]["body_md"]
+    assert "已核验官方受理参考" in body
+    assert "https://d1.awsstatic.com/certifications/Amazon_LawEnforcement_Guidelines.pdf" in body
+    assert "核验日期" in body
+
+
+@pytest.mark.parametrize("hint", ["Cloudflare", "Microsoft Azure"])
+def test_policy_only_references_labeled_public_policy(hint: str) -> None:
+    body = build_letters(_letter_report(hint, ""))[0]["body_md"]
+    assert "官方公开政策参考" in body
+    assert "不证明**已核验的服务受理渠道或法律授权" in body
+    assert "已核验官方受理参考" not in body
+
+
+@pytest.mark.parametrize("pid,edge_name", [
+    ("aws", "Amazon CloudFront"),
+    ("microsoft_azure", "Azure CDN"),
+    ("tencent_cloud", "Tencent EdgeOne"),
+])
+def test_multi_role_edge_evidence_selects_cdn_edge_only(pid: str, edge_name: str) -> None:
+    attribution = _attr(edge_provider={"name": edge_name},
+                        hosting_provider={"name": "Example Hosting (example.net)"})
+    route = catalog_request_route(_entry(pid), attribution)
+    assert route["route"] == "observed"
+    assert route["templates"] == [("edge_provider", "cdn_edge")]
+    lines = "\n".join(catalog_appendix_lines(edge_name, attribution))
+    assert "回源" in lines
+    assert "资源实例" not in lines  # no hosting/origin request proposed from edge evidence
+    assert "不推断源站/托管方，也不推断运营者" in lines
+
+
+def test_multi_role_hosting_only_when_positively_observed() -> None:
+    route = catalog_request_route(_entry("aws"), _attr(hosting_provider={"name": "Amazon EC2"}))
+    assert route == {"route": "observed", "roles": ["hosting_provider"],
+                     "templates": [("hosting_provider", "cloud_tenant")]}
+
+
+def test_ambiguous_or_ja4_only_context_keeps_unknown_candidate_route() -> None:
+    ja4_only = _attr(tls={"ja4": "t13d_shared_fixture"}, ja4="t13d_shared_fixture")
+    for attribution in (None, ja4_only, _attr(edge_provider={"name": "Fastly"})):
+        route = catalog_request_route(_entry("aws"), attribution)
+        assert route["route"] == "unknown_candidate"
+        assert [r for r, _ in route["templates"]] == ["edge_provider", "hosting_provider"]
+    lines = "\n".join(catalog_appendix_lines("Amazon AWS", ja4_only))
+    assert "角色**未确定**（候选路线）" in lines
+    assert "t13d_shared_fixture" not in lines
+
+
+def test_route_never_attributes_service_operator() -> None:
+    attribution = _attr(edge_provider={"name": "Cloudflare"},
+                        service_operator={"name": "Cloudflare"})
+    for entry in catalog_providers():
+        route = catalog_request_route(entry, attribution)
+        assert "service_operator" not in route["roles"]
+    lines = "\n".join(catalog_appendix_lines("Cloudflare", attribution))
+    assert "运营者认定须另有第一方证据" in lines
+    assert "实际受理渠道未知" in lines and "最小必要字段" in lines
+
+
+def test_letter_appendix_unverified_provider_never_fabricates_channel() -> None:
+    letters = build_letters(_letter_report("腾讯云（待核）", ""))
+    body = letters[0]["body_md"]
+    assert "受理渠道**未核实**" in body
+    assert "通用取证清单" in body
+    # No invented contact anywhere: no mailto/tel/QQ-style channel tokens.
+    assert "@" not in body.split("厂商调证受理参考", 1)[1]
+    assert "已核验官方受理参考" not in body.split("腾讯云", 1)[1].split("###", 1)[0]
+
+
+def test_letter_appendix_marks_edge_not_operator() -> None:
+    letters = build_letters(_letter_report("Cloudflare", ""))
+    body = letters[0]["body_md"]
+    assert "不等于** App 实际运营者" in body or "不等于**" in body
+    assert "运营者认定须另有第一方证据" in body
+
+
+def test_letter_appendix_ja4_low_specificity_disclaimer() -> None:
+    letters = build_letters(_letter_report("阿里云", ""))
+    body = letters[0]["body_md"]
+    assert "低区分度共享信号" in body
+
+
+def test_letter_without_catalog_match_has_no_appendix() -> None:
+    letters = build_letters(_letter_report("某不知名 IDC（example.invalid）", "未知主体"))
+    assert len(letters) == 1
+    assert "厂商调证受理参考" not in letters[0]["body_md"]

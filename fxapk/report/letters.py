@@ -29,6 +29,11 @@ from fxapk.core import infra
 from fxapk.core.evidence_scope import project_serialized_leads
 from fxapk.core.models import display_lead_category
 from fxapk.core.registry import load_rules
+from fxapk.core.provider_review import (
+    catalog_request_route,
+    generic_evidence_template,
+    match_catalog_providers,
+)
 from fxapk.core.restore import restore_index, restored_sources_for
 
 logger = logging.getLogger(__name__)
@@ -117,6 +122,93 @@ MANUAL_RESTORE_WARNING: str = spans_to_markdown(MANUAL_RESTORE_WARNING_SPANS)
 def manual_restore_warning(sources: list[str]) -> str:
     """有放行来源则给出警示字句，否则空串。"""
     return MANUAL_RESTORE_WARNING if sources else ""
+
+# 厂商调证受理目录附录（fxapk/rules/provider_subpoena_catalog.yaml，离线、无网络）。
+#
+# ★纪律与墓碑/形态存疑同级：受理参考**只有两类状态**——已核验官方（带核验日期的公开
+#   文件/页面）与未核实线索。未核实的一律不给任何受理渠道字样，只出通用取证清单；受理渠道
+#   未知就是未知，编一个联系方式比没有更糟。目录里不存在法人实体字段，是有意的。
+# JA4 属低区分度共享信号，只作旁证，文书中绝不输出原始指纹值或据其得出的识别性结论。
+
+
+_CATALOG_ROLE_CN = {"edge_provider": "边缘/CDN（回源配置与边缘日志）",
+                    "hosting_provider": "托管/云租户"}
+
+
+def catalog_appendix_lines(hint_text: str,
+                           attribution: dict[str, Any] | None = None) -> list[str]:
+    """按受文机关/归属文本离线匹配厂商受理目录，输出文书附录行；无匹配 → 空 list。
+
+    只引用：已核验官方参考（带核验日期）或通用取证清单。绝不编造受理渠道、实体或日期；
+    边缘厂商与源站/运营者严格分层，附录里显式写出该厂商不支撑运营者认定。
+    ``attribution`` 为已投影脱敏的五层归因：只有该厂商在某层被正向观测到才按该角色出清单，
+    否则保留「角色未确定」的候选路线；JA4 等共享信号不参与路线判定。
+    """
+    matches = match_catalog_providers(hint_text)
+    if not matches:
+        return []
+    lines: list[str] = ["## 厂商调证受理参考（离线目录，办案人核实后引用）", ""]
+    for entry in matches:
+        name = _md_safe(entry.get("name") or entry.get("provider_id") or "")
+        lines.append(f"### {name}")
+        lines.append("")
+        route = catalog_request_route(entry, attribution)
+        if entry.get("roles"):
+            roles = "、".join(entry["roles"])
+            lines.append(
+                f"- 基础设施角色（候选）：{roles}——边缘/托管角色**不等于** App 实际运营者；"
+                "运营者认定须另有第一方证据。"
+            )
+            if route["route"] == "observed":
+                seen = "、".join(_CATALOG_ROLE_CN[r] for r in route["roles"])
+                lines.append(
+                    f"- 归属链已观测角色：{seen}。仅按已观测角色出清单；"
+                    "边缘证据不推断源站/托管方，也不推断运营者。"
+                )
+            else:
+                lines.append(
+                    "- 角色**未确定**（候选路线）：归属链未正向观测到该厂商承担的具体角色，"
+                    "以下候选清单须先核实角色再裁剪；JA4 等共享指纹不用于确定路线。"
+                )
+        refs = entry.get("references") or []
+        if entry.get("intake_status") == "verified_official" and refs:
+            guides = [r for r in refs if r.get("kind") == "law_enforcement_guidelines"]
+            policies = [r for r in refs if r.get("kind") != "law_enforcement_guidelines"]
+            if guides:
+                lines.append("- 已核验官方受理参考（厂商公开执法请求指南）：")
+                for ref in guides:
+                    lines.append(
+                        f"  - {ref['title']}（{ref['url']}，核验日期 {ref['reviewed_on']}）"
+                    )
+            if policies:
+                lines.append(
+                    "- 官方公开政策参考（仅公开政策，**不证明**已核验的服务受理渠道或法律授权）："
+                )
+                for ref in policies:
+                    lines.append(
+                        f"  - {ref['title']}（{ref['url']}，核验日期 {ref['reviewed_on']}）"
+                    )
+        else:
+            lines.append(
+                "- 受理渠道**未核实**：本工具不掌握该厂商已核验的调证受理渠道，"
+                "发函前请办案人依法核实受理主体与渠道；以下为通用取证清单。"
+            )
+        for role, key in route["templates"]:
+            items = generic_evidence_template(str(key or ""))
+            if not items:
+                continue
+            label = f"·{_CATALOG_ROLE_CN[role]}" if role else ""
+            lines.append(f"- 通用取证清单{label}（按类别套用，须按个案裁剪）：")
+            for item in items:
+                lines.append(f"  - {_md_collapse(item)}")
+        lines.append("")
+    lines.append(
+        "> 说明：以上匹配仅按归属文本关键字离线命中，属候选提示而非认定；"
+        "JA4 类指纹为低区分度共享信号，不得单独作为调证对象认定依据。"
+        "实际受理渠道未知，以发函前核实为准；仅调取涉案时间段内个案最小必要字段。"
+    )
+    lines.append("")
+    return lines
 
 # SNI 伪装警示（见 Lead.sni_masquerade）。与形态存疑并列渲染在受文机关之前。
 #
@@ -596,6 +688,13 @@ def _lead_to_letter(
         masquerade_warning=masquerade_warning,
         manual_restore_warning=restore_warning,
     )
+    # 厂商受理目录附录：按受文机关+归属文本离线匹配；未核实不编渠道，只出通用清单。
+    catalog_lines = catalog_appendix_lines(
+        f"{recipient} {subject}".strip(),
+        attribution if isinstance(attribution, dict) else None,
+    )
+    if catalog_lines:
+        body_md = body_md.rstrip() + "\n\n" + "\n".join(catalog_lines).rstrip() + "\n"
     return {
         # 结构化回带：消费方不必去正文里捞这句（与 sni_masquerade 同理）。
         "manually_restored": restored_sources,

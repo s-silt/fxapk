@@ -268,3 +268,168 @@ def build_source_worklist(plan: Mapping[str, Any], *, query_budget: int = 32) ->
             "network_requests": 0, "cost_budget_verified": False,
             "observation_time_review_required": True,
             "service_operator_requires_authorized_first_party_review": True}
+
+
+# ---------------------------------------------------------------------------
+# Offline provider evidence request directory (rules/provider_subpoena_catalog.yaml).
+# Purely offline lookups: no network, no automatic submission, no credentials.
+# ---------------------------------------------------------------------------
+
+#: Valid infrastructure roles; IM/SMS/payment services carry no infrastructure role.
+_CATALOG_ROLES = frozenset({"hosting_provider", "edge_provider"})
+_CATALOG_CATEGORIES = frozenset({
+    "cloud", "cdn", "idc", "dns", "object_storage", "im", "sms", "payment",
+})
+#: Reference kinds; anything else is treated as public policy only.
+_REFERENCE_KINDS = frozenset({"law_enforcement_guidelines", "public_policy"})
+_EDGE_TEMPLATE = "cdn_edge"
+_HOSTING_TEMPLATE = "cloud_tenant"
+
+
+def load_provider_subpoena_catalog() -> dict[str, Any]:
+    """Load the offline provider evidence request directory; bad shape -> empty entries.
+
+    The catalog never supplies contacts or legal entities for unverified leads:
+    those entries must fall back to the generic evidence templates and manual
+    verification of the actual intake channel before any letter is sent.
+    """
+    from fxapk.core.registry import load_rules
+
+    data = load_rules("provider_subpoena_catalog")
+    if not isinstance(data, dict) or data.get("kind") != "provider_subpoena_catalog":
+        return {"schema_version": 1, "kind": "provider_subpoena_catalog",
+                "providers": [], "generic_templates": {}, "load_error": True}
+    return data
+
+
+def catalog_providers(catalog: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Validate and return provider entries; invalid entries dropped, never raised."""
+    cat = dict(load_provider_subpoena_catalog() if catalog is None else catalog)
+    raw = cat.get("providers")
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        if not isinstance(entry, dict) or not isinstance(entry.get("provider_id"), str):
+            continue
+        roles = [r for r in (entry.get("roles") or [])
+                 if isinstance(r, str) and r in _CATALOG_ROLES]
+        categories = [c for c in (entry.get("categories") or [])
+                      if isinstance(c, str) and c in _CATALOG_CATEGORIES]
+        if not categories:
+            continue
+        intake = entry.get("intake")
+        if not isinstance(intake, dict):
+            intake = {"status": "unverified_lead"}
+        status = intake.get("status")
+        if status not in {"verified_official", "unverified_lead"}:
+            status = "unverified_lead"
+        references = []
+        if status == "verified_official":
+            for ref in intake.get("references") or []:
+                # A verified reference must carry its review date; anything missing a
+                # date is demoted to policy context, never silently kept as verified.
+                if (isinstance(ref, dict) and isinstance(ref.get("url"), str)
+                        and isinstance(ref.get("title"), str)
+                        and isinstance(ref.get("reviewed_on"), str) and ref["reviewed_on"]):
+                    kind = ref.get("kind")
+                    references.append({"title": ref["title"], "url": ref["url"],
+                                       "reviewed_on": ref["reviewed_on"],
+                                       "kind": kind if kind in _REFERENCE_KINDS
+                                       else "public_policy"})
+            if not references:
+                status = "unverified_lead"
+        keywords = [k for k in (entry.get("match_keywords") or []) if isinstance(k, str)]
+        template_key = entry.get("evidence_template")
+        out.append({"provider_id": entry["provider_id"],
+                    "name": entry.get("name") if isinstance(entry.get("name"), str) else entry["provider_id"],
+                    "market": entry.get("market") if entry.get("market") in {"domestic", "international"} else "unknown",
+                    "categories": categories, "roles": roles,
+                    "match_keywords": keywords,
+                    "intake_status": status,
+                    "references": references,
+                    "evidence_template": template_key if isinstance(template_key, str) else ""})
+    return out
+
+
+def generic_evidence_template(template_key: str,
+                              catalog: Mapping[str, Any] | None = None) -> list[str]:
+    """Return the generic evidence-to-request items for a template key; unknown -> []."""
+    cat = dict(load_provider_subpoena_catalog() if catalog is None else catalog)
+    templates = cat.get("generic_templates")
+    if not isinstance(templates, dict):
+        return []
+    block = templates.get(template_key)
+    if not isinstance(block, dict):
+        return []
+    items = block.get("evidence_to_request")
+    return [str(i) for i in items if isinstance(i, str) and i.strip()] if isinstance(items, list) else []
+
+
+def match_catalog_providers(text: str,
+                            catalog: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Match redacted cloud clue text (org/ASN/hostname fragments) to catalog entries.
+
+    Keyword match is a candidate hint only: edge stays distinct from origin, and no
+    entry here is ever the service operator. Deterministic, offline, case-insensitive.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return []
+    lowered = text.lower()
+    out = []
+    for entry in catalog_providers(catalog):
+        hits = [k for k in entry["match_keywords"] if k.lower() in lowered]
+        if hits:
+            out.append({**entry, "matched_keywords": sorted(hits)})
+    return out
+
+
+def observed_catalog_roles(entry: Mapping[str, Any],
+                           attribution: Mapping[str, Any] | None) -> list[str]:
+    """Roles positively observed for ``entry`` in projected (redacted) attribution layers.
+
+    Only the role's own layer name counts: an edge-layer match yields edge only and never
+    implies hosting/origin or operator. Shared signals (JA4 etc.) are never read here.
+    """
+    ips = _mapping(attribution).get("ips")
+    if not isinstance(ips, list):
+        return []
+    keywords = [k.lower() for k in entry.get("match_keywords") or [] if isinstance(k, str) and k]
+    roles = entry.get("roles") or []
+    found: set[str] = set()
+    for layer in ips:
+        if not isinstance(layer, Mapping):
+            continue
+        for role in ("edge_provider", "hosting_provider"):
+            name = _mapping(layer.get(role)).get("name")
+            if (role in roles and isinstance(name, str)
+                    and any(k in name.lower() for k in keywords)):
+                found.add(role)
+    return [r for r in ("edge_provider", "hosting_provider") if r in found]
+
+
+def catalog_request_route(entry: Mapping[str, Any],
+                          attribution: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Pick evidence templates per positively observed role; else an unknown candidate route.
+
+    ``route``: ``service`` (no infrastructure role), ``observed`` or ``unknown_candidate``.
+    ``templates`` is a list of ``(role, template_key)``; role ``None`` for service entries.
+    """
+    own = str(entry.get("evidence_template") or "")
+    roles = [r for r in entry.get("roles") or [] if r in _CATALOG_ROLES]
+    if not roles:
+        return {"route": "service", "roles": [], "templates": [(None, own)]}
+    hosting = own if own and own != _EDGE_TEMPLATE else _HOSTING_TEMPLATE
+
+    def key(role: str) -> str:
+        if role == "edge_provider":
+            return own if own in {_EDGE_TEMPLATE, "dns_operator"} else _EDGE_TEMPLATE
+        return hosting
+
+    observed = observed_catalog_roles(entry, attribution)
+    if observed:
+        return {"route": "observed", "roles": observed,
+                "templates": [(r, key(r)) for r in observed]}
+    ordered = [r for r in ("edge_provider", "hosting_provider") if r in roles]
+    return {"route": "unknown_candidate", "roles": ordered,
+            "templates": [(r, key(r)) for r in ordered]}
