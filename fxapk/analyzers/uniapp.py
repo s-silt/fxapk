@@ -163,6 +163,13 @@ def _segment_forms(seg: str) -> list[str] | None:
 def _sanitize_url_path(path: str) -> str:
     if not path:
         return ""
+    # Userinfo-like "@" or a nested scheme/authority marker anywhere in the path (literal
+    # or after bounded percent normalization) is ambiguous: mask the whole outer path.
+    whole_forms = _segment_forms(path)
+    if whole_forms is None or any(
+        marker in form for form in whole_forms for marker in ("@", "://", ":\\\\", ":/\\", ":\\/")
+    ):
+        return "/<redacted>"
     sanitized: list[str] = []
     redact_next = False
     for seg in path.split("/"):

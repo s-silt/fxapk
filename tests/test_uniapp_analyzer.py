@@ -953,4 +953,23 @@ def test_sanitize_url_path_redacts_ambiguous_and_colon_at_values(path: str) -> N
 
 
 def test_sanitize_url_path_keeps_ordinary_path() -> None:
-    assert uniapp_mod._sanitize_url_path("/api/v1:list/user@home") == "/api/v1:list/user@home"
+    assert uniapp_mod._sanitize_url_path("/api/v1:list/home") == "/api/v1:list/home"
+    assert uniapp_mod._sanitize_url_path("/api/v1:list/user@home") == "/<redacted>"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://safe.example.test/p/user:" + "SYNTH" + "MARK@x",
+        "https://safe.example.test/p/user%3ASYNTHMARK%40x",
+        "https://safe.example.test/go/https://u:" + "SYNTH" + "MARK@evil.example.test/",
+        "https://safe.example.test/go/https%253A%252F%252Fu%253ASYNTHMARK%2540evil.example.test",
+    ],
+)
+def test_sanitize_url_masks_path_userinfo_and_nested_url(url: str) -> None:
+    result = uniapp_mod._sanitize_url(url)
+    assert result is not None
+    sanitized, _scheme, host = result
+    assert host == "safe.example.test"
+    assert sanitized == "https://safe.example.test/<redacted>"
+    assert "SYNTH" + "MARK" not in json.dumps(result)
