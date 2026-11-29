@@ -1,0 +1,49 @@
+# fxapk-mcp
+
+Opt-in, self-contained, read-only MCP stdio server projecting the local fxapk
+analysis corpus to MCP hosts.
+
+## Exposed Tools
+
+Exactly four read-only tools are exposed (all annotated with `readOnlyHint=true`,
+`destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`):
+
+- `corpus_match`: match active corpus samples by exact `sample_sha256`,
+  `package_name`, and/or `passive_ja4`.
+- `evidence_slice`: return bounded, typed evidence metadata matching a 16-hex
+  `evidence_id` in one digest-verified active report (optional `report_bytes_sha256`).
+- `blocked_claims`: return known claim/source visibility codes from one active
+  report's `meta.visibility` (optional `report_bytes_sha256`).
+- `five_layer_attribution`: return five-layer closure statuses and fixed
+  provider request checklists for one active report (optional `report_bytes_sha256`).
+
+## Properties
+
+- Local stdio transport only (`transport="stdio"`, `subscriptions=False`). No
+  network listener, no transport choice, no resources, no prompts, no write tools.
+- The corpus root is required at startup (`--corpus-root`), owned by the person
+  launching the server. It is never a tool parameter, so an untrusted client
+  cannot redirect reads at arbitrary paths.
+- Direct bounded JSONL and archived-report reader: `manifest.jsonl`, catalog,
+  and digest-verified reports are read with strict byte and row caps. Zero
+  writes, no SQLite WAL access, no network access.
+- Path confinement: the corpus root must be an existing, user-owned directory.
+  Symlinks, reparse points, junctions, and UNC paths are refused at startup and
+  per-file. No reads outside the resolved root.
+- Allowlist-only projections: tools return only narrow typed metadata and fixed
+  diagnostic statuses (`invalid_query` / `unavailable`). Never raw paths, never
+  raw secret/config values, never raw exception payloads or tracebacks.
+
+## Installation & Usage
+
+`fxapk-mcp` is an optional standalone plugin that requires a compatible `fxapk`
+core installation (`fxapk>=2.0.6,<3`). From a compatible `fxapk` repository
+checkout:
+
+```
+pip install -e .
+pip install -e plugins/fxapk-mcp
+fxapk-mcp --corpus-root /path/to/corpus
+```
+
+Point an MCP host at the command as a stdio subprocess.
