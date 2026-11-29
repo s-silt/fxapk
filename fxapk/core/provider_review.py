@@ -7,6 +7,9 @@ an intermediate review worklist, not a formal report or a closure verdict.
 """
 from __future__ import annotations
 
+import functools
+import re
+
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -366,19 +369,57 @@ def generic_evidence_template(template_key: str,
     return [str(i) for i in items if isinstance(i, str) and i.strip()] if isinstance(items, list) else []
 
 
+_ASCII_KEYWORD = re.compile(r"[a-z0-9]+(?:[ ]+[a-z0-9]+)*")
+_HOST_SUFFIXES = r"(?:com\.cn|com|net|cn)"
+
+
+@functools.lru_cache(maxsize=512)
+def _keyword_pattern(keyword: str) -> re.Pattern[str] | None:
+    """Conservative matcher: standalone token, or exact registrable domain label.
+
+    ASCII tokens must not touch letters, digits, ``.``, ``-`` or ``_`` (so ``laws`` and
+    ``aws.example.test`` never select AWS); a keyword is also accepted as the label right
+    before a public suffix (``x.amazonaws.com``). Non-ASCII aliases only need non-ASCII-
+    alphanumeric neighbours. Unsupported keyword shapes never match.
+    """
+    kw = keyword.strip().lower()
+    if not kw:
+        return None
+    if kw.isascii():
+        if not _ASCII_KEYWORD.fullmatch(kw):
+            return None
+        body = r"\s+".join(re.escape(w) for w in kw.split())
+        token = rf"(?<![a-z0-9._-]){body}(?![a-z0-9_-]|\.[a-z0-9])"
+        if " " in kw:
+            return re.compile(token)
+        label = rf"(?:(?<![a-z0-9._-])|(?<=[a-z0-9-]\.)){body}\.{_HOST_SUFFIXES}(?![a-z0-9._-])"
+        return re.compile(rf"{token}|{label}")
+    return re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])")
+
+
+def _keyword_hits(text: str, keywords: Sequence[Any]) -> list[str]:
+    lowered = text.lower()
+    hits = []
+    for k in keywords:
+        pattern = _keyword_pattern(k) if isinstance(k, str) else None
+        if pattern is not None and pattern.search(lowered):
+            hits.append(k)
+    return hits
+
+
 def match_catalog_providers(text: str,
                             catalog: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Match redacted cloud clue text (org/ASN/hostname fragments) to catalog entries.
 
     Keyword match is a candidate hint only: edge stays distinct from origin, and no
-    entry here is ever the service operator. Deterministic, offline, case-insensitive.
+    entry here is ever the service operator. Deterministic, offline, case-insensitive,
+    token/domain-label bounded (see ``_keyword_pattern``).
     """
     if not isinstance(text, str) or not text.strip():
         return []
-    lowered = text.lower()
     out = []
     for entry in catalog_providers(catalog):
-        hits = [k for k in entry["match_keywords"] if k.lower() in lowered]
+        hits = _keyword_hits(text, entry["match_keywords"])
         if hits:
             out.append({**entry, "matched_keywords": sorted(hits)})
     return out
@@ -394,7 +435,7 @@ def observed_catalog_roles(entry: Mapping[str, Any],
     ips = _mapping(attribution).get("ips")
     if not isinstance(ips, list):
         return []
-    keywords = [k.lower() for k in entry.get("match_keywords") or [] if isinstance(k, str) and k]
+    keywords = entry.get("match_keywords") or []
     roles = entry.get("roles") or []
     found: set[str] = set()
     for layer in ips:
@@ -403,7 +444,7 @@ def observed_catalog_roles(entry: Mapping[str, Any],
         for role in ("edge_provider", "hosting_provider"):
             name = _mapping(layer.get(role)).get("name")
             if (role in roles and isinstance(name, str)
-                    and any(k in name.lower() for k in keywords)):
+                    and _keyword_hits(name, keywords)):
                 found.add(role)
     return [r for r in ("edge_provider", "hosting_provider") if r in found]
 

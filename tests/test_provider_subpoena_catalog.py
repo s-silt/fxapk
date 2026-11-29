@@ -118,6 +118,36 @@ def test_match_catalog_providers_is_offline_keyword_hint() -> None:
     assert match_catalog_providers("example.invalid unrelated text") == []
 
 
+@pytest.mark.parametrize("text", [
+    "subject to laws of general applicability",
+    "laws.example.test",
+    "aws.example.test",
+    "host-aws-01.example.test",
+    "drawstring amazonian microsoftware",
+])
+def test_match_catalog_providers_rejects_embedded_alias(text: str) -> None:
+    assert not any(h["provider_id"] == "aws" for h in match_catalog_providers(text))
+    assert not any(h["provider_id"] == "microsoft_azure" for h in match_catalog_providers(text))
+
+
+@pytest.mark.parametrize("text,pid", [
+    ("Amazon EC2", "aws"),
+    ("AWS 托管段", "aws"),
+    ("ec2-192-0-2-10.compute-1.amazonaws.com", "aws"),
+    ("Microsoft   Azure", "microsoft_azure"),
+    ("Cloudflare, Inc.", "cloudflare"),
+    ("腾讯云（待核）", "tencent_cloud"),
+])
+def test_match_catalog_providers_token_positives(text: str, pid: str) -> None:
+    assert any(h["provider_id"] == pid for h in match_catalog_providers(text))
+
+
+def test_role_markers_ignore_embedded_letters() -> None:
+    attribution = _attr(edge_provider={"name": "Flaws CDN (laws.example.test)"},
+                        hosting_provider={"name": "Example Hosting (aws.example.test)"})
+    assert catalog_request_route(_entry("aws"), attribution)["route"] == "unknown_candidate"
+
+
 def test_load_error_shape_returns_empty_entries() -> None:
     cat = load_provider_subpoena_catalog()
     assert cat.get("kind") == "provider_subpoena_catalog"
