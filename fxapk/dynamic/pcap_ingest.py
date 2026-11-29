@@ -47,6 +47,7 @@ from ._pcap_wire import (  # noqa: F401 — re-export
     _parse_udp,
     _pcapng_if_tsresol,
     _strip_link,
+    ja4_from_observed_client_hello,
 )
 from fxapk.core.atomic import atomic_write_text
 from fxapk.core.models import (
@@ -505,6 +506,7 @@ class Flow:
     last_ts: float = 0.0
     sni: set[str] = field(default_factory=set)
     ja3: set[str] = field(default_factory=set)
+    ja4: set[str] = field(default_factory=set)  # JA4 指纹：仅严格长度校验的完整 ClientHello 产出；截断/畸形不猜
     flags: set[str] = field(default_factory=set)  # 本方向见到的 TCP 标志：syn/ack/synack/rst/fin/psh
     payload_bytes: int = 0  # 本方向 L4 应用层载荷累计字节（TCP：TCP 头之后）
     # QUIC（HTTP/3）长包头明文元数据（RFC 9000 §17.2，纯 stdlib、无需解密）——供 h3 归因 + 按连接 ID
@@ -563,6 +565,7 @@ class RemoteEndpoint:
     flags: set[str] = field(default_factory=set)
     sni: set[str] = field(default_factory=set)
     ja3: set[str] = field(default_factory=set)
+    ja4: set[str] = field(default_factory=set)  # JA4 指纹（跨流聚合，同 ja3 口径）
     first_ts: float = 0.0
     last_ts: float = 0.0
     state: str = STATE_UNKNOWN
@@ -1025,6 +1028,9 @@ def _ingest_quic_initial(app: bytes, f: Flow, qdec: "_QuicDecryptor", flow_key: 
             f.sni.add(sni)
         for a in alpn[:8]:
             f.alpn.add(a)
+        ja4v = _ja4_observed_from_hs(hs, "quic")  # hs 是 CRYPTO 重组出的完整裸 handshake——同一条完整解析路径
+        if ja4v:
+            f.ja4.add(ja4v)
     except Exception:  # noqa: BLE001 - QUIC 解密任何异常不抛
         logger.debug("[pcap] QUIC Initial 处理异常（忽略）", exc_info=True)
 
@@ -1082,21 +1088,25 @@ def _process_frame(
             asm.reset(dkey)
         # TLS 握手 record：完整落在本段内 → 走今天原样快路径（现有用例字节级不变）；不完整或该方向
         # 已在跨段 stitch 中 → 交定向重组器凑齐 record 再解，让跨段 ClientHello 的 SNI/JA3 不丢。
-        r: tuple[str | None, str | None] | None = None
+        r: tuple[str | None, str | None, str | None] | None = None
         if app[:1] == b"\x16":
             rec_len = struct.unpack("!H", app[3:5])[0] if len(app) >= 5 else -1
             if rec_len >= 0 and len(app) >= 5 + rec_len and dkey not in asm.pending:
-                r = _parse_client_hello(app)
+                sni0, ja30 = _parse_client_hello(app)
+                # record 已完整落在本段（上面 len 校验保证）→ 严格重走一遍拿 JA4 字段；畸形则 JA4 为 None，不影响 sni/ja3。
+                r = (sni0, ja30, _ja4_from_tls_record(app))
             else:
                 r = asm.feed(dkey, seq, app, f.payload_bytes)
         elif app and dkey in asm.pending:  # continuation 段（非 0x16、非空）→ 补洞（空段不入，复审 #6）
             r = asm.feed(dkey, seq, app, f.payload_bytes)
         if r is not None:
-            sni, ja3 = r
+            sni, ja3, ja4v = r
             if sni:
                 f.sni.add(sni)
             if ja3:
                 f.ja3.add(ja3)
+            if ja4v:
+                f.ja4.add(ja4v)
         if (dport == 53 or sport == 53) and app:
             # ★DNS over TCP（RFC 1035 §4.2.2）：报文前置 2 字节长度前缀，其余与 UDP 同构。
             #   此前整个 TCP 分支不解 DNS，于是走 TCP/53 的采集**一条记录都出不来**——
@@ -1243,6 +1253,176 @@ def _parse_client_hello(rec: bytes) -> tuple[str | None, str | None]:
         return None, None
 
 
+def _ja4_alpn_strict(ev: bytes) -> tuple[bytes, ...] | None:
+    """ALPN 扩展严格解析 → 原始字节协议名元组（JA4 要首协议的首尾字节）。任何长度不符 → None（不猜）。"""
+    if len(ev) < 2:
+        return None
+    total = struct.unpack("!H", ev[:2])[0]
+    if total < 2 or len(ev) != 2 + total:
+        return None  # 至少一条协议名（1 长度字节 + ≥1 字节），且列表须恰好占满扩展体
+    out: list[bytes] = []
+    q = 2
+    end = 2 + total
+    while q < end:
+        ln = ev[q]
+        if ln < 1 or q + 1 + ln > end:
+            return None
+        out.append(bytes(ev[q + 1 : q + 1 + ln]))
+        q += 1 + ln
+    return tuple(out) if out else None
+
+
+def _ja4_sni_valid(ev: bytes) -> bool:
+    """SNI 扩展（RFC 6066 §3）严格校验：须为合法非空 ServerNameList，含唯一 host_name(0) 且为非 IP 域名。"""
+    if len(ev) < 5:
+        return False
+    total = struct.unpack("!H", ev[:2])[0]
+    if total < 4 or len(ev) != 2 + total:
+        return False
+    q = 2
+    end = 2 + total
+    seen_types: set[int] = set()
+    has_host_name = False
+    while q < end:
+        if q + 3 > end:
+            return False
+        ntype = ev[q]
+        nlen = struct.unpack("!H", ev[q + 1 : q + 3])[0]
+        if nlen < 1 or q + 3 + nlen > end or ntype in seen_types:
+            return False
+        seen_types.add(ntype)
+        raw = ev[q + 3 : q + 3 + nlen]
+        q += 3 + nlen
+        if ntype != 0:
+            return False
+        try:
+            host = raw.decode("ascii")
+        except UnicodeDecodeError:
+            return False
+        if len(host) > 253 or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in host):
+            return False
+        if host.startswith(".") or host.endswith(".") or ".." in host:
+            return False
+        if any(len(lbl) > 63 for lbl in host.split(".")):
+            return False
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            is_ip = True
+        except ValueError:
+            is_ip = False
+        if is_ip:
+            return False
+        has_host_name = True
+    return has_host_name
+
+
+def _ja4_observed_from_hs(hs: bytes, transport: str) -> str | None:
+    """严格长度校验的**裸** ClientHello → JA4（经 _pcap_wire 桥）。任一必填字段截断/畸形 → None，绝不猜。
+
+    与 :func:`_parse_hs_client_hello` 的宽松口径**故意分开**：那条喂 SNI/JA3 的存量行为一字节不动；
+    JA4 是交叉核验指纹，宁可没有、不可算错——扩展块必须恰好占满 handshake 尾部，
+    supported_versions/signature_algorithms/ALPN 的内部长度必须自洽，否则整条放弃。
+    """
+    try:
+        if len(hs) < 4 or hs[0] != 0x01:  # client_hello
+            return None
+        hs_len = int.from_bytes(hs[1:4], "big")
+        if len(hs) < 4 + hs_len:
+            return None  # handshake 未完整捕获 → 无 JA4
+        body = hs[4 : 4 + hs_len]
+        if len(body) < 2 + 32 + 1:
+            return None
+        legacy_version = struct.unpack("!H", body[:2])[0]
+        p = 2 + 32  # version + random
+        sid_len = body[p]
+        p += 1
+        if len(body) < p + sid_len + 2 + 1:  # sid + cipher_suites 长度 + compression 长度字节
+            return None
+        p += sid_len
+        cs_len = struct.unpack("!H", body[p : p + 2])[0]
+        p += 2
+        if cs_len < 2 or cs_len % 2 or len(body) < p + cs_len + 1:
+            return None
+        cipher_suites = tuple(_u16_list(body[p : p + cs_len]))
+        p += cs_len
+        comp_len = body[p]
+        p += 1
+        if comp_len < 1 or len(body) < p + comp_len:
+            return None
+        p += comp_len
+        extensions: list[int] = []
+        seen_exts: set[int] = set()
+        supported_versions: tuple[int, ...] = ()
+        signature_algorithms: tuple[int, ...] = ()
+        alpn_protocols: tuple[bytes, ...] = ()
+        if len(body) != p:  # 无扩展时 body 恰好用完；否则必须有完整扩展块
+            if len(body) < p + 2:
+                return None
+            ext_total = struct.unpack("!H", body[p : p + 2])[0]
+            p += 2
+            end = p + ext_total
+            if end != len(body):
+                return None  # 扩展总长必须恰好等于剩余字节：截断/错位/填充垃圾都不猜
+            while p < end:
+                if p + 4 > end:
+                    return None
+                et, el = struct.unpack("!HH", body[p : p + 4])
+                if p + 4 + el > end or et in seen_exts:
+                    return None
+                seen_exts.add(et)
+                ev = body[p + 4 : p + 4 + el]
+                p += 4 + el
+                extensions.append(et)
+                if et == 0x0000:  # SNI：坏载荷不得推断为 JA4 'd'
+                    if not _ja4_sni_valid(ev):
+                        return None
+                elif et == 0x002B:  # supported_versions（ClientHello 形态：1 字节列表长 + u16 对）
+                    if len(ev) < 3 or ev[0] % 2 or len(ev) != 1 + ev[0]:
+                        return None
+                    supported_versions = tuple(_u16_list(ev[1 : 1 + ev[0]]))
+                elif et == 0x000D:  # signature_algorithms（2 字节列表长 + ≥1 个 u16 对）
+                    if len(ev) < 4:
+                        return None
+                    sl = struct.unpack("!H", ev[:2])[0]
+                    if sl < 2 or sl % 2 or len(ev) != 2 + sl:
+                        return None
+                    signature_algorithms = tuple(_u16_list(ev[2 : 2 + sl]))
+                elif et == 0x0010:  # ALPN
+                    protos = _ja4_alpn_strict(ev)
+                    if protos is None:
+                        return None
+                    alpn_protocols = protos
+        return ja4_from_observed_client_hello({
+            "transport": transport,
+            "legacy_version": legacy_version,
+            "supported_versions": supported_versions,
+            "cipher_suites": cipher_suites,
+            "extensions": tuple(extensions),
+            "signature_algorithms": signature_algorithms,
+            "alpn_protocols": alpn_protocols,
+            "complete": True,  # 走到这里即本条 handshake 已完整捕获且长度自洽
+        })
+    except Exception as exc:  # noqa: BLE001 - 坏 ClientHello 不抛
+        logger.debug("[pcap] JA4 handshake parse unexpected error (%s)", type(exc).__name__)
+        return None
+
+
+def _ja4_from_tls_record(rec: bytes) -> str | None:
+    """完整 TLS record（起点对齐、可带后续 record 字节）→ TCP ClientHello 的 JA4；不完整/非 CH/畸形 → None。"""
+    try:
+        if len(rec) < 5 or rec[0] != 0x16:
+            return None
+        if rec[1] != 0x03 or rec[2] > 0x03:  # 仅接受合法 SSLv3/TLS1.0–1.2 record 头版本
+            return None
+        rec_len = struct.unpack("!H", rec[3:5])[0]
+        if rec_len < 1 or rec_len > 16384 or len(rec) < 5 + rec_len:
+            return None
+        return _ja4_observed_from_hs(rec[5 : 5 + rec_len], "tcp")
+    except Exception as exc:  # noqa: BLE001 - 坏 record 不抛
+        logger.debug("[pcap] JA4 TLS record parse unexpected error (%s)", type(exc).__name__)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # ClientHello 跨段重组（P0 PCAP-first）
 # ---------------------------------------------------------------------------
@@ -1320,8 +1500,8 @@ class _HelloReassembler:
 
     def feed(
         self, key: tuple, seq: int, app: bytes, flow_payload_bytes: int
-    ) -> tuple[str | None, str | None] | None:
-        """喂一个 TCP 段。返回 (sni, ja3)（record 凑齐并解析）或 None（还没齐/判死/非 CH）。绝不抛。"""
+    ) -> tuple[str | None, str | None, str | None] | None:
+        """喂一个 TCP 段。返回 (sni, ja3, ja4)（record 凑齐并解析）或 None（还没齐/判死/非 CH）。绝不抛。"""
         try:
             if key in self.done:
                 return None  # tombstone 短路：防长流密文里的 0x16 反复重开
@@ -1336,7 +1516,7 @@ class _HelloReassembler:
 
     def _anchor(
         self, key: tuple, seq: int, app: bytes, flow_payload_bytes: int
-    ) -> tuple[str | None, str | None] | None:
+    ) -> tuple[str | None, str | None, str | None] | None:
         """锚门：仅当本段是某方向首个 TLS client_hello record（且跨段放不下）才建 stitch。"""
         if len(app) < 2 or app[0] != 0x16 or app[1] != 0x03:
             return None
@@ -1360,7 +1540,7 @@ class _HelloReassembler:
 
     def _absorb(
         self, key: tuple, st: _HelloState, seq: int, app: bytes
-    ) -> tuple[str | None, str | None] | None:
+    ) -> tuple[str | None, str | None, str | None] | None:
         """吸收续段/重传/乱序段。"""
         st.pkts += 1
         if st.pkts > _MAX_STITCH_PKTS:
@@ -1400,7 +1580,7 @@ class _HelloReassembler:
 
     def _try_complete(
         self, key: tuple, st: _HelloState
-    ) -> tuple[str | None, str | None] | None:
+    ) -> tuple[str | None, str | None, str | None] | None:
         """buf 够长即读 needed、凑齐即切完整 record 喂 _parse_client_hello（一方向只试一次）。"""
         if st.needed is None and len(st.buf) >= 5:
             rec_len = struct.unpack("!H", bytes(st.buf[3:5]))[0]
@@ -1411,7 +1591,8 @@ class _HelloReassembler:
         if st.needed is not None and len(st.buf) >= st.needed:
             rec = bytes(st.buf[: st.needed])
             self._kill(key)  # 重协商/多 CH 不管：现实客户端 CH 是一个大 record 跨多段
-            return _parse_client_hello(rec)
+            sni, ja3 = _parse_client_hello(rec)
+            return sni, ja3, _ja4_from_tls_record(rec)  # rec 恰好是完整 record → JA4 严格重解析
         return None
 
 
@@ -1665,6 +1846,7 @@ def remote_endpoints(summary: PcapSummary) -> list[RemoteEndpoint]:
             re.flags |= {x for x in f.flags if x in ("syn", "rst", "fin", "ack", "psh")}
             re.sni |= f.sni
             re.ja3 |= f.ja3
+            re.ja4 |= f.ja4
             conn_src.setdefault(key, set()).add((f.src_ip, f.src_port))
             _touch_win(key, f.src_port, f.first_ts, f.last_ts)  # 出站：本机端口 = src_port
         else:  # 远端→本机：入站
@@ -1677,6 +1859,7 @@ def remote_endpoints(summary: PcapSummary) -> list[RemoteEndpoint]:
                 re.flags.add("rst")
             re.sni |= f.sni
             re.ja3 |= f.ja3
+            re.ja4 |= f.ja4
             conn_src.setdefault(key, set()).add((f.dst_ip, f.dst_port))  # 入站方向也计本机端口(P1)
             _touch_win(key, f.dst_port, f.first_ts, f.last_ts)  # 入站：本机端口 = dst_port
         re.packets += f.packets
@@ -1774,6 +1957,7 @@ def to_report_leads(
             continue
         seen.add(key)
         ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
+        ja4 = ("，JA4=" + "/".join(sorted(re.ja4))) if re.ja4 else ""
         sni = ("，SNI=" + "/".join(sorted(re.sni))) if re.sni else ""
         quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
         if re.alpn:
@@ -1818,9 +2002,10 @@ def to_report_leads(
                         location="pcap",
                         snippet=(
                             f"->{value} state={re.state} out={re.out_bytes}B in={re.in_bytes}B "
-                            f"conns={re.connection_count} pkts={re.packets}{sni}{ja3}{quic}"
+                            f"conns={re.connection_count} pkts={re.packets}{sni}{ja3}{ja4}{quic}"
                         )[:200],
                         observed_at=re.first_ts or None,  # 首包时间 → 观测时刻（0.0 视作未知留 None）
+                        provenance={"passive_ja4": sorted(re.ja4)[:16]} if re.ja4 else {},
                     )
                 ],
                 # 结构化回带，让 letters 能自己渲染警示——上面那段 notes 文案下游出口读不到。
@@ -1921,8 +2106,11 @@ def to_runtime_endpoints(
     #   全部端口聚合判定。若只看首个被迭代到的端口，同一 IP 的 :443 属目标、:9000 属他进程时，
     #   结论会随 flow 顺序摇摆——443 先出现就是 runtime-pcap、9000 先出现就是 runtime-derived。
     ip_carriers: dict[str, set[str]] = {}
+    ip_ja4: dict[str, set[str]] = {}
     for re_ in remotes:
         ip_carriers.setdefault(re_.ip, set()).add(f"{re_.proto}/{re_.ip}:{re_.port}")
+        if re_.ip not in _KNOWN_FANZHA and re_.has_payload and re_.ja4:
+            ip_ja4.setdefault(re_.ip, set()).update(re_.ja4)
     for re in remotes:
         # ★反诈拦截节点排除（Codex fengzhixin 案抓包交接 §6）：涉诈域名被拦后解析至此的拦截页，即便
         #   有双向载荷也非业务接入/落地机，绝不升为 runtime 端点（会污染归因）；仍在 pcap 台账留证。
@@ -1944,7 +2132,9 @@ def to_runtime_endpoints(
         if re.ip in seen:
             continue
         seen.add(re.ip)
+        ip_ja4_sorted = sorted(ip_ja4.get(re.ip, ()))[:16]
         ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
+        ja4 = ("，JA4=" + "/".join(ip_ja4_sorted)) if ip_ja4_sorted else ""
         sni = ("，SNI=" + "/".join(sorted(re.sni))) if re.sni else ""
         quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
         if re.alpn:
@@ -1960,9 +2150,10 @@ def to_runtime_endpoints(
                         location="pcap",
                         snippet=(
                             f"->{format_peer(re.ip, re.port, re.proto)} state={re.state} "
-                            f"out={re.out_bytes}B in={re.in_bytes}B pkts={re.packets}{sni}{ja3}{quic}"
+                            f"out={re.out_bytes}B in={re.in_bytes}B pkts={re.packets}{sni}{ja3}{ja4}{quic}"
                         )[:200],
                         observed_at=re.first_ts or None,
+                        provenance={"passive_ja4": ip_ja4_sorted} if ip_ja4_sorted else {},
                     )
                 ],
             )
@@ -2150,6 +2341,7 @@ def to_ledger_dict(
             "no_sni": not re.sni,
             "quic_versions": sorted(re.quic_versions),  # h3 归因（明文长包头元数据）
             "alpn": sorted(re.alpn),  # ALPN 协商协议（QUIC Initial 解出，h3/h2）
+            "ja4": sorted(re.ja4),  # JA4 指纹（完整严格校验的 ClientHello 才有；无则为空列表）
             # 归因摘要（做了才有键，见 _attr_block：缺失≠否定）
             **_attr_block(app_attr, re),
         }

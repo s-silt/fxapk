@@ -788,6 +788,70 @@ def _repack_identity_verdict(report: dict) -> str | None:
     return verdict if isinstance(verdict, str) and verdict in _REPACK_IDENTITY_VERDICTS else None
 
 
+_PASSIVE_JA4_MAX = 16
+_PASSIVE_JA4_MAX_ROWS = 4096
+_PASSIVE_JA4_MAX_EVIDENCE = 10000
+_CANONICAL_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def _passive_ja4_fingerprints(report: dict) -> list[str]:
+    """Project bounded canonical passive JA4 fingerprints from case-scoped PCAP evidence."""
+    if not isinstance(report, Mapping):
+        return []
+    raw_endpoints = report.get("endpoints")
+    if raw_endpoints is None:
+        endpoints: list[object] = []
+    elif not isinstance(raw_endpoints, list) or len(raw_endpoints) > _PASSIVE_JA4_MAX_ROWS:
+        return []
+    else:
+        endpoints = raw_endpoints
+    raw_leads = report.get("leads")
+    if raw_leads is not None and (not isinstance(raw_leads, list) or len(raw_leads) > _PASSIVE_JA4_MAX_ROWS):
+        return []
+    leads = project_serialized_leads(report)
+    if len(endpoints) + len(leads) > _PASSIVE_JA4_MAX_ROWS:
+        return []
+    fps: set[str] = set()
+    evidence_lists: list[object] = []
+    for endpoint in endpoints:
+        if isinstance(endpoint, Mapping):
+            evidence_lists.append(endpoint.get("evidences"))
+    for lead in leads:
+        evidence_lists.append(lead.get("source_refs"))
+        if "evidences" in lead:
+            evidence_lists.append(lead.get("evidences"))
+    reviewed_evidence = 0
+    for evidences in evidence_lists:
+        if evidences is None:
+            continue
+        if not isinstance(evidences, list):
+            return []
+        reviewed_evidence += len(evidences)
+        if reviewed_evidence > _PASSIVE_JA4_MAX_EVIDENCE:
+            return []
+        for evidence in evidences:
+            if (
+                not isinstance(evidence, Mapping)
+                or evidence.get("location") != "pcap"
+                or evidence.get("scope") != "case_evidence"
+            ):
+                continue
+            provenance = evidence.get("provenance")
+            if not isinstance(provenance, Mapping):
+                continue
+            raw_ja4 = provenance.get("passive_ja4")
+            if raw_ja4 is None:
+                continue
+            if not isinstance(raw_ja4, list) or len(raw_ja4) > _PASSIVE_JA4_MAX:
+                return []
+            for item in raw_ja4:
+                if isinstance(item, str) and _JA4_CANONICAL_RE.fullmatch(item):
+                    fps.add(item)
+    if not fps:
+        return []
+    return sorted(fps)[:_PASSIVE_JA4_MAX]
+
+
 def manifest_entry(report: dict, case_id: str | None = None) -> dict:
     """把一份 report dict 提炼成一条 manifest 记录（纯函数，坏输入容错，绝不抛）。
 
@@ -875,6 +939,9 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
     repack_verdict = _repack_identity_verdict(report)
     if repack_verdict is not None:
         entry["repack_identity_verdict"] = repack_verdict
+    passive_ja4 = _passive_ja4_fingerprints(report)
+    if passive_ja4:
+        entry["passive_ja4"] = passive_ja4
     return entry
 
 
@@ -882,7 +949,7 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
 # but every field emitted by manifest_entry is a projection of immutable report
 # bytes and can only be refreshed by add/reindex after digest/scope checks.
 _REPORT_DERIVED_MANIFEST_FIELDS = (
-    frozenset(manifest_entry({})) | {"repack_identity_verdict"}
+    frozenset(manifest_entry({})) | {"repack_identity_verdict", "passive_ja4"}
 ) - {
     "case_id",  # legacy/catalog authority has a more specific guard below
     "report_path",  # immutable evidence locator has a specific guard below
@@ -2767,3 +2834,130 @@ def shared_native_libs(entries: list[dict]) -> list[dict]:
         )
     clusters.sort(key=lambda c: (bool(c["weak_anchor"]), -len(c["samples"]), c["sha256"]))
     return clusters
+
+
+# ---- 被动 JA4 指纹目击索引（fingerprint sighting index） ----
+# 仅消费调用方显式给出的、已完整观测的被动 JA4 值；不解析原始抓包、不推断字段、不联网。
+# 输出只表示“弱描述性兼容”，不代表同一行为者/租户/来源/身份或活跃端点。
+
+_JA4_CANONICAL_RE = re.compile(r"[tq](?:1[0-3]|s3|00)[di][0-9]{4}[0-9A-Za-z]{2}_[0-9a-f]{12}_[0-9a-f]{12}", re.ASCII)
+_JA4_DEFAULT_STACKS = frozenset({"okhttp", "cronet", "system"})
+_JA4_MAX_OBSERVATIONS = 10000
+_JA4_MAX_CASE_IDS = 64
+_JA4_MAX_ID = 120
+_JA4_ID_RE = re.compile(rf"[A-Za-z0-9][A-Za-z0-9_-]{{0,{_JA4_MAX_ID - 1}}}", re.ASCII)
+JA4_COMMON_SAMPLE_THRESHOLD = 5
+
+
+def _ja4_id(value: object) -> str | None:
+    if not isinstance(value, str) or not _JA4_ID_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _ja4_case_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        normalized = corpus_catalog.normalize_case_id(value)
+    except ValueError:
+        return None
+    if "/" in normalized or "\\" in normalized or (
+        len(normalized) >= 2 and normalized[0].isascii() and normalized[0].isalpha() and normalized[1] == ":"
+    ):
+        return None
+    return normalized
+
+
+def shared_ja4_sightings(
+    observations: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """跨案件 JA4 重叠：同一指纹出现在 ≥2 个不同案件的不同样本中。
+
+    observation 须为 {"case", "sample", "ja4", "complete": True[, "stack_label"]}；
+    非规范 JA4、未完整观测项被丢弃；同一样本内重复目击只计一次；
+    出现在 > common_threshold 个样本的常见指纹、或任一目击显式标注默认栈（OkHttp/Cronet/system）的指纹被抑制。
+    """
+    if len(observations) > _JA4_MAX_OBSERVATIONS:
+        return []
+    by_fp: dict[str, set[tuple[str, str]]] = {}
+    default_fp: set[str] = set()
+    for obs in observations:
+        if not isinstance(obs, Mapping) or obs.get("complete") is not True:
+            continue
+        fp = obs.get("ja4")
+        case = _ja4_case_id(obs.get("case"))
+        sample = _ja4_id(obs.get("sample"))
+        if not isinstance(fp, str) or not _JA4_CANONICAL_RE.fullmatch(fp) or case is None or sample is None:
+            continue
+        label = obs.get("stack_label")
+        if isinstance(label, str) and label.strip().lower() in _JA4_DEFAULT_STACKS:
+            default_fp.add(fp)
+        by_fp.setdefault(fp, set()).add((case, sample))
+    out: list[dict] = []
+    for fp, sightings in by_fp.items():
+        if fp in default_fp:
+            continue
+        samples = {s for _c, s in sightings}
+        cases = {c for c, _s in sightings}
+        if len(samples) > common_threshold or len(cases) < 2 or len(samples) < 2:
+            continue
+        out.append(
+            {
+                "ja4": fp,
+                "cases": sorted(cases),
+                "samples": sorted(samples),
+                "strength": "weak",
+                "meaning": "descriptive_compatibility_only",
+            }
+        )
+    out.sort(key=lambda c: (-len(c["cases"]), c["ja4"]))
+    return out
+
+
+def shared_ja4_from_entries(
+    entries: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """Map verified, non-quarantined manifest rows to :func:`shared_ja4_sightings`."""
+    if not isinstance(entries, list) or len(entries) > _JA4_MAX_OBSERVATIONS:
+        return []
+    observations: list[Mapping[str, object]] = []
+    dict_entries: list[dict] = [e for e in entries if isinstance(e, dict)]
+    for entry in visible_entries(dict_entries):
+        if entry.get("sample_sha256_synthetic") is True:
+            continue
+        sample = entry.get("sample_sha256")
+        if not isinstance(sample, str) or not _CANONICAL_SHA256_RE.fullmatch(sample):
+            continue
+        raw_fps = entry.get("passive_ja4")
+        if not isinstance(raw_fps, list) or len(raw_fps) > _PASSIVE_JA4_MAX:
+            continue
+        if "case_ids" in entry:
+            raw_cases = entry.get("case_ids")
+            if not isinstance(raw_cases, list) or len(raw_cases) > _JA4_MAX_CASE_IDS:
+                continue
+            cases = [cid for c in raw_cases if (cid := _ja4_case_id(c)) is not None]
+        else:
+            legacy_case = _ja4_case_id(entry.get("case_id"))
+            cases = [legacy_case] if legacy_case is not None else []
+        if not cases:
+            continue
+        for fp in raw_fps:
+            if not isinstance(fp, str) or not _JA4_CANONICAL_RE.fullmatch(fp):
+                continue
+            for case in cases:
+                observations.append(
+                    {
+                        "case": case,
+                        "sample": sample,
+                        "ja4": fp,
+                        "complete": True,
+                    }
+                )
+                if len(observations) > _JA4_MAX_OBSERVATIONS:
+                    return []
+    return shared_ja4_sightings(observations, common_threshold=common_threshold)
