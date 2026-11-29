@@ -247,6 +247,9 @@ def snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
         "declared_sizes": snapshot.declared_sizes,
         "hiddenapi_relaxation": snapshot.hiddenapi_relaxation,
         "prefetch_decode_overhead": dict(snapshot._prefetch_decode_overhead),
+        "bounded_capture_failures": {
+            path: [reason, cap] for path, (reason, cap) in snapshot._bounded_capture_failures.items()
+        },
     }
 
 
@@ -306,8 +309,8 @@ def snapshot_from_dict(value: object) -> Any:
         "extra_dex_report", "dex_decode_report", "parser_limits", "parser_execution",
         "declared_sizes", "hiddenapi_relaxation",
     }
-    # Optional for payloads that predate decode-cost replay; such snapshots replay none.
-    if set(raw) - {"prefetch_decode_overhead"} != required:
+    # Optional for payloads that predate decode-cost replay / bounded capture receipts.
+    if set(raw) - {"prefetch_decode_overhead", "bounded_capture_failures"} != required:
         raise ValueError("parser_invalid_response:snapshot_fields")
     config = _config_from_request(raw["config"])
     package_name = _require_string(raw["package_name"], "package_name")
@@ -379,6 +382,19 @@ def snapshot_from_dict(value: object) -> Any:
         for path, extra in overhead.items()
     ):
         raise ValueError("parser_invalid_response:prefetch_decode_overhead")
+    capture_raw = _require_dict(raw.get("bounded_capture_failures", {}), "bounded_capture_failures")
+    capture_failures: dict[str, tuple[str, int]] = {}
+    for path, receipt in capture_raw.items():
+        if (
+            path in files
+            or not isinstance(receipt, list)
+            or len(receipt) != 2
+            or not isinstance(receipt[0], str)
+            or type(receipt[1]) is not int
+            or receipt[1] < 0
+        ):
+            raise ValueError("parser_invalid_response:bounded_capture_failures")
+        capture_failures[path] = (receipt[0], receipt[1])
     failures = _require_dict(raw["read_failures"], "read_failures")
     if any(not isinstance(key, str) or not isinstance(reason, str) for key, reason in failures.items()):
         raise ValueError("parser_invalid_response:read_failures")
@@ -429,6 +445,7 @@ def snapshot_from_dict(value: object) -> Any:
         declared_sizes=raw["declared_sizes"],
         hiddenapi_relaxation=hiddenapi,
         prefetch_decode_overhead=overhead,
+        bounded_capture_failures=capture_failures,
     )
 
 

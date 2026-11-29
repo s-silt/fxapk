@@ -591,9 +591,15 @@ _MEMBER_READ_CAP: ContextVar[_MemberReadCap | None] = ContextVar("member_read_ca
 
 def _read_member_bounded(
     ctx: Any, path: str, max_bytes: int, declared: int | None, known: bytes | None,
+    known_extra: int = 0, known_failure: tuple[str, int] | None = None,
 ) -> tuple[bytes | None, str | None]:
     """Shared ``read_file_bounded``: gate the original declaration and known bytes, then
     decode through ``ctx.read_file`` with the inflate output capped at ``max_bytes``.
+
+    ``known_extra`` is the measured decode work beyond ``len(known)`` (failed attempts
+    before a fallback), so a cache hit costs what the cold capped decode would have.
+    ``known_failure`` is a ``(reason, cap)`` receipt from an earlier capped capture of
+    the same member; it answers any request whose cap it covers.
 
     Cap denials are analyzer-local: never cached and never written to the ledger, so other
     analyzers still see the member and real ledger reasons are returned unchanged.
@@ -604,8 +610,12 @@ def _read_member_bounded(
         return None, "missing_declaration"
     if declared > max_bytes:
         return None, "declared_over_cap"
-    if known is not None and len(known) > max_bytes:
+    if known is not None and len(known) + max(0, known_extra) > max_bytes:
         return None, "actual_over_cap"
+    if known is None and known_failure is not None:
+        reason, captured_cap = known_failure
+        if reason != "actual_over_cap" or max_bytes <= captured_cap:
+            return None, reason
     cell = _MemberReadCap(max_bytes)
     token = _MEMBER_READ_CAP.set(cell)
     try:
@@ -1280,9 +1290,9 @@ class ApkContext:
 
     def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
         """Opt-in BoundedReadContext: read_file with the decode capped at ``max_bytes``."""
-        return _read_member_bounded(
-            self, path, max_bytes, self._declared_sizes.get(path), self._read_cache.get(path),
-        )
+        known = self._read_cache.get(path)
+        extra = self._read_cache_receipts.get(path, (0, None))[0] if known is not None else 0
+        return _read_member_bounded(self, path, max_bytes, self._declared_sizes.get(path), known, extra)
 
     def read_file(self, path: str) -> bytes | None:
         ledger = self.file_read_ledger

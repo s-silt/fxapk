@@ -96,6 +96,7 @@ class SnapshotContext:
         declared_sizes: dict[str, int] | None = None,
         hiddenapi_relaxation: dict | None = None,
         prefetch_decode_overhead: dict[str, int] | None = None,
+        bounded_capture_failures: dict[str, tuple[str, int]] | None = None,
     ) -> None:
         # AnalysisContext 协议的 property/属性。
         self.package_name = package_name
@@ -141,6 +142,8 @@ class SnapshotContext:
         self._certificates = certificates
         self._files = files  # 预读文本资源 path→bytes
         self._prefetch_decode_overhead = dict(prefetch_decode_overhead or {})
+        # (reason, cap) receipts of capped UniApp target captures that produced no bytes.
+        self._bounded_capture_failures = dict(bounded_capture_failures or {})
         self.file_read_ledger = FileReadLedger(read_failures)
         # worker 内惰性 APK 句柄（不 pickle）：None=未建，False=建过但失败，否则为 APK 实例。
         self._worker_apk: Any = None
@@ -231,6 +234,7 @@ class SnapshotContext:
 
         return _read_member_bounded(
             self, path, max_bytes, self.original_declared_size(path), self._files.get(path),
+            self._prefetch_decode_overhead.get(path, 0), self._bounded_capture_failures.get(path),
         )
 
     def _lazy_read(self, path: str) -> bytes | None:
@@ -296,7 +300,13 @@ class SnapshotContext:
         if max(standalone_work, start) >= _OTHER_TOTAL_LIMIT_BYTES and not _is_dex_entry_name(path):
             self.file_read_ledger.record_failure(path, "decompression_budget")
             return None
-        apk = self._ensure_worker_apk()
+        # Opening the APK decodes unrelated members (AndroidManifest.xml, resources); that
+        # work must not spend the caller's per-member cap for the target.
+        cap_token = _MEMBER_READ_CAP.set(None)
+        try:
+            apk = self._ensure_worker_apk()
+        finally:
+            _MEMBER_READ_CAP.reset(cap_token)
         if apk is None:
             self.file_read_ledger.record_failure(path, "unavailable_context")
             return None
@@ -424,7 +434,52 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
     #   预算（含被丢弃与失败的读）。中央目录声明可低报骗过前置检查，只有 shim 按
     #   实际产出累计才可信——「每条都不超单文件上限、条目数无上限」的聚合炸弹在此截停。
     extract_token = _other_extract_total_bytes.set(0)
+    capture_failures: dict[str, tuple[str, int]] = {}
     try:
+        bounded_reader = getattr(ctx, "read_file_bounded", None)
+        if callable(bounded_reader):
+            # Capture UniApp targets from this same context in the analyzer's own target
+            # order, gates and budget accounting, so the worker never re-opens the APK for
+            # them and cold/warm/snapshot runs see identical original bytes and decode cost.
+            from fxapk.analyzers import uniapp as uniapp_analyzer
+
+            used = 0
+            attempted = 0
+            for path in uniapp_analyzer.bounded_target_paths(file_list):
+                if attempted >= uniapp_analyzer.MAX_FILES:
+                    break
+                try:
+                    declared = ctx.original_declared_size(path)
+                except Exception:  # noqa: BLE001 — analyzer skips the member identically
+                    declared = None
+                cap = uniapp_analyzer.bounded_read_cap(used, declared)
+                if cap is None:
+                    continue
+                attempted += 1
+                if path in files:
+                    # Duplicate entry: the analyzer re-reads it from this capture.
+                    known = files[path]
+                    if len(known) + decode_overhead.get(path, 0) > cap:
+                        data, reason = None, "actual_over_cap"
+                    else:
+                        data, reason = known, None
+                elif path in capture_failures:
+                    # Caps never grow along the target order, so the receipt answers it.
+                    data, reason = None, capture_failures[path][0]
+                else:
+                    try:
+                        data, reason = bounded_reader(path, cap)
+                    except Exception:  # noqa: BLE001 — capture failure stays an explicit receipt
+                        data, reason = None, "read_failure"
+                    if data is None:
+                        # Declaration gates are recomputed identically by the bounded reader.
+                        if reason not in ("missing_declaration", "declared_over_cap"):
+                            capture_failures[path] = (reason or "unavailable_context", cap)
+                    else:
+                        files[path] = data
+                        if isinstance(ctx, ApkContext) and ctx._last_resource_decode_overhead:
+                            decode_overhead[path] = ctx._last_resource_decode_overhead
+                used += uniapp_analyzer.bounded_read_charge(declared, cap, data, reason)
         for path in file_list:
             if not isinstance(path, str):
                 continue
@@ -432,8 +487,8 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
             if low.endswith(".dex") or not low.endswith(_TEXT_SUFFIXES):
                 continue
             if _UNIAPP_BOUNDED_TARGET_RE.fullmatch(path):
-                # Read first by the UniApp analyzer under its opt-in cap; an eager generic
-                # prefetch would decode it uncapped. Lazy read_file still serves other callers.
+                # Captured above under the opt-in cap (or left to capped lazy reads); an
+                # eager generic prefetch would decode it uncapped.
                 continue
             if total >= _MAX_SNAPSHOT_TOTAL_BYTES or bad_reads >= _MAX_BAD_PREREAD_READS:
                 break
@@ -502,6 +557,7 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
         certificates=list(ctx.certificates()),
         files=files,
         prefetch_decode_overhead=decode_overhead,
+        bounded_capture_failures=capture_failures,
         read_failures=(
             ledger.failure_reasons if isinstance(ledger, FileReadLedger) else None
         ),

@@ -579,19 +579,20 @@ _EQ_FILES = {
 _EQ_DECLARED = {_EQ_MANIFEST: len(_EQ_FILES[_EQ_MANIFEST]), _EQ_SERVICE: 10}
 
 
-def _eq_apk_ctx(reader: _ShimReader) -> apk_mod.ApkContext:
+def _eq_apk_ctx(reader: _ShimReader, declared: dict[str, int] | None = None) -> apk_mod.ApkContext:
+    declared = dict(_EQ_DECLARED if declared is None else declared)
     ctx = apk_mod.ApkContext(
         reader,
         [],
         AnalysisConfig(online=False),
         apk_path="synthetic.apk",
         sample_sha256="a" * 64,
-        central_directory_sizes=dict(_EQ_DECLARED),
+        central_directory_sizes=dict(declared),
     )
     ctx.__dict__.update(
         _pkg_decision=("com.test.synthetic", None),
         manifest_xml="",
-        declared_sizes=dict(_EQ_DECLARED),
+        declared_sizes=dict(declared),
         permissions=lambda: [],
         components=ComponentSet,
         certificates=lambda: [],
@@ -608,6 +609,16 @@ def _eq_run(ctx: Any) -> tuple[str, dict[str, Any]]:
         default=repr,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest(), result.meta
+
+
+def _set_wire_fields(payload: dict[str, Any]) -> None:
+    # Production wire contract: real parser snapshot payloads always carry these
+    # fields; synthetic build_snapshot outputs (generic ApkContexts) do not. Patch
+    # the serialized payload so the original in-process snapshot object keeps its
+    # generic lazy-read semantics.
+    payload["parser_limits"] = ParserLimits(timeout_sec=90, memory_bytes=2 * 1024**3).to_dict()
+    payload["hiddenapi_relaxation"] = {}
+    payload["parser_execution"] = {"status": "completed_under_limits"}
 
 
 def test_uniapp_member_cap_applies_at_decode_and_digest_matches_serial_snapshot_and_isolated(
@@ -629,18 +640,30 @@ def test_uniapp_member_cap_applies_at_decode_and_digest_matches_serial_snapshot_
     assert _EQ_SERVICE not in serial._read_cache
     assert serial.read_file(_EQ_SERVICE) == _EQ_FILES[_EQ_SERVICE]
 
-    # Warm: build_snapshot never opens the three UniApp targets (the analyzer's first read is
-    # capped); unrelated text is still prefetched.
+    # Warm: build_snapshot captures the UniApp targets from the same context under the
+    # analyzer's own cap (never an uncapped generic prefetch); unrelated text is prefetched.
     unrelated = "assets/config/other.json"
     warm_reader = _ShimReader({**_EQ_FILES, unrelated: b'{"k": 1}'})
     warm = _eq_apk_ctx(warm_reader)
     snapshot = build_snapshot(warm)
-    assert warm_reader.calls == [unrelated]
-    assert snapshot._files == {unrelated: b'{"k": 1}'}
+    # Capture follows the analyzer's sorted target order, not archive order.
+    assert warm_reader.calls == [_EQ_SERVICE, _EQ_MANIFEST, unrelated]
+    assert warm_reader.capped == [(_EQ_SERVICE, 64)]
+    assert snapshot._files == {_EQ_MANIFEST: _EQ_FILES[_EQ_MANIFEST], unrelated: b'{"k": 1}'}
     assert snapshot.original_declared_size(_EQ_SERVICE) == 10
     monkeypatch.setattr(SnapshotContext, "_ensure_worker_apk", lambda _self: warm_reader)
     assert _eq_run(warm)[0] == serial_digest
+    calls_before_snapshot_run = len(warm_reader.calls)
     assert _eq_run(snapshot)[0] == serial_digest
+    # The snapshot answers every target from its capture: no later APK re-open.
+    assert len(warm_reader.calls) == calls_before_snapshot_run
+    # IPC: the parser-child snapshot payload carries the same capture and receipts.
+    payload = json.loads(json.dumps(parser_worker.snapshot_to_dict(snapshot)))
+    _set_wire_fields(payload)
+    ipc = parser_worker.snapshot_from_dict(payload)
+    assert ipc._bounded_capture_failures == {_EQ_SERVICE: ("actual_over_cap", 64)}
+    assert _eq_run(ipc)[0] == serial_digest
+    assert len(warm_reader.calls) == calls_before_snapshot_run
     assert warm_reader.capped == [(_EQ_SERVICE, 64), (_EQ_SERVICE, 64)]
     # Other callers still read lazily with unchanged generic semantics.
     assert snapshot.read_file(_EQ_SERVICE) == _EQ_FILES[_EQ_SERVICE]
@@ -668,12 +691,53 @@ def test_uniapp_member_cap_applies_at_decode_and_digest_matches_serial_snapshot_
         components=ComponentSet(), dex_strings=(), file_list=list(_EQ_FILES), native_libs=[],
         certificates=[], files={}, sample_sha256="a" * 64,
         parser_limits=ParserLimits(timeout_sec=90, memory_bytes=2 * 1024**3).to_dict(),
-        declared_sizes=dict(_EQ_DECLARED),
+        parser_execution={"status": "completed_under_limits"},
+        declared_sizes=dict(_EQ_DECLARED), hiddenapi_relaxation={},
     )
     assert _eq_run(isolated)[0] == serial_digest
     assert [r["max_bytes"] for r in requests_seen] == [64, 64]
     assert child_reader.capped == [(_EQ_SERVICE, 64)]
     assert isolated.file_read_ledger.failure_for(_EQ_SERVICE) is None
+
+
+def test_uniapp_snapshot_capture_follows_analyzer_order_and_budget_for_reversed_archive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(uniapp_mod, "MAX_FILE_BYTES", 64)
+    monkeypatch.setattr(uniapp_mod, "MAX_TOTAL_BYTES", 100)
+    service = "assets/apps/__UNI__RV0001/www/app-service.js"
+    manifest = "assets/apps/__UNI__RV0001/www/manifest.json"
+    later = "assets/apps/__UNI__RV0002/www/manifest.json"
+    contents = {
+        service: b'"https://svc.example.test/a"'.ljust(60),
+        manifest: b'{"id": "__UNI__RV0001"}'.ljust(30),
+        later: b'{"id": "__UNI__RV0002"}'.ljust(30),
+    }
+    # Archive order is the reverse of the analyzer's sorted target order.
+    archive = {path: contents[path] for path in (later, manifest, service)}
+    declared = {path: len(data) for path, data in archive.items()}
+
+    serial_reader = _ShimReader(archive)
+    serial_digest, meta = _eq_run(_eq_apk_ctx(serial_reader, declared))
+    # Analyzer: service (60) + manifest (30) fit; later (30) exceeds the 100-byte total.
+    assert serial_reader.calls == [service, manifest]
+    assert meta["uniapp_coverage"]["files_examined"] == 2
+    assert meta["uniapp_budget_exhausted"] is True
+
+    warm_reader = _ShimReader(archive)
+    snapshot = build_snapshot(_eq_apk_ctx(warm_reader, declared))
+    assert warm_reader.calls == [service, manifest]
+    assert snapshot._files == {service: contents[service], manifest: contents[manifest]}
+    assert snapshot._bounded_capture_failures == {}
+
+    monkeypatch.setattr(SnapshotContext, "_ensure_worker_apk", lambda _self: warm_reader)
+    assert _eq_run(snapshot)[0] == serial_digest
+    payload = json.loads(json.dumps(parser_worker.snapshot_to_dict(snapshot)))
+    _set_wire_fields(payload)
+    ipc = parser_worker.snapshot_from_dict(payload)
+    assert _eq_run(ipc)[0] == serial_digest
+    # Every analyzer-selected target came from the capture: no APK re-open.
+    assert warm_reader.calls == [service, manifest]
 
 
 def test_member_cap_spans_failed_decode_and_stored_fallback() -> None:
@@ -713,3 +777,90 @@ def test_member_cap_spans_failed_decode_and_stored_fallback() -> None:
     assert info.value.member_cap and info.value.limit == cap
     # A cap covering prior work plus the fallback still yields identical bytes.
     assert contextvars.Context().run(_extract, cap + len(payload))[0] == default_out
+
+
+def test_cached_and_prefetched_decode_cost_counts_against_member_cap() -> None:
+    data = _EQ_FILES[_EQ_MANIFEST]
+    extra = 10  # measured work of a failed attempt before the successful fallback
+    cost = len(data) + extra
+
+    warm = _eq_apk_ctx(_ShimReader(_EQ_FILES))
+    warm._read_cache[_EQ_MANIFEST] = data
+    warm._read_cache_receipts[_EQ_MANIFEST] = (extra, None)
+    snapshot = SnapshotContext(
+        package_name="", manifest_xml="", platform="android",
+        config=AnalysisConfig(online=False), apk_path="", extra_dex_paths=[],
+        jadx_cache_root=None, jadx_baseline_index=None, permissions=[],
+        components=ComponentSet(), dex_strings=(), file_list=[_EQ_MANIFEST], native_libs=[],
+        certificates=[], files={_EQ_MANIFEST: data}, declared_sizes=dict(_EQ_DECLARED),
+        prefetch_decode_overhead={_EQ_MANIFEST: extra},
+    )
+    for ctx in (warm, snapshot):
+        assert ctx.read_file_bounded(_EQ_MANIFEST, cost - 1) == (None, "actual_over_cap")
+        assert ctx.read_file_bounded(_EQ_MANIFEST, cost) == (data, None)
+
+
+def test_worker_apk_open_does_not_spend_target_member_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Opening the APK decodes an unrelated 100-byte member through the real shim.
+    reader = _ShimReader({**_EQ_FILES, "AndroidManifest.xml": b"m" * 100})
+
+    def _open(_self: SnapshotContext) -> _ShimReader:
+        reader.get_file("AndroidManifest.xml")
+        return reader
+
+    monkeypatch.setattr(SnapshotContext, "_ensure_worker_apk", _open)
+    snapshot = SnapshotContext(
+        package_name="", manifest_xml="", platform="android",
+        config=AnalysisConfig(online=False), apk_path="synthetic.apk", extra_dex_paths=[],
+        jadx_cache_root=None, jadx_baseline_index=None, permissions=[],
+        components=ComponentSet(), dex_strings=(), file_list=list(_EQ_FILES), native_libs=[],
+        certificates=[], files={}, declared_sizes=dict(_EQ_DECLARED),
+    )
+    data = _EQ_FILES[_EQ_MANIFEST]
+    assert snapshot.read_file_bounded(_EQ_MANIFEST, len(data)) == (data, None)
+    assert reader.capped == []
+
+
+def test_manifest_decode_parse_and_encryption_gaps_block_complete_resource_visibility() -> None:
+    from fxapk.core.visibility import VIS_COMPLETE, VIS_PARTIAL, assess
+
+    def _visibility(files: dict[str, bytes]) -> tuple[str, dict[str, Any]]:
+        meta = UniAppAnalyzer().analyze(_TrackingContext(files=files)).meta
+        return assess({"meta": {"resource_files_scanned": 1, **meta}})["sources"]["resource"][
+            "visibility"
+        ], meta
+
+    clean = {"assets/apps/__UNI__OK0001/www/manifest.json": b'{"id": "__UNI__OK0001"}'}
+    assert _visibility(clean)[0] == VIS_COMPLETE
+    for raw in (
+        b'{"id": "__UNI__GAP001"',  # truncated JSON
+        b"[1, 2]",  # root is not an object
+        b"\x80\x81\x82\x83",  # not decodable text
+        b'{"id": "__UNI__GAP001", "encrypt": true}',  # declared encryption
+    ):
+        visibility, meta = _visibility({"assets/apps/__UNI__GAP001/www/manifest.json": raw})
+        assert meta["uniapp_content_truncated"] == 1, raw
+        assert visibility == VIS_PARTIAL, raw
+
+
+def test_encoded_separator_inside_keyish_segment_is_redacted() -> None:
+    manifest = {
+        "id": "__UNI__SEP001",
+        "a": "https://api.example.test/v1/token%2FSYNTH_SLASH_VALUE",
+        "b": "https://api.example.test/v1/api%5Fkey%253FSYNTH_DOUBLE_VALUE",
+        "c": "https://api.example.test/v1/token%26SYNTH_AMP_VALUE/ok",
+        "d": "https://api.example.test/v1/a%2Fb",
+    }
+    ctx = _TrackingContext(
+        files={"assets/apps/__UNI__SEP001/www/manifest.json": json.dumps(manifest).encode("utf-8")}
+    )
+
+    result = UniAppAnalyzer().analyze(ctx)
+
+    assert {ep.value for ep in result.endpoints if ep.kind == "url"} == {
+        "https://api.example.test/v1/<redacted>",
+        "https://api.example.test/v1/<redacted>/ok",
+        "https://api.example.test/v1/a%2Fb",
+    }
+    serialized = json.dumps([[ev.snippet, ev.location] for ep in result.endpoints for ev in ep.evidences])
+    assert "SYNTH_" not in serialized

@@ -17,7 +17,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
@@ -178,7 +178,9 @@ def _sanitize_url_path(path: str) -> str:
             sanitized.append("<redacted>")
             continue
         keyish = any(part in form for form in forms for part in _SECRET_KEY_PARTS)
-        if keyish and any("=" in form or ";" in form for form in forms):
+        # Decoded forms may hide separators ("%2F", "%3D", ...) that fold a key and its
+        # value into one raw segment: redact the whole segment when key-like.
+        if keyish and any(sep in form for form in forms for sep in "=;/\\?#&"):
             sanitized.append("<redacted>")
             continue
         sanitized.append(seg)
@@ -262,14 +264,17 @@ def _scan_manifest(
 ) -> int:
     if _looks_encrypted_or_binary(raw):
         _append_gap(gaps, path, "encrypted", "non-utf8 or binary manifest.json", coverage)
+        coverage["content_truncated"] += 1
         return 0
     try:
         tree = json.loads(raw.decode("utf-8-sig"), parse_constant=reject_nonfinite_json_constant)
     except (ValueError, UnicodeError, RecursionError):
         _append_gap(gaps, path, "truncated", "invalid or truncated manifest.json", coverage)
+        coverage["content_truncated"] += 1
         return 0
     if not isinstance(tree, dict):
         _append_gap(gaps, path, "truncated", "manifest.json root is not an object", coverage)
+        coverage["content_truncated"] += 1
         return 0
 
     raw_id = tree.get("id")
@@ -295,11 +300,11 @@ def _scan_manifest(
             else:
                 coverage["items_omitted"] += 1
 
-    if tree.get("encrypt") or tree.get("encrypted"):
-        _append_gap(gaps, path, "encrypted", "manifest declares encryption", coverage)
-
     endpoints_added = 0
     partial = False
+    if tree.get("encrypt") or tree.get("encrypted"):
+        _append_gap(gaps, path, "encrypted", "manifest declares encryption", coverage)
+        partial = True
     visited = 1  # root
     # Lazy DFS over child iterators: node and pointer-length limits are checked before
     # any child pointer string or child frame is built.
@@ -409,6 +414,7 @@ def _scan_static_text(
 ) -> int:
     if _looks_encrypted_or_binary(raw):
         _append_gap(gaps, path, "encrypted", "non-utf8 or binary payload", coverage)
+        coverage["content_truncated"] += 1
         return 0
     text = raw.decode("utf-8-sig")
     endpoints_added = 0
@@ -454,6 +460,31 @@ def _scan_static_text(
             {"provider": name, "identifier": ident, "location": location},
         )
     return endpoints_added
+
+
+def bounded_target_paths(paths: Iterable[object]) -> list[str]:
+    """UniApp read targets in analyzer order (sorted, duplicates kept)."""
+    return sorted(p for p in paths if isinstance(p, str) and _UNIAPP_TARGET_RE.fullmatch(p))
+
+
+def bounded_read_cap(used: int, declared: object) -> int | None:
+    """Cap for the next bounded read, or None when the analyzer skips it without reading."""
+    if used >= MAX_TOTAL_BYTES:
+        return None
+    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+        return None
+    if declared > MAX_FILE_BYTES or used + declared > MAX_TOTAL_BYTES:
+        return None
+    return min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - used)
+
+
+def bounded_read_charge(declared: int, cap: int, raw: object, reason: str | None) -> int:
+    """Total-budget charge of one attempted bounded read."""
+    if reason == "actual_over_cap":
+        return cap
+    if isinstance(raw, bytes):
+        return max(declared, len(raw))
+    return declared
 
 
 class UniAppAnalyzer(BaseAnalyzer):
@@ -619,14 +650,14 @@ class UniAppAnalyzer(BaseAnalyzer):
             try:
                 raw, reason = ctx.read_file_bounded(path, cap)
             except Exception:  # noqa: BLE001
-                bytes_budget_used += declared
+                bytes_budget_used += bounded_read_charge(declared, cap, None, None)
                 coverage["read_failed"] += 1
                 _append_gap(gaps, path, "read_failed", "read_file raised", coverage)
                 continue
 
             if reason == "actual_over_cap":
                 # Decode stopped at cap+1 bytes: the declaration under-reported the member.
-                bytes_budget_used += cap
+                bytes_budget_used += bounded_read_charge(declared, cap, raw, reason)
                 if cap >= MAX_FILE_BYTES:
                     coverage["oversize_skipped"] += 1
                     _append_gap(
@@ -648,7 +679,7 @@ class UniAppAnalyzer(BaseAnalyzer):
                 continue
 
             if not isinstance(raw, bytes):
-                bytes_budget_used += declared
+                bytes_budget_used += bounded_read_charge(declared, cap, raw, reason)
                 coverage["read_failed"] += 1
                 if reason in FILE_READ_FAILURE_REASONS or reason in (
                     "missing_declaration", "declared_over_cap",
@@ -662,7 +693,7 @@ class UniAppAnalyzer(BaseAnalyzer):
             actual_len = len(raw)
             over_file = actual_len > MAX_FILE_BYTES
             over_total = (bytes_budget_used + actual_len) > MAX_TOTAL_BYTES
-            bytes_budget_used += max(declared, actual_len)
+            bytes_budget_used += bounded_read_charge(declared, cap, raw, reason)
 
             if over_file:
                 coverage["oversize_skipped"] += 1
