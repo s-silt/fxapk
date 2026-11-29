@@ -41,6 +41,7 @@ class FakeGit:
         self.index = index
         self.attrs = attrs
         self.smudge: dict[str, bytes] = {}
+        self.filters: dict[tuple[str, bool], str] = {}
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, args: Sequence[str], repo_root: Path) -> bytes:
@@ -52,6 +53,9 @@ class FakeGit:
             return f"{repo_root / '.git'}\n".encode()
         if args[0] == "check-attr":
             rel = args[-1]
+            if "filter" in args:
+                staged = any(a.startswith("--work-tree=") for a in self.calls[-1])
+                return f"{rel}\0filter\0{self.filters.get((rel, staged), 'unspecified')}\0".encode()
             value = self.attrs[(rel, "--cached" in args)]
             return f"{rel}\0text\0{value}\0".encode()
         if args[:2] == ["cat-file", "blob"]:
@@ -96,9 +100,13 @@ def repo(tmp_path: Path) -> Path:
         f'    commit: "{CDN_COMMIT}"\n'
         "    path: cmd/generate-index/provider.yaml\n"
         "    section: common.fqdn\n"
-        '    corroborates: ["providers.yaml#cdn.aliyun"]\n'
+        '    corroborates: ["providers.yaml#cdn.aliyun", "providers.yaml#cdn.tencent"]\n'
         "    entries_copied: false\n"
-        "    generated_ip_feeds_included: false\n",
+        "    generated_ip_feeds_included: false\n"
+        "entries:\n"
+        "  - {provider_id: cdn.tencent, source_id: 'providers.yaml#cdn.tencent'}\n"
+        "  - {provider_id: cdn.aliyun, source_id: 'providers.yaml#cdn.aliyun'}\n"
+        "  - {provider_id: cdn.huawei, source_id: 'providers.yaml#cdn.huawei'}\n",
         encoding="utf-8",
     )
     (rules / "providers.yaml").write_text(
@@ -108,6 +116,11 @@ def repo(tmp_path: Path) -> Path:
         "      dns:\n"
         "        cname_suffix:\n"
         "          - {value: edge.example.net}\n"
+        "          - {value: local-only.example.com}\n"
+        "  - id: cdn.tencent\n"
+        "    signals:\n"
+        "      dns:\n"
+        "        cname_suffix:\n"
         "          - {value: local-only.example.com}\n",
         encoding="utf-8",
     )
@@ -136,6 +149,55 @@ def test_offline_default_passes_without_network(repo: Path) -> None:
     assert summary.local.checkout_digests == PINS
 
 
+def _rewrite(path: Path, old: str, new: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    assert old in text
+    path.write_text(text.replace(old, new), encoding="utf-8")
+
+
+def test_offline_rejects_agreed_commit_drift_and_omitted_reference(repo: Path) -> None:
+    drifted = "3" * 40
+    _rewrite(repo / snap.NOTICES_REL, CDN_COMMIT, drifted)
+    _rewrite(repo / snap.CDN_SNAPSHOT_REL, CDN_COMMIT, drifted)
+    _rewrite(repo / snap.CDN_SNAPSHOT_REL, ', "providers.yaml#cdn.tencent"', "")
+    summary = snap.run_check(repo_root=repo, leakscan_pins=PINS, git=_git(), fetcher=_no_network)
+    assert not summary.ok
+    issues = summary.local.issues
+    for label in (snap.NOTICES_REL, snap.CDN_SNAPSHOT_REL):
+        assert any(f"in {label} ({drifted}) differs from tool pin" in i for i in issues)
+    assert not any("commit mismatch between" in i for i in issues)
+    assert any("providers.yaml#cdn.tencent" in i and "must equal" in i for i in issues)
+
+
+def test_offline_rejects_empty_corroborates(repo: Path) -> None:
+    _rewrite(
+        repo / snap.CDN_SNAPSHOT_REL,
+        '["providers.yaml#cdn.aliyun", "providers.yaml#cdn.tencent"]',
+        "[]",
+    )
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=_git())
+    assert not report.ok
+    assert any("corroborates list is empty" in i for i in report.issues)
+
+
+def test_run_git_pins_relative_index_file_to_repo_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, str] = {}
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        env = kwargs["env"]
+        assert isinstance(env, dict)
+        seen.update(env)  # pyright: ignore[reportUnknownArgumentType]
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setenv("GIT_INDEX_FILE", "alt.index")
+    monkeypatch.setattr(snap.subprocess, "run", fake_run)
+    snap.run_git(["-C", str(tmp_path / "elsewhere"), "ls-files"], tmp_path)
+    assert seen["GIT_INDEX_FILE"] == os.path.abspath(tmp_path / "alt.index")
+    assert os.environ["GIT_INDEX_FILE"] == "alt.index"
+
+
 @pytest.mark.parametrize(
     ("override", "value"),
     [("psl_worktree", "set"), ("mpl_cached", "unspecified"), ("psl_cached", "auto")],
@@ -144,6 +206,36 @@ def test_effective_text_attribute_must_be_unset(repo: Path, override: str, value
     report = snap.verify_local_state(repo, leakscan_pins=PINS, git=_git(**{override: value}))
     assert not report.ok
     assert any("expected unset (-text)" in issue for issue in report.issues)
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_custom_filter_driver_refused_before_any_conversion(repo: Path, staged: bool) -> None:
+    git = _git()
+    git.filters[(snap.PSL_LOCAL_REL, staged)] = "lfs"
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=git)
+    assert any("filter=lfs" in i and "refused" in i for i in report.issues)
+    psl_conversions = [
+        c
+        for c in git.calls
+        if any(a in (f"--path={snap.PSL_LOCAL_REL}", f":{snap.PSL_LOCAL_REL}") for a in c)
+        and ("--filters" in c or "hash-object" in c)
+        and (any(a.startswith("--work-tree=") for a in c) == staged)
+    ]
+    assert psl_conversions == []
+
+
+def test_conversion_commands_neutralize_ambiguous_filter_names(repo: Path) -> None:
+    git = _git()
+    snap.verify_local_state(repo, leakscan_pins=PINS, git=git)
+    conversions = [
+        c for c in git.calls if "--filters" in c or any(a.startswith("--path=") for a in c)
+    ]
+    assert conversions
+    for call in conversions:
+        for name in ("unspecified", "unset"):
+            for key in ("clean", "smudge", "process"):
+                assert f"filter.{name}.{key}=" in call
+            assert f"filter.{name}.required=false" in call
 
 
 def test_index_bytes_mismatch_blocks_even_when_checkout_matches(repo: Path) -> None:
@@ -229,9 +321,10 @@ def test_cdncheck_corroboration_is_readonly_and_deterministic(repo: Path) -> Non
     )
     assert summary.ok
     assert summary.cdncheck is not None
-    (item,) = summary.cdncheck.corroborations
-    assert item.corroborated == ("edge.example.net",)
-    assert item.local_only == ("local-only.example.com",)
+    items = {i.provider_id: i for i in summary.cdncheck.corroborations}
+    assert items["cdn.aliyun"].corroborated == ("edge.example.net",)
+    assert items["cdn.aliyun"].local_only == ("local-only.example.com",)
+    assert items["cdn.tencent"].corroborated == ("local-only.example.com",)
     first = json.dumps(snap.summary_to_dict(summary), sort_keys=True)
     assert first == json.dumps(snap.summary_to_dict(summary), sort_keys=True)
 
@@ -259,7 +352,7 @@ def test_cdncheck_same_suffix_under_wrong_provider_is_not_corroborated(repo: Pat
         fetcher=lambda url, limit, timeout: CDN_YAML,
     )
     assert summary.cdncheck is not None
-    (item,) = summary.cdncheck.corroborations
+    item = next(i for i in summary.cdncheck.corroborations if i.provider_id == "cdn.aliyun")
     # local-only.example.com exists upstream, but only under the wrong vendor ("腾讯云 CDN")
     # and an ASCII "aliyun" decoy key that is not the official cdncheck key form.
     assert snap.UPSTREAM_PROVIDER_KEYS == {"cdn.aliyun": "阿里云 CDN", "cdn.tencent": "腾讯云 CDN"}
@@ -280,7 +373,7 @@ def test_cdncheck_unmapped_provider_is_uncorroborated(
         fetcher=lambda url, limit, timeout: CDN_YAML,
     )
     assert not summary.ok and summary.cdncheck is not None
-    (item,) = summary.cdncheck.corroborations
+    item = next(i for i in summary.cdncheck.corroborations if i.provider_id == "cdn.aliyun")
     assert item.upstream_key is None and item.corroborated == ()
 
 
@@ -442,8 +535,8 @@ def test_unofficial_urls_rejected(url: str) -> None:
 class _FakeResponse:
     status = 200
 
-    def __init__(self, body: bytes) -> None:
-        self.headers: dict[str, str] = {}
+    def __init__(self, body: bytes, headers: dict[str, str] | None = None) -> None:
+        self.headers: dict[str, str] = dict(headers or {})
         self._body = body
 
     def read(self, n: int) -> bytes:
@@ -458,11 +551,12 @@ class _FakeResponse:
 
 
 class _FakeOpener:
-    def __init__(self, body: bytes) -> None:
+    def __init__(self, body: bytes, headers: dict[str, str] | None = None) -> None:
         self.body = body
+        self.headers = headers
 
     def open(self, request: object, timeout: float) -> _FakeResponse:
-        return _FakeResponse(self.body)
+        return _FakeResponse(self.body, self.headers)
 
 
 def test_fetch_bounded_bytes_enforces_limit() -> None:
@@ -472,6 +566,15 @@ def test_fetch_bounded_bytes_enforces_limit() -> None:
         snap.fetch_bounded_bytes(url, max_bytes=10, opener=opener)  # pyright: ignore[reportArgumentType]
     opener.body = b"x" * 10
     assert snap.fetch_bounded_bytes(url, max_bytes=10, opener=opener) == b"x" * 10  # pyright: ignore[reportArgumentType]
+
+
+def test_fetch_short_body_against_content_length_is_fetch_error(repo: Path) -> None:
+    url = snap.build_official_url("cdncheck", CDN_COMMIT)
+    opener = _FakeOpener(CDN_YAML[:-5], {"Content-Length": str(len(CDN_YAML))})
+    with pytest.raises(snap.BoundedDownloadError, match="incomplete download"):
+        snap.fetch_bounded_bytes(url, max_bytes=snap.MAX_CDNCHECK_BYTES, opener=opener)  # pyright: ignore[reportArgumentType]
+    opener.body = CDN_YAML
+    assert snap.fetch_bounded_bytes(url, max_bytes=snap.MAX_CDNCHECK_BYTES, opener=opener) == CDN_YAML  # pyright: ignore[reportArgumentType]
 
 
 def test_cli_sync_requires_fetch(repo: Path) -> None:

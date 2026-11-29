@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -53,6 +54,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from fxapk.core.atomic import _replace_temp  # noqa: E402
 from fxapk.core.leakscan import _PINNED_DOMAIN_FILES  # noqa: E402
 
 SourceName = Literal["psl", "cdncheck"]
@@ -142,6 +144,7 @@ class CdnSnapshotPin:
     corroborates: tuple[str, ...]
     entries_copied: bool
     generated_ip_feeds_included: bool
+    declared_provider_ids: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -256,6 +259,11 @@ def _normalize_suffix(value: str) -> str:
 def run_git(args: Sequence[str], repo_root: Path) -> bytes:
     """Run a local, read-only git plumbing command; never contacts a remote."""
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1")
+    index_file = env.get("GIT_INDEX_FILE")
+    if index_file and not os.path.isabs(index_file):
+        # Relative index paths resolve against git's cwd; pin to repo_root so ``-C <temp>``
+        # staged views keep reading the caller's index.
+        env["GIT_INDEX_FILE"] = os.path.abspath(os.path.join(repo_root, index_file))
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), *args],
@@ -291,6 +299,27 @@ def read_index_blob(git: GitRunner, repo_root: Path, rel_path: str) -> bytes:
     return git(["cat-file", "blob", f":{rel_path}"], repo_root)
 
 
+_FILTER_ATTR_SAFE = ("unspecified", "unset")
+# Git prints a driver literally named "unspecified"/"unset" the same as no driver, so those two
+# names are neutralized on every conversion command: empty clean/smudge/process run nothing.
+_NEUTRALIZE_FILTER_ARGS: tuple[str, ...] = tuple(
+    arg
+    for name in _FILTER_ATTR_SAFE
+    for key in ("clean", "smudge", "process")
+    for arg in ("-c", f"filter.{name}.{key}=")
+) + tuple(arg for name in _FILTER_ATTR_SAFE for arg in ("-c", f"filter.{name}.required=false"))
+
+
+def effective_filter_attribute(
+    git: GitRunner, repo_root: Path, rel_path: str, prefix: Sequence[str]
+) -> str:
+    """Return the ``filter`` attribute as resolved by the conversion command's own view."""
+    fields = git([*prefix, "check-attr", "-z", "filter", "--", rel_path], repo_root).split(b"\0")
+    if len(fields) != 4 or fields[1] != b"filter" or fields[3] != b"":
+        raise SnapshotConfigError(f"unexpected git check-attr output for {rel_path}")
+    return fields[2].decode("utf-8", errors="replace")
+
+
 def filter_conversion_issues(
     git: GitRunner, repo_root: Path, rel_path: str, index_bytes: bytes | None, checkout: bool
 ) -> list[str]:
@@ -312,9 +341,17 @@ def filter_conversion_issues(
         )
         checkout_file = str((repo_root / rel_path).resolve())
         for view, prefix in views:
+            driver = effective_filter_attribute(git, repo_root, rel_path, prefix)
+            if driver not in _FILTER_ATTR_SAFE:
+                issues.append(
+                    f"{rel_path} has filter={driver} with {view} attributes; custom filter drivers "
+                    "are refused and never invoked"
+                )
+                continue
+            conv = (*prefix, *_NEUTRALIZE_FILTER_ARGS, *_AUTOCRLF_ARGS)
             if index_bytes is not None:
                 smudged = git(
-                    [*prefix, *_AUTOCRLF_ARGS, "cat-file", "--filters", f":{rel_path}"], repo_root
+                    [*conv, "cat-file", "--filters", f":{rel_path}"], repo_root
                 )
                 if smudged != index_bytes:
                     issues.append(
@@ -324,7 +361,7 @@ def filter_conversion_issues(
             if checkout:
                 raw_oid = git(["hash-object", "--no-filters", "--", checkout_file], repo_root).strip()
                 clean_oid = git(
-                    [*prefix, *_AUTOCRLF_ARGS, "hash-object", f"--path={rel_path}", "--", checkout_file],
+                    [*conv, "hash-object", f"--path={rel_path}", "--", checkout_file],
                     repo_root,
                 ).strip()
                 if raw_oid != clean_oid:
@@ -346,7 +383,7 @@ def _atomic_replace_public(path: Path, data: bytes, mode: int) -> None:
             os.fsync(handle.fileno())
             if os.name != "nt":
                 os.fchmod(handle.fileno(), mode)
-        os.replace(tmp, path)
+        _replace_temp(Path(tmp), path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -414,12 +451,19 @@ def load_cdn_snapshot_pin(snapshot_path: Path) -> CdnSnapshotPin:
         raise SnapshotConfigError(f"{CDN_SNAPSHOT_REL} invalid corroborates list")
     if not isinstance(entries_copied, bool) or not isinstance(generated, bool):
         raise SnapshotConfigError(f"{CDN_SNAPSHOT_REL} boolean flags missing or invalid")
+    declared: object = loaded.get("entries")
+    declared_ids: set[str] = set()
+    if isinstance(declared, list):
+        for item in declared:  # pyright: ignore[reportUnknownVariableType]
+            if isinstance(item, dict) and isinstance(item.get("provider_id"), str):  # pyright: ignore[reportUnknownMemberType]
+                declared_ids.add(str(item["provider_id"]))  # pyright: ignore[reportUnknownArgumentType]
     return CdnSnapshotPin(
         version=version.strip(),
         commit=commit,
         corroborates=tuple(str(item) for item in corroborates),  # pyright: ignore[reportUnknownVariableType]
         entries_copied=entries_copied,
         generated_ip_feeds_included=generated,
+        declared_provider_ids=tuple(sorted(declared_ids)),
     )
 
 
@@ -616,10 +660,32 @@ def verify_local_state(
             issues.append(f"{CDN_SNAPSHOT_REL} must keep entries_copied: false")
         if cdn_pin.generated_ip_feeds_included:
             issues.append(f"{CDN_SNAPSHOT_REL} must keep generated_ip_feeds_included: false")
+        for label, commit in ((CDN_SNAPSHOT_REL, cdn_pin.commit),) + (
+            () if notices is None else ((NOTICES_REL, notices.cdncheck_commit),)
+        ):
+            if commit != CDNCHECK_PINNED_COMMIT:
+                issues.append(
+                    f"cdncheck commit in {label} ({commit}) differs from tool pin "
+                    f"CDNCHECK_PINNED_COMMIT ({CDNCHECK_PINNED_COMMIT})"
+                )
         if notices is not None and cdn_pin.commit != notices.cdncheck_commit:
             issues.append(
                 f"cdncheck commit mismatch between {CDN_SNAPSHOT_REL} ({cdn_pin.commit}) "
                 f"and {NOTICES_REL} ({notices.cdncheck_commit})"
+            )
+        expected_refs = sorted(
+            f"providers.yaml#{pid}"
+            for pid in UPSTREAM_PROVIDER_KEYS
+            if pid in cdn_pin.declared_provider_ids
+        )
+        if not cdn_pin.corroborates:
+            issues.append(f"{CDN_SNAPSHOT_REL} cdncheck corroborates list is empty")
+        if len(set(cdn_pin.corroborates)) != len(cdn_pin.corroborates):
+            issues.append(f"{CDN_SNAPSHOT_REL} cdncheck corroborates has duplicates")
+        if sorted(set(cdn_pin.corroborates)) != expected_refs:
+            issues.append(
+                f"{CDN_SNAPSHOT_REL} cdncheck corroborates {sorted(set(cdn_pin.corroborates))} "
+                f"must equal declared entries with approved upstream keys {expected_refs}"
             )
         try:
             corroborated = load_canonical_corroborated_suffixes(
@@ -711,6 +777,7 @@ def fetch_bounded_bytes(
             if status != 200:
                 raise BoundedDownloadError(f"unexpected HTTP status {status} for {validated}")
             declared = response.headers.get("Content-Length")
+            declared_len: int | None = None
             if declared is not None:
                 try:
                     declared_len = int(declared)
@@ -730,10 +797,15 @@ def fetch_bounded_bytes(
                     raise BoundedDownloadError(
                         f"response exceeded byte limit ({max_bytes} bytes) for {validated}"
                     )
+            if declared_len is not None and len(buf) != declared_len:
+                raise BoundedDownloadError(
+                    f"incomplete download for {validated}: received {len(buf)} of "
+                    f"{declared_len} declared bytes"
+                )
             return bytes(buf)
     except BoundedDownloadError:
         raise
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
         raise BoundedDownloadError(f"download failed for {validated}: {exc}") from exc
 
 
