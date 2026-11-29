@@ -1524,7 +1524,7 @@ def ensure_private_derived_index_dir(
             try:
                 os.mkdir(abs_child, 0o700)
             except FileExistsError:
-                pass
+                _LOGGER.debug("derived_index_dir_mkdir_race")
             except OSError:
                 return None
 
