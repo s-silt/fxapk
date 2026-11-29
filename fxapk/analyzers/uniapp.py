@@ -347,6 +347,9 @@ def _scan_manifest(
 
         next_provider = provider_ctx
         if is_dict:
+            if _is_secret_key(key) and isinstance(item, (str, dict, list)):
+                # Sensitive subtree: never collected, never recursed.
+                continue
             if key in _PROVIDER_SECTIONS:
                 next_provider = key
             elif provider_ctx in _PROVIDER_SECTIONS and isinstance(item, dict):
@@ -380,8 +383,6 @@ def _scan_manifest(
                             "location": f"{path}#{next_ptr}",
                         },
                     )
-            if _is_secret_key(key) and isinstance(item, str):
-                continue
 
         if isinstance(item, dict):
             frames.append((next_ptr, iter(item.items()), next_provider, True))

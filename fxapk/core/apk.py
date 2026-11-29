@@ -591,7 +591,7 @@ _MEMBER_READ_CAP: ContextVar[_MemberReadCap | None] = ContextVar("member_read_ca
 
 def _read_member_bounded(
     ctx: Any, path: str, max_bytes: int, declared: int | None, known: bytes | None,
-    known_extra: int = 0, known_failure: tuple[str, int] | None = None,
+    known_extra: int = 0, known_failure: tuple[str, int] | None = None, failed_work: int = 0,
 ) -> tuple[bytes | None, str | None]:
     """Shared ``read_file_bounded``: gate the original declaration and known bytes, then
     decode through ``ctx.read_file`` with the inflate output capped at ``max_bytes``.
@@ -599,7 +599,10 @@ def _read_member_bounded(
     ``known_extra`` is the measured decode work beyond ``len(known)`` (failed attempts
     before a fallback), so a cache hit costs what the cold capped decode would have.
     ``known_failure`` is a ``(reason, cap)`` receipt from an earlier capped capture of
-    the same member; it answers any request whose cap it covers.
+    the same member; it answers any request whose cap it covers. Replayed non-cap receipts
+    are recorded on the ledger exactly as the cold ``ctx.read_file`` failure would be.
+    ``failed_work`` is the measured decode work of a cached failed read: above a smaller
+    cap the cold capped decode would have tripped, so it answers ``actual_over_cap``.
 
     Cap denials are analyzer-local: never cached and never written to the ledger, so other
     analyzers still see the member and real ledger reasons are returned unchanged.
@@ -612,9 +615,16 @@ def _read_member_bounded(
         return None, "declared_over_cap"
     if known is not None and len(known) + max(0, known_extra) > max_bytes:
         return None, "actual_over_cap"
+    if known is None and failed_work > max_bytes:
+        return None, "actual_over_cap"
     if known is None and known_failure is not None:
         reason, captured_cap = known_failure
-        if reason != "actual_over_cap" or max_bytes <= captured_cap:
+        if reason != "actual_over_cap":
+            ledger = ctx.file_read_ledger
+            ledger.request(path)
+            ledger.record_failure(path, reason)
+            return None, reason
+        if max_bytes <= captured_cap:
             return None, reason
     cell = _MemberReadCap(max_bytes)
     token = _MEMBER_READ_CAP.set(cell)
@@ -1290,9 +1300,15 @@ class ApkContext:
 
     def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
         """Opt-in BoundedReadContext: read_file with the decode capped at ``max_bytes``."""
-        known = self._read_cache.get(path)
-        extra = self._read_cache_receipts.get(path, (0, None))[0] if known is not None else 0
-        return _read_member_bounded(self, path, max_bytes, self._declared_sizes.get(path), known, extra)
+        cache = self._read_cache
+        known = cache.get(path)
+        receipt_work = self._read_cache_receipts.get(path, (0, None))[0]
+        extra = receipt_work if known is not None else 0
+        failed_work = receipt_work if path in cache and known is None else 0
+        return _read_member_bounded(
+            self, path, max_bytes, self._declared_sizes.get(path), known, extra,
+            failed_work=failed_work,
+        )
 
     def read_file(self, path: str) -> bytes | None:
         ledger = self.file_read_ledger

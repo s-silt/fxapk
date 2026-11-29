@@ -232,9 +232,12 @@ class SnapshotContext:
         """Opt-in BoundedReadContext: same gates/reasons as ApkContext.read_file_bounded."""
         from fxapk.core.apk import _read_member_bounded
 
+        known = self._files.get(path)
+        overhead = self._prefetch_decode_overhead.get(path, 0)
         return _read_member_bounded(
-            self, path, max_bytes, self.original_declared_size(path), self._files.get(path),
-            self._prefetch_decode_overhead.get(path, 0), self._bounded_capture_failures.get(path),
+            self, path, max_bytes, self.original_declared_size(path), known,
+            overhead if known is not None else 0, self._bounded_capture_failures.get(path),
+            failed_work=overhead if known is None else 0,
         )
 
     def _lazy_read(self, path: str) -> bytes | None:
@@ -440,10 +443,12 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
             Callable[[str, int], "tuple[bytes | None, str | None]"] | None,
             getattr(ctx, "read_file_bounded", None),
         )
-        if callable(bounded_reader):
+        if callable(bounded_reader) and getattr(ctx, "parser_limits", None) is None:
             # Capture UniApp targets from this same context in the analyzer's own target
             # order, gates and budget accounting, so the worker never re-opens the APK for
             # them and cold/warm/snapshot runs see identical original bytes and decode cost.
+            # Isolated load skips this: the capture would add wire bytes outside the
+            # snapshot output budgets; targets use the capped, sample-checked read IPC.
             from fxapk.analyzers import uniapp as uniapp_analyzer
 
             used = 0
@@ -469,8 +474,12 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                     else:
                         data, reason = known, None
                 elif path in capture_failures:
-                    # Caps never grow along the target order, so the receipt answers it.
-                    data, reason = None, capture_failures[path][0]
+                    # Caps never grow along the target order, so the receipt answers it,
+                    # unless the failed read's measured work exceeds this smaller cap.
+                    if decode_overhead.get(path, 0) > cap:
+                        data, reason = None, "actual_over_cap"
+                    else:
+                        data, reason = None, capture_failures[path][0]
                 else:
                     try:
                         data, reason = bounded_reader(path, cap)
@@ -480,6 +489,10 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                         # Declaration gates are recomputed identically by the bounded reader.
                         if reason not in ("missing_declaration", "declared_over_cap"):
                             capture_failures[path] = (reason or "unavailable_context", cap)
+                            if reason != "actual_over_cap" and isinstance(ctx, ApkContext):
+                                work = ctx._read_cache_receipts.get(path, (0, None))[0]
+                                if work:
+                                    decode_overhead[path] = work
                     else:
                         files[path] = data
                         if isinstance(ctx, ApkContext) and ctx._last_resource_decode_overhead:

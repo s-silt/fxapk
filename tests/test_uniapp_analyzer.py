@@ -864,3 +864,81 @@ def test_encoded_separator_inside_keyish_segment_is_redacted() -> None:
     }
     serialized = json.dumps([[ev.snippet, ev.location] for ep in result.endpoints for ev in ep.evidences])
     assert "SYNTH_" not in serialized
+
+
+def _receipt_snapshot(
+    failures: dict[str, tuple[str, int]], overhead: dict[str, int]
+) -> SnapshotContext:
+    return SnapshotContext(
+        package_name="", manifest_xml="", platform="android",
+        config=AnalysisConfig(online=False), apk_path="", extra_dex_paths=[],
+        jadx_cache_root=None, jadx_baseline_index=None, permissions=[],
+        components=ComponentSet(), dex_strings=(), file_list=list(_EQ_FILES), native_libs=[],
+        certificates=[], files={}, declared_sizes=dict(_EQ_DECLARED),
+        prefetch_decode_overhead=overhead, bounded_capture_failures=failures,
+    )
+
+
+def test_cached_failure_work_replays_cold_cap_and_ledger_in_serial_and_snapshot() -> None:
+    work = 50  # measured decode work of a failed read (typed fake receipt, no archive)
+    warm = _eq_apk_ctx(_ShimReader(_EQ_FILES))
+    warm._read_cache[_EQ_SERVICE] = None
+    warm._read_cache_receipts[_EQ_SERVICE] = (work, "read_failure")
+    snapshot = _receipt_snapshot({_EQ_SERVICE: ("read_failure", 64)}, {_EQ_SERVICE: work})
+    gap: dict[str, str] = {"path": _EQ_SERVICE, "source": "uniapp", "reason": "read_failure"}
+    for ctx in (warm, snapshot):
+        ledger = ctx.file_read_ledger
+        ledger.begin_scope()
+        assert ctx.read_file_bounded(_EQ_SERVICE, work - 1) == (None, "actual_over_cap")
+        assert ledger.end_scope("uniapp") == []
+        ledger.begin_scope()
+        assert ctx.read_file_bounded(_EQ_SERVICE, 64) == (None, "read_failure")
+        assert ledger.end_scope("uniapp") == [gap]
+
+
+def test_snapshot_cap_denial_receipt_stays_private() -> None:
+    snapshot = _receipt_snapshot({_EQ_SERVICE: ("actual_over_cap", 64)}, {})
+    snapshot.file_read_ledger.begin_scope()
+    assert snapshot.read_file_bounded(_EQ_SERVICE, 64) == (None, "actual_over_cap")
+    assert snapshot.file_read_ledger.end_scope("uniapp") == []
+    assert snapshot.file_read_ledger.failure_for(_EQ_SERVICE) is None
+
+
+def test_isolated_build_snapshot_omits_uniapp_capture_payload() -> None:
+    unrelated = "assets/config/other.json"
+    reader = _ShimReader({**_EQ_FILES, unrelated: b'{"k": 1}'})
+    ctx = _eq_apk_ctx(reader)
+    limits: dict[str, Any] = ParserLimits(timeout_sec=90, memory_bytes=2 * 1024**3).to_dict()
+    ctx.__dict__["parser_limits"] = limits
+    snapshot = build_snapshot(ctx)
+    assert reader.calls == [unrelated]
+    assert snapshot._files == {unrelated: b'{"k": 1}'}
+    assert snapshot._bounded_capture_failures == {}
+    assert set(parser_worker.snapshot_to_dict(snapshot)["files"]) == {unrelated}
+
+
+def test_manifest_skips_every_value_type_under_sensitive_keys() -> None:
+    manifest = {
+        "id": "__UNI__SEC001",
+        "sdkConfigs": {
+            "oauth": {
+                "weixin": {
+                    "appid": "wxSAFE01",
+                    "appsecret": {"url": "https://harmless-a.example.test/SYNTH_A"},
+                },
+            },
+        },
+        "privateBlob": ["https://harmless-b.example.test/SYNTH_B"],
+        "token": {"provider": "SYNTH_C", "nested": {"x": "https://harmless-c.example.test/q"}},
+        "authKey": "https://harmless-d.example.test/SYNTH_D",
+    }
+    ctx = _TrackingContext(
+        files={"assets/apps/__UNI__SEC001/www/manifest.json": json.dumps(manifest).encode("utf-8")}
+    )
+    result = UniAppAnalyzer().analyze(ctx)
+    serialized = json.dumps(
+        {"meta": result.meta, "endpoints": [repr(e) for e in result.endpoints]}, default=repr
+    )
+    assert "wxSAFE01" in serialized
+    assert "harmless" not in serialized
+    assert "SYNTH_" not in serialized
