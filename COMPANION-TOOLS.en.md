@@ -16,6 +16,8 @@ adapters and probes. Credentials, devices and external executables require local
 | Corpus, Phase-1 packages and Phase-2 CLI | Case/corpus storage outside the worktree; human review |
 | `intake-fetch`, `evidence-review`, `recover-runtime` and recovery observer scripts | Saved inputs, a compatible fxfetch CLI and the `review` extra; JADX and authorized device tools as required |
 
+Core code is MIT-licensed; original PSL data is separately MPL-2.0, with notices at [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md). Local CDN edge or tenant hints are not Origin; protected Android cloud candidates are offline and redacted with no credential validation; JA4 derived from available recorded ClientHello treats weak overlap as not the same actor.
+
 The bundled `fxapk/dynamic/frida_probes/` contains `coldstart-config`, `objstore-config`,
 `native-ssl`, `tls-keylog`, `sms-forward-outbound`, `mqtt-xmpp-im`, `telegram-mtproto` and
 `push-c2-inbound`. Additional probes, MCP servers, custom spreadsheets and messaging bridges
@@ -64,6 +66,9 @@ not execution: distinguish `hit/no_record/failed/skipped/disabled`; failure is n
 | jadx, adb, tshark, Frida and frida-dexdump | [Toolchain setup](tools/TOOLCHAIN.en.md) and [Python tool pins](tools/toolchain-requirements.txt) |
 | Android UI plugin | Independent `fxapk-android-ui` (core 2.0.0+); external Android CLI, adb and an authorized device; see the [full guide](ANDROID-UI.en.md) |
 | mitmproxy | A separate environment with explicit executable mappings, as described in the toolchain guide |
+| Optional JADX structure backend | From a checkout of this branch/source, `python -m pip install ".[jadx]"` installs `tree-sitter` and `tree-sitter-java`; default remains regex, with API-only `structure_backend="tree_sitter"` optional and falling back (no public CLI flag) |
+| Hermes bytecode static inspection | [fxapk-hermes](plugins/fxapk-hermes/README.md): explicit `fxapk hermes inspect local.hbc`, v89, static host-only, bounded `python -I`, no automatic scan |
+| Local read-only corpus MCP server | [fxapk-mcp](plugins/fxapk-mcp/README.md): local read-only stdio server started with `--corpus-root`, no network or writes, four read-only tools, source install per its README, not included in the base release |
 
 Default capture/auto still require Frida. Explicit `capture --mode floor-only` needs no Frida,
 but requires adb, device root and device-side tcpdump. Missing prerequisites can block a step;
