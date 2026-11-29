@@ -1176,6 +1176,7 @@ def test_visible_report_passes_visibility_check() -> None:
         {"meta": {
             "dex_available": True, "resource_files_scanned": 12,
             "jadx_receipt": {"status": "ok", "complete": True, "reason_codes": []},
+            "package_name": "com.example.app", "native_obfuscation": [],
         }}
     )
 

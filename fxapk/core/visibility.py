@@ -31,10 +31,13 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from fxapk.core.coverage_lattice import INPUT_GAP_RANK, STEP_GAP_RANK
+from fxapk.core.coverage_lattice import (
+    INPUT_GAP_RANK, STEP_GAP_RANK, VISIBILITY_GAP_RANK, OrderedVisibilityRule,
+    evaluate_ordered_rules, join_receipts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,7 +118,7 @@ RUNTIME_REPORT_NOT_LISTED = "runtime_report_not_listed"
 #: 每个可见性维度实际消费的 ``report.meta`` 原始信号键。快照会记录本轮见到的键集合，
 #: 让后续刷新能区分「合法新增信号」与「旧报告被裁掉了部分输入」。
 _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
-    "manifest": ("apk_validation_ok", "manifest_analysis_failed", "manifest_parse_reason"),
+    "manifest": ("apk_validation_ok", "manifest_analysis_failed", "manifest_parse_reason", "package_name"),
     "dex": (
         "dex_available", "dex_parse_failed", "dex_scanned", "dex_strings_truncated", "dex_string_pool",
         "is_hardened", "hardening_structural", "extra_dex_visibility", "artifact_lineage", "unpacked",
@@ -134,16 +137,26 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
 }
 
 
+#: 弱正向输入：可记入快照溯源/回执，但不构成旧快照（无 ``inputs_seen``）的维度在场判据——
+#: 仅凭它不能冲掉原始扫描/失败信号已丢失的确证盲区。
+_WEAK_INPUT_KEYS = frozenset({"package_name"})
+
+
 def input_keys_seen(
-    meta: Mapping[str, object], source: str | None = None
+    meta: Mapping[str, object], source: str | None = None, *, receipt: bool = False
 ) -> tuple[str, ...]:
-    """返回本轮求值实际可见的输入键（稳定排序）；``source=None`` 时覆盖全部维度。"""
+    """返回本轮求值实际可见的输入键（稳定排序）；``source=None`` 时覆盖全部维度。
+
+    ``receipt=True``：如实枚举全部输入（快照 ``inputs_seen`` 溯源用）。
+    指定 ``source`` 且非 receipt：旧快照兼容的逐维在场判据，排除弱正向键。
+    """
     names = (
         _INPUT_KEYS_BY_SOURCE.get(source, ())
         if source is not None
         else tuple(key for keys in _INPUT_KEYS_BY_SOURCE.values() for key in keys)
     )
-    return tuple(sorted(key for key in names if key in meta))
+    weak = _WEAK_INPUT_KEYS if source is not None and not receipt else frozenset()
+    return tuple(sorted(key for key in names if key in meta and key not in weak))
 
 
 def _meta(report: Any) -> dict:
@@ -153,21 +166,75 @@ def _meta(report: Any) -> dict:
     return m if isinstance(m, dict) else {}
 
 
+def _join_visibility(entries: list[dict]) -> tuple[str, list[str]]:
+    """Monotone worst-gap reduction of declarative visibility receipts.
+
+    ``None`` (no receipts at all) means unobserved → ``unknown``; ``unknown`` is never
+    mistaken for confirmed completeness — ``complete`` requires an explicit positive
+    receipt. On equal rank the earlier (higher-priority) receipt's reasons win.
+    """
+    receipt = join_receipts(entries, VISIBILITY_GAP_RANK)
+    if receipt is None or receipt.status is None or receipt.rank == 0:
+        return VIS_UNKNOWN, ["该来源无任何扫描信号（旧报告，或扫描未运行）——完整性未评估，不得按已确认完整解读"]
+    status = receipt.status if receipt.status in VISIBILITY_LEVELS else VIS_UNKNOWN
+    reason = receipt.reason
+    why = [str(reason)] if isinstance(reason, str) and reason else []
+    return status, why
+
+
+def _hit(status: str, *why: str) -> dict[str, Any]:
+    """Terminal ordered-rule entry."""
+    return {"status": status, "why": list(why)}
+
+
+def _ordered_visibility(
+    meta: dict, rules: tuple[OrderedVisibilityRule, ...], default: tuple[str, str | None]
+) -> tuple[str, list[str]]:
+    """Shared precedence reducer: first terminal rule wins; earlier context notes prefix its reasons.
+
+    No terminal rule → the source's own default (unobserved sources default to ``unknown``).
+    """
+    hit, notes = evaluate_ordered_rules(meta, rules)
+    if hit is None:
+        status, reason = default
+        return status, [*notes, *([reason] if reason else [])]
+    why = hit.get("why")
+    return hit["status"], [*notes, *(why if isinstance(why, list) else [])]
+
+
+def _signal_status(value: object) -> str:
+    """Classify a coverage signal count: absent (unobserved) / zero (no coverage) / positive."""
+    if value is None:
+        return "unobserved"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return "positive" if value > 0 else "zero"
+    return "malformed"
+
+
 def _manifest_visibility(meta: dict) -> tuple[str, list[str]]:
-    """区分 APK 校验拒绝和清单分析失败；缺信号沿用旧报告兼容口径。"""
+    """区分 APK 校验拒绝和清单分析失败；无任何信号 = 未评估（unknown），不得按完整论。
+
+    声明式归约：确证失败（unavailable）在格点上恒压过观察信号；只有显式正向信号
+    （清单面字段已写出）才构成 complete 凭据——「没记录失败」不等于「清单面看全了」。
+    """
+    entries: list[dict] = []
     if meta.get("apk_validation_ok") is False:
-        return VIS_UNAVAILABLE, [
-            "APK 合法性校验未通过（apk_validation_ok=False）："
-            "Manifest/包名/组件/权限面不可信，相关『未发现』不构成完整结论"
-        ]
+        entries.append({
+            "status": VIS_UNAVAILABLE,
+            "reason": "APK 合法性校验未通过（apk_validation_ok=False）："
+                      "Manifest/包名/组件/权限面不可信，相关『未发现』不构成完整结论",
+        })
     if meta.get("manifest_analysis_failed") is True:
         reason = meta.get("manifest_parse_reason")
         if not isinstance(reason, str) or reason not in ("manifest_xml_empty", "manifest_xml_malformed"):
             reason = "manifest_analyzer_error"
-        return VIS_UNAVAILABLE, [
-            f"Manifest 分析未成功完成（{reason}）：清单面不能作穷尽性结论"
-        ]
-    return VIS_COMPLETE, []
+        entries.append({
+            "status": VIS_UNAVAILABLE,
+            "reason": f"Manifest 分析未成功完成（{reason}）：清单面不能作穷尽性结论",
+        })
+    if isinstance(meta.get("package_name"), str) and meta["package_name"]:
+        entries.append({"status": VIS_COMPLETE, "reason": None})
+    return _join_visibility(entries)
 
 
 def manifest_observation_unavailable(meta: dict) -> bool:
@@ -175,87 +242,113 @@ def manifest_observation_unavailable(meta: dict) -> bool:
     return _manifest_visibility(meta)[0] == VIS_UNAVAILABLE
 
 
-def _dex_visibility(meta: dict) -> tuple[str, list[str]]:
-    """DEX 层可见性 + 判定依据。
-
-    ★``packed`` 为空**不等于**未加固：结构性判据（stub-dex 等）命中时 ``packed`` 仍是 None 而
-    ``is_hardened`` 为 True——以 ``packed`` 是否有值来判加固会漏掉全部未识别厂商的壳。
-    """
-    why: list[str] = []
-    if meta.get("dex_parse_failed") is True:
-        return VIS_UNAVAILABLE, ["未取得可解析的 DEX（dex_parse_failed=True）"]
-    if meta.get("dex_available") is False:
-        why.append("DEX 解析失败（dex_available=False）")
-        return VIS_UNAVAILABLE, why
-
-    main = meta.get("main_dex_visibility")
-    decoded = meta.get("dex_decode_visibility")
-    if isinstance(main, dict) and main.get("complete") is False:
-        why.append("主 DEX 部分失败、枚举中断或重复成员名无法唯一解析；见 main_dex_visibility")
-        return VIS_PARTIAL, why
-    if isinstance(decoded, dict) and decoded.get("status") == "partial":
-        why.append("DEX 字符串解码预算触发或解码中断；已读证据保留，见 dex_decode_visibility")
-        return VIS_PARTIAL, why
-
-    # ★加固结论描述的是**原包**。一旦有脱壳 dump 的额外 DEX 并入本次分析（loaded>0），真实代码
-    #   已重新可见，加固不再等同「只剩壳桩」——此时按下方并入完整度评估，而非先行判 stub_only。
-    #   治的正是「29 个 DEX 已并入、字符串 24.5 万，却因 is_hardened=True 仍标 stub_only」：手动
-    #   `analyze --extra-dex` 回灌不走 unpack 那条 remediation 升级路径（不设 unpacked/artifact_lineage），
-    #   于是 stub_only 短路永远抢先命中，把已经看得见的代码判成看不见，抵消脱壳回灌的全部收益。
+def _dex_extra_loaded(meta: Mapping[str, Any]) -> int:
     extra = meta.get("extra_dex_visibility")
-    extra_loaded = int(extra.get("loaded") or 0) if isinstance(extra, dict) else 0
+    return int(extra.get("loaded") or 0) if isinstance(extra, dict) else 0
 
+
+def _dex_hardening(meta: Mapping[str, Any]) -> tuple[bool, object]:
+    """``packed`` 为空不等于未加固：结构判据命中时 ``packed`` 仍是 None 而 ``is_hardened`` 为 True。"""
     structural = meta.get("hardening_structural")
     structural_reason = structural.get("reason") if isinstance(structural, dict) else None
-    hardened = bool(structural_reason) or bool(meta.get("is_hardened"))
-    if hardened and extra_loaded <= 0 and _remediation(meta)[0] != REM_REANALYZED:
-        if structural_reason:
-            why.append(f"结构判据命中加固：{structural_reason}")
-        else:
-            why.append(f"加固判定 is_hardened=True（厂商：{meta.get('packed') or '未识别'}）")
-        return VIS_STUB_ONLY, why
-    if hardened and extra_loaded > 0:
-        why.append(
-            f"原包加固，但已并入 {extra_loaded} 个脱壳回灌 DEX——按并入完整度评估 DEX 可见性，不再按壳桩论"
-        )
-    elif hardened:
-        # 回灌只撤销原包的壳桩判定；当前输入仍须逐项检查，不是完整扫描的凭据。
-        why.append("原包加固；当前输入为脱壳回灌产物，按本次实际扫描评估")
+    return bool(structural_reason) or bool(meta.get("is_hardened")), structural_reason
 
+
+def _dex_stub_rule(meta: dict) -> dict | None:
+    # ★加固结论描述的是**原包**。一旦有脱壳 dump 的额外 DEX 并入本次分析（loaded>0），真实代码
+    #   已重新可见，不再等同「只剩壳桩」；手动 `analyze --extra-dex` 回灌不设 remediation，
+    #   所以必须看 loaded，否则 stub_only 永远抢先命中，抵消回灌收益。
+    hardened, structural_reason = _dex_hardening(meta)
+    if not hardened or _dex_extra_loaded(meta) > 0 or _remediation(meta)[0] == REM_REANALYZED:
+        return None
+    if structural_reason:
+        return _hit(VIS_STUB_ONLY, f"结构判据命中加固：{structural_reason}")
+    return _hit(VIS_STUB_ONLY, f"加固判定 is_hardened=True（厂商：{meta.get('packed') or '未识别'}）")
+
+
+def _dex_hardened_note(meta: dict) -> dict | None:
+    """Context only: reached when the stub rule did not match."""
+    if not _dex_hardening(meta)[0]:
+        return None
+    loaded = _dex_extra_loaded(meta)
+    if loaded > 0:
+        return {"note": f"原包加固，但已并入 {loaded} 个脱壳回灌 DEX——按并入完整度评估 DEX 可见性，不再按壳桩论"}
+    # 回灌只撤销原包的壳桩判定；当前输入仍须逐项检查，不是完整扫描的凭据。
+    return {"note": "原包加固；当前输入为脱壳回灌产物，按本次实际扫描评估"}
+
+
+def _dex_extra_failed_rule(meta: dict) -> dict | None:
+    # ★脱壳产物没全并进来同样是 DEX 面缺口（实测 33 个 dump 只解析成 10 个而分析器 error=0）；
+    #   先于截断判定，因为"两成输入没进来"比"字符串扫到一半"缺得更多。
+    extra = meta.get("extra_dex_visibility")
+    if not isinstance(extra, dict) or int(extra.get("failed") or 0) <= 0:
+        return None
+    by_error = extra.get("failures_by_error")
+    kinds = (
+        "，".join(f"{k}×{v}" for k, v in list(by_error.items())[:3])
+        if isinstance(by_error, dict) and by_error
+        else ""
+    )
+    return _hit(
+        VIS_PARTIAL,
+        f"额外 DEX 请求 {extra.get('requested')} 个、仅并入 {extra.get('loaded')} 个，"
+        f"{extra.get('failed')} 个解析失败（{kinds}）——脱壳产物未全部进入分析",
+    )
+
+
+def _dex_truncated_rule(meta: dict) -> dict | None:
+    # ★扫描截断是最隐蔽的缺口：分析器"跑成功了"，只是没扫完；截断的**事实**必须传下去。
+    if not meta.get("dex_strings_truncated"):
+        return None
+    by = meta.get("dex_strings_truncated_by")
+    who = f"（{', '.join(str(x) for x in by[:6])}）" if isinstance(by, list) and by else ""
+    return _hit(VIS_PARTIAL, f"DEX 字符串数超上限被截断，后段未扫（分析器成功但未扫全）{who}")
+
+
+def _dex_main_partial(meta: dict) -> dict | None:
+    main = meta.get("main_dex_visibility")
+    if isinstance(main, dict) and main.get("complete") is False:
+        return _hit(VIS_PARTIAL, "主 DEX 部分失败、枚举中断或重复成员名无法唯一解析；见 main_dex_visibility")
+    return None
+
+
+def _dex_decode_partial(meta: dict) -> dict | None:
+    decoded = meta.get("dex_decode_visibility")
+    if isinstance(decoded, dict) and decoded.get("status") == "partial":
+        return _hit(VIS_PARTIAL, "DEX 字符串解码预算触发或解码中断；已读证据保留，见 dex_decode_visibility")
+    return None
+
+
+def _dex_opaque_pool(meta: dict) -> dict | None:
     pool = meta.get("dex_string_pool")
     if isinstance(pool, dict) and pool.get("suspicious"):
-        why.append("字符串池不透明度超阈（编译期字符串混淆）")
-        return VIS_OPAQUE, why
+        return _hit(VIS_OPAQUE, "字符串池不透明度超阈（编译期字符串混淆）")
+    return None
 
-    # ★脱壳产物没全并进来，同样是 DEX 面的缺口，而且极易被读成"已完整分析"：
-    #   实测两个样本各 dump 33 个 DEX，androguard 因不认 Android 10+ 的 hidden-api flag
-    #   各只解析成功 10 个，而控制台写的是"33 个并入静态分析"、分析器状态 error=0。
-    #   ——先于截断判定，因为"两成输入没进来"比"字符串扫到一半"缺得更多。
-    if isinstance(extra, dict) and int(extra.get("failed") or 0) > 0:
-        by_error = extra.get("failures_by_error")
-        kinds = (
-            "，".join(f"{k}×{v}" for k, v in list(by_error.items())[:3])
-            if isinstance(by_error, dict) and by_error
-            else ""
-        )
-        why.append(
-            f"额外 DEX 请求 {extra.get('requested')} 个、仅并入 {extra.get('loaded')} 个，"
-            f"{extra.get('failed')} 个解析失败（{kinds}）——脱壳产物未全部进入分析"
-        )
-        return VIS_PARTIAL, why
 
-    # ★扫描截断同样是可见性缺口，而且最隐蔽：分析器"跑成功了"、状态一切正常，只是没扫完。
-    #   实测一个 100MB 样本的 DEX 字符串超过 20 万条上限被截断——此时"未发现某接口"完全可能
-    #   只是因为它排在截断线之后。上限本身是必要的（防内存爆），但截断的**事实**必须传下去。
-    if meta.get("dex_strings_truncated"):
-        by = meta.get("dex_strings_truncated_by")
-        who = f"（{', '.join(str(x) for x in by[:6])}）" if isinstance(by, list) and by else ""
-        why.append(f"DEX 字符串数超上限被截断，后段未扫（分析器成功但未扫全）{who}")
-        return VIS_PARTIAL, why
-    if meta.get("dex_scanned") is False:
-        why.append("有分析器未完成 DEX 扫描（dex_scanned=False）")
-        return VIS_UNAVAILABLE, why
-    return VIS_COMPLETE, why
+_DEX_RULES: tuple[OrderedVisibilityRule, ...] = (
+    OrderedVisibilityRule("dex_parse_failed", lambda m: _hit(
+        VIS_UNAVAILABLE, "未取得可解析的 DEX（dex_parse_failed=True）"
+    ) if m.get("dex_parse_failed") is True else None),
+    OrderedVisibilityRule("dex_unavailable", lambda m: _hit(
+        VIS_UNAVAILABLE, "DEX 解析失败（dex_available=False）"
+    ) if m.get("dex_available") is False else None),
+    OrderedVisibilityRule("main_dex_partial", _dex_main_partial),
+    OrderedVisibilityRule("dex_decode_partial", _dex_decode_partial),
+    OrderedVisibilityRule("stub_only", _dex_stub_rule),
+    OrderedVisibilityRule("hardened_context", _dex_hardened_note),
+    OrderedVisibilityRule("string_pool_opaque", _dex_opaque_pool),
+    OrderedVisibilityRule("extra_dex_failed", _dex_extra_failed_rule),
+    OrderedVisibilityRule("strings_truncated", _dex_truncated_rule),
+    OrderedVisibilityRule("dex_not_scanned", lambda m: _hit(
+        VIS_UNAVAILABLE, "有分析器未完成 DEX 扫描（dex_scanned=False）"
+    ) if m.get("dex_scanned") is False else None),
+)
+
+
+def _dex_visibility(meta: dict) -> tuple[str, list[str]]:
+    """DEX 层可见性 + 判定依据：``_DEX_RULES`` 按优先级首个命中定档；全未命中 = 已扫描完整。"""
+    return _ordered_visibility(meta, _DEX_RULES, (VIS_COMPLETE, None))
 
 
 def _java_complete_conflicts(receipt: Mapping[str, object]) -> bool:
@@ -282,64 +375,75 @@ def _java_complete_conflicts(receipt: Mapping[str, object]) -> bool:
     return any(type(count) is not int or count < 0 or count != counts[0] for count in counts)
 
 
+def _java_scheduler_rule(meta: dict) -> dict | None:
+    """调度层 scheduler_timeout/scheduler_error 比 analyzer 自报状态更外层，优先定档。"""
+    receipts = meta.get("analyzer_receipts")
+    sched = receipts.get("jadx") if isinstance(receipts, dict) else None
+    if not isinstance(sched, dict):
+        return None
+    execution = str(sched.get("execution") or "")
+    if execution == "scheduler_timeout":
+        return _hit(VIS_TIMEOUT, "JADX 在调度预算内未完成、被调度器终止（scheduler_timeout）")
+    if execution in ("analyzer_error", "scheduler_error"):
+        return _hit(VIS_FAILED, f"JADX 执行失败（{execution}）——Java 面本次未有效覆盖")
+    return None
+
+
+def _java_receipt_rule(meta: dict) -> dict | None:
+    """coverage receipt 存在即终局：``complete=True`` 是 complete 档的**唯一**凭据。"""
+    receipt = meta.get("jadx_receipt")
+    if not isinstance(receipt, dict):
+        return None
+    status = str(receipt.get("status") or "")
+    if status == "timeout":
+        return _hit(VIS_TIMEOUT, "JADX 反编译超时被终止，Java 面未穷尽；已读取文件数以扫描回执为准")
+    if status == "failed":
+        return _hit(VIS_FAILED, "jadx 反编译失败——Java 面本次未有效覆盖")
+    if status == "no_apk_path":
+        return _hit(VIS_UNAVAILABLE, "无 apk_path，jadx 未执行")
+    if receipt.get("complete") is True:
+        if _java_complete_conflicts(receipt):
+            return _hit(VIS_PARTIAL, "Java 覆盖回执的完整标记与扫描记录冲突，不能判为完整")
+        return _hit(VIS_COMPLETE)
+    reasons = receipt.get("reason_codes")
+    detail = (
+        "、".join(str(r) for r in reasons[:6])
+        if isinstance(reasons, list) and reasons
+        else "receipt 契约不满足"
+    )
+    return _hit(VIS_PARTIAL, f"Java 覆盖不完整（{detail}）——穷尽性主张无资格，阳性发现不受影响")
+
+
+def _java_legacy_rule(meta: dict) -> dict | None:
+    """旧报告（无 receipt）：只认确证失败态，绝不由旧 ok 虚构 complete。"""
+    status = str(meta.get("jadx_status") or "")
+    if status == "timeout":
+        return _hit(VIS_TIMEOUT, "jadx 反编译超时（旧报告口径）——Java 面未穷尽")
+    if status == "failed":
+        return _hit(VIS_FAILED, "jadx 反编译失败（旧报告口径）")
+    if status == "no_apk_path":
+        return _hit(VIS_UNAVAILABLE, "无 apk_path，jadx 未执行（旧报告口径）")
+    if status == "partial" or meta.get("jadx_scan_truncated"):
+        return _hit(VIS_PARTIAL, "jadx 产出部分缺失或扫描被截断（旧报告口径）")
+    if status == "ok":
+        return _hit(VIS_UNKNOWN, "旧报告：jadx_status=ok 但无 coverage receipt，读失败/截断/清理无从核对，完整性未评估")
+    return None
+
+
+_JAVA_RULES: tuple[OrderedVisibilityRule, ...] = (
+    OrderedVisibilityRule("scheduler_receipt", _java_scheduler_rule),
+    OrderedVisibilityRule("coverage_receipt", _java_receipt_rule),
+    OrderedVisibilityRule("legacy_status", _java_legacy_rule),
+)
+
+
 def _java_visibility(meta: dict) -> tuple[str, list[str]]:
     """java（JADX 反编译）面可见性——**独立于** ``dex`` 通道，绝不反向降级 Androguard 的观察。
 
-    权威链（新→旧）：
-    1. 调度器执行 receipt（``meta.analyzer_receipts.jadx``）：scheduler_timeout/scheduler_error
-       是**调度层**的确证中断，比 analyzer 自报状态更外层，优先定档；
-    2. coverage receipt（``meta.jadx_receipt``）：进程结局 + 扫描统计 + 清理状态，
-       ``complete=True`` 是 complete 档的**唯一**凭据——status=ok 但 receipt 有任何
-       缺口（scan limit / 读失败 / 单文件截断 / 树终止未验证 / 清理失败）都只能 partial；
-    3. 旧报告（无 receipt）：jadx_status 的确证失败态（timeout/failed/partial/截断）照记，
-       但 ``jadx_status=ok`` **不得**据以给 complete（旧 ok 只说 CLI 退出码 0，读失败/截断/
-       清理一概未记）——记 unknown，宁可未评估也不虚构完整。
+    权威链（新→旧）见 ``_JAVA_RULES``：调度器 receipt → coverage receipt → 旧报告 jadx_status。
+    旧 ``jadx_status=ok`` 只说 CLI 退出码 0，记 unknown，宁可未评估也不虚构完整。
     """
-    receipts = meta.get("analyzer_receipts")
-    sched = receipts.get("jadx") if isinstance(receipts, dict) else None
-    if isinstance(sched, dict):
-        execution = str(sched.get("execution") or "")
-        if execution == "scheduler_timeout":
-            return VIS_TIMEOUT, ["JADX 在调度预算内未完成、被调度器终止（scheduler_timeout）"]
-        if execution in ("analyzer_error", "scheduler_error"):
-            return VIS_FAILED, [f"JADX 执行失败（{execution}）——Java 面本次未有效覆盖"]
-
-    receipt = meta.get("jadx_receipt")
-    if isinstance(receipt, dict):
-        status = str(receipt.get("status") or "")
-        if status == "timeout":
-            return VIS_TIMEOUT, ["JADX 反编译超时被终止，Java 面未穷尽；已读取文件数以扫描回执为准"]
-        if status == "failed":
-            return VIS_FAILED, ["jadx 反编译失败——Java 面本次未有效覆盖"]
-        if status == "no_apk_path":
-            return VIS_UNAVAILABLE, ["无 apk_path，jadx 未执行"]
-        if receipt.get("complete") is True:
-            if _java_complete_conflicts(receipt):
-                return VIS_PARTIAL, ["Java 覆盖回执的完整标记与扫描记录冲突，不能判为完整"]
-            return VIS_COMPLETE, []
-        reasons = receipt.get("reason_codes")
-        detail = (
-            "、".join(str(r) for r in reasons[:6])
-            if isinstance(reasons, list) and reasons
-            else "receipt 契约不满足"
-        )
-        return VIS_PARTIAL, [f"Java 覆盖不完整（{detail}）——穷尽性主张无资格，阳性发现不受影响"]
-
-    # 旧报告（无 receipt）：只认确证失败态，绝不由旧 ok 虚构 complete。
-    status = str(meta.get("jadx_status") or "")
-    if status == "timeout":
-        return VIS_TIMEOUT, ["jadx 反编译超时（旧报告口径）——Java 面未穷尽"]
-    if status == "failed":
-        return VIS_FAILED, ["jadx 反编译失败（旧报告口径）"]
-    if status == "no_apk_path":
-        return VIS_UNAVAILABLE, ["无 apk_path，jadx 未执行（旧报告口径）"]
-    if status == "partial" or meta.get("jadx_scan_truncated"):
-        return VIS_PARTIAL, ["jadx 产出部分缺失或扫描被截断（旧报告口径）"]
-    if status == "ok":
-        return VIS_UNKNOWN, [
-            "旧报告：jadx_status=ok 但无 coverage receipt，读失败/截断/清理无从核对，完整性未评估"
-        ]
-    return VIS_UNKNOWN, ["Java 面无扫描信号（jadx 未运行，或旧报告）"]
+    return _ordered_visibility(meta, _JAVA_RULES, (VIS_UNKNOWN, "Java 面无扫描信号（jadx 未运行，或旧报告）"))
 
 
 _JAVA_PRODUCER_INPUT_GAP = "producer_dex_input_read_error"
@@ -469,7 +573,10 @@ def java_scan_counts(meta: object) -> dict[str, int] | None:
 
 _JAVA_SAVED_CONFLICT_NOTE = "Java 可见性快照的完整状态与截断扫描记录冲突，不能判为完整"
 _JAVA_SAVED_FILE_LIMIT_NOTE = "Java 可见性快照的完整状态与文件数量上限记录冲突（scan_limit_hit），不能判为完整"
-_JAVA_SAVED_CONFLICT_CLAIMS = ("static_endpoint_exhaustive", "no_hardcoded_credential")
+#: 由 ``_CLAIM_REQUIREMENTS`` 派生：依赖 java 面的主张（保持表内顺序）。
+_JAVA_SAVED_CONFLICT_CLAIMS = tuple(
+    claim for claim, required in _CLAIM_REQUIREMENTS.items() if "java" in required
+)
 
 
 def project_persisted_visibility(meta: dict[str, Any]) -> object:
@@ -607,31 +714,62 @@ def _saved_java_scan_conflict(meta: dict[str, Any]) -> str | None:
 
 
 def _native_visibility(meta: dict) -> tuple[str, list[str]]:
-    """native 层可见性。
+    """native 层可见性——声明式信号的单调格点归约。
 
     ★``meta["native_obfuscation"]`` 是 **list**（``native_obfuscation`` 分析器写的疑似库明细，
-      无命中时为空列表），不是 dict。此前这里判的是 ``isinstance(obf, dict)`` 并从中取
-      ``suspected``/``libraries`` 键——那个分支在生产里一次都没成立过，于是装着 5 个虚拟化
-      .so 的样本照样读作 native 完整可见。分析器辛苦标出来的疑似库，下游没人接。
+      无命中时为空列表），不是 dict。该键存在（哪怕空列表）= 分析器跑过，是**显式正向观察**；
+      键不存在 = 未观测（unknown）——「没看到 native 信号」绝不等于「native 已确认完整」。
+    ★``native_files_scanned`` >0 也是正向观察；其零值口径混杂（管线未见 .so 时也写 0），
+      不作任何凭据——无 .so 是纯 Java 样本的常态，不是缺口。
     """
+    entries: list[dict] = []
+    read_reason: str | None = None
     read_gaps = _file_read_gaps(meta, native=True)
     if read_gaps:
         failed_paths = {item["path"] for item in read_gaps}
-        return VIS_PARTIAL, [
-            f"{len(failed_paths)} 个 native 文件读取失败（.so 内容未进入本次分析）"
-        ]
+        read_reason = _NATIVE_READ_FAILED_NOTE.format(count=len(failed_paths))
+        entries.append({"status": VIS_PARTIAL, "reason": read_reason})
+
     obf = meta.get("native_obfuscation")
     if isinstance(obf, list):
         if obf:
-            return VIS_OPAQUE, [f"{len(obf)} 个 .so 疑加密/虚拟化，其中字符串不可读"]
-        return VIS_COMPLETE, []
-    if isinstance(obf, dict):
+            entries.append({
+                "status": VIS_OPAQUE,
+                "reason": f"{len(obf)} 个 .so 疑加密/虚拟化，其中字符串不可读",
+            })
+        else:
+            entries.append({"status": VIS_COMPLETE, "reason": None})
+    elif isinstance(obf, dict):
         # 兼容曾出现过的 dict 形态（旧报告 / 手编）：取任一已知明细键。
         libs = obf.get("suspected") or obf.get("libraries") or []
         if libs:
-            return VIS_OPAQUE, [f"{len(libs)} 个 .so 疑加密/虚拟化，其中字符串不可读"]
-        return VIS_COMPLETE, []
-    return VIS_COMPLETE, []
+            entries.append({
+                "status": VIS_OPAQUE,
+                "reason": f"{len(libs)} 个 .so 疑加密/虚拟化，其中字符串不可读",
+            })
+        else:
+            entries.append({"status": VIS_COMPLETE, "reason": None})
+
+    # 无 .so 是纯 Java 样本的常态，不是缺口：扫描器运行过且未发现可疑库即 complete。
+    # ``native_files_scanned`` 的零值不携带「运行过」信息（历史口径混杂），不作凭据。
+    scanned = meta.get("native_files_scanned")
+    if _signal_status(scanned) == "positive":
+        entries.append({"status": VIS_COMPLETE, "reason": None})
+
+    status, why = _join_visibility(entries)
+    if status == VIS_UNKNOWN:
+        return status, ["native 面无扫描信号（旧报告，或 native 扫描未运行）——完整性未评估"]
+    # opaque 在格点上压过 partial，但两者可能来自不同文件：读取失败是独立确证的缺口，
+    # 保持 opaque 档位的同时追加其理由（档位理由在前，读取失败在后，顺序确定）。
+    if status == VIS_OPAQUE and read_reason is not None and read_reason not in why:
+        why = [*why, read_reason]
+    return status, why
+
+
+_NATIVE_READ_FAILED_NOTE = "{count} 个 native 文件读取失败（.so 内容未进入本次分析）"
+_NATIVE_READ_FAILED_PATTERN = re.compile(
+    re.escape(_NATIVE_READ_FAILED_NOTE).replace(r"\{count\}", r"[1-9][0-9]*")
+)
 
 
 def _attribution_caveat(meta: dict) -> list[str]:
@@ -682,53 +820,68 @@ def _resource_visibility(meta: dict) -> tuple[str, list[str]]:
       完全一样，都判 complete。畸形 zip 条目是本域在用的反分析手法，不是偶发噪声——把被
       跳读的那个 assets 当成"看过了"，正是"未发现"被读成"已穷尽"。
     """
-    why: list[str] = []
-    if meta.get("uni_encrypted"):
-        why.append("uni-app 代码加密（confusion）：业务 JS 与接口在资源层不可读")
-        return VIS_OPAQUE, why
-    if meta.get("web_capture_visibility"):
-        return VIS_PARTIAL, ["网页采集范围有限；截断、未投影观察及附件未分析状态见 web_capture_visibility"]
-    # ★列举整体失败是**本次实测到的故障**，不是"没做这一维"：必须落进 _INSUFFICIENT 档去
-    #   封顶，而不是混进 unknown 那条专供旧报告/未评估的豁免通道。
-    if meta.get("resource_listing_failed"):
-        return VIS_UNAVAILABLE, ["资源列举失败：本次分析未能枚举包内资源，该层完全未看"]
+    return _ordered_visibility(meta, _RESOURCE_RULES, (VIS_UNKNOWN, "资源层无扫描信号（旧报告，或资源扫描未运行）"))
+
+
+def _resource_read_gap_rule(meta: dict) -> dict | None:
     read_gaps = _file_read_gaps(meta, native=False)
-    if read_gaps:
-        failed_paths = {item["path"] for item in read_gaps}
-        return VIS_PARTIAL, [
-            f"{len(failed_paths)} 个资源文件读取失败，内容未进入本次分析"
-        ]
-    recipe = meta.get("crypto_recipe")
-    if isinstance(recipe, dict) and recipe:
-        why.append("资源层存在已识别的加密配置文件；在解密并入之前该部分不可读")
-        return VIS_PARTIAL, why
+    if not read_gaps:
+        return None
+    failed_paths = {item["path"] for item in read_gaps}
+    return _hit(VIS_PARTIAL, f"{len(failed_paths)} 个资源文件读取失败，内容未进入本次分析")
+
+
+def _resource_read_failed_rule(meta: dict) -> dict | None:
     read_failed = meta.get("resource_files_read_failed")
-    if isinstance(read_failed, int) and read_failed > 0:
-        why.append(
-            f"{read_failed} 个文本资源命中扫描目标却读取失败（坏 CRC / 畸形条目 / 超尺寸），"
-            "其内容未进入本次分析"
-        )
-        return VIS_PARTIAL, why
-    # ★各关键词分析器自报的资源面覆盖缺口（core/coverage.py 的协议）。必须排在下面
-    #   「已扫描 N 个 → COMPLETE」之前：那一档只看 endpoints 的成功计数，看不见
-    #   card_merchant / sms_forwarding / wallet_secret 这些**业务分析器**各自跳过了什么。
-    #   H5 bundle 常有 2–10MB，超上限被整个跳过时，四方支付网关、短信 webhook、后台凭据
-    #   恰最可能就在里面——不拦这一档，「7 个分析器都没扫全」照样签发「资源层完整可见」。
+    if not (isinstance(read_failed, int) and read_failed > 0):
+        return None
+    return _hit(
+        VIS_PARTIAL,
+        f"{read_failed} 个文本资源命中扫描目标却读取失败（坏 CRC / 畸形条目 / 超尺寸），"
+        "其内容未进入本次分析",
+    )
+
+
+def _resource_coverage_gap_rule(meta: dict) -> dict | None:
+    # ★各关键词分析器自报的资源面覆盖缺口（core/coverage.py 的协议），必须先于「已扫描 N 个 →
+    #   COMPLETE」：那一档只看 endpoints 成功计数，看不见业务分析器各自跳过的大 H5 bundle。
     # 局部导入：本模块刻意不在顶层依赖 fxapk 内部模块（纯判据层、便于独立测试）。
     from fxapk.core.coverage import collect_coverage
 
     gaps = collect_coverage(meta)
-    if gaps:
-        detail = "、".join(f"{key}={value}" for key, value in sorted(gaps.items()))
-        why.append(f"部分分析器的资源面未扫全（{detail}）：这些分析器的 count=0 不代表样本没有")
-        return VIS_PARTIAL, why
+    if not gaps:
+        return None
+    detail = "、".join(f"{key}={value}" for key, value in sorted(gaps.items()))
+    return _hit(VIS_PARTIAL, f"部分分析器的资源面未扫全（{detail}）：这些分析器的 count=0 不代表样本没有")
+
+
+def _resource_scanned_rule(meta: dict) -> dict | None:
     scanned = meta.get("resource_files_scanned")
-    if isinstance(scanned, int) and scanned > 0:
-        # 措辞只认领**文本**资源：二进制资产（图片/字体/so 之外的 blob）本就不在文本扫描面内，
-        # 说成"资源层完整可见"会把没扫的那部分也算进已穷尽。
-        why.append(f"文本资源文件已扫描 {scanned} 个（二进制资产不在文本扫描面内）")
-        return VIS_COMPLETE, why
-    return VIS_UNKNOWN, ["资源层无扫描信号（旧报告，或资源扫描未运行）"]
+    if not (isinstance(scanned, int) and scanned > 0):
+        return None
+    # 措辞只认领**文本**资源：二进制资产不在文本扫描面内。
+    return _hit(VIS_COMPLETE, f"文本资源文件已扫描 {scanned} 个（二进制资产不在文本扫描面内）")
+
+
+_RESOURCE_RULES: tuple[OrderedVisibilityRule, ...] = (
+    OrderedVisibilityRule("uni_encrypted", lambda m: _hit(
+        VIS_OPAQUE, "uni-app 代码加密（confusion）：业务 JS 与接口在资源层不可读"
+    ) if m.get("uni_encrypted") else None),
+    OrderedVisibilityRule("web_capture", lambda m: _hit(
+        VIS_PARTIAL, "网页采集范围有限；截断、未投影观察及附件未分析状态见 web_capture_visibility"
+    ) if m.get("web_capture_visibility") else None),
+    # ★列举整体失败是本次实测到的故障，必须落进 _INSUFFICIENT 封顶，不得混进 unknown 豁免通道。
+    OrderedVisibilityRule("listing_failed", lambda m: _hit(
+        VIS_UNAVAILABLE, "资源列举失败：本次分析未能枚举包内资源，该层完全未看"
+    ) if m.get("resource_listing_failed") else None),
+    OrderedVisibilityRule("file_read_gaps", _resource_read_gap_rule),
+    OrderedVisibilityRule("crypto_recipe", lambda m: _hit(
+        VIS_PARTIAL, "资源层存在已识别的加密配置文件；在解密并入之前该部分不可读"
+    ) if isinstance(m.get("crypto_recipe"), dict) and m.get("crypto_recipe") else None),
+    OrderedVisibilityRule("files_read_failed", _resource_read_failed_rule),
+    OrderedVisibilityRule("analyzer_coverage_gaps", _resource_coverage_gap_rule),
+    OrderedVisibilityRule("files_scanned", _resource_scanned_rule),
+)
 
 
 def _file_read_gaps(meta: dict, *, native: bool) -> list[dict]:
@@ -770,10 +923,19 @@ def _with_read_budget_notes(visibility: dict[str, Any], meta: dict) -> dict[str,
     updated = {}
     for source, files in paths.items():
         entry = sources.get(source)
-        if not files or not isinstance(entry, dict) or entry.get("visibility") != VIS_PARTIAL:
+        if not files or not isinstance(entry, dict):
             continue
+        level = entry.get("visibility")
         seen, why = entry.get("inputs_seen"), entry.get("why")
         if not isinstance(seen, list) or "file_read_visibility" not in seen or not isinstance(why, list):
+            continue
+        # native opaque 可与独立确证的读取失败并存：仅当 why 已携带该读取失败理由时才补预算说明，
+        # 不给只有混淆理由的旧快照凭空添加读取缺口。
+        native_opaque_with_read_gap = (
+            source == "native" and level == VIS_OPAQUE
+            and any(isinstance(w, str) and _NATIVE_READ_FAILED_PATTERN.fullmatch(w) for w in why)
+        )
+        if level != VIS_PARTIAL and not native_opaque_with_read_gap:
             continue
         # When closure had to restore a historical source, its current rows
         # are not a reliable basis for adding a second, potentially conflicting count.
@@ -806,38 +968,57 @@ def _runtime_visibility(meta: dict) -> tuple[str, list[str]]:
     与 DEX/native 那两维不同，这里 ``unavailable`` 不代表出错，而是"这条路没走"——
     纯静态分析本就没有运行时证据，那是选择不是故障。
     """
-    why: list[str] = []
-    runtime_input = meta.get("runtime_report_input")
-    if isinstance(runtime_input, dict) and runtime_input.get("status") in INPUT_GAP_RANK:
-        if runtime_input.get("reason") == RUNTIME_REPORT_NOT_LISTED:
-            return VIS_PARTIAL, [
-                "抓包已执行，但本次结果未列出 runtime_report.json；运行时输入不可用，不能将缺失解释为无行为"
-            ]
-        return VIS_PARTIAL, ["运行时报告读取失败或有无效事件；不能将缺失解释为无行为"]
-    merge_steps = meta.get("runtime_merge_steps")
-    if isinstance(merge_steps, dict):
-        gaps = sorted(
-            str(name) for name, entry in merge_steps.items()
-            if isinstance(entry, dict) and entry.get("status") in STEP_GAP_RANK
-        )
-        if gaps:
-            return VIS_PARTIAL, [
-                f"运行时并回子步骤失败或未执行（{'、'.join(gaps)}）；对应结果不可用，不能将缺失解释为无行为"
-            ]
-    if not (meta.get("runtime_merged") or meta.get("capture_quality") or meta.get("capture_signals")):
-        return VIS_UNAVAILABLE, ["未做运行时观测（纯静态分析）"]
+    return _ordered_visibility(meta, _RUNTIME_RULES, (VIS_PARTIAL, "已并入运行时数据，但采集质量未评估"))
 
+
+def _runtime_input_rule(meta: dict) -> dict | None:
+    runtime_input = meta.get("runtime_report_input")
+    if not (isinstance(runtime_input, dict) and runtime_input.get("status") in INPUT_GAP_RANK):
+        return None
+    if runtime_input.get("reason") == RUNTIME_REPORT_NOT_LISTED:
+        return _hit(
+            VIS_PARTIAL,
+            "抓包已执行，但本次结果未列出 runtime_report.json；运行时输入不可用，不能将缺失解释为无行为",
+        )
+    return _hit(VIS_PARTIAL, "运行时报告读取失败或有无效事件；不能将缺失解释为无行为")
+
+
+def _runtime_merge_rule(meta: dict) -> dict | None:
+    merge_steps = meta.get("runtime_merge_steps")
+    if not isinstance(merge_steps, dict):
+        return None
+    gaps = sorted(
+        str(name) for name, entry in merge_steps.items()
+        if isinstance(entry, dict) and entry.get("status") in STEP_GAP_RANK
+    )
+    if not gaps:
+        return None
+    return _hit(
+        VIS_PARTIAL,
+        f"运行时并回子步骤失败或未执行（{'、'.join(gaps)}）；对应结果不可用，不能将缺失解释为无行为",
+    )
+
+
+def _runtime_quality_rule(meta: dict) -> dict | None:
     quality = meta.get("capture_quality")
-    if isinstance(quality, dict):
-        status = str(quality.get("dynamic_status") or "")
-        if status == "complete":
-            why.append("运行时采集完整且有目标归因的业务候选")
-            return VIS_COMPLETE, why
-        if status:
-            why.append(f"运行时采集质量：{status}（{quality.get('reason') or '无说明'}）")
-            return VIS_PARTIAL, why
-    why.append("已并入运行时数据，但采集质量未评估")
-    return VIS_PARTIAL, why
+    if not isinstance(quality, dict):
+        return None
+    status = str(quality.get("dynamic_status") or "")
+    if status == "complete":
+        return _hit(VIS_COMPLETE, "运行时采集完整且有目标归因的业务候选")
+    if status:
+        return _hit(VIS_PARTIAL, f"运行时采集质量：{status}（{quality.get('reason') or '无说明'}）")
+    return None
+
+
+_RUNTIME_RULES: tuple[OrderedVisibilityRule, ...] = (
+    OrderedVisibilityRule("report_input_gap", _runtime_input_rule),
+    OrderedVisibilityRule("merge_step_gap", _runtime_merge_rule),
+    OrderedVisibilityRule("not_observed", lambda m: None if (
+        m.get("runtime_merged") or m.get("capture_quality") or m.get("capture_signals")
+    ) else _hit(VIS_UNAVAILABLE, "未做运行时观测（纯静态分析）")),
+    OrderedVisibilityRule("capture_quality", _runtime_quality_rule),
+)
 
 
 def _remediation(meta: dict) -> tuple[str, list[str]]:
@@ -1000,7 +1181,7 @@ def reassess_derived(assessment: dict, meta: dict) -> dict:
         sources["manifest"] = {
             "visibility": manifest_vis,
             "why": manifest_why,
-            "inputs_seen": list(input_keys_seen(meta, "manifest")),
+            "inputs_seen": list(input_keys_seen(meta, "manifest", receipt=True)),
         }
 
     claims, blocked = _derive_claims(sources)
@@ -1031,6 +1212,18 @@ def reassess_derived(assessment: dict, meta: dict) -> dict:
     }
 
 
+#: 来源注册表：键顺序即 ``sources`` 输出顺序。
+_SOURCE_EVALUATORS: tuple[tuple[str, Callable[[dict], tuple[str, list[str]]]], ...] = (
+    ("manifest", _manifest_visibility),
+    ("dex", _dex_visibility),
+    # ★java 与 dex 是两个独立通道：JADX 超时/失败只降 java，绝不连坐 dex。
+    ("java", _java_visibility),
+    ("native", _native_visibility),
+    ("resource", _resource_visibility),
+    ("runtime", _runtime_visibility),
+)
+
+
 def assess(report: Any) -> dict[str, Any]:
     """求值一份报告的证据可见性与主张资格。绝不抛；坏输入 → 全 unknown 的保守结果。
 
@@ -1040,49 +1233,15 @@ def assess(report: Any) -> dict[str, Any]:
     """
     try:
         meta = _meta(report)
-        dex_vis, dex_why = _dex_visibility(meta)
-        nat_vis, nat_why = _native_visibility(meta)
         rem, rem_why = _remediation(meta)
-
-        rt_vis, rt_why = _runtime_visibility(meta)
-        res_vis, res_why = _resource_visibility(meta)
-        java_vis, java_why = _java_visibility(meta)
-        manifest_vis, manifest_why = _manifest_visibility(meta)
-        sources = {
-            "manifest": {
-                "visibility": manifest_vis,
-                "why": manifest_why,
-                "inputs_seen": list(input_keys_seen(meta, "manifest")),
-            },
-            "dex": {
-                "visibility": dex_vis,
-                "why": dex_why,
-                "inputs_seen": list(input_keys_seen(meta, "dex")),
-            },
-            # ★java 与 dex 是两个独立通道：dex 表达 Androguard 对 DEX 的观察，java 表达 JADX
-            #   反编译覆盖。JADX 超时/失败只降 java，绝不连坐 dex——「dex=complete + java=timeout」
-            #   是合法且常见的组合。
-            "java": {
-                "visibility": java_vis,
-                "why": java_why,
-                "inputs_seen": list(input_keys_seen(meta, "java")),
-            },
-            "native": {
-                "visibility": nat_vis,
-                "why": nat_why,
-                "inputs_seen": list(input_keys_seen(meta, "native")),
-            },
-            "resource": {
-                "visibility": res_vis,
-                "why": res_why,
-                "inputs_seen": list(input_keys_seen(meta, "resource")),
-            },
-            "runtime": {
-                "visibility": rt_vis,
-                "why": rt_why,
-                "inputs_seen": list(input_keys_seen(meta, "runtime")),
-            },
-        }
+        sources: dict[str, dict[str, Any]] = {}
+        for name, evaluate in _SOURCE_EVALUATORS:
+            vis, why = evaluate(meta)
+            sources[name] = {
+                "visibility": vis,
+                "why": why,
+                "inputs_seen": list(input_keys_seen(meta, name, receipt=True)),
+            }
 
         claims, blocked = _derive_claims(sources)
 
@@ -1116,7 +1275,7 @@ def assess(report: Any) -> dict[str, Any]:
             "schema_version": "1.1",
             "sources": {
                 k: {"visibility": VIS_UNKNOWN, "why": [], "inputs_seen": []}
-                for k in ("manifest", "dex", "java", "native", "resource", "runtime")
+                for k, _ in _SOURCE_EVALUATORS
             },
             "claims": {}, "blocked_claims": sorted(_CLAIM_REQUIREMENTS),
             "remediation": REM_NOT_ATTEMPTED,

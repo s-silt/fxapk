@@ -64,7 +64,8 @@ def test_baseline_file_is_wellformed_and_nonvacuous() -> None:
     #              runtime_decrypted 累积跨轮状态（仅内部消费，不等于出口已覆盖）。
     #   111 → 110：runtime_brand_hints 由 dynamic.merge._retain_brand_hints 读取并累计。
     #   110 → 109：diff 的 SDK 对比读取 manifest_anomaly，异常清单不当作已观察声明。
-    assert total == 109, f"三类存量应守恒为 109，实际 {total}"
+    #   109 → 108：visibility 的 native observed coverage 读取 native_files_scanned，该字段有了生产消费方。
+    assert total == 108, f"三类存量应守恒为 108，实际 {total}"
     for category, group in baseline.items():
         for key, files in group.items():
             assert key, f"{category} 基线里有空键"

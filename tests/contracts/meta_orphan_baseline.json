@@ -286,9 +286,6 @@
       "missing_analyzers": [
         "fxapk/core/pipeline.py"
       ],
-      "native_files_scanned": [
-        "fxapk/analyzers/endpoints.py"
-      ],
       "remote_config_fetch_skipped": [
         "fxapk/core/pipeline.py"
       ],
