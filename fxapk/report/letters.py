@@ -147,7 +147,7 @@ def catalog_appendix_lines(hint_text: str,
     matches = match_catalog_providers(hint_text)
     if not matches:
         return []
-    lines: list[str] = ["## 厂商调证受理参考（离线目录，办案人核实后引用）", ""]
+    lines: list[str] = ["## 厂商调证受理参考（离线目录，经授权人员人工审核后引用）", ""]
     for entry in matches:
         name = _md_safe(entry.get("name") or entry.get("provider_id") or "")
         lines.append(f"### {name}")
@@ -175,7 +175,7 @@ def catalog_appendix_lines(hint_text: str,
             guides = [r for r in refs if r.get("kind") == "law_enforcement_guidelines"]
             policies = [r for r in refs if r.get("kind") != "law_enforcement_guidelines"]
             if guides:
-                lines.append("- 已核验官方受理参考（厂商公开执法请求指南）：")
+                lines.append("- 已核验官方受理参考（厂商公开的政府/监管部门数据请求指南）：")
                 for ref in guides:
                     lines.append(
                         f"  - {ref['title']}（{ref['url']}，核验日期 {ref['reviewed_on']}）"
@@ -191,7 +191,7 @@ def catalog_appendix_lines(hint_text: str,
         else:
             lines.append(
                 "- 受理渠道**未核实**：本工具不掌握该厂商已核验的调证受理渠道，"
-                "发函前请办案人依法核实受理主体与渠道；以下为通用取证清单。"
+                "发函前请经授权人员依法人工审核受理主体与渠道；以下为通用取证清单。"
             )
         for role, key in route["templates"]:
             items = generic_evidence_template(str(key or ""))

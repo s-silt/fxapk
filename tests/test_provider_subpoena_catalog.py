@@ -163,8 +163,10 @@ def test_letter_appends_catalog_appendix(hint: str, expect_name: str) -> None:
 def test_letter_appendix_verified_provider_lists_reference_with_date() -> None:
     body = build_letters(_letter_report("Amazon AWS", ""))[0]["body_md"]
     assert "已核验官方受理参考" in body
-    assert "https://d1.awsstatic.com/certifications/Amazon_LawEnforcement_Guidelines.pdf" in body
-    assert "核验日期" in body
+    ref_lines = [ln for ln in body.splitlines() if "Amazon Law Enforcement Guidelines（" in ln]
+    assert len(ref_lines) == 1
+    assert "（https://" in ref_lines[0]
+    assert "核验日期 2026-11-29）" in ref_lines[0]
 
 
 @pytest.mark.parametrize("hint", ["Cloudflare", "Microsoft Azure"])
