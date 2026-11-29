@@ -42,6 +42,7 @@ class FakeGit:
         self.attrs = attrs
         self.smudge: dict[str, bytes] = {}
         self.filters: dict[tuple[str, bool], str] = {}
+        self.config_names: list[str] = []
         self.calls: list[tuple[str, ...]] = []
 
     def __call__(self, args: Sequence[str], repo_root: Path) -> bytes:
@@ -51,6 +52,9 @@ class FakeGit:
             args = args[2:] if args[0] in ("-c", "-C") else args[1:]
         if args[:2] == ["rev-parse", "--absolute-git-dir"]:
             return f"{repo_root / '.git'}\n".encode()
+        if args[0] == "config":
+            assert args == ["config", "-z", "--name-only", "--list"]
+            return b"".join(name.encode() + b"\0" for name in self.config_names)
         if args[0] == "check-attr":
             rel = args[-1]
             if "filter" in args:
@@ -77,6 +81,10 @@ def _synthetic_cdncheck_pin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(snap, "CDNCHECK_PINNED_BLOB", snap.git_blob_sha1(CDN_YAML))
     monkeypatch.setattr(snap, "CDNCHECK_PINNED_SHA256", _sha(CDN_YAML))
     monkeypatch.setattr(snap, "CDNCHECK_PINNED_SIZE", len(CDN_YAML))
+    monkeypatch.setattr(snap, "PSL_PINNED_COMMIT", PSL_COMMIT)
+    monkeypatch.setattr(snap, "PSL_PINNED_BLOB", snap.git_blob_sha1(PSL_BYTES))
+    monkeypatch.setattr(snap, "PSL_PINNED_SHA256", _sha(PSL_BYTES))
+    monkeypatch.setattr(snap, "PSL_PINNED_SIZE", len(PSL_BYTES))
 
 
 @pytest.fixture
@@ -238,6 +246,49 @@ def test_conversion_commands_neutralize_ambiguous_filter_names(repo: Path) -> No
             assert f"filter.{name}.required=false" in call
 
 
+@pytest.mark.parametrize("name", ["unset", "unspecified"])
+def test_configured_ambiguous_filter_driver_fails_verification(repo: Path, name: str) -> None:
+    git = _git()
+    git.config_names = ["core.autocrlf", f"filter.{name}.smudge", "filter.lfs.clean"]
+    for rel in snap.PINNED_RAW_FILES:
+        for staged in (False, True):
+            git.filters[(rel, staged)] = name
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=git)
+    assert not report.ok and report.sync_blocking_issues
+    for rel in snap.PINNED_RAW_FILES:
+        for view in ("worktree", "staged"):
+            assert any(
+                i.startswith(rel) and f"with {view} attributes" in i
+                and f"filter.{name}.* driver is configured" in i
+                for i in report.issues
+            )
+    assert not [c for c in git.calls if "--filters" in c or "hash-object" in c]
+
+
+def test_unrelated_or_case_different_filter_config_is_not_ambiguous(repo: Path) -> None:
+    git = _git()
+    git.config_names = ["filter.lfs.clean", "filter.Unset.smudge"]
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=git)
+    assert report.ok, report.issues
+
+
+def test_offline_rejects_psl_notice_commit_only_drift(repo: Path) -> None:
+    _rewrite(repo / snap.NOTICES_REL, f"/blob/{PSL_COMMIT}/", f"/blob/{'4' * 40}/")
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=_git())
+    assert not report.ok
+    assert any("PSL_PINNED_COMMIT" in i for i in report.issues)
+
+
+def test_offline_rejects_removed_snapshot_entry_and_ref(repo: Path) -> None:
+    snapshot = repo / snap.CDN_SNAPSHOT_REL
+    _rewrite(snapshot, ', "providers.yaml#cdn.tencent"', "")
+    _rewrite(snapshot, "  - {provider_id: cdn.tencent, source_id: 'providers.yaml#cdn.tencent'}\n", "")
+    report = snap.verify_local_state(repo, leakscan_pins=PINS, git=_git())
+    assert not report.ok
+    assert any("entries missing required providers ['cdn.tencent']" in i for i in report.issues)
+    assert any("must equal required source refs" in i for i in report.issues)
+
+
 def test_index_bytes_mismatch_blocks_even_when_checkout_matches(repo: Path) -> None:
     git = _git()
     git.index[snap.MPL_LOCAL_REL] = MPL_BYTES.replace(b"\r\n", b"\n")
@@ -291,6 +342,18 @@ def test_sync_restores_exact_pinned_bytes(repo: Path) -> None:
     assert summary.psl is not None and summary.psl.action == "synced"
     assert summary.ok
     assert psl.read_bytes() == PSL_BYTES
+    assert summary.psl.local_sha256 == _sha(PSL_BYTES)
+    assert summary.psl.local_size == len(PSL_BYTES)
+    assert summary.psl.bytes_identical
+
+
+def test_line_multiset_counts_are_order_insensitive_and_bounded() -> None:
+    local = b"a\nb\nb\nc\n"
+    fetched = b"c\nb\na\nd\nd\n"
+    assert snap._count_line_multiset(local, fetched) == (2, 1)  # pyright: ignore[reportPrivateUsage]
+    assert snap._count_line_multiset(None, fetched) == (5, 0)  # pyright: ignore[reportPrivateUsage]
+    many = b"x\n" * 100_000
+    assert snap._count_line_multiset(many, many + b"x\n") == (1, 0)  # pyright: ignore[reportPrivateUsage]
 
 
 def test_sync_blocked_when_attribute_wrong(repo: Path) -> None:
@@ -357,7 +420,8 @@ def test_cdncheck_same_suffix_under_wrong_provider_is_not_corroborated(repo: Pat
     # and an ASCII "aliyun" decoy key that is not the official cdncheck key form.
     assert snap.UPSTREAM_PROVIDER_KEYS == {"cdn.aliyun": "阿里云 CDN", "cdn.tencent": "腾讯云 CDN"}
     assert item.upstream_key == "阿里云 CDN"
-    assert "local-only.example.com" in item.local_only
+    assert item.corroborated == ("edge.example.net",)
+    assert item.local_only == ("local-only.example.com",)
 
 
 def test_cdncheck_unmapped_provider_is_uncorroborated(
@@ -450,6 +514,7 @@ def test_real_git_text_unset_value_is_not_byte_preserving(
 ) -> None:
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setattr(snap, "PSL_PINNED_SHA256", _sha(PSL_BYTES.replace(b"\r\n", b"\n")))
     lf_psl = PSL_BYTES.replace(b"\r\n", b"\n")
     lf_mpl = MPL_BYTES.replace(b"\r\n", b"\n")
     (repo / snap.PSL_LOCAL_REL).write_bytes(lf_psl)
@@ -485,6 +550,7 @@ def test_real_git_staged_and_worktree_attributes_checked_independently(
 ) -> None:
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setattr(snap, "PSL_PINNED_SHA256", _sha(PSL_BYTES.replace(b"\r\n", b"\n")))
     lf_psl = PSL_BYTES.replace(b"\r\n", b"\n")
     lf_mpl = MPL_BYTES.replace(b"\r\n", b"\n")
     (repo / snap.PSL_LOCAL_REL).write_bytes(lf_psl)

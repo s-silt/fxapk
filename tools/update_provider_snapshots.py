@@ -30,7 +30,6 @@ their SHA-256 equals the existing pin and every selected source passed. Pins, ``
 from __future__ import annotations
 
 import argparse
-import difflib
 import hashlib
 import http.client
 import json
@@ -43,6 +42,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -86,6 +86,12 @@ PROVIDERS_REL: str = "fxapk/rules/providers.yaml"
 CDNCHECK_LICENSE_REL: str = "fxapk/rules/cdncheck-MIT.txt"
 
 PINNED_RAW_FILES: tuple[str, ...] = (PSL_LOCAL_REL, MPL_LOCAL_REL)
+
+#: Approved PSL ``public_suffix_list.dat`` bytes (maintenance-only pin).
+PSL_PINNED_COMMIT: str = "73edc270543c9a079e6a21f310adc5744ee7c20d"
+PSL_PINNED_BLOB: str = "21d87850ffa4fc11ba04d7bab256ce23467a56ea"
+PSL_PINNED_SHA256: str = "1031f51ef0e253ed7fb74c5864232068a27c7456b52890df0a8c1ba837a812e4"
+PSL_PINNED_SIZE: int = 345679
 
 #: Approved cdncheck ``cmd/generate-index/provider.yaml`` bytes (maintenance-only pin).
 CDNCHECK_PINNED_COMMIT: str = "f070c9bf504f3d31772050d22f4fbf02b095cabe"
@@ -178,8 +184,8 @@ class PslCheckResult:
     drift_detected: bool
     private_rules_added: tuple[str, ...]
     private_rules_removed: tuple[str, ...]
-    line_diff_added: int
-    line_diff_removed: int
+    lines_only_fetched: int
+    lines_only_local: int
     crlf_lines_fetched: int
     trailing_newline_fetched: bool
     action: str
@@ -300,8 +306,9 @@ def read_index_blob(git: GitRunner, repo_root: Path, rel_path: str) -> bytes:
 
 
 _FILTER_ATTR_SAFE = ("unspecified", "unset")
-# Git prints a driver literally named "unspecified"/"unset" the same as no driver, so those two
-# names are neutralized on every conversion command: empty clean/smudge/process run nothing.
+# Git prints a driver literally named "unspecified"/"unset" the same as no driver. If such a
+# driver is configured the attribute is ambiguous and verification fails; the neutralizing
+# options below remain as defense in depth on every conversion command.
 _NEUTRALIZE_FILTER_ARGS: tuple[str, ...] = tuple(
     arg
     for name in _FILTER_ATTR_SAFE
@@ -320,6 +327,18 @@ def effective_filter_attribute(
     return fields[2].decode("utf-8", errors="replace")
 
 
+def configured_filter_drivers(git: GitRunner, repo_root: Path) -> frozenset[str]:
+    """Return configured ``filter.<driver>.*`` driver names (config names only, never values)."""
+    drivers: set[str] = set()
+    for raw in git(["config", "-z", "--name-only", "--list"], repo_root).split(b"\0"):
+        name = raw.decode("utf-8", errors="replace").strip()
+        if name.startswith("filter."):
+            driver, sep, _key = name[len("filter.") :].rpartition(".")
+            if sep:
+                drivers.add(driver)
+    return frozenset(drivers)
+
+
 def filter_conversion_issues(
     git: GitRunner, repo_root: Path, rel_path: str, index_bytes: bytes | None, checkout: bool
 ) -> list[str]:
@@ -331,6 +350,7 @@ def filter_conversion_issues(
     """
     issues: list[str] = []
     git_dir = git(["rev-parse", "--absolute-git-dir"], repo_root).decode("utf-8").strip()
+    configured = configured_filter_drivers(git, repo_root)
     with tempfile.TemporaryDirectory(prefix="fxapk-attrs-") as empty_worktree:
         views: tuple[tuple[str, tuple[str, ...]], ...] = (
             ("worktree", ()),
@@ -346,6 +366,12 @@ def filter_conversion_issues(
                 issues.append(
                     f"{rel_path} has filter={driver} with {view} attributes; custom filter drivers "
                     "are refused and never invoked"
+                )
+                continue
+            if driver in configured:
+                issues.append(
+                    f"{rel_path} filter attribute prints {driver!r} with {view} attributes and a "
+                    f"filter.{driver}.* driver is configured; ambiguous driver refused"
                 )
                 continue
             conv = (*prefix, *_NEUTRALIZE_FILTER_ARGS, *_AUTOCRLF_ARGS)
@@ -642,11 +668,22 @@ def verify_local_state(
         notices = parse_notices_pins(repo_root / NOTICES_REL)
     except SnapshotConfigError as exc:
         issues.append(str(exc))
-    if notices is not None and notices.psl_sha256 != pins.get(PSL_LOCAL_REL):
-        issues.append(
-            f"PSL SHA-256 pin drift between {NOTICES_REL} ({notices.psl_sha256}) "
-            f"and leakscan ({pins.get(PSL_LOCAL_REL)})"
-        )
+    if notices is not None:
+        if notices.psl_commit != PSL_PINNED_COMMIT:
+            issues.append(
+                f"PSL commit in {NOTICES_REL} ({notices.psl_commit}) differs from tool pin "
+                f"PSL_PINNED_COMMIT ({PSL_PINNED_COMMIT})"
+            )
+        if notices.psl_sha256 != PSL_PINNED_SHA256:
+            issues.append(
+                f"PSL SHA-256 in {NOTICES_REL} ({notices.psl_sha256}) differs from tool pin "
+                f"PSL_PINNED_SHA256 ({PSL_PINNED_SHA256})"
+            )
+        if notices.psl_sha256 != pins.get(PSL_LOCAL_REL):
+            issues.append(
+                f"PSL SHA-256 pin drift between {NOTICES_REL} ({notices.psl_sha256}) "
+                f"and leakscan ({pins.get(PSL_LOCAL_REL)})"
+            )
 
     cdn_pin: CdnSnapshotPin | None = None
     try:
@@ -673,11 +710,14 @@ def verify_local_state(
                 f"cdncheck commit mismatch between {CDN_SNAPSHOT_REL} ({cdn_pin.commit}) "
                 f"and {NOTICES_REL} ({notices.cdncheck_commit})"
             )
-        expected_refs = sorted(
-            f"providers.yaml#{pid}"
-            for pid in UPSTREAM_PROVIDER_KEYS
-            if pid in cdn_pin.declared_provider_ids
+        expected_refs = sorted(f"providers.yaml#{pid}" for pid in UPSTREAM_PROVIDER_KEYS)
+        missing_entries = sorted(
+            pid for pid in UPSTREAM_PROVIDER_KEYS if pid not in cdn_pin.declared_provider_ids
         )
+        if missing_entries:
+            issues.append(
+                f"{CDN_SNAPSHOT_REL} entries missing required providers {missing_entries}"
+            )
         if not cdn_pin.corroborates:
             issues.append(f"{CDN_SNAPSHOT_REL} cdncheck corroborates list is empty")
         if len(set(cdn_pin.corroborates)) != len(cdn_pin.corroborates):
@@ -685,7 +725,7 @@ def verify_local_state(
         if sorted(set(cdn_pin.corroborates)) != expected_refs:
             issues.append(
                 f"{CDN_SNAPSHOT_REL} cdncheck corroborates {sorted(set(cdn_pin.corroborates))} "
-                f"must equal declared entries with approved upstream keys {expected_refs}"
+                f"must equal required source refs {expected_refs}"
             )
         try:
             corroborated = load_canonical_corroborated_suffixes(
@@ -809,19 +849,13 @@ def fetch_bounded_bytes(
         raise BoundedDownloadError(f"download failed for {validated}: {exc}") from exc
 
 
-def _count_line_diff(local_bytes: bytes | None, fetched_bytes: bytes) -> tuple[int, int]:
+def _count_line_multiset(local_bytes: bytes | None, fetched_bytes: bytes) -> tuple[int, int]:
+    """Order-insensitive line multiset difference: (only in fetched, only in local). O(n)."""
+    fetched = Counter(fetched_bytes.splitlines(keepends=True))
     if local_bytes is None:
-        return len(fetched_bytes.splitlines()), 0
-    if local_bytes == fetched_bytes:
-        return 0, 0
-    a = local_bytes.splitlines(keepends=True)
-    b = fetched_bytes.splitlines(keepends=True)
-    added = removed = 0
-    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(a=a, b=b, autojunk=False).get_opcodes():
-        if tag != "equal":
-            removed += i2 - i1
-            added += j2 - j1
-    return added, removed
+        return fetched.total(), 0
+    local = Counter(local_bytes.splitlines(keepends=True))
+    return (fetched - local).total(), (local - fetched).total()
 
 
 def evaluate_psl_snapshot(
@@ -865,8 +899,24 @@ def evaluate_psl_snapshot(
         issues.append(
             f"unapproved PSL commit drift: pinned {pinned_commit}, requested {requested_commit}"
         )
+    if (
+        pinned_commit != PSL_PINNED_COMMIT
+        or requested_commit != PSL_PINNED_COMMIT
+        or pinned_sha256 != PSL_PINNED_SHA256
+        or fetched_sha256 != PSL_PINNED_SHA256
+        or len(fetched_bytes) != PSL_PINNED_SIZE
+        or git_blob_sha1(fetched_bytes) != PSL_PINNED_BLOB
+    ):
+        issues.append(
+            "PSL bytes do not match the tool pin "
+            f"(commit {PSL_PINNED_COMMIT}, blob {PSL_PINNED_BLOB}, "
+            f"sha256 {PSL_PINNED_SHA256}, {PSL_PINNED_SIZE} bytes)"
+        )
+        matches_pin = False
+        drift_detected = True
     bytes_identical = local_bytes == fetched_bytes
-    line_added, line_removed = _count_line_diff(local_bytes, fetched_bytes)
+    only_fetched, only_local = _count_line_multiset(local_bytes, fetched_bytes)
+    local_size = None if local_bytes is None else len(local_bytes)
 
     if drift_detected:
         action = "drift_review_required"
@@ -881,14 +931,16 @@ def evaluate_psl_snapshot(
             stat.S_IMODE(local_path.stat().st_mode) if local_path.is_file() else _PUBLIC_FILE_MODE
         )
         _atomic_replace_public(local_path, fetched_bytes, prior_mode)
-        written = sha256_bytes(_read_regular_bytes(local_path, max_bytes=MAX_PSL_BYTES))
-        if written != pinned_sha256:
+        written_bytes = _read_regular_bytes(local_path, max_bytes=MAX_PSL_BYTES)
+        written = sha256_bytes(written_bytes)
+        local_sha256 = written
+        local_size = len(written_bytes)
+        bytes_identical = written_bytes == fetched_bytes
+        if written != pinned_sha256 or not bytes_identical:
             issues.append(f"post-sync SHA-256 mismatch: expected {pinned_sha256}, got {written}")
             action = "sync_verification_failed"
         else:
             issues.clear()
-            local_sha256 = written
-            bytes_identical = True
             action = "synced"
 
     return PslCheckResult(
@@ -898,15 +950,15 @@ def evaluate_psl_snapshot(
         pinned_sha256=pinned_sha256,
         local_sha256=local_sha256,
         fetched_sha256=fetched_sha256,
-        local_size=None if local_bytes is None else len(local_bytes),
+        local_size=local_size,
         fetched_size=len(fetched_bytes),
         bytes_identical=bytes_identical,
         matches_pin=matches_pin,
         drift_detected=drift_detected,
         private_rules_added=tuple(sorted(set(fetched_rules) - set(local_rules))),
         private_rules_removed=tuple(sorted(set(local_rules) - set(fetched_rules))),
-        line_diff_added=line_added,
-        line_diff_removed=line_removed,
+        lines_only_fetched=only_fetched,
+        lines_only_local=only_local,
         crlf_lines_fetched=fetched_bytes.count(b"\r\n"),
         trailing_newline_fetched=fetched_bytes.endswith(b"\n"),
         action=action,
@@ -1156,7 +1208,8 @@ def format_summary_text(summary: RunSummary) -> str:
                 f"  local_sha256:   {p.local_sha256 or '<missing>'}",
                 f"  fetched_sha256: {p.fetched_sha256}",
                 f"  bytes: local={p.local_size} fetched={p.fetched_size}",
-                f"  line_diff: +{p.line_diff_added} -{p.line_diff_removed} "
+                f"  line_multiset (order-insensitive): +{p.lines_only_fetched} "
+                f"-{p.lines_only_local} "
                 f"(crlf={p.crlf_lines_fetched}, trailing_nl={p.trailing_newline_fetched})",
                 f"  private_rules: +{len(p.private_rules_added)} -{len(p.private_rules_removed)}",
             ]
