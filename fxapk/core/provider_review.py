@@ -466,6 +466,33 @@ def _name_matches(name: object, keywords: Sequence[Any]) -> bool:
     return isinstance(name, str) and bool(name.strip()) and bool(_keyword_hits(name, keywords))
 
 
+_NON_HOSTING_ROW_ROLES = frozenset({"cdn", "proxy", "waf", "edge", "edge_provider",
+                                    "reverse_proxy"})
+_SHARED_HOSTING_SIGNALS = frozenset({"origin_asn_category"})
+
+
+def _independent_hosting_row(hosting: Mapping[str, Any]) -> bool:
+    """Hosting row carries evidence beyond the shared origin-ASN label and is not a CDN/proxy row.
+
+    Legacy rows without ``matched_signals``, malformed signal lists, ASN-only rows and rows
+    explicitly categorised as CDN/proxy/edge (``category``/``role``) never admit hosting.
+    """
+    signals = hosting.get("matched_signals")
+    if not isinstance(signals, list) or not signals:
+        return False
+    if not all(isinstance(s, str) and s for s in signals):
+        return False
+    if not any(s not in _SHARED_HOSTING_SIGNALS for s in signals):
+        return False
+    for field in ("category", "role", "categories", "roles"):
+        value = hosting.get(field)
+        values = value if isinstance(value, (list, tuple)) else [value]
+        if any(isinstance(v, str) and v.strip().lower() in _NON_HOSTING_ROW_ROLES
+               for v in values):
+            return False
+    return True
+
+
 def observed_catalog_roles(entry: Mapping[str, Any],
                            attribution: Mapping[str, Any] | None) -> list[str]:
     """Roles positively observed for ``entry`` in projected (redacted) attribution layers.
@@ -505,13 +532,9 @@ def observed_catalog_roles(entry: Mapping[str, Any],
             found.add("edge_provider")
         hosting = _mapping(layer.get("hosting_provider"))
         if ("hosting_provider" in roles and hosting.get("name")
-                and _name_matches(hosting.get("name"), keywords)):
-            signals = hosting.get("matched_signals")
-            # ASN-only shared network evidence: the hosting name is just the origin ASN org
-            # restated. Rendering it as observed hosting/origin would turn a shared network
-            # label into a hosting fact it never was.
-            if not (isinstance(signals, list) and signals == ["origin_asn_category"]):
-                found.add("hosting_provider")
+                and _name_matches(hosting.get("name"), keywords)
+                and _independent_hosting_row(hosting)):
+            found.add("hosting_provider")
     return [r for r in ("edge_provider", "hosting_provider") if r in found]
 
 

@@ -248,6 +248,37 @@ def test_hosting_with_ptr_or_independent_signal_still_observed() -> None:
     assert route["templates"] == [("hosting_provider", "cloud_tenant")]
 
 
+@pytest.mark.parametrize("signals", [None, "ptr", [], [None], [""], ["origin_asn_category"]])
+def test_cloudfront_edge_with_legacy_or_malformed_hosting_is_edge_only(signals) -> None:
+    hosting = {"name": "Amazon EC2"}
+    if signals is not None:
+        hosting["matched_signals"] = signals
+    attribution = _attr(edge_provider={"name": "Amazon CloudFront"}, hosting_provider=hosting)
+    route = catalog_request_route(_entry("aws"), attribution)
+    assert route == {"route": "observed", "roles": ["edge_provider"],
+                     "templates": [("edge_provider", "cdn_edge")]}
+
+
+@pytest.mark.parametrize("field,value", [("category", "CDN"), ("role", "cdn"),
+                                         ("category", "proxy"), ("roles", ["edge_provider"])])
+def test_cloudfront_edge_with_cdn_role_hosting_row_is_edge_only(field: str, value) -> None:
+    attribution = _attr(edge_provider={"name": "Amazon CloudFront"}, hosting_provider={
+        "name": "Amazon EC2", "matched_signals": ["origin_asn_category", "ptr"], field: value})
+    route = catalog_request_route(_entry("aws"), attribution)
+    assert route == {"route": "observed", "roles": ["edge_provider"],
+                     "templates": [("edge_provider", "cdn_edge")]}
+
+
+def test_cloudfront_edge_with_corroborated_separate_hosting_keeps_both() -> None:
+    attribution = _attr(edge_provider={"name": "Amazon CloudFront"}, hosting_provider={
+        "name": "Amazon EC2", "category": "cloud",
+        "matched_signals": ["origin_asn_category", "ptr"]})
+    route = catalog_request_route(_entry("aws"), attribution)
+    assert route["roles"] == ["edge_provider", "hosting_provider"]
+    assert route["templates"] == [("edge_provider", "cdn_edge"),
+                                  ("hosting_provider", "cloud_tenant")]
+
+
 def _letter_report(where: str, subject: str, category: str = "IP") -> dict:
     return {
         "meta": {},
@@ -337,7 +368,8 @@ def test_multi_role_edge_evidence_selects_cdn_edge_only(pid: str, edge_name: str
 
 
 def test_multi_role_hosting_only_when_positively_observed() -> None:
-    route = catalog_request_route(_entry("aws"), _attr(hosting_provider={"name": "Amazon EC2"}))
+    route = catalog_request_route(_entry("aws"), _attr(hosting_provider={
+        "name": "Amazon EC2", "matched_signals": ["origin_asn_category", "ptr"]}))
     assert route == {"route": "observed", "roles": ["hosting_provider"],
                      "templates": [("hosting_provider", "cloud_tenant")]}
 
