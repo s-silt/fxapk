@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Mapping
@@ -475,8 +476,31 @@ def _worker_command(request: Path) -> list[str]:
 
 
 def _worker_env() -> dict[str, str]:
-    """Inherited env minus every ``PYTHON*`` override (search paths, startup, home); ``-I`` ignores them too."""
-    return {key: value for key, value in os.environ.items() if not key.upper().startswith("PYTHON")}
+    """Minimal explicit allowlist of nonsecret OS/temp settings; nothing else crosses the boundary.
+
+    The interpreter path and trusted package root are absolute, so PATH and every
+    credential/config/search-path variable stay in the parent. Each key is a literal
+    fixed access; unrelated variables and all ``PYTHON*`` overrides are never forwarded.
+    """
+    env: dict[str, str] = {}
+    # Windows: the loader and winsock need the system root.
+    system_root = os.environ.get("SystemRoot")
+    if system_root is not None:
+        env["SystemRoot"] = system_root
+    windir = os.environ.get("WINDIR")
+    if windir is not None:
+        env["WINDIR"] = windir
+    # Same temp selection as the parent (user CLI or platform default) on both platforms.
+    tmp = os.environ.get("TMP")
+    if tmp is not None:
+        env["TMP"] = tmp
+    temp = os.environ.get("TEMP")
+    if temp is not None:
+        env["TEMP"] = temp
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir is not None:
+        env["TMPDIR"] = tmpdir
+    return env
 
 
 _COPY_CHUNK = 1024 * 1024
@@ -506,7 +530,14 @@ def run_isolated(kind: str, inputs: Mapping[str, bytes | Path], limits: IngestLi
     if sum(len(data) for data in inputs.values() if isinstance(data, bytes)) > bounds.max_input_bytes:
         return IsolatedOutcome(None, None, build_receipt(kind, bounds, reason="input_limit"))
     try:
-        with tempfile.TemporaryDirectory(prefix="fxapk-ingest-") as temp_name:
+        temp_name = tempfile.mkdtemp(prefix="fxapk-ingest-")
+    except OSError:
+        return IsolatedOutcome(None, None, build_receipt(kind, bounds, reason="input_staging_failed"))
+    early_reason: str | None = None
+    run: OwnedRun | None = None
+    cleanup_verified = False
+    try:
+        try:
             temp = Path(temp_name)
             entries = []
             remaining = bounds.max_input_bytes
@@ -514,27 +545,46 @@ def run_isolated(kind: str, inputs: Mapping[str, bytes | Path], limits: IngestLi
                 file_name = f"input-{ordinal}.bin"
                 if isinstance(data, Path):
                     size = _stage_file(data, temp / file_name, remaining)
-                    if size < 0:
-                        return IsolatedOutcome(None, None, build_receipt(kind, bounds, reason="input_limit"))
                 else:
                     (temp / file_name).write_bytes(data)
                     size = len(data)
                 remaining -= size
-                if remaining < 0:
-                    return IsolatedOutcome(None, None, build_receipt(kind, bounds, reason="input_limit"))
+                if size < 0 or remaining < 0:
+                    early_reason = "input_limit"
+                    break
                 entries.append({"path": name, "file": file_name, "size": size})
-            request = temp / "request.json"
-            request.write_bytes(_dumps({"version": SCHEMA_VERSION, "kind": kind, "inputs": entries}))
-            run = run_owned(
-                _worker_command(request),
-                timeout=bounds.timeout_sec,
-                env=_worker_env(),
-                memory_bytes=bounds.memory_bytes,
-                max_processes=bounds.max_processes,
-                max_stdout_bytes=bounds.max_stdout_bytes,
-                max_stderr_bytes=bounds.max_stderr_bytes,
-            )
-    except OSError:
+            if early_reason is None:
+                request = temp / "request.json"
+                request.write_bytes(_dumps({"version": SCHEMA_VERSION, "kind": kind, "inputs": entries}))
+                run = run_owned(
+                    _worker_command(request),
+                    timeout=bounds.timeout_sec,
+                    env=_worker_env(),
+                    memory_bytes=bounds.memory_bytes,
+                    max_processes=bounds.max_processes,
+                    max_stdout_bytes=bounds.max_stdout_bytes,
+                    max_stderr_bytes=bounds.max_stderr_bytes,
+                )
+        except OSError:
+            early_reason = "input_staging_failed"
+    finally:
+        # Teardown runs on every path, including unexpected staging/encoding errors,
+        # so staged input bytes never outlive this call. Unverified removal is a
+        # distinct fail-closed outcome, never reported as a staging failure, and
+        # releases nothing. No temporary path or raw exception is disclosed.
+        cleanup_verified = True
+        try:
+            shutil.rmtree(temp_name)
+        except OSError:
+            cleanup_verified = False
+        if os.path.lexists(temp_name):
+            cleanup_verified = False
+    if not cleanup_verified:
+        return IsolatedOutcome(None, None, build_receipt(kind, bounds, reason="cleanup_failed"))
+    if early_reason is not None:
+        return IsolatedOutcome(None, None, build_receipt(kind, bounds, reason=early_reason, run=run))
+    if run is None:
+        # Invariant: no early reason means run_owned returned; fail closed otherwise.
         return IsolatedOutcome(None, None, build_receipt(kind, bounds, reason="input_staging_failed"))
     reason = _fail_reason(run)
     if reason is not None:

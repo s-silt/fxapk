@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -189,6 +190,7 @@ def test_worker_launch_is_isolated_with_trusted_root_and_request_as_argv(monkeyp
     monkeypatch.setenv("PYTHONSTARTUP", "untrusted-startup")
     monkeypatch.setenv("PYTHONUSERBASE", "untrusted-userbase")
     monkeypatch.setenv("FXAPK_KEEP_ME", "1")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "untrusted-credential")
     seen = {}
     monkeypatch.setattr(isolated_ingest, "run_owned",
                         lambda cmd, **k: seen.update(k, cmd=cmd) or _owned("", codes=("output_limit",)))
@@ -200,5 +202,79 @@ def test_worker_launch_is_isolated_with_trusted_root_and_request_as_argv(monkeyp
     assert cmd[5] == root and Path(root, "fxapk", "core", "isolated_ingest.py").is_file()
     assert len(cmd) == 7 and Path(cmd[6]).name == "request.json"
     assert root not in cmd[4] and cmd[6] not in cmd[4]
-    assert not any(key.upper().startswith("PYTHON") for key in seen["env"])
-    assert seen["env"]["FXAPK_KEEP_ME"] == "1"
+    env = seen["env"]
+    # No Python overrides, no arbitrary unrelated variables, no credentials.
+    assert not any(key.upper().startswith("PYTHON") for key in env)
+    assert "FXAPK_KEEP_ME" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+    assert set(env) <= {"SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"}
+    # Normal temp variables the parent holds are still forwarded verbatim.
+    for key in ("TMP", "TEMP", "TMPDIR"):
+        if key in os.environ:
+            assert env[key] == os.environ[key]
+
+
+def test_worker_env_keeps_temp_and_drops_everything_else(monkeypatch) -> None:
+    monkeypatch.setenv("TMP", "E:/fxapk-tmp")
+    monkeypatch.setenv("TEMP", "E:/fxapk-tmp")
+    monkeypatch.setenv("TMPDIR", "E:/fxapk-tmp")
+    monkeypatch.setenv("PYTHONPATH", "x")
+    monkeypatch.setenv("FXAPK_UNRELATED", "x")
+    monkeypatch.setenv("HOME", "/home/should-not-cross")
+    monkeypatch.delenv("SystemRoot", raising=False)
+    monkeypatch.delenv("WINDIR", raising=False)
+    env = isolated_ingest._worker_env()
+    assert env == {"TMP": "E:/fxapk-tmp", "TEMP": "E:/fxapk-tmp", "TMPDIR": "E:/fxapk-tmp"}
+
+
+def _own_staging_dir(monkeypatch, tmp_path) -> Path:
+    """Route staging into one unique dir owned by this test; pytest's tmp_path teardown removes it."""
+    staging = tmp_path / "owned-staging"
+
+    def owned_mkdtemp(*args, **kwargs):
+        staging.mkdir()
+        return str(staging)
+
+    monkeypatch.setattr(isolated_ingest.tempfile, "mkdtemp", owned_mkdtemp)
+    return staging
+
+
+def test_cleanup_failure_is_distinct_fail_closed_reason(monkeypatch, tmp_path) -> None:
+    # Synthetic ordinary OSError from teardown, unrelated to any attack reproduction.
+    import shutil as real_shutil
+    original_rmtree = real_shutil.rmtree
+
+    def failing_rmtree(path, *args, **kwargs):
+        original_rmtree(path, *args, **kwargs)
+        raise OSError("synthetic teardown failure")
+
+    staging = _own_staging_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(isolated_ingest.shutil, "rmtree", failing_rmtree)
+    monkeypatch.setattr(isolated_ingest, "run_owned",
+                        lambda cmd, **k: _owned(_envelope("har", decode_har_in_process(_har_files()))))
+    outcome = run_isolated("har", _har_files())
+    assert outcome.value is None and outcome.result_bytes is None
+    assert outcome.receipt["reason"] == "cleanup_failed"
+    assert outcome.receipt["status"] == "failed"
+    assert outcome.receipt["isolation"] == "not_enforced"
+    assert outcome.receipt["blocked_claims"] == ["isolated_ingest_output"]
+    assert not staging.exists()
+
+
+def test_cleanup_leftover_path_is_fail_closed_even_without_error(monkeypatch, tmp_path) -> None:
+    staging = _own_staging_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(isolated_ingest.shutil, "rmtree", lambda *a, **k: None)
+    monkeypatch.setattr(isolated_ingest, "run_owned",
+                        lambda cmd, **k: _owned("", codes=("output_limit",)))
+    outcome = run_isolated("har", _har_files())
+    assert outcome.receipt["reason"] == "cleanup_failed"
+    # The leftover lives only under this test's tmp_path; fixture teardown owns its removal.
+    assert staging.is_dir()
+
+
+def test_input_limit_still_reported_after_successful_cleanup(monkeypatch, tmp_path) -> None:
+    path = tmp_path / "big.pcap"
+    path.write_bytes(b"\x00" * 16)
+    limits = isolated_ingest.IngestLimits(max_input_bytes=1)
+    outcome = run_isolated("pcap", {"big.pcap": path}, limits)
+    assert outcome.receipt["reason"] == "input_limit"
