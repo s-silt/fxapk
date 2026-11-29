@@ -84,6 +84,8 @@
 
 `digest` 默认有限脱敏：遮蔽高敏类别值及线索自由文本中固定形态的邮箱、国内手机号、证件号和长数字串；姓名、地址、境外号码及 findings/visibility/closure/overseas_targets 等说明文字不保证移除。`--no-redact` 恢复原值。
 
+受保护 Android 云候选（精确候选类别）仅做离线提取、不联网验密，且该类别在报告与摘要中始终脱敏。
+
 以下出口原样输出高敏值，须单独审核：`jsonl`、`diff`、`lead show/restore/replay`、`corpus events/ls/seen/shared-config/shared-native/shared-build-env/link-candidates`、`probe-leads`、`pcap-leads`、`export` CSV、HTML/PDF、文书、corpus 存证、`case_correlation.json` 与 `report.json`。`corpus link-discover/link-explain/link-groups` 默认 `--evidence-values omit`，显式 `--evidence-values raw` 恢复原值；`link-labels-validate/link-evaluate/link-readiness/link-train` 只输出聚合结果。归档还可能包含源目录路径；压缩不脱敏，也不授权向第三方传输。
 
 ## 证据归档
@@ -160,6 +162,8 @@ Hunter 默认在搜索前读取账户免费余额并在本机账本（`~/.fxapk/
   时区时间窗/App 关联标识、要调取的账户/绑定/日志与待核问题；CDN 可先调绑定和回源配置，
   不冒充 Origin。法律渠道与历史关系仍需核实，ASN/RDAP/承载/CDN 不证明 App 运营者。
   `digest.closure.request_targets` 是有界摘要，正式判断回查完整 closure 和逐来源回执。
+- 离线规则覆盖包含固定版本 PSL（`===BEGIN PRIVATE DOMAINS===` 私有后缀离线标注，单独适用 MPL-2.0）与 cdncheck 风格的离线校验覆盖（仅用于佐证本地维护的阿里云/腾讯云规范 CDN 事实，不包含生成的 IP/CIDR 列表），详见 [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md)。本地 CDN 边缘或租户提示仅作归属线索，不等于源站（Origin）。
+- 被动 JA4 仅从已完整录制的 ClientHello 计算，在语料库中仅构成弱共享线索，不能单独认定为同一运营者或同一团伙。
 
 ## JADX 索引
 
@@ -175,6 +179,8 @@ HTML 报告的「看到了多少」和 `digest` 的 `visibility.java_scan` 会�
 
 Java 主扫描、持久索引和查询源快照的覆盖各自独立：分别看报告的 `meta.jadx_receipt.complete`、索引 manifest 的 `coverage`、报告的 `meta.jadx_query_sources.coverage`。只有原输入一致，且相应覆盖明确为完整，才把新目录用于对应范围的完整查询。使用 `jadx usage` 时还要核对本次回执的 `coverage` 和 `query_coverage`，两者分别反映持久索引和源快照查询，不能互相替代。主扫描为 `false`、相关覆盖为 `partial` 或所需字段缺失时，只使用已找到的结果，不认定已恢复原范围。即使覆盖完整，空结果也只表示本次实际观察的内容中未找到匹配项，不证明它不存在。
 
+在本分支/源码检出目录下，可选安装 `python -m pip install ".[jadx]"` 以引入 `tree-sitter` 与 `tree-sitter-java`。默认结构解析仍为正则；仅 Python API 支持 `structure_backend="tree_sitter"`，遇不支持或解析受限时自动回退到有界正则，不提供公开 CLI 参数。
+
 ## 语料库
 
 所有 `corpus` 子命令须 `--corpus <库>` 或 `FXAPK_CORPUS` 指向 **git 工作树外** 的库目录。
@@ -186,6 +192,7 @@ Java 主扫描、持久索引和查询源快照的覆盖各自独立：分别看
 - `corpus migrate-catalog` 把旧 `manifest.case_id` 迁到 `catalog.jsonl`：先 dry-run，再 `--apply`。**迁移不可回滚，`--apply` 前整目录备份**——`corpus restore` 恢复的 manifest 会被 catalog 立刻重新物化，手删 `catalog.jsonl` 则整库 fail-closed。
 - `corpus regress` 把旧报告的缺失值或 `null` 视为未求值。结构异常单列计数，即使另一版报告不可读，也不把异常当作可见性结论发生变化的证据；默认仅列有变化的样本，用 `--all` 可查看其他样本哪一版异常。新版求值不再可用（缺失或结构异常）仍需复核。缺少受限主张列表不等于显式空列表；报告原始内容不变。若已保存的 Java 全量声明与可核验的 JADX 截断回执冲突，回归比较与 HTML/digest 一样保留受限主张；索引仍记录保存时的指纹。
 - `corpus reconcile` 默认只读列计划；`--apply` 只新增不可变报告或并入案件关联，字节冲突、隔离记录或包哈希变化非零退出。Phase 2 始终消费精确 package 哈希。
+- 被动 JA4 命中属于弱语料共享线索，不能据此直接判定同一主体。若需向本机 MCP 宿主只读暴露语料库，见下方可选 `fxapk-mcp` 插件说明（启动时显式指定 `--corpus-root`，无联网、无写入，未包含在基础发行包中）。
 
 ## 阶段间证据契约与四种状态
 
@@ -294,6 +301,11 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 ```
 
 `attach` 要求报告 `meta.sample_sha256` 与证据包绑定的 APK 哈希一致，输出必须是新目录；原报告字节原样保留为 `source-report.json`，不重算 lead 分级与闭环。缓存与清单哈希只证明字节一致，不证明内容真实。查询与证据包未脱敏。配置、缓存键与支持范围见 [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md)。
+
+## 可选 Hermes 与本地 MCP 插件
+
+- `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`，未包含在基础发行包中，安装与边界见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
+- `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 4 个只读查询工具，无网络监听、无写操作，未包含在基础发行包中，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
 
 ## License
 
