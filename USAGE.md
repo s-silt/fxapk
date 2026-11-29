@@ -163,7 +163,7 @@ Hunter 默认在搜索前读取账户免费余额并在本机账本（`~/.fxapk/
   不冒充 Origin。法律渠道与历史关系仍需核实，ASN/RDAP/承载/CDN 不证明 App 运营者。
   `digest.closure.request_targets` 是有界摘要，正式判断回查完整 closure 和逐来源回执。
 - 离线规则覆盖包含固定版本 PSL（`===BEGIN PRIVATE DOMAINS===` 私有后缀离线标注，单独适用 MPL-2.0）与 cdncheck 风格的离线校验覆盖（仅用于佐证本地维护的阿里云/腾讯云规范 CDN 事实，不包含生成的 IP/CIDR 列表），详见 [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md)。本地 CDN 边缘或租户提示仅作归属线索，不等于源站（Origin）。
-- 被动 JA4 仅从已完整录制的 ClientHello 计算，在语料库中仅构成弱共享线索，不能单独认定为同一运营者或同一团伙。
+- 被动 JA4 仅从已完整录制的 ClientHello 计算，在语料库中仅构成弱共享线索，不能据此认定为同一运营者或同一主体。
 
 ## JADX 索引
 
