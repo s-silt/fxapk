@@ -242,11 +242,17 @@ def git_blob_sha1(data: bytes) -> str:
 
 def _read_regular_bytes(path: Path, *, max_bytes: int) -> bytes:
     try:
-        if path.is_symlink():
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            raise SnapshotConfigError(f"missing regular file: {path}") from None
+        if stat.S_ISLNK(mode):
             raise SnapshotConfigError(f"refusing symlink: {path}")
-        if not path.is_file():
+        if not stat.S_ISREG(mode):
             raise SnapshotConfigError(f"missing regular file: {path}")
         with path.open("rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise SnapshotConfigError(f"missing regular file: {path}")
             data = handle.read(max_bytes + 1)
     except OSError as exc:
         raise LocalIOError(f"local read failed for {path}: {exc}") from exc

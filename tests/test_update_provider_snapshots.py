@@ -162,6 +162,20 @@ def _no_network(url: str, limit: int, timeout: float) -> bytes:
     raise AssertionError("network must not be used")
 
 
+def test_read_regular_bytes_lstat_permission_error_is_local_io(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "denied.dat"
+    target.write_bytes(b"x")
+
+    def deny(self: Path) -> os.stat_result:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "lstat", deny)
+    with pytest.raises(snap.LocalIOError, match="Permission denied"):
+        snap._read_regular_bytes(target, max_bytes=16)
+
+
 def test_offline_default_passes_without_network(repo: Path) -> None:
     summary = snap.run_check(repo_root=repo, leakscan_pins=PINS, git=_git(), fetcher=_no_network)
     assert summary.ok, summary.local.issues
