@@ -150,7 +150,7 @@ def _read_request(path: str) -> dict[str, Any]:
         if operation == "load"
         else {
             "version", "operation", "apk_path", "expected_sha256", "file_path",
-            "declared_sizes", "parser_limits",
+            "declared_sizes", "parser_limits", "max_bytes",
         }
     )
     if set(value) != expected:
@@ -247,6 +247,9 @@ def snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
         "declared_sizes": snapshot.declared_sizes,
         "hiddenapi_relaxation": snapshot.hiddenapi_relaxation,
         "prefetch_decode_overhead": dict(snapshot._prefetch_decode_overhead),
+        "bounded_capture_failures": {
+            path: [reason, cap] for path, (reason, cap) in snapshot._bounded_capture_failures.items()
+        },
     }
 
 
@@ -306,8 +309,8 @@ def snapshot_from_dict(value: object) -> Any:
         "extra_dex_report", "dex_decode_report", "parser_limits", "parser_execution",
         "declared_sizes", "hiddenapi_relaxation",
     }
-    # Optional for payloads that predate decode-cost replay; such snapshots replay none.
-    if set(raw) - {"prefetch_decode_overhead"} != required:
+    # Optional for payloads that predate decode-cost replay / bounded capture receipts.
+    if set(raw) - {"prefetch_decode_overhead", "bounded_capture_failures"} != required:
         raise ValueError("parser_invalid_response:snapshot_fields")
     config = _config_from_request(raw["config"])
     package_name = _require_string(raw["package_name"], "package_name")
@@ -379,6 +382,19 @@ def snapshot_from_dict(value: object) -> Any:
         for path, extra in overhead.items()
     ):
         raise ValueError("parser_invalid_response:prefetch_decode_overhead")
+    capture_raw = _require_dict(raw.get("bounded_capture_failures", {}), "bounded_capture_failures")
+    capture_failures: dict[str, tuple[str, int]] = {}
+    for path, receipt in capture_raw.items():
+        if (
+            path in files
+            or not isinstance(receipt, list)
+            or len(receipt) != 2
+            or not isinstance(receipt[0], str)
+            or type(receipt[1]) is not int
+            or receipt[1] < 0
+        ):
+            raise ValueError("parser_invalid_response:bounded_capture_failures")
+        capture_failures[path] = (receipt[0], receipt[1])
     failures = _require_dict(raw["read_failures"], "read_failures")
     if any(not isinstance(key, str) or not isinstance(reason, str) for key, reason in failures.items()):
         raise ValueError("parser_invalid_response:read_failures")
@@ -429,6 +445,7 @@ def snapshot_from_dict(value: object) -> Any:
         declared_sizes=raw["declared_sizes"],
         hiddenapi_relaxation=hiddenapi,
         prefetch_decode_overhead=overhead,
+        bounded_capture_failures=capture_failures,
     )
 
 
@@ -663,6 +680,7 @@ def run_parser_read(
     file_path: str,
     limits: ParserLimits,
     declared_sizes: dict[str, int],
+    max_bytes: int | None = None,
 ) -> tuple[bytes | None, str | None, str | None]:
     request = {
         "version": IPC_VERSION,
@@ -674,6 +692,8 @@ def run_parser_read(
             {file_path: declared_sizes[file_path]} if file_path in declared_sizes else {}
         ),
         "parser_limits": limits.to_dict(),
+        # Caller's per-member cap, enforced by the child at actual decode (None = generic limits).
+        "max_bytes": max_bytes,
     }
     try:
         response = _run_operation(request, limits)
@@ -783,6 +803,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         expected_sha256 = request.get("expected_sha256")
         file_path = request.get("file_path")
         declared_sizes = request.get("declared_sizes")
+        max_bytes = request.get("max_bytes")
         if (
             not isinstance(apk_path, str)
             or not isinstance(expected_sha256, str)
@@ -792,8 +813,10 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 not isinstance(key, str) or type(size) is not int or size < 0
                 for key, size in declared_sizes.items()
             )
+            or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0))
         ):
             raise ValueError("parser_invalid_request")
+        from fxapk.core.apk import _MEMBER_READ_CAP, _MemberReadCap
         from fxapk.core.integrity import sha256_file
         from fxapk.core.snapshot import SnapshotContext
 
@@ -828,7 +851,12 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             parser_limits=None,
             declared_sizes=declared_sizes,
         )
-        data = snapshot._lazy_read(file_path)
+        member = None if max_bytes is None else _MemberReadCap(max_bytes)
+        token = _MEMBER_READ_CAP.set(member)
+        try:
+            data = snapshot._lazy_read(file_path)
+        finally:
+            _MEMBER_READ_CAP.reset(token)
         try:
             digest_after_read = sha256_file(apk_path)
         except OSError:
@@ -844,7 +872,10 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             "version": IPC_VERSION,
             "kind": "read_file",
             "data": base64.b64encode(data).decode("ascii") if data is not None else None,
-            "failure_reason": snapshot.file_read_ledger.failure_for(file_path),
+            "failure_reason": (
+                "member_cap" if member is not None and member.hit
+                else snapshot.file_read_ledger.failure_for(file_path)
+            ),
             "parser_limits": limits.to_dict(),
             # Fresh standalone context: this counter is exactly this read's decode work.
             "decode_bytes": snapshot._lazy_other_extract_bytes,
