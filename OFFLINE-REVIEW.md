@@ -96,8 +96,13 @@ Outputs are `review.json`, per-task receipts, `report.json`, `digest.json` and `
 Report/digest/HTML carry the task states and reasons. Raw strings, reconstructed buffers
 and filesystem paths stay in the per-task local receipts. The source report is not overwritten.
 The revision preserves valid source analysis health and writes `null` for missing or
-invalid values; a standalone report derives health from the task results. Closing a case
-does not turn an explicit `null` into a measured result. A review exit code does not certify
+invalid values: `report_from_dict` and `source_health` keep explicit `null`
+`analysis_status`/`completeness` (never coercing to `0.0` or `complete`). A standalone
+report derives health from executed `ok`/`partial`/`failed` tasks as the denominator and
+only `ok` as the numerator, while `not_run`/`unsupported` remain in receipts; when there
+are no eligible attempts, the standalone summary is `failed`/`0.0` while the review receipt
+remains `partial`. Closing a case does not turn an explicit `null` into a measured result.
+A review exit code does not certify
 Phase-1 package eligibility: `fxapk case package` still requires an analysis status of
 `complete`, `partial`, or `failed`. The new revision projects the latest review only;
 retain prior review directories and their detailed receipts separately.
