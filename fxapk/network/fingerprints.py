@@ -24,6 +24,8 @@ __all__ = [
     "sanitize_absolute_url",
     "sanitize_http_path",
     "stable_digest",
+    "TlsClientHelloFields",
+    "ja4_client",
 ]
 
 _MAX_DOMAIN_LENGTH = 253
@@ -365,3 +367,107 @@ def stable_digest(namespace: str, payload: object) -> str:
     digest.update(b"\0")
     digest.update(canonical.encode("utf-8"))
     return digest.hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# JA4（TLS 客户端）——按 FoxIO 公开 JA4 规范（BSD-3-Clause）独立实现，未复制代码，
+# 不含 JA4+ 其他变体。只吃**已完整解码**的 ClientHello 字段；任何字段缺失/不完整/
+# 类型不对一律返回 None，绝不凭部分数据拼指纹。
+# ---------------------------------------------------------------------------
+
+_JA4_TLS_VERSIONS = {
+    0x0304: "13", 0x0303: "12", 0x0302: "11", 0x0301: "10", 0x0300: "s3", 0x0002: "s2",
+    0xFEFF: "d1", 0xFEFD: "d2", 0xFEFC: "d3",
+}
+_JA4_TRANSPORTS = {"tcp": "t", "quic": "q", "dtls": "d"}
+_EXT_SNI, _EXT_ALPN = 0x0000, 0x0010
+_JA4_EMPTY_HASH = "000000000000"
+
+
+class TlsClientHelloFields:
+    """一次 ClientHello 的已解码字段（线上原始顺序）。``complete`` 须由解析方确认整条消息已重组。"""
+
+    __slots__ = ("transport", "legacy_version", "supported_versions", "cipher_suites",
+                 "extensions", "signature_algorithms", "alpn_protocols", "complete")
+
+    def __init__(self, *, transport: str, legacy_version: int, supported_versions: tuple[int, ...],
+                 cipher_suites: tuple[int, ...], extensions: tuple[int, ...],
+                 signature_algorithms: tuple[int, ...], alpn_protocols: tuple[bytes, ...],
+                 complete: bool) -> None:
+        self.transport = transport
+        self.legacy_version = legacy_version
+        self.supported_versions = tuple(supported_versions)
+        self.cipher_suites = tuple(cipher_suites)
+        self.extensions = tuple(extensions)
+        self.signature_algorithms = tuple(signature_algorithms)
+        self.alpn_protocols = tuple(alpn_protocols)
+        self.complete = complete
+
+
+def _is_grease(value: int) -> bool:
+    return (value & 0x0F0F) == 0x0A0A and (value >> 8) == (value & 0xFF)
+
+
+def _u16_list(values: tuple[object, ...]) -> list[int] | None:
+    out: list[int] = []
+    for v in values:
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 0xFFFF:
+            return None
+        out.append(v)
+    return out
+
+
+def _ja4_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("ascii")).hexdigest()[:12] if text else _JA4_EMPTY_HASH
+
+
+def _ja4_alpn(protocols: tuple[bytes, ...]) -> str:
+    if not protocols or not protocols[0]:
+        return "00"
+    first = protocols[0]
+    a, b = chr(first[0]), chr(first[-1])
+    if a.isascii() and a.isalnum() and b.isascii() and b.isalnum():
+        return a + b
+    hx = first.hex()
+    return hx[0] + hx[-1]
+
+
+def ja4_client(fields: TlsClientHelloFields) -> str | None:
+    """计算 JA4 客户端指纹 ``a_b_c``；字段不完整或不合法时返回 None。"""
+    if not isinstance(fields, TlsClientHelloFields) or fields.complete is not True:
+        return None
+    proto = _JA4_TRANSPORTS.get(fields.transport)
+    ciphers = _u16_list(fields.cipher_suites)
+    exts = _u16_list(fields.extensions)
+    sigs = _u16_list(fields.signature_algorithms)
+    versions = _u16_list(fields.supported_versions)
+    legacy = _u16_list((fields.legacy_version,))
+    if proto is None or None in (ciphers, exts, sigs, versions, legacy):
+        return None
+    if not all(isinstance(p, bytes) for p in fields.alpn_protocols):
+        return None
+    assert ciphers is not None and exts is not None and sigs is not None and versions is not None
+    if len(set(exts)) != len(exts):  # 重复扩展是畸形/歧义消息
+        return None
+    if versions and 0x002B not in exts:  # 声称有 supported_versions 却没有该扩展：自相矛盾
+        return None
+    if fields.alpn_protocols and _EXT_ALPN not in exts:
+        return None
+    if 0x002B in exts:
+        real_versions = [v for v in versions if not _is_grease(v)]
+        if not real_versions:
+            return None
+        top = min(real_versions) if proto == "d" else max(real_versions)  # DTLS 版本号越新数值越小
+    else:
+        top = legacy[0]  # type: ignore[index]
+    version = _JA4_TLS_VERSIONS.get(top, "00")
+    ciphers = [c for c in ciphers if not _is_grease(c)]
+    exts = [e for e in exts if not _is_grease(e)]
+    sigs = [s for s in sigs if not _is_grease(s)]
+    sni = "d" if _EXT_SNI in exts else "i"
+    part_a = f"{proto}{version}{sni}{min(len(ciphers), 99):02d}{min(len(exts), 99):02d}{_ja4_alpn(fields.alpn_protocols)}"
+    part_b = _ja4_hash(",".join(f"{c:04x}" for c in sorted(ciphers)))
+    ext_text = ",".join(f"{e:04x}" for e in sorted(e for e in exts if e not in (_EXT_SNI, _EXT_ALPN)))
+    if ext_text and sigs:
+        ext_text += "_" + ",".join(f"{s:04x}" for s in sigs)
+    return f"{part_a}_{part_b}_{_ja4_hash(ext_text)}"

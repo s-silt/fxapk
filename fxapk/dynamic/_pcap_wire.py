@@ -222,3 +222,27 @@ def _parse_udp(b: bytes) -> tuple[int, int, bytes] | None:
         return None
     sport, dport = struct.unpack("!HH", b[:4])
     return sport, dport, b[8:]
+
+
+def ja4_from_observed_client_hello(observed: dict[str, object]) -> str | None:
+    """把**已由上游完整解码**的 ClientHello 字段映射为 JA4；缺字段/类型错/未标 complete 返回 None。
+
+    ★集成缺口：本模块不解析 TLS；pcap_ingest 的 TLS 解析器目前并不产出这些字段，
+    因此实际 pcap 流程里尚不会自动产生 JA4，需在该解析器所在模块另行接线。
+    """
+    from fxapk.network.fingerprints import TlsClientHelloFields, ja4_client
+
+    try:
+        fields = TlsClientHelloFields(
+            transport=str(observed["transport"]),
+            legacy_version=observed["legacy_version"],  # type: ignore[arg-type]
+            supported_versions=tuple(observed["supported_versions"]),  # type: ignore[arg-type]
+            cipher_suites=tuple(observed["cipher_suites"]),  # type: ignore[arg-type]
+            extensions=tuple(observed["extensions"]),  # type: ignore[arg-type]
+            signature_algorithms=tuple(observed["signature_algorithms"]),  # type: ignore[arg-type]
+            alpn_protocols=tuple(observed["alpn_protocols"]),  # type: ignore[arg-type]
+            complete=observed.get("complete") is True,
+        )
+    except (KeyError, TypeError):
+        return None
+    return ja4_client(fields)
