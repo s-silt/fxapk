@@ -66,15 +66,15 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 `digest` 用于分流定位；形成归因、调证结论或正式报告时必须回查 `report.json` 的结构化字段与原始证据。命令失败先读 `playbook`，playbook 不产生新授权。
 
-恢复链逐阶段保留失败、零命中、超时、未执行和来源未绑定，后续成功不覆盖前段缺口。`unpack` 已取得 DEX 而请求的重分析失败时返回 error，原始产物继续保留。选定范围恢复、合成样本验收、真实样本验收及案件闭环分别报告；模拟原函数不等于独立算法，字段/符号候选不等于完整结构或原始名称。
+恢复链逐阶段保留失败、零命中、超时、未执行和来源未绑定，后续成功不覆盖前段缺口；覆盖率缺口回执遵循单调最坏缺口格（`core/coverage_lattice`：输入缺口 `partial < unavailable`、步骤缺口 `skipped < error`，同级保留较早回执）。离线复核（`evidence-review`）独立报告的 `completeness` 分母仅计已执行的合格任务（`ok` / `partial` / `failed`），仅 `ok` 计完成，`not_run` 与 `unsupported` 不计入分母但保留在 `state`、`analyzer_status`、`skipped_analyzers` 与任务回执中；合格执行数为 0 时独立报告 fail-closed 为 `analysis_status=failed`、`completeness=0.0`（任务回执保持 `partial`）。`unpack` 已取得 DEX 而请求的重分析失败时返回 error，原始产物继续保留。选定范围恢复、合成样本验收、真实样本验收及案件闭环分别报告；模拟原函数不等于独立算法，字段/符号候选不等于完整结构或原始名称。
 
 归档入口：`evidence pack|verify|extract|analyze|case-verify|corpus-add`；默认 Zstd 6，旧工具用 `--compression deflate`。`capture` / `recover-runtime` / `intake-fetch` / `evidence-review` 的 `--archive-out` 与 `--out` 二选一，`--archive-compression deflate` 可改格式。`archive.zip::member` 先校验选中成员再读取，不向本机外部路径回退。存储成功不提升业务、闭环或复核状态；归档原值与源路径未脱敏。仅清理已成功归档的本次暂存目录，不删除既有证据。完整边界见 [EVIDENCE-ARCHIVE.md](EVIDENCE-ARCHIVE.md)。
 
 ## 4. 案件分析流程与闭环口径
 
 **调证优先级**（覆盖工具默认的高敏物证优先）：
-1. 可依法调证的后端服务器：先证明端点属于 App 业务后端，再按辖区和可达法律渠道定调证对象。IP 资源持有者/起源 ASN、承载或 CDN 服务商、域名注册主体、ICP 备案主体是不同角色；ICP 只证明备案登记，不是云服务商。CDN 边缘不得写成 Origin 或运营者，但分发服务商可调账户、绑定域名、回源配置、访问日志。任何一层都不能单独证明端点由 App 运营。
-2. 运营基础设施：后台入口、自建 IM/C2、短信转发、硬编码后端凭据。发现凭据不构成登录或访问授权。
+1. 可依法调证的后端服务器：先证明端点属于 App 业务后端，再按辖区和可达法律渠道定调证对象。IP 资源持有者/起源 ASN、承载或 CDN 服务商、域名注册主体、ICP 备案主体是不同角色；ICP 只证明备案登记，不是云服务商。离线 CDN/PSL 后缀索引（`core/tld_policy`）仅作产品角色与边缘/租户标注，不推断 Origin 或运营者；CDN/PSL 边缘不得写成 Origin 或运营者，但分发服务商可调账户、绑定域名、回源配置、访问日志。任何一层都不能单独证明端点由 App 运营。
+2. 运营基础设施：后台入口、自建 IM/C2、短信转发、硬编码后端凭据。离线受保护云/SaaS 凭据检测（`rules/cloud_credential_providers.yaml`）仅覆盖 Android 平台的 DEX 字符串池与打包明文资源（不含 `resources.arsc`/`res/values/strings.xml`，不解析 JS/TS/YAML/HTML/CSV），按 `provider:key` 分组且仅输出固定脱敏标记（不含原值、前缀或长度）。发现凭据不构成登录或访问授权。
 3. 境外/辖区未知基础设施：被动归属（RDAP/DNS/ASN/CT + 端口与技术栈作识别信号），分层列边缘、承载方、Origin 候选、运营者。未经授权不主动探测。
 4. 资金与高敏物证：默认降低展示优先级；需要资金线或身份线时再按授权展开。HTML/PDF/JSON/文书是受控内部视图，对外发布必须另做经审核的安全投影。
 
@@ -83,7 +83,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 2. 动态（已授权设备）：`capture --mode floor-only` 可不用 Frida 采 floor PCAP，但仍需 adb、root 与设备侧 tcpdump；默认 `capture`/`auto` 要 Frida。要明文优先 TLS keylog + tshark 被动解密。`auto` 默认三轮观察（PCAP / 通用探针 / 定向采集），`--single-round` 保留单轮；各轮分别留档，计数不跨轮拼接。去壳重打包的旁路轮只在原版基线可读、判据建议旁路、且显式 `--allow-behavior-modification --antidetect java` 双门时进入；`--antidetect` 只接受 `off`/`java`。只有实际注入行为修改 shim 的证据才标 `modified-runtime`；**旁路轮观测不得单独结案**。
 3. 富化/判型：读逐目标、逐来源回执，区分 `hit` / `no_record` / `failed` / `skipped` / `disabled`；命中少可能是真无记录。
 4. 降噪：剔反诈拦截页和大厂共享端点；CDN 边缘不当落地机。
-5. 串案（已提供授权库时）：独特字值跨案自查。共享 native SHA、证书、域名或包名不等于同族或同一主体，须排除公共库、SDK、壳、构建链和正版重打包继承。
+5. 串案（已提供授权库时）：独特字值跨案自查。被动 JA4 仅从案件级 PCAP 完整 ClientHello 观测投影入库（`manifest_entry.passive_ja4`），跨案重叠（`shared_ja4_sightings`）仅作弱关联（`strength="weak"`、`meaning="descriptive_compatibility_only"`），默认抑制常见指纹（`>5` 样本）与默认栈（OkHttp/Cronet/system）。共享 native SHA、证书、域名、包名或被动 JA4 不等于同族或同一主体，须排除公共库、SDK、壳、构建链和正版重打包继承。
 6. 五层闭环：`fxapk case close`，逐目标核验 ①运行时业务证据 ②IP 资源持有者 ③起源 ASN ④云/IDC/CDN 分发关系 ⑤最终调证对象。CDN 没有 Origin 必须保持 `partial`（`tests/test_closure.py::test_cdn_without_origin_cannot_be_complete`）。
 7. 验收：只有 `report.meta.closure.status=complete` 才能称证据闭环。`partial`/`failed` 原样汇报 `gaps` 与 `next_actions`。`auto --strict-case` 退出码 `0/5/6` = `complete/partial/failed`（`auto` 的 5/6 由 `tests/test_auto.py`、`case close` 的 0/5/6 由 `tests/test_case_cli.py` 锁定）。
 
@@ -138,6 +138,11 @@ REA 插件默认关闭：即使已安装也不导入、不注册命令、不用�
 - 只用事先准备的本地 Blutter 可执行文件、固定 Docker 镜像与 toolchain.json；容器禁网、只读挂载、限资源，不拉取镜像、不下载、不编译、不执行 APK；缺插件或工具链记覆盖缺口，不自动安装依赖。
 - `fxapk flutter capabilities|analyze|query|attach`：query 与证据包未脱敏；attach 要求 `meta.sample_sha256` 精确匹配并写新目录，不重算 lead 分级或闭环；产出端点为 `derived-native` 静态证据（`runtime_observed=false`、`reachability=unknown`），不是运行时传输证据，不单独晋级闭环。
 - 本次集成仅合成回归与产物级验收，未做真实样本验收。
+
+### 可选离线/只读插件（Hermes / MCP）
+
+- `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>`，经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 Hermes bytecode v89 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；仅产 host-only 静态候选（无运行时确认），不自动参与 APK 分析流水线。细节见 `plugins/fxapk-hermes/README.md`。
+- `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 4 个只读工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。细节见 `plugins/fxapk-mcp/README.md`。
 
 ## 8. 环境准备
 
