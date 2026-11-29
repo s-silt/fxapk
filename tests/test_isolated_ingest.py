@@ -185,7 +185,7 @@ def test_windows_uv_venv_launcher_budget_counts_gate_launcher_worker(monkeypatch
     assert isolated_ingest.IngestLimits().max_processes == 2
 
 
-def test_worker_launch_is_isolated_with_trusted_root_and_request_as_argv(monkeypatch) -> None:
+def test_worker_launch_is_isolated_with_trusted_root_out_of_argv(monkeypatch) -> None:
     monkeypatch.setenv("PYTHONPATH", "untrusted-search-path")
     monkeypatch.setenv("PYTHONSTARTUP", "untrusted-startup")
     monkeypatch.setenv("PYTHONUSERBASE", "untrusted-userbase")
@@ -194,24 +194,30 @@ def test_worker_launch_is_isolated_with_trusted_root_and_request_as_argv(monkeyp
     seen = {}
     monkeypatch.setattr(isolated_ingest, "run_owned",
                         lambda cmd, **k: seen.update(k, cmd=cmd) or _owned("", codes=("output_limit",)))
-    run_isolated("har", _har_files())
+    outcome = run_isolated("har", _har_files())
     cmd = seen["cmd"]
     root = str(Path(isolated_ingest.__file__).resolve().parents[2])
+    key = isolated_ingest._WORKER_ROOT_ENV
     assert cmd[:4] == [sys.executable, "-I", "-B", "-c"]
     assert cmd[4] == isolated_ingest._WORKER_BOOTSTRAP
-    assert cmd[5] == root and Path(root, "fxapk", "core", "isolated_ingest.py").is_file()
-    assert len(cmd) == 7 and Path(cmd[6]).name == "request.json"
-    assert root not in cmd[4] and cmd[6] not in cmd[4]
+    assert len(cmd) == 6 and Path(cmd[5]).name == "request.json"
+    # The install path never appears in the command vector; the bootstrap names only the fixed key.
+    assert not any(root in arg for arg in cmd)
+    assert f"os.environ.pop({key!r})" in cmd[4] and cmd[5] not in cmd[4]
     env = seen["env"]
+    assert env[key] == root and Path(root, "fxapk", "core", "isolated_ingest.py").is_file()
     # No Python overrides, no arbitrary unrelated variables, no credentials.
-    assert not any(key.upper().startswith("PYTHON") for key in env)
+    assert not any(k.upper().startswith("PYTHON") for k in env)
     assert "FXAPK_KEEP_ME" not in env
     assert "AWS_SECRET_ACCESS_KEY" not in env
-    assert set(env) <= {"SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR"}
+    assert set(env) <= {"SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR", key}
     # Normal temp variables the parent holds are still forwarded verbatim.
-    for key in ("TMP", "TEMP", "TMPDIR"):
-        if key in os.environ:
-            assert env[key] == os.environ[key]
+    for name in ("TMP", "TEMP", "TMPDIR"):
+        if name in os.environ:
+            assert env[name] == os.environ[name]
+    # The receipt discloses neither the install path nor the internal key.
+    receipt_text = json.dumps(outcome.receipt)
+    assert root not in receipt_text and key not in receipt_text
 
 
 def test_worker_env_keeps_temp_and_drops_everything_else(monkeypatch) -> None:
@@ -224,7 +230,16 @@ def test_worker_env_keeps_temp_and_drops_everything_else(monkeypatch) -> None:
     monkeypatch.delenv("SystemRoot", raising=False)
     monkeypatch.delenv("WINDIR", raising=False)
     env = isolated_ingest._worker_env()
-    assert env == {"TMP": "E:/fxapk-tmp", "TEMP": "E:/fxapk-tmp", "TMPDIR": "E:/fxapk-tmp"}
+    assert env == {
+        "TMP": "E:/fxapk-tmp", "TEMP": "E:/fxapk-tmp", "TMPDIR": "E:/fxapk-tmp",
+        isolated_ingest._WORKER_ROOT_ENV: isolated_ingest._trusted_root(),
+    }
+
+
+def test_external_same_name_root_override_is_ignored(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv(isolated_ingest._WORKER_ROOT_ENV, str(tmp_path / "attacker-root"))
+    env = isolated_ingest._worker_env()
+    assert env[isolated_ingest._WORKER_ROOT_ENV] == str(Path(isolated_ingest.__file__).resolve().parents[2])
 
 
 def _own_staging_dir(monkeypatch, tmp_path) -> Path:

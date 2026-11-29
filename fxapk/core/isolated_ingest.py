@@ -457,12 +457,18 @@ def _parse_envelope(kind: str, stdout: str) -> tuple[Any, bytes]:
     return value, result_bytes
 
 
-# Fixed bootstrap for ``python -I -B -c``: argv[1] is the trusted package root, argv[2:] the worker argv.
-# Values arrive only through argv; nothing is interpolated into this source.
+# fxapk-private startup key carrying the trusted package root to the worker. The parent always
+# sets it itself (any same-name value in its own environment is never read or forwarded); the
+# bootstrap removes it before touching sys.path, so it never reaches decoding code or grandchildren.
+_WORKER_ROOT_ENV = "FXAPK_PRIVATE_ISOLATED_INGEST_ROOT"
+
+# Fixed bootstrap for ``python -I -B -c``: the trusted root comes from ``_WORKER_ROOT_ENV``,
+# argv[1:] is the worker argv. Values never reach this source; only the fixed key name is literal.
 _WORKER_BOOTSTRAP = (
-    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "import os, sys; root = os.environ.pop('FXAPK_PRIVATE_ISOLATED_INGEST_ROOT'); "
+    "sys.path.insert(0, root); del root; "
     "from fxapk.core.isolated_ingest import _worker_main; "
-    "raise SystemExit(_worker_main(sys.argv[2:]))"
+    "raise SystemExit(_worker_main(sys.argv[1:]))"
 )
 
 
@@ -472,7 +478,7 @@ def _trusted_root() -> str:
 
 
 def _worker_command(request: Path) -> list[str]:
-    return [sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP, _trusted_root(), str(request)]
+    return [sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP, str(request)]
 
 
 def _worker_env() -> dict[str, str]:
@@ -481,6 +487,7 @@ def _worker_env() -> dict[str, str]:
     The interpreter path and trusted package root are absolute, so PATH and every
     credential/config/search-path variable stay in the parent. Each key is a literal
     fixed access; unrelated variables and all ``PYTHON*`` overrides are never forwarded.
+    The trusted root is set last, unconditionally, from this module's own location.
     """
     env: dict[str, str] = {}
     # Windows: the loader and winsock need the system root.
@@ -500,6 +507,7 @@ def _worker_env() -> dict[str, str]:
     tmpdir = os.environ.get("TMPDIR")
     if tmpdir is not None:
         env["TMPDIR"] = tmpdir
+    env[_WORKER_ROOT_ENV] = _trusted_root()
     return env
 
 
