@@ -30,6 +30,9 @@
 - `FXAPK_HTTP_RATE_LIMITS` 在有界 HTTP 客户端前做可选准入；同一 group 的多个 origin 共享滚动窗口、在途数与 429 冷却。只约束单进程内置客户端，不是账户全局保证。拒绝 requests 隐式跟随重定向；等待上限 60 s，Retry-After 超出则暂停。
 - FOFA 沿用 `FXAPK_FOFA_URL`（HTTPS 基址或完整端点），禁止 URL 内嵌凭据、禁止降到 HTTP、不跟随跨地址重定向发送密钥；第三方中转是另一数据接收方，配置前须确认允许向它提供目标标识。传统 11 列与增强画像分别记录，同属一个来源。
 - Hunter：默认先读账户免费余额并在本机账本预留（每日 500 积分，UTC+8）；`free_only` 模式因服务端控制未核实而在请求前返回 `disabled / free_only_billing_unverified`。不借第三方 SDK 字段推断余额，不多账号绕配额。
+- `bgp_topology`（IP 端点，被动）：只查 RIPEstat 与 PeeringDB 两个固定 HTTPS origin，不连目标、不做主动测量、不递归扩散；两个 origin 都须在 `FXAPK_HTTP_RATE_LIMITS` 显式配置，否则请求前记 `disabled`。每端点最多 14 个请求、单响应 2 MiB，`--offline` 下不运行。结果经 `attribution/models.project_network_topology` 类型化投影为独立的 `network_topology` 层（前缀须覆盖端点），不进五层归属、`service_operator`、closure 或排序；`case close` 不调度它，非 hit 状态移入 `supplemental_source_status`，不作为结案门控。
+- `hit` 与 `completeness` 是两件事：有效且绑定的已发布路由可为 `hit` 而 `completeness=partial`。network-info 没有文档化的观测时间，顶层 `observed_at` 恒为 `null` 并记缺口；RIPEstat 响应信封 `time` 不是路由观测时间。IRR 与 ASN 邻接两条腿只取各自文档化的 `query_endtime`/`query_time`（`irr.observed_at`、`upstream_observed_at`）。
+- 源站候选人工复核（`origin_candidate_review`）：只读取报告中已提供的元数据，不发现、不查询、不关联、不绑定。投影 `core/origin_projection.project_origin_candidate_review` 恒为 `status=no_verifiable_source`、`source_binding=unverified`、`authorization=unverified`（授权仅为报告自述依据，未核验），只保留有界计数 `unbound_reference_count`（≤8）与 `truncated`；不读取或复制候选地址、主机名、备注，不填 `origin.ip/ips/status/confirmed`；未核验的候选复核不能把 `missing` 的 origin 升级，也不改变任何已独立确认的 origin。
 - 不变量：一个来源的失败、无记录或权限不足不能被另一来源的成功抹掉；非法状态值只记该来源失败；本轮预算拒绝不沿用旧 hit。
 
 ## 动态与 AI 辅助
