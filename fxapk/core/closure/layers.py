@@ -183,6 +183,11 @@ def _origin_status(enrichment: Mapping[str, object]) -> dict[str, object]:
             "candidates": origin_ips or candidates or [origin.get("ip")],
             "confirmation_required": True,
         }
+    from fxapk.core.origin_projection import project_origin_candidate_review
+
+    review = project_origin_candidate_review(dict(enrichment))
+    if review is not None:
+        missing["candidate_review"] = review
     return missing
 
 

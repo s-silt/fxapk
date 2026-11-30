@@ -495,11 +495,123 @@ def _attribution_index(report: dict[str, Any]) -> dict[tuple[str, str], dict[str
         dep = att.get("domain_edge_provider")
         if not ((isinstance(ips, list) and ips) or (isinstance(dep, dict) and dep.get("name"))):
             continue
+        # 源站候选人工复核：缓存/原始 attribution 里自带的 origin_candidate_review 一律丢弃，
+        # 只采纳 project_origin_candidate_review 现算的脱敏摘要（序号+枚举来源），且仅附在
+        # 已有 CDN/分发证据的同一端点上；不新建受文机关/文书，不读原始候选字段。
+        from fxapk.core.origin_projection import ORIGIN_REVIEW_KEY, project_origin_candidate_review
+
+        if ORIGIN_REVIEW_KEY in att:
+            att = {k: v for k, v in att.items() if k != ORIGIN_REVIEW_KEY}
+        review = project_origin_candidate_review(enr)
+        if review is not None and _has_edge_evidence(att):
+            att = {**att, ORIGIN_REVIEW_KEY: review}
         if isinstance(kind, str) and kind.strip():
             index[(kind.strip().lower(), infra.match_key(kind, value))] = att
         else:
             index[("", value.strip().lower())] = att
     return index
+
+
+def _has_edge_evidence(att: dict[str, Any]) -> bool:
+    dep = att.get("domain_edge_provider")
+    if isinstance(dep, dict) and dep.get("name"):
+        return True
+    ips = att.get("ips")
+    return isinstance(ips, list) and any(
+        isinstance(layer, dict) and isinstance(layer.get("edge_provider"), dict)
+        and layer["edge_provider"].get("name")
+        for layer in ips
+    )
+
+
+def _edge_provider_names(att: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    dep = att.get("domain_edge_provider")
+    if isinstance(dep, dict) and isinstance(dep.get("name"), str):
+        names.add(dep["name"])
+    ips = att.get("ips")
+    for layer in ips if isinstance(ips, list) else ():
+        ep = layer.get("edge_provider") if isinstance(layer, dict) else None
+        if isinstance(ep, dict) and isinstance(ep.get("name"), str):
+            names.add(ep["name"])
+    return {n for n in (_norm_party(x) for x in names) if n}
+
+
+#: 受文机关里允许出现在服务商名之后的固定通用称谓（整词，空格分隔）；其余一律视为不匹配。
+_RECIPIENT_ROLE_SUFFIXES = frozenset({"服务商"})
+
+
+def _norm_party(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _recipient_is_edge_provider(recipient: Any, att: dict[str, Any]) -> bool:
+    """受文机关须与已有 CDN/分发边缘服务商名精确匹配（大小写/空白归一，可带固定称谓后缀）；不做子串匹配。"""
+    if not isinstance(recipient, str):
+        return False
+    names = _edge_provider_names(att)
+    if not names:
+        return False
+    norm = _norm_party(recipient)
+    if norm in names:
+        return True
+    head, _, tail = norm.rpartition(" ")
+    return bool(head) and tail in _RECIPIENT_ROLE_SUFFIXES and head in names
+
+
+_REVIEW_BASIS_CN = {"manual": "人工复核", "authorized": "经授权复核"}
+_REVIEW_PROVENANCE_CN = {
+    "passive_dns": "被动 DNS 记录",
+    "certificate_history": "证书历史",
+    "hosting_record": "托管记录",
+    "analyst_review": "分析人员复核",
+}
+ORIGIN_REVIEW_HEADING = "## 源站候选引用（未核验）"
+ORIGIN_REVIEW_NOTICE = (
+    "所提供的被动源站候选均未经核验，须依法对照 CDN/托管方的源站配置与访问日志核实；"
+    "本节不披露任何候选地址或主机名。"
+)
+
+
+def _render_origin_review(attribution: dict[str, Any] | None) -> list[str]:
+    """渲染已脱敏的源站候选复核摘要；无摘要 → 空 list。"""
+    review = attribution.get("origin_candidate_review") if isinstance(attribution, dict) else None
+    if not isinstance(review, dict):
+        return []
+    from fxapk.core.origin_projection import _REVIEW_MAX_ORDINAL, _REVIEW_MAX_REFS
+
+    basis = _REVIEW_BASIS_CN.get(_str_or_empty(review.get("review_basis")))
+    if basis is None:
+        return []
+    lines = [ORIGIN_REVIEW_HEADING, "", f"- 复核依据：{_md_safe(basis)}"]
+    refs = review.get("references")
+    shown = 0
+    seen: set[tuple[int, str]] = set()
+    overflow = False
+    for ref in refs[:_REVIEW_MAX_REFS * 4] if isinstance(refs, list) else ():
+        if not isinstance(ref, dict):
+            continue
+        ordinal = ref.get("ordinal")
+        if type(ordinal) is not int or not 1 <= ordinal <= _REVIEW_MAX_ORDINAL:
+            continue
+        key = _str_or_empty(ref.get("provenance"))
+        prov = _REVIEW_PROVENANCE_CN.get(key)
+        if prov is None or (ordinal, key) in seen:
+            continue
+        if shown >= _REVIEW_MAX_REFS:
+            overflow = True
+            break
+        seen.add((ordinal, key))
+        lines.append(f"- 候选引用 #{ordinal}（来源类型：{_md_safe(prov)}；状态：未核验）")
+        shown += 1
+    if isinstance(refs, list) and len(refs) > _REVIEW_MAX_REFS * 4:
+        overflow = True
+    if not shown:
+        lines.append("- 未提供可核验来源的源站候选引用（源站仍缺失）。")
+    elif overflow or review.get("truncated") is True:
+        lines.append("- （另有引用未列，已按上限截断）")
+    lines.append(f"- {ORIGIN_REVIEW_NOTICE}")
+    return lines
 
 
 #: 五层归属链里「实际运营者」那一层的固定值。★恒为未知：五层模型里它**绝不**从基础设施
@@ -722,6 +834,11 @@ def _lead_to_letter(
         attribution = attr_index.get((category.strip().lower(), infra.match_key(category, raw_value)))
         if attribution is None:  # 端点侧缺 kind 时的通配兜底（见 _attribution_index）
             attribution = attr_index.get(("", infra.match_key(category, raw_value)))
+    # 源站候选摘要仅给受文机关即已有 CDN/分发边缘服务商的文书；其他受文机关正文与结构化
+    # attribution 均不带该摘要（不改受文机关/出函资格）。
+    if (isinstance(attribution, dict) and "origin_candidate_review" in attribution
+            and not _recipient_is_edge_provider(recipient, attribution)):
+        attribution = {k: v for k, v in attribution.items() if k != "origin_candidate_review"}
     attribution_lines = _render_attribution_chain(attribution) if isinstance(attribution, dict) else []
     # 形态存疑：判定靠外部佐证而非样本内的地址性证据，正文顶部要显著警示（见 Lead.shape_uncertain）。
     shape_uncertain = bool(lead.get("shape_uncertain"))
@@ -757,6 +874,12 @@ def _lead_to_letter(
     )
     if catalog_lines:
         body_md = body_md.rstrip() + "\n\n" + "\n".join(catalog_lines).rstrip() + "\n"
+    review_lines = (
+        _render_origin_review(attribution)
+        if category.strip().upper() in _INFRA_LEAD_CATEGORIES else []
+    )
+    if review_lines:
+        body_md = body_md.rstrip() + "\n\n" + "\n".join(review_lines).rstrip() + "\n"
     return {
         # 结构化回带：消费方不必去正文里捞这句（与 sni_masquerade 同理）。
         "manually_restored": restored_sources,

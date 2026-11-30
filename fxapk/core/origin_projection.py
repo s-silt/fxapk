@@ -212,3 +212,64 @@ def publish_projection(payload: dict[str, Any], receipt: Path) -> dict[str, Any]
               if p.is_file() and p.name != "SHA256.json"}
     (directory / "SHA256.json").write_text(json.dumps(hashes, indent=2), encoding="utf-8")
     return status
+
+
+# Human review metadata for origin candidates.  Only an explicitly supplied,
+# manually/authorized-marked block with a fixed schema is accepted: small
+# numeric reference ordinals plus enum provenance.  Candidate IPs/hosts, raw
+# notes or keys are never read or copied, and nothing here fills
+# ``origin.ip/ips/status/confirmed``.
+ORIGIN_REVIEW_KEY = "origin_candidate_review"
+_REVIEW_BASIS = frozenset({"manual", "authorized"})
+_REVIEW_PROVENANCE = frozenset({"passive_dns", "certificate_history", "hosting_record", "analyst_review"})
+_REVIEW_MAX_ORDINAL = 999
+_REVIEW_MAX_REFS = 8
+_REVIEW_SCAN_CAP = 128
+
+
+def project_origin_candidate_review(enrichment: Any) -> dict[str, Any] | None:
+    """Return a sanitized, bounded, always-unverified review summary or ``None``.
+
+    ``None``: block absent/malformed or not declared manual/authorized.
+    ``references == []``: declared review without any well-formed reference
+    (generic ``no_verifiable_source`` gap).
+    """
+    if not isinstance(enrichment, dict):
+        return None
+    block = enrichment.get(ORIGIN_REVIEW_KEY)
+    if not isinstance(block, dict):
+        return None
+    basis = block.get("review_basis")
+    if not isinstance(basis, str) or basis not in _REVIEW_BASIS:
+        return None
+    raw_refs = block.get("references")
+    if not isinstance(raw_refs, list):
+        raw_refs = []
+    seen: set[tuple[int, str]] = set()
+    refs: list[dict[str, Any]] = []
+    # Bounded scan: entries past the cap are never inspected; report truthfully.
+    truncated = len(raw_refs) > _REVIEW_SCAN_CAP
+    for item in raw_refs[:_REVIEW_SCAN_CAP]:
+        if not isinstance(item, dict):
+            continue
+        ordinal = item.get("ordinal")
+        provenance = item.get("provenance")
+        if type(ordinal) is not int or not 1 <= ordinal <= _REVIEW_MAX_ORDINAL:
+            continue
+        if not isinstance(provenance, str) or provenance not in _REVIEW_PROVENANCE:
+            continue
+        key = (ordinal, provenance)
+        if key in seen:
+            continue
+        if len(refs) >= _REVIEW_MAX_REFS:
+            truncated = True
+            break
+        seen.add(key)
+        refs.append({"ordinal": ordinal, "provenance": provenance})
+    return {
+        "status": "unverified" if refs else "no_verifiable_source",
+        "review_basis": basis,
+        "references": refs,
+        "truncated": truncated,
+        "confirmation_required": True,
+    }
