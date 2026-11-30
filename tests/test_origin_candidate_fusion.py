@@ -200,3 +200,13 @@ def test_renderer_ignores_arbitrary_review_refs() -> None:
     lines = letters._render_origin_review({"origin_candidate_review": review})
     assert not any("候选引用 #" in ln or "#-3" in ln or "1000000000" in ln for ln in lines)
     assert letters.ORIGIN_REVIEW_GAP in lines
+
+
+def test_confirmed_origin_letter_has_no_missing_origin_claim() -> None:
+    enr = _enrichment(_review())
+    enr["origin"] = {"ip": "198.51.100.1", "confirmed": True}
+    body = _letter_body(enr)
+    assert "源站仍缺失" not in body and "源站缺失" not in body
+    assert _RAW not in body and "evil-host" not in body and "候选引用 #" not in body
+    status = _origin_status(enr)
+    assert status["status"] != "missing" and "candidate_review" not in status
