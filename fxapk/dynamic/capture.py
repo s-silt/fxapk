@@ -64,6 +64,7 @@ from fxapk.dynamic import (
     provision,
     probe_coverage,
     runtime_evidence,
+    socket_attr,
 )
 from fxapk.dynamic.capture_plan import CaptureDecision, decide_capture
 from fxapk.dynamic._capture_procs import _path_is_ascii as _path_is_ascii
@@ -699,6 +700,12 @@ def _capture(
 
     mitm_proc: subprocess.Popen[bytes] | None = None
     frida_proc: subprocess.Popen[bytes] | None = None
+    frida_proc_exited = False
+    # 窗口前 frida 就绪投影：未走到投影点（启动阶段异常）即 unobserved，不推断。
+    frida_readiness: dict[str, Any] = _frida_readiness_projection(
+        frida_requested=bool(frida), version_match_ok=None, session_alive=False,
+        subprocess_started=False, subprocess_exited=False, retreated=False, observed=False,
+    )
     # P0 运行时密钥 hook：frida-core 会话（带 crypto 回传）+ 其收集到的活体 crypto 事件。
     # frida-core 不可用/注入失败时 frida_session 保持 None、回退 subprocess（无 key 回传）。
     frida_session: Any = None
@@ -961,7 +968,8 @@ def _capture(
             # 与 CA 失败路径一致：不阻断（HTTP 仍可抓），但如实降级写入 reason/playbook。
             playbook.append(f"frida 注入 SSL unpinning 并启动 {package}")
             _wait(_FRIDA_GRACE)
-            if frida_proc.poll() is not None:
+            frida_proc_exited = frida_proc.poll() is not None
+            if frida_proc_exited:
                 err = _read_proc_stderr(frida_proc)
                 warn = (
                     f"frida 注入失败/秒退（frida-server 版本不匹配 / 包名不存在 / "
@@ -971,6 +979,21 @@ def _capture(
                 logger.warning("[capture] %s", warn)
                 playbook.append(warn)
                 warnings.append(warn)
+
+        # 窗口前就绪投影：只转述上面已测得的状态（版本校验 / 会话存活 / 秒退 / 子进程存活），不新增探测。
+        frida_readiness = _frida_readiness_projection(
+            frida_requested=bool(frida),
+            version_match_ok=bool(match_ok),
+            session_alive=frida_session is not None,
+            subprocess_started=frida_proc is not None,
+            subprocess_exited=frida_proc_exited,
+            retreated=bool(retreated),
+            # 只读内存中已有的 probe_state 字典（注册回报），不调 _frida_session_alive / 设备方法、不新增采集。
+            pre_window_hook_status=(
+                _frida_hook_status(frida_session, probe_state)
+                if frida_session is not None and isinstance(probe_state, dict) else None
+            ),
+        )
 
         # 4) 抓 duration 秒——③ 时间盒：受 decision.total_budget_sec 约束，超预算交付已捕获部分。
         playbook.append(f"采集流量约 {duration} 秒")
@@ -1237,22 +1260,25 @@ def _capture(
     # 哪个 UID/进程、是否 == 目标 app——自动区分真后端 vs 背景噪音（此前 uid_sockets.txt 只供人工比对）。
     # best-effort、绝不影响主流程（floor pcap 与 uid 快照都在才做；失败忽略）。
     pcap_app_attr: dict[str, Any] = {}
-    if floor_summary is not None and (
-        (socket_timeline is not None and socket_timeline.is_file())
-        or (uid_snapshot is not None and uid_snapshot.is_file())
-    ):
-        try:
-            from fxapk.dynamic import socket_attr
 
-            # ★合并【时间线】（_SocketSampler 只采目标 UID、补短连）+【窗口末快照】（含全 UID，
-            #   是歧义判定必需的竞争视图）——不能只用 target-only 时间线，否则同远端多 UID 时会
-            #   误判 confident（codex 复审 P0）。这段与读文件、合并的逻辑已抽进 socket_attr，
-            #   **与 pcap-leads 路径共用同一个入口**：两条路径各写一套是"同一份 pcap 两个结论"的根因。
-            table, names = socket_attr.load_socket_tables(
-                [p for p in (socket_timeline, uid_snapshot) if p is not None]
-            )
-            if table is None:
-                raise ValueError("socket 时间线与窗口末快照均无可解析记录")
+    # ★合并【时间线】（_SocketSampler 只采目标 UID、补短连）+【窗口末快照】（含全 UID，
+    #   是歧义判定必需的竞争视图）——不能只用 target-only 时间线，否则同远端多 UID 时会
+    #   误判 confident（codex 复审 P0）。这段与读文件、合并的逻辑已抽进 socket_attr，
+    #   **与 pcap-leads 路径共用同一个入口**：两条路径各写一套是"同一份 pcap 两个结论"的根因。
+    #   读一次，同时供 UID 归因与窗口快照状态（unavailable / no_target_match 不塌缩）使用。
+    snapshot_table: Any = None
+    snapshot_names: list[str] = []
+    try:
+        snapshot_table, snapshot_names = socket_attr.load_socket_tables(
+            [p for p in (socket_timeline, uid_snapshot) if p is not None and p.is_file()]
+        )
+    except Exception:
+        logger.warning("[capture] socket 快照读取失败（按 unavailable 记录，不影响主流程）")
+        snapshot_table, snapshot_names = None, []
+    attribution_failed = False
+    if floor_summary is not None and snapshot_table is not None:
+        try:
+            table, names = snapshot_table, snapshot_names
             attribution_source = "+".join(names)
             res = pcap_ingest.remote_endpoints(floor_summary)  # 复用已解析的 summary，不重复解析
             # A2：把每个远端接入节点连同其本机连接明细（本地端口 + pcap 流时间窗）喂给五元组归因引擎——
@@ -1267,7 +1293,11 @@ def _capture(
                     f"（来源 {attribution_source}）"
                 )
         except Exception:
+            attribution_failed = True
             logger.exception("[capture] floor：pcap↔app UID 归因失败（忽略，不影响主流程）")
+    socket_snapshot = socket_attr.socket_snapshot_status(snapshot_table, snapshot_names, pcap_app_attr)
+    _finalize_socket_snapshot_status(socket_snapshot, floor_summary, attribution_failed=attribution_failed)
+    playbook.append(f"socket 快照状态：{socket_snapshot['status']}（来源 {'+'.join(snapshot_names) or '无'}）")
     # C5b：额外抽出报文体（请求/响应），供 merge 阶段对 {data,timestamp} 信封解密。
     # 失败/缺 mitmproxy 包 → 空列表（不影响端点提取与报告写出）。
     messages = _parse_messages(flows_file)
@@ -1302,6 +1332,14 @@ def _capture(
         warnings.append(
             f"frida hook 未确认就绪（{hook_status}）——运行时探针安装状态未知或不完整，运行时事件可能不全，靠 floor/pcap 兜底"
         )
+    frida_readiness = _finalize_frida_readiness(frida_readiness, hook_status=hook_status)
+    if frida_readiness["affected_evidence_layers"] or frida_readiness["pre_window_affected_evidence_layers"]:
+        playbook.append(
+            f"frida 就绪：{frida_readiness['status']}（窗口前 {frida_readiness['pre_window_status']}，"
+            f"窗口前 hook {frida_readiness['pre_window_hook_readiness']}）；"
+            f"窗口前受影响证据层：{', '.join(frida_readiness['pre_window_affected_evidence_layers']) or '无'}；"
+            f"受影响证据层：{', '.join(frida_readiness['affected_evidence_layers']) or '无'}"
+        )
     capture_signals: dict[str, Any] = {
         "proxy_set": bool(proxy_set),
         "reverse_set": bool(reverse_set),
@@ -1321,6 +1359,8 @@ def _capture(
         "frida_retreated": bool(retreated),
         "frida_retreat_count": int(retreat_count),
         "warnings": list(warnings),
+        "socket_snapshot": socket_snapshot,
+        "frida_readiness": frida_readiness,
     }
     if pcap_app_attr:  # floor pcap 接入节点→app UID/进程 归因（真后端 vs 背景噪音）
         capture_signals["pcap_app_attribution"] = pcap_app_attr
@@ -2525,8 +2565,6 @@ class _SocketSampler:
         缺席≥1 整轮后再现按新段就地重置（相邻轮判定，不用墙钟差，抗采样耗时/抖动）。"""
         if self.target_uid is None:
             return
-        from fxapk.dynamic import socket_attr
-
         ts = time.time()
         with self._lock:
             self._round += 1
@@ -2917,6 +2955,75 @@ def _frida_bridge_status(session: Any) -> dict[str, Any]:
     except Exception:
         logger.debug("[capture] 读取 bridge 状态失败（忽略）", exc_info=True)
     return {"requested": [], "loaded": [], "missing": []}
+
+
+#: frida 未就绪时受影响的既有证据层（仅列名，不采集/不暴露其内容）。
+_FRIDA_DEPENDENT_LAYERS: tuple[str, ...] = ("function_level_call", "business_plaintext")
+
+
+def _frida_readiness_projection(
+    *,
+    frida_requested: bool,
+    version_match_ok: bool | None,
+    session_alive: bool,
+    subprocess_started: bool,
+    subprocess_exited: bool,
+    retreated: bool,
+    observed: bool = True,
+    pre_window_hook_status: str | None = None,
+) -> dict[str, Any]:
+    """把动态窗口前已测得的 frida 状态投影成纯状态元数据。不新增任何探测。
+
+    pre_window_status：``not_requested`` / ``unobserved``（未走到测量点）/ ``session_alive``（会话或子进程
+    在 grace 后仍存活，hook 安装待收尾确认）/ ``not_ready``（已测得：秒退、熔断、或未能启动）。
+
+    pre_window_hook_readiness：窗口前已测得的 hook 注册状态，与进程/会话存活分开记录：
+    ``confirmed``（窗口前 probe_state 已报全部家族 installed）/ ``not_ready`` / ``unobserved`` /
+    ``not_requested``。``pre_window_*`` 字段一经投影不随收尾 hook 状态改写。
+    """
+    if not frida_requested:
+        status = "not_requested"
+    elif not observed:
+        status = "unobserved"
+    elif session_alive or (subprocess_started and not subprocess_exited):
+        status = "session_alive"
+    else:
+        status = "not_ready"
+    if status in ("not_requested", "not_ready", "unobserved"):
+        hook = status
+    elif pre_window_hook_status == "confirmed":
+        hook = "confirmed"
+    elif pre_window_hook_status == "java-unavailable":
+        hook = "not_ready"
+    else:
+        hook = "unobserved"
+    layers = list(_FRIDA_DEPENDENT_LAYERS) if hook in ("not_ready", "unobserved") else []
+    return {
+        "pre_window_status": status,
+        "pre_window_hook_readiness": hook,
+        "pre_window_affected_evidence_layers": layers,
+        "status": status,
+        "version_match_ok": version_match_ok,
+        "retreated": retreated,
+        "subprocess_exited": subprocess_exited,
+        "hook_ready_status": None,
+        "affected_evidence_layers": list(layers),
+    }
+
+
+def _finalize_frida_readiness(readiness: dict[str, Any], *, hook_status: str | None) -> dict[str, Any]:
+    """并入收尾已测得的 hook_ready_status。窗口前 ready 但 hook 未确认 → 最终 unobserved（不当 ready）。"""
+    out = dict(readiness)
+    out["hook_ready_status"] = hook_status
+    pre = out.get("pre_window_status")
+    if pre == "session_alive":
+        out["status"] = "ready" if hook_status == "confirmed" else "unobserved"
+    else:
+        out["status"] = pre
+    out["affected_evidence_layers"] = (
+        list(_FRIDA_DEPENDENT_LAYERS) if out["status"] in ("not_ready", "unobserved") else []
+    )
+    return out
 
 
 def _frida_hook_status(session: Any, probe_state: dict[str, Any] | None = None) -> str:
@@ -3382,6 +3489,41 @@ def _is_noise_host(host: str, patterns: tuple[str, ...]) -> bool:
         elif h == p:
             return True
     return False
+
+
+def _finalize_socket_snapshot_status(
+    socket_snapshot: dict[str, Any],
+    floor_summary: object | None,
+    *,
+    attribution_failed: bool = False,
+) -> dict[str, Any]:
+    """据 PCAP 解析是否成功投影 socket 快照终态（不塌缩、不伪造命中）。
+
+    复审 FB-C：UID 快照有效时，「无命中」只在有**可信的负证据**时才可断言。
+    - 归因到正向命中（``target_matched``）→ 原样保留，解析成败不影响正证据。
+    - PCAP 解析/采集失败（含 ``ok`` 之外的一切 parse_status）、解析整体异常或根本没有 PCAP
+      （``floor_summary is None``）→ 空/部分 flows 都不可判零命中，降级 ``target_match_unobserved``，
+      reason 记真因（parse 失败态优先，其次归因异常，最后才是无输入）。
+    - PCAP ``parse_status == "ok"`` 且归因无异常 → 有效负证据，保留 ``no_target_match``；
+      ``ok`` 且 flows 为空 = 真零流量，负证据成立。
+    """
+    if socket_snapshot.get("status") != socket_attr.SNAPSHOT_NO_TARGET_MATCH:
+        return socket_snapshot
+    parse_status = getattr(floor_summary, "parse_status", None) if floor_summary is not None else None
+    if floor_summary is not None and not attribution_failed and parse_status == "ok":
+        # 解析完全成功 → 无命中是可信负证据，原样保留。
+        return socket_snapshot
+    if floor_summary is None:
+        reason = "no_attribution_input"
+    elif parse_status not in (None, "ok"):
+        reason = f"pcap_parse_{parse_status}"
+    elif attribution_failed:
+        reason = "attribution_error"
+    else:
+        reason = "no_attribution_input"
+    socket_snapshot["status"] = "target_match_unobserved"
+    socket_snapshot["reason"] = reason
+    return socket_snapshot
 
 
 def _flow_host(flow: object) -> str:
