@@ -64,6 +64,7 @@ from fxapk.dynamic import (
     provision,
     probe_coverage,
     runtime_evidence,
+    socket_attr,
 )
 from fxapk.dynamic.capture_plan import CaptureDecision, decide_capture
 from fxapk.dynamic._capture_procs import _path_is_ascii as _path_is_ascii
@@ -1259,7 +1260,6 @@ def _capture(
     # 哪个 UID/进程、是否 == 目标 app——自动区分真后端 vs 背景噪音（此前 uid_sockets.txt 只供人工比对）。
     # best-effort、绝不影响主流程（floor pcap 与 uid 快照都在才做；失败忽略）。
     pcap_app_attr: dict[str, Any] = {}
-    from fxapk.dynamic import socket_attr
 
     # ★合并【时间线】（_SocketSampler 只采目标 UID、补短连）+【窗口末快照】（含全 UID，
     #   是歧义判定必需的竞争视图）——不能只用 target-only 时间线，否则同远端多 UID 时会
@@ -1296,12 +1296,7 @@ def _capture(
             attribution_failed = True
             logger.exception("[capture] floor：pcap↔app UID 归因失败（忽略，不影响主流程）")
     socket_snapshot = socket_attr.socket_snapshot_status(snapshot_table, snapshot_names, pcap_app_attr)
-    if socket_snapshot["status"] == socket_attr.SNAPSHOT_NO_TARGET_MATCH and (
-        floor_summary is None or attribution_failed
-    ):
-        # 无 floor pcap 或归因出错时没有有效归因结果：快照有效但"无命中"不可断言，降为目标命中未观测。
-        socket_snapshot["status"] = "target_match_unobserved"
-        socket_snapshot["reason"] = "attribution_error" if attribution_failed else "no_attribution_input"
+    _finalize_socket_snapshot_status(socket_snapshot, floor_summary, attribution_failed=attribution_failed)
     playbook.append(f"socket 快照状态：{socket_snapshot['status']}（来源 {'+'.join(snapshot_names) or '无'}）")
     # C5b：额外抽出报文体（请求/响应），供 merge 阶段对 {data,timestamp} 信封解密。
     # 失败/缺 mitmproxy 包 → 空列表（不影响端点提取与报告写出）。
@@ -2570,8 +2565,6 @@ class _SocketSampler:
         缺席≥1 整轮后再现按新段就地重置（相邻轮判定，不用墙钟差，抗采样耗时/抖动）。"""
         if self.target_uid is None:
             return
-        from fxapk.dynamic import socket_attr
-
         ts = time.time()
         with self._lock:
             self._round += 1
@@ -3496,6 +3489,41 @@ def _is_noise_host(host: str, patterns: tuple[str, ...]) -> bool:
         elif h == p:
             return True
     return False
+
+
+def _finalize_socket_snapshot_status(
+    socket_snapshot: dict[str, Any],
+    floor_summary: object | None,
+    *,
+    attribution_failed: bool = False,
+) -> dict[str, Any]:
+    """据 PCAP 解析是否成功投影 socket 快照终态（不塌缩、不伪造命中）。
+
+    复审 FB-C：UID 快照有效时，「无命中」只在有**可信的负证据**时才可断言。
+    - 归因到正向命中（``target_matched``）→ 原样保留，解析成败不影响正证据。
+    - PCAP 解析/采集失败（含 ``ok`` 之外的一切 parse_status）、解析整体异常或根本没有 PCAP
+      （``floor_summary is None``）→ 空/部分 flows 都不可判零命中，降级 ``target_match_unobserved``，
+      reason 记真因（parse 失败态优先，其次归因异常，最后才是无输入）。
+    - PCAP ``parse_status == "ok"`` 且归因无异常 → 有效负证据，保留 ``no_target_match``；
+      ``ok`` 且 flows 为空 = 真零流量，负证据成立。
+    """
+    if socket_snapshot.get("status") != socket_attr.SNAPSHOT_NO_TARGET_MATCH:
+        return socket_snapshot
+    parse_status = getattr(floor_summary, "parse_status", None) if floor_summary is not None else None
+    if floor_summary is not None and not attribution_failed and parse_status == "ok":
+        # 解析完全成功 → 无命中是可信负证据，原样保留。
+        return socket_snapshot
+    if floor_summary is None:
+        reason = "no_attribution_input"
+    elif parse_status not in (None, "ok"):
+        reason = f"pcap_parse_{parse_status}"
+    elif attribution_failed:
+        reason = "attribution_error"
+    else:
+        reason = "no_attribution_input"
+    socket_snapshot["status"] = "target_match_unobserved"
+    socket_snapshot["reason"] = reason
+    return socket_snapshot
 
 
 def _flow_host(flow: object) -> str:

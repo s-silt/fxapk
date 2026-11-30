@@ -49,6 +49,72 @@ def test_snapshot_without_target_uid_is_unknown_not_no_match() -> None:
     got = socket_attr.socket_snapshot_status(_table(None), ["s"], {})
     assert got["status"] == socket_attr.SNAPSHOT_TARGET_UID_UNKNOWN
 
+# --- PCAP 解析成败 × socket 快照终态（FB-C 复审修正） -------------------------
+
+
+def _summary(parse_status: str = "ok") -> object:
+    from fxapk.dynamic import pcap_ingest
+
+    return pcap_ingest.PcapSummary(parse_status=parse_status)
+
+
+def _no_match_snapshot() -> dict:
+    return {
+        "status": socket_attr.SNAPSHOT_NO_TARGET_MATCH,
+        "sources": ["uid_sockets.txt"],
+        "entries": 1,
+        "target_uid": 10123,
+        "target_app_matches": 0,
+    }
+
+
+def test_failed_pcap_parse_with_no_matches_is_unobserved_not_no_match() -> None:
+    # 复审原案：UID 快照有效 + PCAP 解析失败（unparseable/truncated/resource_limit…）→
+    # 空/部分 flows 不可断言零命中，必须降 target_match_unobserved。
+    for status in ("unparseable", "truncated", "parse_error", "read_error", "resource_limit"):
+        snap = _no_match_snapshot()
+        capture._finalize_socket_snapshot_status(snap, _summary(status))
+        assert snap["status"] == "target_match_unobserved", status
+        assert snap["reason"] == f"pcap_parse_{status}"
+
+
+def test_successful_empty_parse_preserves_no_target_match() -> None:
+    # parse_status=ok（即便 flows 为空 = 真零流量）→ 负证据成立，no_target_match 保留。
+    snap = _no_match_snapshot()
+    capture._finalize_socket_snapshot_status(snap, _summary("ok"))
+    assert snap["status"] == socket_attr.SNAPSHOT_NO_TARGET_MATCH
+    assert "reason" not in snap
+
+
+def test_partial_positive_survives_failed_parse() -> None:
+    # 部分解析已回收到正向命中 → 解析失败不能抹掉正证据。
+    snap = _no_match_snapshot()
+    snap["status"] = socket_attr.SNAPSHOT_TARGET_MATCHED
+    snap["target_app_matches"] = 1
+    capture._finalize_socket_snapshot_status(snap, _summary("truncated"))
+    assert snap["status"] == socket_attr.SNAPSHOT_TARGET_MATCHED
+    assert "reason" not in snap
+
+
+def test_no_pcap_input_is_unobserved() -> None:
+    snap = _no_match_snapshot()
+    capture._finalize_socket_snapshot_status(snap, None)
+    assert snap["status"] == "target_match_unobserved"
+    assert snap["reason"] == "no_attribution_input"
+
+
+def test_attribution_failure_is_unobserved() -> None:
+    snap = _no_match_snapshot()
+    capture._finalize_socket_snapshot_status(snap, _summary("ok"), attribution_failed=True)
+    assert snap["status"] == "target_match_unobserved"
+    assert snap["reason"] == "attribution_error"
+
+
+def test_parse_failure_reason_takes_priority_over_attribution_error() -> None:
+    snap = _no_match_snapshot()
+    capture._finalize_socket_snapshot_status(snap, _summary("parse_error"), attribution_failed=True)
+    assert snap["reason"] == "pcap_parse_parse_error"
+
 
 # --- frida 就绪投影：not_ready ≠ unobserved ---------------------------------
 
