@@ -319,6 +319,78 @@ def test_rerun_gate_without_survey_supersedes_retained_snapshot(tmp_path: Path) 
     assert snapshot.read_bytes() == b"{not json"
 
 
+def test_blocked_gate_receipt_survives_projection_as_explicit_blocked(tmp_path: Path) -> None:
+    # Real CLI gate G9: the survey's established host hits the excluded
+    # candidate's parent, so the gate is BLOCKED while persisting the exact
+    # bound survey digest.  Preparation must keep that BLOCKED verdict
+    # explicit instead of reporting a plain bound survey under
+    # review_required.
+    case_dir, _, survey = _case(tmp_path, captures=2)
+    survey["status"] = "partial"
+    survey["capture_bindings"][0]["capture_window"] = "w1"
+    survey["capture_bindings"][1]["capture_window"] = "w2"
+    survey["endpoints"] = [{"ip": "100.64.1.1:443", "observations": [
+        {"state": "established", "capture_window": "w1"},
+        {"state": "established_then_reset", "capture_window": "w1"},
+        {"state": "reset"},
+    ]}]
+    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 1
+    receipt = json.loads((case_dir / "phase2/gate-receipt.json").read_text(encoding="utf-8"))
+    assert receipt["result"] == "BLOCKED"
+    output = prepare_case_materials(case_dir)
+    assert output["state"] == "blocked"
+    projected = output["survey"]
+    assert projected["status"] == "bound" and projected["gate_result"] == "BLOCKED"
+    assert projected["survey_sha256"] == receipt["survey_sha256"]
+    # Row provenance survives the BLOCKED projection one for one.
+    assert [row["row_ref"] for row in projected["connections"]] == [
+        "endpoints[0].observations[1]", "endpoints[0].observations[2]"]
+    assert projected["state_counts"] == {"established_then_reset": 1, "reset": 1}
+    digest = survey["capture_bindings"][0]["sha256"]
+    assert projected["connections"][0]["capture_window_ref"] == {
+        "binding": "capture_bindings[0]", "capture_sha256": digest}
+    assert projected["connections"][1]["capture_window_ref"] is None
+    assert "100.64.1.1" not in json.dumps(output)
+
+
+def test_blocked_receipt_without_survey_supersedes_retained_snapshot(tmp_path: Path) -> None:
+    case_dir, _, survey = _case(tmp_path)
+    survey.update(status="partial", endpoints=[{
+        "ip": "100.64.1.1", "observations": [{"state": "established"}],
+    }])
+    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 1
+    snapshot = case_dir / "phase2/survey.json"
+    snapshot.write_bytes(b"{not json")  # retained older bytes must not be parsed
+    receipt_path = case_dir / "phase2/gate-receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    # Same-case bound receipt reissued without survey declarations.
+    del receipt["survey_sha256"]
+    del receipt["survey_assessment"]
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    output = prepare_case_materials(case_dir)
+    assert output["state"] == "blocked"
+    # BLOCKED preserved without claiming any new survey was supplied.
+    assert output["survey"] == {"status": "not_supplied", "gate_result": "BLOCKED"}
+    assert snapshot.read_bytes() == b"{not json"
+
+
+@pytest.mark.parametrize("result", ["pass", "UNKNOWN", 1, None])
+def test_unrecognized_receipt_result_fails_closed(tmp_path: Path, result: object) -> None:
+    case_dir, _, survey = _case(tmp_path)
+    survey["status"] = "partial"
+    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 0
+    receipt_path = case_dir / "phase2/gate-receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if result is None:
+        del receipt["result"]
+    else:
+        receipt["result"] = result
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    output = prepare_case_materials(case_dir)
+    assert output["state"] == "blocked"
+    assert output["survey"] == {"status": "blocked", "reason": "survey_receipt_invalid"}
+
+
 def test_preparation_rejects_linked_survey_snapshot(tmp_path: Path) -> None:
     case_dir, _, survey = _case(tmp_path)
     survey["status"] = "partial"

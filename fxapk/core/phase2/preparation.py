@@ -110,18 +110,36 @@ def _survey_projection(case_dir: Path, inventory: Any, evidence_values: str) -> 
     if not isinstance(receipt, Mapping):
         return {"status": "blocked", "reason": "survey_receipt_invalid"}
     declared = "survey_sha256" in receipt or "survey_assessment" in receipt
-    if not os.path.lexists(snapshot):
-        # A declaration without the snapshot is unavailable evidence, not absence.
-        return ({"status": "blocked", "reason": "survey_snapshot_unavailable"} if declared
-                else {"status": "not_supplied"})
     bound = (receipt.get("schema_version") == GATE_RECEIPT_SCHEMA_VERSION
              and receipt.get("case_id") == inventory.case_id
              and receipt.get("inventory_fingerprint") == inventory.fingerprint)
+    # The gate result is meaningful only after identity binding.  It is
+    # checked against the fixed PASS/BLOCKED vocabulary; anything else
+    # (including non-string or missing values) fails closed.
+    gate_result: str | None = None
+    if bound:
+        result = receipt.get("result")
+        if not isinstance(result, str) or result not in {"PASS", "BLOCKED"}:
+            return {"status": "blocked", "reason": "survey_receipt_invalid"}
+        gate_result = result
+
+    def with_gate(projection: dict[str, Any]) -> dict[str, Any]:
+        # A bound BLOCKED verdict stays explicit next to the survey evidence;
+        # it never promotes materials to PASS and never disappears behind a
+        # bound-snapshot projection.
+        if gate_result == "BLOCKED":
+            return {**projection, "gate_result": "BLOCKED"}
+        return projection
+
+    if not os.path.lexists(snapshot):
+        # A declaration without the snapshot is unavailable evidence, not absence.
+        return with_gate({"status": "blocked", "reason": "survey_snapshot_unavailable"} if declared
+                         else {"status": "not_supplied"})
     # A bound fresh receipt without a survey supersedes a retained older
     # snapshot; it is left on disk untouched and never parsed.
     if not declared:
-        return ({"status": "not_supplied"} if bound
-                else {"status": "blocked", "reason": "survey_snapshot_undeclared"})
+        return with_gate({"status": "not_supplied"} if bound
+                         else {"status": "blocked", "reason": "survey_snapshot_undeclared"})
     if not bound:
         return {"status": "blocked", "reason": "survey_receipt_unbound"}
     try:
@@ -151,11 +169,11 @@ def _survey_projection(case_dir: Path, inventory: Any, evidence_values: str) -> 
             # Only a label bound to exactly one registered capture is shown.
             row["capture_window"] = connection.capture_window if ref is not None else None
         rows.append(row)
-    return {
+    return with_gate({
         "status": "bound", "assessment": assessed.assessment, "survey_sha256": assessed.sha256,
         "connection_count": len(rows), "state_counts": dict(sorted(state_counts.items())),
         "connections": rows,
-    }
+    })
 
 
 def prepare_case_materials(case_dir: Path, *, coverage: object = None,
@@ -190,9 +208,11 @@ def prepare_case_materials(case_dir: Path, *, coverage: object = None,
             {"candidate_id": c.candidate_id, "locations": list(c.evidence_locations)}
             for c in inventory.candidates if c.candidate_id in keep_locations
         ]
-    if survey["status"] != "not_supplied":
+    if survey["status"] != "not_supplied" or survey.get("gate_result") == "BLOCKED":
         output["survey"] = survey
-    if survey["status"] == "blocked":
+    if survey["status"] == "blocked" or survey.get("gate_result") == "BLOCKED":
+        # A bound BLOCKED receipt is the gate's stable verdict, never promoted
+        # to PASS or hidden behind a review_required default.
         output["state"] = "blocked"
     if not inventory.packages:
         output["state"] = "blocked"
