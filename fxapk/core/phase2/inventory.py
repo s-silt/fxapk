@@ -47,6 +47,28 @@ class InventoryLimits:
     max_evidence_items_per_parent: int = 10_000
     max_total_candidates: int = 250_000
     max_json_depth: int = 64
+    # Case-wide bound on retained evidence locations (initial + repeated),
+    # independent of the distinct-candidate bound above.
+    max_total_evidence_locations: int = 250_000
+
+    def __post_init__(self) -> None:
+        value = self.max_total_evidence_locations
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("max_total_evidence_locations must be a positive integer")
+
+
+class _LocationBudget:
+    """Case-wide retained-location counter shared by all per-report collectors."""
+
+    __slots__ = ("used", "exhausted")
+
+    def __init__(self) -> None:
+        self.used = 0
+        self.exhausted = False
+
+
+class _LocationBudgetExceeded(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -303,11 +325,13 @@ def _append_candidate(
     candidate: ReviewCandidate,
     location: str,
     index: dict[str, tuple[int, list[str]]],
+    budget: _LocationBudget,
 ) -> bool:
     existing = index.get(candidate.candidate_id)
     if existing is not None:
         # Same public identity seen again: keep the extra origin, never a second
         # row.  Locations accumulate in a list and are frozen once per report.
+        _reserve_location(inv, limits, location, budget)
         existing[1].append(location)
         return True
     if len(inv.candidates) >= limits.max_total_candidates:
@@ -319,9 +343,30 @@ def _append_candidate(
                 "raise the reviewed limit deliberately or split the case package",
             ))
         return False
+    _reserve_location(inv, limits, location, budget)
     index[candidate.candidate_id] = (len(inv.candidates), [location])
     inv.candidates.append(candidate)
     return True
+
+
+def _reserve_location(
+    inv: Phase1EvidenceInventory,
+    limits: InventoryLimits,
+    location: str,
+    budget: _LocationBudget,
+) -> None:
+    """Count one retained location; on excess block once and stop collecting."""
+    if budget.used >= limits.max_total_evidence_locations:
+        if not budget.exhausted:
+            budget.exhausted = True
+            inv.issues.append(_issue(
+                "resource_limit_exceeded",
+                location,
+                f"evidence location count exceeds {limits.max_total_evidence_locations}",
+                "raise the reviewed limit deliberately or split the case package",
+            ))
+        raise _LocationBudgetExceeded
+    budget.used += 1
 
 
 def _freeze_locations(inv: Phase1EvidenceInventory, index: dict[str, tuple[int, list[str]]]) -> None:
@@ -337,13 +382,20 @@ def _collect_report_candidates(
     report_relpath: str,
     location: str,
     limits: InventoryLimits,
+    budget: _LocationBudget | None = None,
 ) -> None:
+    if budget is None:
+        budget = _LocationBudget()
+    if budget.exhausted:
+        return
     # Parent identity -> canonical non-evidence fields of its first occurrence.
     seen_parent: dict[tuple[str, str], str] = {}
     candidate_index: dict[str, tuple[int, list[str]]] = {}
     try:
         _collect_parents(inv, package_id, manifest_sha256, report, report_relpath,
-                         location, limits, seen_parent, candidate_index)
+                         location, limits, seen_parent, candidate_index, budget)
+    except _LocationBudgetExceeded:
+        pass
     finally:
         _freeze_locations(inv, candidate_index)
 
@@ -358,6 +410,7 @@ def _collect_parents(
     limits: InventoryLimits,
     seen_parent: dict[tuple[str, str], str],
     candidate_index: dict[str, tuple[int, list[str]]],
+    budget: _LocationBudget,
 ) -> None:
     for collection in COLLECTIONS:
         if collection not in report:
@@ -446,7 +499,7 @@ def _collect_parents(
                     candidate_id(package_id, collection, parent_id, _PARENT_SENTINEL, _PARENT_SCOPE),
                     package_id, collection, parent_id, _PARENT_SENTINEL, _PARENT_SCOPE,
                     False, manifest_sha256, report_relpath, display_value=display,
-                ), item_location, candidate_index)
+                ), item_location, candidate_index, budget)
                 continue
             for evidence_index, evidence in enumerate(evidences):
                 evidence_location = f"{item_location}:{field_name}[{evidence_index}]"
@@ -484,7 +537,7 @@ def _collect_parents(
                     candidate_id(package_id, collection, parent_id, evidence_id, scope),
                     package_id, collection, parent_id, evidence_id, scope,
                     True, manifest_sha256, report_relpath, display_value=display,
-                ), evidence_location, candidate_index)
+                ), evidence_location, candidate_index, budget)
 
 
 def _inventory_fingerprint(inv: Phase1EvidenceInventory) -> str:
@@ -596,6 +649,7 @@ def build_inventory(
     limits = limits or InventoryLimits()
     root = Path(case_dir)
     inv = Phase1EvidenceInventory(case_id=case_id or "")
+    location_budget = _LocationBudget()
     manifest_case_ids: dict[str, str] = {}
     if not root.is_dir():
         inv.issues.append(_issue(
@@ -709,7 +763,7 @@ def build_inventory(
         inv.packages.append(package)
         _collect_report_candidates(
             inv, package_id, manifest_sha, report,
-            report_rel, child.name, limits
+            report_rel, child.name, limits, location_budget
         )
     _resolve_case_id(
         inv, case_id, manifest_case_ids, strict=verify_packages, fallback=case_id or root.name

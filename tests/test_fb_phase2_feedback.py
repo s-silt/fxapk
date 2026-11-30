@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from fxapk.core.phase2.inventory import build_inventory
+from fxapk.core.phase2.inventory import InventoryLimits, build_inventory
 from fxapk.commands.phase2 import main
 from fxapk.core.phase2.preparation import prepare_case_materials
 from fxapk.core.phase2.survey import SurveyError, load_survey
@@ -71,6 +71,39 @@ def test_equal_duplicates_with_empty_and_present_evidence_stay_distinct(tmp_path
     rows = {(c.evidence_id, c.has_evidence): c.evidence_locations for c in inventory.candidates}
     assert set(rows) == {("__parent__", False), ("ev-x", True)}
     assert [loc.rsplit(":", 1)[-1] for loc in rows[("__parent__", False)]] == ["leads[0]", "leads[2]"]
+
+
+def test_location_budget_allows_equal_bound_and_blocks_next_location(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    write_verified_package(case, "pkg", findings=[
+        _finding([_ev("ev-a", file="a.java"), _ev("ev-a", file="a2.java"), _ev("ev-a", file="a3.java")]),
+    ])
+    ok = build_inventory(case, InventoryLimits(max_total_evidence_locations=3))
+    assert not ok.issues
+    assert len(ok.candidates[0].evidence_locations) == 3
+    blocked = build_inventory(case, InventoryLimits(max_total_evidence_locations=2))
+    assert [i.code for i in blocked.issues] == ["resource_limit_exceeded"]
+    assert "evidence location count exceeds 2" in blocked.issues[0].detail
+    assert blocked.issues[0].location.endswith("evidences[2]")
+
+
+def test_location_budget_is_case_wide_across_reports(tmp_path: Path) -> None:
+    case = tmp_path / "case"
+    write_verified_package(case, "pkg-a", findings=[_finding([_ev("ev-a"), _ev("ev-a")])])
+    write_verified_package(case, "pkg-b", findings=[_finding([_ev("ev-b"), _ev("ev-c")])])
+    ok = build_inventory(case, InventoryLimits(max_total_evidence_locations=4))
+    assert not ok.issues
+    assert sum(len(c.evidence_locations) for c in ok.candidates) == 4
+    blocked = build_inventory(case, InventoryLimits(max_total_evidence_locations=3))
+    assert [i.code for i in blocked.issues] == ["resource_limit_exceeded"]
+    # Distinct-candidate bound stays independent of the location bound.
+    assert not build_inventory(case, InventoryLimits(max_total_candidates=3)).issues
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5])
+def test_location_budget_rejects_invalid_limit(value: object) -> None:
+    with pytest.raises(ValueError):
+        InventoryLimits(max_total_evidence_locations=value)  # type: ignore[arg-type]
 
 
 def _write(tmp_path: Path, payload: object) -> Path:
