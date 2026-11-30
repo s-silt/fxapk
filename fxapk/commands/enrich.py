@@ -17,6 +17,7 @@ import csv
 import json as _json
 import logging
 import os
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -139,6 +140,46 @@ def _has_coverage_gaps(value: object) -> bool:
     return False
 
 
+_BUDGET_SCHEMA = "enrichment-budget-1"
+
+
+def _load_approved_budget(
+    path: Path, *, case_id: str, target_sha: str, providers: list[str]
+) -> tuple[dict[str, int], str] | None:
+    """读首轮真跑落盘的批准预算及其原始字节哈希；任何字段缺失或不符 → ``None``（调用方 fail closed）。
+
+    该文件是未签名的本地记录：哈希只证明与预留账本本地一致，不证明授权来源。
+    """
+    import hashlib
+
+    from fxapk.core.json_io import loads_bounded, read_bytes_bounded
+
+    try:
+        raw = read_bytes_bounded(path, SMALL_JSON_MAX_BYTES)
+        data = loads_bounded(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict) or data.get("schema") != _BUDGET_SCHEMA
+            or data.get("case_id") != case_id or data.get("target_list_sha256") != target_sha
+            or data.get("providers") != providers):
+        return None
+    approved = data.get("approved_units")
+    if not isinstance(approved, dict) or sorted(approved) != providers:
+        return None
+    if any(type(value) is not int or value < 0 for value in approved.values()):
+        return None
+    return dict(approved), hashlib.sha256(raw).hexdigest()
+
+
+def _ledger_stamp(path: Path) -> tuple[int, int] | None:
+    """账本大小与修改时间；不存在 → ``None``，其他读错误上抛。"""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
 @enrich_app.command(name="batch")
 def batch(
     targets_file: str = typer.Option(..., "--targets", "-t", help="目标清单文件，每行一个 IP 或域名（# / // 开头为注释）。"),
@@ -160,11 +201,24 @@ def batch(
     recover_transient: Annotated[bool, typer.Option("--recover-transient", help="预算内按来源节流；瞬时故障冷却后每源最多补试一次，保留全部回执。")] = False,
     retry_delay: Annotated[float, typer.Option("--retry-delay", min=1, max=60, help="恢复前等待秒数；同时遵守服务端 Retry-After，超过60秒则延后。")] = 15,
     provider_interval: Annotated[float, typer.Option("--provider-interval", min=0, max=60, help="恢复模式下同一来源两次目标调用之间的最小间隔秒数。")] = 2,
+    recheck_gaps: Annotated[bool, typer.Option("--recheck-gaps", help="仅对本案账本里已记录的 failed/skipped 目标×来源补查一次；受首轮批准预算剩余额度与 --max-targets 约束，需 --case-id。")] = False,
 ) -> None:
     """批量富化一份目标清单。
 
     退出码：0 正常；2 输入/输出不可用（清单缺失、无可用目标、目录不可写）。
     """
+    with ExitStack() as locks:
+        _run_batch(locks, targets_file, out_dir, dry_run, max_targets, resume, stage, providers,
+                   credential_slot, case_id, retain_responses, recover_transient, retry_delay,
+                   provider_interval, recheck_gaps)
+
+
+def _run_batch(
+    locks: ExitStack, targets_file: str, out_dir: str, dry_run: bool, max_targets: int, resume: bool,
+    stage: str, providers: str, credential_slot: int, case_id: str, retain_responses: bool,
+    recover_transient: bool, retry_delay: float, provider_interval: float, recheck_gaps: bool,
+) -> None:
+    """``batch`` 主体；``locks`` 持有本输出目录的变更锁直到命令结束。"""
     if max_targets > _batch.MAX_BATCH_TARGETS:
         typer.echo(
             f"--max-targets 不得超过批量富化硬顶 {_batch.MAX_BATCH_TARGETS}。",
@@ -188,6 +242,10 @@ def batch(
     csv_path = destination / "enrich.csv"
     ndjson_path = destination / "enrich.ndjson"
     scope_path = destination / "enrichment-scope.json"
+    budget_path = destination / "enrichment-budget.json"
+    import hashlib
+
+    target_sha = hashlib.sha256(target_bytes).hexdigest()
     try:
         if scope_path.exists():
             scope = load_json_file(scope_path, limit=SMALL_JSON_MAX_BYTES)
@@ -215,7 +273,7 @@ def batch(
         typer.echo(str(exc), err=True)
         raise typer.Exit(2) from exc
 
-    import os
+    from fxapk.core import enrichment_recovery as _recovery
 
     config_issues = configuration_issues(enrichers, os.environ)
     completed: dict[str, set[str]] = {}
@@ -223,6 +281,11 @@ def batch(
     resume_incomplete = False
     resume_complete = True
     resume_bad_lines = 0
+    # 规划所依据的账本版本；真跑取得目录锁后若已变化（并发调用写入）则拒绝联网。
+    try:
+        planned_stamp: tuple[int, int] | None | bool = _ledger_stamp(ndjson_path)
+    except OSError:
+        planned_stamp = False
     if resume:
         # 只扫一遍账本：同时拿到续跑判据与超限告警（分两次读会白读一遍大文件）。
         scan = _batch.scan_ledger(ndjson_path)
@@ -254,9 +317,7 @@ def batch(
     #   ★被 ``--max-targets`` 截掉的那部分仍如实计入预算行（它们确实还要查），
     #     顶层的 ``over_max_targets`` 单独说明本次只处理前 N 个。
     budget = _batch.estimate_budget(targets, enrichers, os.environ, completed)
-    from fxapk.core.enrichment_recovery import recovery_budget
-
-    extra_budget = recovery_budget(budget, enrichers) if recover_transient else {}
+    extra_budget = _recovery.recovery_budget(budget, enrichers) if recover_transient else {}
     summary: dict[str, object] = {
         "case_id": case_id,
         "raw_response_retention": retain_responses,
@@ -300,8 +361,12 @@ def batch(
             "scope": "account_shared_local_store", "dry_run_reserves_credits": False,
         }
 
+    provider_names = sorted(str(e.name) for e in enrichers)
+
+    def coverage_ledger_ok(scan: _batch.LedgerScan) -> bool:
+        return scan.resume_complete and scan.bad_lines == 0
+
     def write_coverage() -> None:
-        import hashlib
         from uuid import uuid4
         from fxapk.core.enrichment_coverage import build_coverage
 
@@ -316,7 +381,44 @@ def batch(
             coverage["response_archive_complete"] = bool(observed) and all(archive_checks)
             summary["response_archive_complete"] = coverage["response_archive_complete"]
             summary["completed_with_gaps"] = bool(summary.get("completed_with_gaps")) or not coverage["response_archive_complete"]
-        coverage["target_list_sha256"] = hashlib.sha256(target_bytes).hexdigest()
+        coverage["target_list_sha256"] = target_sha
+        target_keys = {(target.value, target.kind) for target in targets}
+        gap_categories = _recovery.summarize_gaps(
+            [record for record in scan.records if (record.get("target"), record.get("kind")) in target_keys],
+            provider_names=frozenset(coverage["providers"]))
+        coverage["gap_categories"] = gap_categories
+        coverage["gap_total"] = sum(gap_categories.values())
+        summary["gap_categories"] = gap_categories
+        summary["gap_total"] = coverage["gap_total"]
+        loaded = _load_approved_budget(
+            budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
+        if loaded is None:
+            coverage["request_budget"] = {"provenance": "missing"}
+        else:
+            approved_units, budget_sha = loaded
+            spent: dict[str, int] | None
+            unsettled: dict[str, int] | None
+            try:
+                spent = _recovery.consumed_units(scan.records, targets, enrichers)
+                unsettled = _recovery.unsettled_units(_recovery.load_reservations(
+                    destination / _recovery.RESERVATIONS_NAME,
+                    _recovery.budget_binding(case_id, target_sha, budget_sha), enrichers), scan.records, enrichers)
+            except (OSError, ValueError):
+                spent = unsettled = None
+            request_budget: dict[str, object] = {
+                "provenance": ("reservation_ledger_unverified" if unsettled is None
+                               else "locally_consistent" if coverage_ledger_ok(scan) else "ledger_unverified"),
+                "authority": "unsigned_local_record",
+                "budget_relpath": budget_path.name,
+                "budget_sha256": budget_sha,
+                "approved_units": approved_units,
+                **({"consumed_units_upper_bound": spent} if spent is not None else {}),
+            }
+            if spent is not None and unsettled is not None:
+                request_budget["reserved_unsettled_units"] = unsettled
+                request_budget["remaining_units"] = {
+                    name: max(0, approved_units[name] - spent[name] - unsettled[name]) for name in approved_units}
+            coverage["request_budget"] = request_budget
         coverage["ledger_complete"] = scan.resume_complete and scan.bad_lines == 0
         coverage["ledger_bad_lines"] = scan.bad_lines
         if not coverage["ledger_complete"]:
@@ -338,6 +440,94 @@ def batch(
         summary["coverage_complete"] = coverage["coverage_complete"]
         summary["completed_with_gaps"] = bool(summary.get("completed_with_gaps")) or not coverage["coverage_complete"]
     _note_ledger_limits(summary, ledger_warnings)
+
+    if recheck_gaps:
+        summary["recheck"] = True
+        if not dry_run and destination.is_dir():
+            try:
+                locks.enter_context(_recovery.output_lock(destination))
+            except OSError:
+                summary["recheck_blocked"] = "output_directory_busy"
+                summary["error"] = "同一输出目录有其他富化或补查正在执行；未发送请求。"
+                _print(summary)
+                raise typer.Exit(2)
+        # 真跑时在锁内读账本与预留，规划与预留基于同一版本。
+        old_scan = _batch.scan_ledger(ndjson_path)
+        loaded = (_load_approved_budget(budget_path, case_id=case_id, target_sha=target_sha,
+                                        providers=provider_names)
+                  if case_id and scope_path.exists() else None)
+        reservations_path = destination / _recovery.RESERVATIONS_NAME
+        unsettled_now: dict[str, int] | None = None
+        spent_now: dict[str, int] | None = None
+        if loaded is not None:
+            try:
+                spent_now = _recovery.consumed_units(old_scan.records, targets, enrichers)
+                unsettled_now = _recovery.unsettled_units(_recovery.load_reservations(
+                    reservations_path, _recovery.budget_binding(case_id, target_sha, loaded[1]), enrichers),
+                    old_scan.records, enrichers)
+            except (OSError, ValueError):
+                spent_now = unsettled_now = None
+        blocked = ""
+        if recover_transient or not resume:
+            blocked = "recheck_incompatible_options"
+        elif loaded is None:
+            blocked = "original_budget_provenance_missing"
+        elif not coverage_ledger_ok(old_scan):
+            blocked = "ledger_unverified"
+        elif unsettled_now is None or spent_now is None:
+            blocked = "reservation_ledger_unverified"
+        if blocked or loaded is None or unsettled_now is None or spent_now is None:
+            summary["recheck_blocked"] = blocked
+            summary["error"] = "补查需本案已绑定的完整账本、首轮批准预算与可核对的预留记录；未发送请求。"
+            _print(summary)
+            raise typer.Exit(2)
+        approved, budget_sha = loaded
+        binding = _recovery.budget_binding(case_id, target_sha, budget_sha)
+        spent = spent_now
+        remaining = {name: max(0, approved[name] - spent[name] - unsettled_now[name]) for name in approved}
+        plan = _recovery.select_recheck(old_scan.records, targets, enrichers, remaining, max_targets=max_targets)
+        planned: dict[str, int] = {}
+        for target, enricher in plan:
+            name = str(getattr(enricher, "name"))
+            planned[name] = planned.get(name, 0) + _recovery.pair_units(enricher, target.kind)
+        summary["recheck_budget"] = {"provenance": "locally_consistent", "authority": "unsigned_local_record",
+                                     "budget_sha256": budget_sha, "approved_units": approved,
+                                     "consumed_units_upper_bound": spent,
+                                     "reserved_unsettled_units": unsettled_now, "remaining_units": remaining}
+        summary["recheck_planned_pairs"] = len(plan)
+        summary["recheck_planned_units"] = dict(sorted(planned.items()))
+        summary["estimated_requests"] = sum(planned.values())
+        if dry_run:
+            summary["dry_run"] = True
+            summary["note"] = "未发任何请求。确认补查计划后加 --no-dry-run 真跑。"
+            _print(summary)
+            return
+        if config_issues:
+            summary["error"] = "配置校验未通过，未发送请求；只输出变量名，不回显配置值。"
+            _print(summary)
+            raise typer.Exit(2)
+        recheck_warnings: list[str] = []
+        try:
+            rechecked = _recovery.targeted_recheck(
+                old_scan.records, targets, enrichers, budget=remaining, mode=ANALYSIS_MODE_PASSIVE,
+                env=os.environ, on_record=lambda record: _append_ndjson([record], ndjson_path),
+                reserve=lambda target, enricher, units: _recovery.append_reservation(
+                    reservations_path, binding, target, enricher, units),
+                user_confirmed=True, max_targets=max_targets,
+            )
+            recheck_bad_lines = _rebuild_csv_from_ledger(ndjson_path, csv_path, recheck_warnings)
+            write_coverage()
+        except OSError as exc:
+            typer.echo(f"补查写输出失败：{type(exc).__name__}", err=True)
+            raise typer.Exit(2) from exc
+        summary["dry_run"] = False
+        summary["recheck_attempt_records"] = len(rechecked)
+        summary["ledger_bad_lines_skipped"] = recheck_bad_lines or 0
+        _note_ledger_limits(summary, (*ledger_warnings, *recheck_warnings))
+        summary["csv"] = str(csv_path)
+        summary["ndjson"] = str(ndjson_path)
+        _print(summary)
+        return
 
     if dry_run:
         # ★这一支**绝不**调 enrich_targets——dry-run 是防误烧配额的闸门，不是提示。
@@ -382,6 +572,23 @@ def batch(
         _print(summary)
         raise typer.Exit(2)
 
+    # 真跑：与同目录的其他真跑/补查串行；规划后账本若被改动则在联网前拒绝。
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+        locks.enter_context(_recovery.output_lock(destination))
+        ledger_changed = planned_stamp is False or _ledger_stamp(ndjson_path) != planned_stamp
+    except OSError:
+        summary["dry_run"] = False
+        summary["error"] = "输出目录不可用或有其他富化/补查正在执行；未发送请求。"
+        _print(summary)
+        raise typer.Exit(2)
+    if ledger_changed:
+        summary["dry_run"] = False
+        summary["blocked"] = "ledger_changed_concurrently"
+        summary["error"] = "账本在规划后被其他调用修改；未发送请求，请重新运行。"
+        _print(summary)
+        raise typer.Exit(2)
+
     if case_id:
         try:
             destination.mkdir(parents=True, exist_ok=True)
@@ -390,6 +597,36 @@ def batch(
                     _json.dump({"schema": "enrichment-scope-1", "case_id": case_id}, stream, ensure_ascii=False)
         except OSError as exc:
             typer.echo(f"案件绑定写入失败：{type(exc).__name__}", err=True)
+            raise typer.Exit(2) from exc
+        try:
+            if not budget_path.exists():
+                # 首轮真跑前落盘批准预算，供日后补查核对剩余额度；已存在则绝不覆盖。
+                approved_now = dict.fromkeys(provider_names, 0)
+                for line in budget:
+                    if line.status == "would_query":
+                        approved_now[line.provider] = (
+                            line.requests if line.requests is not None else line.targets * line.request_units)
+                for name, extra in extra_budget.items():
+                    approved_now[name] = approved_now.get(name, 0) + extra
+                with budget_path.open("x", encoding="utf-8") as stream:
+                    _json.dump({"schema": _BUDGET_SCHEMA, "case_id": case_id, "target_list_sha256": target_sha,
+                                "providers": provider_names, "approved_units": approved_now},
+                               stream, ensure_ascii=False, sort_keys=True)
+                # 既有非空账本存在时，预算晚于既往花费落盘且既往花费无法核对：
+                # 不建预留日志，普通执行照常，补查因缺日志永久 fail closed。
+                # 仅当无既有非空账本时才在任何扣费前建立带范围头的预留日志（未签名，仅本地一致性）；
+                # 日志已存在或预算回读不符 → 联网前失败，绝不覆盖。
+                has_preexisting_ledger = isinstance(planned_stamp, tuple) and planned_stamp[0] > 0
+                if not has_preexisting_ledger:
+                    fresh = _load_approved_budget(
+                        budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
+                    if fresh is None:
+                        raise OSError("approved_budget_unreadable")
+                    journal_path = destination / _recovery.RESERVATIONS_NAME
+                    fresh_binding = _recovery.budget_binding(case_id, target_sha, fresh[1])
+                    _recovery.init_reservation_journal(journal_path, fresh_binding)
+        except OSError as exc:
+            typer.echo(f"预算记录写入失败：{type(exc).__name__}", err=True)
             raise typer.Exit(2) from exc
 
     if not capped:
@@ -428,11 +665,46 @@ def batch(
         raise typer.Exit(2)
 
     rebuild_warnings = []
+    # 联网前在预留日志落盘 begin；账本 fsync 后才写匹配的 end。中途中断 → 补查永久拒绝。
+    #   无日志（旧目录/未绑定案件）保持原有普通行为；补查本就因缺日志拒绝。
+    run_journal = destination / _recovery.RESERVATIONS_NAME
+    run_binding: dict[str, str] | None = None
+    run_id = ""
+    try:
+        run_journal.stat()
+        journal_exists = True
+    except FileNotFoundError:
+        journal_exists = False
+    except OSError as exc:
+        summary["dry_run"] = False
+        summary["blocked"] = "reservation_journal_unreadable"
+        summary["error"] = f"无法确认预留日志状态，未发送请求：{type(exc).__name__}"
+        _print(summary)
+        raise typer.Exit(2) from exc
+    if journal_exists:
+        run_loaded = (
+            _load_approved_budget(
+                budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
+            if case_id else None
+        )
+        if run_loaded is None:
+            summary["dry_run"] = False
+            summary["blocked"] = "budget_scope_mismatch"
+            summary["error"] = "输出目录已存在预留日志，但当前案件、目标清单、来源或预算记录不匹配；未发送请求，请改用新的输出目录。"
+            _print(summary)
+            raise typer.Exit(2)
+        from uuid import uuid4
+
+        run_binding = _recovery.budget_binding(case_id, target_sha, run_loaded[1])
+        run_id = uuid4().hex
+        try:
+            _recovery.append_normal_run_event(run_journal, run_binding, "begin", run_id)
+        except OSError as exc:
+            typer.echo(f"预留日志写入失败，未发送请求：{type(exc).__name__}", err=True)
+            raise typer.Exit(2) from exc
     try:
         if recover_transient:
-            from fxapk.core.enrichment_recovery import enrich_with_recovery
-
-            records = enrich_with_recovery(
+            records = _recovery.enrich_with_recovery(
                 capped, enrichers, mode=ANALYSIS_MODE_PASSIVE, env=os.environ,
                 completed=completed, on_record=lambda record: _append_ndjson([record], ndjson_path),
                 retry_delay=retry_delay, provider_interval=provider_interval,
@@ -442,6 +714,10 @@ def batch(
                 capped, enrichers, mode=ANALYSIS_MODE_PASSIVE, env=os.environ,
                 completed=completed, on_record=lambda record: _append_ndjson([record], ndjson_path),
             )
+        if run_binding is not None:
+            if records or ndjson_path.exists():
+                _recovery.fsync_path(ndjson_path)
+            _recovery.append_normal_run_event(run_journal, run_binding, "end", run_id)
         # CSV 从账本全量重建（不是只写本轮记录）：账本是 append-only 事件流，CSV 是当前快照。
         bad_ledger_lines = _rebuild_csv_from_ledger(
             ndjson_path, csv_path, rebuild_warnings
