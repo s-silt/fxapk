@@ -14,7 +14,7 @@ from fxapk.core.json_io import (
 )
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -47,6 +47,24 @@ class InventoryLimits:
     max_evidence_items_per_parent: int = 10_000
     max_total_candidates: int = 250_000
     max_json_depth: int = 64
+    # Case-wide bound on retained evidence locations (initial + repeated),
+    # independent of the distinct-candidate bound above.
+    max_total_evidence_locations: int = 250_000
+
+    def __post_init__(self) -> None:
+        value = self.max_total_evidence_locations
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError("max_total_evidence_locations must be a positive integer")
+
+
+class _LocationBudget:
+    """Case-wide retained-location counter shared by all per-report collectors."""
+
+    __slots__ = ("used", "exhausted")
+
+    def __init__(self) -> None:
+        self.used = 0
+        self.exhausted = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +88,10 @@ class ReviewCandidate:
     manifest_sha256: str
     report_relpath: str = "report.json"
     display_value: str = ""
+    # Every Phase1 report location that projects onto this candidate, in
+    # report order.  Equal duplicate parents and repeated evidence rows with
+    # the same evidence_id+scope stay distinct here instead of being dropped.
+    evidence_locations: tuple[str, ...] = ()
 
     def provenance_dict(self) -> dict[str, str]:
         return {
@@ -101,6 +123,22 @@ class Phase1EvidenceInventory:
     issues: list[InventoryIssue] = field(default_factory=list)
     fingerprint: str = ""
     schema_version: str = SCHEMA_VERSION
+    # (package_id, collection, parent_id) of parents that appeared more than
+    # once with equal non-evidence fields and were merged.
+    coalesced_parents: set[tuple[str, str, str]] = field(default_factory=set)
+
+    def location_candidate_ids(self) -> set[str]:
+        """Candidates whose locations are not implied by one ordinary row.
+
+        A candidate qualifies when it has repeated evidence occurrences or its
+        parent was coalesced; every candidate of a coalesced parent qualifies
+        so all related locations stay visible.
+        """
+        return {
+            c.candidate_id for c in self.candidates
+            if len(c.evidence_locations) > 1
+            or (c.package_id, c.collection, c.parent_id) in self.coalesced_parents
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -108,7 +146,7 @@ class Phase1EvidenceInventory:
             "case_id": self.case_id,
             "fingerprint": self.fingerprint,
             "packages": [vars(item) for item in self.packages],
-            "candidates": [vars(item) for item in self.candidates],
+            "candidates": self._candidate_rows(),
             "issues": [vars(item) for item in self.issues],
             "stats": {
                 "package_count": len(self.packages),
@@ -116,6 +154,17 @@ class Phase1EvidenceInventory:
                 "blocker_count": len(self.issues),
             },
         }
+
+    def _candidate_rows(self) -> list[dict[str, Any]]:
+        # The on-disk 1.0 inventory is chain-bound and exact-object compared;
+        # its rows keep the historical shape.  evidence_locations live only on
+        # the in-memory candidates and the material-preparation output.
+        rows = []
+        for item in self.candidates:
+            row = dict(vars(item))
+            del row["evidence_locations"]
+            rows.append(row)
+        return rows
 
 
 @dataclass(frozen=True)
@@ -257,12 +306,31 @@ def _evidence_field(collection: str, parent: Mapping[str, Any]) -> tuple[str, An
     return None
 
 
+_EVIDENCE_FIELDS = frozenset({"evidences", "source_refs"})
+
+
+def _non_evidence_fields(parent: Mapping[str, Any]) -> str:
+    """Canonical bytes of every parent field except its evidence lists."""
+    material = {key: value for key, value in parent.items() if key not in _EVIDENCE_FIELDS}
+    return json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 def _append_candidate(
     inv: Phase1EvidenceInventory,
     limits: InventoryLimits,
     candidate: ReviewCandidate,
     location: str,
+    index: dict[str, tuple[int, list[str]]],
+    budget: _LocationBudget,
 ) -> bool:
+    existing = index.get(candidate.candidate_id)
+    if existing is not None:
+        # Same public identity seen again: keep the extra origin, never a second
+        # row.  Locations accumulate in a list and are frozen once per report.
+        if not _reserve_location(inv, limits, location, budget):
+            return False
+        existing[1].append(location)
+        return True
     if len(inv.candidates) >= limits.max_total_candidates:
         if not any(i.code == "resource_limit_exceeded" for i in inv.issues):
             inv.issues.append(_issue(
@@ -272,8 +340,37 @@ def _append_candidate(
                 "raise the reviewed limit deliberately or split the case package",
             ))
         return False
+    if not _reserve_location(inv, limits, location, budget):
+        return False
+    index[candidate.candidate_id] = (len(inv.candidates), [location])
     inv.candidates.append(candidate)
     return True
+
+
+def _reserve_location(
+    inv: Phase1EvidenceInventory,
+    limits: InventoryLimits,
+    location: str,
+    budget: _LocationBudget,
+) -> bool:
+    """Count one retained location; on excess block once and stop collecting."""
+    if budget.used >= limits.max_total_evidence_locations:
+        if not budget.exhausted:
+            budget.exhausted = True
+            inv.issues.append(_issue(
+                "resource_limit_exceeded",
+                location,
+                f"evidence location count exceeds {limits.max_total_evidence_locations}",
+                "raise the reviewed limit deliberately or split the case package",
+            ))
+        return False
+    budget.used += 1
+    return True
+
+
+def _freeze_locations(inv: Phase1EvidenceInventory, index: dict[str, tuple[int, list[str]]]) -> None:
+    for position, locations in index.values():
+        inv.candidates[position] = replace(inv.candidates[position], evidence_locations=tuple(locations))
 
 
 def _collect_report_candidates(
@@ -284,9 +381,34 @@ def _collect_report_candidates(
     report_relpath: str,
     location: str,
     limits: InventoryLimits,
+    budget: _LocationBudget | None = None,
 ) -> None:
-    seen_parent: set[tuple[str, str]] = set()
-    seen_evidence: set[tuple[str, str, str, str]] = set()
+    if budget is None:
+        budget = _LocationBudget()
+    if budget.exhausted:
+        return
+    # Parent identity -> canonical non-evidence fields of its first occurrence.
+    seen_parent: dict[tuple[str, str], str] = {}
+    candidate_index: dict[str, tuple[int, list[str]]] = {}
+    try:
+        _collect_parents(inv, package_id, manifest_sha256, report, report_relpath,
+                         location, limits, seen_parent, candidate_index, budget)
+    finally:
+        _freeze_locations(inv, candidate_index)
+
+
+def _collect_parents(
+    inv: Phase1EvidenceInventory,
+    package_id: str,
+    manifest_sha256: str,
+    report: Mapping[str, Any],
+    report_relpath: str,
+    location: str,
+    limits: InventoryLimits,
+    seen_parent: dict[tuple[str, str], str],
+    candidate_index: dict[str, tuple[int, list[str]]],
+    budget: _LocationBudget,
+) -> None:
     for collection in COLLECTIONS:
         if collection not in report:
             inv.issues.append(_issue(
@@ -326,13 +448,19 @@ def _collect_report_candidates(
                 continue
             parent_id, display = identity
             parent_key = (collection, parent_id)
-            if parent_key in seen_parent:
+            fields = _non_evidence_fields(parent)
+            prior_fields = seen_parent.get(parent_key)
+            if prior_fields is not None and prior_fields != fields:
+                # Same identity but different non-evidence content: a real
+                # collision.  Never coalesce conflicting fields.
                 inv.issues.append(_issue(
                     "duplicate_parent_id", item_location, f"duplicate {parent_id}",
                     "deduplicate the Phase1 parent objects before review",
                 ))
                 continue
-            seen_parent.add(parent_key)
+            if prior_fields is not None:
+                inv.coalesced_parents.add((package_id, collection, parent_id))
+            seen_parent.setdefault(parent_key, fields)
             evidence_field = _evidence_field(collection, parent)
             if evidence_field is None:
                 inv.issues.append(_issue(
@@ -364,11 +492,12 @@ def _collect_report_candidates(
                 ))
                 continue
             if not evidences:
-                _append_candidate(inv, limits, ReviewCandidate(
+                if not _append_candidate(inv, limits, ReviewCandidate(
                     candidate_id(package_id, collection, parent_id, _PARENT_SENTINEL, _PARENT_SCOPE),
                     package_id, collection, parent_id, _PARENT_SENTINEL, _PARENT_SCOPE,
                     False, manifest_sha256, report_relpath, display_value=display,
-                ), item_location)
+                ), item_location, candidate_index, budget) and budget.exhausted:
+                    return
                 continue
             for evidence_index, evidence in enumerate(evidences):
                 evidence_location = f"{item_location}:{field_name}[{evidence_index}]"
@@ -399,18 +528,15 @@ def _collect_report_candidates(
                         "regenerate the Phase1 evidence identity",
                     ))
                     continue
-                evidence_key = (collection, parent_id, evidence_id, scope)
-                if evidence_key in seen_evidence:
-                    # evidence_id+scope is the public evidence identity.  A
-                    # merged report may preserve several coordinates/snippets
-                    # for that same observation; Phase2 reviews it once.
-                    continue
-                seen_evidence.add(evidence_key)
-                _append_candidate(inv, limits, ReviewCandidate(
+                # evidence_id+scope is the public evidence identity.  A merged
+                # report may preserve several coordinates/snippets for that same
+                # observation; Phase2 reviews it once and keeps every location.
+                if not _append_candidate(inv, limits, ReviewCandidate(
                     candidate_id(package_id, collection, parent_id, evidence_id, scope),
                     package_id, collection, parent_id, evidence_id, scope,
                     True, manifest_sha256, report_relpath, display_value=display,
-                ), evidence_location)
+                ), evidence_location, candidate_index, budget) and budget.exhausted:
+                    return
 
 
 def _inventory_fingerprint(inv: Phase1EvidenceInventory) -> str:
@@ -522,6 +648,7 @@ def build_inventory(
     limits = limits or InventoryLimits()
     root = Path(case_dir)
     inv = Phase1EvidenceInventory(case_id=case_id or "")
+    location_budget = _LocationBudget()
     manifest_case_ids: dict[str, str] = {}
     if not root.is_dir():
         inv.issues.append(_issue(
@@ -635,7 +762,7 @@ def build_inventory(
         inv.packages.append(package)
         _collect_report_candidates(
             inv, package_id, manifest_sha, report,
-            report_rel, child.name, limits
+            report_rel, child.name, limits, location_budget
         )
     _resolve_case_id(
         inv, case_id, manifest_case_ids, strict=verify_packages, fallback=case_id or root.name
