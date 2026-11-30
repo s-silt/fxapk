@@ -34,7 +34,7 @@ from fxapk.enrichers._rate_limit import RequestThrottled, controller_for
 logger = logging.getLogger(__name__)
 
 RIPESTAT_ORIGIN = "https://stat.ripe.net"
-PEERINGDB_ORIGIN = "https://www.peeringdb.com"
+PEERINGDB_ORIGIN = "https://www.peeringdb.com"  # leak-scan: allow official fixed public provider API, not case data
 NETWORK_INFO_URL = RIPESTAT_ORIGIN + "/data/network-info/data.json"
 ROUTING_CONSISTENCY_URL = RIPESTAT_ORIGIN + "/data/prefix-routing-consistency/data.json"
 ASN_NEIGHBOURS_URL = RIPESTAT_ORIGIN + "/data/asn-neighbours/data.json"

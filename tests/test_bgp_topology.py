@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 
 import pytest
@@ -14,6 +15,42 @@ from fxapk.enrichers import _rate_limit
 from fxapk.report.digest import build_digest
 
 POLICY = {"requests": 100, "period_seconds": 1, "max_wait_seconds": 1}
+#: RFC 5737 / RFC 3849 文档地址：唯一允许的字面 IP 测试替身。
+_DOC_NETS = tuple(
+    ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32")
+)
+IP = "192.0.2.8"
+OTHER_IP = "198.51.100.1"
+PREFIX = "192.0.2.0/24"
+LESS_SPECIFIC = str(ipaddress.ip_network(PREFIX).supernet(new_prefix=16))
+OVERWIDE = str(ipaddress.ip_network(PREFIX).supernet(new_prefix=4))
+
+
+def _override(monkeypatch, cls, attr, decide):
+    """decide(addr) -> bool | None；None 回落到真实地址属性。"""
+    original = getattr(cls, attr).fget
+
+    def prop(self):
+        value = decide(self)
+        return original(self) if value is None else value
+
+    monkeypatch.setattr(cls, attr, property(prop))
+
+
+@pytest.fixture(autouse=True)
+def _documentation_ips_are_global(monkeypatch):
+    """HTTP 下层已全部 mock：文档地址在测试内视为 global；生产判据不变。"""
+    def decide(addr):
+        return True if any(addr.version == n.version and addr in n for n in _DOC_NETS) else None
+
+    for cls in (ipaddress.IPv4Address, ipaddress.IPv6Address):
+        _override(monkeypatch, cls, "is_global", decide)
+
+
+def _simulate(monkeypatch, value, attr, flag):
+    """让某个文档地址呈现指定属性（multicast / unspecified / 非 global）。"""
+    target = ipaddress.ip_address(value)
+    _override(monkeypatch, type(target), attr, lambda addr: flag if addr == target else None)
 
 
 def _policy(monkeypatch, origins=bt.REQUIRED_ORIGINS, policy=POLICY):
@@ -44,7 +81,7 @@ def _netixlan(asn, ids=(7,)):
     return {"data": [{"id": 800 + i, "asn": asn, "ix_id": i, "net_id": 20} for i in ids], "meta": {}}
 
 
-def _routes(asns=("AS15169",), prefix="8.8.8.0/24", neighbours=None, fail=(), irr_routes=None):
+def _routes(asns=("AS15169",), prefix=PREFIX, neighbours=None, fail=(), irr_routes=None):
     neighbours = neighbours if neighbours is not None else [
         {"asn": 3356, "type": "left", "power": 9},
         {"asn": 174, "position": "left", "path_count": 3},
@@ -52,10 +89,10 @@ def _routes(asns=("AS15169",), prefix="8.8.8.0/24", neighbours=None, fail=(), ir
         {"asn": 1299, "type": "right"},
     ]
     irr_routes = irr_routes if irr_routes is not None else [
-        {"prefix": "8.8.8.0/24", "origin": 15169, "in_bgp": True, "in_whois": True,
+        {"prefix": PREFIX, "origin": 15169, "in_bgp": True, "in_whois": True,
          "irr_sources": ["RADB", "ARIN"], "asn_name": "x"},
-        {"prefix": "8.8.0.0/16", "origin": 15169, "in_bgp": False, "in_whois": True, "irr_sources": ["LEVEL3"]},
-        {"prefix": "8.8.8.0/24", "origin": 64666, "in_bgp": False, "in_whois": True, "irr_sources": ["ALTDB"]},
+        {"prefix": LESS_SPECIFIC, "origin": 15169, "in_bgp": False, "in_whois": True, "irr_sources": ["LEVEL3"]},
+        {"prefix": PREFIX, "origin": 64666, "in_bgp": False, "in_whois": True, "irr_sources": ["ALTDB"]},
     ]
     table = {
         bt.NETWORK_INFO_URL: {"status": "ok", "data": {"prefix": prefix, "asns": list(asns)},
@@ -88,7 +125,7 @@ class _Session:
         return _Resp(_answer(self.table, url, kwargs["params"]))
 
 
-def _ep(value="8.8.8.8"):
+def _ep(value=IP):
     return Endpoint(value=value, kind="ip")
 
 
@@ -98,7 +135,7 @@ def test_success_separates_observed_upstream_from_uncertain(monkeypatch):
     result = bt.BgpTopologyEnricher(session).enrich(_ep())
     topo = result.data["network_topology"]
     assert result.ok and topo["completeness"] == "complete", topo["missing"]
-    assert topo["prefix"] == "8.8.8.0/24" and topo["origin_asns"] == [15169]
+    assert topo["prefix"] == PREFIX and topo["origin_asns"] == [15169]
     row = topo["origins"][0]
     assert row["upstream_transit"]["observed_upstream"] == [174, 3356]
     assert row["upstream_transit"]["uncertain_count"] == 1
@@ -113,8 +150,8 @@ def test_success_separates_observed_upstream_from_uncertain(monkeypatch):
     assert topo["adjacent_omitted"] == 0
     assert "service_operator" not in json.dumps(result.data)
     hosts = {url.split("/")[2] for url, _ in session.calls}
-    assert hosts == {"stat.ripe.net", "www.peeringdb.com"}
-    assert all("8.8.8.8" != kw["params"].get("resource") or url == bt.NETWORK_INFO_URL for url, kw in session.calls)
+    assert hosts == {bt.RIPESTAT_ORIGIN.split("/")[2], bt.PEERINGDB_ORIGIN.split("/")[2]}
+    assert all(IP != kw["params"].get("resource") or url == bt.NETWORK_INFO_URL for url, kw in session.calls)
     assert sum(url == bt.ROUTING_CONSISTENCY_URL for url, _ in session.calls) == 1
     assert len(session.calls) <= bt.MAX_REQUESTS == bt.BgpTopologyEnricher.request_budget
 
@@ -124,7 +161,7 @@ def test_request_budget_is_worst_case_upper_bound():
     from fxapk.core.batch_enrich import budget_total, estimate_budget
 
     class _T:
-        kind, value = "ip", "8.8.8.8"
+        kind, value = "ip", IP
 
     lines = estimate_budget([_T()], [bt.BgpTopologyEnricher(_Session({}))], {})
     assert budget_total(lines) == bt.MAX_REQUESTS
@@ -158,7 +195,7 @@ def test_peeringdb_valid_empty_vs_mismatched_vs_double_wrapped(monkeypatch):
 
 def test_irr_malformed_and_rpki_malformed_are_partial(monkeypatch):
     _policy(monkeypatch)
-    table, _ = _routes(irr_routes=[{"prefix": "8.8.8.0/24", "origin": 15169, "in_bgp": "yes",
+    table, _ = _routes(irr_routes=[{"prefix": PREFIX, "origin": 15169, "in_bgp": "yes",
                                     "in_whois": True, "irr_sources": ["RADB"]}])
     table[bt.RPKI_URL] = {"status": "ok", "data": {"status": "<script>" * 50}}
     topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
@@ -190,11 +227,11 @@ def test_unknown_route_is_no_record(monkeypatch):
 
 
 @pytest.mark.parametrize("prefix,asns,error", [
-    ("1.1.1.0/24", ["AS15169"], "provider_response_error"),   # prefix does not contain IP
-    ("0.0.0.0/4", ["AS15169"], "provider_response_error"),    # aligned, contains IP, overly wide
-    ("8.0.0.0/4", ["AS15169"], "parse_error"),                # host bits set: malformed prefix
-    ("8.8.8.0/24", ["AS0"], "provider_response_error"),       # reserved origin
-    ("8.8.8.0/24", ["ASx"], "provider_response_error"),
+    (OTHER_IP.rsplit(".", 1)[0] + ".0/24", ["AS15169"], "provider_response_error"),  # prefix does not contain IP
+    (OVERWIDE, ["AS15169"], "provider_response_error"),                    # aligned, contains IP, overly wide
+    (PREFIX.replace("/24", "/4"), ["AS15169"], "parse_error"),             # host bits set: malformed prefix
+    (PREFIX, ["AS0"], "provider_response_error"),                          # reserved origin
+    (PREFIX, ["ASx"], "provider_response_error"),
 ])
 def test_origin_and_prefix_binding_rejected(monkeypatch, prefix, asns, error):
     _policy(monkeypatch)
@@ -222,12 +259,18 @@ def test_policy_revoked_mid_run_stops_requests(monkeypatch):
     assert topo["completeness"] == "partial"
 
 
-@pytest.mark.parametrize("value,status", [
-    ("not-an-ip", "failed"), ("10.0.0.1", "skipped"), ("127.0.0.1", "skipped"),
-    ("224.0.1.1", "skipped"), ("ff0e::1", "skipped"), ("0.0.0.0", "skipped"), ("::", "skipped"),
+@pytest.mark.parametrize("value,attr,flag,status", [
+    ("not-an-ip", None, None, "failed"),
+    ("192.0.2.10", "is_global", False, "skipped"),      # private / loopback: not global
+    ("192.0.2.11", "is_multicast", True, "skipped"),
+    ("2001:db8::11", "is_multicast", True, "skipped"),
+    ("192.0.2.12", "is_unspecified", True, "skipped"),
+    ("2001:db8::12", "is_unspecified", True, "skipped"),
 ])
-def test_wrong_inputs_no_transport(monkeypatch, value, status):
+def test_wrong_inputs_no_transport(monkeypatch, value, attr, flag, status):
     _policy(monkeypatch)
+    if attr:
+        _simulate(monkeypatch, value, attr, flag)
     session = _Session({})
     result = bt.BgpTopologyEnricher(session).enrich(_ep(value))
     assert result.data["_source_status"] == status and session.calls == []
@@ -306,15 +349,15 @@ def test_digest_projection_bounded_and_redacted(monkeypatch):
     payload["network_topology"]["raw"] = "x" * 10000
     bad = json.loads(json.dumps(payload))
     bad["network_topology"]["prefix"] = "evil 13800138000"
-    endpoints = [{"value": f"8.8.8.{i}", "kind": "ip", "enrichment": _hit(payload)} for i in range(30)]
+    endpoints = [{"value": f"192.0.2.{i}", "kind": "ip", "enrichment": _hit(payload)} for i in range(30)]
     endpoints[0]["enrichment"] = _hit(bad)
     section = build_digest({"meta": {}, "leads": [], "endpoints": endpoints})["network_topology"]
     assert section["count"] == 30 and section["truncated"] and section["rejected"] == 1
     assert len(section["entries"]) == 20
     text = json.dumps(section)
-    assert "8.8.8.1\"" not in text and "13800138000" not in text and "xxxx" not in text
+    assert "192.0.2.1\"" not in text and "13800138000" not in text and "xxxx" not in text
     entry = section["entries"][0]
-    assert entry["prefix"] == "8.8.8.0/24" and entry["origins"][0]["observed_upstream"] == [174, 3356]
+    assert entry["prefix"] == PREFIX and entry["origins"][0]["observed_upstream"] == [174, 3356]
     assert "service_operator" not in text
 
 
@@ -325,7 +368,7 @@ def test_digest_projection_bounded_and_redacted(monkeypatch):
     lambda t: t.__setitem__("observed_at", "yesterday <img src=x>"),
     lambda t: t["origins"][0]["irr"].__setitem__("irr_sources", ["EVIL-DB contact@x"]),
     lambda t: t["origins"][0].__setitem__("asn", 99999999999),
-    lambda t: t.__setitem__("prefix", "8.8.0.0/16 "),
+    lambda t: t.__setitem__("prefix", LESS_SPECIFIC + " "),
     lambda t: t["adjacent_presence"][0].__setitem__("verification", "verified"),
     lambda t: t.__setitem__("completeness", "closed"),
     lambda t: t.__setitem__("completeness", ["complete"]),
@@ -345,18 +388,18 @@ def test_projection_rejects_hostile_fields(monkeypatch, mutate):
 
     _policy(monkeypatch)
     payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
-    assert project_network_topology(payload, ip="8.8.8.8") is not None
+    assert project_network_topology(payload, ip=IP) is not None
     mutate(payload["network_topology"])
-    assert project_network_topology(payload, ip="8.8.8.8") is None
+    assert project_network_topology(payload, ip=IP) is None
 
 
 @pytest.mark.parametrize("endpoint", [
     {"value": None, "kind": "ip"},
     {"kind": "ip"},
-    {"value": "dns.google", "kind": "domain"},
-    {"value": "8.8.8.8", "kind": "domain"},
-    {"value": "8.8.8.8"},
-    {"value": "1.1.1.1", "kind": "ip"},
+    {"value": "example.net", "kind": "domain"},
+    {"value": IP, "kind": "domain"},
+    {"value": IP},
+    {"value": OTHER_IP, "kind": "ip"},
 ])
 def test_digest_requires_typed_bound_ip_endpoint(monkeypatch, endpoint):
     _policy(monkeypatch)
@@ -372,11 +415,11 @@ def test_projection_complete_has_no_nil_and_omission_downgrades(monkeypatch):
 
     _policy(monkeypatch)
     payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
-    projected = project_network_topology(payload, ip="8.8.8.8")
+    projected = project_network_topology(payload, ip=IP)
     assert projected["completeness"] == "complete"
     assert all(v is not None for k, v in projected["origins"][0].items())
     payload["network_topology"]["adjacent_omitted"] = 3
-    assert project_network_topology(payload, ip="8.8.8.8")["completeness"] == "partial"
+    assert project_network_topology(payload, ip=IP)["completeness"] == "partial"
 
 
 def test_attribution_topology_only_no_service_operator(monkeypatch):
@@ -384,11 +427,11 @@ def test_attribution_topology_only_no_service_operator(monkeypatch):
 
     _policy(monkeypatch)
     payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
-    att = build_endpoint_attribution("ip", "8.8.8.8", _hit(payload))
+    att = build_endpoint_attribution("ip", IP, _hit(payload))
     assert att["ips"] == [] and att["network_topology"]["provenance"] == "bgp_topology"
     text = json.dumps(att["network_topology"])
-    assert "8.8.8.8" not in text and "service_operator" not in text and "origin_network" not in text
+    assert IP not in text and "service_operator" not in text and "origin_network" not in text
     # Prefix not covering the endpoint, or non-hit status → no projection.
-    assert build_endpoint_attribution("ip", "1.1.1.1", _hit(payload)) is None
+    assert build_endpoint_attribution("ip", OTHER_IP, _hit(payload)) is None
     failed = {"bgp_topology": payload, "source_status": {"bgp_topology": {"status": "failed"}}}
-    assert build_endpoint_attribution("ip", "8.8.8.8", failed) is None
+    assert build_endpoint_attribution("ip", IP, failed) is None
