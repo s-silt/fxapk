@@ -25,23 +25,43 @@ VerificationStage = Literal["archive_open", "member_verification", "archive_clos
 VerificationReason = Literal["access_denied", "not_found", "io_error", "archive_contract_failed", "unknown"]
 
 
-class VerificationFailure(TypedDict):
-    """First failure observed at a command boundary, not an inferred internal cause."""
-
+class _VerificationFailureRequired(TypedDict):
     stage: VerificationStage
     reason: VerificationReason
     index_observed: bool
     all_members_verified: bool
 
 
+class VerificationFailure(_VerificationFailureRequired, total=False):
+    """First failure observed at a command boundary, not an inferred internal cause.
+
+    Optional keys appear only when observed on that exception itself: integer
+    ``errno``/``winerror`` codes and a validated relative archive ``member``.
+    """
+
+    errno: int
+    winerror: int
+    member: str
+
+
 class VerificationDiagnostic(TypedDict):
     first_failure: VerificationFailure
+
+
+def _safe_member(value: object) -> str | None:
+    try:
+        return _name(value)
+    except ArchiveError:
+        return None
 
 
 def _verification_failure(
     error: Exception, stage: VerificationStage, index_observed: bool, members_verified: bool,
 ) -> VerificationFailure:
     reason: VerificationReason = "unknown"
+    errno_code: object = None
+    winerror_code: object = None
+    member: str | None = None
     if isinstance(error, PermissionError):
         reason = "access_denied"
     elif isinstance(error, FileNotFoundError):
@@ -50,8 +70,23 @@ def _verification_failure(
         reason = "io_error"
     elif isinstance(error, ArchiveError):
         reason = "archive_contract_failed"
-    return {"stage": stage, "reason": reason, "index_observed": index_observed,
-            "all_members_verified": members_verified}
+    if isinstance(error, OSError):
+        # Numeric codes only; filename/strerror carry absolute paths. No member.
+        errno_code, winerror_code = error.errno, getattr(error, "winerror", None)
+    elif isinstance(error, ArchiveError):
+        details = error.details()
+        errno_code, winerror_code = details.get("errno"), details.get("winerror")
+        member = _safe_member(details.get("member"))
+    value: VerificationFailure = {"stage": stage, "reason": reason, "index_observed": index_observed,
+                                  "all_members_verified": members_verified}
+    # `type(...) is int` rejects bool and int subclasses with custom formatting.
+    if type(errno_code) is int:
+        value["errno"] = errno_code
+    if type(winerror_code) is int:
+        value["winerror"] = winerror_code
+    if member is not None:
+        value["member"] = member
+    return value
 
 
 def _failure(error: Exception, output: Path | None = None, prior: dict | None = None, *, diagnostic: VerificationDiagnostic | None = None) -> NoReturn:
