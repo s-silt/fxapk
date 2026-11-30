@@ -42,8 +42,8 @@ def test_equal_duplicates_merge_and_keep_every_location(tmp_path: Path) -> None:
     assert len(set(locations)) == 3
     assert by_evidence["ev-b"].evidence_locations[0].endswith("findings[1]:evidences[0]")
     assert build_inventory(case).fingerprint == inventory.fingerprint
-    exported = inventory.to_dict()["candidates"]
-    assert [len(row["evidence_locations"]) for row in exported] == [3, 1]
+    # Canonical on-disk rows keep the 1.0 shape; locations stay in memory.
+    assert all("evidence_locations" not in row for row in inventory.to_dict()["candidates"])
 
 
 @pytest.mark.parametrize("change", [{"severity": "high"}, {"extra_field": 1}])
@@ -246,9 +246,8 @@ def test_preparation_exposes_coalesced_locations(tmp_path: Path) -> None:
     # ordinary lead row keeps its legacy shape.
     assert sorted(by_id[r["candidate_id"]].evidence_id for r in rows) == ["ev-a", "ev-b"]
     assert all(len(r["locations"]) == 1 for r in rows)
-    exported = {row["evidence_id"]: row for row in inventory.to_dict()["candidates"]}
-    assert "evidence_locations" not in exported["ev-c"]
-    assert len(exported["ev-a"]["evidence_locations"]) == 1
+    assert all("evidence_locations" not in row for row in inventory.to_dict()["candidates"])
+    assert [len(c.evidence_locations) for c in inventory.candidates] == [1, 1, 1]
 
 
 def test_preparation_with_survey_lists_every_candidate_location(tmp_path: Path) -> None:
@@ -353,23 +352,26 @@ def test_blocked_gate_receipt_survives_projection_as_explicit_blocked(tmp_path: 
     assert "100.64.1.1" not in json.dumps(output)
 
 
-def test_blocked_receipt_without_survey_supersedes_retained_snapshot(tmp_path: Path) -> None:
+def test_blocked_receipt_without_survey_supersedes_retained_snapshot(tmp_path: Path, capsys) -> None:
     case_dir, _, survey = _case(tmp_path)
-    survey.update(status="partial", endpoints=[{
-        "ip": "100.64.1.1", "observations": [{"state": "established"}],
-    }])
-    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 1
+    survey["status"] = "partial"
+    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 0
     snapshot = case_dir / "phase2/survey.json"
     snapshot.write_bytes(b"{not json")  # retained older bytes must not be parsed
-    receipt_path = case_dir / "phase2/gate-receipt.json"
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    # Same-case bound receipt reissued without survey declarations.
-    del receipt["survey_sha256"]
-    del receipt["survey_assessment"]
-    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    # Stale inventory fingerprint in the materialized coverage triggers G3; decisions stay intact.
+    coverage_path = case_dir / "phase2/coverage.json"
+    coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
+    assert "inventory_fingerprint" in coverage and "decisions_sha256" in coverage
+    coverage["inventory_fingerprint"] = "0" * 64
+    coverage_path.write_text(json.dumps(coverage), encoding="utf-8")
+    capsys.readouterr()
+    assert main(["gate", "--case-dir", str(case_dir)]) == 1
+    assert "G3" in capsys.readouterr().err
+    receipt = json.loads((case_dir / "phase2/gate-receipt.json").read_text(encoding="utf-8"))
+    assert receipt["result"] == "BLOCKED"
+    assert "survey_sha256" not in receipt and "survey_assessment" not in receipt
     output = prepare_case_materials(case_dir)
     assert output["state"] == "blocked"
-    # BLOCKED preserved without claiming any new survey was supplied.
     assert output["survey"] == {"status": "not_supplied", "gate_result": "BLOCKED"}
     assert snapshot.read_bytes() == b"{not json"
 
@@ -415,3 +417,70 @@ def test_ambiguous_binding_label_is_never_a_verified_window(tmp_path: Path) -> N
     assessed = load_survey(_write(tmp_path, survey), inventory=build_inventory(case_dir), case_dir=case_dir)
     assert assessed.window_ref("w1") is None
     assert assessed.connections[0].capture_window == "w1"
+
+
+def test_complete_survey_with_unknown_row_is_partial_and_keeps_g10(tmp_path: Path, capsys) -> None:
+    case_dir, _, survey = _case(tmp_path)
+    survey["endpoints"] = [{"ip": "198.51.100.9:443", "observations": [
+        {"state": "unknown"}, {"state": "reset"},
+    ]}]
+    capsys.readouterr()
+    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 0
+    assert "HONEST_GAP[G10]" in capsys.readouterr().out
+    receipt = json.loads((case_dir / "phase2/gate-receipt.json").read_text(encoding="utf-8"))
+    assert receipt["survey_assessment"] == "partial"
+    assessed = load_survey(_write(tmp_path, survey), inventory=build_inventory(case_dir), case_dir=case_dir)
+    assert assessed.assessment == "partial" and not assessed.established_hosts
+    assert [(c.location, c.state) for c in assessed.connections] == [
+        ("endpoints[0].observations[0]", "unknown"), ("endpoints[0].observations[1]", "reset")]
+    projected = prepare_case_materials(case_dir)["survey"]
+    assert [row["row_ref"] for row in projected["connections"]] == [
+        "endpoints[0].observations[0]", "endpoints[0].observations[1]"]
+
+
+def test_complete_survey_with_supported_rows_stays_complete(tmp_path: Path, capsys) -> None:
+    case_dir, _, survey = _case(tmp_path)
+    survey["endpoints"] = [{"ip": "198.51.100.9:443", "observations": [
+        {"state": "reset"}, {"state": "syn_only"},
+    ]}]
+    capsys.readouterr()
+    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 0
+    assert "HONEST_GAP[G10]" not in capsys.readouterr().out
+    receipt = json.loads((case_dir / "phase2/gate-receipt.json").read_text(encoding="utf-8"))
+    assert receipt["survey_assessment"] == "complete"
+
+
+def test_triage_rerun_accepts_legacy_inventory_with_duplicate_evidence(tmp_path: Path) -> None:
+    from fxapk.commands.phase2 import _inventory_previous_sha256
+    from fxapk.core.phase2.chain import chain_link
+
+    case = tmp_path / "case"
+    write_verified_package(case, "pkg", findings=[
+        _finding([_ev("ev-a", file="a.java"), _ev("ev-a", file="a2.java")]),
+    ])
+    inventory = build_inventory(case)
+    assert not inventory.issues
+    assert len(inventory.candidates[0].evidence_locations) == 2
+    legacy_rows = [{k: v for k, v in vars(c).items() if k != "evidence_locations"}
+                   for c in inventory.candidates]
+    legacy_body = {
+        "schema_version": "1.0", "case_id": inventory.case_id,
+        "fingerprint": inventory.fingerprint,
+        "packages": [vars(p) for p in inventory.packages],
+        "candidates": legacy_rows, "issues": [],
+        "stats": {"package_count": 1, "candidate_count": 1, "blocker_count": 0},
+    }
+    envelope = chain_link("inventory", legacy_body,
+                          previous_sha256=_inventory_previous_sha256(case, inventory))
+    inventory_path = case / "phase2/inventory.json"
+    inventory_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_bytes = (json.dumps(envelope, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    inventory_path.write_bytes(legacy_bytes)
+    assert main(["triage", "--case-dir", str(case)]) == 0
+    assert main(["triage", "--case-dir", str(case)]) == 0
+    assert inventory_path.read_bytes() == legacy_bytes
+    # Genuine content change still fails closed.
+    changed = json.loads(legacy_bytes)
+    changed["candidates"][0]["display_value"] = "tampered"
+    inventory_path.write_text(json.dumps(changed, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    assert main(["triage", "--case-dir", str(case)]) != 0

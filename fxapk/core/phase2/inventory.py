@@ -156,13 +156,13 @@ class Phase1EvidenceInventory:
         }
 
     def _candidate_rows(self) -> list[dict[str, Any]]:
-        keep = self.location_candidate_ids()
+        # The on-disk 1.0 inventory is chain-bound and exact-object compared;
+        # its rows keep the historical shape.  evidence_locations live only on
+        # the in-memory candidates and the material-preparation output.
         rows = []
         for item in self.candidates:
             row = dict(vars(item))
-            if item.candidate_id not in keep:
-                # Legacy shape for ordinary single-occurrence rows.
-                del row["evidence_locations"]
+            del row["evidence_locations"]
             rows.append(row)
         return rows
 

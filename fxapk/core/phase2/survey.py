@@ -288,5 +288,9 @@ def load_survey(
     if complete and (not inventory.packages or observed != set(expected)
                      or captured_packages != {package.package_id for package in inventory.packages}):
         raise SurveyError("complete survey must cover every registered capture and package")
+    if complete and any(connection.state == "unknown" for connection in connections):
+        # Structural bindings are fully verified, but an unclassified
+        # observation is not evidence of anything: never claim completeness.
+        complete = False
     assessment = "complete" if complete else ("unassessed" if status == "unassessed" else "partial")
     return SurveyAssessment(frozenset(hosts), assessment, raw, connections, window_bindings)
