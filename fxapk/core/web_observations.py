@@ -155,6 +155,10 @@ _ROW_KEYS = frozenset(
         "closure_evaluated",
         "context_record",
         "manifest_sha256",
+        "request_emitted",
+        "response_body_obtained",
+        "apk_validation_passed",
+        "package_binding_proven",
     }
 )
 _ATTACHMENT_SCHEMA = "fxapk-web-observation-attachment/1"
@@ -172,6 +176,7 @@ def _unknown_row() -> dict[str, Any]:
         "async_count": 0,
         "action_count": 0,
         "gaps": [],
+        "evidence_states": project_evidence_states(None),
     }
 
 
@@ -238,6 +243,8 @@ def _project_row(item: object) -> dict[str, Any]:
         "async_count": counts["async_count"],
         "action_count": counts["action_count"],
         "gaps": gaps,
+        # Each state comes only from its own explicit field; never derived from another.
+        "evidence_states": project_evidence_states(item),
     }
 
 
@@ -288,3 +295,22 @@ def digest_web_observations(value: object) -> dict[str, Any]:
     except Exception:
         logger.error("web observation projection failed closed")
         return _unknown_document()
+
+
+_EVIDENCE_STATES = (
+    "request_emitted",
+    "response_body_obtained",
+    "apk_validation_passed",
+    "package_binding_proven",
+)
+
+
+def project_evidence_states(item: object) -> dict[str, str]:
+    """Four independent states: "yes" only for explicit True, "no" only for explicit
+    False, otherwise "unknown". No state is inferred from another."""
+    source = item if isinstance(item, dict) else {}
+    result: dict[str, str] = {}
+    for key in _EVIDENCE_STATES:
+        value = source.get(key)
+        result[key] = "yes" if value is True else "no" if value is False else "unknown"
+    return result
