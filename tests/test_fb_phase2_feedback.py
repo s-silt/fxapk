@@ -266,6 +266,26 @@ def test_preparation_distinguishes_declared_but_unavailable_snapshot(tmp_path: P
     assert output["survey"] == {"status": "blocked", "reason": "survey_snapshot_unavailable"}
 
 
+def test_rerun_gate_without_survey_supersedes_retained_snapshot(tmp_path: Path) -> None:
+    case_dir, _, survey = _case(tmp_path)
+    survey["status"] = "partial"
+    assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 0
+    assert main(["gate", "--case-dir", str(case_dir)]) == 0
+    receipt_path = case_dir / "phase2/gate-receipt.json"
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert "survey_sha256" not in receipt and "survey_assessment" not in receipt
+    snapshot = case_dir / "phase2/survey.json"
+    snapshot.write_bytes(b"{not json")  # stale bytes must not even be parsed
+    output = prepare_case_materials(case_dir)
+    assert "survey" not in output
+    assert snapshot.read_bytes() == b"{not json"
+    receipt["inventory_fingerprint"] = "a" * 64
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert prepare_case_materials(case_dir)["survey"] == {
+        "status": "blocked", "reason": "survey_snapshot_undeclared"}
+    assert snapshot.read_bytes() == b"{not json"
+
+
 def test_preparation_rejects_linked_survey_snapshot(tmp_path: Path) -> None:
     case_dir, _, survey = _case(tmp_path)
     survey["status"] = "partial"

@@ -114,11 +114,15 @@ def _survey_projection(case_dir: Path, inventory: Any, evidence_values: str) -> 
         # A declaration without the snapshot is unavailable evidence, not absence.
         return ({"status": "blocked", "reason": "survey_snapshot_unavailable"} if declared
                 else {"status": "not_supplied"})
+    bound = (receipt.get("schema_version") == GATE_RECEIPT_SCHEMA_VERSION
+             and receipt.get("case_id") == inventory.case_id
+             and receipt.get("inventory_fingerprint") == inventory.fingerprint)
+    # A bound fresh receipt without a survey supersedes a retained older
+    # snapshot; it is left on disk untouched and never parsed.
     if not declared:
-        return {"status": "blocked", "reason": "survey_snapshot_undeclared"}
-    if (receipt.get("schema_version") != GATE_RECEIPT_SCHEMA_VERSION
-            or receipt.get("case_id") != inventory.case_id
-            or receipt.get("inventory_fingerprint") != inventory.fingerprint):
+        return ({"status": "not_supplied"} if bound
+                else {"status": "blocked", "reason": "survey_snapshot_undeclared"})
+    if not bound:
         return {"status": "blocked", "reason": "survey_receipt_unbound"}
     try:
         assessed: SurveyAssessment = load_survey(snapshot, inventory=inventory, case_dir=case_dir)
