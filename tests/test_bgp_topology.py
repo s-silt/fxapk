@@ -110,7 +110,7 @@ def _routes(asns=("AS15169",), prefix=PREFIX, neighbours=None, fail=(), irr_rout
         bt.NETWORK_INFO_URL: {"status": "ok", "data": {"prefix": prefix, "asns": list(asns)},
                               "time": "2026-11-30T10:00:00"},
         bt.ROUTING_CONSISTENCY_URL: {"status": "ok", "data": {"routes": irr_routes,
-                                                              "query_time": "2026-11-30T08:00:00"}},
+                                                              "query_endtime": "2026-11-30T08:00:00"}},
         bt.ASN_NEIGHBOURS_URL: {"status": "ok", "data": {"neighbours": neighbours,
                                                          "query_endtime": "2026-11-30T09:00:00"}},
         bt.RPKI_URL: {"status": "ok", "data": {"status": "valid"}},
@@ -146,7 +146,9 @@ def test_success_separates_observed_upstream_from_uncertain(monkeypatch):
     session = _Session(_routes()[0])
     result = bt.BgpTopologyEnricher(session).enrich(_ep())
     topo = result.data["network_topology"]
-    assert result.ok and topo["completeness"] == "complete", topo["missing"]
+    # network-info 没有文档化的路由观测时间（信封 time 不算）：唯一缺口是它，其余各腿齐全。
+    assert result.ok and topo["completeness"] == "partial"
+    assert topo["missing"] == ["network_info:observed_at_unknown"] and topo["observed_at"] is None
     assert topo["prefix"] == PREFIX and topo["origin_asns"] == [15169]
     row = topo["origins"][0]
     assert row["upstream_transit"]["observed_upstream"] == [174, 3356]
@@ -373,6 +375,42 @@ def test_digest_projection_bounded_and_redacted(monkeypatch):
     assert "service_operator" not in text
 
 
+def _complete_topology():
+    """Synthetic, genuinely complete payload: known observation time, no missing legs."""
+    at = "2026-11-30T00:00:00Z"
+
+    def presence(count):
+        return {"count": count}
+
+    return {"network_topology": {
+        "prefix": PREFIX,
+        "classification": "observed_route",
+        "source": "ripestat+peeringdb",
+        "completeness": "complete",
+        "origin_asns": [15169],
+        "multiple_origins": False,
+        "origins_truncated": False,
+        "origins": [{
+            "asn": 15169,
+            "upstream_transit": {"observed_upstream": [174, 3356], "upstream_truncated": False,
+                                 "uncertain_count": 0, "observed_at": at},
+            "rpki": "valid",
+            "irr": {"state": "matched", "in_bgp": True, "in_whois": True, "irr_sources": ["RADB"],
+                    "other_sources": 0, "malformed_rows": 0, "observed_at": at},
+            "facilities": presence(2),
+            "exchanges": presence(1),
+        }],
+        "adjacent_presence": [
+            {"asn": asn, "relation": "observed_adjacent_upstream", "verification": "observed_not_verified",
+             "facilities": presence(2), "exchanges": presence(1)}
+            for asn in (174, 3356)
+        ],
+        "adjacent_omitted": 0,
+        "missing": [],
+        "observed_at": at,
+    }}
+
+
 @pytest.mark.parametrize("mutate", [
     lambda t: t["origins"][0].__setitem__("rpki", "valid" + "A" * 500),
     lambda t: t["origins"][0]["facilities"].__setitem__("count", 10 ** 9),
@@ -395,12 +433,13 @@ def test_digest_projection_bounded_and_redacted(monkeypatch):
     lambda t: t["adjacent_presence"][0].__setitem__("asn", 64500),           # not an observed upstream
     lambda t: t["adjacent_presence"][1].__setitem__("asn", t["adjacent_presence"][0]["asn"]),
 ])
-def test_projection_rejects_hostile_fields(monkeypatch, mutate):
+def test_projection_rejects_hostile_fields(mutate):
     from fxapk.attribution.models import project_network_topology
 
-    _policy(monkeypatch)
-    payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
-    assert project_network_topology(payload, ip=IP) is not None
+    payload = _complete_topology()
+    baseline = project_network_topology(payload, ip=IP)
+    assert baseline is not None and baseline["completeness"] == "complete"
+    assert baseline["missing_count"] == 0 and baseline["observed_at"] == "2026-11-30T00:00:00Z"
     mutate(payload["network_topology"])
     assert project_network_topology(payload, ip=IP) is None
 
@@ -427,6 +466,10 @@ def test_projection_complete_has_no_nil_and_omission_downgrades(monkeypatch):
 
     _policy(monkeypatch)
     payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
+    assert project_network_topology(payload, ip=IP)["completeness"] == "partial"
+    # 合成：显式提供一个有效的路由观测时间且无缺口时，投影才可为 complete。
+    topo = payload["network_topology"]
+    topo.update(completeness="complete", missing=[], observed_at="2026-11-30T10:00:00")
     projected = project_network_topology(payload, ip=IP)
     assert projected["completeness"] == "complete"
     assert all(v is not None for k, v in projected["origins"][0].items())
@@ -490,7 +533,7 @@ def test_per_leg_times_and_missing_time(monkeypatch):
     _policy(monkeypatch)
     payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
     projected = project_network_topology(payload, ip=IP)
-    assert projected["observed_at"] == "2026-11-30T10:00:00"
+    assert projected["observed_at"] is None and projected["completeness"] == "partial"
     assert projected["origins"][0]["upstream_observed_at"] == "2026-11-30T09:00:00"
     assert projected["origins"][0]["irr"]["observed_at"] == "2026-11-30T08:00:00"
     table, _ = _routes()
@@ -498,6 +541,43 @@ def test_per_leg_times_and_missing_time(monkeypatch):
     topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
     assert topo["origins"][0]["upstream_transit"]["observed_at"] is None
     assert topo["completeness"] == "partial" and "AS15169:upstream_transit:observed_at_unknown" in topo["missing"]
+
+
+def test_envelope_time_never_becomes_observed_at(monkeypatch):
+    _policy(monkeypatch)
+    envelope = "2026-11-30T10:00:00"
+    legs = (bt.ROUTING_CONSISTENCY_URL, bt.ASN_NEIGHBOURS_URL)
+    table, _ = _routes()
+    # 只有信封 time / 非文档化 data 字段：两条腿都无法确立观测时间 + partial。
+    for url in (bt.NETWORK_INFO_URL, *legs):
+        table[url]["time"] = envelope
+        table[url]["data"].pop("query_endtime", None)
+        table[url]["data"].pop("query_time", None)
+        table[url]["data"]["latest_time"] = envelope
+    topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
+    row = topo["origins"][0]
+    assert topo["observed_at"] is None and topo["completeness"] == "partial"
+    assert row["upstream_transit"]["observed_at"] is None and row["irr"]["observed_at"] is None
+    assert {"network_info:observed_at_unknown", "irr:observed_at_unknown",
+            "AS15169:upstream_transit:observed_at_unknown"} <= set(topo["missing"])
+    # 文档化 data.query_time（ASN Neighbours 5.0 / Routing Consistency 1.1）可用；network-info 仍未知。
+    for url, value in zip(legs, ("2026-11-29T08:00:00", "2026-11-29T09:00:00")):
+        table[url]["data"]["query_time"] = value
+    table[bt.NETWORK_INFO_URL]["data"]["query_time"] = "2026-11-29T07:00:00"
+    table[bt.NETWORK_INFO_URL]["data"]["query_endtime"] = "2026-11-29T07:00:00"
+    topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
+    row = topo["origins"][0]
+    assert row["irr"]["observed_at"] == "2026-11-29T08:00:00"
+    assert row["upstream_transit"]["observed_at"] == "2026-11-29T09:00:00"
+    assert topo["observed_at"] is None and topo["missing"] == ["network_info:observed_at_unknown"]
+    # 文档化 data.query_endtime（legacy）优先于 query_time。
+    for url, value in zip(legs, ("2026-11-28T08:00:00", "2026-11-28T09:00:00")):
+        table[url]["data"]["query_endtime"] = value
+    topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
+    row = topo["origins"][0]
+    assert row["irr"]["observed_at"] == "2026-11-28T08:00:00"
+    assert row["upstream_transit"]["observed_at"] == "2026-11-28T09:00:00"
+    assert topo["observed_at"] is None and topo["missing"] == ["network_info:observed_at_unknown"]
 
 
 def test_zone_id_rejected_before_request_and_projection(monkeypatch):

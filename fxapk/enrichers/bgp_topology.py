@@ -110,11 +110,10 @@ def _time(raw: object) -> str | None:
     return None
 
 
-def _observed_at(payload: dict[str, Any], data: dict[str, Any]) -> str | None:
-    for raw in (data.get("query_endtime"), data.get("query_time"), payload.get("time")):
-        if (value := _time(raw)) is not None:
-            return value
-    return None
+def _observed_at(data: dict[str, Any]) -> str | None:
+    """仅供 ASN Neighbours / Routing Consistency 两条腿：先取文档化的 data.query_endtime，
+    再取文档化的 data.query_time（5.0 / 1.1）；信封 ``time`` 等其他字段不是路由观测时间。"""
+    return _time(data.get("query_endtime")) or _time(data.get("query_time"))
 
 
 def _origin_of(url: str) -> str:
@@ -171,7 +170,7 @@ class BgpTopologyEnricher(BaseEnricher):
 
     # ------------------------------------------------------------------ 解析
     def _neighbours(self, asn: int, used: list[int]) -> dict[str, Any]:
-        payload, data = self._ripestat(ASN_NEIGHBOURS_URL, {"resource": f"AS{asn}"}, used)
+        _payload, data = self._ripestat(ASN_NEIGHBOURS_URL, {"resource": f"AS{asn}"}, used)
         raw = data.get("neighbours")
         if not isinstance(raw, list):
             raise ProviderResponseError("unexpected_shape")
@@ -198,7 +197,7 @@ class BgpTopologyEnricher(BaseEnricher):
             "observed_upstream": sorted(upstream),
             "upstream_truncated": truncated,
             "uncertain_count": min(uncertain, 10000),
-            "observed_at": _observed_at(payload, data),
+            "observed_at": _observed_at(data),
         }
 
     def _rpki(self, asn: int, prefix: str, used: list[int]) -> str:
@@ -214,11 +213,11 @@ class BgpTopologyEnricher(BaseEnricher):
         返回 (每 origin 结果, 畸形行数, 行被截断)。受畸形行影响或无法确定绑定时，未匹配 origin 记
         ``unknown``（不是 not_listed），已确认的精确匹配保留。
         """
-        payload, data = self._ripestat(ROUTING_CONSISTENCY_URL, {"resource": prefix}, used)
+        _payload, data = self._ripestat(ROUTING_CONSISTENCY_URL, {"resource": prefix}, used)
         routes = data.get("routes")
         if not isinstance(routes, list):
             raise ProviderResponseError("unexpected_shape")
-        observed_at = _observed_at(payload, data)
+        observed_at = _observed_at(data)
         result = {asn: {"state": "not_listed", "in_bgp": None, "in_whois": None, "irr_sources": [],
                         "other_sources": 0, "malformed_rows": 0, "observed_at": observed_at} for asn in origins}
         malformed = 0
@@ -310,7 +309,7 @@ class BgpTopologyEnricher(BaseEnricher):
 
         used = [0]
         try:
-            payload, data = self._ripestat(NETWORK_INFO_URL, {"resource": str(ip)}, used)
+            _payload, data = self._ripestat(NETWORK_INFO_URL, {"resource": str(ip)}, used)
             raw_prefix = data.get("prefix")
             raw_asns = data.get("asns")
             if raw_prefix in (None, "") and raw_asns in (None, []):
@@ -342,9 +341,9 @@ class BgpTopologyEnricher(BaseEnricher):
         prefix = str(network)
         queried = origins[:MAX_ORIGINS]
         missing: list[str] = []
-        observed_at = _observed_at(payload, data)
-        if observed_at is None:
-            missing.append("network_info:observed_at_unknown")
+        # network-info 文档只给出 RISwhois 快照的 prefix/asns，没有路由观测时间：如实记为未知。
+        observed_at = None
+        missing.append("network_info:observed_at_unknown")
         if origins_scan_truncated:
             missing.append("origins:scan_truncated")
         try:
