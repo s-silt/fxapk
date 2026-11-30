@@ -454,6 +454,12 @@ jobs:
           # test_root_exit_reclaims_tree_before_waiting_for_inherited_pipe[uncapped] 报 POSIX
           # ownership_scan / environ / AccessDenied（tree_state_unverified）。[capped] 与 [uncapped] 走同一条
           # run_owned 真实 POSIX 进程表所有权扫描，只差输出流上限，故两者一并移入串行；无法读取的 PID 未被识别。
+          # master 0d3d3ee：#256 push CI 46376614055 本关并行阶段
+          # test_import_keeps_dynamic_evidence_and_hides_non_lead_query_text 在 query_apk 处报 provider_unavailable；
+          # #257 push CI 46379322109 本关并行阶段 test_descendants_after_root_exit_force_killed 报
+          # termination_complete false / tree_state_unverified（fixture 已核实子进程 exited_or_zombie）。两者首个共同
+          # 观察均为 POSIX ownership_scan / environ / AccessDenied，且各在不同 xdist worker 上运行。具体是哪个进程
+          # 不可读尚未确定，不认定 xdist 为因果；仅作可操作的隔离，移入本串行阶段各跑一次，不跳过、不重试、不放宽。
           recovery_nodes=(
             "tests/test_recovery_pipeline.py::test_execution_budgets_and_missing_environment_fail_explicitly[010000d4-system_instruction_unsupported]"
             "tests/test_recovery_pipeline.py::test_execution_budgets_and_missing_environment_fail_explicitly[000040f9c0035fd6-emulation_fault]"
@@ -461,6 +467,8 @@ jobs:
             "tests/test_evidence_archive.py::test_archive_apk_real_offline_pipeline_preserves_hash_and_reports_storage"
             "tests/test_proctree.py::test_root_exit_reclaims_tree_before_waiting_for_inherited_pipe[capped]"
             "tests/test_proctree.py::test_root_exit_reclaims_tree_before_waiting_for_inherited_pipe[uncapped]"
+            "tests/test_dex_query_import.py::test_import_keeps_dynamic_evidence_and_hides_non_lead_query_text"
+            "tests/test_proctree.py::test_descendants_after_root_exit_force_killed"
           )
           recovery_deselect=()
           for node in "${recovery_nodes[@]}"; do
@@ -497,6 +505,8 @@ jobs:
               ("tests.test_evidence_archive", "test_archive_apk_real_offline_pipeline_preserves_hash_and_reports_storage"),
               ("tests.test_proctree", f"{root_exit}[capped]"),
               ("tests.test_proctree", f"{root_exit}[uncapped]"),
+              ("tests.test_dex_query_import", "test_import_keeps_dynamic_evidence_and_hides_non_lead_query_text"),
+              ("tests.test_proctree", "test_descendants_after_root_exit_force_killed"),
           ]
           assert sorted((case.get("classname", ""), case.get("name", "")) for case in serial) == sorted(expected) and all(
               len(case) == 0 for case in serial
