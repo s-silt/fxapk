@@ -67,10 +67,6 @@ class _LocationBudget:
         self.exhausted = False
 
 
-class _LocationBudgetExceeded(Exception):
-    pass
-
-
 @dataclass(frozen=True)
 class InventoryIssue:
     code: str
@@ -331,7 +327,8 @@ def _append_candidate(
     if existing is not None:
         # Same public identity seen again: keep the extra origin, never a second
         # row.  Locations accumulate in a list and are frozen once per report.
-        _reserve_location(inv, limits, location, budget)
+        if not _reserve_location(inv, limits, location, budget):
+            return False
         existing[1].append(location)
         return True
     if len(inv.candidates) >= limits.max_total_candidates:
@@ -343,7 +340,8 @@ def _append_candidate(
                 "raise the reviewed limit deliberately or split the case package",
             ))
         return False
-    _reserve_location(inv, limits, location, budget)
+    if not _reserve_location(inv, limits, location, budget):
+        return False
     index[candidate.candidate_id] = (len(inv.candidates), [location])
     inv.candidates.append(candidate)
     return True
@@ -354,7 +352,7 @@ def _reserve_location(
     limits: InventoryLimits,
     location: str,
     budget: _LocationBudget,
-) -> None:
+) -> bool:
     """Count one retained location; on excess block once and stop collecting."""
     if budget.used >= limits.max_total_evidence_locations:
         if not budget.exhausted:
@@ -365,8 +363,9 @@ def _reserve_location(
                 f"evidence location count exceeds {limits.max_total_evidence_locations}",
                 "raise the reviewed limit deliberately or split the case package",
             ))
-        raise _LocationBudgetExceeded
+        return False
     budget.used += 1
+    return True
 
 
 def _freeze_locations(inv: Phase1EvidenceInventory, index: dict[str, tuple[int, list[str]]]) -> None:
@@ -394,8 +393,6 @@ def _collect_report_candidates(
     try:
         _collect_parents(inv, package_id, manifest_sha256, report, report_relpath,
                          location, limits, seen_parent, candidate_index, budget)
-    except _LocationBudgetExceeded:
-        pass
     finally:
         _freeze_locations(inv, candidate_index)
 
@@ -495,11 +492,12 @@ def _collect_parents(
                 ))
                 continue
             if not evidences:
-                _append_candidate(inv, limits, ReviewCandidate(
+                if not _append_candidate(inv, limits, ReviewCandidate(
                     candidate_id(package_id, collection, parent_id, _PARENT_SENTINEL, _PARENT_SCOPE),
                     package_id, collection, parent_id, _PARENT_SENTINEL, _PARENT_SCOPE,
                     False, manifest_sha256, report_relpath, display_value=display,
-                ), item_location, candidate_index, budget)
+                ), item_location, candidate_index, budget) and budget.exhausted:
+                    return
                 continue
             for evidence_index, evidence in enumerate(evidences):
                 evidence_location = f"{item_location}:{field_name}[{evidence_index}]"
@@ -533,11 +531,12 @@ def _collect_parents(
                 # evidence_id+scope is the public evidence identity.  A merged
                 # report may preserve several coordinates/snippets for that same
                 # observation; Phase2 reviews it once and keeps every location.
-                _append_candidate(inv, limits, ReviewCandidate(
+                if not _append_candidate(inv, limits, ReviewCandidate(
                     candidate_id(package_id, collection, parent_id, evidence_id, scope),
                     package_id, collection, parent_id, evidence_id, scope,
                     True, manifest_sha256, report_relpath, display_value=display,
-                ), evidence_location, candidate_index, budget)
+                ), evidence_location, candidate_index, budget) and budget.exhausted:
+                    return
 
 
 def _inventory_fingerprint(inv: Phase1EvidenceInventory) -> str:
