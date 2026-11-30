@@ -41,6 +41,32 @@ def test_gap_summary_counts_final_gaps_by_safe_category():
     assert set(recovery.summarize_gaps(RECORDS)) <= recovery.GAP_CATEGORY_NAMES
 
 
+def test_gap_summary_and_coverage_ignore_unselected_legacy_providers():
+    from fxapk.core.enrichment_coverage import CONTRACTS, build_coverage
+    from fxapk.enrichers.infrastructure import DnsRecordsEnricher
+    from tests.test_enrichment_repairs import Session
+
+    session = Session({'Status': 0, 'Answer': []})
+    dns = DnsRecordsEnricher(session=session)
+    contracts = {'dns_records': CONTRACTS['dns_records']} if 'dns_records' in CONTRACTS else {}
+    legacy = rec(A, 'internetdb', 'failed', 'timeout')  # historical, not selected now
+    unscoped = {'target': A.value, 'kind': A.kind,
+                'source_status': {'threatbook': {'status': 'skipped'}}}
+    current = {**rec(A, 'dns_records', 'no_record'), 'source_contracts': contracts}
+    ledger = [legacy, unscoped, current]
+    coverage = build_coverage([A], [dns], ledger, {}, case_id='case-1')
+    assert coverage['coverage_complete'] is True and coverage['unresolved_cells'] == 0
+    selected = frozenset(coverage['providers'])
+    assert recovery.summarize_gaps(ledger, provider_names=selected) == {}
+    # Without the selection filter the legacy timeout would leak.
+    assert recovery.summarize_gaps(ledger) != {}
+
+    # A real gap on the chosen provider still counts.
+    failing = ledger + [{**rec(A, 'dns_records', 'failed', 'timeout'), 'source_contracts': contracts}]
+    assert recovery.summarize_gaps(failing, provider_names=selected) == {'timeout': 1}
+    assert session.calls == []
+
+
 def test_recheck_selects_only_recorded_gaps_deduplicated_and_within_budget(monkeypatch):
     calls = []
 
@@ -571,3 +597,102 @@ def test_records_without_ledger_refuses_to_write_end_and_blocks_recheck(tmp_path
         code, summary = _recheck(tmp_path, monkeypatch, working, *extra)
         assert code == 2 and summary['recheck_blocked'] == 'reservation_ledger_unverified'
     assert working.calls == []
+
+
+def test_same_case_changed_targets_with_overlap_refuses_without_network_and_preserves_recheck(
+    tmp_path, monkeypatch
+):
+    import json
+    from typer.testing import CliRunner
+    from fxapk import cli
+    from fxapk.enrichers.infrastructure import DnsRecordsEnricher
+    from tests.test_enrichment_repairs import Session
+
+    _seed_failed_first_run(tmp_path, monkeypatch)
+    journal_before = _journal(tmp_path).read_bytes()
+    budget_before = (tmp_path / 'out' / 'enrichment-budget.json').read_bytes()
+
+    changed = tmp_path / 'targets_changed.txt'
+    changed.write_text('a.example.test\nc.example.test\n', encoding='utf-8')
+    session = Session({'Status': 0, 'Answer': []})
+    monkeypatch.setattr('fxapk.core.registry.discover_enrichers',
+                        lambda: [DnsRecordsEnricher(session=session)])
+    result = CliRunner().invoke(
+        cli.app,
+        ['enrich', 'batch', '--targets', str(changed), '--out', str(tmp_path / 'out'),
+         '--no-dry-run', '--case-id', 'case-1'],
+    )
+    summary = json.loads(result.output) if result.output.strip().startswith('{') else {}
+    assert result.exit_code == 2
+    assert summary.get('blocked') == 'budget_scope_mismatch'
+    assert '新的输出目录' in summary.get('error', '')
+    assert session.calls == []
+    assert _journal(tmp_path).read_bytes() == journal_before
+    assert (tmp_path / 'out' / 'enrichment-budget.json').read_bytes() == budget_before
+
+    # Original recheck with original targets remains intact.
+    recheck_session = Session({'Status': 0, 'Answer': []})
+    code, recheck_summary = _recheck(tmp_path, monkeypatch, recheck_session)
+    assert code == 0 and recheck_summary['recheck_planned_pairs'] == 1
+    assert recheck_session.calls == []
+
+
+def test_same_case_changed_providers_refuses_without_network_and_preserves_recheck(
+    tmp_path, monkeypatch
+):
+    from fxapk.enrichers.infrastructure import DnsRecordsEnricher, InternetDbEnricher
+    from tests.test_enrichment_repairs import Session
+
+    _seed_failed_first_run(tmp_path, monkeypatch)
+    journal_before = _journal(tmp_path).read_bytes()
+    budget_before = (tmp_path / 'out' / 'enrichment-budget.json').read_bytes()
+
+    dns_session = Session({'Status': 0, 'Answer': []})
+    http_session = Session({'ip': '8.8.8.8', 'ports': []})
+    monkeypatch.setattr(
+        'fxapk.core.registry.discover_enrichers',
+        lambda: [DnsRecordsEnricher(session=dns_session), InternetDbEnricher(session=http_session)],
+    )
+    from typer.testing import CliRunner
+    import json
+    from fxapk import cli
+
+    result = CliRunner().invoke(
+        cli.app,
+        ['enrich', 'batch', '--targets', str(tmp_path / 'targets.txt'),
+         '--out', str(tmp_path / 'out'), '--no-dry-run', '--case-id', 'case-1',
+         '--providers', 'dns_records,internetdb'],
+    )
+    summary = json.loads(result.output) if result.output.strip().startswith('{') else {}
+    assert result.exit_code == 2
+    assert summary.get('blocked') == 'budget_scope_mismatch'
+    assert '新的输出目录' in summary.get('error', '')
+    assert dns_session.calls == [] and http_session.calls == []
+    assert _journal(tmp_path).read_bytes() == journal_before
+    assert (tmp_path / 'out' / 'enrichment-budget.json').read_bytes() == budget_before
+
+    recheck_session = Session({'Status': 0, 'Answer': []})
+    code, recheck_summary = _recheck(tmp_path, monkeypatch, recheck_session)
+    assert code == 0 and recheck_summary['recheck_planned_pairs'] == 1
+    assert recheck_session.calls == []
+
+
+def test_journal_stat_oserror_fails_closed_without_network(tmp_path, monkeypatch):
+    from pathlib import Path
+    from tests.test_enrichment_repairs import Session
+
+    _seed_failed_first_run(tmp_path, monkeypatch)
+    real_stat = Path.stat
+
+    def flaky_stat(self, *args, **kwargs):
+        if self.name == recovery.RESERVATIONS_NAME:
+            raise PermissionError('synthetic stat failure')
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'stat', flaky_stat)
+    session = Session({'Status': 0, 'Answer': []})
+    code, summary = _cli(tmp_path, monkeypatch, recovery_dns(session),
+                         '--no-dry-run', '--case-id', 'case-1')
+    assert code == 2
+    assert summary.get('blocked') == 'reservation_journal_unreadable'
+    assert session.calls == []

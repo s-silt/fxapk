@@ -383,8 +383,9 @@ def _run_batch(
             summary["completed_with_gaps"] = bool(summary.get("completed_with_gaps")) or not coverage["response_archive_complete"]
         coverage["target_list_sha256"] = target_sha
         target_keys = {(target.value, target.kind) for target in targets}
-        gap_categories = _recovery.summarize_gaps([record for record in scan.records
-                                                   if (record.get("target"), record.get("kind")) in target_keys])
+        gap_categories = _recovery.summarize_gaps(
+            [record for record in scan.records if (record.get("target"), record.get("kind")) in target_keys],
+            provider_names=frozenset(coverage["providers"]))
         coverage["gap_categories"] = gap_categories
         coverage["gap_total"] = sum(gap_categories.values())
         summary["gap_categories"] = gap_categories
@@ -669,19 +670,38 @@ def _run_batch(
     run_journal = destination / _recovery.RESERVATIONS_NAME
     run_binding: dict[str, str] | None = None
     run_id = ""
-    if case_id and run_journal.exists():
-        run_loaded = _load_approved_budget(
-            budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
-        if run_loaded is not None:
-            from uuid import uuid4
+    try:
+        run_journal.stat()
+        journal_exists = True
+    except FileNotFoundError:
+        journal_exists = False
+    except OSError as exc:
+        summary["dry_run"] = False
+        summary["blocked"] = "reservation_journal_unreadable"
+        summary["error"] = f"无法确认预留日志状态，未发送请求：{type(exc).__name__}"
+        _print(summary)
+        raise typer.Exit(2) from exc
+    if journal_exists:
+        run_loaded = (
+            _load_approved_budget(
+                budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
+            if case_id else None
+        )
+        if run_loaded is None:
+            summary["dry_run"] = False
+            summary["blocked"] = "budget_scope_mismatch"
+            summary["error"] = "输出目录已存在预留日志，但当前案件、目标清单、来源或预算记录不匹配；未发送请求，请改用新的输出目录。"
+            _print(summary)
+            raise typer.Exit(2)
+        from uuid import uuid4
 
-            run_binding = _recovery.budget_binding(case_id, target_sha, run_loaded[1])
-            run_id = uuid4().hex
-            try:
-                _recovery.append_normal_run_event(run_journal, run_binding, "begin", run_id)
-            except OSError as exc:
-                typer.echo(f"预留日志写入失败，未发送请求：{type(exc).__name__}", err=True)
-                raise typer.Exit(2) from exc
+        run_binding = _recovery.budget_binding(case_id, target_sha, run_loaded[1])
+        run_id = uuid4().hex
+        try:
+            _recovery.append_normal_run_event(run_journal, run_binding, "begin", run_id)
+        except OSError as exc:
+            typer.echo(f"预留日志写入失败，未发送请求：{type(exc).__name__}", err=True)
+            raise typer.Exit(2) from exc
     try:
         if recover_transient:
             records = _recovery.enrich_with_recovery(

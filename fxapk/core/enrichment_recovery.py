@@ -10,7 +10,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -145,10 +145,18 @@ def _final_states(records: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str, 
     return states
 
 
-def summarize_gaps(records: Sequence[Mapping[str, Any]]) -> dict[str, int]:
-    """Count explicit unresolved gaps (failed/skipped final states) by safe category."""
+def summarize_gaps(
+    records: Sequence[Mapping[str, Any]], provider_names: Collection[str] | None = None,
+) -> dict[str, int]:
+    """Count explicit unresolved gaps (failed/skipped final states) by safe category.
+
+    ``provider_names`` limits the count to the currently selected providers so
+    historical providers in a shared ledger do not leak into this run's totals.
+    """
     counts: dict[str, int] = {}
-    for state in _final_states(records).values():
+    for (_, _, provider), state in _final_states(records).items():
+        if provider_names is not None and provider not in provider_names:
+            continue
         status = state.get("status")
         if isinstance(status, str) and status in _GAP_STATUSES:
             category = gap_category(state.get("error_type"))
