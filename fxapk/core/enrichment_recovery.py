@@ -286,13 +286,15 @@ def targeted_recheck(
 # Durable recheck reservations. The approved budget file is an unsigned local
 # record: matching hashes prove local consistency only, never external authority.
 RESERVATION_SCHEMA = "enrichment-recheck-reservation-1"
-RESERVATION_JOURNAL_SCHEMA = "enrichment-recheck-journal-1"
+RESERVATION_JOURNAL_SCHEMA = "enrichment-recheck-journal-2"
+NORMAL_RUN_SCHEMA = "enrichment-normal-run-1"
 RESERVATIONS_NAME = "enrichment-recheck-reservations.ndjson"
 RESERVATION_MAX_BYTES = 4 * 1024 * 1024
 LOCK_NAME = "enrichment.lock"
 LOCK_TIMEOUT_SECONDS = 30.0
 _RESERVATION_KEYS = frozenset({"schema", "reservation_id", "case_id", "target_list_sha256", "budget_sha256",
                                "target", "kind", "provider", "units"})
+_NORMAL_RUN_KEYS = frozenset({"schema", "event", "run_id", "case_id", "target_list_sha256", "budget_sha256"})
 
 
 class ReservationError(ValueError):
@@ -377,7 +379,13 @@ def init_reservation_journal(path: Path, binding: Mapping[str, str]) -> None:
 def load_reservations(
     path: Path, binding: Mapping[str, str], enrichers: Sequence[object],
 ) -> list[dict[str, Any]]:
-    """Journal must exist with a matching header; missing, blank or uncertain raises (fail closed)."""
+    """Journal must exist with a matching header; missing, blank or uncertain raises (fail closed).
+
+    Ordinary network-capable runs bracket their spend with ``begin``/``end`` events.
+    Any begin without its matching end (interrupted before the spend ledger was
+    persisted) leaves spend unaccounted for, so the whole journal stays unverified
+    forever; later events never bless it.
+    """
     try:
         raw = read_bytes_bounded(path, RESERVATION_MAX_BYTES)
     except FileNotFoundError as exc:
@@ -397,12 +405,31 @@ def load_reservations(
         raise ReservationError("reservation_journal_unverified")
     names = {str(getattr(e, "name", "")) for e in enrichers}
     seen: set[str] = set()
+    runs_seen: set[str] = set()
+    open_run: str | None = None
+    uncertain = False
     out: list[dict[str, Any]] = []
     for line in lines[1:]:
         try:
             item = json.loads(line)
         except ValueError as exc:
             raise ReservationError("reservation_ledger_corrupt") from exc
+        if isinstance(item, dict) and item.get("schema") == NORMAL_RUN_SCHEMA:
+            if (set(item) != _NORMAL_RUN_KEYS
+                    or any(item[key] != value for key, value in binding.items())
+                    or not isinstance(item["run_id"], str) or not item["run_id"]
+                    or not isinstance(item["event"], str) or item["event"] not in {"begin", "end"}):
+                raise ReservationError("reservation_ledger_unverified")
+            if item["event"] == "begin":
+                if open_run is not None or item["run_id"] in runs_seen:
+                    uncertain = True
+                open_run = item["run_id"]
+                runs_seen.add(item["run_id"])
+            elif open_run != item["run_id"]:
+                uncertain = True
+            else:
+                open_run = None
+            continue
         if (not isinstance(item, dict) or set(item) != _RESERVATION_KEYS
                 or item["schema"] != RESERVATION_SCHEMA
                 or any(item[key] != value for key, value in binding.items())
@@ -413,7 +440,31 @@ def load_reservations(
             raise ReservationError("reservation_ledger_unverified")
         seen.add(item["reservation_id"])
         out.append(item)
+    if uncertain or open_run is not None:
+        raise ReservationError("normal_run_interrupted")
     return out
+
+
+def append_normal_run_event(path: Path, binding: Mapping[str, str], event: str, run_id: str) -> None:
+    """Durably append (fsync) a normal-run ``begin``/``end`` event; never creates the journal."""
+    if event not in {"begin", "end"}:
+        raise ValueError("normal_run_event_invalid")
+    line = json.dumps({"schema": NORMAL_RUN_SCHEMA, "event": event, "run_id": run_id, **binding},
+                      ensure_ascii=False, sort_keys=True).encode("utf-8") + b"\n"
+    _write_durable(os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)), line)
+
+
+def fsync_path(path: Path) -> None:
+    """Flush an existing file's contents to stable storage; errors propagate.
+
+    Uses a non-truncating writable descriptor because Windows ``os.fsync``
+    rejects ``O_RDONLY`` descriptors with ``EBADF``.
+    """
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def unsettled_units(

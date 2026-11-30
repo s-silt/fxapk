@@ -611,15 +611,19 @@ def _run_batch(
                     _json.dump({"schema": _BUDGET_SCHEMA, "case_id": case_id, "target_list_sha256": target_sha,
                                 "providers": provider_names, "approved_units": approved_now},
                                stream, ensure_ascii=False, sort_keys=True)
-                # 任何扣费前为新预算建立带范围头的预留日志（未签名，仅本地一致性）；
+                # 既有非空账本存在时，预算晚于既往花费落盘且既往花费无法核对：
+                # 不建预留日志，普通执行照常，补查因缺日志永久 fail closed。
+                # 仅当无既有非空账本时才在任何扣费前建立带范围头的预留日志（未签名，仅本地一致性）；
                 # 日志已存在或预算回读不符 → 联网前失败，绝不覆盖。
-                fresh = _load_approved_budget(
-                    budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
-                if fresh is None:
-                    raise OSError("approved_budget_unreadable")
-                _recovery.init_reservation_journal(
-                    destination / _recovery.RESERVATIONS_NAME,
-                    _recovery.budget_binding(case_id, target_sha, fresh[1]))
+                has_preexisting_ledger = isinstance(planned_stamp, tuple) and planned_stamp[0] > 0
+                if not has_preexisting_ledger:
+                    fresh = _load_approved_budget(
+                        budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
+                    if fresh is None:
+                        raise OSError("approved_budget_unreadable")
+                    journal_path = destination / _recovery.RESERVATIONS_NAME
+                    fresh_binding = _recovery.budget_binding(case_id, target_sha, fresh[1])
+                    _recovery.init_reservation_journal(journal_path, fresh_binding)
         except OSError as exc:
             typer.echo(f"预算记录写入失败：{type(exc).__name__}", err=True)
             raise typer.Exit(2) from exc
@@ -660,6 +664,24 @@ def _run_batch(
         raise typer.Exit(2)
 
     rebuild_warnings = []
+    # 联网前在预留日志落盘 begin；账本 fsync 后才写匹配的 end。中途中断 → 补查永久拒绝。
+    #   无日志（旧目录/未绑定案件）保持原有普通行为；补查本就因缺日志拒绝。
+    run_journal = destination / _recovery.RESERVATIONS_NAME
+    run_binding: dict[str, str] | None = None
+    run_id = ""
+    if case_id and run_journal.exists():
+        run_loaded = _load_approved_budget(
+            budget_path, case_id=case_id, target_sha=target_sha, providers=provider_names)
+        if run_loaded is not None:
+            from uuid import uuid4
+
+            run_binding = _recovery.budget_binding(case_id, target_sha, run_loaded[1])
+            run_id = uuid4().hex
+            try:
+                _recovery.append_normal_run_event(run_journal, run_binding, "begin", run_id)
+            except OSError as exc:
+                typer.echo(f"预留日志写入失败，未发送请求：{type(exc).__name__}", err=True)
+                raise typer.Exit(2) from exc
     try:
         if recover_transient:
             records = _recovery.enrich_with_recovery(
@@ -672,6 +694,10 @@ def _run_batch(
                 capped, enrichers, mode=ANALYSIS_MODE_PASSIVE, env=os.environ,
                 completed=completed, on_record=lambda record: _append_ndjson([record], ndjson_path),
             )
+        if run_binding is not None:
+            if records or ndjson_path.exists():
+                _recovery.fsync_path(ndjson_path)
+            _recovery.append_normal_run_event(run_journal, run_binding, "end", run_id)
         # CSV 从账本全量重建（不是只写本轮记录）：账本是 append-only 事件流，CSV 是当前快照。
         bad_ledger_lines = _rebuild_csv_from_ledger(
             ndjson_path, csv_path, rebuild_warnings

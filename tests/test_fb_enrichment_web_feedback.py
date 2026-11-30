@@ -363,9 +363,12 @@ def test_first_scoped_run_writes_bound_journal_header_before_any_charge(tmp_path
     header = json.loads(lines[0])
     budget_sha = hashlib.sha256((tmp_path / 'out' / 'enrichment-budget.json').read_bytes()).hexdigest()
     target_sha = hashlib.sha256((tmp_path / 'targets.txt').read_bytes()).hexdigest()
-    assert lines[1:] == []
     assert header == {'schema': recovery.RESERVATION_JOURNAL_SCHEMA,
                       **recovery.budget_binding('case-1', target_sha, budget_sha)}
+    events = [json.loads(line) for line in lines[1:]]
+    assert [e['event'] for e in events] == ['begin', 'end']
+    assert events[0]['run_id'] == events[1]['run_id']
+    assert all(e['schema'] == recovery.NORMAL_RUN_SCHEMA for e in events)
 
 
 def test_journal_lost_after_request_and_failed_ledger_append_fails_closed(tmp_path, monkeypatch):
@@ -405,14 +408,53 @@ def test_missing_or_damaged_journal_blocks_recheck_without_network(tmp_path, mon
     elif damage == 'malformed':
         path.write_bytes(b'not json\n')
     else:
-        header = json.loads(path.read_bytes())
+        first, *rest = path.read_bytes().splitlines(keepends=True)
+        header = json.loads(first)
         header['budget_sha256'] = '0' * 64
-        path.write_bytes(json.dumps(header).encode('utf-8') + b'\n')
+        path.write_bytes(json.dumps(header).encode('utf-8') + b'\n' + b''.join(rest))
     working = Session({'Status': 0, 'Answer': []})
     for extra in ((), ('--no-dry-run',)):
         code, summary = _recheck(tmp_path, monkeypatch, working, *extra)
         assert code == 2 and summary['recheck_blocked'] == 'reservation_ledger_unverified'
     assert working.calls == []
+
+
+def test_interrupted_normal_run_permanently_blocks_recheck(tmp_path, monkeypatch):
+    from fxapk.core import batch_enrich
+    from tests.test_enrichment_repairs import Session
+
+    _seed_failed_first_run(tmp_path, monkeypatch)
+    sent = []
+
+    def interrupted(*args, **kwargs):
+        sent.append(1)  # Synthetic provider I/O happened; ledger row never persisted.
+        raise OSError('synthetic interruption')
+
+    monkeypatch.setattr(batch_enrich, 'enrich_targets', interrupted)
+    code, _ = _cli(tmp_path, monkeypatch, recovery_dns(), '--no-dry-run', '--case-id', 'case-1')
+    assert code == 2 and sent == [1]
+    monkeypatch.undo()
+    working = Session({'Status': 0, 'Answer': []})
+    for extra in ((), ('--no-dry-run',)):
+        code, summary = _recheck(tmp_path, monkeypatch, working, *extra)
+        assert code == 2 and summary['recheck_blocked'] == 'reservation_ledger_unverified'
+    assert working.calls == []
+    # A later clean ordinary run appends a closed pair but cannot erase the uncertainty.
+    code, _ = _cli(tmp_path, monkeypatch, recovery_dns(Session({'Status': 0, 'Answer': []})),
+                   '--no-dry-run', '--case-id', 'case-1')
+    assert code == 0
+    for extra in ((), ('--no-dry-run',)):
+        code, summary = _recheck(tmp_path, monkeypatch, working, *extra)
+        assert code == 2 and summary['recheck_blocked'] == 'reservation_ledger_unverified'
+    assert working.calls == []
+    assert b'synthetic' not in _journal(tmp_path).read_bytes()
+
+
+def recovery_dns(session=None):
+    from fxapk.enrichers.infrastructure import DnsRecordsEnricher
+    from tests.test_enrichment_repairs import Session
+
+    return DnsRecordsEnricher(session=session or Session({}, 302))
 
 
 def test_existing_journal_is_never_overwritten_by_new_budget(tmp_path, monkeypatch):
@@ -477,3 +519,55 @@ def test_load_reservations_rejects_unhashable_provider(tmp_path):
         stream.write(json.dumps(row).encode('utf-8') + b'\n')
     with pytest.raises(recovery.ReservationError):
         recovery.load_reservations(path, binding, [Adapter('fofa')])
+
+
+def test_load_reservations_rejects_unhashable_normal_run_event(tmp_path):
+    import json
+
+    binding = recovery.budget_binding('case-1', 't' * 64, 'b' * 64)
+    path = tmp_path / 'reservations.ndjson'
+    recovery.init_reservation_journal(path, binding)
+    row = {'schema': recovery.NORMAL_RUN_SCHEMA, 'event': ['begin'], 'run_id': 'r1', **binding}
+    with open(path, 'ab') as stream:
+        stream.write(json.dumps(row).encode('utf-8') + b'\n')
+    with pytest.raises(recovery.ReservationError):
+        recovery.load_reservations(path, binding, [Adapter('fofa')])
+
+
+def test_preexisting_nonempty_ledger_creates_no_journal_and_blocks_recheck(tmp_path, monkeypatch):
+    import json
+    from tests.test_enrichment_repairs import Session
+
+    out_dir = tmp_path / 'out'
+    out_dir.mkdir()
+    (out_dir / 'enrichment-scope.json').write_text(
+        json.dumps({'schema': 'enrichment-scope-1', 'case_id': 'case-1'}), encoding='utf-8')
+    (out_dir / 'enrich.ndjson').write_text(
+        json.dumps({'target': 'a.example.test', 'kind': 'domain',
+                    'source_status': {'dns_records': {'status': 'failed', 'error_type': 'timeout'}}}) + '\n',
+        encoding='utf-8')
+    code, _ = _cli(tmp_path, monkeypatch, recovery_dns(Session({'Status': 0, 'Answer': []})),
+                   '--no-dry-run', '--case-id', 'case-1', '--max-targets', '1')
+    assert code == 0
+    assert not _journal(tmp_path).exists()
+    working = Session({'Status': 0, 'Answer': []})
+    for extra in ((), ('--no-dry-run',)):
+        code, summary = _recheck(tmp_path, monkeypatch, working, *extra)
+        assert code == 2 and summary['recheck_blocked'] == 'reservation_ledger_unverified'
+    assert working.calls == []
+
+
+def test_records_without_ledger_refuses_to_write_end_and_blocks_recheck(tmp_path, monkeypatch):
+    from fxapk.commands import enrich as enrich_cmd
+    from tests.test_enrichment_repairs import Session
+
+    monkeypatch.setattr(enrich_cmd, '_append_ndjson', lambda records, path: None)
+    code, _ = _cli(tmp_path, monkeypatch, recovery_dns(Session({}, 302)),
+                   '--no-dry-run', '--case-id', 'case-1', '--max-targets', '1')
+    assert code == 2
+    monkeypatch.undo()
+    working = Session({'Status': 0, 'Answer': []})
+    for extra in ((), ('--no-dry-run',)):
+        code, summary = _recheck(tmp_path, monkeypatch, working, *extra)
+        assert code == 2 and summary['recheck_blocked'] == 'reservation_ledger_unverified'
+    assert working.calls == []
