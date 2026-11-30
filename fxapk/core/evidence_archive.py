@@ -162,6 +162,8 @@ def _json(data: bytes) -> dict:
         value = loads_bounded(data, object_pairs_hook=pairs,
                               parse_float=parse_finite_json_float,
                               parse_constant=reject_nonfinite_json_constant)
+    except ArchiveError:
+        raise
     except (ValueError, RecursionError, UnicodeError) as error:
         raise ArchiveError("archive_index_invalid") from error
     if not isinstance(value, dict):

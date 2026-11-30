@@ -878,3 +878,11 @@ def test_archive_rejects_unregistered_prefix_bytes(tmp_path):
     archive.write_bytes(shifted)
     with pytest.raises(ArchiveError, match="archive_member_gap"):
         EvidenceArchive(archive)
+
+
+def test_index_json_duplicate_key_keeps_specific_code():
+    from fxapk.core.evidence_archive import _json
+    with pytest.raises(ArchiveError, match="^archive_index_duplicate_key$"):
+        _json(b'{"a": 1, "a": 2}')
+    with pytest.raises(ArchiveError, match="^archive_index_invalid$"):
+        _json(b'{"a": ')
