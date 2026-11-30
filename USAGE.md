@@ -207,6 +207,10 @@ Phase 1 产生报告、附件和不可变 `case-package.json`；Phase 2 只读�
 
 四者不能互相推出；报告或附件变化后旧复核显示 `stale`。`closure=complete` 要求主目标五层（运行时、资源登记、BGP 宣告、托管分发、最终归属对象）都有证据；前面套着 CDN、源站未定位的不判 complete。缓存或导出的 `complete` 声明经安全投影时，还要求每个目标至少有一条用途准入通过的运行时接触证据；这只是最小一致性校验，并不证明其余闭环条件满足或替代逐层核验。
 
+`network_topology`（报告 attribution 与 digest 段，digest 最多 20 条，域名解析子 IP 只用父/子序号，不回显端点原值）是被动路由观测参考，不参与 closure；未配置或非 hit 不影响 closure。读法：`completeness=partial` 不否定 `hit`，顶层 `observed_at=null` 表示 network-info 无文档化观测时间；`observed_upstream` 与 `adjacent_presence`（`verification=observed_not_verified`）是 AS-path 观测邻接，不证明转接合同；`facility_count`/`exchange_count` 是 PeeringDB 中该 ASN 的设施/IX 公开存在，不是目标物理位置；ASN、IRR、RPKI 不识别应用运营者。
+
+closure 的 origin 层若带 `candidate_review`，只表示报告里自述了人工/授权复核依据的元数据（自述，未核验），恒为 `no_verifiable_source`，来源绑定与授权均未核验；它不能把 `missing` 的 origin 升级，也不改变已独立确认的 origin。文书仅在受文机关与已有 CDN/分发服务商精确匹配时附「源站候选引用（未核验）」节，内容为引用条数、固定的自述复核依据标签与安全提示，不列候选原始地址或来源标签。
+
 报告 schema 1.2 起每条 Evidence 带 `scope`：`case_evidence`（当前案件直接证据）、`batch_reference`（批量/跨案参考，只辅助复核，不能升级为"建议调证"或满足 closure）、`legacy_unspecified`（旧报告迁移）。该资格闸作用于摘要、调证函、IOC、JSONL 和 HTML/PDF；`--only-investigate` 排除参考值。闭环同走安全投影：声称 `complete` 但目标清单为空按 `failed` 消费，任一目标无显式 `case_evidence` 只能按 `partial` 消费；Phase-1 建包直接拒绝虚假 `complete`。`evidence_scope` 不能用 `lead restore/replay` 撤销。
 
 持久化 JSON 拒绝 `NaN` / `Infinity`，失败不覆盖已有报告。

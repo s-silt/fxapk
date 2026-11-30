@@ -11,6 +11,8 @@
 - 新增有界离线 UniApp/DCloud 分析器：仅读取 `assets/apps/__UNI__*/www/` 下的 `manifest.json`、`app-service.js`、`__uniappservice.html`，受文件数、单文件字节与总字节预算约束；敏感键子树不采集，URL 路径中的疑似密钥段脱敏；超预算、读取失败、加密内容记为显式覆盖缺口（#249）。
 - 来源可见性规则改为声明式规则表与单调最坏缺口归约：无任何信号记为 `unknown`（未评估），不再按完整处理；已确认的缺口不会被后续观察抹掉（#251）。
 - 离线大文件解析改由受控子进程完成：普通 PCAP 文件不小于 32 MiB（仍受既有 256 MiB 上限）、离线 WebContext HAR 合计不小于 16 MiB（含 HAR 分析器与公开 `decode_har_evidence`，仍受既有 WebContext 输入上限）时，交由进程树所有权、终止、内存限额、输出排空与规范结果字节均经校验的子进程解析；小文件与归档成员 PCAP 路径不变。任一校验失败不输出未核验结果、不回退进程内解析，原因示例包括 `memory_limit_unavailable`（如 macOS）、`output_drain_unverified`、`cleanup_failed`（超时等其他资源失败另有原因码）。这是资源隔离而非通用安全沙箱，不新增联网或设备行为（#252）。
+- 新增被动富化器 `bgp_topology`：对 IP 端点查 RIPEstat 与 PeeringDB，输出独立的 `network_topology` 层（报告 attribution 与 digest），不进归属五层、`service_operator`、closure 或排序，未配置或非 hit 不门控结案。须为两个 origin 显式配置 `FXAPK_HTTP_RATE_LIMITS`，每端点最多 14 个请求，`--offline` 不运行。`hit` 不等于完整：network-info 无文档化观测时间，顶层 `observed_at` 为 `null` 且 `completeness=partial`；观测上游邻接不证明转接合同，PeeringDB 设施/IX 不是目标位置（#260）。
+- closure origin 层与 CDN 受文文书新增源站候选复核摘要 `candidate_review`：仅中性展示报告自述的人工/授权复核元数据（自述依据，未核验），恒为 `no_verifiable_source`，来源绑定与授权未核验，只给引用条数，不披露候选地址；未核验的候选复核不能升级 `missing` 的 origin，也不改变任何已独立确认的 origin（#259）。
 
 ### 维护工具
 
