@@ -427,6 +427,7 @@ ALLOWED_DOMAINS: frozenset[str] = frozenset({
     "hunter.qianxin.com",
     "ip-api.com",
     "ipinfo.io",
+    "www.peeringdb.com",  # PeeringDB API 固定在 www 主机（bgp_topology 富化器）；匹配是精确的
     "otx.alienvault.com",
     "quake.360.net",
     "rdap.org",

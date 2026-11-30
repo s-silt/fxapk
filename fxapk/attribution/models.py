@@ -164,7 +164,7 @@ def _t_irr(value: object) -> dict[str, Any] | None:
         raise _Reject("irr")
     # 先确认精确 str 再做集合成员判断：list/dict 等不可哈希值 → 拒绝，而非 TypeError。
     state = value.get("state")
-    if not isinstance(state, str) or state not in {"matched", "not_listed"}:
+    if not isinstance(state, str) or state not in {"matched", "not_listed", "unknown"}:
         raise _Reject("irr")
     sources = value.get("irr_sources")
     if not isinstance(sources, list) or len(sources) > len(TOPOLOGY_IRR_SOURCES):
@@ -181,12 +181,18 @@ def _t_irr(value: object) -> dict[str, Any] | None:
     other = value.get("other_sources", 0)
     if type(other) is not int or not 0 <= other <= 64:
         raise _Reject("irr_other")
+    malformed_rows = value.get("malformed_rows", 0)
+    if type(malformed_rows) is not int or not 0 <= malformed_rows <= 999:
+        raise _Reject("irr_malformed")
+    if state == "not_listed" and malformed_rows:
+        raise _Reject("irr_false_absence")
     return {
         "state": state,
         "in_bgp": in_bgp,
         "in_whois": in_whois,
         "irr_sources": sorted(sources),
         "other_sources": other,
+        "malformed_rows": malformed_rows,
         "observed_at": _t_time(value.get("observed_at")),
     }
 
@@ -203,7 +209,7 @@ def project_network_topology(payload: object, ip: object = None) -> dict[str, An
         return None
     try:
         raw_prefix = topo.get("prefix")
-        if not isinstance(raw_prefix, str) or len(raw_prefix) > 64:
+        if not isinstance(raw_prefix, str) or len(raw_prefix) > 64 or "%" in raw_prefix:
             raise _Reject("prefix")
         try:
             network = ipaddress.ip_network(raw_prefix, strict=True)
@@ -212,7 +218,7 @@ def project_network_topology(payload: object, ip: object = None) -> dict[str, An
         if str(network) != raw_prefix or network.prefixlen < (8 if network.version == 4 else 16):
             raise _Reject("prefix")
         if ip is not None:
-            if not isinstance(ip, str):
+            if not isinstance(ip, str) or "%" in ip:
                 raise _Reject("ip")
             try:
                 address = ipaddress.ip_address(ip.strip())
@@ -254,6 +260,7 @@ def project_network_topology(payload: object, ip: object = None) -> dict[str, An
                                       if transit is not None else None),
                 "upstream_truncated": _t_bool(transit.get("upstream_truncated")) if transit is not None else None,
                 "uncertain_count": _t_count(transit.get("uncertain_count")) if transit is not None else None,
+                "upstream_observed_at": _t_time(transit.get("observed_at")) if transit is not None else None,
                 "rpki": rpki,
                 "irr": _t_irr(row.get("irr")),
                 "facility_count": _t_presence(row.get("facilities")),
@@ -289,10 +296,14 @@ def project_network_topology(payload: object, ip: object = None) -> dict[str, An
         if not isinstance(missing, list) or len(missing) > 16:
             raise _Reject("missing")
         adjacent_omitted = _t_count(topo.get("adjacent_omitted", 0))
+        observed_at = _t_time(topo.get("observed_at"))
         if completeness == "complete":
-            # 自称 complete 但存在缺失/截断/空字段 → 自相矛盾，拒绝。
-            if missing or truncated or any(
+            # 自称 complete 但存在缺失/截断/空字段/未知时间/IRR 未知 → 自相矛盾，拒绝。
+            if missing or truncated or observed_at is None or any(
                 value is None for row in origins for value in row.values()
+            ) or any(
+                row["irr"]["state"] == "unknown" or row["irr"]["malformed_rows"] or row["irr"]["observed_at"] is None
+                for row in origins
             ) or any(row["facility_count"] is None or row["exchange_count"] is None for row in adjacent):
                 raise _Reject("impossible_complete")
             # 上游/相邻存在被省略：保守降为 partial。
@@ -310,7 +321,7 @@ def project_network_topology(payload: object, ip: object = None) -> dict[str, An
             "adjacent_omitted": adjacent_omitted,
             "completeness": completeness,
             "missing_count": len(missing),
-            "observed_at": _t_time(topo.get("observed_at")),
+            "observed_at": observed_at,
             "caveat": TOPOLOGY_CAVEAT,
         }
     except _Reject:

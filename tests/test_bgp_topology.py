@@ -1,4 +1,7 @@
-"""bgp_topology：被动、有界、fail-closed 的路由拓扑富化。传输全部 mock，不发真实请求。"""
+"""bgp_topology：被动、有界、fail-closed 的路由拓扑富化。传输全部 mock，不发真实请求。
+
+fixture 形状按 RIPEstat / PeeringDB v2 公开文档编写（合成的契约假设），不代表已做在线验证。
+"""
 
 from __future__ import annotations
 
@@ -45,6 +48,15 @@ def _documentation_ips_are_global(monkeypatch):
 
     for cls in (ipaddress.IPv4Address, ipaddress.IPv6Address):
         _override(monkeypatch, cls, "is_global", decide)
+
+
+@pytest.fixture(autouse=True)
+def _deny_real_http(monkeypatch):
+    """任何真实 HTTP 传输都直接失败；测试只走 mock 会话。"""
+    def deny(*_args, **_kwargs):
+        raise AssertionError("real HTTP transport is forbidden in tests")
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", deny)
 
 
 def _simulate(monkeypatch, value, attr, flag):
@@ -200,7 +212,7 @@ def test_irr_malformed_and_rpki_malformed_are_partial(monkeypatch):
     table[bt.RPKI_URL] = {"status": "ok", "data": {"status": "<script>" * 50}}
     topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
     row = topo["origins"][0]
-    assert row["irr"]["state"] == "not_listed" and row["rpki"] is None
+    assert row["irr"]["state"] == "unknown" and row["irr"]["malformed_rows"] == 1 and row["rpki"] is None
     assert topo["completeness"] == "partial" and "<script>" not in json.dumps(topo)
     table[bt.ROUTING_CONSISTENCY_URL] = {"status": "error", "data": {}}
     topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
@@ -435,3 +447,171 @@ def test_attribution_topology_only_no_service_operator(monkeypatch):
     assert build_endpoint_attribution("ip", OTHER_IP, _hit(payload)) is None
     failed = {"bgp_topology": payload, "source_status": {"bgp_topology": {"status": "failed"}}}
     assert build_endpoint_attribution("ip", IP, failed) is None
+
+
+def test_irr_unbindable_row_is_unknown_not_absence(monkeypatch):
+    _policy(monkeypatch)
+    table, _ = _routes(irr_routes=[{"prefix": PREFIX, "origin": "ASx", "in_bgp": True, "in_whois": True,
+                                    "irr_sources": []}])
+    topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
+    assert topo["origins"][0]["irr"]["state"] == "unknown" and topo["completeness"] == "partial"
+    # 已确认的精确匹配保留；另一个 origin 因畸形行未知。
+    table, _ = _routes(asns=["AS15169", "AS3356"], irr_routes=[
+        {"prefix": PREFIX, "origin": 15169, "in_bgp": True, "in_whois": True, "irr_sources": ["RADB"]},
+        {"prefix": None, "origin": 3356},
+    ])
+    topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
+    assert [r["irr"]["state"] for r in topo["origins"]] == ["matched", "unknown"]
+    assert topo["origins"][0]["rpki"] == "valid"
+
+
+def test_scan_caps_mark_partial(monkeypatch):
+    _policy(monkeypatch)
+    monkeypatch.setattr(bt, "MAX_NEIGHBOURS", 1)
+    monkeypatch.setattr(bt, "MAX_PRESENCE", 1)
+    monkeypatch.setattr(bt, "MAX_IRR_ROWS", 1)
+    topo = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data["network_topology"]
+    row = topo["origins"][0]
+    assert row["upstream_transit"]["upstream_truncated"] and len(row["upstream_transit"]["observed_upstream"]) == 1
+    assert row["facilities"]["truncated"] and row["facilities"]["count"] == 1
+    assert "irr:rows_truncated" in topo["missing"] and topo["completeness"] == "partial"
+
+
+def test_adjacent_omission_is_partial(monkeypatch):
+    _policy(monkeypatch)
+    neighbours = [{"asn": a, "type": "left"} for a in (174, 1299, 3356)]
+    topo = bt.BgpTopologyEnricher(_Session(_routes(neighbours=neighbours)[0])).enrich(_ep()).data["network_topology"]
+    assert topo["completeness"] == "partial" and "adjacent:omitted:1" in topo["missing"]
+
+
+def test_per_leg_times_and_missing_time(monkeypatch):
+    from fxapk.attribution.models import project_network_topology
+
+    _policy(monkeypatch)
+    payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
+    projected = project_network_topology(payload, ip=IP)
+    assert projected["observed_at"] == "2026-11-30T10:00:00"
+    assert projected["origins"][0]["upstream_observed_at"] == "2026-11-30T09:00:00"
+    assert projected["origins"][0]["irr"]["observed_at"] == "2026-11-30T08:00:00"
+    table, _ = _routes()
+    del table[bt.ASN_NEIGHBOURS_URL]["data"]["query_endtime"]
+    topo = bt.BgpTopologyEnricher(_Session(table)).enrich(_ep()).data["network_topology"]
+    assert topo["origins"][0]["upstream_transit"]["observed_at"] is None
+    assert topo["completeness"] == "partial" and "AS15169:upstream_transit:observed_at_unknown" in topo["missing"]
+
+
+def test_zone_id_rejected_before_request_and_projection(monkeypatch):
+    from fxapk.attribution.models import project_network_topology
+
+    _policy(monkeypatch)
+    session = _Session(_routes()[0])
+    result = bt.BgpTopologyEnricher(session).enrich(_ep("2001:db8::8%eth0"))
+    assert result.data["_error_type"] == "invalid_input" and session.calls == []
+    payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
+    assert project_network_topology(payload, ip=IP + "%1") is None
+    payload["network_topology"]["prefix"] = PREFIX + "%x"
+    assert project_network_topology(payload, ip=IP) is None
+
+
+def test_digest_renders_matched_resolved_child_only(monkeypatch):
+    _policy(monkeypatch)
+    payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
+    domain = {"value": "example.net", "kind": "domain", "enrichment": {
+        "dns": {"ips": [IP, OTHER_IP]},
+        "source_status": {"dns": {"status": "hit"}},
+        "resolved_ip_enrichment": {
+            IP: _hit(payload),
+            OTHER_IP: _hit(payload),                          # prefix does not bind → rejected
+            "203.0.113.9": _hit(payload),                     # not in recorded resolution → ignored
+        },
+    }}
+    failed = {"value": "example.org", "kind": "domain", "enrichment": {
+        "dns": {"ips": [IP]}, "source_status": {"dns": {"status": "hit"}},
+        "resolved_ip_enrichment": {IP: {"bgp_topology": payload,
+                                        "source_status": {"bgp_topology": {"status": "failed"}}}},
+    }}
+    section = build_digest({"meta": {}, "leads": [], "endpoints": [domain, failed]})["network_topology"]
+    assert section["count"] == 2 and section["rejected"] == 1
+    entry = section["entries"][0]
+    assert (entry["scope"], entry["parent_ordinal"], entry["child_ordinal"]) == ("resolved_ip", 0, 0)
+    text = json.dumps(section)
+    assert "example" not in text and IP not in text and OTHER_IP not in text
+
+
+class _FakeEnricher:
+    def __init__(self, name, required_env=(), kinds=("ip",)):
+        self.name = name
+        self.required_env = required_env
+        self.applies_to = list(kinds)
+        self.active = False
+
+
+def _closure_modules():
+    from fxapk.core.closure import sources
+    from fxapk.core.closure._shared import ClosureConfig
+
+    return sources, ClosureConfig
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_closure_never_schedules_optional_topology(refresh):
+    sources, _ = _closure_modules()
+    from fxapk.core.models import ANALYSIS_MODE_PASSIVE
+    other = _FakeEnricher("ref_provider")
+    ep = _ep()
+    ep.enrichment["source_status"] = {"bgp_topology": {"status": "failed"}}
+    picked = sources._enrichers_to_run(
+        ep, [_FakeEnricher("bgp_topology"), other], mode=ANALYSIS_MODE_PASSIVE, refresh=refresh,
+    )
+    assert picked == [other]
+
+
+def test_absent_topology_does_not_synthesize_missing_outcome(monkeypatch):
+    sources, ClosureConfig = _closure_modules()
+    monkeypatch.delenv("FXAPK_TEST_REF_KEY", raising=False)
+    ep = _ep()
+    enrichers = [_FakeEnricher("bgp_topology"),
+                 _FakeEnricher("ref_provider", required_env=("FXAPK_TEST_REF_KEY",)),
+                 _FakeEnricher("open_provider")]
+    sources._ensure_source_status_coverage(ep, enrichers, ClosureConfig())
+    status = ep.enrichment["source_status"]
+    assert "bgp_topology" not in status
+    assert "supplemental_source_status" not in ep.enrichment
+    assert status["ref_provider"] == {"status": "disabled", "reason": "credential_not_configured"}
+    assert status["open_provider"] == {"status": "failed", "reason": "missing_outcome"}
+
+
+@pytest.mark.parametrize("raw", [
+    {"status": "failed", "error_type": "timeout"},
+    {"status": "skipped", "reason": "offline"},
+    {"status": "no_record"},
+    "garbage",
+])
+def test_topology_non_hit_quarantined_from_required_stats(raw):
+    sources, ClosureConfig = _closure_modules()
+    from fxapk.core.source_status import normalize_source_status
+
+    ep = _ep()
+    ep.enrichment["bgp_topology"] = {"stale": True}
+    ep.enrichment["source_status"] = {"bgp_topology": raw, "other": {"status": "hit"}}
+    sources._ensure_source_status_coverage(
+        ep, [_FakeEnricher("bgp_topology"), _FakeEnricher("other")], ClosureConfig(),
+    )
+    assert ep.enrichment["source_status"] == {"other": {"status": "hit"}}
+    assert ep.enrichment["supplemental_source_status"] == {"bgp_topology": normalize_source_status(raw)}
+    assert ep.enrichment["supplemental_source_status"]["bgp_topology"]["status"] != "hit"
+
+
+def test_topology_verified_hit_stays_available(monkeypatch):
+    sources, ClosureConfig = _closure_modules()
+    from fxapk.core.source_status import provider_payload_if_hit
+
+    _policy(monkeypatch)
+    payload = bt.BgpTopologyEnricher(_Session(_routes()[0])).enrich(_ep()).data
+    ep = _ep()
+    ep.enrichment["bgp_topology"] = payload
+    ep.enrichment["source_status"] = {"bgp_topology": {"status": "hit"}}
+    sources._ensure_source_status_coverage(ep, [_FakeEnricher("bgp_topology")], ClosureConfig())
+    assert ep.enrichment["source_status"]["bgp_topology"]["status"] == "hit"
+    assert "supplemental_source_status" not in ep.enrichment
+    assert provider_payload_if_hit(ep.enrichment, "bgp_topology")

@@ -23,6 +23,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+from itertools import islice
 from typing import Any
 
 from fxapk.core.enrichment import ProviderResponseError, safe_error_type
@@ -34,7 +35,7 @@ from fxapk.enrichers._rate_limit import RequestThrottled, controller_for
 logger = logging.getLogger(__name__)
 
 RIPESTAT_ORIGIN = "https://stat.ripe.net"
-PEERINGDB_ORIGIN = "https://www.peeringdb.com"  # leak-scan: allow official fixed public provider API, not case data
+PEERINGDB_ORIGIN = "https://www.peeringdb.com"
 NETWORK_INFO_URL = RIPESTAT_ORIGIN + "/data/network-info/data.json"
 ROUTING_CONSISTENCY_URL = RIPESTAT_ORIGIN + "/data/prefix-routing-consistency/data.json"
 ASN_NEIGHBOURS_URL = RIPESTAT_ORIGIN + "/data/asn-neighbours/data.json"
@@ -53,6 +54,10 @@ MAX_PRESENCE = 16
 #: 查 PeeringDB 存在的观测上游 ASN 上限（不递归）；超出记 adjacent_omitted。
 MAX_ADJACENT_PRESENCE = 2
 MAX_IRR_ROWS = 256
+#: 扫描硬上限：超出部分不读取/比较，记截断（partial）。
+MAX_ORIGIN_SCAN = 64
+MAX_NEIGHBOUR_ROWS = 4096
+MAX_PRESENCE_ROWS = 1024
 #: 每端点最坏请求数：network-info + IRR + 每 origin 4 个字段 + 每个相邻 ASN 2 个存在查询。
 MAX_REQUESTS = 1 + 1 + MAX_ORIGINS * 4 + MAX_ADJACENT_PRESENCE * 2
 
@@ -76,19 +81,25 @@ class _BudgetExceeded(ProviderResponseError):
     pass
 
 
-def _asn(value: object) -> int | None:
+def _asn_number(value: object) -> int | None:
+    """语法上合法的 ASN 数字（不排除保留段）；无法解析 → None。"""
     if isinstance(value, bool):
         return None
     if isinstance(value, str):
         text = value.strip()
         if text[:2].upper() == "AS":
             text = text[2:]
-        if not text.isdigit() or len(text) > 10:
+        if not text.isascii() or not text.isdigit() or len(text) > 10:
             return None
         value = int(text)
     if not isinstance(value, int) or not 1 <= value <= 4294967295:
         return None
-    if value in _RESERVED_ASNS or 64496 <= value <= 131071 or 4200000000 <= value:
+    return value
+
+
+def _asn(value: object) -> int | None:
+    value = _asn_number(value)
+    if value is None or value in _RESERVED_ASNS or 64496 <= value <= 131071 or 4200000000 <= value:
         return None  # documentation / private / reserved ranges
     return value
 
@@ -164,9 +175,10 @@ class BgpTopologyEnricher(BaseEnricher):
         raw = data.get("neighbours")
         if not isinstance(raw, list):
             raise ProviderResponseError("unexpected_shape")
-        upstream: list[int] = []
+        upstream: set[int] = set()
         uncertain = 0
-        for item in raw:
+        truncated = len(raw) > MAX_NEIGHBOUR_ROWS
+        for item in islice(raw, MAX_NEIGHBOUR_ROWS):
             if not isinstance(item, dict):
                 uncertain += 1
                 continue
@@ -178,10 +190,13 @@ class BgpTopologyEnricher(BaseEnricher):
             elif side == "uncertain":
                 uncertain += 1
             elif side == "left" and neighbour != asn and neighbour not in upstream:
-                upstream.append(neighbour)
+                if len(upstream) >= MAX_NEIGHBOURS:
+                    truncated = True  # 不再读取/比较超出上限的部分
+                    break
+                upstream.add(neighbour)
         return {
-            "observed_upstream": sorted(upstream)[:MAX_NEIGHBOURS],
-            "upstream_truncated": len(upstream) > MAX_NEIGHBOURS,
+            "observed_upstream": sorted(upstream),
+            "upstream_truncated": truncated,
             "uncertain_count": min(uncertain, 10000),
             "observed_at": _observed_at(payload, data),
         }
@@ -193,27 +208,44 @@ class BgpTopologyEnricher(BaseEnricher):
             raise ProviderResponseError("unexpected_rpki_status")  # 畸形 → partial，不当作 complete
         return status.lower()
 
-    def _irr(self, prefix: str, origins: list[int], used: list[int]) -> tuple[dict[int, dict[str, Any]], int]:
-        """精确前缀 + 观测 origin 的 IRR/BGP 比对；返回 (每 origin 结果, 忽略的畸形行数)。"""
+    def _irr(self, prefix: str, origins: list[int], used: list[int]) -> tuple[dict[int, dict[str, Any]], int, bool]:
+        """精确前缀 + 观测 origin 的 IRR/BGP 比对（文档字段 prefix/origin/in_bgp/in_whois/irr_sources）。
+
+        返回 (每 origin 结果, 畸形行数, 行被截断)。受畸形行影响或无法确定绑定时，未匹配 origin 记
+        ``unknown``（不是 not_listed），已确认的精确匹配保留。
+        """
         payload, data = self._ripestat(ROUTING_CONSISTENCY_URL, {"resource": prefix}, used)
         routes = data.get("routes")
         if not isinstance(routes, list):
             raise ProviderResponseError("unexpected_shape")
         observed_at = _observed_at(payload, data)
         result = {asn: {"state": "not_listed", "in_bgp": None, "in_whois": None, "irr_sources": [],
-                        "other_sources": 0, "observed_at": observed_at} for asn in origins}
+                        "other_sources": 0, "malformed_rows": 0, "observed_at": observed_at} for asn in origins}
         malformed = 0
-        for row in routes[:MAX_IRR_ROWS]:
-            if not isinstance(row, dict) or row.get("prefix") != prefix:
+        truncated = len(routes) > MAX_IRR_ROWS
+        undetermined = truncated  # 未读到的行可能绑定任一 origin
+        for row in islice(routes, MAX_IRR_ROWS):
+            row_prefix = row.get("prefix") if isinstance(row, dict) else None
+            if not isinstance(row_prefix, str):
+                malformed += 1
+                undetermined = True  # 无法判断是否绑定本前缀
+                continue
+            if row_prefix != prefix:
                 continue  # 非精确前缀（更具体/更宽泛）不绑定
-            asn = _asn(row.get("origin"))
-            if asn not in result:
-                continue  # origin 与观测不符：忽略
+            number = _asn_number(row.get("origin"))
+            if number is None:
+                malformed += 1
+                undetermined = True  # 精确前缀但 origin 无法确定
+                continue
+            if number not in result:
+                continue  # origin 与观测不符（含保留/私有 ASN）：忽略
+            asn = number
+            entry = result[asn]
             in_bgp, in_whois, sources = row.get("in_bgp"), row.get("in_whois"), row.get("irr_sources")
             if type(in_bgp) is not bool or type(in_whois) is not bool or not isinstance(sources, list):
                 malformed += 1
+                entry["malformed_rows"] = min(entry["malformed_rows"] + 1, 999)
                 continue
-            entry = result[asn]
             entry["state"] = "matched"
             entry["in_bgp"] = bool(entry["in_bgp"]) or in_bgp
             entry["in_whois"] = bool(entry["in_whois"]) or in_whois
@@ -226,24 +258,29 @@ class BgpTopologyEnricher(BaseEnricher):
                     entry["other_sources"] = min(entry["other_sources"] + 1, 64)
         for entry in result.values():
             entry["irr_sources"].sort()
-        if len(routes) > MAX_IRR_ROWS:
-            malformed += 1
-        return result, malformed
+            if entry["state"] == "not_listed" and (undetermined or entry["malformed_rows"]):
+                entry["state"] = "unknown"
+        return result, malformed, truncated
 
     def _presence(self, url: str, asn: int, used: list[int]) -> dict[str, Any]:
         asn_key, id_key = ("local_asn", "fac_id") if url == NETFAC_URL else ("asn", "ix_id")
         rows = self._peeringdb(url, {asn_key: str(asn)}, used)
         ids: set[int] = set()
-        for item in rows:
+        truncated = len(rows) > MAX_PRESENCE_ROWS
+        for item in islice(rows, MAX_PRESENCE_ROWS):
             # 记录必须绑定到请求的 ASN（文档字段 local_asn / asn）；不符即整体视为畸形。
             if not isinstance(item, dict) or type(item.get(asn_key)) is not int or item[asn_key] != asn:
                 raise ProviderResponseError("record_not_bound_to_asn")
             value = item.get(id_key)
             if type(value) is not int or value <= 0:
                 raise ProviderResponseError("unexpected_shape")
-            ids.add(value)
+            if value not in ids:
+                if len(ids) >= MAX_PRESENCE:
+                    truncated = True  # 不再读取超出上限的部分
+                    break
+                ids.add(value)
         ordered = sorted(ids)
-        return {"ids": ordered[:MAX_PRESENCE], "count": len(ordered), "truncated": len(ordered) > MAX_PRESENCE,
+        return {"ids": ordered, "count": len(ordered), "truncated": truncated,
                 "state": "present" if ordered else "empty"}
 
     # ------------------------------------------------------------------ 入口
@@ -254,11 +291,15 @@ class BgpTopologyEnricher(BaseEnricher):
         )
 
     def enrich(self, ep: Endpoint) -> EnrichmentResult:
+        text = (ep.value or "").strip()
+        if "%" in text:
+            return self._fail("failed", "invalid_input")  # IPv6 zone-id / scope 不进入任何请求
         try:
-            ip = ipaddress.ip_address((ep.value or "").strip())
+            ip = ipaddress.ip_address(text)
         except ValueError:
             return self._fail("failed", "invalid_input")
-        if ep.kind != "ip" or not ip.is_global or ip.is_multicast or ip.is_unspecified:
+        if (ep.kind != "ip" or getattr(ip, "scope_id", None) or not ip.is_global or ip.is_multicast
+                or ip.is_unspecified):
             return self._fail("skipped", "ineligible_ip")
         # 在任何网络之前 fail-closed：两个固定 origin 都须有显式速率策略。
         try:
@@ -276,16 +317,21 @@ class BgpTopologyEnricher(BaseEnricher):
                 return self._fail("no_record", "no_announcement")
             if not isinstance(raw_prefix, str) or not isinstance(raw_asns, list):
                 raise ProviderResponseError("unexpected_shape")
+            if "%" in raw_prefix:
+                raise ProviderResponseError("prefix_not_binding")
             network = ipaddress.ip_network(raw_prefix.strip(), strict=True)
             minimum = 8 if network.version == 4 else 16
             if network.version != ip.version or ip not in network or network.prefixlen < minimum:
                 raise ProviderResponseError("prefix_not_binding")
             origins: list[int] = []
-            for raw in raw_asns:
+            seen: set[int] = set()
+            origins_scan_truncated = len(raw_asns) > MAX_ORIGIN_SCAN
+            for raw in islice(raw_asns, MAX_ORIGIN_SCAN):
                 asn = _asn(raw)
                 if asn is None:
                     raise ProviderResponseError("invalid_origin_asn")
-                if asn not in origins:
+                if asn not in seen:
+                    seen.add(asn)
                     origins.append(asn)
             if not origins:
                 raise ProviderResponseError("invalid_origin_asn")
@@ -296,10 +342,19 @@ class BgpTopologyEnricher(BaseEnricher):
         prefix = str(network)
         queried = origins[:MAX_ORIGINS]
         missing: list[str] = []
+        observed_at = _observed_at(payload, data)
+        if observed_at is None:
+            missing.append("network_info:observed_at_unknown")
+        if origins_scan_truncated:
+            missing.append("origins:scan_truncated")
         try:
-            irr, irr_malformed = self._irr(prefix, queried, used)
+            irr, irr_malformed, irr_truncated = self._irr(prefix, queried, used)
             if irr_malformed:
                 missing.append(f"irr:ignored_malformed_rows:{min(irr_malformed, 999)}")
+            if irr_truncated:
+                missing.append("irr:rows_truncated")
+            if any(entry["observed_at"] is None for entry in irr.values()):
+                missing.append("irr:observed_at_unknown")
         except Exception as exc:  # noqa: BLE001
             irr = {}
             missing.append(f"irr:{safe_error_type(exc)}")
@@ -319,6 +374,15 @@ class BgpTopologyEnricher(BaseEnricher):
                 except Exception as exc:  # noqa: BLE001
                     row[key] = None
                     missing.append(f"AS{asn}:{key}:{safe_error_type(exc)}")
+                    continue
+                value = row[key]
+                if key == "upstream_transit":
+                    if value["upstream_truncated"]:
+                        missing.append(f"AS{asn}:upstream_transit:truncated")
+                    if value["observed_at"] is None:
+                        missing.append(f"AS{asn}:upstream_transit:observed_at_unknown")
+                elif key in ("facilities", "exchanges") and value["truncated"]:
+                    missing.append(f"AS{asn}:{key}:truncated")
             per_origin.append(row)
 
         # 观测上游的公开存在：固定上限、按 ASN 排序取前几个，不再对其邻居递归。
@@ -336,8 +400,13 @@ class BgpTopologyEnricher(BaseEnricher):
                 except Exception as exc:  # noqa: BLE001
                     entry[key] = None
                     missing.append(f"AS{asn}:adjacent_{key}:{safe_error_type(exc)}")
+                    continue
+                if entry[key]["truncated"]:
+                    missing.append(f"AS{asn}:adjacent_{key}:truncated")
             adjacent.append(entry)
         adjacent_omitted = max(0, len(upstream_all) - MAX_ADJACENT_PRESENCE)
+        if adjacent_omitted:
+            missing.append(f"adjacent:omitted:{min(adjacent_omitted, 999)}")
 
         truncated = len(origins) > MAX_ORIGINS
         complete = not missing and not truncated
@@ -353,7 +422,7 @@ class BgpTopologyEnricher(BaseEnricher):
                 "completeness": "complete" if complete else "partial",
                 "missing": missing[:16],
                 "source": "ripestat+peeringdb",
-                "observed_at": _observed_at(payload, data),
+                "observed_at": observed_at,
                 "classification": "observed_route",
                 "caveat": CAVEAT,
             },
