@@ -525,28 +525,53 @@ def _has_edge_evidence(att: dict[str, Any]) -> bool:
 
 
 def _edge_provider_names(att: dict[str, Any]) -> set[str]:
+    """已有边缘服务商名 + 其显式绑定的 request_target（域名级与逐 IP），归一后返回。"""
     names: set[str] = set()
-    dep = att.get("domain_edge_provider")
-    if isinstance(dep, dict) and isinstance(dep.get("name"), str):
-        names.add(dep["name"])
+    edges: list[Any] = [att.get("domain_edge_provider")]
     ips = att.get("ips")
     for layer in ips if isinstance(ips, list) else ():
-        ep = layer.get("edge_provider") if isinstance(layer, dict) else None
-        if isinstance(ep, dict) and isinstance(ep.get("name"), str):
-            names.add(ep["name"])
+        edges.append(layer.get("edge_provider") if isinstance(layer, dict) else None)
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        for key in ("name", "request_target"):
+            if isinstance(edge.get(key), str):
+                names.add(edge[key])
     return {n for n in (_norm_party(x) for x in names) if n}
 
 
 #: 受文机关里允许出现在服务商名之后的固定通用称谓（整词，空格分隔）；其余一律视为不匹配。
 _RECIPIENT_ROLE_SUFFIXES = frozenset({"服务商"})
+#: core/leads.py 的 _domain_lead/_ip_lead 生成的固定受文机关前缀（归一后），及候选变体的固定尾注。
+_PIPELINE_EDGE_PREFIX = "cdn / 分发服务商："
+_PIPELINE_EDGE_CANDIDATE_PREFIX = "cdn / 分发服务商候选："
+_PIPELINE_LEGAL_ENTITY_SUFFIX = "（需核实法定主体）"
 
 
 def _norm_party(name: str) -> str:
     return " ".join(name.split()).casefold()
 
 
+def _pipeline_recipient_party(norm: str) -> str:
+    """从流水线固定受文机关形态取出服务商名；非这些形态 → 空串。不做子串/近似匹配。"""
+    if norm.startswith(_PIPELINE_EDGE_PREFIX):
+        return norm[len(_PIPELINE_EDGE_PREFIX):].strip()
+    # 候选变体由 _domain_lead 以「{原受文}；CDN / 分发服务商候选：X」追加在末段。
+    tail = norm.rsplit("；", 1)[-1].strip()
+    if tail.startswith(_PIPELINE_EDGE_CANDIDATE_PREFIX):
+        party = tail[len(_PIPELINE_EDGE_CANDIDATE_PREFIX):].strip()
+        if party.endswith(_PIPELINE_LEGAL_ENTITY_SUFFIX):
+            party = party[: -len(_PIPELINE_LEGAL_ENTITY_SUFFIX)].strip()
+        return party
+    return ""
+
+
 def _recipient_is_edge_provider(recipient: Any, att: dict[str, Any]) -> bool:
-    """受文机关须与已有 CDN/分发边缘服务商名精确匹配（大小写/空白归一，可带固定称谓后缀）；不做子串匹配。"""
+    """受文机关须与已有 CDN/分发边缘服务商名或其显式 request_target 精确匹配。
+
+    接受：裸名（大小写/空白归一，可带固定称谓后缀）或 core/leads.py 生成的固定
+    「CDN / 分发服务商：」「CDN / 分发服务商候选：」形态；不做子串/近似/别名匹配。
+    """
     if not isinstance(recipient, str):
         return False
     names = _edge_provider_names(att)
@@ -555,18 +580,17 @@ def _recipient_is_edge_provider(recipient: Any, att: dict[str, Any]) -> bool:
     norm = _norm_party(recipient)
     if norm in names:
         return True
+    party = _pipeline_recipient_party(norm)
+    if party:
+        return party in names
     head, _, tail = norm.rpartition(" ")
     return bool(head) and tail in _RECIPIENT_ROLE_SUFFIXES and head in names
 
 
 _REVIEW_BASIS_CN = {"manual": "人工复核", "authorized": "经授权复核"}
-_REVIEW_PROVENANCE_CN = {
-    "passive_dns": "被动 DNS 记录",
-    "certificate_history": "证书历史",
-    "hosting_record": "托管记录",
-    "analyst_review": "分析人员复核",
-}
 ORIGIN_REVIEW_HEADING = "## 源站候选引用（未核验）"
+ORIGIN_REVIEW_GAP = "- 未提供可核验来源的源站候选引用（源站仍缺失）。"
+ORIGIN_REVIEW_BINDING = "- 申报的复核依据、引用序号与来源类型均为自述元数据：原始记录/来源绑定及授权均未核验，不作为证据。"
 ORIGIN_REVIEW_NOTICE = (
     "所提供的被动源站候选均未经核验，须依法对照 CDN/托管方的源站配置与访问日志核实；"
     "本节不披露任何候选地址或主机名。"
@@ -574,42 +598,22 @@ ORIGIN_REVIEW_NOTICE = (
 
 
 def _render_origin_review(attribution: dict[str, Any] | None) -> list[str]:
-    """渲染已脱敏的源站候选复核摘要；无摘要 → 空 list。"""
+    """渲染 gap-only 源站候选复核摘要（不列序号/来源标签）；无摘要 → 空 list。"""
     review = attribution.get("origin_candidate_review") if isinstance(attribution, dict) else None
     if not isinstance(review, dict):
         return []
-    from fxapk.core.origin_projection import _REVIEW_MAX_ORDINAL, _REVIEW_MAX_REFS
+    from fxapk.core.origin_projection import _REVIEW_MAX_REFS
 
     basis = _REVIEW_BASIS_CN.get(_str_or_empty(review.get("review_basis")))
     if basis is None:
         return []
-    lines = [ORIGIN_REVIEW_HEADING, "", f"- 复核依据：{_md_safe(basis)}"]
-    refs = review.get("references")
-    shown = 0
-    seen: set[tuple[int, str]] = set()
-    overflow = False
-    for ref in refs[:_REVIEW_MAX_REFS * 4] if isinstance(refs, list) else ():
-        if not isinstance(ref, dict):
-            continue
-        ordinal = ref.get("ordinal")
-        if type(ordinal) is not int or not 1 <= ordinal <= _REVIEW_MAX_ORDINAL:
-            continue
-        key = _str_or_empty(ref.get("provenance"))
-        prov = _REVIEW_PROVENANCE_CN.get(key)
-        if prov is None or (ordinal, key) in seen:
-            continue
-        if shown >= _REVIEW_MAX_REFS:
-            overflow = True
-            break
-        seen.add((ordinal, key))
-        lines.append(f"- 候选引用 #{ordinal}（来源类型：{_md_safe(prov)}；状态：未核验）")
-        shown += 1
-    if isinstance(refs, list) and len(refs) > _REVIEW_MAX_REFS * 4:
-        overflow = True
-    if not shown:
-        lines.append("- 未提供可核验来源的源站候选引用（源站仍缺失）。")
-    elif overflow or review.get("truncated") is True:
-        lines.append("- （另有引用未列，已按上限截断）")
+    lines = [ORIGIN_REVIEW_HEADING, "", f"- 申报复核依据（未核验）：{basis}", ORIGIN_REVIEW_GAP,
+             ORIGIN_REVIEW_BINDING]
+    count = review.get("unbound_reference_count")
+    if type(count) is int and 0 < count <= _REVIEW_MAX_REFS:
+        lines.append(f"- 未绑定的申报引用：{count} 条（不列明细）")
+    if review.get("truncated") is True:
+        lines.append("- （申报引用已按上限截断）")
     lines.append(f"- {ORIGIN_REVIEW_NOTICE}")
     return lines
 
