@@ -990,7 +990,16 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
             inherited_edge["inherited_from_domain"] = True
             ip_attribution["edge_provider"] = inherited_edge
 
-    if not ips and domain_edge_provider is None:
+    network_topology = None
+    if kind_s == "ip":
+        # 独立的路由拓扑投影：只来自 source_status 许可的 bgp_topology payload，前缀须覆盖端点；
+        # 不进 ips 五层，不产生 origin_network / service_operator / 结案结论。
+        from fxapk.attribution.models import project_network_topology
+
+        network_topology = project_network_topology(
+            provider_payload_if_hit(enrichment, "bgp_topology"), ip=str(value or ""))
+
+    if not ips and domain_edge_provider is None and network_topology is None:
         return None
     result: dict[str, Any] = {
         "endpoint": str(value or ""),
@@ -999,6 +1008,8 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
     }
     if domain_edge_provider is not None:
         result["domain_edge_provider"] = domain_edge_provider
+    if network_topology is not None:
+        result["network_topology"] = network_topology
     return result
 
 

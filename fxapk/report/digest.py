@@ -416,6 +416,46 @@ def _compact_network_attribution(raw: Any) -> dict[str, Any] | None:
     }
 
 
+#: digest 里 network_topology 段最多带几个端点。
+_TOPOLOGY_ENDPOINT_CAP = 20
+
+
+def _compact_network_topology(endpoints: object) -> dict[str, Any] | None:
+    """bgp_topology 富化 → 独立有界的路由拓扑段。复用归因层的类型化投影；不带端点原值，不参与归属/结案/排序。"""
+    from fxapk.attribution.models import TOPOLOGY_CAVEAT, project_network_topology
+    from fxapk.core.source_status import provider_payload_if_hit
+
+    rows: list[dict[str, Any]] = []
+    total = rejected = 0
+    for endpoint in _list(endpoints):
+        enrichment = endpoint.get("enrichment") if isinstance(endpoint, dict) else None
+        payload = provider_payload_if_hit(enrichment, "bgp_topology")
+        if not isinstance(payload.get("network_topology"), dict):
+            continue
+        total += 1
+        if len(rows) >= _TOPOLOGY_ENDPOINT_CAP:
+            continue
+        value = endpoint.get("value")
+        # 必须是显式类型化的 IP 端点，才能做前缀绑定；缺失/域名输入不投影。
+        if endpoint.get("kind") != "ip" or not isinstance(value, str) or not value.strip():
+            rejected += 1
+            continue
+        projected = project_network_topology(payload, ip=value)
+        if projected is None:
+            rejected += 1
+            continue
+        rows.append(projected)
+    if not total:
+        return None
+    return {
+        "count": total,
+        "rejected": rejected,
+        "truncated": total > len(rows) + rejected,
+        "entries": rows,
+        "caveat": TOPOLOGY_CAVEAT,
+    }
+
+
 def _claim_field(claims: dict, claim: str, key: str, fallback: Any) -> Any:
     """从 claims 表里取某条主张的字段；结构不合预期 → fallback（不抛）。"""
     entry = claims.get(claim)
@@ -882,6 +922,8 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
             for row in origin_checks if isinstance(row, dict)]
     if network_attribution is not None:
         digest["network_attribution"] = network_attribution
+    if (topology := _compact_network_topology(report.get("endpoints"))) is not None:
+        digest["network_topology"] = topology
     # ★告警（codex C1）：redact 模式下自由文本命中并抹掉了结构化 PII → 显式标记，不静默
     #   （提醒操作者上游把受害人 PII 写进了 subject/notes 等自由文本，脱敏虽已兜底但源头应修）。
     if redact and pii_flag[0]:
