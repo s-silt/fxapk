@@ -146,13 +146,19 @@ def _origin_status(enrichment: Mapping[str, object]) -> dict[str, object]:
             CAT_CDN,
             CAT_SECURITY_PROXY,
         }:
-            return {
+            missing = {
                 "required": True,
                 "status": "missing",
                 "edge_candidate": shodan_org,
                 "candidate_source": "shodan",
                 "reason": "CDN or edge profile is a candidate; Origin remains unverified",
             }
+            from fxapk.core.origin_projection import project_origin_candidate_review
+
+            review = project_origin_candidate_review(dict(enrichment))
+            if review is not None:
+                missing["candidate_review"] = review
+            return missing
         return {"required": False, "status": "not_applicable"}
     origin = _mapping(enrichment.get("origin"))
     origin_ips = origin.get("ips")
@@ -183,6 +189,11 @@ def _origin_status(enrichment: Mapping[str, object]) -> dict[str, object]:
             "candidates": origin_ips or candidates or [origin.get("ip")],
             "confirmation_required": True,
         }
+    from fxapk.core.origin_projection import project_origin_candidate_review
+
+    review = project_origin_candidate_review(dict(enrichment))
+    if review is not None:
+        missing["candidate_review"] = review
     return missing
 
 
@@ -691,6 +702,12 @@ def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
             origin = {"required": True, "status": CLOSURE_COMPLETE}
         else:
             origin = {"required": True, "status": "missing"}
+            # 父域自带的复核上下文仅作展示附在父 origin 上；不注入子 IP 证据、不改结论。
+            from fxapk.core.origin_projection import project_origin_candidate_review
+
+            review = project_origin_candidate_review(dict(endpoint.enrichment))
+            if review is not None:
+                origin["candidate_review"] = review
     statuses = {str(layer.get("status")) for layer in layers.values()}
     status = CLOSURE_COMPLETE if statuses == {CLOSURE_COMPLETE} else CLOSURE_PARTIAL
     if origin.get("required") is True and origin.get("status") != CLOSURE_COMPLETE:

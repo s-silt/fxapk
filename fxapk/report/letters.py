@@ -495,11 +495,127 @@ def _attribution_index(report: dict[str, Any]) -> dict[tuple[str, str], dict[str
         dep = att.get("domain_edge_provider")
         if not ((isinstance(ips, list) and ips) or (isinstance(dep, dict) and dep.get("name"))):
             continue
+        # 源站候选人工复核：缓存/原始 attribution 里自带的 origin_candidate_review 一律丢弃，
+        # 只采纳 project_origin_candidate_review 现算的脱敏摘要（序号+枚举来源），且仅附在
+        # 已有 CDN/分发证据的同一端点上；不新建受文机关/文书，不读原始候选字段。
+        from fxapk.core.origin_projection import ORIGIN_REVIEW_KEY, project_origin_candidate_review
+
+        if ORIGIN_REVIEW_KEY in att:
+            att = {k: v for k, v in att.items() if k != ORIGIN_REVIEW_KEY}
+        review = project_origin_candidate_review(enr)
+        if review is not None and _has_edge_evidence(att):
+            att = {**att, ORIGIN_REVIEW_KEY: review}
         if isinstance(kind, str) and kind.strip():
             index[(kind.strip().lower(), infra.match_key(kind, value))] = att
         else:
             index[("", value.strip().lower())] = att
     return index
+
+
+def _has_edge_evidence(att: dict[str, Any]) -> bool:
+    dep = att.get("domain_edge_provider")
+    if isinstance(dep, dict) and dep.get("name"):
+        return True
+    ips = att.get("ips")
+    return isinstance(ips, list) and any(
+        isinstance(layer, dict) and isinstance(layer.get("edge_provider"), dict)
+        and layer["edge_provider"].get("name")
+        for layer in ips
+    )
+
+
+def _edge_provider_names(att: dict[str, Any]) -> set[str]:
+    """已有边缘服务商名 + 其显式绑定的 request_target（域名级与逐 IP），归一后返回。"""
+    names: set[str] = set()
+    edges: list[Any] = [att.get("domain_edge_provider")]
+    ips = att.get("ips")
+    for layer in ips if isinstance(ips, list) else ():
+        edges.append(layer.get("edge_provider") if isinstance(layer, dict) else None)
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        for key in ("name", "request_target"):
+            if isinstance(edge.get(key), str):
+                names.add(edge[key])
+    return {n for n in (_norm_party(x) for x in names) if n}
+
+
+#: 受文机关里允许出现在服务商名之后的固定通用称谓（整词，空格分隔）；其余一律视为不匹配。
+_RECIPIENT_ROLE_SUFFIXES = frozenset({"服务商"})
+#: core/leads.py 的 _domain_lead/_ip_lead 生成的固定受文机关前缀（归一后），及候选变体的固定尾注。
+_PIPELINE_EDGE_PREFIX = "cdn / 分发服务商："
+_PIPELINE_EDGE_CANDIDATE_PREFIX = "cdn / 分发服务商候选："
+_PIPELINE_LEGAL_ENTITY_SUFFIX = "（需核实法定主体）"
+
+
+def _norm_party(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def _pipeline_recipient_party(norm: str) -> str:
+    """从流水线固定受文机关形态取出服务商名；非这些形态 → 空串。不做子串/近似匹配。"""
+    if norm.startswith(_PIPELINE_EDGE_PREFIX):
+        return norm[len(_PIPELINE_EDGE_PREFIX):].strip()
+    # 候选变体由 _domain_lead 以「{原受文}；CDN / 分发服务商候选：X」追加在末段。
+    tail = norm.rsplit("；", 1)[-1].strip()
+    if tail.startswith(_PIPELINE_EDGE_CANDIDATE_PREFIX):
+        party = tail[len(_PIPELINE_EDGE_CANDIDATE_PREFIX):].strip()
+        if party.endswith(_PIPELINE_LEGAL_ENTITY_SUFFIX):
+            party = party[: -len(_PIPELINE_LEGAL_ENTITY_SUFFIX)].strip()
+        return party
+    return ""
+
+
+def _recipient_is_edge_provider(recipient: Any, att: dict[str, Any]) -> bool:
+    """受文机关须与已有 CDN/分发边缘服务商名或其显式 request_target 精确匹配。
+
+    接受：裸名（大小写/空白归一，可带固定称谓后缀）或 core/leads.py 生成的固定
+    「CDN / 分发服务商：」「CDN / 分发服务商候选：」形态；不做子串/近似/别名匹配。
+    """
+    if not isinstance(recipient, str):
+        return False
+    names = _edge_provider_names(att)
+    if not names:
+        return False
+    norm = _norm_party(recipient)
+    if norm in names:
+        return True
+    party = _pipeline_recipient_party(norm)
+    if party:
+        return party in names
+    head, _, tail = norm.rpartition(" ")
+    return bool(head) and tail in _RECIPIENT_ROLE_SUFFIXES and head in names
+
+
+_REVIEW_BASIS_CN = {"manual": "人工复核", "authorized": "经授权复核"}
+ORIGIN_REVIEW_HEADING = "## 源站候选引用（未核验）"
+ORIGIN_REVIEW_GAP = "- 本节所列申报引用记录（如有）均未提供可核验来源、绑定或授权（不影响另行独立核验的源站结论）。"
+ORIGIN_REVIEW_BINDING = "- 申报的复核依据、引用序号与来源类型均为自述元数据：原始记录/来源绑定及授权均未核验，不作为证据。"
+ORIGIN_REVIEW_NOTICE = (
+    "本节不表明存在或不存在任何源站候选或线索；如有源站线索，均须独立核验，"
+    "并依法对照 CDN/托管方的源站配置与访问日志核实后方可采用；本节不披露任何候选地址或主机名。"
+)
+
+
+def _render_origin_review(attribution: dict[str, Any] | None) -> list[str]:
+    """渲染 gap-only 源站候选复核摘要（不列序号/来源标签）；无摘要 → 空 list。"""
+    review = attribution.get("origin_candidate_review") if isinstance(attribution, dict) else None
+    if not isinstance(review, dict):
+        return []
+    from fxapk.core.origin_projection import _REVIEW_MAX_REFS
+
+    basis = _REVIEW_BASIS_CN.get(_str_or_empty(review.get("review_basis")))
+    if basis is None:
+        return []
+    lines = [ORIGIN_REVIEW_HEADING, "", f"- 申报复核依据（未核验）：{basis}", ORIGIN_REVIEW_GAP,
+             ORIGIN_REVIEW_BINDING]
+    count = review.get("unbound_reference_count")
+    if type(count) is int and 0 < count <= _REVIEW_MAX_REFS:
+        lines.append(f"- 未绑定的申报引用：{count} 条（不列明细）")
+    if review.get("truncated") is True:
+        lines.append("- （申报引用已按上限截断）")
+    lines.append(f"- {ORIGIN_REVIEW_NOTICE}")
+    return lines
 
 
 #: 五层归属链里「实际运营者」那一层的固定值。★恒为未知：五层模型里它**绝不**从基础设施
@@ -722,6 +838,11 @@ def _lead_to_letter(
         attribution = attr_index.get((category.strip().lower(), infra.match_key(category, raw_value)))
         if attribution is None:  # 端点侧缺 kind 时的通配兜底（见 _attribution_index）
             attribution = attr_index.get(("", infra.match_key(category, raw_value)))
+    # 源站候选摘要仅给受文机关即已有 CDN/分发边缘服务商的文书；其他受文机关正文与结构化
+    # attribution 均不带该摘要（不改受文机关/出函资格）。
+    if (isinstance(attribution, dict) and "origin_candidate_review" in attribution
+            and not _recipient_is_edge_provider(recipient, attribution)):
+        attribution = {k: v for k, v in attribution.items() if k != "origin_candidate_review"}
     attribution_lines = _render_attribution_chain(attribution) if isinstance(attribution, dict) else []
     # 形态存疑：判定靠外部佐证而非样本内的地址性证据，正文顶部要显著警示（见 Lead.shape_uncertain）。
     shape_uncertain = bool(lead.get("shape_uncertain"))
@@ -757,6 +878,12 @@ def _lead_to_letter(
     )
     if catalog_lines:
         body_md = body_md.rstrip() + "\n\n" + "\n".join(catalog_lines).rstrip() + "\n"
+    review_lines = (
+        _render_origin_review(attribution)
+        if category.strip().upper() in _INFRA_LEAD_CATEGORIES else []
+    )
+    if review_lines:
+        body_md = body_md.rstrip() + "\n\n" + "\n".join(review_lines).rstrip() + "\n"
     return {
         # 结构化回带：消费方不必去正文里捞这句（与 sni_masquerade 同理）。
         "manually_restored": restored_sources,

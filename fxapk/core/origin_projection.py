@@ -212,3 +212,70 @@ def publish_projection(payload: dict[str, Any], receipt: Path) -> dict[str, Any]
               if p.is_file() and p.name != "SHA256.json"}
     (directory / "SHA256.json").write_text(json.dumps(hashes, indent=2), encoding="utf-8")
     return status
+
+
+# Human review metadata for origin candidates.  This feature only consumes
+# pre-supplied report metadata (no ingest API, no lookup).  A manually/
+# authorized-marked block with a fixed schema is recognised, but its self-
+# declared basis, ordinals and provenance enums are NOT proof of original
+# records or authorization: nothing binds them to verifiable in-report
+# evidence, so the summary is always the generic ``no_verifiable_source`` gap
+# with source binding and authorization explicitly unverified.  Ordinals and
+# source labels are only counted (bounded), never echoed as evidence.
+# Candidate IPs/hosts, raw notes or keys are never read or copied, and nothing
+# here fills ``origin.ip/ips/status/confirmed``.
+ORIGIN_REVIEW_KEY = "origin_candidate_review"
+_REVIEW_BASIS = frozenset({"manual", "authorized"})
+_REVIEW_PROVENANCE = frozenset({"passive_dns", "certificate_history", "hosting_record", "analyst_review"})
+_REVIEW_MAX_ORDINAL = 999
+_REVIEW_MAX_REFS = 8
+_REVIEW_SCAN_CAP = 128
+
+
+def project_origin_candidate_review(enrichment: Any) -> dict[str, Any] | None:
+    """Return a sanitized, bounded, gap-only review summary or ``None``.
+
+    ``None``: block absent/malformed or not declared manual/authorized.
+    Otherwise always ``status == "no_verifiable_source"``: declared ordinal/enum
+    references are unbound to any original record, so only their bounded count
+    (``unbound_reference_count`` ≤ ``_REVIEW_MAX_REFS``) and ``truncated`` are kept.
+    """
+    if not isinstance(enrichment, dict):
+        return None
+    block = enrichment.get(ORIGIN_REVIEW_KEY)
+    if not isinstance(block, dict):
+        return None
+    basis = block.get("review_basis")
+    if not isinstance(basis, str) or basis not in _REVIEW_BASIS:
+        return None
+    raw_refs = block.get("references")
+    if not isinstance(raw_refs, list):
+        raw_refs = []
+    seen: set[tuple[int, str]] = set()
+    # Bounded scan: entries past the cap are never inspected; report truthfully.
+    truncated = len(raw_refs) > _REVIEW_SCAN_CAP
+    for item in raw_refs[:_REVIEW_SCAN_CAP]:
+        if not isinstance(item, dict):
+            continue
+        ordinal = item.get("ordinal")
+        provenance = item.get("provenance")
+        if type(ordinal) is not int or not 1 <= ordinal <= _REVIEW_MAX_ORDINAL:
+            continue
+        if not isinstance(provenance, str) or provenance not in _REVIEW_PROVENANCE:
+            continue
+        key = (ordinal, provenance)
+        if key in seen:
+            continue
+        if len(seen) >= _REVIEW_MAX_REFS:
+            truncated = True
+            break
+        seen.add(key)
+    return {
+        "status": "no_verifiable_source",
+        "review_basis": basis,
+        "source_binding": "unverified",
+        "authorization": "unverified",
+        "unbound_reference_count": len(seen),
+        "truncated": truncated,
+        "confirmation_required": True,
+    }
