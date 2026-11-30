@@ -1,0 +1,62 @@
+# Q1-B 形式化不变量
+
+状态：controller 已在本地隔离 Z3 运行时中执行完整 formal 套件并全部通过（256 项，13.84 秒，含 `coverage_lattice` 测试）。所有模型均为有限抽象，来源标签如实标注；不构成运行时、设备或线上行为保证。所有输入均为安全合成数据。依赖可选包 `z3-solver`，缺失时整体 skip。
+
+证明对象是每个文件内的有限 Z3 模型；与生产代码的关系只由 L1 逐点交叉核对建立，且仅覆盖所列抽象状态。
+
+## 1. 可见性穷尽性主张
+
+- 文件：`tests/formal/test_z3_visibility_claims.py`
+- 被测：`fxapk.core.visibility._derive_claims`；L2 侧 `blocks_claim` / `evaluate_closure` 的 visibility gate。
+- 不变量：任一依赖源确证不可见 → 主张非 eligible 且进入 blocked（UNSAT 违规）；依赖源 unknown 同样阻断。
+- 控制：全 complete 时主张成立（SAT）；突变体验证灵敏度。
+- 范围外：`_ordered_visibility` 的 meta→source 投影规则。
+
+## 2. 闭环 capture-quality 门
+
+- 文件：`tests/formal/test_z3_closure_gates.py`
+- 被测：`fxapk.core.closure.gates.evaluate_capture_quality`、`evaluate_closure`。
+- 不变量：缺同轮双向业务证据 → 不得 complete；仅 modified-runtime 观测 → 封顶 partial；CDN origin 缺失在 `evaluate_closure` 聚合为缺口。
+- 控制：满足全部条件存在 complete（SAT）。
+- 已覆盖：两轮实际 sequence 求值；禁止跨轮 pooling，并含阳性控制。
+- 假设：计数截断到 {0,1,2}，门控只区分 0/非0/严格大于。
+- 范围外：`_capture_meta` 派生。
+
+## 3. Phase2 判决 replay stale
+
+- 文件：`tests/formal/test_z3_phase2_decision.py`
+- 被测：`fxapk.core.phase2.chain.replay_stale`（委派 `is_stale`）。
+- 不变量：`decided_against.inventory_fingerprint` 缺失、非 SHA-256、或与当前清单指纹不同 → 必须 stale（"not stale" UNSAT）。
+- 控制：指纹一致 → 非 stale（SAT）。
+- L1：声明 {无 decided_against, 缺失, 非 SHA, fp_a, fp_b} × 当前 {fp_a, fp_b} 逐点比较。
+- 已覆盖：`run_gate` 与抽象模型在 conflict / unbound / excluded-runtime 上逐点比较，使用 8 个真实生产用例（G2/G3/G8），另含 stale replay。
+- 假设：`is_stale` 只做 `!=` 比较，两个合法指纹足以代表相等/不等。当前指纹非法时抛 `ChainError`，单独断言，不在模型内。
+- 范围外：`fxapk.core.phase2.decision` 的记录校验、判决图校验（`validate_decision_record`、`validate_decision_graph`）。
+
+## 4. 证据作用域
+
+- 文件：`tests/formal/test_z3_evidence_scope.py`
+- 被测：`fxapk.core.evidence_scope.serialized_has_case_evidence`（含 `fxapk.core.models.evidence_source_is_direct`）、`project_serialized_closure`。
+- 不变量：
+  - scope 不是精确令牌 `case_evidence`（含带空白、缺失、batch_reference、legacy_unspecified）→ 非直接证据（UNSAT）；
+  - 来源 `derived-native` / `external-web-observation`（strip+casefold 后）→ 非直接证据（UNSAT）；
+  - 投影不升级：非 complete 输入不得输出 complete（UNSAT）；complete 但 targets 缺失/为空 → failed。
+- 控制：case_evidence + 直接来源 → 直接证据（SAT）。
+- 已覆盖：`Lead.is_runtime_contact` / seen 及 runtime-observed consumer 与 source/scope 域比较；保留 serialized closure 检查。
+- 假设：单条 ref 抽象；来源取有限代表值；非字符串来源视为直接（生产代码现行语义）。
+
+## 5. coverage_lattice 秩有效性
+
+- 模型：8 个可见性状态，显式秩向量；对生产实现的全部有序 8×8 状态对逐一比较。
+- 不变量：合并结果秩 = 两者秩的最大值（worst rank）；任何观测为非 complete 的状态合并后不得变为 complete。
+- 控制：显式 complete 与 unknown 的阳性控制。
+- 性质：秩语义定理，不是 payload 顺序证明。
+- 结果：在所测有限域内未发现生产代码反例。
+
+## 未覆盖
+
+- 无新增未覆盖项；各节所列假设与范围外限制仍然有效。
+
+## 不匹配报告
+
+未发现经验证的生产代码 Z3 反例。早期的 import / mutation 失败来自测试 harness，不是生产代码问题。
