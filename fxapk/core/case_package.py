@@ -477,6 +477,11 @@ def resolve_package_artifact_path(
     return ArtifactPathVerdict.INSIDE, resolved
 
 
+def _has_parent_component(relative_path: str) -> bool:
+    """按 ``/`` 与 ``\\`` 两种分隔符拆分，判断是否含独立的 ``..`` 组件。"""
+    return ".." in relative_path.replace("\\", "/").split("/")
+
+
 def verify_case_package(manifest_path: str | Path) -> dict[str, object]:
     """校验 manifest 自身 package_id、路径边界和全部附件字节哈希；绝不把 READY 当完整性。"""
     manifest = Path(manifest_path)
@@ -552,6 +557,10 @@ def verify_case_package(manifest_path: str | Path) -> dict[str, object]:
             continue
         if verdict is not ArtifactPathVerdict.INSIDE or resolved is None:
             issues.append(f"artifact[{index}] escapes package root")
+            continue
+        if _has_parent_component(rel):
+            # Phase1 清单只接受规范相对路径：包内 ``..`` 别名同样拒绝，共享解析器口径不变。
+            issues.append(f"artifact[{index}] has unsafe path")
             continue
         if resolved in seen_artifact_paths:
             issues.append(f"artifact[{index}] duplicates an earlier artifact path")
