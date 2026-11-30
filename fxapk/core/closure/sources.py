@@ -26,6 +26,10 @@ from fxapk.core.closure.layers import _normalize_source_status
 
 _MAX_RESOLVED_IPS_PER_TARGET = 8
 
+#: 路由拓扑是纯信息性被动富化：不进结案源调度、不消耗结案预算、不参与结案严格核算。
+#: 它在 analyze 期的普通被动富化（CappedSession 直连）里独立运行；这里只保真它已有的观测。
+_TOPOLOGY_PROVIDER = "bgp_topology"
+
 
 def _source_is_terminal(
     enricher: object,
@@ -57,6 +61,8 @@ def _enrichers_to_run(
         enricher
         for enricher in enrichers
         if endpoint.kind in (getattr(enricher, "applies_to", []) or [])
+        # 信息性拓扑不进结案重跑调度：它的缺失不得触发结案期请求或预算消耗。
+        and str(getattr(enricher, "name", "")) != _TOPOLOGY_PROVIDER
     ]
     if refresh:
         return applicable
@@ -91,10 +97,25 @@ def _ensure_source_status_coverage(
     if not isinstance(raw_statuses, dict):
         raw_statuses = {}
         endpoint.enrichment["source_status"] = raw_statuses
+    # 信息性拓扑：已核实的 hit 留在 source_status 供投影；任何非 hit 观测隔离到补充状态，
+    # 不作为结案门控行，也不在下方循环里被合成 missing_outcome。
+    if _TOPOLOGY_PROVIDER in raw_statuses:
+        topology = normalize_source_status(raw_statuses[_TOPOLOGY_PROVIDER])
+        if topology.get("status") == "hit":
+            raw_statuses[_TOPOLOGY_PROVIDER] = topology
+        else:
+            del raw_statuses[_TOPOLOGY_PROVIDER]
+            supplemental = endpoint.enrichment.setdefault("supplemental_source_status", {})
+            if not isinstance(supplemental, dict):
+                supplemental = {}
+                endpoint.enrichment["supplemental_source_status"] = supplemental
+            supplemental[_TOPOLOGY_PROVIDER] = topology
     for enricher in enrichers:
         if endpoint.kind not in (getattr(enricher, "applies_to", []) or []):
             continue
         provider = str(getattr(enricher, "name", "") or type(enricher).__name__)
+        if provider == _TOPOLOGY_PROVIDER:
+            continue
         # A missing provider entry is not the same thing as a recorded failure.
         # ``normalize_source_status(None)`` deliberately fails closed for malformed
         # report data, so only normalize when the provider was actually present.
@@ -108,10 +129,7 @@ def _ensure_source_status_coverage(
         if current.get("status") in {"hit", "no_record", "failed"}:
             continue
         if not _source_is_configured(enricher):
-            raw_statuses[provider] = {
-                "status": "disabled",
-                "reason": "credential_not_configured",
-            }
+            raw_statuses[provider] = {"status": "disabled", "reason": "credential_not_configured"}
         elif config.mode == ANALYSIS_MODE_PASSIVE and getattr(enricher, "active", False):
             raw_statuses[provider] = {
                 "status": "skipped",
