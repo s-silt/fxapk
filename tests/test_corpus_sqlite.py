@@ -460,3 +460,169 @@ def test_readonly_reconcile_and_verify_reports_leave_cold_corpus_unchanged(
     }
     assert not corpus._derived_index_dir(root).exists()
     assert _snapshot_corpus_tree(root) == before
+
+
+def _warm_index(root: Path) -> tuple[corpus_sqlite.CorpusSqliteIndex, object]:
+    corpus.load_materialized_manifest(root, use_derived_index=True)
+    index = corpus_sqlite.CorpusSqliteIndex(corpus._derived_index_dir(root))
+    revision = corpus._derived_index_revision(
+        corpus_sqlite,
+        catalog.catalog_revision(root),
+        corpus.manifest_revision(root),
+    )
+    return index, revision
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+def test_package_candidates_match_full_path_and_keep_quarantine(tmp_path: Path) -> None:
+    root = _require_private_local_dir(tmp_path / "corpus")
+    _seed_corpus(root)
+    full = corpus.load_materialized_manifest(root, use_derived_index=False)
+    _warm_index(root)
+    for pkg in ("com.example.alpha", "com.example.beta", "com.example.none"):
+        got = corpus.load_materialized_package_candidates(root, pkg, strip=False)
+        assert got is not None
+        assert corpus.query(got, package_name=pkg) == corpus.query(full, package_name=pkg)
+        seen = corpus.load_materialized_package_candidates(root, f" {pkg}\u3000", strip=True)
+        assert seen is not None
+        assert corpus.find_by(seen, f" {pkg}\u3000", by="package_name") == corpus.find_by(
+            full, f" {pkg}\u3000", by="package_name"
+        )
+    beta = corpus.load_materialized_package_candidates(root, "com.example.beta", strip=False)
+    assert corpus.visible_entries(beta) == []
+    for odd in ("", "   ", "a\x00b", "\udcff", 5, None):
+        assert corpus.load_materialized_package_candidates(root, odd, strip=True) is None
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+@pytest.mark.parametrize(
+    ("column", "payload_pkg"),
+    [
+        ("com.example.other", "com.example.alpha"),  # stale column hides a match
+        ("", "com.example.alpha"),
+        ("", 5),  # non-string would stringify into a match
+        ("com.example.alpha", ["com.example.alpha"]),
+    ],
+)
+def test_package_candidates_reject_corrupt_projection(
+    tmp_path: Path, column: str, payload_pkg: object
+) -> None:
+    root = _require_private_local_dir(tmp_path / "corpus")
+    _seed_corpus(root)
+    index, revision = _warm_index(root)
+    with sqlite3.connect(index.db_path) as conn:
+        seq, payload = conn.execute(
+            "SELECT seq, payload_json FROM manifest_rows ORDER BY seq LIMIT 1"
+        ).fetchone()
+        row = json.loads(payload)
+        row["package_name"] = payload_pkg
+        conn.execute(
+            "UPDATE manifest_rows SET package_name = ?, payload_json = ? WHERE seq = ?",
+            (column, json.dumps(row, sort_keys=True), seq),
+        )
+    assert index.read_package_candidates("com.example.alpha", expected_revision=revision) is None
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        # duplicate key: Python keeps the last value, SQLite reads the first
+        lambda p: p[:-1] + ',"package_name":"com.example.alpha"}',
+        # escaped key spelling is invisible to a literal key comparison
+        lambda p: p.replace('"package_name"', '"package\\u005fname"', 1),
+        # escaped spelling of an unrelated top-level key is also uncertain
+        lambda p: p[:-1] + ',"package\\u005Fname":"com.example.alpha"}',
+        lambda p: p[:-1],
+    ],
+)
+def test_package_candidates_reject_ambiguous_payload(tmp_path: Path, mutate) -> None:
+    root = _require_private_local_dir(tmp_path / "corpus")
+    _seed_corpus(root)
+    index, revision = _warm_index(root)
+    with sqlite3.connect(index.db_path) as conn:
+        conn.execute(
+            "UPDATE manifest_rows SET package_name = 'com.example.beta',"
+            " payload_json = ? WHERE package_name = 'com.example.beta'",
+            (mutate(conn.execute(
+                "SELECT payload_json FROM manifest_rows WHERE package_name = 'com.example.beta'"
+            ).fetchone()[0]),),
+        )
+    assert index.read_package_candidates("com.example.alpha", expected_revision=revision) is None
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        # oversize nonmatching row: the full read rejects the whole cache
+        ',"pad":"' + "x" * 65_536 + '"}',
+        # over-depth nonmatching row
+        ',"deep":' + "[" * 40 + "]" * 40 + "}",
+        # overflowing real decodes to a non-finite float
+        ',"num":1e999}',
+    ],
+)
+def test_package_candidates_reject_nonmatching_row_outside_bounds(
+    tmp_path: Path, suffix: str
+) -> None:
+    root = _require_private_local_dir(tmp_path / "corpus")
+    _seed_corpus(root)
+    index, revision = _warm_index(root)
+    with sqlite3.connect(index.db_path) as conn:
+        payload = conn.execute(
+            "SELECT payload_json FROM manifest_rows WHERE package_name = 'com.example.beta'"
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE manifest_rows SET payload_json = ? WHERE package_name = 'com.example.beta'",
+            (payload[:-1] + suffix,),
+        )
+    assert index.read_snapshot(expected_revision=revision) is None
+    assert index.read_package_candidates("com.example.alpha", expected_revision=revision) is None
+
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+def test_package_seen_rejects_edge_whitespace_projection(tmp_path: Path) -> None:
+    root = _require_private_local_dir(tmp_path / "corpus")
+    _seed_corpus(root)
+    index, revision = _warm_index(root)
+    with sqlite3.connect(index.db_path) as conn:
+        seq, payload = conn.execute(
+            "SELECT seq, payload_json FROM manifest_rows ORDER BY seq LIMIT 1"
+        ).fetchone()
+        row = json.loads(payload)
+        row["package_name"] = "com.example.alpha\u2029"
+        conn.execute(
+            "UPDATE manifest_rows SET package_name = ?, payload_json = ? WHERE seq = ?",
+            (row["package_name"], json.dumps(row, sort_keys=True, ensure_ascii=False), seq),
+        )
+    assert (
+        index.read_package_candidates(
+            "com.example.alpha", expected_revision=revision, require_unstripped_values=True
+        )
+        is None
+    )
+    assert index.read_package_candidates("com.example.alpha", expected_revision=revision) == []
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+def test_package_candidates_none_on_concurrent_catalog_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _require_private_local_dir(tmp_path / "corpus")
+    key_a, _ = _seed_corpus(root)
+    _warm_index(root)
+    orig = corpus_sqlite.CorpusSqliteIndex.read_package_candidates
+
+    def _racing(self, *args, **kwargs):
+        out = orig(self, *args, **kwargs)
+        catalog.set_record_state(
+            root, key_a, state=catalog.RECORD_QUARANTINED, reason="synthetic-race"
+        )
+        return out
+
+    monkeypatch.setattr(corpus_sqlite.CorpusSqliteIndex, "read_package_candidates", _racing)
+    assert corpus.load_materialized_package_candidates(
+        root, "com.example.alpha", strip=False
+    ) is None

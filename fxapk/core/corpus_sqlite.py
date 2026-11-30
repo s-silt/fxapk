@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import cache
 import json
 import logging
 import math
@@ -1244,6 +1245,71 @@ def _prepare_rows(
     return prepared
 
 
+@cache
+def _python_strip_whitespace_chars() -> tuple[str, ...]:
+    """Every code point ``str.strip()`` removes, derived from this interpreter."""
+    return tuple(
+        ch for ch in map(chr, range(sys.maxunicode + 1)) if ch.isspace()
+    )
+
+
+# Proves, for every row, that the ``package_name`` column equals the payload's
+# top-level ``package_name`` member whenever that member is a nonempty string,
+# and that no member type could stringify to a match without being projected.
+# Any raw ``\u`` escape could spell a top-level key that SQLite and Python
+# normalize identically (``json_each`` reports decoded keys), so the raw
+# payload text is checked instead of decoded keys: such rows disqualify the
+# fast path instead of being interpreted.  Other JSON escapes cannot decode to
+# characters of ``package_name``; duplicates are counted on decoded keys.
+_PACKAGE_PROJECTION_VIOLATION_SQL = """
+    SELECT 1 FROM manifest_rows
+    WHERE NOT json_valid(payload_json)
+       OR json_type(payload_json) IS NOT 'object'
+       OR instr(payload_json, char(92, 117)) > 0
+       OR instr(CAST(payload_json AS BLOB), x'00') > 0
+       OR (
+            SELECT COUNT(*) FROM json_each(manifest_rows.payload_json) AS m
+            WHERE m.key = 'package_name'
+       ) > 1
+       OR coalesce(
+            json_type(payload_json, '$.package_name') NOT IN ('text', 'null'),
+            0
+       )
+       OR (
+            json_type(payload_json, '$.package_name') IS 'text'
+            AND json_extract(payload_json, '$.package_name') != ''
+            AND package_name IS NOT json_extract(payload_json, '$.package_name')
+       )
+"""
+
+# Whole-table proof of the bounds the full read enforces row by row: count,
+# per-row and aggregate UTF-8 byte sizes, and TEXT storage.
+_PACKAGE_BOUNDS_SQL = """
+    SELECT COUNT(*),
+           coalesce(MAX(length(CAST(payload_json AS BLOB))), 0),
+           coalesce(SUM(length(CAST(payload_json AS BLOB))), 0),
+           coalesce(SUM(typeof(payload_json) IS NOT 'text'), 0)
+    FROM manifest_rows
+"""
+
+# Rows whose nesting or numbers SQL cannot cheaply prove safe: more opening
+# brackets than ``max_json_depth`` (an upper bound on nesting), any real
+# number (may overflow to a non-finite float), or any JSON integer SQLite
+# could not hold natively (labelled 'integer' but with a non-integer atom).
+# These are decoded and checked exactly like the full read before any result
+# is returned.
+_PACKAGE_UNPROVEN_SHAPE_SQL = """
+    SELECT payload_json FROM manifest_rows
+    WHERE length(payload_json)
+          - length(replace(replace(payload_json, '{', ''), '[', '')) > ?
+       OR EXISTS (
+            SELECT 1 FROM json_tree(manifest_rows.payload_json) AS t
+            WHERE t.type = 'real'
+               OR (t.type = 'integer' AND typeof(t.atom) IS NOT 'integer')
+       )
+"""
+
+
 def _decode_row_json(
     payload_json: Any,
     *,
@@ -1899,6 +1965,121 @@ class CorpusSqliteIndex:
                 return None
 
             cursor = conn.execute(sql, params)
+            result: list[dict[str, Any]] = []
+            total_bytes = 0
+            for (payload_json,) in cursor:
+                if len(result) >= self._limits.max_rows:
+                    conn.execute("ROLLBACK")
+                    return None
+                decoded = _decode_row_json(payload_json, limits=self._limits)
+                if decoded is None:
+                    conn.execute("ROLLBACK")
+                    return None
+                row_dict, row_bytes = decoded
+                total_bytes += row_bytes
+                if total_bytes > self._limits.max_total_json_bytes:
+                    conn.execute("ROLLBACK")
+                    return None
+                result.append(row_dict)
+            conn.execute("ROLLBACK")
+            return result
+        except sqlite3.Error:
+            return None
+        finally:
+            conn.close()
+
+    def read_package_candidates(
+        self,
+        package_name: str,
+        *,
+        expected_revision: str | CorpusRevision,
+        require_unstripped_values: bool = False,
+    ) -> list[dict[str, Any]] | None:
+        """Return a manifest-ordered superset of rows whose payload
+        ``package_name`` equals ``package_name`` exactly, or ``None``.
+
+        ``None`` whenever the indexed projection cannot be proven to contain
+        every such row: callers must fall back to their authoritative path and
+        must re-apply their own predicate (rows projected from ``package`` are
+        returned too).  With ``require_unstripped_values`` the cache must also
+        prove no nonempty payload value has ``str.strip()`` whitespace at an
+        edge, so equality on the column equals equality after stripping.
+        """
+        if (
+            not isinstance(package_name, str)
+            or not package_name
+            or "\x00" in package_name
+        ):
+            return None
+        try:
+            key_bytes = len(package_name.encode("utf-8"))
+        except UnicodeEncodeError:
+            return None
+        if key_bytes > self._limits.max_key_bytes:
+            return None
+        norm_rev = _normalize_revision(
+            expected_revision,
+            max_key_bytes=self._limits.max_key_bytes,
+        )
+        violation_sql = _PACKAGE_PROJECTION_VIOLATION_SQL
+        violation_params: list[Any] = []
+        if require_unstripped_values:
+            ws = _python_strip_whitespace_chars()
+            marks = ",".join("?" * len(ws))
+            violation_sql += f"""
+       OR (
+            json_type(payload_json, '$.package_name') IS 'text'
+            AND package_name != ''
+            AND (substr(package_name, 1, 1) IN ({marks})
+                 OR substr(package_name, -1, 1) IN ({marks}))
+       )
+"""
+            violation_params.extend(ws)
+            violation_params.extend(ws)
+        violation_sql += " LIMIT 1"
+
+        conn = self._open_read_connection()
+        if conn is None:
+            return None
+        try:
+            conn.execute("BEGIN DEFERRED")
+            meta = _read_verified_metadata(
+                conn,
+                expected_revision=norm_rev,
+                limits=self._limits,
+            )
+            if meta is None:
+                conn.execute("ROLLBACK")
+                return None
+            if conn.execute(violation_sql, violation_params).fetchone() is not None:
+                conn.execute("ROLLBACK")
+                return None
+            encoding = conn.execute("PRAGMA encoding").fetchone()
+            count, max_bytes, sum_bytes, non_text = conn.execute(
+                _PACKAGE_BOUNDS_SQL
+            ).fetchone()
+            if (
+                encoding is None
+                or encoding[0] != "UTF-8"
+                or non_text
+                or count > self._limits.max_rows
+                or max_bytes > self._limits.max_row_json_bytes
+                or sum_bytes > self._limits.max_total_json_bytes
+            ):
+                conn.execute("ROLLBACK")
+                return None
+            for (payload_json,) in conn.execute(
+                _PACKAGE_UNPROVEN_SHAPE_SQL, (self._limits.max_json_depth,)
+            ):
+                if _decode_row_json(payload_json, limits=self._limits) is None:
+                    conn.execute("ROLLBACK")
+                    return None
+            cursor = conn.execute(
+                "SELECT payload_json FROM manifest_rows"
+                " WHERE package_name = ? AND package_name != ''"
+                " ORDER BY seq ASC",
+                (package_name,),
+            )
             result: list[dict[str, Any]] = []
             total_bytes = 0
             for (payload_json,) in cursor:

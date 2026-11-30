@@ -1371,3 +1371,143 @@ def test_parse_error_with_zero_flows_reaches_meta_and_closure(tmp_path) -> None:
     assert quality["floor_parse_status"] == summary.parse_status
     assert "does not imply zero traffic" in str(quality["reason"]), \
         "闭环把「没读成」当成了「确实没有流量」"
+
+
+# ======================================================================
+# 有界流式读取：parse_pcap 文件入口与 parse_pcap_bytes 结果逐字节一致
+# ======================================================================
+
+
+def _short_classic_record() -> bytes:
+    header = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    return header + struct.pack("<IIII", 1, 0, 0xFFFFFFF0, 0xFFFFFFF0) + b"\x00" * 4
+
+
+def _short_pcapng_block() -> bytes:
+    ng = _pcapng_one_epb("<", 6, 1_000_000)
+    return ng + struct.pack("<II", 0x00000006, 0xFFFFFFF0) + b"\x00" * 8
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        _sample_pcap(),
+        _pcapng_one_epb("<", 9, 2_000_250_000_000) + _pcapng_one_epb(">", 6, 2_000_000_000),
+        _short_classic_record(),
+        _short_pcapng_block(),
+        _sample_pcap()[:-3],
+        b"\x0a\x0d\x0d\x0a" + b"\x00" * 20,
+        b"\xd4\xc3\xb2\xa1" + b"\x00" * 10,
+        b"\x0a\x0d\x0d\x0a" + struct.pack("<I", 10) + b"\x4d\x3c\x2b\x1a" + b"\x00" * 16 + struct.pack("<II", 6, 9),
+        b"HYP-not-a-capture",
+        b"",
+    ],
+    ids=["classic", "pcapng-2sec", "classic-short", "pcapng-short", "classic-tail", "ng-hdr", "classic-hdr",
+         "ng-badblen", "bad-magic", "empty"],
+)
+def test_file_entry_matches_bytes_entry(tmp_path, data: bytes) -> None:
+    path = tmp_path / "hyp.pcap"
+    path.write_bytes(data)
+    assert pcap_ingest.parse_pcap(str(path)) == pcap_ingest.parse_pcap_bytes(data)
+
+
+class _SpyStream:
+    """记录每次 read 请求长度；可在第 N 次 read 抛 OSError；可伪造比 stat 更长的内容（文件增长）。"""
+
+    def __init__(self, data: bytes, fail_at: int | None = None) -> None:
+        import io
+
+        self._inner = io.BytesIO(data)
+        self.requests: list[int] = []
+        self._fail_at = fail_at
+
+    def read(self, n: int) -> bytes:
+        self.requests.append(n)
+        if self._fail_at is not None and len(self.requests) >= self._fail_at:
+            raise OSError(5, "HYP synthetic read failure")
+        return self._inner.read(n)
+
+    def __enter__(self) -> "_SpyStream":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def _fake_path(monkeypatch, stream: _SpyStream, size: int) -> None:
+    from types import SimpleNamespace
+
+    class _FakePath:
+        def __init__(self, _p: str) -> None:
+            pass
+
+        def stat(self) -> SimpleNamespace:
+            return SimpleNamespace(st_size=size)
+
+        def open(self, _mode: str) -> _SpyStream:
+            return stream
+
+    monkeypatch.setattr(pcap_ingest, "Path", _FakePath)
+
+
+def test_declared_huge_record_reads_in_bounded_chunks(monkeypatch) -> None:
+    data = _short_classic_record()
+    stream = _SpyStream(data)
+    _fake_path(monkeypatch, stream, len(data))
+    summ = pcap_ingest.parse_pcap("hyp.pcap")
+    assert summ.parse_status == "truncated"
+    assert max(stream.requests) <= 65536
+
+
+def test_pcapng_unused_blocks_skipped_in_bounded_chunks(monkeypatch) -> None:
+    """SHB/未知块按块长丢弃：块序与后续帧保留、截断仍标记、每次底层 read 不超分块上限。"""
+    import io
+
+    from fxapk.dynamic import _pcap_wire
+
+    monkeypatch.setattr(_pcap_wire, "_READ_CHUNK", 16)
+    unknown = struct.pack("<II", 0x0BAD0001, 12 + 64) + b"\x00" * 64 + struct.pack("<I", 12 + 64)
+    ng = _pcapng_one_epb("<", 6, 1_000_000)
+    shb_len = struct.unpack("<I", ng[4:8])[0]
+    data = ng[:shb_len] + unknown + ng[shb_len:] + unknown
+    stream = _SpyStream(data)
+    reader = _pcap_wire._BoundedReader(stream, len(data))
+    frames = list(_pcap_wire._iter_frames_reader(reader, {}))
+    assert [f[0] for f in frames] == [pytest.approx(1.0)]
+    assert max(stream.requests) <= 16
+
+    diag: dict[str, object] = {}
+    trunc = data + struct.pack("<II", 0x0BAD0002, 12 + 64) + b"\x00" * 8
+    assert len(list(_pcap_wire._iter_frames_reader(_pcap_wire._bytes_reader(trunc), diag))) == 1
+    assert diag.get("truncated") is True
+
+    with pytest.raises(_pcap_wire._CaptureReadError):
+        list(_pcap_wire._iter_frames_reader(_pcap_wire._BoundedReader(_SpyStream(data, fail_at=3), len(data)), {}))
+    with pytest.raises(_pcap_wire._CaptureBudgetExceeded):
+        list(_pcap_wire._iter_frames_reader(_pcap_wire._BoundedReader(io.BytesIO(data), shb_len + 20), {}))
+
+
+def test_capture_growing_past_budget_is_resource_limit(monkeypatch) -> None:
+    data = _sample_pcap()
+    monkeypatch.setattr(pcap_ingest, "MAX_CAPTURE_BYTES", len(data) - 1)
+    _fake_path(monkeypatch, _SpyStream(data), 10)  # stat 看到的小于实际读到的
+    summ = pcap_ingest.parse_pcap("hyp.pcap")
+    assert (summ.parse_status, summ.error, summ.flows) == (
+        "resource_limit", "capture grew beyond byte budget while reading", [],
+    )
+
+
+def test_growth_past_budget_after_early_stop_is_resource_limit(monkeypatch) -> None:
+    data = b"HYP-not-a-capture" + b"\x00" * 64
+    monkeypatch.setattr(pcap_ingest, "MAX_CAPTURE_BYTES", 40)
+    _fake_path(monkeypatch, _SpyStream(data), 10)
+    assert pcap_ingest.parse_pcap("hyp.pcap").parse_status == "resource_limit"
+
+
+def test_mid_stream_read_error_is_read_error_not_parse_error(monkeypatch) -> None:
+    data = _sample_pcap()
+    _fake_path(monkeypatch, _SpyStream(data, fail_at=3), len(data))
+    summ = pcap_ingest.parse_pcap("hyp.pcap")
+    assert summ.parse_status == "read_error"
+    assert summ.error == "OSError: [Errno 5] HYP synthetic read failure"
+    assert summ.flows == []

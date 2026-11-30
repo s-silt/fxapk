@@ -293,3 +293,15 @@ def test_input_limit_still_reported_after_successful_cleanup(monkeypatch, tmp_pa
     limits = isolated_ingest.IngestLimits(max_input_bytes=1)
     outcome = run_isolated("pcap", {"big.pcap": path}, limits)
     assert outcome.receipt["reason"] == "input_limit"
+
+
+def test_pcap_streaming_checks_actual_size_before_over_budget_verdict(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(pcap_ingest, "MAX_CAPTURE_BYTES", 8)
+    staged = tmp_path / "in.pcap"
+    staged.write_bytes(b"\x00" * 16)
+    with pytest.raises(ValueError, match="invalid_request"):
+        isolated_ingest._compute_pcap_streaming(staged, 1 << 40)
+    with pytest.raises(ValueError, match="invalid_request"):
+        isolated_ingest._compute_pcap_streaming(staged, 15)
+    summary = isolated_ingest._compute_pcap_streaming(staged, 16)
+    assert summary.parse_status == "resource_limit"

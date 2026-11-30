@@ -152,6 +152,20 @@ def _query_entries(
     return _corpus.visible_entries(entries, include_quarantined=include_quarantined)
 
 
+def _query_package_entries(
+    root: Path, package_name: str, *, strip: bool, include_quarantined: bool
+) -> list[dict]:
+    """Warm-cache package candidates, else the authoritative full load.
+
+    Callers still apply ``query``/``find_by`` to the result, so a candidate
+    superset yields byte-identical output to the full path.
+    """
+    rows = _corpus.load_materialized_package_candidates(root, package_name, strip=strip)
+    if rows is None:
+        return _query_entries(root, include_quarantined=include_quarantined)
+    return _corpus.visible_entries(rows, include_quarantined=include_quarantined)
+
+
 @corpus_app.command("add")
 def corpus_add(
     reports: list[Path] = typer.Argument(..., exists=True, help="一个或多个 report.json 文件。"),
@@ -279,7 +293,12 @@ def corpus_ls(
     """按条件列举库内样本（稳定 JSON）。"""
     warn_unredacted_agent_output("corpus ls")
     root = resolve_corpus(corpus)
-    entries = _query_entries(root, include_quarantined=include_quarantined)
+    if package:
+        entries = _query_package_entries(
+            root, package, strip=False, include_quarantined=include_quarantined
+        )
+    else:
+        entries = _query_entries(root, include_quarantined=include_quarantined)
     rows = _corpus.query(
         entries, package_name=package, case_id=case, packer=packer, app_type=app_type
     )
@@ -318,7 +337,12 @@ def corpus_seen(
     """
     warn_unredacted_agent_output("corpus seen")
     root = resolve_corpus(corpus)
-    entries = _query_entries(root, include_quarantined=include_quarantined)
+    if by == "package_name":
+        entries = _query_package_entries(
+            root, value, strip=True, include_quarantined=include_quarantined
+        )
+    else:
+        entries = _query_entries(root, include_quarantined=include_quarantined)
     if by == _CONFIG_OBJECT_BY:
         # 远程配置对象是列表维度（一样本可引用多个）：按 url 或 sha256 反查引用它的样本。
         hits = _corpus.find_by_config_object(entries, value)

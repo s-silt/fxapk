@@ -371,6 +371,59 @@ def _try_write_derived_index(
         logger.debug("derived corpus index write fallback")
     return True
 
+
+def load_materialized_package_candidates(
+    corpus_dir: str | Path,
+    package_name: object,
+    *,
+    strip: bool,
+) -> list[dict] | None:
+    """Warm-cache superset of materialized rows whose ``package_name`` matches.
+
+    Matching is ``_s(row["package_name"]) == package_name`` (``strip=False``,
+    ``query`` semantics) or ``.strip()`` on both sides (``strip=True``,
+    ``find_by`` semantics).  Callers MUST re-apply their predicate and
+    ``visible_entries``.  ``None`` means "not proven": use
+    :func:`load_materialized_manifest`, which also reproduces its errors.
+    """
+    if not isinstance(package_name, str):
+        return None
+    target = package_name.strip() if strip else package_name
+    if not target:
+        return None
+    root = Path(corpus_dir)
+    backend = _load_derived_index_backend()
+    if backend is None:
+        return None
+    if not backend.is_supported_sqlite_version():
+        return None
+    try:
+        cache_dir = _derived_index_dir(root)
+        if not backend.check_backend_availability(cache_dir).available:
+            return None
+        catalog_before = corpus_catalog.catalog_revision(root)
+        manifest_before = manifest_revision(root)
+        if catalog_before == "missing" and manifest_before == "missing":
+            return None
+        rows = backend.CorpusSqliteIndex(cache_dir).read_package_candidates(
+            target,
+            expected_revision=_derived_index_revision(
+                backend, catalog_before, manifest_before
+            ),
+            require_unstripped_values=strip,
+        )
+        if rows is None:
+            return None
+        if (
+            corpus_catalog.catalog_revision(root) != catalog_before
+            or manifest_revision(root) != manifest_before
+        ):
+            return None
+    except Exception:
+        logger.debug("derived corpus package read fallback")
+        return None
+    return rows
+
 def load_materialized_manifest(
     corpus_dir: str | Path,
     *,
@@ -1248,7 +1301,15 @@ def manifest_revision(corpus_dir: str | Path) -> str:
     path = manifest_path(corpus_dir)
     if not path.exists():
         return "missing"
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_MANIFEST_HASH_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+#: Streaming chunk size for manifest_revision; bounds memory, hash is byte-identical.
+_MANIFEST_HASH_CHUNK = 1 << 20
 
 
 def load_manifest_snapshot(corpus_dir: str | Path) -> tuple[list[dict], str]:
