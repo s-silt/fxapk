@@ -13,10 +13,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import stat
 from pathlib import Path
 from typing import Any, Mapping
 
 from fxapk.core.json_contract import (
+    JsonContractError,
     parse_finite_json_float as _parse_finite_float,
     reject_nonfinite_json_constant as _reject_json_constant,
 )
@@ -31,6 +33,43 @@ VERIFY_MISMATCH = "mismatch"  # 有记录哈希但对不上——文件在库内
 VERIFY_UNVERIFIABLE = "unverifiable"  # 没有记录哈希（存量记录）——是「没法验」，不是「验过没问题」
 VERIFY_MISSING = "missing"  # manifest 有记录但文件取不到（不存在/路径越界/读失败）
 VERIFY_ORPHAN = "orphan"  # reports/ 下有报告文件但 manifest 无对应记录
+
+
+
+def _os_error_codes(error: OSError) -> tuple[int | None, int | None]:
+    """Separate numeric errno and Windows winerror for an OS read failure.
+
+    Only stable integers cross the report boundary: absolute paths, decoded
+    filenames, antivirus product text and localized exception messages never
+    do. On Windows, CRT errno and OS winerror are distinct namespaces kept in
+    distinct fields. Microsoft winerror 225 is ERROR_VIRUS_INFECTED; it is
+    reported only as the number, not interpreted as a confirmed malware
+    finding, never collapsed into a translated errno and never bypassed.
+    """
+    errno_code = error.errno
+    winerror_code = getattr(error, "winerror", None)
+    # bool is an int subclass; only genuine integers are structured codes.
+    return (errno_code if type(errno_code) is int else None,
+            winerror_code if type(winerror_code) is int else None)
+
+
+def _regular_file_failure(target: Path) -> tuple[str, int | None, int | None] | None:
+    """Stat an already-confined target; ``None`` means a readable regular file.
+
+    ``Path.is_file`` swallows every metadata OSError (Python 3.14 included), so a
+    Windows winerror 225 at stat time would be misreported as a plain absence.
+    ``stat()`` follows symlinks exactly like ``is_file``; containment was already
+    decided by ``resolve_report_file``. Returns a fixed kind plus numeric codes.
+    """
+    try:
+        st = target.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", None, None
+    except OSError as exc:
+        return ("stat_failed", *_os_error_codes(exc))
+    if not stat.S_ISREG(st.st_mode):
+        return "not_regular", None, None
+    return None
 
 
 def load_stored_report_checked(
@@ -50,7 +89,10 @@ def load_stored_report_checked(
     try:
         data = report_file.read_bytes()
     except OSError as exc:
-        return None, f"cannot read stored report: {exc}"
+        errno_code, winerror_code = _os_error_codes(exc)
+        detail = (f"cannot read stored report: errno={'unknown' if errno_code is None else errno_code} "
+                  f"winerror={'na' if winerror_code is None else winerror_code}")
+        return None, detail
     recorded = _s(entry.get("report_bytes_sha256")).strip().lower()
     if recorded and hashlib.sha256(data).hexdigest() != recorded:
         return None, "stored report bytes do not match report_bytes_sha256"
@@ -61,8 +103,13 @@ def load_stored_report_checked(
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_float,
         )
-    except (UnicodeError, ValueError, RecursionError) as exc:
-        return None, f"stored report is not strict JSON: {exc}"
+    except JsonContractError as exc:
+        # Fixed enum-derived label; JsonContractError never carries the token.
+        return None, f"stored report is not strict JSON: {exc.public_message}"
+    except (UnicodeError, ValueError, RecursionError):
+        # json/Unicode exceptions can embed payload bytes or positions derived
+        # from them; only a stable category crosses the report boundary.
+        return None, "stored report is not strict JSON"
     if not isinstance(report, dict):
         return None, "stored report top level must be an object"
     return report, ""
@@ -140,22 +187,41 @@ def verify_reports(corpus_dir: str | Path) -> dict:
         if target is not None:
             try:
                 referenced.add(target.resolve())
-            except OSError:
+            except OSError as exc:
                 # 解析不了就记不进 referenced，下方 orphan 扫描可能把它误报成孤儿。
-                logger.warning("verify 无法解析报告路径，孤儿结果可能偏多：%s", target, exc_info=True)
+                # 只记数值码：异常文本/路径可能含绝对路径。
+                logger.warning("verify 无法解析报告路径，孤儿结果可能偏多：errno=%s winerror=%s",
+                               *_os_error_codes(exc))
         data: bytes | None = None
         if target is None:
             row |= {
                 "status": VERIFY_MISSING,
                 "reason": "report_path 缺失或越出语料库根（索引坏条可 corpus reindex 自愈）",
             }
-        elif not target.is_file():
-            row |= {"status": VERIFY_MISSING, "reason": "manifest 有记录但文件不在"}
+        elif (failure := _regular_file_failure(target)) is not None:
+            kind, errno_code, winerror_code = failure
+            row |= {
+                "status": VERIFY_MISSING,
+                "reason": ("文件元数据读取失败（OneDrive 未下载/权限/杀软拦截？）"
+                           if kind == "stat_failed" else "manifest 有记录但文件不在"),
+                "failure_kind": kind,
+            }
+            if kind == "stat_failed":
+                row |= {"read_errno": errno_code, "read_winerror": winerror_code}
         else:
             try:
                 data = target.read_bytes()
             except OSError as exc:
-                row |= {"status": VERIFY_MISSING, "reason": f"文件读取失败（OneDrive 未下载/权限？）：{exc}"}
+                errno_code, winerror_code = _os_error_codes(exc)
+                row |= {
+                    "status": VERIFY_MISSING,
+                    # 稳定类别 + 分立的数值 errno/winerror；绝不拼绝对路径或本地化异常文本
+                    # （含杀软中断读时的 winerror 225）——异常文本会带绝对路径与载荷片段。
+                    "reason": "文件读取失败（OneDrive 未下载/权限/杀软拦截？）",
+                    "failure_kind": "read_failed",
+                    "read_errno": errno_code,
+                    "read_winerror": winerror_code,
+                }
         if data is not None:
             if recorded is None:
                 row |= {
@@ -179,12 +245,27 @@ def verify_reports(corpus_dir: str | Path) -> dict:
         if reports_root.is_dir():
             for f in sorted(reports_root.rglob("*.report.json")):
                 try:
-                    if f.is_file() and f.resolve() not in referenced:
-                        orphans.append(f.relative_to(root).as_posix())
-                except OSError:
-                    logger.warning("orphan 扫描无法处理文件，跳过：%s", f, exc_info=True)
-    except OSError:
-        logger.warning("orphan 扫描失败：%s", reports_root, exc_info=True)
+                    # 已被 manifest 引用的文件上面已 stat 过，不再重复 stat。
+                    if f.resolve() in referenced:
+                        continue
+                except OSError as exc:
+                    logger.warning("orphan 扫描无法解析文件，跳过：errno=%s winerror=%s",
+                                   *_os_error_codes(exc))
+                    continue
+                except RuntimeError:
+                    # Python 3.11/3.12 对符号链接环 resolve() 抛 RuntimeError（非 OSError）；
+                    # 与历史 is_file()==False 一致跳过，不计入 orphan，也不泄露路径或异常文本。
+                    logger.warning("orphan 扫描遇到符号链接循环，跳过")
+                    continue
+                failure = _regular_file_failure(f)
+                if failure is None:
+                    orphans.append(f.relative_to(root).as_posix())
+                elif failure[0] == "stat_failed":
+                    # 有界类别 + 数值码；不带路径、异常文本或 traceback。
+                    logger.warning("orphan 扫描无法读取文件元数据，跳过：errno=%s winerror=%s",
+                                   failure[1], failure[2])
+    except OSError as exc:
+        logger.warning("orphan 扫描失败：errno=%s winerror=%s", *_os_error_codes(exc))
 
     return {
         "counts": {**counts, VERIFY_ORPHAN: len(orphans)},

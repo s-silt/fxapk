@@ -45,7 +45,38 @@ class Compression(str, Enum):
 
 
 class ArchiveError(ValueError):
-    """Only stable metadata codes cross the command/report boundary."""
+    """Only stable metadata codes cross the command/report boundary.
+
+    ``str(error)`` is always the stable reason code. Optional structured fields
+    carry a validated relative member ID and separate integer OS codes; they
+    never hold absolute paths or raw exception text.
+    """
+
+    member: str | None
+    errno_code: int | None
+    winerror_code: int | None
+
+    def __init__(self, code: str, *, member: str | None = None,
+                 errno_code: int | None = None, winerror_code: int | None = None) -> None:
+        super().__init__(code)
+        self.member = member
+        self.errno_code = errno_code
+        self.winerror_code = winerror_code
+
+    @property
+    def code(self) -> str:
+        return str(self.args[0])
+
+    def details(self) -> dict[str, object]:
+        """Failed terminal record; numeric codes are reported, never interpreted."""
+        return {"state": "failed", "reason": self.code, "member": self.member,
+                "errno": self.errno_code, "winerror": self.winerror_code}
+
+
+def _os_codes(error: OSError) -> tuple[int | None, int | None]:
+    errno_code = error.errno if type(error.errno) is int else None
+    winerror = getattr(error, "winerror", None)
+    return errno_code, winerror if type(winerror) is int else None
 
 
 def _zstd_backend() -> ModuleType:
@@ -465,6 +496,12 @@ class EvidenceArchive:
                         destination.write(block)
         except (zipfile.BadZipFile, EOFError, RuntimeError, zlib.error, struct.error, UnicodeError) as error:
             raise ArchiveError("archive_decode_failed") from error
+        except OSError as error:
+            # Antivirus/sync interruptions (e.g. winerror 225) stay a failed read.
+            # `from None`: the OSError text carries absolute paths.
+            errno_code, winerror_code = _os_codes(error)
+            raise ArchiveError("archive_member_read_failed", errno_code=errno_code,
+                               winerror_code=winerror_code) from None
         self._unchanged()
         if size != info.file_size:
             raise ArchiveError("archive_member_size_mismatch")
@@ -482,10 +519,19 @@ class EvidenceArchive:
         maximum = min(self.limits.member_bytes, limit if limit is not None else self.limits.member_bytes)
         if self.decoded_bytes + row["size"] > self.limits.total_bytes:
             raise ArchiveError("archive_total_budget")
-        digest, size = self._copy(name, destination, maximum)
+        try:
+            digest, size = self._copy(name, destination, maximum)
+        except ArchiveError as error:
+            # Impacted entries must stay identifiable across the verification
+            # boundary: attach only the already-validated relative member ID,
+            # never the absolute archive path or raw exception text.
+            if error.member is None:
+                error.member = row["path"] if isinstance(row.get("path"), str) else None
+            raise
         self.decoded_bytes += size
         if digest != row["sha256"]:
-            raise ArchiveError("archive_member_hash_mismatch")
+            path = row["path"] if isinstance(row.get("path"), str) else None
+            raise ArchiveError("archive_member_hash_mismatch", member=path)
         return {"state": "verified", "sha256": digest, "size": size, "index_sha256": self.index_sha256}
 
     def read(self, name: str, limit: int) -> bytes:

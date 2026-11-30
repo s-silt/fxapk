@@ -1,6 +1,7 @@
 """The public verify command distinguishes acquisition from member verification."""
 from __future__ import annotations
 
+import errno
 import json
 from pathlib import Path
 
@@ -152,3 +153,109 @@ def test_verify_first_failure_keeps_exception_flow_and_single_cleanup(
     }
     assert not result.stdout
     assert "private" not in result.stderr
+
+
+def _os_error(cls, code, winerror=None):
+    error = cls(code, "/private/synthetic TOKEN=never-output", "C:/private/synthetic.zip")
+    if winerror is not None:
+        error.winerror = winerror
+    return error
+
+
+def _assert_no_leak(result):
+    for text in ("private", "TOKEN", "C:", "synthetic.zip", "never-output"):
+        assert text not in result.stderr
+
+
+def test_verify_member_read_and_close_codes_stay_separate(archive, monkeypatch):
+    original_deflate = EvidenceArchive._deflate_blocks
+    original_close = EvidenceArchive.close
+
+    def read_fails(self, info, limit):
+        if info.filename == "note.txt":
+            raise _os_error(OSError, errno.EIO, 225)
+        return original_deflate(self, info, limit)
+    def close_fails(self):
+        original_close(self)
+        raise _os_error(OSError, errno.EBADF, 6)
+
+    monkeypatch.setattr(EvidenceArchive, "_deflate_blocks", read_fails)
+    monkeypatch.setattr(EvidenceArchive, "close", close_fails)
+    result = CliRunner().invoke(app, ["verify", str(archive)])
+    assert result.exit_code == 6
+    value = json.loads(result.stderr)
+    # Legacy envelope reflects the escaping close exception, unchanged.
+    assert value["state"] == "failed"
+    assert value["reason_codes"] == ["archive_operation_failed"]
+    assert value["exception_type"] == "OSError"
+    assert value["diagnostic"]["first_failure"] == {
+        "stage": "member_verification", "reason": "archive_contract_failed",
+        "index_observed": True, "all_members_verified": False,
+        "errno": errno.EIO, "winerror": 225, "member": "note.txt",
+    }
+    assert not result.stdout
+    _assert_no_leak(result)
+
+
+def test_verify_member_read_225_without_close_failure(archive, monkeypatch):
+    original_deflate = EvidenceArchive._deflate_blocks
+
+    def read_fails(self, info, limit):
+        if info.filename == "note.txt":
+            raise _os_error(OSError, errno.EIO, 225)
+        return original_deflate(self, info, limit)
+    monkeypatch.setattr(EvidenceArchive, "_deflate_blocks", read_fails)
+    result = CliRunner().invoke(app, ["verify", str(archive)])
+    assert result.exit_code == 6
+    value = json.loads(result.stderr)
+    assert value["reason_codes"] == ["archive_member_read_failed"]
+    assert value["exception_type"] == "ArchiveError"
+    assert value["diagnostic"]["first_failure"] == {
+        "stage": "member_verification", "reason": "archive_contract_failed",
+        "index_observed": True, "all_members_verified": False,
+        "errno": errno.EIO, "winerror": 225, "member": "note.txt",
+    }
+    _assert_no_leak(result)
+
+
+@pytest.mark.parametrize("error,expected", [
+    (lambda: _os_error(OSError, errno.EIO, 225),
+     {"reason": "io_error", "errno": errno.EIO, "winerror": 225}),
+    (lambda: _os_error(FileNotFoundError, errno.ENOENT),
+     {"reason": "not_found", "errno": errno.ENOENT}),
+], ids=["metadata_225", "missing"])
+def test_verify_open_failure_exposes_only_numeric_codes(archive, monkeypatch, error, expected):
+    original = Path.open
+
+    def fail_open(path, *args, **kwargs):
+        if path == archive:
+            raise error()
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    result = CliRunner().invoke(app, ["verify", str(archive)])
+    assert result.exit_code == 6
+    value = json.loads(result.stderr)
+    assert value["reason_codes"] == ["archive_operation_failed"]
+    assert value["diagnostic"]["first_failure"] == {
+        "stage": "archive_open", "index_observed": False, "all_members_verified": False, **expected,
+    }
+    assert "member" not in value["diagnostic"]["first_failure"]
+    _assert_no_leak(result)
+
+
+@pytest.mark.parametrize("member", ["/private/note.txt", "C:/private/note.txt", "..\\private", "a/../b", 7])
+def test_verify_omits_unsafe_member_field(archive, monkeypatch, member):
+    from fxapk.core.evidence_archive import ArchiveError
+
+    def fail_copy(self, *args, **kwargs):
+        raise ArchiveError("archive_member_read_failed", member=member, errno_code=True, winerror_code=225)
+
+    monkeypatch.setattr(EvidenceArchive, "copy", fail_copy)
+    result = CliRunner().invoke(app, ["verify", str(archive)])
+    assert result.exit_code == 6
+    assert json.loads(result.stderr)["diagnostic"]["first_failure"] == {
+        "stage": "member_verification", "reason": "archive_contract_failed",
+        "index_observed": True, "all_members_verified": False, "winerror": 225,
+    }
+    _assert_no_leak(result)
