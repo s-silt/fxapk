@@ -146,13 +146,19 @@ def _origin_status(enrichment: Mapping[str, object]) -> dict[str, object]:
             CAT_CDN,
             CAT_SECURITY_PROXY,
         }:
-            return {
+            missing = {
                 "required": True,
                 "status": "missing",
                 "edge_candidate": shodan_org,
                 "candidate_source": "shodan",
                 "reason": "CDN or edge profile is a candidate; Origin remains unverified",
             }
+            from fxapk.core.origin_projection import project_origin_candidate_review
+
+            review = project_origin_candidate_review(dict(enrichment))
+            if review is not None:
+                missing["candidate_review"] = review
+            return missing
         return {"required": False, "status": "not_applicable"}
     origin = _mapping(enrichment.get("origin"))
     origin_ips = origin.get("ips")

@@ -589,11 +589,11 @@ def _recipient_is_edge_provider(recipient: Any, att: dict[str, Any]) -> bool:
 
 _REVIEW_BASIS_CN = {"manual": "人工复核", "authorized": "经授权复核"}
 ORIGIN_REVIEW_HEADING = "## 源站候选引用（未核验）"
-ORIGIN_REVIEW_GAP = "- 仅本节所列申报引用记录未提供可核验来源、绑定或授权（不影响另行独立核验的源站结论）。"
+ORIGIN_REVIEW_GAP = "- 本节所列申报引用记录（如有）均未提供可核验来源、绑定或授权（不影响另行独立核验的源站结论）。"
 ORIGIN_REVIEW_BINDING = "- 申报的复核依据、引用序号与来源类型均为自述元数据：原始记录/来源绑定及授权均未核验，不作为证据。"
 ORIGIN_REVIEW_NOTICE = (
-    "所提供的被动源站候选均未经核验，须依法对照 CDN/托管方的源站配置与访问日志核实；"
-    "本节不披露任何候选地址或主机名。"
+    "本节不表明存在或不存在任何源站候选或线索；如有源站线索，均须独立核验，"
+    "并依法对照 CDN/托管方的源站配置与访问日志核实后方可采用；本节不披露任何候选地址或主机名。"
 )
 
 

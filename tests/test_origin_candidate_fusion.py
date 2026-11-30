@@ -210,3 +210,79 @@ def test_confirmed_origin_letter_has_no_missing_origin_claim() -> None:
     assert _RAW not in body and "evil-host" not in body and "候选引用 #" not in body
     status = _origin_status(enr)
     assert status["status"] != "missing" and "candidate_review" not in status
+
+def test_notice_is_conditional_and_never_asserts_candidates() -> None:
+    assert "被动" not in letters.ORIGIN_REVIEW_NOTICE
+    assert "候选均" not in letters.ORIGIN_REVIEW_NOTICE
+    assert "不表明存在或不存在" in letters.ORIGIN_REVIEW_NOTICE
+    assert "独立核验" in letters.ORIGIN_REVIEW_NOTICE
+    assert "不披露任何候选地址或主机名" in letters.ORIGIN_REVIEW_NOTICE
+
+
+def test_basis_only_zero_refs_review_renders_neutral_gap() -> None:
+    # 复核块有依据但 references 为空/全不合格：零引用也不得断言存在被动候选。
+    for review in ({"review_basis": "manual"},
+                   {"review_basis": "authorized", "references": []},
+                   {"review_basis": "manual", "references": [{"ordinal": 0, "provenance": "passive_dns"}]}):
+        summary = project_origin_candidate_review(_enrichment(review))
+        assert summary is not None and summary["unbound_reference_count"] == 0
+        body = _letter_body(_enrichment(review))
+        assert letters.ORIGIN_REVIEW_HEADING in body
+        assert letters.ORIGIN_REVIEW_NOTICE in body
+        assert "被动" not in body and "候选均未经核验" not in body
+        assert "未绑定的申报引用" not in body
+
+
+def test_unverified_declared_provenance_labels_never_echoed() -> None:
+    # 非被动性质的申报来源标签同样是自述元数据，既不回显标签也不断言其存在。
+    for provenance in ("certificate_history", "hosting_record", "analyst_review"):
+        review = {"review_basis": "manual",
+                  "references": [{"ordinal": 1, "provenance": provenance}]}
+        body = _letter_body(_enrichment(review))
+        assert letters.ORIGIN_REVIEW_HEADING in body and "未绑定的申报引用：1 条" in body
+        assert provenance not in body and "被动" not in body
+
+
+def _shodan_edge_enrichment(review: object | None = None) -> dict:
+    # 无 edge 归因、仅 Shodan org 画像命中 CDN 的既有分支（离线、无网络）。
+    enr: dict = {"shodan": {"org": "Cloudflare"}}
+    if review is not None:
+        enr["origin_candidate_review"] = review
+    return enr
+
+
+def test_shodan_edge_only_branch_includes_sanitized_review() -> None:
+    status = _origin_status(_shodan_edge_enrichment(_review()))
+    assert status["status"] == "missing" and status["candidate_source"] == "shodan"
+    assert status["edge_candidate"] == "Cloudflare" and "edge_provider" not in status
+    assert status["candidate_review"]["status"] == "no_verifiable_source"
+    assert status["candidate_review"]["source_binding"] == "unverified"
+    assert status["candidate_review"]["unbound_reference_count"] == 2
+    assert "evidence" not in status and "required" in status and status["required"] is True
+    assert _RAW not in repr(status) and "evil-host" not in repr(status)
+
+
+def test_shodan_edge_only_branch_without_review_unchanged() -> None:
+    status = _origin_status(_shodan_edge_enrichment())
+    assert status["status"] == "missing" and "candidate_review" not in status
+    # 畸形复核块同样不得进入投影。
+    bad = _shodan_edge_enrichment({"references": [{"ordinal": 1, "provenance": "passive_dns"}]})
+    assert "candidate_review" not in _origin_status(bad)
+
+
+def test_shodan_edge_closure_retains_no_origin_cannot_complete() -> None:
+    endpoint = Endpoint(value="198.51.100.7", kind="ip", evidences=[], is_suspicious=True,
+                        enrichment=_shodan_edge_enrichment(_review()))
+    closure = assemble_target_closure(endpoint)
+    assert closure["origin"]["status"] == "missing"
+    assert closure["origin"]["candidate_review"]["status"] == "no_verifiable_source"
+    assert closure["status"] != "complete" and "origin" in closure["gaps"]
+    assert _RAW not in repr(closure) and "evil-host" not in repr(closure)
+
+
+def test_confirmed_origin_notice_has_no_missing_origin_assertion() -> None:
+    # confirmed 语义不变：确认源站的文书既无缺失断言，复核块也不在 origin 状态里。
+    enr = _enrichment(_review())
+    enr["origin"] = {"ip": "198.51.100.1", "confirmed": True}
+    assert "candidate_review" not in _origin_status(enr)
+    assert "缺失" not in letters.ORIGIN_REVIEW_NOTICE
