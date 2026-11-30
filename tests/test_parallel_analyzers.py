@@ -434,6 +434,66 @@ def _canon(triples: list[tuple]) -> list[tuple]:
     ]
 
 
+_HIT = "https://synthetic-c2a.example.test/api/login"
+_SYNTH_CORPORA = {
+    "no_hit": ["Lcom/benign/Main;", "onCreate", "hello world"],
+    "duplicate": ["Lcom/evil/Main;", _HIT, "", _HIT, "onCreate", _HIT],
+    "ordering": [_HIT, "onCreate", "Lcom/evil/Main;"],
+    "ordering_reversed": ["Lcom/evil/Main;", "onCreate", _HIT],
+}
+
+
+def _worker_rows(ctx: object, names: list[str]) -> list[tuple]:
+    parallel._worker_init(ctx)
+    return [parallel._worker_analyze(n) for n in names]
+
+
+@pytest.mark.parametrize("corpus", sorted(_SYNTH_CORPORA))
+def test_serial_vs_worker_byte_identical_tiny_synthetic(
+    corpus: str,
+) -> None:
+    """串行上下文 vs pickle 往返快照（worker 路径）在合成语料上逐字节一致，含无命中/重复/顺序对照。"""
+    values = _SYNTH_CORPORA[corpus]
+
+    class _TupleCtx(FakeContext):
+        """生产形状的有界源（ApkContext/快照均返回元组迭代器）。"""
+
+        def dex_strings(self):  # type: ignore[no-untyped-def]
+            return iter(tuple(values))
+
+    def make() -> FakeContext:
+        return _TupleCtx(package_name="com.evil", platform="android", apk_path="", dex_strings=list(values))
+
+    from fxapk.core.dex_scan_index import shared_dex_scan
+
+    names = [n for n, _ in _eligible_for(make())]
+    legacy = _worker_rows(_fake(package_name="com.evil", platform="android", apk_path="",
+                                dex_strings=list(values)), names)
+    serial_ctx = make()
+    with shared_dex_scan(serial_ctx) as scope:
+        serial = [parallel._invoke_analyzer(serial_ctx, n, a) for n, a in _eligible_for(serial_ctx)]
+    # 非生产 ApkContext 源：作用域不探测、不建视图（每个分析器按原流式口径各取一次）。
+    assert scope.source_passes == 0 and scope.index is None
+    snap = pickle.loads(pickle.dumps(build_snapshot(make())))
+    worker = _worker_rows(snap, names)
+    assert snap._dex_scan_index is not None and snap._dex_scan_index.stats()["view_hits"] >= 1
+    assert repr(_canon(serial)).encode() == repr(_canon(worker)).encode()
+    # 流式遗留路径（列表迭代器、无视图）与共享路径整份输出逐字节一致。
+    assert repr(_canon(legacy)).encode() == repr(_canon(serial)).encode()
+
+    found = {
+        getattr(e, "value", None)
+        for _, res, _ in serial
+        if res is not None
+        for e in (res.endpoints or [])
+    }
+    if corpus == "no_hit":
+        assert not any("synthetic-c2a.example.test" in str(v) for v in found)
+    else:
+        # 正对照：命中必须真的出现，否则"一致"可能只是双方都空。
+        assert any("synthetic-c2a.example.test" in str(v) for v in found)
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(
     _REAL_APK is None,

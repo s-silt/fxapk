@@ -25,6 +25,7 @@ from copy import deepcopy
 from fxapk.core.context import iter_dex_records
 from fxapk.core.file_read import FileReadLedger
 from fxapk.core.observations import DexStringRecord
+from fxapk.core.dex_scan_index import DexScanIndex
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,8 @@ class SnapshotContext:
         )
         self._dex_strings = tuple(record.value for record in self._dex_records)
         self._file_list = file_list
+        # 共享只读 dex 扫描视图：worker/主进程内惰性建，不 pickle（不改变快照体积与封顶输入）。
+        self._dex_scan_index: DexScanIndex | None = None
         self._native_libs = native_libs
         self._certificates = certificates
         self._files = files  # 预读文本资源 path→bytes
@@ -162,6 +165,7 @@ class SnapshotContext:
         state["_worker_declared_sizes"] = (
             dict(self.declared_sizes) if self.declared_sizes is not None else None
         )
+        state["_dex_scan_index"] = None
         return state
 
     # ---- AnalysisContext 协议方法 ----
@@ -173,6 +177,14 @@ class SnapshotContext:
 
     def dex_strings(self):
         return iter(self._dex_strings)
+
+    def dex_scan_index(self) -> DexScanIndex:
+        """同一快照内共享的不可变 dex 字符串视图（与 dex_strings() 同序、同内容）。"""
+        index = getattr(self, "_dex_scan_index", None)
+        if index is None:
+            index = DexScanIndex(self._dex_strings)
+            self._dex_scan_index = index
+        return index
 
     def dex_string_records(self):
         return iter(self._dex_records)

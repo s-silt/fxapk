@@ -373,7 +373,11 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
             eligible.append((name, analyzer))
 
     # 执行（lane 拆分：短批次并行或串行 + long lane 父进程直跑），得 name → (result, error)。
-    rows, receipts = _analyze_eligible(ctx, eligible)
+    from fxapk.core.dex_scan_index import shared_dex_scan
+
+    # 串行路径（含并行回退与 long lane）共享同一 ctx 的一次性 dex 视图；worker 用快照自带视图。
+    with shared_dex_scan(ctx):
+        rows, receipts = _analyze_eligible(ctx, eligible)
     results_map = {name: (result, error) for name, result, error in rows}
     # 逐 analyzer 执行 receipt（lane + execution，确定性）：scheduler_timeout/scheduler_error
     # 与 analyzer 自报的 timeout/failed 在这里分得开，visibility 按它给 java 通道定档。

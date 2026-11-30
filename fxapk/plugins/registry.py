@@ -21,6 +21,29 @@ _ALLOWED = {
     "hermes": ("fxapk-hermes", "fxapk_hermes.plugin:plugin_factory"),
 }
 
+# Top-level command name -> plugin entry-point name, for plugins whose command
+# differs from or is known by its entry name. Unlisted commands fall back to all.
+_COMMAND_PLUGINS = {"flutter": "flutter", "ui": "android_ui", "rea": "rea"}
+_VERSION_FLAGS = frozenset({"--version", "--version-verbose"})
+
+
+def plugins_for_argv(argv: Iterable[str], core_commands: Iterable[str]) -> frozenset[str] | None:
+    """Plugin names one CLI invocation needs; ``None`` means every allowed plugin.
+
+    Core commands and bare version flags need none. A known plugin command needs
+    only its own plugin. Help, missing or unknown commands keep full discovery so
+    the listing and "No such command" behaviour stay unchanged.
+    """
+    args = list(argv)
+    command = next((arg for arg in args if not arg.startswith("-")), None)
+    if command is None:
+        return frozenset() if _VERSION_FLAGS.intersection(args) else None
+    if command in _COMMAND_PLUGINS:
+        return frozenset({_COMMAND_PLUGINS[command]})
+    if command in set(core_commands):
+        return frozenset()
+    return None
+
 
 def _entry_points() -> Iterable[importlib.metadata.EntryPoint]:
     discovered = importlib.metadata.entry_points()
@@ -29,8 +52,14 @@ def _entry_points() -> Iterable[importlib.metadata.EntryPoint]:
     return discovered.get(_ENTRYPOINT_GROUP, ())
 
 
-def discover_plugins() -> tuple[list[Any], list[dict[str, str]]]:
-    """Load known optional plugins without letting one affect core commands."""
+def discover_plugins(names: Iterable[str] | None = None) -> tuple[list[Any], list[dict[str, str]]]:
+    """Load known optional plugins without letting one affect core commands.
+
+    ``names`` restricts discovery to those plugins; others are neither loaded nor reported.
+    """
+    wanted = None if names is None else frozenset(names)
+    if wanted is not None and not wanted:
+        return [], []
     plugins: list[Any] = []
     statuses: list[dict[str, str]] = []
     try:
@@ -42,7 +71,7 @@ def discover_plugins() -> tuple[list[Any], list[dict[str, str]]]:
     counts = Counter(entry.name for entry in entries if entry.name in _ALLOWED)
     seen: set[str] = set()
     for entry in entries:
-        if entry.name not in _ALLOWED or entry.name in seen:
+        if entry.name not in _ALLOWED or entry.name in seen or (wanted is not None and entry.name not in wanted):
             continue
         seen.add(entry.name)
         if entry.name == 'rea' and os.environ.get('FXAPK_ENABLE_REA') != '1':
@@ -78,9 +107,9 @@ def discover_plugins() -> tuple[list[Any], list[dict[str, str]]]:
     return plugins, statuses
 
 
-def register_plugin_clis(app: Any) -> list[dict[str, str]]:
+def register_plugin_clis(app: Any, names: Iterable[str] | None = None) -> list[dict[str, str]]:
     """Register optional command groups and return their discovery state."""
-    plugins, statuses = discover_plugins()
+    plugins, statuses = discover_plugins(names)
     for plugin in plugins:
         try:
             plugin.register_cli(app)
