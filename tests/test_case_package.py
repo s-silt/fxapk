@@ -522,6 +522,57 @@ def test_resolve_package_artifact_path_keeps_both_absolute_path_policies(tmp_pat
     assert absolute_outside is case_package.ArtifactPathVerdict.ESCAPES
 
 
+def _rewrite_first_artifact_path(manifest: Path, rel: str) -> None:
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    payload["artifacts"][0]["path"] = rel
+    body = {key: value for key, value in payload.items() if key != "package_id"}
+    canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    payload["package_id"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    manifest.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.mark.parametrize("rel", ["sub/../report.json", "sub\\..\\report.json", "./sub/../report.json"])
+def test_package_verifier_rejects_inside_root_parent_alias(tmp_path: Path, rel: str) -> None:
+    package_root = tmp_path / "package"
+    package_root.mkdir()
+    (package_root / "sub").mkdir()
+    report = _write_report(package_root)
+    manifest = package_root / "case-package.json"
+    create_case_package(report, manifest, case_id="case-001", producer="analyst-a")
+    assert verify_case_package(manifest)["status"] != "failed"
+    _rewrite_first_artifact_path(manifest, rel)
+
+    result = verify_case_package(manifest)
+
+    assert result["status"] == "failed"
+    assert "artifact[0] has unsafe path" in result["issues"]
+    assert not any("report.json" in issue for issue in result["issues"])
+    # 共享 Phase2 解析器口径不变：包内别名仍判为 INSIDE。
+    verdict, resolved = case_package.resolve_package_artifact_path(
+        package_root, "sub/../report.json"
+    )
+    assert verdict is case_package.ArtifactPathVerdict.INSIDE
+    assert resolved == report.resolve()
+
+
+def test_package_verifier_parent_check_matches_exact_component_only(tmp_path: Path) -> None:
+    package_root = tmp_path / "package"
+    package_root.mkdir()
+    report = _write_report(package_root)
+    manifest = package_root / "case-package.json"
+    create_case_package(report, manifest, case_id="case-001", producer="analyst-a")
+    baseline = verify_case_package(manifest)
+    assert baseline["status"] != "failed"
+    renamed = package_root / "..report.json"
+    report.rename(renamed)
+    _rewrite_first_artifact_path(manifest, "..report.json")
+
+    result = verify_case_package(manifest)
+
+    assert result["status"] == baseline["status"]
+    assert not any("unsafe path" in issue for issue in result["issues"])
+
+
 def _passing_receipt(tmp_path: Path, manifest: Path) -> Path:
     """合成一张覆盖该包的 PASS 回执。只给复核绑定测试用，不代表跑过 phase2 gate。"""
     import hashlib
