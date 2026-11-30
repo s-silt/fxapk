@@ -755,3 +755,41 @@ def attribution_counts(attr: "Mapping[str, Any]") -> dict[str, int]:
         1 for v in vals if v.get("target_uid_among_candidates") is True
     )
     return out
+
+
+#: 每个抓包窗口的 socket 快照状态。三态不塌缩：读不到 ≠ 读到但没有目标 UID 命中。
+SNAPSHOT_UNAVAILABLE = "unavailable"
+SNAPSHOT_TARGET_UID_UNKNOWN = "target_uid_unknown"
+SNAPSHOT_NO_TARGET_MATCH = "no_target_match"
+SNAPSHOT_TARGET_MATCHED = "target_matched"
+
+
+def socket_snapshot_status(
+    table: "UidSockets | None",
+    names: "Sequence[str]",
+    attr: "Mapping[str, Any] | None",
+) -> dict[str, Any]:
+    """把已解析的 socket 快照 + 既有归因结果投影成纯状态元数据。不读设备、不造归因。绝不抛。
+
+    - ``unavailable``：没有任何可解析的快照/时间线（缺文件、空、坏）。
+    - ``target_uid_unknown``：快照有记录但未写出目标 UID，无法判命中。
+    - ``no_target_match``：快照有效、目标 UID 已知，但归因结果无一条 ``is_target_app is True``。
+    - ``target_matched``：至少一条归因 ``is_target_app is True``（仅转述既有归因，不新增）。
+    """
+    if table is None or not table.entries:
+        return {"status": SNAPSHOT_UNAVAILABLE, "sources": [], "entries": 0,
+                "target_uid": None, "target_app_matches": 0}
+    counts = attribution_counts(attr or {})
+    if table.target_uid is None:
+        status = SNAPSHOT_TARGET_UID_UNKNOWN
+    elif counts["target_app"] > 0:
+        status = SNAPSHOT_TARGET_MATCHED
+    else:
+        status = SNAPSHOT_NO_TARGET_MATCH
+    return {
+        "status": status,
+        "sources": list(names),
+        "entries": len(table.entries),
+        "target_uid": table.target_uid,
+        "target_app_matches": counts["target_app"],
+    }
