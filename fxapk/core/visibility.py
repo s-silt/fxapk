@@ -968,7 +968,11 @@ def _runtime_visibility(meta: dict) -> tuple[str, list[str]]:
     与 DEX/native 那两维不同，这里 ``unavailable`` 不代表出错，而是"这条路没走"——
     纯静态分析本就没有运行时证据，那是选择不是故障。
     """
-    return _ordered_visibility(meta, _RUNTIME_RULES, (VIS_PARTIAL, "已并入运行时数据，但采集质量未评估"))
+    status, why = _ordered_visibility(meta, _RUNTIME_RULES, (VIS_PARTIAL, "已并入运行时数据，但采集质量未评估"))
+    diag = _runtime_window_diagnostic(meta)
+    if diag is not None and diag not in why:
+        why = [*why, diag]
+    return status, why
 
 
 def _runtime_input_rule(meta: dict) -> dict | None:
@@ -1009,6 +1013,54 @@ def _runtime_quality_rule(meta: dict) -> dict | None:
     if status:
         return _hit(VIS_PARTIAL, f"运行时采集质量：{status}（{quality.get('reason') or '无说明'}）")
     return None
+
+
+_SNAPSHOT_GAP_STATUSES = frozenset({"unavailable", "target_uid_unknown", "target_match_unobserved"})
+_FRIDA_GAP_STATUSES = frozenset({"not_ready", "unobserved"})
+_FRIDA_FINAL_STATUSES = frozenset({"not_requested", "ready", "not_ready", "unobserved"})
+_FRIDA_PRE_STATUSES = frozenset({"not_requested", "unobserved", "session_alive", "not_ready"})
+_FRIDA_PRE_HOOK_STATUSES = frozenset({"not_requested", "confirmed", "not_ready", "unobserved"})
+_FRIDA_LAYER_NAMES = ("function_level_call", "business_plaintext")
+
+
+def _enum(value: Any, allowed: frozenset[str]) -> str | None:
+    """仅当值是字符串且属于既定枚举时返回；畸形（dict/list/数字）不抛、不转述。"""
+    return value if isinstance(value, str) and value in allowed else None
+
+
+def _layer_list(raw: Any) -> list[str]:
+    return [x for x in _FRIDA_LAYER_NAMES if isinstance(raw, list) and x in raw]
+
+
+def _runtime_window_diagnostic(meta: dict) -> str | None:
+    """窗口诊断：只转述既有 socket_snapshot / frida_readiness 的枚举状态，不读自由文本。
+
+    作为附注追加到运行时 why，不改变基础质量判定（不覆盖、不一刀切降级独立的完整证据）。
+    """
+    signals = meta.get("capture_signals")
+    if not isinstance(signals, dict):
+        return None
+    gaps: list[str] = []
+    snap = signals.get("socket_snapshot")
+    snap_s = _enum(snap.get("status"), _SNAPSHOT_GAP_STATUSES) if isinstance(snap, dict) else None
+    if snap_s is not None:
+        gaps.append(f"socket_snapshot={snap_s}")
+    frida = signals.get("frida_readiness")
+    if isinstance(frida, dict):
+        final_s = _enum(frida.get("status"), _FRIDA_FINAL_STATUSES)
+        pre_s = _enum(frida.get("pre_window_status"), _FRIDA_PRE_STATUSES)
+        pre_hook = _enum(frida.get("pre_window_hook_readiness"), _FRIDA_PRE_HOOK_STATUSES)
+        pre_layers = _layer_list(frida.get("pre_window_affected_evidence_layers"))
+        if final_s in _FRIDA_GAP_STATUSES or pre_layers:
+            layers = _layer_list(frida.get("affected_evidence_layers"))
+            gaps.append(
+                f"frida={final_s or 'unknown'}(pre_window={pre_s or 'unknown'}; "
+                f"pre_window_hook={pre_hook or 'unknown'}; "
+                f"pre_window_layers={','.join(pre_layers) or '无'}; layers={','.join(layers) or '无'})"
+            )
+    if not gaps:
+        return None
+    return f"运行时窗口诊断：{'；'.join(gaps)}；对应证据层未观测，不能将缺失解释为无行为"
 
 
 _RUNTIME_RULES: tuple[OrderedVisibilityRule, ...] = (
