@@ -252,6 +252,11 @@ def verify_reports(corpus_dir: str | Path) -> dict:
                     logger.warning("orphan 扫描无法解析文件，跳过：errno=%s winerror=%s",
                                    *_os_error_codes(exc))
                     continue
+                except RuntimeError:
+                    # Python 3.11/3.12 对符号链接环 resolve() 抛 RuntimeError（非 OSError）；
+                    # 与历史 is_file()==False 一致跳过，不计入 orphan，也不泄露路径或异常文本。
+                    logger.warning("orphan 扫描遇到符号链接循环，跳过")
+                    continue
                 failure = _regular_file_failure(f)
                 if failure is None:
                     orphans.append(f.relative_to(root).as_posix())

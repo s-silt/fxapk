@@ -220,6 +220,34 @@ def test_verify_reports_orphan_stat_oserror_logs_codes_only(tmp_path, monkeypatc
     assert "orphan-synthetic" not in caplog.text
 
 
+def test_verify_reports_orphan_resolve_runtime_error_skips_loop_only(tmp_path, monkeypatch, caplog):
+    root = tmp_path / "corpus"
+    _seed(root)
+    loop_orphan = root / "reports" / "orphan-loop.report.json"
+    loop_orphan.write_bytes(json.dumps(_report("c" * 64)).encode())
+    regular_orphan = root / "reports" / "orphan-regular.report.json"
+    regular_orphan.write_bytes(json.dumps(_report("d" * 64)).encode())
+    original = Path.resolve
+
+    def failing(self: Path, *args, **kwargs):
+        if self.name == "orphan-loop.report.json":
+            raise RuntimeError(f"Symlink loop from {SECRET_PATH}: {SECRET_TEXT}")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", failing)
+    with caplog.at_level("WARNING"):
+        result = corpus.verify_reports(root)
+
+    assert result["counts"]["ok"] == 2
+    assert result["counts"]["orphan"] == 1
+    assert result["orphans"] == ["reports/orphan-regular.report.json"]
+    messages = [r for r in caplog.records if "orphan" in r.getMessage()]
+    assert len(messages) == 1
+    assert messages[0].exc_info is None
+    _assert_no_leak(json.dumps(result, ensure_ascii=False) + caplog.text, tmp_path)
+    assert "orphan-loop" not in caplog.text
+
+
 def test_verify_reports_ordinary_missing_has_no_error_codes(tmp_path):
     root = tmp_path / "corpus"
     _seed(root)
