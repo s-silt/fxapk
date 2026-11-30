@@ -5,12 +5,27 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 import fxapk.enrichers._ipinfo as _ipinfo_mod
+
+try:
+    from hypothesis import settings
+except ModuleNotFoundError as error:  # hypothesis 为 dev extra；locked 非 dev 环境无它也必须照常收集
+    if error.name != "hypothesis":
+        raise
+else:
+    # Named, deterministic profiles: no example database (no shared local state), fixed
+    # derandomized generation, health checks left active so slow/filtered strategies fail loudly.
+    settings.register_profile("fxapk-default", max_examples=25, database=None, derandomize=True, print_blob=True)
+    settings.register_profile("fxapk-ci", max_examples=100, database=None, derandomize=True, print_blob=True)
+    _ON_CI = os.environ.get("GITHUB_ACTIONS") == "true" or bool(os.environ.get("CI"))
+    settings.load_profile("fxapk-ci" if _ON_CI else "fxapk-default")
+
 from fxapk.core.context import AnalysisContext
 from fxapk.core.models import (
     AnalysisConfig,
