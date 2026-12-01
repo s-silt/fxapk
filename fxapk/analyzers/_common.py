@@ -295,6 +295,26 @@ def collect_dex_strings(
     让"没扫全"成为**数据**而非只是一行日志——见该常量处关于为何不能只打日志、也不能用模块级
     集合收集的说明。不传则行为不变（只告警），便于逐个分析器渐进接入。
     """
+    from fxapk.core.dex_scan_index import resolve_dex_scan_index
+
+    # 共享视图仅在上限为 int 时等价（流式 idx >= max_strings 对非整数上限按 ceil 生效）。
+    # 原生源物化异常即本次"遍历失败"：按流式口径记录并返回，不再二次调用 dex_strings()。
+    try:
+        index = resolve_dex_scan_index(ctx) if isinstance(max_strings, int) else None
+    except Exception:
+        logger.exception("[%s] 遍历 dex_strings 失败", analyzer_name)
+        return False, []
+    if index is not None:
+        truncated, view = index.view(max_strings)
+        if truncated:
+            logger.warning(
+                "[%s] DEX 字符串超过上限 %d，截断扫描", analyzer_name, max_strings
+            )
+            meta = getattr(result, "meta", None)
+            if isinstance(meta, dict):
+                meta[DEX_TRUNCATED_META_KEY] = True
+        return True, list(view)
+
     strings: list[str] = []
     try:
         for idx, s in enumerate(ctx.dex_strings()):

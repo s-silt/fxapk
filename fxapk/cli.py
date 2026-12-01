@@ -105,16 +105,33 @@ app.command("intake-fetch")(intake_fetch)
 app.command("recover-runtime")(recover_runtime)
 app.add_typer(evidence_archive_app, name="evidence")
 
-# Optional command groups are discovered after core registration. A missing or
-# broken plugin must not prevent the core CLI from importing.
-try:
-    from fxapk.plugins.registry import register_plugin_clis
+# Optional command groups are discovered in main(), after core registration and
+# only for the invocation that needs them. A missing or broken plugin must not
+# prevent the core CLI from running.
+_PLUGIN_CLI_STATUS: list[dict[str, str]] = []
 
-    _PLUGIN_CLI_STATUS = register_plugin_clis(app)
-except Exception:  # noqa: BLE001 - import-time plugin failure stays optional
-    logger = logging.getLogger(__name__)
-    logger.exception("[plugins] CLI registration failed")
-    _PLUGIN_CLI_STATUS: list[dict[str, str]] = []
+
+def _core_command_names() -> set[str]:
+    names = {group.name for group in app.registered_groups if group.name}
+    for command in app.registered_commands:
+        if command.name:
+            names.add(command.name)
+        elif command.callback is not None:
+            names.add(command.callback.__name__.lower().replace("_", "-"))
+    return names
+
+
+def _register_plugins_for(argv: list[str]) -> None:
+    """Load only the optional plugin(s) this argv can dispatch to."""
+    global _PLUGIN_CLI_STATUS
+    try:
+        from fxapk.plugins.registry import plugins_for_argv, register_plugin_clis
+
+        names = plugins_for_argv(argv, _core_command_names())
+        _PLUGIN_CLI_STATUS = [] if names is not None and not names else register_plugin_clis(app, names)
+    except Exception:  # noqa: BLE001 - plugin failure stays optional
+        logger.exception("[plugins] CLI registration failed")
+        _PLUGIN_CLI_STATUS = []
 
 
 @app.command(
@@ -2937,6 +2954,7 @@ def main() -> None:
     argv = sys.argv[1:]
     if not (argv[:1] in (["leak-scan"], ["ui"]) or argv in (["--version"], ["--help"])):
         load_dotenv()
+    _register_plugins_for(argv)
     app()
 
 
