@@ -23,7 +23,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from functools import cache
 import json
 import logging
 import math
@@ -1245,12 +1244,11 @@ def _prepare_rows(
     return prepared
 
 
-@cache
-def _python_strip_whitespace_chars() -> tuple[str, ...]:
-    """Every code point ``str.strip()`` removes, derived from this interpreter."""
-    return tuple(
-        ch for ch in map(chr, range(sys.maxunicode + 1)) if ch.isspace()
-    )
+def _python_strip_violation(value: object) -> int:
+    """1 unless *value* is a ``str`` that ``str.strip()`` leaves unchanged."""
+    if type(value) is not str:
+        return 1
+    return 0 if value == value.strip() else 1
 
 
 # Proves, for every row, that the ``package_name`` column equals the payload's
@@ -2024,24 +2022,26 @@ class CorpusSqliteIndex:
         violation_sql = _PACKAGE_PROJECTION_VIOLATION_SQL
         violation_params: list[Any] = []
         if require_unstripped_values:
-            ws = _python_strip_whitespace_chars()
-            marks = ",".join("?" * len(ws))
-            violation_sql += f"""
+            violation_sql += """
        OR (
             json_type(payload_json, '$.package_name') IS 'text'
             AND package_name != ''
-            AND (substr(package_name, 1, 1) IN ({marks})
-                 OR substr(package_name, -1, 1) IN ({marks}))
+            AND _fxapk_py_strip_violation(package_name) IS NOT 0
        )
 """
-            violation_params.extend(ws)
-            violation_params.extend(ws)
         violation_sql += " LIMIT 1"
 
         conn = self._open_read_connection()
         if conn is None:
             return None
         try:
+            if require_unstripped_values:
+                conn.create_function(
+                    "_fxapk_py_strip_violation",
+                    1,
+                    _python_strip_violation,
+                    deterministic=True,
+                )
             conn.execute("BEGIN DEFERRED")
             meta = _read_verified_metadata(
                 conn,
