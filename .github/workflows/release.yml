@@ -60,6 +60,8 @@ jobs:
           python -m build plugins/fxapk-rea --outdir plugin-dist
           python -m build plugins/fxapk-asc --outdir plugin-dist
           python -m build plugins/fxapk-flutter --outdir plugin-dist
+          python -m build plugins/fxapk-hermes --outdir plugin-dist
+          python -m build plugins/fxapk-mcp --outdir plugin-dist
       # ★上传前用**即将上传的同一个 wheel** 跑用户路径：离线分析 → digest → 证据打包 → 校验 →
       #   损坏副本必须非零。失败则不上传；这里不重新构建，发布的就是被验证的产物。
       - name: Smoke-test the exact wheel to be published
@@ -70,8 +72,9 @@ jobs:
           /tmp/release-smoke/bin/python -I tools/release_smoke.py --expect-version "${GITHUB_REF_NAME#v}"
           sha256sum dist/*.whl
       # ★插件注册契约：同样只用上面构建出的**同一批** wheel 文件，不重新构建。core 与 registered
-      #   各用一个全新 venv：core 只装核心、必须零插件入口；registered 装核心 + Android UI +
-      #   Flutter + REA，入口与归属逐条精确。ASC 无插件入口，其锁定运行时由 CI asc-live 单独验证。
+      #   各用一个全新 venv：core 只装核心、必须零插件入口与零 MCP 分发；registered 装核心 +
+      #   Android UI + Flutter + Hermes + REA，并以 --no-deps 安装 fxapk-mcp 验元数据/脚本/离线模块契约。
+      #   ASC 无插件入口，其锁定运行时由 CI asc-live 单独验证。
       - name: Plugin registration smoke on the exact wheels to be released
         run: |
           one() {
@@ -85,13 +88,20 @@ jobs:
           core=$(one 'dist/fxapk-*.whl')
           ui=$(one 'plugin-dist/fxapk_android_ui-*.whl')
           flutter=$(one 'plugin-dist/fxapk_flutter-*.whl')
+          hermes=$(one 'plugin-dist/fxapk_hermes-*.whl')
           rea=$(one 'plugin-dist/fxapk_rea-*.whl')
+          mcp=$(one 'plugin-dist/fxapk_mcp-*.whl')
           script="$GITHUB_WORKSPACE/tools/release_plugin_smoke.py"
           for mode in core registered; do
             env_dir=$(mktemp -d "$RUNNER_TEMP/fxapk-plugin-smoke-$mode.XXXXXX")
             python -m venv "$env_dir/venv"
-            if [ "$mode" = core ]; then wheels=("$core"); else wheels=("$core" "$ui" "$flutter" "$rea"); fi
-            "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check "${wheels[@]}"
+            if [ "$mode" = core ]; then
+              "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check "$core"
+            else
+              "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check \
+                "$core" "$ui" "$flutter" "$hermes" "$rea"
+              "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check --no-deps "$mcp"
+            fi
             (cd "$env_dir" && "$env_dir/venv/bin/python" -I "$script" --expect-version "${GITHUB_REF_NAME#v}" "$mode")
           done
       - name: Hash release archives
@@ -117,7 +127,7 @@ jobs:
           name: release-build-manifest-${{ steps.release-preflight.outputs.commit }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: release-build-manifest.json
           if-no-files-found: error
-      # 只为预检核对过的十个 wheel / sdist 生成来源证明，不含 SHA256SUMS.txt；任何发布之前完成。
+      # 只为预检核对过的十四个 wheel / sdist 生成来源证明，不含 SHA256SUMS.txt；任何发布之前完成。
       - name: Attest build provenance for verified archives
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

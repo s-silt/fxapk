@@ -7,6 +7,7 @@ import io
 import subprocess
 import sys
 import tarfile
+import tomllib
 import warnings
 from pathlib import Path
 from zipfile import ZipFile
@@ -65,10 +66,47 @@ def _verify(archives: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_accepts_all_ten_archives(archives: Path) -> None:
+def test_accepts_all_fourteen_archives(archives: Path) -> None:
+    assert len(PROJECTS) == 7
+    assert len(list(archives.iterdir())) == 14
     result = _verify(archives)
     assert result.returncode == 0, result.stderr
-    assert "all five wheels and five sdists" in result.stdout
+    assert "release license check OK:" in result.stdout
+
+
+def test_all_seven_projects_align_pep639_and_license_files() -> None:
+    assert len(PROJECTS) == 7
+    for project_path in PROJECTS:
+        pyproject_file = ROOT / project_path
+        data = tomllib.loads(pyproject_file.read_text(encoding="utf-8"))
+        assert "setuptools>=77.0.3" in data["build-system"]["requires"], project_path
+        project = data["project"]
+        assert project["license"] == "MIT", project_path
+        assert project["license-files"] == ["LICENSE"], project_path
+        assert pyproject_file.with_name("LICENSE").is_file(), project_path
+
+
+@pytest.mark.parametrize(
+    "project_path",
+    ["plugins/fxapk-hermes/pyproject.toml", "plugins/fxapk-mcp/pyproject.toml"],
+)
+@pytest.mark.parametrize("suffix", [".whl", ".tar.gz"])
+@pytest.mark.parametrize("defect", ["missing", "no-expression"])
+def test_rejects_missing_or_defective_hermes_and_mcp_archives(
+    archives: Path, project_path: str, suffix: str, defect: str,
+) -> None:
+    index = PROJECTS.index(project_path)
+    name = next(n for n in archive_names(projects(ROOT)[index]) if n.endswith(suffix))
+    target = archives / name
+    if defect == "missing":
+        target.unlink()
+    else:
+        source = (ROOT / project_path).with_name("LICENSE").read_bytes()
+        _write_archive(target, METADATA.replace(b"License-Expression: MIT\n", b""), source)
+    result = _verify(archives)
+    assert result.returncode == 1
+    assert name in result.stderr
+    assert not result.stdout
 
 
 @pytest.mark.parametrize("name", [CORE_WHEEL, CORE_SDIST])

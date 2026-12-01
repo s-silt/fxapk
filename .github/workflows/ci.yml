@@ -85,19 +85,22 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             plugins/fxapk-flutter/pyproject.toml
+            plugins/fxapk-hermes/pyproject.toml
       - name: Install deps + linters
         run: |
           python -m pip install -e ".[review]"
           python -m pip install -e "./plugins/fxapk-flutter"
+          python -m pip install --no-deps -e "./plugins/fxapk-mcp"
           # Pinned: the lint gate must be deterministic — unpinned ruff lets a
           # release with changed defaults/rules silently alter what CI enforces.
           python -m pip install "ruff==0.15.15" pyright
-      # 插件（含 Android UI）与 tools/ 同受 lint；Android UI 只依赖核心 + typer + 包内相对导入，
-      # 无需安装即可类型检查。tools/ 只进 ruff：其类型检查未在 CI 环境验证过，不在此处宣称覆盖。
+      # 插件（含 Android UI / Hermes / MCP）与 tools/ 同受 lint；Android UI 与 Hermes 只依赖核心 + typer +
+      # 包内相对导入，无需安装即可类型检查；MCP 仅对不依赖外部 mcp SDK 的模块跑 pyright（server.py 由 ruff 覆盖）。
+      # tools/ 只进 ruff：其类型检查未在 CI 环境验证过，不在此处宣称覆盖。
       - name: Ruff (lint)
-        run: python -m ruff check fxapk tests tools plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src
+        run: python -m ruff check fxapk tests tools plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src
       - name: Pyright (type check)
-        run: python -m pyright fxapk plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src
+        run: python -m pyright fxapk plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src/fxapk_mcp/__init__.py plugins/fxapk-mcp/src/fxapk_mcp/corpus_io.py plugins/fxapk-mcp/src/fxapk_mcp/projection.py plugins/fxapk-mcp/src/fxapk_mcp/report_views.py
       - name: Auto result type contract (required)
         run: python tests/check_auto_result_types.py
 
@@ -613,6 +616,8 @@ jobs:
             pyproject.toml
             plugins/fxapk-android-ui/pyproject.toml
             plugins/fxapk-flutter/pyproject.toml
+            plugins/fxapk-hermes/pyproject.toml
+            plugins/fxapk-mcp/pyproject.toml
             plugins/fxapk-rea/pyproject.toml
       - name: Build wheels
         run: |
@@ -620,6 +625,8 @@ jobs:
           python -m build --wheel
           python -m build --wheel plugins/fxapk-android-ui --outdir plugin-dist
           python -m build --wheel plugins/fxapk-flutter --outdir plugin-dist
+          python -m build --wheel plugins/fxapk-hermes --outdir plugin-dist
+          python -m build --wheel plugins/fxapk-mcp --outdir plugin-dist
           python -m build --wheel plugins/fxapk-rea --outdir plugin-dist
       - name: Install built wheel in a clean venv and smoke-test
         run: |
@@ -634,8 +641,8 @@ jobs:
           VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
           /tmp/smoke/bin/python -I tools/release_smoke.py --expect-version "$VERSION"
       # ★插件注册契约：用刚构建的**同一批** wheel 文件，分别装进两个全新 venv。core 环境只装核心，
-      #   必须零插件入口；registered 环境装核心 + Android UI + Flutter + REA，入口与归属必须逐条精确。
-      #   ASC 没有插件入口，仍由上面 asc-live 的锁定运行时单独验证，不混进这里。
+      #   必须零插件入口与零 MCP 分发；registered 环境装核心 + Android UI + Flutter + Hermes + REA，
+      #   并以 --no-deps 安装 fxapk-mcp 验元数据/脚本/离线模块契约。ASC 没有插件入口，仍由上面 asc-live 的锁定运行时单独验证，不混进这里。
       - name: Plugin registration smoke on the exact built wheels
         run: |
           VERSION=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
@@ -650,13 +657,20 @@ jobs:
           core=$(one 'dist/fxapk-*.whl')
           ui=$(one 'plugin-dist/fxapk_android_ui-*.whl')
           flutter=$(one 'plugin-dist/fxapk_flutter-*.whl')
+          hermes=$(one 'plugin-dist/fxapk_hermes-*.whl')
           rea=$(one 'plugin-dist/fxapk_rea-*.whl')
+          mcp=$(one 'plugin-dist/fxapk_mcp-*.whl')
           script="$GITHUB_WORKSPACE/tools/release_plugin_smoke.py"
           for mode in core registered; do
             env_dir=$(mktemp -d "$RUNNER_TEMP/fxapk-plugin-smoke-$mode.XXXXXX")
             python -m venv "$env_dir/venv"
-            if [ "$mode" = core ]; then wheels=("$core"); else wheels=("$core" "$ui" "$flutter" "$rea"); fi
-            "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check "${wheels[@]}"
+            if [ "$mode" = core ]; then
+              "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check "$core"
+            else
+              "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check \
+                "$core" "$ui" "$flutter" "$hermes" "$rea"
+              "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check --no-deps "$mcp"
+            fi
             (cd "$env_dir" && "$env_dir/venv/bin/python" -I "$script" --expect-version "$VERSION" "$mode")
           done
 
