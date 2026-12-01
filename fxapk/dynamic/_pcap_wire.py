@@ -10,6 +10,8 @@ import logging
 import socket
 import struct
 from collections.abc import Iterator
+from io import BytesIO
+from typing import Protocol
 
 # 沿用拆分前的 logger 名，日志过滤/捕获配置不变。
 logger = logging.getLogger("fxapk.dynamic.pcap_ingest")
@@ -20,10 +22,118 @@ logger = logging.getLogger("fxapk.dynamic.pcap_ingest")
 # ---------------------------------------------------------------------------
 
 
+#: 底层流单次 read 上限：与 ``bounded_io.read_limited`` 同为 64 KiB，任何声明长度都不会触发整块预分配。
+_READ_CHUNK = 65536
+_PCAPNG_SHB = b"\x0a\x0d\x0d\x0a"
+
+
+class _CaptureBudgetExceeded(Exception):
+    """流式累计读取超过字节预算（等价于整读 ``limit+1`` 字节后 ``len > limit``）。"""
+
+
+class _CaptureReadError(Exception):
+    """底层流 read 抛出的 OSError；须穿透逐帧/整体解析的兜底，由入口按读失败处理。"""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+class _ReadableStream(Protocol):
+    """:class:`_BoundedReader` 对底层流的唯一需求：``read(n)`` 返回至多 n 字节，EOF 返回空。"""
+
+    def read(self, n: int, /) -> bytes: ...
+
+
+class _BoundedReader:
+    """有界顺序读：只持有当前帧/块字节，累计读量超 ``limit`` 即抛 :class:`_CaptureBudgetExceeded`。
+
+    ``read(n)`` 只在 EOF 时短读，按 64 KiB 分块向底层流取数——伪造的超大 incl/blen
+    最多读到文件尾或预算上限，不会按声明值预分配。
+    """
+
+    __slots__ = ("_stream", "_limit", "_consumed", "_pending")
+
+    def __init__(self, stream: _ReadableStream, limit: int) -> None:
+        self._stream = stream
+        self._limit = limit
+        self._consumed = 0
+        self._pending = b""
+
+    def unread(self, data: bytes) -> None:
+        self._pending = data + self._pending
+
+    def _raw(self, n: int) -> bytes:
+        parts: list[bytes] = []
+        while n > 0:
+            try:
+                part = self._stream.read(min(_READ_CHUNK, n, self._limit + 1 - self._consumed))
+            except OSError as exc:
+                raise _CaptureReadError(exc) from exc
+            if not part:
+                break
+            self._consumed += len(part)
+            if self._consumed > self._limit:
+                raise _CaptureBudgetExceeded
+            parts.append(part)
+            n -= len(part)
+        return parts[0] if len(parts) == 1 else b"".join(parts)
+
+    def read(self, n: int) -> bytes:
+        if n <= 0:
+            return b""
+        pending = self._pending
+        if not pending:
+            return self._raw(n)
+        if len(pending) >= n:
+            self._pending = pending[n:]
+            return pending[:n]
+        self._pending = b""
+        return pending + self._raw(n - len(pending))
+
+    def skip(self, n: int) -> int:
+        """丢弃至多 ``n`` 字节（只在 EOF 时少于 n），返回实际丢弃数；预算/OSError 语义同 :meth:`read`，不累积数据。"""
+        if n <= 0:
+            return 0
+        pending = self._pending
+        if len(pending) >= n:
+            self._pending = pending[n:]
+            return n
+        self._pending = b""
+        done = len(pending)
+        while done < n:
+            try:
+                part = self._stream.read(min(_READ_CHUNK, n - done, self._limit + 1 - self._consumed))
+            except OSError as exc:
+                raise _CaptureReadError(exc) from exc
+            if not part:
+                break
+            self._consumed += len(part)
+            if self._consumed > self._limit:
+                raise _CaptureBudgetExceeded
+            done += len(part)
+        return done
+
+    def drain(self) -> None:
+        """读完剩余字节（丢弃）以确认整份输入未超预算。"""
+        self._pending = b""
+        while self._raw(_READ_CHUNK):
+            pass
+
+
+def _bytes_reader(data: bytes) -> _BoundedReader:
+    return _BoundedReader(BytesIO(data), len(data))
+
+
 def _iter_frames(data: bytes, diag: dict[str, object] | None = None) -> Iterator[tuple[float, int, bytes]]:
-    if len(data) < 24:
+    yield from _iter_frames_reader(_bytes_reader(data), diag)
+
+
+def _iter_frames_reader(reader: _BoundedReader, diag: dict[str, object] | None = None) -> Iterator[tuple[float, int, bytes]]:
+    head = reader.read(24)
+    if len(head) < 24:
         return
-    magic = data[:4]
+    magic = head[:4]
     # 经典 pcap 有微秒(a1b2c3d4 / d4c3b2a1)与纳秒(a1b23c4d / 4d3cb2a1)两种精度魔数,
     # 小数字段除数不同:µs→1e6、ns→1e9。混用会让 observed_at 偏移最多近千秒。
     if magic == b"\xa1\xb2\xc3\xd4":
@@ -34,24 +144,25 @@ def _iter_frames(data: bytes, diag: dict[str, object] | None = None) -> Iterator
         endian, frac_div = "<", 1e6
     elif magic == b"\x4d\x3c\xb2\xa1":
         endian, frac_div = "<", 1e9
-    elif magic == b"\x0a\x0d\x0d\x0a":
-        yield from _iter_pcapng(data, diag)
+    elif magic == _PCAPNG_SHB:
+        reader.unread(head)
+        yield from _iter_pcapng_reader(reader, diag)
         return
     else:
         logger.info("[pcap] 非 pcap/pcapng（magic=%s），跳过", magic.hex())
         return
-    linktype = struct.unpack(endian + "I", data[20:24])[0]
-    off = 24
-    n = len(data)
-    while off + 16 <= n:
-        ts_sec, ts_usec_or_nsec, incl, _orig = struct.unpack(endian + "IIII", data[off : off + 16])
-        off += 16
-        if incl < 0 or off + incl > n:
+    linktype = struct.unpack(endian + "I", head[20:24])[0]
+    rec = struct.Struct(endian + "IIII")
+    while True:
+        hdr = reader.read(16)
+        if len(hdr) < 16:
+            break
+        ts_sec, ts_usec_or_nsec, incl, _orig = rec.unpack(hdr)
+        frame = reader.read(incl)
+        if len(frame) < incl:
             if diag is not None:  # 记录声明字节数超出实际 = 文件中途截断（有效头、非坏 magic）
                 diag["truncated"] = True
             break
-        frame = data[off : off + incl]
-        off += incl
         yield (float(ts_sec) + ts_usec_or_nsec / frac_div, linktype, frame)
 
 
@@ -77,31 +188,52 @@ def _pcapng_if_tsresol(idb_body: bytes, endian: str) -> float:
 
 
 def _iter_pcapng(data: bytes, diag: dict[str, object] | None = None) -> Iterator[tuple[float, int, bytes]]:
-    """最小 pcapng：按 section 跟踪字节序 + 每接口 linktype/if_tsresol，产出 Enhanced/Simple Packet Block 的帧。"""
-    n = len(data)
-    if n < 12:
+    if len(data) < 12:
         return
+    yield from _iter_pcapng_reader(_bytes_reader(data), diag)
+
+
+def _iter_pcapng_reader(reader: _BoundedReader, diag: dict[str, object] | None = None) -> Iterator[tuple[float, int, bytes]]:
+    """最小 pcapng：按 section 跟踪字节序 + 每接口 linktype/if_tsresol，产出 Enhanced/Simple Packet Block 的帧。"""
     endian = "<"  # 占位，遇首个 SHB 即按其 byte-order magic 重定
     linktypes: list[int] = []
     tsresols: list[float] = []
-    off = 0
-    while off + 8 <= n:
+    while True:
+        head = reader.read(8)
+        if len(head) < 8:
+            break
         # SHB 的 block type 0x0A0D0D0A 字节序无关（回文）——每遇 SHB 重定本 section 字节序 + 重置接口表
         # （pcapng 允许多 section 用不同字节序；旧代码只在首个 SHB 判一次，后续异序 section 被误解或停止）。
-        if data[off : off + 4] == b"\x0a\x0d\x0d\x0a":
-            if off + 12 > n:
+        lead = b""
+        if head[:4] == _PCAPNG_SHB:
+            lead = reader.read(4)
+            if len(lead) < 4:
                 if diag is not None:
                     diag["truncated"] = True
                 break
-            endian = "<" if data[off + 8 : off + 12] == b"\x4d\x3c\x2b\x1a" else ">"
+            endian = "<" if lead == b"\x4d\x3c\x2b\x1a" else ">"
             linktypes = []
             tsresols = []
-        btype, blen = struct.unpack(endian + "II", data[off : off + 8])
-        if blen < 12 or off + blen > n:
-            if diag is not None and off + blen > n:  # 块长越界=中途截断（blen<12 是坏块结构，非截断，不误标）
+        btype, blen = struct.unpack(endian + "II", head)
+        need = blen - 8 - len(lead)  # 块内 head(+byte-order magic) 之后尚需的字节
+        if blen < 12:
+            # 坏块结构，非截断不误标；但块长仍越过文件尾时与原判据一致标截断。
+            if need > 0 and reader.skip(need) < need and diag is not None:
                 diag["truncated"] = True
             break
-        body = data[off + 8 : off + blen - 4]
+        if btype not in (0x00000001, 0x00000006, 0x00000003):
+            # SHB（仅需 byte-order magic）与未解析块：按块长丢弃，不持有块体。
+            if reader.skip(need) < need:
+                if diag is not None:  # 块长越界=中途截断
+                    diag["truncated"] = True
+                break
+            continue
+        rest = reader.read(need)
+        if len(rest) < need:
+            if diag is not None:  # 块长越界=中途截断
+                diag["truncated"] = True
+            break
+        body = rest[:-4]
         if btype == 0x00000001:  # IDB: linktype(2) reserved(2) snaplen(4) options...
             if len(body) >= 2:
                 linktypes.append(struct.unpack(endian + "H", body[:2])[0])
@@ -118,7 +250,6 @@ def _iter_pcapng(data: bytes, diag: dict[str, object] | None = None) -> Iterator
             lt = linktypes[0] if linktypes else 1
             if len(body) >= 4:
                 yield (0.0, lt, body[4:])
-        off += blen
 
 
 # ---------------------------------------------------------------------------

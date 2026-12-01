@@ -1918,3 +1918,20 @@ def test_visibility_legacy_optional_fields_still_comparable() -> None:
         "missing_sources": ["dex"], "unassessed_sources": [],
     }
     assert result["next_actions"] == 0
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"", b"x", b'{"a":1}\n', b"\x00\xff" * ((1 << 20) + 7)],
+    ids=["empty", "one-byte", "short", "multi-chunk"],
+)
+def test_manifest_revision_streams_identical_hash(tmp_path: Path, payload: bytes) -> None:
+    path = corpus.manifest_path(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(payload)
+    assert corpus.manifest_revision(tmp_path) == hashlib.sha256(payload).hexdigest()
+
+
+def test_manifest_revision_missing_does_not_create(tmp_path: Path) -> None:
+    assert corpus.manifest_revision(tmp_path) == "missing"
+    assert not corpus.manifest_path(tmp_path).exists()

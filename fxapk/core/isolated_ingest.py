@@ -18,6 +18,9 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+# _pcap_wire imported lazily inside the child compute path: the fixed worker
+# bootstrap resolves fxapk from the trusted root, and this module is already
+# in the package, so no extra sys.path or network access is involved.
 from typing import TYPE_CHECKING, Any
 
 from fxapk.core.proctree import OwnedRun, run_owned
@@ -417,6 +420,62 @@ def decode_har_in_process(files: Mapping[str, bytes]) -> HarDecode:
     return HarDecode(meta=result.meta, bodies=bodies, error=result.error, endpoints=tuple(result.endpoints))
 
 
+def _compute_pcap_streaming(staged: Path, declared_size: int) -> Any:
+    """Parse a staged PCAP input streaming from one verified opened handle, never whole.
+
+    The staged file is opened exactly once inside the parent-owned private temp
+    dir and parsed through ``_BoundedReader`` chunks, so peak memory tracks the
+    parser working set rather than capture size. Consumed bytes are counted on
+    the same handle during streaming and must equal the parent-declared size:
+    a mismatch means the bytes parsed are not the bytes staged, and the run
+    fails instead of shipping output describing unverified content.
+    """
+    from fxapk.dynamic._pcap_wire import _BoundedReader
+    from fxapk.dynamic.pcap_ingest import MAX_CAPTURE_BYTES, PcapSummary, _parse_reader
+
+    import os
+    import stat
+
+    class _CountingStream:
+        """Thin pass-through over the verified handle counting bytes; never buffers."""
+
+        __slots__ = ("_handle", "count")
+
+        def __init__(self, handle: Any) -> None:
+            self._handle = handle
+            self.count = 0
+
+        def read(self, n: int = -1) -> bytes:
+            chunk = self._handle.read(n)
+            self.count += len(chunk)
+            return chunk
+
+    def _identity(st: os.stat_result) -> tuple[int, int, int, int]:
+        return (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev)
+
+    with staged.open("rb") as handle:
+        before = os.fstat(handle.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_size != declared_size:
+            raise ValueError("invalid_request")
+        counter = _CountingStream(handle)
+        if declared_size > MAX_CAPTURE_BYTES:
+            # Same verdict as parse_pcap_bytes, but only after the actual staged
+            # bytes on this handle are measured in bounded chunks.
+            while counter.read(1 << 20):
+                pass
+            summary = PcapSummary(parse_status="resource_limit", error="capture exceeds byte budget")
+        else:
+            reader = _BoundedReader(counter, MAX_CAPTURE_BYTES)
+            summary = _parse_reader(reader)
+            # drain() 与 parse_pcap 路径同理：解析提前停也要量完整份输入，
+            # 使下面的字节数核验覆盖整份暂存内容，而非解析器消费的前缀。
+            reader.drain()
+        after = os.fstat(handle.fileno())
+        if counter.count != declared_size or _identity(after) != _identity(before):
+            raise ValueError("invalid_request")
+    return summary
+
+
 def _compute(kind: str, inputs: list[tuple[str, bytes]]) -> Any:
     if kind == "pcap":
         from fxapk.dynamic.pcap_ingest import parse_pcap_bytes
@@ -425,6 +484,8 @@ def _compute(kind: str, inputs: list[tuple[str, bytes]]) -> Any:
             raise ValueError("invalid_request")
         return parse_pcap_bytes(inputs[0][1])
     return decode_har_in_process(dict(inputs))
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -609,10 +670,12 @@ def run_isolated(kind: str, inputs: Mapping[str, bytes | Path], limits: IngestLi
 # ---------------------------------------------------------------------------
 
 
-def _read_request(path: Path) -> tuple[str, list[tuple[str, bytes]]]:
-    if path.stat().st_size > _REQUEST_MAX_BYTES:
-        raise ValueError("invalid_request")
-    request = _loads(path.read_bytes())
+def _validated_request_items(request: object) -> tuple[str, list[tuple[str, str, int]]]:
+    """Validate the request envelope; return ``(kind, [(name, file_name, size), ...])``.
+
+    Split out so the PCAP child can stream staged files instead of loading
+    them whole: validation here is identical for both kinds.
+    """
     if (
         not isinstance(request, dict)
         or set(request) != {"version", "kind", "inputs"}
@@ -621,7 +684,7 @@ def _read_request(path: Path) -> tuple[str, list[tuple[str, bytes]]]:
         or not isinstance(request["inputs"], list)
     ):
         raise ValueError("invalid_request")
-    inputs: list[tuple[str, bytes]] = []
+    items: list[tuple[str, str, int]] = []
     for item in request["inputs"]:
         if not isinstance(item, dict) or set(item) != {"path", "file", "size"}:
             raise ValueError("invalid_request")
@@ -630,11 +693,50 @@ def _read_request(path: Path) -> tuple[str, list[tuple[str, bytes]]]:
             raise ValueError("invalid_request")
         if Path(file_name).name != file_name:
             raise ValueError("invalid_request")
+        items.append((name, file_name, size))
+    return request["kind"], items
+
+
+def _read_request(path: Path) -> tuple[str, list[tuple[str, bytes]]]:
+    if path.stat().st_size > _REQUEST_MAX_BYTES:
+        raise ValueError("invalid_request")
+    request = _loads(path.read_bytes())
+    kind, items = _validated_request_items(request)
+    inputs: list[tuple[str, bytes]] = []
+    for name, file_name, size in items:
         data = (path.parent / file_name).read_bytes()
         if len(data) != size:
             raise ValueError("invalid_request")
         inputs.append((name, data))
-    return request["kind"], inputs
+    return kind, inputs
+
+
+def _compute_child(request_path: Path) -> tuple[str, Any]:
+    """Validate the request and dispatch per kind; returns ``(kind, result)``.
+
+    PCAP: the staged file is opened once and parsed through bounded chunks
+    with byte-count verification — never ``read_bytes`` whole. Output
+    equivalence holds because the parser consumes byte-identical input in
+    the same order; ``parse_status``/``error``/flows are unchanged.
+    HAR: untouched — inputs are small web captures read into memory exactly
+    as before.
+    """
+    if request_path.stat().st_size > _REQUEST_MAX_BYTES:
+        raise ValueError("invalid_request")
+    request = _loads(request_path.read_bytes())
+    kind, items = _validated_request_items(request)
+    if kind == "pcap":
+        if len(items) != 1:
+            raise ValueError("invalid_request")
+        _name, file_name, size = items[0]
+        return kind, _compute_pcap_streaming(request_path.parent / file_name, size)
+    inputs: list[tuple[str, bytes]] = []
+    for name, file_name, size in items:
+        data = (request_path.parent / file_name).read_bytes()
+        if len(data) != size:
+            raise ValueError("invalid_request")
+        inputs.append((name, data))
+    return kind, _compute(kind, inputs)
 
 
 def _worker_main(argv: list[str]) -> int:
@@ -643,8 +745,7 @@ def _worker_main(argv: list[str]) -> int:
     if len(argv) != 1:
         return 2
     try:
-        kind, inputs = _read_request(Path(argv[0]))
-        result = _compute(kind, inputs)
+        kind, result = _compute_child(Path(argv[0]))
         payload = _dumps({"version": SCHEMA_VERSION, "kind": kind, "result": _dumps_ready(kind, result)})
     except Exception:  # noqa: BLE001 - the parent only needs a non-zero exit
         sys.stderr.write("isolated_ingest_worker_failed\n")

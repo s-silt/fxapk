@@ -12,8 +12,6 @@ pcapng 的 Enhanced Packet Block（best-effort）。**绝不抛**：坏包/坏�
 
 from __future__ import annotations
 
-from fxapk.core.bounded_io import read_limited
-
 import hashlib
 import ipaddress
 import json
@@ -39,7 +37,12 @@ from ._pcap_attribution import (  # noqa: F401 — re-export
     _endpoint_source,
 )
 from ._pcap_wire import (  # noqa: F401 — re-export
+    _BoundedReader,
+    _CaptureBudgetExceeded,
+    _CaptureReadError,
+    _bytes_reader,
     _iter_frames,
+    _iter_frames_reader,
     _iter_pcapng,
     _parse_ipv4,
     _parse_ipv6,
@@ -629,13 +632,18 @@ def parse_pcap(path: str) -> PcapSummary:
         if size >= ISOLATION_MIN_CAPTURE_BYTES:
             return parse_pcap_isolated(path)[0]
         with file.open("rb") as stream:
-            data = read_limited(stream, MAX_CAPTURE_BYTES)
-        if len(data) > MAX_CAPTURE_BYTES:
-            return PcapSummary(parse_status="resource_limit", error="capture grew beyond byte budget while reading")
+            reader = _BoundedReader(stream, MAX_CAPTURE_BYTES)
+            try:
+                summ = _parse_reader(reader)
+                reader.drain()  # 解析提前停（截断/坏头）也要量完整份输入，预算判定与整读一致
+            except _CaptureBudgetExceeded:
+                return PcapSummary(parse_status="resource_limit", error="capture grew beyond byte budget while reading")
+            except _CaptureReadError as wrapped:
+                raise wrapped.error from None
     except OSError as exc:
         logger.exception("[pcap] 读取 pcap 失败：%s", path)
         return PcapSummary(parse_status="read_error", error=f"{type(exc).__name__}: {exc}")
-    return parse_pcap_bytes(data)
+    return summ
 
 
 def parse_pcap_isolated(path: str, limits: object = None) -> tuple[PcapSummary, dict]:
@@ -660,30 +668,40 @@ def parse_pcap_isolated(path: str, limits: object = None) -> tuple[PcapSummary, 
 
 def parse_pcap_bytes(data: bytes) -> PcapSummary:
     """解析 pcap/pcapng 字节，聚合出 flows + DNS 查询。绝不抛。失败态写 parse_status/error。"""
-    summ = PcapSummary()
     if len(data) > MAX_CAPTURE_BYTES:
         return PcapSummary(parse_status="resource_limit", error="capture exceeds byte budget")
-    if not _has_pcap_magic(data):
+    return _parse_reader(_bytes_reader(data))
+
+
+def _parse_reader(reader: _BoundedReader) -> PcapSummary:
+    """有界顺序读入口的共同解析体。只让 ``_CaptureBudgetExceeded`` / ``_CaptureReadError`` 穿出。"""
+    summ = PcapSummary()
+    # 头判定只需前 28 字节；短于 28 即已到 EOF，故 len(prefix) 就是整份输入长度。
+    prefix = reader.read(28)
+    if not _has_pcap_magic(prefix):
         # 坏 magic / 过短 = 非 pcap/pcapng：显式标失败，不与「合法零流量」混同（否则 pcap-leads 误判采集成功）。
         summ.parse_status = "unparseable"
-        summ.error = f"unrecognized magic {data[:4].hex()}" if data else "empty input"
+        summ.error = f"unrecognized magic {prefix[:4].hex()}" if prefix else "empty input"
         return summ
     # 有效 magic 但连头都放不下 = 截断文件：也标失败，别当「零流量」（经典全局头 24B、pcapng 最小 SHB 28B）。
-    min_len = 28 if data[:4] == b"\x0a\x0d\x0d\x0a" else 24
-    if len(data) < min_len:
+    min_len = 28 if prefix[:4] == b"\x0a\x0d\x0d\x0a" else 24
+    if len(prefix) < min_len:
         summ.parse_status = "unparseable"
-        summ.error = f"truncated header: {len(data)} bytes (< {min_len})"
+        summ.error = f"truncated header: {len(prefix)} bytes (< {min_len})"
         return summ
+    reader.unread(prefix)
     flows: dict[tuple, Flow] = {}
     asm = _HelloReassembler()  # 每份 pcap 独立、无模块级态（并行分析器安全）
     qdec = _QuicDecryptor()    # QUIC Initial 解密态（密钥缓存 + CRYPTO 重组），同样每份 pcap 独立
     diag: dict[str, object] = {}  # 迭代器回传：某记录/块声明字节数超出实际 → 文件中途截断
     try:
-        for ts, linktype, frame in _iter_frames(data, diag):
+        for ts, linktype, frame in _iter_frames_reader(reader, diag):
             try:
                 _process_frame(ts, linktype, frame, flows, summ, asm, qdec)
             except Exception:  # noqa: BLE001 - 单包坏不影响其余
                 logger.debug("[pcap] 跳过坏包", exc_info=True)
+    except (_CaptureBudgetExceeded, _CaptureReadError):
+        raise
     except Exception as exc:  # noqa: BLE001 - 整体解析异常也不抛
         logger.exception("[pcap] 解析异常")
         summ.parse_status = "parse_error"
