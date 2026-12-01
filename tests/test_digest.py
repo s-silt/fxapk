@@ -881,3 +881,218 @@ def test_digest_blocked_claims_keep_unassessed_separate_from_missing() -> None:
          "missing_sources": ["dex"], "unassessed_sources": ["resource"]},
         {"claim": "legacy_claim", "label": "legacy_claim", "missing_sources": [], "unassessed_sources": []},
     ]
+
+
+def test_digest_deduplicates_redundant_fields_and_preserves_redaction_and_claim_labels() -> None:
+    from fxapk.core.visibility import _CLAIM_LABELS
+
+    report = {
+        "analysis_status": "partial",
+        "completeness": 1.0,
+        "critical_failures": ["dex", "dex"],
+        "stage_status": [
+            {"name": "dex", "status": "failed"},
+            {"name": "dex", "status": "error"},
+        ],
+        "findings": [
+            {"id": "R-MED", "severity": "medium", "title": "Medium finding"},
+            {"id": "R-CRIT", "severity": "CRITICAL", "title": "Critical finding"},
+            {"id": "R-HIGH", "severity": "High", "title": "High finding"},
+        ],
+        "leads": [
+            {
+                "category": "DOMAIN",
+                "value": "api.example.test",
+                "advice": "建议调证",
+                "confidence": "HIGH",
+                "where_to_request": "注册商",
+                "evidence_to_obtain": ["注册实名", " ", "注册实名", "解析日志"],
+                "notes": "第一行说明\n第一行说明\n第二行说明",
+                "downgrades": {"z_gate": "z", "a_gate": "a"},
+                "source_refs": [
+                    {"source": "dex", "location": "classes.dex", "scope": "case_evidence"}
+                ],
+            },
+            {
+                "category": "BACKEND_CREDENTIAL",
+                "value": "aliyun:aliyun_access_key=[REDACTED]",
+                "advice": "待核",
+                "confidence": "MEDIUM",
+                "where_to_request": "无直接调证对象",
+                "evidence_to_obtain": ["核实服务归属"],
+            },
+        ],
+        "meta": {
+            "visibility": {
+                "sources": {"dex": {"visibility": "stub_only"}, "java": {"visibility": "unknown"}},
+                "claims": {
+                    "static_endpoint_exhaustive": {
+                        "eligible": False,
+                        "missing_sources": ["dex", "dex", " "],
+                        "unassessed_sources": ["dex", "java", "java"],
+                    },
+                    "no_hardcoded_credential": {
+                        "eligible": False,
+                        "missing_sources": "malformed",
+                        "unassessed_sources": None,
+                    },
+                },
+                "blocked_claims": [
+                    "static_endpoint_exhaustive",
+                    "static_endpoint_exhaustive",
+                    "no_hardcoded_credential",
+                ],
+                "notes": ["note-1", "note-1"],
+                "next_actions": ["act-1", "act-1"],
+            },
+            "closure": {
+                "status": "partial",
+                "gaps": ["origin", "origin"],
+                "next_actions": ["close-step", "close-step"],
+            },
+            "control_chains": [
+                {
+                    "source_url": "https://cfg.example.test/c.json",
+                    "backends": [
+                        {
+                            "kind": "domain",
+                            "value": "api.example.test",
+                            "attribution": [
+                                {"ip": "198.51.100.10", "country": "US", "hosting_provider": "ExampleHost"},
+                                {"ip": "198.51.100.10", "country": "US", "hosting_provider": "ExampleHost"},
+                                {"ip": ["198.51.100.11"], "country": {"code": "US"}, "hosting_provider": None},
+                                {"ip": True, "country": None, "hosting_provider": None},
+                                {"ip": 1, "country": None, "hosting_provider": None},
+                            ],
+                            "runtime_gaps": "not-a-list",
+                        },
+                        {
+                            "kind": "domain",
+                            "value": "bad-gaps.example.test",
+                            "attribution": [],
+                            "runtime_gaps": [123, None],
+                        },
+                        {
+                            "kind": "domain",
+                            "value": "clean-gaps.example.test",
+                            "attribution": [],
+                            "runtime_gaps": [],
+                        },
+                    ],
+                }
+            ],
+        },
+    }
+
+    digest = build_digest(report, redact=True)
+
+    assert [f["id"] for f in digest["findings"]["items"]] == ["R-CRIT", "R-HIGH", "R-MED"]
+    assert digest["integrity"]["critical_failures"] == ["dex"]
+    assert any("失败阶段：dex）" in w for w in digest["integrity"]["warnings"])
+
+    domain_lead = next(item for item in digest["leads"] if item["category"] == "DOMAIN")
+    assert domain_lead["evidence_to_obtain"] == ["注册实名", "解析日志"]
+    assert domain_lead["notes"] == "第一行说明\n第二行说明"
+    assert list(domain_lead["downgrades"].keys()) == ["a_gate", "z_gate"]
+
+    cred_lead = next(
+        item for item in digest["leads"] if item["category"] == "BACKEND_CREDENTIAL"
+    )
+    assert cred_lead["value"] != "aliyun:aliyun_access_key=[REDACTED]"
+    assert "aliyun_access_key=[REDACTED]" not in cred_lead["value"]
+
+    vis = digest["visibility"]
+    assert vis["notes"] == ["note-1"]
+    assert vis["next_actions"] == ["act-1"]
+    assert vis["blocked_claims"] == [
+        {
+            "claim": "static_endpoint_exhaustive",
+            "label": _CLAIM_LABELS["static_endpoint_exhaustive"],
+            "missing_sources": ["dex"],
+            "unassessed_sources": ["dex", "java"],
+        },
+        {
+            "claim": "no_hardcoded_credential",
+            "label": _CLAIM_LABELS["no_hardcoded_credential"],
+            "missing_sources": [],
+            "unassessed_sources": [],
+        },
+    ]
+
+    assert digest["closure"]["gaps"] == ["origin"]
+    assert digest["closure"]["next_actions"] == ["close-step"]
+
+    backends = digest["control_chains"][0]["backends"]
+    assert backends[0]["landing"] == [
+        {"ip": "198.51.100.10", "country": "US", "hosting": "ExampleHost"},
+        {"ip": ["198.51.100.11"], "country": {"code": "US"}, "hosting": None},
+        {"ip": True, "country": None, "hosting": None},
+        {"ip": 1, "country": None, "hosting": None},
+    ]
+    assert backends[0]["runtime_gaps"] == ["runtime_binding_unavailable"]
+    assert backends[1]["runtime_gaps"] == ["runtime_binding_unavailable"]
+    assert backends[2]["runtime_gaps"] == []
+
+
+def test_digest_omits_network_topology_when_bgp_topology_unavailable_offline() -> None:
+    from fxapk.attribution.models import TOPOLOGY_CAVEAT
+
+    stale_topology = {
+        "network_topology": {
+            "source": "ripestat+peeringdb",
+            "classification": "observed_route",
+            "prefix": "198.51.100.0/24",
+            "completeness": "partial",
+            "origin_asns": [64512],
+            "multiple_origins": False,
+            "origins_truncated": False,
+            "origins": [
+                {
+                    "asn": 64512,
+                    "upstream_transit": {
+                        "observed_upstream": [64513],
+                        "upstream_truncated": False,
+                        "uncertain_count": 0,
+                        "observed_at": None,
+                    },
+                    "rpki": "valid",
+                    "irr": None,
+                    "facilities": {"count": 1},
+                    "exchanges": {"count": 0},
+                }
+            ],
+            "adjacent_presence": [],
+            "adjacent_omitted": 0,
+            "missing": ["network_info:observed_at_unknown"],
+            "observed_at": None,
+        }
+    }
+    offline_report = {
+        "endpoints": [
+            {
+                "kind": "ip",
+                "value": "198.51.100.20",
+                "enrichment": {
+                    "bgp_topology": stale_topology,
+                    "supplemental_source_status": {"bgp_topology": {"status": "disabled"}},
+                },
+            }
+        ]
+    }
+    assert "network_topology" not in build_digest(offline_report)
+
+    hit_report = {
+        "endpoints": [
+            {
+                "kind": "ip",
+                "value": "198.51.100.20",
+                "enrichment": {
+                    "bgp_topology": stale_topology,
+                    "supplemental_source_status": {"bgp_topology": {"status": "hit"}},
+                },
+            }
+        ]
+    }
+    topo = build_digest(hit_report)["network_topology"]
+    assert topo["count"] == 1
+    assert topo["entries"][0]["caveat"] == TOPOLOGY_CAVEAT

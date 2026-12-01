@@ -63,7 +63,7 @@ def build_server(corpus_root: Path) -> MCPServer:
         """Match corpus samples by exact sha256 / package name / passive JA4 fingerprint.
 
         Read-only, allowlisted metadata only: sample identity, package name,
-        repack verdict, bounded case ids. Never returns raw paths, config or
+        repack verdict, bounded case counts. Never returns raw paths, config or
         secret values, or raw errors. At least one well-formed filter is
         required; quarantined rows are never visible.
         """
@@ -189,6 +189,13 @@ def build_server(corpus_root: Path) -> MCPServer:
 
     return server
 
+_STDERR_RECOVERY = (
+    "fxapk-mcp: recovery: verify an owner-authorized local corpus directory and retry with "
+    "`fxapk-mcp --corpus-root <local-corpus-dir>`; run `fxapk-mcp --help` for usage or "
+    "`fxapk digest <report.json>` to inspect a single local report offline."
+)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
@@ -196,9 +203,15 @@ def main(argv: list[str] | None = None) -> int:
     except CorpusRootError as exc:
         # Refusal is a startup policy decision; the message names the rule, not secret data.
         print(f"fxapk-mcp: refusing to start: {exc}", file=sys.stderr)
+        print(_STDERR_RECOVERY, file=sys.stderr)
         return 2
-    server = build_server(root)
-    server.run(transport="stdio")  # stdio only: no alternate transport is accepted.
+    try:
+        server = build_server(root)
+        server.run(transport="stdio")  # stdio only: no alternate transport is accepted.
+    except Exception:
+        print("fxapk-mcp: server stopped due to an unexpected error.", file=sys.stderr)
+        print(_STDERR_RECOVERY, file=sys.stderr)
+        return 1
     return 0
 
 

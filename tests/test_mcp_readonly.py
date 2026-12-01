@@ -2435,3 +2435,214 @@ def test_mcp_derived_sqlite_stale_unsafe_unsupported_and_legacy_fallbacks(
         corpus.load_materialized_manifest(cap_dir, use_derived_index=True)
         assert len(mcp_modules.corpus_io.read_manifest_entries(cap_dir)) == 3
         assert len(mcp_modules.corpus_io._VERIFIED_AUTHORITY_CACHE) <= max_cap
+
+
+def test_evidence_slice_deduplicates_identical_rendered_records_and_preserves_counts(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    shared_eid = hashlib.sha256(b"fxapk-mcp-fixture-shared-eid").hexdigest()[:16]
+    report = {
+        "leads": [
+            {
+                "source_refs": [
+                    {
+                        "evidence_id": shared_eid,
+                        "source": "dex",
+                        "scope": "case_evidence",
+                        "structure_status": "parsed",
+                        "reference_status": "referenced",
+                        "reachability": "reachable",
+                    }
+                ]
+            }
+            for _ in range(40)
+        ],
+        "endpoints": [
+            {
+                "evidences": [
+                    {
+                        "evidence_id": shared_eid,
+                        "source": "native",
+                        "scope": "case_evidence",
+                        "structure_status": "parsed",
+                        "reference_status": "referenced",
+                        "reachability": "reachable",
+                    },
+                ]
+            }
+        ],
+    }
+
+    shared_out = mcp_modules.report_views.project_evidence_slice(report, evidence_id=shared_eid)
+    assert shared_out["status"] == "ok"
+    assert shared_out["truncated"] is False
+    assert shared_out["match_count"] == 41
+    assert shared_out["multiple_matches"] is True
+    assert shared_out["matches"] == [
+        {
+            "collection": "leads",
+            "source": "dex",
+            "evidence_scope": "case_evidence",
+            "status": {
+                "structure_status": "parsed",
+                "reference_status": "referenced",
+                "reachability": "reachable",
+            },
+        },
+        {
+            "collection": "endpoints",
+            "source": "native",
+            "evidence_scope": "case_evidence",
+            "status": {
+                "structure_status": "parsed",
+                "reference_status": "referenced",
+                "reachability": "reachable",
+            },
+        },
+    ]
+
+    bounded_eid = hashlib.sha256(b"fxapk-mcp-fixture-bounded-eid").hexdigest()[:16]
+    allowed_sources = (
+        "cert",
+        "derived-native",
+        "dex",
+        "jadx",
+        "js",
+        "manifest",
+        "native",
+        "resource",
+        "runtime",
+        "runtime-pcap",
+        "runtime-probe",
+    )
+    bounded_report = {
+        collection: [
+            {
+                "evidences": [
+                    {
+                        "evidence_id": bounded_eid,
+                        "source": src,
+                        "scope": "case_evidence",
+                        "structure_status": "parsed",
+                        "reference_status": "referenced",
+                        "reachability": "reachable",
+                    }
+                    for src in allowed_sources
+                ]
+            }
+        ]
+        for collection in ("leads", "endpoints", "findings")
+    }
+    bounded_out = mcp_modules.report_views.project_evidence_slice(
+        bounded_report, evidence_id=bounded_eid
+    )
+    assert bounded_out["status"] == "partial"
+    assert bounded_out["truncated"] is True
+    assert bounded_out["match_count"] == 33
+    assert bounded_out["multiple_matches"] is True
+    assert len(bounded_out["matches"]) == mcp_modules.report_views.MAX_EVIDENCE_MATCHES
+
+
+def test_mcp_views_fail_closed_alignment_for_claims_closure_and_non_active_records(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    claims_report = {
+        "meta": {
+            "visibility": {
+                "sources": {"dex": "stub_only", "java": "unknown"},
+                "blocked_claims": [],
+                "claims": {
+                    "static_endpoint_exhaustive": {
+                        "eligible": True,
+                        "missing_sources": ["dex", "dex"],
+                        "unassessed_sources": ["dex", "java", "java"],
+                    }
+                },
+            }
+        }
+    }
+    claims_out = mcp_modules.report_views.project_blocked_claims(claims_report)
+    assert claims_out["status"] == "ok"
+    assert claims_out["claims"]["static_endpoint_exhaustive"] == {
+        "eligible": False,
+        "missing_sources": ["dex"],
+        "unassessed_sources": ["dex", "java"],
+    }
+
+    closure_report = {
+        "meta": {
+            "closure": {
+                "targets": [
+                    {
+                        "kind": "domain",
+                        "status": "complete",
+                        "origin": {"required": True, "status": "missing"},
+                        "gaps": [],
+                        "layers": {
+                            "runtime_evidence": {"status": "complete"},
+                            "resource_registration": {"status": "complete"},
+                            "bgp_announcement": {"status": "complete"},
+                            "hosting_delivery": {"status": "complete"},
+                            "request_target": {
+                                "status": "complete",
+                                "evidence": {
+                                    "provider_role": "edge_delivery",
+                                    "relationship_status": "supported_by_layer_evidence",
+                                },
+                            },
+                        },
+                    }
+                ]
+            }
+        }
+    }
+    closure_out = mcp_modules.report_views.project_five_layer_attribution(closure_report)
+    assert closure_out["status"] == "ok"
+    target = closure_out["targets"][0]
+    assert target["status"] == "partial"
+    assert "origin" in target["gaps"]
+
+    inactive_res = mcp_modules.projection.corpus_match(
+        [
+            {
+                "sample_sha256": ACTIVE_SHA,
+                "package_name": ACTIVE_PKG,
+                "record_state": "superseded",
+            }
+        ],
+        sample_sha256=ACTIVE_SHA,
+    )
+    assert inactive_res["status"] == "ok"
+    assert inactive_res["match_count"] == 0
+    assert inactive_res["matches"] == []
+
+
+def test_mcp_server_stderr_recovery_is_generic_and_leak_free(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pytest.importorskip("mcp")
+    monkeypatch.syspath_prepend(str(_PLUGIN_SRC.resolve()))
+    server_mod = importlib.import_module("fxapk_mcp.server")
+
+    missing_root = tmp_path / f"missing-{BENIGN_MARKER}"
+    rc_refuse = server_mod.main(["--corpus-root", str(missing_root)])
+    err_refuse = capsys.readouterr().err
+    assert rc_refuse == 2
+    assert "fxapk-mcp --corpus-root <local-corpus-dir>" in err_refuse
+    assert "fxapk digest <report.json>" in err_refuse
+    _assert_no_text_leaks(err_refuse, corpus_root=missing_root)
+
+    valid_root = _make_corpus_dir(tmp_path, "stderr_recovery_valid")
+
+    def _boom(_root: Path) -> Any:
+        raise RuntimeError(f"boom-{BENIGN_MARKER}-{valid_root}")
+
+    monkeypatch.setattr(server_mod, "build_server", _boom)
+    rc_err = server_mod.main(["--corpus-root", str(valid_root)])
+    err_runtime = capsys.readouterr().err
+    assert rc_err == 1
+    assert "unexpected error" in err_runtime
+    assert "fxapk-mcp --corpus-root <local-corpus-dir>" in err_runtime
+    _assert_no_text_leaks(err_runtime, corpus_root=valid_root)

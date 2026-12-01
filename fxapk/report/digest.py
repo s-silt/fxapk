@@ -15,6 +15,7 @@ from typing import Any
 
 from fxapk.core.coverage import collect_coverage
 from fxapk.core.visibility import (
+    _CLAIM_LABELS,
     PERSISTED_VISIBILITY_INVALID_NOTE,
     VIS_UNKNOWN,
     java_scan_counts,
@@ -52,7 +53,13 @@ from fxapk.report.diagnostics import (
 # 排序优先级：建议调证 > 待核 > 无需调证；同档高可信在前；C2 在前。
 _ADVICE_RANK = {"建议调证": 0, "待核": 1, "无需调证": 2}
 _CONF_RANK = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+_SEV_RANK = {"critical": 0, "high": 1, "medium": 2}
 _UI_OBSERVATION_STATUSES = frozenset({"complete", "partial", "failed", "unavailable", "skipped", "unknown"})
+
+
+def _dedup_strs(items: list[str]) -> list[str]:
+    """保序去重非空字符串，仅压掉完全重复项、不删减不同条目。"""
+    return list(dict.fromkeys(item for item in items if item.strip()))
 
 
 def _lead_sort_key(lead: dict[str, Any]) -> tuple[int, int, int, str]:
@@ -116,10 +123,19 @@ def _compact_lead(
     subject = lead.get("subject")
     where = lead.get("where_to_request")
     notes = lead.get("notes") or ""
-    evidence = lead.get("evidence_to_obtain") or []
+    if isinstance(notes, str) and "\n" in notes:
+        notes = "\n".join(dict.fromkeys(line for line in notes.splitlines() if line.strip()))
+    evidence: list[Any] = []
+    seen_evidence: set[str] = set()
+    for item in _list(lead.get("evidence_to_obtain")):
+        if isinstance(item, str):
+            if not item.strip() or item in seen_evidence:
+                continue
+            seen_evidence.add(item)
+        evidence.append(item)
     raw_downgrades = lead.get("downgrades")
-    downgrades = {
-        str(k): str(v) for k, v in raw_downgrades.items()
+    downgrades: dict[str, Any] = {
+        str(k): str(v) for k, v in sorted(raw_downgrades.items(), key=lambda pair: str(pair[0]))
     } if isinstance(raw_downgrades, dict) else {}
     if redact:
         value = redact_value(category, value)
@@ -228,7 +244,7 @@ def _integrity(report: dict[str, Any]) -> dict[str, Any]:
         warnings.append("缺少分析完整度：无法确认结论基础完整")
     else:
         warnings.append("分析完整度字段异常（非有限数）：报告数据异常，结果不可信")
-    crit = [str(c) for c in _list(report.get("critical_failures")) if str(c)]
+    crit = _dedup_strs([str(c) for c in _list(report.get("critical_failures")) if str(c)])
     if crit:
         warnings.append(f"关键分析器失败：{'、'.join(crit)}")
 
@@ -244,8 +260,10 @@ def _integrity(report: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(stages, list):
             meta_block = report.get("meta")
             stages = meta_block.get("stage_status") if isinstance(meta_block, dict) else None
-        bad = [str(s.get("name")) for s in (stages if isinstance(stages, list) else [])
-               if isinstance(s, dict) and s.get("status") in ("error", "failed")]
+        bad = _dedup_strs([
+            str(s.get("name")) for s in (stages if isinstance(stages, list) else [])
+            if isinstance(s, dict) and s.get("status") in ("error", "failed") and s.get("name")
+        ])
         detail = f"（失败阶段：{'、'.join(bad)}）" if bad else ""
         warnings.append(f"分析状态为 {status}{detail}：结论基础不完整，勿据此下确定性结论")
 
@@ -291,13 +309,14 @@ def _integrity(report: dict[str, Any]) -> dict[str, Any]:
             warnings.append("联网富化处于 dry-run：仅生成计划，未执行任何供应商查询")
         if isinstance(execution, dict) and execution.get("status") == "completed_with_gaps":
             warnings.append("联网富化已运行但存在失败、缺凭据、模式拦截或供应商预算延后，不能视为全源覆盖")
+    deduped_warnings = _dedup_strs(warnings)
     return {
         "analysis_status": status,
         "completeness": completeness,
         "critical_failures": crit,
         "enrichment_ok_rate": enrich_rate,
-        "reliable": not warnings,
-        "warnings": warnings,
+        "reliable": not deduped_warnings,
+        "warnings": deduped_warnings,
     }
 
 
@@ -422,6 +441,18 @@ _TOPOLOGY_ENDPOINT_CAP = 20
 _TOPOLOGY_CHILD_SCAN = 8
 
 
+def _topology_payload_if_hit(enrichment: object) -> dict[str, Any]:
+    """仅当 bgp_topology 明确命中且未被隔离到 supplemental_source_status 非命中态时返回 payload。"""
+    from fxapk.core.source_status import provider_payload_if_hit, source_status_value
+
+    if isinstance(enrichment, dict):
+        sup = enrichment.get("supplemental_source_status")
+        if isinstance(sup, dict) and "bgp_topology" in sup:
+            if source_status_value(sup.get("bgp_topology")) != "hit":
+                return {}
+    return provider_payload_if_hit(enrichment, "bgp_topology")
+
+
 def _resolved_topology_children(enrichment: dict) -> list[tuple[str, dict]]:
     """域名端点已记录的子 IP bgp_topology（命中）→ [(ip, payload)]；只取与已记录 DNS 解析匹配的子 IP，有界扫描。"""
     from fxapk.core.source_status import provider_payload_if_hit
@@ -439,7 +470,7 @@ def _resolved_topology_children(enrichment: dict) -> list[tuple[str, dict]]:
         child = resolved.get(ip)
         if not isinstance(child, dict):
             continue
-        payload = provider_payload_if_hit(child, "bgp_topology")
+        payload = _topology_payload_if_hit(child)
         if isinstance(payload.get("network_topology"), dict):
             children.append((ip, payload))
     return children
@@ -451,7 +482,6 @@ def _compact_network_topology(endpoints: object) -> dict[str, Any] | None:
     域名端点只渲染已记录的解析子 IP 富化（不发新请求），用父/子序号标识，不回显域名或 IP。
     """
     from fxapk.attribution.models import TOPOLOGY_CAVEAT, project_network_topology
-    from fxapk.core.source_status import provider_payload_if_hit
 
     rows: list[dict[str, Any]] = []
     total = rejected = 0
@@ -468,7 +498,7 @@ def _compact_network_topology(endpoints: object) -> dict[str, Any] | None:
                     continue
                 projected.update({"scope": "resolved_ip", "parent_ordinal": parent, "child_ordinal": child})
                 rows.append(projected)
-        payload = provider_payload_if_hit(enrichment, "bgp_topology")
+        payload = _topology_payload_if_hit(enrichment)
         if not isinstance(payload.get("network_topology"), dict):
             continue
         total += 1
@@ -535,7 +565,7 @@ def _compact_findings(report: dict) -> dict[str, Any]:
                 "severity": sev,
                 "title": str(f.get("title") or "")[:160],
             })
-    kept.sort(key=lambda x: (x["severity"], x["id"]))
+    kept.sort(key=lambda x: (_SEV_RANK.get(x["severity"].lower(), 9), x["id"]))
     kept_ids = {item["id"] for item in kept}
     # ★「省略必须说出来」不能只说**数量**：只给一个 omitted=3，读的人知道有东西被丢了，
     #   却不知道被丢的是什么、也无从去 report.json 里定位——等于知道自己瞎但不知道瞎在哪。
@@ -616,19 +646,11 @@ def _compact_control_chains(raw: object, *, redact: bool) -> list[dict[str, Any]
                                           "protocol", "port", "host_status", "sni_status", "peer_ip")}
                     for c in b.get("runtime_correlations", []) if isinstance(c, dict)
                 ],
-                "runtime_gaps": sorted(b.get("runtime_gaps", ["runtime_binding_unavailable"])),
+                "runtime_gaps": _compact_runtime_gaps(b.get("runtime_gaps")),
                 "material_comparisons": b.get("material_comparisons", []),
                 "suspicions": b.get("suspicions", []),
                 # 落地归因只取可读标签，链条视图不重复整份五层结构（那在 enrichment 里）。
-                "landing": [
-                    {
-                        "ip": rec.get("ip"),
-                        "country": rec.get("country"),
-                        "hosting": rec.get("hosting_provider"),
-                    }
-                    for rec in (b.get("attribution") or [])
-                    if isinstance(rec, dict)
-                ],
+                "landing": _dedup_landing(b.get("attribution")),
             }
             for b in (chain.get("backends") or [])
             if isinstance(b, dict)
@@ -648,6 +670,47 @@ def _compact_control_chains(raw: object, *, redact: bool) -> list[dict[str, Any]
     return out
 
 
+_LANDING_HASHABLE_TYPES = (str, int, float, bool, type(None))
+
+
+def _compact_runtime_gaps(raw: object) -> list[str]:
+    """控制链运行时缺口：有效字符串列表排序去重，缺失或坏形状回落保守默认值，不滤成伪空列表。"""
+    if isinstance(raw, list) and all(isinstance(g, str) and g.strip() for g in raw):
+        return sorted(set(raw))
+    return ["runtime_binding_unavailable"]
+
+
+def _dedup_landing(raw_attribution: object) -> list[dict[str, Any]]:
+    """保序去重控制链落地归因标签（ip/country/hosting）；非可哈希值容错不抛、不改形态。"""
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[tuple[type, Any], tuple[type, Any], tuple[type, Any]]] = set()
+    for rec in _list(raw_attribution):
+        if not isinstance(rec, dict):
+            continue
+        ip = rec.get("ip")
+        country = rec.get("country")
+        hosting = rec.get("hosting_provider")
+        if (
+            type(ip) in _LANDING_HASHABLE_TYPES
+            and type(country) in _LANDING_HASHABLE_TYPES
+            and type(hosting) in _LANDING_HASHABLE_TYPES
+        ):
+            typed_key = ((type(ip), ip), (type(country), country), (type(hosting), hosting))
+            if typed_key in seen:
+                continue
+            seen.add(typed_key)
+        out.append({"ip": ip, "country": country, "hosting": hosting})
+    return out
+
+
+def _claim_sources(claims: dict, claim: str, key: str) -> list[str]:
+    """取出某条主张的来源列表（非 list/非字符串容错降空并保序去重）。"""
+    raw = _claim_field(claims, claim, key, [])
+    if not isinstance(raw, list):
+        return []
+    return _dedup_strs([s for s in raw if isinstance(s, str)])
+
+
 def _compact_visibility(raw: object) -> dict[str, Any]:
     """可见性求值 → digest 紧凑段。缺失（旧报告）→ unknown 而非"完整"。
 
@@ -662,7 +725,7 @@ def _compact_visibility(raw: object) -> dict[str, Any]:
     blocked_claims = raw.get("blocked_claims", [])
     notes = raw.get("notes", [])
     next_actions = raw.get("next_actions", [])
-    blocked = [c for c in blocked_claims if isinstance(c, str)]
+    blocked = _dedup_strs([c for c in blocked_claims if isinstance(c, str)])
     raw_claims = raw.get("claims")
     claims: dict = raw_claims if isinstance(raw_claims, dict) else {}
     levels: dict[str, str] = {}
@@ -676,6 +739,20 @@ def _compact_visibility(raw: object) -> dict[str, Any]:
             level, invalid = VIS_UNKNOWN, True
         levels[name] = level
         invalid_level |= invalid
+    projected_blocked: list[dict[str, Any]] = []
+    for c in blocked:
+        raw_label = _claim_field(claims, c, "label", None)
+        label = raw_label if isinstance(raw_label, str) and raw_label else _CLAIM_LABELS.get(c, c)
+        missing = _claim_sources(claims, c, "missing_sources")
+        # 「未评估」与「查过、看不见」分开给：消费方补法不同，不能并成一个缺口列表；
+        # 即使历史坏记录两表有重叠也各自保留、仅表内去重。
+        unassessed = _claim_sources(claims, c, "unassessed_sources")
+        projected_blocked.append({
+            "claim": c,
+            "label": label,
+            "missing_sources": missing,
+            "unassessed_sources": unassessed,
+        })
     return {
         "available": True,
         "degraded": bool(raw.get("degraded")),
@@ -683,19 +760,10 @@ def _compact_visibility(raw: object) -> dict[str, Any]:
         **({"note": PERSISTED_VISIBILITY_INVALID_NOTE} if invalid_level else {}),
         "remediation": raw.get("remediation"),
         # 无资格下的结论：AI 读到这些名字时，不得把对应的"未发现"当成"不存在"
-        "blocked_claims": [
-            {
-                "claim": c,
-                "label": _claim_field(claims, c, "label", c),
-                "missing_sources": _claim_field(claims, c, "missing_sources", []),
-                # 「未评估」与「查过、看不见」分开给：消费方补法不同，不能并成一个缺口列表。
-                "unassessed_sources": _claim_field(claims, c, "unassessed_sources", []),
-            }
-            for c in blocked
-        ],
-        "notes": [str(n) for n in notes],
+        "blocked_claims": projected_blocked,
+        "notes": _dedup_strs([str(n) for n in notes]),
         # 只说"哪里瞎了"是半截活：消费方还需要知道怎么补，否则拿到 degraded 报告也只能干看着。
-        "next_actions": [str(a) for a in next_actions],
+        "next_actions": _dedup_strs([str(a) for a in next_actions]),
     }
 
 
@@ -760,10 +828,10 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     compact_closure = {
         "status": closure_status_for_display(closure.get("status")),
         "target_count": len(closure_targets) if isinstance(closure_targets, list) else 0,
-        "gaps": [str(item) for item in closure.get("gaps", [])]
+        "gaps": _dedup_strs([str(item) for item in closure.get("gaps", [])])
         if isinstance(closure.get("gaps"), list)
         else [],
-        "next_actions": [str(item) for item in closure.get("next_actions", [])]
+        "next_actions": _dedup_strs([str(item) for item in closure.get("next_actions", [])])
         if isinstance(closure.get("next_actions"), list)
         else [],
         "source_summary": closure.get("source_summary")

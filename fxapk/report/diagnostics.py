@@ -1,10 +1,13 @@
 """Bounded diagnostics for digest; never promote reported checks to verified facts."""
 from __future__ import annotations
 
-from itertools import islice
 from typing import Any
 
 from fxapk.core.redact import scrub_pii
+
+_KNOWN_PROVIDER_ROLES = frozenset({"edge_delivery", "hosting_or_network_provider"})
+_MAX_TEXT_SCAN = 64
+_MAX_PER_IP_ROLES = 32
 
 
 # The closure evaluator emits complete/partial/failed; auto also records
@@ -54,8 +57,40 @@ def _text(value: object, redact: bool) -> str | None:
     return (scrub_pii(value)[0] if redact else value)[:256]
 
 
-def _texts(value: object, redact: bool) -> list[str | None]:
-    return [_text(item, redact) for item in value[:8] if isinstance(item, str)] if isinstance(value, list) else []
+def _texts(value: object, redact: bool) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value[:_MAX_TEXT_SCAN]:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        rendered = _text(item.strip(), redact)
+        if rendered and rendered not in seen:
+            seen.add(rendered)
+            out.append(rendered)
+            if len(out) >= 8:
+                break
+    return out
+
+
+def _provider_role(evidence: dict[str, Any], redact: bool) -> str:
+    direct = _text(evidence.get("provider_role"), redact)
+    if direct:
+        return direct
+    per_ip = evidence.get("per_ip")
+    if isinstance(per_ip, dict) and 0 < len(per_ip) <= _MAX_PER_IP_ROLES:
+        roles: set[str] = set()
+        for item in per_ip.values():
+            if not isinstance(item, dict):
+                return "unknown"
+            role = item.get("provider_role")
+            if not isinstance(role, str) or role not in _KNOWN_PROVIDER_ROLES:
+                return "unknown"
+            roles.add(role)
+        if len(roles) == 1:
+            return next(iter(roles))
+    return "unknown"
 
 
 def _target(row: dict[str, Any], redact: bool) -> dict[str, Any]:
@@ -66,7 +101,7 @@ def _target(row: dict[str, Any], redact: bool) -> dict[str, Any]:
     sources = row.get("source_context")
     sources = sources if isinstance(sources, dict) else {}
     contexts = []
-    for provider, context in islice(sources.items(), 8):
+    for provider, context in sorted(sources.items(), key=lambda pair: str(pair[0])):
         if not isinstance(context, dict):
             continue
         query = context.get("query_time")
@@ -77,11 +112,13 @@ def _target(row: dict[str, Any], redact: bool) -> dict[str, Any]:
             "incident_time_correlation": "not_established",
             "same_family_counts_as_independent": False,
         })
+        if len(contexts) >= 8:
+            break
     return {
         "value": _text(row.get("value"), redact),
         "status": _text(row.get("status"), redact),
         "provider_candidate": _text(evidence.get("provider"), redact),
-        "provider_role": _text(evidence.get("provider_role"), redact) or "unknown",
+        "provider_role": _provider_role(evidence, redact),
         "required_identifiers": _texts(evidence.get("required_identifiers"), redact),
         "evidence_to_obtain": _texts(evidence.get("evidence_fields"), redact),
         "verification_questions": _texts(evidence.get("verification_questions"), redact),

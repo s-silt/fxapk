@@ -27,6 +27,7 @@ from typing import Any
 
 from fxapk.core import infra
 from fxapk.core.evidence_scope import project_serialized_leads
+from fxapk.core.leads import is_redacted_cloud_provider_credential_value
 from fxapk.core.models import display_lead_category
 from fxapk.core.registry import load_rules
 from fxapk.core.provider_review import (
@@ -335,18 +336,22 @@ def _md_safe(value: str) -> str:
 
 
 def _str_list(value: Any) -> list[str]:
-    """把字段规整为非空 str 列表（容忍 None / 非 list / 含非 str / 空白元素）。"""
+    """把字段规整为去重保序的非空 str 列表（容忍 None / 非 list / 含非 str / 空白元素）。"""
     if not isinstance(value, list):
         return []
     out: list[str] = []
+    seen: set[str] = set()
     for item in value:
-        if isinstance(item, str) and item.strip():
-            out.append(item.strip())
-        elif item is not None and not isinstance(item, str):
+        if isinstance(item, str):
+            text = item.strip()
+        elif item is not None:
             # 非 str（如数字）也尽力字符串化，避免丢证据项。
             text = str(item).strip()
-            if text:
-                out.append(text)
+        else:
+            continue
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
     return out
 
 
@@ -374,7 +379,7 @@ def _is_masqueraded_domain(lead: dict[str, Any]) -> bool:
 
 
 def _is_actionable(lead: dict[str, Any]) -> bool:
-    """该 Lead 是否可套打（满足全部 4 个条件）。"""
+    """该 Lead 是否可套打（满足全部 5 个条件）。"""
     if lead.get("advice") != _ADVICE_INVESTIGATE:
         return False  # 条件 1：只对建议调证的
     if not _str_list(lead.get("evidence_to_obtain")):
@@ -386,11 +391,16 @@ def _is_actionable(lead: dict[str, Any]) -> bool:
         return False  # 条件 3：跳过非真实受文机关占位文案
     if _is_masqueraded_domain(lead):
         return False  # 条件 4：标的自身是被冒用的域名——绝不向其持有方发函
+    if (
+        str(lead.get("category") or "").strip().upper() == "BACKEND_CREDENTIAL"
+        and is_redacted_cloud_provider_credential_value(lead.get("value"))
+    ):
+        return False  # 条件 5：静态脱敏云/SaaS凭据标记未核实归属与授权，绝不直接出函
     return True
 
 
 def _evidence_refs(lead: dict[str, Any]) -> list[str]:
-    """从 source_refs 取每条 Evidence 的 evidence_id；无则降级为 source:location。
+    """从 source_refs 取每条 Evidence 的 evidence_id；无则降级为 source:location（保序去重）。
 
     report.json 的 Evidence 已带 evidence_id（report/json.py 注入）。坏形状容错跳过。
     """
@@ -398,18 +408,23 @@ def _evidence_refs(lead: dict[str, Any]) -> list[str]:
     if not isinstance(refs, list):
         return []
     out: list[str] = []
+    seen: set[str] = set()
     for ref in refs:
         if not isinstance(ref, dict):
             continue
         eid = ref.get("evidence_id")
         if isinstance(eid, str) and eid.strip():
-            out.append(eid.strip())
-            continue
-        # 降级：source:location（与 ioc._first_source 同构）。
-        source = _str_or_empty(ref.get("source"))
-        location = _str_or_empty(ref.get("location"))
-        if source or location:
-            out.append(f"{source}:{location}")
+            token = eid.strip()
+        else:
+            # 降级：source:location（与 ioc._first_source 同构）。
+            source = _str_or_empty(ref.get("source"))
+            location = _str_or_empty(ref.get("location"))
+            if not (source or location):
+                continue
+            token = f"{source}:{location}"
+        if token not in seen:
+            seen.add(token)
+            out.append(token)
     return out
 
 
@@ -724,7 +739,28 @@ def _render_attribution_chain(attribution: dict[str, Any]) -> list[str]:
     """把端点五层归因渲染成本模块「基础设施归属链」段的 markdown 行；空/坏输入 → 空 list，绝不抛。"""
     views, remaining = attribution_chain_view(attribution, escape=_md_safe)
     if not views:
-        return []
+        dep = attribution.get("domain_edge_provider") if isinstance(attribution, dict) else None
+        if not isinstance(dep, dict):
+            return []
+        dep_name = _str_or_empty(dep.get("name")).strip()
+        if not dep_name:
+            return []
+        dep_role = _str_or_empty(dep.get("role")).strip()
+        dep_tier = _EDGE_TIER_CN.get(str(dep.get("tier") or ""), "")
+        details = [part for part in (_md_safe(dep_role) if dep_role else "", dep_tier) if part]
+        detail_tail = (
+            f"（{'，'.join(details)}；边缘产品非源站、非实际运营者）"
+            if details
+            else "（边缘产品非源站、非实际运营者）"
+        )
+        op_label, op_value = SERVICE_OPERATOR_ROW
+        return [
+            f"**{ATTRIBUTION_CHAIN_HEADING}**",
+            "",
+            f"- 域名级边缘/CDN/分发：{_md_safe(dep_name)}{detail_tail}",
+            f"  - {op_label}：{op_value}",
+            "",
+        ]
     lines = [f"**{ATTRIBUTION_CHAIN_HEADING}**", ""]
     for ip, rows in views:
         lines.append(f"- 落地 IP `{ip}`：" if ip else "- 落地 IP（未知）：")
@@ -733,6 +769,54 @@ def _render_attribution_chain(attribution: dict[str, Any]) -> list[str]:
         lines.append(f"- （另有 {remaining} 个解析 IP 未列，完整见 report.json 的 enrichment.attribution）")
     lines.append("")
     return lines
+
+
+def _has_deferred_resource_holder(attribution: dict[str, Any] | None) -> bool:
+    """归属链里是否存在 analyze 阶段延迟至结案再补 RDAP 的落地 IP。"""
+    if not isinstance(attribution, dict):
+        return False
+    ips = attribution.get("ips")
+    if not isinstance(ips, list):
+        return False
+    for layer in ips:
+        if not isinstance(layer, dict):
+            continue
+        rh = _sub_dict(layer, "resource_holder")
+        if not _str_or_empty(rh.get("name")).strip() and rh.get("deferred") == "case_close":
+            return True
+    return False
+
+
+def _actionable_next_steps(
+    *,
+    shape_uncertain: bool,
+    masquerade_warning: str,
+    manual_restore_warning: str,
+    has_edge: bool,
+    has_deferred_rdap: bool,
+    has_evidence_refs: bool,
+) -> list[str]:
+    """按既有门控与归因状态生成简明、不扩 scope 的发函前核验下一步。"""
+    steps: list[str] = [
+        "按涉案时间窗与时区核对候选受文机关、标的及最小必要调取范围，依法定程序审核签发。",
+    ]
+    if manual_restore_warning:
+        steps.append("发函前先复核报告中的人工放行依据是否成立，确认后再决定是否签发。")
+    if shape_uncertain:
+        steps.append("发函前先人工核实该值确为涉案网络地址而非版本号或序号。")
+    if masquerade_warning:
+        steps.append("按上述真实连接地址与端口核查，切勿向被冒用 SNI 域名持有方发函。")
+    if has_edge:
+        steps.append(
+            "边缘/CDN 仅作为分发侧调证入口；未独立核实回源配置与日志前，不得将边缘节点写作源站或实际运营者。"
+        )
+    if has_deferred_rdap:
+        steps.append(
+            "发函前建议在授权范围内执行结案复核以补全逐 IP 的 RDAP 登记信息，再核对具体受文主体。"
+        )
+    if has_evidence_refs:
+        steps.append("对照上方样本内证据锚点与原报告结构化字段完成复核后，再正式发出。")
+    return steps
 
 
 def _build_body_md(
@@ -747,8 +831,9 @@ def _build_body_md(
     shape_uncertain: bool = False,
     masquerade_warning: str = "",
     manual_restore_warning: str = "",
+    next_steps: list[str] | None = None,
 ) -> str:
-    """套打 markdown 正文：顶部固定免责声明 → 受文机关 → 标的 → 待调取证据 → 出处。"""
+    """套打 markdown 正文：顶部固定免责声明 → 受文机关 → 标的 → 待调取证据 → 出处 → 核验下一步。"""
     title = template.get("title", "协查函")
     recipient_hint = template.get("recipient_hint", "")
     target_desc = template.get("target_desc", "")
@@ -807,6 +892,13 @@ def _build_body_md(
         for ref in evidence_refs:
             lines.append(f"- `{_code_safe(ref)}`")  # location 样本派生，中和反引号防 code span 逃逸
         lines.append("")
+    # 7) 发函前简明核验下一步（不改证据范围、不新增受文机关）
+    if next_steps:
+        lines.append("## 核验与发函下一步")
+        lines.append("")
+        for step in next_steps:
+            lines.append(f"- {_md_collapse(step)}")
+        lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -853,6 +945,15 @@ def _lead_to_letter(
     restored_sources = sorted(restored_sources_for(lead, restored_index or set()))
     restore_warning = manual_restore_warning(restored_sources)
 
+    next_steps = _actionable_next_steps(
+        shape_uncertain=shape_uncertain,
+        masquerade_warning=masquerade_warning,
+        manual_restore_warning=restore_warning,
+        has_edge=isinstance(attribution, dict) and _has_edge_evidence(attribution),
+        has_deferred_rdap=_has_deferred_resource_holder(attribution),
+        has_evidence_refs=bool(evidence_refs),
+    )
+
     body_md = _build_body_md(
         template=template,
         recipient=_md_safe(recipient),
@@ -864,6 +965,7 @@ def _lead_to_letter(
         shape_uncertain=shape_uncertain,
         masquerade_warning=masquerade_warning,
         manual_restore_warning=restore_warning,
+        next_steps=next_steps,
     )
     # 厂商受理目录附录：只按受文机关离线匹配（subject 多为注册人/备案主体，母品牌/人名
     # 不是基础设施证据）；非基础设施类线索（CONTACT/凭据/签名等）不展开云/CDN/DNS 附录；
@@ -998,6 +1100,9 @@ def write_letters(letters: list[dict[str, Any]], out_dir: str) -> list[str]:
 
     if not letters:
         index_lines.append("（本样本无可套打的调证线索。）")
+        index_lines.append(
+            "下一步：可先运行 `fxapk digest <report.json>` 复核可见性、待核线索与闭环缺口。"
+        )
     index_lines.append("")
 
     index_path = base / "index.md"
