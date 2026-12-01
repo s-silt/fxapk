@@ -25,23 +25,23 @@
 | 校验包并与工作树外 corpus 对账（默认 dry-run） | `fxapk corpus reconcile out/case-package.json --corpus <库> [--apply]` |
 | Phase-2 复核记录 | `fxapk case review out/case-package.json --reviewer reviewer --status accepted --gate-receipt phase2/gate-receipt.json --out out/case-review.json` |
 | 并列查看四种状态 | `fxapk case status out/case-package.json --review out/case-review.json` |
-| 一页要点（**默认脱敏**） | `fxapk digest out/app.json`；看原值加 `--no-redact` |
+| 一页要点（**默认脱敏**；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk digest out/app.json`；看原值加 `--no-redact` |
 | Android UI 截图、布局与固定动作（可选插件） | `fxapk ui --help`，见 [ANDROID-UI.md](ANDROID-UI.md) |
 | 真机抓包 | `fxapk capture <包名>` |
 | 设备体检 | `fxapk doctor --no-fix` 只检查；`fxapk doctor` **会动手修**（装 frida-server / CA） |
-| 环境自检 | `fxapk selfcheck` |
+| 环境自检（`--offline` / `--no-probe` 跳过出网与 adb 设备探测，仅查本机路径与静态元数据） | `fxapk selfcheck --offline`（默认 `--online --probe`） |
 | 批量查目标清单（默认 `--dry-run` 只估配额；可 `--resume`） | `fxapk enrich batch -t targets.txt -o enrich_out` |
 | 报告入库 / 跨版本回归 / 反查 / 共享构建环境 | `fxapk corpus add out/app.json` / `regress` / `seen <值>` / `shared-build-env`（均需 `--corpus <库>`） |
 | 串案候选（原值输出；分数不是概率） | `fxapk corpus link-candidates --corpus <库> [--model <模型.json>]` |
 | 标签校验 / 离线评测 / 重复锚发现（聚合输出；discover 默认不出原值） | `fxapk corpus link-labels-validate --labels <jsonl>` / `link-evaluate` / `link-discover` |
 | 解释候选 / 匿名关系图 | `fxapk corpus link-explain <SHA> <SHA>` / `link-groups`（默认 `--evidence-values omit`） |
-| 训练门槛 / 训练实验排序器（模型只写工作树外） | `fxapk corpus link-readiness` / `link-train --model-out <模型.json>` |
+| 训练门槛 / 训练实验排序器（模型只写工作树外；均需 `--labels` 与 `--corpus`） | `fxapk corpus link-readiness --labels <jsonl>` / `link-train --labels <jsonl> --model-out <模型.json>` |
 | 导出 CSV / 比差异 / JSONL | `fxapk export out/app.json` / `fxapk diff a.json b.json` / `fxapk jsonl out/app.json` |
-| JADX 使用位置、调用路径、家族对照 | `fxapk jadx usage <值> --jadx-cache-root <cache> --apk-sha256 <sha>` / `jadx callpath` / `jadx compare <a.json> <b.json>` |
+| JADX 使用位置、调用路径、家族对照 | `fxapk jadx usage <值> --jadx-cache-root <cache> --apk-sha256 <sha>` / `jadx callpath` / `jadx compare <a.json> <b.json> --jadx-cache-root <cache>` |
 | DEX 字符串引用查询与导入（可选 fxapk-asc 隔离 worker） | `fxapk dex query` / `fxapk dex import`，见 [plugins/fxapk-asc/README.md](plugins/fxapk-asc/README.md) |
 | Flutter AOT 静态分析（可选插件，离线容器） | `fxapk flutter capabilities` / `analyze` / `query` / `attach`，见 [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md) |
 | 识别线（只读/离线；晋级门未过退出码 4） | `fxapk recognize reanalysis` / `labels validate` / `split build\|validate` / `evaluate` |
-| 调证/协查文书草稿（原值输出，需人工复核） | `fxapk letters out/app.json --out out` |
+| 调证/协查文书草稿（原值输出，需人工复核；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk letters out/app.json --out out` |
 | 静态报告生成抓包计划；不执行抓包 | `fxapk capture-plan --help` |
 | 线索查看、人工恢复与重放 | `fxapk lead --help` |
 | 无损证据归档与离线校验 | `fxapk evidence --help` |
@@ -124,7 +124,7 @@
 
 **看退出结果：** `capture` 的采集错误、跳过、降级分别为 1、2、3；归档失败单独报告。`auto --strict-case` 的 0、5、6 是闭环结果；写出失败可能返回 1，`auto` 报告已取消状态时返回 130。
 
-**只检查能力、不查富化连通性：** 用 `fxapk selfcheck --offline`。当前单用 `--no-probe` 不会阻止富化连通性探测。`--offline` 仍会检查本机工具与设备可用性。
+**仅做本机静态检查、跳过出网与设备探测：** 用 `fxapk selfcheck --offline` 或 `fxapk selfcheck --no-probe`。二者均跳过全部外部网络连通性与 `adb` 设备探测（`online-enrichment` 与 `device` 均报 `disabled`），仍检查本机可执行文件路径以及可选 Python extras（`extra:jadx/review/pcap/ml`）与全部 6 个可选插件的静态元数据存在性（不校验版本约束，不导入或验证运行时）。
 
 - `recover-runtime` 仅观察显式计划中的已运行进程；`proc_mem` 读取选定页，不采 JNI，`frida` 观察 DEX/JNI。最多 32 段、合计 32 MiB、每段 8 MiB，要求页对齐并核对进程启动标识。取得的 DEX 原字节接入 `analyze --offline --extra-dex`、方法验证和真实 JADX 子进程。重分析从报告顶层读取 `analysis_status`，后续成功不抹掉此前失败；`unpack` 请求的重分析失败时返回 error 并保留已取得 DEX。命令不安装/启动 App，不部署 Frida、不改代理或目标方法；详见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)。
 - `no-proxy` 观察轮不请求 TLS 校验修改；MITM 轮与原版 `floor-only` 轮分别留档。
@@ -241,6 +241,8 @@ closure 的 origin 层若带 `candidate_review`，只表示报告里自述了人
 - `out/app.json` — 完整数据；`report.meta.closure` 含验收结论、五层证据、来源覆盖、缺口与下一步
 - `case-package.json` / `case-review.json` — Phase-1 包与 Phase-2 复核记录
 - `--fmt pdf` 导 PDF（需本机 Chrome 或 Edge）
+
+`digest` 与 `letters` 仅接受顶层 JSON 对象作为报告输入；非对象 JSON 在写出任何输出前向 stderr 报错并以退出码 1 退出。离线模式（`analyze --offline`、`selfcheck --offline`/`--no-probe`）不执行第三方归属富化、`bgp_topology` 或设备探测，对应归属与运行时层保持未查询/不可用，不自动闭环。
 
 ## 解析预算
 

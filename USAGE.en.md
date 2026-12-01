@@ -23,23 +23,23 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | Verify a package and reconcile against the out-of-worktree corpus (dry-run by default) | `fxapk corpus reconcile out/case-package.json --corpus <dir> [--apply]` |
 | Phase-2 review record | `fxapk case review out/case-package.json --reviewer reviewer --status accepted --gate-receipt phase2/gate-receipt.json --out out/case-review.json` |
 | View the four states side by side | `fxapk case status out/case-package.json --review out/case-review.json` |
-| One-page digest (**redacted by default**) | `fxapk digest out/app.json`; add `--no-redact` for raw values |
+| One-page digest (**redacted by default**; requires a top-level JSON object report, non-objects exit 1 before output) | `fxapk digest out/app.json`; add `--no-redact` for raw values |
 | Android UI screenshots, layouts and fixed actions (optional plugin) | `fxapk ui --help`, see [ANDROID-UI.en.md](ANDROID-UI.en.md) |
 | Capture traffic on a device | `fxapk capture <package>` |
 | Device health check | `fxapk doctor --no-fix` checks only; `fxapk doctor` **makes repairs** (installs frida-server / CA) |
-| Environment self-check | `fxapk selfcheck` |
+| Environment self-check (`--offline` / `--no-probe` skip outward connectivity and adb device probes; local paths and static metadata only) | `fxapk selfcheck --offline` (default `--online --probe`) |
 | Batch target lists (default `--dry-run` only estimates quota; `--resume` supported) | `fxapk enrich batch -t targets.txt -o enrich_out` |
 | Report ingest / cross-version regression / reverse lookup / shared build environment | `fxapk corpus add out/app.json` / `regress` / `seen <value>` / `shared-build-env` (all need `--corpus <dir>`) |
 | Cross-case candidates (raw values; scores are not probabilities) | `fxapk corpus link-candidates --corpus <dir> [--model <model.json>]` |
 | Label validation / offline evaluation / duplicate-anchor discovery (aggregate output; discover emits no raw values by default) | `fxapk corpus link-labels-validate --labels <jsonl>` / `link-evaluate` / `link-discover` |
 | Explain a candidate / anonymous relationship graph | `fxapk corpus link-explain <SHA> <SHA>` / `link-groups` (default `--evidence-values omit`) |
-| Training gate / experimental reranker (model writes only outside the worktree) | `fxapk corpus link-readiness` / `link-train --model-out <model.json>` |
+| Training gate / experimental reranker (model writes only outside the worktree; both need `--labels` and `--corpus`) | `fxapk corpus link-readiness --labels <jsonl>` / `link-train --labels <jsonl> --model-out <model.json>` |
 | Export CSV / diff / JSONL | `fxapk export out/app.json` / `fxapk diff a.json b.json` / `fxapk jsonl out/app.json` |
-| JADX usage locations, call paths, family comparison | `fxapk jadx usage <value> --jadx-cache-root <cache> --apk-sha256 <sha>` / `jadx callpath` / `jadx compare <a.json> <b.json>` |
+| JADX usage locations, call paths, family comparison | `fxapk jadx usage <value> --jadx-cache-root <cache> --apk-sha256 <sha>` / `jadx callpath` / `jadx compare <a.json> <b.json> --jadx-cache-root <cache>` |
 | DEX string-reference query and import (optional fxapk-asc isolated worker) | `fxapk dex query` / `fxapk dex import`, see [plugins/fxapk-asc/README.md](plugins/fxapk-asc/README.md) |
 | Flutter AOT static analysis (optional plugin, offline container) | `fxapk flutter capabilities` / `analyze` / `query` / `attach`, see [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md) |
 | Recognition line (read-only/offline; exit 4 when the promotion gate fails) | `fxapk recognize reanalysis` / `labels validate` / `split build\|validate` / `evaluate` |
-| Evidence-request letter drafts (raw values; require human review) | `fxapk letters out/app.json --out out` |
+| Evidence-request letter drafts (raw values; require human review; requires a top-level JSON object report, non-objects exit 1 before output) | `fxapk letters out/app.json --out out` |
 | Derive a capture plan from a static report; does not capture traffic | `fxapk capture-plan --help` |
 | Inspect, restore and replay lead decisions | `fxapk lead --help` |
 | Lossless evidence archives and offline verification | `fxapk evidence --help` |
@@ -126,7 +126,7 @@ Large offline parsing: plain PCAP files of at least 32 MiB and offline WebContex
 
 **Exit codes:** `capture` returns 1 for capture errors, 2 for skipped capture, and 3 for degraded capture. Archive errors are reported separately. For `auto --strict-case`, 0, 5, and 6 describe case closure. Report write failures can return 1; when `auto` reports a cancelled state, it returns 130.
 
-**Check capabilities without probing enrichment connectivity:** Use `fxapk selfcheck --offline`. `--no-probe` alone does not suppress enrichment connectivity checks. Offline self-check still checks local tools and device availability.
+**Local static check without network or device probes:** Use `fxapk selfcheck --offline` or `fxapk selfcheck --no-probe`. Both skip all outward connectivity and `adb` device queries (`online-enrichment` and `device` report `disabled`), while still checking local executable paths and static metadata presence for optional Python extras (`extra:jadx/review/pcap/ml`) and all six optional plugins (neither checking version constraints nor importing/verifying runtimes).
 
 - `recover-runtime` observes only the running process selected in the explicit plan. `proc_mem` reads selected pages without JNI observation; `frida` observes DEX/JNI. Limits are 32 page-aligned ranges, 32 MiB total and 8 MiB per range, with process-start identity checks. Original DEX bytes feed `analyze --offline --extra-dex`, method validation and a real JADX subprocess. Reanalysis reads top-level `analysis_status`; later success never erases earlier failure. Requested `unpack` reanalysis failure returns error while retaining DEX files. It does not install/launch apps, deploy Frida, change proxies or modify target methods. See [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md).
 - The `no-proxy` observation round does not request TLS-verification changes. Preserve it,
@@ -255,6 +255,8 @@ to the same value. Static candidates are not runtime observations or proof of bu
 - `case-package.json` / `case-review.json` â€” Phase-1 package and Phase-2 review record
 - `--fmt pdf` exports PDF (needs local Chrome or Edge)
 
+Both `digest` and `letters` require top-level JSON object report inputs; non-object JSON is rejected on stderr with exit code 1 before emitting or writing output. Offline runs (`analyze --offline`, `selfcheck --offline`/`--no-probe`) omit third-party attribution enrichment, `bgp_topology`, and live device checks, leaving those attribution/runtime layers unqueried or unavailable rather than closed.
+
 ## Parser budgets
 
 DEX decoding reuses count, character and snapshot-size budgets. These limits do not
@@ -336,3 +338,21 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 ## License
 
 [MIT](LICENSE)
+
+### Version provenance in new reports
+
+New pipeline reports record version observations under `meta.tool_version_provenance`:
+`effective_version` matches `meta.tool_version`; `selected_source` is `distribution`,
+`source`, or `unknown` when the active result cannot be mapped; `source_version` is the
+build declaration shipped with source and wheel, and `distribution_version` is installed
+distribution metadata. Missing values are `null`, `distribution_status` distinguishes
+`available` / `missing` / `invalid` / `error`, and `consistency` is `consistent` /
+`conflict` / `unverifiable` (missing either source is never treated as consistent). On
+conflict, a warning is logged once per report generation boundary pointing to this field
+and `selfcheck`.
+
+This records declaration consistency only; it does not prove unmodified source or a
+trusted release build. `tool_version` still prefers distribution metadata, and corpus
+identity/ingest rules are unchanged. Reading or exporting older reports never backfills
+this field or migrates, rekeys, or rewrites historical evidence; its absence means it was
+not recorded when that report was produced.
