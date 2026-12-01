@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from importlib.metadata import Distribution, EntryPoint
+from importlib.metadata import Distribution, EntryPoint, PackageNotFoundError
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,8 +15,44 @@ from tools import release_plugin_smoke as smoke
 ENTRIES = {
     "android_ui": ("fxapk-android-ui", "fxapk_android_ui.plugin:plugin_factory"),
     "flutter": ("fxapk-flutter", "fxapk_flutter.plugin:plugin_factory"),
+    "hermes": ("fxapk-hermes", "fxapk_hermes.plugin:plugin_factory"),
     "rea": ("fxapk-rea", "fxapk_rea.plugin:plugin_factory"),
 }
+
+
+def mcp_dist(
+    root: Path,
+    *,
+    name: str = "fxapk-mcp",
+    license_expr: str | None = "MIT",
+    requires: tuple[str, ...] = ("fxapk>=2.0.6,<3", "mcp>=2.3,<3"),
+    script_name: str = "fxapk-mcp",
+    script_target: str = "fxapk_mcp.server:main",
+    editable: bool = False,
+    include_script: bool = True,
+) -> tuple[Distribution, list[EntryPoint]]:
+    info = root / f"{name.replace('-', '_')}-0.1.0.dist-info"
+    info.mkdir(exist_ok=True)
+    lines = [f"Name: {name}", "Version: 0.1.0"]
+    if license_expr is not None:
+        lines.append(f"License-Expression: {license_expr}")
+    for req in requires:
+        lines.append(f"Requires-Dist: {req}")
+    (info / "METADATA").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if include_script:
+        (info / "entry_points.txt").write_text(
+            f"[console_scripts]\n{script_name} = {script_target}\n",
+            encoding="utf-8",
+        )
+    elif (info / "entry_points.txt").exists():
+        (info / "entry_points.txt").unlink()
+    origin = {"url": "file:///synthetic/sample.whl", "archive_info": {}}
+    if editable:
+        origin = {"url": "file:///synthetic/source", "dir_info": {"editable": True}}
+    (info / "direct_url.json").write_text(json.dumps(origin), encoding="utf-8")
+    dist = Distribution.at(info)
+    scripts = [ep for ep in dist.entry_points if ep.group == "console_scripts"]
+    return dist, scripts
 
 
 def entry(root: Path, name: str, owner: str, target: str, *, editable: bool = False) -> EntryPoint:
@@ -79,8 +115,22 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], broken: bool,
 ) -> None:
     entries = [entry(tmp_path, name, owner, target) for name, (owner, target) in ENTRIES.items()]
-    monkeypatch.setattr(smoke, "entry_points", lambda *, group: entries if group == "fxapk.plugins" else [])
-    monkeypatch.setattr(smoke, "distribution", lambda name: SimpleNamespace(version="2.0.6"))
+    mcp, mcp_scripts = mcp_dist(tmp_path)
+
+    def fake_entry_points(*, group: str) -> list[EntryPoint]:
+        if group == "fxapk.plugins":
+            return entries
+        if group == "console_scripts":
+            return mcp_scripts
+        return []
+
+    def fake_distribution(name: str) -> object:
+        if name == "fxapk-mcp":
+            return mcp
+        return SimpleNamespace(version="2.0.6")
+
+    monkeypatch.setattr(smoke, "entry_points", fake_entry_points)
+    monkeypatch.setattr(smoke, "distribution", fake_distribution)
     require_wheel = smoke.require_local_wheel
     monkeypatch.setattr(smoke, "require_local_wheel", lambda dist: (
         require_wheel(dist) if isinstance(dist, Distribution) else None
@@ -88,6 +138,7 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
     monkeypatch.setattr(smoke, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=1),
                      prefix="venv", base_prefix="base", executable="test-python"))
     monkeypatch.setattr(smoke, "flutter_check", lambda root, *, valid: None)
+    monkeypatch.setattr(smoke, "hermes_check", lambda root: None)
 
     def load(self: EntryPoint) -> object:
         if broken and self.name == "flutter":
@@ -95,12 +146,19 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
         return lambda: None
 
     def run_cli(args: list[str], root: Path) -> subprocess.CompletedProcess[str]:
-        stdout = "fxapk 2.0.6" if args == ["--version"] else "capabilities"
+        if args == ["--version"]:
+            stdout = "fxapk 2.0.6"
+        elif args == ["hermes", "--help"]:
+            stdout = "inspect"
+        else:
+            stdout = "capabilities"
         return subprocess.CompletedProcess(args, 0, stdout, "")
 
     def run_installed(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
         if "rea_registration_ok" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0, "rea_registration_ok", "")
+        if "mcp_offline_contract_ok" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, "mcp_offline_contract_ok", "")
         return subprocess.CompletedProcess(argv, 2, "", "No such command 'rea'")
 
     monkeypatch.setattr(EntryPoint, "load", load)
@@ -116,8 +174,10 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
     assert receipt["reason"] == ("plugin_load_failed" if broken else None)
     if not broken:
         assert receipt["checks"] == [
-            "entry_point_inventory", "installed_version", "entry_point_loading",
-            "ui_help", "rea_default_off", "rea_registration_offline", "flutter_valid", "flutter_invalid",
+            "entry_point_inventory", "mcp_metadata_contract", "installed_version",
+            "entry_point_loading", "ui_help", "hermes_help", "rea_default_off",
+            "rea_registration_offline", "flutter_valid", "flutter_invalid",
+            "hermes_invalid", "mcp_offline_contract",
         ]
 
 
@@ -137,3 +197,98 @@ def test_registration_failure_is_not_an_optional_pass(tmp_path: Path, monkeypatc
     monkeypatch.setattr(smoke, "run_installed", result)
     with pytest.raises(smoke.SmokeFailure, match="^rea_registration_failed$"):
         smoke.check_rea_registration(tmp_path)
+
+
+def test_hermes_check_accepts_fail_closed_receipt_and_rejects_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    good = json.dumps({"status": "failed", "coverage_gap": "not_hbc", "endpoint_candidates": []})
+    monkeypatch.setattr(smoke, "run_cli", lambda args, root: subprocess.CompletedProcess(args, 1, good))
+    smoke.hermes_check(tmp_path)
+
+    for rc, stdout, reason in [
+        (0, good, "hermes_invalid_exit"),
+        (1, "{not-json", "hermes_invalid_receipt"),
+        (1, json.dumps({"status": "ok", "coverage_gap": None, "endpoint_candidates": []}), "hermes_invalid_receipt"),
+    ]:
+        monkeypatch.setattr(smoke, "run_cli", lambda args, root, r=rc, s=stdout: subprocess.CompletedProcess(args, r, s))
+        with pytest.raises(smoke.SmokeFailure, match=f"^{reason}$"):
+            smoke.hermes_check(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("mode", "patch", "reason"),
+    [
+        ("core", "present_in_core", "unexpected_mcp_distribution"),
+        ("core", "script_in_core", "unexpected_mcp_script"),
+        ("registered", "missing_dist", "mcp_distribution_missing"),
+        ("registered", "editable", "local_wheel_required"),
+        ("registered", "wrong_license", "mcp_license_metadata"),
+        ("registered", "missing_mcp_dep", "mcp_requires_dist"),
+        ("registered", "missing_core_dep", "mcp_requires_dist"),
+        ("registered", "missing_script", "mcp_console_script_missing"),
+        ("registered", "wrong_script_target", "unexpected_mcp_script"),
+    ],
+)
+def test_validate_mcp_distribution_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, patch: str, reason: str,
+) -> None:
+    kwargs: dict[str, object] = {}
+    if patch == "editable":
+        kwargs["editable"] = True
+    elif patch == "wrong_license":
+        kwargs["license_expr"] = "Apache-2.0"
+    elif patch == "missing_mcp_dep":
+        kwargs["requires"] = ("fxapk>=2.0.6,<3",)
+    elif patch == "missing_core_dep":
+        kwargs["requires"] = ("mcp>=2.3,<3",)
+    elif patch == "missing_script":
+        kwargs["include_script"] = False
+    elif patch == "wrong_script_target":
+        kwargs["script_target"] = "wrong:main"
+    dist, scripts = mcp_dist(tmp_path, **kwargs)  # type: ignore[arg-type]
+
+    def fake_distribution(name: str) -> Distribution:
+        if patch == "missing_dist" or (mode == "core" and patch != "present_in_core"):
+            raise PackageNotFoundError(name)
+        return dist
+
+    def fake_entry_points(*, group: str) -> list[EntryPoint]:
+        if group == "console_scripts" and (mode == "registered" or patch == "script_in_core"):
+            return scripts
+        return []
+
+    monkeypatch.setattr(smoke, "distribution", fake_distribution)
+    monkeypatch.setattr(smoke, "entry_points", fake_entry_points)
+    with pytest.raises(smoke.SmokeFailure, match=f"^{reason}$"):
+        smoke.validate_mcp_distribution(mode)
+
+
+def test_validate_mcp_distribution_accepts_core_and_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dist, scripts = mcp_dist(tmp_path)
+
+    monkeypatch.setattr(
+        smoke, "distribution", lambda name: (_ for _ in ()).throw(PackageNotFoundError(name)),
+    )
+    monkeypatch.setattr(smoke, "entry_points", lambda *, group: [])
+    smoke.validate_mcp_distribution("core")
+
+    monkeypatch.setattr(smoke, "distribution", lambda name: dist)
+    monkeypatch.setattr(
+        smoke, "entry_points", lambda *, group: scripts if group == "console_scripts" else [],
+    )
+    smoke.validate_mcp_distribution("registered")
+
+
+def test_mcp_offline_contract_failure_is_not_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        smoke,
+        "run_installed",
+        lambda argv, root: subprocess.CompletedProcess(argv, 1, "", "offline contract failed"),
+    )
+    with pytest.raises(smoke.SmokeFailure, match="^mcp_offline_contract_failed$"):
+        smoke.check_mcp_offline_contract(tmp_path)

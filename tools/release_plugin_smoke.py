@@ -1,19 +1,24 @@
 """Check the offline CLI contract of installed fxapk wheels; does not build or publish.
 
 Create a fresh venv for each mode. Pass the exact paths of the core and,
-for registered mode, the three plugin wheels directly to pip (not package
-names found through an index). For example, install from a local wheelhouse::
+for registered mode, the CLI plugin wheels plus fxapk-mcp (--no-deps) directly to
+pip (not package names found through an index). For example, install from a
+local wheelhouse::
 
-    /path/to/venv/bin/python -m pip install --no-index --find-links /path/to/wheelhouse CORE.whl UI.whl FLUTTER.whl REA.whl
+    /path/to/venv/bin/python -m pip install --no-index --find-links /path/to/wheelhouse \
+        CORE.whl UI.whl FLUTTER.whl HERMES.whl REA.whl
+    /path/to/venv/bin/python -m pip install --no-deps --no-index /path/to/wheelhouse/MCP.whl
 
 Then run from outside the checkout with the same venv Python::
 
     /path/to/venv/bin/python -I /path/to/checkout/tools/release_plugin_smoke.py \
-        --expect-version 2.0.6 registered
+        --expect-version 2.1.0 registered
 
 Use separate environments for "core" and "registered". The REA probe tests local
-registration only; it never changes the CLI opt-in setting. This complements
-dependency checks and the existing core release smoke.
+registration only; it never changes the CLI opt-in setting. fxapk-mcp is installed
+with ``--no-deps`` so offline smoke checks its package metadata, console_scripts
+entry point, and non-SDK modules without fetching external ``mcp`` from PyPI.
+This complements dependency checks and the existing core release smoke.
 """
 
 from __future__ import annotations
@@ -25,15 +30,25 @@ import re
 import subprocess
 import sys
 import tempfile
-from importlib.metadata import Distribution, EntryPoint, distribution, entry_points
+from importlib.metadata import (
+    Distribution,
+    EntryPoint,
+    PackageNotFoundError,
+    distribution,
+    entry_points,
+)
 from pathlib import Path
 
 GROUP = "fxapk.plugins"
+CONSOLE_GROUP = "console_scripts"
 REGISTERED = {
     "android_ui": ("fxapk-android-ui", "fxapk_android_ui.plugin:plugin_factory"),
     "flutter": ("fxapk-flutter", "fxapk_flutter.plugin:plugin_factory"),
+    "hermes": ("fxapk-hermes", "fxapk_hermes.plugin:plugin_factory"),
     "rea": ("fxapk-rea", "fxapk_rea.plugin:plugin_factory"),
 }
+MCP_DIST = "fxapk-mcp"
+MCP_SCRIPT = ("fxapk-mcp", "fxapk_mcp.server:main")
 
 
 class SmokeFailure(Exception):
@@ -58,6 +73,38 @@ def validate_registry(entries: list[EntryPoint], mode: str) -> None:
         name = re.sub(r"[-_.]+", "-", (owner.metadata["Name"] or "").lower())
         require((name, entry.value) == wanted[entry.name], "unexpected_plugin_target")
         require_local_wheel(owner)
+
+
+def validate_mcp_distribution(mode: str) -> None:
+    if mode == "core":
+        try:
+            distribution(MCP_DIST)
+        except PackageNotFoundError:
+            pass
+        else:
+            raise SmokeFailure("unexpected_mcp_distribution")
+        scripts = [ep for ep in entry_points(group=CONSOLE_GROUP) if ep.name == MCP_SCRIPT[0]]
+        require(not scripts, "unexpected_mcp_script")
+        return
+    try:
+        dist = distribution(MCP_DIST)
+    except PackageNotFoundError as exc:
+        raise SmokeFailure("mcp_distribution_missing") from exc
+    require_local_wheel(dist)
+    require(dist.metadata.get_all("License-Expression", []) == ["MIT"], "mcp_license_metadata")
+    requires = [re.sub(r"[-_.]+", "-", req.strip().lower()) for req in (dist.requires or ())]
+    has_core = any(re.match(r"^fxapk(?:[<>=!~; \[]|$)", req) for req in requires)
+    has_mcp = any(re.match(r"^mcp(?:[<>=!~; \[]|$)", req) for req in requires)
+    require(has_core and has_mcp, "mcp_requires_dist")
+    scripts = [ep for ep in entry_points(group=CONSOLE_GROUP) if ep.name == MCP_SCRIPT[0]]
+    require(len(scripts) == 1, "mcp_console_script_missing")
+    script = scripts[0]
+    owner = script.dist
+    if owner is None:
+        raise SmokeFailure("mcp_distribution_missing")
+    name = re.sub(r"[-_.]+", "-", (owner.metadata["Name"] or "").lower())
+    require((name, script.value) == MCP_SCRIPT, "unexpected_mcp_script")
+    require_local_wheel(owner)
 
 
 def run_installed(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
@@ -174,6 +221,76 @@ def flutter_check(root: Path, *, valid: bool) -> None:
     )
 
 
+def hermes_check(root: Path) -> None:
+    fixture = root / "hermes_invalid.hbc"
+    fixture.write_bytes(b"not-hbc!")
+    proc = run_cli(["hermes", "inspect", str(fixture)], root)
+    require(proc.returncode == 1, "hermes_invalid_exit")
+    try:
+        receipt = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise SmokeFailure("hermes_invalid_receipt") from exc
+    require(
+        isinstance(receipt, dict)
+        and receipt.get("status") == "failed"
+        and receipt.get("coverage_gap") == "not_hbc"
+        and receipt.get("endpoint_candidates") == [],
+        "hermes_invalid_receipt",
+    )
+
+
+_MCP_OFFLINE_PROBE = """
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+try:
+    prefix = Path(sys.prefix).resolve()
+    for mod in (
+        "fxapk_mcp",
+        "fxapk_mcp.corpus_io",
+        "fxapk_mcp.projection",
+        "fxapk_mcp.report_views",
+        "fxapk_mcp.server",
+    ):
+        spec = importlib.util.find_spec(mod)
+        if spec is None or spec.origin is None:
+            raise RuntimeError(f"missing_spec:{mod}")
+        if not Path(spec.origin).resolve().is_relative_to(prefix):
+            raise RuntimeError(f"unexpected_origin:{mod}")
+    exe = Path(sys.executable).parent / ("fxapk-mcp.exe" if os.name == "nt" else "fxapk-mcp")
+    if not exe.is_file():
+        raise RuntimeError("missing_console_script")
+    from fxapk_mcp.corpus_io import CorpusRootError, resolve_corpus_root
+    from fxapk_mcp.projection import corpus_match
+    from fxapk_mcp import report_views
+
+    try:
+        resolve_corpus_root("relative/path")
+    except CorpusRootError:
+        pass
+    else:
+        raise RuntimeError("relative_root_accepted")
+    res = corpus_match([], sample_sha256="not-a-sha256")
+    if not isinstance(res, dict) or res.get("status") != "invalid_query":
+        raise RuntimeError("invalid_query_contract")
+    if not callable(getattr(report_views, "project_blocked_claims", None)):
+        raise RuntimeError("report_views_missing")
+except Exception:
+    sys.exit(1)
+print("mcp_offline_contract_ok")
+"""
+
+
+def check_mcp_offline_contract(root: Path) -> None:
+    proc = run_installed([sys.executable, "-I", "-c", _MCP_OFFLINE_PROBE], root)
+    require(
+        proc.returncode == 0 and proc.stdout.strip() == "mcp_offline_contract_ok",
+        "mcp_offline_contract_failed",
+    )
+
+
 def require_local_wheel(dist: Distribution) -> None:
     raw_origin = dist.read_text("direct_url.json")
     try:
@@ -198,6 +315,8 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
     entries = list(entry_points(group=GROUP))
     validate_registry(entries, mode)
     checks.append("entry_point_inventory")
+    validate_mcp_distribution(mode)
+    checks.append("mcp_metadata_contract" if mode == "registered" else "mcp_absent")
     ver = run_cli(["--version"], root)
     require(
         core.version == expect_version and ver.returncode == 0
@@ -216,6 +335,9 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
         ui = run_cli(["ui", "--help"], root)
         require(ui.returncode == 0 and "capabilities" in ui.stdout, "ui_help")
         checks.append("ui_help")
+        hermes = run_cli(["hermes", "--help"], root)
+        require(hermes.returncode == 0 and "inspect" in hermes.stdout, "hermes_help")
+        checks.append("hermes_help")
     check_rea_default(root)
     checks.append("rea_default_off")
     if mode == "registered":
@@ -224,6 +346,10 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
         for valid in (True, False):
             flutter_check(root, valid=valid)
             checks.append("flutter_valid" if valid else "flutter_invalid")
+        hermes_check(root)
+        checks.append("hermes_invalid")
+        check_mcp_offline_contract(root)
+        checks.append("mcp_offline_contract")
 
 
 def main(argv: list[str] | None = None) -> int:

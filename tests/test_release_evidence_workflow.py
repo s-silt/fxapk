@@ -9,7 +9,8 @@ from tools.release_preflight import PROJECTS
 def test_rehearsal_triggers_for_every_release_preflight_input() -> None:
     workflow_path = ".github/workflows/release-evidence-check.yml"
     root = Path(__file__).resolve().parents[1]
-    workflow = yaml.load((root / workflow_path).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    raw_rehearsal = (root / workflow_path).read_text(encoding="utf-8")
+    workflow = yaml.load(raw_rehearsal, Loader=yaml.BaseLoader)
     triggers = workflow["on"]
     assert set(triggers) == {"pull_request", "workflow_dispatch"}
     assert {
@@ -21,8 +22,17 @@ def test_rehearsal_triggers_for_every_release_preflight_input() -> None:
         "LICENSE",
         "plugins/*/LICENSE",
         "CHANGELOG.md",
+        "plugins/fxapk-hermes/MANIFES[T].in",
+        "plugins/fxapk-mcp/MANIFES[T].in",
         *PROJECTS,
     } <= set(triggers["pull_request"]["paths"])
+    assert workflow["permissions"] == {"contents": "read"}
+    assert "permissions" not in workflow["jobs"]["manifest-roundtrip"]
+    assert workflow["jobs"]["manifest-readback"]["permissions"] == {"actions": "read"}
+    assert "gh-action-pypi-publish" not in raw_rehearsal
+    assert "gh release create" not in raw_rehearsal
+    readback = next(step["run"] for step in workflow["jobs"]["manifest-readback"]["steps"])
+    assert "length == 15" in readback and "== 7" in readback
 
 
 def test_rehearsal_checks_built_archives_before_preflight() -> None:
@@ -67,8 +77,45 @@ def test_release_attests_only_verified_archives_before_publishing() -> None:
     assert subjects == ["release-assets/*.whl", "release-assets/*.tar.gz"]
     hashing = next(step["run"] for step in steps if step.get("name") == "Hash release archives")
     assert hashing.index("cp dist/") < hashing.index("python -m tools.verify_release_license")
+    build_step = next(step["run"] for step in steps if step.get("name") == "Build sdist + wheel")
+    for project in PROJECTS[1:]:
+        assert f"python -m build {Path(project).parent.as_posix()}" in build_step
+    plugin_smoke = next(
+        step["run"]
+        for step in steps
+        if step.get("name") == "Plugin registration smoke on the exact wheels to be released"
+    )
+    assert "fxapk_hermes-*.whl" in plugin_smoke
+    assert "fxapk_mcp-*.whl" in plugin_smoke
+    assert "--no-deps" in plugin_smoke
     preflight = next(i for i, step in enumerate(steps) if step.get("id") == "release-preflight")
     assert "--build-manifest release-build-manifest.json" in steps[preflight]["run"]
     publish = uses.index("pypa/gh-action-pypi-publish@release/v1")
     release = next(i for i, step in enumerate(steps) if step.get("name") == "Create GitHub Release")
     assert preflight < attest < publish < release
+
+
+def test_ci_lint_and_package_smoke_cover_hermes_and_mcp() -> None:
+    root = Path(__file__).resolve().parents[1]
+    ci = yaml.load((root / ".github/workflows/ci.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    lint_steps = ci["jobs"]["lint"]["steps"]
+    ruff_run = next(step["run"] for step in lint_steps if step.get("name") == "Ruff (lint)")
+    pyright_run = next(step["run"] for step in lint_steps if step.get("name") == "Pyright (type check)")
+    assert "plugins/fxapk-hermes/src" in ruff_run
+    assert "plugins/fxapk-mcp/src" in ruff_run
+    assert "plugins/fxapk-hermes/src" in pyright_run
+    for mod in ("__init__.py", "corpus_io.py", "projection.py", "report_views.py"):
+        assert f"plugins/fxapk-mcp/src/fxapk_mcp/{mod}" in pyright_run
+
+    smoke_steps = ci["jobs"]["package-smoke"]["steps"]
+    build_wheels = next(step["run"] for step in smoke_steps if step.get("name") == "Build wheels")
+    assert "python -m build --wheel plugins/fxapk-hermes --outdir plugin-dist" in build_wheels
+    assert "python -m build --wheel plugins/fxapk-mcp --outdir plugin-dist" in build_wheels
+    plugin_smoke = next(
+        step["run"]
+        for step in smoke_steps
+        if step.get("name") == "Plugin registration smoke on the exact built wheels"
+    )
+    assert "fxapk_hermes-*.whl" in plugin_smoke
+    assert "fxapk_mcp-*.whl" in plugin_smoke
+    assert "--no-deps" in plugin_smoke
