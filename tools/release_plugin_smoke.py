@@ -1,35 +1,47 @@
 """Check the offline CLI contract of installed fxapk wheels; does not build or publish.
 
 Create a fresh venv for each mode. Pass the exact paths of the core and,
-for registered mode, the CLI plugin wheels plus fxapk-mcp (--no-deps) directly to
-pip (not package names found through an index). For example, install from a
-local wheelhouse::
+for registered/full mode, the plugin wheels directly to pip (not package names
+found through an index). For example, install from a local wheelhouse::
 
     /path/to/venv/bin/python -m pip install --no-index --find-links /path/to/wheelhouse \
         CORE.whl UI.whl FLUTTER.whl HERMES.whl REA.whl
-    /path/to/venv/bin/python -m pip install --no-deps --no-index /path/to/wheelhouse/MCP.whl
+    /path/to/venv/bin/python -m pip install --no-deps --no-index \
+        /path/to/wheelhouse/ASC.whl /path/to/wheelhouse/MCP.whl
 
 Then run from outside the checkout with the same venv Python::
 
     /path/to/venv/bin/python -I /path/to/checkout/tools/release_plugin_smoke.py \
-        --expect-version 2.1.0 registered
+        --expect-version 2.2.0 core
+    /path/to/venv/bin/python -I /path/to/checkout/tools/release_plugin_smoke.py \
+        --expect-version 2.2.0 full
 
-Use separate environments for "core" and "registered". The REA probe tests local
-registration only; it never changes the CLI opt-in setting. fxapk-mcp is installed
-with ``--no-deps`` so offline smoke checks its package metadata, console_scripts
-entry point, and non-SDK modules without fetching external ``mcp`` from PyPI.
-This complements dependency checks and the existing core release smoke.
+Modes:
+- ``core``: core wheel only (all six optional plugins absent/disabled).
+- ``registered``: core + 4 ``fxapk.plugins`` wheels + ``fxapk-mcp`` (CI/release compatibility).
+- ``full``: all 7 locally prebuilt wheels (core + 4 ``fxapk.plugins`` + ``fxapk-asc``
+  + ``fxapk-mcp``), including isolated venv CLI/submodule origin checks (handling
+  namespace package ``fxapk_hermes`` via submodule spec paths), REA disabled-by-default
+  and opt-in checks, ``selfcheck --offline`` / ``--no-probe``, and a minimal synthetic
+  offline ``analyze`` -> ``digest`` -> ``evidence pack/verify`` + damaged-copy check.
+
+Use separate environments for ``core`` and ``registered``/``full``. ``fxapk-asc`` and
+``fxapk-mcp`` may be installed with ``--no-deps`` so offline smoke validates their
+local wheel provenance, metadata, isolated module paths, and console/CLI contracts
+without fetching external PyPI packages.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from importlib.metadata import (
     Distribution,
     EntryPoint,
@@ -47,8 +59,11 @@ REGISTERED = {
     "hermes": ("fxapk-hermes", "fxapk_hermes.plugin:plugin_factory"),
     "rea": ("fxapk-rea", "fxapk_rea.plugin:plugin_factory"),
 }
+ASC_DIST = "fxapk-asc"
+ASC_REQUIRED_DEPS = ("droidasc", "axml", "mutf8")
 MCP_DIST = "fxapk-mcp"
 MCP_SCRIPT = ("fxapk-mcp", "fxapk_mcp.server:main")
+ALL_PLUGIN_NAMES = ("android_ui", "asc", "flutter", "hermes", "mcp", "rea")
 
 
 class SmokeFailure(Exception):
@@ -60,8 +75,20 @@ def require(condition: bool, code: str) -> None:
         raise SmokeFailure(code)
 
 
+def _normalize_name(raw: str | None) -> str:
+    return re.sub(r"[-_.]+", "-", (raw or "").lower())
+
+
+def _requires_include(dist: Distribution, names: tuple[str, ...]) -> bool:
+    requires = [_normalize_name(req.strip()) for req in (dist.requires or ())]
+    return all(
+        any(re.match(rf"^{re.escape(name)}(?:[<>=!~; \[]|$)", req) for req in requires)
+        for name in names
+    )
+
+
 def validate_registry(entries: list[EntryPoint], mode: str) -> None:
-    wanted = REGISTERED if mode == "registered" else {}
+    wanted = REGISTERED if mode in {"registered", "full"} else {}
     require(
         len(entries) == len(wanted) and {entry.name for entry in entries} == set(wanted),
         "unexpected_plugin_entries",
@@ -70,9 +97,36 @@ def validate_registry(entries: list[EntryPoint], mode: str) -> None:
         owner = entry.dist
         if owner is None:
             raise SmokeFailure("plugin_distribution_missing")
-        name = re.sub(r"[-_.]+", "-", (owner.metadata["Name"] or "").lower())
+        name = _normalize_name(owner.metadata["Name"])
         require((name, entry.value) == wanted[entry.name], "unexpected_plugin_target")
         require_local_wheel(owner)
+        if mode == "full":
+            require(
+                owner.metadata.get_all("License-Expression", []) == ["MIT"],
+                "plugin_license_metadata",
+            )
+
+
+def validate_asc_distribution(mode: str) -> None:
+    if mode == "core":
+        try:
+            distribution(ASC_DIST)
+        except PackageNotFoundError:
+            return
+        raise SmokeFailure("unexpected_asc_distribution")
+    try:
+        dist = distribution(ASC_DIST)
+    except PackageNotFoundError as exc:
+        raise SmokeFailure("asc_distribution_missing") from exc
+    require_local_wheel(dist)
+    require(dist.metadata.get_all("License-Expression", []) == ["MIT"], "asc_license_metadata")
+    require(_requires_include(dist, ASC_REQUIRED_DEPS), "asc_requires_dist")
+    asc_plugin_entries = [
+        ep
+        for ep in entry_points(group=GROUP)
+        if ep.dist is not None and _normalize_name(ep.dist.metadata["Name"]) == ASC_DIST
+    ]
+    require(not asc_plugin_entries, "unexpected_asc_plugin_entry")
 
 
 def validate_mcp_distribution(mode: str) -> None:
@@ -92,34 +146,64 @@ def validate_mcp_distribution(mode: str) -> None:
         raise SmokeFailure("mcp_distribution_missing") from exc
     require_local_wheel(dist)
     require(dist.metadata.get_all("License-Expression", []) == ["MIT"], "mcp_license_metadata")
-    requires = [re.sub(r"[-_.]+", "-", req.strip().lower()) for req in (dist.requires or ())]
-    has_core = any(re.match(r"^fxapk(?:[<>=!~; \[]|$)", req) for req in requires)
-    has_mcp = any(re.match(r"^mcp(?:[<>=!~; \[]|$)", req) for req in requires)
-    require(has_core and has_mcp, "mcp_requires_dist")
+    require(_requires_include(dist, ("fxapk", "mcp")), "mcp_requires_dist")
+    mcp_plugin_entries = [
+        ep
+        for ep in entry_points(group=GROUP)
+        if ep.dist is not None and _normalize_name(ep.dist.metadata["Name"]) == MCP_DIST
+    ]
+    require(not mcp_plugin_entries, "unexpected_mcp_plugin_entry")
     scripts = [ep for ep in entry_points(group=CONSOLE_GROUP) if ep.name == MCP_SCRIPT[0]]
     require(len(scripts) == 1, "mcp_console_script_missing")
     script = scripts[0]
     owner = script.dist
     if owner is None:
         raise SmokeFailure("mcp_distribution_missing")
-    name = re.sub(r"[-_.]+", "-", (owner.metadata["Name"] or "").lower())
+    name = _normalize_name(owner.metadata["Name"])
     require((name, script.value) == MCP_SCRIPT, "unexpected_mcp_script")
     require_local_wheel(owner)
 
 
-def run_installed(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
+def _run_installed_ex(
+    argv: list[str],
+    root: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
     # Retain OS runtime settings, but not project flags, Python import paths or user config.
     env = {
-        key: value for key, value in os.environ.items()
-        if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
+        key: value
+        for key, value in os.environ.items()
+        if key.upper()
+        in {"PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "LANG", "LC_ALL"}
     }
-    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+    for key in (
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+    ):
         env[key] = str(root)
     env.update(PYTHONUTF8="1", NO_COLOR="1")
+    if extra_env:
+        env.update(extra_env)
     try:
         return subprocess.run(
-            argv, cwd=root, env=env, capture_output=True,
-            text=True, encoding="utf-8", timeout=30, check=False,
+            argv,
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise SmokeFailure("cli_timeout") from exc
@@ -127,9 +211,336 @@ def run_installed(argv: list[str], root: Path) -> subprocess.CompletedProcess[st
         raise SmokeFailure("cli_unavailable") from exc
 
 
+def run_installed(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
+    return _run_installed_ex(argv, root)
+
+
+def _cli_executable() -> Path:
+    return Path(sys.executable).parent / ("fxapk.exe" if os.name == "nt" else "fxapk")
+
+
 def run_cli(args: list[str], root: Path) -> subprocess.CompletedProcess[str]:
-    exe = Path(sys.executable).parent / ("fxapk.exe" if os.name == "nt" else "fxapk")
-    return run_installed([str(exe), *args], root)
+    return run_installed([str(_cli_executable()), *args], root)
+
+
+def _run_cli_ex(
+    args: list[str],
+    root: Path,
+    *,
+    extra_env: dict[str, str] | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return _run_installed_ex(
+        [str(_cli_executable()), *args],
+        root,
+        extra_env=extra_env,
+        timeout=timeout,
+    )
+
+
+def _extract_import_path(detail: str) -> str:
+    start_marker = "import_path="
+    end_marker = " distribution="
+    start = detail.find(start_marker)
+    if start < 0:
+        return ""
+    start += len(start_marker)
+    end = detail.find(end_marker, start)
+    return detail[start:end].strip() if end > start else ""
+
+
+def check_cli_executable_in_venv() -> None:
+    prefix = Path(sys.prefix).resolve()
+    checkout = Path(__file__).resolve().parents[1]
+    exe = _cli_executable()
+    require(exe.is_file(), "cli_executable_missing")
+    resolved = exe.resolve()
+    require(
+        resolved.is_relative_to(prefix) and not resolved.is_relative_to(checkout),
+        "cli_outside_venv",
+    )
+
+
+_ISOLATED_ORIGIN_PROBE = """
+import importlib.util
+from pathlib import Path
+import sys
+
+try:
+    mode = sys.argv[1]
+    checkout = Path(sys.argv[2]).resolve()
+    prefix = Path(sys.prefix).resolve()
+    modules = ["fxapk.cli"]
+    if mode == "full":
+        modules.extend([
+            "fxapk_android_ui.plugin",
+            "fxapk_flutter.plugin",
+            "fxapk_hermes.plugin",
+            "fxapk_hermes.worker",
+            "fxapk_rea.plugin",
+            "fxapk_asc.worker",
+            "fxapk_mcp.server",
+        ])
+    for mod in modules:
+        spec = importlib.util.find_spec(mod)
+        if spec is None or spec.origin is None:
+            raise RuntimeError(f"missing_spec:{mod}")
+        origin = Path(spec.origin).resolve()
+        if not origin.is_relative_to(prefix) or origin.is_relative_to(checkout):
+            raise RuntimeError(f"unexpected_origin:{mod}")
+    if mode == "full":
+        # Hermes is a namespace package: validate submodule_search_locations, never root __file__.
+        hermes_ns = importlib.util.find_spec("fxapk_hermes")
+        if hermes_ns is None or not hermes_ns.submodule_search_locations:
+            raise RuntimeError("missing_hermes_namespace")
+        for loc in hermes_ns.submodule_search_locations:
+            resolved = Path(loc).resolve()
+            if not resolved.is_relative_to(prefix) or resolved.is_relative_to(checkout):
+                raise RuntimeError("unexpected_hermes_namespace_location")
+        import fxapk_asc
+        if "droidasc" in sys.modules:
+            raise RuntimeError("asc_imported_droidasc")
+except Exception:
+    sys.exit(1)
+print("isolated_origins_ok")
+"""
+
+
+def check_isolated_origins(root: Path, mode: str) -> None:
+    checkout = Path(__file__).resolve().parents[1]
+    proc = _run_installed_ex(
+        [sys.executable, "-I", "-c", _ISOLATED_ORIGIN_PROBE, mode, str(checkout)],
+        root,
+    )
+    require(
+        proc.returncode == 0 and proc.stdout.strip() == "isolated_origins_ok",
+        "isolated_origins_failed",
+    )
+
+
+def check_selfcheck_offline(root: Path, mode: str) -> None:
+    prefix = Path(sys.prefix).resolve()
+    proc = _run_cli_ex(["selfcheck", "--offline"], root)
+    require(proc.returncode == 0, "selfcheck_offline_exit")
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise SmokeFailure("selfcheck_offline_json") from exc
+    require(isinstance(payload, dict) and payload.get("ok") is True, "selfcheck_offline_not_ok")
+    by_name = {
+        row["name"]: row
+        for row in payload.get("components", [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+    version_row = by_name.get("version")
+    require(
+        isinstance(version_row, dict) and version_row.get("status") == "ok",
+        "selfcheck_version_not_ok",
+    )
+    import_path = _extract_import_path(str(version_row.get("detail", "")))
+    require(
+        bool(import_path) and Path(import_path).resolve().is_relative_to(prefix),
+        "selfcheck_cli_outside_venv",
+    )
+    require(
+        (by_name.get("online-enrichment") or {}).get("status") == "disabled"
+        and (by_name.get("device") or {}).get("status") == "disabled",
+        "selfcheck_offline_probes_not_disabled",
+    )
+
+    plugin_rows = {
+        name: by_name.get(f"plugin:{name}") for name in ALL_PLUGIN_NAMES
+    }
+    require(all(isinstance(row, dict) for row in plugin_rows.values()), "selfcheck_plugins_missing")
+
+    if mode == "core":
+        for row in plugin_rows.values():
+            assert isinstance(row, dict)
+            require(
+                row.get("status") == "missing"
+                and "plugin_not_installed" in str(row.get("detail", "")),
+                "selfcheck_core_plugin_unexpected",
+            )
+        return
+
+    # mode == "full"
+    rea_row = plugin_rows["rea"]
+    assert isinstance(rea_row, dict)
+    require(
+        rea_row.get("status") == "disabled" and rea_row.get("detail") == "rea_opt_in_required",
+        "selfcheck_rea_not_disabled",
+    )
+    for ready_name in ("android_ui", "hermes"):
+        row = plugin_rows[ready_name]
+        assert isinstance(row, dict)
+        require(row.get("status") == "ok", f"selfcheck_{ready_name}_not_ok")
+    for dep_gated_name in ("flutter", "asc", "mcp"):
+        row = plugin_rows[dep_gated_name]
+        assert isinstance(row, dict)
+        status = row.get("status")
+        detail = str(row.get("detail", ""))
+        valid_installed = status == "ok" or (
+            status == "missing" and detail.startswith("missing_dependencies:")
+        )
+        require(valid_installed, f"selfcheck_{dep_gated_name}_metadata_invalid")
+
+    # Verify --no-probe also skips outward network and device probes.
+    no_probe = _run_cli_ex(["selfcheck", "--no-probe"], root)
+    require(no_probe.returncode == 0, "selfcheck_no_probe_exit")
+    try:
+        np_payload = json.loads(no_probe.stdout)
+    except ValueError as exc:
+        raise SmokeFailure("selfcheck_no_probe_json") from exc
+    np_by_name = {
+        row["name"]: row
+        for row in (np_payload.get("components", []) if isinstance(np_payload, dict) else [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+    require(
+        (np_by_name.get("online-enrichment") or {}).get("status") == "disabled"
+        and (np_by_name.get("device") or {}).get("status") == "disabled",
+        "selfcheck_no_probe_not_disabled",
+    )
+
+    # Verify explicit FXAPK_ENABLE_REA=1 turns plugin:rea to ok without mutating host env.
+    rea_on = _run_cli_ex(["selfcheck", "--offline"], root, extra_env={"FXAPK_ENABLE_REA": "1"})
+    require(rea_on.returncode == 0, "selfcheck_rea_opt_in_exit")
+    try:
+        rea_payload = json.loads(rea_on.stdout)
+    except ValueError as exc:
+        raise SmokeFailure("selfcheck_rea_opt_in_json") from exc
+    rea_by_name = {
+        row["name"]: row
+        for row in (rea_payload.get("components", []) if isinstance(rea_payload, dict) else [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+    require(
+        (rea_by_name.get("plugin:rea") or {}).get("status") == "ok",
+        "selfcheck_rea_opt_in_not_ok",
+    )
+
+
+def check_dex_capabilities(root: Path, mode: str) -> None:
+    proc = _run_cli_ex(["dex", "capabilities"], root)
+    require(proc.returncode == 0, "dex_capabilities_exit")
+    try:
+        receipt = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise SmokeFailure("dex_capabilities_receipt") from exc
+    require(
+        isinstance(receipt, dict)
+        and receipt.get("schema_version") == "dex-query-receipt/1"
+        and receipt.get("provider") == "asc"
+        and receipt.get("engine_executed") is False
+        and isinstance(receipt.get("available"), bool),
+        "dex_capabilities_receipt",
+    )
+    if mode == "core":
+        require(
+            receipt.get("available") is False and receipt.get("reason") == "provider_unavailable",
+            "dex_capabilities_core_unexpected",
+        )
+    elif receipt.get("available") is False:
+        reason = receipt.get("reason")
+        require(isinstance(reason, str) and bool(reason), "dex_capabilities_reason_missing")
+
+
+def check_rea_enabled_help(root: Path) -> None:
+    proc = _run_cli_ex(["rea", "--help"], root, extra_env={"FXAPK_ENABLE_REA": "1"})
+    require(proc.returncode == 0 and "attach" in proc.stdout, "rea_enabled_help_failed")
+
+
+def _synthetic_apk(path: Path) -> None:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", '<manifest package="com.example.synthetic"/>')
+        zf.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * 200)
+        zf.writestr("assets/config.json", '{"api":"https://api.example.com/v1"}')
+
+
+def _corrupt_first_member(src: Path, dst: Path) -> None:
+    data = bytearray(src.read_bytes())
+    with zipfile.ZipFile(src) as zf:
+        info = next(
+            (item for item in zf.infolist() if not item.is_dir() and item.compress_size > 0),
+            None,
+        )
+    require(info is not None, "archive_corrupt_no_member")
+    assert info is not None
+    header = info.header_offset
+    require(data[header : header + 4] == b"PK\x03\x04", "archive_corrupt_header")
+    name_len = int.from_bytes(data[header + 26 : header + 28], "little")
+    extra_len = int.from_bytes(data[header + 28 : header + 30], "little")
+    payload_start = header + 30 + name_len + extra_len
+    offset = payload_start + min(1, info.compress_size - 1)
+    require(offset < len(data), "archive_corrupt_offset")
+    data[offset] ^= 0xFF
+    dst.write_bytes(bytes(data))
+
+
+def check_synthetic_offline_pipeline(root: Path) -> None:
+    work = root / "offline-pipeline"
+    work.mkdir()
+    apk = work / "synthetic.apk"
+    _synthetic_apk(apk)
+    expected_sha256 = hashlib.sha256(apk.read_bytes()).hexdigest()
+    out = work / "out"
+
+    analyzed = _run_cli_ex(["analyze", str(apk), "--offline", "--out", str(out)], root, timeout=120)
+    require(analyzed.returncode == 0, "offline_analyze_failed")
+    report_path = out / "synthetic.json"
+    require(report_path.is_file(), "offline_report_missing")
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise SmokeFailure("offline_report_invalid_json") from exc
+    require(
+        isinstance(report, dict)
+        and isinstance(report.get("meta"), dict)
+        and report["meta"].get("sample_sha256") == expected_sha256
+        and report["meta"].get("online") is False,
+        "offline_report_contract_failed",
+    )
+
+    digested = _run_cli_ex(["digest", str(report_path)], root, timeout=60)
+    require(digested.returncode == 0, "offline_digest_failed")
+    try:
+        digest_payload = json.loads(digested.stdout)
+    except ValueError as exc:
+        raise SmokeFailure("offline_digest_invalid_json") from exc
+    require(
+        isinstance(digest_payload, dict) and digest_payload.get("sha256") == expected_sha256,
+        "offline_digest_contract_failed",
+    )
+
+    archive = work / "evidence.zip"
+    packed = _run_cli_ex(["evidence", "pack", str(out), "--out", str(archive)], root, timeout=60)
+    require(packed.returncode == 0 and archive.is_file(), "evidence_pack_failed")
+
+    verified = _run_cli_ex(["evidence", "verify", str(archive)], root, timeout=60)
+    require(verified.returncode == 0, "evidence_verify_failed")
+    lines = [line for line in verified.stdout.strip().splitlines() if line.strip()]
+    try:
+        verify_receipt = json.loads(lines[-1]) if lines else None
+    except ValueError as exc:
+        raise SmokeFailure("evidence_verify_invalid_json") from exc
+    require(
+        isinstance(verify_receipt, dict) and verify_receipt.get("state") == "verified",
+        "evidence_verify_not_verified",
+    )
+
+    damaged = work / "evidence-corrupt.zip"
+    _corrupt_first_member(archive, damaged)
+    rejected = _run_cli_ex(["evidence", "verify", str(damaged)], root, timeout=60)
+    require(rejected.returncode != 0, "damaged_evidence_not_rejected")
+    err_lines = [line for line in rejected.stderr.strip().splitlines() if line.strip()]
+    try:
+        reject_receipt = json.loads(err_lines[-1]) if err_lines else None
+    except ValueError as exc:
+        raise SmokeFailure("damaged_evidence_invalid_receipt") from exc
+    require(
+        isinstance(reject_receipt, dict) and reject_receipt.get("state") == "failed",
+        "damaged_evidence_not_failed",
+    )
 
 
 _REA_PROBE = r"""
@@ -312,11 +723,19 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
     require(bool(sys.flags.isolated) and sys.prefix != sys.base_prefix, "wheel_venv_required")
     core = distribution("fxapk")
     require_local_wheel(core)
+    if mode == "full":
+        require(core.metadata.get_all("License-Expression", []) == ["MIT"], "core_license_metadata")
     entries = list(entry_points(group=GROUP))
     validate_registry(entries, mode)
     checks.append("entry_point_inventory")
+    if mode in {"core", "full"}:
+        validate_asc_distribution(mode)
+        checks.append("asc_metadata_contract" if mode == "full" else "asc_absent")
     validate_mcp_distribution(mode)
-    checks.append("mcp_metadata_contract" if mode == "registered" else "mcp_absent")
+    checks.append("mcp_metadata_contract" if mode in {"registered", "full"} else "mcp_absent")
+    if mode in {"core", "full"}:
+        check_cli_executable_in_venv()
+        checks.append("cli_executable_in_venv")
     ver = run_cli(["--version"], root)
     require(
         core.version == expect_version and ver.returncode == 0
@@ -324,7 +743,13 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
         "version",
     )
     checks.append("installed_version")
-    if mode == "registered":
+    if mode in {"core", "full"}:
+        ver_verbose = _run_cli_ex(["--version-verbose"], root)
+        require(ver_verbose.returncode == 0, "version_verbose")
+        checks.append("version_verbose")
+        check_isolated_origins(root, mode)
+        checks.append("isolated_module_origins")
+    if mode in {"registered", "full"}:
         for entry in entries:
             try:
                 factory = entry.load()
@@ -338,11 +763,26 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
         hermes = run_cli(["hermes", "--help"], root)
         require(hermes.returncode == 0 and "inspect" in hermes.stdout, "hermes_help")
         checks.append("hermes_help")
+        if mode == "full":
+            dex = _run_cli_ex(["dex", "--help"], root)
+            require(
+                dex.returncode == 0 and "capabilities" in dex.stdout and "query" in dex.stdout,
+                "dex_help",
+            )
+            checks.append("dex_help")
     check_rea_default(root)
     checks.append("rea_default_off")
-    if mode == "registered":
+    if mode == "core":
+        check_selfcheck_offline(root, "core")
+        checks.append("selfcheck_offline_core")
+        check_dex_capabilities(root, "core")
+        checks.append("dex_capabilities_core")
+    if mode in {"registered", "full"}:
         check_rea_registration(root)
         checks.append("rea_registration_offline")
+        if mode == "full":
+            check_rea_enabled_help(root)
+            checks.append("rea_enabled_help")
         for valid in (True, False):
             flutter_check(root, valid=valid)
             checks.append("flutter_valid" if valid else "flutter_invalid")
@@ -350,11 +790,18 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
         checks.append("hermes_invalid")
         check_mcp_offline_contract(root)
         checks.append("mcp_offline_contract")
+        if mode == "full":
+            check_dex_capabilities(root, "full")
+            checks.append("dex_capabilities_full")
+            check_selfcheck_offline(root, "full")
+            checks.append("selfcheck_offline_full")
+            check_synthetic_offline_pipeline(root)
+            checks.append("synthetic_offline_pipeline")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["core", "registered"])
+    parser.add_argument("mode", choices=["core", "registered", "full"])
     parser.add_argument("--expect-version", required=True)
     ns = parser.parse_args(argv)
     checks: list[str] = []

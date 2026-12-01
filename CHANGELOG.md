@@ -11,6 +11,8 @@
 - 新增有界离线 UniApp/DCloud 分析器：仅读取 `assets/apps/__UNI__*/www/` 下的 `manifest.json`、`app-service.js`、`__uniappservice.html`，受文件数、单文件字节与总字节预算约束；敏感键子树不采集，URL 路径中的疑似密钥段脱敏；超预算、读取失败、加密内容记为显式覆盖缺口（#249）。
 - 来源可见性规则改为声明式规则表与单调最坏缺口归约：无任何信号记为 `unknown`（未评估），不再按完整处理；已确认的缺口不会被后续观察抹掉（#251）。
 - 离线大文件解析改由受控子进程完成：普通 PCAP 文件不小于 32 MiB（仍受既有 256 MiB 上限）、离线 WebContext HAR 合计不小于 16 MiB（含 HAR 分析器与公开 `decode_har_evidence`，仍受既有 WebContext 输入上限）时，交由进程树所有权、终止、内存限额、输出排空与规范结果字节均经校验的子进程解析；小文件与归档成员 PCAP 路径不变。任一校验失败不输出未核验结果、不回退进程内解析，原因示例包括 `memory_limit_unavailable`（如 macOS）、`output_drain_unverified`、`cleanup_failed`（超时等其他资源失败另有原因码）。这是资源隔离而非通用安全沙箱，不新增联网或设备行为（#252）。
+- `selfcheck --offline` 与 `--no-probe` 均跳过全部外部网络连通性与 `adb` 设备探测（`online-enrichment` 与 `device` 均报 `disabled`），仍检查本机可执行文件路径、可选 Python extras（`extra:jadx/review/pcap/ml`）以及 6 个可选插件的静态元数据存在性（不校验版本约束，不导入或验证运行时）。
+- `digest` 与 `letters` 要求报告输入为顶层 JSON 对象；非对象 JSON 在写出任何输出前向 stderr 报错并以退出码 1 退出。
 
 ### 被动路由与源站复核边界
 
@@ -49,6 +51,7 @@
 ### 发布准备与演练
 
 - 扩展发版预检、PEP 639 许可核验、离线 wheel 注册冒烟与无发布演练（`release-evidence-check.yml`）至全部 7 个发行包共 14 份归档（`fxapk`、`fxapk-android-ui`、`fxapk-rea`、`fxapk-asc`、`fxapk-flutter` 以及 `fxapk-hermes` 0.1.0、`fxapk-mcp` 0.1.0 的 `.whl` 与 `.tar.gz`）及 `SHA256SUMS.txt`；上述为计划中的 2.2.0 GitHub Release 附件分发与无发布演练就绪状态（尚未打标签正式发布），正式 PyPI 发布仍仅上传核心包，演练工作流保持仅上传核验清单而不执行任何发布（#270）。
+- 扩展隔离 wheel 冒烟（`tools/release_smoke.py`、`tools/release_plugin_smoke.py`）并同步中英文文档（`README*`、`USAGE*`、`AGENTS.md`）：新增 7 包全量 `full` 模式与核心隔离校验，覆盖 7 份本地预构建 wheel 来源、6 个可选插件在可用与禁用/缺省状态下的注册与分发契约（含无 `fxapk.plugins` 入口的 `fxapk-asc` 发行包与 `fxapk-mcp` 控制台脚本）、隔离 venv 内的 CLI 与子模块路径（对命名空间包 `fxapk_hermes` 校验实际子模块 spec 路径），以及最小合成 APK 的离线 `analyze` → `digest` → `evidence pack/verify` 与单字节损坏副本拒绝；以上均为离线发布前验证准备，不执行发布或打标签。
 
 ## 2.1.0
 

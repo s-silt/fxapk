@@ -22,7 +22,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 - 分析器并行（`core/pipeline.py` + `snapshot.py`）守「串行 == 并行 逐字节一致」；set 派生顺序显式排序。逃生开关：`FXAPK_NO_PARALLEL=1`、`FXAPK_MAX_WORKERS=N`、`FXAPK_WORKER_BASE_MB`、`FXAPK_MEM_SAFETY`。
 - CI 装 `pip install -e "."`：可选依赖进 `pyproject` extra，需要它的 CI job 要装；依赖 extra 的测试 `pytest.importorskip`。可选插件默认发现不得让坏插件拖垮核心命令。
 - `fixed-jadx-snapshot` 作业例外：按锁安装运行依赖与 pytest，不可编辑安装项目；隔离 worker 直接从暂存树导入项目，刻意不加载 `.pth` 可编辑映射。
-- 发布证据演练（`release-evidence-check.yml`）也不安装核心包：构建作业只装构建工具，预检直接读取源码并核对计划中 2.2.0 GitHub Release 附件的 7 个发行包共 14 份归档与 `SHA256SUMS.txt`（含 `fxapk-hermes` 与 `fxapk-mcp`；演练仅上传核验清单、不发布也不打标签，正式 PyPI 仍仅发布核心包）；独立回读作业只用 `gh` 和 SHA-256 核验清单。
+- 发布证据演练（`release-evidence-check.yml`）也不安装核心包：构建作业只装构建工具，预检直接读取源码并核对计划中 2.2.0 GitHub Release 附件的 7 个发行包共 14 份归档与 `SHA256SUMS.txt`（含 `fxapk-hermes` 与 `fxapk-mcp`；演练仅上传核验清单、不发布也不打标签，正式 PyPI 仍仅发布核心包）；独立回读作业只用 `gh` 和 SHA-256 核验清单。离线 wheel 冒烟用隔离 venv 下的 `python -I tools/release_smoke.py --expect-version <版本>` 与 `python -I tools/release_plugin_smoke.py --expect-version <版本> core|registered|full`（`full` 覆盖 7 份本地预构建 wheel 与合成离线流水线，不联网、不发布）。
 - 合并前等 CI 绿（`gh run watch <id> --exit-status`）；不 `--no-verify`，不 force push master；未经指示不主动 commit。
 - 走 JADX 报告固定回归时，在仓库根目录暂存候选后运行 `sh .githooks/pre-commit --fixed-jadx`。需要已装 pytest 和项目测试依赖；默认临时目录有 Git 祖先时，用 `--scratch <目录>` 指定可写的独立临时目录。命令只在暂存快照上执行 18 个合成 JADX JSON、HTML、digest 用例和 1 个 Java 可见性用例，通过回执含 `index_tree`。退出码 0 为通过，1 为回归拒绝或暂存快照发生变化，2 为准备失败。仅在可信仓库中运行，提交前核对回执树仍是待提交树。
 
@@ -64,7 +64,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 | 配置端口归一化规则反推 | `fxapk port-normalize --declared <json> --report <report.json>` |
 | 运行时算法生成的配置子域 | `fxapk config-channel --prefix … --domain …`（纯离线枚举候选） |
 
-`digest` 用于分流定位；形成归因、调证结论或正式报告时必须回查 `report.json` 的结构化字段与原始证据。命令失败先读 `playbook`，playbook 不产生新授权。
+`digest` 用于分流定位；形成归因、调证结论或正式报告时必须回查 `report.json` 的结构化字段与原始证据。`digest` 与 `letters` 仅接受顶层 JSON 对象报告，非对象输入在输出前报错并以退出码 1 退出。命令失败先读 `playbook`，playbook 不产生新授权。
 
 恢复链逐阶段保留失败、零命中、超时、未执行和来源未绑定，后续成功不覆盖前段缺口；覆盖率缺口回执遵循单调最坏缺口格（`core/coverage_lattice`：输入缺口 `partial < unavailable`、步骤缺口 `skipped < error`，同级保留较早回执）。离线复核（`evidence-review`）独立报告的 `completeness` 分母仅计已执行的合格任务（`ok` / `partial` / `failed`），仅 `ok` 计完成，`not_run` 与 `unsupported` 不计入分母但保留在 `state`、`analyzer_status`、`skipped_analyzers` 与任务回执中；合格执行数为 0 时独立报告 fail-closed 为 `analysis_status=failed`、`completeness=0.0`（任务回执保持 `partial`）。`unpack` 已取得 DEX 而请求的重分析失败时返回 error，原始产物继续保留。选定范围恢复、合成样本验收、真实样本验收及案件闭环分别报告；模拟原函数不等于独立算法，字段/符号候选不等于完整结构或原始名称。
 
@@ -149,7 +149,7 @@ REA 插件默认关闭：即使已安装也不导入、不注册命令、不用�
 ```bash
 pip install -e .                       # Python >= 3.11
 cp .env.example .env                   # 本地密钥，绝不入库
-fxapk selfcheck --offline              # 检查工具和设备可用性，不检查第三方富化连通性
+fxapk selfcheck --offline              # 仅查本机工具路径与静态 extra/插件元数据，跳过出网与 adb 设备探测（--no-probe 同效）
 git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 ```
 
