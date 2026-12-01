@@ -15,6 +15,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -1809,3 +1810,628 @@ def test_mcp_stdio_old_core_without_catalog_api(tmp_path: Path) -> None:
         corpus_root=corpus_dir,
     )
     assert _snapshot_tree(corpus_dir) == before
+
+
+def _snapshot_tree_with_mtime(root: Path) -> dict[str, tuple[str, str | None, int]]:
+    """Capture complete path set, file byte SHA-256 digests, and lstat mtime_ns under root."""
+    snapshot: dict[str, tuple[str, str | None, int]] = {}
+    if not root.exists():
+        return snapshot
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(dirpath)
+        for dname in dirnames:
+            full = base / dname
+            st = os.lstat(full)
+            snapshot[full.relative_to(root).as_posix()] = ("dir", None, int(st.st_mtime_ns))
+        for fname in filenames:
+            full = base / fname
+            st = os.lstat(full)
+            digest = hashlib.sha256(full.read_bytes()).hexdigest()
+            snapshot[full.relative_to(root).as_posix()] = ("file", digest, int(st.st_mtime_ns))
+    return snapshot
+
+
+def _make_private_derived_corpus_dir(tmp_path: Path, name: str) -> Path:
+    from fxapk.core import corpus_sqlite
+
+    corpus_dir = tmp_path / name
+    corpus_dir.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        status = corpus_sqlite._create_private_windows_dir(corpus_dir)
+        if status == "error":
+            corpus_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        os.mkdir(corpus_dir, 0o700)
+    avail = corpus_sqlite.check_backend_availability(corpus_dir)
+    if not avail.available:
+        pytest.skip(f"derived SQLite index unavailable in test env: {avail.reason}")
+    return corpus_dir.resolve()
+
+
+def _populate_modern_derived_corpus(corpus_dir: Path) -> dict[str, Any]:
+    """Synthetic corpus whose manifest rows carry current scope/relation index markers."""
+    from fxapk.core import corpus
+
+    meta = _populate_synthetic_corpus(corpus_dir)
+    upgraded_rows: list[dict[str, Any]] = []
+    for row in meta["manifest_rows"]:
+        item = dict(row)
+        item["case_ioc_scope_indexed"] = True
+        item["relation_index_version"] = corpus.RELATION_INDEX_VERSION
+        upgraded_rows.append(item)
+    _write_jsonl(corpus_dir / "manifest.jsonl", upgraded_rows)
+    meta["manifest_rows"] = upgraded_rows
+    return meta
+
+
+def test_mcp_reuses_verified_derived_sqlite_readonly_zero_mutation_and_exact_jsonl_parity(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cold generation validates JSONL+catalog; subsequent query hits verified immutable SQLite."""
+    from fxapk.core import corpus, corpus_catalog, corpus_sqlite
+
+    corpus_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_derived_hit")
+    fixture_meta = _populate_modern_derived_corpus(corpus_dir)
+
+    # Authoritative JSONL baselines before any derived SQLite index exists.
+    jsonl_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    jsonl_match_active = mcp_modules.projection.corpus_match(
+        jsonl_entries, sample_sha256=ACTIVE_SHA
+    )
+    jsonl_match_quarantined = mcp_modules.projection.corpus_match(
+        jsonl_entries, sample_sha256=QUARANTINED_SHA
+    )
+    jsonl_slice = mcp_modules.report_views.evidence_slice(
+        corpus_dir, sample_sha256=ACTIVE_SHA, evidence_id=EVIDENCE_ID
+    )
+    jsonl_claims = mcp_modules.report_views.blocked_claims(
+        corpus_dir, sample_sha256=ACTIVE_SHA
+    )
+    jsonl_layers = mcp_modules.report_views.five_layer_attribution(
+        corpus_dir, sample_sha256=ACTIVE_SHA
+    )
+    jsonl_roles = mcp_modules.report_views.provider_roles(
+        corpus_dir, sample_sha256=ACTIVE_SHA
+    )
+
+    # Pre-build derived SQLite index outside MCP and clear in-memory authority cache
+    # to simulate a cold MCP startup over a corpus with an existing derived DB.
+    corpus.load_materialized_manifest(corpus_dir, use_derived_index=True)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+    db_path = corpus_dir / ".derived_index" / corpus_sqlite.DEFAULT_DB_FILENAME
+    assert db_path.is_file()
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not (Path(os.fspath(db_path) + suffix)).exists()
+
+    before = _snapshot_tree_with_mtime(corpus_dir)
+
+    # 1. Cold generation MUST validate authoritative JSONL+catalog and compare initially.
+    real_parse_jsonl = mcp_modules.corpus_io._parse_jsonl_rows
+    real_read_immutable = corpus_sqlite.CorpusSqliteIndex.read_snapshot_immutable
+    parsed_labels: list[str] = []
+    immutable_calls = 0
+
+    def _spy_parse(raw: bytes, *, label: str) -> list[dict]:
+        parsed_labels.append(label)
+        return real_parse_jsonl(raw, label=label)
+
+    def _spy_read_immutable(self: Any, *a: Any, **kw: Any) -> Any:
+        nonlocal immutable_calls
+        immutable_calls += 1
+        return real_read_immutable(self, *a, **kw)
+
+    monkeypatch.setattr(mcp_modules.corpus_io, "_parse_jsonl_rows", _spy_parse)
+    monkeypatch.setattr(
+        corpus_sqlite.CorpusSqliteIndex, "read_snapshot_immutable", _spy_read_immutable
+    )
+
+    cold_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    assert cold_entries == jsonl_entries
+    assert parsed_labels == ["catalog", "manifest"]
+    assert immutable_calls == 1
+    assert _snapshot_tree_with_mtime(corpus_dir) == before
+
+    # Mutate caller-owned objects from Query 1 to verify cache immutability.
+    cold_entries[0]["case_ids"].append("caller-mutated-case")
+    cold_entries[0]["package_name"] = "com.example.mutated.caller"
+    cold_entries.clear()
+
+    # 2. Subsequent verified query achieves a genuine positive SQLite cache hit
+    #    (authenticated against the in-memory authority proof, without JSONL parse).
+    def _fail_jsonl_parse(*_a: object, **_kw: object) -> list[dict]:
+        raise AssertionError("subsequent verified query must hit immutable SQLite index")
+
+    def _fail_materialize(*_a: object, **_kw: object) -> dict:
+        raise AssertionError("subsequent verified query must not re-materialize JSONL")
+
+    monkeypatch.setattr(mcp_modules.corpus_io, "_parse_jsonl_rows", _fail_jsonl_parse)
+    monkeypatch.setattr(corpus_catalog, "materialize", _fail_materialize)
+    immutable_calls = 0
+
+    sqlite_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    assert immutable_calls == 1
+    assert sqlite_entries == jsonl_entries
+    assert QUARANTINED_SHA not in {row["sample_sha256"] for row in sqlite_entries}
+
+    assert (
+        mcp_modules.projection.corpus_match(sqlite_entries, sample_sha256=ACTIVE_SHA)
+        == jsonl_match_active
+    )
+    assert (
+        mcp_modules.projection.corpus_match(sqlite_entries, sample_sha256=QUARANTINED_SHA)
+        == jsonl_match_quarantined
+    )
+    assert (
+        mcp_modules.report_views.evidence_slice(
+            corpus_dir, sample_sha256=ACTIVE_SHA, evidence_id=EVIDENCE_ID
+        )
+        == jsonl_slice
+    )
+    assert (
+        mcp_modules.report_views.blocked_claims(corpus_dir, sample_sha256=ACTIVE_SHA)
+        == jsonl_claims
+    )
+    assert (
+        mcp_modules.report_views.five_layer_attribution(
+            corpus_dir, sample_sha256=ACTIVE_SHA
+        )
+        == jsonl_layers
+    )
+    assert (
+        mcp_modules.report_views.provider_roles(corpus_dir, sample_sha256=ACTIVE_SHA)
+        == jsonl_roles
+    )
+    assert immutable_calls >= 5
+
+    # Mutating Query 2's returned rows also cannot affect Query 3.
+    sqlite_entries[0]["case_ids"].clear()
+    sqlite_entries.pop()
+    assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == jsonl_entries
+
+    # Tampered report digest refusal still fails closed via SQLite-selected row.
+    tampered = mcp_modules.report_views.evidence_slice(
+        corpus_dir, sample_sha256=TAMPERED_SHA, evidence_id=EVIDENCE_ID
+    )
+    assert tampered == {"status": "unavailable", "reason": "report read failed"}
+    assert jsonl_slice["report_bytes_sha256"] == fixture_meta["active_report_digest"]
+    _assert_no_leaks(jsonl_slice, corpus_root=corpus_dir)
+
+    # Zero files created, zero bytes changed, zero mtime changes anywhere under corpus.
+    assert _snapshot_tree_with_mtime(corpus_dir) == before
+
+    # 3. Even with settled old timestamps, MCP still verifies bounded content digests
+    #    on repeat reads (never skipping rehash based solely on stat timestamps).
+    old_ns = os.lstat(corpus_dir / "manifest.jsonl").st_mtime_ns - 10_000_000_000
+    for fname in ("manifest.jsonl", "catalog.jsonl"):
+        p = corpus_dir / fname
+        st = os.lstat(p)
+        os.utime(p, ns=(st.st_atime_ns, old_ns))
+    settled_before = _snapshot_tree_with_mtime(corpus_dir)
+
+    real_hash = mcp_modules.corpus_io._hash_bounded_regular_file
+    hash_calls = 0
+
+    def _spy_hash(*a: Any, **kw: Any) -> str | None:
+        nonlocal hash_calls
+        hash_calls += 1
+        return real_hash(*a, **kw)
+
+    monkeypatch.setattr(mcp_modules.corpus_io, "_hash_bounded_regular_file", _spy_hash)
+    assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == jsonl_entries
+    assert hash_calls >= 2
+    assert _snapshot_tree_with_mtime(corpus_dir) == settled_before
+
+
+def _write_matching_revision_sqlite(
+    corpus_dir: Path,
+    rows: list[dict[str, Any]],
+) -> None:
+    """Write internally self-consistent derived SQLite rows stamped with current source revision."""
+    from fxapk.core import corpus, corpus_catalog, corpus_sqlite
+
+    cache_dir = corpus_sqlite.ensure_private_derived_index_dir(
+        corpus_dir, corpus.DERIVED_INDEX_DIR
+    )
+    assert cache_dir is not None
+    rev = corpus._derived_index_revision(
+        corpus_sqlite,
+        corpus_catalog.catalog_revision(corpus_dir),
+        corpus.manifest_revision(corpus_dir),
+    )
+    idx = corpus_sqlite.CorpusSqliteIndex(cache_dir)
+    meta = idx.replace_rows(rows, revision=rev)
+    assert meta is not None
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not Path(os.fspath(idx.db_path) + suffix).exists()
+
+
+def test_mcp_rejects_internally_consistent_mismatched_derived_sqlite_cache(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+) -> None:
+    """Self-consistent derived SQLite DB with matching revision_id but wrong rows is rejected."""
+    from fxapk.core import corpus
+
+    corpus_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_mismatch_db")
+    fixture_meta = _populate_modern_derived_corpus(corpus_dir)
+    authoritative_all = corpus.load_materialized_manifest(
+        corpus_dir, use_derived_index=False
+    )
+    expected_active = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+
+    # 1. Quarantined row marked active inside self-consistent derived DB -> never accepted.
+    unquarantined_rows: list[dict[str, Any]] = []
+    for row in authoritative_all:
+        copy_row = dict(row)
+        if copy_row["sample_sha256"] == QUARANTINED_SHA:
+            copy_row["record_state"] = "active"
+            copy_row["record_state_reason"] = None
+        unquarantined_rows.append(copy_row)
+    _write_matching_revision_sqlite(corpus_dir, unquarantined_rows)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+    before_unq = _snapshot_tree_with_mtime(corpus_dir)
+
+    for _ in range(2):
+        got = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+        assert got == expected_active
+        assert QUARANTINED_SHA not in {r["sample_sha256"] for r in got}
+        assert (
+            mcp_modules.projection.corpus_match(got, sample_sha256=QUARANTINED_SHA)[
+                "match_count"
+            ]
+            == 0
+        )
+        assert (
+            mcp_modules.report_views.evidence_slice(
+                corpus_dir, sample_sha256=QUARANTINED_SHA, evidence_id=EVIDENCE_ID
+            )["status"]
+            == "not_found"
+        )
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_unq
+
+    # 2. Altered case_ids and swapped active row order with matching revision_id -> rejected.
+    altered_rows = [dict(row) for row in reversed(authoritative_all)]
+    for copy_row in altered_rows:
+        if copy_row["sample_sha256"] == ACTIVE_SHA:
+            copy_row["case_ids"] = ["case-alpha"]
+    _write_matching_revision_sqlite(corpus_dir, altered_rows)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+    before_alt = _snapshot_tree_with_mtime(corpus_dir)
+
+    for _ in range(2):
+        got_alt = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+        assert got_alt == expected_active
+        match_alt = mcp_modules.projection.corpus_match(
+            got_alt, sample_sha256=ACTIVE_SHA
+        )
+        assert match_alt["matches"][0]["case_count"] == 2
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_alt
+
+    # 3. Post-certification DB tampering (same revision_id, spoofed row field) -> caught & evicted.
+    _write_matching_revision_sqlite(corpus_dir, authoritative_all)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+    assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == expected_active
+    assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == expected_active
+
+    spoofed_rows = [dict(row) for row in authoritative_all]
+    for copy_row in spoofed_rows:
+        if copy_row["sample_sha256"] == ACTIVE_SHA:
+            copy_row["package_name"] = "com.example.fixture.spoofed"
+    _write_matching_revision_sqlite(corpus_dir, spoofed_rows)
+    before_spoof = _snapshot_tree_with_mtime(corpus_dir)
+
+    post_tamper = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    assert post_tamper == expected_active
+    assert (
+        mcp_modules.projection.corpus_match(
+            post_tamper, package_name="com.example.fixture.spoofed"
+        )["match_count"]
+        == 0
+    )
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_spoof
+
+    # 4. Incomplete catalog.jsonl masked by matching revision_id in derived DB -> still fails closed.
+    _write_jsonl(corpus_dir / "catalog.jsonl", fixture_meta["catalog_rows"][1:])
+    _write_matching_revision_sqlite(corpus_dir, authoritative_all)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+    before_incomplete = _snapshot_tree_with_mtime(corpus_dir)
+
+    for _ in range(2):
+        with pytest.raises(mcp_modules.corpus_io.CorpusReadError):
+            mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+        assert mcp_modules.report_views.evidence_slice(
+            corpus_dir, sample_sha256=ACTIVE_SHA, evidence_id=EVIDENCE_ID
+        ) == {"status": "unavailable", "reason": "corpus read failed"}
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_incomplete
+
+
+def _overwrite_in_place_preserving_stat(
+    path: Path,
+    old_bytes: bytes,
+    new_bytes: bytes,
+) -> None:
+    """Overwrite fixed-length bytes in place and restore exact timestamps."""
+    assert len(old_bytes) == len(new_bytes)
+    st_before = os.lstat(path)
+    raw = path.read_bytes()
+    assert old_bytes in raw
+    updated = raw.replace(old_bytes, new_bytes, 1)
+    assert len(updated) == len(raw)
+    with path.open("r+b") as handle:
+        handle.seek(0)
+        handle.write(updated)
+        handle.flush()
+    os.utime(path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    st_after = os.lstat(path)
+    assert (
+        st_after.st_dev,
+        st_after.st_ino,
+        st_after.st_size,
+        st_after.st_mtime_ns,
+    ) == (
+        st_before.st_dev,
+        st_before.st_ino,
+        st_before.st_size,
+        st_before.st_mtime_ns,
+    )
+
+
+def test_mcp_detects_same_length_restored_mtime_source_updates(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+) -> None:
+    """Same-length in-place manifest/catalog updates with restored mtime are detected."""
+    from fxapk.core import corpus
+
+    corpus_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_inplace_mtime")
+    _populate_modern_derived_corpus(corpus_dir)
+    corpus.load_materialized_manifest(corpus_dir, use_derived_index=True)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+
+    old_ns = os.lstat(corpus_dir / "manifest.jsonl").st_mtime_ns - 20_000_000_000
+    for fname in ("manifest.jsonl", "catalog.jsonl"):
+        target = corpus_dir / fname
+        st = os.lstat(target)
+        os.utime(target, ns=(st.st_atime_ns, old_ns))
+
+    # Warm cold+subsequent verified SQLite reads before in-place source edits.
+    initial_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == initial_entries
+
+    # 1. Same-length in-place catalog.jsonl update with restored mtime_ns.
+    _overwrite_in_place_preserving_stat(
+        corpus_dir / "catalog.jsonl",
+        b"case-alpha",
+        b"case-bravo",
+    )
+    before_cat_edit = _snapshot_tree_with_mtime(corpus_dir)
+    after_cat_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    active_after_cat = next(
+        r for r in after_cat_entries if r["sample_sha256"] == ACTIVE_SHA
+    )
+    assert "case-bravo" in active_after_cat["case_ids"]
+    assert "case-alpha" not in active_after_cat["case_ids"]
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_cat_edit
+
+    # 2. Same-length in-place manifest.jsonl update with restored mtime_ns.
+    updated_pkg = "com.example.fixture.actv02"
+    assert len(updated_pkg) == len(ACTIVE_PKG)
+    _overwrite_in_place_preserving_stat(
+        corpus_dir / "manifest.jsonl",
+        ACTIVE_PKG.encode("utf-8"),
+        updated_pkg.encode("utf-8"),
+    )
+    before_man_edit = _snapshot_tree_with_mtime(corpus_dir)
+    after_man_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    assert (
+        mcp_modules.projection.corpus_match(after_man_entries, package_name=updated_pkg)[
+            "match_count"
+        ]
+        == 1
+    )
+    assert (
+        mcp_modules.projection.corpus_match(after_man_entries, package_name=ACTIVE_PKG)[
+            "match_count"
+        ]
+        == 0
+    )
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_man_edit
+
+    # 3. Same-length restored-mtime change between snapshot capture and verified_report_bytes
+    #    fails closed with CorpusReadError("corpus modified during read").
+    snap_entries, snap_token = mcp_modules.corpus_io.read_manifest_entries_with_snapshot(
+        corpus_dir
+    )
+    selected_active = next(
+        r for r in snap_entries if r["sample_sha256"] == ACTIVE_SHA
+    )
+    _overwrite_in_place_preserving_stat(
+        corpus_dir / "catalog.jsonl",
+        b"case-bravo",
+        b"case-delta",
+    )
+    before_race = _snapshot_tree_with_mtime(corpus_dir)
+    with pytest.raises(
+        mcp_modules.corpus_io.CorpusReadError, match="corpus modified during read"
+    ):
+        mcp_modules.corpus_io.verified_report_bytes(
+            corpus_dir, selected_active, _snapshot=snap_token
+        )
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_race
+
+    # 4. Same-length in-place catalog corruption with restored mtime_ns fails closed.
+    _overwrite_in_place_preserving_stat(
+        corpus_dir / "catalog.jsonl",
+        b'"active"',
+        b'"bogus!"',
+    )
+    before_corrupt = _snapshot_tree_with_mtime(corpus_dir)
+    with pytest.raises(mcp_modules.corpus_io.CorpusReadError):
+        mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    assert mcp_modules.report_views.evidence_slice(
+        corpus_dir, sample_sha256=ACTIVE_SHA, evidence_id=EVIDENCE_ID
+    ) == {"status": "unavailable", "reason": "corpus read failed"}
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_corrupt
+
+
+@pytest.mark.parametrize(
+    "sidecar_mode",
+    ["nonempty_wal", "empty_wal", "shm", "journal"],
+)
+def test_mcp_derived_sqlite_wal_or_journal_sidecar_falls_back_to_jsonl_untouched(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    sidecar_mode: str,
+) -> None:
+    """Nonempty/present WAL, SHM, or journal forces transparent JSONL fallback with zero writes."""
+    from fxapk.core import corpus, corpus_sqlite
+
+    corpus_dir = _make_private_derived_corpus_dir(tmp_path, f"mcp_sidecar_{sidecar_mode}")
+    _populate_modern_derived_corpus(corpus_dir)
+    expected_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+    expected_slice = mcp_modules.report_views.evidence_slice(
+        corpus_dir, sample_sha256=ACTIVE_SHA, evidence_id=EVIDENCE_ID
+    )
+
+    corpus.load_materialized_manifest(corpus_dir, use_derived_index=True)
+    db_path = corpus_dir / ".derived_index" / corpus_sqlite.DEFAULT_DB_FILENAME
+    assert db_path.is_file()
+    # Certify authority proof first so sidecar presence is tested against a warm cache too.
+    assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == expected_entries
+
+    if sidecar_mode == "nonempty_wal":
+        Path(os.fspath(db_path) + "-wal").write_bytes(b"\x37\x7f\x06\x82" + b"\x00" * 64)
+    elif sidecar_mode == "empty_wal":
+        Path(os.fspath(db_path) + "-wal").write_bytes(b"")
+    elif sidecar_mode == "shm":
+        Path(os.fspath(db_path) + "-shm").write_bytes(b"\x00" * 64)
+    elif sidecar_mode == "journal":
+        Path(os.fspath(db_path) + "-journal").write_bytes(b"\xd9\xd5\x05\xf9" + b"\x00" * 64)
+
+    before = _snapshot_tree_with_mtime(corpus_dir)
+
+    def _fail_sqlite_open(*_a: object, **_kw: object) -> object:
+        raise AssertionError("sidecar presence must skip opening derived SQLite DB")
+
+    monkeypatch.setattr(
+        corpus_sqlite.CorpusSqliteIndex, "read_snapshot_immutable", _fail_sqlite_open
+    )
+
+    assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == expected_entries
+    assert (
+        mcp_modules.report_views.evidence_slice(
+            corpus_dir, sample_sha256=ACTIVE_SHA, evidence_id=EVIDENCE_ID
+        )
+        == expected_slice
+    )
+    assert _snapshot_tree_with_mtime(corpus_dir) == before
+
+
+def test_mcp_derived_sqlite_stale_unsafe_unsupported_and_legacy_fallbacks(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale revision, corrupt/foreign/hardlinked DB, unsupported SQLite, and legacy rows fall back cleanly."""
+    from fxapk.core import corpus, corpus_sqlite
+
+    # 1. Stale revision after catalog update: falls back to authoritative JSONL, leaves DB untouched.
+    stale_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_stale_rev")
+    stale_meta = _populate_modern_derived_corpus(stale_dir)
+    corpus.load_materialized_manifest(stale_dir, use_derived_index=True)
+
+    updated_catalog = [dict(row) for row in stale_meta["catalog_rows"]]
+    updated_catalog[0]["case_ids"] = [*updated_catalog[0]["case_ids"], "case-post-warm"]
+    _write_jsonl(stale_dir / "catalog.jsonl", updated_catalog)
+    before_stale = _snapshot_tree_with_mtime(stale_dir)
+
+    stale_entries = mcp_modules.corpus_io.read_manifest_entries(stale_dir)
+    active_row = next(r for r in stale_entries if r["sample_sha256"] == ACTIVE_SHA)
+    assert "case-post-warm" in active_row["case_ids"]
+    assert _snapshot_tree_with_mtime(stale_dir) == before_stale
+
+    # Corrupting catalog after warming must still fail closed via JSONL without touching DB.
+    (stale_dir / "catalog.jsonl").write_text("{corrupt-catalog\n", encoding="utf-8")
+    before_corrupt_cat = _snapshot_tree_with_mtime(stale_dir)
+    with pytest.raises(mcp_modules.corpus_io.CorpusReadError):
+        mcp_modules.corpus_io.read_manifest_entries(stale_dir)
+    assert _snapshot_tree_with_mtime(stale_dir) == before_corrupt_cat
+
+    # 2. Foreign ordinary SQLite DB (missing APPLICATION_ID) -> transparent JSONL fallback.
+    foreign_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_foreign_db")
+    _populate_modern_derived_corpus(foreign_dir)
+    expected_foreign = mcp_modules.corpus_io.read_manifest_entries(foreign_dir)
+    corpus.load_materialized_manifest(foreign_dir, use_derived_index=True)
+    foreign_db = foreign_dir / ".derived_index" / corpus_sqlite.DEFAULT_DB_FILENAME
+    foreign_db.unlink()
+    conn = sqlite3.connect(foreign_db)
+    try:
+        conn.execute("CREATE TABLE other (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+    before_foreign = _snapshot_tree_with_mtime(foreign_dir)
+    assert mcp_modules.corpus_io.read_manifest_entries(foreign_dir) == expected_foreign
+    assert _snapshot_tree_with_mtime(foreign_dir) == before_foreign
+
+    # 3. Corrupt non-SQLite bytes in DB path -> transparent JSONL fallback.
+    foreign_db.write_bytes(b"not-a-sqlite-database-at-all")
+    before_garbage = _snapshot_tree_with_mtime(foreign_dir)
+    assert mcp_modules.corpus_io.read_manifest_entries(foreign_dir) == expected_foreign
+    assert _snapshot_tree_with_mtime(foreign_dir) == before_garbage
+
+    # 4. Hardlinked DB file -> transparent JSONL fallback without touching link target.
+    victim = tmp_path / "hardlink_victim.bin"
+    victim.write_bytes(b"untouched-hardlink-victim")
+    victim_before = hashlib.sha256(victim.read_bytes()).hexdigest()
+    foreign_db.unlink()
+    os.link(victim, foreign_db)
+    before_hard = _snapshot_tree_with_mtime(foreign_dir)
+    assert mcp_modules.corpus_io.read_manifest_entries(foreign_dir) == expected_foreign
+    assert _snapshot_tree_with_mtime(foreign_dir) == before_hard
+    assert hashlib.sha256(victim.read_bytes()).hexdigest() == victim_before
+
+    # 5. Unsupported SQLite version (3.49.1) -> transparent JSONL fallback without touching DB.
+    unsup_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_unsup_3491")
+    _populate_modern_derived_corpus(unsup_dir)
+    expected_unsup = mcp_modules.corpus_io.read_manifest_entries(unsup_dir)
+    corpus.load_materialized_manifest(unsup_dir, use_derived_index=True)
+    before_unsup = _snapshot_tree_with_mtime(unsup_dir)
+
+    monkeypatch.setattr(corpus_sqlite.sqlite3, "sqlite_version", "3.49.1")
+    monkeypatch.setattr(corpus_sqlite.sqlite3, "sqlite_version_info", (3, 49, 1))
+    assert mcp_modules.corpus_io.read_manifest_entries(unsup_dir) == expected_unsup
+    assert _snapshot_tree_with_mtime(unsup_dir) == before_unsup
+    monkeypatch.undo()
+
+    # 6. Legacy pre-marker manifest rows (no case_ioc_scope_indexed/relation_index_version):
+    # core's SQLite writer sanitizes relation_status -> "unknown", so MCP must fall back to
+    # authoritative JSONL to preserve exact JSONL results.
+    legacy_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_legacy_parity")
+    _populate_synthetic_corpus(legacy_dir)
+    expected_legacy = mcp_modules.corpus_io.read_manifest_entries(legacy_dir)
+    corpus.load_materialized_manifest(legacy_dir, use_derived_index=True)
+    before_legacy = _snapshot_tree_with_mtime(legacy_dir)
+
+    legacy_entries = mcp_modules.corpus_io.read_manifest_entries(legacy_dir)
+    assert legacy_entries == expected_legacy
+    assert mcp_modules.corpus_io.read_manifest_entries(legacy_dir) == expected_legacy
+    legacy_active = next(r for r in legacy_entries if r["sample_sha256"] == ACTIVE_SHA)
+    assert legacy_active["relation_status"] == "qualified_candidates"
+    assert _snapshot_tree_with_mtime(legacy_dir) == before_legacy
+
+    # 7. In-memory authority verification cache stays strictly bounded by _VERIFIED_AUTHORITY_CACHE_MAX.
+    max_cap = mcp_modules.corpus_io._VERIFIED_AUTHORITY_CACHE_MAX
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+    for i in range(max_cap + 4):
+        cap_dir = _make_private_derived_corpus_dir(tmp_path, f"mcp_cap_{i}")
+        _populate_modern_derived_corpus(cap_dir)
+        corpus.load_materialized_manifest(cap_dir, use_derived_index=True)
+        assert len(mcp_modules.corpus_io.read_manifest_entries(cap_dir)) == 3
+        assert len(mcp_modules.corpus_io._VERIFIED_AUTHORITY_CACHE) <= max_cap

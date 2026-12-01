@@ -50,6 +50,8 @@ import logging
 import os
 import posixpath
 import re
+import stat
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
@@ -290,9 +292,184 @@ def _sanitize_case_ioc_projection(entry: dict) -> dict:
 
 DERIVED_INDEX_DIR = ".derived_index"
 
+#: Entry-count threshold for automatic single-shot SQLite WAL routing.
+#: Corpora with strictly fewer non-empty manifest rows use the lightweight
+#: in-memory streaming path to avoid per-invocation SQLite/WAL and ACL overhead.
+DERIVED_INDEX_MIN_ROWS = 256
+
+#: Byte-size fast cutoff below which a valid manifest cannot contain
+#: ``DERIVED_INDEX_MIN_ROWS`` entries (every valid row has >= 96 UTF-8 bytes
+#: for its four mandatory keys).
+DERIVED_INDEX_MIN_BYTES = DERIVED_INDEX_MIN_ROWS * 64
+
+#: Hard byte cap for the route-decision scan; larger manifests route directly
+#: to SQLite WAL without scanning the full file.
+DERIVED_INDEX_ROUTE_SCAN_MAX_BYTES = 2 * 1024 * 1024
+
+_DERIVED_INDEX_SCAN_CHUNK_BYTES = 65_536
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceFileStamp:
+    """Bounded lstat signature for manifest.jsonl or catalog.jsonl freshness."""
+
+    exists: bool
+    size: int = 0
+    mtime_ns: int = 0
+    dev: int = 0
+    ino: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _CorpusSourceStamp:
+    """Combined lstat signature for catalog.jsonl and manifest.jsonl."""
+
+    catalog: _SourceFileStamp
+    manifest: _SourceFileStamp
+
+
+def _is_reparse_or_symlink_stat(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _stat_source_file(path: Path) -> _SourceFileStamp | None:
+    """Return a regular-file lstat stamp, missing marker, or None on unsafe/error."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return _SourceFileStamp(exists=False)
+    except OSError:
+        return None
+    if _is_reparse_or_symlink_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        return None
+    return _SourceFileStamp(
+        exists=True,
+        size=int(st.st_size),
+        mtime_ns=int(st.st_mtime_ns),
+        dev=int(st.st_dev),
+        ino=int(st.st_ino),
+    )
+
+
+def _corpus_source_stamp(root: Path) -> _CorpusSourceStamp | None:
+    cat = _stat_source_file(corpus_catalog.catalog_path(root))
+    man = _stat_source_file(manifest_path(root))
+    if cat is None or man is None:
+        return None
+    return _CorpusSourceStamp(catalog=cat, manifest=man)
+
 
 def _derived_index_dir(corpus_dir: str | Path) -> Path:
     return Path(corpus_dir) / DERIVED_INDEX_DIR
+
+
+def _derived_index_db_exists(root: Path, backend: Any) -> bool:
+    db_path = _derived_index_dir(root) / backend.DEFAULT_DB_FILENAME
+    try:
+        st = os.lstat(db_path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and not _is_reparse_or_symlink_stat(st)
+
+
+def should_use_derived_index(
+    corpus_dir: str | Path,
+    *,
+    min_rows: int = DERIVED_INDEX_MIN_ROWS,
+    min_bytes: int | None = None,
+    max_scan_bytes: int = DERIVED_INDEX_ROUTE_SCAN_MAX_BYTES,
+) -> bool:
+    """Deterministic, bounded route heuristic: SQLite WAL iff corpus is large.
+
+    Returns ``False`` when ``manifest.jsonl`` is missing, empty, smaller than
+    ``min_bytes`` (defaults to ``min_rows * 64``), or contains strictly fewer
+    than ``min_rows`` non-empty lines within ``max_scan_bytes``.  Never writes
+    files, never reads ``reports/``, never implies coverage, and never bypasses
+    manifest/catalog verification (both routes return identical materialized rows).
+    """
+    if min_rows < 1:
+        raise ValueError("min_rows must be >= 1")
+    byte_floor = min_rows * 64 if min_bytes is None else min_bytes
+    if byte_floor < 0:
+        raise ValueError("min_bytes must be >= 0")
+    if max_scan_bytes < 1:
+        raise ValueError("max_scan_bytes must be >= 1")
+
+    root_dir = Path(corpus_dir)
+    try:
+        root_st = os.lstat(root_dir)
+    except OSError:
+        return False
+    if _is_reparse_or_symlink_stat(root_st) or not stat.S_ISDIR(root_st.st_mode):
+        return False
+
+    path = manifest_path(root_dir)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if (
+        _is_reparse_or_symlink_stat(st)
+        or not stat.S_ISREG(st.st_mode)
+        or st.st_nlink > 1
+    ):
+        return False
+    if st.st_size == 0 or st.st_size < byte_floor:
+        return False
+    if st.st_size > max_scan_bytes:
+        return True
+
+    non_empty_lines = 0
+    bytes_read = 0
+    line_has_content = False
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            fst = os.fstat(handle.fileno())
+            if (
+                not stat.S_ISREG(fst.st_mode)
+                or fst.st_nlink > 1
+                or (st.st_ino != 0 and (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino))
+            ):
+                return False
+            while bytes_read < max_scan_bytes:
+                chunk = handle.read(
+                    min(_DERIVED_INDEX_SCAN_CHUNK_BYTES, max_scan_bytes - bytes_read)
+                )
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                parts = chunk.split(b"\n")
+                for part in parts[:-1]:
+                    if line_has_content or part.strip():
+                        non_empty_lines += 1
+                        if non_empty_lines >= min_rows:
+                            return True
+                    line_has_content = False
+                tail = parts[-1]
+                if tail and not line_has_content and tail.strip():
+                    line_has_content = True
+            if bytes_read >= max_scan_bytes and handle.read(1):
+                return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                logger.debug("manifest route scan close failed")
+    if line_has_content:
+        non_empty_lines += 1
+    return non_empty_lines >= min_rows
 
 
 def _load_derived_index_backend() -> Any | None:
@@ -321,19 +498,50 @@ def _derived_index_revision(
     )
 
 
+def _materialize_manifest_rows(
+    manifest_entries: list[dict],
+    catalog_rows: list[dict],
+) -> list[dict]:
+    """Join catalog authority into manifest rows in O(N + M) time."""
+    if not manifest_entries:
+        return []
+    if not catalog_rows:
+        return [
+            _sanitize_case_ioc_projection(corpus_catalog.materialize(entry, []))
+            for entry in manifest_entries
+        ]
+    catalog_by_key = {corpus_catalog.key_of(row): row for row in catalog_rows}
+    out: list[dict] = []
+    for entry in manifest_entries:
+        annotation = catalog_by_key.get(corpus_catalog.key_of(entry))
+        row_catalog = [annotation] if annotation is not None else []
+        out.append(
+            _sanitize_case_ioc_projection(
+                corpus_catalog.materialize(entry, row_catalog)
+            )
+        )
+    return out
+
+
 def _try_read_derived_index(
     root: Path,
     catalog_rev: str,
     manifest_rev: str,
+    *,
+    sqlite_index: Any | None = None,
 ) -> list[dict] | None:
     backend = _load_derived_index_backend()
     if backend is None or not backend.is_supported_sqlite_version():
         return None
+    if sqlite_index is None and not _derived_index_db_exists(root, backend):
+        return None
     cache_dir = _derived_index_dir(root)
     try:
-        if not backend.check_backend_availability(cache_dir).available:
-            return None
-        index = backend.CorpusSqliteIndex(cache_dir)
+        index = (
+            sqlite_index
+            if sqlite_index is not None
+            else backend.CorpusSqliteIndex(cache_dir)
+        )
         snapshot = index.read_snapshot(
             expected_revision=_derived_index_revision(
                 backend, catalog_rev, manifest_rev
@@ -352,6 +560,8 @@ def _try_write_derived_index(
     rows: list[dict],
     catalog_rev: str,
     manifest_rev: str,
+    *,
+    sqlite_index: Any | None = None,
 ) -> bool:
     backend = _load_derived_index_backend()
     if backend is None or not backend.is_supported_sqlite_version():
@@ -361,8 +571,12 @@ def _try_write_derived_index(
             root, DERIVED_INDEX_DIR
         )
         if cache_dir is None:
-            return True
-        index = backend.CorpusSqliteIndex(cache_dir)
+            return False
+        index = (
+            sqlite_index
+            if sqlite_index is not None
+            else backend.CorpusSqliteIndex(cache_dir)
+        )
         index.replace_rows(
             rows,
             revision=_derived_index_revision(backend, catalog_rev, manifest_rev),
@@ -377,6 +591,9 @@ def load_materialized_package_candidates(
     package_name: object,
     *,
     strip: bool,
+    use_derived_index: bool | None = True,
+    min_rows: int = DERIVED_INDEX_MIN_ROWS,
+    sqlite_index: Any | None = None,
 ) -> list[dict] | None:
     """Warm-cache superset of materialized rows whose ``package_name`` matches.
 
@@ -385,27 +602,46 @@ def load_materialized_package_candidates(
     ``find_by`` semantics).  Callers MUST re-apply their predicate and
     ``visible_entries``.  ``None`` means "not proven": use
     :func:`load_materialized_manifest`, which also reproduces its errors.
+
+    ``use_derived_index=None`` enables deterministic threshold routing (skips
+    SQLite below ``min_rows``); ``use_derived_index=True`` (default for direct
+    warm-cache callers) queries an existing warm cache regardless of row count;
+    ``use_derived_index=False`` always returns ``None``.
     """
+    if use_derived_index is False:
+        return None
     if not isinstance(package_name, str):
         return None
     target = package_name.strip() if strip else package_name
     if not target:
         return None
     root = Path(corpus_dir)
+    if (
+        use_derived_index is None
+        and sqlite_index is None
+        and not should_use_derived_index(root, min_rows=min_rows)
+    ):
+        return None
     backend = _load_derived_index_backend()
     if backend is None:
         return None
     if not backend.is_supported_sqlite_version():
         return None
+    if sqlite_index is None and not _derived_index_db_exists(root, backend):
+        return None
     try:
         cache_dir = _derived_index_dir(root)
-        if not backend.check_backend_availability(cache_dir).available:
-            return None
+        stamp_before = _corpus_source_stamp(root)
         catalog_before = corpus_catalog.catalog_revision(root)
         manifest_before = manifest_revision(root)
         if catalog_before == "missing" and manifest_before == "missing":
             return None
-        rows = backend.CorpusSqliteIndex(cache_dir).read_package_candidates(
+        index = (
+            sqlite_index
+            if sqlite_index is not None
+            else backend.CorpusSqliteIndex(cache_dir)
+        )
+        rows = index.read_package_candidates(
             target,
             expected_revision=_derived_index_revision(
                 backend, catalog_before, manifest_before
@@ -413,6 +649,8 @@ def load_materialized_package_candidates(
             require_unstripped_values=strip,
         )
         if rows is None:
+            return None
+        if stamp_before is not None and _corpus_source_stamp(root) != stamp_before:
             return None
         if (
             corpus_catalog.catalog_revision(root) != catalog_before
@@ -424,10 +662,50 @@ def load_materialized_package_candidates(
         return None
     return rows
 
+
+def _load_materialized_streaming(root: Path) -> list[dict]:
+    """Lightweight in-memory streaming path for small corpora (< threshold)."""
+    for _attempt in range(5):
+        stamp_before = _corpus_source_stamp(root)
+        if (
+            stamp_before is not None
+            and not stamp_before.catalog.exists
+            and not stamp_before.manifest.exists
+        ):
+            if _corpus_source_stamp(root) == stamp_before:
+                return []
+            continue
+        catalog_before = corpus_catalog.catalog_revision(root)
+        manifest_before = manifest_revision(root)
+        catalog_rows = corpus_catalog.load_catalog_strict(root)
+        manifest_entries = load_manifest_strict(root)
+        if stamp_before is not None and _corpus_source_stamp(root) != stamp_before:
+            continue
+        if (
+            corpus_catalog.catalog_revision(root) != catalog_before
+            or manifest_revision(root) != manifest_before
+        ):
+            continue
+        corpus_catalog.assert_manifest_catalog_coverage(
+            manifest_entries, catalog_rows, root
+        )
+        materialized = _materialize_manifest_rows(manifest_entries, catalog_rows)
+        if stamp_before is not None and _corpus_source_stamp(root) != stamp_before:
+            continue
+        if (
+            corpus_catalog.catalog_revision(root) == catalog_before
+            and manifest_revision(root) == manifest_before
+        ):
+            return materialized
+    raise TimeoutError("corpus catalog/manifest 在查询期间持续变化，拒绝返回可能过期的结果")
+
+
 def load_materialized_manifest(
     corpus_dir: str | Path,
     *,
-    use_derived_index: bool = True,
+    use_derived_index: bool | None = None,
+    min_rows: int = DERIVED_INDEX_MIN_ROWS,
+    sqlite_index: Any | None = None,
 ) -> list[dict]:
     """Strictly join catalog authority into the derived manifest for queries.
 
@@ -435,23 +713,44 @@ def load_materialized_manifest(
     before a concurrent quarantine commit.  Catalog corruption is never
     tolerated on a query path because skipping a bad quarantine row would
     re-expose the record.
+
+    Routing policy (``use_derived_index``):
+    - ``None`` (default): deterministic threshold routing.  Corpora with
+      strictly fewer than ``min_rows`` entries (and no persistent
+      ``sqlite_index``) stream ``manifest.jsonl`` + ``catalog.jsonl`` directly
+      in memory; larger corpora use the SQLite WAL derived index when supported.
+    - ``True``: force the SQLite WAL derived index regardless of row count
+      (still honoring ``is_supported_sqlite_version()`` and path/ACL gates).
+    - ``False``: never read or write the derived SQLite index.
     """
     root = Path(corpus_dir)
+    if use_derived_index is None:
+        if sqlite_index is None and not should_use_derived_index(
+            root, min_rows=min_rows
+        ):
+            return _load_materialized_streaming(root)
+        effective_use_derived = True
+    else:
+        effective_use_derived = bool(use_derived_index)
+
     for _attempt in range(5):
+        stamp_before = _corpus_source_stamp(root) if effective_use_derived else None
         catalog_before = corpus_catalog.catalog_revision(root)
         manifest_before = manifest_revision(root)
         has_source = not (
             catalog_before == "missing" and manifest_before == "missing"
         )
-        if use_derived_index and has_source:
+        if effective_use_derived and has_source:
             cached = _try_read_derived_index(
                 root,
                 catalog_before,
                 manifest_before,
+                sqlite_index=sqlite_index,
             )
             if cached is not None:
                 if (
-                    corpus_catalog.catalog_revision(root) == catalog_before
+                    (stamp_before is None or _corpus_source_stamp(root) == stamp_before)
+                    and corpus_catalog.catalog_revision(root) == catalog_before
                     and manifest_revision(root) == manifest_before
                 ):
                     return cached
@@ -466,20 +765,18 @@ def load_materialized_manifest(
         corpus_catalog.assert_manifest_catalog_coverage(
             manifest_entries, catalog_rows, root
         )
-        materialized = [
-            _sanitize_case_ioc_projection(corpus_catalog.materialize(entry, catalog_rows))
-            for entry in manifest_entries
-        ]
+        materialized = _materialize_manifest_rows(manifest_entries, catalog_rows)
         if (
             corpus_catalog.catalog_revision(root) == catalog_before
             and manifest_revision(root) == manifest_before
         ):
-            if use_derived_index and has_source:
+            if effective_use_derived and has_source:
                 attempted_io = _try_write_derived_index(
                     root,
                     materialized,
                     catalog_before,
                     manifest_before,
+                    sqlite_index=sqlite_index,
                 )
                 if attempted_io and (
                     corpus_catalog.catalog_revision(root) != catalog_before
@@ -488,6 +785,115 @@ def load_materialized_manifest(
                     continue
             return materialized
     raise TimeoutError("corpus catalog/manifest 在查询期间持续变化，拒绝返回可能过期的结果")
+
+
+class CorpusQuerySession:
+    """Reusable SQLite WAL query session for persistent/resident callers.
+
+    Forces the SQLite WAL derived index (when supported and safe), reuses a
+    single read-only WAL connection across calls, and checks freshness via
+    ``(size, mtime_ns, dev, ino)`` + current SHA-256 revision digests of
+    ``manifest.jsonl`` and ``catalog.jsonl`` without re-reading ``reports/``.
+    Falls back transparently to authoritative JSONL parsing if SQLite is
+    unsupported (e.g. SQLite 3.49.1) or unavailable.
+    """
+
+    def __init__(self, corpus_dir: str | Path) -> None:
+        self._root = Path(corpus_dir)
+        self._index: Any | None = None
+
+    def __enter__(self) -> CorpusQuerySession:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._index is not None:
+            self._index.close()
+            self._index = None
+
+    def _get_index(self) -> tuple[Any, Any] | tuple[None, None]:
+        backend = _load_derived_index_backend()
+        if backend is None or not backend.is_supported_sqlite_version():
+            return None, None
+        if self._index is None:
+            self._index = backend.CorpusSqliteIndex(
+                _derived_index_dir(self._root),
+                reuse_read_connection=True,
+            )
+        return backend, self._index
+
+    def _fresh_revisions(
+        self,
+    ) -> tuple[_CorpusSourceStamp | None, str, str]:
+        stamp = _corpus_source_stamp(self._root)
+        catalog_rev = corpus_catalog.catalog_revision(self._root)
+        manifest_rev = manifest_revision(self._root)
+        return stamp, catalog_rev, manifest_rev
+
+    def load_manifest(self) -> list[dict]:
+        backend, index = self._get_index()
+        if backend is not None and index is not None:
+            stamp_before, catalog_rev, manifest_rev = self._fresh_revisions()
+            if catalog_rev != "missing" or manifest_rev != "missing":
+                cached = _try_read_derived_index(
+                    self._root,
+                    catalog_rev,
+                    manifest_rev,
+                    sqlite_index=index,
+                )
+                if cached is not None:
+                    if (
+                        (stamp_before is None or _corpus_source_stamp(self._root) == stamp_before)
+                        and corpus_catalog.catalog_revision(self._root) == catalog_rev
+                        and manifest_revision(self._root) == manifest_rev
+                    ):
+                        return cached
+        return load_materialized_manifest(
+            self._root,
+            use_derived_index=True,
+            sqlite_index=index,
+        )
+
+    def load_package_candidates(
+        self,
+        package_name: object,
+        *,
+        strip: bool,
+    ) -> list[dict] | None:
+        if not isinstance(package_name, str):
+            return None
+        target = package_name.strip() if strip else package_name
+        if not target:
+            return None
+        backend, index = self._get_index()
+        if backend is None or index is None:
+            return None
+        stamp_before, catalog_rev, manifest_rev = self._fresh_revisions()
+        if catalog_rev == "missing" and manifest_rev == "missing":
+            return None
+        try:
+            rows = index.read_package_candidates(
+                target,
+                expected_revision=_derived_index_revision(
+                    backend, catalog_rev, manifest_rev
+                ),
+                require_unstripped_values=strip,
+            )
+        except Exception:
+            logger.debug("session corpus package read fallback")
+            return None
+        if rows is None:
+            return None
+        if stamp_before is not None and _corpus_source_stamp(self._root) != stamp_before:
+            return None
+        if (
+            corpus_catalog.catalog_revision(self._root) != catalog_rev
+            or manifest_revision(self._root) != manifest_rev
+        ):
+            return None
+        return rows
 
 
 _DEVELOPMENT_VERSION_RE = re.compile(
