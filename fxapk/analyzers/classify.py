@@ -21,6 +21,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from fxapk.analyzers._common import (
+    as_str_list as _as_str_list,
+)
+from fxapk.analyzers._common import (
+    str_or_empty as _str_or_empty,
+)
 from fxapk.core.models import Evidence, EvidenceScope, Lead, LeadCategory
 from fxapk.core.registry import load_rules
 
@@ -539,22 +545,6 @@ def _signal_has_source(sig: _Signal) -> bool:
 def _safe_dict(obj: object) -> dict[str, Any]:
     """obj 是 dict 则返回之，否则返回空 dict（兼容坏 report）。"""
     return obj if isinstance(obj, dict) else {}
-
-
-def _as_str_list(value: object) -> list[str]:
-    """把 value 归一成非空字符串列表（None / 非 list / 非 str 元素安全跳过）。"""
-    if not isinstance(value, list):
-        return []
-    out: list[str] = []
-    for item in value:
-        if isinstance(item, str) and item.strip():
-            out.append(item.strip())
-    return out
-
-
-def _str_or_empty(value: object) -> str:
-    """value 是非空字符串则返回 strip 后的值，否则空串。"""
-    return value.strip() if isinstance(value, str) else ""
 
 
 def _contains_any(haystack: str, needles: list[str]) -> bool:

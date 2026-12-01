@@ -14,10 +14,11 @@ import logging
 import posixpath
 import re
 import zipfile
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeGuard
 
-from fxapk.core.models import Confidence, Endpoint, Evidence
+from fxapk.core.models import Confidence, Endpoint, Evidence, Severity
 from fxapk.core.observations import evidence_identity
 
 # 标量工具：转发 textutil 的权威实现，供分析器以共享版引用。
@@ -35,11 +36,19 @@ __all__ = [
     "str_or_empty",
     "nonempty_str",
     "parse_confidence",
+    "parse_severity",
+    "parse_manifest_bool",
+    "url_path_of",
+    "compile_rule_regex",
     "TEXT_RESOURCE_SUFFIXES",
     "TEXT_RESOURCE_PREFIXES",
     "BINARY_RESOURCE_SUFFIXES",
     "is_text_resource",
     "snippet_around",
+    "scan_text_resources",
+    "collect_text_resource_corpus",
+    "iter_bounded_so_bytes",
+    "match_signature_features",
     "EndpointCollector",
     "collect_so_basenames",
     "collect_file_paths",
@@ -47,6 +56,7 @@ __all__ = [
     "present_tokens",
     "NATIVE_LIB_BENIGN_SUBSTR",
     "app_so_paths",
+    "sample_so_bytes",
     "collect_app_so_string_blobs",
 ]
 
@@ -103,6 +113,50 @@ def parse_confidence(value: object) -> Confidence | None:
         return None
 
 
+_SEVERITY_BY_NAME: dict[str, Severity] = {s.name: s for s in Severity}
+
+
+def parse_severity(value: object, fallback: Severity) -> Severity:
+    """把规则里的 severity 字符串解析为 Severity，无法判定回退。"""
+    return _SEVERITY_BY_NAME.get(str(value).strip().upper(), fallback)
+
+
+def parse_manifest_bool(value: str | None) -> bool | None:
+    """把 Android manifest 的布尔属性字符串解析为 bool；无法判定返回 None。"""
+    if value is None:
+        return None
+    v = value.strip().lower()
+    if v in ("true", "1"):
+        return True
+    if v in ("false", "0"):
+        return False
+    return None
+
+
+def url_path_of(url: str) -> str:
+    """取 URL 中 host 之后的 path（含起始 ``/``）；无 path → 空串。"""
+    after = url.split("://", 1)[-1]
+    slash = after.find("/")
+    return after[slash:] if slash >= 0 else ""
+
+
+def compile_rule_regex(
+    pattern: object,
+    analyzer_name: str,
+    label: str,
+    *,
+    flags: int = re.IGNORECASE,
+) -> re.Pattern[str] | None:
+    """安全编译规则正则（空/非 str → None；语法错记录告警并返回 None）。"""
+    if not isinstance(pattern, str) or not pattern.strip():
+        return None
+    try:
+        return re.compile(pattern, flags)
+    except re.error:
+        logger.warning("[%s] 规则正则编译失败，跳过：%s", analyzer_name, label)
+        return None
+
+
 # ---------------------------------------------------------------------------
 # 文本资源判定 / snippet
 # ---------------------------------------------------------------------------
@@ -141,6 +195,224 @@ def snippet_around(text: str, m: object, radius: int = 60) -> str:
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(text) else ""
     return f"{prefix}{seg}{suffix}"
+
+
+def scan_text_resources(
+    ctx: "AnalysisContext",
+    analyzer_name: str,
+    on_text: Callable[[str, str], None],
+    *,
+    max_bytes: int,
+    max_total_bytes: int,
+    suffixes: tuple[str, ...] = TEXT_RESOURCE_SUFFIXES,
+    prefixes: tuple[str, ...] = TEXT_RESOURCE_PREFIXES,
+) -> dict[str, int]:
+    """有界扫描 APK 内文本资源并逐文件回调 ``on_text(text, path)``。绝不抛。
+
+    返回本次扫描的覆盖缺口计数（仅含非零项，缺失=无事件），不写 ``result.meta``。
+    """
+    try:
+        files = [p for p in ctx.list_files() if isinstance(p, str)]
+    except Exception:
+        logger.exception("[%s] 读取 list_files 失败", analyzer_name)
+        return {"list_failed": 1}
+
+    total = 0
+    read_failed = 0
+    oversize = 0
+    budget_hit = False
+    for path in files:
+        if total >= max_total_bytes:
+            budget_hit = True
+            logger.warning("[%s] 文本资源扫描达总预算，停止", analyzer_name)
+            break
+        if not is_text_resource(path, suffixes=suffixes, prefixes=prefixes):
+            continue
+        try:
+            data = ctx.read_file(path)
+        except Exception:
+            read_failed += 1
+            logger.exception("[%s] 读取资源失败：%s", analyzer_name, path)
+            continue
+        if not data:
+            continue
+        if len(data) > max_bytes:
+            oversize += 1
+            continue
+        total += len(data)
+        text = (
+            data.decode("utf-8", errors="replace")
+            if isinstance(data, (bytes, bytearray))
+            else str(data)
+        )
+        on_text(text, path)
+
+    return {
+        key: value
+        for key, value in {
+            "read_failed": read_failed,
+            "oversize_skipped": oversize,
+            "budget_exhausted": int(budget_hit),
+        }.items()
+        if value
+    }
+
+
+def collect_text_resource_corpus(
+    ctx: "AnalysisContext",
+    analyzer_name: str,
+    file_paths: Iterable[str],
+    *,
+    max_files: int,
+    max_bytes: int,
+    is_text: Callable[[str], bool],
+) -> list[tuple[str, str, str]]:
+    """有界读取文本资源并构造 ``[("resource", path, text), ...]`` 语料。绝不抛。"""
+    corpus: list[tuple[str, str, str]] = []
+    scanned = 0
+    for path in file_paths:
+        if scanned >= max_files:
+            logger.warning("[%s] 文本资源数超过上限 %d，截断扫描", analyzer_name, max_files)
+            break
+        if not is_text(path):
+            continue
+        try:
+            raw = ctx.read_file(path)
+        except Exception:
+            logger.exception("[%s] 读取资源失败，跳过：%s", analyzer_name, path)
+            continue
+        if not raw:
+            continue
+        if not isinstance(raw, (bytes, bytearray)):
+            logger.warning("[%s] read_file 返回非 bytes，跳过：%s", analyzer_name, path)
+            continue
+        try:
+            text = bytes(raw[:max_bytes]).decode("utf-8", errors="replace")
+        except Exception:
+            logger.exception("[%s] 解码资源失败，跳过：%s", analyzer_name, path)
+            continue
+        scanned += 1
+        corpus.append(("resource", path, text))
+    return corpus
+
+
+def iter_bounded_so_bytes(
+    ctx: "AnalysisContext",
+    analyzer_name: str,
+    paths: Iterable[str],
+    *,
+    max_bytes: int,
+    max_total_bytes: int,
+    stats: dict[str, int] | None = None,
+    budget_log_msg: str = "[%s] .so 累计读入达上限，剩余库未扫",
+) -> Iterator[tuple[str, bytes]]:
+    """逐库有界整读 ``.so``（读前查声明大小、单库上限与累计预算）。绝不抛。
+
+    ``stats`` 非 None 时写入非零覆盖缺口计数（``oversize_skipped`` / ``read_failed`` /
+    ``budget_exhausted``），由调用方决定是否落入自身字面量 meta 键。
+    """
+    budget = max_total_bytes
+    oversize = 0
+    read_failed = 0
+    budget_hit = False
+    try:
+        for path in paths:
+            if budget <= 0:
+                budget_hit = True
+                logger.info(budget_log_msg, analyzer_name)
+                break
+            try:
+                declared = ctx.declared_size(path)
+            except Exception:
+                logger.debug("[%s] 查声明大小失败：%s", analyzer_name, path, exc_info=True)
+                declared = None
+            if declared is not None and declared > max_bytes:
+                oversize += 1
+                continue
+            try:
+                data = ctx.read_file(path)
+            except Exception:
+                read_failed += 1
+                logger.debug("[%s] 读 .so 失败，跳过：%s", analyzer_name, path, exc_info=True)
+                continue
+            if not data:
+                continue
+            if len(data) > max_bytes:
+                oversize += 1
+                continue
+            budget -= len(data)
+            yield path, data
+    finally:
+        if stats is not None:
+            if oversize:
+                stats["oversize_skipped"] = oversize
+            if read_failed:
+                stats["read_failed"] = read_failed
+            if budget_hit:
+                stats["budget_exhausted"] = 1
+
+
+def match_signature_features(
+    *,
+    so_names: Iterable[str],
+    files: Iterable[str],
+    dex_prefixes: Iterable[str],
+    so_basenames: dict[str, str],
+    file_paths: list[str],
+    dex_strings: list[str],
+    snippet_max: int = 200,
+) -> list[tuple[str, str, Evidence]]:
+    """三路（.so / 特征文件 / DEX 前缀）规则特征匹配。
+
+    返回 ``[(kind, feature_tag, Evidence), ...]``，其中 ``kind`` 为 ``"so"``/``"file"``/``"dex"``，
+    顺序与各分析器原实现一致（so → file → dex）。
+    """
+    matches: list[tuple[str, str, Evidence]] = []
+
+    for so in so_names:
+        key = so.lower()
+        if key in so_basenames:
+            matches.append((
+                "so",
+                f"so:{so}",
+                Evidence(source="native", location=so_basenames[key], snippet=f"so={so}"),
+            ))
+            continue
+        if not key.endswith(".so"):
+            for base, path in so_basenames.items():
+                if base.startswith(key):
+                    matches.append((
+                        "so",
+                        f"so:{so}",
+                        Evidence(source="native", location=path, snippet=f"so~={so}"),
+                    ))
+                    break
+
+    files_list = list(files)
+    if files_list:
+        lowered_files = [(p, p.lower()) for p in file_paths]
+        for feat in files_list:
+            needle = feat.lower()
+            for orig, low in lowered_files:
+                if needle in low:
+                    matches.append((
+                        "file",
+                        f"file:{feat}",
+                        Evidence(source="resource", location=orig, snippet=f"file~={feat}"),
+                    ))
+                    break
+
+    for prefix in dex_prefixes:
+        for s in dex_strings:
+            if prefix in s:
+                matches.append((
+                    "dex",
+                    f"dex:{prefix}",
+                    Evidence(source="dex", location=prefix, snippet=truncate(s, snippet_max)),
+                ))
+                break
+
+    return matches
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +677,9 @@ def _sample_so(data: bytes, window: int) -> bytes:
         return data
     mid = n // 2
     return data[:window] + data[mid : mid + window] + data[-window:]
+
+
+sample_so_bytes = _sample_so
 
 
 def _discard(fp: "object", n: int) -> None:

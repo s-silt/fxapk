@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from fxapk.analyzers._common import parse_manifest_bool as _parse_bool
 from fxapk.core.models import AnalyzerResult
 from fxapk.core.registry import BaseAnalyzer
 from fxapk.core.runtime_diagnostics import explain_coverage
@@ -23,17 +24,6 @@ _DECLARED = (
     ("isolatedProcess", "isolated_process", "isolated"),
     ("useAppZygote", "app_zygote", "app_zygote"),
 )
-
-
-def _parse_bool(value: str | None) -> bool | None:
-    if value is None:
-        return None
-    text = value.strip().lower()
-    if text in {"true", "1"}:
-        return True
-    if text in {"false", "0"}:
-        return False
-    return None
 
 
 class RuntimeDiagnosticsAnalyzer(BaseAnalyzer):

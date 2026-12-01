@@ -15,10 +15,8 @@ import logging
 from typing import TYPE_CHECKING
 
 from fxapk.analyzers._common import (
-    TEXT_RESOURCE_PREFIXES,
-    TEXT_RESOURCE_SUFFIXES,
     collect_dex_strings,
-    is_text_resource,
+    scan_text_resources,
     truncate,
 )
 from fxapk.core import walletsecret
@@ -128,55 +126,13 @@ class WalletSecretAnalyzer(BaseAnalyzer):
 
     def _scan_resources(self, ctx: "AnalysisContext", hits: dict[str, tuple[str, str, str]]) -> dict[str, int]:
         """扫描 APK 内文本资源（H5/JS/json 配置里的助记词 / 私钥）。绝不抛。"""
-        try:
-            files = [p for p in ctx.list_files() if isinstance(p, str)]
-        except Exception:
-            logger.exception("[%s] 读取 list_files 失败", self.name)
-            return {"list_failed": 1}
-        total = 0
-        read_failed = 0
-        oversize = 0
-        budget_hit = False
-        for path in files:
-            if total >= _MAX_TOTAL_RESOURCE_BYTES:
-                # 达到总预算＝剩余资源根本没看，必须向下游暴露这个缺口。
-                budget_hit = True
-                logger.warning("[%s] 文本资源扫描达总预算，停止", self.name)
-                break
-            if not is_text_resource(
-                path, suffixes=TEXT_RESOURCE_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
-            ):
-                continue
-            try:
-                data = ctx.read_file(path)
-            except Exception:
-                # 单个资源读失败不中断扫描，但要计数——读不到 ≠ 里面没有。
-                read_failed += 1
-                logger.exception("[%s] 读取资源失败：%s", self.name, path)
-                continue
-            if not data:
-                continue  # 空文件不是覆盖缺口，静默跳过
-            if len(data) > _MAX_RESOURCE_BYTES:
-                # 超大资源被整个跳过，是覆盖缺口而非「未命中」。
-                oversize += 1
-                continue
-            total += len(data)
-            text = (
-                data.decode("utf-8", errors="replace")
-                if isinstance(data, (bytes, bytearray))
-                else str(data)
-            )
-            self._scan_text(text, "resource", path, hits)
-
-        return {
-            key: value
-            for key, value in {
-                "read_failed": read_failed,
-                "oversize_skipped": oversize,
-                "budget_exhausted": int(budget_hit),
-            }.items()
-            if value
-        }
+        return scan_text_resources(
+            ctx,
+            self.name,
+            lambda text, path: self._scan_text(text, "resource", path, hits),
+            max_bytes=_MAX_RESOURCE_BYTES,
+            max_total_bytes=_MAX_TOTAL_RESOURCE_BYTES,
+        )
 
     def _build_lead(self, value: str, kind: str, source: str, location: str) -> Lead:
         # 校验和 / 上下文门控通过 → 近乎确定，HIGH·建议调证。
