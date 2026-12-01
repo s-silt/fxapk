@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
+from fxapk.analyzers._common import parse_severity as _severity_from
 from fxapk.core.models import (
     AnalyzerResult,
     Evidence,
@@ -36,8 +37,6 @@ logger = logging.getLogger(__name__)
 # Android 标准权限的全限定前缀；规则键用短名（去前缀）匹配。
 _PERM_PREFIX = "android.permission."
 
-_SEVERITY_BY_NAME = {s.name: s for s in Severity}
-
 
 def _short_name(permission: str) -> str:
     """把权限全限定名归一为短名（最后一段）。
@@ -50,12 +49,6 @@ def _short_name(permission: str) -> str:
     if not perm:
         return ""
     return perm.rsplit(".", 1)[-1]
-
-
-def _severity_from(value: Any, fallback: Severity) -> Severity:
-    """把规则里的 severity 字符串解析为 Severity，无法判定回退。"""
-    name = str(value).strip().upper()
-    return _SEVERITY_BY_NAME.get(name, fallback)
 
 
 def _as_str_list(value: Any) -> list[str]:

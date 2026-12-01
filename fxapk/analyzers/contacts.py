@@ -25,9 +25,6 @@ from typing import TYPE_CHECKING
 
 from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.analyzers._common import (
-    DEX_TRUNCATED_META_KEY,
-)
-from fxapk.analyzers._common import (
     TEXT_RESOURCE_PREFIXES as _TEXT_PREFIXES,
 )
 from fxapk.analyzers._common import (
@@ -35,6 +32,15 @@ from fxapk.analyzers._common import (
 )
 from fxapk.analyzers._common import (
     as_str_list as _as_str_list,
+)
+from fxapk.analyzers._common import (
+    collect_dex_strings as _collect_dex_strings_shared,
+)
+from fxapk.analyzers._common import (
+    collect_file_paths as _collect_file_paths_shared,
+)
+from fxapk.analyzers._common import (
+    collect_text_resource_corpus as _collect_text_resource_corpus_shared,
 )
 from fxapk.analyzers._common import (
     is_text_resource as _is_text_resource_shared,
@@ -183,18 +189,10 @@ class ContactsAnalyzer(BaseAnalyzer):
         corpus: list[tuple[str, str, str]] = []
 
         # dex 字符串
-        try:
-            for idx, s in enumerate(ctx.dex_strings()):
-                if idx >= _MAX_DEX_STRINGS:
-                    logger.warning("[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_DEX_STRINGS)
-                    meta = getattr(result, "meta", None)
-                    if isinstance(meta, dict):
-                        meta[DEX_TRUNCATED_META_KEY] = True
-                    break
-                if isinstance(s, str) and s:
-                    corpus.append(("dex", _truncate(s), s))
-        except Exception:
-            logger.exception("[%s] 遍历 dex_strings 失败", self.name)
+        _ok, dex_strings = _collect_dex_strings_shared(
+            ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result
+        )
+        corpus.extend(("dex", _truncate(s), s) for s in dex_strings)
 
         # manifest
         try:
@@ -205,35 +203,17 @@ class ContactsAnalyzer(BaseAnalyzer):
             logger.exception("[%s] 读取 manifest_xml 失败", self.name)
 
         # 文本资源
-        try:
-            files = [p for p in ctx.list_files() if isinstance(p, str)]
-        except Exception:
-            logger.exception("[%s] 读取 list_files 失败", self.name)
-            files = []
-        scanned = 0
-        for path in files:
-            if scanned >= _MAX_RESOURCE_FILES:
-                logger.warning("[%s] 文本资源数超过上限 %d，截断扫描", self.name, _MAX_RESOURCE_FILES)
-                break
-            if not self._is_text_resource(path):
-                continue
-            try:
-                raw = ctx.read_file(path)
-            except Exception:
-                logger.exception("[%s] 读取资源失败，跳过：%s", self.name, path)
-                continue
-            if not raw:
-                continue
-            if not isinstance(raw, (bytes, bytearray)):
-                logger.warning("[%s] read_file 返回非 bytes，跳过：%s", self.name, path)
-                continue
-            try:
-                text = bytes(raw[:_MAX_RESOURCE_BYTES]).decode("utf-8", errors="replace")
-            except Exception:
-                logger.exception("[%s] 解码资源失败，跳过：%s", self.name, path)
-                continue
-            scanned += 1
-            corpus.append(("resource", path, text))
+        files = _collect_file_paths_shared(ctx, self.name)
+        corpus.extend(
+            _collect_text_resource_corpus_shared(
+                ctx,
+                self.name,
+                files,
+                max_files=_MAX_RESOURCE_FILES,
+                max_bytes=_MAX_RESOURCE_BYTES,
+                is_text=self._is_text_resource,
+            )
+        )
         return corpus
 
     @staticmethod

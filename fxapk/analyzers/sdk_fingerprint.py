@@ -43,6 +43,9 @@ from fxapk.analyzers._common import (
     collect_so_basenames as _collect_so_basenames_shared,
 )
 from fxapk.analyzers._common import (
+    match_signature_features as _match_signature_features_shared,
+)
+from fxapk.analyzers._common import (
     str_or_empty as _str_or_empty,
 )
 from fxapk.analyzers._common import (
@@ -227,51 +230,18 @@ class SdkFingerprintAnalyzer(BaseAnalyzer):
         dex_strings: list[str],
     ) -> _Hit:
         hit = _Hit(rule=rule)
-
-        # 1) .so 库名（basename 命中，大小写不敏感；容忍规则不带 .so 后缀 / 写库名前缀）
-        for so in rule.so_names:
-            key = so.lower()
-            if key in so_basenames:
-                hit.evidences.append(
-                    Evidence(source="native", location=so_basenames[key], snippet=f"so={so}")
-                )
-                hit.matched_features.append(f"so:{so}")
-                hit.matched_kinds.add("so")
-                continue
-            if not key.endswith(".so"):
-                for base, path in so_basenames.items():
-                    if base.startswith(key):
-                        hit.evidences.append(
-                            Evidence(source="native", location=path, snippet=f"so~={so}")
-                        )
-                        hit.matched_features.append(f"so:{so}")
-                        hit.matched_kinds.add("so")
-                        break
-
-        # 2) 特征文件（路径子串匹配，大小写不敏感）
-        lowered_files = [(p, p.lower()) for p in file_paths]
-        for feat in rule.files:
-            needle = feat.lower()
-            for orig, low in lowered_files:
-                if needle in low:
-                    hit.evidences.append(
-                        Evidence(source="resource", location=orig, snippet=f"file~={feat}")
-                    )
-                    hit.matched_features.append(f"file:{feat}")
-                    hit.matched_kinds.add("file")
-                    break
-
-        # 3) DEX 类前缀 / 字符串特征（子串匹配，大小写敏感保留原样）
-        for prefix in rule.dex_prefixes:
-            for s in dex_strings:
-                if prefix in s:
-                    hit.evidences.append(
-                        Evidence(source="dex", location=prefix, snippet=_truncate(s))
-                    )
-                    hit.matched_features.append(f"dex:{prefix}")
-                    hit.matched_kinds.add("dex")
-                    break
-
+        for kind, tag, ev in _match_signature_features_shared(
+            so_names=rule.so_names,
+            files=rule.files,
+            dex_prefixes=rule.dex_prefixes,
+            so_basenames=so_basenames,
+            file_paths=file_paths,
+            dex_strings=dex_strings,
+            snippet_max=_SNIPPET_MAX,
+        ):
+            hit.evidences.append(ev)
+            hit.matched_features.append(tag)
+            hit.matched_kinds.add(kind)
         return hit
 
     # ------------------------------------------------------------------

@@ -45,6 +45,9 @@ from fxapk.analyzers._common import (
     collect_so_basenames as _collect_so_basenames_shared,
 )
 from fxapk.analyzers._common import (
+    match_signature_features as _match_signature_features_shared,
+)
+from fxapk.analyzers._common import (
     str_or_empty as _str_or_empty,
 )
 from fxapk.analyzers._common import (
@@ -614,54 +617,21 @@ class PackingAnalyzer(BaseAnalyzer):
         dex_strings: list[str],
     ) -> _Hit:
         hit = _Hit(rule=rule)
-
-        # 1) .so 库名（basename 精确匹配，大小写不敏感）→ 强证据
-        for so in rule.so_names:
-            key = so.lower()
-            # 精确 basename 命中
-            if key in so_basenames:
-                ev = Evidence(source="native", location=so_basenames[key], snippet=f"so={so}")
-                hit.evidences.append(ev)
+        for kind, tag, ev in _match_signature_features_shared(
+            so_names=rule.so_names,
+            files=rule.files,
+            dex_prefixes=rule.dex_prefixes,
+            so_basenames=so_basenames,
+            file_paths=file_paths,
+            dex_strings=dex_strings,
+            snippet_max=_SNIPPET_MAX,
+        ):
+            hit.evidences.append(ev)
+            if kind == "dex":
+                hit.weak_evidences.append(ev)
+            else:
                 hit.strong_evidences.append(ev)
-                hit.matched_features.append(f"so:{so}")
-                continue
-            # 容忍规则写不带 .so 后缀 / 库名为前缀（如 libnllvm* / libsgmainso*）的情况
-            if not key.endswith(".so"):
-                for base, path in so_basenames.items():
-                    if base.startswith(key):
-                        ev = Evidence(source="native", location=path, snippet=f"so~={so}")
-                        hit.evidences.append(ev)
-                        hit.strong_evidences.append(ev)
-                        hit.matched_features.append(f"so:{so}")
-                        break
-
-        # 2) 特征文件（路径子串匹配，大小写不敏感）→ 强证据
-        lowered_files = [(p, p.lower()) for p in file_paths]
-        for feat in rule.files:
-            needle = feat.lower()
-            for orig, low in lowered_files:
-                if needle in low:
-                    ev = Evidence(source="resource", location=orig, snippet=f"file~={feat}")
-                    hit.evidences.append(ev)
-                    hit.strong_evidences.append(ev)
-                    hit.matched_features.append(f"file:{feat}")
-                    break
-
-        # 3) DEX 类前缀/字符串特征（子串匹配，大小写敏感保留原样）→ 弱证据
-        #    可能只是内嵌加固名词表字符串，单独不足以判已加固。
-        for prefix in rule.dex_prefixes:
-            for s in dex_strings:
-                if prefix in s:
-                    ev = Evidence(
-                        source="dex",
-                        location=prefix,
-                        snippet=_truncate(s),
-                    )
-                    hit.evidences.append(ev)
-                    hit.weak_evidences.append(ev)
-                    hit.matched_features.append(f"dex:{prefix}")
-                    break
-
+            hit.matched_features.append(tag)
         return hit
 
     # ------------------------------------------------------------------

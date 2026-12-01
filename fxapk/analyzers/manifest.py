@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 from typing import TYPE_CHECKING, Any
 
+from fxapk.analyzers._common import parse_manifest_bool as _parse_bool
 from fxapk.core.models import (
     FINDING_KIND_OBSERVATION,
     AnalyzerResult,
@@ -46,18 +47,6 @@ _SEVERITY_BY_NAME = {s.name: s for s in Severity}
 _XPOSED_META_NAMES = frozenset(
     {"xposedmodule", "xposedminversion", "xposeddescription", "xposedscope"}
 )
-
-
-def _parse_bool(value: str | None) -> bool | None:
-    """把 Android manifest 的布尔属性字符串解析为 bool；无法判定返回 None。"""
-    if value is None:
-        return None
-    v = value.strip().lower()
-    if v in ("true", "1"):
-        return True
-    if v in ("false", "0"):
-        return False
-    return None
 
 
 def _parse_int(value: str | None) -> int | None:

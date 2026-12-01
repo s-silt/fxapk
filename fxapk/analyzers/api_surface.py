@@ -38,6 +38,7 @@ from fxapk.analyzers._common import (
     app_so_paths,
     collect_dex_strings,
     is_text_resource,
+    iter_bounded_so_bytes,
 )
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer
@@ -503,37 +504,16 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
         （``_MAX_TOTAL_SO_BYTES``）+ 读前查声明大小 三重有界，防超大/zip-bomb .so 撑爆内存。
         直接在字节上跑路径正则（不先抽全部 ASCII 串），只产出路径本身、内存 O(命中数)。
         """
-        budget = _MAX_TOTAL_SO_BYTES
-        oversize = 0
-        read_failed = 0
-        budget_hit = False
-        for path in app_so_paths(ctx, self.name, max_libs=_MAX_LIBS):
-            if budget <= 0:
-                # ★这条 docstring 早写着「本次未命中不等于样本无此接口」——现在把它落成数据，
-                #   否则 api_surface 的空接口面与「样本确实没有接口」在报告里完全同形。
-                budget_hit = True
-                logger.info("[%s] .so 累计读入达上限，剩余库未扫——本次未命中不等于样本无此接口", self.name)
-                break
-            try:
-                declared = ctx.declared_size(path)
-            except Exception:
-                logger.debug("[%s] 查声明大小失败：%s", self.name, path, exc_info=True)
-                declared = None
-            if declared is not None and declared > _MAX_SO_BYTES:
-                oversize += 1
-                continue  # 超大库不读、不膨胀进内存
-            try:
-                data = ctx.read_file(path)
-            except Exception:
-                read_failed += 1
-                logger.debug("[%s] 读 .so 失败，跳过：%s", self.name, path, exc_info=True)
-                continue
-            if not data:
-                continue  # 空库不是覆盖缺口
-            if len(data) > _MAX_SO_BYTES:
-                oversize += 1
-                continue
-            budget -= len(data)
+        stats: dict[str, int] = {}
+        for _path, data in iter_bounded_so_bytes(
+            ctx,
+            self.name,
+            app_so_paths(ctx, self.name, max_libs=_MAX_LIBS),
+            max_bytes=_MAX_SO_BYTES,
+            max_total_bytes=_MAX_TOTAL_SO_BYTES,
+            stats=stats,
+            budget_log_msg="[%s] .so 累计读入达上限，剩余库未扫——本次未命中不等于样本无此接口",
+        ):
             for m in _PATH_RE_BYTES.findall(data):
                 try:
                     raw.setdefault(m.decode("ascii"), set()).add("native")
@@ -542,11 +522,11 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
 
         # 覆盖缺口落进 meta：空接口面必须能区分「样本确实没有」与「没扫全」。
         # 键名写字面量而非动态拼——meta_scan 契约要求写入静态可核（见 core/coverage.py）。
-        if oversize:
-            result.meta["api_surface_native_oversize_skipped"] = oversize
-        if read_failed:
-            result.meta["api_surface_native_read_failed"] = read_failed
-        if budget_hit:
+        if stats.get("oversize_skipped"):
+            result.meta["api_surface_native_oversize_skipped"] = stats["oversize_skipped"]
+        if stats.get("read_failed"):
+            result.meta["api_surface_native_read_failed"] = stats["read_failed"]
+        if stats.get("budget_exhausted"):
             result.meta["api_surface_native_budget_exhausted"] = 1
 
     def _scan_assets(

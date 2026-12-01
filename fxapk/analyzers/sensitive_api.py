@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.analyzers._common import collect_dex_strings as _collect_dex_strings
+from fxapk.analyzers._common import parse_severity as _severity_from
 from fxapk.analyzers._common import str_or_empty as _str_or_empty
 from fxapk.core.models import AnalyzerResult, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer, load_rules
@@ -57,14 +58,6 @@ _DOWNGRADE = {
     Severity.LOW: Severity.INFO,
     Severity.INFO: Severity.INFO,
 }
-
-_SEVERITY_BY_NAME = {s.name: s for s in Severity}
-
-
-def _severity_from(value: Any, fallback: Severity) -> Severity:
-    name = str(value).strip().upper()
-    return _SEVERITY_BY_NAME.get(name, fallback)
-
 
 def _is_ident_char(c: str) -> bool:
     return c.isalnum() or c == "_"

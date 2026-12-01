@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 
@@ -59,6 +60,20 @@ def _cap_body(resp: requests.Response, max_bytes: int) -> requests.Response:
     return resp
 
 
+def _capped_request(
+    sender: Callable[..., requests.Response],
+    url: str | bytes,
+    **kwargs: Any,
+) -> requests.Response:
+    """限速槽 + 流式响应体硬上限的共用请求包装。"""
+    kwargs.setdefault("stream", True)
+    with request_slot(url, allow_redirects=kwargs.get("allow_redirects", True)) as slot:
+        response = sender(url, **kwargs)
+        if slot is not None:
+            slot.observe(response)
+        return _cap_body(response, _MAX_RESPONSE_BYTES)
+
+
 class CappedSession(requests.Session):
     """requests.Session：GET/POST 响应体流式读取并硬限 _MAX_RESPONSE_BYTES（default session 用它，
     注入的假 session 不受影响）。
@@ -68,40 +83,20 @@ class CappedSession(requests.Session):
     """
 
     def get(self, url: str | bytes, **kwargs: Any) -> requests.Response:  # type: ignore[override]
-        kwargs.setdefault("stream", True)
-        with request_slot(url, allow_redirects=kwargs.get("allow_redirects", True)) as slot:
-            response = super().get(url, **kwargs)
-            if slot is not None:
-                slot.observe(response)
-            return _cap_body(response, _MAX_RESPONSE_BYTES)
+        return _capped_request(super().get, url, **kwargs)
 
     def post(self, url: str | bytes, **kwargs: Any) -> requests.Response:  # type: ignore[override]
-        kwargs.setdefault("stream", True)
-        with request_slot(url, allow_redirects=kwargs.get("allow_redirects", True)) as slot:
-            response = super().post(url, **kwargs)
-            if slot is not None:
-                slot.observe(response)
-            return _cap_body(response, _MAX_RESPONSE_BYTES)
+        return _capped_request(super().post, url, **kwargs)
 
 
 def capped_get(url: str, **kwargs: Any) -> requests.Response:
     """requests.get 的有界替身：body 超 _MAX_RESPONSE_BYTES 即中止（用于不走共享 session 的直连富化器）。"""
-    kwargs.setdefault("stream", True)
-    with request_slot(url, allow_redirects=kwargs.get("allow_redirects", True)) as slot:
-        response = requests.get(url, **kwargs)
-        if slot is not None:
-            slot.observe(response)
-        return _cap_body(response, _MAX_RESPONSE_BYTES)
+    return _capped_request(requests.get, url, **kwargs)
 
 
 def capped_post(url: str, **kwargs: Any) -> requests.Response:
     """requests.post 的有界替身：body 超 _MAX_RESPONSE_BYTES 即中止（明文 ip-api /batch 等 POST 源用）。"""
-    kwargs.setdefault("stream", True)
-    with request_slot(url, allow_redirects=kwargs.get("allow_redirects", True)) as slot:
-        response = requests.post(url, **kwargs)
-        if slot is not None:
-            slot.observe(response)
-        return _cap_body(response, _MAX_RESPONSE_BYTES)
+    return _capped_request(requests.post, url, **kwargs)
 
 
 class _CappedRequests:
