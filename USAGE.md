@@ -61,6 +61,8 @@
 
 在 JSON 报告的 `meta.file_read_visibility` 中，`reason: decompression_budget` 表示累计解压预算已用完，该文件未读取。这不是文件损坏，也不是“未发现”；以 `visibility` 中对应来源的状态为准。部分隔离读取失败还会带一项可选的 `diagnostic`，旧报告没有该项也正常。`digest` 和 HTML 只为已判为部分可见的来源显示预算跳过文件数，不显示路径。计数只含开始读取前因累计预算耗尽而跳过的文件；读取过程中才触及解压上限（`actual_decompression_limit`）的文件不计入。若报告因裁剪而沿用某来源的历史快照，则保留历史说明，不用剩余明细重算这个计数。只读取已保存报告时也保留已有计数；只有重新评估该来源时才按当前明细更新。
 
+有界离线 UniApp/DCloud 分析器只读取 `assets/apps/__UNI__*/www/` 下的 `manifest.json`、`app-service.js`、`__uniappservice.html`，受文件数、单文件字节与总字节预算约束；敏感键子树不采集，URL 路径中的疑似密钥段脱敏；超预算、读取失败或加密内容记为显式覆盖缺口。离线厂商调证受理目录 `fxapk/rules/provider_subpoena_catalog.yaml` 将受理参考分为「已核验官方」（含核验日期、不含链接）与「未核实线索」两类，文书附录仅对归属链已正向观测的边缘/托管角色附对应取证清单，未观测时不作认定。来源可见性采用声明式规则与单调最坏缺口归约，无任何信号记为 `unknown`（未评估），后续观察不抹掉前置缺口。
+
 ## 比较两份报告
 
 `fxapk diff old.json new.json` 只比较两份已保存报告，不重新分析 APK。线索、端点和发现各有一个 `comparison`。先看它的 `status`，再看 `added`、`removed` 或 `changed`：
@@ -165,6 +167,7 @@ Hunter 默认在搜索前读取账户免费余额并在本机账本（`~/.fxapk/
   不冒充 Origin。法律渠道与历史关系仍需核实，ASN/RDAP/承载/CDN 不证明 App 运营者。
   `digest.closure.request_targets` 是有界摘要，正式判断回查完整 closure 和逐来源回执。
 - 离线规则覆盖包含固定版本 PSL（`===BEGIN PRIVATE DOMAINS===` 私有后缀离线标注，单独适用 MPL-2.0）与 cdncheck 风格的离线校验覆盖（仅用于佐证本地维护的阿里云/腾讯云规范 CDN 事实，不包含生成的 IP/CIDR 列表），详见 [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md)。本地 CDN 边缘或租户提示仅作归属线索，不等于源站（Origin）。
+- 被动路由富化器 `bgp_topology` 仅对 IP 端点查询 RIPEstat 与 PeeringDB（每端点最多 14 次请求，`--offline` 下不运行），须为两个 origin 显式配置 `FXAPK_HTTP_RATE_LIMITS` 才启用；结果投影为独立的 `network_topology` 层，不进五层归属或闭环门控（读法见下方[阶段间证据契约与四种状态](#阶段间证据契约与四种状态)）。
 - 被动 JA4 仅从已完整录制的 ClientHello 计算，在语料库中仅构成弱共享线索，不能据此认定为同一运营者或同一主体。
 
 ## JADX 索引
@@ -194,7 +197,8 @@ Java 主扫描、持久索引和查询源快照的覆盖各自独立：分别看
 - `corpus migrate-catalog` 把旧 `manifest.case_id` 迁到 `catalog.jsonl`：先 dry-run，再 `--apply`。**迁移不可回滚，`--apply` 前整目录备份**——`corpus restore` 恢复的 manifest 会被 catalog 立刻重新物化，手删 `catalog.jsonl` 则整库 fail-closed。
 - `corpus regress` 把旧报告的缺失值或 `null` 视为未求值。结构异常单列计数，即使另一版报告不可读，也不把异常当作可见性结论发生变化的证据；默认仅列有变化的样本，用 `--all` 可查看其他样本哪一版异常。新版求值不再可用（缺失或结构异常）仍需复核。缺少受限主张列表不等于显式空列表；报告原始内容不变。若已保存的 Java 全量声明与可核验的 JADX 截断回执冲突，回归比较与 HTML/digest 一样保留受限主张；索引仍记录保存时的指纹。
 - `corpus reconcile` 默认只读列计划；`--apply` 只新增不可变报告或并入案件关联，字节冲突、隔离记录或包哈希变化非零退出。Phase 2 始终消费精确 package 哈希。
-- 被动 JA4 命中属于弱语料共享线索，不能据此直接判定同一主体。若需向本机 MCP 宿主只读暴露语料库，见下方可选 `fxapk-mcp` 插件说明（启动时显式指定 `--corpus-root`，无联网、无写入，未包含在基础发行包中）。
+- 语料库查询分流：`load_materialized_manifest` 默认以 `DERIVED_INDEX_MIN_ROWS=256` 为阈值——小库直接在内存中流式读取权威 `manifest.jsonl` 与 `catalog.jsonl`（避免每次调用的 SQLite/WAL 与目录 ACL 开销），大库在受支持的 SQLite 版本上使用 WAL 派生索引；50 行与 1,000 行语料库已验证输出逐字节一致。由于小规模 CLI 耗时结果参差，不宣称全局端到端加速。
+- 被动 JA4 命中属于弱语料共享线索，不能据此直接判定同一主体。若需向本机 MCP 宿主只读暴露语料库，见下方可选 `fxapk-mcp` 插件说明（启动时显式指定 `--corpus-root`，无联网、无写入，零写入核验复用既有派生索引并可回退权威 JSONL；正式 PyPI 不包含可选插件）。
 
 ## 阶段间证据契约与四种状态
 
@@ -272,7 +276,7 @@ git config core.hooksPath .githooks
 
 hook 扫 staged 新增行，默认阻断疑似真实 IP、凭据、案件人名、联系方式、二开包名、无理由及批量豁免。行内例外须写 `leak-scan:` + `allow` + 逐行理由。已有提交用 `fxapk leak-scan --base origin/master --strict` 核对整个候选 diff。测试数据优先用保留段 `192.0.2.0/24`、`198.51.100.0/24`、`203.0.113.0/24`、`2001:db8::/32`、`example.com`；无法用保留值触发时用 mock 或有理由的合成夹具。真实地址推上去就收不回来。
 
-代码行为变更本地过 `python -m ruff check fxapk tests`、`python -m pyright fxapk`、`python -m pytest -q`。
+代码行为变更本地过 `python -m ruff check fxapk tests`、`python -m pyright fxapk`、`python -m pytest -q`（`dev` extra 包含 `hypothesis` 与 `z3-solver`，用于运行确定性属性测试与 Z3 形式化不变量交叉校验）。
 
 ## 合规边界
 
@@ -310,8 +314,8 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 
 ## 可选 Hermes 与本地 MCP 插件
 
-- `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`，未包含在基础发行包中，安装与边界见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
-- `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 5 个只读查询工具，无网络监听、无写操作，未包含在基础发行包中，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
+- `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`；不发布到 PyPI（无普通 PyPI 安装命令），已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练范围（7 包 / 14 归档 + `SHA256SUMS.txt`，尚未打标签正式发布；可按其 README 源码安装或待正式发版后从 Release 附件 wheel 安装），细节见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
+- `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 5 个只读查询工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`），无网络监听、无写操作，并通过独立校验在 `mode=ro&immutable=1` 下零写入复用既有已完成 checkpoint 的派生 SQLite 索引（缺证明、存在 WAL/SHM/journal 旁文件或任意不一致时透明回退权威 JSONL）。建议搭配同源匹配的 2.2.0 核心以使用全部 5 个工具（在 2.1.0 核心上 `provider_roles` 返回 `unavailable`）。不发布到 PyPI，已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练范围（尚未打标签正式发布），安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
 
 ## License
 

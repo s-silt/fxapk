@@ -10,13 +10,14 @@
 4. `core/closure`、`provider_review`：证据层与服务商角色核验；资源持有者、BGP、承载、CDN、运营主体不混同
 5. `core/phase2`：不可变包清单、覆盖审计、运行历史、冲突复核、报告前材料组合
 6. `commands`：参数和输出适配；报告渲染不反向决定证据是否成立
-7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（5 个只读工具、无网络监听、无写入）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
+7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（5 个只读工具、无网络监听、无写入；仅在通过权威 JSONL+catalog 独立核验、逐行认证且无 WAL/SHM/journal 旁文件时以 `mode=ro&immutable=1` 只读复用既有已完成 checkpoint 的派生 SQLite 索引，否则透明回退权威 JSONL；建议搭配同源匹配的 2.2.0 核心以使 `provider_roles` 可用）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
 
 层级 AST 守卫覆盖采集层反向依赖。`run_review` 是纯数据审阅，`preparation` 负责组合；`json_io` 不接受证据身份、不做包 PASS，哈希核验由证据层负责。
 
 内部模块化拆分保持原对外符号再导出与单向依赖：
-- `core/coverage_lattice`：类型化阶段回执（`StageReceipt`）与单调最坏缺口 `join`（`INPUT_GAP_RANK`：`partial < unavailable`；`STEP_GAP_RANK`：`skipped < error`；同级非零缺口保留较早回执），供 `core/pipeline`、`core/visibility`、`dynamic/merge` 复用，防止后段成功抹掉前段缺口。
+- `core/coverage_lattice`：类型化阶段回执（`StageReceipt`）与单调最坏缺口 `join`（`INPUT_GAP_RANK`：`partial < unavailable`；`STEP_GAP_RANK`：`skipped < error`；同级非零缺口保留较早回执），供 `core/pipeline`、`core/visibility`（含声明式来源可见性规则表，无信号记 `unknown`）、`dynamic/merge` 复用，防止后段成功抹掉前段缺口。
 - `core/jadx_ast`：可选 `tree-sitter` / `tree-sitter-java`（`jadx` extra，校验支持版本区间）Java AST 声明与调用提取后端，受每字节节点预算约束；不可用、含 `ERROR`/`MISSING` 或超预算时返回 `None` 并退回既有正则路径。
+- 离线资源与语料库边界：有界离线 UniApp/DCloud 分析器只读 `assets/apps/__UNI__*/www/` 约定文件并跳过敏感子树；离线厂商调证受理目录（`rules/provider_subpoena_catalog.yaml`）仅对正向观测角色附固定取证清单；证据归档重复索引项返回结构化错误，Phase-1 路径校验拒绝 `..` 父目录段；`core/corpus.load_materialized_manifest` 按 `DERIVED_INDEX_MIN_ROWS=256` 在流式读取 JSONL+catalog 与 SQLite WAL 派生索引之间确定性分流（50/1,000 行语料库验证逐字节一致；小规模 CLI 耗时参差，不宣称全局加速）。
 - 动态与核心内部辅助模块：`dynamic/_pcap_wire`（离线 pcap/pcapng 帧迭代、链路/IP/L4 头解析与 ClientHello JA4 提取，纯标准库叶子，经 `pcap_ingest` 再导出）、`dynamic/_pcap_attribution`（按 UID 归因三态映射 PCAP 证据来源，仅依赖 `runtime_evidence`，经 `pcap_ingest` 再导出）、`dynamic/_capture_procs`（本地路径 ASCII 检查等辅助，经 `capture` 再导出）、`dynamic/_capture_quality`（基于流/MITM/归因与 `runtime_variant` 构建严格业务证据质量，经 `capture` 再导出）、`dynamic/_merge_decrypt`（信封解析辅助，经 `merge` 再导出）、`core/_corpus_verify`（只读语料库存证哈希五档校验，经 `corpus` 再导出）、`commands/_shared`（`analyze` 与 `analyze-web` 共用格式解析、报告写出、`.sha256` 旁文件与退出码，消除 `commands/web` 对 `fxapk.cli` 的反向导入并由 `fxapk.cli` 再导出）。
 
 ## 证据存储
@@ -61,6 +62,6 @@
 
 ## 验收状态
 
-测试在 HTTP 目标层拒绝外网；wheel 校验用隔离解释器；发布标签须与产物版本一致。完整 CI、公开推送和真机增量验收是独立状态，不以局部通过代替。
+测试在 HTTP 目标层拒绝外网；wheel 校验用隔离解释器；发布标签须与产物版本一致。CI 同时覆盖确定性 Hypothesis 属性测试、Z3 形式化不变量交叉校验、锁定的 Linux 进程所有权核验，以及覆盖计划中 2.2.0 全部 7 个发行包共 14 份归档与 `SHA256SUMS.txt` 的无发布证据演练（`release-evidence-check.yml`，仅上传与回读清单，不发布也不打标签；正式 PyPI 仍仅发布核心包）。完整 CI、公开推送和真机增量验收是独立状态，不以局部通过代替。
 
 以下边界不能用代码测试宣称完成：厂商加固均可脱壳、所有密文可解、所有网址可执行 JS、服务端账户全局积分上限、Hunter 免费积分防付费扣款、第三方中转全部兼容、真实 Android WebView 同窗口采集、Linux 上 Ghidra 分析抽出的 ELF，以及真实主体调证落实。代码发布不变更用户账户或设备权限。
