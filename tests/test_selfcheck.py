@@ -10,6 +10,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
+import click
 import pytest
 from typer.testing import CliRunner
 
@@ -105,7 +106,7 @@ def test_cli_selfcheck_help_documents_offline_and_no_probe_behavior() -> None:
     ]
     res = runner.invoke(cli.app, ["selfcheck", "--help"])
     assert res.exit_code == 0
-    normalized = " ".join(res.output.split())
+    normalized = " ".join(click.unstyle(res.stdout).split())
     assert "--offline" in normalized
     assert "--no-probe" in normalized
     assert "零网络/设备副作用" in normalized or "零出网" in normalized
