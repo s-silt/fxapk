@@ -257,3 +257,60 @@ def test_register_plugin_clis_and_web_supplement_share_rea_opt_in(monkeypatch, o
         assert calls == {"load": 0, "register": 0, "run": 0}
         assert _plugin() == (None, "plugin_unavailable")
         assert calls == {"load": 0, "register": 0, "run": 0}
+
+
+@pytest.mark.parametrize(("argv", "expected"), [
+    (["--version"], frozenset()),
+    (["--version-verbose"], frozenset()),
+    (["digest", "r.json"], frozenset()),
+    (["case", "--help"], frozenset()),
+    (["ui", "snapshot"], frozenset({"android_ui"})),
+    (["flutter", "--help"], frozenset({"flutter"})),
+    (["rea", "capabilities"], frozenset({"rea"})),
+    (["--help"], None),
+    ([], None),
+    (["hermes", "x"], None),
+])
+def test_plugins_for_argv_selects_only_relevant_plugin(argv, expected) -> None:
+    assert registry.plugins_for_argv(argv, {"digest", "case"}) == expected
+
+
+def test_named_discovery_never_loads_or_reports_other_plugins(monkeypatch) -> None:
+    loaded: list[bool] = []
+    flutter_plugin = SimpleNamespace(name="flutter", api_version="1", register_cli=lambda app: None)
+    flutter = SimpleNamespace(
+        name="flutter", value="fxapk_flutter.plugin:plugin_factory",
+        dist=SimpleNamespace(metadata={"Name": "fxapk-flutter"}), load=lambda: lambda: flutter_plugin,
+    )
+    monkeypatch.setattr(registry, "_entry_points", lambda: [_trusted_entry(loaded=loaded), flutter])
+
+    plugins, statuses = registry.discover_plugins({"flutter"})
+
+    assert plugins == [flutter_plugin]
+    assert statuses == [{"name": "flutter", "status": "ok", "reason": ""}]
+    assert loaded == []
+
+
+def test_empty_selection_skips_entry_point_discovery(monkeypatch) -> None:
+    def forbidden():
+        raise AssertionError("discovery must not run")
+    monkeypatch.setattr(registry, "_entry_points", forbidden)
+
+    assert registry.register_plugin_clis(object(), frozenset()) == []
+
+
+@pytest.mark.parametrize("optin", [None, "1"])
+def test_rea_command_selection_keeps_opt_in_guard(monkeypatch, optin) -> None:
+    loaded: list[bool] = []
+
+    def fake_load():
+        loaded.append(True)
+        return lambda: SimpleNamespace(name="rea", api_version="1", register_cli=lambda app: None)
+
+    monkeypatch.setattr(registry, "_entry_points", lambda: [_rea_entry(fake_load)])
+    _set_rea_optin(monkeypatch, optin)
+
+    _plugins, statuses = registry.discover_plugins(registry.plugins_for_argv(["rea", "x"], set()))
+
+    assert loaded == ([True] if optin == "1" else [])
+    assert statuses[0]["status"] == ("ok" if optin == "1" else "disabled")

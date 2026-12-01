@@ -118,29 +118,32 @@ try:
 except SystemExit as exc:
     exit_code = 0 if exc.code is None else int(exc.code)
 
-assert "fxapk.plugins" in selected_groups
+scope = "none" if cli_args == ["--version"] else "flutter" if cli_args[:1] == ["flutter"] else "all"
+assert ("fxapk.plugins" in selected_groups) == (scope != "none")
 assert not blocked_http
 assert "requests" not in sys.modules
 assert "fxapk.config.fetch" not in sys.modules
 statuses = cli._PLUGIN_CLI_STATUS
 assert MARKER not in json.dumps(statuses)
-expected = [
-    {
+expected = []
+if scope != "none":
+    expected.append({
         "name": "flutter",
         "status": "unavailable" if mode == "bad_api_version" else "ok",
         "reason": "ValueError" if mode == "bad_api_version" else "",
-    },
-    {"name": "rea", "status": "disabled", "reason": "rea_opt_in_required"},
-]
-if failure != "absent":
+    })
+if scope == "all":
+    expected.append({"name": "rea", "status": "disabled", "reason": "rea_opt_in_required"})
+broken = scope == "all" and failure != "absent"
+if broken:
     reason = "ModuleNotFoundError" if failure.endswith("_dependency") else "RuntimeError"
     expected.insert(0, {"name": "android_ui", "status": "unavailable", "reason": reason})
 assert statuses == expected
 assert calls == {
-    "broken_load": int(failure != "absent"),
-    "broken_factory": int(failure not in ("absent", "load_dependency")),
-    "broken_register": int(failure == "register_failure"),
-    "healthy_register": int(mode != "bad_api_version"),
+    "broken_load": int(broken),
+    "broken_factory": int(broken and failure != "load_dependency"),
+    "broken_register": int(broken and failure == "register_failure"),
+    "healthy_register": int(scope != "none" and mode != "bad_api_version"),
     "smoke_ran": int(mode == "healthy_registered" and cli_args[:2] == ["flutter", "smoke"]),
     "rea_load": 0,
 }
@@ -163,7 +166,7 @@ def _run_cli_subprocess(tmp_path: Path, mode: str, failure: str, cli_args: list[
     )
 
 
-@pytest.mark.parametrize("cli_args", [["--version"], ["flutter", "smoke", "--tag", "synthetic-ok"]])
+@pytest.mark.parametrize("cli_args", [["--version"], ["--help"], ["flutter", "smoke", "--tag", "synthetic-ok"]])
 @pytest.mark.parametrize("failure", ["absent", "load_dependency", "factory_dependency", "factory_failure", "register_failure"])
 def test_fresh_cli_keeps_stable_stdout_and_healthy_sibling_when_peer_fails(
     tmp_path: Path, cli_args: list[str], failure: str,
@@ -177,6 +180,8 @@ def test_fresh_cli_keeps_stable_stdout_and_healthy_sibling_when_peer_fails(
     assert "Traceback" not in result.stdout
     if cli_args == ["--version"]:
         assert result.stdout.strip() != ""
+    elif cli_args == ["--help"]:
+        assert "flutter" in result.stdout
     else:
         assert result.stdout == "flutter-smoke:synthetic-ok\n"
     assert list(tmp_path.iterdir()) == []
