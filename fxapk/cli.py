@@ -1427,7 +1427,11 @@ def digest(
         try:
             raw = read_text_bounded(report_json, REPORT_JSON_MAX_BYTES)
         except FileNotFoundError:
-            typer.echo(f"错误：找不到报告文件：{report_json}", err=True)
+            typer.echo(
+                f"错误：找不到报告文件：{report_json}。"
+                "下一步（离线）：请核对 report.json 路径，或先运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
+                err=True,
+            )
             raise typer.Exit(code=1) from None
         except BoundedJsonError as exc:
             typer.echo(f"错误：读取报告文件失败：{report_json}（{safe_exception_text(exc)}）", err=True)
@@ -1439,11 +1443,19 @@ def digest(
         try:
             report = loads_bounded(raw)
         except (ValueError, UnicodeDecodeError) as exc:
-            typer.echo(f"错误：报告 JSON 解析失败：{report_json}（{safe_exception_text(exc)}）", err=True)
+            typer.echo(
+                f"错误：报告 JSON 解析失败：{report_json}（{safe_exception_text(exc)}）。"
+                "下一步（离线）：请检查报告文件是否为完整的 UTF-8 JSON，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
+                err=True,
+            )
             raise typer.Exit(code=1) from exc
 
         if not isinstance(report, dict):
-            typer.echo("错误：报告 JSON 必须为对象", err=True)
+            typer.echo(
+                "错误：报告 JSON 必须为对象。"
+                "下一步（离线）：请传入 fxapk 产出的顶层 JSON 对象报告，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
+                err=True,
+            )
             raise typer.Exit(code=1)
 
         _warn_report_revision(report)
@@ -1462,20 +1474,32 @@ def digest(
 @app.command()
 def selfcheck(
     online: bool = typer.Option(
-        True, "--online/--offline", help="是否探测联网富化就绪度。"
+        True,
+        "--online/--offline",
+        help="是否允许联网与设备探测；--offline 跳过全部出网与 adb 设备探测（仅本机静态检查，零网络/设备副作用）。",
     ),
     probe: bool = typer.Option(
-        True, "--probe/--no-probe", help="是否实际发起网络探测；--no-probe 只看配置。"
+        True,
+        "--probe/--no-probe",
+        help="是否发起主动网络与 adb 设备探测；--no-probe 跳过全部出网与设备探测，仅做本机静态检查。",
     ),
 ) -> None:
     """自检诊断：逐项报告**哪个能力通 / 不通 / 怎么修**，输出稳定 JSON（供任意 AI agent 驱动前自检）。
 
-    覆盖：核心、可选依赖（解密 cryptography）、外部工具（jadx/adb）、动态（frida/mitmproxy/设备）、
-    联网富化。每项给 status（ok/missing/disabled/unreachable）+ 一句话修复指引。绝不抛。
+    覆盖：核心、版本、可选依赖（解密 cryptography）、可选 Python extras（extra:jadx/review/pcap/ml，
+    仅检查元数据存在性，不校验版本约束且不导入运行时）、外部工具（jadx/adb）、动态（frida/mitmproxy/设备）、
+    联网富化、富化凭据存在性（绝不回显值）与 6 个可选插件静态元数据清单（不导入插件运行时）。
+    默认 --online --probe 会做网络连通性与 adb 设备探测；传入 --offline 或 --no-probe 时零出网、
+    零 adb/设备请求（online-enrichment 与 device 均报 disabled）。每项给 status + 一句话修复指引。绝不抛。
     """
-    from fxapk.selfcheck import run_selfcheck
+    from fxapk import selfcheck as _selfcheck
 
-    _echo_pretty_json(run_selfcheck(online=online, probe_network=probe))
+    payload = _selfcheck.run_selfcheck(
+        online=online,
+        probe_network=probe,
+        _static_inventory=True,
+    )
+    _echo_pretty_json(payload)
 
 
 @app.command()
@@ -1521,6 +1545,14 @@ def letters(
         except (ValueError, UnicodeDecodeError) as exc:
             typer.echo(f"错误：报告 JSON 解析失败：{report_json}（{safe_exception_text(exc)}）", err=True)
             raise typer.Exit(code=1) from exc
+
+        if not isinstance(report, dict):
+            typer.echo(
+                "错误：报告 JSON 必须为对象。"
+                "下一步（离线）：请传入 fxapk 产出的顶层 JSON 对象报告，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
+                err=True,
+            )
+            raise typer.Exit(code=1)
 
         _warn_report_revision(report)
 

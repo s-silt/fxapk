@@ -7,25 +7,68 @@ agent 据此决定走哪条路 / 提示用户装什么，而非试错。纯结�
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
 import logging
+import os
+import re
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# status 取值：ok（就绪）| missing（可选能力未装）| disabled（未配置/未开启）| unreachable（配了但连不上）。
+# status 取值：ok（就绪）| missing（可选能力未装）| disabled（未配置/未开启）| unreachable（配了但连不上）| unavailable（插件发现/加载失败）。
 _STATUS_OK = "ok"
 _STATUS_MISSING = "missing"
 _STATUS_DISABLED = "disabled"
 _STATUS_UNREACHABLE = "unreachable"
+_STATUS_UNAVAILABLE = "unavailable"
 
 #: 可选 Python 依赖：(name, import 名, 修复, 用途)。
 _OPTIONAL_DEPS = (
     ("decrypt", "cryptography", "pip install cryptography", "解密运行时 {data,timestamp} 加密信封"),
 )
 
-#: 工具 / 动态能力：(cap 名, category, 修复, 用途)。状态由 detect_capabilities 判定。
+#: 可选 extras（pyproject.toml [project.optional-dependencies]）：(extra 名, 声明发行包名, 用途)。
+#: 与单个外部可执行文件（jadx / adb / frida / mitmproxy）严格区分，固定使用 extra:<name> 键。
+_OPTIONAL_EXTRAS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    (
+        "jadx",
+        ("tree-sitter", "tree-sitter-java"),
+        "JADX 产出 Java 源码的 AST 结构后端（Python extra，不等于外部 jadx 可执行文件）",
+    ),
+    (
+        "review",
+        ("pyelftools", "capstone", "cryptography", "unicorn"),
+        "离线定点证据复核依赖栈（ELF / 反汇编 / 密码学 / 有界指令模拟）",
+    ),
+    (
+        "pcap",
+        ("cryptography",),
+        "PCAP 深度协议解析依赖（QUIC Initial / TLS 密钥派生，不等于外部抓包可执行文件）",
+    ),
+    (
+        "ml",
+        ("scikit-learn",),
+        "语料库串案学习排序依赖（仅在独立标签门通过后惰性导入）",
+    ),
+)
+
+#: 入口点插件除核心包/typer 外声明的非核心依赖。
+_ENTRYPOINT_PLUGIN_DEPS: dict[str, tuple[str, ...]] = {
+    "flutter": ("pyelftools",),
+}
+
+#: 无 fxapk.plugins entry point 的独立发行插件包：(短名, 发行包名, 声明依赖, 可选脚本入口契约)。
+_METADATA_ONLY_PLUGINS: tuple[
+    tuple[str, str, tuple[str, ...], tuple[str, str, str] | None], ...
+] = (
+    ("asc", "fxapk-asc", ("droidasc", "axml", "mutf8"), None),
+    ("mcp", "fxapk-mcp", ("mcp",), ("console_scripts", "fxapk-mcp", "fxapk_mcp.server:main")),
+)
+
+#: 工具 / 动态能力：(cap 名, category, 修复, 用途)。状态由 detect_capabilities 或本地静态路径检查判定。
 _CAP_COMPONENTS = (
     ("jadx", "tool", "下载 fxapk-jadx 插件包并启用，或装 jadx 到 PATH", "深度反编译补端点/密钥"),
     ("adb", "tool", "装 Android platform-tools，或用自包含发行包（内置 adb）", "设备通信（动态前置）"),
@@ -231,15 +274,408 @@ def _dep_component(label: str, module: str, fix: str, why: str) -> dict[str, str
     )
 
 
-def run_selfcheck(*, online: bool = True, probe_network: bool = True) -> dict[str, Any]:
-    """逐项自检，返回 {components:[{name,category,status,detail,fix}], summary, ok}。绝不抛。"""
-    from fxapk.core.registry import detect_capabilities
+def _normalize_dist_name(name: object) -> str:
+    if not isinstance(name, str) or not name.strip():
+        return ""
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def _lookup_distribution(dist_name: str) -> tuple[Any, str]:
+    """按发行包名读取元数据；绝不触发插件或第三方运行时导入。"""
+    try:
+        return importlib.metadata.distribution(dist_name), ""
+    except importlib.metadata.PackageNotFoundError:
+        return None, "missing"
+    except Exception:  # noqa: BLE001 — 单个损坏元数据不阻断自检
+        logger.debug("[selfcheck] 读取发行包 %s 元数据失败", dist_name, exc_info=True)
+        return None, "metadata_error"
+
+
+def _dist_present(dist_name: str) -> bool:
+    """发行包元数据是否真实存在且 Name/Version 基本可信，不导入目标模块，不校验版本约束。"""
+    expected = _normalize_dist_name(dist_name)
+    if not expected:
+        return False
+    dist, err = _lookup_distribution(dist_name)
+    if dist is None or err:
+        return False
+    try:
+        meta = getattr(dist, "metadata", None)
+        if meta is None or not hasattr(meta, "get"):
+            return False
+        declared_name = meta.get("Name", "")
+        if _normalize_dist_name(declared_name) != expected:
+            return False
+        version = getattr(dist, "version", "")
+    except Exception:  # noqa: BLE001 — 损坏元数据按缺失处理，不阻断自检
+        logger.debug("[selfcheck] 解析发行包 %s 元数据失败", dist_name, exc_info=True)
+        return False
+    return isinstance(version, str) and bool(version.strip())
+
+
+def _missing_dists(dist_names: tuple[str, ...]) -> list[str]:
+    return [name for name in dist_names if not _dist_present(name)]
+
+
+def _check_script_entry(dist: Any, expected_script: tuple[str, str, str]) -> str:
+    """校验独立插件的 console_scripts 入口契约：必须恰好存在一条精确匹配的入口。"""
+    group_name, script_name, expected_target = expected_script
+    try:
+        eps = getattr(dist, "entry_points", None)
+    except Exception:  # noqa: BLE001 — 读取入口元数据异常按损坏处理
+        logger.debug("[selfcheck] 读取插件脚本入口属性失败", exc_info=True)
+        return "plugin_entry_point_malformed"
+    if eps is None:
+        return "plugin_entry_point_missing"
+    if isinstance(eps, (str, bytes, Mapping)) or not isinstance(eps, Iterable):
+        return "plugin_entry_point_malformed"
+
+    matched_values: list[str] = []
+    try:
+        for ep in eps:
+            group = getattr(ep, "group", None)
+            ep_name = getattr(ep, "name", None)
+            value = getattr(ep, "value", None)
+            if not (isinstance(group, str) and isinstance(ep_name, str) and isinstance(value, str)):
+                return "plugin_entry_point_malformed"
+            if group == group_name and ep_name == script_name:
+                matched_values.append(value)
+    except Exception:  # noqa: BLE001 — 入口元数据异常按损坏处理
+        logger.debug("[selfcheck] 读取插件脚本入口失败", exc_info=True)
+        return "plugin_entry_point_malformed"
+
+    if not matched_values:
+        return "plugin_entry_point_missing"
+    if len(matched_values) > 1:
+        return "duplicate_plugin_entry_point"
+    if matched_values[0] != expected_target:
+        return "plugin_entry_point_untrusted"
+    return ""
+
+
+def build_extra_components() -> list[dict[str, str]]:
+    """逐项核验可选 Python extras（jadx/review/pcap/ml）的声明依赖，与外部可执行文件严格区分。
+
+    核心 pyproject.toml 未直接声明 PEP 440 版本解析依赖（packaging 仅在 dev extra），
+    此处仅核验静态发行包元数据是否存在，不校验版本约束，也不导入或验证运行时。
+    """
+    out: list[dict[str, str]] = []
+    for extra_name, dist_names, why in _OPTIONAL_EXTRAS:
+        fix = f'pip install "fxapk[{extra_name}]"'
+        missing = _missing_dists(dist_names)
+        if not missing:
+            out.append(_component(
+                f"extra:{extra_name}",
+                "extra",
+                _STATUS_OK,
+                f"{why}（仅检测到声明依赖元数据存在：{', '.join(dist_names)}；未校验版本约束，未导入或验证运行时）",
+                "",
+            ))
+        else:
+            out.append(_component(
+                f"extra:{extra_name}",
+                "extra",
+                _STATUS_MISSING,
+                f"{why}（缺少声明依赖元数据：{', '.join(missing)}；仅检查元数据存在性，未校验版本约束）",
+                fix,
+            ))
+    return out
+
+
+def _build_entrypoint_plugin_component(
+    name: str,
+    expected_dist: str,
+    expected_entry: str,
+    matched_entries: list[Any],
+    *,
+    discovery_error: bool,
+) -> dict[str, str]:
+    """按入口点元数据构建单个入口点插件行（缺失/损坏/未开启均显式报告，绝不导入运行时）。"""
+    if not matched_entries:
+        if discovery_error:
+            return _component(
+                f"plugin:{name}",
+                "plugin",
+                _STATUS_MISSING,
+                "plugin_entry_point_discovery_error",
+                f"检查环境或重新安装受信的 {expected_dist} 发行包",
+            )
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            f"plugin_not_installed（未检测到 {expected_dist} 入口点元数据）",
+            f"如需使用，请安装受信的 {expected_dist} 发行包",
+        )
+    if len(matched_entries) != 1:
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "duplicate_plugin_entry_point",
+            f"清理重复入口并重新安装 {expected_dist}",
+        )
+
+    entry = matched_entries[0]
+    try:
+        entry_dist = getattr(entry, "dist", None)
+        metadata = getattr(entry_dist, "metadata", None)
+        raw_dist_name = metadata.get("Name", "") if metadata is not None and hasattr(metadata, "get") else ""
+        entry_value = getattr(entry, "value", "")
+    except Exception:  # noqa: BLE001 — 单个损坏入口点元数据只影响当前行
+        logger.debug("[selfcheck] 读取插件 %s 元数据失败", name, exc_info=True)
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "plugin_metadata_error",
+            f"重新安装受信的 {expected_dist} 发行包",
+        )
+
+    if _normalize_dist_name(raw_dist_name) != expected_dist:
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "plugin_distribution_untrusted",
+            f"安装受信的 {expected_dist} 发行包",
+        )
+    if entry_value != expected_entry:
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "plugin_entry_point_untrusted",
+            f"重新安装受信的 {expected_dist} 发行包",
+        )
+    if name == "rea" and os.environ.get("FXAPK_ENABLE_REA") != "1":
+        return _component(
+            "plugin:rea",
+            "plugin",
+            _STATUS_DISABLED,
+            "rea_opt_in_required",
+            "如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1",
+        )
+    missing = _missing_dists(_ENTRYPOINT_PLUGIN_DEPS.get(name, ()))
+    if missing:
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            f"missing_dependencies:{','.join(missing)}",
+            f"安装或修复 {expected_dist} 及其声明依赖",
+        )
+    return _component(
+        f"plugin:{name}",
+        "plugin",
+        _STATUS_OK,
+        f"可选 fxapk 插件（仅静态发行包与入口点元数据就绪：{expected_dist}；未校验版本约束，未导入或验证运行时）",
+        "",
+    )
+
+
+def _build_metadata_plugin_component(
+    name: str,
+    expected_dist: str,
+    required_deps: tuple[str, ...],
+    expected_script: tuple[str, str, str] | None,
+) -> dict[str, str]:
+    """按发行包元数据构建单个无入口点插件行（缺失/损坏均显式报告，绝不导入运行时）。"""
+    dist, lookup_err = _lookup_distribution(expected_dist)
+    if lookup_err == "missing":
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            f"plugin_not_installed（未检测到 {expected_dist} 发行包元数据）",
+            f"如需使用，请安装受信的 {expected_dist} 发行包",
+        )
+    if dist is None:
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "distribution_metadata_error",
+            f"重新安装受信的 {expected_dist} 发行包",
+        )
 
     try:
-        caps = detect_capabilities(online=online)
-    except Exception:  # noqa: BLE001 — 探测异常按空能力处理，不阻断自检
-        logger.exception("[selfcheck] 能力探测异常，按空集处理")
-        caps = set()
+        metadata = getattr(dist, "metadata", None)
+        declared_name = metadata.get("Name", "") if metadata is not None and hasattr(metadata, "get") else ""
+        version = getattr(dist, "version", "")
+    except Exception:  # noqa: BLE001 — 单个损坏元数据只影响当前行
+        logger.debug("[selfcheck] 读取插件 %s 发行包元数据失败", name, exc_info=True)
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "distribution_metadata_error",
+            f"重新安装受信的 {expected_dist} 发行包",
+        )
+
+    if _normalize_dist_name(declared_name) != expected_dist:
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "plugin_distribution_untrusted",
+            f"安装受信的 {expected_dist} 发行包",
+        )
+    if not isinstance(version, str) or not version.strip():
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            "invalid_distribution_version",
+            f"重新安装受信的 {expected_dist} 发行包",
+        )
+    if expected_script is not None:
+        script_err = _check_script_entry(dist, expected_script)
+        if script_err:
+            return _component(
+                f"plugin:{name}",
+                "plugin",
+                _STATUS_MISSING,
+                script_err,
+                f"重新安装受信的 {expected_dist} 发行包",
+            )
+    missing = _missing_dists(required_deps)
+    if missing:
+        return _component(
+            f"plugin:{name}",
+            "plugin",
+            _STATUS_MISSING,
+            f"missing_dependencies:{','.join(missing)}",
+            f"安装或修复 {expected_dist} 及其声明依赖",
+        )
+    return _component(
+        f"plugin:{name}",
+        "plugin",
+        _STATUS_OK,
+        f"可选 fxapk 插件（仅静态发行包元数据就绪：{expected_dist}；未校验版本约束，未导入或验证运行时）",
+        "",
+    )
+
+
+def build_plugin_components() -> list[dict[str, str]]:
+    """通过发行包与入口点元数据核验全部 6 个可选插件就绪度，绝不导入重型插件运行时。"""
+    from fxapk.plugins import registry
+
+    by_name: dict[str, dict[str, str]] = {}
+    grouped: dict[str, list[Any]] = {name: [] for name in registry._ALLOWED}
+    discovery_error = False
+    try:
+        for item in registry._entry_points():
+            try:
+                item_name = getattr(item, "name", None)
+            except Exception:  # noqa: BLE001 — 单个坏入口不影响其余插件枚举
+                logger.debug("[selfcheck] 读取入口点名称失败，已跳过该条目", exc_info=True)
+                continue
+            if isinstance(item_name, str) and item_name in grouped:
+                grouped[item_name].append(item)
+    except Exception:  # noqa: BLE001 — 入口枚举异常不阻断自检
+        logger.exception("[selfcheck] 插件入口元数据枚举异常")
+        discovery_error = True
+
+    for name, (expected_dist, expected_entry) in sorted(registry._ALLOWED.items()):
+        by_name[name] = _build_entrypoint_plugin_component(
+            name,
+            expected_dist,
+            expected_entry,
+            grouped[name],
+            discovery_error=discovery_error,
+        )
+
+    for name, expected_dist, required_deps, expected_script in _METADATA_ONLY_PLUGINS:
+        by_name[name] = _build_metadata_plugin_component(
+            name,
+            expected_dist,
+            required_deps,
+            expected_script,
+        )
+
+    return [by_name[name] for name in sorted(by_name)]
+
+
+def _local_tool_capabilities() -> set[str]:
+    """仅检查本机静态可执行文件/脚本路径，零外部网络请求、零 adb/设备请求。"""
+    from fxapk.core import device, tools
+
+    checks = (
+        ("jadx", tools.has_jadx),
+        ("adb", tools.has_adb),
+        ("frida", device.has_frida),
+        ("frida-dexdump", device.has_frida_dexdump),
+        ("mitmproxy", device.has_mitmproxy),
+    )
+    caps: set[str] = set()
+    for cap_name, check in checks:
+        try:
+            if check():
+                caps.add(cap_name)
+        except Exception:  # noqa: BLE001 — 单项本地探测异常不阻断自检
+            logger.debug("[selfcheck] 本地工具检查异常：%s", cap_name, exc_info=True)
+    return caps
+
+
+def _build_discovered_plugin_components() -> list[dict[str, str]]:
+    """通过 registry.discover_plugins() 报告实际发现的可选插件（保持既有运行时契约）。"""
+    from fxapk.plugins import registry
+
+    _, statuses = registry.discover_plugins()
+    out: list[dict[str, str]] = []
+    for item in statuses:
+        name = str(item.get("name") or "unknown")
+        status = str(item.get("status") or _STATUS_UNAVAILABLE)
+        reason = str(item.get("reason") or "")
+        if status == _STATUS_OK:
+            out.append(_component(f"plugin:{name}", "plugin", _STATUS_OK, "可选 fxapk 插件"))
+        elif status == _STATUS_DISABLED:
+            fix = (
+                "如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1"
+                if reason == "rea_opt_in_required"
+                else ""
+            )
+            out.append(
+                _component(
+                    f"plugin:{name}",
+                    "plugin",
+                    _STATUS_DISABLED,
+                    reason or "disabled",
+                    fix,
+                )
+            )
+        else:
+            out.append(
+                _component(
+                    f"plugin:{name}",
+                    "plugin",
+                    status,
+                    reason or status,
+                    "检查该可选插件的依赖与安装状态（核心功能不受影响）",
+                )
+            )
+    return out
+
+
+def run_selfcheck(
+    *,
+    online: bool = True,
+    probe_network: bool = True,
+    _static_inventory: bool = False,
+) -> dict[str, Any]:
+    """逐项自检，返回 {components:[{name,category,status,detail,fix}], summary, ok}。绝不抛。"""
+    allow_probes = bool(online and probe_network)
+    if allow_probes:
+        from fxapk.core.registry import detect_capabilities
+
+        try:
+            caps = detect_capabilities(online=True)
+        except Exception:  # noqa: BLE001 — 探测异常按空能力处理，不阻断自检
+            logger.exception("[selfcheck] 能力探测异常，按空集处理")
+            caps = set()
+    else:
+        caps = _local_tool_capabilities()
 
     components: list[dict[str, str]] = [
         _component("core", "core", _STATUS_OK, "静态分析核心（零环境，always-on）"),
@@ -247,19 +683,41 @@ def run_selfcheck(*, online: bool = True, probe_network: bool = True) -> dict[st
         build_version_component(),
     ]
     components += [_dep_component(label, mod, fix, why) for label, mod, fix, why in _OPTIONAL_DEPS]
+    if _static_inventory:
+        components += build_extra_components()
     for cap, category, fix, why in _CAP_COMPONENTS:
+        if cap == "device" and not allow_probes:
+            components.append(
+                _component(
+                    "device",
+                    category,
+                    _STATUS_DISABLED,
+                    f"{why}（--offline 或 --no-probe 已跳过设备探测，零设备请求）",
+                    "需探测在线设备时去掉 --offline / --no-probe，或授权后运行 fxapk doctor --no-fix",
+                )
+            )
+            continue
         ok = cap in caps
         components.append(
             _component(cap, category, _STATUS_OK if ok else _STATUS_MISSING, why, "" if ok else fix)
         )
 
-    net_ok = "online" in caps
+    net_ok = allow_probes and "online" in caps
+    if not online:
+        net_detail = "whois / rdap / ICP 备案 / ASN / DoH 归属富化（--offline 已跳过外部连通性探测，零网络请求）"
+        net_fix = "需要联网富化连通性探测时去掉 --offline（且不使用 --no-probe）"
+    elif not probe_network:
+        net_detail = "whois / rdap / ICP 备案 / ASN / DoH 归属富化（--no-probe 已跳过外部连通性探测，零网络请求）"
+        net_fix = "去掉 --no-probe 以发起出网连通性探测"
+    else:
+        net_detail = "whois / rdap / ICP 备案 / ASN / DoH 归属富化（喂主体归属 + 辖区分流）"
+        net_fix = "" if net_ok else "确保本机可出网且用 --online（注意 whois 走 DNS，部分环境不可用）"
     components.append(
         _component(
             "online-enrichment", "network",
             _STATUS_OK if net_ok else _STATUS_DISABLED,
-            "whois / rdap / ICP 备案 / ASN / DoH 归属富化（喂主体归属 + 辖区分流）",
-            "" if net_ok else "确保本机可出网且用 --online（注意 whois 走 DNS，部分环境不可用）",
+            net_detail,
+            "" if net_ok else net_fix,
         )
     )
 
@@ -267,22 +725,10 @@ def run_selfcheck(*, online: bool = True, probe_network: bool = True) -> dict[st
     components += build_credential_components()
 
     try:
-        from fxapk.plugins.registry import discover_plugins
-
-        _plugins, plugin_statuses = discover_plugins()
-        for plugin in plugin_statuses:
-            fix = '' if plugin['status'] == _STATUS_OK else '安装对应 fxapk 插件包'
-            if plugin['name'] == 'rea' and plugin['status'] == _STATUS_DISABLED:
-                fix = '如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1'
-            components.append(
-                _component(
-                    f"plugin:{plugin['name']}",
-                    "plugin",
-                    plugin["status"],
-                    "可选 fxapk 插件" if plugin["status"] == _STATUS_OK else plugin.get("reason", "插件不可用"),
-                    fix,
-                )
-            )
+        if _static_inventory:
+            components += build_plugin_components()
+        else:
+            components += _build_discovered_plugin_components()
     except Exception:  # noqa: BLE001 - plugin discovery must not break selfcheck
         logger.exception("[selfcheck] 插件发现异常，插件项跳过")
 
