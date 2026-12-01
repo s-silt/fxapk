@@ -182,6 +182,11 @@ def _warn_report_path_revision(path: str) -> None:
     _warn_report_revision(payload)
 
 
+def _echo_pretty_json(obj: object) -> None:
+    """以与既有 CLI 逐字节一致的格式把 JSON 对象输出到 stdout。"""
+    typer.echo(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
 def _version_callback(value: bool) -> None:
     if value:
         from fxapk import __version__
@@ -712,7 +717,6 @@ def diff(
       与 ``jsonl`` 同理，它不受 ``digest`` 默认脱敏的保护。
     """
     import hashlib as _hashlib
-    import json as _json
     import re as _re
 
     from fxapk.core.redact import warn_unredacted_agent_output
@@ -852,7 +856,7 @@ def diff(
             structure_section = {"status": "unavailable", "reason": "index_unavailable"}
         output["structure_diff"] = structure_section
 
-    typer.echo(_json.dumps(output, ensure_ascii=False, indent=2))
+    _echo_pretty_json(output)
 
 
 @app.command()
@@ -1412,8 +1416,6 @@ def digest(
       翻转之后两类失误的后果也不对称：忘了加 --no-redact 只是少看见几个值（回头补跑即可），
       忘了加 --redact 则是高敏原值已经出去了、收不回来。
     """
-    import json as _json
-
     from fxapk.core.json_io import (
         REPORT_JSON_MAX_BYTES,
         BoundedJsonError,
@@ -1448,7 +1450,7 @@ def digest(
 
         from fxapk.report.digest import build_digest
 
-        typer.echo(_json.dumps(build_digest(report, redact=redact), ensure_ascii=False, indent=2))
+        _echo_pretty_json(build_digest(report, redact=redact))
     except typer.Exit:
         raise
     except Exception as exc:  # noqa: BLE001 - 兜底任何意外，转友好提示而非 traceback
@@ -1471,13 +1473,9 @@ def selfcheck(
     覆盖：核心、可选依赖（解密 cryptography）、外部工具（jadx/adb）、动态（frida/mitmproxy/设备）、
     联网富化。每项给 status（ok/missing/disabled/unreachable）+ 一句话修复指引。绝不抛。
     """
-    import json as _json
-
     from fxapk.selfcheck import run_selfcheck
 
-    typer.echo(
-        _json.dumps(run_selfcheck(online=online, probe_network=probe), ensure_ascii=False, indent=2)
-    )
+    _echo_pretty_json(run_selfcheck(online=online, probe_network=probe))
 
 
 @app.command()
@@ -1830,8 +1828,6 @@ def capture_plan_cmd(
     打印友好提示并退出码 1。供办案人/Codex 决定"这个样本该怎么抓"。``--json`` 则改出与文本同源的
     结构化决策（decide_capture），供自动编排读。
     """
-    import json as _json
-
     from fxapk.core.json_io import (
         REPORT_JSON_MAX_BYTES,
         BoundedJsonError,
@@ -1863,7 +1859,7 @@ def capture_plan_cmd(
             import dataclasses
 
             decision = capture_plan.decide_capture(report)
-            typer.echo(_json.dumps(dataclasses.asdict(decision), ensure_ascii=False, indent=2))
+            _echo_pretty_json(dataclasses.asdict(decision))
             return
 
         steps = capture_plan.plan_capture(report)
@@ -1893,7 +1889,6 @@ def config_channel_cmd(
     枚举候选子域/URL（**同时**产日历年与 ISO 周年两种，堵 Java SimpleDateFormat 大写 YYYY 的 week-year 坑），
     供被动查历史解析 / passive DNS / 证书透明度反查真实下发。纯离线生成，绝不联网。
     """
-    import json as _json
     from datetime import date as _date
 
     from fxapk.config.algo_channel import date_window, md5_date_subdomains
@@ -1905,9 +1900,9 @@ def config_channel_cmd(
         raise typer.Exit(code=2) from None
     days = date_window(center, back=back, fwd=fwd)
     candidates = md5_date_subdomains(prefix, domain, days, path=path)
-    typer.echo(_json.dumps(
-        {"center": center.isoformat(), "count": len(candidates), "candidates": candidates},
-        ensure_ascii=False, indent=2))
+    _echo_pretty_json(
+        {"center": center.isoformat(), "count": len(candidates), "candidates": candidates}
+    )
 
 
 @app.command(name="config-probe")
@@ -1932,8 +1927,6 @@ def config_probe_cmd(
     这才是"查了没有"）/ **取到但解码链没走通**（undecoded，内容未知，多为密文而没配方）/
     **没取成**（failed，404、超时、被 SSRF 防护拦下）。
     """
-    import json as _json
-
     from fxapk.core.appcrypto import CryptoRecipe
     from fxapk.core.config_probe_run import run_plan
     from fxapk.core.json_io import REPORT_JSON_MAX_BYTES, load_json_file
@@ -2014,7 +2007,7 @@ def config_probe_cmd(
         elif o.status == "undecoded":
             typer.echo(f"  [解不开] {o.url} → {o.size} 字节，内容未知")
     if not into:
-        typer.echo(_json.dumps(result.to_meta(), ensure_ascii=False, indent=2))
+        _echo_pretty_json(result.to_meta())
         return
 
     try:
@@ -2024,7 +2017,7 @@ def config_probe_cmd(
         #   报个错就退出等于把它们扔了，而对方那边的请求已经发生、不可撤销。
         typer.echo(f"错误：回灌 {into} 失败：{safe_exception_text(exc)}", err=True)
         typer.echo("以下是本次取回的完整结果（请自行保存，勿重复发起请求）：", err=True)
-        typer.echo(_json.dumps(result.to_meta(), ensure_ascii=False, indent=2))
+        _echo_pretty_json(result.to_meta())
         raise typer.Exit(code=1) from exc
     typer.echo(
         f"已回灌 {into}：新增端点 {added_eps} 个、线索 {added_leads} 条"
@@ -2267,7 +2260,6 @@ def port_normalize_cmd(
     ★ 不产生任何端点：observed 侧全是实测值，输出是**可证伪的变换假设**。配对太少或过于齐整时判
     degenerate、拒绝给结论——宁可说数据不足，也不给凑出来的公式。纯离线，绝不联网。
     """
-    import json as _json
     from pathlib import Path as _Path
 
     from fxapk.config.port_norm import (
@@ -2313,7 +2305,7 @@ def port_normalize_cmd(
     pairs, ambiguous, unmatched = build_pairs(declared, observed)
     res = infer_port_transform(pairs, min_support=min_support)
     best = res.best
-    typer.echo(_json.dumps({
+    _echo_pretty_json({
         "pair_count": len(res.pairs),
         "degenerate": res.degenerate,
         "degenerate_reason": res.degenerate_reason,
@@ -2332,7 +2324,7 @@ def port_normalize_cmd(
             }
             for c in res.candidates
         ],
-    }, ensure_ascii=False, indent=2))
+    })
 
 
 def _print_auto_result(result: object) -> None:

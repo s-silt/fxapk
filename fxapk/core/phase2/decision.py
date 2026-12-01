@@ -910,33 +910,31 @@ def build_decisions_from_intents(
                 f"第 {idx} 条 accepts 必须是数组，实为 {type(raw_accepts).__name__}")
         if any(not isinstance(a, Mapping) for a in raw_accepts):
             raise DecisionError(f"第 {idx} 条 accepts 的每个元素都必须是对象")
-        scope = str(intent.get("scope", _PARENT_SCOPE))
-        if scope == _PARENT_SCOPE:
-            resolved = resolve_unique_prefix(str(intent["parent"]), parent_members, label="parent")
-            proposal = proposals[resolved]
-            member_ids = parent_members[resolved]
-            accepts = [
+        if str(intent.get("scope", _PARENT_SCOPE)) == _PARENT_SCOPE:
+            parent_id = resolve_unique_prefix(str(intent["parent"]), parent_members, label="parent")
+            candidate_id: str | None = None
+            member_ids: tuple[str, ...] = parent_members[parent_id]
+            accepts: list[dict[str, str]] = [
                 {"candidate_id": resolve_unique_prefix(str(a["candidate"]), member_ids, label="candidate"),
                  "clue_id": str(a["clue"])}
-                for a in intent.get("accepts", ())
+                for a in raw_accepts
             ]
-            result.append(build_decision(
-                case_id=case_id, decided_by=decided_by, scope="parent", parent_id=resolved,
-                candidate_id=None, disposition=str(intent["disposition"]),
-                reason=intent.get("reason"), next_action=intent.get("next_action"),
-                accepts=accepts, clue_id=None, supersedes=list(intent.get("supersedes", ())),
-                members_hash_value=members_hash(member_ids),
-                decided_against=_intent_decided_against(proposal, fingerprint)))
+            clue_id: Any = None
+            target_scope = _PARENT_SCOPE
         else:
-            cand = resolve_unique_prefix(str(intent["candidate"]), list(cand_to_parent), label="candidate")
-            parent_id = cand_to_parent[cand]
-            result.append(build_decision(
-                case_id=case_id, decided_by=decided_by, scope="member", parent_id=parent_id,
-                candidate_id=cand, disposition=str(intent["disposition"]),
-                reason=intent.get("reason"), next_action=intent.get("next_action"),
-                accepts=[], clue_id=intent.get("clue_id"), supersedes=list(intent.get("supersedes", ())),
-                members_hash_value=members_hash([cand]),
-                decided_against=_intent_decided_against(proposals[parent_id], fingerprint)))
+            candidate_id = resolve_unique_prefix(str(intent["candidate"]), list(cand_to_parent), label="candidate")
+            parent_id = cand_to_parent[candidate_id]
+            member_ids = (candidate_id,)
+            accepts = []
+            clue_id = intent.get("clue_id")
+            target_scope = _MEMBER_SCOPE
+        result.append(build_decision(
+            case_id=case_id, decided_by=decided_by, scope=target_scope, parent_id=parent_id,
+            candidate_id=candidate_id, disposition=str(intent["disposition"]),
+            reason=intent.get("reason"), next_action=intent.get("next_action"),
+            accepts=accepts, clue_id=clue_id, supersedes=list(intent.get("supersedes", ())),
+            members_hash_value=members_hash(member_ids),
+            decided_against=_intent_decided_against(proposals[parent_id], fingerprint)))
     return result
 
 
@@ -1004,6 +1002,38 @@ def validate_new_decision(
     )
 
 
+def _append_decisions_cas(
+    path: Path,
+    new_decisions: Sequence[Mapping[str, Any]],
+    *,
+    members_by_parent: Mapping[str, Iterable[str]],
+    inventory_candidate_ids: set[str],
+    known_clue_ids: set[str],
+    case_id: str,
+    dry_run: bool = False,
+    rerun_cmd: str = "decide-batch",
+) -> tuple[dict[str, Any], ...]:
+    before = path.read_bytes() if path.exists() else b""
+    accumulated = list(load_decisions(
+        path, members_by_parent=members_by_parent,
+        known_clue_ids=known_clue_ids, expected_case_id=case_id))
+    for decision in new_decisions:
+        validate_new_decision(
+            decision, accumulated, members_by_parent=members_by_parent,
+            inventory_candidate_ids=inventory_candidate_ids,
+            known_clue_ids=known_clue_ids, case_id=case_id)
+        accumulated.append(dict(decision))
+    if dry_run:
+        return tuple(accumulated)
+    text = "".join(_canonical_json(item) + "\n" for item in accumulated)
+    # compare-and-swap（复审 P1#3）：写盘前重读，确认 decisions.jsonl 未被其他进程改动。
+    after = path.read_bytes() if path.exists() else b""
+    if after != before:
+        raise DecisionGraphError(f"decisions.jsonl 在校验期间被其他进程修改，请重跑 {rerun_cmd}")
+    _atomic_write_text(path, text)
+    return tuple(accumulated)
+
+
 def append_decision(
     path: Path,
     decision: Mapping[str, Any],
@@ -1014,30 +1044,10 @@ def append_decision(
     case_id: str,
 ) -> tuple[dict[str, Any], ...]:
     """读全量、校验新行、原子重写 decisions.jsonl。"""
-    before = path.read_bytes() if path.exists() else b""
-    existing = load_decisions(
-        path,
-        members_by_parent=members_by_parent,
-        known_clue_ids=known_clue_ids,
-        expected_case_id=case_id,
-    )
-    validate_new_decision(
-        decision,
-        existing,
-        members_by_parent=members_by_parent,
+    return _append_decisions_cas(
+        path, (decision,), members_by_parent=members_by_parent,
         inventory_candidate_ids=inventory_candidate_ids,
-        known_clue_ids=known_clue_ids,
-        case_id=case_id,
-    )
-    all_decisions = (*existing, dict(decision))
-    text = "".join(_canonical_json(item) + "\n" for item in all_decisions)
-    # compare-and-swap（复审 P1#3）：写盘前重读，确认 decisions.jsonl 未被其他进程改动，
-    # 缩小无锁 read→validate→replace 的 lost-update 竞态窗口；冲突则拒绝、要求重跑。
-    after = path.read_bytes() if path.exists() else b""
-    if after != before:
-        raise DecisionGraphError("decisions.jsonl 在校验期间被其他进程修改，请重跑 decide")
-    _atomic_write_text(path, text)
-    return all_decisions
+        known_clue_ids=known_clue_ids, case_id=case_id, rerun_cmd="decide")
 
 
 def append_decisions(
@@ -1050,30 +1060,11 @@ def append_decisions(
     case_id: str,
     dry_run: bool = False,
 ) -> tuple[dict[str, Any], ...]:
-    """整批原子追加（复审 P2#5）：对累积集合逐条校验，一次 CAS + 一次 replace，杜绝半批。
-
-    ★dry_run=True 走**完全相同**的「读台账 + 逐条 validate_new_decision」，只是不落盘。
-      判决批量的 --dry-run 必须经此路径，否则预检报「将写入 N 条」而真跑被 supersedes /
-      known-clue / 同批冲突拒绝，dry-run 的成功状态就是假的（判决批量复审 P2#3）。
-    """
-    before = path.read_bytes() if path.exists() else b""
-    accumulated = list(load_decisions(
-        path, members_by_parent=members_by_parent,
-        known_clue_ids=known_clue_ids, expected_case_id=case_id))
-    for decision in new_decisions:
-        validate_new_decision(
-            decision, accumulated, members_by_parent=members_by_parent,
-            inventory_candidate_ids=inventory_candidate_ids,
-            known_clue_ids=known_clue_ids, case_id=case_id)
-        accumulated.append(dict(decision))
-    if dry_run:
-        return tuple(accumulated)  # 校验全过、但不写盘
-    text = "".join(_canonical_json(item) + "\n" for item in accumulated)
-    after = path.read_bytes() if path.exists() else b""
-    if after != before:
-        raise DecisionGraphError("decisions.jsonl 在校验期间被其他进程修改，请重跑 decide-batch")
-    _atomic_write_text(path, text)
-    return tuple(accumulated)
+    """整批原子追加（复审 P2#5）：对累积集合逐条校验，一次 CAS + 一次 replace，杜绝半批。"""
+    return _append_decisions_cas(
+        path, new_decisions, members_by_parent=members_by_parent,
+        inventory_candidate_ids=inventory_candidate_ids,
+        known_clue_ids=known_clue_ids, case_id=case_id, dry_run=dry_run)
 
 
 def resolve_unique_prefix(
@@ -1145,13 +1136,11 @@ def _gate_get(value: Any, key: str, default: Any = None) -> Any:
     return getattr(value, key, default)
 
 
+_RUNTIME_SIGNALS = frozenset({"runtime_contact", "is_c2", "runtime_seen"})
+
+
 def _gate_canonical_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    return _canonical_json(value).encode("utf-8")
 
 
 def _gate_inventory_candidates(inventory: Any) -> tuple[Any, ...]:
@@ -1450,11 +1439,7 @@ def run_gate(
                 f"G8: excluded candidate {candidate_id} 缺少 triage parent {parent_id}"
             )
             continue
-        runtime_signals = {
-            "runtime_contact",
-            "is_c2",
-            "runtime_seen",
-        }.intersection(_gate_signals(proposal))
+        runtime_signals = _RUNTIME_SIGNALS.intersection(_gate_signals(proposal))
         if runtime_signals:
             blockers.append(
                 f"G8: excluded candidate {candidate_id} 的 parent {parent_id}"
@@ -1705,9 +1690,12 @@ def _replay_is_excluded(disposition: Any) -> bool:
     return str(disposition).startswith("excluded_")
 
 
+def _replay_signals(proposal: Any) -> tuple[str, ...]:
+    return tuple(str(signal) for signal in _replay_sequence(_gate_get(proposal, "signals", ())))
+
+
 def _replay_runtime_signal(signals: Iterable[Any]) -> bool:
-    runtime_signals = {"runtime_contact", "is_c2", "runtime_seen"}
-    return any(str(signal) in runtime_signals for signal in signals)
+    return any(str(signal) in _RUNTIME_SIGNALS for signal in signals)
 
 
 def _replay_old_fingerprint(active_decisions: Iterable[Any]) -> str:
@@ -1850,16 +1838,8 @@ def classify_replay_change(
                 current_members_hash = members_hash(current_members)
 
                 old_members_hash = _gate_get(decision, "members_hash")
-                old_signals_hash = _gate_get(
-                    decided_against,
-                    "signals_hash",
-                )
-                current_signals = tuple(
-                    str(signal)
-                    for signal in _replay_sequence(
-                        _gate_get(proposal, "signals", ())
-                    )
-                )
+                old_signals_hash = _gate_get(decided_against, "signals_hash")
+                current_signals = _replay_signals(proposal)
                 current_signals_hash = signals_hash(current_signals)
 
                 current_bucket = _gate_get(proposal, "bucket")
@@ -1920,15 +1900,8 @@ def classify_replay_change(
             else:
                 proposal = proposals_by_parent.get(parent_id)
                 if proposal is not None:
-                    current_signals = tuple(
-                        str(signal)
-                        for signal in _replay_sequence(
-                            _gate_get(proposal, "signals", ())
-                        )
-                    )
-                    if _replay_is_excluded(disposition) and _replay_runtime_signal(
-                        current_signals
-                    ):
+                    current_signals = _replay_signals(proposal)
+                    if _replay_is_excluded(disposition) and _replay_runtime_signal(current_signals):
                         classification = "blocked_stale"
                         detail = "排除判决的前提被推翻：新证据出现 runtime 信号"
                         next_action = "复核新 runtime 证据后重新 decide 并 supersede"
