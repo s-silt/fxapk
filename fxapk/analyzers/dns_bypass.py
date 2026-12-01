@@ -23,7 +23,11 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from fxapk.analyzers._common import collect_dex_strings, collect_so_paths
+from fxapk.analyzers._common import (
+    collect_dex_strings,
+    collect_so_paths,
+    iter_bounded_so_bytes,
+)
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer
 
@@ -122,31 +126,19 @@ class DnsBypassAnalyzer(BaseAnalyzer):
             "sdk": [(m, m.encode()) for m in _SDK_MARKERS],
             "resolver": [(m, m.encode()) for m in _RESOLVER_MARKERS],
         }
-        budget = _MAX_TOTAL_SO_BYTES
         try:
             paths = collect_so_paths(ctx, self.name)
         except Exception:
             logger.exception("[%s] 枚举 .so 失败，仅据 dex 判定", self.name)
             return out
-        for path in paths:
-            if budget <= 0:
-                logger.info("[%s] .so 扫描累计达上限，剩余库未扫——本次未命中不等于样本无此能力", self.name)
-                break
-            try:
-                declared = ctx.declared_size(path)
-            except Exception:
-                logger.debug("[%s] 查声明大小失败：%s", self.name, path, exc_info=True)
-                declared = None
-            if declared is not None and declared > _MAX_SO_BYTES:
-                continue                      # 超大库跳过：不读、不膨胀
-            try:
-                data = ctx.read_file(path)
-            except Exception:
-                logger.debug("[%s] 读 .so 失败，跳过：%s", self.name, path, exc_info=True)
-                continue
-            if not data or len(data) > _MAX_SO_BYTES:
-                continue
-            budget -= len(data)
+        for _path, data in iter_bounded_so_bytes(
+            ctx,
+            self.name,
+            paths,
+            max_bytes=_MAX_SO_BYTES,
+            max_total_bytes=_MAX_TOTAL_SO_BYTES,
+            budget_log_msg="[%s] .so 扫描累计达上限，剩余库未扫——本次未命中不等于样本无此能力",
+        ):
             low = data.lower()
             for tier, items in needles.items():
                 for text, raw in items:

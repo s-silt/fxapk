@@ -47,7 +47,13 @@ from fxapk.analyzers._common import (
     collect_so_basenames as _collect_so_basenames_shared,
 )
 from fxapk.analyzers._common import (
+    collect_text_resource_corpus as _collect_text_resource_corpus_shared,
+)
+from fxapk.analyzers._common import (
     is_text_resource as _is_text_resource_shared,
+)
+from fxapk.analyzers._common import (
+    match_signature_features as _match_signature_features_shared,
 )
 from fxapk.analyzers._common import (
     nonempty_str as _nonempty_str,
@@ -287,31 +293,16 @@ class PaymentAnalyzer(BaseAnalyzer):
         corpus: list[tuple[str, str, str]] = [
             ("dex", _truncate(s), s) for s in dex_strings
         ]
-
-        scanned = 0
-        for path in file_paths:
-            if scanned >= _MAX_RESOURCE_FILES:
-                logger.warning("[%s] 文本资源数超过上限 %d，截断扫描", self.name, _MAX_RESOURCE_FILES)
-                break
-            if not self._is_text_resource(path):
-                continue
-            try:
-                raw = ctx.read_file(path)
-            except Exception:
-                logger.exception("[%s] 读取资源失败，跳过：%s", self.name, path)
-                continue
-            if not raw:
-                continue
-            if not isinstance(raw, (bytes, bytearray)):
-                logger.warning("[%s] read_file 返回非 bytes，跳过：%s", self.name, path)
-                continue
-            try:
-                text = bytes(raw[:_MAX_RESOURCE_BYTES]).decode("utf-8", errors="replace")
-            except Exception:
-                logger.exception("[%s] 解码资源失败，跳过：%s", self.name, path)
-                continue
-            scanned += 1
-            corpus.append(("resource", path, text))
+        corpus.extend(
+            _collect_text_resource_corpus_shared(
+                ctx,
+                self.name,
+                file_paths,
+                max_files=_MAX_RESOURCE_FILES,
+                max_bytes=_MAX_RESOURCE_BYTES,
+                is_text=self._is_text_resource,
+            )
+        )
         return corpus
 
     @staticmethod
@@ -332,48 +323,18 @@ class PaymentAnalyzer(BaseAnalyzer):
         dex_strings: list[str],
     ) -> _SdkHit:
         hit = _SdkHit(rule=rule)
-
-        for so in rule.so_names:
-            key = so.lower()
-            if key in so_basenames:
-                hit.evidences.append(
-                    Evidence(source="native", location=so_basenames[key], snippet=f"so={so}")
-                )
-                hit.matched_features.append(f"so:{so}")
-                hit.matched_kinds.add("so")
-                continue
-            if not key.endswith(".so"):
-                for base, path in so_basenames.items():
-                    if base.startswith(key):
-                        hit.evidences.append(
-                            Evidence(source="native", location=path, snippet=f"so~={so}")
-                        )
-                        hit.matched_features.append(f"so:{so}")
-                        hit.matched_kinds.add("so")
-                        break
-
-        lowered_files = [(p, p.lower()) for p in file_paths]
-        for feat in rule.files:
-            needle = feat.lower()
-            for orig, low in lowered_files:
-                if needle in low:
-                    hit.evidences.append(
-                        Evidence(source="resource", location=orig, snippet=f"file~={feat}")
-                    )
-                    hit.matched_features.append(f"file:{feat}")
-                    hit.matched_kinds.add("file")
-                    break
-
-        for prefix in rule.dex_prefixes:
-            for s in dex_strings:
-                if prefix in s:
-                    hit.evidences.append(
-                        Evidence(source="dex", location=prefix, snippet=_truncate(s))
-                    )
-                    hit.matched_features.append(f"dex:{prefix}")
-                    hit.matched_kinds.add("dex")
-                    break
-
+        for kind, tag, ev in _match_signature_features_shared(
+            so_names=rule.so_names,
+            files=rule.files,
+            dex_prefixes=rule.dex_prefixes,
+            so_basenames=so_basenames,
+            file_paths=file_paths,
+            dex_strings=dex_strings,
+            snippet_max=_SNIPPET_MAX,
+        ):
+            hit.evidences.append(ev)
+            hit.matched_features.append(tag)
+            hit.matched_kinds.add(kind)
         _trim_evidences(hit.evidences)
         return hit
 

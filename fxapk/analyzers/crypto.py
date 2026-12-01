@@ -36,7 +36,17 @@ from fxapk.analyzers._common import (
     TEXT_RESOURCE_PREFIXES,
     is_text_resource,
 )
+from fxapk.analyzers._common import (
+    as_str_list as _as_str_list,
+)
+from fxapk.analyzers._common import (
+    parse_severity as _severity_from,
+)
+from fxapk.analyzers._common import (
+    truncate as _truncate_shared,
+)
 from fxapk.core.registry import BaseAnalyzer, load_rules
+from fxapk.core.textutil import looks_keyish as _looks_keyish
 
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
@@ -44,8 +54,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RULES_NAME = "crypto"
-
-_SEVERITY_BY_NAME = {s.name: s for s in Severity}
 
 # DEX / 资源字符串扫描上限：样本字符串池可能很大，避免极端情况扫描过久。
 _MAX_STRINGS = 300_000
@@ -595,19 +603,6 @@ class CryptoAnalyzer(BaseAnalyzer):
 # ---------------------------------------------------------------------------
 
 
-def _severity_from(value: Any, fallback: Severity) -> Severity:
-    """把规则里的 severity 字符串解析为 Severity，无法判定回退。"""
-    name = str(value).strip().upper()
-    return _SEVERITY_BY_NAME.get(name, fallback)
-
-
-def _as_str_list(value: Any) -> list[str]:
-    """把规则字段规整为 str 列表（容忍 None / 非 list / 含非 str 元素）。"""
-    if not isinstance(value, list):
-        return []
-    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
-
-
 def _as_int_list(value: Any) -> list[int]:
     """把规则字段规整为 int 列表（容忍 None / 非 list / 不可转元素）。"""
     if not isinstance(value, list):
@@ -636,25 +631,8 @@ def _ensure_cwe327(refs: list[str]) -> list[str]:
     return out
 
 
-def _looks_keyish(value: str) -> bool:
-    """引号内常量是否“像密钥”：纯十六进制，或含 Base64 特征字符（+/=）。
-
-    纯字母（如普通英文词）不算，以降低误报。
-    """
-    if re.fullmatch(r"[0-9a-fA-F]+", value):
-        return True
-    if any(c in value for c in "+/="):
-        return True
-    # 混合大小写字母+数字（典型 key 形态），且含数字。
-    if any(c.isdigit() for c in value) and any(c.isalpha() for c in value):
-        return True
-    return False
-
-
 def _truncate(text: str, limit: int = _SNIPPET_MAX) -> str:
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "…"
+    return _truncate_shared(text, limit)
 
 
 def _focus_snippet(text: str, needle: str, limit: int = _SNIPPET_MAX) -> str:

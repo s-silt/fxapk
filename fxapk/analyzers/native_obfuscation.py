@@ -25,6 +25,7 @@ import struct
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
+from fxapk.analyzers._common import NATIVE_LIB_BENIGN_SUBSTR, sample_so_bytes
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer
 
@@ -67,17 +68,7 @@ _PT_NOTE = 4  # ELF p_type == PT_NOTE
 _PF_X = 0x1   # ELF p_flags 可执行位
 
 # 常见合法 / 引擎 / 系统库白名单（子串小写匹配）——这些体积大或偶有高熵资源但属正常，降 FP。
-_BENIGN_SUBSTR: frozenset[str] = frozenset(
-    {
-        "libc++_shared", "libc++.", "libc.so", "libm.so", "libz.so", "libdl.",
-        "liblog.so", "libjsc", "libhermes", "libv8", "libflutter", "libmonosgen",
-        "libmono", "libunity", "libil2cpp", "libreactnativejni", "libfbjni",
-        "libfolly", "libskia", "libavcodec", "libavformat", "libavutil",
-        "libcrypto", "libssl", "libopus", "libwebp", "libjpeg", "libpng",
-        "libtensorflow", "libpytorch", "libtorch", "libglog", "libmarsxlog",
-        "libwcdb", "libsqlite", "libcronet", "libmmkv",
-    }
-)
+_BENIGN_SUBSTR: frozenset[str] = NATIVE_LIB_BENIGN_SUBSTR
 
 
 class NativeObfuscationAnalyzer(BaseAnalyzer):
@@ -265,11 +256,7 @@ class NativeObfuscationAnalyzer(BaseAnalyzer):
     @staticmethod
     def _sample(data: bytes) -> bytes:
         """取 head/mid/tail 三窗（超大 .so 不全量扫）。"""
-        n = len(data)
-        if n <= 3 * _WINDOW:
-            return data
-        mid = n // 2
-        return data[:_WINDOW] + data[mid : mid + _WINDOW] + data[-_WINDOW:]
+        return sample_so_bytes(data, _WINDOW)
 
     @classmethod
     def _max_window_entropy(cls, data: bytes) -> float:

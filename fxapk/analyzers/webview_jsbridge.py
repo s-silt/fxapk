@@ -29,11 +29,12 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.analyzers._common import collect_dex_strings as _collect_dex_strings
 from fxapk.analyzers._common import collect_file_paths as _collect_file_paths
+from fxapk.analyzers._common import parse_severity as _severity_from
 from fxapk.analyzers._common import str_or_empty as _str_or_empty
 from fxapk.analyzers._common import truncate as _truncate
 from fxapk.core.models import (
@@ -63,14 +64,6 @@ _MAX_RESOURCE_BYTES = 4 * 1024 * 1024
 _MAX_TOTAL_RESOURCE_BYTES = 64 * 1024 * 1024
 _RESOURCE_SUFFIXES = (".js", ".html", ".htm")
 _SNIPPET_MAX = 200
-
-_SEVERITY_BY_NAME = {s.name: s for s in Severity}
-
-
-def _severity_from(value: Any, fallback: Severity) -> Severity:
-    name = str(value).strip().upper()
-    return _SEVERITY_BY_NAME.get(name, fallback)
-
 
 def _is_h5_resource(path: str) -> bool:
     """assets/ 或 /www/ 下的 .js/.html（uni-app/H5 前端代码）。"""

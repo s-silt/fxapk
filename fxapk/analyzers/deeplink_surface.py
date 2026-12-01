@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
+from fxapk.analyzers._common import parse_manifest_bool as _parse_bool
 from fxapk.core.models import AnalyzerResult, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer, load_rules
 from fxapk.core.xmlutil import UnsafeXmlError as _UnsafeXmlError
@@ -48,17 +49,6 @@ _FALLBACK_HIGH_HINTS: tuple[str, ...] = (
     "webview", "web", "h5", "browser", "pay", "wallet", "recharge", "cashier",
     "jump", "redirect", "scheme", "deeplink", "router", "open", "external",
 )
-
-
-def _parse_bool(value: str | None) -> bool | None:
-    if value is None:
-        return None
-    v = value.strip().lower()
-    if v in ("true", "1"):
-        return True
-    if v in ("false", "0"):
-        return False
-    return None
 
 
 @dataclass

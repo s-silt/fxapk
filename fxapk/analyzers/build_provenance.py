@@ -26,7 +26,11 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from fxapk.analyzers._common import app_so_paths, collect_dex_strings
+from fxapk.analyzers._common import (
+    app_so_paths,
+    collect_dex_strings,
+    iter_bounded_so_bytes,
+)
 from fxapk.core.gobuildinfo import parse_go_buildinfo
 from fxapk.core.models import (
     AnalyzerResult,
@@ -538,28 +542,15 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         ``_MAX_TOTAL_LIB_BYTES``、库数 ``_MAX_LIBS``、路径总数 ``_MAX_PATHS``。绝不抛。
         """
         counts = per_root if per_root is not None else {}
-        budget = _MAX_TOTAL_LIB_BYTES
-        for so_path in app_so_paths(ctx, self.name, max_libs=_MAX_LIBS):
-            if len(hits) >= _MAX_PATHS:
-                break
-            if budget <= 0:
-                logger.info("[%s] .so 累计读入达上限，剩余库未扫", self.name)
-                break
-            try:
-                declared = ctx.declared_size(so_path)
-            except Exception:
-                logger.debug("[%s] 查声明大小失败：%s", self.name, so_path, exc_info=True)
-                declared = None
-            if declared is not None and declared > _MAX_LIB_BYTES:
-                continue  # 超大库不读、不膨胀
-            try:
-                data = ctx.read_file(so_path)
-            except Exception:
-                logger.debug("[%s] 读 .so 失败，跳过：%s", self.name, so_path, exc_info=True)
-                continue
-            if not data or len(data) > _MAX_LIB_BYTES:
-                continue
-            budget -= len(data)
+        if len(hits) >= _MAX_PATHS:
+            return
+        for so_path, data in iter_bounded_so_bytes(
+            ctx,
+            self.name,
+            app_so_paths(ctx, self.name, max_libs=_MAX_LIBS),
+            max_bytes=_MAX_LIB_BYTES,
+            max_total_bytes=_MAX_TOTAL_LIB_BYTES,
+        ):
             for path in extract_paths(data, limit=_MAX_PATHS):
                 if len(hits) >= _MAX_PATHS:
                     break
@@ -567,6 +558,8 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
             # Go 产物：buildinfo 的 replace 指令直接给出开发机项目根。这条与 __FILE__ 提取
             # 互为兜底——__FILE__ 可能被配额或截断挡掉，replace 只有一条、永远进得来。
             self._collect_go_buildinfo(data, so_path, hits, counts)
+            if len(hits) >= _MAX_PATHS:
+                break
 
     def _collect_go_buildinfo(
         self,

@@ -21,7 +21,7 @@ import logging
 import re
 from typing import TYPE_CHECKING
 
-from fxapk.analyzers._common import app_so_paths
+from fxapk.analyzers._common import app_so_paths, iter_bounded_so_bytes
 from fxapk.core.gobuildinfo import parse_go_buildinfo
 from fxapk.core.models import AnalyzerResult, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer
@@ -107,27 +107,13 @@ class NativeConfigChannelAnalyzer(BaseAnalyzer):
         return result
 
     def _scan(self, ctx: "AnalysisContext") -> dict | None:
-        budget = _MAX_TOTAL_LIB_BYTES
-        for so_path in app_so_paths(ctx, self.name, max_libs=_MAX_LIBS):
-            if budget <= 0:
-                logger.info("[%s] .so 累计读入达上限，剩余库未扫", self.name)
-                break
-            try:
-                declared = ctx.declared_size(so_path)
-            except Exception:
-                logger.debug("[%s] 查声明大小失败：%s", self.name, so_path, exc_info=True)
-                declared = None
-            if declared is not None and declared > _MAX_LIB_BYTES:
-                continue
-            try:
-                data = ctx.read_file(so_path)
-            except Exception:
-                logger.debug("[%s] 读 .so 失败，跳过：%s", self.name, so_path, exc_info=True)
-                continue
-            if not data or len(data) > _MAX_LIB_BYTES:
-                continue
-            budget -= len(data)
-
+        for so_path, data in iter_bounded_so_bytes(
+            ctx,
+            self.name,
+            app_so_paths(ctx, self.name, max_libs=_MAX_LIBS),
+            max_bytes=_MAX_LIB_BYTES,
+            max_total_bytes=_MAX_TOTAL_LIB_BYTES,
+        ):
             control_hits = [s.decode() for s in _CONTROL_SYMBOLS if s in data]
             if len(control_hits) < _MIN_CONTROL_SYMBOLS:
                 continue

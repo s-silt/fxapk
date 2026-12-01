@@ -23,6 +23,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.core.models import (
     AnalyzerResult,
     Component,
@@ -353,15 +354,3 @@ class ComponentsAnalyzer(BaseAnalyzer):
             }
 
         return rules
-
-
-# ---------------------------------------------------------------------------
-# 模块级工具函数
-# ---------------------------------------------------------------------------
-
-
-def _as_str_list(value: object) -> list[str]:
-    """把规则字段规整为 str 列表（容忍 None / 非 list / 含非 str 元素）。"""
-    if not isinstance(value, list):
-        return []
-    return [item.strip() for item in value if isinstance(item, str) and item.strip()]
