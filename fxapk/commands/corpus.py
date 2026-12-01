@@ -155,12 +155,19 @@ def _query_entries(
 def _query_package_entries(
     root: Path, package_name: str, *, strip: bool, include_quarantined: bool
 ) -> list[dict]:
-    """Warm-cache package candidates, else the authoritative full load.
+    """Threshold-routed warm-cache package candidates, else authoritative load.
 
-    Callers still apply ``query``/``find_by`` to the result, so a candidate
-    superset yields byte-identical output to the full path.
+    Single-shot CLI passes ``use_derived_index=None`` so small corpora (< 256
+    rows) stream directly in memory without opening SQLite WAL.  Callers still
+    apply ``query``/``find_by`` to the result, so a candidate superset yields
+    byte-identical output to the full path.
     """
-    rows = _corpus.load_materialized_package_candidates(root, package_name, strip=strip)
+    rows = _corpus.load_materialized_package_candidates(
+        root,
+        package_name,
+        strip=strip,
+        use_derived_index=None,
+    )
     if rows is None:
         return _query_entries(root, include_quarantined=include_quarantined)
     return _corpus.visible_entries(rows, include_quarantined=include_quarantined)

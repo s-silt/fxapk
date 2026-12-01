@@ -9,12 +9,20 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 
 import pytest
 
 from fxapk.core import corpus
 from fxapk.core import corpus_catalog as catalog
 from fxapk.core import corpus_sqlite
+
+try:
+    from hypothesis import given, settings, strategies as st
+except ImportError:  # pragma: no cover - optional dev dependency
+    _HAS_HYPOTHESIS = False
+else:
+    _HAS_HYPOTHESIS = True
 
 
 _WAL_SUPPORTED = corpus_sqlite.is_supported_sqlite_version()
@@ -129,6 +137,7 @@ def test_version_gate_matrix() -> None:
     assert corpus_sqlite.is_supported_sqlite_version((3, 44, 5)) is False
     assert corpus_sqlite.is_supported_sqlite_version((3, 44, 6)) is True
     assert corpus_sqlite.is_supported_sqlite_version((3, 47, 1)) is False
+    assert corpus_sqlite.is_supported_sqlite_version((3, 49, 1)) is False
     assert corpus_sqlite.is_supported_sqlite_version((3, 50, 6)) is False
     assert corpus_sqlite.is_supported_sqlite_version((3, 50, 7)) is True
     assert corpus_sqlite.is_supported_sqlite_version((3, 51, 2)) is False
@@ -626,3 +635,430 @@ def test_package_candidates_none_on_concurrent_catalog_change(
     assert corpus.load_materialized_package_candidates(
         root, "com.example.alpha", strip=False
     ) is None
+
+
+def _create_fast_private_dir(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        status = corpus_sqlite._create_private_windows_dir(path)
+        if status == "error":
+            path.mkdir(parents=True, exist_ok=True)
+    else:
+        os.mkdir(path, 0o700)
+    return path
+
+
+def _seed_synthetic_rows(root: Path, specs: list[dict[str, object]]) -> None:
+    """Write deterministic synthetic manifest.jsonl + catalog.jsonl rows into ``root``."""
+    manifest_lines: list[str] = []
+    catalog_lines: list[str] = []
+    for idx, spec in enumerate(specs):
+        sha = hashlib.sha256(f"fxapk-syn-row-{idx}".encode("utf-8")).hexdigest()
+        surface = str(spec["surface"])
+        suffix = "" if surface == "static" else f"_{surface}"
+        report_path = f"reports/{sha}/2.1.0_hyprules{suffix}.report.json"
+        pkg = str(spec["package_name"])
+        case_ids = sorted(set(str(c) for c in spec["case_ids"]))  # type: ignore[union-attr]
+        state = str(spec["record_state"])
+        reason = "synthetic-quarantine" if state == catalog.RECORD_QUARANTINED else None
+        sign_sha = hashlib.sha256(
+            f"fxapk-syn-cert-{spec['sign_bucket']}".encode("utf-8")
+        ).hexdigest()
+        domain = f"node-{idx:04d}.synthetic.test"
+        manifest_row = {
+            "analysis_status": "complete",
+            "app_score": 80 if spec["app_type"] == "fraud" else 15,
+            "app_type": str(spec["app_type"]),
+            "build_environments": [],
+            "case_id": case_ids[0] if len(case_ids) == 1 else None,
+            "case_ids": case_ids,
+            "case_ioc_scope_indexed": True,
+            "catalog_authority_materialized": True,
+            "cname_edges": [],
+            "completeness": 1.0,
+            "counts": {"endpoints": 1, "findings": 0, "leads": 1},
+            "dependency_versions": None,
+            "domains": [domain],
+            "evidence_surface": surface,
+            "finding_ids": [],
+            "ingest_sequence": idx + 1,
+            "is_hardened": spec["packer"] is not None,
+            "key_iocs": [domain],
+            "mode": "passive",
+            "native_lib_hashes": [],
+            "package_name": pkg,
+            "packer": spec["packer"],
+            # Deliberately keep manifest record_state active even when catalog quarantines it,
+            # verifying catalog authority wins identically across both routes.
+            "record_state": catalog.RECORD_ACTIVE,
+            "record_state_reason": None,
+            "relation_index_version": corpus.RELATION_INDEX_VERSION,
+            "relation_status": "qualified_candidates",
+            "remote_config_objects": [],
+            "report_bytes_sha256": hashlib.sha256(f"bytes-{sha}".encode("utf-8")).hexdigest(),
+            "report_bytes_sha256_origin": "ingest",
+            "report_path": report_path,
+            "ruleset_digest": "hyprules",
+            "sample_sha256": sha,
+            "sample_sha256_synthetic": False,
+            "schema_version": "1.2",
+            "sign_sha256": sign_sha,
+            "tool_version": "2.1.0",
+            "version_code": 100 + idx,
+            "version_name": f"1.{idx}.0",
+            "visibility": None,
+        }
+        cat_row = {
+            "case_ids": case_ids,
+            "evidence_surface": surface,
+            "ingest_sequence": idx + 1,
+            "record_state": state,
+            "record_state_reason": reason,
+            "ruleset_digest": "hyprules",
+            "sample_sha256": sha,
+            "tool_version": "2.1.0",
+        }
+        manifest_lines.append(
+            json.dumps(manifest_row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        )
+        catalog_lines.append(
+            json.dumps(cat_row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        )
+    corpus.manifest_path(root).write_text(
+        "\n".join(manifest_lines) + ("\n" if manifest_lines else ""),
+        encoding="utf-8",
+    )
+    catalog.catalog_path(root).write_text(
+        "\n".join(catalog_lines) + ("\n" if catalog_lines else ""),
+        encoding="utf-8",
+    )
+
+
+def _canon_bytes(obj: object) -> bytes:
+    return json.dumps(
+        obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def test_sqlite_3_49_1_unsupported_version_fallback_and_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _create_fast_private_dir(tmp_path / "corpus_3491")
+    _seed_corpus(root)
+    expected = corpus.load_materialized_manifest(root, use_derived_index=False)
+
+    monkeypatch.setattr(corpus_sqlite.sqlite3, "sqlite_version", "3.49.1")
+    monkeypatch.setattr(corpus_sqlite.sqlite3, "sqlite_version_info", (3, 49, 1))
+
+    avail = corpus_sqlite.check_backend_availability(root)
+    assert avail.available is False
+    assert avail.reason == "unsupported_sqlite_version"
+    assert avail.sqlite_version == "3.49.1"
+
+    assert corpus.load_materialized_manifest(root, use_derived_index=True) == expected
+    assert not corpus._derived_index_dir(root).exists()
+
+    with corpus.CorpusQuerySession(root) as session:
+        assert session.load_manifest() == expected
+        assert session.load_package_candidates("com.example.alpha", strip=False) is None
+    assert not corpus._derived_index_dir(root).exists()
+
+
+def test_threshold_routing_small_vs_large_and_bounds(tmp_path: Path) -> None:
+    empty_dir = _create_fast_private_dir(tmp_path / "empty")
+    assert corpus.should_use_derived_index(empty_dir) is False
+    assert corpus.load_materialized_manifest(empty_dir) == []
+    assert not corpus._derived_index_dir(empty_dir).exists()
+
+    small_dir = _create_fast_private_dir(tmp_path / "small")
+    small_specs = [
+        {
+            "surface": "static",
+            "package_name": f"com.synthetic.small.app{i}",
+            "case_ids": [f"case-{i % 2}"],
+            "record_state": catalog.RECORD_ACTIVE,
+            "packer": None,
+            "app_type": "benign",
+            "sign_bucket": i % 3,
+        }
+        for i in range(5)
+    ]
+    _seed_synthetic_rows(small_dir, small_specs)
+    assert corpus.should_use_derived_index(small_dir, min_rows=8) is False
+    assert corpus.should_use_derived_index(small_dir) is False
+
+    small_auto = corpus.load_materialized_manifest(small_dir, min_rows=8)
+    small_ref = corpus.load_materialized_manifest(small_dir, use_derived_index=False)
+    assert _canon_bytes(small_auto) == _canon_bytes(small_ref)
+    assert not corpus._derived_index_dir(small_dir).exists()
+
+    # Package lookup in auto mode (< threshold) skips SQLite without creating derived dir.
+    assert (
+        corpus.load_materialized_package_candidates(
+            small_dir,
+            "com.synthetic.small.app1",
+            strip=False,
+            use_derived_index=None,
+            min_rows=8,
+        )
+        is None
+    )
+    assert not corpus._derived_index_dir(small_dir).exists()
+
+    # At/above threshold routes to SQLite WAL when supported and stays byte-identical.
+    large_dir = _create_fast_private_dir(tmp_path / "large")
+    large_specs = [
+        {
+            "surface": "static" if i % 2 == 0 else "unpacked",
+            "package_name": f"com.synthetic.large.app{i % 4}",
+            "case_ids": [f"case-{i % 3}"],
+            "record_state": catalog.RECORD_QUARANTINED if i == 1 else catalog.RECORD_ACTIVE,
+            "packer": "pack-a" if i % 3 == 0 else None,
+            "app_type": "fraud" if i % 2 == 0 else "benign",
+            "sign_bucket": i % 2,
+        }
+        for i in range(8)
+    ]
+    _seed_synthetic_rows(large_dir, large_specs)
+    assert corpus.should_use_derived_index(large_dir, min_rows=8) is True
+    assert corpus.should_use_derived_index(large_dir, min_rows=9) is False
+    # Default min_rows * 64 byte floor masks the 8-entry fixture even below a tight scan cap.
+    assert corpus.should_use_derived_index(large_dir, min_rows=256, max_scan_bytes=64) is False
+    # Disabling the byte floor exercises the max_scan_bytes early-route cap directly.
+    assert (
+        corpus.should_use_derived_index(
+            large_dir, min_rows=256, min_bytes=0, max_scan_bytes=64
+        )
+        is True
+    )
+
+    large_auto = corpus.load_materialized_manifest(large_dir, min_rows=8)
+    large_ref = corpus.load_materialized_manifest(large_dir, use_derived_index=False)
+    assert _canon_bytes(large_auto) == _canon_bytes(large_ref)
+    if _WAL_SUPPORTED and corpus_sqlite.check_backend_availability(large_dir).available:
+        assert (
+            corpus._derived_index_dir(large_dir) / corpus_sqlite.DEFAULT_DB_FILENAME
+        ).is_file()
+
+
+@_SKIP_UNSUPPORTED_SQLITE
+def test_corpus_query_session_reuses_connection_and_detects_catalog_changes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _require_private_local_dir(tmp_path / "session_corpus")
+    key_a, _key_b = _seed_corpus(root)
+    expected_before = corpus.load_materialized_manifest(root, use_derived_index=False)
+
+    with corpus.CorpusQuerySession(root) as session:
+        first = session.load_manifest()
+        assert first == expected_before
+        assert session._index is not None
+
+        # Second read warms & caches the single read-only WAL connection.
+        second = session.load_manifest()
+        assert second == expected_before
+        conn_first = session._index._read_conn
+        assert conn_first is not None
+
+        # Third read reuses the exact same SQLite connection without parsing JSONL.
+        def _fail_strict(*_a: object, **_kw: object) -> list[dict]:
+            raise AssertionError("warm session should reuse SQLite connection")
+
+        monkeypatch.setattr(corpus, "load_manifest_strict", _fail_strict)
+        monkeypatch.setattr(catalog, "load_catalog_strict", _fail_strict)
+
+        third = session.load_manifest()
+        assert third == expected_before
+        assert session._index._read_conn is conn_first
+
+        cand = session.load_package_candidates("com.example.alpha", strip=False)
+        assert cand is not None
+        assert corpus.query(cand, package_name="com.example.alpha") == corpus.query(
+            expected_before, package_name="com.example.alpha"
+        )
+        assert session._index._read_conn is conn_first
+
+        monkeypatch.undo()
+        catalog.bind_case(root, key_a, "case-session-refresh")
+        expected_after = corpus.load_materialized_manifest(root, use_derived_index=False)
+        assert expected_after != expected_before
+
+        refreshed = session.load_manifest()
+        assert refreshed == expected_after
+
+    assert session._index is None
+
+
+if _HAS_HYPOTHESIS:
+    _ROW_SPEC_STRATEGY = st.fixed_dictionaries(
+        {
+            "surface": st.sampled_from(["static", "unpacked"]),
+            "package_name": st.sampled_from(
+                [
+                    "com.synthetic.alpha",
+                    "com.synthetic.beta",
+                    "com.synthetic.gamma",
+                    "com.synthetic.MixedCase",
+                ]
+            ),
+            "case_ids": st.lists(
+                st.sampled_from(["case-01", "case-02", "case-03"]),
+                min_size=0,
+                max_size=3,
+                unique=True,
+            ),
+            "record_state": st.sampled_from(
+                [catalog.RECORD_ACTIVE, catalog.RECORD_QUARANTINED]
+            ),
+            "packer": st.sampled_from([None, "packer-a", "packer-b"]),
+            "app_type": st.sampled_from(["fraud", "benign"]),
+            "sign_bucket": st.integers(min_value=0, max_value=3),
+        }
+    )
+
+    @settings(max_examples=25, deadline=None)
+    @given(
+        specs=st.lists(_ROW_SPEC_STRATEGY, min_size=0, max_size=10),
+        threshold=st.integers(min_value=1, max_value=6),
+        include_quarantined=st.booleans(),
+        target_pkg=st.sampled_from(
+            [
+                "com.synthetic.alpha",
+                "com.synthetic.beta",
+                "com.synthetic.MixedCase",
+                "com.synthetic.absent",
+            ]
+        ),
+        target_case=st.sampled_from(["", "case-01", "case-02"]),
+        target_packer=st.sampled_from(["", "packer-a"]),
+        target_type=st.sampled_from(["", "fraud"]),
+    )
+    def test_hypothesis_streaming_vs_sqlite_wal_exact_equivalence(
+        specs: list[dict[str, object]],
+        threshold: int,
+        include_quarantined: bool,
+        target_pkg: str,
+        target_case: str,
+        target_packer: str,
+        target_type: str,
+    ) -> None:
+        """Property test: small-corpus streaming and SQLite WAL routes are 100% byte-identical."""
+        with tempfile.TemporaryDirectory(prefix="fxapk-hyp-corpus-") as tmp:
+            base = Path(tmp)
+            auto_dir = _create_fast_private_dir(base / "auto")
+            wal_dir = _create_fast_private_dir(base / "wal")
+            _seed_synthetic_rows(auto_dir, specs)
+            _seed_synthetic_rows(wal_dir, specs)
+
+            expected_route_sqlite = len(specs) >= threshold
+            assert corpus.should_use_derived_index(auto_dir, min_rows=threshold) is expected_route_sqlite
+
+            stream_rows = corpus.load_materialized_manifest(auto_dir, use_derived_index=False)
+            auto_rows = corpus.load_materialized_manifest(auto_dir, min_rows=threshold)
+            wal_cold = corpus.load_materialized_manifest(wal_dir, use_derived_index=True)
+            wal_warm = corpus.load_materialized_manifest(wal_dir, use_derived_index=True)
+
+            with corpus.CorpusQuerySession(wal_dir) as session:
+                sess_rows = session.load_manifest()
+                sess_pkg_cand = session.load_package_candidates(target_pkg, strip=False)
+                sess_seen_cand = session.load_package_candidates(f" {target_pkg} ", strip=True)
+
+            expected_bytes = _canon_bytes(stream_rows)
+            assert _canon_bytes(auto_rows) == expected_bytes
+            assert _canon_bytes(wal_cold) == expected_bytes
+            assert _canon_bytes(wal_warm) == expected_bytes
+            assert _canon_bytes(sess_rows) == expected_bytes
+
+            if not expected_route_sqlite:
+                assert not corpus._derived_index_dir(auto_dir).exists()
+            elif (
+                _WAL_SUPPORTED
+                and specs
+                and corpus_sqlite.check_backend_availability(auto_dir).available
+            ):
+                assert (
+                    corpus._derived_index_dir(auto_dir) / corpus_sqlite.DEFAULT_DB_FILENAME
+                ).is_file()
+
+            # Compare visible_entries, query filters, and find_by outputs byte-for-byte.
+            vis_stream = corpus.visible_entries(stream_rows, include_quarantined=include_quarantined)
+            vis_auto = corpus.visible_entries(auto_rows, include_quarantined=include_quarantined)
+            vis_wal = corpus.visible_entries(wal_warm, include_quarantined=include_quarantined)
+            assert _canon_bytes(vis_auto) == _canon_bytes(vis_stream)
+            assert _canon_bytes(vis_wal) == _canon_bytes(vis_stream)
+
+            q_stream = corpus.query(
+                vis_stream,
+                package_name=target_pkg,
+                case_id=target_case,
+                packer=target_packer,
+                app_type=target_type,
+            )
+            q_auto = corpus.query(
+                vis_auto,
+                package_name=target_pkg,
+                case_id=target_case,
+                packer=target_packer,
+                app_type=target_type,
+            )
+            q_wal = corpus.query(
+                vis_wal,
+                package_name=target_pkg,
+                case_id=target_case,
+                packer=target_packer,
+                app_type=target_type,
+            )
+            assert _canon_bytes(q_auto) == _canon_bytes(q_stream)
+            assert _canon_bytes(q_wal) == _canon_bytes(q_stream)
+
+            # Package candidate fast-path equivalence (both strip=False and strip=True).
+            cand_wal = corpus.load_materialized_package_candidates(
+                wal_dir, target_pkg, strip=False, use_derived_index=True
+            )
+            q_cand_wal = corpus.query(
+                corpus.visible_entries(
+                    cand_wal if cand_wal is not None else wal_warm,
+                    include_quarantined=include_quarantined,
+                ),
+                package_name=target_pkg,
+                case_id=target_case,
+                packer=target_packer,
+                app_type=target_type,
+            )
+            q_cand_sess = corpus.query(
+                corpus.visible_entries(
+                    sess_pkg_cand if sess_pkg_cand is not None else sess_rows,
+                    include_quarantined=include_quarantined,
+                ),
+                package_name=target_pkg,
+                case_id=target_case,
+                packer=target_packer,
+                app_type=target_type,
+            )
+            assert _canon_bytes(q_cand_wal) == _canon_bytes(q_stream)
+            assert _canon_bytes(q_cand_sess) == _canon_bytes(q_stream)
+
+            seen_stream = corpus.find_by(vis_stream, f" {target_pkg} ", by="package_name")
+            cand_seen_wal = corpus.load_materialized_package_candidates(
+                wal_dir, f" {target_pkg} ", strip=True, use_derived_index=True
+            )
+            seen_wal = corpus.find_by(
+                corpus.visible_entries(
+                    cand_seen_wal if cand_seen_wal is not None else wal_warm,
+                    include_quarantined=include_quarantined,
+                ),
+                f" {target_pkg} ",
+                by="package_name",
+            )
+            seen_sess = corpus.find_by(
+                corpus.visible_entries(
+                    sess_seen_cand if sess_seen_cand is not None else sess_rows,
+                    include_quarantined=include_quarantined,
+                ),
+                f" {target_pkg} ",
+                by="package_name",
+            )
+            assert _canon_bytes(seen_wal) == _canon_bytes(seen_stream)
+            assert _canon_bytes(seen_sess) == _canon_bytes(seen_stream)

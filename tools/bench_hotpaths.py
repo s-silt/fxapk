@@ -30,6 +30,11 @@
       python tools/bench_hotpaths.py --cli-roots BASELINE_ROOT CANDIDATE_ROOT [--rounds R] [--warmup W]
       python tools/bench_hotpaths.py --analyzer-roots BASELINE_ROOT CANDIDATE_ROOT [--strings N]
                                      [--rounds R] [--warmup W] [--seed S]
+      python tools/bench_hotpaths.py --corpus-roots BASELINE_ROOT CANDIDATE_ROOT
+                                     [--corpus-sizes 50 1000] [--fixture-root DIR]
+                                     [--rounds R] [--warmup W] [--seed S]
+      python tools/bench_hotpaths.py --corpus-bench [--corpus-sizes 50 1000] [--fixture-root DIR]
+                                     [--rounds R] [--warmup W] [--seed S]
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ import json
 import os
 import platform
 import random
+import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -348,9 +355,14 @@ def _checkout_root(raw: str) -> Path:
 
 
 def _run_cli(root: Path, argv: list[str]) -> tuple[float, int, bytes]:
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("PYTHON", "FXAPK_"))
+    }
     env["PYTHONPATH"] = str(root)  # 只导入该检出的 fxapk
     env["PYTHONIOENCODING"] = "utf-8:strict"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     t0 = time.perf_counter()
     proc = subprocess.run(  # noqa: S603 — 固定参数列表，无 shell
         [sys.executable, "-m", "fxapk.cli", *argv],
@@ -409,6 +421,494 @@ def _cli_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inside_git_worktree(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return True
+    for parent in (resolved, *resolved.parents):
+        if (parent / ".git").exists():
+            return True
+    return False
+
+
+def _make_private_fixture_dir(path: Path) -> Path:
+    if path.exists():
+        shutil.rmtree(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        sys.path.insert(0, str(_ROOT))
+        from fxapk.core import corpus_sqlite
+
+        status = corpus_sqlite._create_private_windows_dir(path)
+        if status == "error":
+            path.mkdir(parents=True, exist_ok=True)
+    else:
+        os.mkdir(path, 0o700)
+    return path
+
+
+def _seed_synthetic_corpus(corpus_dir: Path, count: int, *, seed: int) -> str:
+    """Build a deterministic offline synthetic corpus; returns target package_name."""
+    _make_private_fixture_dir(corpus_dir)
+    manifest_lines: list[str] = []
+    catalog_lines: list[str] = []
+    target_pkg = f"com.synthetic.bench.app{count // 2:04d}"
+    for i in range(count):
+        sha = hashlib.sha256(f"fxapk-bench-{seed}-{count}-{i}".encode("utf-8")).hexdigest()
+        pkg = f"com.synthetic.bench.app{i:04d}"
+        case_id = f"case-syn-{i % 10:03d}"
+        quarantined = (i % 17 == 0) and (pkg != target_pkg)
+        state = "quarantined" if quarantined else "active"
+        reason = "synthetic-bench-quarantine" if quarantined else None
+        report_path = f"reports/{sha}/2.1.0_benchrules.report.json"
+        domain = f"node-{i:04d}.synthetic.test"
+        row = {
+            "analysis_status": "complete",
+            "app_score": 80 if i % 3 == 0 else 20,
+            "app_type": "fraud" if i % 3 == 0 else "benign",
+            "build_environments": [],
+            "case_id": case_id,
+            "case_ids": [case_id],
+            "case_ioc_scope_indexed": True,
+            "catalog_authority_materialized": True,
+            "cname_edges": [],
+            "completeness": 1.0,
+            "counts": {"endpoints": 1, "findings": 1, "leads": 1},
+            "dependency_versions": None,
+            "domains": [domain],
+            "evidence_surface": "static",
+            "finding_ids": ["SYNTHETIC-BENCH-001"],
+            "ingest_sequence": i + 1,
+            "is_hardened": bool(i % 5 == 0),
+            "key_iocs": [domain],
+            "mode": "passive",
+            "native_lib_hashes": [],
+            "package_name": pkg,
+            "packer": "synthetic-packer" if i % 5 == 0 else None,
+            "record_state": state,
+            "record_state_reason": reason,
+            "relation_index_version": "evidence-admission/1",
+            "relation_status": "qualified_candidates",
+            "remote_config_objects": [],
+            "report_bytes_sha256": hashlib.sha256(f"bytes-{sha}".encode("utf-8")).hexdigest(),
+            "report_bytes_sha256_origin": "ingest",
+            "report_path": report_path,
+            "ruleset_digest": "benchrules",
+            "sample_sha256": sha,
+            "sample_sha256_synthetic": False,
+            "schema_version": "1.2",
+            "sign_sha256": hashlib.sha256(f"cert-{i % 7}".encode("utf-8")).hexdigest(),
+            "tool_version": "2.1.0",
+            "version_code": 100 + (i % 20),
+            "version_name": f"1.{i % 20}.0",
+            "visibility": None,
+        }
+        cat_row = {
+            "case_ids": [case_id],
+            "evidence_surface": "static",
+            "ingest_sequence": i + 1,
+            "record_state": state,
+            "record_state_reason": reason,
+            "ruleset_digest": "benchrules",
+            "sample_sha256": sha,
+            "tool_version": "2.1.0",
+        }
+        manifest_lines.append(
+            json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        )
+        catalog_lines.append(
+            json.dumps(cat_row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        )
+    (corpus_dir / "manifest.jsonl").write_text(
+        "\n".join(manifest_lines) + ("\n" if manifest_lines else ""),
+        encoding="utf-8",
+    )
+    (corpus_dir / "catalog.jsonl").write_text(
+        "\n".join(catalog_lines) + ("\n" if catalog_lines else ""),
+        encoding="utf-8",
+    )
+    return target_pkg
+
+
+def _corpus_fixture_base(args: argparse.Namespace) -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
+    if args.fixture_root:
+        base = Path(args.fixture_root).resolve()
+        if _inside_git_worktree(base):
+            raise SystemExit(f"--fixture-root must be outside any git worktree: {base}")
+        base.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="fxapk-corpus-bench-", dir=str(base)))
+        return run_dir, None
+    tmp = tempfile.TemporaryDirectory(prefix="fxapk-corpus-bench-")
+    run_dir = Path(tmp.name).resolve()
+    if _inside_git_worktree(run_dir):
+        tmp.cleanup()
+        raise SystemExit(
+            f"default temp dir is inside a git worktree ({run_dir}); pass --fixture-root outside git"
+        )
+    return run_dir, tmp
+
+
+def _timing_summary(ts: list[float]) -> dict[str, float]:
+    med = statistics.median(ts)
+    p90 = _p90(ts)
+    return {
+        "median_s": med,
+        "p90_s": p90,
+        "median_ms": round(med * 1000.0, 3),
+        "p90_ms": round(p90 * 1000.0, 3),
+    }
+
+
+def _corpus_roots_bench(args: argparse.Namespace) -> int:
+    roots = {
+        "baseline": _checkout_root(args.corpus_roots[0]),
+        "candidate": _checkout_root(args.corpus_roots[1]),
+    }
+    if roots["baseline"] == roots["candidate"]:
+        print("baseline and candidate roots must differ", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(_ROOT))
+    from fxapk.core import corpus_sqlite
+
+    run_dir, tmp_ctx = _corpus_fixture_base(args)
+    try:
+        per_size: dict[str, dict] = {}
+        for count in args.corpus_sizes:
+            size_key = str(count)
+            corpora: dict[str, Path] = {}
+            target_pkg = ""
+            for mode in _MODES:
+                cdir = run_dir / f"size_{count}_{mode}"
+                target_pkg = _seed_synthetic_corpus(cdir, count, seed=args.seed)
+                corpora[mode] = cdir
+
+            commands = {
+                "ls_all": ["corpus", "ls"],
+                "ls_package": ["corpus", "ls", "--package", target_pkg],
+                "seen_package": ["corpus", "seen", target_pkg, "--by", "package_name"],
+            }
+            cold_times: dict[str, dict[str, float]] = {c: {} for c in commands}
+            warm_times: dict[str, dict[str, list[float]]] = {
+                c: {m: [] for m in _MODES} for c in commands
+            }
+            out_digest: dict[str, str] = {}
+
+            for cmd_name, base_argv in commands.items():
+                cold_outs: dict[str, bytes] = {}
+                for mode in _MODES:
+                    # Fresh cold corpus per command to measure true cold single-shot cost.
+                    cold_dir = run_dir / f"cold_{count}_{cmd_name}_{mode}"
+                    _seed_synthetic_corpus(cold_dir, count, seed=args.seed)
+                    elapsed, code, stdout = _run_cli(
+                        roots[mode], [*base_argv, "--corpus", str(cold_dir)]
+                    )
+                    if code != 0:
+                        print(f"FAILED cold {size_key} {cmd_name} {mode}: exit {code}", file=sys.stderr)
+                        return 1
+                    cold_times[cmd_name][mode] = elapsed
+                    cold_outs[mode] = stdout
+                if cold_outs["baseline"] != cold_outs["candidate"]:
+                    print(f"MISMATCH cold {size_key} {cmd_name}: stdout bytes differ", file=sys.stderr)
+                    return 1
+                out_digest[cmd_name] = hashlib.sha256(cold_outs["baseline"]).hexdigest()
+
+                for r in range(args.warmup + args.rounds):
+                    order = _MODES if r % 2 == 0 else _MODES[::-1]
+                    outs: dict[str, bytes] = {}
+                    for mode in order:
+                        elapsed, code, stdout = _run_cli(
+                            roots[mode], [*base_argv, "--corpus", str(corpora[mode])]
+                        )
+                        if code != 0:
+                            print(f"FAILED warm {size_key} {cmd_name} {mode}: exit {code}", file=sys.stderr)
+                            return 1
+                        outs[mode] = stdout
+                        if r >= args.warmup:
+                            warm_times[cmd_name][mode].append(elapsed)
+                    if outs["baseline"] != outs["candidate"]:
+                        print(f"MISMATCH warm {size_key} {cmd_name}: stdout bytes differ", file=sys.stderr)
+                        return 1
+                    if hashlib.sha256(outs["baseline"]).hexdigest() != out_digest[cmd_name]:
+                        print(f"MISMATCH cold_vs_warm {size_key} {cmd_name}", file=sys.stderr)
+                        return 1
+
+            per_size[size_key] = {
+                "rows": count,
+                "target_package": target_pkg,
+                "derived_index_created": {
+                    m: (corpora[m] / ".derived_index" / corpus_sqlite.DEFAULT_DB_FILENAME).is_file()
+                    for m in _MODES
+                },
+                "stdout_sha256": out_digest,
+                "cold_s": {
+                    c: {m: round(cold_times[c][m], 6) for m in _MODES} for c in commands
+                },
+                "warm": {
+                    c: {m: _timing_summary(warm_times[c][m]) for m in _MODES}
+                    for c in commands
+                },
+            }
+
+        print(json.dumps({
+            "kind": "corpus_cli_two_checkouts",
+            "measurement": (
+                "end-to-end fresh subprocess wall clock for fxapk corpus ls/seen on offline "
+                "synthetic fixtures; cold measures first query on fresh corpus, warm alternates "
+                "baseline/candidate per round after warmup; byte-identical stdout verified"
+            ),
+            "environment": {
+                "python": platform.python_version(),
+                "executable": sys.executable,
+                "implementation": platform.python_implementation(),
+                "os": platform.system(),
+                "machine": platform.machine(),
+                "sqlite_version": sqlite3.sqlite_version,
+                "wal_supported": corpus_sqlite.is_supported_sqlite_version(),
+            },
+            "roots": {m: str(p) for m, p in roots.items()},
+            "counts": {
+                "corpus_sizes": list(args.corpus_sizes),
+                "warmup": args.warmup,
+                "rounds": args.rounds,
+                "seed": args.seed,
+            },
+            "sizes": per_size,
+        }, indent=2))
+        return 0
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+        else:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def _corpus_self_bench(args: argparse.Namespace) -> int:
+    """Single-checkout offline synthetic corpus benchmark across routing modes."""
+    sys.path.insert(0, str(_ROOT))
+    from fxapk.core import corpus, corpus_sqlite
+
+    run_dir, tmp_ctx = _corpus_fixture_base(args)
+    try:
+        per_size: dict[str, dict] = {}
+        for count in args.corpus_sizes:
+            size_key = str(count)
+            cdir_auto = run_dir / f"self_{count}_auto"
+            cdir_wal = run_dir / f"self_{count}_wal"
+            target_pkg = _seed_synthetic_corpus(cdir_auto, count, seed=args.seed)
+            _seed_synthetic_corpus(cdir_wal, count, seed=args.seed)
+
+            expected = corpus.load_materialized_manifest(cdir_auto, use_derived_index=False)
+            expected_blob = json.dumps(
+                expected, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            expected_sha = hashlib.sha256(expected_blob).hexdigest()
+
+            # Prime warm caches where applicable.
+            t0 = time.perf_counter()
+            auto_cold = corpus.load_materialized_manifest(cdir_auto)
+            auto_cold_s = time.perf_counter() - t0
+            if auto_cold != expected:
+                print(f"MISMATCH cold auto load at size={count}", file=sys.stderr)
+                return 1
+
+            t0 = time.perf_counter()
+            wal_cold = corpus.load_materialized_manifest(cdir_wal, use_derived_index=True)
+            wal_cold_s = time.perf_counter() - t0
+            if wal_cold != expected:
+                print(f"MISMATCH cold forced sqlite load at size={count}", file=sys.stderr)
+                return 1
+
+            inproc: dict[str, list[float]] = {
+                "auto_load": [],
+                "forced_sqlite_load": [],
+                "streaming_load": [],
+                "resident_session_load": [],
+                "auto_pkg_lookup": [],
+                "forced_sqlite_pkg_lookup": [],
+                "resident_session_pkg_lookup": [],
+            }
+            with corpus.CorpusQuerySession(cdir_wal) as session:
+                if session.load_manifest() != expected:
+                    print(f"MISMATCH cold resident session load at size={count}", file=sys.stderr)
+                    return 1
+                for r in range(args.warmup + args.rounds):
+                    t0 = time.perf_counter()
+                    got_auto = corpus.load_materialized_manifest(cdir_auto)
+                    dt_auto = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    got_wal = corpus.load_materialized_manifest(cdir_wal, use_derived_index=True)
+                    dt_wal = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    got_stream = corpus.load_materialized_manifest(cdir_auto, use_derived_index=False)
+                    dt_stream = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    got_sess = session.load_manifest()
+                    dt_sess = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    cand_auto = corpus.load_materialized_package_candidates(
+                        cdir_auto, target_pkg, strip=False, use_derived_index=None
+                    )
+                    rows_auto = corpus.query(
+                        corpus.visible_entries(
+                            cand_auto if cand_auto is not None else corpus.load_materialized_manifest(cdir_auto)
+                        ),
+                        package_name=target_pkg,
+                    )
+                    dt_auto_pkg = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    cand_wal = corpus.load_materialized_package_candidates(
+                        cdir_wal, target_pkg, strip=False, use_derived_index=True
+                    )
+                    rows_wal = corpus.query(
+                        corpus.visible_entries(
+                            cand_wal if cand_wal is not None else corpus.load_materialized_manifest(cdir_wal, use_derived_index=True)
+                        ),
+                        package_name=target_pkg,
+                    )
+                    dt_wal_pkg = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    cand_sess = session.load_package_candidates(target_pkg, strip=False)
+                    rows_sess = corpus.query(
+                        corpus.visible_entries(
+                            cand_sess if cand_sess is not None else session.load_manifest()
+                        ),
+                        package_name=target_pkg,
+                    )
+                    dt_sess_pkg = time.perf_counter() - t0
+
+                    if not (got_auto == expected == got_wal == got_stream == got_sess):
+                        print(f"MISMATCH in-process full load at size={count}", file=sys.stderr)
+                        return 1
+                    expected_pkg = corpus.query(corpus.visible_entries(expected), package_name=target_pkg)
+                    if not (rows_auto == expected_pkg == rows_wal == rows_sess):
+                        print(f"MISMATCH in-process package lookup at size={count}", file=sys.stderr)
+                        return 1
+
+                    if r >= args.warmup:
+                        inproc["auto_load"].append(dt_auto)
+                        inproc["forced_sqlite_load"].append(dt_wal)
+                        inproc["streaming_load"].append(dt_stream)
+                        inproc["resident_session_load"].append(dt_sess)
+                        inproc["auto_pkg_lookup"].append(dt_auto_pkg)
+                        inproc["forced_sqlite_pkg_lookup"].append(dt_wal_pkg)
+                        inproc["resident_session_pkg_lookup"].append(dt_sess_pkg)
+
+            mcp_summary: dict[str, object] | None = None
+            mcp_src = _ROOT / "plugins" / "fxapk-mcp" / "src"
+            if mcp_src.is_dir():
+                if str(mcp_src) not in sys.path:
+                    sys.path.insert(0, str(mcp_src))
+                from fxapk_mcp import corpus_io as mcp_corpus_io
+
+                expected_active = [
+                    row for row in expected if row.get("record_state") == "active"
+                ]
+                mcp_corpus_io._clear_verified_authority_cache()
+                t0 = time.perf_counter()
+                mcp_cold = mcp_corpus_io.read_manifest_entries(cdir_wal)
+                mcp_cold_s = time.perf_counter() - t0
+                if mcp_cold != expected_active:
+                    print(f"MISMATCH mcp cold load at size={count}", file=sys.stderr)
+                    return 1
+                mcp_warm_times: list[float] = []
+                for r in range(args.warmup + args.rounds):
+                    t0 = time.perf_counter()
+                    mcp_warm = mcp_corpus_io.read_manifest_entries(cdir_wal)
+                    dt_mcp = time.perf_counter() - t0
+                    if mcp_warm != expected_active:
+                        print(f"MISMATCH mcp warm load at size={count}", file=sys.stderr)
+                        return 1
+                    if r >= args.warmup:
+                        mcp_warm_times.append(dt_mcp)
+                mcp_summary = {
+                    "cold_authority_validate_ms": round(mcp_cold_s * 1000.0, 3),
+                    "warm_verified_immutable_sqlite": _timing_summary(mcp_warm_times),
+                }
+
+            # End-to-end CLI subprocess measurements on the auto-routed corpus.
+            cli_cmds = {
+                "ls_all": ["corpus", "ls", "--corpus", str(cdir_auto)],
+                "ls_package": ["corpus", "ls", "--package", target_pkg, "--corpus", str(cdir_auto)],
+                "seen_package": [
+                    "corpus", "seen", target_pkg, "--by", "package_name", "--corpus", str(cdir_auto),
+                ],
+            }
+            cli_times: dict[str, list[float]] = {name: [] for name in cli_cmds}
+            cli_digests: dict[str, str] = {}
+            for name, argv in cli_cmds.items():
+                for r in range(args.warmup + args.rounds):
+                    elapsed, code, stdout = _run_cli(_ROOT, argv)
+                    if code != 0:
+                        print(f"FAILED cli {size_key} {name}: exit {code}", file=sys.stderr)
+                        return 1
+                    digest = hashlib.sha256(stdout).hexdigest()
+                    if name in cli_digests and cli_digests[name] != digest:
+                        print(f"MISMATCH cli nondeterministic {size_key} {name}", file=sys.stderr)
+                        return 1
+                    cli_digests[name] = digest
+                    if r >= args.warmup:
+                        cli_times[name].append(elapsed)
+
+            per_size[size_key] = {
+                "rows": count,
+                "target_package": target_pkg,
+                "route_auto_uses_sqlite": corpus.should_use_derived_index(cdir_auto),
+                "auto_derived_index_created": (
+                    cdir_auto / ".derived_index" / corpus_sqlite.DEFAULT_DB_FILENAME
+                ).is_file(),
+                "wal_derived_index_created": (
+                    cdir_wal / ".derived_index" / corpus_sqlite.DEFAULT_DB_FILENAME
+                ).is_file(),
+                "manifest_sha256": expected_sha,
+                "cold_load_ms": {
+                    "auto": round(auto_cold_s * 1000.0, 3),
+                    "forced_sqlite": round(wal_cold_s * 1000.0, 3),
+                },
+                "in_process": {k: _timing_summary(v) for k, v in inproc.items()},
+                "mcp_readonly": mcp_summary,
+                "cli_subprocess": {k: _timing_summary(v) for k, v in cli_times.items()},
+                "cli_stdout_sha256": cli_digests,
+            }
+
+        print(json.dumps({
+            "kind": "corpus_routing_self_benchmark",
+            "measurement": (
+                "offline synthetic corpus benchmark comparing auto threshold routing, forced SQLite WAL, "
+                "in-memory streaming, and persistent CorpusQuerySession; plus fresh CLI subprocess timing"
+            ),
+            "environment": {
+                "python": platform.python_version(),
+                "executable": sys.executable,
+                "implementation": platform.python_implementation(),
+                "os": platform.system(),
+                "machine": platform.machine(),
+                "sqlite_version": sqlite3.sqlite_version,
+                "wal_supported": corpus_sqlite.is_supported_sqlite_version(),
+                "derived_index_min_rows": corpus.DERIVED_INDEX_MIN_ROWS,
+            },
+            "counts": {
+                "corpus_sizes": list(args.corpus_sizes),
+                "warmup": args.warmup,
+                "rounds": args.rounds,
+                "seed": args.seed,
+            },
+            "sizes": per_size,
+        }, indent=2))
+        return 0
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+        else:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--strings", type=int, default=120_000)
@@ -420,13 +920,26 @@ def main() -> int:
     ap.add_argument("--cli-roots", nargs=2, metavar=("BASELINE_ROOT", "CANDIDATE_ROOT"))
     ap.add_argument("--analyzer-roots", nargs=2, metavar=("BASELINE_ROOT", "CANDIDATE_ROOT"),
                     help="两个检出根上的真实 _stage_run_analyzers 串行对比")
+    ap.add_argument("--corpus-roots", nargs=2, metavar=("BASELINE_ROOT", "CANDIDATE_ROOT"),
+                    help="两个检出根上的真实 corpus CLI 端到端对比（离线合成语料）")
+    ap.add_argument("--corpus-bench", action="store_true",
+                    help="单检出离线合成语料分流基准（小库/大库 + 常驻会话）")
+    ap.add_argument("--corpus-sizes", type=int, nargs="+", default=[50, 1000],
+                    help="合成语料库规模列表（默认：50 1000）")
+    ap.add_argument("--fixture-root", default="",
+                    help="离线合成夹具根目录（须在 git 工作树外，如 E:\\fxapkls\\bench_tmp）")
     ap.add_argument("--child", choices=_MODES, help=argparse.SUPPRESS)
     ap.add_argument("--analyzer-root", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.rounds < 1 or args.warmup < 0:
         ap.error("--rounds must be >= 1 and --warmup >= 0")
-    if args.cli_roots and args.analyzer_roots:
-        ap.error("--cli-roots and --analyzer-roots are mutually exclusive")
+    if any(size < 1 for size in args.corpus_sizes):
+        ap.error("--corpus-sizes values must be >= 1")
+    exclusive = sum(
+        bool(x) for x in (args.cli_roots, args.analyzer_roots, args.corpus_roots, args.corpus_bench)
+    )
+    if exclusive > 1:
+        ap.error("--cli-roots, --analyzer-roots, --corpus-roots and --corpus-bench are mutually exclusive")
     if args.child:
         _child(args)
         return 0
@@ -434,6 +947,10 @@ def main() -> int:
         return _cli_bench(args)
     if args.analyzer_roots:
         return _analyzer_bench(args)
+    if args.corpus_roots:
+        return _corpus_roots_bench(args)
+    if args.corpus_bench:
+        return _corpus_self_bench(args)
 
     passthrough = [
         "--strings", str(args.strings), "--consumers", str(args.consumers), "--cap", str(args.cap),

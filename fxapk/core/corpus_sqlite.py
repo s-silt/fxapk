@@ -98,7 +98,7 @@ _REMOTE_FS_TYPES = frozenset(
 _EXPLICIT_ROW_KEY_FIELDS = ("row_key", "entry_id", "record_id", "id")
 _KIND_FIELDS = ("kind", "record_type", "type")
 _PACKAGE_FIELDS = ("package_name", "package")
-_SHA256_FIELDS = ("sha256", "apk_sha256")
+_SHA256_FIELDS = ("sha256", "apk_sha256", "sample_sha256")
 _STATUS_FIELDS = ("status", "state")
 
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
@@ -372,46 +372,25 @@ def _has_ancestor_symlink_or_reparse(path: Path) -> bool:
     return False
 
 
-def _is_owner_private_windows_acl(
-    path: Path,
-    *,
-    require_protected_dacl: bool = True,
-) -> bool:
-    if os.name != "nt":
-        return True
-    abs_path = _resolve_consistent_abs_path(path)
-    if abs_path is None:
-        return False
-    try:
-        st = os.lstat(abs_path)
-    except OSError:
-        return False
-    if _is_reparse_or_symlink(st):
-        return False
-    if require_protected_dacl:
-        if not stat.S_ISDIR(st.st_mode):
-            return False
-    else:
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            return False
+_WIN_ACL_API: tuple[Any, ...] | None = None
+_WIN_DRIVE_TYPE_FN: Any | None = None
 
+
+def _get_win_acl_api() -> tuple[Any, ...] | None:
+    """Lazily bind Win32 ACL APIs and resolve the immutable process-user SID."""
+    global _WIN_ACL_API
+    if _WIN_ACL_API is not None:
+        return _WIN_ACL_API
+    if os.name != "nt":
+        return None
     try:
         import ctypes
         from ctypes import wintypes
 
         windll = getattr(ctypes, "windll", None)
         if windll is None:
-            return False
+            return None
 
-        se_file_object = 1
-        owner_security_information = 0x00000001
-        dacl_security_information = 0x00000004
-        se_dacl_present = 0x0004
-        se_dacl_protected = 0x1000
-        acl_size_information = 2
-        access_allowed_ace_type = 0x00
-        access_denied_ace_type = 0x01
-        inherit_only_ace = 0x08
         token_query = 0x0008
         token_user_info_class = 1
 
@@ -526,7 +505,7 @@ def _is_owner_private_windows_acl(
             token_query,
             ctypes.byref(token_handle),
         ):
-            return False
+            return None
         try:
             needed = wintypes.DWORD(0)
             advapi32.GetTokenInformation(
@@ -537,7 +516,7 @@ def _is_owner_private_windows_acl(
                 ctypes.byref(needed),
             )
             if needed.value < ctypes.sizeof(_TOKEN_USER):
-                return False
+                return None
             token_buf = ctypes.create_string_buffer(needed.value)
             if not advapi32.GetTokenInformation(
                 token_handle,
@@ -546,13 +525,93 @@ def _is_owner_private_windows_acl(
                 needed.value,
                 ctypes.byref(needed),
             ):
-                return False
+                return None
             token_user = _TOKEN_USER.from_buffer(token_buf)
             current_user_sid = _sid_to_str(ctypes.c_void_p(token_user.User.Sid))
         finally:
             kernel32.CloseHandle(token_handle)
         if not current_user_sid:
+            return None
+
+        allowed_owners = frozenset(
+            {
+                current_user_sid,
+                "S-1-5-18",      # NT AUTHORITY\SYSTEM
+                "S-1-5-32-544",  # BUILTIN\Administrators
+            }
+        )
+        allowed_sids = frozenset(
+            {
+                current_user_sid,
+                "S-1-3-4",       # OWNER RIGHTS
+                "S-1-5-18",      # NT AUTHORITY\SYSTEM
+                "S-1-5-32-544",  # BUILTIN\Administrators
+            }
+        )
+        _WIN_ACL_API = (
+            ctypes,
+            wintypes,
+            kernel32,
+            advapi32,
+            _ACL_SIZE_INFORMATION,
+            _ACE_HEADER,
+            _sid_to_str,
+            allowed_owners,
+            allowed_sids,
+        )
+        return _WIN_ACL_API
+    except Exception:
+        return None
+
+
+def _is_owner_private_windows_acl(
+    path: Path,
+    *,
+    require_protected_dacl: bool = True,
+) -> bool:
+    if os.name != "nt":
+        return True
+    abs_path = _resolve_consistent_abs_path(path)
+    if abs_path is None:
+        return False
+    try:
+        st = os.lstat(abs_path)
+    except OSError:
+        return False
+    if _is_reparse_or_symlink(st):
+        return False
+    if require_protected_dacl:
+        if not stat.S_ISDIR(st.st_mode):
             return False
+    else:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return False
+
+    api = _get_win_acl_api()
+    if api is None:
+        return False
+    try:
+        (
+            ctypes,
+            wintypes,
+            kernel32,
+            advapi32,
+            acl_size_cls,
+            ace_header_cls,
+            sid_to_str,
+            allowed_owners,
+            allowed_sids,
+        ) = api
+
+        se_file_object = 1
+        owner_security_information = 0x00000001
+        dacl_security_information = 0x00000004
+        se_dacl_present = 0x0004
+        se_dacl_protected = 0x1000
+        acl_size_information = 2
+        access_allowed_ace_type = 0x00
+        access_denied_ace_type = 0x01
+        inherit_only_ace = 0x08
 
         psid_owner = ctypes.c_void_p()
         pdacl = ctypes.c_void_p()
@@ -585,28 +644,11 @@ def _is_owner_private_windows_acl(
             if require_protected_dacl and (control.value & se_dacl_protected) == 0:
                 return False
 
-            owner_sid = _sid_to_str(psid_owner)
-            if not owner_sid:
+            owner_sid = sid_to_str(psid_owner)
+            if not owner_sid or owner_sid not in allowed_owners:
                 return False
-            allowed_owners = frozenset(
-                {
-                    current_user_sid,
-                    "S-1-5-18",      # NT AUTHORITY\SYSTEM
-                    "S-1-5-32-544",  # BUILTIN\Administrators
-                }
-            )
-            if owner_sid not in allowed_owners:
-                return False
-            allowed_sids = frozenset(
-                {
-                    current_user_sid,
-                    "S-1-3-4",       # OWNER RIGHTS
-                    "S-1-5-18",      # NT AUTHORITY\SYSTEM
-                    "S-1-5-32-544",  # BUILTIN\Administrators
-                }
-            )
 
-            size_info = _ACL_SIZE_INFORMATION()
+            size_info = acl_size_cls()
             if not advapi32.GetAclInformation(
                 pdacl,
                 ctypes.byref(size_info),
@@ -624,7 +666,7 @@ def _is_owner_private_windows_acl(
                     return False
                 if not ace_ptr.value:
                     return False
-                header = _ACE_HEADER.from_address(ace_ptr.value)
+                header = ace_header_cls.from_address(ace_ptr.value)
                 if header.AceType == access_denied_ace_type:
                     continue
                 if header.AceType != access_allowed_ace_type:
@@ -632,7 +674,7 @@ def _is_owner_private_windows_acl(
                 if header.AceSize < 12:
                     return False
                 sid_ptr = ctypes.c_void_p(ace_ptr.value + 8)
-                sid_str = _sid_to_str(sid_ptr)
+                sid_str = sid_to_str(sid_ptr)
                 if sid_str is None or sid_str not in allowed_sids:
                     return False
                 mask = wintypes.DWORD.from_address(ace_ptr.value + 4).value
@@ -824,6 +866,27 @@ def _create_private_windows_dir(path: Path) -> str:
         return "error"
 
 
+def _get_win_drive_type_fn() -> Any | None:
+    global _WIN_DRIVE_TYPE_FN
+    if _WIN_DRIVE_TYPE_FN is not None:
+        return _WIN_DRIVE_TYPE_FN
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        get_drive_type = windll.kernel32.GetDriveTypeW
+        get_drive_type.argtypes = [ctypes.c_wchar_p]
+        get_drive_type.restype = ctypes.c_uint
+        _WIN_DRIVE_TYPE_FN = get_drive_type
+        return _WIN_DRIVE_TYPE_FN
+    except Exception:
+        return None
+
+
 def _is_local_filesystem_windows(path: Path) -> bool:
     if os.name != "nt":
         return False
@@ -835,16 +898,10 @@ def _is_local_filesystem_windows(path: Path) -> bool:
     if len(drive) != 2 or drive[1] != ":" or not drive[0].isalpha():
         return False
 
+    get_drive_type = _get_win_drive_type_fn()
+    if get_drive_type is None:
+        return False
     try:
-        import ctypes
-
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
-            return False
-        kernel32 = windll.kernel32
-        get_drive_type = kernel32.GetDriveTypeW
-        get_drive_type.argtypes = [ctypes.c_wchar_p]
-        get_drive_type.restype = ctypes.c_uint
         drive_type = int(get_drive_type(drive + "\\"))
     except Exception:
         return False
@@ -964,7 +1021,9 @@ def _validate_cache_paths(cache_dir: Path, db_path: Path) -> tuple[bool, str]:
     return True, "ok"
 
 
-def _sqlite_uri(db_path: Path, *, read_only: bool) -> str:
+def _sqlite_uri(db_path: Path, *, read_only: bool, immutable: bool = False) -> str:
+    if immutable and not read_only:
+        raise ValueError("immutable SQLite URI requires read_only=True")
     abs_path = _resolve_consistent_abs_path(db_path)
     if abs_path is None:
         raise ValueError("unsafe SQLite database path")
@@ -973,7 +1032,85 @@ def _sqlite_uri(db_path: Path, *, read_only: bool) -> str:
         abs_posix = "/" + abs_posix
     encoded = quote(abs_posix, safe="/:")
     mode = "ro" if read_only else "rw"
+    if immutable:
+        return f"file:{encoded}?mode=ro&immutable=1"
     return f"file:{encoded}?mode={mode}"
+
+
+def _sidecar_is_absent(path: Path) -> bool:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _no_sidecars_present(db_path: Path) -> bool:
+    """Return True iff -wal, -shm, and -journal sidecars are all provably absent."""
+    return all(_sidecar_is_absent(sidecar) for sidecar in _sidecar_paths(db_path)[1:])
+
+
+def _verify_immutable_db_header(
+    abs_db: Path,
+    *,
+    max_db_bytes: int,
+) -> tuple[int, int, int, int] | None:
+    """Verify an existing DB file is private, bounded, regular, and carries APPLICATION_ID."""
+    try:
+        st_lstat = os.lstat(abs_db)
+    except OSError:
+        return None
+    if (
+        _is_reparse_or_symlink(st_lstat)
+        or not stat.S_ISREG(st_lstat.st_mode)
+        or st_lstat.st_nlink != 1
+        or st_lstat.st_size < 100
+        or st_lstat.st_size > max_db_bytes
+    ):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(os.fspath(abs_db), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or not _is_owner_private_posix(st)
+            or st.st_size < 100
+            or st.st_size > max_db_bytes
+        ):
+            return None
+        if (
+            st_lstat.st_ino == 0
+            or st.st_ino == 0
+            or (st.st_dev, st.st_ino) != (st_lstat.st_dev, st_lstat.st_ino)
+        ):
+            return None
+        if (
+            st.st_size != st_lstat.st_size
+            or st.st_mtime_ns != st_lstat.st_mtime_ns
+        ):
+            return None
+        header = os.read(fd, 100)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(header) < 100 or header[:16] != _SQLITE_HEADER_MAGIC:
+        return None
+    if int.from_bytes(header[68:72], "big") != APPLICATION_ID:
+        return None
+    return (
+        int(st_lstat.st_dev),
+        int(st_lstat.st_ino),
+        int(st_lstat.st_size),
+        int(st_lstat.st_mtime_ns),
+    )
 
 
 def _classify_writable_db_target(db_path: Path) -> str:
@@ -1209,7 +1346,6 @@ def _prepare_rows(
 
         payload_json = json.dumps(
             row,
-            sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
             allow_nan=False,
@@ -1320,7 +1456,7 @@ def _decode_row_json(
         return None
     try:
         parsed = json.loads(payload_json)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
@@ -1606,6 +1742,7 @@ class CorpusSqliteIndex:
         *,
         db_filename: str = DEFAULT_DB_FILENAME,
         limits: CacheLimits | None = None,
+        reuse_read_connection: bool = False,
     ) -> None:
         raw_cache_dir = Path(os.fspath(cache_dir))
         self._db_filename = _validate_db_filename(db_filename)
@@ -1613,6 +1750,28 @@ class CorpusSqliteIndex:
         self._cache_dir = raw_cache_dir if abs_cache_dir is None else abs_cache_dir
         self._db_path = self._cache_dir / self._db_filename
         self._limits = CacheLimits() if limits is None else limits
+        self._reuse_read_connection = bool(reuse_read_connection)
+        self._read_conn: sqlite3.Connection | None = None
+        self._read_conn_file_id: tuple[int, int] | None = None
+        self._read_conn_strip_udf_registered = False
+
+    def __enter__(self) -> CorpusSqliteIndex:
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close any cached read-only SQLite connection held by this instance."""
+        conn = self._read_conn
+        self._read_conn = None
+        self._read_conn_file_id = None
+        self._read_conn_strip_udf_registered = False
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                _LOGGER.debug("sqlite_read_connection_close_failed")
 
     @property
     def cache_dir(self) -> Path:
@@ -1635,26 +1794,35 @@ class CorpusSqliteIndex:
     def is_available(self) -> bool:
         return self.availability().available
 
-    def _open_read_connection(self) -> sqlite3.Connection | None:
+    def _open_read_connection(
+        self,
+        *,
+        _prechecked_stat: os.stat_result | None = None,
+        _paths_validated: bool = False,
+    ) -> sqlite3.Connection | None:
         if not is_supported_sqlite_version():
             return None
         abs_cache_dir = _resolve_consistent_abs_path(self._cache_dir)
         if abs_cache_dir is None:
             return None
         abs_db_path = abs_cache_dir / self._db_filename
-        ok, _ = _validate_cache_paths(abs_cache_dir, abs_db_path)
-        if not ok:
-            return None
-        try:
-            st = os.lstat(abs_db_path)
-        except OSError:
-            return None
+        if _prechecked_stat is None:
+            try:
+                st = os.lstat(abs_db_path)
+            except OSError:
+                return None
+        else:
+            st = _prechecked_stat
         if (
             _is_reparse_or_symlink(st)
             or not stat.S_ISREG(st.st_mode)
             or st.st_nlink != 1
         ):
             return None
+        if not _paths_validated:
+            ok, _ = _validate_cache_paths(abs_cache_dir, abs_db_path)
+            if not ok:
+                return None
         uri = _sqlite_uri(abs_db_path, read_only=True)
         try:
             conn = sqlite3.connect(
@@ -1675,6 +1843,75 @@ class CorpusSqliteIndex:
             conn.close()
             return None
         return conn
+
+    def _acquire_read_connection(self) -> tuple[sqlite3.Connection | None, bool]:
+        """Return ``(conn, close_after)``; reuses a verified RO connection when enabled."""
+        if not self._reuse_read_connection:
+            return self._open_read_connection(), True
+        if not is_supported_sqlite_version():
+            self.close()
+            return None, False
+        abs_cache_dir = _resolve_consistent_abs_path(self._cache_dir)
+        if abs_cache_dir is None:
+            self.close()
+            return None, False
+        abs_db_path = abs_cache_dir / self._db_filename
+        try:
+            st = os.lstat(abs_db_path)
+        except OSError:
+            self.close()
+            return None, False
+        if (
+            _is_reparse_or_symlink(st)
+            or not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+        ):
+            self.close()
+            return None, False
+        ok, _ = _validate_cache_paths(abs_cache_dir, abs_db_path)
+        if not ok:
+            self.close()
+            return None, False
+        file_id = (st.st_dev, st.st_ino)
+        if (
+            self._read_conn is not None
+            and st.st_ino != 0
+            and self._read_conn_file_id == file_id
+        ):
+            return self._read_conn, False
+        self.close()
+        conn = self._open_read_connection(
+            _prechecked_stat=st,
+            _paths_validated=True,
+        )
+        if conn is None:
+            return None, False
+        if st.st_ino != 0:
+            self._read_conn = conn
+            self._read_conn_file_id = file_id
+            self._read_conn_strip_udf_registered = False
+            return conn, False
+        return conn, True
+
+    def _finish_read_connection(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        close_after: bool,
+        failed: bool = False,
+    ) -> None:
+        if close_after:
+            conn.close()
+            return
+        if failed:
+            self.close()
+            return
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                _LOGGER.debug("sqlite_reused_connection_rollback_failed")
+                self.close()
 
     def _open_write_connection(self) -> sqlite3.Connection | None:
         if not is_supported_sqlite_version():
@@ -1746,6 +1983,7 @@ class CorpusSqliteIndex:
             max_key_bytes=self._limits.max_key_bytes,
         )
         prepared = _prepare_rows(rows, limits=self._limits)
+        self.close()
 
         conn = self._open_write_connection()
         if conn is None:
@@ -1834,9 +2072,10 @@ class CorpusSqliteIndex:
             expected_revision,
             max_key_bytes=self._limits.max_key_bytes,
         )
-        conn = self._open_read_connection()
+        conn, close_after = self._acquire_read_connection()
         if conn is None:
             return None
+        failed = False
         try:
             conn.execute("BEGIN DEFERRED")
             meta = _read_verified_metadata(
@@ -1847,9 +2086,10 @@ class CorpusSqliteIndex:
             conn.execute("ROLLBACK")
             return meta
         except sqlite3.Error:
+            failed = True
             return None
         finally:
-            conn.close()
+            self._finish_read_connection(conn, close_after=close_after, failed=failed)
 
     def read_row_by_key(
         self,
@@ -1868,9 +2108,10 @@ class CorpusSqliteIndex:
             max_bytes=self._limits.max_key_bytes,
             allow_empty=False,
         )
-        conn = self._open_read_connection()
+        conn, close_after = self._acquire_read_connection()
         if conn is None:
             return None
+        failed = False
         try:
             conn.execute("BEGIN DEFERRED")
             meta = _read_verified_metadata(
@@ -1891,9 +2132,10 @@ class CorpusSqliteIndex:
             decoded = _decode_row_json(row[0], limits=self._limits)
             return None if decoded is None else decoded[0]
         except sqlite3.Error:
+            failed = True
             return None
         finally:
-            conn.close()
+            self._finish_read_connection(conn, close_after=close_after, failed=failed)
 
     def read_rows(
         self,
@@ -1948,9 +2190,10 @@ class CorpusSqliteIndex:
             sql += " LIMIT -1 OFFSET ?"
             params.append(offset)
 
-        conn = self._open_read_connection()
+        conn, close_after = self._acquire_read_connection()
         if conn is None:
             return None
+        failed = False
         try:
             conn.execute("BEGIN DEFERRED")
             meta = _read_verified_metadata(
@@ -1982,9 +2225,10 @@ class CorpusSqliteIndex:
             conn.execute("ROLLBACK")
             return result
         except sqlite3.Error:
+            failed = True
             return None
         finally:
-            conn.close()
+            self._finish_read_connection(conn, close_after=close_after, failed=failed)
 
     def read_package_candidates(
         self,
@@ -2031,17 +2275,22 @@ class CorpusSqliteIndex:
 """
         violation_sql += " LIMIT 1"
 
-        conn = self._open_read_connection()
+        conn, close_after = self._acquire_read_connection()
         if conn is None:
             return None
+        failed = False
         try:
-            if require_unstripped_values:
+            if require_unstripped_values and (
+                close_after or not self._read_conn_strip_udf_registered
+            ):
                 conn.create_function(
                     "_fxapk_py_strip_violation",
                     1,
                     _python_strip_violation,
                     deterministic=True,
                 )
+                if not close_after:
+                    self._read_conn_strip_udf_registered = True
             conn.execute("BEGIN DEFERRED")
             meta = _read_verified_metadata(
                 conn,
@@ -2099,9 +2348,10 @@ class CorpusSqliteIndex:
             conn.execute("ROLLBACK")
             return result
         except sqlite3.Error:
+            failed = True
             return None
         finally:
-            conn.close()
+            self._finish_read_connection(conn, close_after=close_after, failed=failed)
 
     def read_snapshot(
         self,
@@ -2113,9 +2363,10 @@ class CorpusSqliteIndex:
             expected_revision,
             max_key_bytes=self._limits.max_key_bytes,
         )
-        conn = self._open_read_connection()
+        conn, close_after = self._acquire_read_connection()
         if conn is None:
             return None
+        failed = False
         try:
             conn.execute("BEGIN DEFERRED")
             meta = _read_verified_metadata(
@@ -2151,6 +2402,135 @@ class CorpusSqliteIndex:
                 return None
             return CacheSnapshot(metadata=meta, rows=tuple(rows))
         except sqlite3.Error:
+            failed = True
             return None
         finally:
-            conn.close()
+            self._finish_read_connection(conn, close_after=close_after, failed=failed)
+
+    def read_snapshot_immutable(
+        self,
+        *,
+        expected_revision: str | CorpusRevision,
+        max_db_bytes: int | None = None,
+    ) -> CacheSnapshot | None:
+        """Zero-write read of a pre-existing, fully checkpointed derived index.
+
+        Opens SQLite strictly with ``mode=ro&immutable=1`` only when the cache
+        directory and DB pass all trust/ACL/ownership/header checks and no
+        ``-wal``, ``-shm``, or ``-journal`` sidecar exists before or after the
+        read. Never creates, locks, checkpoints, invalidates, or modifies any
+        file on disk. Returns ``None`` on any ambiguity, staleness, or error.
+        """
+        if not is_supported_sqlite_version():
+            return None
+        norm_rev = _normalize_revision(
+            expected_revision,
+            max_key_bytes=self._limits.max_key_bytes,
+        )
+        db_byte_cap = (
+            max(self._limits.max_total_json_bytes * 2, 128 * 1024 * 1024)
+            if max_db_bytes is None
+            else int(max_db_bytes)
+        )
+        if db_byte_cap < 100:
+            return None
+
+        abs_cache_dir = _resolve_consistent_abs_path(self._cache_dir)
+        if abs_cache_dir is None:
+            return None
+        abs_db_path = _resolve_consistent_abs_path(abs_cache_dir / self._db_filename)
+        if abs_db_path is None or abs_db_path.parent != abs_cache_dir:
+            return None
+
+        ok, _ = _validate_private_local_dir(abs_cache_dir)
+        if not ok:
+            return None
+        ok, reason = _validate_existing_cache_file(abs_db_path)
+        if not ok or reason != "ok":
+            return None
+        if not _no_sidecars_present(abs_db_path):
+            return None
+
+        sig_before = _verify_immutable_db_header(
+            abs_db_path,
+            max_db_bytes=db_byte_cap,
+        )
+        if sig_before is None:
+            return None
+
+        uri = _sqlite_uri(abs_db_path, read_only=True, immutable=True)
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(
+                uri,
+                uri=True,
+                timeout=_BUSY_TIMEOUT_READ_MS / 1000.0,
+                isolation_level=None,
+            )
+            _configure_connection_common(
+                conn,
+                busy_timeout_ms=_BUSY_TIMEOUT_READ_MS,
+                read_only=True,
+            )
+            conn.execute("BEGIN DEFERRED")
+            meta = _read_verified_metadata(
+                conn,
+                expected_revision=norm_rev,
+                limits=self._limits,
+            )
+            if meta is None:
+                conn.execute("ROLLBACK")
+                return None
+
+            cursor = conn.execute(
+                "SELECT payload_json FROM manifest_rows ORDER BY seq ASC"
+            )
+            rows: list[dict[str, Any]] = []
+            total_bytes = 0
+            for (payload_json,) in cursor:
+                if len(rows) >= self._limits.max_rows:
+                    conn.execute("ROLLBACK")
+                    return None
+                decoded = _decode_row_json(payload_json, limits=self._limits)
+                if decoded is None:
+                    conn.execute("ROLLBACK")
+                    return None
+                row_dict, row_bytes = decoded
+                total_bytes += row_bytes
+                if total_bytes > self._limits.max_total_json_bytes:
+                    conn.execute("ROLLBACK")
+                    return None
+                rows.append(row_dict)
+            conn.execute("ROLLBACK")
+            if len(rows) != meta.row_count:
+                return None
+        except (sqlite3.Error, ValueError, TypeError):
+            return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    _LOGGER.debug("sqlite_immutable_read_close_failed")
+
+        if not _no_sidecars_present(abs_db_path):
+            return None
+        try:
+            st_after = os.lstat(abs_db_path)
+        except OSError:
+            return None
+        if (
+            _is_reparse_or_symlink(st_after)
+            or not stat.S_ISREG(st_after.st_mode)
+            or st_after.st_nlink != 1
+        ):
+            return None
+        sig_after = (
+            int(st_after.st_dev),
+            int(st_after.st_ino),
+            int(st_after.st_size),
+            int(st_after.st_mtime_ns),
+        )
+        if sig_after != sig_before:
+            return None
+        return CacheSnapshot(metadata=meta, rows=tuple(rows))
