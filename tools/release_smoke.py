@@ -209,7 +209,7 @@ def main(argv: list[str]) -> int:
         if not isinstance(meta, dict) or meta.get("sample_sha256") != expected_sha256:
             raise SystemExit("报告的 sample_sha256 与合成 APK 不符")
         if meta.get("online") is not False:
-            raise SystemExit("离线分析报告的 meta.online 不为 False")
+            raise SystemExit("离线分析报告中 meta 的 online 标记不为 False")
 
         digest_proc = _run([str(fxapk_exe), "digest", str(report_path)], root=root)
         digest_payload = json.loads(digest_proc.stdout)
