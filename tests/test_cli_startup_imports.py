@@ -76,7 +76,7 @@ def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 @pytest.mark.parametrize("args", [
     [], ["--version"], ["leak-scan", "--diff", "-"],
-    ["digest", "--help"], ["letters", "--help"], ["corpus", "--help"], ["case", "--help"],
+    ["digest", "--help"], ["letters", "--help"], ["corpus", "--help"], ["case", "--help"], ["selfcheck", "--help"],
 ])
 def test_lightweight_cli_does_not_load_http_implementation(args: list[str]) -> None:
     result = _run(args)
@@ -132,3 +132,82 @@ def test_origin_ip_validation_still_delegates_to_shared_policy(monkeypatch) -> N
     with pytest.raises(ValueError, match="not a public Internet address"):
         _public_ip("192.0.2.1")
     assert seen == ["192.0.2.1"]
+
+
+def test_digest_missing_or_malformed_json_gives_offline_next_step_without_leaking_payload(
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from fxapk.cli import app
+
+    runner = CliRunner()
+
+    missing = runner.invoke(app, ["digest", str(tmp_path / "missing-report.json")])
+    assert missing.exit_code == 1
+    assert missing.stdout == ""
+    assert "下一步（离线）" in missing.stderr
+    assert "--offline" in missing.stderr
+
+    malformed_path = tmp_path / "malformed-report.json"
+    malformed_path.write_text('{"synthetic-unclosed-sentinel": ', encoding="utf-8")
+    malformed = runner.invoke(app, ["digest", str(malformed_path)])
+    assert malformed.exit_code == 1
+    assert malformed.stdout == ""
+    assert "JSONDecodeError" in malformed.stderr
+    assert "下一步（离线）" in malformed.stderr
+    assert "--offline" in malformed.stderr
+    assert "synthetic-unclosed-sentinel" not in malformed.stderr + malformed.stdout
+
+    non_object_path = tmp_path / "array-report.json"
+    non_object_path.write_text('["synthetic-array-sentinel"]', encoding="utf-8")
+    non_object = runner.invoke(app, ["digest", str(non_object_path)])
+    assert non_object.exit_code == 1
+    assert non_object.stdout == ""
+    assert "下一步（离线）" in non_object.stderr
+    assert "--offline" in non_object.stderr
+    assert "synthetic-array-sentinel" not in non_object.stderr + non_object.stdout
+
+
+@pytest.mark.parametrize(
+    ("raw", "sentinel"),
+    [
+        ('["synthetic-array-sentinel"]', "synthetic-array-sentinel"),
+        ("null", None),
+        ('"synthetic-str-sentinel"', "synthetic-str-sentinel"),
+        ("42", None),
+        ("true", None),
+    ],
+)
+def test_letters_non_object_json_exits_1_before_output_with_offline_hint(
+    tmp_path: Path,
+    raw: str,
+    sentinel: str | None,
+) -> None:
+    from typer.testing import CliRunner
+
+    from fxapk.cli import app
+
+    runner = CliRunner()
+    report_path = tmp_path / "non-object-report.json"
+    report_path.write_text(raw, encoding="utf-8")
+    out_dir = tmp_path / "letters-out"
+
+    result = runner.invoke(app, ["letters", str(report_path), "--out", str(out_dir)])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "错误" in result.stderr
+    assert "下一步（离线）" in result.stderr
+    assert "--offline" in result.stderr
+    if sentinel is not None:
+        assert sentinel not in result.stderr + result.stdout
+    assert not out_dir.exists()
+    assert not (tmp_path / "letters").exists()
+
+    valid_path = tmp_path / "valid-empty-report.json"
+    valid_path.write_text("{}", encoding="utf-8")
+    valid_out = tmp_path / "valid-letters-out"
+    valid_res = runner.invoke(app, ["letters", str(valid_path), "--out", str(valid_out)])
+    assert valid_res.exit_code == 0
+    assert (valid_out / "letters" / "index.md").is_file()
