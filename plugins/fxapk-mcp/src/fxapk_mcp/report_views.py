@@ -309,6 +309,7 @@ def project_evidence_slice(report: Mapping[str, Any], *, evidence_id: object) ->
         return {"status": "invalid_query", "reason": "invalid evidence_id"}
 
     matches: list[dict[str, Any]] = []
+    seen_match_keys: set[tuple[str, str, str, str, str, str]] = set()
     total_matches = 0
     truncated = False
     scan_truncated = False
@@ -334,8 +335,21 @@ def project_evidence_slice(report: Mapping[str, Any], *, evidence_id: object) ->
                     if item.get("evidence_id") != eid:
                         continue
                     total_matches += 1
+                    projected = _project_evidence_item(collection, item)
+                    status_map = projected["status"]
+                    match_key = (
+                        projected["collection"],
+                        projected["source"],
+                        projected["evidence_scope"],
+                        status_map["structure_status"],
+                        status_map["reference_status"],
+                        status_map["reachability"],
+                    )
+                    if match_key in seen_match_keys:
+                        continue
                     if len(matches) < MAX_EVIDENCE_MATCHES:
-                        matches.append(_project_evidence_item(collection, item))
+                        seen_match_keys.add(match_key)
+                        matches.append(projected)
                     else:
                         truncated = True
 
@@ -487,13 +501,16 @@ def project_blocked_claims(report: Mapping[str, Any], *, compact: bool = False) 
                 else []
             )
             unassessed = (
-                sorted(
-                    {s for s in raw_unassessed if isinstance(s, str) and s in _KNOWN_SOURCE_CODES}
-                )
+                sorted({s for s in raw_unassessed if isinstance(s, str) and s in _KNOWN_SOURCE_CODES})
                 if isinstance(raw_unassessed, list)
                 else []
             )
-            eligible = entry.get("eligible") is True and claim not in blocked_set
+            eligible = (
+                entry.get("eligible") is True
+                and claim not in blocked_set
+                and not missing
+                and not unassessed
+            )
             claims[claim] = {
                 "eligible": eligible,
                 "missing_sources": missing,
@@ -657,11 +674,17 @@ def _project_closure_target(index: int, target: Mapping[str, Any]) -> dict[str, 
     origin_status = _allow(origin_map.get("status"), _ALLOWED_ORIGIN_STATUSES)
 
     raw_gaps = target.get("gaps")
-    gaps = (
-        sorted({g for g in raw_gaps if isinstance(g, str) and g in _ALLOWED_GAP_CODES})
+    gap_set = (
+        {g for g in raw_gaps if isinstance(g, str) and g in _ALLOWED_GAP_CODES}
         if isinstance(raw_gaps, list)
-        else []
+        else set()
     )
+    target_status = _allow(target.get("status"), _ALLOWED_CLOSURE_STATUSES)
+    if origin_required and origin_status != CLOSURE_COMPLETE:
+        gap_set.add("origin")
+        if target_status == CLOSURE_COMPLETE:
+            target_status = CLOSURE_PARTIAL
+    gaps = sorted(gap_set)
 
     raw_request_layer = raw_layers.get("request_target")
     request_layer = raw_request_layer if isinstance(raw_request_layer, Mapping) else None
@@ -669,7 +692,7 @@ def _project_closure_target(index: int, target: Mapping[str, Any]) -> dict[str, 
     return {
         "target_index": index,
         "kind": _allow(target.get("kind"), _ALLOWED_TARGET_KINDS),
-        "status": _allow(target.get("status"), _ALLOWED_CLOSURE_STATUSES),
+        "status": target_status,
         "layers": layers,
         "origin_required": origin_required,
         "origin_status": origin_status,

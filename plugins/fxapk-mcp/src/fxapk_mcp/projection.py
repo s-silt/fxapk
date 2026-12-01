@@ -25,11 +25,16 @@ _ALLOWED_EVIDENCE_SURFACES = frozenset({"static", "unpacked"})
 _ALLOWED_RELATION_STATUSES = frozenset({"qualified_candidates", "unknown"})
 _ALLOWED_REPACK_VERDICTS = frozenset({"self_built", "repack_suspected", "unknown"})
 
+RECORD_ACTIVE = "active"
 RECORD_QUARANTINED = "quarantined"
 
 
 def _is_quarantined(entry: Mapping[str, object]) -> bool:
-    return entry.get("record_state", "active") == RECORD_QUARANTINED
+    return entry.get("record_state", RECORD_ACTIVE) == RECORD_QUARANTINED
+
+
+def _is_active(entry: Mapping[str, object]) -> bool:
+    return entry.get("record_state", RECORD_ACTIVE) == RECORD_ACTIVE
 
 
 def _canonical_sha256(value: object) -> str | None:
@@ -172,7 +177,7 @@ def corpus_match(
     scanned = 0
     for entry in entries[:MAX_ENTRIES_SCANNED]:
         scanned += 1
-        if not isinstance(entry, dict) or _is_quarantined(entry):
+        if not isinstance(entry, dict) or not _is_active(entry):
             continue
         if sha is not None:
             if entry.get("sample_sha256_synthetic") is True or entry.get("sample_sha256") != sha:

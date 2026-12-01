@@ -815,3 +815,125 @@ def test_attribution_empty_records_not_counted() -> None:
     body = letters.build_letters(_report_with_attr("x.com", ips))[0]["body_md"]
     assert "10.0.0.4".replace(".", "\\.") in body
     assert "落地 IP（未知）" not in body and "另有" not in body
+
+
+def test_letter_renders_concise_next_steps_and_deduplicates_lists() -> None:
+    layer = _five_layer(
+        "198.51.100.30",
+        holder=None,
+        asn=13335,
+        asn_org="Cloudflare",
+        category="cdn",
+        edge="Cloudflare",
+    )
+    layer["resource_holder"]["deferred"] = "case_close"
+    lead = {
+        "category": "DOMAIN",
+        "value": "edge.example.test",
+        "subject": "示例主体",
+        "where_to_request": "CDN / 分发服务商：Cloudflare",
+        "advice": "建议调证",
+        "shape_uncertain": True,
+        "sni_masquerade": ["spoof.example.invalid", "spoof.example.invalid"],
+        "evidence_to_obtain": ["分发配置与回源记录", "分发配置与回源记录", "访问日志"],
+        "source_refs": [
+            {"evidence_id": "ev-dup-01", "source": "dex", "location": "classes.dex", "scope": "case_evidence"},
+            {"evidence_id": "ev-dup-01", "source": "dex", "location": "classes.dex", "scope": "case_evidence"},
+            {"evidence_id": "ev-dup-02", "source": "runtime-pcap", "location": "cap.pcap", "scope": "case_evidence"},
+        ],
+    }
+    report = {
+        "meta": {
+            "manual_restores": [
+                {
+                    "category": "DOMAIN",
+                    "value": "edge.example.test",
+                    "source": "source_tier",
+                    "reason": "synthetic review",
+                }
+            ]
+        },
+        "leads": [lead],
+        "endpoints": [
+            {
+                "value": "edge.example.test",
+                "kind": "domain",
+                "enrichment": {"attribution": {"endpoint": "edge.example.test", "kind": "domain", "ips": [layer]}},
+            }
+        ],
+    }
+
+    out = letters.build_letters(report)
+    assert len(out) == 1
+    letter = out[0]
+    assert letter["evidence_items"] == ["分发配置与回源记录", "访问日志"]
+    assert letter["evidence_refs"] == ["ev-dup-01", "ev-dup-02"]
+    assert letter["sni_masquerade"] == ["spoof.example.invalid"]
+
+    body = letter["body_md"]
+    assert "## 核验与发函下一步" in body
+    assert body.index("## 核验与发函下一步") < body.index("厂商调证受理参考")
+    next_section = body.split("## 核验与发函下一步", 1)[1].split("厂商调证受理参考", 1)[0]
+    assert "人工放行依据" in next_section
+    assert "版本号或序号" in next_section
+    assert "被冒用 SNI 域名持有方" in next_section
+    assert "不得将边缘节点写作源站或实际运营者" in next_section
+    assert "RDAP 登记信息" in next_section
+    assert "资源实例" not in body
+
+
+def test_letter_renders_domain_level_ipless_edge_attribution() -> None:
+    report = {
+        "leads": [_lead_for("dist.example.test")],
+        "endpoints": [
+            {
+                "value": "dist.example.test",
+                "kind": "domain",
+                "enrichment": {
+                    "attribution": {
+                        "endpoint": "dist.example.test",
+                        "kind": "domain",
+                        "ips": [],
+                        "domain_edge_provider": {
+                            "name": "Amazon CloudFront",
+                            "role": "cdn_edge",
+                            "tier": "confirmed",
+                        },
+                    }
+                },
+            }
+        ],
+    }
+
+    out = letters.build_letters(report)
+    assert len(out) == 1
+    body = out[0]["body_md"]
+    assert "基础设施归属链" in body
+    assert "域名级边缘/CDN/分发：Amazon CloudFront" in body
+    assert "边缘产品非源站、非实际运营者" in body
+    assert "实际运营者：未知" in body
+
+
+def test_redacted_cloud_credential_marker_never_produces_letter() -> None:
+    report = {
+        "leads": [
+            {
+                "category": "BACKEND_CREDENTIAL",
+                "value": "aliyun:aliyun_access_key=[REDACTED]",
+                "where_to_request": "阿里云",
+                "evidence_to_obtain": ["账户与审计日志"],
+                "advice": "建议调证",
+                "source_refs": [
+                    {"evidence_id": "ev-cloud-1", "source": "resource", "location": "assets/cfg.json", "scope": "case_evidence"}
+                ],
+            }
+        ]
+    }
+    assert letters.build_letters(report) == []
+
+
+def test_write_letters_empty_index_includes_safe_local_next_step(tmp_path: Path) -> None:
+    letters.write_letters([], str(tmp_path))
+    index_text = (tmp_path / "letters" / "index.md").read_text(encoding="utf-8")
+    assert "（本样本无可套打的调证线索。）" in index_text
+    assert "fxapk digest <report.json>" in index_text
