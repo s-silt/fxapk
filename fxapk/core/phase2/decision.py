@@ -1462,8 +1462,13 @@ def run_gate(
 
     # None preserves the historical programmatic API; CLI always supplies the
     # validated completeness bit, independently of positive G9 observations.
-    if survey_established_hosts is None or survey_assessed is False:
+    if survey_established_hosts is None:
         declarations.append(_G10_DECLARATION)
+    elif survey_assessed is False:
+        declarations.append(
+            "HONEST_GAP[G10]: 包外 pcap survey 的覆盖完整性尚未确认，不能据此作穷尽性排除。"
+            "G8 仍核对 Phase1 报告内的运行时信号，G9 仍核对已提供的 established 观察。"
+        )
 
     return GateReport(
         ok=not blockers,
