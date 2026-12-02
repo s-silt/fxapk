@@ -59,8 +59,12 @@ FOFA 多个 API 视图归同一来源族，Shodan/InternetDB 亦然；不同来�
 | `schema_version` | `phase2-survey/1.0` |
 | `case_id` / `inventory_fingerprint` | 当前已验证案件与证据清单的精确身份 |
 | `status` / `truncated` | `complete` / `partial` / `unassessed`；显式布尔截断标记 |
-| `endpoints` | `ip` 与非空 `observations`（`established`、`established_then_reset`、`syn_only`） |
-| `capture_bindings` | `package_id`、`sample_sha256`、`artifact_path`、`sha256`；须精确匹配不可变包登记的 PCAP/PCAPNG |
+| `endpoints[].ip` | IP 地址。需要保留端口时写成 `IPv4:port` 或 `[IPv6]:port`，端口范围为 1–65535。 |
+| `endpoints[].observations` | 非空数组。每条观测的 `state` 可取 `established`、`established_then_reset`、`syn_only`、`reset`、`unknown`。前两种计入已建立连接的主机集合。 |
+| `capture_bindings` | 每项的 `package_id`、`sample_sha256`、`artifact_path`、`sha256` 须精确匹配不可变包登记的 PCAP/PCAPNG。 |
+| `capture_window` | 观测和抓包绑定项均可填写同一窗口标签。只有恰好一项已核验的抓包绑定使用该标签，复核材料才会把观测的窗口标为已验证。 |
+
+即使抓包绑定齐全，只要含有 `unknown` 观测，声明为 `complete` 的输入也会按 `partial` 评估，保留 G10 覆盖缺口。`reset` 和 `unknown` 均可进入逐条复核材料，两者本身都不能证实已建立连接。
 
 只有 `complete` 且未截断、覆盖全部包的全部登记抓包、每包至少一份，才去除 G10。默认限制 8 MiB、JSON 深度 32、端点 10 万、总观察 25 万；超限不当成空结果。门禁把实际判读的原始字节原子留为 `phase2/survey.json`，回执记录哈希与 assessment；复核时快照须字节一致。这些检查证明输入身份与声明一致，不重新解析 PCAP，不证明生成方找到了所有连接；gate PASS 不是端点归属或案件闭环证明。
 

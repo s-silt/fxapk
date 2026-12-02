@@ -571,6 +571,7 @@ def test_package_candidates_reject_ambiguous_payload(tmp_path: Path, mutate) -> 
         # overflowing real decodes to a non-finite float
         ',"num":1e999}',
     ],
+    ids=["oversize-row", "excessive-depth", "nonfinite-float"],
 )
 def test_package_candidates_reject_nonmatching_row_outside_bounds(
     tmp_path: Path, suffix: str

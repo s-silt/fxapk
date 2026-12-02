@@ -421,12 +421,16 @@ def test_ambiguous_binding_label_is_never_a_verified_window(tmp_path: Path) -> N
 
 def test_complete_survey_with_unknown_row_is_partial_and_keeps_g10(tmp_path: Path, capsys) -> None:
     case_dir, _, survey = _case(tmp_path)
+    survey["capture_bindings"][0]["capture_window"] = "w1"
     survey["endpoints"] = [{"ip": "198.51.100.9:443", "observations": [
-        {"state": "unknown"}, {"state": "reset"},
+        {"state": "unknown", "capture_window": "w1"}, {"state": "reset", "capture_window": "w1"},
     ]}]
     capsys.readouterr()
     assert main(["gate", "--case-dir", str(case_dir), "--survey", str(_write(tmp_path, survey))]) == 0
-    assert "HONEST_GAP[G10]" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "HONEST_GAP[G10]" in output
+    assert "未完整绑定" not in output
+    assert "覆盖完整性尚未确认" in output
     receipt = json.loads((case_dir / "phase2/gate-receipt.json").read_text(encoding="utf-8"))
     assert receipt["survey_assessment"] == "partial"
     assessed = load_survey(_write(tmp_path, survey), inventory=build_inventory(case_dir), case_dir=case_dir)
@@ -434,6 +438,7 @@ def test_complete_survey_with_unknown_row_is_partial_and_keeps_g10(tmp_path: Pat
     assert [(c.location, c.state) for c in assessed.connections] == [
         ("endpoints[0].observations[0]", "unknown"), ("endpoints[0].observations[1]", "reset")]
     projected = prepare_case_materials(case_dir)["survey"]
+    assert all(row["capture_window_verified"] for row in projected["connections"])
     assert [row["row_ref"] for row in projected["connections"]] == [
         "endpoints[0].observations[0]", "endpoints[0].observations[1]"]
 
