@@ -29,6 +29,27 @@ CAP_CA_TRUSTED = "ca_trusted"      # mitm CA 已装进设备系统信任库
 CAP_TSHARK = "tshark"              # 主机侧 tshark 可用（keylog 深度解密）
 CAP_TLS_KEYS = "tls_keys"          # 抓包产出了 NSS TLS Key Log
 
+#: 离线 eBPF 事件回灌标记（仅限离线已授权/合成产物，绝非实时设备抓包或明文能力）。
+CAP_OFFLINE_EBPF_INGEST = "offline_ebpf_ingest"
+
+#: 离线证据令牌集合：传入 :func:`resolve` 时一律从实时能力集剥离，防止把离线产物误报为实时抓包、设备或明文能力。
+OFFLINE_EVIDENCE_ONLY_CAPS: frozenset[str] = frozenset({
+    CAP_OFFLINE_EBPF_INGEST,
+    "ebpf",
+    "ebpf_events",
+    "ebpf_offline",
+    "runtime-ebpf",
+    "runtime_ebpf",
+})
+
+
+def _is_offline_evidence_cap(cap: object) -> bool:
+    """判定能力令牌是否属于仅离线证据（永不授予实时设备抓包或明文能力）。"""
+    if not isinstance(cap, str):
+        return False
+    norm = cap.strip().lower()
+    return norm in OFFLINE_EVIDENCE_ONLY_CAPS or "ebpf" in norm
+
 #: 支持的 capture 模式（单一事实源，cli.py capture --mode 与 capture.py 共用）。
 CAPTURE_MODES: tuple[str, ...] = ("floor-only", "both", "mitm-only", "no-proxy")
 
@@ -99,7 +120,9 @@ def _best_fallback(mode: str, available: frozenset[str]) -> str | None:
 
 def resolve(mode: str, available: set[str] | frozenset[str]) -> CapabilityPlan:
     """据模式 + 当前能力集产出结构化能力计划。未知模式回退按 floor-only 处理（保底、不抛）。"""
-    avail = frozenset(available)
+    raw_avail = frozenset(available)
+    offline_ignored = frozenset(cap for cap in raw_avail if _is_offline_evidence_cap(cap))
+    avail = raw_avail - offline_ignored
     m = mode if mode in MODE_FLOOR_CAPS else "floor-only"
     required = MODE_FLOOR_CAPS[m]
     missing = required - avail
@@ -108,6 +131,8 @@ def resolve(mode: str, available: set[str] | frozenset[str]) -> CapabilityPlan:
     best = reachable[0] if reachable else None
 
     notes: list[str] = []
+    if offline_ignored:
+        notes.append("离线 eBPF 证据仅作离线回灌，不构成实时抓包、内核探针或明文获取能力")
     degraded_to: str | None = None
     if ready:
         # both 缺增强(mitm/CA) → 记为等效 floor-only（仍抓 pcap，无代理明文）。
@@ -162,4 +187,26 @@ def plan_as_dict(plan: CapabilityPlan) -> dict[str, object]:
         "plaintext_reachable": list(plan.plaintext_reachable),
         "plaintext_best": plan.plaintext_best,
         "notes": list(plan.notes),
+    }
+
+
+def offline_ebpf_capability_summary(
+    *, provenance_verified: bool, unmodified_runtime: bool
+) -> dict[str, object]:
+    """返回离线 eBPF 回灌的纯只读能力边界声明（永不授予实时抓包、设备、PCAP 关联、归属或明文层能力）。"""
+    verified = provenance_verified is True
+    unmodified = verified and (unmodified_runtime is True)
+    return {
+        "schema": "fxapk.ebpf-events.v1",
+        "offline_ingest_only": True,
+        "review_only": True,
+        "device_capability_granted": False,
+        "live_capture_capable": False,
+        "live_kernel_probe_supported": False,
+        "plaintext_layer_granted": False,
+        "pcap_correlation_granted": False,
+        "positive_attribution_granted": False,
+        "exclusive_uid_ownership_proven": False,
+        "provenance_verified": verified,
+        "unmodified_runtime_only": unmodified,
     }
