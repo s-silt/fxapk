@@ -789,15 +789,13 @@ def test_structured_jadx_sources_context_supported_without_subprocess(tmp_path: 
     assert result.leads[0].source_refs[0].source == "jadx"
 
     pytest.importorskip("cryptography")
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
     from fxapk.core.appcrypto import CryptoRecipe, decrypt_bytes
 
     recipe = CryptoRecipe.from_meta(meta)
     assert recipe is not None
     plaintext = b"fixture evidence"
-    enc = Cipher(algorithms.AES(b"0123456789abcdef"), modes.ECB()).encryptor()
-    ciphertext = enc.update(plaintext + bytes([16]) * 16) + enc.finalize()
+    # Static legacy ciphertext fixture; this test does not encrypt with ECB.
+    ciphertext = bytes.fromhex("69f535d1d3f2b7529ff715d21238d680377222e061a924c591cd9c27ea163ed4")
     assert decrypt_bytes(ciphertext, recipe) is None
     manual = CryptoRecipe(key="0123456789abcdef", mode="ECB", iv_derive="none", payload_encoding="raw")
     assert decrypt_bytes(ciphertext, manual) == plaintext

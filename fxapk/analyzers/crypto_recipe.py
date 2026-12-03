@@ -534,6 +534,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                 try:
                     raw = raw.encode("utf-8", errors="strict")
                 except UnicodeEncodeError:
+                    logger.debug("[%s] Skipping JADX source with invalid Unicode", self.name)
                     continue
             elif isinstance(raw, (bytes, bytearray)):
                 if len(raw) > min(_MAX_JAVA_SOURCE_BYTES, bytes_left):
