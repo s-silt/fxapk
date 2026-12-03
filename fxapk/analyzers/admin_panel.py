@@ -22,9 +22,16 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from fxapk.core._rd10_response_panel import (
+    MAX_ARCHIVED_RESPONSE_RECORDS,
+    PanelPaymentModel,
+    classify_archived_response as _rd10_classify_archived_response,
+    load_default_model as _load_rd10_model,
+)
 from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.analyzers._common import (
     collect_dex_strings,
@@ -55,6 +62,8 @@ _MAX_TOTAL_RESOURCE_BYTES = 64_000_000
 _URL_RE = re.compile(r"https?://[^\s\"'<>)\]}\\]+", re.IGNORECASE)
 
 _DEFAULT_WHERE = "域名注册商 / 云服务商（IDC）"
+_MAX_FP_CANDIDATES = 32
+_RD10_TARGET_LABEL = "admin_panel_candidate"
 
 
 @dataclass
@@ -303,3 +312,74 @@ class AdminPanelAnalyzer(BaseAnalyzer):
 
     def _compile(self, pattern: object, pid: str) -> re.Pattern[str] | None:
         return compile_rule_regex(pattern, self.name, pid)
+
+    # ------------------------------------------------------------------
+    # 离线归档响应弱分类（RD10：仅接收显式传入的授权归档元数据或合成夹具）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def classify_archived_response(
+        record: Mapping[str, Any],
+        *,
+        model: PanelPaymentModel | None = None,
+    ) -> dict[str, Any] | None:
+        """对单条由授权离线调用方显式提供的归档响应元数据或合成夹具做 RD10 后台弱候选分类。"""
+        verdict = _rd10_classify_archived_response(record, model=model)
+        if verdict is None:
+            return None
+        return {
+            **verdict,
+            "matches_admin_panel_candidate": (
+                verdict["predicted_label"] == _RD10_TARGET_LABEL and verdict["is_candidate"]
+            ),
+        }
+
+    @staticmethod
+    def classify_archived_responses(
+        records: Sequence[Mapping[str, Any]],
+        *,
+        model: PanelPaymentModel | None = None,
+        max_records: int = MAX_ARCHIVED_RESPONSE_RECORDS,
+    ) -> list[dict[str, Any]]:
+        """批量筛选由授权离线调用方显式提供的归档响应元数据中的后台弱候选（硬性封顶，零联网）。
+
+        不自动扫描通用上下文中的文件，不补造缺失 HTTP 状态码，不记录或回显主机、路径、原始头体或凭据。
+        """
+        if (
+            not isinstance(records, Sequence)
+            or isinstance(records, (str, bytes, bytearray))
+            or isinstance(max_records, bool)
+            or not isinstance(max_records, int)
+            or max_records < 1
+        ):
+            return []
+        record_cap = min(max_records, MAX_ARCHIVED_RESPONSE_RECORDS)
+        active = model if model is not None else _load_rd10_model()
+        if active is None:
+            return []
+        candidates: list[dict[str, Any]] = []
+        for idx, record in enumerate(records):
+            if idx >= record_cap or len(candidates) >= _MAX_FP_CANDIDATES:
+                break
+            if not isinstance(record, Mapping):
+                continue
+            try:
+                verdict = active.classify_response(record)
+            except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
+                logger.debug(
+                    "[admin_panel] RD10 离线响应分类跳过记录 #%d（%s）",
+                    idx,
+                    type(exc).__name__,
+                )
+                continue
+            if (
+                verdict.get("is_candidate")
+                and verdict.get("predicted_label") == _RD10_TARGET_LABEL
+            ):
+                candidates.append(
+                    {
+                        **verdict,
+                        "matches_admin_panel_candidate": True,
+                    }
+                )
+        return candidates
