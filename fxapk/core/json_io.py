@@ -7,22 +7,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from fxapk.core.bounded_io import read_limited
 from fxapk.core.json_contract import parse_finite_json_float, reject_nonfinite_json_constant
 
 
-def read_json_bounded(path: Path, limit: int, depth_limit: int) -> tuple[Any, bytes]:
-    """读取有大小和深度上限的 JSON。NaN / Infinity 走公开 JSON 契约，直接拒绝。"""
-    if path.is_symlink():
-        raise ValueError("unsafe symlink")
-    size = path.stat().st_size
-    if size > limit:
-        raise OverflowError(f"file size {size} exceeds {limit}")
-    # The file can grow after stat(). Bound the actual read as well, rather
-    # than trusting an earlier size observation to limit allocation.
-    with path.open("rb") as stream:
-        raw = read_limited(stream, limit)
+def _parse_strict_json_bytes_bounded(raw: bytes, limit: int, depth_limit: int) -> Any:
     if len(raw) > limit:
         raise OverflowError(f"file size exceeds {limit} while reading")
     try:
@@ -36,7 +26,31 @@ def read_json_bounded(path: Path, limit: int, depth_limit: int) -> tuple[Any, by
         raise OverflowError(f"JSON depth exceeds {depth_limit}") from exc
     if depth > depth_limit:
         raise OverflowError(f"JSON depth exceeds {depth_limit}")
-    return payload, raw
+    return payload
+
+
+def read_json_stream_bounded(
+    stream: BinaryIO, limit: int, depth_limit: int
+) -> tuple[Any, bytes]:
+    """从已打开二进制句柄读取有大小和深度上限的严格 JSON（不关闭句柄）。"""
+    if isinstance(depth_limit, bool) or not isinstance(depth_limit, int) or depth_limit < 0:
+        raise ValueError("invalid_depth_limit")
+    raw = read_limited(stream, limit)
+    return _parse_strict_json_bytes_bounded(raw, limit, depth_limit), raw
+
+
+def read_json_bounded(path: Path, limit: int, depth_limit: int) -> tuple[Any, bytes]:
+    """读取有大小和深度上限的 JSON。NaN / Infinity 走公开 JSON 契约，直接拒绝。"""
+    if path.is_symlink():
+        raise ValueError("unsafe symlink")
+    size = path.stat().st_size
+    if size > limit:
+        raise OverflowError(f"file size {size} exceeds {limit}")
+    # The file can grow after stat(). Bound the actual read as well, rather
+    # than trusting an earlier size observation to limit allocation.
+    with path.open("rb") as stream:
+        raw = read_limited(stream, limit)
+    return _parse_strict_json_bytes_bounded(raw, limit, depth_limit), raw
 
 
 #: 与既有 report ingestion 一致的默认上限（case.py / phase2 inventory）。

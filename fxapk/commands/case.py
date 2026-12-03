@@ -122,6 +122,10 @@ def close_command(
 
     try:
         closure = close_report(report, config)
+        if "subpoena_return_chain" in report.meta:
+            from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
+
+            apply_subpoena_reassessment_gate(report.meta, closure)
         calculated = True
         write_report(
             report, report_json, on_json_written=acknowledge_json, preserve_null_health=null_health,
@@ -238,6 +242,7 @@ __all__ = [
     "case_app",
     "close_command",
     "closure_exit_code",
+    "ingest_return_command",
     "package_command",
     "review_command",
     "status_command",
@@ -348,3 +353,62 @@ def source_catalog_command(
         typer.echo(f"错误：来源目录参数或数据无效（{type(exc).__name__}）", err=True)
         raise typer.Exit(2) from exc
     typer.echo(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+
+
+@case_app.command("ingest-return")
+def ingest_return_command(
+    report_json: Path = typer.Argument(
+        ...,
+        parser=Path,
+        help="基线 fxapk report.json（只读，不修改原文件）。",
+    ),
+    return_manifest: Path = typer.Argument(
+        ...,
+        parser=Path,
+        help="离线调证回执清单 JSON。",
+    ),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        parser=Path,
+        help="新建输出 report.json 路径；独占原子创建，拒绝覆盖、别名或符号链接。",
+    ),
+    source_sha256: str | None = typer.Option(
+        None,
+        "--source-sha256",
+        help="可选：外部核对的本地回执原件 SHA-256（64 位十六进制）。",
+    ),
+) -> None:
+    """离线导入调证回执并原子生成新报告；核对本地原件字节与绑定，不提升闭环状态。"""
+    from fxapk.core.subpoena_return import SubpoenaReturnError, ingest_subpoena_return
+
+    try:
+        summary = ingest_subpoena_return(
+            report_json,
+            return_manifest,
+            out,
+            expected_source_sha256=source_sha256,
+        )
+    except (
+        SubpoenaReturnError,
+        OSError,
+        ValueError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+        UnicodeError,
+    ) as exc:
+        typer.echo(
+            f"错误：离线回执导入失败（{type(exc).__name__}）：{safe_exception_text(exc)}",
+            err=True,
+        )
+        raise typer.Exit(code=2) from exc
+
+    if summary.get("destination_verified") is False:
+        typer.echo("新报告已写入持有的目录，但无法确认请求的路径。请核对输出，不要直接重试。", err=True)
+        raise typer.Exit(code=2)
+
+    typer.echo(f"新报告已原子生成：{out}")
+    typer.echo(f"回执链路状态：{summary['chain_status']}")
+    typer.echo(f"已确认待发函下一跳：{summary['confirmed_pending_hop_count']}")
+    typer.echo("独立认证状态：未独立认证（清单自述不构成独立认证，闭环状态未提升）")
