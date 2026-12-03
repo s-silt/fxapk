@@ -552,6 +552,16 @@ def project_blocked_claims(report: Mapping[str, Any], *, compact: bool = False) 
     return out
 
 
+def _attach_offline_model_review(out: dict[str, Any], report: dict[str, Any]) -> None:
+    """Attach the shared advisory projection when the core provides it."""
+    try:
+        from fxapk.report.digest import project_offline_model_review
+    except ImportError:
+        return
+    if review := project_offline_model_review(report):
+        out["offline_model_review"] = review
+
+
 def blocked_claims(
     root: Path,
     *,
@@ -576,6 +586,7 @@ def blocked_claims(
     if out.get("status") == "ok":
         out["sample_sha256"] = sha
         out["report_bytes_sha256"] = digest
+        _attach_offline_model_review(out, report)
     return out
 
 
@@ -769,6 +780,7 @@ def five_layer_attribution(
     if out.get("status") == "ok":
         out["sample_sha256"] = sha
         out["report_bytes_sha256"] = digest
+        _attach_offline_model_review(out, report)
     return out
 
 

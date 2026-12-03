@@ -87,6 +87,13 @@ Use `--report-details` to include the fields below. Without it, the top-level ke
 
 `digest` provides limited redaction: sensitive-category values and fixed patterns for email addresses, domestic phone numbers, identity numbers and long digit strings in lead text. Names, addresses, international phone numbers and explanatory text in findings/visibility/closure/overseas_targets are not guaranteed to be removed. `--no-redact` restores raw values.
 
+`offline_model_review` is an optional section for human review in `digest` and successful MCP `blocked_claims` and `five_layer_attribution` responses.
+
+- RD6 shows the saved calibration status `ok` or `unavailable`. RD8 shows `available`, `no_prefixes`, `unavailable_dex_blind`, or `unavailable_prefix_scan`. Only `available` includes a count of recorded prefix candidates, capped at 32. `no_prefixes` appears only alongside another advisory.
+- RD9 counts domain candidate and exemption flags in the first 2,000 endpoint entries. RD11 counts review hints in the first 128 certificate records. Truncated counts cover only the entries scanned. Certificate identity checks still rely on `sign_sha256`.
+- RD10 uses a standalone archived-response classifier and has no persisted report field.
+- The RD7 ranker remains opt-in for synthetic evaluation.
+
 Protected Android cloud exact candidates are extracted offline without credential verification and are always redacted for this category.
 
 These outputs preserve sensitive values and need separate review: `jsonl`, `diff`, `lead show/restore/replay`, `corpus events/ls/seen/shared-config/shared-native/shared-build-env/link-candidates`, `probe-leads`, `pcap-leads`, `export` CSV, HTML/PDF, letters, corpus records, `case_correlation.json` and `report.json`. `corpus link-discover/link-explain/link-groups` default to `--evidence-values omit`; explicit `--evidence-values raw` restores values. `link-labels-validate/link-evaluate/link-readiness/link-train` emit aggregates only. Archives can also contain source-directory paths; compression neither redacts them nor authorizes third-party transmission.

@@ -2,6 +2,8 @@
 
 本文描述分层、运行契约和兼容边界。修改特殊分支前先读历史、注释与回归，不能仅以"重复"为由删除已有保护。
 
+`digest` 与 MCP 的 `blocked_claims`、`five_layer_attribution` 共用已保存 RD6、RD8、RD9、RD11 元数据的只读投影。MCP 在报告验证和视图成功后附加该段，旧核心缺少投影时省略。
+
 ## 依赖方向
 
 1. `core/models`、`source_status`、`json_contract`、`json_io`：共享结构、有限 JSON、大小/深度边界
