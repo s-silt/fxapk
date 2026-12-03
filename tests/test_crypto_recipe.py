@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -338,3 +339,928 @@ def test_read_text_truncates_oversized_file(monkeypatch) -> None:
 
     monkeypatch.setattr(cr, "_MAX_SCAN_BYTES", 10)
     assert CryptoRecipeAnalyzer()._read_text(_Ctx(), "x.js") == "A" * 10  # 截断到 10 字节（无修复则返回 100 字符）
+
+
+# ---------------------------------------------------------------------------
+# NX-1A：Java / Kotlin javax.crypto.Cipher AES(ECB/CBC/GCM) 静态同调用点提取
+# ---------------------------------------------------------------------------
+
+
+class _BoundedJavaFixture(FakeContext):
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+        payload = self._files.get(path)
+        if payload is None:
+            return None, "unavailable_context"
+        if len(payload) > max_bytes:
+            return None, "actual_over_cap"
+        return payload, None
+
+
+def _fixture_jca_imports(text: str) -> str:
+    if "import javax.crypto" in text:
+        return text
+    return (
+        "import javax.crypto.Cipher;\n"
+        "import javax.crypto.spec.SecretKeySpec;\n"
+        "import javax.crypto.spec.IvParameterSpec;\n"
+        "import javax.crypto.spec.GCMParameterSpec;\n"
+        + text
+    )
+
+
+def _ctx_with_files(files: dict[str, str]) -> FakeContext:
+    return _BoundedJavaFixture(files={
+        p: (_fixture_jca_imports(text) if p.endswith((".java", ".kt")) else text).encode("utf-8")
+        for p, text in files.items()
+    })
+
+
+def test_is_target_accepts_java_and_kotlin_alongside_js() -> None:
+    assert CryptoRecipeAnalyzer._is_target("assets/app.js") is True
+    assert CryptoRecipeAnalyzer._is_target("sources/com/example/Crypto.java") is True
+    assert CryptoRecipeAnalyzer._is_target("com/example/Crypto.kt") is True
+    assert CryptoRecipeAnalyzer._is_target("res/drawable/logo.png") is False
+    assert CryptoRecipeAnalyzer._is_target("assets/config.json") is False
+
+
+def test_java_cipher_aes_ecb_cbc_gcm_extracted_and_roundtrips() -> None:
+    """Java 同调用点 AES ECB/CBC/GCM（含 Base64、字节数组与静态 AAD）提取并按强度排序。"""
+    import base64
+
+    from fxapk.core.appcrypto import CryptoRecipe, decrypt_bytes, recipes_from_meta
+
+    b64_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+    b64_nonce = base64.b64encode(b"gcmnonce1234").decode("ascii")
+    java_src = f"""
+    package com.example.net;
+    import android.util.Base64;
+    import java.nio.charset.StandardCharsets;
+    import javax.crypto.Cipher;
+    import javax.crypto.spec.GCMParameterSpec;
+    import javax.crypto.spec.IvParameterSpec;
+    import javax.crypto.spec.SecretKeySpec;
+
+    public class ApiCrypto {{
+        private static final String ECB_KEY = "ecbkey0123456789";
+
+        public byte[] decEcb(byte[] ct) throws Exception {{
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(ECB_KEY.getBytes(StandardCharsets.UTF_8), "AES"));
+            return c.doFinal(ct);
+        }}
+
+        public byte[] decCbc(byte[] ct) throws Exception {{
+            byte[] keyBytes = Base64.decode("{b64_key}", Base64.NO_WRAP);
+            byte[] ivBytes = new byte[] {{
+                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+            }};
+            SecretKeySpec ks = new SecretKeySpec(keyBytes, "AES");
+            IvParameterSpec iv = new IvParameterSpec(ivBytes);
+            Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            cipher.init(Cipher.DECRYPT_MODE, ks, iv);
+            return cipher.doFinal(ct);
+        }}
+
+        public byte[] decGcm(byte[] ct) throws Exception {{
+            byte[] keyBytes = "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.UTF_8);
+            byte[] nonce = Base64.decode("{b64_nonce}", Base64.NO_WRAP);
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(keyBytes, "AES"), new GCMParameterSpec(128, nonce));
+            c.updateAAD("cfg-v1".getBytes(StandardCharsets.UTF_8));
+            return c.doFinal(ct);
+        }}
+    }}
+    """
+    result = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files({"sources/com/example/net/ApiCrypto.java": java_src})
+    )
+    meta = result.meta.get("crypto_recipe")
+    assert isinstance(meta, dict)
+    assert result.meta.get("crypto_recipe_count") == 3
+    recipes_raw = meta.get("recipes")
+    assert isinstance(recipes_raw, list) and len(recipes_raw) == 3
+
+    # 确定性排序：GCM > CBC > ECB；顶层与 recipes[0] 一致。
+    assert [r["mode"] for r in recipes_raw] == ["GCM", "CBC", "ECB"]
+    assert meta["mode"] == "GCM"
+    assert meta["padding"] == "NoPadding"
+    assert meta["gcm_tag_bits"] == 128
+    assert meta["aad"] == "cfg-v1"
+    assert meta["origin"] == "javax.crypto.Cipher"
+
+    assert not recipes_from_meta(meta)
+    top_recipe = CryptoRecipe.from_meta(meta)
+    assert top_recipe is not None
+    assert top_recipe.mode == "GCM" and not top_recipe.decode_eligible
+    assert meta["source_kind"] == "apk_source"
+    assert meta["source_sha256"] == hashlib.sha256(java_src.encode()).hexdigest()
+    assert meta["source_call_offset_unit"] == "unicode_codepoint"
+
+    pytest.importorskip("cryptography")
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    gcm_key = b"0123456789abcdef0123456789abcdef"
+    gcm_nonce = b"gcmnonce1234"
+    enc = Cipher(algorithms.AES(gcm_key), modes.GCM(gcm_nonce)).encryptor()
+    enc.authenticate_additional_data(b"cfg-v1")
+    ct = enc.update(b'{"api":"https://cfg.example.com"}') + enc.finalize() + enc.tag
+    assert decrypt_bytes(ct, top_recipe) is None
+    from fxapk.config.decode import decode_config_blob
+    assert not decode_config_blob(ct, recipes=meta).decoded
+
+
+def test_kotlin_explicit_base64_import_and_direct_init_extracted() -> None:
+    """Use explicit JCA/JDK imports; do not infer a Kotlin package receiver."""
+    kt_src = """
+    package com.example.kt
+    import java.util.Base64
+    import javax.crypto.Cipher
+    import javax.crypto.spec.GCMParameterSpec
+    import javax.crypto.spec.SecretKeySpec
+
+    class ConfigBox {
+        companion object {
+            private const val TRANS = "AES/GCM/NoPadding"
+        }
+
+        fun open(ct: ByteArray): ByteArray {
+            val KEY: ByteArray = Base64.getDecoder().decode("EBESExQVFhcYGRobHB0eHw==")
+            val nonce = Base64.getDecoder().decode("a3Qtbm9uY2UtMDAx")
+            val cipher = Cipher.getInstance(TRANS)
+            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(KEY, "AES"), GCMParameterSpec(96, nonce))
+            return cipher.doFinal(ct)
+        }
+    }
+    """
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": kt_src}))
+    meta = result.meta.get("crypto_recipe")
+    assert isinstance(meta, dict)
+    assert result.meta.get("crypto_recipe_count") == 1
+    assert meta["algo"] == "AES"
+    assert meta["mode"] == "GCM"
+    assert meta["padding"] == "NoPadding"
+    assert meta["key_encoding"] == "base64"
+    assert meta["key"] == "EBESExQVFhcYGRobHB0eHw=="
+    assert meta["iv_derive"] == "fixed"
+    assert meta["iv_value"] == "a3Qtbm9uY2UtMDAx"
+    assert meta["iv_encoding"] == "base64"
+    assert meta["gcm_tag_bits"] == 96
+    numeric_name = kt_src.replace("GCMParameterSpec(96,", "GCMParameterSpec(_128,")
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/ConfigBox.kt": numeric_name}))
+    assert result.meta.get("crypto_recipe") is None
+    bound_name = numeric_name.replace("val nonce =", "val _128 = 9_6\n            val nonce =")
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/ConfigBox.kt": bound_name}))
+    assert result.meta["crypto_recipe"]["gcm_tag_bits"] == 96
+    inherited = kt_src.replace("class ConfigBox {", "class ConfigBox : Parent() {")
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": inherited}))
+    assert result.meta.get("crypto_recipe") is None
+    callback = kt_src.replace(
+        "return cipher.doFinal(ct)", 'later({ cipher.updateAAD("fixture".toByteArray()) }); return cipher.doFinal(ct)',
+    )
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": callback}))
+    assert result.meta.get("crypto_recipe") is None
+    alias = kt_src.replace("import java.util.Base64", "import example.Other as Base64")
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": alias}))
+    assert result.meta.get("crypto_recipe") is None
+    shadowed = kt_src.replace("fun open(ct: ByteArray)", "fun open(Cipher: CustomFactory, ct: ByteArray)")
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": shadowed}))
+    assert result.meta.get("crypto_recipe") is None
+    getter = kt_src.replace("class ConfigBox {", 'class ConfigBox { val TRANS: String get() = "fixture"')
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": getter}))
+    assert result.meta.get("crypto_recipe") is None
+    extension = kt_src.replace("fun open(", "fun Other.open(")
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": extension}))
+    assert result.meta.get("crypto_recipe") is None
+    factory = kt_src.replace(
+        'Base64.getDecoder().decode("a3Qtbm9uY2UtMDAx")',
+        "kotlin.byteArrayOf(107, 116, 45, 110, 111, 110, 99, 101, 45, 48, 48, 49)",
+    )
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({
+        "com/example/kt/ConfigBox.kt": factory,
+        "com/example/kt/Ambiguous.kt": "package com.example.kt\nval kotlin = alternateFactory()",
+    }))
+    assert result.meta.get("crypto_recipe") is None
+    overload = kt_src.replace(
+        "class ConfigBox {",
+        "class ConfigBox { fun <T> SecretKeySpec(bytes: T, name: String) = fixtureKey()",
+    )
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": overload}))
+    assert result.meta.get("crypto_recipe") is None
+    mutable_lambda = kt_src.replace(
+        'val cipher = Cipher.getInstance(TRANS)',
+        'var cipher = Cipher.getInstance(TRANS)\n'
+        '            val later = lazy { cipher = anotherCipher() }\n'
+        '            cipher = Cipher.getInstance(TRANS)\n            later.value',
+    )
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": mutable_lambda}))
+    assert result.meta.get("crypto_recipe") is None
+    delegated = kt_src.replace("class ConfigBox {", 'class ConfigBox { val TRANS by lazy { "fixture" }')
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": delegated}))
+    assert result.meta.get("crypto_recipe") is None
+    primary_property = kt_src.replace(
+        "class ConfigBox {",
+        'private val prelude: String = "fixture"\n    class ConfigBox(val TRANS: String) {',
+    )
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": primary_property}))
+    assert result.meta.get("crypto_recipe") is None
+    long_header = kt_src.replace("val KEY", "val " + "KEY " * 1024 + "by fixture; val KEY", 1)
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"com/example/kt/ConfigBox.kt": long_header}))
+    assert result.meta.get("crypto_recipe") is None
+
+
+def test_rejected_java_members_spend_attempt_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fxapk.analyzers import crypto_recipe
+
+    names = [f"src/Source{i}.java" for i in range(8)]
+    checked = []
+
+    def reject(self, ctx, path, *, max_bytes):
+        checked.append(path)
+        return None, 0
+
+    monkeypatch.setattr(crypto_recipe, "_MAX_FILES", 2)
+    monkeypatch.setattr(CryptoRecipeAnalyzer, "_read_java_source", reject)
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files(dict.fromkeys(names, "synthetic")))
+    assert checked == names[:2]
+    assert not result.meta.get("crypto_recipe")
+
+
+def test_java_members_do_not_consume_legacy_js_scan_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fxapk.analyzers import crypto_recipe
+
+    monkeypatch.setattr(crypto_recipe, "_MAX_FILES", 1)
+    files = {"src/NoRecipe.java": "class NoRecipe {}", "assets/legacy.js": _SYNTHETIC_JS}
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files(files))
+    assert result.meta["crypto_recipe"]["source"] == "assets/legacy.js"
+
+
+def test_legacy_binary_keys_keep_first_equal_score() -> None:
+    from fxapk.analyzers.crypto_recipe import _RecipeCandidate
+
+    common = {"algo": "AES", "mode": "ECB", "padding": "Pkcs7", "iv_derive": "none", "key_encoding": "base64"}
+    first = _RecipeCandidate(**common, source="assets/z.js", key="QUFBQUFBQUFBQUFBQUFBQQ==", key_bytes=b"A" * 16)
+    second = _RecipeCandidate(**common, source="assets/a.js", key="QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=", key_bytes=b"B" * 32)
+    assert CryptoRecipeAnalyzer._rank_and_dedup([first, second])[0] is first
+
+
+@pytest.mark.parametrize("expression", [
+    '"""abc\\$suffix""".toByteArray(Charsets.UTF_8)',
+    '"""abc${suffix}""".toByteArray(Charsets.UTF_8)',
+])
+def test_kotlin_raw_interpolation_never_becomes_static_bytes(expression: str) -> None:
+    kt = """
+    import javax.crypto.Cipher
+    import javax.crypto.spec.SecretKeySpec
+    fun open(input: ByteArray, suffix: String): ByteArray {
+        val cipher = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(EXPR, "AES"))
+        return cipher.doFinal(input)
+    }
+    """.replace("EXPR", expression)
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Example.kt": kt}))
+    assert not result.meta.get("crypto_recipe")
+
+
+@pytest.mark.parametrize("guard", ["", "if (flag)", "if (flag)\n            "])
+def test_unbraced_assignment_is_not_a_dominating_recipe_binding(guard: str) -> None:
+    java = """
+    class Example {
+        byte[] open(byte[] input, boolean flag) throws Exception {
+            Cipher c;
+            GUARD c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES"));
+            return c.doFinal(input);
+        }
+    }
+    """.replace("GUARD", guard)
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Example.java": _fixture_jca_imports(java)}))
+    assert bool(result.meta.get("crypto_recipe")) == (not guard)
+    if not guard:
+        loop = java.replace(
+            "c.init(Cipher.DECRYPT_MODE,", "again: while (flag) { c.init(Cipher.DECRYPT_MODE,",
+        ).replace("return c.doFinal(input);", "c = newFactory(); } return c.doFinal(input);")
+        result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Example.java": _fixture_jca_imports(loop)}))
+        assert result.meta.get("crypto_recipe") is None
+
+
+@pytest.mark.parametrize("parameters, extracted", [("byte[] input", True), ("byte[] input, Other Holder", False)])
+def test_qualified_java_constant_must_not_resolve_through_shadowed_type(
+    parameters: str, extracted: bool,
+) -> None:
+    java = """
+    class Holder {
+        private static final String KEY = "0123456789abcdef";
+        byte[] open(PARAMETERS) throws Exception {
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(Holder.KEY.getBytes("UTF-8"), "AES"));
+            return c.doFinal(input);
+        }
+    }
+    class Other { String KEY; }
+    """.replace("PARAMETERS", parameters)
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Holder.java": _fixture_jca_imports(java)}))
+    assert bool(result.meta.get("crypto_recipe")) is extracted
+    if extracted:
+        field_shadow = java.replace("class Holder {", "class Holder { Other Holder;")
+        result = CryptoRecipeAnalyzer().analyze(
+            _ctx_with_files({"src/Holder.java": _fixture_jca_imports(field_shadow)})
+        )
+        assert result.meta.get("crypto_recipe") is None
+
+
+def test_java_pattern_variable_cannot_resolve_to_class_constant() -> None:
+    source = """
+    class Example {
+        static final String KEY = "0123456789abcdef";
+        byte[] open(Object value, byte[] input) throws Exception {
+            GUARD
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(KEY.getBytes("UTF-8"), "AES"));
+            return c.doFinal(input);
+        }
+    }
+    """
+    guard = "if (!(value instanceof String KEY && !KEY.isEmpty())) return input;"
+    declarator = 'String unused, KEY; observe(KEY = "abcdefghijklmnop");'
+    analyzer = CryptoRecipeAnalyzer()
+    for prefix, expected in (("", True), (guard, False), (declarator, False)):
+        java = _fixture_jca_imports(source.replace("GUARD", prefix))
+        result = analyzer.analyze(_ctx_with_files({"src/Example.java": java}))
+        assert bool(result.meta.get("crypto_recipe")) is expected
+
+
+def test_long_angle_run_cannot_escape_analyzer_resolution_budget() -> None:
+    source = _fixture_jca_imports("""
+        class Demo {
+            static final String KEY = "0123456789abcdef";
+            void run() throws Exception {
+                ANGLES;
+                String unused, KEY; consume(KEY = "abcdefghijklmnop");
+                Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+                c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(KEY.getBytes("UTF-8"), "AES"));
+            }
+        }
+    """.replace("ANGLES", ">" * 65_536))
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Demo.java": source}))
+    assert not result.meta.get("crypto_recipe")
+
+
+def test_mutable_java_byte_array_field_is_not_a_recipe_literal() -> None:
+    java = """
+    class Example {
+        private final byte[] key = new byte[]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        byte[] open(byte[] input) throws Exception {
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"));
+            return c.doFinal(input);
+        }
+        void mutate() { key[0] = 9; }
+    }
+    """
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Example.java": _fixture_jca_imports(java)}))
+    assert not result.meta.get("crypto_recipe")
+
+
+def test_gcm_alias_cannot_establish_an_independent_lifecycle() -> None:
+    java = """
+    class Example {
+        byte[] open(byte[] input) throws Exception {
+            Cipher original = Cipher.getInstance("AES/GCM/NoPadding");
+            Cipher alias = original;
+            alias.init(Cipher.DECRYPT_MODE,
+                new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES"),
+                new GCMParameterSpec(128, "synthetic-iv".getBytes("UTF-8")));
+            original.updateAAD("other alias".getBytes("UTF-8"));
+            return alias.doFinal(input);
+        }
+    }
+    """
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({"src/Example.java": _fixture_jca_imports(java)}))
+    assert not result.meta.get("crypto_recipe")
+
+
+def test_structured_jadx_sources_context_supported_without_subprocess(tmp_path: Path) -> None:
+    """上下文已带内存 jadx_sources 映射时直接扫描，不依赖外部进程。"""
+    java_src = """
+    class Holder {
+        byte[] f(byte[] ct) throws Exception {
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(2, new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES"));
+            return c.doFinal(ct);
+        }
+    }
+    """
+    from fxapk.core.jadx_sources import capture_sources, current_recipe_source_scope, read_verified_recipe_sources
+
+    ctx = FakeContext()
+    path = "com/example/Holder.java"
+    source = _fixture_jca_imports(java_src)
+    digest = hashlib.sha256(source.encode()).hexdigest()
+    ctx.jadx_sources = {path: source}  # type: ignore[attr-defined]
+    ctx.sample_sha256 = "a" * 64  # type: ignore[attr-defined]
+    assert not CryptoRecipeAnalyzer().analyze(ctx).meta.get("crypto_recipe")
+    cache, directory, index = tmp_path / "cache", tmp_path / "java", "c" * 64
+    (cache / index).mkdir(parents=True)
+    index_manifest = cache / index / "manifest.json"
+    index_manifest.write_bytes(b"{}")
+    (directory / path).parent.mkdir(parents=True)
+    (directory / path).write_bytes(source.encode("utf-8"))
+    receipt = capture_sources(cache, index, directory, coverage="complete", sample_sha256="a" * 64)
+    assert read_verified_recipe_sources(cache, "a" * 64, "d" * 64, receipt) is None
+    assert read_verified_recipe_sources(cache, "b" * 64, index, receipt) is None
+    verified = read_verified_recipe_sources(cache, "a" * 64, index, receipt)
+    assert verified is not None
+    ctx.verified_jadx_recipe_sources = verified  # type: ignore[attr-defined]
+    assert not CryptoRecipeAnalyzer().analyze(ctx).meta.get("crypto_recipe")
+    ctx.verified_jadx_recipe_sources = (cache, index, receipt)  # type: ignore[attr-defined]
+    assert not CryptoRecipeAnalyzer().analyze(ctx).meta.get("crypto_recipe")
+    with current_recipe_source_scope(ctx, verified):
+        result = CryptoRecipeAnalyzer().analyze(ctx)
+    assert not CryptoRecipeAnalyzer().analyze(ctx).meta.get("crypto_recipe")
+    index_manifest.write_bytes(b"{ } ")
+    assert read_verified_recipe_sources(cache, "a" * 64, index, receipt) is None
+    meta = result.meta.get("crypto_recipe")
+    assert isinstance(meta, dict)
+    assert meta["mode"] == "ECB"
+    assert meta["key"] == "0123456789abcdef"
+    assert meta["source_sha256"] == digest and isinstance(meta["source_call_offset"], int)
+    assert meta["source_kind"] == "verified_jadx" and meta["decode_eligible"] is False
+    assert result.leads[0].source_refs[0].source == "jadx"
+
+    pytest.importorskip("cryptography")
+    from fxapk.core.appcrypto import CryptoRecipe, decrypt_bytes
+
+    recipe = CryptoRecipe.from_meta(meta)
+    assert recipe is not None
+    plaintext = b"fixture evidence"
+    # Static legacy ciphertext fixture; this test does not encrypt with ECB.
+    ciphertext = bytes.fromhex("69f535d1d3f2b7529ff715d21238d680377222e061a924c591cd9c27ea163ed4")
+    assert decrypt_bytes(ciphertext, recipe) is None
+    manual = CryptoRecipe(key="0123456789abcdef", mode="ECB", iv_derive="none", payload_encoding="raw")
+    assert decrypt_bytes(ciphertext, manual) == plaintext
+
+
+def test_kotlin_abstract_instance_property_is_not_companion_constant() -> None:
+    from fxapk.core.jadx_sources import VerifiedRecipeSources, current_recipe_source_scope
+
+    source = """
+    import javax.crypto.Cipher
+    import javax.crypto.spec.SecretKeySpec
+    import java.util.Base64
+    abstract class Holder {
+        abstract val TRANS: String
+        companion object { const val TRANS = "AES/ECB/PKCS5Padding" }
+        fun f(input: ByteArray): ByteArray {
+            val c = Cipher.getInstance(TRANS)
+            val key = Base64.getDecoder().decode("AQIDBAUGBwgJCgsMDQ4PEA==")
+            c.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
+            return c.doFinal(input)
+        }
+    }
+    """
+    # Current JADX capture emits .java only. Exercise the Kotlin parser with
+    # synthetic byte-attested input without changing that capture contract.
+    ctx = _ctx_with_files({"Holder.kt": source})
+    ctx.sample_sha256 = "a" * 64  # type: ignore[attr-defined]
+    assert not CryptoRecipeAnalyzer().analyze(ctx).meta.get("crypto_recipe")
+    verified = VerifiedRecipeSources(
+        "a" * 64, "c" * 64, {"Holder.kt": source}, {"Holder.kt": hashlib.sha256(source.encode()).hexdigest()},
+    )
+    with current_recipe_source_scope(ctx, verified):
+        assert not CryptoRecipeAnalyzer().analyze(ctx).meta.get("crypto_recipe")
+    clean = source.replace("abstract class", "class").replace("abstract val TRANS: String", "")
+    valid = VerifiedRecipeSources(
+        "a" * 64, "c" * 64, {"Holder.kt": clean}, {"Holder.kt": hashlib.sha256(clean.encode()).hexdigest()},
+    )
+    with current_recipe_source_scope(ctx, valid):
+        assert CryptoRecipeAnalyzer().analyze(ctx).meta["crypto_recipe"]["source_kind"] == "verified_jadx"
+    late = clean.replace("class Holder {", "class Holder { lateinit var TRANS: String")
+    late_sources = VerifiedRecipeSources(
+        "a" * 64, "c" * 64, {"Holder.kt": late}, {"Holder.kt": hashlib.sha256(late.encode()).hexdigest()},
+    )
+    with current_recipe_source_scope(ctx, late_sources):
+        assert not CryptoRecipeAnalyzer().analyze(ctx).meta.get("crypto_recipe")
+
+
+def test_gcm_only_uses_aad_on_direct_receiver_before_finalization() -> None:
+    source = """
+    class Example {
+        byte[] run(byte[] payload) throws Exception {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE,
+                new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES"),
+                new GCMParameterSpec(128, "synthetic-iv".getBytes("UTF-8")));
+            c.updateAAD("first".getBytes("UTF-8"));
+            byte[] decoded = c.doFinal(payload);
+            c.updateAAD("late".getBytes("UTF-8"));
+            return decoded;
+        }
+    }
+    """
+    filename = "src/Example.java"
+    analyzer = CryptoRecipeAnalyzer()
+    verified = analyzer.analyze(_ctx_with_files({filename: source})).meta["crypto_recipe"]
+    assert verified["aad"] == "first"
+    deferred = source.replace("c.init(Cipher.DECRYPT_MODE,", "defer(() -> c.init(Cipher.DECRYPT_MODE,").replace(
+        'new GCMParameterSpec(128, "synthetic-iv".getBytes("UTF-8")));',
+        'new GCMParameterSpec(128, "synthetic-iv".getBytes("UTF-8"))));',
+    )
+    assert analyzer.analyze(_ctx_with_files({filename: deferred})).meta.get("crypto_recipe") is None
+    for escape in ("use(c);", "Cipher alias = c; alias.updateAAD(payload);"):
+        unproven = source.replace('c.updateAAD("first"', escape + '\n            c.updateAAD("first"')
+        assert analyzer.analyze(_ctx_with_files({filename: unproven})).meta.get("crypto_recipe") is None
+
+
+def test_java_refuses_unbound_jca_names_and_mutable_key_escape() -> None:
+    source = """
+    class Demo {
+        byte[] run(byte[] payload) throws Exception {
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            byte[] key = "0123456789abcdef".getBytes("UTF-8");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"));
+            return c.doFinal(payload);
+        }
+    }
+    """
+    filename = "src/Demo.java"
+    def analyze(text: str):
+        return CryptoRecipeAnalyzer().analyze(_BoundedJavaFixture(files={filename: text.encode("utf-8")}))
+    assert analyze(_fixture_jca_imports(source)).meta.get("crypto_recipe") is not None
+    charset_source = "import java.nio.charset.Charset;\n" + _fixture_jca_imports(source).replace(
+        'getBytes("UTF-8")', 'getBytes(Charset.forName("UTF-8"))',
+    )
+    assert analyze(charset_source).meta.get("crypto_recipe") is not None
+    assert analyze(charset_source.replace('forName("UTF-8")', 'forName(" UTF-8 ")')).meta.get("crypto_recipe") is None
+    assert analyze(source).meta.get("crypto_recipe") is None
+    method_shadow = source.replace("new SecretKeySpec(key", "SecretKeySpec(key").replace(
+        "class Demo {",
+        'class Demo { SecretKeySpec SecretKeySpec(byte[] bytes, String algorithm) {'
+        ' return new SecretKeySpec("abcdefghijklmnop".getBytes(), algorithm); }',
+    )
+    assert analyze(_fixture_jca_imports(method_shadow)).meta.get("crypto_recipe") is None
+    later_declarator = source.replace("class Demo {", "class Demo { Other first, Cipher;")
+    assert analyze(_fixture_jca_imports(later_declarator)).meta.get("crypto_recipe") is None
+    qualified = _fixture_jca_imports(source.replace("Cipher.getInstance", "javax.crypto.Cipher.getInstance"))
+    assert analyze(qualified).meta.get("crypto_recipe") is None
+    assert analyze("import other.*;\n" + qualified).meta.get("crypto_recipe") is None
+    enum_receiver = _fixture_jca_imports(source.replace(
+        "class Demo {", "enum Demo { Cipher;",
+    ))
+    assert analyze(enum_receiver).meta.get("crypto_recipe") is None
+    for static_import in ("other.Factory.javax", "other.Factory.*"):
+        assert analyze("import static " + static_import + ";\n" + qualified).meta.get("crypto_recipe") is None
+        assert analyze("package demo; import static " + static_import + ";\n" + qualified).meta.get("crypto_recipe") is None
+    overlong_assignment = source.replace('byte[] key = ', 'byte[] key' + ' ' * 16_384 + ' = ')
+    assert analyze(_fixture_jca_imports(overlong_assignment)).meta.get("crypto_recipe") is None
+    for possible_mutation in ("key[0] = 7;", "observe(key);"):
+        mutated = source.replace("c.init(", possible_mutation + "\n            c.init(")
+        assert analyze(_fixture_jca_imports(mutated)).meta.get("crypto_recipe") is None
+
+
+@pytest.mark.parametrize(("field", "assignment"), [
+    ("Cipher c;", "Cipher c ="),
+    ("byte[] key;", "byte[] key ="),
+])
+def test_bare_java_field_assignment_does_not_prove_local_binding(field: str, assignment: str) -> None:
+    source = """
+    class Example {
+        byte[] open(byte[] input) throws Exception {
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            byte[] key = "0123456789abcdef".getBytes("UTF-8");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"));
+            return c.doFinal(input);
+        }
+    }
+    """
+    analyzer = CryptoRecipeAnalyzer()
+    filename = "src/Example.java"
+    assert analyzer.analyze(_ctx_with_files({filename: source})).meta.get("crypto_recipe")
+    field_ref = field.removesuffix(";").split()[-1] + " ="
+    altered = source.replace("class Example {", "class Example { " + field)
+    for prefix in ("", "label: "):
+        suspect = altered.replace(assignment, prefix + field_ref).replace("c.init(", "reschedule(); c.init(")
+        assert analyzer.analyze(_ctx_with_files({filename: suspect})).meta.get("crypto_recipe") is None
+
+
+def test_java_conservative_rejects_unmatched_names_shadowing_branches_and_bad_params() -> None:
+    """保守边界：绝不猜未匹配 key/IV、不跨方法/分支推断、不接受非法参数/动态 AAD/Kotlin 插值。"""
+    bad_java = """
+    class NegativeCases {
+        private static final String UNUSED_KEY = "0123456789abcdef";
+        private static final String UNUSED_IV = "fedcba9876543210";
+
+        void unmatchedNames(byte[] runtimeKey, byte[] runtimeIv) throws Exception {
+            Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(runtimeKey, "AES"), new IvParameterSpec(runtimeIv));
+        }
+
+        void shadowedParam(String UNUSED_KEY) throws Exception {
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(UNUSED_KEY.getBytes("UTF-8"), "AES"));
+        }
+
+        void localProvider() {
+            byte[] secretIv = "1122334455667788".getBytes();
+        }
+
+        void crossMethodLeak(byte[] secretIv) throws Exception {
+            Cipher c = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes(), "AES"), new IvParameterSpec(secretIv));
+        }
+
+        void branchAmbiguous(boolean flag) throws Exception {
+            String k = "0123456789abcdef";
+            if (flag) {
+                k = "fedcba9876543210";
+            }
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(k.getBytes("UTF-8"), "AES"));
+        }
+
+        void dynamicAad(byte[] header) throws Exception {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE,
+                new SecretKeySpec("0123456789abcdef".getBytes("UTF-8"), "AES"),
+                new GCMParameterSpec(128, "nonce1234567".getBytes("UTF-8")));
+            c.updateAAD(header);
+        }
+
+        void invalidTransformsAndLengths() throws Exception {
+            Cipher c1 = Cipher.getInstance("AES");
+            c1.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes(), "AES"));
+
+            Cipher c2 = Cipher.getInstance("AES/CTR/NoPadding");
+            c2.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes(), "AES"),
+                new IvParameterSpec("fedcba9876543210".getBytes()));
+
+            Cipher c3 = Cipher.getInstance("AES/GCM/PKCS5Padding");
+            c3.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes(), "AES"),
+                new GCMParameterSpec(128, "nonce1234567".getBytes()));
+
+            Cipher c4 = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            c4.init(Cipher.DECRYPT_MODE, new SecretKeySpec("short_key_15byt".getBytes(), "AES"),
+                new IvParameterSpec("fedcba9876543210".getBytes()));
+
+            Cipher c5 = Cipher.getInstance("AES/CBC/PKCS5Padding");
+            c5.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes(), "AES"),
+                new IvParameterSpec("short_iv_12b".getBytes()));
+
+            Cipher c6 = Cipher.getInstance("AES/GCM/NoPadding");
+            c6.init(Cipher.DECRYPT_MODE, new SecretKeySpec("0123456789abcdef".getBytes(), "AES"),
+                new GCMParameterSpec(64, "nonce1234567".getBytes()));
+
+            Cipher c7 = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c7.init(Cipher.WRAP_MODE, new SecretKeySpec("0123456789abcdef".getBytes(), "AES"));
+
+            Cipher c8 = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c8.init(Cipher.DECRYPT_MODE,
+                new SecretKeySpec(android.util.Base64.decode("MDEyMzQ1Njc4OWFiY2RlZg==", android.util.Base64.URL_SAFE), "AES"));
+        }
+    }
+    """
+    bad_kt = """
+    fun interp(prefix: String) {
+        val k = "${prefix}123456789012"
+        val c = Cipher.getInstance("AES/ECB/PKCS5Padding")
+        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(k.toByteArray(), "AES"))
+    }
+    """
+    result = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files({"a/NegativeCases.java": bad_java, "a/Bad.kt": bad_kt})
+    )
+    assert "crypto_recipe" not in result.meta
+    assert not result.leads
+    assert not result.findings
+
+
+def test_deterministic_dedup_ranking_and_cap_of_eight() -> None:
+    """语义等价配方去重、文件顺序无关的确定性排序、且严格封顶至 8 条。"""
+    import base64
+
+    b64_same_key = base64.b64encode(b"key_dup_00000000").decode("ascii")
+    # 构造 10 个不同 ECB 配方 + 1 个与第 0 个语义等价的 Base64 重复配方。
+    files: dict[str, str] = {}
+    for i in range(10):
+        k = f"key_item_{i:07d}"
+        files[f"pkg/C{i:02d}.java"] = f"""
+        class C{i:02d} {{
+            void f() throws Exception {{
+                Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+                c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("{k}".getBytes("UTF-8"), "AES"));
+            }}
+        }}
+        """
+    files["pkg/DupA.java"] = """
+    class DupA {
+        void f() throws Exception {
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("key_dup_00000000".getBytes("UTF-8"), "AES"));
+        }
+    }
+    """
+    files["pkg/DupB.java"] = f"""
+    import java.util.Base64;
+    class DupB {{
+        void f() throws Exception {{
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS7Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec(Base64.getDecoder().decode("{b64_same_key}"), "AES"));
+        }}
+    }}
+    """
+
+    res_forward = CryptoRecipeAnalyzer().analyze(_ctx_with_files(files))
+    res_reversed = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files(dict(reversed(list(files.items()))))
+    )
+    meta_fwd = res_forward.meta["crypto_recipe"]
+    meta_rev = res_reversed.meta["crypto_recipe"]
+    assert res_forward.meta["crypto_recipe_count"] == 8
+    assert len(meta_fwd["recipes"]) == 8
+    assert meta_fwd == meta_rev
+
+    # 单独验证 DupA 与 DupB 语义去重为 1 条。
+    dup_res = CryptoRecipeAnalyzer().analyze(
+        _ctx_with_files({"pkg/DupA.java": files["pkg/DupA.java"], "pkg/DupB.java": files["pkg/DupB.java"]})
+    )
+    assert dup_res.meta["crypto_recipe_count"] == 1
+    assert len(dup_res.meta["crypto_recipe"]["recipes"]) == 1
+
+
+def test_equivalent_source_survives_per_file_ranking(monkeypatch: pytest.MonkeyPatch) -> None:
+    def method(i: int) -> str:
+        return f"""
+        void test{i}() throws Exception {{
+            Cipher c = Cipher.getInstance("AES/ECB/PKCS5Padding");
+            c.init(Cipher.DECRYPT_MODE, new SecretKeySpec("key_item_{i:07d}".getBytes("UTF-8"), "AES"));
+        }}
+        """
+
+    result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({
+        "pkg/A.java": "class A {" + method(8) + "}",
+        "pkg/Z.java": "class Z {" + "".join(method(i) for i in range(9)) + "}",
+    }))
+    meta = result.meta["crypto_recipe"]
+    assert len(meta["recipes"]) == 8
+    assert meta["recipes"][0]["source_attribution_incomplete"] is True
+
+    from fxapk.config import decode
+
+    expected_key = meta["recipes"][0]["key"]
+
+    def fixture_decrypt(_ct, recipe, _timestamp):
+        return b'{"fixture":"same observation"}' if recipe.key == expected_key else None
+
+    monkeypatch.setattr(decode, "decrypt_bytes", fixture_decrypt)
+    assert meta["recipes_reporting_truncated"] is True
+    assert "recipes_truncated" not in meta
+    readable = decode.decode_config_blob(b'{"url":"https://fixture.example/"}', recipes=meta)
+    assert readable.decoded
+    # Isolate provenance behavior using a synthetic explicitly permitted decoder input.
+    fixture_row = {key: value for key, value in meta["recipes"][0].items()
+                   if key not in {"source_kind", "source_sha256", "source_call_offset", "source_call_offset_unit"}}
+    fixture_meta = {
+        "recipes": [{**fixture_row, "payload_encoding": "raw",
+                             "origin": "synthetic-fixture", "decode_eligible": True}],
+    }
+    # True decoder truncation still fails closed, independently of reporting truncation.
+    rejected = decode.decode_config_blob(b"\xff" * 32, recipes={**fixture_meta, "recipes_truncated": True})
+    assert not rejected.decoded and rejected.rejection_reason == "budget_exhausted"
+    decoded = decode.decode_config_blob(b"\xff" * 32, recipes=fixture_meta)
+    assert decoded.decoded
+    ref = "meta.crypto_recipe.recipes[0]"
+    assert decoded.transforms[0]["recipe_refs"] == [ref]
+    assert decoded.transforms[0]["recipe_attribution"] == "non_unique"
+    assert decoded.transforms[0]["source_attribution"] == "incomplete"
+
+
+def test_legacy_js_top_recipe_retained_alongside_java_recipes() -> None:
+    """JS 与 Java 同时命中时，顶层 meta['crypto_recipe'] 保持旧 JS 主配方，recipes 含全部配方。"""
+    from fxapk.core.appcrypto import recipes_from_meta
+
+    java_src = """
+    class Net {
+        void dec() throws Exception {
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE,
+                new SecretKeySpec("java_aes_key_123".getBytes("UTF-8"), "AES"),
+                new GCMParameterSpec(128, "java_nonce12".getBytes("UTF-8")));
+            c.doFinal(new byte[0]);
+        }
+    }
+    """
+    ctx = _ctx_with_files(
+        {
+            "sources/com/example/Net.java": java_src,
+            "assets/apps/__UNI__X/www/app-service.js": _SYNTHETIC_JS,
+        }
+    )
+    result = CryptoRecipeAnalyzer().analyze(ctx)
+    meta = result.meta["crypto_recipe"]
+    # 顶层严格保留旧 JS 配方。
+    assert meta["algo"] == "AES"
+    assert meta["mode"] == "CFB"
+    assert meta["padding"] == "Pkcs7"
+    assert meta["key"] == "0123456789abcdef0123456789abcdef"
+    assert meta["iv_derive"] == "md5(key+ts)[:16]"
+    assert meta["payload_encoding"] == "base64"
+    assert result.meta["crypto_recipe_count"] == 2
+    assert len(meta["recipes"]) == 2
+    assert meta["recipes"][0]["origin"] == "cryptojs"
+    assert meta["recipes"][1]["origin"] == "javax.crypto.Cipher"
+    assert meta["recipes"][1]["mode"] == "GCM"
+    assert meta["recipes"][1]["decode_eligible"] is False
+    assert [recipe.origin for recipe in recipes_from_meta(meta)] == ["cryptojs"]
+
+    alternate_js = _SYNTHETIC_JS.replace("0123456789abcdef0123456789abcdef", "abcdef0123456789abcdef0123456789")
+    secondary_path = "assets/PRIVATE_SECONDARY_MEMBER.js"
+    result_two = CryptoRecipeAnalyzer().analyze(_ctx_with_files({
+        "assets/first.js": _SYNTHETIC_JS, secondary_path: alternate_js,
+    }))
+    two = result_two.meta["crypto_recipe"]
+    assert len(two["recipes"]) == 2 and two["recipes"][1]["decode_eligible"] is False
+    assert [r.key for r in recipes_from_meta(two)] == [two["key"]]
+    public_evidence = [(ev.location, ev.snippet) for finding in result_two.findings for ev in finding.evidences]
+    assert all(secondary_path not in location for location, _ in public_evidence)
+    assert all(two["recipes"][1]["key"] not in snippet for _, snippet in public_evidence)
+
+
+def test_java_recipe_redaction_and_confidence_boundaries(caplog: pytest.LogCaptureFixture) -> None:
+    """Java/Kotlin 配方不将原始 key/IV/AAD 泄露到 Lead/Finding/日志/digest，且静态置信度受控。"""
+    import json
+    import logging
+
+    from fxapk.core.models import Confidence, FINDING_KIND_INFERENCE
+    from fxapk.report.digest import build_digest
+
+    raw_key = "SUPER_SECRET_KEY_123456789012345"
+    raw_iv = "SECRET_NONCE"
+    raw_aad = "SECRET_AAD_HDR"
+    raw_path = "PRIVATE_ARCHIVE_MEMBER_MARKER"
+    filename = f"com/x/{raw_path}.java"
+    java_src = f"""
+    class SecretBox {{
+        void dec() throws Exception {{
+            Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(Cipher.DECRYPT_MODE,
+                new SecretKeySpec("{raw_key}".getBytes("UTF-8"), "AES"),
+                new GCMParameterSpec(128, "{raw_iv}".getBytes("UTF-8")));
+            c.updateAAD("{raw_aad}".getBytes("UTF-8"));
+            c.doFinal(new byte[0]);
+        }}
+    }}
+    """
+    with caplog.at_level(logging.INFO, logger="fxapk.analyzers.crypto_recipe"):
+        result = CryptoRecipeAnalyzer().analyze(_ctx_with_files({filename: java_src}))
+    assert result.meta["crypto_recipe"]["source"] == filename
+
+    assert len(result.leads) == 1
+    lead = result.leads[0]
+    assert lead.category == LeadCategory.CRYPTO_RECIPE
+    assert lead.confidence == Confidence.MEDIUM
+    assert lead.advice == "待核"
+    assert len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.confidence == Confidence.MEDIUM
+    assert finding.kind == FINDING_KIND_INFERENCE
+
+    non_meta_surface = "\n".join(
+        [
+            lead.value,
+            lead.notes,
+            lead.where_to_request or "",
+            *lead.evidence_to_obtain,
+            *(ev.snippet for ev in lead.source_refs),
+            *(ev.location for ev in lead.source_refs),
+            *(ev.location for ev in finding.evidences),
+            finding.title,
+            finding.description,
+            finding.recommendation,
+            *(ev.snippet for ev in finding.evidences),
+            caplog.text,
+        ]
+    )
+    for secret in (raw_key, raw_iv, raw_aad, raw_path):
+        assert secret not in non_meta_surface
+
+    digest = build_digest(
+        {
+            "meta": {"package_name": "com.x", **result.meta},
+            "leads": [
+                {
+                    "category": lead.category.value,
+                    "value": lead.value,
+                    "advice": lead.advice,
+                    "confidence": lead.confidence.value,
+                    "notes": lead.notes,
+                    "where_to_request": lead.where_to_request,
+                    "evidence_to_obtain": lead.evidence_to_obtain,
+                    "source_refs": [{"location": ev.location, "snippet": ev.snippet} for ev in lead.source_refs],
+                }
+            ],
+        }
+    )
+    digest_blob = json.dumps(digest, ensure_ascii=False)
+    for secret in (raw_key, raw_iv, raw_aad, raw_path):
+        assert secret not in digest_blob
+    assert "已脱敏" in digest["leads"][0]["value"]
