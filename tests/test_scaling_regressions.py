@@ -15,6 +15,7 @@ def _sample(number: int, **changes) -> SampleFeatures:
     values.update(
         sample_sha256=f"{number:064x}", synthetic_identity=False,
         ownership_unresolved=False, non_authoritative_input=False,
+        verified_native_bytes=None,
         case_ids=(f"synthetic-case-{number}",),
     )
     values.update(changes)

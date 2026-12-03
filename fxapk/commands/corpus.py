@@ -15,7 +15,7 @@ import json as _json
 import logging
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import typer
 
@@ -449,12 +449,34 @@ def corpus_shared_build_env(
     _print({"count": len(clusters), "clusters": clusters})
 
 
+def _checked_native_originals(
+    entries: list[dict[str, Any]], apk: list[str] | None,
+) -> tuple[dict[str, dict[tuple[str, str | None], frozenset[str]]] | None, frozenset[tuple[str, str]]]:
+    if not apk:
+        return None, frozenset()
+    from fxapk.analyzers.native_fingerprint import NativeRecomputeError, recompute_original_native
+    from fxapk.core import linkage
+
+    try:
+        measurements, unassessed = recompute_original_native([Path(value) for value in apk])
+    except NativeRecomputeError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--apk") from exc
+    eligible, _ = linkage._bounded_linkage_entries(entries)
+    known = {sample for row in eligible if (sample := linkage._native_eligible_identity(row)) is not None}
+    if any(digest not in known for digest in measurements):
+        raise typer.BadParameter("unmatched_original_apk: no eligible corpus sample", param_hint="--apk")
+    return measurements, unassessed
+
+
 @corpus_app.command("link-candidates")
 def corpus_link_candidates(
     case: str = typer.Option("", "--case", help="只保留至少一侧绑定到该案件的候选。"),
     limit: int = typer.Option(20, "--limit", min=1, help="最多输出多少个样本对候选。"),
     include_quarantined: bool = typer.Option(
         False, "--include-quarantined", help="同时使用已隔离的旧版/开发版记录。"
+    ),
+    apk: list[str] | None = typer.Option(
+        None, "--apk", help="Local original APK to verify native structure offline (repeatable).",
     ),
     model: Path | None = typer.Option(
         None,
@@ -474,9 +496,12 @@ def corpus_link_candidates(
     root = resolve_corpus(corpus)
     entries = _query_entries(root, include_quarantined=include_quarantined)
     artifact = _load_private_linkage_model(model) if model is not None else None
+    native_measurements, native_unassessed = _checked_native_originals(entries, apk)
     result = _linkage.rank_link_candidates(
         entries,
         case_id=case,
+        native_measurements=native_measurements,
+        native_unassessed=native_unassessed,
         # 模型必须看到规则召回全集后再截最终展示；先截 rules Top-N 会把第 N+1 名永久挡在外面。
         limit=None if artifact is not None else limit,
     )
@@ -688,6 +713,7 @@ def _validate_evidence_values(value: str) -> None:
 @corpus_app.command("link-explain")
 def corpus_link_explain(
     left_sha256: str = typer.Argument(..., help="候选左侧真实 APK SHA-256。"),
+    apk: list[str] | None = typer.Option(None, "--apk", help="Local original APK for offline verification (repeatable)."),
     right_sha256: str = typer.Argument(..., help="候选右侧真实 APK SHA-256。"),
     evidence_values: str = typer.Option(
         "omit",
@@ -713,12 +739,15 @@ def corpus_link_explain(
     entries = _query_entries(
         root, include_quarantined=include_quarantined, safe_errors=safe_errors
     )
+    native_measurements, native_unassessed = _checked_native_originals(entries, apk)
     try:
         result = _linkage_review.explain_link_candidate(
             entries,
             left_sha256,
             right_sha256,
             evidence_values=evidence_values,
+            native_measurements=native_measurements,
+            native_unassessed=native_unassessed,
         )
     except _linkage_review.LinkageReviewError as exc:
         typer.echo(f"错误：候选解释失败：{safe_exception_text(exc)}", err=True)
@@ -729,6 +758,7 @@ def corpus_link_explain(
 
 @corpus_app.command("link-groups")
 def corpus_link_groups(
+    apk: list[str] | None = typer.Option(None, "--apk", help="Local original APK for offline verification (repeatable)."),
     min_score: float = typer.Option(
         50.0,
         "--min-score",
@@ -760,11 +790,14 @@ def corpus_link_groups(
     entries = _query_entries(
         root, include_quarantined=include_quarantined, safe_errors=safe_errors
     )
+    native_measurements, native_unassessed = _checked_native_originals(entries, apk)
     try:
         result = _linkage_review.build_review_groups(
             entries,
             min_score=min_score,
             evidence_values=evidence_values,
+            native_measurements=native_measurements,
+            native_unassessed=native_unassessed,
         )
     except _linkage_review.LinkageReviewError as exc:
         typer.echo(f"错误：复核关系图生成失败：{safe_exception_text(exc)}", err=True)

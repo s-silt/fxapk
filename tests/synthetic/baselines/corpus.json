@@ -464,7 +464,9 @@
       {
         "name": "libshellstub-synthetic.so",
         "sha256": "436baa5ca2a991d18ffa08bca94c101c91f70e3260cf4f87c28b61cb92f72181",
-        "size": 68
+        "size": 68,
+        "struct_schema": "elf-struct-v1",
+        "struct_status": "malformed"
       }
     ],
     "package_name": "com.test.app",

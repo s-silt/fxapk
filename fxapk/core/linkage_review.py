@@ -13,7 +13,7 @@ import math
 import re
 from typing import Any, Iterable, Mapping
 
-from fxapk.core.linkage import rank_link_candidates
+from fxapk.core.linkage import NativeMeasurements, rank_link_candidates
 
 
 REVIEW_SCHEMA_VERSION = "1.0"
@@ -76,8 +76,16 @@ def _candidate_score(candidate: Mapping[str, object]) -> float:
     return score
 
 
-def _engine_result(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    result = rank_link_candidates(list(entries), limit=None)
+def _engine_result(
+    entries: Iterable[dict[str, Any]], *, native_measurements: NativeMeasurements | None,
+    native_unassessed: frozenset[tuple[str, str]],
+) -> dict[str, Any]:
+    if native_measurements is None and not native_unassessed:
+        result = rank_link_candidates(entries, limit=None)
+    else:
+        result = rank_link_candidates(
+            entries, limit=None, native_measurements=native_measurements, native_unassessed=native_unassessed,
+        )
     if not isinstance(result, dict):
         raise LinkageReviewError("rank_link_candidates returned a non-object")
     status = result.get("status")
@@ -279,6 +287,9 @@ def explain_link_candidate(
     left_sha: str,
     right_sha: str,
     evidence_values: str = "omit",
+    *,
+    native_measurements: NativeMeasurements | None = None,
+    native_unassessed: frozenset[tuple[str, str]] = frozenset(),
 ) -> dict[str, Any]:
     """Explain one generated candidate pair without changing its score."""
     mode = _evidence_mode(evidence_values)
@@ -287,7 +298,7 @@ def explain_link_candidate(
     if left == right:
         raise LinkageReviewError("left_sha and right_sha must be different")
     wanted = tuple(sorted((left, right)))
-    result = _engine_result(entries)
+    result = _engine_result(entries, native_measurements=native_measurements, native_unassessed=native_unassessed)
 
     found: Mapping[str, object] | None = None
     for candidate in result["candidates"]:
@@ -423,11 +434,14 @@ def build_review_groups(
     entries: Iterable[dict[str, Any]],
     min_score: int | float = 50,
     evidence_values: str = "omit",
+    *,
+    native_measurements: NativeMeasurements | None = None,
+    native_unassessed: frozenset[tuple[str, str]] = frozenset(),
 ) -> dict[str, Any]:
     """Build connected review groups while preserving direct-edge semantics."""
     mode = _evidence_mode(evidence_values)
     threshold = _minimum_score(min_score)
-    result = _engine_result(entries)
+    result = _engine_result(entries, native_measurements=native_measurements, native_unassessed=native_unassessed)
     selected: list[Mapping[str, object]] = []
     for candidate in result["candidates"]:
         if not isinstance(candidate, Mapping):
