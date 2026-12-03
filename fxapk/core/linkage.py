@@ -2715,3 +2715,29 @@ def rank_link_candidates(
         "same_sample_case_links": direct_links,
         "disclaimer": "结果仅用于线索排序；必须回看原始证据，不得据此认定同一运营主体。",
     }
+
+
+
+def rank_link_candidates_advisory(
+    entries: Iterable[dict[str, Any]], *, case_id: str = "", limit: int = 20
+) -> dict[str, Any]:
+    """Optional, bounded review-only projection; retain baseline order and scores."""
+    from fxapk.core._rd7_linkage import (
+        RuleCalibrationValidationError,
+        apply_advisory_rule_calibration,
+    )
+
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
+        raise ValueError("advisory preview limit must be between 1 and 20")
+    baseline = rank_link_candidates(entries, case_id=case_id, limit=limit)
+    try:
+        return apply_advisory_rule_calibration(baseline)
+    except (RuleCalibrationValidationError, OSError):
+        return {
+            **baseline,
+            "advisory_calibration": {
+                "status": "unavailable",
+                "decision_kind": "heuristic_candidate",
+                "advisory_only": True,
+            },
+        }

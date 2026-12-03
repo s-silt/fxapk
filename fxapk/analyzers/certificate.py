@@ -102,7 +102,12 @@ class CertificateAnalyzer(BaseAnalyzer):
                 for scheme in cert.schemes or []:
                     if isinstance(scheme, str):
                         schemes_union.add(scheme)
-                cert_dicts.append(_cert_to_dict(cert))
+                record = _cert_to_dict(cert)
+                if idx < 8:
+                    hint = _certificate_template_hint(record)
+                    if hint is not None:
+                        record["template_review_hint"] = hint
+                cert_dicts.append(record)
             except Exception:
                 # 单张证书解析失败不应影响其余证书；记录原因，继续。
                 logger.exception("[%s] 处理证书失败（index=%s）", self.name, idx)
@@ -297,6 +302,30 @@ class CertificateAnalyzer(BaseAnalyzer):
 # 模块级工具函数
 # ---------------------------------------------------------------------------
 
+
+def _certificate_template_hint(record: dict) -> dict | None:
+    """Classify a bounded existing certificate record without changing trust/identity."""
+    from fxapk.core._rd11_cert_template import CertTemplatePolicyError, classify_certificate
+
+    shape = {
+        key: record[key][:2048]
+        for key in ("subject", "issuer", "not_before", "not_after")
+        if isinstance(record.get(key), str)
+    }
+    shape["is_debug"] = record.get("is_debug") is True
+    try:
+        result = classify_certificate(shape)
+    except (CertTemplatePolicyError, OSError):
+        return None
+    return {
+        "decision_kind": "heuristic_candidate",
+        "advisory_only": True,
+        "predicted_label": result["predicted_label"],
+        "strong_anchor_equivalent": False,
+        "identity_proof": False,
+        "ownership_verified": False,
+        "policy_sha256": result["policy_sha256"],
+    }
 
 def _cert_to_dict(cert: "CertInfo") -> dict:
     """把 CertInfo 规整成报告附录证书表所需的 dict。"""
