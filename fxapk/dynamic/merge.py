@@ -82,6 +82,7 @@ META_WRITE_CATEGORIES = {
     'runtime_dead_drop_relations': 'signal',
     'runtime_decrypt_stats': 'record',
     'runtime_decrypted': 'signal',
+    'runtime_ebpf_ingest': 'coverage',
     'runtime_endpoint_count': 'record',
     'runtime_jsbridge': 'signal',
     'runtime_merged': 'signal',
@@ -2593,6 +2594,184 @@ def merge_config_addressing(report: Report, runtime_report_path: str) -> dict[st
     return {"bindings": project_addressing(report, payload) if isinstance(payload, RuntimePayload) else 0}
 
 
+def _validate_ebpf_report_binding(report: Report, provenance: object) -> str | None:
+    """Cross-check caller-supplied eBPF provenance against target Report identity."""
+    from fxapk.dynamic.ebpf_ingest import (
+        ORIGINAL_APK_IDENTITY,
+        UNMODIFIED_RUNTIME_VARIANT,
+        EbpfCallerProvenance,
+        is_valid_package_name,
+        is_valid_sha256,
+        validate_caller_provenance,
+    )
+
+    if not isinstance(report, Report) or not isinstance(report.meta, dict):
+        return "invalid_report"
+    if not isinstance(provenance, EbpfCallerProvenance):
+        return "missing_caller_provenance"
+
+    prov_ok, prov_errors = validate_caller_provenance(provenance)
+    if not prov_ok:
+        return prov_errors[0] if prov_errors else "invalid_provenance"
+
+    if not isinstance(report.package_name, str) or not report.package_name:
+        return "report_package_missing"
+    if not is_valid_package_name(report.package_name):
+        return "report_package_invalid"
+    if report.package_name != provenance.package_name:
+        return "report_package_mismatch"
+
+    identity_sha: str | None = None
+    if "capture_apk_identity" in report.meta:
+        identity = report.meta["capture_apk_identity"]
+        if not isinstance(identity, Mapping):
+            return "report_apk_identity_invalid"
+        which = identity.get("which")
+        if which != ORIGINAL_APK_IDENTITY:
+            return "report_apk_identity_not_original"
+        if "original" in identity:
+            original = identity["original"]
+            if not isinstance(original, Mapping):
+                return "report_apk_identity_invalid"
+            if "sha256" in original:
+                raw_orig_sha = original["sha256"]
+                if not is_valid_sha256(raw_orig_sha):
+                    return "report_sample_sha256_invalid"
+                if raw_orig_sha != provenance.sample_sha256:
+                    return "report_sample_sha256_mismatch"
+                identity_sha = raw_orig_sha
+
+    sample_sha: str | None = None
+    if "sample_sha256" in report.meta:
+        raw_sample_sha = report.meta["sample_sha256"]
+        if not is_valid_sha256(raw_sample_sha):
+            return "report_sample_sha256_invalid"
+        if raw_sample_sha != provenance.sample_sha256:
+            return "report_sample_sha256_mismatch"
+        sample_sha = raw_sample_sha
+
+    if sample_sha is None and identity_sha is None:
+        return "report_sample_sha256_missing"
+
+    if "runtime_variant" in report.meta:
+        variant = report.meta["runtime_variant"]
+        if not isinstance(variant, str) or variant != UNMODIFIED_RUNTIME_VARIANT:
+            return "report_runtime_variant_not_unmodified"
+    return None
+
+
+def merge_ebpf_events(
+    report: Report,
+    ebpf_path: str | Path,
+    *,
+    provenance: Any,
+    limits: Any = None,
+    pcap_remotes: Any = None,
+    base_sockets: Any = None,
+) -> dict[str, Any]:
+    """将已授权或合成的离线 ``fxapk.ebpf-events.v1`` JSONL 作为只读复核回执留存到主报告。
+
+    ★强边界：
+    - UID 与报告 SHA-256 相等不构成独占 UID 或逐进程归属证明；在缺乏既有可信机制的
+      窗口级独占归属证明前，离线 eBPF 事件仅作为只读复核回执写入
+      ``report.meta["runtime_ebpf_ingest"]``，绝不新增正向端点、线索或归因结论。
+    - 缺乏独立核验的同抓包/同时钟契约前，拒绝一切 eBPF 与 PCAP/既有 socket 表的关联
+      合并（固定拒绝码 ``ebpf_pcap_correlation_unverified_capture_clock``），不修改
+      ``base_sockets``，不给 PCAP 计入 eBPF 来源信用。
+    - 永不授予实时抓包/明文能力，永不保留或输出 TLS 明文/密钥/会话令牌/SNI/进程或连接标识。
+      绝不抛。
+    """
+    from fxapk.dynamic.capabilities import offline_ebpf_capability_summary
+    from fxapk.dynamic.ebpf_ingest import (
+        EBPF_EVENTS_SCHEMA,
+        EBPF_PCAP_CORRELATION_UNSUPPORTED,
+        ingest_ebpf_file,
+    )
+
+    stats: dict[str, Any] = {
+        "status": "rejected",
+        "reason": "",
+        "review_only": True,
+        "merged": 0,
+        "new_leads": 0,
+        "ebpf_target_events": 0,
+        "ebpf_endpoints": 0,
+    }
+    pcap_requested = pcap_remotes is not None or base_sockets is not None
+    try:
+        binding_err = _validate_ebpf_report_binding(report, provenance)
+        if binding_err is not None:
+            logger.warning(
+                "[merge] 离线 eBPF 报告身份绑定未通过：reason=%s path=%s",
+                binding_err,
+                _path_log_tag(ebpf_path),
+            )
+            gaps = [binding_err]
+            receipt: dict[str, Any] = {
+                "schema": EBPF_EVENTS_SCHEMA,
+                "status": "rejected",
+                "reason": binding_err,
+                "review_only": True,
+                "exclusive_uid_ownership_verified": False,
+                "provenance_verified": False,
+                "unmodified_runtime": False,
+                "eligible_for_attribution": False,
+                "gaps": gaps,
+                "capabilities": offline_ebpf_capability_summary(
+                    provenance_verified=False,
+                    unmodified_runtime=False,
+                ),
+            }
+            if pcap_requested:
+                receipt["pcap_ebpf_used"] = False
+                receipt["pcap_correlation_status"] = "rejected"
+                receipt["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+                receipt["gaps"] = sorted({*gaps, EBPF_PCAP_CORRELATION_UNSUPPORTED})
+                stats["pcap_ebpf_used"] = False
+                stats["pcap_correlation_status"] = "rejected"
+                stats["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+            report.meta["runtime_ebpf_ingest"] = receipt
+            stats["reason"] = binding_err
+            return stats
+
+        result = ingest_ebpf_file(ebpf_path, provenance, limits=limits)
+        receipt = result.to_receipt()
+        stats["status"] = result.status
+        stats["reason"] = result.reason
+        stats["review_only"] = True
+        stats["ebpf_target_events"] = len(result.target_events)
+        stats["ebpf_endpoints"] = 0
+        stats["merged"] = 0
+        stats["new_leads"] = 0
+
+        if pcap_requested:
+            logger.warning(
+                "[merge] 拒绝离线 eBPF 与 PCAP/socket 表关联：reason=%s path=%s",
+                EBPF_PCAP_CORRELATION_UNSUPPORTED,
+                _path_log_tag(ebpf_path),
+            )
+            receipt["pcap_ebpf_used"] = False
+            receipt["pcap_correlation_status"] = "rejected"
+            receipt["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+            receipt["gaps"] = sorted({*receipt.get("gaps", []), EBPF_PCAP_CORRELATION_UNSUPPORTED})
+            stats["pcap_ebpf_used"] = False
+            stats["pcap_correlation_status"] = "rejected"
+            stats["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+
+        report.meta["runtime_ebpf_ingest"] = receipt
+        logger.info(
+            "[merge] 离线 eBPF 只读复核回执已留存：status=%s reason=%s target_events=%d",
+            stats["status"],
+            stats["reason"],
+            stats["ebpf_target_events"],
+        )
+    except Exception:  # noqa: BLE001 - 离线 eBPF 复核留存失败不得破坏主报告
+        stats["status"] = "rejected"
+        stats["reason"] = "ebpf_merge_error"
+        logger.exception("[merge] 离线 eBPF 只读复核留存异常：%s", _path_log_tag(ebpf_path))
+    return stats
+
+
 class _RuntimeMergeStep(NamedTuple):
     """一条运行时并回步骤：进度文案 + 消费者函数 + 子统计→顶层 stats 的键映射。"""
 
@@ -2718,6 +2897,7 @@ def merge_and_rerender(
     report: Report, endpoints: list[Endpoint] | None, out_dir: str, base: str = "report", *,
     formats: list[str] | None = None, on_progress: Callable[[str], None] | None = None,
     runtime_report_path: str | None = None, evidence_namespace: str | None = None,
+    ebpf_events_path: str | None = None, ebpf_provenance: Any = None,
 ) -> dict[str, Any]:
     rr_path = runtime_report_path or str(Path(out_dir) / "runtime_report.json")
     with _runtime_payload_cache():
@@ -2738,6 +2918,7 @@ def merge_and_rerender(
             return _merge_and_rerender(
                 report, endpoints, out_dir, base, formats=formats,
                 on_progress=on_progress, runtime_report_path=rr_path,
+                ebpf_events_path=ebpf_events_path, ebpf_provenance=ebpf_provenance,
             )
 
 
@@ -2750,6 +2931,8 @@ def _merge_and_rerender(
     formats: list[str] | None = None,
     on_progress: Callable[[str], None] | None = None,
     runtime_report_path: str | None = None,
+    ebpf_events_path: str | None = None,
+    ebpf_provenance: Any = None,
 ) -> dict[str, Any]:
     """并入运行时端点后按 ``formats`` 重渲报告，覆盖 ``out_dir`` 下的首次产出。
 
@@ -2864,6 +3047,20 @@ def _merge_and_rerender(
         report.meta["runtime_merge_steps"] = _retain_merge_steps(
             report.meta.get("runtime_merge_steps"), step_status,
         )
+
+    if ebpf_events_path is not None:
+        _emit(on_progress, "记录离线 eBPF 只读复核回执 ...")
+        ebpf_stats = merge_ebpf_events(
+            report,
+            ebpf_events_path,
+            provenance=ebpf_provenance,
+        )
+        stats["ebpf_ingest_status"] = ebpf_stats.get("status", "rejected")
+        stats["ebpf_ingest_reason"] = ebpf_stats.get("reason", "")
+        stats["ebpf_review_only"] = bool(ebpf_stats.get("review_only", True))
+        stats["ebpf_merged"] = ebpf_stats.get("merged", 0)
+        stats["ebpf_new_leads"] = ebpf_stats.get("new_leads", 0)
+        stats["ebpf_target_events"] = ebpf_stats.get("ebpf_target_events", 0)
 
     if report.meta.get("runtime_observations_truncated"):
         raise ValueError("runtime_observation_budget_exceeded")
@@ -3059,6 +3256,7 @@ __all__ = [
     "load_runtime_endpoints",
     "merge_capture_capabilities",
     "merge_capture_quality",
+    "merge_ebpf_events",
     "merge_runtime_endpoints",
     "decrypt_runtime_messages",
     "merge_runtime_traces",
