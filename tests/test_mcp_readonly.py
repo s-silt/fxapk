@@ -53,6 +53,9 @@ EXPECTED_TOOLS = frozenset(
         "blocked_claims",
         "five_layer_attribution",
         "provider_roles",
+        "evidenced_actionability",
+        "subpoena_receipts",
+        "decode_provenance",
     }
 )
 
@@ -495,15 +498,17 @@ def mcp_modules(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     corpus_io = importlib.import_module("fxapk_mcp.corpus_io")
     projection = importlib.import_module("fxapk_mcp.projection")
+    provenance_views = importlib.import_module("fxapk_mcp.provenance_views")
     report_views = importlib.import_module("fxapk_mcp.report_views")
 
-    for mod in (corpus_io, projection, report_views):
+    for mod in (corpus_io, projection, provenance_views, report_views):
         assert mod.__file__ is not None
         assert Path(mod.__file__).resolve().is_relative_to(plugin_src_resolved)
 
     return SimpleNamespace(
         corpus_io=corpus_io,
         projection=projection,
+        provenance_views=provenance_views,
         report_views=report_views,
     )
 
@@ -541,6 +546,21 @@ def test_cold_empty_corpus_creates_no_files(
         corpus_dir, sample_sha256=ACTIVE_SHA
     )
     assert layers_res["status"] == "not_found"
+
+    act_res = mcp_modules.report_views.evidenced_actionability(
+        corpus_dir, sample_sha256=ACTIVE_SHA
+    )
+    assert act_res["status"] == "not_found"
+
+    rcpt_res = mcp_modules.report_views.subpoena_receipts(
+        corpus_dir, sample_sha256=ACTIVE_SHA
+    )
+    assert rcpt_res["status"] == "not_found"
+
+    dec_res = mcp_modules.report_views.decode_provenance(
+        corpus_dir, sample_sha256=ACTIVE_SHA
+    )
+    assert dec_res["status"] == "not_found"
 
     assert _snapshot_tree(corpus_dir) == before == {}
 
@@ -608,6 +628,24 @@ def test_normalized_active_vs_catalog_quarantined_and_actual_sha256(
     )
     assert (
         mcp_modules.report_views.five_layer_attribution(
+            corpus_dir, sample_sha256=QUARANTINED_SHA
+        )["status"]
+        == "not_found"
+    )
+    assert (
+        mcp_modules.report_views.evidenced_actionability(
+            corpus_dir, sample_sha256=QUARANTINED_SHA
+        )["status"]
+        == "not_found"
+    )
+    assert (
+        mcp_modules.report_views.subpoena_receipts(
+            corpus_dir, sample_sha256=QUARANTINED_SHA
+        )["status"]
+        == "not_found"
+    )
+    assert (
+        mcp_modules.report_views.decode_provenance(
             corpus_dir, sample_sha256=QUARANTINED_SHA
         )["status"]
         == "not_found"
@@ -688,6 +726,15 @@ def test_corrupt_catalog_fails_closed(
         mcp_modules.report_views.five_layer_attribution(
             corpus_dir, sample_sha256=ACTIVE_SHA
         ),
+        mcp_modules.report_views.evidenced_actionability(
+            corpus_dir, sample_sha256=ACTIVE_SHA
+        ),
+        mcp_modules.report_views.subpoena_receipts(
+            corpus_dir, sample_sha256=ACTIVE_SHA
+        ),
+        mcp_modules.report_views.decode_provenance(
+            corpus_dir, sample_sha256=ACTIVE_SHA
+        ),
     ):
         assert result == {"status": "unavailable", "reason": "corpus read failed"}
         _assert_no_leaks(result, corpus_root=corpus_dir)
@@ -715,6 +762,15 @@ def test_immutable_digest_mismatch_refuses_archived_payload(
         ),
         mcp_modules.report_views.blocked_claims(corpus_dir, sample_sha256=TAMPERED_SHA),
         mcp_modules.report_views.five_layer_attribution(
+            corpus_dir, sample_sha256=TAMPERED_SHA
+        ),
+        mcp_modules.report_views.evidenced_actionability(
+            corpus_dir, sample_sha256=TAMPERED_SHA
+        ),
+        mcp_modules.report_views.subpoena_receipts(
+            corpus_dir, sample_sha256=TAMPERED_SHA
+        ),
+        mcp_modules.report_views.decode_provenance(
             corpus_dir, sample_sha256=TAMPERED_SHA
         ),
     ):
@@ -1122,6 +1178,477 @@ def test_provider_roles_projects_observed_roles_from_merged_catalog(
     ) == {"status": "invalid_query", "reason": "unknown provider_id"}
 
 
+def test_evidenced_actionability_projects_redacted_tiers_and_blocks_cloud_credentials(
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pv = mcp_modules.provenance_views
+    report = _build_nx_provenance_report_payload(NX_PROVENANCE_SHA)
+
+    full = pv.project_evidenced_actionability(report)
+    assert full["status"] == "ok"
+    assert full["scanned_target_count"] == 3
+    assert full["target_count"] == 3
+    assert full["truncated"] is False
+    assert full["counts_by_tier"] == {
+        "blocked": 1,
+        "insufficient_evidence": 1,
+        "review_required": 1,
+        "actionable_draft_ready": 0,
+    }
+    assert full["ownership_likelihood_scored"] is False
+    assert full["operator_identity_asserted"] is False
+    assert full["requires_human_authorization"] is True
+    assert full["automatic_provider_contact"] is False
+
+    by_tier = {row["actionability"]: row for row in full["targets"]}
+    assert set(by_tier) == {"review_required", "insufficient_evidence", "blocked"}
+
+    review_row = by_tier["review_required"]
+    assert review_row["source_collection"] == "closure_targets"
+    assert review_row["target_kind"] == "domain"
+    assert review_row["jurisdiction_candidate"] == "foreign"
+    assert "reported_role_hint:edge_provider" in review_row["signals"]
+    assert "catalog_intake:verified_official" in review_row["signals"]
+    assert "explicit_request_scope" in review_row["signals"]
+    assert "infrastructure_jurisdiction:foreign" in review_row["signals"]
+    assert "edge_only_origin_unresolved" in review_row["review_gates"]
+    assert "recipient_role_requires_admitted_evidence" in review_row["review_gates"]
+    assert "service_operator_not_inferred" in review_row["review_gates"]
+
+    insuff_row = by_tier["insufficient_evidence"]
+    assert insuff_row["source_collection"] == "closure_targets"
+    assert insuff_row["target_kind"] == "ip"
+    assert insuff_row["jurisdiction_candidate"] == "unknown"
+    assert "missing_recipient_or_evidence_scope" in insuff_row["review_gates"]
+
+    blocked_row = by_tier["blocked"]
+    assert blocked_row["source_collection"] == "leads"
+    assert blocked_row["target_kind"] == "unknown"
+    assert blocked_row["review_gates"] == [
+        "redacted_cloud_credential_marker",
+        "service_operator_not_inferred",
+    ]
+    assert blocked_row["evidenced_signal_count"] == 0
+
+    serialized = json.dumps(full, ensure_ascii=False, sort_keys=True)
+    for forbidden in (
+        BENIGN_MARKER,
+        ARBITRARY_PATH_MARKER,
+        "198.51.100.51",
+        "203.0.113.77",
+        "Cloudflare",
+        "aliyun",
+        "[REDACTED]",
+        "target_key",
+    ):
+        assert forbidden not in serialized
+
+    filtered = pv.project_evidenced_actionability(report, actionability="blocked")
+    assert filtered["status"] == "ok"
+    assert filtered["filter_actionability"] == "blocked"
+    assert filtered["target_count"] == 1
+    assert filtered["counts_by_tier"] == full["counts_by_tier"]
+    assert [row["actionability"] for row in filtered["targets"]] == ["blocked"]
+
+    compact = pv.project_evidenced_actionability(report, compact=True)
+    assert compact["status"] == "ok"
+    assert compact["compact"] is True
+    assert "targets" not in compact
+    assert compact["counts_by_tier"] == full["counts_by_tier"]
+
+    # Truncation cap marks status partial without leaking raw target text.
+    many_targets = {
+        "endpoints": [
+            {"kind": "ip", "value": f"198.51.100.{i % 250 + 1}"}
+            for i in range(pv.MAX_ACTIONABILITY_TARGETS + 5)
+        ]
+    }
+    capped = pv.project_evidenced_actionability(many_targets)
+    assert capped["status"] == "partial"
+    assert capped["truncated"] is True
+    assert capped["target_count"] == pv.MAX_ACTIONABILITY_TARGETS + 5
+    assert len(capped["targets"]) == pv.MAX_ACTIONABILITY_TARGETS
+
+    assert pv.project_evidenced_actionability({"meta": {}}) == {
+        "status": "unavailable",
+        "reason": "actionability targets missing",
+    }
+
+    for bad in ({"actionability": "owned"}, {"compact": "yes"}):
+        res = pv.evidenced_actionability(Path("unused"), sample_sha256=NX_PROVENANCE_SHA, **bad)
+        assert res["status"] == "invalid_query"
+
+    # A same-target batch lead cannot lend request data, even with direct endpoint evidence.
+    direct = report["leads"][0]
+    batch = {**direct, "source_refs": [{"scope": "batch_reference", "source": "dex"}]}
+    report["leads"] = [batch]
+    batch_view = pv.project_evidenced_actionability(report)
+    assert "explicit_request_scope" not in batch_view["targets"][0]["signals"]
+    assert batch_view["counts_by_tier"]["actionable_draft_ready"] == 0
+    report["leads"] = [batch, direct]
+    mixed_view = pv.project_evidenced_actionability(report)
+    assert "explicit_request_scope" in mixed_view["targets"][0]["signals"]
+    target = report["meta"]["closure"]["targets"][0]
+    target["evidences"] = [{"scope": "batch_reference", "source": "dex"}]
+    reverse_collision = pv.project_evidenced_actionability(report)["targets"][0]
+    assert "explicit_request_scope" not in reverse_collision["signals"]
+    assert reverse_collision["jurisdiction_candidate"] == "unknown"
+    assert reverse_collision["actionability"] != "actionable_draft_ready"
+
+    # Older core missing assess_evidenced_actionability fails closed cleanly.
+    monkeypatch.setattr(pv, "_actionability_api", lambda: None)
+    unavail = pv.evidenced_actionability(Path("unused"), sample_sha256=NX_PROVENANCE_SHA)
+    assert unavail["status"] == "unavailable"
+    assert "matching fxapk checkout" in unavail["reason"]
+
+
+def test_subpoena_receipts_fails_closed_and_redacts_raw_chain_fields(
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pv = mcp_modules.provenance_views
+    report = _build_nx_provenance_report_payload(NX_PROVENANCE_SHA)
+
+    full = pv.project_subpoena_receipts(report)
+    assert full["status"] == "ok"
+    assert full["schema_version"] == "subpoena-return/1.0"
+    assert full["chain_status"] == "unverified"
+    assert full["chain_complete"] is False
+    assert full["independently_authenticated"] is False
+    assert full["closure_promoted"] is False
+    assert full["review_only"] is True
+    assert full["return_count"] == 1
+    assert full["hop_count"] == 2
+    assert full["pending_hop_count"] == 1
+    assert full["confirmed_pending_hop_count"] == 0
+    assert full["counts_by_hop_status"] == {
+        "pending": 1,
+        "resolved": 1,
+        "closed_no_lead": 0,
+        "invalid": 0,
+    }
+    assert full["truncated"] is False
+
+    (rec,) = full["returns"]
+    assert rec["return_index"] == 0
+    assert rec["chain_hop_index"] == 1
+    assert rec["has_parent_return"] is False
+    assert rec["parent_target_kind"] == "domain"
+    assert rec["issuing_role"] == "edge_provider"
+    assert rec["scope"] == "legacy_unspecified"
+    assert rec["has_received_at"] is True
+    assert rec["has_report_sha256"] is True
+    assert rec["has_source_sha256"] is True
+    assert rec["source_bytes_verified"] is False
+    assert rec["report_bound"] is False
+    assert rec["provenance_valid"] is False
+    assert rec["reported_provenance_valid"] is True
+    assert rec["trust_status"] == "unverified"
+    assert rec["independently_authenticated"] is False
+    assert rec["review_only"] is True
+    assert rec["hop_count"] == 2
+    assert rec["hops_truncated"] is False
+    assert rec["hops"] == [
+        {
+            "hop_index": 0,
+            "target_kind": "ip",
+            "target_role": "hosting_provider",
+            "status": "pending",
+            "has_recipient": True,
+            "evidence_item_count": 2,
+            "confirmed": False,
+            "reported_confirmed": True,
+            "confirmed_pending": False,
+            "direct_letter_ready": False,
+            "review_only": True,
+        },
+        {
+            "hop_index": 1,
+            "target_kind": "domain",
+            "target_role": "dns_operator",
+            "status": "resolved",
+            "has_recipient": False,
+            "evidence_item_count": 0,
+            "confirmed": False,
+            "reported_confirmed": False,
+            "confirmed_pending": False,
+            "direct_letter_ready": False,
+            "review_only": True,
+        },
+    ]
+
+    serialized = json.dumps(full, ensure_ascii=False, sort_keys=True)
+    for forbidden in (
+        BENIGN_MARKER,
+        ARBITRARY_PATH_MARKER,
+        "198.51.100.55",
+        "RET-",
+        "REQ-",
+        "CUSTODY-",
+        "HOP-",
+        "2026-11-29",
+        "billing records",
+        hashlib.sha256(b"nx-baseline-report").hexdigest(),
+        hashlib.sha256(b"nx-return-source").hexdigest(),
+    ):
+        assert forbidden not in serialized
+
+    pending_only = pv.project_subpoena_receipts(report, hop_status="pending")
+    assert pending_only["status"] == "ok"
+    assert pending_only["filter_hop_status"] == "pending"
+    assert pending_only["matched_hop_count"] == 1
+    assert len(pending_only["returns"][0]["hops"]) == 1
+    assert pending_only["returns"][0]["hops"][0]["status"] == "pending"
+
+    compact = pv.project_subpoena_receipts(report, compact=True)
+    assert compact["status"] == "ok"
+    assert compact["compact"] is True
+    assert "returns" not in compact
+    assert compact["return_count"] == 1
+    assert compact["confirmed_pending_hop_count"] == 0
+
+    # Empty, missing, and malformed chains fail closed.
+    empty_res = pv.project_subpoena_receipts({"meta": {"subpoena_return_chain": {"returns": []}}})
+    assert empty_res["status"] == "ok"
+    assert empty_res["chain_status"] == "empty"
+    assert empty_res["chain_complete"] is False
+    assert empty_res["return_count"] == 0
+
+    assert pv.project_subpoena_receipts({"meta": {}}) == {
+        "status": "unavailable",
+        "reason": "subpoena return chain missing",
+    }
+    assert pv.project_subpoena_receipts({"meta": {"subpoena_return_chain": "bad"}}) == {
+        "status": "unavailable",
+        "reason": "subpoena return chain malformed",
+    }
+
+    for bad in ({"hop_status": "confirmed"}, {"compact": "no"}):
+        res = pv.subpoena_receipts(Path("unused"), sample_sha256=NX_PROVENANCE_SHA, **bad)
+        assert res["status"] == "invalid_query"
+
+    monkeypatch.setattr(pv, "_subpoena_return_api", lambda: None)
+    unavail = pv.subpoena_receipts(Path("unused"), sample_sha256=NX_PROVENANCE_SHA)
+    assert unavail["status"] == "unavailable"
+    assert "matching fxapk checkout" in unavail["reason"]
+
+
+def test_decode_provenance_bounds_scans_and_never_infers_unique_recipe(
+    mcp_modules: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pv = mcp_modules.provenance_views
+    monkeypatch.setattr(pv, "MAX_DECODE_STEPS", 2)
+    monkeypatch.setattr(pv, "MAX_DECODE_RECIPES", 2)
+    monkeypatch.setattr(pv, "MAX_DECODE_CHAINS_SCAN", 2)
+    primary = {"origin": "cryptojs", "algo": "AES"}
+    legacy = pv.project_decode_provenance({"meta": {"crypto_recipe": primary}})
+    assert legacy["recipe_inventory"]["decode_eligible_count"] == 1
+
+    class Unknown:
+        def __repr__(self) -> str:
+            raise AssertionError("unknown report value must not be serialized")
+
+    chain = {
+        "transforms": [
+            {"step": "aes", "recipe_ref": "meta.crypto_recipe", "recipe_attribution": "unique"},
+            None,
+            {"step": "text"},
+        ],
+        "gaps": [Unknown(), "undecoded", "ambiguous_decode"],
+    }
+    report = {
+        "meta": {
+            "crypto_recipe": {"recipes": [None, primary, {"decode_eligible": True}]},
+            "control_chains": [chain, None, {"decoded": True}],
+        }
+    }
+    full = pv.project_decode_provenance(report)
+    compact = pv.project_decode_provenance(report, compact=True)
+    for view in (full, compact):
+        assert view["status"] == "partial"
+        assert view["chain_count"] == 1
+        assert view["recipe_inventory"]["recipe_count"] == 1
+        assert view["recipe_inventory"]["decode_eligible_count"] == 0
+    row = full["chains"][0]
+    assert row["transforms_truncated"] and row["gaps_truncated"]
+    assert row["transforms"][0]["recipe_attribution"] == "unknown"
+    assert row["unrecognized_gap_count"] == 1
+    assert row["gaps"] == ["undecoded"]
+    compact_one = pv.project_decode_provenance({"meta": {"control_chains": [chain]}}, compact=True)
+    assert compact_one["truncated"] is True
+
+
+def test_decode_provenance_projects_digests_and_shapes_without_secrets(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    pv = mcp_modules.provenance_views
+    report = _build_nx_provenance_report_payload(NX_PROVENANCE_SHA)
+
+    full = pv.project_decode_provenance(report)
+    assert full["status"] == "ok"
+    assert full["chain_count"] == 2
+    assert full["decoded_chain_count"] == 1
+    assert full["undecoded_chain_count"] == 1
+    assert full["truncated"] is False
+    assert full["runtime_observed"] is False
+    assert full["establishes_operator"] is False
+
+    inv = full["recipe_inventory"]
+    assert inv["present"] is True
+    assert inv["recipe_count"] == 2
+    assert inv["decode_eligible_count"] == 0
+    assert inv["source_attribution_incomplete"] is True
+    assert inv["recipes"] == [
+        {
+            "recipe_index": 0,
+            "origin": "cryptojs",
+            "source_kind": "unknown",
+            "decode_eligible": False,
+            "source_attribution_incomplete": False,
+            "recipes_truncated": False,
+            "has_source_sha256": False,
+            "shape": {
+                "algo": "AES",
+                "mode": "CBC",
+                "padding": "pkcs7",
+                "key_encoding": "utf8",
+                "iv_derive": "fixed",
+            },
+        },
+        {
+            "recipe_index": 1,
+            "origin": "javax.crypto.Cipher",
+            "source_kind": "jadx",
+            "decode_eligible": False,
+            "source_attribution_incomplete": False,
+            "recipes_truncated": False,
+            "has_source_sha256": True,
+            "shape": {
+                "algo": "AES",
+                "mode": "GCM",
+                "padding": "nopadding",
+                "key_encoding": "hex",
+                "iv_derive": "none",
+                "gcm_tag_bits": 128,
+            },
+        },
+    ]
+
+    first, second = full["chains"]
+    assert first["chain_index"] == 0
+    assert first["source_kind"] == "archive_member"
+    assert first["has_source_entry_pointer"] is True
+    assert first["has_recipe_id"] is True
+    assert first["decoded"] is True
+    assert first["runtime_observed"] is False
+    assert first["material_complete"] is True
+    assert first["decode_chain"] == ["base64", "aes", "json"]
+    assert first["artifact_sha256"] == hashlib.sha256(b"nx-artifact").hexdigest()
+    assert first["source_archive_sha256"] == hashlib.sha256(b"nx-archive").hexdigest()
+    assert first["source_member_sha256"] == hashlib.sha256(b"nx-member").hexdigest()
+    assert first["derived_body_sha256"] == hashlib.sha256(b"nx-body").hexdigest()
+    assert first["gaps"] == ["recipe_input_defaulted"]
+    assert first["unrecognized_gap_count"] == 1
+    assert first["backend_count"] == 2
+    assert first["backend_kind_counts"] == {"domain": 1, "ip": 1}
+    assert first["transforms"][1] == {
+        "step": "aes",
+        "recipe_attribution": "unknown",
+        "source_attribution_incomplete": True,
+        "ciphertext_encoding": "base64",
+        "has_ciphertext_sha256": True,
+        "timestamp_source": "default_not_observed",
+        "recipe_shape": {
+            "algo": "AES",
+            "mode": "CBC",
+            "padding": "pkcs7",
+            "key_encoding": "utf8",
+            "iv_derive": "fixed",
+        },
+    }
+
+    assert second["chain_index"] == 1
+    assert second["source_kind"] == "remote_url"
+    assert second["decoded"] is False
+    assert "artifact_sha256" not in second
+    assert second["gaps"] == ["material_incomplete", "undecoded"]
+
+    serialized = json.dumps(full, ensure_ascii=False, sort_keys=True)
+    for forbidden in (
+        BENIGN_MARKER,
+        "TOPSECRET_KEY",
+        "TOPSECRET_IV",
+        "TOPSECRET_AAD",
+        "SECRET_PLAINTEXT",
+        "SECRET_JS_KEY",
+        "SECRET_JAVA_KEY",
+        "198.51.100.88",
+        "://",
+        "capture.har",
+        "1700000000",
+        "recipe-secret",
+        "recipe-ref",
+        "custom_gap",
+        "not-a-valid-sha256",
+        hashlib.sha256(b"nx-jadx-src").hexdigest(),
+        hashlib.sha256(b"nx-ct").hexdigest(),
+    ):
+        assert forbidden not in serialized
+
+    # Enclosing decode_eligible=False disables all nested recipes.
+    enclosing_disabled = pv.project_decode_provenance(
+        {
+            "meta": {
+                "crypto_recipe": {
+                    "decode_eligible": False,
+                    "recipes": [{"origin": "cryptojs", "algo": "AES", "mode": "CBC"}],
+                }
+            }
+        }
+    )
+    assert enclosing_disabled["status"] == "ok"
+    assert enclosing_disabled["recipe_inventory"]["decode_eligible_count"] == 0
+    assert enclosing_disabled["recipe_inventory"]["recipes"][0]["decode_eligible"] is False
+
+    decoded_only = pv.project_decode_provenance(report, decoded_only=True)
+    assert decoded_only["status"] == "ok"
+    assert decoded_only["decoded_only"] is True
+    assert decoded_only["matched_chain_count"] == 1
+    assert len(decoded_only["chains"]) == 1
+    assert decoded_only["chains"][0]["decoded"] is True
+
+    compact = pv.project_decode_provenance(report, compact=True)
+    assert compact["status"] == "ok"
+    assert compact["compact"] is True
+    assert "chains" not in compact
+    assert "recipes" not in compact["recipe_inventory"]
+
+    # Truncation propagates from both chain list and inner decode_chain caps.
+    many_steps = {
+        "meta": {
+            "control_chains": [
+                {
+                    "decoded": True,
+                    "decode_chain": ["base64"] * (pv.MAX_DECODE_STEPS + 3),
+                }
+            ]
+        }
+    }
+    capped_steps = pv.project_decode_provenance(many_steps)
+    assert capped_steps["status"] == "partial"
+    assert capped_steps["truncated"] is True
+    assert capped_steps["chains"][0]["decode_chain_truncated"] is True
+
+    assert pv.project_decode_provenance({"meta": {}}) == {
+        "status": "unavailable",
+        "reason": "decode provenance missing",
+    }
+    for bad in ({"decoded_only": "1"}, {"compact": 1}):
+        res = pv.decode_provenance(Path("unused"), sample_sha256=NX_PROVENANCE_SHA, **bad)
+        assert res["status"] == "invalid_query"
+
+
 def test_malformed_filters_reject_instead_of_widening(
     tmp_path: Path, mcp_modules: SimpleNamespace
 ) -> None:
@@ -1186,6 +1713,30 @@ def test_malformed_filters_reject_instead_of_widening(
                 sample_sha256=f"bad-{BENIGN_MARKER}",
             ),
             "invalid sample_sha256",
+        ),
+        (
+            mcp_modules.report_views.evidenced_actionability(
+                corpus_dir,
+                sample_sha256=ACTIVE_SHA,
+                actionability=f"bad-{BENIGN_MARKER}",
+            ),
+            "invalid actionability",
+        ),
+        (
+            mcp_modules.report_views.subpoena_receipts(
+                corpus_dir,
+                sample_sha256=ACTIVE_SHA,
+                hop_status=f"bad-{BENIGN_MARKER}",
+            ),
+            "invalid hop_status",
+        ),
+        (
+            mcp_modules.report_views.decode_provenance(
+                corpus_dir,
+                sample_sha256=ACTIVE_SHA,
+                decoded_only=f"bad-{BENIGN_MARKER}",
+            ),
+            "invalid decoded_only",
         ),
     ]
     for res, expected_reason in bad_report_results:
@@ -1372,6 +1923,285 @@ def _add_edge_hosting_report(corpus_dir: Path, fixture_meta: dict[str, Any]) -> 
     _write_jsonl(corpus_dir / "catalog.jsonl", catalog_rows)
 
 
+NX_PROVENANCE_SHA = hashlib.sha256(b"fxapk-mcp-fixture-nx-provenance-v1").hexdigest()
+
+
+def _build_nx_provenance_report_payload(sample_sha256: str) -> dict[str, Any]:
+    edge_host = f"edge-{BENIGN_MARKER}.example"
+    return {
+        "meta": {
+            "sample_sha256": sample_sha256,
+            "apk_path": ARBITRARY_PATH_MARKER,
+            "closure": {
+                "targets": [
+                    {
+                        "kind": "domain",
+                        "value": edge_host,
+                        "status": "partial",
+                        "evidences": [{"scope": "case_evidence", "source": "dex"}],
+                        "layers": {"runtime_evidence": {"status": "complete"}},
+                    },
+                    {
+                        "kind": "ip",
+                        "value": "203.0.113.77",
+                        "status": "partial",
+                        "layers": {},
+                    },
+                ]
+            },
+            "subpoena_return_chain": {
+                "schema_version": "subpoena-return/1.0",
+                "status": "complete",
+                "chain_complete": True,
+                "independently_authenticated": True,
+                "closure_promoted": True,
+                "returns": [
+                    {
+                        "return_id": f"RET-{BENIGN_MARKER}-001",
+                        "issuing_provider": f"Provider {BENIGN_MARKER}",
+                        "issuing_role": "edge_provider",
+                        "request_ref": f"REQ-{BENIGN_MARKER}-001",
+                        "received_at": "2026-11-29T10:00:00+08:00",
+                        "custody_ref": f"CUSTODY-{BENIGN_MARKER}-001",
+                        "chain_hop_index": 1,
+                        "parent_return_id": None,
+                        "parent_target": {"kind": "domain", "value": edge_host},
+                        "scope": "case_evidence",
+                        "report_sha256": hashlib.sha256(b"nx-baseline-report").hexdigest(),
+                        "source_sha256": hashlib.sha256(b"nx-return-source").hexdigest(),
+                        "source_file_path": ARBITRARY_PATH_MARKER,
+                        "source_bytes_verified": True,
+                        "report_bound": True,
+                        "provenance_valid": True,
+                        "trust_status": "verified_local_bytes",
+                        "independently_authenticated": True,
+                        "hops": [
+                            {
+                                "hop_id": f"HOP-{BENIGN_MARKER}-1",
+                                "target_kind": "ip",
+                                "target_value": "198.51.100.55",
+                                "target_role": "hosting_provider",
+                                "provider_hint": f"Hint {BENIGN_MARKER}",
+                                "where_to_request": f"Host Legal {BENIGN_MARKER}",
+                                "evidence_to_obtain": [
+                                    f"tenant account {BENIGN_MARKER}",
+                                    "billing records",
+                                ],
+                                "status": "pending",
+                                "confirmed": True,
+                                "confirmed_pending": True,
+                                "direct_letter_ready": True,
+                            },
+                            {
+                                "hop_id": f"HOP-{BENIGN_MARKER}-2",
+                                "target_kind": "domain",
+                                "target_value": f"hop2-{BENIGN_MARKER}.example",
+                                "target_role": "dns_operator",
+                                "where_to_request": "",
+                                "evidence_to_obtain": [],
+                                "status": "resolved",
+                                "confirmed": False,
+                            },
+                        ],
+                    }
+                ],
+            },
+            "control_chains": [
+                {
+                    "source_url": f"https://cfg-{BENIGN_MARKER}.example/raw",
+                    "source_archive_sha256": hashlib.sha256(b"nx-archive").hexdigest(),
+                    "source_member": f"har/{BENIGN_MARKER}/capture.har",
+                    "source_member_sha256": hashlib.sha256(b"nx-member").hexdigest(),
+                    "source_entry_pointer": "/log/entries/0",
+                    "derived_body_sha256": hashlib.sha256(b"nx-body").hexdigest(),
+                    "artifact_sha256": hashlib.sha256(b"nx-artifact").hexdigest(),
+                    "recipe_id": f"recipe-secret-{BENIGN_MARKER}",
+                    "decoded": True,
+                    "runtime_observed": True,
+                    "decode_chain": ["base64", "aes", "json"],
+                    "transforms": [
+                        {"step": "base64"},
+                        {
+                            "step": "aes",
+                            "recipe_ref": f"recipe-ref-{BENIGN_MARKER}",
+                            "source_attribution": "incomplete",
+                            "inputs": {
+                                "ciphertext_encoding": "base64",
+                                "ciphertext_sha256": hashlib.sha256(b"nx-ct").hexdigest(),
+                                "timestamp": {
+                                    "source": "default_not_observed",
+                                    "value": "1700000000",
+                                },
+                            },
+                            "recipe_shape": {
+                                "algo": "AES",
+                                "mode": "CBC",
+                                "padding": "Pkcs7",
+                                "key_encoding": "utf8",
+                                "iv_derive": "fixed",
+                                "key": f"TOPSECRET_KEY_{BENIGN_MARKER}",
+                                "iv_value": f"TOPSECRET_IV_{BENIGN_MARKER}",
+                                "aad": f"TOPSECRET_AAD_{BENIGN_MARKER}",
+                            },
+                        },
+                        {"step": "json"},
+                    ],
+                    "material": {
+                        "complete": True,
+                        "plaintext": f"SECRET_PLAINTEXT_{BENIGN_MARKER}",
+                    },
+                    "crypto_recipe": {
+                        "algo": "AES",
+                        "mode": "CBC",
+                        "padding": "Pkcs7",
+                        "key_encoding": "utf8",
+                        "iv_derive": "fixed",
+                        "key": f"TOPSECRET_KEY2_{BENIGN_MARKER}",
+                    },
+                    "gaps": ["recipe_input_defaulted", f"custom_gap_{BENIGN_MARKER}"],
+                    "backends": [
+                        {"kind": "domain", "value": f"c2-{BENIGN_MARKER}.example"},
+                        {"kind": "ip", "value": "198.51.100.88"},
+                    ],
+                },
+                {
+                    "source_url": f"https://undecoded-{BENIGN_MARKER}.example/cfg",
+                    "artifact_sha256": "not-a-valid-sha256",
+                    "decoded": False,
+                    "decode_chain": ["base64"],
+                    "transforms": [{"step": "base64"}],
+                    "material": {"complete": False},
+                    "gaps": ["undecoded", "material_incomplete"],
+                    "backends": [],
+                },
+            ],
+            "crypto_recipe": {
+                "recipes": [
+                    {
+                        "origin": "cryptojs",
+                        "algo": "AES",
+                        "mode": "CBC",
+                        "padding": "Pkcs7",
+                        "key_encoding": "utf8",
+                        "iv_derive": "fixed",
+                        "key": f"SECRET_JS_KEY_{BENIGN_MARKER}",
+                        "iv_value": f"SECRET_JS_IV_{BENIGN_MARKER}",
+                        "source": f"assets/js/{BENIGN_MARKER}.js",
+                    },
+                    {
+                        "origin": "javax.crypto.Cipher",
+                        "source_kind": "jadx",
+                        "source_sha256": hashlib.sha256(b"nx-jadx-src").hexdigest(),
+                        "decode_eligible": False,
+                        "algo": "AES",
+                        "mode": "GCM",
+                        "padding": "NoPadding",
+                        "key_encoding": "hex",
+                        "iv_derive": "none",
+                        "gcm_tag_bits": 128,
+                        "key": f"SECRET_JAVA_KEY_{BENIGN_MARKER}",
+                        "aad": f"SECRET_JAVA_AAD_{BENIGN_MARKER}",
+                    },
+                ],
+                "recipes_reporting_truncated": False,
+                "recipes_truncated": False,
+                "source_attribution_incomplete": True,
+            },
+        },
+        "endpoints": [
+            {
+                "value": edge_host,
+                "kind": "domain",
+                "evidences": [{"scope": "case_evidence", "source": "dex"}],
+                "enrichment": {
+                    "dns": {"hosting": [{"ip": "198.51.100.51", "country": "US"}]},
+                    "attribution": {
+                        "target_kind": "domain",
+                        "target_value": edge_host,
+                        "domain_edge_provider": {"name": "Cloudflare"},
+                        "ips": [
+                            {
+                                "ip": "198.51.100.51",
+                                "edge_provider": {"name": "Cloudflare"},
+                            }
+                        ],
+                    },
+                },
+            }
+        ],
+        "leads": [
+            {
+                "category": "DOMAIN",
+                "value": edge_host,
+                "source_refs": [{"scope": "case_evidence", "source": "dex"}],
+                "where_to_request": "Cloudflare",
+                "evidence_to_obtain": [
+                    f"account registration {BENIGN_MARKER}",
+                    "origin configuration",
+                ],
+            },
+            {
+                "category": "BACKEND_CREDENTIAL",
+                "value": "aliyun:aliyun_access_key=[REDACTED]",
+                "where_to_request": f"raw-cred-recipient-{BENIGN_MARKER}",
+            },
+        ],
+    }
+
+
+def _add_nx_provenance_report(corpus_dir: Path, *, modern: bool = False) -> str:
+    """Append one active report covering actionability, subpoena receipts, and decode provenance."""
+    report = _build_nx_provenance_report_payload(NX_PROVENANCE_SHA)
+    data = json.dumps(report, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    digest = hashlib.sha256(data).hexdigest()
+    (corpus_dir / "reports" / "nx_provenance.report.json").write_bytes(data)
+
+    manifest_rows = [
+        json.loads(line)
+        for line in (corpus_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    catalog_rows = [
+        json.loads(line)
+        for line in (corpus_dir / "catalog.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    new_manifest: dict[str, Any] = {
+        "sample_sha256": NX_PROVENANCE_SHA,
+        "tool_version": "2.2.1",
+        "ruleset_digest": RULESET_DIGEST,
+        "evidence_surface": "static",
+        "package_name": "com.example.fixture.nxprov",
+        "relation_status": "unknown",
+        "repack_identity_verdict": "unknown",
+        "passive_ja4": [],
+        "report_path": "reports/nx_provenance.report.json",
+        "report_bytes_sha256": digest,
+        "catalog_authority_materialized": True,
+    }
+    if modern:
+        from fxapk.core import corpus
+
+        new_manifest["case_ioc_scope_indexed"] = True
+        new_manifest["relation_index_version"] = corpus.RELATION_INDEX_VERSION
+    manifest_rows.append(new_manifest)
+    catalog_rows.append(
+        {
+            "sample_sha256": NX_PROVENANCE_SHA,
+            "tool_version": "2.2.1",
+            "ruleset_digest": RULESET_DIGEST,
+            "evidence_surface": "static",
+            "case_ids": [],
+            "record_state": "active",
+            "record_state_reason": None,
+            "ingest_sequence": len(catalog_rows) + 1,
+        }
+    )
+    _write_jsonl(corpus_dir / "manifest.jsonl", manifest_rows)
+    _write_jsonl(corpus_dir / "catalog.jsonl", catalog_rows)
+    return digest
+
+
 def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
     """Optional real MCP SDK v2.3 stdio subprocess test; skips only when SDK absent."""
     pytest.importorskip("mcp")
@@ -1384,6 +2214,7 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
     corpus_dir = _make_corpus_dir(tmp_path, "stdio_corpus")
     fixture_meta = _populate_synthetic_corpus(corpus_dir)
     _add_edge_hosting_report(corpus_dir, fixture_meta)
+    nx_prov_digest = _add_nx_provenance_report(corpus_dir)
     before_corpus = _snapshot_tree(corpus_dir)
 
     cold_dir = _make_corpus_dir(tmp_path, "stdio_cold")
@@ -1555,6 +2386,85 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
                     for forbidden in ("198.51.100.44", "rdap_org", "match_keywords", "://"):
                         assert forbidden not in split_text
 
+                    act_out = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "evidenced_actionability", {"sample_sha256": NX_PROVENANCE_SHA}
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert act_out["report_bytes_sha256"] == nx_prov_digest
+                    assert act_out["counts_by_tier"] == {
+                        "blocked": 1,
+                        "insufficient_evidence": 1,
+                        "review_required": 1,
+                        "actionable_draft_ready": 0,
+                    }
+                    assert act_out["ownership_likelihood_scored"] is False
+                    assert act_out["operator_identity_asserted"] is False
+                    assert act_out["requires_human_authorization"] is True
+                    assert act_out["automatic_provider_contact"] is False
+
+                    act_compact = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "evidenced_actionability",
+                            {
+                                "sample_sha256": NX_PROVENANCE_SHA,
+                                "actionability": "blocked",
+                                "compact": True,
+                            },
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert act_compact["compact"] is True
+                    assert act_compact["target_count"] == 1
+                    assert "targets" not in act_compact
+
+                    receipts_out = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "subpoena_receipts",
+                            {"sample_sha256": NX_PROVENANCE_SHA, "hop_status": "pending"},
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert receipts_out["report_bytes_sha256"] == nx_prov_digest
+                    assert receipts_out["chain_status"] == "unverified"
+                    assert receipts_out["chain_complete"] is False
+                    assert receipts_out["independently_authenticated"] is False
+                    assert receipts_out["closure_promoted"] is False
+                    assert receipts_out["confirmed_pending_hop_count"] == 0
+                    assert receipts_out["matched_hop_count"] == 1
+                    assert "198.51.100.55" not in json.dumps(receipts_out)
+
+                    decode_out = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "decode_provenance",
+                            {"sample_sha256": NX_PROVENANCE_SHA, "decoded_only": True},
+                        ),
+                        expected_status="ok",
+                        corpus_root=corpus_dir,
+                    )
+                    assert decode_out["report_bytes_sha256"] == nx_prov_digest
+                    assert decode_out["decoded_chain_count"] == 1
+                    assert decode_out["matched_chain_count"] == 1
+                    assert decode_out["runtime_observed"] is False
+                    assert decode_out["establishes_operator"] is False
+                    assert "TOPSECRET_KEY" not in json.dumps(decode_out)
+                    assert "198.51.100.88" not in json.dumps(decode_out)
+
+                    for bad_tool, bad_args in (
+                        ("evidenced_actionability", {"sample_sha256": NX_PROVENANCE_SHA, "actionability": "owned"}),
+                        ("subpoena_receipts", {"sample_sha256": NX_PROVENANCE_SHA, "hop_status": "confirmed"}),
+                        ("decode_provenance", {"sample_sha256": NX_PROVENANCE_SHA, "decoded_only": "yes"}),
+                    ):
+                        _assert_stdio_tool_result(
+                            await session.call_tool(bad_tool, bad_args),
+                            expected_status="invalid_query",
+                            corpus_root=corpus_dir,
+                        )
+
                     # Failure invocations: malformed filter, quarantined sample, digest mismatch.
                     bad_filter_out = _assert_stdio_tool_result(
                         await session.call_tool(
@@ -1675,13 +2585,19 @@ def test_mcp_stdio_sdk_v2_3_readonly_surface(tmp_path: Path) -> None:
                         expected_status="invalid_query",
                         corpus_root=states_dir,
                     )
-                    _assert_stdio_tool_result(
-                        await session.call_tool(
-                            "provider_roles", {"sample_sha256": BLOCKED_EMPTY_SHA}
-                        ),
-                        expected_status="unavailable",
-                        corpus_root=states_dir,
-                    )
+                    for missing_tool in (
+                        "provider_roles",
+                        "evidenced_actionability",
+                        "subpoena_receipts",
+                        "decode_provenance",
+                    ):
+                        _assert_stdio_tool_result(
+                            await session.call_tool(
+                                missing_tool, {"sample_sha256": BLOCKED_EMPTY_SHA}
+                            ),
+                            expected_status="unavailable",
+                            corpus_root=states_dir,
+                        )
 
     asyncio.run(_exercise_populated())
     _assert_no_text_leaks(
@@ -1803,6 +2719,37 @@ def test_mcp_stdio_old_core_without_catalog_api(tmp_path: Path) -> None:
                         expected_status="invalid_query",
                         corpus_root=corpus_dir,
                     )
+                    act_unavail = _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "evidenced_actionability", {"sample_sha256": ACTIVE_SHA}
+                        ),
+                        expected_status="unavailable",
+                        corpus_root=corpus_dir,
+                    )
+                    assert set(act_unavail) == {"status", "reason"}
+                    assert "matching fxapk checkout" in act_unavail["reason"]
+                    _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "evidenced_actionability",
+                            {"sample_sha256": ACTIVE_SHA, "actionability": "owned"},
+                        ),
+                        expected_status="invalid_query",
+                        corpus_root=corpus_dir,
+                    )
+                    _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "subpoena_receipts", {"sample_sha256": ACTIVE_SHA}
+                        ),
+                        expected_status="unavailable",
+                        corpus_root=corpus_dir,
+                    )
+                    _assert_stdio_tool_result(
+                        await session.call_tool(
+                            "decode_provenance", {"sample_sha256": ACTIVE_SHA}
+                        ),
+                        expected_status="unavailable",
+                        corpus_root=corpus_dir,
+                    )
 
     asyncio.run(_exercise())
     _assert_no_text_leaks(
@@ -1876,6 +2823,7 @@ def test_mcp_reuses_verified_derived_sqlite_readonly_zero_mutation_and_exact_jso
 
     corpus_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_derived_hit")
     fixture_meta = _populate_modern_derived_corpus(corpus_dir)
+    _add_nx_provenance_report(corpus_dir, modern=True)
 
     # Authoritative JSONL baselines before any derived SQLite index exists.
     jsonl_entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
@@ -1897,6 +2845,18 @@ def test_mcp_reuses_verified_derived_sqlite_readonly_zero_mutation_and_exact_jso
     jsonl_roles = mcp_modules.report_views.provider_roles(
         corpus_dir, sample_sha256=ACTIVE_SHA
     )
+    jsonl_actionability = mcp_modules.report_views.evidenced_actionability(
+        corpus_dir, sample_sha256=NX_PROVENANCE_SHA
+    )
+    jsonl_receipts = mcp_modules.report_views.subpoena_receipts(
+        corpus_dir, sample_sha256=NX_PROVENANCE_SHA
+    )
+    jsonl_decode = mcp_modules.report_views.decode_provenance(
+        corpus_dir, sample_sha256=NX_PROVENANCE_SHA
+    )
+    assert jsonl_actionability["status"] == "ok"
+    assert jsonl_receipts["status"] == "ok"
+    assert jsonl_decode["status"] == "ok"
 
     # Pre-build derived SQLite index outside MCP and clear in-memory authority cache
     # to simulate a cold MCP startup over a corpus with an existing derived DB.
@@ -1985,7 +2945,25 @@ def test_mcp_reuses_verified_derived_sqlite_readonly_zero_mutation_and_exact_jso
         mcp_modules.report_views.provider_roles(corpus_dir, sample_sha256=ACTIVE_SHA)
         == jsonl_roles
     )
-    assert immutable_calls >= 5
+    assert (
+        mcp_modules.report_views.evidenced_actionability(
+            corpus_dir, sample_sha256=NX_PROVENANCE_SHA
+        )
+        == jsonl_actionability
+    )
+    assert (
+        mcp_modules.report_views.subpoena_receipts(
+            corpus_dir, sample_sha256=NX_PROVENANCE_SHA
+        )
+        == jsonl_receipts
+    )
+    assert (
+        mcp_modules.report_views.decode_provenance(
+            corpus_dir, sample_sha256=NX_PROVENANCE_SHA
+        )
+        == jsonl_decode
+    )
+    assert immutable_calls >= 8
 
     # Mutating Query 2's returned rows also cannot affect Query 3.
     sqlite_entries[0]["case_ids"].clear()

@@ -1,10 +1,12 @@
 """fxapk-mcp stdio entrypoint: local-only, read-only, corpus root fixed at startup.
 
-Exposes exactly five read-only projected views over a user-owned local fxapk
-corpus via stdio transport: ``corpus_match``, ``evidence_slice``,
-``blocked_claims``, ``five_layer_attribution``, and ``provider_roles``. No
-resources, prompts, subscriptions, alternate transports, or write surfaces are
-registered. ``provider_roles`` reads only the packaged offline provider catalog.
+Exposes eight read-only projected views over a user-owned local fxapk corpus
+via stdio transport: ``corpus_match``, ``evidence_slice``, ``blocked_claims``,
+``five_layer_attribution``, ``provider_roles``, ``evidenced_actionability``,
+``subpoena_receipts``, and ``decode_provenance``. No resources, prompts,
+subscriptions, alternate transports, or write surfaces are registered.
+``provider_roles`` and ``evidenced_actionability`` read only the packaged
+offline provider catalog.
 """
 
 from __future__ import annotations
@@ -21,9 +23,12 @@ from fxapk_mcp.corpus_io import CorpusRootError, read_manifest_entries, resolve_
 from fxapk_mcp.projection import corpus_match
 from fxapk_mcp.report_views import (
     blocked_claims,
+    decode_provenance,
     evidence_slice,
+    evidenced_actionability,
     five_layer_attribution,
     provider_roles,
+    subpoena_receipts,
 )
 
 _READ_ONLY_ANNOTATIONS = ToolAnnotations(
@@ -182,6 +187,94 @@ def build_server(corpus_root: Path) -> MCPServer:
                 report_bytes_sha256=report_bytes_sha256,
                 role=role,
                 provider_id=provider_id,
+                compact=compact,
+            )
+        except Exception:
+            return {"status": "unavailable", "reason": "report unavailable"}
+
+    @server.tool(
+        name="evidenced_actionability",
+        annotations=_READ_ONLY_ANNOTATIONS,
+    )
+    def evidenced_actionability_tool(
+        sample_sha256: Any = None,
+        report_bytes_sha256: Any = None,
+        actionability: Any = None,
+        compact: Any = None,
+    ) -> dict[str, Any]:
+        """Return bounded, redacted evidenced investigative actionability for one active report.
+
+        ``actionability`` optionally filters to ``blocked``, ``insufficient_evidence``,
+        ``review_required``, or ``actionable_draft_ready``; ``compact=true`` returns
+        tier counts and invariant flags only. Never scores ownership likelihood,
+        never asserts operator identity, and never returns raw target values,
+        recipients, credentials, or paths.
+        """
+        try:
+            return evidenced_actionability(
+                corpus_root,
+                sample_sha256=sample_sha256,
+                report_bytes_sha256=report_bytes_sha256,
+                actionability=actionability,
+                compact=compact,
+            )
+        except Exception:
+            return {"status": "unavailable", "reason": "report unavailable"}
+
+    @server.tool(
+        name="subpoena_receipts",
+        annotations=_READ_ONLY_ANNOTATIONS,
+    )
+    def subpoena_receipts_tool(
+        sample_sha256: Any = None,
+        report_bytes_sha256: Any = None,
+        hop_status: Any = None,
+        compact: Any = None,
+    ) -> dict[str, Any]:
+        """Return bounded, fail-closed subpoena-return receipt status for one active report.
+
+        ``hop_status`` optionally filters hops to ``pending``, ``resolved``, or
+        ``closed_no_lead``; ``compact=true`` omits per-return details. At this
+        report-only boundary, stored verification booleans, hashes, and
+        ``case_evidence`` claims are never trusted: outputs stay ``review_only=true``,
+        ``independently_authenticated=false``, ``chain_complete=false``, and
+        ``closure_promoted=false``. Never returns raw IDs, custody refs, paths,
+        target values, or recipient/evidence text.
+        """
+        try:
+            return subpoena_receipts(
+                corpus_root,
+                sample_sha256=sample_sha256,
+                report_bytes_sha256=report_bytes_sha256,
+                hop_status=hop_status,
+                compact=compact,
+            )
+        except Exception:
+            return {"status": "unavailable", "reason": "report unavailable"}
+
+    @server.tool(
+        name="decode_provenance",
+        annotations=_READ_ONLY_ANNOTATIONS,
+    )
+    def decode_provenance_tool(
+        sample_sha256: Any = None,
+        report_bytes_sha256: Any = None,
+        decoded_only: Any = None,
+        compact: Any = None,
+    ) -> dict[str, Any]:
+        """Return bounded, secret-free decode provenance and recipe shape metadata for one active report.
+
+        ``decoded_only=true`` filters chains to ``decoded=true``; ``compact=true``
+        omits per-chain and per-recipe lists. Always sets ``runtime_observed=false``
+        and ``establishes_operator=false``. Never returns keys, IVs, AAD, plaintext,
+        URLs, member paths, recipe IDs, or backend domain/IP values.
+        """
+        try:
+            return decode_provenance(
+                corpus_root,
+                sample_sha256=sample_sha256,
+                report_bytes_sha256=report_bytes_sha256,
+                decoded_only=decoded_only,
                 compact=compact,
             )
         except Exception:

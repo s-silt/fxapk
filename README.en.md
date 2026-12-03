@@ -18,7 +18,7 @@ Core package is published on PyPI; available optional plugin wheels (including `
 ## Core workflow
 
 - **Offline static analysis & digest**: Analyze APKs without a device, check local setup, and generate compact `digest` summaries with sources, attribution chains, and coverage gaps.
-- **Extended evidence & plugins**: See [USAGE.en.md](https://github.com/s-silt/fxapk/blob/master/USAGE.en.md) and companion guides for saved web evidence, lossless archiving, offline review, authorized capture, and optional plugins.
+- **Extended evidence & plugins**: See [USAGE.en.md](https://github.com/s-silt/fxapk/blob/master/USAGE.en.md) and companion guides for saved web evidence, lossless archiving, offline review, offline subpoena-return receipts, authorized capture, and optional plugins including read-only MCP views.
 
 ## Documentation
 

@@ -53,9 +53,29 @@
 - 性质：秩语义定理，不是 payload 顺序证明。
 - 结果：在所测有限域内未发现生产代码反例。
 
+## 6. 调证回执链与独占原子发布（NX-1B）
+
+- 文件：`tests/formal/test_z3_subpoena_chain.py`（依赖可选 `z3-solver`；本轮文档更新未执行测试，执行状态以最近一次 CI/本地运行为准）。
+- 被测：`fxapk.core.subpoena_return` 中的 `can_complete_chain`、`evaluate_chain_status`、`project_closure_after_return`、`hop_is_confirmed_pending`、`can_publish_exclusive_output`。
+- 不变量：
+  - 回执链完结：未绑定基线报告、未核验本地原件字节、非直接 `case_evidence` 作用域、溯源无效、缺乏独立认证（自述不作数）、空回执列表或仍有 `pending` 下一跳 → 永不为 `complete`（UNSAT）；全部满足且无待办下一跳存在 `complete`（SAT），并与生产函数做有限域穷举差分比对。
+  - 闭环不升级：非 `complete` 闭环永不因回执摄入升为 `complete`（UNSAT）；原为 `complete` 但存在未完结或未核验回执时必须降为 `partial`（UNSAT）。
+  - 下一跳发函资格：任一绑定、字节核验、直接作用域、溯源、确认、待办状态、目标格式、受文方或取证清单条件不满足 → 永不具备发函资格（UNSAT）。
+  - 独占原子发布：目标已存在、目标或其祖先含符号链接、或与任一输入路径互为别名 → 永不发布（UNSAT）。
+- 范围外：文件描述符固定、Windows ACL 保护检查与 JSON 字节流上限由单元测试而非有限 Z3 模型覆盖。
+
+## 7. 有界只读 MCP 投影与解码溯源边界（NX-2 / NX-3A）
+
+- 文件：`tests/test_mcp_readonly.py`（确定性契约与零泄漏测试，非 Z3 模型；本轮文档更新未执行测试）。
+- 被测：`plugins/fxapk-mcp/src/fxapk_mcp/provenance_views.py`（`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`）。
+- 契约不变量：
+  - `evidenced_actionability`：仅输出白名单离散等级、信号码与复核门控码；调用核心时强制 `evidence_values="omit"`；脱敏云凭据标记恒为 `blocked`；恒保持 `ownership_likelihood_scored=false`、`operator_identity_asserted=false`、`requires_human_authorization=true`、`automatic_provider_contact=false`；绝不回显原始目标、受文方、凭据或路径。
+  - `subpoena_receipts`：报告级只读投影恒 fail-closed（`chain_complete=false`、`independently_authenticated=false`、`closure_promoted=false`、`confirmed_pending_hop_count=0`、`review_only=true`、`scope` 中的 `case_evidence` 降为 `legacy_unspecified`），剥离原始回执/跳点 ID、保管编号、时间戳原值、文件路径、目标地址与受文方/取证文本。
+  - `decode_provenance`：仅投影规范 64 位摘要、步骤/算法形态枚举、归因与截断标志及白名单缺口码；强制 `runtime_observed=false` 与 `establishes_operator=false`；外层 `decode_eligible=false` 与 JVM `javax.crypto.Cipher` 配方恒排除在可解码计数外；绝不回显密钥、IV、AAD、明文、URL、归档成员路径、`recipe_id` 或原始后端；超扫描/输出上限时向上传播为 `truncated=true` 与 `status="partial"`。
+
 ## 未覆盖
 
-- 无新增未覆盖项；各节所列假设与范围外限制仍然有效。
+- 无新增未覆盖项；各节所列假设、范围外限制及未在当前 worker 中重跑验证的说明均有效。
 
 ## 不匹配报告
 

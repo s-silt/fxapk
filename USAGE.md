@@ -19,6 +19,7 @@
 | 批量 | `fxapk batch <目录>` |
 | 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`；验收门加 `--strict-case`（退出码 0/5/6 = complete/partial/failed） |
 | 已有报告补多源查询与五层归属 | `fxapk case close out/app.json` |
+| 离线导入调证回执并独占原子生成新报告（Linux/Windows；不提升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | 显式授权的有界主动核验（默认只出计划） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
 | 寻址链离线评估（只读） | `fxapk addressing-evaluate <清单.json> --out <结果.json>` |
 | 固化 Phase-1 证据包 | `fxapk case package out/app.json --case-id CASE-001 --producer analyst --out out/case-package.json` |
@@ -215,6 +216,8 @@ Phase 1 产生报告、附件和不可变 `case-package.json`；Phase 2 只读�
 
 closure 的 origin 层若带 `candidate_review`，只表示报告里自述了人工/授权复核依据的元数据（自述，未核验），恒为 `no_verifiable_source`，来源绑定与授权均未核验；它不能把 `missing` 的 origin 升级，也不改变已独立确认的 origin。文书仅在受文机关与已有 CDN/分发服务商精确匹配时附「源站候选引用（未核验）」节，内容为引用条数、固定的自述复核依据标签与安全提示，不列候选原始地址或来源标签。
 
+证据化可操作性（`assess_evidenced_actionability`）、离线调证回执链（`fxapk case ingest-return` → `meta.subpoena_return_chain`）与解码溯源（`meta.control_chains`、`meta.crypto_recipe`）同样遵守 fail-closed 边界：可操作性仅输出离散就绪等级（`blocked` / `insufficient_evidence` / `review_required` / `actionable_draft_ready`），不评所有权概率、不认定运营者、恒需人工授权且阻断脱敏云凭据标记；离线回执导入在 Linux/Windows 上绑定基线报告与本地回执原件 SHA-256 并独占原子写新报告，拒绝自述独立认证，不提升闭环，仅读报告时的投影恒回落为 `review_only` / `unverified`；解码溯源仅保留规范摘要、步骤/算法形态枚举、归因与截断标志及缺口码，`runtime_observed=false`，JVM `javax.crypto.Cipher` 配方保持 `decode_eligible=false`，脱敏视图不返回密钥、IV、AAD、明文、URL、成员路径或原始后端。
+
 报告 schema 1.2 起每条 Evidence 带 `scope`：`case_evidence`（当前案件直接证据）、`batch_reference`（批量/跨案参考，只辅助复核，不能升级为"建议调证"或满足 closure）、`legacy_unspecified`（旧报告迁移）。该资格闸作用于摘要、调证函、IOC、JSONL 和 HTML/PDF；`--only-investigate` 排除参考值。闭环同走安全投影：声称 `complete` 但目标清单为空按 `failed` 消费，任一目标无显式 `case_evidence` 只能按 `partial` 消费；Phase-1 建包直接拒绝虚假 `complete`。`evidence_scope` 不能用 `lead restore/replay` 撤销。
 
 持久化 JSON 拒绝 `NaN` / `Infinity`，失败不覆盖已有报告。
@@ -317,7 +320,7 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 ## 可选 Hermes 与本地 MCP 插件
 
 - `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`；不发布到 PyPI（无普通 PyPI 安装命令），已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练范围（7 包 / 14 归档 + `SHA256SUMS.txt`，尚未打标签正式发布；可按其 README 源码安装或待正式发版后从 Release 附件 wheel 安装），细节见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
-- `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 5 个只读查询工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`），无网络监听、无写操作，并通过独立校验在 `mode=ro&immutable=1` 下零写入复用既有已完成 checkpoint 的派生 SQLite 索引（缺证明、存在 WAL/SHM/journal 旁文件或任意不一致时透明回退权威 JSONL）。建议搭配同源匹配的 2.2.0 核心以使用全部 5 个工具（在 2.1.0 核心上 `provider_roles` 返回 `unavailable`）。不发布到 PyPI，已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练范围（尚未打标签正式发布），安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
+- `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 8 个只读脱敏查询工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），无网络监听、无写操作，严格白名单投影且不返回原始目标、受文方、保管编号、路径或密钥/IV/AAD/明文，并通过独立校验在 `mode=ro&immutable=1` 下零写入复用既有已完成 checkpoint 的派生 SQLite 索引（缺证明、存在 WAL/SHM/journal 旁文件或任意不一致时透明回退权威 JSONL）。建议搭配同源匹配核心以使用全部 8 个工具（旧核心缺少对应 API 时 `provider_roles`、`evidenced_actionability` 或 `subpoena_receipts` 返回 `unavailable`，其余工具不受影响）。不发布到 PyPI，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
 
 ## License
 
