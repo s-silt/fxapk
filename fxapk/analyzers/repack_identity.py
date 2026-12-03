@@ -32,13 +32,23 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import (
     collect_dex_strings,
     collect_file_paths,
     collect_so_basenames,
+)
+from fxapk.core._rd8_repack import (
+    MAX_RAW_PREFIX_SCAN as _RD8_MAX_PREFIX_SCAN,
+    OFFICIAL_DIFF_DISCLAIMER as _RD8_OFFICIAL_DIFF_DISCLAIMER,
+    PolicyIntegrityError,
+    _VALID_PACKAGE_PREFIX_RE as _RD8_VALID_PREFIX_RE,
+    evaluate_repack_isolation,
+    load_default_policy,
+    load_policy,
 )
 from fxapk.core.models import (
     AnalyzerResult,
@@ -126,6 +136,145 @@ _RANDOM_ALIAS_RE = re.compile(r"[A-Z]{%d,}" % _RANDOM_ALIAS_MIN_LEN)
 _SHORT_ALIAS_RE = re.compile(r"[A-Z][A-Z0-9]{1,%d}" % (_SHORT_ALIAS_MAX_LEN - 1))
 _VERSIONED_API_RE = re.compile(r"/api/v\d+/[A-Za-z0-9_./\-]+")
 _DEX_NAME_RE = re.compile(r"classes\d*\.dex")
+_DEX_CLASS_DESC_RE = re.compile(
+    r"\AL([A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*){1,15})/[A-Za-z0-9_$]+;\Z",
+    re.ASCII,
+)
+
+#: 纯 ZIP 目录可见的已知加壳特征（绝不解压文件内容；用于保守判定 DEX 不可观测）。
+_PACKER_SO_PREFIXES: tuple[str, ...] = (
+    "libjiagu",
+    "libdexprotect",
+    "libsecexe",
+    "libsecmain",
+    "libshell",
+    "libtup",
+    "libexec",
+    "libbaiduprotect",
+    "libnesec",
+    "libijmdetect",
+    "libqihoo",
+    "libkwscmm",
+    "libapktoolplus_jiagu",
+    "libprotectclass",
+)
+_PACKER_PATH_PREFIXES: tuple[str, ...] = (
+    "assets/ijm_lib/",
+    "assets/0oo00l111l1l",
+    "assets/libjiagu",
+    "assets/qihoo",
+    "assets/bangcle",
+    "assets/tosversion",
+)
+_KNOWN_SDK_PREFIXES: tuple[str, ...] = (
+    "android.",
+    "androidx.",
+    "java.",
+    "javax.",
+    "dalvik.",
+    "kotlin.",
+    "kotlinx.",
+    "com.google.",
+    "com.android.",
+    "com.facebook.",
+    "io.flutter.",
+    "org.opencv.",
+    "net.sqlcipher.",
+    "com.tencent.",
+    "com.alipay.",
+    "cn.jpush.",
+    "io.agora.",
+    "com.zego.",
+    "okhttp3.",
+    "okio.",
+    "retrofit2.",
+    "com.squareup.",
+    "org.apache.",
+    "org.json.",
+    "com.umeng.",
+    "com.igexin.",
+    "com.huawei.",
+    "com.xiaomi.",
+    "io.card.",
+)
+_KNOWN_SDK_EXACT: frozenset[str] = frozenset(p.rstrip(".") for p in _KNOWN_SDK_PREFIXES)
+_BRIDGE_HINT_TOKENS: frozenset[str] = frozenset({"jni", "native", "bridge", "hook"})
+
+
+def _detect_hardened_from_paths(files: Sequence[str], so_map: Mapping[str, str]) -> bool:
+    """从纯 ZIP 目录名检测已知加壳桩（零文件内容解压）。"""
+    for base in so_map:
+        low = base.lower()
+        if any(low.startswith(pfx) for pfx in _PACKER_SO_PREFIXES):
+            return True
+    for raw_path in files:
+        low_path = raw_path.replace("\\", "/").lower()
+        if any(low_path.startswith(pfx) for pfx in _PACKER_PATH_PREFIXES):
+            return True
+    return False
+
+
+def _is_known_sdk_prefix(prefix: str) -> bool:
+    low = prefix.lower()
+    return low in _KNOWN_SDK_EXACT or any(low.startswith(p) for p in _KNOWN_SDK_PREFIXES)
+
+
+def _extract_prefix_tree_from_dex_strings(
+    strings: Sequence[str],
+    package_name: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    """单遍从已有 DEX 字符串池提取有界包前缀统计（仅作分析员提示，绝不重扫 DEX）。"""
+    pkg_tokens = _package_tokens(package_name)
+    counts: dict[str, int] = {}
+    depths: dict[str, int] = {}
+
+    for s in strings:
+        if len(s) < 5 or len(s) > 256 or s[0] != "L" or s[-1] != ";":
+            continue
+        m = _DEX_CLASS_DESC_RE.fullmatch(s)
+        if m is None:
+            continue
+        raw_segs = m.group(1).split("/")
+        norm_segs = raw_segs[:3]
+        prefix = ".".join(norm_segs)
+        if _RD8_VALID_PREFIX_RE.fullmatch(prefix) is None:
+            continue
+        counts[prefix] = counts.get(prefix, 0) + 1
+        prev_d = depths.get(prefix)
+        d = len(raw_segs)
+        depths[prefix] = d if prev_d is None or d < prev_d else prev_d
+
+    if not counts:
+        return [], False
+
+    truncated = len(counts) > _RD8_MAX_PREFIX_SCAN
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:_RD8_MAX_PREFIX_SCAN]
+    entries: list[dict[str, Any]] = []
+    for prefix, cls_count in ordered:
+        segs = prefix.split(".")
+        low_segs = [seg.lower() for seg in segs]
+        matches_brand = bool(pkg_tokens and any(seg in pkg_tokens for seg in low_segs))
+        matches_sdk = _is_known_sdk_prefix(prefix)
+        is_obf = (
+            not matches_brand
+            and not matches_sdk
+            and any(len(seg) <= 2 for seg in segs[1:] if seg)
+        )
+        has_bridge = any(
+            seg in _BRIDGE_HINT_TOKENS or "jni" in seg or "native" in seg for seg in low_segs
+        )
+        entries.append(
+            {
+                "prefix": prefix,
+                "class_count": cls_count,
+                "depth": depths[prefix],
+                "matches_manifest_brand": matches_brand,
+                "matches_known_sdk": matches_sdk,
+                "is_obfuscated_short": is_obf,
+                "has_native_bridge_hint": has_bridge,
+            }
+        )
+    return entries, truncated
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +373,7 @@ def decide_verdict(
 
 
 class RepackIdentityAnalyzer(BaseAnalyzer):
-    """判别自研马甲包 vs 正版应用被重打包，给出三态 verdict 与命中明细。"""
+    """判别自研马甲包 vs 正版应用被重打包，给出三态 verdict、有界前缀提示与命中明细。"""
 
     name: str = "repack_identity"
     meta_key_categories = {
@@ -234,28 +383,99 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
     meta_keys = frozenset(meta_key_categories)
     requires: list[str] = ["apk"]  # Android 专属（签名形态 + .so 栈画像）
 
+    def __init__(self, *, policy_path: Path | None = None) -> None:
+        self._policy_path = policy_path
+
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
         # 失败安全方向：任何一步塌了都保底 unknown 的 meta（不误导下游把缺数据当成已判型）。
-        meta: dict = {
+        meta: dict[str, Any] = {
             "verdict": VERDICT_UNKNOWN,
             "signals": [],
             "signature": {},
             "stack": {"families": {}, "family_count": 0},
+            "isolated_package_prefix_candidates": [],
+            "prefix_isolation_status": "unavailable_prefix_scan",
+            "official_diff_disclaimer": _RD8_OFFICIAL_DIFF_DISCLAIMER,
         }
         result.meta["repack_identity"] = meta
         try:
             files = collect_file_paths(ctx, self.name)
+            try:
+                package_name = getattr(ctx, "package_name", "") or ""
+            except Exception:
+                logger.debug("[%s] 读取包名失败，按空处理", self.name, exc_info=True)
+                package_name = ""
+
             signature = self._signature_view(ctx, files)
             so_map = collect_so_basenames(ctx, self.name)
             stack_hits = profile_stack(so_map.keys())
-            api_view = self._api_path_view(ctx, result)
+            content_profile = self._content_profile(ctx, files, so_map)
 
-            verdict = decide_verdict(
+            explicit_hardened = getattr(ctx, "is_hardened", None)
+            is_hardened = (
+                explicit_hardened
+                if isinstance(explicit_hardened, bool)
+                else _detect_hardened_from_paths(files, so_map)
+            )
+            dex_available = getattr(ctx, "dex_available", True) is not False
+            is_dex_blind_env = is_hardened or (not dex_available)
+
+            api_view, prefix_tree, prefix_truncated = self._api_and_prefix_view(
+                ctx,
+                result,
+                package_name=package_name,
+                is_dex_blind=is_dex_blind_env,
+            )
+
+            if not dex_available:
+                dex_visibility = "unavailable"
+            elif is_hardened:
+                dex_visibility = "stub_only"
+            elif result.meta.get("dex_strings_truncated"):
+                dex_visibility = "partial"
+            else:
+                dex_visibility = "complete"
+
+            rd8_meta = self._build_rd8_metadata(
+                ctx,
+                package_name=package_name,
+                signature=signature,
+                so_map=so_map,
+                content_profile=content_profile,
+                api_view=api_view,
+                is_hardened=is_hardened,
+                dex_visibility=dex_visibility,
+                prefix_tree=prefix_tree,
+                prefix_truncated=prefix_truncated,
+            )
+            rd8_out, rd8_block = self._run_rd8_policy(rd8_meta)
+
+            legacy_verdict = decide_verdict(
                 has_random_alias=bool(signature["random_aliases"]),
                 has_short_alias=bool(signature["short_aliases"]),
                 family_count=len(stack_hits),
                 has_debug_cert=bool(signature["debug_cert"]),
+            )
+            verdict = legacy_verdict
+            if legacy_verdict == VERDICT_SELF_BUILT and (
+                is_dex_blind_env or result.meta.get("dex_strings_truncated")
+            ):
+                verdict = VERDICT_UNKNOWN
+
+            prefix_candidates = (
+                rd8_out["isolated_package_prefix_candidates"]
+                if (rd8_out is not None and not is_dex_blind_env)
+                else []
+            )
+            prefix_status = (
+                "unavailable_dex_blind"
+                if is_dex_blind_env
+                else (
+                    rd8_out["prefix_isolation_status"]
+                    if rd8_out is not None
+                    else "unavailable_prefix_scan"
+                )
             )
             meta.update(
                 {
@@ -264,10 +484,14 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
                     "signature": signature,
                     "stack": {"families": stack_hits, "family_count": len(stack_hits)},
                     "api_paths": api_view,
-                    "content_profile": self._content_profile(ctx, files, so_map),
+                    "content_profile": content_profile,
+                    "isolated_package_prefix_candidates": prefix_candidates,
+                    "prefix_isolation_status": prefix_status,
+                    "official_diff_disclaimer": _RD8_OFFICIAL_DIFF_DISCLAIMER,
+                    "rd8_isolation": rd8_block,
                 }
             )
-            if verdict == VERDICT_REPACK_SUSPECTED:
+            if legacy_verdict == VERDICT_REPACK_SUSPECTED:
                 result.findings.append(self._repack_finding(signature, stack_hits, so_map))
             elif verdict == VERDICT_SELF_BUILT:
                 result.findings.append(self._self_built_finding(signature, stack_hits))
@@ -277,6 +501,95 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
             logger.exception("[%s] 判别失败，保底 verdict=unknown", self.name)
             result.error = "repack_identity 判别失败（已保底 unknown）"
         return result
+
+    def _run_rd8_policy(
+        self, rd8_meta: Mapping[str, Any]
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        try:
+            policy = (
+                load_policy(self._policy_path)
+                if self._policy_path is not None
+                else load_default_policy()
+            )
+        except PolicyIntegrityError as exc:
+            logger.warning("[%s] RD8 策略校验失败，跳过有界前缀提示：%s", self.name, exc)
+            return None, {
+                "status": "unavailable",
+                "reason": str(exc),
+                "heuristic_role": "analyst_hint_only",
+            }
+        out = evaluate_repack_isolation(rd8_meta, policy)
+        return out, {
+            "status": "ok",
+            "verdict": out["verdict"],
+            "scores_bp": out["scores_bp"],
+            "safety_gates": out["safety_gates"],
+            "policy_artifact_sha256": out["policy_artifact_sha256"],
+            "heuristic_role": "analyst_hint_only",
+        }
+
+    def _build_rd8_metadata(
+        self,
+        ctx: "AnalysisContext",
+        *,
+        package_name: str,
+        signature: Mapping[str, Any],
+        so_map: Mapping[str, str],
+        content_profile: Mapping[str, Any],
+        api_view: Mapping[str, Any],
+        is_hardened: bool,
+        dex_visibility: str,
+        prefix_tree: list[dict[str, Any]] | None,
+        prefix_truncated: bool,
+    ) -> dict[str, Any]:
+        dex_sizes = [
+            entry[1]
+            for entry in (content_profile.get("dex_sizes") or [])
+            if isinstance(entry, list) and len(entry) >= 2 and isinstance(entry[1], int)
+        ]
+        sig_files = list(signature.get("sig_files") or [])
+        cert_count = int(signature.get("cert_count") or 0)
+        has_debug_cert = signature.get("debug_cert") if cert_count >= 1 else None
+        raw_schemes: set[str] = set()
+        try:
+            for cert in ctx.certificates() or []:
+                for sc in getattr(cert, "schemes", None) or []:
+                    if isinstance(sc, str) and sc:
+                        raw_schemes.add(sc.strip().lower())
+        except Exception:
+            logger.debug("[%s] 读取证书签名方案失败，按空处理", self.name, exc_info=True)
+        v1_present = bool(sig_files) or ("v1" in raw_schemes)
+        v2_v3_only = bool(
+            cert_count >= 1
+            and not sig_files
+            and not v1_present
+            and ("v2" in raw_schemes or "v3" in raw_schemes)
+        )
+        rd8_meta: dict[str, Any] = {
+            "package_name": package_name,
+            "sig_files": sig_files,
+            "cert_count": cert_count,
+            "cert_sha256s": list(signature.get("cert_sha256s") or []),
+            "has_debug_cert": has_debug_cert,
+            "v1_sig_present": v1_present,
+            "v2_v3_only": v2_v3_only,
+            "dex_count": len(content_profile.get("dex_sizes") or []),
+            "dex_declared_sizes": dex_sizes,
+            "so_basenames": sorted(so_map.keys()),
+            "is_hardened": is_hardened,
+            "dex_visibility": dex_visibility,
+            "versioned_api_count": int(api_view.get("versioned_count") or 0),
+            "package_prefix_tree": prefix_tree,
+        }
+        if prefix_truncated:
+            rd8_meta["package_prefix_tree_truncated"] = True
+        sample_sha = getattr(ctx, "sample_sha256", None)
+        if isinstance(sample_sha, str) and sample_sha:
+            rd8_meta["sample_sha256"] = sample_sha
+        corpus_twin = getattr(ctx, "corpus_content_twin", None)
+        if isinstance(corpus_twin, Mapping):
+            rd8_meta["corpus_content_twin"] = dict(corpus_twin)
+        return rd8_meta
 
     # ------------------------------------------------------------------
     # 数据视图
@@ -316,12 +629,15 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
             "debug_cert": any(getattr(c, "is_debug", False) for c in certs),
         }
 
-    def _api_path_view(self, ctx: "AnalysisContext", result: AnalyzerResult) -> dict:
-        """版本化接口路径统计（弱信号，仅记录）。collect_dex_strings 自带条数上限与异常兜底。
-
-        ★传 ``result`` 是为了把"扫描被截断"带回去：本视图数的是版本化接口路径条数，截断会让
-        计数偏低，而它参与 verdict 的弱信号判断——没扫全却不吭声，等于用不完整的计数下判断。
-        """
+    def _api_and_prefix_view(
+        self,
+        ctx: "AnalysisContext",
+        result: AnalyzerResult,
+        *,
+        package_name: str,
+        is_dex_blind: bool,
+    ) -> tuple[dict[str, Any], list[dict[str, Any]] | None, bool]:
+        """单遍扫描 DEX 字符串池：统计版本化接口路径，并在可见时提取有界包前缀统计。"""
         _ok, strings = collect_dex_strings(
             ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result
         )
@@ -335,7 +651,27 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
                 found.add(m.group(0))
                 if len(found) >= _MAX_API_PATHS:
                     break
-        return {"versioned_count": len(found), "examples": sorted(found)[:_MAX_API_EXAMPLES]}
+        api_view: dict[str, Any] = {
+            "versioned_count": len(found),
+            "examples": sorted(found)[:_MAX_API_EXAMPLES],
+        }
+
+        if is_dex_blind:
+            return api_view, None, False
+
+        explicit_tree = getattr(ctx, "package_prefix_tree", None)
+        if isinstance(explicit_tree, Sequence) and not isinstance(explicit_tree, str | bytes):
+            truncated = len(explicit_tree) > _RD8_MAX_PREFIX_SCAN
+            bounded = [
+                dict(item) for item in explicit_tree[:_RD8_MAX_PREFIX_SCAN]
+                if isinstance(item, Mapping)
+            ]
+            return api_view, bounded, truncated
+
+        prefix_tree, prefix_truncated = _extract_prefix_tree_from_dex_strings(
+            strings, package_name
+        )
+        return api_view, prefix_tree, prefix_truncated
 
     def _content_profile(
         self, ctx: "AnalysisContext", files: list[str], so_map: dict[str, str]
@@ -371,7 +707,15 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
         self, signature: dict, stack_hits: dict[str, list[str]], so_map: dict[str, str]
     ) -> Finding:
         aliases = "、".join(signature["random_aliases"][:4])
-        families = "、".join(sorted(stack_hits))
+        families = "、".join(sorted(stack_hits)) or "未知"
+        if aliases:
+            lead_clause = (
+                f"签名块文件名为随机大写别名（{aliases}），同时具备完整商业技术栈（{families}）——"
+            )
+        else:
+            lead_clause = (
+                f"静态元数据与有界包前缀结构提示宿主隔离异常（技术栈：{families}）——"
+            )
         evidences = [
             Evidence(source="resource", location=p, snippet="签名块文件（随机大写重签别名）")
             for p in signature["sig_files"][:2]
@@ -391,7 +735,7 @@ class RepackIdentityAnalyzer(BaseAnalyzer):
             confidence=Confidence.MEDIUM,
             category="signing",
             description=(
-                f"签名块文件名为随机大写别名（{aliases}），同时具备完整商业技术栈（{families}）——"
+                f"{lead_clause}"
                 "符合成熟商业应用被第三方重新签名发布的形态，而非从零自研。\n"
                 "★ 本样本的接口/域名可能属于被仿冒的正版应用，作为调证线索前须与官方包差分核实；"
                 "直接列为线索会把正版厂商的资产错误归属到样本运营方，向无关企业发函（严重误伤）。\n"
