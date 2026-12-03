@@ -234,11 +234,16 @@ jobs:
           # 这四条节点在两个 Linux 单元都移入串行 host 阶段各跑一次（3.12 沿用 host 覆盖率），不跳过、不重试。
           # 并行阶段用 --dist loadscope：同一模块（类内测试按类）的节点留在同一 worker 顺序执行，减少同模块真
           # run_owned 节点的并发重叠；不同模块仍跨 worker 并发、照样扫描整张同 UID 进程表，不是全局隔离，单独不证明修复。
+          # Recent master runs also hit ownership_scan / environ / AccessDenied in DEX and HAR tests.
+          # Run those cases once in the existing serial phase; no retries or changes to process verification.
           serial_nodes=(
             "tests/test_recovery_pipeline.py::test_execution_budgets_and_missing_environment_fail_explicitly[010000d4-system_instruction_unsupported]"
             "tests/test_recovery_pipeline.py::test_execution_budgets_and_missing_environment_fail_explicitly[000040f9c0035fd6-emulation_fault]"
             "tests/test_recovery_pipeline.py::test_real_unicorn_calls_and_negative_vectors"
             "tests/test_evidence_archive.py::test_archive_apk_real_offline_pipeline_preserves_hash_and_reports_storage"
+            "tests/test_dex_query_midpoint.py::test_query_does_not_hash_and_inventory_separately"
+            "tests/test_dex_query_import_trust.py::test_directory_before_dex_uses_inventory_ordinal"
+            "tests/test_isolated_ingest.py::test_har_isolated_matches_in_process_losslessly"
           )
           serial_deselect=()
           for node in "${serial_nodes[@]}"; do
@@ -273,6 +278,9 @@ jobs:
               ("tests.test_recovery_pipeline", f"{base}[000040f9c0035fd6-emulation_fault]"),
               ("tests.test_recovery_pipeline", "test_real_unicorn_calls_and_negative_vectors"),
               ("tests.test_evidence_archive", "test_archive_apk_real_offline_pipeline_preserves_hash_and_reports_storage"),
+              ("tests.test_dex_query_midpoint", "test_query_does_not_hash_and_inventory_separately"),
+              ("tests.test_dex_query_import_trust", "test_directory_before_dex_uses_inventory_ordinal"),
+              ("tests.test_isolated_ingest", "test_har_isolated_matches_in_process_losslessly"),
           ]
           if os.environ["FXAPK_MATRIX_PYTHON"] != "3.12":
               expected.append(("tests.test_proctree", "test_descendants_after_root_exit_force_killed"))
@@ -326,6 +334,9 @@ jobs:
               ("tests.test_recovery_pipeline", f"{base}[000040f9c0035fd6-emulation_fault]"),
               ("tests.test_recovery_pipeline", "test_real_unicorn_calls_and_negative_vectors"),
               ("tests.test_evidence_archive", "test_archive_apk_real_offline_pipeline_preserves_hash_and_reports_storage"),
+              ("tests.test_dex_query_midpoint", "test_query_does_not_hash_and_inventory_separately"),
+              ("tests.test_dex_query_import_trust", "test_directory_before_dex_uses_inventory_ordinal"),
+              ("tests.test_isolated_ingest", "test_har_isolated_matches_in_process_losslessly"),
           ]
           for classname, name in serial_nodes:
               assert not [case for case in parallel_root.iter("testcase") if case.get("name") == name], (
