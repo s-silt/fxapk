@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import re
 from itertools import islice
+from pathlib import Path
 from typing import Any
 
 from fxapk.core.enrichment import ProviderResponseError, safe_error_type
@@ -427,3 +429,66 @@ class BgpTopologyEnricher(BaseEnricher):
             },
         }
         return EnrichmentResult(provider=self.name, ok=True, data=result)
+
+
+def offline_snapshot_path() -> Path | None:
+    """Return an explicitly configured or present default local snapshot."""
+    from fxapk.core._offline_ip_intel import SnapshotError, configured_snapshot_path, local_snapshot_path
+
+    path = configured_snapshot_path()
+    if os.environ.get("FXAPK_BGP_SNAPSHOT", "").strip():
+        return path
+    try:
+        local_snapshot_path(path).lstat()
+    except FileNotFoundError:
+        return None
+    except (OSError, SnapshotError):
+        return None
+    return path
+
+
+def attach_offline_snapshot_review(endpoints: list[Endpoint], *, limit: int) -> None:
+    """Attach routing context separately from network providers and attribution."""
+    candidates = [
+        endpoint
+        for endpoint in islice(endpoints, max(0, limit))
+        if endpoint.kind == "ip"
+        and is_public_ip_literal(endpoint.value)
+    ]
+    if not candidates:
+        return
+    snapshot_path = offline_snapshot_path()
+    if snapshot_path is None:
+        return
+    from fxapk.core._offline_ip_intel import Snapshot, SnapshotError
+
+    try:
+        with Snapshot(snapshot_path) as snapshot:
+            for endpoint in candidates:
+                data = snapshot.lookup(endpoint.value)
+                endpoint.enrichment["offline_bgp_snapshot"] = {
+                    "source": "offline_bgp_snapshot",
+                    "snapshot_date": snapshot.snapshot_date,
+                    "advisory_only": True,
+                    "status": data.get("_source_status", "hit"),
+                    **({key: data[key] for key in ("network_topology", "cloud_product")
+                        if key in data}),
+                }
+    except SnapshotError:
+        for endpoint in candidates:
+            endpoint.enrichment["offline_bgp_snapshot"] = {
+                "source": "offline_bgp_snapshot",
+                "advisory_only": True,
+                "status": "failed",
+                "error": "snapshot_validation_failed",
+            }
+
+
+def is_public_ip_literal(value: str) -> bool:
+    if "%" in value:
+        return False
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return address.is_global and not address.is_multicast and not address.is_unspecified
