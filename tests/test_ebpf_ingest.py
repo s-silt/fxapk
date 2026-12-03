@@ -1,0 +1,686 @@
+"""Focused offline synthetic tests for fxapk.ebpf-events.v1 ingestion and review-only merge."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from fxapk.core.models import OBSERVED_CONTACT_SOURCES, Report
+from fxapk.dynamic import socket_attr
+from fxapk.dynamic.capabilities import (
+    CAP_ADB,
+    CAP_DEVICE,
+    CAP_DEVICE_TCPDUMP,
+    CAP_OFFLINE_EBPF_INGEST,
+    CAP_ROOT_CAPTURE,
+    offline_ebpf_capability_summary,
+    resolve,
+)
+from fxapk.dynamic.ebpf_ingest import (
+    EBPF_EVENTS_SCHEMA,
+    EBPF_PCAP_CORRELATION_UNSUPPORTED,
+    EBPF_RUNTIME_SOURCE,
+    ORIGINAL_APK_IDENTITY,
+    REVIEW_ONLY_OWNERSHIP_REASON,
+    UNMODIFIED_RUNTIME_VARIANT,
+    EbpfCallerProvenance,
+    EbpfIngestLimits,
+    endpoints_from_ebpf,
+    ingest_ebpf_bytes,
+    ingest_ebpf_file,
+    validate_caller_provenance,
+)
+from fxapk.dynamic.merge import merge_and_rerender, merge_ebpf_events
+from fxapk.dynamic.socket_attr import (
+    PcapConn,
+    PcapEndpoint,
+    SocketEntry,
+    UidSockets,
+    attribute_connections,
+    attribute_endpoints,
+)
+
+SAMPLE_SHA = "a" * 64
+DIGEST_1 = "1" * 64
+PKG = "com.example.synthetic"
+TARGET_UID = 10234
+OTHER_UID = 10555
+WIN_START = 1_700_000_000.0
+WIN_END = 1_700_000_120.0
+
+
+def _jsonl(records: list[dict[str, Any]]) -> bytes:
+    return ("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n").encode("utf-8")
+
+
+def _provenance(raw: bytes, **overrides: Any) -> EbpfCallerProvenance:
+    defaults: dict[str, Any] = {
+        "artifact_sha256": hashlib.sha256(raw).hexdigest(),
+        "sample_sha256": SAMPLE_SHA,
+        "package_name": PKG,
+        "target_uid": TARGET_UID,
+        "capture_id": "offline-cap-001",
+        "window_start_ts": WIN_START,
+        "window_end_ts": WIN_END,
+        "runtime_variant": UNMODIFIED_RUNTIME_VARIANT,
+        "apk_identity_which": ORIGINAL_APK_IDENTITY,
+        "provenance_authority": "signed_offline_ledger",
+    }
+    defaults.update(overrides)
+    return EbpfCallerProvenance(**defaults)
+
+
+def _socket_record(**overrides: Any) -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        "schema": EBPF_EVENTS_SCHEMA,
+        "event_type": "socket_connect",
+        "ts": WIN_START + 10.0,
+        "uid": TARGET_UID,
+        "proto": "tcp6",
+        "local_ip": "::ffff:10.0.2.15",
+        "local_port": 45678,
+        "remote_ip": "::ffff:198.51.100.10",
+        "remote_port": 443,
+        "state": "established",
+    }
+    rec.update(overrides)
+    return rec
+
+
+def _tls_record(event_type: str = "tls_write", **overrides: Any) -> dict[str, Any]:
+    rec: dict[str, Any] = {
+        "schema": EBPF_EVENTS_SCHEMA,
+        "event_type": event_type,
+        "ts": WIN_START + 12.0,
+        "uid": TARGET_UID,
+        "proto": "tcp",
+        "local_ip": "10.0.2.15",
+        "local_port": 45678,
+        "remote_ip": "198.51.100.10",
+        "remote_port": 443,
+        "byte_length": 256,
+        "tls_library": "boringssl",
+        "tls_version": "TLSv1.3",
+        "alpn": "h2",
+    }
+    rec.update(overrides)
+    return rec
+
+
+def test_ingest_valid_socket_and_tls_metadata_review_only_with_competing_uid() -> None:
+    raw = _jsonl([
+        _socket_record(),
+        _socket_record(
+            event_type="socket_connect",
+            ts_ns=int((WIN_START + 15.0) * 1_000_000_000),
+            ts=None,
+            uid=OTHER_UID,
+            local_port=49999,
+            remote_ip="198.51.100.10",
+            remote_port=443,
+        ),
+        {
+            "schema": EBPF_EVENTS_SCHEMA,
+            "event_type": "tls_handshake",
+            "ts": WIN_START + 11.0,
+            "uid": TARGET_UID,
+            "remote_ip": "198.51.100.10",
+            "remote_port": 443,
+            "tls_library": "conscrypt",
+            "tls_version": "TLSv1.3",
+        },
+        _tls_record("tls_write", byte_length=512),
+        _tls_record("tls_read", ts=WIN_START + 13.0, byte_length=1024),
+    ])
+    prov = _provenance(raw)
+    result = ingest_ebpf_bytes(raw, prov)
+
+    assert result.status == "review_only"
+    assert result.reason == REVIEW_ONLY_OWNERSHIP_REASON
+    assert result.review_only is True
+    assert result.exclusive_uid_ownership_verified is False
+    assert result.artifact_hash_matched is True
+    assert result.provenance_verified is False
+    assert result.unmodified_runtime is False
+    assert result.eligible_for_attribution is False
+    assert REVIEW_ONLY_OWNERSHIP_REASON in result.gaps
+    assert len(result.accepted_events) == 5
+    assert len(result.target_events) == 4
+    assert result.non_target_uid_events == 1
+    assert result.observed_uids == (TARGET_UID, OTHER_UID)
+    # IPv4-mapped IPv6 normalized to dotted IPv4.
+    assert result.accepted_events[0].local_ip == "10.0.2.15"
+    assert result.accepted_events[0].remote_ip == "198.51.100.10"
+
+    receipt = result.to_receipt()
+    assert receipt["status"] == "review_only"
+    assert receipt["review_only"] is True
+    assert receipt["exclusive_uid_ownership_verified"] is False
+    assert receipt["eligible_for_attribution"] is False
+    assert receipt["socket_metadata_event_count"] == 1
+    assert receipt["tls_metadata_event_count"] == 3
+    assert receipt["tls_total_bytes"] == 1536
+    assert "tls_unique_digest_count" not in receipt
+    assert receipt["capabilities"]["live_capture_capable"] is False
+    assert receipt["capabilities"]["plaintext_layer_granted"] is False
+    assert receipt["capabilities"]["offline_ingest_only"] is True
+    assert receipt["capabilities"]["review_only"] is True
+    assert receipt["capabilities"]["pcap_correlation_granted"] is False
+    assert receipt["capabilities"]["positive_attribution_granted"] is False
+    assert receipt["capabilities"]["exclusive_uid_ownership_proven"] is False
+
+    # Review-only records never emit positive endpoints without exclusive ownership proof.
+    assert EBPF_RUNTIME_SOURCE not in OBSERVED_CONTACT_SOURCES
+    assert endpoints_from_ebpf(result) == []
+
+
+def test_rejects_self_attested_provenance_and_raw_event_authority() -> None:
+    raw = _jsonl([_socket_record()])
+
+    ok_dict, errs_dict = validate_caller_provenance({"verified": True, "target_uid": TARGET_UID})
+    assert ok_dict is False
+    assert "invalid_provenance_type" in errs_dict
+
+    for bad_auth in ("", "self_attested", "jsonl", "capture_boolean", "true", "producer_declared"):
+        res = ingest_ebpf_bytes(raw, _provenance(raw, provenance_authority=bad_auth))
+        assert res.status == "rejected"
+        assert res.provenance_verified is False
+        assert res.eligible_for_attribution is False
+        assert endpoints_from_ebpf(res) == []
+
+    # Self-attested and raw-event authority fields inside JSONL are rejected even with valid caller provenance.
+    for self_field in (
+        {"is_target_app": True},
+        {"verified": True},
+        {"target_uid": TARGET_UID},
+        {"unmodified_runtime": True},
+        {"runtime_variant": UNMODIFIED_RUNTIME_VARIANT},
+        {"provenance_verified": True},
+        {"package_name": PKG},
+        {"sample_sha256": SAMPLE_SHA},
+        {"exclusive_uid_verified": True},
+        {"same_capture": True},
+    ):
+        tampered = _jsonl([_socket_record(**self_field)])
+        res = ingest_ebpf_bytes(tampered, _provenance(tampered))
+        assert res.status == "rejected"
+        assert res.rejected_counts.get("self_attested_field") == 1
+        assert res.accepted_events == ()
+
+
+def test_rejects_unverified_hash_modified_runtime_non_original_and_weak_uid() -> None:
+    raw = _jsonl([_socket_record()])
+
+    # Wrong artifact SHA-256.
+    bad_hash = ingest_ebpf_bytes(raw, _provenance(raw, artifact_sha256="f" * 64))
+    assert bad_hash.status == "rejected"
+    assert bad_hash.reason == "artifact_sha256_mismatch"
+    assert bad_hash.provenance_verified is False
+    assert endpoints_from_ebpf(bad_hash) == []
+
+    # Modified runtime not permitted.
+    mod = ingest_ebpf_bytes(raw, _provenance(raw, runtime_variant="modified-runtime"))
+    assert mod.status == "rejected"
+    assert mod.reason == "modified_runtime_not_permitted"
+    assert mod.unmodified_runtime is False
+    assert endpoints_from_ebpf(mod) == []
+
+    # Non-original APK identity.
+    repack = ingest_ebpf_bytes(raw, _provenance(raw, apk_identity_which="repackaged"))
+    assert repack.status == "rejected"
+    assert repack.reason == "apk_identity_not_original"
+
+    # Weak / non-app UIDs (root, system, bool, negative).
+    for bad_uid in (0, 1000, -1, True):
+        res = ingest_ebpf_bytes(raw, _provenance(raw, target_uid=bad_uid))
+        assert res.status == "rejected"
+        assert "invalid_target_uid" in res.provenance_errors
+
+
+def test_time_window_and_timestamp_validation() -> None:
+    raw = _jsonl([
+        _socket_record(ts=WIN_START - 1.5),  # within 2s skew tolerance -> accepted for review
+        _socket_record(ts=WIN_END + 1.5, local_port=45679),  # within 2s skew tolerance -> accepted for review
+        _socket_record(ts=WIN_START - 5.0, local_port=45680),  # out of window
+        _socket_record(ts=WIN_END + 5.0, local_port=45681),  # out of window
+        _socket_record(ts=WIN_START - 1.75, ts_ns=int((WIN_START - 2.25) * 1e9), local_port=45685),
+        _socket_record(ts=WIN_END + 2.25, ts_ns=int((WIN_END + 1.75) * 1e9), local_port=45686),
+        _socket_record(ts=123.45, local_port=45682),  # monotonic/non-epoch
+        _socket_record(ts=1_700_000_010_000, local_port=45683),  # ms mistakenly in ts
+        _socket_record(ts=WIN_START + 5.0, ts_ns=int((WIN_START + 50.0) * 1e9), local_port=45684),
+    ])
+    res = ingest_ebpf_bytes(raw, _provenance(raw))
+    assert res.status == "partial"
+    assert res.eligible_for_attribution is False
+    assert REVIEW_ONLY_OWNERSHIP_REASON in res.gaps
+    assert len(res.accepted_events) == 2
+    assert res.rejected_counts["out_of_window"] == 4
+    assert res.rejected_counts["invalid_timestamp"] == 2
+    assert res.rejected_counts["timestamp_mismatch"] == 1
+
+    edge = _jsonl([
+        _socket_record(ts=WIN_START, ts_ns=int(WIN_START) * 1_000_000_000 - 1),
+        _socket_record(ts=WIN_END, ts_ns=int(WIN_END) * 1_000_000_000 + 1),
+    ])
+    rejected = ingest_ebpf_bytes(edge, _provenance(edge, clock_skew_tolerance_s=0))
+    assert not rejected.accepted_events
+    assert rejected.rejected_counts["out_of_window"] == 2
+
+    # Invalid caller window fails closed.
+    bad_win = ingest_ebpf_bytes(raw, _provenance(raw, window_start_ts=WIN_END, window_end_ts=WIN_START))
+    assert bad_win.status == "rejected"
+    assert bad_win.reason == "invalid_time_window"
+
+
+def test_numeric_bounds_structured_rejection_from_bytes_and_file(tmp_path: Path) -> None:
+    huge_pos = 10**400
+    huge_neg = -(10**400)
+
+    out_of_range_records = [
+        _socket_record(ts=huge_pos),
+        _socket_record(ts=huge_neg),
+        _socket_record(ts=None, ts_ns=huge_pos),
+        _socket_record(ts=None, ts_ns=253_402_300_800 * 1_000_000_000),
+        _tls_record("tls_write", byte_length=huge_pos),
+        _tls_record("tls_read", byte_length=None, length=huge_pos),
+        _socket_record(uid=huge_pos),
+        _socket_record(local_port=huge_pos),
+        _socket_record(remote_port=huge_pos),
+    ]
+    raw = _jsonl(out_of_range_records)
+    ebpf_file = tmp_path / "huge_ints.jsonl"
+    ebpf_file.write_bytes(raw)
+    prov = _provenance(raw)
+
+    for res in (ingest_ebpf_bytes(raw, prov), ingest_ebpf_file(ebpf_file, prov)):
+        assert res.status == "rejected"
+        assert res.accepted_events == ()
+        assert res.rejected_counts["invalid_timestamp"] == 4
+        assert res.rejected_counts["invalid_byte_length"] == 2
+        assert res.rejected_counts["invalid_uid"] == 1
+        assert res.rejected_counts["invalid_field"] == 2
+
+    # Out-of-range integers in caller provenance window/skew also fail closed without OverflowError.
+    valid_raw = _jsonl([_socket_record()])
+    valid_file = tmp_path / "valid_for_bad_prov.jsonl"
+    valid_file.write_bytes(valid_raw)
+    for overrides, expected_reason in (
+        ({"window_start_ts": huge_pos}, "invalid_time_window"),
+        ({"window_end_ts": huge_pos}, "invalid_time_window"),
+        ({"window_start_ts": huge_neg}, "invalid_time_window"),
+        ({"clock_skew_tolerance_s": huge_pos}, "invalid_clock_skew_tolerance"),
+    ):
+        bad_prov = _provenance(valid_raw, **overrides)
+        for res in (ingest_ebpf_bytes(valid_raw, bad_prov), ingest_ebpf_file(valid_file, bad_prov)):
+            assert res.status == "rejected"
+            assert res.reason == expected_reason
+            assert res.provenance_verified is False
+
+
+def test_bounded_total_bytes_records_lines_depth_and_length() -> None:
+    # Total byte bound fails closed.
+    raw = _jsonl([_socket_record(), _socket_record(local_port=45679)])
+    small_bytes = EbpfIngestLimits(max_total_bytes=64)
+    res_bytes = ingest_ebpf_bytes(raw, _provenance(raw), limits=small_bytes)
+    assert res_bytes.status == "rejected"
+    assert res_bytes.reason == "ebpf_size_limit"
+    assert res_bytes.truncated is True
+    assert res_bytes.accepted_events == ()
+
+    # Record count bound fails closed (never silently truncates competing UIDs).
+    three = _jsonl([
+        _socket_record(local_port=40001),
+        _socket_record(local_port=40002),
+        _socket_record(local_port=40003, uid=OTHER_UID),
+    ])
+    res_recs = ingest_ebpf_bytes(three, _provenance(three), limits=EbpfIngestLimits(max_records=2))
+    assert res_recs.status == "rejected"
+    assert res_recs.reason == "ebpf_record_limit"
+    assert res_recs.truncated is True
+    assert res_recs.eligible_for_attribution is False
+    assert res_recs.accepted_events == ()
+
+    # Line byte limit rejects only that line and records gap.
+    long_line = json.dumps(_socket_record()) + (" " * 512)
+    mixed_lines = (long_line + "\n" + json.dumps(_socket_record(local_port=40010)) + "\n").encode("utf-8")
+    res_line = ingest_ebpf_bytes(mixed_lines, _provenance(mixed_lines), limits=EbpfIngestLimits(max_line_bytes=400))
+    assert res_line.status == "partial"
+    assert len(res_line.accepted_events) == 1
+    assert res_line.rejected_counts["line_size_limit"] == 1
+
+    # Non-finite JSON, duplicate JSON key, deep nesting, over-limit byte_length.
+    bad_json_lines = "\n".join([
+        '{"schema":"fxapk.ebpf-events.v1","event_type":"socket_connect","ts":NaN,"uid":10234}',
+        '{"schema":"fxapk.ebpf-events.v1","event_type":"socket_connect","ts":1700000010,"uid":10234,"uid":10555}',
+        '{"schema":"fxapk.ebpf-events.v1","event_type":"socket_connect","ts":1700000010,"uid":10234,"a":[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]}',
+        json.dumps(_tls_record("tls_write", byte_length=2000)),
+        json.dumps(_socket_record()),
+    ]).encode("utf-8")
+    res_strict = ingest_ebpf_bytes(
+        bad_json_lines,
+        _provenance(bad_json_lines),
+        limits=EbpfIngestLimits(max_json_depth=8, max_reported_length=1024),
+    )
+    assert res_strict.status == "partial"
+    assert len(res_strict.accepted_events) == 1
+    assert res_strict.rejected_counts["non_finite_json"] == 1
+    assert res_strict.rejected_counts["duplicate_json_key"] == 1
+    assert res_strict.rejected_counts["json_depth_limit"] == 1
+    assert res_strict.rejected_counts["invalid_byte_length"] == 1
+
+
+def test_never_retains_emits_or_logs_plaintext_sni_identifiers_or_plain_hashes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_a = "SUPER_SECRET_TLS_PLAINTEXT_9911"
+    secret_b = "Bearer_SECRET_SESSION_TOKEN_8822"
+    secret_c = "CLIENT_RANDOM_MASTER_KEY_7733"
+    secret_d = "NESTED_PAYLOAD_EXTRACT_6644"
+    secret_sni = "secret-user-token-5544.example.invalid"
+    secret_comm = "SecretProcToken_4433"
+    secret_conn = "conn-secret-token-3322"
+    secret_lib = "CustomLibToken_2211"
+    secret_alpn = "custom-alpn-1100"
+
+    raw = _jsonl([
+        _tls_record("tls_write", plaintext=secret_a),
+        _tls_record("tls_read", authorization=secret_b),
+        _tls_record("tls_handshake", nss_keylog=secret_c),
+        {"schema": EBPF_EVENTS_SCHEMA, "event_type": "tls_read", "ts": WIN_START + 5.0,
+         "uid": TARGET_UID, "byte_length": 16, "nested": {"payload_excerpt": secret_d}},
+        _tls_record("tls_write", payload_sha256=DIGEST_1),
+        _tls_record("tls_read", digest_sha256=DIGEST_1),
+        _tls_record("tls_handshake", sni=secret_sni),
+        _socket_record(comm=secret_comm),
+        _socket_record(conn_id=secret_conn),
+        _socket_record(pid=4321),
+        _socket_record(tid=4322),
+        _socket_record(fd=99),
+        _tls_record("tls_handshake", tls_library=secret_lib),
+        _tls_record("tls_handshake", alpn=secret_alpn),
+        _tls_record("tls_write", byte_length=128),
+    ])
+    with caplog.at_level(logging.DEBUG):
+        res = ingest_ebpf_bytes(raw, _provenance(raw))
+
+    assert res.status == "partial"
+    assert len(res.accepted_events) == 1
+    assert res.rejected_counts["forbidden_plaintext_field"] == 6
+    assert res.rejected_counts["forbidden_privacy_field"] == 6
+    assert res.rejected_counts["invalid_protocol_enum"] == 2
+
+    receipt = res.to_receipt()
+    receipt_json = json.dumps(receipt, ensure_ascii=False)
+    endpoints = endpoints_from_ebpf(res)
+    surface = receipt_json + "\n" + repr(res) + "\n" + repr(endpoints) + "\n" + caplog.text
+
+    sentinels = (
+        secret_a,
+        secret_b,
+        secret_c,
+        secret_d,
+        secret_sni,
+        secret_comm,
+        secret_conn,
+        secret_lib,
+        secret_alpn,
+        DIGEST_1,
+    )
+    for sentinel in sentinels:
+        assert sentinel not in surface
+        # Plain hash of sensitive tokens must not be emitted as a substitute either.
+        assert hashlib.sha256(sentinel.encode("utf-8")).hexdigest() not in surface
+        assert hashlib.sha256(sentinel.encode("utf-8")).hexdigest()[:16] not in surface
+
+
+def test_no_false_capability_from_offline_ebpf_evidence() -> None:
+    plan_only = resolve("floor-only", {CAP_OFFLINE_EBPF_INGEST, "ebpf", "ebpf_offline"})
+    assert plan_only.ready is False
+    assert plan_only.available == frozenset()
+    assert plan_only.degraded_to is None
+    assert plan_only.plaintext_reachable == ()
+    assert plan_only.plaintext_best is None
+
+    floor_caps = {CAP_ADB, CAP_DEVICE, CAP_DEVICE_TCPDUMP, CAP_ROOT_CAPTURE}
+    plan_both = resolve("both", floor_caps | {CAP_OFFLINE_EBPF_INGEST})
+    assert plan_both.ready is True
+    assert plan_both.degraded_to == "floor-only"
+    assert plan_both.plaintext_best is None
+    assert CAP_OFFLINE_EBPF_INGEST not in plan_both.available
+
+    summary = offline_ebpf_capability_summary(provenance_verified=True, unmodified_runtime=True)
+    assert summary["offline_ingest_only"] is True
+    assert summary["review_only"] is True
+    assert summary["live_capture_capable"] is False
+    assert summary["live_kernel_probe_supported"] is False
+    assert summary["plaintext_layer_granted"] is False
+    assert summary["pcap_correlation_granted"] is False
+    assert summary["positive_attribution_granted"] is False
+    assert summary["exclusive_uid_ownership_proven"] is False
+    assert summary["unmodified_runtime_only"] is True
+
+
+def test_unbound_pcap_and_base_socket_table_fail_closed_without_affecting_ordinary_pcap(
+    tmp_path: Path,
+) -> None:
+    # eBPF-specific socket table combine path is removed from socket_attr.
+    assert not hasattr(socket_attr, "uid_sockets_from_ebpf")
+    assert not hasattr(socket_attr, "merge_ebpf_socket_table")
+
+    # Ordinary PCAP attribution behavior remains completely untouched.
+    base_entry_target = SocketEntry(
+        "tcp", "10.0.2.15", 41001, "198.51.100.20", 443, "established", TARGET_UID,
+        first_ts=WIN_START + 20.0, last_ts=WIN_START + 20.0,
+    )
+    base_entry_other = SocketEntry(
+        "tcp", "10.0.2.15", 42002, "198.51.100.20", 443, "established", OTHER_UID,
+        first_ts=WIN_START + 21.0, last_ts=WIN_START + 21.0,
+    )
+    base_table = UidSockets(
+        target_uid=TARGET_UID,
+        package=PKG,
+        entries=[base_entry_target, base_entry_other],
+        by_remote={("198.51.100.20", 443): [base_entry_target, base_entry_other]},
+        by_conn={
+            ("tcp", 41001, "198.51.100.20", 443): [base_entry_target],
+            ("tcp", 42002, "198.51.100.20", 443): [base_entry_other],
+        },
+    )
+    remote_attr = attribute_endpoints([("198.51.100.20", 443)], base_table)
+    assert remote_attr[("198.51.100.20", 443)]["attribution"] == "ambiguous"
+    assert remote_attr[("198.51.100.20", 443)]["target_uid_among_candidates"] is True
+
+    conn_attr = attribute_connections(
+        [
+            PcapEndpoint(
+                remote_ip="198.51.100.20",
+                remote_port=443,
+                proto="tcp",
+                conns=[PcapConn(local_port=41001, first_ts=WIN_START + 19.5, last_ts=WIN_START + 20.5)],
+            )
+        ],
+        base_table,
+    )
+    assert conn_attr[("tcp", "198.51.100.20", 443)]["attribution"] == "confirmed"
+    assert conn_attr[("tcp", "198.51.100.20", 443)]["is_target_app"] is True
+
+    # Offline eBPF + unbound PCAP / base_sockets must fail closed with fixed reason and zero PCAP credit.
+    ebpf_file = tmp_path / "unbound_pcap_ebpf.jsonl"
+    raw = _jsonl([
+        _socket_record(local_port=45001, remote_ip="203.0.113.99", remote_port=443, uid=TARGET_UID),
+    ])
+    ebpf_file.write_bytes(raw)
+    prov = _provenance(raw)
+    report = Report(
+        package_name=PKG,
+        meta={"online": False, "sample_sha256": SAMPLE_SHA},
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    pcap_remotes = [
+        SimpleNamespace(
+            ip="203.0.113.99",
+            port=443,
+            proto="tcp",
+            connections=[SimpleNamespace(local_port=45001, first_ts=WIN_START + 9.5, last_ts=WIN_START + 10.5)],
+        )
+    ]
+    before_entries = list(base_table.entries)
+    stats = merge_ebpf_events(
+        report,
+        ebpf_file,
+        provenance=prov,
+        pcap_remotes=pcap_remotes,
+        base_sockets=base_table,
+    )
+    assert stats["status"] == "review_only"
+    assert stats["review_only"] is True
+    assert stats["merged"] == 0
+    assert stats["new_leads"] == 0
+    assert stats["ebpf_endpoints"] == 0
+    assert stats["pcap_ebpf_used"] is False
+    assert stats["pcap_correlation_status"] == "rejected"
+    assert stats["pcap_correlation_reason"] == EBPF_PCAP_CORRELATION_UNSUPPORTED
+    assert "pcap_attribution" not in stats
+
+    receipt = report.meta["runtime_ebpf_ingest"]
+    assert receipt["pcap_ebpf_used"] is False
+    assert receipt["pcap_correlation_status"] == "rejected"
+    assert receipt["pcap_correlation_reason"] == EBPF_PCAP_CORRELATION_UNSUPPORTED
+    assert EBPF_PCAP_CORRELATION_UNSUPPORTED in receipt["gaps"]
+    assert "pcap_socket_status" not in receipt
+    assert "pcap_attribution_counts" not in receipt
+    assert base_table.entries == before_entries
+    assert report.endpoints == []
+    assert report.leads == []
+
+
+def test_shared_uid_and_report_sha_match_stays_review_only_in_merge(tmp_path: Path) -> None:
+    ebpf_file = tmp_path / "ebpf_events.jsonl"
+    raw = _jsonl([
+        _socket_record(remote_ip="198.51.100.55", remote_port=8443),
+        {
+            "schema": EBPF_EVENTS_SCHEMA,
+            "event_type": "tls_handshake",
+            "ts": WIN_START + 11.0,
+            "uid": TARGET_UID,
+            "remote_ip": "198.51.100.55",
+            "remote_port": 8443,
+            "tls_library": "boringssl",
+            "tls_version": "TLSv1.3",
+        },
+        _tls_record("tls_write", remote_ip="198.51.100.55", remote_port=8443, byte_length=320),
+    ])
+    ebpf_file.write_bytes(raw)
+    prov = _provenance(raw)
+
+    def _report(package_name: str, meta: dict[str, Any]) -> Report:
+        return Report(package_name=package_name, meta=meta, leads=[], endpoints=[], findings=[], analyzer_status=[])
+
+    # Even with matching UID, package_name, and report sample_sha256, shared-UID ambiguity remains review-only.
+    report = _report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+        },
+    )
+    stats = merge_ebpf_events(report, ebpf_file, provenance=prov)
+    assert stats["status"] == "review_only"
+    assert stats["reason"] == REVIEW_ONLY_OWNERSHIP_REASON
+    assert stats["review_only"] is True
+    assert stats["merged"] == 0
+    assert stats["new_leads"] == 0
+    assert stats["ebpf_endpoints"] == 0
+    assert stats["ebpf_target_events"] == 3
+    assert report.endpoints == []
+    assert report.leads == []
+    assert "runtime_merged" not in report.meta
+    assert "capture_capabilities" not in report.meta
+
+    receipt = report.meta["runtime_ebpf_ingest"]
+    assert receipt["status"] == "review_only"
+    assert receipt["review_only"] is True
+    assert receipt["exclusive_uid_ownership_verified"] is False
+    assert receipt["eligible_for_attribution"] is False
+    assert receipt["artifact_hash_matched"] is True
+    assert receipt["provenance_verified"] is False
+    assert receipt["unmodified_runtime"] is False
+    assert receipt["target_event_count"] == 3
+    assert receipt["socket_metadata_event_count"] == 1
+    assert receipt["tls_metadata_event_count"] == 2
+    assert receipt["tls_total_bytes"] == 320
+    assert receipt["capabilities"]["live_capture_capable"] is False
+    assert receipt["capabilities"]["positive_attribution_granted"] is False
+
+    # Report package mismatch fails closed.
+    wrong_pkg = _report(package_name="com.other.pkg", meta={"online": False})
+    rejected = merge_ebpf_events(wrong_pkg, ebpf_file, provenance=prov)
+    assert rejected["status"] == "rejected"
+    assert rejected["reason"] == "report_package_mismatch"
+    assert wrong_pkg.endpoints == []
+
+    # Report sample SHA mismatch fails closed.
+    wrong_sha = _report(package_name=PKG, meta={"online": False, "sample_sha256": "b" * 64})
+    rejected_sha = merge_ebpf_events(wrong_sha, ebpf_file, provenance=prov)
+    assert rejected_sha["status"] == "rejected"
+    assert rejected_sha["reason"] == "report_sample_sha256_mismatch"
+    assert wrong_sha.endpoints == []
+
+    # Modified runtime on report fails closed.
+    mod_report = _report(
+        package_name=PKG,
+        meta={"online": False, "runtime_variant": "modified-runtime", "sample_sha256": SAMPLE_SHA},
+    )
+    rejected_mod = merge_ebpf_events(mod_report, ebpf_file, provenance=prov)
+    assert rejected_mod["status"] == "rejected"
+    assert rejected_mod["reason"] == "report_runtime_variant_not_unmodified"
+    assert mod_report.endpoints == []
+
+    # merge_and_rerender offline seam: missing provenance fails closed; valid provenance records review-only receipt.
+    out_dir = tmp_path / "out"
+    r_missing = _report(package_name=PKG, meta={"online": False, "sample_sha256": SAMPLE_SHA})
+    m_missing = merge_and_rerender(
+        r_missing,
+        [],
+        str(out_dir),
+        base="missing_prov",
+        formats=["json"],
+        ebpf_events_path=str(ebpf_file),
+    )
+    assert m_missing["ebpf_ingest_status"] == "rejected"
+    assert r_missing.endpoints == []
+
+    r_ok = _report(package_name=PKG, meta={"online": False, "sample_sha256": SAMPLE_SHA})
+    m_ok = merge_and_rerender(
+        r_ok,
+        [],
+        str(out_dir),
+        base="ok_ebpf",
+        formats=["json"],
+        ebpf_events_path=str(ebpf_file),
+        ebpf_provenance=prov,
+    )
+    assert m_ok["ebpf_ingest_status"] == "review_only"
+    assert m_ok["ebpf_review_only"] is True
+    assert m_ok["ebpf_merged"] == 0
+    assert m_ok["ebpf_new_leads"] == 0
+    assert m_ok["ebpf_target_events"] == 3
+    assert r_ok.endpoints == []
+    assert r_ok.leads == []
+    assert r_ok.meta["runtime_ebpf_ingest"]["review_only"] is True
+    assert (out_dir / "ok_ebpf.json").is_file()
+
+    # Missing file on disk fails closed via ingest_ebpf_file.
+    missing_res = ingest_ebpf_file(tmp_path / "does_not_exist.jsonl", prov)
+    assert missing_res.status == "rejected"
+    assert missing_res.reason == "ebpf_file_missing"
