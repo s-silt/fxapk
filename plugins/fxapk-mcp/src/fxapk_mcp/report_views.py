@@ -1,6 +1,6 @@
 """Bounded, read-only projected views over digest-verified archived reports.
 
-Four pure query helpers over the local corpus:
+Seven pure query helpers (with corpus-bound wrappers) over the local corpus:
 - ``evidence_slice``: typed allowlisted metadata for a 16-hex ``evidence_id``.
 - ``blocked_claims``: known claim/source visibility codes from ``meta.visibility``,
   with blocked-claim state (unavailable / explicit empty / recognized) and
@@ -12,6 +12,10 @@ Four pure query helpers over the local corpus:
   catalog; optional filters by provider id / role and compact projection.
   Each provider carries one fixed curated request checklist per observed role
   (edge vs hosting); catalog candidate roles get none.
+- ``evidenced_actionability``, ``subpoena_receipts``, and ``decode_provenance``
+  (re-exported from :mod:`fxapk_mcp.provenance_views`): bounded, redacted
+  projections of evidenced actionability, offline subpoena-return receipt chains,
+  and secret-free decode/recipe provenance.
 
 All report selection uses exact canonical ``sample_sha256`` (and optional exact
 ``report_bytes_sha256``), validates manifest+catalog revision across the read,
@@ -988,3 +992,13 @@ def provider_roles(
         out["sample_sha256"] = sha
         out["report_bytes_sha256"] = digest
     return out
+
+
+from fxapk_mcp.provenance_views import (  # noqa: E402
+    decode_provenance as decode_provenance,
+    evidenced_actionability as evidenced_actionability,
+    project_decode_provenance as project_decode_provenance,
+    project_evidenced_actionability as project_evidenced_actionability,
+    project_subpoena_receipts as project_subpoena_receipts,
+    subpoena_receipts as subpoena_receipts,
+)

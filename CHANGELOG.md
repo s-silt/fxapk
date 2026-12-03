@@ -3,6 +3,11 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
+## Unreleased
+
+- `fxapk-mcp` 新增 3 个有界只读脱敏视图工具（累计 8 个只读工具）：`evidenced_actionability`（证据化调证就绪分级，强制 `evidence_values="omit"`、阻断脱敏云凭据标记、恒不评所有权概率或认定运营者）、`subpoena_receipts`（`meta.subpoena_return_chain` 的报告级 fail-closed 投影，恒保持 `review_only=true`、`chain_complete=false`、`independently_authenticated=false`、`closure_promoted=false`，剥离原始 ID、保管编号、路径、目标与受文方文本）与 `decode_provenance`（`meta.control_chains` 与 `meta.crypto_recipe` 的非密溯源投影，仅输出规范摘要、步骤/算法形态枚举、归因与截断标志及缺口码，剥离密钥/IV/AAD/明文/URL/成员路径/原始后端，强制 `runtime_observed=false` 与 `establishes_operator=false`）；旧核心缺少对应 API 时优雅返回 `unavailable`。
+- 补充中英文文档（`README.md`、`README.en.md`、`USAGE.md`、`USAGE.en.md`、`COMPANION-TOOLS.md`、`COMPANION-TOOLS.en.md`）、不变量文档（`INVARIANTS.md`）与威胁模型（`SECURITY_MODEL.md`），说明离线回执摄入（`fxapk case ingest-return`）、证据化可操作性边界、解码溯源边界与 `fxapk-mcp` 八工具只读脱敏契约（未修改版本号、未打标签、未发布）。
+
 ## 2.2.1
 
 - 修正 G10 覆盖范围措辞，partial/binding 判定逻辑保持不变。

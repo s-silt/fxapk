@@ -18,7 +18,7 @@ fxapk digest out/app.json
 ## 核心工作流
 
 - **离线静态分析与摘要**：无需设备即可分析 APK、检查本机环境并输出低 token `digest`，保留来源、归属链与覆盖缺口。
-- **扩展证据与配套插件**：网页材料分析、无损证据归档、离线复核、授权设备采集及可选插件用法详见 [USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) 与配套指南。
+- **扩展证据与配套插件**：网页材料分析、无损证据归档、离线复核、离线回执链、授权设备采集及只读 MCP 投影等可选插件用法详见 [USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) 与配套指南。
 
 ## 文档入口
 
