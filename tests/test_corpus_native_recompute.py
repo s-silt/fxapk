@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from fxapk import cli
@@ -33,9 +34,13 @@ def test_original_cli_rejects_unsupported_platform(tmp_path: Path) -> None:
     root.mkdir()
     path = tmp_path / "fixture.apk"
     path.write_bytes(b"synthetic fixture")
-    result = CliRunner().invoke(cli.app, ["corpus", "link-candidates", "--corpus", str(root), "--apk", str(path)])
+    result = CliRunner().invoke(
+        cli.app, ["corpus", "link-candidates", "--corpus", str(root), "--apk", str(path)],
+        env={"COLUMNS": "180", "NO_COLOR": "1"},
+    )
     assert result.exit_code == 2
-    assert "only on Linux and Windows" in result.stderr
+    message = " ".join(" ".join(line.strip("│ ").split()) for line in unstyle(result.stderr).splitlines())
+    assert "original APK verification is supported only on Linux and Windows" in message, message
 
 
 def _build_synthetic_elf64(*, writable_executable: bool = False, **kwargs) -> bytes:
