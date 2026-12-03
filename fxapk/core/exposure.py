@@ -14,8 +14,15 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from fxapk.core._rd10_response_panel import (
+    MAX_ARCHIVED_RESPONSE_RECORDS,
+    PanelPaymentModel,
+    classify_archived_response as _rd10_classify_archived_response,
+    load_default_model as _load_rd10_model,
+)
 from fxapk.core.registry import load_rules
 
 logger = logging.getLogger(__name__)
@@ -128,3 +135,61 @@ def assess_tech_stack(shodan: object) -> list[dict[str, Any]]:
         except Exception:  # noqa: BLE001 — 单条规则匹配失败不影响其余
             logger.debug("tech_stack 规则匹配异常，跳过：%r", rule.get("name"), exc_info=True)
     return stacks
+
+
+def classify_archived_response(
+    record: Mapping[str, Any],
+    *,
+    model: PanelPaymentModel | None = None,
+) -> dict[str, Any] | None:
+    """对由授权离线调用方显式提供的归档响应元数据或合成夹具做离线 RD10 弱候选分类（零联网）。
+
+    仅输出有界复核元数据（``decision_kind="heuristic_candidate"``、``candidate_strength="weak_candidate"``、
+    ``exposure_tier=1``、``can_promote_closure=False``、``network_requests_made=0``）；
+    不探测目标、不推断访问路径、不补造缺失 HTTP 状态码、不回显原始值或凭据、不提升闭环状态。
+    规则缺失时返回 ``None``。
+    """
+    return _rd10_classify_archived_response(record, model=model)
+
+
+def assess_archived_response_candidates(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    model: PanelPaymentModel | None = None,
+    max_records: int = MAX_ARCHIVED_RESPONSE_RECORDS,
+) -> list[dict[str, Any]]:
+    """批量筛选由授权离线调用方显式提供的归档响应元数据或合成夹具中的 RD10 弱候选。
+
+    硬性封顶单次评估条数（不超过 ``MAX_ARCHIVED_RESPONSE_RECORDS``）；不读取通用上下文，
+    不补造缺失 HTTP 状态码，不记录或回显主机、路径、原始响应头/体或凭据。
+    """
+    if (
+        not isinstance(records, Sequence)
+        or isinstance(records, (str, bytes, bytearray))
+        or isinstance(max_records, bool)
+        or not isinstance(max_records, int)
+        or max_records < 1
+    ):
+        return []
+    record_cap = min(max_records, MAX_ARCHIVED_RESPONSE_RECORDS)
+    active = model if model is not None else _load_rd10_model()
+    if active is None:
+        return []
+    candidates: list[dict[str, Any]] = []
+    for idx, record in enumerate(records):
+        if idx >= record_cap:
+            break
+        if not isinstance(record, Mapping):
+            continue
+        try:
+            verdict = active.classify_response(record)
+        except (TypeError, ValueError, OverflowError, RuntimeError) as exc:
+            logger.debug(
+                "RD10 离线响应分类跳过记录 #%d（%s）",
+                idx,
+                type(exc).__name__,
+            )
+            continue
+        if verdict.get("is_candidate"):
+            candidates.append(verdict)
+    return candidates

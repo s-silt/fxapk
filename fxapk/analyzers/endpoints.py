@@ -33,9 +33,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from fxapk.core import infra, tld_policy
+from fxapk.core._rd9_algo_domain import load_default_model as _load_rd9_model
 from fxapk.core.tld_policy import BARE_STRICT_TLDS as _SAFE_BARE_TLDS
 from fxapk.core.tld_policy import URL_HOST_TLDS as _COMMON_TLDS
-from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Severity
+from fxapk.core.models import AnalyzerResult, Confidence, Endpoint, Evidence, Finding, Severity
 from fxapk.core.context import iter_dex_records
 from fxapk.core.registry import BaseAnalyzer, load_rules
 from fxapk.analyzers._common import EndpointCollector
@@ -80,6 +81,8 @@ _MIN_NATIVE_RUN = 6
 
 # snippet 默认截断长度（规则可覆盖）。
 _DEFAULT_SNIPPET_MAX = 300
+# RD9 离线子域形态弱分类单次扫描上限（有界执行、仅处理报告内已有域名串）。
+_MAX_ALGO_DOMAIN_SCREEN = 2000
 
 # 内置兜底噪音（规则缺失/不全时仍能过滤最常见命名空间噪音）。
 _FALLBACK_NOISE_HOSTS: tuple[str, ...] = (
@@ -327,6 +330,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
 
     name: str = "endpoints"
     meta_key_categories = {
+        'algo_domain_candidate_count': 'record',
         'cleartext_count': 'record',
         'dex_scanned': 'coverage',
         'dex_strings_truncated': 'coverage',
@@ -361,6 +365,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
 
         # 稳定排序：kind(url<domain<ip) → value，便于报告/测试确定。
         endpoints = collector.endpoints({"url": 0, "domain": 1, "ip": 2})
+        algo_candidate_count = self._annotate_algo_domain_morphology(endpoints)
         result.endpoints = endpoints
 
         kinds = {"url": 0, "domain": 0, "ip": 0}
@@ -368,6 +373,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
             kinds[ep.kind] = kinds.get(ep.kind, 0) + 1
         result.meta.update(
             {
+                "algo_domain_candidate_count": algo_candidate_count,
                 "dex_scanned": dex_ok,
                 "dex_strings_truncated": dex_truncated,
                 "resource_files_scanned": res_count,
@@ -396,6 +402,34 @@ class EndpointsAnalyzer(BaseAnalyzer):
         if finding is not None:
             result.findings.append(finding)
         return result
+
+    def _annotate_algo_domain_morphology(self, endpoints: list[Endpoint]) -> int:
+        """对已提取的公网域名端点做离线 RD9 形态弱分类（仅附复核元数据，不产 Lead/Finding）。"""
+        scorer = _load_rd9_model()
+        if scorer is None:
+            return 0
+        candidate_count = 0
+        screened = 0
+        for ep in endpoints:
+            if ep.kind != "domain" or ep.is_private:
+                continue
+            if screened >= _MAX_ALGO_DOMAIN_SCREEN:
+                break
+            screened += 1
+            try:
+                verdict = scorer.score_domain(ep.value)
+            except Exception as exc:
+                logger.warning(
+                    "[%s] RD9 域名形态分类异常，已跳过该端点（%s）",
+                    self.name,
+                    type(exc).__name__,
+                )
+                continue
+            if verdict["is_algo_subdomain"] or verdict["cloud_or_dynamic_exempt"]:
+                ep.enrichment["algo_domain_morphology"] = verdict
+            if verdict["is_algo_subdomain"]:
+                candidate_count += 1
+        return candidate_count
 
     # ------------------------------------------------------------------
     # 回环占位启发式：native 运行时取址架构识别

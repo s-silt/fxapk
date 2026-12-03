@@ -17,6 +17,12 @@ from __future__ import annotations
 
 import hashlib
 from datetime import date, timedelta
+from typing import Any
+
+from fxapk.core._rd9_algo_domain import (
+    AlgoDomainScorer,
+    classify_domain_morphology as _rd9_classify_domain_morphology,
+)
 
 
 def _date_tokens(day: date) -> list[str]:
@@ -96,4 +102,17 @@ def date_window(center: date, back: int = 0, fwd: int = 0) -> list[date]:
     return [center + timedelta(days=d) for d in range(-b, f + 1)]
 
 
-__all__ = ["md5_date_subdomains", "date_window"]
+def classify_domain_morphology(
+    host_or_url: str,
+    *,
+    scorer: AlgoDomainScorer | None = None,
+) -> dict[str, Any] | None:
+    """对报告中已有的域名串做离线形态弱分类（仅复核元数据，不生成、不预测、不联网、不枚举）。
+
+    豁免托管云后缀、IPv4 短横四段动态标签、Punycode（``xn--``）与 RFC 下划线服务标签；
+    仅输出有界复核元数据，不改变闭环状态或线索分级。规则文件缺失时返回 ``None``。
+    """
+    return _rd9_classify_domain_morphology(host_or_url, scorer=scorer)
+
+
+__all__ = ["md5_date_subdomains", "date_window", "classify_domain_morphology"]
