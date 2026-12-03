@@ -70,7 +70,7 @@ include = ["fxapk*"]
 
 [tool.setuptools.package-data]
 fxapk = [
-    "rules/*.yaml", "rules/*.txt", "rules/**/*.yaml", "report/templates/*.j2",
+    "rules/*.yaml", "rules/*.json", "rules/*.txt", "rules/**/*.yaml", "report/templates/*.j2",
     # 第三方数据及其许可/声明：PSL（MPL-2.0，独立文件原样保留）与 cdncheck（MIT）。
     "rules/public_suffix_list.dat", "rules/MPL-2.0.txt", "rules/cdncheck-MIT.txt",
     "rules/THIRD_PARTY_NOTICES.md",

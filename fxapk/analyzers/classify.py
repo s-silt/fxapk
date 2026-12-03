@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import (
@@ -26,6 +27,16 @@ from fxapk.analyzers._common import (
 )
 from fxapk.analyzers._common import (
     str_or_empty as _str_or_empty,
+)
+from fxapk.core._rd6_classifier import (
+    CalibratedModel,
+    CalibratedModelError,
+    ClassificationResult,
+    classify_feature_vector,
+    extract_signal_features,
+    load_calibrated_weights,
+    load_default_calibrated_weights,
+    repack_guard_blocks_vector,
 )
 from fxapk.core.models import Evidence, EvidenceScope, Lead, LeadCategory
 from fxapk.core.registry import load_rules
@@ -100,44 +111,112 @@ class _Score:
 # ---------------------------------------------------------------------------
 
 
-def classify_app(report: "Report") -> None:
+def _run_rd6_calibrated(
+    features: list[int],
+    *,
+    weights_path: Path | None = None,
+) -> tuple[ClassificationResult | None, dict[str, Any]]:
+    """Run canonical-verified RD6 int64 classifier; fail closed to fallback metadata on error."""
+    try:
+        model: CalibratedModel = (
+            load_calibrated_weights(weights_path)
+            if weights_path is not None
+            else load_default_calibrated_weights()
+        )
+    except CalibratedModelError as exc:
+        logger.warning("[classify] RD6 校准权重不可用，回退 app_types.yaml：%s", exc.code)
+        return None, {
+            "status": "unavailable",
+            "reason": exc.code,
+            "fallback": "app_types.yaml",
+            "heuristic_kind": "weak_offline_calibrated_model",
+            "advisory_only": True,
+        }
+
+    cal_result = classify_feature_vector(features, model)
+    meta = {
+        **cal_result.to_dict(include_diagnostics=False),
+        "decision_kind": "heuristic_candidate",
+        "status": "ok",
+        "model_version": model.model_version,
+        "artifact_sha256": model.artifact_sha256,
+        "scale": model.scale,
+        "heuristic_kind": "weak_offline_calibrated_model",
+        "advisory_only": True,
+    }
+    meta.pop("investigation", None)
+    meta.pop("produce_investigation_lead", None)
+    return cal_result, meta
+
+
+def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
     """聚合 report 现成信号定类，就地写 meta + 追加调证 Lead。绝不抛。
 
     流程：
-    1) 加载 app_types.yaml；
-    2) 把 report 现成信号归一成一个轻量「信号视图」（permissions/paths/text/...）；
-    3) 逐类型逐信号加权累计；
-    4) 取最高分；过阈值 → 该类型 + runner_up；不过 → 未定；
-    5) 写 report.meta["app_classification"]；过阈值则追加该类型的针对性调证 Lead。
+    1) 从 report 现成字段抽取有界 RD6 特征（零重扫 DEX），运行经规范 SHA-256 校验的
+       RD6 定点校准模型；权重缺失或篡改时 fail-closed 回退 ``app_types.yaml``；
+    2) 强制执行重打包安全闸：``repack_suspected`` 且无独立 C2/窃密证据时一律标「未定」，
+       Repack suspicion is not evidence of the app category.
+    3) 结合 ``app_types.yaml`` 规则与 RD6 校准结果写 ``report.meta["app_classification"]``
+       并按需追加针对性调证 Lead（只追加、不改已有 Lead，不改 closure/评级上限）。
     """
     try:
-        rules, threshold = _load_rules()
-        if not rules:
-            logger.info("[classify] 无可用类型规则，跳过分类")
+        if not isinstance(getattr(report, "meta", None), dict):
             return
 
-        view = _build_signal_view(report)
-        scores = _score_types(rules, view)
-        if not scores:
-            _write_undetermined(report, reason="无任何类型规则命中信号")
-            return
+        features = extract_signal_features(report)
+        cal_result, calibrated_meta = _run_rd6_calibrated(features, weights_path=weights_path)
 
-        # 取最高分；同分时保持 YAML 顺序（sorted 稳定）。
-        scores.sort(key=lambda s: s.score, reverse=True)
-        best = scores[0]
-        runner = scores[1] if len(scores) > 1 and scores[1].score > 0 else None
-
-        if best.score < threshold:
+        # Repack suspicion alone must not drive a category.
+        if repack_guard_blocks_vector(features):
             _write_undetermined(
                 report,
-                reason=f"最高分 {best.score:.1f} 未过阈值 {threshold:.1f}",
-                best=best,
-                runner=runner,
+                reason="repack_suspected_without_independent_c2_or_stealer",
+                calibrated=calibrated_meta,
+                engine="rd6_repack_guard",
             )
             return
 
-        _write_classification(report, best, runner)
-        _append_investigation_lead(report, best)
+        rules, threshold = _load_rules()
+        best: _Score | None = None
+        runner: _Score | None = None
+        if rules:
+            view = _build_signal_view(report)
+            scores = _score_types(rules, view)
+            if scores:
+                # 取最高分；同分时保持 YAML 顺序（sorted 稳定）。
+                scores.sort(key=lambda s: s.score, reverse=True)
+                best = scores[0]
+                runner = scores[1] if len(scores) > 1 and scores[1].score > 0 else None
+
+        yaml_hit = best is not None and best.score >= threshold
+        cal_hit = cal_result is not None and cal_result.produce_investigation_lead
+        advisory = calibrated_meta if cal_hit or weights_path is not None else None
+
+        if yaml_hit and best is not None:
+            engine = "rd6_calibrated+app_types_yaml" if cal_hit else "app_types_yaml_fallback"
+            _write_classification(report, best, runner, calibrated=advisory, engine=engine)
+            _append_investigation_lead(report, best)
+            return
+
+        if not rules and cal_result is None:
+            logger.info("[classify] 无可用类型规则与校准权重，跳过分类")
+            return
+
+        if best is not None:
+            reason = f"最高分 {best.score:.1f} 未过阈值 {threshold:.1f}"
+        elif cal_result is not None:
+            reason = cal_result.reason
+        else:
+            reason = "无任何类型规则命中信号"
+        _write_undetermined(
+            report,
+            reason=reason,
+            best=best,
+            runner=runner,
+            calibrated=advisory,
+            engine="rd6_calibrated" if cal_result is not None else "app_types_yaml_fallback",
+        )
     except Exception:  # noqa: BLE001 — 分类失败绝不炸 pipeline，report 原样返回
         logger.exception("[classify] App 类型分类异常，report 原样返回（不影响其余结果）")
 
@@ -349,17 +428,33 @@ def _match_signal(sig: _Signal, view: _SignalView) -> _Hit | None:
 
 
 def _write_classification(
-    report: "Report", best: _Score, runner: _Score | None
+    report: "Report",
+    best: _Score,
+    runner: _Score | None,
+    *,
+    calibrated: dict[str, Any] | None = None,
+    engine: str = "app_types_yaml_fallback",
 ) -> None:
-    """写 report.meta["app_classification"]（type/score/signals/runner_up）。"""
-    report.meta["app_classification"] = {
+    """写 report.meta["app_classification"]（type/score/signals/runner_up/calibrated）。"""
+    payload: dict[str, Any] = {
         "type": best.rule.name,
         "score": round(best.score, 2),
         "signals": [
             {"desc": h.desc, "weight": h.weight, "source": h.source} for h in best.hits
         ],
         "runner_up": _runner_up_brief(runner),
+        "engine": engine,
+        "heuristic_kind": "weak_yaml_rule_fallback"
+        if engine == "app_types_yaml_fallback"
+        else "weak_offline_calibrated_model",
+        "advisory_only": True,
     }
+    if calibrated is not None:
+        payload["calibrated"] = calibrated
+    else:
+        for key in ("engine", "heuristic_kind", "advisory_only"):
+            payload.pop(key, None)
+    report.meta["app_classification"] = payload
 
 
 def _write_undetermined(
@@ -368,25 +463,33 @@ def _write_undetermined(
     reason: str,
     best: _Score | None = None,
     runner: _Score | None = None,
+    calibrated: dict[str, Any] | None = None,
+    engine: str = "app_types_yaml_fallback",
 ) -> None:
-    """证据不足 → 显式标「未定」，**不产硬判 Lead**。
-
-    仍保留 best/runner 的命中信号（便于人工研判），但 type 固定为「未定」。
-    """
+    """证据不足或安全闸阻断 → 显式标「未定」，**不产硬判 Lead**。"""
     signals = (
         [{"desc": h.desc, "weight": h.weight, "source": h.source} for h in best.hits]
         if best is not None
         else []
     )
-    report.meta["app_classification"] = {
+    payload: dict[str, Any] = {
         "type": "未定",
         "score": round(best.score, 2) if best is not None else 0.0,
         "signals": signals,
         "runner_up": _runner_up_brief(runner),
         "reason": reason,
-        # 最有可能但未过线的类型（仅供人工参考，非定论）。
+        # 最有可能但未过线的类型（仅供人工参考，非定论；重打包阻断时不暴露候选）。
         "top_candidate": best.rule.name if best is not None else None,
+        "engine": engine,
+        "heuristic_kind": "weak_offline_calibrated_model",
+        "advisory_only": True,
     }
+    if calibrated is not None:
+        payload["calibrated"] = calibrated
+    else:
+        for key in ("engine", "heuristic_kind", "advisory_only"):
+            payload.pop(key, None)
+    report.meta["app_classification"] = payload
 
 
 def _runner_up_brief(runner: _Score | None) -> dict[str, Any] | None:
