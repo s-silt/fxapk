@@ -13,6 +13,11 @@ import gzip
 import hashlib
 import json
 import re
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +58,7 @@ def contained(root: Path, relative: str) -> Path:
 
 
 def capture_sources(cache: Path, index_key: str, source: Path, *, coverage: str,
-                    coverage_reasons: list[str] | None = None) -> dict[str, Any]:
+                    coverage_reasons: list[str] | None = None, sample_sha256: str | None = None) -> dict[str, Any]:
     if not _HEX.fullmatch(index_key):
         raise ValueError("invalid_index_key")
     manifest = contained(cache, f"{index_key}/manifest.json").read_bytes()
@@ -92,6 +97,8 @@ def capture_sources(cache: Path, index_key: str, source: Path, *, coverage: str,
         "reason_codes": sorted(reasons), "files": files,
         "source_kind": "decompiler_output",
     }
+    if sample_sha256 is not None and _HEX.fullmatch(sample_sha256):
+        payload["sample_sha256"] = sample_sha256
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     digest = digest_bytes(raw)
     relative = f"query-sources/{index_key}/{digest}.json.gz"
@@ -179,8 +186,61 @@ def query_sources(cache: Path, index_key: str, value: str) -> dict[str, Any]:
             "coverage": "complete" if receipts and not reasons else "partial"}
 
 
+@dataclass(frozen=True, slots=True)
+class VerifiedRecipeSources:
+    """In-process view of the current analyzer run's verified cache receipt."""
+
+    sample_sha256: str
+    index_key: str
+    sources: dict[str, str]
+    file_hashes: dict[str, str]
+
+
+_CURRENT_RECIPE_SOURCES: ContextVar[tuple[object, VerifiedRecipeSources | None] | None] = ContextVar(
+    "current_jadx_recipe_sources", default=None,
+)
+
+
+@contextmanager
+def current_recipe_source_scope(ctx: object, sources: VerifiedRecipeSources | None) -> Iterator[None]:
+    """Bind verified output only for its owning pipeline invocation."""
+    token = _CURRENT_RECIPE_SOURCES.set((ctx, sources))
+    try:
+        yield
+    finally:
+        _CURRENT_RECIPE_SOURCES.reset(token)
+
+
+def current_recipe_sources(ctx: object) -> VerifiedRecipeSources | None:
+    active = _CURRENT_RECIPE_SOURCES.get()
+    return active[1] if active is not None and active[0] is ctx else None
+
+
+def read_verified_recipe_sources(
+    cache: Path, sample_sha256: str, index_key: str, receipt: dict[str, Any],
+) -> VerifiedRecipeSources | None:
+    if not _HEX.fullmatch(sample_sha256) or not _HEX.fullmatch(index_key):
+        return None
+    sources, gaps = read_snapshot_sources(cache, index_key, receipt, max_snapshot_bytes=16 * 1024 * 1024,
+                                          expected_sample_sha256=sample_sha256)
+    if not sources or gaps:
+        return None
+    retained: dict[str, str] = {}
+    hashes: dict[str, str] = {}
+    remaining = 16 * 1024 * 1024
+    for name, text in sources.items():
+        upper_bound = 4 * len(text)
+        if upper_bound > min(128 * 1024, remaining):
+            continue
+        remaining -= upper_bound
+        retained[name] = text
+        hashes[name] = digest_bytes(text.encode("utf-8"))
+    return VerifiedRecipeSources(sample_sha256, index_key, retained, hashes) if retained else None
+
+
 def read_snapshot_sources(
-    cache: Path, index_key: str, receipt: dict[str, Any],
+    cache: Path, index_key: str, receipt: dict[str, Any], *,
+    max_snapshot_bytes: int = MAX_SOURCE_BYTES * 2, expected_sample_sha256: str | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Read exactly the current analysis's content-addressed snapshot, never discover another."""
     try:
@@ -190,11 +250,25 @@ def read_snapshot_sources(
         relative = f"query-sources/{index_key}/{sha}.json.gz"
         if receipt.get("locator") != relative:
             raise ValueError("snapshot_locator_mismatch")
-        with gzip.open(contained(cache, relative), "rb") as stream:
-            raw = stream.read(MAX_SOURCE_BYTES * 2 + 1)
-        if len(raw) > MAX_SOURCE_BYTES * 2 or digest_bytes(raw) != sha:
+        limit = max(0, min(max_snapshot_bytes, MAX_SOURCE_BYTES * 2))
+        snapshot_path = contained(cache, relative)
+        if expected_sample_sha256 is None:
+            with gzip.open(snapshot_path, "rb") as stream:
+                raw = stream.read(limit + 1)
+        else:
+            with snapshot_path.open("rb") as stream:
+                packed = stream.read(limit + 1)
+            if len(packed) > limit:
+                raise ValueError("snapshot_input_too_large")
+            inflater = zlib.decompressobj(31)
+            raw = inflater.decompress(packed, limit + 1)
+            if not inflater.eof or inflater.unused_data or inflater.unconsumed_tail:
+                raise ValueError("snapshot_gzip_incomplete_or_trailing")
+        if len(raw) > limit or digest_bytes(raw) != sha:
             raise ValueError("snapshot_hash_mismatch")
         data = json.loads(raw)
+        if expected_sample_sha256 is not None and data.get("sample_sha256") != expected_sample_sha256:
+            raise ValueError("snapshot_sample_mismatch")
         manifest = contained(cache, f"{index_key}/manifest.json")
         with manifest.open("rb") as stream:
             manifest_bytes = stream.read(MAX_FILE_BYTES + 1)
@@ -220,5 +294,5 @@ def read_snapshot_sources(
             sources[name] = text
         gaps = [] if sources and data["coverage"] == "complete" else ["consumer_scan_partial"]
         return dict(sorted(sources.items())), gaps
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, zlib.error):
         return {}, ["consumer_source_invalid"]

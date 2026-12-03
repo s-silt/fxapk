@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
@@ -66,22 +67,29 @@ def test_unstructured_or_key_only_fallback(monkeypatch, blob, offset):
 @pytest.mark.parametrize("ts", [None, 0, "123"])
 def test_transform_order_timestamp_and_no_secrets(monkeypatch, iv, ts):
     recipe = CryptoRecipe(key="synthetic-key", iv_value="synthetic-iv", iv_derive=iv)
-    monkeypatch.setattr(decode, "decrypt_envelope", lambda *args: BLOB.decode())
-    result = decode.decode_config_blob(b"opaque-envelope", recipe=recipe, timestamp=ts)
+    ciphertext = b"\xff" * 32
+    envelope = base64.b64encode(ciphertext)
+    monkeypatch.setattr(decode, "decrypt_bytes", lambda *args: BLOB if args[0] == ciphertext else None)
+    result = decode.decode_config_blob(envelope, recipe=recipe, timestamp=ts)
     assert result.decode_chain == ("aes", "json")
     assert [t["step"] for t in result.transforms] == list(result.decode_chain)
     aes = result.transforms[0]
-    assert aes["recipe_ref"] == "meta.crypto_recipe"
-    assert aes["recipe_shape"] == {k: getattr(recipe, k) for k in (
-        "algo", "mode", "padding", "key_encoding", "iv_derive")}
-    expected = {} if not iv.lower().startswith("md5") else {
-        "timestamp": {"value": 0 if ts is None else ts,
-                      "source": "default_not_observed" if ts is None else "caller_supplied"}}
+    assert aes["recipe_ref"] == "input.recipe"
+    canonical_iv = "md5(key+ts)[:16]" if iv.lower().startswith("md5") else "unknown" if iv == "other" else iv
+    assert aes["recipe_shape"] == {
+        "algo": "AES", "mode": "CFB", "padding": "pkcs7", "key_encoding": "utf8", "iv_derive": canonical_iv,
+    }
+    expected = {"ciphertext_encoding": "base64", "ciphertext_sha256": hashlib.sha256(ciphertext).hexdigest()}
+    if iv.lower().startswith("md5"):
+        expected["timestamp"] = {
+            "value": 0 if ts is None else ts,
+            "source": "default_not_observed" if ts is None else "caller_supplied",
+        }
     assert aes["inputs"] == expected
     assert "synthetic-key" not in json.dumps(result.transforms)
     assert "synthetic-iv" not in json.dumps(result.transforms)
     assert result.transforms[-1] == {"step": "json", "inputs": {}}
-    monkeypatch.setattr(pipeline, "fetch_config_object", lambda url: fetch.FetchResult(url, True, b"opaque-envelope", 200, None))
+    monkeypatch.setattr(pipeline, "fetch_config_object", lambda url: fetch.FetchResult(url, True, envelope, 200, None))
     art = pipeline._fetch_decode_one(URL, recipe, [], None)
     assert ("recipe_input_defaulted" in art["gaps"]) == iv.lower().startswith("md5")
 
