@@ -22,6 +22,22 @@ from tests.test_manifest_poison import _build_axml_manifest
 from tests.test_native_structural_linkage import _build_synthetic_elf64 as _build_elf64
 
 
+_requires_pinned_original = pytest.mark.skipif(
+    sys.platform not in {"linux", "win32"}, reason="original APK handle pinning requires Linux or Windows",
+)
+
+
+@pytest.mark.skipif(sys.platform in {"linux", "win32"}, reason="unsupported-platform CLI contract")
+def test_original_cli_rejects_unsupported_platform(tmp_path: Path) -> None:
+    root = tmp_path / "corpus"
+    root.mkdir()
+    path = tmp_path / "fixture.apk"
+    path.write_bytes(b"synthetic fixture")
+    result = CliRunner().invoke(cli.app, ["corpus", "link-candidates", "--corpus", str(root), "--apk", str(path)])
+    assert result.exit_code == 2
+    assert "only on Linux and Windows" in result.stderr
+
+
 def _build_synthetic_elf64(*, writable_executable: bool = False, **kwargs) -> bytes:
     """APK fixture's dynamic table needs no mutation; map its segment read-only."""
     elf = bytearray(_build_elf64(**kwargs))
@@ -81,6 +97,7 @@ def _fixture_apk(
 @pytest.mark.parametrize("original_weak_alias,exact_bytes,unavailable", [
     (False, False, False), (True, False, False), (True, True, False), (True, True, True),
 ])
+@_requires_pinned_original
 def test_only_recomputed_original_members_count_for_structure(
     tmp_path: Path, original_weak_alias: bool, exact_bytes: bool, unavailable: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -163,6 +180,7 @@ def test_only_recomputed_original_members_count_for_structure(
 
 
 @pytest.mark.parametrize("report_gap", [None, "structure", "alias"])
+@_requires_pinned_original
 def test_report_side_holds_out_verified_structure(tmp_path: Path, report_gap: str | None) -> None:
     pytest.importorskip("elftools")
     root = tmp_path / "corpus"
@@ -220,6 +238,7 @@ def test_report_side_holds_out_verified_structure(tmp_path: Path, report_gap: st
 
 
 @pytest.mark.parametrize("omitted", [False, True])
+@_requires_pinned_original
 def test_original_measurement_excludes_redundant_structure_on_legacy_shared_bytes(
     tmp_path: Path, omitted: bool,
 ) -> None:
@@ -282,6 +301,7 @@ def test_unrelated_alias_gap_preserves_existing_exact_recall(tmp_path: Path) -> 
     assert any(item["family"] == "native" for item in pair["supporting_evidence"])
 
 
+@_requires_pinned_original
 def test_one_original_preserves_byte_recall_not_loading_or_structure(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     root.mkdir()
@@ -308,6 +328,7 @@ def test_one_original_preserves_byte_recall_not_loading_or_structure(tmp_path: P
 
 
 @pytest.mark.parametrize("with_static_sibling", [False, True])
+@_requires_pinned_original
 def test_unpack_revision_is_not_contradicted_by_original_zip(tmp_path: Path, with_static_sibling: bool) -> None:
     root = tmp_path / "corpus"
     root.mkdir()
@@ -349,6 +370,7 @@ def test_unpack_revision_is_not_contradicted_by_original_zip(tmp_path: Path, wit
         assert contradictions[0]["sample_sha256"] == checked and contradictions[0]["weight"] == 0
 
 
+@_requires_pinned_original
 def test_verified_original_holds_out_report_only_exact_bytes(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     root.mkdir()
@@ -436,6 +458,7 @@ def test_real_original_path_rejects_symlink_before_data_read(
 
 
 @pytest.mark.parametrize("unsupported_flag", [0x20, 0x40, 0x2000])
+@_requires_pinned_original
 def test_unhandled_archive_flags_refuse_original(tmp_path: Path, unsupported_flag: int) -> None:
     import struct
 
@@ -454,6 +477,7 @@ def test_unhandled_archive_flags_refuse_original(tmp_path: Path, unsupported_fla
     assert "unsupported native member flags" in result.stderr
 
 
+@_requires_pinned_original
 def test_multidisk_member_is_rejected_before_native_decode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import struct
 
@@ -478,6 +502,7 @@ def test_multidisk_member_is_rejected_before_native_decode(tmp_path: Path, monke
     assert "multi-disk member is not supported" in result.stderr
 
 
+@_requires_pinned_original
 def test_stored_member_rejects_inconsistent_size(tmp_path: Path) -> None:
     import struct
 
@@ -496,6 +521,7 @@ def test_stored_member_rejects_inconsistent_size(tmp_path: Path) -> None:
     assert "stored member size mismatch" in result.stderr
 
 
+@_requires_pinned_original
 def test_non_native_span_must_preflight_before_structure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from fxapk.analyzers import native_fingerprint
 
@@ -548,6 +574,7 @@ def test_sectionless_elf_is_unavailable_not_malformed() -> None:
     assert compute_elf_struct_fingerprint(bytes(data)) == (None, "unavailable")
 
 
+@_requires_pinned_original
 def test_unassessed_original_structure_marks_legacy_coverage_partial(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     root.mkdir()
@@ -571,6 +598,7 @@ def test_unassessed_original_structure_marks_legacy_coverage_partial(tmp_path: P
 @pytest.mark.parametrize("member_name, writable_executable", [
     ("assets/libfixture.so", False), ("lib/x86_64/libfixture.so", False), ("lib/arm64-v8a/libfixture.so", True),
 ])
+@_requires_pinned_original
 def test_same_elf_bytes_without_android_role_cannot_score_native(
     tmp_path: Path, member_name: str, writable_executable: bool,
 ) -> None:
@@ -601,6 +629,7 @@ def test_same_elf_bytes_without_android_role_cannot_score_native(
 
 
 @pytest.mark.parametrize("packaging", ["unaligned", "compressed", "aligned"])
+@_requires_pinned_original
 def test_original_manifest_direct_loading_controls_native_weight(tmp_path: Path, packaging: str) -> None:
     pytest.importorskip("elftools")
     root = tmp_path / "corpus"
@@ -634,6 +663,7 @@ def test_original_manifest_direct_loading_controls_native_weight(tmp_path: Path,
     assert any(item["family"] == "signing" for item in pair["supporting_evidence"])
 
 
+@_requires_pinned_original
 def test_plain_zip_cannot_be_positive_original_apk(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     root.mkdir()
@@ -645,6 +675,7 @@ def test_plain_zip_cannot_be_positive_original_apk(tmp_path: Path) -> None:
     assert "APK manifest is missing" in result.stderr
 
 
+@_requires_pinned_original
 def test_cli_rejects_valid_unrelated_original(tmp_path: Path) -> None:
     root = tmp_path / "corpus"
     root.mkdir()
@@ -659,6 +690,7 @@ def test_cli_rejects_valid_unrelated_original(tmp_path: Path) -> None:
     assert "unmatched_original_apk" in result.stderr
 
 
+@_requires_pinned_original
 def test_originals_count_for_prevalence_when_legacy_reports_omit_structure(tmp_path: Path) -> None:
     pytest.importorskip("elftools")
     root = tmp_path / "corpus"
@@ -694,6 +726,7 @@ def test_originals_count_for_prevalence_when_legacy_reports_omit_structure(tmp_p
     assert all(item["weight"] == 0 for item in ranked["native_structure_review_hints"])
 
 
+@_requires_pinned_original
 def test_cli_rejects_unverified_deflate_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import zlib
 

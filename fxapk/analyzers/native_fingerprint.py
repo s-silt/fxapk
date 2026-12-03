@@ -1364,6 +1364,9 @@ def compute_elf_struct_fingerprint(data: bytes) -> tuple[str | None, str]:
       - ``"malformed"``: non-ELF, truncated, or fails defensive ELF header/table/parse checks
       - ``"generic_only"``: valid ELF with no non-standard defined JNI/business export signature
     """
+    # ELF identification is independent of the optional parser.
+    if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2) or data[6] != 1:
+        return None, "malformed"
     elftools = _load_elftools()
     if elftools is None:
         return None, "unavailable"

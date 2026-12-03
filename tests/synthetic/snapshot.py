@@ -65,6 +65,23 @@ EXCLUDED_FIELDS: tuple[str, ...] = (
 )
 
 
+class _SyntheticSnapshotContext(FakeContext):
+    """Expose a bounded test-only view of preloaded bytes."""
+
+    def original_declared_size(self, path: str) -> int | None:
+        return self.declared_size(path)
+
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("expected a non-negative byte cap")
+        data = self.read_file(path)
+        if data is None:
+            return None, "missing"
+        if len(data) > max_bytes:
+            return None, "declared_over_cap"
+        return data, None
+
+
 def build_context(sample: SyntheticSample) -> FakeContext:
     """按样本声明构造 FakeContext（最小 manifest + 按需填充 DEX 串到 stub 阈值之上）。
 
@@ -77,7 +94,7 @@ def build_context(sample: SyntheticSample) -> FakeContext:
         while len(dex) < _PAD_TARGET:
             dex.append(f"synthetic filler string number {i:04d} keeps the dex pool realistic")
             i += 1
-    return FakeContext(manifest_xml=_MIN_MANIFEST, dex_strings=dex, files=dict(sample.files))
+    return _SyntheticSnapshotContext(manifest_xml=_MIN_MANIFEST, dex_strings=dex, files=dict(sample.files))
 
 
 @dataclass

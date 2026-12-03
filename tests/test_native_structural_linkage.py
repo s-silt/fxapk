@@ -1404,6 +1404,7 @@ def test_absent_or_unusable_pyelftools_reports_unavailable_without_guessing(
         return real_import(name, package)
 
     monkeypatch.setattr(nf.importlib, "import_module", _missing_elftools)
+    assert compute_elf_struct_fingerprint(b"\x7fELF" + b"\0" * 64) == (None, "malformed")
 
     elf_bytes = _build_synthetic_elf64(
         symbols=[("Java_com_acme_Vault_sign", "global", "func", "default", True)],
