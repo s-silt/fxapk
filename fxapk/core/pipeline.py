@@ -376,8 +376,28 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
     from fxapk.core.dex_scan_index import shared_dex_scan
 
     # 串行路径（含并行回退与 long lane）共享同一 ctx 的一次性 dex 视图；worker 用快照自带视图。
+    deferred_crypto = [(name, analyzer) for name, analyzer in eligible if name == "crypto_recipe"] if any(
+        name == "jadx" for name, _ in eligible
+    ) else []
+    first = [(name, analyzer) for name, analyzer in eligible if not deferred_crypto or name != "crypto_recipe"]
     with shared_dex_scan(ctx):
-        rows, receipts = _analyze_eligible(ctx, eligible)
+        rows, receipts = _analyze_eligible(ctx, first)
+        if deferred_crypto:
+            from fxapk.core.jadx_sources import current_recipe_source_scope, read_verified_recipe_sources
+
+            verified_sources = None
+            jadx_run = next((result for name, result, error in rows if name == "jadx" and not error), None)
+            if jadx_run is not None:
+                cache = getattr(ctx, "jadx_cache_root", None)
+                sample = getattr(ctx, "sample_sha256", None)
+                index = jadx_run.meta.get("jadx_index_key")
+                source_receipt = jadx_run.meta.get("jadx_query_sources")
+                if cache and isinstance(sample, str) and isinstance(index, str) and isinstance(source_receipt, dict):
+                    verified_sources = read_verified_recipe_sources(Path(cache), sample, index, source_receipt)
+            with current_recipe_source_scope(ctx, verified_sources):
+                crypto_rows, crypto_receipts = _analyze_eligible(ctx, deferred_crypto)
+            rows.extend(crypto_rows)
+            receipts.update(crypto_receipts)
     results_map = {name: (result, error) for name, result, error in rows}
     # 逐 analyzer 执行 receipt（lane + execution，确定性）：scheduler_timeout/scheduler_error
     # 与 analyzer 自报的 timeout/failed 在这里分得开，visibility 按它给 java 通道定档。

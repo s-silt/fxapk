@@ -1083,6 +1083,7 @@ class JadxAnalyzer(BaseAnalyzer):
                         source_receipt = capture_sources(
                             Path(cache_root), str(result.meta["jadx_index_key"]), Path(tmp),
                             coverage="complete" if status == "ok" and not excluded_paths else "partial",
+                            sample_sha256=getattr(ctx, "sample_sha256", None),
                             coverage_reasons=sorted(
                                 (["jadx_run_degraded"] if status != "ok" else [])
                                 + (["dex_excluded"] if excluded_paths else [])

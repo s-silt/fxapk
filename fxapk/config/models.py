@@ -9,6 +9,64 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+#: Hard upper bound (5 MiB) for any single config blob input or decoded output.
+HARD_MAX_BLOB_BYTES = 5 * 1024 * 1024
+#: Hard upper bound on BFS peel depth.
+HARD_MAX_DEPTH = 5
+#: Hard upper bound on frontier width per BFS depth.
+HARD_MAX_FRONTIER = 24
+#: Hard upper bound on branches emitted per node.
+HARD_MAX_BRANCHES_PER_NODE = 12
+#: Hard upper bound on total branches emitted across a decode run.
+HARD_MAX_TOTAL_BRANCHES = 64
+#: Hard upper bound on distinct nodes visited across a decode run.
+HARD_MAX_NODES_VISITED = 64
+#: Hard 32 MiB aggregate work limit, including separately charged terminal traversals.
+HARD_MAX_WORK_BYTES = 32 * 1024 * 1024
+#: Hard upper bound (16 MiB) on cumulative accepted output bytes across a decode run.
+HARD_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+#: Hard upper bound on explicit crypto recipes evaluated per decode run.
+HARD_MAX_RECIPES = 8
+#: Hard upper bound on raw recipe entries inspected before stopping.
+HARD_MAX_RAW_RECIPES = 64
+
+
+def _clamp_cap(raw: int, ceiling: int) -> int:
+    if isinstance(raw, bool):
+        return 0
+    return max(0, min(int(raw), ceiling))
+
+
+@dataclass(frozen=True)
+class DecodeBudget:
+    """Aggregate resource limits for bounded offline config decoding."""
+
+    max_blob_bytes: int = HARD_MAX_BLOB_BYTES
+    max_depth: int = HARD_MAX_DEPTH
+    max_frontier: int = HARD_MAX_FRONTIER
+    max_branches_per_node: int = HARD_MAX_BRANCHES_PER_NODE
+    max_total_branches: int = HARD_MAX_TOTAL_BRANCHES
+    max_nodes_visited: int = HARD_MAX_NODES_VISITED
+    max_work_bytes: int = HARD_MAX_WORK_BYTES
+    max_output_bytes: int = HARD_MAX_OUTPUT_BYTES
+    max_recipes: int = HARD_MAX_RECIPES
+
+    def normalized(self) -> "DecodeBudget":
+        """Clamp caller-supplied values to safe non-negative hard ceilings."""
+        return DecodeBudget(
+            max_blob_bytes=_clamp_cap(self.max_blob_bytes, HARD_MAX_BLOB_BYTES),
+            max_depth=_clamp_cap(self.max_depth, HARD_MAX_DEPTH),
+            max_frontier=_clamp_cap(self.max_frontier, HARD_MAX_FRONTIER),
+            max_branches_per_node=_clamp_cap(
+                self.max_branches_per_node, HARD_MAX_BRANCHES_PER_NODE
+            ),
+            max_total_branches=_clamp_cap(self.max_total_branches, HARD_MAX_TOTAL_BRANCHES),
+            max_nodes_visited=_clamp_cap(self.max_nodes_visited, HARD_MAX_NODES_VISITED),
+            max_work_bytes=_clamp_cap(self.max_work_bytes, HARD_MAX_WORK_BYTES),
+            max_output_bytes=_clamp_cap(self.max_output_bytes, HARD_MAX_OUTPUT_BYTES),
+            max_recipes=_clamp_cap(self.max_recipes, HARD_MAX_RECIPES),
+        )
+
 
 @dataclass(frozen=True)
 class RemoteConfigCandidate:
@@ -49,4 +107,18 @@ class ConfigArtifact:
     gaps: list[str] = field(default_factory=list)
 
 
-__all__ = ["ConfigArtifact", "RemoteConfigCandidate"]
+__all__ = [
+    "ConfigArtifact",
+    "DecodeBudget",
+    "HARD_MAX_BLOB_BYTES",
+    "HARD_MAX_BRANCHES_PER_NODE",
+    "HARD_MAX_DEPTH",
+    "HARD_MAX_FRONTIER",
+    "HARD_MAX_NODES_VISITED",
+    "HARD_MAX_OUTPUT_BYTES",
+    "HARD_MAX_RAW_RECIPES",
+    "HARD_MAX_RECIPES",
+    "HARD_MAX_TOTAL_BRANCHES",
+    "HARD_MAX_WORK_BYTES",
+    "RemoteConfigCandidate",
+]

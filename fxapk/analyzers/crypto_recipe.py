@@ -28,15 +28,20 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import logging
 import posixpath
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.analyzers._common import truncate as _short
 from fxapk.core.models import (
+    FINDING_KIND_INFERENCE,
     AnalyzerResult,
     Confidence,
     Evidence,
@@ -48,6 +53,7 @@ from fxapk.core.models import (
 from fxapk.core.registry import BaseAnalyzer, load_rules
 
 if TYPE_CHECKING:
+    from fxapk.core.jadx_sources import VerifiedRecipeSources
     from fxapk.core.context import AnalysisContext
 
 logger = logging.getLogger(__name__)
@@ -61,12 +67,111 @@ _MAX_FILES = 3000
 #: 单 JS/HTML 扫描字节上限：合法配置 bundle 远小于此；超此只扫前 _MAX_SCAN_BYTES（防巨型/炸弹文件把
 #: utf-8 解码 + 全文正则打爆内存/CPU）。配置串通常在文件靠前的 crypto 调用附近，截断对合法样本近乎无损。
 _MAX_SCAN_BYTES = 64 * 1024 * 1024
+#: Java/Kotlin 源码单文件与总入站硬帽（超限直接跳过，绝不截断或做有损 UTF-8 解码）。
+_MAX_JAVA_SOURCE_BYTES = 1 * 1024 * 1024
+_MAX_JAVA_TOTAL_BYTES = 16 * 1024 * 1024
+_MAX_JADX_RAW_KEYS = _MAX_FILES * 4
+_MAX_HEADER_SCAN_CHARS = 4096
 _DEFAULT_SNIPPET_MAX = 200
 
 _RN_BUNDLE_NAME = "index.android.bundle"
 
+# 聚合后保留的配方上限（与 config.models.HARD_MAX_RECIPES / appcrypto._MAX_RECIPES 一致）。
+_MAX_RECIPES = 8
+
+# Java/Kotlin 常量解析最大引用深度（防循环赋值/深链消耗）。
+_MAX_RESOLVE_DEPTH = 4
+
 # Finding id（稳定，供报告/测试引用）。
 FINDING_RECIPE = "CRYPTO-RECIPE-AES"
+
+_VALID_AES_KEY_LENGTHS: frozenset[int] = frozenset({16, 24, 32})
+_VALID_GCM_TAG_BITS: frozenset[int] = frozenset({96, 104, 112, 120, 128})
+_JAVA_AES_MODES: frozenset[str] = frozenset({"ECB", "CBC", "GCM"})
+_JAVA_NON_GCM_PADDINGS: dict[str, str] = {
+    "pkcs5padding": "PKCS5Padding",
+    "pkcs7padding": "PKCS7Padding",
+    "nopadding": "NoPadding",
+}
+_JAVA_VALID_OPMODES: frozenset[str] = frozenset(
+    {
+        "1",
+        "2",
+        "Cipher.ENCRYPT_MODE",
+        "Cipher.DECRYPT_MODE",
+        "javax.crypto.Cipher.ENCRYPT_MODE",
+        "javax.crypto.Cipher.DECRYPT_MODE",
+    }
+)
+_JAVA_CHARSETS: dict[str, str] = {
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "us-ascii": "ascii",
+    "ascii": "ascii",
+    "iso-8859-1": "latin-1",
+    "iso8859_1": "latin-1",
+    "latin1": "latin-1",
+}
+_JAVA_CHARSET_CONSTANTS: dict[str, str] = {
+    "StandardCharsets.UTF_8": "utf-8",
+    "java.nio.charset.StandardCharsets.UTF_8": "utf-8",
+    "StandardCharsets.US_ASCII": "ascii",
+    "java.nio.charset.StandardCharsets.US_ASCII": "ascii",
+    "StandardCharsets.ISO_8859_1": "latin-1",
+    "java.nio.charset.StandardCharsets.ISO_8859_1": "latin-1",
+    "Charsets.UTF_8": "utf-8",
+    "kotlin.text.Charsets.UTF_8": "utf-8",
+    "Charsets.US_ASCII": "ascii",
+    "kotlin.text.Charsets.US_ASCII": "ascii",
+    "Charsets.ISO_8859_1": "latin-1",
+    "kotlin.text.Charsets.ISO_8859_1": "latin-1",
+}
+_ANDROID_BASE64_STD_FLAGS: frozenset[str] = frozenset(
+    {
+        "0",
+        "2",
+        "Base64.DEFAULT",
+        "Base64.NO_WRAP",
+        "android.util.Base64.DEFAULT",
+        "android.util.Base64.NO_WRAP",
+    }
+)
+_JAVA_TYPE_HEADER_RE = re.compile(r"(?<!\.)\b(?:class|interface|enum|record|object)\b")
+_JAVA_CONTROL_HEADER_RE = re.compile(
+    r"(?:^|[;{}])\s*(?:try|catch|finally|if|else|for|while|do|switch|synchronized|when)\b|->"
+)
+_JAVA_CIPHER_GET_INSTANCE_RE = re.compile(
+    r"(?<![.\w$])(?P<fqn>javax\s*\.\s*crypto\s*\.\s*)?Cipher\s*\.\s*getInstance\s*\("
+)
+_JAVA_LHS_ASSIGN_RE = re.compile(
+    r"(?:^|[;{}])[^;{}]*?(?<![.\w$])(?P<var>[A-Za-z_$][\w$]*)"
+    r"(?:\s*:\s*[A-Za-z0-9_$.<>?\[\]]+)?\s*=\s*$"
+)
+_JAVA_SECRET_KEY_SPEC_RE = re.compile(
+    r"^(?P<new>new\s+)?(?P<fqn>javax\s*\.\s*crypto\s*\.\s*spec\s*\.\s*)?SecretKeySpec\s*\("
+)
+_JAVA_IV_SPEC_RE = re.compile(
+    r"^(?P<new>new\s+)?(?P<fqn>javax\s*\.\s*crypto\s*\.\s*spec\s*\.\s*)?IvParameterSpec\s*\("
+)
+_JAVA_GCM_SPEC_RE = re.compile(
+    r"^(?P<new>new\s+)?(?P<fqn>javax\s*\.\s*crypto\s*\.\s*spec\s*\.\s*)?GCMParameterSpec\s*\("
+)
+_JAVA_BYTE_ARRAY_NEW_RE = re.compile(r"^new\s+byte\s*\[\s*\]\s*\{")
+_ANDROID_BASE64_DECODE_RE = re.compile(
+    r"^(?P<fqn>android\s*\.\s*util\s*\.\s*)?Base64\s*\.\s*decode\s*\("
+)
+_JAVA_BASE64_DECODE_RE = re.compile(
+    r"^(?P<fqn>java\s*\.\s*util\s*\.\s*)?Base64\s*\.\s*getDecoder\s*\(\s*\)\s*\.\s*decode\s*\("
+)
+_JAVA_CHARSET_FOR_NAME_RE = re.compile(
+    r"^(?P<fqn>java\s*\.\s*nio\s*\.\s*charset\s*\.\s*)?Charset\s*\.\s*forName\s*\("
+)
+_IDENT_RE = re.compile(r"^[A-Za-z_$][\w$]*$")
+_INT_LITERAL_RE = re.compile(
+    r"(?:(?P<sign>[+-])\s*)?(?:0[xX](?P<hex>[0-9a-fA-F](?:[0-9a-fA-F_]*[0-9a-fA-F])?)"
+    r"|(?P<dec>[0-9](?:[0-9_]*[0-9])?))"
+)
+_KOTLIN_INTERP_RE = re.compile(r"(?<!\\)\$(?:[A-Za-z_\{])")
 
 # ---------------------------------------------------------------------------
 # 内置兜底（规则缺失时用）
@@ -168,18 +273,30 @@ class _Rules:
 
 @dataclass
 class _RecipeCandidate:
-    """单文件聚合出的配方候选。"""
+    """单文件/单调用点聚合出的配方候选。"""
 
     algo: str = ""
     mode: str = ""
     padding: str = ""
     key: str = ""
-    key_encoding: str = ""  # utf8|hex
-    iv_derive: str = ""  # md5(key+ts)[:16]|fixed|same_as_key
+    key_encoding: str = ""  # utf8|hex|base64
+    iv_derive: str = ""  # md5(key+ts)[:16]|fixed|same_as_key|none|unknown
     iv_value: str | None = None
+    iv_encoding: str | None = None  # None|utf8|hex|base64
+    gcm_tag_bits: int = 128
+    aad: str | None = None
+    payload_encoding: str = "base64"
+    origin: str = "cryptojs"  # cryptojs|javax.crypto.Cipher
+    evidence_source: str = "js"  # js|java|kotlin|jadx
+    source_digest: str | None = None
+    equivalent_sources: set[str] = field(default_factory=set)
     envelope_fields: list[str] = field(default_factory=list)
     source: str = ""
     crypto_call_snippet: str = ""
+    call_offset: int = 0
+    opmode: str = ""
+    key_bytes: bytes = b""
+    iv_bytes: bytes = b""
 
     def is_usable(self) -> bool:
         """至少要有算法 + key（否则无法据此解密，不产配方）。"""
@@ -187,7 +304,7 @@ class _RecipeCandidate:
 
 
 class CryptoRecipeAnalyzer(BaseAnalyzer):
-    """从打包 JS 反查应用层加密配方（算法/key/iv 推导/信封字段）。"""
+    """从打包 JS 及已有 Java/Kotlin 源码静态提取应用层加密配方（算法/key/iv/信封字段）。"""
 
     name: str = "crypto_recipe"
     meta_key_categories = {
@@ -200,6 +317,9 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
+        from fxapk.core.jadx_sources import current_recipe_sources
+
+        verified_jadx = current_recipe_sources(ctx)
         rules = self._load_rules()
 
         try:
@@ -210,39 +330,111 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
 
         targets = self._collect_targets(all_files)
 
-        best: _RecipeCandidate | None = None
+        candidates: list[_RecipeCandidate] = []
         scanned = 0
+        js_scanned = 0
+        java_bytes_used = 0
+        java_attempts = 0
+        scanned_paths: set[str] = set()
         for path in targets:
-            if scanned >= _MAX_FILES:
-                logger.warning("[%s] JS 文件数超过上限 %d，截断扫描", self.name, _MAX_FILES)
-                break
-            text = self._read_text(ctx, path)
-            if text is None:
-                continue
-            scanned += 1
-            try:
-                cand = self._scan_file(text, path, rules)
-            except Exception:  # noqa: BLE001 — 单文件失败不影响其余
-                logger.exception("[%s] 扫描 JS 文件失败，跳过：%s", self.name, path)
-                continue
-            if cand is not None and cand.is_usable():
-                best = self._prefer(best, cand)
+            if self._is_js_target(path):
+                if js_scanned >= _MAX_FILES:
+                    continue
+                text = self._read_text(ctx, path)
+                if text is None:
+                    continue
+                scanned += 1
+                js_scanned += 1
+                scanned_paths.add(path)
+                try:
+                    cand = self._scan_file(text, path, rules)
+                except Exception:  # noqa: BLE001 — 单文件失败不影响其余
+                    logger.exception("[%s] 扫描 JS 文件失败，跳过：%s", self.name, path)
+                    continue
+                if cand is not None and cand.is_usable():
+                    candidates.append(cand)
+            elif self._is_java_kotlin_target(path):
+                if java_attempts >= _MAX_FILES:
+                    continue  # Preserve legacy JS selection; cap rejected Java inputs separately.
+                java_attempts += 1
+                remaining_java = _MAX_JAVA_TOTAL_BYTES - java_bytes_used
+                if remaining_java <= 0:
+                    continue
+                text, byte_len = self._read_java_source(
+                    ctx, path, max_bytes=min(_MAX_JAVA_SOURCE_BYTES, remaining_java)
+                )
+                java_bytes_used += byte_len
+                if text is None:
+                    continue
+                scanned += 1
+                scanned_paths.add(path)
+                try:
+                    found = self._scan_java_kotlin(text, path, rules)
+                    if found:
+                        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                        for candidate in found:
+                            candidate.source_digest = digest
+                except Exception:  # noqa: BLE001 — 单文件失败不影响其余
+                    logger.warning("[%s] 扫描 Java/Kotlin 文件失败，跳过：%s", self.name, _java_source_label(path))
+                    continue
+                candidates.extend(c for c in found if c.is_usable())
 
-        if best is not None:
-            result.leads.append(self._build_lead(best, rules))
-            result.findings.append(self._build_finding(best, rules))
-            result.meta["crypto_recipe"] = self._to_meta(best)
-            result.meta["crypto_recipe_count"] = 1
+        # 可选：读取上下文中已有的有界 JADX 源码映射（纯内存，不拉起外部反编译进程，绝不截断或有损解码）。
+        for src_path, src_text, byte_len in self._iter_structured_jadx_sources(
+            ctx,
+            verified_jadx,
+            set(),  # Verified JADX files and APK member paths are separate namespaces.
+            remaining_files=max(0, _MAX_FILES - java_attempts),
+            remaining_bytes=max(0, _MAX_JAVA_TOTAL_BYTES - java_bytes_used),
+        ):
+            java_bytes_used += byte_len
+            scanned += 1
+            scanned_paths.add(src_path)
+            try:
+                found = self._scan_java_kotlin(src_text, src_path, rules, evidence_source="jadx")
+                if verified_jadx is not None:
+                    for candidate in found:
+                        candidate.source_digest = verified_jadx.file_hashes[src_path]
+            except Exception:  # noqa: BLE001 — 单文件失败不影响其余
+                logger.warning("[%s] 扫描结构化 JADX 源码失败，跳过：%s", self.name, _java_source_label(src_path))
+                continue
+            candidates.extend(c for c in found if c.is_usable())
+
+        ranked = self._rank_and_dedup(candidates)
+
+        if ranked:
+            top = ranked[0]
+            for cand in ranked:
+                if cand.origin != "cryptojs" or cand is top:
+                    result.leads.append(self._build_lead(cand, rules))
+            result.findings.append(self._build_finding_for_recipes(ranked, rules))
+            recipe_dicts = [self._to_meta(cand) for cand in ranked]
+            for candidate, record in zip(ranked, recipe_dicts, strict=True):
+                # Additional heuristic hits are review observations. Preserve only
+                # the previously supported primary CryptoJS fast path.
+                if candidate is not top:
+                    record["decode_eligible"] = False
+                origins = _candidate_origins(candidate)
+                if len(origins) > 1:
+                    record["source_attribution_incomplete"] = True
+            top_meta = dict(recipe_dicts[0])
+            top_meta["recipes"] = recipe_dicts
+            retained_ids = {_candidate_dedup_key(candidate) for candidate in ranked}
+            if any(_candidate_dedup_key(candidate) not in retained_ids for candidate in candidates):
+                top_meta["recipes_reporting_truncated"] = True
+            result.meta["crypto_recipe"] = top_meta
+            result.meta["crypto_recipe_count"] = len(recipe_dicts)
             logger.info(
-                "[%s] 提取到加密配方：%s-%s/%s key(%s,%dB) iv=%s 来源=%s",
+                "[%s] 提取到 %d 条加密配方（主配方：%s-%s/%s key(%s,%dB) iv=%s 来源=%s）",
                 self.name,
-                best.algo,
-                best.mode or "?",
-                best.padding or "?",
-                best.key_encoding or "?",
-                len(best.key),
-                best.iv_derive or "?",
-                best.source,
+                len(recipe_dicts),
+                top.algo,
+                top.mode or "?",
+                top.padding or "?",
+                top.key_encoding or "?",
+                len(top.key_bytes) if top.key_bytes else len(top.key),
+                top.iv_derive or "?",
+                top.source if top.origin == "cryptojs" else _java_source_label(top.source),
             )
         else:
             logger.info("[%s] 扫描 %d 文件，未发现应用层加密配方", self.name, scanned)
@@ -251,7 +443,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         return result
 
     # ------------------------------------------------------------------
-    # 目标文件收集（复用 js_bundle 口径）
+    # 目标文件收集（JS 复用 js_bundle 口径 + 已有 Java/Kotlin 源码）
     # ------------------------------------------------------------------
 
     def _collect_targets(self, files: list[str]) -> list[str]:
@@ -266,7 +458,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         return out
 
     @staticmethod
-    def _is_target(path: str) -> bool:
+    def _is_js_target(path: str) -> bool:
         low = path.replace("\\", "/").lower()
         base = posixpath.basename(low)
         if base == _RN_BUNDLE_NAME:
@@ -275,6 +467,202 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         if not in_scope:
             return False
         return low.endswith(".js") or low.endswith(".html") or low.endswith(".htm")
+
+    @staticmethod
+    def _is_java_kotlin_target(path: str) -> bool:
+        low = path.replace("\\", "/").lower()
+        return low.endswith(".java") or low.endswith(".kt")
+
+    @staticmethod
+    def _is_target(path: str) -> bool:
+        return (
+            CryptoRecipeAnalyzer._is_js_target(path)
+            or CryptoRecipeAnalyzer._is_java_kotlin_target(path)
+        )
+
+    def _iter_structured_jadx_sources(
+        self,
+        ctx: "AnalysisContext",
+        verified_jadx: "VerifiedRecipeSources | None",
+        already_scanned: set[str],
+        *,
+        remaining_files: int,
+        remaining_bytes: int,
+    ) -> Iterator[tuple[str, str, int]]:
+        """有界惰性读取 ctx.jadx_sources 中的 .java/.kt 源码（严格 UTF-8、不截断、不认非 JADX 键）。"""
+        if remaining_files <= 0 or remaining_bytes <= 0:
+            return
+        from fxapk.core.jadx_sources import VerifiedRecipeSources
+
+        if not isinstance(verified_jadx, VerifiedRecipeSources) or verified_jadx.sample_sha256 != getattr(ctx, "sample_sha256", None):
+            return
+        mapping = verified_jadx.sources
+        file_hashes = verified_jadx.file_hashes
+        raw_keys: list[str] = []
+        inspected = 0
+        for key in mapping.keys():
+            if inspected >= _MAX_JADX_RAW_KEYS:
+                logger.warning(
+                    "[%s] jadx_sources 条目数超过上限 %d，截断检视",
+                    self.name,
+                    _MAX_JADX_RAW_KEYS,
+                )
+                break
+            inspected += 1
+            if (
+                isinstance(key, str)
+                and key
+                and len(key) <= 1024
+                and key not in already_scanned
+                and key in file_hashes
+                and self._is_java_kotlin_target(key)
+            ):
+                raw_keys.append(key)
+        raw_keys.sort()
+
+        yielded = 0
+        bytes_left = remaining_bytes
+        for path in raw_keys:
+            if yielded >= remaining_files or bytes_left <= 0:
+                break
+            raw = mapping.get(path)
+            if isinstance(raw, str):
+                worst_bytes = 4 * len(raw)
+                if worst_bytes > min(_MAX_JAVA_SOURCE_BYTES, bytes_left):
+                    continue
+                bytes_left -= worst_bytes
+                try:
+                    raw = raw.encode("utf-8", errors="strict")
+                except UnicodeEncodeError:
+                    continue
+            elif isinstance(raw, (bytes, bytearray)):
+                if len(raw) > min(_MAX_JAVA_SOURCE_BYTES, bytes_left):
+                    continue
+            text, byte_len = self._decode_java_source_strict(
+                raw, path, max_bytes=min(_MAX_JAVA_SOURCE_BYTES, bytes_left)
+            )
+            bytes_left -= byte_len
+            if text is None:
+                continue
+            expected = file_hashes[path]
+            source_bytes = text.encode("utf-8") if isinstance(raw, str) else raw
+            if (
+                not isinstance(source_bytes, (bytes, bytearray)) or not isinstance(expected, str)
+                or hashlib.sha256(source_bytes).hexdigest() != expected
+            ):
+                continue
+            yielded += 1
+            yield (path, text, byte_len)
+
+    def _read_java_source(
+        self, ctx: "AnalysisContext", path: str, *, max_bytes: int
+    ) -> tuple[str | None, int]:
+        """有界读取 APK 内 Java/Kotlin 源码：解码前先验大小，超限或非严格 UTF-8 直接跳过，绝不截断。"""
+        if max_bytes <= 0:
+            return None, 0
+        declared_fn = getattr(ctx, "declared_size", None)
+        if callable(declared_fn):
+            try:
+                decl = declared_fn(path)
+            except Exception:  # noqa: BLE001 — declared_size 异常退回读后判长
+                decl = None
+            if isinstance(decl, int) and not isinstance(decl, bool):
+                if decl <= 0:
+                    return None, 0
+                if decl > max_bytes:
+                    logger.warning(
+                        "[%s] Java/Kotlin 源码声明大小 %d 字节超上限 %d，跳过：%s",
+                        self.name,
+                        decl,
+                        max_bytes,
+                        _java_source_label(path),
+                    )
+                    return None, 0
+
+        bounded_fn = getattr(ctx, "read_file_bounded", None)
+        raw: object = None
+        if callable(bounded_fn):
+            try:
+                bounded_res = bounded_fn(path, max_bytes)
+            except Exception:  # noqa: BLE001 — 单文件读取失败不影响其余
+                return None, max_bytes
+            if isinstance(bounded_res, tuple) and len(bounded_res) == 2:
+                raw, reason = bounded_res
+                if raw is None:
+                    if reason:
+                        logger.warning(
+                            "[%s] Java/Kotlin 源码被有界读取拒收（%s），跳过：%s",
+                            self.name,
+                            "bounded_read_refused",
+                            _java_source_label(path),
+                        )
+                    return None, max_bytes
+            else:
+                return None, max_bytes
+        else:
+            # A compatibility reader cannot prove a bound before materializing.
+            return None, 0
+        if raw is None:
+            return None, max_bytes
+        if not isinstance(raw, (bytes, bytearray)):
+            logger.warning("[%s] read_file 返回非 bytes，跳过：%s", self.name, _java_source_label(path))
+            return None, 0
+        return self._decode_java_source_strict(raw, path, max_bytes=max_bytes)
+
+    def _decode_java_source_strict(
+        self, raw: object, path: str, *, max_bytes: int
+    ) -> tuple[str | None, int]:
+        """解码前校验上限并严格 UTF-8 解码，拒绝截断、代理项与 NUL 字节。"""
+        if max_bytes <= 0:
+            return None, 0
+        if isinstance(raw, str):
+            if not raw or len(raw) > max_bytes or "\x00" in raw:
+                if isinstance(raw, str) and len(raw) > max_bytes:
+                    logger.warning(
+                        "[%s] Java/Kotlin 源码 %d 字符超上限 %d，跳过：%s",
+                        self.name,
+                        len(raw),
+                        max_bytes,
+                        _java_source_label(path),
+                    )
+                return None, 0
+            try:
+                encoded = raw.encode("utf-8", errors="strict")
+            except UnicodeEncodeError:
+                logger.warning("[%s] Java/Kotlin 源码含非法 UTF-8 字符，跳过：%s", self.name, _java_source_label(path))
+                return None, 0
+            if len(encoded) > max_bytes:
+                logger.warning(
+                    "[%s] Java/Kotlin 源码 %d 字节超上限 %d，跳过：%s",
+                    self.name,
+                    len(encoded),
+                    max_bytes,
+                    _java_source_label(path),
+                )
+                return None, 0
+            return raw, len(encoded)
+        if isinstance(raw, (bytes, bytearray)):
+            if not raw:
+                return None, 0
+            if len(raw) > max_bytes:
+                logger.warning(
+                    "[%s] Java/Kotlin 源码 %d 字节超上限 %d，跳过：%s",
+                    self.name,
+                    len(raw),
+                    max_bytes,
+                    _java_source_label(path),
+                )
+                return None, 0
+            try:
+                text = bytes(raw).decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                logger.warning("[%s] Java/Kotlin 源码非合法 UTF-8，跳过：%s", self.name, _java_source_label(path))
+                return None, len(raw)
+            if "\x00" in text:
+                logger.warning("[%s] Java/Kotlin 源码含 NUL 字节，跳过：%s", self.name, _java_source_label(path))
+                return None, len(raw)
+            return text, len(raw)
+        return None, 0
 
     # ------------------------------------------------------------------
     # 单文件扫描 → 配方候选
@@ -296,8 +684,12 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             algo=algo,
             mode=mode,
             padding=padding,
+            payload_encoding="base64",
+            origin="cryptojs",
+            evidence_source="js",
             source=path,
             crypto_call_snippet=call_snippet,
+            call_offset=call_pos,
         )
 
         # 3) 硬编码 key + key_encoding（必须与 enc.parse / AES.crypt 上下文共现）。
@@ -305,16 +697,50 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         if key:
             cand.key = key
             cand.key_encoding = key_encoding or "utf8"
+            cand.key_bytes = _decode_key_bytes_quiet(cand.key, cand.key_encoding)
 
         # 4) iv 推导式。
         iv_derive, iv_value = self._find_iv_derive(text, key)
         cand.iv_derive = iv_derive
         cand.iv_value = iv_value
+        cand.iv_bytes = _decode_static_iv_bytes(
+            cand.algo,
+            cand.iv_derive,
+            cand.iv_value,
+            cand.iv_encoding or cand.key_encoding or "utf8",
+            cand.key_bytes,
+        )
 
         # 5) 信封字段（在加密调用附近窗口找对象字面量）。
         cand.envelope_fields = self._find_envelope_fields(text, call_pos)
 
         return cand
+
+    def _scan_java_kotlin(
+        self,
+        text: str,
+        path: str,
+        rules: _Rules,
+        *,
+        evidence_source: str | None = None,
+    ) -> list[_RecipeCandidate]:
+        """保守提取 Java/Kotlin 同调用点 javax.crypto.Cipher AES(ECB/CBC/GCM) 静态字面量配方。"""
+        if "Cipher" not in text or "getInstance" not in text or "init" not in text:
+            return []
+        is_kotlin = path.replace("\\", "/").lower().endswith(".kt")
+        if (
+            not is_kotlin and ('"""' in text or re.search(r"\\u+[0-9a-fA-F]{4}", text))
+        ) or (is_kotlin and text.count("/*") > 1):
+            # Unsupported lexical forms can move apparent Java/Kotlin tokens out of code.
+            return []
+        ev_source = evidence_source or ("kotlin" if is_kotlin else "java")
+        return _extract_java_kotlin_recipes(
+            text,
+            path,
+            is_kotlin=is_kotlin,
+            evidence_source=ev_source,
+            snippet_max=rules.snippet_max,
+        )
 
     def _find_crypto_call(
         self, text: str, rules: _Rules
@@ -493,23 +919,36 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         """多文件命中时择优：信息更全（有 mode + 信封字段 + iv）的优先。"""
         if best is None:
             return cand
+        return cand if _legacy_js_score(cand) > _legacy_js_score(best) else best
 
-        def score(c: _RecipeCandidate) -> int:
-            return (
-                (2 if c.mode else 0)
-                + (1 if c.padding else 0)
-                + (2 if c.envelope_fields else 0)
-                + (1 if c.iv_derive else 0)
-                + (1 if len(c.key) == 32 else 0)
-            )
+    @staticmethod
+    def _rank_and_dedup(candidates: list[_RecipeCandidate]) -> list[_RecipeCandidate]:
+        """确定性排序、语义去重并封顶至 _MAX_RECIPES（8）。
 
-        return cand if score(cand) > score(best) else best
+        传统 CryptoJS 配方始终排在 Java/Kotlin 配方之前，保留既有顶层 ``meta["crypto_recipe"]``
+        与旧 JS 行为；同源内按完整度、模式强度、密钥字节长及路径/偏移稳定排序。
+        """
+        ordered = sorted(candidates, key=_candidate_rank_key)
+        out: list[_RecipeCandidate] = []
+        seen: dict[tuple[Any, ...], _RecipeCandidate] = {}
+        for cand in ordered:
+            dedup = _candidate_dedup_key(cand)
+            retained = seen.get(dedup)
+            if retained is not None:
+                retained.equivalent_sources = set(sorted(_candidate_origins(retained) | _candidate_origins(cand))[:8])
+                continue
+            if len(out) < _MAX_RECIPES:
+                seen[dedup] = cand
+                out.append(cand)
+        return out
 
     # ------------------------------------------------------------------
     # 产出：Lead / Finding / meta
     # ------------------------------------------------------------------
 
     def _build_lead(self, cand: _RecipeCandidate, rules: _Rules) -> Lead:
+        if cand.origin == "javax.crypto.Cipher":
+            return self._build_java_lead(cand, rules)
         mode = cand.mode or "?"
         padding = cand.padding or "?"
         key_tail = cand.key[:4] + "…" + cand.key[-4:] if len(cand.key) >= 8 else cand.key
@@ -544,6 +983,47 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             notes=notes,
         )
 
+    def _build_java_lead(self, cand: _RecipeCandidate, rules: _Rules) -> Lead:
+        """构造 Java/Kotlin Cipher 配方线索：不泄露原始 key/IV/AAD，标注静态候选边界。"""
+        mode = cand.mode or "?"
+        padding = cand.padding or "?"
+        key_bytes = cand.key_bytes or _decode_key_bytes_quiet(cand.key, cand.key_encoding)
+        key_fp = hashlib.sha256(key_bytes).hexdigest()[:8]
+        iv_desc = cand.iv_derive or "unknown"
+        if cand.iv_derive == "fixed" and cand.iv_bytes:
+            iv_fp = hashlib.sha256(cand.iv_bytes).hexdigest()[:8]
+            iv_desc = f"fixed({len(cand.iv_bytes)}B,fp={iv_fp})"
+        tag_part = f" tag={cand.gcm_tag_bits}b" if mode == "GCM" else ""
+        aad_part = " aad=present" if cand.aad is not None else ""
+        value = (
+            f"{cand.algo}-{mode}/{padding} "
+            f"key({cand.key_encoding or '?'},{len(key_bytes)}B,fp={key_fp}) "
+            f"iv={iv_desc}{tag_part}{aad_part}"
+        )
+        notes = (
+            "自 Java/Kotlin 同调用点 javax.crypto.Cipher 静态提取的字面量配方候选"
+            "（仅静态代码观测，未经运行时流量实证；具体密钥/IV 仅留存于本地 report.json meta）。"
+        )
+        return Lead(
+            category=LeadCategory.CRYPTO_RECIPE,
+            value=value,
+            subject=None,
+            where_to_request="（静态解密配方候选，非调证对象）用于本地离线核验配置或密文载荷",
+            evidence_to_obtain=[
+                "在本地离线环境中用该候选配方尝试解密已获授权的配置或抓包载荷，核验其是否与目标业务流量匹配",
+            ],
+            confidence=Confidence.MEDIUM,
+            advice="待核",
+            source_refs=[
+                Evidence(
+                    source=cand.evidence_source or "java",
+                    location=_java_source_label(cand.source),
+                    snippet=_short(cand.crypto_call_snippet, rules.snippet_max),
+                )
+            ],
+            notes=notes,
+        )
+
     def _build_finding(self, cand: _RecipeCandidate, rules: _Rules) -> Finding:
         """额外产 Finding 记录硬编码 key 本身（与 js_bundle 的 JS-HARDCODED-AES-KEY 互补：
         这里是从加密调用上下文反查，能抓到裸常量赋值 wl="…"）。"""
@@ -572,9 +1052,83 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             references=["CWE-798", "CWE-321"],
         )
 
+    def _build_finding_for_recipes(
+        self, ranked: list[_RecipeCandidate], rules: _Rules
+    ) -> Finding:
+        """为排序去重后的配方集生成单条聚合 Finding（单条旧 JS 配方保持逐字一致）。"""
+        if len(ranked) == 1 and ranked[0].origin == "cryptojs":
+            return self._build_finding(ranked[0], rules)
+        evidences = [
+            Evidence(
+                source=cand.evidence_source or ("js" if cand.origin == "cryptojs" else "java"),
+                location=cand.source if cand.origin == "cryptojs" else _java_source_label(cand.source),
+                snippet=_short(cand.crypto_call_snippet, rules.snippet_max),
+            )
+            for cand in ranked
+            if cand.origin != "cryptojs" or cand is ranked[0]
+        ]
+        top = ranked[0]
+        has_js = any(c.origin == "cryptojs" for c in ranked)
+        has_java = any(c.origin == "javax.crypto.Cipher" for c in ranked)
+        if has_js and not has_java:
+            finding = self._build_finding(top, rules)
+            finding.evidences = evidences
+            return finding
+        source_desc = "JS 与 Java/Kotlin" if (has_js and has_java) else "Java/Kotlin javax.crypto.Cipher"
+        top_key_len = len(top.key_bytes) if top.key_bytes else len(top.key)
+        return Finding(
+            id=FINDING_RECIPE,
+            title="应用层加密配方（静态字面量 AES 密钥候选）",
+            severity=Severity.HIGH,
+            category="crypto",
+            description=(
+                f"在 {source_desc} 中静态提取到 {len(ranked)} 条加密配方候选"
+                f"（主配方：{top.algo}-{top.mode or '?'}/{top.padding or '?'}，"
+                f"key 编码 {top.key_encoding or '?'}，{top_key_len} 字节，"
+                f"iv={top.iv_derive or '?'}）。原始密钥与 IV 仅写入本地 report.json meta，"
+                "需结合离线配置或抓包载荷核验实际业务用途。"
+            ),
+            recommendation=(
+                "研判：在本地受控环境下用 meta.crypto_recipe 中的显式配方尝试解密已授权获取的"
+                "配置对象或密文载荷，核实后再关联接口契约与基础设施。"
+            ),
+            evidences=evidences,
+            references=["CWE-798", "CWE-321"],
+            confidence=Confidence.HIGH if has_js else Confidence.MEDIUM,
+            kind=FINDING_KIND_INFERENCE,
+        )
+
     @staticmethod
-    def _to_meta(cand: _RecipeCandidate) -> dict:
-        """结构化配方落 meta，供 C5b（appcrypto.CryptoRecipe.from_meta）自动解密。"""
+    def _to_meta(cand: _RecipeCandidate) -> dict[str, Any]:
+        """结构化配方落 meta，供 C5b（appcrypto.CryptoRecipe.from_meta / recipes_from_meta）自动解密。"""
+        if cand.origin == "javax.crypto.Cipher":
+            item: dict[str, Any] = {
+                "algo": cand.algo,
+                "mode": cand.mode,
+                "padding": cand.padding,
+                "segment_size": 128,
+                "key": cand.key,
+                "key_encoding": cand.key_encoding,
+                "iv_derive": cand.iv_derive,
+                "iv_value": cand.iv_value,
+                "iv_encoding": cand.iv_encoding,
+                "payload_encoding": cand.payload_encoding or "auto",
+                "origin": "javax.crypto.Cipher",
+                "source": cand.source,
+                "source_kind": "verified_jadx" if cand.evidence_source == "jadx" else "apk_source",
+                # A verified source snapshot is a static observation, not proof
+                # of target-language call binding or authority to decrypt.
+                "decode_eligible": False,
+            }
+            if cand.source_digest is not None:
+                item["source_sha256"] = cand.source_digest
+                item["source_call_offset"] = cand.call_offset
+                item["source_call_offset_unit"] = "unicode_codepoint"
+            if cand.mode == "GCM":
+                item["gcm_tag_bits"] = cand.gcm_tag_bits
+                if cand.aad is not None:
+                    item["aad"] = cand.aad
+            return item
         return {
             "algo": cand.algo,
             "mode": cand.mode or "CFB",
@@ -588,6 +1142,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             "iv_value": cand.iv_value,
             "envelope_fields": list(cand.envelope_fields) or ["data", "timestamp"],
             "payload_encoding": "base64",  # 裸 base64（无 Salted__ 前缀）；C5b auto 兜底也试 hex。
+            "origin": "cryptojs",
             "source": cand.source,
         }
 
@@ -671,3 +1226,2171 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
 def _aes_len_rank(n: int) -> int:
     """AES key 长度优先级（32 最优，其次 24/16）。非典型长度排最后。"""
     return {32: 3, 24: 2, 16: 1}.get(n, 0)
+
+
+# ---------------------------------------------------------------------------
+# 排序、语义去重与编码辅助
+# ---------------------------------------------------------------------------
+
+_STRICT_HEX_RE = re.compile(r"^[0-9A-Fa-f]+$")
+_JAVA_MODE_RANK: dict[str, int] = {"GCM": 0, "CBC": 1, "ECB": 2}
+_JAVA_PAD_RANK: dict[str, int] = {"NoPadding": 0, "PKCS5Padding": 1, "PKCS7Padding": 2}
+
+
+def _normalize_padding_key(padding: str) -> str:
+    low = (padding or "").strip().lower()
+    if low in ("pkcs7", "pkcs5", "pkcs7padding", "pkcs5padding"):
+        return "pkcs7"
+    if low in ("nopadding", "none", ""):
+        return "nopadding"
+    return low
+
+
+def _decode_key_bytes_quiet(key: str, encoding: str) -> bytes:
+    raw = key or ""
+    if not raw:
+        return b""
+    enc = (encoding or "utf8").lower()
+    if enc == "hex":
+        if len(raw) % 2 == 0 and _STRICT_HEX_RE.fullmatch(raw) is not None:
+            try:
+                return bytes.fromhex(raw)
+            except ValueError:
+                return b""
+        return b""
+    if enc == "base64":
+        decoded = _strict_b64_decode(raw)
+        return decoded if decoded is not None else b""
+    if enc == "utf8":
+        return raw.encode("utf-8")
+    return b""
+
+
+def _strict_b64_decode(raw: str) -> bytes | None:
+    cleaned = raw.replace("\r", "").replace("\n", "")
+    if not cleaned or len(cleaned) % 4 != 0:
+        return None
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if base64.b64encode(decoded).decode("ascii") != cleaned:
+        return None
+    return decoded
+
+
+def _decode_static_iv_bytes(
+    algo: str,
+    iv_derive: str,
+    iv_value: str | None,
+    iv_encoding: str,
+    key_bytes: bytes,
+) -> bytes:
+    derive = (iv_derive or "").lower()
+    if derive == "fixed":
+        if not iv_value:
+            return b""
+        return _decode_key_bytes_quiet(iv_value, iv_encoding)
+    if derive == "same_as_key":
+        block = 8 if algo.upper() in ("DES", "3DES", "TRIPLEDES", "DES3") else 16
+        return key_bytes[:block]
+    return b""
+
+
+def _legacy_js_score(c: _RecipeCandidate) -> int:
+    return (
+        (2 if c.mode else 0)
+        + (1 if c.padding else 0)
+        + (2 if c.envelope_fields else 0)
+        + (1 if c.iv_derive and c.iv_derive != "unknown" else 0)
+        + (1 if len(c.key) == 32 else 0)
+    )
+
+
+def _java_source_label(path: str) -> str:
+    digest = hashlib.sha256(path.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return f"java-source:{digest}"
+
+
+def _candidate_origins(cand: _RecipeCandidate) -> set[str]:
+    location = f"{cand.evidence_source}:{cand.source}:{cand.call_offset}"
+    return cand.equivalent_sources | {hashlib.sha256(location.encode("utf-8", errors="surrogatepass")).hexdigest()}
+
+
+def _candidate_dedup_key(cand: _RecipeCandidate) -> tuple[Any, ...]:
+    mode_up = (cand.mode or ("CFB" if cand.origin == "cryptojs" else "")).upper()
+    pad = cand.padding or ("Pkcs7" if cand.origin == "cryptojs" else "")
+    key_enc = cand.key_encoding or "utf8"
+    key_bytes = cand.key_bytes or _decode_key_bytes_quiet(cand.key, key_enc)
+    iv_derive = (cand.iv_derive or "unknown").lower()
+    iv_bytes = cand.iv_bytes or _decode_static_iv_bytes(
+        cand.algo,
+        iv_derive,
+        cand.iv_value,
+        cand.iv_encoding or key_enc,
+        key_bytes,
+    )
+    payload_enc = (cand.payload_encoding or "base64").lower()
+    return (
+        (cand.algo or "").upper(),
+        mode_up,
+        _normalize_padding_key(pad),
+        128 if mode_up.startswith("CFB") else 0,
+        key_bytes,
+        iv_derive,
+        hashlib.sha256(cand.key.encode("utf-8")).digest() if iv_derive == "md5(key+ts)[:16]" else b"",
+        iv_bytes,
+        cand.gcm_tag_bits if mode_up == "GCM" else 0,
+        cand.aad or "",
+        payload_enc,
+    )
+
+
+def _candidate_rank_key(cand: _RecipeCandidate) -> tuple[Any, ...]:
+    source_norm = cand.source.replace("\\", "/")
+    key_enc = cand.key_encoding or "utf8"
+    key_bytes = cand.key_bytes or _decode_key_bytes_quiet(cand.key, key_enc)
+    iv_bytes = cand.iv_bytes or _decode_static_iv_bytes(
+        cand.algo,
+        cand.iv_derive or "unknown",
+        cand.iv_value,
+        cand.iv_encoding or key_enc,
+        key_bytes,
+    )
+    if cand.origin == "cryptojs":
+        # Python's stable sort preserves the singular recipe's legacy scan-order tie-break.
+        return (0, -_legacy_js_score(cand))
+    return (
+        1,
+        0 if cand.evidence_source == "jadx" else 1,
+        _JAVA_MODE_RANK.get(cand.mode.upper(), 9),
+        -_aes_len_rank(len(key_bytes)),
+        _JAVA_PAD_RANK.get(cand.padding, 9),
+        -(cand.gcm_tag_bits if cand.mode.upper() == "GCM" else 0),
+        source_norm,
+        cand.call_offset,
+        cand.algo,
+        cand.mode,
+        cand.padding,
+        key_bytes.hex(),
+        cand.iv_derive,
+        iv_bytes.hex(),
+        cand.aad or "",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Java / Kotlin javax.crypto.Cipher 同调用点静态字面量提取
+# ---------------------------------------------------------------------------
+
+_JAVA_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char",
+        "class", "const", "continue", "default", "do", "double", "else", "enum",
+        "extends", "false", "final", "finally", "float", "for", "fun", "goto", "if",
+        "implements", "import", "in", "instanceof", "int", "interface", "is", "long",
+        "native", "new", "null", "object", "override", "package", "private",
+        "protected", "public", "record", "return", "short", "static", "strictfp",
+        "super", "switch", "synchronized", "this", "throw", "throws", "transient",
+        "true", "try", "val", "var", "void", "volatile", "when", "while",
+    }
+)
+_JAVA_TYPE_NAME_RE = re.compile(
+    r"(?<!\.)\b(?:class|interface|enum|record|object)\s+(?P<name>[A-Za-z_$][\w$]*)"
+)
+_JAVA_COMPANION_RE = re.compile(r"\bcompanion\s+object\b")
+_JAVA_INIT_CALL_RE = re.compile(r"(?<![.\w$])(?P<recv>[A-Za-z_$][\w$]*)\s*\.\s*init\s*\(")
+_JAVA_THIS_LHS_RE = re.compile(r"(?:^|[;{},])\s*this\s*\.\s*(?P<var>[A-Za-z_$][\w$]*)\s*=\s*$")
+_JAVA_BARE_LHS_RE = re.compile(r"(?:^|[;{},])\s*(?P<var>[A-Za-z_$][\w$]*)\s*=\s*$")
+_JAVA_COMPOUND_LHS_RE = re.compile(
+    r"(?:^|[;{},])[^;{},]*?(?P<this>this\s*\.\s*)?(?<![.\w$])(?P<var>[A-Za-z_$][\w$]*)\s*$"
+)
+_JAVA_BYTE_CAST_RE = re.compile(r"^\(\s*byte\s*\)\s*")
+_KOTLIN_TO_BYTE_RE = re.compile(r"\.\s*toByte\s*\(\s*\)\s*$")
+_JAVA_BYTES_METHOD_RE = re.compile(
+    r"\.\s*(?P<method>getBytes|toByteArray|encodeToByteArray)\s*$"
+)
+_KOTLIN_APPLY_RE = re.compile(r"^\s*\.\s*(?P<fn>apply|also)\s*\{")
+_KOTLIN_BARE_INIT_RE = re.compile(r"(?<![.\w$])init\s*\(")
+_KOTLIN_LAMBDA_PARAM_RE = re.compile(r"^\s*(?P<param>[A-Za-z_$][\w$]*)\s*->")
+_QUALIFIED_FIELD_RE = re.compile(
+    r"^(?P<owner>[A-Za-z_$][\w$]*)\s*\.\s*(?P<var>[A-Za-z_$][\w$]*)$"
+)
+_HEX4_RE = re.compile(r"^[0-9a-fA-F]{4}$")
+
+
+_KOTLIN_SCOPE_FN_RE = re.compile(r"\.\s*(?:apply|also|let|run)\s*$")
+_KOTLIN_EXPLICIT_LAMBDA_PARAMS_RE = re.compile(
+    r"^\s*(?P<params>[A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\s*->"
+)
+_JAVA_LOOP_HEADER_RE = re.compile(r"(?:^|[;{}])\s*(?:for|while|do)\b")
+_JAVA_BARE_FUN_RE = re.compile(r"(?:^|[;{}])\s*(?:(?:public|private|protected|internal|inline|suspend|override|open|final|tailrec|operator|infix)\s+)*fun\b")
+_MAX_AST_DEPTH = 12
+
+
+@dataclass(frozen=True)
+class _JavaScope:
+    idx: int
+    parent: int | None
+    kind: str  # file|type|method|control
+    open_idx: int
+    close_idx: int
+    name: str
+    params: frozenset[str] = frozenset()
+    is_companion: bool = False
+    is_loop: bool = False
+
+
+@dataclass(frozen=True)
+class _JavaAssign:
+    var: str
+    pos: int
+    scope_idx: int
+    rhs_start: int
+    rhs_end: int
+    is_mutation: bool = False
+    is_bare_reassign: bool = False
+    is_this_field: bool = False
+
+
+def _mask_java_kotlin(text: str, *, is_kotlin: bool) -> str:
+    """等长掩码：注释与字符串/字符字面量内容置空，保留定界符与换行以对齐下标。"""
+    chars = list(text)
+    n = len(chars)
+    i = 0
+    while i < n:
+        ch = chars[i]
+        if ch == "/" and i + 1 < n and chars[i + 1] == "/":
+            chars[i] = " "
+            chars[i + 1] = " "
+            i += 2
+            while i < n and chars[i] not in "\r\n":
+                chars[i] = " "
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and chars[i + 1] == "*":
+            chars[i] = " "
+            chars[i + 1] = " "
+            i += 2
+            while i < n:
+                if chars[i] == "*" and i + 1 < n and chars[i + 1] == "/":
+                    chars[i] = " "
+                    chars[i + 1] = " "
+                    i += 2
+                    break
+                if chars[i] != "\n":
+                    chars[i] = " "
+                i += 1
+            continue
+        if is_kotlin and ch == '"' and i + 2 < n and chars[i + 1] == '"' and chars[i + 2] == '"':
+            i += 3
+            while i < n:
+                if chars[i] == '"' and i + 2 < n and chars[i + 1] == '"' and chars[i + 2] == '"':
+                    while i + 3 < n and chars[i + 3] == '"':
+                        chars[i] = " "
+                        i += 1
+                    i += 3
+                    break
+                if chars[i] != "\n":
+                    chars[i] = " "
+                i += 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n:
+                c = chars[i]
+                if c == "\n":
+                    break
+                if c == "\\" and i + 1 < n:
+                    chars[i] = " "
+                    if chars[i + 1] != "\n":
+                        chars[i + 1] = " "
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                chars[i] = " "
+                i += 1
+            continue
+        if ch == "'":
+            i += 1
+            while i < n:
+                c = chars[i]
+                if c == "\n":
+                    break
+                if c == "\\" and i + 1 < n:
+                    chars[i] = " "
+                    if chars[i + 1] != "\n":
+                        chars[i + 1] = " "
+                    i += 2
+                    continue
+                if c == "'":
+                    i += 1
+                    break
+                chars[i] = " "
+                i += 1
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _trim_span(masked: str, start: int, end: int) -> tuple[int, int]:
+    while start < end and masked[start].isspace():
+        start += 1
+    while end > start and masked[end - 1].isspace():
+        end -= 1
+    return start, end
+
+
+def _find_matching_delim(
+    masked: str, open_idx: int, open_ch: str, close_ch: str
+) -> int | None:
+    if open_idx < 0 or open_idx >= len(masked) or masked[open_idx] != open_ch:
+        return None
+    pairs = {"(": ")", "{": "}", "[": "]"}
+    closers = {")", "}", "]"}
+    stack: list[str] = [close_ch]
+    i = open_idx + 1
+    n = len(masked)
+    while i < n:
+        ch = masked[i]
+        expected = pairs.get(ch)
+        if expected is not None:
+            stack.append(expected)
+        elif ch in closers:
+            if not stack or stack[-1] != ch:
+                return None
+            stack.pop()
+            if not stack:
+                return i
+        i += 1
+    return None
+
+
+def _unwrap_parens(masked: str, start: int, end: int) -> tuple[int, int]:
+    start, end = _trim_span(masked, start, end)
+    for _ in range(16):
+        if end - start < 2 or masked[start] != "(" or masked[end - 1] != ")":
+            break
+        if end - start > 4096:
+            return start, start
+        close = _find_matching_delim(masked[start:end], 0, "(", ")")
+        if close != end - start - 1:
+            break
+        start, end = _trim_span(masked, start + 1, end - 1)
+    else:
+        if end - start >= 2 and masked[start] == "(" and masked[end - 1] == ")":
+            return start, start
+    return start, end
+
+
+def _split_top_level(
+    masked: str, start: int, end: int, sep: str, *, allow_trailing_empty: bool = False
+) -> list[tuple[int, int]] | None:
+    """在掩码片段上按顶层分隔符切分（忽略嵌套 ()/[]/{} 内分隔符）。"""
+    s0, e0 = _trim_span(masked, start, end)
+    if s0 >= e0:
+        return []
+    parts: list[tuple[int, int]] = []
+    depth_p = 0
+    depth_b = 0
+    depth_c = 0
+    cur = s0
+    i = s0
+    while i < e0:
+        ch = masked[i]
+        if ch == "(":
+            depth_p += 1
+        elif ch == ")":
+            depth_p -= 1
+            if depth_p < 0:
+                return None
+        elif ch == "[":
+            depth_b += 1
+        elif ch == "]":
+            depth_b -= 1
+            if depth_b < 0:
+                return None
+        elif ch == "{":
+            depth_c += 1
+        elif ch == "}":
+            depth_c -= 1
+            if depth_c < 0:
+                return None
+        elif ch == sep and depth_p == 0 and depth_b == 0 and depth_c == 0:
+            ps, pe = _trim_span(masked, cur, i)
+            if ps >= pe:
+                return None
+            parts.append((ps, pe))
+            cur = i + 1
+        i += 1
+    if depth_p != 0 or depth_b != 0 or depth_c != 0:
+        return None
+    ps, pe = _trim_span(masked, cur, e0)
+    if ps >= pe:
+        if allow_trailing_empty and parts:
+            return parts
+        return None
+    parts.append((ps, pe))
+    return parts
+
+
+def _decode_string_literal(raw: str, *, is_kotlin: bool) -> str | None:
+    """保守解码 Java/Kotlin 字符串字面量；拒绝 Kotlin 插值与未知转义。"""
+    if is_kotlin and len(raw) >= 6 and raw.startswith('"""') and raw.endswith('"""'):
+        inner = raw[3:-3]
+        if "$" in inner:
+            return None
+        return inner
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return None
+    inner = raw[1:-1]
+    if is_kotlin and _KOTLIN_INTERP_RE.search(inner):
+        return None
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    simple_escapes = {
+        "\\": "\\",
+        '"': '"',
+        "'": "'",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "b": "\b",
+        "f": "\f",
+    }
+    while i < n:
+        ch = inner[i]
+        if ch == "\n" or ch == "\r":
+            return None
+        if is_kotlin and ch == "$" and i + 1 < n and (
+            inner[i + 1] == "{" or inner[i + 1] == "_" or inner[i + 1].isalpha()
+        ):
+            return None
+        if ch == "\\":
+            if i + 1 >= n:
+                return None
+            nxt = inner[i + 1]
+            if nxt in simple_escapes:
+                out.append(simple_escapes[nxt])
+                i += 2
+                continue
+            if is_kotlin and nxt == "$":
+                out.append("$")
+                i += 2
+                continue
+            if nxt == "u":
+                hex_part = inner[i + 2 : i + 6]
+                if len(hex_part) != 4 or _HEX4_RE.fullmatch(hex_part) is None:
+                    return None
+                code = int(hex_part, 16)
+                if 0xD800 <= code <= 0xDFFF:
+                    return None
+                out.append(chr(code))
+                i += 6
+                continue
+            return None
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _extract_param_names(header: str) -> frozenset[str]:
+    """从方法 / catch / lambda 头提取形参名，防止形参遮蔽同名类常量。"""
+    # 先找最后一个非注解的顶层 (...) 作为形参列表。
+    paren_spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(header)
+    while i < n:
+        if header[i] == "(":
+            close = _find_matching_delim(header, i, "(", ")")
+            if close is not None:
+                prefix = header[:i].rstrip()
+                if not re.search(r"@[A-Za-z0-9_$.]+$", prefix):
+                    paren_spans.append((i, close))
+                i = close + 1
+                continue
+        i += 1
+    if not paren_spans:
+        m_arrow = re.search(r"([A-Za-z_$][\w$]*)\s*->\s*$", header)
+        if m_arrow and m_arrow.group(1) not in _JAVA_KEYWORDS:
+            return frozenset({m_arrow.group(1)})
+        return frozenset()
+
+    open_p, close_p = paren_spans[-1]
+    body = header[open_p + 1 : close_p].strip()
+    if not body:
+        return frozenset()
+
+    # 切分参数（跳过泛型 <...> 和嵌套 ()/[]/{} 内的逗号）。
+    chunks: list[str] = []
+    cur = 0
+    d_p = d_b = d_c = d_a = 0
+    for idx, ch in enumerate(body):
+        if ch == "(":
+            d_p += 1
+        elif ch == ")":
+            d_p = max(0, d_p - 1)
+        elif ch == "[":
+            d_b += 1
+        elif ch == "]":
+            d_b = max(0, d_b - 1)
+        elif ch == "{":
+            d_c += 1
+        elif ch == "}":
+            d_c = max(0, d_c - 1)
+        elif ch == "<":
+            d_a += 1
+        elif ch == ">":
+            d_a = max(0, d_a - 1)
+        elif ch == "," and d_p == 0 and d_b == 0 and d_c == 0 and d_a == 0:
+            chunks.append(body[cur:idx])
+            cur = idx + 1
+    chunks.append(body[cur:])
+
+    names: set[str] = set()
+    for raw_param in chunks:
+        seg = raw_param.strip()
+        if not seg:
+            continue
+        # 去掉 Kotlin 默认值 = ...
+        eq_pos = seg.find("=")
+        if eq_pos >= 0:
+            seg = seg[:eq_pos].strip()
+        colon_pos = seg.find(":")
+        if colon_pos >= 0:
+            # Kotlin: [val|var] name: Type
+            lhs = seg[:colon_pos].strip()
+            tokens = re.findall(r"[A-Za-z_$][\w$]*", lhs)
+            if tokens and tokens[-1] not in _JAVA_KEYWORDS:
+                names.add(tokens[-1])
+        else:
+            # Java: [final] Type name[]
+            seg = re.sub(r"(?:\[\s*\])+\s*$", "", seg).strip()
+            tokens = re.findall(r"[A-Za-z_$][\w$]*", seg)
+            if tokens and tokens[-1] not in _JAVA_KEYWORDS:
+                names.add(tokens[-1])
+    return frozenset(names)
+
+
+def _is_array_initializer_brace(masked: str, open_idx: int) -> bool:
+    j = open_idx - 1
+    while j >= 0 and masked[j].isspace():
+        j -= 1
+    if j < 0:
+        return False
+    return masked[j] in ("]", "=", ",", "(")
+
+
+def _build_java_scopes(masked: str) -> list[_JavaScope]:
+    """基于掩码文本的花括号栈构造作用域树（数组初始化器不入作用域树）。"""
+    brace_pairs: list[tuple[int, int]] = []
+    stack: list[int] = []
+    for idx, ch in enumerate(masked):
+        if ch == "{":
+            stack.append(idx)
+        elif ch == "}" and stack:
+            open_idx = stack.pop()
+            if not _is_array_initializer_brace(masked, open_idx):
+                brace_pairs.append((open_idx, idx))
+    brace_pairs.sort(key=lambda pair: pair[0])
+
+    scopes: list[_JavaScope] = [
+        _JavaScope(idx=0, parent=None, kind="file", open_idx=0, close_idx=len(masked), name="")
+    ]
+    active: list[int] = [0]
+
+    for open_idx, close_idx in brace_pairs:
+        while len(active) > 1 and scopes[active[-1]].close_idx < open_idx:
+            active.pop()
+        parent_idx = active[-1]
+
+        # 回溯头文本到前一个语句/块定界符（至多 300 字符）。
+        parent_boundary = scopes[parent_idx].open_idx + (1 if parent_idx > 0 else 0)
+        lo = max(parent_boundary, open_idx - 300)
+        hdr_start = lo
+        for k in range(open_idx - 1, lo - 1, -1):
+            if masked[k] in (";", "{", "}"):
+                hdr_start = k + 1
+                break
+        header = masked[hdr_start:open_idx]
+
+        is_companion = bool(_JAVA_COMPANION_RE.search(header))
+        is_loop = bool(_JAVA_LOOP_HEADER_RE.search(header))
+        is_kt_scope_fn = bool(_KOTLIN_SCOPE_FN_RE.search(header))
+        parent_kind = scopes[parent_idx].kind
+        body_head = masked[open_idx + 1 : min(close_idx, open_idx + 80)]
+        m_kt_lambda = _KOTLIN_EXPLICIT_LAMBDA_PARAMS_RE.match(body_head)
+        kt_lambda_params: frozenset[str] = frozenset()
+        if m_kt_lambda is not None:
+            raw_lp = m_kt_lambda.group("params")
+            kt_lambda_params = frozenset(
+                p.strip()
+                for p in raw_lp.split(",")
+                if p.strip() and p.strip() not in _JAVA_KEYWORDS
+            )
+        if re.search(r"\.\s*(?:also|let)\s*$", header) and not kt_lambda_params:
+            kt_lambda_params = frozenset({"it"})
+
+        if hdr_start == lo and lo > parent_boundary:
+            kind, name, params = "opaque", "", frozenset()
+        elif _JAVA_CONTROL_HEADER_RE.search(header) or is_kt_scope_fn or m_kt_lambda is not None:
+            kind = "control"
+            name = ""
+            params = _extract_param_names(header) | kt_lambda_params
+        elif is_companion or _JAVA_TYPE_HEADER_RE.search(header):
+            kind = "type"
+            m_name = _JAVA_TYPE_NAME_RE.search(header)
+            name = m_name.group("name") if m_name else ""
+            params = frozenset()
+        elif re.search(r"\bnew\s+[A-Za-z0-9_$.<>]+\s*\(", header):
+            kind = "type"
+            name = ""
+            params = frozenset()
+        elif "@" in header:
+            kind, name, params = "opaque", "", frozenset()
+        elif parent_kind in ("method", "control") and not _JAVA_BARE_FUN_RE.search(header):
+            # 方法体内的裸块 `{ ... }` 或尾随 lambda 归入同方法控制块，可见外层局部变量。
+            kind = "control"
+            name = ""
+            params = kt_lambda_params
+        else:
+            kind = "method"
+            m_mname = re.search(r"([A-Za-z_$][\w$]*)\s*\(", header)
+            name = m_mname.group(1) if m_mname else ""
+            params = _extract_param_names(header)
+
+        new_idx = len(scopes)
+        scopes.append(
+            _JavaScope(
+                idx=new_idx,
+                parent=parent_idx,
+                kind=kind,
+                open_idx=open_idx,
+                close_idx=close_idx,
+                name=name,
+                params=params,
+                is_companion=is_companion,
+                is_loop=is_loop,
+            )
+        )
+        active.append(new_idx)
+
+    return scopes
+
+
+def _scan_rhs_end(masked: str, rhs_start: int, limit: int, *, is_kotlin: bool = False) -> int:
+    """从 '=' 后扫到当前赋值 RHS 结尾（兼容 Java 分号与 Kotlin 换行语句）。"""
+    n = min(limit, len(masked))
+    i = rhs_start
+    d_p = d_b = d_c = 0
+    seen_non_ws = False
+    last_non_ws = ""
+    while i < n:
+        ch = masked[i]
+        if ch == "(":
+            d_p += 1
+            seen_non_ws = True
+            last_non_ws = ch
+        elif ch == ")":
+            if d_p == 0:
+                return i
+            d_p -= 1
+            last_non_ws = ch
+        elif ch == "[":
+            d_b += 1
+            seen_non_ws = True
+            last_non_ws = ch
+        elif ch == "]":
+            if d_b == 0:
+                return i
+            d_b -= 1
+            last_non_ws = ch
+        elif ch == "{":
+            d_c += 1
+            seen_non_ws = True
+            last_non_ws = ch
+        elif ch == "}":
+            if d_c == 0:
+                return i
+            d_c -= 1
+            last_non_ws = ch
+        elif d_p == 0 and d_b == 0 and d_c == 0:
+            if ch in (";", ","):
+                return i
+            if is_kotlin and ch == "\n" and seen_non_ws:
+                if last_non_ws not in ("+", ".", ",", "?", ":", "=", "(", "[", "{", "-"):
+                    j = i + 1
+                    while j < n and masked[j] in (" ", "\t", "\r", "\n"):
+                        j += 1
+                    if j >= n or masked[j] not in (".", "+", "?", ":"):
+                        return i
+                    i = j
+                    continue
+            elif not ch.isspace():
+                seen_non_ws = True
+                last_non_ws = ch
+        elif not ch.isspace():
+            seen_non_ws = True
+            last_non_ws = ch
+        i += 1
+    return n
+
+
+class _JavaFileIndex:
+    """单份 Java/Kotlin 源码的作用域与保守字面量解析器。"""
+
+    def __init__(self, text: str, *, is_kotlin: bool) -> None:
+        self.text = text
+        self.is_kotlin = is_kotlin
+        self.masked = _mask_java_kotlin(text, is_kotlin=is_kotlin)
+        self.resolve_work_remaining = 32 * 1024 * 1024
+        self.assignment_index_complete = True
+        self.has_unmodeled_control = (
+            "->" in self.masked or re.search(r"\b(?:val|var)\s*\(", self.masked) is not None
+            if is_kotlin else "->" in self.masked or re.search(
+                r"\b(?:for|switch|while)\s*\(|\b(?:instanceof|do)\b|(?:^|[;{}])\s*[A-Za-z_$][\w$]*\s*:", self.masked,
+            ) is not None
+        )
+        self.java_inheritance_unverified = (
+            not is_kotlin and re.search(r"\b(?:extends|implements|enum)\b", self.masked) is not None
+        )
+        self.has_java_static_imports = not is_kotlin and re.search(
+            r"\bimport\s+static\b", self.masked,
+        ) is not None
+        self.api_imports: dict[str, set[str]] = {}
+        for line in self.masked.splitlines():
+            fields = line.strip().removesuffix(";").split()
+            if not fields or fields[0] != "import" or len(fields) not in {2, 4}:
+                continue
+            fq = fields[1]
+            if re.fullmatch(r"[\w$.]+", fq) is None:
+                continue
+            alias = None
+            if len(fields) == 4:
+                if fields[2] != "as" or re.fullmatch(r"\w+", fields[3]) is None:
+                    continue
+                alias = fields[3]
+            self.api_imports.setdefault(alias or fq.rsplit(".", 1)[-1], set()).add(fq)
+        self.shadowed_api_names = set(re.findall(
+            r"\b(?:class|interface|object|enum|record|typealias|fun|var|val)\s+(Cipher|SecretKeySpec|IvParameterSpec|GCMParameterSpec|Base64|Charset|StandardCharsets|Charsets|javax|android|java)\b"
+            r"|(?<![\w.$<>\[\]])[\w.$<>\[\]]+\s+(Cipher|SecretKeySpec|IvParameterSpec|GCMParameterSpec|Base64|Charset|StandardCharsets|Charsets|javax|android|java)\s*(?=[=;,):])",
+            self.masked,
+        ))
+        self.scopes = _build_java_scopes(self.masked)
+        self.children: dict[int, list[int]] = {s.idx: [] for s in self.scopes}
+        for s in self.scopes:
+            if s.parent is not None:
+                self.children[s.parent].append(s.idx)
+        self.assigns_by_scope: dict[int, list[_JavaAssign]] = {s.idx: [] for s in self.scopes}
+        self.mutated_fields_by_type: dict[int, set[str]] = {
+            s.idx: set() for s in self.scopes if s.kind in ("type", "file")
+        }
+        self._extract_all_assignments()
+
+    def api_bound(self, fq: str, *, qualified: bool) -> bool:
+        # Without compiler bindings, a dotted root might be an imported value
+        # or another project type. Accept only a proven explicit type import.
+        if qualified:
+            return False
+        symbol = fq.rsplit(".", 1)[-1]
+        if any(symbol in names for names in self.shadowed_api_names) or any(
+            symbol in scope.params for scope in self.scopes
+        ):
+            return False
+        if self.java_inheritance_unverified or self.has_java_static_imports:
+            return False
+        root = re.escape(symbol)
+        if re.search(rf",\s*{root}\s*(?=[=;,):\[])", self.masked):
+            return False
+        return self.api_imports.get(symbol) == {fq}
+
+    def kotlin_bytes_intrinsic(self, name: str) -> bool:
+        allowed = {f"kotlin.text.{name}", f"kotlin.{name}"}
+        if not self.api_imports.get(name, set()).issubset(allowed):
+            return False
+        token = re.escape(name)
+        return re.search(
+            rf"\b(?:fun|val|var|object|class|typealias)\s+(?:[\w.<>?]+\.)?{token}(?![\w$])",
+            self.masked,
+        ) is None
+
+    def scope_at(self, pos: int) -> int:
+        best = 0
+        for s in self.scopes[1:]:
+            if s.open_idx < pos < s.close_idx:
+                best = s.idx
+        return best
+
+    def enclosing_method(self, scope_idx: int) -> int | None:
+        cur: int | None = scope_idx
+        while cur is not None:
+            if self.scopes[cur].kind == "method":
+                return cur
+            if self.scopes[cur].kind in {"type", "opaque"}:
+                return None
+            if self.scopes[cur].kind == "file":
+                return 0
+            cur = self.scopes[cur].parent
+        return None
+
+    def enclosing_type(self, scope_idx: int) -> int | None:
+        cur: int | None = scope_idx
+        while cur is not None:
+            if self.scopes[cur].kind == "type":
+                return cur
+            cur = self.scopes[cur].parent
+        return None
+
+    def is_ancestor(self, anc: int, desc: int) -> bool:
+        cur: int | None = desc
+        while cur is not None:
+            if cur == anc:
+                return True
+            cur = self.scopes[cur].parent
+        return False
+
+    def _direct_ranges(self, scope_idx: int) -> list[tuple[int, int]]:
+        s = self.scopes[scope_idx]
+        lo = s.open_idx + 1 if scope_idx > 0 else 0
+        hi = s.close_idx
+        ranges: list[tuple[int, int]] = []
+        cur = lo
+        for child_idx in self.children[scope_idx]:
+            cs = self.scopes[child_idx]
+            if cs.open_idx > cur:
+                ranges.append((cur, cs.open_idx))
+            cur = max(cur, cs.close_idx + 1)
+        if cur < hi:
+            ranges.append((cur, hi))
+        return ranges
+
+    def _extract_all_assignments(self) -> None:
+        for s in self.scopes:
+            for r_start, r_end in self._direct_ranges(s.idx):
+                self._extract_assignments_in_range(s.idx, r_start, r_end)
+
+        # 追踪方法/控制块内对外层字段/顶层变量的改写（this.field = ... 或未在同方法声明过的裸赋值）。
+        for s in self.scopes:
+            if s.kind != "method":
+                continue
+            owner_type = self.enclosing_type(s.idx)
+            owner_container = owner_type if owner_type is not None else 0
+            local_decls: set[str] = set(s.params)
+            method_assigns: list[_JavaAssign] = []
+            stack = [s.idx]
+            while stack:
+                cur = stack.pop()
+                local_decls.update(self.scopes[cur].params)
+                for a in self.assigns_by_scope[cur]:
+                    method_assigns.append(a)
+                    if not a.is_this_field and not a.is_bare_reassign and not a.is_mutation:
+                        local_decls.add(a.var)
+                for child in self.children[cur]:
+                    if self.scopes[child].kind == "control":
+                        stack.append(child)
+            for a in method_assigns:
+                if a.is_this_field and owner_type is not None:
+                    self.mutated_fields_by_type[owner_type].add(a.var)
+                elif a.is_bare_reassign and a.var not in local_decls:
+                    self.mutated_fields_by_type[owner_container].add(a.var)
+
+    def _extract_assignments_in_range(
+        self, scope_idx: int, r_start: int, r_end: int
+    ) -> None:
+        masked = self.masked
+        d_p = d_b = d_c = 0
+        stmt_start = r_start
+        last_token = r_start - 1
+        i = r_start
+        while i < r_end:
+            ch = masked[i]
+            if not ch.isspace():
+                last_token = i
+            if ch == "(":
+                d_p += 1
+            elif ch == ")":
+                d_p = max(0, d_p - 1)
+            elif ch == "[":
+                d_b += 1
+            elif ch == "]":
+                d_b = max(0, d_b - 1)
+            elif ch == "{":
+                d_c += 1
+            elif ch == "}":
+                d_c = max(0, d_c - 1)
+            elif d_p == 0 and d_b == 0 and d_c == 0:
+                if ch in (";", ","):
+                    stmt_start = i + 1
+                elif ch == "\n" and self.is_kotlin:
+                    if last_token >= stmt_start and masked[last_token] not in "=+.,?:([{":
+                        if i - stmt_start <= 4096 and not _JAVA_CONTROL_HEADER_RE.search(masked, stmt_start, i):
+                            stmt_start = i + 1
+                elif ch == "=":
+                    nxt = masked[i + 1] if i + 1 < r_end else ""
+                    prv = masked[i - 1] if i > r_start else ""
+                    if nxt in ("=", ">"):
+                        i += 2
+                        continue
+                    if prv in ("!", "<", ">"):
+                        i += 1
+                        continue
+                    # 复合赋值（+=, -=, ...）：记录为 mutation，阻断旧常量误用。
+                    if i - stmt_start > 512:
+                        self.assignment_index_complete = False
+                        return  # A skipped declaration or mutation invalidates the whole source.
+                    if prv in ("+", "-", "*", "/", "%", "&", "|", "^"):
+                        lhs = masked[stmt_start : i - 1]
+                        mc = _JAVA_COMPOUND_LHS_RE.search(lhs)
+                        if mc and mc.group("var") not in _JAVA_KEYWORDS:
+                            self.assigns_by_scope[scope_idx].append(
+                                _JavaAssign(
+                                    var=mc.group("var"),
+                                    pos=i,
+                                    scope_idx=scope_idx,
+                                    rhs_start=i + 1,
+                                    rhs_end=i + 1,
+                                    is_mutation=True,
+                                    is_bare_reassign=not bool(mc.group("this")),
+                                    is_this_field=bool(mc.group("this")),
+                                )
+                            )
+                        rhs_end = _scan_rhs_end(masked, i + 1, r_end, is_kotlin=self.is_kotlin)
+                        stmt_start = rhs_end + 1
+                        i = rhs_end
+                        continue
+
+                    lhs_with_eq = masked[stmt_start : i + 1]
+                    if re.search(r"\bfun\b", lhs_with_eq):
+                        rhs_end = _scan_rhs_end(masked, i + 1, r_end, is_kotlin=self.is_kotlin)
+                        stmt_start = rhs_end + 1
+                        i = rhs_end
+                        continue
+
+                    rhs_end = _scan_rhs_end(masked, i + 1, r_end, is_kotlin=self.is_kotlin)
+                    rhs_s, rhs_e = _trim_span(masked, i + 1, rhs_end)
+                    conditional = bool(_JAVA_CONTROL_HEADER_RE.search(lhs_with_eq)) or bool(re.search(
+                        r"\b[A-Za-z_$][\w$]*\s*:\s*(?:if|else|for|while|do|switch|try)\b", lhs_with_eq,
+                    ))
+                    m_this = _JAVA_THIS_LHS_RE.search(lhs_with_eq)
+                    if m_this and m_this.group("var") not in _JAVA_KEYWORDS:
+                        self.assigns_by_scope[scope_idx].append(
+                            _JavaAssign(
+                                var=m_this.group("var"),
+                                pos=i,
+                                scope_idx=scope_idx,
+                                rhs_start=rhs_s,
+                                rhs_end=rhs_e,
+                                is_mutation=conditional,
+                                is_this_field=True,
+                            )
+                        )
+                    else:
+                        m_lhs = _JAVA_LHS_ASSIGN_RE.search(lhs_with_eq)
+                        if m_lhs and m_lhs.group("var") not in _JAVA_KEYWORDS:
+                            var_name = m_lhs.group("var")
+                            is_bare = bool(_JAVA_BARE_LHS_RE.search(lhs_with_eq))
+                            self.assigns_by_scope[scope_idx].append(
+                                _JavaAssign(
+                                    var=var_name,
+                                    pos=i,
+                                    scope_idx=scope_idx,
+                                    rhs_start=rhs_s,
+                                    rhs_end=rhs_e,
+                                    is_mutation=conditional,
+                                    is_bare_reassign=is_bare,
+                                )
+                            )
+                    stmt_start = rhs_end + 1
+                    i = rhs_end
+                    continue
+            i += 1
+
+    def _charge_resolution(self, cost: int) -> bool:
+        if cost > self.resolve_work_remaining:
+            self.resolve_work_remaining = 0
+            return False
+        self.resolve_work_remaining -= cost
+        return True
+
+    def _collect_method_assigns(self, method_idx: int, var_name: str) -> list[_JavaAssign]:
+        out: list[_JavaAssign] = []
+        stack = [method_idx]
+        while stack:
+            cur = stack.pop()
+            for a in self.assigns_by_scope[cur]:
+                if a.var == var_name and not a.is_this_field:
+                    out.append(a)
+            for child in self.children[cur]:
+                if self.scopes[child].kind == "control":
+                    stack.append(child)
+        out.sort(key=lambda a: a.pos)
+        return out
+
+    def resolve_var(
+        self,
+        var_name: str,
+        at_pos: int,
+        scope_idx: int,
+        *,
+        owner_filter: str | None = None,
+        same_method_only: bool = False,
+    ) -> tuple[int, int, int, int] | None:
+        """按词法作用域保守解析变量绑定，返回 (rhs_start, rhs_end, rhs_scope, assign_pos)。"""
+        if self.has_unmodeled_control or var_name in _JAVA_KEYWORDS or not self._charge_resolution(max(1, len(self.masked))):
+            return None
+        enclosing: int | None = scope_idx
+        while enclosing is not None:
+            if self.scopes[enclosing].is_loop:
+                return None  # No static assertion across unmodeled loop back edges.
+            enclosing = self.scopes[enclosing].parent
+
+        # 1) 先查方法及控制块内局部绑定（除非显式限定 this. / EnclosingType.）。
+        method_idx = self.enclosing_method(scope_idx)
+        if owner_filter is None and method_idx is not None:
+            # 检查从 scope_idx 到 method_idx 的形参遮蔽。
+            cur: int | None = scope_idx
+            while cur is not None:
+                if var_name in self.scopes[cur].params:
+                    return None
+                if cur == method_idx:
+                    break
+                cur = self.scopes[cur].parent
+
+            assigns = self._collect_method_assigns(method_idx, var_name)
+            if assigns:
+                # 若循环内存在 at_pos 之后的改写，判为循环携带歧义。
+                for a in assigns:
+                    if a.pos >= at_pos and self.scopes[a.scope_idx].is_loop:
+                        if self.is_ancestor(a.scope_idx, scope_idx):
+                            return None
+                prior = [a for a in assigns if a.pos < at_pos]
+                if prior:
+                    direct = [a for a in prior if self.is_ancestor(a.scope_idx, scope_idx)]
+                    if not direct:
+                        # 只在分支里赋过值，控制流不确定。
+                        return None
+                    chosen = direct[-1]
+                    if self.is_kotlin:
+                        # Trailing closures can mutate captured variables after
+                        # any apparent lexical reaching assignment.
+                        token_name = re.escape(var_name)
+                        head = self.masked[max(0, chosen.pos - 512):chosen.pos]
+                        if chosen.is_bare_reassign or not re.search(
+                            rf"\bval\s+{token_name}(?:\s*:\s*[\w.$<>\[\]?]+)?\s*$", head,
+                        ):
+                            return None
+                    if not any(not binding.is_bare_reassign and not binding.is_mutation for binding in direct):
+                        # Only direct statements in the assignment's scope can prove a prior
+                        # uninitialized local; a class field or nested declaration cannot.
+                        local = re.compile(
+                            rf"(?:^|;)\s*(?:final\s+)?[\w.$<>\[\]]+\s+{re.escape(var_name)}\s*;"
+                        )
+                        if self.is_kotlin or not any(
+                            local.search(self.masked[lo:min(hi, chosen.pos)])
+                            for lo, hi in self._direct_ranges(chosen.scope_idx) if lo < chosen.pos
+                        ):
+                            return None
+                    if chosen.is_mutation:
+                        return None
+                    # 若 chosen 之后、at_pos 之前存在任意分支改写，判为歧义。
+                    for a in prior:
+                        if a.pos > chosen.pos:
+                            return None
+                    token = rf"(?<![\w$]){re.escape(var_name)}(?![\w$])"
+                    write = rf"{token}\s*(?:(?:>>>|>>|<<|[+\-*/%&|^])?=(?!=)|\+\+|--)|(?:\+\+|--)\s*{token}"
+                    if re.search(write, self.masked[chosen.rhs_start:at_pos]):
+                        return None
+                    return (chosen.rhs_start, chosen.rhs_end, chosen.scope_idx, chosen.pos)
+            body = self.masked[self.scopes[method_idx].open_idx:at_pos]
+            token = re.escape(var_name)
+            if re.search(rf"(?<![\w.$<>\[\]])[\w.$<>\[\]]+\s+{token}\s*(?=[;=,)\[])", body):
+                return None
+            # Later declarators and assignments nested in expressions are not
+            # indexed as reaching values. Either may shadow a class constant.
+            if re.search(rf",\s*{token}\s*(?=[;=,\[])|(?<![\w$]){token}(?![\w$])\s*=(?!=)", body):
+                return None
+
+        if same_method_only:
+            return None
+
+        # 2) 向上查外层 type（含 companion object）及 file 顶层唯一静态绑定。
+        cur_scope: int | None = scope_idx
+        while cur_scope is not None:
+            s = self.scopes[cur_scope]
+            if s.kind in ("type", "file"):
+                if owner_filter is not None and owner_filter not in ("this", "Companion"):
+                    if s.kind != "type" or s.name != owner_filter:
+                        cur_scope = s.parent
+                        continue
+                if owner_filter == "this" and s.kind != "type":
+                    return None
+
+                if var_name in self.mutated_fields_by_type.get(cur_scope, set()):
+                    return None
+                if not self.is_kotlin:
+                    token = re.escape(var_name)
+                    uninitialized = re.compile(rf"(?:^|[;{{}}])[^;{{}}\n]*[ \t]{token}[ \t]*;")
+                    if any(uninitialized.search(self.masked[lo:hi]) for lo, hi in self._direct_ranges(cur_scope)):
+                        return None
+
+                hits = [
+                    a
+                    for a in self.assigns_by_scope[cur_scope]
+                    if a.var == var_name and not a.is_this_field
+                ]
+                if s.kind == "type":
+                    for child_idx in self.children[cur_scope]:
+                        cs = self.scopes[child_idx]
+                        if cs.kind == "type" and cs.is_companion:
+                            if var_name in self.mutated_fields_by_type.get(child_idx, set()):
+                                return None
+                            hits.extend(
+                                a
+                                for a in self.assigns_by_scope[child_idx]
+                                if a.var == var_name and not a.is_this_field
+                            )
+                if len(hits) == 1:
+                    chosen = hits[0]
+                    prefix = self.masked[max(0, chosen.pos - 512):chosen.pos]
+                    decl = re.split(r"[;{}\n]", prefix)[-1]
+                    qualifiers = r"\bconst\s+val\b" if self.is_kotlin else r"\bstatic\s+final\s+String\b|\bfinal\s+static\s+String\b"
+                    if chosen.is_mutation or re.search(qualifiers, decl) is None:
+                        return None
+                    return (chosen.rhs_start, chosen.rhs_end, chosen.scope_idx, chosen.pos)
+                if len(hits) > 1:
+                    return None
+                # No lexical outer lookup can prove absence of inherited members.
+                return None
+            cur_scope = s.parent
+        return None
+
+    def _resolve_ref_expr(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        *,
+        same_method_only: bool = False,
+    ) -> tuple[int, int, int, int] | None:
+        raw = self.text[start:end].strip()
+        if _IDENT_RE.fullmatch(raw) is not None:
+            return self.resolve_var(raw, at_pos, scope_idx, same_method_only=same_method_only)
+        mq = _QUALIFIED_FIELD_RE.fullmatch(raw)
+        if mq is not None and not same_method_only:
+            owner = mq.group("owner")
+            if owner != "this":
+                if self.is_kotlin or not self._charge_resolution(max(1, len(self.masked))):
+                    return None
+                scope: int | None = scope_idx
+                while scope is not None:
+                    item = self.scopes[scope]
+                    if owner in item.params or any(binding.var == owner for binding in self.assigns_by_scope[scope]):
+                        return None
+                    scope = item.parent
+                method = self.enclosing_method(scope_idx)
+                if method is not None:
+                    # A declaration without an initializer is not in the assignment index.
+                    token = re.escape(owner)
+                    if re.search(
+                        rf"(?<![\w.$<>\[\]])[\w.$<>\[\]]+\s+{token}\s*(?=[;=,)\[])|,\s*{token}\s*(?=[;=\[])",
+                        self.masked,
+                    ):
+                        return None
+            return self.resolve_var(
+                mq.group("var"),
+                at_pos,
+                scope_idx,
+                owner_filter=owner,
+                same_method_only=False,
+            )
+        return None
+
+    def resolve_string(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> str | None:
+        remaining = 4096
+        visits_left = 4096
+
+        def resolve(
+            start: int, end: int, scope_idx: int, at_pos: int, depth: int, ast_depth: int
+        ) -> str | None:
+            nonlocal remaining, visits_left
+            if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH or visits_left == 0:
+                return None
+            visits_left -= 1
+            if not self._charge_resolution(8 * max(1, end - start)):
+                return None
+            s, e = _unwrap_parens(self.masked, start, end)
+            if s >= e:
+                return None
+
+            parts = _split_top_level(self.masked, s, e, "+")
+            if parts is not None and len(parts) > 1:
+                out: list[str] = []
+                for ps, pe in parts:
+                    piece = resolve(ps, pe, scope_idx, at_pos, depth, ast_depth + 1)
+                    if piece is None:
+                        return None
+                    out.append(piece)
+                return "".join(out)
+
+            m_slice = self.masked[s:e]
+            raw_slice = self.text[s:e]
+            if self.is_kotlin and len(raw_slice) >= 6 and raw_slice.startswith('"""') and raw_slice.endswith('"""'):
+                if '"""' in m_slice[3:-3]:
+                    return None
+            elif len(raw_slice) >= 2 and raw_slice[0] == '"' and raw_slice[-1] == '"':
+                if '"' in m_slice[1:-1]:
+                    return None
+            else:
+                ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+                if ref is None:
+                    return None
+                rs, re_, rscope, rpos = ref
+                return resolve(rs, re_, rscope, rpos, depth + 1, ast_depth + 1)
+
+            piece = _decode_string_literal(raw_slice, is_kotlin=self.is_kotlin)
+            if piece is None or len(piece) > remaining:
+                return None
+            remaining -= len(piece)
+            return piece
+
+        return resolve(start, end, scope_idx, at_pos, depth, ast_depth)
+
+    def resolve_int(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> int | None:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        raw = self.text[s:e].strip()
+        m = _INT_LITERAL_RE.fullmatch(raw) if len(raw) <= 128 else None
+        if m is not None:
+            hex_part = m.group("hex")
+            dec_part = m.group("dec")
+            if hex_part is not None:
+                val = int(hex_part.replace("_", ""), 16)
+            elif dec_part is not None:
+                dec_part = dec_part.replace("_", "")
+                if len(dec_part) > 1 and dec_part.startswith("0"):
+                    return None
+                val = int(dec_part, 10)
+            else:
+                return None
+            return -val if m.group("sign") == "-" else val
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self.resolve_int(rs, re_, rscope, rpos, depth + 1, ast_depth + 1)
+        return None
+
+    def _resolve_byte_elem(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int,
+        ast_depth: int,
+    ) -> int | None:
+        if not 0 < end - start <= 512 or not self._charge_resolution(end - start):
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        m_cast = _JAVA_BYTE_CAST_RE.match(self.masked[s:e])
+        if m_cast is not None:
+            s += m_cast.end()
+            s, e = _unwrap_parens(self.masked, s, e)
+        m_to_byte = _KOTLIN_TO_BYTE_RE.search(self.masked, s, e) if self.is_kotlin else None
+        if m_to_byte is not None:
+            e = m_to_byte.start()
+            s, e = _unwrap_parens(self.masked, s, e)
+        val = self.resolve_int(s, e, scope_idx, at_pos, depth, ast_depth + 1)
+        if val is None or not (-128 <= val <= 255):
+            return None
+        return val & 0xFF
+
+    def resolve_charset(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> str | None:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+
+        # 1) 字符串字面量/常量（"UTF-8" / "US-ASCII" / ...）
+        as_str = self.resolve_string(s, e, scope_idx, at_pos, depth, ast_depth + 1)
+        if as_str is not None:
+            return _JAVA_CHARSETS.get(as_str.lower())
+
+        # 2) Charset.forName("UTF-8")
+        m_slice = self.masked[s:e]
+        m_for = _JAVA_CHARSET_FOR_NAME_RE.match(m_slice)
+        if m_for is not None:
+            if not self.api_bound("java.nio.charset.Charset", qualified=m_for.group("fqn") is not None):
+                return None
+            open_p = s + m_for.end() - 1
+            close_p = _find_matching_delim(self.masked, open_p, "(", ")")
+            if close_p is None or close_p != e - 1:
+                return None
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None or len(args) != 1:
+                return None
+            cs_name = self.resolve_string(
+                args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+            )
+            return _JAVA_CHARSETS.get(cs_name.lower()) if cs_name is not None else None
+
+        # 3) StandardCharsets.UTF_8 / Charsets.UTF_8 等标准常量
+        norm = ".".join(part.strip() for part in self.text[s:e].split("."))
+        if norm in _JAVA_CHARSET_CONSTANTS:
+            owner = norm.rsplit(".", 1)[0]
+            if owner.endswith("StandardCharsets"):
+                if not self.api_bound("java.nio.charset.StandardCharsets", qualified=owner.startswith("java.")):
+                    return None
+            elif not self.is_kotlin or not self.kotlin_bytes_intrinsic("Charsets"):
+                return None
+            return _JAVA_CHARSET_CONSTANTS[norm]
+
+        # 4) 局部/静态变量引用
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self.resolve_charset(rs, re_, rscope, rpos, depth + 1, ast_depth + 1)
+        return None
+
+    def _resolve_android_b64_flags(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> bool:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return False
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return False
+        norm = ".".join(piece.strip() for piece in self.text[s:e].split("."))
+        if norm in _ANDROID_BASE64_STD_FLAGS:
+            return norm.isdecimal() or self.api_bound("android.util.Base64", qualified=norm.startswith("android."))
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self._resolve_android_b64_flags(
+                rs, re_, rscope, rpos, depth + 1, ast_depth + 1
+            )
+        return False
+
+    def resolve_bytes(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+        *, allow_mutable_binding: bool = True,
+    ) -> tuple[bytes, str, str] | None:
+        """返回 (raw_bytes, encoding, encoded_value)；无法确定性还原时返回 None。"""
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        m_slice = self.masked[s:e]
+
+        # A) new byte[] { ... }
+        m_arr = _JAVA_BYTE_ARRAY_NEW_RE.match(m_slice)
+        if m_arr is not None:
+            open_b = s + m_arr.end() - 1
+            close_b = _find_matching_delim(self.masked, open_b, "{", "}")
+            if close_b is None or close_b != e - 1:
+                return None
+            return self._parse_byte_elements(
+                open_b + 1, close_b, scope_idx, at_pos, depth, ast_depth + 1
+            )
+
+        # B) 裸数组初始化器 { 1, 2, ... }
+        if m_slice.startswith("{"):
+            close_b = _find_matching_delim(self.masked, s, "{", "}")
+            if close_b is not None and close_b == e - 1:
+                return self._parse_byte_elements(
+                    s + 1, close_b, scope_idx, at_pos, depth, ast_depth + 1
+                )
+
+        # D) android.util.Base64.decode(str, flags)
+        m_ab64 = _ANDROID_BASE64_DECODE_RE.match(m_slice)
+        if m_ab64 is not None:
+            if not self.api_bound("android.util.Base64", qualified=m_ab64.group("fqn") is not None):
+                return None
+            open_p = s + m_ab64.end() - 1
+            close_p = _find_matching_delim(self.masked, open_p, "(", ")")
+            if close_p is None or close_p != e - 1:
+                return None
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None or len(args) != 2:
+                return None
+            if not self._resolve_android_b64_flags(
+                args[1][0], args[1][1], scope_idx, at_pos, depth, ast_depth + 1
+            ):
+                return None
+            b64_str = self.resolve_string(
+                args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+            )
+            if b64_str is None:
+                return None
+            cleaned = b64_str.replace("\r", "").replace("\n", "")
+            raw = _strict_b64_decode(cleaned)
+            return (raw, "base64", cleaned) if raw is not None else None
+
+        # E) java.util.Base64.getDecoder().decode(str)
+        m_jb64 = _JAVA_BASE64_DECODE_RE.match(m_slice)
+        if m_jb64 is not None:
+            if not self.api_bound("java.util.Base64", qualified=m_jb64.group("fqn") is not None):
+                return None
+            open_p = s + m_jb64.end() - 1
+            close_p = _find_matching_delim(self.masked, open_p, "(", ")")
+            if close_p is None or close_p != e - 1:
+                return None
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None or len(args) != 1:
+                return None
+            b64_str = self.resolve_string(
+                args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+            )
+            if b64_str is None or re.fullmatch(
+                r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?",
+                b64_str,
+            ) is None:
+                return None
+            raw = _strict_b64_decode(b64_str)
+            return (raw, "base64", b64_str) if raw is not None else None
+
+        # F) strExpr.getBytes(...) / strExpr.toByteArray(...) / strExpr.encodeToByteArray()
+        if m_slice.endswith(")"):
+            # 找到与末尾 ')' 配对的 '('。
+            call_open = _find_matching_open_paren(self.masked, s, e - 1)
+            if call_open is not None:
+                before = self.masked[s:call_open]
+                m_meth = _JAVA_BYTES_METHOD_RE.search(before)
+                if m_meth is not None:
+                    method_name = m_meth.group("method")
+                    recv_end = s + m_meth.start()
+                    args = _split_top_level(self.masked, call_open + 1, e - 1, ",")
+                    if args is None:
+                        return None
+                    if method_name != "getBytes" or self.is_kotlin:
+                        return None
+                    if method_name == "encodeToByteArray":
+                        if args:
+                            return None
+                        codec = "utf-8"
+                    else:
+                        if not args:
+                            if method_name == "getBytes":
+                                return None
+                            codec = "utf-8"
+                        elif len(args) == 1:
+                            resolved_codec = self.resolve_charset(
+                                args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+                            )
+                            if resolved_codec is None:
+                                return None
+                            codec = resolved_codec
+                        else:
+                            return None
+                    sval = self.resolve_string(
+                        s, recv_end, scope_idx, at_pos, depth, ast_depth + 1
+                    )
+                    if sval is None:
+                        return None
+                    try:
+                        raw = sval.encode(codec)
+                    except UnicodeEncodeError:
+                        return None
+                    if not raw:
+                        return None
+                    if sval.isprintable() and raw == sval.encode("utf-8"):
+                        return (raw, "utf8", sval)
+                    return (raw, "hex", raw.hex())
+
+        # G) 标识符 / 字段引用
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            if not allow_mutable_binding:
+                return None  # Mutable array aliases require a reaching-use proof.
+            rs, re_, rscope, rpos = ref
+            if self.enclosing_method(rscope) is None:
+                return None
+            name = self.masked[s:e].rsplit(".", 1)[-1].strip()
+            # Any intervening use of mutable bytes is unproven: element writes,
+            # escape through an alias, and helper calls all invalidate this read.
+            if re_ < s and re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", self.masked[re_:s]):
+                return None
+            return self.resolve_bytes(rs, re_, rscope, rpos, depth + 1, ast_depth + 1, allow_mutable_binding=False)
+        return None
+
+    def _parse_byte_elements(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int,
+        ast_depth: int,
+    ) -> tuple[bytes, str, str] | None:
+        elems = _split_top_level(self.masked, start, end, ",", allow_trailing_empty=True)
+        if not elems:
+            return None
+        buf = bytearray()
+        for es, ee in elems:
+            b = self._resolve_byte_elem(es, ee, scope_idx, at_pos, depth, ast_depth)
+            if b is None:
+                return None
+            buf.append(b)
+        raw = bytes(buf)
+        return (raw, "hex", raw.hex())
+
+    def resolve_opmode(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> str | None:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        norm = ".".join(piece.strip() for piece in self.text[s:e].split("."))
+        if norm in _JAVA_VALID_OPMODES:
+            if not self.api_bound("javax.crypto.Cipher", qualified=norm.startswith("javax.")):
+                return None
+            return norm
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self.resolve_opmode(rs, re_, rscope, rpos, depth + 1, ast_depth + 1)
+        return None
+
+    def resolve_key_spec(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> tuple[bytes, str, str] | None:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        m = _JAVA_SECRET_KEY_SPEC_RE.match(self.masked[s:e])
+        if m is not None:
+            if not self.is_kotlin and m.group("new") is None:
+                return None  # A same-named Java method is not a constructor.
+            if not self.api_bound("javax.crypto.spec.SecretKeySpec", qualified=m.group("fqn") is not None):
+                return None
+            open_p = s + m.end() - 1
+            close_p = _find_matching_delim(self.masked, open_p, "(", ")")
+            if close_p is None or close_p != e - 1:
+                return None
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None:
+                return None
+            if len(args) == 2:
+                algo = self.resolve_string(
+                    args[1][0], args[1][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if algo is None or algo.strip().upper() != "AES":
+                    return None
+                kb = self.resolve_bytes(
+                    args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if kb is None or len(kb[0]) not in _VALID_AES_KEY_LENGTHS:
+                    return None
+                return kb
+            if len(args) == 4:
+                algo = self.resolve_string(
+                    args[3][0], args[3][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if algo is None or algo.strip().upper() != "AES":
+                    return None
+                kb = self.resolve_bytes(
+                    args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                off = self.resolve_int(
+                    args[1][0], args[1][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                length = self.resolve_int(
+                    args[2][0], args[2][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if kb is None or off is None or length is None:
+                    return None
+                if off < 0 or length not in _VALID_AES_KEY_LENGTHS or off + length > len(kb[0]):
+                    return None
+                sliced = kb[0][off : off + length]
+                return (sliced, "hex", sliced.hex())
+            return None
+
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self.resolve_key_spec(rs, re_, rscope, rpos, depth + 1, ast_depth + 1)
+        return None
+
+    def resolve_iv_spec(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> tuple[bytes, str, str] | None:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        m = _JAVA_IV_SPEC_RE.match(self.masked[s:e])
+        if m is not None:
+            if not self.is_kotlin and m.group("new") is None:
+                return None  # A same-named Java method is not a constructor.
+            if not self.api_bound("javax.crypto.spec.IvParameterSpec", qualified=m.group("fqn") is not None):
+                return None
+            open_p = s + m.end() - 1
+            close_p = _find_matching_delim(self.masked, open_p, "(", ")")
+            if close_p is None or close_p != e - 1:
+                return None
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None:
+                return None
+            if len(args) == 1:
+                ib = self.resolve_bytes(
+                    args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if ib is None or len(ib[0]) != 16:
+                    return None
+                return ib
+            if len(args) == 3:
+                ib = self.resolve_bytes(
+                    args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                off = self.resolve_int(
+                    args[1][0], args[1][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                length = self.resolve_int(
+                    args[2][0], args[2][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if ib is None or off is None or length is None:
+                    return None
+                if off < 0 or length != 16 or off + length > len(ib[0]):
+                    return None
+                sliced = ib[0][off : off + length]
+                return (sliced, "hex", sliced.hex())
+            return None
+
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self.resolve_iv_spec(rs, re_, rscope, rpos, depth + 1, ast_depth + 1)
+        return None
+
+    def resolve_gcm_spec(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> tuple[int, bytes, str, str] | None:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        m = _JAVA_GCM_SPEC_RE.match(self.masked[s:e])
+        if m is not None:
+            if not self.is_kotlin and m.group("new") is None:
+                return None  # A same-named Java method is not a constructor.
+            if not self.api_bound("javax.crypto.spec.GCMParameterSpec", qualified=m.group("fqn") is not None):
+                return None
+            open_p = s + m.end() - 1
+            close_p = _find_matching_delim(self.masked, open_p, "(", ")")
+            if close_p is None or close_p != e - 1:
+                return None
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None:
+                return None
+            if len(args) == 2:
+                tag_bits = self.resolve_int(
+                    args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if tag_bits is None or tag_bits not in _VALID_GCM_TAG_BITS:
+                    return None
+                ib = self.resolve_bytes(
+                    args[1][0], args[1][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if ib is None or not (8 <= len(ib[0]) <= 128):
+                    return None
+                return (tag_bits, ib[0], ib[1], ib[2])
+            if len(args) == 4:
+                tag_bits = self.resolve_int(
+                    args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if tag_bits is None or tag_bits not in _VALID_GCM_TAG_BITS:
+                    return None
+                ib = self.resolve_bytes(
+                    args[1][0], args[1][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                off = self.resolve_int(
+                    args[2][0], args[2][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                length = self.resolve_int(
+                    args[3][0], args[3][1], scope_idx, at_pos, depth, ast_depth + 1
+                )
+                if ib is None or off is None or length is None:
+                    return None
+                if off < 0 or not (8 <= length <= 128) or off + length > len(ib[0]):
+                    return None
+                sliced = ib[0][off : off + length]
+                return (tag_bits, sliced, "hex", sliced.hex())
+            return None
+
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self.resolve_gcm_spec(rs, re_, rscope, rpos, depth + 1, ast_depth + 1)
+        return None
+
+    def resolve_cipher_transformation(
+        self,
+        start: int,
+        end: int,
+        scope_idx: int,
+        at_pos: int,
+        depth: int = 0,
+        ast_depth: int = 0,
+    ) -> tuple[str, str] | None:
+        if depth > _MAX_RESOLVE_DEPTH or ast_depth > _MAX_AST_DEPTH:
+            return None
+        s, e = _unwrap_parens(self.masked, start, end)
+        if s >= e:
+            return None
+        m = _JAVA_CIPHER_GET_INSTANCE_RE.match(self.masked[s:e])
+        if m is not None:
+            if not self.api_bound("javax.crypto.Cipher", qualified=m.group("fqn") is not None):
+                return None
+            open_p = s + m.end() - 1
+            close_p = _find_matching_delim(self.masked, open_p, "(", ")")
+            if close_p is None or close_p != e - 1:
+                return None
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None or len(args) != 1:
+                return None
+            trans = self.resolve_string(
+                args[0][0], args[0][1], scope_idx, at_pos, depth, ast_depth + 1
+            )
+            return _parse_java_aes_transformation(trans) if trans is not None else None
+
+        ref = self._resolve_ref_expr(s, e, scope_idx, at_pos, same_method_only=True)
+        if ref is not None:
+            rs, re_, rscope, rpos = ref
+            return self.resolve_cipher_transformation(
+                rs, re_, rscope, rpos, depth + 1, ast_depth + 1
+            )
+        return None
+
+    def gcm_operation_end(
+        self, recv: str, start: int, limit: int, scope: int, *, allow_aad: bool = True,
+    ) -> int | None:
+        """Require a direct, unescaped receiver through the first finalization."""
+        if limit < start or limit - start > 65_536:
+            return None
+        region = self.masked[start:limit]
+        receiver = re.compile(rf"(?<![\w$]){re.escape(recv)}(?![\w$])")
+        method = re.compile(r"\s*\.\s*(updateAAD|doFinal)\s*\(")
+        for index, match in enumerate(receiver.finditer(region), start=1):
+            if index > 129 or self.scope_at(start + match.start()) != scope:
+                return None
+            operation = method.match(region, match.end())
+            previous = match.start() - 1
+            while previous >= 0 and region[previous].isspace():
+                previous -= 1
+            if operation is None or (previous >= 0 and region[previous] == "."):
+                return None
+            tail = _find_matching_delim(region, operation.end() - 1, "(", ")")
+            if tail is None:
+                return None
+            controls = self.masked[start:start + match.start()]
+            if re.search(r"\b(?:if|else|for|while|when|switch|try|catch|finally|assert|throw)\b|->|\?|&&|\|\|", controls):
+                return None
+            if operation.group(1) == "doFinal":
+                args = region[operation.end():tail].strip()
+                simple_args = not args or re.fullmatch(r"[\w$]+(?:\s*,\s*[\w$]+)*", args)
+                empty_java_bytes = not self.is_kotlin and re.fullmatch(r"new\s+byte\s*\[\s*0\s*\]", args)
+                if receiver.search(args) or not (simple_args or empty_java_bytes):
+                    return None
+                return start + match.start()
+            if not allow_aad:
+                return None
+        return None
+
+    def resolve_gcm_aad(
+        self,
+        recv_var: str | None,
+        init_end: int,
+        init_scope: int,
+        search_limit: int,
+        *,
+        bare_finalized: bool = False,
+    ) -> tuple[bool, str | None]:
+        """检查同作用域 init 后的 updateAAD(...) 调用。
+
+        返回 ``(ok, aad_or_none)``：
+        - 无 updateAAD 调用 → ``(True, None)``；
+        - 全部 updateAAD 均为同控制路径上的静态 UTF-8 字面量 → ``(True, joined_str)``；
+        - 任一 updateAAD 无法归属到指定接收者和 init 作用域，或参数为动态/非 UTF-8 → ``(False, None)``。
+        """
+        if recv_var is None:
+            # A single verified apply initializer may be finalized by its
+            # outer binding. Bare or escaped receiver operations are not inferred.
+            return bare_finalized and not self.masked[init_end:search_limit].strip(" ;\t\r\n"), None
+        operation_end = self.gcm_operation_end(recv_var, init_end, search_limit, init_scope)
+        if operation_end is None:
+            return False, None
+        search_limit = operation_end
+        aad_call = r"updateAAD\s*\("
+        receiver = "" if recv_var is None else rf"{re.escape(recv_var)}\s*\.\s*"
+        pat = re.compile(rf"(?P<recognized>(?<![.\w$]){receiver}{aad_call})|(?<![\w$]){aad_call}")
+
+        # 若 recv_var 后续被重新赋值或再次 init，截断搜索区间。
+        end_bound = search_limit
+        if recv_var is not None:
+            method_idx = self.enclosing_method(init_scope)
+            if method_idx is not None:
+                for a in self._collect_method_assigns(method_idx, recv_var):
+                    if a.pos > init_end and a.pos < end_bound:
+                        end_bound = a.pos
+            next_init = re.search(
+                rf"(?<![.\w$]){re.escape(recv_var)}\s*\.\s*init\s*\(",
+                self.masked[init_end:end_bound],
+            )
+            if next_init is not None:
+                end_bound = min(end_bound, init_end + next_init.start())
+
+        aad_chunks: list[bytes] = []
+        remaining_aad_bytes = 65_536
+        lifecycle = self.masked[init_end:end_bound]
+        previous_close = init_end - 1
+        for occurrence, m in enumerate(pat.finditer(lifecycle), start=1):
+            if occurrence > 128:
+                return False, None
+            call_start = init_end + m.start()
+            if m.group("recognized") is None or call_start <= previous_close:
+                return False, None
+            preceding = call_start - 1
+            while preceding >= 0 and self.masked[preceding].isspace():
+                preceding -= 1
+            if preceding >= 0 and self.masked[preceding] == ".":
+                return False, None
+            call_scope = self.scope_at(call_start)
+            if call_scope != init_scope:
+                return False, None
+            relative_open = m.end() - 1
+            relative_close = _find_matching_delim(lifecycle, relative_open, "(", ")")
+            if relative_close is None:
+                return False, None
+            open_p = init_end + relative_open
+            close_p = init_end + relative_close
+            previous_close = close_p
+            args = _split_top_level(self.masked, open_p + 1, close_p, ",")
+            if args is None:
+                return False, None
+            if len(args) == 1:
+                ab = self.resolve_bytes(args[0][0], args[0][1], call_scope, call_start)
+                if ab is None:
+                    return False, None
+                chunk_size = len(ab[0])
+                if chunk_size > remaining_aad_bytes:
+                    return False, None
+                remaining_aad_bytes -= chunk_size
+                aad_chunks.append(ab[0])
+            elif len(args) == 3:
+                ab = self.resolve_bytes(args[0][0], args[0][1], call_scope, call_start)
+                off = self.resolve_int(args[1][0], args[1][1], call_scope, call_start)
+                length = self.resolve_int(args[2][0], args[2][1], call_scope, call_start)
+                if ab is None or off is None or length is None:
+                    return False, None
+                if off < 0 or length < 0 or off + length > len(ab[0]):
+                    return False, None
+                if length > remaining_aad_bytes:
+                    return False, None
+                remaining_aad_bytes -= length
+                aad_chunks.append(ab[0][off : off + length])
+            else:
+                return False, None
+
+        if not aad_chunks:
+            return True, None
+        try:
+            aad_text = b"".join(aad_chunks).decode("utf-8")
+        except UnicodeDecodeError:
+            return False, None
+        return True, aad_text if aad_text else None
+
+
+def _find_matching_open_paren(masked: str, lower_bound: int, close_idx: int) -> int | None:
+    if close_idx < lower_bound or masked[close_idx] != ")":
+        return None
+    depth = 0
+    i = close_idx
+    while i >= lower_bound:
+        ch = masked[i]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                return i
+        i -= 1
+    return None
+
+
+def _parse_java_aes_transformation(trans: str) -> tuple[str, str] | None:
+    """严格解析三段式 JCA AES transformation（AES/<ECB|CBC|GCM>/<padding>）。"""
+    parts = [p.strip() for p in trans.split("/")]
+    if len(parts) != 3:
+        return None
+    algo, mode, pad = parts
+    if algo.upper() != "AES":
+        return None
+    mode_up = mode.upper()
+    if mode_up not in _JAVA_AES_MODES:
+        return None
+    pad_low = pad.lower()
+    if mode_up == "GCM":
+        if pad_low != "nopadding":
+            return None
+        return ("GCM", "NoPadding")
+    norm_pad = _JAVA_NON_GCM_PADDINGS.get(pad_low)
+    if norm_pad is None:
+        return None
+    return (mode_up, norm_pad)
+
+
+def _build_java_candidate(
+    idx: _JavaFileIndex,
+    *,
+    mode: str,
+    padding: str,
+    init_args: list[tuple[int, int]],
+    init_pos: int,
+    init_end: int,
+    init_scope: int,
+    aad_recv: str | None,
+    aad_limit: int,
+    path: str,
+    bare_finalized: bool = False,
+    evidence_source: str,
+    snippet_max: int,
+) -> _RecipeCandidate | None:
+    expected_argc = 2 if mode == "ECB" else 3
+    if len(init_args) != expected_argc:
+        return None
+
+    opmode = idx.resolve_opmode(init_args[0][0], init_args[0][1], init_scope, init_pos)
+    if opmode is None:
+        return None
+
+    key_info = idx.resolve_key_spec(init_args[1][0], init_args[1][1], init_scope, init_pos)
+    if key_info is None:
+        return None
+    key_bytes, key_encoding, key_value = key_info
+
+    iv_derive = "none"
+    iv_value: str | None = None
+    iv_encoding: str | None = None
+    iv_bytes = b""
+    gcm_tag_bits = 128
+    aad: str | None = None
+
+    if mode == "CBC":
+        iv_info = idx.resolve_iv_spec(init_args[2][0], init_args[2][1], init_scope, init_pos)
+        if iv_info is None:
+            return None
+        iv_bytes, iv_encoding, iv_value = iv_info
+        iv_derive = "fixed"
+    elif mode == "GCM":
+        gcm_info = idx.resolve_gcm_spec(init_args[2][0], init_args[2][1], init_scope, init_pos)
+        if gcm_info is None:
+            return None
+        gcm_tag_bits, iv_bytes, iv_encoding, iv_value = gcm_info
+        iv_derive = "fixed"
+        aad_ok, aad = idx.resolve_gcm_aad(
+            aad_recv, init_end, init_scope, aad_limit, bare_finalized=bare_finalized,
+        )
+        if not aad_ok:
+            return None
+
+    iv_summary = "none" if mode == "ECB" else f"fixed {len(iv_bytes)}B {iv_encoding}"
+    tag_summary = f", tag={gcm_tag_bits}b" if mode == "GCM" else ""
+    aad_summary = ", aad=present" if aad is not None else ""
+    safe_snippet = _short(
+        f"javax.crypto.Cipher AES/{mode}/{padding} "
+        f"({opmode}, key={len(key_bytes)}B {key_encoding}, iv={iv_summary}{tag_summary}{aad_summary})",
+        snippet_max,
+    )
+
+    return _RecipeCandidate(
+        algo="AES",
+        mode=mode,
+        padding=padding,
+        key=key_value,
+        key_encoding=key_encoding,
+        iv_derive=iv_derive,
+        iv_value=iv_value,
+        iv_encoding=iv_encoding,
+        gcm_tag_bits=gcm_tag_bits,
+        aad=aad,
+        payload_encoding="auto",
+        origin="javax.crypto.Cipher",
+        evidence_source=evidence_source,
+        source=path,
+        crypto_call_snippet=safe_snippet,
+        call_offset=init_pos,
+        opmode=opmode,
+        key_bytes=key_bytes,
+        iv_bytes=iv_bytes,
+    )
+
+
+def _extract_java_kotlin_recipes(
+    text: str,
+    path: str,
+    *,
+    is_kotlin: bool,
+    evidence_source: str,
+    snippet_max: int,
+) -> list[_RecipeCandidate]:
+    # Reject over-budget sources before indexing so structural proof always sees the full file.
+    max_source_bytes = 128 * 1024
+    if len(text) > max_source_bytes or len(text.encode("utf-8", errors="surrogatepass")) > max_source_bytes:
+        return []
+
+    # Raw counts conservatively include comments and literals.
+    if sum(text.count(char) for char in "(){}[]") > 512 or text.count("=") > 128:
+        return []
+    if sum(text.count(name) for name in ("getInstance", "init", "updateAAD")) > 64:
+        return []
+
+    if is_kotlin and "${" in text:
+        return []  # Template expressions require a separate lexer and binding proof.
+    idx = _JavaFileIndex(text, is_kotlin=is_kotlin)
+    if not idx.assignment_index_complete:
+        return []
+    if is_kotlin:
+        if "`" in idx.masked or re.search(r"[(,]\s*\{|\bget\s*\(\s*\)\s*(?=[={])|\b(?:by|abstract|lateinit)\b", idx.masked):
+            return []  # Escaped bindings, callbacks, or custom accessors are unmodeled.
+        if any("." in declaration.partition("(")[0] or declaration.lstrip().startswith("<")
+               for declaration in re.split(r"\bfun\b", idx.masked)[1:]):
+            return []  # Unmodeled implicit receivers or generic overloads can shadow an import.
+        for segment in re.split(r"[{};]", idx.masked):
+            type_header = _JAVA_TYPE_HEADER_RE.search(segment)
+            if type_header is not None and ":" in segment[type_header.end():]:
+                return []  # Inherited bindings and primary-constructor properties are unmodeled.
+    out: list[_RecipeCandidate] = []
+
+    # 1) 标准形态：c = Cipher.getInstance(...); c.init(...)
+    for m in _JAVA_INIT_CALL_RE.finditer(idx.masked):
+        recv = m.group("recv")
+        if recv in _JAVA_KEYWORDS:
+            continue
+        init_pos = m.start()
+        prefix = idx.masked[max(0, init_pos - 512):init_pos].rstrip()
+        if re.search(r"\b(?:if|else|when|for|while)\b", re.split(r"[;{}]", prefix)[-1]):
+            continue
+        if prefix.endswith(".") or (not prefix and init_pos >= 512):
+            continue
+        open_p = m.end() - 1
+        close_p = _find_matching_delim(idx.masked, open_p, "(", ")")
+        if close_p is None:
+            continue
+        init_scope = idx.scope_at(init_pos)
+        method_idx = idx.enclosing_method(init_scope)
+        if method_idx is None or (is_kotlin and init_scope != method_idx):
+            continue
+        ref = idx.resolve_var(recv, init_pos, init_scope, same_method_only=True)
+        if ref is None:
+            continue
+        rs, re_, rscope, rpos = ref
+        trans = idx.resolve_cipher_transformation(rs, re_, rscope, rpos)
+        if trans is None:
+            continue
+        mode, padding = trans
+        if mode == "GCM" and (
+            _JAVA_CIPHER_GET_INSTANCE_RE.match(idx.masked[rs:re_].strip()) is None
+            or re.search(rf"(?<![\w$]){re.escape(recv)}(?![\w$])", idx.masked[re_:init_pos]) is not None
+        ):
+            # Receiver use or escape before this initializer is not attributable.
+            continue
+        args = _split_top_level(idx.masked, open_p + 1, close_p, ",")
+        if args is None:
+            continue
+        cand = _build_java_candidate(
+            idx,
+            mode=mode,
+            padding=padding,
+            init_args=args,
+            init_pos=init_pos,
+            init_end=close_p + 1,
+            init_scope=init_scope,
+            aad_recv=recv,
+            aad_limit=idx.scopes[method_idx].close_idx,
+            path=path,
+            evidence_source=evidence_source,
+            snippet_max=snippet_max,
+        )
+        if cand is not None:
+            # The raw call-count cap above already bounds these observations.
+            # The output cap is applied globally, after cross-file provenance is collected.
+            out.append(cand)
+
+    # Scope-function chains do not prove the initializer receiver.
+    return out
