@@ -12,8 +12,10 @@ import re
 
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
-from fxapk.core import tld_policy
+from fxapk.core import forensic, infra, origin_check, tld_policy
+from fxapk.core.leads import is_redacted_cloud_provider_credential_value
 from fxapk.core.source_status import normalize_source_status_map
 from fxapk.core.source_catalog import source_access_summary
 
@@ -576,3 +578,425 @@ def catalog_request_route(entry: Mapping[str, Any],
     ordered = [r for r in ("edge_provider", "hosting_provider") if r in roles]
     return {"route": "unknown_candidate", "roles": ordered,
             "templates": [(r, key(r)) for r in ordered]}
+
+
+# ---------------------------------------------------------------------------
+# Deterministic evidenced actionability (never ownership likelihood).
+# ---------------------------------------------------------------------------
+
+ACTIONABILITY_TIERS: tuple[str, ...] = (
+    "blocked",
+    "insufficient_evidence",
+    "review_required",
+    "actionable_draft_ready",
+)
+
+
+def _extract_target_key_and_host(kind: str, value: object) -> tuple[str, str]:
+    """Normalize a target value into ``(match_key, host)`` without I/O."""
+    if not isinstance(value, str) or not value.strip():
+        return "", ""
+    text = value.strip()
+    if kind == "url":
+        try:
+            host = (urlsplit(text).hostname or "").strip().lower().rstrip(".")
+        except ValueError:
+            return "", ""
+        if not host:
+            return "", ""
+        return infra.match_key("domain", host), host
+    if kind in {"domain", "ip"}:
+        normalized = infra.match_key(kind, text)
+        return normalized, (normalized if kind == "domain" else "")
+    return "", ""
+
+
+_UNKNOWN_ENTITY_NAMES = frozenset({"unknown", "n/a", "none", "null", "unattributed", "未知"})
+_WORD_CHAR_RE = re.compile(r"[^\W_]")
+
+
+def _norm_entity(text: str) -> str:
+    return " ".join(text.strip().lower().split())
+
+
+def _nonempty_fields(item: Mapping[str, Any], fields: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    for field in fields:
+        value = item.get(field)
+        if isinstance(value, str) and value.strip():
+            out.append(value.strip())
+    return out
+
+
+def _layer_role_entities(role: str, evidence: Mapping[str, Any]) -> list[str]:
+    fields = _ENTITY_FIELDS.get(role, ())
+    names: set[str] = set()
+    if role == "hosting_provider":
+        if _independent_hosting_row(evidence):
+            names.update(_nonempty_fields(evidence, fields))
+        per_ip = evidence.get("per_ip")
+        if isinstance(per_ip, Mapping):
+            for item in per_ip.values():
+                if isinstance(item, Mapping) and _independent_hosting_row(item):
+                    names.update(_nonempty_fields(item, fields))
+        return sorted(names)
+
+    top_names = _nonempty_fields(evidence, fields)
+    names.update(top_names)
+    if role == "origin_network" and top_names:
+        asn = evidence.get("asn")
+        if isinstance(asn, int) and not isinstance(asn, bool) and asn > 0:
+            names.add(f"AS{asn}")
+    per_ip = evidence.get("per_ip")
+    if isinstance(per_ip, Mapping):
+        for item in per_ip.values():
+            if isinstance(item, Mapping):
+                item_names = _nonempty_fields(item, fields)
+                names.update(item_names)
+                if role == "origin_network" and item_names:
+                    asn = item.get("asn")
+                    if isinstance(asn, int) and not isinstance(asn, bool) and asn > 0:
+                        names.add(f"AS{asn}")
+    return sorted(names)
+
+
+def _reported_infrastructure_entities(
+    target: Mapping[str, Any], attribution: Mapping[str, Any]
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Collect review-only role hints; this input has no admitted role evidence."""
+    found: set[str] = set()
+    by_role: dict[str, set[str]] = {
+        role: set() for role in ROLES if role != "service_operator"
+    }
+    layers = _mapping(target.get("layers"))
+    for role, layer_name in _ROLE_LAYER.items():
+        layer = _mapping(layers.get(layer_name))
+        if layer.get("status") != "complete":
+            continue
+        evidence = _mapping(layer.get("evidence"))
+        names = _layer_role_entities(role, evidence)
+        if names:
+            found.add(role)
+            by_role[role].update(names)
+    # An origin edge-provider name is a hint, not evidence of the edge role.
+    dep = _mapping(attribution.get("domain_edge_provider"))
+    dep_name = dep.get("name")
+    if isinstance(dep_name, str) and dep_name.strip():
+        found.add("edge_provider")
+        by_role["edge_provider"].add(dep_name.strip())
+    ips = attribution.get("ips")
+    for layer in ips if isinstance(ips, list) else ():
+        if not isinstance(layer, Mapping):
+            continue
+        rh = _mapping(layer.get("resource_holder"))
+        rh_name = rh.get("name")
+        if isinstance(rh_name, str) and rh_name.strip():
+            found.add("resource_holder")
+            by_role["resource_holder"].add(rh_name.strip())
+        on = _mapping(layer.get("origin_network"))
+        asn = on.get("asn")
+        if isinstance(asn, int) and not isinstance(asn, bool):
+            found.add("origin_network")
+            if asn > 0:
+                by_role["origin_network"].add(f"AS{asn}")
+            by_role["origin_network"].update(
+                _nonempty_fields(on, ("name", "holder", "asn_holder", "org"))
+            )
+        hp = _mapping(layer.get("hosting_provider"))
+        hp_name = hp.get("name")
+        if isinstance(hp_name, str) and hp_name.strip() and _independent_hosting_row(hp):
+            found.add("hosting_provider")
+            by_role["hosting_provider"].add(hp_name.strip())
+        edge = _mapping(layer.get("edge_provider"))
+        ip_edge_name = edge.get("name")
+        if isinstance(ip_edge_name, str) and ip_edge_name.strip():
+            found.add("edge_provider")
+            by_role["edge_provider"].add(ip_edge_name.strip())
+
+    ordered_roles = [role for role in ROLES if role != "service_operator" and role in found]
+    ordered_entities = {role: sorted(by_role[role]) for role in ordered_roles}
+    return ordered_roles, ordered_entities
+
+
+
+
+
+def _is_exact_catalog_recipient(recipient_text: str, entry: Mapping[str, Any]) -> bool:
+    """True only when ``recipient_text`` names this single catalog entry and nothing else."""
+    norm = _norm_entity(recipient_text)
+    if not norm or norm in _UNKNOWN_ENTITY_NAMES:
+        return False
+    exact_aliases = {
+        _norm_entity(alias)
+        for alias in (
+            entry.get("name"),
+            entry.get("provider_id"),
+            *(entry.get("match_keywords") or ()),
+            *(entry.get("edge_keywords") or ()),
+        )
+        if isinstance(alias, str) and alias.strip()
+    }
+    if norm in exact_aliases:
+        return True
+    lowered = recipient_text.lower()
+    covered = [False] * len(lowered)
+    for kw in (*(entry.get("match_keywords") or ()), *(entry.get("edge_keywords") or ())):
+        pattern = _keyword_pattern(kw) if isinstance(kw, str) else None
+        if pattern is None:
+            continue
+        for match in pattern.finditer(lowered):
+            for idx in range(match.start(), match.end()):
+                covered[idx] = True
+    if not any(covered):
+        return False
+    leftover = "".join(ch for idx, ch in enumerate(lowered) if not covered[idx])
+    return _WORD_CHAR_RE.search(leftover) is None
+
+
+def _recipient_has_evidenced_role(
+    recipient_text: str,
+    evidenced_by_role: Mapping[str, Sequence[str]],
+    matched_catalog: Sequence[Mapping[str, Any]],
+    catalog: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff the exact proposed recipient holds an evidenced role for this target."""
+    norm_recipient = _norm_entity(recipient_text)
+    if not norm_recipient or norm_recipient in _UNKNOWN_ENTITY_NAMES:
+        return False
+    if not matched_catalog:
+        return any(
+            _norm_entity(entity) == norm_recipient
+            for entities in evidenced_by_role.values()
+            for entity in entities
+            if not match_catalog_providers(entity, catalog)
+        )
+    if len(matched_catalog) != 1:
+        return False
+    entry = matched_catalog[0]
+    entry_id = entry.get("provider_id")
+    entry_roles = set(entry.get("roles") or ())
+    if (
+        not isinstance(entry_id, str)
+        or not entry_id
+        or not entry_roles
+        or not _is_exact_catalog_recipient(recipient_text, entry)
+    ):
+        return False
+    matched_kws = set(entry.get("matched_keywords") or ())
+    edge_kws = set(entry.get("edge_keywords") or ())
+    recipient_edge_only = bool(matched_kws & edge_kws)
+    for role, entities in evidenced_by_role.items():
+        if role == "edge_provider":
+            if "edge_provider" not in entry_roles:
+                continue
+        elif role == "hosting_provider":
+            if recipient_edge_only or "hosting_provider" not in entry_roles:
+                continue
+        elif recipient_edge_only:
+            continue
+        for entity in entities:
+            ev_matches = match_catalog_providers(entity, catalog)
+            if len(ev_matches) != 1:
+                continue
+            ev_entry = ev_matches[0]
+            if ev_entry.get("provider_id") != entry_id or not _is_exact_catalog_recipient(entity, ev_entry):
+                continue
+            ev_roles = set(ev_entry.get("roles") or ())
+            if role == "edge_provider":
+                if "edge_provider" in ev_roles:
+                    return True
+            elif role == "hosting_provider":
+                if "hosting_provider" in ev_roles:
+                    return True
+            else:
+                ev_matched_kws = set(ev_entry.get("matched_keywords") or ())
+                if ev_matched_kws & set(ev_entry.get("match_keywords") or ()):
+                    return True
+    return False
+
+
+def assess_evidenced_actionability(
+    target: Mapping[str, Any],
+    *,
+    attribution: Mapping[str, Any] | None = None,
+    enrichment: Mapping[str, Any] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    confirmed_subpoena_hop: bool = False,
+    hop_independently_authenticated: bool = False,
+    evidence_values: str = "omit",
+) -> dict[str, Any]:
+    """Deterministically summarize evidenced investigative actionability.
+
+    This projection reports discrete evidenced readiness for human-authorized
+    drafting; it is never an ownership likelihood score, never asserts operator
+    identity, and performs zero network requests.
+    """
+    if evidence_values not in {"omit", "raw"}:
+        raise ValueError("evidence_values must be omit or raw")
+    if not isinstance(target, Mapping):
+        raise ValueError("target must be a mapping")
+
+    raw_kind = str(target.get("kind") or target.get("target_kind") or "").strip().lower()
+    target_kind = raw_kind if raw_kind in {"domain", "ip", "url"} else "unknown"
+    raw_value = target.get("value") if "value" in target else target.get("target_value")
+
+    if isinstance(raw_value, str) and is_redacted_cloud_provider_credential_value(raw_value):
+        return {
+            "kind": "evidenced_actionability",
+            "actionability": "blocked",
+            "target_kind": target_kind,
+            "observed_roles": [],
+            "jurisdiction_candidate": forensic.JURIS_UNKNOWN,
+            "signals": [],
+            "review_gates": [
+                "redacted_cloud_credential_marker",
+                "service_operator_not_inferred",
+            ],
+            "evidenced_signal_count": 0,
+            "ownership_likelihood_scored": False,
+            "operator_identity_asserted": False,
+            "requires_human_authorization": True,
+            "automatic_provider_contact": False,
+        }
+
+    normalized_key, host = _extract_target_key_and_host(target_kind, raw_value)
+    if not normalized_key:
+        return {
+            "kind": "evidenced_actionability",
+            "actionability": "insufficient_evidence",
+            "target_kind": target_kind,
+            "observed_roles": [],
+            "jurisdiction_candidate": forensic.JURIS_UNKNOWN,
+            "signals": [],
+            "review_gates": [
+                "missing_or_invalid_target",
+                "service_operator_not_inferred",
+            ],
+            "evidenced_signal_count": 0,
+            "ownership_likelihood_scored": False,
+            "operator_identity_asserted": False,
+            "requires_human_authorization": True,
+            "automatic_provider_contact": False,
+        }
+
+    enr = _mapping(enrichment) if enrichment is not None else _mapping(target.get("enrichment"))
+    att = _mapping(attribution) if attribution is not None else _mapping(enr.get("attribution"))
+    att_kind = str(att.get("target_kind") or "").strip().lower()
+    att_key = None
+    if att_kind == target_kind and att_kind in {"domain", "ip", "url"} and "target_value" in att:
+        att_key, _ = _extract_target_key_and_host(att_kind, att["target_value"])
+    reported_roles, reported_by_role = _reported_infrastructure_entities(
+        target, att if att_key == normalized_key else {}
+    )
+
+    signals: set[str] = {f"reported_role_hint:{role}" for role in reported_roles}
+    review_gates: set[str] = {"service_operator_not_inferred"}
+    if att and att_key != normalized_key:
+        review_gates.add("attribution_target_unbound")
+
+    storage = origin_check.storage_address(host) if host else None
+    if storage is not None:
+        signals.add("storage_address_convention")
+        review_gates.add("address_convention_not_ownership")
+
+    suffix_match = tld_policy.provider_suffix_label(host) if host else None
+    if suffix_match is not None:
+        signals.add(f"suffix_product_role:{suffix_match.role}")
+
+    cdn_hint = forensic.cdn_vendor(enr.get("dns"), enr.get("asn"))
+    if cdn_hint:
+        signals.add("cdn_edge_indicator")
+
+    jurisdiction = forensic.classify_jurisdiction(
+        host or normalized_key,
+        dns=enr.get("dns"),
+        asn=enr.get("asn"),
+        shodan=enr.get("shodan"),
+    )
+    if jurisdiction == forensic.JURIS_DOMESTIC:
+        signals.add("infrastructure_jurisdiction:domestic")
+    elif jurisdiction == forensic.JURIS_FOREIGN:
+        signals.add("infrastructure_jurisdiction:foreign")
+
+    raw_recipient = target.get("where_to_request")
+    if not isinstance(raw_recipient, str) or not raw_recipient.strip():
+        raw_recipient = target.get("provider_hint")
+    recipient_text = raw_recipient.strip() if isinstance(raw_recipient, str) else ""
+    resolved_catalog = (
+        (load_provider_subpoena_catalog() if catalog is None else catalog)
+        if recipient_text
+        else catalog
+    )
+    matched_catalog = (
+        match_catalog_providers(recipient_text, resolved_catalog) if recipient_text else []
+    )
+    intake_statuses = {entry["intake_status"] for entry in matched_catalog}
+    if "verified_official" in intake_statuses:
+        signals.add("catalog_intake:verified_official")
+    elif "unverified_lead" in intake_statuses:
+        signals.add("catalog_intake:unverified_lead")
+
+    raw_items = target.get("evidence_to_obtain")
+    evidence_items = (
+        [item.strip() for item in raw_items if isinstance(item, str) and item.strip()]
+        if isinstance(raw_items, list)
+        else []
+    )
+    has_request_scope = bool(recipient_text and evidence_items)
+    if has_request_scope:
+        signals.add("explicit_request_scope")
+    else:
+        review_gates.add("missing_recipient_or_evidence_scope")
+
+    if confirmed_subpoena_hop:
+        review_gates.add("subpoena_hop_reported_for_review")
+        if not hop_independently_authenticated:
+            review_gates.add("return_not_independently_authenticated")
+
+    if (reported_roles == ["edge_provider"]) or (
+        cdn_hint and "hosting_provider" not in reported_roles
+    ):
+        review_gates.add("edge_only_origin_unresolved")
+    if "verified_official" not in intake_statuses:
+        review_gates.add("intake_channel_requires_manual_verification")
+
+    has_concrete_anchor = bool(reported_roles)
+    recipient_evidenced = bool(
+        has_request_scope
+        and _recipient_has_evidenced_role(
+            recipient_text, reported_by_role, matched_catalog, resolved_catalog
+        )
+    )
+    has_any_signal = bool(
+        has_concrete_anchor
+        or storage is not None
+        or suffix_match is not None
+        or cdn_hint
+        or matched_catalog
+    )
+    # Serialized layer and attribution projections do not carry admitted,
+    # independently verified references for a specific recipient and role.
+    # An exact name match can prioritize review, but cannot authorize a draft.
+    if recipient_evidenced:
+        review_gates.add("recipient_role_requires_admitted_evidence")
+    if has_any_signal or confirmed_subpoena_hop:
+        tier = "review_required"
+    else:
+        tier = "insufficient_evidence"
+
+    sorted_signals = sorted(signals)
+    return {
+        "kind": "evidenced_actionability",
+        "actionability": tier,
+        "target_kind": target_kind,
+        **({"target_key": normalized_key} if evidence_values == "raw" else {}),
+        "observed_roles": [],
+        "jurisdiction_candidate": jurisdiction,
+        "signals": sorted_signals,
+        "review_gates": sorted(review_gates),
+        "evidenced_signal_count": len(sorted_signals),
+        "ownership_likelihood_scored": False,
+        "operator_identity_asserted": False,
+        "requires_human_authorization": True,
+        "automatic_provider_contact": False,
+    }

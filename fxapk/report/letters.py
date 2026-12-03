@@ -795,11 +795,16 @@ def _actionable_next_steps(
     has_edge: bool,
     has_deferred_rdap: bool,
     has_evidence_refs: bool,
+    is_subpoena_hop: bool = False,
 ) -> list[str]:
     """按既有门控与归因状态生成简明、不扩 scope 的发函前核验下一步。"""
     steps: list[str] = [
         "按涉案时间窗与时区核对候选受文机关、标的及最小必要调取范围，依法定程序审核签发。",
     ]
+    if is_subpoena_hop:
+        steps.append(
+            "本标的系离线调证回执确认的待办下一跳（回执来源未经独立认证），发函前须人工核验本地回执原件、链路绑定与受文主体。"
+        )
     if manual_restore_warning:
         steps.append("发函前先复核报告中的人工放行依据是否成立，确认后再决定是否签发。")
     if shape_uncertain:
@@ -817,6 +822,125 @@ def _actionable_next_steps(
     if has_evidence_refs:
         steps.append("对照上方样本内证据锚点与原报告结构化字段完成复核后，再正式发出。")
     return steps
+
+
+_SUBPOENA_HOP_TRUST_STATUSES = frozenset(
+    {"custody_hash_matched", "local_bytes_verified", "unverified"}
+)
+_SUBPOENA_HOP_SHA256_RE = re.compile(r"^[0-9a-fA-F]{1,64}$")
+_SUBPOENA_HOP_PUBLIC_KEYS: tuple[str, ...] = (
+    "return_id",
+    "hop_id",
+    "chain_hop_index",
+    "issuing_provider",
+    "parent_target",
+    "source_sha256",
+    "trust_status",
+    "independently_authenticated",
+)
+
+
+def _public_str(value: Any) -> str:
+    """只接受 str 并去首尾空白；非 str（如 Path/dict/list）一律归空，绝不隐式字符串化。"""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _project_subpoena_hop(raw: Any) -> dict[str, Any] | None:
+    """按公开白名单投影内部核验的回执下一跳溯源；绝不序列化原始输入字典或本地路径。"""
+    if not isinstance(raw, dict):
+        return None
+    return_id = _public_str(raw.get("return_id"))
+    hop_id = _public_str(raw.get("hop_id"))
+    if not (return_id or hop_id):
+        return None
+    raw_index = raw.get("chain_hop_index")
+    chain_hop_index = (
+        raw_index
+        if isinstance(raw_index, int) and not isinstance(raw_index, bool) and raw_index >= 0
+        else 0
+    )
+    issuing_provider = _public_str(raw.get("issuing_provider"))
+    raw_parent = raw.get("parent_target")
+    parent_target: dict[str, str] = {}
+    if isinstance(raw_parent, dict):
+        parent_kind = _public_str(raw_parent.get("kind")).lower()
+        parent_value = _public_str(raw_parent.get("value"))
+        if parent_kind or parent_value:
+            parent_target = {"kind": parent_kind, "value": parent_value}
+    raw_sha = _public_str(raw.get("source_sha256")).lower()
+    source_sha256 = raw_sha if _SUBPOENA_HOP_SHA256_RE.fullmatch(raw_sha) else ""
+    raw_trust = _public_str(raw.get("trust_status"))
+    if not raw_trust:
+        trust_status = "local_bytes_verified"
+    elif raw_trust in _SUBPOENA_HOP_TRUST_STATUSES:
+        trust_status = raw_trust
+    else:
+        trust_status = "unverified"
+    projected: dict[str, Any] = {
+        "return_id": return_id,
+        "hop_id": hop_id,
+        "chain_hop_index": chain_hop_index,
+        "issuing_provider": issuing_provider,
+        "parent_target": parent_target,
+        "source_sha256": source_sha256,
+        "trust_status": trust_status,
+        "independently_authenticated": False,
+    }
+    return {key: projected[key] for key in _SUBPOENA_HOP_PUBLIC_KEYS}
+
+
+def _confirmed_hop_to_lead(hop: dict[str, Any]) -> dict[str, Any]:
+    """把已通过本地核验的待办回执下一跳转为既有套打路径的 Lead 字典（纯离线）。"""
+    target_kind = _str_or_empty(hop.get("target_kind")).strip().lower()
+    category = "IP" if target_kind == "ip" else "DOMAIN"
+    hop_meta = _project_subpoena_hop(hop) or {}
+    return_id = _public_str(hop_meta.get("return_id"))
+    hop_id = _public_str(hop_meta.get("hop_id"))
+    hop_index = hop_meta.get("chain_hop_index", 0)
+    source_sha256 = _public_str(hop_meta.get("source_sha256"))
+    return {
+        "category": category,
+        "value": _str_or_empty(hop.get("target_value")).strip(),
+        "subject": _str_or_empty(hop.get("provider_hint")).strip() or None,
+        "where_to_request": _str_or_empty(hop.get("where_to_request")).strip(),
+        "evidence_to_obtain": _str_list(hop.get("evidence_to_obtain")),
+        "advice": _ADVICE_INVESTIGATE,
+        "source_refs": [
+            {
+                "source": "subpoena-return",
+                "location": (
+                    f"subpoena-return:{return_id}#hop-{hop_index}:{hop_id}"
+                    f":sha256={source_sha256[:16]}"
+                ),
+                "evidence_id": f"subpoena-{return_id}-{hop_id}",
+                "scope": "case_evidence",
+            }
+        ],
+    }
+
+
+def _render_subpoena_hop_section(hop_meta: dict[str, Any]) -> list[str]:
+    """渲染离线回执下一跳的溯源与未独立认证提示。"""
+    return_id = _md_safe(_str_or_empty(hop_meta.get("return_id")))
+    hop_id = _md_safe(_str_or_empty(hop_meta.get("hop_id")))
+    hop_index = hop_meta.get("chain_hop_index")
+    issuing = _md_safe(_str_or_empty(hop_meta.get("issuing_provider")))
+    parent = hop_meta.get("parent_target")
+    parent_kind = _md_safe(_str_or_empty(parent.get("kind"))) if isinstance(parent, dict) else ""
+    parent_val = _md_safe(_str_or_empty(parent.get("value"))) if isinstance(parent, dict) else ""
+    sha_prefix = _code_safe(_str_or_empty(hop_meta.get("source_sha256"))[:16])
+    trust_status = _code_safe(_str_or_empty(hop_meta.get("trust_status")) or "local_bytes_verified")
+    return [
+        "## 离线回执链路溯源（本地核验，未经独立认证）",
+        "",
+        f"- 回执标识：{return_id}（第 {hop_index} 跳，跳次项 {hop_id}）",
+        f"- 上游出具方（自述，未经独立认证）：{issuing}",
+        f"- 上游标的：{parent_kind}:{parent_val}",
+        f"- 本地回执原件 SHA-256（前 16 位）：`{sha_prefix}`（`{trust_status}`）",
+        "- **独立认证状态：未独立认证（independently_authenticated=false）**；"
+        "清单自述不构成独立认证，且不提升案件闭环状态，发函前须经授权人员人工核验回执原件、受文机关与涉案时间窗。",
+        "",
+    ]
 
 
 def _build_body_md(
@@ -907,6 +1031,8 @@ def _lead_to_letter(
     templates: dict[str, dict[str, str]],
     attr_index: dict[tuple[str, str], dict[str, Any]] | None = None,
     restored_index: set[tuple[str, str, str]] | None = None,
+    *,
+    _verified_subpoena_hop: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把单条可办案化 Lead 套打成文书 dict（字段见模块 docstring）。
 
@@ -945,6 +1071,8 @@ def _lead_to_letter(
     restored_sources = sorted(restored_sources_for(lead, restored_index or set()))
     restore_warning = manual_restore_warning(restored_sources)
 
+    # 绝不采信 report payload 里的 lead["_subpoena_hop"]；回执溯源仅来自内部已核验路径显式传入的私有关键字。
+    hop_meta = _project_subpoena_hop(_verified_subpoena_hop)
     next_steps = _actionable_next_steps(
         shape_uncertain=shape_uncertain,
         masquerade_warning=masquerade_warning,
@@ -952,6 +1080,7 @@ def _lead_to_letter(
         has_edge=isinstance(attribution, dict) and _has_edge_evidence(attribution),
         has_deferred_rdap=_has_deferred_resource_holder(attribution),
         has_evidence_refs=bool(evidence_refs),
+        is_subpoena_hop=hop_meta is not None,
     )
 
     body_md = _build_body_md(
@@ -967,6 +1096,9 @@ def _lead_to_letter(
         manual_restore_warning=restore_warning,
         next_steps=next_steps,
     )
+    if hop_meta is not None:
+        hop_lines = _render_subpoena_hop_section(hop_meta)
+        body_md = body_md.rstrip() + "\n\n" + "\n".join(hop_lines).rstrip() + "\n"
     # 厂商受理目录附录：只按受文机关离线匹配（subject 多为注册人/备案主体，母品牌/人名
     # 不是基础设施证据）；非基础设施类线索（CONTACT/凭据/签名等）不展开云/CDN/DNS 附录；
     # 目录每次套打只载一次。
@@ -1003,6 +1135,7 @@ def _lead_to_letter(
         "sni_masquerade": masquerade,  # 借用的域名（空列表=无伪装）
         "title": f"{template.get('title', '协查函')}（标的：{target}）",
         "body_md": body_md,
+        **({"subpoena_hop": hop_meta} if hop_meta is not None else {}),
     }
 
 
@@ -1019,26 +1152,74 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(report, dict):
         return []
     raw_leads = report.get("leads")
-    if not isinstance(raw_leads, list):
+    if raw_leads is not None and not isinstance(raw_leads, list):
         return []
     # This module consumes raw JSON dictionaries.  Never let a cached
     # ``advice=建议调证`` bypass Evidence.scope and become a real letter.
     # Projection is non-mutating and carries matching direct Endpoint refs
     # into network Leads for the valid case+batch scenario.
-    leads = project_serialized_leads(report)
+    leads = project_serialized_leads(report) if isinstance(raw_leads, list) else []
+
+    from fxapk.core.subpoena_return import confirmed_pending_hops
+
+    pending_hops = confirmed_pending_hops(report)
+    if not leads and not pending_hops:
+        return []
 
     templates = _load_templates()
     attr_index = _attribution_index(report)  # {端点 value: 五层归因}，按 Lead.value 关联进正文
     # 人工放行索引：文书正文要写「本条系人工放行」——最危险的消费面，必须显式。
     restored_index = restore_index(report.get("meta"))
     out: list[dict[str, Any]] = []
+    emitted_keys: set[tuple[str, str, str]] = set()
     for lead in leads:
         if not _is_actionable(lead):
             continue  # 严格过滤：不可办案化的不套打
         try:
-            out.append(_lead_to_letter(lead, templates, attr_index, restored_index))
+            letter = _lead_to_letter(lead, templates, attr_index, restored_index)
+            out.append(letter)
+            cat_upper = _str_or_empty(lead.get("category")).strip().upper()
+            val_str = _str_or_empty(lead.get("value")).strip()
+            norm_val = (
+                infra.match_key(cat_upper.lower(), val_str)
+                if cat_upper in {"DOMAIN", "IP"} and val_str
+                else val_str.casefold()
+            )
+            emitted_keys.add(
+                (cat_upper, norm_val, _norm_party(_str_or_empty(lead.get("where_to_request"))))
+            )
         except Exception:  # 单条套打异常不应炸掉整体；记录后跳过。
             logger.exception("套打单条文书失败：value=%r", lead.get("value"))
+
+    for hop in pending_hops:
+        hop_provenance = _project_subpoena_hop(hop)
+        if hop_provenance is None:
+            continue
+        hop_lead = _confirmed_hop_to_lead(hop)
+        if not _is_actionable(hop_lead):
+            continue
+        cat_upper = _str_or_empty(hop_lead.get("category")).strip().upper()
+        val_str = _str_or_empty(hop_lead.get("value")).strip()
+        dedup_key = (
+            cat_upper,
+            infra.match_key(cat_upper.lower(), val_str),
+            _norm_party(_str_or_empty(hop_lead.get("where_to_request"))),
+        )
+        if dedup_key in emitted_keys:
+            continue
+        try:
+            out.append(
+                _lead_to_letter(
+                    hop_lead,
+                    templates,
+                    attr_index,
+                    restored_index,
+                    _verified_subpoena_hop=hop_provenance,
+                )
+            )
+            emitted_keys.add(dedup_key)
+        except Exception:  # 单条回执跳次套打异常不应炸掉整体；记录后跳过。
+            logger.exception("套打回执下一跳文书失败：return_id=%r", hop.get("return_id"))
     return out
 
 
