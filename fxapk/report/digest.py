@@ -187,6 +187,80 @@ def _list(value: object) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def project_offline_model_review(report: dict[str, Any]) -> dict[str, Any]:
+    """Project bounded advisory summaries from saved reports."""
+    review: dict[str, Any] = {}
+    raw_meta = report.get("meta")
+    meta = raw_meta if isinstance(raw_meta, dict) else {}
+    classification = meta.get("app_classification")
+    calibrated = classification.get("calibrated") if isinstance(classification, dict) else None
+    if (
+        isinstance(calibrated, dict)
+        and calibrated.get("advisory_only") is True
+        and calibrated.get("heuristic_kind") == "weak_offline_calibrated_model"
+        and calibrated.get("status") in ("ok", "unavailable")
+    ):
+        review["rd6"] = {"status": calibrated["status"]}
+
+    certificates = _list(meta.get("certificates"))
+    certificate_scan_limit = 128
+    hint_count = 0
+    for certificate in certificates[:certificate_scan_limit]:
+        if not isinstance(certificate, dict):
+            continue
+        hint = certificate.get("template_review_hint")
+        if isinstance(hint, dict) and hint.get("advisory_only") is True:
+            label = hint.get("predicted_label")
+            if isinstance(label, str) and label.strip():
+                hint_count += 1
+    if hint_count:
+        review["rd11"] = {
+            "recorded_hint_count": hint_count,
+            "scan_truncated": len(certificates) > certificate_scan_limit,
+            "advisory_only": True,
+            "establishes_identity": False,
+        }
+
+    endpoints = _list(report.get("endpoints"))
+    endpoint_scan_limit = 2000
+    candidates = exemptions = 0
+    for endpoint in endpoints[:endpoint_scan_limit]:
+        if not isinstance(endpoint, dict) or endpoint.get("kind") != "domain":
+            continue
+        enrichment = endpoint.get("enrichment")
+        if not isinstance(enrichment, dict):
+            continue
+        morphology = enrichment.get("algo_domain_morphology")
+        if isinstance(morphology, dict):
+            candidates += morphology.get("is_algo_subdomain") is True
+            exemptions += morphology.get("cloud_or_dynamic_exempt") is True
+    if candidates or exemptions:
+        review["rd9"] = {
+            "recorded_candidate_count": candidates,
+            "recorded_exemption_count": exemptions,
+            "scan_truncated": len(endpoints) > endpoint_scan_limit,
+        }
+
+    repack = meta.get("repack_identity")
+    if isinstance(repack, dict):
+        status = repack.get("prefix_isolation_status")
+        if status in ("available", "unavailable_dex_blind", "unavailable_prefix_scan") or (
+            status == "no_prefixes" and review
+        ):
+            rd8: dict[str, Any] = {"status": status}
+            if status == "available":
+                prefixes = repack.get("isolated_package_prefix_candidates")
+                if isinstance(prefixes, list):
+                    rd8["recorded_candidate_count"] = min(len(prefixes), 32)
+                    rd8["count_capped"] = len(prefixes) > 32
+            review["rd8"] = rd8
+
+    if review:
+        review["decision_kind"] = "heuristic_candidate"
+        review["review_only"] = True
+    return review
+
+
 #: 完整性红旗阈值（低于即在 digest 顶部告警）。取值是判断权衡：
 #:  · 分析完整度 <0.8 = 超两成分析器报错，结论基础明显残缺；
 #:  · 富化命中率 <0.5 = 过半富化尝试失败（限速/源没跑全），AGENTS.md 明言此时勿据残缺证据下结论。
@@ -909,6 +983,8 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         "overseas_target_coverage": overseas_target_coverage,
         "closure": compact_closure,
     }
+    if model_review := project_offline_model_review(report):
+        digest["offline_model_review"] = model_review
     native_handoff = project_native_handoff(report)
     from fxapk.core.offline_review.runner import projection as project_offline_review
 

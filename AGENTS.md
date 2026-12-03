@@ -66,6 +66,8 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 `digest` 用于分流定位；形成归因、调证结论或正式报告时必须回查 `report.json` 的结构化字段与原始证据。`digest` 与 `letters` 仅接受顶层 JSON 对象报告，非对象输入在输出前报错并以退出码 1 退出。命令失败先读 `playbook`，playbook 不产生新授权。
 
+`offline_model_review` 只供人工复核。省略某段时，摘要未提供对应计数；截断时，计数只覆盖已检查的条目。
+
 恢复链逐阶段保留失败、零命中、超时、未执行和来源未绑定，后续成功不覆盖前段缺口；覆盖率缺口回执遵循单调最坏缺口格（`core/coverage_lattice`：输入缺口 `partial < unavailable`、步骤缺口 `skipped < error`，同级保留较早回执）。离线复核（`evidence-review`）独立报告的 `completeness` 分母仅计已执行的合格任务（`ok` / `partial` / `failed`），仅 `ok` 计完成，`not_run` 与 `unsupported` 不计入分母但保留在 `state`、`analyzer_status`、`skipped_analyzers` 与任务回执中；合格执行数为 0 时独立报告 fail-closed 为 `analysis_status=failed`、`completeness=0.0`（任务回执保持 `partial`）。`unpack` 已取得 DEX 而请求的重分析失败时返回 error，原始产物继续保留。选定范围恢复、合成样本验收、真实样本验收及案件闭环分别报告；模拟原函数不等于独立算法，字段/符号候选不等于完整结构或原始名称。
 
 归档入口：`evidence pack|verify|extract|analyze|case-verify|corpus-add`；默认 Zstd 6，旧工具用 `--compression deflate`。`capture` / `recover-runtime` / `intake-fetch` / `evidence-review` 的 `--archive-out` 与 `--out` 二选一，`--archive-compression deflate` 可改格式。`archive.zip::member` 先校验选中成员再读取，不向本机外部路径回退。存储成功不提升业务、闭环或复核状态；归档原值与源路径未脱敏。仅清理已成功归档的本次暂存目录，不删除既有证据。完整边界见 [EVIDENCE-ARCHIVE.md](EVIDENCE-ARCHIVE.md)。

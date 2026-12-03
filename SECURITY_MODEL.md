@@ -2,6 +2,8 @@
 
 > 仓库维护者确认的安全扫描威胁模型：攻击者、资产、范围外项均已确认。无基础设施仓库——fxapk 只在本机/分析机运行，无开发者运营的服务端。组件名用于跨扫描对齐发现，改名需同步扫描配置。
 
+`offline_model_review` 将已保存报告视为不可信输入，仅输出固定状态、固定用途标记、有界计数和截断标记。投影全程离线，只读取报告内已记录的字段。
+
 ## 1. 系统概览与信任边界
 
 fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 发布），分析员/agent 在本机运行 `fxapk analyze|auto|capture|case close|corpus ...`（`fxapk/cli.py`、`fxapk/commands/`）。产物（`report.json`、digest、corpus、phase2 包、文书）用于调证决策。

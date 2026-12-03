@@ -87,6 +87,13 @@
 
 `digest` 默认有限脱敏：遮蔽高敏类别值及线索自由文本中固定形态的邮箱、国内手机号、证件号和长数字串；姓名、地址、境外号码及 findings/visibility/closure/overseas_targets 等说明文字不保证移除。`--no-redact` 恢复原值。
 
+`digest` 和成功的 MCP `blocked_claims`、`five_layer_attribution` 响应按需附带 `offline_model_review`，仅供人工复核。
+
+- RD6 仅显示保存的校准状态 `ok` 或 `unavailable`。RD8 显示 `available`、`no_prefixes`、`unavailable_dex_blind` 或 `unavailable_prefix_scan`。只有 `available` 计数已记录的前缀候选，上限为 32。`no_prefixes` 仅随其他复核信息展示。
+- RD9 汇总前 2,000 个端点条目中的域名候选和豁免标记。RD11 仅汇总前 128 条证书记录中的复核提示。截断时，计数只涵盖已检查的条目。证书身份核对仍须回查 `sign_sha256`。
+- RD10 归档响应分类器独立运行，结果没有对应的已保存报告字段。
+- RD7 排序器仅在显式启用的合成评测中使用。
+
 受保护 Android 云候选（精确候选类别）仅做离线提取、不联网验密，且该类别在报告与摘要中始终脱敏。
 
 以下出口原样输出高敏值，须单独审核：`jsonl`、`diff`、`lead show/restore/replay`、`corpus events/ls/seen/shared-config/shared-native/shared-build-env/link-candidates`、`probe-leads`、`pcap-leads`、`export` CSV、HTML/PDF、文书、corpus 存证、`case_correlation.json` 与 `report.json`。`corpus link-discover/link-explain/link-groups` 默认 `--evidence-values omit`，显式 `--evidence-values raw` 恢复原值；`link-labels-validate/link-evaluate/link-readiness/link-train` 只输出聚合结果。归档还可能包含源目录路径；压缩不脱敏，也不授权向第三方传输。
