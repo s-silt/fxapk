@@ -1205,29 +1205,343 @@ def shared_build_environments(entries: list[dict]) -> list[dict]:
     return out
 
 
-def _native_lib_hashes(report: dict) -> list[dict]:
+_RECOGNIZED_NATIVE_STRUCT_SCHEMAS: frozenset[str] = frozenset({"elf-struct-v1"})
+_RECOGNIZED_NATIVE_STRUCT_FAILURE_STATUSES: frozenset[str] = frozenset(
+    {"malformed", "generic_only", "conflict"}
+)
+
+
+def native_struct_shape_invalid(item: Mapping[str, Any]) -> bool:
+    if item.get("struct_invalid_shape") is True:
+        return True
+
+    raw_schema = item.get("struct_schema")
+    schema = raw_schema.strip() if isinstance(raw_schema, str) and len(raw_schema) <= 64 else ""
+    if raw_schema is not None and (
+        not schema or len(schema) > 64 or any(ord(c) < 32 for c in schema)
+    ):
+        return True
+
+    raw_status = item.get("struct_status")
+    status = raw_status.strip() if isinstance(raw_status, str) and len(raw_status) <= 64 else ""
+    if raw_status is not None and status not in {
+        "ok", "malformed", "generic_only", "unavailable", "conflict"
+    }:
+        return True
+
+    raw_struct = item.get("struct_sha256")
+    if raw_struct is not None and (not isinstance(raw_struct, str) or len(raw_struct) > 64):
+        return True
+    if "struct_exclusion_sha256" in item:
+        raw_exclusion = item.get("struct_exclusion_sha256")
+        if (
+            item.get("alias_coverage") != "incomplete"
+            or status not in {"ok", "unavailable"}
+            or not isinstance(raw_exclusion, str)
+            or len(raw_exclusion) != 64
+            or any(c not in "0123456789abcdefABCDEF" for c in raw_exclusion)
+            or (isinstance(raw_struct, str) and raw_struct.strip().lower() != raw_exclusion.lower())
+        ):
+            return True
+    if raw_struct is None:
+        return status == "ok"
+    digest = raw_struct.strip().lower() if isinstance(raw_struct, str) else ""
+    return (
+        status != "ok"
+        or not schema
+        or len(digest) != 64
+        or any(c not in "0123456789abcdef" for c in digest)
+    )
+
+
+NATIVE_ALIAS_LIMIT = 32
+
+
+def native_aliases_require_review(item: Mapping[str, Any], field: str) -> bool:
+    """Absent legacy coverage is allowed; present non-complete coverage is not."""
+    return field in item and item[field] != "complete"
+
+
+def native_measured_aliases(item: Mapping[str, Any]) -> tuple[set[str], bool]:
+    """Read bounded basename-only aliases; invalid or truncated aliases imply incomplete coverage."""
+    aliases: set[str] = set()
+    raw = item.get("native_aliases")
+    incomplete = native_aliases_require_review(item, "alias_coverage") or item.get("native_aliases_overflow") is True
+    if "native_aliases" in item:
+        if not isinstance(raw, list):
+            incomplete = True
+        else:
+            incomplete = incomplete or len(raw) > NATIVE_ALIAS_LIMIT
+            for name in raw[:NATIVE_ALIAS_LIMIT]:
+                if (
+                    not isinstance(name, str) or not name or len(name) > 512
+                    or "/" in name or chr(92) in name or any(ord(c) < 32 for c in name)
+                ):
+                    incomplete = True
+                    continue
+                aliases.add(name.lower())
+    name = item.get("name")
+    if isinstance(name, str) and len(name) <= 512:
+        base = posixpath.basename(name.replace(chr(92), "/")).strip().lower()
+        if base and len(base) <= 512 and not any(ord(c) < 32 for c in base):
+            aliases.add(base)
+    elif name is not None:
+        incomplete = True
+    return aliases, incomplete or not aliases
+
+
+_MAX_NATIVE_CONFLICT_DIGESTS = 16
+
+
+def native_struct_conflict_exclusions(item: Mapping[str, Any]) -> tuple[set[str], bool]:
+    """Parse bounded conflict-only measurements without admitting structural support."""
+    schema = item.get("struct_schema")
+    if not isinstance(schema, str) or len(schema) > 64 or schema.strip() not in _RECOGNIZED_NATIVE_STRUCT_SCHEMAS:
+        return set(), False
+    if "struct_conflict_exclusions" not in item:
+        return set(), item.get("struct_conflict_exclusions_truncated") is True
+    raw = item.get("struct_conflict_exclusions")
+    if item.get("struct_status") != "conflict" or not isinstance(raw, list):
+        return set(), True
+    digests = {
+        value.lower()
+        for value in raw[:_MAX_NATIVE_CONFLICT_DIGESTS]
+        if isinstance(value, str) and len(value) == 64
+        and all(c in "0123456789abcdefABCDEF" for c in value)
+    }
+    unreadable = any(
+        not isinstance(value, str) or len(value) != 64
+        or any(c not in "0123456789abcdefABCDEF" for c in value)
+        for value in raw[:_MAX_NATIVE_CONFLICT_DIGESTS]
+    )
+    return digests, unreadable or len(raw) > _MAX_NATIVE_CONFLICT_DIGESTS or (
+        item.get("struct_conflict_exclusions_truncated") is True
+    )
+
+
+_MAX_NATIVE_PROJECTION_ROWS = 256
+
+
+def _native_lib_projection(report: dict) -> tuple[list[dict], bool, bool]:
     """报告登记的 App .so 指纹（meta["native_lib_hashes"]，由 native_fingerprint 分析器产）。
 
-    每项 ``{name, sha256, size}``，供 ``corpus seen --by so_sha256`` 召回字节相同或名称相同的候选。
-    SHA-256 相同只证明所取字节相同；名称相同甚至不证明内容相同。两者均不能单独认定家族或主体。
-    按 sha256 去重排序确定；空/坏 → 空列表。绝不抛。
+    每项 ``{name, sha256, size}``：
+    - 同一字节 SHA 的任一行含 ``alias_coverage="incomplete"`` 时保留该标记；
+    - 同一字节 SHA 的任一行含形状无效的可选结构字段或已有 ``struct_invalid_shape=True`` 时，保留该标记；
+    - 仅当同一字节 SHA 无上述标记，且在已识别 ``struct_schema`` 下存在唯一有效 ``ok`` 声明时，透传
+      ``struct_sha256`` / ``struct_status="ok"`` / ``struct_schema``；
+    - 同一字节 SHA 在已识别 ``struct_schema`` 下存在失败（``malformed`` / ``generic_only``）
+      或矛盾/畸形声明时，保留不含 ``struct_sha256`` 的受控标记（``struct_status`` +
+      ``struct_schema``），防止 linkage 把失败或矛盾行误当成未评估（``unavailable``/legacy）；
+    - 真正未评估的 ``unavailable``（``struct_sha256=None``）、旧报告或未识别版本保持裸精确字节项。
+
+    供 ``corpus seen --by so_sha256`` 召回字节相同或名称相同的候选。
+    SHA-256 相同只证明所取字节相同；名称或结构哈希相同甚至不证明字节相同。
+    均不能单独认定家族或主体。按 sha256 去重排序确定；空/坏 → 空列表。绝不抛。
     """
-    objects: dict[str, dict] = {}
-    for h in _meta(report).get("native_lib_hashes") or []:
+    objects: dict[str, dict[str, Any]] = {}
+    recognized_claims: dict[str, set[tuple[str, str, str | None]]] = {}
+    exclusion_claims: dict[str, set[tuple[str, str]]] = {}
+    aliases_by_sha: dict[str, set[str]] = {}
+    conflict_digests: dict[str, set[str]] = {}
+
+    def remember_claim(sha: str, claim: tuple[str, str, str | None]) -> None:
+        claims = recognized_claims.setdefault(sha, set())
+        if claim in claims:
+            return
+        if len(claims) < _MAX_NATIVE_CONFLICT_DIGESTS:
+            claims.add(claim)
+            return
+        objects[sha]["struct_conflict_exclusions_truncated"] = True
+        def key(row: tuple[str, str, str | None]) -> tuple[str, str, str]:
+            return row[0], row[1], row[2] or ""
+        highest = max(claims, key=key)
+        if key(claim) < key(highest):
+            claims.remove(highest)
+            claims.add(claim)
+
+    def remember_exclusion(sha: str, claim: tuple[str, str]) -> None:
+        claims = exclusion_claims.setdefault(sha, set())
+        if claim in claims:
+            return
+        if len(claims) < _MAX_NATIVE_CONFLICT_DIGESTS:
+            claims.add(claim)
+            return
+        objects[sha]["struct_conflict_exclusions_truncated"] = True
+        last = max(claims)
+        if claim < last:
+            claims.remove(last)
+            claims.add(claim)
+
+    raw_rows = _meta(report).get("native_lib_hashes")
+    if not isinstance(raw_rows, list):
+        return [], False, raw_rows is not None
+    projection_truncated = len(raw_rows) > _MAX_NATIVE_PROJECTION_ROWS
+    alias_coverage_incomplete = False
+    # Bound the total row and per-digest state before allocating any entries.
+    for h in raw_rows[:_MAX_NATIVE_PROJECTION_ROWS]:
         if not isinstance(h, dict):
+            alias_coverage_incomplete = True
             continue
-        sha = _s(h.get("sha256")).strip().lower()
+        raw_sha = h.get("sha256")
+        if not isinstance(raw_sha, str) or len(raw_sha) > 64:
+            alias_coverage_incomplete = True
+            continue
+        sha = raw_sha.strip().lower()
         # ★形状校验：sha256 须 64 位十六进制——否则坏/导入的旧报告能凭任意串（截断哈希 / 占位符 / 路径）
         #   造出虚假的共享哈希候选簇。size 须非负 int，否则记 None。不合形状即丢，绝不索引。
         if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+            alias_coverage_incomplete = True
             continue
         size = h.get("size")
-        objects.setdefault(sha, {
-            "name": _s(h.get("name")).strip() or None,
-            "sha256": sha,
-            "size": size if isinstance(size, int) and size >= 0 else None,
-        })
-    return [objects[sha] for sha in sorted(objects)]
+        raw_name = h.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and len(raw_name) <= 512 else ""
+        if sha not in objects:
+            objects[sha] = {
+                "name": name or None,
+                "sha256": sha,
+                "size": size if isinstance(size, int) and not isinstance(size, bool) and size >= 0 else None,
+            }
+        elif name and native_anchor_weakness(name) is not None:
+            current_name = objects[sha]["name"]
+            if current_name is None or native_anchor_weakness(current_name) is None or name < current_name:
+                objects[sha]["name"] = name
+        observed, dropped = native_measured_aliases(h)
+        aliases = aliases_by_sha.get(sha, set()) | observed
+        raw_aliases = h.get("native_aliases")
+        if (
+            h.get("native_aliases_overflow") is True
+            or (isinstance(raw_aliases, list) and len(raw_aliases) > NATIVE_ALIAS_LIMIT)
+            or len(aliases) > NATIVE_ALIAS_LIMIT
+        ):
+            objects[sha]["native_aliases_overflow"] = True
+        if dropped or len(aliases) > NATIVE_ALIAS_LIMIT or h.get("alias_coverage") == "incomplete":
+            objects[sha]["alias_coverage"] = "incomplete"
+        retained = sorted(aliases)[:NATIVE_ALIAS_LIMIT]
+        # Keep one deterministically chosen observed SDK/packer alias even when
+        # it falls outside the lexical prefix. It is negative evidence only.
+        weak_aliases = [(reason, alias) for alias in aliases if (reason := native_anchor_weakness(alias))]
+        if retained and weak_aliases:
+            _, weakest_alias = min(weak_aliases)
+            if weakest_alias not in retained:
+                retained[-1] = weakest_alias
+        aliases_by_sha[sha] = set(retained)
+        inherited, truncated = native_struct_conflict_exclusions(h)
+        negative = conflict_digests.get(sha, set()) | inherited
+        raw_schema = h.get("struct_schema")
+        schema = raw_schema.strip() if isinstance(raw_schema, str) and len(raw_schema) <= 64 else ""
+        if truncated or len(negative) > _MAX_NATIVE_CONFLICT_DIGESTS:
+            objects[sha]["struct_conflict_exclusions_truncated"] = True
+            if schema in _RECOGNIZED_NATIVE_STRUCT_SCHEMAS:
+                objects[sha]["struct_schema"] = schema
+        if negative:
+            conflict_digests[sha] = set(sorted(negative)[:_MAX_NATIVE_CONFLICT_DIGESTS])
+        raw_status = h.get("struct_status")
+        raw_struct = h.get("struct_sha256")
+        status = raw_status.strip() if isinstance(raw_status, str) and len(raw_status) <= 64 else ""
+        struct_sha: str | None = None
+        if isinstance(raw_struct, str) and len(raw_struct) <= 64:
+            candidate = raw_struct.strip().lower()
+            if len(candidate) == 64 and all(c in "0123456789abcdef" for c in candidate):
+                struct_sha = candidate
+        shape_invalid = native_struct_shape_invalid(h)
+        if shape_invalid:
+            objects[sha]["struct_invalid_shape"] = True
+        if schema not in _RECOGNIZED_NATIVE_STRUCT_SCHEMAS:
+            continue
+        if shape_invalid and status == "ok":
+            remember_claim(sha, ("conflict", schema, None))
+            continue
+        raw_exclusion = h.get("struct_exclusion_sha256")
+        if (
+            not shape_invalid
+            and h.get("alias_coverage") == "incomplete"
+            and isinstance(raw_exclusion, str)
+            and len(raw_exclusion) == 64
+            and all(c in "0123456789abcdefABCDEF" for c in raw_exclusion)
+        ):
+            remember_exclusion(sha, (schema, raw_exclusion.lower()))
+        if status == "unavailable" and raw_struct is None:
+            continue
+        if status == "ok" and struct_sha is not None:
+            if h.get("alias_coverage") == "incomplete":
+                remember_exclusion(sha, (schema, struct_sha))
+            remember_claim(sha, ("ok", schema, struct_sha))
+        elif status in _RECOGNIZED_NATIVE_STRUCT_FAILURE_STATUSES and raw_struct is None:
+            remember_claim(sha, (status, schema, None))
+        else:
+            remember_claim(sha, ("conflict", schema, None))
+    for sha, item in objects.items():
+        aliases = aliases_by_sha[sha]
+        primary_aliases, _ = native_measured_aliases(item)
+        if aliases - primary_aliases:
+            item["native_aliases"] = sorted(aliases)
+        claims = recognized_claims.get(sha)
+        if not claims:
+            continue
+        if len(claims) == 1:
+            claim_status, claim_schema, claim_struct_sha = next(iter(claims))
+            if claim_status == "ok" and claim_struct_sha is not None:
+                if item.get("struct_invalid_shape") is True:
+                    continue
+                if item.get("alias_coverage") == "incomplete":
+                    remember_exclusion(sha, (claim_schema, claim_struct_sha))
+                    continue
+                item["struct_sha256"] = claim_struct_sha
+                item["struct_status"] = "ok"
+                item["struct_schema"] = claim_schema
+            else:
+                item["struct_status"] = claim_status
+                item["struct_schema"] = claim_schema
+        else:
+            schemas = sorted({claim_schema for _st, claim_schema, _ssha in claims})
+            item["struct_status"] = "conflict"
+            item["struct_schema"] = schemas[0]
+    for sha, exclusions in exclusion_claims.items():
+        item = objects[sha]
+        claims = recognized_claims.get(sha, ())
+        if len(exclusions) > 1 or any(
+            claim_status == "ok" and claim_digest != exclusion_digest
+            for claim_status, _claim_schema, claim_digest in claims
+            for _exclusion_schema, exclusion_digest in exclusions
+        ):
+            schemas = {schema for schema, _digest in exclusions}
+            schemas.update(claim_schema for _status, claim_schema, _digest in claims)
+            item.pop("struct_sha256", None)
+            item["struct_status"] = "conflict"
+            item["struct_schema"] = min(schemas)
+            continue
+        schema, digest = next(iter(exclusions))
+        if any(claim_status != "ok" for claim_status, _schema, _digest in claims):
+            item["struct_status"] = "conflict"
+            item["struct_schema"] = schema
+            continue
+        if item.get("struct_schema", schema) == schema:
+            item["struct_exclusion_sha256"] = digest
+            item.setdefault("struct_schema", schema)
+            item.setdefault("struct_status", "unavailable")
+    for sha, item in objects.items():
+        if item.get("struct_status") != "conflict" and item.get("struct_invalid_shape") is not True:
+            continue
+        negative = conflict_digests.get(sha, set()) | {
+            digest for status, _schema, digest in recognized_claims.get(sha, ())
+            if status == "ok" and digest is not None
+        } | {digest for _schema, digest in exclusion_claims.get(sha, ())}
+        if len(negative) > _MAX_NATIVE_CONFLICT_DIGESTS:
+            item["struct_conflict_exclusions_truncated"] = True
+        if negative:
+            item["struct_status"] = "conflict"
+            item["struct_schema"] = min(
+                schema for _, schema, _ in recognized_claims.get(sha, ())
+            ) if recognized_claims.get(sha) else item.get("struct_schema", "elf-struct-v1")
+            item.pop("struct_sha256", None)
+            item.pop("struct_exclusion_sha256", None)
+            item["struct_conflict_exclusions"] = sorted(negative)[:_MAX_NATIVE_CONFLICT_DIGESTS]
+    return [objects[sha] for sha in sorted(objects)], projection_truncated, alias_coverage_incomplete
+
+
+def _native_lib_hashes(report: dict) -> list[dict]:
+    return _native_lib_projection(report)[0]
 
 
 def _finding_ids(report: dict) -> list[str]:
@@ -1446,6 +1760,7 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
     domains, cname_edges = _domain_control_iocs(report)
     key_iocs = _key_iocs(report)
     remote_config_objects = _remote_config_objects(report)
+    native_lib_hashes, native_input_truncated, native_alias_incomplete = _native_lib_projection(report)
     entry = {
         "relation_index_version": RELATION_INDEX_VERSION,
         "relation_status": (
@@ -1469,7 +1784,7 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
         "dependency_versions": meta.get("dependency_versions")
         if isinstance(meta.get("dependency_versions"), dict) else None,
         # App .so 指纹（列表维度）：仅供 corpus seen --by so_sha256 召回待复核候选。
-        "native_lib_hashes": _native_lib_hashes(report),
+        "native_lib_hashes": native_lib_hashes,
         # 自建构建环境标识（列表维度）：.so 名与 sha256 都随机化时仍能串案的锚，见 _build_environments。
         "build_environments": _build_environments(report),
         # 签名证书摘要用于候选召回；共享证书不能单独证明家族、开发者或运营主体相同。
@@ -1507,12 +1822,20 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
         # ---- config-chain 跨样本串联维度（同 OSS 对象 / 同配置内容）----
         "remote_config_objects": remote_config_objects,
     }
+    if native_alias_incomplete or native_aliases_require_review(meta, "native_alias_coverage"):
+        entry["native_alias_coverage"] = "incomplete"
     # Omit the field when the analyzer did not produce a bounded verdict.
     # ``unknown`` is an explicit assessed verdict; missing means unassessed and
     # must keep linkage generation partial until the report is re-analysed.
     repack_verdict = _repack_identity_verdict(report)
     if repack_verdict is not None:
         entry["repack_identity_verdict"] = repack_verdict
+    if native_input_truncated:
+        entry["native_input_truncated"] = True
+    if meta.get("native_struct_budget_exhausted") is True:
+        entry["native_struct_budget_exhausted"] = True
+    if meta.get("native_structure_unavailable") is True:
+        entry["native_structure_unavailable"] = True
     passive_ja4 = _passive_ja4_fingerprints(report)
     if passive_ja4:
         entry["passive_ja4"] = passive_ja4
@@ -1523,7 +1846,10 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
 # but every field emitted by manifest_entry is a projection of immutable report
 # bytes and can only be refreshed by add/reindex after digest/scope checks.
 _REPORT_DERIVED_MANIFEST_FIELDS = (
-    frozenset(manifest_entry({})) | {"repack_identity_verdict", "passive_ja4"}
+    frozenset(manifest_entry({})) | {
+        "repack_identity_verdict", "passive_ja4", "native_input_truncated", "native_alias_coverage",
+        "native_struct_budget_exhausted", "native_structure_unavailable",
+    }
 ) - {
     "case_id",  # legacy/catalog authority has a more specific guard below
     "report_path",  # immutable evidence locator has a specific guard below

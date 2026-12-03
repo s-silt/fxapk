@@ -15,8 +15,27 @@ def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+class _BoundedFakeContext(FakeContext):
+    """Local adapter exposing bounded reads over already in-memory synthetic bytes."""
+
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative int")
+        declared = self.declared_size(path)
+        if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+            return None, "missing_declaration"
+        if declared > max_bytes:
+            return None, "declared_over_cap"
+        data = self._files.get(path)
+        if not isinstance(data, bytes):
+            return None, "missing"
+        if len(data) > max_bytes:
+            return None, "actual_over_cap"
+        return data, None
+
+
 def test_analyzer_hashes_app_so_into_meta() -> None:
-    ctx = FakeContext(files={
+    ctx = _BoundedFakeContext(files={
         "lib/arm64-v8a/libclientcore.so": _SO_A,
         "lib/arm64-v8a/libother.so": _SO_B,
     }, native_libs=["lib/arm64-v8a/libclientcore.so", "lib/arm64-v8a/libother.so"])
@@ -30,8 +49,8 @@ def test_analyzer_hashes_app_so_into_meta() -> None:
 
 def test_analyzer_dedups_identical_so() -> None:
     """两个路径中的同字节 .so → 去重为一条指纹；不在分析器内推断来源。"""
-    ctx = FakeContext(files={"lib/a/libx.so": _SO_A, "lib/b/liby.so": _SO_A},
-                      native_libs=["lib/a/libx.so", "lib/b/liby.so"])
+    ctx = _BoundedFakeContext(files={"lib/a/libx.so": _SO_A, "lib/b/liby.so": _SO_A},
+                              native_libs=["lib/a/libx.so", "lib/b/liby.so"])
     hashes = NativeFingerprintAnalyzer().analyze(ctx).meta["native_lib_hashes"]
     assert len([h for h in hashes if h["sha256"] == _sha(_SO_A)]) == 1
 
@@ -46,7 +65,7 @@ def test_hashes_all_abi_variants_same_basename() -> None:
     修前按 basename 塌缩（collect_so_basenames）会把两变体并成一条、漏掉另一个构建；本测试断言两个
     sha256 都在，修前必失败。
     """
-    ctx = FakeContext(files={
+    ctx = _BoundedFakeContext(files={
         "lib/arm64-v8a/libclientcore.so": _SO_ARM64,
         "lib/armeabi-v7a/libclientcore.so": _SO_ARMV7,
     }, native_libs=["lib/arm64-v8a/libclientcore.so", "lib/armeabi-v7a/libclientcore.so"])
@@ -62,7 +81,7 @@ def test_declared_size_gate_skips_oversized_so() -> None:
     模拟「小压缩、巨解压」炸弹 .so：实际字节很小但 zip 声明 200MB。修前无前置 size 门 → read_file
     会被调用（并在真 APK 上让 androguard 全量膨胀进内存）；本测试断言该路径从未进入 reads，修前必失败。
     """
-    class _Recording(FakeContext):
+    class _Recording(_BoundedFakeContext):
         def __init__(self, **kw) -> None:
             super().__init__(**kw)
             self.reads: list[str] = []
@@ -70,6 +89,12 @@ def test_declared_size_gate_skips_oversized_so() -> None:
         def read_file(self, path: str) -> bytes | None:  # type: ignore[override]
             self.reads.append(path)
             return super().read_file(path)
+
+        def read_file_bounded(
+            self, path: str, max_bytes: int
+        ) -> tuple[bytes | None, str | None]:
+            self.reads.append(path)
+            return super().read_file_bounded(path, max_bytes)
 
     big, ok = "lib/arm64-v8a/libbomb.so", "lib/arm64-v8a/libok.so"
     ctx = _Recording(
