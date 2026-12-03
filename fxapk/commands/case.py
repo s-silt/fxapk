@@ -357,20 +357,17 @@ def source_catalog_command(
 
 @case_app.command("ingest-return")
 def ingest_return_command(
-    report_json: Path = typer.Argument(
+    report_json: str = typer.Argument(
         ...,
-        parser=Path,
         help="基线 fxapk report.json（只读，不修改原文件）。",
     ),
-    return_manifest: Path = typer.Argument(
+    return_manifest: str = typer.Argument(
         ...,
-        parser=Path,
         help="离线调证回执清单 JSON。",
     ),
-    out: Path = typer.Option(
+    out: str = typer.Option(
         ...,
         "--out",
-        parser=Path,
         help="新建输出 report.json 路径；独占原子创建，拒绝覆盖、别名或符号链接。",
     ),
     source_sha256: str | None = typer.Option(
@@ -380,7 +377,11 @@ def ingest_return_command(
     ),
 ) -> None:
     """离线导入调证回执并原子生成新报告；核对本地原件字节与绑定，不提升闭环状态。"""
-    from fxapk.core.subpoena_return import SubpoenaReturnError, ingest_subpoena_return
+    from fxapk.core.subpoena_return import (
+        SubpoenaReturnError,
+        SubpoenaReturnErrorCode,
+        ingest_subpoena_return,
+    )
 
     try:
         summary = ingest_subpoena_return(
@@ -398,6 +399,14 @@ def ingest_return_command(
         RecursionError,
         UnicodeError,
     ) as exc:
+        if isinstance(exc, SubpoenaReturnError) and exc.code is SubpoenaReturnErrorCode.UNSUPPORTED_PLATFORM:
+            typer.echo(json.dumps({
+                "status": "unsupported",
+                "error_code": exc.code.value,
+                "message": str(exc),
+                "supported_platforms": ["linux", "win32"],
+            }, ensure_ascii=False), err=True)
+            raise typer.Exit(code=2) from exc
         typer.echo(
             f"错误：离线回执导入失败（{type(exc).__name__}）：{safe_exception_text(exc)}",
             err=True,

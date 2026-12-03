@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -98,8 +99,10 @@ def _synthetic_report(*, closure_status: str | None = "partial") -> dict[str, An
 
 
 def _write_baseline(
-    tmp_path: Path, *, closure_status: str | None = "partial"
+    tmp_path: Path, *, closure_status: str | None = "partial", file_ingest: bool = True,
 ) -> tuple[Path, dict[str, Any], bytes]:
+    if file_ingest and sys.platform not in {"linux", "win32"}:
+        pytest.skip("secure file ingestion is covered on Linux and Windows")
     report = _synthetic_report(closure_status=closure_status)
     raw = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     path = tmp_path / "baseline_report.json"
@@ -183,7 +186,7 @@ def test_subpoena_return_public_apis_reject_mismatched_report(tmp_path: Path) ->
         verify_subpoena_return,
     )
 
-    _, report, report_raw = _write_baseline(tmp_path)
+    _, report, report_raw = _write_baseline(tmp_path, file_ingest=False)
     modified_report = report.copy()
     modified_report["note"] = "Synthetic report binding check"
 
@@ -191,6 +194,43 @@ def test_subpoena_return_public_apis_reject_mismatched_report(tmp_path: Path) ->
         with pytest.raises(SubpoenaReturnError) as exc_info:
             public_api(modified_report, report_raw, {}, manifest_dir=tmp_path)
         assert exc_info.value.code == SubpoenaReturnErrorCode.INVALID_REPORT, public_api.__name__
+
+
+def test_unsupported_platform_refuses_before_file_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fxapk.core import subpoena_return
+
+    report = tmp_path / "unopened-report.json"
+    manifest = tmp_path / "unopened-manifest.json"
+    out = tmp_path / "must-not-exist.json"
+
+    def unexpected_file_io(*args: object, **kwargs: object) -> None:
+        pytest.fail("unsupported ingestion reached the file-I/O implementation")
+
+    cli_paths = {os.path.normcase(str(path)) for path in (report, manifest, out)}
+    original_stat = os.stat
+
+    def check_argument_probe(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if isinstance(path, (os.PathLike, str)):
+            assert os.path.normcase(os.fspath(path)) not in cli_paths, "CLI probed a case input before platform gate"
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(subpoena_return, "_ingest_subpoena_return", unexpected_file_io)
+    monkeypatch.setattr(subpoena_return.sys, "platform", "darwin")
+    with monkeypatch.context() as path_probe:
+        path_probe.setattr(os, "stat", check_argument_probe)
+        result = runner.invoke(cli.app, ["case", "ingest-return", str(report), str(manifest), "--out", str(out)])
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert json.loads(result.stderr) == {
+        "status": "unsupported",
+        "error_code": "unsupported_platform",
+        "message": "secure return ingestion requires Linux or Windows",
+        "supported_platforms": ["linux", "win32"],
+    }
+    with pytest.raises(SubpoenaReturnError) as caught:
+        ingest_subpoena_return(report, manifest, out, fail_on_unverified=False)
+    assert caught.value.code is SubpoenaReturnErrorCode.UNSUPPORTED_PLATFORM
+    assert not out.exists()
 
 
 def test_ingest_return_cli_happy_path_and_letters_offline(
@@ -658,7 +698,7 @@ def test_report_only_subpoena_chain_truncates_oversized_returns() -> None:
     assert projected["returns"] == []
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Linux mount preflight")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux mount preflight")
 def test_mount_table_overflow_rejects_before_pinning_any_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1046,7 +1086,7 @@ def test_strict_ingest_admits_well_formed_hop(tmp_path: Path, kind: str, value: 
 def test_public_return_apis_refuse_over_budget_manifest_before_source_io(tmp_path: Path) -> None:
     from fxapk.core.subpoena_return import MAX_MANIFEST_BYTES, verify_subpoena_return
 
-    _, report, before = _write_baseline(tmp_path)
+    _, report, before = _write_baseline(tmp_path, file_ingest=False)
     manifest = {"note": "x" * (MAX_MANIFEST_BYTES + 1)}
     for call in (verify_subpoena_return, apply_subpoena_return):
         with pytest.raises(SubpoenaReturnError) as caught:

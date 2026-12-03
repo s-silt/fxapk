@@ -49,7 +49,7 @@ from fxapk.core.report_schema import ensure_writable_report_version
 SCHEMA_VERSION = "subpoena-return/1.0"
 CHAIN_META_KEY = "subpoena_return_chain"
 META_WRITE_OWNER = "core.subpoena_return"
-META_WRITE_CATEGORIES = {CHAIN_META_KEY: "record", "closure": "signal"}
+META_WRITE_CATEGORIES = {"subpoena_return_chain": "record", "closure": "signal"}
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
 
 MAX_MANIFEST_BYTES = SMALL_JSON_MAX_BYTES
@@ -101,6 +101,7 @@ class SubpoenaReturnErrorCode(str, Enum):
     INVALID_REPORT = "invalid_report"
     INVALID_MANIFEST = "invalid_manifest"
     UNSUPPORTED_SCHEMA = "unsupported_schema"
+    UNSUPPORTED_PLATFORM = "unsupported_platform"
     UNSAFE_INPUT_PATH = "unsafe_input_path"
     OUTPUT_EXISTS = "output_exists"
     OUTPUT_SYMLINK = "output_symlink"
@@ -122,6 +123,7 @@ _ERROR_MESSAGES: dict[SubpoenaReturnErrorCode, str] = {
     SubpoenaReturnErrorCode.INVALID_REPORT: "baseline report is unreadable or malformed",
     SubpoenaReturnErrorCode.INVALID_MANIFEST: "subpoena return manifest is unreadable or malformed",
     SubpoenaReturnErrorCode.UNSUPPORTED_SCHEMA: "unsupported subpoena return schema version",
+    SubpoenaReturnErrorCode.UNSUPPORTED_PLATFORM: "secure return ingestion requires Linux or Windows",
     SubpoenaReturnErrorCode.UNSAFE_INPUT_PATH: "input path is an unsafe symlink or alias",
     SubpoenaReturnErrorCode.OUTPUT_EXISTS: "output report already exists; refusing to overwrite",
     SubpoenaReturnErrorCode.OUTPUT_SYMLINK: "output path or ancestor is a symlink; refusing write",
@@ -1411,7 +1413,7 @@ def _apply_verified_subpoena_return(
         if k not in {"issue_codes", "resolved_source_path"}
     }
     envelope = _recompute_chain_envelope([*existing, stored_return])
-    meta[CHAIN_META_KEY] = envelope
+    meta["subpoena_return_chain"] = envelope
 
     raw_closure = meta.get("closure")
     if isinstance(raw_closure, Mapping):
@@ -1603,6 +1605,8 @@ def ingest_subpoena_return(
     fail_on_unverified: bool = True,
 ) -> dict[str, Any]:
     """Read local baseline report & return manifest, verify bytes, and atomically create new report."""
+    if sys.platform not in {"linux", "win32"}:
+        raise SubpoenaReturnError(SubpoenaReturnErrorCode.UNSUPPORTED_PLATFORM)
     with ExitStack() as output_pin:
         return _ingest_subpoena_return(
             report_path, manifest_path, out_path,
