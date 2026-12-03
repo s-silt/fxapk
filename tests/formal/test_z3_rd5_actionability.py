@@ -5,9 +5,11 @@ import ast
 import inspect
 from typing import Any
 
-import z3
+import pytest
 
 from fxapk.core import _rd5_actionability as policy
+
+z3 = pytest.importorskip("z3", reason="z3-solver is optional for formal verification suites")
 
 _OPS = {
     ast.Add: lambda a, b: a + b,
