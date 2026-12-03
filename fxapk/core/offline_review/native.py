@@ -59,7 +59,12 @@ def review(data: bytes, options: dict) -> dict:
     query = options.get("query", "info")
     limit = integer(options.get("limit", 200), 1, 1000)
     if query == "info":
-        return result(**common, segments=segments, entry=int(elf["e_entry"]))
+        entry = int(elf["e_entry"])
+        hint = _entry_primitive_hint(data, segments, elf["e_machine"], entry) if elf.little_endian else None
+        output = result(**common, segments=segments, entry=entry)
+        if hint is not None:
+            output["native_crypto_hint"] = hint
+        return output
     if query == "map":
         kind = options.get("address_kind")
         if kind not in {"file", "elf_va"}:
@@ -165,3 +170,44 @@ def review(data: bytes, options: dict) -> dict:
         reasons.append("invalid_instruction_words")
     return result("partial" if reasons else "ok", reasons, **common, matches=matches,
                   result_count=len(matches), search_result="hit" if matches else "no_hit_in_checked_scope")
+
+
+def _entry_primitive_hint(
+    data: bytes, segments: list[dict[str, int]], machine: str, entry: int,
+) -> dict[str, str | float] | None:
+    """Classify one bounded executable window; never output its bytes or address."""
+    if machine == "EM_AARCH64":
+        abi, mode = "aarch64", None
+    elif machine == "EM_ARM":
+        abi, mode = "armeabi-v7a", "thumb" if entry & 1 else "arm"
+        entry &= ~1
+    else:
+        return None
+    matches = [
+        seg for seg in segments
+        if seg["flags"] & 1 and 0 <= entry - seg["elf_va"] < seg["file_size"]
+    ]
+    if len(matches) != 1:
+        return None
+    segment = matches[0]
+    relative = entry - segment["elf_va"]
+    width = min(512, segment["file_size"] - relative)
+    if width < 32:
+        return None
+    from ._rd1_scorer import load_pinned_model
+
+    scorer = load_pinned_model()
+    if scorer is None:
+        return None
+    offset = segment["file_offset"] + relative
+    try:
+        prediction = scorer.score_function(data[offset:offset + width], entry, abi, isa_mode=mode)
+    except (ValueError, RuntimeError):
+        return None
+    if prediction.get("is_crypto_candidate") is not True:
+        return None
+    return {
+        "evidence_level": "heuristic_candidate",
+        "primitive": str(prediction["predicted_primitive"]),
+        "confidence": float(prediction["confidence"]),
+    }
