@@ -531,8 +531,12 @@ def test_legacy_md5_iv_accepts_bounded_nonnumeric_timestamp() -> None:
     assert timestamp not in json.dumps(result.transforms)
 
 
-@pytest.mark.parametrize("raw", [b"a" * 262145, b"[" + b"0," * 4097 + b"0]",
-                                b" ".join(f"host{i}.example".encode() for i in range(513))])
+@pytest.mark.parametrize(
+    "raw",
+    [b"a" * 262145, b"[" + b"0," * 4097 + b"0]",
+     b" ".join(f"host{i}.example".encode() for i in range(513))],
+    ids=("byte-budget", "json-item-budget", "host-budget"),
+)
 def test_terminal_inspection_limits_are_explicit(raw: bytes) -> None:
     result = decode_config_blob(raw)
     assert not result.decoded and not result.domains and not result.ips
