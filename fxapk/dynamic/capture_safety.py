@@ -9,6 +9,38 @@ from typing import Any
 
 _CONDITIONS = ("action_plan_sha256", "initial_state_sha256", "environment_sha256")
 _OUTCOMES = ("onboarding", "network")
+_TOOL_ACTIONS = ("proxy_set", "reverse_set", "floor_started", "floor_pulled")
+_DEVICE_STATES = ("adb", "accessibility", "permissions")
+
+
+def _process_identity(value: object, package: str) -> tuple[int, int, str] | None:
+    if not isinstance(value, Mapping) or value.get("package") != package:
+        return None
+    uid, pid, start = value.get("uid"), value.get("pid"), value.get("process_start")
+    if (type(uid) is not int or not 0 <= uid <= 2**31 - 1
+            or type(pid) is not int or not 1 <= pid <= 2**31 - 1
+            or not isinstance(start, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", start)):
+        return None
+    return uid, pid, start
+
+
+def _perturbation_gaps(check: Mapping[str, Any]) -> set[str]:
+    if "device_state_changes" not in check:
+        return set()
+    changes = check["device_state_changes"]
+    if (not isinstance(changes, Mapping) or len(changes) > len(_DEVICE_STATES)
+            or not changes or any(key not in _DEVICE_STATES for key in changes)):
+        return {"device_state_change_unverified"}
+    gaps = set()
+    for key in _DEVICE_STATES:
+        if key not in changes:
+            continue
+        changed = changes[key]
+        if changed is True:
+            gaps.add(f"{key}_state_change_source_unknown")
+        elif changed is not False:
+            gaps.add("device_state_change_unverified")
+    return gaps
 
 
 def _digest(value: object) -> bool:
@@ -52,10 +84,15 @@ def round_safety(record: Mapping[str, Any], result: Mapping[str, Any], package: 
         "causal_attribution": "not_established",
         "conditions": {}, "assessment_evidence": [],
     }
+    actions = [key for key in _TOOL_ACTIONS if signals.get(key) is True]
+    perturbation_gaps: set[str] = set()
+    process_scope: tuple[int, int, str] | None = None
+    unbound_process = matched_selected_process = False
     observations = result.get("ui_observations")
     for observation in observations if isinstance(observations, list) else []:
         if not isinstance(observation, Mapping) or observation.get("requested_package") != package:
             continue
+        matched_selected_process = False
         foreground = observation.get("target_foreground_confirmed")
         summary["target_foreground_confirmed"] = foreground if type(foreground) is bool else None
         summary.update(onboarding="not_checked", network="not_checked", conditions={}, assessment_evidence=[])
@@ -65,15 +102,45 @@ def round_safety(record: Mapping[str, Any], result: Mapping[str, Any], package: 
         if not isinstance(check, Mapping) or check.get("schema_version") != "capture-safety-check/1":
             continue
         refs = check.get("evidence_refs")
+        process_check = "target_process_identity" in check or "process_observation" in check
         if not _evidence_matches(Path(str(record["output_dir"])), refs):
             summary["assessment_gap"] = "assessment_evidence_missing_or_changed"
+            if "device_state_changes" in check:
+                perturbation_gaps.add("device_state_change_unverified")
+            if process_check:
+                unbound_process = True
             continue
+        # A device-wide delta has no actor. Even a simultaneous recorded tool
+        # action or process-scoped observation cannot account for the delta.
+        perturbation_gaps.update(_perturbation_gaps(check))
+        if process_check:
+            target = _process_identity(check.get("target_process_identity"), package)
+            observed = _process_identity(check.get("process_observation"), package)
+            if (target is None or observed != target
+                    or (process_scope is not None and target != process_scope)):
+                unbound_process = True
+            else:
+                process_scope = target
+                matched_selected_process = True
         summary["assessment_source"] = "producer_assertion_with_hash_bound_artifacts"
         summary["assessment_evidence"] = refs
         summary["conditions"] = {key: check[key] for key in _CONDITIONS if _digest(check.get(key))}
         for key in _OUTCOMES:
             value = check.get(key)
             summary[key] = value if value in ("passed", "failed") else "not_checked"
+    if unbound_process:
+        perturbation_gaps.add("target_process_identity_unverified")
+    if actions or perturbation_gaps or matched_selected_process:
+        summary["device_perturbation"] = {
+            "tool_recorded_actions": actions,
+            "target_process_observation": (
+                "producer_assertion_with_matching_process_identity"
+                if matched_selected_process and not unbound_process else
+                "unverified" if unbound_process else "not_checked"
+            ),
+            "gaps": sorted(perturbation_gaps),
+            "review_only": True,
+        }
     return summary
 
 
@@ -100,6 +167,9 @@ def compare_rounds(records: list[dict[str, Any]]) -> dict[str, Any]:
                 gaps.append(name + "_foreground_not_confirmed")
             if any(health.get(key) not in ("passed", "failed") for key in _OUTCOMES):
                 gaps.append(name + "_business_outcome_not_checked")
+            perturbation = health.get("device_perturbation")
+            if isinstance(perturbation, Mapping) and perturbation.get("gaps"):
+                gaps.append(name + "_device_perturbation_requires_review")
         lc, rc = left.get("conditions", {}), right.get("conditions", {})
         if (not isinstance(lc, Mapping) or not isinstance(rc, Mapping)
                 or any(not _digest(lc.get(key)) or lc.get(key) != rc.get(key) for key in _CONDITIONS)):
