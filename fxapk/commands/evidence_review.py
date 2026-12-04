@@ -54,6 +54,7 @@ def intake_fetch(
     archive: Path = typer.Argument(..., help="Saved fxfetch task-evidence ZIP; never visits the source URL"),
     out: Path | None = typer.Option(None, "--out", help="New intake directory"),
     fxfetch: str = typer.Option("fxfetch", "--fxfetch", help="Trusted local fxfetch CLI executable"),
+    reference_apk: Path | None = typer.Option(None, "--reference-apk", help="Local reference APK for excluding identical packaged configuration from cross-stage leads"),
     fxapk: str | None = typer.Option(None, "--fxapk", help="Trusted local fxapk CLI executable"),
     timeout: int = typer.Option(600, "--timeout", min=1, max=3600),
     review_manifest: Path | None = typer.Option(None, "--review-manifest", help="Run targeted reviews against the matching analyzed APK"),
@@ -72,7 +73,7 @@ def intake_fetch(
             with materialize(source, limit=2 * 1024**3) as local_archive:
                 receipt = run(local_archive, destination.path, fxfetch=fxfetch, fxapk=fxapk, timeout=timeout,
                               review_manifest=review_manifest, progress=_progress,
-                              retain_review_inputs=archive_out is not None)
+                              retain_review_inputs=archive_out is not None, reference_apk=reference_apk)
     except Exception as error:
         typer.echo(json.dumps({"state": "failed", "reason_code": failure_code(error, "fetch_intake_failed"),
                                "exception_type": type(error).__name__}), err=True)

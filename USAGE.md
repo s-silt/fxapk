@@ -348,3 +348,7 @@ pipeline 新生成的报告在 `meta.tool_version_provenance` 保存版本观察
 这只是版本声明的一致性记录，不证明源码未修改或发行构建可信。原有 `tool_version`
 仍优先使用分发版本，corpus 身份与入库策略不变。读取、导出旧报告不会用当前环境补填
 此记录，也不迁移、重键或重写历史证据；旧报告没有该字段表示当时未记录。
+
+## 离线跨阶段基础设施线索
+
+`intake-fetch` 在 `intake.json` 的 `cross_stage_infrastructure` 中输出候选资源、证据位置和两端摘要。对象存储下载与包内更新配置须有相同主机、端口和命名空间。网关响应和包内配置须指向同一完整路径。只核对已通过校验的原包和完整网页材料。`--reference-apk` 可用本机已知原版排除字节相同的配置。每条结果只表示有离线互证的基础设施线索。真机业务流量和源站归属各自需要独立证据。在同时安装两仓的环境中设置 `FX2_REQUIRE_PUBLISHED=1`，运行 `pytest -q tests/test_joint_handoff_corpus.py` 即可用本机 CLI 重放同一批 20 个合成边界归档。

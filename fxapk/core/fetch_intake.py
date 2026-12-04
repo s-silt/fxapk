@@ -2950,7 +2950,8 @@ def _index(output: Path, receipt: dict) -> None:
 def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | None = None,
         timeout: int = 600, review_manifest: Path | None = None,
         progress: Callable[[dict], None] | None = None, retain_review_inputs: bool = False,
-        config_recipes: Sequence[Mapping[str, Any] | CryptoRecipe] | Mapping[str, Any] | None = None) -> dict:
+        config_recipes: Sequence[Mapping[str, Any] | CryptoRecipe] | Mapping[str, Any] | None = None,
+        reference_apk: Path | None = None) -> dict:
     if not 1 <= timeout <= 3600:
         raise ValueError("intake_timeout_invalid")
     if output.exists():
@@ -3068,7 +3069,9 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                                         "--out", str((directory / "report").resolve())], directory / "analyze-process", deadline)
                     stage.update(state=process["state"], reason_codes=process["reason_codes"], process=process)
                     if process["state"] == "ok":
-                        report = json_value(read_bytes(directory / "report" / "original.json"))
+                        report_raw = read_bytes(directory / "report" / "original.json")
+                        report = json_value(report_raw)
+                        stage["json_report_sha256"] = hashlib.sha256(report_raw).hexdigest()
                         meta = report.get("meta", {})
                         if meta.get("sample_sha256") != package["sha256"] or meta.get("online") is not False:
                             raise ValueError("apk_report_contract_mismatch")
@@ -3085,6 +3088,7 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                     code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]{1,80}", str(error)) else "package_stage_failed"
                     stage.update(state="failed", reason_codes=[code], exception_type=type(error).__name__)
             publish()
+        config_result: dict[str, Any] = {}
         try:
             config_result = decode_same_archive_configs(
                 source_copy,
@@ -3126,6 +3130,18 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                 "exception_type": type(error).__name__,
             })
             publish()
+        from fxapk.core.fetch_correlation import project as project_cross_stage
+
+        try:
+            receipt["cross_stage_infrastructure"] = project_cross_stage(
+                output, handoff, receipt["stages"], config_result, source_hash, reference_apk, deadline,
+            )
+        except (OSError, ValueError, TypeError, KeyError, zipfile.BadZipFile, NotImplementedError, RuntimeError):
+            receipt["cross_stage_infrastructure"] = {
+                "schema_version": "fxapk.cross-stage-infrastructure.v1", "state": "unavailable",
+                "source_archive_sha256": source_hash, "runtime_observed": False, "leads": [],
+                "reason_codes": ["offline_evidence_or_policy_unavailable"],
+            }
         if review_manifest is not None:
             from fxapk.core.offline_review.runner import run as review_evidence
 
