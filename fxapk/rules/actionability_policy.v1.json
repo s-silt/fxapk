@@ -1,0 +1,91 @@
+{
+  "anchor_type_codes": {
+    "direct_origin_idc": 2,
+    "edge_cdn_with_origin_candidate": 1,
+    "edge_cdn_without_origin": 0,
+    "scoped_account_or_bucket": 3,
+    "unresolved": 4
+  },
+  "boundary_contract": {
+    "automatic_query_allowed": false,
+    "closure_promotion_allowed": false,
+    "evidence_level": "heuristic_candidate",
+    "operator_inference_allowed": false
+  },
+  "canonical_payload_sha256": "a7f5c089912212182d6c891f3646444f9f96d3df6f1a614d8b90962627b988d0",
+  "evidence_level": "heuristic_candidate",
+  "fit_metadata": {
+    "alpha_grid_results": [
+      {
+        "alpha": 0.1,
+        "projected_int_val_b3_utility": 1.510166,
+        "projected_int_val_b3_utility_exact": 1.5101659267562042,
+        "rounding_boundary_adjustments": 0
+      },
+      {
+        "alpha": 1.0,
+        "projected_int_val_b3_utility": 1.510166,
+        "projected_int_val_b3_utility_exact": 1.5101659267562042,
+        "rounding_boundary_adjustments": 0
+      },
+      {
+        "alpha": 10.0,
+        "projected_int_val_b3_utility": 1.510169,
+        "projected_int_val_b3_utility_exact": 1.5101694945651498,
+        "rounding_boundary_adjustments": 0
+      },
+      {
+        "alpha": 100.0,
+        "projected_int_val_b3_utility": 1.510178,
+        "projected_int_val_b3_utility_exact": 1.5101780399276634,
+        "rounding_boundary_adjustments": 0
+      },
+      {
+        "alpha": 1000.0,
+        "projected_int_val_b3_utility": 1.510156,
+        "projected_int_val_b3_utility_exact": 1.5101559719219664,
+        "rounding_boundary_adjustments": 0
+      }
+    ],
+    "method": "monotonicity_constrained_projected_ridge_mdp_val_selected",
+    "rounding_boundary_adjustments": 0,
+    "selected_l2_alpha": 100.0,
+    "selected_val_b3_utility": 1.510178,
+    "train_non_noise_nodes": 7086005
+  },
+  "fxapk_stable_digest": "073f9ebeec069a56988f8855b8eaeef33a138c799f4527c1ad49d5e5ae277da4",
+  "jurisdiction_codes": {
+    "domestic": 2,
+    "overseas": 0,
+    "unknown": 1
+  },
+  "model_kind": "tiered_exact_int_mdp_policy",
+  "schema_version": "fxapk.subpoena_actionability_policy.v1",
+  "seed": 20260505,
+  "subscore_max": 99999,
+  "subscore_min": 0,
+  "tier_stride": 100000,
+  "weights": {
+    "bias": 22746,
+    "w_account_handle": 2727,
+    "w_business_runtime": 4516,
+    "w_direct_origin_idc": 3678,
+    "w_domestic": 5369,
+    "w_domestic_scoped_synergy": 3572,
+    "w_edge_with_origin": 1172,
+    "w_hop1_verified_return": 3335,
+    "w_hop2_origin_idc": 391,
+    "w_hop2_verified_synergy": 3000,
+    "w_hop_depth_penalty": 830,
+    "w_icp_present": 913,
+    "w_modified_runtime_only_penalty": 1827,
+    "w_multi_source_corroborated": 2861,
+    "w_passive_weak_penalty": 2938,
+    "w_prior_fail_penalty": 2332,
+    "w_scoped_account_bucket": 3720,
+    "w_tls_or_cert_binding": 2063,
+    "w_turnaround_fast": 17846,
+    "w_turnaround_medium": 8188,
+    "w_unknown_jurisdiction": 854
+  }
+}

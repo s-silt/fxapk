@@ -1164,6 +1164,27 @@ def _verify_subpoena_return_bound(
             ):
                 actionability["actionability"] = "review_required"
             actionability["review_gates"] = sorted(review_gates)
+        actionability.pop("review_priority", None)
+        # A local digest is not authenticity. Only authenticated, claim-bound
+        # receipts that independently satisfy report/case linkage can be ranked.
+        if (
+            direct_letter_ready
+            and bytes_ok
+            and report_bound
+            and case_id_ok
+            and hop_claim_bound
+            and hop_authenticated
+            and actionability.get("actionability") == "review_required"
+        ):
+            from fxapk.core._rd5_actionability import advisory_priority
+
+            priority = advisory_priority(
+                jurisdiction=1,
+                authenticated=bytes_ok and report_bound and hop_claim_bound and hop_authenticated,
+                hop_depth=hop_index if hop_index is not None else 0,
+            )
+            if priority is not None:
+                actionability["review_priority"] = priority
         normalized_hops.append(
             {
                 "hop_id": hop_id,
@@ -1184,6 +1205,16 @@ def _verify_subpoena_return_bound(
                 "evidenced_actionability": actionability,
             }
         )
+
+    # Preserve the signed hop order and label only the human review order.
+    ranked: list[tuple[int, int, dict[str, Any]]] = []
+    for index, hop in enumerate(normalized_hops):
+        priority = hop["evidenced_actionability"].get("review_priority")
+        if isinstance(priority, dict) and type(score := priority.get("priority_score")) is int:
+            ranked.append((-score, index, priority))
+    ranked.sort(key=lambda row: (row[0], row[1]))
+    for rank, (_, _, priority) in enumerate(ranked, 1):
+        priority["review_rank"] = rank
 
     return {
         "schema_version": SCHEMA_VERSION,
