@@ -102,6 +102,10 @@ def _address(url, allow_query=False):
         return None
 
 
+def _path_digest(archive, value):
+    return hashlib.sha256((archive + "\0" + value).encode("utf-8")).hexdigest()
+
+
 def eligible(same_host, same_port, same_resource, verified, independent, typed, *,
              conjunction=all):
     return conjunction((same_host, same_port, same_resource, verified, independent, typed))
@@ -166,11 +170,11 @@ class HandoffCorrelator:
                            page.evidence_sha256, page.pointer, app.evidence_sha256, app.pointer)
                     results[key] = {
                         "kind": kind, "scheme": addr[0], "host": addr[1], "port": addr[2],
-                        "resource": prefix[1] if bucket else app_path,
+                        "resource_sha256": _path_digest(archive_digest, prefix[1] if bucket else app_path),
                         "score": sum(w * v for w, v in zip(self.weights, (int(bucket), int(gateway), 2 + int(gateway)), strict=True)),
                         "evidence": [page.evidence_sha256, app.evidence_sha256],
-                        "locations": [page.pointer, app.pointer],
+                        "location_sha256": [_path_digest(archive_digest, row.pointer) for row in (page, app)],
                         "disposition": "infrastructure_lead", "web_source": "saved_web_capture",
                         "app_source": app.kind,
                     }
-        return sorted(results.values(), key=lambda r: (-r["score"], r["kind"], r["host"], r["locations"]))
+        return sorted(results.values(), key=lambda r: (-r["score"], r["kind"], r["host"], r["location_sha256"]))

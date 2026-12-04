@@ -103,3 +103,27 @@ def test_reference_and_changed_report(tmp_path):
     (tmp_path/"package-001/report/original.json").write_bytes(b"{}")
     with pytest.raises(ValueError, match="static_report_digest_mismatch"):
         project(tmp_path, h, stages, {}, archive, None, time.monotonic()+10)
+
+
+def test_gateway_receipt_omits_raw_resource_and_member_paths(tmp_path):
+    from fxapk.core.fetch_correlation import _model
+    from fxapk.core.handoff_correlator import Observation
+
+    archive = digest(b"synthetic archive")
+    path = "/api/" + "synthetic-private-path-marker"
+    pointer = "member/synthetic-private-pointer-marker"
+    web = Observation(
+        "gateway_response", "https://api.example.invalid" + path,
+        digest(b"synthetic web"), archive, pointer, True, True, "dedicated",
+    )
+    app = Observation(
+        "decoded_config", "https://api.example.invalid:443" + path,
+        digest(b"synthetic app"), archive, "assets/config.json#apiEndpoint",
+        True, True, "dedicated",
+    )
+    rows = _model().correlate([web], [app], archive)
+    assert len(rows) == 1
+    serialized = json.dumps(rows)
+    assert path not in serialized and pointer not in serialized
+    assert len(rows[0]["resource_sha256"]) == 64
+    assert len(rows[0]["location_sha256"]) == 2

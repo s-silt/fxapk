@@ -290,7 +290,7 @@ def project(output: Path, handoff: dict, stages: list[dict], cfg: dict, archive:
             continue
         for lead in model.correlate(web, app, archive):
             result["leads"].append({**lead, "sample_sha256": sample, "static_report_sha256": report_sha})
-    result["leads"].sort(key=lambda row: (-row["score"], row["sample_sha256"], row["kind"], row["locations"]))
+    result["leads"].sort(key=lambda row: (-row["score"], row["sample_sha256"], row["kind"], row["location_sha256"]))
     result["state"] = "ranked" if result["leads"] else "insufficient_evidence"
     result["reason_codes"] = sorted(notes)
     return result
