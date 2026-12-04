@@ -14,6 +14,7 @@ from tools import release_plugin_smoke as smoke
 # Independent literals: an accidental change in the checker must not update its fixtures.
 ENTRIES = {
     "android_ui": ("fxapk-android-ui", "fxapk_android_ui.plugin:plugin_factory"),
+    "ebpf": ("fxapk-ebpf", "fxapk_ebpf.plugin:load_plugin"),
     "flutter": ("fxapk-flutter", "fxapk_flutter.plugin:plugin_factory"),
     "hermes": ("fxapk-hermes", "fxapk_hermes.plugin:plugin_factory"),
     "rea": ("fxapk-rea", "fxapk_rea.plugin:plugin_factory"),
@@ -157,8 +158,12 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
     def run_installed(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
         if "rea_registration_ok" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0, "rea_registration_ok", "")
+        if "ebpf_registration_ok" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, "ebpf_registration_ok", "")
         if "mcp_offline_contract_ok" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0, "mcp_offline_contract_ok", "")
+        if "ebpf_default_import_detected" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 2, "", "No such command 'ebpf'")
         return subprocess.CompletedProcess(argv, 2, "", "No such command 'rea'")
 
     monkeypatch.setattr(EntryPoint, "load", load)
@@ -176,8 +181,8 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
         assert receipt["checks"] == [
             "entry_point_inventory", "mcp_metadata_contract", "installed_version",
             "entry_point_loading", "ui_help", "hermes_help", "rea_default_off",
-            "rea_registration_offline", "flutter_valid", "flutter_invalid",
-            "hermes_invalid", "mcp_offline_contract",
+            "ebpf_default_off", "rea_registration_offline", "ebpf_registration_offline",
+            "flutter_valid", "flutter_invalid", "hermes_invalid", "mcp_offline_contract",
         ]
 
 
@@ -197,6 +202,28 @@ def test_registration_failure_is_not_an_optional_pass(tmp_path: Path, monkeypatc
     monkeypatch.setattr(smoke, "run_installed", result)
     with pytest.raises(smoke.SmokeFailure, match="^rea_registration_failed$"):
         smoke.check_rea_registration(tmp_path)
+
+
+def test_ebpf_default_off_and_registration_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        smoke,
+        "run_installed",
+        lambda argv, root: subprocess.CompletedProcess(
+            argv, 2, "", "No such command 'ebpf'\nebpf_default_import_detected",
+        ),
+    )
+    with pytest.raises(smoke.SmokeFailure, match="^ebpf_imported_by_default$"):
+        smoke.check_ebpf_default(tmp_path)
+
+    monkeypatch.setattr(
+        smoke,
+        "run_installed",
+        lambda argv, root: subprocess.CompletedProcess(argv, 1, "", "synthetic ebpf failure"),
+    )
+    with pytest.raises(smoke.SmokeFailure, match="^ebpf_registration_failed$"):
+        smoke.check_ebpf_registration(tmp_path)
 
 
 def test_hermes_check_accepts_fail_closed_receipt_and_rejects_invalid(

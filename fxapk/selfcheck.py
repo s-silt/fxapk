@@ -456,6 +456,14 @@ def _build_entrypoint_plugin_component(
             "rea_opt_in_required",
             "如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1",
         )
+    if name == "ebpf" and os.environ.get("FXAPK_ENABLE_EBPF") != "1":
+        return _component(
+            "plugin:ebpf",
+            "plugin",
+            _STATUS_DISABLED,
+            "ebpf_opt_in_required",
+            "如需使用离线 eBPF uprobe 静态偏移核验，请在该进程环境显式设置 FXAPK_ENABLE_EBPF=1（不代表授权真机挂载）",
+        )
     missing = _missing_dists(_ENTRYPOINT_PLUGIN_DEPS.get(name, ()))
     if missing:
         return _component(
@@ -558,7 +566,7 @@ def _build_metadata_plugin_component(
 
 
 def build_plugin_components() -> list[dict[str, str]]:
-    """通过发行包与入口点元数据核验全部 6 个可选插件就绪度，绝不导入重型插件运行时。"""
+    """通过发行包与入口点元数据核验全部 7 个可选插件就绪度，绝不导入重型插件运行时。"""
     from fxapk.plugins import registry
 
     by_name: dict[str, dict[str, str]] = {}
@@ -631,11 +639,12 @@ def _build_discovered_plugin_components() -> list[dict[str, str]]:
         if status == _STATUS_OK:
             out.append(_component(f"plugin:{name}", "plugin", _STATUS_OK, "可选 fxapk 插件"))
         elif status == _STATUS_DISABLED:
-            fix = (
-                "如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1"
-                if reason == "rea_opt_in_required"
-                else ""
-            )
+            if reason == "rea_opt_in_required":
+                fix = "如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1"
+            elif reason == "ebpf_opt_in_required":
+                fix = "如需使用离线 eBPF uprobe 静态偏移核验，请在该进程环境显式设置 FXAPK_ENABLE_EBPF=1（不代表授权真机挂载）"
+            else:
+                fix = ""
             out.append(
                 _component(
                     f"plugin:{name}",

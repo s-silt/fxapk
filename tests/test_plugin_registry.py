@@ -267,6 +267,7 @@ def test_register_plugin_clis_and_web_supplement_share_rea_opt_in(monkeypatch, o
     (["ui", "snapshot"], frozenset({"android_ui"})),
     (["flutter", "--help"], frozenset({"flutter"})),
     (["rea", "capabilities"], frozenset({"rea"})),
+    (["ebpf", "capabilities"], frozenset({"ebpf"})),
     (["--help"], None),
     ([], None),
     (["hermes", "x"], None),
@@ -314,3 +315,30 @@ def test_rea_command_selection_keeps_opt_in_guard(monkeypatch, optin) -> None:
 
     assert loaded == ([True] if optin == "1" else [])
     assert statuses[0]["status"] == ("ok" if optin == "1" else "disabled")
+
+
+@pytest.mark.parametrize("optin", [None, "", "0", "false", "1"])
+def test_ebpf_command_selection_keeps_opt_in_guard(monkeypatch, optin: str | None) -> None:
+    loaded: list[bool] = []
+
+    def fake_load():
+        loaded.append(True)
+        return lambda: SimpleNamespace(name="ebpf", api_version="1", register_cli=lambda app: None)
+
+    entry = SimpleNamespace(
+        name="ebpf",
+        value="fxapk_ebpf.plugin:load_plugin",
+        dist=SimpleNamespace(metadata={"Name": "fxapk-ebpf"}),
+        load=fake_load,
+    )
+    monkeypatch.setattr(registry, "_entry_points", lambda: [entry])
+    if optin is None:
+        monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
+    else:
+        monkeypatch.setenv("FXAPK_ENABLE_EBPF", optin)
+
+    _plugins, statuses = registry.discover_plugins(registry.plugins_for_argv(["ebpf", "capabilities"], set()))
+
+    assert loaded == ([True] if optin == "1" else [])
+    assert statuses[0]["status"] == ("ok" if optin == "1" else "disabled")
+    assert statuses[0]["reason"] == ("" if optin == "1" else "ebpf_opt_in_required")

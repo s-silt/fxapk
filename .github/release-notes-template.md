@@ -8,7 +8,7 @@ $changes
 
 ## 安装包
 
-核心 **fxapk $core_version** 提供 wheel 与源码归档，并由本流程发布到 PyPI。可选插件均为独立版本，仅通过本页附件分发，不发布到 PyPI：**fxapk-android-ui $plugin_version**（Android CLI 与 adb 自备）、**fxapk-rea $rea_version**（默认关闭，需在进程环境显式设置 `FXAPK_ENABLE_REA=1`；`trace` 另装 `[trace]` extra）、**fxapk-asc $asc_version**（`fxapk dex` 隔离 worker，macOS 上以 `memory_limit_unavailable` 拒绝执行）、**fxapk-flutter $flutter_version**（离线 Flutter AOT 静态分析：仅 Android ARM64，须事先自备本地 Blutter 可执行文件与固定 Docker 镜像，分析不拉取镜像、不编译、不执行 APK；查询与证据包未脱敏，静态汇编与 URL 字面量不是实际网络传输证据）、**fxapk-hermes $hermes_version**（离线 Hermes v89 字节码静态字符串检查：通过 `python -I` 隔离子进程运行，仅产出 host-only 静态候选，不执行字节码且不自动参与 APK 流水线）、**fxapk-mcp $mcp_version**（本机只读 MCP stdio 服务，启动需显式 `--corpus-root`，无网络、无写入，暴露 `corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles` 5 个只读工具；建议搭配同源匹配的 `$core_version` 核心以使用全部 5 个工具，在 2.1.0 核心上 `provider_roles` 返回 `unavailable`）。核心要求 Python $requires_python，插件要求以其包元数据为准。
+核心 **fxapk $core_version** 提供 wheel 与源码归档，并由本流程发布到 PyPI。可选插件均为独立版本，仅通过本页附件分发，不发布到 PyPI：**fxapk-android-ui $plugin_version**（Android CLI 与 adb 自备）、**fxapk-rea $rea_version**（默认关闭，需在进程环境显式设置 `FXAPK_ENABLE_REA=1`；`trace` 另装 `[trace]` extra）、**fxapk-asc $asc_version**（`fxapk dex` 隔离 worker，macOS 上以 `memory_limit_unavailable` 拒绝执行）、**fxapk-flutter $flutter_version**（离线 Flutter AOT 静态分析：仅 Android ARM64，须事先自备本地 Blutter 可执行文件与固定 Docker 镜像，分析不拉取镜像、不编译、不执行 APK；查询与证据包未脱敏，静态汇编与 URL 字面量不是实际网络传输证据）、**fxapk-hermes $hermes_version**（离线 Hermes v89 字节码静态字符串检查：通过 `python -I` 隔离子进程运行，仅产出 host-only 静态候选，不执行字节码且不自动参与 APK 流水线）、**fxapk-mcp $mcp_version**（本机只读 MCP stdio 服务，启动需显式 `--corpus-root`，无网络、无写入，暴露 `corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles` 5 个只读工具；建议搭配同源匹配的 `$core_version` 核心以使用全部 5 个工具，在 2.1.0 核心上 `provider_roles` 返回 `unavailable`）、**fxapk-ebpf $ebpf_version**（默认关闭，需在进程环境显式设置 `FXAPK_ENABLE_EBPF=1`；纯离线只读 BoringSSL / Flutter / Cronet ELF uprobe 静态偏移核验，无法确认时返回 `offset_unverified`，不连设备、不下发内核探针、不单独提升闭环状态）。核心要求 Python $requires_python，插件要求以其包元数据为准。
 
 ```bash
 python -m pip install "fxapk==$core_version"
@@ -18,6 +18,7 @@ python -m pip install ./fxapk_asc-$asc_version-py3-none-any.whl
 python -m pip install ./fxapk_flutter-$flutter_version-py3-none-any.whl
 python -m pip install ./fxapk_hermes-$hermes_version-py3-none-any.whl
 python -m pip install ./fxapk_mcp-$mcp_version-py3-none-any.whl
+python -m pip install ./fxapk_ebpf-$ebpf_version-py3-none-any.whl
 fxapk --version
 fxapk ui --help
 fxapk dex --help
@@ -26,11 +27,11 @@ fxapk hermes --help
 fxapk-mcp --help
 ```
 
-以上命令在下载附件所在目录执行；仅安装需要的插件即可。REA 安装后保持关闭，
-需明确启用时才为该进程设置 `FXAPK_ENABLE_REA=1` 并运行 `fxapk rea --help`。
+以上命令在下载附件所在目录执行；仅安装需要的插件即可。REA 与 eBPF 插件安装后均保持关闭，
+需明确启用时才为该进程设置 `FXAPK_ENABLE_REA=1`（运行 `fxapk rea --help`）或 `FXAPK_ENABLE_EBPF=1`（运行 `fxapk ebpf --help`）。
 `trace` 的可选依赖可通过
 `python -m pip install "./fxapk_rea-$rea_version-py3-none-any.whl[trace]"` 安装。
-插件不会自动启动浏览器、查询第三方或连接设备。本页附件含核心与六个可选插件共十四个归档；插件归档不含 Blutter 可执行文件或 Docker 镜像，Flutter 分析也不会自动拉取或构建它们。
+插件不会自动启动浏览器、查询第三方或连接设备。本页附件含核心与七个可选插件共十六个归档；插件归档不含 Blutter 可执行文件或 Docker 镜像，Flutter 分析也不会自动拉取或构建它们。
 
 定点复核可另装 `python -m pip install "fxapk[review]==$core_version"`，包含 pyelftools、Capstone、cryptography 和 Unicorn。`intake-fetch` 仍需兼容的独立 fxfetch CLI；JADX、adb 与所选后端的 Frida 须自备。命令、状态与范围见[离线复核](https://github.com/$repository/blob/$tag/OFFLINE-REVIEW.md)和[恢复链](https://github.com/$repository/blob/$tag/RECOVERY-PIPELINE.md)。这些入口不自动完成案件闭环或正式 PDF/XLSX 发布。
 

@@ -66,16 +66,16 @@ def _verify(archives: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_accepts_all_fourteen_archives(archives: Path) -> None:
-    assert len(PROJECTS) == 7
-    assert len(list(archives.iterdir())) == 14
+def test_accepts_all_sixteen_archives(archives: Path) -> None:
+    assert len(PROJECTS) == 8
+    assert len(list(archives.iterdir())) == 16
     result = _verify(archives)
     assert result.returncode == 0, result.stderr
     assert "release license check OK:" in result.stdout
 
 
-def test_all_seven_projects_align_pep639_and_license_files() -> None:
-    assert len(PROJECTS) == 7
+def test_all_eight_projects_align_pep639_and_license_files() -> None:
+    assert len(PROJECTS) == 8
     for project_path in PROJECTS:
         pyproject_file = ROOT / project_path
         data = tomllib.loads(pyproject_file.read_text(encoding="utf-8"))
@@ -88,7 +88,11 @@ def test_all_seven_projects_align_pep639_and_license_files() -> None:
 
 @pytest.mark.parametrize(
     "project_path",
-    ["plugins/fxapk-hermes/pyproject.toml", "plugins/fxapk-mcp/pyproject.toml"],
+    [
+        "plugins/fxapk-hermes/pyproject.toml",
+        "plugins/fxapk-mcp/pyproject.toml",
+        "plugins/fxapk-ebpf/pyproject.toml",
+    ],
 )
 @pytest.mark.parametrize("suffix", [".whl", ".tar.gz"])
 @pytest.mark.parametrize("defect", ["missing", "no-expression"])

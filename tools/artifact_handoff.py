@@ -118,7 +118,7 @@ def _archive(target: Path | None, raw: str, outer: str) -> None:
         expected = json.loads(raw, object_pairs_hook=_unique_pairs)
     except (ValueError, RecursionError):
         _reject("INVENTORY_INVALID")
-    if (type(expected) is not dict or len(expected) != 15
+    if (type(expected) is not dict or len(expected) != 17
             or "SHA256SUMS.txt" not in expected
             or not all(_FILENAME.fullmatch(name) and type(digest) is str and _DIGEST.fullmatch(digest)
                        for name, digest in expected.items())):

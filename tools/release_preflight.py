@@ -19,6 +19,7 @@ PROJECTS = (
     "plugins/fxapk-flutter/pyproject.toml",
     "plugins/fxapk-hermes/pyproject.toml",
     "plugins/fxapk-mcp/pyproject.toml",
+    "plugins/fxapk-ebpf/pyproject.toml",
 )
 
 
@@ -27,7 +28,7 @@ def projects(root: Path) -> list[dict[str, str]]:
 
 
 def archive_names(project: dict[str, str]) -> set[str]:
-    # All seven distributions currently build universal pure-Python wheels.
+    # All eight distributions currently build universal pure-Python wheels.
     # A wheel-tag change must update this release contract explicitly.
     name = re.sub(r"[-_.]+", "_", project["name"]).lower()
     version = project["version"].replace("-", "_")
@@ -53,8 +54,8 @@ def verified_inventory(root: Path, core: Path, plugins: Path, assets: Path) -> d
     core_names = archive_names(declared[0])
     plugin_names = set().union(*(archive_names(p) for p in declared[1:]))
     expected = core_names | plugin_names
-    if len(expected) != 14:
-        raise ValueError("expected fourteen distinct release archives")
+    if len(expected) != 16:
+        raise ValueError("expected sixteen distinct release archives")
     built = inventory(core, core_names) | inventory(plugins, plugin_names)
     full_inventory = inventory(assets, expected | {"SHA256SUMS.txt"})
     staged = {name: full_inventory[name] for name in built}
@@ -79,7 +80,7 @@ def validate_archives(root: Path, core: Path, plugins: Path, assets: Path) -> No
 
 
 def render_notes(root: Path, tag: str, repository: str, commit: str) -> str:
-    core, plugin, rea, asc, flutter, hermes, mcp = projects(root)
+    core, plugin, rea, asc, flutter, hermes, mcp, ebpf = projects(root)
     if tag != "v" + core["version"]:
         raise ValueError("release tag does not match core version")
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -97,6 +98,7 @@ def render_notes(root: Path, tag: str, repository: str, commit: str) -> str:
         requires_python=core["requires-python"], rea_version=rea["version"],
         asc_version=asc["version"], flutter_version=flutter["version"],
         hermes_version=hermes["version"], mcp_version=mcp["version"],
+        ebpf_version=ebpf["version"],
     )
     if not notes.strip() or "$changes" not in template:
         raise ValueError("release notes must include CHANGELOG changes")
@@ -157,7 +159,7 @@ def main() -> None:
         notes_path.write_text(notes, encoding="utf-8")
     else:
         write_build_outputs(notes_path, notes, manifest, inventory)
-    print("release preflight OK: fourteen archives, exact SHA-256 inventory, nonempty notes")
+    print("release preflight OK: sixteen archives, exact SHA-256 inventory, nonempty notes")
 
 
 if __name__ == "__main__":
