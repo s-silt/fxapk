@@ -63,7 +63,7 @@ fxapk enrich batch -t targets.txt -o enrich_out
 | Android UI 插件 | 独立 `fxapk-android-ui`（核心 2.0.0+）；外部 Android CLI、adb 与授权设备；见 [完整指南](ANDROID-UI.md) |
 | mitmproxy | 按工具链文档安装在独立环境，并显式映射可执行文件 |
 | JADX 结构解析可选依赖 | 在本分支/源码检出目录下执行 `python -m pip install ".[jadx]"` 安装 `tree-sitter` 与 `tree-sitter-java`；默认仍为正则，仅 API `structure_backend="tree_sitter"` 可选并带回退（无公开 CLI 参数） |
-| Hermes 字节码静态检查 | [fxapk-hermes](plugins/fxapk-hermes/README.md)：显式 `fxapk hermes inspect local.hbc`，支持 v89，纯本机静态、`python -I` 有界执行，不自动扫描；不发布 PyPI（无普通 PyPI 安装命令），已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练（7 包 / 14 归档 + `SHA256SUMS.txt`，尚未打标签发布，可按其 README 源码安装或待正式发版后从 Release 附件 wheel 安装） |
+| Hermes 字节码静态检查 | [fxapk-hermes](plugins/fxapk-hermes/README.md)：显式 `fxapk hermes inspect local.hbc`，支持 v89，纯本机静态、`python -I` 有界执行，不自动扫描；不发布 PyPI（无普通 PyPI 安装命令），可从已发布的 GitHub Release 获取 wheel，或从源码安装 |
 | 本机只读语料库 MCP 服务 | [fxapk-mcp](plugins/fxapk-mcp/README.md)：本机只读 stdio 服务，启动需 `--corpus-root`，无网络、无写入，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL；暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），严格白名单投影、不回显敏感原值/密钥/保管编号/路径且对报告级回执保持 fail-closed，建议搭配同源匹配核心（旧核心缺少对应 API 时相关新工具返回 `unavailable`）。不发布 PyPI，源码安装见其 README |
 
 默认 `capture`/`auto` 仍要求 Frida；显式 `capture --mode floor-only` 不用 Frida，
