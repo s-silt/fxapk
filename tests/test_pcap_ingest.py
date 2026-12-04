@@ -1511,3 +1511,95 @@ def test_mid_stream_read_error_is_read_error_not_parse_error(monkeypatch) -> Non
     assert summ.parse_status == "read_error"
     assert summ.error == "OSError: [Errno 5] HYP synthetic read failure"
     assert summ.flows == []
+
+
+
+def _wk01_capture(length: int = 20, packets: int = 6) -> bytes:
+    local, peer = "10.0.0.2", "203.0.113.99"
+    return _pcap([
+        _eth(
+            _ipv4(_udp(b"x" * length, 50000, 443), 17, local, peer) if index % 2 == 0
+            else _ipv4(_udp(b"x" * length, 443, 50000), 17, peer, local),
+            0x0800,
+        )
+        for index in range(packets)
+    ])
+
+
+def test_wk01_flow_shape_coverage_uses_current_capture_uid(tmp_path, monkeypatch) -> None:
+    from fxapk.network import _rd2_flow_protocol
+
+    path = tmp_path / "report.json"
+    path.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip == "203.0.113.99")
+    calls = []
+    monkeypatch.setattr(_rd2_flow_protocol, "classify_metadata", lambda samples, proto: calls.append(samples))
+    carrier = "udp/203.0.113.99:443"
+    target = {carrier: {"attribution": "confirmed", "is_target_app": True, "uid": 10255}}
+    background = {carrier: {"attribution": "confirmed", "is_target_app": False, "uid": 1000}}
+
+    def merge(length, attr):
+        summary = pcap_ingest.parse_pcap_bytes(_wk01_capture(length))
+        pcap_ingest.merge_into_report_json(str(path), summary, attr)
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    first = merge(20, target)
+    coverage = first["meta"]["pcap_flow_shape_coverage"]
+    assert (coverage["evaluated_flows"], coverage["unevaluated_flows"]) == (1, 0)
+    repeated = merge(20, target)
+    assert repeated["meta"]["pcap_flow_shape_coverage"] == coverage
+    assert len(repeated["meta"]["runtime_pcap_merges"]) == 1
+    session_two = merge(35, target)
+    assert session_two["meta"]["pcap_flow_shape_coverage"]["evaluated_flows"] == 1
+    assert len(calls) == 3 and calls[0] != calls[-1]
+    assert session_two["endpoints"][0]["enrichment"]["runtime"]["target_attributed"] is True
+
+    # Historical target evidence must not classify a different, currently non-target capture.
+    for length, attr in [(38, background), (40, None)]:
+        unbound = merge(length, attr)["meta"]["pcap_flow_shape_coverage"]
+        assert unbound["evaluated_flows"] == 0
+        assert unbound["unevaluated_flows"] == 1
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("scenario", "reason"), [("truncated", "truncated_capture"), ("limit", "budget_exceeded")]
+)
+def test_wk01_capture_gap_is_explicit_without_inventing_missing_flow_counts(
+    tmp_path, monkeypatch, scenario, reason
+) -> None:
+    data = _wk01_capture()
+    if scenario == "truncated":
+        data = data[:-1]
+    else:
+        monkeypatch.setattr(pcap_ingest, "MAX_CAPTURE_BYTES", 1)
+    path = tmp_path / "report.json"
+    path.write_text("{}", encoding="utf-8")
+    summary = pcap_ingest.parse_pcap_bytes(data)
+    pcap_ingest.merge_into_report_json(str(path), summary)
+    coverage = json.loads(path.read_text(encoding="utf-8"))["meta"]["pcap_flow_shape_coverage"]
+    assert coverage["inventory_complete"] is False
+    assert coverage["capture_gap"] == reason
+    assert coverage["evaluated_flows"] == 0
+    assert coverage["observed_flows"] == coverage["unevaluated_flows"]
+
+
+def test_wk01_failure_stays_visible_after_success_and_replay(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip == "203.0.113.99")
+    path = tmp_path / "report.json"
+    path.write_text("{}", encoding="utf-8")
+    failed = pcap_ingest.parse_pcap_bytes(_wk01_capture()[:-1])
+    successful = pcap_ingest.parse_pcap_bytes(_wk01_capture(length=50))
+
+    def merge(summary):
+        pcap_ingest.merge_into_report_json(str(path), summary)
+        return json.loads(path.read_text(encoding="utf-8"))["meta"]["pcap_flow_shape_coverage"]
+
+    first = merge(failed)
+    assert first["historical_capture_gaps"] == ["truncated_capture"]
+    latest = merge(successful)
+    assert latest["capture_fingerprint"] != first["capture_fingerprint"]
+    assert latest["parse_status"] == "ok"
+    assert latest["historical_capture_gaps"] == ["truncated_capture"]
+    assert merge(failed) == latest
+    assert merge(successful) == latest
