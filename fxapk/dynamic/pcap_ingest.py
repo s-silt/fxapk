@@ -511,6 +511,7 @@ class Flow:
     ja3: set[str] = field(default_factory=set)
     ja4: set[str] = field(default_factory=set)  # JA4 指纹：仅严格长度校验的完整 ClientHello 产出；截断/畸形不猜
     flags: set[str] = field(default_factory=set)  # 本方向见到的 TCP 标志：syn/ack/synack/rst/fin/psh
+    flow_shape_lengths: list[tuple[float, int]] = field(default_factory=list, repr=False)
     payload_bytes: int = 0  # 本方向 L4 应用层载荷累计字节（TCP：TCP 头之后）
     # QUIC（HTTP/3）长包头明文元数据（RFC 9000 §17.2，纯 stdlib、无需解密）——供 h3 归因 + 按连接 ID
     # 跨 IP 迁移/NAT 重绑关联（五元组聚合做不到）。各 set 有 per-flow 上限（见 _MAX_QUIC_CIDS）。
@@ -1118,6 +1119,8 @@ def _process_frame(
     f.packets += 1
     f.bytes_ += len(frame)
     f.last_ts = ts
+    if app and len(app) <= 65535 and len(flows) <= 256 and len(f.flow_shape_lengths) < 32:
+        f.flow_shape_lengths.append((ts, len(app)))
     f.payload_bytes += len(app)  # TCP/UDP 均计 L4 应用层载荷（UDP C2/QUIC 只有 UDP 载荷也算有载荷）
     if proto_num == 6:
         for name, bit in (("fin", 0x01), ("syn", 0x02), ("rst", 0x04), ("psh", 0x08), ("ack", 0x10)):
@@ -2626,7 +2629,62 @@ def _runtime_endpoint_dicts(
             "scope": EvidenceScope.CASE_EVIDENCE.value,
         })
 
+    _attach_flow_shape_candidates(summary, remotes, app_attr, by_ip)
     return list(by_ip.values())
+
+
+def _attach_flow_shape_candidates(
+    summary: PcapSummary, remotes: list[RemoteEndpoint],
+    app_attr: dict[str, dict] | None, by_ip: dict[str, dict],
+) -> None:
+    """Use only independently attributed, unambiguous captured flow pairs."""
+    if app_attr is None or summary.parse_status != "ok":
+        return
+    from fxapk.network._rd2_flow_protocol import classify_metadata
+
+    # Do not claim attribution for a prefix of a truncated flow inventory.
+    if len(summary.flows) > 256:
+        return
+    directional = {
+        (f.proto, f.src_ip, f.src_port, f.dst_ip, f.dst_port): f
+        for f in summary.flows
+    }
+    if len(directional) != len(summary.flows):
+        return
+    by_peer: dict[tuple[str, str, int], list[Flow]] = {}
+    for flow in summary.flows:
+        key = (flow.proto, flow.dst_ip, flow.dst_port)
+        by_peer.setdefault(key, []).append(flow)
+    emitted: set[str] = set()
+    attempts = 0
+    for remote in remotes[:256]:
+        if attempts >= 16:
+            break
+        if (remote.ip in emitted or remote.sni or remote.connection_count != 1
+                or remote.out_bytes <= 0 or remote.in_bytes <= 0
+                or _attr_block(app_attr, remote).get("target_attributed") is not True):
+            continue
+        outbound = by_peer.get((remote.proto, remote.ip, remote.port), [])
+        if len(outbound) != 1:
+            continue
+        flow = outbound[0]
+        reverse = directional.get(
+            (flow.proto, flow.dst_ip, flow.dst_port, flow.src_ip, flow.src_port)
+        )
+        if reverse is None or not reverse.flow_shape_lengths or not flow.flow_shape_lengths:
+            continue
+        packets = sorted(
+            [(ts, 1, length) for ts, length in flow.flow_shape_lengths]
+            + [(ts, -1, length) for ts, length in reverse.flow_shape_lengths]
+        )[:32]
+        # Never invent interleaving when timestamps cannot resolve direction.
+        if any(a[0] == b[0] and a[1] != b[1] for a, b in zip(packets, packets[1:])):
+            continue
+        attempts += 1
+        candidate = classify_metadata(tuple((d, length) for _, d, length in packets), remote.proto)
+        if candidate is not None:
+            by_ip[remote.ip]["enrichment"]["protocol_shape_candidate"] = candidate
+            emitted.add(remote.ip)
 
 
 def _merge_runtime_endpoint_dicts(payload: dict, fresh: list[dict]) -> int:

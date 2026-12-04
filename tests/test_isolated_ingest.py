@@ -305,3 +305,37 @@ def test_pcap_streaming_checks_actual_size_before_over_budget_verdict(tmp_path, 
         isolated_ingest._compute_pcap_streaming(staged, 15)
     summary = isolated_ingest._compute_pcap_streaming(staged, 16)
     assert summary.parse_status == "resource_limit"
+
+
+def _shape_wire_row() -> dict:
+    summary = pcap_ingest.PcapSummary(
+        flows=[pcap_ingest.Flow("TCP", "192.0.2.1", 1, "192.0.2.2", 2)]
+    )
+    return json.loads(isolated_ingest.encode_result("pcap", summary))
+
+
+def test_isolated_pcap_shape_lengths_restore_pairs() -> None:
+    doc = _shape_wire_row()
+    doc["flows"][0]["flow_shape_lengths"] = [[0, 1], [1.25, 65535]]
+    result = isolated_ingest._pcap_from_doc(doc)
+    assert result.flows[0].flow_shape_lengths == [(0.0, 1), (1.25, 65535)]
+
+
+@pytest.mark.parametrize("metadata", [
+    None, [[0, 1]] * 33, [[0]], [[0, 1, 2]], [[True, 1]], [[0, True]],
+    [["0", 1]], [[0, 1.0]], [[0, 0]], [[0, 65536]], [[-1, 1]],
+    [[float("nan"), 1]], [[float("inf"), 1]], [[2**65, 1]],
+])
+def test_isolated_pcap_rejects_invalid_shape_lengths(metadata: object) -> None:
+    doc = _shape_wire_row()
+    doc["flows"][0]["flow_shape_lengths"] = metadata
+    with pytest.raises(ValueError, match="invalid_output"):
+        isolated_ingest._pcap_from_doc(doc)
+
+
+def test_isolated_pcap_rejects_too_many_flows_with_shape_lengths() -> None:
+    doc = _shape_wire_row()
+    doc["flows"][0]["flow_shape_lengths"] = [[0, 1]]
+    doc["flows"] *= 257
+    with pytest.raises(ValueError, match="invalid_output"):
+        isolated_ingest._pcap_from_doc(doc)
