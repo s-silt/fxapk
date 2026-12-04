@@ -352,11 +352,21 @@ jobs:
                     and case.get("name", "").startswith(base + "[")]
           assert [case.get("name") for case in others] == [f"{base}[00000014-emulation_budget_exhausted]"], others
           PY
-      - name: Run tests (macOS / Windows)
-        if: runner.os != 'Linux'
+      - name: Run tests (macOS)
+        if: runner.os == 'macOS'
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
         run: python -m pytest -q -n auto --dist worksteal
+      - name: Run Node smoke serially (Windows)
+        if: runner.os == 'Windows'
+        env:
+          FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
+        run: python -m pytest -q -n 0 tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
+      - name: Run remaining tests (Windows)
+        if: runner.os == 'Windows'
+        env:
+          FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
+        run: python -m pytest -q -n auto --dist worksteal --deselect=tests/test_node_stage_diagnostic.py::test_benign_node_arithmetic_output
       # ★合成基线不可变守卫：CI 运行期间 tests/synthetic（快照基线 + 检出基线 + 夹具）被任何
       #   步骤改写即红。测试进程内的 env 自检（test_baseline_update_env_var_not_set）只看得见
       #   pytest 自己的环境——"某步骤先设 APKSCAN_ALLOW_BASELINE_UPDATE=1 跑更新器、unset 后
