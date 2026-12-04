@@ -77,6 +77,19 @@
   - `subpoena_receipts`：报告级只读投影恒 fail-closed（`chain_complete=false`、`independently_authenticated=false`、`closure_promoted=false`、`confirmed_pending_hop_count=0`、`review_only=true`、`scope` 中的 `case_evidence` 降为 `legacy_unspecified`），剥离原始回执/跳点 ID、保管编号、时间戳原值、文件路径、目标地址与受文方/取证文本。
   - `decode_provenance`：仅投影规范 64 位摘要、步骤/算法形态枚举、归因与截断标志及白名单缺口码；强制 `runtime_observed=false` 与 `establishes_operator=false`；外层 `decode_eligible=false` 与 JVM `javax.crypto.Cipher` 配方恒排除在可解码计数外；绝不回显密钥、IV、AAD、明文、URL、归档成员路径、`recipe_id` 或原始后端；超扫描/输出上限时向上传播为 `truncated=true` 与 `status="partial"`。
 
+## 8. 周报 #001：归因、覆盖与可复核性（WK01-B）
+
+- 文件：`tests/formal/test_z3_wk01_eight_invariants.py`、`tests/test_tzrat_cohosting_counterexamples.py`。
+- 1：跨视图相似度不能替代原始 APK 哈希绑定；对拍采集对照回执的同原件门禁。
+- 2：跨会话评估须按会话隔离训练集与测试集；当前没有流量跨会话训练入口，仅校验参考切分契约。
+- 3：未评估不等于无流量；对拍采集质量判定的解析失败原因。
+- 4：相同网络指纹不能反超 UID 归属门；对拍端点归属裁决。
+- 5：共享基础设施不能确证运营者；同 IP 异端口、同 CDN 异租户、共用证书、历史 IP、离线 BGP、同名线索均覆盖合成反例。
+- 6：运行时修改不同于原始运行证据；对拍采集质量门与运行变体投影。
+- 7：后续成功不能擦除已证实的覆盖缺口；对拍运行清单的持续降级。
+- 8：重复导入幂等，串并行产物一致；对拍运行清单合并的规范字节，另由流量及分析器回归覆盖实际执行路径。
+
+Z3 校验有限谓词；生产对拍是合成回归，不代表真实设备验收或任意程序行为的证明。
 ## 未覆盖
 
 - 无新增未覆盖项；各节所列假设、范围外限制及未在当前 worker 中重跑验证的说明均有效。
