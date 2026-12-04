@@ -457,8 +457,8 @@ def extract_blob_features(raw: bytes) -> list[float]:
                 b64_dec_zip = 1.0 if len(dec) >= 2 and (dec[:2] == b'\x1f\x8b' or (dec[0] & 15 == 8 and dec[0] >> 4 <= 7 and ((dec[0] << 8 | dec[1]) % 31 == 0))) else 0.0
                 b64_dec_m16 = 1.0 if full_len_exact and b64_full_dec_len >= 16 and (b64_full_dec_len % 16 == 0) else 0.0
                 b64_dec_ent = _entropy_norm(dec[:1024])
-        except Exception:
-            pass
+        except ValueError:
+            raise ValueError('invalid_blob_transport') from None
     hex_dec_m16 = 0.0
     hex_dec_ent = 0.0
     if is_hex > 0.0:
@@ -468,8 +468,8 @@ def extract_blob_features(raw: bytes) -> list[float]:
             hdec = bytes.fromhex(compact[:2048].decode('ascii'))
             if hdec:
                 hex_dec_ent = _entropy_norm(hdec[:1024])
-        except Exception:
-            pass
+        except ValueError:
+            raise ValueError('invalid_blob_transport') from None
     raw_def_ok = 1.0 if has_gzip == 0.0 and has_zlib == 0.0 and (printable < 0.9) and (bounded_decompress(scan_chunk, 'raw_deflate', max_out=65536) is not None) else 0.0
     return [has_gzip, has_zlib, starts_json, has_env, is_b64_std, is_b64_url, is_hex, has_ws, math.log1p(n_total), 1.0 if n_total % 16 == 0 else 0.0, 1.0 if n_total % 4 == 0 else 0.0, 1.0 if n_total % 2 == 0 else 0.0, 1.0 if n_total >= 28 and n_total % 16 != 0 else 0.0, 1.0 if n_total >= 32 and n_total % 16 == 0 else 0.0, head_win_ent, h16_ent, t16_ent, body_ent - h16_ent, printable, alnum, hex_c, b64_std_c, b64_url_c, zero_r, high_r, chi2_u, b64_dec_zip, b64_dec_m16, b64_dec_ent, hex_dec_m16, hex_dec_ent, raw_def_ok]
 
@@ -560,7 +560,11 @@ class BlobPreclassifier:
             return self._abstain_result('empty_blob_abstained', 'abstained_empty')
         if n > MAX_BLOB_BYTES:
             return self._abstain_result('oversized_abstained', 'abstained_oversized')
-        return self._format_prediction(self._raw_scores_clean(extract_blob_features(raw)))
+        try:
+            features = extract_blob_features(raw)
+        except ValueError:
+            return self._abstain_result('invalid_transport_abstained', 'abstained_invalid_input')
+        return self._format_prediction(self._raw_scores_clean(features))
 
 @_cache(maxsize=1)
 def load_pinned_model() -> BlobPreclassifier | None:
