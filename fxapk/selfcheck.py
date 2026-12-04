@@ -658,6 +658,20 @@ def _build_discovered_plugin_components() -> list[dict[str, str]]:
     return out
 
 
+def _bgp_snapshot_component() -> dict[str, str]:
+    from fxapk.core._offline_ip_intel import Snapshot, SnapshotError
+    from fxapk.enrichers.bgp_topology import offline_snapshot_path
+
+    path = offline_snapshot_path()
+    if path is None:
+        return _component("offline_bgp_snapshot", "local_data", _STATUS_DISABLED, "not configured")
+    try:
+        with Snapshot(path):
+            return _component("offline_bgp_snapshot", "local_data", _STATUS_OK, "ready")
+    except SnapshotError:
+        return _component("offline_bgp_snapshot", "local_data", _STATUS_UNAVAILABLE, "validation failed")
+
+
 def run_selfcheck(
     *,
     online: bool = True,
@@ -681,6 +695,7 @@ def run_selfcheck(
         _component("core", "core", _STATUS_OK, "静态分析核心（零环境，always-on）"),
         # ★放在核心项之后、任何能力项之前：其它项全绿也挡不住"你跑的根本不是这份代码"。
         build_version_component(),
+        _bgp_snapshot_component(),
     ]
     components += [_dep_component(label, mod, fix, why) for label, mod, fix, why in _OPTIONAL_DEPS]
     if _static_inventory:

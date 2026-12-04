@@ -733,6 +733,12 @@ def _stage_enrich(state: _PipelineState) -> None:
         )
     )
     if not config.online:
+        from fxapk.enrichers.bgp_topology import attach_offline_snapshot_review
+
+        attach_offline_snapshot_review(
+            [endpoint for endpoint in targets if endpoint.kind == "ip"],
+            limit=min(static_ip_limit, target_limit),
+        )
         meta["enrichment_skipped_offline"] = True
         meta["enrichment_plan"] = {
             "policy_version": "analyze-enrichment-budget/v1",

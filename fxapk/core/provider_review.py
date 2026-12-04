@@ -984,8 +984,19 @@ def assess_evidenced_actionability(
     else:
         tier = "insufficient_evidence"
 
+    priority = None
+    if tier == "review_required" and recipient_evidenced:
+        from fxapk.core._rd5_actionability import advisory_priority
+
+        jur_code = (
+            2 if jurisdiction == forensic.JURIS_DOMESTIC
+            else 0 if jurisdiction == forensic.JURIS_FOREIGN
+            else 1
+        )
+        priority = advisory_priority(jurisdiction=jur_code, authenticated=False, hop_depth=0)
     sorted_signals = sorted(signals)
     return {
+        **({"review_priority": priority} if priority is not None else {}),
         "kind": "evidenced_actionability",
         "actionability": tier,
         "target_kind": target_kind,
