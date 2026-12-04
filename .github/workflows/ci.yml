@@ -357,6 +357,23 @@ jobs:
         env:
           FXAPK_REQUIRE_BUILD_TOOLCHAIN: "1"
         run: python -m pytest -q -n auto --dist worksteal
+      - name: Set up pinned Node.js LTS (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.23.0"
+          package-manager-cache: false
+      - name: Diagnose and warm up Node.js (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          (Get-Command node -CommandType Application -ErrorAction Stop).Source
+          $startup = [System.Diagnostics.Stopwatch]::StartNew()
+          node --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Node version startup: $($startup.ElapsedMilliseconds) ms"
+          node -e "console.log('warmup_ok')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run Node smoke serially (Windows)
         if: runner.os == 'Windows'
         env:
