@@ -81,6 +81,7 @@ META_WRITE_CATEGORIES = {
     'runtime_merged': 'signal',
     'runtime_merged_inventory': 'record',
     'runtime_pcap_merges': 'record',
+    'pcap_flow_shape_coverage': 'record',
     'runtime_pcap_attribution_ledger': 'record',
     # 带 --uid-sockets 回灌时写：与 capture 落**同一个键**，下游（closure 门控、报告）
     # 不必区分归因数据是哪条路径产的。见 merge_into_report_json。
