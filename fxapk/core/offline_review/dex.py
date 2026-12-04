@@ -6,9 +6,40 @@ import os
 import re
 import struct
 import zlib
+from itertools import islice
 from pathlib import Path
 
 from .common import result, sha256
+
+
+_MAX_PRIORITY_OPCODES = 64
+
+
+def _review_priority(candidates: list[tuple[int, int, tuple[str, ...]]]) -> dict | None:
+    # Order already-decoded targets using opcode categories only, never operands.
+    if not candidates:
+        return None
+
+    from ._rd4_ranker import load_pinned_model
+
+    model = load_pinned_model()
+    if model is None:
+        return None
+    scored = []
+    for index, instruction_count, opcodes in candidates:
+        if opcodes:
+            score = max(model.score_branch({
+                "opcode": opcode, "caller_insns": instruction_count,
+            }) for opcode in opcodes)
+            scored.append((score, index))
+    if not scored:
+        return None
+    return {
+        "evidence_level": "heuristic_candidate",
+        "method": "opcode_metadata_only",
+        "target_indices": [index for _, index in sorted(scored, key=lambda row: (-row[0], row[1]))],
+        "max_opcodes_per_target": _MAX_PRIORITY_OPCODES,
+    }
 
 
 def review(data: bytes, options: dict) -> dict:
@@ -40,7 +71,8 @@ def review(data: bytes, options: dict) -> dict:
             if key in targets:
                 methods.setdefault(key, []).append(method)
     rows, reasons = [], set()
-    for target in targets:
+    candidates: list[tuple[int, int, tuple[str, ...]]] = []
+    for index, target in enumerate(targets):
         found = methods.get(target, [])
         row = {"target": target, "state": "missing", "instructions": 0, "code_sha256": None}
         if len(found) == 1:
@@ -56,6 +88,11 @@ def review(data: bytes, options: dict) -> dict:
                 row.update(state="decoded" if valid else "decode_failed", instructions=len(instructions),
                            code_sha256=sha256(bytecode), code_offset=method.get_code_off(),
                            byte_count=len(bytecode))
+                if valid:
+                    opcodes = tuple(dict.fromkeys(
+                        insn.get_name() for insn in islice(instructions, _MAX_PRIORITY_OPCODES)
+                    ))
+                    candidates.append((index, len(instructions), opcodes))
         elif len(found) > 1:
             row["state"] = "ambiguous"
         if row["state"] != "decoded":
@@ -108,6 +145,8 @@ def review(data: bytes, options: dict) -> dict:
         reasons.update(jadx["reason_codes"])
     else:
         reasons.add("jadx_not_requested")
+    priority = _review_priority(candidates)
+    advisory = {} if priority is None else {"dex_review_priority": priority}
     return result("partial" if reasons else "ok", sorted(reasons), header_checks=checks,
                   targets=rows, jadx=jadx, repair_performed=False, method_coverage="explicit_targets_only",
-                  all_dex_recovered="unknown", semantic_completeness="not_proven")
+                  all_dex_recovered="unknown", semantic_completeness="not_proven", **advisory)

@@ -1,10 +1,12 @@
 """Packaged static review models stay separate from decoding and evidence."""
+import base64
+from pathlib import Path
 from types import SimpleNamespace
 
-from pytest import MonkeyPatch
+from pytest import MonkeyPatch, importorskip
 
 from fxapk.config.decode import blob_shape_for_review
-from fxapk.core.offline_review import _rd1_scorer, _rd4_preclassifier, _rd4_ranker, native
+from fxapk.core.offline_review import _rd1_scorer, _rd4_preclassifier, _rd4_ranker, dex, native
 
 
 def test_static_weights_have_their_original_hashes() -> None:
@@ -33,3 +35,19 @@ def test_blob_advisory_is_bounded_and_does_not_return_decoded_bytes() -> None:
         assert set(result) == {"evidence_level", "shape", "confidence"}
         assert result["evidence_level"] == "heuristic_candidate"
 
+
+def test_dex_review_publishes_advisory_for_decoded_targets_only(monkeypatch: MonkeyPatch) -> None:
+    importorskip("androguard")
+    data = base64.b64decode((Path(__file__).parent / "fixtures/recovery/synthetic.dex.b64").read_bytes())
+    options = {"targets": ["LRecoveryFixture;->add(I)I", "LRecoveryFixture;->add(II)I"]}
+    result = dex.review(data, options)
+    priority = result.pop("dex_review_priority")
+    assert priority == {
+        "evidence_level": "heuristic_candidate",
+        "method": "opcode_metadata_only",
+        "target_indices": [1],
+        "max_opcodes_per_target": 64,
+    }
+    assert [row["state"] for row in result["targets"]] == ["missing", "decoded"]
+    monkeypatch.setattr(_rd4_ranker, "load_pinned_model", lambda: None)
+    assert dex.review(data, options) == result
