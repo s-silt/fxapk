@@ -307,6 +307,25 @@ def _pcap_doc(summary: PcapSummary) -> dict[str, Any]:
     }
 
 
+def _checked_flow_shape_lengths(value: object) -> list[tuple[float, int]]:
+    if not isinstance(value, list) or len(value) > 32:
+        raise ValueError("invalid_output")
+    checked: list[tuple[float, int]] = []
+    for item in value:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("invalid_output")
+        timestamp, length = item
+        if (
+            not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool)
+            or not 0 <= timestamp <= 2**64
+            or not isinstance(length, int) or isinstance(length, bool)
+            or not 1 <= length <= 65535
+        ):
+            raise ValueError("invalid_output")
+        checked.append((float(timestamp), length))
+    return checked
+
+
 def _pcap_from_doc(doc: object) -> PcapSummary:
     from fxapk.dynamic.pcap_ingest import DnsRecord, Flow, PcapSummary
 
@@ -317,6 +336,7 @@ def _pcap_from_doc(doc: object) -> PcapSummary:
         raise ValueError("invalid_output")
     set_fields = _flow_set_fields()
     rebuilt: list[Flow] = []
+    shape_flow_count = 0
     for item in flows:
         if not isinstance(item, dict):
             raise ValueError("invalid_output")
@@ -326,6 +346,12 @@ def _pcap_from_doc(doc: object) -> PcapSummary:
                 if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                     raise ValueError("invalid_output")
                 value = set(value)
+            elif key == "flow_shape_lengths":
+                value = _checked_flow_shape_lengths(value)
+                if value:
+                    shape_flow_count += 1
+                    if shape_flow_count > 256:
+                        raise ValueError("invalid_output")
             values[key] = value
         rebuilt.append(Flow(**values))
     if any(not isinstance(item, dict) for item in records) or not all(isinstance(q, str) for q in queries):
