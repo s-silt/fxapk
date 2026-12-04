@@ -12,3 +12,4 @@ tests/fixtures/rea_trace/inline.html -text
 /tools/fixed_jadx_gate.py text eol=lf
 /fxapk/rules/public_suffix_list.dat -text
 /fxapk/rules/MPL-2.0.txt -text
+/fxapk/rules/*.v1.json -text
