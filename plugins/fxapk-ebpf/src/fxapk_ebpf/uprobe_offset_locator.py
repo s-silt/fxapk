@@ -1029,6 +1029,31 @@ def _normalize_mapped_ranges(
     return merged, None
 
 
+def _intervals_overlap(
+    left: list[tuple[int, int]],
+    right: list[tuple[int, int]],
+) -> bool:
+    """Return True in O((N+M) log(N+M)) if any half-open interval in ``left`` overlaps ``right``."""
+    if not left or not right:
+        return False
+    la = sorted(iv for iv in left if iv[1] > iv[0])
+    rb = sorted(iv for iv in right if iv[1] > iv[0])
+    if not la or not rb:
+        return False
+    i = j = 0
+    n_a, n_b = len(la), len(rb)
+    while i < n_a and j < n_b:
+        a_lo, a_hi = la[i]
+        b_lo, b_hi = rb[j]
+        if a_lo < b_hi and b_lo < a_hi:
+            return True
+        if a_hi <= b_hi:
+            i += 1
+        else:
+            j += 1
+    return False
+
+
 def _subtract_file_spans(
     ranges: list[tuple[int, int, int]],
     excluded: list[tuple[int, int]],
@@ -1383,6 +1408,38 @@ def _parse_elf_layout(data: bytes | bytearray | memoryview, *, min_exec_bytes: d
             "abi": abi,
             "elf_sha256": elf_sha256,
         }
+
+    non_exec_loads = [s for s in loads if not (s["flags"] & 1)]
+    if non_exec_loads:
+        exec_va_spans = [
+            (s["elf_va"], s["elf_va"] + max(s["file_size"], s["memory_size"]))
+            for s in raw_exec_loads
+            if max(s["file_size"], s["memory_size"]) > 0
+        ]
+        non_exec_va_spans = [
+            (s["elf_va"], s["elf_va"] + max(s["file_size"], s["memory_size"]))
+            for s in non_exec_loads
+            if max(s["file_size"], s["memory_size"]) > 0
+        ]
+        exec_file_spans = [
+            (s["file_offset"], s["file_offset"] + s["file_size"])
+            for s in exec_loads
+            if s["file_size"] > 0
+        ]
+        non_exec_load_file_spans = [
+            (s["file_offset"], s["file_offset"] + s["file_size"])
+            for s in non_exec_loads
+            if s["file_size"] > 0
+        ]
+        if _intervals_overlap(exec_va_spans, non_exec_va_spans) or _intervals_overlap(
+            exec_file_spans, non_exec_load_file_spans
+        ):
+            return {
+                "status": "conflicting_exec_mappings",
+                "reason": "conflicting_exec_mappings",
+                "abi": abi,
+                "elf_sha256": elf_sha256,
+            }
 
     return {
         "status": "ok",
@@ -3974,10 +4031,9 @@ class _LazyBranchLookup:
             if s_mask.count(0x80) > 64:
                 self._arm64_far_nc_overflow = True
                 return None
-        b1_lane, b2_lane = self._ensure_arm64_lanes()
-        hi_bits = hi_lane.translate(_ARM64_FAR_HI_BITS)
-        b1_bits = b1_lane.translate(_ARM64_FAR_B1_BITS)
-        b2_bits = b2_lane.translate(_ARM64_FAR_B2_BITS)
+        hi_mv = memoryview(hi_lane.translate(_ARM64_FAR_HI_BITS))
+        b1_mv: memoryview | None = None
+        b2_mv: memoryview | None = None
         unpack_u4 = struct.Struct("<I").unpack_from
         tgts: set[int] = set()
         add_t = tgts.add
@@ -3986,10 +4042,19 @@ class _LazyBranchLookup:
         while i < n_words:
             end = min(n_words, i + 8192)
             k = end - i
-            far_mask = (
-                from_b(hi_bits[i:end], "little")
-                & (from_b(b1_bits[i:end], "little") | from_b(b2_bits[i:end], "little"))
-            ).to_bytes(k, "little").translate(_NZ_TO_80)
+            h_int = from_b(hi_mv[i:end], "little")
+            if not h_int:
+                i = end
+                continue
+            if b1_mv is None or b2_mv is None:
+                b1_lane, b2_lane = self._ensure_arm64_lanes()
+                b1_mv = memoryview(b1_lane.translate(_ARM64_FAR_B1_BITS))
+                b2_mv = memoryview(b2_lane.translate(_ARM64_FAR_B2_BITS))
+            far_int = h_int & (from_b(b1_mv[i:end], "little") | from_b(b2_mv[i:end], "little"))
+            if not far_int:
+                i = end
+                continue
+            far_mask = far_int.to_bytes(k, "little").translate(_NZ_TO_80)
             find_m = far_mask.find
             p = find_m(b"\x80")
             while p != -1:
@@ -4425,9 +4490,8 @@ class _LazyBranchLookup:
                 lc_hi = min(limit, ((cand_off + 4104) & ~3) + 4)
                 if lc_lo < lc_hi:
                     self._charge(((lc_hi - lc_lo) >> 2) + 1)
-                    sub_hi_a = hi_lane[lc_lo >> 2 : lc_hi >> 2]
-                    for m in _ARM32_NONCALL_HI_RE.finditer(sub_hi_a):
-                        pos = lc_lo + (m.start() << 2)
+                    for m in _ARM32_NONCALL_HI_RE.finditer(hi_lane, lc_lo >> 2, lc_hi >> 2):
+                        pos = m.start() << 2
                         w = unpack_u4(raw, off + pos)[0]
                         imm = w & 0xFFFFFF
                         if imm & 0x800000:
@@ -4464,9 +4528,8 @@ class _LazyBranchLookup:
         lc_hi = min(limit, ((cand_off + 2048) & ~3) + 4)
         if lc_lo < lc_hi:
             self._charge(((lc_hi - lc_lo) >> 2) + 1)
-            sub_hi_c = hi_lane[lc_lo >> 2 : lc_hi >> 2]
-            for m in _ARM64_LOCAL_BR_HI_RE.finditer(sub_hi_c):
-                pos = lc_lo + (m.start() << 2)
+            for m in _ARM64_LOCAL_BR_HI_RE.finditer(hi_lane, lc_lo >> 2, lc_hi >> 2):
+                pos = m.start() << 2
                 w = unpack_u4(raw, off + pos)[0]
                 if (w & 0xFC000000) == 0x14000000:
                     imm = w & 0x3FFFFFF
@@ -5243,10 +5306,10 @@ _SSL_LOG_SECRET_CALLER_LABELS: tuple[str, ...] = (
 class UprobeOffsetLocator:
     """Deterministic multi-anchor stripped SSL/Flutter/Cronet uprobe offset locator."""
 
-    def __init__(self, payload: dict[str, Any]) -> None:
+    def __init__(self, payload: dict[str, Any], *, _owned_payload: bool = False) -> None:
         # Validate structural bounds BEFORE copying, then retain a private deep snapshot!
         _validate_structure_and_bounds(payload)
-        snapshot = copy.deepcopy(payload)
+        snapshot = payload if _owned_payload else copy.deepcopy(payload)
         self._payload = validate_signatures_payload(snapshot)
         self._digest = str(self._payload["canonical_payload_sha256"])
         self._stable_digest = str(self._payload["fxapk_stable_digest"])
@@ -5296,10 +5359,10 @@ class UprobeOffsetLocator:
                     (cutoff, [sig for sig in compiled if min_sig_bytes[sig[1]] <= cutoff])
                     for cutoff in sorted(set(min_sig_bytes.values()), reverse=True)
                 ]
-        # Precompute 16-way 2-lane hashed bit-parallel 4-byte-aligned anchor batches per ABI (used on 32 KiB..4 MiB segments).
+        # Precompute 8-way 3-lane exact-bit 4-byte-aligned anchor batches per ABI (covering both primary & secondary anchors).
         self._bp4_groups: dict[
             str,
-            tuple[tuple[tuple[bytes, ...], bytes, bytes, dict[bytes, tuple[int, ...]]], ...],
+            tuple[tuple[tuple[bytes, ...], bytes, bytes, bytes, dict[bytes, tuple[int, ...]]], ...],
         ] = {}
         self._bp4_anchor_to_grp: dict[tuple[str, bytes], int] = {}
         for abi in SUPPORTED_ABIS:
@@ -5310,26 +5373,30 @@ class UprobeOffsetLocator:
                 if not rb:
                     continue
                 for row in rb[0][1]:
-                    if row[6] == 4 and row[8] is not None and len(row[8]) >= 4 and row[8] not in seen4:
-                        seen4.add(row[8])
-                        list4.append(row[8])
-            if 4 <= len(list4) <= 32:
-                groups: list[tuple[tuple[bytes, ...], bytes, bytes, dict[bytes, tuple[int, ...]]]] = []
-                for g in range(0, len(list4), 16):
-                    grp = tuple(list4[g : g + 16])
-                    if len(grp) < 4:
-                        break
+                    if row[6] == 4:
+                        for ab_span, _, _ in row[13]:
+                            if ab_span is not None and len(ab_span) >= 4 and ab_span not in seen4:
+                                seen4.add(ab_span)
+                                list4.append(ab_span)
+            if 4 <= len(list4) <= 64:
+                groups: list[
+                    tuple[tuple[bytes, ...], bytes, bytes, bytes, dict[bytes, tuple[int, ...]]]
+                ] = []
+                for g in range(0, len(list4), 24):
+                    grp = tuple(list4[g : g + 24])
                     t1 = bytearray(256)
+                    t2 = bytearray(256)
                     t3 = bytearray(256)
                     w4_map: dict[bytes, list[int]] = {}
                     for bi, ab in enumerate(grp):
                         bit = 1 << (bi & 7)
                         t1[ab[1]] |= bit
+                        t2[ab[2]] |= bit
                         t3[ab[3]] |= bit
                         w4_map.setdefault(ab[:4], []).append(bi)
                     by_w4 = {k: tuple(v) for k, v in w4_map.items()}
                     g_idx = len(groups)
-                    groups.append((grp, bytes(t1), bytes(t3), by_w4))
+                    groups.append((grp, bytes(t1), bytes(t2), bytes(t3), by_w4))
                     for ab in grp:
                         self._bp4_anchor_to_grp[(abi, ab)] = g_idx
                 self._bp4_groups[abi] = tuple(groups)
@@ -5379,7 +5446,7 @@ class UprobeOffsetLocator:
             )
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ValueError(f"invalid_signatures_json:{type(exc).__name__}") from exc
-        return cls(payload)
+        return cls(payload, _owned_payload=True)
 
     @property
     def digest(self) -> str:
@@ -5479,7 +5546,7 @@ class UprobeOffsetLocator:
             string_vas, truncated_strings, str_budget_exhausted = {}, set(), False
         byte_budget_exhausted = [str_budget_exhausted]
 
-        allow_bp4 = len(targets) >= 2 and abi == "arm64-v8a"
+        allow_bp4 = abi == "arm64-v8a" and bool(self._bp4_groups.get(abi))
         results: dict[str, dict[str, Any]] = {}
         for target in targets:
             results[target] = self._locate_one_target(
@@ -5598,13 +5665,127 @@ class UprobeOffsetLocator:
 
         min_sig_bytes = range_banks[-1][0]
         target_thr = float(tcfg["min_score_threshold"])
+        has_secondary_sigs = any(len(s[13]) > 1 for s in range_banks[0][1])
+
+        def _fetch_anchor_hits(
+            seg_idx_a: int,
+            seg_off_a: int,
+            seg_sz_a: int,
+            anchor_b: bytes,
+            step_a: int,
+        ) -> tuple[list[int], bool] | None:
+            nonlocal budget_exhausted
+            cache_k = (seg_idx_a, anchor_b)
+            cached_a = anchor_cache.get(cache_k)
+            if cached_a is not None:
+                return cached_a
+            g_idx = self._bp4_anchor_to_grp.get((abi, anchor_b))
+            hit_cap = _MAX_ANCHOR_HITS_PER_SIG + 64
+            if (
+                allow_bp4
+                and g_idx is not None
+                and step_a == 4
+                and 32768 <= seg_sz_a <= 4_194_304
+            ):
+                if scan_bytes_remaining[0] < seg_sz_a:
+                    scan_bytes_remaining[0] = 0
+                    byte_budget_exhausted[0] = True
+                    budget_exhausted = True
+                    return None
+                scan_bytes_remaining[0] -= seg_sz_a
+                grp, t1, t2, t3, by_w4 = self._bp4_groups[abi][g_idx]
+                lanes4 = seg_lanes4_cache.get((seg_off_a, seg_sz_a))
+                if lanes4 is None:
+                    n_w = seg_sz_a >> 2
+                    lim4 = seg_off_a + (n_w << 2)
+                    lanes4 = (
+                        b"",
+                        elf_bytes[seg_off_a + 1 : lim4 : 4],
+                        elf_bytes[seg_off_a + 2 : lim4 : 4],
+                        elf_bytes[seg_off_a + 3 : lim4 : 4],
+                    )
+                    seg_lanes4_cache[(seg_off_a, seg_sz_a)] = lanes4
+                _b0, b1, b2, b3 = lanes4
+                n_w = len(b1)
+                mv1 = memoryview(b1.translate(t1))
+                mv2 = memoryview(b2.translate(t2))
+                mv3 = memoryview(b3.translate(t3))
+                n_g = len(grp)
+                g_hits: list[list[int]] = [[] for _ in range(n_g)]
+                g_ov: list[bool] = [False] * n_g
+                g_lens = tuple(len(ab) for ab in grp)
+                from_b = int.from_bytes
+                nz_tbl = _NZ_TO_80
+                gi = 0
+                while gi < n_w:
+                    gend = min(n_w, gi + 8192)
+                    v3 = from_b(mv3[gi:gend], "little")
+                    if v3:
+                        v32 = v3 & from_b(mv2[gi:gend], "little")
+                        if v32:
+                            mv = v32 & from_b(mv1[gi:gend], "little")
+                            if mv:
+                                n_b = (mv.bit_length() + 7) >> 3
+                                nz = mv.to_bytes(n_b, "little").translate(nz_tbl)
+                                find_nz = nz.find
+                                p = find_nz(b"\x80")
+                                while p != -1:
+                                    pos = (gi + p) << 2
+                                    idxs = by_w4.get(elf_bytes[seg_off_a + pos : seg_off_a + pos + 4])
+                                    if idxs is not None:
+                                        for bi in idxs:
+                                            if not g_ov[bi]:
+                                                alen = g_lens[bi]
+                                                if alen == 4 or (
+                                                    pos + alen <= seg_sz_a
+                                                    and elf_bytes[seg_off_a + pos : seg_off_a + pos + alen] == grp[bi]
+                                                ):
+                                                    hl = g_hits[bi]
+                                                    if len(hl) >= hit_cap:
+                                                        g_ov[bi] = True
+                                                    else:
+                                                        hl.append(pos)
+                                    p = find_nz(b"\x80", p + 1)
+                    gi = gend
+                for bi, ab in enumerate(grp):
+                    anchor_cache[(seg_idx_a, ab)] = (g_hits[bi], g_ov[bi])
+                    anchor_charged.add((seg_idx_a, ab))
+                return anchor_cache[cache_k]
+
+            if cache_k not in anchor_charged:
+                if scan_bytes_remaining[0] < seg_sz_a:
+                    scan_bytes_remaining[0] = 0
+                    byte_budget_exhausted[0] = True
+                    budget_exhausted = True
+                    return None
+                scan_bytes_remaining[0] -= seg_sz_a
+                anchor_charged.add(cache_k)
+
+            abs_end = seg_off_a + seg_sz_a
+            s_pos = seg_off_a
+            rel_hits_f: list[int] = []
+            overflow_f = False
+            while s_pos < abs_end:
+                h = elf_bytes.find(anchor_b, s_pos, abs_end)
+                if h < 0:
+                    break
+                if len(rel_hits_f) >= hit_cap:
+                    overflow_f = True
+                    break
+                rel_hits_f.append(h - seg_off_a)
+                s_pos = h + 1
+            cached_f = (rel_hits_f, overflow_f)
+            anchor_cache[cache_k] = cached_f
+            return cached_f
+
         for pass_idx in (0, 1):
             if pass_idx == 1:
-                if budget_exhausted or scan_truncated or len(seg_views) > 8:
+                if budget_exhausted or scan_truncated or not has_secondary_sigs:
                     break
-                if target == "ssl_crypto_x509_session_verify_cert_chain" and not string_vas.get("ssl_x509.cc"):
+                if sum(1 for c in candidates.values() if c["score"] >= target_thr) >= 2:
                     break
-                if candidates and max(c["score"] for c in candidates.values()) >= target_thr:
+                if len(seg_views) > 8:
+                    scan_truncated = True
                     break
             for seg_idx, (seg_off, seg_va, seg_sz, seg_mv) in enumerate(seg_views):
                 if pass_idx == 0:
@@ -5616,7 +5797,8 @@ class UprobeOffsetLocator:
                     continue
                 compiled_sigs = range_banks[0 if seg_sz >= range_banks[0][0] else -1][1]
                 if pass_idx == 1 and len(compiled_sigs) > 48:
-                    continue
+                    scan_truncated = True
+                    break
                 if pass_idx == 0:
                     ops_remaining[0] -= len(compiled_sigs) * _SIGNATURE_DISPATCH_COST
                     if ops_remaining[0] < 0:
@@ -5923,35 +6105,19 @@ class UprobeOffsetLocator:
 
                     if pass_idx == 1:
                         for sec_anchor, sec_rel, sec_req_span in anchor_spans[1:]:
-                            sec_key = (seg_idx, sec_anchor)
-                            sec_cached = anchor_cache.get(sec_key)
+                            sec_cached = _fetch_anchor_hits(seg_idx, seg_off, seg_sz, sec_anchor, step)
                             if sec_cached is None:
-                                if scan_bytes_remaining[0] < seg_sz:
-                                    continue
-                                scan_bytes_remaining[0] -= seg_sz
-                                anchor_charged.add(sec_key)
-                                abs_end = seg_off + seg_sz
-                                s_pos = seg_off
-                                rel_hits_s: list[int] = []
-                                overflow_s = False
-                                hit_cap = 65
-                                while s_pos < abs_end:
-                                    h = elf_bytes.find(sec_anchor, s_pos, abs_end)
-                                    if h < 0:
-                                        break
-                                    if len(rel_hits_s) >= hit_cap:
-                                        overflow_s = True
-                                        break
-                                    rel_hits_s.append(h - seg_off)
-                                    s_pos = h + 1
-                                sec_cached = (rel_hits_s, overflow_s)
-                                anchor_cache[sec_key] = sec_cached
+                                break
                             rel_hits_s, overflow_s = sec_cached
                             max_hit_rel_s = last_cand_off + sec_rel
                             first_s = bisect_left(rel_hits_s, sec_rel)
                             stop_s = bisect_right(rel_hits_s, max_hit_rel_s)
-                            if stop_s - first_s > 64 or (overflow_s and rel_hits_s[-1] <= max_hit_rel_s):
-                                continue
+                            if (
+                                stop_s - first_s > _MAX_ANCHOR_HITS_PER_SIG
+                                or (overflow_s and rel_hits_s[-1] <= max_hit_rel_s)
+                            ):
+                                scan_truncated = True
+                                break
                             for hit_idx in range(first_s, stop_s):
                                 cand_off = rel_hits_s[hit_idx] - sec_rel
                                 if cand_off % step == 0:
@@ -5961,89 +6127,9 @@ class UprobeOffsetLocator:
                             if scan_truncated or budget_exhausted:
                                 break
                     elif anchor_bytes is not None:
-                        cache_key = (seg_idx, anchor_bytes)
-                        if cache_key not in anchor_charged:
-                            if scan_bytes_remaining[0] < seg_sz:
-                                scan_bytes_remaining[0] = 0
-                                byte_budget_exhausted[0] = True
-                                budget_exhausted = True
-                                break
-                            scan_bytes_remaining[0] -= seg_sz
-                            anchor_charged.add(cache_key)
-                        cached = anchor_cache.get(cache_key)
+                        cached = _fetch_anchor_hits(seg_idx, seg_off, seg_sz, anchor_bytes, step)
                         if cached is None:
-                            g_idx = self._bp4_anchor_to_grp.get((abi, anchor_bytes))
-                            hit_cap = _MAX_ANCHOR_HITS_PER_SIG + 64
-                            if allow_bp4 and g_idx is not None and step == 4 and 32768 <= seg_sz <= 4_194_304 and scan_bytes_remaining[0] >= seg_sz:
-                                grp, t1, t3, by_w4 = self._bp4_groups[abi][g_idx]
-                                lanes4 = seg_lanes4_cache.get((seg_off, seg_sz))
-                                if lanes4 is None:
-                                    n_w = seg_sz >> 2
-                                    lim4 = seg_off + (n_w << 2)
-                                    lanes4 = (
-                                        b"",
-                                        elf_bytes[seg_off + 1 : lim4 : 4],
-                                        elf_bytes[seg_off + 2 : lim4 : 4],
-                                        elf_bytes[seg_off + 3 : lim4 : 4],
-                                    )
-                                    seg_lanes4_cache[(seg_off, seg_sz)] = lanes4
-                                _b0, b1, _b2, b3 = lanes4
-                                n_w = len(b1)
-                                mv1 = memoryview(b1.translate(t1))
-                                mv3 = memoryview(b3.translate(t3))
-                                n_g = len(grp)
-                                g_hits: list[list[int]] = [[] for _ in range(n_g)]
-                                g_ov: list[bool] = [False] * n_g
-                                g_lens = tuple(len(ab) for ab in grp)
-                                from_b = int.from_bytes
-                                nz_tbl = _NZ_TO_80
-                                gi = 0
-                                while gi < n_w:
-                                    gend = min(n_w, gi + 2048)
-                                    mv = from_b(mv1[gi:gend], "little") & from_b(mv3[gi:gend], "little")
-                                    if mv:
-                                        n_b = (mv.bit_length() + 7) >> 3
-                                        nz = mv.to_bytes(n_b, "little").translate(nz_tbl)
-                                        find_nz = nz.find
-                                        p = find_nz(b"\x80")
-                                        while p != -1:
-                                            pos = (gi + p) << 2
-                                            idxs = by_w4.get(elf_bytes[seg_off + pos : seg_off + pos + 4])
-                                            if idxs is not None:
-                                                for bi in idxs:
-                                                    if not g_ov[bi]:
-                                                        alen = g_lens[bi]
-                                                        if alen == 4 or (
-                                                            pos + alen <= seg_sz
-                                                            and elf_bytes[seg_off + pos : seg_off + pos + alen] == grp[bi]
-                                                        ):
-                                                            hl = g_hits[bi]
-                                                            if len(hl) >= hit_cap:
-                                                                g_ov[bi] = True
-                                                            else:
-                                                                hl.append(pos)
-                                            p = find_nz(b"\x80", p + 1)
-                                    gi = gend
-                                for bi, ab in enumerate(grp):
-                                    anchor_cache[(seg_idx, ab)] = (g_hits[bi], g_ov[bi])
-                                cached = anchor_cache[cache_key]
-                            else:
-                                abs_end = seg_off + seg_sz
-                                s_pos = seg_off
-                                rel_hits_f: list[int] = []
-                                overflow_f = False
-                                while s_pos < abs_end:
-                                    h = elf_bytes.find(anchor_bytes, s_pos, abs_end)
-                                    if h < 0:
-                                        break
-                                    if len(rel_hits_f) >= hit_cap:
-                                        overflow_f = True
-                                        break
-                                    rel_hits_f.append(h - seg_off)
-                                    s_pos = h + 1
-                                cached = (rel_hits_f, overflow_f)
-                                anchor_cache[cache_key] = cached
-
+                            break
                         rel_hits, overflow = cached
                         max_hit_rel = last_cand_off + anchor_rel
                         first = bisect_left(rel_hits, anchor_rel)
@@ -6211,6 +6297,7 @@ class UprobeOffsetLocator:
         )
         if len(ranked) >= 2 and (
             eligible_count >= 2
+            or not math.isfinite(ranked[1]["score"])
             or (top1["score"] - ranked[1]["score"]) < margin
             or has_equal_or_better_fidelity
         ):
@@ -6248,5 +6335,10 @@ class UprobeOffsetLocator:
             "elf_sha256": elf_sha256,
             "abi": abi,
             "target": target,
+            "candidate_count": len(ranked),
+            "eligible_count": eligible_count,
+            "runner_up_score": ranked[1]["score"] if len(ranked) >= 2 else None,
+            "min_score_threshold": thr,
+            "min_ambiguity_margin": margin,
             **top1,
         }

@@ -19,6 +19,7 @@ import hashlib
 import importlib.resources
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -149,7 +150,12 @@ def _reject_reparse_ancestors(path: Path) -> None:
 
 def _read_regular_bounded(path: Path, limit: int) -> bytes:
     _reject_reparse_ancestors(path)
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -265,13 +271,12 @@ def _extract_apk_member_bounded(apk: Path, member: str) -> tuple[bytes, dict[str
         raise EbpfPluginError("unsupported_abi")
     if detected_abi != expected_abi:
         raise EbpfPluginError("abi_mismatch")
-    source_meta = {
+    source_meta: dict[str, Any] = {
         "kind": "apk_member",
         "apk_sha256": apk_sha256,
         "apk_size_bytes": len(apk_bytes),
         "member": member,
         "member_abi": expected_abi,
-        "elf_sha256": hashlib.sha256(blob).hexdigest(),
         "elf_size_bytes": len(blob),
     }
     return blob, source_meta
@@ -493,15 +498,15 @@ def locate_offsets(
         raw_bytes = _read_regular_bounded(target_path, MAX_ELF_FILE_BYTES)
         if raw_bytes[:4] == b"PK\x03\x04":
             raise EbpfPluginError("apk_member_required")
-        elf_sha = hashlib.sha256(raw_bytes).hexdigest()
         source_meta = {
             "kind": "elf_file",
-            "elf_sha256": elf_sha,
             "elf_size_bytes": len(raw_bytes),
         }
         elf_bytes = raw_bytes
 
     raw_loc = locator.locate_in_elf_bytes(elf_bytes, targets=requested)
+    elf_sha256 = str(raw_loc.get("elf_sha256") or "") or hashlib.sha256(elf_bytes).hexdigest()
+    source_meta["elf_sha256"] = elf_sha256
     if raw_loc.get("status") != "ok":
         reason = str(raw_loc.get("reason") or raw_loc.get("status") or "elf_layout_unverified")
         receipt = _unverified_failure_receipt(
@@ -515,16 +520,60 @@ def locate_offsets(
         return receipt
 
     abi = str(raw_loc["abi"])
-    elf_sha256 = str(raw_loc["elf_sha256"])
     results: dict[str, dict[str, Any]] = {}
     verified_count = 0
     for target in requested:
-        t_res = dict(raw_loc["results"][target])
-        if t_res.get("status") == "verified_candidate":
+        t_res = raw_loc["results"][target]
+        reg_off = t_res.get("uprobe_register_offset")
+        score = t_res.get("score")
+        top2 = t_res.get("top2_scores")
+        cand_cnt = t_res.get("candidate_count")
+        elig_cnt = t_res.get("eligible_count")
+        runner_up = t_res.get("runner_up_score")
+        min_thr = t_res.get("min_score_threshold")
+        min_margin = t_res.get("min_ambiguity_margin")
+        margin_ok = True
+        if cand_cnt is not None and (type(cand_cnt) is not int or cand_cnt < 1):
+            margin_ok = False
+        if cand_cnt is not None and cand_cnt >= 2:
+            if not (
+                isinstance(runner_up, (int, float))
+                and math.isfinite(float(runner_up))
+                and isinstance(min_thr, (int, float))
+                and math.isfinite(float(min_thr))
+                and isinstance(min_margin, (int, float))
+                and math.isfinite(float(min_margin))
+                and isinstance(score, (int, float))
+                and float(runner_up) < float(min_thr)
+                and (float(score) - float(runner_up)) >= float(min_margin)
+            ):
+                margin_ok = False
+        is_unambiguous_verified = (
+            t_res.get("status") == "verified_candidate"
+            and type(reg_off) is int
+            and reg_off >= 0
+            and type(t_res.get("insn_file_offset")) is int
+            and t_res["insn_file_offset"] == reg_off
+            and isinstance(score, (int, float))
+            and math.isfinite(float(score))
+            and (
+                not isinstance(min_thr, (int, float))
+                or (math.isfinite(float(min_thr)) and float(score) >= float(min_thr))
+            )
+            and top2 is None
+            and (elig_cnt is None or elig_cnt == 1)
+            and margin_ok
+        )
+        if is_unambiguous_verified:
             verified_count += 1
+            results[target] = t_res
         else:
-            t_res["status"] = "offset_unverified"
-        results[target] = t_res
+            downgraded = dict(t_res)
+            downgraded["status"] = "offset_unverified"
+            if not downgraded.get("reason"):
+                downgraded["reason"] = "ambiguous_multiple_candidates"
+            downgraded.pop("uprobe_register_offset", None)
+            results[target] = downgraded
 
     overall_status = "ok" if verified_count > 0 else "offset_unverified"
     overall_reason = "" if verified_count > 0 else "no_verified_target_offsets"
