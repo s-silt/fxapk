@@ -19,11 +19,12 @@ _ALLOWED = {
     "android_ui": ("fxapk-android-ui", "fxapk_android_ui.plugin:plugin_factory"),
     "rea": ("fxapk-rea", "fxapk_rea.plugin:plugin_factory"),
     "hermes": ("fxapk-hermes", "fxapk_hermes.plugin:plugin_factory"),
+    "ebpf": ("fxapk-ebpf", "fxapk_ebpf.plugin:load_plugin"),
 }
 
 # Top-level command name -> plugin entry-point name, for plugins whose command
 # differs from or is known by its entry name. Unlisted commands fall back to all.
-_COMMAND_PLUGINS = {"flutter": "flutter", "ui": "android_ui", "rea": "rea"}
+_COMMAND_PLUGINS = {"flutter": "flutter", "ui": "android_ui", "rea": "rea", "ebpf": "ebpf"}
 _VERSION_FLAGS = frozenset({"--version", "--version-verbose"})
 
 
@@ -76,6 +77,9 @@ def discover_plugins(names: Iterable[str] | None = None) -> tuple[list[Any], lis
         seen.add(entry.name)
         if entry.name == 'rea' and os.environ.get('FXAPK_ENABLE_REA') != '1':
             statuses.append({'name': 'rea', 'status': 'disabled', 'reason': 'rea_opt_in_required'})
+            continue
+        if entry.name == 'ebpf' and os.environ.get('FXAPK_ENABLE_EBPF') != '1':
+            statuses.append({'name': 'ebpf', 'status': 'disabled', 'reason': 'ebpf_opt_in_required'})
             continue
         if counts[entry.name] != 1:
             statuses.append({"name": entry.name, "status": "unavailable", "reason": "duplicate_plugin_entry_point"})

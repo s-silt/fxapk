@@ -5,7 +5,7 @@ for registered/full mode, the plugin wheels directly to pip (not package names
 found through an index). For example, install from a local wheelhouse::
 
     /path/to/venv/bin/python -m pip install --no-index --find-links /path/to/wheelhouse \
-        CORE.whl UI.whl FLUTTER.whl HERMES.whl REA.whl
+        CORE.whl UI.whl EBPF.whl FLUTTER.whl HERMES.whl REA.whl
     /path/to/venv/bin/python -m pip install --no-deps --no-index \
         /path/to/wheelhouse/ASC.whl /path/to/wheelhouse/MCP.whl
 
@@ -17,11 +17,11 @@ Then run from outside the checkout with the same venv Python::
         --expect-version 2.2.0 full
 
 Modes:
-- ``core``: core wheel only (all six optional plugins absent/disabled).
-- ``registered``: core + 4 ``fxapk.plugins`` wheels + ``fxapk-mcp`` (CI/release compatibility).
-- ``full``: all 7 locally prebuilt wheels (core + 4 ``fxapk.plugins`` + ``fxapk-asc``
+- ``core``: core wheel only (all seven optional plugins absent/disabled).
+- ``registered``: core + 5 ``fxapk.plugins`` wheels + ``fxapk-mcp`` (CI/release compatibility).
+- ``full``: all 8 locally prebuilt wheels (core + 5 ``fxapk.plugins`` + ``fxapk-asc``
   + ``fxapk-mcp``), including isolated venv CLI/submodule origin checks (handling
-  namespace package ``fxapk_hermes`` via submodule spec paths), REA disabled-by-default
+  namespace package ``fxapk_hermes`` via submodule spec paths), REA/eBPF disabled-by-default
   and opt-in checks, ``selfcheck --offline`` / ``--no-probe``, and a minimal synthetic
   offline ``analyze`` -> ``digest`` -> ``evidence pack/verify`` + damaged-copy check.
 
@@ -55,6 +55,7 @@ GROUP = "fxapk.plugins"
 CONSOLE_GROUP = "console_scripts"
 REGISTERED = {
     "android_ui": ("fxapk-android-ui", "fxapk_android_ui.plugin:plugin_factory"),
+    "ebpf": ("fxapk-ebpf", "fxapk_ebpf.plugin:load_plugin"),
     "flutter": ("fxapk-flutter", "fxapk_flutter.plugin:plugin_factory"),
     "hermes": ("fxapk-hermes", "fxapk_hermes.plugin:plugin_factory"),
     "rea": ("fxapk-rea", "fxapk_rea.plugin:plugin_factory"),
@@ -63,7 +64,7 @@ ASC_DIST = "fxapk-asc"
 ASC_REQUIRED_DEPS = ("droidasc", "axml", "mutf8")
 MCP_DIST = "fxapk-mcp"
 MCP_SCRIPT = ("fxapk-mcp", "fxapk_mcp.server:main")
-ALL_PLUGIN_NAMES = ("android_ui", "asc", "flutter", "hermes", "mcp", "rea")
+ALL_PLUGIN_NAMES = ("android_ui", "asc", "ebpf", "flutter", "hermes", "mcp", "rea")
 
 
 class SmokeFailure(Exception):
@@ -274,6 +275,8 @@ try:
     if mode == "full":
         modules.extend([
             "fxapk_android_ui.plugin",
+            "fxapk_ebpf.plugin",
+            "fxapk_ebpf.uprobe_offset_locator",
             "fxapk_flutter.plugin",
             "fxapk_hermes.plugin",
             "fxapk_hermes.worker",
@@ -370,6 +373,12 @@ def check_selfcheck_offline(root: Path, mode: str) -> None:
         rea_row.get("status") == "disabled" and rea_row.get("detail") == "rea_opt_in_required",
         "selfcheck_rea_not_disabled",
     )
+    ebpf_row = plugin_rows["ebpf"]
+    assert isinstance(ebpf_row, dict)
+    require(
+        ebpf_row.get("status") == "disabled" and ebpf_row.get("detail") == "ebpf_opt_in_required",
+        "selfcheck_ebpf_not_disabled",
+    )
     for ready_name in ("android_ui", "hermes"):
         row = plugin_rows[ready_name]
         assert isinstance(row, dict)
@@ -419,6 +428,22 @@ def check_selfcheck_offline(root: Path, mode: str) -> None:
         "selfcheck_rea_opt_in_not_ok",
     )
 
+    ebpf_on = _run_cli_ex(["selfcheck", "--offline"], root, extra_env={"FXAPK_ENABLE_EBPF": "1"})
+    require(ebpf_on.returncode == 0, "selfcheck_ebpf_opt_in_exit")
+    try:
+        ebpf_payload = json.loads(ebpf_on.stdout)
+    except ValueError as exc:
+        raise SmokeFailure("selfcheck_ebpf_opt_in_json") from exc
+    ebpf_by_name = {
+        row["name"]: row
+        for row in (ebpf_payload.get("components", []) if isinstance(ebpf_payload, dict) else [])
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+    require(
+        (ebpf_by_name.get("plugin:ebpf") or {}).get("status") == "ok",
+        "selfcheck_ebpf_opt_in_not_ok",
+    )
+
 
 def check_dex_capabilities(root: Path, mode: str) -> None:
     proc = _run_cli_ex(["dex", "capabilities"], root)
@@ -448,6 +473,11 @@ def check_dex_capabilities(root: Path, mode: str) -> None:
 def check_rea_enabled_help(root: Path) -> None:
     proc = _run_cli_ex(["rea", "--help"], root, extra_env={"FXAPK_ENABLE_REA": "1"})
     require(proc.returncode == 0 and "attach" in proc.stdout, "rea_enabled_help_failed")
+
+
+def check_ebpf_enabled_help(root: Path) -> None:
+    proc = _run_cli_ex(["ebpf", "--help"], root, extra_env={"FXAPK_ENABLE_EBPF": "1"})
+    require(proc.returncode == 0 and "locate-offsets" in proc.stdout, "ebpf_enabled_help_failed")
 
 
 def _synthetic_apk(path: Path) -> None:
@@ -607,6 +637,92 @@ def check_rea_registration(root: Path) -> None:
     proc = run_installed([sys.executable, "-I", "-c", _REA_REGISTRATION], root)
     require(proc.returncode == 0 and proc.stdout.strip() == "rea_registration_ok",
             "rea_registration_failed")
+
+
+_EBPF_PROBE = r"""
+import sys
+
+attempted = False
+
+def audit(event, args):
+    global attempted
+    if event == "import" and args[0].split(".")[0] == "fxapk_ebpf":
+        attempted = True
+
+sys.addaudithook(audit)
+sys.argv = ["fxapk", "ebpf", "--help"]
+try:
+    from fxapk.cli import main
+    main()
+finally:
+    if attempted or any(name.split(".")[0] == "fxapk_ebpf" for name in sys.modules):
+        sys.stderr.write("ebpf_default_import_detected\n")
+"""
+
+
+def check_ebpf_default(root: Path) -> None:
+    probe = run_installed([sys.executable, "-I", "-c", _EBPF_PROBE], root)
+    require("ebpf_default_import_detected" not in probe.stderr, "ebpf_imported_by_default")
+    require(probe.returncode == 2 and "No such command 'ebpf'" in probe.stderr, "ebpf_not_disabled")
+
+
+_EBPF_REGISTRATION = """
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.metadata import entry_points
+from io import StringIO
+from pathlib import Path
+import sys
+import tempfile
+
+try:
+    with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        import typer
+        from fxapk.plugins.contracts import PLUGIN_API_VERSION
+
+        entry = entry_points(group="fxapk.plugins", name="ebpf")["ebpf"]
+        plugin = entry.load()()
+        if plugin.name != "ebpf" or plugin.api_version != PLUGIN_API_VERSION:
+            raise ValueError("ebpf_plugin_contract")
+        if "fxapk_ebpf.uprobe_offset_locator" in sys.modules:
+            raise ValueError("ebpf_eager_weights_import")
+        app = typer.Typer()
+        @app.command()
+        def sentinel():
+            pass
+        plugin.register_cli(app)
+        if "fxapk_ebpf.uprobe_offset_locator" in sys.modules:
+            raise ValueError("ebpf_register_cli_eager_weights_import")
+        command = typer.main.get_command(app)
+        context = command.make_context("fxapk", ["ebpf", "--help"], resilient_parsing=True)
+        group = command.get_command(context, "ebpf")
+        if group is None or not {"capabilities", "locate-offsets"} <= set(group.commands):
+            raise ValueError("ebpf_commands_missing")
+        from fxapk_ebpf.plugin import EXPECTED_SIGNATURES_FILE_SHA256, capabilities_report, locate_offsets
+        cap = capabilities_report()
+        if (
+            cap.get("status") != "ok"
+            or cap.get("signatures_file_sha256") != EXPECTED_SIGNATURES_FILE_SHA256
+            or cap.get("live_attach_authorized") is not False
+        ):
+            raise ValueError("ebpf_capabilities_contract")
+        with tempfile.TemporaryDirectory() as tmp:
+            dummy = Path(tmp) / "unverified.bin"
+            dummy.write_bytes(b"not-an-elf-binary")
+            res = locate_offsets(dummy)
+            if res.get("status") != "offset_unverified":
+                raise ValueError("ebpf_offset_unverified_contract")
+except Exception:
+    sys.exit(1)
+print("ebpf_registration_ok")
+"""
+
+
+def check_ebpf_registration(root: Path) -> None:
+    proc = run_installed([sys.executable, "-I", "-c", _EBPF_REGISTRATION], root)
+    require(
+        proc.returncode == 0 and proc.stdout.strip() == "ebpf_registration_ok",
+        "ebpf_registration_failed",
+    )
 
 
 def flutter_check(root: Path, *, valid: bool) -> None:
@@ -772,6 +888,8 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
             checks.append("dex_help")
     check_rea_default(root)
     checks.append("rea_default_off")
+    check_ebpf_default(root)
+    checks.append("ebpf_default_off")
     if mode == "core":
         check_selfcheck_offline(root, "core")
         checks.append("selfcheck_offline_core")
@@ -780,9 +898,13 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
     if mode in {"registered", "full"}:
         check_rea_registration(root)
         checks.append("rea_registration_offline")
+        check_ebpf_registration(root)
+        checks.append("ebpf_registration_offline")
         if mode == "full":
             check_rea_enabled_help(root)
             checks.append("rea_enabled_help")
+            check_ebpf_enabled_help(root)
+            checks.append("ebpf_enabled_help")
         for valid in (True, False):
             flutter_check(root, valid=valid)
             checks.append("flutter_valid" if valid else "flutter_invalid")

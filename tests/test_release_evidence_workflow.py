@@ -24,6 +24,7 @@ def test_rehearsal_triggers_for_every_release_preflight_input() -> None:
         "CHANGELOG.md",
         "plugins/fxapk-hermes/MANIFES[T].in",
         "plugins/fxapk-mcp/MANIFES[T].in",
+        "plugins/fxapk-ebpf/MANIFES[T].in",
         *PROJECTS,
     } <= set(triggers["pull_request"]["paths"])
     assert workflow["permissions"] == {"contents": "read"}
@@ -32,7 +33,7 @@ def test_rehearsal_triggers_for_every_release_preflight_input() -> None:
     assert "gh-action-pypi-publish" not in raw_rehearsal
     assert "gh release create" not in raw_rehearsal
     readback = next(step["run"] for step in workflow["jobs"]["manifest-readback"]["steps"])
-    assert "length == 15" in readback and "== 7" in readback
+    assert "length == 17" in readback and "== 8" in readback
 
 
 def test_rehearsal_checks_built_archives_before_preflight() -> None:
@@ -87,6 +88,7 @@ def test_release_attests_only_verified_archives_before_publishing() -> None:
     )
     assert "fxapk_hermes-*.whl" in plugin_smoke
     assert "fxapk_mcp-*.whl" in plugin_smoke
+    assert "fxapk_ebpf-*.whl" in plugin_smoke
     assert "--no-deps" in plugin_smoke
     preflight = next(i for i, step in enumerate(steps) if step.get("id") == "release-preflight")
     assert "--build-manifest release-build-manifest.json" in steps[preflight]["run"]
@@ -103,7 +105,9 @@ def test_ci_lint_and_package_smoke_cover_hermes_and_mcp() -> None:
     pyright_run = next(step["run"] for step in lint_steps if step.get("name") == "Pyright (type check)")
     assert "plugins/fxapk-hermes/src" in ruff_run
     assert "plugins/fxapk-mcp/src" in ruff_run
+    assert "plugins/fxapk-ebpf/src" in ruff_run
     assert "plugins/fxapk-hermes/src" in pyright_run
+    assert "plugins/fxapk-ebpf/src" in pyright_run
     for mod in ("__init__.py", "corpus_io.py", "projection.py", "report_views.py"):
         assert f"plugins/fxapk-mcp/src/fxapk_mcp/{mod}" in pyright_run
 
@@ -111,6 +115,7 @@ def test_ci_lint_and_package_smoke_cover_hermes_and_mcp() -> None:
     build_wheels = next(step["run"] for step in smoke_steps if step.get("name") == "Build wheels")
     assert "python -m build --wheel plugins/fxapk-hermes --outdir plugin-dist" in build_wheels
     assert "python -m build --wheel plugins/fxapk-mcp --outdir plugin-dist" in build_wheels
+    assert "python -m build --wheel plugins/fxapk-ebpf --outdir plugin-dist" in build_wheels
     plugin_smoke = next(
         step["run"]
         for step in smoke_steps
@@ -118,4 +123,5 @@ def test_ci_lint_and_package_smoke_cover_hermes_and_mcp() -> None:
     )
     assert "fxapk_hermes-*.whl" in plugin_smoke
     assert "fxapk_mcp-*.whl" in plugin_smoke
+    assert "fxapk_ebpf-*.whl" in plugin_smoke
     assert "--no-deps" in plugin_smoke

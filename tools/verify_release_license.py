@@ -186,7 +186,7 @@ def main() -> None:
         verify_archives(args.root, args.archives)
     except ValueError as exc:
         parser.exit(1, f"release license check failed: {exc}\n")
-    print("release license check OK: all five wheels and five sdists match source MIT licenses")
+    print("release license check OK: all eight wheels and eight sdists match source MIT licenses")
 
 
 if __name__ == "__main__":

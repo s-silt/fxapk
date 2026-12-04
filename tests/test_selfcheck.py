@@ -56,6 +56,7 @@ def test_selfcheck_static_inventory_structure() -> None:
     assert plugin_names == {
         "plugin:android_ui",
         "plugin:asc",
+        "plugin:ebpf",
         "plugin:flutter",
         "plugin:hermes",
         "plugin:mcp",
@@ -86,6 +87,7 @@ def test_cli_selfcheck_emits_json() -> None:
     assert {c["name"] for c in payload["components"] if c["category"] == "plugin"} == {
         "plugin:android_ui",
         "plugin:asc",
+        "plugin:ebpf",
         "plugin:flutter",
         "plugin:hermes",
         "plugin:mcp",
@@ -255,6 +257,7 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
         "droidasc",
         "axml",
         "mutf8",
+        "fxapk_ebpf",
         "fxapk_flutter",
         "fxapk_hermes",
         "fxapk_mcp",
@@ -279,6 +282,7 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
         "mcp": SimpleNamespace(version="2.3.0", metadata={"Name": "mcp"}),
         "fxapk-android-ui": SimpleNamespace(version="0.2.0", metadata={"Name": "fxapk-android-ui"}),
         "fxapk-asc": SimpleNamespace(version="0.1.2", metadata={"Name": "fxapk-asc"}),
+        "fxapk-ebpf": SimpleNamespace(version="0.1.0", metadata={"Name": "fxapk-ebpf"}),
         "fxapk-flutter": SimpleNamespace(version="0.2.0", metadata={"Name": "fxapk-flutter"}),
         "fxapk-hermes": SimpleNamespace(version="0.1.0", metadata={"Name": "fxapk-hermes"}),
         "fxapk-mcp": SimpleNamespace(
@@ -309,6 +313,12 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
             load=fail_load,
         ),
         SimpleNamespace(
+            name="ebpf",
+            value="fxapk_ebpf.plugin:load_plugin",
+            dist=dists["fxapk-ebpf"],
+            load=fail_load,
+        ),
+        SimpleNamespace(
             name="flutter",
             value="fxapk_flutter.plugin:plugin_factory",
             dist=dists["fxapk-flutter"],
@@ -333,6 +343,7 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
     monkeypatch.setattr(registry, "_entry_points", lambda: entries)
     monkeypatch.setattr(importlib.metadata, "distribution", fake_distribution)
     monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
     monkeypatch.setattr("fxapk.selfcheck.build_version_component", lambda: {
         "name": "version", "category": "core", "status": "ok", "detail": "ok", "fix": "",
     })
@@ -344,6 +355,7 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
     assert set(plugin_rows) == {
         "plugin:android_ui",
         "plugin:asc",
+        "plugin:ebpf",
         "plugin:flutter",
         "plugin:hermes",
         "plugin:mcp",
@@ -363,6 +375,8 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
         assert "未导入或验证运行时" in plugin_rows[ready_name]["detail"]
     assert plugin_rows["plugin:rea"]["status"] == "disabled"
     assert plugin_rows["plugin:rea"]["detail"] == "rea_opt_in_required"
+    assert plugin_rows["plugin:ebpf"]["status"] == "disabled"
+    assert plugin_rows["plugin:ebpf"]["detail"] == "ebpf_opt_in_required"
     assert res["ok"] is True
 
     cli_res = runner.invoke(cli.app, ["selfcheck", "--offline", "--no-probe"])
@@ -371,6 +385,7 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
     cli_plugins = {c["name"]: c for c in cli_payload["components"] if c["category"] == "plugin"}
     assert set(cli_plugins) == set(plugin_rows)
     assert cli_plugins["plugin:rea"]["status"] == "disabled"
+    assert cli_plugins["plugin:ebpf"]["status"] == "disabled"
 
 
 def test_selfcheck_incomplete_optional_plugins_stay_missing_and_keep_overall_ok(
@@ -417,7 +432,7 @@ def test_selfcheck_incomplete_optional_plugins_stay_missing_and_keep_overall_ok(
     monkeypatch.setattr("fxapk.selfcheck.build_credential_components", lambda: [])
 
     rows = {c["name"]: c for c in build_plugin_components()}
-    assert len(rows) == 6
+    assert len(rows) == 7
     for plugin_name, expected_missing in (
         ("plugin:asc", "droidasc"),
         ("plugin:mcp", "mcp"),
@@ -643,6 +658,7 @@ def test_selfcheck_always_lists_all_six_plugins_when_absent_and_rea_not_installe
     assert set(plugin_rows) == {
         "plugin:android_ui",
         "plugin:asc",
+        "plugin:ebpf",
         "plugin:flutter",
         "plugin:hermes",
         "plugin:mcp",
@@ -654,6 +670,7 @@ def test_selfcheck_always_lists_all_six_plugins_when_absent_and_rea_not_installe
         assert "plugin_not_installed" in row["detail"]
         assert row["fix"]
     assert plugin_rows["plugin:rea"]["detail"] != "rea_opt_in_required"
+    assert plugin_rows["plugin:ebpf"]["detail"] != "ebpf_opt_in_required"
     assert res["ok"] is True
 
 
@@ -677,6 +694,7 @@ def test_selfcheck_malformed_single_plugin_metadata_does_not_hide_other_rows(
         "mcp": SimpleNamespace(version="2.3.0", metadata={"Name": "mcp"}),
         "fxapk-android-ui": _BrokenDist(),
         "fxapk-asc": _BrokenDist(),
+        "fxapk-ebpf": SimpleNamespace(version="0.1.0", metadata={"Name": "fxapk-ebpf"}),
         "fxapk-flutter": SimpleNamespace(version="0.2.0", metadata={"Name": "fxapk-flutter"}),
         "fxapk-hermes": SimpleNamespace(version="0.1.0", metadata={"Name": "fxapk-hermes"}),
         "fxapk-mcp": SimpleNamespace(
@@ -708,6 +726,12 @@ def test_selfcheck_malformed_single_plugin_metadata_does_not_hide_other_rows(
             load=lambda: None,
         ),
         SimpleNamespace(
+            name="ebpf",
+            value="fxapk_ebpf.plugin:load_plugin",
+            dist=dists["fxapk-ebpf"],
+            load=lambda: None,
+        ),
+        SimpleNamespace(
             name="flutter",
             value="fxapk_flutter.plugin:plugin_factory",
             dist=dists["fxapk-flutter"],
@@ -728,6 +752,7 @@ def test_selfcheck_malformed_single_plugin_metadata_does_not_hide_other_rows(
     ]
 
     monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
     monkeypatch.setattr(registry, "_entry_points", lambda: entries)
     monkeypatch.setattr(importlib.metadata, "distribution", fake_distribution)
     monkeypatch.setattr("fxapk.selfcheck.build_version_component", lambda: {
@@ -741,6 +766,7 @@ def test_selfcheck_malformed_single_plugin_metadata_does_not_hide_other_rows(
     assert set(plugin_rows) == {
         "plugin:android_ui",
         "plugin:asc",
+        "plugin:ebpf",
         "plugin:flutter",
         "plugin:hermes",
         "plugin:mcp",
@@ -748,6 +774,7 @@ def test_selfcheck_malformed_single_plugin_metadata_does_not_hide_other_rows(
     }
     assert plugin_rows["plugin:android_ui"]["status"] == "missing"
     assert plugin_rows["plugin:asc"]["status"] == "missing"
+    assert plugin_rows["plugin:ebpf"]["status"] == "disabled"
     assert plugin_rows["plugin:flutter"]["status"] == "ok"
     assert plugin_rows["plugin:hermes"]["status"] == "ok"
     assert plugin_rows["plugin:mcp"]["status"] == "ok"
@@ -832,7 +859,7 @@ def test_selfcheck_mcp_console_script_requires_exact_single_entry(
 
     res = run_selfcheck(online=False, probe_network=False, _static_inventory=True)
     plugin_rows = {c["name"]: c for c in res["components"] if c["category"] == "plugin"}
-    assert len(plugin_rows) == 6
+    assert len(plugin_rows) == 7
     assert plugin_rows["plugin:mcp"]["status"] == "missing"
     assert plugin_rows["plugin:mcp"]["fix"]
     assert res["ok"] is True

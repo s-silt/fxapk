@@ -20,12 +20,14 @@ on:
       - 'plugins/fxapk-flutter/pyproject.toml'
       - 'plugins/fxapk-hermes/pyproject.toml'
       - 'plugins/fxapk-mcp/pyproject.toml'
+      - 'plugins/fxapk-ebpf/pyproject.toml'
       - 'MANIFES[T].in'
       - 'plugins/fxapk-android-ui/MANIFES[T].in'
       - 'plugins/fxapk-asc/MANIFES[T].in'
       - 'plugins/fxapk-flutter/MANIFES[T].in'
       - 'plugins/fxapk-hermes/MANIFES[T].in'
       - 'plugins/fxapk-mcp/MANIFES[T].in'
+      - 'plugins/fxapk-ebpf/MANIFES[T].in'
   workflow_dispatch:
 
 permissions:
@@ -113,7 +115,7 @@ jobs:
               [[ "$actual" == "$ARTIFACT_NAME"$'\t'"$GITHUB_RUN_ID" ]]
               printf '%s  %s\n' "$MANIFEST_SHA256" "$destination/release-build-manifest.json" |
                 sha256sum --check --strict
-              jq -e 'length == 15 and has("SHA256SUMS.txt") and ([keys[] | select(endswith(".whl"))] | length) == 7 and ([keys[] | select(endswith(".tar.gz"))] | length) == 7' \
+              jq -e 'length == 17 and has("SHA256SUMS.txt") and ([keys[] | select(endswith(".whl"))] | length) == 8 and ([keys[] | select(endswith(".tar.gz"))] | length) == 8' \
                 "$destination/release-build-manifest.json" >/dev/null
               printf 'artifact_id=%s manifest_sha256=%s\n' "$ARTIFACT_ID" "$MANIFEST_SHA256"
               exit 0

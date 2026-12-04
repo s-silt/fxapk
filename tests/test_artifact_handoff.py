@@ -37,7 +37,7 @@ class TestHandoffContract:
         self.inventory = verified_inventory(
             self.root, self.root / "dist", self.root / "plugin-dist", assets
         )
-        assert len(self.inventory) == 15
+        assert len(self.inventory) == 17
         self.context = {
             "GITHUB_REPOSITORY_ID": "123", "GITHUB_RUN_ID": "456",
             "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40, "VERSION": declared[0]["version"],

@@ -86,21 +86,23 @@ jobs:
             pyproject.toml
             plugins/fxapk-flutter/pyproject.toml
             plugins/fxapk-hermes/pyproject.toml
+            plugins/fxapk-ebpf/pyproject.toml
       - name: Install deps + linters
         run: |
           python -m pip install -e ".[review]"
           python -m pip install -e "./plugins/fxapk-flutter"
           python -m pip install --no-deps -e "./plugins/fxapk-mcp"
+          python -m pip install --no-deps -e "./plugins/fxapk-ebpf"
           # Pinned: the lint gate must be deterministic — unpinned ruff lets a
           # release with changed defaults/rules silently alter what CI enforces.
           python -m pip install "ruff==0.15.15" pyright
-      # 插件（含 Android UI / Hermes / MCP）与 tools/ 同受 lint；Android UI 与 Hermes 只依赖核心 + typer +
+      # 插件（含 Android UI / Hermes / MCP / eBPF）与 tools/ 同受 lint；Android UI 与 Hermes 只依赖核心 + typer +
       # 包内相对导入，无需安装即可类型检查；MCP 仅对不依赖外部 mcp SDK 的模块跑 pyright（server.py 由 ruff 覆盖）。
       # tools/ 只进 ruff：其类型检查未在 CI 环境验证过，不在此处宣称覆盖。
       - name: Ruff (lint)
-        run: python -m ruff check fxapk tests tools plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src
+        run: python -m ruff check fxapk tests tools plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src plugins/fxapk-ebpf/src
       - name: Pyright (type check)
-        run: python -m pyright fxapk plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src/fxapk_mcp/__init__.py plugins/fxapk-mcp/src/fxapk_mcp/corpus_io.py plugins/fxapk-mcp/src/fxapk_mcp/projection.py plugins/fxapk-mcp/src/fxapk_mcp/report_views.py
+        run: python -m pyright fxapk plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src/fxapk_mcp/__init__.py plugins/fxapk-mcp/src/fxapk_mcp/corpus_io.py plugins/fxapk-mcp/src/fxapk_mcp/projection.py plugins/fxapk-mcp/src/fxapk_mcp/report_views.py plugins/fxapk-ebpf/src
       - name: Auto result type contract (required)
         run: python tests/check_auto_result_types.py
 
@@ -188,17 +190,19 @@ jobs:
             plugins/fxapk-android-ui/pyproject.toml
             plugins/fxapk-rea/pyproject.toml
             plugins/fxapk-flutter/pyproject.toml
+            plugins/fxapk-ebpf/pyproject.toml
       - name: Install package + test deps
         # 单次 pip 调用（Windows 默认 pwsh 同样可解析这一行）：
         # - ".[review]"：Run actual synthetic recovery/emulation checks rather than optional-dependency skips.
         # - fxapk-android-ui：Install editable Android UI plugin so matrix tests exercise the real installed package and entry point.
         # - fxapk-rea[trace]：trace 传输测试在插件可选 extra 里，不进核心依赖。
         # - fxapk-flutter：Synthetic Flutter tests need pyelftools; no Docker image or case input in CI.
+        # - fxapk-ebpf：Offline SSL uprobe static offset locator (zero extra dependencies, default-off gate).
         # - build/setuptools/wheel：test_version_artifacts.py 的产物级测试要跑
         #   `python -m build --no-isolation`，三者缺一测试就地 skip。矩阵关必须
         #   显式装上让它们真跑——守门测试静默 skip 等于没有门（#363 红叉根因）。
         # - pytest-xdist：全量并行（-n auto；Linux 矩阵 --dist loadscope，macOS/Windows --dist worksteal），计费按 job 时长、并行直接省分钟。
-        run: python -m pip install -e ".[review]" -e "./plugins/fxapk-android-ui" -e "./plugins/fxapk-rea[trace]" -e "./plugins/fxapk-flutter" pytest pytest-cov pytest-xdist build "setuptools>=77.0.3" wheel hypothesis z3-solver
+        run: python -m pip install -e ".[review]" -e "./plugins/fxapk-android-ui" -e "./plugins/fxapk-rea[trace]" -e "./plugins/fxapk-flutter" -e "./plugins/fxapk-ebpf" pytest pytest-cov pytest-xdist build "setuptools>=77.0.3" wheel hypothesis z3-solver
       # 覆盖率门禁只在 Linux py3.12 跑（基线 83%，阈值 80 留 3% 余量），host + 隔离 + 并行三段
       # 全部汇入同一份 .coverage。Linux py3.11 跑完全相同的节点与排除项、各一次，但不插桩。
       # macOS/Windows 覆盖到的行不同（平台分支），共用一个阈值会假红；那两个 job 只验跨平台正确性。
@@ -406,13 +410,15 @@ jobs:
             requirements.lock
             pyproject.toml
             plugins/fxapk-rea/pyproject.toml
+            plugins/fxapk-ebpf/pyproject.toml
       - name: Install from lock
         run: |
           python -m pip install -r requirements.lock
           # --no-deps：不加会让 pip 重新解析依赖，把刚锁住的版本又升上去，这一关就白跑了。
           python -m pip install --no-deps .
-          # fxapk-rea 的运行时依赖只有 core+typer（都在锁内），websockets 是可选 trace 附加项，不装。
+          # fxapk-rea 与 fxapk-ebpf 的运行时依赖只有 core+typer（都在锁内），websockets 是可选 trace 附加项，不装。
           python -m pip install --no-deps -e ./plugins/fxapk-rea
+          python -m pip install --no-deps -e ./plugins/fxapk-ebpf
           # 有意不装 build/setuptools/wheel：锁环境对齐真实取证部署、不混构建工具链，
           # test_version_artifacts 的产物级测试在本关按 skip 通过（矩阵关 + package-smoke 已覆盖）。
           # pytest/pytest-xdist 是锁外的测试工具，不属于取证运行时依赖。
@@ -626,6 +632,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             plugins/fxapk-android-ui/pyproject.toml
+            plugins/fxapk-ebpf/pyproject.toml
             plugins/fxapk-flutter/pyproject.toml
             plugins/fxapk-hermes/pyproject.toml
             plugins/fxapk-mcp/pyproject.toml
@@ -635,6 +642,7 @@ jobs:
           python -m pip install build
           python -m build --wheel
           python -m build --wheel plugins/fxapk-android-ui --outdir plugin-dist
+          python -m build --wheel plugins/fxapk-ebpf --outdir plugin-dist
           python -m build --wheel plugins/fxapk-flutter --outdir plugin-dist
           python -m build --wheel plugins/fxapk-hermes --outdir plugin-dist
           python -m build --wheel plugins/fxapk-mcp --outdir plugin-dist
@@ -667,6 +675,7 @@ jobs:
           }
           core=$(one 'dist/fxapk-*.whl')
           ui=$(one 'plugin-dist/fxapk_android_ui-*.whl')
+          ebpf=$(one 'plugin-dist/fxapk_ebpf-*.whl')
           flutter=$(one 'plugin-dist/fxapk_flutter-*.whl')
           hermes=$(one 'plugin-dist/fxapk_hermes-*.whl')
           rea=$(one 'plugin-dist/fxapk_rea-*.whl')
@@ -679,7 +688,7 @@ jobs:
               "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check "$core"
             else
               "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check \
-                "$core" "$ui" "$flutter" "$hermes" "$rea"
+                "$core" "$ui" "$ebpf" "$flutter" "$hermes" "$rea"
               "$env_dir/venv/bin/python" -m pip install --disable-pip-version-check --no-deps "$mcp"
             fi
             (cd "$env_dir" && "$env_dir/venv/bin/python" -I "$script" --expect-version "$VERSION" "$mode")

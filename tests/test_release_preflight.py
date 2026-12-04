@@ -232,14 +232,14 @@ def test_cli_build_manifest_matches_exact_inventory(bundle: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert (bundle / "release-notes.md").is_file()
     expected = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in (bundle / "release-assets").iterdir()}
-    assert len(expected) == 15 and "SHA256SUMS.txt" in expected
+    assert len(expected) == 17 and "SHA256SUMS.txt" in expected
     assert json.loads(path.read_bytes()) == expected
     assert _inventory_valid(json.loads(path.read_bytes()))
     second = bundle / "second.json"
     result = _preflight(bundle, second)
     assert result.returncode == 0, result.stderr
     assert second.read_bytes() == path.read_bytes()
-    assert len(list((bundle / "release-assets").iterdir())) == 15
+    assert len(list((bundle / "release-assets").iterdir())) == 17
 
 
 def test_preflight_manifest_drives_strict_offline_diagnosis(bundle: Path) -> None:
@@ -339,7 +339,7 @@ def test_cli_preserves_notes_symlink_when_writing_build_manifest(bundle: Path) -
     assert result.returncode == 0, result.stderr
     assert alias.is_symlink()
     assert "### 本版变更" in notes.read_text(encoding="utf-8")
-    assert len(json.loads(manifest.read_bytes())) == 15
+    assert len(json.loads(manifest.read_bytes())) == 17
 
 
 @pytest.mark.parametrize("failure", ["archive", "notes", "unwritable", "stale", "inside_assets", "same_as_notes"])
@@ -426,7 +426,7 @@ def test_preflight_output_failure_preserves_previous_notes_and_allows_retry(
     assert notes.read_text(encoding="utf-8") == "previous notes"
     assert {p.name for p in bundle.iterdir()} == before
     main()
-    assert len(json.loads(manifest.read_bytes())) == 15
+    assert len(json.loads(manifest.read_bytes())) == 17
     assert "### 本版变更" in notes.read_text(encoding="utf-8")
 
 
@@ -455,7 +455,7 @@ def test_verified_inventory_returns_only_the_accepted_bytes(bundle: Path) -> Non
 
     assets = bundle / "release-assets"
     result = verified_inventory(bundle, bundle / "dist", bundle / "plugin-dist", assets)
-    assert len(result) == 15
+    assert len(result) == 17
     assert result == {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in assets.iterdir()}
     assert validate_archives(bundle, bundle / "dist", bundle / "plugin-dist", assets) is None
 
@@ -487,17 +487,22 @@ def test_verified_inventory_rejects_a_manifest_with_different_valid_bytes(
         verified_inventory(bundle, bundle / "dist", bundle / "plugin-dist", bundle / "release-assets")
 
 
-def test_projects_include_hermes_and_mcp() -> None:
-    assert len(PROJECTS) == 7
+def test_projects_include_hermes_mcp_and_ebpf() -> None:
+    assert len(PROJECTS) == 8
     assert "plugins/fxapk-hermes/pyproject.toml" in PROJECTS
     assert "plugins/fxapk-mcp/pyproject.toml" in PROJECTS
+    assert "plugins/fxapk-ebpf/pyproject.toml" in PROJECTS
 
 
 @pytest.mark.parametrize(
     "project_path",
-    ["plugins/fxapk-hermes/pyproject.toml", "plugins/fxapk-mcp/pyproject.toml"],
+    [
+        "plugins/fxapk-hermes/pyproject.toml",
+        "plugins/fxapk-mcp/pyproject.toml",
+        "plugins/fxapk-ebpf/pyproject.toml",
+    ],
 )
-def test_missing_hermes_or_mcp_archive_cannot_be_repaired_by_rehashing(
+def test_missing_hermes_mcp_or_ebpf_archive_cannot_be_repaired_by_rehashing(
     bundle: Path, project_path: str,
 ) -> None:
     index = PROJECTS.index(project_path)
@@ -509,14 +514,16 @@ def test_missing_hermes_or_mcp_archive_cannot_be_repaired_by_rehashing(
         validate(bundle)
 
 
-def test_render_notes_supplies_hermes_and_mcp_versions(bundle: Path) -> None:
+def test_render_notes_supplies_hermes_mcp_and_ebpf_versions(bundle: Path) -> None:
     template = bundle / ".github/release-notes-template.md"
     template.write_text(
-        template.read_text(encoding="utf-8") + "\nhermes=$hermes_version mcp=$mcp_version\n",
+        template.read_text(encoding="utf-8")
+        + "\nhermes=$hermes_version mcp=$mcp_version ebpf=$ebpf_version\n",
         encoding="utf-8",
     )
     all_projects = projects(bundle)
     notes = render_notes(bundle, "v" + all_projects[0]["version"], "example/synthetic", "a" * 40)
     hermes_ver = all_projects[PROJECTS.index("plugins/fxapk-hermes/pyproject.toml")]["version"]
     mcp_ver = all_projects[PROJECTS.index("plugins/fxapk-mcp/pyproject.toml")]["version"]
-    assert f"hermes={hermes_ver} mcp={mcp_ver}" in notes
+    ebpf_ver = all_projects[PROJECTS.index("plugins/fxapk-ebpf/pyproject.toml")]["version"]
+    assert f"hermes={hermes_ver} mcp={mcp_ver} ebpf={ebpf_ver}" in notes
