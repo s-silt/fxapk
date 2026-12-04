@@ -2501,7 +2501,8 @@ def _attr_block_for_carriers(
 
 
 def _runtime_endpoint_dicts(
-    summary: PcapSummary, app_attr: dict[str, dict] | None = None
+    summary: PcapSummary, app_attr: dict[str, dict] | None = None,
+    *, shape_input: tuple[dict[str, dict] | None, dict[str, object]] | None = None,
 ) -> list[dict]:
     """把 pcap 接入节点转成 report.json 的 ``endpoints`` 条目（含 runtime 富化）。
 
@@ -2629,62 +2630,108 @@ def _runtime_endpoint_dicts(
             "scope": EvidenceScope.CASE_EVIDENCE.value,
         })
 
-    _attach_flow_shape_candidates(summary, remotes, app_attr, by_ip)
+    shape_attr, coverage = shape_input if shape_input is not None else (app_attr, {})
+    _attach_flow_shape_candidates(summary, remotes, shape_attr, by_ip, coverage)
     return list(by_ip.values())
 
 
 def _attach_flow_shape_candidates(
     summary: PcapSummary, remotes: list[RemoteEndpoint],
-    app_attr: dict[str, dict] | None, by_ip: dict[str, dict],
+    app_attr: dict[str, dict] | None, by_ip: dict[str, dict], coverage: dict[str, object],
 ) -> None:
-    """Use only independently attributed, unambiguous captured flow pairs."""
-    if app_attr is None or summary.parse_status != "ok":
-        return
-    from fxapk.network._rd2_flow_protocol import classify_metadata
+    """Account for observed peer groups, not unobserved packets or connections."""
+    reasons: dict[str, int] = {}
+    coverage.update(
+        unit="remote_peer_group",
+        parse_status=summary.parse_status,
+        inventory_complete=summary.parse_status == "ok",
+        observed_flows=len(remotes),
+        evaluated_flows=0,
+        unevaluated_flows=len(remotes),
+        unevaluated_reasons=reasons,
+    )
 
-    # Do not claim attribution for a prefix of a truncated flow inventory.
+    def skip(reason: str, count: int = 1) -> None:
+        if count:
+            reasons[reason] = reasons.get(reason, 0) + count
+
+    if summary.parse_status != "ok":
+        reason = {
+            "truncated": "truncated_capture",
+            "resource_limit": "budget_exceeded",
+        }.get(summary.parse_status, "parse_unavailable")
+        coverage["capture_gap"] = reason
+        skip(reason, len(remotes))
+        return
     if len(summary.flows) > 256:
+        skip("budget_exceeded", len(remotes))
+        return
+    if app_attr is None:
+        skip("uid_unbound", len(remotes))
         return
     directional = {
         (f.proto, f.src_ip, f.src_port, f.dst_ip, f.dst_port): f
         for f in summary.flows
     }
     if len(directional) != len(summary.flows):
+        skip("ambiguous_flow", len(remotes))
         return
+    from fxapk.network._rd2_flow_protocol import classify_metadata
+
     by_peer: dict[tuple[str, str, int], list[Flow]] = {}
     for flow in summary.flows:
         key = (flow.proto, flow.dst_ip, flow.dst_port)
         by_peer.setdefault(key, []).append(flow)
     emitted: set[str] = set()
     attempts = 0
+    skip("budget_exceeded", max(0, len(remotes) - 256))
     for remote in remotes[:256]:
         if attempts >= 16:
-            break
-        if (remote.ip in emitted or remote.sni or remote.connection_count != 1
-                or remote.out_bytes <= 0 or remote.in_bytes <= 0
-                or _attr_block(app_attr, remote).get("target_attributed") is not True):
+            skip("budget_exceeded")
+            continue
+        if _attr_block(app_attr, remote).get("target_attributed") is not True:
+            skip("uid_unbound_or_non_target")
+            continue
+        if remote.sni:
+            skip("sni_present")
+            continue
+        if remote.ip in emitted:
+            skip("peer_already_represented")
+            continue
+        if remote.connection_count != 1:
+            skip("ambiguous_flow")
+            continue
+        if remote.out_bytes <= 0 or remote.in_bytes <= 0:
+            skip("short_or_one_way_flow")
             continue
         outbound = by_peer.get((remote.proto, remote.ip, remote.port), [])
         if len(outbound) != 1:
+            skip("ambiguous_flow")
             continue
         flow = outbound[0]
         reverse = directional.get(
             (flow.proto, flow.dst_ip, flow.dst_port, flow.src_ip, flow.src_port)
         )
         if reverse is None or not reverse.flow_shape_lengths or not flow.flow_shape_lengths:
+            skip("short_or_one_way_flow")
             continue
         packets = sorted(
             [(ts, 1, length) for ts, length in flow.flow_shape_lengths]
             + [(ts, -1, length) for ts, length in reverse.flow_shape_lengths]
         )[:32]
-        # Never invent interleaving when timestamps cannot resolve direction.
+        if len(packets) < 6 or len({direction for _, direction, _ in packets}) < 2:
+            skip("short_or_one_way_flow")
+            continue
         if any(a[0] == b[0] and a[1] != b[1] for a, b in zip(packets, packets[1:])):
+            skip("ambiguous_flow")
             continue
         attempts += 1
         candidate = classify_metadata(tuple((d, length) for _, d, length in packets), remote.proto)
         if candidate is not None:
             by_ip[remote.ip]["enrichment"]["protocol_shape_candidate"] = candidate
             emitted.add(remote.ip)
+    coverage["evaluated_flows"] = attempts
+    coverage["unevaluated_flows"] = len(remotes) - attempts
 
 
 def _merge_runtime_endpoint_dicts(payload: dict, fresh: list[dict]) -> int:
@@ -3251,7 +3298,10 @@ def merge_into_report_json(
         restored_index = restore_index(payload.get("meta"))
         pcap_domains: set[str] = set()   # 本次采集贡献的域名（用于 inventory，见下）
         fresh_leads = to_report_leads(summary, effective_app_attr)
-        fresh_eps = _runtime_endpoint_dicts(summary, effective_app_attr)
+        flow_coverage: dict[str, object] = {}
+        fresh_eps = _runtime_endpoint_dicts(
+            summary, effective_app_attr, shape_input=(app_attr, flow_coverage)
+        )
         # ★端点的 target_attributed 以**账本 IP 投影**为准，不以本轮 effective 表为准：
         #   同 IP 的另一次抓包（另一 fingerprint、另一端口）确证过 TARGET 时，
         #   本轮哪怕判否，该 IP 仍是"目标连过"——carrier 各说各的，IP 级归账本裁。
@@ -3315,6 +3365,27 @@ def merge_into_report_json(
             merged_fps = []          # 旧报告没有该键 / 键被写坏 → 安全重建
         merged_fps = [f for f in merged_fps if isinstance(f, str)]
         already = fingerprint in merged_fps
+        # Reuse the existing capture dedup state: replay never replaces the latest
+        # first-seen snapshot. Capture-level failure reasons are a bounded sticky
+        # set, so a later success cannot silently clear an earlier coverage gap.
+        previous_coverage = meta.get("pcap_flow_shape_coverage")
+        latest_coverage = (
+            dict(previous_coverage)
+            if already and isinstance(previous_coverage, dict)
+            else {**flow_coverage, "capture_fingerprint": fingerprint}
+        )
+        known_gaps = ("budget_exceeded", "parse_unavailable", "truncated_capture")
+        previous_gaps = (
+            previous_coverage.get("historical_capture_gaps")
+            if isinstance(previous_coverage, dict) else None
+        )
+        latest_coverage["historical_capture_gaps"] = [
+            reason for reason in known_gaps
+            if flow_coverage.get("capture_gap") == reason
+            or (isinstance(previous_gaps, list) and reason in previous_gaps[:len(known_gaps)])
+        ]
+        meta["pcap_flow_shape_coverage"] = latest_coverage
+
 
         # 端点侧（fresh_eps 已在上面与 leads 一起算好：继承已记下的否定结论要两侧同时到手）：
         # 闭环排序、五层归属、外部富化都以 endpoints 为对象，不补这一步等于白抓。
