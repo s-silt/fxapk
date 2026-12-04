@@ -132,7 +132,9 @@
 
 **看退出结果：** `capture` 的采集错误、跳过、降级分别为 1、2、3；归档失败单独报告。`auto --strict-case` 的 0、5、6 是闭环结果；写出失败可能返回 1，`auto` 报告已取消状态时返回 130。
 
-**仅做本机静态检查、跳过出网与设备探测：** 用 `fxapk selfcheck --offline` 或 `fxapk selfcheck --no-probe`。二者均跳过全部外部网络连通性与 `adb` 设备探测（`online-enrichment` 与 `device` 均报 `disabled`），仍检查本机可执行文件路径以及可选 Python extras（`extra:jadx/review/pcap/ml`）与全部 6 个可选插件的静态元数据存在性（不校验版本约束，不导入或验证运行时）。
+**可选离线路由快照：** 将 FXAPK_BGP_SNAPSHOT 指向本地快照，或使用默认路径 ~/.fxapk/data/global_bgp_cloud.v1.bin。selfcheck --offline 显示未配置、就绪或校验失败；快照不随发行包提供。查询结果只补充复核线索，不确证源站或运营者。
+
+**仅做本机静态检查、跳过出网与设备探测：** 用 `fxapk selfcheck --offline` 或 `fxapk selfcheck --no-probe`。二者均跳过全部外部网络连通性与 `adb` 设备探测（`online-enrichment` 与 `device` 均报 `disabled`），仍检查本机可执行文件路径以及可选 Python extras（`extra:jadx/review/pcap/ml`）与可选插件的静态元数据存在性（不校验版本约束，不导入或验证运行时）。
 
 - `recover-runtime` 仅观察显式计划中的已运行进程；`proc_mem` 读取选定页，不采 JNI，`frida` 观察 DEX/JNI。最多 32 段、合计 32 MiB、每段 8 MiB，要求页对齐并核对进程启动标识。取得的 DEX 原字节接入 `analyze --offline --extra-dex`、方法验证和真实 JADX 子进程。重分析从报告顶层读取 `analysis_status`，后续成功不抹掉此前失败；`unpack` 请求的重分析失败时返回 error 并保留已取得 DEX。命令不安装/启动 App，不部署 Frida、不改代理或目标方法；详见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)。
 - `no-proxy` 观察轮不请求 TLS 校验修改；MITM 轮与原版 `floor-only` 轮分别留档。
@@ -326,7 +328,7 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 
 ## 可选 Hermes 与本地 MCP 插件
 
-- `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`；不发布到 PyPI（无普通 PyPI 安装命令），已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练范围（7 包 / 14 归档 + `SHA256SUMS.txt`，尚未打标签正式发布；可按其 README 源码安装或待正式发版后从 Release 附件 wheel 安装），细节见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
+- `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`；不发布到 PyPI（无普通 PyPI 安装命令），可从已发布的 GitHub Release 获取 wheel，或按插件 README 从源码安装，细节见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
 - `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 8 个只读脱敏查询工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），无网络监听、无写操作，严格白名单投影且不返回原始目标、受文方、保管编号、路径或密钥/IV/AAD/明文，并通过独立校验在 `mode=ro&immutable=1` 下零写入复用既有已完成 checkpoint 的派生 SQLite 索引（缺证明、存在 WAL/SHM/journal 旁文件或任意不一致时透明回退权威 JSONL）。建议搭配同源匹配核心以使用全部 8 个工具（旧核心缺少对应 API 时 `provider_roles`、`evidenced_actionability` 或 `subpoena_receipts` 返回 `unavailable`，其余工具不受影响）。不发布到 PyPI，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
 
 ## License
