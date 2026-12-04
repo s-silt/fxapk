@@ -393,11 +393,12 @@ def pin_windows_directory(
 
         # Preflight the whole traversal, including any leaf the caller plans to
         # read, before acquiring even the first extra directory handle.
-        prior_parts = path.path.parts if isinstance(path, WindowsDirectoryPin) else ()
+        prior_path = path.path if isinstance(path, WindowsDirectoryPin) else None
+        prior_parts = prior_path.parts if prior_path is not None else ()
         leaf_parts = () if leaf_budget is None else (leaf_budget,)
         if max(0, len(prior_parts) - 1) + len(components) + len(leaf_parts) > 128:
             raise ValueError("too many Windows path components")
-        units = len(str(path.path).encode("utf-16-le")) // 2 if prior_parts else 49
+        units = len(str(prior_path).encode("utf-16-le")) // 2 if prior_parts else 49
         for component in (*components, *leaf_parts):
             if not 1 <= len(component) <= 255:
                 raise ValueError("invalid Windows path component length")

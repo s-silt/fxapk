@@ -491,7 +491,7 @@ def _open_posix_regular_data(
 ) -> int:
     """Use a Linux metadata-only pin before opening any object for data access."""
     path_only = getattr(os, "O_PATH", 0)
-    if not path_only:
+    if os.name != "posix" or not path_only:
         raise OSError(errno.ENOTSUP, "metadata-only file pin unavailable")
     cloexec = getattr(os, "O_CLOEXEC", 0)
     pin = _linux_confined_leaf_pin(parent_fd, name, path_only | os.O_NOFOLLOW | cloexec)
@@ -1510,6 +1510,15 @@ def apply_subpoena_return(
 
 def _open_posix_nofollow_directory(path: Path, *, protected_output: bool = False) -> int:
     """Pin a directory; output names must not be movable by untrusted local principals."""
+    if (
+        os.name != "posix"
+        or os.open not in os.supports_dir_fd
+        or not getattr(os, "O_DIRECTORY", 0)
+        or not getattr(os, "O_NOFOLLOW", 0)
+        or ".." in path.parts
+    ):
+        raise SubpoenaReturnError(SubpoenaReturnErrorCode.UNSAFE_INPUT_PATH)
+
     def check_output_parent(fd: int, *, final: bool) -> None:
         if _posix_mount_id(fd) not in accepted_mounts:
             raise SubpoenaReturnError(
@@ -1524,15 +1533,6 @@ def _open_posix_nofollow_directory(path: Path, *, protected_output: bool = False
             and (final or not st.st_mode & stat.S_ISVTX)
         ):
             raise SubpoenaReturnError(SubpoenaReturnErrorCode.OUTPUT_SYMLINK)
-    if (
-        os.name != "posix"
-        or os.open not in os.supports_dir_fd
-        or not getattr(os, "O_DIRECTORY", 0)
-        or not getattr(os, "O_NOFOLLOW", 0)
-        or ".." in path.parts
-    ):
-        raise SubpoenaReturnError(SubpoenaReturnErrorCode.UNSAFE_INPUT_PATH)
-
     absolute_path = _posix_lexical_absolute(path)
     accepted_mounts = _require_posix_local_paths((absolute_path,))
     path_only = getattr(os, "O_PATH", 0)
