@@ -1156,3 +1156,22 @@ def _classify_host(host: str, domains: set[str], ips: set[str]) -> None:
 
 
 __all__ = ["DecodeBudget", "DecodeResult", "decode_config_blob"]
+
+
+def blob_shape_for_review(raw: bytes) -> dict[str, str | float] | None:
+    """Return a static blob shape only; never change decode or verify decisions."""
+    if not isinstance(raw, bytes) or not 16 <= len(raw) <= 64 * 1024:
+        return None
+    from fxapk.core.offline_review._rd4_preclassifier import load_pinned_model
+
+    scorer = load_pinned_model()
+    if scorer is None:
+        return None
+    prediction = scorer.predict_blob(raw)
+    if prediction.get("status") != "scored":
+        return None
+    return {
+        "evidence_level": "heuristic_candidate",
+        "shape": str(prediction["predicted_container"]),
+        "confidence": float(prediction["confidence"]),
+    }
