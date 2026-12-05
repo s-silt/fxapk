@@ -1656,3 +1656,24 @@ def corpus_regress_cmd(
                 typer.echo(f"    - {', '.join(d.findings_removed)}")
         for note in d.display_notes:
             typer.echo(f"    {note}")
+
+
+@corpus_app.command("cross-view-candidates")
+def corpus_cross_view_candidates(
+    runtime_report: Path = typer.Argument(..., help="Authorized local report with redacted runtime summaries."),
+    corpus: str = typer.Option("", "--corpus", help=f"Local corpus root; defaults to {ENV_CORPUS}."),
+    limit: int = typer.Option(10, "--limit", min=1, max=100, help="Maximum candidates to return."),
+    stored_reports: bool = typer.Option(
+        False, "--stored-reports", help="Read hash-pinned corpus reports for the full static metadata view.",
+    ),
+) -> None:
+    """Preview local BRIDGE similarity candidates, not sample identity or APK binding."""
+    root = resolve_corpus(corpus, safe_errors=True)
+    try:
+        result = _corpus.bridge_cross_view_preview(
+            root, runtime_report, limit=limit, use_stored_reports=stored_reports,
+        )
+    except (OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
+        typer.echo("Bridge preview could not verify the local inputs or packaged model.", err=True)
+        raise typer.Exit(code=1) from exc
+    _print(result)
