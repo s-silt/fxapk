@@ -58,6 +58,19 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | Bounded checks; view help without executing | `fxapk probe-target --help` |
 | Read-only offline addressing-chain evaluation | `fxapk addressing-evaluate <manifest.json> --out <result.json>`; verifies supplied hashes, missing independent labels remain unknown |
 
+## Offline candidate review
+
+| Review goal | Where to look |
+| --- | --- |
+| Archive-to-APK handoff | Saved handoff evidence; web observations are not device runtime evidence. |
+| Same-target flow windows | The PCAP ledger's `flow_window_review`; incomplete coverage is not absence of activity. |
+| Static APK candidates | The read-only query below; similarity does not replace the original APK SHA-256. |
+| Order within a priority band | Advisory order in `digest`; gaps and attribution stay unchanged. |
+
+    fxapk corpus cross-view-candidates runtime-report.json --corpus evidence-corpus --limit 10
+
+Use a redacted runtime report. The default does not open saved static reports. Use `--stored-reports` explicitly to read hash-bound local reports. MCP reads redacted summaries; it does not run PCAP review or corpus matching.
+
 ## Read file coverage gaps
 
 In a JSON report, `reason: decompression_budget` under `meta.file_read_visibility` means the cumulative decompression budget was exhausted and that file was not read. It does not mean the file is corrupt or that nothing was found; check the corresponding source in `visibility`. Some isolated read failures also have an optional `diagnostic` field. Older reports may not contain it. For sources already marked partial, `digest` and HTML show how many files were skipped before reading because the cumulative budget was exhausted, without showing paths. Files that hit a decompression limit during reading (`actual_decompression_limit`) are not included in that count. If a trimmed report falls back to a previous snapshot for a source, it keeps the historical notes and does not recalculate the count from the remaining entries. A read-only view also preserves an existing count; it changes only when that source is reassessed from the current evidence.

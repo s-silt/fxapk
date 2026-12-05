@@ -43,6 +43,10 @@ Exactly five read-only tools are exposed (all annotated with `readOnlyHint=true`
   diagnostic statuses (`invalid_query` / `unavailable`). Never raw paths, never
   raw secret/config values, never raw exception payloads or tracebacks.
 
+## Offline review boundaries
+
+Saved-report views project redacted summaries only. PCAP `flow_window_review` is a separate ledger field; use `fxapk corpus cross-view-candidates` for local candidates and `fxapk digest` for advisory lead ordering. MCP does not recompute those results or treat them as identity or attribution.
+
 ## Installation & Usage
 
 `fxapk-mcp` is an optional standalone plugin that requires a compatible `fxapk`

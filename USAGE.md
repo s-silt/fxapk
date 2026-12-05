@@ -58,6 +58,19 @@
 | 真机脱壳；仅已授权设备，查看参数不执行 | `fxapk unpack --help` |
 | 重打包/装回设备；仅已授权设备，查看参数不执行 | `fxapk repackage --help` |
 
+## 离线候选复核
+
+| 找什么 | 看哪里 |
+| --- | --- |
+| 归档与 APK 交接 | 报告中的交接关联；网页观察不是设备运行证据。 |
+| 同一目标的流窗口 | PCAP 台账的`flow_window_review`；覆盖不足不是无活动。 |
+| 静态 APK 候选 | 下方只读查询；相似度不替代原件 SHA-256。 |
+| 同级线索谁先看 | `digest` 的复核顺序；不补齐覆盖缺口或改变归属。 |
+
+    fxapk corpus cross-view-candidates runtime-report.json --corpus evidence-corpus --limit 10
+
+使用已脱敏的运行报告。默认不读保存的静态报告；显式指定`--stored-reports`才读取经哈希绑定的本地报告。MCP 只查已保存报告的脱敏摘要，不运行 PCAP 或语料匹配。
+
 ## 阅读文件覆盖缺口
 
 在 JSON 报告的 `meta.file_read_visibility` 中，`reason: decompression_budget` 表示累计解压预算已用完，该文件未读取。这不是文件损坏，也不是“未发现”；以 `visibility` 中对应来源的状态为准。部分隔离读取失败还会带一项可选的 `diagnostic`，旧报告没有该项也正常。`digest` 和 HTML 只为已判为部分可见的来源显示预算跳过文件数，不显示路径。计数只含开始读取前因累计预算耗尽而跳过的文件；读取过程中才触及解压上限（`actual_decompression_limit`）的文件不计入。若报告因裁剪而沿用某来源的历史快照，则保留历史说明，不用剩余明细重算这个计数。只读取已保存报告时也保留已有计数；只有重新评估该来源时才按当前明细更新。

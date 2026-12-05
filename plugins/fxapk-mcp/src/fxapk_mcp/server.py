@@ -42,7 +42,11 @@ _READ_ONLY_ANNOTATIONS = ToolAnnotations(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="fxapk-mcp",
-        description="Read-only MCP stdio projection of a user-owned fxapk corpus.",
+        description=(
+            "Read-only MCP stdio projection of a user-owned fxapk corpus. "
+            "Saved-report views do not open separate PCAP ledgers, run cross-view retrieval, "
+            "or recompute advisory lead order."
+        ),
     )
     parser.add_argument(
         "--corpus-root",
