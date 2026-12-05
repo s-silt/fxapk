@@ -1,9 +1,10 @@
-"""Synthetic HBC v89 string-table contracts; bytecode is never executed."""
+"""Synthetic structure tests and genuine compiler output for Hermes string tables."""
 
 from __future__ import annotations
 
 import hashlib
 import importlib
+import json
 from pathlib import Path
 import struct
 
@@ -15,6 +16,8 @@ AB = (("ab", False, False),)
 AB16 = (("ab", True, False),)
 # Header u32 indexes (after magic/version/sourceHash).
 FUNCTION_COUNT, STRING_COUNT, STORAGE_SIZE = 2, 5, 7
+FIXTURES = Path(__file__).with_name("fixtures") / "hermes_multi"
+W0_HASHES = json.loads((FIXTURES / "sha256.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture
@@ -82,6 +85,32 @@ def _reason(hbc, data):
 
 def test_extracts_ascii_utf16_and_overflow_strings(hbc):
     assert hbc.extract_strings(_build()) == ("main", "héllo", "x" * 300)
+
+
+@pytest.mark.parametrize("version", [84, 89, 93, 94, 95, 96])
+def test_w0_compiler_output(hbc, version):
+    name = f"v{version}.hbc"
+    data = (FIXTURES / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == W0_HASHES[name]
+    assert struct.unpack_from("<I", data, 8) == (version,)
+    assert hbc.extract_strings(data) == (
+        "global", "https://example.com/w0-b", "https://fixture.test/w0-b", "fixture",
+    )
+
+    worker = importlib.import_module("fxapk_hermes.worker")
+    assert worker.inspect_file(str(FIXTURES / name)) == {
+        "status": "ok",
+        "coverage_gap": None,
+        "endpoint_candidates": ["example.com", "fixture.test"],
+    }
+
+    assert _reason(hbc, data[:-1] + bytes([data[-1] ^ 1])) == "file_hash_mismatch"
+
+    corrupted_header = bytearray(data[:-20])
+    struct.pack_into("<I", corrupted_header, 96 if version == 84 else 104, len(data))
+    assert _reason(
+        hbc, bytes(corrupted_header) + hashlib.sha1(corrupted_header).digest()
+    ) == "inconsistent_header"
 
 
 def test_source_hash_is_not_checked_as_content_digest(hbc):
