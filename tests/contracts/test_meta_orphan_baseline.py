@@ -65,7 +65,9 @@ def test_baseline_file_is_wellformed_and_nonvacuous() -> None:
     #   111 → 110：runtime_brand_hints 由 dynamic.merge._retain_brand_hints 读取并累计。
     #   110 → 109：diff 的 SDK 对比读取 manifest_anomaly，异常清单不当作已观察声明。
     #   109 → 108：visibility 的 native observed coverage 读取 native_files_scanned，该字段有了生产消费方。
-    assert total == 108, f"三类存量应守恒为 108，实际 {total}"
+    #   108 → 104：BRIDGE 的离线候选投影实际读取 runtime_sensitive_apis（动态侧），
+    #              以及 sdk_categories、self_hosted_im_fingerprints、sensitive_apis（静态侧）。
+    assert total == 104, f"三类存量应守恒为 104，实际 {total}"
     for category, group in baseline.items():
         for key, files in group.items():
             assert key, f"{category} 基线里有空键"

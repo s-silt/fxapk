@@ -60,9 +60,6 @@
       "runtime_remote_control_unknown_packages": [
         "fxapk/dynamic/merge.py"
       ],
-      "runtime_sensitive_apis": [
-        "fxapk/dynamic/merge.py"
-      ],
       "suspicious_version_hits": [
         "fxapk/analyzers/manifest.py"
       ],
@@ -221,19 +218,10 @@
       "schemes": [
         "fxapk/analyzers/certificate.py"
       ],
-      "sdk_categories": [
-        "fxapk/analyzers/sdk_fingerprint.py"
-      ],
       "self_hosted_im_channel_count": [
         "fxapk/analyzers/self_hosted_im.py"
       ],
-      "self_hosted_im_fingerprints": [
-        "fxapk/analyzers/self_hosted_im.py"
-      ],
       "sensitive_api_count": [
-        "fxapk/analyzers/sensitive_api.py"
-      ],
-      "sensitive_apis": [
         "fxapk/analyzers/sensitive_api.py"
       ],
       "sms_forwarding_count": [
