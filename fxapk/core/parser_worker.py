@@ -605,6 +605,7 @@ def run_parser_load(
     jadx_baseline_index: str | None,
     limits: ParserLimits,
 ) -> Any:
+    directory_input = Path(path).is_dir()
     request = {
         "version": IPC_VERSION,
         "operation": "load",
@@ -645,10 +646,34 @@ def run_parser_load(
                 **run_receipt,
             ),
         )
+    if _is_directory_snapshot(snapshot) != directory_input or (
+        directory_input and not _closed_directory_snapshot(snapshot)
+    ):
+        raise ParserBridgeError(
+            "Parser worker returned a snapshot for a different input kind.",
+            _receipt(limits, status="failed", reason="parser_invalid_response", **run_receipt),
+        )
     snapshot.parser_execution = _receipt(
         limits, status="completed_under_limits", **run_receipt
     )
     return snapshot
+
+
+def _is_directory_snapshot(snapshot: Any) -> bool:
+    split = (snapshot.main_dex_report or {}).get("split_bundle")
+    return isinstance(split, dict) and split.get("input_kind") == "directory"
+
+
+def _closed_directory_snapshot(snapshot: Any) -> bool:
+    if not _is_directory_snapshot(snapshot) or snapshot.apk_path:
+        return False
+    split = snapshot.main_dex_report["split_bundle"]
+    digests = (snapshot.sample_sha256, split.get("verified_signer_sha256"))
+    return all(
+        isinstance(digest, str) and len(digest) == 64
+        and all(char in "0123456789abcdef" for char in digest)
+        for digest in digests
+    )
 
 
 def _charge_child_decode_work(
@@ -752,7 +777,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("parser_invalid_request")
         from fxapk.core.apk import _load_apk_inprocess, hiddenapi_relax_report
         from fxapk.core.integrity import sha256_file
-        from fxapk.core.snapshot import build_snapshot
+        from fxapk.core.snapshot import SnapshotContext, build_snapshot
 
         config = _config_from_request(request.get("config"))
         cache_root = request.get("jadx_cache_root")
@@ -761,8 +786,9 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("parser_invalid_request")
         if baseline_index is not None and not isinstance(baseline_index, str):
             raise ValueError("parser_invalid_request")
+        directory_input = Path(request["path"]).is_dir()
         try:
-            initial_digest = sha256_file(request["path"])
+            initial_digest = "" if directory_input else sha256_file(request["path"])
         except OSError:
             return {
                 "version": IPC_VERSION,
@@ -783,6 +809,18 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         )
         ctx.declared_sizes = dict(ctx._declared_sizes)
         snapshot = build_snapshot(ctx)
+        if directory_input:
+            # Only the verified split loader can return this closed, in-memory
+            # view. Its digest covers the captured member names and bytes,
+            # not a separate walk of the (possibly since changed) directory.
+            if isinstance(ctx, SnapshotContext) and _closed_directory_snapshot(snapshot):
+                return {"version": IPC_VERSION, "kind": "snapshot", "snapshot": snapshot_to_dict(snapshot)}
+            return {
+                "version": IPC_VERSION,
+                "kind": "error",
+                "reason": "parser_input_changed",
+                "message": "Directory input did not produce a verified split snapshot.",
+            }
         try:
             final_digest = sha256_file(request["path"])
         except OSError:

@@ -237,6 +237,269 @@ def _directory_budget(stream: BinaryIO, size: int, limits: Limits) -> None:
     stream.seek(0)
 
 
+def _read_local_header(stream: BinaryIO, info: zipfile.ZipInfo, *, apk_alignment: bool = False) -> None:
+    """Check local metadata against the bounded central directory."""
+    stream.seek(info.header_offset)
+    header = stream.read(30)
+    if len(header) != 30:
+        raise ArchiveError("archive_local_header_invalid")
+    signature, _, flags, method, _, _, crc, packed, plain, namesize, extrasize = struct.unpack("<4s5H3L2H", header)
+    if (signature != b"PK\x03\x04" or method != info.compress_type or flags != info.flag_bits
+            or flags & ~(0x80E if method == zipfile.ZIP_DEFLATED else 0x808)):
+        raise ArchiveError("archive_local_header_invalid")
+    name, extra = stream.read(namesize), stream.read(extrasize)
+    if len(name) != namesize or len(extra) != extrasize:
+        raise ArchiveError("archive_local_header_invalid")
+    if name.decode("utf-8" if flags & 0x800 else "cp437") != info.orig_filename:
+        raise ArchiveError("archive_local_header_invalid")
+    # ZIP64 local sizes are in the extra field in uncompressed/compressed order.
+    cursor, extended = 0, None
+    while cursor < len(extra):
+        if cursor + 4 > len(extra):
+            if apk_alignment and not any(extra[cursor:]):
+                break
+            raise ArchiveError("archive_local_header_invalid")
+        tag, length = struct.unpack_from("<HH", extra, cursor)
+        cursor += 4
+        if cursor + length > len(extra):
+            raise ArchiveError("archive_local_header_invalid")
+        if tag == 1:
+            if extended is not None:
+                raise ArchiveError("archive_local_header_invalid")
+            extended = extra[cursor:cursor + length]
+        cursor += length
+    if not flags & 8:
+        offset = 0
+        sizes = [plain, packed]
+        for i, size in enumerate(sizes):
+            if size == 0xFFFFFFFF:
+                if extended is None or len(extended) < offset + 8:
+                    raise ArchiveError("archive_local_header_invalid")
+                sizes[i] = struct.unpack_from("<Q", extended, offset)[0]
+                offset += 8
+        if sizes != [info.file_size, info.compress_size] or crc != info.CRC:
+            raise ArchiveError("archive_local_header_invalid")
+
+
+def _deflate_payload(
+    stream: BinaryIO, info: zipfile.ZipInfo, limit: int, deadline: float,
+) -> Iterator[bytes]:
+    decoder = zlib.decompressobj(-15)
+    remaining, size, checksum = info.compress_size, 0, 0
+    pending, full = b"", False
+    while not decoder.eof:
+        _deadline(deadline)
+        if not pending and not full:
+            if not remaining:
+                raise ArchiveError("archive_decode_failed")
+            pending = stream.read(min(CHUNK, remaining))
+            if not pending:
+                raise ArchiveError("archive_decode_failed")
+            remaining -= len(pending)
+        bound = min(CHUNK, limit - size + 1, info.file_size - size + 1)
+        data = decoder.decompress(pending, max_length=bound)
+        pending = decoder.unconsumed_tail
+        full = len(data) == bound
+        size += len(data)
+        if size > limit or size > info.file_size:
+            raise ArchiveError("archive_member_budget")
+        checksum = zlib.crc32(data, checksum)
+        if data:
+            yield data
+    if remaining or decoder.unused_data or checksum != info.CRC:
+        raise ArchiveError("archive_decode_failed")
+
+
+
+class BoundedApkZip:
+    """Read an immutable in-memory ZIP, never extracting paths to disk.
+
+    Unlike an evidence archive, APKs may have directory entries, alignment
+    padding and a signing block before the central directory.
+    """
+
+    def __init__(self, raw: bytes, limits: Limits, deadline: float) -> None:
+        if len(raw) > limits.archive_bytes:
+            raise ArchiveError("apk_zip_input_budget")
+        self.stream = io.BytesIO(raw)
+        self.deadline = deadline
+        _directory_budget(self.stream, len(raw), limits)
+        with zipfile.ZipFile(self.stream) as archive:
+            infos = archive.infolist()
+            # Rely on the preflight for allocation and reject the index allowance.
+            if len(infos) > limits.members:
+                raise ArchiveError("apk_zip_directory_budget")
+            boundary = archive.start_dir
+        self.files: dict[str, zipfile.ZipInfo] = {}
+        namespaces: dict[str, tuple[str, bool]] = {}
+        explicit: set[str] = set()
+        prefix_work = 0
+        self.total_bytes = 0
+        self.member_count = len(infos)
+        self._payloads: dict[str, int] = {}
+        for item in sorted(infos, key=lambda row: row.header_offset, reverse=True):
+            _deadline(deadline)
+            is_dir = item.is_dir()
+            if item.orig_filename != item.filename:
+                raise ArchiveError("apk_zip_invalid_member_name")
+            name = _name(item.filename[:-1] if is_dir else item.filename)
+            key = _key(name)
+            if key in explicit:
+                raise ArchiveError("apk_zip_duplicate_member")
+            explicit.add(key)
+            parts = name.split("/")
+            # Charge before producing any prefixes or normalized keys.
+            prefix_work += len(parts) * len(name)
+            if len(parts) > 32 or prefix_work > 8 * 1024**2:
+                raise ArchiveError("apk_zip_path_index_budget")
+            for i in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:i])
+                role = (prefix, i < len(parts) or is_dir)
+                if namespaces.setdefault(_key(prefix), role) != role:
+                    raise ArchiveError("apk_zip_path_collision")
+            mode = stat.S_IFMT(item.external_attr >> 16)
+            if mode not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG) or item.external_attr & 0x400:
+                raise ArchiveError("apk_zip_unsupported_member_type")
+            if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise ArchiveError("apk_zip_unsupported_compression")
+            if item.file_size > limits.member_bytes or (is_dir and item.file_size):
+                raise ArchiveError("apk_zip_member_budget")
+            self.total_bytes += item.file_size
+            if self.total_bytes > limits.total_bytes:
+                raise ArchiveError("apk_zip_total_budget")
+            _read_local_header(self.stream, item, apk_alignment=True)
+            pos = self.stream.tell()
+            if item.header_offset < 0 or pos + item.compress_size > boundary:
+                raise ArchiveError("apk_zip_member_overlap")
+            boundary = item.header_offset
+            if is_dir:
+                if item.compress_type == zipfile.ZIP_DEFLATED:
+                    if any(_deflate_payload(self.stream, item, 0, deadline)):
+                        raise ArchiveError("apk_zip_directory_data")
+                elif item.compress_size or item.CRC:
+                    raise ArchiveError("apk_zip_directory_data")
+            else:
+                self.files[name] = item
+                self._payloads[name] = pos
+        if boundary != 0:
+            raise ArchiveError("apk_zip_invalid_first_offset")
+
+    def read(self, name: str, cap: int) -> bytes:
+        _deadline(self.deadline)
+        item = self.files[name]
+        if item.file_size > cap:
+            raise ArchiveError("apk_zip_member_budget")
+        self.stream.seek(self._payloads[name])
+        if item.compress_type == zipfile.ZIP_STORED:
+            if item.file_size != item.compress_size:
+                raise ArchiveError("apk_zip_size_mismatch")
+            data = self.stream.read(item.file_size)
+            if zlib.crc32(data) != item.CRC:
+                raise ArchiveError("apk_zip_crc_mismatch")
+        else:
+            data = b"".join(_deflate_payload(self.stream, item, cap, self.deadline))
+        if len(data) != item.file_size:
+            raise ArchiveError("apk_zip_size_mismatch")
+        return data
+
+
+@contextmanager
+def _windows_split_pin(path: Path, expected: os.stat_result, *, directory: bool = False) -> Iterator[BinaryIO | None]:
+    """Pin a literal local path, denying write and delete sharing while held."""
+    if sys.platform != "win32":
+        raise ArchiveError("windows_split_handles_unavailable")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    drive_type = kernel.GetDriveTypeW
+    drive_type.argtypes = [wintypes.LPCWSTR]
+    drive_type.restype = wintypes.UINT
+    if drive_type(path.anchor) != 3:  # DRIVE_FIXED, not UNC, remote or removable
+        raise ArchiveError("windows_split_requires_local_fixed_drive")
+    create = kernel.CreateFileW
+    create.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    final_path = kernel.GetFinalPathNameByHandleW
+    final_path.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    final_path.restype = wintypes.DWORD
+
+    literal = "\\\\?\\" + str(path)
+    # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, OPEN_REPARSE_POINT,
+    # BACKUP_SEMANTICS (directory handles). Never follow the final component.
+    handle = create(literal, 0x80000000, 1, None, 3, 0x00200000 | 0x02000000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        units = len(literal.encode("utf-16-le", errors="surrogatepass")) // 2
+        resolved = ctypes.create_unicode_buffer(units + 1)
+        length = final_path(handle, resolved, len(resolved), 0)
+        if not 0 < length < len(resolved) or resolved.value != literal:
+            raise ArchiveError("windows_split_path_binding_ambiguous")
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    try:
+        info = os.fstat(fd)
+        valid_type = stat.S_ISDIR if directory else stat.S_ISREG
+        if (not expected.st_ino or not info.st_ino or not valid_type(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & 0x400
+                or (directory and (info.st_dev, info.st_ino) != (expected.st_dev, expected.st_ino))
+                or (not directory and _identity(info) != _identity(expected))):
+            raise ArchiveError("windows_split_identity_changed")
+        # Directory descriptors are only held as pins, never read via CRT.
+        if directory:
+            yield None
+        else:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                yield stream
+    finally:
+        os.close(fd)
+
+
+def read_bounded_regular_file(
+    path: Path, cap: int, *, dir_fd: int | None = None, expected: os.stat_result | None = None,
+) -> bytes:
+    """Read exact bytes from a regular, non-reparse input and reject replacement."""
+    def regular() -> os.stat_result:
+        if dir_fd is None:
+            return _regular(path)
+        info = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or not info.st_ino:
+            raise ArchiveError("archive_input_not_regular")
+        return info
+
+    if dir_fd is not None and (path.parts != (path.name,) or path.name in {"", ".", ".."}):
+        raise ArchiveError("archive_input_not_regular")
+    before = regular()
+    if expected is not None and _identity(before) != _identity(expected):
+        raise ArchiveError("apk_input_changed")
+    if before.st_size > cap:
+        raise ArchiveError("apk_input_budget")
+    def open_regular(name: str, flags: int) -> int:
+        # A concurrent replacement with a symlink or FIFO must not follow or block.
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                       dir_fd=dir_fd)
+
+    with open(path, "rb", opener=open_regular) as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or _identity(opened) != _identity(before):
+            raise ArchiveError("apk_input_changed")
+        data = stream.read(before.st_size + 1)
+        if (len(data) != before.st_size or _identity(os.fstat(stream.fileno())) != _identity(before)
+                or _identity(regular()) != _identity(before)):
+            raise ArchiveError("apk_input_changed")
+    return data
+
+
 class EvidenceArchive:
     """Pinned archive handle; bounded decoding always verifies full member bytes."""
 
@@ -356,51 +619,14 @@ class EvidenceArchive:
 
     def _member_data(self, info: zipfile.ZipInfo) -> None:
         """Validate the local header and position the stream at member data."""
-        self.stream.seek(info.header_offset)
-        header = self.stream.read(30)
-        if len(header) != 30:
-            raise ArchiveError("archive_local_header_invalid")
-        signature, _, flags, method, _, _, crc, packed, plain, namesize, extrasize = struct.unpack("<4s5H3L2H", header)
-        if (signature != b"PK\x03\x04" or method != info.compress_type or flags != info.flag_bits
-                or flags & ~(0x80E if method == zipfile.ZIP_DEFLATED else 0x808)):
-            raise ArchiveError("archive_local_header_invalid")
-        name, extra = self.stream.read(namesize), self.stream.read(extrasize)
-        if len(name) != namesize or len(extra) != extrasize:
-            raise ArchiveError("archive_local_header_invalid")
-        if name.decode("utf-8" if flags & 0x800 else "cp437") != info.orig_filename:
-            raise ArchiveError("archive_local_header_invalid")
-        # ZIP64 local sizes are in the extra field in uncompressed/compressed order.
-        cursor, extended = 0, None
-        while cursor < len(extra):
-            if cursor + 4 > len(extra):
-                raise ArchiveError("archive_local_header_invalid")
-            tag, length = struct.unpack_from("<HH", extra, cursor)
-            cursor += 4
-            if cursor + length > len(extra):
-                raise ArchiveError("archive_local_header_invalid")
-            if tag == 1:
-                if extended is not None:
-                    raise ArchiveError("archive_local_header_invalid")
-                extended = extra[cursor:cursor + length]
-            cursor += length
-        if not flags & 8:
-            offset = 0
-            sizes = [plain, packed]
-            for i, size in enumerate(sizes):
-                if size == 0xFFFFFFFF:
-                    if extended is None or len(extended) < offset + 8:
-                        raise ArchiveError("archive_local_header_invalid")
-                    sizes[i] = struct.unpack_from("<Q", extended, offset)[0]
-                    offset += 8
-            if sizes != [info.file_size, info.compress_size] or crc != info.CRC:
-                raise ArchiveError("archive_local_header_invalid")
+        _read_local_header(self.stream, info)
         position = self.stream.tell()
         gap = self.member_ends[info.filename] - (position + info.compress_size)
         if info.header_offset < 0 or gap < 0:
             raise ArchiveError("archive_member_overlap")
         # A data descriptor (signature optional, ZIP64 sizes allowed) is the
         # only registered padding between compressed data and the next header.
-        if flags & 8:
+        if info.flag_bits & 8:
             if gap not in (12, 16, 20, 24):
                 raise ArchiveError("archive_member_gap")
         elif gap != 0:
@@ -439,30 +665,7 @@ class EvidenceArchive:
         # ZipExtFile stops at the advertised size, even without stream EOF or
         # with additional compressed payload. Do not let that certify integrity.
         self._member_data(info)
-        decoder = zlib.decompressobj(-15)
-        remaining, size, checksum = info.compress_size, 0, 0
-        pending, full = b"", False
-        while not decoder.eof:
-            _deadline(self.deadline)
-            if not pending and not full:
-                if not remaining:
-                    raise ArchiveError("archive_decode_failed")
-                pending = self.stream.read(min(CHUNK, remaining))
-                if not pending:
-                    raise ArchiveError("archive_decode_failed")
-                remaining -= len(pending)
-            bound = min(CHUNK, limit - size + 1, info.file_size - size + 1)
-            data = decoder.decompress(pending, max_length=bound)
-            pending = decoder.unconsumed_tail
-            full = len(data) == bound
-            size += len(data)
-            if size > limit or size > info.file_size:
-                raise ArchiveError("archive_member_budget")
-            checksum = zlib.crc32(data, checksum)
-            if data:
-                yield data
-        if remaining or decoder.unused_data or checksum != info.CRC:
-            raise ArchiveError("archive_decode_failed")
+        yield from _deflate_payload(self.stream, info, limit, self.deadline)
 
     def _copy(self, name: str, destination: BinaryIO, limit: int) -> tuple[str, int]:
         self._unchanged()
