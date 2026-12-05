@@ -1,0 +1,13 @@
+# Each group must have all its exact DEX pool tokens present in a single DEX source.
+# Co-occurrence is not a call site, condition evaluation or proof of gating.
+sim:
+  - ["Landroid/telephony/TelephonyManager;", getSimCountryIso]
+  - ["Landroid/telephony/TelephonyManager;", getSimOperator]
+locale:
+  - ["Ljava/util/Locale;", getCountry]
+vpn:
+  - ["Landroid/net/NetworkCapabilities;", TRANSPORT_VPN]
+  - [vpn_required]
+invite:
+  - [invite_required]
+  - [invitation_required]
