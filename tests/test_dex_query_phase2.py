@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from fxapk.core.dex_query import DexQueryLimits, import_receipt, query_apk
+from fxapk.core import dex_query
+from fxapk.core.dex_query import DexQueryError, DexQueryLimits, import_receipt, query_apk
 from fxapk.core.integrity import evidence_id
 from fxapk.core.models import Endpoint
 from fxapk.core.phase2.evidence_map import PackageEvidenceIndex
@@ -20,6 +22,7 @@ from fxapk.core.phase2.inventory import (
     _stable_parent_id,
     candidate_id,
 )
+from fxapk.core.proctree import OwnedRun
 from tests.fixtures.dex_query.dexgen import build_dex, sample_classes, zip_bytes
 
 _WORKER = [sys.executable, "tests/fixtures/dex_query/fake_worker.py"]
@@ -82,7 +85,46 @@ def _xref_refs(report: dict[str, object]) -> list[dict[str, object]]:
 
 
 @pytest.mark.skipif(sys.platform == "darwin", reason="RLIMIT_AS not enforceable on macOS; dex worker memory limit unavailable")
-def test_imported_dex_xref_is_visible_to_phase2(tmp_path: Path) -> None:
+def test_imported_dex_xref_is_visible_to_phase2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Observe the existing synthetic subprocess; do not expose output or alter its limits.
+    run_owned = dex_query.run_owned
+    diagnostics: list[tuple[int | None, int, str]] = []
+
+    def observe(
+        cmd: list[str], *, timeout: float, memory_bytes: int, max_processes: int,
+        max_stdout_bytes: int, max_stderr_bytes: int,
+    ) -> OwnedRun:
+        start = time.monotonic()
+        result = run_owned(
+            cmd, timeout=timeout, memory_bytes=memory_bytes, max_processes=max_processes,
+            max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=max_stderr_bytes,
+        )
+        elapsed_ms = round((time.monotonic() - start) * 1000)
+        process_error = next(
+            (code for code in ("spawn_failed", "internal_error", "timeout", "output_limit")
+             if code in result.reason_codes),
+            None,
+        )
+        if process_error is not None:
+            category = process_error
+        elif not result.ownership_complete:
+            category = "ownership_incomplete"
+        elif not result.termination_complete:
+            category = "termination_incomplete"
+        elif result.forced_tree_kill:
+            category = "forced_tree_kill"
+        elif result.returncode:
+            types = ("ModuleNotFoundError", "ImportError", "MemoryError", "PermissionError", "FileNotFoundError")
+            observed = {line.partition(":")[0] for line in result.stderr.splitlines()}
+            category = next((name for name in types if name in observed), "nonzero_exit")
+        else:
+            category = "no_process_error"
+        diagnostics.append((result.returncode, elapsed_ms, category))
+        return result
+
+    monkeypatch.setattr(dex_query, "run_owned", observe)
     domain = build_dex(sample_classes(_DOMAIN))
     ip = build_dex(sample_classes(_IP))
     apk = tmp_path / "app.apk"
@@ -91,7 +133,12 @@ def test_imported_dex_xref_is_visible_to_phase2(tmp_path: Path) -> None:
         ("assets/payload.dex", ip.data),
     ]))
     receipt_path = tmp_path / "receipt.json"
-    receipt = query_apk(apk, [_DOMAIN, _IP], worker_argv=_WORKER, limits=_LIMITS, out=receipt_path)
+    try:
+        receipt = query_apk(apk, [_DOMAIN, _IP], worker_argv=_WORKER, limits=_LIMITS, out=receipt_path)
+    except DexQueryError:
+        for returncode, elapsed_ms, category in diagnostics:
+            print(f"dex_fixture_worker exit={returncode} elapsed_ms={elapsed_ms} category={category}", file=sys.stderr)
+        raise
     report_path = tmp_path / "report.json"
     report_path.write_text(json.dumps(_report(receipt["apk_sha256"])), encoding="utf-8")
     out = tmp_path / "imported"

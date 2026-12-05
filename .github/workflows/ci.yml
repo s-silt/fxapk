@@ -224,6 +224,19 @@ jobs:
               case.get("classname") == "tests.test_ci_descendant_fixture" and len(case) == 0 for case in cases
           ), "isolated fixture control missing, duplicate, skipped or failed"
           PYTEST_CONTROLS
+      - name: Log redacted pip freeze for DEX fixture diagnosis
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          python - <<'PY'
+          import re, subprocess, sys
+          result = subprocess.run(
+              [sys.executable, "-m", "pip", "freeze"], capture_output=True, text=True, check=False,
+          )
+          print(f"pip freeze exit={result.returncode} (only package==version pins)")
+          for line in result.stdout.splitlines():
+              if re.fullmatch(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]+", line):
+                  print(line)
+          PY
       - name: Run tests + coverage gate (Linux)
         if: runner.os == 'Linux'
         # FXAPK_REQUIRE_BUILD_TOOLCHAIN=1：产物级版本测试在矩阵关缺构建链时必须 fail
@@ -450,6 +463,18 @@ jobs:
           # test_version_artifacts 的产物级测试在本关按 skip 通过（矩阵关 + package-smoke 已覆盖）。
           # pytest/pytest-xdist 是锁外的测试工具，不属于取证运行时依赖。
           python -m pip install pytest pytest-xdist
+      - name: Log redacted pip freeze for DEX fixture diagnosis
+        run: |
+          python - <<'PY'
+          import re, subprocess, sys
+          result = subprocess.run(
+              [sys.executable, "-m", "pip", "freeze"], capture_output=True, text=True, check=False,
+          )
+          print(f"pip freeze exit={result.returncode} (only package==version pins)")
+          for line in result.stdout.splitlines():
+              if re.fullmatch(r"[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]+", line):
+                  print(line)
+          PY
       - name: Assert the installed versions match the lock
         # 装完再核一遍：锁写了什么与实际装成什么之间，只有这一步能证明没有偏差。
         run: |
