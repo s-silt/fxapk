@@ -7,15 +7,19 @@ Lead、按类别补默认研判 advice、并把境外被动富化信号聚合成
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import logging
 import re
-from collections.abc import Mapping
+from collections import Counter, defaultdict
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from fxapk.core import appframework, exposure, forensic, infra
 from fxapk.core.attribution import classify_network, tenant_distribution_edge
 from fxapk.core.restore import is_restored, restore_index
 from fxapk.core.models import (
+    ADVICE_INVESTIGATE,
     DOWNGRADE_EVIDENCE_SCOPE,
     DOWNGRADE_REPACK_IDENTITY,
     DOWNGRADE_SNI_MASQUERADE,
@@ -46,6 +50,162 @@ _EVIDENCE_SCOPE_NOTE = (
     "仅由批量/跨案参考或旧版未声明作用域的材料支撑；可作复核线索，"
     "但不能单独作为当前案件调证或闭环依据"
 )
+
+
+_REVIEW_MAX_ROWS = 128
+_REVIEW_ROLE_FIELDS = {
+    "resource_registration": ("org", "netname"),
+    "bgp_announcement": ("asn_holder", "asn"),
+    "hosting_delivery": ("provider", "category", "role", "matched_signals", "categories", "roles"),
+}
+
+
+def _review_map(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _review_key(kind: object, value: object) -> tuple[str, str] | None:
+    # Equality is deliberately stronger than a bare-host join: never borrow
+    # priority from a URL sibling, a different port, or a historical cohost.
+    if (not isinstance(kind, str) or kind.lower() not in {"domain", "ip"}
+            or not isinstance(value, str) or not 0 < len(value) <= 512):
+        return None
+    return kind.lower(), value
+
+
+def _bounded_review_entity(value: object) -> bool:
+    if isinstance(value, str):
+        return 0 < len(value) <= 256
+    if isinstance(value, (tuple, list)):
+        return 0 < len(value) <= 16 and all(
+            isinstance(item, str) and 0 < len(item) <= 256 for item in value
+        )
+    return type(value) is int and 0 < value <= 2**32 - 1
+
+
+def _rd5_lead_review_input(
+    target: Mapping[str, Any], key: tuple[str, str],
+) -> dict[str, Any] | None:
+    # Do not rank paths whose current origin/request is unresolved. This never
+    # declares an origin or operator: the existing RD5 assessor is review-only.
+    origin = _review_map(target.get("origin"))
+    if origin.get("required") is True and origin.get("status") != "complete":
+        return None
+    layers = _review_map(target.get("layers"))
+    request = _review_map(layers.get("request_target"))
+    runtime = _review_map(layers.get("runtime_evidence"))
+    runtime_evidence = _review_map(runtime.get("evidence"))
+    if (request.get("status") != "complete" or runtime.get("status") != "complete"
+            or runtime_evidence.get("target_attributed") is not True
+            or runtime_evidence.get("variant") == "modified-runtime"):
+        return None
+    evidence = _review_map(request.get("evidence"))
+    recipient, items = evidence.get("provider"), evidence.get("evidence_fields")
+    if (not isinstance(recipient, str) or not 0 < len(recipient) <= 256
+            or not isinstance(items, list) or not _bounded_review_entity(items)):
+        return None
+    # Consume only the small existing scalar summary, never arbitrary endpoint
+    # enrichment, saved RD5 scores, per-IP rows, or account/operator fields.
+    carried: dict[str, Any] = {}
+    for layer_key, fields in _REVIEW_ROLE_FIELDS.items():
+        layer = _review_map(layers.get(layer_key))
+        if layer.get("status") != "complete":
+            continue
+        source = _review_map(layer.get("evidence"))
+        if any(field in source and not _bounded_review_entity(source[field]) for field in fields):
+            continue
+        carried[layer_key] = {
+            "status": "complete",
+            "evidence": {field: source[field] for field in fields if field in source},
+        }
+    return {
+        "kind": key[0], "value": key[1], "layers": carried,
+        "where_to_request": recipient, "evidence_to_obtain": items,
+    }
+
+
+def order_admitted_lead_reviews(
+    ordered: list[dict[str, Any]], closure: Mapping[str, Any], *,
+    band: Callable[[dict[str, Any]], tuple[int, int, int, str]],
+) -> list[dict[str, Any]]:
+    """RD14 orders existing eligible digest rows in place of rank peers only.
+
+    Input leads already passed the canonical serialized evidence projection.
+    Unknown score/identity, duplicates, ambiguous targets, and non-qualified
+    leads keep their original slots. No verdict or evidence field is emitted.
+    """
+    targets = closure.get("targets")
+    if (not isinstance(targets, list) or not 2 <= len(targets) <= _REVIEW_MAX_ROWS
+            or not 2 <= len(ordered) <= _REVIEW_MAX_ROWS):
+        return ordered
+    target_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    ambiguous: set[tuple[str, str]] = set()
+    for raw_target in targets:
+        target = _review_map(raw_target)
+        key = _review_key(target.get("kind"), target.get("value"))
+        if key is None:
+            continue
+        if key in target_by_key:
+            ambiguous.add(key)
+        target_by_key[key] = target
+    lead_keys = [_review_key(lead.get("category"), lead.get("value")) for lead in ordered]
+    counts = Counter(lead_keys)
+
+    from fxapk.core import _rd14_triage as model
+    from fxapk.core._rd5_actionability import TIER_STRIDE
+    from fxapk.core.provider_review import assess_evidenced_actionability
+
+    groups: dict[tuple[int, int, int, str], list[tuple[int, model.Lead]]] = defaultdict(list)
+    for index, (lead, key) in enumerate(zip(ordered, lead_keys, strict=True)):
+        if (key is None or key in ambiguous or counts[key] != 1
+                or key not in target_by_key or lead.get("advice") != ADVICE_INVESTIGATE
+                or lead.get("downgrades") or lead.get("is_runtime_contact") is not True
+                or _review_map(lead.get("evidence_admission")).get("state") != "allowed"
+                or (key[0] == "domain" and infra.is_known_infra(key[1]))):
+            continue
+        target = _rd5_lead_review_input(target_by_key[key], key)
+        if target is None:
+            continue
+        assessment = assess_evidenced_actionability(target)
+        priority = _review_map(assessment.get("review_priority"))
+        score = priority.get("priority_score")
+        if (assessment.get("actionability") != "review_required"
+                or priority.get("policy") != "rd5.v1"
+                or priority.get("evidence_level") != "heuristic_candidate"
+                or type(score) is not int or not TIER_STRIDE <= score < 4 * TIER_STRIDE):
+            continue
+        # The sealed simulated training source defines this one production
+        # mapping exactly: actionability = RD5 score // 100000. Its other
+        # ten simulated channels have no justified runtime bucket mapping.
+        signals = tuple(
+            score // TIER_STRIDE if name == "actionability" else None
+            for name in model.SIGNALS
+        )
+        try:
+            identifier = hashlib.sha256(f"{key[0]}:{key[1]}".encode("utf-8")).hexdigest()
+        except UnicodeError:
+            logger.debug("Retaining lead order: review identity is not valid UTF-8")
+            continue
+        groups[band(lead)].append((index, model.Lead(identifier, score, signals)))
+    if not any(len(group) > 1 for group in groups.values()):
+        return ordered
+    policy = model.load_policy()
+    if policy is None:
+        return ordered
+    output = list(ordered)
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        # RD14 sealed order can move only already qualified rows in this band.
+        # Unmapped, denied, and ambiguous rows keep their original positions.
+        by_id = {item.lead_id: ordered[index] for index, item in group}
+        try:
+            ranked = model.rank(policy, [item for _, item in group])
+            for (index, _), receipt in zip(group, ranked, strict=True):
+                output[index] = by_id[receipt["lead_id"]]
+        except (ValueError, KeyError):
+            return ordered
+    return output
 
 
 def _only_unverified_native(evidences: list[Evidence]) -> bool:

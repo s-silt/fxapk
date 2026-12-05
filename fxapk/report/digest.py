@@ -29,7 +29,11 @@ from fxapk.core.evidence_scope import (
     project_serialized_leads,
     serialized_lead_case_evidence_refs,
 )
-from fxapk.core.leads import _overseas_target_coverage, _project_overseas_profiles
+from fxapk.core.leads import (
+    _overseas_target_coverage,
+    _project_overseas_profiles,
+    order_admitted_lead_reviews,
+)
 from fxapk.core.web_observations import digest_web_observations
 from fxapk.core.native_handoff import project_native_handoff
 from fxapk.core.web_observation_plan import project_plan_for_digest
@@ -898,6 +902,19 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     )
 
     closure = project_serialized_closure(report)
+    _coverage = collect_coverage(meta)
+    capture = meta.get("web_capture_visibility")
+    if isinstance(capture, dict) and capture:
+        _coverage["web_capture"] = {
+            key: capture.get(key) for key in (
+                "status", "bound_files", "truncated_files", "unloaded_files", "blocked_claims",
+            )
+        }
+    # A changed/mixed/unknown runtime or a known coverage gap stays in the
+    # existing order. The review model never supplies missing evidence.
+    if (meta.get("runtime_variant") == "original-runtime" and not _coverage
+            and not meta.get("capture_safety_comparison") and not meta.get("repack_identity")):
+        leads_sorted = order_admitted_lead_reviews(leads_sorted, closure, band=_lead_sort_key)
     closure_targets = closure.get("targets")
     compact_closure = {
         "status": closure_status_for_display(closure.get("status")),
@@ -1039,14 +1056,6 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     java_scan = java_scan_counts(meta)
     if java_scan is not None:
         digest["visibility"]["java_scan"] = java_scan
-    _coverage = collect_coverage(meta)
-    capture = meta.get("web_capture_visibility")
-    if isinstance(capture, dict) and capture:
-        _coverage["web_capture"] = {
-            key: capture.get(key) for key in (
-                "status", "bound_files", "truncated_files", "unloaded_files", "blocked_claims",
-            )
-        }
     if _coverage:
         digest["coverage"] = _coverage
     parser_execution = meta.get("parser_execution")
