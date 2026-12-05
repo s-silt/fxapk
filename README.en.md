@@ -20,6 +20,8 @@ Core package is published on PyPI; available optional plugin wheels (including `
 - **Offline static analysis & digest**: Analyze APKs without a device, check local setup, and generate compact `digest` summaries with sources, attribution chains, and coverage gaps.
 - **Extended evidence & plugins**: See [USAGE.en.md](https://github.com/s-silt/fxapk/blob/master/USAGE.en.md) and companion guides for saved web evidence, lossless archiving, offline review, offline subpoena-return receipts, authorized capture, and optional plugins including read-only MCP views.
 
+**New in 2.4:** offline handoff correlation, same-UID flow-window review, and cross-view candidate retrieval. Candidates narrow review; they do not establish identity or attribution. See the [changelog](CHANGELOG.md#240).
+
 ## Documentation
 
 - **Usage & setup**: [USAGE.en.md](https://github.com/s-silt/fxapk/blob/master/USAGE.en.md) · [Toolchain](https://github.com/s-silt/fxapk/blob/master/tools/TOOLCHAIN.en.md) · [Agent guide](https://github.com/s-silt/fxapk/blob/master/AGENTS.md)
