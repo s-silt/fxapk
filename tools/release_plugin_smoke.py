@@ -12,9 +12,9 @@ found through an index). For example, install from a local wheelhouse::
 Then run from outside the checkout with the same venv Python::
 
     /path/to/venv/bin/python -I /path/to/checkout/tools/release_plugin_smoke.py \
-        --expect-version 2.2.0 core
+        --expect-version VERSION core
     /path/to/venv/bin/python -I /path/to/checkout/tools/release_plugin_smoke.py \
-        --expect-version 2.2.0 full
+        --expect-version VERSION full
 
 Modes:
 - ``core``: core wheel only (all seven optional plugins absent/disabled).
@@ -22,8 +22,8 @@ Modes:
 - ``full``: all 8 locally prebuilt wheels (core + 5 ``fxapk.plugins`` + ``fxapk-asc``
   + ``fxapk-mcp``), including isolated venv CLI/submodule origin checks (handling
   namespace package ``fxapk_hermes`` via submodule spec paths), REA/eBPF disabled-by-default
-  and opt-in checks, ``selfcheck --offline`` / ``--no-probe``, and a minimal synthetic
-  offline ``analyze`` -> ``digest`` -> ``evidence pack/verify`` + damaged-copy check.
+  and opt-in checks, ``selfcheck --offline`` / ``--no-probe``,
+  eight read-only MCP registrations, and a minimal synthetic offline ``analyze`` -> ``digest`` -> ``evidence pack/verify`` + damaged-copy check.
 
 Use separate environments for ``core`` and ``registered``/``full``. ``fxapk-asc`` and
 ``fxapk-mcp`` may be installed with ``--no-deps`` so offline smoke validates their
@@ -767,6 +767,7 @@ def hermes_check(root: Path) -> None:
 
 
 _MCP_OFFLINE_PROBE = """
+import ast
 import importlib.util
 import os
 from pathlib import Path
@@ -779,6 +780,7 @@ try:
         "fxapk_mcp.corpus_io",
         "fxapk_mcp.projection",
         "fxapk_mcp.report_views",
+        "fxapk_mcp.provenance_views",
         "fxapk_mcp.server",
     ):
         spec = importlib.util.find_spec(mod)
@@ -786,6 +788,27 @@ try:
             raise RuntimeError(f"missing_spec:{mod}")
         if not Path(spec.origin).resolve().is_relative_to(prefix):
             raise RuntimeError(f"unexpected_origin:{mod}")
+    # Read the installed registrations without importing the optional MCP SDK.
+    tree = ast.parse(Path(spec.origin).read_text(encoding="utf-8"))
+    tools = [
+        {kw.arg: kw.value for kw in decorator.keywords}
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        for decorator in node.decorator_list
+        if isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Attribute)
+        and decorator.func.attr == "tool"
+    ]
+    expected = {
+        "corpus_match", "evidence_slice", "blocked_claims", "five_layer_attribution",
+        "provider_roles", "evidenced_actionability", "subpoena_receipts", "decode_provenance",
+    }
+    if len(tools) != len(expected) or {ast.literal_eval(tool["name"]) for tool in tools} != expected:
+        raise RuntimeError("mcp_tool_inventory")
+    for tool in tools:
+        annotation = tool.get("annotations")
+        if not isinstance(annotation, ast.Name) or getattr(annotation, "id") != "_READ_ONLY_ANNOTATIONS":
+            raise RuntimeError("mcp_tool_annotation")
     exe = Path(sys.executable).parent / ("fxapk-mcp.exe" if os.name == "nt" else "fxapk-mcp")
     if not exe.is_file():
         raise RuntimeError("missing_console_script")
