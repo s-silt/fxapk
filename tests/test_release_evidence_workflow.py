@@ -33,7 +33,8 @@ def test_rehearsal_triggers_for_every_release_preflight_input() -> None:
     assert "gh-action-pypi-publish" not in raw_rehearsal
     assert "gh release create" not in raw_rehearsal
     readback = next(step["run"] for step in workflow["jobs"]["manifest-readback"]["steps"])
-    assert "length == 17" in readback and "== 8" in readback
+    assert f"length == {2 * len(PROJECTS) + 1}" in readback
+    assert f"== {len(PROJECTS)}" in readback
 
 
 def test_rehearsal_checks_built_archives_before_preflight() -> None:
@@ -108,7 +109,7 @@ def test_ci_lint_and_package_smoke_cover_hermes_and_mcp() -> None:
     assert "plugins/fxapk-ebpf/src" in ruff_run
     assert "plugins/fxapk-hermes/src" in pyright_run
     assert "plugins/fxapk-ebpf/src" in pyright_run
-    for mod in ("__init__.py", "corpus_io.py", "projection.py", "report_views.py"):
+    for mod in ("__init__.py", "corpus_io.py", "projection.py", "report_views.py", "provenance_views.py"):
         assert f"plugins/fxapk-mcp/src/fxapk_mcp/{mod}" in pyright_run
 
     smoke_steps = ci["jobs"]["package-smoke"]["steps"]

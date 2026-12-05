@@ -5,7 +5,7 @@ analysis corpus to MCP hosts.
 
 ## Exposed Tools
 
-Exactly five read-only tools are exposed (all annotated with `readOnlyHint=true`,
+Exactly 8 read-only, redacted tools are exposed (all annotated with `readOnlyHint=true`,
 `destructiveHint=false`, `idempotentHint=true`, `openWorldHint=false`):
 
 - `corpus_match`: match active corpus samples by exact `sample_sha256`,
@@ -26,6 +26,16 @@ Exactly five read-only tools are exposed (all annotated with `readOnlyHint=true`
   contacts, URLs, match keywords, raw endpoint values or IPs, and sets
   `establishes_origin=false` / `establishes_operator=false`.
 
+- `evidenced_actionability` returns report-backed investigative actionability
+  tiers, not ownership scores or operator identity.
+- `subpoena_receipts` returns review-only receipt statuses. It does not
+  independently authenticate receipts, complete the chain, or promote closure.
+- `decode_provenance` returns saved decode statuses and recipe shape metadata,
+  not keys, IVs, AAD, plaintext, or proof of runtime activity or operator identity.
+
+These three views accept an optional `report_bytes_sha256` binding and
+`compact` projection. Missing report evidence is not recomputed.
+
 ## Properties
 
 - Local stdio transport only (`transport="stdio"`, `subscriptions=False`). No
@@ -35,7 +45,10 @@ Exactly five read-only tools are exposed (all annotated with `readOnlyHint=true`
   cannot redirect reads at arbitrary paths.
 - Direct bounded JSONL and archived-report reader: `manifest.jsonl`, catalog,
   and digest-verified reports are read with strict byte and row caps. Zero
-  writes, no SQLite WAL access, no network access.
+  writes and no network access. A checkpointed SQLite index can be reused
+  with `mode=ro&immutable=1` only after independent verification against the
+  authoritative JSONL and catalog, with no WAL, SHM, or journal sidecars.
+  Otherwise reads fall back to the authoritative JSONL.
 - Path confinement: the corpus root must be an existing, user-owned directory.
   Symlinks, reparse points, junctions, and UNC paths are refused at startup and
   per-file. No reads outside the resolved root.
@@ -50,7 +63,7 @@ Saved-report views project redacted summaries only. PCAP `flow_window_review` is
 ## Installation & Usage
 
 `fxapk-mcp` is an optional standalone plugin that requires a compatible `fxapk`
-core installation (`fxapk>=2.0.6,<3`). From a compatible `fxapk` repository
+core installation. From a compatible `fxapk` repository
 checkout:
 
 ```
@@ -66,7 +79,7 @@ Point an MCP host at the command as a stdio subprocess.
 The full `provider_roles` tool needs the provider catalog API
 (`load_provider_subpoena_catalog`, `catalog_providers`, `observed_catalog_roles`)
 from a matching `fxapk` checkout. Released cores that predate it, such as
-`fxapk` v2.1.0, still satisfy the dependency range: the server starts, all five
-tools are listed, and the other four tools work unchanged, but `provider_roles`
+`fxapk` v2.1.0, can still start the server and list all 8 tools, but `provider_roles`
 returns `{"status": "unavailable"}` with a reason pointing to a matching checkout.
-It never falls back to other data or fabricates observations.
+Use a matching core and compatible report for the full set of views. Missing
+inputs do not trigger fallback observations or change evidence status.

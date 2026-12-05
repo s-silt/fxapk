@@ -12,7 +12,7 @@
 4. `core/closure`、`provider_review`：证据层与服务商角色核验；资源持有者、BGP、承载、CDN、运营主体不混同
 5. `core/phase2`：不可变包清单、覆盖审计、运行历史、冲突复核、报告前材料组合
 6. `commands`：参数和输出适配；报告渲染不反向决定证据是否成立
-7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（5 个只读工具、无网络监听、无写入；仅在通过权威 JSONL+catalog 独立核验、逐行认证且无 WAL/SHM/journal 旁文件时以 `mode=ro&immutable=1` 只读复用既有已完成 checkpoint 的派生 SQLite 索引，否则透明回退权威 JSONL；建议搭配同源匹配的 2.2.0 核心以使 `provider_roles` 可用）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`
+7. `plugins/`：可选插件经 `fxapk.plugins` 入口白名单加载（`android_ui`、`rea`、`flutter`、`hermes`、`ebpf`）；`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned`）离线静态解析 Hermes bytecode v89，仅产 host-only 静态候选且不自动接入 APK 分析流水线；`fxapk-asc` 不走 registry，由 `dex_query` 发现后以 `python -I -m fxapk_asc.worker` 隔离进程调用；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 服务（`fxapk-mcp --corpus-root <dir>`）直接有界读取语料库（8 个只读脱敏工具，新增的报告级视图为 `evidenced_actionability`、`subpoena_receipts`、`decode_provenance`，均不提升闭环、无网络监听、无写入；仅在通过权威 JSONL+catalog 独立核验、逐行认证且无 WAL/SHM/journal 旁文件时以 `mode=ro&immutable=1` 只读复用既有已完成 checkpoint 的派生 SQLite 索引，否则透明回退权威 JSONL；建议搭配同源核心以使 `provider_roles` 可用）。坏插件不得拖垮核心命令；REA 另需 `FXAPK_ENABLE_REA=1`；eBPF 另需 `FXAPK_ENABLE_EBPF=1`，仅离线静态核验 ELF 偏移，不下发探针
 
 层级 AST 守卫覆盖采集层反向依赖。`run_review` 是纯数据审阅，`preparation` 负责组合；`json_io` 不接受证据身份、不做包 PASS，哈希核验由证据层负责。
 
@@ -64,7 +64,7 @@
 
 ## 验收状态
 
-测试在 HTTP 目标层拒绝外网；wheel 校验用隔离解释器；发布标签须与产物版本一致。CI 同时覆盖确定性 Hypothesis 属性测试、Z3 形式化不变量交叉校验、锁定的 Linux 进程所有权核验，以及覆盖计划中 2.2.0 全部 7 个发行包共 14 份归档与 `SHA256SUMS.txt` 的无发布证据演练（`release-evidence-check.yml`，仅上传与回读清单，不发布也不打标签；正式 PyPI 仍仅发布核心包）。完整 CI、公开推送和真机增量验收是独立状态，不以局部通过代替。
+测试在 HTTP 目标层拒绝外网；wheel 校验用隔离解释器；发布标签须与产物版本一致。CI 同时覆盖确定性 Hypothesis 属性测试、Z3 形式化不变量交叉校验、锁定的 Linux 进程所有权核验，以及覆盖计划中 2.2.0 全部 8 个发行包共 16 份归档与 `SHA256SUMS.txt` 的无发布证据演练（`release-evidence-check.yml`，仅上传与回读清单，不发布也不打标签；正式 PyPI 仍仅发布核心包）。完整 CI、公开推送和真机增量验收是独立状态，不以局部通过代替。
 
 以下边界不能用代码测试宣称完成：厂商加固均可脱壳、所有密文可解、所有网址可执行 JS、服务端账户全局积分上限、Hunter 免费积分防付费扣款、第三方中转全部兼容、真实 Android WebView 同窗口采集、Linux 上 Ghidra 分析抽出的 ELF，以及真实主体调证落实。代码发布不变更用户账户或设备权限。
 

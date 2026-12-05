@@ -102,7 +102,7 @@ jobs:
       - name: Ruff (lint)
         run: python -m ruff check fxapk tests tools plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src plugins/fxapk-ebpf/src
       - name: Pyright (type check)
-        run: python -m pyright fxapk plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src/fxapk_mcp/__init__.py plugins/fxapk-mcp/src/fxapk_mcp/corpus_io.py plugins/fxapk-mcp/src/fxapk_mcp/projection.py plugins/fxapk-mcp/src/fxapk_mcp/report_views.py plugins/fxapk-ebpf/src
+        run: python -m pyright fxapk plugins/fxapk-rea/src plugins/fxapk-asc/src plugins/fxapk-flutter/src plugins/fxapk-android-ui/src plugins/fxapk-hermes/src plugins/fxapk-mcp/src/fxapk_mcp/__init__.py plugins/fxapk-mcp/src/fxapk_mcp/corpus_io.py plugins/fxapk-mcp/src/fxapk_mcp/projection.py plugins/fxapk-mcp/src/fxapk_mcp/report_views.py plugins/fxapk-mcp/src/fxapk_mcp/provenance_views.py plugins/fxapk-ebpf/src
       - name: Auto result type contract (required)
         run: python tests/check_auto_result_types.py
 

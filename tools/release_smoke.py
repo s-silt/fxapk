@@ -1,4 +1,7 @@
-"""发版前对已构建 wheel 跑一遍用户会走的离线路径。
+"""发版前对核心 wheel 跑一遍用户会走的离线路径。
+
+本脚本不核验发布清单（8 个发行包、16 份归档及 SHA256SUMS.txt）。
+归档清单由 release_preflight 核验，插件 wheel 由 release_plugin_smoke 验证。
 
 在**已装好该 wheel 的干净环境**里执行（用 ``python -I`` 隔离源码树）::
 

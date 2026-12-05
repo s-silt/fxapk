@@ -22,7 +22,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 - 分析器并行（`core/pipeline.py` + `snapshot.py`）守「串行 == 并行 逐字节一致」；set 派生顺序显式排序。逃生开关：`FXAPK_NO_PARALLEL=1`、`FXAPK_MAX_WORKERS=N`、`FXAPK_WORKER_BASE_MB`、`FXAPK_MEM_SAFETY`。
 - CI 装 `pip install -e "."`：可选依赖进 `pyproject` extra，需要它的 CI job 要装；依赖 extra 的测试 `pytest.importorskip`。可选插件默认发现不得让坏插件拖垮核心命令。
 - `fixed-jadx-snapshot` 作业例外：按锁安装运行依赖与 pytest，不可编辑安装项目；隔离 worker 直接从暂存树导入项目，刻意不加载 `.pth` 可编辑映射。
-- 发布证据演练（`release-evidence-check.yml`）也不安装核心包：构建作业只装构建工具，预检直接读取源码并核对计划中 2.2.0 GitHub Release 附件的 7 个发行包共 14 份归档与 `SHA256SUMS.txt`（含 `fxapk-hermes` 与 `fxapk-mcp`；演练仅上传核验清单、不发布也不打标签，正式 PyPI 仍仅发布核心包）；独立回读作业只用 `gh` 和 SHA-256 核验清单。离线 wheel 冒烟用隔离 venv 下的 `python -I tools/release_smoke.py --expect-version <版本>` 与 `python -I tools/release_plugin_smoke.py --expect-version <版本> core|registered|full`（`full` 覆盖 7 份本地预构建 wheel 与合成离线流水线，不联网、不发布）。
+- 发布证据演练（`release-evidence-check.yml`）也不安装核心包：构建作业只装构建工具，预检直接读取源码并核对计划中 2.2.0 GitHub Release 附件的 8 个发行包共 16 份归档与 `SHA256SUMS.txt`（含 `fxapk-hermes`、`fxapk-mcp` 与 `fxapk-ebpf`；演练仅上传核验清单、不发布也不打标签，正式 PyPI 仍仅发布核心包）；独立回读作业只用 `gh` 和 SHA-256 核验清单。离线 wheel 冒烟用隔离 venv 下的 `python -I tools/release_smoke.py --expect-version <版本>` 与 `python -I tools/release_plugin_smoke.py --expect-version <版本> core|registered|full`（`full` 覆盖 8 份本地预构建 wheel 与合成离线流水线，不联网、不发布）。
 - 合并前等 CI 绿（`gh run watch <id> --exit-status`）；不 `--no-verify`，不 force push master；未经指示不主动 commit。
 - 走 JADX 报告固定回归时，在仓库根目录暂存候选后运行 `sh .githooks/pre-commit --fixed-jadx`。需要已装 pytest 和项目测试依赖；默认临时目录有 Git 祖先时，用 `--scratch <目录>` 指定可写的独立临时目录。命令只在暂存快照上执行 18 个合成 JADX JSON、HTML、digest 用例和 1 个 Java 可见性用例，通过回执含 `index_tree`。退出码 0 为通过，1 为回归拒绝或暂存快照发生变化，2 为准备失败。仅在可信仓库中运行，提交前核对回执树仍是待提交树。
 
@@ -141,10 +141,12 @@ REA 插件默认关闭：即使已安装也不导入、不注册命令、不用�
 - `fxapk flutter capabilities|analyze|query|attach`：query 与证据包未脱敏；attach 要求 `meta.sample_sha256` 精确匹配并写新目录，不重算 lead 分级或闭环；产出端点为 `derived-native` 静态证据（`runtime_observed=false`、`reachability=unknown`），不是运行时传输证据，不单独晋级闭环。
 - 本次集成仅合成回归与产物级验收，未做真实样本验收。
 
-### 可选离线/只读插件（Hermes / MCP）
+### 可选离线/只读插件（Hermes / MCP / eBPF）
+
+- `fxapk-ebpf` 默认关闭，仅显式设置 `FXAPK_ENABLE_EBPF=1` 才启用离线 ELF 静态偏移核验，不连接设备、不下发探针。
 
 - `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>`，经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 Hermes bytecode v89 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；仅产 host-only 静态候选（无运行时确认），不自动参与 APK 分析流水线。不发布到 PyPI，已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练就绪范围（尚未打标签正式发布）。细节见 `plugins/fxapk-hermes/README.md`。
-- `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 5 个只读工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。建议搭配同源匹配的 2.2.0 核心以使用全部 5 个工具（2.1.0 核心上 `provider_roles` 返回 `unavailable`）。不发布到 PyPI，已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练就绪范围（尚未打标签正式发布）。细节见 `plugins/fxapk-mcp/README.md`。
+- `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。建议搭配同源核心；视图缺所需 API 或报告证据时不补造观测、不提升闭环。不发布到 PyPI，已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练就绪范围（尚未打标签正式发布）。细节见 `plugins/fxapk-mcp/README.md`。
 
 ## 8. 环境准备
 
