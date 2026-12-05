@@ -2360,6 +2360,116 @@ def build_ledger_md(summary: PcapSummary, app_attr: dict[str, dict] | None = Non
     return "\n".join(lines)
 
 
+def _rd12_ledger_review(
+    summary: PcapSummary, remotes: list[RemoteEndpoint],
+    app_attr: dict[str, dict] | None,
+) -> dict[str, object]:
+    """Review this offline capture only; never reuse a historical UID verdict."""
+    from itertools import pairwise
+
+    from fxapk.network._rd12_cross_session import Flow as ReviewFlow
+    from fxapk.network._rd12_cross_session import review_window
+
+    refusal: dict[str, object] = {
+        "kind": "auxiliary_review",
+        "confidence_bp": None,
+        "review_candidate": False,
+        "closure_upgrade_allowed": False,
+        "uid_override_allowed": False,
+    }
+    if summary.parse_status != "ok":
+        return {**refusal, "status": summary.parse_status, "capture_complete": False}
+    if len(remotes) > 64 or len(summary.flows) > 128:
+        return {**refusal, "status": "budget_exceeded"}
+    # Do not cherry-pick an eligible prefix or infer a flow count for an incomplete window.
+    if len(remotes) not in {16, 64}:
+        return {**refusal, "status": "short_window" if len(remotes) < 16 else "unsupported_window",
+                "observed_peer_groups": len(remotes)}
+    if not isinstance(app_attr, dict):
+        return {**refusal, "status": "uid_unbound"}
+
+    directional = {(f.proto, f.src_ip, f.src_port, f.dst_ip, f.dst_port): f for f in summary.flows}
+    if len(directional) != len(summary.flows):
+        return {**refusal, "status": "ambiguous_flow"}
+    target_uid = None
+    capture_hour = None
+    rows: list[tuple[tuple[float, str, str, int], Flow, Flow]] = []
+    for remote in remotes:
+        carrier = f"{remote.proto}/{remote.ip}:{remote.port}"
+        receipt = app_attr.get(carrier)
+        if not isinstance(receipt, dict):
+            return {**refusal, "status": "uid_unbound"}
+        uid = receipt.get("uid")
+        matched = receipt.get("matched_by")
+        if (
+            type(uid) is not int or not 0 <= uid < (1 << 31)
+            or receipt.get("attribution") != "confirmed" or receipt.get("is_target_app") is not True
+            or type(matched) is not list or len(matched) > 8
+            or "local_port" not in matched or "time_window" not in matched
+            or (target_uid is not None and uid != target_uid)
+        ):
+            return {**refusal, "status": "uid_unbound"}
+        target_uid = uid
+        if remote.connection_count != 1 or len(remote.connections) != 1:
+            return {**refusal, "status": "ambiguous_flow"}
+        local_port = remote.connections[0].local_port
+        outbound = [
+            f for f in summary.flows if f.proto == remote.proto and f.dst_ip == remote.ip
+            and f.dst_port == remote.port and f.src_port == local_port
+        ]
+        if len(outbound) != 1:
+            return {**refusal, "status": "ambiguous_flow"}
+        flow = outbound[0]
+        reverse = directional.get((flow.proto, flow.dst_ip, flow.dst_port, flow.src_ip, flow.src_port))
+        if reverse is None:
+            return {**refusal, "status": "incomplete_flow"}
+        for direction in (flow, reverse):
+            start, end = direction.first_ts, direction.last_ts
+            if not (math.isfinite(start) and math.isfinite(end) and 0 < start <= end < (1 << 42)):
+                return {**refusal, "status": "time_unavailable"}
+            if capture_hour is None:
+                capture_hour = int(start // 3600)
+            if int(start // 3600) != capture_hour or int(end // 3600) != capture_hour:
+                return {**refusal, "status": "cross_hour_window"}
+            if len(direction.flow_shape_lengths) > 32:
+                return {**refusal, "status": "budget_exceeded"}
+            for ts, length in direction.flow_shape_lengths:
+                if (not math.isfinite(ts) or not start <= ts <= end
+                        or int(ts // 3600) != capture_hour
+                        or type(length) is not int or not 1 <= length <= 65535):
+                    return {**refusal, "status": "invalid_sample_span"}
+        first = min(flow.first_ts, reverse.first_ts)
+        rows.append(((first, remote.proto, remote.ip, remote.port), flow, reverse))
+
+    from fxapk.network._rd2_flow_protocol import classify_metadata
+
+    records: list[ReviewFlow] = []
+    attempts = 0
+    for key, out, back in sorted(rows, key=lambda row: row[0]):
+        ordered = sorted(
+            [(ts, 1, length) for ts, length in out.flow_shape_lengths[:32]]
+            + [(ts, -1, length) for ts, length in back.flow_shape_lengths[:32]]
+        )[:32]
+        samples = tuple((direction, length) for _, direction, length in ordered)
+        lengths = sorted(length for _, length in samples)
+        bp = None
+        # Keep the preexisting 16-evaluation ceiling; the other rows remain unassessed.
+        if (attempts < 16 and not out.sni and not back.sni
+                and not any(a[0] == b[0] and a[1] != b[1] for a, b in pairwise(ordered))
+                and len(samples) >= 6 and len({direction for direction, _ in samples}) == 2):
+            attempts += 1
+            candidate = classify_metadata(samples, out.proto)
+            confidence = candidate.get("confidence_lower_bound") if candidate else None
+            if isinstance(confidence, float) and math.isfinite(confidence) and 0 <= confidence <= 1:
+                bp = int(confidence * 10000)
+        # Session zero identifies this capture-local window only, never another file.
+        records.append(ReviewFlow(
+            0, int(key[0] * 1000), target_uid, "assessed" if bp is not None else "unassessed",
+            bp, out.payload_bytes, back.payload_bytes, lengths[len(lengths) // 2] if lengths else 0,
+        ))
+    return review_window(tuple(records), target_uid=target_uid)
+
+
 def to_ledger_dict(
     summary: PcapSummary, app_attr: dict[str, dict] | None = None
 ) -> dict[str, object]:
@@ -2397,6 +2507,7 @@ def to_ledger_dict(
     ]
     return {
         # 解析状态先行：程序化消费者据此区分「解析/采集失败」与「真实零业务流量」（失败态空 endpoints 不当零流量）。
+        "flow_window_review": _rd12_ledger_review(summary, res, app_attr),
         "parse_status": summary.parse_status,
         "error": summary.error,
         # 本次到底问没问过"这条流属不属于目标应用"。False 时下面所有 target_attributed 的缺失
