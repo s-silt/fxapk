@@ -1,0 +1,335 @@
+[
+  {
+    "case": "dual_aes",
+    "file": "00-dual_aes.zip",
+    "sha256": "6b354d4721d5563e84fccce0dbfbdfe88303995f7f0f8312363e384357b48243",
+    "size": 3434,
+    "expected_relations": [
+      {
+        "evidence": [
+          "9bed3f4938b9da3db1230c7eb9d00c9fb367d11b00f666d9c49c19bd50313e41",
+          "ffdb1d30c4e0b361c7cebdb500f25ed737ee68023348268de6159e65761bd1b9"
+        ],
+        "host": "api-c0000000.example.test",
+        "kind": "gateway_endpoint",
+        "port": 443,
+        "resource": "/v1/config",
+        "scheme": "https"
+      },
+      {
+        "evidence": [
+          "f267bb6b8f9a035d9fbf95cdc210bdc9033b047395b8a1884fcecfc9c0e9da78",
+          "ffdb1d30c4e0b361c7cebdb500f25ed737ee68023348268de6159e65761bd1b9"
+        ],
+        "host": "bucket-c0000000.example.test",
+        "kind": "bucket_namespace",
+        "port": 443,
+        "resource": "c0000000",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "bucket_only",
+    "file": "01-bucket_only.zip",
+    "sha256": "227cceb228f731319ab93fcadc3a2356ca7ba85e04768b71ddffe884fa4d52f9",
+    "size": 3406,
+    "expected_relations": [
+      {
+        "evidence": [
+          "140ce2bc329763773304accfbe0b9308cbc83e6cc8daa0111af369a1bf97cabb",
+          "6e915bac154f18f0b35758387fdbba241d81bdf6f1340fd27bd17b205b54f2ed"
+        ],
+        "host": "bucket-c0000001.example.test",
+        "kind": "bucket_namespace",
+        "port": 443,
+        "resource": "c0000001",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "gateway_aes",
+    "file": "02-gateway_aes.zip",
+    "sha256": "d18881b4cc249681810a9c1e9355c8e30dc93f07b1c3c6893e4cdc3d2283efbd",
+    "size": 3405,
+    "expected_relations": [
+      {
+        "evidence": [
+          "66ffe2c6b208e311d43fb130d0719346b92320e525d8f497a04a3cdd612add00",
+          "deff62b234f9f078c22d567b20d88642a6300a885683fe5d67ea26faec06ba62"
+        ],
+        "host": "api-c0000002.example.test",
+        "kind": "gateway_endpoint",
+        "port": 443,
+        "resource": "/v1/config",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "gateway_xor",
+    "file": "03-gateway_xor.zip",
+    "sha256": "fb6dd241497b65c6bc37c3032362bc248d1d07b16877502661641458c5c66869",
+    "size": 3364,
+    "expected_relations": [
+      {
+        "evidence": [
+          "7a9c25dcc795d4ff45949190a13fad1722d5686df162543f10ebabf192ca1f3c",
+          "4c3eaeae41c225a94c08a5acb8f6d11f4aef118b2844526aa3bb80aa272287e4"
+        ],
+        "host": "api-c0000003.example.test",
+        "kind": "gateway_endpoint",
+        "port": 443,
+        "resource": "/v1/config",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "gateway_base64",
+    "file": "04-gateway_base64.zip",
+    "sha256": "5c39424fa24ed42e7d76f2de3fb376a458b5d603b6f7d459daf229a05cfad288",
+    "size": 3363,
+    "expected_relations": [
+      {
+        "evidence": [
+          "50b9e0cd1990b9235f7f902a45dd2812d227bb5b8760b37396ac505405997210",
+          "a0c1b4adfd4ad687f05256212b6971ed207fa5cb0a5cf232d0da010c68b4bd08"
+        ],
+        "host": "api-c0000004.example.test",
+        "kind": "gateway_endpoint",
+        "port": 443,
+        "resource": "/v1/config",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "dual_xor",
+    "file": "05-dual_xor.zip",
+    "sha256": "424b0f181565ae80ce86272e708acb2377ddea4c45eb0930b8bc7114e7e9dcd1",
+    "size": 3390,
+    "expected_relations": [
+      {
+        "evidence": [
+          "6aaac05bbdad5e8937735af085e0575c44cf6f7495ea8422ceaf597e0d7dd550",
+          "38079dcd93fe850de5280236fbc22cfc74ec7d3c1ae79084a129bf40db40aee2"
+        ],
+        "host": "api-c0000005.example.test",
+        "kind": "gateway_endpoint",
+        "port": 443,
+        "resource": "/v1/config",
+        "scheme": "https"
+      },
+      {
+        "evidence": [
+          "322afee37db29228ea6f304e11549d6b5926ed272a8b2e113afc033e5ce398c3",
+          "38079dcd93fe850de5280236fbc22cfc74ec7d3c1ae79084a129bf40db40aee2"
+        ],
+        "host": "bucket-c0000005.example.test",
+        "kind": "bucket_namespace",
+        "port": 443,
+        "resource": "c0000005",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "tenant_collision",
+    "file": "06-tenant_collision.zip",
+    "sha256": "734a7265b2725dbb3677d98ddf0252452d8cfbb90c9999e1970bb785c8ce0906",
+    "size": 3406,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "different_route",
+    "file": "07-different_route.zip",
+    "sha256": "25f94b69a4bc4ad1b28bc8e403bca3c0bc27c9906b62275d28706c705e0ff5ac",
+    "size": 3392,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "public_distribution",
+    "file": "08-public_distribution.zip",
+    "sha256": "dc7589f1ce50bada6136d3019adf0499f70f61bcbfc8344977c477c8e7f967b8",
+    "size": 3401,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "redirect_reuse",
+    "file": "09-redirect_reuse.zip",
+    "sha256": "473c14b2a23afce1cbe8aba45c9a23b7c22a217d6b67a874afdcc1ef29dd3703",
+    "size": 3390,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "cdn_shared",
+    "file": "10-cdn_shared.zip",
+    "sha256": "4233211bc2ca6a7c9ebd47aed7917b56f93729bbd8c3ef1cd07c86a3d7ebb842",
+    "size": 3396,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "inherited_assets",
+    "file": "11-inherited_assets.zip",
+    "sha256": "a3029f03930e07a1a9ec944154e12941ee3a97de8b8ec0999fe40ed872af5019",
+    "size": 3398,
+    "expected_relations": [],
+    "baseline_asset_sha256": "c3c7e42c5adcd0bd426d794fe366c8b4f44dc83be68620c4b6aae86ef64c148a",
+    "valid_task_archive": true
+  },
+  {
+    "case": "partial_web_body",
+    "file": "12-partial_web_body.zip",
+    "sha256": "7e5f4400b26e0dfe439c01597761190df841cd97f7e6abed734f7cc33092ca31",
+    "size": 3413,
+    "expected_relations": [
+      {
+        "evidence": [
+          "fe0f37005fc84f739a28796c945df7f0730189235064e2c8cd5c29f4aae44c93",
+          "f68afac12f8e6784f24d35f4889ef3ba98af2d260d56eb22caf54523e1db8c20"
+        ],
+        "host": "bucket-c0000012.example.test",
+        "kind": "bucket_namespace",
+        "port": 443,
+        "resource": "c0000012",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "missing_request",
+    "file": "13-missing_request.zip",
+    "sha256": "0a9ec02f693b3e8647fd9a41d29364b79462596da2dc5119f5bcf7d687a70067",
+    "size": 3376,
+    "expected_relations": [
+      {
+        "evidence": [
+          "969dad824b9324290b899714cb0237e8ec511286bc57b1b417dc8dc70c27ab15",
+          "34fa4d0e6d0453b2d41e5aed67b6b339d00731a0d1bd17a2702537f7ccbeb9e5"
+        ],
+        "host": "bucket-c0000013.example.test",
+        "kind": "bucket_namespace",
+        "port": 443,
+        "resource": "c0000013",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "web_only",
+    "file": "14-web_only.zip",
+    "sha256": "887602fe509acd898da67321271fd0c1d6c8c89f7bb64d08ebef0a2c5f57de9f",
+    "size": 2112,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "wrong_auth_tag",
+    "file": "15-wrong_auth_tag.zip",
+    "sha256": "4de0d5826333708ee846edb7dbf369f585e46f07f2e051bf359aa8af2992c938",
+    "size": 3415,
+    "expected_relations": [
+      {
+        "evidence": [
+          "d9b455d717d9faf02963e82a0ff75dd67d53f53d3408ef20d51ad8f901bf8220",
+          "ab89cec729dedbfd5ba7736a1530972042673c2cc273a805af6578802e156df1"
+        ],
+        "host": "bucket-c0000015.example.test",
+        "kind": "bucket_namespace",
+        "port": 443,
+        "resource": "c0000015",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "broken_apk",
+    "file": "16-broken_apk.zip",
+    "sha256": "d84fa165df1ebe85735ae6e96c8229c1f4fad2f68f61a5eb671114f8c64f22d2",
+    "size": 2571,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "truncated_zip",
+    "file": "17-truncated_zip.zip",
+    "sha256": "e3af705483cd765ddb6d1f7d4fef3ea07a8622e165065c8a194ead1951006d4a",
+    "size": 3384,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": false
+  },
+  {
+    "case": "port_collision",
+    "file": "18-port_collision.zip",
+    "sha256": "2ddbec37e1529ca0bc6e499ca8069ab152c880689200e5d3fbacb5b906b9dd90",
+    "size": 3409,
+    "expected_relations": [],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  },
+  {
+    "case": "dual_base64",
+    "file": "19-dual_base64.zip",
+    "sha256": "ecd03cfd74e7b9449821f3b4ba8b8a52df4db4f20bf7db07ebdd06c1f0e775d3",
+    "size": 3397,
+    "expected_relations": [
+      {
+        "evidence": [
+          "ecd54cf6f9308e47d08ed038b4648c0f3a7e3db2461590ed8338b238c4909ed2",
+          "5ba6f1f824ee1d44878073074d69b9cf12051ec5944d460d60ea0758e6eb0ecd"
+        ],
+        "host": "api-c0000019.example.test",
+        "kind": "gateway_endpoint",
+        "port": 443,
+        "resource": "/v1/config",
+        "scheme": "https"
+      },
+      {
+        "evidence": [
+          "059600ab1247cdd58accf443d5f6d33885c637829a72aa912d14df02fad337e0",
+          "5ba6f1f824ee1d44878073074d69b9cf12051ec5944d460d60ea0758e6eb0ecd"
+        ],
+        "host": "bucket-c0000019.example.test",
+        "kind": "bucket_namespace",
+        "port": 443,
+        "resource": "c0000019",
+        "scheme": "https"
+      }
+    ],
+    "baseline_asset_sha256": null,
+    "valid_task_archive": true
+  }
+]

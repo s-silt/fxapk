@@ -1,0 +1,1 @@
+{"features":["bucket_namespace","gateway_endpoint","corroborating_records"],"scale":64,"schema":"fxapk.handoff-correlator.v1","sha256":"9ccdfed9649ae1c40708dfcc6db27b5fce9175159bc036344be3de61eb94df0b","weights":[8,16,64]}
