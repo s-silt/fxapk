@@ -11,11 +11,13 @@ from itertools import product
 from typing import Any
 
 import pytest
-import z3
 
 from fxapk.network import _rd12_cross_session as flow
 from fxapk.core import _rd13_bridge as match
 from fxapk.core import _rd14_triage as meta
+
+# Like the existing formal modules, run wherever the test solver is installed.
+z3 = pytest.importorskip("z3", exc_type=ModuleNotFoundError)
 
 
 def _refute(premises, violation):

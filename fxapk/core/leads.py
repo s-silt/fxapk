@@ -184,6 +184,7 @@ def order_admitted_lead_reviews(
         try:
             identifier = hashlib.sha256(f"{key[0]}:{key[1]}".encode("utf-8")).hexdigest()
         except UnicodeError:
+            logger.debug("Retaining lead order: review identity is not valid UTF-8")
             continue
         groups[band(lead)].append((index, model.Lead(identifier, score, signals)))
     if not any(len(group) > 1 for group in groups.values()):
