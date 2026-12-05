@@ -1,22 +1,21 @@
-"""Hermes bytecode（HBC）v89 静态字符串表的有界解析。
+"""Hermes bytecode（HBC）静态字符串表的有界解析。
 
-独立实现：仅依据 Hermes v0.12.0 ``BytecodeFileFormat.h`` / ``BytecodeVersion.h``
-记载的字段顺序与位宽自行编写，未复制上游代码。只读字符串表，**绝不执行**字节码、
-不解码指令。任何不受支持或不确定的变体（非 v89、delta 包、长度/文件哈希/计数
+独立实现，使用 Hermes 文件格式及 W0-B 编译器夹具核对布局。
+只读字符串表，**绝不执行**字节码、不解码指令。
+任何不受支持或不确定的变体（未列出的版本、delta 包、长度/文件哈希/计数
 不一致、越界、非严格编码）一律抛 :class:`HbcError`，由调用方降级为显式覆盖缺口。
 
 布局（小端、紧凑）：
 
 - 128 字节头：magic u64、version u32、sourceHash[20]（源码哈希，不是内容摘要，
-  不校验）、19 个 u32（fileLength、globalCodeIndex、functionCount、
+  不校验），然后是 8 个共用 u32（fileLength、globalCodeIndex、functionCount、
   stringKindCount、identifierCount、stringCount、overflowStringCount、
-  stringStorageSize、bigInt×2、regExp×2、三个 buffer 尺寸、segmentID、
-  cjsModuleCount、functionSourceCount、debugInfoOffset）、options u8、padding[19]。
+  stringStorageSize）。v84 的 debugInfoOffset 在字节 96，其余支持版本在 104。
 - 头之后依次：functionCount×16 字节函数头、stringKindCount×4 字节 string kind
   游程、identifierCount×4 字节标识符哈希、stringCount×4 字节小条目
   （bit0 isUTF16、bit1–23 offset、bit24–31 length；length=0xFF 时 offset 为溢出
   表下标）、overflowStringCount×8 字节溢出条目（offset u32、length u32）、
-  stringStorageSize 字节字符串存储。各段尺寸均为 4 的倍数，4 字节段对齐不产生填充。
+  stringStorageSize 字节字符串存储（不含随后可能存在的对齐填充）。
 - 文件尾 20 字节 fileHash = SHA1(其前全部字节)；fileLength 含文件尾。
 
 上限：输入 ≤ ``MAX_FILE_BYTES``；函数数、字符串条目数 ≤ ``MAX_FUNCTIONS`` /
@@ -33,7 +32,7 @@ __all__ = ("HbcError", "extract_strings")
 
 MAGIC = 0x1F1903C103BC1FC6
 DELTA_MAGIC = MAGIC ^ 0xFFFF_FFFF_FFFF_FFFF
-SUPPORTED_VERSION = 89
+_DEBUG_INFO_OFFSETS = {84: 96, 89: 104, 93: 104, 94: 104, 95: 104, 96: 104}
 
 HEADER_SIZE = 128
 FUNCTION_HEADER_SIZE = 16
@@ -44,7 +43,7 @@ MAX_FUNCTIONS = 1 << 20
 MAX_STRINGS = 1 << 20
 MAX_OUTPUT_UNITS = 1 << 24
 
-_HEADER = struct.Struct("<QI20s19IB19s")
+_STRING_HEADER = struct.Struct("<8I")
 _U32 = struct.Struct("<I")
 _OVERFLOW_ENTRY = struct.Struct("<II")
 
@@ -63,7 +62,7 @@ class HbcError(Exception):
 
 
 def extract_strings(data: bytes) -> tuple[str, ...]:
-    """按字符串表顺序返回 v89 文件的全部字符串；任何异常结构抛 :class:`HbcError`。"""
+    """返回已支持 HBC 文件的字符串表；解析失败抛 :class:`HbcError`。"""
     if not isinstance(data, bytes):
         raise HbcError("invalid_input")
     size = len(data)
@@ -79,8 +78,11 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     if size < HEADER_SIZE + FOOTER_SIZE:
         raise HbcError("truncated")
 
-    fields = _HEADER.unpack_from(data, 0)
-    version = fields[1]
+    (version,) = _U32.unpack_from(data, 8)
+    debug_offset_position = _DEBUG_INFO_OFFSETS.get(version)
+    if debug_offset_position is None:
+        raise HbcError("unsupported_version")
+
     (
         file_length,
         global_code_index,
@@ -90,11 +92,9 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
         string_count,
         overflow_count,
         storage_size,
-    ) = fields[3:11]
-    debug_info_offset = fields[21]
+    ) = _STRING_HEADER.unpack_from(data, 32)
+    (debug_info_offset,) = _U32.unpack_from(data, debug_offset_position)
 
-    if version != SUPPORTED_VERSION:
-        raise HbcError("unsupported_version")
     if file_length != size:
         raise HbcError("length_mismatch")
     body_end = size - FOOTER_SIZE
