@@ -55,7 +55,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
-from typing import Any, Mapping, TypeGuard
+from typing import BinaryIO, Any, Mapping, TypeGuard
 
 from fxapk.core.corpus_errors import CorpusRecordError, CorpusRecordErrorCode
 # 只读完整性校验在 _corpus_verify.py；re-export 保留 corpus.<名> 属性面（verify 分档常量也在其中）。
@@ -3869,3 +3869,206 @@ def shared_ja4_from_entries(
                 if len(observations) > _JA4_MAX_OBSERVATIONS:
                     return []
     return shared_ja4_sightings(observations, common_threshold=common_threshold)
+
+
+def bridge_cross_view_preview(
+    root: Path,
+    runtime_report: Path,
+    *,
+    limit: int = 10,
+    use_stored_reports: bool = False,
+) -> dict[str, object]:
+    """Rank only local candidate rows; never verify APK identity or mutate corpus."""
+    from fxapk.core import _rd13_bridge as bridge
+
+    if type(limit) is not int or not 1 <= limit <= bridge.MAX_RESULTS:
+        raise ValueError("invalid bridge result limit")
+    query_raw, _ = _bridge_read_file(runtime_report, 8 * 1024 * 1024)
+    query = bridge.dynamic_from_report(_bridge_json(query_raw))
+    result: dict[str, object] = {
+        "schema": "fxapk.corpus.cross_view_preview.v1",
+        "kind": "cross_view_preview",
+        "review_only": True,
+        "sample_binding_verified": False,
+        "identity_established": False,
+        "runtime_variant": query.runtime_variant,
+        "candidates": [],
+        "adapter_validation": "post_training_codebook",
+        "model_validation": "synthetic_only_no_real_report_efficacy_claim",
+        "static_source": "pinned_stored_report" if use_stored_reports else "manifest_findings_only",
+    }
+    if not query.features:
+        return {**result, "status": "not_evaluated", "reason": "no_admitted_dynamic_features"}
+
+    rows = _bridge_materialized_rows(root, bridge.MAX_GALLERY)
+    galleries: dict[str, bridge.Sparse] = {}
+    conflicts: set[str] = set()
+    remaining = 32 * 1024 * 1024
+    for row in rows:
+        ident = row.get("sample_sha256")
+        if (
+            row.get("record_state") != corpus_catalog.RECORD_ACTIVE
+            or row.get("sample_sha256_synthetic") is not False
+            or not isinstance(ident, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", ident)
+        ):
+            continue
+        if use_stored_reports:
+            expected = row.get("report_bytes_sha256")
+            value = row.get("report_path")
+            if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+                continue
+            if not isinstance(value, str):
+                raise ValueError("bridge invalid corpus report path")
+            # A registered report name is only an input location, never identity evidence.
+            rel = PurePosixPath(value)
+            if (
+                len(rel.parts) != 3 or rel.parts[0] != REPORTS_DIR or rel.parts[1] != ident
+                or not rel.name.endswith(".report.json") or "\\" in value
+                or ":" in value or ".." in rel.parts or value != rel.as_posix()
+            ):
+                raise ValueError("bridge corpus report path is outside admitted layout")
+            raw, _ = _bridge_read_file(root / rel, min(8 * 1024 * 1024, remaining))
+            remaining -= len(raw)
+            if hashlib.sha256(raw).hexdigest() != expected:
+                raise ValueError("bridge registered report digest differs")
+            report = _bridge_json(raw)
+            report_meta = report.get("meta")
+            if (
+                not isinstance(report_meta, dict)
+                or report_meta.get("sample_sha256") != ident
+                or report_meta.get("tool_version") != row.get("tool_version")
+                or report_meta.get("ruleset_digest") != row.get("ruleset_digest")
+                or evidence_surface(report) != row.get("evidence_surface", "static")
+                or report_relpath(report) != rel.as_posix()
+            ):
+                raise ValueError("bridge registered report revision differs")
+            features = bridge.static_from_report(report)
+        else:
+            features = bridge.static_from_manifest(row)
+        if not features:
+            continue
+        if ident in galleries and galleries[ident] != features:
+            conflicts.add(ident)
+        galleries[ident] = features
+    records = [(ident, features) for ident, features in galleries.items() if ident not in conflicts]
+    if not records:
+        return {**result, "status": "not_evaluated", "reason": "no_admitted_static_features"}
+    candidates = bridge.retrieve(bridge.load_policy(), records, query.features, limit=limit)
+    return {
+        **result,
+        "status": "evaluated" if candidates else "not_evaluated",
+        **({} if candidates else {"reason": "no_nonzero_projection"}),
+        "candidates": candidates,
+    }
+
+
+def _bridge_json(raw: bytes) -> dict:
+    from fxapk.core._rd13_bridge import _bad_number, _one_key
+    from fxapk.core.json_contract import parse_finite_json_float
+    from fxapk.core.json_io import loads_bounded
+
+    parsed = loads_bounded(
+        raw.decode("utf-8"), depth_limit=32, object_pairs_hook=_one_key,
+        parse_constant=_bad_number, parse_float=parse_finite_json_float,
+    )
+    if not isinstance(parsed, dict):
+        raise TypeError("bridge input must be an object")
+    return parsed
+
+
+def _bridge_read_file(path: Path, limit: int) -> tuple[bytes, tuple[int, ...]]:
+    """Use a verified read-only regular-file handle and a limited read on it."""
+    import stat
+
+    from fxapk.core.atomic import open_windows_leaf_read, pin_windows_directory
+    from fxapk.core.bounded_io import read_limited
+
+    if limit <= 0:
+        raise OverflowError("bridge input budget exhausted")
+    absolute = path.absolute()
+    if ".." in absolute.parts or len(absolute.parts) > 128:
+        raise ValueError("bridge input path is not admitted")
+
+    def stamp(info: os.stat_result) -> tuple[int, ...]:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def read(stream: BinaryIO) -> tuple[bytes, tuple[int, ...]]:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("bridge input is not a single-link regular file")
+        if not 0 < before.st_size <= limit:
+            raise ValueError("bridge input exceeds byte budget or is empty")
+        raw = read_limited(stream, limit)
+        after = stamp(os.fstat(stream.fileno()))
+        if stamp(before) != after or len(raw) != before.st_size:
+            raise ValueError("bridge input changed during read")
+        return raw, after
+
+    if os.name == "nt":
+        with (
+            pin_windows_directory(absolute.parent, leaf_budget=absolute.name) as parent,
+            open_windows_leaf_read(parent, absolute.name) as stream,
+        ):
+            return read(stream)
+    dir_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    dir_fd = os.open(absolute.anchor, dir_flags)
+    try:
+        for component in absolute.parent.parts[1:]:
+            child = os.open(component, dir_flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child
+        fd = os.open(absolute.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return read(stream)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _bridge_materialized_rows(root: Path, row_limit: int) -> list[dict]:
+    """Read strict snapshots with matched catalog authority, without SQLite/WAL."""
+    max_bytes = 8 * 1024 * 1024
+
+    def inputs(path: Path, *, missing_ok: bool = False) -> bytes:
+        try:
+            return _bridge_read_file(path, max_bytes)[0]
+        except FileNotFoundError:
+            if missing_ok:
+                return b""
+            raise
+
+    def rows(raw: bytes) -> list[dict]:
+        out = []
+        for line in raw.split(b"\n"):
+            if line.strip():
+                if len(out) == row_limit or len(line) > 1024 * 1024:
+                    raise OverflowError("bridge corpus row budget exceeded")
+                out.append(_bridge_json(line))
+        return out
+
+    manifest_file, catalog_file = manifest_path(root), corpus_catalog.catalog_path(root)
+    manifest_raw, catalog_raw = inputs(manifest_file, missing_ok=True), inputs(catalog_file, missing_ok=True)
+    manifest_entries, catalog_rows = rows(manifest_raw), rows(catalog_raw)
+    if any(_manifest_row_reason(row) is not None for row in manifest_entries):
+        raise ValueError("invalid bridge corpus manifest")
+    if any(corpus_catalog._validate_row(row) is not None for row in catalog_rows):
+        raise ValueError("invalid bridge corpus catalog")
+    if len({manifest_key(row) for row in manifest_entries}) != len(manifest_entries):
+        raise ValueError("duplicate bridge corpus manifest row")
+    by_key = {corpus_catalog.key_of(row): row for row in catalog_rows}
+    if len(by_key) != len(catalog_rows):
+        raise ValueError("duplicate bridge corpus catalog row")
+    corpus_catalog.assert_manifest_catalog_coverage(manifest_entries, catalog_rows, root)
+    if manifest_raw != inputs(manifest_file, missing_ok=True) or catalog_raw != inputs(catalog_file, missing_ok=True):
+        raise ValueError("bridge corpus changed during query")
+    materialized = []
+    for row in manifest_entries:
+        # Preserve the catalog lifecycle authority; never admit quarantined rows.
+        entry = dict(row)
+        annotation = by_key.get(corpus_catalog.key_of(row))
+        entry["record_state"] = (annotation or {}).get("record_state", corpus_catalog.RECORD_ACTIVE)
+        materialized.append(entry)
+    return materialized
