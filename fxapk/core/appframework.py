@@ -22,9 +22,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
+import logging
+import struct
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Mapping
+from typing import TYPE_CHECKING, BinaryIO, Mapping, cast
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
+from zlib import error as ZlibError
+
+from fxapk.core.bounded_io import read_limited
+from fxapk.core.evidence_archive import ArchiveError, Limits, _directory_budget, read_reference
+
+if TYPE_CHECKING:
+    from fxapk.core.context import AnalysisContext
 
 __all__ = [
     "APP_OWN_CODE_LIBS",
@@ -185,3 +197,165 @@ def is_app_own_code(lib_basename: str, framework: "AppFramework | None" = None) 
     if framework is not None and framework.identified and framework.own_code_libs:
         return base in framework.own_code_libs
     return base in APP_OWN_CODE_LIBS
+
+
+STATIC_DERIVED_BASIS = "derived_static"
+
+# Shared static evidence vocabulary and bounds for producers and digest readers.
+UNITY_MAX_METADATA_BYTES = 32 * 1024 * 1024
+UNITY_MAX_LITERAL_RECORDS = 262_144
+# Minimum header sizes for this limited reader, not sub-version identification.
+UNITY_HEADER_FLOORS = {24: 264, 27: 256, 29: 256, 31: 256}
+FENCE_CONDITIONS = ("sim", "locale", "vpn", "invite")
+FENCE_SOURCE_CLASSES = ("packaged_dex", "supplied_dex")
+
+# Fixed locations and labels only. Never emit config values, archive-supplied paths or JS.
+HYBRID_MARKERS: dict[str, tuple[str, str]] = {
+    "capacitor_config": ("capacitor", "assets/capacitor.config.json"),
+    "capacitor_plugins": ("capacitor", "assets/capacitor.plugins.json"),
+    "cordova_config": ("cordova", "res/xml/config.xml"),
+    "cordova_bridge": ("cordova", "assets/www/cordova.js"),
+    "cocos_settings": ("cocos", "assets/src/settings.json"),
+    "cocos_script_container": ("cocos", "assets/src/project.jsc"),
+}
+
+HYBRID_PATH_ONLY = frozenset({"cordova_bridge", "cocos_script_container"})
+
+
+def project_static_detection(
+    unity: object, hybrid: object, fence: object,
+) -> dict[str, object]:
+    """Validate persisted static records before including them in a digest.
+
+    Closed shapes prevent arbitrary APK text or report-supplied fields from
+    hitching a ride on these derived-only observations.
+    """
+    def derived(value: object) -> bool:
+        return isinstance(value, dict) and value.get("basis") == STATIC_DERIVED_BASIS
+
+    def count(value: object, upper: int) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= upper
+
+    projected: dict[str, object] = {}
+    if isinstance(unity, dict) and derived(unity):
+        status = unity.get("status")
+        if status == "parsed":
+            if (
+                set(unity) == {"basis", "status", "version", "literal_count", "literal_data_bytes"}
+                and count(unity["version"], max(UNITY_HEADER_FLOORS))
+                and unity["version"] in UNITY_HEADER_FLOORS
+                and count(unity["literal_count"], UNITY_MAX_LITERAL_RECORDS)
+                and count(unity["literal_data_bytes"], UNITY_MAX_METADATA_BYTES)
+            ):
+                projected["unity_il2cpp"] = unity
+        elif (
+            status in ("ambiguous", "invalid", "unsupported_version", "unreadable", "over_budget")
+            and set(unity) == {"basis", "status"}
+        ):
+            projected["unity_il2cpp"] = unity
+
+    if isinstance(hybrid, dict) and derived(hybrid) and set(hybrid) == {"basis", "observations"}:
+        rows = hybrid["observations"]
+        if isinstance(rows, list) and 1 <= len(rows) <= len(HYBRID_MARKERS):
+            seen: set[str] = set()
+            for row in rows:
+                if not isinstance(row, dict) or set(row) != {"framework", "marker", "status"}:
+                    break
+                marker = row["marker"]
+                if not isinstance(marker, str) or marker not in HYBRID_MARKERS or marker in seen:
+                    break
+                if row["framework"] != HYBRID_MARKERS[marker][0]:
+                    break
+                path_only = marker in HYBRID_PATH_ONLY
+                statuses = ("path_only",) if path_only else ("parsed", "invalid", "over_budget", "unreadable")
+                if marker == "cordova_config":
+                    statuses = (*statuses, "unsupported_binary_xml")
+                if row["status"] not in (*statuses, "ambiguous"):
+                    break
+                seen.add(marker)
+            else:
+                projected["hybrid_container"] = hybrid
+
+    if (
+        isinstance(fence, dict) and derived(fence)
+        and set(fence) == {"basis", "indicators_by_source", "scan_capped"}
+        and isinstance(fence["scan_capped"], bool)
+    ):
+        groups = fence["indicators_by_source"]
+        if isinstance(groups, dict) and (groups or fence["scan_capped"]) and all(
+            source in FENCE_SOURCE_CLASSES and isinstance(indicators, list)
+            and 1 <= len(indicators) <= len(FENCE_CONDITIONS)
+            and indicators == [condition for condition in FENCE_CONDITIONS if condition in indicators]
+            for source, indicators in groups.items()
+        ):
+            projected["cloaking_fence"] = fence
+    return projected
+
+
+MAX_STATIC_APK_BYTES = 128 * 1024 * 1024
+_STATIC_DIRECTORY_LIMITS = Limits(members=99_999)  # Directory helper includes one index slot.
+logger = logging.getLogger(__name__)
+_MemberRead = tuple[bytes | None, str]
+_ZIP_READ_ERRORS = (OSError, ValueError, BadZipFile, EOFError, RuntimeError, NotImplementedError, struct.error, ZlibError)
+
+
+def _read_static_member(archive: ZipFile, matches: list[ZipInfo], cap: int) -> _MemberRead:
+    if len(matches) != 1:
+        return None, "ambiguous" if matches else "unreadable"
+    entry = matches[0]
+    if entry.file_size > cap:
+        return None, "over_budget"
+    if entry.compress_type not in (ZIP_STORED, ZIP_DEFLATED):
+        return None, "unreadable"
+    try:
+        with archive.open(entry) as member:
+            # ZipFile.open in read mode returns a binary ZipExtFile.
+            raw = read_limited(cast(BinaryIO, member), entry.file_size)
+        if len(raw) == entry.file_size:
+            return raw, "parsed"
+    except _ZIP_READ_ERRORS:
+        logger.debug("Could not read verified framework member", exc_info=True)
+    return None, "unreadable"
+
+
+def _bound_static_directory(stream: io.BytesIO, raw: bytes) -> None:
+    _directory_budget(stream, len(raw), _STATIC_DIRECTORY_LIMITS)
+    # ZipFile also recognizes ZIP64 locators next to a non-sentinel EOCD.
+    # Reject that alternate directory interpretation before ZipFile allocates.
+    end = raw.rfind(b"PK\x05\x06", max(0, len(raw) - 65557))
+    if end >= 20 and raw[end - 20:end - 16] == b"PK\x06\x07":
+        count, size, offset = struct.unpack_from("<HII", raw, end + 10)
+        if count != 65535 and size != 0xFFFFFFFF and offset != 0xFFFFFFFF:
+            raise ArchiveError("archive_directory_invalid")
+
+
+def read_static_markers(ctx: AnalysisContext, caps: Mapping[str, int]) -> dict[str, _MemberRead]:
+    """Read selected original ZIP members from one bounded, hash-bound immutable copy."""
+    if not caps:
+        return {}
+    status = "unreadable"
+    path = ctx.apk_path
+    expected = getattr(ctx, "sample_sha256", "")
+    # This API accepts only the local APK, not evidence archive member references.
+    if path and "::" not in path and isinstance(expected, str) and len(expected) == 64:
+        try:
+            raw = read_reference(path, MAX_STATIC_APK_BYTES)
+            if hashlib.sha256(raw).hexdigest() == expected:
+                with io.BytesIO(raw) as stream:
+                    _bound_static_directory(stream, raw)
+                    with ZipFile(stream) as archive:
+                        matches: dict[str, list[ZipInfo]] = {name: [] for name in caps}
+                        for entry in archive.infolist():
+                            if entry.filename in matches:
+                                matches[entry.filename].append(entry)
+                        return {
+                            name: _read_static_member(archive, matches[name], cap)
+                            for name, cap in caps.items()
+                        }
+        except _ZIP_READ_ERRORS as exc:
+            if str(exc) == "input_byte_budget" or (
+                isinstance(exc, ArchiveError) and str(exc) == "archive_directory_budget"
+            ):
+                status = "over_budget"
+            logger.debug("Could not read verified framework APK", exc_info=True)
+    return dict.fromkeys(caps, (None, status))

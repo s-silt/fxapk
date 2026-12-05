@@ -38,6 +38,7 @@ from fxapk.core.web_observations import digest_web_observations
 from fxapk.core.native_handoff import project_native_handoff
 from fxapk.core.web_observation_plan import project_plan_for_digest
 from fxapk.core.web_supplement import project_for_digest
+from fxapk.core.appframework import project_static_detection
 from fxapk.core.models import (
     ANALYSIS_STATUS_COMPLETE,
     ANALYSIS_STATUS_FAILED,
@@ -1008,6 +1009,11 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     if offline_review := project_offline_review(meta.get("offline_evidence_review")):
         digest["offline_evidence_review"] = offline_review
     from fxapk.core.evidence_archive import storage_projection
+
+    if static_detection := project_static_detection(
+        meta.get("unity_il2cpp"), meta.get("hybrid_container"), meta.get("cloaking_fence"),
+    ):
+        digest["static_detection"] = static_detection
 
     manifest = meta.get("evidence_manifest")
     if isinstance(manifest, dict) and (storage := storage_projection(manifest.get("archive_storage"))):
