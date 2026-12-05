@@ -43,7 +43,9 @@ class AnalysisContext(Protocol):
         ...
 
     config: AnalysisConfig
-    apk_path: str  # APK 原始文件绝对路径（jadx/unpack 等增强器需要；无则空串）
+    # A real single APK path for consumers such as JADX. A verified split set
+    # exposes an in-memory static view and leaves this empty (not installable).
+    apk_path: str
     #: 脱壳 dump 的额外 .dex 文件路径列表（供 jadx 一并反编译；无则空列表）。
     #: 消费方一律 ``getattr(ctx, "extra_dex_paths", None) or []`` 兼容读取（对标 apk_path 的
     #: 既有做法），故不强制破坏手搓 ctx 的构造契约。
@@ -67,7 +69,13 @@ class AnalysisContext(Protocol):
         """DEX 字符串池（惰性迭代）。"""
         ...
     def list_files(self) -> list[str]:
-        """APK 内所有文件路径。"""
+        """APK member paths or a deterministic split-set projection.
+
+        Split paths are virtual, never extraction destinations. Colliding
+        members use the loader's split-qualified namespace. Split snapshots
+        carry source locators for all of these paths in the optional
+        main_dex_report["split_bundle"]["file_sources"] receipt.
+        """
         ...
 
     def read_file(self, path: str) -> bytes | None:

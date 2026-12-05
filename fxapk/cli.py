@@ -20,7 +20,7 @@ import typer
 from fxapk.core.redact import safe_exception_text
 from fxapk.core import device
 from fxapk.core.apk import ApkParseError
-from fxapk.core.apk import load_apk
+from fxapk.core.apk import _split_input, load_apk
 from fxapk.core.models import (
     ANALYSIS_MODE_AUTHORIZED_ACTIVE,
     ANALYSIS_MODE_PASSIVE,
@@ -346,9 +346,8 @@ def analyze(
     apk: Path = typer.Argument(
         ...,
         exists=True,
-        dir_okay=False,
         readable=True,
-        help="待分析的 APK 文件路径。",
+        help="待分析的 APK、拆分包归档或拆分 APK 目录。",
     ),
     online: bool = typer.Option(
         True,
@@ -438,9 +437,9 @@ def analyze(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
-    # 无条件 finally 收 adb server：analyze 的 device.has_device() 设备探测每次都会经
-    # adb 起一个常驻 adb server（即便纯静态/离线），不收则 adb.exe 残留（GUI 子进程尤甚）。
-    _adb_owned = _adb_owned_at_start()  # ★P0-5：起手判 adb server 归属（外部/先前存在则收尾不杀）
+    if dynamic:
+        _require_single_apk(apk)
+    _adb_owned: bool | None = None
     try:
         formats = _parse_formats(fmt)
         _validate_mode(mode)
@@ -498,6 +497,16 @@ def analyze(
             typer.echo(f"错误：APK 解析失败：{apk}（{safe_exception_text(exc)}）", err=True)
             raise typer.Exit(code=2) from exc
 
+        # Only the accepted snapshot can authorize device probing. The path's
+        # kind at the early CLI check need not match what the parser accepted.
+        split_receipt = (getattr(ctx, "main_dex_report", None) or {}).get("split_bundle")
+        split_input = split_receipt is not None
+        if split_input and dynamic:
+            typer.echo(_SINGLE_APK_REQUIRED, err=True)
+            raise typer.Exit(code=2)
+        if not split_input:
+            _adb_owned = _adb_owned_at_start()
+
         # ★加载**之后**才报数：脱壳 dump 的 DEX 成批不被 androguard 接受是常态，
         #   在加载前写"N 个并入"等于替结果打包票。实测 33 个只成功 10 个。
         _echo_extra_dex_result(getattr(ctx, "extra_dex_report", None))
@@ -526,8 +535,16 @@ def analyze(
             from fxapk import __version__
             from fxapk.core.integrity import sample_fingerprint
 
-            manifest = sample_fingerprint(str(apk), tool_version=__version__)
             snapshot_sha256 = getattr(ctx, "sample_sha256", "")
+            if split_receipt is not None and split_receipt.get("input_kind") == "directory":
+                manifest = {
+                    "sha256": snapshot_sha256,
+                    "sha256_scope": "fxapk-split-directory-v1",
+                    "input_kind": "directory",
+                    "tool_version": __version__,
+                }
+            else:
+                manifest = sample_fingerprint(str(apk), tool_version=__version__)
             if snapshot_sha256 and manifest.get("sha256") != snapshot_sha256:
                 input_identity_changed = True
                 manifest = {**manifest, "post_analysis_sha256": manifest.get("sha256", ""),
@@ -541,7 +558,7 @@ def analyze(
             logger.exception("[cli] 写入取证完整性元数据失败（已忽略，不影响报告产出）")
 
         # 设备探测：有在线设备则提示并写入 meta，便于报告/后续动态补全感知。
-        device_detected = device.has_device()
+        device_detected = not split_input and device.has_device()
         if device_detected:
             report.meta["device_detected"] = True
             typer.echo("检测到在线 adb 设备：可用 --dynamic 做真机脱壳/抓包补全静态盲区。")
@@ -615,7 +632,8 @@ def analyze(
                 )
                 raise typer.Exit(code=code)
     finally:
-        _cleanup_adb_quiet(_adb_owned)
+        if _adb_owned is not None:
+            _cleanup_adb_quiet(_adb_owned)
 
 
 def _report_dict_for(path: Path, *, online: bool) -> dict:
@@ -625,7 +643,7 @@ def _report_dict_for(path: Path, *, online: bool) -> dict:
     """
     from fxapk.core.json_io import REPORT_JSON_MAX_BYTES, load_json_file
 
-    if path.suffix.lower() == ".json":
+    if path.suffix.lower() == ".json" and not path.is_dir():
         try:
             # parse_constant：把 NaN/Infinity（json.loads 默认接受、但非 RFC-8259 合法）归一化为
             # None，保证 diff/jsonl 后续 dumps 出的每行都是严格合法 JSON（jq / JSON.parse 不炸）。
@@ -652,29 +670,13 @@ def _report_dict_for(path: Path, *, online: bool) -> dict:
         raise typer.Exit(code=2) from exc
     report = pipeline.run(ctx, config)  # type: ignore[arg-type]
     data = report_json.to_dict(report)
-    # ★现算 sample_sha256 填回 meta：pipeline.run 不算它（只 analyze 的证据 manifest 步骤算），
-    #   否则 `diff old.json new.apk` 会报虚假的 sample_sha256 变化（旧有哈希、新为 None）。
+    # Use the parser's identity, not a second read of a mutable operand path.
     meta = data.get("meta")
-    if isinstance(meta, dict) and not meta.get("sample_sha256"):
-        digest = _file_sha256(path)
+    if isinstance(meta, dict):
+        digest = getattr(ctx, "sample_sha256", "")
         if digest:
             meta["sample_sha256"] = digest
     return data
-
-
-def _file_sha256(path: Path) -> str:
-    """流式算文件 sha256（大文件不占内存）。读失败 → 空串（不抛，diff 不因哈希失败中断）。"""
-    import hashlib
-
-    try:
-        h = hashlib.sha256()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        logger.warning("[cli] 算 sample_sha256 失败（已忽略）：%s", path, exc_info=True)
-        return ""
 
 
 @app.command()
@@ -732,7 +734,7 @@ def diff(
         )
         raise typer.Exit(code=2)
     if has_any_index_arg:
-        if old.suffix.lower() != ".json" or new.suffix.lower() != ".json":
+        if any(path.suffix.lower() != ".json" or path.is_dir() for path in (old, new)):
             typer.echo(
                 "错误：提供 jadx 索引参数时，两个操作数必须是 report.json。", err=True
             )
@@ -892,6 +894,14 @@ def jsonl(
         typer.echo(_json.dumps(event, ensure_ascii=False))
 
 
+_SINGLE_APK_REQUIRED = "Dynamic collection requires a single APK; split inputs are static-only."
+
+
+def _require_single_apk(apk: Path) -> None:
+    if _split_input(apk):
+        raise typer.BadParameter(_SINGLE_APK_REQUIRED)
+
+
 @app.command()
 def unpack(
     apk: Path = typer.Argument(
@@ -912,6 +922,7 @@ def unpack(
 
     实现由 fxapk.dynamic.unpack 提供；未安装时打印提示并退出，不崩。
     """
+    _require_single_apk(apk)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
         from fxapk.dynamic import unpack as _unpack
@@ -942,6 +953,7 @@ def repackage(
     前置：先 unpack 出脱壳 DEX（落 <out>/dump）+ apksigner/zipalign + 在线设备。需 unpack
     先成功；缺工具/设备则 skipped 给手册。实现由 fxapk.dynamic.repackage 提供，未安装优雅退出。
     """
+    _require_single_apk(apk)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
         from fxapk.dynamic import repackage as _repackage
@@ -1156,6 +1168,7 @@ def auto(
     （纯结构化返回 + 回调）；本命令是唯一打印 / 交互（提示操作 app）的薄包装。只有第一遍基线已产出、
     判据建议旁路且行为修改双门已显式给出时，才尝试去壳重打包并重抓。
     """
+    _require_single_apk(apk)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     # auto 流水线含体检/脱壳/抓包，全经 adb；finally 收掉自起的 adb server。
     _adb_owned = _adb_owned_at_start()  # ★P0-5：起手判 adb server 归属（外部/先前存在则收尾不杀）

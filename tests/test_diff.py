@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,34 @@ def _report(*, leads=None, endpoints=None, findings=None, meta=None) -> dict:  #
         "findings": findings or [],
         "meta": meta or {},
     }
+
+
+@pytest.mark.parametrize("replace_after_parse", [False, True])
+def test_diff_single_apk_identity_uses_bytes_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace_after_parse: bool,
+) -> None:
+    from androguard.core import apk as androguard_apk
+
+    for name in ("TIMEOUT_SEC", "MEMORY_MB", "OUTPUT_MB"):
+        monkeypatch.delenv(f"FXAPK_PARSER_{name}", raising=False)
+    fixture = Path(__file__).parent / "fixtures" / "split_apk" / "fixture.xapk"
+    with zipfile.ZipFile(fixture) as archive:
+        original = archive.read("base.apk")
+    source = tmp_path / "source.apk"
+    source.write_bytes(original)
+    original_init = androguard_apk.APK.__init__
+
+    def replace_source_after_init(self, filename, *args, **kwargs):
+        original_init(self, filename, *args, **kwargs)
+        if filename == str(source):
+            source.write_bytes(b"not the bytes parsed")
+
+    if replace_after_parse:
+        monkeypatch.setattr(androguard_apk.APK, "__init__", replace_source_after_init)
+    data = cli._report_dict_for(source, online=False)
+    assert data["meta"]["sample_sha256"] == hashlib.sha256(original).hexdigest()
+    assert data["meta"]["package_name"] == "test.wavezero.fixture"
+    assert source.read_bytes() == (b"not the bytes parsed" if replace_after_parse else original)
 
 
 # --- leads 增量（按 category+value 配对）------------------------------------
