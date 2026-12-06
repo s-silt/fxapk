@@ -32,8 +32,9 @@ fxapk digest out/app.json
 ```
 
 基础静态分析不要求 JDK、设备或 API Key；依赖外部能力的分析器可能 skipped。
-`analyze` 省略 `--offline` 时默认联网富化，会向第三方及 DNS 提交目标标识。
-`analyze-web` 读取已保存的 HTML/JS/HAR，默认不联网，显式 `--online` 只开启富化。
+`analyze` 省略 `--offline` 时默认联网富化，会向第三方及 DNS 提交目标标识；显式 `--offline --with-offline-artifacts` 仅在离线静态分析成功后于同一新目录写出 `digest.json`、`provider-plan.json` 及合格 `letters/` 草稿（仅落盘，绝不发送）。
+`analyze-web` 读取已保存的 HTML/JS/HAR，默认开启被动归属富化，加 `--offline` 关闭对外查询（绝不抓取样本 URL）；`intake-fetch` 保持纯离线。
+离线合成基准 `python -m tools.bench_corpus_recall` 仅在临时目录生成合成夹具并向标准输出写出 JSON，不读取外部语料，不代表真实世界召回率。
 
 ## 在线富化与凭据
 

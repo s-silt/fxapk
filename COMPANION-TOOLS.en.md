@@ -33,9 +33,14 @@ fxapk digest out/app.json
 ```
 
 Basic static analysis needs no JDK, device or API key. Analyzers with unavailable capabilities
-may be skipped. Without `--offline`, analyze defaults to online enrichment and discloses target
-identifiers to third parties and DNS. `analyze-web` reads saved HTML/JS/HAR offline by default;
-its explicit `--online` enables enrichment, not page fetching.
+may be skipped. Without `--offline`, `analyze` defaults to online enrichment and discloses target
+identifiers to third parties and DNS; explicit `--offline --with-offline-artifacts` writes
+`digest.json`, `provider-plan.json`, and eligible `letters/` drafts locally (never sent).
+`analyze-web` reads saved HTML/JS/HAR and defaults to passive attribution enrichment; add
+`--offline` to disable outward lookups (never fetches sample URLs), and `intake-fetch` stays
+offline. The offline synthetic benchmark `python -m tools.bench_corpus_recall` generates isolated
+synthetic fixtures in a temporary directory, emits JSON to stdout, reads no external corpus, and
+makes no claim of real-world recall.
 
 ## Online enrichment and credentials
 
