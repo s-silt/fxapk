@@ -10,9 +10,9 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 
 | Goal | Command |
 |---|---|
-| Analyse an APK (**online by default** for attribution) | `fxapk analyze app.apk --out out`; add `--offline` for no network |
+| Analyse an APK (**online by default** for attribution) | `fxapk analyze app.apk --out out`; add `--offline` for no network; add `--offline --with-offline-artifacts` to write `digest.json`, `provider-plan.json`, and eligible `letters/` drafts locally (never sent) |
 | Authorized online retention of HTTP redirects and responses (no JS execution) | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
-| Analyse saved HTML/JS/HAR (offline by default) | `fxapk analyze-web <dir> --out out`; `--online` enables attribution enrichment only |
+| Analyse saved HTML/JS/HAR (**passive attribution by default**, never fetches sample URLs) | `fxapk analyze-web <dir> --out out`; add `--offline` for no network |
 | Ingest a saved fxfetch task archive offline | `fxapk intake-fetch <ZIP> --fxfetch <trusted-local-CLI> --out <new-directory>`; optionally add `--review-manifest <manifest>` |
 | Review supplied targeted evidence | `fxapk evidence-review <manifest> --report <existing-report.json> --out <new-directory>`; `--report` is optional |
 | Authorized targeted DEX/JNI recovery | `fxapk recover-runtime <plan.json> --out <new-directory>`; explicitly select the original APK hash, device, PID and ranges |
@@ -69,7 +69,7 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 
     fxapk corpus cross-view-candidates runtime-report.json --corpus evidence-corpus --limit 10
 
-Use a redacted runtime report. The default does not open saved static reports. Use `--stored-reports` explicitly to read hash-bound local reports. MCP reads redacted summaries; it does not run PCAP review or corpus matching.
+Use a redacted runtime report. The default does not open saved static reports. Use `--stored-reports` explicitly to read hash-bound local reports. MCP reads redacted summaries; it does not run PCAP review or corpus matching. For an offline synthetic benchmark, run `python -m tools.bench_corpus_recall` (generates isolated synthetic fixtures in a temporary directory and prints JSON to stdout; reads no external corpus and makes no claim of real-world recall).
 
 ## Read file coverage gaps
 

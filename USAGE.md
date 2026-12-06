@@ -10,9 +10,9 @@
 
 | 想干什么 | 命令 |
 |---|---|
-| 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline` |
+| 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline`；离线同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿（仅落盘绝不发送）加 `--offline --with-offline-artifacts` |
 | 授权联网留存 HTTP 跳转与响应（不执行 JS） | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
-| 分析存下来的 HTML/JS/HAR（默认离线） | `fxapk analyze-web <目录> --out out`；`--online` 只开归属富化 |
+| 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；不联网加 `--offline` |
 | 接入已保存的 fxfetch 任务包（离线） | `fxapk intake-fetch <ZIP> --fxfetch <可信本机CLI> --out <新目录>`；可加 `--review-manifest <清单>` |
 | 复核已提供的定点证据 | `fxapk evidence-review <清单> --report <已有报告.json> --out <新目录>`；`--report` 可省略 |
 | 已授权的定点 DEX/JNI 恢复 | `fxapk recover-runtime <计划.json> --out <新目录>`；计划显式指定原 APK 哈希、设备、PID 和范围 |
@@ -69,7 +69,7 @@
 
     fxapk corpus cross-view-candidates runtime-report.json --corpus evidence-corpus --limit 10
 
-使用已脱敏的运行报告。默认不读保存的静态报告；显式指定`--stored-reports`才读取经哈希绑定的本地报告。MCP 只查已保存报告的脱敏摘要，不运行 PCAP 或语料匹配。
+使用已脱敏的运行报告。默认不读保存的静态报告；显式指定`--stored-reports`才读取经哈希绑定的本地报告。MCP 只查已保存报告的脱敏摘要，不运行 PCAP 或语料匹配。离线合成基准可运行 `python -m tools.bench_corpus_recall`（仅在临时目录生成合成夹具并向标准输出打印 JSON，不读取外部语料，不代表真实世界召回率）。
 
 ## 阅读文件覆盖缺口
 
