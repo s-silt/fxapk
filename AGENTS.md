@@ -50,7 +50,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 | 用户想要 | 执行 |
 |---|---|
-| 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网，`--offline` 关）→ `fxapk digest out/<名>.json` |
+| 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网，不联网加 `--offline`；常规被动静态含 JSON 默认独占写出伴生 `digest.json`/`provider-plan.json`/合格 `letters/`，加 `--no-companion` 关）→ `fxapk digest out/<名>.json` |
 | 一把梭 | `fxapk auto <apk> --fix --strict-case`（专用测试机已授权） |
 | 已有报告补富化 + 五层闭环 | `fxapk case close <report.json>`（partial=5、failed=6） |
 | 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标，`--offline` 显式离线） |
@@ -145,7 +145,7 @@ REA 插件默认关闭：即使已安装也不导入、不注册命令、不用�
 
 - `fxapk-ebpf` 默认关闭，仅显式设置 `FXAPK_ENABLE_EBPF=1` 才启用离线 ELF 静态偏移核验，不连接设备、不下发探针。
 
-- `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>`，经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 Hermes bytecode v89 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；仅产 host-only 静态候选（无运行时确认），不自动参与 APK 分析流水线。不发布到 PyPI，已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练就绪范围（尚未打标签正式发布）。细节见 `plugins/fxapk-hermes/README.md`。
+- `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>` 及 `analyze --offline --hermes auto|off|required`（默认 `off`）显式调用，经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 Hermes bytecode 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；仅产 host-only `derived-hermes` 静态候选元数据与 digest 投影（非运行时/闭环证据，不自动参与常规流水线）。不发布到 PyPI，细节见 `plugins/fxapk-hermes/README.md`。
 - `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。建议搭配同源核心；视图缺所需 API 或报告证据时不补造观测、不提升闭环。不发布到 PyPI，已纳入计划中的 2.2.0 GitHub Release 附件打包与无发布演练就绪范围（尚未打标签正式发布）。细节见 `plugins/fxapk-mcp/README.md`。
 
 ## 8. 环境准备

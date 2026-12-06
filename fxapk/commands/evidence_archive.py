@@ -189,7 +189,7 @@ def analyze_command(
         with materialize(f"{archive}::{member}", limit=1024**3) as sample:
             report_dir = out / "report"
             receipt = _process([sys.executable, "-m", "fxapk.cli", "analyze", str(sample),
-                                "--offline", "--fmt", "json,html", "--out", str(report_dir.resolve())],
+                                "--offline", "--no-companion", "--fmt", "json,html", "--out", str(report_dir.resolve())],
                                out / "analysis-process", time.monotonic() + timeout)
             receipt.update(identity, source_binding_verified=False, storage_integrity="verified")
             reports = list(report_dir.glob("*.json"))

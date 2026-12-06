@@ -20,7 +20,7 @@ fxapk digest out/app.json
 - **离线静态分析与摘要**：无需设备即可分析 APK、检查本机环境并输出低 token `digest`，保留来源、归属链与覆盖缺口。
 - **扩展证据与配套插件**：网页材料分析、无损证据归档、离线复核、离线回执链、授权设备采集及只读 MCP 投影等可选插件用法详见 [USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) 与配套指南。
 
-**2.5 新增：**`analyze --offline --with-offline-artifacts` 显式离线单次产出（同目录写出 `digest.json`、`provider-plan.json` 及合格 `letters/` 草稿，仅落盘绝不发送）；`analyze-web` 默认被动归属富化（`--offline` 关闭联网，`intake-fetch` 保持离线）；以及纯离线合成基准 `python -m tools.bench_corpus_recall`（不代表真实召回率）。详见[更新记录](CHANGELOG.md#250)。
+**2.5 新增：**`analyze` 在常规被动静态含 JSON 输出（含默认在线与 `--offline`，不新增联网）时默认以独占不覆盖方式同目录写出 `digest.json`、`provider-plan.json` 及合格 `letters/` 草稿（仅落盘绝不发送；`--no-companion` 可关闭并恢复单报告覆盖，`--with-offline-artifacts` 仍兼容且与之互斥）；显式 `--hermes auto|off|required`（仅 `--offline` 静态，默认 `off`）可经可选 `fxapk-hermes` 插件产出 host-only `hermes_analysis` 元数据与摘要投影；`analyze-web` 默认被动归属富化（`--offline` 关闭联网，`intake-fetch` 保持离线）；以及纯离线合成基准 `python -m tools.bench_corpus_recall`（不代表真实召回率）。详见[更新记录](CHANGELOG.md#250)。
 
 ## 文档入口
 

@@ -3,12 +3,11 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
-## Unreleased
-
 ## 2.5.0
 
 ### 离线单次分析与网页归属
-- `analyze` 新增可选参数 `--with-offline-artifacts`（须配合 `--offline` 且不得启用 `--dynamic`）：在纯离线静态分析成功后，以独占不覆盖方式在同一新输出目录额外写出 `digest.json`、`provider-plan.json` 及仅限合格条目的 `letters/` 调证文书草稿（仅落盘供人工复核，绝不发送）；不触发默认自动插件执行。
+- `analyze` 在常规被动静态模式（`--mode passive`、未启用 `--dynamic`，含默认在线与 `--offline`，不新增联网行为）且包含 `json` 输出格式时，默认以独占不覆盖方式在同一输出目录额外写出 `digest.json`、`provider-plan.json` 及仅限合格条目的 `letters/` 本地调证文书草稿（仅落盘，绝不发送）；新增 `--no-companion` 显式关闭默认伴生产物并保留传统单报告覆盖语义，与保留兼容的 `--with-offline-artifacts` 互斥（退出码 2）。主动（`authorized-active`）、动态（`--dynamic`）及无 JSON 输出的常规运行不新增产物；`intake-fetch` 与 `evidence analyze` 内部调用显式传 `--no-companion` 以保持既有单报告布局与绑定；不触发默认自动插件执行。
+- `analyze` 新增显式 `--hermes auto|off|required`（默认 `off`，仅限 `--offline` 且未启用 `--dynamic`）：经既定白名单插件发现边界调用已安装的 `fxapk-hermes`（`fxapk_hermes.plugin.inspect_local`，`python -I` 隔离进程与输出上限），通过既有 `BoundedApkZip` 边界校验并在独立临时目录有界读取常规 `.hbc` 成员（不执行字节码、不写回原 APK），仅产出 `report.meta.hermes_analysis`（`provenance="derived-hermes"`、host-only、非运行时/闭环证据、不自动联网）及对应 `digest.hermes_analysis` 投影；插件缺失时 `auto` 安全降级、`required` 保留报告并退出 4。
 - `analyze-web` 默认开启被动归属参考富化（`online=True`、强制 `mode=passive`），与 `analyze` 默认口径一致；`--offline` 继续完整关闭对外查询，绝不按样本内容主动跟进公网主机或启用默认主动模式，`intake-fetch` 等归档接入仍保持纯离线。
 
 ### 离线基准与发布清单

@@ -60,6 +60,7 @@ def test_verified_web_and_apk_route_to_distinct_reports(tmp_path, monkeypatch):
     assert result["state"] == "ok"
     assert commands[0][1] == "analyze-data"
     assert commands[1][1:4] == ["-m", "fxapk.cli", "analyze"]
+    assert "--offline" in commands[1] and "--no-companion" in commands[1]
     assert result["stages"][3]["report_path"] == "package-001/report/original.html"
     assert result["stages"][2]["state"] == "not_run"
     assert "explicit_review_manifest_required" in (tmp_path / "out/index.html").read_text(encoding="utf-8")

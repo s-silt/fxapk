@@ -278,7 +278,7 @@ def test_analyze_cleans_adb_on_exit(monkeypatch):
     with tempfile.NamedTemporaryFile(suffix=".apk", delete=False) as fh:
         apk = fh.name
 
-    res = runner.invoke(cli.app, ["analyze", apk, "--offline"])
+    res = runner.invoke(cli.app, ["analyze", apk, "--offline", "--no-companion"])
     assert res.exit_code == 0
     assert calls["n"] == 1  # 纯静态 analyze 也收（has_device 探测已可能起过 server）
 
@@ -318,7 +318,9 @@ def test_analyze_writes_evidence_manifest_and_sample_sha256(monkeypatch, tmp_pat
     apk.write_bytes(b"PK\x03\x04 fake apk bytes for fingerprint")
     expected_sha = hashlib.sha256(apk.read_bytes()).hexdigest()
 
-    res = runner.invoke(cli.app, ["analyze", str(apk), "--offline", "--out", str(tmp_path / "out")])
+    res = runner.invoke(
+        cli.app, ["analyze", str(apk), "--offline", "--no-companion", "--out", str(tmp_path / "out")]
+    )
     assert res.exit_code == 0
 
     rep = captured["report"]
@@ -1670,7 +1672,7 @@ def test_analyze_static_only_unaffected_by_preexisting_raw(
     apk = tmp_path / "runtime_report.apk"
     apk.write_bytes(b"PK\x03\x04 synthetic")
     res = runner.invoke(
-        cli.app, ["analyze", str(apk), "--offline", "--out", str(out)]
+        cli.app, ["analyze", str(apk), "--offline", "--no-companion", "--out", str(out)]
     )
 
     assert res.exit_code == 0

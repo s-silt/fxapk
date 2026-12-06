@@ -74,6 +74,7 @@ META_WRITE_CATEGORIES = {
     'config_probe_runs': 'coverage',
     'device_detected': 'coverage',
     'evidence_manifest': 'record',
+    'hermes_analysis': 'coverage',
     # 以下三个都与 pipeline 里的同名键同类别——同一个键两处归类不一致会被契约测试挡下
     # （本就该挡：消费方按类别决定怎么读它）。
     'mode': 'signal',
@@ -435,6 +436,13 @@ def analyze(
     flutter: str = typer.Option("auto", "--flutter", help="Flutter AOT: auto, off, required. Uses prepared local tools only."),
     flutter_toolchain: str | None = typer.Option(None, "--flutter-toolchain", help="Local Flutter toolchain JSON."),
     flutter_timeout: int = typer.Option(300, "--flutter-timeout", min=1, max=1800),
+    hermes: Annotated[
+        str,
+        typer.Option(
+            "--hermes",
+            help="Offline static Hermes bytecode (.hbc) inspection: auto, off, required (requires --offline and no --dynamic).",
+        ),
+    ] = "off",
     with_offline_artifacts: Annotated[
         bool,
         typer.Option(
@@ -445,6 +453,17 @@ def analyze(
             ),
         ),
     ] = False,
+    no_companion: Annotated[
+        bool,
+        typer.Option(
+            "--no-companion",
+            help=(
+                "禁用纯离线静态分析默认自动写出的伴生辅助产物（digest.json、"
+                "provider-plan.json 及合格调证文书草稿），保留传统单报告写出与覆盖语义。"
+                "与 --with-offline-artifacts 互斥。"
+            ),
+        ),
+    ] = False,
 ) -> None:
     """分析一个 APK 并产出报告。"""
     logging.basicConfig(
@@ -452,9 +471,25 @@ def analyze(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    if with_offline_artifacts and no_companion:
+        typer.echo(
+            "错误：--with-offline-artifacts 与 --no-companion 互斥，不能同时指定。",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
     if with_offline_artifacts and (online or dynamic):
         typer.echo(
             "错误：--with-offline-artifacts 仅支持纯离线静态分析（须配合 --offline 且不得启用 --dynamic）。",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if hermes not in {"auto", "off", "required"}:
+        raise typer.BadParameter("--hermes must be auto, off or required")
+    if hermes != "off" and (online or dynamic):
+        typer.echo(
+            "错误：--hermes 仅支持纯离线静态分析（须配合 --offline 且不得启用 --dynamic）。",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -580,6 +615,15 @@ def analyze(
         except Exception:
             logger.exception("[cli] 写入取证完整性元数据失败（已忽略，不影响报告产出）")
 
+        if hermes != "off":
+            from fxapk.commands.hermes_bridge import run_offline_hermes_analysis
+
+            report.meta["hermes_analysis"] = run_offline_hermes_analysis(
+                apk,
+                expected_sha256=report.meta.get("sample_sha256"),
+                split_input=split_input,
+            )
+
         # 设备探测：有在线设备则提示并写入 meta，便于报告/后续动态补全感知。
         device_detected = not split_input and device.has_device()
         if device_detected:
@@ -590,7 +634,13 @@ def analyze(
         base = report_base(str(apk), ctx.package_name or "")
 
         out_dir = Path(out)
-        offline_single_run = with_offline_artifacts
+        default_offline_companion = (
+            not dynamic
+            and mode == ANALYSIS_MODE_PASSIVE
+            and "json" in formats
+            and not no_companion
+        )
+        offline_single_run = with_offline_artifacts or default_offline_companion
         if offline_single_run:
             conflict_msg = _check_offline_single_run_out_dir(out_dir, formats, base)
             if conflict_msg is not None:
@@ -669,6 +719,10 @@ def analyze(
 
         if flutter == "required" and report.meta.get("flutter_analysis", {}).get("status") != "ok":
             typer.echo("Flutter analysis incomplete; retained other analysis results.", err=True)
+            raise typer.Exit(code=4)
+
+        if hermes == "required" and report.meta.get("hermes_analysis", {}).get("status") != "ok":
+            typer.echo("Hermes analysis incomplete; retained other analysis results.", err=True)
             raise typer.Exit(code=4)
 
         # --strict：所有工作（写报告 / 入账 / 动态）完成后，据完整度决定退出码，供 CI / Agent 判定。

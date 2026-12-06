@@ -1032,6 +1032,10 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
             "unresolved_indirect_calls": coverage.get("unresolved_indirect_calls"),
             "runtime_observed": False,
         }
+    from fxapk.commands.hermes_bridge import project_hermes_for_digest
+
+    if (hermes_view := project_hermes_for_digest(meta.get("hermes_analysis"))) is not None:
+        digest["hermes_analysis"] = hermes_view
     if native_handoff:
         digest["native_recovery"] = native_handoff
     if "web_observations" in meta:
