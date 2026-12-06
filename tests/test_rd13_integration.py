@@ -706,3 +706,78 @@ def test_pinned_corpus_uses_m1_presence_without_changing_candidate_projection(tm
     )
     assert new["candidates"] != old["candidates"]
     assert {**new, "candidates": []} == {**old, "candidates": []}
+
+
+@pytest.mark.parametrize(
+    ("order", "winner"),
+    [
+        (("old", "remote"), "remote"),
+        (("remote", "old"), "remote"),
+        (("remote", "legacy_conflict", "both"), None),
+        (("remote", "m1_only"), None),
+        (("remote", "empty"), "remote"),
+        (("empty", "remote"), "remote"),
+        (("remote", "firebase"), None),
+        (("firebase", "remote"), None),
+        (("remote", "firebase", "both"), "both"),
+        (("both", "firebase", "remote"), "both"),
+    ],
+)
+def test_pinned_corpus_selects_only_an_observed_maximum(tmp_path, order, winner):
+    from fxapk.core.corpus import bridge_cross_view_preview, report_relpath
+
+    root, runtime, manifest, write_manifest = _fixture(tmp_path.resolve())
+    entry = manifest.pop(0)
+    legacy = {"permissions": ["android.permission.READ_SMS"]}
+    remote = {"remote_config_candidate_count": 1, "remote_config_source_scope": "dex-strings"}
+    firebase = {"firebase": {"database_url": "https://config.example.test"}}
+    revisions = {
+        "old": legacy,
+        "remote": {**legacy, **remote},
+        "firebase": {**legacy, **firebase},
+        "both": {**legacy, **remote, **firebase},
+        "legacy_conflict": {**legacy, "uses_cleartext_traffic": False},
+        "m1_only": remote,
+        "empty": {},
+    }
+    vectors = {}
+    for index, name in enumerate(order):
+        digest = f"{index + 4:064x}"
+        report = {
+            "schema_version": "1.3",
+            "meta": {
+                "sample_sha256": entry["sample_sha256"],
+                "tool_version": entry["tool_version"],
+                "ruleset_digest": digest,
+                **revisions[name],
+            },
+        }
+        relpath = report_relpath(report)
+        path = root / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = json.dumps(report).encode()
+        path.write_bytes(raw)
+        manifest.append({
+            **entry, "ruleset_digest": digest, "report_path": relpath,
+            "report_bytes_sha256": hashlib.sha256(raw).hexdigest(),
+        })
+        vectors[name] = adapter.static_from_report(report)
+        if name == "empty":
+            assert vectors[name] == ()
+        elif name == "m1_only":
+            strict, presence = adapter.split_static_revision(vectors[name])
+            assert strict == () and presence
+    write_manifest()
+
+    result = bridge_cross_view_preview(root, runtime, use_stored_reports=True)
+    if winner is None:
+        assert result["status"] == "not_evaluated"
+        assert result["reason"] == "no_admitted_static_features"
+        assert result["candidates"] == []
+    else:
+        query = adapter.dynamic_from_report(json.loads(runtime.read_bytes()))
+        assert result["status"] == "evaluated"
+        assert result["candidates"] == adapter.retrieve(
+            adapter.load_policy(), [(entry["sample_sha256"], vectors[winner])],
+            query.features, limit=10,
+        )

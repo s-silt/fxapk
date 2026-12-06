@@ -341,6 +341,22 @@ def static_from_manifest(entry: dict) -> Sparse:
     return _view(out)
 
 
+_M1_PRESENCE_BITS = {column: 1 << index for index, column in enumerate(M1_STATIC_COLUMNS.values())}
+
+
+def split_static_revision(features: Sparse) -> tuple[Sparse, int]:
+    """Separate strictly compared lanes from positive-only M1 coverage."""
+    strict = []
+    presence = 0
+    for column, value in features:
+        bit = _M1_PRESENCE_BITS.get(column, 0) if value == 1 else 0
+        if bit:
+            presence |= bit
+        else:
+            strict.append((column, value))
+    return tuple(strict), presence
+
+
 def _one_key(pairs):
     result = {}
     for k, v in pairs:
