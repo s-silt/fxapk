@@ -13,6 +13,7 @@ import json
 import logging
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Annotated
 
 import click
 import typer
@@ -40,9 +41,13 @@ from fxapk.core.evidence_archive import Compression
 # analyze / analyze-web 共用的报告出口（re-export 保留 cli.<名> 属性面与 cli 命令的 patch 点）。
 from fxapk.commands._shared import (
     _VALID_FORMATS as _VALID_FORMATS,
+    _acquire_offline_single_run_lock as _acquire_offline_single_run_lock,
+    _check_offline_single_run_out_dir as _check_offline_single_run_out_dir,
     _exit_if_report_delivery_failed as _exit_if_report_delivery_failed,
     _parse_formats as _parse_formats,
     _print_summary as _print_summary,
+    _publish_offline_local_artifacts as _publish_offline_local_artifacts,
+    _release_offline_single_run_lock as _release_offline_single_run_lock,
     _write_reports as _write_reports,
     _write_sha256_sidecar as _write_sha256_sidecar,
 )
@@ -430,6 +435,16 @@ def analyze(
     flutter: str = typer.Option("auto", "--flutter", help="Flutter AOT: auto, off, required. Uses prepared local tools only."),
     flutter_toolchain: str | None = typer.Option(None, "--flutter-toolchain", help="Local Flutter toolchain JSON."),
     flutter_timeout: int = typer.Option(300, "--flutter-timeout", min=1, max=1800),
+    with_offline_artifacts: Annotated[
+        bool,
+        typer.Option(
+            "--with-offline-artifacts",
+            help=(
+                "在纯离线静态分析成功后，以独占不覆盖方式额外写出 digest.json、"
+                "provider-plan.json 及合格调证文书草稿（须配合 --offline 且不得启用 --dynamic）。"
+            ),
+        ),
+    ] = False,
 ) -> None:
     """分析一个 APK 并产出报告。"""
     logging.basicConfig(
@@ -437,9 +452,17 @@ def analyze(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    if with_offline_artifacts and (online or dynamic):
+        typer.echo(
+            "错误：--with-offline-artifacts 仅支持纯离线静态分析（须配合 --offline 且不得启用 --dynamic）。",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
     if dynamic:
         _require_single_apk(apk)
     _adb_owned: bool | None = None
+    offline_out_lock: Path | None = None
     try:
         formats = _parse_formats(fmt)
         _validate_mode(mode)
@@ -567,7 +590,22 @@ def analyze(
         base = report_base(str(apk), ctx.package_name or "")
 
         out_dir = Path(out)
-        out_dir.mkdir(parents=True, exist_ok=True)
+        offline_single_run = with_offline_artifacts
+        if offline_single_run:
+            conflict_msg = _check_offline_single_run_out_dir(out_dir, formats, base)
+            if conflict_msg is not None:
+                typer.echo(conflict_msg, err=True)
+                raise typer.Exit(code=2)
+            offline_out_lock, lock_error = _acquire_offline_single_run_lock(out_dir)
+            if lock_error is not None:
+                typer.echo(lock_error, err=True)
+                raise typer.Exit(code=2)
+            conflict_msg = _check_offline_single_run_out_dir(out_dir, formats, base)
+            if conflict_msg is not None:
+                typer.echo(conflict_msg, err=True)
+                raise typer.Exit(code=2)
+        else:
+            out_dir.mkdir(parents=True, exist_ok=True)
         if not (dynamic and device_detected):
             from fxapk.core.web_supplement_runtime import route_stripped_cdp
 
@@ -591,7 +629,20 @@ def analyze(
                 "请把 APK 改成别的文件名，或用 --out 换一个输出目录后重跑。"
             )
             raise typer.Exit(code=2)
-        deliveries: list[object] = [_write_reports(report, out_dir, formats, base)]
+        accepted_json_sink: list[tuple[dict[str, object], bytes]] = []
+        if offline_single_run:
+            deliveries: list[object] = [
+                _write_reports(
+                    report,
+                    out_dir,
+                    formats,
+                    base,
+                    exclusive=True,
+                    accepted_json_sink=accepted_json_sink,
+                )
+            ]
+        else:
+            deliveries = [_write_reports(report, out_dir, formats, base)]
 
         _print_summary(report)
 
@@ -613,7 +664,8 @@ def analyze(
                     delivery_sink=deliveries,
                 )
 
-        _exit_if_report_delivery_failed(combine_deliveries(deliveries))
+        combined_delivery = combine_deliveries(deliveries)
+        _exit_if_report_delivery_failed(combined_delivery)
 
         if flutter == "required" and report.meta.get("flutter_analysis", {}).get("status") != "ok":
             typer.echo("Flutter analysis incomplete; retained other analysis results.", err=True)
@@ -631,7 +683,23 @@ def analyze(
                     err=True,
                 )
                 raise typer.Exit(code=code)
+
+        if offline_single_run:
+            accepted_payload: dict[str, object] | None = None
+            accepted_bytes: bytes | None = None
+            if accepted_json_sink:
+                accepted_payload, accepted_bytes = accepted_json_sink[-1]
+            if not _publish_offline_local_artifacts(
+                report,
+                out_dir,
+                accepted_report_dict=accepted_payload,
+                accepted_report_bytes=accepted_bytes,
+            ):
+                typer.echo("离线单次运行产物写出未全部完成，未声明完整成功。", err=True)
+                raise typer.Exit(code=1)
     finally:
+        if offline_out_lock is not None:
+            _release_offline_single_run_lock(offline_out_lock)
         if _adb_owned is not None:
             _cleanup_adb_quiet(_adb_owned)
 
