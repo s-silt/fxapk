@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import socket
+import tempfile
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -247,3 +250,137 @@ def test_cli_main_default_args_stdout_only_and_no_network(
     assert "scheduling_budget_note" in payload["bounds"]
     assert payload["single_run"]["fixtures_planned"] == 2
     assert payload["single_run"]["fixtures_evaluated"] == 2
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinked tempdir O_NOFOLLOW regression")
+def test_benchmark_succeeds_when_tempdir_traverses_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_root = tmp_path.resolve(strict=True) / "real_tmp"
+    real_root.mkdir()
+    link_root = tmp_path / "symlink_tmp"
+    try:
+        link_root.symlink_to(real_root, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink unavailable: {exc}")
+
+    monkeypatch.setattr(tempfile, "tempdir", str(link_root))
+
+    result = bench.run_benchmark(ks=(1, 3, 5), include_single_run=True)
+
+    assert result["schema"] == bench.SCHEMA_VERSION
+    recall = result["candidate_recall"]
+    assert recall["aggregate"]["truncated"] is False
+    assert recall["aggregate"]["positives_planned"] == 3
+    assert recall["aggregate"]["positives_evaluated"] == 3
+    assert recall["aggregate"]["positives_missing"] == 0
+    assert recall["aggregate"]["negatives"]["not_admitted"] == 2
+    assert recall["families"]["negative_non_admitted"]["coverage"] == {
+        "planned": 2,
+        "evaluated": 0,
+        "unevaluated": 2,
+    }
+
+    single = result["single_run"]
+    assert single["truncated"] is False
+    assert single["fixtures_planned"] == 2
+    assert single["fixtures_evaluated"] == 2
+    assert single["aggregate"]["completeness_ratio"] == 1.0
+
+
+def test_candidate_recall_reads_production_corpus_id_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dev_hash = bench._synthetic_sha256("gallery_device_id_heldout")
+    im_hash = bench._synthetic_sha256("gallery_im_socket_heldout")
+    distractor_a = bench._synthetic_sha256("gallery_device_id_train")
+    distractor_b = bench._synthetic_sha256("gallery_im_socket_train")
+
+    fake_responses: dict[str, dict[str, Any]] = {
+        "query_device_id_heldout": {
+            "status": "evaluated",
+            "candidates": [
+                {"kind": "cross_view_candidate", "corpus_id": dev_hash, "cosine_ppm": 950_000},
+                {"kind": "cross_view_candidate", "corpus_id": distractor_a, "cosine_ppm": 600_000},
+            ],
+        },
+        "query_im_socket_heldout": {
+            "status": "evaluated",
+            "candidates": [
+                {"kind": "cross_view_candidate", "corpus_id": distractor_b, "cosine_ppm": 880_000},
+                {"kind": "cross_view_candidate", "corpus_id": im_hash, "cosine_ppm": 720_000},
+            ],
+        },
+        "query_sms_intercept_heldout": {
+            "status": "evaluated",
+            "candidates": [
+                {"kind": "cross_view_candidate", "corpus_id": distractor_a, "cosine_ppm": 510_000},
+            ],
+        },
+        "query_negative_conflicting_runtime": {
+            "status": "not_evaluated",
+            "reason": "conflicting_runtime_variant",
+            "candidates": [],
+        },
+        "query_negative_no_admitted_features": {
+            "status": "not_evaluated",
+            "reason": "no_admitted_runtime_features",
+            "candidates": [],
+        },
+    }
+
+    def _fake_preview(
+        corpus_root: Path,
+        query_path: Path,
+        *,
+        limit: int = 10,
+        use_stored_reports: bool = False,
+    ) -> dict[str, Any]:
+        del corpus_root, limit, use_stored_reports
+        return fake_responses[query_path.stem]
+
+    monkeypatch.setattr(bench.corpus_mod, "bridge_cross_view_preview", _fake_preview)
+
+    result = bench.run_candidate_recall_benchmark(ks=(1, 3, 5))
+    by_id = {row["fixture_id"]: row for row in result["queries"]}
+
+    assert by_id["query_device_id_heldout"]["rank"] == 1
+    assert by_id["query_device_id_heldout"]["candidates_returned"] == 2
+    assert by_id["query_device_id_heldout"]["hits_at_k"] == {"1": True, "3": True, "5": True}
+
+    assert by_id["query_im_socket_heldout"]["rank"] == 2
+    assert by_id["query_im_socket_heldout"]["candidates_returned"] == 2
+    assert by_id["query_im_socket_heldout"]["hits_at_k"] == {"1": False, "3": True, "5": True}
+
+    assert by_id["query_sms_intercept_heldout"]["rank"] is None
+    assert by_id["query_sms_intercept_heldout"]["candidates_returned"] == 1
+    assert by_id["query_sms_intercept_heldout"]["hits_at_k"] == {
+        "1": False,
+        "3": False,
+        "5": False,
+    }
+
+    for neg_id in ("query_negative_conflicting_runtime", "query_negative_no_admitted_features"):
+        assert by_id[neg_id]["status"] == "not_evaluated"
+        assert by_id[neg_id]["rank"] is None
+        assert by_id[neg_id]["candidates_returned"] == 0
+        assert by_id[neg_id]["hits_at_k"] == {"1": None, "3": None, "5": None}
+
+    agg = result["aggregate"]
+    assert agg["positives_planned"] == 3
+    assert agg["positives_evaluated"] == 3
+    assert agg["positives_missing"] == 0
+    assert agg["recall_at_k"]["1"] == {"hits": 1, "denominator": 3, "rate": round(1 / 3, 4)}
+    assert agg["recall_at_k"]["3"] == {"hits": 2, "denominator": 3, "rate": round(2 / 3, 4)}
+    assert agg["recall_at_k"]["5"] == {"hits": 2, "denominator": 3, "rate": round(2 / 3, 4)}
+
+    neg = result["families"]["negative_non_admitted"]
+    assert neg["negatives"] == {
+        "planned": 2,
+        "evaluated": 0,
+        "not_admitted": 2,
+        "pending_budget": 0,
+    }
+    for k in ("1", "3", "5"):
+        assert neg["recall_at_k"][k] == {"hits": 0, "denominator": 0, "rate": None}

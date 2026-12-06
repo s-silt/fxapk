@@ -407,7 +407,7 @@ def run_candidate_recall_benchmark(
     query_rows: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="fxapk-bench-recall-") as tmp:
-        tmp_path = Path(tmp)
+        tmp_path = Path(tmp).resolve(strict=True)
         active_corpus = tmp_path / "synthetic_corpus"
         active_corpus.mkdir(parents=True, exist_ok=True)
         for idx, report in enumerate(gallery_reports):
@@ -446,9 +446,9 @@ def run_candidate_recall_benchmark(
             raw_candidates = preview.get("candidates")
             candidates = raw_candidates if isinstance(raw_candidates, list) else []
             ranked_ids = [
-                str(item["sample_sha256"])
+                str(item["corpus_id"])
                 for item in candidates
-                if isinstance(item, dict) and isinstance(item.get("sample_sha256"), str)
+                if isinstance(item, dict) and isinstance(item.get("corpus_id"), str)
             ]
 
             rank: int | None = None
@@ -543,7 +543,7 @@ def run_single_run_benchmark(
     runs: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="fxapk-bench-single-") as tmp:
-        tmp_path = Path(tmp)
+        tmp_path = Path(tmp).resolve(strict=True)
         for idx, fixture in enumerate(fixtures):
             if time.perf_counter() - t_start >= bounded_budget:
                 truncated = True
