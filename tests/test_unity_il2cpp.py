@@ -125,7 +125,9 @@ def test_entrypoint_static_apk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, 
     _write_apk(sample, _metadata(29), dex=True)
     runner = CliRunner()
     output = tmp_path / "reports"
-    run = runner.invoke(app, ["analyze", str(sample), "--offline", "--out", str(output)])
+    run = runner.invoke(
+        app, ["analyze", str(sample), "--offline", "--no-companion", "--out", str(output)]
+    )
     assert run.exit_code == 0, run.output
     reports = list(output.glob("*.json"))
     assert len(reports) == 1

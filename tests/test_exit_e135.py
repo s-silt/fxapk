@@ -139,7 +139,8 @@ def test_analyze_json_oserror_is_not_success(
     monkeypatch.setattr("fxapk.report.json.dump", _boom)
     out = tmp_path / "out"
     result = runner.invoke(
-        cli.app, ["analyze", str(_apk(tmp_path)), "--offline", "--fmt", "json", "--out", str(out)]
+        cli.app,
+        ["analyze", str(_apk(tmp_path)), "--offline", "--no-companion", "--fmt", "json", "--out", str(out)],
     )
     assert result.exit_code == 1
     assert not (out / "synthetic.json").exists()
@@ -162,7 +163,17 @@ def test_analyze_html_success_does_not_cover_json_failure(
     out = tmp_path / "out"
     result = runner.invoke(
         cli.app,
-        ["analyze", str(_apk(tmp_path)), "--offline", "--fmt", "html,json", "--out", str(out), "--strict"],
+        [
+            "analyze",
+            str(_apk(tmp_path)),
+            "--offline",
+            "--no-companion",
+            "--fmt",
+            "html,json",
+            "--out",
+            str(out),
+            "--strict",
+        ],
     )
     assert result.exit_code == 1
     assert (out / "synthetic.html").is_file()
@@ -185,7 +196,8 @@ def test_analyze_partial_temp_keeps_old_json(
 
     monkeypatch.setattr("fxapk.core.atomic._write_text_to_stream", _partial)
     result = runner.invoke(
-        cli.app, ["analyze", str(_apk(tmp_path)), "--offline", "--fmt", "json", "--out", str(out)]
+        cli.app,
+        ["analyze", str(_apk(tmp_path)), "--offline", "--no-companion", "--fmt", "json", "--out", str(out)],
     )
     assert result.exit_code == 1
     assert target.read_bytes() == old

@@ -3065,8 +3065,9 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                     stage.update(state="running", reason_codes=[])
                     publish()
                     analyzer = [apk_exe] if fxapk is not None else [sys.executable, "-m", "fxapk.cli"]
-                    process = _process([*analyzer, "analyze", str(sample.resolve()), "--offline", "--fmt", "html,json",
-                                        "--out", str((directory / "report").resolve())], directory / "analyze-process", deadline)
+                    process = _process([*analyzer, "analyze", str(sample.resolve()), "--offline", "--no-companion",
+                                        "--fmt", "html,json", "--out", str((directory / "report").resolve())],
+                                       directory / "analyze-process", deadline)
                     stage.update(state=process["state"], reason_codes=process["reason_codes"], process=process)
                     if process["state"] == "ok":
                         report_raw = read_bytes(directory / "report" / "original.json")

@@ -710,13 +710,13 @@ def test_offline_analyze_releases_output_lock_on_ordinary_failure(tmp_path, monk
     assert (out_dir / "digest.json").is_file()
 
 
-def test_legacy_default_offline_analyze_emits_single_json_and_allows_overwrite(
+def test_no_companion_offline_analyze_emits_single_json_and_allows_overwrite(
     tmp_path, monkeypatch
 ):
     apk = tmp_path / "sample.apk"
     apk.write_bytes(b"synthetic input")
     out_dir = tmp_path / "legacy-offline"
-    report = _synthetic_report("test.sample", "sample.example.test")
+    report = _synthetic_report("test.sample", "sample.invalid")
 
     monkeypatch.setattr(cli, "load_apk", lambda *_a, **_kw: SimpleNamespace(package_name="test.sample"))
     monkeypatch.setattr(cli.device, "has_device", lambda: False)
@@ -724,7 +724,16 @@ def test_legacy_default_offline_analyze_emits_single_json_and_allows_overwrite(
     monkeypatch.setattr(pipeline, "run", lambda *_a: report)
 
     runner = CliRunner()
-    args = ["analyze", str(apk), "--fmt", "json", "--out", str(out_dir), "--offline"]
+    args = [
+        "analyze",
+        str(apk),
+        "--fmt",
+        "json",
+        "--out",
+        str(out_dir),
+        "--offline",
+        "--no-companion",
+    ]
     first = runner.invoke(cli.app, args)
     assert first.exit_code == 0, first.exception
     assert [p.name for p in sorted(out_dir.glob("*.json"))] == ["sample.json"]
@@ -760,11 +769,74 @@ def test_legacy_default_offline_analyze_emits_single_json_and_allows_overwrite(
         flutter="off",
         flutter_toolchain=None,
         flutter_timeout=300,
+        no_companion=True,
     )
     assert [p.name for p in sorted(direct_out.glob("*.json"))] == ["sample.json"]
     assert not (direct_out / "digest.json").exists()
     assert not (direct_out / "provider-plan.json").exists()
     assert not (direct_out / "letters").exists()
+
+
+def test_default_offline_static_analyze_publishes_companions_without_overwrite(
+    tmp_path, monkeypatch
+):
+    apk = tmp_path / "sample.apk"
+    apk.write_bytes(b"synthetic input")
+    out_dir = tmp_path / "default-offline"
+    report = _synthetic_report("test.sample", "api.invalid")
+
+    monkeypatch.setattr(cli, "load_apk", lambda *_a, **_kw: SimpleNamespace(package_name="test.sample"))
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    monkeypatch.setattr(pipeline, "run", lambda *_a: report)
+
+    runner = CliRunner()
+    args = ["analyze", str(apk), "--fmt", "json", "--out", str(out_dir), "--offline"]
+    first = runner.invoke(cli.app, args)
+    assert first.exit_code == 0, first.exception
+    canonical_bytes = (out_dir / "sample.json").read_bytes()
+    canonical = json.loads(canonical_bytes.decode("utf-8"))
+    assert json.loads((out_dir / "digest.json").read_text(encoding="utf-8")) == build_digest(
+        canonical, redact=True
+    )
+    plan = json.loads((out_dir / "provider-plan.json").read_text(encoding="utf-8"))
+    assert plan["source_report_sha256"] == hashlib.sha256(canonical_bytes).hexdigest()
+    assert plan["network_requests"] == 0
+    assert (out_dir / "letters" / "DOMAIN_api.invalid.md").is_file()
+    assert (out_dir / "letters" / "index.md").is_file()
+    assert not (out_dir / _OFFLINE_PUBLISH_LOCK_NAME).exists()
+
+    (out_dir / "digest.json").write_bytes(b"protected")
+    repeat = runner.invoke(cli.app, args)
+    assert repeat.exit_code == 2
+    assert (out_dir / "digest.json").read_bytes() == b"protected"
+
+
+def test_default_companion_skipped_for_non_json_active_and_dynamic_runs(
+    tmp_path, monkeypatch
+):
+    apk = tmp_path / "sample.apk"
+    apk.write_bytes(b"synthetic input")
+    report = _synthetic_report("test.sample", "api.invalid")
+
+    monkeypatch.setattr(cli, "load_apk", lambda *_a, **_kw: SimpleNamespace(package_name="test.sample"))
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    monkeypatch.setattr(pipeline, "run", lambda *_a: report)
+
+    runner = CliRunner()
+    cases = [
+        ("html-only", ["--fmt", "html", "--offline"]),
+        ("active-mode", ["--fmt", "json", "--offline", "--mode", "authorized-active"]),
+        ("dynamic-mode", ["--fmt", "json", "--offline", "--dynamic"]),
+    ]
+    for name, extra in cases:
+        out_dir = tmp_path / name
+        res = runner.invoke(cli.app, ["analyze", str(apk), "--out", str(out_dir), *extra])
+        assert res.exit_code == 0, (name, res.exception)
+        assert not (out_dir / "digest.json").exists(), name
+        assert not (out_dir / "provider-plan.json").exists(), name
+        assert not (out_dir / "letters").exists(), name
 
 
 def test_with_offline_artifacts_rejects_online_or_dynamic_before_analysis(tmp_path, monkeypatch):
@@ -802,3 +874,53 @@ def test_with_offline_artifacts_rejects_online_or_dynamic_before_analysis(tmp_pa
     assert dynamic_res.exit_code == 2
     assert touched == []
     assert not out_dir.exists()
+
+    mutual_res = runner.invoke(
+        cli.app,
+        [
+            "analyze",
+            str(apk),
+            "--out",
+            str(out_dir),
+            "--offline",
+            "--with-offline-artifacts",
+            "--no-companion",
+        ],
+    )
+    assert mutual_res.exit_code == 2
+    assert touched == []
+    assert not out_dir.exists()
+
+
+def test_default_offline_primary_json_oserror_exits_one_without_companions(
+    tmp_path, monkeypatch
+):
+    apk = tmp_path / "sample.apk"
+    apk.write_bytes(b"synthetic input")
+    out_dir = tmp_path / "primary-oserror"
+    report = _synthetic_report("test.sample", "api.invalid")
+
+    monkeypatch.setattr(cli, "load_apk", lambda *_a, **_kw: SimpleNamespace(package_name="test.sample"))
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    monkeypatch.setattr(pipeline, "run", lambda *_a: report)
+
+    real_create = core_atomic.atomic_create_bytes
+
+    def fail_primary_json(path, data):
+        if Path(path).name == "sample.json":
+            raise OSError("synthetic-primary-write-error")
+        return real_create(path, data)
+
+    monkeypatch.setattr(core_atomic, "atomic_create_bytes", fail_primary_json)
+
+    res = CliRunner().invoke(
+        cli.app,
+        ["analyze", str(apk), "--fmt", "json", "--out", str(out_dir), "--offline"],
+    )
+    assert res.exit_code == 1
+    assert not (out_dir / "sample.json").exists()
+    assert not (out_dir / "digest.json").exists()
+    assert not (out_dir / "provider-plan.json").exists()
+    assert not (out_dir / "letters").exists()
+    assert not (out_dir / _OFFLINE_PUBLISH_LOCK_NAME).exists()

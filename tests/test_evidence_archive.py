@@ -419,10 +419,17 @@ def test_archive_analysis_failure_keeps_process_reason(tmp_path, monkeypatch):
     (root / "sample.apk").write_bytes(b"synthetic invalid apk")
     archive = tmp_path / "source.zip"
     pack(root, archive)
-    monkeypatch.setattr(fetch_intake, "_process", lambda *a, **k: {"state": "failed", "reason_codes": ["subprocess_timeout"]})
+    observed: list[list[str]] = []
+
+    def fake_process(command, *a, **k):
+        observed.append(list(command))
+        return {"state": "failed", "reason_codes": ["subprocess_timeout"]}
+
+    monkeypatch.setattr(fetch_intake, "_process", fake_process)
     out = tmp_path / "out"
     result = CliRunner().invoke(app, ["evidence", "analyze", str(archive), "--member", "sample.apk", "--out", str(out)])
     assert result.exit_code == 6
+    assert observed and "--offline" in observed[0] and "--no-companion" in observed[0]
     receipt = json.loads((out / "archive-analysis.json").read_text())
     assert "subprocess_timeout" in receipt["reason_codes"] and "archive_analysis_report_missing" in receipt["reason_codes"]
 

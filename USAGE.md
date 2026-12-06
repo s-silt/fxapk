@@ -10,7 +10,7 @@
 
 | 想干什么 | 命令 |
 |---|---|
-| 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline`；离线同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿（仅落盘绝不发送）加 `--offline --with-offline-artifacts` |
+| 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline`（被动静态分析含 JSON 输出时默认以独占不覆盖方式同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿，仅落盘绝不发送；加 `--no-companion` 关闭默认伴生产物并恢复传统单报告覆盖语义；`--with-offline-artifacts` 仍可用且与 `--no-companion` 互斥） |
 | 授权联网留存 HTTP 跳转与响应（不执行 JS） | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
 | 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；不联网加 `--offline` |
 | 接入已保存的 fxfetch 任务包（离线） | `fxapk intake-fetch <ZIP> --fxfetch <可信本机CLI> --out <新目录>`；可加 `--review-manifest <清单>` |

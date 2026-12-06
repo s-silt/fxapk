@@ -1,0 +1,353 @@
+"""Synthetic tests for bounded offline --hermes CLI bridge and digest projection."""
+
+from __future__ import annotations
+
+import hashlib
+import stat
+import sys
+import types
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+from fxapk import cli
+from fxapk.commands import hermes_bridge
+from fxapk.core.models import Report
+from fxapk.report.digest import build_digest
+
+runner = CliRunner()
+
+
+def _make_zip(path: Path, entries: list[tuple[str, bytes, int | None]]) -> Path:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data, ext_attr in entries:
+            info = zipfile.ZipInfo(name)
+            if ext_attr is not None:
+                info.external_attr = ext_attr
+            zf.writestr(info, data)
+    return path
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _install_fake_hermes_plugin(
+    monkeypatch: pytest.MonkeyPatch,
+    inspector: Any,
+) -> None:
+    fake_mod = types.ModuleType("fxapk_hermes.plugin")
+    fake_mod.inspect_local = inspector  # type: ignore[attr-defined]
+
+    class _FakePlugin:
+        name = "hermes"
+        api_version = "1"
+
+        def register_cli(self, parent: Any) -> None:
+            del parent
+
+    _FakePlugin.__module__ = "fxapk_hermes.plugin"
+    monkeypatch.setitem(sys.modules, "fxapk_hermes.plugin", fake_mod)
+    monkeypatch.setattr(
+        hermes_bridge,
+        "discover_plugins",
+        lambda names=None: ([_FakePlugin()], [{"name": "hermes", "status": "ok", "reason": ""}]),
+    )
+
+
+def test_hermes_bridge_no_hbc_members(tmp_path: Path) -> None:
+    apk = _make_zip(tmp_path / "sample.apk", [("assets/readme.txt", b"hello", None)])
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "skipped"
+    assert receipt["reason"] == "no_hbc_members"
+    assert receipt["provenance"] == "derived-hermes"
+    assert receipt["host_only"] is True
+    assert receipt["runtime_observed"] is False
+    assert receipt["closure_evidence"] is False
+    assert receipt["host_candidates"] == []
+
+
+def test_hermes_bridge_missing_plugin_is_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apk = _make_zip(tmp_path / "sample.apk", [("assets/index.android.hbc", b"\x00" * 32, None)])
+    monkeypatch.setattr(hermes_bridge, "discover_plugins", lambda names=None: ([], []))
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "unavailable"
+    assert receipt["reason"] == "hermes_plugin_unavailable"
+    assert receipt["member_count"] == 1
+    assert receipt["host_candidates"] == []
+    assert receipt["runtime_observed"] is False
+    assert receipt["closure_evidence"] is False
+
+
+def test_hermes_bridge_success_and_digest_projection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apk = _make_zip(
+        tmp_path / "sample.apk",
+        [("assets/index.android.hbc", b"synthetic-hbc-bytes", None)],
+    )
+    seen_paths: list[Path] = []
+
+    def _fake_inspect(path: Path, *, timeout: int = 30) -> dict[str, Any]:
+        del timeout
+        seen_paths.append(path)
+        assert path.is_file()
+        assert path.parent != apk.parent
+        return {
+            "status": "ok",
+            "coverage_gap": None,
+            "endpoint_candidates": ["api.example.invalid", "192.0.2.10"],
+        }
+
+    _install_fake_hermes_plugin(monkeypatch, _fake_inspect)
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+
+    assert receipt["status"] == "ok"
+    assert receipt["provenance"] == "derived-hermes"
+    assert receipt["host_only"] is True
+    assert receipt["runtime_observed"] is False
+    assert receipt["closure_evidence"] is False
+    assert receipt["host_candidates"] == ["192.0.2.10", "api.example.invalid"]
+    assert len(seen_paths) == 1
+    assert not seen_paths[0].exists()  # temp scratch directory cleaned up
+
+    digest = build_digest({
+        "package_name": "com.example.synthetic",
+        "meta": {"hermes_analysis": receipt},
+        "endpoints": [],
+        "leads": [],
+        "findings": [],
+    })
+    assert digest["hermes_analysis"] == {
+        "status": "ok",
+        "reason": "",
+        "provenance": "derived-hermes",
+        "host_only": True,
+        "runtime_observed": False,
+        "closure_evidence": False,
+        "member_count": 1,
+        "inspected_count": 1,
+        "skipped_count": 0,
+        "host_candidate_count": 2,
+        "coverage_gaps": [],
+    }
+    assert "host_candidates" not in digest["hermes_analysis"]
+    assert "inspected_members" not in digest["hermes_analysis"]
+    assert "skipped_members" not in digest["hermes_analysis"]
+
+
+def test_hermes_bridge_sha256_mismatch_or_missing_never_invokes_inspector(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apk = _make_zip(
+        tmp_path / "sample.apk",
+        [("assets/index.android.hbc", b"synthetic-hbc-bytes", None)],
+    )
+    called = False
+
+    def _fail_if_called(path: Path, *, timeout: int = 30) -> dict[str, Any]:
+        nonlocal called
+        del path, timeout
+        called = True
+        raise AssertionError("inspector must not be invoked on missing or mismatched sha256")
+
+    _install_fake_hermes_plugin(monkeypatch, _fail_if_called)
+
+    missing_receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=None)
+    assert missing_receipt["status"] == "failed"
+    assert missing_receipt["reason"] == "sample_sha256_missing_or_invalid"
+    assert missing_receipt["coverage_gaps"] == ["sample_sha256_missing_or_invalid"]
+    assert missing_receipt["host_candidates"] == []
+
+    wrong_sha = "0" * 64 if _sha256(apk) != "0" * 64 else "f" * 64
+    mismatch_receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=wrong_sha)
+    assert mismatch_receipt["status"] == "failed"
+    assert mismatch_receipt["reason"] == "sample_sha256_mismatch"
+    assert mismatch_receipt["coverage_gaps"] == ["sample_sha256_mismatch"]
+    assert mismatch_receipt["host_candidates"] == []
+    assert called is False
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected_reason"),
+    [
+        (
+            [
+                ("assets/index.hbc", b"a", None),
+                ("assets/index.hbc", b"b", None),
+            ],
+            "apk_zip_duplicate_member",
+        ),
+        (
+            [("../escape.hbc", b"a", None)],
+            "archive_member_path_invalid",
+        ),
+        (
+            [("assets/link.hbc", b"target", (stat.S_IFLNK | 0o777) << 16)],
+            "apk_zip_unsupported_member_type",
+        ),
+    ],
+)
+def test_hermes_bridge_rejects_unsafe_zip_members(
+    tmp_path: Path,
+    entries: list[tuple[str, bytes, int | None]],
+    expected_reason: str,
+) -> None:
+    apk = _make_zip(tmp_path / "unsafe.apk", entries)
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "failed"
+    assert receipt["reason"] == expected_reason
+    assert receipt["host_candidates"] == []
+
+
+def test_hermes_bridge_bounds_member_count_and_size(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hermes_bridge, "MAX_HBC_MEMBERS", 2)
+    monkeypatch.setattr(hermes_bridge, "MAX_HBC_MEMBER_BYTES", 16)
+    apk = _make_zip(
+        tmp_path / "bounded.apk",
+        [
+            ("assets/a.hbc", b"0123456789", None),
+            ("assets/b.hbc", b"0123456789abcdef0", None),  # oversize (>16)
+            ("assets/c.hbc", b"0123456789", None),
+            ("assets/d.hbc", b"0123456789", None),  # over member cap
+        ],
+    )
+
+    def _fake_inspect(path: Path, *, timeout: int = 30) -> dict[str, Any]:
+        del path, timeout
+        return {
+            "status": "ok",
+            "coverage_gap": None,
+            "endpoint_candidates": ["cdn.example.invalid"],
+        }
+
+    _install_fake_hermes_plugin(monkeypatch, _fake_inspect)
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "partial"
+    assert receipt["member_count"] == 4
+    assert len(receipt["inspected_members"]) == 2
+    assert "hbc_member_oversize" in receipt["coverage_gaps"]
+    assert "hbc_member_limit_exceeded" in receipt["coverage_gaps"]
+    assert receipt["host_candidates"] == ["cdn.example.invalid"]
+
+
+def test_cli_hermes_flag_rejects_online_and_dynamic(tmp_path: Path) -> None:
+    apk = _make_zip(tmp_path / "sample.apk", [("assets/index.hbc", b"abc", None)])
+    res_online = runner.invoke(
+        cli.app,
+        ["analyze", str(apk), "--online", "--hermes", "auto", "--out", str(tmp_path / "out1")],
+    )
+    assert res_online.exit_code == 2
+
+    res_dynamic = runner.invoke(
+        cli.app,
+        [
+            "analyze",
+            str(apk),
+            "--offline",
+            "--dynamic",
+            "--hermes",
+            "auto",
+            "--out",
+            str(tmp_path / "out2"),
+        ],
+    )
+    assert res_dynamic.exit_code == 2
+
+
+def test_cli_hermes_required_exits_4_and_retains_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apk = _make_zip(tmp_path / "sample.apk", [("assets/index.hbc", b"abc", None)])
+    out_dir = tmp_path / "out"
+    apk_sha256 = _sha256(apk)
+
+    class _FakeCtx:
+        package_name = "com.example.synthetic"
+        sample_sha256 = apk_sha256
+        main_dex_report: dict[str, Any] = {}
+        extra_dex_report = None
+
+    monkeypatch.setattr(cli, "load_apk", lambda *args, **kwargs: _FakeCtx())
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+
+    from fxapk.core import pipeline
+
+    monkeypatch.setattr(
+        pipeline,
+        "run",
+        lambda ctx, cfg: Report(
+            package_name=ctx.package_name,
+            meta={},
+            leads=[],
+            endpoints=[],
+            findings=[],
+            analyzer_status=[],
+        ),
+    )
+    monkeypatch.setattr(hermes_bridge, "discover_plugins", lambda names=None: ([], []))
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "analyze",
+            str(apk),
+            "--offline",
+            "--no-companion",
+            "--fmt",
+            "json",
+            "--hermes",
+            "required",
+            "--out",
+            str(out_dir),
+        ],
+    )
+    assert result.exit_code == 4
+    assert (out_dir / "sample.json").is_file()
+
+
+def test_hermes_digest_projection_excludes_spoofed_literals_and_bounds_counts() -> None:
+    fake_domain = "spoofed.example.invalid"
+    doc_ip = "198.51.100.42"
+    spoofed_member = "assets/secret.example.invalid.hbc"
+
+    projected = hermes_bridge.project_hermes_for_digest({
+        "status": "partial",
+        "reason": fake_domain,
+        "member_count": hermes_bridge.MAX_APK_MEMBERS + 50,
+        "inspected_members": [{"member": spoofed_member}] * (hermes_bridge.MAX_HBC_MEMBERS + 5),
+        "skipped_members": [spoofed_member] * (hermes_bridge.MAX_SKIPPED_MEMBERS + 5),
+        "host_candidates": [fake_domain, doc_ip] * (hermes_bridge.MAX_HOST_CANDIDATES + 5),
+        "coverage_gaps": [
+            fake_domain,
+            doc_ip,
+            "hbc_member_oversize",
+            *(["unknown_custom_code"] * (hermes_bridge.MAX_COVERAGE_GAPS + 10)),
+        ],
+    })
+    assert projected is not None
+    assert projected["status"] == "partial"
+    assert projected["reason"] == "hermes_redacted_code"
+    assert projected["coverage_gaps"] == ["hermes_redacted_code", "hbc_member_oversize"]
+    assert projected["member_count"] == hermes_bridge.MAX_APK_MEMBERS
+    assert projected["inspected_count"] == hermes_bridge.MAX_HBC_MEMBERS
+    assert projected["skipped_count"] == hermes_bridge.MAX_SKIPPED_MEMBERS
+    assert projected["host_candidate_count"] == hermes_bridge.MAX_HOST_CANDIDATES
+
+    rendered = repr(projected)
+    assert fake_domain not in rendered
+    assert doc_ip not in rendered
+    assert spoofed_member not in rendered

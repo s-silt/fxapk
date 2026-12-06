@@ -10,7 +10,7 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 
 | Goal | Command |
 |---|---|
-| Analyse an APK (**online by default** for attribution) | `fxapk analyze app.apk --out out`; add `--offline` for no network; add `--offline --with-offline-artifacts` to write `digest.json`, `provider-plan.json`, and eligible `letters/` drafts locally (never sent) |
+| Analyse an APK (**online by default** for attribution) | `fxapk analyze app.apk --out out`; add `--offline` for no network (passive static analysis with JSON output now writes `digest.json`, `provider-plan.json`, and eligible `letters/` drafts locally by default without overwriting and never sent; add `--no-companion` to disable default companion outputs and restore legacy single-report overwrite semantics; `--with-offline-artifacts` remains supported and is mutually exclusive with `--no-companion`) |
 | Authorized online retention of HTTP redirects and responses (no JS execution) | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
 | Analyse saved HTML/JS/HAR (**passive attribution by default**, never fetches sample URLs) | `fxapk analyze-web <dir> --out out`; add `--offline` for no network |
 | Ingest a saved fxfetch task archive offline | `fxapk intake-fetch <ZIP> --fxfetch <trusted-local-CLI> --out <new-directory>`; optionally add `--review-manifest <manifest>` |
