@@ -635,8 +635,7 @@ def analyze(
 
         out_dir = Path(out)
         default_offline_companion = (
-            not online
-            and not dynamic
+            not dynamic
             and mode == ANALYSIS_MODE_PASSIVE
             and "json" in formats
             and not no_companion

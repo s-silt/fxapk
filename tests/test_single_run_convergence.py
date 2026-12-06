@@ -49,7 +49,10 @@ def test_offline_analyze_publishes_redacted_digest_without_replacing_files(tmp_p
     assert runner.invoke(
         cli.app, ["analyze", str(apk), "--fmt", "json", "--out", str(out_online)]
     ).exit_code == 0
-    assert not (out_online / "digest.json").exists()
+    online_canonical = json.loads((out_online / "sample.json").read_text(encoding="utf-8"))
+    assert json.loads((out_online / "digest.json").read_text(encoding="utf-8")) == build_digest(
+        online_canonical, redact=True
+    )
 
     args = [
         "analyze",
@@ -119,8 +122,9 @@ def test_offline_analyze_publishes_provider_plan_and_eligible_letters_without_ov
     assert runner.invoke(
         cli.app, ["analyze", str(apk), "--fmt", "json", "--out", str(out_online)]
     ).exit_code == 0
-    assert not (out_online / "provider-plan.json").exists()
-    assert not (out_online / "letters").exists()
+    assert (out_online / "provider-plan.json").is_file()
+    assert (out_online / "letters" / "DOMAIN_api.example.test.md").is_file()
+    assert (out_online / "letters" / "index.md").is_file()
 
     args = [
         "analyze",
@@ -810,6 +814,49 @@ def test_default_offline_static_analyze_publishes_companions_without_overwrite(
     repeat = runner.invoke(cli.app, args)
     assert repeat.exit_code == 2
     assert (out_dir / "digest.json").read_bytes() == b"protected"
+
+
+def test_default_online_static_analyze_publishes_companions_without_overwrite(
+    tmp_path, monkeypatch
+):
+    apk = tmp_path / "sample.apk"
+    apk.write_bytes(b"synthetic input")
+    out_dir = tmp_path / "default-online"
+    report = _synthetic_report("test.sample", "api.invalid")
+
+    monkeypatch.setattr(cli, "load_apk", lambda *_a, **_kw: SimpleNamespace(package_name="test.sample"))
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    monkeypatch.setattr(pipeline, "run", lambda *_a: report)
+
+    runner = CliRunner()
+    args = ["analyze", str(apk), "--fmt", "json", "--out", str(out_dir)]
+    first = runner.invoke(cli.app, args)
+    assert first.exit_code == 0, first.exception
+    canonical_bytes = (out_dir / "sample.json").read_bytes()
+    canonical = json.loads(canonical_bytes.decode("utf-8"))
+    assert json.loads((out_dir / "digest.json").read_text(encoding="utf-8")) == build_digest(
+        canonical, redact=True
+    )
+    plan = json.loads((out_dir / "provider-plan.json").read_text(encoding="utf-8"))
+    assert plan["source_report_sha256"] == hashlib.sha256(canonical_bytes).hexdigest()
+    assert plan["network_requests"] == 0
+    assert (out_dir / "letters" / "DOMAIN_api.invalid.md").is_file()
+    assert (out_dir / "letters" / "index.md").is_file()
+    assert not (out_dir / _OFFLINE_PUBLISH_LOCK_NAME).exists()
+
+    (out_dir / "digest.json").write_bytes(b"protected")
+    repeat = runner.invoke(cli.app, args)
+    assert repeat.exit_code == 2
+    assert (out_dir / "digest.json").read_bytes() == b"protected"
+
+    opt_out_dir = tmp_path / "default-online-no-companion"
+    opt_out = runner.invoke(cli.app, [*args[:-1], str(opt_out_dir), "--no-companion"])
+    assert opt_out.exit_code == 0, opt_out.exception
+    assert (opt_out_dir / "sample.json").is_file()
+    assert not (opt_out_dir / "digest.json").exists()
+    assert not (opt_out_dir / "provider-plan.json").exists()
+    assert not (opt_out_dir / "letters").exists()
 
 
 def test_default_companion_skipped_for_non_json_active_and_dynamic_runs(

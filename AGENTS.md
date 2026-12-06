@@ -50,7 +50,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 | 用户想要 | 执行 |
 |---|---|
-| 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网；`--offline` 被动静态含 JSON 默认独占写出伴生 `digest.json`/`provider-plan.json`/合格 `letters/`，加 `--no-companion` 关）→ `fxapk digest out/<名>.json` |
+| 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网，不联网加 `--offline`；常规被动静态含 JSON 默认独占写出伴生 `digest.json`/`provider-plan.json`/合格 `letters/`，加 `--no-companion` 关）→ `fxapk digest out/<名>.json` |
 | 一把梭 | `fxapk auto <apk> --fix --strict-case`（专用测试机已授权） |
 | 已有报告补富化 + 五层闭环 | `fxapk case close <report.json>`（partial=5、failed=6） |
 | 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标，`--offline` 显式离线） |
