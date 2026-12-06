@@ -14,7 +14,11 @@ from functools import lru_cache
 from math import isqrt
 from unicodedata import normalize
 
+from fxapk.core._m1_static_features import STATIC_SLOTS, hermes_present, static_presence
+
 SCHEMA = "fxapk.bridge.report_feature_adapter.v1"
+# Frozen M1 columns are unused by the old static adapter, not the dynamic tower.
+M1_STATIC_COLUMNS = {name: column for column, name in enumerate((*STATIC_SLOTS, "hermes_ok"), 32)}
 _HASH = re.compile(r"[0-9a-f]{64}")
 _REPORT_VERSIONS = ("1.0", "1.1", "1.2", "1.3")
 _VIEW_VARIANTS = ("original-runtime", "modified-runtime")
@@ -321,6 +325,11 @@ def static_from_report(report: dict) -> Sparse:
     # The top-level primary is already the first member of recipes.
     for row in _rows(recipe["recipes"]) if "recipes" in recipe else (recipe,):
         _recipe(out, _object(row))
+    for name, present in zip(STATIC_SLOTS, static_presence(meta), strict=True):
+        if present is True:
+            out[M1_STATIC_COLUMNS[name]] = 1
+    if hermes_present(meta.get("hermes_analysis")):
+        out[M1_STATIC_COLUMNS["hermes_ok"]] = 1
     return _view(out)
 
 
@@ -437,7 +446,7 @@ def dynamic_from_report(report: dict) -> DynamicView:
 
 SCHEMA_MODEL = "fxapk.bridge_dual_tower_int16.v1"
 MODEL_FILE = "bridge_dual_tower_int16.v1.json"
-MODEL_SHA256 = "5e60eb61c1cd34a3db13656c985f5abfe958cccc09073a32a80da5021f9e3e8c"
+MODEL_SHA256 = "c879aa0920dd12abb79b5d44985189e1c05cdd12716a2d815f11e990d167aa25"
 _MODEL_MAX_BYTES = 64 * 1024
 INPUT_DIM = 96
 DIM = 128

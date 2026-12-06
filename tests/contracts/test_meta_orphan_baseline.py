@@ -67,7 +67,9 @@ def test_baseline_file_is_wellformed_and_nonvacuous() -> None:
     #   109 → 108：visibility 的 native observed coverage 读取 native_files_scanned，该字段有了生产消费方。
     #   108 → 104：BRIDGE 的离线候选投影实际读取 runtime_sensitive_apis（动态侧），
     #              以及 sdk_categories、self_hosted_im_fingerprints、sensitive_apis（静态侧）。
-    assert total == 104, f"三类存量应守恒为 104，实际 {total}"
+    #   104 → 101：RD13 静态排序消费 firebase 与 remote_config_candidate_count /
+    #              remote_config_source_scope，只写入冻结的存在性槽位。
+    assert total == 101, f"三类存量应守恒为 101，实际 {total}"
     for category, group in baseline.items():
         for key, files in group.items():
             assert key, f"{category} 基线里有空键"

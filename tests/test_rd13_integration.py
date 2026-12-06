@@ -548,3 +548,161 @@ def test_query_rejects_nonfinite_duplicate_and_non_regular_files(tmp_path):
         bridge_cross_view_preview(root, runtime)
     with pytest.raises((OSError, ValueError, RuntimeError)):
         bridge_cross_view_preview(root, root)
+
+def _m1_meta():
+    return {
+        "unity_il2cpp": {
+            "basis": "derived_static", "status": "parsed", "version": 29,
+            "literal_count": 3, "literal_data_bytes": 40,
+        },
+        "hybrid_container": {
+            "basis": "derived_static",
+            "observations": [
+                {"framework": "capacitor", "marker": "capacitor_config", "status": "parsed"},
+                {"framework": "cocos", "marker": "cocos_settings", "status": "parsed"},
+                {"framework": "cocos", "marker": "cocos_script_container", "status": "path_only"},
+            ],
+        },
+        "main_dex_visibility": {"split_bundle": {
+            "input_kind": "apks", "outer_metadata_used_for_identity": False,
+            "manifest_view": "static_declarations_not_install_merge", "verified_min_sdk": 24,
+            "verified_signer_sha256": "a" * 64, "common_signature_schemes": ["v2"],
+            "members": [
+                {"split_id": "", "sha256": "b" * 64},
+                {"split_id": "config.en", "sha256": "c" * 64},
+            ],
+        }},
+        "cloaking_fence": {
+            "basis": "derived_static", "scan_capped": False,
+            "indicators_by_source": {"packaged_dex": ["sim", "locale", "vpn", "invite"]},
+        },
+        "firebase": {"database_url": "https://config.example.test"},
+        "remote_config_candidate_count": 7,
+        "remote_config_source_scope": "dex-strings",
+        "hermes_analysis": {
+            "status": "ok", "reason": "", "provenance": "derived-hermes",
+            "host_only": True, "runtime_observed": False, "closure_evidence": False,
+            "coverage_gaps": [], "skipped_members": [], "member_count": 1,
+            "inspected_members": [{"status": "ok", "coverage_gap": None}],
+        },
+    }
+
+
+def test_frozen_m1_columns_and_qualification_explanations():
+    from fxapk.core._m1_static_features import HERMES_QUALIFIER, QUALIFIERS
+
+    expected_names = (
+        "unity_metadata_parsed", "unity_business", "capacitor_parsed", "cocos_parsed",
+        "cocos_path_only", "verified_split", "guard_sim", "guard_locale", "guard_vpn",
+        "guard_invite", "public_config_firebase", "public_config_candidate", "hermes_ok",
+    )
+    assert adapter.M1_STATIC_COLUMNS == dict(zip(expected_names, range(32, 45), strict=True))
+    meta = _m1_meta()
+    report = {"schema_version": "1.3", "meta": meta}
+    features = adapter.static_from_report(report)
+    assert features == tuple((col, 1) for col in range(32, 45) if col != 33)
+    assert adapter.static_from_report(json.loads(json.dumps(report))) == features
+    assert adapter.static_from_manifest(meta) == ()
+    assert adapter.dynamic_from_report(report) == adapter.dynamic_from_report({})
+    explanations = {**QUALIFIERS, "hermes_ok": HERMES_QUALIFIER}
+    assert tuple(explanations) == expected_names
+    assert "unavailable" in explanations["unity_business"]
+    assert "not a branch" in explanations["guard_vpn"]
+    assert "path only, not parsed" in explanations["cocos_path_only"]
+    assert "host-only" in explanations["hermes_ok"]
+    assert "config.example.test" not in repr(explanations)
+
+
+def test_old_report_and_malformed_m1_receipts_have_identical_features_and_scores():
+    old = {
+        "meta": {"permissions": ["android.permission.READ_SMS"]},
+        "endpoints": [_pcap()],
+    }
+    meta = _m1_meta()
+    meta["unity_il2cpp"]["literal_count"] = True
+    meta["hybrid_container"]["observations"][0]["status"] = "path_only"
+    meta["main_dex_visibility"]["split_bundle"]["members"].pop(0)
+    meta["cloaking_fence"]["indicators_by_source"] = {"supplied_dex": ["sim"]}
+    meta["firebase"] = {"database_url": "[REDACTED]"}
+    meta["remote_config_candidate_count"] = True
+    meta["hermes_analysis"]["inspected_members"][0]["coverage_gap"] = "missing"
+    malformed = {**old, "meta": {**old["meta"], **meta}}
+    policy = adapter.load_policy()
+    query = adapter.dynamic_from_report(old)
+    assert adapter.dynamic_from_report(malformed) == query
+    legacy = adapter.static_from_report(old)
+    assert adapter.static_from_report(malformed) == legacy == ((18, 1),)
+    ident = "a" * 64
+    assert adapter.retrieve(policy, [(ident, legacy)], query.features, limit=1) == adapter.retrieve(
+        policy, [(ident, adapter.static_from_report(malformed))], query.features, limit=1,
+    )
+
+
+def test_selected_model_canonical_serialization_and_native_loader(monkeypatch):
+    def canonical(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+    raw = files("fxapk").joinpath("rules", adapter.MODEL_FILE).read_bytes()
+    model = json.loads(raw)
+    assert raw == canonical(model) + b"\n"
+    assert len(raw) == 8094
+    assert hashlib.sha256(raw).hexdigest() == (
+        "c879aa0920dd12abb79b5d44985189e1c05cdd12716a2d815f11e990d167aa25"
+    )
+    body = {"schema": model["schema"], "data": model["data"]}
+    assert hashlib.sha256(canonical(body)).hexdigest() == model["sha256"] == (
+        "dd8abcfd0f8ab65b9f9d533edfe5183914bb42bce0d76b51029ee67896f87798"
+    )
+    # Canonical selected-member data digest, independent of the package envelope.
+    assert hashlib.sha256(canonical(model["data"])).hexdigest() == (
+        "68210f9b5e538ca8e7d23c4d4a2b58dc075cd1f94ff9d6afaa9de74f456efcfb"
+    )
+    assert adapter.load_policy() == tuple(
+        tuple(tuple(map(tuple, row)) for row in model["data"][tower])
+        for tower in ("static", "dynamic")
+    )
+
+    # Repin outer bytes to isolate internal seal and schema validation.
+    model["data"]["input_max"] = 4
+    tampered = canonical(model)
+    monkeypatch.setattr(adapter, "MODEL_SHA256", hashlib.sha256(tampered).hexdigest())
+    with pytest.raises(ValueError, match="model seal mismatch"):
+        adapter._decode_policy(tampered)
+    model["sha256"] = hashlib.sha256(canonical(body)).hexdigest()
+    malformed = canonical(model)
+    monkeypatch.setattr(adapter, "MODEL_SHA256", hashlib.sha256(malformed).hexdigest())
+    with pytest.raises(ValueError, match="integer outside bridge bounds"):
+        adapter._decode_policy(malformed)
+
+
+def test_pinned_corpus_uses_m1_presence_without_changing_candidate_projection(tmp_path):
+    from fxapk.core.corpus import bridge_cross_view_preview
+
+    root, runtime, manifest, write_manifest = _fixture(tmp_path.resolve())
+    entry = manifest[0]
+    path = root / entry["report_path"]
+    path.parent.mkdir(parents=True)
+    report = {
+        "schema_version": "1.3",
+        "meta": {key: entry[key] for key in ("sample_sha256", "tool_version", "ruleset_digest")},
+    }
+    report["meta"]["permissions"] = ["android.permission.READ_SMS"]
+
+    def preview():
+        raw = json.dumps(report).encode()
+        path.write_bytes(raw)
+        entry["report_bytes_sha256"] = hashlib.sha256(raw).hexdigest()
+        write_manifest()
+        return bridge_cross_view_preview(root, runtime, use_stored_reports=True)
+
+    old = preview()
+    report["meta"]["remote_config_candidate_count"] = 1
+    report["meta"]["remote_config_source_scope"] = "dex-strings"
+    new = preview()
+    query = adapter.dynamic_from_report(json.loads(runtime.read_bytes()))
+    assert new["candidates"] == adapter.retrieve(
+        adapter.load_policy(), [(entry["sample_sha256"], ((18, 1), (43, 1)))],
+        query.features, limit=10,
+    )
+    assert new["candidates"] != old["candidates"]
+    assert {**new, "candidates": []} == {**old, "candidates": []}
