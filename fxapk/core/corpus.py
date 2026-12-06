@@ -3903,6 +3903,7 @@ def bridge_cross_view_preview(
     rows = _bridge_materialized_rows(root, bridge.MAX_GALLERY)
     galleries: dict[str, bridge.Sparse] = {}
     conflicts: set[str] = set()
+    required_presence: dict[str, int] = {}
     remaining = 32 * 1024 * 1024
     for row in rows:
         ident = row.get("sample_sha256")
@@ -3944,6 +3945,23 @@ def bridge_cross_view_preview(
             ):
                 raise ValueError("bridge registered report revision differs")
             features = bridge.static_from_report(report)
+            if not features or ident in conflicts:
+                continue
+            strict, presence = bridge.split_static_revision(features)
+            previous = galleries.get(ident)
+            if previous is not None:
+                previous_strict, previous_presence = bridge.split_static_revision(previous)
+                if strict != previous_strict:
+                    conflicts.add(ident)
+                    continue
+                if presence.bit_count() > previous_presence.bit_count():
+                    galleries[ident] = features
+            else:
+                galleries[ident] = features
+            # If a dominating revision exists, it has the most M1 lanes.
+            # The union is only a coverage requirement, never a scoring input.
+            required_presence[ident] = required_presence.get(ident, 0) | presence
+            continue
         else:
             features = bridge.static_from_manifest(row)
         if not features:
@@ -3952,6 +3970,11 @@ def bridge_cross_view_preview(
             conflicts.add(ident)
         galleries[ident] = features
     records = [(ident, features) for ident, features in galleries.items() if ident not in conflicts]
+    if use_stored_reports:
+        records = [
+            (ident, features) for ident, features in records
+            if features and bridge.split_static_revision(features)[1] == required_presence[ident]
+        ]
     if not records:
         return {**result, "status": "not_evaluated", "reason": "no_admitted_static_features"}
     candidates = bridge.retrieve(bridge.load_policy(), records, query.features, limit=limit)

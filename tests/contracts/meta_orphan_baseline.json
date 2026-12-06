@@ -24,9 +24,6 @@
       "dns_bypass": [
         "fxapk/analyzers/dns_bypass.py"
       ],
-      "firebase": [
-        "fxapk/analyzers/firebase.py"
-      ],
       "re_toolkit": [
         "fxapk/analyzers/re_toolkit.py"
       ],
@@ -191,9 +188,6 @@
       "remote_config_archived": [
         "fxapk/core/pipeline.py"
       ],
-      "remote_config_candidate_count": [
-        "fxapk/analyzers/remote_config.py"
-      ],
       "remote_config_fetched": [
         "fxapk/core/pipeline.py"
       ],
@@ -279,9 +273,6 @@
       ],
       "remote_config_fetch_skipped_passive_mode": [
         "fxapk/core/pipeline.py"
-      ],
-      "remote_config_source_scope": [
-        "fxapk/analyzers/remote_config.py"
       ],
       "resources_scanned": [
         "fxapk/analyzers/crypto.py"
