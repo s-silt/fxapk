@@ -53,7 +53,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 | 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网，`--offline` 关）→ `fxapk digest out/<名>.json` |
 | 一把梭 | `fxapk auto <apk> --fix --strict-case`（专用测试机已授权） |
 | 已有报告补富化 + 五层闭环 | `fxapk case close <report.json>`（partial=5、failed=6） |
-| 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认离线，`--online` 只开归属富化） |
+| 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标，`--offline` 显式离线） |
 | 已保存 fxfetch 任务 ZIP | `fxapk intake-fetch <zip> --fxfetch <可信本机CLI> --out <新目录>`；网页与原 APK 分别离线分析，不重访目标 |
 | 已有定点证据 | `fxapk evidence-review <清单> --out <新目录>`；输入绑定哈希，结果进入 report/digest/HTML，合同见 [OFFLINE-REVIEW.md](OFFLINE-REVIEW.md) |
 | 已授权 DEX/JNI 定点恢复 | `fxapk recover-runtime <计划> --out <新目录>`；显式 serial/PID/可读页范围，接重分析、JADX 和函数验证，合同见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)；macOS 有界阶段不支持，来源未绑定最多 partial，未作真机验收 |

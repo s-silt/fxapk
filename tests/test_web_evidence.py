@@ -919,7 +919,7 @@ def test_analyze_web_end_to_end_writes_report_json(tmp_path: Path) -> None:
 
     root = _evidence_dir(tmp_path)
     result = CliRunner().invoke(
-        cli.app, ["analyze-web", str(root), "--fmt", "json", "--origin", "case-synthetic"]
+        cli.app, ["analyze-web", str(root), "--offline", "--fmt", "json", "--origin", "case-synthetic"]
     )
     assert result.exit_code == 0, result.output
 
@@ -952,7 +952,7 @@ def test_analyze_web_end_to_end_writes_report_json(tmp_path: Path) -> None:
 
     # 重跑不得把第一次生成在证据根/out 下的 report.json 当成第 4 份证据吃回去。
     rerun = CliRunner().invoke(
-        cli.app, ["analyze-web", str(root), "--fmt", "json", "--origin", "case-synthetic"]
+        cli.app, ["analyze-web", str(root), "--offline", "--fmt", "json", "--origin", "case-synthetic"]
     )
     assert rerun.exit_code == 0, rerun.output
     rerun_data = json.loads(report_path.read_text(encoding="utf-8"))
@@ -968,7 +968,7 @@ def test_analyze_web_report_can_be_packaged(tmp_path: Path) -> None:
     root = _evidence_dir(tmp_path)
     runner = CliRunner()
     analyzed = runner.invoke(
-        cli.app, ["analyze-web", str(root), "--fmt", "json", "--origin", "case-synthetic"]
+        cli.app, ["analyze-web", str(root), "--offline", "--fmt", "json", "--origin", "case-synthetic"]
     )
     assert analyzed.exit_code == 0, analyzed.output
 
@@ -1002,7 +1002,7 @@ def test_analyze_web_skips_android_only_analyzers(tmp_path: Path) -> None:
     from fxapk import cli
 
     root = _evidence_dir(tmp_path)
-    result = CliRunner().invoke(cli.app, ["analyze-web", str(root), "--fmt", "json"])
+    result = CliRunner().invoke(cli.app, ["analyze-web", str(root), "--offline", "--fmt", "json"])
     assert result.exit_code == 0, result.output
 
     data = json.loads((root / "out" / "evidence.json").read_text(encoding="utf-8"))
@@ -1023,7 +1023,7 @@ def test_analyze_web_empty_dir_is_error_not_empty_report(tmp_path: Path) -> None
     root.mkdir()
     (root / "screenshot.png").write_bytes(b"\x89PNG\r\n\x1a\n")
 
-    result = CliRunner().invoke(cli.app, ["analyze-web", str(root), "--fmt", "json"])
+    result = CliRunner().invoke(cli.app, ["analyze-web", str(root), "--offline", "--fmt", "json"])
     assert result.exit_code == 2
     assert not (root / "out").exists() or not list((root / "out").glob("*.json"))
 
@@ -1036,7 +1036,7 @@ def test_analyze_web_origin_cannot_escape_out_dir(tmp_path: Path) -> None:
 
     root = _evidence_dir(tmp_path)
     result = CliRunner().invoke(
-        cli.app, ["analyze-web", str(root), "--fmt", "json", "--origin", "../../escaped"]
+        cli.app, ["analyze-web", str(root), "--offline", "--fmt", "json", "--origin", "../../escaped"]
     )
     assert result.exit_code == 0, result.output
     assert not (tmp_path.parent / "escaped.json").exists()
@@ -1088,7 +1088,7 @@ def test_analyze_web_reports_load_errors_to_stderr(tmp_path: Path) -> None:
     monkey = webctx.MAX_EVIDENCE_BYTES
     try:
         webctx.MAX_EVIDENCE_BYTES = 16
-        result = CliRunner().invoke(cli.app, ["analyze-web", str(root), "--fmt", "json"])
+        result = CliRunner().invoke(cli.app, ["analyze-web", str(root), "--offline", "--fmt", "json"])
     finally:
         webctx.MAX_EVIDENCE_BYTES = monkey
 
