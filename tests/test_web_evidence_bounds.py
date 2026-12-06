@@ -266,13 +266,13 @@ def test_analyze_web_rerun_into_subdir_does_not_reingest_old_report(
     runner = CliRunner()
 
     first = runner.invoke(
-        cli.app, ["analyze-web", str(root), "--out", str(out_dir), "--fmt", "json"]
+        cli.app, ["analyze-web", str(root), "--offline", "--out", str(out_dir), "--fmt", "json"]
     )
     assert first.exit_code == 0, first.output
     assert list(out_dir.glob("*.json")), "第一轮没写出报告"
 
     second = runner.invoke(
-        cli.app, ["analyze-web", str(root), "--out", str(out_dir), "--fmt", "json"]
+        cli.app, ["analyze-web", str(root), "--offline", "--out", str(out_dir), "--fmt", "json"]
     )
     assert second.exit_code == 0, second.output
 

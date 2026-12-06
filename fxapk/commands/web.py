@@ -6,9 +6,9 @@
 本命令与 ``analyze`` 共用出口：同一个 :func:`fxapk.core.pipeline.run`、同一套 Lead/Finding/
 report.json、同一个 ``_write_reports``（含 ``.sha256`` 旁文件契约），**不另建并行管线**。
 
-★ 纯离线读证据：证据只从磁盘读，本命令绝不抓取任何 URL（主动获取一律不在此实现，见 AGENTS.md
-  主被动硬隔离）。``--online`` 只影响**归属富化**（对 IP/域名做被动 OSINT 查询），不会去碰目标站点；
-  且与 ``analyze`` 相反**默认关**：网页证据常是"先看看这份证据里有什么"，不该默认就发外部查询。
+★ 证据只从磁盘读：本命令绝不抓取任何 URL 或直连样本主机（主动获取一律不在此实现，见 AGENTS.md
+  主被动硬隔离）。默认开启**被动**归属富化（``online=True``、强制 ``mode=passive``，仅对抽出的
+  IP/域名做第三方被动参考查询，与 ``analyze`` 默认一致）；``--offline`` 显式关闭全部联网富化。
 
 逻辑分层同 1b：本层只做 IO / 打印 / 退出码，证据读取在 :mod:`fxapk.core.webctx`、
 判据在 :mod:`fxapk.analyzers.web_evidence`。
@@ -28,7 +28,7 @@ from fxapk.commands._shared import (
     _write_reports,
 )
 from fxapk.core.redact import safe_exception_text
-from fxapk.core.models import AnalysisConfig
+from fxapk.core.models import ANALYSIS_MODE_PASSIVE, AnalysisConfig
 from fxapk.core.webctx import load_web_evidence
 
 logger = logging.getLogger(__name__)
@@ -72,9 +72,9 @@ def analyze_web(
         "", "--origin", help="证据来源标注（URL 或自定义标识），只写进报告，不参与任何请求。"
     ),
     online: bool = typer.Option(
-        False,
+        True,
         "--online/--offline",
-        help="是否对抽出的 IP/域名做被动归属富化（默认关）。绝不抓取证据里的 URL。",
+        help="是否对抽出的 IP/域名做被动归属富化（默认开，仅被动第三方查询，可用 --offline 关闭）。绝不抓取证据里的 URL 或直连样本主机。",
     ),
     web_supplement: str | None = typer.Option(
         None,
@@ -113,7 +113,12 @@ def analyze_web(
         # 当作新证据递归吃回去，形成自污染反馈。自定义输出若位于证据树内也同样排除。
         ctx = load_web_evidence(
             evidence_dir,
-            AnalysisConfig(online=online, out_dir=str(out_dir), web_supplement=web_supplement),
+            AnalysisConfig(
+                online=online,
+                mode=ANALYSIS_MODE_PASSIVE,
+                out_dir=str(out_dir),
+                web_supplement=web_supplement,
+            ),
             origin=origin,
             exclude_dirs=(out_dir,),
         )
