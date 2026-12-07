@@ -775,7 +775,28 @@ def _capture(
 
         # 1) 起 mitmdump（-w flows.mitm）。超时 = duration + 缓冲。★#8：floor-only 模式跳过 mitm+代理，
         #    只靠带外 pcap（加固 IM / 反 frida 场景常用：不设代理、直连流量交 floor 抓）。
+        proxy_baseline: dict[str, str] | None = None
         if mitm:
+            can_read, baseline = (
+                _proxy_settings_residue(cleanup_serial) if cleanup_serial is not None else (False, {})
+            )
+            if not can_read or not _proxy_inactive(baseline):
+                notice = "全局代理已有配置或状态无法核验，跳过写入并保留设备设置"
+                warnings.append(notice)
+                playbook.append(notice)
+            else:
+                reverse_set = _adb_reverse(cleanup_serial)
+                if not reverse_set:
+                    notice = "adb reverse 未确认建立，跳过设置全局代理，以免设备断网"
+                    warnings.append(notice)
+                    playbook.append(notice)
+                elif _reverse_destination(cleanup_serial) != (True, f"tcp:{_PROXY_PORT}"):
+                    notice = "adb reverse 已申请但未核验，跳过设置全局代理"
+                    playbook.append(notice)
+                    warnings.append(notice)
+                else:
+                    proxy_baseline = baseline
+        if proxy_baseline is not None:
             mitm_proc = _start_mitmdump(flows_file)
             playbook.append(f"启动 mitmdump -w {flows_file}（监听 {_PROXY_HOST}:{_PROXY_PORT}）")
             # 存活确认：mitmdump 若因端口被占用 / 证书目录不可写 / 参数不支持而当场退出，
@@ -791,7 +812,7 @@ def _capture(
                 result["status"] = STATUS_ERROR
                 result["reason"] = msg
                 raise _MitmStartupError(msg)
-        else:
+        elif not mitm:
             playbook.append("floor-only 模式：跳过 mitmdump + 全局代理，仅靠带外 pcap")
 
         # 2) ① floor 优先（**起手先起，必须在设全局代理之前**）：不碰 App 本体先起带外 pcap 保底。
@@ -820,38 +841,25 @@ def _capture(
                 socket_sampler = None
 
         # 3) adb 代理 + reverse，把设备流量回流到主机 mitmproxy。★#8：floor-only 模式跳过（无代理）。
-        if mitm:
-            can_read, baseline = (
-                _proxy_settings_residue(cleanup_serial) if cleanup_serial is not None else (False, {})
-            )
-            if not can_read or not _proxy_inactive(baseline):
-                notice = "全局代理已有配置或状态无法核验，跳过写入并保留设备设置"
+        if proxy_baseline is not None:
+            if not _mitm_port_ready():
+                notice = "主机抓包代理端口未就绪，跳过设置全局代理，以免设备断网"
+                warnings.append(notice)
+                playbook.append(notice)
+            elif _reverse_destination(cleanup_serial) != (True, f"tcp:{_PROXY_PORT}"):
+                notice = "adb reverse 归属无法复核，跳过设置全局代理"
+                warnings.append(notice)
+                playbook.append(notice)
+            elif _proxy_settings_residue(cleanup_serial) != (True, proxy_baseline):
+                notice = "设备全局代理已变化或无法核验，保留设备设置"
                 warnings.append(notice)
                 playbook.append(notice)
             else:
-                reverse_set = _adb_reverse(cleanup_serial)
-                if not reverse_set:
-                    notice = "adb reverse 未确认建立，跳过设置全局代理，以免设备断网"
-                    warnings.append(notice)
-                    playbook.append(notice)
-                elif _reverse_destination(cleanup_serial) != (True, f"tcp:{_PROXY_PORT}"):
-                    notice = "adb reverse 已申请但未核验，跳过设置全局代理"
-                    playbook.append(notice)
-                    warnings.append(notice)
-                elif not _mitm_port_ready():
-                    notice = "主机抓包代理端口未就绪，跳过设置全局代理，以免设备断网"
-                    warnings.append(notice)
-                    playbook.append(notice)
-                elif _proxy_settings_residue(cleanup_serial) != (True, baseline):
-                    notice = "设备全局代理已变化或无法核验，保留设备设置"
-                    warnings.append(notice)
-                    playbook.append(notice)
-                else:
-                    original_proxy = baseline
-                    proxy_attempted = True
-                    proxy_set = _adb_set_proxy(cleanup_serial, receipt=proxy_write)
-                    if proxy_set:
-                        playbook.append(f"adb 设全局代理 {_PROXY_HOST}:{_PROXY_PORT}")
+                original_proxy = proxy_baseline
+                proxy_attempted = True
+                proxy_set = _adb_set_proxy(cleanup_serial, receipt=proxy_write)
+                if proxy_set:
+                    playbook.append(f"adb 设全局代理 {_PROXY_HOST}:{_PROXY_PORT}")
 
         # 4) frida 注入：优先 frida-core 通道（SSL unpinning + 运行时密钥 hook，可回传活体 key）；
         #    frida-core 不可用 / attach 失败 → 回退现有 subprocess 路径（仅 unpinning，无 key 回传）。
@@ -1107,8 +1115,9 @@ def _capture(
             )
 
     # 6) 解析 flows，提运行时端点，写 runtime_report.json。
+    mitm_channel_ok = proxy_set and reverse_set
     artifacts: list[str] = []
-    if flows_file.exists():
+    if mitm_channel_ok and flows_file.exists():
         artifacts.append(str(flows_file))
     if floor_pcap is not None and floor_pcap.is_file():
         # ① floor 带外 pcap 作产物（mitm 明文之外的接入节点兜底：反 frida/pinning/native 时的穿透锚点）。
@@ -1123,7 +1132,7 @@ def _capture(
             f"UID socket 时间线：{socket_timeline.name}（周期采样，补窗口末快照漏掉的短连接）"
         )
 
-    endpoints = _parse_flows(flows_file)
+    endpoints = _parse_flows(flows_file) if mitm_channel_ok else []
     mitm_endpoints = list(endpoints)
     # ① floor 自动并入：带外 pcap 的接入节点作 runtime 端点并进 endpoints（mitm 0 端点时靠它兜底，
     #    治零产出）。IP 侧不在此判噪音——交下游 asn 富化 + infra 归属分级（Google/云 IP 自动判第三方
@@ -1284,11 +1293,11 @@ def _capture(
     playbook.append(f"socket 快照状态：{socket_snapshot['status']}（来源 {'+'.join(snapshot_names) or '无'}）")
     # C5b：额外抽出报文体（请求/响应），供 merge 阶段对 {data,timestamp} 信封解密。
     # 失败/缺 mitmproxy 包 → 空列表（不影响端点提取与报告写出）。
-    messages = _parse_messages(flows_file)
+    messages = _parse_messages(flows_file) if mitm_channel_ok else []
     # P0-4：结构化采集信号——判这次抓包哪路成了。没有 error 但也没取到任何可用证据
     # （代理未起 / MITM 0 字节 / floor 未拉回 / 端点 0）时降为 degraded，杜绝"假成功"。
     try:
-        mitm_bytes = flows_file.stat().st_size if flows_file.exists() else 0
+        mitm_bytes = flows_file.stat().st_size if mitm_channel_ok and flows_file.exists() else 0
     except OSError:
         mitm_bytes = 0
     raw_uid = pcap_app_attr.get("target_uid")
@@ -1361,7 +1370,6 @@ def _capture(
     # （0 flows）仍算 done（不阻断，降级细节走 reason/warnings，保持既有契约）。
     # ★P0：MITM 通道需 代理【且】reverse 都成——只 proxy_set 不够（reverse 失败时设备代理
     # 指向死的本机 loopback、MITM 不可用，等价无证据路径）。
-    mitm_channel_ok = proxy_set and reverse_set
     capture_signals["mitm_channel_ok"] = mitm_channel_ok
     _annotate_runtime_endpoints(endpoints, floor_summary, pcap_app_attr)
     # ★P0-a variant 判据：本轮**曾经**注入过行为修改 shim 即为 modified-runtime（sticky，见
@@ -1449,7 +1457,7 @@ def _capture(
 
     if capture_ok:
         playbook.append(
-            f"解析 {flows_file.name} 提取运行时端点 {len(endpoints)} 个 → {Path(report_path).name if report_path else 'runtime_report.json'}"
+            f"解析 本轮已验证的采集输入 提取运行时端点 {len(endpoints)} 个 → {Path(report_path).name if report_path else 'runtime_report.json'}"
         )
         result["reason"] = f"抓包完成，提取运行时端点 {len(endpoints)} 个"
 

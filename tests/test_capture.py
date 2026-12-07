@@ -933,6 +933,35 @@ def test_annotate_remote_endpoints_uses_the_shared_ipv6_format(monkeypatch) -> N
     assert _ip_from_hostport(keys[0]) == v6, "assemble 解不出 IPv6 落地 IP → tls_sni 边会丢"
 
 
+@pytest.mark.parametrize("blocked", ["existing_proxy", "existing_reverse"])
+def test_capture_excludes_flows_when_new_proxy_channel_is_unconfirmed(monkeypatch, tmp_path, blocked):
+    _set_capabilities(monkeypatch)
+    calls = _stub_orchestration(monkeypatch, mitm=_FakeProc(), frida=_FakeProc())
+    if blocked == "existing_proxy":
+        monkeypatch.setattr(
+            capture, "_proxy_settings_residue", lambda serial=None: (True, {"http_proxy": "127.0.0.1:8080"}),
+        )
+    else:
+        monkeypatch.setattr(capture, "_adb_reverse", lambda serial=None: False)
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: None)
+    monkeypatch.setattr(capture, "_start_mitmdump", lambda *a: pytest.fail("unowned listener"))
+    monkeypatch.setattr(capture, "_parse_flows", lambda *a: pytest.fail("unowned endpoints"))
+    monkeypatch.setattr(capture, "_parse_messages", lambda *a: pytest.fail("unowned messages"))
+    flows = tmp_path / "flows.mitm"
+    flows.write_bytes(b"prior-flow")
+
+    result = capture.run("com.test.app", out_dir=str(tmp_path), duration=1)
+
+    assert result["status"] == STATUS_DEGRADED
+    assert flows.read_bytes() == b"prior-flow"
+    assert str(flows) not in result["artifacts"]
+    assert "proxy" not in calls["adb"]
+    report = json.loads((tmp_path / "runtime_report.json").read_text(encoding="utf-8"))
+    assert report["endpoint_total"] == 0
+    assert report["capture_signals"]["mitm_channel_ok"] is False
+    assert report["capture_signals"]["mitm_bytes"] == 0
+
+
 def test_capture_proxy_up_but_reverse_fail_is_degraded(monkeypatch, tmp_path):
     """★ 复审 P0：代理设了但 adb reverse 失败（设备代理指向死 loopback、MITM 通道不通）
     + 无 floor + 0 端点 → degraded，不假成功。"""
