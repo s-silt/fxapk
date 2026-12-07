@@ -433,20 +433,9 @@ def run(
         logger.info("[capture] %s；返回手册（playbook）", reason)
         result = empty_result(STATUS_SKIPPED, reason)
         result["playbook"] = _build_playbook(package, out_dir, duration)
-        # ★即便本轮因缺前置不抓包，也必须先清掉上一轮遗留的死代理：清理原本只在
-        #   _capture 内部做，而这里是**早退**路径——设备挂着死代理时，只要下一轮恰好
-        #   缺任一前置（mitmproxy 没装、frida-server 没起…），清理就永远轮不到执行，
-        #   设备会一直无网。"下一轮会自愈"必须在这条路径上也成立。
-        stale = _clear_stale_proxy(serial)
-        if stale == _STALE_PROXY_CLEARED:
-            result["playbook"].insert(0, "起手：已清除上一轮遗留的设备全局代理（读回确认）")
-        elif stale == _STALE_PROXY_FAILED:
-            result["playbook"].insert(
-                0,
-                "起手：检测到遗留的设备全局代理但**清除失败**——设备很可能仍无法联网，"
-                "请手动逐个执行 adb shell settings delete global "
-                f"{{{'/'.join(_PROXY_SETTING_KEYS)}}}",
-            )
+        notice = _proxy_startup_notice(serial)
+        if notice:
+            result["playbook"].insert(0, notice)
         return result
 
     # --- 前置满足：真·抓包编排 ------------------------------------------
@@ -531,7 +520,7 @@ def _build_playbook(package: str, out_dir: str, duration: int) -> list[str]:
         "# 前置：连接已 root 真机/模拟器，安装 frida-server 并启动，主机装 mitmproxy + frida-tools。",
         f"1. 启动抓包代理：mitmdump -w {flows}（监听 {_PROXY_HOST}:{_PROXY_PORT}）。",
         f"2. 让设备走主机代理：adb shell settings put global http_proxy {_PROXY_HOST}:{_PROXY_PORT}",
-        f"   （或 USB 反向端口：adb reverse tcp:{_PROXY_PORT} tcp:{_PROXY_PORT}，再把设备代理设为 {_PROXY_HOST}:{_PROXY_PORT}）。",
+        f"   （或 USB 反向端口：adb reverse --no-rebind tcp:{_PROXY_PORT} tcp:{_PROXY_PORT}，再把设备代理设为 {_PROXY_HOST}:{_PROXY_PORT}）。",
         "3. 信任 mitmproxy CA：浏览器访问 http://mitm.it 下载 CA，"
         "推为系统级信任证书（Android 7+ 用户证书默认不被 app 信任，需 root 推到 /system/etc/security/cacerts/ "
         "并 chmod 644，按 subject_hash_old 命名 <hash>.0）。",
@@ -542,8 +531,7 @@ def _build_playbook(package: str, out_dir: str, duration: int) -> list[str]:
         f"5. 操作 app（登录/支付/拉配置等触发网络），持续约 {duration} 秒采集流量。",
         f"6. 停止 mitmdump，得到 {flows}；用 mitmproxy python 包读取流提取 host/url，"
         "归为运行时端点（source=runtime）写入 runtime_report.json。",
-        "7. 还原设备：adb shell settings delete global http_proxy；"
-        f"adb reverse --remove tcp:{_PROXY_PORT}。",
+        "7. 还原设备：按抓包前的全局代理记录逐项核对；只移除本次创建的转发。",
     ]
 
 
@@ -672,7 +660,7 @@ def _capture(
 
     所有子进程在 finally 中清理（terminate→kill），proxy/reverse 在 finally 还原。
     serial 一路传给所有 adb 调用（reverse/proxy/CA/收尾 pull）与 frida 注入（-D 设备选择）；
-    None 时全部退回旧行为（不带 -s、frida 用 -U），向后兼容。
+    未指定 serial 时为涉及设备状态的操作解析一次 ADB 序列号，不能钉定设备时不写入。
 
     ``decision``（:class:`CaptureDecision`）把 capture_plan 四律落到引擎行为：
     ① floor_first → 起手先起带外 pcap 保底（``_start_floor_pcap``），收尾停之；
@@ -749,28 +737,21 @@ def _capture(
     proxy_set = False
     proxy_attempted = False  # 是否尝试过写设备代理（读回未确认也要在 finally 清理，避免遗留死代理）
     reverse_set = False
-    original_proxy = ""  # 抓包前设备原有的全局代理，收尾 compare-and-restore 回去
+    original_proxy: dict[str, str] | None = None
+    proxy_write = _ProxyWriteReceipt()
+    proxy_cleanup = "not_needed"
+    reverse_cleanup = "not_needed"
+    cleanup_serial = _device_cleanup_serial(serial)
     # 抓包加固产生的告警（CA 未装系统库 / frida 版本不一致），收尾并入 reason，
     # 不假成功——但都不阻断抓包（HTTP 仍可抓；frida 不匹配仍尝试注入）。
     warnings: list[str] = []
     ui_observations: list[dict[str, Any]] = []
 
     try:
-        # 0-) 起手先清上一轮遗留的死代理。与本轮是否走 mitm 无关——遗留代理会让设备
-        #     整机无网，floor-only 同样什么都抓不到。
-        stale = _clear_stale_proxy(serial)
-        if stale == _STALE_PROXY_CLEARED:
-            playbook.append("起手：清除上一轮遗留的设备全局代理（读回确认）")
-            warnings.append(
-                "检测到上一轮遗留的设备全局代理并已清除（上次抓包未正常收尾，设备此前可能无法联网）"
-            )
-        elif stale == _STALE_PROXY_FAILED:
-            # ★清不掉 = 设备此刻仍无网。绝不写成"已清除"，也不静默继续。
-            playbook.append("起手：检测到遗留的设备全局代理但**清除失败**（设备可能仍无法联网）")
-            warnings.append(
-                f"设备残留全局代理 {_PROXY_HOST}:{_PROXY_PORT} 清除失败——设备当前很可能无法联网，"
-                "本轮抓包结果不可信；请手动执行 adb shell settings delete global http_proxy"
-            )
+        notice = _proxy_startup_notice(cleanup_serial)
+        if notice:
+            playbook.append(notice)
+            warnings.append(notice)
 
         # 0) HTTPS 命门：把 mitmproxy CA 装入设备系统信任库。失败不中止抓包
         #    （HTTP 仍可抓），但把降级原因写进 playbook + reason，确保不假成功。
@@ -794,7 +775,28 @@ def _capture(
 
         # 1) 起 mitmdump（-w flows.mitm）。超时 = duration + 缓冲。★#8：floor-only 模式跳过 mitm+代理，
         #    只靠带外 pcap（加固 IM / 反 frida 场景常用：不设代理、直连流量交 floor 抓）。
+        proxy_baseline: dict[str, str] | None = None
         if mitm:
+            can_read, baseline = (
+                _proxy_settings_residue(cleanup_serial) if cleanup_serial is not None else (False, {})
+            )
+            if not can_read or not _proxy_inactive(baseline):
+                notice = "全局代理已有配置或状态无法核验，跳过写入并保留设备设置"
+                warnings.append(notice)
+                playbook.append(notice)
+            else:
+                reverse_set = _adb_reverse(cleanup_serial)
+                if not reverse_set:
+                    notice = "adb reverse 未确认建立，跳过设置全局代理，以免设备断网"
+                    warnings.append(notice)
+                    playbook.append(notice)
+                elif _reverse_destination(cleanup_serial) != (True, f"tcp:{_PROXY_PORT}"):
+                    notice = "adb reverse 已申请但未核验，跳过设置全局代理"
+                    playbook.append(notice)
+                    warnings.append(notice)
+                else:
+                    proxy_baseline = baseline
+        if proxy_baseline is not None:
             mitm_proc = _start_mitmdump(flows_file)
             playbook.append(f"启动 mitmdump -w {flows_file}（监听 {_PROXY_HOST}:{_PROXY_PORT}）")
             # 存活确认：mitmdump 若因端口被占用 / 证书目录不可写 / 参数不支持而当场退出，
@@ -810,7 +812,7 @@ def _capture(
                 result["status"] = STATUS_ERROR
                 result["reason"] = msg
                 raise _MitmStartupError(msg)
-        else:
+        elif not mitm:
             playbook.append("floor-only 模式：跳过 mitmdump + 全局代理，仅靠带外 pcap")
 
         # 2) ① floor 优先（**起手先起，必须在设全局代理之前**）：不碰 App 本体先起带外 pcap 保底。
@@ -839,33 +841,25 @@ def _capture(
                 socket_sampler = None
 
         # 3) adb 代理 + reverse，把设备流量回流到主机 mitmproxy。★#8：floor-only 模式跳过（无代理）。
-        if mitm:
-            reverse_set = _adb_reverse(serial)
-            if reverse_set and not _mitm_port_ready():
-                # 进程起来 ≠ 端口就绪。此刻设代理，设备会连到一个还没人听的端口 → 整机断网。
-                warnings.append(
-                    f"主机 {_PROXY_HOST}:{_PROXY_PORT} 未在监听（mitmdump 未就绪/端口被占）"
-                    "——已跳过设置设备全局代理以免设备断网，MITM 通道不可用"
-                )
-                playbook.append("跳过：主机代理端口未就绪，不设全局代理以免设备断网")
-            elif reverse_set:
-                playbook.append(f"adb reverse tcp:{_PROXY_PORT} tcp:{_PROXY_PORT}")
-                original_proxy = _proxy_readback(serial)  # 收尾 compare-and-restore 用
+        if proxy_baseline is not None:
+            if not _mitm_port_ready():
+                notice = "主机抓包代理端口未就绪，跳过设置全局代理，以免设备断网"
+                warnings.append(notice)
+                playbook.append(notice)
+            elif _reverse_destination(cleanup_serial) != (True, f"tcp:{_PROXY_PORT}"):
+                notice = "adb reverse 归属无法复核，跳过设置全局代理"
+                warnings.append(notice)
+                playbook.append(notice)
+            elif _proxy_settings_residue(cleanup_serial) != (True, proxy_baseline):
+                notice = "设备全局代理已变化或无法核验，保留设备设置"
+                warnings.append(notice)
+                playbook.append(notice)
+            else:
+                original_proxy = proxy_baseline
                 proxy_attempted = True
-                proxy_set = _adb_set_proxy(serial)
+                proxy_set = _adb_set_proxy(cleanup_serial, receipt=proxy_write)
                 if proxy_set:
                     playbook.append(f"adb 设全局代理 {_PROXY_HOST}:{_PROXY_PORT}")
-            else:
-                # ★真机事故根因：reverse 没建起来时**绝不能**再设全局代理。代理值是
-                #   loopback，设备侧没有任何进程监听该端口，一设下去整机 HTTP(S) 立刻
-                #   全断——既抓不到东西，样本也会走进网络异常分支（行为全变）；
-                #   进程若非正常退出，死代理还会留在设备上让它持续无网。
-                #   此处宁可放弃 MITM 通道（floor 带外 pcap 仍保底），也不动设备网络。
-                warnings.append(
-                    f"adb reverse tcp:{_PROXY_PORT} 失败——已跳过设置设备全局代理"
-                    "（若仍设成 loopback 会使设备断网），MITM 通道不可用，本轮仅靠 floor 兜底"
-                )
-                playbook.append("跳过：adb reverse 未建立，不设全局代理以免设备断网")
 
         # 4) frida 注入：优先 frida-core 通道（SSL unpinning + 运行时密钥 hook，可回传活体 key）；
         #    frida-core 不可用 / attach 失败 → 回退现有 subprocess 路径（仅 unpinning，无 key 回传）。
@@ -1086,34 +1080,32 @@ def _capture(
             else:
                 playbook.append("① floor 保底：带外 pcap 收尾未取到（降级，见日志）")
         proxy_restored = True
-        if proxy_attempted:
-            # ★P1：只要尝试过写代理就还原——即便读回未确认（settings put 可能已生效），
-            # 也避免把设备全局代理遗留成死的 127.0.0.1:8080。
-            # ★compare-and-restore 而非无条件删除：设备抓包前可能本就有代理（用户的公司
-            #   代理/别的工具），无条件 delete 属于越权改用户环境；当前值若已非本工具所写，
-            #   更不该覆盖。
-            proxy_restored = _restore_proxy(serial, original_proxy)
-            if proxy_restored:
-                playbook.append("还原：设备全局代理已恢复到抓包前状态")
+        if proxy_attempted and original_proxy is not None:
+            proxy_cleanup = _restore_proxy(cleanup_serial, original_proxy, proxy_write.acknowledged or proxy_set)
+            proxy_restored = proxy_cleanup in ("restored", "external_preserved")
+            if proxy_cleanup == "restored":
+                playbook.append("还原：已核对设备全局代理五项设置")
+            elif proxy_cleanup == "external_preserved":
+                playbook.append("收尾：保留外部更改的全局代理，未覆盖")
             else:
-                playbook.append("还原：设备全局代理**恢复失败**（设备可能仍无法联网，需手动处理）")
-                warnings.append(
-                    "收尾还原设备全局代理失败——设备可能仍无法联网。请手动逐个执行："
-                    + "；".join(
-                        f"adb shell settings delete global {key}" for key in _PROXY_SETTING_KEYS
-                    )
-                )
-        # ★★代理没还原掉时，**不能**再拆 reverse、也不能停 mitmdump：设备此刻仍把流量
-        #   发往 127.0.0.1:8080，那条 reverse + 本机代理正是它仅存的出网通道。拆掉等于
-        #   亲手把设备打成确定性断网——宁可留下一个待清理的进程/转发规则，也不能这么干。
+                notice = "收尾：全局代理未确认恢复；保留现状，请核对设备代理设置"
+                playbook.append(notice)
+                warnings.append(notice)
         if reverse_set and proxy_restored:
-            _adb_remove_reverse(serial)
-            playbook.append(f"还原：adb reverse --remove tcp:{_PROXY_PORT}")
+            reverse_cleanup = _adb_remove_reverse(cleanup_serial)
+            if reverse_cleanup == "removed":
+                playbook.append("还原：已读回确认本轮 adb reverse 不存在")
+            elif reverse_cleanup == "external_preserved":
+                playbook.append("收尾：反向转发已被外部更改，未移除")
+            else:
+                notice = "收尾：本轮 adb reverse 未确认移除，请核对设备转发表"
+                playbook.append(notice)
+                warnings.append(notice)
         elif reverse_set:
-            playbook.append(
-                f"保留 adb reverse tcp:{_PROXY_PORT}：设备代理未能还原，"
-                "此时拆掉会让设备彻底断网（请先手动清代理键，再执行 adb reverse --remove）"
-            )
+            reverse_cleanup = "retained_for_connectivity"
+            playbook.append("保留本轮 adb reverse：代理恢复未确认，贸然移除可能断网")
+        elif mitm:
+            reverse_cleanup = "not_confirmed"
         if proxy_restored:
             _terminate(mitm_proc, "mitmdump")
         else:
@@ -1123,8 +1115,9 @@ def _capture(
             )
 
     # 6) 解析 flows，提运行时端点，写 runtime_report.json。
+    mitm_channel_ok = proxy_set and reverse_set
     artifacts: list[str] = []
-    if flows_file.exists():
+    if mitm_channel_ok and flows_file.exists():
         artifacts.append(str(flows_file))
     if floor_pcap is not None and floor_pcap.is_file():
         # ① floor 带外 pcap 作产物（mitm 明文之外的接入节点兜底：反 frida/pinning/native 时的穿透锚点）。
@@ -1139,7 +1132,7 @@ def _capture(
             f"UID socket 时间线：{socket_timeline.name}（周期采样，补窗口末快照漏掉的短连接）"
         )
 
-    endpoints = _parse_flows(flows_file)
+    endpoints = _parse_flows(flows_file) if mitm_channel_ok else []
     mitm_endpoints = list(endpoints)
     # ① floor 自动并入：带外 pcap 的接入节点作 runtime 端点并进 endpoints（mitm 0 端点时靠它兜底，
     #    治零产出）。IP 侧不在此判噪音——交下游 asn 富化 + infra 归属分级（Google/云 IP 自动判第三方
@@ -1300,11 +1293,11 @@ def _capture(
     playbook.append(f"socket 快照状态：{socket_snapshot['status']}（来源 {'+'.join(snapshot_names) or '无'}）")
     # C5b：额外抽出报文体（请求/响应），供 merge 阶段对 {data,timestamp} 信封解密。
     # 失败/缺 mitmproxy 包 → 空列表（不影响端点提取与报告写出）。
-    messages = _parse_messages(flows_file)
+    messages = _parse_messages(flows_file) if mitm_channel_ok else []
     # P0-4：结构化采集信号——判这次抓包哪路成了。没有 error 但也没取到任何可用证据
     # （代理未起 / MITM 0 字节 / floor 未拉回 / 端点 0）时降为 degraded，杜绝"假成功"。
     try:
-        mitm_bytes = flows_file.stat().st_size if flows_file.exists() else 0
+        mitm_bytes = flows_file.stat().st_size if mitm_channel_ok and flows_file.exists() else 0
     except OSError:
         mitm_bytes = 0
     raw_uid = pcap_app_attr.get("target_uid")
@@ -1345,6 +1338,10 @@ def _capture(
         "reverse_set": bool(reverse_set),
         "floor_started": floor_handle is not None,
         "floor_pulled": floor_pcap is not None,
+        "device_cleanup": {
+            "proxy": proxy_cleanup,
+            "reverse": reverse_cleanup,
+        },
         "hook_ready": hook_status == "confirmed",  # Every requested family must confirm installation.
         "hook_ready_status": hook_status,  # confirmed / java-unavailable / unconfirmed / none
         "probe_coverage": probe_cov,
@@ -1373,7 +1370,6 @@ def _capture(
     # （0 flows）仍算 done（不阻断，降级细节走 reason/warnings，保持既有契约）。
     # ★P0：MITM 通道需 代理【且】reverse 都成——只 proxy_set 不够（reverse 失败时设备代理
     # 指向死的本机 loopback、MITM 不可用，等价无证据路径）。
-    mitm_channel_ok = proxy_set and reverse_set
     capture_signals["mitm_channel_ok"] = mitm_channel_ok
     _annotate_runtime_endpoints(endpoints, floor_summary, pcap_app_attr)
     # ★P0-a variant 判据：本轮**曾经**注入过行为修改 shim 即为 modified-runtime（sticky，见
@@ -1461,7 +1457,7 @@ def _capture(
 
     if capture_ok:
         playbook.append(
-            f"解析 {flows_file.name} 提取运行时端点 {len(endpoints)} 个 → {Path(report_path).name if report_path else 'runtime_report.json'}"
+            f"解析 本轮已验证的采集输入 提取运行时端点 {len(endpoints)} 个 → {Path(report_path).name if report_path else 'runtime_report.json'}"
         )
         result["reason"] = f"抓包完成，提取运行时端点 {len(endpoints)} 个"
 
@@ -2135,12 +2131,14 @@ def _proxy_settings_residue(serial: str | None = None) -> tuple[bool, dict[str, 
     read_ok = True
     for key in _PROXY_SETTING_KEYS:
         out = _adb_capture(["shell", "settings", "get", "global", key], serial)
-        if out is None:
+        if not out:
             read_ok = False  # 读不到 ≠ 没设置
             continue
-        val = out.strip()
-        if val and val != "null":
-            residue[key] = val
+        value = out.rstrip("\r\n")
+        if "\n" in value or "\r" in value:
+            read_ok = False
+        elif value != "null":
+            residue[key] = value
     return read_ok, residue
 
 
@@ -2151,19 +2149,30 @@ def _proxy_readback(serial: str | None = None) -> str:
     return "" if val in ("", "null") else val
 
 
-def _adb_set_proxy(serial: str | None = None) -> bool:
-    """设设备全局 HTTP 代理并**读回确认**；普通 ``settings put`` 未生效则 root 兜底再读回。
+@dataclass
+class _ProxyWriteReceipt:
+    acknowledged: bool = False
 
-    ★P1：只有读回确认代理值 == 目标才返回 True——``settings put`` 返回 0 不代表真生效
-    （部分设备被策略拦 / 需 root）。返回 False 即明确降级，供 P0-4 capture_signals 如实标注，
-    不谎称 MITM 就绪。best-effort、不阻断抓包（floor pcap 仍可保底）。
-    """
+
+def _adb_set_proxy(serial: str | None = None, *, receipt: _ProxyWriteReceipt | None = None) -> bool:
+    """Return immediate readback separately from the device's write acknowledgement."""
     target = f"{_PROXY_HOST}:{_PROXY_PORT}"
-    _adb(["shell", "settings", "put", "global", "http_proxy", target], serial)
-    if _proxy_readback(serial) == target:
+    acknowledged = _adb(["shell", "settings", "put", "global", "http_proxy", target], serial)
+    if receipt is not None:
+        receipt.acknowledged = acknowledged
+    current = _proxy_readback(serial)
+    if current == target:
         return True
-    # 普通 put 未读回生效 → root 兜底（部分设备 settings 需 root / 或被策略限制）。
-    provision._adb_root_shell(f"settings put global http_proxy {target}", serial)
+    if current not in _INACTIVE_PROXY_VALUES["http_proxy"]:
+        # Avoid replaying a write over an observed external change.
+        return False
+    # Do not replay the write over unreadable or externally configured companion keys.
+    known, settings = _proxy_settings_residue(serial)
+    if not known or not _proxy_inactive(settings):
+        return False
+    root_written = provision._adb_root_shell(f"settings put global http_proxy {target}", serial)
+    if receipt is not None:
+        receipt.acknowledged = acknowledged or root_written
     if _proxy_readback(serial) == target:
         logger.info("[capture] 设备全局代理经 root 兜底设置成功（读回确认 %s）", target)
         return True
@@ -2229,90 +2238,143 @@ def _mitm_port_ready(timeout: float = _MITM_PORT_READY_TIMEOUT) -> bool:
             time.sleep(0.2)
 
 
-def _restore_proxy(serial: str | None, original: str) -> bool:
-    """收尾还原设备全局代理：**compare-and-restore**，不是无条件删除。
-
-    ★两个理由：
-    1. 抓包开始前设备上可能本来就有代理（用户的公司代理、另一个工具）。无条件
-       ``settings delete`` 会把它一并抹掉，属于越权改用户环境。
-    2. 当前值若已不是本工具写下的那个，说明中途被别人改过——此时更不该覆盖，
-       原样留着比"恢复"成我们记的旧值更安全。
-    """
-    target = f"{_PROXY_HOST}:{_PROXY_PORT}"
-    current = _proxy_readback(serial)
-    if current and current != target:
-        # 明确是**别人的**值（被中途改过 / 本就存在）→ 不动别人的设置。
-        logger.debug("[capture] 收尾时设备代理为 %r，非本工具所写，保持原样", current)
-        return True
-    if not current:
-        # ★读回为空有两种可能：确实没设成功，或**读回本身失败**（命令超时/设备抖动）。
-        #   后者下若直接跳过，就会把一个可能已生效的死代理留在设备上。此处按原有保证
-        #   保守清理：宁可多删一次不存在的键，也不留死代理。
-        return _adb_clear_proxy(serial)
-    if original and original != target:
-        _adb(["shell", "settings", "put", "global", "http_proxy", original], serial)
-        if _proxy_readback(serial) == original:
-            logger.info("[capture] 已把设备全局代理还原为抓包前的值")
-            return True
-        logger.warning("[capture] 还原设备原有代理失败（请手动还原为 %r）", original)
-        return False
-    return _adb_clear_proxy(serial)
+_INACTIVE_PROXY_VALUES = {
+    "http_proxy": frozenset({"", ":0"}),
+    "global_http_proxy_host": frozenset({""}),
+    "global_http_proxy_port": frozenset({"", "0"}),
+    "global_http_proxy_exclusion_list": frozenset({""}),
+    "global_proxy_pac_url": frozenset({""}),
+}
 
 
-#: _clear_stale_proxy 的三种结局。布尔装不下"清不掉"这一态——而它恰恰是必须让人看见的那一态。
-_STALE_PROXY_NONE = "none"
-_STALE_PROXY_CLEARED = "cleared"
-_STALE_PROXY_FAILED = "failed"
+def _proxy_inactive(settings: dict[str, str]) -> bool:
+    return all(value in _INACTIVE_PROXY_VALUES[key] for key, value in settings.items())
 
 
-def _clear_stale_proxy(serial: str | None = None) -> str:
-    """起手处理**上一轮遗留**的死代理。
-
-    返回 ``none``（无残留）/ ``cleared``（已清掉，读回确认）/ ``failed``（有残留但清不掉）。
-
-    为什么需要：``finally`` 只在进程正常走到收尾时才执行。被 kill -9、断电或宿主
-    进程崩溃时，设备上会留下指向 loopback 的全局代理，而 ``adb reverse`` 早已随
-    连接断开失效——**设备从此持续无网**，下一轮抓包同样什么都抓不到。
-
-    ★只清恰好等于本工具目标值（``127.0.0.1:8080``）的代理，绝不动用户自己配置的
-    其它代理：判据是**完全相等**，不做前缀或端口的模糊匹配。
-    """
-    target = f"{_PROXY_HOST}:{_PROXY_PORT}"
-    _read_ok, residue = _proxy_settings_residue(serial)
-    if not residue:
-        # 读不到时按"无残留"处理：此处是**起手探测**，宁可不动设备，也不要基于
-        # 读不到就去删键（那会在 adb 抖动时误清用户配置）。真正的把关在收尾还原侧。
-        return _STALE_PROXY_NONE
-    # 判据仍是"确属本工具留下的"：http_proxy 恰为目标值，或 host/port 恰为目标主机与端口。
-    # 别人的代理（不同主机/端口）一律不动。
-    ours = residue.get("http_proxy") == target or (
-        residue.get("global_http_proxy_host") == _PROXY_HOST
-        and residue.get("global_http_proxy_port") == str(_PROXY_PORT)
+def _is_capture_proxy_value(key: str, value: str) -> bool:
+    return (
+        (key == "http_proxy" and value == f"{_PROXY_HOST}:{_PROXY_PORT}")
+        or (key == "global_http_proxy_host" and value == _PROXY_HOST)
+        or (key == "global_http_proxy_port" and value == str(_PROXY_PORT))
     )
-    if not ours:
-        logger.debug("[capture] 设备存在代理键 %r，非本工具所写，保持原样", residue)
-        return _STALE_PROXY_NONE
-    logger.warning(
-        "[capture] 检测到设备残留全局代理键 %r（上一轮未正常收尾），先清除——"
-        "指向 loopback 且无反向端口时，走系统网络栈的应用会连不上网",
-        residue,
+
+
+def _is_capture_proxy(settings: dict[str, str]) -> bool:
+    """Require the legacy target and allow only known Android-derived companion keys."""
+    return settings.get("http_proxy") == f"{_PROXY_HOST}:{_PROXY_PORT}" and all(
+        value in _INACTIVE_PROXY_VALUES[key] or _is_capture_proxy_value(key, value)
+        for key, value in settings.items()
     )
-    # ★清不掉要如实回报：设备此刻仍无网，绝不能让调用方写出"已清除"的假记录。
-    return _STALE_PROXY_CLEARED if _adb_clear_proxy(serial) else _STALE_PROXY_FAILED
+
+
+def _references_capture_proxy(settings: dict[str, str]) -> bool:
+    return (
+        settings.get("http_proxy") == f"{_PROXY_HOST}:{_PROXY_PORT}"
+        or (
+            settings.get("global_http_proxy_host") == _PROXY_HOST
+            and settings.get("global_http_proxy_port") == str(_PROXY_PORT)
+        )
+    )
+
+
+def _restore_proxy(
+    serial: str | None, original: dict[str, str], write_acknowledged: bool
+) -> str:
+    """Only remove values proven to belong to this run; unknown is never success."""
+    ok, current = _proxy_settings_residue(serial)
+    if not ok:
+        return "unverified"
+    if current == original:
+        return "restored"
+    if not write_acknowledged or not _is_capture_proxy(current):
+        return "unverified" if _references_capture_proxy(current) else "external_preserved"
+    # Only known disabled defaults can be replayed; never interpolate arbitrary
+    # settings in a device shell command. Re-read after the legacy key, which
+    # Android may apply to the companion keys as a group.
+    if not _proxy_inactive(original):
+        return "unverified"
+    for key in _PROXY_SETTING_KEYS:
+        ok, current = _proxy_settings_residue(serial)
+        if not ok:
+            return "unverified"
+        if any(
+            original.get(k) != value and value not in _INACTIVE_PROXY_VALUES[k]
+            and not _is_capture_proxy_value(k, value)
+            for k, value in current.items()
+        ):
+            return "unverified" if _references_capture_proxy(current) else "external_preserved"
+        if current.get(key) == original.get(key):
+            continue
+        if key in original:
+            value = original[key]
+            _adb(["shell", f"settings put global {key} '{value}'"], serial)
+        else:
+            _adb(["shell", "settings", "delete", "global", key], serial)
+    ok, current = _proxy_settings_residue(serial)
+    return "restored" if ok and current == original else "unverified"
+
+
+def _proxy_startup_notice(serial: str | None) -> str:
+    """A matching loopback value is not provenance, including at early exit."""
+    ok, settings = _proxy_settings_residue(serial)
+    if not ok:
+        return "起手：全局代理状态无法核验，未自动改动"
+    if _references_capture_proxy(settings):
+        if serial is not None and _reverse_destination(serial) == (True, None):
+            state = "未见对应 ADB 反向转发，系统代理可能导致设备无法联网"
+        else:
+            state = "若对应 ADB 反向转发不可用，设备可能无法联网"
+        keys = "、".join(_PROXY_SETTING_KEYS)
+        return (
+            f"起手：发现指向抓包端口的全局代理，归属未确认，保留原样。{state}。"
+            f"请在同一设备用 adb reverse --list 核对转发，再用 adb shell settings get global <键>"
+            f" 逐项核对 {keys}；只按已知的抓包前配置恢复，勿整组清除。"
+        )
+    return ""
+
+
+def _device_cleanup_serial(serial: str | None) -> str | None:
+    if serial:
+        return serial
+    resolved = (_adb_capture(["get-serialno"]) or "").strip()
+    return resolved if resolved != "unknown" and len(resolved.split()) == 1 else None
 
 
 def _adb_reverse(serial: str | None = None) -> bool:
-    """adb reverse tcp:8080 tcp:8080，让设备 localhost 回流到主机 mitmproxy。"""
-    ok = _adb(["reverse", f"tcp:{_PROXY_PORT}", f"tcp:{_PROXY_PORT}"], serial)
-    if not ok:
-        logger.warning("[capture] adb reverse 失败（不阻断抓包）")
-    return ok
+    endpoint = f"tcp:{_PROXY_PORT}"
+    # ADB enforces ownership at creation. A list-then-bind check alone races.
+    return _adb(["reverse", "--no-rebind", endpoint, endpoint], serial)
 
 
-def _adb_remove_reverse(serial: str | None = None) -> None:
-    """还原 adb reverse。"""
-    if not _adb(["reverse", "--remove", f"tcp:{_PROXY_PORT}"], serial):
-        logger.warning("[capture] adb reverse --remove 失败（请手动还原）")
+def _reverse_destination(serial: str | None) -> tuple[bool, str | None]:
+    raw = _adb_capture(["reverse", "--list"], serial)
+    if raw is None:
+        return False, None
+    endpoint = f"tcp:{_PROXY_PORT}"
+    remotes: list[str] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 3:
+            return False, None
+        if parts[1] == endpoint:
+            remotes.append(parts[2])
+    return (False, None) if len(remotes) > 1 else (True, remotes[0] if remotes else None)
+
+
+def _adb_remove_reverse(serial: str | None = None) -> str:
+    endpoint = f"tcp:{_PROXY_PORT}"
+    known, destination = _reverse_destination(serial)
+    if not known:
+        return "unverified"
+    if destination is None:
+        return "removed"
+    if destination != endpoint:
+        return "external_preserved"
+    _adb(["reverse", "--remove", endpoint], serial)
+    known, destination = _reverse_destination(serial)
+    return "removed" if known and destination is None else "unverified"
 
 
 def _adb(extra: list[str], serial: str | None = None) -> bool:
