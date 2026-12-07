@@ -1935,10 +1935,17 @@ def _verified_split_signer(
         diagnostics = [line for line in proc.stdout.splitlines() if line.lstrip().startswith(("WARNING", "ERROR"))]
         if proc.stderr or (diagnostics and not (legacy and v3_verified and diagnostics == [legacy_warning])):
             raise ApkParseError("Split signature verifier reported an unexpected diagnostic.")
-        certs = re.findall(r"^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})\s*$", proc.stdout, re.M)
-        if len(certs) != 1:
+        digest_lines = [line for line in proc.stdout.splitlines() if " certificate SHA-256 digest:" in line]
+        if len(digest_lines) != 1:
             raise ApkParseError("Split signer certificate could not be verified.")
-        return certs[0].lower(), proc.stdout
+        # Build Tools 37 identifies the signer by its signature scheme in each API window.
+        cert = re.fullmatch(
+            r"(?:Signer #1|V2 Signer:|V3\.0 Signer:) certificate SHA-256 digest: ([0-9a-fA-F]{64})",
+            digest_lines[0],
+        )
+        if cert is None:
+            raise ApkParseError("Split signer certificate could not be verified.")
+        return cert.group(1).lower(), proc.stdout
 
     def scheme(output: str, version: str) -> bool:
         return bool(re.search(rf"^Verified using {re.escape(version)} scheme .*: true\s*$", output, re.M))

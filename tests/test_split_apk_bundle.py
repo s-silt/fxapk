@@ -232,6 +232,29 @@ def test_real_verifier_when_available(tmp_path, members, monkeypatch):
     assert isolated.certificates()[0].sha256 == SIGNER
 
 
+@pytest.mark.parametrize("extra", [None, "V2 Signer:", "Unknown signer:"])
+def test_build_tools_37_certificate_labels(tmp_path, monkeypatch, extra):
+    def verify(args, **kwargs):
+        legacy = "--max-sdk-version" in args
+        label = "V2 Signer:" if legacy else "V3.0 Signer:"
+        stdout = (
+            "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+            f"Verified using v3 scheme (APK Signature Scheme v3): {str(not legacy).lower()}\n"
+            f"Number of signers: 1\n{label} certificate SHA-256 digest: {SIGNER}\n"
+        )
+        if extra:
+            stdout += f"{extra} certificate SHA-256 digest: {SIGNER}\n"
+        return apk.proctree.OwnedRun(0, stdout, "", False, True, True, False, ())
+
+    monkeypatch.setattr(apk.proctree, "run_owned", verify)
+    args = ((["fake"], {}), tmp_path / "member.apk", time.monotonic() + 20)
+    if extra is None:
+        assert apk._verified_split_signer(*args) == (SIGNER, ["v2", "v3"])
+    else:
+        with pytest.raises(apk.ApkParseError, match="certificate"):
+            apk._verified_split_signer(*args)
+
+
 def test_no_verifier_is_a_hard_error(monkeypatch):
     monkeypatch.setattr(apk.tools, "resolve_apksigner", lambda: None)
     with pytest.raises(apk.ApkParseError, match="requires apksigner"):
