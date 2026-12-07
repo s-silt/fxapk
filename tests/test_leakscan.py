@@ -1252,10 +1252,11 @@ def test_uncommitted_paths_counts_a_rename_as_one_change(tmp_path: Path, monkeyp
 
     # 钉死 rename 检测：用户全局 gitconfig 可设 status.renames=false，那会把重命名拆成
     # 普通的 A+D 两条单段记录，本测试要走的「两段记录」解析路径就测不到了。
-    # uncommitted_paths 内部起的 git 子进程继承 os.environ，故这里 setenv 对它同样生效。
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", "status.renames")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+    # 追加到已有配置之后。Windows 恢复空环境值时可能将其删除，不能覆盖继承的槽位。
+    count = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+    monkeypatch.setenv(f"GIT_CONFIG_KEY_{count}", "status.renames")
+    monkeypatch.setenv(f"GIT_CONFIG_VALUE_{count}", "true")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", str(count + 1))
 
     repo = tmp_path / "repo"
     repo.mkdir()
