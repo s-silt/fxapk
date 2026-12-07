@@ -1935,7 +1935,18 @@ def _verified_split_signer(
         diagnostics = [line for line in proc.stdout.splitlines() if line.lstrip().startswith(("WARNING", "ERROR"))]
         if proc.stderr or (diagnostics and not (legacy and v3_verified and diagnostics == [legacy_warning])):
             raise ApkParseError("Split signature verifier reported an unexpected diagnostic.")
-        digest_lines = [line for line in proc.stdout.splitlines() if " certificate SHA-256 digest:" in line]
+        lines = proc.stdout.splitlines()
+        digest_lines = [line for line in lines if " certificate SHA-256 digest:" in line]
+        stamp_lines = [
+            line for line in digest_lines
+            if re.fullmatch(r"Source Stamp Signer:? certificate SHA-256 digest: [0-9a-fA-F]{64}", line)
+        ]
+        if stamp_lines:
+            stamp_status = [line for line in lines if line.startswith("Verified for SourceStamp:")]
+            if len(stamp_lines) != 1 or stamp_status != ["Verified for SourceStamp: true"]:
+                raise ApkParseError("Split signer certificate could not be verified.")
+            # Source Stamp authenticates distribution, not the app's signing identity.
+            digest_lines.remove(stamp_lines[0])
         if len(digest_lines) != 1:
             raise ApkParseError("Split signer certificate could not be verified.")
         # Build Tools 37 identifies the signer by its signature scheme in each API window.

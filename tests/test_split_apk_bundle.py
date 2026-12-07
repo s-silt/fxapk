@@ -255,6 +255,45 @@ def test_build_tools_37_certificate_labels(tmp_path, monkeypatch, extra):
             apk._verified_split_signer(*args)
 
 
+@pytest.mark.parametrize("build_tools", [35, 37])
+@pytest.mark.parametrize(
+    ("stamp_status", "stamp_copies", "include_app", "accepted"),
+    [
+        ("true", 1, True, True),
+        ("false", 1, True, False),
+        (None, 1, True, False),
+        ("true", 2, True, False),
+        ("true", 1, False, False),
+    ],
+)
+def test_source_stamp_is_not_an_app_signer(
+    tmp_path, monkeypatch, build_tools, stamp_status, stamp_copies, include_app, accepted,
+):
+    def verify(args, **kwargs):
+        legacy = "--max-sdk-version" in args
+        label = "Signer #1" if build_tools == 35 else ("V2 Signer:" if legacy else "V3.0 Signer:")
+        stamp_label = "Source Stamp Signer" if build_tools == 35 else "Source Stamp Signer:"
+        stdout = (
+            "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+            f"Verified using v3 scheme (APK Signature Scheme v3): {str(not legacy).lower()}\n"
+            "Number of signers: 1\n"
+        )
+        if stamp_status is not None:
+            stdout += f"Verified for SourceStamp: {stamp_status}\n"
+        if include_app:
+            stdout += f"{label} certificate SHA-256 digest: {SIGNER}\n"
+        stdout += f"{stamp_label} certificate SHA-256 digest: {'f' * 64}\n" * stamp_copies
+        return apk.proctree.OwnedRun(0, stdout, "", False, True, True, False, ())
+
+    monkeypatch.setattr(apk.proctree, "run_owned", verify)
+    args = ((["fake"], {}), tmp_path / "member.apk", time.monotonic() + 20)
+    if accepted:
+        assert apk._verified_split_signer(*args) == (SIGNER, ["v2", "v3"])
+    else:
+        with pytest.raises(apk.ApkParseError, match="certificate"):
+            apk._verified_split_signer(*args)
+
+
 def test_no_verifier_is_a_hard_error(monkeypatch):
     monkeypatch.setattr(apk.tools, "resolve_apksigner", lambda: None)
     with pytest.raises(apk.ApkParseError, match="requires apksigner"):
