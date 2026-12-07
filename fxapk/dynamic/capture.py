@@ -738,7 +738,7 @@ def _capture(
     proxy_attempted = False  # 是否尝试过写设备代理（读回未确认也要在 finally 清理，避免遗留死代理）
     reverse_set = False
     original_proxy: dict[str, str] | None = None
-    written_proxy: dict[str, str] | None = None
+    proxy_write = _ProxyWriteReceipt()
     proxy_cleanup = "not_needed"
     reverse_cleanup = "not_needed"
     tcpdump_cleanup = "not_needed"
@@ -852,10 +852,7 @@ def _capture(
                 else:
                     original_proxy = baseline
                     proxy_attempted = True
-                    proxy_set = _adb_set_proxy(cleanup_serial)
-                    known, observed = _proxy_settings_residue(cleanup_serial)
-                    if known and _is_capture_proxy(observed):
-                        written_proxy = observed
+                    proxy_set = _adb_set_proxy(cleanup_serial, receipt=proxy_write)
                     if proxy_set:
                         playbook.append(f"adb 设全局代理 {_PROXY_HOST}:{_PROXY_PORT}")
 
@@ -1089,7 +1086,7 @@ def _capture(
                 warnings.append(notice)
         proxy_restored = True
         if proxy_attempted and original_proxy is not None:
-            proxy_cleanup = _restore_proxy(cleanup_serial, original_proxy, written_proxy)
+            proxy_cleanup = _restore_proxy(cleanup_serial, original_proxy, proxy_write.acknowledged or proxy_set)
             proxy_restored = proxy_cleanup in ("restored", "external_preserved")
             if proxy_cleanup == "restored":
                 playbook.append("还原：已核对设备全局代理五项设置")
@@ -2159,19 +2156,27 @@ def _proxy_readback(serial: str | None = None) -> str:
     return "" if val in ("", "null") else val
 
 
-def _adb_set_proxy(serial: str | None = None) -> bool:
-    """设设备全局 HTTP 代理并**读回确认**；普通 ``settings put`` 未生效则 root 兜底再读回。
+@dataclass
+class _ProxyWriteReceipt:
+    acknowledged: bool = False
 
-    ★P1：只有读回确认代理值 == 目标才返回 True——``settings put`` 返回 0 不代表真生效
-    （部分设备被策略拦 / 需 root）。返回 False 即明确降级，供 P0-4 capture_signals 如实标注，
-    不谎称 MITM 就绪。best-effort、不阻断抓包（floor pcap 仍可保底）。
-    """
+
+def _adb_set_proxy(serial: str | None = None, *, receipt: _ProxyWriteReceipt | None = None) -> bool:
+    """Return immediate readback separately from the device's write acknowledgement."""
     target = f"{_PROXY_HOST}:{_PROXY_PORT}"
-    _adb(["shell", "settings", "put", "global", "http_proxy", target], serial)
-    if _proxy_readback(serial) == target:
+    acknowledged = _adb(["shell", "settings", "put", "global", "http_proxy", target], serial)
+    if receipt is not None:
+        receipt.acknowledged = acknowledged
+    current = _proxy_readback(serial)
+    if current == target:
         return True
-    # 普通 put 未读回生效 → root 兜底（部分设备 settings 需 root / 或被策略限制）。
-    provision._adb_root_shell(f"settings put global http_proxy {target}", serial)
+    if current not in _INACTIVE_PROXY_VALUES["http_proxy"]:
+        # Avoid replaying a write over an observed external change.
+        return False
+    # Keep the established root fallback when the first write was not effective.
+    root_written = provision._adb_root_shell(f"settings put global http_proxy {target}", serial)
+    if receipt is not None:
+        receipt.acknowledged = acknowledged or root_written
     if _proxy_readback(serial) == target:
         logger.info("[capture] 设备全局代理经 root 兜底设置成功（读回确认 %s）", target)
         return True
@@ -2250,14 +2255,18 @@ def _proxy_inactive(settings: dict[str, str]) -> bool:
     return all(value in _INACTIVE_PROXY_VALUES[key] for key, value in settings.items())
 
 
-def _is_capture_proxy(settings: dict[str, str]) -> bool:
-    """Compare only with the known settings written by our own proxy setup."""
-    target = f"{_PROXY_HOST}:{_PROXY_PORT}"
-    return settings.get("http_proxy") == target and all(
-        key == "http_proxy"
-        or value in _INACTIVE_PROXY_VALUES[key]
+def _is_capture_proxy_value(key: str, value: str) -> bool:
+    return (
+        (key == "http_proxy" and value == f"{_PROXY_HOST}:{_PROXY_PORT}")
         or (key == "global_http_proxy_host" and value == _PROXY_HOST)
         or (key == "global_http_proxy_port" and value == str(_PROXY_PORT))
+    )
+
+
+def _is_capture_proxy(settings: dict[str, str]) -> bool:
+    """Require the legacy target and allow only known Android-derived companion keys."""
+    return settings.get("http_proxy") == f"{_PROXY_HOST}:{_PROXY_PORT}" and all(
+        value in _INACTIVE_PROXY_VALUES[key] or _is_capture_proxy_value(key, value)
         for key, value in settings.items()
     )
 
@@ -2273,7 +2282,7 @@ def _references_capture_proxy(settings: dict[str, str]) -> bool:
 
 
 def _restore_proxy(
-    serial: str | None, original: dict[str, str], written: dict[str, str] | None
+    serial: str | None, original: dict[str, str], write_acknowledged: bool
 ) -> str:
     """Only remove values proven to belong to this run; unknown is never success."""
     ok, current = _proxy_settings_residue(serial)
@@ -2281,7 +2290,7 @@ def _restore_proxy(
         return "unverified"
     if current == original:
         return "restored"
-    if written is None or current != written:
+    if not write_acknowledged or not _is_capture_proxy(current):
         return "unverified" if _references_capture_proxy(current) else "external_preserved"
     # Only known disabled defaults can be replayed; never interpolate arbitrary
     # settings in a device shell command. Re-read after the legacy key, which
@@ -2293,8 +2302,8 @@ def _restore_proxy(
         if not ok:
             return "unverified"
         if any(
-            written.get(k) != value and original.get(k) != value
-            and value not in _INACTIVE_PROXY_VALUES[k]
+            original.get(k) != value and value not in _INACTIVE_PROXY_VALUES[k]
+            and not _is_capture_proxy_value(k, value)
             for k, value in current.items()
         ):
             return "unverified" if _references_capture_proxy(current) else "external_preserved"
@@ -3397,6 +3406,9 @@ def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
             )
             if exited:
                 handle.stop_status = "exited"
+        if handle.stop_status != "exited":
+            # A header-valid copy of a still-open file must not feed ordinary PCAP evidence.
+            return None
         _write_floor_netstate(out_path, handle.net_start, _snapshot_netstate(serial))
         # 2) adb pull 到**唯一临时文件**：要求 _adb 返回成功【且】临时文件 magic/size 有效——
         #    ★防旧证据误判（P0-3 复审）：若直接拉到固定 floor.pcap，本轮 pull 失败不覆盖旧文件时，
@@ -3419,14 +3431,13 @@ def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
                 logger.exception("[capture] floor：替换 floor.pcap 失败（保留远端 pcap）")
                 return None
             logger.info("[capture] floor：带外 pcap 已拉回 %s（%d 字节）", local, local.stat().st_size)
-            if handle.stop_status == "exited":
-                cleaned = provision._adb_root_shell(
-                    '[ "$(id -u)" = 0 ] || exit 1; '
-                    f"rm -f {handle.remote_path} {handle.pid_path} && "
-                    f"[ ! -e {handle.remote_path} ] && [ ! -e {handle.pid_path} ]",
-                    serial,
-                )
-                handle.pcap_status = "removed" if cleaned else "unverified"
+            cleaned = provision._adb_root_shell(
+                '[ "$(id -u)" = 0 ] || exit 1; '
+                f"rm -f {handle.remote_path} {handle.pid_path} && "
+                f"[ ! -e {handle.remote_path} ] && [ ! -e {handle.pid_path} ]",
+                serial,
+            )
+            handle.pcap_status = "removed" if cleaned else "unverified"
             return local
         try:
             tmp.unlink(missing_ok=True)  # 失败的临时文件不留

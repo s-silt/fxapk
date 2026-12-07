@@ -105,6 +105,7 @@ _REAL_PROXY_STARTUP_NOTICE = capture._proxy_startup_notice
 _REAL_RESTORE_PROXY = capture._restore_proxy
 _REAL_ADB_CLEAR_PROXY = capture._adb_clear_proxy
 _REAL_ADB_REVERSE = capture._adb_reverse
+_REAL_STOP_FLOOR_PCAP = capture._stop_floor_pcap
 
 
 def _stub_orchestration(
@@ -143,7 +144,7 @@ def _stub_orchestration(
         lambda package, sink, jsbridge_sink=None, api_sink=None, antidetect_sink=None, credential_sink=None, sqlcipher_sink=None, clipboard_sink=None, remote_control_sink=None, serial=None, **_frida_kw: (None, None),
     )
     monkeypatch.setattr(capture, "_adb_reverse", lambda serial=None: (calls["adb"].append("reverse") or True))
-    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None: (calls["adb"].append("proxy") or True))
+    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None, **_kw: (calls["adb"].append("proxy") or True))
     # 主机端口就绪探测：单测里默认"已就绪"。不 stub 会真去 connect 本机 8080、
     # 每个用例白等满超时（实测把整份用例拖到分钟级）。
     monkeypatch.setattr(capture, "_mitm_port_ready", lambda *a, **k: True)
@@ -357,7 +358,7 @@ def test_capture_total_failure_is_degraded_not_fake_done(monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "_parse_flows", lambda f: [])
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda *a, **k: None)
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
-    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None: False)  # 代理起不来
+    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None, **_kw: False)  # 代理起不来
     monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: None)  # 无 floor pcap
 
     result = capture.run("com.test.app", out_dir=str(tmp_path), duration=1)
@@ -378,7 +379,7 @@ def test_capture_proxy_ok_but_quiet_app_still_done(monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "_parse_flows", lambda f: [])
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda *a, **k: None)
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
-    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None: True)  # 代理起成功
+    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None, **_kw: True)  # 代理起成功
     monkeypatch.setattr(capture, "_adb_reverse", lambda serial=None: True)  # reverse 成 → MITM 通道通
 
     result = capture.run("com.test.app", out_dir=str(tmp_path), duration=1)
@@ -941,7 +942,7 @@ def test_capture_proxy_up_but_reverse_fail_is_degraded(monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "_parse_flows", lambda f: [])
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda *a, **k: None)
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
-    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None: True)  # 代理成
+    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None, **_kw: True)  # 代理成
     monkeypatch.setattr(capture, "_adb_reverse", lambda serial=None: False)  # reverse 失败
     monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: None)  # 无 floor
 
@@ -951,23 +952,37 @@ def test_capture_proxy_up_but_reverse_fail_is_degraded(monkeypatch, tmp_path):
     assert data["capture_signals"]["mitm_channel_ok"] is False
 
 
-def test_capture_clears_proxy_even_when_set_unconfirmed(monkeypatch, tmp_path):
+@pytest.mark.parametrize("initial_readback", ["legacy_only", "read_failed"])
+def test_capture_restores_proxy_after_acknowledged_write(monkeypatch, tmp_path, initial_readback):
     _set_capabilities(monkeypatch)
     _stub_orchestration(monkeypatch, mitm=_FakeProc(), frida=_FakeProc())
     monkeypatch.setattr(capture, "_parse_flows", lambda f: [])
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda *a, **k: None)
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
-    values = {}
+    state = {}
     target = f"{capture._PROXY_HOST}:{capture._PROXY_PORT}"
-    monkeypatch.setattr(capture, "_proxy_settings_residue", lambda serial=None: (True, values.copy()))
-    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None: values.update(http_proxy=target) or False)
+    monkeypatch.setattr(capture, "_proxy_settings_residue", lambda serial=None: (True, state.copy()))
     monkeypatch.setattr(capture, "_restore_proxy", _REAL_RESTORE_PROXY)
-    monkeypatch.setattr(capture, "_adb", lambda extra, serial=None: values.pop(extra[-1], None) is not None)
+
+    def set_proxy(serial=None, *, receipt):
+        receipt.acknowledged = True
+        state["http_proxy"] = target
+        return initial_readback == "legacy_only"
+
+    def add_companion_settings(*args, **kwargs):
+        if state.get("http_proxy") == target:
+            state["global_http_proxy_host"] = capture._PROXY_HOST
+            state["global_http_proxy_port"] = str(capture._PROXY_PORT)
+
+    monkeypatch.setattr(capture, "_adb_set_proxy", set_proxy)
+    monkeypatch.setattr(capture, "_wait", add_companion_settings)
+    monkeypatch.setattr(capture, "_adb", lambda extra, serial=None: state.pop(extra[-1], None) is not None)
 
     capture.run("com.test.app", out_dir=str(tmp_path), duration=1)
     report = json.loads((tmp_path / "runtime_report.json").read_text(encoding="utf-8"))
-    assert values == {}
+    assert state == {}
     assert report["capture_signals"]["device_cleanup"]["proxy"] == "restored"
+
 
 
 def test_app_uid_parses_dumpsys(monkeypatch):
@@ -1575,7 +1590,7 @@ def test_capture_floor_only_skips_mitm_and_proxy(monkeypatch, tmp_path):
     started = {"mitm": False, "proxy": False}
     monkeypatch.setattr(capture, "_start_mitmdump", lambda f: started.__setitem__("mitm", True))
     monkeypatch.setattr(
-        capture, "_adb_set_proxy", lambda serial=None: (started.__setitem__("proxy", True), True)[1]
+        capture, "_adb_set_proxy", lambda serial=None, **_kw: (started.__setitem__("proxy", True), True)[1]
     )
     monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
     floorp = tmp_path / "floor.pcap"
@@ -3512,7 +3527,7 @@ def test_capture_run_threads_serial_to_adb_and_frida(monkeypatch, tmp_path):
     # 覆写为记录 serial 的桩（_stub_orchestration 的 adb 桩不带 serial）。
     seen: dict[str, Any] = {"reverse": None, "proxy": None, "frida_serial": None, "session_serial": "MISSING"}
     monkeypatch.setattr(capture, "_adb_reverse", lambda serial=None: seen.__setitem__("reverse", serial) or True)
-    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None: seen.__setitem__("proxy", serial) or True)
+    monkeypatch.setattr(capture, "_adb_set_proxy", lambda serial=None, **_kw: seen.__setitem__("proxy", serial) or True)
     monkeypatch.setattr(capture, "_adb_clear_proxy", lambda serial=None: None)
     monkeypatch.setattr(capture, "_adb_remove_reverse", lambda serial=None: None)
     monkeypatch.setattr(
@@ -4312,16 +4327,27 @@ def test_floor_cannot_delete_remote_file_without_confirmed_exit(monkeypatch, tmp
         cmds.append(cmd)
         return signal_ok if "kill -INT" in cmd else False
 
-    def fake_pull(remote, path, serial=None):
-        path.write_bytes(b"\xa1\xb2\xc3\xd4" + bytes(32))
-        return True
-
     handle = capture._FloorPcap("/data/local/tmp/test.pcap", "/data/local/tmp/test.pid", "device")
     monkeypatch.setattr(capture.provision, "_adb_root_shell", fake_shell)
-    monkeypatch.setattr(capture, "_adb_pull_to", fake_pull)
-    assert capture._stop_floor_pcap(handle, tmp_path) is not None
+    monkeypatch.setattr(capture, "_adb_pull_to", lambda *a: pytest.fail("unsealed PCAP must not be pulled"))
+    assert capture._stop_floor_pcap(handle, tmp_path) is None
     assert handle.stop_status == "unverified" and handle.pcap_status == "retained"
     assert not any("rm -f" in cmd or "pkill" in cmd for cmd in cmds)
+
+
+def test_floor_only_capture_does_not_use_unsealed_pcap(monkeypatch, tmp_path):
+    _set_capabilities(monkeypatch)
+    _stub_orchestration(monkeypatch, mitm=None, frida=None)
+    handle = capture._FloorPcap("/data/local/tmp/test.pcap", "/data/local/tmp/test.pid", "device")
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: handle)
+    monkeypatch.setattr(capture, "_stop_floor_pcap", _REAL_STOP_FLOOR_PCAP)
+    monkeypatch.setattr(capture.provision, "_adb_root_shell", lambda *a, **k: False)
+    monkeypatch.setattr(capture, "_adb_pull_to", lambda *a: pytest.fail("unsealed PCAP must not be pulled"))
+    capture.run("com.test.app", out_dir=str(tmp_path), mode="floor-only", duration=1)
+    report = json.loads((tmp_path / "runtime_report.json").read_text(encoding="utf-8"))
+    assert report["capture_complete"] is False
+    assert report["capture_signals"]["floor_pulled"] is False
+    assert report["capture_signals"]["device_cleanup"]["remote_pcap"] == "retained"
 
 
 def test_stop_floor_pcap_none_on_pull_fail(monkeypatch, tmp_path):
@@ -4410,7 +4436,7 @@ def test_floor_starts_before_proxy(monkeypatch, tmp_path):
         capture, "_start_floor_pcap", lambda *a, **k: (order.append("floor"), None)[1]
     )
     monkeypatch.setattr(
-        capture, "_adb_set_proxy", lambda serial=None: (order.append("proxy"), True)[1]
+        capture, "_adb_set_proxy", lambda serial=None, **_kw: (order.append("proxy"), True)[1]
     )
 
     capture.run("com.x", out_dir=str(tmp_path), duration=1)
@@ -4750,7 +4776,7 @@ def test_reverse_failure_must_not_set_device_proxy(monkeypatch, tmp_path):
     set_calls = {"n": 0}
     monkeypatch.setattr(
         capture, "_adb_set_proxy",
-        lambda serial=None: (set_calls.__setitem__("n", set_calls["n"] + 1), True)[1],
+        lambda serial=None, **_kw: (set_calls.__setitem__("n", set_calls["n"] + 1), True)[1],
     )
 
     result = capture.run("com.test.app", out_dir=str(tmp_path), duration=1)
@@ -4784,7 +4810,7 @@ def test_capture_preserves_already_configured_proxy(monkeypatch, tmp_path, key):
 def test_proxy_restore_does_not_touch_unknown_or_external_changes(monkeypatch, known, settings, expected):
     monkeypatch.setattr(capture, "_proxy_settings_residue", lambda serial=None: (known, settings))
     monkeypatch.setattr(capture, "_adb", lambda *a, **k: pytest.fail("unexpected proxy mutation"))
-    assert _REAL_RESTORE_PROXY("device", {}, {"http_proxy": "127.0.0.1:8080"}) == expected
+    assert _REAL_RESTORE_PROXY("device", {}, True) == expected
 
 
 def test_proxy_restore_keeps_disabled_defaults_exact(monkeypatch):
@@ -4804,7 +4830,7 @@ def test_proxy_restore_keeps_disabled_defaults_exact(monkeypatch):
         return True
 
     monkeypatch.setattr(capture, "_adb", fake_adb)
-    assert _REAL_RESTORE_PROXY("device", baseline, captured) == "restored"
+    assert _REAL_RESTORE_PROXY("device", baseline, True) == "restored"
     assert current == baseline
 
 
