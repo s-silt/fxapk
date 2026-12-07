@@ -750,7 +750,7 @@ def _capture(
     ui_observations: list[dict[str, Any]] = []
 
     try:
-        notice = _proxy_startup_notice(serial)
+        notice = _proxy_startup_notice(cleanup_serial)
         if notice:
             playbook.append(notice)
             warnings.append(notice)
@@ -2324,7 +2324,16 @@ def _proxy_startup_notice(serial: str | None) -> str:
     if not ok:
         return "起手：全局代理状态无法核验，未自动改动"
     if _references_capture_proxy(settings):
-        return "起手：发现指向抓包端口的全局代理，归属未确认，保留原样"
+        if serial is not None and _reverse_destination(serial) == (True, None):
+            state = "未见对应 ADB 反向转发，系统代理可能导致设备无法联网"
+        else:
+            state = "若对应 ADB 反向转发不可用，设备可能无法联网"
+        keys = "、".join(_PROXY_SETTING_KEYS)
+        return (
+            f"起手：发现指向抓包端口的全局代理，归属未确认，保留原样。{state}。"
+            f"请在同一设备用 adb reverse --list 核对转发，再用 adb shell settings get global <键>"
+            f" 逐项核对 {keys}；只按已知的抓包前配置恢复，勿整组清除。"
+        )
     return ""
 
 
@@ -3213,7 +3222,7 @@ def _snapshot_netstate(serial: str | None = None) -> dict[str, str]:
 
 
 def _write_floor_netstate(
-    out_path: Path, net_start: dict[str, str] | None, net_end: dict[str, str]
+    out_path: Path, net_start: dict[str, str] | None, net_end: dict[str, str], *, stop_confirmed: bool = True,
 ) -> bool:
     """写 floor 网络态留痕 + 漂移检测 sidecar（``floor.netstate.json``）；漂移则 WARNING。返回是否漂移。
 
@@ -3240,8 +3249,11 @@ def _write_floor_netstate(
         )
     else:
         note = "开抓与停抓出站网络态一致（未见漂移）。"
+    if not stop_confirmed:
+        note = "末端快照仅对应尝试收尾时刻，未确认抓包已经停止。" + note
     payload = {
         "drifted": drifted,
+        "end_phase": "after_stop" if stop_confirmed else "unconfirmed_stop_attempt",
         "changed_fields": changed,
         "start": start,
         "end": end,
@@ -3406,10 +3418,13 @@ def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
             )
             if exited:
                 handle.stop_status = "exited"
+        _write_floor_netstate(
+            out_path, handle.net_start, _snapshot_netstate(serial),
+            stop_confirmed=handle.stop_status == "exited",
+        )
         if handle.stop_status != "exited":
             # A header-valid copy of a still-open file must not feed ordinary PCAP evidence.
             return None
-        _write_floor_netstate(out_path, handle.net_start, _snapshot_netstate(serial))
         # 2) adb pull 到**唯一临时文件**：要求 _adb 返回成功【且】临时文件 magic/size 有效——
         #    ★防旧证据误判（P0-3 复审）：若直接拉到固定 floor.pcap，本轮 pull 失败不覆盖旧文件时，
         #    旧 floor.pcap 会被当本轮成功、随后误删本轮远端证据。临时文件+校验通过才原子替换。

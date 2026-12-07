@@ -4320,19 +4320,25 @@ def test_stop_floor_pcap_kills_by_pid_pulls_and_cleans(monkeypatch, tmp_path):
 @pytest.mark.parametrize("signal_ok", [False, True])
 def test_floor_cannot_delete_remote_file_without_confirmed_exit(monkeypatch, tmp_path, signal_ok):
     monkeypatch.setattr(capture, "_wait", lambda *a, **k: None)
-    monkeypatch.setattr(capture, "_snapshot_netstate", lambda *a: {})
+    monkeypatch.setattr(capture, "_snapshot_netstate", lambda *a: {"iface": "wlan1"})
     cmds = []
 
     def fake_shell(cmd, serial=None):
         cmds.append(cmd)
         return signal_ok if "kill -INT" in cmd else False
 
-    handle = capture._FloorPcap("/data/local/tmp/test.pcap", "/data/local/tmp/test.pid", "device")
+    handle = capture._FloorPcap(
+        "/data/local/tmp/test.pcap", "/data/local/tmp/test.pid", "device", net_start={"iface": "wlan0"}
+    )
     monkeypatch.setattr(capture.provision, "_adb_root_shell", fake_shell)
     monkeypatch.setattr(capture, "_adb_pull_to", lambda *a: pytest.fail("unsealed PCAP must not be pulled"))
     assert capture._stop_floor_pcap(handle, tmp_path) is None
     assert handle.stop_status == "unverified" and handle.pcap_status == "retained"
     assert not any("rm -f" in cmd or "pkill" in cmd for cmd in cmds)
+    sidecar = json.loads((tmp_path / capture._FLOOR_NETSTATE_NAME).read_text(encoding="utf-8"))
+    assert sidecar["start"] == {"iface": "wlan0"} and sidecar["end"] == {"iface": "wlan1"}
+    assert sidecar["end_phase"] == "unconfirmed_stop_attempt"
+    assert sidecar["drifted"] is True
 
 
 def test_floor_only_capture_does_not_use_unsealed_pcap(monkeypatch, tmp_path):
@@ -4889,14 +4895,27 @@ def test_proxy_startup_notice_is_read_only(monkeypatch, known, settings, notice)
     assert notice in actual if notice else actual == ""
 
 
-def test_prerequisite_early_exit_warns_without_clearing_proxy(monkeypatch, tmp_path):
-    monkeypatch.setattr(capture, "_detect_missing", lambda *a, **k: ["mitmproxy 未安装"])
-    monkeypatch.setattr(capture, "_proxy_settings_residue", lambda serial=None: (True, {"http_proxy": "127.0.0.1:8080"}))
-    monkeypatch.setattr(capture, "_adb", lambda *a, **k: pytest.fail("unexpected proxy mutation"))
+def test_prior_loopback_proxy_retry_and_early_exit_warn_without_overwriting(monkeypatch, tmp_path):
+    _set_capabilities(monkeypatch)
+    calls = _stub_orchestration(monkeypatch, mitm=_FakeProc(), frida=_FakeProc())
+    monkeypatch.setattr(capture, "_proxy_startup_notice", _REAL_PROXY_STARTUP_NOTICE)
+    values = {"http_proxy": "127.0.0.1:8080"}
+    monkeypatch.setattr(capture, "_proxy_settings_residue", lambda serial=None: (True, values.copy()))
+    monkeypatch.setattr(capture, "_reverse_destination", lambda serial: (True, None))
+    monkeypatch.setattr(capture, "_adb", lambda *a, **k: pytest.fail("must preserve an unknown prior proxy"))
 
-    result = capture.run("com.test.app", out_dir=str(tmp_path), duration=1)
-    assert result["status"] == "skipped"
-    assert "归属未确认" in " ".join(result["playbook"])
+    first = capture.run("com.test.app", out_dir=str(tmp_path), duration=1, serial="device")
+    monkeypatch.setattr(capture, "_detect_missing", lambda *a, **k: ["mitmproxy 未安装"])
+    second = capture.run("com.test.app", out_dir=str(tmp_path), duration=1, serial="device")
+    assert second["status"] == "skipped"
+    for result in (first, second):
+        trail = " ".join(result["playbook"])
+        assert "归属未确认" in trail and "无法联网" in trail
+        assert "settings get global" in trail
+        assert all(key in trail for key in capture._PROXY_SETTING_KEYS)
+        assert "settings delete global" not in trail
+    assert values == {"http_proxy": "127.0.0.1:8080"}
+    assert not {"reverse", "proxy", "clear_proxy"}.intersection(calls["adb"])
 
 
 def test_residue_readback_failure_is_not_mistaken_for_clean(monkeypatch):
