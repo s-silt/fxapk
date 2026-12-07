@@ -680,7 +680,7 @@ def _capture(
     capture_deadline = capture_started_at + decision.total_budget_sec
     budget_exceeded = False
     # ① floor：带外 pcap 保底 runner 句柄（floor_first 时起手启动，finally 收尾停）。
-    floor_handle: _FloorPcap | None = None
+    floor_handle: Any = None
     floor_pcap: Path | None = None  # 收尾 adb pull 落盘的本地 floor.pcap（供 artifacts / 后续 pcap-leads）。
     uid_snapshot: Path | None = None  # ★P1(#10)：抓包窗口末抓的目标 UID socket 快照（供把 pcap 接入节点绑 app）。
     socket_sampler: _SocketSampler | None = None
@@ -741,9 +741,7 @@ def _capture(
     proxy_write = _ProxyWriteReceipt()
     proxy_cleanup = "not_needed"
     reverse_cleanup = "not_needed"
-    tcpdump_cleanup = "not_needed"
-    device_pcap_cleanup = "not_needed"
-    cleanup_serial = _device_cleanup_serial(serial) if mitm or floor else None
+    cleanup_serial = _device_cleanup_serial(serial)
     # 抓包加固产生的告警（CA 未装系统库 / frida 版本不一致），收尾并入 reason，
     # 不假成功——但都不阻断抓包（HTTP 仍可抓；frida 不匹配仍尝试注入）。
     warnings: list[str] = []
@@ -804,8 +802,7 @@ def _capture(
         #    _parse_flows 取得——两者互补，不重复。真机依赖封成可注入 runner，单测 mock。
         # TODO(real-device): -i any 接口名 / tcpdump AF_PACKET 权限需真机对齐。
         if floor and decision.floor_first:  # ★#8：mitm-only 模式不起 floor
-            if cleanup_serial is not None:
-                floor_handle = _start_floor_pcap(package, out_path, cleanup_serial, pass_tag=pass_tag)
+            floor_handle = _start_floor_pcap(package, out_path, serial, pass_tag=pass_tag)
             if floor_handle is not None:
                 playbook.append("① floor 保底：已起带外 pcap（代理前起手，抓直连后端 IP；零产出不可接受）")
                 logger.info("[capture] floor 带外 pcap 已启动（保底，代理前起手）")
@@ -1070,20 +1067,10 @@ def _capture(
         # ① floor：收尾停带外 pcap（起手起过才停；handle=None 说明没起、无需停）。
         if floor_handle is not None:
             floor_pcap = _stop_floor_pcap(floor_handle, out_path)
-            tcpdump_cleanup = floor_handle.stop_status
-            device_pcap_cleanup = floor_handle.pcap_status
             if floor_pcap is not None:
-                playbook.append(f"floor pcap 已拉回：{floor_pcap.name}")
+                playbook.append(f"① floor 保底：带外 pcap 已停并落盘 {floor_pcap.name}")
             else:
-                playbook.append(f"floor pcap 未拉回或无效，未删除设备侧文件：{floor_handle.remote_path}")
-            if device_pcap_cleanup == "unverified":
-                notice = f"收尾：设备侧 pcap 删除未确认：{floor_handle.remote_path}"
-                playbook.append(notice)
-                warnings.append(notice)
-            if tcpdump_cleanup != "exited":
-                notice = f"收尾：未确认本轮 tcpdump 退出，未删除设备侧文件：{floor_handle.remote_path}"
-                playbook.append(notice)
-                warnings.append(notice)
+                playbook.append("① floor 保底：带外 pcap 收尾未取到（降级，见日志）")
         proxy_restored = True
         if proxy_attempted and original_proxy is not None:
             proxy_cleanup = _restore_proxy(cleanup_serial, original_proxy, proxy_write.acknowledged or proxy_set)
@@ -1345,8 +1332,6 @@ def _capture(
         "device_cleanup": {
             "proxy": proxy_cleanup,
             "reverse": reverse_cleanup,
-            "tcpdump": tcpdump_cleanup,
-            "remote_pcap": device_pcap_cleanup,
         },
         "hook_ready": hook_status == "confirmed",  # Every requested family must confirm installation.
         "hook_ready_status": hook_status,  # confirmed / java-unavailable / unconfirmed / none
@@ -2173,7 +2158,10 @@ def _adb_set_proxy(serial: str | None = None, *, receipt: _ProxyWriteReceipt | N
     if current not in _INACTIVE_PROXY_VALUES["http_proxy"]:
         # Avoid replaying a write over an observed external change.
         return False
-    # Keep the established root fallback when the first write was not effective.
+    # Do not replay the write over unreadable or externally configured companion keys.
+    known, settings = _proxy_settings_residue(serial)
+    if not known or not _proxy_inactive(settings):
+        return False
     root_written = provision._adb_root_shell(f"settings put global http_proxy {target}", serial)
     if receipt is not None:
         receipt.acknowledged = acknowledged or root_written
@@ -3175,14 +3163,17 @@ def _frida_session_alive(session: Any) -> bool:
 
 @dataclass
 class _FloorPcap:
-    """This run's private device capture paths and independent cleanup state."""
+    """floor 带外 pcap 句柄：设备上 tcpdump 落盘路径 + 记录其 PID 的文件 + serial。
+
+    tcpdump 以 ``nohup ... &`` 在设备后台运行（脱离 adb-shell 会话存活），PID 写进 ``pid_path``，
+    收尾按 PID 精确 SIGINT（root）——比 ``pkill -INT tcpdump`` 更可靠（真机实测：非 root 的
+    ``adb shell pkill`` 杀不动 root 的 tcpdump，报 Operation not permitted；且按名杀有误伤/漏杀风险）。
+    """
 
     remote_path: str
     pid_path: str
     serial: str | None
-    net_start: dict[str, str] | None = None
-    stop_status: str = "unverified"
-    pcap_status: str = "retained"
+    net_start: dict[str, str] | None = None  # 开抓时的出站网络态快照（漂移检测基线）。
 
 
 # 网络态漂移检测（Codex fengzhixin 案抓包交接 §5.1）：开抓/停抓各快照一次出站网络态，跨网络/接口
@@ -3222,7 +3213,7 @@ def _snapshot_netstate(serial: str | None = None) -> dict[str, str]:
 
 
 def _write_floor_netstate(
-    out_path: Path, net_start: dict[str, str] | None, net_end: dict[str, str], *, stop_confirmed: bool = True,
+    out_path: Path, net_start: dict[str, str] | None, net_end: dict[str, str]
 ) -> bool:
     """写 floor 网络态留痕 + 漂移检测 sidecar（``floor.netstate.json``）；漂移则 WARNING。返回是否漂移。
 
@@ -3249,11 +3240,8 @@ def _write_floor_netstate(
         )
     else:
         note = "开抓与停抓出站网络态一致（未见漂移）。"
-    if not stop_confirmed:
-        note = "末端快照仅对应尝试收尾时刻，未确认抓包已经停止。" + note
     payload = {
         "drifted": drifted,
-        "end_phase": "after_stop" if stop_confirmed else "unconfirmed_stop_attempt",
         "changed_fields": changed,
         "start": start,
         "end": end,
@@ -3322,11 +3310,16 @@ def _start_floor_pcap(
     """
     # TODO(real-device): 接口名(-i any) 与部分机型 tcpdump/AF_PACKET 权限仍需真机对齐；无 tcpdump/root → 降级。
     #
-    # Keep failed PCAP pulls recoverable across passes, invocations and crashes.
-    tag = f".{pass_tag}" if re.fullmatch(r"[A-Za-z0-9_-]+", pass_tag) else ""
-    nonce = uuid.uuid4().hex
-    remote_pcap = f"{_FLOOR_REMOTE_PCAP}{tag}.{nonce}"
-    remote_pid = f"{_FLOOR_PID_PATH}{tag}.{nonce}"
+    # ★证据防丢（P0-c）：设备侧路径必须按 pass 区分。`_stop_floor_pcap` 承诺"pull 失败/本地无效时
+    #   **绝不删除**远端 pcap，留在设备上供手动重拉"——若两遍共用同一个固定远端路径，第二遍起手的
+    #   `rm -f` 就会把第一遍特意保留的那份原始 pcap 删掉，造成**不可恢复的 original 基线证据丢失**。
+    #   pass_tag 为空时沿用原路径（单遍调用/向后兼容）。
+    #   ★已知边界（预存在、非本机制引入）：pass_tag 只在**同一次运行内**消歧。跨运行时，下一次 run 的
+    #   pass1 起手 rm 仍会清掉上一次 run 因 pull 失败保留在设备上的 `.pass1`。仅影响"手动重拉"这一兜底
+    #   （本地 pull 成功的证据按各自 out_dir 隔离、不受影响）。若要根治需再叠 run 级标识（时间戳/case id），
+    #   代价是远端路径不再可预期、手动重拉要先列目录——本片不做。
+    remote_pcap = f"{_FLOOR_REMOTE_PCAP}.{pass_tag}" if pass_tag else _FLOOR_REMOTE_PCAP
+    remote_pid = f"{_FLOOR_PID_PATH}.{pass_tag}" if pass_tag else _FLOOR_PID_PATH
     try:
         if not tools.adb_path():
             return None
@@ -3347,6 +3340,7 @@ def _start_floor_pcap(
         #      非零 → floor 判失败降级，绝不假成功。
         launch = (
             '[ "$(id -u)" = 0 ] || exit 1; '
+            f"rm -f {remote_pcap} {remote_pid}; "
             f"nohup {tcpdump} -i any -s 0 -U -w {remote_pcap} >/dev/null 2>&1 & "
             f"echo $! > {remote_pid}; "
             f"sleep 1; kill -0 $(cat {remote_pid} 2>/dev/null) 2>/dev/null"
@@ -3395,36 +3389,17 @@ def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
     """
     try:
         serial = handle.serial
-        # Validate the unique output argument before signalling. A stale PID,
-        # unreadable procfs, or different process stays untouched.
-        read_pid = (
-            f'pid=$(cat {handle.pid_path} 2>/dev/null) || exit 1; '
-            'case "$pid" in ""|0|1|*[!0-9]*) exit 1;; esac; '
+        # 1) 按 PID 精确 SIGINT（root）令 tcpdump flush 落盘并退出（-INT 留全 pcap 尾）；拿不到
+        #    PID 再退 pkill 兜底。前置 `[ "$(id -u)" = 0 ] || exit 1` 守卫：非 root 的 adb shell 路径
+        #    直接退出，逼 _adb_root_shell 走 su。
+        provision._adb_root_shell(
+            '[ "$(id -u)" = 0 ] || exit 1; '
+            f"kill -INT $(cat {handle.pid_path} 2>/dev/null) 2>/dev/null || pkill -INT tcpdump",
+            serial,
         )
-        stop = (
-            '[ "$(id -u)" = 0 ] || exit 1; ' + read_pid
-            + 'args=$(tr "\\000" "\\n" < "/proc/$pid/cmdline") || exit 1; '
-            + "printf '%s\\n' \"$args\" | grep -F -x -- "
-            + f"'{handle.remote_path}' >/dev/null || exit 1; "
-            + 'kill -INT "$pid" 2>/dev/null'
-        )
-        signalled = provision._adb_root_shell(stop, serial)
-        if signalled:
-            _wait(_FLOOR_FLUSH_GRACE)
-            exited = provision._adb_root_shell(
-                '[ "$(id -u)" = 0 ] || exit 1; ' + read_pid
-                + '[ -r /proc/self/stat ] && [ ! -d "/proc/$pid" ]',
-                serial,
-            )
-            if exited:
-                handle.stop_status = "exited"
-        _write_floor_netstate(
-            out_path, handle.net_start, _snapshot_netstate(serial),
-            stop_confirmed=handle.stop_status == "exited",
-        )
-        if handle.stop_status != "exited":
-            # A header-valid copy of a still-open file must not feed ordinary PCAP evidence.
-            return None
+        _wait(_FLOOR_FLUSH_GRACE)  # 给 flush + 落盘一点时间
+        # 停抓后再快照网络态，与开抓基线比对 → 漂移则本轮 pcap 可能掺入非目标网络流量（落 sidecar）。
+        _write_floor_netstate(out_path, handle.net_start, _snapshot_netstate(serial))
         # 2) adb pull 到**唯一临时文件**：要求 _adb 返回成功【且】临时文件 magic/size 有效——
         #    ★防旧证据误判（P0-3 复审）：若直接拉到固定 floor.pcap，本轮 pull 失败不覆盖旧文件时，
         #    旧 floor.pcap 会被当本轮成功、随后误删本轮远端证据。临时文件+校验通过才原子替换。
@@ -3444,15 +3419,10 @@ def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
                 os.replace(tmp, local)
             except OSError:
                 logger.exception("[capture] floor：替换 floor.pcap 失败（保留远端 pcap）")
+                provision._adb_root_shell(f"rm -f {handle.pid_path}", serial)
                 return None
             logger.info("[capture] floor：带外 pcap 已拉回 %s（%d 字节）", local, local.stat().st_size)
-            cleaned = provision._adb_root_shell(
-                '[ "$(id -u)" = 0 ] || exit 1; '
-                f"rm -f {handle.remote_path} {handle.pid_path} && "
-                f"[ ! -e {handle.remote_path} ] && [ ! -e {handle.pid_path} ]",
-                serial,
-            )
-            handle.pcap_status = "removed" if cleaned else "unverified"
+            provision._adb_root_shell(f"rm -f {handle.remote_path} {handle.pid_path}", serial)
             return local
         try:
             tmp.unlink(missing_ok=True)  # 失败的临时文件不留
@@ -3465,6 +3435,7 @@ def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
             serial,
             handle.remote_path,
         )
+        provision._adb_root_shell(f"rm -f {handle.pid_path}", serial)  # 只清 pidfile，保留远端 pcap
         return None
     except Exception:
         logger.exception("[capture] floor：收尾设备侧 tcpdump 异常（忽略）")

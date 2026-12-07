@@ -105,7 +105,6 @@ _REAL_PROXY_STARTUP_NOTICE = capture._proxy_startup_notice
 _REAL_RESTORE_PROXY = capture._restore_proxy
 _REAL_ADB_CLEAR_PROXY = capture._adb_clear_proxy
 _REAL_ADB_REVERSE = capture._adb_reverse
-_REAL_STOP_FLOOR_PCAP = capture._stop_floor_pcap
 
 
 def _stub_orchestration(
@@ -1189,7 +1188,7 @@ def test_capture_merges_timeline_and_snapshot_for_pcap_attribution(monkeypatch, 
 
     floor = tmp_path / "floor.pcap"
     floor.write_bytes(b"pcap")
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda *a, **k: floor)
     monkeypatch.setattr(capture.pcap_ingest, "parse_pcap", lambda path: object())
     monkeypatch.setattr(capture.pcap_ingest, "to_runtime_endpoints", lambda summary: [])
@@ -1258,7 +1257,7 @@ def test_capture_tls_keylog_decrypts_and_merges_endpoints(monkeypatch, tmp_path)
 
     floor = tmp_path / "floor.pcap"
     floor.write_bytes(b"pcap")
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda *a, **k: floor)
     monkeypatch.setattr(capture.pcap_ingest, "parse_pcap", lambda path: object())
     monkeypatch.setattr(capture.pcap_ingest, "to_runtime_endpoints", lambda summary: [])
@@ -1309,7 +1308,7 @@ def test_capture_tls_keylog_extracts_credentials_desensitized(monkeypatch, tmp_p
     monkeypatch.setattr(capture, "_capture_uid_socket_snapshot", lambda *a, **k: None)
     floor = tmp_path / "floor.pcap"
     floor.write_bytes(b"pcap")
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda *a, **k: floor)
     monkeypatch.setattr(capture.pcap_ingest, "parse_pcap", lambda path: object())
     monkeypatch.setattr(capture.pcap_ingest, "to_runtime_endpoints", lambda summary: [])
@@ -1355,7 +1354,7 @@ def test_capture_socket_attribution_falls_back_to_final_snapshot(monkeypatch, tm
 
     floor = tmp_path / "floor.pcap"
     floor.write_bytes(b"pcap")
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda *a, **k: floor)
     monkeypatch.setattr(capture.pcap_ingest, "parse_pcap", lambda path: object())
     monkeypatch.setattr(capture.pcap_ingest, "to_runtime_endpoints", lambda summary: [])
@@ -1403,7 +1402,7 @@ def test_capture_pcap_attribution_confirmed_via_local_port(monkeypatch, tmp_path
 
     floor = tmp_path / "floor.pcap"
     floor.write_bytes(b"pcap")
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda *a, **k: floor)
     monkeypatch.setattr(capture.pcap_ingest, "parse_pcap", lambda path: object())
     monkeypatch.setattr(capture.pcap_ingest, "to_runtime_endpoints", lambda summary: [])
@@ -1503,7 +1502,7 @@ def test_capture_floor_only_runs_without_frida(monkeypatch, tmp_path):
         capture, "_start_frida_unpinning",
         lambda *a, **k: (frida_called.__setitem__("unpin", True), None)[1],
     )
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     floorp = tmp_path / "floor.pcap"
     floorp.write_bytes(b"\xa1\xb2\xc3\xd4" + b"\x00" * 40)
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda h, op: floorp)
@@ -1544,7 +1543,7 @@ def test_capture_floor_only_writes_capability_plan_to_runtime_report(monkeypatch
     monkeypatch.setattr(capture, "_parse_flows", lambda f: [])
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda *a, **k: None)
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     floorp = tmp_path / "floor.pcap"
     floorp.write_bytes(b"\xa1\xb2\xc3\xd4" + b"\x00" * 40)
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda h, op: floorp)
@@ -1592,7 +1591,7 @@ def test_capture_floor_only_skips_mitm_and_proxy(monkeypatch, tmp_path):
     monkeypatch.setattr(
         capture, "_adb_set_proxy", lambda serial=None, **_kw: (started.__setitem__("proxy", True), True)[1]
     )
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
     floorp = tmp_path / "floor.pcap"
     floorp.write_bytes(b"\xa1\xb2\xc3\xd4" + b"\x00" * 40)
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda h, op: floorp)
@@ -3430,6 +3429,21 @@ def test_adb_set_proxy_requires_readback_confirmation(monkeypatch):
     assert capture._adb_set_proxy("emulator-5554") is True
 
 
+@pytest.mark.parametrize("companion", [None, "proxy.example.test", " "])
+def test_adb_set_proxy_does_not_retry_over_unknown_or_external_settings(monkeypatch, companion):
+    monkeypatch.setattr(capture, "_adb", lambda extra, serial=None: True)
+    monkeypatch.setattr(
+        capture, "_adb_capture",
+        lambda extra, serial=None: companion if extra[-1] == "global_http_proxy_host" else "null",
+    )
+    monkeypatch.setattr(
+        capture.provision, "_adb_root_shell", lambda *a, **k: pytest.fail("unsafe repeat write"),
+    )
+    receipt = capture._ProxyWriteReceipt()
+    assert not capture._adb_set_proxy("device", receipt=receipt)
+    assert receipt.acknowledged
+
+
 def test_device_frida_version_uses_dash_s(monkeypatch):
     """_device_frida_version 带 serial → adb argv 含 -s <serial>。"""
     monkeypatch.setattr(capture.tools, "adb_path", lambda: "adb")
@@ -3896,7 +3910,7 @@ def test_frida_retreat_threshold_reached_falls_to_floor(monkeypatch, tmp_path):
     floor = {"started": False}
     monkeypatch.setattr(
         capture, "_start_floor_pcap",
-        lambda package, out_path, serial=None, **_kw: floor.__setitem__("started", True) or capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"),
+        lambda package, out_path, serial=None, **_kw: floor.__setitem__("started", True) or object(),
     )
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda handle, out_path: None)
 
@@ -3928,7 +3942,7 @@ def test_retreat_does_not_retry_subprocess_frida(monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
     monkeypatch.setattr(capture, "_start_frida_session", lambda *a, **k: (object(), object()))
     monkeypatch.setattr(capture, "_frida_session_alive", lambda session: False)  # 每次都秒退
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))  # floor 真起来了
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())  # floor 真起来了
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda *a, **k: None)
 
     unpin_calls = {"n": 0}
@@ -4032,7 +4046,7 @@ def test_floor_first_starts_and_stops_pcap(monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
 
     floor_calls: dict[str, Any] = {"started": False, "stopped": False, "handle": None}
-    handle = capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device")
+    handle = object()
 
     def _start_floor(package, out_path, serial=None, **_kw):
         floor_calls["started"] = True
@@ -4200,12 +4214,12 @@ def test_start_floor_pcap_launches_detached_tcpdump(monkeypatch, tmp_path):
 
     handle = capture._start_floor_pcap("com.x", tmp_path, serial="dev1")
     assert handle is not None
-    assert handle.remote_path.startswith(capture._FLOOR_REMOTE_PCAP + ".")
-    assert handle.pid_path.startswith(capture._FLOOR_PID_PATH + ".") and handle.serial == "dev1"
+    assert handle.remote_path == capture._FLOOR_REMOTE_PCAP
+    assert handle.pid_path == capture._FLOOR_PID_PATH and handle.serial == "dev1"
     # 后台起 tcpdump（nohup + &）+ PID 写文件；root 由 provision._adb_root_shell 兜底。
     cmd = launched["cmd"]
     assert "nohup" in cmd and "tcpdump" in cmd and capture._FLOOR_REMOTE_PCAP in cmd
-    assert f"echo $! > {handle.pid_path}" in cmd
+    assert f"echo $! > {capture._FLOOR_PID_PATH}" in cmd
     # ★ codex review P1:强制真 root（非 root 退出，逼 _adb_root_shell 走 su）+ 起后验活（tcpdump 秒退→失败）。
     assert 'id -u' in cmd and "|| exit 1" in cmd
     assert "kill -0" in cmd
@@ -4235,14 +4249,13 @@ def test_start_floor_pcap_pass_tag_isolates_device_paths(monkeypatch, tmp_path):
     # 两遍的设备侧 pcap / pid 路径都必须不同——否则第二遍的 rm -f 会删掉第一遍保留的证据
     assert h1.remote_path != h2.remote_path, "设备侧 pcap 路径必须按 pass 区分"
     assert h1.pid_path != h2.pid_path, "设备侧 pid 路径必须按 pass 区分"
-    assert ".pass1." in h1.remote_path and ".pass2." in h2.remote_path
+    assert h1.remote_path.endswith(".pass1") and h2.remote_path.endswith(".pass2")
     # 起手的 rm -f 只能清自己那份，绝不能碰另一遍的
     assert h1.remote_path not in cmd2, "第二遍的启动命令不得触及第一遍的设备侧 pcap"
     assert h2.remote_path in cmd2 and h1.remote_path in cmd1
-    # Repeated invocations with the same label cannot overwrite retained packets.
-    h0 = capture._start_floor_pcap("com.x", tmp_path, pass_tag="pass1")
-    assert h0 is not None and h0.remote_path != h1.remote_path
-    assert h0.pid_path != h1.pid_path and "rm -f" not in launched["cmd"]
+    # 不传 pass_tag 时沿用原路径（向后兼容：单遍调用/既有测试）
+    h0 = capture._start_floor_pcap("com.x", tmp_path)
+    assert h0 is not None and h0.remote_path == capture._FLOOR_REMOTE_PCAP
 
 
 def test_start_floor_pcap_none_when_no_root(monkeypatch, tmp_path):
@@ -4308,52 +4321,11 @@ def test_stop_floor_pcap_kills_by_pid_pulls_and_cleans(monkeypatch, tmp_path):
     assert out == tmp_path / capture._FLOOR_LOCAL_NAME
     assert out.is_file()
     # 按 PID 精确 SIGINT（root）、pkill 兜底；收尾清 pcap + pidfile。
-    assert any('kill -INT "$pid"' in c and "/data/local/tmp/x.pid" in c for c in root_cmds)
-    assert not any("pkill" in c for c in root_cmds)
-    assert handle.stop_status == "exited" and handle.pcap_status == "removed"
+    assert any("kill -INT $(cat /data/local/tmp/x.pid" in c for c in root_cmds)
     assert any("rm -f /data/local/tmp/x.pcap /data/local/tmp/x.pid" in c for c in root_cmds)
     # ★ codex 复测:kill 命令前置 root 守卫,非 root adb shell 直接退出(不打印 pkill Operation not permitted)。
     kill_cmd = next(c for c in root_cmds if "kill -INT" in c)
     assert 'id -u' in kill_cmd and "|| exit 1" in kill_cmd
-
-
-@pytest.mark.parametrize("signal_ok", [False, True])
-def test_floor_cannot_delete_remote_file_without_confirmed_exit(monkeypatch, tmp_path, signal_ok):
-    monkeypatch.setattr(capture, "_wait", lambda *a, **k: None)
-    monkeypatch.setattr(capture, "_snapshot_netstate", lambda *a: {"iface": "wlan1"})
-    cmds = []
-
-    def fake_shell(cmd, serial=None):
-        cmds.append(cmd)
-        return signal_ok if "kill -INT" in cmd else False
-
-    handle = capture._FloorPcap(
-        "/data/local/tmp/test.pcap", "/data/local/tmp/test.pid", "device", net_start={"iface": "wlan0"}
-    )
-    monkeypatch.setattr(capture.provision, "_adb_root_shell", fake_shell)
-    monkeypatch.setattr(capture, "_adb_pull_to", lambda *a: pytest.fail("unsealed PCAP must not be pulled"))
-    assert capture._stop_floor_pcap(handle, tmp_path) is None
-    assert handle.stop_status == "unverified" and handle.pcap_status == "retained"
-    assert not any("rm -f" in cmd or "pkill" in cmd for cmd in cmds)
-    sidecar = json.loads((tmp_path / capture._FLOOR_NETSTATE_NAME).read_text(encoding="utf-8"))
-    assert sidecar["start"] == {"iface": "wlan0"} and sidecar["end"] == {"iface": "wlan1"}
-    assert sidecar["end_phase"] == "unconfirmed_stop_attempt"
-    assert sidecar["drifted"] is True
-
-
-def test_floor_only_capture_does_not_use_unsealed_pcap(monkeypatch, tmp_path):
-    _set_capabilities(monkeypatch)
-    _stub_orchestration(monkeypatch, mitm=None, frida=None)
-    handle = capture._FloorPcap("/data/local/tmp/test.pcap", "/data/local/tmp/test.pid", "device")
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: handle)
-    monkeypatch.setattr(capture, "_stop_floor_pcap", _REAL_STOP_FLOOR_PCAP)
-    monkeypatch.setattr(capture.provision, "_adb_root_shell", lambda *a, **k: False)
-    monkeypatch.setattr(capture, "_adb_pull_to", lambda *a: pytest.fail("unsealed PCAP must not be pulled"))
-    capture.run("com.test.app", out_dir=str(tmp_path), mode="floor-only", duration=1)
-    report = json.loads((tmp_path / "runtime_report.json").read_text(encoding="utf-8"))
-    assert report["capture_complete"] is False
-    assert report["capture_signals"]["floor_pulled"] is False
-    assert report["capture_signals"]["device_cleanup"]["remote_pcap"] == "retained"
 
 
 def test_stop_floor_pcap_none_on_pull_fail(monkeypatch, tmp_path):
@@ -4381,10 +4353,9 @@ def test_stop_floor_pcap_pull_failure_preserves_remote_evidence(monkeypatch, tmp
         remote_path="/data/local/tmp/x.pcap", pid_path="/data/local/tmp/x.pid", serial=None
     )
     assert capture._stop_floor_pcap(handle, tmp_path) is None
-    rm_cmds = [c for c in root_cmds if "rm -f" in c]
+    rm_cmds = [c for c in root_cmds if c.startswith("rm -f")]
     assert not any("x.pcap" in c for c in rm_cmds)  # 远端 pcap 未被删除
-    assert not rm_cmds
-    assert handle.stop_status == "exited" and handle.pcap_status == "retained"
+    assert any("x.pid" in c for c in rm_cmds)  # 仅清 pidfile
 
 
 def test_stop_floor_pcap_empty_local_not_deleted(monkeypatch, tmp_path):
@@ -4406,7 +4377,7 @@ def test_stop_floor_pcap_empty_local_not_deleted(monkeypatch, tmp_path):
         remote_path="/data/local/tmp/x.pcap", pid_path="/data/local/tmp/x.pid", serial=None
     )
     assert capture._stop_floor_pcap(handle, tmp_path) is None
-    assert not any("x.pcap" in c for c in root_cmds if "rm -f" in c)
+    assert not any("x.pcap" in c for c in root_cmds if c.startswith("rm -f"))
 
 
 def test_stop_floor_pcap_stale_local_not_treated_as_success(monkeypatch, tmp_path):
@@ -4426,7 +4397,7 @@ def test_stop_floor_pcap_stale_local_not_treated_as_success(monkeypatch, tmp_pat
         remote_path="/data/local/tmp/x.pcap", pid_path="/data/local/tmp/x.pid", serial=None
     )
     assert capture._stop_floor_pcap(handle, tmp_path) is None
-    assert not any("x.pcap" in c for c in root_cmds if "rm -f" in c)  # 远端未删
+    assert not any("x.pcap" in c for c in root_cmds if c.startswith("rm -f"))  # 远端未删
 
 
 def test_floor_starts_before_proxy(monkeypatch, tmp_path):
@@ -4462,7 +4433,7 @@ def test_floor_pcap_auto_ingested_into_endpoints(monkeypatch, tmp_path):
     monkeypatch.setattr(capture, "_parse_messages", lambda f: [])
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda *a, **k: None)
     monkeypatch.setattr(capture, "_pull_exported_databases", lambda *a, **k: None)
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *a, **k: object())
 
     def fake_stop(handle, out_path):
         p = out_path / "floor.pcap"

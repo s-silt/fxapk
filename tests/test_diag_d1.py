@@ -37,7 +37,7 @@ def test_capture_passes_sample_hash_and_does_not_copy_window_into_run(
     monkeypatch.setattr(capture, "_capture_uid_socket_snapshot", lambda *_a, **_k: None)
     monkeypatch.setattr(capture, "_start_frida_session", lambda *_a, **_k: (None, None))
     monkeypatch.setattr(capture, "_start_frida_unpinning", lambda *_a, **_k: None)
-    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *_a, **_k: capture._FloorPcap("/tmp/test.pcap", "/tmp/test.pid", "test-device"))
+    monkeypatch.setattr(capture, "_start_floor_pcap", lambda *_a, **_k: object())
     floor = tmp_path / "floor.pcap"
     floor.write_bytes(b"\xa1\xb2\xc3\xd4" + b"\x00" * 40)
     monkeypatch.setattr(capture, "_stop_floor_pcap", lambda _h, _op: floor)
