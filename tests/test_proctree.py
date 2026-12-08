@@ -506,6 +506,9 @@ def test_posix_internal_error_after_spawn_kills_and_reaps_group(
 @pytest.mark.parametrize(("outcome", "complete"), [
     ("older", True), ("gone", True), ("zombie", True), ("unrelated", True),
     ("denied", False), ("omitted-denied", False), ("reused-denied", False),
+    ("reused-foreign", True), ("reused-foreign-group", False),
+    ("reused-foreign-unstable", False), ("reused-unknown-uid", False),
+    ("same-identity-uid-change", False),
     ("known-owner", False), ("recovered-token", False),
 ])
 def test_posix_access_denied_process_requires_confirmed_resolution(monkeypatch, caplog, outcome, complete, request):
@@ -535,10 +538,16 @@ def test_posix_access_denied_process_requires_confirmed_resolution(monkeypatch, 
             return psutil.STATUS_ZOMBIE if refreshed and outcome == "zombie" else psutil.STATUS_RUNNING
 
         def uids(self):
+            if refreshed and outcome == "reused-unknown-uid":
+                raise psutil.AccessDenied(self.pid)
+            if refreshed and (outcome.startswith("reused-foreign") or outcome == "same-identity-uid-change"):
+                return SimpleNamespace(real=1001)
             return SimpleNamespace(real=1000)
 
         def environ(self):
             nonlocal reads
+            if refreshed and outcome.startswith("reused-foreign"):
+                pytest.fail("foreign UID must be classified without inspecting environ")
             reads += 1
             if (outcome == "known-owner" and reads == 1) or (
                 outcome == "recovered-token" and refreshed and reads == 2
@@ -550,10 +559,10 @@ def test_posix_access_denied_process_requires_confirmed_resolution(monkeypatch, 
             raise psutil.AccessDenied(self.pid)
 
         def create_time(self):
-            return born + int(refreshed and outcome == "reused-denied")
+            return born + int(refreshed and outcome.startswith("reused-"))
 
         def is_running(self):
-            return True
+            return not (refreshed and outcome == "reused-foreign-unstable")
 
         def kill(self):
             pytest.fail("unverified unrelated process must never be killed")
@@ -587,7 +596,10 @@ def test_posix_access_denied_process_requires_confirmed_resolution(monkeypatch, 
 
     monkeypatch.setattr(posix.subprocess, "Popen", lambda *a, **kw: Child())
     monkeypatch.setattr(posix.os, "getuid", lambda: 1000, raising=False)
-    monkeypatch.setattr(posix.os, "getpgid", lambda pid: 9999, raising=False)
+    monkeypatch.setattr(
+        posix.os, "getpgid",
+        lambda pid: 4242 if refreshed and outcome == "reused-foreign-group" else 9999, raising=False,
+    )
     # Exact poll sequence, no load- or clock-dependent thresholds and no real PID lookup.
     from itertools import count
     clock = count()
@@ -599,7 +611,7 @@ def test_posix_access_denied_process_requires_confirmed_resolution(monkeypatch, 
     monkeypatch.setattr(posix, "_posix_kill_group", lambda _: None)
     monkeypatch.setattr(psutil, "Process", refresh)
     monkeypatch.setattr(psutil, "process_iter", lambda *_: (
-        [] if refreshed and outcome == "omitted-denied" else [proc]
+        [] if refreshed and (outcome == "omitted-denied" or outcome.startswith("reused-")) else [proc]
     ))
     monkeypatch.setattr(sys, "platform", "linux")
     with diagnostic:

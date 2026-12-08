@@ -982,27 +982,27 @@ else:
 
         token = _POSIX_TOKENS[pgid]
         for identity in tuple(scan.pending):
-            pid, created = identity
+            pid, _ = identity
             try:
-                # Fresh constructor, not process_iter's PID cache. A replacement
-                # is classified independently by the ensuing ordinary scan.
+                # Fresh constructor, not process_iter's PID cache. Resolve the
+                # original entry only when the current identity is ruled out.
                 proc = psutil.Process(pid)
-                current = proc.create_time()
-                if current != created:
-                    # The old identity is gone. Keep the replacement unresolved
-                    # even if process_iter omits it in the next snapshot.
-                    scan.pending.remove(identity)
-                    scan.pending.add((pid, current))
-                    continue
+                current = (pid, proc.create_time())
                 if proc.status() != psutil.STATUS_ZOMBIE:
-                    if (
-                        identity in scan.known or os.getpgid(pid) == pgid
-                        or token in proc.environ().get(_POSIX_TOKEN_ENV, "").split(",")
-                        or os.getpgid(pid) == pgid  # Recheck after environ was read.
-                    ):
-                        _posix_remember_owner(pgid, scan, identity)
+                    if current in scan.known or os.getpgid(pid) == pgid:
+                        _posix_remember_owner(pgid, scan, current)
                         continue
-                # Reconfirm identity following status/environ reads.
+                    # Apply the ordinary UID filter to a replacement only.
+                    # A UID change in the original candidate is not proof that
+                    # it was unrelated when it first became unreadable.
+                    unrelated_uid = current != identity and proc.uids().real != os.getuid()
+                    if (
+                        (not unrelated_uid and token in proc.environ().get(_POSIX_TOKEN_ENV, "").split(","))
+                        or os.getpgid(pid) == pgid  # Recheck after UID/environ was read.
+                    ):
+                        _posix_remember_owner(pgid, scan, current)
+                        continue
+                # Reconfirm the observed identity after status/UID/environ reads.
                 if proc.is_running():
                     scan.pending.remove(identity)
             except (psutil.NoSuchProcess, ProcessLookupError):
