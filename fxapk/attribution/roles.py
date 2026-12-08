@@ -353,7 +353,11 @@ def _normalize_features(
 
 
 class RoleClassifier:
-    """Evaluate explainable role eligibility without scores or confidence."""
+    """Evaluate role eligibility without inferring operator or tenant identity.
+
+    Shared hosting and TLS can support an edge candidate, not origin, relay,
+    or cloaking on their own. Evidence for a different target is ignored.
+    """
 
     def assess(
         self,

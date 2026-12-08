@@ -16,6 +16,8 @@ from fxapk.core.case_identity import normalize_case_id
 MAX_MATCHES = 32
 MAX_QUERY_LEN = 256
 MAX_ENTRIES_SCANNED = 100_000
+MAX_CASE_IDS_SCANNED = 4_096
+MAX_PASSIVE_JA4_PER_ENTRY = 16
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", re.ASCII)
@@ -73,8 +75,9 @@ def _case_count_info(entry: Mapping[str, object]) -> tuple[int, bool]:
     case_ids = entry.get("case_ids")
     if isinstance(case_ids, list):
         cleaned: set[str] = set()
-        exact = True
-        for raw in case_ids:
+        # A bounded prefix yields a lower bound, never an exact total.
+        exact = len(case_ids) <= MAX_CASE_IDS_SCANNED
+        for raw in case_ids[:MAX_CASE_IDS_SCANNED]:
             c = _valid_case_id(raw)
             if c is not None:
                 cleaned.add(c)
@@ -115,10 +118,10 @@ def project_entry(entry: Mapping[str, object]) -> dict:
     out["case_count"] = case_count
     out["case_count_exact"] = case_count_exact
     fps = entry.get("passive_ja4")
-    if isinstance(fps, list) and len(fps) <= 16:
+    if isinstance(fps, list) and len(fps) <= MAX_PASSIVE_JA4_PER_ENTRY:
         valid = sorted({f for f in fps if _canonical_ja4(f) is not None})
         if valid:
-            out["passive_ja4"] = valid[:16]
+            out["passive_ja4"] = valid
     return out
 
 
@@ -186,7 +189,7 @@ def corpus_match(
             continue
         if fp is not None:
             fps = entry.get("passive_ja4")
-            if not isinstance(fps, list) or fp not in fps:
+            if not isinstance(fps, list) or len(fps) > MAX_PASSIVE_JA4_PER_ENTRY or fp not in fps:
                 continue
         if len(matches) >= MAX_MATCHES:
             truncated = True
