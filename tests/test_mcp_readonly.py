@@ -19,7 +19,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
-from threading import Barrier
+from threading import Barrier, Lock
 from types import SimpleNamespace
 from typing import Any
 
@@ -3079,8 +3079,20 @@ def test_mcp_same_corpus_serial_parallel_and_repeated_reads_never_write(
         assert serial() == parallel() == parallel() == expected
         assert snapshot() == db_before
 
-    def fail_immutable_read(*_a: object, **_kw: object) -> object:
-        raise AssertionError("active WAL must bypass the immutable DB reader")
+    calls = {"sqlite": 0, "jsonl": 0}
+    calls_lock = Lock()
+    read_immutable = corpus_sqlite.CorpusSqliteIndex.read_snapshot_immutable
+    parse_jsonl = mcp_modules.corpus_io._parse_jsonl_rows
+
+    def spy_immutable_read(*args: Any, **kwargs: Any) -> Any:
+        with calls_lock:
+            calls["sqlite"] += 1
+        return read_immutable(*args, **kwargs)
+
+    def spy_jsonl_parse(raw: bytes, *, label: str) -> list[dict[str, Any]]:
+        with calls_lock:
+            calls["jsonl"] += 1
+        return parse_jsonl(raw, label=label)
 
     # Keep a real WAL writer open on the synthetic DB. Setup and teardown are
     # outside the zero-write check.
@@ -3094,9 +3106,12 @@ def test_mcp_same_corpus_serial_parallel_and_repeated_reads_never_write(
             assert Path(f"{db_path}{suffix}").stat().st_size > 0
         wal_before = snapshot()
         monkeypatch.setattr(
-            corpus_sqlite.CorpusSqliteIndex, "read_snapshot_immutable", fail_immutable_read
+            corpus_sqlite.CorpusSqliteIndex, "read_snapshot_immutable", spy_immutable_read
         )
+        monkeypatch.setattr(mcp_modules.corpus_io, "_parse_jsonl_rows", spy_jsonl_parse)
         assert serial() == parallel() == parallel() == expected
+        assert calls["sqlite"] == 0
+        assert calls["jsonl"] > 0
         assert snapshot() == wal_before
 
 
