@@ -117,7 +117,9 @@ def test_differential_claim_blocking_cross_product(claim: str) -> None:
     mismatches: list[tuple[dict[str, str], bool, bool]] = []
 
     for state in _cross_product():
-        py_blocked = _python_claim_blocked(claim, state)
+        # Mirror the explicitly complete fixed sources in the SMT fixture.
+        fixed = dict.fromkeys(("manifest", "native", "resource"), vis_mod.VIS_COMPLETE)
+        py_blocked = _python_claim_blocked(claim, {**fixed, **state})
 
         # 单点 Z3 判定：把状态钉成常量，问 claim_blocked 是否成立
         s = z3.Solver()
