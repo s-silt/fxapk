@@ -3735,3 +3735,58 @@ def test_mcp_server_stderr_recovery_is_generic_and_leak_free(
     assert "unexpected error" in err_runtime
     assert "fxapk-mcp --corpus-root <local-corpus-dir>" in err_runtime
     _assert_no_text_leaks(err_runtime, corpus_root=valid_root)
+
+
+def test_decode_provenance_static_framework_receipts_readonly(
+    mcp_modules: SimpleNamespace, tmp_path: Path,
+) -> None:
+    corpus_dir = tmp_path / "static-receipts"
+    _populate_synthetic_corpus(corpus_dir)
+    report_path = corpus_dir / "reports" / "active.report.json"
+    report = {
+        "meta": {
+            "sample_sha256": ACTIVE_SHA,
+            "unity_il2cpp": {
+                "basis": "derived_static", "status": "parsed", "version": 29,
+                "literal_count": 1, "literal_data_bytes": 12,
+            },
+            "hybrid_container": {
+                "basis": "derived_static",
+                "observations": [{
+                    "framework": "capacitor", "marker": "capacitor_config", "status": "parsed",
+                }],
+            },
+            "decode_provenance": {"pointer": BENIGN_MARKER},
+        },
+    }
+    archive = json.dumps(report).encode("utf-8")
+    report_path.write_bytes(archive)
+    manifest_path = corpus_dir / "manifest.jsonl"
+    records = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines()]
+    records[0]["report_bytes_sha256"] = hashlib.sha256(archive).hexdigest()
+    _write_jsonl(manifest_path, records)
+
+    before = _snapshot_tree_with_mtime(corpus_dir)
+    result = mcp_modules.report_views.decode_provenance(corpus_dir, sample_sha256=ACTIVE_SHA)
+    assert result["status"] == "ok"
+    assert result["runtime_observed"] is False
+    assert result["establishes_operator"] is False
+    assert result["chain_count"] == 0
+    assert result["static_framework_receipts"] == [
+        {"framework": "unity_il2cpp", "receipt_pointer": "/meta/unity_il2cpp"},
+        {"framework": "capacitor", "receipt_pointer": "/meta/hybrid_container/observations/0"},
+    ]
+    assert BENIGN_MARKER not in json.dumps(result)
+    filtered = mcp_modules.report_views.decode_provenance(
+        corpus_dir, sample_sha256=ACTIVE_SHA, decoded_only=True,
+    )
+    assert filtered["status"] == "unavailable"
+    assert "static_framework_receipts" not in filtered
+    assert _snapshot_tree_with_mtime(corpus_dir) == before
+
+    report_path.write_bytes(archive + b" ")
+    before_tampered = _snapshot_tree_with_mtime(corpus_dir)
+    refused = mcp_modules.report_views.decode_provenance(corpus_dir, sample_sha256=ACTIVE_SHA)
+    assert refused["status"] == "unavailable"
+    assert "static_framework_receipts" not in refused
+    assert _snapshot_tree_with_mtime(corpus_dir) == before_tampered
