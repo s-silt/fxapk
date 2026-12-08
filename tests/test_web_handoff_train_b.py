@@ -79,6 +79,30 @@ def test_malformed_sidecar_never_matches(change: str) -> None:
     assert "package_count" not in result
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("conflict", ["size", "format", "certificate", "certificate_size"])
+def test_same_digest_contradictions_invalidate_entire_declaration(conflict: str, reverse: bool) -> None:
+    coverage = _coverage()
+    rows = coverage["source_manifest"]["attachments"]
+    other = {**rows[0], "path": "attachments/second.bin"}
+    if conflict == "size":
+        other["size"] += 1
+    elif conflict == "format":
+        other["package_kind"] = "ipa"
+    else:
+        other["kind"] = "certificate"
+        other.pop("package_kind")
+        if conflict == "certificate_size":
+            other["size"] += 1
+    rows.append(other)
+    if reverse:
+        rows.reverse()
+    coverage["attachments"].update(count=2, bytes=sum(row["size"] for row in rows))
+    result = _match(coverage)
+    assert result["status"] == "invalid"
+    assert result["local_attachment_identity"] == "unknown"
+    assert result["package_kind"] == "unknown"
+
 def test_missing_or_unvalidated_declaration_remains_unknown() -> None:
     assert _match({})["status"] == "unknown"
     coverage = _coverage()

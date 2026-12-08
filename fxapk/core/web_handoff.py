@@ -136,6 +136,7 @@ def _attachment_declarations(coverage: dict) -> tuple[dict, dict[tuple[str, int]
         return {**unknown, "status": "invalid"}, {}
     packages: dict[tuple[str, int], str] = {}
     seen: set[str] = set()
+    identities: dict[str, tuple[int, str]] = {}
     count = 0
     size_sum = 0
     for row in rows:
@@ -151,10 +152,15 @@ def _attachment_declarations(coverage: dict) -> tuple[dict, dict[tuple[str, int]
             return {**unknown, "status": "invalid"}, {}
         seen.add(path.casefold())
         size_sum += size
+        package_kind = row.get("package_kind") if kind == "package" else "certificate"
+        if not isinstance(package_kind, str) or package_kind not in (
+            ("apk", "ipa") if kind == "package" else ("certificate",)
+        ):
+            return {**unknown, "status": "invalid"}, {}
+        if identities.setdefault(digest, (size, package_kind)) != (size, package_kind):
+            return {**unknown, "status": "invalid"}, {}
         if kind == "package":
-            package_kind, validation = row.get("package_kind"), row.get("validation")
-            if not isinstance(package_kind, str) or package_kind not in ("apk", "ipa"):
-                return {**unknown, "status": "invalid"}, {}
+            validation = row.get("validation")
             count += 1
             key = (digest, size)
             if key in packages:
