@@ -29,6 +29,7 @@ from fxapk.core import appcrypto as _appcrypto
 from fxapk.core import infra as _infra
 from fxapk.core import provider_review as _provider_review
 from fxapk.core.evidence_scope import serialized_has_case_evidence
+from fxapk.core.framework_decode_provenance import project_static_framework_receipts
 from fxapk.core.models import EvidenceScope
 
 MAX_ACTIONABILITY_SCAN = 10_000
@@ -1038,7 +1039,8 @@ def project_decode_provenance(
     has_chains = any(isinstance(item, Mapping) for item in chain_prefix)
     raw_recipe = meta.get("crypto_recipe")
     has_recipe = isinstance(raw_recipe, Mapping) and bool(raw_recipe)
-    if not has_chains and not has_recipe and not scan_truncated:
+    static_receipts = [] if decoded_only else project_static_framework_receipts(meta)
+    if not has_chains and not has_recipe and not scan_truncated and not static_receipts:
         return {"status": "unavailable", "reason": "decode provenance missing"}
 
     recipe_inventory, recipe_truncated = _project_recipe_inventory(raw_recipe, compact=compact)
@@ -1096,6 +1098,8 @@ def project_decode_provenance(
         "establishes_operator": False,
         "recipe_inventory": recipe_inventory,
     }
+    if static_receipts:
+        out["static_framework_receipts"] = static_receipts
     if decoded_only:
         out["decoded_only"] = True
         out["matched_chain_count"] = matched_count

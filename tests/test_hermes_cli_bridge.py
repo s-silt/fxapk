@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import stat
 import sys
 import types
@@ -115,6 +116,11 @@ def test_hermes_bridge_success_and_digest_projection(
     assert receipt["runtime_observed"] is False
     assert receipt["closure_evidence"] is False
     assert receipt["host_candidates"] == ["192.0.2.10", "api.example.invalid"]
+    from fxapk.core.visibility import with_hermes_coverage
+
+    assert with_hermes_coverage({}, receipt) == {
+        "supplemental": {"hermes": {"visibility": "complete"}},
+    }
     assert len(seen_paths) == 1
     assert not seen_paths[0].exists()  # temp scratch directory cleaned up
 
@@ -351,3 +357,168 @@ def test_hermes_digest_projection_excludes_spoofed_literals_and_bounds_counts() 
     assert fake_domain not in rendered
     assert doc_ip not in rendered
     assert spoofed_member not in rendered
+
+@pytest.mark.parametrize("mode", [None, "off", "auto", "required"])
+def test_cli_decode_provenance_points_only_at_verified_receipts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+) -> None:
+    apk = _make_zip(tmp_path / "sample.apk", [("assets/name.example.invalid.hbc", b"abc", None)])
+    out_dir = tmp_path / "out"
+    apk_sha256 = _sha256(apk)
+    inspected = []
+
+    class _FakeCtx:
+        package_name = "com.example.synthetic"
+        sample_sha256 = apk_sha256
+        main_dex_report: dict[str, Any] = {}
+        extra_dex_report = None
+
+    def _inspect(path: Path, *, timeout: int) -> dict[str, Any]:
+        inspected.append(path)
+        assert timeout > 0
+        return {"status": "ok", "endpoint_candidates": ["name.example.invalid"]}
+
+    monkeypatch.setattr(cli, "load_apk", lambda *args, **kwargs: _FakeCtx())
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    from fxapk.core import pipeline
+
+    monkeypatch.setattr(
+        pipeline, "run",
+        lambda ctx, cfg: Report(
+            package_name=ctx.package_name,
+            meta={"unity_il2cpp": {"basis": "derived_static", "status": "parsed", "literal_count": 1}},
+            leads=[], endpoints=[], findings=[], analyzer_status=[],
+        ),
+    )
+    _install_fake_hermes_plugin(monkeypatch, _inspect)
+    args = ["analyze", str(apk), "--offline", "--no-companion", "--fmt", "json", "--out", str(out_dir)]
+    if mode is not None:
+        args.extend(["--hermes", mode])
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    report = json.loads((out_dir / "sample.json").read_text(encoding="utf-8"))
+    meta = report["meta"]
+    if mode in (None, "off"):
+        assert not inspected
+        assert "hermes_analysis" not in meta
+        assert "decode_provenance" not in meta
+        return
+
+    assert len(inspected) == 1
+    assert not report["endpoints"]
+    provenance = meta["decode_provenance"]
+    assert provenance == [
+        {"framework": "hermes", "json_pointer": "/meta/hermes_analysis/inspected_members/0/status"},
+        {"framework": "unity_il2cpp", "json_pointer": "/meta/unity_il2cpp/status"},
+    ]
+    for record, expected in zip(provenance, ("ok", "parsed"), strict=True):
+        value = report
+        for part in record["json_pointer"].split("/")[1:]:
+            value = value[int(part)] if isinstance(value, list) else value[part]
+        assert value == expected
+
+
+def test_hermes_unhashable_status_yields_failure_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apk = _make_zip(tmp_path / "sample.apk", [("assets/index.hbc", b"abc", None)])
+    _install_fake_hermes_plugin(
+        monkeypatch, lambda *args, **kwargs: {"status": [], "endpoint_candidates": []},
+    )
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "failed"
+    assert receipt["reason"] == "inspector_unexpected_shape"
+    assert hermes_bridge.build_decode_provenance({"hermes_analysis": receipt}) == []
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "hermes_status", "expected_frameworks"),
+    [
+        ("input_changed", 4, "failed", []),
+        ("partial_auto", 0, "partial", ["hermes", "unity_il2cpp"]),
+        ("partial_required", 4, "partial", ["hermes", "unity_il2cpp"]),
+        ("unity_only", 0, "skipped", ["unity_il2cpp"]),
+        ("fingerprint_error", 0, "failed", []),
+        ("no_snapshot", 0, "ok", []),
+    ],
+)
+def test_cli_decode_provenance_identity_and_partial_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    exit_code: int,
+    hermes_status: str,
+    expected_frameworks: list[str],
+) -> None:
+    entries: list[tuple[str, bytes, int | None]] = [
+        ("assets/plain.txt" if scenario == "unity_only" else "assets/a.hbc", b"a", None),
+    ]
+    if scenario.startswith("partial"):
+        entries.append(("assets/b.hbc", b"b", None))
+    apk = _make_zip(tmp_path / "sample.apk", entries)
+    out_dir = tmp_path / "out"
+    apk_sha256 = _sha256(apk)
+
+    class _FakeCtx:
+        package_name = "com.example.synthetic"
+        sample_sha256 = "" if scenario == "no_snapshot" else apk_sha256
+        main_dex_report: dict[str, Any] = {}
+        extra_dex_report = None
+
+    def _pipeline_run(ctx: _FakeCtx, cfg: Any) -> Report:
+        del cfg
+        if scenario == "input_changed":
+            _make_zip(apk, [("assets/a.hbc", b"replacement", None)])
+        return Report(
+            package_name=ctx.package_name,
+            meta={"unity_il2cpp": {"basis": "derived_static", "status": "parsed", "literal_count": 1}},
+            leads=[], endpoints=[], findings=[], analyzer_status=[],
+        )
+
+    inspected: list[bytes] = []
+
+    def _inspect(path: Path, *, timeout: int) -> dict[str, Any]:
+        assert timeout > 0
+        data = path.read_bytes()
+        inspected.append(data)
+        return {"status": "ok" if data == b"a" else "failed", "endpoint_candidates": []}
+
+    from fxapk.core import integrity, pipeline
+
+    def _broken_fingerprint(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("synthetic fingerprint read error")
+
+    monkeypatch.setattr(cli, "load_apk", lambda *args, **kwargs: _FakeCtx())
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    monkeypatch.setattr(pipeline, "run", _pipeline_run)
+    if scenario == "fingerprint_error":
+        monkeypatch.setattr(integrity, "sample_fingerprint", _broken_fingerprint)
+    _install_fake_hermes_plugin(monkeypatch, _inspect)
+
+    mode = "required" if scenario == "partial_required" else "auto"
+    result = runner.invoke(cli.app, [
+        "analyze", str(apk), "--offline", "--no-companion", "--fmt", "json",
+        "--out", str(out_dir), "--hermes", mode,
+    ])
+    assert result.exit_code == exit_code, result.output
+    report = json.loads((out_dir / "sample.json").read_text(encoding="utf-8"))
+    meta = report["meta"]
+    assert meta["hermes_analysis"]["status"] == hermes_status
+    assert not report["endpoints"]
+    if not expected_frameworks:
+        assert "decode_provenance" not in meta
+        if scenario != "no_snapshot":
+            assert not inspected
+        return
+    provenance = meta["decode_provenance"]
+    assert [record["framework"] for record in provenance] == expected_frameworks
+    if scenario.startswith("partial"):
+        assert inspected == [b"a", b"b"]
+        assert provenance[0]["json_pointer"] == "/meta/hermes_analysis/inspected_members/0/status"
+    else:
+        assert not inspected
+        assert provenance[0]["json_pointer"] == "/meta/unity_il2cpp/status"
