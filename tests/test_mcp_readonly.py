@@ -10,6 +10,8 @@ process and skips only when the SDK is absent.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 import hashlib
 import importlib
 import json
@@ -17,6 +19,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+from threading import Barrier
 from types import SimpleNamespace
 from typing import Any
 
@@ -3002,6 +3005,99 @@ def test_mcp_reuses_verified_derived_sqlite_readonly_zero_mutation_and_exact_jso
     assert mcp_modules.corpus_io.read_manifest_entries(corpus_dir) == jsonl_entries
     assert hash_calls >= 2
     assert _snapshot_tree_with_mtime(corpus_dir) == settled_before
+
+
+def test_mcp_same_corpus_serial_parallel_and_repeated_reads_never_write(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eight concurrent requests keep JSONL parity and never change DB or WAL files."""
+    from fxapk.core import corpus, corpus_sqlite
+
+    corpus_dir = _make_private_derived_corpus_dir(tmp_path, "mcp_parallel")
+    _populate_modern_derived_corpus(corpus_dir)
+    requests = tuple(
+        enumerate(
+            (
+                (ACTIVE_SHA, EVIDENCE_ID),
+                (ACTIVE_SHA, MISSING_EVIDENCE_ID),
+                (QUARANTINED_SHA, EVIDENCE_ID),
+                (SYNTHETIC_FLAGGED_SHA, EVIDENCE_ID),
+            )
+            * 2
+        )
+    )
+
+    def query(request: tuple[int, tuple[str, str]]) -> tuple[int, bytes]:
+        request_id, (sample_sha256, evidence_id) = request
+        entries = mcp_modules.corpus_io.read_manifest_entries(corpus_dir)
+        result = {
+            "match": mcp_modules.projection.corpus_match(entries, sample_sha256=sample_sha256),
+            "slice": mcp_modules.report_views.evidence_slice(
+                corpus_dir, sample_sha256=sample_sha256, evidence_id=evidence_id
+            ),
+        }
+        _assert_no_leaks(result, corpus_root=corpus_dir)
+        return request_id, json.dumps(result, sort_keys=True).encode("utf-8")
+
+    def serial() -> dict[int, bytes]:
+        return dict(map(query, requests))
+
+    def parallel() -> dict[int, bytes]:
+        start = Barrier(len(requests), timeout=15)
+
+        def concurrent_query(request: tuple[int, tuple[str, str]]) -> tuple[int, bytes]:
+            start.wait()
+            return query(request)
+
+        with ThreadPoolExecutor(max_workers=len(requests)) as executor:
+            pending = [executor.submit(concurrent_query, request) for request in requests]
+            return dict(future.result() for future in as_completed(pending))
+
+    def snapshot() -> tuple[int, dict[str, tuple[str, str | None, int]]]:
+        return corpus_dir.stat().st_mtime_ns, _snapshot_tree_with_mtime(corpus_dir)
+
+    jsonl_before = snapshot()
+    expected = serial()
+    assert len(set(expected.values())) > 1, "request correlation must not be vacuous"
+    assert snapshot() == jsonl_before
+
+    corpus.load_materialized_manifest(corpus_dir, use_derived_index=True)
+    mcp_modules.corpus_io._clear_verified_authority_cache()
+    db_path = corpus_dir / ".derived_index" / corpus_sqlite.DEFAULT_DB_FILENAME
+    assert db_path.is_file()
+    db_before = snapshot()
+    assert parallel() == expected  # Cold authority cache, same on-disk index.
+    assert snapshot() == db_before
+
+    def fail_jsonl_parse(*_a: object, **_kw: object) -> list[dict[str, Any]]:
+        raise AssertionError("verified immutable DB should not parse JSONL")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(mcp_modules.corpus_io, "_parse_jsonl_rows", fail_jsonl_parse)
+        assert serial() == parallel() == parallel() == expected
+        assert snapshot() == db_before
+
+    def fail_immutable_read(*_a: object, **_kw: object) -> object:
+        raise AssertionError("active WAL must bypass the immutable DB reader")
+
+    # Keep a real WAL writer open on the synthetic DB. Setup and teardown are
+    # outside the zero-write check.
+    with closing(sqlite3.connect(db_path)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("CREATE TABLE parallel_read_test_only (sentinel INTEGER)")
+        writer.execute("INSERT INTO parallel_read_test_only VALUES (1)")
+        writer.commit()
+        for suffix in ("-wal", "-shm"):
+            assert Path(f"{db_path}{suffix}").stat().st_size > 0
+        wal_before = snapshot()
+        monkeypatch.setattr(
+            corpus_sqlite.CorpusSqliteIndex, "read_snapshot_immutable", fail_immutable_read
+        )
+        assert serial() == parallel() == parallel() == expected
+        assert snapshot() == wal_before
 
 
 def _write_matching_revision_sqlite(
