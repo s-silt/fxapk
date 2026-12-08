@@ -395,6 +395,8 @@ def test_synthetic_paired_cohort_and_abstentions() -> None:
     assert list(result["arms"]) == list(bench.PAIRED_ARMS)
     for arm in result["arms"].values():
         assert arm["denominator"] == 3
+        assert 0 <= arm["evaluated"] <= arm["denominator"]
+        assert "admitted" not in arm
         assert arm["recall"]["3"] == arm["hits"]["3"] / 3
     assert result["arms"]["no_channels"]["hits"]["3"] == 0
 

@@ -501,7 +501,7 @@ PAIRED_ARMS = ("no_channels", "api_only", "transport_only", "both_channels")
 
 
 def run_paired_benchmark(ks: tuple[int, ...], scheduling_budget_s: float) -> dict[str, Any]:
-    """Compare four evidence masks on identical held-out targets; no fitting or tuning."""
+    """Compare four evidence masks on identical fixed synthetic targets; no fitting or tuning."""
     gallery, fixtures = build_synthetic_recall_suite()
     positives = [q for q in fixtures if q.expected_sha256 is not None]
     queries: list[RecallQueryFixture] = []
@@ -529,7 +529,7 @@ def run_paired_benchmark(ks: tuple[int, ...], scheduling_budget_s: float) -> dic
         hits = {str(k): sum(r["hits_at_k"][str(k)] is True for r in runs) for k in ks}
         arms[arm] = {
             "denominator": len(positives),
-            "admitted": sum(r["status"] == "evaluated" for r in runs),
+            "evaluated": sum(r["status"] == "evaluated" for r in runs),
             "hits": hits,
             "recall": {k: v / len(positives) if positives else None for k, v in hits.items()},
         }
