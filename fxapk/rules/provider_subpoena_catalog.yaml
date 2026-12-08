@@ -280,6 +280,8 @@ providers:
       policy_context:
         - title: Google Cloud 安全概览（政府数据请求部分）
           note: 仅确立公开政策语境，不是已核验的调证受理渠道。
+        - title: Google Transparency Report（企业云客户信息请求）
+          note: 公开统计仅覆盖报告定义的部分企业客户请求，不能用于推断案件、租户或受理渠道。
     evidence_template: cloud_tenant
 
   - provider_id: dnspod
