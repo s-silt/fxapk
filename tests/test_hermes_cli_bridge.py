@@ -116,6 +116,11 @@ def test_hermes_bridge_success_and_digest_projection(
     assert receipt["runtime_observed"] is False
     assert receipt["closure_evidence"] is False
     assert receipt["host_candidates"] == ["192.0.2.10", "api.example.invalid"]
+    from fxapk.core.visibility import with_hermes_coverage
+
+    assert with_hermes_coverage({}, receipt) == {
+        "supplemental": {"hermes": {"visibility": "complete"}},
+    }
     assert len(seen_paths) == 1
     assert not seen_paths[0].exists()  # temp scratch directory cleaned up
 

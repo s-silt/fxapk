@@ -219,12 +219,23 @@ def _hermes_visibility_receipt(raw: object) -> dict[str, str]:
             or not 1 <= count <= 4
             or not isinstance(members, list)
             or len(members) != count
-            or any(not isinstance(member, dict) or member.get("status") != "ok" for member in members)
             or not isinstance(gaps, list)
             or not isinstance(skipped, list)
         ):
             return {"status": VIS_UNKNOWN, "reason": "hermes_receipt_unrecognized"}
-        if gaps or skipped:
+        identities: set[str] = set()
+        member_gap = False
+        for member in members:
+            if not isinstance(member, dict) or member.get("status") != "ok":
+                return {"status": VIS_UNKNOWN, "reason": "hermes_receipt_unrecognized"}
+            identity = member.get("member")
+            if not isinstance(identity, str) or not identity.strip() or identity in identities:
+                return {"status": VIS_UNKNOWN, "reason": "hermes_receipt_unrecognized"}
+            if "coverage_gap" not in member:
+                return {"status": VIS_UNKNOWN, "reason": "hermes_receipt_unrecognized"}
+            identities.add(identity)
+            member_gap = member_gap or member["coverage_gap"] is not None
+        if gaps or skipped or member_gap:
             return {"status": VIS_PARTIAL, "reason": "hermes_coverage_gap"}
 
     # Only fixed codes are copied. The receipt's reason/member values may be untrusted.
@@ -237,8 +248,10 @@ def with_hermes_coverage(assessment: dict[str, Any], receipt: object) -> dict[st
     supplemental = dict(existing) if isinstance(existing, dict) else {}
     raw_prior = supplemental.get("hermes")
     prior_status = raw_prior.get("visibility") if isinstance(raw_prior, dict) else None
+    # Saved gaps are conservative context, not fresh proof of completeness.
+    prior_gap = prior_status if isinstance(prior_status, str) and prior_status in _INSUFFICIENT else None
     status, _ = _join_visibility([
-        {"status": prior_status},
+        {"status": prior_gap},
         _hermes_visibility_receipt(receipt),
     ])
     supplemental["hermes"] = {"visibility": status}
