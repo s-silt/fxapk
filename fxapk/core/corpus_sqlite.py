@@ -1444,6 +1444,28 @@ _PACKAGE_UNPROVEN_SHAPE_SQL = """
 """
 
 
+def _decoded_row_within_limits(row: dict[str, Any], max_depth: int) -> bool:
+    """Check the depth and numbers of an object from the standard JSON decoder."""
+    # Unlike caller-supplied mappings, decoded JSON has string object keys and
+    # only built-in types. Track nested containers, not every scalar field.
+    stack: list[tuple[dict[str, Any] | list[Any], int]] = [(row, 0)]
+    while stack:
+        container, depth = stack.pop()
+        values = container.values() if isinstance(container, dict) else container
+        child_depth = depth + 1
+        if child_depth > max_depth:
+            if values:
+                return False
+            continue
+        for value in values:
+            value_type = type(value)
+            if value_type is dict or value_type is list:
+                stack.append((value, child_depth))
+            elif value_type is float and not math.isfinite(value):
+                return False
+    return True
+
+
 def _decode_row_json(
     payload_json: Any,
     *,
@@ -1458,11 +1480,9 @@ def _decode_row_json(
         parsed = json.loads(payload_json)
     except (ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(parsed, dict):
-        return None
-    try:
-        _validate_json_value(parsed, max_depth=limits.max_json_depth)
-    except (ValueError, TypeError):
+    if not isinstance(parsed, dict) or not _decoded_row_within_limits(
+        parsed, limits.max_json_depth
+    ):
         return None
     return parsed, payload_bytes
 

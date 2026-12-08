@@ -110,17 +110,128 @@ def load_handoff(path: Path, ctx: Any) -> None:
     }
 
 
+def _attachment_declarations(coverage: dict) -> tuple[dict, dict[tuple[str, int], str]]:
+    """Validate fxfetch's declared aggregate; it is not a local package receipt."""
+    unknown = {
+        "status": "unknown",
+        "included_in_web_analysis": False,
+        "webapk_verified": False,
+        "split_set_verified": False,
+    }
+    manifest, total = coverage.get("source_manifest"), coverage.get("attachments")
+    if not isinstance(manifest, dict) or not isinstance(total, dict):
+        return unknown, {}
+    if manifest.get("schema_version") != "fxfetch.task-evidence.v2":
+        return unknown, {}
+    rows = manifest.get("attachments")
+    if rows is None:
+        return unknown, {}
+    if (
+        not isinstance(rows, list) or len(rows) > MAX_FILES
+        or type(total.get("count")) is not int or total["count"] != len(rows)
+        or type(total.get("bytes")) is not int
+        or total.get("included_in_web_analysis") is not False
+        or total.get("byte_integrity_verified") is not True
+    ):
+        return {**unknown, "status": "invalid"}, {}
+    packages: dict[tuple[str, int], str] = {}
+    seen: set[str] = set()
+    identities: dict[str, tuple[int, str]] = {}
+    count = 0
+    size_sum = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            return {**unknown, "status": "invalid"}, {}
+        kind, path, digest, size = (row.get(key) for key in ("kind", "path", "sha256", "size"))
+        if (
+            kind not in ("package", "certificate")
+            or not isinstance(path, str) or not _attachment_path(path)
+            or path.casefold() in seen or not isinstance(digest, str) or not _SHA.fullmatch(digest)
+            or type(size) is not int or not 0 < size <= 2**63 - 1 or row.get("complete") is not True
+        ):
+            return {**unknown, "status": "invalid"}, {}
+        seen.add(path.casefold())
+        size_sum += size
+        package_kind = row.get("package_kind") if kind == "package" else "certificate"
+        if not isinstance(package_kind, str) or package_kind not in (
+            ("apk", "ipa") if kind == "package" else ("certificate",)
+        ):
+            return {**unknown, "status": "invalid"}, {}
+        if identities.setdefault(digest, (size, package_kind)) != (size, package_kind):
+            return {**unknown, "status": "invalid"}, {}
+        if kind == "package":
+            validation = row.get("validation")
+            count += 1
+            key = (digest, size)
+            if key in packages:
+                return {**unknown, "status": "invalid"}, {}
+            if (
+                not isinstance(validation, dict)
+                or set(validation) != {"status", "reason_code"}
+                or validation.get("status") != "passed"
+                or validation.get("reason_code") is not None
+            ):
+                packages[key] = "unknown"
+            else:
+                packages[key] = package_kind
+    if size_sum != total["bytes"]:
+        return {**unknown, "status": "invalid"}, {}
+    return {**unknown, "status": "producer_declared", "package_count": count}, packages
+
+
+def _attachment_path(path: str) -> bool:
+    # The archive member is metadata only. Never resolve or open a producer path.
+    if len(path) > 1024:
+        return False
+    parts = path.split("/")
+    return (
+        len(parts) >= 2 and parts[0] == "attachments"
+        and all(
+            part not in {"", ".", ".."}
+            and not part.endswith((" ", "."))
+            and all(ord(ch) >= 32 and ch not in '\\:#<>"|?*' for ch in part)
+            for part in parts
+        )
+    )
+
+
+def match_package_attachment(
+    coverage: dict, *, source_sha256: str, source_size: int, source_kind: str,
+) -> dict:
+    """Match independent local package facts to an exact fxfetch declaration.
+
+    `source_*` must come from the local analyzer, never from the sidecar.
+    Byte identity and base format are not WebAPK, split grouping, or app attribution.
+    """
+    scope, packages = _attachment_declarations(coverage)
+    matched = (
+        isinstance(source_sha256, str) and _SHA.fullmatch(source_sha256) is not None
+        and type(source_size) is int and 0 < source_size <= 2**63 - 1
+        and source_kind in ("apk", "ipa")
+        and packages.get((source_sha256, source_size)) == source_kind
+    )
+    return {
+        **scope,
+        "local_attachment_identity": "matched" if matched else "unknown",
+        "package_kind": source_kind if matched else "unknown",
+        "target_app_attribution_verified": False,
+    }
+
+
 def coverage_summary(ctx: Any) -> dict:
     receipt = getattr(ctx, "handoff_receipt", {})
     if not receipt:
         return {}
     rows = list(ctx.evidence_handoff.values())
+    upstream = receipt["upstream_coverage"]
+    attachment, _ = _attachment_declarations(upstream)
     return {
         "status": "partial", "handoff_sha256": receipt["sha256"],
         "bound_files": receipt["bound_files"],
         "truncated_files": sum(row["capture"].get("complete") is False for row in rows),
         "unloaded_files": len(receipt["unloaded_files"]),
-        "upstream_coverage": copy.deepcopy(receipt["upstream_coverage"]),
+        "upstream_coverage": copy.deepcopy(upstream),
+        **({"attachment_handoff": attachment} if "attachments" in upstream else {}),
         "blocked_claims": ["web_capture_exhaustive", "target_app_runtime_attribution"],
     }
 
