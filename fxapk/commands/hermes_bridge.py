@@ -23,6 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from fxapk.core.appframework import STATIC_DERIVED_BASIS
 from fxapk.core.bounded_io import read_limited
 from fxapk.core.evidence_archive import ArchiveError, BoundedApkZip, Limits
 from fxapk.plugins.registry import discover_plugins
@@ -320,7 +321,7 @@ def run_offline_hermes_analysis(
             member_gaps = _normalize_gap_codes(result.get("coverage_gap"))
             raw_candidates = result.get("endpoint_candidates")
             if (
-                member_status not in {"ok", "failed"}
+                member_status not in ("ok", "failed")
                 or not isinstance(raw_candidates, list)
                 or len(raw_candidates) > MAX_HOST_CANDIDATES
             ):
@@ -380,6 +381,40 @@ def run_offline_hermes_analysis(
         host_candidates=sorted_hosts,
         coverage_gaps=dedup_gaps,
     )
+
+
+def build_decode_provenance(meta: dict[str, Any]) -> list[dict[str, str]]:
+    """Index successful static receipts with fixed report-relative JSON pointers.
+
+    Never copy member paths, candidate values, digests, or arbitrary keys. This
+    is a report navigation aid, not a new endpoint or verification assertion.
+    """
+    pointers: list[dict[str, str]] = []
+    hermes = meta.get("hermes_analysis")
+    if (
+        isinstance(hermes, dict)
+        and hermes.get("provenance") == "derived-hermes"
+        and hermes.get("host_only") is True
+        and hermes.get("runtime_observed") is False
+        and hermes.get("closure_evidence") is False
+        and hermes.get("status") in ("ok", "partial")
+    ):
+        members = hermes.get("inspected_members")
+        if isinstance(members, list):
+            for index, member in enumerate(members[:MAX_HBC_MEMBERS]):
+                if isinstance(member, dict) and member.get("status") == "ok":
+                    pointers.append({
+                        "framework": "hermes",
+                        "json_pointer": f"/meta/hermes_analysis/inspected_members/{index}/status",
+                    })
+    unity = meta.get("unity_il2cpp")
+    if (
+        isinstance(unity, dict)
+        and unity.get("basis") == STATIC_DERIVED_BASIS
+        and unity.get("status") == "parsed"
+    ):
+        pointers.append({"framework": "unity_il2cpp", "json_pointer": "/meta/unity_il2cpp/status"})
+    return pointers
 
 
 def _sanitize_digest_code(value: object) -> str | None:

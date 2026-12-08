@@ -75,6 +75,7 @@ META_WRITE_CATEGORIES = {
     'device_detected': 'coverage',
     'evidence_manifest': 'record',
     'hermes_analysis': 'coverage',
+    'decode_provenance': 'coverage',
     # 以下三个都与 pipeline 里的同名键同类别——同一个键两处归类不一致会被契约测试挡下
     # （本就该挡：消费方按类别决定怎么读它）。
     'mode': 'signal',
@@ -616,13 +617,17 @@ def analyze(
             logger.exception("[cli] 写入取证完整性元数据失败（已忽略，不影响报告产出）")
 
         if hermes != "off":
-            from fxapk.commands.hermes_bridge import run_offline_hermes_analysis
+            from fxapk.commands.hermes_bridge import build_decode_provenance, run_offline_hermes_analysis
 
             report.meta["hermes_analysis"] = run_offline_hermes_analysis(
                 apk,
                 expected_sha256=report.meta.get("sample_sha256"),
                 split_input=split_input,
             )
+            if not input_identity_changed:
+                pointers = build_decode_provenance(report.meta)
+                if pointers:
+                    report.meta['decode_provenance'] = pointers
 
         # 设备探测：有在线设备则提示并写入 meta，便于报告/后续动态补全感知。
         device_detected = not split_input and device.has_device()
