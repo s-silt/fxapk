@@ -1,7 +1,8 @@
 """Bounded structural cross-check of one offline provider-return path.
 
-No reported flag is trusted and no provider identity, authenticity, or closure
-can be established by this comparison. No case identifiers or targets are emitted.
+This diagnostic does not verify source or report bytes, bind row fields to
+those bytes, establish chronology, or authenticate any provider/claim.
+No case identifiers, digests or targets are emitted.
 """
 
 from __future__ import annotations
@@ -17,9 +18,9 @@ MAX_HOPS = 64
 
 
 @dataclass(frozen=True)
-class ReturnPathReview:
+class ReturnPathStructure:
     status: str
-    matched_returns: int = 0
+    structurally_consistent_rows: int = 0
 
 
 def _text(value: object) -> bool:
@@ -42,28 +43,30 @@ def _target(kind: object, value: object) -> tuple[str, str] | None:
     return None
 
 
-def review_return_path(
+def check_return_path_structure(
     records: object,
     *,
     case_id: str,
     sample_sha256: str,
     root_kind: str,
     root_value: str,
-    source_and_report_pins: object,
-) -> ReturnPathReview:
-    """Compare an ordered path against independently supplied per-return digest pairs.
+    expected_digest_labels: object,
+) -> ReturnPathStructure:
+    """Check shape and label consistency only, not evidence or chronology.
 
-    Pins are {return_id: (source SHA-256, baseline report SHA-256)} from the
-    caller, never discovered from the path. This tests equality, not authenticity.
-    A later record must identify exactly one target on the preceding return.
+    expected_digest_labels maps a return ID to (source label, report label).
+    These are compared as strings; they do not pin row contents or imply
+    that any file was read or hashed. In particular, received_at is not
+    interpreted, and two coherently rewritten adjacent rows can still pass.
+    Never use structure_only for trust promotion, closure or attribution.
     """
-    unknown = ReturnPathReview("unavailable")
+    unknown = ReturnPathStructure("unavailable")
     root = _target(root_kind, root_value)
     if (
         type(records) is not list
         or not 1 <= len(records) <= MAX_DEPTH
-        or type(source_and_report_pins) is not dict
-        or len(source_and_report_pins) != len(records)
+        or type(expected_digest_labels) is not dict
+        or len(expected_digest_labels) != len(records)
         or not _text(case_id)
         or not _digest(sample_sha256)
         or root is None
@@ -80,7 +83,7 @@ def review_return_path(
         if type(rid) is not str or not _text(rid) or rid in seen:
             return unknown
         seen.add(rid)
-        pair = source_and_report_pins.get(rid)
+        pair = expected_digest_labels.get(rid)
         if (
             type(pair) is not tuple
             or len(pair) != 2
@@ -124,4 +127,4 @@ def review_return_path(
             previous_ids.append(hop_id if isinstance(hop_id, str) else "")
             previous.append(item)
         parent_id = rid
-    return ReturnPathReview("review_only", len(seen))
+    return ReturnPathStructure("structure_only", len(seen))
