@@ -182,6 +182,69 @@ def _join_visibility(entries: list[dict]) -> tuple[str, list[str]]:
     return status, why
 
 
+
+# Supplemental inspection is deliberately not in _SOURCE_EVALUATORS or
+# _CLAIM_REQUIREMENTS. A Hermes result describes only the inspected HBC surface.
+_HERMES_RECEIPT_LEVELS = {
+    "ok": VIS_COMPLETE,
+    "partial": VIS_PARTIAL,
+    "failed": VIS_FAILED,
+    "skipped": VIS_UNAVAILABLE,
+    "unavailable": VIS_UNAVAILABLE,
+}
+
+
+def _hermes_visibility_receipt(raw: object) -> dict[str, str]:
+    if (
+        not isinstance(raw, dict)
+        or raw.get("provenance") != "derived-hermes"
+        or raw.get("host_only") is not True
+        or raw.get("runtime_observed") is not False
+        or raw.get("closure_evidence") is not False
+    ):
+        return {"status": VIS_UNKNOWN, "reason": "hermes_receipt_untrusted"}
+
+    status = raw.get("status")
+    level = _HERMES_RECEIPT_LEVELS.get(status) if isinstance(status, str) else None
+    if level is None:
+        return {"status": VIS_UNKNOWN, "reason": "hermes_receipt_unrecognized"}
+    if level == VIS_COMPLETE:
+        gaps, skipped, members = (
+            raw.get("coverage_gaps"), raw.get("skipped_members"), raw.get("inspected_members")
+        )
+        count = raw.get("member_count")
+        if (
+            not isinstance(count, int)
+            or isinstance(count, bool)
+            or not 1 <= count <= 4
+            or not isinstance(members, list)
+            or len(members) != count
+            or any(not isinstance(member, dict) or member.get("status") != "ok" for member in members)
+            or not isinstance(gaps, list)
+            or not isinstance(skipped, list)
+        ):
+            return {"status": VIS_UNKNOWN, "reason": "hermes_receipt_unrecognized"}
+        if gaps or skipped:
+            return {"status": VIS_PARTIAL, "reason": "hermes_coverage_gap"}
+
+    # Only fixed codes are copied. The receipt's reason/member values may be untrusted.
+    return {"status": level, "reason": f"hermes_{status}"}
+
+
+def with_hermes_coverage(assessment: dict[str, Any], receipt: object) -> dict[str, Any]:
+    """Attach a monotone, HBC-only coverage observation without changing claim eligibility."""
+    existing = assessment.get("supplemental")
+    supplemental = dict(existing) if isinstance(existing, dict) else {}
+    raw_prior = supplemental.get("hermes")
+    prior_status = raw_prior.get("visibility") if isinstance(raw_prior, dict) else None
+    status, _ = _join_visibility([
+        {"status": prior_status},
+        _hermes_visibility_receipt(receipt),
+    ])
+    supplemental["hermes"] = {"visibility": status}
+    return {**assessment, "supplemental": supplemental}
+
+
 def _hit(status: str, *why: str) -> dict[str, Any]:
     """Terminal ordered-rule entry."""
     return {"status": status, "why": list(why)}
@@ -1313,7 +1376,7 @@ def assess(report: Any) -> dict[str, Any]:
                 "此处的「未发现」只说明本次没看到，不能解读为不存在。"
             )
 
-        return _with_read_budget_notes({
+        assessment = _with_read_budget_notes({
             "schema_version": "1.1",
             "sources": sources,
             "claims": claims,
@@ -1323,6 +1386,14 @@ def assess(report: Any) -> dict[str, Any]:
             "next_actions": next_actions,
             "degraded": bool(blocked),
         }, meta)
+        if "hermes_analysis" in meta:
+            saved = meta.get("visibility")
+            if isinstance(saved, dict):
+                supplemental = saved.get("supplemental")
+                if isinstance(supplemental, dict) and "hermes" in supplemental:
+                    assessment["supplemental"] = {"hermes": supplemental["hermes"]}
+            return with_hermes_coverage(assessment, meta["hermes_analysis"])
+        return assessment
     except Exception:  # noqa: BLE001 — 求值失败不得影响主流程；返回保守的"全未知"
         logger.exception("[visibility] 可见性求值异常，返回保守结果")
         return {
@@ -1366,4 +1437,5 @@ __all__ = [
     "assess",
     "blocks_claim",
     "input_keys_seen",
+    "with_hermes_coverage",
 ]
