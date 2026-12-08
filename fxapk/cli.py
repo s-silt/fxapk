@@ -635,7 +635,18 @@ def analyze(
                 split_input=split_input,
             )
             if decode_identity_verified:
+                from fxapk.core.framework_decode_provenance import project_static_framework_receipts
+                from fxapk.core.visibility import with_hermes_coverage
+
+                coverage = report.meta.get("visibility")
+                if isinstance(coverage, dict):
+                    report.meta["visibility"] = with_hermes_coverage(coverage, report.meta["hermes_analysis"])
                 pointers = build_decode_provenance(report.meta)
+                pointers.extend(
+                    {"framework": receipt["framework"], "json_pointer": receipt["receipt_pointer"]}
+                    for receipt in project_static_framework_receipts(report.meta)
+                    if receipt["framework"] != "unity_il2cpp"
+                )
                 if pointers:
                     report.meta['decode_provenance'] = pointers
 
