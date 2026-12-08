@@ -1088,6 +1088,13 @@ def _remediation(meta: dict) -> tuple[str, list[str]]:
     return REM_NOT_ATTEMPTED, []
 
 
+def _receipt_visibility(sources: dict, source: str) -> str:
+    receipt = sources.get(source)
+    raw_level = receipt.get("visibility") if isinstance(receipt, dict) else None
+    level, _invalid = normalize_saved_visibility_level(raw_level)
+    return level
+
+
 def _next_actions(sources: dict, remediation: str, meta: dict) -> list[str]:
     """针对每个盲区给出**可执行的**补法。
 
@@ -1095,10 +1102,10 @@ def _next_actions(sources: dict, remediation: str, meta: dict) -> list[str]:
     什么才能把缺口补上。补法按缺口类型分——静态看不见就转运行时，配置链断了就去取配置。
     """
     actions: list[str] = []
-    dex = sources.get("dex", {}).get("visibility")
-    runtime = sources.get("runtime", {}).get("visibility")
+    dex = _receipt_visibility(sources, "dex")
+    runtime = _receipt_visibility(sources, "runtime")
 
-    if sources.get("manifest", {}).get("visibility") == VIS_UNAVAILABLE:
+    if _receipt_visibility(sources, "manifest") == VIS_UNAVAILABLE:
         if meta.get("apk_validation_ok") is False:
             actions.append(
                 "Manifest 校验失败：重新取得原始 APK，并用 Android 安装/解析工具交叉核验包名、组件与权限；"
@@ -1169,18 +1176,13 @@ def _derive_claims(sources: dict) -> tuple[dict[str, dict], list[str]]:
     claims: dict[str, dict] = {}
     blocked: list[str] = []
     for claim, needs in _CLAIM_REQUIREMENTS.items():
-        def _vis(src: str, _s: dict = sources) -> str | None:
-            info = _s.get(src)
-            return info.get("visibility") if isinstance(info, dict) else None
+        levels = {source: _receipt_visibility(sources, source) for source in needs}
 
-        missing = [s for s in needs if _vis(s) in _INSUFFICIENT]
-        # ★「未评估」单列，不并进 missing：两者都不足以支撑穷尽性主张，
-        #   但在报告措辞与 closure 封顶决策上必须分得开——
-        #   「查过、确实看不见」是本次分析的实际缺口，该封顶 partial；
-        #   「这一维压根没评估」不该让整份报告为之降级（同 runtime 那条豁免）。
-        #   此前 unknown 既不进 missing 也不阻断，等于被当成 complete 放行了。
-        unassessed = [s for s in needs if _vis(s) == VIS_UNKNOWN]
-        eligible = not missing and not unassessed
+        # Missing and malformed saved observations are unassessed, not absence
+        # evidence. Only an explicit complete receipt may support a claim.
+        missing = [source for source in needs if levels[source] in _INSUFFICIENT]
+        unassessed = [source for source in needs if levels[source] == VIS_UNKNOWN]
+        eligible = all(level == VIS_COMPLETE for level in levels.values())
         claims[claim] = {
             "label": _CLAIM_LABELS.get(claim, claim),
             "eligible": eligible,
