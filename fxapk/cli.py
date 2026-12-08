@@ -590,12 +590,14 @@ def analyze(
         # 并把 sha256 提到顶层快捷键 meta["sample_sha256"]（CSV 导出 / 关联候选聚类已预留引用）。
         # 纯函数容错、绝不抛；外层仍包 try 兜底任何意外，失败只 logging 不炸 analyze。
         input_identity_changed = False
+        decode_identity_verified = False
         try:
             from fxapk import __version__
             from fxapk.core.integrity import sample_fingerprint
 
             snapshot_sha256 = getattr(ctx, "sample_sha256", "")
-            if split_receipt is not None and split_receipt.get("input_kind") == "directory":
+            is_split_directory = split_receipt is not None and split_receipt.get("input_kind") == "directory"
+            if is_split_directory:
                 manifest = {
                     "sha256": snapshot_sha256,
                     "sha256_scope": "fxapk-split-directory-v1",
@@ -613,6 +615,14 @@ def analyze(
                 report.completeness = 0.0
             report.meta["evidence_manifest"] = manifest
             report.meta["sample_sha256"] = manifest.get("sha256", "")
+            decode_identity_verified = (
+                not is_split_directory
+                and isinstance(snapshot_sha256, str)
+                and len(snapshot_sha256) == 64
+                and all(c in "0123456789abcdef" for c in snapshot_sha256)
+                and manifest.get("sha256") == snapshot_sha256
+                and not input_identity_changed
+            )
         except Exception:
             logger.exception("[cli] 写入取证完整性元数据失败（已忽略，不影响报告产出）")
 
@@ -624,7 +634,7 @@ def analyze(
                 expected_sha256=report.meta.get("sample_sha256"),
                 split_input=split_input,
             )
-            if not input_identity_changed:
+            if decode_identity_verified:
                 pointers = build_decode_provenance(report.meta)
                 if pointers:
                     report.meta['decode_provenance'] = pointers
