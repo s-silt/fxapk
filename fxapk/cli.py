@@ -83,6 +83,7 @@ META_WRITE_CATEGORIES = {
     'remote_config_artifacts': 'signal',
     'repack_quarantine': 'signal',
     'sample_sha256': 'record',
+    'visibility': 'signal',
 }
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
 
