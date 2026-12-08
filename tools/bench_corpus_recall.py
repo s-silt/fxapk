@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -393,12 +393,21 @@ def run_candidate_recall_benchmark(
     scheduling_budget_s: float = MAX_SCHEDULING_BUDGET_SECONDS,
 ) -> dict[str, Any]:
     """Run bounded offline synthetic candidate recall benchmark via ``bridge_cross_view_preview``."""
+    gallery, queries = build_synthetic_recall_suite()
+    return _run_suite(gallery, queries, ks, scheduling_budget_s)
+
+
+def _run_suite(
+    gallery_reports: list[dict[str, Any]],
+    queries: list[RecallQueryFixture],
+    ks: tuple[int, ...],
+    scheduling_budget_s: float,
+) -> dict[str, Any]:
     if not ks or any(not 1 <= k <= MAX_TOP_K for k in ks):
         raise ValueError(f"top-k values must be within 1..{MAX_TOP_K}")
     bounded_budget = validate_scheduling_budget(scheduling_budget_s)
     max_k = max(ks)
 
-    gallery_reports, queries = build_synthetic_recall_suite()
     if len(queries) > MAX_FIXTURES or len(gallery_reports) > MAX_CORPUS_ENTRIES:
         raise ValueError("synthetic suite exceeds benchmark bounds")
 
@@ -485,6 +494,56 @@ def run_candidate_recall_benchmark(
         "families": families_summary,
         "aggregate": aggregate,
         "queries": query_rows,
+    }
+
+
+PAIRED_ARMS = ("no_channels", "api_only", "transport_only", "both_channels")
+
+
+def run_paired_benchmark(ks: tuple[int, ...], scheduling_budget_s: float) -> dict[str, Any]:
+    """Compare four evidence masks on identical held-out targets; no fitting or tuning."""
+    gallery, fixtures = build_synthetic_recall_suite()
+    positives = [q for q in fixtures if q.expected_sha256 is not None]
+    queries: list[RecallQueryFixture] = []
+    for fixture in positives:
+        for arm in PAIRED_ARMS:
+            report = dict(fixture.report)
+            if arm not in ("api_only", "both_channels"):
+                report["meta"] = {**report["meta"], "runtime_sensitive_apis": []}
+            if arm not in ("transport_only", "both_channels"):
+                report["endpoints"] = []
+            queries.append(
+                replace(fixture, fixture_id=f"{fixture.fixture_id}-{arm}", report=report)
+            )
+
+    rows = _run_suite(gallery, queries, ks, scheduling_budget_s)["queries"]
+    by_id = {row["fixture_id"]: row for row in rows}
+    complete = []
+    for q in positives:
+        group = [by_id[f"{q.fixture_id}-{arm}"] for arm in PAIRED_ARMS]
+        if all(row["reason"] != "scheduling_budget_exceeded" for row in group):
+            complete.append(group)
+    arms: dict[str, Any] = {}
+    for index, arm in enumerate(PAIRED_ARMS):
+        runs = [group[index] for group in complete]
+        hits = {str(k): sum(r["hits_at_k"][str(k)] is True for r in runs) for k in ks}
+        arms[arm] = {
+            "denominator": len(positives),
+            "admitted": sum(r["status"] == "evaluated" for r in runs),
+            "hits": hits,
+            "recall": {k: v / len(positives) if positives else None for k, v in hits.items()},
+        }
+    return {
+        "synthetic_only": True,
+        "scope": "fixed synthetic queries; no model fitted and no independent real-world validation",
+        "review_only": True,
+        "training_performed": False,
+        "independent_training_holdout_verified": False,
+        "planned_pairs": len(positives),
+        "complete_pairs": len(complete),
+        "incomplete_pairs": len(positives) - len(complete),
+        "denominator_policy": "all planned groups; incomplete groups and non-admissions contribute no hits",
+        "arms": arms,
     }
 
 
@@ -652,7 +711,9 @@ def run_single_run_benchmark(
         "aggregate": {
             "artifacts_present": total_present,
             "artifacts_total": total_required,
-            "completeness_ratio": round(total_present / total_required, 4) if total_required else None,
+            "completeness_ratio": round(total_present / total_required, 4)
+            if total_required
+            else None,
             "total_ms": total_ms,
         },
         "runs": runs,
@@ -730,6 +791,9 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip synthetic single-run APK completeness/timing benchmark.",
     )
+    parser.add_argument(
+        "--paired", action="store_true", help="Include synthetic four-arm ablations."
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -740,9 +804,11 @@ def main(argv: list[str] | None = None) -> int:
                 scheduling_budget_s=args.scheduling_budget,
                 include_single_run=not bool(args.skip_single_run),
             )
-        encoded = (
-            json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-        ).encode("utf-8")
+            if args.paired:
+                result["paired"] = run_paired_benchmark(ks, args.scheduling_budget)
+        encoded = (json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(
+            "utf-8"
+        )
         if len(encoded) > MAX_OUTPUT_BYTES:
             raise ValueError("benchmark output exceeds maximum byte budget")
         sys.stdout.write(encoded.decode("utf-8"))

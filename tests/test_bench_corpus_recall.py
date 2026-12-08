@@ -24,7 +24,9 @@ def test_candidate_recall_synthetic_suite_deterministic_and_bounded() -> None:
     assert first["selection_order"] == "deterministic_sorted_by_family_and_fixture_id"
 
     # Deterministic selection and rankings across repeated runs.
-    assert [q["fixture_id"] for q in first["queries"]] == [q["fixture_id"] for q in second["queries"]]
+    assert [q["fixture_id"] for q in first["queries"]] == [
+        q["fixture_id"] for q in second["queries"]
+    ]
     assert [q["rank"] for q in first["queries"]] == [q["rank"] for q in second["queries"]]
     assert [q["status"] for q in first["queries"]] == [q["status"] for q in second["queries"]]
 
@@ -384,3 +386,24 @@ def test_candidate_recall_reads_production_corpus_id_and_preserves_order(
     }
     for k in ("1", "3", "5"):
         assert neg["recall_at_k"][k] == {"hits": 0, "denominator": 0, "rate": None}
+
+
+def test_synthetic_paired_cohort_and_abstentions() -> None:
+    result = bench.run_paired_benchmark((1, 3), 30)
+    assert result["planned_pairs"] == result["complete_pairs"] == 3
+    assert result["incomplete_pairs"] == 0
+    assert list(result["arms"]) == list(bench.PAIRED_ARMS)
+    for arm in result["arms"].values():
+        assert arm["denominator"] == 3
+        assert arm["recall"]["3"] == arm["hits"]["3"] / 3
+    assert result["arms"]["no_channels"]["hits"]["3"] == 0
+
+
+def test_paired_timeout_excludes_whole_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    ticks = iter(range(100))
+    monkeypatch.setattr(bench.time, "perf_counter", lambda: float(next(ticks)))
+    result = bench.run_paired_benchmark((1,), 3)
+    assert result["incomplete_pairs"] == result["planned_pairs"] == 3
+    assert all(
+        arm["denominator"] == 3 and arm["recall"]["1"] == 0 for arm in result["arms"].values()
+    )
