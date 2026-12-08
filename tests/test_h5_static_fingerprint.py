@@ -34,6 +34,16 @@ def test_ambiguous_or_inert_never_promoted(page: str) -> None:
     assert html(page).marker == "unknown"
 
 
+def test_unconsumed_trailing_comment_voids_positive() -> None:
+    page = f"<form>{_NUMBER}{_EXP}</form><!-- incomplete>"
+    assert html(page) == H5Fingerprint(gap="malformed")
+
+
+def test_browser_reinterpreted_select_fields_are_unknown() -> None:
+    page = f"<select><option><form>{_NUMBER}{_EXP}</form></option></select>"
+    assert html(page).marker == "unknown"
+
+
 def test_resource_bounds_fail_closed_even_after_positive() -> None:
     positive = f"<form>{_NUMBER}{_EXP}</form>"
     assert html(positive + "<br>" * 513) == H5Fingerprint(gap="budget")
@@ -53,6 +63,8 @@ def test_local_source_map_declaration_only() -> None:
 @pytest.mark.parametrize("raw", [
     b'{"version":3,"sources":["webpack:///x"]}',
     b'{"version":3,"version":3,"sources":[]}',
+    b'{"version":3,"sources":["webpack:///x"],"mappings":"","names":[null]}',
+    b'{"version":3,"sources":["webpack:///x"],"mappings":"","names":[],"extension":NaN}',
     b"[" * 1500,
     b"\xff",
 ])

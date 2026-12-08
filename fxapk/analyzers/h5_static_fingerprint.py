@@ -46,7 +46,7 @@ class _FormScanner(HTMLParser):
         if self.count > 512 or len(self.stack) >= 48 or len(attrs) > 64:
             raise _Budget
         data = dict(attrs)
-        if len(attrs) != len(data) or tag in {"svg", "math", "plaintext"}:
+        if len(attrs) != len(data) or tag in {"svg", "math", "plaintext", "select", "option", "optgroup"}:
             raise _Gap
         if not _INERT.intersection(self.stack):
             if tag == "form":
@@ -91,6 +91,10 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return obj
 
 
+def _reject_constant(_token: str) -> None:
+    raise _Gap
+
+
 def fingerprint_h5_asset(payload: bytes, *, kind: Literal["html", "source_map"]) -> H5Fingerprint:
     """Check same-asset structural evidence; ambiguous/oversized input gives no marker."""
     if len(payload) > _MAX_BYTES:
@@ -102,13 +106,15 @@ def fingerprint_h5_asset(payload: bytes, *, kind: Literal["html", "source_map"])
         if kind == "html":
             scanner = _FormScanner()
             scanner.feed(source)
+            if scanner.rawdata:
+                raise _Gap
             scanner.close()
             if scanner.stack:
                 raise _Gap
             if scanner.found:
                 return H5Fingerprint("payment_form_fields")
         elif kind == "source_map":
-            doc = json.loads(source, object_pairs_hook=_unique)
+            doc = json.loads(source, object_pairs_hook=_unique, parse_constant=_reject_constant)
             if not isinstance(doc, dict) or type(doc.get("version")) is not int:
                 raise _Gap
             paths = doc.get("sources")
@@ -118,7 +124,10 @@ def fingerprint_h5_asset(payload: bytes, *, kind: Literal["html", "source_map"])
                 raise _Budget
             if not all(isinstance(p, str) for p in paths):
                 raise _Gap
-            if not isinstance(doc.get("mappings"), str) or not isinstance(doc.get("names"), list):
+            names = doc.get("names")
+            if not isinstance(doc.get("mappings"), str) or not isinstance(names, list):
+                raise _Gap
+            if not all(isinstance(name, str) for name in names):
                 raise _Gap
             if any(p.startswith("webpack://") and p[10:].strip("/") for p in paths):
                 return H5Fingerprint("webpack_source_map")
