@@ -6,10 +6,12 @@ import importlib
 from pathlib import Path
 from types import ModuleType
 
-from hypothesis import example, given, settings, strategies as st
 import pytest
 
 from fxapk.report.digest import build_digest
+
+hypothesis = pytest.importorskip('hypothesis')
+example, given, settings, st = hypothesis.example, hypothesis.given, hypothesis.settings, hypothesis.strategies
 
 _SRC = Path(__file__).resolve().parents[2] / "plugins" / "fxapk-mcp" / "src"
 

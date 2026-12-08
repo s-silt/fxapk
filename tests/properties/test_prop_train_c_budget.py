@@ -1,10 +1,12 @@
 """Exercise actual archive and decode accounting without constructing any archive."""
-from hypothesis import example, given, settings
-from hypothesis import strategies as st
+import pytest
 
 from fxapk.config.decode import _BudgetTracker
 from fxapk.config.models import DecodeBudget
 from fxapk.core.fetch_intake import _ArchiveReadBudget
+
+hypothesis = pytest.importorskip('hypothesis')
+example, given, settings, st = hypothesis.example, hypothesis.given, hypothesis.settings, hypothesis.strategies
 
 
 @settings(max_examples=64, deadline=None)

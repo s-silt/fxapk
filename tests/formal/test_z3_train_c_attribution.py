@@ -3,7 +3,7 @@ from itertools import product
 
 import pytest
 
-from tests.properties.test_prop_train_c_attribution import _classify
+from tests.train_c_attribution_fixtures import _classify
 
 z3 = pytest.importorskip("z3")
 
