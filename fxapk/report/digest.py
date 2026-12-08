@@ -1144,3 +1144,71 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     if diagnostics is not None:
         digest["runtime_diagnostics"] = diagnostics
     return digest
+
+
+_CASE_OVERVIEW_CLOSURE = {
+    "complete": "报告标记为完整，仍需回查原始证据",
+    "partial": "证据链有缺口",
+    "failed": "证据链未通过",
+    "not_run": "未执行",
+    "interrupted": "执行中断",
+}
+
+
+def render_case_review_overview(digest: object, provider_plan: object = None) -> str:
+    """Render a local, display-only overview from already-produced artifacts.
+
+    The two inputs are independent: this does not check that they refer to
+    the same report. Only fixed labels and bounded counts leave this view.
+    Do not feed it back into target selection, authorization or attribution.
+    """
+    closure = digest.get("closure") if isinstance(digest, dict) else None
+    state = closure.get("status") if isinstance(closure, dict) else None
+    label = _CASE_OVERVIEW_CLOSURE.get(state) if isinstance(state, str) else None
+    lines = [
+        "案件复核概览",
+        f"证据闭环：{label or '未知或未记录'}",
+    ]
+    visibility = digest.get("visibility") if isinstance(digest, dict) else None
+    visibility_label = "未知或未记录"
+    if isinstance(visibility, dict) and visibility.get("available") is True:
+        blocked = visibility.get("blocked_claims")
+        if visibility.get("degraded") is True or (isinstance(blocked, list) and blocked):
+            visibility_label = "存在覆盖限制，不能据未发现判定不存在"
+        else:
+            visibility_label = "报告含可见性记录，请回查逐来源覆盖"
+    lines.append(f"输入可见性：{visibility_label}")
+
+    from fxapk.core.provider_review import MAX_TARGETS, SCHEMA_VERSION
+
+    plan_label = "未知或未记录"
+    if (
+        isinstance(provider_plan, dict)
+        and provider_plan.get("kind") == "pre_report_provider_review"
+        and provider_plan.get("schema_version") == SCHEMA_VERSION
+    ):
+        rows = provider_plan.get("targets")
+        count = provider_plan.get("selected_target_count")
+        status = provider_plan.get("status")
+        truncated = provider_plan.get("truncated")
+        if (
+            type(count) is int
+            and 0 <= count <= MAX_TARGETS
+            and isinstance(rows, list)
+            and len(rows) == count
+            and all(isinstance(row, dict) for row in rows)
+            and type(truncated) is bool
+        ):
+            if status == "needs_review" and count:
+                plan_label = f"{count} 个已列目标待核"
+                if truncated:
+                    plan_label += "（已截断，非全部目标）"
+            elif status == "insufficient_input" and count == 0:
+                plan_label = "本清单未列出目标，不代表没有目标"
+                if truncated:
+                    plan_label += "（已截断，非全部目标）"
+    lines.extend((
+        f"服务商核验清单：{plan_label}",
+        "两份输入分别展示，未核对来源是否一致；不确认服务商或运营者身份。",
+    ))
+    return "\n".join(lines)
