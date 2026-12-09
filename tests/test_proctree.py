@@ -503,8 +503,15 @@ def test_posix_internal_error_after_spawn_kills_and_reaps_group(
     capture.close.assert_called_once_with()
 
 
-@pytest.mark.parametrize("older", [True, False])
-def test_posix_access_denied_process_is_ignored_only_when_older(monkeypatch, older, request):
+@pytest.mark.parametrize(("outcome", "complete"), [
+    ("older", True), ("gone", True), ("zombie", True), ("unrelated", True),
+    ("denied", False), ("omitted-denied", False), ("reused-denied", False),
+    ("reused-foreign", True), ("reused-foreign-group", False),
+    ("reused-foreign-unstable", False), ("reused-unknown-uid", False),
+    ("same-identity-uid-change", False),
+    ("known-owner", False), ("recovered-token", False),
+])
+def test_posix_access_denied_process_requires_confirmed_resolution(monkeypatch, caplog, outcome, complete, request):
     from types import SimpleNamespace
 
     name = "_apkscan_proctree_access_test"
@@ -518,19 +525,58 @@ def test_posix_access_denied_process_is_ignored_only_when_older(monkeypatch, old
 
     diagnostic = FirstFailureDiagnostic("ownership_access", getattr(request.config, "workerinput", {}).get("workerid", "master"))
 
+    reads = 0
+    refreshed = False
+    born = time.time() + (-100 if outcome == "older" else 1)
+
     class Protected:
         pid = 4243
+
         def status(self):
-            return psutil.STATUS_RUNNING
+            if refreshed and outcome == "gone":
+                raise psutil.NoSuchProcess(self.pid)
+            return psutil.STATUS_ZOMBIE if refreshed and outcome == "zombie" else psutil.STATUS_RUNNING
+
         def uids(self):
+            if refreshed and outcome == "reused-unknown-uid":
+                raise psutil.AccessDenied(self.pid)
+            if refreshed and (outcome.startswith("reused-foreign") or outcome == "same-identity-uid-change"):
+                return SimpleNamespace(real=1001)
             return SimpleNamespace(real=1000)
+
         def environ(self):
+            nonlocal reads
+            if refreshed and outcome.startswith("reused-foreign"):
+                pytest.fail("foreign UID must be classified without inspecting environ")
+            reads += 1
+            if (outcome == "known-owner" and reads == 1) or (
+                outcome == "recovered-token" and refreshed and reads == 2
+            ):
+                return {posix._POSIX_TOKEN_ENV: posix._POSIX_TOKENS[4242]}
+            if refreshed and outcome in {"unrelated", "known-owner", "recovered-token"}:
+                return {}
             diagnostic.observe(stage="ownership_read", read_error="AccessDenied")
             raise psutil.AccessDenied(self.pid)
+
         def create_time(self):
-            return time.time() - 100 if older else time.time() + 1
+            return born + int(refreshed and outcome.startswith("reused-"))
+
+        def is_running(self):
+            return not (refreshed and outcome == "reused-foreign-unstable")
+
         def kill(self):
             pytest.fail("unverified unrelated process must never be killed")
+
+    proc = Protected()
+
+    def refresh(pid):
+        nonlocal refreshed
+        assert pid == proc.pid
+        if posix._POSIX_SCANS[4242].pending:
+            refreshed = True
+        if refreshed and outcome == "gone":
+            raise psutil.NoSuchProcess(pid)
+        return proc
 
     from unittest.mock import Mock
 
@@ -550,15 +596,74 @@ def test_posix_access_denied_process_is_ignored_only_when_older(monkeypatch, old
 
     monkeypatch.setattr(posix.subprocess, "Popen", lambda *a, **kw: Child())
     monkeypatch.setattr(posix.os, "getuid", lambda: 1000, raising=False)
-    monkeypatch.setattr(posix.os, "getpgid", lambda pid: 9999, raising=False)
-    monkeypatch.setattr(psutil, "process_iter", lambda *a: iter([Protected()]))
+    monkeypatch.setattr(
+        posix.os, "getpgid",
+        lambda pid: 4242 if refreshed and outcome == "reused-foreign-group" else 9999, raising=False,
+    )
+    # Exact poll sequence, no load- or clock-dependent thresholds and no real PID lookup.
+    from itertools import count
+    clock = count()
+    monkeypatch.setattr(posix, "time", SimpleNamespace(
+        time=time.time, monotonic=lambda: next(clock) / 10, sleep=lambda _: None,
+    ))
+    monkeypatch.setattr(posix, "_QUIESCE_BUDGET", 0.5)
+    monkeypatch.setattr(posix, "_ROOT_EXIT_GRACE", 0)
+    monkeypatch.setattr(posix, "_posix_kill_group", lambda _: None)
+    monkeypatch.setattr(psutil, "Process", refresh)
+    monkeypatch.setattr(psutil, "process_iter", lambda *_: (
+        [] if refreshed and (outcome == "omitted-denied" or outcome.startswith("reused-")) else [proc]
+    ))
     monkeypatch.setattr(sys, "platform", "linux")
     with diagnostic:
         result = posix.run_owned(["synthetic"], timeout=1)
         assert result.returncode == 0 and result.stdout == "success"
         assert result.ownership_complete is True
-        assert result.termination_complete is older
-        assert result.reason_codes == (() if older else ("tree_state_unverified",))
+        assert result.termination_complete is complete
+        expected = () if complete else ("tree_state_unverified",)
+        if outcome == "known-owner":
+            expected = ("descendants_after_root_exit", *expected)
+        assert result.reason_codes == expected
+        assert not posix._POSIX_SCANS
+        warnings = [r.getMessage() for r in caplog.records if r.name == posix.logger.name]
+        assert warnings == ([] if complete else [
+            "POSIX tree verification unavailable: stage=ownership_scan probe=environ error=AccessDenied"
+        ])
+
+
+def test_posix_unverified_candidates_are_run_scoped(monkeypatch):
+    from types import SimpleNamespace
+
+    spec = importlib.util.spec_from_file_location("_proctree_scope_test", Path(proctree.__file__))
+    assert spec is not None and spec.loader is not None
+    posix = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, posix)
+    with monkeypatch.context() as loading:
+        loading.setattr(sys, "platform", "linux")
+        spec.loader.exec_module(posix)
+
+    first, second, candidate = 101, 102, (500, 1.0)
+    posix._POSIX_TOKENS.update({first: "first", second: "second"})
+    for pgid in (first, second):
+        scope = posix._POSIX_SCANS[pgid] = posix._PosixScan()
+        scope.pending.add(candidate)
+        posix._posix_mark_unverified(pgid, "ownership_scan", retryable=True)
+    # Both runs saw the same inaccessible identity. It now belongs to first, not second.
+    unchanged = False
+    process = SimpleNamespace(
+        create_time=lambda: 1.0, status=lambda: psutil.STATUS_RUNNING,
+        uids=lambda: SimpleNamespace(real=1000),
+        environ=lambda: {posix._POSIX_TOKEN_ENV: "first"}, is_running=lambda: unchanged,
+    )
+    monkeypatch.setattr(posix, "os", SimpleNamespace(getpgid=lambda _: 999, getuid=lambda: 1000))
+    monkeypatch.setattr(psutil, "Process", lambda _: process)
+    posix._posix_retry_candidates(second, posix._POSIX_SCANS[second])
+    assert posix._POSIX_SCANS[second].pending == {candidate}  # Identity not reconfirmed.
+    unchanged = True
+    posix._posix_retry_candidates(first, posix._POSIX_SCANS[first])
+    posix._posix_retry_candidates(second, posix._POSIX_SCANS[second])
+    assert posix._POSIX_UNVERIFIED == {first}
+    assert posix._POSIX_SCANS[first].known == posix._POSIX_SCANS[first].pending == {candidate}
+    assert not posix._POSIX_SCANS[second].pending
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs dumpability")

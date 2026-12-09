@@ -836,12 +836,35 @@ else:
     _POSIX_STARTED: dict[int, float] = {}
     _POSIX_UNVERIFIED: set[int] = set()
 
+    class _PosixScan:
+        """Per-invocation state. Membership is not inferred from an unreadable process."""
+
+        def __init__(self) -> None:
+            self.pending: set[tuple[int, float]] = set()
+            self.known: set[tuple[int, float]] = set()
+            self.hard_failure = False
+            self.warned = False
+            self.deferred: tuple[str, str] | None = None
+
+    _POSIX_SCANS: dict[int, _PosixScan] = {}
+    _IDENTITY_CAP = 4096
+
     def _posix_mark_unverified(
-        pgid: int, stage: str, *, diagnostic: tuple[str, str] | None = None,
+        pgid: int, stage: str, *, diagnostic: tuple[str, str] | None = None, retryable: bool = False,
     ) -> None:
-        if pgid in _POSIX_UNVERIFIED:
-            return
+        scan = _POSIX_SCANS.get(pgid)
+        already_warned = pgid in _POSIX_UNVERIFIED if scan is None else scan.warned
         _POSIX_UNVERIFIED.add(pgid)
+        if scan is not None:
+            if retryable:
+                if scan.deferred is None:
+                    scan.deferred = diagnostic
+                return  # Ordinary churn must not log a definitive failure.
+            scan.hard_failure = True
+        if already_warned:
+            return
+        if scan is not None:
+            scan.warned = True
         # CI captures warnings with a plain formatter. The caller supplies only
         # fixed categories, never process identities or exception text.
         if diagnostic is None:
@@ -853,39 +876,69 @@ else:
                 stage, probe, error, extra={"posix_probe": probe, "posix_error": error},
             )
 
+    def _posix_remember_owner(pgid: int, scan: _PosixScan, identity: tuple[int, float]) -> None:
+        if identity in scan.known or len(scan.known) < _IDENTITY_CAP:
+            scan.known.add(identity)
+        else:
+            _posix_mark_unverified(pgid, "ownership_scan")
+
     def _posix_owned_processes(pgid: int):
         """Keep Process identities when signaling; never expose environment contents."""
         import psutil
 
         token = _POSIX_TOKENS.get(pgid)
+        scan = _POSIX_SCANS.get(pgid)
         for proc in psutil.process_iter(["pid"]):
             if proc.pid == os.getpid():
                 continue
+            if scan is not None and sys.platform == "linux":
+                # process_iter may cache a Process across PID reuse. Only a
+                # freshly bound handle can supply a verified identity.
+                try:
+                    proc = psutil.Process(proc.pid)
+                except (psutil.NoSuchProcess, ProcessLookupError):
+                    proc = None  # The enumerated PID no longer identifies a live candidate.
+                except (psutil.AccessDenied, PermissionError):
+                    _posix_mark_unverified(pgid, "ownership_scan")
+                    continue
+                if proc is None:
+                    continue
             probe = "status"
             try:
                 if proc.status() == psutil.STATUS_ZOMBIE:
                     continue
                 probe = "getpgid"
-                if os.getpgid(proc.pid) == pgid:
-                    yield proc
-                elif token and sys.platform == "linux":
+                owned = os.getpgid(proc.pid) == pgid
+                if not owned and token and sys.platform == "linux":
                     probe = "uids"
                     if proc.uids().real == os.getuid():
                         probe = "environ"
-                        if token in proc.environ().get(_POSIX_TOKEN_ENV, "").split(","):
-                            yield proc
+                        owned = token in proc.environ().get(_POSIX_TOKEN_ENV, "").split(",")
+                if owned:
+                    if scan is not None and sys.platform == "linux":
+                        probe = "create_time"
+                        identity = (proc.pid, proc.create_time())
+                        _posix_remember_owner(pgid, scan, identity)
+                    yield proc
             except (psutil.NoSuchProcess, ProcessLookupError):
                 continue
             except (psutil.AccessDenied, PermissionError) as denied:
+                created = None
                 try:
                     if sys.platform == "linux" and proc.uids().real != os.getuid():
                         continue
-                    if proc.create_time() < _POSIX_STARTED.get(pgid, 0.0):
+                    created = proc.create_time()
+                    if created < _POSIX_STARTED.get(pgid, 0.0):
                         continue  # Predates this invocation; cannot be its descendant.
                 except psutil.NoSuchProcess:
                     continue
+                except ProcessLookupError:
+                    logger.debug("POSIX tree candidate disappeared during ownership identity check")
+                    continue
                 except psutil.AccessDenied:
                     pass
+                except PermissionError:
+                    created = None  # No identity proof: the verification failure is not retryable.
                 try:
                     confirmed_terminal = proc.status() == psutil.STATUS_ZOMBIE
                 except (psutil.NoSuchProcess, ProcessLookupError):
@@ -894,8 +947,16 @@ else:
                     confirmed_terminal = False
                 if not confirmed_terminal:
                     error = "PermissionError" if issubclass(type(denied), PermissionError) else "AccessDenied"
+                    # Only an out-of-group same-UID environ read is ambiguous.
+                    # Unknown identity, group or signal failures remain hard failures.
+                    retryable = False
+                    if scan is not None and probe == "environ" and created is not None:
+                        identity = (proc.pid, created)
+                        if identity in scan.pending or len(scan.pending) < _IDENTITY_CAP:
+                            scan.pending.add(identity)
+                            retryable = True
                     _posix_mark_unverified(
-                        pgid, "ownership_scan", diagnostic=(probe, error),
+                        pgid, "ownership_scan", diagnostic=(probe, error), retryable=retryable,
                     )
 
     def _posix_group_pids(pgid: int) -> list[int]:
@@ -923,13 +984,59 @@ else:
                 break
             time.sleep(_QUIESCE_INTERVAL)
 
+    def _posix_retry_candidates(pgid: int, scan: _PosixScan) -> None:
+        import psutil
+
+        token = _POSIX_TOKENS[pgid]
+        for identity in tuple(scan.pending):
+            pid, _ = identity
+            try:
+                # Fresh constructor, not process_iter's PID cache. Resolve the
+                # original entry only when the current identity is ruled out.
+                proc = psutil.Process(pid)
+                current = (pid, proc.create_time())
+                if proc.status() != psutil.STATUS_ZOMBIE:
+                    if current in scan.known or os.getpgid(pid) == pgid:
+                        _posix_remember_owner(pgid, scan, current)
+                        continue
+                    # Apply the ordinary UID filter to a replacement only.
+                    # A UID change in the original candidate is not proof that
+                    # it was unrelated when it first became unreadable.
+                    unrelated_uid = current != identity and proc.uids().real != os.getuid()
+                    if (
+                        (not unrelated_uid and token in proc.environ().get(_POSIX_TOKEN_ENV, "").split(","))
+                        or os.getpgid(pid) == pgid  # Recheck after UID/environ was read.
+                    ):
+                        _posix_remember_owner(pgid, scan, current)
+                        continue
+                # Reconfirm the observed identity after status/UID/environ reads.
+                if proc.is_running():
+                    scan.pending.remove(identity)
+            except (psutil.NoSuchProcess, ProcessLookupError):
+                scan.pending.remove(identity)
+            except (psutil.AccessDenied, PermissionError):
+                # A read failure is not resolution; keep the existing diagnostic deferred.
+                _posix_mark_unverified(pgid, "ownership_scan", retryable=True)
+        if not scan.pending and not scan.hard_failure:
+            _POSIX_UNVERIFIED.discard(pgid)
+            scan.deferred = None
+
     def _posix_wait_quiesce(pgid: int) -> bool:
         deadline = time.monotonic() + _QUIESCE_BUDGET
-        while time.monotonic() < deadline:
-            if not _posix_group_pids(pgid):
-                return pgid not in _POSIX_UNVERIFIED
-            time.sleep(_QUIESCE_INTERVAL)
-        return not _posix_group_pids(pgid) and pgid not in _POSIX_UNVERIFIED
+        scan = _POSIX_SCANS.get(pgid)
+        while True:
+            if scan is not None and scan.pending:
+                _posix_retry_candidates(pgid, scan)
+            owned = _posix_group_pids(pgid)
+            verified = pgid not in _POSIX_UNVERIFIED
+            if not owned and (verified or scan is None or scan.hard_failure):
+                return verified
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if scan is not None and scan.pending:
+                    _posix_mark_unverified(pgid, "ownership_scan", diagnostic=scan.deferred)
+                return False
+            time.sleep(min(remaining, _QUIESCE_INTERVAL))
 
     def _posix_pids_after_grace(pgid: int) -> list[int]:
         """root 退出后查组内存活：宽限内轮询（孙进程被 init 收养后的收割是异步的，
@@ -1006,6 +1113,7 @@ else:
         pgid = proc.pid  # setsid 后组长即子进程自身
         _POSIX_TOKENS[pgid] = token
         _POSIX_STARTED[pgid] = started_before_spawn
+        _POSIX_SCANS[pgid] = _PosixScan()
         timed_out = False
         forced = False
         reasons: list[str] = []
@@ -1058,6 +1166,7 @@ else:
                 capture.close()
             _POSIX_TOKENS.pop(pgid, None)
             _POSIX_STARTED.pop(pgid, None)
+            _POSIX_SCANS.pop(pgid, None)
             _POSIX_UNVERIFIED.discard(pgid)
 
 
