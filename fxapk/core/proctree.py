@@ -897,9 +897,11 @@ else:
                 try:
                     proc = psutil.Process(proc.pid)
                 except (psutil.NoSuchProcess, ProcessLookupError):
-                    continue
+                    proc = None  # The enumerated PID no longer identifies a live candidate.
                 except (psutil.AccessDenied, PermissionError):
                     _posix_mark_unverified(pgid, "ownership_scan")
+                    continue
+                if proc is None:
                     continue
             probe = "status"
             try:
@@ -928,10 +930,15 @@ else:
                     created = proc.create_time()
                     if created < _POSIX_STARTED.get(pgid, 0.0):
                         continue  # Predates this invocation; cannot be its descendant.
-                except (psutil.NoSuchProcess, ProcessLookupError):
+                except psutil.NoSuchProcess:
                     continue
-                except (psutil.AccessDenied, PermissionError):
+                except ProcessLookupError:
+                    logger.debug("POSIX tree candidate disappeared during ownership identity check")
+                    continue
+                except psutil.AccessDenied:
                     pass
+                except PermissionError:
+                    created = None  # No identity proof: the verification failure is not retryable.
                 try:
                     confirmed_terminal = proc.status() == psutil.STATUS_ZOMBIE
                 except (psutil.NoSuchProcess, ProcessLookupError):
@@ -1008,7 +1015,8 @@ else:
             except (psutil.NoSuchProcess, ProcessLookupError):
                 scan.pending.remove(identity)
             except (psutil.AccessDenied, PermissionError):
-                pass
+                # A read failure is not resolution; keep the existing diagnostic deferred.
+                _posix_mark_unverified(pgid, "ownership_scan", retryable=True)
         if not scan.pending and not scan.hard_failure:
             _POSIX_UNVERIFIED.discard(pgid)
             scan.deferred = None
