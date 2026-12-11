@@ -21,7 +21,7 @@ from fxapk.analyzers._common import (
 )
 from fxapk.core import walletsecret
 from fxapk.core._public_wallet_vectors import is_public_test_vector
-from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Lead, LeadCategory
+from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Lead, LeadCategory, Severity
 from fxapk.core.registry import BaseAnalyzer
 
 if TYPE_CHECKING:
@@ -75,9 +75,21 @@ class WalletSecretAnalyzer(BaseAnalyzer):
         hits: dict[str, tuple[str, str, str]] = {}
 
         _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
+        needs_public_vector_review = False
         for s in dex_strings:
-            self._scan_text(s, "dex", "dex_strings", hits)
-        resource_coverage = self._scan_resources(ctx, hits)
+            if self._scan_text(s, "dex", "dex_strings", hits):
+                needs_public_vector_review = True
+        resource_coverage, resource_review = self._scan_resources(ctx, hits)
+        if needs_public_vector_review or resource_review:
+            result.findings.append(Finding(
+                id="wallet_public_vector_passphrase_label_review",
+                title="公开测试词与独立口令字段共现，待核",
+                severity=Severity.INFO,
+                category="wallet_secret",
+                description="同一文本单元内的公开测试词近邻有口令字段名。未读取字段值、未判定是否设置或有效。",
+                recommendation="人工核查字段用途与部署配置；不要在报告中记录字段内容。",
+                confidence=Confidence.LOW,
+            ))
         # 只写实际发生的覆盖缺口；缺失键即「没发生过这类缺口」（见 core/coverage.py 的约定）。
         # ★键名写成字面量而非 coverage_meta_key(self.name, ...) 动态拼：meta_scan 契约要求
         #   「声明的键」与「代码里静态可见的写入」双向对齐，动态拼键会让扫描器只看到 <dynamic>、
@@ -108,12 +120,14 @@ class WalletSecretAnalyzer(BaseAnalyzer):
 
     def _scan_text(
         self, text: str, source: str, location: str, hits: dict[str, tuple[str, str, str]]
-    ) -> None:
-        """从一段文本抽助记词 / WIF / 上下文门控的 EVM 私钥，累积去重。绝不抛。"""
+    ) -> bool:
+        """保留既有观察，另返回不含值与原文的公开测试词口令字段待核标志。"""
         if not text:
-            return
+            return False
+        review = False
         try:
-            for sec in walletsecret.find_mnemonics(text):
+            mnemonics, review = walletsecret.scan_mnemonics_for_analyzer(text, is_public_test_vector)
+            for sec in mnemonics:
                 hits.setdefault(sec.value, ("mnemonic", source, location))
             for sec in walletsecret.find_wif_keys(text):
                 hits.setdefault(sec.value, ("wif", source, location))
@@ -126,16 +140,25 @@ class WalletSecretAnalyzer(BaseAnalyzer):
                     hits.setdefault(value, ("evm_privkey", source, location))
         except Exception:
             logger.exception("[%s] 扫描文本失败：%s", self.name, location)
+        return review
 
-    def _scan_resources(self, ctx: "AnalysisContext", hits: dict[str, tuple[str, str, str]]) -> dict[str, int]:
-        """扫描 APK 内文本资源（H5/JS/json 配置里的助记词 / 私钥）。绝不抛。"""
-        return scan_text_resources(
-            ctx,
-            self.name,
-            lambda text, path: self._scan_text(text, "resource", path, hits),
+    def _scan_resources(
+        self, ctx: "AnalysisContext", hits: dict[str, tuple[str, str, str]],
+    ) -> tuple[dict[str, int], bool]:
+        """沿既有有界资源读取累积观察与脱敏待核标志。"""
+        review = False
+
+        def scan(text: str, path: str) -> None:
+            nonlocal review
+            if self._scan_text(text, "resource", path, hits):
+                review = True
+
+        coverage = scan_text_resources(
+            ctx, self.name, scan,
             max_bytes=_MAX_RESOURCE_BYTES,
             max_total_bytes=_MAX_TOTAL_RESOURCE_BYTES,
         )
+        return coverage, review
 
     def _build_lead(self, value: str, kind: str, source: str, location: str) -> Lead:
         # 校验和 / 上下文门控通过 → 近乎确定，HIGH·建议调证。

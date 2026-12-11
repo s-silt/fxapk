@@ -16,13 +16,16 @@ from __future__ import annotations
 import functools
 import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 
 __all__ = [
     "WalletSecret",
     "load_wordlist",
     "validate_mnemonic",
     "find_mnemonics",
+    "scan_mnemonics_for_analyzer",
     "find_wif_keys",
     "find_evm_privkey_candidates",
 ]
@@ -37,6 +40,14 @@ _MAX_TOKENS = 200_000
 _MAX_RUN_WORDS = 48
 
 _WORD_RE = re.compile(r"[a-z]+")
+_PUBLIC_CONTEXT_CHARS = 96
+_PUBLIC_SEED_FIELD = re.compile(
+    r"(?<![a-z0-9_])((?:backup[ \t]+)?(?:mnemonic|seed)(?:[ \t]+phrase)?)"
+    r"""["']?[ \t]*[:=][ \t]*([\["']?)[ \t]*\Z"""
+)
+_PASSPHRASE_FIELD = re.compile(
+    r"""(?<![a-z0-9_])(?:(?:bip39|mnemonic|seed)[_-]?)?passphrase["']?[ \t]*[:=]""",
+)
 #: 空白匹配（C 级扫描，供 find_mnemonics 预筛数空白——比 Python 逐字符 isspace 累加快得多）。
 _WS_RE = re.compile(r"\s")
 _B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -95,10 +106,23 @@ def validate_mnemonic(words: list[str]) -> bool:
 
 
 def find_mnemonics(text: str) -> list[WalletSecret]:
-    """扫文本里的合法 BIP-39 助记词（连续词 run 上滑窗 + 校验和过滤）。去重保序，绝不抛。"""
+    """扫文本里的合法 BIP-39 助记词（连续词 run 上滑窗 + 校验和过滤）。"""
+    return _scan_mnemonics(text, None)[0]
+
+
+def scan_mnemonics_for_analyzer(
+    text: str, is_public: Callable[[str, str], bool],
+) -> tuple[list[WalletSecret], bool]:
+    """Existing validated candidates minus public-boundary artifacts; separate label-only flag."""
+    return _scan_mnemonics(text, is_public)
+
+
+def _scan_mnemonics(
+    text: str, is_public: Callable[[str, str], bool] | None,
+) -> tuple[list[WalletSecret], bool]:
     _index, wordset = load_wordlist()
     if not wordset or not text:
-        return []
+        return [], False
     # 性能预筛：12 词助记词至少 11 个空白分隔；空白不足直接跳过——杀掉海量无空白的 dex 类描述符串，
     # 避免对每条都 lower()+findall 分词。是安全超集（真助记词必含 ≥11 空白），行为不变。
     # ★ 提速：用 C 级 _WS_RE.finditer + 短路到 11，替代对每条字符串逐字符 Python 级 isspace 累加
@@ -109,12 +133,19 @@ def find_mnemonics(text: str) -> list[WalletSecret]:
         if _ws >= 11:
             break
     if _ws < 11:
-        return []
-    tokens = _WORD_RE.findall(text.lower())
-    if len(tokens) > _MAX_TOKENS:
-        tokens = tokens[:_MAX_TOKENS]
+        return [], False
+    folded = text.lower()
+    spans: list[tuple[int, int]] = []
+    if is_public is not None and ("=" in folded or ":" in folded):
+        tokens = []
+        for match in islice(_WORD_RE.finditer(folded), _MAX_TOKENS):
+            tokens.append(match.group())
+            spans.append(match.span())
+    else:
+        tokens = _WORD_RE.findall(folded)[:_MAX_TOKENS]
     out: list[WalletSecret] = []
     seen: set[str] = set()
+    public_with_passphrase_field = False
     n = len(tokens)
     i = 0
     while i < n:
@@ -127,6 +158,8 @@ def find_mnemonics(text: str) -> list[WalletSecret]:
         run = tokens[i:j]
         # 超长连续 BIP-39 词 run = 内嵌词表/字典资产，非助记词 → 整段跳过（杀词表误报 + 性能放大）。
         if len(run) <= _MAX_RUN_WORDS:
+            matches: list[tuple[int, int, str]] = []
+            public_spans: list[tuple[int, int, int]] = []
             for cnt in _VALID_WORD_COUNTS:
                 for s in range(0, len(run) - cnt + 1):
                     cand = run[s : s + cnt]
@@ -138,11 +171,43 @@ def find_mnemonics(text: str) -> list[WalletSecret]:
                         and validate_mnemonic(cand)
                     ):
                         phrase = " ".join(cand)
-                        if phrase not in seen:
-                            seen.add(phrase)
-                            out.append(WalletSecret("mnemonic", phrase, f"{cnt}-word BIP-39"))
+                        matches.append((i + s, i + s + cnt, phrase))
+            if spans and is_public is not None:
+                for start, stop, phrase in matches:
+                    if not is_public("mnemonic", phrase):
+                        continue
+                    left, right = spans[start][0], spans[stop - 1][1]
+                    if " ".join(folded[left:right].split()) != phrase:
+                        continue  # Never treat punctuation-joined words as one written vector.
+                    begin, end = max(0, left - _PUBLIC_CONTEXT_CHARS), min(len(folded), right + _PUBLIC_CONTEXT_CHARS)
+                    if (_PASSPHRASE_FIELD.search(folded, begin, left)
+                            or _PASSPHRASE_FIELD.search(folded, right, end)):
+                        public_with_passphrase_field = True
+                    prefix = _PUBLIC_SEED_FIELD.search(folded[begin:left])
+                    if prefix:
+                        tail = folded[right:end].lstrip(" \t")
+                        close = {"[": "]", '"': '"', "'": "'"}.get(prefix.group(2), "")
+                        if not tail.startswith(close):
+                            continue
+                        tail = tail[len(close):].lstrip(" \t")
+                        # End-of-window is not end-of-field. If a field continues
+                        # into more words or a close marker is missing, retain old findings.
+                        if (tail and tail[0] in ",;}\r\n") or (not tail and end == len(folded)):
+                            public_spans.append((begin + prefix.start(1), left, right))
+            for start, stop, phrase in matches:
+                if public_spans:
+                    a, b = spans[start][0], spans[stop - 1][1]
+                    # These windows are either part of this exact public value
+                    # or join its proved field label to that value. An independent
+                    # occurrence still keeps the original behavior.
+                    if any(label <= a < b and public_left < b <= public_right
+                           for label, public_left, public_right in public_spans):
+                        continue
+                if phrase not in seen:
+                    seen.add(phrase)
+                    out.append(WalletSecret("mnemonic", phrase, f"{stop - start}-word BIP-39"))
         i = j
-    return out
+    return out, public_with_passphrase_field
 
 
 def _b58check_payload(s: str) -> bytes | None:

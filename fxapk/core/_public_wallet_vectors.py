@@ -60,8 +60,10 @@ PUBLIC_TEST_VECTOR_FINGERPRINTS = {
 
 
 def is_public_test_vector(kind: str, value: str, *,
-                          catalog: Mapping[str, frozenset[str]] = PUBLIC_TEST_VECTOR_FINGERPRINTS) -> bool:
+                          catalog: Mapping[str, frozenset[str]] | None = None) -> bool:
     """Check a supplied string against known public fixture digests; return no value material."""
+    if catalog is None:
+        catalog = PUBLIC_TEST_VECTOR_FINGERPRINTS
     if kind == "mnemonic":
         canonical = " ".join(value.lower().split())
     elif kind == "evm_privkey":
@@ -70,3 +72,12 @@ def is_public_test_vector(kind: str, value: str, *,
         canonical = value
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return digest in catalog.get(kind, frozenset())
+
+
+def catalogue_rule_bytes() -> bytes:
+    """Canonical type-separated exclusions that also feed the report ruleset digest."""
+    return "".join(
+        f"{kind}:{fingerprint}\n"
+        for kind, group in sorted(PUBLIC_TEST_VECTOR_FINGERPRINTS.items())
+        for fingerprint in sorted(group)
+    ).encode("ascii")

@@ -136,14 +136,16 @@ def run_pipeline(sample: SyntheticSample) -> Report:
     if marker is None:
         return pipeline.run(ctx, config)
 
-    real_find_mnemonics = walletsecret.find_mnemonics
+    real_scan_mnemonics = walletsecret.scan_mnemonics_for_analyzer
 
-    def find_fixture_mnemonics(text: str) -> list[walletsecret.WalletSecret]:
+    def scan_fixture_mnemonics(
+        text: str, is_public: Callable[[str, str], bool],
+    ) -> tuple[list[walletsecret.WalletSecret], bool]:
         if text == f"backup seed = {marker} ;":
-            return [walletsecret.WalletSecret("mnemonic", marker)]
-        return real_find_mnemonics(text)
+            return [walletsecret.WalletSecret("mnemonic", marker)], False
+        return real_scan_mnemonics(text, is_public)
 
-    with mock.patch.object(walletsecret, "find_mnemonics", find_fixture_mnemonics):
+    with mock.patch.object(walletsecret, "scan_mnemonics_for_analyzer", scan_fixture_mnemonics):
         return pipeline.run(ctx, config)
 
 

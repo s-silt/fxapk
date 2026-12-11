@@ -103,6 +103,7 @@ def test_ruleset_digest_is_eol_invariant() -> None:
     import importlib.resources
 
     from fxapk.core import registry as _registry
+    from fxapk.core._public_wallet_vectors import PUBLIC_TEST_VECTOR_FINGERPRINTS
 
     rules_dir = importlib.resources.files("fxapk") / "rules"
     # 复刻 ruleset_digest 的递归遍历（含 providers/ 分目录）+ 相对路径作 key。
@@ -119,6 +120,12 @@ def test_ruleset_digest_is_eol_invariant() -> None:
             h.update(b"\0")
             h.update(content)
             h.update(b"\0")
+        # The in-code catalogue has canonical LF bytes, independent of checkout EOL.
+        h.update(b"public_wallet_vectors.v1\0")
+        for kind, fingerprints in sorted(PUBLIC_TEST_VECTOR_FINGERPRINTS.items()):
+            for fingerprint in sorted(fingerprints):
+                h.update(f"{kind}:{fingerprint}\n".encode("ascii"))
+        h.update(b"\0")
         return h.hexdigest()[:16]
 
     assert _digest(as_crlf=False) == _digest(as_crlf=True) == ruleset_digest()

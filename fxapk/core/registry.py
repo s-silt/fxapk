@@ -313,7 +313,7 @@ def ruleset_digest() -> str:
     """对全部内置规则文件内容算稳定摘要（sha256 前 16 hex）：同一套规则 → 同一 digest。
 
     供报告标注「本次结果由哪套规则产出」，是可复现性 / 回归对比的锚点（规则一改 digest 就变）。
-    只哈希 rules/ 下的 .yaml/.txt（文件名 + 内容，按名排序保证稳定）。任何读取失败 → "unknown"
+    哈希 rules/ 的 .yaml/.txt 与固定钱包测试向量目录（稳定排序）。任何读取失败 → "unknown"
     （绝不抛，不得影响主流程）。
 
     ★换行归一化（CRLF/CR → LF）后再哈希：规则文件在 Windows（autocrlf）与 Linux 上 checkout 出的
@@ -337,6 +337,11 @@ def ruleset_digest() -> str:
             h.update(b"\0")
             h.update(content)
             h.update(b"\0")
+        from fxapk.core._public_wallet_vectors import catalogue_rule_bytes
+
+        h.update(b"public_wallet_vectors.v1\0")
+        h.update(catalogue_rule_bytes())
+        h.update(b"\0")
         return h.hexdigest()[:16]
     except Exception:
         logger.debug("ruleset_digest 计算失败，返回 unknown", exc_info=True)

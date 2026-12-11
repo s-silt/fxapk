@@ -6,14 +6,16 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import asdict
 from functools import partial
+from string import ascii_lowercase
 from typing import cast
 
 import pytest
 
 from fxapk.analyzers import wallet_secret
 from fxapk.analyzers.wallet_secret import WalletSecretAnalyzer
-from fxapk.core import walletsecret
+from fxapk.core import _public_wallet_vectors, registry, walletsecret
 from fxapk.core._public_wallet_vectors import PUBLIC_TEST_VECTOR_FINGERPRINTS, is_public_test_vector
 from fxapk.core.context import AnalysisContext
 from fxapk.core.models import Confidence, LeadCategory
@@ -123,8 +125,8 @@ def test_embedded_wordlist_asset_no_false_mnemonic() -> None:
 
 def test_dedup_non_catalogue_observation_across_sources(monkeypatch: pytest.MonkeyPatch) -> None:
     # Use an inert parser result (not a credential); actual checksum parsing has separate tests.
-    monkeypatch.setattr(walletsecret, "find_mnemonics",
-                        lambda text: [walletsecret.WalletSecret("mnemonic", "fixture marker")])
+    monkeypatch.setattr(walletsecret, "scan_mnemonics_for_analyzer",
+                        lambda text, is_public: ([walletsecret.WalletSecret("mnemonic", "fixture marker")], False))
     ctx = _Ctx(dex=["fixture marker"], files=["assets/x.json"],
                contents={"assets/x.json": b'{"m":"fixture marker"}'})
     leads = _leads(ctx)
@@ -133,3 +135,63 @@ def test_dedup_non_catalogue_observation_across_sources(monkeypatch: pytest.Monk
     assert leads[0].confidence is Confidence.HIGH
     assert leads[0].advice == "建议调证"
     assert leads[0].evidence_to_obtain
+
+
+
+def test_synthetic_field_crossing_window_is_not_a_second_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Deliberately not BIP-39 words or credentials. Inject the two accepted shapes
+    # without ever asking the real checksum parser to validate a shifted phrase.
+    words = tuple("toyfixture" + letter for letter in ascii_lowercase[:24])
+    overlap = ("seed", *words[:11])
+    interior = words[6:18]
+    indices = {word: index for index, word in enumerate(("seed", *words))}
+    public = " ".join(words)
+    separate = " ".join(overlap)
+    monkeypatch.setattr(walletsecret, "load_wordlist", lambda: (indices, frozenset(indices)))
+    monkeypatch.setattr(walletsecret, "validate_mnemonic", lambda candidate: tuple(candidate) in {words, overlap, interior})
+    monkeypatch.setattr(wallet_secret, "is_public_test_vector", lambda kind, value: kind == "mnemonic" and value == public)
+    labelled = f"backup seed = [{public}] ;"
+    assert len(walletsecret.find_mnemonics(labelled)) == 3  # Old prefix, interior, and whole-value windows.
+    assert not _leads(_Ctx(dex=[labelled]))
+    assert not _leads(_Ctx(files=["assets/inert.json"], contents={"assets/inert.json": labelled.encode()}))
+    assert [lead.value for lead in _leads(_Ctx(dex=[labelled + " boundary " + separate]))] == [separate]
+    # A bare space is not a field separator; leave the old result alone.
+    assert {lead.value for lead in _leads(_Ctx(dex=[f"seed {public}"]))} == {separate, " ".join(interior)}
+    # A bracketed field without a closing bracket cannot establish full-value containment.
+    assert len(_leads(_Ctx(dex=[f"backup seed = [{public} ;"]))) == 2
+
+
+@pytest.mark.parametrize("previous", [False, True])
+def test_public_mnemonic_passphrase_label_is_redacted_review_only(previous: bool) -> None:
+    def result(preamble: str):
+        key = f'bip39Passphrase = "{preamble}";'
+        plain = f'backup seed = "{_M12}";'
+        unit = key + " " + plain if previous else plain + " " + key
+        return WalletSecretAnalyzer().analyze(cast(AnalysisContext, _Ctx(dex=[unit])))
+
+    for marker in ("inert-review-sentinel", ""):
+        report = result(marker)
+        finding, = report.findings
+        assert finding.id == "wallet_public_vector_passphrase_label_review" and finding.confidence is Confidence.LOW
+        assert not report.leads and not finding.evidences and report.meta["wallet_secret_count"] == 0
+        assert _M12 not in repr(asdict(report))
+        assert "inert-review-sentinel" not in repr(asdict(report))
+    assert result("inert-review-sentinel").findings == result("").findings
+
+
+def test_passphrase_flag_requires_same_unit_and_bounded_nearness() -> None:
+    analyzer = WalletSecretAnalyzer()
+    marker = 'passphrase = "inert-review-sentinel";'
+    for rows in ([_M12, marker], [_M12 + " " * 120 + marker], [marker]):
+        assert not analyzer.analyze(cast(AnalysisContext, _Ctx(dex=rows))).findings
+
+
+def test_public_exclusions_are_rule_digest_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = registry.ruleset_digest()
+    assert len(original) == 16 and original != "unknown"
+    reordered = dict(reversed(tuple(PUBLIC_TEST_VECTOR_FINGERPRINTS.items())))
+    monkeypatch.setattr(_public_wallet_vectors, "PUBLIC_TEST_VECTOR_FINGERPRINTS", reordered)
+    assert registry.ruleset_digest() == original
+    reordered["mnemonic"] = frozenset()
+    assert registry.ruleset_digest() != original
+    assert not is_public_test_vector("mnemonic", _M12)
