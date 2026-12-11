@@ -11,6 +11,7 @@ import pytest
 from fxapk.calibration import unified_proof
 from fxapk.calibration.artifact import (
     CalibratedModelError,
+    available_feature_ids,
     load_calibrated_weights,
     parity_vector,
     parse_unsigned_artifact,
@@ -91,9 +92,7 @@ def prove(**kwargs):
     return certify(wire(**kwargs))
 
 
-def test_four_theorems_and_nonvacuity_of_every_real_winner():
-    m = artifact()
-    r = prove()
+def _assert_four_theorems_with_valid_witnesses(m, r):
     assert r.passed and r.model_sha256 == m.artifact_sha256
     assert {t.name: t.status for t in r.obligations} == {
         "T1.int64_scores_and_differences": "UNSAT",
@@ -104,13 +103,24 @@ def test_four_theorems_and_nonvacuity_of_every_real_winner():
         "T4.primary.2": "SAT",
         "T4.sparse_review_only": "SAT",
     }
-    for t in r.obligations[-3:-1]:
-        assert (
-            score_head(m, "primary", t.witness_ids).type == m.classes[int(t.name.rsplit(".", 1)[1])]
-        )
-    sparse = r.obligations[-1].witness_ids
-    assert score_head(m, "primary", sparse).type == "?"
-    assert score_head(m, "review", sparse).type == "A"
+    available = available_feature_ids(m)
+    for t in r.obligations:
+        if t.status == "UNSAT":
+            assert not t.witness_ids
+            continue
+        assert len(set(t.witness_ids)) == len(t.witness_ids)
+        assert set(t.witness_ids) <= available
+        if t.name == "T4.sparse_review_only":
+            assert {0} <= set(t.witness_ids) <= {0, 3}
+            assert score_head(m, "primary", t.witness_ids).type == "?"
+            assert score_head(m, "review", t.witness_ids).type == "A"
+        else:
+            winner = int(t.name.rsplit(".", 1)[1])
+            assert score_head(m, "primary", t.witness_ids).type == m.classes[winner]
+
+
+def test_four_theorems_and_nonvacuity_of_every_real_winner():
+    _assert_four_theorems_with_valid_witnesses(artifact(), prove())
 
 
 def test_two_weak_planes_without_a_receipt_can_break_T3_even_if_T2_passes():
@@ -189,7 +199,20 @@ def test_formal_entry_rechecks_original_wire_even_from_disk(tmp_path):
     raw = wire()
     p = tmp_path / "control.json"
     p.write_bytes(raw)
-    assert certify(p) == certify(raw)
+    disk, memory = certify(p), certify(raw)
+    model = load_calibrated_weights(raw)
+    _assert_four_theorems_with_valid_witnesses(model, disk)
+    _assert_four_theorems_with_valid_witnesses(model, memory)
+
+    # A SAT assignment need not be unique; two solvers can choose different
+    # irrelevant feature bits. Compare all other certificate data after validating both.
+    def without_witnesses(certificate):
+        return replace(
+            certificate,
+            obligations=tuple(replace(obligation, witness_ids=()) for obligation in certificate.obligations),
+        )
+
+    assert without_witnesses(disk) == without_witnesses(memory)
     p.write_bytes(raw.replace(b'"model_version":"s1"', b'"model_version":"s2"'))
     with pytest.raises(ValueError, match="artifact_hash_mismatch"):
         certify(p)
