@@ -10,6 +10,7 @@ import pytest
 from fxapk.calibration.artifact import load_calibrated_weights, score_head
 from fxapk.calibration.prefit import Bucket, run_prefit_separability_probe
 from fxapk.calibration.unified_proof import certify_unified
+from fxapk.core.apk_sig_verify import ApkSignatureVerification
 from fxapk.core.sideload_correlator import (
     BINDING_MUTEX_GROUP,
     FEATURE_INDEX,
@@ -44,6 +45,7 @@ def _synthetic_reports_for_feature_ids(active_ids: tuple[int, ...]) -> dict[str,
     apk_findings: list[dict[str, Any]] = []
     apk_leads: list[dict[str, Any]] = []
     apk_endpoints: list[dict[str, Any]] = []
+    sig_verification: ApkSignatureVerification | None = None
 
     if 0 in active:
         apk_meta["is_hardened"] = True
@@ -59,7 +61,16 @@ def _synthetic_reports_for_feature_ids(active_ids: tuple[int, ...]) -> dict[str,
         apk_findings.append({"id": "DEX-STRING-POOL-OPAQUE"})
     if 5 in active:
         apk_meta["package_name"] = "com.icbc"
-        apk_findings.append({"id": "CERT-DEBUG-0"})
+        sig_verification = ApkSignatureVerification(
+            verified=True,
+            verified_schemes=("v2",),
+            signer_cert_sha256="b" * 64,
+            is_debug_cert=True,
+            signed_package_name="com.icbc",
+            sample_sha256="a" * 64,
+            reason_code="verified",
+            all_verified_signer_sha256s=("b" * 64,),
+        )
 
     surface: dict[str, Any] = {
         "anti_intercept": {"detected": 6 in active},
@@ -113,6 +124,7 @@ def _synthetic_reports_for_feature_ids(active_ids: tuple[int, ...]) -> dict[str,
             "leads": apk_leads,
             "endpoints": apk_endpoints,
         },
+        sig_verification=sig_verification,
         handoff=handoff,
         declared_pair=declared_pair,
     )
@@ -334,3 +346,9 @@ def test_z3_four_sideload_theorems_and_enterprise_oa_safety() -> None:
             assert replayed["primary"]["type"] == model.classes[cls_idx]
         finally:
             solver.pop()
+
+    # Explicitly lock cryptographic feature-5-only Plane 0 replay through production assess_sideload.
+    replayed_f5 = _synthetic_reports_for_feature_ids((5, 6, 7, 14))
+    assert replayed_f5["active_feature_ids"] == [5, 6, 7, 14]
+    assert replayed_f5["primary"]["triggered"] is True
+    assert replayed_f5["primary"]["type"] == "sideload_dropper_hybrid"
