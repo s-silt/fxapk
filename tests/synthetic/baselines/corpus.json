@@ -354,7 +354,7 @@
     }
   },
   "fourth-party-payment-gateway": {
-    "app_score": 1.5,
+    "app_score": 0.0,
     "app_type": "未定",
     "build_environments": [],
     "cname_edges": [],
@@ -728,7 +728,7 @@
     }
   },
   "wallet-secret-mnemonic": {
-    "app_score": 1.5,
+    "app_score": 0.0,
     "app_type": "未定",
     "build_environments": [],
     "cname_edges": [],

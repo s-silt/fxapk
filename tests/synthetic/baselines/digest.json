@@ -280,17 +280,11 @@
   },
   "fourth-party-payment-gateway": {
     "app_classification": {
-      "reason": "最高分 1.5 未过阈值 3.0",
+      "reason": "最高分 0.0 未过阈值 3.0",
       "runner_up": null,
-      "score": 1.5,
-      "signals": [
-        {
-          "desc": "刷单 / 返佣 / 垫付 / 抢单文案",
-          "source": "findings/leads",
-          "weight": 1.5
-        }
-      ],
-      "top_candidate": "刷单",
+      "score": 0.0,
+      "signals": [],
+      "top_candidate": "贷款盘",
       "type": "未定"
     },
     "closure": {
@@ -565,17 +559,11 @@
   },
   "wallet-secret-mnemonic": {
     "app_classification": {
-      "reason": "最高分 1.5 未过阈值 3.0",
+      "reason": "最高分 0.0 未过阈值 3.0",
       "runner_up": null,
-      "score": 1.5,
-      "signals": [
-        {
-          "desc": "投资 / 理财 / 证券 / 基金 / 钱包冒充文案",
-          "source": "findings/leads",
-          "weight": 1.5
-        }
-      ],
-      "top_candidate": "杀猪盘",
+      "score": 0.0,
+      "signals": [],
+      "top_candidate": "贷款盘",
       "type": "未定"
     },
     "closure": {
