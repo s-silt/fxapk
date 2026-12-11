@@ -587,3 +587,31 @@ def test_webview_signal_id_reaches_matching_finding() -> None:
     assert "WV-ADD-JS-INTERFACE" in result.meta["webview_signals"]
     finding = next(f for f in result.findings if f.id == "WV-ADD-JS-INTERFACE")
     assert any("addJavascriptInterface" in ev.snippet for ev in finding.evidences)
+
+
+def test_web_sideload_surface_reaches_finding() -> None:
+    from fxapk.analyzers.web_sideload_surface import WebSideloadSurfaceAnalyzer
+
+    html = (
+        '<html><body>'
+        '<p>安装提示：请关闭纯净模式并忽略风险继续安装</p>'
+        '<a href="https://dl.portal-alpha.test/client.apk">下载安卓版</a>'
+        '<a href="itms-services://?action=download-manifest&url=https://ota.portal-alpha.test/m.plist">下载iOS版</a>'
+        '<form><input name="phone"><input type="password" name="pwd"><input name="invite_code"></form>'
+        '<script>const c = new URLSearchParams(location.search).get("invite_code");'
+        'navigator.clipboard.writeText(c || "x");</script>'
+        '</body></html>'
+    ).encode("utf-8")
+    result = WebSideloadSurfaceAnalyzer().analyze(FakeContext(files={"web/index.html": html}))
+    surface = result.meta["web_sideload_surface"]
+    assert surface["anti_intercept"]["detected"] is True
+    assert surface["clipboard_bridge"]["coupled_attribution"] is True
+    assert surface["dual_platform_trampoline"]["dual_platform_cooccurrence"] is True
+    assert surface["business_dom_topology"]["invite_only_auth_form"] is True
+    finding_ids = {f.id for f in result.findings}
+    assert {
+        "WEB-SIDELOAD-ANTI-INTERCEPT",
+        "WEB-SIDELOAD-CLIPBOARD-BRIDGE",
+        "WEB-SIDELOAD-DUAL-PLATFORM",
+        "WEB-SIDELOAD-BUSINESS-DOM",
+    } <= finding_ids

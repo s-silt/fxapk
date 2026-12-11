@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import hashlib
 import ipaddress
 from collections.abc import Mapping
@@ -172,6 +173,46 @@ def _decode_for_analysis(ctx: "AnalysisContext") -> tuple[AnalyzerResult, tuple[
     An unverified child run (macOS without memory limits, undrained output, resource hits)
     yields an explicit failed result and no bodies. There is no in-process fallback.
     """
+    if type(ctx) is not WebContext:
+        return _decode_for_analysis_uncached(ctx)
+
+    cache_key = (
+        MAX_ENTRIES,
+        MAX_BODY_BYTES,
+        MAX_TOTAL_BODY_BYTES,
+        ISOLATION_MIN_INPUT_BYTES,
+        MAX_FILES,
+    )
+    # Hold lock across miss->decode->store to prevent thundering-herd duplicate subprocesses.
+    with ctx._har_decode_lock:
+        cached = ctx._har_decode_cache.get(cache_key)
+        if cached is None:
+            result, bodies = _decode_for_analysis_uncached(ctx)
+            cached = (
+                copy.deepcopy(result.meta),
+                copy.deepcopy(result.endpoints),
+                result.error,
+                bodies,
+            )
+            ctx._har_decode_cache[cache_key] = cached
+            return result, bodies
+
+    cached_meta, cached_endpoints, cached_error, cached_bodies = cached
+    restored = AnalyzerResult(
+        analyzer="web_har",
+        endpoints=copy.deepcopy(cached_endpoints),
+        error=cached_error,
+    )
+    copied_meta = copy.deepcopy(cached_meta)
+    _restore_child_meta(restored, copied_meta)
+    if "web_har_isolation" in copied_meta:
+        restored.meta["web_har_isolation"] = copied_meta["web_har_isolation"]
+    return restored, cached_bodies
+
+
+def _decode_for_analysis_uncached(
+    ctx: "AnalysisContext",
+) -> tuple[AnalyzerResult, tuple[WebBodyInput, ...]]:
     from fxapk.core.isolated_ingest import IngestLimits, run_isolated
 
     if _web_ctx_is_small(ctx):

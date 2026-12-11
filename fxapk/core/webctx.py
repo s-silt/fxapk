@@ -26,13 +26,14 @@ import logging
 import hashlib
 import os
 import posixpath
+import threading
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
 from fxapk.core import rea_intake
-from fxapk.core.models import AnalysisConfig, CertInfo, ComponentSet
+from fxapk.core.models import AnalysisConfig, CertInfo, ComponentSet, Endpoint
 from fxapk.core.rea_intake import (
     refuse_unverified_rea_direct_intake,
     refuse_unverified_rea_directory,
@@ -340,6 +341,12 @@ class WebContext:
         self.evidence_sources = dict(evidence_sources or {})
         self.evidence_handoff: dict[str, dict] = {}
         self.handoff_receipt: dict = {}
+        # 私有 HAR 解码缓存（绝不回写 _files / list_files，避免 5 路 web 分析器重复解码）。
+        self._har_decode_lock = threading.Lock()
+        self._har_decode_cache: dict[
+            tuple[int, int, int, int, int],
+            tuple[dict[str, object], list[Endpoint], str | None, tuple[WebBodyInput, ...]],
+        ] = {}
 
     # ---- AnalysisContext 协议：包标识 ------------------------------------
 
