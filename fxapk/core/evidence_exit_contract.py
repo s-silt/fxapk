@@ -123,6 +123,9 @@ EVIDENCE_EXITS: tuple[EvidenceExit, ...] = (
         (Sink.FINDING, Sink.ENDPOINT), "web_redirect_chain_finding"),
     _ok("web_request_recipe", "web_request_recipe", ("decoded", "context"),
         (Sink.FINDING,), "web_request_recipe_finding"),
+    _ok("web_sideload_surface", "web_sideload_surface",
+        ("anti_intercept", "clipboard_bridge", "dual_platform_trampoline", "business_dom_topology"),
+        (Sink.FINDING,), "web_sideload_surface_finding"),
     _ok("webview_signals", "webview_signals", ("signal_id",),
         (Sink.FINDING,), "webview_signal_finding"),
 )
@@ -136,7 +139,7 @@ EVIDENCE_UNIT_INVENTORY = frozenset({
     "runtime_antidetect", "runtime_jsbridge", "runtime_sensitive_apis",
     "runtime_dead_drop_relations", "runtime_remote_control_targets", "decrypt_candidates",
     "denial_bomb_entries", "dns_bypass", "manifest_anomaly", "re_toolkit",
-    "web_redirect_chain", "web_request_recipe", "webview_signals",
+    "web_redirect_chain", "web_request_recipe", "web_sideload_surface", "webview_signals",
 })
 
 
@@ -208,6 +211,7 @@ SCENARIO_TESTS: dict[str, str] = {
     "re_toolkit_finding": "test_re_toolkit_name_and_capability_reach_finding",
     "web_redirect_chain_finding": "test_web_redirect_fields_reach_finding_and_endpoint",
     "web_request_recipe_finding": "test_web_request_decoded_value_and_context_reach_finding",
+    "web_sideload_surface_finding": "test_web_sideload_surface_reaches_finding",
     "webview_signal_finding": "test_webview_signal_id_reaches_matching_finding",
 }
 

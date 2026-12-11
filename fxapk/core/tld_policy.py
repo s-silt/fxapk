@@ -696,3 +696,245 @@ def private_suffix_boundary(host: str) -> tuple[str, str | None] | None:
     if labels is None:
         return None
     return _match_psl_private_boundary(labels, _load_psl_private_rules())
+
+
+_PSL_ICANN_BEGIN: str = "// ===BEGIN ICANN DOMAINS==="
+_PSL_ICANN_END: str = "// ===END ICANN DOMAINS==="
+
+_L2_PLACEHOLDER_DOMAINS: frozenset[str] = frozenset(
+    {"example.com", "example.net", "example.org", "example.edu"}
+)
+_L2_NON_ROUTABLE_TLDS: frozenset[str] = frozenset(
+    {"localhost", "local", "lan", "internal", "invalid", "example"}
+)
+# Multi-tenant hosting / bare cloud storage / short-share suffixes absent from PSL private section.
+_L2_SHARED_INFRA_SUFFIXES: tuple[str, ...] = (
+    "gitee.io",  # leak-scan: allow Gitee Pages multi-tenant hosting exclusion in L2
+    "volces.com",  # leak-scan: allow Volcengine TOS bare/internal endpoint exclusion in L2
+    "ksyuncs.com",  # leak-scan: allow Kingsoft KS3 bare/internal endpoint exclusion in L2
+    "ksyun.com",  # leak-scan: allow Kingsoft cloud bare storage suffix exclusion in L2
+    "ufileos.com",  # leak-scan: allow UCloud US3 bare storage suffix exclusion in L2
+    "qingstor.com",  # leak-scan: allow QingStor bare storage suffix exclusion in L2
+    "jdcloud-oss.com",  # leak-scan: allow JDCloud OSS bare storage suffix exclusion in L2
+    "zos.ctyun.cn",  # leak-scan: allow CTYun ZOS bare storage suffix exclusion in L2
+    "myhwclouds.com",  # leak-scan: allow Huawei Cloud OBS alias suffix exclusion in L2
+    "r2.cloudflarestorage.com",  # leak-scan: allow Cloudflare R2 root suffix exclusion in L2
+    "lanzoui.com",  # leak-scan: allow public file-share shortlink host exclusion in L2
+    "lanzoux.com",  # leak-scan: allow public file-share shortlink alias exclusion in L2
+    "lanzoum.com",  # leak-scan: allow public file-share shortlink mirror exclusion in L2
+    "kunluncan.com",  # leak-scan: allow Aliyun CDN shared CNAME suffix exclusion in L2
+    "t.me",  # leak-scan: allow public messenger invite redirect domain exclusion in L2
+)
+
+
+def _parse_psl_icann_rule(line: str) -> tuple[str, tuple[str, ...]] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("//"):
+        return None
+    token = stripped.split()[0]
+    is_exception = token.startswith("!")
+    body = token[1:] if is_exception else token
+    if not body or body.startswith(".") or body.endswith(".") or ".." in body:
+        return None
+    raw_labels = body.split(".")
+    if len(raw_labels) < 1:
+        return None
+    labels: list[str] = []
+    total_len = len(raw_labels) - 1
+    for lbl in raw_labels:
+        if lbl == "*":
+            if is_exception:
+                return None
+            total_len += 1
+            if total_len > 253:
+                return None
+            labels.append("*")
+            continue
+        norm = _normalize_idna_label(lbl)
+        if norm is None:
+            return None
+        total_len += len(norm)
+        if total_len > 253:
+            return None
+        labels.append(norm)
+    rule_labels = tuple(labels)
+    if is_exception:
+        return ("exception", rule_labels)
+    if "*" not in rule_labels:
+        return ("exact", rule_labels)
+    if rule_labels[0] == "*" and "*" not in rule_labels[1:]:
+        return ("wildcard_tail", rule_labels[1:])
+    return ("wildcard_pattern", rule_labels)
+
+
+def _parse_psl_icann_section(raw: bytes) -> _PrivateSuffixRules:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        logger.warning("PSL ICANN 段解码失败（%s）：rules/%s", type(exc).__name__, _PSL_FILE)
+        return _EMPTY_PSL_RULES
+
+    exact: set[tuple[str, ...]] = set()
+    wildcard_tails: set[tuple[str, ...]] = set()
+    wildcard_patterns: list[tuple[str, ...]] = []
+    seen_patterns: set[tuple[str, ...]] = set()
+    exceptions: set[tuple[str, ...]] = set()
+
+    found_begin = False
+    found_end = False
+    in_icann = False
+
+    for line in text.splitlines():
+        marker = line.strip()
+        if marker == _PSL_ICANN_BEGIN:
+            if found_begin:
+                return _EMPTY_PSL_RULES
+            found_begin = True
+            in_icann = True
+            continue
+        if marker == _PSL_ICANN_END:
+            if not in_icann or found_end:
+                return _EMPTY_PSL_RULES
+            in_icann = False
+            found_end = True
+            continue
+        if not in_icann:
+            continue
+        parsed = _parse_psl_icann_rule(line)
+        if parsed is None:
+            continue
+        kind, rule_labels = parsed
+        if kind == "exact":
+            exact.add(rule_labels)
+        elif kind == "wildcard_tail":
+            wildcard_tails.add(rule_labels)
+        elif kind == "exception":
+            exceptions.add(rule_labels)
+        elif rule_labels not in seen_patterns:
+            seen_patterns.add(rule_labels)
+            wildcard_patterns.append(rule_labels)
+
+    if not (found_begin and found_end):
+        return _EMPTY_PSL_RULES
+    return _PrivateSuffixRules(
+        exact=frozenset(exact),
+        wildcard_tails=frozenset(wildcard_tails),
+        wildcard_patterns=tuple(wildcard_patterns),
+        exceptions=frozenset(exceptions),
+    )
+
+
+@lru_cache(maxsize=1)
+def _load_psl_icann_rules() -> _PrivateSuffixRules:
+    try:
+        resource = importlib.resources.files("fxapk") / "rules" / _PSL_FILE
+        with resource.open("rb") as fh:
+            raw = fh.read(_MAX_PSL_BYTES + 1)
+    except (FileNotFoundError, OSError, ModuleNotFoundError):
+        return _EMPTY_PSL_RULES
+    if len(raw) > _MAX_PSL_BYTES:
+        return _EMPTY_PSL_RULES
+    return _parse_psl_icann_section(raw)
+
+
+def _match_psl_icann_registrable(
+    labels: tuple[str, ...], rules: _PrivateSuffixRules
+) -> str | None:
+    n = len(labels)
+    if n < 2:
+        return None
+    for start in range(n):
+        tail = labels[start:]
+        if tail in rules.exceptions:
+            return ".".join(tail)
+
+    for length in range(n, 0, -1):
+        candidate = labels[n - length :]
+        matched = (
+            candidate in rules.exact
+            or (length >= 2 and candidate[1:] in rules.wildcard_tails)
+            or (
+                bool(rules.wildcard_patterns)
+                and any(
+                    len(pat) == length
+                    and all(p == "*" or p == c for p, c in zip(pat, candidate))
+                    for pat in rules.wildcard_patterns
+                )
+            )
+        )
+        if matched:
+            if n <= length:
+                return None
+            return ".".join(labels[n - length - 1 :])
+
+    # Implicit PSL "*" rule: treat rightmost label as 1-label TLD (supports *.test).
+    return ".".join(labels[-2:])
+
+
+@lru_cache(maxsize=4096)
+def exclusive_registrable_origin(host: str) -> str | None:
+    """Compute exclusive registrable origin for L2 cross-stage binding.
+
+    Strictly returns ``None`` for:
+    - IP literals, loopback, single-label, local/internal/invalid/example placeholders;
+    - Any PSL private suffix host (Serverless/PaaS/CDN/S3 private boundaries);
+    - Domestic/global cloud object storage (reusing ``infra.tenant_bucket``,
+      ``origin_check.storage_address``, and ``fetch_correlation._object_storage``);
+    - Public stores, file hosts, and shorteners (``fetch_correlation.PUBLIC``);
+    - WebView virtual asset domains and third-party SDK/CDN infrastructure
+      (``infra.is_known_infra``).
+    """
+    import ipaddress
+
+    if not isinstance(host, str) or not host:
+        return None
+    stripped = host.strip().lower()
+    if stripped.endswith("."):
+        stripped = stripped[:-1]
+    if not stripped or stripped.endswith("."):
+        return None
+    is_ip = False
+    try:
+        ipaddress.ip_address(stripped.strip("[]"))
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if is_ip:
+        return None
+
+    labels = _normalize_psl_host(stripped)
+    if labels is None:
+        return None
+    norm = ".".join(labels)
+
+    if labels[-1] in _L2_NON_ROUTABLE_TLDS:
+        return None
+    if norm in _L2_PLACEHOLDER_DOMAINS or any(
+        norm.endswith("." + d) for d in _L2_PLACEHOLDER_DOMAINS
+    ):
+        return None
+
+    # Exclude all PSL private-suffix multi-tenant platforms (pages.dev, workers.dev, github.io, ...).
+    if private_suffix_boundary(norm) is not None:
+        return None
+    if provider_suffix_label(norm) is not None:
+        return None
+    if any(norm == sfx or norm.endswith("." + sfx) for sfx in _L2_SHARED_INFRA_SUFFIXES):
+        return None
+
+    from fxapk.core import fetch_correlation, infra, origin_check
+
+    if any(norm == pub or norm.endswith("." + pub) for pub in fetch_correlation.PUBLIC):
+        return None
+    if infra.tenant_bucket(norm) is not None:
+        return None
+    if origin_check.storage_address(norm) is not None:
+        return None
+    if fetch_correlation._object_storage(f"https://{norm}"):
+        return None
+    if infra.is_known_infra(norm):
+        return None
+    if infra._is_library_embedded(norm) is not None:
+        return None
+
+    return _match_psl_icann_registrable(labels, _load_psl_icann_rules())

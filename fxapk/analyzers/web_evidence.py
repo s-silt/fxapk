@@ -148,6 +148,9 @@ def _iter_text(
     *,
     include_har_bodies: bool = False,
     raw_inputs: dict[str, bytes] | None = None,
+    max_file_chars: int = MAX_SCAN_CHARS,
+    max_total_chars: int | None = None,
+    max_files: int = MAX_FILES,
 ) -> list[tuple[str, str]]:
     """读上下文里命中后缀的证据为文本。绝不抛；读失败/截断如实记 meta。
 
@@ -163,12 +166,17 @@ def _iter_text(
 
     failed = 0
     truncated = False
+    total_chars = 0
     for path in sorted(paths):
-        if len(out) >= MAX_FILES:
-            result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
-            break
         if not path.lower().endswith(suffixes):
             continue
+        if len(out) >= max_files:
+            result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
+            break
+        if max_total_chars is not None and total_chars >= max_total_chars:
+            truncated = True
+            result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
+            break
         try:
             data = ctx.read_file(path)
         except Exception:
@@ -182,15 +190,20 @@ def _iter_text(
         if raw_inputs is not None:
             raw_inputs[path] = bytes(data)
         text = bytes(data).decode("utf-8", errors="replace")
-        if len(text) > MAX_SCAN_CHARS:
-            text = text[:MAX_SCAN_CHARS]
+        if len(text) > max_file_chars:
+            text = text[:max_file_chars]
             truncated = True
+        if max_total_chars is not None and total_chars + len(text) > max_total_chars:
+            remaining = max(0, max_total_chars - total_chars)
+            text = text[:remaining]
+            truncated = True
+        total_chars += len(text)
         out.append((path, text))
 
     if include_har_bodies and getattr(ctx, "platform", "") == "web":
         # The decoder reads only original HAR files, so this cannot recurse.
-        # No shared mutable cache: standalone and concurrent calls see the same
-        # bounded input, regardless of when web_har itself runs.
+        # No shared mutable cache of ctx._files: standalone and concurrent calls see the
+        # same bounded input, regardless of when web_har itself runs.
         from fxapk.analyzers.web_har import decode_har_evidence
 
         har_result, bodies = decode_har_evidence(ctx)
@@ -210,14 +223,27 @@ def _iter_text(
             "body_decode_error", "body_text_decode_error", "content_encoding_not_decoded",
         ))
         for body in bodies:
-            result.evidence_inputs[body.location] = body.provenance()
             if not body.location.lower().endswith(suffixes):
                 continue
-            if len(out) >= MAX_FILES:
+            if len(out) >= max_files:
                 result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
                 break
+            if max_total_chars is not None and total_chars >= max_total_chars:
+                truncated = True
+                result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
+                break
+            result.evidence_inputs[body.location] = body.provenance()
             truncated = truncated or body.body_truncated
-            out.append((body.location, body.data.decode("utf-8", errors="replace")))
+            body_text = body.data.decode("utf-8", errors="replace")
+            if len(body_text) > max_file_chars:
+                body_text = body_text[:max_file_chars]
+                truncated = True
+            if max_total_chars is not None and total_chars + len(body_text) > max_total_chars:
+                remaining = max(0, max_total_chars - total_chars)
+                body_text = body_text[:remaining]
+                truncated = True
+            total_chars += len(body_text)
+            out.append((body.location, body_text))
 
     # 读失败必须成为**数据**而非只是一行日志：否则"扫了 1 份"与"扫全了"在报告里完全一样。
     if failed:
