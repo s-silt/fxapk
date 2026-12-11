@@ -56,7 +56,7 @@ _WARNING_RE = re.compile(
 # Suppress an example immediately following an educational warning, including
 # consecutive labeled/example URL clauses. Resume on a non-example clause.
 _WARNING_EXAMPLE_RE = re.compile(
-    r"^[\s\"'【\[(]*(?:https?://|例如|示例|举例|例[:：]|如[:：]|"
+    r"^[\s\"'【\[(]*(?:(?:<(?:code|pre)>\s*)?https?://|例如|示例|举例|例[:：]|如[:：]|"
     r"for\s+example\b|examples?\b|e\.g\b)",
     re.IGNORECASE,
 )
@@ -121,7 +121,7 @@ class _Findings:
 
 
 def _is_warning_example(clause: str) -> bool:
-    return _WARNING_EXAMPLE_RE.match(clause) is not None or _URL_RE.search(clause) is not None
+    return _WARNING_EXAMPLE_RE.match(clause) is not None
 
 
 def _positive_clauses(text: str) -> Iterator[str]:
@@ -279,7 +279,7 @@ class SmsForwardingAnalyzer(BaseAnalyzer):
             return
         try:
             receive_tokens = {token for combo in rules.combos for token in combo.receive_tokens}
-            strings = [text for text in dex_strings if not _WARNING_RE.search(text)]
+            strings = (clause for text in dex_strings for clause in _positive_clauses(text))
             present = present_tokens(receive_tokens, strings)
             if present:
                 findings.record(

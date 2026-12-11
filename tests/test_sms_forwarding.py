@@ -271,3 +271,15 @@ def test_warning_block_excludes_immediate_webhook_examples() -> None:
     assert _leads(_Ctx(
         files=[path], contents={path: warning.encode()},
     )) == []
+
+
+def test_warning_does_not_hide_new_sentence_with_ordinary_help_link() -> None:
+    text = "Security warning: never forward SMS. Independent feature: message body preview (https://help.invalid/)."
+    leads = _leads(_Ctx(dex=[text]))
+    assert len(leads) == 1 and leads[0].confidence is Confidence.MEDIUM
+
+
+def test_receive_identifier_in_independent_line_after_warning_stays_review() -> None:
+    leads = _leads(_Ctx(dex=["Security warning: never share a code.\ncreateFromPdu"]))
+    assert len(leads) == 1 and leads[0].confidence is Confidence.MEDIUM
+    assert _leads(_Ctx(dex=["Security warning: never share a code.\nExample: createFromPdu"])) == []
