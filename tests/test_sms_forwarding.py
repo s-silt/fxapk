@@ -283,3 +283,15 @@ def test_receive_identifier_in_independent_line_after_warning_stays_review() -> 
     leads = _leads(_Ctx(dex=["Security warning: never share a code.\ncreateFromPdu"]))
     assert len(leads) == 1 and leads[0].confidence is Confidence.MEDIUM
     assert _leads(_Ctx(dex=["Security warning: never share a code.\nExample: createFromPdu"])) == []
+
+
+def test_formatting_does_not_end_an_educational_example_block() -> None:
+    for example in (
+        "<p>Security warning: never share a code.</p>\n<li>Example: forward sms</li>",
+        "Security warning: never share a code.\n- Example: forward sms",
+        "Security warning: never share a code.\n1) Example: forward sms",
+    ):
+        assert _leads(_Ctx(dex=[example])) == []
+    actual = "Security warning: never share a code.\n- Independent feature: message body preview."
+    leads = _leads(_Ctx(dex=[actual]))
+    assert len(leads) == 1 and leads[0].confidence is Confidence.MEDIUM

@@ -120,8 +120,22 @@ class _Findings:
             self.sample_source, self.sample_location, self.sample_snippet = source, location, snippet
 
 
+_WARNING_FORMAT_RE = re.compile(
+    r"</?(?:p|div|li|ul|ol|br|pre|code|span|em|strong|b|i)\s{0,4}/?>"
+    r"|(?:[-*+•>]|[0-9]{1,3}[.)])(?=\s)", re.IGNORECASE,
+)
+
+
 def _is_warning_example(clause: str) -> bool:
-    return _WARNING_EXAMPLE_RE.match(clause) is not None
+    # Layout-only or bullet clauses do not close an existing warning block.
+    # Strip at most eight simple prefixes; never scan arbitrary HTML or attributes.
+    body = clause.lstrip()
+    for _ in range(8):
+        marker = _WARNING_FORMAT_RE.match(body)
+        if marker is None:
+            break
+        body = body[marker.end():].lstrip()
+    return not body or _WARNING_EXAMPLE_RE.match(body) is not None
 
 
 def _positive_clauses(text: str) -> Iterator[str]:
