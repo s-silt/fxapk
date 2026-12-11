@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import io
 import struct
+import time
 import zipfile
 import zlib
 from pathlib import Path
@@ -272,7 +273,11 @@ def test_ecdsa_v2_signature_and_one_byte_tamper_rejected(tmp_path: Path) -> None
 
     baseline = load_trusted_signer_baseline(_pinned_baseline("com.example.oa.ec", cert_sha))
     decision = evaluate_sideload_trust(
-        apk_report={"package_name": "com.example.oa.ec", "meta": {}, "findings": []},
+        apk_report={
+            "package_name": "com.example.oa.ec",
+            "meta": {"sample_sha256": hashlib.sha256(bytes(tampered)).hexdigest()},
+            "findings": [],
+        },
         apk_path=bad_apk,
         baseline=baseline,
     )
@@ -300,7 +305,14 @@ def test_cert_stuffing_attack_blocked_and_flags_impersonation(tmp_path: Path) ->
 
     baseline = load_trusted_signer_baseline(_pinned_baseline("com.example.oa.portal", victim_cert_sha))
     decision = evaluate_sideload_trust(
-        apk_report={"package_name": "com.example.oa.portal", "meta": {"sign_sha256": victim_cert_sha}, "findings": []},
+        apk_report={
+            "package_name": "com.example.oa.portal",
+            "meta": {
+                "sign_sha256": victim_cert_sha,
+                "sample_sha256": hashlib.sha256(forged).hexdigest(),
+            },
+            "findings": [],
+        },
         apk_path=apk_path,
         baseline=baseline,
     )
@@ -330,7 +342,11 @@ def test_v3_stripping_and_v1_channel_spoof_rejected(tmp_path: Path) -> None:
     baseline = load_trusted_signer_baseline(_pinned_baseline("com.example.oa.portal", cert_sha))
     report = {
         "package_name": "com.example.oa.portal",
-        "meta": {"sign_sha256": cert_sha, "schemes": ["v1"]},
+        "meta": {
+            "sign_sha256": cert_sha,
+            "schemes": ["v1"],
+            "sample_sha256": hashlib.sha256(unsigned).hexdigest(),
+        },
         "findings": [],
     }
     decision_no_apk = evaluate_sideload_trust(apk_report=report, apk_path=None, baseline=baseline)
@@ -1447,3 +1463,43 @@ def test_devin_review_pr337_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     assert ver_race2.verified is True
     assert ver_race2.sample_sha256 == sha_old
     assert ver_race2.signed_package_name == "com.example.pkg.aaa"
+
+    # 8. Legacy report missing meta.sample_sha256 MUST NOT attribute an unbound APK's tamper error
+    #    as impersonation (keeps coverage gap report_sample_sha256_missing only).
+    d_legacy_watch = evaluate_sideload_trust(
+        apk_report={"package_name": "com.icbc", "meta": {}, "findings": []},
+        sig_verification=wrong_tampered_sig,
+    )
+    assert d_legacy_watch.verification_reason == "report_sample_sha256_missing"
+    assert d_legacy_watch.exempt is False
+    assert d_legacy_watch.impersonation_cert_mismatch is False
+    assert d_legacy_watch.mismatch_reason is None
+
+    d_legacy_pinned = evaluate_sideload_trust(
+        apk_report={"package_name": "com.example.bank.pinned", "meta": {}, "findings": []},
+        sig_verification=wrong_tampered_sig,
+        baseline=pinned_bl,
+    )
+    assert d_legacy_pinned.verification_reason == "report_sample_sha256_missing"
+    assert d_legacy_pinned.exempt is False
+    assert d_legacy_pinned.impersonation_cert_mismatch is False
+    assert d_legacy_pinned.mismatch_reason is None
+
+    # 9. Namespace-aware service scan MUST stay O(N) on dense xmlns prefix declarations x services.
+    ns_decls = " ".join(f'xmlns:p{i}="http://ns{i}.invalid"' for i in range(4000))
+    services_xml = "".join(f'<service android:name=".S{i}"/>' for i in range(4000))
+    dense_manifest = (
+        f'<manifest xmlns:android="http://schemas.android.com/apk/res/android" {ns_decls} '
+        'package="com.alpha.hybrid.loader"><application>'
+        f'{services_xml}<service android:name=".V" android:permission="android.permission.BIND_VPN_SERVICE"/>'
+        "</application></manifest>"
+    )
+    from fxapk.analyzers.manifest import _extract_service_capabilities_ns_aware
+    from fxapk.core.xmlutil import safe_fromstring
+
+    dense_root = safe_fromstring(dense_manifest)
+    t0 = time.monotonic()
+    caps = _extract_service_capabilities_ns_aware(dense_root)
+    elapsed = time.monotonic() - t0
+    assert caps == ["vpn_service"]
+    assert elapsed < 0.5, f"Namespace service scan became quadratic: {elapsed:.3f}s"

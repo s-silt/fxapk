@@ -19,6 +19,8 @@ from __future__ import annotations
 import logging
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
+from collections import ChainMap
+from collections.abc import Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import parse_manifest_bool as _parse_bool
@@ -51,10 +53,10 @@ _XPOSED_META_NAMES = frozenset(
 
 
 def _apply_xmlns_bindings(
-    elem: ET.Element, parent_ns: dict[str, str], parent_default_ns: str
-) -> tuple[dict[str, str], str]:
-    """Propagate xmlns prefix bindings and local rebindings from parent to elem."""
-    ns_map = dict(parent_ns)
+    elem: ET.Element, parent_ns: MutableMapping[str, str], parent_default_ns: str
+) -> tuple[MutableMapping[str, str], str]:
+    """Propagate xmlns prefix bindings in O(local_attrs) without copying parent_ns."""
+    overrides: dict[str, str] | None = None
     default_ns = parent_default_ns
     for key, val in elem.attrib.items():
         if key == "xmlns":
@@ -62,8 +64,12 @@ def _apply_xmlns_bindings(
         elif key.startswith("xmlns:"):
             prefix = key[6:]
             if prefix:
-                ns_map[prefix] = val
-    return ns_map, default_ns
+                if overrides is None:
+                    overrides = {}
+                overrides[prefix] = val
+    if overrides is None:
+        return parent_ns, default_ns
+    return ChainMap(overrides, parent_ns), default_ns
 
 
 def _unnamespaced_tag(elem: ET.Element, default_ns: str) -> str:
@@ -77,7 +83,7 @@ def _unnamespaced_tag(elem: ET.Element, default_ns: str) -> str:
     return tag
 
 
-def _android_ns_attr(elem: ET.Element, attr_name: str, ns_map: dict[str, str]) -> str:
+def _android_ns_attr(elem: ET.Element, attr_name: str, ns_map: Mapping[str, str]) -> str:
     """Read an Android-namespace attribute resolving arbitrary xmlns prefixes & rebindings."""
     expanded = elem.attrib.get(f"{{{_ANDROID_NS}}}{attr_name}")
     if expanded is not None:
