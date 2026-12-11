@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import hashlib
+from functools import partial
 from typing import cast
 
 import pytest
 
+from fxapk.analyzers import wallet_secret
 from fxapk.analyzers.wallet_secret import WalletSecretAnalyzer
 from fxapk.core import walletsecret
 from fxapk.core._public_wallet_vectors import PUBLIC_TEST_VECTOR_FINGERPRINTS, is_public_test_vector
@@ -50,6 +53,22 @@ def test_public_conformance_vector_does_not_become_case_evidence() -> None:
     assert not is_public_test_vector("wif", _M12)
     assert sum(map(len, PUBLIC_TEST_VECTOR_FINGERPRINTS.values())) == 41
     assert _leads(_Ctx(dex=[f"backup seed = {_M12} ;"])) == []
+
+
+def test_valid_mnemonic_with_catalogue_miss_produces_high_lead(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Change only the catalogue input to the real lookup; retain the real checksum parser and analyzer.
+    fingerprint = hashlib.sha256(_M12.encode('utf-8')).hexdigest()
+    known = PUBLIC_TEST_VECTOR_FINGERPRINTS["mnemonic"]
+    assert fingerprint in known
+    lookup = partial(is_public_test_vector, catalog={**PUBLIC_TEST_VECTOR_FINGERPRINTS, "mnemonic": known - {fingerprint}})
+    monkeypatch.setattr(wallet_secret, "is_public_test_vector", lookup)
+    leads = _leads(_Ctx(dex=[f"backup seed = {_M12} ;"]))
+    assert len(leads) == 1
+    lead = leads[0]
+    assert lead.category is LeadCategory.WALLET_SECRET
+    assert lead.confidence is Confidence.HIGH
+    same_observation = lead.value == _M12
+    assert same_observation
 
 
 def test_random_words_no_lead() -> None:
