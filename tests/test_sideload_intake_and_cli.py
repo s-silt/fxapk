@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import zipfile
 from pathlib import Path
@@ -994,10 +995,24 @@ def test_redteam3_m4_intake_dedup_load_errors_unembedded_and_cli_option(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     # P1-6: fxapk intake-fetch CLI exposes --sideload-signer-baseline.
+    import click
+    import typer.main
+
+    click_app = typer.main.get_command(app)
+    assert isinstance(click_app, click.Group)
+    intake_cmd = click_app.commands["intake-fetch"]
+    assert "--sideload-signer-baseline" in {
+        opt for param in intake_cmd.params for opt in param.opts
+    }
     runner = CliRunner()
-    help_res = runner.invoke(app, ["intake-fetch", "--help"], env={"COLUMNS": "160"})
+    help_res = runner.invoke(
+        app,
+        ["intake-fetch", "--help"],
+        env={"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"},
+    )
     assert help_res.exit_code == 0
-    assert "--sideload-signer-baseline" in help_res.stdout
+    plain_help = re.sub(r"\x1b\[[0-9;]*m", "", help_res.stdout)
+    assert "--sideload-signer-bas" in plain_help
 
     # P1-5: Duplicate package sha256 stages must NOT overwrite stage-1 report or double-count summary;
     # web load_errors must surface web_analysis_incomplete; unembedded_packages must surface
