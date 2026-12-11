@@ -1369,7 +1369,9 @@ def _located_lead_literal(lead: object) -> str:
 
     Only admit exact original endpoint-extractor snippets with an explicit member
     and position. Generic Evidence.snippet, locations, analyst prose, historical
-    labels and previous classifier leads are not raw artifact text.
+    labels and previous classifier leads are not raw artifact text. Untyped
+    lead dictionaries are withheld until the report_from_dict adapter restores
+    their explicit evidence scope, provenance and locator.
     """
     if not isinstance(lead, Lead) or not isinstance(lead.value, str) or not 0 < len(lead.value) <= MAX_ITEM_CHARS:
         return ""
@@ -1381,7 +1383,9 @@ def _located_lead_literal(lead: object) -> str:
                 or ref.provenance.get("extractor") != "endpoints-v1"
                 or not isinstance(ref.provenance.get("member_path"), str) or not ref.provenance["member_path"]):
             continue
-        if any(type(ref.locator.get(key)) is int and ref.locator[key] >= 0 for key in ("byte_offset", "char_offset")):
+        unit = ref.locator.get("offset_unit")
+        key = "byte_offset" if unit == "byte" else "char_offset" if unit == "decoded-text-codepoint" else None
+        if key and type(ref.locator.get(key)) is int and ref.locator[key] >= 0:
             # Endpoint values are not a license to mine query/fragment metadata.
             return _extract_url_path_bounded(lead.value)
     return ""

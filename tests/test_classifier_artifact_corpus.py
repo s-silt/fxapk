@@ -5,6 +5,8 @@ from fxapk.analyzers.classify import _build_signal_view, classify_app
 from fxapk.analyzers.payment import PaymentAnalyzer
 from fxapk.core._rd6_classifier import extract_signal_feature_dict, report_artifact_corpus
 from fxapk.core.models import Endpoint, Evidence, Finding, Lead, LeadCategory, Report, Severity
+from fxapk.core.report_io import report_from_dict
+from fxapk.report.json import to_dict
 from tests.conftest import FakeContext
 
 
@@ -39,7 +41,7 @@ def test_literal_label_path_and_located_lead_survive() -> None:
         else:
             r.leads.append(Lead(LeadCategory.DOMAIN, url, source_refs=[Evidence(
                 "resource", "fixture", url, provenance={"extractor": "endpoints-v1", "member_path": "assets/inert"},
-                locator={"byte_offset": 10},
+                locator={"byte_offset": 10, "offset_unit": "byte"},
             )]))
         assert term in _build_signal_view(r).corpus
         assert extract_signal_feature_dict(r)["text_task_rebate"] == 1
@@ -67,10 +69,26 @@ def test_lead_requires_original_position_and_warning_clean_label() -> None:
     term = "连单任务"
     url = "https://example.test/" + term
     r.meta["uni_app_name"] = "反诈提醒：" + term
-    for locator in ({}, {"byte_offset": -1}, {"byte_offset": True}):
+    for locator in ({}, {"byte_offset": 10}, {"byte_offset": -1, "offset_unit": "byte"},
+                    {"byte_offset": True, "offset_unit": "byte"}, {"char_offset": 10, "offset_unit": "byte"}):
         r.leads.append(Lead(LeadCategory.DOMAIN, url, source_refs=[Evidence(
             "resource", "fixture", url, provenance={"extractor": "endpoints-v1", "member_path": "assets/inert"},
             locator=locator,
         )]))
     assert report_artifact_corpus(r) == ""
     assert extract_signal_feature_dict(r)["text_task_rebate"] == 0
+
+
+def test_typed_located_lead_survives_real_json_report_adapter() -> None:
+    r = _report()
+    term = "连单任务"
+    url = "https://example.test/" + term
+    r.leads.append(Lead(LeadCategory.DOMAIN, url, source_refs=[Evidence(
+        "resource", "assets/inert", url, provenance={"extractor": "endpoints-v1", "member_path": "assets/inert"},
+        locator={"char_offset": 0, "offset_unit": "decoded-text-codepoint"},
+    )]))
+    raw = to_dict(r)
+    assert term not in report_artifact_corpus(raw)
+    restored = report_from_dict(raw)
+    assert term in report_artifact_corpus(restored)
+    assert extract_signal_feature_dict(r) == extract_signal_feature_dict(restored)
