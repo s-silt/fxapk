@@ -61,6 +61,7 @@ def intake_fetch(
     archive_out: Path | None = typer.Option(None, "--archive-out", help="Verified ZIP64 output instead of an uncompressed directory"),
     archive_member: str | None = typer.Option(None, "--archive-member", help="fxfetch ZIP member inside an evidence archive"),
     archive_compression: Compression = typer.Option(Compression.zstd, "--archive-compression", help="Compression for --archive-out; level 6"),
+    sideload_signer_baseline: Path | None = typer.Option(None, "--sideload-signer-baseline", help="Optional SHA-256-sealed trusted signer baseline JSON for M1 sideload exemption"),
 ) -> None:
     from fxapk.core.fetch_intake import run
     from fxapk.core.evidence_archive import materialize
@@ -73,7 +74,8 @@ def intake_fetch(
             with materialize(source, limit=2 * 1024**3) as local_archive:
                 receipt = run(local_archive, destination.path, fxfetch=fxfetch, fxapk=fxapk, timeout=timeout,
                               review_manifest=review_manifest, progress=_progress,
-                              retain_review_inputs=archive_out is not None, reference_apk=reference_apk)
+                              retain_review_inputs=archive_out is not None, reference_apk=reference_apk,
+                              sideload_signer_baseline=sideload_signer_baseline)
     except Exception as error:
         typer.echo(json.dumps({"state": "failed", "reason_code": failure_code(error, "fetch_intake_failed"),
                                "exception_type": type(error).__name__}), err=True)

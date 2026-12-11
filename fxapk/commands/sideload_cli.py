@@ -1,0 +1,357 @@
+"""Offline dual-plane sideload assessment CLI (``fxapk recognize sideload``).
+
+Correlates a saved offline web report and an offline APK report using the
+shared zero-IO ``fxapk.core.sideload_correlator.assess_sideload`` kernel.
+Heavy core/verification modules are imported lazily inside the command so
+CLI startup stays lightweight and passes startup import contracts.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+from typing import Any, NoReturn
+
+import typer
+
+SIDELOAD_ASSESSMENT_SCHEMA: str = "fxapk.sideload-assessment.v1"
+_REPORT_JSON_LIMIT: int = 32 * 1024 * 1024
+_HANDOFF_JSON_LIMIT: int = 16 * 1024 * 1024
+_RECEIPT_JSON_LIMIT: int = 64 * 1024
+_BINDING_MODES: frozenset[str] = frozenset({"auto", "declared-pair"})
+_HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+_MACOS_ROOT_SYMLINKS: frozenset[str] = frozenset({"/tmp", "/var", "/etc"})
+
+
+def _fail(code: str) -> NoReturn:
+    """Emit a fixed opaque reason code to stderr without paths or payload excerpts."""
+    typer.echo(f"error: {code}", err=True)
+    raise typer.Exit(code=2) from None
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError("duplicate_json_key")
+        obj[key] = val
+    return obj
+
+
+def _read_regular_bytes_bounded(path: Path, *, limit: int, error_code: str) -> tuple[bytes, str]:
+    """Read a regular non-symlink file via a single non-blocking FD and return (bytes, sha256)."""
+    from fxapk.core.bounded_io import read_limited
+
+    try:
+        if path.is_symlink():
+            _fail(error_code)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, flags)
+    except typer.Exit:
+        raise
+    except (OSError, ValueError):
+        _fail(error_code)
+
+    try:
+        stream = os.fdopen(fd, "rb")
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            fd = -1
+        _fail(error_code)
+
+    try:
+        with stream:
+            st = os.fstat(stream.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > limit:
+                _fail(error_code)
+            raw = read_limited(stream, limit)
+    except typer.Exit:
+        raise
+    except (OSError, ValueError):
+        _fail(error_code)
+
+    if len(raw) > limit or len(raw) == 0:
+        _fail(error_code)
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def _read_json_object(
+    path: Path,
+    *,
+    limit: int,
+    error_code: str,
+    reject_duplicate_keys: bool = False,
+) -> tuple[dict[str, Any], str]:
+    from fxapk.core.json_contract import parse_finite_json_float, reject_nonfinite_json_constant
+    from fxapk.core.json_io import JSON_MAX_DEPTH, json_depth
+
+    raw, digest = _read_regular_bytes_bounded(path, limit=limit, error_code=error_code)
+    try:
+        kwargs: dict[str, Any] = {
+            "parse_constant": reject_nonfinite_json_constant,
+            "parse_float": parse_finite_json_float,
+        }
+        if reject_duplicate_keys:
+            kwargs["object_pairs_hook"] = _reject_duplicate_keys
+        payload = json.loads(raw.decode("utf-8"), **kwargs)
+        depth = json_depth(payload)
+    except Exception:
+        _fail(error_code)
+    if depth > JSON_MAX_DEPTH or not isinstance(payload, dict):
+        _fail(error_code)
+    return payload, digest
+
+
+def _validate_out_target(out: Path) -> None:
+    """Enforce create-only output path without following symlinks on target or ancestors."""
+    try:
+        if out.name in {"", ".", ".."}:
+            _fail("output_unwritable")
+        if out.is_symlink() or out.exists():
+            _fail("output_exists")
+        for ancestor in (out.parent, *out.parent.parents):
+            if ancestor.is_symlink():
+                if sys.platform == "darwin" and ancestor.as_posix() in _MACOS_ROOT_SYMLINKS:
+                    continue
+                _fail("output_unsafe_symlink")
+            if ancestor.exists() and not ancestor.is_dir():
+                _fail("output_unwritable")
+    except typer.Exit:
+        raise
+    except (OSError, ValueError):
+        _fail("output_unwritable")
+
+
+def _normalize_sha64(value: object) -> str | None:
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if _HEX64_RE.fullmatch(low) is not None:
+            return low
+    return None
+
+
+def sideload(
+    web_report: Path = typer.Option(
+        ...,
+        "--web-report",
+        help="离线网页分析 JSON 报告路径。",
+    ),
+    apk_report: Path = typer.Option(
+        ...,
+        "--apk-report",
+        help="离线 APK 分析 JSON 报告路径。",
+    ),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        help="新建双平面侧载评估 JSON 路径（仅新建，不覆盖已有文件）。",
+    ),
+    apk: Path | None = typer.Option(
+        None,
+        "--apk",
+        help="可选原始 APK 路径（用于 V2/V3 验签与 L1 字节哈希核验）。",
+    ),
+    handoff: Path | None = typer.Option(
+        None,
+        "--handoff",
+        help="可选 fxfetch.analysis-handoff.v1 JSON 路径。",
+    ),
+    binding_mode: str = typer.Option(
+        "auto",
+        "--binding-mode",
+        help=(
+            "归属绑定模式：auto（默认，仅 L1/L2 强核验建立归属）|"
+            " declared-pair（人工同案配对，无强证时按 L3 复核，绝不触发 primary）。"
+        ),
+    ),
+    signer_baseline: Path | None = typer.Option(
+        None,
+        "--signer-baseline",
+        help="可选经 SHA-256 封存的正规厂商签名证书基线 JSON 路径。",
+    ),
+    install_source_receipt: Path | None = typer.Option(
+        None,
+        "--install-source-receipt",
+        help="可选端侧 InstallSourceInfo 回执 JSON 路径。",
+    ),
+    allow_install_source_exemption: bool = typer.Option(
+        False,
+        "--allow-install-source-exemption/--no-allow-install-source-exemption",
+        help="是否允许可信官方商店安装源回执触发第 2 层豁免（默认关闭）。",
+    ),
+) -> None:
+    """离线评估 H5 落地页报告与 APK 报告的侧载双平面联动风险。"""
+    if binding_mode not in _BINDING_MODES:
+        _fail("invalid_binding_mode")
+    _validate_out_target(out)
+
+    from fxapk.core.apk_sig_verify import MAX_APK_VERIFY_BYTES, verify_apk_v2_v3_signature
+    from fxapk.core.atomic import atomic_create_bytes
+    from fxapk.core.sideload_correlator import assess_sideload
+    from fxapk.core.sideload_trust import (
+        MAX_BASELINE_BYTES,
+        InstallSourceReceiptError,
+        TrustedSignerBaselineError,
+        load_trusted_signer_baseline,
+        parse_install_source_receipt,
+    )
+
+    web_payload, web_report_sha256 = _read_json_object(
+        web_report, limit=_REPORT_JSON_LIMIT, error_code="web_report_invalid"
+    )
+    apk_payload, _apk_report_sha256 = _read_json_object(
+        apk_report, limit=_REPORT_JSON_LIMIT, error_code="apk_report_invalid"
+    )
+
+    handoff_payload: dict[str, Any] | None = None
+    source_archive_sha: str | None = None
+    if handoff is not None:
+        handoff_payload, _handoff_sha = _read_json_object(
+            handoff,
+            limit=_HANDOFF_JSON_LIMIT,
+            error_code="handoff_invalid",
+            reject_duplicate_keys=True,
+        )
+        if handoff_payload.get("schema_version") != "fxfetch.analysis-handoff.v1":
+            _fail("handoff_invalid")
+        top_state = handoff_payload.get("state")
+        src_arc = handoff_payload.get("source_archive")
+        analysis = handoff_payload.get("analysis")
+        if (
+            (top_state is not None and top_state != "completed")
+            or not isinstance(src_arc, dict)
+            or src_arc.get("integrity_verified") is not True
+            or not isinstance(analysis, dict)
+            or analysis.get("state") != "completed"
+        ):
+            _fail("handoff_not_verified")
+        verified_archive_sha = _normalize_sha64(src_arc.get("sha256"))
+        if verified_archive_sha is None:
+            _fail("handoff_not_verified")
+        rep_info = analysis.get("report")
+        expected_web_sha = (
+            _normalize_sha64(rep_info.get("sha256")) if isinstance(rep_info, dict) else None
+        )
+        if expected_web_sha is None or not hmac.compare_digest(
+            expected_web_sha, web_report_sha256
+        ):
+            _fail("handoff_web_report_mismatch")
+        source_archive_sha = verified_archive_sha
+
+    loaded_baseline = None
+    if signer_baseline is not None:
+        baseline_bytes, _baseline_sha = _read_regular_bytes_bounded(
+            signer_baseline,
+            limit=MAX_BASELINE_BYTES,
+            error_code="signer_baseline_unreadable",
+        )
+        try:
+            loaded_baseline = load_trusted_signer_baseline(baseline_bytes)
+        except TrustedSignerBaselineError as exc:
+            _fail(f"signer_baseline_invalid:{exc}")
+
+    parsed_receipt = None
+    if install_source_receipt is not None:
+        receipt_obj, _receipt_sha = _read_json_object(
+            install_source_receipt,
+            limit=_RECEIPT_JSON_LIMIT,
+            error_code="install_source_receipt_invalid",
+            reject_duplicate_keys=True,
+        )
+        try:
+            parsed_receipt = parse_install_source_receipt(receipt_obj)
+        except InstallSourceReceiptError as exc:
+            _fail(f"install_source_receipt_invalid:{exc}")
+
+    sig_verification = None
+    if apk is not None:
+        apk_meta_raw = apk_payload.get("meta")
+        normalized_report_sha = (
+            _normalize_sha64(apk_meta_raw.get("sample_sha256"))
+            if isinstance(apk_meta_raw, dict)
+            else None
+        )
+        if normalized_report_sha is None:
+            _fail("apk_report_sample_sha256_missing")
+
+        sig_verification = verify_apk_v2_v3_signature(apk, max_bytes=MAX_APK_VERIFY_BYTES)
+        if sig_verification.reason_code == "size_exceeded":
+            _fail("apk_size_exceeded")
+        if sig_verification.reason_code == "file_unreadable" or sig_verification.sample_sha256 is None:
+            _fail("apk_unreadable")
+        if not hmac.compare_digest(sig_verification.sample_sha256, normalized_report_sha):
+            _fail("apk_sha256_mismatch")
+
+    try:
+        item = assess_sideload(
+            web_report=web_payload,
+            apk_report=apk_payload,
+            apk_path=None,
+            sig_verification=sig_verification,
+            handoff=handoff_payload,
+            declared_pair=(binding_mode == "declared-pair"),
+            baseline=loaded_baseline,
+            install_source_receipt=parsed_receipt,
+            allow_install_source_exemption=allow_install_source_exemption,
+        )
+    except Exception:
+        _fail("sideload_assessment_failed")
+
+    exempt_flag = bool(item["exemption"]["exempt"])
+    primary_flag = bool(item["primary"]["triggered"])
+    review_flag = bool(item["review"]["triggered"])
+    attr_level = str(item["attribution"]["level"])
+
+    document: dict[str, Any] = {
+        "schema_version": SIDELOAD_ASSESSMENT_SCHEMA,
+        "state": "evaluated",
+        "online": False,
+        "runtime_observed": False,
+        "binding_mode": binding_mode,
+        "source_archive_sha256": source_archive_sha,
+        "reason_codes": [],
+        "summary": {
+            "evaluated_packages": 1,
+            "exempted_packages": 1 if exempt_flag else 0,
+            "primary_candidates": 1 if primary_flag else 0,
+            "review_only_candidates": 1 if (review_flag and not primary_flag) else 0,
+        },
+        "items": [item],
+    }
+
+    encoded = (
+        json.dumps(
+            document,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+            allow_nan=False,
+            separators=(",", ": "),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    try:
+        published = atomic_create_bytes(out, encoded)
+    except (OSError, ValueError):
+        _fail("output_unwritable")
+    if not published:
+        _fail("output_exists")
+
+    typer.echo(
+        f"binding_mode={binding_mode} attribution={attr_level} "
+        f"exempt={exempt_flag} primary={primary_flag} review={review_flag}"
+    )
