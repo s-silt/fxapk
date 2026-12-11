@@ -365,8 +365,8 @@ def test_shipped_baseline_bank_watch_entries_and_integrity_redaction(tmp_path: P
     assert baseline.match_package("com.icbc.sub") is not None
     assert baseline.match_package("com.icbcfake") is None
 
-    # Watch-only bank package with debug cert triggers impersonation_cert_mismatch.
-    debug_decision = evaluate_sideload_trust(
+    # Report-only watch-only bank package with CERT-DEBUG surfaces static review only (not verified cert mismatch).
+    report_debug_decision = evaluate_sideload_trust(
         apk_report={
             "package_name": "com.icbc",
             "meta": {"certificates": [{"is_debug": True}]},
@@ -374,8 +374,29 @@ def test_shipped_baseline_bank_watch_entries_and_integrity_redaction(tmp_path: P
         },
         baseline=baseline,
     )
+    assert report_debug_decision.exempt is False
+    assert report_debug_decision.impersonation_cert_mismatch is False
+    assert report_debug_decision.mismatch_reason is None
+    assert report_debug_decision.static_cert_review_needed is True
+    assert report_debug_decision.static_cert_review_reason == "unverified_report_debug_certificate"
+
+    # Real debug-signed watch-only bank APK triggers verified cryptographic impersonation_cert_mismatch.
+    dbg_key, dbg_cert_der, _dbg_sha = _make_key_and_cert(kind="rsa", common_name="Android Debug")
+    dbg_signed = _sign_zip_v2_v3(_build_unsigned_zip("com.icbc"), dbg_key, dbg_cert_der, include_v2=True)
+    dbg_apk_path = tmp_path / "bank_debug.apk"
+    dbg_apk_path.write_bytes(dbg_signed)
+    debug_decision = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.icbc",
+            "meta": {"sample_sha256": hashlib.sha256(dbg_signed).hexdigest()},
+            "findings": [],
+        },
+        apk_path=dbg_apk_path,
+        baseline=baseline,
+    )
     assert debug_decision.exempt is False
     assert debug_decision.impersonation_cert_mismatch is True
+    assert debug_decision.mismatch_reason == "protected_package_cert_anomaly"
 
     # Watch-only bank package with valid non-debug v2 signature stays neutral (no false mismatch, no Layer-1 exempt).
     key, cert_der, _cert_sha = _make_key_and_cert(kind="rsa", common_name="Release Cert")
@@ -833,22 +854,30 @@ def test_redteam3_m1_layer2_missing_sha_repack_conflict_and_single_fd_hash(tmp_p
     )
     assert d_repack.exempt is False
 
-    # Conflicting top-level package_name vs meta.package_name cannot hide bank watch-only claim.
+    # Conflicting top-level package_name vs meta.package_name cannot hide bank watch-only claim
+    # when paired with a SHA-bound debug-signed APK.
+    dbg_key, dbg_cert_der, _dbg_sha = _make_key_and_cert(kind="rsa", common_name="Android Debug")
+    dbg_apk = _sign_zip_v2_v3(_build_unsigned_zip("com.icbc"), dbg_key, dbg_cert_der, include_v2=True)
+    dbg_path = tmp_path / "conflict_debug.apk"
+    dbg_path.write_bytes(dbg_apk)
+    dbg_sig = verify_apk_v2_v3_signature(dbg_path)
+    assert dbg_sig.verified is True and dbg_sig.is_debug_cert is True and dbg_sig.sample_sha256 is not None
     d_conflict = evaluate_sideload_trust(
         apk_report={
             "package_name": "com.icbc",
             "meta": {
                 "package_name": "com.benign.decoy",
-                "sample_sha256": benign_sig.sample_sha256,
+                "sample_sha256": dbg_sig.sample_sha256,
             },
-            "findings": [{"id": "CERT-DEBUG-0"}],
+            "findings": [],
         },
-        sig_verification=benign_sig,
+        sig_verification=dbg_sig,
         install_source_receipt=store_receipt,
         allow_install_source_exemption=True,
     )
     assert d_conflict.exempt is False
     assert d_conflict.impersonation_cert_mismatch is True
+    assert d_conflict.mismatch_reason == "protected_package_cert_anomaly"
     assert d_conflict.matched_vendor_id is not None
 
 
@@ -1503,3 +1532,96 @@ def test_devin_review_pr337_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     elapsed = time.monotonic() - t0
     assert caps == ["vpn_service"]
     assert elapsed < 0.5, f"Namespace service scan became quadratic: {elapsed:.3f}s"
+
+    # 10. Legacy report missing both top-level package_name and meta.package_name MUST NOT gain
+    #     Layer-1 exemption even with matching SHA-256 and pinned APK signer.
+    pinned_dual = load_trusted_signer_baseline(_pinned_baseline(pkg, sha_a))
+    d_missing_pkg = evaluate_sideload_trust(
+        apk_report={"meta": {"sample_sha256": apk_sig.sample_sha256}, "findings": []},
+        sig_verification=apk_sig,
+        baseline=pinned_dual,
+    )
+    assert d_missing_pkg.exempt is False
+    assert d_missing_pkg.verification_reason == "report_package_missing"
+    assert d_missing_pkg.impersonation_cert_mismatch is False
+
+    # 11. Report-only pinned entries with repack_suspected / CERT-SUSPICIOUS or unverified
+    #     meta.sign_sha256 MUST stay separate from verified cryptographic impersonation_cert_mismatch.
+    d_pin_repack = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.example.bank.pinned",
+            "meta": {
+                "package_name": "com.example.bank.pinned",
+                "repack_identity": {"verdict": "repack_suspected"},
+            },
+            "findings": [{"id": "CERT-SUSPICIOUS-0"}],
+        },
+        apk_path=None,
+        baseline=pinned_bl,
+    )
+    assert d_pin_repack.exempt is False
+    assert d_pin_repack.impersonation_cert_mismatch is False
+    assert d_pin_repack.mismatch_reason is None
+    assert d_pin_repack.static_cert_review_needed is True
+    assert d_pin_repack.static_cert_review_reason == "unverified_report_repack_or_suspicious_cert"
+    assert d_pin_repack.to_dict()["static_cert_review_needed"] is True
+
+    d_pin_unverified_sha = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.example.bank.pinned",
+            "meta": {"package_name": "com.example.bank.pinned", "sign_sha256": sha_b},
+            "findings": [],
+        },
+        apk_path=None,
+        baseline=pinned_bl,
+    )
+    assert d_pin_unverified_sha.exempt is False
+    assert d_pin_unverified_sha.impersonation_cert_mismatch is False
+    assert d_pin_unverified_sha.mismatch_reason is None
+    assert d_pin_unverified_sha.static_cert_review_needed is True
+    assert d_pin_unverified_sha.static_cert_review_reason == "unverified_report_signer_mismatch"
+
+    # 12. Signing-block pair count cap & multi-signer early exit abort BEFORE scanning trailing garbage.
+    base_unsigned = _build_unsigned_zip("com.example.cap.test")
+    eocd_pos = base_unsigned.rfind(b"PK\x05\x06")
+    _d1, _d2, _e1, _e2, _cd_size, cd_offset = struct.unpack_from(
+        "<HHHHII", base_unsigned, eocd_pos + 4
+    )
+    sec1, sec2 = base_unsigned[:cd_offset], base_unsigned[cd_offset:eocd_pos]
+
+    # 12a. 65 valid 12-byte unknown pairs followed immediately by malformed 3-byte tail:
+    #      early exit at pair 65 yields signing_block_budget_exceeded (NOT invalid_signing_block).
+    excess_pairs = bytearray()
+    for i in range(_asv.MAX_SIGNING_BLOCK_PAIRS + 1):
+        excess_pairs += struct.pack("<QI", 4, 0x10000000 + i)
+    excess_pairs += b"\xff\xff\xff"
+    blk_sz = len(excess_pairs) + 24
+    excess_sig_block = (
+        struct.pack("<Q", blk_sz)
+        + bytes(excess_pairs)
+        + struct.pack("<Q", blk_sz)
+        + _APK_SIG_BLOCK_MAGIC
+    )
+    eocd_excess = bytearray(base_unsigned[eocd_pos:])
+    struct.pack_into("<I", eocd_excess, 16, cd_offset + len(excess_sig_block))
+    excess_apk = tmp_path / "excess_pairs.apk"
+    excess_apk.write_bytes(sec1 + excess_sig_block + sec2 + bytes(eocd_excess))
+    assert verify_apk_v2_v3_signature(excess_apk).reason_code == "signing_block_budget_exceeded"
+
+    # 12b. Two valid signer framing entries followed by truncated 3-byte 3rd signer garbage:
+    #      early exit on signer #2 yields ambiguous_multiple_signers (NOT invalid_signing_block).
+    two_signers_plus_junk = _lp(b"signer-one-body") + _lp(b"signer-two-body") + b"\x01\x02\x03"
+    v2_multi_payload = _lp(two_signers_plus_junk)
+    multi_pair = struct.pack("<QI", 4 + len(v2_multi_payload), _APK_SIG_V2_BLOCK_ID) + v2_multi_payload
+    multi_sz = len(multi_pair) + 24
+    multi_sig_block = (
+        struct.pack("<Q", multi_sz)
+        + multi_pair
+        + struct.pack("<Q", multi_sz)
+        + _APK_SIG_BLOCK_MAGIC
+    )
+    eocd_multi = bytearray(base_unsigned[eocd_pos:])
+    struct.pack_into("<I", eocd_multi, 16, cd_offset + len(multi_sig_block))
+    multi_apk = tmp_path / "multi_signer_early_exit.apk"
+    multi_apk.write_bytes(sec1 + multi_sig_block + sec2 + bytes(eocd_multi))
+    assert verify_apk_v2_v3_signature(multi_apk).reason_code == "ambiguous_multiple_signers"

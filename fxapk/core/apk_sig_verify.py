@@ -25,6 +25,11 @@ logger = logging.getLogger(__name__)
 MAX_APK_VERIFY_BYTES: int = 512 * 1024 * 1024
 MAX_CD_BYTES: int = 16 * 1024 * 1024
 MAX_CD_ENTRIES: int = 65_534
+MAX_SIGNING_BLOCK_PAIRS: int = 64
+MAX_SIGNER_SIGNATURES: int = 32
+MAX_SIGNER_DIGESTS: int = 32
+MAX_SIGNER_CERTS: int = 16
+MAX_SIGNER_ATTRS: int = 32
 _MAX_SIGNING_BLOCK_BYTES: int = 16 * 1024 * 1024
 _MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024
 _CHUNK_SIZE: int = 1024 * 1024
@@ -36,6 +41,9 @@ _APK_SIG_BLOCK_MAGIC: bytes = b"APK Sig Block 42"
 _APK_SIG_V2_BLOCK_ID: int = 0x7109871A
 _APK_SIG_V3_BLOCK_ID: int = 0xF05368C0
 _APK_SIG_V31_BLOCK_ID: int = 0x1B93AD61
+_KNOWN_SCHEME_BLOCK_IDS: frozenset[int] = frozenset(
+    {_APK_SIG_V2_BLOCK_ID, _APK_SIG_V3_BLOCK_ID, _APK_SIG_V31_BLOCK_ID}
+)
 _STRIPPING_PROTECTION_ATTR_ID: int = 0xBEEFF00D
 _PROOF_OF_ROTATION_ATTR_ID: int = 0x3BA06F8C
 _ROTATION_MIN_SDK_VERSION_ATTR_ID: int = 0x559F8B02
@@ -146,6 +154,7 @@ def _locate_zip_sections(
     *,
     max_cd_bytes: int = MAX_CD_BYTES,
     max_cd_entries: int = MAX_CD_ENTRIES,
+    max_sig_block_pairs: int = MAX_SIGNING_BLOCK_PAIRS,
 ) -> tuple[int, int, int, bytes, bytes, bytes, bytes, int, dict[int, bytes]]:
     """Locate EOCD, bounded Central Directory, and APK Signing Block ID-value pairs."""
     if file_size < 22:
@@ -228,8 +237,13 @@ def _locate_zip_sections(
     pairs_view = memoryview(block)[8 : total_block_size - 24]
     pos = 0
     end = len(pairs_view)
+    pair_count = 0
+    seen_block_ids: set[int] = set()
     id_values: dict[int, bytes] = {}
     while pos < end:
+        pair_count += 1
+        if pair_count > max_sig_block_pairs:
+            raise _BlockError("signing_block_budget_exceeded")
         if end - pos < 12:
             raise _BlockError("invalid_signing_block")
         pair_len = struct.unpack_from("<Q", pairs_view, pos)[0]
@@ -237,9 +251,11 @@ def _locate_zip_sections(
         if pair_len < 4 or pair_len > end - pos:
             raise _BlockError("invalid_signing_block")
         block_id = struct.unpack_from("<I", pairs_view, pos)[0]
-        if block_id in id_values:
+        if block_id in seen_block_ids:
             raise _BlockError("invalid_signing_block")
-        id_values[block_id] = pairs_view[pos + 4 : pos + pair_len].tobytes()
+        seen_block_ids.add(block_id)
+        if block_id in _KNOWN_SCHEME_BLOCK_IDS:
+            id_values[block_id] = pairs_view[pos + 4 : pos + pair_len].tobytes()
         pos += pair_len
 
     fh.seek(cd_offset)
@@ -463,15 +479,16 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
     top.require_eof()
 
     signers_reader = _LenReader(signers_raw)
-    signer_blobs: list[bytes] = []
-    while signers_reader.remaining > 0:
-        signer_blobs.append(signers_reader.read_prefixed())
-    if len(signer_blobs) == 0:
+    if signers_reader.remaining == 0:
         raise _BlockError("invalid_signing_block")
-    if len(signer_blobs) > 1:
+    first_signer_blob = signers_reader.read_prefixed()
+    if signers_reader.remaining > 0:
+        second_len = signers_reader.read_u32()
+        if second_len > signers_reader.remaining:
+            raise _BlockError("invalid_signing_block")
         raise _BlockError("ambiguous_multiple_signers")
 
-    sr = _LenReader(signer_blobs[0])
+    sr = _LenReader(first_signer_blob)
     signed_data_bytes = sr.read_prefixed()
     signer_min_sdk: int | None = None
     signer_max_sdk: int | None = None
@@ -486,6 +503,8 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
     sig_order: list[int] = []
     signatures: dict[int, bytes] = {}
     while sig_reader.remaining > 0:
+        if len(sig_order) >= MAX_SIGNER_SIGNATURES:
+            raise _BlockError("signing_block_budget_exceeded")
         entry = _LenReader(sig_reader.read_prefixed())
         algo_id = entry.read_u32()
         sig_bytes = entry.read_prefixed()
@@ -522,6 +541,8 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
     digest_order: list[int] = []
     digests: dict[int, bytes] = {}
     while digests_reader.remaining > 0:
+        if len(digest_order) >= MAX_SIGNER_DIGESTS:
+            raise _BlockError("signing_block_budget_exceeded")
         entry = _LenReader(digests_reader.read_prefixed())
         algo_id = entry.read_u32()
         digest_bytes = entry.read_prefixed()
@@ -539,6 +560,8 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
     certs_reader = _LenReader(certs_raw)
     certs: list[bytes] = []
     while certs_reader.remaining > 0:
+        if len(certs) >= MAX_SIGNER_CERTS:
+            raise _BlockError("signing_block_budget_exceeded")
         certs.append(certs_reader.read_prefixed())
     if not certs:
         raise _BlockError("invalid_signing_block")
@@ -547,7 +570,11 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
     stripping_ids: list[int] = []
     por_attr_bytes: bytes | None = None
     rotation_min_sdk: int | None = None
+    attr_count = 0
     while attrs_reader.remaining > 0:
+        attr_count += 1
+        if attr_count > MAX_SIGNER_ATTRS:
+            raise _BlockError("signing_block_budget_exceeded")
         attr_blob = attrs_reader.read_prefixed()
         if len(attr_blob) < 4:
             raise _BlockError("invalid_signing_block")
@@ -902,6 +929,7 @@ def verify_apk_v2_v3_signature(
     max_bytes: int = MAX_APK_VERIFY_BYTES,
     max_cd_bytes: int = MAX_CD_BYTES,
     max_cd_entries: int = MAX_CD_ENTRIES,
+    max_sig_block_pairs: int = MAX_SIGNING_BLOCK_PAIRS,
 ) -> ApkSignatureVerification:
     """Cryptographically verify APK Signature Scheme v2/v3 offline.
 
@@ -971,6 +999,7 @@ def verify_apk_v2_v3_signature(
                     st.st_size,
                     max_cd_bytes=max_cd_bytes,
                     max_cd_entries=max_cd_entries,
+                    max_sig_block_pairs=max_sig_block_pairs,
                 )
                 manifest_cd, manifest_cd_err = _parse_central_directory_manifest(
                     cd_bytes, entries_total, sig_block_offset, max_cd_entries

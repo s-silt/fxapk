@@ -248,6 +248,8 @@ class SideloadTrustDecision:
     matched_vendor_id: str | None
     baseline_sha256: str
     matched_baseline_cert_sha256s: tuple[str, ...] = ()
+    static_cert_review_needed: bool = False
+    static_cert_review_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -261,6 +263,8 @@ class SideloadTrustDecision:
             "verification_reason": self.verification_reason,
             "impersonation_cert_mismatch": self.impersonation_cert_mismatch,
             "mismatch_reason": self.mismatch_reason,
+            "static_cert_review_needed": self.static_cert_review_needed,
+            "static_cert_review_reason": self.static_cert_review_reason,
             "matched_vendor_id": self.matched_vendor_id,
             "baseline_sha256": self.baseline_sha256,
         }
@@ -585,8 +589,8 @@ def evaluate_sideload_trust(
         _extract_report_pkg_and_sha(apk_report)
     )
     report_pkg = pkg_meta_clean or pkg_top_clean
-    is_debug, has_suspicious_or_repack, cert_missing, unverified_sign_sha = _report_cert_anomalies(
-        apk_report
+    report_is_debug, has_suspicious_or_repack, cert_missing, unverified_sign_sha = (
+        _report_cert_anomalies(apk_report)
     )
 
     sig = sig_verification
@@ -640,18 +644,22 @@ def evaluate_sideload_trust(
                         for s in (*sig.all_verified_signer_sha256s, sig.signer_cert_sha256)
                         if isinstance(s, str) and s
                     )
-                    is_debug = is_debug or sig.is_debug_cert
-                    if sig.signed_package_name:
-                        effective_pkg = sig.signed_package_name
                     if not sig.signed_package_name:
                         verification_reason = "signed_package_unavailable"
+                    elif not report_pkg:
+                        verification_reason = "report_package_missing"
                     else:
+                        effective_pkg = sig.signed_package_name
                         layer1_binding_complete = True
         else:
             # Either report_sample_sha or sig.sample_sha256 is absent: cannot prove sig
             # belongs to apk_report, so keep verification gap without attributing sig to report.
             if not report_pkg_conflict and report_sample_sha is None:
                 verification_reason = "report_sample_sha256_missing"
+
+    verified_debug_cert = bool(
+        sig is not None and sig_sha_bound and sig.verified and sig.is_debug_cert
+    )
 
     matched_entry = loaded_baseline.match_package(effective_pkg, exact_case=True)
     exact_case_matched = matched_entry is not None and not report_pkg_conflict
@@ -687,10 +695,13 @@ def evaluate_sideload_trust(
     exemption_basis: str | None = None
     impersonation_mismatch = False
     mismatch_reason: str | None = None
+    static_cert_review_needed = False
+    static_cert_review_reason: str | None = None
     matched_baseline_certs: tuple[str, ...] = ()
 
     # Layer 1: Cryptographic baseline match & impersonation mismatch detection.
     # Only attribute APK signature verification results when BOTH sample_sha256 values exist and match.
+    # Static unverified report-only cues are kept separate under static_cert_review_needed.
     if matched_entry is not None and not apk_sha_mismatch:
         sig_bound = sig is not None and sig_sha_bound
         sig_affirmatively_unsigned = (
@@ -730,11 +741,11 @@ def evaluate_sideload_trust(
                 and sig_verified
                 and layer1_binding_complete
                 and sig_signer_hits_pin
-                and not is_debug
+                and not verified_debug_cert
             ):
                 exempt = True
                 exemption_basis = "verified_apk_signer_baseline"
-            elif sig_verified and is_debug:
+            elif sig_bound and sig is not None and sig.verified and verified_debug_cert:
                 impersonation_mismatch = True
                 mismatch_reason = "pinned_package_cert_anomaly"
             elif (
@@ -754,23 +765,28 @@ def evaluate_sideload_trust(
                     impersonation_mismatch = True
                     mismatch_reason = "pinned_package_missing_v2_v3_signature"
             elif (
-                sig is None
-                and unverified_sign_sha is not None
-                and unverified_sign_sha not in matched_entry.trusted_cert_sha256s
-            ):
-                impersonation_mismatch = True
-                mismatch_reason = "pinned_signer_mismatch_unverified_report"
-            elif is_debug or (
-                not sig_verified
+                not (sig_bound and sig is not None and sig.verified)
                 and not sig_operational_gap
-                and (has_suspicious_or_repack or (cert_missing and sig_affirmatively_unsigned))
             ):
-                impersonation_mismatch = True
-                mismatch_reason = "pinned_package_cert_anomaly"
+                if (
+                    unverified_sign_sha is not None
+                    and unverified_sign_sha not in matched_entry.trusted_cert_sha256s
+                ):
+                    static_cert_review_needed = True
+                    static_cert_review_reason = "unverified_report_signer_mismatch"
+                elif report_is_debug:
+                    static_cert_review_needed = True
+                    static_cert_review_reason = "unverified_report_debug_certificate"
+                elif has_suspicious_or_repack:
+                    static_cert_review_needed = True
+                    static_cert_review_reason = "unverified_report_repack_or_suspicious_cert"
+                elif cert_missing:
+                    static_cert_review_needed = True
+                    static_cert_review_reason = "unverified_report_cert_missing"
         else:
             # package_claim_watch_only (0 cert pins): never grants Layer-1 exemption.
-            # Never flag impersonation from heuristic CERT-SUSPICIOUS-* / repack_suspected,
-            # unbound APK signatures, or parser-gap cert_count=0 on operational gaps.
+            # Cryptographic impersonation fires only from SHA-bound APK verification;
+            # unverified report-only debug markers surface separately for review.
             if (
                 sig_bound
                 and sig is not None
@@ -779,9 +795,19 @@ def evaluate_sideload_trust(
             ):
                 impersonation_mismatch = True
                 mismatch_reason = "protected_package_signature_invalid"
-            elif is_debug or (cert_missing and sig_affirmatively_unsigned):
+            elif sig_bound and sig is not None and (
+                (sig.verified and verified_debug_cert)
+                or (cert_missing and sig_affirmatively_unsigned)
+            ):
                 impersonation_mismatch = True
                 mismatch_reason = "protected_package_cert_anomaly"
+            elif (
+                not (sig_bound and sig is not None and sig.verified)
+                and not sig_operational_gap
+                and report_is_debug
+            ):
+                static_cert_review_needed = True
+                static_cert_review_reason = "unverified_report_debug_certificate"
 
     # Layer 2: Explicit caller/on-device InstallSourceInfo receipt (default disabled).
     channel_class = "sideload_in_scope"
@@ -846,7 +872,8 @@ def evaluate_sideload_trust(
                 allow_install_source_exemption
                 and not impersonation_mismatch
                 and not exempt
-                and not is_debug
+                and not report_is_debug
+                and not verified_debug_cert
                 and not has_suspicious_or_repack
                 and not cert_missing
                 and not report_apk_mismatch
@@ -870,4 +897,6 @@ def evaluate_sideload_trust(
         matched_vendor_id=matched_vendor_id,
         baseline_sha256=loaded_baseline.baseline_sha256,
         matched_baseline_cert_sha256s=matched_baseline_certs,
+        static_cert_review_needed=static_cert_review_needed,
+        static_cert_review_reason=static_cert_review_reason,
     )
