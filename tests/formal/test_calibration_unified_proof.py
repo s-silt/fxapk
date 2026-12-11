@@ -1,5 +1,6 @@
 """Exercise the four schema-derived theorems on sealed, non-operational feature vectors."""
 
+import traceback
 from dataclasses import replace
 from itertools import combinations
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 
 from fxapk.calibration import unified_proof
 from fxapk.calibration.artifact import (
+    CalibratedModelError,
     load_calibrated_weights,
     parity_vector,
     parse_unsigned_artifact,
@@ -148,6 +150,21 @@ def test_receipt_policy_must_not_reclassify_harmless_or_neutral_flags():
         certify(raw, receipts=(3,))
     with pytest.raises(ValueError, match="cannot contain"):
         certify(raw, allowed=(0, 1))
+
+
+def test_proof_preserves_opaque_model_load_error(tmp_path: Path) -> None:
+    marker = "inert-proof-source-marker"
+    caller_marker = "inert-proof-previous-error-marker"
+    with pytest.raises(CalibratedModelError, match="^model_file_unreadable$") as caught:
+        try:
+            raise FileNotFoundError(caller_marker)
+        except FileNotFoundError:
+            certify(tmp_path / marker)
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert marker not in rendered
+    assert caller_marker not in rendered
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
 
 
 def test_solver_unavailable_never_authorizes_a_run(monkeypatch):

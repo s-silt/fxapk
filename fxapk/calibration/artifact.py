@@ -15,7 +15,7 @@ from dataclasses import field as dataclass_field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NoReturn
 
 from fxapk.core.recognition_codec import canonical_json_v1, parse_json_v1
 
@@ -70,9 +70,20 @@ class CalibratedModelError(ValueError):
     """Stable short reason; no evidence bytes or labels in error messages."""
 
 
+def _raise_opaque(reason: str) -> NoReturn:
+    try:
+        raise CalibratedModelError(reason) from None
+    except CalibratedModelError as error:
+        # An active exception can still become __context__ even with "from None".
+        # A bare re-raise preserves the cleared chain without attaching it again.
+        error.__context__ = None
+        error.__cause__ = None
+        raise
+
+
 def _check(condition: bool, reason: str) -> None:
     if not condition:
-        raise CalibratedModelError(reason)
+        _raise_opaque(reason)
 
 
 def _keys(value: Any, required: set[str], optional: frozenset[str] = frozenset()) -> dict[str, Any]:
@@ -343,8 +354,8 @@ def _compile(fields: Any, digest: str = "") -> UnifiedArtifact:
 def _canonical(value: object) -> bytes:
     try:
         return canonical_json_v1(value)
-    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
-        raise CalibratedModelError("invalid_canonical_json") from exc
+    except (ValueError, TypeError, RecursionError):
+        _raise_opaque("invalid_canonical_json")
 
 
 def parse_unsigned_artifact(mapping: dict[str, Any]) -> UnifiedArtifact:
@@ -456,25 +467,30 @@ def _verify_vectors(model: UnifiedArtifact, vectors: Any) -> None:
         _check(parity_vector(model, ids) == raw, "parity_vector_mismatch")
 
 
+def _read_artifact_file(path: Path) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(MAX_ARTIFACT_BYTES + 1)
+    except (OSError, ValueError):
+        _raise_opaque("model_file_unreadable")
+
+
+def _parse_artifact_json(raw: bytes) -> object:
+    try:
+        return parse_json_v1(raw.decode("utf-8", "strict"))
+    except (ValueError, TypeError, RecursionError):
+        _raise_opaque("invalid_canonical_json")
+
+
 def load_calibrated_weights(source: bytes | Path) -> UnifiedArtifact:
     """Authenticate canonical bytes and replay *all* engine parity tests before returning.
 
     A digest ensures integrity, not producer authenticity. Staged loading and
     serialization are deliberately kept separate from this production entry.
     """
-    if isinstance(source, Path):
-        try:
-            with source.open("rb") as stream:
-                raw = stream.read(MAX_ARTIFACT_BYTES + 1)
-        except (OSError, ValueError) as exc:
-            raise CalibratedModelError("model_file_unreadable") from exc
-    else:
-        raw = source
+    raw = _read_artifact_file(source) if isinstance(source, Path) else source
     _check(type(raw) is bytes and 0 < len(raw) <= MAX_ARTIFACT_BYTES, "artifact_size")
-    try:
-        parsed = parse_json_v1(raw.decode("utf-8", "strict"))
-    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
-        raise CalibratedModelError("invalid_canonical_json") from exc
+    parsed = _parse_artifact_json(raw)
     _check(_canonical(parsed) == raw, "noncanonical_bytes")
     data = _keys(parsed, _TOP | {"parity_test_vectors", "artifact_sha256"}, _SCOPE_FIELDS)
     digest = data.pop("artifact_sha256")
