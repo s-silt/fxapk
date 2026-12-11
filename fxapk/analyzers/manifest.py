@@ -181,14 +181,29 @@ class ManifestAnalyzer(BaseAnalyzer):
         # 研判提示（不阻断），写入 meta 并产 LOW observation Finding。
         self._annotate_suspicious(meta, rules, result)
 
-        if root is not None and not anomaly:
-            from fxapk.core.app_label_table import decode_application_labels
+        if root is not None and not anomaly and root.tag == "manifest" and root.get("package") == ctx.package_name:
+            from fxapk.core.app_label_table import decode_label_record, label_declaration
 
+            apps = root.findall("application")
+            declaration = ""
+            if len(apps) == 1:
+                # safe_fromstring retains XML prefixes; only honor the actual Android
+                # namespace, including a binding on the application itself.
+                app = apps[0]
+                namespace = "http://schemas.android.com/apk/res/android"
+                names = {**root.attrib, **app.attrib}
+                attributes = [value for key, value in app.attrib.items() if
+                              key == "{" + namespace + "}label" or (
+                                  key.endswith(":label") and names.get("xmlns:" + key[:-6]) == namespace
+                              )]
+                if len(attributes) == 1:
+                    declaration = label_declaration(attributes[0])
             try:
-                labels = decode_application_labels(getattr(ctx, "application_labels", None) or None)
+                record = decode_label_record(getattr(ctx, "application_label_record", None)) if declaration else None
             except ValueError:
-                labels = {}
-            if labels:
+                record = None
+            if record and record["declaration"] == declaration:
+                labels = record["labels"]
                 meta["app_labels"] = labels
                 meta["app_name"] = labels.get("default") or labels.get("manifest") or labels[sorted(labels)[0]]
 

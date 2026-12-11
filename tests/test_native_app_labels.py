@@ -219,15 +219,45 @@ def test_standard_parser_snapshot_contains_only_bounded_label_metadata(
     setattr(ctx, "declared_sizes", dict(ctx._declared_sizes))
     setattr(ctx, "hiddenapi_relaxation", {})
     wire = snapshot_to_dict(build_snapshot(ctx))
-    assert wire["application_labels"] == {"default": "Synthetic Cedar", "zh": "\u5408\u6210\u5546\u57ce"}
+    assert wire["application_labels"] == {
+        "declaration": "@0x7f010000", "labels": {"default": "Synthetic Cedar", "zh": "\u5408\u6210\u5546\u57ce"},
+    }
     assert "app_display_signals" not in wire
     result = ManifestAnalyzer().analyze(snapshot_from_dict(wire))
     assert result.meta["app_name"] == "Synthetic Cedar"
-    assert result.meta["app_labels"] == wire["application_labels"]
+    assert result.meta["app_labels"] == wire["application_labels"]["labels"]
 
     unknown = deepcopy(wire)
     unknown.pop("application_labels")
     assert "app_name" not in ManifestAnalyzer().analyze(snapshot_from_dict(unknown)).meta
+
+    for decl in ("", "Unrelated", "@0x7f010008"):
+        mismatched = deepcopy(wire)
+        mismatched["manifest_xml"] = (
+            f'<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="{_PACKAGE}">'
+            f'<application android:label="{decl}"/></manifest>'
+        )
+        assert "app_name" not in ManifestAnalyzer().analyze(snapshot_from_dict(mismatched)).meta
+
+    mismatched = deepcopy(wire)
+    mismatched["application_labels"] = {"declaration": "Claimed", "labels": {"manifest": "Claimed"}}
+    assert "app_name" not in ManifestAnalyzer().analyze(snapshot_from_dict(mismatched)).meta
+    valid_literal = (
+        f'<manifest xmlns:j="http://schemas.android.com/apk/res/android" package="{_PACKAGE}">'
+        '<application j:label="Claimed"/></manifest>'
+    )
+    mismatched["manifest_xml"] = valid_literal
+    assert ManifestAnalyzer().analyze(snapshot_from_dict(mismatched)).meta["app_name"] == "Claimed"
+    for xml in (valid_literal.replace("http://schemas.android.com/apk/res/android", "urn:untrusted"),
+                valid_literal.replace("j:label=", "label="),
+                valid_literal.replace("</manifest>", "<application/></manifest>"),
+                valid_literal.replace(_PACKAGE, "org.example.other")):
+        mismatched["manifest_xml"] = xml
+        assert "app_name" not in ManifestAnalyzer().analyze(snapshot_from_dict(mismatched)).meta
+    for decl, vals in (("@0x7f010000", {"manifest": "Unsafe"}), ("Claimed", {"manifest": "Other"})):
+        mismatched["application_labels"] = {"declaration": decl, "labels": vals}
+        with pytest.raises(ValueError, match="application_labels"):
+            snapshot_from_dict(mismatched)
 
     forged = deepcopy(wire)
     forged["application_labels"] = {"en": "Not a wire locale"}
@@ -266,7 +296,7 @@ def test_standard_label_lookup_respects_outer_read_budget(
         budget = _active_resource_budget("resources.arsc")
         assert budget is not None
         assert not budget.admit(None, 0, denied=True)
-        assert ctx.application_labels == {}
+        assert ctx.application_label_record is None
 
 
 def test_manifest_label_meta_ownership() -> None:

@@ -10,6 +10,7 @@ from struct import error as StructError, unpack_from
 from collections.abc import Iterator
 
 import unicodedata
+from typing import TypedDict
 
 TABLE_CAP = 32 << 20
 _MAX_TEXT = 96
@@ -227,3 +228,28 @@ def _short_text(raw: object) -> str:
         return ""
     text = " ".join(unicodedata.normalize("NFKC", raw).casefold().split())
     return text if 0 < len(text) <= _MAX_TEXT and not text.startswith(("@", "?")) else ""
+
+class LabelRecord(TypedDict):
+    declaration: str
+    labels: dict[str, str]
+
+
+def label_declaration(raw: object) -> str:
+    """Canonical declaration, not proof that a resource is actually readable."""
+    rid = re.fullmatch(r"@(?:0[xX])?([a-fA-F0-9]{8})", raw) if isinstance(raw, str) else None
+    return ("@0x" + rid[1].lower()) if rid else display_label(raw)
+
+
+def decode_label_record(raw: object) -> LabelRecord | None:
+    """A worker record binds a bounded value set to one manifest declaration."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"declaration", "labels"}:
+        raise ValueError("parser_invalid_response:application_labels")
+    decl = raw["declaration"]
+    if not isinstance(decl, str) or not decl or label_declaration(decl) != decl:
+        raise ValueError("parser_invalid_response:application_labels")
+    labels = decode_application_labels(raw["labels"])
+    if not labels or ("manifest" in labels if decl.startswith("@") else labels != {"manifest": decl}):
+        raise ValueError("parser_invalid_response:application_labels")
+    return {"declaration": decl, "labels": labels}

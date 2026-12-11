@@ -45,6 +45,7 @@ from fxapk.core.models import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from fxapk.core.app_label_table import LabelRecord
     from fxapk.core.snapshot import SnapshotContext
 
 
@@ -1116,56 +1117,57 @@ class ApkContext:
         return self._pkg_decision[1]
 
     @cached_property
-    def application_labels(self) -> dict[str, str]:
+    def application_label_record(self) -> LabelRecord | None:
         """Metadata-only Android label lookup for the standard report.
 
         Read only the selected string from the original resource table; never
         introduce the general ARSC/UI scan into the in-process default path.
         """
-        from fxapk.core.app_label_table import TABLE_CAP, direct_application_labels, display_label
+        from fxapk.core.app_label_table import TABLE_CAP, direct_application_labels, label_declaration
         from fxapk.core.appframework import _StaticMemberInventory, _bound_static_directory
 
         try:
             if not self.apk_validation_ok or self.manifest_anomaly:
-                return {}
+                return None
             package = self.package_name
             root = self._apk.get_android_manifest_xml()
             if root is None or not package or root.get("package") != package:
-                return {}
+                return None
             applications = root.findall("application")
             if len(applications) != 1:
-                return {}
+                return None
             label = applications[0].get("{http://schemas.android.com/apk/res/android}label", "")
-            literal = display_label(label)
-            if not literal and not re.fullmatch(r"@(?:0[xX])?[0-9a-fA-F]{8}", label):
-                return {}
+            decl = label_declaration(label)
+            if not decl:
+                return None
             # APK retains the byte view from this acquisition. Do not reopen
             # an unpinned source path or choose a rival ZIP entry.
             raw = self._apk.get_raw()
             if not isinstance(raw, bytes):
-                return {}
+                return None
             with io.BytesIO(raw) as stream:
                 _bound_static_directory(stream, raw)
                 with zipfile.ZipFile(stream) as archive:
                     inventory = _StaticMemberInventory(archive)
                     manifest = inventory.entries.get("AndroidManifest.xml")
                     if manifest is None:
-                        return {}
+                        return None
                     with archive.open(manifest):
                         pass  # Validate local header too, without another manifest decode.
-                    if literal:
-                        return {"manifest": literal}
+                    if not decl.startswith("@"):
+                        return {"declaration": decl, "labels": {"manifest": decl}}
                     budget = _active_resource_budget("resources.arsc") or _AnalyzerResourceBudget()
                     remaining = _OTHER_TOTAL_LIMIT_BYTES - max(budget.logical_bytes, budget.decode_bytes)
                     if remaining <= 0:
-                        return {}
+                        return None
                     data, _ = inventory.read(archive, {"resources.arsc": min(remaining, TABLE_CAP)})["resources.arsc"]
                     if data is None or not budget.admit(data, len(data)):
-                        return {}
-            return direct_application_labels(data, label, package)
+                        return None
+            labels = direct_application_labels(data, decl, package)
+            return {"declaration": decl, "labels": labels} if labels else None
         except Exception:  # noqa: BLE001 - optional bounded metadata, never log specimen text
             logger.debug("Native application label unavailable")
-            return {}
+            return None
 
     @cached_property
     def manifest_xml(self) -> str:

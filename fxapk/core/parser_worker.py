@@ -208,7 +208,7 @@ def _component_set_to_dict(components: ComponentSet) -> dict[str, list[dict[str,
 def snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
     components = snapshot.components()
     files = snapshot._files
-    labels = getattr(snapshot, "application_labels", None)
+    labels = getattr(snapshot, "application_label_record", None)
     return {
         "package_name": snapshot.package_name,
         "manifest_xml": snapshot.manifest_xml,
@@ -299,7 +299,7 @@ def _decode_components(value: object) -> ComponentSet:
 
 
 def snapshot_from_dict(value: object) -> Any:
-    from fxapk.core.app_label_table import decode_application_labels
+    from fxapk.core.app_label_table import decode_label_record
     from fxapk.core.snapshot import SnapshotContext
 
     raw = _require_dict(value, "snapshot")
@@ -421,7 +421,7 @@ def snapshot_from_dict(value: object) -> Any:
     return SnapshotContext(
         package_name=package_name,
         manifest_xml=manifest_xml,
-        application_labels=decode_application_labels(raw.get("application_labels")),
+        application_label_record=decode_label_record(raw.get("application_labels")),
         platform=platform,
         config=config,
         apk_path=apk_path,
