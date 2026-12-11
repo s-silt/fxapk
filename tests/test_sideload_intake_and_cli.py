@@ -994,15 +994,17 @@ def test_redteam3_m4_cli_handoff_binding_missing_sha_and_duplicate_keys(tmp_path
 def test_redteam3_m4_intake_dedup_load_errors_unembedded_and_cli_option(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    # P1-6: fxapk intake-fetch CLI exposes --sideload-signer-baseline.
-    import click
+    # P1-6: fxapk intake-fetch CLI exposes and forwards --sideload-signer-baseline.
     import typer.main
 
     click_app = typer.main.get_command(app)
-    assert isinstance(click_app, click.Group)
-    intake_cmd = click_app.commands["intake-fetch"]
+    commands_map = getattr(click_app, "commands", None)
+    assert isinstance(commands_map, dict) and "intake-fetch" in commands_map
+    intake_cmd = commands_map["intake-fetch"]
     assert "--sideload-signer-baseline" in {
-        opt for param in intake_cmd.params for opt in param.opts
+        opt
+        for param in getattr(intake_cmd, "params", ())
+        for opt in getattr(param, "opts", ())
     }
     runner = CliRunner()
     help_res = runner.invoke(
