@@ -104,6 +104,7 @@ class ManifestAnalyzer(BaseAnalyzer):
         'min_sdk': 'record',
         'network_security_config': 'signal',
         'package_name': 'signal',
+        'service_capabilities': 'record',
         'suspicious_version_hits': 'signal',
         'suspicious_version_name': 'signal',
         'target_sdk': 'signal',
@@ -282,6 +283,25 @@ class ManifestAnalyzer(BaseAnalyzer):
             if markers:
                 meta["xposed_module"] = True
                 meta["xposed_markers"] = sorted(set(markers))
+
+        # 扫全部 <application> 下的 <service>（防多 <application> 诱饵遮蔽）。
+        service_caps: set[str] = set()
+        for app_elem in root.findall("application"):
+            for svc in app_elem.findall("service"):
+                perm = (_android_attr(svc, "permission") or "").strip()
+                if perm == "android.permission.BIND_VPN_SERVICE":
+                    service_caps.add("vpn_service")
+                elif perm == "android.permission.BIND_ACCESSIBILITY_SERVICE":
+                    service_caps.add("accessibility_service")
+                for flt in svc.findall("intent-filter"):
+                    for act in flt.findall("action"):
+                        act_name = (_android_attr(act, "name") or "").strip()
+                        if act_name == "android.net.VpnService":
+                            service_caps.add("vpn_service")
+                        elif act_name == "android.accessibilityservice.AccessibilityService":
+                            service_caps.add("accessibility_service")
+        if service_caps:
+            meta["service_capabilities"] = sorted(service_caps)
 
     # ------------------------------------------------------------------
     # Finding 生成
