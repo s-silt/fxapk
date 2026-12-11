@@ -163,6 +163,36 @@ def test_invalid_exporter_value_is_not_chained(operation: str) -> None:
 
 
 @pytest.mark.parametrize(
+    ("operation", "reason"),
+    (
+        ("path", "model_file_unreadable"),
+        ("wire", "invalid_canonical_json"),
+        ("parse", "invalid_canonical_json"),
+        ("seal", "invalid_canonical_json"),
+        ("schema", "invalid_fields"),
+    ),
+)
+def test_fixed_artifact_error_does_not_chain_active_caller_error(
+    operation: str, reason: str, tmp_path: Path
+) -> None:
+    marker = "inert-active-caller-error-marker"
+    invalid = {"model_version": "\x00"}
+    failed = {
+        "path": lambda: load_calibrated_weights(tmp_path / "absent-model"),
+        "wire": lambda: load_calibrated_weights(b"{"),
+        "parse": lambda: parse_unsigned_artifact(invalid),
+        "seal": lambda: seal_artifact(invalid),
+        "schema": lambda: load_calibrated_weights(b"{}"),
+    }
+    with pytest.raises(CalibratedModelError) as caught:
+        try:
+            raise FileNotFoundError(marker)
+        except FileNotFoundError:
+            failed[operation]()
+    _assert_opaque_error(caught.value, reason, marker)
+
+
+@pytest.mark.parametrize(
     "field",
     [
         "expected_primary_score_bp",

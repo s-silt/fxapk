@@ -154,9 +154,15 @@ def test_receipt_policy_must_not_reclassify_harmless_or_neutral_flags():
 
 def test_proof_preserves_opaque_model_load_error(tmp_path: Path) -> None:
     marker = "inert-proof-source-marker"
+    caller_marker = "inert-proof-previous-error-marker"
     with pytest.raises(CalibratedModelError, match="^model_file_unreadable$") as caught:
-        certify(tmp_path / marker)
-    assert marker not in "".join(traceback.format_exception(caught.value))
+        try:
+            raise FileNotFoundError(caller_marker)
+        except FileNotFoundError:
+            certify(tmp_path / marker)
+    rendered = "".join(traceback.format_exception(caught.value))
+    assert marker not in rendered
+    assert caller_marker not in rendered
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
 

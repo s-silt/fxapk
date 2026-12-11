@@ -15,7 +15,7 @@ from dataclasses import field as dataclass_field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, NoReturn
 
 from fxapk.core.recognition_codec import canonical_json_v1, parse_json_v1
 
@@ -70,9 +70,20 @@ class CalibratedModelError(ValueError):
     """Stable short reason; no evidence bytes or labels in error messages."""
 
 
+def _raise_opaque(reason: str) -> NoReturn:
+    try:
+        raise CalibratedModelError(reason) from None
+    except CalibratedModelError as error:
+        # An active exception can still become __context__ even with "from None".
+        # A bare re-raise preserves the cleared chain without attaching it again.
+        error.__context__ = None
+        error.__cause__ = None
+        raise
+
+
 def _check(condition: bool, reason: str) -> None:
     if not condition:
-        raise CalibratedModelError(reason)
+        _raise_opaque(reason)
 
 
 def _keys(value: Any, required: set[str], optional: frozenset[str] = frozenset()) -> dict[str, Any]:
@@ -344,9 +355,7 @@ def _canonical(value: object) -> bytes:
     try:
         return canonical_json_v1(value)
     except (ValueError, TypeError, RecursionError):
-        pass
-    # Raise after leaving the handler: suppressing display alone still retains __context__.
-    raise CalibratedModelError("invalid_canonical_json") from None
+        _raise_opaque("invalid_canonical_json")
 
 
 def parse_unsigned_artifact(mapping: dict[str, Any]) -> UnifiedArtifact:
@@ -463,16 +472,14 @@ def _read_artifact_file(path: Path) -> bytes:
         with path.open("rb") as stream:
             return stream.read(MAX_ARTIFACT_BYTES + 1)
     except (OSError, ValueError):
-        pass
-    raise CalibratedModelError("model_file_unreadable") from None
+        _raise_opaque("model_file_unreadable")
 
 
 def _parse_artifact_json(raw: bytes) -> object:
     try:
         return parse_json_v1(raw.decode("utf-8", "strict"))
     except (ValueError, TypeError, RecursionError):
-        pass
-    raise CalibratedModelError("invalid_canonical_json") from None
+        _raise_opaque("invalid_canonical_json")
 
 
 def load_calibrated_weights(source: bytes | Path) -> UnifiedArtifact:
