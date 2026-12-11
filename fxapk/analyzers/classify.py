@@ -9,7 +9,7 @@
   域名/SDK」翻译成「这是哪类盘 → 该向谁调什么证据」。
 - **零重复抠取**：信号全部从 report 现成的 ``meta``（permissions/dangerous_matched、
   sdks、payment_keywords/crypto_addresses、contacts 等）、``leads``（is_c2）、
-  ``endpoints``（路径特征）、``findings``（文案）里取，绝不重新扫 dex。
+  ``endpoints``（路径特征）、检材原词里取，绝不重新扫 dex。
 - **误判对冲**：加权累计过阈值才定类；多类竞争取最高分 + 保留 runner_up；证据不足显式
   标「未定」，绝不硬判（马甲包文案混淆 / 多业务混合是真实风险，宁标未定勿硬判）。
 - **绝不抛 / 绝不 print**：整体 try/except 兜底，分类失败时 report 原样返回。
@@ -37,6 +37,7 @@ from fxapk.core._rd6_classifier import (
     load_calibrated_weights,
     load_default_calibrated_weights,
     repack_guard_blocks_vector,
+    report_artifact_corpus,
 )
 from fxapk.core.models import Evidence, EvidenceScope, Lead, LeadCategory
 from fxapk.core.registry import load_rules
@@ -232,7 +233,7 @@ class _SignalView:
 
     perms: set[str] = field(default_factory=set)  # 权限短名（大写）
     paths_text: str = ""  # endpoint.value 拼接（小写），供 path 子串匹配
-    corpus: str = ""  # 文案语料（finding 标题+描述 / lead.value / version_name / contacts 文本）
+    corpus: str = ""  # 检材原词，不含发现标题、规则说明或分析员备注。
     sdks_text: str = ""  # sdks 列表拼接（小写）
     payment_kw_text: str = ""  # payment_keywords 拼接（小写）
     contact_kinds: set[str] = field(default_factory=set)  # contacts 命中的 kind
@@ -260,9 +261,9 @@ def _build_signal_view(report: "Report") -> _SignalView:
     except Exception:
         logger.exception("[classify] 端点路径信号抽取失败，按空处理")
 
-    # 3) 文案语料：finding 标题/描述 + lead.value + version_name + 端点 value。
+    # 3) 文案语料只收检材原词，不把分析器说明算回证据。
     try:
-        view.corpus = _build_corpus(report, meta)
+        view.corpus = report_artifact_corpus(report)
     except Exception:
         logger.exception("[classify] 文案语料抽取失败，按空处理")
 
@@ -323,41 +324,6 @@ def _collect_perms(meta: dict[str, Any]) -> set[str]:
     return perms
 
 
-def _build_corpus(report: "Report", meta: dict[str, Any]) -> str:
-    """拼文案语料（小写）：finding 标题/描述 + lead.value + version_name + 端点 value。
-
-    全部来自 report 现成产出，绝不重新扫 dex。
-    """
-    parts: list[str] = []
-
-    for finding in getattr(report, "findings", None) or []:
-        parts.append(str(getattr(finding, "title", "") or ""))
-        parts.append(str(getattr(finding, "description", "") or ""))
-
-    for lead in getattr(report, "leads", None) or []:
-        parts.append(str(getattr(lead, "value", "") or ""))
-        parts.append(str(getattr(lead, "notes", "") or ""))
-
-    # 弱资金关键词（提现/充值/收银台/钱包余额等 strong=false）命中后只记入
-    # meta["payment_keywords"]（规则名）、不再产 Lead，但其规则名仍是分类 text_any
-    # （如投资理财/杀猪盘的 提现/充值/钱包）的有效文案信号源——并入语料，避免「砍弱 Lead」
-    # 连带砍掉分类的文案信号导致漏判。
-    for kw in _as_str_list(meta.get("payment_keywords")):
-        parts.append(kw)
-
-    vname = meta.get("version_name")
-    if isinstance(vname, str):
-        parts.append(vname)
-    aname = meta.get("uni_app_name")
-    if isinstance(aname, str):
-        parts.append(aname)
-
-    for ep in getattr(report, "endpoints", None) or []:
-        parts.append(str(getattr(ep, "value", "") or ""))
-
-    return " ".join(parts).lower()
-
-
 # ---------------------------------------------------------------------------
 # 打分
 # ---------------------------------------------------------------------------
@@ -397,7 +363,7 @@ def _match_signal(sig: _Signal, view: _SignalView) -> _Hit | None:
         return None
     if sig.text_any:
         if _contains_any(view.corpus, sig.text_any):
-            return _Hit(sig.weight, sig.desc, source="findings/leads")
+            return _Hit(sig.weight, sig.desc, source="specimen_text")
         return None
     if sig.sdk_any:
         if _contains_any(view.sdks_text, sig.sdk_any):

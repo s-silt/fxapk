@@ -78,6 +78,7 @@ from fxapk.core.models import (
     Lead,
     LeadCategory,
 )
+from fxapk.core.rd6_text_boundaries import strip_warning_clauses
 from fxapk.core.registry import BaseAnalyzer, load_rules
 
 if TYPE_CHECKING:
@@ -162,6 +163,7 @@ class _SdkHit:
 @dataclass
 class _KeywordHit:
     rule: _KeywordRule
+    matched_literals: list[str] = field(default_factory=list)
     evidences: list[Evidence] = field(default_factory=list)
     matched_patterns: list[str] = field(default_factory=list)
 
@@ -178,6 +180,7 @@ class PaymentAnalyzer(BaseAnalyzer):
         'dex_scanned': 'coverage',
         'dex_strings_truncated': 'coverage',
         'payment_keywords': 'signal',
+        'payment_matched_literals': 'signal',
         'payment_sdks': 'record',
     }
     meta_keys = frozenset(meta_key_categories)
@@ -249,6 +252,9 @@ class PaymentAnalyzer(BaseAnalyzer):
 
         result.meta["payment_sdks"] = [h.rule.name for h in sdk_hits]
         result.meta["payment_keywords"] = [h.rule.name for h in kw_hits]
+        result.meta["payment_matched_literals"] = list(dict.fromkeys(
+            term for hit in kw_hits for term in hit.matched_literals
+        ))[:128]
         result.meta["crypto_addresses"] = [lead.value for lead in crypto_leads]
 
         if sdk_hits or kw_hits:
@@ -362,6 +368,14 @@ class PaymentAnalyzer(BaseAnalyzer):
                     Evidence(source=source, location=location, snippet=snippet)
                 )
                 hit.matched_patterns.append(pattern)
+                # Keep only catalogued literal values, never arbitrary regex captures.
+                # Omit a long/truncated input rather than infer the boundaries of a warning.
+                if len(text) <= 512 and 0 < m.end() - m.start() <= 128:
+                    observed = m.group()
+                    if (observed.casefold() == pattern.casefold() or observed.lower() in {
+                        "usdt", "erc20", "erc-20", "trc20", "trc-20", "tron",
+                    }) and observed in strip_warning_clauses(text):
+                        hit.matched_literals.append(observed)
                 break  # 同一 pattern 命中一次即可
             if len(hit.evidences) >= _MAX_EVIDENCES:
                 break
