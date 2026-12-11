@@ -5,14 +5,7 @@
 
 from __future__ import annotations
 
-from typing import cast
-
-import pytest
-
 from fxapk.analyzers.wallet_secret import WalletSecretAnalyzer
-from fxapk.core import walletsecret
-from fxapk.core._public_wallet_vectors import PUBLIC_TEST_VECTOR_FINGERPRINTS, is_public_test_vector
-from fxapk.core.context import AnalysisContext
 from fxapk.core.models import Confidence, LeadCategory
 
 # 标准 BIP-39 测试向量（合法 12 词，9 个互异词 → 过 2/3 互异度护栏）。
@@ -41,15 +34,18 @@ class _Ctx:
 
 
 def _leads(ctx: _Ctx):
-    return WalletSecretAnalyzer().analyze(cast(AnalysisContext, ctx)).leads
+    return WalletSecretAnalyzer().analyze(ctx).leads
 
 
-def test_public_conformance_vector_does_not_become_case_evidence() -> None:
-    assert walletsecret.find_mnemonics(_M12)  # This is a valid, published test vector.
-    assert is_public_test_vector("mnemonic", "  " + _M12.upper() + "  ")
-    assert not is_public_test_vector("wif", _M12)
-    assert sum(map(len, PUBLIC_TEST_VECTOR_FINGERPRINTS.values())) == 41
-    assert _leads(_Ctx(dex=[f"backup seed = {_M12} ;"])) == []
+def test_mnemonic_detected_high() -> None:
+    leads = _leads(_Ctx(dex=[f"backup seed = {_M12} ;"]))
+    assert len(leads) == 1
+    lead = leads[0]
+    assert lead.category is LeadCategory.WALLET_SECRET
+    assert lead.value == _M12
+    assert lead.confidence is Confidence.HIGH
+    assert lead.advice == "建议调证"
+    assert lead.evidence_to_obtain  # 非空
 
 
 def test_random_words_no_lead() -> None:
@@ -81,7 +77,7 @@ def test_evm_privkey_requires_context() -> None:
     assert _leads(_Ctx(dex=[f"sha256 digest {pk} done"])) == []
 
 
-def test_resource_public_vector_excluded() -> None:
+def test_resource_scan_detects_mnemonic() -> None:
     ctx = _Ctx(
         files=["assets/www/config.js", "res/raw/icon.png"],
         contents={
@@ -90,7 +86,8 @@ def test_resource_public_vector_excluded() -> None:
         },
     )
     leads = _leads(ctx)
-    assert not leads
+    assert len(leads) == 1
+    assert leads[0].source_refs[0].source == "resource"
 
 
 def test_embedded_wordlist_asset_no_false_mnemonic() -> None:
@@ -102,15 +99,11 @@ def test_embedded_wordlist_asset_no_false_mnemonic() -> None:
     assert _leads(_Ctx(dex=[wordlist_text])) == []
 
 
-def test_dedup_non_catalogue_observation_across_sources(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Use an inert parser result (not a credential); actual checksum parsing has separate tests.
-    monkeypatch.setattr(walletsecret, "find_mnemonics",
-                        lambda text: [walletsecret.WalletSecret("mnemonic", "fixture marker")])
-    ctx = _Ctx(dex=["fixture marker"], files=["assets/x.json"],
-               contents={"assets/x.json": b'{"m":"fixture marker"}'})
+def test_dedup_same_secret_across_sources() -> None:
+    ctx = _Ctx(
+        dex=[f"a={_M12}", f"b={_M12}"],
+        files=["assets/x.json"],
+        contents={"assets/x.json": f'{{"m":"{_M12}"}}'.encode()},
+    )
     leads = _leads(ctx)
-    assert len(leads) == 1
-    assert leads[0].category is LeadCategory.WALLET_SECRET
-    assert leads[0].confidence is Confidence.HIGH
-    assert leads[0].advice == "建议调证"
-    assert leads[0].evidence_to_obtain
+    assert len(leads) == 1  # 同助记词跨来源仅一条

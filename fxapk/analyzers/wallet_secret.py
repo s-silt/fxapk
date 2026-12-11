@@ -20,7 +20,6 @@ from fxapk.analyzers._common import (
     truncate,
 )
 from fxapk.core import walletsecret
-from fxapk.core._public_wallet_vectors import is_public_test_vector
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Lead, LeadCategory
 from fxapk.core.registry import BaseAnalyzer
 
@@ -93,8 +92,6 @@ class WalletSecretAnalyzer(BaseAnalyzer):
                 result.meta["wallet_secret_budget_exhausted"] = value
 
         for value, (kind, source, location) in sorted(hits.items()):
-            if is_public_test_vector(kind, value):
-                continue  # Public conformance fixtures are not sample-specific findings.
             try:
                 result.leads.append(self._build_lead(value, kind, source, location))
             except Exception:
@@ -102,7 +99,7 @@ class WalletSecretAnalyzer(BaseAnalyzer):
 
         result.meta["wallet_secret_count"] = len(result.leads)
         if result.leads:
-            kinds = sorted({hits[lead.value][0] for lead in result.leads})
+            kinds = sorted({k for k, _s, _l in hits.values()})
             logger.info("[%s] 命中钱包凭据 %d 条（%s）", self.name, len(result.leads), "、".join(kinds))
         return result
 
