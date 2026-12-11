@@ -35,3 +35,22 @@ def strip_warning_clauses(text: str) -> str:
             continue
         kept.append(clause)
     return " ".join(kept)
+
+
+def clean_occurrence(text: str, start: int, end: int, *, complete: bool) -> bool:
+    """Require both boundaries of this particular short clause, not a distant clean copy."""
+    lo, hi = max(0, end - 512), min(len(text), start + 512)
+    if not lo <= start < end <= hi:
+        return False
+    left = None
+    for boundary in _RE_CLAUSE_SPLIT.finditer(text, lo, start):
+        left = boundary.end()
+    if left is None:
+        if lo != 0:
+            return False
+        left = 0
+    right = _RE_CLAUSE_SPLIT.search(text, end, hi)
+    if right is None and (not complete or hi != len(text)):
+        return False
+    stop = right.start() if right else hi
+    return stop - left <= 512 and not WARNING_RE.search(text, left, stop)

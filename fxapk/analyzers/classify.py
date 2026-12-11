@@ -96,6 +96,7 @@ class _Hit:
     weight: float
     desc: str
     source: str
+    witness: Evidence | None = None
 
 
 @dataclass
@@ -234,6 +235,7 @@ class _SignalView:
     perms: set[str] = field(default_factory=set)  # 权限短名（大写）
     paths_text: str = ""  # endpoint.value 拼接（小写），供 path 子串匹配
     corpus: str = ""  # 检材原词，不含发现标题、规则说明或分析员备注。
+    payment_refs: list[Evidence] = field(default_factory=list)
     sdks_text: str = ""  # sdks 列表拼接（小写）
     payment_kw_text: str = ""  # payment_keywords 拼接（小写）
     contact_kinds: set[str] = field(default_factory=set)  # contacts 命中的 kind
@@ -263,7 +265,7 @@ def _build_signal_view(report: "Report") -> _SignalView:
 
     # 3) 文案语料只收检材原词，不把分析器说明算回证据。
     try:
-        view.corpus = report_artifact_corpus(report)
+        view.corpus = report_artifact_corpus(report, payment_refs=view.payment_refs)
     except Exception:
         logger.exception("[classify] 文案语料抽取失败，按空处理")
 
@@ -363,7 +365,9 @@ def _match_signal(sig: _Signal, view: _SignalView) -> _Hit | None:
         return None
     if sig.text_any:
         if _contains_any(view.corpus, sig.text_any):
-            return _Hit(sig.weight, sig.desc, source="specimen_text")
+            witness = next((ref for ref in view.payment_refs
+                            if _contains_any(ref.snippet.lower(), sig.text_any)), None)
+            return _Hit(sig.weight, sig.desc, source="specimen_text", witness=witness)
         return None
     if sig.sdk_any:
         if _contains_any(view.sdks_text, sig.sdk_any):
@@ -490,7 +494,7 @@ def _append_investigation_lead(report: "Report", best: _Score) -> None:
         # 显式保留每条命中及其来源，使 report round-trip 后的 scope
         # 闸不会把一个正常 producer 产出的调证 Lead 当成 legacy 无证据。
         source_refs=[
-            Evidence(
+            hit.witness or Evidence(
                 source="analysis-derived",
                 location=hit.source,
                 snippet=hit.desc,

@@ -176,8 +176,8 @@ SIGNAL_KEYS_OUTSIDE_EVIDENCE_CONTRACT = frozenset({
     "crypto_recipe", "dangerous_matched", "debuggable", "deeplinks", "dex_string_pool",
     "firebase_project_id", "hardening_structural", "is_hardened", "native_config_channel",
     "native_obfuscation", "network_security_config", "package_name", "packed", "packer",
-    # Matched specimen words feed classification; the literal list is not an independent
-    # evidentiary output. Strong payment rules emit their own leads with source references.
+    # Located payment words are classifier inputs (not independent payment leads).
+    # A deciding text signal carries its member/position into the derived classification lead.
     "payment_keywords", "payment_matched_literals", "permissions", "repack_identity", "sdks",
     "sign_sha256",
     "sign_subject", "target_sdk", "telegram_bot_tokens", "uni_app_name", "uni_appid",

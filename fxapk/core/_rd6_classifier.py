@@ -1391,7 +1391,30 @@ def _located_lead_literal(lead: object) -> str:
     return ""
 
 
-def report_artifact_corpus(report: object) -> str:
+def _payment_literal_evidence(item: object) -> Evidence | None:
+    # Unlocated legacy strings and malformed metadata cannot provide case evidence.
+    if not isinstance(item, dict):
+        return None
+    term, source, member = item.get("term"), item.get("source"), item.get("member")
+    pos = item.get("char_offset")
+    if (not isinstance(term, str) or not 0 < len(term) <= 128 or not isinstance(member, str)
+            or not 0 < len(member) <= 512 or not isinstance(source, str) or source not in {"resource", "dex"}
+            or type(pos) is not int or not 0 <= pos < 2**31
+            or any(x in {"", ".", ".."} for x in member.split("/"))
+            or "\\" in member or ":" in member or any(ord(c) < 32 for c in member)):
+        return None
+    locator: dict[str, str | int] = {"char_offset": pos, "offset_unit": "decoded-text-codepoint"}
+    if source == "dex":
+        base = item.get("string_data_offset")
+        if type(base) is not int or not 0 <= base < 2**31:
+            return None
+        locator["string_data_offset"] = base
+        locator["offset_unit"] = "decoded-dex-string-codepoint"
+    return Evidence(source, member, term, provenance={"extractor": "payment-literal-v1", "member_path": member},
+                    locator=locator)
+
+
+def report_artifact_corpus(report: object, *, payment_refs: list[Evidence] | None = None) -> str:
     """Collect only specimen-derived text, never rule labels, analyst notes or finding prose."""
     meta = _safe_field(report, "meta")
     parts: list[str] = []
@@ -1403,9 +1426,12 @@ def report_artifact_corpus(report: object) -> str:
     for value in (meta.get("uni_app_name"), meta.get("version_name")):
         if isinstance(value, str) and len(value) <= 256 and not value.startswith("@"):
             remaining = _append_bounded(parts, remaining, value, 256)
-    for term in _safe_iter(meta.get("payment_matched_literals"), max_items=MAX_PAYMENT_KEYWORDS):
-        if isinstance(term, str) and 0 < len(term) <= 128:
-            remaining = _append_bounded(parts, remaining, term, 128)
+    for item in _safe_iter(meta.get("payment_matched_literals"), max_items=MAX_PAYMENT_KEYWORDS):
+        ref = _payment_literal_evidence(item)
+        if ref and remaining >= len(ref.snippet) and ref.snippet == _strip_anti_fraud_warning_clauses(ref.snippet):
+            remaining = _append_bounded(parts, remaining, ref.snippet, 128)
+            if payment_refs is not None:
+                payment_refs.append(ref)
     for lead in _safe_iter(_safe_field(report, "leads"), max_items=MAX_LEADS):
         if remaining <= 0:
             break

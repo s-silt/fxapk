@@ -5,6 +5,7 @@ from fxapk.analyzers.classify import _build_signal_view, classify_app
 from fxapk.analyzers.payment import PaymentAnalyzer
 from fxapk.core._rd6_classifier import extract_signal_feature_dict, report_artifact_corpus
 from fxapk.core.models import Endpoint, Evidence, Finding, Lead, LeadCategory, Report, Severity
+from fxapk.core.observations import DexStringRecord
 from fxapk.core.report_io import report_from_dict
 from fxapk.report.json import to_dict
 from tests.conftest import FakeContext
@@ -47,26 +48,74 @@ def test_literal_label_path_and_located_lead_survive() -> None:
         assert extract_signal_feature_dict(r)["text_task_rebate"] == 1
 
 
-def test_payment_producer_supplies_literals_not_rule_labels() -> None:
+def _resource_report(text: str) -> Report:
     r = _report()
-    observed = PaymentAnalyzer().analyze(FakeContext(dex_strings=["USDT"]))
+    observed = PaymentAnalyzer().analyze(FakeContext(files={"assets/ui.txt": text.encode()}))
     r.meta.update(observed.meta)
     r.leads.extend(observed.leads)
-    assert observed.meta["payment_matched_literals"] == ["USDT"]
-    assert report_artifact_corpus(r) == "usdt"
-    assert PaymentAnalyzer().analyze(FakeContext(dex_strings=["谨防 USDT"])).meta["payment_matched_literals"] == []
+    r.endpoints.append(Endpoint("https://example.test/deposit", "url"))
+    return r
+
+
+def test_payment_producer_supplies_literals_not_rule_labels() -> None:
+    r = _resource_report("USDT")
+    assert r.meta["payment_matched_literals"] == [
+        {"term": "USDT", "source": "resource", "member": "assets/ui.txt", "char_offset": 0}]
+    assert report_artifact_corpus(r) == "usdt /deposit"
+    assert _resource_report("谨防 USDT").meta["payment_matched_literals"] == []
 
 
 def test_weak_payment_literal_is_classification_input_not_independent_evidence() -> None:
     r = _report()
-    observed = PaymentAnalyzer().analyze(FakeContext(dex_strings=["topup"]))
-    assert observed.meta["payment_matched_literals"] == ["topup"]
+    observed = PaymentAnalyzer().analyze(FakeContext(files={"assets/ui.txt": b"topup"}))
+    assert observed.meta["payment_matched_literals"][0]["term"] == "topup"
     assert not observed.leads and not observed.findings and not observed.endpoints
     r.meta.update(observed.meta)
     classify_app(r)
     assert report_artifact_corpus(r) == "topup"
     assert r.meta["app_classification"]["type"] == "未定"
     assert not r.leads
+
+
+def test_late_clean_clause_binds_just_that_occurrence_after_report_roundtrip() -> None:
+    text = "x" * 800 + "。谨防 充值。入口：充值。"
+    r = report_from_dict(to_dict(_resource_report(text)))
+    classify_app(r)
+    assert r.meta["app_classification"]["type"] == "杀猪盘"
+    restored = report_from_dict(to_dict(r))
+    reference, = [ref for ref in restored.leads[-1].source_refs if ref.source == "resource"]
+    assert reference.snippet == "充值"
+    assert reference.location == reference.provenance["member_path"] == "assets/ui.txt"
+    assert reference.locator == {"char_offset": text.rindex("充值"), "offset_unit": "decoded-text-codepoint"}
+
+
+def test_warning_only_truncated_tail_and_unlocated_labels_never_unlock_text(monkeypatch) -> None:
+    from fxapk.analyzers import payment
+    text = "intro。充值谨防。"
+    monkeypatch.setattr(payment, "_MAX_RESOURCE_BYTES", len("intro。充值".encode()))
+    r = _resource_report(text)
+    assert not r.meta["payment_matched_literals"]
+    r.meta["payment_matched_literals"] = ["充值", {"term": "充值", "source": "resource", "member": "a"}]
+    classify_app(r)
+    assert "充值" not in report_artifact_corpus(r)
+    assert r.meta["app_classification"]["type"] == "未定"
+
+
+def test_warning_first_dex_record_never_hides_or_lends_its_position_to_later_valid_match() -> None:
+    class Located(FakeContext):
+        def dex_string_records(self):
+            return (DexStringRecord(value, {"source_kind": "main", "member_path": "classes.dex"},
+                     {"byte_offset": off, "offset_unit": "dex-bytes"})
+                    for value, off in zip(self.dex_strings(), (100, 200)))
+
+    for ss, offset in [(["谨防 USDT", "USDT"], 200), (["USDT", "谨防 USDT"], 100)]:
+        obs = PaymentAnalyzer().analyze(Located(files={"classes.dex": b""}, dex_strings=ss))
+        receipt, = obs.meta["payment_matched_literals"]
+        assert receipt == {"term": "USDT", "source": "dex", "member": "classes.dex",
+                           "char_offset": 0, "string_data_offset": offset}
+        assert obs.leads[0].source_refs[0].location == ss[0]  # historical first hit is unchanged
+    unlocated = PaymentAnalyzer().analyze(FakeContext(dex_strings=["USDT"]))
+    assert unlocated.leads and not unlocated.meta["payment_matched_literals"]
 
 
 def test_new_native_display_label_does_not_expand_the_frozen_v1_inputs() -> None:
