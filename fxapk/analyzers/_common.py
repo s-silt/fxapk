@@ -266,7 +266,6 @@ def collect_text_resource_corpus(
     max_files: int,
     max_bytes: int,
     is_text: Callable[[str], bool],
-    complete_paths: set[str] | None = None,
 ) -> list[tuple[str, str, str]]:
     """有界读取文本资源并构造 ``[("resource", path, text), ...]`` 语料。绝不抛。"""
     corpus: list[tuple[str, str, str]] = []
@@ -293,8 +292,6 @@ def collect_text_resource_corpus(
             logger.exception("[%s] 解码资源失败，跳过：%s", analyzer_name, path)
             continue
         scanned += 1
-        if complete_paths is not None and len(raw) <= max_bytes:
-            complete_paths.add(path)
         corpus.append(("resource", path, text))
     return corpus
 

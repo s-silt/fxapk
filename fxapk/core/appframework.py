@@ -26,8 +26,6 @@ import hashlib
 import io
 import logging
 import struct
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, BinaryIO, Mapping, cast
@@ -399,47 +397,26 @@ class _StaticMemberInventory:
         return result
 
 
-@contextmanager
-def _verified_static_archive(ctx: AnalysisContext) -> Iterator[ZipFile]:
-    """Share the bounded, hash-bound ZIP view for member identity and byte reads."""
-    path = ctx.apk_path
-    expected = getattr(ctx, "sample_sha256", "")
-    if not path or "::" in path or not isinstance(expected, str) or len(expected) != 64:
-        raise ArchiveError("archive_identity_unverified")
-    raw = read_reference(path, MAX_STATIC_APK_BYTES)
-    if hashlib.sha256(raw).hexdigest() != expected:
-        raise ArchiveError("archive_identity_unverified")
-    with io.BytesIO(raw) as stream:
-        _bound_static_directory(stream, raw)
-        with ZipFile(stream) as archive:
-            yield archive
-
-
-def unique_static_members(ctx: AnalysisContext) -> frozenset[str]:
-    """Exact non-conflicting original file names, without decompression.
-
-    The parser's name list can already have lost duplicates and raw spellings.
-    """
-    try:
-        with _verified_static_archive(ctx) as archive:
-            return frozenset(_StaticMemberInventory(archive).entries)
-    except _ZIP_READ_ERRORS:
-        logger.debug("Original ZIP member identity unavailable")
-        return frozenset()
-
-
 def read_static_markers(ctx: AnalysisContext, caps: Mapping[str, int]) -> dict[str, _MemberRead]:
     """Read selected original ZIP members from one bounded, hash-bound immutable copy."""
     if not caps:
         return {}
     status = "unreadable"
-    try:
-        with _verified_static_archive(ctx) as archive:
-            return _StaticMemberInventory(archive).read(archive, caps)
-    except _ZIP_READ_ERRORS as exc:
-        if str(exc) == "input_byte_budget" or (
-            isinstance(exc, ArchiveError) and str(exc) == "archive_directory_budget"
-        ):
-            status = "over_budget"
-        logger.debug("Could not read verified framework APK", exc_info=True)
+    path = ctx.apk_path
+    expected = getattr(ctx, "sample_sha256", "")
+    # This API accepts only the local APK, not evidence archive member references.
+    if path and "::" not in path and isinstance(expected, str) and len(expected) == 64:
+        try:
+            raw = read_reference(path, MAX_STATIC_APK_BYTES)
+            if hashlib.sha256(raw).hexdigest() == expected:
+                with io.BytesIO(raw) as stream:
+                    _bound_static_directory(stream, raw)
+                    with ZipFile(stream) as archive:
+                        return _StaticMemberInventory(archive).read(archive, caps)
+        except _ZIP_READ_ERRORS as exc:
+            if str(exc) == "input_byte_budget" or (
+                isinstance(exc, ArchiveError) and str(exc) == "archive_directory_budget"
+            ):
+                status = "over_budget"
+            logger.debug("Could not read verified framework APK", exc_info=True)
     return dict.fromkeys(caps, (None, status))

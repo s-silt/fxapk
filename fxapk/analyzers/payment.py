@@ -25,8 +25,6 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
-from functools import cache
-from itertools import islice
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -73,7 +71,6 @@ from fxapk.analyzers._common import (
     truncate as _truncate_shared,
 )
 from fxapk.core import chainaddr
-from fxapk.core.appframework import unique_static_members
 from fxapk.core.models import (
     AnalyzerResult,
     Confidence,
@@ -81,9 +78,6 @@ from fxapk.core.models import (
     Lead,
     LeadCategory,
 )
-from fxapk.core.context import iter_dex_records
-from fxapk.core.observations import DexStringRecord
-from fxapk.core.rd6_text_boundaries import clean_occurrence
 from fxapk.core.registry import BaseAnalyzer, load_rules
 
 if TYPE_CHECKING:
@@ -92,7 +86,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # 关键字匹配器类型：text -> re.Match|None（正则）或子串替身。
-_Matcher = Callable[[str, int], "re.Match[str] | None"]
+_Matcher = Callable[[str], "re.Match | None"]
 
 _RULES_NAME = "payment"
 
@@ -114,9 +108,6 @@ _MAX_RESOURCE_BYTES = 512 * 1024
 # 单条 Lead 最多保留的证据条数（防止刷屏）。
 _MAX_EVIDENCES = 6
 _SNIPPET_MAX = 160
-# Later clean occurrences remain eligible within this work allowance; a very
-# repetitive warning string can exhaust it before a subsequent clean occurrence.
-_MAX_LITERAL_CHECKS_PER_PATTERN = 128
 
 
 @dataclass
@@ -171,7 +162,6 @@ class _SdkHit:
 @dataclass
 class _KeywordHit:
     rule: _KeywordRule
-    matched_literals: list[dict[str, str | int]] = field(default_factory=list)
     evidences: list[Evidence] = field(default_factory=list)
     matched_patterns: list[str] = field(default_factory=list)
 
@@ -188,7 +178,6 @@ class PaymentAnalyzer(BaseAnalyzer):
         'dex_scanned': 'coverage',
         'dex_strings_truncated': 'coverage',
         'payment_keywords': 'signal',
-        'payment_matched_literals': 'signal',
         'payment_sdks': 'record',
     }
     meta_keys = frozenset(meta_key_categories)
@@ -210,21 +199,7 @@ class PaymentAnalyzer(BaseAnalyzer):
         dex_ok, dex_strings = self._collect_dex_strings(ctx, result)
         result.meta["dex_scanned"] = dex_ok
         # 关键字匹配的语料：dex 字符串 + 文本资源（带来源标注）。
-        complete_paths: set[str] = set()
-        corpus = self._build_corpus(ctx, dex_strings, file_paths, complete_paths)
-
-        @cache
-        def verified_members() -> frozenset[str]:
-            # Only a candidate word needs the independent archive inventory.
-            return unique_static_members(ctx)
-
-        records: list[DexStringRecord] = []
-        if callable(getattr(ctx, "dex_string_records", None)):
-            try:
-                records = [r for r in islice(iter_dex_records(ctx), _MAX_DEX_STRINGS) if r.value]
-            except Exception:
-                # The ordinary payment observations do not depend on physical DEX locators.
-                logger.warning("[%s] DEX occurrence positions unavailable", self.name)
+        corpus = self._build_corpus(ctx, dex_strings, file_paths)
         # 预筛用的小写副本（每条语料 lower 一次，供所有规则复用，避免重复 lower）。
         # 仅对纯 ASCII 文本生成预筛串：ASCII 大小写折叠与 re.IGNORECASE 完全一致，子串
         # 预筛既必要又充分；含非 ASCII 字符的文本置 None → 跳过预筛、直接跑正则，避免
@@ -251,7 +226,7 @@ class PaymentAnalyzer(BaseAnalyzer):
             if rule.category == "wallet_address":
                 continue
             try:
-                hit = self._match_keyword(rule, corpus, corpus_lower, verified_members, complete_paths, records)
+                hit = self._match_keyword(rule, corpus, corpus_lower)
             except Exception:
                 logger.exception("[%s] 资金关键字规则匹配失败，跳过：%s", self.name, rule.name)
                 continue
@@ -274,11 +249,6 @@ class PaymentAnalyzer(BaseAnalyzer):
 
         result.meta["payment_sdks"] = [h.rule.name for h in sdk_hits]
         result.meta["payment_keywords"] = [h.rule.name for h in kw_hits]
-        literals: dict[str, dict[str, str | int]] = {}
-        for hit in kw_hits:
-            for receipt in hit.matched_literals:
-                literals.setdefault(str(receipt["term"]).casefold(), receipt)
-        result.meta["payment_matched_literals"] = list(literals.values())[:64]
         result.meta["crypto_addresses"] = [lead.value for lead in crypto_leads]
 
         if sdk_hits or kw_hits:
@@ -314,7 +284,6 @@ class PaymentAnalyzer(BaseAnalyzer):
         ctx: "AnalysisContext",
         dex_strings: list[str],
         file_paths: list[str],
-        complete_paths: set[str],
     ) -> list[tuple[str, str, str]]:
         """构造关键字匹配语料：[(source, location, text)]。
 
@@ -332,7 +301,6 @@ class PaymentAnalyzer(BaseAnalyzer):
                 max_files=_MAX_RESOURCE_FILES,
                 max_bytes=_MAX_RESOURCE_BYTES,
                 is_text=self._is_text_resource,
-                complete_paths=complete_paths,
             )
         )
         return corpus
@@ -375,15 +343,10 @@ class PaymentAnalyzer(BaseAnalyzer):
         rule: _KeywordRule,
         corpus: list[tuple[str, str, str]],
         corpus_lower: list[str | None],
-        verified_members: Callable[[], frozenset[str]],
-        complete_paths: set[str],
-        records: list[DexStringRecord],
     ) -> _KeywordHit:
         hit = _KeywordHit(rule=rule)
         # 用预编译 matcher（避免每次 analyze 重复 re.compile）；保持 patterns 顺序。
         for pattern, (matcher, prefilter) in zip(rule.patterns, rule.compiled):
-            historical_hit = False
-            checks_left = _MAX_LITERAL_CHECKS_PER_PATTERN
             for idx, (source, location, text) in enumerate(corpus):
                 # 廉价子串预筛：prefilter 是该 pattern 命中的必要且充分字面量时，
                 # 不含即必不命中，跳过正则；prefilter 为 None（pattern 非纯 ASCII 字面量）
@@ -391,45 +354,15 @@ class PaymentAnalyzer(BaseAnalyzer):
                 cl = corpus_lower[idx]
                 if prefilter is not None and cl is not None and prefilter not in cl:
                     continue
-                m = matcher(text, 0)
+                m = matcher(text)
                 if m is None:
                     continue
-                if not historical_hit:
-                    # Existing Payment leads continue to describe their original first hit.
-                    hit.evidences.append(Evidence(source=source, location=location,
-                                                  snippet=_snippet_around(text, m)))
-                    hit.matched_patterns.append(pattern)
-                    historical_hit = True
-                found = False
-                while m is not None and checks_left:
-                    checks_left -= 1
-                    start, end = m.span()
-                    observed = text[start:end] if 0 < end - start <= 128 else ""
-                    if observed and (observed.casefold() == pattern.casefold() or observed.lower() in {
-                        "usdt", "erc20", "erc-20", "trc20", "trc-20", "tron",
-                    }) and clean_occurrence(text, start, end, complete=source == "dex" or location in complete_paths):
-                        receipt: dict[str, str | int] = {"term": observed, "source": source, "char_offset": start}
-                        member = location if source == "resource" else ""
-                        if source == "dex" and idx < len(records):
-                            record = records[idx]
-                            provenance = record.provenance if isinstance(record.provenance, dict) else {}
-                            locator = record.locator if isinstance(record.locator, dict) else {}
-                            offset = locator.get("byte_offset")
-                            if (record.value == text and provenance.get("source_kind") == "main"
-                                    and locator.get("offset_unit") == "dex-bytes"
-                                    and type(offset) is int and offset >= 0):
-                                member = provenance.get("member_path", "")
-                                receipt["string_data_offset"] = offset
-                        if isinstance(member, str) and 0 < len(member) <= 512 and member in verified_members():
-                            receipt["member"] = member
-                            hit.matched_literals.append(receipt)
-                            found = True
-                            break
-                    if end >= len(text) or not checks_left:
-                        break
-                    m = matcher(text, max(start + 1, end))
-                if found or not checks_left:
-                    break
+                snippet = _snippet_around(text, m)
+                hit.evidences.append(
+                    Evidence(source=source, location=location, snippet=snippet)
+                )
+                hit.matched_patterns.append(pattern)
+                break  # 同一 pattern 命中一次即可
             if len(hit.evidences) >= _MAX_EVIDENCES:
                 break
         _trim_evidences(hit.evidences)
@@ -680,18 +613,45 @@ def _prefilter_literal(pattern: str) -> str | None:
     return None
 
 
-def _compile_matcher(pattern: str) -> _Matcher:
+def _compile_matcher(pattern: str):
+    """把规则 pattern 编成匹配函数 text -> re.Match|None。
+
+    优先按正则编译（大小写不敏感）；编译失败回退为大小写不敏感子串匹配。
+    """
     try:
         rx = re.compile(pattern, re.IGNORECASE)
     except re.error:
-        logger.debug("Invalid payment regex; using literal fallback")
-        literal_rx = re.compile(re.escape(pattern.lower()))
+        logger.debug("支付关键字非合法正则，按子串匹配：%r", pattern)
+        needle = pattern.lower()
 
-        def literal(text: str, pos: int = 0) -> re.Match[str] | None:
-            return literal_rx.search(text.lower(), pos)
+        def _sub(text: str) -> re.Match | None:
+            idx = text.lower().find(needle)
+            if idx < 0:
+                return None
+            return _Span(idx, idx + len(needle))  # type: ignore[return-value]
 
-        return literal
-    return rx.search
+        return _sub
+
+    def _rx(text: str) -> re.Match | None:
+        return rx.search(text)
+
+    return _rx
+
+
+class _Span:
+    """子串匹配的轻量 Match 替身，提供 start()/end()。"""
+
+    __slots__ = ("_s", "_e")
+
+    def __init__(self, start: int, end: int) -> None:
+        self._s = start
+        self._e = end
+
+    def start(self) -> int:
+        return self._s
+
+    def end(self) -> int:
+        return self._e
 
 
 def _trim_evidences(evidences: list[Evidence]) -> None:

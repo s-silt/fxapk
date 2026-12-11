@@ -24,8 +24,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, NoReturn
 
-from fxapk.core.models import Evidence, EvidenceScope, Lead
-from fxapk.core.rd6_text_boundaries import strip_warning_clauses as _strip_anti_fraud_warning_clauses
 from fxapk.core.recognition_codec import canonical_json_v1, parse_json_v1
 from fxapk.core.recognition_contract import CanonicalCodecError
 
@@ -183,6 +181,22 @@ _NON_PACKER_VALUES: frozenset[str] = frozenset(
 _RE_PRIOR_CLASSIFIER_HITS: re.Pattern[str] = re.compile(
     r"（命中信号[:：][^）\n]{0,512}）|命中信号[:：][^\s。；;\n]{0,512}"
 )
+_ANTI_FRAUD_WARNING_MARKERS: tuple[str, ...] = (
+    "反诈",
+    "防诈",
+    "警惕",
+    "提醒",
+    "防范",
+    "防骗",
+    "谨防",
+    "勿信",
+    "教育宣传",
+    "案例警示",
+)
+_RE_ANTI_FRAUD_MARKER: re.Pattern[str] = re.compile(
+    "|".join(re.escape(m) for m in _ANTI_FRAUD_WARNING_MARKERS)
+)
+_RE_CLAUSE_SPLIT: re.Pattern[str] = re.compile(r"[。！？!?；;\n]+")
 _VIEW_DISCRIMINATOR_KEYS: tuple[str, ...] = (
     "perms",
     "paths_text",
@@ -677,6 +691,22 @@ def _strip_prior_classifier_corpus(corpus: str) -> str:
     if "命中信号" in cleaned:
         cleaned = _RE_PRIOR_CLASSIFIER_HITS.sub(" ", cleaned)
     return cleaned
+
+
+def _strip_anti_fraud_warning_clauses(text: str) -> str:
+    """Drop sentence/clause spans containing anti-fraud or educational warning markers."""
+    if not text or _RE_ANTI_FRAUD_MARKER.search(text) is None:
+        return text
+    af_search = _RE_ANTI_FRAUD_MARKER.search
+    kept: list[str] = []
+    for raw_clause in _RE_CLAUSE_SPLIT.split(text):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        if af_search(clause) is not None:
+            continue
+        kept.append(clause)
+    return " ".join(kept)
 
 
 def _scan_path_mask(paths: str) -> int:
@@ -1364,89 +1394,6 @@ def _extract_repack_verdict(raw_repack: object) -> str:
     return "unknown"
 
 
-def _located_lead_literal(lead: object) -> str:
-    """A lead value can itself be a generated label; require an independent literal.
-
-    Only admit exact original endpoint-extractor snippets with an explicit member
-    and position. Generic Evidence.snippet, locations, analyst prose, historical
-    labels and previous classifier leads are not raw artifact text. Untyped
-    lead dictionaries are withheld until the report_from_dict adapter restores
-    their explicit evidence scope, provenance and locator.
-    """
-    if not isinstance(lead, Lead) or not isinstance(lead.value, str) or not 0 < len(lead.value) <= MAX_ITEM_CHARS:
-        return ""
-    for ref in _safe_iter(lead.source_refs, max_items=MAX_SOURCE_REFS_PER_LEAD):
-        if (not isinstance(ref, Evidence) or ref.scope is not EvidenceScope.CASE_EVIDENCE
-                or ref.source not in {"resource", "dex", "native", "manifest"}
-                or ref.suspicions or not isinstance(ref.snippet, str) or ref.snippet != lead.value
-                or not isinstance(ref.provenance, dict) or not isinstance(ref.locator, dict)
-                or ref.provenance.get("extractor") != "endpoints-v1"
-                or not isinstance(ref.provenance.get("member_path"), str) or not ref.provenance["member_path"]):
-            continue
-        unit = ref.locator.get("offset_unit")
-        key = "byte_offset" if unit == "byte" else "char_offset" if unit == "decoded-text-codepoint" else None
-        if key and type(ref.locator.get(key)) is int and ref.locator[key] >= 0:
-            # Endpoint values are not a license to mine query/fragment metadata.
-            return _extract_url_path_bounded(lead.value)
-    return ""
-
-
-def _payment_literal_evidence(item: object) -> Evidence | None:
-    # Unlocated legacy strings and malformed metadata cannot provide case evidence.
-    if not isinstance(item, dict):
-        return None
-    term, source, member = item.get("term"), item.get("source"), item.get("member")
-    pos = item.get("char_offset")
-    if (not isinstance(term, str) or not 0 < len(term) <= 128 or not isinstance(member, str)
-            or not 0 < len(member) <= 512 or not isinstance(source, str) or source not in {"resource", "dex"}
-            or type(pos) is not int or not 0 <= pos < 2**31
-            or any(x in {"", ".", ".."} for x in member.split("/"))
-            or "\\" in member or ":" in member or any(ord(c) < 32 for c in member)):
-        return None
-    locator: dict[str, str | int] = {"char_offset": pos, "offset_unit": "decoded-text-codepoint"}
-    if source == "dex":
-        base = item.get("string_data_offset")
-        if type(base) is not int or not 0 <= base < 2**31:
-            return None
-        locator["string_data_offset"] = base
-        locator["offset_unit"] = "decoded-dex-string-codepoint"
-    return Evidence(source, member, term, provenance={"extractor": "payment-literal-v1", "member_path": member},
-                    locator=locator)
-
-
-def report_artifact_corpus(report: object, *, payment_refs: list[Evidence] | None = None) -> str:
-    """Collect only specimen-derived text, never rule labels, analyst notes or finding prose."""
-    meta = _safe_field(report, "meta")
-    parts: list[str] = []
-    remaining = MAX_CORPUS_CHARS
-    # Keep the frozen default model on its existing name fields. The new native
-    # label in report metadata is not a new repack-guard unlock or score input.
-    if not isinstance(meta, dict):
-        meta = {}
-    for value in (meta.get("uni_app_name"), meta.get("version_name")):
-        if isinstance(value, str) and len(value) <= 256 and not value.startswith("@"):
-            remaining = _append_bounded(parts, remaining, value, 256)
-    for item in _safe_iter(meta.get("payment_matched_literals"), max_items=MAX_PAYMENT_KEYWORDS):
-        ref = _payment_literal_evidence(item)
-        if ref and remaining >= len(ref.snippet) and ref.snippet == _strip_anti_fraud_warning_clauses(ref.snippet):
-            remaining = _append_bounded(parts, remaining, ref.snippet, 128)
-            if payment_refs is not None:
-                payment_refs.append(ref)
-    for lead in _safe_iter(_safe_field(report, "leads"), max_items=MAX_LEADS):
-        if remaining <= 0:
-            break
-        if not _is_prior_classifier_lead(lead) and not _lead_has_downgrades(lead):
-            remaining = _append_bounded(parts, remaining, _located_lead_literal(lead), MAX_ITEM_CHARS)
-    ep_budget = min(remaining, MAX_ENDPOINT_CORPUS_CHARS)
-    for ep in _safe_iter(_safe_field(report, "endpoints"), max_items=MAX_ENDPOINTS):
-        if ep_budget <= 0:
-            break
-        value = _safe_field(ep, "value")
-        if isinstance(value, str) and _safe_field(ep, "kind") == "url":
-            ep_budget = _append_bounded(parts, ep_budget, _extract_url_path_bounded(value), MAX_ENDPOINT_CHARS)
-    return " ".join(parts).lower()
-
-
 def _build_signal_fields(
     report_or_view: Any,
     *,
@@ -1565,6 +1512,7 @@ def _build_signal_fields(
         else:
             raw_meta = _safe_field(report_or_view, "meta", None)
             endpoints = _safe_iter(_safe_field(report_or_view, "endpoints", None), max_items=MAX_ENDPOINTS)
+            findings = _safe_iter(_safe_field(report_or_view, "findings", None), max_items=MAX_FINDINGS)
             leads = _safe_iter(_safe_field(report_or_view, "leads", None), max_items=MAX_LEADS)
 
             perms_set: set[str] = set()
@@ -1584,7 +1532,9 @@ def _build_signal_fields(
                     perms_set.add(short.upper())
 
             ep_path_parts: list[str] = []
+            ep_corpus_parts: list[str] = []
             rem_paths = MAX_PATHS_CHARS
+            rem_ep_c_init = MAX_ENDPOINT_CORPUS_CHARS
             for ep in endpoints:
                 val = ep.get("value") if isinstance(ep, dict) else _safe_field(ep, "value", None)
                 if isinstance(val, str) and val:
@@ -1595,8 +1545,25 @@ def _build_signal_fields(
                             if bounded:
                                 ep_path_parts.append(bounded)
                                 rem_paths -= len(bounded) + 1
+                    if rem_ep_c_init > 0:
+                        ep_slice = val[:MAX_ENDPOINT_CHARS]
+                        ep_corpus_parts.append(ep_slice[:rem_ep_c_init])
+                        rem_ep_c_init -= len(ep_slice) + 1
             paths_lower = " ".join(ep_path_parts).lower() if ep_path_parts else ""
             path_mask = _scan_path_mask(paths_lower)
+
+            corpus_parts: list[str] = []
+            rem_corpus = MAX_CORPUS_CHARS
+            for finding in findings:
+                f_title = (
+                    finding.get("title")
+                    if isinstance(finding, dict)
+                    else _safe_field(finding, "title", None)
+                )
+                # A Finding description/recommendation is explanatory prose.
+                rem_corpus = _append_bounded(corpus_parts, rem_corpus, f_title, MAX_ITEM_CHARS)
+                if rem_corpus <= 0:
+                    break
 
             c2_present = False
             rt_c2_present = False
@@ -1604,6 +1571,14 @@ def _build_signal_fields(
             for lead in leads:
                 if _is_prior_classifier_lead(lead):
                     continue
+                if rem_corpus > 0:
+                    l_val = (
+                        lead.get("value")
+                        if isinstance(lead, dict)
+                        else _safe_field(lead, "value", None)
+                    )
+                    # Advice or template notes are not additional observations.
+                    rem_corpus = _append_bounded(corpus_parts, rem_corpus, l_val, MAX_ITEM_CHARS)
                 if not (rt_c2_present and rt_implant_attr):
                     if _lead_is_c2(lead):
                         c2_present = True
@@ -1618,7 +1593,28 @@ def _build_signal_fields(
                 max_items=MAX_PAYMENT_KEYWORDS,
                 max_item_chars=128,
             )
-            corpus = report_artifact_corpus(report_or_view)
+            for kw in payment_kws:
+                if rem_corpus <= 0:
+                    break
+                chunk = kw[: min(128, rem_corpus)]
+                corpus_parts.append(chunk)
+                rem_corpus -= len(chunk) + 1
+
+            rem_corpus = _append_bounded(
+                corpus_parts, rem_corpus, _safe_map_get(raw_meta, "version_name"), 256
+            )
+            rem_corpus = _append_bounded(
+                corpus_parts, rem_corpus, _safe_map_get(raw_meta, "uni_app_name"), 256
+            )
+            rem_ep_c = min(MAX_ENDPOINT_CORPUS_CHARS, rem_corpus)
+            for ep_val in ep_corpus_parts:
+                if rem_ep_c <= 0:
+                    break
+                chunk = ep_val[: min(MAX_ENDPOINT_CHARS, rem_ep_c)]
+                corpus_parts.append(chunk)
+                rem_ep_c -= len(chunk) + 1
+
+            corpus = " ".join(corpus_parts).lower()
             sdks_list = _as_str_list(
                 _safe_map_get(raw_meta, "sdks"), max_items=MAX_SDKS, max_item_chars=128
             )
