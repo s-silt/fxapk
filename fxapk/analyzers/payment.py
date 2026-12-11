@@ -24,8 +24,8 @@ from __future__ import annotations
 
 import logging
 import re
-from collections import Counter
 from collections.abc import Callable
+from functools import cache
 from itertools import islice
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -73,6 +73,7 @@ from fxapk.analyzers._common import (
     truncate as _truncate_shared,
 )
 from fxapk.core import chainaddr
+from fxapk.core.appframework import unique_static_members
 from fxapk.core.models import (
     AnalyzerResult,
     Confidence,
@@ -113,6 +114,8 @@ _MAX_RESOURCE_BYTES = 512 * 1024
 # 单条 Lead 最多保留的证据条数（防止刷屏）。
 _MAX_EVIDENCES = 6
 _SNIPPET_MAX = 160
+# Later clean occurrences remain eligible within this work allowance; a very
+# repetitive warning string can exhaust it before a subsequent clean occurrence.
 _MAX_LITERAL_CHECKS_PER_PATTERN = 128
 
 
@@ -209,7 +212,12 @@ class PaymentAnalyzer(BaseAnalyzer):
         # 关键字匹配的语料：dex 字符串 + 文本资源（带来源标注）。
         complete_paths: set[str] = set()
         corpus = self._build_corpus(ctx, dex_strings, file_paths, complete_paths)
-        member_counts = Counter(file_paths)
+
+        @cache
+        def verified_members() -> frozenset[str]:
+            # Only a candidate word needs the independent archive inventory.
+            return unique_static_members(ctx)
+
         records: list[DexStringRecord] = []
         if callable(getattr(ctx, "dex_string_records", None)):
             try:
@@ -243,7 +251,7 @@ class PaymentAnalyzer(BaseAnalyzer):
             if rule.category == "wallet_address":
                 continue
             try:
-                hit = self._match_keyword(rule, corpus, corpus_lower, member_counts, complete_paths, records)
+                hit = self._match_keyword(rule, corpus, corpus_lower, verified_members, complete_paths, records)
             except Exception:
                 logger.exception("[%s] 资金关键字规则匹配失败，跳过：%s", self.name, rule.name)
                 continue
@@ -367,7 +375,7 @@ class PaymentAnalyzer(BaseAnalyzer):
         rule: _KeywordRule,
         corpus: list[tuple[str, str, str]],
         corpus_lower: list[str | None],
-        member_counts: Counter[str],
+        verified_members: Callable[[], frozenset[str]],
         complete_paths: set[str],
         records: list[DexStringRecord],
     ) -> _KeywordHit:
@@ -412,7 +420,7 @@ class PaymentAnalyzer(BaseAnalyzer):
                                     and type(offset) is int and offset >= 0):
                                 member = provenance.get("member_path", "")
                                 receipt["string_data_offset"] = offset
-                        if isinstance(member, str) and 0 < len(member) <= 512 and member_counts[member] == 1:
+                        if isinstance(member, str) and 0 < len(member) <= 512 and member in verified_members():
                             receipt["member"] = member
                             hit.matched_literals.append(receipt)
                             found = True
