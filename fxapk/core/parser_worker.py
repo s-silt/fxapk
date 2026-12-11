@@ -208,9 +208,11 @@ def _component_set_to_dict(components: ComponentSet) -> dict[str, list[dict[str,
 def snapshot_to_dict(snapshot: Any) -> dict[str, Any]:
     components = snapshot.components()
     files = snapshot._files
+    labels = getattr(snapshot, "application_labels", None)
     return {
         "package_name": snapshot.package_name,
         "manifest_xml": snapshot.manifest_xml,
+        **({"application_labels": labels} if labels else {}),
         "platform": snapshot.platform,
         "config": asdict(snapshot.config),
         "apk_path": snapshot.apk_path,
@@ -297,6 +299,7 @@ def _decode_components(value: object) -> ComponentSet:
 
 
 def snapshot_from_dict(value: object) -> Any:
+    from fxapk.core.app_label_table import decode_application_labels
     from fxapk.core.snapshot import SnapshotContext
 
     raw = _require_dict(value, "snapshot")
@@ -310,7 +313,7 @@ def snapshot_from_dict(value: object) -> Any:
         "declared_sizes", "hiddenapi_relaxation",
     }
     # Optional for payloads that predate decode-cost replay / bounded capture receipts.
-    if set(raw) - {"prefetch_decode_overhead", "bounded_capture_failures"} != required:
+    if set(raw) - {"prefetch_decode_overhead", "bounded_capture_failures", "application_labels"} != required:
         raise ValueError("parser_invalid_response:snapshot_fields")
     config = _config_from_request(raw["config"])
     package_name = _require_string(raw["package_name"], "package_name")
@@ -418,6 +421,7 @@ def snapshot_from_dict(value: object) -> Any:
     return SnapshotContext(
         package_name=package_name,
         manifest_xml=manifest_xml,
+        application_labels=decode_application_labels(raw.get("application_labels")),
         platform=platform,
         config=config,
         apk_path=apk_path,

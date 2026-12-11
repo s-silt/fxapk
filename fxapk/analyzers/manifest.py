@@ -96,6 +96,8 @@ class ManifestAnalyzer(BaseAnalyzer):
     name = "manifest"
     meta_key_categories = {
         'allow_backup': 'signal',
+        'app_labels': 'record',
+        'app_name': 'record',
         'debuggable': 'signal',
         'manifest_anomaly': 'signal',
         'manifest_parse_reason': 'coverage',
@@ -178,6 +180,17 @@ class ManifestAnalyzer(BaseAnalyzer):
 
         # 研判提示（不阻断），写入 meta 并产 LOW observation Finding。
         self._annotate_suspicious(meta, rules, result)
+
+        if root is not None and not anomaly:
+            from fxapk.core.app_label_table import decode_application_labels
+
+            try:
+                labels = decode_application_labels(getattr(ctx, "application_labels", None) or None)
+            except ValueError:
+                labels = {}
+            if labels:
+                meta["app_labels"] = labels
+                meta["app_name"] = labels.get("default") or labels.get("manifest") or labels[sorted(labels)[0]]
 
         result.meta = meta
         return result
