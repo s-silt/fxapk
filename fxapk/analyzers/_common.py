@@ -764,7 +764,7 @@ def collect_app_so_string_blobs(
     return blobs
 
 
-def present_tokens(tokens: set[str], strings: list[str]) -> set[str]:
+def present_tokens(tokens: set[str], strings: Iterable[str]) -> set[str]:
     """一次扫描收集 ``strings`` 中按**标识符边界**出现的 token 集合。
 
     性能：替代「每 token 各自全量扫」（O(串×token)）为「合并正则单遍扫」（O(串)）。用标识符边界

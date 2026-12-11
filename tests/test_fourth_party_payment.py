@@ -4,15 +4,18 @@
 infra.classify_domain（离线纯函数）：自有灰产网关 → 建议调证、已知基础设施 / 私网 → 排除。
 
 判定回顾：
-  - 强档 = 同段文本既有支付网关 URL 又有跑分 / 代收代付中文关键词，且 host 建议调证 → HIGH·建议调证。
+  - 强档只保留同一 URL 局部命中的专属业务词，通用商户词不升档。
   - 弱档 = 仅端点或仅关键词 → MEDIUM·待核。
   - FP 排除 = 正规支付 SDK / 网关（alipay/wechat/unionpay/stripe…）、已知基础设施、私网。
 """
 
 from __future__ import annotations
 
+from typing import cast
+
 from fxapk.analyzers.fourth_party_payment import FourthPartyPaymentAnalyzer
 from fxapk.core import infra
+from fxapk.core.context import AnalysisContext
 from fxapk.core.models import Confidence, LeadCategory
 from fxapk.report.letters import build_letters
 
@@ -41,7 +44,7 @@ class _Ctx:
 
 
 def _leads(ctx: _Ctx):
-    return FourthPartyPaymentAnalyzer().analyze(ctx).leads
+    return FourthPartyPaymentAnalyzer().analyze(cast(AnalysisContext, ctx)).leads
 
 
 def test_endpoint_plus_keyword_is_high() -> None:
@@ -57,14 +60,15 @@ def test_endpoint_plus_keyword_is_high() -> None:
     assert lead.advice == infra.ADVICE_INVESTIGATE
 
 
-def test_daifu_subdomain_endpoint_high() -> None:
+def test_daifu_subdomain_with_generic_merchant_words_stays_review() -> None:
     # host 以 daifu. 开头本身命中 FPP-HOST 支付网关子域名（= 端点特征），
-    # 同行又有「代收代付」关键词，host 建议调证 → 强档 HIGH·建议调证。
+    # 代收代付是通用商户词，不足以确认跑分。
     leads = _leads(_Ctx(dex=["代收代付通道 https://daifu.evilgw.com/home/index"]))
     assert len(leads) == 1
     assert leads[0].value == "daifu.evilgw.com"
-    assert leads[0].confidence is Confidence.HIGH  # daifu. 子域名命中端点 + 关键词 → 强档
-    assert leads[0].advice == infra.ADVICE_INVESTIGATE
+    assert leads[0].confidence is Confidence.MEDIUM
+    assert leads[0].advice == infra.ADVICE_REVIEW
+    assert leads[0].source_refs[0].provenance["payment_keyword_tier"] == "generic_payment_indicator"
 
 
 def test_keyword_only_no_endpoint_is_review() -> None:
@@ -199,9 +203,10 @@ def test_h5_near_keyword_and_endpoint_same_host_high() -> None:
 
 def test_strong_lead_is_letter_ready() -> None:
     # 强档线索须可直接套打调证函：where_to_request 为真实受文机关 + evidence_to_obtain 非空 + 建议调证。
-    leads = _leads(
-        _Ctx(dex=["代收代付 https://pay.evilgw.com/api/pay/notify?mch_id=8801"])
-    )
+    from unittest.mock import patch
+
+    with patch.object(infra, "classify_domain", return_value=(infra.ADVICE_INVESTIGATE, "test")):
+        leads = _leads(_Ctx(dex=["担保跑分 https://gateway.example/api/pay/notify"]))
     lead = leads[0]
     assert lead.advice == infra.ADVICE_INVESTIGATE
     assert lead.evidence_to_obtain  # 非空
@@ -229,3 +234,55 @@ def test_strong_lead_is_letter_ready() -> None:
     drafts = build_letters(report)
     assert len(drafts) == 1
     assert drafts[0]["category"] == "FOURTH_PARTY_PAYMENT"
+
+
+def test_known_generic_cashier_and_separate_member_do_not_promote() -> None:
+    from unittest.mock import patch
+
+    # Reserved domains; model an investigable host without contacting anything.
+    with patch.object(infra, "classify_domain", return_value=(infra.ADVICE_INVESTIGATE, "test")):
+        leads = _leads(_Ctx(files=["assets/checkout.txt", "assets/other.txt"], contents={
+            "assets/checkout.txt": "聚合支付 / 商户进件 https://gateway.example/api/pay".encode(),
+            "assets/other.txt": "跑分平台 https://different.example/help".encode(),
+        }))
+    lead = next(ld for ld in leads if ld.value == "gateway.example")
+    assert lead.confidence is Confidence.MEDIUM
+    assert lead.advice == infra.ADVICE_REVIEW
+
+
+def test_warning_and_two_neighboring_urls_do_not_promote() -> None:
+    from unittest.mock import patch
+
+    with patch.object(infra, "classify_domain", return_value=(infra.ADVICE_INVESTIGATE, "test")):
+        for text in (
+            "反诈提示：谨防跑分平台 https://gateway.example/api/pay",
+            "https://gateway.example/api/pay 介绍跑分平台 https://other.example/help",
+            "https://gateway.example/api/pay?note=跑分平台",
+            "设备跑分 https://gateway.example/api/pay",
+            "识别跑分平台骗局 https://gateway.example/api/pay",
+        ):
+            leads = _leads(_Ctx(dex=[text]))
+            assert leads and all(ld.confidence is not Confidence.HIGH for ld in leads)
+
+
+def test_only_same_local_observation_supplies_high_tier_and_location() -> None:
+    from unittest.mock import patch
+
+    with patch.object(infra, "classify_domain", return_value=(infra.ADVICE_INVESTIGATE, "test")):
+        files = {"assets/merchant.txt": "聚合支付 https://gateway.example/api/pay",
+                 "assets/settlement.txt": "收U承兑商 https://gateway.example/api/pay/notify"}
+        leads = _leads(_Ctx(files=list(files), contents={k: v.encode() for k, v in files.items()}))
+    assert len(leads) == 1 and leads[0].confidence is Confidence.HIGH
+    ref = leads[0].source_refs[0]
+    assert ref.location == "assets/settlement.txt"
+    assert ref.provenance == {"payment_keyword_tier": "specific_runner_or_otc_indicator"}
+
+
+def test_two_members_for_one_host_cannot_be_joined_to_high() -> None:
+    from unittest.mock import patch
+
+    with patch.object(infra, "classify_domain", return_value=(infra.ADVICE_INVESTIGATE, "test")):
+        files = {"assets/shop.txt": "聚合支付 https://shop.example/api/pay",
+                 "assets/quote.txt": "跑分平台 https://shop.example/help"}
+        leads = _leads(_Ctx(files=list(files), contents={k: v.encode() for k, v in files.items()}))
+    assert len(leads) == 1 and leads[0].confidence is Confidence.MEDIUM

@@ -1,24 +1,9 @@
-"""fourth_party_payment 分析器：识别**四方支付 / 跑分 / 代收代付 / 二清聚合支付平台**线索。
+"""Offline detection of candidate payment gateways.
 
-payment.py 只覆盖约 20 家主流第三方支付 SDK / 资金关键字；而四方支付（聚合在三方之上、
-为商户做"代收代付 / 跑分 / D0-T0 结算"的灰产收单平台）往往没有标准 SDK 指纹，只在代码 /
-H5 里露出**支付网关 URL + 中文跑分黑话**。本分析器补这块盲区：从 dex 字符串与文本资源里
-抽**带 host 的支付网关 URL**，再叠加"跑分 / 代收代付 / 聚合支付 / 商户进件 / D0 结算"等
-中文强关键词，按 host 聚合产出 FOURTH_PARTY_PAYMENT 线索，直击资金流重建。
-
-判定（宁缺毋滥，FP 风险高的弱信号默认只「待核」）：
-  - **强档**：同一 host 上既命中支付网关 URL（``/pay/notify``、``/api/pay``、含
-    ``mch_id`` / ``merchantNo`` / ``payKey`` 配对的网关地址），又出现明确跑分 / 代收代付 /
-    聚合支付中文关键词，且该 host 经 ``infra.classify_domain`` 研判为「建议调证」
-    → HIGH·建议调证。
-  - **弱档**：仅命中支付端点、或仅命中中文关键词（缺另一半）→ MEDIUM·待核。
-  - **FP 收敛**：排除已知正规支付 SDK / 网关（支付宝 alipay、微信支付 wechat/tenpay、
-    银联 unionpay、Stripe、PayPal、Adyen 等）——这些不是四方 / 跑分；中文关键词用组合 +
-    词边界，避免"支付"单字泛滥。host 命中 ``infra`` 已知基础设施 / 私网亦排除。
-
-约束：只用 AnalysisContext 公开接口（dex_strings / list_files / read_file），规则数据化
-（rules/fourth_party_payment.yaml + load_rules），正则一律字符类 / 定长替换、无嵌套量词
-（线性、无 ReDoS），单点异常 try/except + logging，不静默 pass、不炸 analyze，全程 type hints。
+Merchant onboarding, gateway paths and settlement words also occur in ordinary
+commerce. Only evidence already meeting the existing gateway/domain criteria
+AND a nearby, specific runner/OTC marker for that same endpoint may retain a
+high-priority clue. This bounded text window is not a merchant binding, proof of settlement, or attribution.
 """
 
 from __future__ import annotations
@@ -66,6 +51,9 @@ _SNIPPET_MAX = 200
 _KEYWORD_WINDOW = 200
 
 # 有界 URL 提取正则（字符类、无嵌套量词 → 线性、无 ReDoS）。
+# Abstain from elevation on any deception wording, including generic warnings.
+_CAUTION = re.compile(r"[骗诈]|警惕|谨防|请勿|提醒|警示|科普|示例|不支持|禁止|"
+                      r"do not|warning|example|training", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s\"'<>)\]}\\]+", re.IGNORECASE)
 
 # 已知正规支付 SDK / 网关品牌关键字（host 子串命中即不视为四方 / 跑分）。这些是合规
@@ -105,6 +93,7 @@ class _Hit:
     host_advice: str
     endpoint_titles: set[str] = field(default_factory=set)
     keyword_titles: set[str] = field(default_factory=set)
+    specific_at_endpoint: bool = False
     sample_url: str = ""
     sample_source: str = "dex"
     sample_location: str = ""
@@ -137,7 +126,7 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
 
-        endpoints, keywords, evidence_to_obtain, where_to_request = self._load_rules()
+        endpoints, keywords, specific, evidence_to_obtain, where_to_request = self._load_rules()
         if not endpoints and not keywords:
             logger.info("[%s] 无可用四方支付识别规则，跳过", self.name)
             result.meta["fourth_party_payment_count"] = 0
@@ -148,10 +137,10 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
         # 1) DEX 字符串（代码内硬编码网关 URL / 中文黑话）。
         _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
         for s in dex_strings:
-            self._scan_text(s, "dex", "dex_strings", endpoints, keywords, hits)
+            self._scan_text(s, "dex", "dex_strings", endpoints, keywords, specific, hits)
 
         # 2) 文本资源（H5 / JS / json / xml 里的接口地址与文案）。
-        resource_coverage = self._scan_resources(ctx, endpoints, keywords, hits)
+        resource_coverage = self._scan_resources(ctx, endpoints, keywords, specific, hits)
         # 只写实际发生的覆盖缺口；缺失键即「没发生过这类缺口」（见 core/coverage.py 的约定）。
         # ★键名写成字面量而非 coverage_meta_key(self.name, ...) 动态拼：meta_scan 契约要求
         #   「声明的键」与「代码里静态可见的写入」双向对齐，动态拼键会让扫描器只看到 <dynamic>、
@@ -197,6 +186,7 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
         location: str,
         endpoints: list[_EndpointPattern],
         keywords: list[re.Pattern[str]],
+        specific: frozenset[str],
         hits: dict[str, _Hit],
     ) -> None:
         """从一段文本里抽支付网关 URL → 命中累积到 hits（按 host 去重）；
@@ -237,6 +227,18 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
                         hit.sample_url, hit.sample_source, hit.sample_location = url, source, location
                     hit.endpoint_titles.add(matched)
                 hit.keyword_titles.update(keyword_titles)
+                # A second URL, generic merchant vocabulary, or a reference from a
+                # different member must not supply the missing half of this observation.
+                if matched and keyword_titles and not hit.specific_at_endpoint:
+                    before = text[max(0, m.start() - _KEYWORD_WINDOW):m.start()]
+                    after = text[m.end():m.end() + _KEYWORD_WINDOW]
+                    if (
+                        "://" not in before and "://" not in after
+                        and not _CAUTION.search(before + " " + after)
+                        and any(term in before or term in after for term in specific)
+                    ):
+                        hit.specific_at_endpoint = True
+                        hit.sample_url, hit.sample_source, hit.sample_location = url, source, location
         except Exception:
             logger.exception("[%s] 扫描文本支付网关失败：%s", self.name, location)
 
@@ -245,13 +247,14 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
         ctx: "AnalysisContext",
         endpoints: list[_EndpointPattern],
         keywords: list[re.Pattern[str]],
+        specific: frozenset[str],
         hits: dict[str, _Hit],
     ) -> dict[str, int]:
         """扫描 APK 内文本资源（H5/JS/json/xml）里的支付网关 URL 与中文黑话。绝不抛。"""
         return scan_text_resources(
             ctx,
             self.name,
-            lambda text, path: self._scan_text(text, "resource", path, endpoints, keywords, hits),
+            lambda text, path: self._scan_text(text, "resource", path, endpoints, keywords, specific, hits),
             max_bytes=_MAX_RESOURCE_BYTES,
             max_total_bytes=_MAX_TOTAL_RESOURCE_BYTES,
         )
@@ -313,14 +316,14 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
     def _build_lead(
         self, hit: _Hit, evidence_to_obtain: list[str], where_to_request: str
     ) -> Lead | None:
-        """强档（端点 + 关键字 + host 建议调证）→ HIGH·建议调证；其余 → MEDIUM·待核。
+        """强档（端点 + 同一局部的专属词 + host 建议调证）→ HIGH·建议调证；其余 → MEDIUM·待核。
 
         仅在同段文本里既无端点又无关键词时不会进到这里（_scan_text 已过滤）；
         防御性兜底：两类信号皆空 → 不出线索。
         """
         if not hit.has_endpoint and not hit.has_keyword:
             return None
-        strong = hit.has_endpoint and hit.has_keyword and hit.host_advice == infra.ADVICE_INVESTIGATE
+        strong = hit.specific_at_endpoint and hit.host_advice == infra.ADVICE_INVESTIGATE
         if strong:
             confidence = Confidence.HIGH
             advice = infra.ADVICE_INVESTIGATE
@@ -331,6 +334,9 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
             source=hit.sample_source,
             location=hit.sample_location,
             snippet=truncate(hit.sample_url, _SNIPPET_MAX),
+            provenance={"payment_keyword_tier": (
+                "specific_runner_or_otc_indicator" if hit.specific_at_endpoint else "generic_payment_indicator"
+            )},
         )
         return Lead(
             category=LeadCategory.FOURTH_PARTY_PAYMENT,
@@ -350,11 +356,11 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
         if hit.endpoint_titles:
             parts.append("支付网关特征：" + "、".join(sorted(hit.endpoint_titles)))
         if hit.keyword_titles:
-            parts.append("跑分 / 代收代付关键词：" + "、".join(sorted(hit.keyword_titles)))
-        if hit.has_endpoint and hit.has_keyword:
-            parts.append("网关 URL 与跑分黑话共现，疑似四方 / 聚合收单平台。")
+            parts.append("支付关键词：" + "、".join(sorted(hit.keyword_titles)))
+        if hit.specific_at_endpoint:
+            parts.append("同一网关附近出现专属业务词，仅作静态候选。")
         else:
-            parts.append("仅单类信号（端点或关键词），需人工核四方 / 跑分属性。")
+            parts.append("普通收单、商户词或未绑定线索，不推断平台属性。")
         return "；".join(parts)
 
     # ------------------------------------------------------------------
@@ -363,19 +369,25 @@ class FourthPartyPaymentAnalyzer(BaseAnalyzer):
 
     def _load_rules(
         self,
-    ) -> tuple[list[_EndpointPattern], list[re.Pattern[str]], list[str], str]:
+    ) -> tuple[list[_EndpointPattern], list[re.Pattern[str]], frozenset[str], list[str], str]:
         data = load_rules(_RULES_NAME)
         if not isinstance(data, dict):
             if data:
                 logger.warning("[%s] 规则顶层应为 dict，实际 %s", self.name, type(data).__name__)
-            return [], [], [], _DEFAULT_WHERE
+            return [], [], frozenset(), [], _DEFAULT_WHERE
 
         evidence_to_obtain = as_str_list(data.get("evidence_to_obtain"))
         where_to_request = str_or_empty(data.get("where_to_request")) or _DEFAULT_WHERE
 
         endpoints = self._parse_endpoints(data.get("endpoint_patterns"))
         keywords = self._parse_keywords(data.get("keyword_patterns"))
-        return endpoints, keywords, evidence_to_obtain, where_to_request
+        # This extra necessary condition only narrows the existing HIGH route.
+        raw = data.get("specific_business_markers")
+        specific = frozenset(raw) if (
+            isinstance(raw, list) and 0 < len(raw) <= 64
+            and all(type(term) is str and 2 <= len(term) <= 64 for term in raw)
+        ) else frozenset()
+        return endpoints, keywords, specific, evidence_to_obtain, where_to_request
 
     def _parse_endpoints(self, raw: object) -> list[_EndpointPattern]:
         if not isinstance(raw, list):

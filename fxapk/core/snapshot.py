@@ -98,10 +98,12 @@ class SnapshotContext:
         hiddenapi_relaxation: dict | None = None,
         prefetch_decode_overhead: dict[str, int] | None = None,
         bounded_capture_failures: dict[str, tuple[str, int]] | None = None,
+        application_label_record: LabelRecord | None = None,
     ) -> None:
         # AnalysisContext 协议的 property/属性。
         self.package_name = package_name
         self.manifest_xml = manifest_xml
+        self.application_label_record = deepcopy(application_label_record)
         self.platform = platform
         self.config = config
         self.apk_path = apk_path
@@ -570,6 +572,7 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
     records = tuple(iter_dex_records(ctx))
     return SnapshotContext(
         package_name=getattr(ctx, "package_name", "") or "",
+        application_label_record=getattr(ctx, "application_label_record", None),
         manifest_xml=getattr(ctx, "manifest_xml", "") or "",
         platform=getattr(ctx, "platform", "android"),
         config=ctx.config,
@@ -606,6 +609,7 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
 
 
 if TYPE_CHECKING:
+    from fxapk.core.app_label_table import LabelRecord
     from fxapk.core.context import AnalysisContext
 
     # 静态结构校验（pyright，运行期零成本）：SnapshotContext 必须**完整**实现 AnalysisContext

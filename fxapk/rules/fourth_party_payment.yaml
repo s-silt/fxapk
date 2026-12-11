@@ -5,7 +5,7 @@
 #       host_regex 命中 URL host、path_regex 命中 path、param_regex 命中整段 URL。
 #   - keyword_patterns：跑分 / 代收代付 / 聚合支付中文黑话（正则，IGNORECASE）。
 #
-# 强档 = 同一 host 既命中支付端点又命中中文关键词，且 host 经 infra.classify_domain
+# 强档 = 网关附近命中同一目标的 specific_business_markers，且 host 经 infra.classify_domain
 #         研判为「建议调证」→ HIGH·建议调证。弱档（仅端点或仅关键词）→ MEDIUM·待核。
 #
 # FP 收敛：
@@ -58,3 +58,17 @@ keyword_patterns:
   - '抢单(返佣|系统|大厅)'
   - '担保(交易)?跑分'
   - '出U|收U|承兑商'
+
+# 仅作为已有支付端点候选的高特异检查，不增设独立评分项。
+specific_business_markers:
+  - 跑分平台
+  - 跑分系统
+  - 跑分商户
+  - 跑分代理
+  - 跑分抢单
+  - 抢单返佣
+  - 码商挂码轮询
+  - 担保跑分
+  - 担保交易跑分
+  - 出U承兑商
+  - 收U承兑商
