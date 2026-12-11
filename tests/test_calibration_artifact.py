@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +111,55 @@ def test_gold_roundtrip_and_read_only(tmp_path: Path) -> None:
     assert "artifact_sha256" not in unsigned
     with pytest.raises(TypeError):
         model.investigations["one"] = "mutate"  # type: ignore[index]
+
+
+def _assert_opaque_error(error: CalibratedModelError, reason: str, marker: str) -> None:
+    assert error.args == (reason,)
+    assert marker not in "".join(traceback.format_exception(error))
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_missing_model_path_is_not_chained(tmp_path: Path) -> None:
+    marker = "inert-model-location-marker"
+    with pytest.raises(CalibratedModelError) as caught:
+        load_calibrated_weights(tmp_path / marker)
+    _assert_opaque_error(caught.value, "model_file_unreadable", marker)
+
+
+def test_failed_read_closes_handle_without_chaining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = "inert-read-error-marker"
+
+    class FailingStream(io.BytesIO):
+        def read(self, size: int = -1, /) -> bytes:
+            raise OSError(marker)
+
+    stream = FailingStream()
+    monkeypatch.setattr(Path, "open", lambda *_args, **_kwargs: stream)
+    with pytest.raises(CalibratedModelError) as caught:
+        load_calibrated_weights(tmp_path / "model.json")
+    assert stream.closed
+    _assert_opaque_error(caught.value, "model_file_unreadable", marker)
+
+
+@pytest.mark.parametrize("suffix", (b"!", b"\xff"), ids=("json", "utf8"))
+def test_malformed_wire_bytes_are_not_chained(suffix: bytes) -> None:
+    marker = "inert-wire-content-marker"
+    invalid = b'{"label":"' + marker.encode("ascii") + b'"}' + suffix
+    with pytest.raises(CalibratedModelError) as caught:
+        load_calibrated_weights(invalid)
+    _assert_opaque_error(caught.value, "invalid_canonical_json", marker)
+
+
+@pytest.mark.parametrize("operation", ("parse", "seal"))
+def test_invalid_exporter_value_is_not_chained(operation: str) -> None:
+    marker = "inert-exporter-value-marker"
+    enter = parse_unsigned_artifact if operation == "parse" else seal_artifact
+    with pytest.raises(CalibratedModelError) as caught:
+        enter({"model_version": marker + "\x00"})
+    _assert_opaque_error(caught.value, "invalid_canonical_json", marker)
 
 
 @pytest.mark.parametrize(

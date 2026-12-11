@@ -343,8 +343,10 @@ def _compile(fields: Any, digest: str = "") -> UnifiedArtifact:
 def _canonical(value: object) -> bytes:
     try:
         return canonical_json_v1(value)
-    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
-        raise CalibratedModelError("invalid_canonical_json") from exc
+    except (ValueError, TypeError, RecursionError):
+        pass
+    # Raise after leaving the handler: suppressing display alone still retains __context__.
+    raise CalibratedModelError("invalid_canonical_json") from None
 
 
 def parse_unsigned_artifact(mapping: dict[str, Any]) -> UnifiedArtifact:
@@ -456,25 +458,32 @@ def _verify_vectors(model: UnifiedArtifact, vectors: Any) -> None:
         _check(parity_vector(model, ids) == raw, "parity_vector_mismatch")
 
 
+def _read_artifact_file(path: Path) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            return stream.read(MAX_ARTIFACT_BYTES + 1)
+    except (OSError, ValueError):
+        pass
+    raise CalibratedModelError("model_file_unreadable") from None
+
+
+def _parse_artifact_json(raw: bytes) -> object:
+    try:
+        return parse_json_v1(raw.decode("utf-8", "strict"))
+    except (ValueError, TypeError, RecursionError):
+        pass
+    raise CalibratedModelError("invalid_canonical_json") from None
+
+
 def load_calibrated_weights(source: bytes | Path) -> UnifiedArtifact:
     """Authenticate canonical bytes and replay *all* engine parity tests before returning.
 
     A digest ensures integrity, not producer authenticity. Staged loading and
     serialization are deliberately kept separate from this production entry.
     """
-    if isinstance(source, Path):
-        try:
-            with source.open("rb") as stream:
-                raw = stream.read(MAX_ARTIFACT_BYTES + 1)
-        except (OSError, ValueError) as exc:
-            raise CalibratedModelError("model_file_unreadable") from exc
-    else:
-        raw = source
+    raw = _read_artifact_file(source) if isinstance(source, Path) else source
     _check(type(raw) is bytes and 0 < len(raw) <= MAX_ARTIFACT_BYTES, "artifact_size")
-    try:
-        parsed = parse_json_v1(raw.decode("utf-8", "strict"))
-    except (ValueError, TypeError, RecursionError, UnicodeError) as exc:
-        raise CalibratedModelError("invalid_canonical_json") from exc
+    parsed = _parse_artifact_json(raw)
     _check(_canonical(parsed) == raw, "noncanonical_bytes")
     data = _keys(parsed, _TOP | {"parity_test_vectors", "artifact_sha256"}, _SCOPE_FIELDS)
     digest = data.pop("artifact_sha256")
