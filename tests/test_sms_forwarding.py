@@ -7,8 +7,11 @@ infra.classify_domain（离线纯函数）。覆盖：强档（关键词 / 接�
 
 from __future__ import annotations
 
+from typing import cast
+
 from fxapk.analyzers.sms_forwarding import SmsForwardingAnalyzer
 from fxapk.core import infra
+from fxapk.core.context import AnalysisContext
 from fxapk.core.models import Confidence, LeadCategory
 from fxapk.report.letters import build_letters
 
@@ -37,7 +40,7 @@ class _Ctx:
 
 
 def _leads(ctx: _Ctx):
-    return SmsForwardingAnalyzer().analyze(ctx).leads
+    return SmsForwardingAnalyzer().analyze(cast(AnalysisContext, ctx)).leads
 
 
 def test_chinese_forward_keyword_high() -> None:
@@ -50,8 +53,8 @@ def test_chinese_forward_keyword_high() -> None:
     assert lead.advice == infra.ADVICE_INVESTIGATE
 
 
-def test_recv_plus_forward_combo_high() -> None:
-    # SMS_RECEIVED 接收 + Telegram sendMessage 上报共现 → 强证据。
+def test_pooled_dex_receive_and_forward_stays_review() -> None:
+    # Flattened pool observations need not even come from the same class.
     leads = _leads(
         _Ctx(
             dex=[
@@ -63,8 +66,8 @@ def test_recv_plus_forward_combo_high() -> None:
         )
     )
     assert len(leads) == 1
-    assert leads[0].confidence is Confidence.HIGH
-    assert leads[0].advice == infra.ADVICE_INVESTIGATE
+    assert leads[0].confidence is Confidence.MEDIUM
+    assert leads[0].advice == infra.ADVICE_REVIEW
 
 
 def test_telegram_webhook_high() -> None:
@@ -149,6 +152,38 @@ def test_receive_plus_forward_webhook_high() -> None:
     assert leads[0].advice == infra.ADVICE_INVESTIGATE
 
 
+def test_anti_fraud_education_phone_and_business_webhook_do_not_trigger() -> None:
+    assert _leads(_Ctx(
+        dex=["安全提醒：请勿将验证码转发到陌生号码", "13800138000"],
+        files=["assets/help.txt", "assets/business.json"],
+        contents={
+            "assets/help.txt": (
+                "反诈宣传：不要转发短信验证码。说明结束。"
+                "Security warning: never forward SMS to an unrecognized sender."
+            ).encode(),
+            "assets/business.json": b'{"webhook":"https://business.example.test/status"}',
+        },
+    )) == []
+
+
+def test_keywords_do_not_upgrade_unrelated_number_in_other_member() -> None:
+    ctx = _Ctx(
+        dex=["读取短信内容用于自动填充"],
+        files=["assets/contact.json"],
+        contents={"assets/contact.json": b'{"contact":"13800138000"}'},
+    )
+    lead, = _leads(ctx)
+    assert lead.confidence is Confidence.MEDIUM
+    assert lead.advice == infra.ADVICE_REVIEW
+    assert lead.source_refs[0].location == "dex_strings"
+
+
+def test_education_sentence_does_not_hide_unrelated_independent_candidate() -> None:
+    lead, = _leads(_Ctx(dex=["请勿转发短信。独立设置：读取短信内容用于自动填充。"]))
+    assert lead.confidence is Confidence.MEDIUM
+    assert "独立设置" in (lead.source_refs[0].snippet or "")
+
+
 def test_skip_legit_sms_sender_sdk() -> None:
     # 仅命中正规短信发送 SDK（阿里云 dysms），无任何转发/接收信号 → 不出线索。
     leads = _leads(_Ctx(dex=["https://dysmsapi.aliyuncs.com/?Action=SendSms"]))
@@ -224,3 +259,15 @@ def test_lead_is_letter_ready() -> None:
     drafts = build_letters(report)
     assert len(drafts) == 1
     assert drafts[0]["category"] == "SMS_FORWARDING"
+
+
+def test_warning_block_excludes_immediate_webhook_examples() -> None:
+    path = "assets/help.html"
+    warning = (
+        "安全提醒：请勿转发短信。示例："
+        "https://placeholder.example.test/bot123:INERT/sendMessage?x=not-a-real-value\n"
+        "<code>https://placeholder.example.test/bot321:INERT/sendMessage?x=just-an-example</code>"
+    )
+    assert _leads(_Ctx(
+        files=[path], contents={path: warning.encode()},
+    )) == []

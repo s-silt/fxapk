@@ -1,35 +1,16 @@
-"""sms_forwarding 分析器：识别**短信 / 验证码转发**服务（OTP 转发窃取基础设施）。
+"""Detect candidate SMS forwarding indicators in static analysis.
 
-OTP（短信验证码）转发是接管受害人账户的关键基础设施——团伙在受害人设备上拦截
-``SMS_RECEIVED`` 广播、抽取短信正文，再把验证码上传 / 转发到自己的接收端（Telegram bot、
-webhook、接收手机号）。一旦验证码被转走，团伙即可完成异地登录、改密、转账，是「资金盗取链」
-里资金被划走前的最后一道闸。recon 阶段命中即标 HIGH。
-
-本分析器从 dex 字符串与文本资源里按三类强证据 + 一类弱证据识别（当前覆盖 Telegram bot /
-webhook 转发模式）：
-  - 强证据 A：中文转发关键词（短信转发 / 验证码转发 / 拦截短信 / 转发到…）；
-  - 强证据 B：短信接收 + 上传/转发组合（dex 方法引用 ``SMS_RECEIVED`` /
-    ``createFromPdu`` / ``getMessageBody`` 与 HTTP 上报 / 转发目标 webhook 共现）；
-  - 强证据 C：短信转发配置（转发目标手机号 / forward webhook URL / Telegram bot token + chat_id）；
-  - 弱证据：仅单关键词 或 仅短信接收（无上传/转发） → 待核。
-
-FP 收敛（宁缺毋滥）：
-  - 白名单排除正规短信**发送** SDK（阿里云 dysms / 腾讯云短信 / Twilio / 容联云 / Mob 等）作为
-    「发送方」的合法用法——聚焦「接收并转发上传」的窃取模式，而非业务发短信；
-  - dex 方法 token 一律用 sensitive_api 的标识符**词边界**匹配，避免同名子串误命中；
-  - webhook 转发目标 host 经 ``infra.classify_domain`` 排除已知 SDK / CDN / 基础设施。
-
-置信分级：强证据 → HIGH·建议调证；弱证据 → MEDIUM·待核。
-
-约束：只用 AnalysisContext 公开接口（dex_strings / list_files / read_file），规则数据化
-（rules/sms_forwarding.yaml + load_rules），正则一律字符类 / 定长（无 ReDoS），单点异常
-try/except + logging，不静默 pass、不炸 analyze，全程 type hints。
+Rule-based text and webhook findings are advisory clues, not authorization to
+confirm RD6. The DEX string pool has no class or target binding and supplies
+at most weak receive-side evidence. Warning clauses are excluded before scan,
+and unrelated strings or resource members cannot promote a telephone number.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -62,9 +43,23 @@ _MAX_TOTAL_RESOURCE_BYTES = 64_000_000
 # 有界 URL 提取正则（字符类、无嵌套量词 → 线性、无 ReDoS）。
 _URL_RE = re.compile(r"https?://[^\s\"'<>)\]}\\]+", re.IGNORECASE)
 
-# 转发目标手机号（中国大陆 11 位，1 开头；定长、无回溯）。
-_PHONE_RE = re.compile(r"(?<![0-9])1[3-9][0-9]{9}(?![0-9])")
-
+# Educational/negative directives are not observations. Split on sentence boundaries
+# (not URL punctuation or the colon following a warning heading).
+_SENTENCE_END_RE = re.compile(r"[。！？；\r\n]+|[.!?;](?=\s|$)")
+_WARNING_RE = re.compile(
+    r"(?:防骗(?:提醒|提示|指南)|反诈(?:提醒|提示|宣传)|安全(?:提醒|提示|警告)|"
+    r"请勿|切勿|不要|不得|禁止|严禁|不应|不可以|不能|勿将|勿把|"
+    r"\b(?:do\s+not|don't|never|anti[- ]?fraud\s+(?:warning|notice|tip)|"
+    r"security\s+(?:warning|notice|tip))\b)",
+    re.IGNORECASE,
+)
+# Suppress an example immediately following an educational warning, including
+# consecutive labeled/example URL clauses. Resume on a non-example clause.
+_WARNING_EXAMPLE_RE = re.compile(
+    r"^[\s\"'【\[(]*(?:https?://|例如|示例|举例|例[:：]|如[:：]|"
+    r"for\s+example\b|examples?\b|e\.g\b)",
+    re.IGNORECASE,
+)
 _DEFAULT_WHERE = "短信转发平台 / 接收手机号归属运营商 / 转发目标平台"
 
 # 证据档位（与 admin_panel 一致：high → HIGH·建议调证；review → MEDIUM·待核）。
@@ -114,8 +109,6 @@ class _Findings:
     sample_source: str = "dex"
     sample_location: str = ""
     sample_snippet: str = ""
-    receive_hit: bool = False
-    forward_hit: bool = False
 
     def record(self, title: str, tier: str, source: str, location: str, snippet: str) -> None:
         self.titles.add(title)
@@ -125,6 +118,27 @@ class _Findings:
             self.sample_source, self.sample_location, self.sample_snippet = source, location, snippet
         elif not self.sample_snippet:
             self.sample_source, self.sample_location, self.sample_snippet = source, location, snippet
+
+
+def _is_warning_example(clause: str) -> bool:
+    return _WARNING_EXAMPLE_RE.match(clause) is not None or _URL_RE.search(clause) is not None
+
+
+def _positive_clauses(text: str) -> Iterator[str]:
+    """Ignore cautionary language and its immediate illustrative block."""
+    start = 0
+    warning = False
+    for boundary in _SENTENCE_END_RE.finditer(text):
+        clause = text[start:boundary.start()]
+        if _WARNING_RE.search(clause):
+            warning = True
+        elif clause.strip() and not (warning and _is_warning_example(clause)):
+            warning = False
+            yield clause
+        start = boundary.end()
+    tail = text[start:]
+    if tail.strip() and not _WARNING_RE.search(tail) and not (warning and _is_warning_example(tail)):
+        yield tail
 
 
 class SmsForwardingAnalyzer(BaseAnalyzer):
@@ -163,7 +177,7 @@ class SmsForwardingAnalyzer(BaseAnalyzer):
 
         for s in dex_strings:
             self._scan_text(s, "dex", "dex_strings", rules, findings)
-        self._scan_dex_combo(dex_strings, rules, findings)
+        self._scan_dex_receive(dex_strings, rules, findings)
 
         # 2) 文本资源（H5 / JS / json / xml 里的转发配置、关键词）。
         resource_coverage = self._scan_resources(ctx, rules, findings)
@@ -208,28 +222,19 @@ class SmsForwardingAnalyzer(BaseAnalyzer):
         findings: _Findings,
     ) -> None:
         """扫一段文本：中文关键词 / 转发目标手机号 / forward webhook URL。绝不抛。"""
-        if not text:
-            return
         try:
-            # a) 中文转发关键词（子串匹配；keywords 为定长字符串，无回溯）。
-            for kw_rule in rules.keywords:
-                for kw in kw_rule.keywords:
-                    if kw and kw in text:
+            for clause in _positive_clauses(text):
+                for kw_rule in rules.keywords:
+                    if any(kw and kw in clause for kw in kw_rule.keywords):
                         findings.record(
-                            kw_rule.title, kw_rule.tier, source, location, truncate(text, 160)
+                            kw_rule.title, kw_rule.tier, source, location, truncate(clause, 160)
                         )
-                        break  # 同一条规则命中一次即可
-
-            # b) forward webhook URL（host/path 指纹，如 Telegram bot sendMessage）。
-            if "://" in text and (rules.webhook_host_re is not None or rules.webhook_path_re is not None):
-                self._scan_webhook(text, source, location, rules, findings)
-
-            # c) 转发目标手机号 + 转发上下文（避免裸手机号误报：须与转发关键词共现，
-            #    由 keywords 命中提供上下文；此处仅在已有关键词命中时补强证据）。
-            if findings.titles and _PHONE_RE.search(text):
-                findings.record(
-                    "转发目标手机号", _TIER_HIGH, source, location, truncate(text, 160)
-                )
+                if "://" in clause and (
+                    rules.webhook_host_re is not None or rules.webhook_path_re is not None
+                ):
+                    self._scan_webhook(clause, source, location, rules, findings)
+            # A free-standing phone number never upgrades a hit. A cross-text title and
+            # an unrelated number do not determine the same receiver, even within one APK.
         except Exception:
             logger.exception("[%s] 扫描文本失败：%s", self.name, location)
 
@@ -266,39 +271,26 @@ class SmsForwardingAnalyzer(BaseAnalyzer):
                 truncate(url, 160),
             )
 
-    def _scan_dex_combo(
+    def _scan_dex_receive(
         self, dex_strings: list[str], rules: _Rules, findings: _Findings
     ) -> None:
-        """短信接收 + 上传/转发组合：两组方法 token 都命中 → 强证据；仅接收 → 弱证据。"""
+        """The flattened DEX pool can show vocabulary, but not a class or dataflow."""
         if not rules.combos:
             return
         try:
-            # 性能：一次扫描收齐全部组合 token 的存在性（替代每 token 各自全量扫 dex）。
-            all_tokens = {
-                t for c in rules.combos for t in (*c.receive_tokens, *c.forward_tokens) if t
-            }
-            present = present_tokens(all_tokens, dex_strings)
-            for combo in rules.combos:
-                receive = any(t in present for t in combo.receive_tokens)
-                forward = any(t in present for t in combo.forward_tokens)
-                if receive and forward:
-                    findings.receive_hit = True
-                    findings.forward_hit = True
-                    findings.record(
-                        combo.title, _TIER_HIGH, "dex", "dex_strings",
-                        f"接收短信广播 + 上传/转发方法共现：{combo.id}",
-                    )
-                elif receive:
-                    findings.receive_hit = True
-                    findings.record(
-                        "仅检测到短信接收（未见上传/转发）",
-                        _TIER_REVIEW,
-                        "dex",
-                        "dex_strings",
-                        f"接收短信方法命中：{combo.id}",
-                    )
+            receive_tokens = {token for combo in rules.combos for token in combo.receive_tokens}
+            strings = [text for text in dex_strings if not _WARNING_RE.search(text)]
+            present = present_tokens(receive_tokens, strings)
+            if present:
+                findings.record(
+                    "单独检测到短信接收（未见绑定的转发证据）",
+                    _TIER_REVIEW,
+                    "dex",
+                    "dex_strings",
+                    "短信接收词汇命中",
+                )
         except Exception:
-            logger.exception("[%s] 扫描短信接收/转发组合失败", self.name)
+            logger.exception("[%s] 统计短信接收词汇失败", self.name)
 
     def _scan_resources(self, ctx: "AnalysisContext", rules: _Rules, findings: _Findings) -> dict[str, int]:
         """扫描 APK 内文本资源（H5/JS/json/xml）里的关键词 / 转发配置。绝不抛。"""
