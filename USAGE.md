@@ -41,7 +41,7 @@
 | JADX 使用位置、调用路径、家族对照 | `fxapk jadx usage <值> --jadx-cache-root <cache> --apk-sha256 <sha>` / `jadx callpath` / `jadx compare <a.json> <b.json> --jadx-cache-root <cache>` |
 | DEX 字符串引用查询与导入（可选 fxapk-asc 隔离 worker） | `fxapk dex query` / `fxapk dex import`，见 [plugins/fxapk-asc/README.md](plugins/fxapk-asc/README.md) |
 | Flutter AOT 静态分析（可选插件，离线容器） | `fxapk flutter capabilities` / `analyze` / `query` / `attach`，见 [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md) |
-| 识别线（只读/离线；晋级门未过退出码 4） | `fxapk recognize reanalysis` / `labels validate` / `split build\|validate` / `evaluate` |
+| 识别线（只读/离线；晋级门未过退出码 4） | `fxapk recognize reanalysis` / `labels validate` / `split build\|validate` / `evaluate` / `sideload` |
 | 调证/协查文书草稿（原值输出，需人工复核；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk letters out/app.json --out out` |
 | 静态报告生成抓包计划；不执行抓包 | `fxapk capture-plan --help` |
 | 线索查看、人工恢复与重放 | `fxapk lead --help` |
@@ -126,6 +126,8 @@
 文本坐标按解码后 codepoint 计；HAR 正文坐标另带 entry 的 JSON pointer，不当原始字节偏移。
 截断、TLS 忽略验证、关联未知、DOM 快照作为待核来源保留；哈希吻合不证明材料真实性或目标 App 归属。
 采集范围与未分析附件见 `meta.web_capture_visibility`，完整交接回执见 `meta.web_evidence.handoff`。
+
+侧载双平面离线联动：对已保存的离线网页报告与离线 APK 报告，可运行 `fxapk recognize sideload --web-report web.json --apk-report app.json --out sideload.json`（可选 `--apk`、`--handoff`、`--binding-mode declared-pair`、`--signer-baseline`、`--install-source-receipt`）；默认仅对 L1 哈希直绑或 L2 独占可注册同源签发 `primary`，`declared-pair` 人工配对最高进入 `review`，不产生 `primary`。`fxapk intake-fetch`（支持可选 `--sideload-signer-baseline`）也会在同一回执 `intake.json` 顶层自动产出 `sideload_assessment`，缺省材料时优雅降级为 `degraded`。
 
 离线大文件解析：普通 PCAP ≥32 MiB、离线 WebContext HAR 合计 ≥16 MiB 时自动由受控子进程解析，无新增参数；校验失败不交出未核验的解析结果、不回退进程内解析，原因示例包括 `memory_limit_unavailable`（如 macOS）、`output_drain_unverified`、`cleanup_failed`（超时等其他资源失败另有原因码）。归档成员 PCAP 不在此列。
 

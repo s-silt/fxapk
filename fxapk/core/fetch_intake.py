@@ -2947,11 +2947,192 @@ def _index(output: Path, receipt: dict) -> None:
         + "".join(rows) + '</table><p>原始材料、失败状态和各阶段回执保留在本目录。</p>', encoding="utf-8")
 
 
+def _read_regular_baseline_bytes(path: Path, max_bytes: int) -> bytes:
+    """Read a regular non-symlink signer baseline via one non-blocking FD."""
+    from fxapk.core.bounded_io import read_limited
+
+    if path.is_symlink():
+        raise ValueError("signer_baseline_unsafe_symlink")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError("signer_baseline_unreadable") from exc
+    try:
+        stream = os.fdopen(fd, "rb")
+    except OSError as exc:
+        try:
+            os.close(fd)
+        except OSError:
+            fd = -1
+        raise ValueError("signer_baseline_unreadable") from exc
+    with stream:
+        st = os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            raise ValueError("signer_baseline_unreadable")
+        raw = read_limited(stream, max_bytes)
+    if len(raw) == 0 or len(raw) > max_bytes:
+        raise ValueError("signer_baseline_unreadable")
+    return raw
+
+
+def _project_sideload_assessment(
+    *,
+    output: Path,
+    handoff: Mapping[str, Any],
+    web_report: Mapping[str, Any] | None,
+    stage_apk_reports: Mapping[str, dict[str, Any]],
+    stages: Sequence[Mapping[str, Any]],
+    source_sha256: str,
+    deadline: float,
+    web_stage_state: str = "ok",
+    unembedded_packages: int = 0,
+    signer_baseline: Path | None = None,
+) -> dict[str, Any]:
+    """Run offline dual-plane sideload assessment across analyzed APK packages."""
+    base: dict[str, Any] = {
+        "schema_version": "fxapk.sideload-assessment.v1",
+        "state": "degraded",
+        "online": False,
+        "runtime_observed": False,
+        "binding_mode": "auto",
+        "source_archive_sha256": source_sha256,
+        "reason_codes": [],
+        "summary": {
+            "evaluated_packages": 0,
+            "exempted_packages": 0,
+            "primary_candidates": 0,
+            "review_only_candidates": 0,
+        },
+        "items": [],
+    }
+    if time.monotonic() >= deadline:
+        base["reason_codes"] = ["intake_time_budget"]
+        return base
+
+    apk_stages = [
+        row
+        for row in stages
+        if isinstance(row.get("id"), str)
+        and row["id"].startswith("package-")
+        and row.get("package_kind") == "apk"
+    ]
+    candidates = [
+        row
+        for row in stages
+        if isinstance(row.get("id"), str)
+        and row["id"].startswith("package-")
+        and row.get("json_report_path")
+        and row.get("analysis_status") in {"complete", "partial"}
+        and isinstance(row.get("sha256"), str)
+        and row["id"] in stage_apk_reports
+    ][:MAX_PACKAGES]
+    unevaluated_apk_stages = len(apk_stages) > len(candidates)
+
+    missing_reasons: list[str] = []
+    if web_report is None:
+        missing_reasons.append("web_report_unavailable")
+    if not candidates:
+        missing_reasons.append("no_analyzed_apk_packages")
+    if unevaluated_apk_stages and missing_reasons:
+        missing_reasons.append("apk_package_unevaluated")
+    if unembedded_packages > 0 and missing_reasons:
+        missing_reasons.append("external_package_bytes_missing")
+    if missing_reasons:
+        base["reason_codes"] = sorted(missing_reasons)
+        return base
+
+    import hmac
+
+    from fxapk.core.apk_sig_verify import MAX_APK_VERIFY_BYTES, verify_apk_v2_v3_signature
+    from fxapk.core.sideload_correlator import assess_sideload
+
+    loaded_baseline = None
+    if signer_baseline is not None:
+        from fxapk.core.sideload_trust import MAX_BASELINE_BYTES, load_trusted_signer_baseline
+
+        loaded_baseline = load_trusted_signer_baseline(
+            _read_regular_baseline_bytes(signer_baseline, MAX_BASELINE_BYTES)
+        )
+
+    assert web_report is not None
+    items: list[dict[str, Any]] = []
+    reasons: set[str] = set()
+    if web_stage_state == "partial" or web_report.get("analysis_status") != "complete":
+        reasons.add("web_analysis_incomplete")
+    if unevaluated_apk_stages:
+        reasons.add("apk_package_unevaluated")
+    if unembedded_packages > 0:
+        reasons.add("external_package_bytes_missing")
+
+    seen_package_shas: set[str] = set()
+    timed_out = False
+    for row in candidates:
+        if time.monotonic() >= deadline:
+            reasons.add("intake_time_budget")
+            timed_out = True
+            break
+        stage_id = str(row["id"])
+        pkg_sha = str(row["sha256"])
+        if pkg_sha in seen_package_shas:
+            reasons.add("duplicate_package_sha256_deduplicated")
+            continue
+        seen_package_shas.add(pkg_sha)
+
+        if row.get("analysis_status") != "complete":
+            reasons.add("apk_analysis_incomplete")
+        apk_file = output / stage_id / "original.apk"
+        sig = None
+        if not apk_file.is_symlink() and apk_file.is_file():
+            sig = verify_apk_v2_v3_signature(apk_file, max_bytes=MAX_APK_VERIFY_BYTES)
+            if sig.sample_sha256 is None or not hmac.compare_digest(sig.sample_sha256, pkg_sha):
+                raise ValueError("apk_stage_hash_mismatch")
+
+        assessed = assess_sideload(
+            web_report=web_report,
+            apk_report=stage_apk_reports[stage_id],
+            apk_path=None,
+            sig_verification=sig,
+            handoff=handoff,
+            declared_pair=False,
+            baseline=loaded_baseline,
+            install_source_receipt=None,
+            allow_install_source_exemption=False,
+        )
+        assessed_item = dict(assessed)
+        assessed_item["stage_id"] = stage_id
+        items.append(assessed_item)
+
+    exempted = sum(1 for it in items if it["exemption"]["exempt"] is True)
+    primary_count = sum(1 for it in items if it["primary"]["triggered"] is True)
+    review_only = sum(
+        1
+        for it in items
+        if it["review"]["triggered"] is True and it["primary"]["triggered"] is False
+    )
+    base["state"] = "degraded" if timed_out else "evaluated"
+    base["reason_codes"] = sorted(reasons)
+    base["summary"] = {
+        "evaluated_packages": len(items),
+        "exempted_packages": exempted,
+        "primary_candidates": primary_count,
+        "review_only_candidates": review_only,
+    }
+    base["items"] = items
+    return base
+
+
 def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | None = None,
         timeout: int = 600, review_manifest: Path | None = None,
         progress: Callable[[dict], None] | None = None, retain_review_inputs: bool = False,
         config_recipes: Sequence[Mapping[str, Any] | CryptoRecipe] | Mapping[str, Any] | None = None,
-        reference_apk: Path | None = None) -> dict:
+        reference_apk: Path | None = None,
+        sideload_signer_baseline: Path | None = None) -> dict:
     if not 1 <= timeout <= 3600:
         raise ValueError("intake_timeout_invalid")
     if output.exists():
@@ -3007,14 +3188,20 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
         reason = analysis.get("reason_code")
         if reason is not None and (not isinstance(reason, str) or not re.fullmatch(r"[a-z_]{1,100}", reason)):
             raise ValueError("web_reason_code_invalid")
+        web_report: dict[str, Any] | None = None
         if state == "completed" and process["state"] == "ok":
             web_report_path = output / "web" / "report" / "input.json"
             if file_hash(web_report_path, 32 * 1024**2, deadline=deadline) != analysis.get("report", {}).get("sha256"):
                 raise ValueError("web_report_hash_mismatch")
-            web_report = json_value(read_bytes(web_report_path))
+            loaded_web = json_value(read_bytes(web_report_path))
             errors = analysis.get("report", {}).get("load_errors")
-            if not isinstance(errors, list) or web_report.get("meta", {}).get("online") is not False:
+            if (
+                not isinstance(loaded_web, dict)
+                or not isinstance(errors, list)
+                or loaded_web.get("meta", {}).get("online") is not False
+            ):
                 raise ValueError("web_report_contract_mismatch")
+            web_report = loaded_web
             incomplete = bool(errors) or web_report.get("analysis_status") != "complete"
             web_stage.update(state="partial" if incomplete else "ok",
                              reason_codes=["web_analysis_incomplete"] if incomplete else [],
@@ -3034,6 +3221,7 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
             package_stage.update(state="partial", reason_codes=["external_package_bytes_missing"])
         receipt["certificate_attachments"] = sum(item.get("kind") == "certificate" for item in attachments)
         analyzed_reports: dict[str, dict[str, Any]] = {}
+        stage_apk_reports: dict[str, dict[str, Any]] = {}
         for index, package in enumerate(packages, 1):
             stage = {"id": f"package-{index:03d}", "state": "not_run", "reason_codes": [],
                      "sha256": package["sha256"], "package_kind": package["package_kind"],
@@ -3085,6 +3273,7 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                                          reason_codes=["apk_analysis_incomplete"])
                         if stage["analysis_status"] in {"complete", "partial"} and isinstance(report, dict):
                             analyzed_reports[package["sha256"]] = report
+                            stage_apk_reports[stage["id"]] = report
                 except Exception as error:
                     code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]{1,80}", str(error)) else "package_stage_failed"
                     stage.update(state="failed", reason_codes=[code], exception_type=type(error).__name__)
@@ -3142,6 +3331,42 @@ def run(archive: Path, output: Path, *, fxfetch: str = "fxfetch", fxapk: str | N
                 "schema_version": "fxapk.cross-stage-infrastructure.v1", "state": "unavailable",
                 "source_archive_sha256": source_hash, "runtime_observed": False, "leads": [],
                 "reason_codes": ["offline_evidence_or_policy_unavailable"],
+            }
+        try:
+            receipt["sideload_assessment"] = _project_sideload_assessment(
+                output=output,
+                handoff=handoff,
+                web_report=web_report,
+                stage_apk_reports=stage_apk_reports,
+                stages=receipt["stages"],
+                source_sha256=source_hash,
+                deadline=deadline,
+                web_stage_state=str(web_stage.get("state", "")),
+                unembedded_packages=int(receipt.get("unembedded_packages", 0)),
+                signer_baseline=sideload_signer_baseline,
+            )
+        except Exception as error:
+            code = (
+                str(error)
+                if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]{1,80}", str(error))
+                else "sideload_assessment_failed"
+            )
+            receipt["sideload_assessment"] = {
+                "schema_version": "fxapk.sideload-assessment.v1",
+                "state": "failed",
+                "online": False,
+                "runtime_observed": False,
+                "binding_mode": "auto",
+                "source_archive_sha256": source_hash,
+                "reason_codes": [code],
+                "exception_type": type(error).__name__,
+                "summary": {
+                    "evaluated_packages": 0,
+                    "exempted_packages": 0,
+                    "primary_candidates": 0,
+                    "review_only_candidates": 0,
+                },
+                "items": [],
             }
         if review_manifest is not None:
             from fxapk.core.offline_review.runner import run as review_evidence

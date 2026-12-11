@@ -17,6 +17,7 @@ from fxapk.core import reanalysis_contract as rxc
 from fxapk.core import reanalysis_ledger as rl
 from fxapk.commands.evaluate_cli import evaluate as _evaluate_command
 from fxapk.commands.labels_cli import labels_app
+from fxapk.commands.sideload_cli import sideload as _sideload_command
 from fxapk.commands.split_cli import split_app
 from fxapk.core import recognition_contract as rc
 from fxapk.core.atomic import atomic_create_bytes
@@ -37,6 +38,9 @@ recognize_app.add_typer(split_app, name="split")
 
 # evaluate 单命令（P5-E）：四任务评测 + 显式阈值晋级门（exit 4=门未过）。
 recognize_app.command("evaluate")(_evaluate_command)
+
+# sideload 单命令（M4）：H5 落地页报告 × APK 报告离线双平面侧载联动评估。
+recognize_app.command("sideload")(_sideload_command)
 
 DEFAULT_POLICY = rp.DEFAULT_ADMISSION_POLICY
 
