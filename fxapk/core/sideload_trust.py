@@ -36,10 +36,13 @@ MODEL_SCOPE_POLICY: str = "official_store_or_trusted_signer"
 DEFAULT_BASELINE_FILENAME: str = "trusted_signer_baseline.v1.json"
 
 MAX_BASELINE_BYTES: int = 2 * 1024 * 1024
+MAX_CAPTURE_SESSION_WINDOW_MS: int = 300_000
+_MAX_EPOCH_MS: int = 9_999_999_999_999
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _PKG_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\Z")
 # Require at least two segments before trailing dot (forbids overly broad "com.").
 _PKG_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\.\Z")
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9._:-]{8,128}\Z")
 
 _BASELINE_TOP_KEYS = frozenset({"schema_version", "model_scope", "entries"})
 _ENTRY_KEYS = frozenset(
@@ -62,7 +65,13 @@ _RECEIPT_KEYS = frozenset(
         "originating_package_name",
         "package_source",
         "collector_attestation",
+        "capture_session_id",
+        "install_update_time_ms",
+        "captured_at_ms",
     }
+)
+_CAPTURE_CONTEXT_KEYS = frozenset(
+    {"capture_session_id", "install_update_time_ms", "captured_at_ms"}
 )
 
 _ALLOWED_PACKAGE_SOURCES = frozenset(
@@ -220,6 +229,9 @@ class InstallSourceReceipt:
     originating_package_name: str | None
     package_source: str
     collector_attestation: str
+    capture_session_id: str
+    install_update_time_ms: int
+    captured_at_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +247,7 @@ class SideloadTrustDecision:
     mismatch_reason: str | None
     matched_vendor_id: str | None
     baseline_sha256: str
+    matched_baseline_cert_sha256s: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -244,6 +257,7 @@ class SideloadTrustDecision:
             "signature_verified": self.signature_verified,
             "verified_schemes": list(self.verified_schemes),
             "verified_signer_sha256": self.verified_signer_sha256,
+            "matched_baseline_cert_sha256s": list(self.matched_baseline_cert_sha256s),
             "verification_reason": self.verification_reason,
             "impersonation_cert_mismatch": self.impersonation_cert_mismatch,
             "mismatch_reason": self.mismatch_reason,
@@ -455,6 +469,24 @@ def parse_install_source_receipt(raw: Mapping[str, Any]) -> InstallSourceReceipt
     attestation = raw["collector_attestation"]
     _check_receipt(attestation == "trusted_ondevice_agent", "untrusted_collector_attestation")
 
+    capture_session_id = raw["capture_session_id"]
+    _check_receipt(
+        isinstance(capture_session_id, str)
+        and _SESSION_ID_RE.fullmatch(capture_session_id) is not None,
+        "invalid_capture_session_id",
+    )
+    install_update_time_ms = raw["install_update_time_ms"]
+    _check_receipt(
+        type(install_update_time_ms) is int and 1 <= install_update_time_ms <= _MAX_EPOCH_MS,
+        "invalid_install_update_time_ms",
+    )
+    captured_at_ms = raw["captured_at_ms"]
+    _check_receipt(
+        type(captured_at_ms) is int
+        and install_update_time_ms <= captured_at_ms <= _MAX_EPOCH_MS,
+        "invalid_captured_at_ms",
+    )
+
     return InstallSourceReceipt(
         schema_version=INSTALL_SOURCE_RECEIPT_SCHEMA,
         sample_sha256=sample_sha256,
@@ -464,7 +496,31 @@ def parse_install_source_receipt(raw: Mapping[str, Any]) -> InstallSourceReceipt
         originating_package_name=raw["originating_package_name"],
         package_source=package_source,
         collector_attestation=attestation,
+        capture_session_id=capture_session_id,
+        install_update_time_ms=install_update_time_ms,
+        captured_at_ms=captured_at_ms,
     )
+
+
+def _extract_install_capture_context(
+    apk_report: Mapping[str, Any],
+) -> tuple[str, int, int] | None:
+    """Read optional top-level open-extension install_capture_context binding from apk_report."""
+    ctx = apk_report.get("install_capture_context")
+    if not isinstance(ctx, Mapping) or set(ctx) != _CAPTURE_CONTEXT_KEYS:
+        return None
+    sess_id = ctx.get("capture_session_id")
+    install_ms = ctx.get("install_update_time_ms")
+    captured_ms = ctx.get("captured_at_ms")
+    if (
+        not isinstance(sess_id, str)
+        or _SESSION_ID_RE.fullmatch(sess_id) is None
+        or type(install_ms) is not int
+        or type(captured_ms) is not int
+        or not (1 <= install_ms <= captured_ms <= _MAX_EPOCH_MS)
+    ):
+        return None
+    return sess_id, install_ms, captured_ms
 
 
 def _extract_report_pkg_and_sha(
@@ -543,6 +599,7 @@ def evaluate_sideload_trust(
     verified_signer_set: frozenset[str] = frozenset()
     verification_reason = "apk_bytes_unavailable"
     effective_pkg = "" if report_pkg_conflict else report_pkg
+    apk_sha_mismatch = False
     report_apk_mismatch = report_pkg_conflict
     layer1_binding_complete = False
     if report_pkg_conflict:
@@ -556,6 +613,7 @@ def evaluate_sideload_trust(
             and sig.sample_sha256 is not None
             and not hmac.compare_digest(report_sample_sha, sig.sample_sha256)
         ):
+            apk_sha_mismatch = True
             report_apk_mismatch = True
             verification_reason = "apk_report_sha256_mismatch"
         elif sig.verified and sig.signer_cert_sha256 is not None:
@@ -590,13 +648,18 @@ def evaluate_sideload_trust(
     matched_entry = loaded_baseline.match_package(effective_pkg, exact_case=True)
     exact_case_matched = matched_entry is not None and not report_pkg_conflict
 
-    # Inspect all package-name claims (meta, top-level, verified manifest) for impersonation
-    # detection, never allowing a decoy meta.package_name to hide a conflicting bank claim.
+    # Inspect all package-name claims (meta, top-level, bound verified manifest) for impersonation
+    # detection, never using an unbound mismatched APK's manifest package claim.
     if matched_entry is None:
+        bound_signed_pkg = (
+            sig.signed_package_name
+            if (sig is not None and not apk_sha_mismatch and sig.verified and sig.signed_package_name)
+            else ""
+        )
         candidate_pkgs = (
             pkg_meta_clean,
             pkg_top_clean,
-            sig.signed_package_name if (sig is not None and sig.verified and sig.signed_package_name) else "",
+            bound_signed_pkg,
         )
         for cand in candidate_pkgs:
             if cand:
@@ -616,10 +679,27 @@ def evaluate_sideload_trust(
     exemption_basis: str | None = None
     impersonation_mismatch = False
     mismatch_reason: str | None = None
+    matched_baseline_certs: tuple[str, ...] = ()
 
     # Layer 1: Cryptographic baseline match & impersonation mismatch detection.
-    if matched_entry is not None:
-        sig_signer_hits_pin = bool(verified_signer_set & matched_entry.trusted_cert_sha256s)
+    # Never judge impersonation using an APK whose SHA-256 does not bind to apk_report.
+    if matched_entry is not None and not apk_sha_mismatch:
+        sig_bound = sig is not None
+        sig_affirmatively_unsigned = (
+            sig is not None
+            and not sig.verified
+            and sig.reason_code in _MISSING_MODERN_SIG_REASONS
+        )
+        sig_operational_gap = (
+            sig is not None
+            and not sig.verified
+            and sig.reason_code not in (_CRYPTO_TAMPER_REASONS | _MISSING_MODERN_SIG_REASONS)
+        )
+        if sig_verified and not report_apk_mismatch:
+            matched_baseline_certs = tuple(
+                sorted(verified_signer_set & matched_entry.trusted_cert_sha256s)
+            )
+        sig_signer_hits_pin = bool(matched_baseline_certs)
         any_sig_signers = (
             frozenset(
                 s
@@ -651,7 +731,7 @@ def evaluate_sideload_trust(
             ):
                 impersonation_mismatch = True
                 mismatch_reason = "pinned_signer_mismatch"
-            elif sig is not None and not sig.verified:
+            elif sig_bound and sig is not None and not sig.verified:
                 if sig.reason_code in _CRYPTO_TAMPER_REASONS:
                     impersonation_mismatch = True
                     mismatch_reason = "pinned_package_signature_invalid"
@@ -665,18 +745,22 @@ def evaluate_sideload_trust(
             ):
                 impersonation_mismatch = True
                 mismatch_reason = "pinned_signer_mismatch_unverified_report"
-            elif is_debug or (not sig_verified and (has_suspicious_or_repack or cert_missing)):
+            elif is_debug or (
+                not sig_verified
+                and not sig_operational_gap
+                and (has_suspicious_or_repack or (cert_missing and sig_affirmatively_unsigned))
+            ):
                 impersonation_mismatch = True
                 mismatch_reason = "pinned_package_cert_anomaly"
         else:
             # package_claim_watch_only (0 cert pins): never grants Layer-1 exemption.
-            # Never flag impersonation from heuristic CERT-SUSPICIOUS-* (e.g. keytool
-            # OU=Unknown) or repack_suspected on multi-SDK official apps, nor from
-            # parser-gap cert_missing when cryptographic v2/v3/v3.1 verification passed.
+            # Never flag impersonation from heuristic CERT-SUSPICIOUS-* / repack_suspected,
+            # nor from parser-gap cert_count=0 unless APK signature verification affirmatively
+            # observed missing v2/v3 signatures (never on operational gaps like size_exceeded).
             if sig is not None and not sig.verified and sig.reason_code in _CRYPTO_TAMPER_REASONS:
                 impersonation_mismatch = True
                 mismatch_reason = "protected_package_signature_invalid"
-            elif is_debug or (cert_missing and not sig_verified):
+            elif is_debug or (cert_missing and sig_affirmatively_unsigned):
                 impersonation_mismatch = True
                 mismatch_reason = "protected_package_cert_anomaly"
 
@@ -703,6 +787,14 @@ def evaluate_sideload_trust(
             and bool(effective_pkg)
             and effective_pkg == install_source_receipt.package_name
         )
+        capture_ctx = _extract_install_capture_context(apk_report)
+        session_and_window_matches = (
+            capture_ctx is not None
+            and hmac.compare_digest(capture_ctx[0], install_source_receipt.capture_session_id)
+            and capture_ctx[1] == install_source_receipt.install_update_time_ms
+            and abs(capture_ctx[2] - install_source_receipt.captured_at_ms)
+            <= MAX_CAPTURE_SESSION_WINDOW_MS
+        )
         installer_chain = (
             install_source_receipt.installing_package_name,
             install_source_receipt.initiating_package_name,
@@ -722,6 +814,8 @@ def evaluate_sideload_trust(
         )
         if not (sha_matches and pkg_matches):
             channel_class = "receipt_identity_mismatch"
+        elif not session_and_window_matches:
+            channel_class = "receipt_session_mismatch"
         elif has_browser_or_social or install_source_receipt.package_source in {
             "PACKAGE_SOURCE_DOWNLOADED_FILE",
             "PACKAGE_SOURCE_LOCAL_FILE",
@@ -756,4 +850,5 @@ def evaluate_sideload_trust(
         mismatch_reason=mismatch_reason,
         matched_vendor_id=matched_vendor_id,
         baseline_sha256=loaded_baseline.baseline_sha256,
+        matched_baseline_cert_sha256s=matched_baseline_certs,
     )

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import io
 import struct
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.x509.oid import NameOID
 
+from fxapk.core import apk_sig_verify as _asv
 from fxapk.core import pipeline
 from fxapk.core.apk_sig_verify import (
     _APK_SIG_BLOCK_MAGIC,
@@ -395,9 +398,15 @@ def test_shipped_baseline_bank_watch_entries_and_integrity_redaction(tmp_path: P
 
 def test_layer2_install_source_receipt_policy() -> None:
     sample_sha = hashlib.sha256(b"synthetic-apk-bytes").hexdigest()
+    capture_ctx = {
+        "capture_session_id": "sess-policy-001",
+        "install_update_time_ms": 1_700_000_000_000,
+        "captured_at_ms": 1_700_000_005_000,
+    }
     report = {
         "package_name": "com.alpha.hybrid.loader",
         "meta": {"package_name": "com.alpha.hybrid.loader", "sample_sha256": sample_sha},
+        "install_capture_context": capture_ctx,
         "findings": [],
     }
     store_receipt = parse_install_source_receipt(
@@ -410,6 +419,9 @@ def test_layer2_install_source_receipt_policy() -> None:
             "originating_package_name": None,
             "package_source": "PACKAGE_SOURCE_STORE",
             "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-policy-001",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_004_000,
         }
     )
     # Disabled by default.
@@ -437,6 +449,9 @@ def test_layer2_install_source_receipt_policy() -> None:
             "originating_package_name": None,
             "package_source": "PACKAGE_SOURCE_LOCAL_FILE",
             "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-policy-001",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_004_000,
         }
     )
     d_chat = evaluate_sideload_trust(
@@ -459,6 +474,9 @@ def test_layer2_install_source_receipt_policy() -> None:
                 "originating_package_name": None,
                 "package_source": "PACKAGE_SOURCE_STORE",
                 "collector_attestation": "self_reported_apk",
+                "capture_session_id": "sess-policy-001",
+                "install_update_time_ms": 1_700_000_000_000,
+                "captured_at_ms": 1_700_000_004_000,
             }
         )
 
@@ -572,6 +590,11 @@ def test_redteam_m1_regressions_layer1_layer2_binding_gaps_and_multi_app(tmp_pat
 
     # P0-3: Mismatched apk_path vs report sample_sha256 cannot grant Layer-2 exemption.
     other_sha = hashlib.sha256(b"other-malicious-report").hexdigest()
+    sess_ctx = {
+        "capture_session_id": "sess-redteam-001",
+        "install_update_time_ms": 1_700_000_000_000,
+        "captured_at_ms": 1_700_000_005_000,
+    }
     receipt_for_signed = parse_install_source_receipt(
         {
             "schema_version": INSTALL_SOURCE_RECEIPT_SCHEMA,
@@ -582,12 +605,16 @@ def test_redteam_m1_regressions_layer1_layer2_binding_gaps_and_multi_app(tmp_pat
             "originating_package_name": None,
             "package_source": "PACKAGE_SOURCE_STORE",
             "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-redteam-001",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_004_000,
         }
     )
     d_mismatch = evaluate_sideload_trust(
         apk_report={
             "package_name": "com.example.oa.portal",
             "meta": {"sample_sha256": other_sha},
+            "install_capture_context": sess_ctx,
             "findings": [],
         },
         apk_path=apk_path,
@@ -608,12 +635,16 @@ def test_redteam_m1_regressions_layer1_layer2_binding_gaps_and_multi_app(tmp_pat
             "originating_package_name": "com.android.chrome",
             "package_source": "PACKAGE_SOURCE_STORE",
             "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-redteam-001",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_004_000,
         }
     )
     d_spoof = evaluate_sideload_trust(
         apk_report={
             "package_name": "com.alpha.hybrid.loader",
             "meta": {"sample_sha256": apk_sha},
+            "install_capture_context": sess_ctx,
             "findings": [],
         },
         install_source_receipt=spoofed_receipt,
@@ -622,16 +653,21 @@ def test_redteam_m1_regressions_layer1_layer2_binding_gaps_and_multi_app(tmp_pat
     assert d_spoof.exempt is False
     assert d_spoof.channel_class == "browser_or_social_sideload"
 
-    # P1-4: Operational/tool gap (e.g. size_exceeded / v3_rotation_unsupported) never triggers impersonation.
-    gap_sig = ApkSignatureVerification(
-        False, (), None, False, None, None, "v3_rotation_unsupported"
-    )
-    d_gap = evaluate_sideload_trust(
-        apk_report={"package_name": "com.icbc", "meta": {}, "findings": []},
-        sig_verification=gap_sig,
-    )
-    assert d_gap.exempt is False
-    assert d_gap.impersonation_cert_mismatch is False
+    # P1-4: Operational/tool gap (e.g. size_exceeded / v3_rotation_unsupported) with cert_count=0
+    # never triggers impersonation (preserves coverage gap only).
+    for gap_reason in ("v3_rotation_unsupported", "size_exceeded", "central_directory_budget_exceeded"):
+        gap_sig = ApkSignatureVerification(False, (), None, False, None, None, gap_reason)
+        d_gap = evaluate_sideload_trust(
+            apk_report={
+                "package_name": "com.icbc",
+                "meta": {"cert_count": 0, "certificates": []},
+                "findings": [],
+            },
+            sig_verification=gap_sig,
+        )
+        assert d_gap.exempt is False
+        assert d_gap.impersonation_cert_mismatch is False
+        assert d_gap.mismatch_reason is None
 
     # P1-6: Single-segment wildcard prefix ("com.") and cross-entry overlaps rejected.
     with pytest.raises(TrustedSignerBaselineError):
@@ -715,6 +751,11 @@ def test_redteam3_m1_layer2_missing_sha_repack_conflict_and_single_fd_hash(tmp_p
     benign_sig = verify_apk_v2_v3_signature(benign_path)
     assert benign_sig.verified is True and benign_sig.sample_sha256 is not None
 
+    sess_ctx = {
+        "capture_session_id": "sess-redteam3-001",
+        "install_update_time_ms": 1_700_000_000_000,
+        "captured_at_ms": 1_700_000_005_000,
+    }
     store_receipt = parse_install_source_receipt(
         {
             "schema_version": INSTALL_SOURCE_RECEIPT_SCHEMA,
@@ -725,10 +766,18 @@ def test_redteam3_m1_layer2_missing_sha_repack_conflict_and_single_fd_hash(tmp_p
             "originating_package_name": None,
             "package_source": "PACKAGE_SOURCE_STORE",
             "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-redteam3-001",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_004_000,
         }
     )
     d_missing_sha = evaluate_sideload_trust(
-        apk_report={"package_name": benign_pkg, "meta": {"sample_sha256": None}, "findings": []},
+        apk_report={
+            "package_name": benign_pkg,
+            "meta": {"sample_sha256": None},
+            "install_capture_context": sess_ctx,
+            "findings": [],
+        },
         sig_verification=benign_sig,
         install_source_receipt=store_receipt,
         allow_install_source_exemption=True,
@@ -741,6 +790,7 @@ def test_redteam3_m1_layer2_missing_sha_repack_conflict_and_single_fd_hash(tmp_p
         apk_report={
             "package_name": benign_pkg,
             "meta": {"sample_sha256": f"  {benign_sig.sample_sha256.upper()} \n"},
+            "install_capture_context": sess_ctx,
             "findings": [],
         },
         sig_verification=benign_sig,
@@ -758,6 +808,7 @@ def test_redteam3_m1_layer2_missing_sha_repack_conflict_and_single_fd_hash(tmp_p
                 "sample_sha256": benign_sig.sample_sha256,
                 "repack_identity": {"verdict": "repack_suspected"},
             },
+            "install_capture_context": sess_ctx,
             "findings": [{"id": "CERT-SUSPICIOUS-0"}],
         },
         sig_verification=benign_sig,
@@ -786,33 +837,40 @@ def test_redteam3_m1_layer2_missing_sha_repack_conflict_and_single_fd_hash(tmp_p
 
 
 def _build_por_attr(
-    lineage: list[tuple[Any, bytes]],
-    *,
-    algo_id: int = 0x0101,
+    lineage: list[tuple[Any, bytes, int]],
 ) -> bytes:
-    """Build AOSP v3/v3.1 ProofOfRotation (0x3BA06F8C) attribute value."""
+    """Build AOSP v3/v3.1 ProofOfRotation (0x3BA06F8C) matching official apksigner wire format.
 
-    def _sign_level(key_obj: Any, data: bytes) -> bytes:
+    Each tuple in ``lineage`` is ``(private_key, cert_der, next_algo_id)`` where
+    ``next_algo_id`` is the algorithm used by this node to sign its successor (0 on final node).
+    Nodes follow uint32 version directly with NO outer list length prefix.
+    """
+
+    def _sign_level(key_obj: Any, algo_id: int, data: bytes) -> bytes:
         if algo_id == 0x0101:
             return key_obj.sign(
                 data,
                 padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
                 hashes.SHA256(),
             )
+        if algo_id == 0x0103:
+            return key_obj.sign(data, padding.PKCS1v15(), hashes.SHA256())
         if algo_id == 0x0201:
             return key_obj.sign(data, ec.ECDSA(hashes.SHA256()))
         raise ValueError("unsupported por algo")
 
-    levels = bytearray()
+    out = bytearray(struct.pack("<I", 1))
     prev_key = None
-    for idx, (key_obj, c_der) in enumerate(lineage):
-        parent_algo = 0 if idx == 0 else algo_id
+    prev_next_algo = 0
+    for idx, (key_obj, c_der, next_algo) in enumerate(lineage):
+        parent_algo = 0 if idx == 0 else prev_next_algo
         level_sd = _lp(c_der) + struct.pack("<I", parent_algo)
-        sig_bytes = b"" if idx == 0 else _sign_level(prev_key, level_sd)
-        lvl = _lp(level_sd) + struct.pack("<II", 0x1F, parent_algo) + _lp(sig_bytes)
-        levels += _lp(lvl)
+        sig_bytes = b"" if idx == 0 else _sign_level(prev_key, parent_algo, level_sd)
+        lvl = _lp(level_sd) + struct.pack("<II", 0x17, next_algo) + _lp(sig_bytes)
+        out += _lp(lvl)
         prev_key = key_obj
-    return struct.pack("<I", 1) + _lp(bytes(levels))
+        prev_next_algo = next_algo
+    return bytes(out)
 
 
 def _sign_zip_v2_v3_v31_rotated(
@@ -894,7 +952,7 @@ def _sign_zip_v2_v3_v31_rotated(
     if include_v31:
         root_k = por_root_key if por_root_key is not None else old_key
         root_c = por_root_cert_der if por_root_cert_der is not None else old_cert_der
-        por_val = _build_por_attr([(root_k, root_c), (new_key, new_cert_der)], algo_id=algo_id)
+        por_val = _build_por_attr([(root_k, root_c, algo_id), (new_key, new_cert_der, 0)])
         v31_attrs = _lp(struct.pack("<I", _PROOF_OF_ROTATION_ATTR_ID) + por_val)
         v31_blk = _build_block(
             is_v3_family=True,
@@ -1019,6 +1077,9 @@ def test_blindspot2_api33_v2_v30_v31_key_rotation_coexistence_and_stripping(
         dec = evaluate_sideload_trust(apk_report=report, apk_path=rotated_path, baseline=bl)
         assert dec.exempt is True
         assert dec.exemption_basis == "verified_apk_signer_baseline"
+        assert dec.verified_signer_sha256 == new_sha
+        assert dec.matched_baseline_cert_sha256s == (pinned_sha,)
+        assert dec.to_dict()["matched_baseline_cert_sha256s"] == [pinned_sha]
         assert dec.impersonation_cert_mismatch is False
 
     # 2. Stripping V3.1 from real max_sdk=32 + 0x559F8B02=33 APK MUST yield stripped_v31_detected
@@ -1066,3 +1127,323 @@ def test_blindspot2_api33_v2_v30_v31_key_rotation_coexistence_and_stripping(
     gap_path = tmp_path / "sdk_gap_v31.apk"
     gap_path.write_bytes(gap_bytes)
     assert verify_apk_v2_v3_signature(gap_path).reason_code == "v3_sdk_range_unsupported"
+
+
+# Verbatim minimal APK signed by official Android 15 apksigner.jar with RSA-2048 -> EC-P256
+# key rotation (V2 + V3.0 minSdk=24..maxSdk=32 + V3.1 minSdk=33..MAX with ProofOfRotation).
+_OFFICIAL_APKSIGNER_ROTATED_APK_ZLIB_B64 = (
+    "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"
+    "QBF2QOHHPwFI185h"
+)
+
+
+def test_devin_review_pr337_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lock all 9 PR #337 Devin Review findings against regressions."""
+    # 1. Verbatim official Android-15 apksigner.jar rotated V2 + V3.0 + V3.1 (RSA -> EC) vector.
+    official_bytes = zlib.decompress(base64.b64decode(_OFFICIAL_APKSIGNER_ROTATED_APK_ZLIB_B64))
+    official_apk = tmp_path / "official_apksigner_rotated.apk"
+    official_apk.write_bytes(official_bytes)
+    official_ver = verify_apk_v2_v3_signature(official_apk)
+    assert official_ver.verified is True
+    assert official_ver.reason_code == "verified"
+    assert official_ver.verified_schemes == ("v2", "v3", "v3.1")
+    assert official_ver.signed_package_name == "com.example.apksigner.rotated"
+    assert official_ver.signer_cert_sha256 == (
+        "209a13957fcd07393b374ed8b359f43260202237e59da2bb0ca1c935165c262f"
+    )
+    assert official_ver.all_verified_signer_sha256s == (
+        "209a13957fcd07393b374ed8b359f43260202237e59da2bb0ca1c935165c262f",
+        "9b415731a3417771766d0acf208a740952fa15610a2d6512947bf809fd66fca5",
+    )
+    assert official_ver.sample_sha256 == (
+        "86a16a52d5251dd233534bf42164cc6c7a457774a771267bcee0aedba29ab08c"
+    )
+
+    # Multi-hop synthetic PoR (RSA -> EC -> EC) with distinct per-hop algorithms verifies cleanly.
+    k_a, c_a, sha_a = _make_key_and_cert(kind="rsa", common_name="Hop A")
+    k_b, c_b, sha_b = _make_key_and_cert(kind="ec", common_name="Hop B")
+    k_c, c_c, sha_c = _make_key_and_cert(kind="ec", common_name="Hop C")
+    por_3hop = _build_por_attr([(k_a, c_a, 0x0103), (k_b, c_b, 0x0201), (k_c, c_c, 0)])
+    shas_3hop, dbg_3hop = _asv._verify_proof_of_rotation(por_3hop, c_c)
+    assert shas_3hop == (sha_a, sha_b, sha_c)
+    assert dbg_3hop is False
+
+    # 2. Manifest service scan resolves custom xmlns prefix, local binding, and rejects rebound URI.
+    alt_ns_manifest = (
+        '<manifest xmlns:a="http://schemas.android.com/apk/res/android" '
+        'package="com.alpha.hybrid.loader">'
+        "<application>"
+        '<service a:name=".CustomPrefixVpn" a:permission="android.permission.BIND_VPN_SERVICE"/>'
+        '<service xmlns:s="http://schemas.android.com/apk/res/android" s:name=".LocalNsAssist">'
+        '<intent-filter><action s:name="android.accessibilityservice.AccessibilityService"/>'
+        "</intent-filter></service>"
+        "</application></manifest>"
+    )
+    rep_alt_ns = pipeline.run(
+        FakeContext(manifest_xml=alt_ns_manifest, package_name="com.alpha.hybrid.loader"),
+        AnalysisConfig(online=False),
+    )
+    assert rep_alt_ns.meta.get("service_capabilities") == ["accessibility_service", "vpn_service"]
+
+    rebound_foreign_manifest = (
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" '
+        'package="com.alpha.hybrid.loader">'
+        "<application>"
+        '<service xmlns:android="http://other.invalid/ns" '
+        'android:permission="android.permission.BIND_VPN_SERVICE">'
+        '<intent-filter><action android:name="android.net.VpnService"/></intent-filter>'
+        "</service></application></manifest>"
+    )
+    rep_foreign = pipeline.run(
+        FakeContext(manifest_xml=rebound_foreign_manifest, package_name="com.alpha.hybrid.loader"),
+        AnalysisConfig(online=False),
+    )
+    assert "service_capabilities" not in rep_foreign.meta
+
+    # 3. Mismatched APK SHA must NOT use wrong artifact's cert or tamper failure to flag impersonation.
+    other_sha = hashlib.sha256(b"different-report-subject").hexdigest()
+    wrong_tampered_sig = ApkSignatureVerification(
+        False, (), None, False, None, hashlib.sha256(b"wrong-apk-file").hexdigest(), "signature_invalid"
+    )
+    d_watch_mismatch = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.icbc",
+            "meta": {"package_name": "com.icbc", "sample_sha256": other_sha},
+            "findings": [],
+        },
+        sig_verification=wrong_tampered_sig,
+    )
+    assert d_watch_mismatch.verification_reason == "apk_report_sha256_mismatch"
+    assert d_watch_mismatch.exempt is False
+    assert d_watch_mismatch.impersonation_cert_mismatch is False
+    assert d_watch_mismatch.mismatch_reason is None
+
+    pinned_bl = load_trusted_signer_baseline(_pinned_baseline("com.example.bank.pinned", sha_a))
+    wrong_valid_sig = ApkSignatureVerification(
+        True,
+        ("v2",),
+        sha_b,
+        False,
+        "com.example.bank.pinned",
+        hashlib.sha256(b"other-valid-apk").hexdigest(),
+        "verified",
+        (sha_b,),
+    )
+    d_pin_mismatch = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.example.bank.pinned",
+            "meta": {"package_name": "com.example.bank.pinned", "sample_sha256": other_sha},
+            "findings": [],
+        },
+        sig_verification=wrong_valid_sig,
+        baseline=pinned_bl,
+    )
+    assert d_pin_mismatch.verification_reason == "apk_report_sha256_mismatch"
+    assert d_pin_mismatch.exempt is False
+    assert d_pin_mismatch.impersonation_cert_mismatch is False
+    assert d_pin_mismatch.mismatch_reason is None
+
+    # 4. Same APK installed twice (official store vs later WeChat sideload) gets distinct verdicts;
+    #    replaying Install 1's store receipt onto Install 2 or an unbound report fails closed.
+    pkg = "com.example.dual.install"
+    apk_bytes = _sign_zip_v2_v3(_build_unsigned_zip(pkg), k_a, c_a, include_v2=True)
+    apk_file = tmp_path / "dual_install.apk"
+    apk_file.write_bytes(apk_bytes)
+    apk_sig = verify_apk_v2_v3_signature(apk_file)
+    assert apk_sig.verified is True and apk_sig.sample_sha256 is not None
+
+    store_receipt_1 = parse_install_source_receipt(
+        {
+            "schema_version": INSTALL_SOURCE_RECEIPT_SCHEMA,
+            "sample_sha256": apk_sig.sample_sha256,
+            "package_name": pkg,
+            "initiating_package_name": "com.huawei.appmarket",
+            "installing_package_name": "com.huawei.appmarket",
+            "originating_package_name": None,
+            "package_source": "PACKAGE_SOURCE_STORE",
+            "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-case1-store",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_010_000,
+        }
+    )
+    sideload_receipt_2 = parse_install_source_receipt(
+        {
+            "schema_version": INSTALL_SOURCE_RECEIPT_SCHEMA,
+            "sample_sha256": apk_sig.sample_sha256,
+            "package_name": pkg,
+            "initiating_package_name": "com.tencent.mm",
+            "installing_package_name": "com.tencent.mm",
+            "originating_package_name": None,
+            "package_source": "PACKAGE_SOURCE_LOCAL_FILE",
+            "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-case2-wechat",
+            "install_update_time_ms": 1_700_086_400_000,
+            "captured_at_ms": 1_700_086_410_000,
+        }
+    )
+    report_install_1 = {
+        "package_name": pkg,
+        "meta": {"package_name": pkg, "sample_sha256": apk_sig.sample_sha256},
+        "install_capture_context": {
+            "capture_session_id": "sess-case1-store",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_012_000,
+        },
+        "findings": [],
+    }
+    report_install_2 = {
+        "package_name": pkg,
+        "meta": {"package_name": pkg, "sample_sha256": apk_sig.sample_sha256},
+        "install_capture_context": {
+            "capture_session_id": "sess-case2-wechat",
+            "install_update_time_ms": 1_700_086_400_000,
+            "captured_at_ms": 1_700_086_415_000,
+        },
+        "findings": [],
+    }
+    report_unbound = {
+        "package_name": pkg,
+        "meta": {"package_name": pkg, "sample_sha256": apk_sig.sample_sha256},
+        "findings": [],
+    }
+    d_inst1 = evaluate_sideload_trust(
+        apk_report=report_install_1,
+        sig_verification=apk_sig,
+        install_source_receipt=store_receipt_1,
+        allow_install_source_exemption=True,
+    )
+    assert d_inst1.exempt is True
+    assert d_inst1.channel_class == "official_store_receipt"
+
+    d_inst2 = evaluate_sideload_trust(
+        apk_report=report_install_2,
+        sig_verification=apk_sig,
+        install_source_receipt=sideload_receipt_2,
+        allow_install_source_exemption=True,
+    )
+    assert d_inst2.exempt is False
+    assert d_inst2.channel_class == "browser_or_social_sideload"
+
+    d_replay = evaluate_sideload_trust(
+        apk_report=report_install_2,
+        sig_verification=apk_sig,
+        install_source_receipt=store_receipt_1,
+        allow_install_source_exemption=True,
+    )
+    assert d_replay.exempt is False
+    assert d_replay.channel_class == "receipt_session_mismatch"
+
+    d_unbound = evaluate_sideload_trust(
+        apk_report=report_unbound,
+        sig_verification=apk_sig,
+        install_source_receipt=store_receipt_1,
+        allow_install_source_exemption=True,
+    )
+    assert d_unbound.exempt is False
+    assert d_unbound.channel_class == "receipt_session_mismatch"
+
+    # 5. Sole non-canonical NUL-suffixed AndroidManifest.xml member MUST be rejected.
+    #    (Python ZipInfo truncates at NUL during writestr, so patch placeholder bytes directly.)
+    nul_buf = io.BytesIO()
+    with zipfile.ZipFile(nul_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xmlXXXXX", b'<manifest package="com.example.nul"/>')
+    raw_nul_zip = nul_buf.getvalue().replace(
+        b"AndroidManifest.xmlXXXXX", b"AndroidManifest.xml\x00tail"
+    )
+    assert b"AndroidManifest.xml\x00tail" in raw_nul_zip
+    nul_apk = tmp_path / "sole_nul_manifest.apk"
+    nul_apk.write_bytes(_sign_zip_v2_v3(raw_nul_zip, k_a, c_a, include_v2=True))
+    assert verify_apk_v2_v3_signature(nul_apk).reason_code == "ambiguous_manifest_entries"
+
+    # 6. Central directory byte & entry budget rejected BEFORE allocating index entries.
+    multi_buf = io.BytesIO()
+    with zipfile.ZipFile(multi_buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xml", b'<manifest package="com.example.cd"/>')
+        zf.writestr("assets/a.txt", b"1")
+        zf.writestr("assets/b.txt", b"2")
+    cd_apk = tmp_path / "cd_budget.apk"
+    cd_apk.write_bytes(_sign_zip_v2_v3(multi_buf.getvalue(), k_a, c_a, include_v2=True))
+    assert (
+        verify_apk_v2_v3_signature(cd_apk, max_cd_entries=2).reason_code
+        == "central_directory_budget_exceeded"
+    )
+    assert (
+        verify_apk_v2_v3_signature(cd_apk, max_cd_bytes=64).reason_code
+        == "central_directory_budget_exceeded"
+    )
+
+    # 7. In-place same-length overwrite mid-verification can NEVER splice old SHA with new package.
+    apk_old_bytes = _sign_zip_v2_v3(_build_unsigned_zip("com.example.pkg.aaa"), k_a, c_a)
+    apk_new_bytes = _sign_zip_v2_v3(_build_unsigned_zip("com.example.pkg.bbb"), k_a, c_a)
+    assert len(apk_old_bytes) == len(apk_new_bytes)
+    sha_old = hashlib.sha256(apk_old_bytes).hexdigest()
+
+    # 7a. Overwrite right after _locate_zip_sections -> Merkle verification MUST reject!
+    race_apk = tmp_path / "race_inplace.apk"
+    race_apk.write_bytes(apk_old_bytes)
+    orig_locate = _asv._locate_zip_sections
+
+    def _mutate_after_locate(*args: Any, **kwargs: Any) -> Any:
+        res = orig_locate(*args, **kwargs)
+        race_apk.write_bytes(apk_new_bytes)
+        return res
+
+    monkeypatch.setattr(_asv, "_locate_zip_sections", _mutate_after_locate)
+    ver_race1 = verify_apk_v2_v3_signature(race_apk)
+    assert ver_race1.verified is False
+    assert ver_race1.reason_code == "content_digest_mismatch"
+    monkeypatch.setattr(_asv, "_locate_zip_sections", orig_locate)
+
+    # 7b. Overwrite right after _compute_merkle_digests_and_file_sha256 -> manifest comes from
+    #     already-hashed in-memory slice so SHA and package remain strictly atomic (old + aaa).
+    race_apk.write_bytes(apk_old_bytes)
+    orig_merkle = _asv._compute_merkle_digests_and_file_sha256
+
+    def _mutate_after_merkle(*args: Any, **kwargs: Any) -> Any:
+        res = orig_merkle(*args, **kwargs)
+        race_apk.write_bytes(apk_new_bytes)
+        return res
+
+    monkeypatch.setattr(_asv, "_compute_merkle_digests_and_file_sha256", _mutate_after_merkle)
+    ver_race2 = verify_apk_v2_v3_signature(race_apk)
+    assert ver_race2.verified is True
+    assert ver_race2.sample_sha256 == sha_old
+    assert ver_race2.signed_package_name == "com.example.pkg.aaa"

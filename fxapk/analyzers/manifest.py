@@ -30,6 +30,7 @@ from fxapk.core.models import (
     Severity,
 )
 from fxapk.core.registry import BaseAnalyzer, load_rules
+from fxapk.core.xmlutil import ANDROID_NS as _ANDROID_NS
 from fxapk.core.xmlutil import UnsafeXmlError as _UnsafeXmlError
 from fxapk.core.xmlutil import android_attr as _android_attr
 from fxapk.core.xmlutil import safe_fromstring as _safe_fromstring
@@ -47,6 +48,88 @@ _SEVERITY_BY_NAME = {s.name: s for s in Severity}
 _XPOSED_META_NAMES = frozenset(
     {"xposedmodule", "xposedminversion", "xposeddescription", "xposedscope"}
 )
+
+
+def _apply_xmlns_bindings(
+    elem: ET.Element, parent_ns: dict[str, str], parent_default_ns: str
+) -> tuple[dict[str, str], str]:
+    """Propagate xmlns prefix bindings and local rebindings from parent to elem."""
+    ns_map = dict(parent_ns)
+    default_ns = parent_default_ns
+    for key, val in elem.attrib.items():
+        if key == "xmlns":
+            default_ns = val
+        elif key.startswith("xmlns:"):
+            prefix = key[6:]
+            if prefix:
+                ns_map[prefix] = val
+    return ns_map, default_ns
+
+
+def _unnamespaced_tag(elem: ET.Element, default_ns: str) -> str:
+    """Return local element name only when element is in the empty Android manifest namespace."""
+    tag = elem.tag
+    if tag.startswith("{"):
+        uri, _, local = tag[1:].partition("}")
+        return local if uri == "" else ""
+    if ":" in tag or default_ns:
+        return ""
+    return tag
+
+
+def _android_ns_attr(elem: ET.Element, attr_name: str, ns_map: dict[str, str]) -> str:
+    """Read an Android-namespace attribute resolving arbitrary xmlns prefixes & rebindings."""
+    expanded = elem.attrib.get(f"{{{_ANDROID_NS}}}{attr_name}")
+    if expanded is not None:
+        return expanded.strip()
+    saw_prefixed_same_local = False
+    for key, val in elem.attrib.items():
+        if ":" in key and not key.startswith("xmlns:"):
+            pfx, lname = key.split(":", 1)
+            if lname == attr_name:
+                saw_prefixed_same_local = True
+                if ns_map.get(pfx) == _ANDROID_NS:
+                    return val.strip()
+    # Preserve bare unprefixed fallback for decompiled XML snippets without prefix rebinding.
+    if not saw_prefixed_same_local:
+        bare = elem.attrib.get(attr_name)
+        if bare is not None:
+            return bare.strip()
+    return ""
+
+
+def _extract_service_capabilities_ns_aware(root: ET.Element) -> list[str]:
+    """Scan all <application>/<service> elements using Android namespace URI resolution."""
+    # Default android prefix only if root does not rebind xmlns:android to another URI.
+    root_ns, root_default_ns = _apply_xmlns_bindings(root, {"android": _ANDROID_NS}, "")
+    service_caps: set[str] = set()
+    for app_elem in root:
+        app_ns, app_default_ns = _apply_xmlns_bindings(app_elem, root_ns, root_default_ns)
+        if _unnamespaced_tag(app_elem, app_default_ns) != "application":
+            continue
+        for svc in app_elem:
+            svc_ns, svc_default_ns = _apply_xmlns_bindings(svc, app_ns, app_default_ns)
+            if _unnamespaced_tag(svc, svc_default_ns) != "service":
+                continue
+            perm = _android_ns_attr(svc, "permission", svc_ns)
+            if perm == "android.permission.BIND_VPN_SERVICE":
+                service_caps.add("vpn_service")
+            elif perm == "android.permission.BIND_ACCESSIBILITY_SERVICE":
+                service_caps.add("accessibility_service")
+            for flt in svc:
+                flt_ns, flt_default_ns = _apply_xmlns_bindings(flt, svc_ns, svc_default_ns)
+                if _unnamespaced_tag(flt, flt_default_ns) != "intent-filter":
+                    continue
+                for act in flt:
+                    act_ns, act_default_ns = _apply_xmlns_bindings(act, flt_ns, flt_default_ns)
+                    if _unnamespaced_tag(act, act_default_ns) != "action":
+                        continue
+                    act_name = _android_ns_attr(act, "name", act_ns)
+                    if act_name == "android.net.VpnService":
+                        service_caps.add("vpn_service")
+                    elif act_name == "android.accessibilityservice.AccessibilityService":
+                        service_caps.add("accessibility_service")
+    return sorted(service_caps)
 
 
 def _parse_int(value: str | None) -> int | None:
@@ -284,24 +367,10 @@ class ManifestAnalyzer(BaseAnalyzer):
                 meta["xposed_module"] = True
                 meta["xposed_markers"] = sorted(set(markers))
 
-        # 扫全部 <application> 下的 <service>（防多 <application> 诱饵遮蔽）。
-        service_caps: set[str] = set()
-        for app_elem in root.findall("application"):
-            for svc in app_elem.findall("service"):
-                perm = (_android_attr(svc, "permission") or "").strip()
-                if perm == "android.permission.BIND_VPN_SERVICE":
-                    service_caps.add("vpn_service")
-                elif perm == "android.permission.BIND_ACCESSIBILITY_SERVICE":
-                    service_caps.add("accessibility_service")
-                for flt in svc.findall("intent-filter"):
-                    for act in flt.findall("action"):
-                        act_name = (_android_attr(act, "name") or "").strip()
-                        if act_name == "android.net.VpnService":
-                            service_caps.add("vpn_service")
-                        elif act_name == "android.accessibilityservice.AccessibilityService":
-                            service_caps.add("accessibility_service")
+        # 扫全部 <application> 下的 <service>（按 Android 命名空间 URI 解析前缀与局部重绑定）。
+        service_caps = _extract_service_capabilities_ns_aware(root)
         if service_caps:
-            meta["service_capabilities"] = sorted(service_caps)
+            meta["service_capabilities"] = service_caps
 
     # ------------------------------------------------------------------
     # Finding 生成

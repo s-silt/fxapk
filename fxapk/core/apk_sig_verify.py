@@ -23,6 +23,8 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 MAX_APK_VERIFY_BYTES: int = 512 * 1024 * 1024
+MAX_CD_BYTES: int = 16 * 1024 * 1024
+MAX_CD_ENTRIES: int = 65_534
 _MAX_SIGNING_BLOCK_BYTES: int = 16 * 1024 * 1024
 _MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024
 _CHUNK_SIZE: int = 1024 * 1024
@@ -126,10 +128,26 @@ class _LenReader:
             raise _BlockError("invalid_signing_block")
 
 
+@dataclass(frozen=True, slots=True)
+class _ManifestCdEntry:
+    orig_name: str
+    is_dir: bool
+    flags: int
+    compress_type: int
+    crc32: int
+    compressed_size: int
+    uncompressed_size: int
+    local_header_offset: int
+
+
 def _locate_zip_sections(
-    fh: Any, file_size: int
-) -> tuple[int, int, int, bytes, dict[int, bytes]]:
-    """Locate EOCD, Central Directory, and APK Signing Block ID-value pairs."""
+    fh: Any,
+    file_size: int,
+    *,
+    max_cd_bytes: int = MAX_CD_BYTES,
+    max_cd_entries: int = MAX_CD_ENTRIES,
+) -> tuple[int, int, int, bytes, bytes, bytes, bytes, int, dict[int, bytes]]:
+    """Locate EOCD, bounded Central Directory, and APK Signing Block ID-value pairs."""
     if file_size < 22:
         raise _BlockError("invalid_zip_eocd")
     tail_len = min(file_size, 65535 + 22)
@@ -177,6 +195,8 @@ def _locate_zip_sections(
         or cd_offset + cd_size != eocd_offset
     ):
         raise _BlockError("invalid_zip_eocd")
+    if entries_total > max_cd_entries or cd_size > max_cd_bytes:
+        raise _BlockError("central_directory_budget_exceeded")
 
     if cd_offset < 32:
         raise _BlockError("missing_signing_block")
@@ -222,9 +242,24 @@ def _locate_zip_sections(
         id_values[block_id] = pairs_view[pos + 4 : pos + pair_len].tobytes()
         pos += pair_len
 
+    fh.seek(cd_offset)
+    cd_bytes = fh.read(cd_size)
+    if len(cd_bytes) != cd_size:
+        raise _BlockError("file_unreadable")
+
     patched_eocd = bytearray(eocd_bytes)
     struct.pack_into("<I", patched_eocd, 16, sig_block_offset)
-    return sig_block_offset, cd_offset, eocd_offset, bytes(patched_eocd), id_values
+    return (
+        sig_block_offset,
+        cd_offset,
+        eocd_offset,
+        block,
+        cd_bytes,
+        eocd_bytes,
+        bytes(patched_eocd),
+        entries_total,
+        id_values,
+    )
 
 
 def _verify_raw_signature(
@@ -289,15 +324,14 @@ def _verify_proof_of_rotation(
     version = reader.read_u32()
     if version != 1:
         raise _BlockError("invalid_signing_block")
-    levels_raw = reader.read_prefixed()
-    reader.require_eof()
 
-    levels_reader = _LenReader(levels_raw)
+    # AOSP wire format places length-prefixed SigningCertificateNode entries
+    # directly after uint32 version (no outer list length prefix).
     level_blobs: list[bytes] = []
-    while levels_reader.remaining > 0:
+    while reader.remaining > 0:
         if len(level_blobs) >= 32:
             raise _BlockError("invalid_signing_block")
-        level_blobs.append(levels_reader.read_prefixed())
+        level_blobs.append(reader.read_prefixed())
     if not level_blobs:
         raise _BlockError("invalid_signing_block")
 
@@ -305,13 +339,14 @@ def _verify_proof_of_rotation(
     seen_shas: set[str] = set()
     any_debug = False
     prev_pub: Any = None
+    prev_next_algo: int = 0
     last_cert_der = b""
 
     for idx, lvl_blob in enumerate(level_blobs):
         lr = _LenReader(lvl_blob)
         level_sd = lr.read_prefixed()
         _flags = lr.read_u32()
-        sig_algo = lr.read_u32()
+        next_algo = lr.read_u32()
         sig_bytes = lr.read_prefixed()
         lr.require_eof()
 
@@ -349,13 +384,14 @@ def _verify_proof_of_rotation(
             if sig_bytes != b"":
                 raise _BlockError("invalid_signing_block")
         else:
-            if sig_algo != parent_algo:
+            if not sig_bytes or parent_algo != prev_next_algo:
                 raise _BlockError("invalid_signing_block")
-            if sig_algo not in _SUPPORTED_ALGOS:
+            if parent_algo not in _SUPPORTED_ALGOS:
                 raise _BlockError("unsupported_algorithm")
-            _verify_raw_signature(prev_pub, sig_algo, sig_bytes, level_sd)
+            _verify_raw_signature(prev_pub, parent_algo, sig_bytes, level_sd)
 
         prev_pub = cert_pub
+        prev_next_algo = next_algo
         last_cert_der = node_cert_der
 
     if not hmac.compare_digest(last_cert_der, active_leaf_der):
@@ -553,16 +589,132 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
     )
 
 
+def _member_key_for_manifest(orig_name: str) -> tuple[str, bool]:
+    """Canonical ZIP member key from raw central-directory spelling (PR #331 parity)."""
+    text = orig_name.partition("\x00")[0].replace("\\", "/")
+    is_dir = text.endswith("/")
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts), is_dir
+
+
+def _canonical_manifest_alias(orig_name: str) -> bool:
+    """Detect AndroidManifest.xml including path-alias and NUL-suffix variants."""
+    key, _is_dir = _member_key_for_manifest(orig_name)
+    return key == "AndroidManifest.xml" or (
+        "\x00" in orig_name and "AndroidManifest.xml" in orig_name
+    )
+
+
+def _parse_central_directory_manifest(
+    cd_bytes: bytes,
+    entries_total: int,
+    sig_block_offset: int,
+    max_cd_entries: int,
+) -> tuple[_ManifestCdEntry | None, str | None]:
+    """Validate bounded Central Directory headers and locate unique AndroidManifest.xml."""
+    cd_len = len(cd_bytes)
+    pos = 0
+    actual_entries = 0
+    matches: list[_ManifestCdEntry] = []
+
+    while pos < cd_len:
+        actual_entries += 1
+        if actual_entries > max_cd_entries:
+            raise _BlockError("central_directory_budget_exceeded")
+        if pos + 46 > cd_len or cd_bytes[pos : pos + 4] != b"PK\x01\x02":
+            raise _BlockError("invalid_zip_eocd")
+        (
+            _ver_made,
+            _ver_need,
+            flags,
+            compress_type,
+            _mod_time,
+            _mod_date,
+            crc32,
+            comp_size,
+            uncomp_size,
+            name_len,
+            extra_len,
+            comment_len,
+            _disk_start,
+            _int_attr,
+            _ext_attr,
+            local_hdr_off,
+        ) = struct.unpack_from("<HHHHHHIIIHHHHHII", cd_bytes, pos + 4)
+        next_pos = pos + 46 + name_len + extra_len + comment_len
+        if next_pos > cd_len:
+            raise _BlockError("invalid_zip_eocd")
+        name_raw = cd_bytes[pos + 46 : pos + 46 + name_len]
+        try:
+            orig_name = name_raw.decode("utf-8" if (flags & 0x800) else "cp437", errors="strict")
+        except UnicodeDecodeError:
+            raise _BlockError("invalid_zip_eocd") from None
+        if _canonical_manifest_alias(orig_name):
+            if (
+                comp_size == 0xFFFFFFFF
+                or uncomp_size == 0xFFFFFFFF
+                or local_hdr_off == 0xFFFFFFFF
+            ):
+                raise _BlockError("zip64_unsupported")
+            _key, is_dir = _member_key_for_manifest(orig_name)
+            matches.append(
+                _ManifestCdEntry(
+                    orig_name=orig_name,
+                    is_dir=is_dir,
+                    flags=flags,
+                    compress_type=compress_type,
+                    crc32=crc32,
+                    compressed_size=comp_size,
+                    uncompressed_size=uncomp_size,
+                    local_header_offset=local_hdr_off,
+                )
+            )
+        pos = next_pos
+
+    if pos != cd_len or actual_entries != entries_total:
+        raise _BlockError("invalid_zip_eocd")
+    if len(matches) == 0:
+        return None, "missing_manifest"
+    if len(matches) > 1 or matches[0].orig_name != "AndroidManifest.xml" or matches[0].is_dir:
+        return None, "ambiguous_manifest_entries"
+
+    entry = matches[0]
+    if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        return None, "unsupported_manifest_compression"
+    if (
+        entry.uncompressed_size > _MAX_MANIFEST_BYTES
+        or entry.compressed_size > _MAX_MANIFEST_BYTES + 65536
+    ):
+        return None, "manifest_size_exceeded"
+    if entry.local_header_offset + 30 > sig_block_offset:
+        return None, "manifest_unreadable"
+    return entry, None
+
+
 def _compute_merkle_digests_and_file_sha256(
     fh: Any,
     file_size: int,
     sig_block_offset: int,
-    cd_offset: int,
-    eocd_offset: int,
+    sig_block_bytes: bytes,
+    cd_bytes: bytes,
+    raw_eocd: bytes,
     patched_eocd: bytes,
     hash_names: set[str],
-) -> tuple[dict[str, bytes], str]:
-    """Stream APK once for full file SHA-256 and 1 MiB chunked v2/v3 Merkle digests."""
+    manifest_cd: _ManifestCdEntry | None = None,
+) -> tuple[dict[str, bytes], str, bytes | None]:
+    """Stream section 1 once while hashing in-memory sig block, CD, EOCD, and capturing manifest.
+
+    Every byte of the APK is read from the OS descriptor at most once so in-place
+    same-length writes cannot splice hashes and manifest bytes across snapshots.
+    """
     file_hasher = hashlib.sha256()
     chunk_lists: dict[str, list[bytes]] = {name: [] for name in hash_names}
     total_chunks = 0
@@ -577,32 +729,55 @@ def _compute_merkle_digests_and_file_sha256(
             h.update(chunk)
             chunk_lists[name].append(h.digest())
 
-    def _stream_range(start: int, end: int, *, include_in_merkle: bool) -> None:
-        fh.seek(start)
-        remaining = end - start
-        while remaining > 0:
-            to_read = min(_CHUNK_SIZE, remaining)
-            buf = fh.read(to_read)
-            if len(buf) != to_read:
-                raise _BlockError("file_unreadable")
-            file_hasher.update(buf)
-            if include_in_merkle:
-                _feed_chunk(buf)
-            remaining -= to_read
+    cap_start = 0
+    cap_end = 0
+    captured: bytearray | None = None
+    if manifest_cd is not None:
+        cap_start = manifest_cd.local_header_offset
+        cap_end = min(
+            sig_block_offset,
+            cap_start + 30 + 65535 + 65535 + manifest_cd.compressed_size,
+        )
+        captured = bytearray()
 
-    _stream_range(0, sig_block_offset, include_in_merkle=True)
-    _stream_range(sig_block_offset, cd_offset, include_in_merkle=False)
-    _stream_range(cd_offset, eocd_offset, include_in_merkle=True)
+    fh.seek(0)
+    offset = 0
+    while offset < sig_block_offset:
+        to_read = min(_CHUNK_SIZE, sig_block_offset - offset)
+        buf = fh.read(to_read)
+        if len(buf) != to_read:
+            raise _BlockError("file_unreadable")
+        file_hasher.update(buf)
+        _feed_chunk(buf)
+        if captured is not None:
+            seg_start = max(offset, cap_start)
+            seg_end = min(offset + to_read, cap_end)
+            if seg_start < seg_end:
+                captured.extend(buf[seg_start - offset : seg_end - offset])
+        offset += to_read
 
-    fh.seek(eocd_offset)
-    raw_eocd = fh.read(file_size - eocd_offset + 1)
-    if len(raw_eocd) != file_size - eocd_offset or len(raw_eocd) != len(patched_eocd):
+    file_hasher.update(sig_block_bytes)
+
+    file_hasher.update(cd_bytes)
+    pos = 0
+    while pos < len(cd_bytes):
+        _feed_chunk(cd_bytes[pos : pos + _CHUNK_SIZE])
+        pos += _CHUNK_SIZE
+
+    if len(raw_eocd) != len(patched_eocd):
         raise _BlockError("file_unreadable")
     file_hasher.update(raw_eocd)
     pos = 0
     while pos < len(patched_eocd):
         _feed_chunk(patched_eocd[pos : pos + _CHUNK_SIZE])
         pos += _CHUNK_SIZE
+
+    st_end = os.fstat(fh.fileno())
+    if st_end.st_size != file_size:
+        raise _BlockError("file_unreadable")
+    fh.seek(file_size)
+    if fh.read(1) != b"":
+        raise _BlockError("file_unreadable")
 
     top_digests: dict[str, bytes] = {}
     top_prefix = b"\x5a" + struct.pack("<I", total_chunks)
@@ -612,61 +787,56 @@ def _compute_merkle_digests_and_file_sha256(
         for item in chunk_lists[name]:
             h.update(item)
         top_digests[name] = h.digest()
-    return top_digests, file_hasher.hexdigest()
+    return top_digests, file_hasher.hexdigest(), (bytes(captured) if captured is not None else None)
 
 
-def _canonical_manifest_alias(name: str) -> bool:
-    """Detect AndroidManifest.xml including path-alias variants (PR #331 parity)."""
-    cleaned = name.replace("\\", "/").lstrip("/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    return cleaned == "AndroidManifest.xml" or "\x00" in name and "AndroidManifest.xml" in name
-
-
-def _extract_signed_package_name_from_stream(fh: Any) -> tuple[str | None, str | None]:
-    """Read unique AndroidManifest.xml from the already-open verified file handle.
-
-    Returns ``(package_name, error_reason_code)``. Rejects missing manifests,
-    duplicate/aliased manifest entries, unsupported compression methods, and
-    unbounded decompression bombs.
-    """
-    fh.seek(0)
+def _extract_signed_package_name_from_slice(
+    manifest_cd: _ManifestCdEntry, manifest_slice: bytes | None
+) -> tuple[str | None, str | None]:
+    """Decode AndroidManifest.xml package name purely from the already-hashed in-memory slice."""
+    if manifest_slice is None or len(manifest_slice) < 30 or manifest_slice[:4] != b"PK\x03\x04":
+        return None, "manifest_unreadable"
+    l_flags, l_method = struct.unpack_from("<HH", manifest_slice, 6)
+    l_name_len, l_extra_len = struct.unpack_from("<HH", manifest_slice, 26)
+    if l_method != manifest_cd.compress_type:
+        return None, "manifest_unreadable"
+    data_start = 30 + l_name_len + l_extra_len
+    data_end = data_start + manifest_cd.compressed_size
+    if data_end > len(manifest_slice):
+        return None, "manifest_unreadable"
+    local_name_raw = manifest_slice[30 : 30 + l_name_len]
     try:
-        with zipfile.ZipFile(fh, "r") as zf:
-            infos = zf.infolist()
-            matches = [info for info in infos if _canonical_manifest_alias(info.filename)]
-            if len(matches) == 0:
-                return None, "missing_manifest"
-            if len(matches) > 1 or matches[0].filename != "AndroidManifest.xml":
-                return None, "ambiguous_manifest_entries"
-            info = matches[0]
-            if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                return None, "unsupported_manifest_compression"
-            chunks: list[bytes] = []
-            total = 0
-            with zf.open(info, "r") as member:
-                while True:
-                    chunk = member.read(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > _MAX_MANIFEST_BYTES:
-                        return None, "manifest_size_exceeded"
-                    chunks.append(chunk)
-            raw = b"".join(chunks)
-    except (
-        OSError,
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        zlib.error,
-        RuntimeError,
-        NotImplementedError,
-        EOFError,
-        ValueError,
-    ):
+        local_name = local_name_raw.decode(
+            "utf-8" if (l_flags & 0x800) else "cp437", errors="strict"
+        )
+    except UnicodeDecodeError:
+        return None, "manifest_unreadable"
+    if local_name != "AndroidManifest.xml":
+        return None, "ambiguous_manifest_entries"
+
+    comp_data = manifest_slice[data_start:data_end]
+    try:
+        if manifest_cd.compress_type == zipfile.ZIP_STORED:
+            raw = comp_data
+        else:
+            decomp = zlib.decompressobj(-15)
+            raw = decomp.decompress(comp_data, _MAX_MANIFEST_BYTES + 1)
+            if len(raw) > _MAX_MANIFEST_BYTES or decomp.unconsumed_tail:
+                return None, "manifest_size_exceeded"
+            tail_raw = decomp.flush()
+            if len(raw) + len(tail_raw) > _MAX_MANIFEST_BYTES:
+                return None, "manifest_size_exceeded"
+            raw += tail_raw
+            if not decomp.eof:
+                return None, "manifest_unreadable"
+    except (zlib.error, ValueError):
         return None, "manifest_unreadable"
 
-    if not raw:
+    if (
+        not raw
+        or len(raw) != manifest_cd.uncompressed_size
+        or (zlib.crc32(raw) & 0xFFFFFFFF) != manifest_cd.crc32
+    ):
         return None, "manifest_unreadable"
 
     xml_text: str | None = None
@@ -727,7 +897,11 @@ def _hash_open_regular_stream(
 
 
 def verify_apk_v2_v3_signature(
-    apk_path: Path, *, max_bytes: int = MAX_APK_VERIFY_BYTES
+    apk_path: Path,
+    *,
+    max_bytes: int = MAX_APK_VERIFY_BYTES,
+    max_cd_bytes: int = MAX_CD_BYTES,
+    max_cd_entries: int = MAX_CD_ENTRIES,
 ) -> ApkSignatureVerification:
     """Cryptographically verify APK Signature Scheme v2/v3 offline.
 
@@ -782,8 +956,24 @@ def verify_apk_v2_v3_signature(
                 )
 
             try:
-                sig_block_offset, cd_offset, eocd_offset, patched_eocd, id_values = (
-                    _locate_zip_sections(fh, st.st_size)
+                (
+                    sig_block_offset,
+                    _cd_offset,
+                    _eocd_offset,
+                    sig_block_bytes,
+                    cd_bytes,
+                    raw_eocd,
+                    patched_eocd,
+                    entries_total,
+                    id_values,
+                ) = _locate_zip_sections(
+                    fh,
+                    st.st_size,
+                    max_cd_bytes=max_cd_bytes,
+                    max_cd_entries=max_cd_entries,
+                )
+                manifest_cd, manifest_cd_err = _parse_central_directory_manifest(
+                    cd_bytes, entries_total, sig_block_offset, max_cd_entries
                 )
                 has_v2 = _APK_SIG_V2_BLOCK_ID in id_values
                 has_v3 = _APK_SIG_V3_BLOCK_ID in id_values
@@ -838,14 +1028,18 @@ def verify_apk_v2_v3_signature(
                         raise _BlockError("v3_sdk_range_unsupported")
 
                 hash_names = {item.digest_hash_name for item in parsed_schemes}
-                actual_digests, sample_sha256 = _compute_merkle_digests_and_file_sha256(
-                    fh,
-                    st.st_size,
-                    sig_block_offset,
-                    cd_offset,
-                    eocd_offset,
-                    patched_eocd,
-                    hash_names,
+                actual_digests, sample_sha256, manifest_slice = (
+                    _compute_merkle_digests_and_file_sha256(
+                        fh,
+                        st.st_size,
+                        sig_block_offset,
+                        sig_block_bytes,
+                        cd_bytes,
+                        raw_eocd,
+                        patched_eocd,
+                        hash_names,
+                        manifest_cd=manifest_cd,
+                    )
                 )
                 for item in parsed_schemes:
                     computed = actual_digests[item.digest_hash_name]
@@ -887,7 +1081,11 @@ def verify_apk_v2_v3_signature(
                 is_debug = any(item.is_debug_cert for item in parsed_schemes)
                 schemes = tuple(item.scheme for item in parsed_schemes)
 
-                signed_pkg, manifest_err = _extract_signed_package_name_from_stream(fh)
+                if manifest_cd_err is not None or manifest_cd is None:
+                    raise _BlockError(manifest_cd_err or "manifest_unreadable")
+                signed_pkg, manifest_err = _extract_signed_package_name_from_slice(
+                    manifest_cd, manifest_slice
+                )
                 if manifest_err is not None:
                     raise _BlockError(manifest_err)
             except _BlockError as err:
