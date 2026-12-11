@@ -51,7 +51,8 @@ _SNIPPET_MAX = 200
 _KEYWORD_WINDOW = 200
 
 # 有界 URL 提取正则（字符类、无嵌套量词 → 线性、无 ReDoS）。
-_CAUTION = re.compile(r"防骗|反诈|谨防|请勿|安全提醒|警示|反欺诈|诈骗|科普|示例|不支持|禁止|"
+# Abstain from elevation on any deception wording, including generic warnings.
+_CAUTION = re.compile(r"[骗诈]|警惕|谨防|请勿|提醒|警示|科普|示例|不支持|禁止|"
                       r"do not|warning|example|training", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s\"'<>)\]}\\]+", re.IGNORECASE)
 

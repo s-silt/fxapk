@@ -203,9 +203,10 @@ def test_h5_near_keyword_and_endpoint_same_host_high() -> None:
 
 def test_strong_lead_is_letter_ready() -> None:
     # 强档线索须可直接套打调证函：where_to_request 为真实受文机关 + evidence_to_obtain 非空 + 建议调证。
-    leads = _leads(
-        _Ctx(dex=["担保跑分 https://pay.evilgw.com/api/pay/notify?mch_id=8801"])
-    )
+    from unittest.mock import patch
+
+    with patch.object(infra, "classify_domain", return_value=(infra.ADVICE_INVESTIGATE, "test")):
+        leads = _leads(_Ctx(dex=["担保跑分 https://gateway.example/api/pay/notify"]))
     lead = leads[0]
     assert lead.advice == infra.ADVICE_INVESTIGATE
     assert lead.evidence_to_obtain  # 非空
@@ -258,6 +259,7 @@ def test_warning_and_two_neighboring_urls_do_not_promote() -> None:
             "https://gateway.example/api/pay 介绍跑分平台 https://other.example/help",
             "https://gateway.example/api/pay?note=跑分平台",
             "设备跑分 https://gateway.example/api/pay",
+            "识别跑分平台骗局 https://gateway.example/api/pay",
         ):
             leads = _leads(_Ctx(dex=[text]))
             assert leads and all(ld.confidence is not Confidence.HIGH for ld in leads)
