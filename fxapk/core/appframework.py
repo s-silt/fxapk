@@ -329,6 +329,74 @@ def _bound_static_directory(stream: io.BytesIO, raw: bytes) -> None:
             raise ArchiveError("archive_directory_invalid")
 
 
+def _member_key(raw: str) -> tuple[str, bool]:
+    """Canonical key for *rejecting* aliases, never a path used to read bytes."""
+    # ZipInfo.filename may hide a NUL suffix, and on Windows normalizes backslashes.
+    # Only orig_filename preserves the spelling recorded in the central directory.
+    text = raw.partition("\x00")[0].replace("\\", "/")
+    directory = text.endswith("/")
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+        else:
+            parts.append(part)
+    return "/".join(parts), directory
+
+
+class _StaticMemberInventory:
+    """Bounded index of central entries. Never extract, fold general ZIP names, or pick a duplicate."""
+
+    def __init__(self, archive: ZipFile) -> None:
+        entries: dict[str, ZipInfo] = {}
+        blocked: set[str] = set()
+        dirs: set[str] = set()
+        for entry in archive.infolist():
+            raw = entry.orig_filename
+            key, directory = _member_key(raw)
+            if not key:
+                continue
+            if directory:
+                dirs.add(key)
+                # Repeated empty directory entries alone do not compete for a file read.
+                continue
+            if key in entries or raw != key or entry.filename != key:
+                blocked.add(key)
+            entries[key] = entry
+
+        # A file cannot also be a directory or have children. Sorting with an
+        # appended slash makes ancestors adjacent to their subtree (even a! / a).
+        # Only walk the outermost conflicting prefix: no quadratic prefix table.
+        tree = sorted(key + "/" for key in entries.keys() | dirs)
+        conflict_prefix = ""
+        for i, item in enumerate(tree):
+            key = item[:-1]
+            if conflict_prefix and item.startswith(conflict_prefix):
+                if key in entries:
+                    blocked.add(key)
+                continue
+            conflict_prefix = ""
+            if key in entries and (key in dirs or (i + 1 < len(tree) and tree[i + 1].startswith(item))):
+                blocked.add(key)
+                conflict_prefix = item
+        self.ambiguous_names = frozenset(blocked)
+        self.entries = {name: info for name, info in entries.items() if name not in blocked}
+
+    def read(self, archive: ZipFile, caps: Mapping[str, int]) -> dict[str, _MemberRead]:
+        result: dict[str, _MemberRead] = {}
+        for name, cap in caps.items():
+            if name in self.ambiguous_names:
+                result[name] = None, "ambiguous"
+            elif (info := self.entries.get(name)) is None:
+                result[name] = None, "unreadable"
+            else:
+                result[name] = _read_static_member(archive, [info], cap)
+        return result
+
+
 def read_static_markers(ctx: AnalysisContext, caps: Mapping[str, int]) -> dict[str, _MemberRead]:
     """Read selected original ZIP members from one bounded, hash-bound immutable copy."""
     if not caps:
@@ -344,14 +412,7 @@ def read_static_markers(ctx: AnalysisContext, caps: Mapping[str, int]) -> dict[s
                 with io.BytesIO(raw) as stream:
                     _bound_static_directory(stream, raw)
                     with ZipFile(stream) as archive:
-                        matches: dict[str, list[ZipInfo]] = {name: [] for name in caps}
-                        for entry in archive.infolist():
-                            if entry.filename in matches:
-                                matches[entry.filename].append(entry)
-                        return {
-                            name: _read_static_member(archive, matches[name], cap)
-                            for name, cap in caps.items()
-                        }
+                        return _StaticMemberInventory(archive).read(archive, caps)
         except _ZIP_READ_ERRORS as exc:
             if str(exc) == "input_byte_budget" or (
                 isinstance(exc, ArchiveError) and str(exc) == "archive_directory_budget"
