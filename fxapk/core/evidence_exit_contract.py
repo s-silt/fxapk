@@ -167,7 +167,7 @@ EXPECTED_GAPS = {
 #: 孤儿扫描因「有生产读取」判它非孤儿，证据契约因「不在人工清单里」看不见它，
 #: 三类 gap 仍全零。**两道门都过，而那个信号其实没到任何人眼前。**
 #:
-#: 本表把当下 47 个 signal 键里未被证据单元覆盖的 35 个钉住。新增 signal 键必须二选一：
+#: 本表显式列出未被证据单元覆盖的 signal 键。新增 signal 键必须二选一：
 #: 要么建一个证据单元（说明它到达哪个出口），要么显式加进本表并说明为什么暂不建。
 #: ★这不是「覆盖全部 signal 键」——证据契约的范围本就是已审过的那批；
 #:   本表只保证**范围不会被无声扩大**。
@@ -176,7 +176,10 @@ SIGNAL_KEYS_OUTSIDE_EVIDENCE_CONTRACT = frozenset({
     "crypto_recipe", "dangerous_matched", "debuggable", "deeplinks", "dex_string_pool",
     "firebase_project_id", "hardening_structural", "is_hardened", "native_config_channel",
     "native_obfuscation", "network_security_config", "package_name", "packed", "packer",
-    "payment_keywords", "permissions", "repack_identity", "sdks", "sign_sha256",
+    # Matched specimen words feed classification; the literal list is not an independent
+    # evidentiary output. Strong payment rules emit their own leads with source references.
+    "payment_keywords", "payment_matched_literals", "permissions", "repack_identity", "sdks",
+    "sign_sha256",
     "sign_subject", "target_sdk", "telegram_bot_tokens", "uni_app_name", "uni_appid",
     "uni_encrypted", "uses_cleartext_traffic", "version_code", "version_name",
     "xposed_markers", "xposed_module",

@@ -57,6 +57,18 @@ def test_payment_producer_supplies_literals_not_rule_labels() -> None:
     assert PaymentAnalyzer().analyze(FakeContext(dex_strings=["谨防 USDT"])).meta["payment_matched_literals"] == []
 
 
+def test_weak_payment_literal_is_classification_input_not_independent_evidence() -> None:
+    r = _report()
+    observed = PaymentAnalyzer().analyze(FakeContext(dex_strings=["topup"]))
+    assert observed.meta["payment_matched_literals"] == ["topup"]
+    assert not observed.leads and not observed.findings and not observed.endpoints
+    r.meta.update(observed.meta)
+    classify_app(r)
+    assert report_artifact_corpus(r) == "topup"
+    assert r.meta["app_classification"]["type"] == "未定"
+    assert not r.leads
+
+
 def test_new_native_display_label_does_not_expand_the_frozen_v1_inputs() -> None:
     r = _report()
     r.meta["app_name"] = "连单任务"
