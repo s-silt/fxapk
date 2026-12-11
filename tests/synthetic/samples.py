@@ -27,10 +27,14 @@ class SyntheticSample:
     #: ★stub 样本必须设 False：它锁的恰是「桩 DEX → stub 判定 → 主张全阻断」这条链，
     #:   被填充后 stub_only→complete、blocked 7→5、findings 清空，锁的链就没了（实测）。
     pad_dex_strings: bool = True
+    #: One inert parser result for the wallet downstream-contract fixture (not a credential).
+    wallet_parser_fixture: str | None = None
 
 
-#: BIP-39 测试向量助记词（公开测试向量，非任何真实钱包）——触发 WALLET_SECRET。
-_TEST_MNEMONIC = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+#: Known public BIP-39 conformance vector: negative case for the shipped vector catalogue.
+PUBLIC_BIP39_VECTOR = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+
+_WALLET_PARSER_FIXTURE = "inert-wallet-fixture-marker"
 
 #: 合成 JS：CryptoJS AES-CFB + 硬编码 key + iv=MD5(key+ts) + {timestamp,data} 信封——触发 CRYPTO_RECIPE。
 #: 形态复刻真样本，**值全为合成**（key 是 0123456789abcdef 重复串，非任何真实密钥）。
@@ -70,8 +74,9 @@ SAMPLES: tuple[SyntheticSample, ...] = (
     ),
     SyntheticSample(
         name="wallet-secret-mnemonic",
-        dex_strings=[f"backup seed = {_TEST_MNEMONIC} ;"],
+        dex_strings=[f"backup seed = {_WALLET_PARSER_FIXTURE} ;"],
         expected_categories=frozenset({"WALLET_SECRET"}),
+        wallet_parser_fixture=_WALLET_PARSER_FIXTURE,
     ),
     SyntheticSample(
         name="fourth-party-payment-gateway",

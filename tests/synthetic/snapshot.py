@@ -24,7 +24,7 @@ from typing import Any, Callable
 from unittest import mock
 
 from fxapk.analyzers.packing import _STUB_MAX_DEX_STRINGS
-from fxapk.core import corpus, pipeline
+from fxapk.core import corpus, pipeline, walletsecret
 from fxapk.core.closure import ClosureConfig, close_report
 from fxapk.core.models import AnalysisConfig, Report
 from fxapk.report.digest import build_digest
@@ -112,8 +112,9 @@ def run_samples(samples: tuple[SyntheticSample, ...]) -> dict[str, SampleRun]:
     ★钉死能力探测（detect_capabilities → 空集）：jadx 这类外部工具"本机有、CI 无"。有 jadx 时
     该分析器会真跑并因 FakeContext 无 apk_path 报 error → analysis_status=partial → closure 的
     static_health=warn、gaps 多一条；无 jadx 则 skipped → complete/pass（两种形态都已实测）。
-    基线必须跨机一致，故快照 runner 统一按「无外部工具」的形态跑。这不 mock 任何判据、只钉
-    环境探测，与 conftest ``_no_real_adb`` 同一哲学：环境巧合不得进语义基线。
+    Environment probing stays deterministic, consistent with the no-real-ADB test guard.
+    The wallet positive independently substitutes one inert parser observation in run_pipeline;
+    the shipped parser and vector exclusion are exercised together on the public negative.
     检出回归测试（test_synthetic_regression）不钉，保持其原有断言语义。
     用 mock.patch.object 而非手写全局赋值 + finally：恢复语义交给标准库（嵌套/重入时各层
     各自恢复到进入前的值，不会互相踩），也少一条"赋值行本身抛异常导致漏恢复"的路。
@@ -127,8 +128,27 @@ def run_all() -> dict[str, SampleRun]:
     return run_samples(SAMPLES)
 
 
+def run_pipeline(sample: SyntheticSample) -> Report:
+    """Run the offline pipeline; the wallet positive uses one inert parser observation."""
+    ctx = build_context(sample)
+    config = AnalysisConfig(online=False)
+    marker = sample.wallet_parser_fixture
+    if marker is None:
+        return pipeline.run(ctx, config)
+
+    real_find_mnemonics = walletsecret.find_mnemonics
+
+    def find_fixture_mnemonics(text: str) -> list[walletsecret.WalletSecret]:
+        if text == f"backup seed = {marker} ;":
+            return [walletsecret.WalletSecret("mnemonic", marker)]
+        return real_find_mnemonics(text)
+
+    with mock.patch.object(walletsecret, "find_mnemonics", find_fixture_mnemonics):
+        return pipeline.run(ctx, config)
+
+
 def _run_one(sample: SyntheticSample) -> SampleRun:
-    report = pipeline.run(build_context(sample), AnalysisConfig(online=False))
+    report = run_pipeline(sample)
     # ★close_report 是唯一原地改（只加 $.meta.closure，二次调用幂等，均已实测）——必须在取
     #   raw/digest 快照**之前**、且只跑一次：快照锁的是「analyze+close 态」，closure 语义一并入锁。
     close_report(report, ClosureConfig(online=False))

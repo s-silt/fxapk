@@ -17,10 +17,9 @@ from pathlib import Path
 
 import pytest
 
-from fxapk.core import pipeline
-from fxapk.core.models import AnalysisConfig
-from tests.synthetic.samples import SAMPLES, SyntheticSample
-from tests.synthetic.snapshot import build_context
+from fxapk.core import walletsecret
+from tests.synthetic.samples import PUBLIC_BIP39_VECTOR, SAMPLES, SyntheticSample
+from tests.synthetic.snapshot import run_pipeline
 
 _BASELINE = json.loads((Path(__file__).parent / "synthetic" / "baseline.json").read_text(encoding="utf-8"))
 
@@ -32,7 +31,7 @@ def _detected_categories(sample: SyntheticSample) -> list[str]:
     修的是夹具缺陷——此前空 manifest 让每个样本都背着 critical_failures=['manifest']、串太少
     让每个样本都被误判 stub_only。8 个样本修复前后检出类别 0 变化（已实测），断言语义不变。
     """
-    report = pipeline.run(build_context(sample), AnalysisConfig(online=False))
+    report = run_pipeline(sample)
     return sorted({str(getattr(lead.category, "value", lead.category)) for lead in report.leads})
 
 
@@ -57,6 +56,17 @@ def test_detection_matches_baseline(sample: SyntheticSample) -> None:
         f"合成样本 {sample.name!r} 检出漂移：基线 {baseline} → 实际 {detected}。"
         f"若为规则有意变更，更新 tests/synthetic/baseline.json；否则是检出回归。"
     )
+
+
+def test_pipeline_excludes_public_bip39_conformance_vector() -> None:
+    # The negative must pass the real BIP-39 parser, then be excluded by the production catalogue.
+    assert walletsecret.find_mnemonics(PUBLIC_BIP39_VECTOR)
+    sample = SyntheticSample(
+        name="wallet-public-bip39-vector",
+        dex_strings=[f"backup seed = {PUBLIC_BIP39_VECTOR} ;"],
+    )
+    assert "WALLET_SECRET" not in _detected_categories(sample)
+
 
 
 def test_baseline_covers_all_samples() -> None:
