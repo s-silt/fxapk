@@ -47,6 +47,9 @@ else:
     except SystemExit as exc:
         assert exc.code in (None, 0)
 assert selected == [] and loaded == []
+if not args or "--help" in args:
+    for module in ("fxapk.config.evaluation", "fxapk.attribution.assemble"):
+        assert module not in sys.modules, module
 assert "requests" not in sys.modules
 assert "fxapk.config.fetch" not in sys.modules
 heavy = sorted(m for m in sys.modules if m.split(".")[0] == "androguard" or m.startswith("fxapk.analyzers."))
@@ -76,6 +79,7 @@ def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
 
 @pytest.mark.parametrize("args", [
     [], ["--version"], ["leak-scan", "--diff", "-"],
+    ["analyze", "--offline", "--help"], ["addressing-evaluate", "--help"],
     ["digest", "--help"], ["letters", "--help"], ["corpus", "--help"], ["case", "--help"], ["selfcheck", "--help"],
 ])
 def test_lightweight_cli_does_not_load_http_implementation(args: list[str]) -> None:

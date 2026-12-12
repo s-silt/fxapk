@@ -5,7 +5,6 @@ from typing import Annotated
 
 import typer
 
-from fxapk.config.evaluation import evaluate_real_suite
 from fxapk.core.atomic import atomic_create_bytes
 from fxapk.core.json_io import load_json_file
 
@@ -15,6 +14,8 @@ def addressing_evaluate(
     out: Annotated[Path, typer.Option("--out")],
 ) -> None:
     """离线复核原 APK/报告/运行时材料哈希；独立标签缺失保持 unknown。"""
+    from fxapk.config.evaluation import evaluate_real_suite
+
     try:
         data = load_json_file(manifest, limit=1024 * 1024)
         if not isinstance(data, dict) or data.get("schema") != "fxapk-addressing-evaluation-1" or not isinstance(data.get("cases"), list):
