@@ -38,7 +38,8 @@ def test_baseline_is_nonvacuous() -> None:
     #     改为 _reap_returncode 记 process_exit_unverified，退出码回收不再静默跳过。
     #   47 → 43：api_surface 与 native_config_channel 的字节正则仅匹配 ASCII，
     #     移除不可达的解码异常；reanalysis_cli 两处回滚改用 Path.unlink(missing_ok=True)。
-    assert sum(silent_except.load_baseline().values()) == 43
+    #   43 → 40：pcap_ingest 的归因账本和 DNS 投影共用 IP 校验，非法文本显式返回 None。
+    assert sum(silent_except.load_baseline().values()) == 40
 
 
 def test_every_baseline_entry_has_a_reason() -> None:
