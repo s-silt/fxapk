@@ -434,6 +434,49 @@ def test_shipped_baseline_bank_watch_entries_and_integrity_redaction(tmp_path: P
         pytest.fail("expected TrustedSignerBaselineError")
 
 
+@pytest.mark.parametrize(
+    ("installing", "initiating", "originating", "channel"),
+    [
+        ("com.xiaomi.market", "com.xiaomi.market", None, "official_store_receipt"),
+        ("com.xiaomi.market", None, None, "other_install_source"),
+        ("com.miui.packageinstaller", None, None, "other_install_source"),
+        ("com.miui.packageinstaller", "com.xiaomi.market", None, "other_install_source"),
+        ("com.xiaomi.market", "com.miui.packageinstaller", None, "other_install_source"),
+        ("com.xiaomi.market", "com.xiaomi.market", "com.miui.packageinstaller", "other_install_source"),
+        ("com.android.packageinstaller", "com.xiaomi.market", None, "other_install_source"),
+        ("com.miui.packageinstaller", "com.android.browser", None, "browser_or_social_sideload"),
+        ("com.miui.packageinstaller", None, "com.tencent.mm", "browser_or_social_sideload"),
+    ],
+)
+def test_installer_intermediary_is_not_the_store(installing, initiating, originating, channel):
+    # Even a STORE claim and explicit opt-in cannot turn an installer UI into a trusted market.
+    context = {
+        "capture_session_id": "sess-source-001",
+        "install_update_time_ms": 1_700_000_000_000,
+        "captured_at_ms": 1_700_000_004_000,
+    }
+    identity = {
+        "package_name": "com.example.fixture",
+        "sample_sha256": hashlib.sha256(b"sample").hexdigest(),
+    }
+    receipt = parse_install_source_receipt({
+        **identity, **context,
+        "schema_version": INSTALL_SOURCE_RECEIPT_SCHEMA,
+        "initiating_package_name": initiating,
+        "installing_package_name": installing,
+        "originating_package_name": originating,
+        "package_source": "PACKAGE_SOURCE_STORE",
+        "collector_attestation": "trusted_ondevice_agent",
+    })
+    decision = evaluate_sideload_trust(
+        apk_report={"meta": identity, "install_capture_context": context, "findings": []},
+        install_source_receipt=receipt,
+        allow_install_source_exemption=True,
+    )
+    assert decision.channel_class == channel
+    assert decision.exempt is (channel == "official_store_receipt")
+
+
 def test_layer2_install_source_receipt_policy() -> None:
     sample_sha = hashlib.sha256(b"synthetic-apk-bytes").hexdigest()
     capture_ctx = {
