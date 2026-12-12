@@ -1,4 +1,7 @@
-"""Tri-runtime (Python int / Node.js BigInt / Java long) 0 bp parity verification (M3)."""
+"""Zero-bp parity for Python int, Node BigInt and Java long on the test transports.
+
+Node receives decimal bp strings, not the original numeric JSON artifact.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from fxapk.calibration.artifact import load_calibrated_weights, parity_vector
+from fxapk.calibration.artifact import (
+    UnifiedArtifact,
+    load_calibrated_weights,
+    parity_vector,
+    parse_unsigned_artifact,
+    score,
+    seal_artifact,
+)
 from fxapk.core.tools import safe_which
 
 WEIGHTS_PATH = (
@@ -24,6 +34,13 @@ import fs from "node:fs";
 const raw = fs.readFileSync(process.argv[2], "utf8");
 const model = JSON.parse(raw);
 
+function bp(text) {
+  if (typeof text !== "string" || text.length > 20) throw new TypeError("expected decimal int64");
+  const n = BigInt(text);
+  if (n.toString() !== text || BigInt.asIntN(64, n) !== n) throw new RangeError("invalid int64");
+  return n;
+}
+
 function evalHead(head, activeSet) {
   let plane = 0;
   for (const id of activeSet) {
@@ -32,22 +49,22 @@ function evalHead(head, activeSet) {
   let distinct = 0;
   for (let b = plane; b > 0; b &= b - 1) distinct++;
   if (distinct < head.required_distinct_planes) {
-    return { type: model.undetermined_class, score_bp: 0, margin_bp: 0 };
+    return { type: model.undetermined_class, score_bp: "0", margin_bp: "0" };
   }
   const C = model.classes.length;
   const scores = new Array(C);
   for (let c = 0; c < C; c++) {
-    let s = BigInt(head.bias_bp[c]);
+    let s = bp(head.bias_bp[c]);
     const w = head.weights_bp[c];
     for (const k of activeSet) {
-      s += BigInt(w[k]);
+      s += bp(w[k]);
     }
     scores[c] = s;
   }
   for (const it of head.interactions_bp) {
     if (activeSet.has(it.i) && activeSet.has(it.j)) {
       for (let c = 0; c < C; c++) {
-        scores[c] += BigInt(it.delta_bp[c]);
+        scores[c] += bp(it.delta_bp[c]);
       }
     }
   }
@@ -71,9 +88,9 @@ function evalHead(head, activeSet) {
     const unlocked = head.guard_unlock_feature_ids.some((u) => activeSet.has(u));
     if (!unlocked) blocked = true;
   }
-  if (!blocked && marginBp < BigInt(head.min_benign_margin_bp[best])) blocked = true;
-  if (!blocked && scoreBp < BigInt(head.min_score_threshold_bp[best])) blocked = true;
-  if (!blocked && scoreBp - scores[second] < BigInt(head.min_runner_up_margin_bp)) blocked = true;
+  if (!blocked && marginBp < bp(head.min_benign_margin_bp[best])) blocked = true;
+  if (!blocked && scoreBp < bp(head.min_score_threshold_bp[best])) blocked = true;
+  if (!blocked && scoreBp - scores[second] < bp(head.min_runner_up_margin_bp)) blocked = true;
   return {
     type: blocked ? model.undetermined_class : model.classes[best],
     score_bp: scoreBp.toString(),
@@ -87,11 +104,7 @@ const out = model.parity_test_vectors.map((vec) => {
   const r = evalHead(model.heads.review, active);
   return {
     active_feature_ids: vec.active_feature_ids,
-    expected_primary_type: p.type,
-    expected_primary_score_bp: p.score_bp,
-    expected_primary_margin_bp: p.margin_bp,
-    expected_review_type: r.type,
-    expected_review_margin_bp: r.margin_bp,
+    heads: [p.type, p.score_bp, p.margin_bp, r.type, r.score_bp, r.margin_bp],
   };
 });
 process.stdout.write(JSON.stringify(out));
@@ -228,7 +241,8 @@ public class SideloadParityRunner {
             Result p = evalHead(classes, undetermined, planeBits, primary, active);
             Result r = evalHead(classes, undetermined, planeBits, review, active);
             System.out.println(
-                p.type + "|" + p.scoreBp + "|" + p.marginBp + "|" + r.type + "|" + r.marginBp
+                p.type + "|" + p.scoreBp + "|" + p.marginBp + "|" +
+                r.type + "|" + r.scoreBp + "|" + r.marginBp
             );
         }
     }
@@ -289,50 +303,99 @@ def _write_java_input(spec_path: Path, raw_model: dict) -> None:
     spec_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def test_python_parity_vectors_zero_bp() -> None:
-    raw = json.loads(WEIGHTS_PATH.read_text(encoding="utf-8"))
-    model = load_calibrated_weights(WEIGHTS_PATH)
+@pytest.fixture(params=[0, 2**53 + 1, -(2**53 + 1)], ids=["shipped", "large-pos", "large-neg"])
+def weights_path(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
+    load_calibrated_weights(WEIGHTS_PATH)
+    shift = request.param
+    if not shift:
+        return WEIGHTS_PATH
+    raw = json.loads(WEIGHTS_PATH.read_bytes())
+    del raw["artifact_sha256"]
+    raw["model_version"] = "synthetic_int64"
+    vectors = raw.pop("parity_test_vectors")
+    for head in raw["heads"].values():
+        head["bias_bp"] = [-shift, shift, shift]
+        head["min_benign_margin_bp"] = [0, -(2**63), -(2**63)]
+        head["min_score_threshold_bp"] = [0, shift + 60_000, 2**63 - 1]
+    model = parse_unsigned_artifact(raw)
+    raw["parity_test_vectors"] = [parity_vector(model, v["active_feature_ids"]) for v in vectors]
+    assert any(
+        v["expected_primary_score_bp"] == shift + 60_000
+        and v["expected_primary_margin_bp"] == 2 * shift + 60_000
+        and v["expected_primary_type"] == raw["classes"][1]
+        for v in raw["parity_test_vectors"]
+    )
+    # A blocked review still has a score, distinct from its margin and primary's zero.
+    assert any(
+        v["expected_primary_score_bp"] == 0
+        and v["expected_review_type"] == raw["undetermined_class"]
+        and v["expected_review_margin_bp"] == 2 * shift + 40_500
+        and score(model, v["active_feature_ids"])[1].score_bp == shift + 40_500
+        for v in raw["parity_test_vectors"]
+    )
+    path = tmp_path / "synthetic.json"
+    path.write_bytes(seal_artifact(raw))
+    return path
+
+
+def _node_transport(value: object, field: str = "") -> object:
+    """Only bp integers cross JSON as decimal strings; IDs and plane bits stay numeric."""
+    if isinstance(value, dict):
+        return {k: _node_transport(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_node_transport(v, field) for v in value]
+    return str(value) if field.endswith("_bp") and type(value) is int else value
+
+
+def _expected_heads(model: UnifiedArtifact, active_ids: list[int]) -> tuple[str, ...]:
+    """The sealed vector omits review score; use production inference without extending it."""
+    p, r = score(model, active_ids)
+    return p.type, str(p.score_bp), str(p.margin_bp), r.type, str(r.score_bp), str(r.margin_bp)
+
+
+def test_python_parity_vectors_zero_bp(weights_path: Path) -> None:
+    raw = json.loads(weights_path.read_text(encoding="utf-8"))
+    model = load_calibrated_weights(weights_path)
     assert len(raw["parity_test_vectors"]) >= 16
     for expected in raw["parity_test_vectors"]:
         actual = parity_vector(model, expected["active_feature_ids"])
         assert actual == expected
 
 
-def test_node_bigint_parity_zero_bp(tmp_path: Path) -> None:
+def test_node_bigint_parity_zero_bp(tmp_path: Path, weights_path: Path) -> None:
     node = _resolve_node()
     if node is None:
         if os.environ.get("FXAPK_REQUIRE_NODE_PARITY") == "1":
             pytest.fail("FXAPK_REQUIRE_NODE_PARITY=1 set but node executable not found")
         pytest.skip("node executable not available on PATH")
-    raw = json.loads(WEIGHTS_PATH.read_text(encoding="utf-8"))
+    raw = json.loads(weights_path.read_text(encoding="utf-8"))
+    transport = tmp_path / "node-input.json"
+    transport.write_text(json.dumps(_node_transport(raw)), encoding="utf-8")
     script = tmp_path / "eval_sideload.mjs"
     script.write_text(_NODE_EVALUATOR, encoding="utf-8")
     proc = subprocess.run(
-        [node, str(script), str(WEIGHTS_PATH)],
+        [node, str(script), str(transport)],
         capture_output=True,
         text=True,
         timeout=15,
         check=True,
     )
+    model = load_calibrated_weights(weights_path)
     node_vectors = json.loads(proc.stdout)
     assert len(node_vectors) == len(raw["parity_test_vectors"])
     for got, exp in zip(node_vectors, raw["parity_test_vectors"], strict=True):
         assert got["active_feature_ids"] == exp["active_feature_ids"]
-        assert got["expected_primary_type"] == exp["expected_primary_type"]
-        assert int(got["expected_primary_score_bp"]) == exp["expected_primary_score_bp"]
-        assert int(got["expected_primary_margin_bp"]) == exp["expected_primary_margin_bp"]
-        assert got["expected_review_type"] == exp["expected_review_type"]
-        assert int(got["expected_review_margin_bp"]) == exp["expected_review_margin_bp"]
+        assert tuple(got["heads"]) == _expected_heads(model, exp["active_feature_ids"])
 
 
-def test_java_long_parity_zero_bp(tmp_path: Path) -> None:
+def test_java_long_parity_zero_bp(tmp_path: Path, weights_path: Path) -> None:
     jdk = _resolve_jdk_bins()
     if jdk is None:
         if os.environ.get("FXAPK_REQUIRE_JAVA_PARITY") == "1":
             pytest.fail("FXAPK_REQUIRE_JAVA_PARITY=1 set but javac/java not found")
         pytest.skip("JDK javac/java not available")
     javac_exe, java_exe = jdk
-    raw = json.loads(WEIGHTS_PATH.read_text(encoding="utf-8"))
+    raw = json.loads(weights_path.read_text(encoding="utf-8"))
     java_src = tmp_path / "SideloadParityRunner.java"
     java_src.write_text(_JAVA_EVALUATOR, encoding="utf-8")
     spec_file = tmp_path / "model.txt"
@@ -360,12 +423,8 @@ def test_java_long_parity_zero_bp(tmp_path: Path) -> None:
         timeout=15,
         check=True,
     )
+    model = load_calibrated_weights(weights_path)
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     assert len(lines) == len(raw["parity_test_vectors"])
     for line, expected in zip(lines, raw["parity_test_vectors"], strict=True):
-        p_type, p_score, p_margin, r_type, r_margin = line.split("|")
-        assert p_type == expected["expected_primary_type"]
-        assert int(p_score) == expected["expected_primary_score_bp"]
-        assert int(p_margin) == expected["expected_primary_margin_bp"]
-        assert r_type == expected["expected_review_type"]
-        assert int(r_margin) == expected["expected_review_margin_bp"]
+        assert tuple(line.split("|")) == _expected_heads(model, expected["active_feature_ids"])
