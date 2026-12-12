@@ -4324,18 +4324,8 @@ def _write_runtime_report(
     """
     report_file = out_path / "runtime_report.json"
     capture_values = capture_context or {}
-    context = {
-        key: capture_values.get(key)
-        for key in (
-            "script_sha256",
-            "package",
-            "pid",
-            "uid",
-            "round",
-            "pass_tag",
-            "sample_sha256",
-        )
-    }
+    context_keys = ("script_sha256", "package", "pid", "uid", "round", "pass_tag", "sample_sha256")
+    context = {key: capture_values.get(key) for key in context_keys}
 
     def _event_rows(name: str, events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -4343,18 +4333,7 @@ def _write_runtime_report(
             row = dict(event)
             event_context = row.get("capture_context")
             if isinstance(event_context, dict):
-                row_context = {
-                    key: event_context.get(key)
-                    for key in (
-                        "script_sha256",
-                        "package",
-                        "pid",
-                        "uid",
-                        "round",
-                        "pass_tag",
-                        "sample_sha256",
-                    )
-                }
+                row_context = {key: event_context.get(key) for key in context_keys}
             else:
                 row_context = {
                     "script_sha256": None,

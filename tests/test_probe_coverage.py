@@ -150,6 +150,26 @@ def test_java_bridge_readiness_does_not_confirm_missing_family_registration() ->
     assert capture._frida_hook_status(session, state) == "confirmed"
 
 
+def test_runtime_report_context_projection_respects_event_scope(tmp_path: Path) -> None:
+    keys = ("script_sha256", "package", "pid", "uid", "round", "pass_tag", "sample_sha256")
+    top = {
+        "package": "app", "pid": 1, "uid": 2, "round": 3, "pass_tag": "pass",
+        "script_sha256": "a" * 64, "sample_sha256": "b" * 64,
+    }
+    path = capture._write_runtime_report(
+        "app", tmp_path, [], capture_context={**top, "extra": 1}, addressing_events=[],
+        crypto_events=[{"capture_context": value} for value in ({}, {"pid": 9, "extra": 1}, [])],
+    )
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    empty, partial, fallback = (row["capture_context"] for row in payload["crypto_events"])
+    for context in (payload["capture_context"], empty, partial, fallback):
+        assert tuple(context) == keys
+    assert payload["capture_context"] == top
+    assert empty == dict.fromkeys(keys)
+    assert partial == {**empty, "pid": 9}
+    assert fallback == {**top, "script_sha256": None, "pid": None, "uid": None}
+
+
 def test_runtime_report_events_bind_capture_context_and_merge_coverage(tmp_path) -> None:
     context = {
         "script_sha256": "b" * 64,
