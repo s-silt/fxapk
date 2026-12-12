@@ -78,7 +78,49 @@ _RES_XML_START_ELEMENT = 0x0102  # RES_XML_START_ELEMENT_TYPE
 _UTF8_FLAG = 0x100  # 字符串池 flags：UTF-8 编码位
 
 
-def _axml_package_from_bytes(raw: bytes) -> str:
+def _read_axml_member(archive: zipfile.ZipFile) -> bytes | bytearray:
+    """Read the entire fallback manifest into one bounded, indexable buffer."""
+    info = archive.getinfo("AndroidManifest.xml")
+    expected = info.file_size
+    limit = min(_MAX_DECOMPRESSED_FILE_BYTES, _MAX_MANIFEST_XML_BYTES)
+    if expected > limit:
+        logger.warning(
+            "AndroidManifest.xml 声明解压 %d 字节超 %d 上限（疑 zip 炸弹），放弃兜底直读",
+            expected, limit,
+        )
+        return b""
+    if expected <= 0:
+        return b""
+    # BZIP2/LZMA 解压时不限制单次产出，不能保证分块读的内存上限。
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        logger.warning("AndroidManifest.xml 压缩方式 %d 不支持有界直读，放弃兜底", info.compress_type)
+        return b""
+
+    # 读到 EOF 且通过 ZIP 的 CRC 校验后才解析，不能因已读到包名而采用前缀。
+    with archive.open(info) as stream:
+        first = stream.read(min(65536, expected + 1))
+        if not first or len(first) > expected:
+            return b""
+        if len(first) == expected:
+            return first if not stream.read(1) else b""
+
+        # 超出单块时只分配一次已过双重上限的缓冲，避免保留所有分块再拼接。
+        data = bytearray(expected)
+        pos = len(first)
+        view = memoryview(data)
+        view[:pos] = first
+        del first
+        while pos < expected:
+            chunk = stream.read(min(65536, expected - pos))
+            if not chunk or len(chunk) > expected - pos:
+                return b""
+            view[pos:pos + len(chunk)] = chunk
+            pos += len(chunk)
+            del chunk
+        return data if not stream.read(1) else b""
+
+
+def _axml_package_from_bytes(raw: bytes | bytearray) -> str:
     """容错：直接从二进制 AndroidManifest.xml 读 ``<manifest package=...>``，不经 androguard/lxml。
 
     用途：清单投毒（把元素/属性命名空间或属性值的字符串引用构造成非法/越界）会让 androguard
@@ -1038,7 +1080,7 @@ class ApkContext:
     @cached_property
     def _axml_package(self) -> str:
         """AXML 字符串池容错直读的 package（不经 androguard，兜底清单投毒）；读不到 → ""。"""
-        raw = b""
+        raw: bytes | bytearray = b""
         try:
             raw = self._apk.get_file("AndroidManifest.xml") or b""
         except Exception:  # noqa: BLE001 - 拿不到原始字节则退回 apk_path
@@ -1046,52 +1088,7 @@ class ApkContext:
         if not raw and self.apk_path:
             try:
                 with zipfile.ZipFile(self.apk_path) as zf:
-                    # zip 炸弹前置拦截（与 read_file 同口径）：清单兜底直读也查声明大小，
-                    # 否则高压缩比 AndroidManifest.xml 会绕过 read_file 被全量解压致 OOM。
-                    mf_info = zf.getinfo("AndroidManifest.xml")
-                    if mf_info.file_size > _MAX_DECOMPRESSED_FILE_BYTES:
-                        logger.warning(
-                            "AndroidManifest.xml 声明解压 %d 字节超 %d 上限（疑 zip 炸弹），放弃兜底直读",
-                            mf_info.file_size,
-                            _MAX_DECOMPRESSED_FILE_BYTES,
-                        )
-                        raw = b""
-                    else:
-                        # ★声明大小可被伪造，且 ZipExtFile 对 bzip2/LZMA 的
-                        #   decompress 不带 max_length——单次 read(n) 的**内存峰值**
-                        #   随真实明文增长（kiro 实测 400MiB 明文峰值 ~830MB）。
-                        #   故：只收 STORED/DEFLATED，64KiB 分块读，清单单独 16MB 上限。
-                        if mf_info.compress_type not in (
-                            zipfile.ZIP_STORED,
-                            zipfile.ZIP_DEFLATED,
-                        ):
-                            logger.warning(
-                                "AndroidManifest.xml 压缩方式 %d 不支持有界直读，放弃兜底",
-                                mf_info.compress_type,
-                            )
-                        else:
-                            chunks: list[bytes] = []
-                            total = 0
-                            try:
-                                with zf.open(mf_info) as fh:
-                                    while total <= _MAX_MANIFEST_XML_BYTES:
-                                        chunk = fh.read(
-                                            min(65536, _MAX_MANIFEST_XML_BYTES + 1 - total)
-                                        )
-                                        if not chunk:
-                                            break
-                                        chunks.append(chunk)
-                                        total += len(chunk)
-                            except Exception:  # noqa: BLE001 - 坏条目/CRC 错误等统一放弃兜底
-                                logger.debug("AndroidManifest.xml 有界直读失败（忽略）", exc_info=True)
-                                chunks = []
-                                total = 0
-                            raw = b"".join(chunks) if total <= _MAX_MANIFEST_XML_BYTES else b""
-                            if total > _MAX_MANIFEST_XML_BYTES:
-                                logger.warning(
-                                    "AndroidManifest.xml 实际解压产出超 %d 上限（疑 zip 炸弹），放弃兜底直读",
-                                    _MAX_MANIFEST_XML_BYTES,
-                                )
+                    raw = _read_axml_member(zf)
             except Exception:  # noqa: BLE001 - 读不到就放弃兜底
                 logger.debug("读取 AndroidManifest.xml 原始字节失败（忽略）", exc_info=True)
                 raw = b""
