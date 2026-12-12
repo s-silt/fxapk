@@ -196,7 +196,7 @@ def test_offline_intake_decodes_same_archive_blob_with_matched_recipe_and_redact
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _forbid_network(monkeypatch)
-    blob = _aes_cbc_base64(gzip.compress(_CONFIG_PAYLOAD))
+    blob = _aes_cbc_base64(gzip.compress(_CONFIG_PAYLOAD, mtime=0))
     blob_sha = hashlib.sha256(blob).hexdigest()
     raw_url = f"https://{_URL_USER}:{_URL_PASS}@cfg.example.test/app/domain.dat?token={_URL_QUERY_SECRET}#{_URL_FRAG_SECRET}"
     apk_report = {
