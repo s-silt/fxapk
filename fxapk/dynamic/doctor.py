@@ -234,11 +234,11 @@ def _check_root(serial: str | None) -> dict:
     """(2) 设备是否 root（非关键项；CA / frida-server 多依赖它）。"""
     try:
         if _device_is_rooted(serial):
-            return _item(_NAME_ROOT, True, "设备已 root（su -c id → uid=0）")
+            return _item(_NAME_ROOT, True, "本次探测输出含 uid=0")
         return _item(
             _NAME_ROOT,
             False,
-            "设备未 root 或无 su（无法装系统 CA / 起 frida-server；HTTPS 可能只抓密文）",
+            "本次探测未确认 uid=0，无法据此判断设备是否已 root",
             ["adb root", "adb shell su -c id  # 期望 uid=0"],
         )
     except Exception:
