@@ -233,20 +233,65 @@ def test_warning_without_closure_gap_does_not_block_complete(tmp_path, legacy: b
     assert verify_case_package(manifest)["status"] == "verified"
 
 
+@pytest.mark.parametrize("gaps", [
+    None, True, False, 0, "private-gap-marker", {"private-gap-marker": True},
+    [1, None, True], [["private-gap-marker"]], ["", "  "],
+    ["valid gap", {"private-gap-marker": True}, False],
+])
+def test_malformed_saved_gaps_are_opaque_and_idempotent(gaps: object) -> None:
+    payload = _report()
+    payload["meta"]["closure"]["gaps"] = gaps
+    before = deepcopy(payload)
+    projected = project_serialized_closure(payload)
+    assert projected["status"] == "partial"
+    expected = ["valid gap"] if isinstance(gaps, list) and "valid gap" in gaps else []
+    assert projected["gaps"] == [*expected, "闭环缺口记录格式无效，不能确认完整"]
+    assert build_digest(payload)["closure"]["gaps"] == projected["gaps"]
+    encoded = json.dumps(projected, ensure_ascii=False).encode()
+    again = project_serialized_closure({"meta": {"closure": json.loads(encoded)}})
+    assert json.dumps(again, ensure_ascii=False).encode() == encoded
+    assert payload == before
+
+
+@pytest.mark.parametrize("gaps", [True, {"private-gap-marker": 1}, [{"private-gap-marker": 1}]])
+def test_invalid_complete_gaps_render_without_raw_objects(gaps: object) -> None:
+    from fxapk.report.html import render_to_string
+
+    payload = _report()
+    payload["meta"]["closure"]["gaps"] = gaps
+    typed = report_from_dict(payload)
+    assert typed.meta["closure"]["status"] == "partial"
+    html = render_to_string(typed)
+    assert "闭环缺口记录格式无效，不能确认完整" in html
+    assert "private-gap-marker" not in html
+
+
+@pytest.mark.parametrize("status", ["partial", "failed", "not_run"])
+def test_non_complete_legacy_gap_shape_is_untouched(status: str) -> None:
+    payload = _report()
+    payload["meta"]["closure"].update(status=status, gaps=None)
+    assert project_serialized_closure(payload) == payload["meta"]["closure"]
+
+
+@pytest.mark.parametrize("gaps", [["private-gap-marker"], [{"private-gap-marker": True}], None])
 @pytest.mark.parametrize("case, expected", [
     ("empty", "closure_targets_empty"),
     ("missing_contact", "closure_target_lacks_evidence"),
     ("gap_only", "closure_gaps_conflict"),
 ])
-def test_raw_gap_conflict_preserves_stronger_rejections(tmp_path, case: str, expected: str) -> None:
+def test_raw_gap_conflict_preserves_stronger_rejections(
+    tmp_path, case: str, expected: str, gaps: object,
+) -> None:
     payload = _report(scope="batch_reference" if case == "missing_contact" else "case_evidence")
     closure = payload["meta"]["closure"]
-    closure.update(status=" complete ", gaps=["private-gap-marker"])
+    closure.update(status=" complete ", gaps=gaps)
     if case == "empty":
         closure["targets"] = []
     path = tmp_path / "report.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     manifest = tmp_path / "case-package.json"
+    if gaps != ["private-gap-marker"]:
+        assert "private-gap-marker" not in json.dumps(project_serialized_closure(payload))
     with pytest.raises(CasePackageError) as exc:
         create_case_package(path, manifest, case_id="case-001", producer="analyst-a")
     assert exc.value.code is CasePackageErrorCode(expected)

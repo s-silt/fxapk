@@ -36,6 +36,7 @@ EVIDENCE_SCOPE_DOWNGRADE_NOTE = (
     "但不能单独作为当前案件调证或闭环依据"
 )
 _EMPTY_CLOSURE_GAP = "闭环声明为 complete，但未记录任何有效闭环目标"
+_INVALID_CLOSURE_GAPS = "闭环缺口记录格式无效，不能确认完整"
 _EMPTY_CLOSURE_ACTION = "重新执行 case close 生成非空目标并补当前案件直接证据"
 _MISSING_CLOSURE_ACTION = (
     "为缺证目标补采 case_evidence（运行时或静态原始证据）后重新执行 case close"
@@ -246,6 +247,16 @@ def project_serialized_closure(report: object) -> dict[str, Any]:
     return _project_closure_with_gap_conflict(report)[0]
 
 
+def _complete_claim_gaps(raw: object) -> list[str]:
+    """Keep valid gap text; never stringify an invalid container or element."""
+    if not isinstance(raw, list):
+        return [_INVALID_CLOSURE_GAPS]
+    valid = [item for item in raw if isinstance(item, str) and item.strip()]
+    if len(valid) != len(raw) and _INVALID_CLOSURE_GAPS not in valid:
+        valid.append(_INVALID_CLOSURE_GAPS)
+    return valid
+
+
 def _project_closure_with_gap_conflict(report: object) -> tuple[dict[str, Any], bool]:
     """Return the projection and whether only a saved gap vetoed completion."""
     if not isinstance(report, Mapping):
@@ -254,10 +265,15 @@ def _project_closure_with_gap_conflict(report: object) -> tuple[dict[str, Any], 
     raw_closure = raw_meta.get("closure") if isinstance(raw_meta, Mapping) else None
     if not isinstance(raw_closure, Mapping):
         return {}, False
-    projected: dict[str, Any] = deepcopy(dict(raw_closure))
+    projected: dict[str, Any] = dict(raw_closure)
     raw_status = projected.get("status")
     if not isinstance(raw_status, str) or raw_status.strip() != "complete":
-        return projected, False
+        return deepcopy(projected), False
+    # Omission is legacy-compatible. Sanitize explicit gaps before copying
+    # nested values or appending stronger target/contact rejection reasons.
+    if "gaps" in projected:
+        projected["gaps"] = _complete_claim_gaps(projected["gaps"])
+    projected = deepcopy(projected)
     projected["status"] = "complete"
 
     raw_targets = projected.get("targets")
@@ -287,7 +303,7 @@ def _project_closure_with_gap_conflict(report: object) -> tuple[dict[str, Any], 
             "闭环目标缺少合格的当前案件运行时接触证据：" + ", ".join(missing),
         )
         _append_unique_text(projected, "next_actions", _MISSING_CLOSURE_ACTION)
-    elif isinstance(projected.get("gaps"), list) and projected["gaps"]:
+    elif projected.get("gaps"):
         # evaluate_closure never emits complete with a nonempty gaps list.
         # A warning alone is not a gap; legacy reports may omit the list.
         projected["status"] = "partial"
