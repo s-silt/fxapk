@@ -11,6 +11,7 @@ import pytest
 from fxapk.calibration import unified_proof
 from fxapk.calibration.artifact import (
     CalibratedModelError,
+    UnifiedArtifact,
     load_calibrated_weights,
     parity_vector,
     parse_unsigned_artifact,
@@ -91,26 +92,50 @@ def prove(**kwargs):
     return certify(wire(**kwargs))
 
 
+def _assert_control_certificate(
+    model: UnifiedArtifact, cert: unified_proof.UnifiedCertificate
+) -> None:
+    assert cert.passed and cert.model_sha256 == model.artifact_sha256
+    assert tuple((t.name, t.status) for t in cert.obligations) == (
+        ("T1.int64_scores_and_differences", "UNSAT"),
+        ("T2.insufficient_planes", "UNSAT"),
+        ("T3.benign_no_independent_receipt", "UNSAT"),
+        ("T3.any_single_plane", "UNSAT"),
+        ("T4.primary.1", "SAT"),
+        ("T4.primary.2", "SAT"),
+        ("T4.sparse_review_only", "SAT"),
+    )
+    for t in cert.obligations:
+        ids = t.witness_ids
+        if t.status == "UNSAT":
+            assert ids == ()
+            continue
+        assert all(type(i) is int and i in model.available_ids for i in ids)
+        assert ids == tuple(sorted(set(ids)))
+        primary = score_head(model, "primary", ids).type
+        if t.name == "T4.sparse_review_only":
+            assert {0} <= set(ids) <= {0, 3}
+            assert primary == model.undetermined_class
+            assert score_head(model, "review", ids).type == "A"
+        else:
+            assert primary == model.classes[int(t.name.rsplit(".", 1)[1])]
+
+
 def test_four_theorems_and_nonvacuity_of_every_real_winner():
-    m = artifact()
-    r = prove()
-    assert r.passed and r.model_sha256 == m.artifact_sha256
-    assert {t.name: t.status for t in r.obligations} == {
-        "T1.int64_scores_and_differences": "UNSAT",
-        "T2.insufficient_planes": "UNSAT",
-        "T3.benign_no_independent_receipt": "UNSAT",
-        "T3.any_single_plane": "UNSAT",
-        "T4.primary.1": "SAT",
-        "T4.primary.2": "SAT",
-        "T4.sparse_review_only": "SAT",
-    }
-    for t in r.obligations[-3:-1]:
-        assert (
-            score_head(m, "primary", t.witness_ids).type == m.classes[int(t.name.rsplit(".", 1)[1])]
+    _assert_control_certificate(artifact(), prove())
+
+
+def test_control_certificate_accepts_alternate_witnesses_but_not_a_wrong_digest():
+    model, cert = artifact(), prove()
+    # In this fixture feature 4 contributes no score to either winning support.
+    for extra in ((), (4,)):
+        supports = {"T4.primary.1": (0, 1, *extra), "T4.primary.2": (0, 2, *extra)}
+        notes = tuple(
+            replace(t, witness_ids=supports.get(t.name, t.witness_ids)) for t in cert.obligations
         )
-    sparse = r.obligations[-1].witness_ids
-    assert score_head(m, "primary", sparse).type == "?"
-    assert score_head(m, "review", sparse).type == "A"
+        _assert_control_certificate(model, replace(cert, obligations=notes))
+    with pytest.raises(AssertionError):
+        _assert_control_certificate(model, replace(cert, model_sha256="0" * 64))
 
 
 def test_two_weak_planes_without_a_receipt_can_break_T3_even_if_T2_passes():
@@ -189,7 +214,13 @@ def test_formal_entry_rechecks_original_wire_even_from_disk(tmp_path):
     raw = wire()
     p = tmp_path / "control.json"
     p.write_bytes(raw)
-    assert certify(p) == certify(raw)
+    model = load_calibrated_weights(raw)
+    disk, direct = certify(p), certify(raw)
+    # Separate solver calls need not select identical satisfying assignments.
+    _assert_control_certificate(model, disk)
+    _assert_control_certificate(model, direct)
+    assert disk.policy_sha256 == direct.policy_sha256
+    assert disk.solver_version == direct.solver_version
     p.write_bytes(raw.replace(b'"model_version":"s1"', b'"model_version":"s2"'))
     with pytest.raises(ValueError, match="artifact_hash_mismatch"):
         certify(p)
