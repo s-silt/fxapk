@@ -186,7 +186,14 @@ def _axml_package_from_bytes(raw: bytes | bytearray) -> str:
             guard += 1
             ctype = u16(pos)
             csize = u32(pos + 4)
-            if csize < 16:
+            if ctype == 0x0180:  # RES_XML_RESOURCE_MAP_TYPE
+                # AOSP XmlFlattener::Flatten: one map just after the pool,
+                # ResChunk_header + uint32_t IDs, not a 16-byte XML node.
+                if (pos != sp + sp_size or pos % 4 or u16(pos + 2) != 8
+                        or not 8 <= csize <= n - pos or (csize - 8) % 4
+                        or (csize - 8) // 4 > str_count):
+                    return ""
+            elif csize < 16:
                 break
             if ctype == _RES_XML_START_ELEMENT and get_str(u32(pos + 20)) == "manifest":
                 attr_start = u16(pos + 24)
