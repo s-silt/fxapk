@@ -19,6 +19,7 @@ import time
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -1669,20 +1670,21 @@ def decode_same_archive_configs(
         raw_deflate: bool,
     ) -> None:
         nonlocal remaining_decode_work, remaining_decode_output
+        record_blob = partial(
+            _record_item,
+            source_member=source_member,
+            source_member_sha256=source_member_sha256,
+            source_entry_pointer=source_entry_pointer,
+            derived_body_sha256=derived_body_sha256,
+            raw_url=raw_url,
+            sha256=blob_sha256,
+            size=len(blob),
+            material=material,
+        )
+
         if deadline is not None and time.monotonic() >= deadline:
             global_reasons.add("intake_time_budget")
-            _record_item(
-                source_member=source_member,
-                source_member_sha256=source_member_sha256,
-                source_entry_pointer=source_entry_pointer,
-                derived_body_sha256=derived_body_sha256,
-                raw_url=raw_url,
-                state="failed",
-                reason_codes=["intake_time_budget"],
-                sha256=blob_sha256,
-                size=len(blob),
-                material=material,
-            )
+            record_blob(state="failed", reason_codes=["intake_time_budget"])
             return
 
         matched, matched_sample, allow_unencrypted, match_reasons = _match_explicit_recipes(
@@ -1718,18 +1720,10 @@ def decode_same_archive_configs(
                 }
                 for code in match_reasons
             )
-            _record_item(
-                source_member=source_member,
-                source_member_sha256=source_member_sha256,
-                source_entry_pointer=source_entry_pointer,
-                derived_body_sha256=derived_body_sha256,
-                raw_url=raw_url,
+            record_blob(
                 state="failed" if failed_match else "not_run",
                 reason_codes=match_reasons,
-                sha256=blob_sha256,
-                size=len(blob),
                 sample_sha256=verified_sample,
-                material=material,
             )
             return
 
@@ -1746,18 +1740,10 @@ def decode_same_archive_configs(
                 if len(raw_deflate_values) == 1:
                     effective_raw_deflate = next(iter(raw_deflate_values))
                 else:
-                    _record_item(
-                        source_member=source_member,
-                        source_member_sha256=source_member_sha256,
-                        source_entry_pointer=source_entry_pointer,
-                        derived_body_sha256=derived_body_sha256,
-                        raw_url=raw_url,
+                    record_blob(
                         state="failed",
                         reason_codes=["ambiguous_recipe_match"],
-                        sha256=blob_sha256,
-                        size=len(blob),
                         sample_sha256=verified_sample,
-                        material=material,
                     )
                     return
             if effective_ts is None:
@@ -1765,51 +1751,27 @@ def decode_same_archive_configs(
                 if len(all_ts) == 1:
                     effective_ts = next(iter(all_ts))
                 elif any(_normalize_iv_derive(entry.recipe.iv_derive) == "md5(key+ts)[:16]" for entry in matched):
-                    _record_item(
-                        source_member=source_member,
-                        source_member_sha256=source_member_sha256,
-                        source_entry_pointer=source_entry_pointer,
-                        derived_body_sha256=derived_body_sha256,
-                        raw_url=raw_url,
+                    record_blob(
                         state="failed",
                         reason_codes=["ambiguous_recipe_match"],
-                        sha256=blob_sha256,
-                        size=len(blob),
                         sample_sha256=verified_sample,
-                        material=material,
                     )
                     return
 
         if not matched and not allow_unencrypted:
-            _record_item(
-                source_member=source_member,
-                source_member_sha256=source_member_sha256,
-                source_entry_pointer=source_entry_pointer,
-                derived_body_sha256=derived_body_sha256,
-                raw_url=raw_url,
+            record_blob(
                 state="not_run",
                 reason_codes=["no_matched_explicit_recipe"],
-                sha256=blob_sha256,
-                size=len(blob),
                 sample_sha256=verified_sample,
-                material=material,
             )
             return
 
         if remaining_decode_work < max(1, len(blob)) or remaining_decode_output <= 0:
             global_reasons.add("config_decode_budget")
-            _record_item(
-                source_member=source_member,
-                source_member_sha256=source_member_sha256,
-                source_entry_pointer=source_entry_pointer,
-                derived_body_sha256=derived_body_sha256,
-                raw_url=raw_url,
+            record_blob(
                 state="failed",
                 reason_codes=["budget_exhausted"],
-                sha256=blob_sha256,
-                size=len(blob),
                 sample_sha256=verified_sample,
-                material=material,
             )
             return
 
@@ -1923,21 +1885,13 @@ def decode_same_archive_configs(
         else:
             item_state = "failed"
             item_reasons = [result.rejection_reason or "config_undecoded"]
-        _record_item(
-            source_member=source_member,
-            source_member_sha256=source_member_sha256,
-            source_entry_pointer=source_entry_pointer,
-            derived_body_sha256=derived_body_sha256,
-            raw_url=raw_url,
+        record_blob(
             state=item_state,
             reason_codes=item_reasons,
-            sha256=blob_sha256,
-            size=len(blob),
             decoded=result.decoded,
             recipe_id=recipe_id,
             decode_chain=decode_chain,
             sample_sha256=verified_sample,
-            material=material,
         )
 
     try:
@@ -2078,16 +2032,20 @@ def decode_same_archive_configs(
                     continue
 
                 member_sha = str(entry["sha256"])
+                record_direct_gap = partial(
+                    _record_item,
+                    source_member=member_path,
+                    source_member_sha256=member_sha,
+                    raw_url=raw_url,
+                    sha256=member_sha,
+                    size=len(blob),
+                )
+
                 if len(blob) > remaining_decode_bytes:
                     global_reasons.add("config_blob_total_byte_budget")
-                    _record_item(
-                        source_member=member_path,
-                        source_member_sha256=member_sha,
-                        raw_url=raw_url,
+                    record_direct_gap(
                         state="failed",
                         reason_codes=["config_blob_total_byte_budget"],
-                        sha256=member_sha,
-                        size=len(blob),
                     )
                     break
                 remaining_decode_bytes -= len(blob)
@@ -2100,14 +2058,9 @@ def decode_same_archive_configs(
                         or type(capture_length) is not int
                         or top_length != capture_length
                     ):
-                        _record_item(
-                            source_member=member_path,
-                            source_member_sha256=member_sha,
-                            raw_url=raw_url,
+                        record_direct_gap(
                             state="not_run",
                             reason_codes=["config_blob_completeness_conflict"],
-                            sha256=member_sha,
-                            size=len(blob),
                         )
                         continue
 
@@ -2119,41 +2072,20 @@ def decode_same_archive_configs(
                 direct_declared_len: int | None = None
                 if raw_declared_len is not None:
                     if type(raw_declared_len) is not int or raw_declared_len < 0:
-                        _record_item(
-                            source_member=member_path,
-                            source_member_sha256=member_sha,
-                            raw_url=raw_url,
+                        record_direct_gap(
                             state="not_run",
                             reason_codes=["config_blob_completeness_unknown"],
-                            sha256=member_sha,
-                            size=len(blob),
                         )
                         continue
                     if raw_declared_len != len(blob):
-                        _record_item(
-                            source_member=member_path,
-                            source_member_sha256=member_sha,
-                            raw_url=raw_url,
-                            state="not_run",
-                            reason_codes=["config_blob_incomplete"],
-                            sha256=member_sha,
-                            size=len(blob),
-                        )
+                        record_direct_gap(state="not_run", reason_codes=["config_blob_incomplete"])
                         continue
                     direct_declared_len = raw_declared_len
 
                 raw_explicit_sample = entry.get("sample_sha256")
                 explicit_sample = _valid_sha256(raw_explicit_sample)
                 if raw_explicit_sample is not None and explicit_sample is None:
-                    _record_item(
-                        source_member=member_path,
-                        source_member_sha256=member_sha,
-                        raw_url=raw_url,
-                        state="failed",
-                        reason_codes=["sample_sha256_invalid"],
-                        sha256=member_sha,
-                        size=len(blob),
-                    )
+                    record_direct_gap(state="failed", reason_codes=["sample_sha256_invalid"])
                     continue
                 raw_explicit_rid = entry.get("recipe_id")
                 explicit_rid = (
@@ -2163,40 +2095,16 @@ def decode_same_archive_configs(
                     else None
                 )
                 if raw_explicit_rid is not None and explicit_rid is None:
-                    _record_item(
-                        source_member=member_path,
-                        source_member_sha256=member_sha,
-                        raw_url=raw_url,
-                        state="failed",
-                        reason_codes=["recipe_id_invalid"],
-                        sha256=member_sha,
-                        size=len(blob),
-                    )
+                    record_direct_gap(state="failed", reason_codes=["recipe_id_invalid"])
                     continue
                 raw_ts = entry.get("timestamp")
                 parsed_ts = _bounded_timestamp(raw_ts)
                 if raw_ts is not None and parsed_ts is None:
-                    _record_item(
-                        source_member=member_path,
-                        source_member_sha256=member_sha,
-                        raw_url=raw_url,
-                        state="failed",
-                        reason_codes=["timestamp_invalid"],
-                        sha256=member_sha,
-                        size=len(blob),
-                    )
+                    record_direct_gap(state="failed", reason_codes=["timestamp_invalid"])
                     continue
                 raw_deflate_flag = entry.get("raw_deflate", False)
                 if type(raw_deflate_flag) is not bool:
-                    _record_item(
-                        source_member=member_path,
-                        source_member_sha256=member_sha,
-                        raw_url=raw_url,
-                        state="failed",
-                        reason_codes=["raw_deflate_invalid"],
-                        sha256=member_sha,
-                        size=len(blob),
-                    )
+                    record_direct_gap(state="failed", reason_codes=["raw_deflate_invalid"])
                     continue
                 direct_material: dict[str, Any] = {
                     "complete": True,
@@ -2484,12 +2392,16 @@ def decode_same_archive_configs(
                             mat["derived_body_sha256"] = body_sha
                         return mat
 
+                    record_har_entry = partial(
+                        _record_item,
+                        source_member=har_path,
+                        source_member_sha256=har_sha256,
+                        source_entry_pointer=entry_pointer,
+                        raw_url=req_url,
+                    )
+
                     if entry_pointer in conflicting_har_pointers:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="failed",
                             reason_codes=["conflicting_duplicate_descriptor"],
                             material=_har_material("unknown"),
@@ -2510,11 +2422,7 @@ def decode_same_archive_configs(
                             for descriptor in declarations
                             if "declared_length" in descriptor
                         ):
-                            _record_item(
-                                source_member=har_path,
-                                source_member_sha256=har_sha256,
-                                source_entry_pointer=entry_pointer,
-                                raw_url=req_url,
+                            record_har_entry(
                                 state="not_run",
                                 reason_codes=["config_blob_completeness_conflict"],
                                 material=_har_material("unknown"),
@@ -2526,11 +2434,7 @@ def decode_same_archive_configs(
                         and "authorized" in manifest_entry_desc
                         and manifest_entry_desc.get("authorized") is not True
                     ):
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="not_run",
                             reason_codes=["config_blob_not_authorized"],
                             material=_har_material("unknown"),
@@ -2542,11 +2446,7 @@ def decode_same_archive_configs(
                     ):
                         entry_val = manifest_entry_desc.get("validation")
                         if not isinstance(entry_val, Mapping) or entry_val.get("status") != "passed":
-                            _record_item(
-                                source_member=har_path,
-                                source_member_sha256=har_sha256,
-                                source_entry_pointer=entry_pointer,
-                                raw_url=req_url,
+                            record_har_entry(
                                 state="not_run",
                                 reason_codes=["config_blob_validation_failed"],
                                 material=_har_material("unknown"),
@@ -2561,55 +2461,35 @@ def decode_same_archive_configs(
                         or (manifest_entry_capture is not None and manifest_entry_capture.get("complete") is False)
                         or status == 206
                     ):
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="not_run",
                             reason_codes=["config_blob_incomplete"],
                             material=_har_material(False),
                         )
                         continue
                     if non_identity_entry or non_identity_hdr or compressed_content:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="not_run",
                             reason_codes=["config_blob_content_encoding_unsupported"],
                             material=_har_material("unknown"),
                         )
                         continue
                     if not isinstance(body_text, str) or not body_text:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="not_run",
                             reason_codes=["config_blob_empty"],
                             material=_har_material("unknown", received=0),
                         )
                         continue
                     if encoding in (None, ""):
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="not_run",
                             reason_codes=["config_blob_byte_fidelity_unproven"],
                             material=_har_material("unknown"),
                         )
                         continue
                     if encoding != "base64":
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="failed",
                             reason_codes=["config_blob_encoding_unsupported"],
                             material=_har_material("unknown"),
@@ -2618,11 +2498,7 @@ def decode_same_archive_configs(
                     blob_cap = min(MAX_CONFIG_BLOB_BYTES, effective_budget.max_blob_bytes)
                     max_b64_chars = ((min(blob_cap, remaining_decode_bytes) + 2) // 3) * 4
                     if len(body_text) > max_b64_chars or len(body_text) > blob_cap * 2:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="failed",
                             reason_codes=["config_blob_byte_budget"],
                             material=_har_material("unknown"),
@@ -2634,11 +2510,7 @@ def decode_same_archive_configs(
                     try:
                         raw_blob = base64.b64decode(body_text, validate=True)
                     except (ValueError, UnicodeError, binascii.Error) as error:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="failed",
                             reason_codes=["config_blob_decode_error"],
                             material=_har_material("unknown"),
@@ -2646,22 +2518,14 @@ def decode_same_archive_configs(
                         )
                         continue
                     if not raw_blob:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="not_run",
                             reason_codes=["config_blob_empty"],
                             material=_har_material("unknown", received=0),
                         )
                         continue
                     if len(raw_blob) > blob_cap or len(raw_blob) > remaining_decode_bytes:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="failed",
                             reason_codes=["config_blob_byte_budget"],
                             material=_har_material("unknown", received=len(raw_blob)),
@@ -2699,12 +2563,8 @@ def decode_same_archive_configs(
                         har_complete = True
 
                     if har_complete is not True:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
+                        record_har_entry(
                             derived_body_sha256=body_sha256,
-                            raw_url=req_url,
                             state="not_run",
                             reason_codes=[
                                 "config_blob_incomplete" if har_complete is False
@@ -2747,11 +2607,7 @@ def decode_same_archive_configs(
                             else:
                                 explicit_recipe_id = described_recipe
                     if binding_conflict:
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            raw_url=req_url,
+                        record_har_entry(
                             state="failed",
                             reason_codes=["explicit_recipe_binding_mismatch"],
                             material=_har_material("unknown"),
