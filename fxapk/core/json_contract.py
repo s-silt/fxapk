@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from enum import Enum
-from typing import NoReturn, cast
+from typing import Any, NoReturn, cast
 
 from fxapk.core.redact import PublicDiagnosticError, register_public_diagnostic
 
@@ -66,9 +66,40 @@ def parse_finite_json_float(token: str) -> float:
     return value
 
 
+def validate_json_depth_and_no_surrogates(value: Any, max_depth: int) -> None:
+    """Reject deeply nested containers and lone UTF-16 surrogates in JSON strings/keys."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, str):
+            if not cur.isascii():
+                try:
+                    cur.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise ValueError("invalid_json") from exc
+        elif isinstance(cur, dict):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError("invalid_json")
+            for key, item in cur.items():
+                if isinstance(key, str) and not key.isascii():
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        raise ValueError("invalid_json") from exc
+                stack.append((item, next_depth))
+        elif isinstance(cur, list):
+            next_depth = depth + 1
+            if next_depth > max_depth:
+                raise ValueError("invalid_json")
+            for item in cur:
+                stack.append((item, next_depth))
+
+
 __all__ = [
     "JsonContractError",
     "JsonContractErrorCode",
     "parse_finite_json_float",
     "reject_nonfinite_json_constant",
+    "validate_json_depth_and_no_surrogates",
 ]

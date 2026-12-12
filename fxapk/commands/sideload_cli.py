@@ -14,7 +14,6 @@ import json
 import os
 import re
 import stat
-import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -26,7 +25,6 @@ _HANDOFF_JSON_LIMIT: int = 16 * 1024 * 1024
 _RECEIPT_JSON_LIMIT: int = 64 * 1024
 _BINDING_MODES: frozenset[str] = frozenset({"auto", "declared-pair"})
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
-_MACOS_ROOT_SYMLINKS: frozenset[str] = frozenset({"/tmp", "/var", "/etc"})
 
 
 def _fail(code: str) -> NoReturn:
@@ -46,10 +44,14 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _read_regular_bytes_bounded(path: Path, *, limit: int, error_code: str) -> tuple[bytes, str]:
     """Read a regular non-symlink file via a single non-blocking FD and return (bytes, sha256)."""
-    from fxapk.core.bounded_io import read_limited
+    from fxapk.core.bounded_io import (
+        has_unsafe_link_in_chain,
+        is_symlink_or_reparse_stat,
+        read_limited,
+    )
 
     try:
-        if path.is_symlink():
+        if has_unsafe_link_in_chain(path, allow_missing=True) or path.is_symlink():
             _fail(error_code)
         flags = (
             os.O_RDONLY
@@ -75,7 +77,12 @@ def _read_regular_bytes_bounded(path: Path, *, limit: int, error_code: str) -> t
     try:
         with stream:
             st = os.fstat(stream.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > limit:
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or is_symlink_or_reparse_stat(st)
+                or st.st_size <= 0
+                or st.st_size > limit
+            ):
                 _fail(error_code)
             raw = read_limited(stream, limit)
     except typer.Exit:
@@ -95,8 +102,12 @@ def _read_json_object(
     error_code: str,
     reject_duplicate_keys: bool = False,
 ) -> tuple[dict[str, Any], str]:
-    from fxapk.core.json_contract import parse_finite_json_float, reject_nonfinite_json_constant
-    from fxapk.core.json_io import JSON_MAX_DEPTH, json_depth
+    from fxapk.core.json_contract import (
+        parse_finite_json_float,
+        reject_nonfinite_json_constant,
+        validate_json_depth_and_no_surrogates,
+    )
+    from fxapk.core.json_io import JSON_MAX_DEPTH
 
     raw, digest = _read_regular_bytes_bounded(path, limit=limit, error_code=error_code)
     try:
@@ -107,28 +118,25 @@ def _read_json_object(
         if reject_duplicate_keys:
             kwargs["object_pairs_hook"] = _reject_duplicate_keys
         payload = json.loads(raw.decode("utf-8"), **kwargs)
-        depth = json_depth(payload)
+        validate_json_depth_and_no_surrogates(payload, JSON_MAX_DEPTH)
     except Exception:
         _fail(error_code)
-    if depth > JSON_MAX_DEPTH or not isinstance(payload, dict):
+    if not isinstance(payload, dict):
         _fail(error_code)
     return payload, digest
 
 
 def _validate_out_target(out: Path) -> None:
     """Enforce create-only output path without following symlinks on target or ancestors."""
+    from fxapk.core.bounded_io import has_unsafe_link_in_chain
+
     try:
         if out.name in {"", ".", ".."}:
             _fail("output_unwritable")
-        if out.is_symlink() or out.exists():
+        if has_unsafe_link_in_chain(out, allow_missing=True) or out.is_symlink():
+            _fail("output_unsafe_symlink")
+        if out.exists():
             _fail("output_exists")
-        for ancestor in (out.parent, *out.parent.parents):
-            if ancestor.is_symlink():
-                if sys.platform == "darwin" and ancestor.as_posix() in _MACOS_ROOT_SYMLINKS:
-                    continue
-                _fail("output_unsafe_symlink")
-            if ancestor.exists() and not ancestor.is_dir():
-                _fail("output_unwritable")
     except typer.Exit:
         raise
     except (OSError, ValueError):
@@ -141,6 +149,23 @@ def _normalize_sha64(value: object) -> str | None:
         if _HEX64_RE.fullmatch(low) is not None:
             return low
     return None
+
+
+def _validate_report_payload(
+    payload: dict[str, Any], *, error_code: str, check_apk_sha: bool = False
+) -> None:
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        _fail(error_code)
+    if meta.get("online") is True:
+        _fail(error_code)
+    if payload.get("analysis_status") == "failed":
+        _fail(error_code)
+    if meta.get("input_changed") is True:
+        _fail(error_code)
+    if check_apk_sha and "sample_sha256" in meta and meta.get("sample_sha256") is not None:
+        if _normalize_sha64(meta.get("sample_sha256")) is None:
+            _fail(error_code)
 
 
 def sideload(
@@ -196,10 +221,13 @@ def sideload(
     """离线评估 H5 落地页报告与 APK 报告的侧载双平面联动风险。"""
     if binding_mode not in _BINDING_MODES:
         _fail("invalid_binding_mode")
+    if signer_baseline is not None and apk is None:
+        _fail("signer_baseline_requires_apk")
     _validate_out_target(out)
 
     from fxapk.core.apk_sig_verify import MAX_APK_VERIFY_BYTES, verify_apk_v2_v3_signature
     from fxapk.core.atomic import atomic_create_bytes
+    from fxapk.core.bounded_io import has_unsafe_link_in_chain
     from fxapk.core.sideload_correlator import assess_sideload
     from fxapk.core.sideload_trust import (
         MAX_BASELINE_BYTES,
@@ -210,11 +238,19 @@ def sideload(
     )
 
     web_payload, web_report_sha256 = _read_json_object(
-        web_report, limit=_REPORT_JSON_LIMIT, error_code="web_report_invalid"
+        web_report,
+        limit=_REPORT_JSON_LIMIT,
+        error_code="web_report_invalid",
+        reject_duplicate_keys=True,
     )
+    _validate_report_payload(web_payload, error_code="web_report_invalid")
     apk_payload, _apk_report_sha256 = _read_json_object(
-        apk_report, limit=_REPORT_JSON_LIMIT, error_code="apk_report_invalid"
+        apk_report,
+        limit=_REPORT_JSON_LIMIT,
+        error_code="apk_report_invalid",
+        reject_duplicate_keys=True,
     )
+    _validate_report_payload(apk_payload, error_code="apk_report_invalid", check_apk_sha=True)
 
     handoff_payload: dict[str, Any] | None = None
     source_archive_sha: str | None = None
@@ -278,6 +314,8 @@ def sideload(
 
     sig_verification = None
     if apk is not None:
+        if has_unsafe_link_in_chain(apk, allow_missing=True) or apk.is_symlink():
+            _fail("apk_unreadable")
         apk_meta_raw = apk_payload.get("meta")
         normalized_report_sha = (
             _normalize_sha64(apk_meta_raw.get("sample_sha256"))
@@ -332,17 +370,20 @@ def sideload(
         "items": [item],
     }
 
-    encoded = (
-        json.dumps(
-            document,
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-            allow_nan=False,
-            separators=(",", ": "),
-        )
-        + "\n"
-    ).encode("utf-8")
+    try:
+        encoded = (
+            json.dumps(
+                document,
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+                allow_nan=False,
+                separators=(",", ": "),
+            )
+            + "\n"
+        ).encode("utf-8")
+    except (ValueError, TypeError, UnicodeEncodeError):
+        _fail("output_serialization_failed")
 
     try:
         published = atomic_create_bytes(out, encoded)

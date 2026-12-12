@@ -8,6 +8,7 @@ import re
 import time
 import zipfile
 from collections import Counter
+from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -127,56 +128,96 @@ def _urls(raw: bytes, recipe: CryptoRecipe | None = None) -> list[tuple[str, str
     return result
 
 
-def _verified_har(webroot: Path, handoff: dict) -> tuple[str, set[str], list[tuple[str, int, list[int], str]]]:
-    meta = handoff.get("har", {})
+def _verified_har(webroot: Path, handoff: Mapping[str, Any]) -> tuple[str, set[str], list[tuple[str, int, list[int], str]]]:
+    meta = handoff.get("har")
+    if not isinstance(meta, Mapping):
+        return "", set(), []
     if meta.get("path") != "input/observed.har":
         return "", set(), []
     raw = read_bytes(webroot / "input/observed.har", 16*1024**2)
     digest = _digest(raw)
     if meta.get("sha256") != digest:
         raise ValueError("har_digest_mismatch")
-    entries = json_value(raw)["log"]["entries"]
-    refs = meta["entries"]
+    har_doc = json_value(raw)
+    log = har_doc.get("log") if isinstance(har_doc, Mapping) else None
+    entries = log.get("entries") if isinstance(log, Mapping) else None
+    refs = meta.get("entries")
+    if not isinstance(entries, list) or not isinstance(refs, list):
+        raise ValueError("har_projection_budget")
     if len(entries) != len(refs) or len(entries) > 10000:
         raise ValueError("har_projection_budget")
     redirects = set()
     records = []
     for index, (entry, ref) in enumerate(zip(entries, refs, strict=True)):
-        url = entry["request"]["url"]
-        status = entry["response"]["status"]
+        if not isinstance(entry, Mapping) or not isinstance(ref, Mapping):
+            raise ValueError("har_pointer_mismatch")
+        req = entry.get("request")
+        resp = entry.get("response")
+        if not isinstance(req, Mapping) or not isinstance(resp, Mapping):
+            raise ValueError("har_pointer_mismatch")
+        url = req.get("url")
+        status = resp.get("status")
         pointer = f"web/observed.har#/log/entries/{index}"
         if ref.get("analysis_location") != pointer or type(status) is not int:
             raise ValueError("har_pointer_mismatch")
         if 300 <= status < 400:
             redirects.add(_host(url))
         if 200 <= status < 300:
-            records.append((url, status, ref["observation_sequences"], pointer))
+            seqs = ref.get("observation_sequences")
+            if not isinstance(url, str) or not isinstance(seqs, list):
+                raise ValueError("har_pointer_mismatch")
+            records.append((url, status, seqs, pointer))
     return digest, redirects, records
 
 
-def _decoded_members(cfg: dict, archive: str, sample: str) -> set[tuple[str, str]]:
+def _decoded_members(cfg: Mapping[str, Any], archive: str, sample: str) -> set[tuple[str, str]]:
+    if not isinstance(cfg, Mapping):
+        return set()
     if cfg.get("source_archive_sha256") != archive or cfg.get("online") is not False or cfg.get("runtime_observed") is not False:
         return set()
-    return {(row["source_member"], row["sha256"]) for row in cfg.get("items", [])
-            if row.get("state") == "ok" and row.get("decoded") is True and row.get("sample_sha256") == sample
+    items = cfg.get("items")
+    if not isinstance(items, list):
+        return set()
+    return {(row["source_member"], row["sha256"]) for row in items
+            if isinstance(row, Mapping)
+            and row.get("state") == "ok" and row.get("decoded") is True and row.get("sample_sha256") == sample
             and row.get("runtime_observed") is False and row.get("source_archive_sha256") == archive
             and isinstance(row.get("source_member"), str) and isinstance(row.get("sha256"), str)}
 
 
-def _response_rows(webroot: Path, handoff: dict, archive: str, sample: str, cfg: dict, records: list,
-                   redirects: set[str], deadline: float) -> list[Observation]:
+def _response_rows(webroot: Path, handoff: Mapping[str, Any], archive: str, sample: str, cfg: Mapping[str, Any],
+                   records: list, redirects: set[str], deadline: float) -> list[Observation]:
     decoded = _decoded_members(cfg, archive, sample)
-    responses = {(url, seq) for url, _, seqs, _ in records for seq in seqs}
+    responses = {
+        (url, seq)
+        for url, _, seqs, _ in records
+        for seq in seqs
+        if isinstance(seq, (int, str)) and not isinstance(seq, bool)
+    }
+    materials = handoff.get("materials")
+    if not isinstance(materials, list):
+        return []
     result = []
     candidates = []
-    for item in handoff["materials"]:
-        src = item["source"]
-        url = src.get("source_url", "")
-        provenance = item["provenance"]
-        if (_public(url, redirects) or src.get("complete") is not True or src.get("request_association") != "known"
-                or provenance.get("gaps") or (url, provenance.get("response_observation_sequence")) not in responses):
+    for item in materials:
+        if not isinstance(item, Mapping):
             continue
-        member_bind = (src.get("path"), src.get("sha256"))
+        src = item.get("source")
+        provenance = item.get("provenance")
+        if not isinstance(src, Mapping) or not isinstance(provenance, Mapping):
+            continue
+        url = src.get("source_url", "")
+        seq = provenance.get("response_observation_sequence")
+        if (not isinstance(url, str) or _public(url, redirects) or src.get("complete") is not True
+                or src.get("request_association") != "known" or provenance.get("gaps")
+                or not isinstance(seq, (int, str)) or isinstance(seq, bool)
+                or (url, seq) not in responses):
+            continue
+        src_path = src.get("path")
+        src_sha = src.get("sha256")
+        if not isinstance(src_path, str) or not isinstance(src_sha, str):
+            continue
+        member_bind = (src_path, src_sha)
         if member_bind in decoded or provenance.get("media_type") in {"application/json", "text/json"}:
             candidates.append((item, member_bind in decoded))
     if len(candidates) > 32:
@@ -185,13 +226,14 @@ def _response_rows(webroot: Path, handoff: dict, archive: str, sample: str, cfg:
         _expired(deadline)
         src = item["source"]
         url = src["source_url"]
+        size = src.get("size")
         if not native_decoded:
             path = item.get("analysis_path", "")
             if (not isinstance(path, str) or not re.fullmatch(r"input/material-[0-9]{4,8}\.json", path)
-                    or not 0 < src["size"] <= MAX_CONFIG):
+                    or type(size) is not int or not 0 < size <= MAX_CONFIG):
                 continue
             raw = read_bytes(webroot / path, MAX_CONFIG)
-            if _digest(raw) != src["sha256"] or len(raw) != src["size"]:
+            if _digest(raw) != src["sha256"] or len(raw) != size:
                 raise ValueError("saved_gateway_digest_mismatch")
             if not any(role == "decoded_config" and value == url for role, value, _ in _urls(raw)):
                 continue
@@ -199,7 +241,9 @@ def _response_rows(webroot: Path, handoff: dict, archive: str, sample: str, cfg:
     return result
 
 
-def _member_recipes(meta: dict, sample: str) -> dict[str, CryptoRecipe]:
+def _member_recipes(meta: Mapping[str, Any], sample: str) -> dict[str, CryptoRecipe]:
+    if not isinstance(meta, Mapping):
+        return {}
     from fxapk.core.fetch_intake import _extract_explicit_recipes
 
     candidates, rejected, reasons = _extract_explicit_recipes(
@@ -230,14 +274,18 @@ def _app_rows(raw: bytes, archive: str, inherited: set[str], redirects: set[str]
     return result
 
 
-def project(output: Path, handoff: dict, stages: list[dict], cfg: dict, archive: str,
+def project(output: Path, handoff: Mapping[str, Any], stages: list[dict], cfg: Mapping[str, Any], archive: str,
             reference: Path | None, deadline: float) -> dict[str, Any]:
     result: dict[str, Any] = {"schema_version": "fxapk.cross-stage-infrastructure.v1", "state": "partial",
         "source_archive_sha256": archive, "policy_file_sha256": POLICY_FILE_SHA256,
         "runtime_observed": False, "leads": [], "reason_codes": []}
-    if (not stages or stages[0].get("state") != "ok" or handoff.get("state") != "completed"
-            or handoff.get("source_archive", {}).get("sha256") != archive
-            or handoff.get("source_archive", {}).get("integrity_verified") is not True):
+    src_archive = handoff.get("source_archive") if isinstance(handoff, Mapping) else None
+    if (not isinstance(handoff, Mapping) or not isinstance(stages, list)
+            or not stages or not isinstance(stages[0], Mapping) or stages[0].get("state") != "ok"
+            or handoff.get("state") != "completed"
+            or not isinstance(src_archive, Mapping)
+            or src_archive.get("sha256") != archive
+            or src_archive.get("integrity_verified") is not True):
         result["reason_codes"] = ["verified_web_report_required"]
         return result
     model = _model()
@@ -247,33 +295,44 @@ def project(output: Path, handoff: dict, stages: list[dict], cfg: dict, archive:
         raw = read_bytes(reference, MAX_APP_BYTES)
         inherited = {_digest(v) for v in _assets(raw, deadline).values()}
         result["reference_sha256"] = _digest(raw)
-    packages = handoff["source_manifest"].get("attachments", [])
+    source_manifest = handoff.get("source_manifest")
+    raw_packages = source_manifest.get("attachments") if isinstance(source_manifest, Mapping) else None
+    packages = [p for p in raw_packages if isinstance(p, Mapping)] if isinstance(raw_packages, list) else []
     notes: set[str] = set()
-    matches = [s for s in stages if s.get("state") == "ok" and s.get("package_kind") == "apk"]
-    counts = Counter(s["sha256"] for s in matches)
+    matches = [s for s in stages if isinstance(s, Mapping) and s.get("state") == "ok" and s.get("package_kind") == "apk"]
+    counts = Counter(s.get("sha256") for s in matches if isinstance(s.get("sha256"), str))
     for stage in matches:
         _expired(deadline)
-        sample = stage["sha256"]
-        pkg = next((p for p in packages if p.get("path") == stage.get("source_member") and p.get("sha256") == sample), {})
-        if (counts[sample] != 1 or pkg.get("complete") is not True or pkg.get("validation", {}).get("status") != "passed"
-                or stage.get("analysis_status") != "complete" or not re.fullmatch(r"package-[0-9]{3}", stage["id"])):
+        sample = stage.get("sha256")
+        stage_id = stage.get("id")
+        if not isinstance(sample, str) or not isinstance(stage_id, str):
             notes.add("sample_binding_incomplete")
             continue
-        if not 0 < pkg["size"] <= MAX_APP_BYTES:
+        pkg = next((p for p in packages if p.get("path") == stage.get("source_member") and p.get("sha256") == sample), {})
+        pkg_validation = pkg.get("validation")
+        if (counts[sample] != 1 or pkg.get("complete") is not True
+                or not isinstance(pkg_validation, Mapping) or pkg_validation.get("status") != "passed"
+                or stage.get("analysis_status") != "complete" or not re.fullmatch(r"package-[0-9]{3}", stage_id)):
+            notes.add("sample_binding_incomplete")
+            continue
+        pkg_size = pkg.get("size")
+        if type(pkg_size) is not int or not 0 < pkg_size <= MAX_APP_BYTES:
             notes.add("app_projection_budget")
             continue
-        sample_dir = output / stage["id"]
+        sample_dir = output / stage_id
         raw = read_bytes(sample_dir / "original.apk", MAX_APP_BYTES)
-        if _digest(raw) != sample or len(raw) != pkg["size"]:
+        if _digest(raw) != sample or len(raw) != pkg_size:
             raise ValueError("source_apk_changed")
         report_raw = read_bytes(sample_dir / "report/original.json")
         report_sha = _digest(report_raw)
         if report_sha != stage.get("json_report_sha256"):
             raise ValueError("static_report_digest_mismatch")
         report = json_value(report_raw)
-        meta = report.get("meta", {})
-        if (report.get("analysis_status") != "complete" or meta.get("sample_sha256") != sample
-                or meta.get("online") is not False):
+        if not isinstance(report, Mapping):
+            raise ValueError("static_report_sample_mismatch")
+        meta = report.get("meta")
+        if (not isinstance(meta, Mapping) or report.get("analysis_status") != "complete"
+                or meta.get("sample_sha256") != sample or meta.get("online") is not False):
             raise ValueError("static_report_sample_mismatch")
         app = _app_rows(raw, archive, inherited, redirects, deadline, _member_recipes(meta, sample))
         if not app:
@@ -281,7 +340,7 @@ def project(output: Path, handoff: dict, stages: list[dict], cfg: dict, archive:
             continue
         web = _response_rows(output / "web", handoff, archive, sample, cfg, records, redirects, deadline)
         url = pkg.get("source_url", "")
-        if pkg.get("request_association") == "known" and _object_storage(url) and not _public(url, redirects):
+        if isinstance(url, str) and pkg.get("request_association") == "known" and _object_storage(url) and not _public(url, redirects):
             unique = [p for u, _, _, p in records if u == url]
             if len(unique) == 1 and har_hash:
                 web.append(Observation("download_bucket", url, har_hash, archive, unique[0], True, True, "dedicated"))

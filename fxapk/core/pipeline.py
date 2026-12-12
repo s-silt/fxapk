@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -129,6 +130,7 @@ META_WRITE_CATEGORIES = {
     'remote_config_fetched': 'record',
     'repack_quarantine': 'signal',
     'ruleset_digest': 'record',
+    'sample_sha256': 'record',
     'stage_status': 'coverage',
     'tool_version': 'record',
     'tool_version_provenance': 'record',
@@ -318,6 +320,9 @@ def _init_pipeline_state(ctx: "AnalysisContext", config: AnalysisConfig) -> _Pip
     capabilities |= platform_capabilities(platform)
     meta: dict = {"package_name": ctx.package_name, "platform": platform}
     meta["mode"] = getattr(config, "mode", ANALYSIS_MODE_PASSIVE)
+    sample_sha = getattr(ctx, "sample_sha256", None)
+    if isinstance(sample_sha, str) and re.fullmatch(r"[0-9a-f]{64}", sample_sha):
+        meta["sample_sha256"] = sample_sha
     return _PipelineState(
         ctx=ctx, config=config, platform=platform, capabilities=capabilities, meta=meta
     )

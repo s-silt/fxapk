@@ -7,6 +7,9 @@ import re
 from pathlib import Path
 from typing import Any
 
+from fxapk.core.json_contract import parse_finite_json_float, validate_json_depth_and_no_surrogates
+from fxapk.core.json_io import JSON_MAX_DEPTH
+
 MAX_BYTES = 32 * 1024 * 1024
 MAX_EVENTS = 100_000
 
@@ -36,7 +39,14 @@ def _constant(_: str) -> None:
 
 def json_value(data: bytes | str) -> Any:
     try:
-        return json.loads(data, object_pairs_hook=_pairs, parse_constant=_constant)
+        value = json.loads(
+            data,
+            object_pairs_hook=_pairs,
+            parse_constant=_constant,
+            parse_float=parse_finite_json_float,
+        )
+        validate_json_depth_and_no_surrogates(value, JSON_MAX_DEPTH)
+        return value
     except (UnicodeError, RecursionError, json.JSONDecodeError) as error:
         raise ValueError("invalid_json") from error
 
