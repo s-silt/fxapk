@@ -430,7 +430,7 @@ def snapshot_from_dict(value: object) -> Any:
         jadx_baseline_index=raw["jadx_baseline_index"],
         permissions=permissions,
         components=_decode_components(raw["components"]),
-        dex_strings=tuple(record.value for record in records),
+        dex_strings=(),  # SnapshotContext derives this tuple from records, even when empty.
         records=tuple(records),
         file_list=file_list,
         native_libs=native_libs,

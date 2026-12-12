@@ -167,6 +167,45 @@ def _install_isolated_worker_loopback(
     return requests_seen
 
 
+def test_snapshot_receiver_uses_records_without_a_second_string_tuple(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = parser_worker.snapshot_to_dict(_make_snapshot({}, isolated=True))
+    payload["records"] = [
+        {"value": "", "provenance": {}, "locator": {}},
+        {"value": "same", "provenance": {"source_kind": "main"}, "locator": {"byte_offset": 0}},
+        {"value": "same", "provenance": {"source_kind": "main"}, "locator": {"byte_offset": 8}},
+    ]
+
+    def from_records(**kwargs: Any) -> SnapshotContext:
+        assert kwargs["dex_strings"] == ()
+        return SnapshotContext(**kwargs)
+
+    monkeypatch.setattr("fxapk.core.snapshot.SnapshotContext", from_records)
+    wire = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+    restored = parser_worker.snapshot_from_dict(parser_worker._loads(wire))
+    assert list(restored.dex_strings()) == ["", "same", "same"]
+    assert json.dumps(
+        parser_worker.snapshot_to_dict(restored),
+        ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+    ).encode() == wire
+    records = list(restored.dex_string_records())
+    records[1].provenance["source_kind"] = "extra"
+    assert records[2].provenance == {"source_kind": "main"}
+
+
+def test_snapshot_receiver_accepts_empty_but_not_missing_or_null_records() -> None:
+    payload = parser_worker.snapshot_to_dict(_make_snapshot({}, isolated=True))
+    restored = parser_worker.snapshot_from_dict(payload)
+    assert list(restored.dex_string_records()) == list(restored.dex_strings()) == []
+    payload["records"] = None
+    with pytest.raises(ValueError, match="^parser_invalid_response:records$"):
+        parser_worker.snapshot_from_dict(payload)
+    del payload["records"]
+    with pytest.raises(ValueError, match="^parser_invalid_response:snapshot_fields$"):
+        parser_worker.snapshot_from_dict(payload)
+
+
 def test_prefetch_decode_overhead_round_trips_and_matches_direct_accounting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
