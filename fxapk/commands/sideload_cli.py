@@ -396,3 +396,132 @@ def sideload(
         f"binding_mode={binding_mode} attribution={attr_level} "
         f"exempt={exempt_flag} primary={primary_flag} review={review_flag}"
     )
+
+
+def seal_signer_baseline(
+    inputs: list[Path] = typer.Option(
+        ...,
+        "--input",
+        "-i",
+        help="待提取签名证书的 APK/APKS/XAPK 文件或目录路径（可重复传入，离线只读）。",
+    ),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="新建 SHA-256 封存签名证书基线 JSON 路径（仅新建，不覆盖已有文件）。",
+    ),
+    merge_baseline: Path | None = typer.Option(
+        None,
+        "--merge-baseline",
+        help="可选既有封存基线 JSON 路径（先校验 baseline_sha256 完整性再增量合并）。",
+    ),
+    include_containers: bool = typer.Option(
+        True,
+        "--include-containers/--no-include-containers",
+        help="是否同时解析目录内的 .apks / .xapk 容器包（默认开启）。",
+    ),
+    recursive: bool = typer.Option(
+        True,
+        "--recursive/--no-recursive",
+        help="输入为目录时是否递归扫描子目录（默认开启，拒绝符号链接与重解析点）。",
+    ),
+    allow_test_signers: bool = typer.Option(
+        False,
+        "--allow-test-signers/--no-allow-test-signers",
+        help="允许收录 Android Debug、AOSP 公开测试证书及测试夹具证书（仅限本地测试演练，默认硬拒）。",
+    ),
+    allow_multi_signer_merge: bool = typer.Option(
+        False,
+        "--allow-multi-signer-merge/--no-allow-multi-signer-merge",
+        help="允许同一包名合并无 ProofOfRotation 血缘关联的多张不同签名证书（默认阻断）。",
+    ),
+    allow_partial: bool = typer.Option(
+        False,
+        "--allow-partial/--strict",
+        help="存在验签失败或被拒样本时的策略：默认 --strict（拒绝落盘并退出 6）；--allow-partial 封存有效子集并退出 5。",
+    ),
+) -> None:
+    """离线提取正版 APK/APKS/XAPK 签名证书并生成 SHA-256 封存基线 JSON。"""
+    _validate_out_target(out)
+
+    from fxapk.core.atomic import atomic_create_bytes
+    from fxapk.core.sideload_sealer import (
+        SignerSealerPreconditionError,
+        run_signer_baseline_sealer,
+    )
+    from fxapk.core.sideload_trust import (
+        MAX_BASELINE_BYTES,
+        TrustedSignerBaselineError,
+        load_trusted_signer_baseline,
+    )
+
+    loaded_merge_baseline = None
+    if merge_baseline is not None:
+        raw_merge, _merge_sha = _read_regular_bytes_bounded(
+            merge_baseline,
+            limit=MAX_BASELINE_BYTES,
+            error_code="merge_baseline_unreadable",
+        )
+        try:
+            loaded_merge_baseline = load_trusted_signer_baseline(raw_merge)
+        except TrustedSignerBaselineError as exc:
+            _fail(f"merge_baseline_invalid:{exc}")
+
+    if allow_test_signers:
+        typer.echo(
+            "warning: allow_test_signers_enabled (test/debug signers permitted; do not use in production)",
+            err=True,
+        )
+
+    try:
+        result = run_signer_baseline_sealer(
+            inputs,
+            merge_baseline=loaded_merge_baseline,
+            include_containers=include_containers,
+            recursive=recursive,
+            allow_test_signers=allow_test_signers,
+            allow_multi_signer_merge=allow_multi_signer_merge,
+            allow_partial=allow_partial,
+        )
+    except SignerSealerPreconditionError as exc:
+        _fail(exc.code)
+    except Exception:
+        _fail("signer_baseline_seal_failed")
+
+    output_written = False
+    if result.sealed_bytes is not None:
+        # P2-2: Re-check output target & ancestor links right before atomic publication.
+        _validate_out_target(out)
+        try:
+            published = atomic_create_bytes(out, result.sealed_bytes)
+        except (OSError, ValueError):
+            _fail("output_unwritable")
+        if not published:
+            _fail("output_exists")
+        output_written = True
+
+    receipt_dict = result.to_receipt_dict(output_written=output_written)
+    try:
+        receipt_text = json.dumps(
+            receipt_dict,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+            allow_nan=False,
+            separators=(",", ": "),
+        )
+    except (ValueError, TypeError):
+        _fail("receipt_serialization_failed")
+
+    typer.echo(receipt_text)
+    if result.state == "ok" and output_written:
+        return
+    if result.state == "partial" and output_written:
+        typer.echo("warning: partial_baseline_sealed", err=True)
+        raise typer.Exit(code=5)
+    if result.accepted_count == 0:
+        typer.echo("error: no_valid_signers_accepted", err=True)
+    else:
+        typer.echo("error: rejected_inputs_present", err=True)
+    raise typer.Exit(code=6)
