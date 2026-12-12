@@ -2,7 +2,7 @@
 
 Invokes only the allowlisted installed ``fxapk-hermes`` plugin's
 ``fxapk_hermes.plugin.inspect_local`` (which runs ``python -I`` via
-``run_owned`` with bounded stdout/stderr) on regular ``.hbc`` ZIP members
+``run_owned`` with bounded stdout/stderr) on regular ``.hbc`` members or a header-matched React Native bundle
 validated through ``BoundedApkZip`` and extracted into an owned temporary
 scratch directory.
 
@@ -19,6 +19,8 @@ import re
 import sys
 import tempfile
 import time
+import zipfile
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -43,6 +45,9 @@ DIGEST_COVERAGE_GAP_CAP = 16
 INSPECT_TIMEOUT_SECONDS = 30
 ZIP_PARSE_DEADLINE_SECONDS = 30.0
 
+_RN_BUNDLE = "assets/index.android.bundle"
+_HBC_MAGIC = (0x1F1903C103BC1FC6).to_bytes(8, "little")
+
 _GAP_CODE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -61,6 +66,7 @@ _ALLOWED_DIGEST_CODES = frozenset({
     "sample_sha256_missing_or_invalid",
     "sample_sha256_mismatch",
     "no_hbc_members",
+    "hbc_bundle_invalid_header",
     "hbc_member_limit_exceeded",
     "hbc_member_oversize",
     "hbc_total_budget_exceeded",
@@ -171,6 +177,17 @@ def _read_apk_bytes(apk_path: Path) -> tuple[bytes | None, str]:
     return raw, ""
 
 
+def _read_rn_bundle(archive: BoundedApkZip) -> bytes | None:
+    """RNGP moves hermesc output back to bundleFile, also used for plain JS."""
+    payload = archive.read(_RN_BUNDLE, MAX_HBC_MEMBER_BYTES)
+    if not payload.startswith(_HBC_MAGIC):
+        return None
+    # Fixed header + SHA-1 footer. Version, checksum and tables are plugin checks.
+    if len(payload) < 128 + 20 or int.from_bytes(payload[32:36], "little") != len(payload):
+        raise ArchiveError("hbc_bundle_invalid_header")
+    return payload
+
+
 def run_offline_hermes_analysis(
     apk_path: Path,
     *,
@@ -178,7 +195,7 @@ def run_offline_hermes_analysis(
     split_input: bool = False,
     timeout: int = INSPECT_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
-    """Run bounded offline Hermes inspection on regular ``.hbc`` APK members."""
+    """Run bounded offline Hermes inspection on explicit bytecode and the default RN asset."""
     if split_input or apk_path.is_dir():
         return _base_receipt(
             status="skipped",
@@ -220,31 +237,15 @@ def run_offline_hermes_analysis(
             ),
             deadline=time.monotonic() + ZIP_PARSE_DEADLINE_SECONDS,
         )
-    except ArchiveError as exc:
-        return _base_receipt(
-            status="failed",
-            reason=exc.code,
-            coverage_gaps=[exc.code],
-        )
+    except (ArchiveError, zipfile.BadZipFile, UnicodeError, zlib.error, EOFError, NotImplementedError) as exc:
+        code = exc.code if isinstance(exc, ArchiveError) else "archive_decode_failed"
+        return _base_receipt(status="failed", reason=code, coverage_gaps=[code])
 
+    # BoundedApkZip already rejects duplicates, case aliases and path collisions.
+    # Preserve the order and budgets of explicitly named .hbc members first.
     hbc_members = sorted(name for name in archive.files if name.lower().endswith(".hbc"))
-    if not hbc_members:
-        return _base_receipt(
-            status="skipped",
-            reason="no_hbc_members",
-            member_count=0,
-        )
-
-    inspector, plugin_err = _resolve_allowlisted_inspector()
-    if inspector is None:
-        return _base_receipt(
-            status="unavailable",
-            reason=plugin_err,
-            member_count=len(hbc_members),
-            skipped_members=hbc_members[:MAX_HBC_MEMBERS],
-            coverage_gaps=[plugin_err],
-        )
-
+    if _RN_BUNDLE in archive.files:
+        hbc_members.append(_RN_BUNDLE)
     selected: list[str] = []
     skipped: list[str] = []
     gaps: list[str] = []
@@ -270,6 +271,42 @@ def run_offline_hermes_analysis(
         selected.append(name)
         total_selected_bytes += info.file_size
 
+    bundle_payload = None
+    if _RN_BUNDLE in selected:
+        try:
+            bundle_payload = _read_rn_bundle(archive)
+        except (ArchiveError, zlib.error) as exc:
+            selected.remove(_RN_BUNDLE)
+            skipped.append(_RN_BUNDLE)
+            gaps.append(exc.code if isinstance(exc, ArchiveError) else "archive_decode_failed")
+        else:
+            if bundle_payload is None:  # Plain JS is not an HBC inspection or a gap.
+                selected.remove(_RN_BUNDLE)
+                hbc_members.remove(_RN_BUNDLE)
+
+    if not hbc_members:
+        return _base_receipt(
+            status="skipped",
+            reason="no_hbc_members",
+            member_count=0,
+        )
+
+    if not selected and _RN_BUNDLE in skipped:
+        return _base_receipt(
+            status="failed", reason=gaps[0], member_count=len(hbc_members),
+            skipped_members=skipped, coverage_gaps=sorted(set(gaps)),
+        )
+
+    inspector, plugin_err = _resolve_allowlisted_inspector()
+    if inspector is None:
+        return _base_receipt(
+            status="unavailable",
+            reason=plugin_err,
+            member_count=len(hbc_members),
+            skipped_members=hbc_members[:MAX_HBC_MEMBERS],
+            coverage_gaps=[plugin_err],
+        )
+
     inspected: list[dict[str, Any]] = []
     hosts: set[str] = set()
     ok_count = 0
@@ -279,14 +316,18 @@ def run_offline_hermes_analysis(
         scratch_root = Path(tmpdir)
         for idx, member_name in enumerate(selected):
             try:
-                payload = archive.read(member_name, MAX_HBC_MEMBER_BYTES)
-            except ArchiveError as exc:
+                payload = (
+                    bundle_payload if member_name == _RN_BUNDLE and bundle_payload is not None
+                    else archive.read(member_name, MAX_HBC_MEMBER_BYTES)
+                )
+            except (ArchiveError, zlib.error) as exc:
+                code = exc.code if isinstance(exc, ArchiveError) else "archive_decode_failed"
                 failed_count += 1
-                gaps.append(exc.code)
+                gaps.append(code)
                 inspected.append({
                     "member": member_name,
                     "status": "failed",
-                    "coverage_gap": exc.code,
+                    "coverage_gap": code,
                     "candidate_count": 0,
                 })
                 continue
