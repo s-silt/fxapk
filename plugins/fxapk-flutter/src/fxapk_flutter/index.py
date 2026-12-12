@@ -11,10 +11,11 @@ from urllib.parse import urlsplit
 
 from elftools.elf.elffile import ELFFile
 
+from .aot_unicode import unicode_coverage
 from .detect import address_offset
 from .evidence import FlutterError, read
 
-INDEX_VERSION = "4"
+INDEX_VERSION = "5"
 _ADDR = re.compile(r"^\s*// \*\* addr: (0x[0-9a-f]+), size: (0x[0-9a-f]+)\s*$")
 _LINE = re.compile(r"^\s*//\s+(0x[0-9a-f]+):")
 _BL = re.compile(r"^\s*//\s+(0x[0-9a-f]+):\s+bl\s+#(0x[0-9a-f]+)(?:\s|$)")
@@ -155,7 +156,8 @@ def build(root: Path) -> dict:
         db.commit()
     finally:
         db.close()
-    return {"index_version": INDEX_VERSION, "functions": functions, "direct_calls": calls,
+    return {"index_version": INDEX_VERSION, "aot_unicode": unicode_coverage(raw),
+            "functions": functions, "direct_calls": calls,
             "raw_call_mismatches": mismatches, "unresolved_indirect_calls": indirect, "strings": strings,
             "string_decode_failures": decode_failures, "oversized_strings_omitted": oversized_strings,
             "source_namespaces": sorted(set(sources)), "callgraph_coverage": "direct_calls_only",

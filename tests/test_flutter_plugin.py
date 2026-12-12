@@ -107,7 +107,9 @@ def test_cache_rebinds_each_apk_and_detects_tampering(flutter, prepared, tmp_pat
     assert second["cache_hit"] and not first["cache_hit"]
     assert first["source"]["apk_sha256"] != second["source"]["apk_sha256"]
     assert first["cache_key"] == second["cache_key"]
-    assert first["coverage"]["index_version"] == "4"
+    assert first["coverage"]["index_version"] == "5"
+    assert first["coverage"]["aot_unicode"]["status"] == "unavailable"
+    assert second["coverage"]["aot_unicode"] == first["coverage"]["aot_unicode"]
     assert len(prepared.executions) == 1
     (prepared.cache / first["cache_key"] / "raw/pp.txt").write_text("changed")
     third = flutter.runtime.analyze(prepared.apks[0], tmp_path / "three", prepared.config)
@@ -681,7 +683,7 @@ def test_index_ignores_payloads_inside_strings(flutter, tmp_path):
     assert result["functions"] == 2
     assert result["direct_calls"] == 1
     assert result["unresolved_indirect_calls"] == 1
-    assert result["index_version"] == "4"
+    assert result["index_version"] == "5"
     post = flutter.index.query(root, symbol="UploadService.post")["matches"][0]
     assert post["calls"] == []
     url = flutter.index.query(root, text="https://example.invalid/post")["matches"][0]

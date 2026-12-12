@@ -103,6 +103,56 @@ Hashes establish byte consistency, not artifact authenticity or actual App behav
 
 Output and cache directories must be disjoint from each other and from the bundle; overlapping paths are rejected before any write. A missing or invalid toolchain configuration fails before the output directory is created, so no failure.json is produced in that case. Pipeline invocations bind the parser's APK snapshot hash before and after the backend run.
 
+### Raw Unicode coverage (index 5)
+
+`coverage.aot_unicode` counts canonical isolate strings, TwoByteString objects,
+and objects containing U+4E00–U+9FFF. Offsets are file-relative; `fill_end` is
+exclusive. Success is **partial**: framework constants may be present, and this
+is not source attribution, a string dump, a classifier input or a measure of
+business coverage. The VM pool, noncanonical strings and arbitrary rodata are
+not searched. Unknown layouts, budget exhaustion and invalid text return
+`unavailable` with a reason and **no counts**.
+
+Only the tested compressed-pointer Android ARM64 product snapshot is admitted.
+The reader bounds the stream to 16 MiB, 262144 objects, 4096 clusters, 65536
+canonical strings and 4096 UTF-16 units per wide string. It walks supported
+allocation records and cross-checks **every** first-cluster fill length before
+decoding. Uncompressed snapshots use a different representation.
+See Dart 3.10.9 [snapshot boundaries](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/snapshot.h),
+[cluster order and StringSerializationCluster](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/app_snapshot.cc)
+and [integer encoding](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/datastream.h).
+
+Compiler check: Dart 3.10.9 AOT kernel, Flutter 3.38.10 Android ARM64 release
+`gen_snapshot --snapshot_kind=app-aot-elf --strip --print_cluster_information`.
+A constant list indexed by argument count used two Chinese labels (one with
+a supplementary emoji) and plain text. Both file ranges matched the known
+labels. Replacing the labels with ASCII or just emoji gave 0 Han objects;
+the ASCII build still had one wide object. Compare offsets against the
+**isolate** Alloc/Fill String log, not the first (VM) log. No ELF was executed.
+
+Reproduce offline with the [Dart 3.10.9 Windows x64 SDK](https://dart.dev/get-dart/archive)
+and the Windows x64 Android ARM64 release `gen_snapshot.exe` for the
+[Flutter 3.38.10 engine revision](https://github.com/flutter/flutter/blob/3.38.10/bin/internal/engine.version).
+In an empty directory with these tools prepared locally, save as `inert.dart`:
+
+```dart
+void main(List<String> argv) {
+  const texts = ['山水游记', '🌙星空', 'plain text'];
+  print(texts[argv.length % texts.length]);
+}
+```
+
+```powershell
+.\dart-sdk\bin\dartaotruntime.exe .\dart-sdk\bin\snapshots\gen_kernel_aot.dart.snapshot --platform=dart-sdk/lib/_internal/vm_platform_strong.dill --aot --tfa -o inert.dill inert.dart
+.\gen_snapshot.exe --snapshot_kind=app-aot-elf --elf=inert.so --print_cluster_information --strip inert.dill 2> clusters.txt
+python -c "from pathlib import Path; from fxapk_flutter.aot_unicode import unicode_coverage; print(unicode_coverage(Path('inert.so').read_bytes()))"
+```
+
+With the plugin importable, expect wide/basic-Han counts 3/2. Replace the
+first two labels with `river` and `forest` (1/0), then 🌙 and 🌍 (3/0).
+Add the ELF file offset of `_kDartIsolateSnapshotData` to the isolate's first
+`Fill String` offset for comparison. No changes to URL indexing or scoring.
+
 Upstream: https://github.com/worawit/blutter (MIT). This plugin is an adapter; the
 upstream executable and Dart sources are kept in the local toolchain, not vendored
 with case material into fxapk. First locally accepted combination: Android ARM64,
