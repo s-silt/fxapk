@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
 import struct
+import sys
 
 import pytest
 
@@ -125,3 +127,99 @@ def test_ambiguous_load_or_partial_input(parser):
 def test_resource_limits_are_explicit_gaps(parser, monkeypatch, limit):
     monkeypatch.setattr(parser, limit, 1)
     assert parser.unicode_coverage(_elf()) == {"status": "unavailable", "reason": "budget"}
+
+
+@pytest.fixture
+def unicode_cli(parser, monkeypatch):
+    import socket
+    import subprocess
+
+    import typer
+    from typer.testing import CliRunner
+
+    pytest.importorskip("elftools")
+    plugin = importlib.import_module("fxapk_flutter.plugin")
+    runtime = importlib.import_module("fxapk_flutter.runtime")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("unexpected toolchain, subprocess or network operation")
+
+    for module, names in ((socket, ("socket", "getaddrinfo", "create_connection")),
+                          (subprocess, ("Popen",)), (runtime, ("run_owned", "configuration")),
+                          (plugin, ("analyze", "capabilities"))):
+        for name in names:
+            monkeypatch.setattr(module, name, forbidden)
+    app = typer.Typer()
+    plugin.plugin_factory().register_cli(app)
+
+    def invoke(*args, expected_exit=1):
+        result = CliRunner().invoke(app, ["flutter", "unicode-coverage", *map(str, args)])
+        assert result.exit_code == expected_exit, result.exception
+        return json.loads(result.output)
+
+    return plugin, invoke
+
+
+def test_unicode_cli_rejects_without_local_reader(unicode_cli, monkeypatch):
+    from fxapk.core import atomic
+
+    plugin, invoke = unicode_cli
+    monkeypatch.delattr(atomic, "pin_windows_directory")
+    monkeypatch.setattr(plugin, "platform", "linux")
+    assert invoke("private") == {"status": "unavailable", "reason": "unsupported_platform"}
+    monkeypatch.setattr(plugin, "platform", "win32")
+    assert invoke("private") == {"status": "unavailable", "reason": "unsupported_core"}
+    assert invoke("private", "extra", expected_exit=2) == {
+        "status": "unavailable", "reason": "invalid_arguments",
+    }
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows local volume pins")
+def test_unicode_cli_uses_pinned_input_without_toolchain(unicode_cli, tmp_path, monkeypatch):
+    from fxapk.core import bounded_io
+
+    plugin, invoke = unicode_cli
+    source = tmp_path / "synthetic-input.so"
+    source.write_bytes(_elf())
+    read = bounded_io.read_limited
+
+    def check_pin(stream, limit):
+        with pytest.raises(PermissionError):
+            source.rename(tmp_path / "replacement.so")
+        return read(stream, limit)
+
+    monkeypatch.setattr(bounded_io, "read_limited", check_pin)
+    summary = {"status": "partial", "reason": "canonical_isolate_only",
+               "canonical_strings": 3, "utf16le_objects": 1, "basic_han_objects": 1}
+    assert invoke(source, expected_exit=0) == summary
+    assert plugin._unicode_summary(str(source)) == summary
+    assert list(tmp_path.iterdir()) == [source] and source.read_bytes() == _elf()
+    source.write_bytes(_elf(wide=b"\0\xd8"))
+    assert invoke(source) == {"status": "unavailable", "reason": "invalid_utf16le"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows local volume pins")
+def test_unicode_cli_no_path_errors_or_unpinned_fallback(unicode_cli, tmp_path, monkeypatch):
+    import _winapi
+    import ctypes
+
+    from fxapk.core import bounded_io
+
+    _, invoke = unicode_cli
+    directory = tmp_path / "real"
+    directory.mkdir()
+    source = directory / "synthetic.so"
+    source.write_bytes(_elf())
+    alias = tmp_path / "redirected"
+    _winapi.CreateJunction(str(directory), str(alias))
+    rejected = {"status": "unavailable", "reason": "input_unavailable"}
+    assert invoke(alias / source.name) == rejected
+    assert invoke(directory) == rejected
+    assert invoke(directory / "missing.so") == rejected
+    with monkeypatch.context() as patch:
+        patch.setattr(ctypes.windll.kernel32, "GetDriveTypeW", lambda _: 2)
+        assert invoke(source) == rejected
+    monkeypatch.setattr(bounded_io, "read_limited", lambda stream, limit: b"")
+    assert invoke(source) == {"status": "unavailable", "reason": "input_changed"}
+    monkeypatch.setattr(importlib.import_module("fxapk_flutter.evidence"), "MAX_FILE", 1)
+    assert invoke(source) == {"status": "unavailable", "reason": "budget"}
