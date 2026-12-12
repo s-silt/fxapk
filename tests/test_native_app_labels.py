@@ -16,7 +16,9 @@ import pytest
 from fxapk.analyzers.classify import classify_app
 from fxapk.analyzers.manifest import ManifestAnalyzer
 from fxapk.core._rd6_classifier import extract_signal_features
-from fxapk.core.apk import ApkContext, _active_resource_budget, _analyzer_file_read_scope, load_apk
+from fxapk.core.apk import (
+    ApkContext, _active_resource_budget, _analyzer_file_read_scope, _axml_package_from_bytes, load_apk,
+)
 from fxapk.core.context import AnalysisContext
 from fxapk.core.meta_contract import META_KEY_REGISTRY
 from fxapk.core.models import AnalysisConfig
@@ -50,6 +52,38 @@ def _utf8_pool(strings: tuple[str, ...]) -> bytes:
         1, struct.pack("<IIIII", len(strings), 0, 0x100, 28 + len(packed_offsets), 0),
         packed_offsets + body,
     )
+
+
+def _mapped_manifest(prefix: bytes) -> bytes:
+    # Unused attribute names occupy the leading resource-ID slots, as in AAPT2.
+    null = 0xFFFFFFFF
+    pool = _utf8_pool(("label", "name", "manifest", "package", _PACKAGE))
+    node = struct.pack("<II", 1, null)
+    root = struct.pack("<IIHHHHHH", null, 2, 20, 20, 1, 0, 0, 0)
+    attr = struct.pack("<IIIHBBI", null, 3, 4, 8, 0, 3, 4)
+    start = _res_chunk(0x0102, node, root + attr)
+    end = _res_chunk(0x0103, node, struct.pack("<II", null, 2))
+    return _res_chunk(3, b"", pool + prefix + start + end)
+
+
+@pytest.mark.parametrize("ids", [(), (0x01010001,), (0x01010001, 0x01010003)])
+def test_fallback_accepts_short_resource_maps(ids: tuple[int, ...]) -> None:
+    chunk = _res_chunk(0x0180, b"", b"".join(struct.pack("<I", i) for i in ids))
+    assert _axml_package_from_bytes(_mapped_manifest(chunk)) == _PACKAGE
+
+
+@pytest.mark.parametrize("prefix", [
+    _res_chunk(0x0100, b"", bytes(4)),  # a short non-map is still not a node
+    _res_chunk(0x0180, bytes(4), b""),  # not an 8-byte map header
+    _res_chunk(0x0180, b"", bytes(2)),  # partial ID
+    _res_chunk(0x0180, b"", bytes(10)),  # partial ID even in a larger map
+    _res_chunk(0x0180, b"", bytes(24)),  # six IDs for five strings
+    _res_chunk(0x0180, b"", b"") * 2,  # not a single leading map
+    struct.pack("<HHI", 0x0180, 8, 4),
+    struct.pack("<HHI", 0x0180, 8, 1024),
+])
+def test_fallback_rejects_bad_map_framing(prefix: bytes) -> None:
+    assert _axml_package_from_bytes(_mapped_manifest(prefix)) == ""
 
 
 def _toy_manifest(package: str) -> bytes:
@@ -196,6 +230,11 @@ def test_aapt2_offline_cli_resolves_localized_app_label(tmp_path: Path) -> None:
                            "values-zh-rCN": '<string name="app_name">\u5408\u6210\u5546\u57ce</string>'},
                     '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="' + _PACKAGE
                     + '"><application android:label="@string/app_name"/></manifest>', ("-I", str(framework)))
+    with zipfile.ZipFile(archive) as z:
+        raw = z.read("AndroidManifest.xml")
+    map_start = 8 + struct.unpack_from("<I", raw, 12)[0]
+    assert struct.unpack_from("<HHII", raw, map_start) == (0x0180, 8, 12, 0x01010001)
+    assert _axml_package_from_bytes(raw) == _PACKAGE
     _round_trip(tmp_path, archive, locale="zh-rCN")
 
 
