@@ -2697,7 +2697,13 @@ def merge_ebpf_events(
         "ebpf_target_events": 0,
         "ebpf_endpoints": 0,
     }
-    pcap_requested = pcap_remotes is not None or base_sockets is not None
+    pcap_rejection = None
+    if pcap_remotes is not None or base_sockets is not None:
+        pcap_rejection = {
+            "pcap_ebpf_used": False,
+            "pcap_correlation_status": "rejected",
+            "pcap_correlation_reason": EBPF_PCAP_CORRELATION_UNSUPPORTED,
+        }
     try:
         binding_err = _validate_ebpf_report_binding(report, provenance)
         if binding_err is not None:
@@ -2722,14 +2728,10 @@ def merge_ebpf_events(
                     unmodified_runtime=False,
                 ),
             }
-            if pcap_requested:
-                receipt["pcap_ebpf_used"] = False
-                receipt["pcap_correlation_status"] = "rejected"
-                receipt["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+            if pcap_rejection is not None:
+                receipt.update(pcap_rejection)
                 receipt["gaps"] = sorted({*gaps, EBPF_PCAP_CORRELATION_UNSUPPORTED})
-                stats["pcap_ebpf_used"] = False
-                stats["pcap_correlation_status"] = "rejected"
-                stats["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+                stats.update(pcap_rejection)
             report.meta["runtime_ebpf_ingest"] = receipt
             stats["reason"] = binding_err
             return stats
@@ -2744,19 +2746,15 @@ def merge_ebpf_events(
         stats["merged"] = 0
         stats["new_leads"] = 0
 
-        if pcap_requested:
+        if pcap_rejection is not None:
             logger.warning(
                 "[merge] 拒绝离线 eBPF 与 PCAP/socket 表关联：reason=%s path=%s",
                 EBPF_PCAP_CORRELATION_UNSUPPORTED,
                 _path_log_tag(ebpf_path),
             )
-            receipt["pcap_ebpf_used"] = False
-            receipt["pcap_correlation_status"] = "rejected"
-            receipt["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+            receipt.update(pcap_rejection)
             receipt["gaps"] = sorted({*receipt.get("gaps", []), EBPF_PCAP_CORRELATION_UNSUPPORTED})
-            stats["pcap_ebpf_used"] = False
-            stats["pcap_correlation_status"] = "rejected"
-            stats["pcap_correlation_reason"] = EBPF_PCAP_CORRELATION_UNSUPPORTED
+            stats.update(pcap_rejection)
 
         report.meta["runtime_ebpf_ingest"] = receipt
         logger.info(
