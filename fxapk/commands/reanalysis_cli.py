@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,6 +24,11 @@ from fxapk.commands.sideload_cli import sideload as _sideload_command
 from fxapk.commands.split_cli import split_app
 from fxapk.core import recognition_contract as rc
 from fxapk.core.atomic import atomic_create_bytes
+from fxapk.core.bounded_io import (
+    has_unsafe_link_in_chain,
+    is_symlink_or_reparse_stat,
+    read_limited,
+)
 
 recognize_app = typer.Typer(
     add_completion=False,
@@ -51,6 +59,8 @@ _PRODUCER_VERSION = "1.0"
 _ACTOR_ID = "fxapk-recognize-reanalysis"
 _SAMPLE_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _PRIORITY_RANK = {"high": 0, "review": 1, "low": 2}
+_LEDGER_MAX_BYTES = 16 * 1024 * 1024
+_LEDGER_MAX_LINES = 50_000
 
 
 def _fail(message: str) -> NoReturn:
@@ -94,37 +104,76 @@ def _receipt_path(out_path: Path) -> Path:
 
 
 def _ensure_create_only(out_path: Path, receipt_path: Path) -> None:
-    """Reject occupied output targets before reading or processing the ledger."""
-
+    """Reject occupied or link-tainted output targets before reading or processing the ledger."""
+    if has_unsafe_link_in_chain(out_path, allow_missing=True) or has_unsafe_link_in_chain(
+        receipt_path, allow_missing=True
+    ):
+        _fail("output_unsafe_symlink")
     if out_path.exists():
-        _fail(f"output target already exists: {out_path}")
+        _fail("output_exists")
     if receipt_path.exists():
-        _fail(f"receipt target already exists: {receipt_path}")
+        _fail("receipt_exists")
 
 
 def _load_ledger(path: Path):
-    """Decode, validate, and replay a non-empty JSONL judgment ledger."""
+    """Decode, validate, and replay a bounded non-empty JSONL judgment ledger."""
+    try:
+        if has_unsafe_link_in_chain(path, allow_missing=True) or path.is_symlink():
+            _fail("invalid_ledger")
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, flags)
+    except typer.Exit:
+        raise
+    except (OSError, ValueError):
+        _fail("invalid_ledger")
 
     try:
-        payload = path.read_bytes()
+        stream = os.fdopen(fd, "rb")
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            fd = -1
+        _fail("invalid_ledger")
+
+    try:
+        with stream:
+            st = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or is_symlink_or_reparse_stat(st)
+                or st.st_size <= 0
+                or st.st_size > _LEDGER_MAX_BYTES
+            ):
+                _fail("invalid_ledger")
+            payload = read_limited(stream, _LEDGER_MAX_BYTES)
+        if len(payload) == 0 or len(payload) > _LEDGER_MAX_BYTES:
+            _fail("invalid_ledger")
         text = payload.decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        _fail(f"invalid_ledger: {exc}")
+    except typer.Exit:
+        raise
+    except (OSError, ValueError, UnicodeDecodeError):
+        _fail("invalid_ledger")
 
     lines = text.splitlines()
-    if not lines or any(not line.strip() for line in lines):
-        _fail("invalid_ledger: ledger must contain non-empty JSONL records")
+    if not lines or len(lines) > _LEDGER_MAX_LINES or any(not line.strip() for line in lines):
+        _fail("invalid_ledger")
 
     try:
         events = tuple(jl.decode_event(line) for line in lines)
         if not events:
-            _fail("invalid_ledger: ledger contains no events")
+            _fail("invalid_ledger")
         jl.validate_event_chain(events)
         projection = jl.replay(events)
     except typer.Exit:
         raise
-    except Exception as exc:
-        _fail(f"invalid_ledger: {exc}")
+    except Exception:
+        _fail("invalid_ledger")
 
     return events, projection
 
@@ -255,8 +304,12 @@ def _sort_key(row: Mapping[str, object]) -> tuple[int, float, str, str]:
         raise ValueError(f"unsupported request priority class: {priority_class}") from exc
 
     information_gain = priority.get("expected_information_gain")
-    if not isinstance(information_gain, (int, float)) or isinstance(information_gain, bool):
-        raise ValueError("encoded request expected_information_gain is not numeric")
+    if (
+        not isinstance(information_gain, (int, float))
+        or isinstance(information_gain, bool)
+        or not math.isfinite(float(information_gain))
+    ):
+        raise ValueError("encoded request expected_information_gain is not finite numeric")
 
     dedupe_key = _required_string(row, "dedupe_key")
     request_id = _required_string(row, "request_id")
@@ -360,6 +413,8 @@ def reanalysis(
 
     receipt_path = _receipt_path(out)
     _ensure_create_only(out, receipt_path)
+    if ledger_out is not None and has_unsafe_link_in_chain(ledger_out, allow_missing=True):
+        _fail("output_unsafe_symlink")
 
     events, projection = _load_ledger(ledger)
     sample_sha256 = _validate_profile(events, projection)
@@ -505,6 +560,7 @@ def reanalysis(
                     row,
                     ensure_ascii=False,
                     sort_keys=True,
+                    allow_nan=False,
                 )
                 + "\n"
                 for row in encoded_rows
@@ -517,6 +573,7 @@ def reanalysis(
             receipt,
             ensure_ascii=False,
             sort_keys=True,
+            allow_nan=False,
         ).encode("utf-8")
 
         _publish_pair(
@@ -527,7 +584,7 @@ def reanalysis(
         )
     except typer.Exit:
         raise
-    except Exception as exc:
+    except Exception:
         # 双文件未成对落地时，连带回滚本次发布的扩展账本 sidecar——
         # 不留「有提案 sidecar 却无 requests」的孤儿（codex 复审 P2）。
         if sidecar_to_rollback is not None:
@@ -535,6 +592,6 @@ def reanalysis(
                 sidecar_to_rollback.unlink()
             except FileNotFoundError:
                 pass
-        _fail(f"reanalysis_projection_failed: {exc}")
+        _fail("reanalysis_projection_failed")
 
     _emit_authorization_warnings(encoded_rows)

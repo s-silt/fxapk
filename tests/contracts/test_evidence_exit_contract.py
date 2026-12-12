@@ -605,13 +605,29 @@ def test_web_sideload_surface_reaches_finding() -> None:
     result = WebSideloadSurfaceAnalyzer().analyze(FakeContext(files={"web/index.html": html}))
     surface = result.meta["web_sideload_surface"]
     assert surface["anti_intercept"]["detected"] is True
+    assert "close_pure_mode" in surface["anti_intercept"]["text_hits"]
+    assert "ignore_risk_install" in surface["anti_intercept"]["text_hits"]
     assert surface["clipboard_bridge"]["coupled_attribution"] is True
     assert surface["dual_platform_trampoline"]["dual_platform_cooccurrence"] is True
+    assert "https://dl.portal-alpha.test/client.apk" in surface["dual_platform_trampoline"]["apk_urls"]
     assert surface["business_dom_topology"]["invite_only_auth_form"] is True
-    finding_ids = {f.id for f in result.findings}
+    assert "invite_only_auth_form" in surface["business_dom_topology"]["matched_tuples"]
+    by_id = {f.id: f for f in result.findings}
     assert {
         "WEB-SIDELOAD-ANTI-INTERCEPT",
         "WEB-SIDELOAD-CLIPBOARD-BRIDGE",
         "WEB-SIDELOAD-DUAL-PLATFORM",
         "WEB-SIDELOAD-BUSINESS-DOM",
-    } <= finding_ids
+    } <= set(by_id)
+    assert "close_pure_mode" in by_id["WEB-SIDELOAD-ANTI-INTERCEPT"].description
+    assert "close_pure_mode" in " ".join(
+        ev.snippet for ev in by_id["WEB-SIDELOAD-ANTI-INTERCEPT"].evidences
+    )
+    assert "navigator_clipboard_write" in by_id["WEB-SIDELOAD-CLIPBOARD-BRIDGE"].description
+    assert "android_apk+ios_ota_or_trust" in " ".join(
+        ev.snippet for ev in by_id["WEB-SIDELOAD-DUAL-PLATFORM"].evidences
+    )
+    assert "invite_only_auth_form" in by_id["WEB-SIDELOAD-BUSINESS-DOM"].description
+    assert "invite_only_auth_form" in " ".join(
+        ev.snippet for ev in by_id["WEB-SIDELOAD-BUSINESS-DOM"].evidences
+    )

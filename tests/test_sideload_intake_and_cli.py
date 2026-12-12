@@ -22,6 +22,7 @@ from fxapk.core.sideload_trust import (
     seal_trusted_signer_baseline,
 )
 from tests.test_sideload_m1_trust_gate import (
+    _build_custom_v2_apk,
     _build_unsigned_zip,
     _make_key_and_cert,
     _sign_zip_v2_v3,
@@ -411,7 +412,7 @@ def test_fetch_intake_corrupt_baseline_fails_sideload_gracefully_without_failing
     receipt = fetch_intake.run(
         archive, tmp_path / "bad-baseline-out", sideload_signer_baseline=bad_baseline
     )
-    assert receipt["state"] == "ok"
+    assert receipt["state"] == "partial"
     sa = receipt["sideload_assessment"]
     assert sa["state"] == "failed"
     assert sa["reason_codes"] == ["noncanonical_bytes"]
@@ -1366,3 +1367,1004 @@ def test_blindspot4_fetch_intake_multi_apk_isolation_and_unevaluated_gap(
     assert by_stage["package-002"]["sample_sha256"] == dropper_sha
     assert by_stage["package-002"]["exemption"]["exempt"] is False
     assert by_stage["package-002"]["primary"]["triggered"] is True
+
+
+def test_fetch_intake_consumes_handoff_v1_open_keys_for_spa_and_oa_portal(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Lock fetch_intake.run() end-to-end consumption of rendered_visible_text, clipboard_writes, download_triggers."""
+    key, cert_der, _ = _make_key_and_cert(kind="rsa")
+    spa_apk = _sign_zip_v2_v3(
+        _build_unsigned_zip("com.example.spa.loader"),
+        key,
+        cert_der,
+        include_v2=True,
+        v2_apksigner_zero_tail=True,
+    )
+    spa_sha = hashlib.sha256(spa_apk).hexdigest()
+    empty_web = {
+        "analysis_status": "complete",
+        "meta": {
+            "online": False,
+            "web_sideload_surface": {
+                "anti_intercept": {"detected": False},
+                "clipboard_bridge": {"coupled_attribution": False},
+                "dual_platform_trampoline": {
+                    "android_apk_trigger": False,
+                    "dual_platform_cooccurrence": False,
+                    "declared_apk_sha256s": [],
+                },
+                "business_dom_topology": {
+                    "invite_only_auth_form": False,
+                    "fund_cashier_topology": False,
+                    "live_support_widget": False,
+                    "trading_task_widget": False,
+                },
+            },
+        },
+        "endpoints": [],
+        "leads": [],
+        "findings": [],
+    }
+    minimal_apk_rep = {
+        "schema_version": "1.2",
+        "package_name": "com.example.spa.loader",
+        "analysis_status": "complete",
+        "meta": {
+            "package_name": "com.example.spa.loader",
+            "sample_sha256": spa_sha,
+            "online": False,
+            "permissions": ["android.permission.REQUEST_INSTALL_PACKAGES"],
+            "component_totals": {"activity": 1},
+            "service_capabilities": [],
+        },
+        "endpoints": [],
+        "leads": [],
+        "findings": [],
+        "analyzer_status": [],
+    }
+
+    def _run_case(case_dir: Path, handoff_extra: dict[str, Any]) -> dict[str, Any]:
+        archive = case_dir / "source.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr(f"attachments/packages/{spa_sha}.apk", spa_apk)
+        monkeypatch.setattr(fetch_intake, "_resolve_executable", lambda value: value)
+        monkeypatch.setattr(fetch_intake, "_default_fxapk", lambda: "synthetic-fxapk")
+
+        def _exec(command: list[str], prefix: Path, deadline: float) -> dict[str, Any]:
+            out_dir = Path(command[command.index("--out") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if command[1] == "analyze-data":
+                shutil.copyfile(archive, out_dir / "source.zip")
+                (out_dir / "report").mkdir(parents=True, exist_ok=True)
+                write_json(out_dir / "report" / "input.json", empty_web)
+                write_json(
+                    out_dir / "analysis.json",
+                    {
+                        "schema_version": "fxfetch.analysis-handoff.v1",
+                        "state": "completed",
+                        "source_archive": {
+                            "sha256": fetch_intake.file_hash(archive, 10_000_000),
+                            "integrity_verified": True,
+                        },
+                        "source_manifest": {
+                            "entry_url": "https://portal.spa-case.test/",
+                            "attachments": [
+                                {
+                                    "kind": "package",
+                                    "package_kind": "apk",
+                                    "path": f"attachments/packages/{spa_sha}.apk",
+                                    "sha256": spa_sha,
+                                    "size": len(spa_apk),
+                                    "complete": True,
+                                    "validation": {"status": "passed", "reason_code": None},
+                                }
+                            ],
+                            "external_packages": [],
+                        },
+                        "analysis": {
+                            "state": "completed",
+                            "online": False,
+                            "reason_code": None,
+                            "report": {
+                                "sha256": fetch_intake.file_hash(
+                                    out_dir / "report" / "input.json", 10_000_000
+                                ),
+                                "load_errors": [],
+                            },
+                        },
+                        **handoff_extra,
+                    },
+                )
+            else:
+                write_json(out_dir / "original.json", minimal_apk_rep)
+                (out_dir / "original.html").write_text("<html>ok</html>", encoding="utf-8")
+            return {
+                "state": "ok",
+                "reason_codes": [],
+                "returncode": 0,
+                "timed_out": False,
+                "process_tree_complete": True,
+            }
+
+        monkeypatch.setattr(fetch_intake, "_process", _exec)
+        return fetch_intake.run(archive, case_dir / "out")
+
+    # 1. Pure SPA high-risk landing page -> primary == True via open keys.
+    spa_dir = tmp_path / "spa"
+    spa_dir.mkdir()
+    spa_res = _run_case(
+        spa_dir,
+        {
+            "rendered_visible_text": {
+                "status": "captured",
+                "source_url": "https://portal.spa-case.test/",
+                "text": "安装前请关闭纯净模式并无视风险继续安装",
+                "sha256": hashlib.sha256(b"spa-text").hexdigest(),
+                "byte_length": 54,
+                "char_length": 18,
+                "truncated": False,
+                "visible_controls": [
+                    {"tag": "input", "input_type": "text", "name": "invite_code", "form_index": 0},
+                    {"tag": "input", "input_type": "text", "name": "usdt_trc20", "form_index": 0},
+                ],
+                "visible_images": [],
+            },
+            "clipboard_writes": {
+                "status": "captured",
+                "events": [
+                    {
+                        "seq": 1,
+                        "source_api": "navigator.clipboard.writeText",
+                        "trigger_phase": "auto_load",
+                        "payload_text": "INV-8899",
+                        "url_param_overlap": False,
+                    }
+                ],
+            },
+            "download_triggers": {
+                "status": "captured",
+                "events": [
+                    {
+                        "seq": 1,
+                        "channel": "browser_attachment_stream",
+                        "mechanism": "http_package_response",
+                        "target_url": "https://portal.spa-case.test/app.apk",
+                        "package_kind": "apk",
+                        "delivery_verified": True,
+                        "attachment_sha256": spa_sha,
+                        "attachment_path": f"attachments/packages/{spa_sha}.apk",
+                        "unverified_reason": None,
+                    }
+                ],
+            },
+        },
+    )
+    spa_item = spa_res["sideload_assessment"]["items"][0]
+    assert spa_item["attribution"]["level"] == "L1_DELIVERY_HASH_VERIFIED"
+    assert spa_item["primary"]["triggered"] is True
+
+    # 2. Enterprise OA portal copying SHA-256 checksum -> primary == False & review == False.
+    oa_dir = tmp_path / "oa"
+    oa_dir.mkdir()
+    oa_res = _run_case(
+        oa_dir,
+        {
+            "rendered_visible_text": {
+                "status": "captured",
+                "source_url": "https://portal.spa-case.test/",
+                "text": "企业内网 OA 客户端更新说明，请核对文件 SHA-256 校验值。",
+                "sha256": hashlib.sha256(b"oa-text").hexdigest(),
+                "byte_length": 70,
+                "char_length": 27,
+                "truncated": False,
+                "visible_controls": [],
+                "visible_images": [],
+            },
+            "clipboard_writes": {
+                "status": "captured",
+                "events": [
+                    {
+                        "seq": 1,
+                        "source_api": "navigator.clipboard.writeText",
+                        "trigger_phase": "user_gesture",
+                        "payload_text": f"sha256:{spa_sha}",
+                        "url_param_overlap": False,
+                    }
+                ],
+            },
+            "download_triggers": {
+                "status": "captured",
+                "events": [
+                    {
+                        "seq": 1,
+                        "channel": "browser_attachment_stream",
+                        "mechanism": "http_package_response",
+                        "target_url": "https://portal.spa-case.test/oa.apk",
+                        "package_kind": "apk",
+                        "delivery_verified": True,
+                        "attachment_sha256": spa_sha,
+                        "attachment_path": f"attachments/packages/{spa_sha}.apk",
+                        "unverified_reason": None,
+                    },
+                    {
+                        "seq": 2,
+                        "channel": "dom_download_anchor",
+                        "mechanism": "anchor_download",
+                        "target_url": "https://portal.spa-case.test/oa.mobileconfig",
+                        "package_kind": "mobileconfig",
+                        "delivery_verified": False,
+                        "attachment_sha256": None,
+                        "attachment_path": None,
+                        "unverified_reason": "package_bytes_not_captured",
+                    },
+                ],
+            },
+        },
+    )
+    oa_item = oa_res["sideload_assessment"]["items"][0]
+    assert oa_item["attribution"]["level"] == "L1_DELIVERY_HASH_VERIFIED"
+    assert oa_item["primary"]["triggered"] is False
+    assert oa_item["review"]["triggered"] is False
+
+    # 3. Legacy handoff lacking all 3 open keys -> backward compatible.
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy_res = _run_case(legacy_dir, {})
+    assert legacy_res["state"] == "ok"
+    assert legacy_res["sideload_assessment"]["state"] == "evaluated"
+    assert legacy_res["sideload_assessment"]["items"][0]["primary"]["triggered"] is False
+
+
+def test_m4_p0_6_null_fields_in_correlation_and_intake_degrade_cleanly(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P0-6: JSON null and wrong-type nested fields degrade cleanly without AttributeError."""
+    import time
+
+    from fxapk.core import fetch_correlation
+
+    archive_sha = "a" * 64
+    sample_sha = "b" * 64
+    corr_out = tmp_path / "corr_out"
+    corr_out.mkdir()
+    res = fetch_correlation.project(
+        corr_out,
+        {
+            "schema_version": "fxfetch.analysis-handoff.v1",
+            "state": "completed",
+            "har": None,
+            "source_archive": {"sha256": archive_sha, "integrity_verified": True},
+            "source_manifest": {"attachments": None, "external_packages": None},
+            "materials": None,
+        },
+        [{"id": "web", "state": "ok"}],
+        {
+            "source_archive_sha256": archive_sha,
+            "online": False,
+            "runtime_observed": False,
+            "items": None,
+        },
+        archive_sha,
+        None,
+        time.monotonic() + 30.0,
+    )
+    assert res["state"] == "insufficient_evidence"
+
+    # Malformed attachments/materials/har nested entries degrade cleanly too.
+    res_nested = fetch_correlation.project(
+        corr_out,
+        {
+            "schema_version": "fxfetch.analysis-handoff.v1",
+            "state": "completed",
+            "har": {"path": "other.har"},
+            "source_archive": {"sha256": archive_sha, "integrity_verified": True},
+            "source_manifest": {
+                "attachments": [{"path": "attachments/x.apk", "sha256": sample_sha, "validation": None}]
+            },
+            "materials": [{"source": None, "provenance": None}],
+        },
+        [{"id": "web", "state": "ok"}],
+        {"items": None},
+        archive_sha,
+        None,
+        time.monotonic() + 30.0,
+    )
+    assert res_nested["state"] == "insufficient_evidence"
+
+    # fetch_intake.run with JSON null nested handoff/report objects degrades without crashing.
+    apk_bytes = _build_unsigned_zip("com.example.nullcheck")
+    archive = tmp_path / "null_src.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("attachments/original.apk", apk_bytes)
+
+    monkeypatch.setattr(fetch_intake, "_resolve_executable", lambda value: value)
+    monkeypatch.setattr(fetch_intake, "_default_fxapk", lambda: "synthetic-fxapk")
+
+    def _run_case(case_dir: Path, mutator: Any) -> dict[str, Any]:
+        def _exec(command: list[str], prefix: Path, deadline: float) -> dict[str, Any]:
+            out_dir = Path(command[command.index("--out") + 1])
+            out_dir.mkdir(parents=True)
+            if command[1] == "analyze-data":
+                shutil.copyfile(archive, out_dir / "source.zip")
+                (out_dir / "report").mkdir()
+                write_json(out_dir / "report" / "input.json", _high_risk_web_report())
+                handoff_doc: dict[str, Any] = {
+                    "schema_version": "fxfetch.analysis-handoff.v1",
+                    "state": "completed",
+                    "source_archive": {
+                        "sha256": fetch_intake.file_hash(archive, 10_000_000),
+                        "integrity_verified": True,
+                    },
+                    "source_manifest": {"attachments": [], "external_packages": []},
+                    "analysis": {
+                        "state": "completed",
+                        "reason_code": None,
+                        "report": {
+                            "sha256": fetch_intake.file_hash(
+                                out_dir / "report" / "input.json", 10_000_000
+                            ),
+                            "load_errors": [],
+                        },
+                    },
+                }
+                mutator(handoff_doc, out_dir)
+                write_json(out_dir / "analysis.json", handoff_doc)
+            return {
+                "state": "ok",
+                "reason_codes": [],
+                "returncode": 0,
+                "timed_out": False,
+                "process_tree_complete": True,
+            }
+
+        monkeypatch.setattr(fetch_intake, "_process", _exec)
+        return fetch_intake.run(archive, case_dir / "out")
+
+    r_null_arc = _run_case(tmp_path / "c_arc", lambda h, _d: h.update({"source_archive": None}))
+    assert r_null_arc["state"] == "failed"
+    assert r_null_arc["reason_code"] == "fetch_handoff_not_verified"
+
+    r_null_rep = _run_case(
+        tmp_path / "c_rep", lambda h, _d: h["analysis"].update({"report": None})
+    )
+    assert r_null_rep["state"] == "failed"
+    assert r_null_rep["reason_code"] == "web_report_contract_mismatch"
+    assert r_null_rep["stages"][0]["state"] == "failed"
+
+    r_null_man = _run_case(tmp_path / "c_man", lambda h, _d: h.update({"source_manifest": None}))
+    assert r_null_man["state"] == "failed"
+    assert r_null_man["reason_code"] == "fetch_handoff_not_verified"
+
+    r_null_web_meta = _run_case(
+        tmp_path / "c_wmeta",
+        lambda h, d: (
+            write_json(d / "report" / "input.json", {"analysis_status": "complete", "meta": None}),
+            h["analysis"]["report"].update(
+                {"sha256": fetch_intake.file_hash(d / "report" / "input.json", 10_000_000)}
+            ),
+        ),
+    )
+    assert r_null_web_meta["state"] == "failed"
+    assert r_null_web_meta["reason_code"] == "web_report_contract_mismatch"
+
+
+def test_m4_p0_8_rejects_surrogates_nonfinite_and_deep_json_and_sanitizes_receipt(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P0-8: lone UTF-16 surrogates, nonfinite floats, and over-depth JSON fail closed; receipts sanitize surrogates."""
+    import pytest
+
+    from fxapk.core.offline_review.common import json_value
+
+    with pytest.raises(ValueError, match="invalid_json"):
+        json_value(b'{"msg": "bad\\ud800value"}')
+    with pytest.raises(ValueError, match="invalid_json"):
+        json_value(b'{"\\ud800": "val"}')
+    with pytest.raises(ValueError):
+        json_value(b'{"num": 1e500}')
+    with pytest.raises(ValueError, match="invalid_json"):
+        json_value(("[" * 65 + "1" + "]" * 65).encode("utf-8"))
+
+    runner = CliRunner()
+    web_good = tmp_path / "web_good.json"
+    apk_good = tmp_path / "apk_good.json"
+    web_good.write_text(json.dumps(_high_risk_web_report()), encoding="utf-8")
+    apk_good.write_text(
+        json.dumps(_shell_apk_report(sample_sha256="4" * 64)), encoding="utf-8"
+    )
+
+    surr_web = tmp_path / "web_surr.json"
+    surr_web.write_bytes(b'{"analysis_status": "complete", "meta": {"online": false, "bad": "\\ud800"}}')
+    res_surr = runner.invoke(
+        app,
+        [
+            "recognize",
+            "sideload",
+            "--web-report",
+            str(surr_web),
+            "--apk-report",
+            str(apk_good),
+            "--out",
+            str(tmp_path / "out_surr.json"),
+        ],
+    )
+    assert res_surr.exit_code == 2
+    assert res_surr.stderr.strip() == "error: web_report_invalid"
+
+    # Serialization guard emits output_serialization_failed on lone surrogates and leaves no output file.
+    from fxapk.core import sideload_correlator
+
+    orig_assess = sideload_correlator.assess_sideload
+
+    def _assess_with_surrogate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        item = orig_assess(*args, **kwargs)
+        item["surrogate_payload"] = "\ud800"
+        return item
+
+    monkeypatch.setattr(sideload_correlator, "assess_sideload", _assess_with_surrogate)
+    out_ser = tmp_path / "out_ser.json"
+    res_ser = runner.invoke(
+        app,
+        [
+            "recognize",
+            "sideload",
+            "--web-report",
+            str(web_good),
+            "--apk-report",
+            str(apk_good),
+            "--out",
+            str(out_ser),
+        ],
+    )
+    assert res_ser.exit_code == 2
+    assert res_ser.stderr.strip() == "error: output_serialization_failed"
+    assert not out_ser.exists()
+    monkeypatch.undo()
+
+    # fetch_intake sanitizes lone surrogates before write_json persists receipts and assessments.
+    apk_bytes = _build_unsigned_zip("com.example.surrogate")
+    apk_sha = hashlib.sha256(apk_bytes).hexdigest()
+    surr_dir = tmp_path / "surr_proj"
+    (surr_dir / "package-001").mkdir(parents=True)
+    (surr_dir / "package-001" / "original.apk").write_bytes(apk_bytes)
+    sa_sanitized = fetch_intake._project_sideload_assessment(
+        output=surr_dir,
+        handoff={
+            "schema_version": "fxfetch.analysis-handoff.v1",
+            "state": "completed",
+            "source_archive": {"sha256": "a" * 64, "integrity_verified": True},
+            "analysis": {"state": "completed"},
+        },
+        web_report=_high_risk_web_report(),
+        stage_apk_reports={
+            "package-001": {
+                "schema_version": "1.2",
+                "package_name": "com.bad\ud800.app",
+                "analysis_status": "complete",
+                "meta": {
+                    "package_name": "com.bad\ud800.app",
+                    "sample_sha256": apk_sha,
+                    "online": False,
+                },
+                "endpoints": [],
+                "leads": [],
+                "findings": [],
+            }
+        },
+        stages=[
+            {
+                "id": "package-001",
+                "package_kind": "apk",
+                "json_report_path": "package-001/report/original.json",
+                "analysis_status": "complete",
+                "sha256": apk_sha,
+            }
+        ],
+        source_sha256="a" * 64,
+        deadline=10**12,
+    )
+    assert sa_sanitized["items"][0]["package_name"] == "com.bad.app"
+    write_json(surr_dir / "sideload.json", sa_sanitized)
+    assert (surr_dir / "sideload.json").is_file()
+    assert fetch_intake._sanitize_json_tree({"k\ud800": ["v\udfff"]}) == {"k": ["v"]}
+
+
+def test_m4_p1_8_pipeline_sample_sha_and_sideload_cli_report_contracts(
+    tmp_path: Path,
+) -> None:
+    """P1-8: pipeline records valid ctx.sample_sha256; sideload CLI enforces strict report & baseline contracts."""
+    from dataclasses import dataclass, field
+
+    from fxapk.core import pipeline
+    from fxapk.core.context import AnalysisConfig
+
+    @dataclass
+    class _MinimalCtx:
+        package_name: str = "com.example.p18"
+        platform: str = "android"
+        sample_sha256: str | None = "c" * 64
+        config: AnalysisConfig = field(default_factory=lambda: AnalysisConfig(online=False))
+        decompiled: bool = False
+        axml: None = None
+        dex_bytes: bytes = b""
+        dex_data: bytes = b""
+
+        def get_manifest_tree(self) -> None:
+            return None
+
+    state_valid = pipeline._init_pipeline_state(_MinimalCtx(sample_sha256="c" * 64), AnalysisConfig(online=False))
+    assert state_valid.meta["sample_sha256"] == "c" * 64
+
+    for bad_sha in ("", None, "NOT_HEX", "A" * 64, "c" * 63):
+        state_empty = pipeline._init_pipeline_state(
+            _MinimalCtx(sample_sha256=bad_sha), AnalysisConfig(online=False)
+        )
+        assert "sample_sha256" not in state_empty.meta
+
+    runner = CliRunner()
+    valid_web = tmp_path / "web_valid.json"
+    valid_apk = tmp_path / "apk_valid.json"
+    valid_web.write_text(json.dumps(_high_risk_web_report()), encoding="utf-8")
+    valid_apk.write_text(json.dumps(_shell_apk_report(sample_sha256="5" * 64)), encoding="utf-8")
+
+    # Duplicate keys in web_report and apk_report fail closed.
+    dup_web = tmp_path / "dup_web.json"
+    dup_web.write_text(
+        '{"analysis_status":"complete","analysis_status":"complete","meta":{"online":false}}',
+        encoding="utf-8",
+    )
+    res_dw = runner.invoke(
+        app,
+        ["recognize", "sideload", "--web-report", str(dup_web), "--apk-report", str(valid_apk), "--out", str(tmp_path / "dw.json")],
+    )
+    assert res_dw.exit_code == 2 and res_dw.stderr.strip() == "error: web_report_invalid"
+
+    dup_apk = tmp_path / "dup_apk.json"
+    dup_apk.write_text(
+        '{"analysis_status":"complete","analysis_status":"complete","meta":{"online":false,"sample_sha256":"' + ("5" * 64) + '"}}',
+        encoding="utf-8",
+    )
+    res_da = runner.invoke(
+        app,
+        ["recognize", "sideload", "--web-report", str(valid_web), "--apk-report", str(dup_apk), "--out", str(tmp_path / "da.json")],
+    )
+    assert res_da.exit_code == 2 and res_da.stderr.strip() == "error: apk_report_invalid"
+
+    # Reject online=True, analysis_status="failed", input_changed=True, and malformed sample_sha256.
+    for mut in (
+        {"meta": {"online": True}, "analysis_status": "complete"},
+        {"meta": {"online": False}, "analysis_status": "failed"},
+        {"meta": {"online": False, "input_changed": True}, "analysis_status": "complete"},
+    ):
+        bad_w = tmp_path / "bad_w.json"
+        bad_w.write_text(json.dumps(mut), encoding="utf-8")
+        r = runner.invoke(
+            app,
+            ["recognize", "sideload", "--web-report", str(bad_w), "--apk-report", str(valid_apk), "--out", str(tmp_path / f"bw_{hash(json.dumps(mut))}.json")],
+        )
+        assert r.exit_code == 2 and r.stderr.strip() == "error: web_report_invalid"
+
+    bad_a = tmp_path / "bad_a.json"
+    bad_a.write_text(
+        json.dumps({"analysis_status": "complete", "meta": {"online": False, "sample_sha256": "invalid-sha"}}),
+        encoding="utf-8",
+    )
+    res_ba = runner.invoke(
+        app,
+        ["recognize", "sideload", "--web-report", str(valid_web), "--apk-report", str(bad_a), "--out", str(tmp_path / "ba.json")],
+    )
+    assert res_ba.exit_code == 2 and res_ba.stderr.strip() == "error: apk_report_invalid"
+
+    # --signer-baseline without --apk fails closed upfront.
+    baseline_file = tmp_path / "bl.json"
+    baseline_file.write_text("{}", encoding="utf-8")
+    res_bl = runner.invoke(
+        app,
+        [
+            "recognize",
+            "sideload",
+            "--web-report",
+            str(valid_web),
+            "--apk-report",
+            str(valid_apk),
+            "--signer-baseline",
+            str(baseline_file),
+            "--out",
+            str(tmp_path / "bl_out.json"),
+        ],
+    )
+    assert res_bl.exit_code == 2 and res_bl.stderr.strip() == "error: signer_baseline_requires_apk"
+
+    # Verified dual-signer --apk with single-pin --signer-baseline preserves static_cert_review_reason.
+    k1, c1, sha1 = _make_key_and_cert(kind="rsa", common_name="Signer One")
+    k2, c2, _sha2 = _make_key_and_cert(kind="ecdsa", common_name="Signer Two")
+    dual_bytes = _build_custom_v2_apk(
+        _build_unsigned_zip("com.example.protected.app"),
+        [{"key": k1, "cert_der": c1, "algos": [0x0101]}, {"key": k2, "cert_der": c2, "algos": [0x0201]}],
+    )
+    dual_sha = hashlib.sha256(dual_bytes).hexdigest()
+    dual_apk_path = tmp_path / "protected_dual.apk"
+    dual_apk_path.write_bytes(dual_bytes)
+    dual_apk_rep = tmp_path / "protected_dual_rep.json"
+    dual_apk_rep.write_text(
+        json.dumps(
+            _shell_apk_report(
+                sample_sha256=dual_sha,
+                package_name="com.example.protected.app",
+                debug_cert=False,
+            )
+        ),
+        encoding="utf-8",
+    )
+    sealed_bl = tmp_path / "sealed_bl.json"
+    sealed_bl.write_bytes(
+        seal_trusted_signer_baseline(
+            {
+                "schema_version": TRUSTED_BASELINE_SCHEMA,
+                "model_scope": MODEL_SCOPE_POLICY,
+                "entries": [
+                    {
+                        "vendor_id": "protected_vendor",
+                        "display_name": "Protected Vendor",
+                        "package_names": ["com.example.protected.app"],
+                        "package_prefixes": [],
+                        "trusted_cert_sha256s": [sha1],
+                        "verification_status": "verified_signer_pin",
+                    }
+                ],
+            }
+        )
+    )
+    out_reason = tmp_path / "out_reason.json"
+    res_reason = runner.invoke(
+        app,
+        [
+            "recognize",
+            "sideload",
+            "--web-report",
+            str(valid_web),
+            "--apk-report",
+            str(dual_apk_rep),
+            "--apk",
+            str(dual_apk_path),
+            "--signer-baseline",
+            str(sealed_bl),
+            "--out",
+            str(out_reason),
+        ],
+    )
+    assert res_reason.exit_code == 0, res_reason.stderr
+    reason_doc = json.loads(out_reason.read_text(encoding="utf-8"))
+    assert (
+        reason_doc["items"][0]["exemption"]["static_cert_review_reason"]
+        == "partial_multi_signer_pin_mismatch"
+    )
+
+
+def test_m4_p1_9_intake_isolation_starvation_env_and_reanalysis_bounds(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P1-9: non-APK/invalid entries cannot starve valid APKs; per-package faults isolate cleanly; reanalysis bounds & env hold."""
+    import time
+
+    from fxapk.commands import reanalysis_cli
+    from fxapk.core.proctree import OwnedRun
+
+    # A. Proxy env stripping + PYTHONUTF8=1 in _process.
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:8080")
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid:8443")
+    monkeypatch.setenv("ALL_PROXY", "socks5://proxy.invalid:1080")
+    monkeypatch.setenv("no_proxy", "*")
+    captured_envs: list[dict[str, str]] = []
+
+    def _mock_run_owned(command: list[str], **kwargs: Any) -> OwnedRun:
+        captured_envs.append(dict(kwargs["env"]))
+        return OwnedRun(0, "", "", False, True, True, False, ())
+
+    monkeypatch.setattr(fetch_intake, "run_owned", _mock_run_owned)
+    fetch_intake._process(["synthetic"], tmp_path / "proc_env", time.monotonic() + 10.0)
+    assert captured_envs[0]["FXAPK_NO_DEVICE_PROBE"] == "1"
+    assert captured_envs[0]["PYTHONUTF8"] == "1"
+    for pvar in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        assert pvar not in captured_envs[0]
+    monkeypatch.undo()
+
+    # B. 10 leading .ipa/failed items + 1 malformed manifest entry do NOT starve trailing valid APK.
+    good_apk = _build_unsigned_zip("com.example.trailing")
+    good_sha = hashlib.sha256(good_apk).hexdigest()
+    leading_pkgs: list[dict[str, Any]] = [
+        {
+            "kind": "package",
+            "package_kind": "ipa",
+            "path": f"attachments/app_{i}.ipa",
+            "sha256": f"{i:064x}",
+            "size": 100,
+            "complete": True,
+            "validation": {"status": "passed", "reason_code": None},
+        }
+        for i in range(9)
+    ]
+    leading_pkgs.append(
+        {
+            "kind": "package",
+            "package_kind": "apk",
+            "path": "attachments/bad_size.apk",
+            "sha256": "6" * 64,
+            "size": -5,
+            "complete": True,
+            "validation": {"status": "passed", "reason_code": None},
+        }
+    )
+    leading_pkgs.append(
+        {
+            "kind": "package",
+            "package_kind": "apk",
+            "path": "attachments/valid_trailing.apk",
+            "sha256": good_sha,
+            "size": len(good_apk),
+            "complete": True,
+            "validation": {"status": "passed", "reason_code": None},
+        }
+    )
+    starve_dir = tmp_path / "starve_test"
+    starve_dir.mkdir()
+    archive = starve_dir / "source.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for pkg in leading_pkgs:
+            bundle.writestr(pkg["path"], good_apk if pkg["sha256"] == good_sha else b"stub")
+
+    monkeypatch.setattr(fetch_intake, "_resolve_executable", lambda value: value)
+    monkeypatch.setattr(fetch_intake, "_default_fxapk", lambda: "synthetic-fxapk")
+
+    def _exec_starve(command: list[str], prefix: Path, deadline: float) -> dict[str, Any]:
+        out_dir = Path(command[command.index("--out") + 1])
+        out_dir.mkdir(parents=True)
+        if command[1] == "analyze-data":
+            shutil.copyfile(archive, out_dir / "source.zip")
+            (out_dir / "report").mkdir()
+            write_json(out_dir / "report" / "input.json", _high_risk_web_report())
+            write_json(
+                out_dir / "analysis.json",
+                {
+                    "schema_version": "fxfetch.analysis-handoff.v1",
+                    "state": "completed",
+                    "source_archive": {
+                        "sha256": fetch_intake.file_hash(archive, 10_000_000),
+                        "integrity_verified": True,
+                    },
+                    "source_manifest": {"attachments": leading_pkgs, "external_packages": []},
+                    "analysis": {
+                        "state": "completed",
+                        "reason_code": None,
+                        "report": {
+                            "sha256": fetch_intake.file_hash(
+                                out_dir / "report" / "input.json", 10_000_000
+                            ),
+                            "load_errors": [],
+                        },
+                    },
+                },
+            )
+        else:
+            write_json(out_dir / "original.json", _shell_apk_report(sample_sha256=good_sha))
+            (out_dir / "original.html").write_text("<html>ok</html>", encoding="utf-8")
+        return {
+            "state": "ok",
+            "reason_codes": [],
+            "returncode": 0,
+            "timed_out": False,
+            "process_tree_complete": True,
+        }
+
+    monkeypatch.setattr(fetch_intake, "_process", _exec_starve)
+    receipt = fetch_intake.run(archive, starve_dir / "out")
+    sa = receipt["sideload_assessment"]
+    assert sa["state"] == "evaluated"
+    assert sa["summary"]["primary_candidates"] == 1
+    assert sa["items"][0]["sample_sha256"] == good_sha
+    bad_stage = next(s for s in receipt["stages"] if s["id"] == "package-010")
+    assert bad_stage["state"] == "failed" and bad_stage["reason_codes"] == ["package_manifest_invalid"]
+
+    # C. Per-APK failure inside _project_sideload_assessment isolates sibling APK cleanly.
+    iso_dir = tmp_path / "iso_proj"
+    iso_dir.mkdir()
+    apk2_bytes = _build_unsigned_zip("com.example.sibling2")
+    apk2_sha = hashlib.sha256(apk2_bytes).hexdigest()
+    (iso_dir / "package-001").mkdir()
+    (iso_dir / "package-002").mkdir()
+    # package-001/original.apk intentionally missing while package-002/original.apk exists.
+    (iso_dir / "package-002" / "original.apk").write_bytes(apk2_bytes)
+    iso_sa = fetch_intake._project_sideload_assessment(
+        output=iso_dir,
+        handoff={"schema_version": "fxfetch.analysis-handoff.v1", "state": "completed", "source_archive": {"sha256": "a" * 64, "integrity_verified": True}, "analysis": {"state": "completed"}},
+        web_report=_high_risk_web_report(),
+        stage_apk_reports={
+            "package-001": _shell_apk_report(sample_sha256=good_sha),
+            "package-002": _shell_apk_report(sample_sha256=apk2_sha, package_name="com.example.sibling2"),
+        },
+        stages=[
+            {"id": "package-001", "package_kind": "apk", "json_report_path": "p1/r.json", "analysis_status": "complete", "sha256": good_sha},
+            {"id": "package-002", "package_kind": "apk", "json_report_path": "p2/r.json", "analysis_status": "complete", "sha256": apk2_sha},
+        ],
+        source_sha256="a" * 64,
+        deadline=time.monotonic() + 30.0,
+    )
+    assert iso_sa["state"] == "degraded"
+    assert "apk_stage_missing" in iso_sa["reason_codes"]
+    assert len(iso_sa["items"]) == 1 and iso_sa["items"][0]["stage_id"] == "package-002"
+
+    # D. reanalysis_cli bounded lines, nonfinite sort key, and opaque errors without path leaks.
+    import pytest
+
+    with pytest.raises(ValueError, match="not finite"):
+        reanalysis_cli._sort_key(
+            {
+                "priority": {"class": "high", "expected_information_gain": float("nan")},
+                "dedupe_key": "d",
+                "request_id": "r",
+            }
+        )
+
+    runner = CliRunner()
+    secret_dir = tmp_path / "reanalysis-secret-sentinel"
+    secret_dir.mkdir()
+    over_lines_ledger = secret_dir / "overlines.jsonl"
+    over_lines_ledger.write_text('{"x":1}\n' * (reanalysis_cli._LEDGER_MAX_LINES + 1), encoding="utf-8")
+    res_lines = runner.invoke(
+        app,
+        ["recognize", "reanalysis", str(over_lines_ledger), "--out", str(tmp_path / "re_out.jsonl")],
+    )
+    assert res_lines.exit_code == 2
+    assert res_lines.stderr.strip() == "error: invalid_ledger"
+    assert "reanalysis-secret-sentinel" not in res_lines.stdout + res_lines.stderr
+
+
+def test_m4_p2_5_windows_reparse_point_rejected_in_all_clis_and_intake(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P2-5: Windows NTFS reparse point (0x400) on target or ancestor fails closed."""
+    import stat as _stat
+    from types import SimpleNamespace
+
+    import pytest
+
+    from fxapk.core import bounded_io
+    from fxapk.core.sideload_trust import MODEL_SCOPE_POLICY, TRUSTED_BASELINE_SCHEMA
+
+    reparse_dir = tmp_path / "reparse_parent"
+    reparse_dir.mkdir()
+    real_target = reparse_dir / "file.json"
+    real_target.write_text('{"analysis_status":"complete","meta":{"online":false}}', encoding="utf-8")
+    apk_bytes = _build_unsigned_zip("com.example.reparse")
+    apk_path = reparse_dir / "sample.apk"
+    apk_path.write_bytes(apk_bytes)
+    apk_rep = tmp_path / "apk_rep.json"
+    apk_rep.write_text(
+        json.dumps(_shell_apk_report(sample_sha256=hashlib.sha256(apk_bytes).hexdigest())),
+        encoding="utf-8",
+    )
+
+    real_os_lstat = bounded_io.os.lstat
+    real_path_lstat = Path.lstat
+
+    def _fake_os_lstat(p: Any, *args: Any, **kwargs: Any) -> Any:
+        st = real_os_lstat(p, *args, **kwargs)
+        if Path(p) == reparse_dir:
+            return SimpleNamespace(st_mode=_stat.S_IFDIR | 0o755, st_size=st.st_size, st_file_attributes=0x400)
+        return st
+
+    monkeypatch.setattr(bounded_io.os, "lstat", _fake_os_lstat)
+    runner = CliRunner()
+
+    # 1. sideload_cli rejects reparse ancestor on input and --out.
+    res_in = runner.invoke(
+        app,
+        ["recognize", "sideload", "--web-report", str(real_target), "--apk-report", str(apk_rep), "--out", str(tmp_path / "out_rep.json")],
+    )
+    assert res_in.exit_code == 2 and res_in.stderr.strip() == "error: web_report_invalid"
+
+    res_out = runner.invoke(
+        app,
+        ["recognize", "sideload", "--web-report", str(apk_rep), "--apk-report", str(apk_rep), "--out", str(reparse_dir / "new.json")],
+    )
+    assert res_out.exit_code == 2 and res_out.stderr.strip() == "error: output_unsafe_symlink"
+
+    # 2. fetch_intake rejects reparse ancestor in file_hash and baseline read.
+    with pytest.raises(ValueError, match="input_unsafe_link"):
+        fetch_intake.file_hash(apk_path, 10_000_000)
+
+    bl = reparse_dir / "baseline.json"
+    bl.write_bytes(seal_trusted_signer_baseline({"schema_version": TRUSTED_BASELINE_SCHEMA, "model_scope": MODEL_SCOPE_POLICY, "entries": []}))
+    with pytest.raises(ValueError, match="signer_baseline_unsafe_symlink"):
+        fetch_intake._read_regular_baseline_bytes(bl, 65536)
+
+    # 3. reanalysis_cli rejects reparse ancestor on ledger, --out, and --ledger-out.
+    res_re = runner.invoke(
+        app,
+        ["recognize", "reanalysis", str(real_target), "--out", str(tmp_path / "re_new.jsonl")],
+    )
+    assert res_re.exit_code == 2 and res_re.stderr.strip() == "error: invalid_ledger"
+
+    # Also test Path.lstat monkeypatch on target file itself.
+    monkeypatch.undo()
+    reparse_leaf = tmp_path / "leaf.apk"
+    reparse_leaf.write_bytes(apk_bytes)
+
+    def _fake_path_lstat(self: Path, *args: Any, **kwargs: Any) -> Any:
+        st = real_path_lstat(self, *args, **kwargs)
+        if self == reparse_leaf:
+            return SimpleNamespace(st_mode=_stat.S_IFREG | 0o644, st_size=st.st_size, st_file_attributes=0x400)
+        return st
+
+    monkeypatch.setattr(Path, "lstat", _fake_path_lstat)
+    assert bounded_io.has_unsafe_link_in_chain(reparse_leaf) is True
+    res_re_out = runner.invoke(
+        app,
+        ["recognize", "reanalysis", str(apk_rep), "--out", str(reparse_leaf)],
+    )
+    assert res_re_out.exit_code == 2 and res_re_out.stderr.strip() == "error: output_unsafe_symlink"
+
+
+def test_m4_p2_6_bad_baseline_cli_exit_5_and_index_html_escaped_summary(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P2-6: explicit broken --sideload-signer-baseline exits 5 (partial) and index.html renders escaped summary."""
+    apk_bytes = _build_unsigned_zip("com.example.p26")
+    apk_sha = hashlib.sha256(apk_bytes).hexdigest()
+    bad_baseline = tmp_path / "corrupt-baseline.json"
+    bad_baseline.write_text('{"corrupt": true}', encoding="utf-8")
+
+    archive = _fake_intake_setup(
+        tmp_path,
+        monkeypatch,
+        package_bytes=apk_bytes,
+        web_report_payload=_high_risk_web_report(),
+        apk_report_payload=_shell_apk_report(sample_sha256=apk_sha),
+    )
+    out_dir = tmp_path / "cli-bad-bl-out"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "intake-fetch",
+            str(archive),
+            "--out",
+            str(out_dir),
+            "--sideload-signer-baseline",
+            str(bad_baseline),
+        ],
+    )
+    assert res.exit_code == 5, res.stdout + res.stderr
+    persisted = json.loads((out_dir / "intake.json").read_text(encoding="utf-8"))
+    assert persisted["state"] == "partial"
+    assert persisted["sideload_assessment"]["state"] == "failed"
+
+    index_html = (out_dir / "index.html").read_text(encoding="utf-8")
+    assert "sideload_assessment" in index_html
+    assert "noncanonical_bytes" in index_html
+
+    # Untrusted HTML metacharacters inside sideload_assessment summary are HTML-escaped.
+    xss_dir = tmp_path / "xss_dir"
+    xss_dir.mkdir()
+    fetch_intake._index(
+        xss_dir,
+        {
+            "state": "ok",
+            "stages": [{"id": "web", "state": "ok", "reason_codes": []}],
+            "sideload_assessment": {
+                "state": "<script>alert(1)</script>",
+                "summary": {
+                    "evaluated_packages": 1,
+                    "exempted_packages": 0,
+                    "primary_candidates": 1,
+                    "review_only_candidates": 0,
+                },
+                "reason_codes": ['<img src=x onerror="bad">'],
+            },
+        },
+    )
+    escaped_html = (xss_dir / "index.html").read_text(encoding="utf-8")
+    assert "<script>" not in escaped_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in escaped_html
+    assert "&lt;img src=x onerror=" in escaped_html
