@@ -466,6 +466,31 @@ def test_no_false_capability_from_offline_ebpf_evidence() -> None:
     assert summary["unmodified_runtime_only"] is True
 
 
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("request_key", [None, "pcap_remotes", "base_sockets"])
+def test_merge_pcap_rejection_projection(tmp_path: Path, bound: bool, request_key: str | None) -> None:
+    path = tmp_path / "events.jsonl"
+    raw = _jsonl([_socket_record()])
+    path.write_bytes(raw)
+    report = Report(PKG, {"online": False, "sample_sha256": SAMPLE_SHA}, [], [], [], [])
+    # Even empty inputs request correlation. An omitted input must not add rejection fields.
+    options = {request_key: []} if request_key else {}
+    stats = merge_ebpf_events(report, path, provenance=_provenance(raw) if bound else None, **options)
+    receipt = report.meta["runtime_ebpf_ingest"]
+    assert stats is not receipt
+    assert stats["status"] == receipt["status"] == ("review_only" if bound else "rejected")
+    fields = ["pcap_ebpf_used", "pcap_correlation_status", "pcap_correlation_reason"]
+    for record in (stats, receipt):
+        if request_key is None:
+            assert not set(fields).intersection(record)
+        else:
+            assert list(record)[-3:] == fields
+            assert record["pcap_ebpf_used"] is False
+            assert record["pcap_correlation_status"] == "rejected"
+            assert record["pcap_correlation_reason"] == EBPF_PCAP_CORRELATION_UNSUPPORTED
+    assert receipt["gaps"].count(EBPF_PCAP_CORRELATION_UNSUPPORTED) == int(request_key is not None)
+
+
 def test_unbound_pcap_and_base_socket_table_fail_closed_without_affecting_ordinary_pcap(
     tmp_path: Path,
 ) -> None:
