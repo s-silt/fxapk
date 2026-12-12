@@ -17,7 +17,7 @@ AB16 = (("ab", True, False),)
 # Header u32 indexes (after magic/version/sourceHash).
 FUNCTION_COUNT, STRING_COUNT, STORAGE_SIZE = 2, 5, 7
 FIXTURES = Path(__file__).with_name("fixtures") / "hermes_multi"
-W0_HASHES = json.loads((FIXTURES / "sha256.json").read_text(encoding="utf-8"))
+FIXTURE_HASHES = json.loads((FIXTURES / "sha256.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture
@@ -34,6 +34,7 @@ def _build(
     source_hash=b"\x11" * 20,
     kinds=None,
     small=None,
+    overflow_table=None,
     storage=None,
     header_patch=None,
     corrupt_hash=False,
@@ -51,6 +52,7 @@ def _build(
             overflow.append((len(blob), units))
         blob += raw
     entries = entries if small is None else small
+    overflow = overflow if overflow_table is None else overflow_table
     blob = bytearray(blob if storage is None else storage)
     blob += b"\0" * (-len(blob) % 4)
     identifiers = sum(1 for *_, ident in strings if ident)
@@ -58,18 +60,23 @@ def _build(
         runs = ((identifiers, 1 << 31), (len(strings) - identifiers, 0))
         kinds = [count | kind for count, kind in runs if count]
     function_count = 2
-    body = b"\0" * (16 * function_count)
+    compact = version in (98, 99)
+    body = bytes((12 if compact else 16) * function_count)
     body += b"".join(struct.pack("<I", k) for k in kinds)
     body += b"\xaa\xbb\xcc\xdd" * identifiers
     body += b"".join(struct.pack("<I", e) for e in entries)
     body += b"".join(struct.pack("<II", o, n) for o, n in overflow)
     body += bytes(blob)
+    debug_offset = 128 + len(body)
+    if compact:
+        body += bytes(16)
     total = 128 + len(body) + 20
     fields = [total, 0, function_count, len(kinds), identifiers, len(entries), len(overflow)]
-    fields += [len(blob)] + [0] * 10 + [128 + len(body)]
+    fields += [len(blob)] + [0] * 12
+    fields[19 if compact else 18] = debug_offset
     for index, value in (header_patch or {}).items():
         fields[index] = value
-    header = struct.pack("<QI20s19IB19s", magic, version, source_hash, *fields, 0, b"\0" * 19)
+    header = struct.pack("<QI20s20I16x", magic, version, source_hash, *fields)
     content = header + body
     digest = hashlib.sha1(content).digest()
     if corrupt_hash:
@@ -91,7 +98,7 @@ def test_extracts_ascii_utf16_and_overflow_strings(hbc):
 def test_w0_compiler_output(hbc, version):
     name = f"v{version}.hbc"
     data = (FIXTURES / name).read_bytes()
-    assert hashlib.sha256(data).hexdigest() == W0_HASHES[name]
+    assert hashlib.sha256(data).hexdigest() == FIXTURE_HASHES[name]
     assert struct.unpack_from("<I", data, 8) == (version,)
     assert hbc.extract_strings(data) == (
         "global", "https://example.com/w0-b", "https://fixture.test/w0-b", "fixture",
@@ -113,6 +120,107 @@ def test_w0_compiler_output(hbc, version):
     ) == "inconsistent_header"
 
 
+@pytest.mark.parametrize("version", [98, 99])
+def test_compact_compiler_output(hbc, version, monkeypatch):
+    # Reproduce with the pinned compiler in plugins/fxapk-hermes/README.md.
+    path = FIXTURES / f"v{version}.hbc"
+    data = path.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == FIXTURE_HASHES[path.name]
+    source = (
+        'function fixture() { return ["https://fixture.test/u3", "https://example.com/雪", "'
+        + "x" * 300 + '"]; }\n'
+    ).encode()
+    assert data[12:32] == hashlib.sha1(source).digest()
+    assert struct.unpack_from("<I", data, 8) == (version,)
+    assert struct.unpack_from("<I", data, 40) == (2,)  # Two 12-byte small function headers.
+    assert struct.unpack_from("<I", data, 108) == (604,)
+
+    # Matches hermesc -dump-bytecode, including overflow, UTF-16 and a shared substring.
+    assert hbc.extract_strings(data) == (
+        "global", "https://fixture.test/u3", "x" * 300, "https://example.com/雪", "fixture",
+    )
+    worker = importlib.import_module("fxapk_hermes.worker")
+    assert worker.inspect_file(str(path)) == {
+        "status": "ok",
+        "coverage_gap": None,
+        "endpoint_candidates": ["fixture.test", "example.com"],
+    }
+    assert _reason(hbc, data[:-1] + bytes([data[-1] ^ 1])) == "file_hash_mismatch"
+    monkeypatch.setattr(hbc, "MAX_OUTPUT_UNITS", 356)
+    assert _reason(hbc, data) == "output_budget_exceeded"
+
+
+@pytest.mark.parametrize("version", [98, 99])
+@pytest.mark.parametrize(
+    ("offset", "value", "reason"),
+    [
+        (108, 560, "inconsistent_header"),  # Debug header overlaps string storage.
+        (108, 603, "inconsistent_header"),  # Not aligned.
+        (108, 608, "inconsistent_header"),  # Debug header overlaps footer.
+        (40, (1 << 20) + 1, "count_out_of_bounds"),
+        (152, 3, "string_kind_mismatch"),  # First run after two 12-byte headers.
+        (172, 0xFF000002, "overflow_index_out_of_bounds"),
+        (184, 371, "string_out_of_bounds"),
+    ],
+)
+def test_compact_bad_table_with_valid_checksum_rejects_all_hosts(
+    hbc, tmp_path, version, offset, value, reason
+):
+    body = bytearray((FIXTURES / f"v{version}.hbc").read_bytes()[:-20])
+    struct.pack_into("<I", body, offset, value)
+    path = tmp_path / "invalid.hbc"
+    path.write_bytes(body + hashlib.sha1(body).digest())
+    worker = importlib.import_module("fxapk_hermes.worker")
+    assert worker.inspect_file(str(path)) == {
+        "status": "failed",
+        "coverage_gap": reason,
+        "endpoint_candidates": [],
+    }
+
+
+_ONE_BYTE = (("a", False, False),)
+_LONG = (("x" * 255, False, False),)
+_FIRST_OVERFLOW = 0xFF000000
+_SECOND_OVERFLOW = 0xFF000002
+
+
+@pytest.mark.parametrize("version", [98, 99])
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"strings": _ONE_BYTE + AB16}, "unaligned_utf16"),
+        ({"strings": _ONE_BYTE + (("雪" * 255, True, False),)}, "unaligned_utf16"),
+        ({"strings": AB * 2, "kinds": [0, 2]}, "string_kind_mismatch"),
+        ({"strings": AB * 2, "kinds": [1 << 31, 2]}, "string_kind_mismatch"),
+        ({"strings": _LONG, "small": [1 << 24]}, "overflow_table_mismatch"),
+        ({"strings": _LONG * 2, "small": [_FIRST_OVERFLOW] * 2}, "overflow_table_mismatch"),
+        (
+            {"strings": _LONG * 2, "small": [_SECOND_OVERFLOW, _FIRST_OVERFLOW]},
+            "overflow_table_mismatch",
+        ),
+        ({"strings": AB, "small": [_FIRST_OVERFLOW], "overflow_table": [(0, 2)]},
+         "overflow_table_mismatch"),
+    ],
+)
+def test_compact_table_consistency_is_version_scoped(hbc, tmp_path, version, fields, reason):
+    # The old v89 path still reads these synthetic fields without compact-only checks.
+    assert hbc.extract_strings(_build(**fields))
+    path = tmp_path / "synthetic.hbc"
+    path.write_bytes(_build(version=version, **fields))
+    worker = importlib.import_module("fxapk_hermes.worker")
+    assert worker.inspect_file(str(path)) == {
+        "status": "failed",
+        "coverage_gap": reason,
+        "endpoint_candidates": [],
+    }
+
+
+@pytest.mark.parametrize("version", [98, 99])
+def test_compact_odd_overflow_index_with_even_utf16_offset_is_valid(hbc, version):
+    strings = (("x" * 256, False, False), ("雪" * 255, True, False))
+    assert hbc.extract_strings(_build(version=version, strings=strings)) == ("x" * 256, "雪" * 255)
+
+
 def test_source_hash_is_not_checked_as_content_digest(hbc):
     data = _build(strings=AB, source_hash=b"\x00" * 20)
     assert hbc.extract_strings(data) == ("ab",)
@@ -123,6 +231,8 @@ def test_source_hash_is_not_checked_as_content_digest(hbc):
     [
         ({"magic": 0x1234}, "not_hbc"),
         ({"magic": MAGIC ^ 0xFFFF_FFFF_FFFF_FFFF}, "unsupported_variant"),
+        ({"version": 97}, "unsupported_version"),
+        ({"version": 100}, "unsupported_version"),
         ({"version": 90}, "unsupported_version"),
         ({"version": 88}, "unsupported_version"),
         ({"header_patch": {0: 1}}, "length_mismatch"),
