@@ -26,6 +26,8 @@ fxapk hermes inspect local.hbc
 
 两版均为 12 字节小函数头，`debugInfoOffset` 位于文件偏移 108。仅核对字符串表所需的布局和边界，不验证指令语义。v97、v100 等未核验版本仍拒绝。
 
+仅 v98/v99 按上述编译器核验：`StringKind.h` 要求游程非零，`ConsecutiveStringStorage.cpp` 按双字节对齐 UTF-16，`BytecodeStream.cpp` 按引用顺序逐项写入溢出表。长度 ≥255 **或**字节偏移 ≥2²³ 均可溢出；检查对齐的是最终字节偏移，不是表下标。
+
 夹具源字节见 `tests/test_hermes_plugin.py::test_compact_compiler_output` 的 `source`。将其按 UTF-8、LF 写入 `fixture.js`，用对应 Windows x64 编译器运行 `hermesc -O -g0 -emit-binary -out fixture.hbc fixture.js`。各版独立编译两次，逐字节一致；SHA-256 见 `tests/fixtures/hermes_multi/sha256.json`，表顺序与 `-O -g0 -dump-bytecode fixture.js` 对照。未执行脚本或字节码，未分发编译器。
 
 ## 参考

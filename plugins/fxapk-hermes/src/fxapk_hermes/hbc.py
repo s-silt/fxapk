@@ -135,7 +135,8 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     if storage_end > body_end:
         raise HbcError("span_out_of_bounds")
     # v98/v99 emit an aligned DebugInfoHeader even with stripped debug info.
-    if layout == _COMPACT_LAYOUT and (
+    compact = layout == _COMPACT_LAYOUT
+    if compact and (
         debug_info_offset % 4
         or debug_info_offset < storage_end
         or debug_info_offset + _COMPACT_DEBUG_HEADER_SIZE > body_end
@@ -145,6 +146,8 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     total = identifiers = 0
     for (datum,) in _U32.iter_unpack(view[kinds_start:hashes_start]):
         count = datum & _KIND_COUNT_MASK
+        if compact and not count:
+            raise HbcError("string_kind_mismatch")
         total += count
         if datum & _KIND_IDENTIFIER_BIT:
             identifiers += count
@@ -153,6 +156,7 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
 
     storage = view[storage_start:storage_end]
     budget = MAX_OUTPUT_UNITS
+    next_overflow = 0
     strings: list[str] = []
     for (word,) in _U32.iter_unpack(view[small_start:overflow_start]):
         is_utf16 = word & 1
@@ -161,9 +165,18 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
         if length == _SMALL_LENGTH_OVERFLOW:
             if offset >= overflow_count:
                 raise HbcError("overflow_index_out_of_bounds")
+            # Meta v98/v99 serialize one overflow record per marker, in table order.
+            if compact and offset != next_overflow:
+                raise HbcError("overflow_table_mismatch")
+            next_overflow += 1
             offset, length = _OVERFLOW_ENTRY.unpack_from(
                 view, overflow_start + offset * _OVERFLOW_ENTRY.size
             )
+            if compact and offset <= _SMALL_OFFSET_MASK and length < _SMALL_LENGTH_OVERFLOW:
+                raise HbcError("overflow_table_mismatch")
+        # Check the resolved byte offset, never the overflow index.
+        if compact and is_utf16 and offset % 2:
+            raise HbcError("unaligned_utf16")
         budget -= length
         if budget < 0:
             raise HbcError("output_budget_exceeded")
@@ -174,4 +187,6 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
             strings.append(str(storage[offset:end], "utf-16-le" if is_utf16 else "utf-8"))
         except UnicodeDecodeError:
             raise HbcError("invalid_encoding") from None
+    if compact and next_overflow != overflow_count:
+        raise HbcError("overflow_table_mismatch")
     return tuple(strings)

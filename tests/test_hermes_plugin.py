@@ -34,6 +34,7 @@ def _build(
     source_hash=b"\x11" * 20,
     kinds=None,
     small=None,
+    overflow_table=None,
     storage=None,
     header_patch=None,
     corrupt_hash=False,
@@ -51,6 +52,7 @@ def _build(
             overflow.append((len(blob), units))
         blob += raw
     entries = entries if small is None else small
+    overflow = overflow if overflow_table is None else overflow_table
     blob = bytearray(blob if storage is None else storage)
     blob += b"\0" * (-len(blob) % 4)
     identifiers = sum(1 for *_, ident in strings if ident)
@@ -58,18 +60,23 @@ def _build(
         runs = ((identifiers, 1 << 31), (len(strings) - identifiers, 0))
         kinds = [count | kind for count, kind in runs if count]
     function_count = 2
-    body = b"\0" * (16 * function_count)
+    compact = version in (98, 99)
+    body = bytes((12 if compact else 16) * function_count)
     body += b"".join(struct.pack("<I", k) for k in kinds)
     body += b"\xaa\xbb\xcc\xdd" * identifiers
     body += b"".join(struct.pack("<I", e) for e in entries)
     body += b"".join(struct.pack("<II", o, n) for o, n in overflow)
     body += bytes(blob)
+    debug_offset = 128 + len(body)
+    if compact:
+        body += bytes(16)
     total = 128 + len(body) + 20
     fields = [total, 0, function_count, len(kinds), identifiers, len(entries), len(overflow)]
-    fields += [len(blob)] + [0] * 10 + [128 + len(body)]
+    fields += [len(blob)] + [0] * 12
+    fields[19 if compact else 18] = debug_offset
     for index, value in (header_patch or {}).items():
         fields[index] = value
-    header = struct.pack("<QI20s19IB19s", magic, version, source_hash, *fields, 0, b"\0" * 19)
+    header = struct.pack("<QI20s20I16x", magic, version, source_hash, *fields)
     content = header + body
     digest = hashlib.sha1(content).digest()
     if corrupt_hash:
@@ -169,6 +176,49 @@ def test_compact_bad_table_with_valid_checksum_rejects_all_hosts(
         "coverage_gap": reason,
         "endpoint_candidates": [],
     }
+
+
+_ONE_BYTE = (("a", False, False),)
+_LONG = (("x" * 255, False, False),)
+_FIRST_OVERFLOW = 0xFF000000
+_SECOND_OVERFLOW = 0xFF000002
+
+
+@pytest.mark.parametrize("version", [98, 99])
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"strings": _ONE_BYTE + AB16}, "unaligned_utf16"),
+        ({"strings": _ONE_BYTE + (("雪" * 255, True, False),)}, "unaligned_utf16"),
+        ({"strings": AB * 2, "kinds": [0, 2]}, "string_kind_mismatch"),
+        ({"strings": AB * 2, "kinds": [1 << 31, 2]}, "string_kind_mismatch"),
+        ({"strings": _LONG, "small": [1 << 24]}, "overflow_table_mismatch"),
+        ({"strings": _LONG * 2, "small": [_FIRST_OVERFLOW] * 2}, "overflow_table_mismatch"),
+        (
+            {"strings": _LONG * 2, "small": [_SECOND_OVERFLOW, _FIRST_OVERFLOW]},
+            "overflow_table_mismatch",
+        ),
+        ({"strings": AB, "small": [_FIRST_OVERFLOW], "overflow_table": [(0, 2)]},
+         "overflow_table_mismatch"),
+    ],
+)
+def test_compact_table_consistency_is_version_scoped(hbc, tmp_path, version, fields, reason):
+    # The old v89 path still reads these synthetic fields without compact-only checks.
+    assert hbc.extract_strings(_build(**fields))
+    path = tmp_path / "synthetic.hbc"
+    path.write_bytes(_build(version=version, **fields))
+    worker = importlib.import_module("fxapk_hermes.worker")
+    assert worker.inspect_file(str(path)) == {
+        "status": "failed",
+        "coverage_gap": reason,
+        "endpoint_candidates": [],
+    }
+
+
+@pytest.mark.parametrize("version", [98, 99])
+def test_compact_odd_overflow_index_with_even_utf16_offset_is_valid(hbc, version):
+    strings = (("x" * 256, False, False), ("雪" * 255, True, False))
+    assert hbc.extract_strings(_build(version=version, strings=strings)) == ("x" * 256, "雪" * 255)
 
 
 def test_source_hash_is_not_checked_as_content_digest(hbc):
