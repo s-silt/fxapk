@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import stat
 import sys
@@ -20,6 +21,8 @@ from fxapk.core.models import Report
 from fxapk.report.digest import build_digest
 
 runner = CliRunner()
+RN_BUNDLE = "assets/index.android.bundle"
+V89 = (Path(__file__).with_name("fixtures") / "hermes_multi" / "v89.hbc").read_bytes()
 
 
 def _make_zip(path: Path, entries: list[tuple[str, bytes, int | None]]) -> Path:
@@ -69,6 +72,144 @@ def test_hermes_bridge_no_hbc_members(tmp_path: Path) -> None:
     assert receipt["runtime_observed"] is False
     assert receipt["closure_evidence"] is False
     assert receipt["host_candidates"] == []
+
+
+@pytest.mark.parametrize("method", [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED])
+@pytest.mark.parametrize("fault", ["", "unsupported_version", "file_hash_mismatch"])
+def test_rn_bundle_reaches_real_worker_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: int, fault: str,
+) -> None:
+    data = bytearray(V89)
+    if fault == "unsupported_version":
+        data[8:12] = (999).to_bytes(4, "little")
+    elif fault == "file_hash_mismatch":
+        data[-1] ^= 1
+    apk = tmp_path / "bundle.apk"
+    with zipfile.ZipFile(apk, "w", compression=method) as archive:
+        archive.writestr(RN_BUNDLE, data)
+    before = _sha256(apk)
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "plugins/fxapk-hermes/src"))
+    worker = importlib.import_module("fxapk_hermes.worker")
+    read = hermes_bridge.BoundedApkZip.read
+    reads: list[str] = []
+
+    def _read(archive: Any, name: str, cap: int) -> bytes:
+        reads.append(name)
+        return read(archive, name, cap)
+
+    monkeypatch.setattr(hermes_bridge.BoundedApkZip, "read", _read)
+    _install_fake_hermes_plugin(monkeypatch, lambda path, **kw: worker.inspect_file(str(path)))
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=before)
+    assert reads == [RN_BUNDLE] and _sha256(apk) == before
+    assert receipt["member_count"] == 1
+    assert receipt["inspected_members"][0]["member"] == RN_BUNDLE
+    assert receipt["status"] == ("failed" if fault else "ok")
+    assert receipt["reason"] == fault
+    if fault:
+        assert receipt["host_candidates"] == []
+        assert hermes_bridge.build_decode_provenance({"hermes_analysis": receipt}) == []
+    else:
+        assert len(receipt["host_candidates"]) == 2
+        assert "fixture.test" in receipt["host_candidates"]
+        assert "/w0-b" not in repr(receipt)
+
+
+@pytest.mark.parametrize(("name", "data"), [
+    (RN_BUNDLE, b"var demo = 'plain JavaScript';" * 10),
+    (RN_BUNDLE, b"prefix" + V89),
+    (RN_BUNDLE, V89[:8][::-1] + V89[8:]),
+    ("assets/Index.android.bundle", V89),
+    ("assets/sub/index.android.bundle", V89),
+    ("assets/custom.bundle", V89),
+    ("index.android.bundle", V89),
+])
+def test_no_rn_bundle_name_or_header_guessing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, data: bytes,
+) -> None:
+    apk = _make_zip(tmp_path / "plain.apk", [(name, data, None)])
+    monkeypatch.setattr(hermes_bridge, "discover_plugins", lambda *_: pytest.fail("plugin lookup"))
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "skipped" and receipt["reason"] == "no_hbc_members"
+    assert receipt["member_count"] == 0 and not receipt["coverage_gaps"]
+
+
+@pytest.mark.parametrize("payload", [V89[:8], V89[:-1], V89 + b"trailing"])
+def test_rn_invalid_header_never_inspected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: bytes,
+) -> None:
+    apk = _make_zip(tmp_path / "bad.apk", [(RN_BUNDLE, payload, None)])
+    monkeypatch.setattr(hermes_bridge, "discover_plugins", lambda *_: pytest.fail("plugin lookup"))
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "failed" and receipt["reason"] == "hbc_bundle_invalid_header"
+    assert receipt["inspected_members"] == [] and not receipt["host_candidates"]
+
+
+@pytest.mark.parametrize(("fault", "reason"), [
+    ("local_name", "archive_local_header_invalid"),
+    ("crc", "apk_zip_crc_mismatch"),
+    ("deflate", "archive_decode_failed"),
+])
+def test_damaged_rn_zip_never_reaches_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, reason: str,
+) -> None:
+    apk = tmp_path / "damaged.apk"
+    method = zipfile.ZIP_DEFLATED if fault == "deflate" else zipfile.ZIP_STORED
+    with zipfile.ZipFile(apk, "w", compression=method) as archive:
+        archive.writestr(RN_BUNDLE, V89)
+    raw = bytearray(apk.read_bytes())
+    start = 30 + len(RN_BUNDLE)
+    if fault == "local_name":
+        raw[30] ^= 1
+    elif fault == "deflate":
+        raw[start] |= 6  # Reserved deflate block type.
+    else:
+        raw[start] ^= 1
+    apk.write_bytes(raw)
+    monkeypatch.setattr(hermes_bridge, "discover_plugins", lambda *_: pytest.fail("plugin lookup"))
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "failed" and receipt["reason"] == reason
+    assert not receipt["inspected_members"] and not receipt["host_candidates"]
+
+
+def test_plain_js_does_not_change_explicit_hbc_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = ("assets/z.hbc", V89, None)
+    plain = (RN_BUNDLE, b"var sample = 5;", None)
+    _install_fake_hermes_plugin(
+        monkeypatch, lambda *a, **kw: {"status": "ok", "endpoint_candidates": []},
+    )
+    receipts = []
+    for members in ([entry], [plain, entry]):
+        apk = _make_zip(tmp_path / "mixed.apk", members)
+        receipts.append(hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk)))
+    assert receipts[0] == receipts[1] and receipts[0]["status"] == "ok"
+
+
+@pytest.mark.parametrize(("limit", "cap", "reason"), [
+    ("MAX_HBC_MEMBERS", 1, "hbc_member_limit_exceeded"),
+    ("MAX_HBC_MEMBER_BYTES", len(V89) - 1, "hbc_member_oversize"),
+    ("MAX_HBC_TOTAL_BYTES", len(V89), "hbc_total_budget_exceeded"),
+])
+def test_rn_bundle_shares_budget_without_displacing_hbc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str, cap: int, reason: str,
+) -> None:
+    apk = _make_zip(tmp_path / "mix.apk", [
+        (RN_BUNDLE, V89, None), ("assets/z.HBC", b"legacy", None),
+    ])
+    monkeypatch.setattr(hermes_bridge, limit, cap)
+    read = hermes_bridge.BoundedApkZip.read
+
+    def _read(archive: Any, name: str, cap: int) -> bytes:
+        assert name == "assets/z.HBC"
+        return read(archive, name, cap)
+
+    monkeypatch.setattr(hermes_bridge.BoundedApkZip, "read", _read)
+    _install_fake_hermes_plugin(monkeypatch, lambda *a, **kw: {"status": "ok", "endpoint_candidates": []})
+    receipt = hermes_bridge.run_offline_hermes_analysis(apk, expected_sha256=_sha256(apk))
+    assert receipt["status"] == "partial" and receipt["member_count"] == 2
+    assert receipt["inspected_members"][0]["member"] == "assets/z.HBC"
+    assert receipt["skipped_members"] == [RN_BUNDLE] and receipt["coverage_gaps"] == [reason]
 
 
 def test_hermes_bridge_missing_plugin_is_safe(
@@ -191,6 +332,18 @@ def test_hermes_bridge_sha256_mismatch_or_missing_never_invokes_inspector(
                 ("assets/index.hbc", b"b", None),
             ],
             "apk_zip_duplicate_member",
+        ),
+        (
+            [(RN_BUNDLE, V89, None), (RN_BUNDLE, b"plain", None)],
+            "apk_zip_duplicate_member",
+        ),
+        (
+            [(RN_BUNDLE, V89, None), ("assets/Index.android.bundle", V89, None)],
+            "apk_zip_duplicate_member",
+        ),
+        (
+            [(RN_BUNDLE, V89, None), (RN_BUNDLE + "/child", b"x", None)],
+            "apk_zip_path_collision",
         ),
         (
             [("../escape.hbc", b"a", None)],
@@ -358,13 +511,15 @@ def test_hermes_digest_projection_excludes_spoofed_literals_and_bounds_counts() 
     assert doc_ip not in rendered
     assert spoofed_member not in rendered
 
+@pytest.mark.parametrize("member", ["assets/name.example.invalid.hbc", RN_BUNDLE])
 @pytest.mark.parametrize("mode", [None, "off", "auto", "required"])
 def test_cli_decode_provenance_points_only_at_verified_receipts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     mode: str | None,
+    member: str,
 ) -> None:
-    apk = _make_zip(tmp_path / "sample.apk", [("assets/name.example.invalid.hbc", b"abc", None)])
+    apk = _make_zip(tmp_path / "sample.apk", [(member, V89, None)])
     out_dir = tmp_path / "out"
     apk_sha256 = _sha256(apk)
     inspected = []
@@ -408,6 +563,7 @@ def test_cli_decode_provenance_points_only_at_verified_receipts(
         return
 
     assert len(inspected) == 1
+    assert meta["hermes_analysis"]["inspected_members"][0]["member"] == member
     assert not report["endpoints"]
     provenance = meta["decode_provenance"]
     assert provenance == [
