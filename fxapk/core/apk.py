@@ -1099,11 +1099,15 @@ class ApkContext:
 
     @cached_property
     def _pkg_decision(self) -> tuple[str, str | None]:
+        andro = self._andro_package
+        aapt = self._aapt_package
+        valid = self.apk_validation_ok
+        # Match the final fallback in _decide_manifest_package, including whitespace.
+        needs_axml = (
+            valid and not (aapt or "").strip() and not _looks_like_package((andro or "").strip())
+        )
         return _decide_manifest_package(
-            self._andro_package,
-            self._aapt_package,
-            self.apk_validation_ok,
-            axml=self._axml_package,
+            andro, aapt, valid, axml=self._axml_package if needs_axml else "",
         )
 
     @property
