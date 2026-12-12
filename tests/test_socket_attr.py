@@ -438,6 +438,43 @@ def test_attribute_connections_confirmed_nontarget_keeps_target_hint() -> None:
     assert a["target_uid_among_candidates"] is True  # ★保留"目标也连过"提示（下游不至于整段当噪音丢）
 
 
+_PROFILE_UIDS = (10_123, 99_910_123)  # user 0 / 999，同一 appId。
+
+
+def _profile_timeline(target: int, observed: int) -> socket_attr.UidSockets:
+    return socket_attr.parse_socket_timeline(
+        f'{{"type":"meta","package":"fixture","target_uid":{target}}}\n'
+        f'{{"ts":2,"proto":"tcp","uid":{observed},"local":"192.0.2.1:43090","remote":"192.0.2.2:443"}}\n'
+    )
+
+
+def test_same_app_id_in_other_profile_is_not_target() -> None:
+    ep = _ep("192.0.2.2", 443, socket_attr.PcapConn(43090, 1.0, 3.0))
+    for target, other in (_PROFILE_UIDS, _PROFILE_UIDS[::-1]):
+        table = _profile_timeline(target, other)
+        hit = socket_attr.attribute_connections([ep], table)[("tcp", "192.0.2.2", 443)]
+        assert hit["uid"] == other
+        assert hit["is_target_app"] is False
+        assert hit["target_uid_among_candidates"] is False
+
+
+def test_same_tuple_and_time_across_profiles_stays_ambiguous() -> None:
+    ep = _ep("192.0.2.2", 443, socket_attr.PcapConn(43090, 1.0, 3.0))
+    for target in _PROFILE_UIDS:
+        for order in (_PROFILE_UIDS, _PROFILE_UIDS[::-1]):
+            table = socket_attr.merge_uid_sockets(*(_profile_timeline(target, uid) for uid in order))
+            assert len(table.entries) == 2
+            hit = socket_attr.attribute_connections([ep], table)[("tcp", "192.0.2.2", 443)]
+            assert hit["attribution"] == "ambiguous" and hit["is_target_app"] is None
+            assert hit["target_uid_among_candidates"] is True
+            assert len(hit["candidates"]) == 2
+            assert {c["uid"]: c["is_target_app"] for c in hit["candidates"]} == {
+                uid: uid == target for uid in _PROFILE_UIDS
+            }
+            status = socket_attr.socket_snapshot_status(table, ["fixture"], {"tcp/192.0.2.2:443": hit})
+            assert status["target_app_matches"] == 0
+
+
 def test_merge_uid_sockets_does_not_mutate_input_tables() -> None:
     """★Fable 复审 P2-2：merge 就地扩时间区间/补 process 时须拷贝，绝不改输入表的 entry（保纯函数）。"""
     tl = socket_attr.parse_socket_timeline(
