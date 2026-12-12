@@ -393,6 +393,61 @@ def test_offline_intake_gcm_authenticated_decode_and_tamper_rejection(
         assert secret not in dumped
 
 
+def test_har_length_first_gap_preserves_material_and_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_network(monkeypatch)
+    # 明文 b"ok" 长度为 2；多项冲突时，按 content.size、bodySize、响应头、状态依次裁决。
+    cases = [
+        (False, 3, "3", 200, "unknown"),
+        (3, False, "2", 200, False),
+        (2, True, "3", 200, "unknown"),
+        (2, 3, "2", 503, False),
+        (2, -1, "3", 503, False),
+        (2, -1, "2", 503, "unknown"),
+        (2, -1, "2", 200, True),
+    ]
+    entries = [
+        {
+            "request": {"url": "https://config.example.test/preferences"},
+            "response": {
+                "status": status, "bodySize": body_size,
+                "headers": [{"name": "Content-Length", "value": declared}],
+                "content": {"text": "b2s=", "encoding": "base64", "size": size},
+            },
+        }
+        for size, body_size, declared, status, _ in cases
+    ]
+    har = json.dumps({"log": {"entries": entries}}).encode()
+    archive = tmp_path / "plain.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("plain.har", har)
+    descriptor = {
+        "kind": "har", "path": "plain.har", "size": len(har), "complete": True,
+        "sha256": hashlib.sha256(har).hexdigest(), "validation": {"status": "passed"},
+        "entries": [{"pointer": f"/log/entries/{i}"} for i in range(len(entries))],
+    }
+    sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+    manifest = {"attachments": [descriptor]}
+    rows = fetch_intake.decode_same_archive_configs(archive, sha, manifest, {})["items"]
+    for i, (row, case) in enumerate(zip(rows, cases, strict=True)):
+        complete = case[-1]
+        assert row["source_entry_pointer"] == f"/log/entries/{i}"
+        assert row["derived_body_sha256"] == hashlib.sha256(b"ok").hexdigest()
+        assert row["material"]["received_bytes"] == 2
+        assert row["material"]["complete"] == complete
+        if complete is not True:
+            assert row["state"] == "not_run"
+            assert row["reason_codes"] == [
+                "config_blob_incomplete" if complete is False else "config_blob_completeness_unknown"
+            ]
+
+    monkeypatch.setattr(fetch_intake, "MAX_CONFIG_TOTAL_BYTES", 2 * (len(entries) - 1))
+    limited = fetch_intake.decode_same_archive_configs(archive, sha, manifest, {})["items"]
+    assert limited[:-1] == rows[:-1]
+    assert limited[-1]["reason_codes"] == ["config_blob_byte_budget"]
+
+
 def test_offline_intake_decodes_verified_same_archive_har_and_rejects_truncated_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
