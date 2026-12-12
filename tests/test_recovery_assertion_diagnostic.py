@@ -74,10 +74,15 @@ def test_pytest_failure_output_does_not_expand_receipt(tmp_path):
     import subprocess
     import sys
 
+    # The checkout and the generated test can live on different Windows drives.
+    (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     test = tmp_path / "test_synthetic_failure.py"
     test.write_text(
+        "from pathlib import Path\n"
         "from tests import test_recovery_pipeline as pipeline\n"
         "def test_failure(monkeypatch, tmp_path, request):\n"
+        "    assert request.config.rootpath == Path.cwd() == Path(__file__).parent\n"
+        "    assert request.config.inipath == Path.cwd() / 'pytest.ini'\n"
         "    value = dict(state='failed', reason_codes=['review_worker_exit', 'private-sentinel-opaque'])\n"
         "    monkeypatch.setattr(pipeline, 'execute', lambda *args: value)\n"
         "    monkeypatch.setattr(pipeline.pytest, 'importorskip', lambda name: None)\n"
@@ -90,9 +95,12 @@ def test_pytest_failure_output_does_not_expand_receipt(tmp_path):
     }}
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "--tb=short", str(test)],
-        env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        [sys.executable, "-B", "-m", "pytest", "-q", "-c", "pytest.ini",
+         "--rootdir=.", "--confcutdir=.", "--basetemp=child-tmp",
+         "--tb=short", "--color=no", "-p", "no:cacheprovider", test.name],
+        cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
     )
     assert result.returncode == 1
     output = result.stdout + result.stderr
