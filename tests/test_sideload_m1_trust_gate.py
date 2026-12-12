@@ -10,6 +10,7 @@ import struct
 import time
 import zipfile
 import zlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1589,8 +1590,8 @@ def test_devin_review_pr337_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     )
     sec1, sec2 = base_unsigned[:cd_offset], base_unsigned[cd_offset:eocd_pos]
 
-    # 12a. 65 valid 12-byte unknown pairs followed immediately by malformed 3-byte tail:
-    #      early exit at pair 65 yields signing_block_budget_exceeded (NOT invalid_signing_block).
+    # 12a. 1025 valid 12-byte unknown pairs followed immediately by malformed 3-byte tail:
+    #      early exit at pair 1025 yields signing_block_budget_exceeded (NOT invalid_signing_block).
     excess_pairs = bytearray()
     for i in range(_asv.MAX_SIGNING_BLOCK_PAIRS + 1):
         excess_pairs += struct.pack("<QI", 4, 0x10000000 + i)
@@ -1608,10 +1609,13 @@ def test_devin_review_pr337_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     excess_apk.write_bytes(sec1 + excess_sig_block + sec2 + bytes(eocd_excess))
     assert verify_apk_v2_v3_signature(excess_apk).reason_code == "signing_block_budget_exceeded"
 
-    # 12b. Two valid signer framing entries followed by truncated 3-byte 3rd signer garbage:
-    #      early exit on signer #2 yields ambiguous_multiple_signers (NOT invalid_signing_block).
-    two_signers_plus_junk = _lp(b"signer-one-body") + _lp(b"signer-two-body") + b"\x01\x02\x03"
-    v2_multi_payload = _lp(two_signers_plus_junk)
+    # 12b. Eleven valid V2 signer framing entries followed by truncated 3-byte 12th signer garbage:
+    #      early exit on signer #11 (> _MAX_V2_SIGNERS=10) yields ambiguous_multiple_signers.
+    eleven_signers_plus_junk = (
+        b"".join(_lp(f"signer-{i}-body".encode("ascii")) for i in range(11))
+        + b"\x01\x02\x03"
+    )
+    v2_multi_payload = _lp(eleven_signers_plus_junk)
     multi_pair = struct.pack("<QI", 4 + len(v2_multi_payload), _APK_SIG_V2_BLOCK_ID) + v2_multi_payload
     multi_sz = len(multi_pair) + 24
     multi_sig_block = (
@@ -1625,3 +1629,768 @@ def test_devin_review_pr337_regressions(tmp_path: Path, monkeypatch: pytest.Monk
     multi_apk = tmp_path / "multi_signer_early_exit.apk"
     multi_apk.write_bytes(sec1 + multi_sig_block + sec2 + bytes(eocd_multi))
     assert verify_apk_v2_v3_signature(multi_apk).reason_code == "ambiguous_multiple_signers"
+
+
+def _build_binary_axml(
+    *,
+    root_tag: str = "manifest",
+    attrs: list[tuple[int, str, str | None, int, str | None]] | None = None,
+    utf16: bool = False,
+    include_resource_map: bool = True,
+    include_namespaces: bool = True,
+) -> bytes:
+    """Build a synthetic Android binary AXML payload for P1-4 parser testing.
+
+    Each item in ``attrs`` is ``(ns_idx, name, raw_str_or_none, val_type, typed_str_or_none)``.
+    """
+    pool_strings: list[str] = []
+
+    def _intern(s: str | None) -> int:
+        if s is None:
+            return 0xFFFFFFFF
+        if s not in pool_strings:
+            pool_strings.append(s)
+        return pool_strings.index(s)
+
+    root_name_idx = _intern(root_tag)
+    ns_pfx_idx = _intern("android") if include_namespaces else 0xFFFFFFFF
+    ns_uri_idx = _intern("http://schemas.android.com/apk/res/android") if include_namespaces else 0xFFFFFFFF
+
+    encoded_attrs: list[tuple[int, int, int, int, int]] = []
+    for ns_idx, a_name, raw_s, v_type, typed_s in attrs or []:
+        name_idx = _intern(a_name)
+        raw_idx = _intern(raw_s)
+        data_idx = _intern(typed_s) if v_type == 0x03 else 0
+        encoded_attrs.append((ns_idx, name_idx, raw_idx, v_type, data_idx))
+
+    sdata = bytearray()
+    offsets: list[int] = []
+    for s in pool_strings:
+        offsets.append(len(sdata))
+        if utf16:
+            b = s.encode("utf-16-le")
+            sdata += struct.pack("<H", len(s)) + b + b"\x00\x00"
+        else:
+            b = s.encode("utf-8")
+            sdata += bytes([len(s) & 0x7F, len(b) & 0x7F]) + b + b"\x00"
+    while len(sdata) % 4:
+        sdata += b"\x00"
+
+    sc = len(pool_strings)
+    strings_start = 28 + 4 * sc
+    flags = 0 if utf16 else 0x100
+    sp_fields = struct.pack("<IIIII", sc, 0, flags, strings_start, 0)
+    sp_offsets = b"".join(struct.pack("<I", o) for o in offsets)
+    sp_payload = sp_fields + sp_offsets + bytes(sdata)
+    sp_chunk = struct.pack("<HHI", 0x0001, 28, 8 + len(sp_payload)) + sp_payload
+
+    chunks = bytearray(sp_chunk)
+    if include_resource_map:
+        chunks += struct.pack("<HHII", 0x0180, 8, 12, 0x0101021B)
+    if include_namespaces:
+        chunks += struct.pack("<HHIIII", 0x0100, 16, 24, 1, 0xFFFFFFFF, ns_pfx_idx)
+        chunks += struct.pack("<I", ns_uri_idx)
+
+    attr_bytes = b"".join(
+        struct.pack("<IIIHBBI", ns_idx, name_idx, raw_idx, 8, 0, v_type, data_idx)
+        for ns_idx, name_idx, raw_idx, v_type, data_idx in encoded_attrs
+    )
+    se_size = 16 + 20 + len(attr_bytes)
+    node = struct.pack("<HHIII", 0x0102, 16, se_size, 1, 0xFFFFFFFF)
+    attr_ext = struct.pack("<IIHHHHHH", 0xFFFFFFFF, root_name_idx, 20, 20, len(encoded_attrs), 0, 0, 0)
+    chunks += node + attr_ext + attr_bytes
+    return struct.pack("<HHI", 0x0003, 8, 8 + len(chunks)) + bytes(chunks)
+
+
+def _sign_bytes_for_algo(key: Any, algo_id: int, data: bytes) -> bytes:
+    if algo_id == 0x0101:
+        return key.sign(
+            data,
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32),
+            hashes.SHA256(),
+        )
+    if algo_id == 0x0102:
+        return key.sign(
+            data,
+            padding.PSS(mgf=padding.MGF1(hashes.SHA512()), salt_length=64),
+            hashes.SHA512(),
+        )
+    if algo_id in (0x0103, 0x0421):
+        return key.sign(data, padding.PKCS1v15(), hashes.SHA256())
+    if algo_id in (0x0201, 0x0423):
+        return key.sign(data, ec.ECDSA(hashes.SHA256()))
+    raise ValueError(f"unsupported algo {algo_id:#x}")
+
+
+def _verity_sha256_digest(sections: list[bytes]) -> bytes:
+    stream = b"".join(sections)
+    total_len = len(stream)
+    rem = len(stream) % 4096
+    padded = stream + (b"\x00" * (4096 - rem) if rem else b"")
+    if not padded:
+        padded = b"\x00" * 4096
+    salt = b"\x00" * 8
+    level = b"".join(
+        hashlib.sha256(salt + padded[i : i + 4096]).digest()
+        for i in range(0, len(padded), 4096)
+    )
+    while len(level) > 32:
+        lrem = len(level) % 4096
+        if lrem:
+            level += b"\x00" * (4096 - lrem)
+        level = b"".join(
+            hashlib.sha256(salt + level[i : i + 4096]).digest()
+            for i in range(0, len(level), 4096)
+        )
+    return level + struct.pack("<Q", total_len)
+
+
+def _merkle_digest(hash_name: str, sections: list[bytes]) -> bytes:
+    chunk_digests: list[bytes] = []
+    for sec in sections:
+        pos = 0
+        while pos < len(sec):
+            chunk = sec[pos : pos + 1024 * 1024]
+            h = hashlib.new(hash_name)
+            h.update(b"\xa5" + struct.pack("<I", len(chunk)) + chunk)
+            chunk_digests.append(h.digest())
+            pos += 1024 * 1024
+    top = hashlib.new(hash_name)
+    top.update(b"\x5a" + struct.pack("<I", len(chunk_digests)) + b"".join(chunk_digests))
+    return top.digest()
+
+
+def _build_custom_v2_apk(
+    unsigned_zip: bytes,
+    signers: list[dict[str, Any]],
+    *,
+    extra_pairs: Sequence[tuple[int, bytes]] = (),
+    scheme_block_id: int = _APK_SIG_V2_BLOCK_ID,
+    is_v3: bool = False,
+) -> bytes:
+    eocd_pos = unsigned_zip.rfind(b"PK\x05\x06")
+    assert eocd_pos > 0
+    _d1, _d2, _e1, _e2, _cd_size, cd_offset = struct.unpack_from("<HHHHII", unsigned_zip, eocd_pos + 4)
+    sec1 = unsigned_zip[:cd_offset]
+    sec2 = unsigned_zip[cd_offset:eocd_pos]
+    eocd = bytearray(unsigned_zip[eocd_pos:])
+    d256 = _merkle_digest("sha256", [sec1, sec2, bytes(eocd)])
+    d512 = _merkle_digest("sha512", [sec1, sec2, bytes(eocd)])
+    dverity = _verity_sha256_digest([sec1, sec2, bytes(eocd)])
+
+    signer_blobs: list[bytes] = []
+    for spec in signers:
+        key = spec["key"]
+        cert_der = spec["cert_der"]
+        algos: list[int] = spec["algos"]
+        tamper_sig_algo: int | None = spec.get("tamper_sig_algo")
+        tamper_digest_algo: int | None = spec.get("tamper_digest_algo")
+        attr_count: int = spec.get("attr_count", 0)
+
+        digest_items = bytearray()
+        for aid in algos:
+            if aid in (0x0102, 0x0104, 0x0202):
+                d = d512
+            elif aid in (0x0421, 0x0423, 0x0425):
+                d = dverity
+            else:
+                d = d256
+            if tamper_digest_algo == aid:
+                d = bytes([d[0] ^ 0xFF]) + d[1:]
+            digest_items += _lp(struct.pack("<I", aid) + _lp(d))
+
+        attrs_blob = bytearray()
+        for idx in range(attr_count):
+            attrs_blob += _lp(struct.pack("<II", 0x12340000 + idx, idx))
+
+        digests = _lp(bytes(digest_items))
+        certs = _lp(_lp(cert_der))
+        attrs = _lp(bytes(attrs_blob))
+        if is_v3:
+            sd = digests + certs + struct.pack("<II", 28, 36) + attrs
+        else:
+            sd = digests + certs + attrs + b"\x00\x00\x00\x00"
+
+        sig_items = bytearray()
+        for aid in algos:
+            sb = _sign_bytes_for_algo(key, aid, sd)
+            if tamper_sig_algo == aid:
+                sb = bytes([sb[0] ^ 0xFF]) + sb[1:]
+            sig_items += _lp(struct.pack("<I", aid) + _lp(sb))
+
+        pub_spki = spec.get(
+            "pub_spki",
+            key.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            ),
+        )
+        if is_v3:
+            signer = _lp(sd) + struct.pack("<II", 28, 36) + _lp(bytes(sig_items)) + _lp(pub_spki)
+        else:
+            signer = _lp(sd) + _lp(bytes(sig_items)) + _lp(pub_spki)
+        signer_blobs.append(_lp(signer))
+
+    scheme_payload = _lp(b"".join(signer_blobs))
+    pairs = bytearray()
+    for pid, pval in extra_pairs:
+        pairs += struct.pack("<QI", 4 + len(pval), pid) + pval
+    pairs += struct.pack("<QI", 4 + len(scheme_payload), scheme_block_id) + scheme_payload
+
+    block_size = len(pairs) + 24
+    signing_block = (
+        struct.pack("<Q", block_size)
+        + bytes(pairs)
+        + struct.pack("<Q", block_size)
+        + _APK_SIG_BLOCK_MAGIC
+    )
+    struct.pack_into("<I", eocd, 16, cd_offset + len(signing_block))
+    return sec1 + signing_block + sec2 + bytes(eocd)
+
+
+def test_p0_7_receipt_post_init_and_layer2_pinned_mismatch_blocked() -> None:
+    from fxapk.core.sideload_trust import InstallSourceReceipt
+
+    sha = hashlib.sha256(b"p0-7-sample").hexdigest()
+    valid_kwargs: dict[str, Any] = {
+        "schema_version": INSTALL_SOURCE_RECEIPT_SCHEMA,
+        "sample_sha256": sha,
+        "package_name": "com.example.pinned.oa",
+        "initiating_package_name": "com.huawei.appmarket",
+        "installing_package_name": "com.huawei.appmarket",
+        "originating_package_name": None,
+        "package_source": "PACKAGE_SOURCE_STORE",
+        "collector_attestation": "trusted_ondevice_agent",
+        "capture_session_id": "sess-p07-0001",
+        "install_update_time_ms": 1_700_000_000_000,
+        "captured_at_ms": 1_700_000_005_000,
+    }
+    assert InstallSourceReceipt(**valid_kwargs).package_name == "com.example.pinned.oa"
+
+    for bad_patch in (
+        {"collector_attestation": "forged_agent"},
+        {"sample_sha256": sha.upper()},
+        {"sample_sha256": "not-hex"},
+        {"package_name": "   "},
+        {"install_update_time_ms": True},
+        {"captured_at_ms": 1_700_000_000_000 - 1},
+        {"captured_at_ms": 10_000_000_000_000},
+    ):
+        with pytest.raises(InstallSourceReceiptError):
+            InstallSourceReceipt(**{**valid_kwargs, **bad_patch})
+
+    pin_sha = hashlib.sha256(b"pinned-cert").hexdigest()
+    other_sha = hashlib.sha256(b"other-cert").hexdigest()
+    baseline = load_trusted_signer_baseline(_pinned_baseline("com.example.pinned.oa", pin_sha))
+    receipt = parse_install_source_receipt(valid_kwargs)
+    sess_ctx = {
+        "capture_session_id": "sess-p07-0001",
+        "install_update_time_ms": 1_700_000_000_000,
+        "captured_at_ms": 1_700_000_006_000,
+    }
+
+    # Omitting --apk with mismatched meta.sign_sha256 must NOT grant Layer-2 exemption.
+    d_bad_pin = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.example.pinned.oa",
+            "meta": {
+                "package_name": "com.example.pinned.oa",
+                "sample_sha256": sha,
+                "sign_sha256": other_sha,
+            },
+            "install_capture_context": sess_ctx,
+            "findings": [],
+        },
+        baseline=baseline,
+        install_source_receipt=receipt,
+        allow_install_source_exemption=True,
+    )
+    assert d_bad_pin.exempt is False
+    assert d_bad_pin.static_cert_review_needed is True
+
+    # Omitting --apk AND omitting meta.sign_sha256 on a pinned vendor also blocks Layer-2 exemption.
+    d_missing_pin = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.example.pinned.oa",
+            "meta": {"package_name": "com.example.pinned.oa", "sample_sha256": sha},
+            "install_capture_context": sess_ctx,
+            "findings": [],
+        },
+        baseline=baseline,
+        install_source_receipt=receipt,
+        allow_install_source_exemption=True,
+    )
+    assert d_missing_pin.exempt is False
+
+    # Matching meta.sign_sha256 with clean pinned report allows Layer-2 store exemption.
+    d_good_pin = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.example.pinned.oa",
+            "meta": {
+                "package_name": "com.example.pinned.oa",
+                "sample_sha256": sha,
+                "sign_sha256": pin_sha,
+            },
+            "install_capture_context": sess_ctx,
+            "findings": [],
+        },
+        baseline=baseline,
+        install_source_receipt=receipt,
+        allow_install_source_exemption=True,
+    )
+    assert d_good_pin.exempt is True
+    assert d_good_pin.exemption_basis == "trusted_install_source_receipt"
+
+
+def test_p1_1_non_utf8_dn_debug_cert_and_invalid_x509_version_no_crash(tmp_path: Path) -> None:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = dt.datetime.now(dt.timezone.utc)
+    dn = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Android Debug XX")])
+    base_cert = (
+        x509.CertificateBuilder()
+        .subject_name(dn)
+        .issuer_name(dn)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=365))
+        .sign(key, hashes.SHA256())
+    )
+    base_der = base_cert.public_bytes(serialization.Encoding.DER)
+    tbs = base_cert.tbs_certificate_bytes
+    patched_tbs = tbs.replace(b"Android Debug XX", b"Android Debug \xff\xfe")
+    patched_sig = key.sign(patched_tbs, padding.PKCS1v15(), hashes.SHA256())
+    non_utf8_der = base_der.replace(tbs, patched_tbs).replace(base_cert.signature, patched_sig)
+    loaded = x509.load_der_x509_certificate(non_utf8_der)
+    assert loaded.public_bytes(serialization.Encoding.DER) == non_utf8_der
+
+    unsigned = _build_unsigned_zip("com.example.nonutf8")
+    signed = _sign_zip_v2_v3(unsigned, key, non_utf8_der, include_v2=True)
+    apk_path = tmp_path / "non_utf8_debug.apk"
+    apk_path.write_bytes(signed)
+    ver = verify_apk_v2_v3_signature(apk_path)
+    assert ver.verified is True
+    assert ver.is_debug_cert is True
+
+    # Invalid X.509 version (v10 instead of v3) inside tbsCertificate raises InvalidVersion
+    # inside cryptography, which MUST be caught as public_key_mismatch instead of escaping.
+    ver_idx = tbs.index(b"\xa0\x03\x02\x01\x02")
+    bad_ver_tbs = tbs[: ver_idx + 4] + b"\x09" + tbs[ver_idx + 5 :]
+    bad_ver_sig = key.sign(bad_ver_tbs, padding.PKCS1v15(), hashes.SHA256())
+    bad_ver_der = base_der.replace(tbs, bad_ver_tbs).replace(base_cert.signature, bad_ver_sig)
+    bad_ver_apk = tmp_path / "invalid_x509_ver.apk"
+    bad_ver_apk.write_bytes(_sign_zip_v2_v3(unsigned, key, bad_ver_der, include_v2=True))
+    ver_bad = verify_apk_v2_v3_signature(bad_ver_apk)
+    assert ver_bad.verified is False
+    assert ver_bad.reason_code == "public_key_mismatch"
+
+
+def test_p1_2_multi_signer_v2_standalone_v3_sdk36_pair_caps_and_op_gap_review(
+    tmp_path: Path,
+) -> None:
+    k1, c1, sha1 = _make_key_and_cert(kind="rsa", common_name="Signer One")
+    k2, c2, sha2 = _make_key_and_cert(kind="ecdsa", common_name="Signer Two")
+    _k3, _c3, sha3 = _make_key_and_cert(kind="rsa", common_name="Other Pin")
+    pkg = "com.example.multi.v2"
+    unsigned = _build_unsigned_zip(pkg)
+
+    # 1. Valid 2-signer V2 APK verifies both signers and aggregates all_verified_signer_sha256s.
+    dual_bytes = _build_custom_v2_apk(
+        unsigned,
+        [{"key": k1, "cert_der": c1, "algos": [0x0101]}, {"key": k2, "cert_der": c2, "algos": [0x0201]}],
+    )
+    dual_apk = tmp_path / "dual_v2.apk"
+    dual_apk.write_bytes(dual_bytes)
+    dual_ver = verify_apk_v2_v3_signature(dual_apk)
+    assert dual_ver.verified is True
+    assert dual_ver.verified_schemes == ("v2",)
+    assert dual_ver.signer_cert_sha256 == sha1
+    assert dual_ver.all_verified_signer_sha256s == (sha1, sha2)
+    dual_sha = hashlib.sha256(dual_bytes).hexdigest()
+
+    # Baseline pinning BOTH signers grants Layer-1 exemption.
+    both_bl = load_trusted_signer_baseline(
+        seal_trusted_signer_baseline(
+            {
+                "schema_version": TRUSTED_BASELINE_SCHEMA,
+                "model_scope": MODEL_SCOPE_POLICY,
+                "entries": [
+                    {
+                        "vendor_id": "dual_vendor",
+                        "display_name": "Dual Vendor",
+                        "package_names": [pkg],
+                        "package_prefixes": [],
+                        "trusted_cert_sha256s": [sha1, sha2],
+                        "verification_status": "verified_signer_pin",
+                    }
+                ],
+            }
+        )
+    )
+    rep_dual = {"package_name": pkg, "meta": {"package_name": pkg, "sample_sha256": dual_sha}, "findings": []}
+    d_both = evaluate_sideload_trust(apk_report=rep_dual, sig_verification=dual_ver, baseline=both_bl)
+    assert d_both.exempt is True
+    assert d_both.matched_baseline_cert_sha256s == tuple(sorted([sha1, sha2]))
+
+    # Partial overlap (only sha1 pinned, sha2 untrusted) denies exemption & flags static review.
+    partial_bl = load_trusted_signer_baseline(_pinned_baseline(pkg, sha1))
+    d_partial = evaluate_sideload_trust(
+        apk_report=rep_dual, sig_verification=dual_ver, baseline=partial_bl
+    )
+    assert d_partial.exempt is False
+    assert d_partial.impersonation_cert_mismatch is False
+    assert d_partial.static_cert_review_needed is True
+    assert d_partial.static_cert_review_reason == "partial_multi_signer_pin_mismatch"
+
+    # Zero overlap flags impersonation pinned_signer_mismatch.
+    none_bl = load_trusted_signer_baseline(_pinned_baseline(pkg, sha3))
+    d_none = evaluate_sideload_trust(apk_report=rep_dual, sig_verification=dual_ver, baseline=none_bl)
+    assert d_none.exempt is False
+    assert d_none.impersonation_cert_mismatch is True
+    assert d_none.mismatch_reason == "pinned_signer_mismatch"
+
+    # Tampered 2nd signer signature fails immediately.
+    bad_2nd = _build_custom_v2_apk(
+        unsigned,
+        [
+            {"key": k1, "cert_der": c1, "algos": [0x0101]},
+            {"key": k2, "cert_der": c2, "algos": [0x0201], "tamper_sig_algo": 0x0201},
+        ],
+    )
+    bad_2nd_apk = tmp_path / "bad_2nd_v2.apk"
+    bad_2nd_apk.write_bytes(bad_2nd)
+    assert verify_apk_v2_v3_signature(bad_2nd_apk).reason_code == "signature_invalid"
+
+    # V3 still strictly rejects 2 signers.
+    dual_v3 = _build_custom_v2_apk(
+        unsigned,
+        [{"key": k1, "cert_der": c1, "algos": [0x0101]}, {"key": k2, "cert_der": c2, "algos": [0x0201]}],
+        scheme_block_id=_APK_SIG_V3_BLOCK_ID,
+        is_v3=True,
+    )
+    dual_v3_apk = tmp_path / "dual_v3.apk"
+    dual_v3_apk.write_bytes(dual_v3)
+    assert verify_apk_v2_v3_signature(dual_v3_apk).reason_code == "ambiguous_multiple_signers"
+
+    # 2. Standalone V3 with max_sdk=36 (no V3.1, no 0x559F8B02) is accepted; max_sdk=32 rejected.
+    v3_36_apk = tmp_path / "v3_sdk36.apk"
+    v3_36_apk.write_bytes(
+        _sign_zip_v2_v3(unsigned, k1, c1, include_v2=False, include_v3=True, v3_max_sdk=36)
+    )
+    ver_36 = verify_apk_v2_v3_signature(v3_36_apk)
+    assert ver_36.verified is True
+    assert ver_36.verified_schemes == ("v3",)
+
+    # 3. 65 unknown sig-block pairs + 256 additional attrs pass; 257 additional attrs fail.
+    extra_65 = [(0x10000000 + i, b"x") for i in range(65)]
+    pairs65_apk = tmp_path / "pairs65_attrs256.apk"
+    pairs65_apk.write_bytes(
+        _build_custom_v2_apk(
+            unsigned,
+            [{"key": k1, "cert_der": c1, "algos": [0x0101], "attr_count": 256}],
+            extra_pairs=extra_65,
+        )
+    )
+    assert verify_apk_v2_v3_signature(pairs65_apk).verified is True
+
+    attrs257_apk = tmp_path / "attrs257.apk"
+    attrs257_apk.write_bytes(
+        _build_custom_v2_apk(
+            unsigned,
+            [{"key": k1, "cert_der": c1, "algos": [0x0101], "attr_count": 257}],
+        )
+    )
+    assert verify_apk_v2_v3_signature(attrs257_apk).reason_code == "signing_block_budget_exceeded"
+
+    # 4. Operational gap never silences report cues, and surfaces signature_verifier_gap:<reason>.
+    gap_sig = ApkSignatureVerification(False, (), None, False, None, sha1, "size_exceeded")
+    d_pin_gap_cue = evaluate_sideload_trust(
+        apk_report={
+            "package_name": pkg,
+            "meta": {"package_name": pkg, "sample_sha256": sha1, "sign_sha256": sha2},
+            "findings": [],
+        },
+        sig_verification=gap_sig,
+        baseline=partial_bl,
+    )
+    assert d_pin_gap_cue.static_cert_review_needed is True
+    assert d_pin_gap_cue.static_cert_review_reason == "unverified_report_signer_mismatch"
+
+    d_pin_gap_clean = evaluate_sideload_trust(
+        apk_report={"package_name": pkg, "meta": {"package_name": pkg, "sample_sha256": sha1}, "findings": []},
+        sig_verification=gap_sig,
+        baseline=partial_bl,
+    )
+    assert d_pin_gap_clean.static_cert_review_needed is True
+    assert d_pin_gap_clean.static_cert_review_reason == "signature_verifier_gap:size_exceeded"
+
+    d_watch_gap_cue = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.icbc",
+            "meta": {"package_name": "com.icbc", "sample_sha256": sha1, "certificates": [{"is_debug": True}]},
+            "findings": [{"id": "CERT-DEBUG-0"}],
+        },
+        sig_verification=gap_sig,
+    )
+    assert d_watch_gap_cue.static_cert_review_needed is True
+    assert d_watch_gap_cue.static_cert_review_reason == "unverified_report_debug_certificate"
+
+    d_watch_gap_clean = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.icbc",
+            "meta": {"package_name": "com.icbc", "sample_sha256": sha1},
+            "findings": [],
+        },
+        sig_verification=gap_sig,
+    )
+    assert d_watch_gap_clean.static_cert_review_needed is True
+    assert d_watch_gap_clean.static_cert_review_reason == "signature_verifier_gap:size_exceeded"
+
+
+def test_p1_3_unsigned_bank_with_stuffed_cert_and_case_squatting(tmp_path: Path) -> None:
+    key, cert_der, _cert_sha = _make_key_and_cert(kind="rsa")
+
+    # 1. Unsigned com.icbc with stuffed META-INF/CERT.RSA (cert_count=1, cert_missing=False).
+    unsigned_icbc = _build_unsigned_zip("com.icbc", extra_entries={"META-INF/CERT.RSA": cert_der})
+    icbc_path = tmp_path / "unsigned_icbc_stuffed.apk"
+    icbc_path.write_bytes(unsigned_icbc)
+    d_icbc = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.icbc",
+            "meta": {
+                "package_name": "com.icbc",
+                "sample_sha256": hashlib.sha256(unsigned_icbc).hexdigest(),
+                "cert_count": 1,
+                "certificates": [{"sha256": _cert_sha}],
+            },
+            "findings": [],
+        },
+        apk_path=icbc_path,
+    )
+    assert d_icbc.exempt is False
+    assert d_icbc.impersonation_cert_mismatch is True
+    assert d_icbc.mismatch_reason == "protected_package_missing_v2_v3_signature"
+
+    # 2. Case-squatted com.tencent.MM (against exact baseline entry com.tencent.mm).
+    squat_signed = _sign_zip_v2_v3(_build_unsigned_zip("com.tencent.MM"), key, cert_der)
+    squat_apk = tmp_path / "wechat_squat.apk"
+    squat_apk.write_bytes(squat_signed)
+    d_squat_apk = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.tencent.MM",
+            "meta": {
+                "package_name": "com.tencent.MM",
+                "sample_sha256": hashlib.sha256(squat_signed).hexdigest(),
+            },
+            "findings": [],
+        },
+        apk_path=squat_apk,
+    )
+    assert d_squat_apk.exempt is False
+    assert d_squat_apk.impersonation_cert_mismatch is True
+    assert d_squat_apk.mismatch_reason == "protected_package_case_squatting"
+
+    # Report-only case squatting triggers static_cert_review_needed and blocks Layer-2 exemption.
+    rep_sha = hashlib.sha256(b"squat-report-only").hexdigest()
+    receipt = parse_install_source_receipt(
+        {
+            "schema_version": INSTALL_SOURCE_RECEIPT_SCHEMA,
+            "sample_sha256": rep_sha,
+            "package_name": "com.tencent.MM",
+            "initiating_package_name": "com.huawei.appmarket",
+            "installing_package_name": "com.huawei.appmarket",
+            "originating_package_name": None,
+            "package_source": "PACKAGE_SOURCE_STORE",
+            "collector_attestation": "trusted_ondevice_agent",
+            "capture_session_id": "sess-squat-001",
+            "install_update_time_ms": 1_700_000_000_000,
+            "captured_at_ms": 1_700_000_001_000,
+        }
+    )
+    d_squat_rep = evaluate_sideload_trust(
+        apk_report={
+            "package_name": "com.tencent.MM",
+            "meta": {"package_name": "com.tencent.MM", "sample_sha256": rep_sha},
+            "install_capture_context": {
+                "capture_session_id": "sess-squat-001",
+                "install_update_time_ms": 1_700_000_000_000,
+                "captured_at_ms": 1_700_000_002_000,
+            },
+            "findings": [],
+        },
+        install_source_receipt=receipt,
+        allow_install_source_exemption=True,
+    )
+    assert d_squat_rep.exempt is False
+    assert d_squat_rep.impersonation_cert_mismatch is False
+    assert d_squat_rep.static_cert_review_needed is True
+    assert d_squat_rep.static_cert_review_reason == "protected_package_case_squatting"
+
+
+def test_p1_4_binary_axml_parser_zip_lfh_parity_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    monkeypatch.setitem(sys.modules, "androguard", None)
+    monkeypatch.setitem(sys.modules, "androguard.core", None)
+    monkeypatch.setitem(sys.modules, "androguard.core.axml", None)
+
+    key, cert_der, _cert_sha = _make_key_and_cert(kind="rsa")
+
+    def _zip_with_manifest(manifest_bytes: bytes) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("AndroidManifest.xml", manifest_bytes)
+        return _sign_zip_v2_v3(buf.getvalue(), key, cert_der)
+
+    # 1. Binary AXML (both UTF-8 and UTF-16LE pools) parses cleanly without androguard.
+    for is_utf16 in (False, True):
+        axml_valid = _build_binary_axml(
+            attrs=[(0xFFFFFFFF, "package", "com.example.axml.ok", 0x03, "com.example.axml.ok")],
+            utf16=is_utf16,
+        )
+        p_ok = tmp_path / f"axml_utf16_{is_utf16}.apk"
+        p_ok.write_bytes(_zip_with_manifest(axml_valid))
+        ver = verify_apk_v2_v3_signature(p_ok)
+        assert ver.verified is True
+        assert ver.signed_package_name == "com.example.axml.ok"
+
+    # 2. Duplicate package attributes in binary AXML -> ambiguous_manifest_entries.
+    axml_dup = _build_binary_axml(
+        attrs=[
+            (0xFFFFFFFF, "package", "com.example.first", 0x03, "com.example.first"),
+            (0xFFFFFFFF, "package", "com.example.second", 0x03, "com.example.second"),
+        ]
+    )
+    p_dup = tmp_path / "axml_dup_pkg.apk"
+    p_dup.write_bytes(_zip_with_manifest(axml_dup))
+    ver_dup = verify_apk_v2_v3_signature(p_dup)
+    assert ver_dup.verified is False
+    assert ver_dup.reason_code == "ambiguous_manifest_entries"
+
+    # 3. Disagreeing raw_value and typed_value -> ambiguous_manifest_entries.
+    axml_disagree = _build_binary_axml(
+        attrs=[(0xFFFFFFFF, "package", "com.example.raw", 0x03, "com.example.typed")]
+    )
+    p_disagree = tmp_path / "axml_disagree.apk"
+    p_disagree.write_bytes(_zip_with_manifest(axml_disagree))
+    assert verify_apk_v2_v3_signature(p_disagree).reason_code == "ambiguous_manifest_entries"
+
+    # 4. Missing package in plaintext XML fails closed (never verified=True, signed_package_name=None).
+    p_no_pkg = tmp_path / "xml_no_pkg.apk"
+    p_no_pkg.write_bytes(_zip_with_manifest(b"<manifest><application/></manifest>"))
+    ver_no_pkg = verify_apk_v2_v3_signature(p_no_pkg)
+    assert ver_no_pkg.verified is False
+    assert ver_no_pkg.reason_code == "manifest_unreadable"
+
+    # 5. Re-signed ZIP where Local File Header crc32 mismatches Central Directory -> invalid_zip_structure.
+    base_raw = io.BytesIO()
+    with zipfile.ZipFile(base_raw, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xml", b'<manifest package="com.example.lfh"/>')
+    zip_bytes = bytearray(base_raw.getvalue())
+    assert zip_bytes[:4] == b"PK\x03\x04"
+    l_flags = struct.unpack_from("<H", zip_bytes, 6)[0]
+    assert (l_flags & 0x08) == 0
+    zip_bytes[14] ^= 0xFF
+    lfh_apk = tmp_path / "lfh_mismatch.apk"
+    lfh_apk.write_bytes(_sign_zip_v2_v3(bytes(zip_bytes), key, cert_der))
+    ver_lfh = verify_apk_v2_v3_signature(lfh_apk)
+    assert ver_lfh.verified is False
+    assert ver_lfh.reason_code == "invalid_zip_structure"
+
+
+def test_p2_3_manifest_default_xmlns_dual_prefix_mediaprojection_and_pkg_strip() -> None:
+    xml = (
+        '<manifest xmlns="http://example.com/default" '
+        'xmlns:a="http://schemas.android.com/apk/res/android" '
+        'xmlns:b="http://schemas.android.com/apk/res/android" '
+        'package="  com.alpha.hybrid.loader  ">'
+        "<application>"
+        '<service a:name=".DualPrefix" a:permission="com.decoy.PERM" '
+        'b:permission="android.permission.BIND_VPN_SERVICE" '
+        'b:foregroundServiceType="camera | mediaProjection"/>'
+        "</application>"
+        "</manifest>"
+    )
+    rep = pipeline.run(
+        FakeContext(manifest_xml=xml, package_name="com.alpha.hybrid.loader"),
+        AnalysisConfig(online=False),
+    )
+    assert rep.meta.get("package_name") == "com.alpha.hybrid.loader"
+    assert rep.meta.get("service_capabilities") == ["media_projection_service", "vpn_service"]
+
+
+def test_p2_4_multi_algo_verification_and_verity_precedence(tmp_path: Path) -> None:
+    key, cert_der, _cert_sha = _make_key_and_cert(kind="rsa")
+    unsigned = _build_unsigned_zip("com.example.p24")
+
+    # 1. Dual algorithms (SHA256 + SHA512): both valid passes; tampering SHA256 sig or digest fails.
+    both_ok = _build_custom_v2_apk(unsigned, [{"key": key, "cert_der": cert_der, "algos": [0x0101, 0x0102]}])
+    p_ok = tmp_path / "multi_algo_ok.apk"
+    p_ok.write_bytes(both_ok)
+    assert verify_apk_v2_v3_signature(p_ok).verified is True
+
+    bad_lower_sig = _build_custom_v2_apk(
+        unsigned,
+        [{"key": key, "cert_der": cert_der, "algos": [0x0101, 0x0102], "tamper_sig_algo": 0x0101}],
+    )
+    p_bad_sig = tmp_path / "bad_lower_sig.apk"
+    p_bad_sig.write_bytes(bad_lower_sig)
+    assert verify_apk_v2_v3_signature(p_bad_sig).reason_code == "signature_invalid"
+
+    bad_lower_dig = _build_custom_v2_apk(
+        unsigned,
+        [{"key": key, "cert_der": cert_der, "algos": [0x0101, 0x0102], "tamper_digest_algo": 0x0101}],
+    )
+    p_bad_dig = tmp_path / "bad_lower_dig.apk"
+    p_bad_dig.write_bytes(bad_lower_dig)
+    assert verify_apk_v2_v3_signature(p_bad_dig).reason_code == "content_digest_mismatch"
+
+    # 1b. Equal-tier wire-order algorithms (0x0103 PKCS1-SHA256 + 0x0101 PSS-SHA256):
+    #     both must verify, so tampering either invalidates verification.
+    equal_tier_ok = _build_custom_v2_apk(
+        unsigned, [{"key": key, "cert_der": cert_der, "algos": [0x0103, 0x0101]}]
+    )
+    p_eq_ok = tmp_path / "equal_tier_ok.apk"
+    p_eq_ok.write_bytes(equal_tier_ok)
+    assert verify_apk_v2_v3_signature(p_eq_ok).verified is True
+
+    equal_tier_bad_second = _build_custom_v2_apk(
+        unsigned,
+        [{"key": key, "cert_der": cert_der, "algos": [0x0103, 0x0101], "tamper_sig_algo": 0x0101}],
+    )
+    p_eq_bad = tmp_path / "equal_tier_bad.apk"
+    p_eq_bad.write_bytes(equal_tier_bad_second)
+    assert verify_apk_v2_v3_signature(p_eq_bad).reason_code == "signature_invalid"
+
+    # 2. AOSP default Verity + CHUNKED_SHA256 (0x0103 + 0x0421): cryptographically verified!
+    #    Tampering with either the 0x0421 Verity digest or 0x0421 signature MUST fail closed.
+    verity_tier1 = _build_custom_v2_apk(
+        unsigned, [{"key": key, "cert_der": cert_der, "algos": [0x0103, 0x0421]}]
+    )
+    p_vt1 = tmp_path / "verity_tier1.apk"
+    p_vt1.write_bytes(verity_tier1)
+    assert verify_apk_v2_v3_signature(p_vt1).verified is True
+
+    verity_bad_digest = _build_custom_v2_apk(
+        unsigned,
+        [{"key": key, "cert_der": cert_der, "algos": [0x0103, 0x0421], "tamper_digest_algo": 0x0421}],
+    )
+    p_vbd = tmp_path / "verity_bad_digest.apk"
+    p_vbd.write_bytes(verity_bad_digest)
+    assert verify_apk_v2_v3_signature(p_vbd).reason_code == "content_digest_mismatch"
+
+    verity_bad_sig = _build_custom_v2_apk(
+        unsigned,
+        [{"key": key, "cert_der": cert_der, "algos": [0x0103, 0x0421], "tamper_sig_algo": 0x0421}],
+    )
+    p_vbs = tmp_path / "verity_bad_sig.apk"
+    p_vbs.write_bytes(verity_bad_sig)
+    assert verify_apk_v2_v3_signature(p_vbs).reason_code == "signature_invalid"
+
+    verity_tier3 = _build_custom_v2_apk(
+        unsigned, [{"key": key, "cert_der": cert_der, "algos": [0x0102, 0x0421]}]
+    )
+    p_vt3 = tmp_path / "verity_tier3.apk"
+    p_vt3.write_bytes(verity_tier3)
+    assert verify_apk_v2_v3_signature(p_vt3).verified is True

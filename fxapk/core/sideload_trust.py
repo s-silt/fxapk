@@ -97,6 +97,7 @@ _CRYPTO_TAMPER_REASONS: frozenset[str] = frozenset(
         "digest_algorithm_mismatch",
         "invalid_signing_block",
         "invalid_zip_eocd",
+        "invalid_zip_structure",
         "ambiguous_manifest_entries",
     }
 )
@@ -232,6 +233,33 @@ class InstallSourceReceipt:
     capture_session_id: str
     install_update_time_ms: int
     captured_at_ms: int
+
+    def __post_init__(self) -> None:
+        _check_receipt(
+            self.collector_attestation == "trusted_ondevice_agent",
+            "untrusted_collector_attestation",
+        )
+        _check_receipt(
+            isinstance(self.sample_sha256, str)
+            and _HEX64_RE.fullmatch(self.sample_sha256) is not None,
+            "invalid_sample_sha256",
+        )
+        _check_receipt(
+            isinstance(self.package_name, str)
+            and bool(self.package_name.strip())
+            and self.package_name == self.package_name.strip(),
+            "invalid_package_name",
+        )
+        _check_receipt(
+            type(self.install_update_time_ms) is int
+            and 1 <= self.install_update_time_ms <= _MAX_EPOCH_MS,
+            "invalid_install_update_time_ms",
+        )
+        _check_receipt(
+            type(self.captured_at_ms) is int
+            and self.install_update_time_ms <= self.captured_at_ms <= _MAX_EPOCH_MS,
+            "invalid_captured_at_ms",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -663,6 +691,7 @@ def evaluate_sideload_trust(
 
     matched_entry = loaded_baseline.match_package(effective_pkg, exact_case=True)
     exact_case_matched = matched_entry is not None and not report_pkg_conflict
+    matched_via_exact_case = matched_entry is not None
 
     # Inspect all package-name claims (meta, top-level, SHA-bound verified manifest) for
     # impersonation detection, never using an unbound APK's manifest package claim.
@@ -681,12 +710,14 @@ def evaluate_sideload_trust(
             if cand:
                 matched_entry = loaded_baseline.match_package(cand, exact_case=True)
                 if matched_entry is not None:
+                    matched_via_exact_case = True
                     break
         if matched_entry is None:
             for cand in candidate_pkgs:
                 if cand:
                     matched_entry = loaded_baseline.match_package(cand, exact_case=False)
                     if matched_entry is not None:
+                        matched_via_exact_case = False
                         break
 
     matched_vendor_id = matched_entry.vendor_id if matched_entry is not None else None
@@ -720,11 +751,6 @@ def evaluate_sideload_trust(
                 )
             )
         )
-        if sig_verified and not report_apk_mismatch:
-            matched_baseline_certs = tuple(
-                sorted(verified_signer_set & matched_entry.trusted_cert_sha256s)
-            )
-        sig_signer_hits_pin = bool(matched_baseline_certs)
         any_sig_signers = (
             frozenset(
                 s
@@ -734,7 +760,48 @@ def evaluate_sideload_trust(
             if sig_bound and sig is not None and sig.verified
             else frozenset()
         )
-        if matched_entry.verification_status == "verified_signer_pin":
+        is_multi_v2 = (
+            sig_bound
+            and sig is not None
+            and sig.verified
+            and sig.verified_schemes == ("v2",)
+            and len(any_sig_signers) > 1
+        )
+        partial_multi_v2_mismatch = (
+            is_multi_v2
+            and bool(any_sig_signers & matched_entry.trusted_cert_sha256s)
+            and not (any_sig_signers <= matched_entry.trusted_cert_sha256s)
+        )
+        if sig_verified and not report_apk_mismatch:
+            matched_baseline_certs = tuple(
+                sorted(verified_signer_set & matched_entry.trusted_cert_sha256s)
+            )
+        sig_signer_hits_pin = bool(matched_baseline_certs) and not partial_multi_v2_mismatch
+
+        if not matched_via_exact_case:
+            if (
+                sig_bound
+                and sig is not None
+                and not sig.verified
+                and sig.reason_code in _CRYPTO_TAMPER_REASONS
+            ):
+                impersonation_mismatch = True
+                mismatch_reason = (
+                    "pinned_package_signature_invalid"
+                    if matched_entry.verification_status == "verified_signer_pin"
+                    else "protected_package_signature_invalid"
+                )
+            elif (
+                sig_bound
+                and sig is not None
+                and (sig.verified or sig_affirmatively_unsigned)
+            ):
+                impersonation_mismatch = True
+                mismatch_reason = "protected_package_case_squatting"
+            else:
+                static_cert_review_needed = True
+                static_cert_review_reason = "protected_package_case_squatting"
+        elif matched_entry.verification_status == "verified_signer_pin":
             if (
                 exact_case_matched
                 and not report_apk_mismatch
@@ -757,17 +824,22 @@ def evaluate_sideload_trust(
             ):
                 impersonation_mismatch = True
                 mismatch_reason = "pinned_signer_mismatch"
-            elif sig_bound and sig is not None and not sig.verified:
+            elif sig_bound and sig is not None and sig.verified and partial_multi_v2_mismatch:
+                static_cert_review_needed = True
+                static_cert_review_reason = "partial_multi_signer_pin_mismatch"
+            elif (
+                sig_bound
+                and sig is not None
+                and not sig.verified
+                and sig.reason_code in (_CRYPTO_TAMPER_REASONS | _MISSING_MODERN_SIG_REASONS)
+            ):
                 if sig.reason_code in _CRYPTO_TAMPER_REASONS:
                     impersonation_mismatch = True
                     mismatch_reason = "pinned_package_signature_invalid"
                 elif sig.reason_code in _MISSING_MODERN_SIG_REASONS:
                     impersonation_mismatch = True
                     mismatch_reason = "pinned_package_missing_v2_v3_signature"
-            elif (
-                not (sig_bound and sig is not None and sig.verified)
-                and not sig_operational_gap
-            ):
+            elif not (sig_bound and sig is not None and sig.verified):
                 if (
                     unverified_sign_sha is not None
                     and unverified_sign_sha not in matched_entry.trusted_cert_sha256s
@@ -795,19 +867,28 @@ def evaluate_sideload_trust(
             ):
                 impersonation_mismatch = True
                 mismatch_reason = "protected_package_signature_invalid"
-            elif sig_bound and sig is not None and (
-                (sig.verified and verified_debug_cert)
-                or (cert_missing and sig_affirmatively_unsigned)
-            ):
+            elif sig_affirmatively_unsigned:
+                impersonation_mismatch = True
+                mismatch_reason = "protected_package_missing_v2_v3_signature"
+            elif sig_bound and sig is not None and sig.verified and verified_debug_cert:
                 impersonation_mismatch = True
                 mismatch_reason = "protected_package_cert_anomaly"
             elif (
                 not (sig_bound and sig is not None and sig.verified)
-                and not sig_operational_gap
                 and report_is_debug
             ):
                 static_cert_review_needed = True
                 static_cert_review_reason = "unverified_report_debug_certificate"
+
+        if (
+            sig_operational_gap
+            and sig is not None
+            and not exempt
+            and not impersonation_mismatch
+            and not static_cert_review_needed
+        ):
+            static_cert_review_needed = True
+            static_cert_review_reason = f"signature_verifier_gap:{sig.reason_code}"
 
     # Layer 2: Explicit caller/on-device InstallSourceInfo receipt (default disabled).
     channel_class = "sideload_in_scope"
@@ -868,9 +949,19 @@ def evaluate_sideload_trust(
             channel_class = "browser_or_social_sideload"
         elif store_chain_verified:
             channel_class = "official_store_receipt"
+            pinned_vendor_ok = (
+                matched_entry is None
+                or matched_entry.verification_status != "verified_signer_pin"
+                or sig_verified
+                or (
+                    unverified_sign_sha is not None
+                    and unverified_sign_sha in matched_entry.trusted_cert_sha256s
+                )
+            )
             if (
                 allow_install_source_exemption
                 and not impersonation_mismatch
+                and not static_cert_review_needed
                 and not exempt
                 and not report_is_debug
                 and not verified_debug_cert
@@ -878,6 +969,7 @@ def evaluate_sideload_trust(
                 and not cert_missing
                 and not report_apk_mismatch
                 and (sig is None or sig_verified)
+                and pinned_vendor_ok
             ):
                 exempt = True
                 exemption_basis = "trusted_install_source_receipt"
