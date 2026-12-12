@@ -408,7 +408,28 @@ def test_receipt_failure_rolls_back_requests(ledger_file, tmp_path, monkeypatch)
     assert not (tmp_path / "requests.jsonl.receipt.json").exists()
 
 
-def test_pair_failure_rolls_back_published_sidecar(ledger_file, tmp_path, monkeypatch):
+def test_missing_requests_during_rollback_preserves_receipt_error(tmp_path, monkeypatch):
+    out = tmp_path / "requests.jsonl"
+    failure = OSError("simulated receipt failure")
+    real_create = reanalysis_cli.atomic_create_bytes
+
+    def _receipt_fails(path, data):
+        if path == out:
+            return real_create(path, data)
+        out.unlink()  # 回滚前已由其他进程删除
+        raise failure
+
+    monkeypatch.setattr(reanalysis_cli, "atomic_create_bytes", _receipt_fails)
+    with pytest.raises(OSError) as raised:
+        reanalysis_cli._publish_pair(out, tmp_path / "receipt.json", b"", b"{}")
+    assert raised.value is failure
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("already_removed", [False, True])
+def test_pair_failure_rolls_back_published_sidecar(
+    ledger_file, tmp_path, monkeypatch, already_removed
+):
     # codex 复审：--ledger-out 的 sidecar 先落盘，双文件失败时不得留孤儿。
     monkeypatch.setattr(
         reanalysis_cli,
@@ -417,16 +438,24 @@ def test_pair_failure_rolls_back_published_sidecar(ledger_file, tmp_path, monkey
     )
     real_create = reanalysis_cli.atomic_create_bytes
 
+    sidecar_dir = tmp_path / "sidecars"
+    removed = []
+
     def _requests_fail(path, data):
         if str(path).endswith("requests.jsonl"):
+            if already_removed:
+                (sidecar,) = sidecar_dir.iterdir()
+                sidecar.unlink()
+                removed.append(sidecar)
             raise OSError("simulated requests failure")
         return real_create(path, data)
 
     monkeypatch.setattr(reanalysis_cli, "atomic_create_bytes", _requests_fail)
-    sidecar_dir = tmp_path / "sidecars"
     out = tmp_path / "requests.jsonl"
     result = _invoke(ledger_file, out, "--ledger-out", str(sidecar_dir))
-    assert result.exit_code != 0
+    assert bool(removed) == already_removed
+    assert result.exit_code == 2
+    assert "reanalysis_projection_failed" in result.stderr
     assert not out.exists()
     assert not sidecar_dir.exists() or not any(sidecar_dir.iterdir())
 

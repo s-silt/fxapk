@@ -7,10 +7,6 @@
     "★不要为了变绿无脑重生成：新增项应改成留日志或返回失败状态。"
   ],
   "entries": {
-    "fxapk/analyzers/api_surface.py::ApiSurfaceAnalyzer._scan_native::UnicodeDecodeError::continue": {
-      "count": 1,
-      "reason": "字符类已限 ASCII，解码失败不可达；跳过非 ASCII 候选"
-    },
     "fxapk/analyzers/certificate.py::_parse_dt::ValueError::continue": {
       "count": 1,
       "reason": "按格式列表逐个尝试解析日期"
@@ -31,21 +27,9 @@
       "count": 1,
       "reason": "删除结果由紧随其后的存在性复核判定并报告"
     },
-    "fxapk/analyzers/native_config_channel.py::NativeConfigChannelAnalyzer._templates::UnicodeDecodeError::continue": {
-      "count": 1,
-      "reason": "非 ASCII 字节串不是 URL 模板，跳过"
-    },
     "fxapk/attribution/assemble.py::_active_check_features::(ValueError, TypeError)::continue": {
       "count": 1,
       "reason": "载荷哈希核对失败时排除该请求（fail-closed），不计入特征"
-    },
-    "fxapk/commands/reanalysis_cli.py::_publish_pair::FileNotFoundError::pass": {
-      "count": 1,
-      "reason": "回滚时删除可能尚未写出的文件，不存在即目标状态"
-    },
-    "fxapk/commands/reanalysis_cli.py::reanalysis::FileNotFoundError::pass": {
-      "count": 1,
-      "reason": "回滚时删除可能尚未写出的文件，不存在即目标状态"
     },
     "fxapk/config/fetch.py::_assert_peer_public::OSError::pass": {
       "count": 1,

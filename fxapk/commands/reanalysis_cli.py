@@ -379,10 +379,7 @@ def _publish_pair(
             raise OSError("receipt target appeared concurrently")
     except Exception:
         if requests_published:
-            try:
-                out_path.unlink()
-            except FileNotFoundError:
-                pass
+            out_path.unlink(missing_ok=True)
         raise
 
 
@@ -594,10 +591,7 @@ def reanalysis(
         # 双文件未成对落地时，连带回滚本次发布的扩展账本 sidecar——
         # 不留「有提案 sidecar 却无 requests」的孤儿（codex 复审 P2）。
         if sidecar_to_rollback is not None:
-            try:
-                sidecar_to_rollback.unlink()
-            except FileNotFoundError:
-                pass
+            sidecar_to_rollback.unlink(missing_ok=True)
         _fail("reanalysis_projection_failed")
 
     _emit_authorization_warnings(encoded_rows)
