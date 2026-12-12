@@ -39,6 +39,8 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | JADX usage locations, call paths, family comparison | `fxapk jadx usage <value> --jadx-cache-root <cache> --apk-sha256 <sha>` / `jadx callpath` / `jadx compare <a.json> <b.json> --jadx-cache-root <cache>` |
 | DEX string-reference query and import (optional fxapk-asc isolated worker) | `fxapk dex query` / `fxapk dex import`, see [plugins/fxapk-asc/README.md](plugins/fxapk-asc/README.md) |
 | Flutter AOT static analysis (optional plugin, offline container) | `fxapk flutter capabilities` / `analyze` / `query` / `attach`, see [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md) |
+| Flutter string counts (Windows fixed local volumes, [setup](#flutter-and-hermes-setup)) | `fxapk flutter unicode-coverage libapp.so`, no container required |
+| Hermes static inspection ([setup](#flutter-and-hermes-setup)) | `fxapk hermes inspect local.hbc` or `fxapk analyze sample.apk --offline --hermes auto --out rn-out` |
 | Recognition line (read-only/offline; exit 4 when the promotion gate fails) | `fxapk recognize reanalysis` / `labels validate` / `split build\|validate` / `evaluate` / `sideload` / `seal-signer-baseline` |
 | Evidence-request letter drafts (raw values; require human review; requires a top-level JSON object report, non-objects exit 1 before output) | `fxapk letters out/app.json --out out` |
 | Derive a capture plan from a static report; does not capture traffic | `fxapk capture-plan --help` |
@@ -342,9 +344,19 @@ fxapk case prepare-materials private/demo --out private/demo/pre-report.json
 
 `fxapk-android-ui` provides `ui capabilities` / `ui snapshot` / `ui run-plan`; device commands take an explicit `--serial`, and observations/plans also require `--package` and a new `--out`. Installing the plugin does not automatically attach UI observation to `auto`/`capture`. Screenshots, layouts and diagnostics may contain raw values. See [ANDROID-UI.en.md](ANDROID-UI.en.md).
 
+## Flutter and Hermes setup
+
+Default React Native bundle detection, newer HBC formats and Flutter string counts require **the core and the relevant plugin from the same current checkout**. Updating only a plugin or using an older release such as v2.5.1 is not enough. In a fresh Python 3.11+ virtual environment, run this from the repository root:
+
+```bash
+python -m pip install . ./plugins/fxapk-hermes ./plugins/fxapk-flutter
+```
+
+Pip may download dependencies. `analyze --offline` disables third-party attribution lookups but may still start local ADB and check for devices. Static checks do not require a connected device.
+
 ## Optional Flutter AOT plugin
 
-`fxapk-flutter` (release-attachment wheel, or `python -m pip install -e ./plugins/fxapk-flutter` in the source tree; requires core >=2.0.0) performs offline AOT static analysis on APKs identified as Flutter (Android ARM64 only). `analyze` controls the stage via `--flutter auto` (default) / `off` / `required`, where `required` preserves the report but exits 4 on failure; `--flutter-toolchain` points to a local toolchain.json (falling back to `FXAPK_FLUTTER_TOOLCHAIN` or `~/.fxapk/flutter/toolchain.json`); `--flutter-timeout` accepts 1-1800 seconds (default 300) and bounds a single container run only - it is not a whole-pipeline deadline. The `auto` command has no Flutter options. A missing plugin or toolchain is recorded as a coverage gap; nothing is installed automatically. `analyze` also compares the parse-time snapshot with the final fingerprint: if the input file changed during analysis, it keeps the snapshot-bound report and exits 4 (this applies to `--flutter auto` as well).
+`fxapk-flutter` performs offline AOT static analysis on APKs identified as Flutter (Android ARM64 only). `analyze` controls the stage via `--flutter auto` (default) / `off` / `required`, where `required` preserves the report but exits 4 on failure; `--flutter-toolchain` points to a local toolchain.json (falling back to `FXAPK_FLUTTER_TOOLCHAIN` or `~/.fxapk/flutter/toolchain.json`); `--flutter-timeout` accepts 1-1800 seconds (default 300) and bounds a single container run only - it is not a whole-pipeline deadline. The `auto` command has no Flutter options. A missing plugin or toolchain is recorded as a coverage gap; nothing is installed automatically. `analyze` also compares the parse-time snapshot with the final fingerprint: if the input file changed during analysis, it keeps the snapshot-bound report and exits 4 (this applies to `--flutter auto` as well).
 
 ```text
 fxapk analyze sample.apk --offline --flutter auto --out analysis
@@ -357,9 +369,16 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 
 `attach` requires the report `meta.sample_sha256` to equal the bundle's bound APK hash and writes to a new output directory; original report bytes are preserved as `source-report.json` and lead grading/closure are not recomputed. Cache and manifest hashes prove byte equality, not content truth. Queries and evidence bundles are not redacted. Configuration, cache keys and supported scope: [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md).
 
+**String counts only:** `fxapk flutter unicode-coverage libapp.so` reads one file on a Windows fixed local volume, without Docker or Blutter. Only the [tested Dart 3.10.9 snapshot layout](plugins/fxapk-flutter/README.md#raw-unicode-coverage-index-5) is supported (Android ARM64, compressed pointers). `partial` (exit 0) returns only status, reason and three counts: canonical isolate strings, UTF-16LE objects and objects containing basic Han characters. It prints no string values or offsets and does not measure business logic coverage. A single-file check that returns `unavailable` exits 1 with no counts. A missing or extra file argument exits 2.
+
 ## Optional Hermes and local MCP plugins
 
-- `fxapk-hermes`: offline static inspection of local Hermes bytecode (v89 only, host-only static candidates, bounded `python -I` subprocess, no automatic scan, never executes bytecode). Run explicitly via `fxapk hermes inspect local.hbc`; not published to PyPI (no plain PyPI install command). Install a wheel from a published GitHub Release, or follow the plugin README for a source install. See [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md).
+`fxapk-hermes` is not published to PyPI. See [setup](#flutter-and-hermes-setup) and [supported HBC versions](plugins/fxapk-hermes/README.md).
+
+- **One file:** `fxapk hermes inspect local.hbc`. An isolated `python -I` worker reads the string table without executing bytecode. `--timeout` defaults to 30 seconds (range 1â€“300).
+- **One APK:** `fxapk analyze sample.apk --offline --hermes auto --out rn-out`. Hermes defaults to `off`. Enabling it requires `--offline` and excludes `--dynamic`. In `required` mode, a non-`ok` Hermes result preserves the report and exits 4.
+- The APK check prioritizes `.hbc` members, then considers the default React Native path `assets/index.android.bundle` only if the HBC header passes. Plain JS is skipped. `meta.hermes_analysis` records inspection results and host-only candidates (hostnames or IPs), not runtime or closure evidence.
+
 - `fxapk-mcp`: local read-only MCP stdio server requiring `--corpus-root <corpus-dir>` at startup (e.g., `fxapk-mcp --corpus-root /path/to/corpus`). Exposes eight redacted read-only tools (`corpus_match`, `evidence_slice`, `blocked_claims`, `five_layer_attribution`, `provider_roles`, `evidenced_actionability`, `subpoena_receipts`, `decode_provenance`) with no network listener, no writes, strict allowlist projection (no raw targets, recipients, custody refs, paths, or keys/IVs/AAD/plaintext), and zero-write verified reuse of a pre-existing checkpointed derived SQLite index (`mode=ro&immutable=1`) after bounded JSONL+catalog validation, row-by-row digest authentication, and verifying no `-wal`/`-shm`/`-journal` sidecars (falling back transparently to authoritative JSONL otherwise). Pair with a matching core checkout for all eight tools (`provider_roles`, `evidenced_actionability`, and `subpoena_receipts` return `unavailable` on older cores lacking those APIs). Not published to PyPI; see [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md).
 
 ## License
