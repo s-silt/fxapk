@@ -3138,22 +3138,26 @@ def _rerender_reports(
     requested: list[str] = []
     written_formats: list[str] = []
     failed_formats: list[str] = []
-    if "json" in fmts:
-        requested.append("json")
-        json_path = _rerender_json(report, out_path, base, on_progress)
-        if json_path:
-            report_paths.append(json_path)
-            written_formats.append("json")
+    # 固定先 JSON 后 HTML；重复请求只写一次，单格式失败不阻断下一项。
+    for fmt in ("json", "html"):
+        if fmt not in fmts:
+            continue
+        requested.append(fmt)
+        target = out_path / f"{base}.{fmt}"
+        _emit(on_progress, f"重渲 {base}.{fmt} ...")
+        try:
+            if fmt == "json":
+                from fxapk.report import json as report_json
+
+                report_json.dump(report, str(target))
+            else:
+                publish_html_report(report, target)
+        except Exception:  # noqa: BLE001 - 单格式失败只记入本次交付回执
+            logger.exception("[merge] 重渲 %s 失败：%s", target.name, target)
+            failed_formats.append(fmt)
         else:
-            failed_formats.append("json")
-    if "html" in fmts:
-        requested.append("html")
-        html_path = _rerender_html(report, out_path, base, on_progress)
-        if html_path:
-            report_paths.append(html_path)
-            written_formats.append("html")
-        else:
-            failed_formats.append("html")
+            report_paths.append(str(target))
+            written_formats.append(fmt)
     if "pdf" in fmts:
         requested.append("pdf")
 
@@ -3220,36 +3224,6 @@ def publish_html_report(report: Report, target: Path) -> None:
             except OSError:
                 logger.debug("[merge] 清理 HTML 暂存文件失败：%s", staging, exc_info=True)
         raise
-
-
-def _rerender_json(
-    report: Report, out_path: Any, base: str, on_progress: Callable[[str], None] | None
-) -> str:
-    """惰性 import report.json 并覆盖写 ``<base>.json``；失败记 logging 返回空串（不致命）。"""
-    target = out_path / f"{base}.json"
-    _emit(on_progress, f"重渲 {base}.json ...")
-    try:
-        from fxapk.report import json as report_json
-
-        report_json.dump(report, str(target))
-    except Exception:  # noqa: BLE001 - 单格式重渲失败不致命，不计入 report_paths
-        logger.exception("[merge] 重渲 %s 失败：%s", target.name, target)
-        return ""
-    return str(target)
-
-
-def _rerender_html(
-    report: Report, out_path: Any, base: str, on_progress: Callable[[str], None] | None
-) -> str:
-    """同目录暂存后原子替换 ``<base>.html``；失败记 logging 返回空串，旧的完整 HTML 保持不动。"""
-    target = out_path / f"{base}.html"
-    _emit(on_progress, f"重渲 {base}.html ...")
-    try:
-        publish_html_report(report, target)
-    except Exception:  # noqa: BLE001 - 单格式重渲失败不致命，不计入 report_paths
-        logger.exception("[merge] 重渲 %s 失败：%s", target.name, target)
-        return ""
-    return str(target)
 
 
 __all__ = [

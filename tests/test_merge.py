@@ -878,6 +878,23 @@ def test_merge_and_rerender_report_module_missing_not_fatal(tmp_path, monkeypatc
     assert report.meta["runtime_merged"] is True
 
 
+def test_merge_json_failure_still_renders_html_once_in_canonical_order(tmp_path, monkeypatch) -> None:
+    from fxapk.core.report_delivery import ReportDelivery
+    from fxapk.report import json as report_json
+
+    def fail_json(*args: Any) -> None:
+        raise OSError("synthetic write failure")
+
+    monkeypatch.setattr(report_json, "dump", fail_json)
+    progress: list[str] = []
+    stats = merge.merge_and_rerender(
+        _make_report(), [], str(tmp_path), formats=["pdf", "html", "json", "html"], on_progress=progress.append,
+    )
+    assert progress[-2:] == ["重渲 report.json ...", "重渲 report.html ..."]
+    assert stats["report_paths"] == [str(tmp_path / "report.html")]
+    assert stats["report_delivery"] == ReportDelivery(("json", "html", "pdf"), ("html",), ("json",), ("pdf",))
+
+
 def test_merge_and_rerender_returns_report_paths(tmp_path) -> None:
     report = _make_report()
     eps = [_runtime_ep("c2.fraud-gw.cn", "domain")]
