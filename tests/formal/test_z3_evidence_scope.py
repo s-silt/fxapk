@@ -23,8 +23,7 @@
 
 假设 / 范围外（未证明）：
 - 单条 ref 抽象；多条 ref 的语义为「任一成立」，依赖生产代码的列表推导，未建模；
-- 非空 targets 的 contact 匹配（``_serialized_direct_network_keys``）未建模，
-  因此投影侧无 complete 保留的阳性控制，只有模型层 SAT；
+- 非空 targets 的投影仅对单目标匹配与顶层 gaps 做差分，不证明其他闭环层次；
 - 来源域为有限代表值，未穷举任意字符串。
 """
 from __future__ import annotations
@@ -195,6 +194,25 @@ def test_contact_consumers_match_model(si, ri):
     assert lead.is_runtime_contact is contact, case
     assert _endpoint_runtime_observed(endpoint) is contact, case
     assert lead.is_runtime_seen is seen, case
+
+
+def test_saved_gap_blocks_complete_with_matching_contact():
+    """Single matching target: check the gap veto and its positive control."""
+    gap = z3.Bool("top_level_gap")
+    model = z3.And(_model_contact(_OS, _OR), z3.Not(gap))
+    assert _check(_OC_DOMAIN, gap, model) == z3.unsat
+    assert _check(_OC_DOMAIN, z3.Not(gap), model) == z3.sat
+    target = {"kind": "domain", "value": "backend.example"}
+    for si, ri, gaps in itertools.product(
+        range(len(_OC_SCOPES)), range(len(_OC_SOURCES)), ([], ["unresolved"]),
+    ):
+        ref = {"scope": _OC_SCOPES[si].value, "source": _OC_SOURCES[ri]}
+        report = {
+            "meta": {"closure": {"status": "complete", "targets": [target], "gaps": gaps}},
+            "endpoints": [{**target, "evidences": [ref]}],
+        }
+        expected = _check(model, _OS == si, _OR == ri, gap == bool(gaps)) == z3.sat
+        assert project_serialized_closure(report)["status"] == ("complete" if expected else "partial")
 
 
 def test_contact_mixed_refs_any_observed():
