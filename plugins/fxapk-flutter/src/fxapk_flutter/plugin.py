@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from sys import platform
 from typing import Any
 import uuid
 
@@ -16,7 +17,7 @@ from .index import query
 from .projection import attach, project
 from .runtime import analyze, capabilities
 
-app = typer.Typer(help="Offline Flutter AOT analysis with a prepared local Blutter toolchain.")
+app = typer.Typer(help="Offline Flutter AOT tools. Deep analysis requires a prepared Blutter toolchain.")
 
 
 def output(value: dict) -> None:
@@ -33,6 +34,65 @@ def capabilities_command(apk: Path | None = typer.Option(None, "--apk"), toolcha
     result = capabilities(apk, toolchain)
     output(result)
     if result["status"] == "unavailable":
+        raise typer.Exit(1)
+
+
+def _unicode_summary(libapp: str) -> dict[str, str | int]:
+    """Inspect one pinned local file without activating the analysis backend."""
+    if platform != "win32":
+        return {"status": "unavailable", "reason": "unsupported_platform"}
+
+    import ctypes
+    import os
+
+    from .aot_unicode import unicode_coverage
+    from .evidence import MAX_FILE
+
+    try:
+        # These APIs are newer than the minimum core for the other commands.
+        from fxapk.core.atomic import open_windows_leaf_read, pin_windows_directory
+        from fxapk.core.bounded_io import read_limited
+
+        path = Path(libapp)
+        if not path.name or (path.anchor and not path.is_absolute()):
+            return {"status": "unavailable", "reason": "input_unavailable"}
+        with pin_windows_directory(path.absolute().parent, leaf_budget=path.name) as parent:
+            # Check the pinned volume GUID, never the mutable DOS drive alias.
+            drive_type = getattr(ctypes, "windll").kernel32.GetDriveTypeW
+            if drive_type(ctypes.c_wchar_p(parent.path.anchor)) != 3:  # DRIVE_FIXED
+                return {"status": "unavailable", "reason": "input_unavailable"}
+            with open_windows_leaf_read(parent, path.name) as stream:
+                before = os.fstat(stream.fileno())
+                if before.st_size > MAX_FILE:
+                    return {"status": "unavailable", "reason": "budget"}
+                raw = read_limited(stream, before.st_size)
+                after = os.fstat(stream.fileno())
+                if (len(raw) != before.st_size or after.st_size != before.st_size
+                        or after.st_mtime_ns != before.st_mtime_ns):
+                    return {"status": "unavailable", "reason": "input_changed"}
+    except (ImportError, TypeError):
+        return {"status": "unavailable", "reason": "unsupported_core"}
+    except (OSError, ValueError):
+        return {"status": "unavailable", "reason": "input_unavailable"}
+
+    coverage = unicode_coverage(raw)
+    fields = ("status", "reason", "canonical_strings", "utf16le_objects", "basic_han_objects")
+    return {name: coverage[name] for name in fields if name in coverage}
+
+
+@app.command("unicode-coverage", context_settings={"ignore_unknown_options": True})
+def unicode_coverage_command(libapp: list[str] = typer.Argument(..., metavar="LIBAPP_SO")) -> None:
+    """Count AOT strings without Docker on Windows fixed local volumes only.
+
+    Other platforms return unsupported_platform. No strings or paths are printed.
+    """
+    # Receive raw text: Click's Path converter can stat a remote path before us.
+    if len(libapp) != 1:
+        output({"status": "unavailable", "reason": "invalid_arguments"})
+        raise typer.Exit(2)
+    result = _unicode_summary(libapp[0])
+    output(result)
+    if result["status"] != "partial":
         raise typer.Exit(1)
 
 

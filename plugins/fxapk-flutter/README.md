@@ -105,6 +105,21 @@ Output and cache directories must be disjoint from each other and from the bundl
 
 ### Raw Unicode coverage (index 5)
 
+On **Windows fixed local volumes only**, inspect a single local library
+without Docker, Blutter or a toolchain file:
+
+```text
+fxapk flutter unicode-coverage libapp.so
+```
+
+This explicit command reads one pinned regular file (up to 128 MiB). It
+prints only JSON status, reason and, on partial success (exit 0), the three
+counts below. It creates no index, cache or report and never changes
+`analyze`, `auto` or `required` behavior. Unsupported platforms
+(`unsupported_platform`), older cores without the pinned reader
+(`unsupported_core`), unsafe inputs and parser gaps return `unavailable`
+(exit 1), never a less restrictive read. No strings or offsets are emitted.
+
 `coverage.aot_unicode` counts canonical isolate strings, TwoByteString objects,
 and objects containing U+4E00–U+9FFF. Offsets are file-relative; `fill_end` is
 exclusive. Success is **partial**: framework constants may be present, and this
