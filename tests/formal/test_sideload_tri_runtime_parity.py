@@ -301,6 +301,8 @@ def test_python_parity_vectors_zero_bp() -> None:
 def test_node_bigint_parity_zero_bp(tmp_path: Path) -> None:
     node = _resolve_node()
     if node is None:
+        if os.environ.get("FXAPK_REQUIRE_NODE_PARITY") == "1":
+            pytest.fail("FXAPK_REQUIRE_NODE_PARITY=1 set but node executable not found")
         pytest.skip("node executable not available on PATH")
     raw = json.loads(WEIGHTS_PATH.read_text(encoding="utf-8"))
     script = tmp_path / "eval_sideload.mjs"

@@ -28,6 +28,7 @@ from fxapk.calibration.artifact import (
     score as score_unified,
 )
 from fxapk.core import tld_policy
+from fxapk.core._sideload_web_rules import extract_handoff_sideload_signals
 from fxapk.core.apk_sig_verify import ApkSignatureVerification
 from fxapk.core.sideload_trust import (
     InstallSourceReceipt,
@@ -72,6 +73,9 @@ FEATURE_INDEX: dict[str, int] = {
 
 RECEIPT_FEATURE_IDS: tuple[int, ...] = (14, 15)
 BINDING_MUTEX_GROUP: tuple[int, ...] = (14, 15, 16)
+WEB_RISK_FEATURE_IDS: frozenset[int] = frozenset({6, 7, 8, 10, 11, 12, 13})
+HIGH_SPEC_RISK_FEATURE_IDS: frozenset[int] = frozenset({2, 3, 5, 6, 7, 10, 11, 13})
+WEB_HIGH_SPEC_FEATURE_IDS: frozenset[int] = frozenset({6, 7, 10, 11, 13})
 
 
 class AttributionLevel(StrEnum):
@@ -114,7 +118,7 @@ def _normalize_sha64(value: object) -> str | None:
     return None
 
 
-def _host_from_candidate(raw: object) -> str | None:
+def _host_from_candidate(raw: object, *, require_scheme: bool = True) -> str | None:
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -123,7 +127,7 @@ def _host_from_candidate(raw: object) -> str | None:
     if "://" in text:
         try:
             parsed = urlsplit(text)
-            if parsed.scheme not in ("http", "https", "ws", "wss"):
+            if parsed.scheme.lower() not in ("http", "https", "ws", "wss"):
                 return None
             if parsed.username is not None or parsed.password is not None:
                 return None
@@ -131,6 +135,8 @@ def _host_from_candidate(raw: object) -> str | None:
             return (parsed.hostname or "").strip().lower() or None
         except ValueError:
             return None
+    if require_scheme:
+        return None
     if "@" in text or "/" in text or ":" in text:
         return None
     if text.endswith(".."):
@@ -151,36 +157,37 @@ def _endpoint_is_low_specificity_library(ep: Mapping[str, Any]) -> bool:
 def _sanitize_package_name(value: object) -> str:
     if not isinstance(value, str):
         return ""
-    cleaned = "".join(ch for ch in value.strip() if ord(ch) >= 32 and ord(ch) != 127)
-    return cleaned[:256]
+    cleaned = "".join(
+        ch
+        for ch in value.strip()
+        if not (ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF)
+    )
+    return cleaned.strip()[:256]
 
 
 def _collect_exclusive_origins_from_report(
     report: Mapping[str, Any], *, include_web_meta: bool = False
 ) -> set[str]:
     origins: set[str] = set()
-    seen_hosts: set[str] = set()
+    checked_hosts: set[str] = set()
 
     def _add_raw(value: object) -> None:
-        if len(seen_hosts) >= MAX_UNIQUE_ORIGIN_EVALS:
+        if (
+            len(checked_hosts) >= MAX_CORRELATOR_ENDPOINTS
+            or len(origins) >= MAX_UNIQUE_ORIGIN_EVALS
+        ):
             return
-        host = _host_from_candidate(value)
-        if not host or host in seen_hosts:
+        host = _host_from_candidate(value, require_scheme=True)
+        if not host or host in checked_hosts:
             return
-        seen_hosts.add(host)
+        checked_hosts.add(host)
+        if origins:
+            parts = host.split(".")
+            if any(".".join(parts[idx:]) in origins for idx in range(len(parts) - 1)):
+                return
         origin = tld_policy.exclusive_registrable_origin(host)
         if origin is not None:
             origins.add(origin)
-
-    endpoints = report.get("endpoints")
-    if isinstance(endpoints, list):
-        for ep in endpoints[:MAX_CORRELATOR_ENDPOINTS]:
-            if not isinstance(ep, Mapping):
-                continue
-            if _endpoint_is_low_specificity_library(ep):
-                continue
-            if ep.get("kind") in ("url", "domain"):
-                _add_raw(ep.get("value"))
 
     if include_web_meta:
         meta = report.get("meta")
@@ -194,6 +201,22 @@ def _collect_exclusive_origins_from_report(
                         if isinstance(urls, list):
                             for u in urls[:64]:
                                 _add_raw(u)
+
+    endpoints = report.get("endpoints")
+    if isinstance(endpoints, list):
+        for ep in endpoints[:MAX_CORRELATOR_ENDPOINTS]:
+            if (
+                len(checked_hosts) >= MAX_CORRELATOR_ENDPOINTS
+                or len(origins) >= MAX_UNIQUE_ORIGIN_EVALS
+            ):
+                break
+            if not isinstance(ep, Mapping):
+                continue
+            if _endpoint_is_low_specificity_library(ep):
+                continue
+            if ep.get("kind") == "url":
+                _add_raw(ep.get("value"))
+
     return origins
 
 
@@ -225,29 +248,52 @@ def _collect_handoff_web_origins(handoff: Mapping[str, Any] | None) -> set[str]:
         return set()
     assert isinstance(handoff, Mapping)
     origins: set[str] = set()
-    seen_hosts: set[str] = set()
+    checked_hosts: set[str] = set()
     manifest = handoff.get("source_manifest")
     if not isinstance(manifest, Mapping):
         return origins
 
     def _add_raw(value: object) -> None:
-        if len(seen_hosts) >= MAX_HANDOFF_ITEMS:
+        if (
+            len(checked_hosts) >= MAX_CORRELATOR_ENDPOINTS
+            or len(origins) >= MAX_HANDOFF_ITEMS
+        ):
             return
-        host = _host_from_candidate(value)
-        if not host or host in seen_hosts:
+        host = _host_from_candidate(value, require_scheme=True)
+        if not host or host in checked_hosts:
             return
-        seen_hosts.add(host)
+        checked_hosts.add(host)
+        if origins:
+            parts = host.split(".")
+            if any(".".join(parts[idx:]) in origins for idx in range(len(parts) - 1)):
+                return
         origin = tld_policy.exclusive_registrable_origin(host)
         if origin is not None:
             origins.add(origin)
 
     _add_raw(manifest.get("entry_url"))
-    for bucket_name in ("attachments", "external_packages", "files"):
-        bucket = manifest.get(bucket_name)
-        if isinstance(bucket, list):
-            for item in bucket[:MAX_HANDOFF_ITEMS]:
-                if isinstance(item, Mapping):
-                    _add_raw(item.get("source_url"))
+    rvt = handoff.get("rendered_visible_text")
+    if isinstance(rvt, Mapping) and rvt.get("status") == "captured":
+        _add_raw(rvt.get("source_url"))
+    dl_triggers = handoff.get("download_triggers")
+    trigger_items = dl_triggers.get("events") if isinstance(dl_triggers, Mapping) else dl_triggers
+    if isinstance(trigger_items, list):
+        for item in trigger_items[:MAX_HANDOFF_ITEMS]:
+            if isinstance(item, Mapping):
+                _add_raw(item.get("document_url"))
+                # Only ingest target_url into L2 origins from verified/transport channels
+                # (never unverified in-page <a download> or blob:/data: anchors).
+                if item.get("delivery_verified") is True or item.get("channel") in {
+                    "browser_attachment_stream",
+                    "http_attachment_response",
+                    "http_redirect_target",
+                }:
+                    _add_raw(item.get("target_url"))
+    attachments = manifest.get("attachments")
+    if isinstance(attachments, list):
+        for item in attachments[:MAX_HANDOFF_ITEMS]:
+            if isinstance(item, Mapping):
+                _add_raw(item.get("source_url"))
     return origins
 
 
@@ -275,19 +321,6 @@ def _handoff_verified_apk_hashes(handoff: Mapping[str, Any] | None) -> set[str]:
                 sha = _normalize_sha64(item.get("sha256"))
                 if sha is not None:
                     verified_hashes.add(sha)
-    external = manifest.get("external_packages")
-    if isinstance(external, list):
-        for item in external[:MAX_HANDOFF_ITEMS]:
-            if not isinstance(item, Mapping):
-                continue
-            if (
-                item.get("kind") == "apk"
-                and item.get("complete") is True
-                and item.get("validated") is True
-            ):
-                sha = _normalize_sha64(item.get("sha256"))
-                if sha is not None:
-                    verified_hashes.add(sha)
     return verified_hashes
 
 
@@ -298,6 +331,7 @@ def verify_attribution_binding(
     verified_apk_sha256: str | None = None,
     handoff: Mapping[str, Any] | None = None,
     declared_pair: bool = False,
+    trusted_stage_binding: bool = False,
 ) -> AttributionBinding:
     """Compute strict L1 / L2 / L3 / NONE attribution binding between H5 and APK."""
     apk_meta = apk_report.get("meta")
@@ -316,8 +350,9 @@ def verify_attribution_binding(
         elif hmac.compare_digest(verified_sha, report_sha):
             target_sha = verified_sha
 
-    # L1a: Integrity-verified same-archive delivery hash from fxfetch handoff manifest.
-    if target_sha is not None:
+    # L1a: Integrity-verified same-archive delivery hash strictly from embedded fxfetch attachments,
+    # gated by independently verified APK bytes or explicit trusted_stage_binding.
+    if target_sha is not None and (verified_sha is not None or trusted_stage_binding):
         handoff_hashes = _handoff_verified_apk_hashes(handoff)
         if target_sha in handoff_hashes:
             return AttributionBinding(
@@ -442,7 +477,30 @@ def _extract_apk_plane0_and_plane2(
         (activity_count is not None and activity_count <= 5)
         or "PACK-UNIDENTIFIED-STUB-DEX" in finding_ids
     )
-    if has_req_install and minimal_surface:
+    raw_app_fw = meta_map.get("app_framework")
+    app_fw_name = (
+        str(raw_app_fw.get("name") or "")
+        if isinstance(raw_app_fw, Mapping)
+        else str(raw_app_fw or "")
+    ).strip().lower()
+    is_full_framework_app = (
+        meta_map.get("js_framework")
+        in {"Flutter", "React Native", "ReactNative", "uni-app", "Cordova", "Capacitor"}
+        or meta_map.get("flutter_detected") is True
+        or app_fw_name
+        in {"flutter", "react_native", "react-native", "uni-app", "uniapp", "cordova", "capacitor"}
+        or (
+            isinstance(dex_pool, Mapping)
+            and type(dex_pool.get("total_strings")) is int
+            and dex_pool["total_strings"] > 4000
+        )
+    )
+    suppress_f1_for_framework = (
+        not is_hardened
+        and "PACK-UNIDENTIFIED-STUB-DEX" not in finding_ids
+        and is_full_framework_app
+    )
+    if has_req_install and minimal_surface and not suppress_f1_for_framework:
         active.add(FEATURE_INDEX["apk.cap_minimal_installer_dropper"])
 
     # Plane 0.2: VpnService / AccessibilityService / MediaProjection takeover shell.
@@ -455,6 +513,7 @@ def _extract_apk_plane0_and_plane2(
     has_takeover = (
         "vpn_service" in svc_caps
         or "accessibility_service" in svc_caps
+        or "media_projection_service" in svc_caps
         or "BIND_VPN_SERVICE" in short_perms
         or "BIND_ACCESSIBILITY_SERVICE" in short_perms
         or "FOREGROUND_SERVICE_MEDIA_PROJECTION" in short_perms
@@ -519,10 +578,18 @@ def extract_dual_plane_features(
     apk_report: Mapping[str, Any],
     trust: SideloadTrustDecision,
     binding: AttributionBinding,
+    handoff: Mapping[str, Any] | None = None,
+    target_apk_sha256: str | None = None,
 ) -> tuple[int, ...]:
-    """Map APK report, H5 web_sideload_surface, M1 trust, and L1/L2/L3 binding to sorted feature IDs."""
-    active, apk_has_cashier_or_crypto, apk_has_im = _extract_apk_plane0_and_plane2(
+    """Map APK report, H5 web_sideload_surface, verified handoff open keys, M1 trust, and binding."""
+    apk_active, apk_has_cashier_or_crypto, apk_has_im = _extract_apk_plane0_and_plane2(
         apk_report, trust
+    )
+
+    apk_meta = apk_report.get("meta")
+    apk_meta_map = apk_meta if isinstance(apk_meta, Mapping) else {}
+    target_sha = _normalize_sha64(target_apk_sha256) or _normalize_sha64(
+        apk_meta_map.get("sample_sha256")
     )
 
     web_meta = web_report.get("meta")
@@ -533,33 +600,76 @@ def extract_dual_plane_features(
         if isinstance(raw_surface, Mapping):
             surface_map = raw_surface
 
+    # Compute web-sourced features FIRST so APK-side Plane 2 hints cannot unlock the web-risk gate.
+    web_active: set[int] = set()
     anti = surface_map.get("anti_intercept")
     if isinstance(anti, Mapping) and anti.get("detected") is True:
-        active.add(FEATURE_INDEX["web.dropper_anti_intercept_guide"])
+        web_active.add(FEATURE_INDEX["web.dropper_anti_intercept_guide"])
 
     clip = surface_map.get("clipboard_bridge")
     if isinstance(clip, Mapping) and clip.get("coupled_attribution") is True:
-        active.add(FEATURE_INDEX["web.dropper_clipboard_invite_bridge"])
+        web_active.add(FEATURE_INDEX["web.dropper_clipboard_invite_bridge"])
 
     trampoline = surface_map.get("dual_platform_trampoline")
     has_direct_apk = False
+    has_ios_side = False
     if isinstance(trampoline, Mapping):
         if trampoline.get("dual_platform_cooccurrence") is True:
-            active.add(FEATURE_INDEX["web.dropper_dual_platform_trampoline"])
+            web_active.add(FEATURE_INDEX["web.dropper_dual_platform_trampoline"])
+            has_ios_side = True
+        if trampoline.get("ios_ota_or_mobileconfig") is True or trampoline.get("ios_enterprise_trust_guide") is True:
+            has_ios_side = True
         if trampoline.get("android_apk_trigger") is True:
             has_direct_apk = True
-            active.add(FEATURE_INDEX["web.dropper_direct_apk_trigger"])
+            web_active.add(FEATURE_INDEX["web.dropper_direct_apk_trigger"])
 
     biz = surface_map.get("business_dom_topology")
     biz_map = biz if isinstance(biz, Mapping) else {}
     if biz_map.get("invite_only_auth_form") is True:
-        active.add(FEATURE_INDEX["shared.ui_invite_only_auth_topology"])
-    if biz_map.get("fund_cashier_topology") is True or apk_has_cashier_or_crypto:
-        active.add(FEATURE_INDEX["shared.pay_cashier_or_usdt_topology"])
-    if biz_map.get("live_support_widget") is True or apk_has_im:
-        active.add(FEATURE_INDEX["shared.ui_live_support_or_im_channel"])
+        web_active.add(FEATURE_INDEX["shared.ui_invite_only_auth_topology"])
+    if biz_map.get("fund_cashier_topology") is True:
+        web_active.add(FEATURE_INDEX["shared.pay_cashier_or_usdt_topology"])
+    if biz_map.get("live_support_widget") is True:
+        web_active.add(FEATURE_INDEX["shared.ui_live_support_or_im_channel"])
     if biz_map.get("trading_task_widget") is True:
-        active.add(FEATURE_INDEX["shared.ui_trading_or_task_widget"])
+        web_active.add(FEATURE_INDEX["shared.ui_trading_or_task_widget"])
+
+    # Integrity-gated consumption of fxfetch.analysis-handoff.v1 open keys
+    # (rendered_visible_text, clipboard_writes, download_triggers).
+    if _handoff_integrity_ok(handoff):
+        assert isinstance(handoff, Mapping)
+        hsig = extract_handoff_sideload_signals(
+            handoff,
+            has_static_apk_trigger=has_direct_apk,
+            target_apk_sha256=target_sha,
+        )
+        if hsig.anti_intercept:
+            web_active.add(FEATURE_INDEX["web.dropper_anti_intercept_guide"])
+        if hsig.clipboard_invite_bridge:
+            web_active.add(FEATURE_INDEX["web.dropper_clipboard_invite_bridge"])
+        if hsig.android_apk_trigger:
+            has_direct_apk = True
+            web_active.add(FEATURE_INDEX["web.dropper_direct_apk_trigger"])
+        if hsig.ios_ota_or_mobileconfig or hsig.ios_trust_guide:
+            has_ios_side = True
+        if has_direct_apk and has_ios_side:
+            web_active.add(FEATURE_INDEX["web.dropper_dual_platform_trampoline"])
+        if hsig.invite_only_auth_form:
+            web_active.add(FEATURE_INDEX["shared.ui_invite_only_auth_topology"])
+        if hsig.fund_cashier_topology:
+            web_active.add(FEATURE_INDEX["shared.pay_cashier_or_usdt_topology"])
+        if hsig.live_support_widget:
+            web_active.add(FEATURE_INDEX["shared.ui_live_support_or_im_channel"])
+        if hsig.trading_task_widget:
+            web_active.add(FEATURE_INDEX["shared.ui_trading_or_task_widget"])
+
+    has_web_high_spec = bool(web_active & WEB_HIGH_SPEC_FEATURE_IDS)
+    active = apk_active | web_active
+    if has_web_high_spec:
+        if apk_has_cashier_or_crypto:
+            active.add(FEATURE_INDEX["shared.pay_cashier_or_usdt_topology"])
+        if apk_has_im:
+            active.add(FEATURE_INDEX["shared.ui_live_support_or_im_channel"])
 
     # Plane 3 attribution receipts / L3 context.
     if binding.level is AttributionLevel.L1_DELIVERY_HASH_VERIFIED:
@@ -569,19 +679,16 @@ def extract_dual_plane_features(
     elif binding.level is AttributionLevel.L3_DECLARED_UNVERIFIED:
         active.add(FEATURE_INDEX["shared.net_binding_l3_declared_context"])
 
-    # Protective context: clean direct APK distribution page with zero high-specificity
-    # evasion/attribution/cashier/impersonation/takeover signals.
-    high_spec_risks = {
-        FEATURE_INDEX["apk.cap_vpn_or_accessibility_takeover"],
-        FEATURE_INDEX["apk.cap_sms_capture_or_forwarding"],
-        FEATURE_INDEX["shared.brand_impersonation_cert_mismatch"],
-        FEATURE_INDEX["web.dropper_anti_intercept_guide"],
-        FEATURE_INDEX["web.dropper_clipboard_invite_bridge"],
-        FEATURE_INDEX["shared.ui_invite_only_auth_topology"],
-        FEATURE_INDEX["shared.pay_cashier_or_usdt_topology"],
-        FEATURE_INDEX["shared.ui_trading_or_task_widget"],
-    }
-    if has_direct_apk and not (active & high_spec_risks):
+    # Protective context: complete dual-plane coverage + hard binding (L1/L2) + zero high-spec risks.
+    complete_coverage = (
+        web_report.get("analysis_status") == "complete"
+        and apk_report.get("analysis_status") == "complete"
+    )
+    has_hard_binding = binding.level in (
+        AttributionLevel.L1_DELIVERY_HASH_VERIFIED,
+        AttributionLevel.L2_EMBEDDED_ORIGIN_VERIFIED,
+    )
+    if complete_coverage and has_hard_binding and not (active & HIGH_SPEC_RISK_FEATURE_IDS):
         active.add(FEATURE_INDEX["shared.ui_enterprise_portal_clean_context"])
 
     return tuple(sorted(active))
@@ -595,6 +702,7 @@ def assess_sideload(
     sig_verification: ApkSignatureVerification | None = None,
     handoff: Mapping[str, Any] | None = None,
     declared_pair: bool = False,
+    trusted_stage_binding: bool = False,
     baseline: TrustedSignerBaseline | None = None,
     install_source_receipt: InstallSourceReceipt | None = None,
     allow_install_source_exemption: bool = False,
@@ -625,29 +733,32 @@ def assess_sideload(
         verified_apk_sha256=verified_apk_sha,
         handoff=handoff,
         declared_pair=declared_pair,
+        trusted_stage_binding=trusted_stage_binding,
     )
-
-    active_ids = extract_dual_plane_features(
-        web_report=web_report,
-        apk_report=apk_report,
-        trust=trust,
-        binding=binding,
-    )
-    active_names = [artifact.feature_specs[i].name for i in active_ids]
-    plane_mask = 0
-    for idx in active_ids:
-        plane_mask |= artifact.feature_specs[idx].plane_bit
-    active_planes = [bit for bit in (1, 2, 4, 8) if plane_mask & bit]
 
     apk_meta = apk_report.get("meta")
     apk_meta_map = apk_meta if isinstance(apk_meta, Mapping) else {}
-    if sig is not None and sig.verified and sig.signed_package_name:
+    if trust.signature_verified and sig is not None and sig.verified and sig.signed_package_name:
         pkg_name = _sanitize_package_name(sig.signed_package_name)
     else:
         pkg_name = _sanitize_package_name(apk_meta_map.get("package_name")) or _sanitize_package_name(
             apk_report.get("package_name")
         )
     sample_sha = verified_apk_sha or _normalize_sha64(apk_meta_map.get("sample_sha256"))
+
+    active_ids = extract_dual_plane_features(
+        web_report=web_report,
+        apk_report=apk_report,
+        trust=trust,
+        binding=binding,
+        handoff=handoff,
+        target_apk_sha256=sample_sha,
+    )
+    active_names = [artifact.feature_specs[i].name for i in active_ids]
+    plane_mask = 0
+    for idx in active_ids:
+        plane_mask |= artifact.feature_specs[idx].plane_bit
+    active_planes = [bit for bit in (1, 2, 4, 8) if plane_mask & bit]
 
     # Theorem 1 host gate: M1 exemption short-circuits BOTH primary and review heads outside scoring.
     if trust.exempt:
@@ -674,6 +785,33 @@ def assess_sideload(
             "active_planes": active_planes,
             "primary": dict(exempt_head),
             "review": dict(exempt_head),
+        }
+
+    # Theorem 2 dual-plane host gate: zero web-side risk features short-circuits BOTH heads outside scoring.
+    if not (set(active_ids) & WEB_RISK_FEATURE_IDS):
+        no_web_risk_head = {
+            "triggered": False,
+            "type": artifact.undetermined_class,
+            "score_bp": 0,
+            "margin_bp": 0,
+            "first_gate": "web_risk_plane_absent",
+            "plane_mask": 0,
+            "advisory_only": True,
+            "produce_investigation_lead": False,
+        }
+        return {
+            "schema_version": SIDELOAD_ASSESSMENT_ITEM_SCHEMA,
+            "model_version": artifact.model_version,
+            "model_artifact_sha256": artifact.artifact_sha256,
+            "package_name": pkg_name,
+            "sample_sha256": sample_sha,
+            "exemption": trust.to_dict(),
+            "attribution": binding.to_dict(),
+            "active_feature_ids": list(active_ids),
+            "active_feature_names": active_names,
+            "active_planes": active_planes,
+            "primary": dict(no_web_risk_head),
+            "review": dict(no_web_risk_head),
         }
 
     p_res, r_res = score_unified(artifact, active_ids)
