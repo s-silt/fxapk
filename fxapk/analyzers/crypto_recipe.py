@@ -974,13 +974,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             ],
             confidence=Confidence.HIGH,
             advice="建议调证",
-            source_refs=[
-                Evidence(
-                    source="js",
-                    location=cand.source,
-                    snippet=_short(cand.crypto_call_snippet, rules.snippet_max),
-                )
-            ],
+            source_refs=[_recipe_evidence(cand, rules)],
             notes=notes,
         )
 
@@ -1015,13 +1009,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             ],
             confidence=Confidence.MEDIUM,
             advice="待核",
-            source_refs=[
-                Evidence(
-                    source=cand.evidence_source or "java",
-                    location=_java_source_label(cand.source),
-                    snippet=_short(cand.crypto_call_snippet, rules.snippet_max),
-                )
-            ],
+            source_refs=[_recipe_evidence(cand, rules)],
             notes=notes,
         )
 
@@ -1043,13 +1031,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                 "研判：用本配方对抓包得到的密文信封解密，还原接口契约（注册/登录/配置/产品/"
                 "入金/客服）与冒充对象(webName)；作为还原资金流与冒充关系的关键证据。"
             ),
-            evidences=[
-                Evidence(
-                    source="js",
-                    location=cand.source,
-                    snippet=_short(cand.crypto_call_snippet, rules.snippet_max),
-                )
-            ],
+            evidences=[_recipe_evidence(cand, rules)],
             references=["CWE-798", "CWE-321"],
         )
 
@@ -1060,11 +1042,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
         if len(ranked) == 1 and ranked[0].origin == "cryptojs":
             return self._build_finding(ranked[0], rules)
         evidences = [
-            Evidence(
-                source=cand.evidence_source or ("js" if cand.origin == "cryptojs" else "java"),
-                location=cand.source if cand.origin == "cryptojs" else _java_source_label(cand.source),
-                snippet=_short(cand.crypto_call_snippet, rules.snippet_max),
-            )
+            _recipe_evidence(cand, rules, aggregate=True)
             for cand in ranked
             if cand.origin != "cryptojs" or cand is ranked[0]
         ]
@@ -1311,6 +1289,19 @@ def _legacy_js_score(c: _RecipeCandidate) -> int:
 def _java_source_label(path: str) -> str:
     digest = hashlib.sha256(path.encode("utf-8", errors="surrogatepass")).hexdigest()
     return f"java-source:{digest}"
+
+
+def _recipe_evidence(cand: _RecipeCandidate, rules: _Rules, *, aggregate: bool = False) -> Evidence:
+    """只有 JS 保留原始位置；单条 JS 的历史来源标签固定为 js。"""
+    is_js = cand.origin == "cryptojs"
+    source = "js" if is_js else "java"
+    if aggregate or not is_js:
+        source = cand.evidence_source or source
+    return Evidence(
+        source=source,
+        location=cand.source if is_js else _java_source_label(cand.source),
+        snippet=_short(cand.crypto_call_snippet, rules.snippet_max),
+    )
 
 
 def _candidate_origins(cand: _RecipeCandidate) -> set[str]:

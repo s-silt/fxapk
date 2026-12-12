@@ -1185,6 +1185,26 @@ def test_legacy_js_top_recipe_retained_alongside_java_recipes() -> None:
     assert all(two["recipes"][1]["key"] not in snippet for _, snippet in public_evidence)
 
 
+def test_lead_and_finding_evidence_preserve_locations_and_truncate_independently() -> None:
+    analyzer = CryptoRecipeAnalyzer()
+    rules = cr._Rules(snippet_max=2)
+    js = cr._RecipeCandidate(source="entry", crypto_call_snippet="界面文本")
+    java = cr._RecipeCandidate(
+        origin="javax.crypto.Cipher", evidence_source="jadx", source="private", crypto_call_snippet="abcd"
+    )
+    ranked = [js, java]
+    refs = [analyzer._build_lead(c, rules).source_refs[0] for c in ranked]
+    finding = analyzer._build_finding_for_recipes(ranked, rules)
+    assert [(e.source, e.location, e.snippet) for e in refs] == [
+        ("js", "entry", "界面…"),
+        ("jadx", "java-source:" + hashlib.sha256(b"private").hexdigest(), "ab…"),
+    ]
+    assert finding.evidences == refs
+    assert analyzer._build_finding(js, rules).evidences == refs[:1]
+    for ref, evidence in zip(refs, finding.evidences, strict=True):
+        assert ref is not evidence and ref.locator is not evidence.locator
+
+
 def test_java_recipe_redaction_and_confidence_boundaries(caplog: pytest.LogCaptureFixture) -> None:
     """Java/Kotlin 配方不将原始 key/IV/AAD 泄露到 Lead/Finding/日志/digest，且静态置信度受控。"""
     import json
