@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 
 import pytest
@@ -14,6 +15,11 @@ from fxapk.dynamic import doctor
 _SERIAL = "synthetic-transport"
 _HEADER = "List of devices attached\n"
 _ONLINE = f"{_HEADER}{_SERIAL}\tdevice\n"
+
+
+def _plain(text: str) -> str:
+    # Rich can style even the two hyphens of one option separately in CI.
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +60,7 @@ def _replies(monkeypatch, devices=_ONLINE, **updates):
 @pytest.mark.parametrize("value", ["device-onyl", "device-only ", "FULL", ""])
 def test_unknown_cli_profile_is_rejected_before_adb(_guard, value):
     result = CliRunner().invoke(cli.app, ["doctor", "--profile", value, "--fix"])
-    assert result.exit_code == 2 and "--profile" in result.output
+    assert result.exit_code == 2 and "--profile" in _plain(result.output)
     assert not _guard
 
 
@@ -114,6 +120,6 @@ def test_help_discloses_host_adb_and_fix_scope(_guard):
     result = CliRunner().invoke(cli.app, ["doctor", "--help"])
     assert result.exit_code == 0 and not _guard
     # Rich inserts borders and whitespace at terminal-dependent wrap positions.
-    text = "".join(ch for ch in result.output if ch.isalnum() or ch == "-")
+    text = "".join(ch for ch in _plain(result.output) if ch.isalnum() or ch == "-")
     assert "device-only" in text and "本机adb服务" in text
     assert "忽略--fix" in text and "不检查采集条件" in text
