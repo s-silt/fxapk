@@ -22,6 +22,7 @@ COVERAGE_SUFFIXES: tuple[str, ...] = (
     "list_failed",        # bool：枚举失败，整层根本没看到
     "files_truncated",    # int>0：文件数超上限，被截掉的文件数
     "read_failed",        # int>0：读取失败的文件数
+    "script_scan_failed", # int>0：读取后脚本扫描抛出异常的输入文本数
     "content_truncated",  # int>0：单文件内容被截断的文件数
     "oversize_skipped",   # int>0：单文件超大小上限、整个被跳过的文件数
     "budget_exhausted",   # bool：累计预算耗尽、提前停止

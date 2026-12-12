@@ -536,6 +536,8 @@ class WebInlineConfigAnalyzer(BaseAnalyzer):
     requires: list[str] = ["web"]
     meta_key_categories = {
         "web_inline_config_count": "record",
+        "web_inline_config_items_truncated": "coverage",
+        "web_inline_config_script_scan_failed": "coverage",
         **coverage_meta_categories_for(name),
     }
     meta_keys = frozenset(meta_key_categories)
@@ -544,18 +546,31 @@ class WebInlineConfigAnalyzer(BaseAnalyzer):
         result = AnalyzerResult(analyzer=self.name)
         collector = EndpointCollector()
         hits: list[_ConfigHit] = []
+        omitted = failed_sources = 0
 
         for path, text in _iter_text(ctx, self.name, _HTML_SUFFIXES, result, include_har_bodies=True):
             try:
                 for body, body_offset in _iter_script_blocks(text):
                     if not body.strip():
                         continue
-                    hits.extend(self._scan_block(body, path, body_offset))
+                    # 沿用先限额后去重的顺序；跨脚本只保留前 MAX_ITEMS 条原始命中。
+                    block_hits = self._scan_block(body, path, body_offset)
+                    remaining = MAX_ITEMS - len(hits)
+                    hits.extend(block_hits[:remaining])
+                    omitted += max(0, len(block_hits) - remaining)
+                    del block_hits
             except Exception:
+                failed_sources += 1
                 logger.exception("[%s] 扫描内联脚本失败：%s", self.name, path)
 
+        # 被丢弃的是原始匹配项，不是去重后的独立配置数。异常以输入文本为单位。
+        if omitted:
+            result.meta["web_inline_config_items_truncated"] = omitted
+        if failed_sources:
+            result.meta["web_inline_config_script_scan_failed"] = failed_sources
+
         seen: set[tuple[str, str]] = set()
-        for hit in hits[:MAX_ITEMS]:
+        for hit in hits:
             _add_endpoint(collector, hit.value, hit.path, hit.snippet, hit.offset)
             key = (hit.key, hit.value)
             if key in seen:
