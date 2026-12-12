@@ -88,6 +88,15 @@ def test_recovers_templates_and_providers() -> None:
     assert "天翼云 ZOS" in providers
 
 
+def test_templates_end_at_each_non_ascii_byte_and_scanning_resumes() -> None:
+    first = b"https://%s.example.test/path"
+    last = b"https://%v.example.test/next"
+    templates = tuple(first + bytes([i]) + b"tail" for i in range(128, 256)) + (last,)
+    result = _analyze({"lib/arm64-v8a/libgojni.so": _go_lib(templates=templates)})
+    found = result.meta["native_config_channel"]["templates"]
+    assert [t["url_template"] for t in found] == [first.decode("ascii"), last.decode("ascii")]
+
+
 def test_reports_missing_runtime_inputs_instead_of_guessing() -> None:
     """★缺输入就说缺——不拿猜的值拼出一串看着像结论的 URL。"""
     result = _analyze({"lib/arm64-v8a/libgojni.so": _go_lib()})

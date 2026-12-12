@@ -127,10 +127,8 @@ class NativeConfigChannelAnalyzer(BaseAnalyzer):
     def _templates(data: bytes) -> list[dict[str, str]]:
         seen: dict[str, dict[str, str]] = {}
         for m in _TEMPLATE_RE.finditer(data):
-            try:
-                url = m.group(0).decode("ascii")
-            except UnicodeDecodeError:
-                continue
+            # _TEMPLATE_RE 的协议、占位符、主机和路径都只匹配 ASCII。
+            url = m.group(0).decode("ascii")
             host = url.split("//", 1)[-1].split("/", 1)[0]
             seen.setdefault(url, {
                 "url_template": url,

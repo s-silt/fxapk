@@ -515,10 +515,8 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
             budget_log_msg="[%s] .so 累计读入达上限，剩余库未扫——本次未命中不等于样本无此接口",
         ):
             for m in _PATH_RE_BYTES.findall(data):
-                try:
-                    raw.setdefault(m.decode("ascii"), set()).add("native")
-                except UnicodeDecodeError:
-                    continue  # 段字符类限 ASCII，理论不至；防御性跳过
+                # _PATH_RE_BYTES 的前缀和各段字符类均只匹配 ASCII。
+                raw.setdefault(m.decode("ascii"), set()).add("native")
 
         # 覆盖缺口落进 meta：空接口面必须能区分「样本确实没有」与「没扫全」。
         # 键名写字面量而非动态拼——meta_scan 契约要求写入静态可核（见 core/coverage.py）。

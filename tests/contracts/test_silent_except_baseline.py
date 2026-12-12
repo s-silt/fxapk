@@ -36,7 +36,9 @@ def test_baseline_is_nonvacuous() -> None:
     #     （enrichment._terminate_new_children 仅 NoSuchProcess 仍静默，其余留 warning；次数不变）
     #   49 → 47：proctree._run_owned_impl 移除两处 subprocess.TimeoutExpired 静默 pass。
     #     改为 _reap_returncode 记 process_exit_unverified，退出码回收不再静默跳过。
-    assert sum(silent_except.load_baseline().values()) == 47
+    #   47 → 43：api_surface 与 native_config_channel 的字节正则仅匹配 ASCII，
+    #     移除不可达的解码异常；reanalysis_cli 两处回滚改用 Path.unlink(missing_ok=True)。
+    assert sum(silent_except.load_baseline().values()) == 43
 
 
 def test_every_baseline_entry_has_a_reason() -> None:

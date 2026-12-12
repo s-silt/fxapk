@@ -305,6 +305,13 @@ def test_native_so_extraction_reads_whole_lib_not_sampled():
     assert "/api/home/config" in _surface(result)["config_endpoints"]
 
 
+def test_native_paths_end_at_each_non_ascii_byte_and_scanning_resumes():
+    lib = "lib/arm64-v8a/libapp.so"
+    data = b"\0".join(b"/api/home/index" + bytes([i]) + b"tail" for i in range(128, 256))
+    result = _analyze(files={lib: data + b"\0/api/home/list"}, native_libs=[lib])
+    assert set(_paths(result)) == {"/api/home/index", "/api/home/list"}
+
+
 def test_oversized_so_skipped_by_declared_size():
     """声明大小超单库上限的 .so 不读（防超大/zip-bomb 膨胀内存）。"""
     from fxapk.analyzers.api_surface import _MAX_SO_BYTES
