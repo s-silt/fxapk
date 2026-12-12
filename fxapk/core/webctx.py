@@ -26,6 +26,7 @@ import logging
 import hashlib
 import os
 import posixpath
+import re
 import threading
 import zlib
 from collections.abc import Iterable
@@ -205,8 +206,50 @@ _BOM_CODECS: tuple[tuple[bytes, str], ...] = (
     (b"\xff\xfe", "utf-16-le"),
 )
 
+_GB_CHARSET_NAMES: frozenset[str] = frozenset({"gbk", "gb2312", "gb18030"})
+_CT_CHARSET_RE = re.compile(
+    r"""(?:^|[;\s])charset\s*=\s*['"]?\s*([A-Za-z0-9._-]{2,32})""",
+    re.IGNORECASE,
+)
+_META_TAG_BYTES_RE = re.compile(rb"<meta\b[^>]{0,512}>", re.IGNORECASE)
+_META_DIRECT_CHARSET_RE = re.compile(
+    rb"""(?<=[\s;'"])charset\s*=\s*['"]?\s*(gb(?:k|2312|18030))\b""",
+    re.IGNORECASE,
+)
+_META_HTTP_EQUIV_CT_RE = re.compile(
+    rb"""\bhttp-equiv\s*=\s*['"]?content-type\b""",
+    re.IGNORECASE,
+)
+_META_CONTENT_CHARSET_RE = re.compile(
+    rb"""\bcontent\s*=\s*['"][^'"]{0,256}(?<=['";\s])charset\s*=\s*(gb(?:k|2312|18030))\b""",
+    re.IGNORECASE,
+)
 
-def normalize_text_bytes(data: bytes) -> tuple[bytes, str | None]:
+
+def _explicit_gb_charset(raw: bytes, content_type: str = "") -> str | None:
+    """Return ``"gb18030"`` only when HTTP Content-Type or HTML meta explicitly declares GBK/GB2312/GB18030."""
+    if content_type:
+        ct_match = _CT_CHARSET_RE.search(content_type)
+        if ct_match is not None:
+            declared = ct_match.group(1).strip().lower()
+            return "gb18030" if declared in _GB_CHARSET_NAMES else None
+
+    head = raw[:4096]
+    if b"<meta" not in head.lower():
+        return None
+    for m in _META_TAG_BYTES_RE.finditer(head):
+        tag = m.group(0)
+        if _META_HTTP_EQUIV_CT_RE.search(tag):
+            if _META_CONTENT_CHARSET_RE.search(tag):
+                return "gb18030"
+        elif _META_DIRECT_CHARSET_RE.search(tag):
+            return "gb18030"
+    return None
+
+
+def normalize_text_bytes(
+    data: bytes, declared_charset: str | None = None
+) -> tuple[bytes, str | None]:
     """把带 UTF-16/32 BOM 的证据**严格**转成 UTF-8 字节；返回 ``(字节, 失败原因或 None)``。
 
     ★为什么必须做而不能原样入库：:func:`looks_binary` 有意为 UTF-16/32 BOM 开了放行口
@@ -232,6 +275,12 @@ def normalize_text_bytes(data: bytes) -> tuple[bytes, str | None]:
             text = data[len(bom) :].decode(codec, errors="strict")
         except (UnicodeDecodeError, LookupError) as exc:
             return data, f"{codec} BOM 证据解码失败（{type(exc).__name__}），未读入"
+        return text.encode("utf-8"), None
+    if declared_charset and declared_charset.strip().lower() in _GB_CHARSET_NAMES:
+        try:
+            text = data.decode("gb18030", errors="strict")
+        except (UnicodeDecodeError, LookupError) as exc:
+            return data, f"{declared_charset} 证据解码失败（{type(exc).__name__}），未读入"
         return text.encode("utf-8"), None
     return data, None
 

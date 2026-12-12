@@ -301,6 +301,15 @@ def _head(
             + sum(abs(it.delta_bp[idx]) for it in interactions)
         )
         _check(bound <= MAX_SAFE_SCORE_ABS, "int64_bound")
+    min_benign = _ints(row["min_benign_margin_bp"], c)
+    min_score = _ints(row["min_score_threshold_bp"], c)
+    min_runner_up = _integer(row["min_runner_up_margin_bp"], 0)
+    if min_runner_up == 0 and c > 2:
+        _check(
+            all(min_score[i] <= min_score[i + 1] for i in range(1, c - 1))
+            and all(min_benign[i] <= min_benign[i + 1] for i in range(1, c - 1)),
+            "invalid_tie_thresholds",
+        )
     return HeadSpec(
         planes,
         enabled,
@@ -309,9 +318,9 @@ def _head(
         bias,
         weights,
         tuple(interactions),
-        _ints(row["min_benign_margin_bp"], c),
-        _ints(row["min_score_threshold_bp"], c),
-        _integer(row["min_runner_up_margin_bp"], 0),
+        min_benign,
+        min_score,
+        min_runner_up,
     )
 
 

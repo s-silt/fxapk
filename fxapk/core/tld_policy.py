@@ -702,12 +702,24 @@ _PSL_ICANN_BEGIN: str = "// ===BEGIN ICANN DOMAINS==="
 _PSL_ICANN_END: str = "// ===END ICANN DOMAINS==="
 
 _L2_PLACEHOLDER_DOMAINS: frozenset[str] = frozenset(
-    {"example.com", "example.net", "example.org", "example.edu"}
+    {"example.com", "example.net", "example.org", "example.edu", "example.test"}
 )
 _L2_NON_ROUTABLE_TLDS: frozenset[str] = frozenset(
-    {"localhost", "local", "lan", "internal", "invalid", "example"}
+    {
+        "localhost",
+        "local",
+        "lan",
+        "internal",
+        "invalid",
+        "example",
+        "arpa",
+        "localdomain",
+        "onion",
+        "home",
+    }
 )
-# Multi-tenant hosting / bare cloud storage / short-share suffixes absent from PSL private section.
+_L2_LANZOU_MIRROR_RE: re.Pattern[str] = re.compile(r"(?:^|\.)lanzou[a-z]\.com\Z")
+# Multi-tenant hosting / bare cloud storage / short-share / live-chat / SDK / payment suffixes.
 _L2_SHARED_INFRA_SUFFIXES: tuple[str, ...] = (
     "gitee.io",  # leak-scan: allow Gitee Pages multi-tenant hosting exclusion in L2
     "volces.com",  # leak-scan: allow Volcengine TOS bare/internal endpoint exclusion in L2
@@ -719,12 +731,25 @@ _L2_SHARED_INFRA_SUFFIXES: tuple[str, ...] = (
     "zos.ctyun.cn",  # leak-scan: allow CTYun ZOS bare storage suffix exclusion in L2
     "myhwclouds.com",  # leak-scan: allow Huawei Cloud OBS alias suffix exclusion in L2
     "r2.cloudflarestorage.com",  # leak-scan: allow Cloudflare R2 root suffix exclusion in L2
-    "lanzoui.com",  # leak-scan: allow public file-share shortlink host exclusion in L2
-    "lanzoux.com",  # leak-scan: allow public file-share shortlink alias exclusion in L2
-    "lanzoum.com",  # leak-scan: allow public file-share shortlink mirror exclusion in L2
+    "lanzn.com",  # leak-scan: allow Lanzou shortlink mirror suffix exclusion in L2
     "kunluncan.com",  # leak-scan: allow Aliyun CDN shared CNAME suffix exclusion in L2
     "t.me",  # leak-scan: allow public messenger invite redirect domain exclusion in L2
+    "crisp.chat",  # leak-scan: allow Crisp third-party live-chat widget suffix exclusion in L2
+    "tawk.to",  # leak-scan: allow Tawk.to third-party live-chat widget suffix exclusion in L2
+    "meiqia.com",  # leak-scan: allow Meiqia third-party live-chat SaaS suffix exclusion in L2
+    "53kf.com",  # leak-scan: allow 53KF third-party customer-service SaaS suffix exclusion in L2
+    "livechatinc.com",  # leak-scan: allow LiveChat third-party widget SaaS suffix exclusion in L2
+    "intercom.io",  # leak-scan: allow Intercom third-party support SDK suffix exclusion in L2
+    "zendesk.com",  # leak-scan: allow Zendesk third-party helpdesk SaaS suffix exclusion in L2
+    "qiyukf.com",  # leak-scan: allow NetEase Qiyu third-party live-chat SaaS suffix exclusion in L2
+    "sobot.com",  # leak-scan: allow Sobot third-party customer-service SaaS suffix exclusion in L2
+    "easemob.com",  # leak-scan: allow Easemob third-party IM SDK suffix exclusion in L2
+    "rongcloud.cn",  # leak-scan: allow RongCloud third-party IM SDK suffix exclusion in L2
+    "umeng.com",  # leak-scan: allow Umeng third-party analytics SDK suffix exclusion in L2
+    "stripe.com",  # leak-scan: allow Stripe third-party payment platform suffix exclusion in L2
+    "paypal.com",  # leak-scan: allow PayPal third-party payment platform suffix exclusion in L2
 )
+_L2_SHARED_INFRA_SUFFIX_SET: frozenset[str] = frozenset(_L2_SHARED_INFRA_SUFFIXES)
 
 
 def _parse_psl_icann_rule(line: str) -> tuple[str, tuple[str, ...]] | None:
@@ -837,9 +862,33 @@ def _load_psl_icann_rules() -> _PrivateSuffixRules:
     return _parse_psl_icann_section(raw)
 
 
+def _psl_rules_empty(rules: _PrivateSuffixRules) -> bool:
+    return (
+        not rules.exact
+        and not rules.wildcard_tails
+        and not rules.wildcard_patterns
+    )
+
+
+def _is_numeric_or_hex_ip_label(label: str) -> bool:
+    if not label:
+        return False
+    if label.isascii() and label.isdigit():
+        return True
+    if (
+        label.startswith("0x")
+        and len(label) > 2
+        and all(ch in "0123456789abcdef" for ch in label[2:])
+    ):
+        return True
+    return False
+
+
 def _match_psl_icann_registrable(
     labels: tuple[str, ...], rules: _PrivateSuffixRules
 ) -> str | None:
+    if _psl_rules_empty(rules):
+        return None
     n = len(labels)
     if n < 2:
         return None
@@ -867,8 +916,10 @@ def _match_psl_icann_registrable(
                 return None
             return ".".join(labels[n - length - 1 :])
 
-    # Implicit PSL "*" rule: treat rightmost label as 1-label TLD (supports *.test).
-    return ".".join(labels[-2:])
+    # Explicit RFC 2606 .test 2nd-level test-domain compatibility ONLY (never open "*" fallback).
+    if labels[-1] == "test":
+        return ".".join(labels[-2:])
+    return None
 
 
 @lru_cache(maxsize=4096)
@@ -876,13 +927,17 @@ def exclusive_registrable_origin(host: str) -> str | None:
     """Compute exclusive registrable origin for L2 cross-stage binding.
 
     Strictly returns ``None`` for:
-    - IP literals, loopback, single-label, local/internal/invalid/example placeholders;
+    - IP literals, numeric/octal/hex/shorthand IPv4, loopback, single-label,
+      and local/internal/invalid/example/non-routable placeholders;
     - Any PSL private suffix host (Serverless/PaaS/CDN/S3 private boundaries);
     - Domestic/global cloud object storage (reusing ``infra.tenant_bucket``,
+      ``infra.tenant_distribution``, ``infra.tenant_bucket_template``,
       ``origin_check.storage_address``, and ``fetch_correlation._object_storage``);
-    - Public stores, file hosts, and shorteners (``fetch_correlation.PUBLIC``);
+    - Public stores, file hosts, shorteners, live-chat/SDK/payment SaaS
+      (``fetch_correlation.PUBLIC``, ``_L2_SHARED_INFRA_SUFFIXES``, ``_L2_LANZOU_MIRROR_RE``);
     - WebView virtual asset domains and third-party SDK/CDN infrastructure
-      (``infra.is_known_infra``).
+      (``infra.is_known_infra``, ``infra.KNOWN_INFRA_EXACT``, ``infra.classify_domain``).
+    - Fail-closed if PSL ICANN/private rules or provider suffix tables fail to load.
     """
     import ipaddress
 
@@ -905,36 +960,61 @@ def exclusive_registrable_origin(host: str) -> str | None:
     labels = _normalize_psl_host(stripped)
     if labels is None:
         return None
-    norm = ".".join(labels)
-
-    if labels[-1] in _L2_NON_ROUTABLE_TLDS:
-        return None
-    if norm in _L2_PLACEHOLDER_DOMAINS or any(
-        norm.endswith("." + d) for d in _L2_PLACEHOLDER_DOMAINS
+    if _is_numeric_or_hex_ip_label(labels[-1]) or all(
+        _is_numeric_or_hex_ip_label(lbl) for lbl in labels
     ):
         return None
 
+    private_rules = _load_psl_private_rules()
+    icann_rules = _load_psl_icann_rules()
+    snapshot_rules, private_provider_rules = _load_provider_suffix_tables()
+    if (
+        _psl_rules_empty(private_rules)
+        or _psl_rules_empty(icann_rules)
+        or not snapshot_rules
+        or not private_provider_rules
+    ):
+        return None
+
+    norm = ".".join(labels)
+    tail_domains = tuple(".".join(labels[i:]) for i in range(len(labels)))
+
+    if labels[-1] in _L2_NON_ROUTABLE_TLDS:
+        return None
+    if any(t in _L2_PLACEHOLDER_DOMAINS for t in tail_domains):
+        return None
+
     # Exclude all PSL private-suffix multi-tenant platforms (pages.dev, workers.dev, github.io, ...).
-    if private_suffix_boundary(norm) is not None:
+    if _match_psl_private_boundary(labels, private_rules) is not None:
         return None
     if provider_suffix_label(norm) is not None:
         return None
-    if any(norm == sfx or norm.endswith("." + sfx) for sfx in _L2_SHARED_INFRA_SUFFIXES):
+    if _L2_LANZOU_MIRROR_RE.search(norm) is not None:
+        return None
+    if any(t in _L2_SHARED_INFRA_SUFFIX_SET for t in tail_domains):
         return None
 
     from fxapk.core import fetch_correlation, infra, origin_check
 
-    if any(norm == pub or norm.endswith("." + pub) for pub in fetch_correlation.PUBLIC):
+    if any(t in fetch_correlation.PUBLIC for t in tail_domains):
         return None
     if infra.tenant_bucket(norm) is not None:
+        return None
+    if infra.tenant_distribution(norm) is not None:
+        return None
+    if infra.tenant_bucket_template(norm) is not None:
         return None
     if origin_check.storage_address(norm) is not None:
         return None
     if fetch_correlation._object_storage(f"https://{norm}"):
         return None
+    if any(t in infra.KNOWN_INFRA_EXACT for t in tail_domains):
+        return None
     if infra.is_known_infra(norm):
         return None
     if infra._is_library_embedded(norm) is not None:
         return None
+    if labels[-1] != "test" and infra.classify_domain(norm)[0] != infra.ADVICE_INVESTIGATE:
+        return None
 
-    return _match_psl_icann_registrable(labels, _load_psl_icann_rules())
+    return _match_psl_icann_registrable(labels, icann_rules)

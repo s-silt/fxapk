@@ -857,9 +857,34 @@ def test_redteam3_m4_cli_handoff_binding_missing_sha_and_duplicate_keys(tmp_path
     handoff_path = tmp_path / "handoff.json"
     handoff_path.write_text(json.dumps(valid_handoff), encoding="utf-8")
 
-    # Valid matching handoff + web_report grants L1 primary=True.
+    # Valid matching handoff + verified --apk + web_report grants L1 primary=True.
     out_ok = tmp_path / "l1_ok.json"
     res_ok = runner.invoke(
+        app,
+        [
+            "recognize",
+            "sideload",
+            "--web-report",
+            str(web_path),
+            "--apk-report",
+            str(apk_rep_path),
+            "--apk",
+            str(apk_file),
+            "--handoff",
+            str(handoff_path),
+            "--out",
+            str(out_ok),
+        ],
+    )
+    assert res_ok.exit_code == 0, res_ok.stderr
+    assert "attribution=L1_DELIVERY_HASH_VERIFIED" in res_ok.stdout
+    assert "primary=True" in res_ok.stdout
+    doc_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+    assert "static_cert_review_reason" in doc_ok["items"][0]["exemption"]
+
+    # P1-8: --handoff WITHOUT verified --apk MUST refuse unverified L1a spoofing.
+    out_no_apk = tmp_path / "l1_no_apk.json"
+    res_no_apk = runner.invoke(
         app,
         [
             "recognize",
@@ -871,12 +896,12 @@ def test_redteam3_m4_cli_handoff_binding_missing_sha_and_duplicate_keys(tmp_path
             "--handoff",
             str(handoff_path),
             "--out",
-            str(out_ok),
+            str(out_no_apk),
         ],
     )
-    assert res_ok.exit_code == 0, res_ok.stderr
-    assert "attribution=L1_DELIVERY_HASH_VERIFIED" in res_ok.stdout
-    assert "primary=True" in res_ok.stdout
+    assert res_no_apk.exit_code == 0, res_no_apk.stderr
+    assert "attribution=NONE" in res_no_apk.stdout
+    assert "primary=False" in res_no_apk.stdout
 
     # P0-1: Cross-case handoff paired with a different web_report MUST fail closed.
     res_cross = runner.invoke(

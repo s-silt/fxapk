@@ -6,6 +6,7 @@ import binascii
 import copy
 import hashlib
 import ipaddress
+import logging
 from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -13,13 +14,14 @@ from urllib.parse import urljoin, urlsplit
 
 from fxapk.analyzers._common import EndpointCollector
 from fxapk.analyzers.endpoints import EndpointsAnalyzer
-from fxapk.analyzers.web_evidence import MAX_FILES, _iter_text, coverage_meta_categories_for
+from fxapk.analyzers.web_evidence import MAX_FILES, coverage_meta_categories_for
 from fxapk.core.json_contract import parse_finite_json_float, reject_nonfinite_json_constant
 from fxapk.core.json_io import loads_bounded
 from fxapk.core.models import AnalyzerResult, Evidence
 from fxapk.core.registry import BaseAnalyzer
 from fxapk.core.webctx import (
-    WebBodyInput, WebContext, canonical_evidence_name, looks_binary, normalize_text_bytes,
+    WebBodyInput, WebContext, _explicit_gb_charset, canonical_evidence_name,
+    looks_binary, normalize_text_bytes,
 )
 
 if TYPE_CHECKING:
@@ -30,6 +32,66 @@ MAX_BODY_BYTES = 1024 * 1024
 MAX_TOTAL_BODY_BYTES = 4 * 1024 * 1024
 #: HAR inputs totalling at least this many bytes are decoded in the owned, bounded child.
 ISOLATION_MIN_INPUT_BYTES = 16 * 1024 * 1024
+
+logger = logging.getLogger(__name__)
+_MIME_WS_TRANS = str.maketrans("", "", "\r\n \t")
+_BINARY_MIME_PREFIXES: tuple[str, ...] = ("image/", "video/", "audio/", "font/")
+_BINARY_MIMES: frozenset[str] = frozenset(
+    {
+        "application/octet-stream",
+        "application/pdf",
+        "application/zip",
+        "application/x-zip-compressed",
+        "application/gzip",
+        "application/x-gzip",
+        "application/wasm",
+        "application/vnd.android.package-archive",
+    }
+)
+_MIME_VIRTUAL_SUFFIX: dict[str, str] = {
+    "text/html": ".html",
+    "application/xhtml+xml": ".html",
+    "application/javascript": ".js",
+    "text/javascript": ".js",
+    "application/ecmascript": ".js",
+    "text/ecmascript": ".js",
+    "application/x-javascript": ".js",
+    "application/json": ".json",
+    "text/json": ".json",
+}
+
+
+def _is_binary_mime(mime: str) -> bool:
+    if not mime or mime == "image/svg+xml":
+        return False
+    return mime.startswith(_BINARY_MIME_PREFIXES) or mime in _BINARY_MIMES
+
+
+def _response_content_types(
+    response: Mapping[str, object], content: Mapping[str, object]
+) -> tuple[str, str]:
+    """Return ``(mime_base, content_type_for_charset)`` from content.mimeType and response headers."""
+    raw_mime = content.get("mimeType")
+    mime_full = raw_mime.strip() if isinstance(raw_mime, str) else ""
+    header_ct = ""
+    headers = response.get("headers")
+    if isinstance(headers, list):
+        for item in headers[:256]:
+            if not isinstance(item, Mapping):
+                continue
+            name = item.get("name")
+            val = item.get("value")
+            if isinstance(name, str) and name.strip().lower() == "content-type" and isinstance(val, str):
+                header_ct = val.strip()
+                break
+    elif isinstance(headers, Mapping):
+        for name, val in headers.items():
+            if isinstance(name, str) and name.strip().lower() == "content-type" and isinstance(val, str):
+                header_ct = val.strip()
+                break
+    mime_base = (mime_full or header_ct).split(";", 1)[0].strip().lower()
+    ct_for_charset = header_ct if (header_ct and "charset" in header_ct.lower()) else (mime_full or header_ct)
+    return mime_base, ct_for_charset
 
 
 def _http_url(value: object, base: str = "") -> str | None:
@@ -263,20 +325,58 @@ def _decode_har_raw(ctx: "AnalysisContext") -> tuple[AnalyzerResult, tuple[WebBo
 
     The result carries HAR records/coverage; virtual bodies carry their exact entry and source hashes.
     """
+    from fxapk.core.isolated_ingest import IngestLimits
+
     result = AnalyzerResult(analyzer="web_har")
     collector = EndpointCollector()
     records: list[dict[str, object]] = []
     bodies: list[WebBodyInput] = []
-    raw_inputs: dict[str, bytes] = {}
     gaps: dict[str, int] = {}
     total_body = 0
     examined = 0
+    max_har_input_bytes = IngestLimits().max_input_bytes
 
     def gap(code: str) -> None:
         gaps[code] = gaps.get(code, 0) + 1
 
-    for path, text in _iter_text(ctx, "web_har", (".har", ".har.json"), result, raw_inputs=raw_inputs):
-        source_sha256 = hashlib.sha256(raw_inputs[path]).hexdigest()
+    try:
+        raw_paths = [p for p in ctx.list_files() if isinstance(p, str)]
+    except Exception:
+        logger.exception("[web_har] 列举 HAR 证据文件失败")
+        result.meta["web_har_list_failed"] = True
+        raw_paths = []
+
+    har_files_read = 0
+    io_read_failed = 0
+    total_har_input_bytes = 0
+    for path in sorted(raw_paths):
+        if not path.lower().endswith(_HAR_SUFFIXES):
+            continue
+        if har_files_read >= MAX_FILES:
+            result.meta["web_har_files_truncated"] = True
+            break
+        try:
+            data = ctx.read_file(path)
+        except Exception:
+            logger.exception("[web_har] 读取 HAR 证据失败：%s", path)
+            io_read_failed += 1
+            continue
+        if not isinstance(data, (bytes, bytearray)):
+            if data is not None:
+                io_read_failed += 1
+            continue
+        raw_har = bytes(data)
+        if total_har_input_bytes + len(raw_har) > max_har_input_bytes:
+            gap("har_input_budget_exceeded")
+            break
+        total_har_input_bytes += len(raw_har)
+        har_files_read += 1
+        source_sha256 = hashlib.sha256(raw_har).hexdigest()
+        try:
+            text = raw_har.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            gap("invalid_har_json")
+            continue
         try:
             payload = loads_bounded(
                 text.lstrip("\ufeff"), parse_constant=reject_nonfinite_json_constant,
@@ -353,6 +453,7 @@ def _decode_har_raw(ctx: "AnalysisContext") -> tuple[AnalyzerResult, tuple[WebBo
                     gap("invalid_server_ip")
             content = response.get("content")
             content = content if isinstance(content, Mapping) else {}
+            mime, content_type = _response_content_types(response, content)
             body = content.get("text")
             if isinstance(body, str):
                 if len(body) > MAX_BODY_BYTES * 2:
@@ -363,35 +464,44 @@ def _decode_har_raw(ctx: "AnalysisContext") -> tuple[AnalyzerResult, tuple[WebBo
                         encoding = content.get("encoding")
                         if encoding not in (None, "", "base64"):
                             raise ValueError("unsupported_body_encoding")
-                        raw = base64.b64decode(body, validate=True) if encoding == "base64" else body.encode("utf-8")
-                        if len(raw) > MAX_BODY_BYTES or total_body + len(raw) > MAX_TOTAL_BODY_BYTES:
+                        if encoding == "base64":
+                            raw = base64.b64decode(body.translate(_MIME_WS_TRANS), validate=True)
+                        else:
+                            raw = body.encode("utf-8")
+                        if len(raw) > MAX_BODY_BYTES:
                             row["body_state"] = "over_limit"
                             gap("body_budget_exceeded")
-                        else:
-                            total_body += len(raw)
+                        elif _is_binary_mime(mime) or looks_binary(raw):
                             row["body_state"] = "captured"
                             row["body_sha256"] = hashlib.sha256(raw).hexdigest()
-                            # Publish derived inputs without mutating ctx's evidence inventory.
-                            plain, decode_error = normalize_text_bytes(raw)
-                            if decode_error is not None:
-                                gap("body_text_decode_error")
-                            elif not looks_binary(plain) and entry.get("_body_content_encoding") in (None, "", "identity"):
-                                virtual = canonical_evidence_name(location + "/response/content.body", plain)
-                                mime = content.get("mimeType")
-                                mime = mime.split(";", 1)[0].strip().lower() if isinstance(mime, str) else ""
-                                if virtual.endswith(".txt") and mime in (
-                                    "application/javascript", "text/javascript",
-                                    "application/ecmascript", "text/ecmascript",
-                                ):
-                                    virtual = virtual[:-4] + ".js"
-                                row["body_location"] = virtual
-                                row["body_text_sha256"] = hashlib.sha256(plain).hexdigest()
-                                bodies.append(WebBodyInput(
-                                    location=virtual, data=plain, source_file=path,
-                                    source_sha256=source_sha256, entry_ref=location,
-                                    body_sha256=hashlib.sha256(raw).hexdigest(),
-                                    body_truncated=entry.get("_body_truncated") is True,
-                                ))
+                        else:
+                            declared_gb = _explicit_gb_charset(raw, content_type) if encoding == "base64" else None
+                            plain, decode_error = normalize_text_bytes(raw, declared_charset=declared_gb)
+                            if decode_error is None and looks_binary(plain):
+                                row["body_state"] = "captured"
+                                row["body_sha256"] = hashlib.sha256(raw).hexdigest()
+                            elif total_body + len(raw) > MAX_TOTAL_BODY_BYTES:
+                                row["body_state"] = "over_limit"
+                                gap("body_budget_exceeded")
+                            else:
+                                total_body += len(raw)
+                                row["body_state"] = "captured"
+                                raw_sha256 = hashlib.sha256(raw).hexdigest()
+                                row["body_sha256"] = raw_sha256
+                                if decode_error is not None:
+                                    gap("body_text_decode_error")
+                                elif entry.get("_body_content_encoding") in (None, "", "identity"):
+                                    virtual = canonical_evidence_name(location + "/response/content.body", plain)
+                                    if virtual.endswith(".txt") and mime in _MIME_VIRTUAL_SUFFIX:
+                                        virtual = virtual[:-4] + _MIME_VIRTUAL_SUFFIX[mime]
+                                    row["body_location"] = virtual
+                                    row["body_text_sha256"] = hashlib.sha256(plain).hexdigest()
+                                    bodies.append(WebBodyInput(
+                                        location=virtual, data=plain, source_file=path,
+                                        source_sha256=source_sha256, entry_ref=location,
+                                        body_sha256=raw_sha256,
+                                        body_truncated=entry.get("_body_truncated") is True,
+                                    ))
                     except (ValueError, UnicodeError, binascii.Error):
                         row["body_state"] = "decode_error"
                         gap("body_decode_error")
@@ -411,13 +521,14 @@ def _decode_har_raw(ctx: "AnalysisContext") -> tuple[AnalyzerResult, tuple[WebBo
                     row["body_state"] = "captured_truncated"
             records.append(row)
     result.endpoints.extend(collector.endpoints({"url": 0, "domain": 1, "ip": 2}))
-    failed = gaps.get("invalid_har_json", 0) + gaps.get("missing_entries", 0)
+    failed = io_read_failed + gaps.get("invalid_har_json", 0) + gaps.get("missing_entries", 0)
     if failed:
         result.meta["web_har_read_failed"] = int(result.meta.get("web_har_read_failed", 0)) + failed
     if gaps.get("entry_budget_exceeded") or gaps.get("body_budget_exceeded"):
         result.meta["web_har_items_truncated"] = gaps.get("entry_budget_exceeded", 0) + gaps.get("body_budget_exceeded", 0)
-    if gaps.get("exported_body_truncated"):
-        result.meta["web_har_content_truncated"] = gaps["exported_body_truncated"]
+    content_truncated = gaps.get("exported_body_truncated", 0) + gaps.get("har_input_budget_exceeded", 0)
+    if content_truncated:
+        result.meta["web_har_content_truncated"] = content_truncated
     result.meta["web_har_records"] = records
     result.meta["web_har_summary"] = {
         "examined_entries": examined, "processed_entries": len(records), "decoded_body_bytes": total_body,

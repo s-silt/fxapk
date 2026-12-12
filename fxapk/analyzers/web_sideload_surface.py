@@ -68,8 +68,97 @@ _SIDELOAD_SUFFIXES: tuple[str, ...] = (
 )
 
 _SKIP_CODE_TAGS: frozenset[str] = frozenset(
-    {"code", "pre", "samp", "kbd", "template", "noscript", "style", "script"}
+    {"template", "noscript", "style", "script"}
 )
+
+_BLOCK_TEXT_TAGS: frozenset[str] = frozenset(
+    {
+        "div",
+        "p",
+        "li",
+        "tr",
+        "td",
+        "th",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "br",
+        "hr",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "nav",
+        "main",
+        "form",
+        "table",
+        "ul",
+        "ol",
+        "blockquote",
+        "pre",
+        "option",
+        "dt",
+        "dd",
+    }
+)
+
+_P_CLOSERS: frozenset[str] = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "details",
+        "dialog",
+        "dir",
+        "div",
+        "dl",
+        "fieldset",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hgroup",
+        "hr",
+        "main",
+        "menu",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "search",
+        "section",
+        "table",
+        "ul",
+    }
+)
+_P_STOP_TAGS: frozenset[str] = frozenset(
+    {"td", "th", "caption", "template", "body", "html", "applet", "marquee", "object"}
+)
+_AUTO_CLOSE_RULES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "li": (frozenset({"li", "p"}), frozenset({"ul", "ol", "menu", "dir", "template", "table", "td", "th", "body", "html"})),
+    "dt": (frozenset({"dt", "dd", "p"}), frozenset({"dl", "template", "table", "td", "th", "body", "html"})),
+    "dd": (frozenset({"dt", "dd", "p"}), frozenset({"dl", "template", "table", "td", "th", "body", "html"})),
+    "option": (frozenset({"option"}), frozenset({"select", "optgroup", "template", "body", "html"})),
+    "optgroup": (frozenset({"option", "optgroup"}), frozenset({"select", "template", "body", "html"})),
+    "td": (frozenset({"td", "th"}), frozenset({"tr", "thead", "tbody", "tfoot", "table", "template", "body", "html"})),
+    "th": (frozenset({"td", "th"}), frozenset({"tr", "thead", "tbody", "tfoot", "table", "template", "body", "html"})),
+    "tr": (frozenset({"td", "th", "tr"}), frozenset({"thead", "tbody", "tfoot", "table", "template", "body", "html"})),
+    "thead": (frozenset({"td", "th", "tr", "thead", "tbody", "tfoot", "colgroup"}), frozenset({"table", "template", "body", "html"})),
+    "tbody": (frozenset({"td", "th", "tr", "thead", "tbody", "tfoot", "colgroup"}), frozenset({"table", "template", "body", "html"})),
+    "tfoot": (frozenset({"td", "th", "tr", "thead", "tbody", "tfoot", "colgroup"}), frozenset({"table", "template", "body", "html"})),
+    "colgroup": (frozenset({"colgroup"}), frozenset({"table", "template", "body", "html"})),
+}
 
 _VOID_TAGS: frozenset[str] = frozenset(
     {
@@ -122,16 +211,18 @@ _EVASION_IMAGE_TOKEN_RE = re.compile(
     r"(?:pure[_-]?mode|anti[_-]?(?:virus|risk)|trust[_-]?(?:cert|app|profile)|chunjing|fanglanjie)",
     re.IGNORECASE,
 )
-_SCRIPT_CLOSE_RE = re.compile(r"</script[ \t\r\n>]", re.IGNORECASE)
+_SCRIPT_CLOSE_RE = re.compile(r"</script(?=[\s/>])", re.IGNORECASE)
+_STYLE_CLOSE_RE = re.compile(r"</style(?=[\s/>])", re.IGNORECASE)
+_RAW_CLOSE_MAX_SPAN = 256
 
 # --- (b) Clipboard invite / channel attribution bridge ---
 _CLIPBOARD_API_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("navigator_clipboard_write", re.compile(r"navigator[ \t]*\.[ \t]*clipboard[ \t]*\.[ \t]*writeText[ \t]*\(")),
-    ("exec_command_copy", re.compile(r"execCommand[ \t]*\([ \t]*['\"]copy['\"][ \t]*\)")),
-    ("clipboard_js", re.compile(r"new[ \t]+ClipboardJS[ \t]*\(")),
+    ("navigator_clipboard_write", re.compile(r"navigator\s*\.\s*clipboard\s*\.\s*writeText\s*\(")),
+    ("exec_command_copy", re.compile(r"execCommand\s*\(\s*['\"]copy['\"]\s*\)")),
+    ("clipboard_js", re.compile(r"new\s+ClipboardJS\s*\(")),
 )
 _URL_PARAM_EXTRACT_RE = re.compile(
-    r"URLSearchParams|location[ \t]*\.[ \t]*(?:search|hash)|getQueryString|getUrlParam",
+    r"URLSearchParams|location\s*\.\s*(?:search|hash)|getQueryString|getUrlParam",
     re.IGNORECASE,
 )
 _ATTRIBUTION_TOKEN_RE = re.compile(
@@ -139,6 +230,21 @@ _ATTRIBUTION_TOKEN_RE = re.compile(
     r"spread[_-]?code|promo[_-]?code|share[_-]?code|邀请码|推荐码|渠道码|推广码|代理码)",
     re.IGNORECASE,
 )
+_CHECKSUM_ONLY_RE = re.compile(
+    r"^(?:"
+    r"(?:(?:sha-?(?:1|224|256|384|512)|md5|crc32|checksum|digest|hash)(?:[ \t]*[:=-][ \t]*|[ \t]+))?"
+    r"(?:[0-9a-fA-F]{32,128}|[0-9a-fA-F]{8})(?:[ \t]+[^\s/\\]{1,128})?"
+    r"|sha(?:256|384|512)-[A-Za-z0-9+/]{32,128}={0,2}"
+    r")$",
+    re.IGNORECASE,
+)
+_HEX_ONLY_8PLUS_RE = re.compile(r"^[0-9a-fA-F]{8,}$")
+_INVITE_CODE_COMPACT_RE = re.compile(
+    r"^(?:INV|VIP|AG|AGENT|REF|PROMO|CODE|CH)(?:[-_:](?=[A-Z0-9]{2,16}$)(?=[A-Z0-9]*\d)[A-Z0-9]{2,16}|(?=[0-9A-Z]*\d)[0-9A-Z]{4,12})$",
+    re.IGNORECASE,
+)
+_CLIP_LITERAL_ARG_RE = re.compile(r"""\s*(['"])([^'"\r\n]{1,512})\1\s*\)""")
+_CLIPBOARD_LOCAL_WINDOW = 1024
 _DOWNLOAD_COUPLE_RE = re.compile(
     r"(?:download|downApk|installApp|openApp|apkUrl|\.apk(?=[?#'\"\s]|$)|itms-services://|\.mobileconfig(?=[?#'\"\s]|$))",
     re.IGNORECASE,
@@ -154,7 +260,11 @@ _APK_RELATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _APK_JS_REDIRECT_RE = re.compile(
-    r"(?:location(?:\.href)?[ \t]*=|window\.open[ \t]*\()[^\n;,})]{0,180}(?:\.apk(?=[?#'\"\s)]|$)|/download/apk\b)",
+    r"(?:location(?:\s*\.\s*href)?\s*=\s*|window\s*\.\s*open\s*\(\s*)(?=\S)[^\n;,})]{0,180}(?:\.apk(?=[?#'\"\s)]|$)|/download/apk\b)",
+    re.IGNORECASE,
+)
+_META_REFRESH_URL_RE = re.compile(
+    r"(?:^|[;\s])url\s*=\s*['\"]?([^'\"\s;>]{1,1024})",
     re.IGNORECASE,
 )
 _ITMS_SERVICES_RE = re.compile(
@@ -178,7 +288,11 @@ _DECLARED_PKG_RE = re.compile(
 
 # --- (d) Visible business DOM topology ---
 _INVITE_INPUT_RE = re.compile(
-    r"(?:invite|referral|recommend|agent[_-]?code|promo[_-]?code|邀请码|推荐码|安全码|代理码)",
+    r"(?:invite|referral|agent[_-]?code|邀请码|推荐码|安全码|代理码)",
+    re.IGNORECASE,
+)
+_OPTIONAL_PROMO_INPUT_RE = re.compile(
+    r"(?:选填|optional|coupon|promo|优惠码|折扣码)",
     re.IGNORECASE,
 )
 _ACCOUNT_INPUT_RE = re.compile(
@@ -221,9 +335,13 @@ _HEX_ESC_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 _UNI_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 _UNI_BRACE_ESC_RE = re.compile(r"\\u\{([0-9a-fA-F]{1,6})\}")
 _FROM_CHAR_CODE_RE = re.compile(
-    r"String\.fromCharCode[ \t]*\([ \t]*([0-9]{1,7}(?:[ \t]*,[ \t]*[0-9]{1,7}){0,255})[ \t]*\)"
+    r"String\.fromCharCode\s*\(\s*((?:0[xX][0-9a-fA-F]{1,6}|[0-9]{1,7})(?:\s*,\s*(?:0[xX][0-9a-fA-F]{1,6}|[0-9]{1,7})){0,255})\s*\)"
 )
 _ATOB_RE = re.compile(r"atob[ \t]*\([ \t]*(['\"])([A-Za-z0-9+/=]{8,2048})\1[ \t]*\)")
+_BRACKET_PROP_RE = re.compile(
+    r"""(?<=[A-Za-z0-9_$\])])\s*\[\s*(['"])([A-Za-z_$][A-Za-z0-9_$]{0,63})\1\s*\]"""
+)
+_CONCAT_TRIGGER_RE = re.compile(r"""['"][ \t\r\n]*\+[ \t\r\n]*['"]""")
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|\\\\)")
 
 # Tokens after which a `/` starts a JavaScript regex literal rather than division.
@@ -232,6 +350,16 @@ _JS_REGEX_PRECEDERS: frozenset[str] = frozenset(
 )
 _JS_REGEX_KEYWORDS: frozenset[str] = frozenset(
     {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "yield", "await"}
+)
+_JS_CTRL_PAREN_KEYWORDS: frozenset[str] = frozenset({"if", "while", "for", "with"})
+_JS_OBJ_PRECEDING_CHARS: frozenset[str] = frozenset(
+    {"=", "(", "[", ",", ":", "?", "+", "-", "*", "%", "&", "|", "^", "~", "!", "<", ">"}
+)
+_JS_OBJ_PRECEDING_WORDS: frozenset[str] = frozenset(
+    {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "yield", "await"}
+)
+_JS_KEYWORD_FORBID_BRACKET: frozenset[str] = frozenset(
+    {"return", "case", "throw", "in", "of", "typeof", "void", "delete", "yield", "await", "else"}
 )
 
 
@@ -294,15 +422,58 @@ def _safe_image_token(raw_src: str, raw_alt: str) -> str:
     return truncate(alt, 80) if alt else "tutorial_img"
 
 
+def _scan_start_tag_end(text: str, idx: int, limit: int) -> int:
+    """Quote-aware bounded scan for '>' ending an HTML start tag at ``idx``."""
+    j = idx + 2
+    while j < limit and text[j] not in " \t\r\n\f/><":
+        j += 1
+    if j >= limit or text[j] == "<":
+        return -1
+    if text[j] == ">":
+        return j
+    after_eq = False
+    while j < limit:
+        ch = text[j]
+        if ch == ">":
+            return j
+        if ch == "<":
+            return -1
+        if ch in " \t\r\n\f/":
+            j += 1
+            continue
+        if ch == "=":
+            after_eq = True
+            j += 1
+            continue
+        if after_eq and ch in ("'", '"'):
+            q_end = text.find(ch, j + 1, limit)
+            if q_end < 0:
+                return -1
+            j = q_end + 1
+            after_eq = False
+            continue
+        if after_eq:
+            while j < limit and text[j] not in " \t\r\n\f><":
+                j += 1
+            after_eq = False
+            continue
+        j += 1
+    return -1
+
+
 def _sanitize_html_for_parser(text: str) -> tuple[str, list[str]]:
-    """Linear O(N) pre-feed HTML sanitizer preventing CVE-2025-6069 / 69534 / 2026-15308.
+    """Linear O(N) quote-aware pre-feed HTML sanitizer preventing CVE-2025-6069 / 69534 / 2026-15308.
 
     Handles:
     - HTML comments (including HTML5 abrupt ``<!-->`` and ``<!--->``) -> space-masked
     - Malformed ``<![`` marked sections (bounded search <= 4096 chars) -> space-masked
     - Excess/unclosed ``<!`` declarations (>64 or missing ``>`` within 256 chars) -> space-masked
     - ``<?`` processing instructions -> space-masked
-    - Unclosed or overlong ``<tag`` / ``</tag`` (> MAX_TAG_SPAN without ``>``) -> escape ``<``
+    - Quote-aware start tag scanning up to ``MAX_TAG_SPAN`` so ``>`` / ``<!--`` inside
+      quoted attributes never truncates a tag or opens a fake comment
+    - ``<script ...>`` and ``<style ...>`` raw-text elements with monotonic close cursors
+      (up to 256 chars before ``>``) and canonicalized ``</script>`` / ``</style>`` closers
+    - Unclosed or overlong ``<tag`` / ``</tag`` (> MAX_TAG_SPAN without ``>``) -> space-masked ``<``
     """
     gaps: list[str] = []
     if "<" not in text:
@@ -315,10 +486,18 @@ def _sanitize_html_for_parser(text: str) -> tuple[str, list[str]]:
     had_malformed_decl = False
     had_unclosed_markup = False
     no_more_comment_close = False
+    next_gt = -1
+    failed_tag_scan_chars = 0
+
     script_search_cursor = 0
     cached_script_close_start = -1
     cached_script_close_end = -1
     no_more_script_close = False
+
+    style_search_cursor = 0
+    cached_style_close_start = -1
+    cached_style_close_end = -1
+    no_more_style_close = False
 
     while pos < n:
         idx = text.find("<", pos)
@@ -401,49 +580,114 @@ def _sanitize_html_for_parser(text: str) -> tuple[str, list[str]]:
                 pos = idx + 2
             continue
 
-        # Normal start/end tag: require '>' before next '<' within MAX_TAG_SPAN to defeat
-        # CPython HTMLParser O(N^2) rescanning on repeated unclosed '<a ' or '</'.
-        if nxt == "/" or nxt.isalpha():
+        if nxt == "/":
+            if text.startswith("</>", idx):
+                out.append("</>")
+                pos = idx + 3
+                continue
+            if idx + 2 < n and text[idx + 2].isalpha():
+                limit = min(idx + MAX_TAG_SPAN, n)
+                end_gt = text.find(">", idx + 2, limit)
+                next_lt = text.find("<", idx + 1, end_gt if end_gt >= 0 else limit)
+                if end_gt >= 0 and next_lt < 0:
+                    out.append(text[idx : end_gt + 1])
+                    pos = end_gt + 1
+                    continue
+            had_unclosed_markup = True
+            out.append(" ")
+            pos = idx + 1
+            continue
+
+        if nxt.isalpha():
             limit = min(idx + MAX_TAG_SPAN, n)
-            end_gt = text.find(">", idx + 2, limit)
-            next_lt = text.find("<", idx + 1, end_gt if end_gt >= 0 else limit)
-            is_script_open = (
-                text[idx : idx + 7].lower() == "<script"
-                and idx + 7 < n
-                and text[idx + 7] in (">", " ", "\t", "\r", "\n", "/")
-            )
-            if is_script_open and end_gt >= 0 and next_lt < 0:
-                search_from = max(script_search_cursor, end_gt + 1)
-                while not no_more_script_close and cached_script_close_start < end_gt + 1:
-                    close_m = _SCRIPT_CLOSE_RE.search(text, search_from)
-                    if close_m is None:
-                        no_more_script_close = True
+            if next_gt < idx + 2:
+                next_gt = text.find(">", idx + 2)
+                if next_gt < 0:
+                    next_gt = n
+            if next_gt >= limit:
+                end_gt = -1
+            elif failed_tag_scan_chars <= MAX_DOM_SCAN_CHARS:
+                end_gt = _scan_start_tag_end(text, idx, limit)
+                if end_gt < 0:
+                    failed_tag_scan_chars += min(MAX_TAG_SPAN, limit - idx)
+            else:
+                next_lt = text.find("<", idx + 1, next_gt)
+                end_gt = next_gt if next_lt < 0 else -1
+
+            if end_gt >= 0:
+                is_script_open = (
+                    text[idx : idx + 7].lower() == "<script"
+                    and idx + 7 < n
+                    and text[idx + 7] in (">", " ", "\t", "\r", "\n", "\f", "/")
+                )
+                is_style_open = (
+                    not is_script_open
+                    and text[idx : idx + 6].lower() == "<style"
+                    and idx + 6 < n
+                    and text[idx + 6] in (">", " ", "\t", "\r", "\n", "\f", "/")
+                )
+                if is_script_open:
+                    search_from = max(script_search_cursor, end_gt + 1)
+                    while not no_more_script_close and cached_script_close_start < end_gt + 1:
+                        close_m = _SCRIPT_CLOSE_RE.search(text, search_from)
+                        if close_m is None:
+                            no_more_script_close = True
+                            cached_script_close_start = -1
+                            cached_script_close_end = -1
+                            break
+                        c_start = close_m.start()
+                        c_end = text.find(">", c_start, min(c_start + _RAW_CLOSE_MAX_SPAN, n))
+                        search_from = c_start + 8
+                        script_search_cursor = search_from
+                        if c_end >= 0:
+                            cached_script_close_start = c_start
+                            cached_script_close_end = c_end
+                            break
+                    if not no_more_script_close and cached_script_close_start >= end_gt + 1:
+                        out.append(text[idx:cached_script_close_start])
+                        out.append("</script>")
+                        pos = cached_script_close_end + 1
                         cached_script_close_start = -1
                         cached_script_close_end = -1
-                        break
-                    c_start = close_m.start()
-                    c_end = text.find(">", c_start, min(c_start + 32, n))
-                    search_from = c_start + 8
-                    script_search_cursor = search_from
-                    if c_end >= 0:
-                        cached_script_close_start = c_start
-                        cached_script_close_end = c_end
-                        break
-                if not no_more_script_close and cached_script_close_start >= end_gt + 1:
-                    out.append(text[idx : cached_script_close_end + 1])
-                    pos = cached_script_close_end + 1
-                    cached_script_close_start = -1
-                    cached_script_close_end = -1
+                        continue
+                    had_unclosed_markup = True
+                    out.append(" ")
+                    pos = idx + 1
                     continue
-                # Unclosed <script> without matching </script>: neutralize opener to stay linear.
-                had_unclosed_markup = True
-                out.append(" ")
-                pos = idx + 1
-                continue
-            if end_gt >= 0 and next_lt < 0:
+
+                if is_style_open:
+                    search_from = max(style_search_cursor, end_gt + 1)
+                    while not no_more_style_close and cached_style_close_start < end_gt + 1:
+                        close_m = _STYLE_CLOSE_RE.search(text, search_from)
+                        if close_m is None:
+                            no_more_style_close = True
+                            cached_style_close_start = -1
+                            cached_style_close_end = -1
+                            break
+                        c_start = close_m.start()
+                        c_end = text.find(">", c_start, min(c_start + _RAW_CLOSE_MAX_SPAN, n))
+                        search_from = c_start + 7
+                        style_search_cursor = search_from
+                        if c_end >= 0:
+                            cached_style_close_start = c_start
+                            cached_style_close_end = c_end
+                            break
+                    if not no_more_style_close and cached_style_close_start >= end_gt + 1:
+                        out.append(text[idx:cached_style_close_start])
+                        out.append("</style>")
+                        pos = cached_style_close_end + 1
+                        cached_style_close_start = -1
+                        cached_style_close_end = -1
+                        continue
+                    had_unclosed_markup = True
+                    out.append(" ")
+                    pos = idx + 1
+                    continue
+
                 out.append(text[idx : end_gt + 1])
                 pos = end_gt + 1
                 continue
+
             had_unclosed_markup = True
             out.append(" ")
             pos = idx + 1
@@ -460,7 +704,38 @@ def _sanitize_html_for_parser(text: str) -> tuple[str, list[str]]:
     return "".join(out), gaps
 
 
-_JS_DELIM_RE = re.compile(r"['\"`/]")
+_JS_DELIM_RE = re.compile(r"['\"`/{}()]")
+_TMPL_DELIM_RE = re.compile(r"[`\\]|\$\{")
+
+
+def _preceding_token(source: str, start: int, pos: int, out: list[str]) -> str:
+    """Return the identifier or operator token immediately preceding ``pos``."""
+    k = pos - 1
+    while k >= start and source[k] in " \t\r\n\f\v":
+        k -= 1
+    if k >= start:
+        if source[k].isalnum() or source[k] in ("_", "$"):
+            w = k
+            while w > start and (source[w - 1].isalnum() or source[w - 1] in ("_", "$")):
+                w -= 1
+            return source[w : k + 1]
+        if source[k] == ">" and k > start and source[k - 1] == "=":
+            return "=>"
+        return source[k]
+    for chunk in reversed(out):
+        ck = len(chunk) - 1
+        while ck >= 0 and chunk[ck] in " \t\r\n\f\v":
+            ck -= 1
+        if ck >= 0:
+            if chunk[ck].isalnum() or chunk[ck] in ("_", "$"):
+                w = ck
+                while w > 0 and (chunk[w - 1].isalnum() or chunk[w - 1] in ("_", "$")):
+                    w -= 1
+                return chunk[w : ck + 1]
+            if chunk[ck] == ">" and ck > 0 and chunk[ck - 1] == "=":
+                return "=>"
+            return chunk[ck]
+    return ""
 
 
 def _allows_regex_after(source: str, start: int, end: int, prev_allows: bool) -> bool:
@@ -487,14 +762,32 @@ def _allows_regex_after(source: str, start: int, end: int, prev_allows: bool) ->
 
 
 def _strip_js_comments(source: str) -> str:
-    """Single-pass JS comment stripper preserving strings, templates, and regex literals."""
+    """Single-pass JS comment stripper preserving strings, nested templates, and regex literals."""
     if "//" not in source and "/*" not in source:
         return source
     out: list[str] = []
     n = len(source)
     i = 0
     prev_allows_regex = True
+    paren_stack: list[bool] = []
+    brace_stack: list[tuple[bool, bool]] = []
     search = _JS_DELIM_RE.search
+    tmpl_search = _TMPL_DELIM_RE.search
+
+    def _scan_template(j: int) -> tuple[int, bool]:
+        while j < n:
+            tm = tmpl_search(source, j)
+            if tm is None:
+                return n, False
+            p = tm.start()
+            if source[p] == "\\":
+                j = p + 2
+                continue
+            if source[p] == "`":
+                return p + 1, False
+            return p + 2, True
+        return n, False
+
     while i < n:
         m = search(source, i)
         if m is None:
@@ -502,7 +795,7 @@ def _strip_js_comments(source: str) -> str:
             break
         pos = m.start()
         ch = source[pos]
-        if ch in ("'", '"', "`"):
+        if ch in ("'", '"'):
             end_q = source.find(ch, pos + 1)
             if end_q < 0:
                 out.append(source[i:])
@@ -525,6 +818,60 @@ def _strip_js_comments(source: str) -> str:
                 out.append(source[i:j])
                 i = j
             prev_allows_regex = False
+            continue
+
+        if ch == "`":
+            next_i, entered_expr = _scan_template(pos + 1)
+            out.append(source[i:next_i])
+            i = next_i
+            if entered_expr:
+                brace_stack.append((True, False))
+                prev_allows_regex = True
+            else:
+                prev_allows_regex = False
+            continue
+
+        if ch == "(":
+            tok = _preceding_token(source, i, pos, out)
+            paren_stack.append(tok in _JS_CTRL_PAREN_KEYWORDS)
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            prev_allows_regex = True
+            continue
+
+        if ch == ")":
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            prev_allows_regex = paren_stack.pop() if paren_stack else False
+            continue
+
+        if ch == "{":
+            tok = _preceding_token(source, i, pos, out)
+            is_obj = (tok in _JS_OBJ_PRECEDING_CHARS or tok in _JS_OBJ_PRECEDING_WORDS) and tok != "=>"
+            brace_stack.append((False, not is_obj))
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            prev_allows_regex = True
+            continue
+
+        if ch == "}":
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            if brace_stack:
+                is_tmpl, allows_rx = brace_stack.pop()
+                if is_tmpl:
+                    next_i, entered_expr = _scan_template(i)
+                    out.append(source[i:next_i])
+                    i = next_i
+                    if entered_expr:
+                        brace_stack.append((True, False))
+                        prev_allows_regex = True
+                    else:
+                        prev_allows_regex = False
+                    continue
+                prev_allows_regex = allows_rx
+            else:
+                prev_allows_regex = False
             continue
 
         # ch == "/"
@@ -579,10 +926,191 @@ def _strip_js_comments(source: str) -> str:
     return "".join(out)
 
 
-def _unescape_js_literals_bounded(source: str) -> str:
-    """Bounded zero-execution decoding of hex/unicode escapes, fromCharCode, and atob."""
-    budget = MAX_JS_DECODE_BUDGET
-    calls = 0
+def _fold_js_string_concats(source: str, budget: int) -> tuple[str, int]:
+    """Single-pass bounded folder for adjacent single/double quoted JS string concatenations."""
+    if budget <= 0 or _CONCAT_TRIGGER_RE.search(source) is None:
+        return source, budget
+    out: list[str] = []
+    n = len(source)
+    i = 0
+    prev_allows_regex = True
+    paren_stack: list[bool] = []
+    brace_stack: list[tuple[bool, bool]] = []
+    search = _JS_DELIM_RE.search
+    tmpl_search = _TMPL_DELIM_RE.search
+
+    def _scan_template(j: int) -> tuple[int, bool]:
+        while j < n:
+            tm = tmpl_search(source, j)
+            if tm is None:
+                return n, False
+            p = tm.start()
+            if source[p] == "\\":
+                j = p + 2
+                continue
+            if source[p] == "`":
+                return p + 1, False
+            return p + 2, True
+        return n, False
+
+    def _scan_quoted_end(start_q: int, quote: str) -> int:
+        j = start_q + 1
+        while j < n:
+            q_pos = source.find(quote, j)
+            if q_pos < 0:
+                return -1
+            bs_pos = source.find("\\", j, q_pos)
+            if bs_pos < 0:
+                return q_pos
+            j = bs_pos + 2
+            while j < n:
+                c = source[j]
+                if c == "\\":
+                    j += 2
+                elif c == quote:
+                    return j
+                else:
+                    j += 1
+            return -1
+        return -1
+
+    while i < n:
+        m = search(source, i)
+        if m is None:
+            out.append(source[i:])
+            break
+        pos = m.start()
+        ch = source[pos]
+        if ch in ("'", '"'):
+            q_end = _scan_quoted_end(pos, ch)
+            if q_end < 0:
+                out.append(source[i:])
+                break
+            out.append(source[i:pos])
+            chunks = [source[pos + 1 : q_end]]
+            folded_len = len(chunks[0])
+            cur_end = q_end
+            merged = False
+            while budget > 0 and folded_len < 4096:
+                k = cur_end + 1
+                while k < n and source[k] in " \t\r\n":
+                    k += 1
+                if k >= n or source[k] != "+":
+                    break
+                k += 1
+                while k < n and source[k] in " \t\r\n":
+                    k += 1
+                if k >= n or source[k] not in ("'", '"'):
+                    break
+                q2 = source[k]
+                q2_end = _scan_quoted_end(k, q2)
+                if q2_end < 0:
+                    break
+                seg = source[k + 1 : q2_end]
+                if q2 != ch and ch in seg:
+                    break
+                if folded_len + len(seg) > 4096:
+                    break
+                chunks.append(seg)
+                folded_len += len(seg)
+                budget = max(0, budget - min(budget, len(seg) + 1))
+                cur_end = q2_end
+                merged = True
+            if merged:
+                out.append(ch + "".join(chunks) + ch)
+            else:
+                out.append(source[pos : cur_end + 1])
+            i = cur_end + 1
+            prev_allows_regex = False
+            continue
+
+        if ch == "`":
+            next_i, entered_expr = _scan_template(pos + 1)
+            out.append(source[i:next_i])
+            i = next_i
+            if entered_expr:
+                brace_stack.append((True, False))
+                prev_allows_regex = True
+            else:
+                prev_allows_regex = False
+            continue
+
+        if ch == "(":
+            tok = _preceding_token(source, i, pos, out)
+            paren_stack.append(tok in _JS_CTRL_PAREN_KEYWORDS)
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            prev_allows_regex = True
+            continue
+
+        if ch == ")":
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            prev_allows_regex = paren_stack.pop() if paren_stack else False
+            continue
+
+        if ch == "{":
+            tok = _preceding_token(source, i, pos, out)
+            is_obj = (tok in _JS_OBJ_PRECEDING_CHARS or tok in _JS_OBJ_PRECEDING_WORDS) and tok != "=>"
+            brace_stack.append((False, not is_obj))
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            prev_allows_regex = True
+            continue
+
+        if ch == "}":
+            out.append(source[i : pos + 1])
+            i = pos + 1
+            if brace_stack:
+                is_tmpl, allows_rx = brace_stack.pop()
+                if is_tmpl:
+                    next_i, entered_expr = _scan_template(i)
+                    out.append(source[i:next_i])
+                    i = next_i
+                    if entered_expr:
+                        brace_stack.append((True, False))
+                        prev_allows_regex = True
+                    else:
+                        prev_allows_regex = False
+                    continue
+                prev_allows_regex = allows_rx
+            else:
+                prev_allows_regex = False
+            continue
+
+        if _allows_regex_after(source, i, pos, prev_allows_regex):
+            j = pos + 1
+            in_class = False
+            while j < n:
+                rc = source[j]
+                if rc == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if rc == "[":
+                    in_class = True
+                elif rc == "]" and in_class:
+                    in_class = False
+                elif rc == "/" and not in_class:
+                    j += 1
+                    break
+                elif rc == "\n":
+                    j += 1
+                    break
+                j += 1
+            out.append(source[i:j])
+            i = j
+            prev_allows_regex = False
+            continue
+
+        out.append(source[i : pos + 1])
+        i = pos + 1
+        prev_allows_regex = False
+    return "".join(out), budget
+
+
+def _extract_js_call_decodes(text: str, budget: int) -> tuple[list[str], int]:
+    """Decode bounded ``String.fromCharCode(...)`` and ``atob(...)`` literals in ``text``."""
+    extras: list[str] = []
 
     def _safe_char(code: int) -> str | None:
         if 0x20 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
@@ -591,7 +1119,85 @@ def _unescape_js_literals_bounded(source: str) -> str:
             return chr(code)
         return None
 
-    decoded = source
+    if "fromCharCode" in text and budget > 0:
+        fcc_calls = 0
+        for m in _FROM_CHAR_CODE_RE.finditer(text):
+            if fcc_calls >= MAX_JS_DECODE_CALLS or budget <= 0:
+                break
+            fcc_calls += 1
+            parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
+            chars: list[str] = []
+            valid = True
+            for part in parts:
+                if part[:2].lower() == "0x":
+                    if len(part) > 8:
+                        valid = False
+                        break
+                    code = int(part, 16)
+                elif len(part) <= 7 and part.isdigit():
+                    code = int(part)
+                else:
+                    valid = False
+                    break
+                ch = _safe_char(code)
+                if ch is None:
+                    valid = False
+                    break
+                chars.append(ch)
+            if valid and chars:
+                piece = "".join(chars)[:budget]
+                budget -= len(piece)
+                extras.append(piece)
+
+    if "atob" in text and budget > 0:
+        atob_calls = 0
+        for m in _ATOB_RE.finditer(text):
+            if atob_calls >= MAX_JS_DECODE_CALLS or budget <= 0:
+                break
+            atob_calls += 1
+            b64_text = m.group(2)
+            try:
+                raw = base64.b64decode(b64_text, validate=True)
+            except (binascii.Error, ValueError):
+                raw = b""
+            if not raw or len(raw) > min(2048, budget):
+                continue
+            try:
+                plain = raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                plain = ""
+            if not plain:
+                continue
+            if all(ord(c) >= 32 or c in "\t\r\n" for c in plain):
+                budget -= len(plain)
+                extras.append(plain)
+
+    return extras, budget
+
+
+def _unescape_js_literals_bounded(source: str) -> str:
+    """Bounded zero-execution decoding of string concats, escapes, bracket access, fromCharCode, and atob."""
+    budget = MAX_JS_DECODE_BUDGET
+
+    def _safe_char(code: int) -> str | None:
+        if 0x20 <= code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
+            return chr(code)
+        if code in (0x09, 0x0A, 0x0D):
+            return chr(code)
+        return None
+
+    decoded, budget = _fold_js_string_concats(source, budget)
+
+    if "\\/" in decoded and budget > 0:
+        parts = decoded.split("\\/")
+        if len(parts) - 1 <= budget:
+            budget -= len(parts) - 1
+            decoded = "/".join(parts)
+        else:
+            take = budget
+            budget = 0
+            decoded = "/".join(parts[: take + 1]) + "\\/".join([""] + parts[take + 1 :])
+
     if "\\x" in decoded:
         def _repl_hex(m: re.Match[str]) -> str:
             nonlocal budget
@@ -630,51 +1236,23 @@ def _unescape_js_literals_bounded(source: str) -> str:
         decoded = _UNI_ESC_RE.sub(_repl_u4, decoded)
         decoded = _UNI_BRACE_ESC_RE.sub(_repl_ubrace, decoded)
 
-    extras: list[str] = []
-    if "fromCharCode" in decoded:
-        for m in _FROM_CHAR_CODE_RE.finditer(decoded):
-            if calls >= MAX_JS_DECODE_CALLS or budget <= 0:
-                break
-            calls += 1
-            parts = [p.strip() for p in m.group(1).split(",") if p.strip()]
-            chars: list[str] = []
-            valid = True
-            for part in parts:
-                if len(part) > 7 or not part.isdigit():
-                    valid = False
-                    break
-                ch = _safe_char(int(part))
-                if ch is None:
-                    valid = False
-                    break
-                chars.append(ch)
-            if valid and chars:
-                piece = "".join(chars)[:budget]
-                budget -= len(piece)
-                extras.append(piece)
+    if "[" in decoded and budget > 0:
+        def _repl_bracket(m: re.Match[str]) -> str:
+            nonlocal budget
+            if budget <= 0:
+                return m.group(0)
+            k = m.start() - 1
+            w = k
+            while w >= 0 and (decoded[w].isalnum() or decoded[w] in ("_", "$")):
+                w -= 1
+            if decoded[w + 1 : k + 1] in _JS_KEYWORD_FORBID_BRACKET:
+                return m.group(0)
+            budget -= 1
+            return "." + m.group(2)
 
-    if "atob" in decoded:
-        for m in _ATOB_RE.finditer(decoded):
-            if calls >= MAX_JS_DECODE_CALLS or budget <= 0:
-                break
-            calls += 1
-            b64_text = m.group(2)
-            try:
-                raw = base64.b64decode(b64_text, validate=True)
-            except (binascii.Error, ValueError):
-                raw = b""
-            if not raw or len(raw) > min(2048, budget):
-                continue
-            try:
-                plain = raw.decode("utf-8", errors="strict")
-            except UnicodeDecodeError:
-                plain = ""
-            if not plain:
-                continue
-            if all(ord(c) >= 32 or c in "\t\r\n" for c in plain):
-                budget -= len(plain)
-                extras.append(plain)
+        decoded = _BRACKET_PROP_RE.sub(_repl_bracket, decoded)
 
+    extras, budget = _extract_js_call_decodes(decoded, budget)
     if extras:
         return decoded + "\n" + "\n".join(extras)
     return decoded
@@ -732,19 +1310,43 @@ def _href_extension(href: str) -> str:
     return ""
 
 
+def _is_checksum_only(val: str) -> bool:
+    v = val.strip()
+    if not v:
+        return True
+    return bool(_CHECKSUM_ONLY_RE.fullmatch(v) or _HEX_ONLY_8PLUS_RE.fullmatch(v))
+
+
+def _is_clipboard_attribution(val: str) -> bool:
+    v = val.strip()
+    if not v or _is_checksum_only(v):
+        return False
+    return bool(_ATTRIBUTION_TOKEN_RE.search(v) or _INVITE_CODE_COMPACT_RE.fullmatch(v))
+
+
 class _BoundedSideloadHtmlParser(HTMLParser):
-    """Single-pass bounded DOM topology extractor (void-element depth safe)."""
+    """Single-pass bounded DOM topology extractor with HTML5 optional-close stack."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.res = _DomScanResult()
         self._node_count = 0
-        self._depth = 0
+        # Stack entries: (tag, label_pair_or_None, id_pair_or_None)
+        self._tag_stack: list[tuple[str, tuple[str, list[str]] | None, tuple[str, list[str]] | None]] = []
         self._skip_depth = 0
         self._text_parts: list[str] = []
         self._text_chars = 0
+        self._pending_break = False
+        self._pending_space = False
         self._form_stack: list[_FormContext] = []
         self._div_input_ctx: _FormContext | None = None
+        self._active_labels: list[tuple[str, list[str]]] = []
+        self._labels_by_for: dict[str, str] = {}
+        self._label_char_budget = 0
+        self._active_ids: list[tuple[str, list[str]]] = []
+        self._id_text_map: dict[str, str] = {}
+        self._pending_inputs: list[tuple[_FormContext, dict[str, str], list[list[str]]]] = []
+        self._clipboard_targets: list[str] = []
 
     def _attr_map(self, attrs: list[tuple[str, str | None]]) -> dict[str, str]:
         out: dict[str, str] = {}
@@ -753,31 +1355,110 @@ class _BoundedSideloadHtmlParser(HTMLParser):
                 out[k.lower()] = v or ""
         return out
 
+    def _pop_tag(self) -> str:
+        tag_name, label_pair, id_pair = self._tag_stack.pop()
+        if tag_name in _SKIP_CODE_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        if tag_name == "form" and self._form_stack:
+            self._form_stack.pop()
+        if label_pair is not None:
+            if self._active_labels and self._active_labels[-1] is label_pair:
+                self._active_labels.pop()
+            for_id, chunks = label_pair
+            if for_id and for_id not in self._labels_by_for and len(self._labels_by_for) < 1024:
+                lbl_txt = " ".join("".join(chunks).split())
+                if lbl_txt:
+                    self._labels_by_for[for_id] = lbl_txt[:256]
+        if id_pair is not None:
+            if self._active_ids and self._active_ids[-1] is id_pair:
+                self._active_ids.pop()
+            elem_id, chunks = id_pair
+            if elem_id and elem_id not in self._id_text_map and len(self._id_text_map) < 1024:
+                id_txt = " ".join("".join(chunks).split())
+                if id_txt:
+                    self._id_text_map[elem_id] = id_txt[:128]
+        if self._skip_depth == 0 and tag_name in _BLOCK_TEXT_TAGS and self._text_parts:
+            self._pending_break = True
+            self._pending_space = False
+        return tag_name
+
+    def _auto_close_for_start(self, tag: str) -> None:
+        rule = _AUTO_CLOSE_RULES.get(tag)
+        if rule is None and tag in _P_CLOSERS:
+            rule = (frozenset({"p"}), _P_STOP_TAGS)
+        if rule is None:
+            return
+        targets, stop_at = rule
+        pop_to: int | None = None
+        for idx in range(len(self._tag_stack) - 1, -1, -1):
+            open_tag = self._tag_stack[idx][0]
+            if open_tag in targets:
+                pop_to = idx
+            elif open_tag in stop_at:
+                break
+        if pop_to is not None:
+            while len(self._tag_stack) > pop_to:
+                self._pop_tag()
+
+    def _record_download_ref(self, ref: str, *, dl_attr: str = "") -> None:
+        ext = _href_extension(ref)
+        if ext == ".itms":
+            safe = _sanitize_extracted_ref(ref, allow_itms=True)
+            if safe and len(self.res.ios_hrefs) < MAX_EXTRACTED_URLS:
+                self.res.ios_hrefs.append(safe)
+        elif ext in (".mobileconfig", ".ipa", ".plist"):
+            safe = _sanitize_extracted_ref(ref, allow_itms=False)
+            if safe and len(self.res.ios_hrefs) < MAX_EXTRACTED_URLS:
+                self.res.ios_hrefs.append(safe)
+        elif ext == ".apk" or (dl_attr.lower().endswith(".apk") and _sanitize_extracted_ref(ref or dl_attr)):
+            safe = _sanitize_extracted_ref(ref or dl_attr, allow_itms=False)
+            if safe and len(self.res.apk_hrefs) < MAX_EXTRACTED_URLS:
+                self.res.apk_hrefs.append(safe)
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._node_count += 1
         if self._node_count > MAX_DOM_NODES:
             self.res.truncated_nodes = True
             return
         t = tag.lower()
+        self._auto_close_for_start(t)
         is_void = t in _VOID_TAGS
-        if not is_void:
-            if self._depth >= MAX_DOM_DEPTH:
-                self.res.truncated_nodes = True
-                return
-            self._depth += 1
+        if not is_void and len(self._tag_stack) >= MAX_DOM_DEPTH:
+            self.res.truncated_nodes = True
+            return
 
         if t in ("pre", "code"):
             self.res.code_block_count += 1
         if t == "article":
             self.res.has_article_tag = True
-        if t in _SKIP_CODE_TAGS:
-            if not is_void:
+
+        was_skipped = self._skip_depth > 0
+        amap = self._attr_map(attrs) if (not was_skipped and t not in _SKIP_CODE_TAGS) else {}
+
+        if not is_void:
+            label_pair: tuple[str, list[str]] | None = None
+            id_pair: tuple[str, list[str]] | None = None
+            if not was_skipped and t not in _SKIP_CODE_TAGS:
+                if t == "label" and len(self._labels_by_for) < 1024:
+                    label_pair = (amap.get("for", "").strip(), [])
+                elem_id = amap.get("id", "").strip()
+                if elem_id and len(self._id_text_map) < 1024:
+                    id_pair = (elem_id, [])
+            if t in _SKIP_CODE_TAGS:
                 self._skip_depth += 1
-            return
-        if self._skip_depth > 0:
+            self._tag_stack.append((t, label_pair, id_pair))
+            if label_pair is not None:
+                self._active_labels.append(label_pair)
+            if id_pair is not None:
+                self._active_ids.append(id_pair)
+
+        if was_skipped or t in _SKIP_CODE_TAGS:
             return
 
-        amap = self._attr_map(attrs)
+        if t in _BLOCK_TEXT_TAGS and self._text_parts:
+            self._pending_break = True
+            self._pending_space = False
+
         combined_attrs = " ".join(
             amap.get(k, "")
             for k in ("id", "class", "name", "placeholder", "aria-label", "title", "alt", "src", "data-src")
@@ -788,6 +1469,9 @@ class _BoundedSideloadHtmlParser(HTMLParser):
             val = amap.get("data-clipboard-text", "").strip()
             if val and len(self.res.data_clipboard_attr_values) < 8:
                 self.res.data_clipboard_attr_values.append(truncate(val, 120))
+            target = amap.get("data-clipboard-target", "").strip()
+            if target and len(self._clipboard_targets) < 16:
+                self._clipboard_targets.append(target[:128])
 
         # Download & dual-platform links (strict extension & rel filtering).
         if t in ("a", "link", "area"):
@@ -795,19 +1479,16 @@ class _BoundedSideloadHtmlParser(HTMLParser):
             if not (t == "link" and (rels & _IGNORED_LINK_RELS)):
                 href = amap.get("href", "").strip()
                 dl_attr = amap.get("download", "").strip()
-                ext = _href_extension(href)
-                if ext == ".itms":
-                    safe = _sanitize_extracted_ref(href, allow_itms=True)
-                    if safe and len(self.res.ios_hrefs) < MAX_EXTRACTED_URLS:
-                        self.res.ios_hrefs.append(safe)
-                elif ext in (".mobileconfig", ".ipa", ".plist"):
-                    safe = _sanitize_extracted_ref(href, allow_itms=False)
-                    if safe and len(self.res.ios_hrefs) < MAX_EXTRACTED_URLS:
-                        self.res.ios_hrefs.append(safe)
-                elif ext == ".apk" or (dl_attr.lower().endswith(".apk") and _sanitize_extracted_ref(href or dl_attr)):
-                    safe = _sanitize_extracted_ref(href or dl_attr, allow_itms=False)
-                    if safe and len(self.res.apk_hrefs) < MAX_EXTRACTED_URLS:
-                        self.res.apk_hrefs.append(safe)
+                self._record_download_ref(href, dl_attr=dl_attr)
+        elif t == "iframe":
+            src = (amap.get("src") or amap.get("data-src") or "").strip()
+            if src:
+                self._record_download_ref(src)
+        elif t == "meta":
+            if amap.get("http-equiv", "").strip().lower() == "refresh":
+                rm = _META_REFRESH_URL_RE.search(amap.get("content", ""))
+                if rm is not None:
+                    self._record_download_ref(rm.group(1))
 
         if t == "img":
             img_meta = " ".join(
@@ -828,6 +1509,11 @@ class _BoundedSideloadHtmlParser(HTMLParser):
             self._form_stack.append(ctx)
             self.res.forms.append(ctx)
         elif t in ("input", "textarea", "select"):
+            if t in ("input", "textarea"):
+                elem_id = amap.get("id", "").strip()
+                elem_val = amap.get("value", "").strip()
+                if elem_id and elem_val and elem_id not in self._id_text_map and len(self._id_text_map) < 1024:
+                    self._id_text_map[elem_id] = elem_val[:128]
             itype = amap.get("type", "text").lower()
             if itype not in _NON_BUSINESS_INPUT_TYPES:
                 self.res.has_business_input = True
@@ -838,20 +1524,26 @@ class _BoundedSideloadHtmlParser(HTMLParser):
                         self._div_input_ctx = _FormContext(tag="implicit_container")
                         self.res.forms.append(self._div_input_ctx)
                     fctx = self._div_input_ctx
-                self._record_input(fctx, amap)
+                fctx.input_count += 1
+                if len(self._pending_inputs) < 1024:
+                    enclosing_labels = [chunks for _, chunks in self._active_labels]
+                    self._pending_inputs.append((fctx, amap, enclosing_labels))
 
-    def _record_input(self, fctx: _FormContext, amap: dict[str, str]) -> None:
-        fctx.input_count += 1
+    def _apply_input_descriptor(
+        self, fctx: _FormContext, amap: dict[str, str], label_texts: list[str]
+    ) -> None:
         itype = amap.get("type", "text").lower()
-        descriptor = " ".join(
+        parts = [
             amap.get(k, "")
             for k in ("name", "id", "placeholder", "autocomplete", "aria-label", "class")
-        )
+        ]
+        parts.extend(label_texts)
+        descriptor = " ".join(p for p in parts if p)
         if itype == "password" or _PASSWORD_INPUT_RE.search(descriptor):
             fctx.has_password = True
         if itype in ("tel", "email") or _ACCOUNT_INPUT_RE.search(descriptor):
             fctx.has_account = True
-        if _INVITE_INPUT_RE.search(descriptor):
+        if _INVITE_INPUT_RE.search(descriptor) and not _OPTIONAL_PROMO_INPUT_RE.search(descriptor):
             fctx.has_invite = True
         if _WITHDRAW_PIN_RE.search(descriptor):
             fctx.has_withdraw_pin = True
@@ -866,28 +1558,76 @@ class _BoundedSideloadHtmlParser(HTMLParser):
         t = tag.lower()
         if t in _VOID_TAGS:
             return
-        if self._depth > 0:
-            self._depth -= 1
-        if t in _SKIP_CODE_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
-            return
-        if t == "form" and self._form_stack:
-            self._form_stack.pop()
+        for idx in range(len(self._tag_stack) - 1, -1, -1):
+            if self._tag_stack[idx][0] == t:
+                while len(self._tag_stack) > idx:
+                    self._pop_tag()
+                return
 
     def handle_data(self, data: str) -> None:
         if self._node_count > MAX_DOM_NODES or self._skip_depth > 0:
             return
+        if not data:
+            return
+        core = " ".join(data.split())
+        if self._active_labels and self._label_char_budget < 65_536:
+            lbl_piece = (" " if data[0].isspace() else "") + core + (" " if core and data[-1].isspace() else "")
+            if lbl_piece:
+                for _, chunks in self._active_labels:
+                    if sum(len(c) for c in chunks) < 256:
+                        take_lbl = lbl_piece[:256]
+                        chunks.append(take_lbl)
+                        self._label_char_budget += len(take_lbl)
+        if self._active_ids:
+            id_piece = (" " if data[0].isspace() else "") + core + (" " if core and data[-1].isspace() else "")
+            if id_piece:
+                for _, chunks in self._active_ids:
+                    if sum(len(c) for c in chunks) < 128:
+                        chunks.append(id_piece[:128])
         if self._text_chars >= 262_144:
             return
-        cleaned = data.strip()
-        if not cleaned:
+        if not core:
+            if self._text_parts and not self._pending_break:
+                self._pending_space = True
             return
-        take = cleaned[: 262_144 - self._text_chars]
-        self._text_parts.append(take)
-        self._text_chars += len(take)
+        had_lead_ws = data[0].isspace()
+        had_tail_ws = data[-1].isspace()
+        prefix = ""
+        if self._text_parts:
+            if self._pending_break:
+                prefix = "\n"
+            elif self._pending_space or had_lead_ws:
+                prefix = " "
+        self._pending_break = False
+        self._pending_space = had_tail_ws
+        piece = prefix + core
+        take = piece[: 262_144 - self._text_chars]
+        if take:
+            self._text_parts.append(take)
+            self._text_chars += len(take)
 
     def finalize(self) -> _DomScanResult:
-        self.res.visible_text = "\n".join(self._text_parts)
+        while self._tag_stack:
+            self._pop_tag()
+        for fctx, amap, enclosing_labels in self._pending_inputs:
+            labels = [" ".join("".join(chunks).split()) for chunks in enclosing_labels]
+            input_id = amap.get("id", "").strip()
+            if input_id and input_id in self._labels_by_for:
+                labels.append(self._labels_by_for[input_id])
+            self._apply_input_descriptor(fctx, amap, [lbl for lbl in labels if lbl])
+        for target in self._clipboard_targets:
+            if not target.startswith("#"):
+                continue
+            target_id = target[1:].strip()
+            if not target_id:
+                continue
+            resolved = self._id_text_map.get(target_id, "").strip()
+            if resolved and len(self.res.data_clipboard_attr_values) < 8:
+                self.res.data_clipboard_attr_values.append(truncate(resolved, 120))
+            if _ATTRIBUTION_TOKEN_RE.search(target_id) and (not resolved or not _is_checksum_only(resolved)):
+                if len(self.res.data_clipboard_attr_values) < 8:
+                    self.res.data_clipboard_attr_values.append(truncate(target_id, 120))
+        self.res.visible_text = "".join(self._text_parts)
         return self.res
 
 
@@ -989,6 +1729,7 @@ class WebSideloadSurfaceAnalyzer(BaseAnalyzer):
             max_file_chars=MAX_DOM_SCAN_CHARS,
             max_total_chars=MAX_TOTAL_SCAN_CHARS,
             max_files=MAX_SIDELOAD_FILES,
+            priority_suffixes=(".html", ".htm", ".body", ".body.txt"),
         )
 
         for path, text in entries:
@@ -1153,30 +1894,40 @@ class WebSideloadSurfaceAnalyzer(BaseAnalyzer):
             file_attr_markers: set[str] = set()
             file_clip_coupled = False
             for block in cleaned_script_blocks:
-                block_apis = {
-                    api_name for api_name, pat in _CLIPBOARD_API_PATTERNS if pat.search(block)
-                }
-                if not block_apis:
-                    continue
-                file_clip_apis.update(block_apis)
-                block_has_url_param = bool(_URL_PARAM_EXTRACT_RE.search(block))
-                block_has_attr_tok = bool(_ATTRIBUTION_TOKEN_RE.search(block))
-                block_has_dl = bool(
-                    _DOWNLOAD_COUPLE_RE.search(block) or has_dom_downloads or has_js_downloads
-                )
-                if block_has_url_param:
-                    file_attr_markers.add("url_param_extract")
-                if block_has_attr_tok:
-                    file_attr_markers.add("invite_or_channel_token")
-                if block_has_dl:
-                    file_attr_markers.add("download_coupled")
-                if block_has_attr_tok or (block_has_url_param and block_has_dl):
-                    file_clip_coupled = True
+                for api_name, pat in _CLIPBOARD_API_PATTERNS:
+                    for cm in pat.finditer(block):
+                        file_clip_apis.add(api_name)
+                        if api_name == "navigator_clipboard_write":
+                            arg_m = _CLIP_LITERAL_ARG_RE.match(block, cm.end())
+                            if arg_m is not None:
+                                arg_lit = arg_m.group(2).strip()
+                                if _is_checksum_only(arg_lit):
+                                    continue
+                                if _INVITE_CODE_COMPACT_RE.fullmatch(arg_lit):
+                                    file_attr_markers.add("invite_or_channel_token")
+                                    file_clip_coupled = True
+                        win_start = max(0, cm.start() - _CLIPBOARD_LOCAL_WINDOW)
+                        win_end = min(len(block), cm.end() + _CLIPBOARD_LOCAL_WINDOW)
+                        window = block[win_start:win_end]
+                        if "fromCharCode" in window or "atob" in window:
+                            local_decodes, _ = _extract_js_call_decodes(window, 8192)
+                            if local_decodes:
+                                window = window + "\n" + "\n".join(local_decodes)
+                        win_has_url_param = bool(_URL_PARAM_EXTRACT_RE.search(window))
+                        win_has_attr_tok = bool(_ATTRIBUTION_TOKEN_RE.search(window))
+                        win_has_dl = bool(_DOWNLOAD_COUPLE_RE.search(window))
+                        if win_has_url_param:
+                            file_attr_markers.add("url_param_extract")
+                        if win_has_attr_tok:
+                            file_attr_markers.add("invite_or_channel_token")
+                        if win_has_dl:
+                            file_attr_markers.add("download_coupled")
+                        if win_has_attr_tok or (win_has_url_param and win_has_dl):
+                            file_clip_coupled = True
 
             if dom_res is not None and dom_res.data_clipboard_count > 0:
                 file_clip_apis.add("data_clipboard_attr")
-                attr_text = " ".join(dom_res.data_clipboard_attr_values)
-                if attr_text and _ATTRIBUTION_TOKEN_RE.search(attr_text):
+                if any(_is_clipboard_attribution(val) for val in dom_res.data_clipboard_attr_values):
                     file_attr_markers.add("invite_or_channel_token")
                     file_clip_coupled = True
 
@@ -1250,7 +2001,7 @@ class WebSideloadSurfaceAnalyzer(BaseAnalyzer):
             file_biz = False
             if dom_res is not None:
                 for fctx in dom_res.forms:
-                    if fctx.has_invite and (fctx.has_password or fctx.has_account):
+                    if fctx.has_invite and (fctx.has_password or fctx.has_account or fctx.has_usdt):
                         invite_only_auth_form = True
                         matched_tuples.add("invite_only_auth_form")
                         file_biz = True
@@ -1266,7 +2017,7 @@ class WebSideloadSurfaceAnalyzer(BaseAnalyzer):
                         fund_cashier_topology = True
                         matched_tuples.add("fund_cashier_form")
                         file_biz = True
-                if dom_res.has_live_support_dom:
+                if dom_res.has_live_support_dom or _LIVE_SUPPORT_RE.search(visible_text):
                     live_support_widget = True
                     matched_tuples.add("live_support_widget")
                     file_biz = True
@@ -1297,7 +2048,6 @@ class WebSideloadSurfaceAnalyzer(BaseAnalyzer):
         biz_detected = bool(
             invite_only_auth_form
             or fund_cashier_topology
-            or live_support_widget
             or trading_task_widget
         )
 

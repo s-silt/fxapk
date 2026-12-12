@@ -86,3 +86,33 @@ def test_har_uses_strict_finite_bounded_json():
     result = WebHarAnalyzer().analyze(WebContext(AnalysisConfig(online=False),
         files={"web/synthetic.har": ordinary}))
     assert result.meta["web_har_summary"]["gaps"] == {"invalid_har_json": 1}
+
+
+def test_har_maps_mime_suffixes_and_handles_folded_base64():
+    from fxapk.analyzers.web_har import decode_har_evidence
+
+    frag_html = "<p>https://frag.example.test/ok</p>"
+    js_txt = "var x = 'https://js.example.test/ok';"
+    json_txt = "/* comment */"  # plain text with application/json mime
+    raw_b64 = base64.b64encode(frag_html.encode("utf-8")).decode("ascii")
+    folded = "\r\n\t ".join(raw_b64[i : i + 12] for i in range(0, len(raw_b64), 12))
+
+    entries = [
+        {
+            "startedDateTime": "2026-01-01T00:00:00Z",
+            "request": {"url": "https://api.example.test/html", "method": "GET"},
+            "response": {"status": 200, "content": {"mimeType": "text/html", "encoding": "base64", "text": folded}},
+        },
+        {
+            "startedDateTime": "2026-01-01T00:00:01Z",
+            "request": {"url": "https://api.example.test/js", "method": "GET"},
+            "response": {"status": 200, "content": {"mimeType": "application/x-javascript", "text": js_txt}},
+        },
+        {
+            "startedDateTime": "2026-01-01T00:00:02Z",
+            "request": {"url": "https://api.example.test/json", "method": "GET"},
+            "response": {"status": 200, "content": {"mimeType": "text/json", "text": json_txt}},
+        },
+    ]
+    _, bodies = decode_har_evidence(context(entries))
+    assert [b.location.rsplit(".", 1)[-1] for b in bodies] == ["html", "js", "json"]

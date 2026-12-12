@@ -51,8 +51,11 @@ from fxapk.core.textutil import (
     valid_url_host,
 )
 
+from fxapk.core.webctx import _explicit_gb_charset
+
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
+    from fxapk.core.webctx import WebBodyInput
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +143,16 @@ def iter_coverage_meta_keys() -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _decode_web_bytes(raw_bytes: bytes, path: str) -> str:
+    """Decode bytes as strict UTF-8; fall back to gb18030 only on HTML-like files with explicit charset."""
+    try:
+        return raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        if path.lower().endswith(_HTML_SUFFIXES + (".body.txt",)) and _explicit_gb_charset(raw_bytes):
+            return raw_bytes.decode("gb18030", errors="replace")
+        return raw_bytes.decode("utf-8", errors="replace")
+
+
 def _iter_text(
     ctx: "AnalysisContext",
     analyzer: str,
@@ -151,10 +164,12 @@ def _iter_text(
     max_file_chars: int = MAX_SCAN_CHARS,
     max_total_chars: int | None = None,
     max_files: int = MAX_FILES,
+    priority_suffixes: tuple[str, ...] = (),
 ) -> list[tuple[str, str]]:
     """读上下文里命中后缀的证据为文本。绝不抛；读失败/截断如实记 meta。
 
-    编码一律 ``errors="replace"``：``.body`` 可能非 UTF-8，**不因解码失败丢整份证据**。
+    编码默认 ``utf-8`` ``errors="replace"``；仅当 HTML 类文件在字节首部显式声明
+    ``gbk`` / ``gb2312`` / ``gb18030`` 时才回退 ``gb18030``，绝不盲猜编码。
     """
     out: list[tuple[str, str]] = []
     try:
@@ -167,29 +182,16 @@ def _iter_text(
     failed = 0
     truncated = False
     total_chars = 0
-    for path in sorted(paths):
-        if not path.lower().endswith(suffixes):
-            continue
+
+    def _append_bounded(path: str, text: str) -> bool:
+        nonlocal truncated, total_chars
         if len(out) >= max_files:
             result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
-            break
+            return False
         if max_total_chars is not None and total_chars >= max_total_chars:
             truncated = True
             result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
-            break
-        try:
-            data = ctx.read_file(path)
-        except Exception:
-            logger.exception("[%s] 读取证据失败：%s", analyzer, path)
-            failed += 1
-            continue
-        if not isinstance(data, (bytes, bytearray)):
-            if data is not None:
-                failed += 1
-            continue
-        if raw_inputs is not None:
-            raw_inputs[path] = bytes(data)
-        text = bytes(data).decode("utf-8", errors="replace")
+            return False
         if len(text) > max_file_chars:
             text = text[:max_file_chars]
             truncated = True
@@ -199,8 +201,40 @@ def _iter_text(
             truncated = True
         total_chars += len(text)
         out.append((path, text))
+        return True
 
-    if include_har_bodies and getattr(ctx, "platform", "") == "web":
+    def _consume_direct_paths(candidate_paths: list[str]) -> bool:
+        nonlocal failed, truncated
+        for path in candidate_paths:
+            if len(out) >= max_files:
+                result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
+                return False
+            if max_total_chars is not None and total_chars >= max_total_chars:
+                truncated = True
+                result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
+                return False
+            try:
+                data = ctx.read_file(path)
+            except Exception:
+                logger.exception("[%s] 读取证据失败：%s", analyzer, path)
+                failed += 1
+                continue
+            if not isinstance(data, (bytes, bytearray)):
+                if data is not None:
+                    failed += 1
+                continue
+            raw_bytes = bytes(data)
+            if raw_inputs is not None:
+                raw_inputs[path] = raw_bytes
+            text = _decode_web_bytes(raw_bytes, path)
+            if not _append_bounded(path, text):
+                return False
+        return True
+
+    def _load_har_bodies() -> list["WebBodyInput"]:
+        nonlocal failed, truncated
+        if not (include_har_bodies and getattr(ctx, "platform", "") == "web"):
+            return []
         # The decoder reads only original HAR files, so this cannot recurse.
         # No shared mutable cache of ctx._files: standalone and concurrent calls see the
         # same bounded input, regardless of when web_har itself runs.
@@ -222,28 +256,39 @@ def _iter_text(
         failed += sum(gaps.get(code, 0) for code in (
             "body_decode_error", "body_text_decode_error", "content_encoding_not_decoded",
         ))
-        for body in bodies:
-            if not body.location.lower().endswith(suffixes):
-                continue
+        return [b for b in bodies if b.location.lower().endswith(suffixes)]
+
+    def _consume_har_bodies(candidate_bodies: list["WebBodyInput"]) -> bool:
+        nonlocal truncated
+        for body in candidate_bodies:
             if len(out) >= max_files:
                 result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
-                break
+                return False
             if max_total_chars is not None and total_chars >= max_total_chars:
                 truncated = True
                 result.meta[coverage_meta_key(analyzer, "files_truncated")] = True
-                break
+                return False
             result.evidence_inputs[body.location] = body.provenance()
             truncated = truncated or body.body_truncated
             body_text = body.data.decode("utf-8", errors="replace")
-            if len(body_text) > max_file_chars:
-                body_text = body_text[:max_file_chars]
-                truncated = True
-            if max_total_chars is not None and total_chars + len(body_text) > max_total_chars:
-                remaining = max(0, max_total_chars - total_chars)
-                body_text = body_text[:remaining]
-                truncated = True
-            total_chars += len(body_text)
-            out.append((body.location, body_text))
+            if not _append_bounded(body.location, body_text):
+                return False
+        return True
+
+    matching_paths = sorted(p for p in paths if p.lower().endswith(suffixes))
+    if priority_suffixes:
+        pri_paths = [p for p in matching_paths if p.lower().endswith(priority_suffixes)]
+        rest_paths = [p for p in matching_paths if not p.lower().endswith(priority_suffixes)]
+        har_bodies = _load_har_bodies()
+        pri_bodies = [b for b in har_bodies if b.location.lower().endswith(priority_suffixes)]
+        rest_bodies = [b for b in har_bodies if not b.location.lower().endswith(priority_suffixes)]
+        if _consume_direct_paths(pri_paths) and _consume_har_bodies(pri_bodies):
+            if _consume_direct_paths(rest_paths):
+                _consume_har_bodies(rest_bodies)
+    else:
+        if _consume_direct_paths(matching_paths):
+            har_bodies = _load_har_bodies()
+            _consume_har_bodies(har_bodies)
 
     # 读失败必须成为**数据**而非只是一行日志：否则"扫了 1 份"与"扫全了"在报告里完全一样。
     if failed:
@@ -356,21 +401,80 @@ _SCRIPT_CLOSE_RE = re.compile(r"</script(?=[\s/>])", re.IGNORECASE)
 _SCRIPT_TAG_SPAN = 4096
 
 
+def _find_script_open_gt(text: str, start: int, limit: int) -> int:
+    """Quote-aware bounded scan for '>' ending a ``<script ...>`` open tag."""
+    j = start
+    after_eq = False
+    in_name = False
+    while j < limit:
+        ch = text[j]
+        if ch == ">":
+            return j
+        if ch == "<":
+            return -1
+        if ch in " \t\r\n\f/":
+            in_name = False
+            j += 1
+            continue
+        if ch == "=":
+            after_eq = True
+            in_name = False
+            j += 1
+            continue
+        if after_eq and ch in ("'", '"'):
+            q_end = text.find(ch, j + 1, limit)
+            if q_end < 0:
+                return -1
+            j = q_end + 1
+            after_eq = False
+            in_name = False
+            continue
+        if after_eq:
+            # Bare attribute value: scan to whitespace or '>' (quotes inside are literal).
+            while j < limit and text[j] not in " \t\r\n\f><":
+                j += 1
+            after_eq = False
+            continue
+        if not in_name:
+            in_name = True
+        j += 1
+    return -1
+
+
 def _iter_script_blocks(text: str) -> Iterator[tuple[str, int]]:
     """产出 ``(脚本体, 体起始偏移)``，等价于原 ``_SCRIPT_BLOCK_RE`` 的 group(1)/start(1)。
 
-    开标签：``<script`` 候选 + ``str.find`` 在 _SCRIPT_TAG_SPAN 窗口内找第一个 ``>``
-    （等价于原 ``[^>]*>``，但有界）。闭合标签：首个 ``</script`` + 合法 lookahead，
+    开标签：``<script`` 候选 + 引号感知扫描在 _SCRIPT_TAG_SPAN 窗口内找闭合 ``>``
+    （兼容 ``<script data-x="a>b">`` 且有界）。闭合标签：首个 ``</script`` + 合法 lookahead，
     其后的 ``>`` 用无界 ``find``（等价于原 ``[^>]*>``；候选位置单调，扫描区不重叠）。
     """
     pos = 0
     n = len(text)
+    next_gt = -1
+    failed_chars = 0
     while True:
         om = _SCRIPT_OPEN_RE.search(text, pos)
         if om is None:
             return
-        gt = text.find(">", om.end(), min(om.end() + _SCRIPT_TAG_SPAN, n))
-        if gt == -1:
+        if om.end() < n and text[om.end()] not in (">", " ", "\t", "\r", "\n", "\f", "/"):
+            pos = om.end()
+            continue
+        limit = min(om.end() + _SCRIPT_TAG_SPAN, n)
+        if next_gt < om.end():
+            next_gt = text.find(">", om.end())
+            if next_gt < 0:
+                next_gt = n
+        if next_gt >= limit:
+            pos = om.end()
+            continue
+        if failed_chars <= 524_288:
+            gt = _find_script_open_gt(text, om.end(), limit)
+            if gt < 0:
+                failed_chars += min(_SCRIPT_TAG_SPAN, limit - om.end())
+        else:
+            lt_cand = text.find("<", om.end(), next_gt)
+            gt = next_gt if lt_cand < 0 else -1
+        if gt < 0:
             pos = om.end()
             continue
         cm = _SCRIPT_CLOSE_RE.search(text, gt + 1)
@@ -620,7 +724,14 @@ class WebRedirectChainAnalyzer(BaseAnalyzer):
 
         suffixes = _HTML_SUFFIXES + _SCRIPT_SUFFIXES + _HEADER_SUFFIXES
         hops: list[_Hop] = []
-        for path, text in _iter_text(ctx, self.name, suffixes, result, include_har_bodies=True):
+        for path, text in _iter_text(
+            ctx,
+            self.name,
+            suffixes,
+            result,
+            include_har_bodies=True,
+            max_total_chars=_RECIPE_MAX_TOTAL_CHARS,
+        ):
             try:
                 hops.extend(self._scan(text, path))
             except Exception:
@@ -759,6 +870,8 @@ _CONTEXT_RADIUS = 200
 #: 解出串必须是可打印 ASCII 且长度在此区间（太短没信息、太长多为二进制/图片载荷）。
 _MIN_PLAIN = 4
 _MAX_PLAIN = 200
+_MAX_B64_ATTEMPTS_PER_FILE = 2048
+_RECIPE_MAX_TOTAL_CHARS = 8_000_000
 
 
 @dataclass
@@ -792,7 +905,14 @@ class WebRequestRecipeAnalyzer(BaseAnalyzer):
         suffixes = _HTML_SUFFIXES + _SCRIPT_SUFFIXES
         recipes: list[_Recipe] = []
 
-        for path, text in _iter_text(ctx, self.name, suffixes, result, include_har_bodies=True):
+        for path, text in _iter_text(
+            ctx,
+            self.name,
+            suffixes,
+            result,
+            include_har_bodies=True,
+            max_total_chars=_RECIPE_MAX_TOTAL_CHARS,
+        ):
             try:
                 recipes.extend(self._scan(text, path))
             except Exception:
@@ -820,10 +940,14 @@ class WebRequestRecipeAnalyzer(BaseAnalyzer):
     def _scan(self, text: str, path: str) -> list[_Recipe]:
         out: list[_Recipe] = []
         low = text.lower()
+        attempts = 0
         for m in _BASE64_LITERAL_RE.finditer(text):
             token = m.group(1)
             if len(token) % 4 != 0:
                 continue
+            attempts += 1
+            if attempts > _MAX_B64_ATTEMPTS_PER_FILE:
+                break
             plain = self._decode(token)
             if plain is None:
                 continue
