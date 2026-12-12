@@ -239,21 +239,25 @@ def project_serialized_closure(report: object) -> dict[str, Any]:
     """Return a non-mutating, scope-safe closure projection.
 
     Existing states are never upgraded. A serialized ``complete`` claim is
-    retained only when it carries a non-empty target inventory and every
-    target has matching admitted observed-contact evidence. This is a minimum
-    contact-consistency check, not proof of the remaining closure layers.
-    Missing inventory is a failed closure; partial target support is partial.
+    retained only with a non-empty target inventory, matching admitted
+    observed-contact evidence for every target and no recorded closure gaps.
+    This is a consistency check, not proof of the remaining closure layers.
     """
+    return _project_closure_with_gap_conflict(report)[0]
+
+
+def _project_closure_with_gap_conflict(report: object) -> tuple[dict[str, Any], bool]:
+    """Return the projection and whether only a saved gap vetoed completion."""
     if not isinstance(report, Mapping):
-        return {}
+        return {}, False
     raw_meta = report.get("meta")
     raw_closure = raw_meta.get("closure") if isinstance(raw_meta, Mapping) else None
     if not isinstance(raw_closure, Mapping):
-        return {}
+        return {}, False
     projected: dict[str, Any] = deepcopy(dict(raw_closure))
     raw_status = projected.get("status")
     if not isinstance(raw_status, str) or raw_status.strip() != "complete":
-        return projected
+        return projected, False
     projected["status"] = "complete"
 
     raw_targets = projected.get("targets")
@@ -261,7 +265,7 @@ def project_serialized_closure(report: object) -> dict[str, Any]:
         projected["status"] = "failed"
         _append_unique_text(projected, "gaps", _EMPTY_CLOSURE_GAP)
         _append_unique_text(projected, "next_actions", _EMPTY_CLOSURE_ACTION)
-        return projected
+        return projected, False
 
     direct = _serialized_direct_network_keys(report)
     missing: list[str] = []
@@ -283,7 +287,12 @@ def project_serialized_closure(report: object) -> dict[str, Any]:
             "闭环目标缺少合格的当前案件运行时接触证据：" + ", ".join(missing),
         )
         _append_unique_text(projected, "next_actions", _MISSING_CLOSURE_ACTION)
-    return projected
+    elif isinstance(projected.get("gaps"), list) and projected["gaps"]:
+        # evaluate_closure never emits complete with a nonempty gaps list.
+        # A warning alone is not a gap; legacy reports may omit the list.
+        projected["status"] = "partial"
+        return projected, True
+    return projected, False
 
 
 __all__ = [

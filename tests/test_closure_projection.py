@@ -9,10 +9,12 @@ import pytest
 
 from fxapk.core.case_package import (
     CasePackageError,
+    CasePackageErrorCode,
     create_case_package,
     project_case_status,
     verify_case_package,
 )
+from fxapk.core.closure.gates import evaluate_closure
 from fxapk.core.evidence_scope import project_serialized_closure
 from fxapk.core.report_io import report_from_dict
 from fxapk.report.digest import build_digest
@@ -194,8 +196,67 @@ def test_phase1_package_strictly_rejects_raw_complete_claim_that_projection_down
     assert not manifest.exists()
 
 
+@pytest.mark.parametrize("evidence_on", ["lead", "endpoint"])
+def test_saved_complete_cannot_hide_a_producer_gap(tmp_path, evidence_on: str) -> None:
+    payload = _report(evidence_on=evidence_on)
+    target = {**payload["meta"]["closure"]["targets"][0], "status": "complete"}
+    produced = evaluate_closure(
+        report_from_dict(payload), [target], require_dynamic=False,
+        target_selection={"truncated": 1},
+    )
+    assert produced["status"] == "partial" and produced["gaps"]
+    payload["meta"]["closure"] = {**produced, "status": "complete"}
+    before = deepcopy(payload)
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    assert project_serialized_closure(payload) == produced
+    assert report_from_dict(payload).meta["closure"] == produced
+    assert build_digest(payload)["closure"]["status"] == "partial"
+    assert project_case_status(path)["closure"] == "partial"
+    assert payload == before
+    assert project_serialized_closure({"meta": {"closure": produced}}) == produced
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_warning_without_closure_gap_does_not_block_complete(tmp_path, legacy: bool) -> None:
+    payload = _report()
+    closure = payload["meta"]["closure"]
+    closure["checks"] = [{"id": "evidence_visibility", "status": "warn"}]
+    if legacy:
+        closure.pop("gaps")
+    assert project_serialized_closure(payload) == closure
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    manifest = tmp_path / "case-package.json"
+    create_case_package(path, manifest, case_id="case-001", producer="analyst-a")
+    assert verify_case_package(manifest)["status"] == "verified"
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("empty", "closure_targets_empty"),
+    ("missing_contact", "closure_target_lacks_evidence"),
+    ("gap_only", "closure_gaps_conflict"),
+])
+def test_raw_gap_conflict_preserves_stronger_rejections(tmp_path, case: str, expected: str) -> None:
+    payload = _report(scope="batch_reference" if case == "missing_contact" else "case_evidence")
+    closure = payload["meta"]["closure"]
+    closure.update(status=" complete ", gaps=["private-gap-marker"])
+    if case == "empty":
+        closure["targets"] = []
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    manifest = tmp_path / "case-package.json"
+    with pytest.raises(CasePackageError) as exc:
+        create_case_package(path, manifest, case_id="case-001", producer="analyst-a")
+    assert exc.value.code is CasePackageErrorCode(expected)
+    assert "private-gap-marker" not in exc.value.public_message
+    assert not manifest.exists()
+
+
+@pytest.mark.parametrize("gap_only", [False, True])
 def test_verifier_rejects_forged_package_even_when_snapshot_matches_projection(
-    tmp_path,
+    tmp_path, gap_only: bool,
 ) -> None:  # noqa: ANN001
     payload = _report(scope="case_evidence")
     report_path = tmp_path / "report.json"
@@ -208,12 +269,14 @@ def test_verifier_rejects_forged_package_even_when_snapshot_matches_projection(
         producer="analyst-a",
     )
 
-    payload = _report(scope="batch_reference")
+    if gap_only:
+        payload["meta"]["closure"]["gaps"] = ["private-gap-marker"]
+    else:
+        payload = _report(scope="batch_reference")
     report_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     manifest_payload = json.loads(manifest.read_text(encoding="utf-8"))
     manifest_payload["closure_snapshot"] = "partial"
-    # Keep the artifact byte hash honest so the verifier must reject the scope
-    # conflict, not merely report an unrelated integrity mismatch.
+    # Rebind all byte hashes: rejection must come from the raw claim itself.
     import hashlib
 
     raw = report_path.read_bytes()
@@ -231,3 +294,5 @@ def test_verifier_rejects_forged_package_even_when_snapshot_matches_projection(
 
     assert result["status"] == "failed"
     assert any("complete closure" in issue for issue in result["issues"])
+    if gap_only:
+        assert result["issues"] == ["complete closure conflicts with recorded gaps"]

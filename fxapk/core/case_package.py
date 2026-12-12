@@ -17,7 +17,7 @@ from fxapk.core.redact import PublicDiagnosticError, register_public_diagnostic
 from fxapk.core import infra
 from fxapk.core.atomic import atomic_create_bytes
 from fxapk.core.case_identity import normalize_case_id
-from fxapk.core.evidence_scope import project_serialized_closure
+from fxapk.core.evidence_scope import _project_closure_with_gap_conflict
 from fxapk.core.integrity import sha256_canonical_json, sha256_file
 from fxapk.core.json_contract import (
     JsonContractError,
@@ -54,6 +54,7 @@ class CasePackageErrorCode(str, Enum):
     TOOL_VERSION_FORBIDDEN_CONTROL = "tool_version_forbidden_control"
     CLOSURE_TARGETS_EMPTY = "closure_targets_empty"
     CLOSURE_TARGET_LACKS_EVIDENCE = "closure_target_lacks_evidence"
+    CLOSURE_GAPS_CONFLICT = "closure_gaps_conflict"
     IMMUTABLE_RECORD_EXISTS = "immutable_record_exists"
     ARTIFACT_OUTSIDE_PACKAGE_ROOT = "artifact_outside_package_root"
     ARTIFACT_UNSAFE_PATH = "artifact_unsafe_path"
@@ -92,6 +93,8 @@ _CASE_PACKAGE_MESSAGES: dict[CasePackageErrorCode, str] = {
         "complete closure requires a non-empty closure targets inventory",
     CasePackageErrorCode.CLOSURE_TARGET_LACKS_EVIDENCE:
         "complete closure target lacks direct case evidence",
+    CasePackageErrorCode.CLOSURE_GAPS_CONFLICT:
+        "complete closure conflicts with recorded gaps",
     CasePackageErrorCode.IMMUTABLE_RECORD_EXISTS: "immutable record already exists",
     CasePackageErrorCode.ARTIFACT_OUTSIDE_PACKAGE_ROOT: "artifact is outside package root",
     CasePackageErrorCode.ARTIFACT_UNSAFE_PATH: "artifact has unsafe path",
@@ -229,13 +232,15 @@ def _require_raw_complete_claim_is_safe(payload: Mapping[str, object]) -> None:
     raw_status = raw_closure.get("status") if isinstance(raw_closure, Mapping) else None
     if not isinstance(raw_status, str) or raw_status.strip() != "complete":
         return
-    projected = project_serialized_closure(payload)
+    projected, gap_conflict = _project_closure_with_gap_conflict(payload)
     projected_status = projected.get("status")
     if projected_status == "complete":
         return
     if projected_status == "failed":
         raise CasePackageError(CasePackageErrorCode.CLOSURE_TARGETS_EMPTY)
     # gaps 明细不进公开文案（可能带案件目标值）；缺口本身由 projected 的结构化字段承载。
+    if gap_conflict:
+        raise CasePackageError(CasePackageErrorCode.CLOSURE_GAPS_CONFLICT)
     raise CasePackageError(CasePackageErrorCode.CLOSURE_TARGET_LACKS_EVIDENCE)
 
 
