@@ -87,7 +87,7 @@ _CRITICAL: frozenset[str] = _FLOOR_CRITICAL | frozenset(
 )
 
 #: 支持的体检 profile。
-DOCTOR_PROFILES: tuple[str, ...] = ("full", "floor-only")
+DOCTOR_PROFILES: tuple[str, ...] = ("full", "floor-only", "device-only")
 
 
 def _emit(on_progress: Callable[[str], None] | None, msg: str) -> None:
@@ -597,6 +597,56 @@ def _ca_already_trusted(serial: str | None) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _device_only(serial: str | None) -> dict:
+    """Read fixed compatibility fields only. Do not auto-connect or choose between devices."""
+    # Unlike device.adb_devices(), this does not try local emulator ports.
+    proc = device._run(["adb", "devices"], timeout=device._DEVICES_TIMEOUT)
+    online: list[str] = []
+    if (
+        proc is not None and proc.returncode == 0 and proc.stdout
+        and proc.stdout.partition("\n")[0].strip() == "List of devices attached"
+    ):
+        online = device._parse_online_serials(proc.stdout)
+    matches = [s for s in online if serial is None or s == serial]
+    if len(matches) != 1:
+        detail = "设备不唯一，请用 --serial 指定" if matches else "指定设备未在线或 adb 不可用"
+        return {"ok": False, "profile": "device-only", "items": [_item(_NAME_DEVICE, False, detail)]}
+
+    def read(*args: str) -> str:
+        result = device._run(
+            ["adb", "-s", matches[0], "shell", *args], log_args=["adb", "device-only"]
+        )
+        if result is None or result.returncode or result.stderr or not result.stdout:
+            return ""
+        return result.stdout.rstrip("\r\n")
+
+    sdk = read("getprop", "ro.build.version.sdk")
+    abi = read("getprop", "ro.product.cpu.abi")
+    user = read("am", "get-current-user")
+    sdk_ok = re.fullmatch(r"[1-9][0-9]{0,2}", sdk) is not None
+    abi_ok = abi in {"arm64-v8a", "armeabi-v7a", "armeabi", "x86", "x86_64", "riscv64"}
+    # AOSP UserHandle.MAX_SECONDARY_USER_ID; disclose only zero vs nonzero.
+    user_ok = bool(re.fullmatch(r"0|[1-9][0-9]{0,4}", user)) and int(user) <= 21_473
+    user_detail = ("用户 0" if user == "0" else "非零用户") if user_ok else "未知"
+
+    # Hints only. Do not echo arbitrary build strings or infer a trusted installation source.
+    family = "未知"
+    if re.fullmatch(r"(?:OS)?[0-9]{1,2}(?:\.[0-9]{1,3}){0,3}", read("getprop", "ro.mi.os.version.name")):
+        family = "HyperOS"
+    elif re.fullmatch(r"V[0-9]{1,2}(?:\.[0-9])?", read("getprop", "ro.miui.ui.version.name")):
+        family = "MIUI"
+    elif read("getprop", "ro.product.brand").lower() in {"xiaomi", "redmi", "poco"}:
+        family = "小米系，系统版本未知"
+
+    items = [
+        _item(_NAME_DEVICE, True, f"已选定单台设备；系统提示：{family}"),
+        _item("Android API", sdk_ok, sdk if sdk_ok else "未知"),
+        _item(_NAME_ABI, abi_ok, abi if abi_ok else "未知"),
+        _item("当前用户", user_ok, user_detail),
+    ]
+    return {"ok": all(item["ok"] for item in items), "profile": "device-only", "items": items}
+
+
 def run(
     *,
     serial: str | None = None,
@@ -611,6 +661,7 @@ def run(
         auto_fix: True 时对 frida-server / CA 调用 provision 自动修复。
         profile: ``full``（默认，完整抓包栈：设备/ABI/frida/mitm/CA 都当关键项）| ``floor-only``
             （只把 floor pcap 底座 设备/root/tcpdump 当关键项，缺 frida/mitm/CA 仍体检但不判整体失败）。
+            ``device-only`` 仅读取基础设备信息，忽略 auto_fix，不判定采集条件。
         on_progress: 可选进度回调（GUI-ready；None → no-op）。
 
     Returns:
@@ -619,6 +670,8 @@ def run(
     """
     profile = profile if profile in DOCTOR_PROFILES else "full"
     try:
+        if profile == "device-only":
+            return _device_only(serial)
         return _run_impl(serial=serial, auto_fix=auto_fix, profile=profile, on_progress=on_progress)
     except Exception:
         logger.exception("[doctor] run 未预期异常（已转结构化结果）")

@@ -29,6 +29,7 @@
 | 一页要点（**默认脱敏**；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk digest out/app.json`；看原值加 `--no-redact` |
 | Android UI 截图、布局与固定动作（可选插件） | `fxapk ui --help`，见 [ANDROID-UI.md](ANDROID-UI.md) |
 | 真机抓包 | `fxapk capture <包名>` |
+| 设备基础信息 | `fxapk doctor --profile device-only` 仅读设备信息，即使加 `--fix` 也不修复；本机 adb 服务可能启停。通过不代表采集条件满足。 |
 | 设备体检 | `fxapk doctor --no-fix` 只检查；`fxapk doctor` **会动手修**（装 frida-server / CA） |
 | 环境自检（`--offline` / `--no-probe` 跳过出网与 adb 设备探测，仅查本机路径与静态元数据） | `fxapk selfcheck --offline`（默认 `--online --probe`） |
 | 批量查目标清单（默认 `--dry-run` 只估配额；可 `--resume`） | `fxapk enrich batch -t targets.txt -o enrich_out` |
