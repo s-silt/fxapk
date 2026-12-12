@@ -20,7 +20,10 @@ from fxapk.core import reanalysis_contract as rxc
 from fxapk.core import reanalysis_ledger as rl
 from fxapk.commands.evaluate_cli import evaluate as _evaluate_command
 from fxapk.commands.labels_cli import labels_app
-from fxapk.commands.sideload_cli import sideload as _sideload_command
+from fxapk.commands.sideload_cli import (
+    seal_signer_baseline as _seal_signer_baseline_command,
+    sideload as _sideload_command,
+)
 from fxapk.commands.split_cli import split_app
 from fxapk.core import recognition_contract as rc
 from fxapk.core.atomic import atomic_create_bytes
@@ -49,6 +52,9 @@ recognize_app.command("evaluate")(_evaluate_command)
 
 # sideload 单命令（M4）：H5 落地页报告 × APK 报告离线双平面侧载联动评估。
 recognize_app.command("sideload")(_sideload_command)
+
+# seal-signer-baseline 单命令（M5）：离线提取正版签名证书并生成 SHA-256 封存基线。
+recognize_app.command("seal-signer-baseline")(_seal_signer_baseline_command)
 
 DEFAULT_POLICY = rp.DEFAULT_ADMISSION_POLICY
 

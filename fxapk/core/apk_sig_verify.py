@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import logging
 import os
+import re
 import stat
 import struct
 import zipfile
@@ -19,6 +21,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from fxapk.core.bounded_io import has_unsafe_link_in_chain, is_symlink_or_reparse_stat
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +67,79 @@ _AXML_NO_NS: int = 0xFFFFFFFF
 
 _VERITY_CHUNK_SIZE: int = 4096
 _VERITY_SALT: bytes = b"\x00" * 8
+_SPLIT_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
+
+# Official AOSP build/target/product/security/*.x509.pem public certificate SHA-256 digests
+# (testkey, platform, shared, media). Private keys are public in AOSP and must never be trusted.
+AOSP_PUBLIC_CERT_DIGESTS: frozenset[str] = frozenset(
+    {
+        "a40da80a59d170caa950cf15c18c454d47a39b26989d8b640ecd745ba71bf5dc",
+        "c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8",
+        "28bbfe4a7b97e74681dc55c2fbb6ccb8d6c74963733f6af6ae74d8c3a6e879fd",
+        "465983f7791f2abeb43ea2cbdc7f21a8260b72bc08a55c839fc1a43bc741a81e",
+    }
+)
+_AOSP_BUILD_CN_EXACT: frozenset[str] = frozenset(
+    {
+        "android",
+        "testkey",
+        "platform",
+        "media",
+        "shared",
+        "networkstack",
+        "releasekey",
+        "verity",
+        "sdk_sandbox",
+        "bluetooth",
+        "nfc",
+    }
+)
+_AOSP_EXACT_CN_OR_OU: frozenset[str] = frozenset(
+    {
+        "testkey",
+        "aosp testkey",
+        "aosp platform",
+        "android test",
+        "android platform",
+    }
+)
+_TEST_EXACT_DN_VALUES: frozenset[str] = frozenset(
+    {
+        "test",
+        "tests",
+        "testing",
+        "demo",
+        "sample",
+        "example",
+        "debug",
+        "localhost",
+    }
+)
+_GENERIC_PLACEHOLDER_DN_VALUES: frozenset[str] = frozenset({"unknown", "default"})
+_TEST_SUFFIX_DN_VALUES: tuple[str, ...] = (".test", ".invalid", ".example", ".localhost")
+_TEST_SUBSTRING_DN_VALUES: tuple[str, ...] = (
+    "test only",
+    "for test",
+    "testing only",
+    "do not trust",
+    "untrusted",
+    "synthetic",
+    "fixture",
+    "apktool",
+    "mt manager",
+    "np manager",
+    "signapk",
+    "mkcert",
+    "internet widgits",
+    "default company ltd",
+)
+_DN_SEP_RE = re.compile(r"[\s_-]+")
+_DER_NON_ALNUM_RE = re.compile(rb"[^a-z0-9@.]+")
+_TEST_SIGNER_PRIORITY: dict[str, int] = {
+    "debug_signer": 3,
+    "aosp_test_signer": 2,
+    "test_or_placeholder_signer": 1,
+}
 
 # Supported Android APK Signature Scheme v2/v3 algorithm IDs -> (sig_kind, hash_name, tier).
 # Priority matches AOSP ApkSigningBlockUtils.compareContentDigestAlgorithm:
@@ -93,6 +170,8 @@ class ApkSignatureVerification:
     sample_sha256: str | None
     reason_code: str
     all_verified_signer_sha256s: tuple[str, ...] = ()
+    signed_split_name: str | None = None
+    test_signer_reason: str | None = None
 
 
 class _BlockError(ValueError):
@@ -115,6 +194,7 @@ class _ParsedScheme:
     max_sdk: int | None = None
     rotation_min_sdk_version: int | None = None
     lineage_cert_sha256s: tuple[str, ...] = ()
+    test_signer_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +207,7 @@ class _ParsedSigner:
     max_sdk: int | None = None
     rotation_min_sdk_version: int | None = None
     lineage_cert_sha256s: tuple[str, ...] = ()
+    test_signer_reason: str | None = None
 
 
 class _LenReader:
@@ -358,13 +439,37 @@ def _verify_raw_signature(
         raise _BlockError("signature_invalid") from None
 
 
+def _merge_test_signer_reason(first: str | None, second: str | None) -> str | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    if _TEST_SIGNER_PRIORITY.get(second, 0) > _TEST_SIGNER_PRIORITY.get(first, 0):
+        return second
+    return first
+
+
+def _norm_dn_value(val: str) -> str:
+    """Normalize whitespace and _/- separators so Android_Debug / Android  Debug collapse."""
+    return _DN_SEP_RE.sub(" ", val.strip().lower()).strip()
+
+
+def _der_fallback_haystacks(cert_der: bytes) -> tuple[bytes, bytes, bytes]:
+    """Return raw, NUL-stripped (BMPString/UniversalString), and separator-normalized DER bytes."""
+    der_low = cert_der.lower()
+    no_nul = der_low.replace(b"\x00", b"")
+    norm_no_nul = _DER_NON_ALNUM_RE.sub(b" ", no_nul)
+    return der_low, no_nul, norm_no_nul
+
+
 def _is_debug_x509_cert(cert: Any, cert_der: bytes) -> bool:
-    """Detect Android Debug X.509 certificates, falling back to raw DER on DN decode errors."""
+    """Detect Android Debug X.509 certificates, falling back to raw/BMP-safe DER on DN errors."""
     fallback_needed = False
     for name_kind in ("subject", "issuer"):
         try:
             name_obj = getattr(cert, name_kind)
-            if "android debug" in name_obj.rfc4514_string().lower():
+            rfc_norm = _norm_dn_value(name_obj.rfc4514_string())
+            if "android debug" in rfc_norm:
                 return True
         except Exception as exc:
             logger.debug(
@@ -374,13 +479,164 @@ def _is_debug_x509_cert(cert: Any, cert_der: bytes) -> bool:
             )
             fallback_needed = True
     if fallback_needed:
-        return b"android debug" in cert_der.lower()
+        der_low, no_nul, norm_no_nul = _der_fallback_haystacks(cert_der)
+        return (
+            b"android debug" in der_low
+            or b"android debug" in no_nul
+            or b"android debug" in norm_no_nul
+        )
     return False
 
 
-def _verify_proof_of_rotation(
+def _extract_x509_rdn_map(name_obj: Any) -> tuple[dict[str, list[str]], str, bool]:
+    """Extract normalized RDN values and RFC4514 string without raising on malformed DNs."""
+    from cryptography.x509.oid import NameOID
+
+    oid_tags = {
+        NameOID.COMMON_NAME: "CN",
+        NameOID.ORGANIZATION_NAME: "O",
+        NameOID.ORGANIZATIONAL_UNIT_NAME: "OU",
+        NameOID.LOCALITY_NAME: "L",
+        NameOID.STATE_OR_PROVINCE_NAME: "ST",
+        NameOID.COUNTRY_NAME: "C",
+        NameOID.EMAIL_ADDRESS: "EMAIL",
+    }
+    values: dict[str, list[str]] = {}
+    rfc_text = ""
+    had_error = False
+    try:
+        for attr in name_obj:
+            tag = oid_tags.get(attr.oid)
+            if tag is not None:
+                val = attr.value
+                if isinstance(val, bytes):
+                    val_str = val.decode("utf-8", errors="ignore").strip().lower()
+                else:
+                    val_str = str(val).strip().lower()
+                values.setdefault(tag, []).append(val_str)
+    except Exception as exc:
+        logger.debug("X.509 RDN iteration failed (%s); falling back to DER scan", type(exc).__name__)
+        had_error = True
+    try:
+        rfc_text = name_obj.rfc4514_string().lower()
+    except Exception as exc:
+        logger.debug("X.509 rfc4514_string failed (%s); falling back to DER scan", type(exc).__name__)
+        had_error = True
+    return values, rfc_text, had_error
+
+
+def _classify_test_or_debug_x509_cert(
+    cert: Any, cert_der: bytes, cert_sha256: str
+) -> str | None:
+    """Classify Android Debug, AOSP public test, or synthetic/repack test certificates."""
+    if _is_debug_x509_cert(cert, cert_der):
+        return "debug_signer"
+
+    reason: str | None = None
+    had_dn_error = False
+    if cert_sha256 in AOSP_PUBLIC_CERT_DIGESTS:
+        reason = _merge_test_signer_reason(reason, "aosp_test_signer")
+
+    for name_kind in ("subject", "issuer"):
+        try:
+            name_obj = getattr(cert, name_kind)
+        except Exception as exc:
+            logger.debug(
+                "X.509 %s ASN.1 parse failed (%s); falling back to DER scan",
+                name_kind,
+                type(exc).__name__,
+            )
+            had_dn_error = True
+            continue
+        rdn_map, rfc_text, dn_err = _extract_x509_rdn_map(name_obj)
+        had_dn_error = had_dn_error or dn_err
+
+        cn_vals = rdn_map.get("CN", [])
+        o_vals = rdn_map.get("O", [])
+        ou_vals = rdn_map.get("OU", [])
+        l_vals = rdn_map.get("L", [])
+        st_vals = rdn_map.get("ST", [])
+        c_vals = rdn_map.get("C", [])
+        email_vals = rdn_map.get("EMAIL", [])
+
+        cn_norm = [_norm_dn_value(v) for v in cn_vals]
+        o_norm = [_norm_dn_value(v) for v in o_vals]
+        ou_norm = [_norm_dn_value(v) for v in ou_vals]
+        rfc_norm = _norm_dn_value(rfc_text)
+
+        for val in (*cn_norm, *ou_norm):
+            if "android debug" in val or "uber apk signer" in val:
+                return "debug_signer"
+        if "android debug" in rfc_norm or "uber apk signer" in rfc_norm:
+            return "debug_signer"
+
+        if (
+            "android@android.com" in email_vals
+            or "android@android.com" in rfc_text
+            or any(val in _AOSP_EXACT_CN_OR_OU for val in (*cn_vals, *ou_vals, *cn_norm, *ou_norm))
+            or (
+                "android" in o_norm
+                and "android" in ou_norm
+                and (
+                    "mountain view" in [_norm_dn_value(v) for v in l_vals]
+                    or "california" in [_norm_dn_value(v) for v in st_vals]
+                    or "us" in [_norm_dn_value(v) for v in c_vals]
+                )
+                and any(cn in _AOSP_BUILD_CN_EXACT for cn in (*cn_vals, *cn_norm))
+            )
+        ):
+            reason = _merge_test_signer_reason(reason, "aosp_test_signer")
+
+        # Bare CN="android" is test/placeholder only when O is absent or also "android"
+        # (preserves official Google certs: CN=Android, OU=Android, O=Google Inc.).
+        if "android" in cn_norm and (not o_norm or all(o == "android" for o in o_norm)):
+            reason = _merge_test_signer_reason(reason, "test_or_placeholder_signer")
+
+        # Generic placeholders (unknown/default) flag only when CN itself is a placeholder or
+        # every present identity RDN is a placeholder (avoids legacy keytool OU=Unknown FP).
+        present_id_vals = [v for v in (*cn_norm, *o_norm, *ou_norm) if v]
+        if any(v in _GENERIC_PLACEHOLDER_DN_VALUES for v in cn_norm) or (
+            present_id_vals
+            and all(
+                v in (_GENERIC_PLACEHOLDER_DN_VALUES | _TEST_EXACT_DN_VALUES)
+                for v in present_id_vals
+            )
+        ):
+            reason = _merge_test_signer_reason(reason, "test_or_placeholder_signer")
+
+        for raw_val, norm_val in zip((*cn_vals, *o_vals, *ou_vals), (*cn_norm, *o_norm, *ou_norm)):
+            if (
+                raw_val in _TEST_EXACT_DN_VALUES
+                or norm_val in _TEST_EXACT_DN_VALUES
+                or raw_val.endswith(_TEST_SUFFIX_DN_VALUES)
+                or any(sub in norm_val for sub in _TEST_SUBSTRING_DN_VALUES)
+            ):
+                reason = _merge_test_signer_reason(reason, "test_or_placeholder_signer")
+
+    if had_dn_error:
+        der_low, no_nul, norm_no_nul = _der_fallback_haystacks(cert_der)
+        if any(
+            needle in hay
+            for hay in (der_low, no_nul, norm_no_nul)
+            for needle in (b"android debug", b"uber apk signer", b"uber-apk-signer")
+        ):
+            return "debug_signer"
+        if any(
+            needle in hay
+            for hay in (der_low, no_nul, norm_no_nul)
+            for needle in (b"android@android.com", b"aosp testkey", b"aosp platform")
+        ):
+            reason = _merge_test_signer_reason(reason, "aosp_test_signer")
+        if any(
+            sub.encode("ascii") in norm_no_nul for sub in _TEST_SUBSTRING_DN_VALUES
+        ):
+            reason = _merge_test_signer_reason(reason, "test_or_placeholder_signer")
+    return reason
+
+
+def _verify_proof_of_rotation_with_meta(
     attr_val: bytes, active_leaf_der: bytes
-) -> tuple[tuple[str, ...], bool]:
+) -> tuple[tuple[str, ...], bool, str | None]:
     """Cryptographically verify AOSP v3/v3.1 ProofOfRotation (0x3BA06F8C) lineage."""
     try:
         from cryptography import x509
@@ -407,6 +663,7 @@ def _verify_proof_of_rotation(
     lineage_shas: list[str] = []
     seen_shas: set[str] = set()
     any_debug = False
+    por_test_reason: str | None = None
     prev_pub: Any = None
     prev_next_algo: int = 0
     last_cert_der = b""
@@ -445,7 +702,9 @@ def _verify_proof_of_rotation(
         seen_shas.add(cert_sha)
         lineage_shas.append(cert_sha)
 
-        if _is_debug_x509_cert(cert, node_cert_der):
+        node_test_reason = _classify_test_or_debug_x509_cert(cert, node_cert_der, cert_sha)
+        por_test_reason = _merge_test_signer_reason(por_test_reason, node_test_reason)
+        if node_test_reason == "debug_signer" or _is_debug_x509_cert(cert, node_cert_der):
             any_debug = True
 
         if idx == 0:
@@ -464,7 +723,17 @@ def _verify_proof_of_rotation(
 
     if not hmac.compare_digest(last_cert_der, active_leaf_der):
         raise _BlockError("public_key_mismatch")
-    return tuple(lineage_shas), any_debug
+    return tuple(lineage_shas), any_debug, por_test_reason
+
+
+def _verify_proof_of_rotation(
+    attr_val: bytes, active_leaf_der: bytes
+) -> tuple[tuple[str, ...], bool]:
+    """Compatibility wrapper returning (lineage_cert_sha256s, any_debug)."""
+    lineage_shas, any_debug, _reason = _verify_proof_of_rotation_with_meta(
+        attr_val, active_leaf_der
+    )
+    return lineage_shas, any_debug
 
 
 def _verify_signature_crypto(
@@ -475,7 +744,7 @@ def _verify_signature_crypto(
     signed_data_bytes: bytes,
     *,
     extra_sigs: tuple[tuple[int, bytes], ...] = (),
-) -> tuple[str, bool]:
+) -> tuple[str, bool, str | None]:
     """Verify canonical DER, raw SPKI public-key binding, and signature(s) over signed_data."""
     try:
         from cryptography import x509
@@ -522,8 +791,10 @@ def _verify_signature_crypto(
     for extra_algo_id, extra_sig_bytes in extra_sigs:
         _verify_raw_signature(cert_pub, extra_algo_id, extra_sig_bytes, signed_data_bytes)
 
-    is_debug = _is_debug_x509_cert(cert, cert_der)
-    return hashlib.sha256(cert_der).hexdigest(), is_debug
+    cert_sha256 = hashlib.sha256(cert_der).hexdigest()
+    test_reason = _classify_test_or_debug_x509_cert(cert, cert_der, cert_sha256)
+    is_debug = test_reason == "debug_signer" or _is_debug_x509_cert(cert, cert_der)
+    return cert_sha256, is_debug, test_reason
 
 
 def _parse_and_verify_single_signer(scheme: str, signer_blob: bytes) -> _ParsedSigner:
@@ -637,7 +908,7 @@ def _parse_and_verify_single_signer(scheme: str, signer_blob: bytes) -> _ParsedS
     extra_sigs = tuple(
         (aid, signatures[aid]) for aid in supported_candidates if aid != best_algo
     )
-    cert_sha256, is_debug = _verify_signature_crypto(
+    cert_sha256, is_debug, test_reason = _verify_signature_crypto(
         certs[0],
         public_key_bytes,
         best_algo,
@@ -647,8 +918,11 @@ def _parse_and_verify_single_signer(scheme: str, signer_blob: bytes) -> _ParsedS
     )
     lineage_shas: tuple[str, ...] = (cert_sha256,) if is_v3_family else ()
     if por_attr_bytes is not None:
-        lineage_shas, por_debug = _verify_proof_of_rotation(por_attr_bytes, certs[0])
+        lineage_shas, por_debug, por_test_reason = _verify_proof_of_rotation_with_meta(
+            por_attr_bytes, certs[0]
+        )
         is_debug = is_debug or por_debug
+        test_reason = _merge_test_signer_reason(test_reason, por_test_reason)
 
     ordered_algos = [best_algo, *(aid for aid in supported_candidates if aid != best_algo)]
     expected_digests: list[tuple[str, bytes]] = []
@@ -666,6 +940,7 @@ def _parse_and_verify_single_signer(scheme: str, signer_blob: bytes) -> _ParsedS
         max_sdk=signer_max_sdk,
         rotation_min_sdk_version=rotation_min_sdk,
         lineage_cert_sha256s=lineage_shas,
+        test_signer_reason=test_reason,
     )
 
 
@@ -694,8 +969,12 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
     expected_digests_ordered: list[tuple[str, bytes]] = []
     stripping_ids: list[int] = []
     any_debug = False
+    scheme_test_reason: str | None = None
     for signer in parsed_signers:
         any_debug = any_debug or signer.is_debug_cert
+        scheme_test_reason = _merge_test_signer_reason(
+            scheme_test_reason, signer.test_signer_reason
+        )
         if signer.cert_sha256 not in signer_shas_ordered:
             signer_shas_ordered.append(signer.cert_sha256)
         for digest_pair in signer.expected_digests:
@@ -715,6 +994,7 @@ def _parse_and_verify_scheme(scheme: str, block_bytes: bytes) -> _ParsedScheme:
         max_sdk=first.max_sdk,
         rotation_min_sdk_version=first.rotation_min_sdk_version,
         lineage_cert_sha256s=first.lineage_cert_sha256s,
+        test_signer_reason=scheme_test_reason,
     )
 
 
@@ -838,6 +1118,8 @@ def _compute_merkle_digests_and_file_sha256(
     patched_eocd: bytes,
     hash_names: set[str],
     manifest_cd: _ManifestCdEntry | None = None,
+    *,
+    check_fd_stat: bool = True,
 ) -> tuple[dict[str, bytes], str, bytes | None]:
     """Stream section 1 once while hashing in-memory sig block, CD, EOCD, and capturing manifest.
 
@@ -933,9 +1215,10 @@ def _compute_merkle_digests_and_file_sha256(
         _feed_chunk(patched_eocd[pos : pos + _CHUNK_SIZE])
         pos += _CHUNK_SIZE
 
-    st_end = os.fstat(fh.fileno())
-    if st_end.st_size != file_size:
-        raise _BlockError("file_unreadable")
+    if check_fd_stat:
+        st_end = os.fstat(fh.fileno())
+        if st_end.st_size != file_size:
+            raise _BlockError("file_unreadable")
     fh.seek(file_size)
     if fh.read(1) != b"":
         raise _BlockError("file_unreadable")
@@ -967,11 +1250,13 @@ def _compute_merkle_digests_and_file_sha256(
     return top_digests, file_hasher.hexdigest(), (bytes(captured) if captured is not None else None)
 
 
-def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]:
-    """Pure-stdlib bounded binary AXML <manifest package=...> parser with strict ambiguity checks."""
+def _parse_binary_axml_manifest_identity(
+    raw: bytes,
+) -> tuple[str | None, str | None, str | None]:
+    """Pure-stdlib bounded binary AXML <manifest package=... split=...> parser."""
     n = len(raw)
     if n < 8:
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
     file_type, file_hdr_size, file_size = struct.unpack_from("<HHI", raw, 0)
     if (
         file_type != _RES_XML_TYPE
@@ -979,7 +1264,7 @@ def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]
         or file_size < file_hdr_size
         or file_size > n
     ):
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
 
     str_pool_parsed = False
     string_count = 0
@@ -1053,14 +1338,14 @@ def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]
         while pos + 8 <= file_size:
             chunk_iter += 1
             if chunk_iter > 65_536:
-                return None, "manifest_unreadable"
+                return None, None, "manifest_unreadable"
             ctype, chdr_size, csize = struct.unpack_from("<HHI", raw, pos)
             if chdr_size < 8 or csize < chdr_size or pos + csize > file_size:
-                return None, "manifest_unreadable"
+                return None, None, "manifest_unreadable"
 
             if ctype == _RES_STRING_POOL_TYPE:
                 if str_pool_parsed or chdr_size < 28:
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
                 string_count, style_count, flags, strings_start, styles_start = struct.unpack_from(
                     "<IIIII", raw, pos + 8
                 )
@@ -1072,9 +1357,9 @@ def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]
                     or strings_start < chdr_size + 4 * string_count + 4 * style_count
                     or strings_start > csize
                 ):
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
                 if styles_start != 0 and (styles_start < strings_start or styles_start > csize):
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
                 offsets_base = pos + chdr_size
                 data_base = pos + strings_start
                 pool_end = pos + csize
@@ -1088,7 +1373,7 @@ def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]
                 pass
             elif ctype == _RES_XML_START_ELEMENT_TYPE:
                 if not str_pool_parsed or chdr_size < 16 or chdr_size + 20 > csize:
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
                 (
                     elem_ns_idx,
                     elem_name_idx,
@@ -1100,15 +1385,17 @@ def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]
                     _style_idx,
                 ) = struct.unpack_from("<IIHHHHHH", raw, pos + chdr_size)
                 if elem_ns_idx != _AXML_NO_NS or _decode_pool_str(elem_name_idx) != "manifest":
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
                 if attr_start < 20 or attr_size < 20:
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
                 attrs_base = pos + chdr_size + attr_start
                 if attrs_base + attr_count * attr_size > pos + csize:
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
 
                 pkg_count = 0
                 pkg_attr: tuple[int, int, int] | None = None
+                split_count = 0
+                split_attr: tuple[int, int, int] | None = None
                 for idx in range(attr_count):
                     ap = attrs_base + idx * attr_size
                     (
@@ -1124,65 +1411,90 @@ def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]
                     if a_ns == _AXML_NO_NS and a_name == "package":
                         pkg_count += 1
                         if pkg_count > 1:
-                            return None, "ambiguous_manifest_entries"
+                            return None, None, "ambiguous_manifest_entries"
                         pkg_attr = (a_raw_idx, a_val_type, a_val_data)
+                    elif a_ns == _AXML_NO_NS and a_name == "split":
+                        split_count += 1
+                        if split_count > 1:
+                            return None, None, "ambiguous_manifest_entries"
+                        split_attr = (a_raw_idx, a_val_type, a_val_data)
 
                 if pkg_count == 0 or pkg_attr is None:
-                    return None, "manifest_unreadable"
+                    return None, None, "manifest_unreadable"
                 raw_idx, val_type, val_data = pkg_attr
                 raw_val = _decode_pool_str(raw_idx) if raw_idx != _AXML_NO_NS else None
                 if val_type == _RES_TYPE_STRING:
                     if val_data == _AXML_NO_NS:
-                        return None, "manifest_unreadable"
+                        return None, None, "manifest_unreadable"
                     typed_val = _decode_pool_str(val_data)
                 else:
                     typed_val = None
                 if raw_val is not None and typed_val is not None and raw_val != typed_val:
-                    return None, "ambiguous_manifest_entries"
+                    return None, None, "ambiguous_manifest_entries"
                 pkg = (typed_val if typed_val is not None else (raw_val or "")).strip()
                 if not pkg:
-                    return None, "manifest_unreadable"
-                return pkg, None
+                    return None, None, "manifest_unreadable"
+
+                split_name: str | None = None
+                if split_attr is not None:
+                    s_raw_idx, s_val_type, s_val_data = split_attr
+                    s_raw = _decode_pool_str(s_raw_idx) if s_raw_idx != _AXML_NO_NS else None
+                    if s_val_type != _RES_TYPE_STRING or s_val_data == _AXML_NO_NS:
+                        return None, None, "manifest_unreadable"
+                    s_typed = _decode_pool_str(s_val_data)
+                    if s_raw is not None and s_typed is not None and s_raw != s_typed:
+                        return None, None, "ambiguous_manifest_entries"
+                    s_clean = (s_typed or "").strip()
+                    if not s_clean or _SPLIT_ID_RE.fullmatch(s_clean) is None:
+                        return None, None, "manifest_unreadable"
+                    split_name = s_clean
+                return pkg, split_name, None
             else:
-                return None, "manifest_unreadable"
+                return None, None, "manifest_unreadable"
 
             pos += csize
     except _BlockError as err:
-        return None, err.reason_code
+        return None, None, err.reason_code
 
-    return None, "manifest_unreadable"
+    return None, None, "manifest_unreadable"
 
 
-def _extract_signed_package_name_from_slice(
+def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]:
+    """Compatibility wrapper returning (package_name, error_code)."""
+    pkg, _split_name, err = _parse_binary_axml_manifest_identity(raw)
+    return pkg, err
+
+
+def _extract_signed_manifest_identity_from_slice(
     manifest_cd: _ManifestCdEntry, manifest_slice: bytes | None
-) -> tuple[str | None, str | None]:
-    """Decode AndroidManifest.xml package name purely from the already-hashed in-memory slice."""
+) -> tuple[str | None, str | None, str | None]:
+    """Decode AndroidManifest.xml package and optional split name from the already-hashed slice."""
     if manifest_slice is None or len(manifest_slice) < 30 or manifest_slice[:4] != b"PK\x03\x04":
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
     l_flags, l_method = struct.unpack_from("<HH", manifest_slice, 6)
     l_crc32, l_comp_size, l_uncomp_size = struct.unpack_from("<III", manifest_slice, 14)
     l_name_len, l_extra_len = struct.unpack_from("<HH", manifest_slice, 26)
     if l_method != manifest_cd.compress_type:
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
     if (l_flags & 0x08) == 0 and (
         l_crc32 != manifest_cd.crc32
         or l_comp_size != manifest_cd.compressed_size
         or l_uncomp_size != manifest_cd.uncompressed_size
     ):
-        return None, "invalid_zip_structure"
+        return None, None, "invalid_zip_structure"
     data_start = 30 + l_name_len + l_extra_len
     data_end = data_start + manifest_cd.compressed_size
     if data_end > len(manifest_slice):
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
     local_name_raw = manifest_slice[30 : 30 + l_name_len]
     try:
         local_name = local_name_raw.decode(
             "utf-8" if (l_flags & 0x800) else "cp437", errors="strict"
         )
     except UnicodeDecodeError:
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
     if local_name != "AndroidManifest.xml":
-        return None, "ambiguous_manifest_entries"
+        return None, None, "ambiguous_manifest_entries"
 
     comp_data = manifest_slice[data_start:data_end]
     try:
@@ -1192,43 +1504,60 @@ def _extract_signed_package_name_from_slice(
             decomp = zlib.decompressobj(-15)
             raw = decomp.decompress(comp_data, _MAX_MANIFEST_BYTES + 1)
             if len(raw) > _MAX_MANIFEST_BYTES or decomp.unconsumed_tail:
-                return None, "manifest_size_exceeded"
+                return None, None, "manifest_size_exceeded"
             tail_raw = decomp.flush()
             if len(raw) + len(tail_raw) > _MAX_MANIFEST_BYTES:
-                return None, "manifest_size_exceeded"
+                return None, None, "manifest_size_exceeded"
             raw += tail_raw
             if not decomp.eof:
-                return None, "manifest_unreadable"
+                return None, None, "manifest_unreadable"
     except (zlib.error, ValueError):
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
 
     if (
         not raw
         or len(raw) != manifest_cd.uncompressed_size
         or (zlib.crc32(raw) & 0xFFFFFFFF) != manifest_cd.crc32
     ):
-        return None, "manifest_unreadable"
+        return None, None, "manifest_unreadable"
 
     if raw.lstrip().startswith(b"<"):
         try:
             xml_text = raw.decode("utf-8", errors="strict")
         except UnicodeDecodeError:
-            return None, "manifest_unreadable"
+            return None, None, "manifest_unreadable"
         try:
             from fxapk.core.xmlutil import UnsafeXmlError, safe_fromstring
 
             root = safe_fromstring(xml_text)
         except (UnsafeXmlError, ValueError, Exception) as exc:
             logger.debug("Plaintext XML manifest parse failed: %s", type(exc).__name__)
-            return None, "manifest_unreadable"
+            return None, None, "manifest_unreadable"
         if root.tag != "manifest":
-            return None, "manifest_unreadable"
+            return None, None, "manifest_unreadable"
         pkg = (root.get("package") or "").strip()
         if not pkg:
-            return None, "manifest_unreadable"
-        return pkg, None
+            return None, None, "manifest_unreadable"
+        split_raw = root.get("split")
+        split_name: str | None = None
+        if split_raw is not None:
+            split_clean = split_raw.strip()
+            if not split_clean or _SPLIT_ID_RE.fullmatch(split_clean) is None:
+                return None, None, "manifest_unreadable"
+            split_name = split_clean
+        return pkg, split_name, None
 
-    return _parse_binary_axml_package_name(raw)
+    return _parse_binary_axml_manifest_identity(raw)
+
+
+def _extract_signed_package_name_from_slice(
+    manifest_cd: _ManifestCdEntry, manifest_slice: bytes | None
+) -> tuple[str | None, str | None]:
+    """Compatibility wrapper returning (package_name, error_code)."""
+    pkg, _split_name, err = _extract_signed_manifest_identity_from_slice(
+        manifest_cd, manifest_slice
+    )
+    return pkg, err
 
 
 def _hash_open_regular_stream(
@@ -1254,6 +1583,228 @@ def _hash_open_regular_stream(
     return digest.hexdigest(), None
 
 
+def _verify_apk_v2_v3_stream(
+    fh: Any,
+    file_size: int,
+    *,
+    check_fd_stat: bool,
+    max_bytes: int,
+    max_cd_bytes: int,
+    max_cd_entries: int,
+    max_sig_block_pairs: int,
+) -> ApkSignatureVerification:
+    """Verify APK Signature Scheme v2/v3/v3.1 on an open seekable binary stream."""
+    sample_sha256: str | None = None
+    if file_size <= 0:
+        return ApkSignatureVerification(
+            False, (), None, False, None, None, "invalid_zip_eocd"
+        )
+    if file_size > max_bytes:
+        return ApkSignatureVerification(
+            False, (), None, False, None, None, "size_exceeded"
+        )
+
+    try:
+        (
+            sig_block_offset,
+            _cd_offset,
+            _eocd_offset,
+            sig_block_bytes,
+            cd_bytes,
+            raw_eocd,
+            patched_eocd,
+            entries_total,
+            id_values,
+        ) = _locate_zip_sections(
+            fh,
+            file_size,
+            max_cd_bytes=max_cd_bytes,
+            max_cd_entries=max_cd_entries,
+            max_sig_block_pairs=max_sig_block_pairs,
+        )
+        manifest_cd, manifest_cd_err = _parse_central_directory_manifest(
+            cd_bytes, entries_total, sig_block_offset, max_cd_entries
+        )
+        has_v2 = _APK_SIG_V2_BLOCK_ID in id_values
+        has_v3 = _APK_SIG_V3_BLOCK_ID in id_values
+        has_v31 = _APK_SIG_V31_BLOCK_ID in id_values
+        if not (has_v2 or has_v3 or has_v31):
+            raise _BlockError("missing_v2_v3_block")
+        if has_v31 and not has_v3:
+            raise _BlockError("stripped_v3_detected")
+
+        v2: _ParsedScheme | None = None
+        v3: _ParsedScheme | None = None
+        v31: _ParsedScheme | None = None
+        parsed_schemes: list[_ParsedScheme] = []
+        if has_v2:
+            v2 = _parse_and_verify_scheme("v2", id_values[_APK_SIG_V2_BLOCK_ID])
+            parsed_schemes.append(v2)
+        if has_v3:
+            v3 = _parse_and_verify_scheme("v3", id_values[_APK_SIG_V3_BLOCK_ID])
+            parsed_schemes.append(v3)
+        if has_v31:
+            v31 = _parse_and_verify_scheme("v3.1", id_values[_APK_SIG_V31_BLOCK_ID])
+            parsed_schemes.append(v31)
+
+        for item in parsed_schemes:
+            for sid in item.stripping_protection_ids:
+                if sid == 3 and not has_v3:
+                    raise _BlockError("stripped_v3_detected")
+                if sid == 31 and not has_v31:
+                    raise _BlockError("stripped_v31_detected")
+                if sid > 3 and sid != 31:
+                    raise _BlockError("stripped_higher_scheme_detected")
+
+        # Enforce SDK coverage & V3.1 anti-stripping (check 0x559F8B02 BEFORE max_sdk).
+        if v3 is not None and v31 is None:
+            assert v3.max_sdk is not None
+            if v3.rotation_min_sdk_version is not None:
+                raise _BlockError("stripped_v31_detected")
+            if v3.max_sdk < 33:
+                raise _BlockError("v3_sdk_range_unsupported")
+        elif v3 is not None and v31 is not None:
+            assert v3.max_sdk is not None and v31.min_sdk is not None and v31.max_sdk is not None
+            if (
+                v3.rotation_min_sdk_version is not None
+                and v3.rotation_min_sdk_version != v31.min_sdk
+            ):
+                raise _BlockError("stripped_v31_detected")
+            if (
+                v3.max_sdk >= 0x7FFFFFFF
+                or v31.min_sdk < 33
+                or v31.min_sdk != v3.max_sdk + 1
+                or v31.max_sdk != 0x7FFFFFFF
+            ):
+                raise _BlockError("v3_sdk_range_unsupported")
+
+        hash_names = {
+            hash_name for item in parsed_schemes for hash_name, _digest in item.expected_digests
+        }
+        actual_digests, sample_sha256, manifest_slice = (
+            _compute_merkle_digests_and_file_sha256(
+                fh,
+                file_size,
+                sig_block_offset,
+                sig_block_bytes,
+                cd_bytes,
+                raw_eocd,
+                patched_eocd,
+                hash_names,
+                manifest_cd=manifest_cd,
+                check_fd_stat=check_fd_stat,
+            )
+        )
+        for item in parsed_schemes:
+            for hash_name, expected_digest in item.expected_digests:
+                computed = actual_digests[hash_name]
+                if not hmac.compare_digest(computed, expected_digest):
+                    raise _BlockError("content_digest_mismatch")
+
+        # Cross-scheme cryptographic signer / ProofOfRotation lineage continuity.
+        if v2 is not None and v3 is not None:
+            if len(v2.signer_cert_sha256s) != 1 or not (
+                v2.cert_sha256 == v3.cert_sha256
+                or (
+                    bool(v3.lineage_cert_sha256s)
+                    and v2.cert_sha256 == v3.lineage_cert_sha256s[0]
+                )
+            ):
+                raise _BlockError("scheme_signer_mismatch")
+        if v3 is not None and v31 is not None:
+            v3_lin = v3.lineage_cert_sha256s
+            v31_lin = v31.lineage_cert_sha256s
+            if not (
+                v31.cert_sha256 == v3.cert_sha256
+                or (
+                    bool(v3_lin)
+                    and len(v31_lin) >= len(v3_lin)
+                    and v31_lin[: len(v3_lin)] == v3_lin
+                )
+            ):
+                raise _BlockError("scheme_signer_mismatch")
+
+        active_scheme = v31 or v3 or v2
+        assert active_scheme is not None
+        verified_cert_sha256 = active_scheme.cert_sha256
+        all_signers_ordered: list[str] = [verified_cert_sha256]
+        for item in reversed(parsed_schemes):
+            for candidate_sha in (
+                *item.signer_cert_sha256s,
+                *reversed(item.lineage_cert_sha256s),
+            ):
+                if candidate_sha not in all_signers_ordered:
+                    all_signers_ordered.append(candidate_sha)
+        all_verified_signers = tuple(all_signers_ordered)
+        is_debug = any(item.is_debug_cert for item in parsed_schemes)
+        test_signer_reason: str | None = None
+        for item in parsed_schemes:
+            test_signer_reason = _merge_test_signer_reason(
+                test_signer_reason, item.test_signer_reason
+            )
+        if is_debug:
+            test_signer_reason = _merge_test_signer_reason(test_signer_reason, "debug_signer")
+        schemes = tuple(item.scheme for item in parsed_schemes)
+
+        if manifest_cd_err is not None or manifest_cd is None:
+            raise _BlockError(manifest_cd_err or "manifest_unreadable")
+        signed_pkg, signed_split, manifest_err = _extract_signed_manifest_identity_from_slice(
+            manifest_cd, manifest_slice
+        )
+        if manifest_err is not None or not signed_pkg:
+            raise _BlockError(manifest_err or "manifest_unreadable")
+    except _BlockError as err:
+        if sample_sha256 is None:
+            computed_sha, hash_err = _hash_open_regular_stream(
+                fh, file_size, max_bytes
+            )
+            if hash_err is not None:
+                return ApkSignatureVerification(
+                    False, (), None, False, None, None, hash_err
+                )
+            sample_sha256 = computed_sha
+        return ApkSignatureVerification(
+            False, (), None, False, None, sample_sha256, err.reason_code
+        )
+
+    return ApkSignatureVerification(
+        verified=True,
+        verified_schemes=schemes,
+        signer_cert_sha256=verified_cert_sha256,
+        is_debug_cert=is_debug,
+        signed_package_name=signed_pkg,
+        sample_sha256=sample_sha256,
+        reason_code="verified",
+        all_verified_signer_sha256s=all_verified_signers,
+        signed_split_name=signed_split,
+        test_signer_reason=test_signer_reason,
+    )
+
+
+def verify_apk_v2_v3_signature_bytes(
+    raw: bytes,
+    *,
+    max_bytes: int = MAX_APK_VERIFY_BYTES,
+    max_cd_bytes: int = MAX_CD_BYTES,
+    max_cd_entries: int = MAX_CD_ENTRIES,
+    max_sig_block_pairs: int = MAX_SIGNING_BLOCK_PAIRS,
+) -> ApkSignatureVerification:
+    """Cryptographically verify APK Signature Scheme v2/v3/v3.1 purely in memory."""
+    if type(raw) is not bytes:
+        return ApkSignatureVerification(
+            False, (), None, False, None, None, "file_unreadable"
+        )
+    return _verify_apk_v2_v3_stream(
+        io.BytesIO(raw),
+        len(raw),
+        check_fd_stat=False,
+        max_bytes=max_bytes,
+        max_cd_bytes=max_cd_bytes,
+        max_cd_entries=max_cd_entries,
+        max_sig_block_pairs=max_sig_block_pairs,
+    )
+
+
 def verify_apk_v2_v3_signature(
     apk_path: Path,
     *,
@@ -1266,12 +1817,12 @@ def verify_apk_v2_v3_signature(
 
     Never trusts META-INF v1-only signatures or unverified certificate blobs.
     Operates on a single open file descriptor (O_NOFOLLOW | O_NONBLOCK | O_BINARY)
-    to prevent symlink TOCTOU, FIFO hangs, and hash/verdict splicing.
+    with full ancestor symlink / NTFS reparse-point checks to prevent TOCTOU,
+    FIFO hangs, and hash/verdict splicing.
     """
-    sample_sha256: str | None = None
     try:
         path = Path(apk_path)
-        if path.is_symlink():
+        if has_unsafe_link_in_chain(path, allow_missing=False) or path.is_symlink():
             return ApkSignatureVerification(
                 False, (), None, False, None, None, "file_unreadable"
             )
@@ -1301,185 +1852,20 @@ def verify_apk_v2_v3_signature(
     try:
         with fh:
             st = os.fstat(fh.fileno())
-            if not stat.S_ISREG(st.st_mode):
+            if not stat.S_ISREG(st.st_mode) or is_symlink_or_reparse_stat(st):
                 return ApkSignatureVerification(
                     False, (), None, False, None, None, "file_unreadable"
                 )
-            if st.st_size <= 0:
-                return ApkSignatureVerification(
-                    False, (), None, False, None, None, "invalid_zip_eocd"
-                )
-            if st.st_size > max_bytes:
-                return ApkSignatureVerification(
-                    False, (), None, False, None, None, "size_exceeded"
-                )
-
-            try:
-                (
-                    sig_block_offset,
-                    _cd_offset,
-                    _eocd_offset,
-                    sig_block_bytes,
-                    cd_bytes,
-                    raw_eocd,
-                    patched_eocd,
-                    entries_total,
-                    id_values,
-                ) = _locate_zip_sections(
-                    fh,
-                    st.st_size,
-                    max_cd_bytes=max_cd_bytes,
-                    max_cd_entries=max_cd_entries,
-                    max_sig_block_pairs=max_sig_block_pairs,
-                )
-                manifest_cd, manifest_cd_err = _parse_central_directory_manifest(
-                    cd_bytes, entries_total, sig_block_offset, max_cd_entries
-                )
-                has_v2 = _APK_SIG_V2_BLOCK_ID in id_values
-                has_v3 = _APK_SIG_V3_BLOCK_ID in id_values
-                has_v31 = _APK_SIG_V31_BLOCK_ID in id_values
-                if not (has_v2 or has_v3 or has_v31):
-                    raise _BlockError("missing_v2_v3_block")
-                if has_v31 and not has_v3:
-                    raise _BlockError("stripped_v3_detected")
-
-                v2: _ParsedScheme | None = None
-                v3: _ParsedScheme | None = None
-                v31: _ParsedScheme | None = None
-                parsed_schemes: list[_ParsedScheme] = []
-                if has_v2:
-                    v2 = _parse_and_verify_scheme("v2", id_values[_APK_SIG_V2_BLOCK_ID])
-                    parsed_schemes.append(v2)
-                if has_v3:
-                    v3 = _parse_and_verify_scheme("v3", id_values[_APK_SIG_V3_BLOCK_ID])
-                    parsed_schemes.append(v3)
-                if has_v31:
-                    v31 = _parse_and_verify_scheme("v3.1", id_values[_APK_SIG_V31_BLOCK_ID])
-                    parsed_schemes.append(v31)
-
-                for item in parsed_schemes:
-                    for sid in item.stripping_protection_ids:
-                        if sid == 3 and not has_v3:
-                            raise _BlockError("stripped_v3_detected")
-                        if sid == 31 and not has_v31:
-                            raise _BlockError("stripped_v31_detected")
-                        if sid > 3 and sid != 31:
-                            raise _BlockError("stripped_higher_scheme_detected")
-
-                # Enforce SDK coverage & V3.1 anti-stripping (check 0x559F8B02 BEFORE max_sdk).
-                if v3 is not None and v31 is None:
-                    assert v3.max_sdk is not None
-                    if v3.rotation_min_sdk_version is not None:
-                        raise _BlockError("stripped_v31_detected")
-                    if v3.max_sdk < 33:
-                        raise _BlockError("v3_sdk_range_unsupported")
-                elif v3 is not None and v31 is not None:
-                    assert v3.max_sdk is not None and v31.min_sdk is not None and v31.max_sdk is not None
-                    if (
-                        v3.rotation_min_sdk_version is not None
-                        and v3.rotation_min_sdk_version != v31.min_sdk
-                    ):
-                        raise _BlockError("stripped_v31_detected")
-                    if (
-                        v3.max_sdk >= 0x7FFFFFFF
-                        or v31.min_sdk < 33
-                        or v31.min_sdk != v3.max_sdk + 1
-                        or v31.max_sdk != 0x7FFFFFFF
-                    ):
-                        raise _BlockError("v3_sdk_range_unsupported")
-
-                hash_names = {
-                    hash_name for item in parsed_schemes for hash_name, _digest in item.expected_digests
-                }
-                actual_digests, sample_sha256, manifest_slice = (
-                    _compute_merkle_digests_and_file_sha256(
-                        fh,
-                        st.st_size,
-                        sig_block_offset,
-                        sig_block_bytes,
-                        cd_bytes,
-                        raw_eocd,
-                        patched_eocd,
-                        hash_names,
-                        manifest_cd=manifest_cd,
-                    )
-                )
-                for item in parsed_schemes:
-                    for hash_name, expected_digest in item.expected_digests:
-                        computed = actual_digests[hash_name]
-                        if not hmac.compare_digest(computed, expected_digest):
-                            raise _BlockError("content_digest_mismatch")
-
-                # Cross-scheme cryptographic signer / ProofOfRotation lineage continuity.
-                if v2 is not None and v3 is not None:
-                    if len(v2.signer_cert_sha256s) != 1 or not (
-                        v2.cert_sha256 == v3.cert_sha256
-                        or (
-                            bool(v3.lineage_cert_sha256s)
-                            and v2.cert_sha256 == v3.lineage_cert_sha256s[0]
-                        )
-                    ):
-                        raise _BlockError("scheme_signer_mismatch")
-                if v3 is not None and v31 is not None:
-                    v3_lin = v3.lineage_cert_sha256s
-                    v31_lin = v31.lineage_cert_sha256s
-                    if not (
-                        v31.cert_sha256 == v3.cert_sha256
-                        or (
-                            bool(v3_lin)
-                            and len(v31_lin) >= len(v3_lin)
-                            and v31_lin[: len(v3_lin)] == v3_lin
-                        )
-                    ):
-                        raise _BlockError("scheme_signer_mismatch")
-
-                active_scheme = v31 or v3 or v2
-                assert active_scheme is not None
-                verified_cert_sha256 = active_scheme.cert_sha256
-                all_signers_ordered: list[str] = [verified_cert_sha256]
-                for item in reversed(parsed_schemes):
-                    for candidate_sha in (
-                        *item.signer_cert_sha256s,
-                        *reversed(item.lineage_cert_sha256s),
-                    ):
-                        if candidate_sha not in all_signers_ordered:
-                            all_signers_ordered.append(candidate_sha)
-                all_verified_signers = tuple(all_signers_ordered)
-                is_debug = any(item.is_debug_cert for item in parsed_schemes)
-                schemes = tuple(item.scheme for item in parsed_schemes)
-
-                if manifest_cd_err is not None or manifest_cd is None:
-                    raise _BlockError(manifest_cd_err or "manifest_unreadable")
-                signed_pkg, manifest_err = _extract_signed_package_name_from_slice(
-                    manifest_cd, manifest_slice
-                )
-                if manifest_err is not None or not signed_pkg:
-                    raise _BlockError(manifest_err or "manifest_unreadable")
-            except _BlockError as err:
-                if sample_sha256 is None:
-                    computed_sha, hash_err = _hash_open_regular_stream(
-                        fh, st.st_size, max_bytes
-                    )
-                    if hash_err is not None:
-                        return ApkSignatureVerification(
-                            False, (), None, False, None, None, hash_err
-                        )
-                    sample_sha256 = computed_sha
-                return ApkSignatureVerification(
-                    False, (), None, False, None, sample_sha256, err.reason_code
-                )
+            return _verify_apk_v2_v3_stream(
+                fh,
+                st.st_size,
+                check_fd_stat=True,
+                max_bytes=max_bytes,
+                max_cd_bytes=max_cd_bytes,
+                max_cd_entries=max_cd_entries,
+                max_sig_block_pairs=max_sig_block_pairs,
+            )
     except OSError:
         return ApkSignatureVerification(
-            False, (), None, False, None, sample_sha256, "file_unreadable"
+            False, (), None, False, None, None, "file_unreadable"
         )
-
-    return ApkSignatureVerification(
-        verified=True,
-        verified_schemes=schemes,
-        signer_cert_sha256=verified_cert_sha256,
-        is_debug_cert=is_debug,
-        signed_package_name=signed_pkg,
-        sample_sha256=sample_sha256,
-        reason_code="verified",
-        all_verified_signer_sha256s=all_verified_signers,
-    )
