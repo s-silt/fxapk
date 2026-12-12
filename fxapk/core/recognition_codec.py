@@ -33,6 +33,10 @@ def _fail(code: str, path: str = "$") -> NoReturn:
 
 
 def _validate_string(value: str, path: str) -> None:
+    # Exact built-in printable ASCII is already NFC and contains no Cc, Cf or Cs.
+    # A str subclass can override either predicate; keep its original checks.
+    if type(value) is str and value.isascii() and value.isprintable():
+        return
     if unicodedata.normalize("NFC", value) != value:
         _fail("non_nfc_string", path)
     if any(unicodedata.category(char) in _FORBIDDEN_UNICODE_CATEGORIES for char in value):

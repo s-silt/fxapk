@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 from dataclasses import dataclass, replace
 from typing import cast
@@ -112,6 +113,53 @@ def test_canonical_json_v1_rejects_invalid_python_values(value: object, code: st
         canonical_json_v1(value)
 
     assert caught.value.code == code
+
+
+def test_ascii_keys_and_values_preserve_canonical_bytes_and_rejections() -> None:
+    for codepoint in range(128):
+        text = "x" * 4096 + chr(codepoint)
+        for value in ({text: 1}, {"key": text}):
+            raw = json.dumps(value, separators=(",", ":"))
+            if 32 <= codepoint < 127:
+                assert parse_json_v1(raw) == value
+                assert canonical_json_v1(value) == raw.encode("ascii")
+            else:
+                with pytest.raises(CanonicalCodecError) as parsed:
+                    parse_json_v1(raw)
+                with pytest.raises(CanonicalCodecError) as encoded:
+                    canonical_json_v1(value)
+                assert encoded.value.code == parsed.value.code == "forbidden_unicode_category"
+                assert encoded.value.field_path == parsed.value.field_path == "$.*"
+
+
+def test_string_fast_path_preserves_non_ascii_policy_and_error_order() -> None:
+    # Non-printable is broader than the forbidden categories.
+    allowed = ["", " \u00a0", "\u2028", "中文", "\U0001f6e0"]
+    assert parse_json_v1(canonical_json_v1(allowed).decode("utf-8")) == allowed
+    for suffix, code in (
+        ("\x00e\u0301", "non_nfc_string"),
+        ("\u2060", "forbidden_unicode_category"),
+        ("\ud800", "forbidden_unicode_category"),
+    ):
+        text = "x" * 4096 + suffix
+        with pytest.raises(CanonicalCodecError) as parsed:
+            parse_json_v1(json.dumps(text))
+        with pytest.raises(CanonicalCodecError) as encoded:
+            canonical_json_v1(text)
+        assert encoded.value.code == parsed.value.code == code
+
+
+def test_str_subclass_cannot_claim_printable_ascii() -> None:
+    class Disguised(str):
+        def isascii(self) -> bool:
+            return True
+
+        def isprintable(self) -> bool:
+            return True
+
+    with pytest.raises(CanonicalCodecError) as caught:
+        canonical_json_v1(Disguised("x" * 4096 + "\u2060"))
+    assert caught.value.code == "forbidden_unicode_category"
 
 
 def test_codec_error_does_not_echo_rejected_value() -> None:
