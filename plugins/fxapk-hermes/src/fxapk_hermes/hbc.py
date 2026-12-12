@@ -1,6 +1,6 @@
 """Hermes bytecode（HBC）静态字符串表的有界解析。
 
-独立实现，使用 Hermes 文件格式及 W0-B 编译器夹具核对布局。
+独立实现，使用 Hermes 文件格式及同版编译器的合成夹具核对布局。
 只读字符串表，**绝不执行**字节码、不解码指令。
 任何不受支持或不确定的变体（未列出的版本、delta 包、长度/文件哈希/计数
 不一致、越界、非严格编码）一律抛 :class:`HbcError`，由调用方降级为显式覆盖缺口。
@@ -10,8 +10,8 @@
 - 128 字节头：magic u64、version u32、sourceHash[20]（源码哈希，不是内容摘要，
   不校验），然后是 8 个共用 u32（fileLength、globalCodeIndex、functionCount、
   stringKindCount、identifierCount、stringCount、overflowStringCount、
-  stringStorageSize）。v84 的 debugInfoOffset 在字节 96，其余支持版本在 104。
-- 头之后依次：functionCount×16 字节函数头、stringKindCount×4 字节 string kind
+  stringStorageSize）。debugInfoOffset 的位置和函数头宽度见 _LAYOUTS。
+- 头之后依次：functionCount 个小函数头、stringKindCount×4 字节 string kind
   游程、identifierCount×4 字节标识符哈希、stringCount×4 字节小条目
   （bit0 isUTF16、bit1–23 offset、bit24–31 length；length=0xFF 时 offset 为溢出
   表下标）、overflowStringCount×8 字节溢出条目（offset u32、length u32）、
@@ -32,10 +32,23 @@ __all__ = ("HbcError", "extract_strings")
 
 MAGIC = 0x1F1903C103BC1FC6
 DELTA_MAGIC = MAGIC ^ 0xFFFF_FFFF_FFFF_FFFF
-_DEBUG_INFO_OFFSETS = {84: 96, 89: 104, 93: 104, 94: 104, 95: 104, 96: 104}
+
+# (sizeof(SmallFuncHeader), offsetof(BytecodeFileHeader, debugInfoOffset)).
+# Only admit layouts verified against matching compiler output.
+_COMPACT_LAYOUT = (12, 108)
+_LAYOUTS = {
+    84: (16, 96),
+    89: (16, 104),
+    93: (16, 104),
+    94: (16, 104),
+    95: (16, 104),
+    96: (16, 104),
+    98: _COMPACT_LAYOUT,
+    99: _COMPACT_LAYOUT,
+}
+_COMPACT_DEBUG_HEADER_SIZE = 16
 
 HEADER_SIZE = 128
-FUNCTION_HEADER_SIZE = 16
 FOOTER_SIZE = 20
 
 MAX_FILE_BYTES = 64 << 20
@@ -79,9 +92,10 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
         raise HbcError("truncated")
 
     (version,) = _U32.unpack_from(data, 8)
-    debug_offset_position = _DEBUG_INFO_OFFSETS.get(version)
-    if debug_offset_position is None:
+    layout = _LAYOUTS.get(version)
+    if layout is None:
         raise HbcError("unsupported_version")
+    function_header_size, debug_offset_position = layout
 
     (
         file_length,
@@ -112,7 +126,7 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     ):
         raise HbcError("count_out_of_bounds")
 
-    kinds_start = HEADER_SIZE + function_count * FUNCTION_HEADER_SIZE
+    kinds_start = HEADER_SIZE + function_count * function_header_size
     hashes_start = kinds_start + string_kind_count * _U32.size
     small_start = hashes_start + identifier_count * _U32.size
     overflow_start = small_start + string_count * _U32.size
@@ -120,6 +134,13 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     storage_end = storage_start + storage_size
     if storage_end > body_end:
         raise HbcError("span_out_of_bounds")
+    # v98/v99 emit an aligned DebugInfoHeader even with stripped debug info.
+    if layout == _COMPACT_LAYOUT and (
+        debug_info_offset % 4
+        or debug_info_offset < storage_end
+        or debug_info_offset + _COMPACT_DEBUG_HEADER_SIZE > body_end
+    ):
+        raise HbcError("inconsistent_header")
 
     total = identifiers = 0
     for (datum,) in _U32.iter_unpack(view[kinds_start:hashes_start]):

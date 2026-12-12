@@ -17,7 +17,7 @@ AB16 = (("ab", True, False),)
 # Header u32 indexes (after magic/version/sourceHash).
 FUNCTION_COUNT, STRING_COUNT, STORAGE_SIZE = 2, 5, 7
 FIXTURES = Path(__file__).with_name("fixtures") / "hermes_multi"
-W0_HASHES = json.loads((FIXTURES / "sha256.json").read_text(encoding="utf-8"))
+FIXTURE_HASHES = json.loads((FIXTURES / "sha256.json").read_text(encoding="utf-8"))
 
 
 @pytest.fixture
@@ -91,7 +91,7 @@ def test_extracts_ascii_utf16_and_overflow_strings(hbc):
 def test_w0_compiler_output(hbc, version):
     name = f"v{version}.hbc"
     data = (FIXTURES / name).read_bytes()
-    assert hashlib.sha256(data).hexdigest() == W0_HASHES[name]
+    assert hashlib.sha256(data).hexdigest() == FIXTURE_HASHES[name]
     assert struct.unpack_from("<I", data, 8) == (version,)
     assert hbc.extract_strings(data) == (
         "global", "https://example.com/w0-b", "https://fixture.test/w0-b", "fixture",
@@ -113,6 +113,64 @@ def test_w0_compiler_output(hbc, version):
     ) == "inconsistent_header"
 
 
+@pytest.mark.parametrize("version", [98, 99])
+def test_compact_compiler_output(hbc, version, monkeypatch):
+    # Reproduce with the pinned compiler in plugins/fxapk-hermes/README.md.
+    path = FIXTURES / f"v{version}.hbc"
+    data = path.read_bytes()
+    assert hashlib.sha256(data).hexdigest() == FIXTURE_HASHES[path.name]
+    source = (
+        'function fixture() { return ["https://fixture.test/u3", "https://example.com/雪", "'
+        + "x" * 300 + '"]; }\n'
+    ).encode()
+    assert data[12:32] == hashlib.sha1(source).digest()
+    assert struct.unpack_from("<I", data, 8) == (version,)
+    assert struct.unpack_from("<I", data, 40) == (2,)  # Two 12-byte small function headers.
+    assert struct.unpack_from("<I", data, 108) == (604,)
+
+    # Matches hermesc -dump-bytecode, including overflow, UTF-16 and a shared substring.
+    assert hbc.extract_strings(data) == (
+        "global", "https://fixture.test/u3", "x" * 300, "https://example.com/雪", "fixture",
+    )
+    worker = importlib.import_module("fxapk_hermes.worker")
+    assert worker.inspect_file(str(path)) == {
+        "status": "ok",
+        "coverage_gap": None,
+        "endpoint_candidates": ["fixture.test", "example.com"],
+    }
+    assert _reason(hbc, data[:-1] + bytes([data[-1] ^ 1])) == "file_hash_mismatch"
+    monkeypatch.setattr(hbc, "MAX_OUTPUT_UNITS", 356)
+    assert _reason(hbc, data) == "output_budget_exceeded"
+
+
+@pytest.mark.parametrize("version", [98, 99])
+@pytest.mark.parametrize(
+    ("offset", "value", "reason"),
+    [
+        (108, 560, "inconsistent_header"),  # Debug header overlaps string storage.
+        (108, 603, "inconsistent_header"),  # Not aligned.
+        (108, 608, "inconsistent_header"),  # Debug header overlaps footer.
+        (40, (1 << 20) + 1, "count_out_of_bounds"),
+        (152, 3, "string_kind_mismatch"),  # First run after two 12-byte headers.
+        (172, 0xFF000002, "overflow_index_out_of_bounds"),
+        (184, 371, "string_out_of_bounds"),
+    ],
+)
+def test_compact_bad_table_with_valid_checksum_rejects_all_hosts(
+    hbc, tmp_path, version, offset, value, reason
+):
+    body = bytearray((FIXTURES / f"v{version}.hbc").read_bytes()[:-20])
+    struct.pack_into("<I", body, offset, value)
+    path = tmp_path / "invalid.hbc"
+    path.write_bytes(body + hashlib.sha1(body).digest())
+    worker = importlib.import_module("fxapk_hermes.worker")
+    assert worker.inspect_file(str(path)) == {
+        "status": "failed",
+        "coverage_gap": reason,
+        "endpoint_candidates": [],
+    }
+
+
 def test_source_hash_is_not_checked_as_content_digest(hbc):
     data = _build(strings=AB, source_hash=b"\x00" * 20)
     assert hbc.extract_strings(data) == ("ab",)
@@ -123,6 +181,8 @@ def test_source_hash_is_not_checked_as_content_digest(hbc):
     [
         ({"magic": 0x1234}, "not_hbc"),
         ({"magic": MAGIC ^ 0xFFFF_FFFF_FFFF_FFFF}, "unsupported_variant"),
+        ({"version": 97}, "unsupported_version"),
+        ({"version": 100}, "unsupported_version"),
         ({"version": 90}, "unsupported_version"),
         ({"version": 88}, "unsupported_version"),
         ({"header_patch": {0: 1}}, "length_mismatch"),
