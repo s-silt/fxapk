@@ -1199,40 +1199,38 @@ def capture(
 @app.command()
 def doctor(
     serial: str = typer.Option(
-        "", "--serial", help="目标设备序列号（默认 adb 当前设备）。"
+        "", "--serial", help="目标设备序列号；device-only 在多台设备在线时须明确指定。"
     ),
     auto_fix: bool = typer.Option(
         True,
         "--fix/--no-fix",
-        help="对 frida-server / CA 等可自动修的项调 provision 自动修复（--no-fix 仅体检不动设备）。",
+        help="device-only 忽略 --fix。full 默认修复 frida-server / CA，--no-fix 禁止修复。",
     ),
     profile: str = typer.Option(
         "full",
         "--profile",
-        help="体检 profile：full（默认，完整抓包栈）| floor-only（只体检 floor pcap 底座 设备+root+tcpdump，"
-        "缺 frida/mitmproxy/CA 仍体检但不判环境失败——PCAP-first 只想 tcpdump 抓包时用）。",
+        help="device-only 只读设备信息，不检查采集条件。"
+        " full（默认）检查完整抓包栈；floor-only 仅按底座判定，仍检查增强项。",
     ),
 ) -> None:
-    """动态抓包/脱壳前置环境体检：设备/root/ABI/frida/mitmproxy/CA，逐项给出状态与可复制命令。
-
-    实现由 fxapk.dynamic.doctor 提供（纯结构化返回）；本命令是唯一打印体检结果的薄包装。
-    """
+    """设备体检。可用模式均可能启动并清理本机 adb 服务。"""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    # doctor 体检会经 adb 探测设备/起 server，finally 收掉自起的 adb server。
-    # 注意：doctor 给用户的 "adb kill-server && adb start-server" 是可复制的修复命令字符串
-    # （结构化结果里的 fix_cmd），不是程序执行路径——本收尾不触碰它，语义不破坏。
-    _adb_owned = _adb_owned_at_start()  # ★P0-5：起手判 adb server 归属（外部/先前存在则收尾不杀）
     try:
-        try:
-            from fxapk.dynamic import doctor as _doctor
-        except ImportError:
-            typer.echo("该功能未安装：fxapk.dynamic.doctor 不可用（环境体检模块尚未就绪）。")
-            raise typer.Exit(code=1) from None
+        from fxapk.dynamic import doctor as _doctor
+    except ImportError:
+        typer.echo("该功能未安装：fxapk.dynamic.doctor 不可用（环境体检模块尚未就绪）。")
+        raise typer.Exit(code=1) from None
 
-        typer.echo("===== 动态环境体检 =====")
+    # The Python API retains its historical fallback to full. A CLI typo must not run fixes.
+    if profile not in _doctor.DOCTOR_PROFILES:
+        raise typer.BadParameter("--profile 仅支持 " + ", ".join(_doctor.DOCTOR_PROFILES))
+    device_only = profile == "device-only"
+    _adb_owned = _adb_owned_at_start()
+    try:
+        typer.echo("===== 设备基础信息 =====" if device_only else "===== 动态环境体检 =====")
         result = _doctor.run(
             serial=serial or None,
-            auto_fix=auto_fix,
+            auto_fix=auto_fix and not device_only,
             profile=profile,
             on_progress=lambda m: typer.echo(f"... {m}"),
         )
@@ -2657,6 +2655,10 @@ def _print_doctor_result(result: object) -> None:
                 for cmd in fix_cmd:
                     typer.echo(f"         {cmd}")
     typer.echo("")
+    if result.get("profile") == "device-only":
+        state = "基础信息可读" if result.get("ok") else "基础信息不全"
+        typer.echo(f"体检结论：{state}。未执行修复，不代表采集条件满足。")
+        return
     overall = "全部关键项通过" if result.get("ok", False) else "存在未通过的关键项（详见上方 [FAIL]）"
     typer.echo(f"体检结论：{overall}")
 
