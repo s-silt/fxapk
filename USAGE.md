@@ -42,6 +42,8 @@
 | JADX 使用位置、调用路径、家族对照 | `fxapk jadx usage <值> --jadx-cache-root <cache> --apk-sha256 <sha>` / `jadx callpath` / `jadx compare <a.json> <b.json> --jadx-cache-root <cache>` |
 | DEX 字符串引用查询与导入（可选 fxapk-asc 隔离 worker） | `fxapk dex query` / `fxapk dex import`，见 [plugins/fxapk-asc/README.md](plugins/fxapk-asc/README.md) |
 | Flutter AOT 静态分析（可选插件，离线容器） | `fxapk flutter capabilities` / `analyze` / `query` / `attach`，见 [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md) |
+| Flutter 字符串计数（Windows 本地固定磁盘，[安装](#flutter-与-hermes-安装)） | `fxapk flutter unicode-coverage libapp.so`，无需容器 |
+| Hermes 静态检查（[安装](#flutter-与-hermes-安装)） | `fxapk hermes inspect local.hbc` 或 `fxapk analyze sample.apk --offline --hermes auto --out rn-out` |
 | 识别线（只读/离线；晋级门未过退出码 4） | `fxapk recognize reanalysis` / `labels validate` / `split build\|validate` / `evaluate` / `sideload` / `seal-signer-baseline` |
 | 调证/协查文书草稿（原值输出，需人工复核；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk letters out/app.json --out out` |
 | 静态报告生成抓包计划；不执行抓包 | `fxapk capture-plan --help` |
@@ -327,9 +329,19 @@ fxapk case prepare-materials private/demo --out private/demo/pre-report.json
 
 `fxapk-android-ui` 提供 `ui capabilities` / `ui snapshot` / `ui run-plan`；设备命令显式 `--serial`，观察/计划还须 `--package` 与新的 `--out`。安装插件不会自动为 `auto`/`capture` 接入 UI 观察。截图、布局与诊断可能含原值。见 [ANDROID-UI.md](ANDROID-UI.md)。
 
+## Flutter 与 Hermes 安装
+
+要识别 React Native 默认路径下的 HBC、解析新版 HBC 或统计 Flutter 字符串，请从**同一份当前源码**安装核心和所需插件。只更新插件或沿用旧发行包（如 v2.5.1）无法获得全部功能。请在全新 Python 3.11+ 虚拟环境中，从仓库根目录运行：
+
+```bash
+python -m pip install . ./plugins/fxapk-hermes ./plugins/fxapk-flutter
+```
+
+安装时 pip 可能联网下载依赖。`analyze --offline` 关闭第三方归属查询，但仍可能启动本机 ADB 并探测设备；静态检查不要求连接真机。
+
 ## 可选 Flutter AOT 插件
 
-`fxapk-flutter`（发行附件 wheel，或源码树 `python -m pip install -e ./plugins/fxapk-flutter`；要求核心 ≥2.0.0）对识别为 Flutter 的 APK 做离线 AOT 静态分析（仅 Android ARM64）。`analyze` 的 `--flutter auto`（默认）/ `off` / `required` 控制该阶段，`required` 未成功时保留报告并退出 4；`--flutter-toolchain` 指定本地 toolchain.json（缺省读 `FXAPK_FLUTTER_TOOLCHAIN` 或 `~/.fxapk/flutter/toolchain.json`）；`--flutter-timeout` 范围 1–1800 秒、默认 300，只约束单次容器运行，不是整条流水线的时限。`auto` 命令没有 Flutter 选项。缺插件或工具链时记录覆盖缺口，不自动安装。`analyze` 还会核对解析期快照与最终指纹：输入文件在分析期间被改写时，保留快照绑定的报告并以退出码 4 结束（`--flutter auto` 同样适用）。
+`fxapk-flutter` 对识别为 Flutter 的 APK 做离线 AOT 静态分析（仅 Android ARM64）。`analyze` 的 `--flutter auto`（默认）/ `off` / `required` 控制该阶段，`required` 未成功时保留报告并退出 4；`--flutter-toolchain` 指定本地 toolchain.json（缺省读 `FXAPK_FLUTTER_TOOLCHAIN` 或 `~/.fxapk/flutter/toolchain.json`）；`--flutter-timeout` 范围 1–1800 秒、默认 300，只约束单次容器运行，不是整条流水线的时限。`auto` 命令没有 Flutter 选项。缺插件或工具链时记录覆盖缺口，不自动安装。`analyze` 还会核对解析期快照与最终指纹：输入文件在分析期间被改写时，保留快照绑定的报告并以退出码 4 结束（`--flutter auto` 同样适用）。
 
 ```text
 fxapk analyze sample.apk --offline --flutter auto --out analysis
@@ -342,9 +354,16 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 
 `attach` 要求报告 `meta.sample_sha256` 与证据包绑定的 APK 哈希一致，输出必须是新目录；原报告字节原样保留为 `source-report.json`，不重算 lead 分级与闭环。缓存与清单哈希只证明字节一致，不证明内容真实。查询与证据包未脱敏。配置、缓存键与支持范围见 [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md)。
 
+**只看字符串覆盖**：`fxapk flutter unicode-coverage libapp.so` 只读 Windows 本地固定磁盘上的单个文件，无需 Docker 或 Blutter。仅支持[已验证的 Dart 3.10.9 快照布局](plugins/fxapk-flutter/README.md#raw-unicode-coverage-index-5)（Android ARM64，压缩指针）。`partial`（退出 0）只返回状态、原因和三项计数：isolate 中的 canonical 字符串、UTF-16LE 对象、含基本汉字的对象；不输出原文或偏移，不代表业务覆盖率。单文件检查返回 `unavailable` 时退出 1，不返回计数；参数数量错误退出 2。
+
 ## 可选 Hermes 与本地 MCP 插件
 
-- `fxapk-hermes`：离线静态检查本地 Hermes 字节码（仅支持 v89，产出 host-only 静态候选，在 `python -I` 有界子进程中执行，不自动扫描、不执行字节码）。显式运行 `fxapk hermes inspect local.hbc`；不发布到 PyPI（无普通 PyPI 安装命令），可从已发布的 GitHub Release 获取 wheel，或按插件 README 从源码安装，细节见 [plugins/fxapk-hermes/README.md](plugins/fxapk-hermes/README.md)。
+`fxapk-hermes` 不发布到 PyPI。见[同源安装](#flutter-与-hermes-安装)和[支持的 HBC 版本](plugins/fxapk-hermes/README.md)。
+
+- **单个文件**：`fxapk hermes inspect local.hbc`。`python -I` 隔离子进程静态解析字符串表，不执行字节码；`--timeout` 默认 30 秒（1–300 秒）。
+- **单个 APK**：`fxapk analyze sample.apk --offline --hermes auto --out rn-out`。默认 `off`；启用须用 `--offline`，不能与 `--dynamic` 同用。`required` 在该阶段非 `ok` 时保留报告并退出 4。
+- 优先检查 `.hbc`，再检查 React Native 默认路径 `assets/index.android.bundle`（须通过 HBC 头校验，跳过普通 JS）。`meta.hermes_analysis` 记录检查结果和主机名或 IP 候选（host-only），不作为运行时或闭环证据。
+
 - `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 8 个只读脱敏查询工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），无网络监听、无写操作，严格白名单投影且不返回原始目标、受文方、保管编号、路径或密钥/IV/AAD/明文，并通过独立校验在 `mode=ro&immutable=1` 下零写入复用既有已完成 checkpoint 的派生 SQLite 索引（缺证明、存在 WAL/SHM/journal 旁文件或任意不一致时透明回退权威 JSONL）。建议搭配同源匹配核心以使用全部 8 个工具（旧核心缺少对应 API 时 `provider_roles`、`evidenced_actionability` 或 `subpoena_receipts` 返回 `unavailable`，其余工具不受影响）。不发布到 PyPI，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
 
 ## License
