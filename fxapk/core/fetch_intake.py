@@ -2672,79 +2672,21 @@ def decode_same_archive_configs(
 
                     content_size = content.get("size") if isinstance(content, Mapping) else None
                     body_size = resp.get("bodySize")
-                    if content_size is not None:
-                        if type(content_size) is not int or content_size < 0:
-                            _record_item(
-                                source_member=har_path,
-                                source_member_sha256=har_sha256,
-                                source_entry_pointer=entry_pointer,
-                                derived_body_sha256=body_sha256,
-                                raw_url=req_url,
-                                state="not_run",
-                                reason_codes=["config_blob_completeness_unknown"],
-                                sha256=body_sha256,
-                                size=len(raw_blob),
-                                material=_har_material("unknown", received=len(raw_blob), body_sha=body_sha256),
-                            )
-                            continue
-                        if content_size != len(raw_blob):
-                            _record_item(
-                                source_member=har_path,
-                                source_member_sha256=har_sha256,
-                                source_entry_pointer=entry_pointer,
-                                derived_body_sha256=body_sha256,
-                                raw_url=req_url,
-                                state="not_run",
-                                reason_codes=["config_blob_incomplete"],
-                                sha256=body_sha256,
-                                size=len(raw_blob),
-                                material=_har_material(False, received=len(raw_blob), body_sha=body_sha256),
-                            )
-                            continue
-                    if body_size is not None:
-                        if type(body_size) is not int or body_size < -1:
-                            _record_item(
-                                source_member=har_path,
-                                source_member_sha256=har_sha256,
-                                source_entry_pointer=entry_pointer,
-                                derived_body_sha256=body_sha256,
-                                raw_url=req_url,
-                                state="not_run",
-                                reason_codes=["config_blob_completeness_unknown"],
-                                sha256=body_sha256,
-                                size=len(raw_blob),
-                                material=_har_material("unknown", received=len(raw_blob), body_sha=body_sha256),
-                            )
-                            continue
-                        if body_size != -1 and body_size != len(raw_blob):
-                            _record_item(
-                                source_member=har_path,
-                                source_member_sha256=har_sha256,
-                                source_entry_pointer=entry_pointer,
-                                derived_body_sha256=body_sha256,
-                                raw_url=req_url,
-                                state="not_run",
-                                reason_codes=["config_blob_incomplete"],
-                                sha256=body_sha256,
-                                size=len(raw_blob),
-                                material=_har_material(False, received=len(raw_blob), body_sha=body_sha256),
-                            )
-                            continue
-                    if declared_length is not None and declared_length != len(raw_blob):
-                        _record_item(
-                            source_member=har_path,
-                            source_member_sha256=har_sha256,
-                            source_entry_pointer=entry_pointer,
-                            derived_body_sha256=body_sha256,
-                            raw_url=req_url,
-                            state="not_run",
-                            reason_codes=["config_blob_incomplete"],
-                            sha256=body_sha256,
-                            size=len(raw_blob),
-                            material=_har_material(False, received=len(raw_blob), body_sha=body_sha256),
-                        )
-                        continue
-                    if (
+                    # 首个缺口决定回执：声明无效是未知，实测长度不符才是明确不完整。
+                    har_complete: bool | str
+                    if content_size is not None and (
+                        type(content_size) is not int or content_size < 0
+                    ):
+                        har_complete = "unknown"
+                    elif content_size is not None and content_size != len(raw_blob):
+                        har_complete = False
+                    elif body_size is not None and (type(body_size) is not int or body_size < -1):
+                        har_complete = "unknown"
+                    elif body_size is not None and body_size != -1 and body_size != len(raw_blob):
+                        har_complete = False
+                    elif declared_length is not None and declared_length != len(raw_blob):
+                        har_complete = False
+                    elif (
                         length_invalid
                         or headers_over_cap
                         or declared_length is None
@@ -2752,6 +2694,11 @@ def decode_same_archive_configs(
                         or not (200 <= status < 300)
                         or ("_body_truncated" in har_entry and har_entry.get("_body_truncated") is not False)
                     ):
+                        har_complete = "unknown"
+                    else:
+                        har_complete = True
+
+                    if har_complete is not True:
                         _record_item(
                             source_member=har_path,
                             source_member_sha256=har_sha256,
@@ -2759,10 +2706,13 @@ def decode_same_archive_configs(
                             derived_body_sha256=body_sha256,
                             raw_url=req_url,
                             state="not_run",
-                            reason_codes=["config_blob_completeness_unknown"],
+                            reason_codes=[
+                                "config_blob_incomplete" if har_complete is False
+                                else "config_blob_completeness_unknown"
+                            ],
                             sha256=body_sha256,
                             size=len(raw_blob),
-                            material=_har_material("unknown", received=len(raw_blob), body_sha=body_sha256),
+                            material=_har_material(har_complete, received=len(raw_blob), body_sha=body_sha256),
                         )
                         continue
 
