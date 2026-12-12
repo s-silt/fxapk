@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
 from collections import ChainMap
@@ -72,22 +73,24 @@ def _apply_xmlns_bindings(
     return ChainMap(overrides, parent_ns), default_ns
 
 
-def _unnamespaced_tag(elem: ET.Element, default_ns: str) -> str:
-    """Return local element name only when element is in the empty Android manifest namespace."""
+def _unnamespaced_tag(elem: ET.Element, default_ns: str = "") -> str:
+    """Return local element name for unprefixed manifest elements (even under default xmlns)."""
+    _ = default_ns
     tag = elem.tag
     if tag.startswith("{"):
         uri, _, local = tag[1:].partition("}")
         return local if uri == "" else ""
-    if ":" in tag or default_ns:
+    if ":" in tag:
         return ""
     return tag
 
 
-def _android_ns_attr(elem: ET.Element, attr_name: str, ns_map: Mapping[str, str]) -> str:
-    """Read an Android-namespace attribute resolving arbitrary xmlns prefixes & rebindings."""
+def _android_ns_attrs(elem: ET.Element, attr_name: str, ns_map: Mapping[str, str]) -> list[str]:
+    """Collect all Android-namespace attribute values resolving arbitrary xmlns prefixes."""
+    values: list[str] = []
     expanded = elem.attrib.get(f"{{{_ANDROID_NS}}}{attr_name}")
-    if expanded is not None:
-        return expanded.strip()
+    if expanded is not None and expanded.strip():
+        values.append(expanded.strip())
     saw_prefixed_same_local = False
     for key, val in elem.attrib.items():
         if ":" in key and not key.startswith("xmlns:"):
@@ -95,19 +98,23 @@ def _android_ns_attr(elem: ET.Element, attr_name: str, ns_map: Mapping[str, str]
             if lname == attr_name:
                 saw_prefixed_same_local = True
                 if ns_map.get(pfx) == _ANDROID_NS:
-                    return val.strip()
+                    cleaned = val.strip()
+                    if cleaned:
+                        values.append(cleaned)
     # Preserve bare unprefixed fallback for decompiled XML snippets without prefix rebinding.
     if not saw_prefixed_same_local:
         bare = elem.attrib.get(attr_name)
-        if bare is not None:
-            return bare.strip()
-    return ""
+        if bare is not None and bare.strip():
+            values.append(bare.strip())
+    return values
 
 
 def _extract_service_capabilities_ns_aware(root: ET.Element) -> list[str]:
     """Scan all <application>/<service> elements using Android namespace URI resolution."""
     # Default android prefix only if root does not rebind xmlns:android to another URI.
     root_ns, root_default_ns = _apply_xmlns_bindings(root, {"android": _ANDROID_NS}, "")
+    if _unnamespaced_tag(root, root_default_ns) != "manifest":
+        return []
     service_caps: set[str] = set()
     for app_elem in root:
         app_ns, app_default_ns = _apply_xmlns_bindings(app_elem, root_ns, root_default_ns)
@@ -117,11 +124,15 @@ def _extract_service_capabilities_ns_aware(root: ET.Element) -> list[str]:
             svc_ns, svc_default_ns = _apply_xmlns_bindings(svc, app_ns, app_default_ns)
             if _unnamespaced_tag(svc, svc_default_ns) != "service":
                 continue
-            perm = _android_ns_attr(svc, "permission", svc_ns)
-            if perm == "android.permission.BIND_VPN_SERVICE":
-                service_caps.add("vpn_service")
-            elif perm == "android.permission.BIND_ACCESSIBILITY_SERVICE":
-                service_caps.add("accessibility_service")
+            for perm in _android_ns_attrs(svc, "permission", svc_ns):
+                if perm == "android.permission.BIND_VPN_SERVICE":
+                    service_caps.add("vpn_service")
+                elif perm == "android.permission.BIND_ACCESSIBILITY_SERVICE":
+                    service_caps.add("accessibility_service")
+            for fg_val in _android_ns_attrs(svc, "foregroundServiceType", svc_ns):
+                tokens = {tok.strip().lower() for tok in re.split(r"[\s|]+", fg_val) if tok.strip()}
+                if "mediaprojection" in tokens:
+                    service_caps.add("media_projection_service")
             for flt in svc:
                 flt_ns, flt_default_ns = _apply_xmlns_bindings(flt, svc_ns, svc_default_ns)
                 if _unnamespaced_tag(flt, flt_default_ns) != "intent-filter":
@@ -130,11 +141,11 @@ def _extract_service_capabilities_ns_aware(root: ET.Element) -> list[str]:
                     act_ns, act_default_ns = _apply_xmlns_bindings(act, flt_ns, flt_default_ns)
                     if _unnamespaced_tag(act, act_default_ns) != "action":
                         continue
-                    act_name = _android_ns_attr(act, "name", act_ns)
-                    if act_name == "android.net.VpnService":
-                        service_caps.add("vpn_service")
-                    elif act_name == "android.accessibilityservice.AccessibilityService":
-                        service_caps.add("accessibility_service")
+                    for act_name in _android_ns_attrs(act, "name", act_ns):
+                        if act_name == "android.net.VpnService":
+                            service_caps.add("vpn_service")
+                        elif act_name == "android.accessibilityservice.AccessibilityService":
+                            service_caps.add("accessibility_service")
     return sorted(service_caps)
 
 
@@ -271,7 +282,8 @@ class ManifestAnalyzer(BaseAnalyzer):
         # 研判提示（不阻断），写入 meta 并产 LOW observation Finding。
         self._annotate_suspicious(meta, rules, result)
 
-        if root is not None and not anomaly and root.tag == "manifest" and root.get("package") == ctx.package_name:
+        root_pkg = (root.get("package") or "").strip() if root is not None else ""
+        if root is not None and not anomaly and root.tag == "manifest" and root_pkg and root_pkg == ctx.package_name:
             from fxapk.core.app_label_table import decode_label_record, label_declaration
 
             apps = root.findall("application")
@@ -335,7 +347,7 @@ class ManifestAnalyzer(BaseAnalyzer):
     def _extract(self, root: ET.Element, meta: dict[str, Any]) -> None:
         """从已解析的 <manifest> 树提取基础指纹字段，写入 meta。"""
         # <manifest> 根节点属性
-        pkg = root.get("package")
+        pkg = (root.get("package") or "").strip()
         if pkg:
             meta["package_name"] = pkg
         meta["version_name"] = _android_attr(root, "versionName")
