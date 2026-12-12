@@ -127,18 +127,6 @@
       "count": 1,
       "reason": "status/reason 已在抛出点设好，跳到 finally 统一清理"
     },
-    "fxapk/dynamic/pcap_ingest.py::_load_attribution_ledger::ValueError::continue": {
-      "count": 1,
-      "reason": "输入解析回退：值不是该格式就换下一个候选，失败本身就是判定结果"
-    },
-    "fxapk/dynamic/pcap_ingest.py::_runtime_dns_endpoint_dicts::ValueError::pass": {
-      "count": 1,
-      "reason": "输入解析回退：值不是该格式就换下一个候选，失败本身就是判定结果"
-    },
-    "fxapk/dynamic/pcap_ingest.py::_sanitize_ledger_capture::ValueError::continue": {
-      "count": 1,
-      "reason": "输入解析回退：值不是该格式就换下一个候选，失败本身就是判定结果"
-    },
     "fxapk/dynamic/probe_ingest.py::_network_target::ValueError::pass": {
       "count": 1,
       "reason": "不是 IP 就按主机名处理（try/else 分支）"

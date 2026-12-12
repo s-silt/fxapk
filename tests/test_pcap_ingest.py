@@ -574,6 +574,86 @@ def test_pcap_dns_txt_answer_is_preserved() -> None:
     assert "7nf15vxk.yqdgtbq2xm.uk" in summary.dns_queries  # 向后兼容仍保留 qname
 
 
+def test_attribution_ledger_projects_only_matching_ip_text() -> None:
+    capture = {
+        "carrier_ips": {
+            "tcp/192.0.2.1:443": "192.0.2.1",
+            "tcp/[2001:db8::3]:443": "2001:0DB8:0:0::3",
+            "tcp/[fe80::1%LAN0]:443": "FE80::1%LAN0",
+            "tcp/[fe80::1%LAN1]:443": "fe80::1%LAN0",
+            "udp/192.0.2.2:53": " 192.0.2.2 ",
+            "udp/192.0.2.3:53": "not-an-ip",
+            "udp/192.0.2.4:53": "192.0.2.5",
+            "udp/0.0.0.1:53": 1,
+        },
+    }
+    raw = {
+        "version": 1,
+        "captures": {"capture": capture},
+        "legacy_target_ips": [
+            "2001:0DB8:0:0::3", "2001:db8::3", "fe80::1%LAN0", " 192.0.2.2 ",
+            "not-an-ip", 1, None, "192.0.2.1",
+        ],
+        "legacy_target_count_floor": 7,
+    }
+    ledger = pcap_ingest._load_attribution_ledger({"runtime_pcap_attribution_ledger": raw})
+    assert ledger["captures"]["capture"] == {
+        "carrier_ips": {
+            "tcp/192.0.2.1:443": "192.0.2.1",
+            "tcp/2001:db8::3:443": "2001:db8::3",
+            "tcp/fe80::1%LAN0:443": "fe80::1%LAN0",
+        },
+        "sni_carriers": {},
+        "verdicts": {},
+    }
+    assert ledger["legacy_target_ips"] == ["192.0.2.1", "2001:db8::3", "fe80::1%LAN0"]
+    assert ledger["legacy_target_count_floor"] == 7
+
+
+def test_dns_bad_ip_answers_survive_in_records_but_not_ip_projection() -> None:
+    answers = [
+        {"type": 1, "value": " 192.0.2.1 "},
+        {"type": 1, "value": "not-an-ip"},
+        {"type": 28, "value": ":::"},
+        {"type": 28, "value": " 2001:0DB8:0:0::3 "},
+        {"type": 28, "value": "2001:db8::3"},
+        {"type": 28, "value": "fe80::1%LAN0"},
+        {"type": 16, "value": "192.0.2.2"},
+        {"type": 5, "value": "Alias.Test.", "name": "Host.Test."},
+    ]
+    rec = pcap_ingest.DnsRecord("host.test", 1, 0, answers=answers)
+    summary = pcap_ingest.PcapSummary(dns_records=[rec])
+    endpoint, = pcap_ingest._runtime_dns_endpoint_dicts(summary)
+    dns = endpoint["enrichment"]["dns_runtime"]
+    assert dns["ips"] == ["192.0.2.1", "2001:db8::3", "fe80::1%LAN0"]
+    assert dns["cname_edges"] == [{"from": "host.test", "to": "alias.test"}]
+    assert [a["value"] for a in dns["records"][0]["answers"]] == [
+        "192.0.2.1", "not-an-ip", ":::", "2001:0DB8:0:0::3",
+        "2001:db8::3", "fe80::1%LAN0", "192.0.2.2", "alias.test",
+    ]
+
+
+def test_ip_projection_does_not_swallow_unexpected_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ipaddress
+
+    original = ipaddress.ip_address
+
+    def fail_on_sentinel(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+        if value == "sentinel":
+            raise TypeError("unexpected parser error")
+        return original(value)
+
+    monkeypatch.setattr(ipaddress, "ip_address", fail_on_sentinel)
+    with pytest.raises(TypeError, match="unexpected parser error"):
+        pcap_ingest._sanitize_ledger_capture({"carrier_ips": {"tcp/192.0.2.1:443": "sentinel"}})
+    raw = {"version": 1, "captures": {}, "legacy_target_ips": ["sentinel"]}
+    with pytest.raises(TypeError, match="unexpected parser error"):
+        pcap_ingest._load_attribution_ledger({"runtime_pcap_attribution_ledger": raw})
+    rec = pcap_ingest.DnsRecord("host.test", 1, 0, answers=[{"type": 1, "value": "sentinel"}])
+    with pytest.raises(TypeError, match="unexpected parser error"):
+        pcap_ingest._runtime_dns_endpoint_dicts(pcap_ingest.PcapSummary(dns_records=[rec]))
+
+
 def test_dns_over_tcp_reaches_summary_through_parse_pcap() -> None:
     """★ 走 parse_pcap 真入口：TCP/53 上的 DNS 必须进 summary。
 

@@ -203,6 +203,16 @@ def _carrier_set_target_flag(
     return None
 
 
+def _canonical_ip_text(value: object) -> str | None:
+    """只接受 IP 文本；账本按原值校验，DNS 由调用方先去首尾空白。"""
+    if not isinstance(value, str):
+        return None
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
+
+
 def _sanitize_ledger_capture(capture: object) -> dict | None:
     """把历史 capture 收窄到版本 1 的可投影形状；坏对象直接隔离。"""
     if not isinstance(capture, dict):
@@ -212,14 +222,8 @@ def _sanitize_ledger_capture(capture: object) -> dict | None:
     if isinstance(raw_ips, dict):
         for carrier, value in raw_ips.items():
             parsed = _parse_carrier(carrier)
-            if parsed is None or not isinstance(value, str):
-                continue
-            try:
-                stored_ip = str(ipaddress.ip_address(value))
-            except ValueError:
-                continue
-            if stored_ip == parsed[1]:
-                carrier_ips[parsed[0]] = stored_ip
+            if parsed is not None and _canonical_ip_text(value) == parsed[1]:
+                carrier_ips[parsed[0]] = parsed[1]
 
     verdicts: dict[str, dict[str, object]] = {}
     raw_verdicts = capture.get("verdicts")
@@ -283,12 +287,8 @@ def _load_attribution_ledger(meta: dict) -> dict:
         raw_targets = raw.get("legacy_target_ips")
         if isinstance(raw_targets, list):
             for value in raw_targets:
-                if not isinstance(value, str):
-                    continue
-                try:
-                    legacy_target_ips.add(str(ipaddress.ip_address(value)))
-                except ValueError:
-                    continue
+                if (ip := _canonical_ip_text(value)) is not None:
+                    legacy_target_ips.add(ip)
         floor = raw.get("legacy_target_count_floor")
         clean_ledger: dict = {
             "version": _ATTRIBUTION_LEDGER_VERSION,
@@ -3091,10 +3091,8 @@ def _runtime_dns_endpoint_dicts(summary: PcapSummary) -> list[dict]:
             }
             answers.append(item)
             if rtype in (1, 28):
-                try:
-                    ips.add(str(ipaddress.ip_address(value)))
-                except ValueError:
-                    pass
+                if (ip := _canonical_ip_text(value)) is not None:
+                    ips.add(ip)
             elif rtype == 5:
                 target = _norm_dns_name(value)
                 if owner and target:
