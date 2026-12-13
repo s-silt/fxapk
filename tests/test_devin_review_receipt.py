@@ -91,7 +91,13 @@ def test_duration_alone_does_not_confirm_a_separate_review(history, text: str) -
     rows.extend([status(text=text), status(MAIN, "Analyzing your changes", "pending")])
     mod.main()
     assert writes[0]["state"] == "pending"
+    rows.insert(0, status(CUSTOM, text))
+    mod.main()
+    assert writes[-1]["state"] == "pending"
     rows.insert(0, status(CUSTOM))
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows.insert(0, status())
     mod.main()
     assert writes[-1]["state"] == "success"
 
@@ -325,7 +331,16 @@ def test_retarget_requires_new_analysis_not_just_resolution(history, live_pr: di
 def test_retarget_blocks_old_quota_skip(history, live_pr: dict) -> None:
     rows, writes = history
     live_pr["timelineItems"]["nodes"] = [{"createdAt": "2026-01-02T12:00:00Z"}]
-    rows.append({**status(text=EXHAUSTED), "created_at": "2026-01-01T12:00:00Z"})
+    rows.extend(
+        [
+            {**status(text=EXHAUSTED), "created_at": "2026-01-01T12:00:00Z"},
+            status(CUSTOM),
+            {
+                **status(CUSTOM, "Reviewing your changes", "pending"),
+                "created_at": "2026-01-01T11:00:00Z",
+            },
+        ]
+    )
     mod.main()
     assert writes[-1]["state"] == "pending"
     rows.insert(0, {**status(text=EXHAUSTED), "created_at": "2026-01-03T12:00:00Z"})
@@ -507,6 +522,7 @@ def test_resolved_review_requires_matching_threads_in_this_run(
             },
         ]
     )
+    rows.append(status(context, "Review failed", "failure"))
     comment = {
         "author": {"login": "fixture-reviewer"},
         "originalCommit": {"oid": SHA},
@@ -535,3 +551,50 @@ def test_resolved_review_requires_matching_threads_in_this_run(
     rows.insert(0, status(context, "All comments resolved"))
     mod.main()
     assert writes[-1]["state"] == "success"
+
+    rows[:0] = [status(text=EXHAUSTED), status(MAIN, "Analyzing your changes", "pending")]
+    mod.main()
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
+    thread["isResolved"] = False
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    thread["isResolved"] = True
+    comment["originalCommit"] = {"oid": "b" * 40}
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+
+
+def test_duration_and_stale_resolution_do_not_clear_old_failure(history) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(text=EXHAUSTED),
+            status(MAIN, "Analyzing your changes", "pending"),
+            status(CUSTOM, "All comments resolved"),
+            status(CUSTOM, "Completed analysis in 30s"),
+            status(CUSTOM, "Review failed", "failure"),
+        ]
+    )
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+
+
+def test_global_deadline_leaves_time_to_revoke_old_green(
+    history, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, writes = history
+    rows.extend([status(CHECK), status(), status(CUSTOM)] + [status("other")] * 1000)
+    clock = [0.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    read = subprocess.check_output
+
+    def slow_read(cmd: list[str], **kwargs: Any) -> bytes:
+        assert kwargs["timeout"] <= 30
+        clock[0] += 25
+        return read(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", slow_read)
+    with pytest.raises(TimeoutError):
+        mod.main()
+    assert 180 <= clock[0] < 220
+    assert [item["state"] for item in writes] == ["error"]

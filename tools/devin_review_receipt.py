@@ -45,11 +45,26 @@ def is_trusted_creator(creator: Any) -> bool:
     )
 
 
+class Evidence(NamedTuple):
+    start: str
+    end: str
+    count: int
+
+
 class History(NamedTuple):
     latest: dict[str, Status]
     starts: dict[str, str]
-    findings: dict[str, Status]
+    findings: dict[str, Evidence]
     failed: set[str]
+    recovery: dict[str, Evidence]
+
+
+def remaining(deadline: float) -> float:
+    # 作业另留检出和写回 error 的时间，不依赖 Actions 强制中止。
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Verification budget exhausted")
+    return min(30.0, left)
 
 
 STARTS = {SOURCE_CONTEXT: "Analyzing your changes", CUSTOM_CONTEXT: "Reviewing your changes"}
@@ -79,7 +94,9 @@ def check_status(row: Status, number: int) -> Decision | None:
         # 等待解决的意见只能由下方 GitHub 实时讨论逐项佐证。
     elif row.get("state") != "success":
         return Decision("failure", "Devin reviewer did not pass")
-    elif not (detail in QUOTA_SKIPS or RESOLVED.fullmatch(detail) or COMPLETED.fullmatch(detail)):
+    elif COMPLETED.fullmatch(detail):
+        return Decision("pending", "Waiting for a verdict beyond elapsed time")
+    elif detail not in QUOTA_SKIPS and not RESOLVED.fullmatch(detail):
         return Decision("failure", "Unrecognized Devin reviewer result")
     return None
 
@@ -95,12 +112,7 @@ def evaluate(history: History, pr_number: int) -> Decision:
         problem = check_status(row, pr_number)
         if problem:
             return problem
-    if any(
-        context not in history.findings
-        or not history.starts.get(context)
-        or history.latest[context]["description"] in QUOTA_SKIPS
-        for context in history.failed
-    ):
+    if history.failed - history.recovery.keys():
         return Decision("failure", "Previous reviewer failure needs a fresh review")
     if main["description"] in QUOTA_SKIPS:
         return Decision("success", SKIPPED)
@@ -111,10 +123,10 @@ def evaluate(history: History, pr_number: int) -> Decision:
     return Decision("success", "Both Devin reviews completed")
 
 
-def pull_number(sha: str) -> int:
+def pull_number(sha: str, deadline: float) -> int:
     # 状态是提交级的。多个基线共用 HEAD 时不能将一个 PR 的审查授予另一个。
     path = f"repos/{ALLOWED_REPOSITORY}/commits/{sha}/pulls?per_page=100"
-    pulls = json.loads(subprocess.check_output(["gh", "api", path], timeout=30))
+    pulls = json.loads(subprocess.check_output(["gh", "api", path], timeout=remaining(deadline)))
     if not isinstance(pulls, list) or len(pulls) >= 100:
         raise ValueError("Incomplete PR association")
     matches = [pr for pr in pulls if pr["head"]["sha"] == sha]
@@ -126,45 +138,58 @@ def pull_number(sha: str) -> int:
     return number
 
 
-def latest_statuses(sha: str, number: int) -> History:
-    # API 按时间倒序。旧轮的成功不能放行，失败只能由后续实际审查清除。
-    latest: dict[str, Status] = {}
-    starts: dict[str, str] = {}
-    findings: dict[str, Status] = {}
-    failed: set[str] = set()
-    decided: set[str] = set()
+def latest_statuses(sha: str, number: int, deadline: float) -> History:
+    # API 倒序分页，按发生顺序还原独立审查轮次。
+    records: list[Status] = []
     for page in range(1, 21):
         path = f"repos/{ALLOWED_REPOSITORY}/commits/{sha}/statuses?per_page=100&page={page}"
-        rows = json.loads(subprocess.check_output(["gh", "api", path], timeout=30))
+        raw = subprocess.check_output(["gh", "api", path], timeout=remaining(deadline))
+        rows = json.loads(raw)
         if not isinstance(rows, list):
             raise ValueError("Invalid commit status response")
-        for row in rows:
-            context = row["context"]
-            if context == RECEIPT_CONTEXT:
-                latest.setdefault(context, row)
-            if context not in STARTS:
-                continue
-            detail = row.get("description") or ""
-            trusted = valid_source(row, number)
-            if context not in decided and trusted:
-                if row.get("state") in {"failure", "error"}:
-                    failed.add(context)
-                    decided.add(context)
-                elif row.get("state") == "success" and (
-                    detail == "No comments" or COMPLETED.fullmatch(detail)
-                ):
-                    decided.add(context)
-            if SOURCE_CONTEXT in starts or context in starts:
-                continue
-            latest.setdefault(context, row)
-            if row.get("state") == "pending" and trusted:
-                if detail == STARTS[context]:
-                    starts[context] = row.get("created_at") or ""
-                elif context not in failed and UNRESOLVED.fullmatch(detail):
-                    findings.setdefault(context, row)
+        records.extend(row for row in rows if row["context"] in (*STARTS, RECEIPT_CONTEXT))
         if len(rows) < 100:
-            return History(latest, starts, findings, failed)
-    raise RuntimeError("Commit status pagination limit exceeded")
+            break
+    else:
+        raise RuntimeError("Commit status pagination limit exceeded")
+
+    latest: dict[str, Status] = {}
+    starts: dict[str, str] = {}
+    findings: dict[str, Evidence] = {}
+    failed: set[str] = set()
+    recovery: dict[str, Evidence] = {}
+    for row in reversed(records):
+        context = row["context"]
+        latest[context] = row
+        if context == RECEIPT_CONTEXT or not valid_source(row, number):
+            continue
+        detail = row.get("description") or ""
+        state = row.get("state")
+        if state in {"failure", "error"}:
+            failed.add(context)
+            recovery.pop(context, None)
+            starts.pop(context, None)
+            findings.pop(context, None)
+        elif state == "success" and detail == "No comments":
+            failed.discard(context)
+            recovery.pop(context, None)
+        elif state == "pending" and detail == STARTS[context]:
+            if context == SOURCE_CONTEXT:
+                latest.pop(CUSTOM_CONTEXT, None)
+                starts.clear()
+                findings.clear()
+            starts[context] = row.get("created_at") or ""
+            findings.pop(context, None)
+        elif state == "pending" and (count := UNRESOLVED.fullmatch(detail)):
+            start = starts.get(context)
+            end = row.get("created_at")
+            if start and end and start <= end:
+                evidence = Evidence(start, end, int(count[1]))
+                findings[context] = evidence
+                if context in failed:
+                    # 保留失败后新一轮的线索。后续若跳过，仍需实时核验这些讨论。
+                    recovery[context] = evidence
+    return History(latest, starts, findings, failed, recovery)
 
 
 # 仅在内存中匹配首条评论的审查标记，不输出评论正文。
@@ -191,34 +216,33 @@ OPEN_THREADS = Decision(
 )
 
 
-def check_live_pr(sha: str, number: int, history: History, decision: Decision) -> Decision:
+def check_live_pr(
+    sha: str, number: int, history: History, decision: Decision, deadline: float
+) -> Decision:
     if decision.state != "success":
         return decision
-    expected: dict[str, int] = {}
+    expected = history.recovery.copy()
     matched = dict.fromkeys(STARTS, 0)
     for context in STARTS:
         row = history.latest.get(context)
         if not row:
             continue
         detail = row["description"]
-        if detail == "No comments" or detail in QUOTA_SKIPS or COMPLETED.fullmatch(detail):
+        if detail == "No comments" or detail in QUOTA_SKIPS:
             continue
-        # 迟到的「已解决」不能充当本轮分析。先找本轮的意见回执，再核对对应讨论。
-        finding = history.findings.get(context)
-        count = UNRESOLVED.fullmatch(finding["description"]) if finding else None
-        if not count or not history.starts.get(context):
-            if (
-                decision.description == SKIPPED
-                and context == CUSTOM_CONTEXT
-                and row["state"] == "success"
-            ):
-                continue  # 整轮已明确跳过，仍需下方的实时讨论核验。
+        if (
+            decision.description == SKIPPED
+            and context == CUSTOM_CONTEXT
+            and row["state"] == "success"
+        ):
+            continue  # 整轮跳过不依赖旧专属绿灯，历史失败与实际未解决讨论仍须核验。
+        if context not in history.findings:
             return Decision("pending", "Waiting for matching review evidence")
-        expected[context] = int(count[1])
+        expected[context] = history.findings[context]
     cmd = ["gh", "api", "graphql", "-f", f"query={PR_QUERY}", "-F", f"pr={number}"]
     cursor_args: list[str] = []
     for _ in range(20):
-        raw = subprocess.check_output(cmd + cursor_args, timeout=30)
+        raw = subprocess.check_output(cmd + cursor_args, timeout=remaining(deadline))
         pr = json.loads(raw)["data"]["repository"]["pullRequest"]
         if pr["headRefOid"] != sha or pr["baseRefName"] != "master":
             return Decision("failure", "PR head or base changed during verification")
@@ -227,7 +251,7 @@ def check_live_pr(sha: str, number: int, history: History, decision: Decision) -
             # 改投后分别核对两项审查的启动时间。跳过只认改投后的额度回执。
             for context in STARTS:
                 row = history.latest.get(context)
-                if not row:
+                if not row or (context == CUSTOM_CONTEXT and decision.description == SKIPPED):
                     continue
                 observed = (
                     row.get("created_at")
@@ -244,18 +268,16 @@ def check_live_pr(sha: str, number: int, history: History, decision: Decision) -
                 continue
             if not thread["isResolved"]:
                 return OPEN_THREADS
-            for context in expected:
+            for context, evidence in expected.items():
                 if (
                     (comment.get("originalCommit") or {}).get("oid") == sha
-                    and history.starts[context]
-                    <= comment["createdAt"]
-                    <= history.findings[context].get("created_at", "")
+                    and evidence.start <= comment["createdAt"] <= evidence.end
                     and comment["body"].startswith(REVIEW_MARKERS[context])
                 ):
                     matched[context] += 1
         info = threads["pageInfo"]
         if not info["hasNextPage"]:
-            if any(matched[key] < value for key, value in expected.items()):
+            if any(matched[key] < value.count for key, value in expected.items()):
                 return Decision("pending", "Waiting for matching resolved Devin threads")
             return decision
         cursor_args = ["-f", "cursor=" + info["endCursor"]]
@@ -283,15 +305,19 @@ def main() -> None:
         "[0-9a-f]{40}", sha
     ):
         raise ValueError("Unexpected repository or commit")
+    deadline = time.monotonic() + 180
     dry_run = os.environ.get("DRY_RUN") != "false"
     try:
         # 解决 GitHub 讨论不一定会产生新的 Devin 状态。有限次重读，始终重新核对 PR 和当前轮次。
         for attempt in range(4):
             if attempt:
-                time.sleep(30)
-            pr_number = pull_number(sha)
-            history = latest_statuses(sha, pr_number)
-            decision = check_live_pr(sha, pr_number, history, evaluate(history, pr_number))
+                time.sleep(remaining(deadline))
+            pr_number = pull_number(sha, deadline)
+            history = latest_statuses(sha, pr_number, deadline)
+            decision = check_live_pr(
+                sha, pr_number, history, evaluate(history, pr_number), deadline
+            )
+            remaining(deadline)
             previous = history.latest.get(RECEIPT_CONTEXT, {})
             print(sha, pr_number, decision.state, decision.description, flush=True)
             if dry_run:

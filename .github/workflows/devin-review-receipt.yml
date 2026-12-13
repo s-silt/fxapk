@@ -23,7 +23,7 @@ jobs:
   verify-and-publish:
     name: Verify Devin Review receipt
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     if: >-
       github.repository == 's-silt/fxapk' &&
       github.ref == 'refs/heads/master' &&
@@ -45,6 +45,7 @@ jobs:
     steps:
       - name: Checkout trusted default branch workflow commit
         uses: actions/checkout@v5
+        timeout-minutes: 2
         with:
           # status 事件的 github.sha 属于默认分支。绝不检出待审 PR 的代码。
           ref: ${{ github.sha }}
