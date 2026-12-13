@@ -322,6 +322,32 @@ def test_snapshot_from_dict_strictly_validates_prefetch_decode_overhead(
         parser_worker.snapshot_from_dict(payload)
 
 
+@pytest.mark.parametrize(("encoded", "expected"), [
+    ("", b""), ("/w==", b"\xff"), ("AAH/", b"\x00\x01\xff"),
+    (b"AA==", None), (123, None), ("\u4e2d", None), ("\ud800", None),
+    ("AA", None), ("!!!!", None), ("A A=", None), ("AAAAAAAA", None),
+])
+def test_parser_read_requires_strict_base64_text_within_encoded_limit(
+    monkeypatch: pytest.MonkeyPatch, encoded: object, expected: bytes | None,
+) -> None:
+    limits = ParserLimits(timeout_sec=90, memory_bytes=2 * 1024**3, max_output_bytes=4)
+    response = {
+        "version": parser_worker.IPC_VERSION, "kind": "read_file", "data": encoded,
+        "failure_reason": None, "parser_limits": limits.to_dict(), "decode_bytes": 4,
+    }
+    monkeypatch.setattr(parser_worker, "_run_operation", lambda *_: dict(response))
+    with apk_mod._analyzer_file_read_scope():
+        result = parser_worker.run_parser_read(
+            apk_path="synthetic.apk", expected_sha256="a" * 64, file_path="body.bin",
+            limits=limits, declared_sizes={},
+        )
+        reason = "parser_invalid_response" if expected is None else None
+        assert result == (expected, reason, None)
+        budget = apk_mod._ANALYZER_RESOURCE_BUDGET.get()
+        assert budget is not None
+        assert budget.decode_bytes == (0 if expected is None else 4 - len(expected))
+
+
 def test_run_parser_read_old_payload_compatibility_and_strict_decode_bytes_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
