@@ -309,22 +309,25 @@ def _propagate_session_cleanup_gaps(ctx: object, rows: list[tuple]) -> None:
         for gap in result.input_gaps:
             if not isinstance(gap, dict):
                 continue
-            if (
+            is_session_gap = (
                 gap.get("path") == "<parser_session>"
                 and gap.get("reason") == "parser_worker_failed"
-            ):
+            )
+            is_unverified_tree = gap.get("diagnostic") == "worker_tree_unverified"
+            if is_session_gap or is_unverified_tree:
                 diag = gap.get("diagnostic") or "worker_tree_unverified"
                 pe = getattr(ctx, "parser_execution", None)
                 if isinstance(pe, dict):
                     pe["termination_complete"] = False
                     pe["tree_cleanup_complete"] = False
-                ledger = getattr(ctx, "file_read_ledger", None)
-                if ledger is not None:
-                    ledger.record_failure(
-                        "<parser_session>",
-                        "parser_worker_failed",
-                        diagnostic=diag,
-                    )
+                if is_session_gap:
+                    ledger = getattr(ctx, "file_read_ledger", None)
+                    if ledger is not None:
+                        ledger.record_failure(
+                            "<parser_session>",
+                            "parser_worker_failed",
+                            diagnostic=diag,
+                        )
                 if hasattr(ctx, "_last_session_cleanup_diagnostic"):
                     try:
                         setattr(ctx, "_last_session_cleanup_diagnostic", diag)

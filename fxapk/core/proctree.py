@@ -49,10 +49,11 @@ _GATE_ABORT_EXIT = 250
 #: 门进程源码（单行、无换行，规避命令行换行转义差异）。收到一行 JSON 命令前不 spawn 任何
 #: 子进程；EOF → 以 _GATE_ABORT_EXIT 退出。子进程继承门的 stdout/stderr（即父进程的管道）。
 _GATE_SOURCE = (
-    "import json,subprocess,sys;"
+    "import json,os,subprocess,sys;"
     "line=sys.stdin.buffer.readline();"
     "sys.exit(250) if not line.strip() else "
-    "(lambda p:sys.exit(subprocess.Popen(p['cmd'],executable=p.get('executable')).wait()) "
+    "(lambda p:sys.exit(subprocess.Popen(p['cmd'],executable=p.get('executable'),"
+    "env=(dict(os.environ,__PYVENV_LAUNCHER__=p['launcher']) if p.get('launcher') else None)).wait()) "
     "if isinstance(p,dict) else sys.exit(subprocess.Popen(p).wait()))(json.loads(line))"
 )
 
@@ -66,7 +67,8 @@ _SESSION_GATE_SOURCE = (
     " b.extend(c)\\n"
     "if not b.strip(): sys.exit(250)\\n"
     "p=json.loads(b.decode(\"utf-8\"))\\n"
-    "sys.exit(subprocess.Popen(p[\"cmd\"],executable=p.get(\"executable\")).wait())')"
+    "e=dict(os.environ,__PYVENV_LAUNCHER__=p[\"launcher\"]) if p.get(\"launcher\") else None\\n"
+    "sys.exit(subprocess.Popen(p[\"cmd\"],executable=p.get(\"executable\"),env=e).wait())')"
 )
 
 #: 终止后确认无存活的轮询预算（秒）与间隔。内核回收进程通常毫秒级；5s 是几个数量级的余量。
@@ -148,7 +150,17 @@ class _SessionPipes:
         self._max_stderr_bytes = max_stderr_bytes
         self.lines: queue.Queue[tuple[str, bytes | None]] = queue.Queue()
         self.cancel = threading.Event()
+        self.stdout_eof = threading.Event()
+        self.stdout_read_error = threading.Event()
+        self.stderr_eof = threading.Event()
+        self.stderr_read_error = threading.Event()
+        self.stderr_exceeded = threading.Event()
+        self._stderr_wake = threading.Event()
         self._stderr_lock = threading.Lock()
+        self._stderr_sync_cond = threading.Condition(self._stderr_lock)
+        self._stderr_sync_req = 0
+        self._stderr_sync_ack = 0
+        self._stderr_done = False
         self._stderr_buf = bytearray()
         self._readers = [
             threading.Thread(
@@ -185,6 +197,7 @@ class _SessionPipes:
                     continue
                 idle = 0.001
                 if not chunk:
+                    self.stdout_eof.set()
                     if pending:
                         if len(pending) > self._max_line_bytes:
                             self.lines.put(("oversize", None))
@@ -212,6 +225,7 @@ class _SessionPipes:
                         return
                     self.lines.put(("line", line))
         except Exception as exc:  # noqa: BLE001 - surface pipe failure explicitly to session caller
+            self.stdout_read_error.set()
             logger.debug("Owned session stdout reader failed: %s", type(exc).__name__)
             self.lines.put(("error", None))
             terminal_sent = True
@@ -229,33 +243,97 @@ class _SessionPipes:
             if sys.platform != "win32":
                 os.set_blocking(fd, False)
             idle = 0.002
+            stderr_bytes = 0
             while not self.cancel.is_set():
-                chunk = _read_pipe_chunk(fd)
-                if chunk is None:
-                    self.cancel.wait(idle)
-                    idle = min(_QUIESCE_INTERVAL, 2 * idle)
-                    continue
-                idle = 0.002
-                if not chunk:
+                drained_any = False
+                while not self.cancel.is_set():
+                    chunk = _read_pipe_chunk(fd)
+                    if chunk is None:
+                        break
+                    drained_any = True
+                    if not chunk:
+                        self.stderr_eof.set()
+                        return
+                    stderr_bytes += len(chunk)
+                    with self._stderr_lock:
+                        room = self._max_stderr_bytes - len(self._stderr_buf)
+                        if room > 0:
+                            self._stderr_buf.extend(chunk[:room])
+                    if stderr_bytes > self._max_stderr_bytes and not self.stderr_exceeded.is_set():
+                        self.stderr_exceeded.set()
+                        self.lines.put(("stderr_oversize", None))
+                with self._stderr_sync_cond:
+                    if self._stderr_sync_ack < self._stderr_sync_req:
+                        self._stderr_sync_ack = self._stderr_sync_req
+                        self._stderr_sync_cond.notify_all()
+                if self.cancel.is_set():
                     return
-                with self._stderr_lock:
-                    room = self._max_stderr_bytes - len(self._stderr_buf)
-                    if room > 0:
-                        self._stderr_buf.extend(chunk[:room])
-        except Exception as exc:  # noqa: BLE001 - stderr drain failure is non-fatal
+                if drained_any:
+                    idle = 0.002
+                self._stderr_wake.wait(idle)
+                self._stderr_wake.clear()
+                idle = min(_QUIESCE_INTERVAL, 2 * idle)
+        except Exception as exc:  # noqa: BLE001 - track stderr drain failure explicitly
+            self.stderr_read_error.set()
             logger.debug("Owned session stderr reader stopped: %s", type(exc).__name__)
         finally:
+            with self._stderr_sync_cond:
+                self._stderr_done = True
+                self._stderr_sync_ack = self._stderr_sync_req
+                self._stderr_sync_cond.notify_all()
             try:
                 stream.close()
             except OSError:
                 logger.debug("Ignoring stderr close error on owned session")
 
+    def sync_stderr(self, timeout: float = 0.05) -> None:
+        """Flush currently buffered OS stderr pipe bytes into overflow tracking."""
+        with self._stderr_sync_cond:
+            if self._stderr_done:
+                return
+            self._stderr_sync_req += 1
+            target = self._stderr_sync_req
+            self._stderr_wake.set()
+            deadline = time.monotonic() + max(0.0, timeout)
+            while not self._stderr_done and self._stderr_sync_ack < target:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._stderr_sync_cond.wait(timeout=rem)
+
     def stderr_text(self) -> str:
         with self._stderr_lock:
             return self._stderr_buf.decode("utf-8", errors="replace")
 
-    def close(self) -> None:
+    @property
+    def stderr_limit_exceeded(self) -> bool:
+        return self.stderr_exceeded.is_set()
+
+    @property
+    def stderr_drain_complete(self) -> bool:
+        return self.stderr_eof.is_set() and not self.stderr_read_error.is_set()
+
+    @property
+    def stderr_drain_error(self) -> bool:
+        return self.stderr_read_error.is_set()
+
+    @property
+    def stdout_drain_complete(self) -> bool:
+        return self.stdout_eof.is_set() and not self.stdout_read_error.is_set()
+
+    @property
+    def output_drain_complete(self) -> bool:
+        return self.stdout_drain_complete and self.stderr_drain_complete
+
+    def close(self, *, drain_timeout: float = 0.0) -> None:
+        if drain_timeout > 0.0:
+            self._stderr_wake.set()
+            drain_deadline = time.monotonic() + drain_timeout
+            for reader in self._readers:
+                if reader.ident is not None:
+                    reader.join(timeout=max(0.0, drain_deadline - time.monotonic()))
         self.cancel.set()
+        self._stderr_wake.set()
         deadline = time.monotonic() + _ROOT_EXIT_GRACE
         for reader, stream in zip(self._readers, self._streams):
             if reader.ident is not None:
@@ -959,7 +1037,7 @@ if sys.platform == "win32":
             deadline = time.monotonic() + timeout
             capture.start()
             gate_payload: object = (
-                {"cmd": cmd, "executable": child_exe}
+                {"cmd": cmd, "executable": child_exe, "launcher": cmd[0]}
                 if (child_exe := _resolve_child_executable(cmd)) is not None
                 else cmd
             )
@@ -1539,7 +1617,12 @@ class OwnedProcessSession:
             job=job,
             tracker=tracker,
         )
-        gate_spec = {"cmd": cmd, "executable": _resolve_child_executable(cmd)}
+        child_exe = _resolve_child_executable(cmd)
+        gate_spec: dict[str, Any] = (
+            {"cmd": cmd, "executable": child_exe, "launcher": cmd[0]}
+            if child_exe is not None
+            else {"cmd": cmd, "executable": None}
+        )
         try:
             payload = (json.dumps(gate_spec, ensure_ascii=False) + "\n").encode("utf-8")
             proc.stdin.write(payload)
@@ -1670,7 +1753,31 @@ class OwnedProcessSession:
     def stderr_text(self) -> str:
         return self._pipes.stderr_text()
 
+    @property
+    def stderr_limit_exceeded(self) -> bool:
+        return self._pipes.stderr_limit_exceeded
+
+    @property
+    def stderr_drain_complete(self) -> bool:
+        return self._pipes.stderr_drain_complete
+
+    @property
+    def stderr_drain_error(self) -> bool:
+        return self._pipes.stderr_drain_error
+
+    @property
+    def stdout_drain_complete(self) -> bool:
+        return self._pipes.stdout_drain_complete
+
+    @property
+    def output_drain_complete(self) -> bool:
+        return self._pipes.output_drain_complete
+
+    def sync_stderr(self, timeout: float = 0.05) -> None:
+        self._pipes.sync_stderr(timeout=timeout)
+
     def close_graceful(self, timeout: float = 2.0) -> bool:
+        close_deadline = time.monotonic() + max(0.0, timeout)
         with self._lock:
             if self._closed:
                 return self.termination_complete
@@ -1682,7 +1789,7 @@ class OwnedProcessSession:
             exited = False
             if stdin_closed:
                 try:
-                    self._proc.wait(timeout=max(0.0, timeout))
+                    self._proc.wait(timeout=max(0.0, close_deadline - time.monotonic()))
                     exited = True
                 except subprocess.TimeoutExpired:
                     logger.debug(
@@ -1690,6 +1797,7 @@ class OwnedProcessSession:
                     )
 
             if exited:
+                drain_budget = min(_ROOT_EXIT_GRACE, max(0.2, close_deadline - time.monotonic()))
                 if sys.platform == "win32":
                     assert self._job is not None and self._tracker is not None
                     active = _job_active_after_grace(self._job)
@@ -1707,7 +1815,7 @@ class OwnedProcessSession:
                             self._tracker = None
                             self._state["job"] = None
                             self._state["tracker"] = None
-                            self._pipes.close()
+                            self._pipes.close(drain_timeout=drain_budget)
                         return True
                 else:
                     assert self._pgid is not None
@@ -1721,7 +1829,7 @@ class OwnedProcessSession:
                         _POSIX_UNVERIFIED.discard(self._pgid)
                         self._pgid = None
                         self._state["pgid"] = None
-                        self._pipes.close()
+                        self._pipes.close(drain_timeout=drain_budget)
                         return True
         return self.kill_and_reap()
 

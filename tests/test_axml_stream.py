@@ -1274,3 +1274,207 @@ def test_r3_10_verify_signature_bytes_stays_purely_in_memory_over_2mib(
     ver = verify_apk_v2_v3_signature_bytes(apk_bytes)
     assert ver.verified is True
     assert ver.signed_package_name == pkg
+
+
+def test_pr391_buffered_reader_kernel_fd_offset_stays_synced_across_256k_boundary(
+    tmp_path: Path,
+) -> None:
+    """PR #391 Devin BUG #2: Chunk verification preserves kernel fd offset for BufferedReader."""
+    from androguard.core.apk import APK
+
+    from fxapk.core.apk import _build_streaming_apk, _silence_androguard_logging
+
+    _silence_androguard_logging()
+    sp = _build_string_pool(["manifest", "package", "com.example.fdoffset"])
+    axml = _wrap_axml(sp + _start_elem(0, [(AXML_NO_INDEX, 1, 2, 0x03, 2)]) + _end_elem(0))
+    # Pad so the 6 small members straddle the 256 KiB (262,144 B) chunk boundary.
+    pad = bytes(range(256)) * 1020  # 261,120 bytes
+    members = {f"assets/m{i}.bin": f"MEMBER_{i:02d}_".encode() * 20 for i in range(6)}
+
+    apk_path = tmp_path / "fdoffset.apk"
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xml", axml)
+        zf.writestr("assets/pad.bin", pad)
+        for name, data in members.items():
+            zf.writestr(name, data)
+
+    full_bytes = apk_path.read_bytes()
+    apk = _build_streaming_apk(str(apk_path), APK)
+    try:
+        fh = apk.get_pinned_stream()
+        assert fh is not None
+        # Prime BufferedReader at offset 16 (inside its 8 KiB internal buffer), then trigger
+        # raw-fd chunk verification across chunk 1 (256 KiB..512 KiB).
+        fh.seek(0)
+        head16 = fh.read(16)
+        assert head16 == full_bytes[:16]
+        assert fh.tell() == 16
+        apk._verify_span_chunks(260_000, len(full_bytes))
+        assert fh.tell() == 16
+        # Next buffered refill crossing the 8 KiB boundary MUST come from offset 16+, not 256 KiB+!
+        next_12k = fh.read(12_288)
+        assert next_12k == full_bytes[16 : 16 + 12_288]
+
+        # Sequentially reading all adjacent members straddling the 256 KiB boundary returns exact bytes.
+        for name, expected in members.items():
+            assert apk.get_file(name) == expected
+    finally:
+        apk.close()
+
+
+def test_pr391_streaming_manifest_method_99_deflate_over_2mib_recovers_package_and_permissions(
+    tmp_path: Path,
+) -> None:
+    """PR #391 Devin BUG #3: >2 MiB DEFLATE manifest spoofed as method 99 recovers package & permissions."""
+    from fxapk.core.apk import _load_apk_inprocess
+
+    pkg = "com.example.method99"
+    perm = "android.permission.INTERNET"
+    android_ns = "http://schemas.android.com/apk/res/android"
+    sp = _build_string_pool(
+        ["manifest", "package", pkg, "uses-permission", "name", perm, "android", android_ns],
+        pad_data_bytes=2 * 1024 * 1024 + 65_536,
+    )
+    res_map = _chunk(0x0180, b"", struct.pack("<IIIII", 0, 0, 0, 0, 0x01010003))
+    ns_start = _ns_chunk(0x0100, 6, 7)
+    root_start = _start_elem(0, [(AXML_NO_INDEX, 1, 2, 0x03, 2)])
+    perm_start = _start_elem(3, [(7, 4, 5, 0x03, 5)])
+    perm_end = _end_elem(3)
+    root_end = _end_elem(0)
+    ns_end = _ns_chunk(0x0101, 6, 7)
+    axml = _wrap_axml(sp + res_map + ns_start + root_start + perm_start + perm_end + root_end + ns_end)
+    assert len(axml) > 2 * 1024 * 1024
+
+    comp = zlib.compressobj(level=6, wbits=-15)
+    comp_bytes = comp.compress(axml) + comp.flush()
+    raw_zip = _build_raw_zip_entries([
+        (
+            b"AndroidManifest.xml",
+            99,  # non-standard packer-spoofed compression method wrapping DEFLATE!
+            len(comp_bytes),
+            len(axml),
+            99,
+            len(comp_bytes),
+            len(axml),
+            zlib.crc32(axml),
+            comp_bytes,
+        ),
+    ])
+    apk_path = tmp_path / "method99_over2m.apk"
+    apk_path.write_bytes(raw_zip)
+
+    ctx: Any = _load_apk_inprocess(str(apk_path), AnalysisConfig(online=False))
+    try:
+        assert ctx.package_name == pkg
+        assert perm in ctx.permissions()
+        assert ctx.apk_validation_ok is True
+    finally:
+        ctx.release_heavy_state()
+
+
+def test_pr391_truncated_deflate_manifest_rejected_even_when_verify_integrity_false(
+    tmp_path: Path,
+) -> None:
+    """PR #391 Devin REVIEWER #1: Truncated DEFLATE fails even when verify_integrity=False; complete bad-CRC still recovers."""
+    from androguard.core.apk import APK
+
+    from fxapk.core.apk import _build_streaming_apk, _silence_androguard_logging
+
+    _silence_androguard_logging()
+    pkg = "com.example.truncdefl"
+    sp = _build_string_pool(["manifest", "package", pkg])
+    valid_axml = _wrap_axml(sp + _start_elem(0, [(AXML_NO_INDEX, 1, 2, 0x03, 2)]) + _end_elem(0))
+    # Append incompressible tail so truncating mid-DEFLATE leaves the full valid AXML prefix intact
+    # while decomp.eof remains False.
+    tail = bytes((i * 73 + (i // 19) * 41) & 0xFF for i in range(8192))
+    full_plain = valid_axml + tail
+    comp = zlib.compressobj(level=6, wbits=-15)
+    full_comp = comp.compress(full_plain) + comp.flush()
+    trunc_comp = full_comp[: len(full_comp) - 64]
+    assert len(trunc_comp) > 100
+
+    # Part A: Direct ZipSliceStream with verify_integrity=False MUST reject truncated DEFLATE.
+    with pytest.raises(AxmlStreamError):
+        parse_axml_to_etree(
+            lambda: ZipSliceStream(trunc_comp, zipfile.ZIP_DEFLATED, verify_integrity=False),
+            expected_uncomp_size=None,
+        )
+
+    # Part B: APK containing truncated DEFLATE manifest (both small <=2 MiB and large >2 MiB,
+    # even with forged prefix CRC & size) MUST NOT validate.
+    trunc_zip = _build_raw_zip_entries([
+        (
+            b"AndroidManifest.xml",
+            zipfile.ZIP_DEFLATED,
+            len(trunc_comp),
+            len(valid_axml),
+            zipfile.ZIP_DEFLATED,
+            len(trunc_comp),
+            len(valid_axml),
+            zlib.crc32(valid_axml),
+            trunc_comp,
+        ),
+    ])
+    trunc_apk_path = tmp_path / "trunc_manifest.apk"
+    trunc_apk_path.write_bytes(trunc_zip)
+    apk_trunc = _build_streaming_apk(str(trunc_apk_path), APK)
+    try:
+        assert apk_trunc.valid_apk is False
+        assert apk_trunc.get_package() != pkg
+    finally:
+        apk_trunc.close()
+
+    sp_big = _build_string_pool(["manifest", "package", pkg], pad_data_bytes=2 * 1024 * 1024 + 4096)
+    big_axml = _wrap_axml(sp_big + _start_elem(0, [(AXML_NO_INDEX, 1, 2, 0x03, 2)]) + _end_elem(0))
+    comp_big = zlib.compressobj(level=6, wbits=-15)
+    big_full_comp = comp_big.compress(big_axml + tail) + comp_big.flush()
+    big_trunc_comp = big_full_comp[: len(big_full_comp) - 64]
+    big_trunc_zip = _build_raw_zip_entries([
+        (
+            b"AndroidManifest.xml",
+            zipfile.ZIP_DEFLATED,
+            len(big_trunc_comp),
+            len(big_axml),
+            zipfile.ZIP_DEFLATED,
+            len(big_trunc_comp),
+            len(big_axml),
+            zlib.crc32(big_axml),
+            big_trunc_comp,
+        ),
+    ])
+    big_trunc_apk_path = tmp_path / "big_trunc_manifest.apk"
+    big_trunc_apk_path.write_bytes(big_trunc_zip)
+    apk_big_trunc = _build_streaming_apk(str(big_trunc_apk_path), APK)
+    try:
+        assert apk_big_trunc.valid_apk is False
+        assert apk_big_trunc.get_package() != pkg
+    finally:
+        apk_big_trunc.close()
+
+    # Part C: Complete DEFLATE manifest with mismatched CRC and under-declared size MUST still recover.
+    ok_pkg = "com.example.completeok"
+    sp_ok = _build_string_pool(["manifest", "package", ok_pkg], pad_data_bytes=2 * 1024 * 1024 + 4096)
+    ok_axml = _wrap_axml(sp_ok + _start_elem(0, [(AXML_NO_INDEX, 1, 2, 0x03, 2)]) + _end_elem(0))
+    comp_ok = zlib.compressobj(level=6, wbits=-15)
+    ok_comp = comp_ok.compress(ok_axml) + comp_ok.flush()
+    ok_zip = _build_raw_zip_entries([
+        (
+            b"AndroidManifest.xml",
+            zipfile.ZIP_DEFLATED,
+            len(ok_comp),
+            3000,  # under-declared
+            zipfile.ZIP_DEFLATED,
+            len(ok_comp),
+            3000,
+            (zlib.crc32(ok_axml) ^ 0xFFFFFFFF) & 0xFFFFFFFF,  # mismatched CRC
+            ok_comp,
+        ),
+    ])
+    ok_apk_path = tmp_path / "complete_badcrc.apk"
+    ok_apk_path.write_bytes(ok_zip)
+    apk_ok = _build_streaming_apk(str(ok_apk_path), APK)
+    try:
+        assert apk_ok.valid_apk is True
+        assert apk_ok.get_package() == ok_pkg
+    finally:
+        apk_ok.close()

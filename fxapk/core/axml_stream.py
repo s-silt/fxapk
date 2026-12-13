@@ -442,18 +442,27 @@ class ZipSliceStream:
         return chunk[:n]
 
     def verify_eof(self) -> None:
-        if not self._verify_integrity:
-            return
         if self._method == zipfile.ZIP_DEFLATED:
             assert self._decomp is not None
+            # Always advance remaining compressed bytes within the output budget and
+            # require DEFLATE EOF even when verify_integrity=False (which only relaxes
+            # declared uncompressed size / CRC32 checks, never truncated DEFLATE).
+            while not self._decomp.eof:
+                chunk = self._produce_chunk()
+                if not chunk:
+                    break
             if not self._decomp.eof:
                 raise AxmlStreamError("manifest_unreadable", "truncated deflate stream")
             if self._decomp.unconsumed_tail:
                 raise ManifestSizeExceededError("unconsumed deflate output past limit")
-            if self._decomp.unused_data or self._in_pos < self._comp_len:
+            if self._verify_integrity and (
+                self._decomp.unused_data or self._in_pos < self._comp_len
+            ):
                 raise AxmlStreamError("manifest_unreadable", "trailing bytes after deflate EOF")
         if self.total_bytes <= 0:
             raise AxmlStreamError("manifest_unreadable", "empty manifest stream")
+        if not self._verify_integrity:
+            return
         if self._expected_size is not None and self.total_bytes != self._expected_size:
             raise AxmlStreamError("manifest_unreadable", "uncompressed size mismatch")
         if (
@@ -509,6 +518,9 @@ class ZipMemberStream:
     def verify_eof(self) -> None:
         if self.total_bytes <= 0:
             raise AxmlStreamError("manifest_unreadable", "empty manifest stream")
+        decomp = getattr(self._fp, "_decompressor", None)
+        if decomp is not None and getattr(decomp, "eof", True) is False:
+            raise AxmlStreamError("manifest_unreadable", "truncated deflate stream")
 
     def close(self) -> None:
         try:

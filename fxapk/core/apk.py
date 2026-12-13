@@ -988,14 +988,28 @@ class ApkInputChangedError(RuntimeError):
 
 
 def _read_exact_fd(fd: int, pos: int, n: int) -> bytes:
-    os.lseek(fd, pos, os.SEEK_SET)
-    buf = bytearray()
-    while len(buf) < n:
-        part = os.read(fd, n - len(buf))
-        if not part:
-            break
-        buf.extend(part)
-    return bytes(buf)
+    """Read up to *n* bytes from *fd* at *pos* without altering the kernel file offset."""
+    pread_fn = getattr(os, "pread", None)
+    if callable(pread_fn):
+        buf = bytearray()
+        while len(buf) < n:
+            part = cast(bytes, pread_fn(fd, n - len(buf), pos + len(buf)))
+            if not part:
+                break
+            buf.extend(part)
+        return bytes(buf)
+    saved_pos = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, pos, os.SEEK_SET)
+        buf = bytearray()
+        while len(buf) < n:
+            part = os.read(fd, n - len(buf))
+            if not part:
+                break
+            buf.extend(part)
+        return bytes(buf)
+    finally:
+        os.lseek(fd, saved_pos, os.SEEK_SET)
 
 
 def _read_stream_exact_up_to(fh: BinaryIO, n: int) -> bytes:
@@ -1196,6 +1210,83 @@ def _detach_dex_object(dex: Any) -> Any:
     )
 
 
+def _manifest_stream_candidates(
+    fh: BinaryIO,
+    cd_entry: Any,
+    lh_entry: Any,
+    total_len: int,
+) -> list[tuple[int, int, int]]:
+    """Return bounded (data_off, slice_len, method) candidates for streaming manifest recovery.
+
+    Mirrors ``_bounded_extract_file_based_on_header_info`` compatibility for non-standard
+    packer-spoofed ZIP compression methods (e.g., method 99 wrapping DEFLATE or STORED)
+    while inspecting at most 4 bytes and never buffering the full manifest into RAM.
+    """
+    max_stream = 256 * 1024 * 1024
+    data_off = (
+        int(cd_entry.relative_offset_of_local_file_header)
+        + 30
+        + int(lh_entry.file_name_length)
+        + int(lh_entry.extra_field_length)
+    )
+    if data_off < 0 or data_off >= total_len:
+        return []
+    avail = total_len - data_off
+    lh_comp = int(getattr(lh_entry, "compressed_size", 0) or 0)
+    lh_uncomp = int(getattr(lh_entry, "uncompressed_size", 0) or 0)
+    cd_comp = int(getattr(cd_entry, "compressed_size", 0) or 0)
+    cd_uncomp = int(getattr(cd_entry, "uncompressed_size", 0) or 0)
+    if lh_comp == 0 or lh_uncomp == 0:
+        eff_comp, eff_uncomp = cd_comp, cd_uncomp
+    else:
+        eff_comp, eff_uncomp = lh_comp, lh_uncomp
+
+    def _clamped_len(primary: int, fallback_max: int) -> int:
+        length = primary if primary > 0 else fallback_max
+        if length <= 0 or length > max_stream:
+            return 0
+        return min(length, avail)
+
+    method = int(lh_entry.compression_method)
+    if method == zipfile.ZIP_STORED:
+        slen = _clamped_len(eff_uncomp, max(lh_comp, cd_comp, lh_uncomp, cd_uncomp))
+        return [(data_off, slen, zipfile.ZIP_STORED)] if slen > 0 else []
+    if method == zipfile.ZIP_DEFLATED:
+        slen = _clamped_len(eff_comp, max(lh_comp, cd_comp))
+        return [(data_off, slen, zipfile.ZIP_DEFLATED)] if slen > 0 else []
+
+    # Non-standard compression method (e.g., packer-spoofed method 99): peek only 4 bytes.
+    prev = fh.tell()
+    try:
+        fh.seek(data_off)
+        head4 = fh.read(4)
+    finally:
+        fh.seek(prev)
+
+    stored_len = _clamped_len(eff_uncomp, max(eff_comp, lh_uncomp, cd_uncomp, lh_comp, cd_comp))
+    defl_len = _clamped_len(eff_comp, max(lh_comp, cd_comp))
+    out: list[tuple[int, int, int]] = []
+    looks_raw_axml = head4[:2] == b"\x03\x00"
+    if head4 == b"\x03\x00\x08\x00":
+        if stored_len > 0:
+            out.append((data_off, stored_len, zipfile.ZIP_STORED))
+        if defl_len > 0 and eff_comp != eff_uncomp:
+            out.append((data_off, defl_len, zipfile.ZIP_DEFLATED))
+    elif eff_comp == eff_uncomp and eff_uncomp > 0:
+        if stored_len > 0 and looks_raw_axml:
+            out.append((data_off, stored_len, zipfile.ZIP_STORED))
+        if defl_len > 0:
+            out.append((data_off, defl_len, zipfile.ZIP_DEFLATED))
+        if stored_len > 0 and not looks_raw_axml:
+            out.append((data_off, stored_len, zipfile.ZIP_STORED))
+    else:
+        if defl_len > 0:
+            out.append((data_off, defl_len, zipfile.ZIP_DEFLATED))
+        if stored_len > 0 and looks_raw_axml:
+            out.append((data_off, stored_len, zipfile.ZIP_STORED))
+    return out
+
+
 def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
     """Build a file-backed APK subclass that streams bloated AXML and avoids full-APK RAM copy."""
     if (
@@ -1291,8 +1382,11 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
             if fh is None:
                 raise ApkInputChangedError("Pinned APK stream closed before verification")
             prev = fh.tell()
+            fd: int | None = None
+            raw_pos: int | None = None
             try:
                 fd = fh.fileno()
+                raw_pos = os.lseek(fd, 0, os.SEEK_CUR)
                 fst = os.fstat(fd)
                 if not stat.S_ISREG(fst.st_mode) or fst.st_size != self._verified_file_size:
                     raise ApkInputChangedError("APK file size changed after acquisition digest")
@@ -1318,6 +1412,11 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
             except OSError as exc:
                 raise ApkInputChangedError("APK stream verification I/O error") from exc
             finally:
+                if fd is not None and raw_pos is not None:
+                    try:
+                        os.lseek(fd, raw_pos, os.SEEK_SET)
+                    except OSError:
+                        logger.debug("Ignoring kernel fd seek restore error on pinned APK stream")
                 try:
                     fh.seek(prev)
                 except OSError:
@@ -1339,8 +1438,11 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
                 return
             lh = self.zip.local_headers.get(filename)
             prev = fh.tell()
+            fd: int | None = None
+            raw_pos: int | None = None
             try:
                 fd = fh.fileno()
+                raw_pos = os.lseek(fd, 0, os.SEEK_CUR)
                 fst = os.fstat(fd)
                 if not stat.S_ISREG(fst.st_mode) or fst.st_size != self._verified_file_size:
                     raise ApkInputChangedError("APK file size changed after acquisition digest")
@@ -1386,6 +1488,11 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
             except OSError as exc:
                 raise ApkInputChangedError("APK member verification I/O error") from exc
             finally:
+                if fd is not None and raw_pos is not None:
+                    try:
+                        os.lseek(fd, raw_pos, os.SEEK_SET)
+                    except OSError:
+                        logger.debug("Ignoring kernel fd seek restore error after member span check")
                 try:
                     fh.seek(prev)
                 except OSError:
@@ -1552,51 +1659,46 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
                 lh_entry = self.zip.local_headers.get("AndroidManifest.xml")
                 if cd_entry is None or lh_entry is None:
                     return None
-                method = int(lh_entry.compression_method)
-                if method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                    return None
-                lh_comp = int(getattr(lh_entry, "compressed_size", 0) or 0)
-                lh_uncomp = int(getattr(lh_entry, "uncompressed_size", 0) or 0)
-                cd_comp = int(getattr(cd_entry, "compressed_size", 0) or 0)
-                cd_uncomp = int(getattr(cd_entry, "uncompressed_size", 0) or 0)
-                if lh_comp == 0 or lh_uncomp == 0:
-                    eff_comp, eff_uncomp = cd_comp, cd_uncomp
-                else:
-                    eff_comp, eff_uncomp = lh_comp, lh_uncomp
-                slice_len = eff_uncomp if method == zipfile.ZIP_STORED else eff_comp
-                if slice_len <= 0:
-                    slice_len = max(lh_comp, cd_comp, lh_uncomp if method == zipfile.ZIP_STORED else 0)
-                if slice_len <= 0 or slice_len > 256 * 1024 * 1024:
-                    return None
-                data_off = (
-                    int(cd_entry.relative_offset_of_local_file_header)
-                    + 30
-                    + int(lh_entry.file_name_length)
-                    + int(lh_entry.extra_field_length)
-                )
                 fh.seek(0, io.SEEK_END)
                 total_len = fh.tell()
-                if data_off < 0 or data_off >= total_len:
+                self._verify_member_span_on_fh("AndroidManifest.xml")
+                candidates = _manifest_stream_candidates(fh, cd_entry, lh_entry, total_len)
+                if not candidates:
                     return None
-                slice_len = min(slice_len, total_len - data_off)
-                self._verify_member_span_on_fh("AndroidManifest.xml")
-                # Stream directly from pinned fh without materializing comp_data in RAM,
-                # and do not pass an untrusted underreported declared size on the unsigned path.
-                root = parse_axml_to_etree(
-                    lambda: ZipSliceStream.from_file_slice(
-                        fh,
-                        data_off,
-                        slice_len,
-                        method,
-                        expected_uncomp_size=None,
-                        verify_integrity=False,
-                    ),
-                    expected_uncomp_size=None,
-                    attr_id_resolver=attr_resolver,
-                    nsmap_sanitizer=_sanitize_nsmap,
-                )
-                self._verify_member_span_on_fh("AndroidManifest.xml")
-                return root
+                last_exc: Exception | None = None
+                for data_off, slice_len, cand_method in candidates:
+                    try:
+                        # Stream directly from pinned fh without materializing comp_data in RAM,
+                        # and do not pass an untrusted underreported declared size on the unsigned path.
+                        root = parse_axml_to_etree(
+                            lambda off=data_off, length=slice_len, m=cand_method: ZipSliceStream.from_file_slice(
+                                fh,
+                                off,
+                                length,
+                                m,
+                                expected_uncomp_size=None,
+                                verify_integrity=False,
+                            ),
+                            expected_uncomp_size=None,
+                            attr_id_resolver=attr_resolver,
+                            nsmap_sanitizer=_sanitize_nsmap,
+                        )
+                        self._verify_member_span_on_fh("AndroidManifest.xml")
+                        return root
+                    except (ManifestSizeExceededError, ApkInputChangedError):
+                        raise
+                    except AxmlStreamError as exc:
+                        last_exc = exc
+                        logger.debug(
+                            "Streaming manifest candidate method=%d failed (%s)",
+                            cand_method,
+                            exc.reason_code,
+                        )
+                if last_exc is not None:
+                    logger.warning(
+                        "Streaming AXML parse failed: %s", safe_exception_diagnostic(last_exc)
+                    )
+                return None
             except ApkInputChangedError:
                 raise
             except Exception as exc:  # noqa: BLE001 - streaming fallback fails closed to invalid manifest
@@ -1672,6 +1774,14 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
                                 if info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                                     with zf.open(info, "r") as mfp:
                                         probe = mfp.read(_BLOATED_MANIFEST_STREAM_THRESHOLD + 1)
+                                        decomp = getattr(mfp, "_decompressor", None)
+                                        if (
+                                            len(probe) <= _BLOATED_MANIFEST_STREAM_THRESHOLD
+                                            and info.compress_type == zipfile.ZIP_DEFLATED
+                                            and decomp is not None
+                                            and getattr(decomp, "eof", True) is False
+                                        ):
+                                            raise zipfile.BadZipFile("truncated deflate stream")
                                     self._verify_member_span_on_fh(i)
                                     if len(probe) > _BLOATED_MANIFEST_STREAM_THRESHOLD:
                                         use_stream = True
@@ -1705,7 +1815,10 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
                                     fh.seek(prev_fb)
                             else:
                                 manifest_data = self.zip.read(i)
-                            if len(manifest_data) > _BLOATED_MANIFEST_STREAM_THRESHOLD:
+                            if (
+                                manifest_data is not None
+                                and len(manifest_data) > _BLOATED_MANIFEST_STREAM_THRESHOLD
+                            ):
                                 manifest_data = None
                                 use_stream = True
                         except ApkInputChangedError:
@@ -1715,7 +1828,7 @@ def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
                                 raise
                             manifest_data = None
                             use_stream = True
-                        except (KeyError, ValueError, OSError) as exc:
+                        except (KeyError, ValueError, OSError, zlib.error) as exc:
                             logger.debug(
                                 "Bounded manifest fallback read failed (%s)",
                                 type(exc).__name__,
@@ -1929,42 +2042,40 @@ class ApkContext:
                     lh_e = lh_map.get("AndroidManifest.xml") if isinstance(lh_map, dict) else None
                     if cd_e is None or lh_e is None:
                         return ""
-                    method = int(lh_e.compression_method)
-                    if method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                        return ""
-                    lh_comp = int(getattr(lh_e, "compressed_size", 0) or 0)
-                    lh_uncomp = int(getattr(lh_e, "uncompressed_size", 0) or 0)
-                    cd_comp = int(getattr(cd_e, "compressed_size", 0) or 0)
-                    cd_uncomp = int(getattr(cd_e, "uncompressed_size", 0) or 0)
-                    eff_comp, eff_uncomp = (cd_comp, cd_uncomp) if (lh_comp == 0 or lh_uncomp == 0) else (lh_comp, lh_uncomp)
-                    slice_len = eff_uncomp if method == zipfile.ZIP_STORED else eff_comp
-                    data_off = (
-                        int(cd_e.relative_offset_of_local_file_header)
-                        + 30
-                        + int(lh_e.file_name_length)
-                        + int(lh_e.extra_field_length)
-                    )
                     pinned.seek(0, io.SEEK_END)
                     total_len = pinned.tell()
-                    if slice_len <= 0 or data_off < 0 or data_off >= total_len:
+                    if callable(span_verifier):
+                        span_verifier("AndroidManifest.xml")
+                    candidates = _manifest_stream_candidates(pinned, cd_e, lh_e, total_len)
+                    if not candidates:
                         return ""
-                    slice_len = min(slice_len, total_len - data_off)
-                    if callable(span_verifier):
-                        span_verifier("AndroidManifest.xml")
-                    pkg, _split = parse_axml_manifest_identity(
-                        lambda: ZipSliceStream.from_file_slice(
-                            pinned,
-                            data_off,
-                            slice_len,
-                            method,
-                            expected_uncomp_size=None,
-                            verify_integrity=False,
-                        ),
-                        expected_uncomp_size=None,
-                    )
-                    if callable(span_verifier):
-                        span_verifier("AndroidManifest.xml")
-                    return pkg if _looks_like_package(pkg) else ""
+                    from fxapk.core.axml_stream import AxmlStreamError, ManifestSizeExceededError
+
+                    for data_off, slice_len, cand_method in candidates:
+                        try:
+                            pkg, _split = parse_axml_manifest_identity(
+                                lambda off=data_off, length=slice_len, m=cand_method: ZipSliceStream.from_file_slice(
+                                    pinned,
+                                    off,
+                                    length,
+                                    m,
+                                    expected_uncomp_size=None,
+                                    verify_integrity=False,
+                                ),
+                                expected_uncomp_size=None,
+                            )
+                            if callable(span_verifier):
+                                span_verifier("AndroidManifest.xml")
+                            return pkg if _looks_like_package(pkg) else ""
+                        except (ApkInputChangedError, ManifestSizeExceededError):
+                            raise
+                        except AxmlStreamError as exc:
+                            logger.debug(
+                                "Pinned _axml_package candidate method=%d failed (%s)",
+                                cand_method,
+                                exc.reason_code,
+                            )
+                    return ""
                 except ApkInputChangedError:
                     logger.warning("_axml_package 拒绝（APK 在加载后被原地修改）")
                     self.file_read_ledger.request("AndroidManifest.xml")

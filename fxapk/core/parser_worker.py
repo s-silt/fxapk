@@ -8,6 +8,7 @@ import binascii
 import contextlib
 import gc
 import hashlib
+import io
 import json
 import logging
 import os
@@ -1169,6 +1170,119 @@ def _write_session_line(proto_out: Any, obj: dict[str, Any]) -> None:
     proto_out.flush()
 
 
+class _ChunkVerifiedBinaryStream:
+    """Seekable binary stream wrapper verifying every 256 KiB chunk against startup digests.
+
+    Every byte returned to ``ZipEntry.parse`` or ``_bounded_extract_file_based_on_header_info``
+    is sliced directly from a chunk whose live SHA-256 matched the startup acquisition digest,
+    eliminating any TOCTOU window between verification and consumption.
+    """
+
+    def __init__(
+        self,
+        fh: Any,
+        chunk_hashes: list[bytes],
+        file_size: int,
+        *,
+        chunk_size: int = _SESSION_CHUNK_BYTES,
+    ) -> None:
+        self._fh = fh
+        self._fd = fh.fileno()
+        self._chunk_hashes = chunk_hashes
+        self._file_size = file_size
+        self._chunk_size = chunk_size
+        self._pos = 0
+        self._cache: dict[int, bytes] = {}
+        self._cache_order: list[int] = []
+        self.touched_chunks: set[int] = set()
+
+    def _read_verified_chunk(self, cidx: int, *, bypass_cache: bool = False) -> bytes:
+        from fxapk.core.apk import ApkInputChangedError, _read_exact_fd
+
+        if not bypass_cache and cidx in self._cache:
+            return self._cache[cidx]
+        if cidx < 0 or cidx >= len(self._chunk_hashes):
+            raise ApkInputChangedError("APK chunk index out of bounds")
+        try:
+            fst = os.fstat(self._fd)
+        except OSError as exc:
+            raise ApkInputChangedError("APK stream fstat failed") from exc
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size != self._file_size:
+            raise ApkInputChangedError("APK file size changed after session startup")
+        chunk_start = cidx * self._chunk_size
+        expected_len = min(self._chunk_size, self._file_size - chunk_start)
+        if expected_len <= 0:
+            raise ApkInputChangedError("APK chunk range out of bounds")
+        try:
+            raw_chunk = _read_exact_fd(self._fd, chunk_start, expected_len)
+        except OSError as exc:
+            raise ApkInputChangedError("APK stream read error") from exc
+        if (
+            len(raw_chunk) != expected_len
+            or hashlib.sha256(raw_chunk).digest() != self._chunk_hashes[cidx]
+        ):
+            raise ApkInputChangedError("APK bytes modified after session startup")
+        self.touched_chunks.add(cidx)
+        if not bypass_cache:
+            if len(self._cache_order) >= 4:
+                evict = self._cache_order.pop(0)
+                self._cache.pop(evict, None)
+            self._cache[cidx] = raw_chunk
+            self._cache_order.append(cidx)
+        return raw_chunk
+
+    def verify_chunks(self, indices: set[int]) -> None:
+        for cidx in sorted(indices):
+            self._read_verified_chunk(cidx, bypass_cache=True)
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._file_size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence}")
+        if target < 0:
+            raise ValueError("Negative seek position")
+        self._pos = target
+        return self._pos
+
+    def read(self, n: int | None = -1) -> bytes:
+        if self._pos >= self._file_size:
+            return b""
+        if n is None or n < 0:
+            end = self._file_size
+        elif n == 0:
+            return b""
+        else:
+            end = min(self._file_size, self._pos + n)
+        if end <= self._pos:
+            return b""
+        first_chunk = self._pos // self._chunk_size
+        last_chunk = (end - 1) // self._chunk_size
+        if first_chunk == last_chunk:
+            chunk = self._read_verified_chunk(first_chunk)
+            cstart = first_chunk * self._chunk_size
+            res = chunk[self._pos - cstart : end - cstart]
+            self._pos = end
+            return res
+        out = bytearray()
+        cur = self._pos
+        for cidx in range(first_chunk, last_chunk + 1):
+            chunk = self._read_verified_chunk(cidx)
+            cstart = cidx * self._chunk_size
+            lo = max(cur, cstart) - cstart
+            hi = min(end, cstart + len(chunk)) - cstart
+            out.extend(chunk[lo:hi])
+        self._pos = end
+        return bytes(out)
+
+
 def _session_extract_member(
     zf: zipfile.ZipFile,
     fh: Any,
@@ -1176,8 +1290,13 @@ def _session_extract_member(
     declared_sizes: dict[str, int],
     file_path: str,
     max_bytes: int | None,
+    *,
+    chunk_hashes: list[bytes] | None = None,
+    file_size: int | None = None,
+    cd_chunks_holder: set[int] | None = None,
 ) -> tuple[bytes | None, str | None, int]:
     from fxapk.core.apk import (
+        ApkInputChangedError,
         ZipEntryTooLargeError,
         _MAX_DECOMPRESSED_FILE_BYTES,
         _MEMBER_READ_CAP,
@@ -1209,6 +1328,13 @@ def _session_extract_member(
     except KeyError:
         return None, "read_failure", 0
 
+    vstream: _ChunkVerifiedBinaryStream | None = (
+        _ChunkVerifiedBinaryStream(fh, chunk_hashes, file_size)
+        if chunk_hashes is not None and file_size is not None
+        else None
+    )
+    read_fh: Any = vstream if vstream is not None else fh
+
     # Fast path only when local header and central directory agree on method and sizes;
     # any disagreement delegates to the shared local-header-aware bounded extractor so
     # isolated reads produce identical bytes to ApkContext.
@@ -1220,8 +1346,10 @@ def _session_extract_member(
         and not (info.flag_bits & 0x01)
     ):
         try:
-            fh.seek(info.header_offset)
-            lh = _read_exact_up_to(fh, 30)
+            read_fh.seek(info.header_offset)
+            lh = _read_exact_up_to(read_fh, 30)
+        except ApkInputChangedError:
+            raise
         except OSError:
             lh = b""
         if len(lh) == 30 and lh[:4] == b"PK\x03\x04":
@@ -1251,7 +1379,7 @@ def _session_extract_member(
         comp_size = info.compress_size
         decoded = 0
         try:
-            fh.seek(info.header_offset + 30 + l_fname_len + l_extra_len)
+            read_fh.seek(info.header_offset + 30 + l_fname_len + l_extra_len)
             if info.compress_type == zipfile.ZIP_STORED:
                 buf = bytearray()
                 rem = comp_size
@@ -1263,7 +1391,7 @@ def _session_extract_member(
                         if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
                             return None, "decompression_budget", decoded
                         return None, "actual_decompression_limit", decoded
-                    chunk = fh.read(min(65_536, rem, room))
+                    chunk = read_fh.read(min(65_536, rem, room))
                     if not chunk:
                         return None, "read_failure", decoded
                     decoded += len(chunk)
@@ -1275,6 +1403,8 @@ def _session_extract_member(
                         if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
                             return None, "decompression_budget", decoded
                         return None, "actual_decompression_limit", decoded
+                if vstream is not None:
+                    vstream.verify_chunks(vstream.touched_chunks)
                 return bytes(buf), None, decoded
 
             # Inflate the COMPLETE raw DEFLATE stream without truncating at CD uncompressed_size.
@@ -1286,7 +1416,7 @@ def _session_extract_member(
                 if not pending:
                     if rem <= 0:
                         break
-                    raw_in = fh.read(min(65_536, rem))
+                    raw_in = read_fh.read(min(65_536, rem))
                     if not raw_in:
                         return None, "read_failure", decoded
                     rem -= len(raw_in)
@@ -1313,29 +1443,41 @@ def _session_extract_member(
             # Unconsumed output was drained via unconsumed_tail; non-EOF here is a truncated stream.
             if not decomp.eof:
                 return None, "read_failure", decoded
+            if vstream is not None:
+                vstream.verify_chunks(vstream.touched_chunks)
             return bytes(buf), None, decoded
+        except ApkInputChangedError:
+            raise
         except (zlib.error, OSError, EOFError, RuntimeError, ValueError) as exc:
             logger.debug("Session raw ZIP read failed (%s): %s", type(exc).__name__, file_path)
             return None, "read_failure", decoded
 
-    # Non-standard/tampered compression method: fall back to apkInspector bounded extractor.
+    # Non-standard/tampered compression method or header disagreement: fall back to apkInspector
+    # bounded extractor over the chunk-verified stream so ZERO unverified bytes can be consumed.
     member = None if max_bytes is None or is_dex else _MemberReadCap(max_bytes)
     token = _MEMBER_READ_CAP.set(member)
     try:
         if zip_entry_holder[0] is None:
             from apkInspector.headers import ZipEntry
 
-            zip_entry_holder[0] = ZipEntry.parse(fh, True)
+            before_chunks = set(vstream.touched_chunks) if vstream is not None else set()
+            zip_entry_holder[0] = ZipEntry.parse(read_fh, True)
+            if vstream is not None and cd_chunks_holder is not None:
+                cd_chunks_holder.update(vstream.touched_chunks - before_chunks)
+        elif vstream is not None and cd_chunks_holder:
+            vstream.verify_chunks(cd_chunks_holder)
         ze = zip_entry_holder[0]
         result_data: bytes | None = None
         result_reason: str | None = None
         with _measure_other_decoding(0) as work:
             try:
                 result_data, _ind = _bounded_extract_file_based_on_header_info(
-                    fh,
+                    read_fh,
                     ze.get_local_header_dict(file_path),
                     ze.get_central_directory_entry_dict(file_path),
                 )
+            except ApkInputChangedError:
+                raise
             except ZipEntryTooLargeError as exc:
                 result_reason = (
                     "member_cap"
@@ -1347,6 +1489,10 @@ def _session_extract_member(
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Session fallback read failed (%s)", type(exc).__name__)
                 result_reason = "read_failure"
+        if vstream is not None:
+            vstream.verify_chunks(vstream.touched_chunks)
+            if cd_chunks_holder:
+                vstream.verify_chunks(cd_chunks_holder)
         return result_data, result_reason, work.bytes_used
     finally:
         _MEMBER_READ_CAP.reset(token)
@@ -1604,6 +1750,7 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
             return 0
 
         zip_entry_holder: list[Any] = [None]
+        cd_chunks_holder: set[int] = set()
         limits_dict = limits.to_dict()
         try:
             _write_session_line(
@@ -1680,14 +1827,34 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                         )
                         continue
 
-                    data, failure_reason, decode_bytes = _session_extract_member(
-                        zf,
-                        fh,
-                        zip_entry_holder,
-                        declared_sizes,
-                        file_path,
-                        max_bytes,
-                    )
+                    from fxapk.core.apk import ApkInputChangedError
+
+                    try:
+                        data, failure_reason, decode_bytes = _session_extract_member(
+                            zf,
+                            fh,
+                            zip_entry_holder,
+                            declared_sizes,
+                            file_path,
+                            max_bytes,
+                            chunk_hashes=chunk_hashes,
+                            file_size=file_size,
+                            cd_chunks_holder=cd_chunks_holder,
+                        )
+                    except ApkInputChangedError:
+                        data = None
+                        _write_session_line(
+                            proto_out,
+                            {
+                                "version": IPC_VERSION,
+                                "kind": "error",
+                                "req_id": req_id,
+                                "reason": "parser_input_changed",
+                                "message": "APK input changed during chunk-verified session extraction.",
+                                "decode_bytes": decode_bytes,
+                            },
+                        )
+                        continue
 
                     span_ok_after, span_receipt = _verify_member_span_chunks(
                         apk_path, zf, file_path, chunk_hashes, file_size, expected_sha256
@@ -1903,6 +2070,8 @@ class ParserReadSession:
         self.termination_complete: bool | None = None
         self.last_cleanup_diagnostic: str | None = None
         self.last_member_span: tuple[int, int, int, tuple[bytes, ...]] | None = None
+        self.stderr_limit_exceeded: bool = False
+        self.output_drain_complete: bool | None = None
 
         effective_deadline = (
             deadline if deadline is not None else (time.monotonic() + limits.timeout_sec)
@@ -2006,6 +2175,14 @@ class ParserReadSession:
                 else:
                     self.startup_error_reason = "parser_timeout"
                 return
+            if kind in ("oversize", "stderr_oversize"):
+                terminated = self.kill_and_reap()
+                if not terminated:
+                    self.startup_error_reason = "parser_worker_failed"
+                    self.startup_diagnostic = "worker_tree_unverified"
+                else:
+                    self.startup_error_reason = "parser_output_limit"
+                return
             if kind != "line" or line is None:
                 oom = proc.detect_oom()
                 terminated = self.kill_and_reap()
@@ -2014,6 +2191,17 @@ class ParserReadSession:
                     self.startup_diagnostic = "worker_tree_unverified"
                 else:
                     self.startup_error_reason = "parser_memory_limit" if oom else "parser_crashed"
+                return
+            sync_fn = getattr(proc, "sync_stderr", None)
+            if callable(sync_fn):
+                sync_fn()
+            if getattr(proc, "stderr_limit_exceeded", False):
+                terminated = self.kill_and_reap()
+                if not terminated:
+                    self.startup_error_reason = "parser_worker_failed"
+                    self.startup_diagnostic = "worker_tree_unverified"
+                else:
+                    self.startup_error_reason = "parser_output_limit"
                 return
             try:
                 msg = _loads(line)
@@ -2092,6 +2280,11 @@ class ParserReadSession:
                 return None, self.startup_error_reason, self.startup_diagnostic, 0
             if not self.is_alive():
                 return None, "parser_crashed", None, 0
+            if getattr(self._proc, "stderr_limit_exceeded", False):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_output_limit", None, 0
             effective_deadline = (
                 deadline
                 if deadline is not None
@@ -2140,7 +2333,7 @@ class ParserReadSession:
                 if not terminated:
                     return None, "parser_worker_failed", "worker_tree_unverified", 0
                 return None, "parser_timeout", None, 0
-            if kind == "oversize":
+            if kind in ("oversize", "stderr_oversize"):
                 terminated = self._kill_locked()
                 if not terminated:
                     return None, "parser_worker_failed", "worker_tree_unverified", 0
@@ -2151,6 +2344,14 @@ class ParserReadSession:
                 if not terminated:
                     return None, "parser_worker_failed", "worker_tree_unverified", 0
                 return None, "parser_memory_limit" if oom else "parser_crashed", None, 0
+            sync_fn = getattr(self._proc, "sync_stderr", None)
+            if callable(sync_fn):
+                sync_fn()
+            if getattr(self._proc, "stderr_limit_exceeded", False):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_output_limit", None, 0
 
             try:
                 resp = _loads(line)
@@ -2359,6 +2560,8 @@ class ParserReadSession:
                 terminated = bool(proc.close_graceful(timeout=1.5))
             if hasattr(proc, "termination_complete") and not proc.termination_complete:
                 terminated = False
+            self.stderr_limit_exceeded = bool(getattr(proc, "stderr_limit_exceeded", False))
+            self.output_drain_complete = getattr(proc, "output_drain_complete", None)
         self.termination_complete = terminated
         if not terminated:
             self.last_cleanup_diagnostic = "worker_tree_unverified"
@@ -2384,6 +2587,8 @@ class ParserReadSession:
             terminated = bool(proc.kill_and_reap())
             if hasattr(proc, "termination_complete") and not proc.termination_complete:
                 terminated = False
+            self.stderr_limit_exceeded = bool(getattr(proc, "stderr_limit_exceeded", False))
+            self.output_drain_complete = getattr(proc, "output_drain_complete", None)
         self.termination_complete = terminated
         if not terminated:
             self.last_cleanup_diagnostic = "worker_tree_unverified"

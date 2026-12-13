@@ -191,6 +191,14 @@ class SnapshotContext:
         self._last_session_cleanup_diagnostic: str | None = None
         weakref.finalize(self, _finalize_snapshot_session, self._session_holder)
 
+    def _latch_unverified_tree_cleanup(self, diagnostic: str | None = None) -> None:
+        """Permanently record unverified worker-tree cleanup on this snapshot's receipt."""
+        diag = diagnostic or "worker_tree_unverified"
+        self._last_session_cleanup_diagnostic = diag
+        if isinstance(self.parser_execution, dict):
+            self.parser_execution["termination_complete"] = False
+            self.parser_execution["tree_cleanup_complete"] = False
+
     def close_read_session(self) -> None:
         """Deterministically close the active ParserReadSession if open."""
         lock = getattr(self, "_session_lock", None)
@@ -209,10 +217,7 @@ class SnapshotContext:
                     getattr(session, "last_cleanup_diagnostic", None)
                     or "worker_tree_unverified"
                 )
-                self._last_session_cleanup_diagnostic = diag
-                if isinstance(self.parser_execution, dict):
-                    self.parser_execution["termination_complete"] = False
-                    self.parser_execution["tree_cleanup_complete"] = False
+                self._latch_unverified_tree_cleanup(diag)
                 self.file_read_ledger.request("<parser_session>")
                 self.file_read_ledger.record_failure(
                     "<parser_session>",
@@ -418,6 +423,11 @@ class SnapshotContext:
                                 self._session_holder[0] = None
                                 reason = session.startup_error_reason or "parser_worker_failed"
                                 diagnostic = getattr(session, "startup_diagnostic", None)
+                                if (
+                                    diagnostic == "worker_tree_unverified"
+                                    or getattr(session, "termination_complete", None) is False
+                                ):
+                                    self._latch_unverified_tree_cleanup(diagnostic)
                                 session = None
                             else:
                                 self._read_session = session
@@ -427,6 +437,15 @@ class SnapshotContext:
                             path, max_bytes=max_member_bytes, deadline=deadline
                         )
                         member_span = getattr(session, "last_member_span", None)
+                        if (
+                            diagnostic == "worker_tree_unverified"
+                            or getattr(session, "termination_complete", None) is False
+                            or getattr(session, "last_cleanup_diagnostic", None)
+                            == "worker_tree_unverified"
+                        ):
+                            self._latch_unverified_tree_cleanup(
+                                diagnostic or getattr(session, "last_cleanup_diagnostic", None)
+                            )
                         if not session.is_alive():
                             with self._session_lock:
                                 if self._read_session is session:
@@ -492,6 +511,8 @@ class SnapshotContext:
             except Exception:  # noqa: BLE001 — isolated read failures become explicit ledger gaps
                 logger.exception("snapshot isolated read worker failed: %s", path)
                 data, reason, diagnostic = None, "parser_worker_failed", None
+            if diagnostic == "worker_tree_unverified":
+                self._latch_unverified_tree_cleanup(diagnostic)
             # The isolated process's own physical limits are independent;
             # caller-side logical bytes still count just like a cache hit.
             if budget is not None and not budget.admit(data, 0):
