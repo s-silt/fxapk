@@ -233,3 +233,125 @@ def test_native_exit_verification_failure_is_preserved_in_public_result(monkeypa
     assert result.ownership_complete is True
     assert result.termination_complete is False
     assert "process_exit_unverified" in result.reason_codes
+
+
+@pytest.mark.parametrize(("key", "message", "pid", "stop", "failed"), [
+    (2, 0, None, True, False), (2, 0, None, False, True),
+    (2, 6, None, True, True), (2, 0, 7, True, True), (3, 0, None, True, True),
+    (1, 6, 7, False, False), (1, 7, 7, False, False),
+])
+def test_collector_recognizes_only_local_retirement(monkeypatch, key, message, pid, stop, failed):
+    from threading import Event
+
+    tracker = object.__new__(proctree._JobExitTracker)
+    tracker.stop, tracker.changed, tracker.lock = Event(), Event(), Lock()
+    tracker.port, tracker.seen, tracker.failed = 17, 0, False
+    captured, polls = [], []
+    tracker._capture = captured.append
+
+    def receive(port, msg_out, key_out, pid_out, delay):
+        polls.append((port, delay))
+        if len(polls) == 1:
+            msg_out._obj.value, key_out._obj.value, pid_out._obj.value = message, key, pid
+            if stop:
+                tracker.stop.set()
+        else:
+            tracker.stop.set()
+            key_out._obj.value = proctree._TRACKER_WAKE_KEY
+        return True
+
+    monkeypatch.setattr(proctree._kernel32, "GetQueuedCompletionStatus", receive)
+    tracker._collect()
+    assert tracker.failed is failed
+    assert polls == [(17, 50)] * (2 if key == 1 else 1)
+    assert captured == ([7] if key == 1 and message == 6 else [])
+    assert tracker.seen == len(captured)
+
+
+@pytest.mark.parametrize("mode", ["missing", "rejected", OSError, KeyboardInterrupt, SystemExit])
+def test_retirement_wake_failure_keeps_join_and_cleanup(monkeypatch, mode):
+    from threading import Event
+
+    tracker = object.__new__(proctree._JobExitTracker)
+    tracker.stop, tracker.handle_lock, tracker.handles, tracker.port = Event(), Lock(), [11], 12
+    events = []
+    tracker.thread = SimpleNamespace(
+        join=lambda timeout: events.append(("join", timeout)), is_alive=lambda: False,
+    )
+
+    def wake(*args):
+        events.append((tracker.stop.is_set(), args))
+        if isinstance(mode, type):
+            raise mode("synthetic wake")
+        return False
+
+    monkeypatch.setattr(proctree, "_post_completion", None if mode == "missing" else wake)
+    monkeypatch.setattr(proctree._kernel32, "CloseHandle", events.append)
+    if mode in (KeyboardInterrupt, SystemExit):
+        with pytest.raises(mode, match="synthetic wake"):
+            tracker.close(wake=True)
+    else:
+        tracker.close(wake=True)
+    expected = [] if mode == "missing" else [(True, (12, 0, 2, None))]
+    assert events == [*expected, ("join", proctree._ROOT_EXIT_GRACE), 11, 12]
+
+
+@pytest.mark.parametrize("mode", ["success", "nonzero", "unverified", "timeout"])
+def test_only_verified_success_wakes_own_collector(monkeypatch, mode):
+    posted, trackers = [], []
+    original = proctree._post_completion
+
+    def post(port, *args):
+        tracker, = trackers
+        posted.append((port == tracker.port, tracker.stop.is_set(),
+                       proctree._job_process_counts(tracker.job) == (0, tracker.seen)))
+        return original(port, *args)
+
+    class ObservedTracker(proctree._JobExitTracker):
+        def __init__(self, job):
+            super().__init__(job)
+            trackers.append(self)
+
+    monkeypatch.setattr(proctree, "_post_completion", post)
+    monkeypatch.setattr(proctree, "_JobExitTracker", ObservedTracker)
+    if mode == "unverified":
+        monkeypatch.setattr(ObservedTracker, "wait", lambda *_: False)
+    if mode == "timeout":
+        # Inject the deadline verdict after the real wait; do not race interpreter startup.
+        wait = proctree._OutputPipes.wait_for_root
+        def timed_out(*args):
+            wait(*args)
+            return True
+        monkeypatch.setattr(proctree._OutputPipes, "wait_for_root", timed_out)
+    code = "raise SystemExit(3)" if mode == "nonzero" else "pass"
+    result = proctree.run_owned([sys.executable, "-I", "-c", code], timeout=10)
+    if mode != "timeout":
+        assert result.returncode == (3 if mode == "nonzero" else 0)
+    assert result.ownership_complete
+    assert result.timed_out is (mode == "timeout")
+    assert result.termination_complete is (mode != "unverified")
+    assert posted == ([(True, True, True)] if mode == "success" else [])
+    tracker, = trackers
+    assert not tracker.thread.is_alive() and not tracker.handles
+
+
+def test_retirement_wake_ports_are_private():
+    from contextlib import ExitStack
+
+    def empty_job(stack):
+        job = proctree._create_kill_on_close_job()
+        assert job is not None
+        stack.callback(proctree._kernel32.CloseHandle, job)
+        tracker = proctree._JobExitTracker(job)
+        stack.callback(tracker.close, wake=True)
+        assert tracker.wait(1)
+        return tracker
+
+    with ExitStack() as outer:
+        first = empty_job(outer)
+        with ExitStack() as inner:
+            second = empty_job(inner)
+            assert first.port != second.port
+        assert not second.thread.is_alive() and not second.failed
+        assert first.thread.is_alive() and not first.stop.is_set() and not first.failed
+    assert not first.thread.is_alive() and not first.failed
