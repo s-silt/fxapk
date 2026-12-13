@@ -2,9 +2,10 @@ name: Devin Review Receipt
 
 on:
   status:
+  # GitHub Actions 不直接支持 pull_request_review_thread。缺少状态事件时按 REVIEW.md 手动重算。
   pull_request_target:
     branches: [master]
-    types: [opened, reopened, synchronize, ready_for_review, edited]
+    types: [opened, reopened, synchronize, ready_for_review, edited, auto_merge_enabled]
   workflow_dispatch:
     inputs:
       sha:

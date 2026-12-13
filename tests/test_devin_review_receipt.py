@@ -248,17 +248,30 @@ def test_new_run_does_not_reuse_previous_success(history) -> None:
     rows.insert(0, status(CUSTOM))  # 上一轮的成功迟到，尚未见到本轮专属启动
     mod.main()
     assert writes[-1]["state"] == "pending"
-    rows[:0] = [status(CUSTOM), starts()[0]]
+    rows[:0] = [status(), status(CUSTOM), *starts()]
     mod.main()
     assert writes[-1]["state"] == "success"
 
 
+def old_discussion(context: str) -> dict[str, Any]:
+    return {
+        "isResolved": False,
+        "comments": {
+            "nodes": [
+                {
+                    "author": {"login": "fixture-reviewer"},
+                    "originalCommit": {"oid": SHA},
+                    "createdAt": "2026-01-01T12:00:30Z",
+                    "body": mod.REVIEW_MARKERS[context] + "fixture",
+                }
+            ]
+        },
+    }
+
+
 @pytest.mark.parametrize("blocked", [MAIN, CUSTOM])
 def test_exhausted_retry_cannot_clear_threads(history, blocked: str, live_pr: dict) -> None:
-    thread = {
-        "isResolved": False,
-        "comments": {"nodes": [{"author": {"login": "fixture-reviewer"}}]},
-    }
+    thread = old_discussion(blocked)
     live_pr["reviewThreads"]["nodes"].append(thread)
     rows, writes = history
     rows.extend(
@@ -266,6 +279,7 @@ def test_exhausted_retry_cannot_clear_threads(history, blocked: str, live_pr: di
             status(text=EXHAUSTED),
             status(MAIN, "Analyzing your changes", "pending"),
             status(blocked, "1 of 1 comment unresolved", "pending"),
+            *starts(),
         ]
     )
     mod.main()
@@ -362,10 +376,7 @@ def test_retarget_blocks_old_quota_skip(history, live_pr: dict) -> None:
 
 def test_custom_only_quota_skip_requires_actual_thread_resolution(history, live_pr: dict) -> None:
     rows, writes = history
-    thread = {
-        "isResolved": False,
-        "comments": {"nodes": [{"author": {"login": "fixture-reviewer"}}]},
-    }
+    thread = old_discussion(CUSTOM)
     live_pr["reviewThreads"]["nodes"].append(thread)
     rows.extend(
         [
@@ -373,6 +384,7 @@ def test_custom_only_quota_skip_requires_actual_thread_resolution(history, live_
             status(CUSTOM, "Skipped: spend limit reached"),
             status(MAIN, "Analyzing your changes", "pending"),
             status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+            *starts(),
         ]
     )
     mod.main()
@@ -494,8 +506,10 @@ def test_late_resolution_after_retarget_is_not_a_new_result(
                 "created_at": "2026-01-03T12:00:00Z",
             },
             status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+            *starts(),
         ]
     )
+    live_pr["reviewThreads"]["nodes"].append({**old_discussion(CUSTOM), "isResolved": True})
     if started:
         rows.insert(
             2,
@@ -672,3 +686,39 @@ def test_late_green_without_new_start_cannot_clear_failure(history) -> None:
     rows[:0] = [status(text=EXHAUSTED), starts()[1]]
     mod.main()
     assert writes[-1]["state"] == "failure"
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_both_start_orders_bind_the_same_run(history, reverse: bool) -> None:
+    rows, writes = history
+    pair = starts()
+    if reverse:
+        pair.reverse()
+    rows.extend([status(), status(CUSTOM), *pair])
+    mod.main()
+    assert writes[-1]["description"] == "Both Devin reviews completed"
+    rows[:0] = [status(), status(CUSTOM), *pair[:1]]
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+
+
+def test_missing_reported_thread_cannot_be_erased_by_quota_retry(history, live_pr: dict) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(text=EXHAUSTED),
+            starts()[1],
+            status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+            *starts(),
+        ]
+    )
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    thread = old_discussion(CUSTOM)
+    thread["isResolved"] = True
+    live_pr["reviewThreads"]["nodes"].append(thread)
+    mod.main()
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
+    thread["isResolved"] = False
+    mod.main()
+    assert writes[-1]["state"] == "pending"

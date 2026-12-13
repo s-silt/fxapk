@@ -56,7 +56,7 @@ class History(NamedTuple):
     starts: dict[str, str]
     findings: dict[str, Evidence]
     failed: set[str]
-    recovery: dict[str, Evidence]
+    reported: list[tuple[str, Evidence]]
 
 
 def remaining(deadline: float) -> float:
@@ -115,7 +115,7 @@ def evaluate(history: History, pr_number: int) -> Decision:
         problem = check_status(custom, pr_number, full_skip=full_skip)
         if problem:
             return problem
-    if history.failed - history.recovery.keys():
+    if history.failed:
         return Decision("failure", "Previous reviewer failure needs a fresh review")
     if full_skip:
         return Decision("success", SKIPPED)
@@ -166,7 +166,8 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     starts: dict[str, str] = {}
     findings: dict[str, Evidence] = {}
     failed: set[str] = set()
-    recovery: dict[str, Evidence] = {}
+    reported: list[tuple[str, Evidence]] = []
+    first_start: str | None = None
     for row in reversed(records):
         context = row["context"]
         latest[context] = row
@@ -174,9 +175,10 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             continue
         detail = row.get("description") or ""
         state = row.get("state")
+        if state != "pending" or detail != STARTS[context]:
+            first_start = None
         if state in {"failure", "error"}:
             failed.add(context)
-            recovery.pop(context, None)
             starts.pop(context, None)
             findings.pop(context, None)
         elif (
@@ -186,24 +188,30 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             and context not in findings
         ):
             failed.discard(context)
-            recovery.pop(context, None)
         elif state == "pending" and detail == STARTS[context]:
-            if context == SOURCE_CONTEXT:
-                latest.pop(CUSTOM_CONTEXT, None)
+            # 两个启动事件没有固定的发布顺序。相邻的不同启动标记才组成同一轮。
+            if first_start is None or first_start == context:
+                other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
+                latest.pop(other, None)
                 starts.clear()
                 findings.clear()
+                first_start = context
+            else:
+                first_start = None
             starts[context] = row.get("created_at") or ""
-            findings.pop(context, None)
         elif state == "pending" and (count := UNRESOLVED.fullmatch(detail)):
             start = starts.get(context)
             end = row.get("created_at")
             if start and end and start <= end:
                 evidence = Evidence(start, end, int(count[1]))
                 findings[context] = evidence
-                if context in failed:
-                    # 保留失败后新一轮的线索。后续若跳过，仍需实时核验这些讨论。
-                    recovery[context] = evidence
-    return History(latest, starts, findings, failed, recovery)
+                # 这条意见不会因后来的重审或额度跳过而消失。放行仍需匹配原轮次的讨论。
+                reported.append((context, evidence))
+                failed.discard(context)
+            else:
+                # 缺少原轮次的时间窗口，后续跳过不能消除这一缺口。
+                reported.append((context, Evidence("", "", int(count[1]))))
+    return History(latest, starts, findings, failed, reported)
 
 
 # 仅在内存中匹配首条评论的审查标记，不输出评论正文。
@@ -236,8 +244,7 @@ def check_live_pr(
     if decision.state != "success":
         return decision
     # 跳过只免除缺少结论的要求。已报告的意见和历史失败仍需由本轮或对应重试的讨论佐证。
-    expected = history.recovery | history.findings
-    matched = dict.fromkeys(STARTS, 0)
+    matched = dict.fromkeys(history.reported, 0)
     for context in STARTS:
         row = history.latest.get(context)
         if not row:
@@ -281,16 +288,16 @@ def check_live_pr(
                 continue
             if not thread["isResolved"]:
                 return OPEN_THREADS
-            for context, evidence in expected.items():
+            for context, evidence in matched:
                 if (
                     (comment.get("originalCommit") or {}).get("oid") == sha
                     and evidence.start <= comment["createdAt"] <= evidence.end
                     and comment["body"].startswith(REVIEW_MARKERS[context])
                 ):
-                    matched[context] += 1
+                    matched[context, evidence] += 1
         info = threads["pageInfo"]
         if not info["hasNextPage"]:
-            if any(matched[key] < value.count for key, value in expected.items()):
+            if any(seen < evidence.count for (_, evidence), seen in matched.items()):
                 return Decision("pending", "Waiting for matching resolved Devin threads")
             return decision
         cursor_args = ["-f", "cursor=" + info["endCursor"]]
