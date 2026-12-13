@@ -286,7 +286,11 @@ DEX 解码预算复用既有数量、字符数和快照容量边界；这些边�
 `not_enforced`；默认不宣称性能收益。Linux 的内存限制是地址空间上限（RLIMIT_AS），不是
 RSS 测量；Windows 使用 Job Object，其强制约束须在 Windows 平台验收；macOS 无法执行所需
 内存限制时会失败关闭。
-配置解析失败会在 analyze 输出目录写入独立的 `*.parser-failure.json` 回执，不生成空报告。
+
+**区分超时范围**：`analyze` 初始加载失败且有解析器回执时，输出独立的 `*.parser-failure.json`，不生成空报告。
+报告中的 `meta.parser_execution` 只描述初始加载。后续隔离读取超时见 `meta.file_read_visibility` 的
+`reason=parser_timeout`，只代表对应分析器的读取缺口。`meta.analyzer_receipts` 的
+`execution=scheduler_timeout` 表示并行短批次到期时该任务未完成。外部调用方超时中断且缺少内层回执时，不能据此判定解析器超时。
 
 ## 固定依赖与复现
 

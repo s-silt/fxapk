@@ -842,10 +842,12 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
     return status, why
 
 
-_NATIVE_READ_FAILED_NOTE = "{count} 个 native 文件读取失败（.so 内容未进入本次分析）"
-_NATIVE_READ_FAILED_PATTERN = re.compile(
-    re.escape(_NATIVE_READ_FAILED_NOTE).replace(r"\{count\}", r"[1-9][0-9]*")
-)
+# 缺口只证明相应分析器的读取失败，不证明其他分析器也未读到内容。
+_NATIVE_READ_FAILED_NOTE = "有分析器读取 native 文件失败（涉及 {count} 个路径）"
+_NATIVE_READ_FAILED_PATTERN = re.compile("|".join(
+    re.escape(note).replace(r"\{count\}", r"[1-9][0-9]*")
+    for note in (_NATIVE_READ_FAILED_NOTE, "{count} 个 native 文件读取失败（.so 内容未进入本次分析）")
+))
 
 
 def _attribution_caveat(meta: dict) -> list[str]:
@@ -904,7 +906,7 @@ def _resource_read_gap_rule(meta: dict) -> dict | None:
     if not read_gaps:
         return None
     failed_paths = {item["path"] for item in read_gaps}
-    return _hit(VIS_PARTIAL, f"{len(failed_paths)} 个资源文件读取失败，内容未进入本次分析")
+    return _hit(VIS_PARTIAL, f"有分析器读取资源文件失败（涉及 {len(failed_paths)} 个路径）")
 
 
 def _resource_read_failed_rule(meta: dict) -> dict | None:
@@ -913,8 +915,7 @@ def _resource_read_failed_rule(meta: dict) -> dict | None:
         return None
     return _hit(
         VIS_PARTIAL,
-        f"{read_failed} 个文本资源命中扫描目标却读取失败（坏 CRC / 畸形条目 / 超尺寸），"
-        "其内容未进入本次分析",
+        f"文本资源扫描中有 {read_failed} 个目标读取失败",
     )
 
 
