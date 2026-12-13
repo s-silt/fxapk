@@ -86,6 +86,46 @@ def test_full_not_ok_when_root_and_tcpdump_missing(monkeypatch: pytest.MonkeyPat
     assert doctor.run(profile="full")["ok"] is False
 
 
+@pytest.mark.parametrize("profile", ["full", "floor-only"])
+@pytest.mark.parametrize("path", ["first", "fallback", "no-reply", "nonzero"])
+def test_root_detail_reports_only_probe_result(
+    monkeypatch: pytest.MonkeyPatch, profile: str, path: str,
+) -> None:
+    """只保留 root 项真实判定；两路都可能无回执，成功也不能反推是哪一路。"""
+    from subprocess import CompletedProcess
+    from unittest.mock import Mock
+
+    from typer.testing import CliRunner
+
+    from fxapk import cli
+
+    check_root = doctor._check_root
+    _stub_checks(monkeypatch, frida_ok=True, mitm_ok=True, ca_ok=True)
+    monkeypatch.setattr(doctor, "_check_root", check_root)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: False)
+    monkeypatch.setattr(cli, "_cleanup_adb_quiet", lambda owned: None)
+    hit = CompletedProcess([], 0, "uid=0(root)", "")
+    miss = CompletedProcess([], 1, "", "")
+    replies = {
+        "first": [hit],
+        "fallback": [miss, hit],
+        "no-reply": [None, None],
+        "nonzero": [miss, miss],
+    }[path]
+    probe = Mock(side_effect=replies)
+    auxiliary = Mock(return_value=False)
+    monkeypatch.setattr(doctor.provision, "_adb", probe)
+    monkeypatch.setattr(doctor.provision, "_adb_ok", auxiliary)
+
+    result = CliRunner().invoke(cli.app, ["doctor", "--profile", profile, "--no-fix"])
+    ok = path in {"first", "fallback"}
+    assert result.exit_code == (0 if ok else 1)
+    assert probe.call_count == len(replies) and auxiliary.call_count == len(replies) - 1
+    detail = "本次探测输出含 uid=0" if ok else "本次探测未确认 uid=0，无法据此判断设备是否已 root"
+    tag = "[OK]  " if ok else "[FAIL]"
+    assert f"{tag} {doctor._NAME_ROOT}：{detail}" in result.output.splitlines()
+
+
 def _spy_enhancement_fix(monkeypatch: pytest.MonkeyPatch) -> dict[str, bool]:
     """把 frida-server / CA 检查换成记录 auto_fix 入参的探针（覆写 _stub_checks 的桩）。"""
     seen: dict[str, bool] = {}
