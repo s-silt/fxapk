@@ -235,25 +235,55 @@ def test_timeout_keeps_ui_and_does_not_invent_ready(monkeypatch: pytest.MonkeyPa
     assert not (material / "ready.json").exists()
 
 
+def test_unsettled_observer_does_not_return_success(tmp_path: Path) -> None:
+    observer = CaptureWindowObserver(_request(tmp_path), publish_dir=str(tmp_path))
+    joins: list[float | None] = []
+
+    class StillRunning:
+        def is_alive(self) -> bool:
+            return True
+
+        def join(self, timeout: float | None = None) -> None:
+            assert observer._stop.is_set()
+            joins.append(timeout)
+
+    observer._thread = cast(Any, StillRunning())
+    assert observer.finish() == {"status": "failed", "reason": "worker_not_stopped", "live_cdp": False}
+    assert joins == [2.0]
+
+
 def test_ready_file_backfills_report_without_bytes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     verified = _verified_runtime_bundle(tmp_path)
-    proc = _Proc()
-    material = tmp_path / "round-a" / "web-supplement-cdp"
-    plugin = _Plugin(proc, material, write_ready=True, verified=verified)
-    _install(monkeypatch, plugin)
     report = _report()
-    calls: list[str] = []
-    observer = CaptureWindowObserver(
-        {**_request(tmp_path), "out_dir": str(tmp_path / "round-a")},
-        report=report, publish_dir=str(tmp_path / "publish"),
-    )
-    result = overlap_web_observation(
-        interaction=lambda **_kwargs: calls.append("ui"),
-        web_observer=observer, deadline=None, window_seconds=0.5,
-    )
-    assert calls == ["ui"]
-    assert result is not None
-    assert result["status"] == "executed"
+
+    def round_trip(name: str) -> dict[str, Any]:
+        out = tmp_path / name
+        plugin = _Plugin(_Proc(), out / "web-supplement-cdp", write_ready=True, verified=verified)
+        _install(monkeypatch, plugin)
+        observer = CaptureWindowObserver(
+            {**_request(tmp_path), "out_dir": str(out)},
+            report=report, publish_dir=str(tmp_path / "publish"),
+        )
+        ready_at_ui: list[bool] = []
+
+        def complete_provider(_duration: float) -> None:
+            # End the inert provider after UI; synchronize on real backfill, not host speed.
+            assert ready_at_ui == [True]
+            plugin.proc.returncode = 0
+            assert observer._settled.wait(timeout=5), "backfill worker did not settle"
+
+        monkeypatch.setattr(capture_module, "_wait", complete_provider)
+        receipt = overlap_web_observation(
+            interaction=lambda **_kwargs: ready_at_ui.append(observer._ready.is_set()),
+            web_observer=observer, deadline=None, window_seconds=0.5,
+        )
+        assert receipt is not None
+        assert ready_at_ui == [True], receipt.get("reason")
+        assert plugin.phases[-2:] == ["stop", "collect"], receipt.get("reason")
+        return receipt
+
+    result = round_trip("round-a")
+    assert result["status"] == "executed", result.get("reason")
     assert result["provenance"] == SOURCE
     encoded = json.dumps(result)
     assert "verified" not in result
@@ -261,18 +291,8 @@ def test_ready_file_backfills_report_without_bytes(monkeypatch: pytest.MonkeyPat
     assert result["raw_sha256"]
     assert any(ep.value == "runtime-only.example.test" for ep in report.endpoints)
     assert any(item.confidence.value == "LOW" for item in report.findings)
-    again = CaptureWindowObserver(
-        {**_request(tmp_path), "out_dir": str(tmp_path / "round-b")},
-        report=report, publish_dir=str(tmp_path / "publish"),
-    )
-    _Plugin(proc, tmp_path / "round-b", write_ready=True, verified=verified)
-    second_plugin = _Plugin(proc, tmp_path / "round-b", write_ready=True, verified=verified)
-    _install(monkeypatch, second_plugin)
-    second = overlap_web_observation(
-        interaction=lambda **_kwargs: calls.append("ui"),
-        web_observer=again, deadline=None, window_seconds=0.5,
-    )
-    assert second is not None
+    second = round_trip("round-b")
+    assert second["status"] == "skipped", second.get("reason")
     assert second["reason"] == "duplicate_raw"
     assert [ep.value for ep in report.endpoints].count("runtime-only.example.test") == 1
 
