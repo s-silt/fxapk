@@ -24,6 +24,9 @@ def status(
 ) -> dict[str, Any]:
     return {
         "context": context,
+        "created_at": "2026-01-01T12:00:00Z"
+        if text in mod.STARTS.values()
+        else "2026-01-01T12:01:00Z",
         "description": text,
         "state": state,
         "creator": {"id": 424242, "login": "fixture-reviewer[bot]"},
@@ -31,6 +34,13 @@ def status(
         + "42"
         + ("#check-reviewer-test" if context == CUSTOM else ""),
     }
+
+
+def starts() -> list[dict[str, Any]]:
+    return [
+        status(CUSTOM, "Reviewing your changes", "pending"),
+        status(MAIN, "Analyzing your changes", "pending"),
+    ]
 
 
 @pytest.fixture
@@ -88,7 +98,7 @@ def history(
 @pytest.mark.parametrize("text", ["Completed analysis in 42s", "Completed analysis in 1m 43s"])
 def test_duration_alone_does_not_confirm_a_separate_review(history, text: str) -> None:
     rows, writes = history
-    rows.extend([status(text=text), status(MAIN, "Analyzing your changes", "pending")])
+    rows.extend([status(text=text), *starts()])
     mod.main()
     assert writes[0]["state"] == "pending"
     rows.insert(0, status(CUSTOM, text))
@@ -109,7 +119,7 @@ def test_latest_retry_for_same_commit_and_distinct_quota_skip(history) -> None:
     assert writes[0]["description"] == "Quota exhausted - review skipped"
     rows.insert(0, status(state="pending"))
     mod.main()
-    rows[:0] = [status(), status(CUSTOM, "1 of 1 comment unresolved", "pending")]
+    rows[:0] = [status(), *starts()]
     mod.main()
     rows.insert(0, status(CUSTOM))
     mod.main()
@@ -119,8 +129,7 @@ def test_latest_retry_for_same_commit_and_distinct_quota_skip(history) -> None:
     mod.main()
     assert [data["state"] for data in writes] == [
         "success",
-        "pending",
-        "pending",
+        "pending",  # 相同等待状态只写一次
         "success",
         "failure",
     ]
@@ -154,10 +163,10 @@ def test_different_pr_for_custom_check(history) -> None:
 
 def test_missing_checker_and_pagination(history) -> None:
     rows, writes = history
-    rows.extend([status("other")] * 100 + [status()])
+    rows.extend([status("other")] * 100 + [status(), *starts()])
     mod.main()
     assert writes[-1]["state"] == "pending"
-    rows.append(status(CUSTOM))
+    rows.insert(0, status(CUSTOM))
     mod.main()
     assert writes[-1]["state"] == "success"
 
@@ -236,7 +245,10 @@ def test_new_run_does_not_reuse_previous_success(history) -> None:
     )
     mod.main()
     assert writes[0]["state"] == "pending"
-    rows.insert(0, status(CUSTOM))
+    rows.insert(0, status(CUSTOM))  # 上一轮的成功迟到，尚未见到本轮专属启动
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows[:0] = [status(CUSTOM), starts()[0]]
     mod.main()
     assert writes[-1]["state"] == "success"
 
@@ -308,7 +320,7 @@ def test_retarget_requires_new_analysis_not_just_resolution(history, live_pr: di
     rows, writes = history
     started = status(MAIN, "Analyzing your changes", "pending")
     started["created_at"] = "2026-01-01T12:00:00Z"
-    rows.extend([status(), status(CUSTOM), started])
+    rows.extend([status(), status(CUSTOM), starts()[0], started])
     mod.main()
     assert writes[-1]["state"] == "success"
     live_pr["timelineItems"]["nodes"] = [{"createdAt": "2026-01-02T12:00:00Z"}]
@@ -462,7 +474,7 @@ def test_quota_retry_preserves_prior_custom_failure(history, state: str, new_ski
         rows.insert(0, status(CUSTOM, EXHAUSTED))
     mod.main()
     assert writes[-1]["state"] == "failure"
-    rows[:0] = [status(), status(CUSTOM), status(MAIN, "Analyzing your changes", "pending")]
+    rows[:0] = [status(), status(CUSTOM), *starts()]
     mod.main()
     assert writes[-1]["state"] == "success"
 
@@ -598,3 +610,65 @@ def test_global_deadline_leaves_time_to_revoke_old_green(
         mod.main()
     assert 180 <= clock[0] < 220
     assert [item["state"] for item in writes] == ["error"]
+
+
+def test_quota_skip_must_verify_current_custom_report_even_after_resolution(
+    history, live_pr: dict
+) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(text=EXHAUSTED),
+            status(CUSTOM, "All comments resolved"),
+            status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+            *starts(),
+        ]
+    )
+    comment = {
+        "author": {"login": "fixture-reviewer"},
+        "originalCommit": {"oid": "b" * 40},
+        "createdAt": "2026-01-01T12:00:30Z",
+        "body": mod.REVIEW_MARKERS[CUSTOM] + "fixture",
+    }
+    live_pr["reviewThreads"]["nodes"].append({"isResolved": True, "comments": {"nodes": [comment]}})
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    comment["originalCommit"] = {"oid": SHA}
+    mod.main()
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
+
+
+def test_full_quota_skip_with_timing_only_still_checks_trust_and_failures(history) -> None:
+    rows, writes = history
+    rows.extend([status(text=EXHAUSTED), status(CUSTOM, "Completed analysis in 42s")])
+    mod.main()
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
+    rows.insert(0, {**status(CUSTOM, "Completed analysis in 42s"), "creator": {}})
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+    rows[:0] = [
+        status(text=EXHAUSTED),
+        status(CUSTOM, "Completed analysis in 42s"),
+        *starts(),
+        status(CUSTOM, "Review failed", "failure"),
+    ]
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+
+
+def test_late_green_without_new_start_cannot_clear_failure(history) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(),
+            status(CUSTOM),
+            starts()[1],
+            status(CUSTOM, "Review failed", "failure"),
+            *starts(),
+        ]
+    )
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+    rows[:0] = [status(text=EXHAUSTED), starts()[1]]
+    mod.main()
+    assert writes[-1]["state"] == "failure"

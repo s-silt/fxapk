@@ -84,7 +84,7 @@ def valid_source(row: Status, number: int) -> bool:
     return is_trusted_creator(row.get("creator")) and link == url
 
 
-def check_status(row: Status, number: int) -> Decision | None:
+def check_status(row: Status, number: int, *, full_skip: bool) -> Decision | None:
     if not valid_source(row, number):
         return Decision("failure", "Invalid Devin reviewer source or PR link")
     detail = row.get("description") or ""
@@ -95,7 +95,8 @@ def check_status(row: Status, number: int) -> Decision | None:
     elif row.get("state") != "success":
         return Decision("failure", "Devin reviewer did not pass")
     elif COMPLETED.fullmatch(detail):
-        return Decision("pending", "Waiting for a verdict beyond elapsed time")
+        if not full_skip:
+            return Decision("pending", "Waiting for a verdict beyond elapsed time")
     elif detail not in QUOTA_SKIPS and not RESOLVED.fullmatch(detail):
         return Decision("failure", "Unrecognized Devin reviewer result")
     return None
@@ -106,18 +107,26 @@ def evaluate(history: History, pr_number: int) -> Decision:
     custom = history.latest.get(CUSTOM_CONTEXT)
     if main is None:
         return Decision("pending", "Waiting for Devin Review")
-    for row in (main, custom):
-        if row is None:
-            continue
-        problem = check_status(row, pr_number)
+    problem = check_status(main, pr_number, full_skip=False)
+    if problem:
+        return problem
+    full_skip = main["description"] in QUOTA_SKIPS
+    if custom:
+        problem = check_status(custom, pr_number, full_skip=full_skip)
         if problem:
             return problem
     if history.failed - history.recovery.keys():
         return Decision("failure", "Previous reviewer failure needs a fresh review")
-    if main["description"] in QUOTA_SKIPS:
+    if full_skip:
         return Decision("success", SKIPPED)
     if custom is None:
         return Decision("pending", "Waiting for fxapk reviewer")
+    # 非跳过的两项结论都要能追溯到本轮各自的开始记录。
+    if any(
+        not history.starts.get(row["context"]) and row["description"] not in QUOTA_SKIPS
+        for row in (main, custom)
+    ):
+        return Decision("pending", "Waiting for both reviewer start markers")
     if custom["description"] in QUOTA_SKIPS:
         return Decision("success", "Devin reviewed, fxapk reviewer skipped (quota exhausted)")
     return Decision("success", "Both Devin reviews completed")
@@ -170,7 +179,12 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             recovery.pop(context, None)
             starts.pop(context, None)
             findings.pop(context, None)
-        elif state == "success" and detail == "No comments":
+        elif (
+            state == "success"
+            and detail == "No comments"
+            and starts.get(context)
+            and context not in findings
+        ):
             failed.discard(context)
             recovery.pop(context, None)
         elif state == "pending" and detail == STARTS[context]:
@@ -221,24 +235,23 @@ def check_live_pr(
 ) -> Decision:
     if decision.state != "success":
         return decision
-    expected = history.recovery.copy()
+    # 跳过只免除缺少结论的要求。已报告的意见和历史失败仍需由本轮或对应重试的讨论佐证。
+    expected = history.recovery | history.findings
     matched = dict.fromkeys(STARTS, 0)
     for context in STARTS:
         row = history.latest.get(context)
         if not row:
             continue
         detail = row["description"]
-        if detail == "No comments" or detail in QUOTA_SKIPS:
+        if detail == "No comments" or detail in QUOTA_SKIPS or context in history.findings:
             continue
         if (
             decision.description == SKIPPED
             and context == CUSTOM_CONTEXT
             and row["state"] == "success"
         ):
-            continue  # 整轮跳过不依赖旧专属绿灯，历史失败与实际未解决讨论仍须核验。
-        if context not in history.findings:
-            return Decision("pending", "Waiting for matching review evidence")
-        expected[context] = history.findings[context]
+            continue
+        return Decision("pending", "Waiting for matching review evidence")
     cmd = ["gh", "api", "graphql", "-f", f"query={PR_QUERY}", "-F", f"pr={number}"]
     cursor_args: list[str] = []
     for _ in range(20):
