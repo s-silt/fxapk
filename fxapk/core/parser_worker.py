@@ -760,7 +760,8 @@ def run_parser_read(
         if not isinstance(encoded, str) or len(encoded) > limits.max_output_bytes:
             return None, "parser_invalid_response", None
         try:
-            data = base64.b64decode(encoded, validate=True)
+            # Strictly decode the JSON string without first copying it into an ASCII bytes buffer.
+            data = binascii.a2b_base64(encoded, strict_mode=True)
         except (ValueError, binascii.Error):
             return None, "parser_invalid_response", None
     if not _charge_child_decode_work(file_path, data, decode_bytes, failure_reason):
