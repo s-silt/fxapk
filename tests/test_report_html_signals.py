@@ -552,6 +552,37 @@ def test_html_surfaces_visibility_and_coverage_gaps() -> None:
     assert "不代表样本没有" in html, "缺少「未发现≠不存在」的明示"
 
 
+@pytest.mark.parametrize("with_status", [False, True])
+def test_html_flags_missing_analyzers_without_changing_status(with_status: bool) -> None:
+    from fxapk.report.json import to_dict
+
+    report = _report([])
+    if with_status:
+        report.analyzer_status.append({"name": "synthetic", "status": "ran", "reason": ""})
+    original = report_html.render_to_string(report)
+    report.meta["missing_analyzers"] = []
+    assert report_html.render_to_string(report) == original
+    assert "已注册的分析器未被发现" not in original
+
+    report.meta["missing_analyzers"] = ["PRIVATE_NAME", "<PRIVATE_VALUE>"]
+    before = to_dict(report)
+    html = report_html.render_to_string(report)
+    section = html.split('<section id="analyzer-status">', 1)[1].split("</section>", 1)[0]
+    warnings = [line for line in section.splitlines(keepends=True) if "已注册的分析器未被发现" in line]
+    assert len(warnings) == 1 and "确认是否" in warnings[0]
+    assert html.replace(warnings[0], "", 1) == original
+    assert "PRIVATE_" not in html
+    assert to_dict(report) == before
+
+
+@pytest.mark.parametrize("raw", [None, False, "PRIVATE_VALUE", {"PRIVATE_KEY": 1}, [None, 3]])
+def test_html_malformed_discovery_record_only_requests_review(raw: object) -> None:
+    html = _render({"missing_analyzers": raw})
+    assert "核对分析环境和本轮日志" in html
+    assert "PRIVATE_" not in html
+    assert "无分析器状态记录" in html
+
+
 def test_html_without_new_signals_renders_clean() -> None:
     """反向护栏：旧报告没有这些字段时整段不渲染，不留空壳标题。"""
     html = _render({"closure": {"status": "complete", "targets": []}})
