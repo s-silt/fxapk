@@ -105,7 +105,7 @@ def test_latest_retry_for_same_commit_and_distinct_quota_skip(history) -> None:
     mod.main()
     rows[:0] = [status(), status(CUSTOM, "1 of 1 comment unresolved", "pending")]
     mod.main()
-    rows.insert(0, status(CUSTOM, "All comments resolved"))
+    rows.insert(0, status(CUSTOM))
     mod.main()
     mod.main()  # 迟到的事件重读同一组状态，不再重复发布
     assert writes[-1]["description"] == "Both Devin reviews completed"
@@ -309,7 +309,15 @@ def test_retarget_requires_new_analysis_not_just_resolution(history, live_pr: di
     rows.insert(0, status(text="All comments resolved"))
     mod.main()
     assert writes[-1]["state"] == "pending"
-    rows[:0] = [status(), status(CUSTOM), {**started, "created_at": "2026-01-03T12:00:00Z"}]
+    rows[:0] = [
+        status(),
+        status(CUSTOM),
+        {
+            **status(CUSTOM, "Reviewing your changes", "pending"),
+            "created_at": "2026-01-03T12:00:01Z",
+        },
+        {**started, "created_at": "2026-01-03T12:00:00Z"},
+    ]
     mod.main()
     assert writes[-1]["state"] == "success"
 
@@ -422,3 +430,108 @@ def test_wait_always_bounded_and_dry_run_never_sleeps(
     assert waits == [30, 30, 30]
     assert [row["state"] for row in writes] == ["pending"]
     assert "re-run" in writes[0]["description"]
+
+
+@pytest.mark.parametrize("state", ["failure", "error"])
+@pytest.mark.parametrize("new_skip", [True, False])
+def test_quota_retry_preserves_prior_custom_failure(history, state: str, new_skip: bool) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(text=EXHAUSTED),
+            status(MAIN, "Analyzing your changes", "pending"),
+            status(CUSTOM, "Review failed", state),
+        ]
+    )
+    if new_skip:
+        rows.insert(0, status(CUSTOM, EXHAUSTED))
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+    rows[:0] = [status(), status(CUSTOM), status(MAIN, "Analyzing your changes", "pending")]
+    mod.main()
+    assert writes[-1]["state"] == "success"
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_late_resolution_after_retarget_is_not_a_new_result(
+    history, live_pr: dict, started: bool
+) -> None:
+    rows, writes = history
+    live_pr["timelineItems"]["nodes"] = [{"createdAt": "2026-01-02T12:00:00Z"}]
+    rows.extend(
+        [
+            status(),
+            status(CUSTOM, "All comments resolved"),
+            {
+                **status(MAIN, "Analyzing your changes", "pending"),
+                "created_at": "2026-01-03T12:00:00Z",
+            },
+            status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+        ]
+    )
+    if started:
+        rows.insert(
+            2,
+            {
+                **status(CUSTOM, "Reviewing your changes", "pending"),
+                "created_at": "2026-01-03T12:00:01Z",
+            },
+        )
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows.insert(0, status(CUSTOM))
+    mod.main()
+    assert writes[-1]["state"] == ("success" if started else "pending")
+
+
+@pytest.mark.parametrize("context", [MAIN, CUSTOM])
+def test_resolved_review_requires_matching_threads_in_this_run(
+    history, live_pr: dict, context: str
+) -> None:
+    rows, writes = history
+    other = MAIN if context == CUSTOM else CUSTOM
+    rows.extend(
+        [
+            {
+                **status(context, "1 of 1 comment unresolved", "pending"),
+                "created_at": "2026-01-01T12:00:15Z",
+            },
+            status(other),
+            {
+                **status(CUSTOM, "Reviewing your changes", "pending"),
+                "created_at": "2026-01-01T12:00:02Z",
+            },
+            {
+                **status(MAIN, "Analyzing your changes", "pending"),
+                "created_at": "2026-01-01T12:00:01Z",
+            },
+        ]
+    )
+    comment = {
+        "author": {"login": "fixture-reviewer"},
+        "originalCommit": {"oid": SHA},
+        "createdAt": "2026-01-01T12:00:10Z",
+        "body": mod.REVIEW_MARKERS[context] + "fixture",
+    }
+    thread = {"isResolved": False, "comments": {"nodes": [comment]}}
+    live_pr["reviewThreads"]["nodes"].append(thread)
+    mod.main()
+    assert "Resolve Devin threads" in writes[-1]["description"]
+    thread["isResolved"] = True
+    for field, wrong in [
+        ("originalCommit", {"oid": "b" * 40}),
+        ("createdAt", "2026-01-01T12:00:00Z"),
+        ("createdAt", "2026-01-02T12:00:00Z"),
+        ("body", mod.REVIEW_MARKERS[other]),
+        ("author", {"login": "other"}),
+    ]:
+        original = comment[field]
+        comment[field] = wrong
+        mod.main()
+        assert writes[-1]["state"] == "pending"
+        comment[field] = original
+    mod.main()
+    assert writes[-1]["state"] == "success"
+    rows.insert(0, status(context, "All comments resolved"))
+    mod.main()
+    assert writes[-1]["state"] == "success"
