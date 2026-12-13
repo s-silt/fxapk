@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated
@@ -571,7 +572,9 @@ def analyze(
         if split_input and dynamic:
             typer.echo(_SINGLE_APK_REQUIRED, err=True)
             raise typer.Exit(code=2)
-        if not split_input:
+        # adb_path() blocks commands, but the ownership check itself opens a socket.
+        probe_device = not split_input and os.environ.get("FXAPK_NO_DEVICE_PROBE") != "1"
+        if probe_device:
             _adb_owned = _adb_owned_at_start()
 
         # ★加载**之后**才报数：脱壳 dump 的 DEX 成批不被 androguard 接受是常态，
@@ -659,7 +662,7 @@ def analyze(
                     report.meta['decode_provenance'] = pointers
 
         # 设备探测：有在线设备则提示并写入 meta，便于报告/后续动态补全感知。
-        device_detected = not split_input and device.has_device()
+        device_detected = probe_device and device.has_device()
         if device_detected:
             report.meta["device_detected"] = True
             typer.echo("检测到在线 adb 设备：可用 --dynamic 做真机脱壳/抓包补全静态盲区。")
