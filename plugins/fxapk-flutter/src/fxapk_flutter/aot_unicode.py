@@ -7,6 +7,7 @@ See the plugin README for the compiler fixture and source anchors.
 
 from __future__ import annotations
 
+import re
 import struct
 
 from .evidence import MAX_FILE
@@ -20,6 +21,7 @@ _MAX_CLUSTER_BYTES = 16 << 20
 _MAX_OBJECTS = 262144
 _MAX_STRINGS = 65536
 _MAX_UNITS = 4096
+_BASIC_HAN = re.compile(r"[\u4e00-\u9fff]")
 # class_id.h: first typed-data CID 112, 14 groups of four, seven trailing IDs.
 _NUM_PREDEFINED = 112 + 14 * 4 + 7
 
@@ -226,7 +228,7 @@ def unicode_coverage(raw: bytes) -> dict[str, str | int]:
         han = 0
         for left, right in spans:
             value = raw[left:right].decode("utf-16-le", errors="strict")
-            han += any("\u4e00" <= c <= "\u9fff" for c in value)
+            han += _BASIC_HAN.search(value) is not None
         return {"status": "partial", "reason": "canonical_isolate_only",
                 "alloc_offset": alloc, "fill_offset": fill, "fill_end": s.pos,
                 "canonical_strings": len(strings), "utf16le_objects": len(spans),

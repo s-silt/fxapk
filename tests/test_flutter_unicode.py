@@ -83,6 +83,16 @@ def test_only_structural_wide_objects_and_no_raw_values(parser):
     assert parser.unicode_coverage(_elf(wide=b"\0\0" * 4096))["utf16le_objects"] == 1
 
 
+def test_basic_han_counts_objects_after_full_strict_decode(parser):
+    for text, count in (("\u4dff\ua000\U00020000", 0), ("\0\u4e00", 1),
+                        ("\u3000" * 4095 + "\u9fff", 1), ("\u4e00\u9fff", 1)):
+        assert parser.unicode_coverage(_elf(wide=text.encode("utf-16-le")))["basic_han_objects"] == count
+    # A match before a broken surrogate must not bypass decoding the whole object.
+    assert parser.unicode_coverage(_elf(wide=b"\x00\x4e\x00\xd8")) == {
+        "status": "unavailable", "reason": "invalid_utf16le",
+    }
+
+
 @pytest.mark.parametrize(("options", "reason"), [
     ({"wide": b"\0\xd8"}, "invalid_utf16le"),
     ({"wide": b"\0\xdc"}, "invalid_utf16le"),
