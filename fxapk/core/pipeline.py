@@ -385,24 +385,29 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
         name == "jadx" for name, _ in eligible
     ) else []
     first = [(name, analyzer) for name, analyzer in eligible if not deferred_crypto or name != "crypto_recipe"]
-    with shared_dex_scan(ctx):
-        rows, receipts = _analyze_eligible(ctx, first)
-        if deferred_crypto:
-            from fxapk.core.jadx_sources import current_recipe_source_scope, read_verified_recipe_sources
+    try:
+        with shared_dex_scan(ctx):
+            rows, receipts = _analyze_eligible(ctx, first)
+            if deferred_crypto:
+                from fxapk.core.jadx_sources import current_recipe_source_scope, read_verified_recipe_sources
 
-            verified_sources = None
-            jadx_run = next((result for name, result, error in rows if name == "jadx" and not error), None)
-            if jadx_run is not None:
-                cache = getattr(ctx, "jadx_cache_root", None)
-                sample = getattr(ctx, "sample_sha256", None)
-                index = jadx_run.meta.get("jadx_index_key")
-                source_receipt = jadx_run.meta.get("jadx_query_sources")
-                if cache and isinstance(sample, str) and isinstance(index, str) and isinstance(source_receipt, dict):
-                    verified_sources = read_verified_recipe_sources(Path(cache), sample, index, source_receipt)
-            with current_recipe_source_scope(ctx, verified_sources):
-                crypto_rows, crypto_receipts = _analyze_eligible(ctx, deferred_crypto)
-            rows.extend(crypto_rows)
-            receipts.update(crypto_receipts)
+                verified_sources = None
+                jadx_run = next((result for name, result, error in rows if name == "jadx" and not error), None)
+                if jadx_run is not None:
+                    cache = getattr(ctx, "jadx_cache_root", None)
+                    sample = getattr(ctx, "sample_sha256", None)
+                    index = jadx_run.meta.get("jadx_index_key")
+                    source_receipt = jadx_run.meta.get("jadx_query_sources")
+                    if cache and isinstance(sample, str) and isinstance(index, str) and isinstance(source_receipt, dict):
+                        verified_sources = read_verified_recipe_sources(Path(cache), sample, index, source_receipt)
+                with current_recipe_source_scope(ctx, verified_sources):
+                    crypto_rows, crypto_receipts = _analyze_eligible(ctx, deferred_crypto)
+                rows.extend(crypto_rows)
+                receipts.update(crypto_receipts)
+    finally:
+        closer = getattr(ctx, "close_read_session", None)
+        if callable(closer):
+            closer()
     results_map = {name: (result, error) for name, result, error in rows}
     # 逐 analyzer 执行 receipt（lane + execution，确定性）：scheduler_timeout/scheduler_error
     # 与 analyzer 自报的 timeout/failed 在这里分得开，visibility 按它给 java 通道定档。
@@ -487,6 +492,31 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
             )
         else:
             state.analyzer_status.append({"name": name, "status": "ran", "reason": ""})
+
+    ledger = getattr(ctx, "file_read_ledger", None)
+    session_failure = (
+        ledger.failure_for("<parser_session>")
+        if ledger is not None and callable(getattr(ledger, "failure_for", None))
+        else None
+    )
+    existing_vis = meta.get("file_read_visibility")
+    has_session_gap = isinstance(existing_vis, list) and any(
+        isinstance(item, dict) and item.get("path") == "<parser_session>"
+        for item in existing_vis
+    )
+    if isinstance(session_failure, str) and not has_session_gap:
+        _merge_file_read_gaps(
+            meta,
+            [
+                {
+                    "path": "<parser_session>",
+                    "source": "parser_session",
+                    "reason": session_failure,
+                    "diagnostic": getattr(ctx, "_last_session_cleanup_diagnostic", None)
+                    or "worker_tree_unverified",
+                }
+            ],
+        )
 
     # Lead 全局去重：不同分析器各产一条同 (category, value) 的 Lead，此前全程无去重、
     # 各出口看到重复记录。★插入点定死在 analyzer 循环结束后、_dedup_endpoints 之前——

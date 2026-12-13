@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+import time
+import weakref
 import zipfile
 from typing import TYPE_CHECKING, Any, Callable, cast
 from copy import deepcopy
@@ -60,6 +63,20 @@ _MAX_SNAPSHOT_TOTAL_BYTES = 64 * 1024 * 1024
 #: 聚合解压预算管真实膨胀工作量，但「快速失败」的条目不耗解压预算——条目数本身无上限，
 #: 仍需一个有界停止条件（正确性不受影响：剩余文件落 worker 惰性兜底）。
 _MAX_BAD_PREREAD_READS = 64
+
+#: Single-APK binary dedup cache limits for SnapshotContext lazy reads.
+_MAX_LAZY_CACHE_MEMBER_BYTES = 32 * 1024 * 1024
+_MAX_LAZY_CACHE_TOTAL_BYTES = 128 * 1024 * 1024
+
+
+def _finalize_snapshot_session(holder: list[Any]) -> None:
+    session = holder[0]
+    holder[0] = None
+    if session is not None:
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001 - finalizer must never raise
+            logger.debug("Ignoring session close error in SnapshotContext finalizer", exc_info=True)
 
 
 class SnapshotContext:
@@ -159,8 +176,56 @@ class SnapshotContext:
         self._worker_declared_sizes: dict[str, int] | None = (
             dict(declared_sizes) if declared_sizes is not None else None
         )
+        # Persistent isolated read session & single-APK binary dedup cache (never pickled).
+        self._init_runtime_session_state()
 
-    # ---- pickle：排除不可 pickle 的 APK 句柄；隔离模式保留已传入的声明大小表 ----
+    def _init_runtime_session_state(self) -> None:
+        self._read_session: Any = None
+        self._session_lock = threading.Lock()
+        self._session_holder: list[Any] = [None]
+        self._lazy_cache: dict[str, bytes] = {}
+        self._lazy_cache_spans: dict[str, tuple[int, int, int, tuple[bytes, ...]]] = {}
+        self._lazy_overhead: dict[str, int] = {}
+        self._lazy_cache_bytes: int = 0
+        self._lazy_stat_sig: tuple[int, int, int, int] | None = None
+        self._last_session_cleanup_diagnostic: str | None = None
+        weakref.finalize(self, _finalize_snapshot_session, self._session_holder)
+
+    def _latch_unverified_tree_cleanup(self, diagnostic: str | None = None) -> None:
+        """Permanently record unverified worker-tree cleanup on this snapshot's receipt."""
+        diag = diagnostic or "worker_tree_unverified"
+        self._last_session_cleanup_diagnostic = diag
+        if isinstance(self.parser_execution, dict):
+            self.parser_execution["termination_complete"] = False
+            self.parser_execution["tree_cleanup_complete"] = False
+
+    def close_read_session(self) -> None:
+        """Deterministically close the active ParserReadSession if open."""
+        lock = getattr(self, "_session_lock", None)
+        if lock is None:
+            return
+        with lock:
+            session = getattr(self, "_read_session", None)
+            self._read_session = None
+            holder = getattr(self, "_session_holder", None)
+            if isinstance(holder, list) and holder:
+                holder[0] = None
+        if session is not None:
+            terminated = session.close()
+            if terminated is False:
+                diag = (
+                    getattr(session, "last_cleanup_diagnostic", None)
+                    or "worker_tree_unverified"
+                )
+                self._latch_unverified_tree_cleanup(diag)
+                self.file_read_ledger.request("<parser_session>")
+                self.file_read_ledger.record_failure(
+                    "<parser_session>",
+                    "parser_worker_failed",
+                    diagnostic=diag,
+                )
+
+    # ---- pickle：排除不可 pickle 的 APK 句柄、锁、持久会话与运行时缓存 ----
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
         state["_worker_apk"] = None
@@ -168,7 +233,23 @@ class SnapshotContext:
             dict(self.declared_sizes) if self.declared_sizes is not None else None
         )
         state["_dex_scan_index"] = None
+        for transient in (
+            "_read_session",
+            "_session_lock",
+            "_session_holder",
+            "_lazy_cache",
+            "_lazy_cache_spans",
+            "_lazy_overhead",
+            "_lazy_cache_bytes",
+            "_lazy_stat_sig",
+            "_last_session_cleanup_diagnostic",
+        ):
+            state.pop(transient, None)
         return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self._init_runtime_session_state()
 
     # ---- AnalysisContext 协议方法 ----
     def permissions(self) -> list[str]:
@@ -271,20 +352,167 @@ class SnapshotContext:
             return None
         if self.parser_limits is not None:
             from fxapk.core.parser_limits import ParserLimits
-            from fxapk.core.parser_worker import run_parser_read
+            from fxapk.core.parser_worker import (
+                ParserReadSession,
+                _charge_child_decode_work,
+                _check_apk_fresh,
+                _use_persistent_session,
+                run_parser_read,
+            )
+
+            limits_obj = ParserLimits(**self.parser_limits)
+            max_member_bytes = (
+                None if member is None or _is_dex_entry_name(path) else member.limit
+            )
+            if _use_persistent_session():
+                deadline = time.monotonic() + limits_obj.timeout_sec
+                with self._session_lock:
+                    cached = self._lazy_cache.get(path)
+                    cached_span = self._lazy_cache_spans.get(path)
+                    cached_overhead = self._lazy_overhead.get(path, 0)
+                    cached_sig = self._lazy_stat_sig
+                if cached is not None and cached_sig is not None:
+                    # For >4 MiB APKs, require verified member-span chunk digests before trusting cache.
+                    span_fresh_ok = cached_sig[2] <= 4 * 1024 * 1024 or cached_span is not None
+                    if span_fresh_ok and _check_apk_fresh(
+                        self.apk_path,
+                        cached_sig,
+                        self.sample_sha256,
+                        span_check=cached_span,
+                    ):
+                        if (
+                            max_member_bytes is not None
+                            and len(cached) + cached_overhead > max_member_bytes
+                        ):
+                            assert member is not None
+                            member.hit = True
+                            return None
+                        if budget is not None and not budget.admit(
+                            cached, len(cached) + cached_overhead
+                        ):
+                            self.file_read_ledger.record_failure(path, "decompression_budget")
+                            return None
+                        return cached
+                    with self._session_lock:
+                        self._lazy_cache.clear()
+                        self._lazy_cache_spans.clear()
+                        self._lazy_overhead.clear()
+                        self._lazy_cache_bytes = 0
+                        self._lazy_stat_sig = None
+                    self.close_read_session()
+                    self.file_read_ledger.record_failure(path, "parser_input_changed")
+                    return None
+
+                data: bytes | None = None
+                reason: str | None = None
+                diagnostic: str | None = None
+                decode_bytes = 0
+                try:
+                    with self._session_lock:
+                        session = self._read_session
+                        if session is None or not session.is_alive():
+                            session = ParserReadSession(
+                                apk_path=self.apk_path,
+                                expected_sha256=self.sample_sha256,
+                                declared_sizes=self.declared_sizes or {},
+                                limits=limits_obj,
+                                deadline=deadline,
+                            )
+                            if session.startup_error_reason is not None or not session.is_alive():
+                                self._read_session = None
+                                self._session_holder[0] = None
+                                reason = session.startup_error_reason or "parser_worker_failed"
+                                diagnostic = getattr(session, "startup_diagnostic", None)
+                                if (
+                                    diagnostic == "worker_tree_unverified"
+                                    or getattr(session, "termination_complete", None) is False
+                                ):
+                                    self._latch_unverified_tree_cleanup(diagnostic)
+                                session = None
+                            else:
+                                self._read_session = session
+                                self._session_holder[0] = session
+                    if session is not None:
+                        data, reason, diagnostic, decode_bytes = session.read_file(
+                            path, max_bytes=max_member_bytes, deadline=deadline
+                        )
+                        member_span = getattr(session, "last_member_span", None)
+                        if (
+                            diagnostic == "worker_tree_unverified"
+                            or getattr(session, "termination_complete", None) is False
+                            or getattr(session, "last_cleanup_diagnostic", None)
+                            == "worker_tree_unverified"
+                        ):
+                            self._latch_unverified_tree_cleanup(
+                                diagnostic or getattr(session, "last_cleanup_diagnostic", None)
+                            )
+                        if not session.is_alive():
+                            with self._session_lock:
+                                if self._read_session is session:
+                                    self._read_session = None
+                                    self._session_holder[0] = None
+                        elif (
+                            data is not None
+                            and session.stat_sig is not None
+                            and len(data) <= _MAX_LAZY_CACHE_MEMBER_BYTES
+                            and (
+                                session.stat_sig[2] <= 4 * 1024 * 1024
+                                or member_span is not None
+                            )
+                        ):
+                            with self._session_lock:
+                                if (
+                                    path not in self._lazy_cache
+                                    and self._lazy_cache_bytes + len(data)
+                                    <= _MAX_LAZY_CACHE_TOTAL_BYTES
+                                ):
+                                    self._lazy_stat_sig = session.stat_sig
+                                    self._lazy_cache[path] = data
+                                    if member_span is not None:
+                                        self._lazy_cache_spans[path] = member_span
+                                    self._lazy_cache_bytes += len(data)
+                                    extra = max(0, decode_bytes - len(data))
+                                    if extra:
+                                        self._lazy_overhead[path] = extra
+                except Exception:  # noqa: BLE001 — isolated read failures become explicit ledger gaps
+                    logger.exception("snapshot isolated read session failed: %s", path)
+                    self.close_read_session()
+                    data, reason, diagnostic, decode_bytes = (
+                        None,
+                        "parser_worker_failed",
+                        None,
+                        0,
+                    )
+
+                if not _charge_child_decode_work(path, data, decode_bytes, reason):
+                    self.file_read_ledger.record_failure(path, "decompression_budget")
+                    return None
+                if budget is not None and not budget.admit(data, 0):
+                    self.file_read_ledger.record_failure(path, "decompression_budget")
+                    return None
+                if data is None:
+                    if reason == "member_cap" and member is not None:
+                        member.hit = True  # caller-local: no ledger entry
+                        return None
+                    self.file_read_ledger.record_failure(
+                        path, reason or "unavailable_context", diagnostic=diagnostic
+                    )
+                return data
 
             try:
                 data, reason, diagnostic = run_parser_read(
                     apk_path=self.apk_path,
                     expected_sha256=self.sample_sha256,
                     file_path=path,
-                    limits=ParserLimits(**self.parser_limits),
+                    limits=limits_obj,
                     declared_sizes=self.declared_sizes or {},
-                    max_bytes=None if member is None or _is_dex_entry_name(path) else member.limit,
+                    max_bytes=max_member_bytes,
                 )
             except Exception:  # noqa: BLE001 — isolated read failures become explicit ledger gaps
                 logger.exception("snapshot isolated read worker failed: %s", path)
                 data, reason, diagnostic = None, "parser_worker_failed", None
+            if diagnostic == "worker_tree_unverified":
+                self._latch_unverified_tree_cleanup(diagnostic)
             # The isolated process's own physical limits are independent;
             # caller-side logical bytes still count just like a cache hit.
             if budget is not None and not budget.admit(data, 0):
@@ -398,6 +626,7 @@ class SnapshotContext:
             from androguard.core.apk import APK
 
             from fxapk.core.apk import (
+                _build_streaming_apk,
                 _install_axml_nsmap_shim,
                 _install_bounded_zip_extract_shim,
                 _silence_androguard_logging,
@@ -410,7 +639,7 @@ class SnapshotContext:
             # shim——AXML 投毒净化 + apkInspector 有界解压（zip 炸弹 Level 2）。
             _install_axml_nsmap_shim()
             _install_bounded_zip_extract_shim()
-            self._worker_apk = APK(self.apk_path)
+            self._worker_apk = _build_streaming_apk(self.apk_path, APK)
         except Exception:  # noqa: BLE001 — worker 内重开失败兜底为 None（极罕见非文本读才走到）
             logger.warning(
                 "snapshot worker 重开 APK 失败，非文本 read_file 将返 None", exc_info=True
@@ -427,10 +656,20 @@ _UNIAPP_BOUNDED_TARGET_RE = re.compile(
 )
 
 
-def build_snapshot(ctx: Any) -> SnapshotContext:
+def build_snapshot(ctx: Any, *, max_prefetch_bytes: int | None = None) -> SnapshotContext:
     """把真实 ApkContext 物化成可 pickle 的 SnapshotContext（仅 android/APK 用；预读文本资源）。绝不抛。"""
     if isinstance(ctx, SnapshotContext):
         return ctx
+    snapshot_total_cap = _MAX_SNAPSHOT_TOTAL_BYTES
+    if max_prefetch_bytes is not None:
+        snapshot_total_cap = min(_MAX_SNAPSHOT_TOTAL_BYTES, max(1 * 1024 * 1024, max_prefetch_bytes))
+    else:
+        ctx_limits = getattr(ctx, "parser_limits", None)
+        if isinstance(ctx_limits, dict) and type(ctx_limits.get("max_output_bytes")) is int:
+            snapshot_total_cap = min(
+                _MAX_SNAPSHOT_TOTAL_BYTES,
+                max(1 * 1024 * 1024, (ctx_limits["max_output_bytes"] * 3) // 8),
+            )
     files: dict[str, bytes] = {}
     decode_overhead: dict[str, int] = {}
     ledger = getattr(ctx, "file_read_ledger", None)
@@ -522,7 +761,7 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                 # Captured above under the opt-in cap (or left to capped lazy reads); an
                 # eager generic prefetch would decode it uncapped.
                 continue
-            if total >= _MAX_SNAPSHOT_TOTAL_BYTES or bad_reads >= _MAX_BAD_PREREAD_READS:
+            if total >= snapshot_total_cap or bad_reads >= _MAX_BAD_PREREAD_READS:
                 break
             size_getter = getattr(ctx, "declared_size", None)
             if callable(size_getter):
@@ -531,7 +770,7 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                 except Exception:
                     declared = None
                 if isinstance(declared, int) and declared > min(
-                    _MAX_PREREAD_BYTES, _MAX_SNAPSHOT_TOTAL_BYTES - total,
+                    _MAX_PREREAD_BYTES, snapshot_total_cap - total,
                 ):
                     continue
             try:
@@ -556,11 +795,11 @@ def build_snapshot(ctx: Any) -> SnapshotContext:
                 bad_reads += 1
                 logger.debug("snapshot 跳过超大预读文件（worker 惰性兜底）：%s（%d 字节）", path, len(data))
                 continue
-            if total > _MAX_SNAPSHOT_TOTAL_BYTES:
+            if total > snapshot_total_cap:
                 # 预读累计达总上限：停止预读，剩余文件落 worker 惰性兜底。防恶意样本用多个伪装大文件
                 # 把快照（= worker 内存封顶公式输入）撑大反噬封顶。正确性不受影响（惰性仍可读）。
                 logger.debug(
-                    "snapshot 预读累计达总上限 %d 字节，剩余文件落 worker 惰性兜底", _MAX_SNAPSHOT_TOTAL_BYTES
+                    "snapshot 预读累计达总上限 %d 字节，剩余文件落 worker 惰性兜底", snapshot_total_cap
                 )
                 break
             files[path] = data

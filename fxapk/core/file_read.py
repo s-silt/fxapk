@@ -17,6 +17,7 @@ FILE_READ_FAILURE_REASONS = frozenset({
     "parser_invalid_response",
     "parser_input_changed",
     "parser_memory_limit",
+    "parser_crashed",
 })
 
 

@@ -8,6 +8,7 @@ import sys
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -891,3 +892,1255 @@ def test_cli_writes_parser_failure_sidecar_and_exits_two(
     content = sidecar.read_text(encoding="utf-8")
     assert '"status": "failed"' in content
     assert '"reason": "parser_timeout"' in content
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_reuses_worker_enforces_singleton_and_closes_in_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fxapk.core import pipeline
+
+    apk1 = tmp_path / "reuse1.apk"
+    apk2 = tmp_path / "reuse2.apk"
+    _make_apk(
+        apk1,
+        **{
+            "lib/arm64-v8a/liba.so": b"\x7fELFa",
+            "lib/arm64-v8a/libb.so": b"\x7fELFb",
+            "lib/arm64-v8a/libc.so": b"\x7fELFc",
+        },
+    )
+    _make_apk(apk2, **{"lib/arm64-v8a/libd.so": b"\x7fELFd"})
+
+    limits = _limits()
+    ctx1 = _snapshot(
+        apk1,
+        limits,
+        declared_sizes={
+            "lib/arm64-v8a/liba.so": 5,
+            "lib/arm64-v8a/libb.so": 5,
+            "lib/arm64-v8a/libc.so": 5,
+        },
+    )
+    ctx2 = _snapshot(apk2, limits, declared_sizes={"lib/arm64-v8a/libd.so": 5})
+    try:
+        assert ctx1.read_file("lib/arm64-v8a/liba.so") == b"\x7fELFa"
+        sess1 = ctx1._read_session
+        assert sess1 is not None and sess1.is_alive()
+        assert ctx1.read_file("lib/arm64-v8a/libb.so") == b"\x7fELFb"
+        assert ctx1.read_file("lib/arm64-v8a/libc.so") == b"\x7fELFc"
+        # Same persistent session handled all 3 reads without respawning.
+        assert ctx1._read_session is sess1
+        assert sess1._req_id == 3
+
+        # Opening a session on ctx2 must deterministically close ctx1's active session (max 1 per process).
+        assert ctx2.read_file("lib/arm64-v8a/libd.so") == b"\x7fELFd"
+        assert sess1.closed is True
+        assert ctx2._read_session is not None and ctx2._read_session.is_alive()
+
+        # pipeline._stage_run_analyzers must close_read_session() in its finally block.
+        class _MiniAnalyzer:
+            name = "mini_reader"
+            requires: list[str] = []
+
+            def analyze(self, ctx):
+                assert ctx.read_file("lib/arm64-v8a/libd.so") == b"\x7fELFd"
+                return AnalyzerResult(self.name)
+
+        monkeypatch.setattr(pipeline, "discover_analyzers", lambda: [_MiniAnalyzer()])
+        monkeypatch.setattr(pipeline, "validate_registry_owners", lambda _names: set())
+        state = pipeline._init_pipeline_state(ctx2, AnalysisConfig(online=False))
+        pipeline._stage_run_analyzers(state)
+        assert ctx2._read_session is None
+    finally:
+        ctx1.close_read_session()
+        ctx2.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_timeout_crash_output_limit_and_clean_respawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    apk_path = tmp_path / "respawn.apk"
+    _make_apk(
+        apk_path,
+        **{
+            "assets/one.bin": b"one-payload",
+            "assets/two.bin": b"two-payload",
+            "assets/three.bin": b"three-payload",
+            "assets/four.bin": b"four-payload",
+            "assets/huge.bin": b"Z" * 2048,
+        },
+    )
+    # Tight output limit (512 bytes) allows small members but rejects huge.bin via wire budget.
+    limits = ParserLimits(timeout_sec=30, memory_bytes=2 * 1024**3, max_output_bytes=512)
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={
+            "assets/one.bin": 11,
+            "assets/two.bin": 11,
+            "assets/three.bin": 13,
+            "assets/four.bin": 12,
+            "assets/huge.bin": 2048,
+        },
+    )
+    try:
+        # 1. Cold read starts session 1.
+        assert ctx.read_file("assets/one.bin") == b"one-payload"
+        sess1 = ctx._read_session
+        assert sess1 is not None and sess1.is_alive()
+
+        # 2. Wire output budget rejection affects ONLY huge.bin and leaves session healthy.
+        assert ctx.read_file("assets/huge.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/huge.bin") == "parser_output_limit"
+        assert ctx._read_session is sess1 and sess1.is_alive()
+
+        # 3. Simulated per-request timeout kills session 1, records parser_timeout ONLY for two.bin,
+        #    clears _read_session, and lets three.bin lazily respawn a clean session 2.
+        monkeypatch.setattr(sess1._proc, "recv_line", lambda timeout: ("timeout", None))
+        assert ctx.read_file("assets/two.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/two.bin") == "parser_timeout"
+        assert sess1.closed is True
+        assert ctx._read_session is None
+
+        assert ctx.read_file("assets/three.bin") == b"three-payload"
+        sess2 = ctx._read_session
+        assert sess2 is not None and sess2 is not sess1 and sess2.is_alive()
+
+        # 4. Simulated mid-request worker crash kills session 2, records parser_crashed ONLY for two.bin,
+        #    and reading two.bin again respawns a fresh session 3 that succeeds!
+        def _crash_on_send(_payload: bytes) -> None:
+            sess2._proc.kill_and_reap()
+
+        monkeypatch.setattr(sess2._proc, "send_line", _crash_on_send)
+        assert ctx.read_file("assets/two.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/two.bin") == "parser_crashed"
+        assert ctx._read_session is None
+
+        assert ctx.read_file("assets/two.bin") == b"two-payload"
+        sess3 = ctx._read_session
+        assert sess3 is not None and sess3 is not sess2 and sess3.is_alive()
+
+        # 5. Simulated worker OOM (EOF + detect_oom()=True) kills session 3, records parser_memory_limit
+        #    ONLY for uncached member, clears _read_session, and lets four.bin respawn cleanly.
+        monkeypatch.setattr(sess3._proc, "recv_line", lambda timeout: ("eof", None))
+        monkeypatch.setattr(sess3._proc, "detect_oom", lambda: True)
+        assert ctx.read_file("assets/uncached.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/uncached.bin") == "parser_memory_limit"
+        assert sess3.closed is True
+        assert ctx._read_session is None
+
+        assert ctx.read_file("assets/four.bin") == b"four-payload"
+        sess4 = ctx._read_session
+        assert sess4 is not None and sess4 is not sess3 and sess4.is_alive()
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_and_dedup_cache_reject_same_size_same_tick_file_swap(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    apk_path = tmp_path / "swap_target.apk"
+    _make_apk(
+        apk_path,
+        **{
+            "assets/first.bin": b"AAAA1111",
+            "assets/second.bin": b"BBBB2222",
+        },
+    )
+    orig_bytes = apk_path.read_bytes()
+    orig_st = os.lstat(apk_path)
+
+    limits = _limits()
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={"assets/first.bin": 8, "assets/second.bin": 8},
+    )
+    try:
+        # Populate both live session and _lazy_cache.
+        assert ctx.read_file("assets/first.bin") == b"AAAA1111"
+        assert "assets/first.bin" in ctx._lazy_cache
+
+        # Same-size, same-mtime_ns overwrite on disk (simulates same-tick test swap).
+        mutated = bytearray(orig_bytes)
+        idx = mutated.find(b"AAAA1111")
+        assert idx > 0
+        mutated[idx : idx + 8] = b"ZZZZ9999"
+        apk_path.write_bytes(bytes(mutated))
+        os.utime(apk_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+        # Cached member read must detect mutation via <=4 MiB rehash and reject!
+        assert ctx.read_file("assets/first.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/first.bin") == "parser_input_changed"
+        assert ctx._lazy_cache == {}
+
+        # Uncached member read must also reject via session freshness check!
+        assert ctx.read_file("assets/second.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/second.bin") == "parser_input_changed"
+    finally:
+        ctx.close_read_session()
+
+
+def _forge_same_crc32_bytes(prefix: bytes, target_crc: int) -> bytes:
+    """Append 4 bytes to *prefix* so zlib.crc32(result) matches *target_crc*."""
+    import struct
+    import zlib
+
+    poly = 0xEDB88320
+    crc = zlib.crc32(prefix) & 0xFFFFFFFF
+    want = target_crc & 0xFFFFFFFF
+    cur = want ^ 0xFFFFFFFF
+    for _ in range(32):
+        if cur & 0x80000000:
+            cur = ((cur << 1) & 0xFFFFFFFF) ^ 0xDB710641
+        else:
+            cur = (cur << 1) & 0xFFFFFFFF
+    patch = struct.pack("<I", (cur ^ (crc ^ 0xFFFFFFFF)) & 0xFFFFFFFF)
+    out = prefix + patch
+    assert (zlib.crc32(out) & 0xFFFFFFFF) == want
+    _ = poly
+    return out
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_over_4mib_same_size_preserved_mtime_overwrite_rejected(
+    tmp_path: Path,
+) -> None:
+    """VULN-1A: >4 MiB in-place overwrite with preserved mtime & same CRC32 fails closed."""
+    import os
+    import zlib
+
+    apk_path = tmp_path / "large_over_4mib.apk"
+    orig = b"ORIGINAL_SECRET_1234____"
+    tamp = _forge_same_crc32_bytes(b"TAMPERED_EVIL___9999", zlib.crc32(orig))
+    assert len(orig) == len(tamp)
+    filler = b"F" * (4 * 1024 * 1024 + 200_000)
+    _make_apk(
+        apk_path,
+        **{
+            "assets/first.bin": b"FIRST",
+            "assets/pad.bin": filler,
+            "assets/target.bin": orig,
+        },
+    )
+    raw = apk_path.read_bytes()
+    assert len(raw) > 4 * 1024 * 1024
+    idx = raw.index(orig)
+    st_before = os.lstat(apk_path)
+
+    limits = _limits()
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={
+            "assets/first.bin": 5,
+            "assets/pad.bin": len(filler),
+            "assets/target.bin": len(orig),
+        },
+    )
+    try:
+        assert ctx.read_file("assets/first.bin") == b"FIRST"
+        with open(apk_path, "r+b") as wf:
+            wf.seek(idx)
+            wf.write(tamp)
+        os.utime(apk_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+        assert ctx.read_file("assets/target.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/target.bin") == "parser_input_changed"
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_fd1_stdout_pollution_isolated_from_protocol(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VULN-1B: Direct OS fd-1 writes inside session worker do not corrupt JSON-lines protocol."""
+    from fxapk.core.proctree import OwnedProcessSession
+
+    apk_path = tmp_path / "fd1_pollute.apk"
+    _make_apk(apk_path, **{"assets/ok.bin": b"CLEAN_PAYLOAD"})
+    digest = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+    limits = _limits()
+
+    wrapper = (
+        "import os, sys\n"
+        "from fxapk.core import parser_worker as pw\n"
+        "orig = pw._session_extract_member\n"
+        "def noisy(*a, **kw):\n"
+        "    os.write(1, b'CLIB_STRAY_STDOUT_LINE\\n')\n"
+        "    return orig(*a, **kw)\n"
+        "pw._session_extract_member = noisy\n"
+        "raise SystemExit(pw._run_session_worker(sys.argv[1]))\n"
+    )
+    orig_start = OwnedProcessSession.start
+
+    def _patched_start(cls: object, cmd: list[str], **kwargs: object) -> OwnedProcessSession:
+        return orig_start([sys.executable, "-c", wrapper, cmd[-1]], **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(OwnedProcessSession, "start", classmethod(_patched_start))
+    sess = parser_worker.ParserReadSession(
+        apk_path=str(apk_path),
+        expected_sha256=digest,
+        declared_sizes={"assets/ok.bin": len(b"CLEAN_PAYLOAD")},
+        limits=limits,
+    )
+    try:
+        assert sess.is_alive()
+        data, reason, _diag, _dec = sess.read_file("assets/ok.bin")
+        assert data == b"CLEAN_PAYLOAD" and reason is None
+    finally:
+        sess.close()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_rejects_non_member_filename_hijack_without_unlinking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VULN-1C: Rogue worker returning 'startup.json' is rejected without reading or unlinking it."""
+    apk_path = tmp_path / "hijack.apk"
+    _make_apk(apk_path, **{"assets/a.bin": b"AAA"})
+    digest = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+    limits = _limits()
+
+    sess = parser_worker.ParserReadSession(
+        apk_path=str(apk_path),
+        expected_sha256=digest,
+        declared_sizes={"assets/a.bin": 3},
+        limits=limits,
+    )
+    try:
+        assert sess.is_alive()
+        startup_file = Path(sess._temp_dir.name) / "startup.json"
+        assert startup_file.is_file()
+        startup_size = startup_file.stat().st_size
+
+        forged = json.dumps({
+            "version": parser_worker.IPC_VERSION,
+            "kind": "read_file",
+            "req_id": 1,
+            "file_name": "startup.json",
+            "size": startup_size,
+            "failure_reason": None,
+            "decode_bytes": startup_size,
+            "parser_limits": limits.to_dict(),
+        }).encode("utf-8")
+        monkeypatch.setattr(sess._proc, "send_line", lambda _p: None)
+        monkeypatch.setattr(sess._proc, "recv_line", lambda timeout: ("line", forged))
+
+        data, reason, _diag, _dec = sess.read_file("assets/a.bin")
+        assert data is None and reason == "parser_invalid_response"
+        assert sess.closed is True
+    finally:
+        sess.close()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_error_frame_validates_req_id_and_charges_decode_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VULN-1D: parser_output_limit propagates real decode_bytes and rejects mismatched req_id."""
+    apk_path = tmp_path / "err_frame.apk"
+    _make_apk(apk_path, **{"assets/big.bin": b"B" * 4096, "assets/small.bin": b"S" * 16})
+    limits = ParserLimits(timeout_sec=30, memory_bytes=512 * 1024 * 1024, max_output_bytes=512)
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={"assets/big.bin": 4096, "assets/small.bin": 16},
+    )
+    try:
+        with apk_module._analyzer_file_read_scope():
+            budget = apk_module._ANALYZER_RESOURCE_BUDGET.get()
+            assert budget is not None
+            assert ctx.read_file("assets/big.bin") is None
+            assert ctx.file_read_ledger.failure_for("assets/big.bin") == "parser_output_limit"
+            assert budget.decode_bytes >= 4096
+
+        sess = ctx._read_session
+        assert sess is not None and sess.is_alive()
+        bad_err = json.dumps({
+            "version": parser_worker.IPC_VERSION,
+            "kind": "error",
+            "req_id": 99999,
+            "reason": "parser_output_limit",
+            "message": "forged",
+            "decode_bytes": 0,
+        }).encode("utf-8")
+        monkeypatch.setattr(sess._proc, "send_line", lambda _p: None)
+        monkeypatch.setattr(sess._proc, "recv_line", lambda timeout: ("line", bad_err))
+        _d, reason, _diag, _dec = sess.read_file("assets/small.bin")
+        assert reason == "parser_invalid_response" and sess.closed
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_concurrent_startup_keeps_at_most_one_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """VULN-1F + Round-3 #12 [P2]: Concurrent ParserReadSession init serializes startup so peak live workers == 1."""
+    import threading
+
+    from fxapk.core.proctree import OwnedProcessSession
+
+    apk_a = tmp_path / "conc_a.apk"
+    apk_b = tmp_path / "conc_b.apk"
+    _make_apk(apk_a, **{"assets/a.bin": b"A"})
+    _make_apk(apk_b, **{"assets/b.bin": b"B"})
+    dig_a = hashlib.sha256(apk_a.read_bytes()).hexdigest()
+    dig_b = hashlib.sha256(apk_b.read_bytes()).hexdigest()
+    limits = _limits()
+
+    barrier = threading.Barrier(2, timeout=10.0)
+    count_lock = threading.Lock()
+    live_procs: set[int] = set()
+    peak_live = 0
+    orig_start = OwnedProcessSession.start
+
+    def _tracking_start(cls: object, cmd: list[str], **kwargs: object) -> OwnedProcessSession:
+        nonlocal peak_live
+        proc = orig_start(cmd, **kwargs)  # type: ignore[arg-type]
+        proc_id = id(proc)
+        with count_lock:
+            live_procs.add(proc_id)
+            peak_live = max(peak_live, len(live_procs))
+        orig_close = proc.close_graceful
+        orig_kill = proc.kill_and_reap
+
+        def _wrapped_close(timeout: float = 2.0) -> bool:
+            res = orig_close(timeout=timeout)
+            with count_lock:
+                live_procs.discard(proc_id)
+            return res
+
+        def _wrapped_kill() -> bool:
+            res = orig_kill()
+            with count_lock:
+                live_procs.discard(proc_id)
+            return res
+
+        proc.close_graceful = _wrapped_close  # type: ignore[method-assign]
+        proc.kill_and_reap = _wrapped_kill  # type: ignore[method-assign]
+        return proc
+
+    monkeypatch.setattr(OwnedProcessSession, "start", classmethod(_tracking_start))
+    sessions: list[parser_worker.ParserReadSession] = []
+    errors: list[BaseException] = []
+
+    def _worker(path: Path, digest: str) -> None:
+        try:
+            barrier.wait()
+            sessions.append(
+                parser_worker.ParserReadSession(
+                    apk_path=str(path),
+                    expected_sha256=digest,
+                    declared_sizes={},
+                    limits=limits,
+                )
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=(apk_a, dig_a))
+    t2 = threading.Thread(target=_worker, args=(apk_b, dig_b))
+    t1.start()
+    t2.start()
+    t1.join(timeout=20.0)
+    t2.join(timeout=20.0)
+    try:
+        assert not errors
+        assert len(sessions) == 2
+        assert peak_live == 1, f"Peak live persistent workers was {peak_live}, expected 1"
+        assert sum(1 for s in sessions if s.is_alive()) <= 1
+    finally:
+        for s in sessions:
+            s.close()
+        parser_worker.close_active_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_large_apk_cache_hit_detects_inplace_overwrite_with_restored_mtime(
+    tmp_path: Path,
+) -> None:
+    """Finding #2 [P1]: >4 MiB _lazy_cache hits verify member chunk hashes and detect same-mtime overwrite."""
+    import os
+    import zlib
+
+    apk_path = tmp_path / "cache_5mib.apk"
+    orig = b"ORIGINAL_CACHED_TARGET__"
+    tamp = _forge_same_crc32_bytes(b"TAMPERED_CACHED_EVIL", zlib.crc32(orig))
+    assert len(orig) == len(tamp)
+    pad = b"P" * (4 * 1024 * 1024 + 512 * 1024)
+    _make_apk(
+        apk_path,
+        **{
+            "assets/pad.bin": pad,
+            "assets/target.bin": orig,
+        },
+    )
+    raw = apk_path.read_bytes()
+    assert len(raw) > 4 * 1024 * 1024
+    idx = raw.index(orig)
+    st_before = os.lstat(apk_path)
+
+    limits = _limits()
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={"assets/pad.bin": len(pad), "assets/target.bin": len(orig)},
+    )
+    try:
+        assert ctx.read_file("assets/target.bin") == orig
+        assert "assets/target.bin" in ctx._lazy_cache
+        assert "assets/target.bin" in ctx._lazy_cache_spans
+
+        # Same-size, same-CRC32, restored-mtime in-place overwrite on >4 MiB APK.
+        with open(apk_path, "r+b") as wf:
+            wf.seek(idx)
+            wf.write(tamp)
+        os.utime(apk_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+        # Cached read MUST verify member chunk hashes and fail closed with parser_input_changed.
+        assert ctx.read_file("assets/target.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/target.bin") == "parser_input_changed"
+        assert ctx._lazy_cache == {}
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_persistent_session_releases_previous_large_member_between_requests(
+    tmp_path: Path,
+) -> None:
+    """Finding #8 [P2]: Consecutive large reads in one session release prior payload before decoding next."""
+    import zipfile
+
+    apk_path = tmp_path / "two_32m.apk"
+    big_a = b"A" * (32 * 1024 * 1024)
+    big_b = b"B" * (32 * 1024 * 1024)
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("AndroidManifest.xml", b'<manifest package="com.example.mem"/>')
+        zf.writestr("assets/big_a.bin", big_a)
+        zf.writestr("assets/big_b.bin", big_b)
+
+    limits = ParserLimits(
+        timeout_sec=30,
+        memory_bytes=128 * 1024 * 1024,
+        max_output_bytes=64 * 1024 * 1024,
+    )
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={"assets/big_a.bin": len(big_a), "assets/big_b.bin": len(big_b)},
+    )
+    try:
+        got_a = ctx.read_file("assets/big_a.bin")
+        assert got_a is not None and len(got_a) == len(big_a)
+        del got_a
+        sess = ctx._read_session
+        assert sess is not None and sess.is_alive()
+
+        got_b = ctx.read_file("assets/big_b.bin")
+        assert got_b is not None and len(got_b) == len(big_b)
+        assert ctx._read_session is sess
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_pool_run_cleans_up_persistent_session_temp_dirs_even_on_terminate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #10 [P2]: _run_pool leaves zero fxapk-session-* / fxapk-pool-sessions-* temp dirs."""
+    import tempfile
+
+    from fxapk.core import parallel
+
+    apk_path = tmp_path / "pool_cleanup.apk"
+    _make_apk(apk_path, **{"lib/arm64-v8a/libpool.so": b"\x7fELFpool-bytes"})
+    limits = _limits()
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={"lib/arm64-v8a/libpool.so": len(b"\x7fELFpool-bytes")},
+    )
+    ctx._file_list = ["lib/arm64-v8a/libpool.so"]
+    ctx._native_libs = ["lib/arm64-v8a/libpool.so"]
+
+    isolated_tmp = tmp_path / "isolated_tmp"
+    isolated_tmp.mkdir()
+    monkeypatch.setenv("TMP", str(isolated_tmp))
+    monkeypatch.setenv("TEMP", str(isolated_tmp))
+    monkeypatch.setenv("TMPDIR", str(isolated_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+
+    rows = parallel._run_pool(ctx, ["native_obfuscation", "re_toolkit"], workers=2)
+    assert len(rows) == 2
+
+    assert list(isolated_tmp.glob("fxapk-session-*")) == []
+    assert list(isolated_tmp.glob("fxapk-pool-sessions-*")) == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_cold_lazy_read_enforces_single_monotonic_deadline_across_startup_send_recv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #12 [P2]: Cold read shares ONE monotonic deadline across startup, send, and receive."""
+    import time
+
+    apk_path = tmp_path / "single_deadline.apk"
+    _make_apk(apk_path, **{"assets/slow.bin": b"SLOW_DATA"})
+    limits = ParserLimits(timeout_sec=1, memory_bytes=512 * 1024 * 1024)
+    ctx = _snapshot(apk_path, limits, declared_sizes={"assets/slow.bin": 9})
+
+    orig_init = parser_worker.ParserReadSession.__init__
+    observed_send_start: list[float] = []
+    observed_recv_timeouts: list[float] = []
+
+    def _slow_init(self: object, *args: object, **kwargs: object) -> None:
+        time.sleep(0.55)
+        orig_init(self, *args, **kwargs)  # type: ignore[arg-type]
+        proc = getattr(self, "_proc", None)
+        if proc is not None:
+            orig_recv = proc.recv_line
+
+            def _blocking_send(_payload: bytes) -> None:
+                observed_send_start.append(time.monotonic())
+                time.sleep(2.0)
+
+            def _tracking_recv(timeout: float) -> tuple[str, bytes | None]:
+                observed_recv_timeouts.append(timeout)
+                return orig_recv(timeout)
+
+            proc.send_line = _blocking_send
+            proc.recv_line = _tracking_recv
+
+    monkeypatch.setattr(parser_worker.ParserReadSession, "__init__", _slow_init)
+    t0 = time.monotonic()
+    try:
+        assert ctx.read_file("assets/slow.bin") is None
+        elapsed = time.monotonic() - t0
+        assert ctx.file_read_ledger.failure_for("assets/slow.bin") == "parser_timeout"
+        # Single 1s deadline (plus small process kill overhead), never 2x timeout or infinite send block.
+        assert elapsed < 1.85, f"Cold read exceeded single 1s monotonic deadline ({elapsed:.2f}s)"
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_unverified_session_cleanup_surfaces_worker_tree_unverified_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finding #13 [P2]: Unverified kill_and_reap / close_graceful records worker_tree_unverified."""
+    apk_path = tmp_path / "cleanup_diag.apk"
+    _make_apk(apk_path, **{"assets/a.bin": b"AAA", "assets/b.bin": b"BBB"})
+    limits = _limits()
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={"assets/a.bin": 3, "assets/b.bin": 3},
+    )
+    try:
+        # Case A: Timeout whose kill_and_reap() returns False -> parser_worker_failed + worker_tree_unverified.
+        assert ctx.read_file("assets/a.bin") == b"AAA"
+        sess1 = ctx._read_session
+        assert sess1 is not None and sess1.is_alive()
+        proc1 = sess1._proc
+        orig_kill = proc1.kill_and_reap
+
+        def _unverified_kill() -> bool:
+            orig_kill()
+            proc1.termination_complete = False
+            return False
+
+        monkeypatch.setattr(proc1, "recv_line", lambda timeout: ("timeout", None))
+        monkeypatch.setattr(proc1, "kill_and_reap", _unverified_kill)
+        ctx.file_read_ledger.begin_scope()
+        assert ctx.read_file("assets/b.bin") is None
+        gaps = ctx.file_read_ledger.end_scope("test_analyzer")
+        assert gaps == [
+            {
+                "path": "assets/b.bin",
+                "source": "test_analyzer",
+                "reason": "parser_worker_failed",
+                "diagnostic": "worker_tree_unverified",
+            }
+        ]
+
+        # Case B: close_read_session() when close_graceful() returns False -> receipt + ledger gap.
+        assert ctx.read_file("assets/b.bin") == b"BBB"
+        sess2 = ctx._read_session
+        assert sess2 is not None and sess2.is_alive()
+        proc2 = sess2._proc
+        orig_close = proc2.close_graceful
+
+        def _unverified_close(timeout: float = 2.0) -> bool:
+            orig_close(timeout=timeout)
+            proc2.termination_complete = False
+            return False
+
+        monkeypatch.setattr(proc2, "close_graceful", _unverified_close)
+        ctx.file_read_ledger.begin_scope()
+        ctx.close_read_session()
+        close_gaps = ctx.file_read_ledger.end_scope("test_analyzer")
+        assert ctx.parser_execution.get("tree_cleanup_complete") is False
+        assert ctx.parser_execution.get("termination_complete") is False
+        assert close_gaps == [
+            {
+                "path": "<parser_session>",
+                "source": "test_analyzer",
+                "reason": "parser_worker_failed",
+                "diagnostic": "worker_tree_unverified",
+            }
+        ]
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_r3_3_force_reap_terminates_worker_before_closing_blocked_stdin() -> None:
+    """Round-3 Finding #3 [P1]: kill_and_reap & close_graceful do not hang when a writer thread holds stdin lock."""
+    import threading
+    import time
+
+    from fxapk.core.proctree import OwnedProcessSession
+
+    big_payload = b"X" * (4 * 1024 * 1024) + b"\n"
+
+    # Case A: kill_and_reap while writer thread is blocked on a full stdin pipe.
+    sess_kill = OwnedProcessSession.start(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        memory_bytes=256 * 1024 * 1024,
+        max_processes=2,
+        max_line_bytes=4096,
+        max_stderr_bytes=4096,
+    )
+    t_kill = threading.Thread(target=lambda: _swallow_send(sess_kill, big_payload), daemon=True)
+    t_kill.start()
+    time.sleep(0.25)
+    t0 = time.monotonic()
+    terminated = sess_kill.kill_and_reap()
+    elapsed = time.monotonic() - t0
+    assert terminated is True
+    assert elapsed < 4.0, f"kill_and_reap blocked on stdin lock ({elapsed:.2f}s)"
+    t_kill.join(timeout=2.0)
+
+    # Case B: close_graceful while writer thread is blocked on a full stdin pipe.
+    sess_grace = OwnedProcessSession.start(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        memory_bytes=256 * 1024 * 1024,
+        max_processes=2,
+        max_line_bytes=4096,
+        max_stderr_bytes=4096,
+    )
+    t_grace = threading.Thread(target=lambda: _swallow_send(sess_grace, big_payload), daemon=True)
+    t_grace.start()
+    time.sleep(0.25)
+    t1 = time.monotonic()
+    terminated_g = sess_grace.close_graceful(timeout=0.3)
+    elapsed_g = time.monotonic() - t1
+    assert terminated_g is True
+    assert elapsed_g < 4.0, f"close_graceful blocked on stdin lock ({elapsed_g:.2f}s)"
+    t_grace.join(timeout=2.0)
+
+
+def _swallow_send(sess: Any, payload: bytes) -> None:
+    try:
+        sess.send_line(payload)
+    except (OSError, ValueError):
+        return
+
+
+def test_r3_7_pool_worker_unverified_session_cleanup_propagates_to_parent_and_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-3 Finding #7 [P1]: Unverified session cleanup in pool worker surfaces in input_gaps and parent meta."""
+    from fxapk.core import pipeline
+
+    apk_path = tmp_path / "cleanup_prop.apk"
+    _make_apk(apk_path, **{"assets/item.bin": b"DATA"})
+    limits = _limits()
+
+    class _FakeUnverifiedSession:
+        last_cleanup_diagnostic = "worker_tree_unverified"
+
+        def close(self) -> bool:
+            return False
+
+    class _SessionOpeningAnalyzer:
+        name = "session_opener"
+        requires: list[str] = []
+
+        def analyze(self, ctx: Any) -> AnalyzerResult:
+            ctx._read_session = _FakeUnverifiedSession()
+            return AnalyzerResult(self.name)
+
+    # 1. Pool worker path: _worker_analyze closes session BEFORE end_scope() so input_gaps captures it.
+    worker_ctx = _snapshot(apk_path, limits)
+    analyzer = _SessionOpeningAnalyzer()
+    monkeypatch.setitem(parallel._WORKER_STATE, "snapshot", worker_ctx)
+    monkeypatch.setitem(parallel._WORKER_STATE, "analyzers", {analyzer.name: analyzer})
+    worker_row = parallel._worker_analyze(analyzer.name)
+    assert worker_row[2] is None
+    assert worker_row[1].input_gaps == [
+        {
+            "path": "<parser_session>",
+            "source": "session_opener",
+            "reason": "parser_worker_failed",
+            "diagnostic": "worker_tree_unverified",
+        }
+    ]
+
+    # 2. Parent pipeline receiving worker_row via parallel path mirrors parser_execution & file_read_visibility.
+    parent_parallel = _snapshot(apk_path, limits)
+    monkeypatch.setattr(pipeline, "discover_analyzers", lambda: [analyzer])
+    monkeypatch.setattr(pipeline, "validate_registry_owners", lambda _n: set())
+    monkeypatch.setattr(parallel, "_should_parallelize", lambda _c, _e: True)
+    monkeypatch.setattr(parallel, "_analyze_parallel", lambda _c, _e: [worker_row])
+    p_state = pipeline._init_pipeline_state(parent_parallel, AnalysisConfig(online=False))
+    pipeline._stage_run_analyzers(p_state)
+    pipeline._stage_degradation_flags(p_state)
+    assert p_state.meta["parser_execution"]["termination_complete"] is False
+    assert p_state.meta["parser_execution"]["tree_cleanup_complete"] is False
+    assert any(
+        g["path"] == "<parser_session>"
+        and g["reason"] == "parser_worker_failed"
+        and g.get("diagnostic") == "worker_tree_unverified"
+        for g in p_state.meta.get("file_read_visibility", [])
+    )
+
+    # 3. Serial pipeline path with unverified session close surfaces matching parser_execution & file_read_visibility.
+    parent_serial = _snapshot(apk_path, limits)
+    monkeypatch.setattr(parallel, "_should_parallelize", lambda _c, _e: False)
+    s_state = pipeline._init_pipeline_state(parent_serial, AnalysisConfig(online=False))
+    pipeline._stage_run_analyzers(s_state)
+    pipeline._stage_degradation_flags(s_state)
+    assert s_state.meta["parser_execution"]["termination_complete"] is False
+    assert s_state.meta["parser_execution"]["tree_cleanup_complete"] is False
+    assert any(
+        g["path"] == "<parser_session>"
+        and g["reason"] == "parser_worker_failed"
+        and g.get("diagnostic") == "worker_tree_unverified"
+        for g in s_state.meta.get("file_read_visibility", [])
+    )
+
+
+def test_r3_11_posix_detect_oom_does_not_classify_bare_sigkill_as_oom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-3 Finding #11 [P2]: Bare POSIX SIGKILL is not OOM; positive MemoryError stderr is OOM."""
+    from fxapk.core import proctree
+
+    monkeypatch.setattr(proctree.sys, "platform", "linux")
+
+    sess_sigkill = object.__new__(proctree.OwnedProcessSession)
+    sess_sigkill._proc = SimpleNamespace(poll=lambda: -9)
+    sess_sigkill._job = None
+    sess_sigkill._memory_bytes = 256 * 1024 * 1024
+    sess_sigkill._pipes = SimpleNamespace(stderr_text=lambda: "")
+    assert sess_sigkill.detect_oom() is False
+
+    sess_memerr = object.__new__(proctree.OwnedProcessSession)
+    sess_memerr._proc = SimpleNamespace(poll=lambda: 1)
+    sess_memerr._job = None
+    sess_memerr._memory_bytes = 256 * 1024 * 1024
+    sess_memerr._pipes = SimpleNamespace(stderr_text=lambda: "Traceback:\nMemoryError\n")
+    assert sess_memerr.detect_oom() is True
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows venv redirector __PYVENV_LAUNCHER__")
+def test_pr391_windows_venv_launcher_inheritance_for_isolated_load_and_session(
+    tmp_path: Path,
+) -> None:
+    """PR #391 Devin BUG #1: Bypassed Windows venv sets __PYVENV_LAUNCHER__ for isolated load & session."""
+    import os
+    import site
+    import subprocess
+
+    from tests.test_axml_stream import _build_string_pool, _end_elem, _start_elem, _wrap_axml
+    from fxapk.core.axml_stream import AXML_NO_INDEX
+
+    fresh_venv = tmp_path / "fresh_venv"
+    base_exe = getattr(sys, "_base_executable", None) or sys.executable
+    subprocess.run(
+        [base_exe, "-m", "venv", "--without-pip", str(fresh_venv)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    venv_python = fresh_venv / "Scripts" / "python.exe"
+    assert venv_python.is_file()
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    pth_lines = [repo_root]
+    for sp_dir in [*site.getsitepackages(), *sys.path]:
+        if (
+            sp_dir
+            and os.path.isdir(sp_dir)
+            and ("site-packages" in sp_dir or "dist-packages" in sp_dir)
+            and sp_dir not in pth_lines
+        ):
+            pth_lines.append(sp_dir)
+    user_sp = site.getusersitepackages()
+    if isinstance(user_sp, str) and os.path.isdir(user_sp) and user_sp not in pth_lines:
+        pth_lines.append(user_sp)
+    (fresh_venv / "Lib" / "site-packages" / "00_pr391_test.pth").write_text(
+        "\n".join(pth_lines) + "\n", encoding="utf-8"
+    )
+
+    sp = _build_string_pool(["manifest", "package", "com.example.venvinherit"])
+    axml = _wrap_axml(sp + _start_elem(0, [(AXML_NO_INDEX, 1, 2, 0x03, 2)]) + _end_elem(0))
+    apk_path = tmp_path / "venv_sample.apk"
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xml", axml)
+        zf.writestr("lib/arm64-v8a/libvenv.so", b"\x7fELFvenv-ok")
+
+    driver = tmp_path / "run_in_venv.py"
+    driver.write_text(
+        "import os, sys\n"
+        "from fxapk.core.apk import load_apk\n"
+        "from fxapk.core.models import AnalysisConfig\n"
+        "from fxapk.core.proctree import run_owned\n"
+        "r_non = run_owned([sys._base_executable, '-c', \"import os, sys; print(sys.prefix); print('__PYVENV_LAUNCHER__' in os.environ)\"], timeout=15)\n"
+        "assert r_non.returncode == 0, r_non\n"
+        "non_lines = [ln.strip() for ln in r_non.stdout.strip().splitlines()]\n"
+        "assert os.path.normcase(non_lines[0]) == os.path.normcase(sys.base_prefix), non_lines\n"
+        "assert non_lines[1] == 'False', f'non-bypassed leaked launcher: {non_lines}'\n"
+        "r_byp = run_owned([sys.executable, '-I', '-c', \"import sys; print(sys.prefix); print(sys.executable)\"], timeout=15)\n"
+        "assert r_byp.returncode == 0, r_byp\n"
+        "byp_lines = [ln.strip() for ln in r_byp.stdout.strip().splitlines()]\n"
+        "assert os.path.normcase(byp_lines[0]) == os.path.normcase(sys.prefix), byp_lines\n"
+        "assert os.path.normcase(byp_lines[1]) == os.path.normcase(sys.executable), byp_lines\n"
+        "ctx = load_apk(sys.argv[1], AnalysisConfig(online=False))\n"
+        "try:\n"
+        "    assert ctx.parser_execution.get('status') == 'completed_under_limits', ctx.parser_execution\n"
+        "    assert ctx.package_name == 'com.example.venvinherit', ctx.package_name\n"
+        "    got = ctx.read_file('lib/arm64-v8a/libvenv.so')\n"
+        "    assert got == b'\\x7fELFvenv-ok', got\n"
+        "    assert getattr(ctx, '_read_session', None) is not None and ctx._read_session.is_alive()\n"
+        "finally:\n"
+        "    if hasattr(ctx, 'close_read_session'):\n"
+        "        ctx.close_read_session()\n"
+        "print('VENV_INHERIT_OK')\n",
+        encoding="utf-8",
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k.upper() != "__PYVENV_LAUNCHER__"}
+    clean_env["FXAPK_PARSER_TIMEOUT_SEC"] = "30"
+    clean_env["FXAPK_PARSER_MEMORY_MB"] = "512"
+    clean_env.pop("PYTHONPATH", None)
+    run_res = subprocess.run(
+        [str(venv_python), str(driver), str(apk_path)],
+        cwd=str(tmp_path),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run_res.returncode == 0, f"stdout={run_res.stdout}\nstderr={run_res.stderr}"
+    assert "VENV_INHERIT_OK" in run_res.stdout
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_pr391_persistent_session_fallback_rejects_post_startup_cd_mutation(
+    tmp_path: Path,
+) -> None:
+    """PR #391 Devin SEC #1: Mutating >4 MiB APK Central Directory after startup fails closed in fallback."""
+    import os
+    import struct
+    import zlib
+
+    from tests.test_axml_stream import _build_raw_zip_entries
+
+    payload_m99 = b"ORIGINAL_METHOD99_PAYLOAD_" * 8
+    comp_m99 = zlib.compressobj(level=6, wbits=-15)
+    defl_m99 = comp_m99.compress(payload_m99) + comp_m99.flush()
+    pad_bytes = b"P" * (4 * 1024 * 1024 + 262_144)
+    trig_bytes = b"TRIGGER_SESSION"
+
+    raw_zip = _build_raw_zip_entries([
+        (
+            b"assets/trigger.bin",
+            0,
+            len(trig_bytes),
+            len(trig_bytes),
+            0,
+            len(trig_bytes),
+            len(trig_bytes),
+            zlib.crc32(trig_bytes),
+            trig_bytes,
+        ),
+        (
+            b"assets/pad.bin",
+            0,
+            len(pad_bytes),
+            len(pad_bytes),
+            0,
+            len(pad_bytes),
+            len(pad_bytes),
+            zlib.crc32(pad_bytes),
+            pad_bytes,
+        ),
+        (
+            b"assets/m99.bin",
+            99,  # forces apkInspector ZipEntry.parse + _bounded_extract fallback!
+            len(defl_m99),
+            len(payload_m99),
+            99,
+            len(defl_m99),
+            len(payload_m99),
+            zlib.crc32(payload_m99),
+            defl_m99,
+        ),
+    ])
+    assert len(raw_zip) > 4 * 1024 * 1024
+    apk_path = tmp_path / "cd_tamper_4m.apk"
+    apk_path.write_bytes(raw_zip)
+
+    limits = _limits()
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={
+            "assets/trigger.bin": len(trig_bytes),
+            "assets/pad.bin": len(pad_bytes),
+            "assets/m99.bin": len(payload_m99),
+        },
+    )
+    try:
+        # Start session via normal member read.
+        assert ctx.read_file("assets/trigger.bin") == trig_bytes
+        assert ctx._read_session is not None and ctx._read_session.is_alive()
+
+        # Mutate the Central Directory entry for assets/m99.bin (at the end of the >4 MiB file)
+        # while preserving file size and mtime_ns and leaving m99.bin's local header & payload intact!
+        cd_pos = raw_zip.rindex(b"assets/m99.bin")
+        cd_hdr_start = cd_pos - 46
+        assert raw_zip[cd_hdr_start : cd_hdr_start + 4] == b"PK\x01\x02"
+        st_before = os.lstat(apk_path)
+        with open(apk_path, "r+b") as wf:
+            # Redirect relative_offset_of_local_file_header in CD to point at assets/trigger.bin (offset 0)!
+            wf.seek(cd_hdr_start + 42)
+            wf.write(struct.pack("<I", 0))
+        os.utime(apk_path, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+
+        # Fallback ZipEntry.parse MUST fail closed on chunk-verified stream -> parser_input_changed!
+        assert ctx.read_file("assets/m99.bin") is None
+        assert ctx.file_read_ledger.failure_for("assets/m99.bin") == "parser_input_changed"
+    finally:
+        ctx.close_read_session()
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_pr391_timeout_unverified_cleanup_latches_parser_execution_serial_and_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #391 Devin REVIEWER #3: Member timeout with worker_tree_unverified latches parser_execution permanently."""
+    from fxapk.core import pipeline
+
+    apk_path = tmp_path / "latch_cleanup.apk"
+    _make_apk(
+        apk_path,
+        **{"assets/a.bin": b"AAA", "assets/b.bin": b"BBB", "assets/c.bin": b"CCC"},
+    )
+    limits = _limits()
+    ctx = _snapshot(
+        apk_path,
+        limits,
+        declared_sizes={"assets/a.bin": 3, "assets/b.bin": 3, "assets/c.bin": 3},
+    )
+    ctx.parser_execution = {
+        "status": "completed_under_limits",
+        "termination_complete": True,
+        "tree_cleanup_complete": True,
+    }
+    try:
+        assert ctx.read_file("assets/a.bin") == b"AAA"
+        sess1 = ctx._read_session
+        assert sess1 is not None and sess1.is_alive()
+        proc1 = sess1._proc
+        orig_kill = proc1.kill_and_reap
+
+        def _unverified_kill() -> bool:
+            orig_kill()
+            proc1.termination_complete = False
+            return False
+
+        monkeypatch.setattr(proc1, "recv_line", lambda timeout: ("timeout", None))
+        monkeypatch.setattr(proc1, "kill_and_reap", _unverified_kill)
+
+        assert ctx.read_file("assets/b.bin") is None
+        assert ctx.parser_execution["tree_cleanup_complete"] is False
+        assert ctx.parser_execution["termination_complete"] is False
+
+        # Subsequent read respawns a healthy session and succeeds, then closes cleanly;
+        # the latched unverified cleanup failure MUST remain False!
+        assert ctx.read_file("assets/c.bin") == b"CCC"
+        ctx.close_read_session()
+        assert ctx.parser_execution["tree_cleanup_complete"] is False
+        assert ctx.parser_execution["termination_complete"] is False
+    finally:
+        ctx.close_read_session()
+
+    # Parallel path: member-level worker_tree_unverified gap (not <parser_session>) MUST latch parent receipt.
+    parent_ctx = _snapshot(apk_path, limits)
+    parent_ctx.parser_execution = {
+        "status": "completed_under_limits",
+        "termination_complete": True,
+        "tree_cleanup_complete": True,
+    }
+
+    class _DummyAnalyzer:
+        name = "member_timeout_reader"
+        requires: list[str] = []
+
+        def analyze(self, _c: Any) -> AnalyzerResult:
+            return AnalyzerResult(self.name)
+
+    worker_row = (
+        "member_timeout_reader",
+        AnalyzerResult(
+            analyzer="member_timeout_reader",
+            input_gaps=[
+                {
+                    "path": "assets/b.bin",
+                    "source": "member_timeout_reader",
+                    "reason": "parser_worker_failed",
+                    "diagnostic": "worker_tree_unverified",
+                }
+            ],
+        ),
+        None,
+    )
+    monkeypatch.setattr(pipeline, "discover_analyzers", lambda: [_DummyAnalyzer()])
+    monkeypatch.setattr(pipeline, "validate_registry_owners", lambda _n: set())
+    monkeypatch.setattr(parallel, "_should_parallelize", lambda _c, _e: True)
+    monkeypatch.setattr(parallel, "_analyze_parallel", lambda _c, _e: [worker_row])
+    p_state = pipeline._init_pipeline_state(parent_ctx, AnalysisConfig(online=False))
+    pipeline._stage_run_analyzers(p_state)
+    pipeline._stage_degradation_flags(p_state)
+    assert p_state.meta["parser_execution"]["tree_cleanup_complete"] is False
+    assert p_state.meta["parser_execution"]["termination_complete"] is False
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="macOS parser memory enforcement is fail-closed",
+)
+def test_pr391_persistent_session_stderr_overflow_returns_output_limit_and_tracks_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #391 Devin REVIEWER #4: Stderr past max_stderr_bytes returns parser_output_limit and tracks drain separately."""
+    from fxapk.core.proctree import OwnedProcessSession
+
+    apk_path = tmp_path / "stderr_cap.apk"
+    _make_apk(apk_path, **{"assets/ok.bin": b"VALID_BYTES"})
+    digest = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+
+    # Part A: Clean session close confirms both termination_complete and output_drain_complete independently.
+    clean_sess = parser_worker.ParserReadSession(
+        apk_path=str(apk_path),
+        expected_sha256=digest,
+        declared_sizes={"assets/ok.bin": 11},
+        limits=ParserLimits(timeout_sec=30, memory_bytes=512 * 1024 * 1024, max_stderr_bytes=4096),
+    )
+    try:
+        data, reason, _diag, _dec = clean_sess.read_file("assets/ok.bin")
+        assert data == b"VALID_BYTES" and reason is None
+        assert clean_sess.close() is True
+        assert clean_sess.termination_complete is True
+        assert clean_sess.output_drain_complete is True
+        assert clean_sess.stderr_limit_exceeded is False
+    finally:
+        clean_sess.close()
+
+    # Part B: Worker emitting 1024 bytes to stderr under a 32-byte stderr cap MUST return parser_output_limit.
+    wrapper = (
+        "import os, sys\n"
+        "from fxapk.core import parser_worker as pw\n"
+        "orig = pw._session_extract_member\n"
+        "def noisy(*a, **kw):\n"
+        "    os.write(2, b'E' * 1024)\n"
+        "    return orig(*a, **kw)\n"
+        "pw._session_extract_member = noisy\n"
+        "raise SystemExit(pw._run_session_worker(sys.argv[1]))\n"
+    )
+    orig_start = OwnedProcessSession.start
+
+    def _patched_start(cls: object, cmd: list[str], **kwargs: object) -> OwnedProcessSession:
+        return orig_start([sys.executable, "-c", wrapper, cmd[-1]], **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(OwnedProcessSession, "start", classmethod(_patched_start))
+    tight_stderr = ParserLimits(
+        timeout_sec=30,
+        memory_bytes=512 * 1024 * 1024,
+        max_stderr_bytes=32,
+    )
+    noisy_sess = parser_worker.ParserReadSession(
+        apk_path=str(apk_path),
+        expected_sha256=digest,
+        declared_sizes={"assets/ok.bin": 11},
+        limits=tight_stderr,
+    )
+    try:
+        assert noisy_sess.is_alive()
+        data2, reason2, _diag2, _dec2 = noisy_sess.read_file("assets/ok.bin")
+        assert data2 is None
+        assert reason2 == "parser_output_limit"
+        assert noisy_sess.closed is True
+        assert noisy_sess.stderr_limit_exceeded is True
+        assert noisy_sess.termination_complete is True
+    finally:
+        noisy_sess.close()
