@@ -366,6 +366,53 @@ def test_child_hiddenapi_snapshot_keeps_empty_scope(
     assert decoded.hiddenapi_relaxation == {}
 
 
+def test_load_drops_parser_after_digest_recheck_before_snapshot_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gc
+    import weakref
+    from dataclasses import asdict
+
+    from fxapk.core import integrity
+    from tests.conftest import FakeContext
+
+    path = tmp_path / "inert.apk"
+    _make_apk(path, **{"assets/a.txt": b"ok"})
+    digest = integrity.sha256_file(str(path))
+    live = weakref.WeakSet()
+    checks = []
+    encode = parser_worker.snapshot_to_dict
+
+    def load(*_args, **_kwargs):
+        ctx = FakeContext(apk_path=str(path), files={"assets/a.txt": b"ok"})
+        ctx.sample_sha256 = digest
+        ctx._declared_sizes = {"assets/a.txt": 2}
+        live.add(ctx)
+        return ctx
+
+    def fingerprint(_path):
+        checks.append(len(live))
+        return digest
+
+    def project(snapshot):
+        if live:
+            gc.collect()
+        assert not live
+        return encode(snapshot)
+
+    monkeypatch.setattr(apk_module, "_load_apk_inprocess", load)
+    monkeypatch.setattr(integrity, "sha256_file", fingerprint)
+    monkeypatch.setattr(parser_worker, "snapshot_to_dict", project)
+    response = parser_worker._handle_request({
+        "operation": "load", "path": str(path), "extra_dex": [],
+        "config": asdict(AnalysisConfig(online=False)), "parser_limits": _limits().to_dict(),
+    })
+    assert checks == [0, 1]
+    decoded = parser_worker.snapshot_from_dict(response["snapshot"])
+    assert decoded.sample_sha256 == digest
+    assert decoded.read_file("assets/a.txt") == b"ok"
+
+
 def test_initial_parser_load_rejects_input_mutation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
