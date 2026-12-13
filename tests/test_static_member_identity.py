@@ -75,6 +75,18 @@ def test_aliases_never_substitute_for_canonical_target(tmp_path: Path, spelling:
     }
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_directory_conflict_preserves_distinct_siblings(tmp_path: Path, reverse: bool) -> None:
+    names = ["res/", "res/a/", "res/a", "res/a/b", "res/a/b/c/", "res/a!", "res/A"]
+    if reverse:
+        names.reverse()
+    assert _read(tmp_path, _fixture(names), "res/a", "res/a/b", "res/a!", "res/A") == {
+        "res/a": (None, "ambiguous"), "res/a/b": (None, "ambiguous"),
+        "res/a!": (bytes([names.index("res/a!")]), "parsed"),
+        "res/A": (bytes([names.index("res/A")]), "parsed"),
+    }
+
+
 def test_file_directory_collision_does_not_hide_sibling(tmp_path: Path) -> None:
     names = ["assets/p", "assets/p/page", "assets/p!"]
     assert _read(tmp_path, _fixture(names), *names) == {

@@ -365,12 +365,17 @@ class _StaticMemberInventory:
                 continue
             if key in entries or raw != key or entry.filename != key:
                 blocked.add(key)
+            else:
+                key = raw  # Reuse the validated ZipInfo name, not a second copy.
             entries[key] = entry
 
         # A file cannot also be a directory or have children. Sorting with an
         # appended slash makes ancestors adjacent to their subtree (even a! / a).
         # Only walk the outermost conflicting prefix: no quadratic prefix table.
-        tree = sorted(key + "/" for key in entries.keys() | dirs)
+        # Keep the same sorted union without a temporary set of every name.
+        tree = [key + "/" for key in entries]
+        tree.extend(key + "/" for key in dirs if key not in entries)
+        tree.sort()
         conflict_prefix = ""
         for i, item in enumerate(tree):
             key = item[:-1]
@@ -383,7 +388,9 @@ class _StaticMemberInventory:
                 blocked.add(key)
                 conflict_prefix = item
         self.ambiguous_names = frozenset(blocked)
-        self.entries = {name: info for name, info in entries.items() if name not in blocked}
+        self.entries = entries if not blocked else {
+            name: info for name, info in entries.items() if name not in blocked
+        }
 
     def read(self, archive: ZipFile, caps: Mapping[str, int]) -> dict[str, _MemberRead]:
         result: dict[str, _MemberRead] = {}
