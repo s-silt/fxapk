@@ -29,13 +29,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import IO
+from typing import IO, Any
 
 from fxapk.core.redact import safe_exception_text
 
@@ -50,7 +52,21 @@ _GATE_SOURCE = (
     "import json,subprocess,sys;"
     "line=sys.stdin.buffer.readline();"
     "sys.exit(250) if not line.strip() else "
-    "sys.exit(subprocess.Popen(json.loads(line)).wait())"
+    "(lambda p:sys.exit(subprocess.Popen(p['cmd'],executable=p.get('executable')).wait()) "
+    "if isinstance(p,dict) else sys.exit(subprocess.Popen(p).wait()))(json.loads(line))"
+)
+
+#: 持久会话门进程源码：逐字节读 fd 0 到首个换行（绝不预读后续请求字节），随后放行受控子进程继承 fd 0/1/2。
+_SESSION_GATE_SOURCE = (
+    "exec('import json,os,subprocess,sys\\n"
+    "b=bytearray()\\n"
+    "while True:\\n"
+    " c=os.read(0,1)\\n"
+    " if not c or c[0]==10: break\\n"
+    " b.extend(c)\\n"
+    "if not b.strip(): sys.exit(250)\\n"
+    "p=json.loads(b.decode(\"utf-8\"))\\n"
+    "sys.exit(subprocess.Popen(p[\"cmd\"],executable=p.get(\"executable\")).wait())')"
 )
 
 #: 终止后确认无存活的轮询预算（秒）与间隔。内核回收进程通常毫秒级；5s 是几个数量级的余量。
@@ -91,6 +107,164 @@ class OwnedRun:
 
 class _SpawnFailed(RuntimeError):
     """仅表示 ``Popen`` 本身失败；进程启动后的异常不得冒充启动失败。"""
+
+
+class OwnedSessionError(RuntimeError):
+    """Raised when an OwnedProcessSession cannot establish process-tree ownership or limits."""
+
+    def __init__(self, reason_code: str, message: str | None = None) -> None:
+        super().__init__(message or reason_code)
+        self.reason_code = reason_code
+
+
+def _resolve_child_executable(cmd: list[str]) -> str | None:
+    """On Windows venvs, bypass the trampoline stub by passing base python as ``executable``."""
+    if sys.platform != "win32" or not cmd or cmd[0] != sys.executable:
+        return None
+    base_exe = getattr(sys, "_base_executable", None)
+    if (
+        isinstance(base_exe, str)
+        and base_exe
+        and base_exe != sys.executable
+        and os.path.isfile(base_exe)
+    ):
+        return base_exe
+    return None
+
+
+class _SessionPipes:
+    """Non-blocking line-oriented stdout queue and bounded stderr drainer for persistent sessions."""
+
+    def __init__(
+        self,
+        stdout: IO[bytes],
+        stderr: IO[bytes],
+        *,
+        max_line_bytes: int,
+        max_stderr_bytes: int,
+    ) -> None:
+        self._streams = (stdout, stderr)
+        self._max_line_bytes = max_line_bytes
+        self._max_stderr_bytes = max_stderr_bytes
+        self.lines: queue.Queue[tuple[str, bytes | None]] = queue.Queue()
+        self.cancel = threading.Event()
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf = bytearray()
+        self._readers = [
+            threading.Thread(
+                target=self._pump_stdout,
+                args=(stdout,),
+                name="fxapk-session-stdout",
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._pump_stderr,
+                args=(stderr,),
+                name="fxapk-session-stderr",
+                daemon=True,
+            ),
+        ]
+
+    def start(self) -> None:
+        for reader in self._readers:
+            reader.start()
+
+    def _pump_stdout(self, stream: IO[bytes]) -> None:
+        terminal_sent = False
+        try:
+            fd = stream.fileno()
+            if sys.platform != "win32":
+                os.set_blocking(fd, False)
+            pending = bytearray()
+            idle = 0.001
+            while not self.cancel.is_set():
+                chunk = _read_pipe_chunk(fd)
+                if chunk is None:
+                    self.cancel.wait(idle)
+                    idle = min(_QUIESCE_INTERVAL, 2 * idle)
+                    continue
+                idle = 0.001
+                if not chunk:
+                    if pending:
+                        if len(pending) > self._max_line_bytes:
+                            self.lines.put(("oversize", None))
+                            terminal_sent = True
+                            return
+                        else:
+                            self.lines.put(("line", bytes(pending).rstrip(b"\r")))
+                    self.lines.put(("eof", None))
+                    terminal_sent = True
+                    return
+                pending.extend(chunk)
+                while True:
+                    nl = pending.find(b"\n")
+                    if nl < 0:
+                        if len(pending) > self._max_line_bytes:
+                            self.lines.put(("oversize", None))
+                            terminal_sent = True
+                            return
+                        break
+                    line = bytes(pending[:nl]).rstrip(b"\r")
+                    del pending[: nl + 1]
+                    if len(line) > self._max_line_bytes:
+                        self.lines.put(("oversize", None))
+                        terminal_sent = True
+                        return
+                    self.lines.put(("line", line))
+        except Exception as exc:  # noqa: BLE001 - surface pipe failure explicitly to session caller
+            logger.debug("Owned session stdout reader failed: %s", type(exc).__name__)
+            self.lines.put(("error", None))
+            terminal_sent = True
+        finally:
+            if not terminal_sent:
+                self.lines.put(("eof", None))
+            try:
+                stream.close()
+            except OSError:
+                logger.debug("Ignoring stdout close error on owned session")
+
+    def _pump_stderr(self, stream: IO[bytes]) -> None:
+        try:
+            fd = stream.fileno()
+            if sys.platform != "win32":
+                os.set_blocking(fd, False)
+            idle = 0.002
+            while not self.cancel.is_set():
+                chunk = _read_pipe_chunk(fd)
+                if chunk is None:
+                    self.cancel.wait(idle)
+                    idle = min(_QUIESCE_INTERVAL, 2 * idle)
+                    continue
+                idle = 0.002
+                if not chunk:
+                    return
+                with self._stderr_lock:
+                    room = self._max_stderr_bytes - len(self._stderr_buf)
+                    if room > 0:
+                        self._stderr_buf.extend(chunk[:room])
+        except Exception as exc:  # noqa: BLE001 - stderr drain failure is non-fatal
+            logger.debug("Owned session stderr reader stopped: %s", type(exc).__name__)
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                logger.debug("Ignoring stderr close error on owned session")
+
+    def stderr_text(self) -> str:
+        with self._stderr_lock:
+            return self._stderr_buf.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        self.cancel.set()
+        deadline = time.monotonic() + _ROOT_EXIT_GRACE
+        for reader, stream in zip(self._readers, self._streams):
+            if reader.ident is not None:
+                reader.join(timeout=max(0.0, deadline - time.monotonic()))
+            else:
+                try:
+                    stream.close()
+                except OSError:
+                    logger.debug("Ignoring unstarted session pipe close error")
 
 
 def _codes(*items: str) -> tuple[str, ...]:
@@ -701,6 +875,8 @@ if sys.platform == "win32":
         max_stdout_bytes: int | None = None,
         max_stderr_bytes: int | None = None,
     ) -> OwnedRun:
+        if sys.platform != "win32":
+            raise OwnedSessionError("internal_error", "Windows session start invoked on non-Windows")
         limited = memory_bytes is not None or max_processes is not None
         if limited:
             job = _create_limited_job(memory_bytes, max_processes)
@@ -782,7 +958,12 @@ if sys.platform == "win32":
             capture = _OutputPipes(proc.stdout, proc.stderr, max_stdout_bytes, max_stderr_bytes)
             deadline = time.monotonic() + timeout
             capture.start()
-            sent = _write_gate_input(proc.stdin, json.dumps(cmd, ensure_ascii=False) + "\n")
+            gate_payload: object = (
+                {"cmd": cmd, "executable": child_exe}
+                if (child_exe := _resolve_child_executable(cmd)) is not None
+                else cmd
+            )
+            sent = _write_gate_input(proc.stdin, json.dumps(gate_payload, ensure_ascii=False) + "\n")
             if not sent:
                 reasons.append("gate_input_failed")
             timed_out = sent and capture.wait_for_root(proc, deadline)
@@ -1193,4 +1374,443 @@ else:
             _POSIX_UNVERIFIED.discard(pgid)
 
 
-__all__ = ["OwnedRun", "run_owned"]
+def _finalize_owned_session_state(cleanup: Callable[[], object]) -> None:
+    try:
+        cleanup()
+    except Exception:  # noqa: BLE001 - finalizer must never raise
+        logger.debug("Ignoring owned session finalizer cleanup error", exc_info=True)
+
+
+class OwnedProcessSession:
+    """Persistent, Job-Object/process-group owned interactive worker session."""
+
+    def __init__(
+        self,
+        *,
+        proc: subprocess.Popen[bytes],
+        pipes: _SessionPipes,
+        memory_bytes: int | None,
+        ownership_complete: bool,
+        memory_limit_enforced: bool,
+        process_limit_enforced: bool,
+        job: int | None = None,
+        tracker: Any = None,
+        pgid: int | None = None,
+    ) -> None:
+        self._proc = proc
+        self._pipes = pipes
+        self._memory_bytes = memory_bytes
+        self.ownership_complete = ownership_complete
+        self.memory_limit_enforced = memory_limit_enforced
+        self.process_limit_enforced = process_limit_enforced
+        self.termination_complete = False
+        self._job = job
+        self._tracker = tracker
+        self._pgid = pgid
+        self._lock = threading.Lock()
+        self._closed = False
+        # Capture only low-level cleanup references in finalizer (never self).
+        state: dict[str, Any] = {
+            "closed": False,
+            "proc": proc,
+            "pipes": pipes,
+            "job": job,
+            "tracker": tracker,
+            "pgid": pgid,
+        }
+        self._state = state
+        weakref.finalize(self, _finalize_owned_session_state, lambda s=state: _force_reap_session_state(s))
+
+    @classmethod
+    def start(
+        cls,
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        memory_bytes: int | None = None,
+        max_processes: int | None = 2,
+        max_line_bytes: int = 64 * 1024,
+        max_stderr_bytes: int = 64 * 1024,
+    ) -> OwnedProcessSession:
+        if sys.platform == "win32":
+            return cls._start_windows(
+                cmd,
+                env=env,
+                memory_bytes=memory_bytes,
+                max_processes=max_processes,
+                max_line_bytes=max_line_bytes,
+                max_stderr_bytes=max_stderr_bytes,
+            )
+        return cls._start_posix(
+            cmd,
+            env=env,
+            memory_bytes=memory_bytes,
+            max_line_bytes=max_line_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+        )
+
+    @classmethod
+    def _start_windows(
+        cls,
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None,
+        memory_bytes: int | None,
+        max_processes: int | None,
+        max_line_bytes: int,
+        max_stderr_bytes: int,
+    ) -> OwnedProcessSession:
+        if sys.platform != "win32":
+            raise OwnedSessionError("internal_error", "Windows session start invoked on non-Windows")
+        limited = memory_bytes is not None or max_processes is not None
+        if limited:
+            job = _create_limited_job(memory_bytes, max_processes)
+            if job is None:
+                reason = (
+                    "memory_limit_unavailable"
+                    if memory_bytes is not None
+                    else "job_assignment_failed"
+                )
+                raise OwnedSessionError(reason, "Windows Job Object limit setup failed")
+        else:
+            job = _create_kill_on_close_job()
+            if job is None:
+                raise OwnedSessionError("job_assignment_failed", "Windows Job Object creation failed")
+
+        tracker: Any = None
+        try:
+            tracker = _JobExitTracker(job)
+        except Exception as exc:  # noqa: BLE001 - fail closed before spawning any process
+            _kernel32.CloseHandle(job)
+            raise OwnedSessionError("job_assignment_failed", safe_exception_text(exc)) from exc
+
+        gate_exe = getattr(sys, "_base_executable", None) or sys.executable
+        gate_cmd = [gate_exe, "-I", "-c", _SESSION_GATE_SOURCE]
+        try:
+            proc = subprocess.Popen(
+                gate_cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+        except OSError as exc:
+            try:
+                tracker.close()
+            finally:
+                _kernel32.CloseHandle(job)
+            raise OwnedSessionError("spawn_failed", safe_exception_text(exc)) from exc
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        if not _assign_pid_to_job(job, proc.pid):
+            try:
+                proc.stdin.close()
+            except OSError:
+                logger.debug("Ignoring stdin close error after failed job assignment")
+            try:
+                proc.wait(timeout=_ROOT_EXIT_GRACE)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=_ROOT_EXIT_GRACE)
+                except subprocess.TimeoutExpired:
+                    logger.debug("Gate process did not exit after failed job assignment")
+            try:
+                tracker.close()
+            finally:
+                _kernel32.CloseHandle(job)
+            raise OwnedSessionError("job_assignment_failed", "AssignProcessToJobObject failed")
+
+        pipes = _SessionPipes(
+            proc.stdout,
+            proc.stderr,
+            max_line_bytes=max_line_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+        )
+        pipes.start()
+
+        session = cls(
+            proc=proc,
+            pipes=pipes,
+            memory_bytes=memory_bytes,
+            ownership_complete=True,
+            memory_limit_enforced=memory_bytes is not None,
+            process_limit_enforced=max_processes is not None,
+            job=job,
+            tracker=tracker,
+        )
+        gate_spec = {"cmd": cmd, "executable": _resolve_child_executable(cmd)}
+        try:
+            payload = (json.dumps(gate_spec, ensure_ascii=False) + "\n").encode("utf-8")
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except OSError as exc:
+            session.kill_and_reap()
+            raise OwnedSessionError("spawn_failed", safe_exception_text(exc)) from exc
+        return session
+
+    @classmethod
+    def _start_posix(
+        cls,
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None,
+        memory_bytes: int | None,
+        max_line_bytes: int,
+        max_stderr_bytes: int,
+    ) -> OwnedProcessSession:
+        if sys.platform == "win32":
+            raise OwnedSessionError("internal_error", "POSIX session start invoked on Windows")
+        if memory_bytes is not None and sys.platform == "darwin":
+            raise OwnedSessionError("memory_limit_unavailable", "macOS RLIMIT_AS unavailable")
+        preexec: Callable[[], None] | None = None
+        if memory_bytes is not None:
+            try:
+                import resource
+
+                if memory_bytes <= 0 or not hasattr(resource, "RLIMIT_AS"):
+                    raise OSError("memory limit unavailable")
+            except Exception as exc:
+                raise OwnedSessionError("memory_limit_unavailable", safe_exception_text(exc)) from exc
+            limit_bytes = memory_bytes
+
+            def _limit_as() -> None:
+                import resource
+
+                resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
+
+            preexec = _limit_as
+
+        token = uuid.uuid4().hex
+        inherited = os.environ.get(_POSIX_TOKEN_ENV, "").split(",")
+        inherited = [
+            v for v in inherited if len(v) == 32 and all(c in "0123456789abcdef" for c in v)
+        ]
+        if len(inherited) >= 64:
+            raise OwnedSessionError("process_nesting_budget", "POSIX nesting budget exceeded")
+        child_env = dict(os.environ if env is None else env)
+        child_env[_POSIX_TOKEN_ENV] = ",".join([*inherited, token])
+        started_before = time.time() - 1.0
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=child_env,
+                start_new_session=True,
+                preexec_fn=preexec,
+            )
+        except subprocess.SubprocessError as exc:
+            raise OwnedSessionError("memory_limit_unavailable", safe_exception_text(exc)) from exc
+        except OSError as exc:
+            raise OwnedSessionError("spawn_failed", safe_exception_text(exc)) from exc
+
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        pgid = proc.pid
+        _POSIX_TOKENS[pgid] = token
+        _POSIX_STARTED[pgid] = started_before
+        _POSIX_SCANS[pgid] = _PosixScan()
+        pipes = _SessionPipes(
+            proc.stdout,
+            proc.stderr,
+            max_line_bytes=max_line_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+        )
+        pipes.start()
+        return cls(
+            proc=proc,
+            pipes=pipes,
+            memory_bytes=memory_bytes,
+            ownership_complete=True,
+            memory_limit_enforced=memory_bytes is not None,
+            process_limit_enforced=False,
+            pgid=pgid,
+        )
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def is_alive(self) -> bool:
+        return not self._closed and self._proc.poll() is None
+
+    def send_line(self, payload: bytes) -> None:
+        if self._closed or self._proc.stdin is None:
+            raise OSError("OwnedProcessSession is closed")
+        self._proc.stdin.write(payload)
+        self._proc.stdin.flush()
+
+    def recv_line(self, timeout: float) -> tuple[str, bytes | None]:
+        if self._closed and self._pipes.lines.empty():
+            return ("eof", None)
+        try:
+            return self._pipes.lines.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            return ("timeout", None)
+
+    def detect_oom(self) -> bool:
+        rc = self._proc.poll()
+        if rc is None:
+            try:
+                rc = self._proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                logger.debug("Owned session still running during OOM probe")
+                rc = None
+        if sys.platform == "win32":
+            if rc in (0xC0000017, -1073741801, 0xC00000FD, -1073741571):
+                return True
+            if self._job is not None and self._memory_bytes is not None and rc not in (None, 0):
+                peak = _peak_job_memory(self._job)
+                if peak is not None and peak >= int(self._memory_bytes * 0.90):
+                    return True
+            return False
+        return rc not in (None, 0) and "MemoryError" in self.stderr_text()
+
+    def stderr_text(self) -> str:
+        return self._pipes.stderr_text()
+
+    def close_graceful(self, timeout: float = 2.0) -> bool:
+        with self._lock:
+            if self._closed:
+                return self.termination_complete
+            stdin_closed = True
+            if self._proc.stdin is not None:
+                stdin_closed = _close_stream_bounded(
+                    self._proc.stdin, timeout=min(0.25, max(0.05, timeout))
+                )
+            exited = False
+            if stdin_closed:
+                try:
+                    self._proc.wait(timeout=max(0.0, timeout))
+                    exited = True
+                except subprocess.TimeoutExpired:
+                    logger.debug(
+                        "Owned session did not exit within graceful timeout; forcing tree kill"
+                    )
+
+            if exited:
+                if sys.platform == "win32":
+                    assert self._job is not None and self._tracker is not None
+                    active = _job_active_after_grace(self._job)
+                    if active == 0 and self._tracker.wait(_ROOT_EXIT_GRACE):
+                        self._closed = True
+                        self._state["closed"] = True
+                        self.termination_complete = True
+                        try:
+                            try:
+                                self._tracker.close(wake=True)
+                            finally:
+                                _kernel32.CloseHandle(self._job)
+                        finally:
+                            self._job = None
+                            self._tracker = None
+                            self._state["job"] = None
+                            self._state["tracker"] = None
+                            self._pipes.close()
+                        return True
+                else:
+                    assert self._pgid is not None
+                    if not _posix_pids_after_grace(self._pgid) and _posix_wait_quiesce(self._pgid):
+                        self._closed = True
+                        self._state["closed"] = True
+                        self.termination_complete = True
+                        _POSIX_TOKENS.pop(self._pgid, None)
+                        _POSIX_STARTED.pop(self._pgid, None)
+                        _POSIX_SCANS.pop(self._pgid, None)
+                        _POSIX_UNVERIFIED.discard(self._pgid)
+                        self._pgid = None
+                        self._state["pgid"] = None
+                        self._pipes.close()
+                        return True
+        return self.kill_and_reap()
+
+    def kill_and_reap(self) -> bool:
+        with self._lock:
+            if self._closed:
+                return self.termination_complete
+            self._closed = True
+            self._state["closed"] = True
+            self.termination_complete = _force_reap_session_state(self._state)
+            self._job = None
+            self._tracker = None
+            self._pgid = None
+            return self.termination_complete
+
+
+def _close_stream_bounded(stream: Any, *, timeout: float = 0.5) -> bool:
+    """Close *stream* without blocking forever if a writer thread holds its lock."""
+    def _closer() -> None:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            logger.debug("Ignoring stream close error during session teardown")
+
+    worker = threading.Thread(target=_closer, name="fxapk-session-close-stdin", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.01, timeout))
+    return not worker.is_alive()
+
+
+def _force_reap_session_state(state: dict[str, Any]) -> bool:
+    if state.get("reaped"):
+        return bool(state.get("termination_complete", False))
+    state["reaped"] = True
+    state["closed"] = True
+    proc: subprocess.Popen[bytes] | None = state.get("proc")
+    pipes: _SessionPipes | None = state.get("pipes")
+
+    # Terminate the owned process tree FIRST so any blocked stdin writer thread
+    # wakes with a broken pipe and releases Python's buffered stdin lock before close().
+    terminated = False
+    if sys.platform == "win32":
+        job: int | None = state.get("job")
+        tracker: Any = state.get("tracker")
+        state["job"] = None
+        state["tracker"] = None
+        if job is not None:
+            try:
+                _kernel32.TerminateJobObject(job, 1)
+                cleanup_started = time.monotonic()
+                quiesced = _job_wait_quiesce(job)
+                exits_ok = (
+                    tracker.wait(max(0.0, _QUIESCE_BUDGET - (time.monotonic() - cleanup_started)))
+                    if tracker is not None
+                    else False
+                )
+                terminated = quiesced and exits_ok
+            finally:
+                try:
+                    if tracker is not None:
+                        tracker.close(wake=terminated)
+                finally:
+                    _kernel32.CloseHandle(job)
+    else:
+        pgid: int | None = state.get("pgid")
+        state["pgid"] = None
+        if pgid is not None:
+            try:
+                _posix_kill_group(pgid)
+                terminated = _posix_wait_quiesce(pgid)
+            finally:
+                _POSIX_TOKENS.pop(pgid, None)
+                _POSIX_STARTED.pop(pgid, None)
+                _POSIX_SCANS.pop(pgid, None)
+                _POSIX_UNVERIFIED.discard(pgid)
+
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.wait(timeout=_ROOT_EXIT_GRACE)
+        except subprocess.TimeoutExpired:
+            logger.debug("Owned session root process did not reap within grace period")
+    if proc is not None and proc.stdin is not None:
+        _close_stream_bounded(proc.stdin, timeout=0.5)
+    if pipes is not None:
+        pipes.close()
+    state["termination_complete"] = terminated
+    return terminated
+
+
+_ORIG_RUN_OWNED = run_owned
+
+__all__ = ["OwnedProcessSession", "OwnedRun", "OwnedSessionError", "run_owned"]

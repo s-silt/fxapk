@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import binascii
 import contextlib
+import gc
+import hashlib
 import json
 import logging
+import os
+import re
+import stat
+import struct
 import sys
 import tempfile
+import threading
+import time
+import weakref
+import zipfile
+import zlib
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -21,6 +33,36 @@ logger = logging.getLogger(__name__)
 
 IPC_VERSION = 1
 _REQUEST_MAX_BYTES = 8 * 1024 * 1024
+_SESSION_LINE_MAX_BYTES = 64 * 1024
+_SESSION_REHASH_THRESHOLD_BYTES = 4 * 1024 * 1024
+_SESSION_CHUNK_BYTES = 256 * 1024
+_SESSION_MEMBER_FILE_RE = re.compile(r"m-[A-Za-z0-9_-]+\.bin")
+_ENV_SESSION_TEMP_ROOT = "FXAPK_SESSION_TEMP_ROOT"
+_SPAN_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class _ResponseOutputLimitError(Exception):
+    """Raised when streaming snapshot JSON exceeds limits.max_output_bytes."""
+
+
+class _BoundedUtf8Writer:
+    """File-like text writer enforcing a strict cumulative UTF-8 byte ceiling."""
+
+    __slots__ = ("_fh", "_max_bytes", "written")
+
+    def __init__(self, fh: Any, max_bytes: int) -> None:
+        self._fh = fh
+        self._max_bytes = max_bytes
+        self.written = 0
+
+    def write(self, text: str) -> int:
+        encoded = text.encode("utf-8")
+        next_total = self.written + len(encoded)
+        if next_total > self._max_bytes:
+            raise _ResponseOutputLimitError("Parser worker snapshot exceeded max_output_bytes.")
+        self._fh.write(encoded)
+        self.written = next_total
+        return len(text)
 # Fixed log vocabulary. Keep backend detail out of persisted receipts and never log arbitrary codes.
 _LOG_TREE_REASON_CODES = frozenset({
     "process_exit_unverified",
@@ -142,19 +184,24 @@ def _read_request(path: str) -> dict[str, Any]:
     operation = value.get("operation")
     if not isinstance(operation, str) or operation not in {"load", "read_file"}:
         raise ValueError("parser_invalid_request")
-    expected = (
-        {
+    if operation == "load":
+        required = {
             "version", "operation", "path", "config", "extra_dex",
             "jadx_cache_root", "jadx_baseline_index", "parser_limits",
         }
-        if operation == "load"
-        else {
+        keys = set(value)
+        if not (required <= keys <= (required | {"response_path"})):
+            raise ValueError("parser_invalid_request")
+        resp_path = value.get("response_path")
+        if resp_path is not None and (not isinstance(resp_path, str) or not resp_path):
+            raise ValueError("parser_invalid_request")
+    else:
+        expected = {
             "version", "operation", "apk_path", "expected_sha256", "file_path",
             "declared_sizes", "parser_limits", "max_bytes",
         }
-    )
-    if set(value) != expected:
-        raise ValueError("parser_invalid_request")
+        if set(value) != expected:
+            raise ValueError("parser_invalid_request")
     return value
 
 
@@ -457,21 +504,26 @@ def _run_operation(request: dict[str, Any], limits: ParserLimits) -> dict[str, A
     from fxapk.core.proctree import run_owned
 
     try:
-        payload = json.dumps(
-            request, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        ).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise ParserBridgeError(
-            "Parser request is not JSON-compatible.",
-            _receipt(limits, status="failed", reason="parser_worker_failed"),
-        ) from exc
-    if len(payload) > _REQUEST_MAX_BYTES:
-        raise ParserBridgeError(
-            "Parser request exceeds the IPC request cap.",
-            _receipt(limits, status="failed", reason="parser_worker_failed"),
-        )
-    try:
         with tempfile.TemporaryDirectory(prefix="fxapk-parser-") as directory:
+            req_to_send = dict(request)
+            response_file: Path | None = None
+            if request.get("operation") == "load":
+                response_file = Path(directory) / "response.json"
+                req_to_send["response_path"] = str(response_file)
+            try:
+                payload = json.dumps(
+                    req_to_send, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise ParserBridgeError(
+                    "Parser request is not JSON-compatible.",
+                    _receipt(limits, status="failed", reason="parser_worker_failed"),
+                ) from exc
+            if len(payload) > _REQUEST_MAX_BYTES:
+                raise ParserBridgeError(
+                    "Parser request exceeds the IPC request cap.",
+                    _receipt(limits, status="failed", reason="parser_worker_failed"),
+                )
             request_path = Path(directory) / "request.json"
             request_path.write_bytes(payload)
             run = run_owned(
@@ -536,7 +588,7 @@ def _run_operation(request: dict[str, Any], limits: ParserLimits) -> dict[str, A
                 or type(response.get("version")) is not int
                 or response.get("version") != IPC_VERSION
                 or not isinstance(response.get("kind"), str)
-                or response.get("kind") not in {"snapshot", "read_file", "error"}
+                or response.get("kind") not in {"snapshot", "read_file", "error", "file_ref"}
             ):
                 raise ParserBridgeError(
                     "Parser worker response failed schema validation.",
@@ -550,6 +602,99 @@ def _run_operation(request: dict[str, Any], limits: ParserLimits) -> dict[str, A
                         memory_limit_enforced=run.memory_limit_enforced,
                     ),
                 )
+            if response["kind"] == "file_ref":
+                if (
+                    set(response) != {"version", "kind"}
+                    or request.get("operation") != "load"
+                    or response_file is None
+                    or not response_file.exists()
+                    or response_file.is_symlink()
+                ):
+                    raise ParserBridgeError(
+                        "Parser worker returned an invalid file_ref response.",
+                        _receipt(
+                            limits,
+                            status="failed",
+                            reason="parser_invalid_response",
+                            ownership_complete=run.ownership_complete,
+                            termination_complete=run.termination_complete,
+                            forced_tree_kill=run.forced_tree_kill,
+                            memory_limit_enforced=run.memory_limit_enforced,
+                        ),
+                    )
+                resp_size = response_file.stat().st_size
+                max_resp_file = limits.max_output_bytes
+                if resp_size <= 0:
+                    raise ParserBridgeError(
+                        "Parser worker produced an empty response file.",
+                        _receipt(
+                            limits,
+                            status="failed",
+                            reason="parser_invalid_response",
+                            ownership_complete=run.ownership_complete,
+                            termination_complete=run.termination_complete,
+                            forced_tree_kill=run.forced_tree_kill,
+                            memory_limit_enforced=run.memory_limit_enforced,
+                        ),
+                    )
+                if resp_size > max_resp_file:
+                    raise ParserBridgeError(
+                        "Parser worker response file exceeded maximum size budget.",
+                        _receipt(
+                            limits,
+                            status="failed",
+                            reason="parser_output_limit",
+                            ownership_complete=run.ownership_complete,
+                            termination_complete=run.termination_complete,
+                            forced_tree_kill=run.forced_tree_kill,
+                            memory_limit_enforced=run.memory_limit_enforced,
+                        ),
+                    )
+                try:
+                    with response_file.open("r", encoding="utf-8") as resp_fh:
+                        response = json.load(
+                            resp_fh,
+                            parse_constant=_reject_constant,
+                            object_pairs_hook=_reject_duplicate_keys,
+                        )
+                except (
+                    OSError,
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                    ValueError,
+                    RecursionError,
+                ) as exc:
+                    raise ParserBridgeError(
+                        "Parser worker response file contained invalid JSON.",
+                        _receipt(
+                            limits,
+                            status="failed",
+                            reason="parser_invalid_response",
+                            ownership_complete=run.ownership_complete,
+                            termination_complete=run.termination_complete,
+                            forced_tree_kill=run.forced_tree_kill,
+                            memory_limit_enforced=run.memory_limit_enforced,
+                        ),
+                    ) from exc
+                if (
+                    not isinstance(response, dict)
+                    or type(response.get("version")) is not int
+                    or response.get("version") != IPC_VERSION
+                    or not isinstance(response.get("kind"), str)
+                    or response.get("kind") not in {"snapshot", "error"}
+                ):
+                    raise ParserBridgeError(
+                        "Parser worker response file failed schema validation.",
+                        _receipt(
+                            limits,
+                            status="failed",
+                            reason="parser_invalid_response",
+                            ownership_complete=run.ownership_complete,
+                            termination_complete=run.termination_complete,
+                            forced_tree_kill=run.forced_tree_kill,
+                            memory_limit_enforced=run.memory_limit_enforced,
+                        ),
+                    )
             if response["kind"] == "error":
                 if (
                     set(response) != {"version", "kind", "reason", "message"}
@@ -571,7 +716,7 @@ def _run_operation(request: dict[str, Any], limits: ParserLimits) -> dict[str, A
                 worker_reason = response.get("reason")
                 reason = worker_reason if worker_reason in {
                     "parser_memory_limit", "parser_input_changed",
-                    "parser_invalid_response",
+                    "parser_invalid_response", "parser_output_limit",
                 } else "parser_worker_failed"
                 raise ParserBridgeError(
                     response.get("message", "Parser worker failed."),
@@ -814,11 +959,17 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         )
         ctx.declared_sizes = dict(ctx._declared_sizes)
         snapshot = build_snapshot(ctx)
+        release = getattr(ctx, "release_heavy_state", None)
+        if callable(release):
+            release()
         if directory_input:
             # Only the verified split loader can return this closed, in-memory
             # view. Its digest covers the captured member names and bytes,
             # not a separate walk of the (possibly since changed) directory.
-            if isinstance(ctx, SnapshotContext) and _closed_directory_snapshot(snapshot):
+            is_closed_dir = isinstance(ctx, SnapshotContext) and _closed_directory_snapshot(snapshot)
+            del ctx
+            gc.collect()
+            if is_closed_dir:
                 return {"version": IPC_VERSION, "kind": "snapshot", "snapshot": snapshot_to_dict(snapshot)}
             return {
                 "version": IPC_VERSION,
@@ -834,6 +985,8 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             final_digest != initial_digest
             or snapshot.sample_sha256 != initial_digest
         ):
+            del ctx
+            gc.collect()
             return {
                 "version": IPC_VERSION,
                 "kind": "error",
@@ -841,8 +994,9 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 "message": "APK input changed while the parser snapshot was being created.",
             }
         # The verified snapshot owns its payload. Drop the parser's reference
-        # to the raw APK before allocating the base64/record projection.
+        # and run GC before allocating the base64/record projection.
         del ctx
+        gc.collect()
         return {"version": IPC_VERSION, "kind": "snapshot", "snapshot": snapshot_to_dict(snapshot)}
     if operation == "read_file":
         apk_path = request.get("apk_path")
@@ -929,17 +1083,1399 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
     raise ValueError("parser_invalid_request")
 
 
+_ORIG_RUN_OPERATION = _run_operation
+
+# ---- Persistent Job-Object Read Session -----------------------------------
+
+_SESSION_STARTUP_LOCK = threading.Lock()
+_ACTIVE_SESSION_LOCK = threading.Lock()
+_ACTIVE_SESSION: ParserReadSession | None = None
+
+
+def _use_persistent_session() -> bool:
+    """Use persistent ParserReadSession unless a test hooked the one-shot runner seams."""
+    from fxapk.core import proctree
+
+    return _run_operation is _ORIG_RUN_OPERATION and proctree.run_owned is proctree._ORIG_RUN_OWNED
+
+
+def _stat_signature(st: os.stat_result) -> tuple[int, int, int, int]:
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns))
+
+
+def _check_apk_fresh(
+    apk_path: str,
+    expected_stat_sig: tuple[int, int, int, int],
+    expected_sha256: str,
+    *,
+    span_check: tuple[int, int, int, tuple[bytes, ...]] | None = None,
+) -> bool:
+    from fxapk.core.apk import _open_shared_readonly
+    from fxapk.core.bounded_io import is_symlink_or_reparse_stat
+    from fxapk.core.integrity import sha256_file
+
+    try:
+        st = os.lstat(apk_path)
+    except OSError:
+        return False
+    if is_symlink_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode):
+        return False
+    if _stat_signature(st) != expected_stat_sig:
+        return False
+    if st.st_size <= _SESSION_REHASH_THRESHOLD_BYTES:
+        try:
+            if sha256_file(apk_path) != expected_sha256:
+                return False
+        except OSError:
+            return False
+        return True
+    if span_check is not None:
+        file_size, chunk_size, first_chunk, expected_hashes = span_check
+        if st.st_size != file_size or chunk_size <= 0 or not expected_hashes:
+            return False
+        try:
+            with _open_shared_readonly(apk_path, buffering=0) as check_fh:
+                fst = os.fstat(check_fh.fileno())
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size != file_size:
+                    return False
+                for idx_off, expected_digest in enumerate(expected_hashes):
+                    cidx = first_chunk + idx_off
+                    chunk_start = cidx * chunk_size
+                    expected_len = min(chunk_size, file_size - chunk_start)
+                    if expected_len <= 0:
+                        return False
+                    check_fh.seek(chunk_start)
+                    raw_chunk = _read_exact_up_to(check_fh, expected_len)
+                    if (
+                        len(raw_chunk) != expected_len
+                        or hashlib.sha256(raw_chunk).digest() != expected_digest
+                    ):
+                        return False
+        except OSError:
+            return False
+    return True
+
+
+def _wire_output_budget_ok(data_len: int, max_output_bytes: int) -> bool:
+    """Match legacy base64-over-JSON wire budget so output limits remain identical."""
+    return ((data_len + 2) // 3) * 4 + 96 <= max_output_bytes
+
+
+def _write_session_line(proto_out: Any, obj: dict[str, Any]) -> None:
+    line = (
+        json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    proto_out.write(line)
+    proto_out.flush()
+
+
+def _session_extract_member(
+    zf: zipfile.ZipFile,
+    fh: Any,
+    zip_entry_holder: list[Any],
+    declared_sizes: dict[str, int],
+    file_path: str,
+    max_bytes: int | None,
+) -> tuple[bytes | None, str | None, int]:
+    from fxapk.core.apk import (
+        ZipEntryTooLargeError,
+        _MAX_DECOMPRESSED_FILE_BYTES,
+        _MEMBER_READ_CAP,
+        _OTHER_TOTAL_LIMIT_BYTES,
+        _MemberReadCap,
+        _bounded_extract_file_based_on_header_info,
+        _is_dex_entry_name,
+        _measure_other_decoding,
+    )
+
+    declared = declared_sizes.get(file_path)
+    if declared is not None and declared > _MAX_DECOMPRESSED_FILE_BYTES:
+        return None, "declared_limit", 0
+    is_dex = _is_dex_entry_name(file_path)
+    generic_cap = (
+        _MAX_DECOMPRESSED_FILE_BYTES
+        if is_dex
+        else min(_MAX_DECOMPRESSED_FILE_BYTES, _OTHER_TOTAL_LIMIT_BYTES)
+    )
+    if max_bytes is not None and not is_dex and max_bytes <= generic_cap:
+        cap = max_bytes
+        member_bound = True
+    else:
+        cap = generic_cap
+        member_bound = False
+
+    try:
+        info = zf.getinfo(file_path)
+    except KeyError:
+        return None, "read_failure", 0
+
+    # Fast path only when local header and central directory agree on method and sizes;
+    # any disagreement delegates to the shared local-header-aware bounded extractor so
+    # isolated reads produce identical bytes to ApkContext.
+    lh_compatible = False
+    l_fname_len = 0
+    l_extra_len = 0
+    if (
+        info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+        and not (info.flag_bits & 0x01)
+    ):
+        try:
+            fh.seek(info.header_offset)
+            lh = _read_exact_up_to(fh, 30)
+        except OSError:
+            lh = b""
+        if len(lh) == 30 and lh[:4] == b"PK\x03\x04":
+            l_flags, l_method = struct.unpack_from("<HH", lh, 6)
+            l_comp, l_uncomp = struct.unpack_from("<II", lh, 18)
+            l_fname_len, l_extra_len = struct.unpack_from("<HH", lh, 26)
+            sizes_match = (
+                (l_comp == info.compress_size and l_uncomp == info.file_size)
+                or (
+                    bool(l_flags & 0x08)
+                    and l_comp == 0
+                    and l_uncomp == 0
+                    and info.compress_size > 0
+                )
+            )
+            stored_consistent = (
+                l_method != zipfile.ZIP_STORED or info.compress_size == info.file_size
+            )
+            lh_compatible = (
+                l_method == info.compress_type
+                and not (l_flags & 0x01)
+                and sizes_match
+                and stored_consistent
+            )
+
+    if lh_compatible:
+        comp_size = info.compress_size
+        decoded = 0
+        try:
+            fh.seek(info.header_offset + 30 + l_fname_len + l_extra_len)
+            if info.compress_type == zipfile.ZIP_STORED:
+                buf = bytearray()
+                rem = comp_size
+                while rem > 0:
+                    room = cap + 1 - decoded
+                    if room <= 0:
+                        if member_bound:
+                            return None, "member_cap", decoded
+                        if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
+                            return None, "decompression_budget", decoded
+                        return None, "actual_decompression_limit", decoded
+                    chunk = fh.read(min(65_536, rem, room))
+                    if not chunk:
+                        return None, "read_failure", decoded
+                    decoded += len(chunk)
+                    rem -= len(chunk)
+                    buf.extend(chunk)
+                    if decoded > cap:
+                        if member_bound:
+                            return None, "member_cap", decoded
+                        if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
+                            return None, "decompression_budget", decoded
+                        return None, "actual_decompression_limit", decoded
+                return bytes(buf), None, decoded
+
+            # Inflate the COMPLETE raw DEFLATE stream without truncating at CD uncompressed_size.
+            decomp = zlib.decompressobj(-15)
+            buf = bytearray()
+            rem = comp_size
+            pending = b""
+            while not decomp.eof:
+                if not pending:
+                    if rem <= 0:
+                        break
+                    raw_in = fh.read(min(65_536, rem))
+                    if not raw_in:
+                        return None, "read_failure", decoded
+                    rem -= len(raw_in)
+                    pending = raw_in
+                room = cap + 1 - decoded
+                if room <= 0:
+                    if member_bound:
+                        return None, "member_cap", decoded
+                    if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
+                        return None, "decompression_budget", decoded
+                    return None, "actual_decompression_limit", decoded
+                out = decomp.decompress(pending, min(65_536, room))
+                pending = decomp.unconsumed_tail
+                if out:
+                    decoded += len(out)
+                    buf.extend(out)
+                    if decoded > cap:
+                        if member_bound:
+                            return None, "member_cap", decoded
+                        if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
+                            return None, "decompression_budget", decoded
+                        return None, "actual_decompression_limit", decoded
+            # Never call decomp.flush(cap): CPython treats length as an initial allocation size.
+            # Unconsumed output was drained via unconsumed_tail; non-EOF here is a truncated stream.
+            if not decomp.eof:
+                return None, "read_failure", decoded
+            return bytes(buf), None, decoded
+        except (zlib.error, OSError, EOFError, RuntimeError, ValueError) as exc:
+            logger.debug("Session raw ZIP read failed (%s): %s", type(exc).__name__, file_path)
+            return None, "read_failure", decoded
+
+    # Non-standard/tampered compression method: fall back to apkInspector bounded extractor.
+    member = None if max_bytes is None or is_dex else _MemberReadCap(max_bytes)
+    token = _MEMBER_READ_CAP.set(member)
+    try:
+        if zip_entry_holder[0] is None:
+            from apkInspector.headers import ZipEntry
+
+            zip_entry_holder[0] = ZipEntry.parse(fh, True)
+        ze = zip_entry_holder[0]
+        result_data: bytes | None = None
+        result_reason: str | None = None
+        with _measure_other_decoding(0) as work:
+            try:
+                result_data, _ind = _bounded_extract_file_based_on_header_info(
+                    fh,
+                    ze.get_local_header_dict(file_path),
+                    ze.get_central_directory_entry_dict(file_path),
+                )
+            except ZipEntryTooLargeError as exc:
+                result_reason = (
+                    "member_cap"
+                    if exc.member_cap
+                    else "decompression_budget"
+                    if exc.resource_budget
+                    else "actual_decompression_limit"
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Session fallback read failed (%s)", type(exc).__name__)
+                result_reason = "read_failure"
+        return result_data, result_reason, work.bytes_used
+    finally:
+        _MEMBER_READ_CAP.reset(token)
+
+
+def _read_exact_up_to(stream: Any, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        part = stream.read(n - len(buf))
+        if not part:
+            break
+        buf.extend(part)
+    return bytes(buf)
+
+
+def _verify_member_span_chunks(
+    apk_path: str,
+    zf: zipfile.ZipFile,
+    file_path: str,
+    chunk_hashes: list[bytes],
+    file_size: int,
+    expected_sha256: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Verify the 256 KiB chunk(s) spanning *file_path* and return (ok, span_receipt)."""
+    from fxapk.core.apk import _open_shared_readonly
+    from fxapk.core.bounded_io import is_symlink_or_reparse_stat
+    from fxapk.core.integrity import sha256_file
+
+    try:
+        info = zf.getinfo(file_path)
+    except KeyError:
+        return True, None
+    lh_off = info.header_offset
+    if lh_off < 0 or lh_off + 30 > file_size:
+        return False, None
+    try:
+        st = os.lstat(apk_path)
+        if is_symlink_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode) or st.st_size != file_size:
+            return False, None
+        if (info.flag_bits & 0x08) and info.compress_size == 0 and info.file_size > 0:
+            ok = sha256_file(apk_path) == expected_sha256
+            return ok, None
+        with _open_shared_readonly(apk_path, buffering=0) as check_fh:
+            fst = os.fstat(check_fh.fileno())
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size != file_size:
+                return False, None
+            check_fh.seek(lh_off)
+            lh = _read_exact_up_to(check_fh, 30)
+            if len(lh) < 30 or lh[:4] != b"PK\x03\x04":
+                return False, None
+            l_flags, l_method = struct.unpack_from("<HH", lh, 6)
+            l_comp, l_uncomp = struct.unpack_from("<II", lh, 18)
+            fname_len, extra_len = struct.unpack_from("<HH", lh, 26)
+            cd_comp, cd_uncomp = info.compress_size, info.file_size
+            if l_comp == 0 or l_uncomp == 0:
+                eff_comp, eff_uncomp = cd_comp, cd_uncomp
+            else:
+                eff_comp, eff_uncomp = l_comp, l_uncomp
+            data_start = lh_off + 30 + fname_len + extra_len
+            if data_start > file_size:
+                return False, None
+            if l_method == 0:
+                span_len = max(eff_uncomp, eff_comp, l_uncomp, l_comp, cd_uncomp, cd_comp)
+            elif l_method == 8:
+                span_len = max(eff_comp, l_comp, cd_comp)
+            else:
+                span_len = max(eff_comp, eff_uncomp, l_comp, l_uncomp, cd_comp, cd_uncomp)
+            if (
+                ((info.flag_bits | l_flags) & 0x08)
+                and span_len == 0
+                and max(cd_uncomp, eff_uncomp, l_uncomp) > 0
+            ):
+                ok = sha256_file(apk_path) == expected_sha256
+                return ok, None
+            data_end = min(file_size, data_start + span_len)
+            verify_end = max(data_start, data_end)
+            if verify_end <= lh_off or verify_end > file_size:
+                return False, None
+            first_chunk = lh_off // _SESSION_CHUNK_BYTES
+            last_chunk = (verify_end - 1) // _SESSION_CHUNK_BYTES
+            if last_chunk >= len(chunk_hashes):
+                return False, None
+            for cidx in range(first_chunk, last_chunk + 1):
+                chunk_start = cidx * _SESSION_CHUNK_BYTES
+                expected_len = min(_SESSION_CHUNK_BYTES, file_size - chunk_start)
+                check_fh.seek(chunk_start)
+                raw_chunk = _read_exact_up_to(check_fh, expected_len)
+                if len(raw_chunk) != expected_len:
+                    return False, None
+                if hashlib.sha256(raw_chunk).digest() != chunk_hashes[cidx]:
+                    return False, None
+            span_count = last_chunk - first_chunk + 1
+            span_receipt: dict[str, Any] | None = None
+            if span_count <= 256:
+                span_receipt = {
+                    "file_size": file_size,
+                    "chunk_size": _SESSION_CHUNK_BYTES,
+                    "first_chunk": first_chunk,
+                    "hashes": [chunk_hashes[c].hex() for c in range(first_chunk, last_chunk + 1)],
+                }
+            return True, span_receipt
+    except OSError:
+        return False, None
+
+
+def _run_session_worker(startup_path: str) -> int:
+    # Isolate the JSON-lines protocol channel on a duplicated private FD and redirect OS fd 1
+    # to fd 2 so direct C/OS fd-1 writes can never corrupt the parent's protocol stream.
+    try:
+        sys.stdout.flush()
+    except OSError:
+        logger.debug("Ignoring stdout flush error before session FD isolation")
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "wb", closefd=True)
+    proto_in = sys.stdin.buffer
+    try:
+        return _run_session_worker_loop(startup_path, proto_in, proto_out)
+    finally:
+        try:
+            proto_out.flush()
+        except OSError:
+            logger.debug("Ignoring proto_out flush error in session worker")
+        try:
+            os.dup2(proto_out.fileno(), 1)
+        except OSError:
+            logger.debug("Ignoring fd-1 restore error in session worker")
+        try:
+            proto_out.close()
+        except OSError:
+            logger.debug("Ignoring proto_out close error in session worker")
+
+
+def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -> int:
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            raw_cfg = Path(startup_path).read_bytes()
+            if not raw_cfg or len(raw_cfg) > _REQUEST_MAX_BYTES:
+                raise ValueError("parser_invalid_request")
+            cfg = _loads(raw_cfg)
+            if (
+                not isinstance(cfg, dict)
+                or set(cfg)
+                != {
+                    "version",
+                    "apk_path",
+                    "expected_sha256",
+                    "declared_sizes_path",
+                    "temp_dir",
+                    "parser_limits",
+                }
+                or cfg.get("version") != IPC_VERSION
+                or not isinstance(cfg.get("apk_path"), str)
+                or not isinstance(cfg.get("expected_sha256"), str)
+                or not isinstance(cfg.get("declared_sizes_path"), str)
+                or not isinstance(cfg.get("temp_dir"), str)
+            ):
+                raise ValueError("parser_invalid_request")
+            limits = _limits_from_request(cfg["parser_limits"])
+            declared_raw = _loads(Path(cfg["declared_sizes_path"]).read_bytes())
+            if not isinstance(declared_raw, dict) or any(
+                not isinstance(k, str) or type(v) is not int or v < 0
+                for k, v in declared_raw.items()
+            ):
+                raise ValueError("parser_invalid_request")
+            declared_sizes: dict[str, int] = declared_raw
+            apk_path: str = cfg["apk_path"]
+            expected_sha256: str = cfg["expected_sha256"]
+            temp_dir: str = cfg["temp_dir"]
+        except Exception as exc:  # noqa: BLE001 - report startup validation failure explicitly
+            _write_session_line(
+                proto_out,
+                {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_worker_failed",
+                    "message": str(exc),
+                },
+            )
+            return 0
+
+        from fxapk.core.apk import _open_shared_readonly
+        from fxapk.core.bounded_io import is_symlink_or_reparse_stat
+
+        try:
+            st = os.lstat(apk_path)
+            if is_symlink_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode):
+                raise OSError("APK path is symlink or non-regular file")
+            stat_sig = _stat_signature(st)
+            fh = _open_shared_readonly(apk_path)
+        except OSError:
+            _write_session_line(
+                proto_out,
+                {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Parser session could not open APK input.",
+                },
+            )
+            return 0
+
+        try:
+            hasher = hashlib.sha256()
+            chunk_hashes: list[bytes] = []
+            fh.seek(0)
+            while True:
+                chunk = _read_exact_up_to(fh, _SESSION_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                chunk_hashes.append(hashlib.sha256(chunk).digest())
+            file_size = fh.tell()
+            digest = hasher.hexdigest()
+            if not expected_sha256 or digest != expected_sha256:
+                _write_session_line(
+                    proto_out,
+                    {
+                        "version": IPC_VERSION,
+                        "kind": "error",
+                        "reason": "parser_input_changed",
+                        "message": "APK digest did not match expected snapshot digest.",
+                    },
+                )
+                return 0
+            st_after = os.lstat(apk_path)
+            if (
+                is_symlink_or_reparse_stat(st_after)
+                or _stat_signature(st_after) != stat_sig
+                or st_after.st_size != file_size
+            ):
+                _write_session_line(
+                    proto_out,
+                    {
+                        "version": IPC_VERSION,
+                        "kind": "error",
+                        "reason": "parser_input_changed",
+                        "message": "APK changed during session initialization.",
+                    },
+                )
+                return 0
+            fh.seek(0)
+            zf = zipfile.ZipFile(fh, "r")
+        except (OSError, zipfile.BadZipFile) as exc:
+            fh.close()
+            _write_session_line(
+                proto_out,
+                {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_worker_failed",
+                    "message": str(exc),
+                },
+            )
+            return 0
+
+        zip_entry_holder: list[Any] = [None]
+        limits_dict = limits.to_dict()
+        try:
+            _write_session_line(
+                proto_out,
+                {
+                    "version": IPC_VERSION,
+                    "kind": "ready",
+                    "stat_sig": list(stat_sig),
+                },
+            )
+            while True:
+                raw_line = proto_in.readline(_SESSION_LINE_MAX_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > _SESSION_LINE_MAX_BYTES:
+                    _write_session_line(
+                        proto_out,
+                        {
+                            "version": IPC_VERSION,
+                            "kind": "error",
+                            "req_id": 0,
+                            "reason": "parser_invalid_response",
+                            "message": "Session request exceeded line limit.",
+                            "decode_bytes": 0,
+                        },
+                    )
+                    break
+                req_id: int | None = None
+                decode_bytes = 0
+                data: bytes | None = None
+                try:
+                    req = _loads(raw_line)
+                    if (
+                        not isinstance(req, dict)
+                        or type(req.get("version")) is not int
+                        or req.get("version") != IPC_VERSION
+                        or not isinstance(req.get("operation"), str)
+                    ):
+                        raise ValueError("parser_invalid_request")
+                    op = req["operation"]
+                    if op == "shutdown":
+                        _write_session_line(proto_out, {"version": IPC_VERSION, "kind": "bye"})
+                        break
+                    if op != "read_file":
+                        raise ValueError("parser_invalid_request")
+                    req_id = req.get("req_id")
+                    file_path = req.get("file_path")
+                    max_bytes = req.get("max_bytes")
+                    if (
+                        set(req) != {"version", "operation", "req_id", "file_path", "max_bytes"}
+                        or type(req_id) is not int
+                        or req_id <= 0
+                        or not isinstance(file_path, str)
+                        or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0))
+                    ):
+                        raise ValueError("parser_invalid_request")
+
+                    span_ok_before, _ = _verify_member_span_chunks(
+                        apk_path, zf, file_path, chunk_hashes, file_size, expected_sha256
+                    )
+                    if not _check_apk_fresh(
+                        apk_path, stat_sig, expected_sha256
+                    ) or not span_ok_before:
+                        _write_session_line(
+                            proto_out,
+                            {
+                                "version": IPC_VERSION,
+                                "kind": "error",
+                                "req_id": req_id,
+                                "reason": "parser_input_changed",
+                                "message": "APK input changed since session started.",
+                                "decode_bytes": 0,
+                            },
+                        )
+                        continue
+
+                    data, failure_reason, decode_bytes = _session_extract_member(
+                        zf,
+                        fh,
+                        zip_entry_holder,
+                        declared_sizes,
+                        file_path,
+                        max_bytes,
+                    )
+
+                    span_ok_after, span_receipt = _verify_member_span_chunks(
+                        apk_path, zf, file_path, chunk_hashes, file_size, expected_sha256
+                    )
+                    if not _check_apk_fresh(
+                        apk_path, stat_sig, expected_sha256
+                    ) or not span_ok_after:
+                        data = None
+                        _write_session_line(
+                            proto_out,
+                            {
+                                "version": IPC_VERSION,
+                                "kind": "error",
+                                "req_id": req_id,
+                                "reason": "parser_input_changed",
+                                "message": "APK input changed during session read.",
+                                "decode_bytes": decode_bytes,
+                            },
+                        )
+                        continue
+
+                    if data is not None:
+                        data_len = len(data)
+                        if not _wire_output_budget_ok(data_len, limits.max_output_bytes):
+                            data = None
+                            _write_session_line(
+                                proto_out,
+                                {
+                                    "version": IPC_VERSION,
+                                    "kind": "error",
+                                    "req_id": req_id,
+                                    "reason": "parser_output_limit",
+                                    "message": "Member exceeds parser output budget.",
+                                    "decode_bytes": decode_bytes,
+                                },
+                            )
+                            continue
+                        fd, out_path = tempfile.mkstemp(prefix="m-", suffix=".bin", dir=temp_dir)
+                        try:
+                            with os.fdopen(fd, "wb") as out_fh:
+                                out_fh.write(data)
+                        except OSError:
+                            try:
+                                Path(out_path).unlink(missing_ok=True)
+                            except OSError:
+                                logger.debug("Ignoring temp file unlink error in session worker")
+                            raise
+                        finally:
+                            data = None
+                        out_name = os.path.basename(out_path)
+                        reply_obj: dict[str, Any] = {
+                            "version": IPC_VERSION,
+                            "kind": "read_file",
+                            "req_id": req_id,
+                            "file_name": out_name,
+                            "size": data_len,
+                            "failure_reason": None,
+                            "decode_bytes": decode_bytes,
+                            "parser_limits": limits_dict,
+                        }
+                        if span_receipt is not None:
+                            reply_obj["span"] = span_receipt
+                        _write_session_line(proto_out, reply_obj)
+                    else:
+                        _write_session_line(
+                            proto_out,
+                            {
+                                "version": IPC_VERSION,
+                                "kind": "read_file",
+                                "req_id": req_id,
+                                "file_name": None,
+                                "size": 0,
+                                "failure_reason": failure_reason,
+                                "decode_bytes": decode_bytes,
+                                "parser_limits": limits_dict,
+                            },
+                        )
+                except MemoryError:
+                    data = None
+                    _write_session_line(
+                        proto_out,
+                        {
+                            "version": IPC_VERSION,
+                            "kind": "error",
+                            "req_id": req_id,
+                            "reason": "parser_memory_limit",
+                            "message": "Parser session worker raised MemoryError.",
+                            "decode_bytes": decode_bytes,
+                        },
+                    )
+                    return 1
+                except Exception as exc:  # noqa: BLE001 - isolate per-request error
+                    data = None
+                    _write_session_line(
+                        proto_out,
+                        {
+                            "version": IPC_VERSION,
+                            "kind": "error",
+                            "req_id": req_id,
+                            "reason": "parser_worker_failed",
+                            "message": str(exc),
+                            "decode_bytes": decode_bytes,
+                        },
+                    )
+                finally:
+                    # Release payload eagerly so consecutive large member reads do not overlap in RAM.
+                    data = None
+        finally:
+            try:
+                zf.close()
+            except OSError:
+                logger.debug("Ignoring ZipFile close error in session worker")
+            try:
+                fh.close()
+            except OSError:
+                logger.debug("Ignoring APK stream close error in session worker")
+    return 0
+
+
+def _cleanup_session_resources(
+    proc_holder: list[Any], temp_dir: tempfile.TemporaryDirectory[str]
+) -> None:
+    proc = proc_holder[0]
+    proc_holder[0] = None
+    if proc is not None:
+        try:
+            proc.kill_and_reap()
+        except Exception:  # noqa: BLE001 - finalizer cleanup must not raise
+            logger.debug("Ignoring process reap error in session finalizer", exc_info=True)
+    try:
+        temp_dir.cleanup()
+    except OSError:
+        logger.debug("Ignoring temp_dir cleanup error in session finalizer")
+
+
+def _send_line_bounded(proc: Any, payload: bytes, timeout: float) -> str:
+    """Call proc.send_line(payload) within *timeout* seconds ('ok' | 'timeout' | 'error')."""
+    if timeout <= 0.0:
+        return "timeout"
+    outcome: list[str] = []
+
+    def _writer() -> None:
+        try:
+            proc.send_line(payload)
+            outcome.append("ok")
+        except (OSError, ValueError):
+            outcome.append("error")
+
+    worker = threading.Thread(target=_writer, name="fxapk-session-send", daemon=True)
+    worker.start()
+    worker.join(timeout=timeout)
+    if worker.is_alive():
+        return "timeout"
+    return outcome[0] if outcome else "error"
+
+
+def _parse_member_span_receipt(raw: Any) -> tuple[int, int, int, tuple[bytes, ...]] | None:
+    if raw is None:
+        return None
+    if (
+        not isinstance(raw, dict)
+        or set(raw) != {"file_size", "chunk_size", "first_chunk", "hashes"}
+        or type(raw.get("file_size")) is not int
+        or raw["file_size"] <= 0
+        or type(raw.get("chunk_size")) is not int
+        or raw["chunk_size"] != _SESSION_CHUNK_BYTES
+        or type(raw.get("first_chunk")) is not int
+        or raw["first_chunk"] < 0
+        or not isinstance(raw.get("hashes"), list)
+        or not raw["hashes"]
+        or len(raw["hashes"]) > 256
+    ):
+        return None
+    digests: list[bytes] = []
+    for item in raw["hashes"]:
+        if not isinstance(item, str) or _SPAN_HEX_RE.fullmatch(item) is None:
+            return None
+        digests.append(bytes.fromhex(item))
+    return (raw["file_size"], raw["chunk_size"], raw["first_chunk"], tuple(digests))
+
+
+class ParserReadSession:
+    """Persistent Job-Object/process-group isolated worker for lazy member reads.
+
+    At most one active session is allowed per Python process so nested execution
+    respects the outer ``max_processes=4`` Job Object constraint.
+    """
+
+    def __init__(
+        self,
+        *,
+        apk_path: str,
+        expected_sha256: str,
+        declared_sizes: dict[str, int],
+        limits: ParserLimits,
+        deadline: float | None = None,
+    ) -> None:
+        from fxapk.core.proctree import OwnedProcessSession, OwnedSessionError
+
+        self._apk_path = apk_path
+        self._expected_sha256 = expected_sha256
+        self._limits = limits
+        self._lock = threading.Lock()
+        self._req_id = 0
+        self._closed = False
+        self._proc_holder: list[Any] = [None]
+        self._proc: Any = None
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self.stat_sig: tuple[int, int, int, int] | None = None
+        self.startup_error_reason: str | None = None
+        self.startup_diagnostic: str | None = None
+        self.ownership_complete: bool = False
+        self.termination_complete: bool | None = None
+        self.last_cleanup_diagnostic: str | None = None
+        self.last_member_span: tuple[int, int, int, tuple[bytes, ...]] | None = None
+
+        effective_deadline = (
+            deadline if deadline is not None else (time.monotonic() + limits.timeout_sec)
+        )
+
+        # Serialize startup across concurrent callers so peak live persistent workers never exceeds 1
+        # (enforcing the outer max_processes=4 Windows Job Object constraint even during startup).
+        with _SESSION_STARTUP_LOCK:
+            if effective_deadline - time.monotonic() <= 0.0:
+                self._closed = True
+                self.startup_error_reason = "parser_timeout"
+                return
+
+            if not close_active_read_session():
+                self._closed = True
+                self.termination_complete = False
+                self.last_cleanup_diagnostic = "worker_tree_unverified"
+                self.startup_error_reason = "parser_worker_failed"
+                self.startup_diagnostic = "worker_tree_unverified"
+                return
+
+            if effective_deadline - time.monotonic() <= 0.0:
+                self._closed = True
+                self.startup_error_reason = "parser_timeout"
+                return
+
+            base_dir = os.environ.get(_ENV_SESSION_TEMP_ROOT) or None
+            if base_dir and not os.path.isdir(base_dir):
+                base_dir = None
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="fxapk-session-", dir=base_dir)
+            weakref.finalize(self, _cleanup_session_resources, self._proc_holder, self._temp_dir)
+
+            try:
+                temp_root = Path(self._temp_dir.name)
+                declared_path = temp_root / "declared_sizes.json"
+                declared_path.write_bytes(
+                    json.dumps(
+                        declared_sizes,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                )
+                startup_path = temp_root / "startup.json"
+                startup_path.write_bytes(
+                    json.dumps(
+                        {
+                            "version": IPC_VERSION,
+                            "apk_path": apk_path,
+                            "expected_sha256": expected_sha256,
+                            "declared_sizes_path": str(declared_path),
+                            "temp_dir": str(temp_root),
+                            "parser_limits": limits.to_dict(),
+                        },
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                )
+                proc = OwnedProcessSession.start(
+                    [sys.executable, "-m", "fxapk.core.parser_worker", "--session", str(startup_path)],
+                    memory_bytes=limits.memory_bytes,
+                    max_processes=2,
+                    max_line_bytes=_SESSION_LINE_MAX_BYTES,
+                    max_stderr_bytes=limits.max_stderr_bytes,
+                )
+            except OwnedSessionError as exc:
+                self._closed = True
+                self._temp_dir.cleanup()
+                self.startup_error_reason = (
+                    "parser_memory_limit_unavailable"
+                    if exc.reason_code == "memory_limit_unavailable"
+                    else "parser_worker_failed"
+                )
+                if exc.reason_code in ("job_assignment_failed", "exit_tracking_unavailable"):
+                    self.startup_diagnostic = "worker_tree_unverified"
+                return
+            except (OSError, TypeError, ValueError):
+                self._closed = True
+                self._temp_dir.cleanup()
+                self.startup_error_reason = "parser_worker_failed"
+                return
+
+            self._proc = proc
+            self._proc_holder[0] = proc
+            self.ownership_complete = bool(getattr(proc, "ownership_complete", False))
+            if not self.ownership_complete:
+                self.kill_and_reap()
+                self.startup_error_reason = "parser_worker_failed"
+                self.startup_diagnostic = "worker_tree_unverified"
+                return
+
+            # Wait for ready handshake within the shared monotonic deadline.
+            rem_ready = max(0.0, effective_deadline - time.monotonic())
+            kind, line = proc.recv_line(timeout=rem_ready)
+            if kind == "timeout":
+                terminated = self.kill_and_reap()
+                if not terminated:
+                    self.startup_error_reason = "parser_worker_failed"
+                    self.startup_diagnostic = "worker_tree_unverified"
+                else:
+                    self.startup_error_reason = "parser_timeout"
+                return
+            if kind != "line" or line is None:
+                oom = proc.detect_oom()
+                terminated = self.kill_and_reap()
+                if not terminated:
+                    self.startup_error_reason = "parser_worker_failed"
+                    self.startup_diagnostic = "worker_tree_unverified"
+                else:
+                    self.startup_error_reason = "parser_memory_limit" if oom else "parser_crashed"
+                return
+            try:
+                msg = _loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+                terminated = self.kill_and_reap()
+                self.startup_error_reason = (
+                    "parser_worker_failed" if not terminated else "parser_invalid_response"
+                )
+                if not terminated:
+                    self.startup_diagnostic = "worker_tree_unverified"
+                return
+            if not isinstance(msg, dict) or msg.get("version") != IPC_VERSION:
+                terminated = self.kill_and_reap()
+                self.startup_error_reason = (
+                    "parser_worker_failed" if not terminated else "parser_invalid_response"
+                )
+                if not terminated:
+                    self.startup_diagnostic = "worker_tree_unverified"
+                return
+            if msg.get("kind") == "error":
+                reason = msg.get("reason")
+                terminated = self.kill_and_reap()
+                if not terminated:
+                    self.startup_error_reason = "parser_worker_failed"
+                    self.startup_diagnostic = "worker_tree_unverified"
+                    return
+                self.startup_error_reason = (
+                    reason
+                    if reason
+                    in {
+                        "parser_input_changed",
+                        "parser_memory_limit",
+                        "parser_invalid_response",
+                        "parser_output_limit",
+                    }
+                    else "parser_worker_failed"
+                )
+                return
+            raw_sig = msg.get("stat_sig")
+            if (
+                msg.get("kind") != "ready"
+                or not isinstance(raw_sig, list)
+                or len(raw_sig) != 4
+                or any(type(v) is not int for v in raw_sig)
+            ):
+                terminated = self.kill_and_reap()
+                self.startup_error_reason = (
+                    "parser_worker_failed" if not terminated else "parser_invalid_response"
+                )
+                if not terminated:
+                    self.startup_diagnostic = "worker_tree_unverified"
+                return
+            self.stat_sig = (raw_sig[0], raw_sig[1], raw_sig[2], raw_sig[3])
+            with _ACTIVE_SESSION_LOCK:
+                global _ACTIVE_SESSION
+                if not self._closed:
+                    _ACTIVE_SESSION = self
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def is_alive(self) -> bool:
+        return not self._closed and self._proc is not None and self._proc.is_alive()
+
+    def read_file(
+        self,
+        file_path: str,
+        *,
+        max_bytes: int | None = None,
+        deadline: float | None = None,
+    ) -> tuple[bytes | None, str | None, str | None, int]:
+        with self._lock:
+            self.last_member_span = None
+            if self.startup_error_reason is not None:
+                return None, self.startup_error_reason, self.startup_diagnostic, 0
+            if not self.is_alive():
+                return None, "parser_crashed", None, 0
+            effective_deadline = (
+                deadline
+                if deadline is not None
+                else (time.monotonic() + self._limits.timeout_sec)
+            )
+            rem_send = effective_deadline - time.monotonic()
+            if rem_send <= 0.0:
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_timeout", None, 0
+            self._req_id += 1
+            req_id = self._req_id
+            payload = (
+                json.dumps(
+                    {
+                        "version": IPC_VERSION,
+                        "operation": "read_file",
+                        "req_id": req_id,
+                        "file_path": file_path,
+                        "max_bytes": max_bytes,
+                    },
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            send_status = _send_line_bounded(self._proc, payload, rem_send)
+            if send_status == "timeout":
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_timeout", None, 0
+            if send_status != "ok":
+                oom = self._proc.detect_oom()
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_memory_limit" if oom else "parser_crashed", None, 0
+
+            rem_recv = max(0.0, effective_deadline - time.monotonic())
+            kind, line = self._proc.recv_line(timeout=rem_recv)
+            if kind == "timeout":
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_timeout", None, 0
+            if kind == "oversize":
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_output_limit", None, 0
+            if kind != "line" or line is None:
+                oom = self._proc.detect_oom()
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_memory_limit" if oom else "parser_crashed", None, 0
+
+            try:
+                resp = _loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError, RecursionError):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+
+            if (
+                not isinstance(resp, dict)
+                or type(resp.get("version")) is not int
+                or resp.get("version") != IPC_VERSION
+                or not isinstance(resp.get("kind"), str)
+            ):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+
+            if resp["kind"] == "error":
+                allowed_err_keys = {"version", "kind", "req_id", "reason", "message", "decode_bytes"}
+                required_err_keys = {"version", "kind", "req_id", "reason", "message"}
+                resp_keys = set(resp)
+                err_req_id = resp.get("req_id")
+                err_decode = resp.get("decode_bytes", 0)
+                if (
+                    not (required_err_keys <= resp_keys <= allowed_err_keys)
+                    or type(err_req_id) is not int
+                    or err_req_id != req_id
+                    or type(err_decode) is not int
+                    or err_decode < 0
+                    or not isinstance(resp.get("reason"), str)
+                    or not isinstance(resp.get("message"), str)
+                ):
+                    terminated = self._kill_locked()
+                    if not terminated:
+                        return None, "parser_worker_failed", "worker_tree_unverified", 0
+                    return None, "parser_invalid_response", None, 0
+                reason = resp["reason"]
+                if reason == "parser_output_limit":
+                    return None, "parser_output_limit", None, err_decode
+                if reason == "parser_input_changed":
+                    terminated = self._close_locked()
+                    if not terminated:
+                        return None, "parser_worker_failed", "worker_tree_unverified", err_decode
+                    return None, "parser_input_changed", None, err_decode
+                if reason == "parser_memory_limit":
+                    terminated = self._kill_locked()
+                    if not terminated:
+                        return None, "parser_worker_failed", "worker_tree_unverified", err_decode
+                    return None, "parser_memory_limit", None, err_decode
+                terminated = self._kill_locked()
+                diag = "worker_tree_unverified" if not terminated else None
+                return None, "parser_worker_failed", diag, err_decode
+
+            required_keys = {
+                "version",
+                "kind",
+                "req_id",
+                "file_name",
+                "size",
+                "failure_reason",
+                "decode_bytes",
+                "parser_limits",
+            }
+            resp_keys = set(resp)
+            if (
+                resp["kind"] != "read_file"
+                or not (required_keys <= resp_keys <= (required_keys | {"span"}))
+                or resp["req_id"] != req_id
+                or resp["parser_limits"] != self._limits.to_dict()
+            ):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+
+            decode_bytes = resp["decode_bytes"]
+            size = resp["size"]
+            file_name = resp["file_name"]
+            failure_reason = resp["failure_reason"]
+            if (
+                type(decode_bytes) is not int
+                or decode_bytes < 0
+                or type(size) is not int
+                or size < 0
+                or (failure_reason is not None and not isinstance(failure_reason, str))
+                or (file_name is not None and failure_reason is not None)
+            ):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+
+            if file_name is None:
+                return None, failure_reason or "unavailable_context", None, decode_bytes
+
+            parsed_span: tuple[int, int, int, tuple[bytes, ...]] | None = None
+            if "span" in resp:
+                parsed_span = _parse_member_span_receipt(resp["span"])
+                if parsed_span is None:
+                    terminated = self._kill_locked()
+                    if not terminated:
+                        return None, "parser_worker_failed", "worker_tree_unverified", 0
+                    return None, "parser_invalid_response", None, 0
+
+            if (
+                not isinstance(file_name, str)
+                or _SESSION_MEMBER_FILE_RE.fullmatch(file_name) is None
+                or not _wire_output_budget_ok(size, self._limits.max_output_bytes)
+            ):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+
+            from fxapk.core.bounded_io import is_symlink_or_reparse_stat
+
+            out_temp_dir = self._temp_dir
+            if out_temp_dir is None:
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+            out_path = Path(out_temp_dir.name) / file_name
+            try:
+                st = os.lstat(out_path)
+                if (
+                    is_symlink_or_reparse_stat(st)
+                    or not stat.S_ISREG(st.st_mode)
+                    or st.st_size != size
+                    or not _wire_output_budget_ok(st.st_size, self._limits.max_output_bytes)
+                ):
+                    terminated = self._kill_locked()
+                    if not terminated:
+                        return None, "parser_worker_failed", "worker_tree_unverified", 0
+                    return None, "parser_invalid_response", None, 0
+                open_flags = (
+                    os.O_RDONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_BINARY", 0)
+                )
+                fd = os.open(str(out_path), open_flags)
+                fd_owned = True
+                try:
+                    fst = os.fstat(fd)
+                    if not stat.S_ISREG(fst.st_mode) or fst.st_size != size:
+                        terminated = self._kill_locked()
+                        if not terminated:
+                            return None, "parser_worker_failed", "worker_tree_unverified", 0
+                        return None, "parser_invalid_response", None, 0
+                    out_fh = os.fdopen(fd, "rb")
+                    fd_owned = False
+                    with out_fh:
+                        data = out_fh.read(size + 1)
+                finally:
+                    if fd_owned:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            logger.debug("Ignoring fd close error on session read")
+            except OSError:
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+            finally:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("Ignoring session member temp file unlink error")
+
+            if len(data) != size or not _wire_output_budget_ok(
+                len(data), self._limits.max_output_bytes
+            ):
+                terminated = self._kill_locked()
+                if not terminated:
+                    return None, "parser_worker_failed", "worker_tree_unverified", 0
+                return None, "parser_invalid_response", None, 0
+            self.last_member_span = parsed_span
+            return data, None, None, decode_bytes
+
+    def _unregister(self) -> None:
+        with _ACTIVE_SESSION_LOCK:
+            global _ACTIVE_SESSION
+            if _ACTIVE_SESSION is self:
+                _ACTIVE_SESSION = None
+
+    def _close_locked(self) -> bool:
+        if self._closed:
+            return self.termination_complete is not False
+        self._closed = True
+        self._unregister()
+        proc = self._proc
+        self._proc = None
+        self._proc_holder[0] = None
+        terminated = True
+        if proc is not None:
+            shutdown_status = _send_line_bounded(
+                proc, b'{"version":1,"operation":"shutdown"}\n', 0.5
+            )
+            if shutdown_status == "timeout":
+                terminated = bool(proc.kill_and_reap())
+            else:
+                terminated = bool(proc.close_graceful(timeout=1.5))
+            if hasattr(proc, "termination_complete") and not proc.termination_complete:
+                terminated = False
+        self.termination_complete = terminated
+        if not terminated:
+            self.last_cleanup_diagnostic = "worker_tree_unverified"
+            logger.warning("isolated parser session close unverified (worker_tree_unverified)")
+        temp_dir = getattr(self, "_temp_dir", None)
+        if temp_dir is not None:
+            try:
+                temp_dir.cleanup()
+            except OSError:
+                logger.debug("Ignoring temp_dir cleanup error on session close")
+        return terminated
+
+    def _kill_locked(self) -> bool:
+        if self._closed:
+            return self.termination_complete is not False
+        self._closed = True
+        self._unregister()
+        proc = self._proc
+        self._proc = None
+        self._proc_holder[0] = None
+        terminated = True
+        if proc is not None:
+            terminated = bool(proc.kill_and_reap())
+            if hasattr(proc, "termination_complete") and not proc.termination_complete:
+                terminated = False
+        self.termination_complete = terminated
+        if not terminated:
+            self.last_cleanup_diagnostic = "worker_tree_unverified"
+            logger.warning("isolated parser session kill unverified (worker_tree_unverified)")
+        temp_dir = getattr(self, "_temp_dir", None)
+        if temp_dir is not None:
+            try:
+                temp_dir.cleanup()
+            except OSError:
+                logger.debug("Ignoring temp_dir cleanup error on session kill")
+        return terminated
+
+    def close(self) -> bool:
+        with self._lock:
+            return self._close_locked()
+
+    def kill_and_reap(self) -> bool:
+        with self._lock:
+            return self._kill_locked()
+
+
+def close_active_read_session() -> bool:
+    """Close the process-global active ParserReadSession; returns whether cleanup was verified."""
+    with _ACTIVE_SESSION_LOCK:
+        global _ACTIVE_SESSION
+        active = _ACTIVE_SESSION
+        _ACTIVE_SESSION = None
+    if active is not None:
+        return active.close()
+    return True
+
+
+atexit.register(close_active_read_session)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
+    if len(args) == 2 and args[0] == "--session":
+        return _run_session_worker(args[1])
     if len(args) != 1:
         return 2
     try:
         request = _read_request(args[0])
+        response_path = (
+            request.get("response_path") if request.get("operation") == "load" else None
+        )
         with contextlib.redirect_stdout(sys.stderr):
             response = _handle_request(request)
-        encoded = json.dumps(
-            response, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-        ).encode("utf-8")
+        if (
+            isinstance(response_path, str)
+            and response_path
+            and isinstance(response, dict)
+            and response.get("kind") == "snapshot"
+        ):
+            req_limits = _limits_from_request(request.get("parser_limits"))
+            try:
+                with open(response_path, "wb") as out_fh:
+                    writer = _BoundedUtf8Writer(out_fh, req_limits.max_output_bytes)
+                    json.dump(
+                        response,
+                        writer,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                    )
+            except _ResponseOutputLimitError:
+                try:
+                    Path(response_path).unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("Ignoring oversized response_path unlink error")
+                del response
+                gc.collect()
+                encoded = json.dumps(
+                    {
+                        "version": IPC_VERSION,
+                        "kind": "error",
+                        "reason": "parser_output_limit",
+                        "message": "Parser worker snapshot exceeded max_output_bytes.",
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            else:
+                del response
+                gc.collect()
+                encoded = json.dumps(
+                    {"version": IPC_VERSION, "kind": "file_ref"},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+        else:
+            encoded = json.dumps(
+                response, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+            ).encode("utf-8")
     except MemoryError:
         encoded = json.dumps({
             "version": IPC_VERSION,

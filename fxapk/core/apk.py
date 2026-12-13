@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import array
 import hashlib
 import io
 import logging
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import weakref
 import zipfile
 import zlib
 from collections.abc import Iterable, Iterator, Mapping
@@ -977,6 +979,808 @@ def _install_bounded_zip_extract_shim() -> None:
         )
 
 
+_BLOATED_MANIFEST_STREAM_THRESHOLD = 2 * 1024 * 1024
+_PINNED_CHUNK_BYTES = 256 * 1024
+
+
+class ApkInputChangedError(RuntimeError):
+    """Raised when the backing APK bytes mutate after the acquisition digest was computed."""
+
+
+def _read_exact_fd(fd: int, pos: int, n: int) -> bytes:
+    os.lseek(fd, pos, os.SEEK_SET)
+    buf = bytearray()
+    while len(buf) < n:
+        part = os.read(fd, n - len(buf))
+        if not part:
+            break
+        buf.extend(part)
+    return bytes(buf)
+
+
+def _read_stream_exact_up_to(fh: BinaryIO, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        part = fh.read(n - len(buf))
+        if not part:
+            break
+        buf.extend(part)
+    return bytes(buf)
+
+
+def _open_shared_readonly(path: str, *, buffering: int = -1) -> BinaryIO:
+    """Open a file read-only without blocking Windows overwrite/unlink in tests."""
+    if sys.platform == "win32":
+        import ctypes
+        import ctypes.wintypes as wintypes
+        import msvcrt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        )
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.CreateFileW(
+            path,
+            0x80000000,  # GENERIC_READ
+            0x00000007,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            None,
+            3,           # OPEN_EXISTING
+            0x00000080,  # FILE_ATTRIBUTE_NORMAL
+            None,
+        )
+        invalid = ctypes.c_void_p(-1).value
+        if not handle or handle == invalid:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
+        except OSError:
+            k32.CloseHandle(handle)
+            raise
+        try:
+            return cast(BinaryIO, os.fdopen(fd, "rb", buffering=buffering))
+        except OSError:
+            os.close(fd)
+            raise
+    return cast(BinaryIO, open(path, "rb", buffering=buffering))
+
+
+def _close_file_quietly(fh: Any) -> None:
+    if fh is None:
+        return
+    try:
+        if not getattr(fh, "closed", False):
+            fh.close()
+    except OSError:
+        logger.debug("Ignoring close error on pinned APK stream")
+
+
+def _hash_pinned_stream_with_chunks(fh: BinaryIO) -> tuple[str, list[bytes], int]:
+    """Hash a pinned binary stream once, returning (sha256_hex, per_256k_chunk_digests, file_size)."""
+    prev = fh.tell()
+    try:
+        fh.seek(0)
+        digest = hashlib.sha256()
+        chunk_hashes: list[bytes] = []
+        total = 0
+        while True:
+            chunk = _read_stream_exact_up_to(fh, _PINNED_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            digest.update(chunk)
+            chunk_hashes.append(hashlib.sha256(chunk).digest())
+        return digest.hexdigest(), chunk_hashes, total
+    finally:
+        fh.seek(prev)
+
+
+def _sha256_pinned_stream(fh: BinaryIO) -> str:
+    digest, _chunks, _size = _hash_pinned_stream_with_chunks(fh)
+    return digest
+
+
+class _StreamedAXMLAdapter:
+    """Minimal AXMLPrinter-compatible adapter backed by a streamed lxml Element."""
+
+    __slots__ = ("_root",)
+
+    def __init__(self, root: Any) -> None:
+        self._root = root
+
+    def get_xml(self, pretty: bool = True) -> bytes:
+        import lxml.etree as etree  # type: ignore[reportMissingModuleSource]
+
+        return bytes(etree.tostring(self._root, encoding="utf-8", pretty_print=pretty))
+
+    def get_buff(self) -> bytes:
+        return self.get_xml(pretty=False)
+
+    def get_xml_obj(self) -> Any:
+        return self._root
+
+    def is_valid(self) -> bool:
+        return self._root is not None
+
+    def is_packed(self) -> bool:
+        return False
+
+
+class _DetachedStringItem:
+    """Lightweight StringDataItem view holding only raw MUTF-8 bytes + DEX offset."""
+
+    __slots__ = ("data", "offset")
+
+    def __init__(self, data: bytes, offset: int) -> None:
+        self.data = data
+        self.offset = offset
+
+    def get(self) -> str:
+        from androguard.core import mutf8
+
+        try:
+            return mutf8.decode(self.data)
+        except UnicodeDecodeError:
+            logger.debug("Impossible to decode MUTF-8 DEX string at offset=%d", self.offset)
+            return f"ANDROGUARD[INVALID_STRING] {self.data!r}"
+
+
+class _DetachedStringSeq(list):
+    """Compact list subclass preserving true available_records without pinning DEX objects."""
+
+    __slots__ = ("_raw_items", "_offsets", "_total_len")
+
+    def __init__(self, raw_items: list[bytes], offsets: array.array, total_len: int) -> None:
+        super().__init__()
+        self._raw_items = raw_items
+        self._offsets = offsets
+        self._total_len = total_len
+
+    def __len__(self) -> int:
+        return self._total_len
+
+    def __bool__(self) -> bool:
+        return self._total_len > 0
+
+    def __iter__(self) -> Iterator[_DetachedStringItem]:
+        for data, offset in zip(self._raw_items, self._offsets):
+            yield _DetachedStringItem(data, int(offset))
+
+
+class _DetachedDexSource:
+    """Minimal DEX string source detached from heavy androguard DEX/ClassManager state."""
+
+    __slots__ = ("strings", "_fxapk_provenance")
+
+    def __init__(self, strings: _DetachedStringSeq, provenance: dict[str, Any] | None) -> None:
+        self.strings = strings
+        if provenance is not None:
+            self._fxapk_provenance = provenance
+
+    def get_strings(self) -> list[str]:
+        return [item.get() for item in self.strings]
+
+
+def _detach_dex_object(dex: Any) -> Any:
+    """Detach string data from a real androguard DEX so the heavy DEX object frees immediately."""
+    if getattr(type(dex), "__module__", "") != "androguard.core.dex":
+        return dex
+    items = getattr(dex, "strings", None)
+    if not isinstance(items, (list, tuple)):
+        return dex
+    max_records = DecodeLimits().records
+    total_len = len(items)
+    raw_items: list[bytes] = []
+    offsets = array.array("Q")
+    for idx, item in enumerate(items):
+        if idx >= max_records:
+            break
+        raw = getattr(item, "data", None)
+        off = getattr(item, "offset", None)
+        if not isinstance(raw, bytes) or type(off) is not int or off < 0:
+            return dex
+        raw_items.append(raw)
+        offsets.append(off)
+    provenance = getattr(dex, "_fxapk_provenance", None)
+    return _DetachedDexSource(
+        _DetachedStringSeq(raw_items, offsets, total_len),
+        dict(provenance) if isinstance(provenance, dict) else None,
+    )
+
+
+def _build_streaming_apk(path: str, base_apk_cls: type[Any]) -> Any:
+    """Build a file-backed APK subclass that streams bloated AXML and avoids full-APK RAM copy."""
+    if (
+        getattr(base_apk_cls, "__module__", "") != "androguard.core.apk"
+        or getattr(base_apk_cls.__init__, "__module__", "") != "androguard.core.apk"
+    ):
+        return base_apk_cls(path)
+
+    from apkInspector.headers import ZipEntry
+    from androguard.core import androconf
+    from androguard.core.apk import APKV2SignatureBlock, BrokenAPKError
+    from androguard.core.axml import AXMLPrinter
+    from androguard.core.resources import public
+
+    from fxapk.core.axml_stream import (
+        AxmlStreamError,
+        BytesSliceStream,
+        ManifestSizeExceededError,
+        ZipMemberStream,
+        ZipSliceStream,
+        parse_axml_to_etree,
+    )
+
+    attr_resolver = public.SYSTEM_RESOURCES["attributes"]["inverse"].get
+
+    class _StreamingAPK(base_apk_cls):  # type: ignore[valid-type, misc]
+        def __init__(self, filename: str) -> None:
+            self.filename = filename
+            self.xml = {}
+            self.axml = {}
+            self.arsc = {}
+            self.package = ""
+            self.androidversion = {}
+            self.permissions = []
+            self.uses_permissions = []
+            self.declared_permissions = {}
+            self.valid_apk = False
+            self._is_signed_v2 = None
+            self._is_signed_v3 = None
+            self._v2_blocks = []
+            self._is_signed_v31 = None
+            self._v2_signing_data = None
+            self._v3_signing_data = None
+            self._v31_signing_data = None
+            self._files = {}
+            self.files_crc32 = {}
+            self._APK__raw = b""
+            self._acquisition_sha256: str = ""
+            self._chunk_hashes: list[bytes] | None = None
+            self._verified_file_size: int | None = None
+            self._fh: BinaryIO | None = _open_shared_readonly(filename)
+            weakref.finalize(self, _close_file_quietly, self._fh)
+            try:
+                acq_sha, acq_chunks, acq_size = _hash_pinned_stream_with_chunks(self._fh)
+                self._acquisition_sha256 = acq_sha
+                self._chunk_hashes = acq_chunks
+                self._verified_file_size = acq_size
+                self.zip = ZipEntry.parse(self._fh, True)
+                if acq_size > 0:
+                    tail_start = max(0, acq_size - min(acq_size, 65_535 + 22))
+                    self._verify_span_chunks(tail_start, acq_size)
+                self._apk_analysis()
+            except Exception:
+                self.close()
+                raise
+
+        def close(self) -> None:
+            fh = getattr(self, "_fh", None)
+            self._fh = None
+            _close_file_quietly(fh)
+            self._APK__raw = b""
+            self.xml.clear()
+            self.axml.clear()
+            self.arsc.clear()
+
+        def get_pinned_stream(self) -> BinaryIO | None:
+            fh = getattr(self, "_fh", None)
+            if fh is not None and not getattr(fh, "closed", False):
+                return fh
+            return None
+
+        def get_acquisition_sha256(self) -> str:
+            return self._acquisition_sha256
+
+        def set_verified_chunks(self, chunk_hashes: list[bytes], file_size: int) -> None:
+            self._chunk_hashes = list(chunk_hashes)
+            self._verified_file_size = int(file_size)
+
+        def _verify_span_chunks(self, start: int, end: int) -> None:
+            if self._chunk_hashes is None or self._verified_file_size is None:
+                return
+            fh = self.get_pinned_stream()
+            if fh is None:
+                raise ApkInputChangedError("Pinned APK stream closed before verification")
+            prev = fh.tell()
+            try:
+                fd = fh.fileno()
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size != self._verified_file_size:
+                    raise ApkInputChangedError("APK file size changed after acquisition digest")
+                if self._verified_file_size == 0 or start == end:
+                    return
+                if start < 0 or end < start or end > self._verified_file_size:
+                    raise ApkInputChangedError("APK verification span out of bounds")
+                first_chunk = start // _PINNED_CHUNK_BYTES
+                last_chunk = (end - 1) // _PINNED_CHUNK_BYTES
+                if last_chunk >= len(self._chunk_hashes):
+                    raise ApkInputChangedError("APK chunk index out of bounds")
+                for cidx in range(first_chunk, last_chunk + 1):
+                    chunk_start = cidx * _PINNED_CHUNK_BYTES
+                    expected_len = min(_PINNED_CHUNK_BYTES, self._verified_file_size - chunk_start)
+                    raw_chunk = _read_exact_fd(fd, chunk_start, expected_len)
+                    if (
+                        len(raw_chunk) != expected_len
+                        or hashlib.sha256(raw_chunk).digest() != self._chunk_hashes[cidx]
+                    ):
+                        raise ApkInputChangedError("APK bytes modified after acquisition")
+            except ApkInputChangedError:
+                raise
+            except OSError as exc:
+                raise ApkInputChangedError("APK stream verification I/O error") from exc
+            finally:
+                try:
+                    fh.seek(prev)
+                except OSError:
+                    logger.debug("Ignoring seek restore error on pinned APK stream")
+
+        def _verify_all_chunks_on_fh(self) -> None:
+            if self._verified_file_size is None:
+                return
+            self._verify_span_chunks(0, self._verified_file_size)
+
+        def _verify_member_span_on_fh(self, filename: str) -> None:
+            if self._chunk_hashes is None or self._verified_file_size is None:
+                return
+            fh = self.get_pinned_stream()
+            if fh is None:
+                raise ApkInputChangedError("Pinned APK stream closed before member read")
+            cd = self.zip.central_directory.entries.get(filename)
+            if cd is None:
+                return
+            lh = self.zip.local_headers.get(filename)
+            prev = fh.tell()
+            try:
+                fd = fh.fileno()
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size != self._verified_file_size:
+                    raise ApkInputChangedError("APK file size changed after acquisition digest")
+                lh_off = int(cd.relative_offset_of_local_file_header)
+                if lh_off < 0 or lh_off + 30 > self._verified_file_size:
+                    raise ApkInputChangedError("APK local header offset out of bounds")
+                lh_raw = _read_exact_fd(fd, lh_off, 30)
+                if len(lh_raw) < 30 or lh_raw[:4] != b"PK\x03\x04":
+                    raise ApkInputChangedError("APK local header signature changed")
+                l_flags, l_method = struct.unpack_from("<HH", lh_raw, 6)
+                l_comp_raw, l_uncomp_raw = struct.unpack_from("<II", lh_raw, 18)
+                fname_len, extra_len = struct.unpack_from("<HH", lh_raw, 26)
+                cd_comp = int(getattr(cd, "compressed_size", 0) or 0)
+                cd_uncomp = int(getattr(cd, "uncompressed_size", 0) or 0)
+                cd_flags = int(getattr(cd, "flags", 0) or 0)
+                # Mirror _bounded_extract_file_based_on_header_info size/method precedence so every
+                # byte the extractor (or fallback) can actually consume is verified against acquisition chunks.
+                lh_comp = int(getattr(lh, "compressed_size", 0) or l_comp_raw) if lh is not None else l_comp_raw
+                lh_uncomp = int(getattr(lh, "uncompressed_size", 0) or l_uncomp_raw) if lh is not None else l_uncomp_raw
+                if lh_comp == 0 or lh_uncomp == 0:
+                    eff_comp, eff_uncomp = cd_comp, cd_uncomp
+                else:
+                    eff_comp, eff_uncomp = lh_comp, lh_uncomp
+                data_start = lh_off + 30 + fname_len + extra_len
+                if data_start > self._verified_file_size:
+                    raise ApkInputChangedError("APK member data start out of bounds")
+                if min(eff_comp, eff_uncomp, cd_comp, cd_uncomp, lh_comp, lh_uncomp) < 0:
+                    self._verify_all_chunks_on_fh()
+                    return
+                if l_method == 0:
+                    span_len = max(eff_uncomp, eff_comp, lh_uncomp, lh_comp, cd_uncomp, cd_comp)
+                elif l_method == 8:
+                    span_len = max(eff_comp, lh_comp, cd_comp)
+                else:
+                    span_len = max(eff_comp, eff_uncomp, lh_comp, lh_uncomp, cd_comp, cd_uncomp)
+                if ((cd_flags | l_flags) & 0x08) and span_len == 0 and max(cd_uncomp, eff_uncomp, lh_uncomp) > 0:
+                    self._verify_all_chunks_on_fh()
+                    return
+                data_end = min(self._verified_file_size, data_start + span_len)
+                self._verify_span_chunks(lh_off, max(data_start, data_end))
+            except ApkInputChangedError:
+                raise
+            except OSError as exc:
+                raise ApkInputChangedError("APK member verification I/O error") from exc
+            finally:
+                try:
+                    fh.seek(prev)
+                except OSError:
+                    logger.debug("Ignoring seek restore error after member span check")
+
+        def get_file(self, filename: str) -> bytes:
+            self._verify_member_span_on_fh(filename)
+            data = super().get_file(filename)
+            self._verify_member_span_on_fh(filename)
+            return data
+
+        def get_raw(self) -> bytes:
+            cached = getattr(self, "_APK__raw", b"")
+            if cached:
+                return cached
+            fh = self.get_pinned_stream()
+            if fh is not None:
+                prev = fh.tell()
+                try:
+                    self._verify_all_chunks_on_fh()
+                    fh.seek(0)
+                    raw_bytes = fh.read()
+                    self._verify_all_chunks_on_fh()
+                    return raw_bytes
+                finally:
+                    fh.seek(prev)
+            with open(self.filename, "rb") as stream:
+                return stream.read()
+
+        def parse_v2_v3_signature(self) -> None:
+            fh = self.get_pinned_stream()
+            if fh is None:
+                super().parse_v2_v3_signature()
+                return
+            max_sig_block_bytes = 16 * 1024 * 1024
+            max_sig_block_pairs = 1024
+            prev = fh.tell()
+            try:
+                fh.seek(0, io.SEEK_END)
+                size = fh.tell()
+                if self._verified_file_size is not None and size != self._verified_file_size:
+                    raise ApkInputChangedError("APK size changed before v2/v3 signature parse")
+                if size < 22:
+                    return
+                # Bounded EOCD search across at most the final (65535 + 22) bytes, verified against acquisition chunks.
+                tail_len = min(size, 65_535 + 22)
+                tail_start = size - tail_len
+                self._verify_span_chunks(tail_start, size)
+                fh.seek(tail_start)
+                tail = fh.read(tail_len)
+                self._verify_span_chunks(tail_start, size)
+                offset_central: int | None = None
+                pos = tail.rfind(self._PK_END_OF_CENTRAL_DIR, 0, len(tail) - 18)
+                while pos >= 0:
+                    (
+                        _this_disk,
+                        _disk_central,
+                        _this_entries,
+                        _total_entries,
+                        _size_central,
+                        candidate_offset,
+                        comment_len,
+                    ) = struct.unpack_from("<HHHHIIH", tail, pos + 4)
+                    if pos + 22 + comment_len == len(tail):
+                        offset_central = candidate_offset
+                        break
+                    pos = tail.rfind(self._PK_END_OF_CENTRAL_DIR, 0, pos + 3)
+                if not offset_central or offset_central + 4 > size:
+                    return
+                cd_probe_start = max(0, offset_central - 24)
+                cd_probe_end = min(size, offset_central + 4)
+                self._verify_span_chunks(cd_probe_start, cd_probe_end)
+                fh.seek(offset_central)
+                cd_sig = fh.read(4)
+                if len(cd_sig) != 4 or cd_sig != self._PK_CENTRAL_DIR:
+                    raise BrokenAPKError("No Central Dir at specified offset")
+                end_offset = offset_central
+                if end_offset < 24:
+                    return
+                fh.seek(end_offset - 24)
+                footer = fh.read(24)
+                self._verify_span_chunks(cd_probe_start, cd_probe_end)
+                if len(footer) != 24:
+                    raise BrokenAPKError("Truncated APK Signing Block footer")
+                size_of_block, magic = struct.unpack("<Q16s", footer)
+                if magic != self._APK_SIG_MAGIC:
+                    self._is_signed_v2 = False
+                    self._is_signed_v3 = False
+                    self._is_signed_v31 = False
+                    return
+                if (
+                    size_of_block < 24
+                    or size_of_block > max_sig_block_bytes
+                    or size_of_block + 8 > end_offset
+                ):
+                    raise BrokenAPKError("Invalid APK Signing Block size")
+                block_start = end_offset - size_of_block - 8
+                self._verify_span_chunks(block_start, end_offset)
+                fh.seek(block_start)
+                hdr = fh.read(8)
+                if len(hdr) != 8:
+                    raise BrokenAPKError("Truncated APK Signing Block header")
+                (size_of_block_start,) = struct.unpack("<Q", hdr)
+                if size_of_block_start != size_of_block:
+                    raise BrokenAPKError("Sizes at beginning and end does not match!")
+                pairs_end = end_offset - 24
+                pair_count = 0
+                parsed_blocks: list[Any] = []
+                while fh.tell() < pairs_end:
+                    pair_count += 1
+                    if pair_count > max_sig_block_pairs:
+                        raise BrokenAPKError("APK Signing Block pair count exceeded")
+                    remaining = pairs_end - fh.tell()
+                    if remaining < 12:
+                        raise BrokenAPKError("Truncated APK Signing Block pair header")
+                    pair_hdr = fh.read(12)
+                    if len(pair_hdr) != 12:
+                        raise BrokenAPKError("Truncated APK Signing Block pair header")
+                    pair_size, key = struct.unpack("<QI", pair_hdr)
+                    if pair_size < 4 or pair_size - 4 > remaining - 12:
+                        raise BrokenAPKError("Invalid APK Signing Block pair size")
+                    val_len = pair_size - 4
+                    value = fh.read(val_len)
+                    if len(value) != val_len:
+                        raise BrokenAPKError("Truncated APK Signing Block pair value")
+                    is_dup = key in [b.id for b in parsed_blocks]
+                    parsed_blocks.append(APKV2SignatureBlock(key, is_dup, value))
+                self._verify_span_chunks(block_start, end_offset)
+                self._verify_span_chunks(tail_start, size)
+                self._v2_blocks = parsed_blocks
+                block_ids = [b.id for b in self._v2_blocks]
+                self._is_signed_v2 = self._APK_SIG_KEY_V2_SIGNATURE in block_ids
+                self._is_signed_v3 = self._APK_SIG_KEY_V3_SIGNATURE in block_ids
+                self._is_signed_v31 = self._APK_SIG_KEY_V31_SIGNATURE in block_ids
+            finally:
+                fh.seek(prev)
+
+        def _stream_manifest_etree(self) -> Any | None:
+            fh = self.get_pinned_stream()
+            if fh is None:
+                return None
+            prev = fh.tell()
+            try:
+                self._verify_member_span_on_fh("AndroidManifest.xml")
+                try:
+                    with zipfile.ZipFile(fh, "r") as zf:
+                        info = zf.getinfo("AndroidManifest.xml")
+                        root = parse_axml_to_etree(
+                            lambda: ZipMemberStream(zf, info),
+                            expected_uncomp_size=None,
+                            attr_id_resolver=attr_resolver,
+                            nsmap_sanitizer=_sanitize_nsmap,
+                        )
+                    self._verify_member_span_on_fh("AndroidManifest.xml")
+                    return root
+                except (ManifestSizeExceededError, ApkInputChangedError):
+                    raise
+                except (KeyError, zipfile.BadZipFile, NotImplementedError, AxmlStreamError) as exc:
+                    logger.debug(
+                        "ZipFile streaming AXML fell back to local-header slice: %s",
+                        type(exc).__name__,
+                    )
+                cd_entry = self.zip.central_directory.entries.get("AndroidManifest.xml")
+                lh_entry = self.zip.local_headers.get("AndroidManifest.xml")
+                if cd_entry is None or lh_entry is None:
+                    return None
+                method = int(lh_entry.compression_method)
+                if method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    return None
+                lh_comp = int(getattr(lh_entry, "compressed_size", 0) or 0)
+                lh_uncomp = int(getattr(lh_entry, "uncompressed_size", 0) or 0)
+                cd_comp = int(getattr(cd_entry, "compressed_size", 0) or 0)
+                cd_uncomp = int(getattr(cd_entry, "uncompressed_size", 0) or 0)
+                if lh_comp == 0 or lh_uncomp == 0:
+                    eff_comp, eff_uncomp = cd_comp, cd_uncomp
+                else:
+                    eff_comp, eff_uncomp = lh_comp, lh_uncomp
+                slice_len = eff_uncomp if method == zipfile.ZIP_STORED else eff_comp
+                if slice_len <= 0:
+                    slice_len = max(lh_comp, cd_comp, lh_uncomp if method == zipfile.ZIP_STORED else 0)
+                if slice_len <= 0 or slice_len > 256 * 1024 * 1024:
+                    return None
+                data_off = (
+                    int(cd_entry.relative_offset_of_local_file_header)
+                    + 30
+                    + int(lh_entry.file_name_length)
+                    + int(lh_entry.extra_field_length)
+                )
+                fh.seek(0, io.SEEK_END)
+                total_len = fh.tell()
+                if data_off < 0 or data_off >= total_len:
+                    return None
+                slice_len = min(slice_len, total_len - data_off)
+                self._verify_member_span_on_fh("AndroidManifest.xml")
+                # Stream directly from pinned fh without materializing comp_data in RAM,
+                # and do not pass an untrusted underreported declared size on the unsigned path.
+                root = parse_axml_to_etree(
+                    lambda: ZipSliceStream.from_file_slice(
+                        fh,
+                        data_off,
+                        slice_len,
+                        method,
+                        expected_uncomp_size=None,
+                        verify_integrity=False,
+                    ),
+                    expected_uncomp_size=None,
+                    attr_id_resolver=attr_resolver,
+                    nsmap_sanitizer=_sanitize_nsmap,
+                )
+                self._verify_member_span_on_fh("AndroidManifest.xml")
+                return root
+            except ApkInputChangedError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - streaming fallback fails closed to invalid manifest
+                logger.warning("Streaming AXML parse failed: %s", safe_exception_diagnostic(exc))
+                return None
+            finally:
+                fh.seek(prev)
+
+        def _populate_from_manifest_root(self, i: str) -> None:
+            root = self.xml.get(i)
+            if root is None or root.tag != "manifest":
+                return
+            self.package = self.get_attribute_value("manifest", "package")
+            self.androidversion["Code"] = self.get_attribute_value("manifest", "versionCode")
+            self.androidversion["Name"] = self.get_attribute_value("manifest", "versionName")
+            permission = list(self.get_all_attribute_value("uses-permission", "name"))
+            self.permissions = list(set(self.permissions + permission))
+            for uses_permission in self.find_tags("uses-permission"):
+                self.uses_permissions.append(
+                    [
+                        self.get_value_from_tag(uses_permission, "name"),
+                        self._get_permission_maxsdk(uses_permission),
+                    ]
+                )
+            for d_perm_item in self.find_tags("permission"):
+                d_perm_name = self._get_res_string_value(
+                    str(self.get_value_from_tag(d_perm_item, "name"))
+                )
+                d_perm_details = {
+                    "label": self._get_res_string_value(
+                        str(self.get_value_from_tag(d_perm_item, "label"))
+                    ),
+                    "description": self._get_res_string_value(
+                        str(self.get_value_from_tag(d_perm_item, "description"))
+                    ),
+                    "permissionGroup": self._get_res_string_value(
+                        str(self.get_value_from_tag(d_perm_item, "permissionGroup"))
+                    ),
+                    "protectionLevel": self._get_res_string_value(
+                        str(self.get_value_from_tag(d_perm_item, "protectionLevel"))
+                    ),
+                }
+                self.declared_permissions[d_perm_name] = d_perm_details
+            self.valid_apk = True
+
+        def _apk_analysis(self) -> None:
+            i = "AndroidManifest.xml"
+            cd_entry = self.zip.central_directory.entries.get(i)
+            if cd_entry is None:
+                logger.warning("Missing AndroidManifest.xml. Is this an APK file?")
+            else:
+                lh_entry = self.zip.local_headers.get(i)
+                declared_size = max(
+                    int(getattr(cd_entry, "uncompressed_size", 0) or 0),
+                    int(getattr(lh_entry, "uncompressed_size", 0) or 0) if lh_entry else 0,
+                )
+                use_stream = declared_size > _BLOATED_MANIFEST_STREAM_THRESHOLD
+                manifest_data: bytes | None = None
+
+                if not use_stream:
+                    # Probe actual inflated size up to 2 MiB + 1 so under-declared bloated
+                    # manifests never inflate 100+ MiB into RAM before streaming kicks in.
+                    # When global _MAX_DECOMPRESSED_FILE_BYTES is tighter than the streaming
+                    # threshold, route directly to the bounded extractor so zip-bomb limits
+                    # fire deterministically without bypassing _MAX_DECOMPRESSED_FILE_BYTES.
+                    fh = self.get_pinned_stream()
+                    if fh is not None and _MAX_DECOMPRESSED_FILE_BYTES > _BLOATED_MANIFEST_STREAM_THRESHOLD:
+                        prev = fh.tell()
+                        try:
+                            self._verify_member_span_on_fh(i)
+                            with zipfile.ZipFile(fh, "r") as zf:
+                                info = zf.getinfo(i)
+                                if info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                                    with zf.open(info, "r") as mfp:
+                                        probe = mfp.read(_BLOATED_MANIFEST_STREAM_THRESHOLD + 1)
+                                    self._verify_member_span_on_fh(i)
+                                    if len(probe) > _BLOATED_MANIFEST_STREAM_THRESHOLD:
+                                        use_stream = True
+                                    else:
+                                        manifest_data = probe
+                        except ApkInputChangedError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001 - fall back to apkInspector reader
+                            logger.debug("ZipFile manifest probe fallback: %s", type(exc).__name__)
+                        finally:
+                            fh.seek(prev)
+                    if not use_stream and manifest_data is None:
+                        # Strictly bound fallback manifest extraction to 2 MiB so tampered
+                        # compression methods (e.g., method 99 falling back to raw DEFLATE)
+                        # can never inflate 40+ MiB into RAM.
+                        cap_token = _MEMBER_READ_CAP.set(
+                            _MemberReadCap(_BLOATED_MANIFEST_STREAM_THRESHOLD)
+                        )
+                        try:
+                            if fh is not None:
+                                prev_fb = fh.tell()
+                                try:
+                                    self._verify_member_span_on_fh(i)
+                                    manifest_data, _ind = _bounded_extract_file_based_on_header_info(
+                                        fh,
+                                        self.zip.get_local_header_dict(i),
+                                        self.zip.get_central_directory_entry_dict(i),
+                                    )
+                                    self._verify_member_span_on_fh(i)
+                                finally:
+                                    fh.seek(prev_fb)
+                            else:
+                                manifest_data = self.zip.read(i)
+                            if len(manifest_data) > _BLOATED_MANIFEST_STREAM_THRESHOLD:
+                                manifest_data = None
+                                use_stream = True
+                        except ApkInputChangedError:
+                            raise
+                        except ZipEntryTooLargeError:
+                            if _MAX_DECOMPRESSED_FILE_BYTES <= _BLOATED_MANIFEST_STREAM_THRESHOLD:
+                                raise
+                            manifest_data = None
+                            use_stream = True
+                        except (KeyError, ValueError, OSError) as exc:
+                            logger.debug(
+                                "Bounded manifest fallback read failed (%s)",
+                                type(exc).__name__,
+                            )
+                            manifest_data = None
+                        finally:
+                            _MEMBER_READ_CAP.reset(cap_token)
+
+                if use_stream:
+                    root = self._stream_manifest_etree()
+                    if root is not None:
+                        self.axml[i] = _StreamedAXMLAdapter(root)
+                        self.xml[i] = root
+                        self._populate_from_manifest_root(i)
+                elif manifest_data is not None:
+                    ap = None
+                    try:
+                        ap = AXMLPrinter(manifest_data)
+                    except Exception as exc:  # noqa: BLE001 - fall back to streaming AXML on broken/decoy chunks
+                        logger.debug(
+                            "AXMLPrinter raised %s on small manifest; trying axml_stream",
+                            type(exc).__name__,
+                        )
+                    if ap is not None and ap.is_valid():
+                        root_obj = ap.get_xml_obj()
+                        if root_obj is not None and root_obj.tag == "manifest":
+                            self.axml[i] = ap
+                            self.xml[i] = root_obj
+                            self._populate_from_manifest_root(i)
+                    if not self.valid_apk:
+                        try:
+                            root = parse_axml_to_etree(
+                                lambda: BytesSliceStream(manifest_data),
+                                expected_uncomp_size=len(manifest_data),
+                                attr_id_resolver=attr_resolver,
+                                nsmap_sanitizer=_sanitize_nsmap,
+                            )
+                            if root is not None and root.tag == "manifest":
+                                self.axml[i] = _StreamedAXMLAdapter(root)
+                                self.xml[i] = root
+                                self._populate_from_manifest_root(i)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(
+                                "axml_stream fallback on small manifest declined: %s",
+                                type(exc).__name__,
+                            )
+                    if not self.valid_apk:
+                        # Under-declared DEFLATED manifests can be silently truncated by ZipFile
+                        # probe at the CD's tiny file_size; retry full streaming parse from fh.
+                        root = self._stream_manifest_etree()
+                        if root is not None and root.tag == "manifest":
+                            self.axml[i] = _StreamedAXMLAdapter(root)
+                            self.xml[i] = root
+                            self._populate_from_manifest_root(i)
+
+            self.permission_module = androconf.load_api_specific_resource_module(
+                "aosp_permissions", self.get_target_sdk_version()
+            )
+            self.permission_module_min_sdk = androconf.load_api_specific_resource_module(
+                "aosp_permissions", self.get_min_sdk_version()
+            )
+
+    return _StreamingAPK(path)
+
+
 class ApkContext:
     """AnalysisContext 的真实实现，由 androguard 驱动。
 
@@ -1006,7 +1810,7 @@ class ApkContext:
         central_directory_sizes: dict[str, int] | None = None,
     ) -> None:
         # apk: androguard.core.apk.APK；dex_objs: list[DEX]
-        self._apk = apk
+        self._apk: Any = apk
         self._dex_objs = dex_objs
         self.file_read_ledger = FileReadLedger()
         # _read_cache 累计已缓存字节数（防病态多文件累加撑爆内存，见 _MAX_TOTAL_CACHE_BYTES）。
@@ -1087,12 +1891,133 @@ class ApkContext:
     @cached_property
     def _axml_package(self) -> str:
         """AXML 字符串池容错直读的 package（不经 androguard，兜底清单投毒）；读不到 → ""。"""
+        declared = self._declared_sizes.get("AndroidManifest.xml")
+        pinned_getter = getattr(self._apk, "get_pinned_stream", None)
+        pinned = cast(BinaryIO | None, pinned_getter() if callable(pinned_getter) else None)
+        span_verifier = getattr(self._apk, "_verify_member_span_on_fh", None)
+
+        if declared is not None and declared > _BLOATED_MANIFEST_STREAM_THRESHOLD:
+            from fxapk.core.axml_stream import (
+                ZipMemberStream,
+                ZipSliceStream,
+                parse_axml_manifest_identity,
+            )
+
+            if pinned is not None:
+                prev_pos = pinned.tell()
+                try:
+                    if callable(span_verifier):
+                        span_verifier("AndroidManifest.xml")
+                    try:
+                        with zipfile.ZipFile(pinned, "r") as zf:
+                            info = zf.getinfo("AndroidManifest.xml")
+                            pkg, _split = parse_axml_manifest_identity(
+                                lambda: ZipMemberStream(zf, info),
+                                expected_uncomp_size=None,
+                            )
+                        if callable(span_verifier):
+                            span_verifier("AndroidManifest.xml")
+                        return pkg if _looks_like_package(pkg) else ""
+                    except ApkInputChangedError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - fall back to pinned local-header slice
+                        logger.debug("Pinned ZipFile AXML package fallback: %s", type(exc).__name__)
+                    zip_obj = getattr(self._apk, "zip", None)
+                    cd_map = getattr(getattr(zip_obj, "central_directory", None), "entries", None)
+                    lh_map = getattr(zip_obj, "local_headers", None)
+                    cd_e = cd_map.get("AndroidManifest.xml") if isinstance(cd_map, dict) else None
+                    lh_e = lh_map.get("AndroidManifest.xml") if isinstance(lh_map, dict) else None
+                    if cd_e is None or lh_e is None:
+                        return ""
+                    method = int(lh_e.compression_method)
+                    if method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        return ""
+                    lh_comp = int(getattr(lh_e, "compressed_size", 0) or 0)
+                    lh_uncomp = int(getattr(lh_e, "uncompressed_size", 0) or 0)
+                    cd_comp = int(getattr(cd_e, "compressed_size", 0) or 0)
+                    cd_uncomp = int(getattr(cd_e, "uncompressed_size", 0) or 0)
+                    eff_comp, eff_uncomp = (cd_comp, cd_uncomp) if (lh_comp == 0 or lh_uncomp == 0) else (lh_comp, lh_uncomp)
+                    slice_len = eff_uncomp if method == zipfile.ZIP_STORED else eff_comp
+                    data_off = (
+                        int(cd_e.relative_offset_of_local_file_header)
+                        + 30
+                        + int(lh_e.file_name_length)
+                        + int(lh_e.extra_field_length)
+                    )
+                    pinned.seek(0, io.SEEK_END)
+                    total_len = pinned.tell()
+                    if slice_len <= 0 or data_off < 0 or data_off >= total_len:
+                        return ""
+                    slice_len = min(slice_len, total_len - data_off)
+                    if callable(span_verifier):
+                        span_verifier("AndroidManifest.xml")
+                    pkg, _split = parse_axml_manifest_identity(
+                        lambda: ZipSliceStream.from_file_slice(
+                            pinned,
+                            data_off,
+                            slice_len,
+                            method,
+                            expected_uncomp_size=None,
+                            verify_integrity=False,
+                        ),
+                        expected_uncomp_size=None,
+                    )
+                    if callable(span_verifier):
+                        span_verifier("AndroidManifest.xml")
+                    return pkg if _looks_like_package(pkg) else ""
+                except ApkInputChangedError:
+                    logger.warning("_axml_package 拒绝（APK 在加载后被原地修改）")
+                    self.file_read_ledger.request("AndroidManifest.xml")
+                    self.file_read_ledger.record_failure("AndroidManifest.xml", "parser_input_changed")
+                    return ""
+                except Exception:  # noqa: BLE001 - 读不到就放弃兜底，绝不重开未绑定路径
+                    logger.debug("流式 AXML 兜底读包名失败（忽略）", exc_info=True)
+                    return ""
+                finally:
+                    pinned.seek(prev_pos)
+
+            raw_getter = getattr(self._apk, "get_raw", None)
+            if callable(raw_getter):
+                try:
+                    raw_apk = raw_getter()
+                    if isinstance(raw_apk, (bytes, bytearray)) and raw_apk:
+                        with zipfile.ZipFile(io.BytesIO(raw_apk), "r") as zf:
+                            info = zf.getinfo("AndroidManifest.xml")
+                            pkg, _split = parse_axml_manifest_identity(
+                                lambda: ZipMemberStream(zf, info),
+                                expected_uncomp_size=None,
+                            )
+                            return pkg if _looks_like_package(pkg) else ""
+                except ApkInputChangedError:
+                    self.file_read_ledger.request("AndroidManifest.xml")
+                    self.file_read_ledger.record_failure("AndroidManifest.xml", "parser_input_changed")
+                    return ""
+                except Exception:  # noqa: BLE001 - 读不到就放弃兜底
+                    logger.debug("内存流式 AXML 兜底读包名失败（忽略）", exc_info=True)
+                    return ""
+            if self.apk_path:
+                try:
+                    with zipfile.ZipFile(self.apk_path) as zf:
+                        info = zf.getinfo("AndroidManifest.xml")
+                        pkg, _split = parse_axml_manifest_identity(
+                            lambda: ZipMemberStream(zf, info),
+                            expected_uncomp_size=None,
+                        )
+                        return pkg if _looks_like_package(pkg) else ""
+                except Exception:  # noqa: BLE001 - 读不到就放弃兜底
+                    logger.debug("流式 AXML 兜底读包名失败（忽略）", exc_info=True)
+            return ""
         raw: bytes | bytearray = b""
         try:
             raw = self._apk.get_file("AndroidManifest.xml") or b""
-        except Exception:  # noqa: BLE001 - 拿不到原始字节则退回 apk_path
+        except ApkInputChangedError:
+            logger.warning("_axml_package 拒绝（APK 在加载后被原地修改）")
+            self.file_read_ledger.request("AndroidManifest.xml")
+            self.file_read_ledger.record_failure("AndroidManifest.xml", "parser_input_changed")
+            return ""
+        except Exception:  # noqa: BLE001 - 拿不到原始字节则仅在无绑定句柄时退回 apk_path
             raw = b""
-        if not raw and self.apk_path:
+        if not raw and pinned is None and self.apk_path:
             try:
                 with zipfile.ZipFile(self.apk_path) as zf:
                     raw = _read_axml_member(zf)
@@ -1148,29 +2073,76 @@ class ApkContext:
             decl = label_declaration(label)
             if not decl:
                 return None
-            # APK retains the byte view from this acquisition. Do not reopen
-            # an unpinned source path or choose a rival ZIP entry.
-            raw = self._apk.get_raw()
-            if not isinstance(raw, bytes):
-                return None
-            with io.BytesIO(raw) as stream:
-                _bound_static_directory(stream, raw)
-                with zipfile.ZipFile(stream) as archive:
-                    inventory = _StaticMemberInventory(archive)
-                    manifest = inventory.entries.get("AndroidManifest.xml")
-                    if manifest is None:
-                        return None
-                    with archive.open(manifest):
-                        pass  # Validate local header too, without another manifest decode.
-                    if not decl.startswith("@"):
-                        return {"declaration": decl, "labels": {"manifest": decl}}
-                    budget = _active_resource_budget("resources.arsc") or _AnalyzerResourceBudget()
-                    remaining = _OTHER_TOTAL_LIMIT_BYTES - max(budget.logical_bytes, budget.decode_bytes)
-                    if remaining <= 0:
-                        return None
-                    data, _ = inventory.read(archive, {"resources.arsc": min(remaining, TABLE_CAP)})["resources.arsc"]
-                    if data is None or not budget.admit(data, len(data)):
-                        return None
+            # APK retains a pinned stream or raw byte view from this acquisition.
+            # Never reopen an unpinned source path or choose a rival ZIP entry.
+            pinned_getter = getattr(self._apk, "get_pinned_stream", None)
+            pinned = cast(BinaryIO | None, pinned_getter() if callable(pinned_getter) else None)
+            if pinned is not None:
+                from fxapk.core.appframework import _STATIC_DIRECTORY_LIMITS
+                from fxapk.core.evidence_archive import ArchiveError, _directory_budget
+
+                span_verifier = getattr(self._apk, "_verify_member_span_on_fh", None)
+                prev_pos = pinned.tell()
+                try:
+                    pinned.seek(0, io.SEEK_END)
+                    total_size = pinned.tell()
+                    _directory_budget(pinned, total_size, _STATIC_DIRECTORY_LIMITS)
+                    tail_len = min(total_size, 65557)
+                    pinned.seek(total_size - tail_len)
+                    tail_bytes = pinned.read(tail_len)
+                    end = tail_bytes.rfind(b"PK\x05\x06")
+                    if end >= 20 and tail_bytes[end - 20 : end - 16] == b"PK\x06\x07":
+                        count, size, offset = struct.unpack_from("<HII", tail_bytes, end + 10)
+                        if count != 65535 and size != 0xFFFFFFFF and offset != 0xFFFFFFFF:
+                            raise ArchiveError("archive_directory_invalid")
+                    if callable(span_verifier):
+                        span_verifier("AndroidManifest.xml")
+                    with zipfile.ZipFile(pinned) as archive:
+                        inventory = _StaticMemberInventory(archive)
+                        manifest = inventory.entries.get("AndroidManifest.xml")
+                        if manifest is None:
+                            return None
+                        with archive.open(manifest):
+                            pass  # Validate local header too, without another manifest decode.
+                        if callable(span_verifier):
+                            span_verifier("AndroidManifest.xml")
+                        if not decl.startswith("@"):
+                            return {"declaration": decl, "labels": {"manifest": decl}}
+                        if callable(span_verifier):
+                            span_verifier("resources.arsc")
+                        budget = _active_resource_budget("resources.arsc") or _AnalyzerResourceBudget()
+                        remaining = _OTHER_TOTAL_LIMIT_BYTES - max(budget.logical_bytes, budget.decode_bytes)
+                        if remaining <= 0:
+                            return None
+                        data, _ = inventory.read(archive, {"resources.arsc": min(remaining, TABLE_CAP)})["resources.arsc"]
+                        if callable(span_verifier):
+                            span_verifier("resources.arsc")
+                        if data is None or not budget.admit(data, len(data)):
+                            return None
+                finally:
+                    pinned.seek(prev_pos)
+            else:
+                raw = self._apk.get_raw()
+                if not isinstance(raw, bytes):
+                    return None
+                with io.BytesIO(raw) as stream:
+                    _bound_static_directory(stream, raw)
+                    with zipfile.ZipFile(stream) as archive:
+                        inventory = _StaticMemberInventory(archive)
+                        manifest = inventory.entries.get("AndroidManifest.xml")
+                        if manifest is None:
+                            return None
+                        with archive.open(manifest):
+                            pass  # Validate local header too, without another manifest decode.
+                        if not decl.startswith("@"):
+                            return {"declaration": decl, "labels": {"manifest": decl}}
+                        budget = _active_resource_budget("resources.arsc") or _AnalyzerResourceBudget()
+                        remaining = _OTHER_TOTAL_LIMIT_BYTES - max(budget.logical_bytes, budget.decode_bytes)
+                        if remaining <= 0:
+                            return None
+                        data, _ = inventory.read(archive, {"resources.arsc": min(remaining, TABLE_CAP)})["resources.arsc"]
+                        if data is None or not budget.admit(data, len(data)):
+                            return None
             labels = direct_application_labels(data, decl, package)
             return {"declaration": decl, "labels": labels} if labels else None
         except Exception:  # noqa: BLE001 - optional bounded metadata, never log specimen text
@@ -1432,6 +2404,10 @@ class ApkContext:
                     else "actual_decompression_limit"
                 )
                 data = None
+            except ApkInputChangedError:
+                logger.warning("read_file 拒绝（APK 在加载后被原地修改）：%s", path)
+                failure = "parser_input_changed"
+                data = None
             except Exception:
                 # androguard 对缺失文件抛 FileNotPresent；视为正常缺失但仍记录
                 logger.debug("read_file 未命中：%s", path, exc_info=True)
@@ -1449,6 +2425,9 @@ class ApkContext:
             return None
         if failure == "member_cap":
             # Caller-local cap: no ledger entry, no cached None.
+            return None
+        if failure == "parser_input_changed":
+            ledger.record_failure(path, "parser_input_changed")
             return None
         extra = max(0, work.bytes_used - (0 if data is None else len(data)))
         self._last_resource_decode_overhead = extra
@@ -1495,11 +2474,16 @@ class ApkContext:
         out: list[CertInfo] = []
         try:
             certs = self._apk.get_certificates() or []
+            schemes = self._signature_schemes()
+        except ApkInputChangedError:
+            logger.warning("get_certificates 拒绝（APK 在加载后被原地修改）")
+            self.file_read_ledger.request("<apk_signature>")
+            self.file_read_ledger.record_failure("<apk_signature>", "parser_input_changed")
+            return out
         except Exception:
             logger.exception("get_certificates 失败")
             return out
 
-        schemes = self._signature_schemes()
         for cert in certs:
             try:
                 out.append(self._to_certinfo(cert, schemes))
@@ -1519,6 +2503,8 @@ class ApkContext:
             try:
                 if checker():
                     schemes.append(scheme)
+            except ApkInputChangedError:
+                raise
             except Exception:
                 logger.exception("签名方案检测失败：%s", scheme)
         return schemes
@@ -1554,6 +2540,45 @@ class ApkContext:
             is_debug=is_debug,
             schemes=list(schemes),
         )
+
+    def release_heavy_state(self) -> None:
+        """Release heavy androguard APK/DEX/cache state after snapshot materialization."""
+        self._dex_objs = []
+        self._extra_dex_objs = []
+        cache = self.__dict__.pop("_read_cache", None)
+        if isinstance(cache, dict):
+            cache.clear()
+        self._read_cache_receipts.clear()
+        self._cached_bytes = 0
+        for attr in (
+            "_dex_records_tuple",
+            "_dex_strings_tuple",
+            "manifest_xml",
+            "_exported_map",
+            "_components",
+            "_certificates",
+            "application_label_record",
+        ):
+            self.__dict__.pop(attr, None)
+        apk_obj = self._apk
+        self._apk = None
+        if apk_obj is not None:
+            closer = getattr(apk_obj, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    logger.debug("Ignoring APK close error during release_heavy_state", exc_info=True)
+            else:
+                for field_name in ("xml", "axml", "arsc"):
+                    mapping = getattr(apk_obj, field_name, None)
+                    if isinstance(mapping, dict):
+                        mapping.clear()
+                if hasattr(apk_obj, "_APK__raw"):
+                    try:
+                        setattr(apk_obj, "_APK__raw", b"")
+                    except Exception:  # noqa: BLE001
+                        logger.debug("Ignoring _APK__raw reset error during release_heavy_state")
 
 
 def _iter_dex_strings(dex: Any) -> Iterator[str]:
@@ -1624,7 +2649,9 @@ def _load_extra_dex(
                 "source_kind": "extra", "member_path": str(path),
                 "member_sha256": digest, "member_resolution": "external-file",
             })
-            out.append(dex)
+            detached = _detach_dex_object(dex)
+            del dex, buff
+            out.append(detached)
         except Exception as exc:  # noqa: BLE001 - 坏/不兼容 DEX 跳过即可，不炸主流程
             # 收敛成一行 warning + 异常摘要（不打整坨 traceback）：frida-dexdump dump 的
             # Android 10+ DEX 常因 androguard 不认 hidden-api flag 抛 ValueError
@@ -2544,20 +3571,33 @@ def _load_apk_inprocess(
     budget_token = _dex_extract_total_bytes.set(0)
     try:
         try:
-            apk = APK(path)
+            apk = _build_streaming_apk(path, APK)
         except Exception as exc:  # noqa: BLE001 - 转成清晰的领域异常
             logger.exception("APK 解析失败：%s", path)
             raise ApkParseError(f"无法解析 APK：{path}（{exc}）") from exc
 
-        # Androguard retains the original bytes used by its ZIP parser.
+        # Hash directly from the pinned stream or raw bytes used by the ZIP parser.
         # Never reopen the source path to assign a digest to that view.
-        raw = getattr(apk, "get_raw", lambda: None)()
-        if isinstance(raw, (bytes, bytearray)):
-            sample_sha256 = hashlib.sha256(raw).hexdigest()
+        acq_getter = getattr(apk, "get_acquisition_sha256", None)
+        acq_sha = acq_getter() if callable(acq_getter) else ""
+        pinned_getter = getattr(apk, "get_pinned_stream", None)
+        pinned = cast(BinaryIO | None, pinned_getter() if callable(pinned_getter) else None)
+        raw = None
+        if isinstance(acq_sha, str) and acq_sha:
+            sample_sha256 = acq_sha
+        elif pinned is not None:
+            sample_sha256, chunk_hashes, verified_size = _hash_pinned_stream_with_chunks(pinned)
+            chunk_setter = getattr(apk, "set_verified_chunks", None)
+            if callable(chunk_setter):
+                chunk_setter(chunk_hashes, verified_size)
+        else:
+            raw = getattr(apk, "get_raw", lambda: None)()
+            if isinstance(raw, (bytes, bytearray)):
+                sample_sha256 = hashlib.sha256(raw).hexdigest()
         # Keep the legacy DEX receipt for parser adapters without raw access,
         # but do not expose an independently read digest as the sample identity.
         dex_sample_sha256 = sample_sha256
-        if raw is None:
+        if pinned is None and raw is None:
             try:
                 dex_sample_sha256 = sha256_file(path)
             except OSError:
@@ -2597,11 +3637,15 @@ def _load_apk_inprocess(
                         "member_path": member_path, "member_sha256": digest,
                         "member_resolution": "name-lookup",
                     })
-                    dex_objs.append(dex)
+                    detached = _detach_dex_object(dex)
+                    del dex, dex_bytes
+                    dex_objs.append(detached)
                 except Exception as exc:
                     main_failures.append({"path": member_path, "sha256": digest,
                                           "error_type": type(exc).__name__})
                     logger.exception("单个 DEX 解析失败，跳过：%s", path)
+        except ApkInputChangedError as exc:
+            raise ApkParseError(f"APK 在解析期间被修改：{path}") from exc
         except ZipEntryTooLargeError as exc:
             # DEX 是核心条目：Level 2/2.5 实际产出拒读与 Level 1 声明超限同为 fail-fast，
             # 不能落进下面的「可能加固」降级，否则可借 classes2.dex 清空已解析主 DEX。
@@ -2613,6 +3657,17 @@ def _load_apk_inprocess(
             # DEX 不可见（加固）不应使整体失败：manifest/资源/证书仍可用
             logger.exception("DEX 解析失败（可能加固），降级为无 DEX 字符串：%s", path)
             enumeration_failed = True
+
+        # End-of-load full acquisition check: fail closed if the file mutated anywhere during load.
+        verify_all = getattr(apk, "_verify_all_chunks_on_fh", None)
+        if callable(verify_all):
+            try:
+                verify_all()
+            except ApkInputChangedError as exc:
+                close_apk = getattr(apk, "close", None)
+                if callable(close_apk):
+                    close_apk()
+                raise ApkParseError(f"APK 在解析期间被修改：{path}") from exc
     finally:
         # 异常、连续样本、并发/嵌套调用都恢复调用前状态，不把实际产出账串到别的样本。
         _dex_extract_total_bytes.reset(budget_token)

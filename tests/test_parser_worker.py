@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextvars
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -532,3 +533,608 @@ def test_child_decompression_budget_denial_exhausts_caller_and_skips_next_child_
     standalone = _make_snapshot(files, isolated=True, declared_sizes=declared_sizes)
     assert standalone.read_file("small.bin") == b"ab"
     assert len(requests_seen) == 4
+
+
+def test_load_response_path_streams_snapshot_to_file_and_emits_file_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import zipfile
+    from dataclasses import asdict
+
+    apk_path = tmp_path / "stream_resp.apk"
+    with zipfile.ZipFile(apk_path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b'<manifest package="com.example.stream.resp"/>')
+        zf.writestr("assets/cfg.json", b'{"host":"api.example.test"}')
+
+    req_path = tmp_path / "req.json"
+    resp_path = tmp_path / "resp.json"
+    req_path.write_text(
+        json.dumps({
+            "version": parser_worker.IPC_VERSION,
+            "operation": "load",
+            "path": str(apk_path),
+            "config": asdict(AnalysisConfig(online=False)),
+            "extra_dex": [],
+            "jadx_cache_root": None,
+            "jadx_baseline_index": None,
+            "parser_limits": _limits().to_dict(),
+            "response_path": str(resp_path),
+        }),
+        encoding="utf-8",
+    )
+
+    class _BufStdout:
+        buffer = io.BytesIO()
+
+    captured = _BufStdout()
+    monkeypatch.setattr(parser_worker.sys, "stdout", captured)
+    assert parser_worker.main([str(req_path)]) == 0
+    stdout_receipt = parser_worker._loads(captured.buffer.getvalue())
+    assert stdout_receipt == {"version": parser_worker.IPC_VERSION, "kind": "file_ref"}
+    assert resp_path.is_file()
+    payload = parser_worker._loads(resp_path.read_bytes())
+    assert payload["kind"] == "snapshot"
+    restored = parser_worker.snapshot_from_dict(payload["snapshot"])
+    assert restored.read_file("assets/cfg.json") == b'{"host":"api.example.test"}'
+
+
+def test_load_response_path_enforces_size_limit_and_calls_release_heavy_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from dataclasses import asdict
+    from fxapk.core.proctree import OwnedRun
+    from tests.conftest import FakeContext
+
+    apk_path = tmp_path / "release_state.apk"
+    apk_path.write_bytes(b"synthetic-apk-bytes")
+    digest = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+    released = []
+
+    class _ReleasingContext(FakeContext):
+        def release_heavy_state(self) -> None:
+            released.append(True)
+
+    ctx = _ReleasingContext(apk_path=str(apk_path))
+    ctx.sample_sha256 = digest
+    ctx._declared_sizes = {}
+    monkeypatch.setattr(apk_mod, "_load_apk_inprocess", lambda *_a, **_kw: ctx)
+    monkeypatch.setattr(apk_mod, "hiddenapi_relax_report", lambda *_a: {})
+    resp = parser_worker._handle_request({
+        "version": parser_worker.IPC_VERSION,
+        "operation": "load",
+        "path": str(apk_path),
+        "config": asdict(AnalysisConfig(online=False)),
+        "extra_dex": [],
+        "jadx_cache_root": None,
+        "jadx_baseline_index": None,
+        "parser_limits": _limits().to_dict(),
+    })
+    assert resp["kind"] == "snapshot"
+    assert released == [True]
+
+    # Empty response_path file returned via file_ref must fail closed as parser_invalid_response.
+    def _empty_file_ref(argv: list[str], **_kwargs: Any) -> OwnedRun:
+        req = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
+        Path(req["response_path"]).write_bytes(b"")
+        return OwnedRun(
+            0,
+            json.dumps({"version": 1, "kind": "file_ref"}),
+            "",
+            False,
+            True,
+            True,
+            False,
+            (),
+            memory_limit_enforced=True,
+        )
+
+    monkeypatch.setattr("fxapk.core.proctree.run_owned", _empty_file_ref)
+    with pytest.raises(parser_worker.ParserBridgeError) as raised:
+        parser_worker.run_parser_load(
+            str(apk_path), AnalysisConfig(online=False), None, None, None, _limits()
+        )
+    assert raised.value.receipt["reason"] == "parser_invalid_response"
+
+
+def test_dedup_cache_replays_resource_budget_and_excludes_transient_state_from_pickle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import pickle
+    import sys
+    import zipfile
+
+    if sys.platform == "darwin":
+        pytest.skip("macOS parser memory enforcement is fail-closed")
+
+    apk_path = tmp_path / "dedup_cache.apk"
+    blob = b"A" * 100
+    with zipfile.ZipFile(apk_path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b'<manifest package="com.example.dedup"/>')
+        zf.writestr("lib/arm64-v8a/libdedup.so", blob)
+
+    limits = _limits()
+    snap = SnapshotContext(
+        package_name="com.example.dedup",
+        manifest_xml="",
+        platform="android",
+        config=AnalysisConfig(online=False),
+        apk_path=str(apk_path),
+        extra_dex_paths=[],
+        jadx_cache_root=None,
+        jadx_baseline_index=None,
+        permissions=[],
+        components=ComponentSet(),
+        dex_strings=(),
+        file_list=["lib/arm64-v8a/libdedup.so"],
+        native_libs=["lib/arm64-v8a/libdedup.so"],
+        certificates=[],
+        files={},
+        sample_sha256=hashlib.sha256(apk_path.read_bytes()).hexdigest(),
+        parser_limits=limits.to_dict(),
+        parser_execution={"status": "completed_under_limits"},
+        declared_sizes={"lib/arm64-v8a/libdedup.so": len(blob)},
+        hiddenapi_relaxation={},
+    )
+    monkeypatch.setattr(apk_mod, "_OTHER_TOTAL_LIMIT_BYTES", 250)
+    try:
+        # Scope 1: cold read populates _lazy_cache; 2nd read hits cache & charges budget; 3rd trips budget.
+        with apk_mod._analyzer_file_read_scope():
+            budget = apk_mod._ANALYZER_RESOURCE_BUDGET.get()
+            assert budget is not None
+            assert snap.read_file("lib/arm64-v8a/libdedup.so") == blob
+            assert (budget.logical_bytes, budget.decode_bytes) == (100, 100)
+            assert "lib/arm64-v8a/libdedup.so" in snap._lazy_cache
+            session = snap._read_session
+            assert session is not None
+            req_count_after_first = session._req_id
+
+            # Second read MUST hit _lazy_cache without sending an IPC request, while still charging budget.
+            assert snap.read_file("lib/arm64-v8a/libdedup.so") == blob
+            assert session._req_id == req_count_after_first
+            assert (budget.logical_bytes, budget.decode_bytes) == (200, 200)
+
+            # Third read exceeds 250-byte analyzer budget -> denied identically to cold read.
+            assert snap.read_file("lib/arm64-v8a/libdedup.so") is None
+            assert snap.file_read_ledger.failure_for("lib/arm64-v8a/libdedup.so") == "decompression_budget"
+
+        # __getstate__ must exclude session, lock, and dedup cache.
+        state = snap.__getstate__()
+        for excluded in ("_read_session", "_session_lock", "_lazy_cache", "_lazy_overhead"):
+            assert excluded not in state
+        restored = pickle.loads(pickle.dumps(snap))
+        assert restored._read_session is None
+        assert restored._lazy_cache == {}
+    finally:
+        snap.close_read_session()
+
+
+def test_load_file_ref_enforces_configured_max_output_bytes(tmp_path: Path) -> None:
+    """VULN-1E: file_ref load transport enforces limits.max_output_bytes strictly."""
+    import sys
+    import zipfile
+
+    if sys.platform == "darwin":
+        pytest.skip("macOS parser memory enforcement is fail-closed")
+
+    apk_path = tmp_path / "tight_output.apk"
+    with zipfile.ZipFile(apk_path, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b'<manifest package="com.example.tight"/>')
+        zf.writestr("assets/config.json", b'{"k":"' + b"A" * 8192 + b'"}')
+
+    tight_limits = ParserLimits(
+        timeout_sec=30,
+        memory_bytes=512 * 1024 * 1024,
+        max_output_bytes=1024,
+    )
+    with pytest.raises(parser_worker.ParserBridgeError) as raised:
+        parser_worker.run_parser_load(
+            str(apk_path),
+            AnalysisConfig(online=False),
+            None,
+            None,
+            None,
+            tight_limits,
+        )
+    assert raised.value.receipt["reason"] == "parser_output_limit"
+
+
+def test_session_extract_member_inflates_full_underdeclared_deflate_stream(tmp_path: Path) -> None:
+    """Finding #5 [P1]: _session_extract_member inflates complete DEFLATE stream, never truncating at CD size."""
+    import struct
+    import zipfile
+    import zlib
+
+    full_payload = b"0123456789" + (b"X" * 40)
+    assert len(full_payload) == 50
+    prefix_crc = zlib.crc32(full_payload[:10]) & 0xFFFFFFFF
+    comp = zlib.compressobj(level=6, wbits=-15)
+    comp_bytes = comp.compress(full_payload) + comp.flush()
+
+    name = b"assets/under.bin"
+    lh = (
+        struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            0,
+            zipfile.ZIP_DEFLATED,
+            0,
+            0,
+            prefix_crc,
+            len(comp_bytes),
+            10,  # under-declared!
+            len(name),
+            0,
+        )
+        + name
+        + comp_bytes
+    )
+    cd = (
+        struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            20,
+            20,
+            0,
+            zipfile.ZIP_DEFLATED,
+            0,
+            0,
+            prefix_crc,
+            len(comp_bytes),
+            10,  # under-declared!
+            len(name),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        + name
+    )
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), len(lh), 0)
+    apk_path = tmp_path / "underdeclared.apk"
+    apk_path.write_bytes(lh + cd + eocd)
+
+    with open(apk_path, "rb") as fh:
+        with zipfile.ZipFile(fh, "r") as zf:
+            # Uncapped: returns ALL 50 bytes, not a 10-byte prefix!
+            data, reason, decoded = parser_worker._session_extract_member(
+                zf, fh, [None], {"assets/under.bin": 10}, "assets/under.bin", None
+            )
+            assert data == full_payload
+            assert reason is None
+            assert decoded == 50
+
+            # Capped at 20 bytes: rejects with member_cap instead of returning 10-byte prefix!
+            data_cap, reason_cap, decoded_cap = parser_worker._session_extract_member(
+                zf, fh, [None], {"assets/under.bin": 10}, "assets/under.bin", 20
+            )
+            assert data_cap is None
+            assert reason_cap == "member_cap"
+            assert decoded_cap >= 21
+
+
+def test_session_extract_member_fallback_reports_nonzero_decode_bytes(tmp_path: Path) -> None:
+    """Finding #7 [P2]: Non-standard compression fallback reads work.bytes_used AFTER with-block exits."""
+    import struct
+    import zipfile
+    import zlib
+
+    payload = b"FALLBACK_DECODED_BYTES_56_______________________________"
+    assert len(payload) == 56
+    comp = zlib.compressobj(level=6, wbits=-15)
+    comp_bytes = comp.compress(payload) + comp.flush()
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    name = b"assets/method99.bin"
+    lh = (
+        struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            0,
+            99,  # non-standard method -> apkInspector bounded fallback
+            0,
+            0,
+            crc,
+            len(comp_bytes),
+            len(payload),
+            len(name),
+            0,
+        )
+        + name
+        + comp_bytes
+    )
+    cd = (
+        struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            20,
+            20,
+            0,
+            99,
+            0,
+            0,
+            crc,
+            len(comp_bytes),
+            len(payload),
+            len(name),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        + name
+    )
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), len(lh), 0)
+    apk_path = tmp_path / "method99_fallback.apk"
+    apk_path.write_bytes(lh + cd + eocd)
+
+    with open(apk_path, "rb") as fh:
+        with zipfile.ZipFile(fh, "r") as zf:
+            data, reason, decoded = parser_worker._session_extract_member(
+                zf, fh, [None], {"assets/method99.bin": len(payload)}, "assets/method99.bin", None
+            )
+            assert data == payload
+            assert reason is None
+            assert decoded >= len(payload)
+
+            data_cap, reason_cap, decoded_cap = parser_worker._session_extract_member(
+                zf, fh, [None], {"assets/method99.bin": len(payload)}, "assets/method99.bin", 16
+            )
+            assert data_cap is None
+            assert reason_cap == "member_cap"
+            assert decoded_cap >= 17
+
+
+def test_main_response_path_aborts_mid_write_when_exceeding_max_output_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Finding #11 [P2]: main() enforces max_output_bytes WHILE streaming response_path and unlinks it."""
+    response_path = tmp_path / "bounded_resp.json"
+    req_path = tmp_path / "req.json"
+    tight = ParserLimits(timeout_sec=30, memory_bytes=512 * 1024 * 1024, max_output_bytes=256)
+    req_path.write_text(
+        json.dumps(
+            {
+                "version": parser_worker.IPC_VERSION,
+                "operation": "load",
+                "path": str(tmp_path / "dummy.apk"),
+                "config": {},
+                "extra_dex": [],
+                "jadx_cache_root": None,
+                "jadx_baseline_index": None,
+                "parser_limits": tight.to_dict(),
+                "response_path": str(response_path),
+            }
+        ),
+        encoding="utf-8",
+    )
+    big_snapshot = {"version": parser_worker.IPC_VERSION, "kind": "snapshot", "snapshot": {"blob": "A" * 50_000}}
+    monkeypatch.setattr(parser_worker, "_handle_request", lambda _req: big_snapshot)
+
+    rc = parser_worker.main([str(req_path)])
+    assert rc == 0
+    assert not response_path.exists(), "Oversized response_path must be unlinked on mid-write abort"
+    stdout_msg = json.loads(capsys.readouterr().out)
+    assert stdout_msg["kind"] == "error"
+    assert stdout_msg["reason"] == "parser_output_limit"
+
+
+def test_r3_4_session_extract_truncated_deflate_no_cap_sized_allocation(tmp_path: Path) -> None:
+    """Round-3 Finding #4 [P1]: Truncated 1 KiB DEFLATE under 8 MiB cap rejects without 8 MiB flush allocation."""
+    import struct
+    import tracemalloc
+    import zipfile
+    import zlib
+
+    raw_src = bytes((i * 73 + (i // 17) * 29) & 0xFF for i in range(4096))
+    comp = zlib.compressobj(level=6, wbits=-15)
+    full_comp = comp.compress(raw_src) + comp.flush()
+    trunc_comp = full_comp[: min(1024, max(32, len(full_comp) // 2))]
+
+    name = b"assets/trunc.bin"
+    crc = zlib.crc32(raw_src) & 0xFFFFFFFF
+    lh = (
+        struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            0,
+            zipfile.ZIP_DEFLATED,
+            0,
+            0,
+            crc,
+            len(trunc_comp),
+            len(raw_src),
+            len(name),
+            0,
+        )
+        + name
+        + trunc_comp
+    )
+    cd = (
+        struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            20,
+            20,
+            0,
+            zipfile.ZIP_DEFLATED,
+            0,
+            0,
+            crc,
+            len(trunc_comp),
+            len(raw_src),
+            len(name),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        + name
+    )
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(cd), len(lh), 0)
+    apk_path = tmp_path / "trunc_deflate.apk"
+    apk_path.write_bytes(lh + cd + eocd)
+
+    with open(apk_path, "rb") as fh:
+        with zipfile.ZipFile(fh, "r") as zf:
+            tracemalloc.start()
+            try:
+                data, reason, _decoded = parser_worker._session_extract_member(
+                    zf,
+                    fh,
+                    [None],
+                    {"assets/trunc.bin": len(raw_src)},
+                    "assets/trunc.bin",
+                    8 * 1024 * 1024,
+                )
+                _cur, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+
+    assert data is None
+    assert reason == "read_failure"
+    assert peak < 1 * 1024 * 1024, f"Truncated DEFLATE allocated {peak / (1024 * 1024):.2f} MiB"
+
+
+def test_r3_9_session_extract_preserves_local_header_semantics_on_cd_disagreement(
+    tmp_path: Path,
+) -> None:
+    """Round-3 Finding #9 [P2]: Fast path defers to bounded extractor when local header and CD sizes disagree."""
+    import struct
+    import zipfile
+    import zlib
+
+    defl_payload = b"DEFLATE_LOCAL_VS_CD_MISMATCH_" * 8
+    comp = zlib.compressobj(level=6, wbits=-15)
+    defl_comp = comp.compress(defl_payload) + comp.flush()
+    assert len(defl_comp) > 20
+    stored_payload = b"STORED_LOCAL_VS_CD_MISMATCH__" * 8
+
+    lh_buf = bytearray()
+    cd_buf = bytearray()
+
+    # Entry 1: valid local DEFLATE, shorter CD compress_size.
+    off1 = len(lh_buf)
+    name1 = b"assets/defl_mismatch.bin"
+    lh_buf.extend(
+        struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            0,
+            zipfile.ZIP_DEFLATED,
+            0,
+            0,
+            zlib.crc32(defl_payload) & 0xFFFFFFFF,
+            len(defl_comp),
+            len(defl_payload),
+            len(name1),
+            0,
+        )
+        + name1
+        + defl_comp
+    )
+    cd_buf.extend(
+        struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            20,
+            20,
+            0,
+            zipfile.ZIP_DEFLATED,
+            0,
+            0,
+            zlib.crc32(defl_payload) & 0xFFFFFFFF,
+            len(defl_comp) - 10,  # shorter CD compress_size!
+            len(defl_payload),
+            len(name1),
+            0,
+            0,
+            0,
+            0,
+            0,
+            off1,
+        )
+        + name1
+    )
+
+    # Entry 2: valid local STORED, shorter CD compress_size.
+    off2 = len(lh_buf)
+    name2 = b"assets/stored_mismatch.bin"
+    lh_buf.extend(
+        struct.pack(
+            "<IHHHHHIIIHH",
+            0x04034B50,
+            20,
+            0,
+            zipfile.ZIP_STORED,
+            0,
+            0,
+            zlib.crc32(stored_payload) & 0xFFFFFFFF,
+            len(stored_payload),
+            len(stored_payload),
+            len(name2),
+            0,
+        )
+        + name2
+        + stored_payload
+    )
+    cd_buf.extend(
+        struct.pack(
+            "<IHHHHHHIIIHHHHHII",
+            0x02014B50,
+            20,
+            20,
+            0,
+            zipfile.ZIP_STORED,
+            0,
+            0,
+            zlib.crc32(stored_payload) & 0xFFFFFFFF,
+            40,  # shorter CD compress_size!
+            len(stored_payload),
+            len(name2),
+            0,
+            0,
+            0,
+            0,
+            0,
+            off2,
+        )
+        + name2
+    )
+
+    eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 2, 2, len(cd_buf), len(lh_buf), 0)
+    apk_path = tmp_path / "lh_cd_disagree.apk"
+    apk_path.write_bytes(bytes(lh_buf + cd_buf + eocd))
+
+    with open(apk_path, "rb") as fh:
+        with zipfile.ZipFile(fh, "r") as zf:
+            d1, r1, dec1 = parser_worker._session_extract_member(
+                zf,
+                fh,
+                [None],
+                {"assets/defl_mismatch.bin": len(defl_payload)},
+                "assets/defl_mismatch.bin",
+                None,
+            )
+            assert d1 == defl_payload and r1 is None and dec1 == len(defl_payload)
+
+            d2, r2, dec2 = parser_worker._session_extract_member(
+                zf,
+                fh,
+                [None],
+                {"assets/stored_mismatch.bin": len(stored_payload)},
+                "assets/stored_mismatch.bin",
+                None,
+            )
+            assert d2 == stored_payload and r2 is None and dec2 == len(stored_payload)

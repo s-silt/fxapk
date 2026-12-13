@@ -22,6 +22,7 @@ import multiprocessing
 import os
 import pickle
 import sys
+import tempfile
 import time
 
 import psutil
@@ -254,7 +255,7 @@ def _sizeof_pickle(snapshot: object) -> int:
         return 0
 
 
-def _worker_init(snapshot: object) -> None:
+def _worker_init(snapshot: object, session_temp_root: str | None = None) -> None:
     """进程池 worker 初始化：配置日志 + 缓存快照 + 发现分析器（每 worker 一次，不含 androguard 重导入）。"""
     # spawn 的 worker 是全新进程，不继承主进程 cli 的 logging 配置——不配则分析器内
     # logger.info/warning/exception 走 root 兜底 handler（无时间戳、格式不一致、INFO 被丢）。
@@ -264,10 +265,71 @@ def _worker_init(snapshot: object) -> None:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if session_temp_root:
+        os.environ["FXAPK_SESSION_TEMP_ROOT"] = session_temp_root
     _WORKER_STATE["snapshot"] = snapshot
     _WORKER_STATE["analyzers"] = {
         (getattr(a, "name", "") or a.__class__.__name__): a for a in discover_analyzers()
     }
+
+
+def _close_worker_session_in_scope(ctx: object) -> None:
+    """Close any persistent parser session inside an active FileReadLedger scope."""
+    closer = getattr(ctx, "close_read_session", None)
+    if callable(closer):
+        try:
+            closer()
+        except Exception:  # noqa: BLE001 - worker cleanup must not mask analyzer result
+            logger.debug("Ignoring snapshot session close error in pool worker", exc_info=True)
+    try:
+        from fxapk.core.parser_worker import close_active_read_session
+
+        if not close_active_read_session():
+            pe = getattr(ctx, "parser_execution", None)
+            if isinstance(pe, dict):
+                pe["termination_complete"] = False
+                pe["tree_cleanup_complete"] = False
+            ledger = getattr(ctx, "file_read_ledger", None)
+            if ledger is not None:
+                ledger.request("<parser_session>")
+                ledger.record_failure(
+                    "<parser_session>",
+                    "parser_worker_failed",
+                    diagnostic="worker_tree_unverified",
+                )
+    except Exception:  # noqa: BLE001 - best-effort worker cleanup before pool termination
+        logger.debug("Ignoring active session close error in pool worker", exc_info=True)
+
+
+def _propagate_session_cleanup_gaps(ctx: object, rows: list[tuple]) -> None:
+    """Mirror worker-reported unverified session cleanup failures onto parent context."""
+    for _name, result, _error in rows:
+        if not isinstance(result, AnalyzerResult):
+            continue
+        for gap in result.input_gaps:
+            if not isinstance(gap, dict):
+                continue
+            if (
+                gap.get("path") == "<parser_session>"
+                and gap.get("reason") == "parser_worker_failed"
+            ):
+                diag = gap.get("diagnostic") or "worker_tree_unverified"
+                pe = getattr(ctx, "parser_execution", None)
+                if isinstance(pe, dict):
+                    pe["termination_complete"] = False
+                    pe["tree_cleanup_complete"] = False
+                ledger = getattr(ctx, "file_read_ledger", None)
+                if ledger is not None:
+                    ledger.record_failure(
+                        "<parser_session>",
+                        "parser_worker_failed",
+                        diagnostic=diag,
+                    )
+                if hasattr(ctx, "_last_session_cleanup_diagnostic"):
+                    try:
+                        setattr(ctx, "_last_session_cleanup_diagnostic", diag)
+                    except AttributeError:
+                        logger.debug("Ignoring read-only ctx session cleanup diagnostic update")
 
 
 def _worker_analyze(name: str) -> tuple:
@@ -276,10 +338,21 @@ def _worker_analyze(name: str) -> tuple:
     analyzer = (_WORKER_STATE.get("analyzers") or {}).get(name)
     if analyzer is None:
         return (name, None, "worker 未发现该分析器")
-    return _invoke_analyzer(snap, name, analyzer)
+    try:
+        return _invoke_analyzer(snap, name, analyzer, close_session_in_scope=True)
+    finally:
+        # Belt-and-suspenders: if an unexpected BaseException escaped before in-scope cleanup,
+        # ensure no child worker survives before pool termination.
+        _close_worker_session_in_scope(snap)
 
 
-def _invoke_analyzer(ctx: object, name: str, analyzer: object) -> tuple:
+def _invoke_analyzer(
+    ctx: object,
+    name: str,
+    analyzer: object,
+    *,
+    close_session_in_scope: bool = False,
+) -> tuple:
     from fxapk.core.apk import _analyzer_file_read_scope
 
     ledger = getattr(ctx, "file_read_ledger", None)
@@ -302,12 +375,16 @@ def _invoke_analyzer(ctx: object, name: str, analyzer: object) -> tuple:
         # 配好日志，logger.exception 把 traceback 落到 worker stderr（继承主控台）；否则并行路只
         # 回一行 "ValueError: ..." 无堆栈，崩溃分析器排障从"看堆栈"退化成"盲猜"。
         logger.exception("分析器执行异常：%s", name)
+        if close_session_in_scope:
+            _close_worker_session_in_scope(ctx)
         gaps = read_gaps()
         return (
             name,
             AnalyzerResult(analyzer=name, input_gaps=gaps),
             type(exc).__name__,
         )
+    if close_session_in_scope:
+        _close_worker_session_in_scope(ctx)
     gaps = read_gaps()
     if isinstance(result, AnalyzerResult):
         result.input_gaps.extend(gaps)
@@ -386,10 +463,22 @@ def _run_pool(snapshot: object, names: list[str], workers: int) -> list[tuple]:
     ``shutdown(wait=True)``，会挂住等卡死 worker 跑完，令超时形同虚设。
     """
     rows: list[tuple] = []
+    # Parent owns the pool session temp root so even abrupt pool.terminate() leaves
+    # zero orphaned fxapk-session-* directories (startup.json / declared_sizes.json).
+    pool_session_temp_root = tempfile.TemporaryDirectory(prefix="fxapk-pool-sessions-")
     # 建池失败向外抛：此刻尚未派发任何任务，外层串行回退不会造成重复执行。
-    pool = multiprocessing.Pool(
-        processes=workers, initializer=_worker_init, initargs=(snapshot,)
-    )
+    try:
+        pool = multiprocessing.Pool(
+            processes=workers,
+            initializer=_worker_init,
+            initargs=(snapshot, pool_session_temp_root.name),
+        )
+    except Exception:
+        try:
+            pool_session_temp_root.cleanup()
+        except OSError:
+            logger.debug("Ignoring pool session temp root cleanup error after Pool init failure")
+        raise
     try:
         # deadline 从**首次派发之前**起算：apply_async 虽为非阻塞，也不许派发耗时蚕食
         # 收集侧对 120s 上界的承诺。
@@ -440,6 +529,17 @@ def _run_pool(snapshot: object, names: list[str], workers: int) -> list[tuple]:
             pool.join()
         except Exception:  # noqa: BLE001
             logger.exception("进程池收尾失败（结果已逐 analyzer 落账，忽略收尾故障）")
+        for attempt in range(5):
+            try:
+                pool_session_temp_root.cleanup()
+                break
+            except OSError:
+                if attempt < 4:
+                    time.sleep(0.05)
+                else:
+                    logger.debug(
+                        "Ignoring residual pool session temp root cleanup error after retries"
+                    )
     return rows
 
 
@@ -510,7 +610,14 @@ def _analyze_eligible(ctx: object, eligible: list) -> tuple[list[tuple], dict[st
                 short_rows = _analyze_serial(ctx, short)
         else:
             short_rows = _analyze_serial(ctx, short)
+        _propagate_session_cleanup_gaps(ctx, short_rows)
         rows_by_name.update({row[0]: row for row in short_rows})
+    if long_:
+        # Close any persistent parser read session before spawning long-lane tools (e.g. jadx)
+        # so nested process counts stay within strict outer Job Object process limits.
+        closer = getattr(ctx, "close_read_session", None)
+        if callable(closer):
+            closer()
     for name, analyzer in long_:
         rows_by_name[name] = _analyze_serial(ctx, [(name, analyzer)])[0]
 

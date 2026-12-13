@@ -16,12 +16,19 @@ import os
 import re
 import stat
 import struct
+import tempfile
 import zipfile
-import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fxapk.core.axml_stream import (
+    MAX_STREAM_MANIFEST_BYTES,
+    AxmlStreamError,
+    BytesSliceStream,
+    ZipSliceStream,
+    parse_axml_manifest_identity,
+)
 from fxapk.core.bounded_io import has_unsafe_link_in_chain, is_symlink_or_reparse_stat
 
 logger = logging.getLogger(__name__)
@@ -39,6 +46,7 @@ _MAX_ADDITIONAL_ATTRS: int = MAX_SIGNER_ATTRS
 _MAX_V2_SIGNERS: int = 10
 _MAX_SIGNING_BLOCK_BYTES: int = 16 * 1024 * 1024
 _MAX_MANIFEST_BYTES: int = 4 * 1024 * 1024
+_MAX_MANIFEST_STREAM_BYTES: int = MAX_STREAM_MANIFEST_BYTES
 _CHUNK_SIZE: int = 1024 * 1024
 
 _EOCD_MAGIC: bytes = b"PK\x05\x06"
@@ -1099,13 +1107,16 @@ def _parse_central_directory_manifest(
     if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
         return None, "unsupported_manifest_compression"
     if (
-        entry.uncompressed_size > _MAX_MANIFEST_BYTES
-        or entry.compressed_size > _MAX_MANIFEST_BYTES + 65536
+        entry.uncompressed_size > _MAX_MANIFEST_STREAM_BYTES
+        or entry.compressed_size > _MAX_MANIFEST_STREAM_BYTES + 65536
     ):
         return None, "manifest_size_exceeded"
     if entry.local_header_offset + 30 > sig_block_offset:
         return None, "manifest_unreadable"
     return entry, None
+
+
+_MANIFEST_SPOOL_THRESHOLD: int = 2 * 1024 * 1024
 
 
 def _compute_merkle_digests_and_file_sha256(
@@ -1120,7 +1131,8 @@ def _compute_merkle_digests_and_file_sha256(
     manifest_cd: _ManifestCdEntry | None = None,
     *,
     check_fd_stat: bool = True,
-) -> tuple[dict[str, bytes], str, bytes | None]:
+    in_memory_raw: bytes | None = None,
+) -> tuple[dict[str, bytes], str, Any]:
     """Stream section 1 once while hashing in-memory sig block, CD, EOCD, and capturing manifest.
 
     Every byte of the APK is read from the OS descriptor at most once so in-place
@@ -1174,54 +1186,73 @@ def _compute_merkle_digests_and_file_sha256(
 
     cap_start = 0
     cap_end = 0
-    captured: bytearray | None = None
+    captured: Any = None
+    captured_view: memoryview | None = None
     if manifest_cd is not None:
         cap_start = manifest_cd.local_header_offset
         cap_end = min(
             sig_block_offset,
             cap_start + 30 + 65535 + 65535 + manifest_cd.compressed_size,
         )
-        captured = bytearray()
+        if in_memory_raw is not None:
+            # Pure in-memory verification: zero disk I/O and zero duplicate buffer copy.
+            captured_view = memoryview(in_memory_raw)[cap_start:cap_end]
+        else:
+            captured = tempfile.SpooledTemporaryFile(
+                max_size=_MANIFEST_SPOOL_THRESHOLD,
+                mode="w+b",
+                prefix="fxapk-sig-manifest-",
+            )
 
-    fh.seek(0)
-    offset = 0
-    while offset < sig_block_offset:
-        to_read = min(_CHUNK_SIZE, sig_block_offset - offset)
-        buf = fh.read(to_read)
-        if len(buf) != to_read:
+    try:
+        fh.seek(0)
+        offset = 0
+        while offset < sig_block_offset:
+            to_read = min(_CHUNK_SIZE, sig_block_offset - offset)
+            buf = fh.read(to_read)
+            if len(buf) != to_read:
+                raise _BlockError("file_unreadable")
+            file_hasher.update(buf)
+            _feed_chunk(buf)
+            if captured is not None:
+                seg_start = max(offset, cap_start)
+                seg_end = min(offset + to_read, cap_end)
+                if seg_start < seg_end:
+                    captured.write(memoryview(buf)[seg_start - offset : seg_end - offset])
+            offset += to_read
+
+        file_hasher.update(sig_block_bytes)
+
+        file_hasher.update(cd_bytes)
+        pos = 0
+        while pos < len(cd_bytes):
+            _feed_chunk(cd_bytes[pos : pos + _CHUNK_SIZE])
+            pos += _CHUNK_SIZE
+
+        if len(raw_eocd) != len(patched_eocd):
             raise _BlockError("file_unreadable")
-        file_hasher.update(buf)
-        _feed_chunk(buf)
+        file_hasher.update(raw_eocd)
+        pos = 0
+        while pos < len(patched_eocd):
+            _feed_chunk(patched_eocd[pos : pos + _CHUNK_SIZE])
+            pos += _CHUNK_SIZE
+
+        if check_fd_stat:
+            st_end = os.fstat(fh.fileno())
+            if st_end.st_size != file_size:
+                raise _BlockError("file_unreadable")
+        fh.seek(file_size)
+        if fh.read(1) != b"":
+            raise _BlockError("file_unreadable")
+    except BaseException:
         if captured is not None:
-            seg_start = max(offset, cap_start)
-            seg_end = min(offset + to_read, cap_end)
-            if seg_start < seg_end:
-                captured.extend(buf[seg_start - offset : seg_end - offset])
-        offset += to_read
-
-    file_hasher.update(sig_block_bytes)
-
-    file_hasher.update(cd_bytes)
-    pos = 0
-    while pos < len(cd_bytes):
-        _feed_chunk(cd_bytes[pos : pos + _CHUNK_SIZE])
-        pos += _CHUNK_SIZE
-
-    if len(raw_eocd) != len(patched_eocd):
-        raise _BlockError("file_unreadable")
-    file_hasher.update(raw_eocd)
-    pos = 0
-    while pos < len(patched_eocd):
-        _feed_chunk(patched_eocd[pos : pos + _CHUNK_SIZE])
-        pos += _CHUNK_SIZE
-
-    if check_fd_stat:
-        st_end = os.fstat(fh.fileno())
-        if st_end.st_size != file_size:
-            raise _BlockError("file_unreadable")
-    fh.seek(file_size)
-    if fh.read(1) != b"":
-        raise _BlockError("file_unreadable")
+            try:
+                captured.close()
+            except OSError:
+                logger.debug("Ignoring spooled manifest close error on abort")
+        if captured_view is not None:
+            captured_view.release()
+        raise
 
     top_digests: dict[str, bytes] = {}
     if chunked_hash_names:
@@ -1247,216 +1278,25 @@ def _compute_merkle_digests_and_file_sha256(
                 for i in range(0, len(level), _VERITY_CHUNK_SIZE)
             )
         top_digests["verity_sha256"] = level + struct.pack("<Q", verity_content_len)
-    return top_digests, file_hasher.hexdigest(), (bytes(captured) if captured is not None else None)
+    if captured is not None:
+        captured.seek(0)
+        return top_digests, file_hasher.hexdigest(), captured
+    return top_digests, file_hasher.hexdigest(), captured_view
 
 
 def _parse_binary_axml_manifest_identity(
     raw: bytes,
 ) -> tuple[str | None, str | None, str | None]:
     """Pure-stdlib bounded binary AXML <manifest package=... split=...> parser."""
-    n = len(raw)
-    if n < 8:
-        return None, None, "manifest_unreadable"
-    file_type, file_hdr_size, file_size = struct.unpack_from("<HHI", raw, 0)
-    if (
-        file_type != _RES_XML_TYPE
-        or file_hdr_size < 8
-        or file_size < file_hdr_size
-        or file_size > n
-    ):
-        return None, None, "manifest_unreadable"
-
-    str_pool_parsed = False
-    string_count = 0
-    is_utf8 = False
-    offsets_base = 0
-    data_base = 0
-    pool_end = 0
-
-    def _decode_pool_str(idx: int) -> str | None:
-        if idx == _AXML_NO_NS:
-            return None
-        if not str_pool_parsed or idx < 0 or idx >= string_count:
-            raise _BlockError("manifest_unreadable")
-        rel_off = struct.unpack_from("<I", raw, offsets_base + 4 * idx)[0]
-        p = data_base + rel_off
-        if p < data_base or p >= pool_end:
-            raise _BlockError("manifest_unreadable")
-        if is_utf8:
-            if p >= pool_end:
-                raise _BlockError("manifest_unreadable")
-            char_len_b = raw[p]
-            p += 1
-            if char_len_b & 0x80:
-                if p >= pool_end:
-                    raise _BlockError("manifest_unreadable")
-                p += 1
-            if p >= pool_end:
-                raise _BlockError("manifest_unreadable")
-            byte_len_b = raw[p]
-            p += 1
-            if byte_len_b & 0x80:
-                if p >= pool_end:
-                    raise _BlockError("manifest_unreadable")
-                byte_len = ((byte_len_b & 0x7F) << 8) | raw[p]
-                p += 1
-            else:
-                byte_len = byte_len_b
-            if byte_len > _MAX_MANIFEST_BYTES or p + byte_len > pool_end:
-                raise _BlockError("manifest_unreadable")
-            try:
-                text = raw[p : p + byte_len].decode("utf-8", errors="strict")
-            except UnicodeDecodeError:
-                raise _BlockError("manifest_unreadable") from None
-            if "\x00" in text:
-                raise _BlockError("manifest_unreadable")
-            return text
-
-        if p + 2 > pool_end:
-            raise _BlockError("manifest_unreadable")
-        char_len = struct.unpack_from("<H", raw, p)[0]
-        p += 2
-        if char_len & 0x8000:
-            if p + 2 > pool_end:
-                raise _BlockError("manifest_unreadable")
-            char_len = ((char_len & 0x7FFF) << 16) | struct.unpack_from("<H", raw, p)[0]
-            p += 2
-        byte_len = char_len * 2
-        if byte_len > _MAX_MANIFEST_BYTES or p + byte_len > pool_end:
-            raise _BlockError("manifest_unreadable")
-        try:
-            text = raw[p : p + byte_len].decode("utf-16-le", errors="strict")
-        except UnicodeDecodeError:
-            raise _BlockError("manifest_unreadable") from None
-        if "\x00" in text:
-            raise _BlockError("manifest_unreadable")
-        return text
-
-    pos = file_hdr_size
-    chunk_iter = 0
     try:
-        while pos + 8 <= file_size:
-            chunk_iter += 1
-            if chunk_iter > 65_536:
-                return None, None, "manifest_unreadable"
-            ctype, chdr_size, csize = struct.unpack_from("<HHI", raw, pos)
-            if chdr_size < 8 or csize < chdr_size or pos + csize > file_size:
-                return None, None, "manifest_unreadable"
-
-            if ctype == _RES_STRING_POOL_TYPE:
-                if str_pool_parsed or chdr_size < 28:
-                    return None, None, "manifest_unreadable"
-                string_count, style_count, flags, strings_start, styles_start = struct.unpack_from(
-                    "<IIIII", raw, pos + 8
-                )
-                if (
-                    string_count == 0
-                    or string_count > 1_000_000
-                    or style_count > 1_000_000
-                    or chdr_size + 4 * string_count + 4 * style_count > csize
-                    or strings_start < chdr_size + 4 * string_count + 4 * style_count
-                    or strings_start > csize
-                ):
-                    return None, None, "manifest_unreadable"
-                if styles_start != 0 and (styles_start < strings_start or styles_start > csize):
-                    return None, None, "manifest_unreadable"
-                offsets_base = pos + chdr_size
-                data_base = pos + strings_start
-                pool_end = pos + csize
-                is_utf8 = bool(flags & _RES_STRING_POOL_UTF8_FLAG)
-                str_pool_parsed = True
-            elif ctype in (
-                _RES_XML_RESOURCE_MAP_TYPE,
-                _RES_XML_START_NAMESPACE_TYPE,
-                _RES_XML_END_NAMESPACE_TYPE,
-            ):
-                pass
-            elif ctype == _RES_XML_START_ELEMENT_TYPE:
-                if not str_pool_parsed or chdr_size < 16 or chdr_size + 20 > csize:
-                    return None, None, "manifest_unreadable"
-                (
-                    elem_ns_idx,
-                    elem_name_idx,
-                    attr_start,
-                    attr_size,
-                    attr_count,
-                    _id_idx,
-                    _cls_idx,
-                    _style_idx,
-                ) = struct.unpack_from("<IIHHHHHH", raw, pos + chdr_size)
-                if elem_ns_idx != _AXML_NO_NS or _decode_pool_str(elem_name_idx) != "manifest":
-                    return None, None, "manifest_unreadable"
-                if attr_start < 20 or attr_size < 20:
-                    return None, None, "manifest_unreadable"
-                attrs_base = pos + chdr_size + attr_start
-                if attrs_base + attr_count * attr_size > pos + csize:
-                    return None, None, "manifest_unreadable"
-
-                pkg_count = 0
-                pkg_attr: tuple[int, int, int] | None = None
-                split_count = 0
-                split_attr: tuple[int, int, int] | None = None
-                for idx in range(attr_count):
-                    ap = attrs_base + idx * attr_size
-                    (
-                        a_ns,
-                        a_name_idx,
-                        a_raw_idx,
-                        _v_size,
-                        _v_res0,
-                        a_val_type,
-                        a_val_data,
-                    ) = struct.unpack_from("<IIIHBBI", raw, ap)
-                    a_name = _decode_pool_str(a_name_idx)
-                    if a_ns == _AXML_NO_NS and a_name == "package":
-                        pkg_count += 1
-                        if pkg_count > 1:
-                            return None, None, "ambiguous_manifest_entries"
-                        pkg_attr = (a_raw_idx, a_val_type, a_val_data)
-                    elif a_ns == _AXML_NO_NS and a_name == "split":
-                        split_count += 1
-                        if split_count > 1:
-                            return None, None, "ambiguous_manifest_entries"
-                        split_attr = (a_raw_idx, a_val_type, a_val_data)
-
-                if pkg_count == 0 or pkg_attr is None:
-                    return None, None, "manifest_unreadable"
-                raw_idx, val_type, val_data = pkg_attr
-                raw_val = _decode_pool_str(raw_idx) if raw_idx != _AXML_NO_NS else None
-                if val_type == _RES_TYPE_STRING:
-                    if val_data == _AXML_NO_NS:
-                        return None, None, "manifest_unreadable"
-                    typed_val = _decode_pool_str(val_data)
-                else:
-                    typed_val = None
-                if raw_val is not None and typed_val is not None and raw_val != typed_val:
-                    return None, None, "ambiguous_manifest_entries"
-                pkg = (typed_val if typed_val is not None else (raw_val or "")).strip()
-                if not pkg:
-                    return None, None, "manifest_unreadable"
-
-                split_name: str | None = None
-                if split_attr is not None:
-                    s_raw_idx, s_val_type, s_val_data = split_attr
-                    s_raw = _decode_pool_str(s_raw_idx) if s_raw_idx != _AXML_NO_NS else None
-                    if s_val_type != _RES_TYPE_STRING or s_val_data == _AXML_NO_NS:
-                        return None, None, "manifest_unreadable"
-                    s_typed = _decode_pool_str(s_val_data)
-                    if s_raw is not None and s_typed is not None and s_raw != s_typed:
-                        return None, None, "ambiguous_manifest_entries"
-                    s_clean = (s_typed or "").strip()
-                    if not s_clean or _SPLIT_ID_RE.fullmatch(s_clean) is None:
-                        return None, None, "manifest_unreadable"
-                    split_name = s_clean
-                return pkg, split_name, None
-            else:
-                return None, None, "manifest_unreadable"
-
-            pos += csize
-    except _BlockError as err:
+        pkg, split_name = parse_axml_manifest_identity(
+            lambda: BytesSliceStream(raw, max_bytes=_MAX_MANIFEST_STREAM_BYTES),
+            expected_uncomp_size=len(raw),
+            max_stream_bytes=_MAX_MANIFEST_STREAM_BYTES,
+        )
+    except AxmlStreamError as err:
         return None, None, err.reason_code
-
-    return None, None, "manifest_unreadable"
+    return pkg, split_name, None
 
 
 def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]:
@@ -1466,14 +1306,33 @@ def _parse_binary_axml_package_name(raw: bytes) -> tuple[str | None, str | None]
 
 
 def _extract_signed_manifest_identity_from_slice(
-    manifest_cd: _ManifestCdEntry, manifest_slice: bytes | None
+    manifest_cd: _ManifestCdEntry, manifest_slice: Any
 ) -> tuple[str | None, str | None, str | None]:
     """Decode AndroidManifest.xml package and optional split name from the already-hashed slice."""
-    if manifest_slice is None or len(manifest_slice) < 30 or manifest_slice[:4] != b"PK\x03\x04":
+    if manifest_slice is None:
         return None, None, "manifest_unreadable"
-    l_flags, l_method = struct.unpack_from("<HH", manifest_slice, 6)
-    l_crc32, l_comp_size, l_uncomp_size = struct.unpack_from("<III", manifest_slice, 14)
-    l_name_len, l_extra_len = struct.unpack_from("<HH", manifest_slice, 26)
+
+    is_bytes_like = isinstance(manifest_slice, (bytes, bytearray, memoryview))
+    if is_bytes_like:
+        slice_len = len(manifest_slice)
+        if slice_len < 30:
+            return None, None, "manifest_unreadable"
+        lh_hdr = bytes(manifest_slice[:30])
+    else:
+        manifest_slice.seek(0, io.SEEK_END)
+        slice_len = manifest_slice.tell()
+        if slice_len < 30:
+            return None, None, "manifest_unreadable"
+        manifest_slice.seek(0)
+        lh_hdr = manifest_slice.read(30)
+        if len(lh_hdr) < 30:
+            return None, None, "manifest_unreadable"
+
+    if lh_hdr[:4] != b"PK\x03\x04":
+        return None, None, "manifest_unreadable"
+    l_flags, l_method = struct.unpack_from("<HH", lh_hdr, 6)
+    l_crc32, l_comp_size, l_uncomp_size = struct.unpack_from("<III", lh_hdr, 14)
+    l_name_len, l_extra_len = struct.unpack_from("<HH", lh_hdr, 26)
     if l_method != manifest_cd.compress_type:
         return None, None, "manifest_unreadable"
     if (l_flags & 0x08) == 0 and (
@@ -1484,9 +1343,13 @@ def _extract_signed_manifest_identity_from_slice(
         return None, None, "invalid_zip_structure"
     data_start = 30 + l_name_len + l_extra_len
     data_end = data_start + manifest_cd.compressed_size
-    if data_end > len(manifest_slice):
+    if data_end > slice_len:
         return None, None, "manifest_unreadable"
-    local_name_raw = manifest_slice[30 : 30 + l_name_len]
+    if is_bytes_like:
+        local_name_raw = bytes(manifest_slice[30 : 30 + l_name_len])
+    else:
+        manifest_slice.seek(30)
+        local_name_raw = manifest_slice.read(l_name_len)
     try:
         local_name = local_name_raw.decode(
             "utf-8" if (l_flags & 0x800) else "cp437", errors="strict"
@@ -1496,30 +1359,98 @@ def _extract_signed_manifest_identity_from_slice(
     if local_name != "AndroidManifest.xml":
         return None, None, "ambiguous_manifest_entries"
 
-    comp_data = manifest_slice[data_start:data_end]
-    try:
-        if manifest_cd.compress_type == zipfile.ZIP_STORED:
-            raw = comp_data
-        else:
-            decomp = zlib.decompressobj(-15)
-            raw = decomp.decompress(comp_data, _MAX_MANIFEST_BYTES + 1)
-            if len(raw) > _MAX_MANIFEST_BYTES or decomp.unconsumed_tail:
-                return None, None, "manifest_size_exceeded"
-            tail_raw = decomp.flush()
-            if len(raw) + len(tail_raw) > _MAX_MANIFEST_BYTES:
-                return None, None, "manifest_size_exceeded"
-            raw += tail_raw
-            if not decomp.eof:
-                return None, None, "manifest_unreadable"
-    except (zlib.error, ValueError):
-        return None, None, "manifest_unreadable"
+    comp_view: memoryview | None = (
+        memoryview(manifest_slice)[data_start:data_end] if is_bytes_like else None
+    )
 
-    if (
-        not raw
-        or len(raw) != manifest_cd.uncompressed_size
-        or (zlib.crc32(raw) & 0xFFFFFFFF) != manifest_cd.crc32
-    ):
-        return None, None, "manifest_unreadable"
+    def _open_slice_stream(
+        *,
+        max_uncomp_bytes: int,
+        expected_uncomp_size: int | None = None,
+        expected_crc32: int | None = None,
+        verify_integrity: bool = False,
+    ) -> ZipSliceStream:
+        if comp_view is not None:
+            return ZipSliceStream(
+                comp_view,
+                manifest_cd.compress_type,
+                max_uncomp_bytes=max_uncomp_bytes,
+                expected_uncomp_size=expected_uncomp_size,
+                expected_crc32=expected_crc32,
+                verify_integrity=verify_integrity,
+            )
+        return ZipSliceStream.from_file_slice(
+            manifest_slice,
+            data_start,
+            manifest_cd.compressed_size,
+            manifest_cd.compress_type,
+            max_uncomp_bytes=max_uncomp_bytes,
+            expected_uncomp_size=expected_uncomp_size,
+            expected_crc32=expected_crc32,
+            verify_integrity=verify_integrity,
+        )
+
+    try:
+        # Peek header without materializing bloated manifests into RAM.
+        probe = _open_slice_stream(
+            max_uncomp_bytes=_MAX_MANIFEST_STREAM_BYTES,
+            verify_integrity=False,
+        )
+        try:
+            head = probe.read(64)
+        finally:
+            probe.close()
+        if not head:
+            return None, None, "manifest_unreadable"
+
+        if len(head) >= 2 and head[:2] == b"\x03\x00":
+            first_pass = True
+
+            def _make_axml_stream() -> ZipSliceStream:
+                nonlocal first_pass
+                verify = first_pass
+                first_pass = False
+                return _open_slice_stream(
+                    max_uncomp_bytes=_MAX_MANIFEST_STREAM_BYTES,
+                    expected_uncomp_size=manifest_cd.uncompressed_size,
+                    expected_crc32=manifest_cd.crc32,
+                    verify_integrity=verify,
+                )
+
+            pkg, split_name = parse_axml_manifest_identity(
+                _make_axml_stream,
+                expected_uncomp_size=manifest_cd.uncompressed_size,
+                max_stream_bytes=_MAX_MANIFEST_STREAM_BYTES,
+            )
+            return pkg, split_name, None
+
+        if manifest_cd.uncompressed_size > _MAX_MANIFEST_BYTES:
+            if head.lstrip().startswith(b"<"):
+                return None, None, "manifest_size_exceeded"
+            return None, None, "manifest_unreadable"
+
+        plain_stream = _open_slice_stream(
+            max_uncomp_bytes=_MAX_MANIFEST_BYTES,
+            expected_uncomp_size=manifest_cd.uncompressed_size,
+            expected_crc32=manifest_cd.crc32,
+            verify_integrity=True,
+        )
+        plain_buf = bytearray()
+        try:
+            while True:
+                chunk = plain_stream.read(65_536)
+                if not chunk:
+                    break
+                plain_buf.extend(chunk)
+            plain_stream.verify_eof()
+        finally:
+            plain_stream.close()
+        raw = bytes(plain_buf)
+    except AxmlStreamError as err:
+        return None, None, err.reason_code
+    finally:
+        if comp_view is not None:
+            comp_view.release()
 
     if raw.lstrip().startswith(b"<"):
         try:
@@ -1539,7 +1470,7 @@ def _extract_signed_manifest_identity_from_slice(
         if not pkg:
             return None, None, "manifest_unreadable"
         split_raw = root.get("split")
-        split_name: str | None = None
+        split_name = None
         if split_raw is not None:
             split_clean = split_raw.strip()
             if not split_clean or _SPLIT_ID_RE.fullmatch(split_clean) is None:
@@ -1547,7 +1478,7 @@ def _extract_signed_manifest_identity_from_slice(
             split_name = split_clean
         return pkg, split_name, None
 
-    return _parse_binary_axml_manifest_identity(raw)
+    return None, None, "manifest_unreadable"
 
 
 def _extract_signed_package_name_from_slice(
@@ -1592,6 +1523,7 @@ def _verify_apk_v2_v3_stream(
     max_cd_bytes: int,
     max_cd_entries: int,
     max_sig_block_pairs: int,
+    in_memory_raw: bytes | None = None,
 ) -> ApkSignatureVerification:
     """Verify APK Signature Scheme v2/v3/v3.1 on an open seekable binary stream."""
     sample_sha256: str | None = None
@@ -1681,78 +1613,89 @@ def _verify_apk_v2_v3_stream(
         hash_names = {
             hash_name for item in parsed_schemes for hash_name, _digest in item.expected_digests
         }
-        actual_digests, sample_sha256, manifest_slice = (
-            _compute_merkle_digests_and_file_sha256(
-                fh,
-                file_size,
-                sig_block_offset,
-                sig_block_bytes,
-                cd_bytes,
-                raw_eocd,
-                patched_eocd,
-                hash_names,
-                manifest_cd=manifest_cd,
-                check_fd_stat=check_fd_stat,
-            )
-        )
-        for item in parsed_schemes:
-            for hash_name, expected_digest in item.expected_digests:
-                computed = actual_digests[hash_name]
-                if not hmac.compare_digest(computed, expected_digest):
-                    raise _BlockError("content_digest_mismatch")
-
-        # Cross-scheme cryptographic signer / ProofOfRotation lineage continuity.
-        if v2 is not None and v3 is not None:
-            if len(v2.signer_cert_sha256s) != 1 or not (
-                v2.cert_sha256 == v3.cert_sha256
-                or (
-                    bool(v3.lineage_cert_sha256s)
-                    and v2.cert_sha256 == v3.lineage_cert_sha256s[0]
+        manifest_slice: Any = None
+        try:
+            actual_digests, sample_sha256, manifest_slice = (
+                _compute_merkle_digests_and_file_sha256(
+                    fh,
+                    file_size,
+                    sig_block_offset,
+                    sig_block_bytes,
+                    cd_bytes,
+                    raw_eocd,
+                    patched_eocd,
+                    hash_names,
+                    manifest_cd=manifest_cd,
+                    check_fd_stat=check_fd_stat,
+                    in_memory_raw=in_memory_raw,
                 )
-            ):
-                raise _BlockError("scheme_signer_mismatch")
-        if v3 is not None and v31 is not None:
-            v3_lin = v3.lineage_cert_sha256s
-            v31_lin = v31.lineage_cert_sha256s
-            if not (
-                v31.cert_sha256 == v3.cert_sha256
-                or (
-                    bool(v3_lin)
-                    and len(v31_lin) >= len(v3_lin)
-                    and v31_lin[: len(v3_lin)] == v3_lin
-                )
-            ):
-                raise _BlockError("scheme_signer_mismatch")
-
-        active_scheme = v31 or v3 or v2
-        assert active_scheme is not None
-        verified_cert_sha256 = active_scheme.cert_sha256
-        all_signers_ordered: list[str] = [verified_cert_sha256]
-        for item in reversed(parsed_schemes):
-            for candidate_sha in (
-                *item.signer_cert_sha256s,
-                *reversed(item.lineage_cert_sha256s),
-            ):
-                if candidate_sha not in all_signers_ordered:
-                    all_signers_ordered.append(candidate_sha)
-        all_verified_signers = tuple(all_signers_ordered)
-        is_debug = any(item.is_debug_cert for item in parsed_schemes)
-        test_signer_reason: str | None = None
-        for item in parsed_schemes:
-            test_signer_reason = _merge_test_signer_reason(
-                test_signer_reason, item.test_signer_reason
             )
-        if is_debug:
-            test_signer_reason = _merge_test_signer_reason(test_signer_reason, "debug_signer")
-        schemes = tuple(item.scheme for item in parsed_schemes)
+            for item in parsed_schemes:
+                for hash_name, expected_digest in item.expected_digests:
+                    computed = actual_digests[hash_name]
+                    if not hmac.compare_digest(computed, expected_digest):
+                        raise _BlockError("content_digest_mismatch")
 
-        if manifest_cd_err is not None or manifest_cd is None:
-            raise _BlockError(manifest_cd_err or "manifest_unreadable")
-        signed_pkg, signed_split, manifest_err = _extract_signed_manifest_identity_from_slice(
-            manifest_cd, manifest_slice
-        )
-        if manifest_err is not None or not signed_pkg:
-            raise _BlockError(manifest_err or "manifest_unreadable")
+            # Cross-scheme cryptographic signer / ProofOfRotation lineage continuity.
+            if v2 is not None and v3 is not None:
+                if len(v2.signer_cert_sha256s) != 1 or not (
+                    v2.cert_sha256 == v3.cert_sha256
+                    or (
+                        bool(v3.lineage_cert_sha256s)
+                        and v2.cert_sha256 == v3.lineage_cert_sha256s[0]
+                    )
+                ):
+                    raise _BlockError("scheme_signer_mismatch")
+            if v3 is not None and v31 is not None:
+                v3_lin = v3.lineage_cert_sha256s
+                v31_lin = v31.lineage_cert_sha256s
+                if not (
+                    v31.cert_sha256 == v3.cert_sha256
+                    or (
+                        bool(v3_lin)
+                        and len(v31_lin) >= len(v3_lin)
+                        and v31_lin[: len(v3_lin)] == v3_lin
+                    )
+                ):
+                    raise _BlockError("scheme_signer_mismatch")
+
+            active_scheme = v31 or v3 or v2
+            assert active_scheme is not None
+            verified_cert_sha256 = active_scheme.cert_sha256
+            all_signers_ordered: list[str] = [verified_cert_sha256]
+            for item in reversed(parsed_schemes):
+                for candidate_sha in (
+                    *item.signer_cert_sha256s,
+                    *reversed(item.lineage_cert_sha256s),
+                ):
+                    if candidate_sha not in all_signers_ordered:
+                        all_signers_ordered.append(candidate_sha)
+            all_verified_signers = tuple(all_signers_ordered)
+            is_debug = any(item.is_debug_cert for item in parsed_schemes)
+            test_signer_reason: str | None = None
+            for item in parsed_schemes:
+                test_signer_reason = _merge_test_signer_reason(
+                    test_signer_reason, item.test_signer_reason
+                )
+            if is_debug:
+                test_signer_reason = _merge_test_signer_reason(test_signer_reason, "debug_signer")
+            schemes = tuple(item.scheme for item in parsed_schemes)
+
+            if manifest_cd_err is not None or manifest_cd is None:
+                raise _BlockError(manifest_cd_err or "manifest_unreadable")
+            signed_pkg, signed_split, manifest_err = _extract_signed_manifest_identity_from_slice(
+                manifest_cd, manifest_slice
+            )
+            if manifest_err is not None or not signed_pkg:
+                raise _BlockError(manifest_err or "manifest_unreadable")
+        finally:
+            if isinstance(manifest_slice, memoryview):
+                manifest_slice.release()
+            elif manifest_slice is not None and hasattr(manifest_slice, "close"):
+                try:
+                    manifest_slice.close()
+                except OSError:
+                    logger.debug("Ignoring spooled manifest close error")
     except _BlockError as err:
         if sample_sha256 is None:
             computed_sha, hash_err = _hash_open_regular_stream(
@@ -1802,6 +1745,7 @@ def verify_apk_v2_v3_signature_bytes(
         max_cd_bytes=max_cd_bytes,
         max_cd_entries=max_cd_entries,
         max_sig_block_pairs=max_sig_block_pairs,
+        in_memory_raw=raw,
     )
 
 
