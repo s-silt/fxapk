@@ -26,8 +26,8 @@ def status(
         "context": context,
         "description": text,
         "state": state,
-        "creator": {"id": 158243242, "login": "devin-ai-integration[bot]"},
-        "target_url": mod.TRUSTED_TARGET_URL_PREFIX
+        "creator": {"id": 424242, "login": "fixture-reviewer[bot]"},
+        "target_url": "https://example.com/review/pull/"
         + "42"
         + ("#check-reviewer-test" if context == CUSTOM else ""),
     }
@@ -35,11 +35,18 @@ def status(
 
 @pytest.fixture
 def history(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    monkeypatch.setattr(mod, "TRUSTED_CREATOR_ID", 424242)
+    monkeypatch.setattr(mod, "TRUSTED_CREATOR_LOGIN", "fixture-reviewer[bot]")
+    monkeypatch.setattr(mod, "TRUSTED_TARGET_URL_PREFIX", "https://example.com/review/pull/")
     rows: list[dict[str, Any]] = []
     writes: list[dict[str, str]] = []
 
     def read(cmd: list[str], **kwargs: Any) -> bytes:
         assert cmd[:2] == ["gh", "api"]
+        if cmd[2] == f"repos/s-silt/fxapk/commits/{SHA}/pulls?per_page=100":
+            return json.dumps(
+                [{"number": 42, "head": {"sha": SHA}, "base": {"ref": "master"}}]
+            ).encode()
         assert cmd[2].startswith(f"repos/s-silt/fxapk/commits/{SHA}/statuses?per_page=100&page=")
         offset = (int(cmd[2].split("=")[-1]) - 1) * 100
         return json.dumps(rows[offset : offset + 100]).encode()
@@ -99,7 +106,7 @@ def test_latest_retry_for_same_commit_and_distinct_quota_skip(history) -> None:
 @pytest.mark.parametrize(
     "bad",
     [
-        {"creator": {"id": 8, "login": "devin-ai-integration[bot]"}},
+        {"creator": {"id": 8, "login": "fixture-reviewer[bot]"}},
         {"target_url": "https://example.com/pull/42"},
         {"state": "failure", "description": EXHAUSTED},
         {"description": "Full review skipped: unknown"},
@@ -114,7 +121,9 @@ def test_invalid_latest_never_inherits_old_green(history, context: str, bad: dic
 
 def test_different_pr_for_custom_check(history) -> None:
     rows, writes = history
-    rows.extend([status(), {**status(CUSTOM), "target_url": mod.TRUSTED_TARGET_URL_PREFIX + "99"}])
+    rows.extend(
+        [status(), {**status(CUSTOM), "target_url": "https://example.com/review/pull/" + "99"}]
+    )
     mod.main()
     assert writes[-1]["state"] == "failure"
 
@@ -145,30 +154,42 @@ def test_dry_run_and_invalid_request(history, monkeypatch: pytest.MonkeyPatch) -
     assert not writes
 
 
-def test_read_failure_does_not_publish_success(history, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("dry_run", ["true", "false"])
+def test_read_failure_replaces_stale_success(
+    history, monkeypatch: pytest.MonkeyPatch, dry_run: str
+) -> None:
+    history[0].append(status(CHECK))
+    monkeypatch.setenv("DRY_RUN", dry_run)
+
     def unavailable(*args: object, **kwargs: object) -> bytes:
         raise subprocess.CalledProcessError(1, ["gh"])
 
     monkeypatch.setattr(subprocess, "check_output", unavailable)
     with pytest.raises(subprocess.CalledProcessError):
         mod.main()
-    assert not history[1]
+    if dry_run == "true":
+        assert not history[1]
+    else:
+        assert history[0][0]["state"] == "error"
 
 
 def test_workflow_trust_boundary() -> None:
     path = Path(__file__).resolve().parents[1] / ".github/workflows/devin-review-receipt.yml"
     workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    assert set(workflow["on"]) == {"status", "workflow_dispatch"}
+    assert set(workflow["on"]) == {"status", "pull_request_target", "workflow_dispatch"}
     assert workflow["permissions"] == {}
     job = workflow["jobs"]["verify-and-publish"]
-    assert job["permissions"] == {"contents": "read", "statuses": "write"}
+    assert job["permissions"] == {"contents": "read", "pull-requests": "read", "statuses": "write"}
     assert "github.ref == 'refs/heads/master'" in job["if"]
     assert CHECK not in job["if"]
     assert all(f"github.event.context == '{name}'" in job["if"] for name in [MAIN, CUSTOM])
     checkout, verify = job["steps"]
     assert checkout["with"]["ref"] == "${{ github.sha }}"
     assert checkout["with"]["persist-credentials"] == "false"
-    assert verify["env"]["TARGET_SHA"] == "${{ github.event.sha || inputs.sha }}"
+    assert (
+        verify["env"]["TARGET_SHA"]
+        == "${{ github.event.sha || github.event.pull_request.head.sha || inputs.sha }}"
+    )
     assert verify["run"] == "python3 -I tools/devin_review_receipt.py"
 
 
@@ -194,3 +215,55 @@ def test_new_run_does_not_reuse_previous_success(history) -> None:
     rows.insert(0, status(CUSTOM))
     mod.main()
     assert writes[-1]["state"] == "success"
+
+
+@pytest.mark.parametrize("blocked", [MAIN, CUSTOM])
+def test_exhausted_retry_cannot_clear_threads(history, blocked: str) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(text=EXHAUSTED),
+            status(MAIN, "Analyzing your changes", "pending"),
+            status(blocked, "1 of 1 comment unresolved", "pending"),
+        ]
+    )
+    mod.main()
+    assert writes[0]["state"] == "pending"
+
+
+def test_previous_separate_review_cannot_be_replaced_by_timing(history) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(text="Completed analysis in 40s"),
+            status(MAIN, "Analyzing your changes", "pending"),
+            status(CUSTOM),
+            status(),
+        ]
+    )
+    mod.main()
+    assert writes[0]["state"] == "pending"
+
+
+@pytest.mark.parametrize("numbers", [[43], [42, 43], []])
+def test_commit_must_bind_one_matching_pr(
+    history, monkeypatch: pytest.MonkeyPatch, numbers: list[int]
+) -> None:
+    rows, writes = history
+    rows.extend([status(), status(CUSTOM)])
+    read = subprocess.check_output
+
+    def associated(cmd: list[str], **kwargs: Any) -> bytes:
+        if "/pulls?" in cmd[2]:
+            return json.dumps(
+                [{"number": n, "head": {"sha": SHA}, "base": {"ref": "master"}} for n in numbers]
+            ).encode()
+        return read(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", associated)
+    if len(numbers) != 1:
+        with pytest.raises(ValueError):
+            mod.main()
+    else:
+        mod.main()
+    assert writes[-1]["state"] in {"failure", "error"}
