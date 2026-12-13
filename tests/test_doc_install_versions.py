@@ -13,6 +13,7 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[1]
 _DOCS = (
     "README.md", "README.en.md", "USAGE.md", "USAGE.en.md",
+    "plugins/fxapk-hermes/README.md",
     "ANDROID-UI.md", "ANDROID-UI.en.md",
     "COMPANION-TOOLS.md", "COMPANION-TOOLS.en.md",
     "tools/TOOLCHAIN.md", "tools/TOOLCHAIN.en.md",
