@@ -1,0 +1,196 @@
+"""用合成的 GitHub 回执验证实际工作流入口。"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from tools import devin_review_receipt as mod
+
+SHA = "a" * 40
+MAIN = "Devin Review"
+CUSTOM = "Devin Review / fxapk 证据与回归审查"
+CHECK = "fxapk / Devin review receipt"
+EXHAUSTED = "Full review skipped: trial expired and no credits remaining"
+
+
+def status(
+    context: str = MAIN, text: str = "No comments", state: str = "success"
+) -> dict[str, Any]:
+    return {
+        "context": context,
+        "description": text,
+        "state": state,
+        "creator": {"id": 158243242, "login": "devin-ai-integration[bot]"},
+        "target_url": mod.TRUSTED_TARGET_URL_PREFIX
+        + "42"
+        + ("#check-reviewer-test" if context == CUSTOM else ""),
+    }
+
+
+@pytest.fixture
+def history(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    rows: list[dict[str, Any]] = []
+    writes: list[dict[str, str]] = []
+
+    def read(cmd: list[str], **kwargs: Any) -> bytes:
+        assert cmd[:2] == ["gh", "api"]
+        assert cmd[2].startswith(f"repos/s-silt/fxapk/commits/{SHA}/statuses?per_page=100&page=")
+        offset = (int(cmd[2].split("=")[-1]) - 1) * 100
+        return json.dumps(rows[offset : offset + 100]).encode()
+
+    def publish(cmd: list[str], **kwargs: Any) -> None:
+        assert cmd[:3] == ["gh", "api", f"repos/s-silt/fxapk/statuses/{SHA}"]
+        assert kwargs["check"]
+        data = json.loads(kwargs["input"])
+        assert data["context"] == CHECK
+        rows.insert(0, {**data, "creator": {"login": "github-actions[bot]"}})
+        writes.append(data)
+
+    monkeypatch.setenv("TARGET_SHA", SHA)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "s-silt/fxapk")
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://example.com")
+    monkeypatch.setenv("GITHUB_RUN_ID", "7")
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setattr(subprocess, "check_output", read)
+    monkeypatch.setattr(subprocess, "run", publish)
+    return rows, writes
+
+
+@pytest.mark.parametrize("text", ["Completed analysis in 42s", "Completed analysis in 1m 43s"])
+def test_prior_combined_check(history, text: str) -> None:
+    rows, writes = history
+    rows.append(status(text=text))
+    mod.main()
+    assert writes[0]["state"] == "success"
+    assert "completed" in writes[0]["description"]
+
+
+def test_latest_retry_for_same_commit_and_distinct_quota_skip(history) -> None:
+    rows, writes = history
+    rows.append(status(text=EXHAUSTED))
+    mod.main()
+    assert writes[0]["description"] == "Quota exhausted - review skipped"
+    rows.insert(0, status(state="pending"))
+    mod.main()
+    rows[:0] = [status(), status(CUSTOM, "1 of 1 comment unresolved", "pending")]
+    mod.main()
+    rows.insert(0, status(CUSTOM, "All comments resolved"))
+    mod.main()
+    mod.main()  # 迟到的事件重读同一组状态，不再重复发布
+    assert writes[-1]["description"] == "Both Devin reviews completed"
+    rows.insert(0, status(text="Full review skipped: unspecified"))
+    mod.main()
+    assert [data["state"] for data in writes] == [
+        "success",
+        "pending",
+        "pending",
+        "success",
+        "failure",
+    ]
+
+
+@pytest.mark.parametrize("context", [MAIN, CUSTOM])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"creator": {"id": 8, "login": "devin-ai-integration[bot]"}},
+        {"target_url": "https://example.com/pull/42"},
+        {"state": "failure", "description": EXHAUSTED},
+        {"description": "Full review skipped: unknown"},
+    ],
+)
+def test_invalid_latest_never_inherits_old_green(history, context: str, bad: dict) -> None:
+    rows, writes = history
+    rows.extend([{**status(context), **bad}, status(), status(CUSTOM)])
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+
+
+def test_different_pr_for_custom_check(history) -> None:
+    rows, writes = history
+    rows.extend([status(), {**status(CUSTOM), "target_url": mod.TRUSTED_TARGET_URL_PREFIX + "99"}])
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+
+
+def test_missing_checker_and_pagination(history) -> None:
+    rows, writes = history
+    rows.extend([status("other")] * 100 + [status()])
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows.append(status(CUSTOM))
+    mod.main()
+    assert writes[-1]["state"] == "success"
+
+
+def test_dry_run_and_invalid_request(history, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows, writes = history
+    rows.extend([status(), status(CUSTOM)])
+    monkeypatch.setenv("DRY_RUN", "true")
+    mod.main()
+    monkeypatch.setenv("DRY_RUN", "false")
+    with pytest.raises(ValueError):
+        monkeypatch.setenv("TARGET_SHA", "master")
+        mod.main()
+    monkeypatch.setenv("TARGET_SHA", SHA)
+    with pytest.raises(ValueError):
+        monkeypatch.setenv("GITHUB_REPOSITORY", "other/fxapk")
+        mod.main()
+    assert not writes
+
+
+def test_read_failure_does_not_publish_success(history, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable(*args: object, **kwargs: object) -> bytes:
+        raise subprocess.CalledProcessError(1, ["gh"])
+
+    monkeypatch.setattr(subprocess, "check_output", unavailable)
+    with pytest.raises(subprocess.CalledProcessError):
+        mod.main()
+    assert not history[1]
+
+
+def test_workflow_trust_boundary() -> None:
+    path = Path(__file__).resolve().parents[1] / ".github/workflows/devin-review-receipt.yml"
+    workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    assert set(workflow["on"]) == {"status", "workflow_dispatch"}
+    assert workflow["permissions"] == {}
+    job = workflow["jobs"]["verify-and-publish"]
+    assert job["permissions"] == {"contents": "read", "statuses": "write"}
+    assert "github.ref == 'refs/heads/master'" in job["if"]
+    assert CHECK not in job["if"]
+    assert all(f"github.event.context == '{name}'" in job["if"] for name in [MAIN, CUSTOM])
+    checkout, verify = job["steps"]
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["persist-credentials"] == "false"
+    assert verify["env"]["TARGET_SHA"] == "${{ github.event.sha || inputs.sha }}"
+    assert verify["run"] == "python3 -I tools/devin_review_receipt.py"
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"), [("pending", "pending"), ("failure", "failure"), ("success", "success")]
+)
+def test_quota_does_not_hide_a_separate_blocker(history, state: str, expected: str) -> None:
+    rows, writes = history
+    rows.extend([status(text=EXHAUSTED), status(CUSTOM, EXHAUSTED, state)])
+    mod.main()
+    assert writes[0]["state"] == expected
+    if expected == "success":
+        assert writes[0]["description"] == "Quota exhausted - review skipped"
+
+
+def test_new_run_does_not_reuse_previous_success(history) -> None:
+    rows, writes = history
+    rows.extend(
+        [status(), status(MAIN, "Analyzing your changes", "pending"), status(CUSTOM), status()]
+    )
+    mod.main()
+    assert writes[0]["state"] == "pending"
+    rows.insert(0, status(CUSTOM))
+    mod.main()
+    assert writes[-1]["state"] == "success"

@@ -1,0 +1,152 @@
+"""核验最新的 Devin 提交状态。只读取 GitHub 回执，不发起审查或购买额度。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from typing import Any, NamedTuple
+
+ALLOWED_REPOSITORY = "s-silt/fxapk"
+SOURCE_CONTEXT = "Devin Review"
+RECEIPT_CONTEXT = "fxapk / Devin review receipt"
+
+TRUSTED_CREATOR_ID = 158243242
+TRUSTED_CREATOR_LOGIN = "devin-ai-integration[bot]"
+TRUSTED_TARGET_URL_PREFIX = "https://app.devin.ai/review/s-silt/fxapk/pull/"
+
+QUOTA_SKIPS = {
+    "Full review skipped: trial expired and no credits remaining",
+    "Full review skipped: no credits remaining",
+    "Full review skipped: quota exhausted",
+    "Full review skipped: spend limit reached",
+    "Skipped: spend limit reached",
+}
+SKIPPED = "Quota exhausted - review skipped"
+CUSTOM_CONTEXT = "Devin Review / fxapk 证据与回归审查"
+PR_LINK = re.compile(re.escape(TRUSTED_TARGET_URL_PREFIX) + r"[1-9][0-9]*")
+COMPLETED = re.compile(r"Completed analysis in (?:[0-9]+m(?: [0-9]+s)?|[0-9]+s)")
+RESOLVED = re.compile(r"(?:No comments|(?:All (?:[0-9]+ )?|[0-9]+ )comments? resolved)")
+Status = dict[str, Any]
+
+
+class Decision(NamedTuple):
+    state: str
+    description: str
+
+
+def is_trusted_creator(creator: Any) -> bool:
+    return (
+        isinstance(creator, dict)
+        and creator.get("id") == TRUSTED_CREATOR_ID
+        and creator.get("login") == TRUSTED_CREATOR_LOGIN
+    )
+
+
+def evaluate(statuses: dict[str, Status]) -> Decision:
+    main = statuses.get(SOURCE_CONTEXT)
+    if main is None:
+        return Decision("pending", "Waiting for Devin Review")
+    url = main.get("target_url") or ""
+    if not is_trusted_creator(main.get("creator")) or not PR_LINK.fullmatch(url):
+        return Decision("failure", "Invalid Devin Review source or PR link")
+
+    detail = main.get("description") or ""
+    if main.get("state") == "pending":
+        return Decision("pending", "Devin Review running or comments unresolved")
+    if main.get("state") != "success":
+        return Decision("failure", "Devin Review did not pass")
+    # 只有明确的额度耗尽回执可以跳过。不能把未知跳过、失败或缺失当成完成。
+    skipped = detail in QUOTA_SKIPS
+    custom = statuses.get(CUSTOM_CONTEXT)
+    if skipped and custom is None:
+        return Decision("success", SKIPPED)
+    if COMPLETED.fullmatch(detail) and custom is None:
+        # 启用独立检查前已审的在途提交只有合并的计时回执。
+        return Decision("success", "Devin review completed (combined check)")
+    if not skipped and not RESOLVED.fullmatch(detail) and not COMPLETED.fullmatch(detail):
+        return Decision("failure", "Unrecognized Devin Review result")
+    if custom is None:
+        return Decision("pending", "Waiting for fxapk reviewer")
+    link = custom.get("target_url") or ""
+    if not is_trusted_creator(custom.get("creator")) or link.partition("#")[0] != url:
+        return Decision("failure", "Invalid fxapk reviewer source or PR link")
+    if custom.get("state") == "pending":
+        return Decision("pending", "fxapk review running or comments unresolved")
+    if custom.get("state") != "success":
+        return Decision("failure", "fxapk reviewer did not pass")
+    comment = custom.get("description") or ""
+    if comment in QUOTA_SKIPS:
+        if skipped:
+            return Decision("success", SKIPPED)
+        return Decision("success", "Devin reviewed, fxapk reviewer skipped (quota exhausted)")
+    if not RESOLVED.fullmatch(comment) and not COMPLETED.fullmatch(comment):
+        return Decision("failure", "Unrecognized fxapk reviewer result")
+    if skipped:
+        return Decision("success", SKIPPED)
+    return Decision("success", "Both Devin reviews completed")
+
+
+def latest_statuses(sha: str) -> dict[str, Status]:
+    # REST 按时间倒序。即使同名状态来源不可信，也不能向前找一条旧绿灯替代。
+    latest: dict[str, Status] = {}
+    current_run = True
+    for page in range(1, 21):
+        path = f"repos/{ALLOWED_REPOSITORY}/commits/{sha}/statuses?per_page=100&page={page}"
+        rows = json.loads(subprocess.check_output(["gh", "api", path], timeout=30))
+        if not isinstance(rows, list):
+            raise ValueError("Invalid commit status response")
+        for row in rows:
+            context = row["context"]
+            # 开始新一轮分析后，不能沿用上次的专属检查成功状态。
+            if context == CUSTOM_CONTEXT and not current_run:
+                continue
+            if context in (SOURCE_CONTEXT, CUSTOM_CONTEXT, RECEIPT_CONTEXT):
+                latest.setdefault(context, row)
+            if (
+                context == SOURCE_CONTEXT
+                and row.get("state") == "pending"
+                and row.get("description") == "Analyzing your changes"
+                and is_trusted_creator(row.get("creator"))
+            ):
+                current_run = False
+        if len(rows) < 100 or len(latest) == 3:
+            return latest
+    raise RuntimeError("Commit status pagination limit exceeded")
+
+
+def main() -> None:
+    sha = os.environ["TARGET_SHA"]
+    if os.environ["GITHUB_REPOSITORY"] != ALLOWED_REPOSITORY or not re.fullmatch(
+        "[0-9a-f]{40}", sha
+    ):
+        raise ValueError("Unexpected repository or commit")
+    statuses = latest_statuses(sha)
+    decision = evaluate(statuses)
+    print(sha, decision.state, decision.description)
+    if os.environ.get("DRY_RUN") != "false":
+        return
+    previous = statuses.get(RECEIPT_CONTEXT, {})
+    if (
+        previous.get("creator", {}).get("login") == "github-actions[bot]"
+        and previous.get("state") == decision.state
+        and previous.get("description") == decision.description
+    ):
+        return
+    payload = {
+        "context": RECEIPT_CONTEXT,
+        "state": decision.state,
+        "description": decision.description,
+        "target_url": f"{os.environ['GITHUB_SERVER_URL']}/{ALLOWED_REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}",
+    }
+    subprocess.run(
+        ["gh", "api", f"repos/{ALLOWED_REPOSITORY}/statuses/{sha}", "--input", "-", "--silent"],
+        input=json.dumps(payload).encode(),
+        check=True,
+        timeout=30,
+    )
+
+
+if __name__ == "__main__":
+    main()
