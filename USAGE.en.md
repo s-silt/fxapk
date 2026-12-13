@@ -300,8 +300,13 @@ receipt explicitly says `not_enforced`; no default performance benefit is claime
 Linux uses an address-space limit (RLIMIT_AS), not measured RSS; Windows uses a Job
 Object whose enforcement must be verified on Windows rather than inferred from Linux
 tests. If macOS cannot enforce the requested memory limit, parsing fails closed.
-An analyze parser failure writes a separate `*.parser-failure.json` receipt and does
-not create an empty report.
+
+**Timeout scope:** If the initial `analyze` load fails with a parser receipt, the CLI writes
+`*.parser-failure.json` instead of an empty report. In a report, `meta.parser_execution`
+covers only that initial load. A later `reason=parser_timeout` in `meta.file_read_visibility`
+records a gap for the analyzer requesting the isolated read. In `meta.analyzer_receipts`,
+`execution=scheduler_timeout` means a task was unfinished at the parallel short-batch deadline.
+An external caller timing out without an inner receipt does not establish a parser timeout.
 
 ## Pinned dependencies and reproduction
 

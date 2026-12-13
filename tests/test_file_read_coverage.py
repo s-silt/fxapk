@@ -241,8 +241,8 @@ def test_visibility_reason_counts_distinct_failed_paths_not_ledger_rows() -> Non
     resource_state, resource_why = _resource_visibility(meta)
 
     assert native_state == resource_state == VIS_PARTIAL
-    assert native_why == ["2 个 native 文件读取失败（.so 内容未进入本次分析）"]
-    assert resource_why == ["2 个资源文件读取失败，内容未进入本次分析"]
+    assert native_why == ["有分析器读取 native 文件失败（涉及 2 个路径）"]
+    assert resource_why == ["有分析器读取资源文件失败（涉及 2 个路径）"]
 
 
 def test_merge_keeps_one_gap_and_only_allowlisted_worker_diagnostics() -> None:

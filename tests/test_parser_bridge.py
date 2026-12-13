@@ -468,6 +468,46 @@ def test_lazy_read_generic_failure_logs_only_safe_runner_fields(
     assert "fixture-private" not in messages[0]
 
 
+@pytest.mark.parametrize(("member", "source"), [
+    ("assets/fixture.txt", "resource"), ("lib/arm64/libfixture.so", "native"),
+])
+@pytest.mark.parametrize("timed_out_first", [True, False])
+def test_lazy_parser_timeout_does_not_prove_all_analyzers_missed_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str, source: str, timed_out_first: bool,
+) -> None:
+    from fxapk.core import pipeline, visibility
+
+    apk = tmp_path / "synthetic.apk"
+    _make_apk(apk, **{member: b"fixture"})
+    snapshot = _snapshot(apk, _limits(), declared_sizes={member: 7})
+
+    def run_fixture(argv, **_kwargs):
+        request = json.loads(Path(argv[-1]).read_text(encoding="utf-8"))
+        assert request["expected_sha256"] == hashlib.sha256(apk.read_bytes()).hexdigest()
+        assert request["file_path"] == member
+        if request["max_bytes"] is None:
+            return OwnedRun(None, "", "", True, True, True, False, ("timeout",))
+        # Exercise the real digest-bound read for the other analyzer's bounded scope.
+        output = json.dumps(parser_worker._handle_request(request))
+        return OwnedRun(0, output, "", False, True, True, False, (), memory_limit_enforced=True)
+
+    monkeypatch.setattr("fxapk.core.proctree.run_owned", run_fixture)
+    meta = {}
+    for name in (("ordinary", "bounded") if timed_out_first else ("bounded", "ordinary")):
+        snapshot.file_read_ledger.begin_scope()
+        if name == "ordinary":
+            assert snapshot.read_file(member) is None
+        else:
+            assert snapshot.read_file_bounded(member, 16) == (b"fixture", None)
+        pipeline._merge_file_read_gaps(meta, snapshot.file_read_ledger.end_scope(name))
+
+    assert meta["file_read_visibility"] == [{"path": member, "source": "ordinary", "reason": "parser_timeout"}]
+    result = visibility.assess({"meta": meta})
+    assert result["sources"][source]["visibility"] == visibility.VIS_PARTIAL
+    assert "static_endpoint_exhaustive" in result["blocked_claims"]
+    assert "内容未进入本次分析" not in str(result)
+
+
 def test_worker_failures_stay_bound_to_the_right_file_in_reversed_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

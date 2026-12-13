@@ -118,7 +118,7 @@ def test_partial_read_failure_blocks_exhaustive_claims() -> None:
         assert a["claims"][claim]["eligible"] is False, claim
         assert "resource" in a["claims"][claim]["missing_sources"], claim
     assert a["degraded"] is True
-    assert any("读取失败" in w for w in a["sources"]["resource"]["why"])
+    assert a["sources"]["resource"]["why"] == ["文本资源扫描中有 1 个目标读取失败"]
 
 
 def test_listing_failure_is_unavailable_not_unknown() -> None:

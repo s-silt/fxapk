@@ -165,6 +165,19 @@ def test_historical_report_without_snapshot_uses_package_name_for_manifest() -> 
     assert current["inputs_seen"] == ["manifest_analysis_failed", "package_name"]
 
 
+def test_legacy_native_read_gap_still_accepts_budget_detail_without_rewriting_snapshot() -> None:
+    old = "1 个 native 文件读取失败（.so 内容未进入本次分析）"
+    saved = {"sources": {"native": {
+        "visibility": V.VIS_OPAQUE, "why": [old], "inputs_seen": ["file_read_visibility"],
+    }}, "notes": []}
+    projected = V.project_persisted_visibility({
+        "visibility": saved,
+        "file_read_visibility": [{"path": "lib/arm64/a.so", "source": "probe", "reason": "decompression_budget"}],
+    })
+    assert projected["sources"]["native"]["why"] == [old, "其中 1 个文件因累计解压预算耗尽未读取"]
+    assert saved["sources"]["native"]["why"] == [old]
+
+
 def test_native_opaque_keeps_independent_read_failure_and_budget_note() -> None:
     """混淆与读取失败来自不同 .so：保守取 opaque，但两条理由都保留且顺序确定。"""
     rows = [{"path": "lib/arm64/libread.so", "source": "probe", "reason": "decompression_budget"}]
@@ -173,7 +186,7 @@ def test_native_opaque_keeps_independent_read_failure_and_budget_note() -> None:
     assert native["visibility"] == V.VIS_OPAQUE
     assert native["why"] == [
         "1 个 .so 疑加密/虚拟化，其中字符串不可读",
-        "1 个 native 文件读取失败（.so 内容未进入本次分析）",
+        "有分析器读取 native 文件失败（涉及 1 个路径）",
         "其中 1 个文件因累计解压预算耗尽未读取",
     ]
     assert "[native] 其中 1 个文件因累计解压预算耗尽未读取" in a["notes"]
