@@ -14,7 +14,7 @@ import logging
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import click
 import typer
@@ -1483,6 +1483,57 @@ def batch(
         _cleanup_adb_quiet(_adb_owned)
 
 
+def _read_report_json(
+    path: Path, *, digest_hints: bool = False, read_error: str = "读取报告文件失败",
+) -> Any:
+    """保留读取与解析两阶段的错误口径；export 和 capture-plan 容忍非对象。"""
+    from fxapk.core.json_io import (
+        REPORT_JSON_MAX_BYTES,
+        BoundedJsonError,
+        loads_bounded,
+        read_text_bounded,
+    )
+
+    try:
+        raw = read_text_bounded(path, REPORT_JSON_MAX_BYTES)
+    except FileNotFoundError:
+        message = f"错误：找不到报告文件：{path}"
+        if digest_hints:
+            message += "。下一步（离线）：请核对 report.json 路径，或先运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。"
+        typer.echo(message, err=True)
+        raise typer.Exit(code=1) from None
+    except (BoundedJsonError, OSError) as exc:
+        typer.echo(f"错误：{read_error}：{path}（{safe_exception_text(exc)}）", err=True)
+        raise typer.Exit(code=1) from exc
+
+    try:
+        return loads_bounded(raw)
+    except (ValueError, UnicodeDecodeError) as exc:
+        message = f"错误：报告 JSON 解析失败：{path}（{safe_exception_text(exc)}）"
+        if digest_hints:
+            message += (
+                "。下一步（离线）：请检查报告文件是否为完整的 UTF-8 JSON，"
+                "或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。"
+            )
+        typer.echo(message, err=True)
+        raise typer.Exit(code=1) from exc
+
+
+def _read_report_object(path: Path, *, digest_hints: bool = False) -> dict[str, Any]:
+    """digest 和 letters 只接受对象，校验通过才显示修订提示。"""
+    report = _read_report_json(path, digest_hints=digest_hints)
+    if not isinstance(report, dict):
+        typer.echo(
+            "错误：报告 JSON 必须为对象。"
+            "下一步（离线）：请传入 fxapk 产出的顶层 JSON 对象报告，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    _warn_report_revision(report)
+    return report
+
+
 @app.command()
 def export(
     report_json: Path = typer.Argument(
@@ -1505,31 +1556,8 @@ def export(
     薄包装：读 report.json → leads_to_ioc_rows → write_csv。绝不抛——读不到文件 / 坏 JSON
     都打印友好提示并退出码 1。CSV 为 UTF-8 with BOM（Excel 打开中文不乱码）。
     """
-    from fxapk.core.json_io import (
-        REPORT_JSON_MAX_BYTES,
-        BoundedJsonError,
-        loads_bounded,
-        read_text_bounded,
-    )
-
     try:
-        try:
-            raw = read_text_bounded(report_json, REPORT_JSON_MAX_BYTES)
-        except FileNotFoundError:
-            typer.echo(f"错误：找不到报告文件：{report_json}", err=True)
-            raise typer.Exit(code=1) from None
-        except BoundedJsonError as exc:
-            typer.echo(f"错误：读取报告文件失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-        except OSError as exc:
-            typer.echo(f"错误：读取报告文件失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-
-        try:
-            report = loads_bounded(raw)
-        except (ValueError, UnicodeDecodeError) as exc:
-            typer.echo(f"错误：报告 JSON 解析失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
+        report = _read_report_json(report_json)
 
         from fxapk.report import ioc
 
@@ -1586,49 +1614,8 @@ def digest(
       翻转之后两类失误的后果也不对称：忘了加 --no-redact 只是少看见几个值（回头补跑即可），
       忘了加 --redact 则是高敏原值已经出去了、收不回来。
     """
-    from fxapk.core.json_io import (
-        REPORT_JSON_MAX_BYTES,
-        BoundedJsonError,
-        loads_bounded,
-        read_text_bounded,
-    )
-
     try:
-        try:
-            raw = read_text_bounded(report_json, REPORT_JSON_MAX_BYTES)
-        except FileNotFoundError:
-            typer.echo(
-                f"错误：找不到报告文件：{report_json}。"
-                "下一步（离线）：请核对 report.json 路径，或先运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
-                err=True,
-            )
-            raise typer.Exit(code=1) from None
-        except BoundedJsonError as exc:
-            typer.echo(f"错误：读取报告文件失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-        except OSError as exc:
-            typer.echo(f"错误：读取报告文件失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-
-        try:
-            report = loads_bounded(raw)
-        except (ValueError, UnicodeDecodeError) as exc:
-            typer.echo(
-                f"错误：报告 JSON 解析失败：{report_json}（{safe_exception_text(exc)}）。"
-                "下一步（离线）：请检查报告文件是否为完整的 UTF-8 JSON，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
-                err=True,
-            )
-            raise typer.Exit(code=1) from exc
-
-        if not isinstance(report, dict):
-            typer.echo(
-                "错误：报告 JSON 必须为对象。"
-                "下一步（离线）：请传入 fxapk 产出的顶层 JSON 对象报告，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-
-        _warn_report_revision(report)
+        report = _read_report_object(report_json, digest_hints=True)
 
         from fxapk.report.digest import build_digest
 
@@ -1690,41 +1677,8 @@ def letters(
     且 where_to_request 为真实受文机关的线索成文（证书指纹/解密配方等占位 Lead 自动跳过）。
     绝不抛——读不到文件 / 坏 JSON 都打印友好提示并退出码 1。每份文书顶部带免责声明草稿标注。
     """
-    from fxapk.core.json_io import (
-        REPORT_JSON_MAX_BYTES,
-        BoundedJsonError,
-        loads_bounded,
-        read_text_bounded,
-    )
-
     try:
-        try:
-            raw = read_text_bounded(report_json, REPORT_JSON_MAX_BYTES)
-        except FileNotFoundError:
-            typer.echo(f"错误：找不到报告文件：{report_json}", err=True)
-            raise typer.Exit(code=1) from None
-        except BoundedJsonError as exc:
-            typer.echo(f"错误：读取报告文件失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-        except OSError as exc:
-            typer.echo(f"错误：读取报告文件失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-
-        try:
-            report = loads_bounded(raw)
-        except (ValueError, UnicodeDecodeError) as exc:
-            typer.echo(f"错误：报告 JSON 解析失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-
-        if not isinstance(report, dict):
-            typer.echo(
-                "错误：报告 JSON 必须为对象。"
-                "下一步（离线）：请传入 fxapk 产出的顶层 JSON 对象报告，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
-                err=True,
-            )
-            raise typer.Exit(code=1)
-
-        _warn_report_revision(report)
+        report = _read_report_object(report_json)
 
         from fxapk.report import letters as letters_mod
 
@@ -2030,30 +1984,8 @@ def capture_plan_cmd(
     打印友好提示并退出码 1。供办案人/Codex 决定"这个样本该怎么抓"。``--json`` 则改出与文本同源的
     结构化决策（decide_capture），供自动编排读。
     """
-    from fxapk.core.json_io import (
-        REPORT_JSON_MAX_BYTES,
-        BoundedJsonError,
-        loads_bounded,
-        read_text_bounded,
-    )
-
     try:
-        try:
-            raw = read_text_bounded(report_json, REPORT_JSON_MAX_BYTES)
-        except FileNotFoundError:
-            typer.echo(f"错误：找不到报告文件：{report_json}", err=True)
-            raise typer.Exit(code=1) from None
-        except BoundedJsonError as exc:
-            typer.echo(f"错误：读取报告失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-        except OSError as exc:
-            typer.echo(f"错误：读取报告失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-        try:
-            report = loads_bounded(raw)
-        except (ValueError, UnicodeDecodeError) as exc:
-            typer.echo(f"错误：报告 JSON 解析失败：{report_json}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
+        report = _read_report_json(report_json, read_error="读取报告失败")
 
         from fxapk.dynamic import capture_plan
 
