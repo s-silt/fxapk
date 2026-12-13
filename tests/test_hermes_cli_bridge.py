@@ -9,6 +9,7 @@ import stat
 import sys
 import types
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,7 @@ RN_BUNDLE = "assets/index.android.bundle"
 V89 = (Path(__file__).with_name("fixtures") / "hermes_multi" / "v89.hbc").read_bytes()
 
 
-def _make_zip(path: Path, entries: list[tuple[str, bytes, int | None]]) -> Path:
+def _make_zip(path: Path, entries: Sequence[tuple[str, bytes, int | None]]) -> Path:
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, data, ext_attr in entries:
             info = zipfile.ZipInfo(name)
@@ -108,6 +109,12 @@ def test_rn_bundle_reaches_real_worker_once(
     if fault:
         assert receipt["host_candidates"] == []
         assert hermes_bridge.build_decode_provenance({"hermes_analysis": receipt}) == []
+        view = build_digest({"meta": {"hermes_analysis": receipt}})["hermes_analysis"]
+        code = "hbc_unsupported_version" if fault == "unsupported_version" else "hermes_redacted_code"
+        assert view["status"] == "failed" and view["reason"] == code
+        assert view["coverage_gaps"] == [code] and view["host_candidate_count"] == 0
+        assert view["runtime_observed"] is False and view["closure_evidence"] is False
+        assert RN_BUNDLE not in repr(view) and receipt["reason"] == fault
     else:
         assert len(receipt["host_candidates"]) == 2
         assert "fixture.test" in receipt["host_candidates"]
@@ -476,6 +483,30 @@ def test_cli_hermes_required_exits_4_and_retains_report(
     )
     assert result.exit_code == 4
     assert (out_dir / "sample.json").is_file()
+
+
+def test_rn_version_diagnostic_rejects_unbound_mixed_and_spoofed_failures() -> None:
+    code = "unsupported_version"
+    row = {"member": RN_BUNDLE, "status": "failed", "coverage_gap": code, "candidate_count": 0}
+    raw = hermes_bridge._base_receipt(
+        status="failed", reason=code, member_count=1, inspected_members=[row], coverage_gaps=[code],
+    )
+    for change in (
+        {"provenance": "unity_il2cpp"}, {"host_only": 1}, {"runtime_observed": 0},
+        {"closure_evidence": 0}, {"status": "ok"}, {"status": "partial"},
+        {"host_candidates": ["unknown"]}, {"skipped_members": [RN_BUNDLE]},
+        {"member_count": True}, {"member_count": 2}, {"inspected_members": []},
+        {"inspected_members": [row, row]}, {"coverage_gaps": [code, "custom"]},
+        {"reason": "hbc_unsupported_version"}, {"reason": "unsupported_version_custom"},
+        *({"inspected_members": [row | fields]} for fields in (
+            {"member": "other.hbc"}, {"candidate_count": False}, {"candidate_count": 1},
+            {"status": "ok"}, {"coverage_gap": "custom"}, {"version": 999},
+        )),
+    ):
+        view = hermes_bridge.project_hermes_for_digest(raw | change)
+        assert view is not None and view["reason"] == "hermes_redacted_code"
+        assert view["coverage_gaps"] == ["hermes_redacted_code"]
+    assert "hermes_analysis" not in build_digest({"meta": {"unity_il2cpp": raw}})
 
 
 def test_hermes_digest_projection_excludes_spoofed_literals_and_bounds_counts() -> None:

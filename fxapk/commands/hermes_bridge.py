@@ -466,6 +466,28 @@ def _sanitize_digest_code(value: object) -> str | None:
     return _REDACTED_DIGEST_CODE
 
 
+def _unsupported_rn_bytecode(raw: dict[str, Any]) -> bool:
+    """Recognize one diagnostic shape, not proof of the report's authenticity."""
+    if raw.get("reason") != "unsupported_version":
+        return False
+    # Dict equality alone would conflate JSON booleans and numbers.
+    members = raw.get("inspected_members")
+    return (
+        raw.get("host_only") is True and raw.get("runtime_observed") is False
+        and raw.get("closure_evidence") is False and type(raw.get("member_count")) is int
+        and isinstance(members, list) and len(members) == 1 and isinstance(members[0], dict)
+        and type(members[0].get("candidate_count")) is int
+        and raw == _base_receipt(
+            status="failed", reason="unsupported_version", member_count=1,
+            inspected_members=[{
+                "member": _RN_BUNDLE, "status": "failed",
+                "coverage_gap": "unsupported_version", "candidate_count": 0,
+            }],
+            coverage_gaps=["unsupported_version"],
+        )
+    )
+
+
 def project_hermes_for_digest(raw: object) -> dict[str, Any] | None:
     """Project a bounded host-only Hermes metadata summary for default ``digest``."""
     if not isinstance(raw, dict):
@@ -485,6 +507,9 @@ def project_hermes_for_digest(raw: object) -> dict[str, Any] | None:
             gaps.append(code)
             if len(gaps) >= DIGEST_COVERAGE_GAP_CAP:
                 break
+    if _unsupported_rn_bytecode(raw):
+        reason = "hbc_unsupported_version"
+        gaps = [reason]
     raw_inspected = raw.get("inspected_members")
     inspected_count = (
         min(len(raw_inspected), MAX_HBC_MEMBERS) if isinstance(raw_inspected, list) else 0
