@@ -12,10 +12,14 @@
 
 ## 使用
 
+在全新的 Python 3.11+ 虚拟环境中，从仓库根目录同时安装同一份源码的核心和插件。旧版 wheel 即使版本号相同，也不保证支持 HBC v98/v99 或在分析 APK 时识别 React Native 默认路径下的 HBC。
+
 ```bash
-python -m pip install ./dist/fxapk_hermes-0.1.0-py3-none-any.whl
+python -m pip install . ./plugins/fxapk-hermes
 fxapk hermes inspect local.hbc
 ```
+
+pip 可能联网下载依赖。离线安装需备齐构建和运行依赖，并将 pip 配置为仅使用本地来源。`analyze --offline` 只影响分析，不控制 pip。
 
 ## v98 / v99 复核
 
