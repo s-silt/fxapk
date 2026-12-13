@@ -167,7 +167,7 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     findings: dict[str, Evidence] = {}
     failed: set[str] = set()
     reported: list[tuple[str, Evidence]] = []
-    skipped: set[str] = set()
+    ended: set[str] = set()
     running: set[str] = set()
     previous: dict[str, Evidence] = {}
     for row in reversed(records):
@@ -188,10 +188,13 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             running.discard(context)
         if state == "success" and detail in QUOTA_SKIPS:
             # 跳过可直接到达。它占用本轮该审查器的位置，但永远不能当作分析启动。
-            skipped.add(context)
+            ended.add(context)
         elif state in {"failure", "error"}:
             failed.add(context)
-            starts.pop(context, None)
+            # 失败撤销结论资格，但保留该项已经启动的事实。下次启动必须开启新一轮。
+            ended.add(context)
+            if context in starts:
+                starts[context] = ""
             findings.pop(context, None)
         elif (
             state == "success"
@@ -204,18 +207,20 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             # 按审查器分别记录本轮启动。首次启动另一项时允许前一项已给出结论。
             # 同一项再次启动才重置两项的放行资格，历史待核对的讨论独立保存。
             other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
-            # 跳过项补跑时只保留仍在分析的另一项，避免继承旧轮已完成的结论。
+            # 直接结束的审查补跑时只保留仍在分析的另一项，避免继承旧轮已完成的结论。
             if (
                 context in starts
-                or (context in skipped and other not in running)
-                or not (starts or skipped)
+                or (context in ended and other not in running)
+                or not (starts or ended)
             ):
-                latest.pop(other, None)
+                # 重置的是旧轮的通过资格，另一项仍在运行时保留其阻塞状态。
+                if latest.get(other, {}).get("state") != "pending":
+                    latest.pop(other, None)
                 starts.clear()
                 findings.clear()
-                skipped.clear()
+                ended.clear()
                 running.clear()
-            skipped.discard(context)
+            ended.discard(context)
             running.add(context)
             previous.pop(context, None)
             starts[context] = row.get("created_at") or ""

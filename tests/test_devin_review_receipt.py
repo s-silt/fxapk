@@ -279,6 +279,7 @@ def test_exhausted_retry_cannot_clear_threads(history, blocked: str, live_pr: di
             status(text=EXHAUSTED),
             status(MAIN, "Analyzing your changes", "pending"),
             status(blocked, "1 of 1 comment unresolved", "pending"),
+            status(MAIN if blocked == CUSTOM else CUSTOM),
             *starts(),
         ]
     )
@@ -845,3 +846,33 @@ def test_quota_does_not_waive_evidence_of_claimed_resolutions(
     live_pr["reviewThreads"]["nodes"].append({**old_discussion(CUSTOM), "isResolved": True})
     mod.main()
     assert writes[-1]["state"] == ("success" if label == "All comments resolved" else "pending")
+
+
+@pytest.mark.parametrize("failed,other", [(MAIN, CUSTOM), (CUSTOM, MAIN)])
+@pytest.mark.parametrize("state", ["failure", "error"])
+def test_failure_then_single_retry_does_not_reuse_old_success(
+    history, failed: str, other: str, state: str
+) -> None:
+    rows, writes = history
+    rows.extend([status(failed, "Review failed", state), status(other), *starts()])
+    mod.main()
+    assert writes[-1]["state"] == "failure"
+    rows[:0] = [status(failed), status(failed, mod.STARTS[failed], "pending")]
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows[:0] = [status(other), status(other, mod.STARTS[other], "pending")]
+    mod.main()
+    assert writes[-1]["description"] == "Both Devin reviews completed"
+
+
+def test_main_restart_cannot_hide_running_custom_review(history) -> None:
+    rows, writes = history
+    rows.extend([status(text=EXHAUSTED), starts()[1], *starts()])
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows[:0] = [status(text=EXHAUSTED), starts()[1]]
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows.insert(0, status(CUSTOM))
+    mod.main()
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
