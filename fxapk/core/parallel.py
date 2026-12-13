@@ -472,7 +472,9 @@ def _analyze_parallel(ctx: object, eligible: list) -> list[tuple]:
             return _analyze_serial(ctx, eligible)
 
     snapshot = build_snapshot(ctx)
-    workers = _decide_workers(_sizeof_pickle(snapshot), len(names), env_n=env_n)
+    # A valid worker override ignores snapshot size. Skip only the counting pass, not pool IPC.
+    snapshot_size = _sizeof_pickle(snapshot) if env_n is None else 0
+    workers = _decide_workers(snapshot_size, len(names), env_n=env_n)
     if workers <= 1:
         logger.debug("内存封顶后 workers<=1 → 回退串行（avail 不足 / 容器受限）")
         return _analyze_serial(ctx, eligible)
