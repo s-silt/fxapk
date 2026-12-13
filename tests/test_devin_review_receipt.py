@@ -722,3 +722,57 @@ def test_missing_reported_thread_cannot_be_erased_by_quota_retry(history, live_p
     thread["isResolved"] = False
     mod.main()
     assert writes[-1]["state"] == "pending"
+
+
+@pytest.mark.parametrize("first,second", [(MAIN, CUSTOM), (CUSTOM, MAIN)])
+def test_sequential_reviews_and_late_terminal_are_distinct(
+    history, first: str, second: str
+) -> None:
+    rows, writes = history
+    first_start = status(first, mod.STARTS[first], "pending")
+    second_start = status(second, mod.STARTS[second], "pending")
+    rows.extend([status(second), second_start, status(first), first_start])
+    mod.main()
+    assert writes[-1]["description"] == "Both Devin reviews completed"
+    rows[:0] = [status(second), status(first), first_start]
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows[:0] = [status(second), second_start]
+    mod.main()
+    assert writes[-1]["state"] == "success"
+
+
+def test_repeated_unresolved_count_uses_original_review_window(history, live_pr: dict) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            {
+                **status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+                "created_at": "2026-01-02T12:00:00Z",
+            },
+            status(text=EXHAUSTED),
+            starts()[1],
+            status(CUSTOM, "All comments resolved"),
+            status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+            *starts(),
+        ]
+    )
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    thread = old_discussion(CUSTOM)
+    live_pr["reviewThreads"]["nodes"].append(thread)
+    thread["isResolved"] = True
+    comment = thread["comments"]["nodes"][0]
+    comment["createdAt"] = "2026-01-02T11:59:00Z"
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    comment["createdAt"] = "2026-01-01T12:00:30Z"
+    mod.main()
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
+    thread["isResolved"] = False
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    thread["isResolved"] = True
+    rows.insert(0, status(CUSTOM, "2 of 2 comments unresolved", "pending"))
+    mod.main()
+    assert writes[-1]["state"] == "pending"

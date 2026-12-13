@@ -167,7 +167,8 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     findings: dict[str, Evidence] = {}
     failed: set[str] = set()
     reported: list[tuple[str, Evidence]] = []
-    first_start: str | None = None
+    started: set[str] = set()
+    previous: dict[str, Evidence] = {}
     for row in reversed(records):
         context = row["context"]
         latest[context] = row
@@ -175,8 +176,6 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             continue
         detail = row.get("description") or ""
         state = row.get("state")
-        if state != "pending" or detail != STARTS[context]:
-            first_start = None
         if state in {"failure", "error"}:
             failed.add(context)
             starts.pop(context, None)
@@ -189,28 +188,33 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
         ):
             failed.discard(context)
         elif state == "pending" and detail == STARTS[context]:
-            # 两个启动事件没有固定的发布顺序。相邻的不同启动标记才组成同一轮。
-            if first_start is None or first_start == context:
+            # 按审查器分别记录本轮启动。首次启动另一项时允许前一项已给出结论。
+            # 同一项再次启动才重置两项的放行资格，历史待核对的讨论独立保存。
+            if not started or context in started:
                 other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
                 latest.pop(other, None)
                 starts.clear()
                 findings.clear()
-                first_start = context
-            else:
-                first_start = None
+                started.clear()
+            started.add(context)
+            previous.pop(context, None)
             starts[context] = row.get("created_at") or ""
         elif state == "pending" and (count := UNRESOLVED.fullmatch(detail)):
             start = starts.get(context)
             end = row.get("created_at")
             if start and end and start <= end:
                 evidence = Evidence(start, end, int(count[1]))
+                previous[context] = evidence
                 findings[context] = evidence
                 # 这条意见不会因后来的重审或额度跳过而消失。放行仍需匹配原轮次的讨论。
                 reported.append((context, evidence))
                 failed.discard(context)
             else:
-                # 缺少原轮次的时间窗口，后续跳过不能消除这一缺口。
-                reported.append((context, Evidence("", "", int(count[1]))))
+                # 另一项重启后，原讨论可能被重开并重报。只能回查该审查器原有的
+                # 时间窗口，不能用重报时间延长它，也不能替代新一轮的启动记录。
+                old = previous.get(context)
+                if not (old and old.count == int(count[1]) and end and old.end <= end):
+                    reported.append((context, Evidence("", "", int(count[1]))))
     return History(latest, starts, findings, failed, reported)
 
 
@@ -255,7 +259,7 @@ def check_live_pr(
         if (
             decision.description == SKIPPED
             and context == CUSTOM_CONTEXT
-            and row["state"] == "success"
+            and (row["state"] == "success" or UNRESOLVED.fullmatch(detail))
         ):
             continue
         return Decision("pending", "Waiting for matching review evidence")
