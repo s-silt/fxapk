@@ -135,6 +135,39 @@ def test_cli_digest_oversize_reports_read_failure(
     assert "Traceback" not in rendered
 
 
+@pytest.mark.parametrize("command", ["export", "digest", "letters", "capture-plan"])
+def test_report_read_errors_keep_command_specific_text_and_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str,
+) -> None:
+    from fxapk.core import json_io
+
+    path = tmp_path / "report.json"
+    # 超限、无效编码、坏 JSON 并存时必须先拒绝读取，不能误报解析失败。
+    monkeypatch.setattr(json_io, "REPORT_JSON_MAX_BYTES", 3)
+    path.write_bytes(b"{\xffxx")
+    result = CliRunner().invoke(cli.app, [command, str(path)])
+    label = "读取报告失败" if command == "capture-plan" else "读取报告文件失败"
+    assert result.exit_code == 1 and not result.stdout
+    assert result.stderr == f"错误：{label}：{path}（BoundedJsonError）\n"
+    assert path.read_bytes() == b"{\xffxx"
+
+    path.write_bytes(b"{")
+    result = CliRunner().invoke(cli.app, [command, str(path)])
+    assert result.exit_code == 1 and not result.stdout
+    assert result.stderr.startswith(f"错误：报告 JSON 解析失败：{path}（JSONDecodeError）")
+    assert ("下一步（离线）" in result.stderr) == (command == "digest")
+    assert list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("command", ["export", "capture-plan"])
+def test_tolerant_report_commands_keep_accepting_non_objects(tmp_path: Path, command: str) -> None:
+    path = tmp_path / "report.json"
+    path.write_bytes(b"[]")
+    result = CliRunner().invoke(cli.app, [command, str(path)])
+    assert result.exit_code == 0 and result.stdout
+    assert path.read_bytes() == b"[]"
+
+
 def _assert_typer_exit_2_without_traceback(callback, capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(typer.Exit) as excinfo:
         callback()
