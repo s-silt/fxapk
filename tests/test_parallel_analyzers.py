@@ -674,6 +674,33 @@ def test_env_max_workers_one_short_circuits_before_build_snapshot(
     assert len(out) == 3
 
 
+@pytest.mark.parametrize(
+    "setting, workers, count",
+    [("2", 2, 0), ("12", 3, 0), ("0", 3, 1), ("-1", 3, 1), ("invalid", 3, 1)],
+)
+def test_only_valid_parallel_override_skips_pickle_sizing(
+    monkeypatch: pytest.MonkeyPatch, setting: str, workers: int, count: int,
+) -> None:
+    _set_mem(monkeypatch, cpu=8, avail=8192 * _MB)
+    monkeypatch.setenv("FXAPK_MAX_WORKERS", setting)
+    snapshot = build_snapshot(_fake(platform="android", apk_path="/x.apk"))
+    sizes: list[object] = []
+    launches: list[tuple] = []
+
+    def build(ctx: object) -> SnapshotContext:
+        # The decision must still use the value already parsed before this build.
+        monkeypatch.setenv("FXAPK_MAX_WORKERS", "1")
+        return snapshot
+
+    monkeypatch.setattr("fxapk.core.snapshot.build_snapshot", build)
+    monkeypatch.setattr(parallel, "_sizeof_pickle", lambda s: sizes.append(s) or 1024)
+    monkeypatch.setattr(parallel, "_run_pool", lambda *args: launches.append(args) or [])
+    names = ["a", "b", "c"]
+    parallel._analyze_parallel(snapshot, [(n, _Spy(n)) for n in names])
+    assert sizes == [snapshot] * count
+    assert launches == [(snapshot, names, workers)]
+
+
 def test_low_memory_preflight_skips_snapshot_pickle_and_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
