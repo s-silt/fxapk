@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import time
 from typing import Any, NamedTuple
 
 ALLOWED_REPOSITORY = "s-silt/fxapk"
@@ -46,7 +47,6 @@ def is_trusted_creator(creator: Any) -> bool:
 
 class History(NamedTuple):
     latest: dict[str, Status]
-    had_custom: bool
     started_at: str | None
 
 
@@ -72,9 +72,6 @@ def evaluate(history: History, pr_number: int) -> Decision:
     custom = statuses.get(CUSTOM_CONTEXT)
     if skipped and custom is None:
         return Decision("success", SKIPPED)
-    if COMPLETED.fullmatch(detail) and custom is None and not history.had_custom:
-        # 启用独立检查前已审的在途提交只有合并的计时回执。
-        return Decision("success", "Devin review completed (combined check)")
     if not skipped and not RESOLVED.fullmatch(detail) and not COMPLETED.fullmatch(detail):
         return Decision("failure", "Unrecognized Devin Review result")
     if custom is None:
@@ -117,7 +114,6 @@ def latest_statuses(sha: str) -> History:
     # API 按时间倒序，同名记录只认最新一条。旧轮次只能阻止误放行。
     latest: dict[str, Status] = {}
     started_at = None
-    had_custom = False
     current_run = True
     for page in range(1, 21):
         path = f"repos/{ALLOWED_REPOSITORY}/commits/{sha}/statuses?per_page=100&page={page}"
@@ -129,7 +125,6 @@ def latest_statuses(sha: str) -> History:
             if context == RECEIPT_CONTEXT:
                 latest.setdefault(context, row)
             elif context in (SOURCE_CONTEXT, CUSTOM_CONTEXT):
-                had_custom |= context == CUSTOM_CONTEXT
                 if not current_run:
                     continue
                 latest.setdefault(context, row)
@@ -141,8 +136,8 @@ def latest_statuses(sha: str) -> History:
                 ):
                     started_at = row.get("created_at")
                     current_run = False
-        if len(rows) < 100 or (not current_run and had_custom and RECEIPT_CONTEXT in latest):
-            return History(latest, had_custom, started_at)
+        if len(rows) < 100 or (not current_run and RECEIPT_CONTEXT in latest):
+            return History(latest, started_at)
     raise RuntimeError("Commit status pagination limit exceeded")
 
 
@@ -163,6 +158,11 @@ query($pr: Int!, $cursor: String) {
   }
 }
 """
+
+
+OPEN_THREADS = Decision(
+    "pending", "Resolve Devin threads, then re-run the linked Actions job if still pending"
+)
 
 
 def check_live_pr(sha: str, number: int, history: History, decision: Decision) -> Decision:
@@ -190,7 +190,7 @@ def check_live_pr(sha: str, number: int, history: History, decision: Decision) -
                 continue
             author = thread["comments"]["nodes"][0]["author"]
             if author and author["login"] == TRUSTED_CREATOR_LOGIN.removesuffix("[bot]"):
-                return Decision("pending", "Unresolved Devin review comments")
+                return OPEN_THREADS
         info = threads["pageInfo"]
         if not info["hasNextPage"]:
             return decision
@@ -221,18 +221,25 @@ def main() -> None:
         raise ValueError("Unexpected repository or commit")
     dry_run = os.environ.get("DRY_RUN") != "false"
     try:
-        pr_number = pull_number(sha)
-        history = latest_statuses(sha)
-        decision = check_live_pr(sha, pr_number, history, evaluate(history, pr_number))
-        previous = history.latest.get(RECEIPT_CONTEXT, {})
-        print(sha, pr_number, decision.state, decision.description)
-        if dry_run or (
-            (previous.get("creator") or {}).get("login") == "github-actions[bot]"
-            and previous.get("state") == decision.state
-            and previous.get("description") == decision.description
-        ):
-            return
-        publish(sha, decision)
+        # 解决 GitHub 讨论不一定会产生新的 Devin 状态。有限次重读，始终重新核对 PR 和当前轮次。
+        for attempt in range(4):
+            if attempt:
+                time.sleep(30)
+            pr_number = pull_number(sha)
+            history = latest_statuses(sha)
+            decision = check_live_pr(sha, pr_number, history, evaluate(history, pr_number))
+            previous = history.latest.get(RECEIPT_CONTEXT, {})
+            print(sha, pr_number, decision.state, decision.description, flush=True)
+            if dry_run:
+                return
+            if not (
+                (previous.get("creator") or {}).get("login") == "github-actions[bot]"
+                and previous.get("state") == decision.state
+                and previous.get("description") == decision.description
+            ):
+                publish(sha, decision)
+            if decision != OPEN_THREADS:
+                return
     except (
         OSError,
         subprocess.SubprocessError,

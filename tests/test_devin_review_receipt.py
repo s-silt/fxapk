@@ -47,6 +47,7 @@ def live_pr() -> dict[str, Any]:
 def history(
     monkeypatch: pytest.MonkeyPatch, live_pr: dict[str, Any]
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    monkeypatch.setattr(mod.time, "sleep", lambda _: None)
     monkeypatch.setattr(mod, "TRUSTED_CREATOR_ID", 424242)
     monkeypatch.setattr(mod, "TRUSTED_CREATOR_LOGIN", "fixture-reviewer[bot]")
     monkeypatch.setattr(mod, "TRUSTED_TARGET_URL_PREFIX", "https://example.com/review/pull/")
@@ -85,12 +86,14 @@ def history(
 
 
 @pytest.mark.parametrize("text", ["Completed analysis in 42s", "Completed analysis in 1m 43s"])
-def test_prior_combined_check(history, text: str) -> None:
+def test_duration_alone_does_not_confirm_a_separate_review(history, text: str) -> None:
     rows, writes = history
-    rows.append(status(text=text))
+    rows.extend([status(text=text), status(MAIN, "Analyzing your changes", "pending")])
     mod.main()
-    assert writes[0]["state"] == "success"
-    assert "completed" in writes[0]["description"]
+    assert writes[0]["state"] == "pending"
+    rows.insert(0, status(CUSTOM))
+    mod.main()
+    assert writes[-1]["state"] == "success"
 
 
 def test_latest_retry_for_same_commit_and_distinct_quota_skip(history) -> None:
@@ -379,3 +382,43 @@ def test_old_blocker_on_second_page_and_non_devin_thread(
     )
     mod.main()
     assert writes[-1]["state"] == "success"
+
+
+def test_thread_resolved_without_new_status_in_same_run(
+    history, live_pr: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, writes = history
+    rows.append(status(text=EXHAUSTED))
+    thread = {
+        "isResolved": False,
+        "comments": {"nodes": [{"author": {"login": "fixture-reviewer"}}]},
+    }
+    live_pr["reviewThreads"]["nodes"].append(thread)
+
+    def resolve_on_wait(_: int) -> None:
+        thread["isResolved"] = True
+
+    monkeypatch.setattr(mod.time, "sleep", resolve_on_wait)
+    mod.main()
+    assert [row["state"] for row in writes] == ["pending", "success"]
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
+
+
+def test_wait_always_bounded_and_dry_run_never_sleeps(
+    history, live_pr: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, writes = history
+    rows.append(status(text=EXHAUSTED))
+    live_pr["reviewThreads"]["nodes"].append(
+        {"isResolved": False, "comments": {"nodes": [{"author": {"login": "fixture-reviewer"}}]}}
+    )
+    waits: list[int] = []
+    monkeypatch.setattr(mod.time, "sleep", waits.append)
+    monkeypatch.setenv("DRY_RUN", "true")
+    mod.main()
+    assert not waits and not writes
+    monkeypatch.setenv("DRY_RUN", "false")
+    mod.main()
+    assert waits == [30, 30, 30]
+    assert [row["state"] for row in writes] == ["pending"]
+    assert "re-run" in writes[0]["description"]
