@@ -480,6 +480,8 @@ def test_analyze_dynamic_no_device_skips(monkeypatch):
     merge_calls = _patch_merge(monkeypatch)
     _patch_unpack(monkeypatch)
 
+    monkeypatch.delenv("FXAPK_NO_DEVICE_PROBE", raising=False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: False)
     # device.has_device 在 cli 中决定是否进入动态段。
     monkeypatch.setattr(cli.device, "has_device", lambda: False)
     # pipeline.run 用轻量桩，避免真跑分析器。
@@ -498,6 +500,7 @@ def test_analyze_dynamic_no_device_skips(monkeypatch):
     res = runner.invoke(cli.app, ["analyze", apk, "--dynamic", "--offline"])
     assert res.exit_code == 0
     assert "未检测到在线设备" in res.output
+    assert "已禁用设备探测" not in res.output
     assert cap_calls["called"] is False
     assert merge_calls["rerender_called"] is False
     _ = capture  # silence unused

@@ -740,7 +740,9 @@ def analyze(
 
         # --dynamic：静态完成后，若有设备则自动 unpack + capture（实现由 dynamic 模块 agent 完成）。
         if dynamic:
-            if not device_detected:
+            if not probe_device:
+                typer.echo("已禁用设备探测（FXAPK_NO_DEVICE_PROBE=1），跳过 --dynamic。")
+            elif not device_detected:
                 typer.echo("未检测到在线设备，跳过 --dynamic（动态脱壳/抓包需真机）。")
             else:
                 # base 透传：merge 重渲必须用与静态写出同一 base，否则静态写 <apk>.* 而

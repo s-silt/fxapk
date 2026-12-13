@@ -85,6 +85,9 @@ def test_analyze_device_probe_boundary(
     result = CliRunner().invoke(cli.app, args)
     assert result.exit_code == code, result.output
     assert events == expected
+    if flag == "1" and case == "dynamic":
+        assert "已禁用设备探测（FXAPK_NO_DEVICE_PROBE=1），跳过 --dynamic。" in result.output
+        assert "未检测到在线设备" not in result.output
     assert bool(commands) == (flag != "1")
     assert len(saved) == int(code in {0, 4})
     if saved:
