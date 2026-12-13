@@ -171,7 +171,9 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     # 使用 API 中的相对顺序，避免同一秒的启动和失败时间相等。
     ended: dict[str, int] = {}
     running: dict[str, int] = {}
+    last_start: dict[str, int] = {}
     previous: dict[str, Evidence] = {}
+    windows: dict[str, str] = {}
     seen: set[str] = set()
     repeated = False
     for order, row in enumerate(reversed(records)):
@@ -212,11 +214,12 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             # 按审查器分别记录本轮启动。首次启动另一项时允许前一项已给出结论。
             # 同一项再次启动才重置两项的放行资格，历史待核对的讨论独立保存。
             other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
-            # 只有结束之后新启动且仍在运行的另一项能加入补跑。
-            if context in ended:
-                reset = running.get(other, -1) <= ended[context]
+            # 只保留晚于本项上一轮边界启动且仍在运行的另一项。
+            if context in ended or context in starts:
+                boundary = ended.get(context, last_start.get(context, -1))
+                reset = running.get(other, -1) <= boundary
             else:
-                reset = context in starts or not (starts or ended)
+                reset = not (starts or ended)
             if reset:
                 # 重置的是旧轮的通过资格，另一项仍在运行时保留其阻塞状态。
                 if latest.get(other, {}).get("state") != "pending":
@@ -227,18 +230,24 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
                 running.clear()
             ended.pop(context, None)
             running[context] = order
+            last_start[context] = order
             previous.pop(context, None)
+            findings.pop(context, None)
             starts[context] = row.get("created_at") or ""
+            # 历史讨论的时间窗口独立于本轮结论资格，只由同一审查器的新启动替换。
+            windows[context] = starts[context]
         elif state == "pending" and (count := UNRESOLVED.fullmatch(detail)):
-            start = starts.get(context)
+            current = starts.get(context)
+            start = current or windows.get(context)
             end = row.get("created_at")
-            if start and end and start <= end:
+            if start and end and start <= end and (current or context not in previous):
                 evidence = Evidence(start, end, int(count[1]))
                 previous[context] = evidence
-                findings[context] = evidence
+                if current:
+                    findings[context] = evidence
+                    failed.discard(context)
                 # 这条意见不会因后来的重审或额度跳过而消失。放行仍需匹配原轮次的讨论。
                 reported.append((context, evidence))
-                failed.discard(context)
             else:
                 # 另一项重启后，原讨论可能被重开并重报。只能回查该审查器原有的
                 # 时间窗口，不能用重报时间延长它，也不能替代新一轮的启动记录。
@@ -297,7 +306,7 @@ def check_live_pr(
         return decision
     # 跳过只免除缺少结论的要求。已报告的意见和历史失败仍需由本轮或对应重试的讨论佐证。
     matched = {(sha, context, ev): 0 for context, ev in history.reported}
-    carried: dict[str, int] = {}
+    carried: dict[str, int | None] = {}
     for context in STARTS:
         row = history.latest.get(context)
         if not row:
@@ -314,14 +323,13 @@ def check_live_pr(
         claimed = re.search(r"[0-9]+", detail) if RESOLVED.fullmatch(detail) else None
         if (
             not evidence
-            and claimed
-            and detail.startswith("All ")
+            and RESOLVED.fullmatch(detail)
             and not history.repeated
             and decision.description != SKIPPED
             and history.starts.get(context)
-            and row.get("created_at", "") > history.starts[context]
+            and row.get("created_at", "") >= history.starts[context]
         ):
-            carried[context] = int(claimed[0])
+            carried[context] = int(claimed[0]) if claimed else None
         elif not evidence or (claimed and evidence.count != int(claimed[0])):
             return Decision("pending", "Waiting for matching review evidence")
     cmd = ["gh", "api", "graphql", "-f", f"query={PR_QUERY}", "-F", f"pr={number}"]
@@ -354,13 +362,15 @@ def check_live_pr(
                 ev = old.findings.get(context)
                 if (
                     not ev
-                    or ev.count != count
+                    or (count is not None and ev.count != count)
                     or ev.end >= history.starts[context]
                     or (changes and ev.start <= changes[0]["createdAt"])
                     or context in old.failed
                 ):
                     return Decision("pending", "Waiting for matching review evidence")
-                matched[parent, context, ev] = 0
+                for name, prior_evidence in old.reported:
+                    if name == context:
+                        matched[parent, context, prior_evidence] = 0
             carried.clear()
         threads = pr["reviewThreads"]
         for thread in threads["nodes"]:

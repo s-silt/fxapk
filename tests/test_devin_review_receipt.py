@@ -913,14 +913,28 @@ def test_retry_only_keeps_review_started_after_terminal(
         "retry",
         "retarget",
         "other_pr",
+        "missing_earlier_thread",
     ],
 )
+@pytest.mark.parametrize(
+    "label", ["All 1 comment resolved", "All comments resolved", "1 comment resolved"]
+)
+@pytest.mark.parametrize("same_second", [True, False])
 def test_first_review_can_confirm_resolved_parent_discussions(
-    history, live_pr: dict, monkeypatch: pytest.MonkeyPatch, context: str, invalid: str
+    history,
+    live_pr: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    context: str,
+    invalid: str,
+    label: str,
+    same_second: bool,
 ) -> None:
     rows, writes = history
     other = MAIN if context == CUSTOM else CUSTOM
-    rows.extend([status(context, "All 1 comment resolved"), status(other), *starts()])
+    result = status(context, label)
+    if same_second:
+        result["created_at"] = starts()[0]["created_at"]
+    rows.extend([result, status(other), *starts()])
     if invalid == "retry":
         rows.extend(starts())
     if invalid == "retarget":
@@ -947,15 +961,51 @@ def test_first_review_can_confirm_resolved_parent_discussions(
 
     def read(cmd: list[str], **kwargs: Any) -> bytes:
         if f"/commits/{parent}/statuses?" in cmd[2]:
-            count = 2 if invalid == "wrong_count" else 1
+            count = 2 if invalid == "wrong_count" and label != "All comments resolved" else 1
             prior = [status(context, f"1 of {count} comment unresolved", "pending"), *starts()]
             for row in prior:
                 row["created_at"] = row["created_at"].replace("2026-01-01", "2025-12-31")
                 if invalid == "other_pr":
                     row["target_url"] = row["target_url"].replace("/42", "/43")
+            if invalid == "wrong_count" and label == "All comments resolved":
+                prior[0]["description"] = "1 of 2 comments unresolved"
+            if invalid == "missing_earlier_thread":
+                prior.extend(
+                    [
+                        {**r, "created_at": r["created_at"].replace("2025-12-31", "2025-12-30")}
+                        for r in prior
+                    ]
+                )
             return json.dumps(prior).encode()
         return original_read(cmd, **kwargs)
 
     monkeypatch.setattr(subprocess, "check_output", read)
     mod.main()
     assert writes[-1]["state"] == ("pending" if invalid else "success")
+
+
+@pytest.mark.parametrize("context,other", [(MAIN, CUSTOM), (CUSTOM, MAIN)])
+def test_first_report_after_other_restart_uses_original_window(
+    history, live_pr: dict, context: str, other: str
+) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(),
+            status(CUSTOM),
+            *starts(),
+            status(context, "1 of 1 comment unresolved", "pending"),
+            status(other, mod.STARTS[other], "pending"),
+            *starts(),
+        ]
+    )
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    thread = old_discussion(context)
+    thread["isResolved"] = True
+    live_pr["reviewThreads"]["nodes"].append(thread)
+    mod.main()
+    assert writes[-1]["state"] == "success"
+    thread["comments"]["nodes"][0]["createdAt"] = "2026-01-02T12:00:20Z"
+    mod.main()
+    assert writes[-1]["state"] == "pending"
