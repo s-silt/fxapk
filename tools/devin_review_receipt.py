@@ -57,6 +57,7 @@ class History(NamedTuple):
     findings: dict[str, Evidence]
     failed: set[str]
     reported: list[tuple[str, Evidence]]
+    repeated: bool
 
 
 def remaining(deadline: float) -> float:
@@ -171,6 +172,8 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     ended: dict[str, int] = {}
     running: dict[str, int] = {}
     previous: dict[str, Evidence] = {}
+    seen: set[str] = set()
+    repeated = False
     for order, row in enumerate(reversed(records)):
         context = row["context"]
         latest[context] = row
@@ -204,6 +207,8 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
         ):
             failed.discard(context)
         elif is_start:
+            repeated |= context in seen
+            seen.add(context)
             # 按审查器分别记录本轮启动。首次启动另一项时允许前一项已给出结论。
             # 同一项再次启动才重置两项的放行资格，历史待核对的讨论独立保存。
             other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
@@ -240,7 +245,7 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
                 old = previous.get(context)
                 if not (old and old.count == int(count[1]) and end and old.end <= end):
                     reported.append((context, Evidence("", "", int(count[1]))))
-    return History(latest, starts, findings, failed, reported)
+    return History(latest, starts, findings, failed, reported, repeated)
 
 
 # 仅在内存中匹配首条评论的审查标记，不输出评论正文。
@@ -249,6 +254,7 @@ query($pr: Int!, $cursor: String) {
   repository(owner: "s-silt", name: "fxapk") {
     pullRequest(number: $pr) {
       baseRefName headRefOid
+      commits(last: 2) { nodes { commit { oid parents(first: 2) { nodes { oid } } } } }
       timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) {
         nodes { ... on BaseRefChangedEvent { createdAt } }
       }
@@ -267,13 +273,31 @@ OPEN_THREADS = Decision(
 )
 
 
+def prior_review(pr: Status, number: int, deadline: float) -> tuple[str, History] | None:
+    # 推送修复时 Devin 可能在新提交首轮直接报告上一提交的意见均已解决。
+    # 仅回查同一 PR 紧邻的唯一父提交，不接受合并提交或其他 PR 的讨论。
+    commits = pr.get("commits", {}).get("nodes", [])
+    if len(commits) != 2:
+        return None
+    parent = commits[0]["commit"]["oid"]
+    head = commits[1]["commit"]
+    if (
+        not re.fullmatch("[0-9a-f]{40}", parent)
+        or head["oid"] != pr["headRefOid"]
+        or head["parents"]["nodes"] != [{"oid": parent}]
+    ):
+        return None
+    return parent, latest_statuses(parent, number, deadline)
+
+
 def check_live_pr(
     sha: str, number: int, history: History, decision: Decision, deadline: float
 ) -> Decision:
     if decision.state != "success":
         return decision
     # 跳过只免除缺少结论的要求。已报告的意见和历史失败仍需由本轮或对应重试的讨论佐证。
-    matched = dict.fromkeys(history.reported, 0)
+    matched = {(sha, context, ev): 0 for context, ev in history.reported}
+    carried: dict[str, int] = {}
     for context in STARTS:
         row = history.latest.get(context)
         if not row:
@@ -288,7 +312,17 @@ def check_live_pr(
                 (ev for name, ev in reversed(history.reported) if name == context), None
             )
         claimed = re.search(r"[0-9]+", detail) if RESOLVED.fullmatch(detail) else None
-        if not evidence or (claimed and evidence.count != int(claimed[0])):
+        if (
+            not evidence
+            and claimed
+            and detail.startswith("All ")
+            and not history.repeated
+            and decision.description != SKIPPED
+            and history.starts.get(context)
+            and row.get("created_at", "") > history.starts[context]
+        ):
+            carried[context] = int(claimed[0])
+        elif not evidence or (claimed and evidence.count != int(claimed[0])):
             return Decision("pending", "Waiting for matching review evidence")
     cmd = ["gh", "api", "graphql", "-f", f"query={PR_QUERY}", "-F", f"pr={number}"]
     cursor_args: list[str] = []
@@ -311,6 +345,23 @@ def check_live_pr(
                 )
                 if not observed or observed <= changes[0]["createdAt"]:
                     return Decision("pending", "Waiting for a new review after PR base change")
+        if carried:
+            prior = prior_review(pr, number, deadline)
+            if not prior:
+                return Decision("pending", "Waiting for matching review evidence")
+            parent, old = prior
+            for context, count in carried.items():
+                ev = old.findings.get(context)
+                if (
+                    not ev
+                    or ev.count != count
+                    or ev.end >= history.starts[context]
+                    or (changes and ev.start <= changes[0]["createdAt"])
+                    or context in old.failed
+                ):
+                    return Decision("pending", "Waiting for matching review evidence")
+                matched[parent, context, ev] = 0
+            carried.clear()
         threads = pr["reviewThreads"]
         for thread in threads["nodes"]:
             comment = thread["comments"]["nodes"][0]
@@ -319,16 +370,16 @@ def check_live_pr(
                 continue
             if not thread["isResolved"]:
                 return OPEN_THREADS
-            for context, evidence in matched:
+            for original, context, evidence in matched:
                 if (
-                    (comment.get("originalCommit") or {}).get("oid") == sha
+                    (comment.get("originalCommit") or {}).get("oid") == original
                     and evidence.start <= comment["createdAt"] <= evidence.end
                     and comment["body"].startswith(REVIEW_MARKERS[context])
                 ):
-                    matched[context, evidence] += 1
+                    matched[original, context, evidence] += 1
         info = threads["pageInfo"]
         if not info["hasNextPage"]:
-            if any(seen < evidence.count for (_, evidence), seen in matched.items()):
+            if any(seen < evidence.count for (_, _, evidence), seen in matched.items()):
                 return Decision("pending", "Waiting for matching resolved Devin threads")
             return decision
         cursor_args = ["-f", "cursor=" + info["endCursor"]]

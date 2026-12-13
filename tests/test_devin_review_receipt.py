@@ -897,3 +897,65 @@ def test_retry_only_keeps_review_started_after_terminal(
     rows.extend([status(retry), status(other), retry_start, *pair, retry_start])
     mod.main()
     assert writes[-1]["state"] == ("success" if fresh else "pending")
+
+
+@pytest.mark.parametrize("context", [MAIN, CUSTOM])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "",
+        "other_parent",
+        "merge",
+        "wrong_count",
+        "other_sha",
+        "missing",
+        "unresolved",
+        "retry",
+        "retarget",
+        "other_pr",
+    ],
+)
+def test_first_review_can_confirm_resolved_parent_discussions(
+    history, live_pr: dict, monkeypatch: pytest.MonkeyPatch, context: str, invalid: str
+) -> None:
+    rows, writes = history
+    other = MAIN if context == CUSTOM else CUSTOM
+    rows.extend([status(context, "All 1 comment resolved"), status(other), *starts()])
+    if invalid == "retry":
+        rows.extend(starts())
+    if invalid == "retarget":
+        live_pr["timelineItems"]["nodes"] = [{"createdAt": "2025-12-31T17:00:00Z"}]
+    parent = "b" * 40
+    parents = [{"oid": "c" * 40 if invalid == "other_parent" else parent}]
+    if invalid == "merge":
+        parents.append({"oid": "d" * 40})
+    live_pr["commits"] = {
+        "nodes": [
+            {"commit": {"oid": parent}},
+            {"commit": {"oid": SHA, "parents": {"nodes": parents}}},
+        ]
+    }
+    thread = old_discussion(context)
+    thread["isResolved"] = invalid != "unresolved"
+    thread["comments"]["nodes"][0].update(
+        originalCommit={"oid": SHA if invalid == "other_sha" else parent},
+        createdAt="2025-12-31T12:00:30Z",
+    )
+    if invalid != "missing":
+        live_pr["reviewThreads"]["nodes"].append(thread)
+    original_read = subprocess.check_output
+
+    def read(cmd: list[str], **kwargs: Any) -> bytes:
+        if f"/commits/{parent}/statuses?" in cmd[2]:
+            count = 2 if invalid == "wrong_count" else 1
+            prior = [status(context, f"1 of {count} comment unresolved", "pending"), *starts()]
+            for row in prior:
+                row["created_at"] = row["created_at"].replace("2026-01-01", "2025-12-31")
+                if invalid == "other_pr":
+                    row["target_url"] = row["target_url"].replace("/42", "/43")
+            return json.dumps(prior).encode()
+        return original_read(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", read)
+    mod.main()
+    assert writes[-1]["state"] == ("pending" if invalid else "success")
