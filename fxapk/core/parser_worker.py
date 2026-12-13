@@ -840,6 +840,9 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 "reason": "parser_input_changed",
                 "message": "APK input changed while the parser snapshot was being created.",
             }
+        # The verified snapshot owns its payload. Drop the parser's reference
+        # to the raw APK before allocating the base64/record projection.
+        del ctx
         return {"version": IPC_VERSION, "kind": "snapshot", "snapshot": snapshot_to_dict(snapshot)}
     if operation == "read_file":
         apk_path = request.get("apk_path")
