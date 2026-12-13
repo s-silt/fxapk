@@ -2400,12 +2400,23 @@ def decode_same_archive_configs(
                         raw_url=req_url,
                     )
 
-                    if entry_pointer in conflicting_har_pointers:
+                    def _record_har_gap(
+                        state: str,
+                        reason: str,
+                        *,
+                        complete: bool | str = "unknown",
+                        received: int | None = None,
+                        exception_type: str | None = None,
+                    ) -> None:
                         record_har_entry(
-                            state="failed",
-                            reason_codes=["conflicting_duplicate_descriptor"],
-                            material=_har_material("unknown"),
+                            state=state,
+                            reason_codes=[reason],
+                            material=_har_material(complete, received=received),
+                            exception_type=exception_type,
                         )
+
+                    if entry_pointer in conflicting_har_pointers:
+                        _record_har_gap("failed", "conflicting_duplicate_descriptor")
                         continue
                     if manifest_entry_desc is not None:
                         declarations = (
@@ -2422,11 +2433,7 @@ def decode_same_archive_configs(
                             for descriptor in declarations
                             if "declared_length" in descriptor
                         ):
-                            record_har_entry(
-                                state="not_run",
-                                reason_codes=["config_blob_completeness_conflict"],
-                                material=_har_material("unknown"),
-                            )
+                            _record_har_gap("not_run", "config_blob_completeness_conflict")
                             continue
 
                     if (
@@ -2434,11 +2441,7 @@ def decode_same_archive_configs(
                         and "authorized" in manifest_entry_desc
                         and manifest_entry_desc.get("authorized") is not True
                     ):
-                        record_har_entry(
-                            state="not_run",
-                            reason_codes=["config_blob_not_authorized"],
-                            material=_har_material("unknown"),
-                        )
+                        _record_har_gap("not_run", "config_blob_not_authorized")
                         continue
                     if (
                         isinstance(manifest_entry_desc, Mapping)
@@ -2446,11 +2449,7 @@ def decode_same_archive_configs(
                     ):
                         entry_val = manifest_entry_desc.get("validation")
                         if not isinstance(entry_val, Mapping) or entry_val.get("status") != "passed":
-                            record_har_entry(
-                                state="not_run",
-                                reason_codes=["config_blob_validation_failed"],
-                                material=_har_material("unknown"),
-                            )
+                            _record_har_gap("not_run", "config_blob_validation_failed")
                             continue
                     if (
                         har_entry.get("_body_truncated") is True
@@ -2461,48 +2460,24 @@ def decode_same_archive_configs(
                         or (manifest_entry_capture is not None and manifest_entry_capture.get("complete") is False)
                         or status == 206
                     ):
-                        record_har_entry(
-                            state="not_run",
-                            reason_codes=["config_blob_incomplete"],
-                            material=_har_material(False),
-                        )
+                        _record_har_gap("not_run", "config_blob_incomplete", complete=False)
                         continue
                     if non_identity_entry or non_identity_hdr or compressed_content:
-                        record_har_entry(
-                            state="not_run",
-                            reason_codes=["config_blob_content_encoding_unsupported"],
-                            material=_har_material("unknown"),
-                        )
+                        _record_har_gap("not_run", "config_blob_content_encoding_unsupported")
                         continue
                     if not isinstance(body_text, str) or not body_text:
-                        record_har_entry(
-                            state="not_run",
-                            reason_codes=["config_blob_empty"],
-                            material=_har_material("unknown", received=0),
-                        )
+                        _record_har_gap("not_run", "config_blob_empty", received=0)
                         continue
                     if encoding in (None, ""):
-                        record_har_entry(
-                            state="not_run",
-                            reason_codes=["config_blob_byte_fidelity_unproven"],
-                            material=_har_material("unknown"),
-                        )
+                        _record_har_gap("not_run", "config_blob_byte_fidelity_unproven")
                         continue
                     if encoding != "base64":
-                        record_har_entry(
-                            state="failed",
-                            reason_codes=["config_blob_encoding_unsupported"],
-                            material=_har_material("unknown"),
-                        )
+                        _record_har_gap("failed", "config_blob_encoding_unsupported")
                         continue
                     blob_cap = min(MAX_CONFIG_BLOB_BYTES, effective_budget.max_blob_bytes)
                     max_b64_chars = ((min(blob_cap, remaining_decode_bytes) + 2) // 3) * 4
                     if len(body_text) > max_b64_chars or len(body_text) > blob_cap * 2:
-                        record_har_entry(
-                            state="failed",
-                            reason_codes=["config_blob_byte_budget"],
-                            material=_har_material("unknown"),
-                        )
+                        _record_har_gap("failed", "config_blob_byte_budget")
                         continue
                     if deadline is not None and time.monotonic() >= deadline:
                         global_reasons.add("intake_time_budget")
@@ -2510,26 +2485,16 @@ def decode_same_archive_configs(
                     try:
                         raw_blob = base64.b64decode(body_text, validate=True)
                     except (ValueError, UnicodeError, binascii.Error) as error:
-                        record_har_entry(
-                            state="failed",
-                            reason_codes=["config_blob_decode_error"],
-                            material=_har_material("unknown"),
+                        _record_har_gap(
+                            "failed", "config_blob_decode_error",
                             exception_type=type(error).__name__,
                         )
                         continue
                     if not raw_blob:
-                        record_har_entry(
-                            state="not_run",
-                            reason_codes=["config_blob_empty"],
-                            material=_har_material("unknown", received=0),
-                        )
+                        _record_har_gap("not_run", "config_blob_empty", received=0)
                         continue
                     if len(raw_blob) > blob_cap or len(raw_blob) > remaining_decode_bytes:
-                        record_har_entry(
-                            state="failed",
-                            reason_codes=["config_blob_byte_budget"],
-                            material=_har_material("unknown", received=len(raw_blob)),
-                        )
+                        _record_har_gap("failed", "config_blob_byte_budget", received=len(raw_blob))
                         continue
                     remaining_decode_bytes -= len(raw_blob)
                     body_sha256 = hashlib.sha256(raw_blob).hexdigest()
@@ -2607,11 +2572,7 @@ def decode_same_archive_configs(
                             else:
                                 explicit_recipe_id = described_recipe
                     if binding_conflict:
-                        record_har_entry(
-                            state="failed",
-                            reason_codes=["explicit_recipe_binding_mismatch"],
-                            material=_har_material("unknown"),
-                        )
+                        _record_har_gap("failed", "explicit_recipe_binding_mismatch")
                         continue
 
                     _decode_one_verified_blob(
