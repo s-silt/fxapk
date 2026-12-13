@@ -167,10 +167,11 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     findings: dict[str, Evidence] = {}
     failed: set[str] = set()
     reported: list[tuple[str, Evidence]] = []
-    ended: set[str] = set()
-    running: set[str] = set()
+    # 使用 API 中的相对顺序，避免同一秒的启动和失败时间相等。
+    ended: dict[str, int] = {}
+    running: dict[str, int] = {}
     previous: dict[str, Evidence] = {}
-    for row in reversed(records):
+    for order, row in enumerate(reversed(records)):
         context = row["context"]
         latest[context] = row
         if context == RECEIPT_CONTEXT or not valid_source(row, number):
@@ -185,16 +186,15 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             or RESOLVED.fullmatch(detail)
             or UNRESOLVED.fullmatch(detail)
         ):
-            running.discard(context)
+            running.pop(context, None)
         if state == "success" and detail in QUOTA_SKIPS:
             # 跳过可直接到达。它占用本轮该审查器的位置，但永远不能当作分析启动。
-            ended.add(context)
+            ended[context] = order
         elif state in {"failure", "error"}:
             failed.add(context)
-            # 失败撤销结论资格，但保留该项已经启动的事实。下次启动必须开启新一轮。
-            ended.add(context)
-            if context in starts:
-                starts[context] = ""
+            # 失败撤销结论资格，重试时依据失败的顺序核对另一项的启动记录。
+            ended[context] = order
+            starts.pop(context, None)
             findings.pop(context, None)
         elif (
             state == "success"
@@ -207,12 +207,12 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             # 按审查器分别记录本轮启动。首次启动另一项时允许前一项已给出结论。
             # 同一项再次启动才重置两项的放行资格，历史待核对的讨论独立保存。
             other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
-            # 直接结束的审查补跑时只保留仍在分析的另一项，避免继承旧轮已完成的结论。
-            if (
-                context in starts
-                or (context in ended and other not in running)
-                or not (starts or ended)
-            ):
+            # 只有结束之后新启动且仍在运行的另一项能加入补跑。
+            if context in ended:
+                reset = running.get(other, -1) <= ended[context]
+            else:
+                reset = context in starts or not (starts or ended)
+            if reset:
                 # 重置的是旧轮的通过资格，另一项仍在运行时保留其阻塞状态。
                 if latest.get(other, {}).get("state") != "pending":
                     latest.pop(other, None)
@@ -220,8 +220,8 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
                 findings.clear()
                 ended.clear()
                 running.clear()
-            ended.discard(context)
-            running.add(context)
+            ended.pop(context, None)
+            running[context] = order
             previous.pop(context, None)
             starts[context] = row.get("created_at") or ""
         elif state == "pending" and (count := UNRESOLVED.fullmatch(detail)):

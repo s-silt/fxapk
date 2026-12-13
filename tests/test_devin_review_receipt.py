@@ -876,3 +876,24 @@ def test_main_restart_cannot_hide_running_custom_review(history) -> None:
     rows.insert(0, status(CUSTOM))
     mod.main()
     assert writes[-1]["description"] == "Quota exhausted - review skipped"
+
+
+@pytest.mark.parametrize("retry,other", [(MAIN, CUSTOM), (CUSTOM, MAIN)])
+@pytest.mark.parametrize("fresh", [True, False])
+@pytest.mark.parametrize("terminal", ["failure", "error", "quota"])
+def test_retry_only_keeps_review_started_after_terminal(
+    history, retry: str, other: str, fresh: bool, terminal: str
+) -> None:
+    rows, writes = history
+    retry_start = status(retry, mod.STARTS[retry], "pending")
+    other_start = status(other, mod.STARTS[other], "pending")
+    end = (
+        status(retry, EXHAUSTED)
+        if terminal == "quota"
+        else status(retry, "Review failed", terminal)
+    )
+    end["created_at"] = retry_start["created_at"]
+    pair = [other_start, end] if fresh else [end, other_start]
+    rows.extend([status(retry), status(other), retry_start, *pair, retry_start])
+    mod.main()
+    assert writes[-1]["state"] == ("success" if fresh else "pending")
