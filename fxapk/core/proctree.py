@@ -328,6 +328,7 @@ if sys.platform == "win32":
     _WAIT_TIMEOUT = 258
     _JobObjectAssociateCompletionPortInformation = 7
     _JOB_OBJECT_MSG_NEW_PROCESS = 6
+    _TRACKER_WAKE_KEY = 2  # The private port's real Job notifications use key 1.
 
     class _IO_COUNTERS(ctypes.Structure):
         _fields_ = [(n, ctypes.c_ulonglong) for n in (
@@ -404,6 +405,10 @@ if sys.platform == "win32":
         ctypes.POINTER(wintypes.LPVOID), wintypes.DWORD,
     )
     _kernel32.GetQueuedCompletionStatus.restype = wintypes.BOOL
+    _post_completion = getattr(_kernel32, "PostQueuedCompletionStatus", None)
+    if _post_completion is not None:
+        _post_completion.argtypes = (wintypes.HANDLE, wintypes.DWORD, ctypes.c_size_t, wintypes.LPVOID)
+        _post_completion.restype = wintypes.BOOL
     _kernel32.IsProcessInJob.argtypes = (
         wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)
     )
@@ -489,6 +494,9 @@ if sys.platform == "win32":
                         self.failed = True
                         return
                     if key.value != 1:
+                        if (key.value == _TRACKER_WAKE_KEY and message.value == 0
+                                and pid.value is None and self.stop.is_set()):
+                            return
                         self.failed = True
                         return
                     if message.value == _JOB_OBJECT_MSG_NEW_PROCESS:
@@ -542,14 +550,24 @@ if sys.platform == "win32":
                 self.changed.wait(min(_QUIESCE_INTERVAL, remaining))
                 self.changed.clear()
 
-        def close(self) -> None:
+        def close(self, *, wake: bool = False) -> None:
             self.stop.set()
             try:
-                self.thread.join(timeout=_ROOT_EXIT_GRACE)
-                if self.thread.is_alive():
-                    logger.warning("[proctree] Job exit tracker exceeded its shutdown budget")
-            except RuntimeError:
-                logger.warning("[proctree] Job exit tracker join failed", exc_info=True)
+                # A post is only a wake-up after verification, never an exit receipt.
+                try:
+                    if wake and _post_completion is not None:
+                        if not _post_completion(self.port, 0, _TRACKER_WAKE_KEY, None):
+                            logger.debug("Job tracker wake unavailable; polling")
+                except Exception:  # noqa: BLE001 - the original 50 ms poll remains active
+                    logger.debug("Job tracker wake failed; polling", exc_info=True)
+                finally:
+                    # Even an interrupted post must join before handles and port are closed.
+                    try:
+                        self.thread.join(timeout=_ROOT_EXIT_GRACE)
+                        if self.thread.is_alive():
+                            logger.warning("[proctree] Job exit tracker exceeded its shutdown budget")
+                    except RuntimeError:
+                        logger.warning("[proctree] Job exit tracker join failed", exc_info=True)
             finally:
                 try:
                     # Never wait on the collector's lock around OS process queries.
@@ -742,6 +760,7 @@ if sys.platform == "win32":
         owned = False
         capture: _OutputPipes | None = None
         reasons: list[str] = []
+        wake_verified = False
         try:
             if job is not None and tracker is not None and _assign_pid_to_job(job, proc.pid):
                 owned = True
@@ -797,7 +816,7 @@ if sys.platform == "win32":
                 # 理论不可达（owned 才发命令），防御性定性为放弃执行。
                 reasons.append("gate_aborted")
                 returncode = None
-            return OwnedRun(
+            result = OwnedRun(
                 returncode=returncode, stdout=stdout, stderr=stderr,
                 timed_out=timed_out, ownership_complete=owned,
                 termination_complete=terminated, forced_tree_kill=forced,
@@ -806,12 +825,16 @@ if sys.platform == "win32":
                 memory_limit_enforced=memory_bytes is not None and owned,
                 process_limit_enforced=max_processes is not None and owned,
             )
+            wake_verified = (
+                owned and terminated and returncode == 0 and not timed_out and not forced and not reasons
+            )
+            return result
         finally:
             try:
                 if job is not None:
                     try:
                         if tracker is not None:
-                            tracker.close()
+                            tracker.close(wake=wake_verified)
                     finally:
                         _kernel32.CloseHandle(job)  # KILL_ON_JOB_CLOSE
             finally:
