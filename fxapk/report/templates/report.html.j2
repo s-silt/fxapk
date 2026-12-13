@@ -1714,6 +1714,10 @@
   {#- ============ ⑨ 分析器 + 富化器运行状态 ============ -#}
   <section id="analyzer-status">
     <h2><span class="num">⑨</span> 分析器 + 富化器运行状态 <span class="muted" style="font-size:13px;font-weight:400">（透明，不吞错）</span></h2>
+    {# 仅缺键或空列表不提示。非空或畸形记录只提醒复核，不遍历名称、不推定运行失败。 #}
+    {% if meta.get("missing_analyzers", []) != [] %}
+    <div class="harden-warn">仅凭状态表无法判断分析器是否齐全。请核对分析环境和本轮日志，确认是否有已注册的分析器未被发现。</div>
+    {% endif %}
     {% if analyzer_status %}
     <table>
       <thead><tr><th>分析器</th><th>状态</th><th>原因 / 错误</th></tr></thead>

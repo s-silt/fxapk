@@ -69,7 +69,8 @@ def test_baseline_file_is_wellformed_and_nonvacuous() -> None:
     #              以及 sdk_categories、self_hosted_im_fingerprints、sensitive_apis（静态侧）。
     #   104 → 101：RD13 静态排序消费 firebase 与 remote_config_candidate_count /
     #              remote_config_source_scope，只写入冻结的存在性槽位。
-    assert total == 101, f"三类存量应守恒为 101，实际 {total}"
+    #   101 → 100：HTML 分析器状态区读取 missing_analyzers，仅提示核对本轮发现记录。
+    assert total == 100, f"三类存量应守恒为 100，实际 {total}"
     for category, group in baseline.items():
         for key, files in group.items():
             assert key, f"{category} 基线里有空键"

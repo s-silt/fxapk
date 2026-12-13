@@ -265,9 +265,6 @@
       "js_files_scanned": [
         "fxapk/analyzers/js_bundle.py"
       ],
-      "missing_analyzers": [
-        "fxapk/core/pipeline.py"
-      ],
       "remote_config_fetch_skipped": [
         "fxapk/core/pipeline.py"
       ],
