@@ -6,6 +6,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fxapk.core.infra import ADVICE_SKIP, classify_domain, classify_ip
+from fxapk.core.models import EvidenceScope, evidence_source_is_direct
 
 _FINDINGS = frozenset(
     {
@@ -67,21 +68,20 @@ def _business_endpoint(item: object) -> bool:
         refs = item.get("source_refs")
     if not isinstance(refs, list) or not refs:
         return True
-    indirect = True
     for ref in refs:
-        source = ""
-        scope = ""
         if isinstance(ref, dict):
-            source = str(ref.get("source") or "")
-            scope = str(ref.get("scope") or "")
+            source = ref.get("source")
+            scope = ref.get("scope")
         else:
-            source = str(getattr(ref, "source", "") or "")
-            scope = str(getattr(ref, "scope", "") or "")
-        folded = source.strip().casefold()
-        if folded in {"external-web-observation", "sdk"} or scope.strip().casefold() == "batch_reference":
+            source = getattr(ref, "source", None)
+            scope = getattr(ref, "scope", None)
+        folded_source = str(source or "").strip().casefold()
+        if folded_source == "sdk" or not evidence_source_is_direct(source):
             continue
-        indirect = False
-    return not indirect
+        if scope not in (None, "", EvidenceScope.CASE_EVIDENCE, EvidenceScope.CASE_EVIDENCE.value):
+            continue
+        return True
+    return False
 
 
 def project_native_handoff(report: object) -> dict[str, Any] | None:

@@ -42,8 +42,10 @@ from fxapk.core.admission import ADMISSION_NOTE, DOWNGRADE_ADMISSION, admitted_r
 
 logger = logging.getLogger(__name__)
 
-#: 未核 native 重建。external-web-observation 恒不能佐证；其它来源须 CASE_EVIDENCE。
+#: 未核 native / Hermes 静态派生重建。external-web-observation 恒不能佐证；其它来源须 CASE_EVIDENCE。
 _UNVERIFIED_NATIVE_SOURCE = "derived-native"
+_UNVERIFIED_HERMES_SOURCE = "derived-hermes"
+_UNVERIFIED_DERIVED_SOURCES = frozenset({_UNVERIFIED_NATIVE_SOURCE, _UNVERIFIED_HERMES_SOURCE})
 _EXTERNAL_WEB_SOURCE = "external-web-observation"
 
 _EVIDENCE_SCOPE_NOTE = (
@@ -209,24 +211,24 @@ def order_admitted_lead_reviews(
 
 
 def _only_unverified_native(evidences: list[Evidence]) -> bool:
-    """存在 derived-native，且没有其它来源以 CASE_EVIDENCE 独立佐证。
+    """存在 derived-native 或 derived-hermes，且没有其它来源以 CASE_EVIDENCE 独立佐证。
 
     external-web-observation 即使 scope 是 CASE_EVIDENCE 也不能佐证。
     其它任意来源的 scope 不是 CASE_EVIDENCE（batch / legacy 等）也不能佐证。
-    其它来源确为 CASE_EVIDENCE 时返回 False，沿用原档。没有 derived-native 时
+    其它来源确为 CASE_EVIDENCE 时返回 False，沿用原档。没有 derived-native/derived-hermes 时
     返回 False，本闸不启用。
     """
-    saw_native = False
+    saw_derived = False
     for ev in evidences:
         source = ev.source if isinstance(ev.source, str) else ""
-        if source == _UNVERIFIED_NATIVE_SOURCE:
-            saw_native = True
+        if source in _UNVERIFIED_DERIVED_SOURCES:
+            saw_derived = True
             continue
         if source == _EXTERNAL_WEB_SOURCE:
             continue
         if ev.scope is EvidenceScope.CASE_EVIDENCE:
             return False
-    return saw_native
+    return saw_derived
 
 
 def _apply_evidence_scope(lead: Lead, endpoint: Endpoint) -> None:
@@ -355,7 +357,7 @@ def _vendor_sdk_libraries(
     for ep in endpoints:
         if ep.kind != "domain" or not infra.is_known_infra(ep.value):
             continue
-        for ev in ep.evidences:
+        for ev in admitted_refs(ep.evidences, "lead_priority"):
             lib = _native_lib_of(ev.location)
             if lib and not appframework.is_app_own_code(lib, framework):
                 per_lib.setdefault(lib, set()).add(ep.value.lower())
@@ -365,10 +367,12 @@ def _vendor_sdk_libraries(
 def _vendor_sdk_constant(ep: Endpoint, vendor_libs: set[str]) -> str:
     """该端点是否**只**出现在某一个已认出的厂商 SDK 库内；是则返回库名，否则空串。
 
-    要求"全部证据同属一个库"：只要还有别的来源（dex 串、资源、运行时），这个地址就不只是
-    SDK 常量，判据不适用——宁可留在原来的出口里。
+    要求"全部合格直接证据同属一个库"：未核的 derived-hermes/derived-native 等非直接来源
+    不得把厂商 SDK 常量升格为建议调证 C2；只有存在其它合格来源（dex 串、资源、运行时）时
+    判据才不适用。
     """
-    libs = {_native_lib_of(ev.location) for ev in ep.evidences}
+    eligible = admitted_refs(ep.evidences, "lead_priority")
+    libs = {_native_lib_of(ev.location) for ev in eligible}
     if len(libs) != 1:
         return ""
     lib = libs.pop()

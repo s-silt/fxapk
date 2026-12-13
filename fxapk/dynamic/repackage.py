@@ -245,7 +245,7 @@ def _manual_playbook() -> list[str]:
 def _resolve_package_name(apk_path: str) -> str:
     from fxapk.core.apk import load_apk
 
-    ctx = load_apk(apk_path, AnalysisConfig(online=False))
+    ctx = load_apk(apk_path, AnalysisConfig(online=False, hermes="off"))
     return ctx.package_name or ""
 
 

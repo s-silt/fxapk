@@ -842,6 +842,7 @@ def _single_window_interaction(
 def _web_config(out_dir: str, path: str | None, request: dict | None) -> AnalysisConfig:
     return AnalysisConfig(
         online=False, out_dir=out_dir, web_supplement=path, web_supplement_request=request,
+        hermes="off",
     )
 
 
@@ -904,6 +905,7 @@ def _run_static(
         config = AnalysisConfig(
             online=online, out_dir=out_dir, formats=list(formats), mode=mode,
             web_supplement=static_path, web_supplement_request=static_request,
+            hermes="off",
         )
         ctx = load_apk(apk_path, config)
         package_name = ctx.package_name or ""
@@ -1103,6 +1105,97 @@ def _apply_preserved_web_meta(meta: dict, preserved: dict) -> None:
         meta["web_supplement_runtime"] = preserved["web_supplement_runtime"]
 
 
+def _strip_derived_hermes_for_carry(report: Report) -> Report:
+    """Exclude unrequested derived-hermes endpoints/leads when carrying static evidence into dynamic reports."""
+    from copy import deepcopy
+    from fxapk.analyzers.classify import _LEAD_VALUE_PREFIX
+    from fxapk.core.admission import PURPOSES, evaluate_usage
+    from fxapk.core.models import LeadCategory, has_case_evidence
+
+    def _is_hermes(ref: object) -> bool:
+        src = getattr(ref, "source", None)
+        return isinstance(src, str) and src.strip().casefold() == "derived-hermes"
+
+    clean_endpoints = []
+    for ep in report.endpoints:
+        evs = list(getattr(ep, "evidences", []) or [])
+        if any(_is_hermes(ev) for ev in evs):
+            kept = [deepcopy(ev) for ev in evs if not _is_hermes(ev)]
+            if not kept:
+                continue
+            clone = deepcopy(ep)
+            clone.evidences = kept
+            admission = clone.enrichment.get("evidence_admission")
+            if isinstance(admission, dict):
+                refreshed = {
+                    purpose: evaluate_usage(clone.evidences, purpose)
+                    for purpose in admission
+                    if purpose in PURPOSES
+                }
+                if refreshed:
+                    clone.enrichment["evidence_admission"] = refreshed
+                else:
+                    clone.enrichment.pop("evidence_admission", None)
+            clean_endpoints.append(clone)
+        else:
+            clean_endpoints.append(ep)
+
+    cls_prefix = f"{_LEAD_VALUE_PREFIX}："
+    clean_leads = []
+    for lead in report.leads:
+        refs = list(getattr(lead, "source_refs", []) or [])
+        if any(_is_hermes(ref) for ref in refs):
+            kept_refs = [deepcopy(ref) for ref in refs if not _is_hermes(ref)]
+            if not kept_refs:
+                continue
+            is_cls_lead = (
+                getattr(lead, "category", None) == LeadCategory.CONFIG_KEY
+                and isinstance(getattr(lead, "value", None), str)
+                and lead.value.startswith(cls_prefix)
+            )
+            if is_cls_lead:
+                if not has_case_evidence(kept_refs):
+                    continue
+                clone = deepcopy(lead)
+                clone.source_refs = kept_refs
+                raw_notes = str(clone.notes or "")
+                marker = "（命中信号："
+                if marker in raw_notes:
+                    base_note = raw_notes.split(marker, 1)[0]
+                elif raw_notes.startswith("命中信号："):
+                    base_note = ""
+                else:
+                    base_note = raw_notes
+                kept_descs = "、".join(
+                    str(r.snippet) for r in kept_refs if isinstance(getattr(r, "snippet", None), str) and r.snippet
+                )
+                if kept_descs:
+                    clone.notes = f"{base_note}（命中信号：{kept_descs}）" if base_note else f"命中信号：{kept_descs}"
+                else:
+                    clone.notes = base_note
+                clean_leads.append(clone)
+                continue
+            clone = deepcopy(lead)
+            clone.source_refs = kept_refs
+            clean_leads.append(clone)
+        else:
+            clean_leads.append(lead)
+
+    return Report(
+        package_name=report.package_name,
+        meta=report.meta,
+        leads=clean_leads,
+        endpoints=clean_endpoints,
+        findings=report.findings,
+        analyzer_status=report.analyzer_status,
+        enricher_status=report.enricher_status,
+        analysis_status=report.analysis_status,
+        completeness=report.completeness,
+        critical_failures=report.critical_failures,
+        skipped_analyzers=report.skipped_analyzers,
+    )
+
+
 def _adopt_unpacked_report(
     static_report: Report | None, unpacked: Report, *, apk_path: str
 ) -> Report:
@@ -1133,7 +1226,15 @@ def _adopt_unpacked_report(
             meta[key] = prior[key]
     _apply_preserved_web_meta(meta, preserved_web_meta(prior, meta))
     if static_report is not None:
-        merge_carried_evidence(unpacked, static_report)
+        carried_source = static_report
+        unpacked_hermes = meta.get("hermes_analysis")
+        unpacked_hermes_ok = (
+            isinstance(unpacked_hermes, dict)
+            and unpacked_hermes.get("status") in ("ok", "partial")
+        )
+        if not unpacked_hermes_ok:
+            carried_source = _strip_derived_hermes_for_carry(static_report)
+        merge_carried_evidence(unpacked, carried_source)
     lineage = {
         "active_input": "unpacked",           # 当前报告基于脱壳回灌的 DEX
         "apk_path": apk_path,

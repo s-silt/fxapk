@@ -122,6 +122,7 @@ class Evidence:
 # scope 令牌不在这里修剪：带空格的 ``case_evidence`` 仍是坏令牌。
 _NON_DIRECT_CASE_SOURCES = frozenset({
     "derived-native",
+    "derived-hermes",
     "external-web-observation",
 })
 
@@ -129,7 +130,7 @@ _NON_DIRECT_CASE_SOURCES = frozenset({
 def evidence_source_is_direct(source: object) -> bool:
     """来源标签能否独立支撑当前案件直接证据。
 
-    只排除未核 native 重建和外部网页观察。比较前做 strip + casefold。
+    只排除未核 native/Hermes 静态派生重建和外部网页观察。比较前做 strip + casefold。
     缺失或非字符串来源保持原有「只看 scope」的结论，不扩大排除面。
     """
     if not isinstance(source, str):
@@ -140,8 +141,8 @@ def evidence_source_is_direct(source: object) -> bool:
 def has_case_evidence(evidences: list[Evidence]) -> bool:
     """是否至少有一条当前案件直接证据；批次参考和旧版未说明均不具备独立结论资格。
 
-    ``derived-native`` 与 ``external-web-observation`` 即使被标成 case_evidence，
-    也不能单独或彼此组合充当直接证据。其它来源的 case_evidence 仍然有效。
+    ``derived-native``、``derived-hermes`` 与 ``external-web-observation`` 即使被标成
+    case_evidence，也不能单独或彼此组合充当直接证据。其它来源的 case_evidence 仍然有效。
     """
     return any(
         ev.scope is EvidenceScope.CASE_EVIDENCE and evidence_source_is_direct(ev.source)
@@ -945,6 +946,9 @@ class AnalysisConfig:
     flutter: str = "auto"
     flutter_toolchain: str | None = None
     flutter_timeout: int = 300
+    #: Offline isolated Hermes bytecode static intake: auto, off, required.
+    hermes: str = "auto"
+    hermes_timeout: int = 30
 
 
 #: report.json 结构版本。消费方（AI / CI / 第三方工具）据此判断字段布局；发生破坏性字段变更时 bump。

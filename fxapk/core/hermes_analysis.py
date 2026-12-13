@@ -1,0 +1,941 @@
+"""Optional static Hermes bytecode stage. Core does not import the plugin package."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import hashlib
+import io
+import ipaddress
+import logging
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import sys
+import time
+from typing import Any
+import zipfile
+import zlib
+
+from fxapk.core.evidence_archive import (
+    ArchiveError,
+    _deadline,
+    _read_local_header,
+)
+from fxapk.core.framework_decode_provenance import record_framework_decode_provenance
+from fxapk.core.integrity import sha256_file
+from fxapk.core.models import Endpoint, Evidence
+from fxapk.core.textutil import host_is_private
+from fxapk.plugins.registry import discover_plugins
+
+logger = logging.getLogger(__name__)
+
+META_WRITE_OWNER = "core.hermes_analysis"
+META_WRITE_CATEGORIES = {
+    "hermes_analysis": "coverage",
+    "decode_provenance": "coverage",
+}
+META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
+
+MAX_APK_BYTES = 256 * 1024 * 1024
+MAX_APK_MEMBERS = 100_000
+MAX_APK_METADATA_BYTES = 16 * 1024 * 1024
+MAX_HBC_MEMBERS = 4
+MAX_HBC_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_HOST_CANDIDATES = 512
+MAX_URL_CANDIDATES = 256
+MAX_FEATURE_CANDIDATES = 64
+MAX_COVERAGE_GAPS = 32
+DEFAULT_HERMES_TIMEOUT = 30
+_PRECHECK_DEADLINE_SECONDS = 5.0
+_READ_CHUNK_BYTES = 1 << 20
+
+_RN_BUNDLE = "assets/index.android.bundle"
+_HBC_MAGIC = (0x1F1903C103BC1FC6).to_bytes(8, "little")
+_HBC_DELTA_MAGIC = (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_GAP_CODE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+_STATIC_SNIPPET = "hermes bytecode static candidate (runtime_observed=false)"
+
+
+def _is_valid_sha256(value: object) -> bool:
+    return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
+
+
+def _is_safe_member_name(name: str) -> bool:
+    if not name or len(name) > 256 or "\x00" in name or "\\" in name or name.startswith("/"):
+        return False
+    return all(part not in ("", ".", "..") for part in name.split("/"))
+
+
+def _host_kind(host: str) -> str:
+    try:
+        ipaddress.ip_address(host)
+        return "ip"
+    except ValueError:
+        return "domain"
+
+
+def _is_private_host(host: str) -> bool:
+    cleaned = host.strip().strip("[]").lower().rstrip(".")
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        if cleaned == "home.arpa" or cleaned.endswith(".home.arpa") or cleaned.endswith(".localhost"):
+            return True
+        return host_is_private(cleaned)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr.is_reserved
+        or addr.is_multicast
+    )
+
+
+def _preflight_apk_directory(
+    stream: Any,
+    file_size: int,
+    *,
+    max_members: int,
+    max_metadata_bytes: int,
+) -> tuple[int, int]:
+    """Validate EOCD / ZIP64 unconditionally (matching CPython ZipFile) and walk CD records."""
+    if file_size < 22:
+        raise ArchiveError("archive_directory_invalid")
+    eocd = -1
+    stream.seek(file_size - 22)
+    tail22 = stream.read(22)
+    if len(tail22) == 22 and tail22[:4] == b"PK\x05\x06" and struct.unpack_from("<H", tail22, 20)[0] == 0:
+        eocd = file_size - 22
+    if eocd < 0:
+        tail_start = max(0, file_size - 65557)
+        stream.seek(tail_start)
+        tail = stream.read(file_size - tail_start)
+        # Match CPython zipfile._EndRecData: single rfind from the tail without stepping backwards.
+        offset = tail.rfind(b"PK\x05\x06")
+        if offset < 0 or len(tail) - offset < 22:
+            raise ArchiveError("archive_directory_invalid")
+        comment_len = struct.unpack_from("<H", tail, offset + 20)[0]
+        if offset + 22 + comment_len != len(tail):
+            raise ArchiveError("archive_directory_invalid")
+        eocd = tail_start + offset
+    stream.seek(eocd)
+    eocd_bytes = stream.read(22)
+    if len(eocd_bytes) != 22:
+        raise ArchiveError("archive_directory_invalid")
+    _, disk, cd_disk, disk_count, count, cd_size, cd_offset, _comment = struct.unpack_from(
+        "<4s4H2LH", eocd_bytes, 0
+    )
+    if disk or cd_disk or disk_count != count:
+        raise ArchiveError("archive_directory_invalid")
+
+    directory_end = eocd
+    has_zip64_locator = False
+    loc_bytes = b""
+    if eocd >= 20:
+        stream.seek(eocd - 20)
+        loc_bytes = stream.read(20)
+        has_zip64_locator = len(loc_bytes) == 20 and loc_bytes[:4] == b"PK\x06\x07"
+    needs_zip64 = cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF
+    if has_zip64_locator:
+        _, loc_disk, zip64_offset, disks = struct.unpack_from("<4sLQL", loc_bytes, 0)
+        if loc_disk or disks != 1 or zip64_offset < 0 or zip64_offset > eocd - 76:
+            raise ArchiveError("archive_directory_invalid")
+        stream.seek(zip64_offset)
+        z64 = stream.read(56)
+        if len(z64) != 56:
+            raise ArchiveError("archive_directory_invalid")
+        sig, rec_size, _, _, z_disk, z_cd_disk, z_dcount, z_count, z_cd_size, z_cd_offset = (
+            struct.unpack_from("<4sQ2H2L4Q", z64, 0)
+        )
+        if (
+            sig != b"PK\x06\x06"
+            or rec_size != 44
+            or z_disk
+            or z_cd_disk
+            or z_count != z_dcount
+            or zip64_offset + 56 != eocd - 20
+        ):
+            raise ArchiveError("archive_directory_invalid")
+        if (
+            (count != 0xFFFF and count != z_count)
+            or (disk_count != 0xFFFF and disk_count != z_dcount)
+            or (cd_size != 0xFFFFFFFF and cd_size != z_cd_size)
+            or (cd_offset != 0xFFFFFFFF and cd_offset != z_cd_offset)
+        ):
+            raise ArchiveError("archive_directory_invalid")
+        count, cd_size, cd_offset = z_count, z_cd_size, z_cd_offset
+        directory_end = zip64_offset
+    elif needs_zip64:
+        raise ArchiveError("archive_directory_invalid")
+
+    if count > max_members:
+        raise ArchiveError("archive_directory_budget")
+    if cd_size > max_metadata_bytes or cd_offset < 0 or cd_offset + cd_size != directory_end:
+        raise ArchiveError("archive_directory_invalid")
+
+    end = cd_offset + cd_size
+    stream.seek(cd_offset)
+    actual = 0
+    while stream.tell() < end:
+        actual += 1
+        if actual > max_members:
+            raise ArchiveError("archive_directory_budget")
+        header = stream.read(46)
+        if len(header) != 46 or header[:4] != b"PK\x01\x02":
+            raise ArchiveError("archive_directory_invalid")
+        namesize, extrasize, commentsize = struct.unpack_from("<3H", header, 28)
+        next_offset = stream.tell() + namesize + extrasize + commentsize
+        if next_offset > end:
+            raise ArchiveError("archive_directory_invalid")
+        stream.seek(next_offset)
+    if actual != count:
+        raise ArchiveError("archive_directory_invalid")
+    stream.seek(0)
+    return cd_offset, actual
+
+
+def _peek_member_magic_bounded(
+    stream: Any,
+    info: zipfile.ZipInfo,
+    deadline: float,
+) -> bytes:
+    """Validate local header and read at most 8 uncompressed bytes with bounded inflate."""
+    _read_local_header(stream, info, apk_alignment=True)
+    if info.compress_type == zipfile.ZIP_STORED:
+        if info.compress_size != info.file_size:
+            raise ArchiveError("archive_decode_failed")
+        return bytes(stream.read(8))
+    decoder = zlib.decompressobj(-15)
+    remaining = info.compress_size
+    chunks: list[bytes] = []
+    got = 0
+    while got < 8 and not decoder.eof:
+        _deadline(deadline)
+        if remaining <= 0:
+            break
+        comp = stream.read(min(65536, remaining))
+        if not comp:
+            break
+        remaining -= len(comp)
+        piece = decoder.decompress(comp, max_length=8 - got)
+        if piece:
+            chunks.append(piece)
+            got += len(piece)
+        while got < 8 and decoder.unconsumed_tail and not decoder.eof:
+            _deadline(deadline)
+            piece = decoder.decompress(decoder.unconsumed_tail, max_length=8 - got)
+            if not piece:
+                break
+            chunks.append(piece)
+            got += len(piece)
+    if got < 8 and not decoder.eof:
+        raise ArchiveError("archive_decode_failed")
+    return b"".join(chunks)
+
+
+def _scan_stream_for_hermes_candidates(
+    stream: Any,
+    file_size: int,
+    *,
+    deadline: float,
+    limit: int | None,
+) -> list[str]:
+    expected_cd_offset, expected_count = _preflight_apk_directory(
+        stream,
+        file_size,
+        max_members=MAX_APK_MEMBERS,
+        max_metadata_bytes=MAX_APK_METADATA_BYTES,
+    )
+    with zipfile.ZipFile(stream, "r") as zf:
+        infos = zf.infolist()
+        if zf.start_dir != expected_cd_offset or len(infos) != expected_count:
+            raise ArchiveError("archive_directory_invalid")
+    if len(infos) > MAX_APK_MEMBERS:
+        raise ArchiveError("archive_directory_budget")
+    explicit_hbc: list[str] = []
+    bundle_infos: list[zipfile.ZipInfo] = []
+    seen_names: set[str] = set()
+    for info in infos:
+        _deadline(deadline)
+        if info.is_dir():
+            continue
+        name = info.filename
+        if info.orig_filename != name or not _is_safe_member_name(name):
+            continue
+        if ((info.external_attr >> 16) & 0o170000) == stat.S_IFLNK:
+            continue
+        if info.flag_bits & 0x1:
+            continue
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            continue
+        if name in seen_names:
+            continue
+        low = name.lower()
+        if low.endswith(".hbc"):
+            seen_names.add(name)
+            explicit_hbc.append(name)
+            if limit is not None and len(explicit_hbc) >= limit:
+                return sorted(explicit_hbc)[:limit]
+        elif name == _RN_BUNDLE or (low.startswith("assets/") and low.endswith(".bundle")):
+            if info.file_size < 8:
+                continue
+            seen_names.add(name)
+            bundle_infos.append(info)
+
+    found: list[str] = sorted(explicit_hbc)
+    if limit is not None and len(found) >= limit:
+        return found[:limit]
+
+    bundle_infos.sort(key=lambda item: (0 if item.filename == _RN_BUNDLE else 1, item.filename))
+    for info in bundle_infos:
+        _deadline(deadline)
+        head = _peek_member_magic_bounded(stream, info, deadline)
+        if head in (_HBC_MAGIC, _HBC_DELTA_MAGIC):
+            found.append(info.filename)
+            if limit is not None and len(found) >= limit:
+                return found[:limit]
+    return found
+
+
+def list_hermes_candidate_members(apk_path: Path, *, limit: int | None = MAX_HBC_MEMBERS) -> list[str]:
+    """Return bounded list of Hermes candidate members via CD preflight + 8-byte magic peek."""
+    deadline = time.monotonic() + _PRECHECK_DEADLINE_SECONDS
+    try:
+        if apk_path.is_symlink() or not apk_path.is_file():
+            return []
+        file_size = apk_path.stat().st_size
+        if file_size > MAX_APK_BYTES:
+            return []
+        with apk_path.open("rb") as stream:
+            return _scan_stream_for_hermes_candidates(stream, file_size, deadline=deadline, limit=limit)
+    except (
+        ArchiveError,
+        OSError,
+        zipfile.BadZipFile,
+        zlib.error,
+        ValueError,
+        EOFError,
+        NotImplementedError,
+        RuntimeError,
+    ) as exc:
+        logger.debug("Hermes fast pre-check skipped (%s)", type(exc).__name__)
+        return []
+
+
+def scan_hermes_candidates_verified(
+    apk_path: Path,
+    *,
+    expected_sha256: str,
+) -> tuple[list[str] | None, str | None]:
+    """Read APK once on a single fd, verify SHA-256, and enumerate ALL Hermes candidate members."""
+    if not _is_valid_sha256(expected_sha256):
+        return None, "sample_sha256_missing_or_invalid"
+    deadline = time.monotonic() + _PRECHECK_DEADLINE_SECONDS
+    try:
+        st = os.lstat(apk_path)
+        reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+        if stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & reparse_attr) or not stat.S_ISREG(st.st_mode):
+            return None, "apk_not_regular_file"
+        if st.st_size > MAX_APK_BYTES:
+            return None, "apk_size_limit_exceeded"
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(apk_path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or (st.st_ino and fst.st_ino and not os.path.samestat(st, fst)):
+                return None, "apk_not_regular_file"
+            if fst.st_size > MAX_APK_BYTES:
+                return None, "apk_size_limit_exceeded"
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                remaining = MAX_APK_BYTES - total + 1
+                chunk = os.read(fd, min(_READ_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_APK_BYTES:
+                    return None, "apk_size_limit_exceeded"
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+        finally:
+            os.close(fd)
+        if hashlib.sha256(raw).hexdigest() != expected_sha256:
+            return None, "sample_sha256_mismatch"
+        return _scan_stream_for_hermes_candidates(
+            io.BytesIO(raw), len(raw), deadline=deadline, limit=None
+        ), None
+    except (
+        ArchiveError,
+        OSError,
+        zipfile.BadZipFile,
+        zlib.error,
+        ValueError,
+        EOFError,
+        NotImplementedError,
+        RuntimeError,
+    ) as exc:
+        logger.debug("Hermes verified candidate scan failed (%s)", type(exc).__name__)
+        return None, exc.code if isinstance(exc, ArchiveError) else "archive_decode_failed"
+
+
+def apk_has_hermes_member(apk_path: Path) -> bool:
+    """Bounded central-directory preflight + 8-byte magic peek for Hermes members."""
+    return bool(list_hermes_candidate_members(apk_path, limit=1))
+
+
+def _resolve_rich_inspector() -> tuple[Callable[..., Any] | None, str]:
+    """Resolve ``fxapk_hermes.plugin.inspect_local_rich`` via the allowlisted registry."""
+    plugins, statuses = discover_plugins(("hermes",))
+    if not plugins:
+        reason = "hermes_plugin_unavailable"
+        for item in statuses:
+            if item.get("name") == "hermes" and item.get("reason"):
+                reason = str(item["reason"])
+                break
+        return None, reason
+    plugin = plugins[0]
+    module_name = type(plugin).__module__
+    if module_name != "fxapk_hermes.plugin":
+        return None, "hermes_plugin_module_untrusted"
+    module = sys.modules.get(module_name)
+    inspector = getattr(module, "inspect_local_rich", None) if module is not None else None
+    if not callable(inspector):
+        return None, "hermes_inspector_missing"
+    return inspector, ""
+
+
+def _base_metadata(
+    *,
+    status: str,
+    reason: str,
+    member_count: int | None = None,
+    bytecode_versions: list[int] | None = None,
+    inspected_members: list[dict[str, Any]] | None = None,
+    skipped_members: list[str] | None = None,
+    host_candidates: list[str] | None = None,
+    url_candidate_count: int = 0,
+    feature_candidates: list[str] | None = None,
+    coverage_gaps: list[str] | None = None,
+) -> dict[str, Any]:
+    rows = (inspected_members or [])[:MAX_HBC_MEMBERS]
+    hosts = (host_candidates or [])[:MAX_HOST_CANDIDATES]
+    resolved_count = len(rows) if member_count is None else max(0, min(member_count, MAX_APK_MEMBERS))
+    return {
+        "schema_version": "fxapk-hermes/2",
+        "status": status,
+        "reason": reason,
+        "provenance": "derived-hermes",
+        "host_only": True,
+        "endpoint_projection": "sanitized_url_no_query" if url_candidate_count > 0 else "host_only",
+        "query_stripped": True,
+        "runtime_observed": False,
+        "closure_evidence": False,
+        "member_count": resolved_count,
+        "bytecode_versions": list(bytecode_versions or []),
+        "inspected_members": rows,
+        "skipped_members": (skipped_members or [])[:MAX_HBC_MEMBERS],
+        "host_candidates": hosts,
+        "url_candidate_count": url_candidate_count,
+        "endpoint_candidate_count": len(hosts),
+        "feature_candidates": (feature_candidates or [])[:MAX_FEATURE_CANDIDATES],
+        "coverage_gaps": list(coverage_gaps or [])[:MAX_COVERAGE_GAPS],
+    }
+
+
+def _record_stage_outcome(
+    state: Any,
+    *,
+    mode: str,
+    metadata: dict[str, Any],
+) -> None:
+    state.meta["hermes_analysis"] = metadata
+    status = metadata["status"]
+    if status in ("ok", "partial"):
+        hermes_pointers = [
+            f"/meta/hermes_analysis/inspected_members/{idx}/status"
+            for idx, row in enumerate(metadata.get("inspected_members") or [])
+            if isinstance(row, dict) and row.get("status") == "ok"
+        ]
+        pointers = record_framework_decode_provenance(state.meta, "hermes", hermes_pointers)
+        if pointers:
+            state.meta["decode_provenance"] = pointers
+        state.analyzer_status.append({
+            "name": "hermes",
+            "status": "ran",
+            "reason": metadata.get("reason", ""),
+        })
+        return
+
+    if mode == "required":
+        state.analyzer_status.append({
+            "name": "hermes",
+            "status": "error",
+            "reason": metadata.get("reason", ""),
+        })
+    else:
+        state.analyzer_status.append({
+            "name": "hermes",
+            "status": "skipped",
+            "reason": metadata.get("reason", ""),
+        })
+
+
+def _make_evidence(member: str, expected_sha256: str) -> Evidence:
+    return Evidence(
+        source="derived-hermes",
+        location=f"hermes:{member}",
+        snippet=_STATIC_SNIPPET,
+        provenance={
+            "producer": "fxapk-hermes",
+            "basis": "derived_static",
+            "runtime_observed": False,
+            "apk_sha256": expected_sha256,
+        },
+        structure_status="parsed",
+        reference_status="static_literal",
+        reachability="unknown",
+    )
+
+
+def _validate_rich_result(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    status = raw.get("status")
+    if not isinstance(status, str) or status not in ("ok", "partial", "failed"):
+        return None
+    gap = raw.get("coverage_gap")
+    if gap is not None and (not isinstance(gap, str) or _GAP_CODE_RE.fullmatch(gap) is None):
+        return None
+    raw_gaps = raw.get("coverage_gaps")
+    if raw_gaps is None:
+        raw_gaps = [gap] if gap is not None else []
+    if (
+        not isinstance(raw_gaps, list)
+        or len(raw_gaps) > MAX_COVERAGE_GAPS
+        or any(not isinstance(g, str) or _GAP_CODE_RE.fullmatch(g) is None for g in raw_gaps)
+    ):
+        return None
+    versions = raw.get("bytecode_versions")
+    members = raw.get("inspected_members")
+    raw_member_results = raw.get("member_results")
+    raw_skipped = raw.get("skipped_members")
+    member_count = raw.get("member_count")
+    hosts = raw.get("endpoint_candidates")
+    raw_host_candidates = raw.get("host_candidates")
+    urls = raw.get("url_candidates")
+    features = raw.get("feature_candidates")
+    if (
+        not isinstance(versions, list)
+        or any(type(v) is not int or not 84 <= v <= 99 for v in versions)
+        or not isinstance(members, list)
+        or len(members) > MAX_HBC_MEMBERS
+        or any(not isinstance(m, str) or not _is_safe_member_name(m) for m in members)
+        or not isinstance(raw_member_results, list)
+        or len(raw_member_results) > MAX_HBC_MEMBERS
+        or not isinstance(raw_skipped, list)
+        or len(raw_skipped) > MAX_HBC_MEMBERS
+        or any(not isinstance(m, str) or not _is_safe_member_name(m) for m in raw_skipped)
+        or type(member_count) is not int
+        or not 0 <= member_count <= MAX_APK_MEMBERS
+        or not isinstance(hosts, list)
+        or len(hosts) > MAX_HOST_CANDIDATES
+        or any(not isinstance(h, str) or not h for h in hosts)
+        or not isinstance(raw_host_candidates, list)
+        or len(raw_host_candidates) > MAX_HOST_CANDIDATES
+        or not isinstance(urls, list)
+        or len(urls) > MAX_URL_CANDIDATES
+        or not isinstance(features, list)
+        or len(features) > MAX_FEATURE_CANDIDATES
+        or any(not isinstance(f, str) or not f for f in features)
+    ):
+        return None
+    if status == "failed" and (
+        versions or members or hosts or raw_host_candidates or urls or features
+    ):
+        return None
+    clean_member_results: list[dict[str, Any]] = []
+    seen_members: set[str] = set()
+    for row in raw_member_results:
+        if not isinstance(row, dict):
+            return None
+        m_name = row.get("member")
+        m_status = row.get("status")
+        m_ver = row.get("bytecode_version")
+        m_gap = row.get("coverage_gap")
+        u_cnt, h_cnt, f_cnt = row.get("url_count"), row.get("host_count"), row.get("feature_count")
+        if (
+            not isinstance(m_name, str)
+            or not _is_safe_member_name(m_name)
+            or m_name in seen_members
+            or not isinstance(m_status, str)
+            or m_status not in ("ok", "failed")
+            or (m_ver is not None and (type(m_ver) is not int or not 84 <= m_ver <= 99))
+            or (m_gap is not None and (not isinstance(m_gap, str) or _GAP_CODE_RE.fullmatch(m_gap) is None))
+            or type(u_cnt) is not int
+            or type(h_cnt) is not int
+            or type(f_cnt) is not int
+            or not 0 <= u_cnt <= MAX_URL_CANDIDATES
+            or not 0 <= h_cnt <= MAX_HOST_CANDIDATES
+            or not 0 <= f_cnt <= 1024
+        ):
+            return None
+        if m_status == "failed" and (m_ver is not None or u_cnt or h_cnt or f_cnt):
+            return None
+        if m_status == "ok" and m_ver is None:
+            return None
+        if status == "failed" and m_status != "failed":
+            return None
+        seen_members.add(m_name)
+        clean_member_results.append({
+            "member": m_name,
+            "status": m_status,
+            "bytecode_version": m_ver,
+            "coverage_gap": m_gap,
+            "url_count": u_cnt,
+            "host_count": h_cnt,
+            "feature_count": f_cnt,
+        })
+    ok_members = {row["member"] for row in clean_member_results if row["status"] == "ok"}
+    dedup_members = list(dict.fromkeys(members))
+    dedup_skipped = list(dict.fromkeys(raw_skipped))
+    if (
+        len(dedup_members) != len(members)
+        or set(dedup_members) != ok_members
+        or len(dedup_skipped) != len(raw_skipped)
+        or bool(set(dedup_skipped) & seen_members)
+        or member_count < len(clean_member_results) + len(dedup_skipped)
+    ):
+        return None
+    expected_versions = sorted({
+        row["bytecode_version"]
+        for row in clean_member_results
+        if row["status"] == "ok" and row["bytecode_version"] is not None
+    })
+    if sorted(set(versions)) != expected_versions:
+        return None
+    dedup_hosts = list(dict.fromkeys(hosts))
+    host_set = set(dedup_hosts)
+    clean_host_candidates: list[dict[str, str]] = []
+    seen_host_pairs: set[tuple[str, str]] = set()
+    member_host_counts: dict[str, int] = {m: 0 for m in ok_members}
+    for item in raw_host_candidates:
+        if not isinstance(item, dict):
+            return None
+        h, m = item.get("host"), item.get("member")
+        if (
+            not isinstance(h, str)
+            or not h
+            or not isinstance(m, str)
+            or not _is_safe_member_name(m)
+            or m not in ok_members
+            or h not in host_set
+        ):
+            return None
+        pair = (h, m)
+        if pair in seen_host_pairs:
+            return None
+        seen_host_pairs.add(pair)
+        clean_host_candidates.append({"host": h, "member": m})
+        member_host_counts[m] += 1
+    if {row["host"] for row in clean_host_candidates} != host_set:
+        return None
+    clean_urls: list[dict[str, str]] = []
+    seen_url_pairs: set[tuple[str, str]] = set()
+    member_url_counts: dict[str, int] = {m: 0 for m in ok_members}
+    for item in urls:
+        if not isinstance(item, dict):
+            return None
+        u, h, m = item.get("url"), item.get("host"), item.get("member")
+        if (
+            not isinstance(u, str)
+            or not u
+            or not u.isascii()
+            or "?" in u
+            or "#" in u
+            or not isinstance(h, str)
+            or not h
+            or not isinstance(m, str)
+            or not _is_safe_member_name(m)
+            or m not in ok_members
+            or (h, m) not in seen_host_pairs
+        ):
+            return None
+        pair = (u, m)
+        if pair in seen_url_pairs:
+            return None
+        seen_url_pairs.add(pair)
+        clean_urls.append({"url": u, "host": h, "member": m})
+        member_url_counts[m] += 1
+    for row in clean_member_results:
+        if row["status"] == "ok":
+            m_name = row["member"]
+            if row["url_count"] != member_url_counts[m_name] or row["host_count"] != member_host_counts[m_name]:
+                return None
+    dedup_gaps = list(dict.fromkeys(raw_gaps))
+    if gap is not None and gap not in dedup_gaps:
+        dedup_gaps = [gap, *dedup_gaps][:MAX_COVERAGE_GAPS]
+    if status == "ok" and (
+        dedup_gaps
+        or dedup_skipped
+        or member_count != len(clean_member_results)
+        or any(row["status"] != "ok" or row["coverage_gap"] is not None for row in clean_member_results)
+    ):
+        return None
+    return {
+        "status": status,
+        "coverage_gap": gap if gap is not None else (dedup_gaps[0] if dedup_gaps else None),
+        "coverage_gaps": dedup_gaps,
+        "bytecode_versions": expected_versions,
+        "member_count": member_count,
+        "inspected_members": dedup_members,
+        "member_results": clean_member_results,
+        "skipped_members": dedup_skipped,
+        "endpoint_candidates": dedup_hosts,
+        "host_candidates": clean_host_candidates,
+        "url_candidates": clean_urls,
+        "feature_candidates": list(dict.fromkeys(features)),
+    }
+
+
+def _verify_apk_identity(apk_path: Path, expected_sha256: str) -> str | None:
+    try:
+        if apk_path.is_symlink() or not apk_path.is_file():
+            return "apk_not_regular_file"
+        if apk_path.stat().st_size > MAX_APK_BYTES:
+            return "apk_size_limit_exceeded"
+        actual = sha256_file(str(apk_path))
+    except OSError as exc:
+        logger.warning("Hermes APK identity check failed (%s)", type(exc).__name__)
+        return "apk_read_failed"
+    if actual != expected_sha256:
+        return "sample_sha256_mismatch"
+    return None
+
+
+def run_hermes_stage(state: Any) -> None:
+    """Run offline isolated Hermes bytecode intake when HBC members exist or required."""
+    mode = getattr(state.config, "hermes", "auto")
+    if mode not in {"auto", "off", "required"}:
+        raise ValueError("invalid_hermes_mode")
+    if state.platform != "android" or mode == "off":
+        return
+
+    split_receipt = (getattr(state.ctx, "main_dex_report", None) or {}).get("split_bundle")
+    split_input = split_receipt is not None
+    apk_path_raw = getattr(state.ctx, "apk_path", "")
+    has_apk = isinstance(apk_path_raw, str) and bool(apk_path_raw.strip())
+    apk_path = Path(apk_path_raw) if has_apk else None
+
+    inspector: Callable[..., Any] | None = None
+    plugin_err = ""
+    if mode == "auto":
+        if split_input or apk_path is None:
+            return
+        inspector, plugin_err = _resolve_rich_inspector()
+        if inspector is None:
+            return
+        if not apk_has_hermes_member(apk_path):
+            return
+
+    if split_input or apk_path is None or apk_path.is_dir():
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="skipped",
+                reason="single_apk_required",
+                coverage_gaps=["single_apk_required"],
+            ),
+        )
+        return
+
+    expected_sha256 = getattr(state.ctx, "sample_sha256", "")
+    if not _is_valid_sha256(expected_sha256):
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="failed",
+                reason="sample_sha256_missing_or_invalid",
+                coverage_gaps=["sample_sha256_missing_or_invalid"],
+            ),
+        )
+        return
+
+    identity_error = _verify_apk_identity(apk_path, expected_sha256)
+    if identity_error is not None:
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="failed",
+                reason=identity_error,
+                coverage_gaps=[identity_error],
+            ),
+        )
+        return
+
+    if inspector is None:
+        inspector, plugin_err = _resolve_rich_inspector()
+    if inspector is None:
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="unavailable",
+                reason=plugin_err,
+                coverage_gaps=[plugin_err],
+            ),
+        )
+        return
+
+    timeout = int(getattr(state.config, "hermes_timeout", DEFAULT_HERMES_TIMEOUT))
+    try:
+        raw_result = inspector(apk_path, timeout=timeout, expected_sha256=expected_sha256)
+    except Exception as exc:  # noqa: BLE001 - optional plugin failure must preserve other analyzers
+        logger.warning("Hermes plugin execution failed (%s)", type(exc).__name__)
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="failed",
+                reason="inspector_invocation_failed",
+                coverage_gaps=["inspector_invocation_failed"],
+            ),
+        )
+        return
+
+    parsed = _validate_rich_result(raw_result)
+    if parsed is None:
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="failed",
+                reason="inspector_unexpected_shape",
+                coverage_gaps=["inspector_unexpected_shape"],
+            ),
+        )
+        return
+
+    status = parsed["status"]
+    gap = parsed["coverage_gap"]
+    coverage_gaps = list(parsed["coverage_gaps"])
+    members = parsed["inspected_members"]
+    member_results = parsed["member_results"]
+    skipped_members = parsed["skipped_members"]
+    member_count = parsed["member_count"]
+    hosts = parsed["endpoint_candidates"]
+    host_rows = parsed["host_candidates"]
+    urls = parsed["url_candidates"]
+    features = parsed["feature_candidates"]
+    versions = parsed["bytecode_versions"]
+
+    inspected_rows = [
+        {
+            "member": row["member"],
+            "status": row["status"],
+            "coverage_gap": row["coverage_gap"],
+            "candidate_count": row["host_count"] if row["status"] == "ok" else 0,
+            "url_count": row["url_count"],
+            "feature_count": row["feature_count"],
+            **(
+                {"bytecode_version": row["bytecode_version"]}
+                if row["bytecode_version"] is not None
+                else {}
+            ),
+        }
+        for row in member_results
+    ]
+
+    if status == "failed":
+        reason = gap or (coverage_gaps[0] if coverage_gaps else "hermes_inspection_failed")
+        final_gaps = coverage_gaps or [reason]
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="failed",
+                reason=reason,
+                member_count=member_count,
+                bytecode_versions=versions,
+                inspected_members=inspected_rows,
+                skipped_members=skipped_members,
+                coverage_gaps=final_gaps,
+            ),
+        )
+        return
+
+    if not members or not inspected_rows:
+        _record_stage_outcome(
+            state,
+            mode=mode,
+            metadata=_base_metadata(
+                status="failed",
+                reason="inspector_unexpected_shape",
+                coverage_gaps=["inspector_unexpected_shape"],
+            ),
+        )
+        return
+
+    has_member_issue = any(
+        row["status"] != "ok" or row["coverage_gap"] is not None for row in inspected_rows
+    )
+    if (gap is not None or coverage_gaps or skipped_members or has_member_issue) and status == "ok":
+        status = "partial"
+
+    url_host_members: set[tuple[str, str]] = set()
+    emitted_endpoints: list[Endpoint] = []
+
+    for row in urls:
+        url_val = row["url"]
+        host_val = row["host"]
+        member_val = row["member"]
+        url_host_members.add((host_val, member_val))
+        emitted_endpoints.append(
+            Endpoint(
+                value=url_val,
+                kind="url",
+                is_cleartext=url_val.startswith(("http://", "ws://")),
+                is_private=_is_private_host(host_val),
+                evidences=[_make_evidence(member_val, expected_sha256)],
+            )
+        )
+
+    for row in host_rows:
+        host_val = row["host"]
+        member_val = row["member"]
+        if (host_val, member_val) in url_host_members:
+            continue
+        emitted_endpoints.append(
+            Endpoint(
+                value=host_val,
+                kind=_host_kind(host_val),
+                is_private=_is_private_host(host_val),
+                evidences=[_make_evidence(member_val, expected_sha256)],
+            )
+        )
+
+    state.endpoints.extend(emitted_endpoints)
+
+    reason = "" if status == "ok" else (gap or (coverage_gaps[0] if coverage_gaps else "partial_hermes_coverage"))
+    metadata = _base_metadata(
+        status=status,
+        reason=reason,
+        member_count=member_count,
+        bytecode_versions=versions,
+        inspected_members=inspected_rows,
+        skipped_members=skipped_members,
+        host_candidates=sorted(hosts),
+        url_candidate_count=len(urls),
+        feature_candidates=features,
+        coverage_gaps=coverage_gaps,
+    )
+    _record_stage_outcome(state, mode=mode, metadata=metadata)

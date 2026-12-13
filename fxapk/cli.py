@@ -357,6 +357,53 @@ def _validate_mode(mode: str) -> None:
         raise typer.Exit(code=2)
 
 
+def _invalidate_hermes_after_identity_change(report: Report) -> None:
+    """Drop derived-hermes projections when post-analysis APK identity mismatches."""
+    from fxapk.analyzers.classify import _LEAD_VALUE_PREFIX
+    from fxapk.core.models import LeadCategory
+    from fxapk.core.pipeline import reconcile_hermes_identity_mismatch
+
+    def _is_hermes_ref(ref: object) -> bool:
+        src = getattr(ref, "source", None)
+        return isinstance(src, str) and src.strip().casefold() == "derived-hermes"
+
+    surviving_endpoints = []
+    for ep in report.endpoints:
+        evidences = list(getattr(ep, "evidences", []) or [])
+        if any(_is_hermes_ref(ev) for ev in evidences):
+            kept = [ev for ev in evidences if not _is_hermes_ref(ev)]
+            if not kept:
+                continue
+            ep.evidences = kept
+        surviving_endpoints.append(ep)
+    report.endpoints = surviving_endpoints
+
+    classification_prefix = f"{_LEAD_VALUE_PREFIX}："
+    surviving_leads = []
+    for lead in report.leads:
+        if (
+            getattr(lead, "category", None) == LeadCategory.CONFIG_KEY
+            and isinstance(getattr(lead, "value", None), str)
+            and lead.value.startswith(classification_prefix)
+        ):
+            continue
+        refs = list(getattr(lead, "source_refs", []) or [])
+        if any(_is_hermes_ref(ref) for ref in refs):
+            kept_refs = [ref for ref in refs if not _is_hermes_ref(ref)]
+            if not kept_refs:
+                continue
+            lead.source_refs = kept_refs
+        surviving_leads.append(lead)
+    report.leads = surviving_leads
+
+    for row in report.analyzer_status:
+        if isinstance(row, dict) and row.get("name") == "hermes":
+            row["status"] = "error"
+            row["reason"] = "sample_sha256_mismatch"
+
+    reconcile_hermes_identity_mismatch(report)
+
+
 @app.command()
 def analyze(
     apk: Path = typer.Argument(
@@ -450,9 +497,9 @@ def analyze(
         str,
         typer.Option(
             "--hermes",
-            help="Offline static Hermes bytecode (.hbc) inspection: auto, off, required (requires --offline and no --dynamic).",
+            help="Offline static Hermes bytecode (.hbc) inspection: auto, off, required (runs in isolated offline subprocess; cannot combine explicitly with --dynamic).",
         ),
-    ] = "off",
+    ] = "auto",
     with_offline_artifacts: Annotated[
         bool,
         typer.Option(
@@ -474,6 +521,7 @@ def analyze(
             ),
         ),
     ] = False,
+    typer_ctx: typer.Context = None,  # type: ignore[assignment]
 ) -> None:
     """分析一个 APK 并产出报告。"""
     logging.basicConfig(
@@ -497,12 +545,19 @@ def analyze(
 
     if hermes not in {"auto", "off", "required"}:
         raise typer.BadParameter("--hermes must be auto, off or required")
-    if hermes != "off" and (online or dynamic):
+    param_source = (
+        typer_ctx.get_parameter_source("hermes")
+        if typer_ctx is not None
+        else None
+    )
+    hermes_explicit = getattr(param_source, "name", "") in {"COMMANDLINE", "ENVIRONMENT"}
+    if dynamic and (hermes == "required" or (hermes != "off" and hermes_explicit)):
         typer.echo(
-            "错误：--hermes 仅支持纯离线静态分析（须配合 --offline 且不得启用 --dynamic）。",
+            "错误：--hermes 仅支持纯静态分析（不得与 --dynamic 同时启用）。",
             err=True,
         )
         raise typer.Exit(code=2)
+    effective_hermes = "off" if dynamic else hermes
 
     if dynamic:
         _require_single_apk(apk)
@@ -529,6 +584,7 @@ def analyze(
             flutter=flutter,
             flutter_toolchain=flutter_toolchain,
             flutter_timeout=flutter_timeout,
+            hermes=effective_hermes,
         )
 
         extra_dex_files = _resolve_extra_dex(extra_dex)
@@ -637,29 +693,125 @@ def analyze(
         except Exception:
             logger.exception("[cli] 写入取证完整性元数据失败（已忽略，不影响报告产出）")
 
-        if hermes != "off":
-            from fxapk.commands.hermes_bridge import build_decode_provenance, run_offline_hermes_analysis
-
-            report.meta["hermes_analysis"] = run_offline_hermes_analysis(
-                apk,
-                expected_sha256=report.meta.get("sample_sha256"),
-                split_input=split_input,
+        stage_status = report.meta.get("stage_status")
+        hermes_ran_in_pipeline = isinstance(stage_status, list) and any(
+            isinstance(row, dict) and row.get("name") == "hermes" for row in stage_status
+        )
+        if effective_hermes != "off":
+            from fxapk.commands.hermes_bridge import (
+                _base_receipt as _hermes_base_receipt,
+                build_decode_provenance,
+                run_offline_hermes_analysis,
             )
-            if decode_identity_verified:
-                from fxapk.core.framework_decode_provenance import project_static_framework_receipts
+            from fxapk.core.hermes_analysis import apk_has_hermes_member
+
+            if input_identity_changed:
+                if "hermes_analysis" in report.meta or hermes_explicit:
+                    report.meta["hermes_analysis"] = _hermes_base_receipt(
+                        status="failed",
+                        reason="sample_sha256_mismatch",
+                        coverage_gaps=["sample_sha256_mismatch"],
+                    )
+                    _invalidate_hermes_after_identity_change(report)
+            elif "hermes_analysis" not in report.meta:
+                if hermes_explicit or (
+                    not hermes_ran_in_pipeline and apk_has_hermes_member(apk)
+                ):
+                    expected_hermes_sha = report.meta.get("sample_sha256")
+                    receipt = run_offline_hermes_analysis(
+                        apk,
+                        expected_sha256=expected_hermes_sha,
+                        split_input=split_input,
+                    )
+                    if not split_input and (
+                        (receipt.get("status") == "skipped" and receipt.get("reason") == "no_hbc_members")
+                        or receipt.get("status") == "unavailable"
+                    ):
+                        from fxapk.core.hermes_analysis import (
+                            MAX_HBC_MEMBERS as _HERMES_MAX_MEMBERS,
+                            _base_metadata as _hermes_v2_metadata,
+                            _resolve_rich_inspector,
+                            scan_hermes_candidates_verified,
+                        )
+
+                        verified_candidates, scan_err = scan_hermes_candidates_verified(
+                            apk,
+                            expected_sha256=str(expected_hermes_sha or ""),
+                        )
+                        if scan_err == "sample_sha256_mismatch":
+                            receipt = _hermes_base_receipt(
+                                status="failed",
+                                reason="sample_sha256_mismatch",
+                                coverage_gaps=["sample_sha256_mismatch"],
+                            )
+                            decode_identity_verified = False
+                            report.analysis_status = "failed"
+                            report.completeness = 0.0
+                        elif scan_err is not None:
+                            prev_gaps = [
+                                g for g in receipt.get("coverage_gaps", []) if isinstance(g, str) and g
+                            ]
+                            prev_skipped = [
+                                m for m in receipt.get("skipped_members", []) if isinstance(m, str) and m
+                            ]
+                            receipt = _hermes_v2_metadata(
+                                status="failed",
+                                reason=scan_err,
+                                member_count=int(receipt.get("member_count", 0) or 0),
+                                skipped_members=prev_skipped,
+                                coverage_gaps=sorted(set(prev_gaps) | {scan_err}),
+                            )
+                        elif verified_candidates:
+                            if receipt.get("status") == "unavailable":
+                                receipt = {
+                                    **receipt,
+                                    "member_count": len(verified_candidates),
+                                    "skipped_members": verified_candidates[:_HERMES_MAX_MEMBERS],
+                                }
+                            else:
+                                rich_inspector, plugin_err = _resolve_rich_inspector()
+                                if rich_inspector is None:
+                                    receipt = _hermes_v2_metadata(
+                                        status="unavailable",
+                                        reason=plugin_err,
+                                        member_count=len(verified_candidates),
+                                        skipped_members=verified_candidates[:_HERMES_MAX_MEMBERS],
+                                        coverage_gaps=[plugin_err],
+                                    )
+                    report.meta["hermes_analysis"] = receipt
+
+            if "hermes_analysis" in report.meta:
                 from fxapk.core.visibility import with_hermes_coverage
 
                 coverage = report.meta.get("visibility")
                 if isinstance(coverage, dict):
-                    report.meta["visibility"] = with_hermes_coverage(coverage, report.meta["hermes_analysis"])
+                    report.meta["visibility"] = with_hermes_coverage(
+                        coverage, report.meta["hermes_analysis"]
+                    )
+
+            if not decode_identity_verified:
+                report.meta.pop("decode_provenance", None)
+            else:
+                from fxapk.core.framework_decode_provenance import project_static_framework_receipts
+
                 pointers = build_decode_provenance(report.meta)
-                pointers.extend(
-                    {"framework": receipt["framework"], "json_pointer": receipt["receipt_pointer"]}
-                    for receipt in project_static_framework_receipts(report.meta)
-                    if receipt["framework"] != "unity_il2cpp"
-                )
+                seen_pointers = {
+                    (row["framework"], row["json_pointer"]) for row in pointers
+                }
+                for receipt in project_static_framework_receipts(report.meta):
+                    if receipt["framework"] == "unity_il2cpp":
+                        continue
+                    key = (receipt["framework"], receipt["receipt_pointer"])
+                    if key not in seen_pointers:
+                        seen_pointers.add(key)
+                        pointers.append({
+                            "framework": receipt["framework"],
+                            "json_pointer": receipt["receipt_pointer"],
+                        })
                 if pointers:
-                    report.meta['decode_provenance'] = pointers
+                    report.meta["decode_provenance"] = pointers
+                else:
+                    report.meta.pop("decode_provenance", None)
 
         # 设备探测：有在线设备则提示并写入 meta，便于报告/后续动态补全感知。
         device_detected = probe_device and device.has_device()
@@ -760,7 +912,7 @@ def analyze(
             typer.echo("Flutter analysis incomplete; retained other analysis results.", err=True)
             raise typer.Exit(code=4)
 
-        if hermes == "required" and report.meta.get("hermes_analysis", {}).get("status") != "ok":
+        if effective_hermes == "required" and report.meta.get("hermes_analysis", {}).get("status") != "ok":
             typer.echo("Hermes analysis incomplete; retained other analysis results.", err=True)
             raise typer.Exit(code=4)
 
@@ -2558,7 +2710,7 @@ def _run_dynamic_after_static(
         from fxapk.core.web_supplement_runtime import make_capture_observer
 
         observer = make_capture_observer(
-            AnalysisConfig(out_dir=out, web_supplement=web_supplement),
+            AnalysisConfig(out_dir=out, web_supplement=web_supplement, hermes="off"),
             report=report, publish_dir=out,
         )
         capture_result = _capture.run(package, out=out, web_observer=observer)

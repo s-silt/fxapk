@@ -62,6 +62,7 @@ _PROTECTED: dict[str, tuple[set[tuple[str, str]], dict[frozenset[str], str]]] = 
     "repack_quarantine": (
         {
             ("fxapk/core/pipeline.py", "_stage_build_leads"),
+            ("fxapk/core/pipeline.py", "reconcile_hermes_identity_mismatch"),
             ("fxapk/dynamic/merge.py", "_quarantine_leads"),
             ("fxapk/cli.py", "_merge_config_probe_into_report"),
         },

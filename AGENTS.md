@@ -145,7 +145,7 @@ REA 插件默认关闭：即使已安装也不导入、不注册命令、不用�
 
 - `fxapk-ebpf` 默认关闭，仅显式设置 `FXAPK_ENABLE_EBPF=1` 才启用离线 ELF 静态偏移核验，不连接设备、不下发探针。
 
-- `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>` 及 `analyze --offline --hermes auto|off|required`（默认 `off`）显式调用，经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 Hermes bytecode 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；仅产 host-only `derived-hermes` 静态候选元数据与 digest 投影（非运行时/闭环证据，不自动参与常规流水线）。不发布到 PyPI，细节见 `plugins/fxapk-hermes/README.md`。
+- `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>` 及 `analyze --hermes auto|off|required`（默认 `auto`，已装插件且检测到 HBC 字节码时自动执行；`auto`/`batch`/动态脱壳重分析固定 `off`，显式启用不能与 `--dynamic` 同用），经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 HBC v84–v99 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；产出 host-only `hermes_analysis` 元数据、digest 投影与已剥离查询串及凭据路径段的 `derived-hermes` 静态 URL/主机候选（`runtime_observed=false`，严格隔离于直接证据，不触发自动联网富化、不晋级 SDK 常量或闭环）。不发布到 PyPI，细节见 `plugins/fxapk-hermes/README.md`。
 - `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。建议搭配同源核心；视图缺所需 API 或报告证据时不补造观测、不提升闭环。不发布到 PyPI；该包在 [发行包清单](tools/release_preflight.py) 中声明，由 GitHub Release 附件分发。细节见 `plugins/fxapk-mcp/README.md`。
 
 ## 8. 环境准备

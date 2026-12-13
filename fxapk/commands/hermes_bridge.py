@@ -467,25 +467,73 @@ def _sanitize_digest_code(value: object) -> str | None:
 
 
 def _unsupported_rn_bytecode(raw: dict[str, Any]) -> bool:
-    """Recognize one diagnostic shape, not proof of the report's authenticity."""
+    """Recognize exact closed-shape v1 or v2 RN unsupported-version receipts."""
     if raw.get("reason") != "unsupported_version":
         return False
     # Dict equality alone would conflate JSON booleans and numbers.
     members = raw.get("inspected_members")
-    return (
-        raw.get("host_only") is True and raw.get("runtime_observed") is False
-        and raw.get("closure_evidence") is False and type(raw.get("member_count")) is int
-        and isinstance(members, list) and len(members) == 1 and isinstance(members[0], dict)
+    if not (
+        raw.get("host_only") is True
+        and raw.get("runtime_observed") is False
+        and raw.get("closure_evidence") is False
+        and type(raw.get("member_count")) is int
+        and isinstance(members, list)
+        and len(members) == 1
+        and isinstance(members[0], dict)
         and type(members[0].get("candidate_count")) is int
-        and raw == _base_receipt(
-            status="failed", reason="unsupported_version", member_count=1,
-            inspected_members=[{
-                "member": _RN_BUNDLE, "status": "failed",
-                "coverage_gap": "unsupported_version", "candidate_count": 0,
-            }],
-            coverage_gaps=["unsupported_version"],
-        )
+    ):
+        return False
+    expected_v1 = _base_receipt(
+        status="failed",
+        reason="unsupported_version",
+        member_count=1,
+        inspected_members=[{
+            "member": _RN_BUNDLE,
+            "status": "failed",
+            "coverage_gap": "unsupported_version",
+            "candidate_count": 0,
+        }],
+        coverage_gaps=["unsupported_version"],
     )
+    if raw == expected_v1:
+        return True
+    member0 = members[0]
+    if not (
+        raw.get("query_stripped") is True
+        and type(raw.get("url_candidate_count")) is int
+        and type(raw.get("endpoint_candidate_count")) is int
+        and type(member0.get("url_count")) is int
+        and type(member0.get("feature_count")) is int
+    ):
+        return False
+    expected_v2 = {
+        "schema_version": "fxapk-hermes/2",
+        "status": "failed",
+        "reason": "unsupported_version",
+        "provenance": "derived-hermes",
+        "host_only": True,
+        "endpoint_projection": "host_only",
+        "query_stripped": True,
+        "runtime_observed": False,
+        "closure_evidence": False,
+        "member_count": 1,
+        "bytecode_versions": [],
+        "inspected_members": [{
+            "member": _RN_BUNDLE,
+            "status": "failed",
+            "coverage_gap": "unsupported_version",
+            "candidate_count": 0,
+            "url_count": 0,
+            "feature_count": 0,
+        }],
+        "skipped_members": [],
+        "host_candidates": [],
+        "url_candidate_count": 0,
+        "endpoint_candidate_count": 0,
+        "feature_candidates": [],
+        "coverage_gaps": ["unsupported_version"],
+    }
+    return raw == expected_v2
 
 
 def project_hermes_for_digest(raw: object) -> dict[str, Any] | None:

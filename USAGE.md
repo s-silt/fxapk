@@ -43,7 +43,7 @@
 | DEX 字符串引用查询与导入（可选 fxapk-asc 隔离 worker） | `fxapk dex query` / `fxapk dex import`，见 [plugins/fxapk-asc/README.md](plugins/fxapk-asc/README.md) |
 | Flutter AOT 静态分析（可选插件，离线容器） | `fxapk flutter capabilities` / `analyze` / `query` / `attach`，见 [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md) |
 | Flutter 字符串计数（Windows 本地固定磁盘，[安装](#flutter-与-hermes-安装)） | `fxapk flutter unicode-coverage libapp.so`，无需容器 |
-| Hermes 静态检查（[安装](#flutter-与-hermes-安装)） | `fxapk hermes inspect local.hbc` 或 `fxapk analyze sample.apk --offline --hermes auto --out rn-out` |
+| Hermes 静态检查（[安装](#flutter-与-hermes-安装)） | `fxapk hermes inspect local.hbc` 或 `fxapk analyze sample.apk --hermes auto --out rn-out` |
 | 识别线（只读/离线；晋级门未过退出码 4） | `fxapk recognize reanalysis` / `labels validate` / `split build\|validate` / `evaluate` / `sideload` / `seal-signer-baseline` |
 | 调证/协查文书草稿（原值输出，需人工复核；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk letters out/app.json --out out` |
 | 静态报告生成抓包计划；不执行抓包 | `fxapk capture-plan --help` |
@@ -365,8 +365,8 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 `fxapk-hermes` 不发布到 PyPI。见[同源安装](#flutter-与-hermes-安装)和[支持的 HBC 版本](plugins/fxapk-hermes/README.md)。
 
 - **单个文件**：`fxapk hermes inspect local.hbc`。`python -I` 隔离子进程静态解析字符串表，不执行字节码；`--timeout` 默认 30 秒（1–300 秒）。
-- **单个 APK**：`fxapk analyze sample.apk --offline --hermes auto --out rn-out`。默认 `off`；启用须用 `--offline`，不能与 `--dynamic` 同用。`required` 在该阶段非 `ok` 时保留报告并退出 4。
-- 优先检查 `.hbc`，再检查 React Native 默认路径 `assets/index.android.bundle`（须通过 HBC 头校验，跳过普通 JS）。`meta.hermes_analysis` 记录检查结果和主机名或 IP 候选（host-only），不作为运行时或闭环证据。
+- **单个 APK**：`fxapk analyze sample.apk --hermes auto --out rn-out`。默认 `auto`（已安装 `fxapk-hermes` 且检测到 HBC 字节码时通过离线 `python -I` 子进程自动静态解析，允许与默认 `--online` 同用但不触发在线富化；`--hermes off` 关闭；显式 `--hermes auto|required` 不能与 `--dynamic` 同用；`required` 在该阶段非 `ok` 时保留报告并退出 4）。
+- 优先检查 `.hbc`，再检查 `assets/index.android.bundle` 及 `assets/**/*.bundle`（须通过 HBC 头校验，跳过普通 JS）。`meta.hermes_analysis` 记录检查结果、版本和主机候选（host-only），同时向 `endpoints` 写入已剥离 query/fragment 且脱敏凭据路径段的 `derived-hermes` 静态候选（`runtime_observed=false`），始终与直接证据隔离，不作为运行时、自动富化或闭环证据。
 
 - `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 8 个只读脱敏查询工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），无网络监听、无写操作，严格白名单投影且不返回原始目标、受文方、保管编号、路径或密钥/IV/AAD/明文，并通过独立校验在 `mode=ro&immutable=1` 下零写入复用既有已完成 checkpoint 的派生 SQLite 索引（缺证明、存在 WAL/SHM/journal 旁文件或任意不一致时透明回退权威 JSONL）。建议搭配同源匹配核心以使用全部 8 个工具（旧核心缺少对应 API 时 `provider_roles`、`evidenced_actionability` 或 `subpoena_receipts` 返回 `unavailable`，其余工具不受影响）。不发布到 PyPI，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TypedDict
 
 from fxapk.core.appframework import HYBRID_MARKERS, project_static_detection
@@ -11,6 +11,42 @@ from fxapk.core.appframework import HYBRID_MARKERS, project_static_detection
 class StaticFrameworkReceipt(TypedDict):
     framework: str
     receipt_pointer: str
+
+
+def record_framework_decode_provenance(
+    meta: Mapping[str, object],
+    framework: str,
+    json_pointers: Sequence[str],
+) -> list[dict[str, str]]:
+    """Build a deduplicated decode-provenance pointer list without mutating ``meta``.
+
+    Only report-local ``/meta/...`` pointers are admitted; callers write the
+    returned list to ``meta["decode_provenance"]`` under their own contract.
+    """
+    records: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    existing = meta.get("decode_provenance")
+    if isinstance(existing, list):
+        for item in existing:
+            if not isinstance(item, Mapping):
+                continue
+            fw = item.get("framework")
+            ptr = item.get("json_pointer")
+            if isinstance(fw, str) and fw and isinstance(ptr, str) and ptr.startswith("/meta/"):
+                key = (fw, ptr)
+                if key not in seen:
+                    seen.add(key)
+                    records.append({"framework": fw, "json_pointer": ptr})
+
+    if isinstance(framework, str) and framework:
+        for ptr in json_pointers:
+            if not isinstance(ptr, str) or not ptr.startswith("/meta/"):
+                continue
+            key = (framework, ptr)
+            if key not in seen:
+                seen.add(key)
+                records.append({"framework": framework, "json_pointer": ptr})
+    return records
 
 
 def project_static_framework_receipts(meta: Mapping[str, object]) -> list[StaticFrameworkReceipt]:

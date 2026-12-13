@@ -38,7 +38,18 @@ from fxapk.core._rd6_classifier import (
     load_default_calibrated_weights,
     repack_guard_blocks_vector,
 )
-from fxapk.core.models import Evidence, EvidenceScope, Lead, LeadCategory
+from fxapk.core.models import (
+    ADVICE_INVESTIGATE,
+    ADVICE_REVIEW,
+    DOWNGRADE_EVIDENCE_SCOPE,
+    Confidence,
+    Evidence,
+    EvidenceScope,
+    Lead,
+    LeadCategory,
+    apply_downgrade,
+    has_case_evidence,
+)
 from fxapk.core.registry import load_rules
 
 if TYPE_CHECKING:
@@ -51,6 +62,11 @@ _RULES_NAME = "app_types"
 _DEFAULT_THRESHOLD = 3.0
 # 写入 Lead.value 的前缀，便于报告/测试识别这是「分类研判」Lead。
 _LEAD_VALUE_PREFIX = "涉诈类型研判"
+_USABLE_DERIVED_STATUSES = frozenset({"ok", "partial"})
+_DERIVED_CLASSIFY_NOTE = (
+    "该类型研判依赖未核静态派生候选（derived-hermes/derived-native 或非直接参考），"
+    "独立当前案件直接证据未达阈值；仅作复核线索，不得直接作为调证或闭环依据"
+)
 
 
 @dataclass
@@ -95,6 +111,7 @@ class _Hit:
     weight: float
     desc: str
     source: str
+    signal: _Signal | None = None
 
 
 @dataclass
@@ -180,6 +197,10 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
         rules, threshold = _load_rules()
         best: _Score | None = None
         runner: _Score | None = None
+        scores: list[_Score] = []
+        direct_view: _SignalView | None = None
+        direct_best: _Score | None = None
+        direct_runner: _Score | None = None
         if rules:
             view = _build_signal_view(report)
             scores = _score_types(rules, view)
@@ -188,20 +209,118 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
                 scores.sort(key=lambda s: s.score, reverse=True)
                 best = scores[0]
                 runner = scores[1] if len(scores) > 1 and scores[1].score > 0 else None
+            direct_view = _build_signal_view(
+                report, include_direct=True, derived_sources=frozenset()
+            )
+            direct_scores = _score_types(rules, direct_view)
+            if direct_scores:
+                direct_scores.sort(key=lambda s: s.score, reverse=True)
+                direct_best = direct_scores[0]
+                direct_runner = (
+                    direct_scores[1] if len(direct_scores) > 1 and direct_scores[1].score > 0 else None
+                )
 
         yaml_hit = best is not None and best.score >= threshold
+        direct_yaml_hit = direct_best is not None and direct_best.score >= threshold
         cal_hit = cal_result is not None and cal_result.produce_investigation_lead
         advisory = calibrated_meta if cal_hit or weights_path is not None else None
 
         if yaml_hit and best is not None:
+            assert direct_view is not None
+            best_direct = _score_rule(best.rule, direct_view)
+            direct_supported = best_direct.score >= threshold
             engine = "rd6_calibrated+app_types_yaml" if cal_hit else "app_types_yaml_fallback"
-            _write_classification(report, best, runner, calibrated=advisory, engine=engine)
-            _append_investigation_lead(report, best)
+            if direct_yaml_hit and direct_best is not None and best.rule.name != direct_best.rule.name:
+                # Direct evidence already qualifies a primary winner; never let unverified derived
+                # evidence reverse the direct primary ranking or inflate the persisted corpus score.
+                primary = direct_best
+                primary_refs, primary_signals = _build_classification_attributions(
+                    report,
+                    primary,
+                    direct_view=direct_view,
+                    direct_supported=True,
+                )
+                rival_refs, rival_signals = _build_classification_attributions(
+                    report,
+                    best,
+                    direct_view=direct_view,
+                    direct_supported=False,
+                )
+                derived_candidate = {
+                    "type": best.rule.name,
+                    "score": round(best.score, 2),
+                    "direct_score": round(best_direct.score, 2),
+                    "signals": rival_signals,
+                    "advisory_only": True,
+                    "derived_only": best_direct.score < threshold,
+                    "qualification": "review_only",
+                    "evidence_sources": _collect_derived_sources(rival_signals),
+                    "note": _DERIVED_CLASSIFY_NOTE,
+                }
+                _write_classification(
+                    report,
+                    primary,
+                    direct_runner,
+                    calibrated=advisory,
+                    engine=engine,
+                    direct_supported=True,
+                    direct_score=direct_best.score,
+                    signal_rows=primary_signals,
+                    derived_candidate=derived_candidate,
+                )
+                _append_investigation_lead(
+                    report,
+                    primary,
+                    source_refs=primary_refs,
+                    direct_supported=True,
+                )
+                _append_investigation_lead(
+                    report,
+                    best,
+                    source_refs=rival_refs,
+                    direct_supported=False,
+                )
+                return
+
+            source_refs, signal_rows = _build_classification_attributions(
+                report,
+                best,
+                direct_view=direct_view,
+                direct_supported=direct_supported,
+            )
+            _write_classification(
+                report,
+                best,
+                runner,
+                calibrated=advisory,
+                engine=engine,
+                direct_supported=direct_supported,
+                direct_score=best_direct.score,
+                signal_rows=signal_rows,
+            )
+            _append_investigation_lead(
+                report,
+                best,
+                source_refs=source_refs,
+                direct_supported=direct_supported,
+            )
             return
 
         if not rules and cal_result is None:
             logger.info("[classify] 无可用类型规则与校准权重，跳过分类")
             return
+
+        undetermined_signals: list[dict[str, Any]] | None = None
+        undetermined_direct_score: float | None = None
+        if best is not None and best.hits and direct_view is not None:
+            best_direct = _score_rule(best.rule, direct_view)
+            _, undetermined_signals = _build_classification_attributions(
+                report,
+                best,
+                direct_view=direct_view,
+                direct_supported=False,
+            )
+            undetermined_direct_score = best_direct.score
 
         if best is not None:
             reason = f"最高分 {best.score:.1f} 未过阈值 {threshold:.1f}"
@@ -216,6 +335,8 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
             runner=runner,
             calibrated=advisory,
             engine="rd6_calibrated" if cal_result is not None else "app_types_yaml_fallback",
+            signal_rows=undetermined_signals,
+            direct_score=undetermined_direct_score,
         )
     except Exception:  # noqa: BLE001 — 分类失败绝不炸 pipeline，report 原样返回
         logger.exception("[classify] App 类型分类异常，report 原样返回（不影响其余结果）")
@@ -240,20 +361,199 @@ class _SignalView:
     c2_present: bool = False  # report.leads 含 is_c2
 
 
-def _build_signal_view(report: "Report") -> _SignalView:
+def _refs_are_direct(refs: object) -> bool:
+    """Return False when explicit Evidence refs carry no direct current-case evidence."""
+    if not isinstance(refs, list) or not refs:
+        return True
+    evidences = [item for item in refs if isinstance(item, Evidence)]
+    if not evidences:
+        return True
+    return has_case_evidence(evidences)
+
+
+def _refs_match_derived_sources(refs: object, derived_sources: frozenset[str]) -> bool:
+    """Return True when non-direct refs carry at least one source in ``derived_sources``."""
+    if _refs_are_direct(refs) or not derived_sources or not isinstance(refs, list):
+        return False
+    for item in refs:
+        if not isinstance(item, Evidence):
+            continue
+        src = item.source.strip().casefold() if isinstance(item.source, str) else ""
+        if src in derived_sources:
+            return True
+    return False
+
+
+def _item_selected(
+    refs: object,
+    *,
+    include_direct: bool,
+    derived_sources: frozenset[str] | None,
+) -> bool:
+    if derived_sources is None:
+        return True
+    if _refs_are_direct(refs):
+        return include_direct
+    return _refs_match_derived_sources(refs, derived_sources)
+
+
+def _endpoint_selected(
+    ep: object,
+    *,
+    include_direct: bool,
+    derived_sources: frozenset[str] | None,
+) -> bool:
+    return _item_selected(
+        getattr(ep, "evidences", None),
+        include_direct=include_direct,
+        derived_sources=derived_sources,
+    )
+
+
+def _lead_selected(
+    lead: object,
+    *,
+    include_direct: bool,
+    derived_sources: frozenset[str] | None,
+) -> bool:
+    return _item_selected(
+        getattr(lead, "source_refs", None),
+        include_direct=include_direct,
+        derived_sources=derived_sources,
+    )
+
+
+def _finding_selected(
+    finding: object,
+    *,
+    include_direct: bool,
+    derived_sources: frozenset[str] | None,
+) -> bool:
+    return _item_selected(
+        getattr(finding, "evidences", None),
+        include_direct=include_direct,
+        derived_sources=derived_sources,
+    )
+
+
+def _build_classification_attributions(
+    report: "Report",
+    best: _Score,
+    *,
+    direct_view: _SignalView,
+    direct_supported: bool,
+) -> tuple[list[Evidence], list[dict[str, Any]]]:
+    """Attribute each matched classification hit to its actual contributing source(s)."""
+    derived_views: list[tuple[str, _SignalView]] | None = None
+    refs: list[Evidence] = []
+    signal_rows: list[dict[str, Any]] = []
+    for hit in best.hits:
+        sig = hit.signal
+        if sig is not None and _match_signal(sig, direct_view) is not None:
+            refs.append(
+                Evidence(
+                    source="analysis-derived",
+                    location=hit.source,
+                    snippet=hit.desc,
+                    scope=(
+                        EvidenceScope.CASE_EVIDENCE
+                        if direct_supported
+                        else EvidenceScope.BATCH_REFERENCE
+                    ),
+                )
+            )
+            signal_rows.append({"desc": hit.desc, "weight": hit.weight, "source": hit.source})
+            continue
+        if derived_views is None:
+            derived_views = [
+                (
+                    src,
+                    _build_signal_view(
+                        report,
+                        include_direct=False,
+                        derived_sources=frozenset({src}),
+                    ),
+                )
+                for src in ("derived-hermes", "derived-native", "external-web-observation")
+            ]
+        matched_sources: list[str] = []
+        if sig is not None:
+            for src, sub_view in derived_views:
+                if _match_signal(sig, sub_view) is not None:
+                    refs.append(
+                        Evidence(
+                            source=src,
+                            location="app_classification",
+                            snippet=hit.desc,
+                            scope=EvidenceScope.CASE_EVIDENCE,
+                        )
+                    )
+                    matched_sources.append(src)
+        if not matched_sources:
+            refs.append(
+                Evidence(
+                    source="analysis-derived",
+                    location="app_classification",
+                    snippet=hit.desc,
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            )
+            provenance: str | list[str] = "non-direct-reference"
+        elif len(matched_sources) == 1:
+            provenance = matched_sources[0]
+        else:
+            provenance = matched_sources
+        signal_source = provenance if isinstance(provenance, str) else ",".join(provenance)
+        signal_rows.append({
+            "desc": hit.desc,
+            "weight": hit.weight,
+            "source": signal_source,
+            "derived": True,
+            "provenance": provenance,
+        })
+    return refs, signal_rows
+
+
+def _collect_derived_sources(signal_rows: list[dict[str, Any]]) -> list[str]:
+    derived_sources: list[str] = []
+    for row in signal_rows:
+        if not row.get("derived"):
+            continue
+        prov = row.get("provenance")
+        if isinstance(prov, str):
+            derived_sources.append(prov)
+        elif isinstance(prov, list):
+            derived_sources.extend(str(item) for item in prov if isinstance(item, str))
+    return sorted(dict.fromkeys(derived_sources))
+
+
+def _build_signal_view(
+    report: "Report",
+    *,
+    include_direct: bool = True,
+    derived_sources: frozenset[str] | None = None,
+) -> _SignalView:
     """从 report 抽取信号视图。每个子提取独立 try/except，单源坏不影响其余。"""
     view = _SignalView()
     meta = _safe_dict(getattr(report, "meta", None))
 
     # 1) 权限：短名集合（兼容 dangerous_matched 短名 与 permissions 全名）。
-    try:
-        view.perms = _collect_perms(meta)
-    except Exception:
-        logger.exception("[classify] 权限信号抽取失败，按空处理")
+    if include_direct:
+        try:
+            view.perms = _collect_perms(meta)
+        except Exception:
+            logger.exception("[classify] 权限信号抽取失败，按空处理")
 
     # 2) 端点路径文本：endpoint.value 拼接（小写）。
     try:
         eps = getattr(report, "endpoints", None) or []
+        eps = [
+            ep
+            for ep in eps
+            if _endpoint_selected(
+                ep, include_direct=include_direct, derived_sources=derived_sources
+            )
+        ]
         view.paths_text = " ".join(
             str(getattr(ep, "value", "") or "") for ep in eps
         ).lower()
@@ -262,43 +562,56 @@ def _build_signal_view(report: "Report") -> _SignalView:
 
     # 3) 文案语料：finding 标题/描述 + lead.value + version_name + 端点 value。
     try:
-        view.corpus = _build_corpus(report, meta)
+        view.corpus = _build_corpus(
+            report,
+            meta,
+            include_direct=include_direct,
+            derived_sources=derived_sources,
+        )
     except Exception:
         logger.exception("[classify] 文案语料抽取失败，按空处理")
 
     # 4) SDK 文本。
-    try:
-        sdks = _as_str_list(meta.get("sdks"))
-        view.sdks_text = " ".join(sdks).lower()
-    except Exception:
-        logger.exception("[classify] SDK 信号抽取失败，按空处理")
+    if include_direct:
+        try:
+            sdks = _as_str_list(meta.get("sdks"))
+            view.sdks_text = " ".join(sdks).lower()
+        except Exception:
+            logger.exception("[classify] SDK 信号抽取失败，按空处理")
 
-    # 5) 支付关键字文本。
-    try:
-        kws = _as_str_list(meta.get("payment_keywords"))
-        view.payment_kw_text = " ".join(kws).lower()
-    except Exception:
-        logger.exception("[classify] 支付关键字信号抽取失败，按空处理")
+        # 5) 支付关键字文本。
+        try:
+            kws = _as_str_list(meta.get("payment_keywords"))
+            view.payment_kw_text = " ".join(kws).lower()
+        except Exception:
+            logger.exception("[classify] 支付关键字信号抽取失败，按空处理")
 
-    # 6) contacts kind 集合（meta["contacts"] 是 dict[kind, count]）。
-    try:
-        contacts = meta.get("contacts")
-        if isinstance(contacts, dict):
-            view.contact_kinds = {
-                str(k).lower() for k, v in contacts.items() if _truthy_count(v)
-            }
-    except Exception:
-        logger.exception("[classify] contacts 信号抽取失败，按空处理")
+        # 6) contacts kind 集合（meta["contacts"] 是 dict[kind, count]）。
+        try:
+            contacts = meta.get("contacts")
+            if isinstance(contacts, dict):
+                view.contact_kinds = {
+                    str(k).lower() for k, v in contacts.items() if _truthy_count(v)
+                }
+        except Exception:
+            logger.exception("[classify] contacts 信号抽取失败，按空处理")
 
-    # 7) 链上收款地址是否存在。
-    try:
-        view.crypto_present = bool(_as_str_list(meta.get("crypto_addresses")))
-    except Exception:
-        logger.exception("[classify] crypto_addresses 信号抽取失败，按空处理")
+        # 7) 链上收款地址是否存在。
+        try:
+            view.crypto_present = bool(_as_str_list(meta.get("crypto_addresses")))
+        except Exception:
+            logger.exception("[classify] crypto_addresses 信号抽取失败，按空处理")
 
     # 8) is_c2：report.leads 里有「建议调证的 DOMAIN/IP」即为 True。
     try:
         leads = getattr(report, "leads", None) or []
+        leads = [
+            lead
+            for lead in leads
+            if _lead_selected(
+                lead, include_direct=include_direct, derived_sources=derived_sources
+            )
+        ]
         view.c2_present = any(_lead_is_c2(lead) for lead in leads)
     except Exception:
         logger.exception("[classify] is_c2 信号抽取失败，按空处理")
@@ -323,7 +636,13 @@ def _collect_perms(meta: dict[str, Any]) -> set[str]:
     return perms
 
 
-def _build_corpus(report: "Report", meta: dict[str, Any]) -> str:
+def _build_corpus(
+    report: "Report",
+    meta: dict[str, Any],
+    *,
+    include_direct: bool = True,
+    derived_sources: frozenset[str] | None = None,
+) -> str:
     """拼文案语料（小写）：finding 标题/描述 + lead.value + version_name + 端点 value。
 
     全部来自 report 现成产出，绝不重新扫 dex。
@@ -331,10 +650,18 @@ def _build_corpus(report: "Report", meta: dict[str, Any]) -> str:
     parts: list[str] = []
 
     for finding in getattr(report, "findings", None) or []:
+        if not _finding_selected(
+            finding, include_direct=include_direct, derived_sources=derived_sources
+        ):
+            continue
         parts.append(str(getattr(finding, "title", "") or ""))
         parts.append(str(getattr(finding, "description", "") or ""))
 
     for lead in getattr(report, "leads", None) or []:
+        if not _lead_selected(
+            lead, include_direct=include_direct, derived_sources=derived_sources
+        ):
+            continue
         parts.append(str(getattr(lead, "value", "") or ""))
         parts.append(str(getattr(lead, "notes", "") or ""))
 
@@ -342,17 +669,33 @@ def _build_corpus(report: "Report", meta: dict[str, Any]) -> str:
     # meta["payment_keywords"]（规则名）、不再产 Lead，但其规则名仍是分类 text_any
     # （如投资理财/杀猪盘的 提现/充值/钱包）的有效文案信号源——并入语料，避免「砍弱 Lead」
     # 连带砍掉分类的文案信号导致漏判。
-    for kw in _as_str_list(meta.get("payment_keywords")):
-        parts.append(kw)
+    if include_direct:
+        for kw in _as_str_list(meta.get("payment_keywords")):
+            parts.append(kw)
 
-    vname = meta.get("version_name")
-    if isinstance(vname, str):
-        parts.append(vname)
-    aname = meta.get("uni_app_name")
-    if isinstance(aname, str):
-        parts.append(aname)
+        vname = meta.get("version_name")
+        if isinstance(vname, str):
+            parts.append(vname)
+        aname = meta.get("uni_app_name")
+        if isinstance(aname, str):
+            parts.append(aname)
+
+    if derived_sources is None or "derived-hermes" in derived_sources:
+        hermes = meta.get("hermes_analysis")
+        if isinstance(hermes, dict) and hermes.get("status") in _USABLE_DERIVED_STATUSES:
+            for cue in _as_str_list(hermes.get("feature_candidates")):
+                parts.append(cue)
+    if derived_sources is None or "derived-native" in derived_sources:
+        flutter = meta.get("flutter_analysis")
+        if isinstance(flutter, dict) and flutter.get("status") in _USABLE_DERIVED_STATUSES:
+            for term in _as_str_list(flutter.get("business_terms"))[:128]:
+                parts.append(term)
 
     for ep in getattr(report, "endpoints", None) or []:
+        if not _endpoint_selected(
+            ep, include_direct=include_direct, derived_sources=derived_sources
+        ):
+            continue
         parts.append(str(getattr(ep, "value", "") or ""))
 
     return " ".join(parts).lower()
@@ -363,18 +706,21 @@ def _build_corpus(report: "Report", meta: dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _score_rule(rule: _TypeRule, view: _SignalView) -> _Score:
+    """对单条类型规则累加所有命中信号。"""
+    sc = _Score(rule=rule)
+    for sig in rule.signals:
+        hit = _match_signal(sig, view)
+        if hit is not None:
+            hit.signal = sig
+            sc.score += hit.weight
+            sc.hits.append(hit)
+    return sc
+
+
 def _score_types(rules: list[_TypeRule], view: _SignalView) -> list[_Score]:
     """逐类型逐信号加权累计，返回每类型一个 _Score（含命中明细）。"""
-    scores: list[_Score] = []
-    for rule in rules:
-        sc = _Score(rule=rule)
-        for sig in rule.signals:
-            hit = _match_signal(sig, view)
-            if hit is not None:
-                sc.score += hit.weight
-                sc.hits.append(hit)
-        scores.append(sc)
-    return scores
+    return [_score_rule(rule, view) for rule in rules]
 
 
 def _match_signal(sig: _Signal, view: _SignalView) -> _Hit | None:
@@ -434,14 +780,21 @@ def _write_classification(
     *,
     calibrated: dict[str, Any] | None = None,
     engine: str = "app_types_yaml_fallback",
+    direct_supported: bool = True,
+    direct_score: float | None = None,
+    signal_rows: list[dict[str, Any]] | None = None,
+    derived_candidate: dict[str, Any] | None = None,
 ) -> None:
     """写 report.meta["app_classification"]（type/score/signals/runner_up/calibrated）。"""
+    resolved_signals = (
+        list(signal_rows)
+        if signal_rows is not None
+        else [{"desc": h.desc, "weight": h.weight, "source": h.source} for h in best.hits]
+    )
     payload: dict[str, Any] = {
         "type": best.rule.name,
         "score": round(best.score, 2),
-        "signals": [
-            {"desc": h.desc, "weight": h.weight, "source": h.source} for h in best.hits
-        ],
+        "signals": resolved_signals,
         "runner_up": _runner_up_brief(runner),
         "engine": engine,
         "heuristic_kind": "weak_yaml_rule_fallback"
@@ -454,6 +807,17 @@ def _write_classification(
     else:
         for key in ("engine", "heuristic_kind", "advisory_only"):
             payload.pop(key, None)
+    if not direct_supported:
+        payload["advisory_only"] = True
+        payload["derived_only"] = True
+        payload["qualification"] = "review_only"
+        payload["direct_score"] = round(direct_score if direct_score is not None else 0.0, 2)
+        payload["evidence_sources"] = _collect_derived_sources(resolved_signals)
+        payload["note"] = _DERIVED_CLASSIFY_NOTE
+    elif direct_score is not None and round(direct_score, 2) < round(best.score, 2):
+        payload["direct_score"] = round(direct_score, 2)
+    if derived_candidate is not None:
+        payload["derived_candidate"] = derived_candidate
     report.meta["app_classification"] = payload
 
 
@@ -465,13 +829,16 @@ def _write_undetermined(
     runner: _Score | None = None,
     calibrated: dict[str, Any] | None = None,
     engine: str = "app_types_yaml_fallback",
+    signal_rows: list[dict[str, Any]] | None = None,
+    direct_score: float | None = None,
 ) -> None:
     """证据不足或安全闸阻断 → 显式标「未定」，**不产硬判 Lead**。"""
-    signals = (
-        [{"desc": h.desc, "weight": h.weight, "source": h.source} for h in best.hits]
-        if best is not None
-        else []
-    )
+    if signal_rows is not None:
+        signals = list(signal_rows)
+    elif best is not None:
+        signals = [{"desc": h.desc, "weight": h.weight, "source": h.source} for h in best.hits]
+    else:
+        signals = []
     payload: dict[str, Any] = {
         "type": "未定",
         "score": round(best.score, 2) if best is not None else 0.0,
@@ -489,6 +856,16 @@ def _write_undetermined(
     else:
         for key in ("engine", "heuristic_kind", "advisory_only"):
             payload.pop(key, None)
+    derived_sources = _collect_derived_sources(signals)
+    if derived_sources:
+        resolved_direct = round(direct_score if direct_score is not None else 0.0, 2)
+        payload["advisory_only"] = True
+        payload["qualification"] = "review_only"
+        payload["direct_score"] = resolved_direct
+        payload["evidence_sources"] = derived_sources
+        if resolved_direct <= 0.0:
+            payload["derived_only"] = True
+            payload["note"] = _DERIVED_CLASSIFY_NOTE
     report.meta["app_classification"] = payload
 
 
@@ -499,7 +876,13 @@ def _runner_up_brief(runner: _Score | None) -> dict[str, Any] | None:
     return {"type": runner.rule.name, "score": round(runner.score, 2)}
 
 
-def _append_investigation_lead(report: "Report", best: _Score) -> None:
+def _append_investigation_lead(
+    report: "Report",
+    best: _Score,
+    *,
+    source_refs: list[Evidence] | None = None,
+    direct_supported: bool = True,
+) -> None:
     """据类型追加针对性调证 Lead（CONFIG_KEY，带 where_to_request + evidence_to_obtain）。
 
     ★ 这是本模块的核心交付：不只打标签，而是产出「该向谁调什么证据」的可落地线索。
@@ -512,18 +895,10 @@ def _append_investigation_lead(report: "Report", best: _Score) -> None:
     if hits_desc:
         notes = f"{notes}（命中信号：{hits_desc}）" if notes else f"命中信号：{hits_desc}"
 
-    lead = Lead(
-        category=LeadCategory.CONFIG_KEY,
-        value=f"{_LEAD_VALUE_PREFIX}：{best.rule.name}",
-        subject=f"涉诈 App 类型：{best.rule.name}",
-        where_to_request=inv.where_to_request,
-        evidence_to_obtain=list(inv.evidence_to_obtain),
-        notes=notes,
-        advice="建议调证",
-        # 分类结论是本案现有分析信号的聚合推导，不是批次参考。
-        # 显式保留每条命中及其来源，使 report round-trip 后的 scope
-        # 闸不会把一个正常 producer 产出的调证 Lead 当成 legacy 无证据。
-        source_refs=[
+    resolved_refs = (
+        list(source_refs)
+        if source_refs is not None
+        else [
             Evidence(
                 source="analysis-derived",
                 location=hit.source,
@@ -531,8 +906,26 @@ def _append_investigation_lead(report: "Report", best: _Score) -> None:
                 scope=EvidenceScope.CASE_EVIDENCE,
             )
             for hit in best.hits
-        ],
+        ]
     )
+    lead = Lead(
+        category=LeadCategory.CONFIG_KEY,
+        value=f"{_LEAD_VALUE_PREFIX}：{best.rule.name}",
+        subject=f"涉诈 App 类型：{best.rule.name}",
+        where_to_request=inv.where_to_request,
+        evidence_to_obtain=list(inv.evidence_to_obtain),
+        notes=notes,
+        advice=ADVICE_INVESTIGATE,
+        # 分类结论是本案现有分析信号的聚合推导，不是批次参考。
+        # 显式保留每条命中及其来源，使 report round-trip 后的 scope
+        # 闸不会把一个正常 producer 产出的调证 Lead 当成 legacy 无证据。
+        source_refs=resolved_refs,
+    )
+    if not direct_supported:
+        lead.confidence = Confidence.LOW
+        lead.advice = ADVICE_REVIEW
+        lead.base_advice = ADVICE_REVIEW
+        apply_downgrade(lead, DOWNGRADE_EVIDENCE_SCOPE, _DERIVED_CLASSIFY_NOTE)
     report.leads.append(lead)
 
 

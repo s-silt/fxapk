@@ -233,6 +233,10 @@ def _config_from_request(value: object) -> AnalysisConfig:
         or type(value.get("flutter_timeout")) is not int
         or not 1 <= value.get("flutter_timeout", 0) <= 1800
         or (value.get("flutter_toolchain") is not None and not isinstance(value.get("flutter_toolchain"), str))
+        or not isinstance(value.get("hermes"), str)
+        or value.get("hermes") not in {"auto", "off", "required"}
+        or type(value.get("hermes_timeout")) is not int
+        or not 1 <= value.get("hermes_timeout", 0) <= 300
         or (
             value.get("web_supplement") is not None
             and not isinstance(value.get("web_supplement"), str)

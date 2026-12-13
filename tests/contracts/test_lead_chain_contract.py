@@ -54,6 +54,7 @@ def test_every_lead_production_path_runs_all_four_steps() -> None:
 #: 进出口的 Lead 路径」的显式确认。
 _KNOWN_PATHS = {
     ("fxapk/core/pipeline.py", "_stage_build_leads"),      # 静态主链
+    ("fxapk/core/pipeline.py", "reconcile_hermes_identity_mismatch"),  # Hermes 身份失配重建链
     ("fxapk/dynamic/merge.py", "_build_runtime_leads"),    # 动态回灌
     ("fxapk/cli.py", "_merge_config_probe_into_report"),   # config-probe 跨轮回灌
     ("fxapk/core/web_supplement_runtime.py", "apply_verified"),  # 动态网页补采回灌

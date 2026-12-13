@@ -524,8 +524,36 @@ _DOMAIN_RE = re.compile(
 )
 
 
+def _rule_noise_hosts() -> frozenset[str]:
+    """读 ``rules/endpoints.yaml`` 的 ``noise_hosts``（公开框架/命名空间/文档站域名）。
+
+    复用仓库既有规则目录而非在生产代码加行内豁免；仅接收纯小写条目（不折叠大小写），
+    读不到时退化为空集（方向为多报，安全）。
+    """
+    try:
+        from fxapk.core.registry import load_rules
+
+        data = load_rules("endpoints")
+        values = data.get("noise_hosts") if isinstance(data, dict) else None
+        if not isinstance(values, list):
+            return frozenset()
+        return frozenset(
+            v.strip().rstrip(".")
+            for v in values
+            if isinstance(v, str)
+            and v.strip()
+            and v.strip() == v.strip().lower()
+        )
+    except Exception:  # noqa: BLE001 — 护栏读不到规则也要能跑（退化为多报，不静默漏）
+        logger.warning("[leakscan] 读不到 rules/endpoints.yaml 的 noise_hosts，框架文档域名将被误报")
+        return frozenset()
+
+
+_RULE_NOISE_HOSTS: frozenset[str] = _rule_noise_hosts()
+
+
 def _domain_allowed(domain: str) -> bool:
-    if domain in ALLOWED_DOMAINS:
+    if domain in ALLOWED_DOMAINS or domain in _RULE_NOISE_HOSTS:
         return True
     return domain.endswith(ALLOWED_DOMAIN_SUFFIXES)
 

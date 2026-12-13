@@ -57,6 +57,12 @@ noise_hosts:
   - "rfc-editor.org"
   - "unicode.org"
   - "www.unicode.org"
+  - "reactjs.org"
+  - "reactnative.dev"
+  - "react.dev"
+  - "fb.me"
+  - "npmjs.org"
+  - "developer.mozilla.org"
   - "localhost"
 
 # ---- 噪音子串（命名空间 URI / 资源标识里常见，整段 URL 含之即丢弃）----
