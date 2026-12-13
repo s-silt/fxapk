@@ -446,6 +446,13 @@ def test_har_length_first_gap_preserves_material_and_budget(
     limited = fetch_intake.decode_same_archive_configs(archive, sha, manifest, {})["items"]
     assert limited[:-1] == rows[:-1]
     assert limited[-1]["reason_codes"] == ["config_blob_byte_budget"]
+    assert limited[-1]["material"]["received_bytes"] is None
+    # 剩一字节时，编码长度仍合规，但解出的两字节正文超限。
+    monkeypatch.setattr(fetch_intake, "MAX_CONFIG_TOTAL_BYTES", 2 * (len(entries) - 1) + 1)
+    measured = fetch_intake.decode_same_archive_configs(archive, sha, manifest, {})["items"]
+    assert measured[:-1] == rows[:-1]
+    expected = limited[-1]
+    assert measured[-1] == {**expected, "material": {**expected["material"], "received_bytes": 2}}
 
 
 def test_offline_intake_decodes_verified_same_archive_har_and_rejects_truncated_entry(
@@ -530,6 +537,9 @@ def test_offline_intake_decodes_verified_same_archive_har_and_rejects_truncated_
     assert entry0["runtime_observed"] is False
     assert entry1["state"] == "not_run"
     assert entry1["reason_codes"] == ["config_blob_incomplete"]
+    assert entry1["material"]["complete"] is False
+    assert entry1["material"]["received_bytes"] is None
+    assert "derived_body_sha256" not in entry1
     assert "SECRET_SIG" not in json.dumps(results, ensure_ascii=False)
     assert _KEY not in json.dumps(results, ensure_ascii=False)
 
