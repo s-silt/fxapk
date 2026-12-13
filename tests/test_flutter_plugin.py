@@ -707,3 +707,1181 @@ def test_index_rejects_callsite_outside_function_range(flutter, tmp_path):
     assert post["calls"][0]["verified"] == 0
     upload = flutter.index.query(root, symbol="UploadService.uploadContacts")["matches"][0]
     assert upload["calls"][0]["verified"] == 1
+
+
+def _synthetic_aot_apk(tmp_path: Path, name: str, strings: list[tuple[bytes, bool]], *, include_arm64: bool = True) -> tuple[Path, str]:
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    apk = tmp_path / name
+    with zipfile.ZipFile(apk, "w", compression=zipfile.ZIP_STORED) as z:
+        if include_arm64:
+            z.writestr("lib/arm64-v8a/libapp.so", _build_multi_string_elf(strings))
+            z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+        else:
+            z.writestr("lib/armeabi-v7a/libapp.so", b"\x7fELF")
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    return apk, hashlib.sha256(apk.read_bytes()).hexdigest()
+
+
+def test_docker_free_auto_fallback_extracts_static_candidates_and_hides_terms_in_digest(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    from fxapk.core import pipeline
+    from fxapk.core.admission import evaluate_evidence
+    from fxapk.core.models import evidence_source_is_direct, has_case_evidence
+    from fxapk.report.digest import build_digest
+    from fxapk.report.json import to_dict
+
+    apk, apk_sha = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-aot-auto.apk",
+        [
+            (b"https://api.portal-alpha.test/v1/recharge", False),
+            ("账户充值管理".encode("utf-16-le"), True),
+            ("返回".encode("utf-16-le"), True),  # Flutter tooltip filtered
+        ],
+    )
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    _stub_pipeline(monkeypatch, flutter.plugin.FlutterPlugin())
+    fake_ctx.apk_path = str(apk)
+    fake_ctx.sample_sha256 = apk_sha
+
+    report = pipeline.run(fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out")))
+    fa = report.meta["flutter_analysis"]
+    assert fa["status"] == "partial"
+    assert fa["mode"] == "aot_static_only"
+    assert fa["reason"] == "toolchain_not_configured_aot_static_fallback"
+    assert fa["runtime_observed"] is False
+    assert fa["extracted_url_count"] == 1
+    assert fa["business_term_count"] == 1
+    assert fa["business_terms"] == ["账户充值管理"]
+    assert fa["aot_unicode"]["status"] == "partial"
+
+    statuses = {row["name"]: row["status"] for row in report.analyzer_status}
+    assert statuses["flutter"] == "ran"
+
+    ep = next(e for e in report.endpoints if e.value == "https://api.portal-alpha.test/v1/recharge")
+    ev = ep.evidences[0]
+    assert ev.source == "derived-native"
+    assert ev.location.startswith("lib/arm64-v8a/libapp.so@0x")
+    assert "#str0:latin1+c0" in ev.location
+    assert ev.locator["member"] == "lib/arm64-v8a/libapp.so"
+    assert ev.locator["string_index"] == 0
+    assert ev.locator["encoding"] == "latin1"
+    assert ev.structure_status == "parsed"
+    assert ev.reference_status == "static_literal"
+    assert ev.reachability == "unknown"
+    assert ev.provenance["producer"] == "fxapk-flutter"
+    assert ev.provenance["mode"] == "aot_static_only"
+    assert ev.provenance["basis"] == "derived_static"
+    assert ev.provenance["runtime_observed"] is False
+    assert ev.provenance["apk_sha256"] == apk_sha
+    assert evidence_source_is_direct(ev.source) is False
+    assert has_case_evidence(ep.evidences) is False
+    assert evaluate_evidence(ev, "closure_candidate").state == "review"
+
+    # Digest must NEVER leak raw business_terms
+    digest = build_digest(to_dict(report))
+    assert "账户充值管理" not in json.dumps(digest["flutter_analysis"], ensure_ascii=False)
+    assert digest["flutter_analysis"]["status"] == "partial"
+    assert digest["flutter_analysis"]["runtime_observed"] is False
+
+    # Corpus view includes flutter_analysis.business_terms for downstream classification
+    from fxapk.analyzers.classify import _build_corpus
+    assert "账户充值管理" in _build_corpus(report, report.meta)
+
+
+def test_docker_free_fallback_arm64_absent_and_identity_mismatch(flutter, tmp_path, monkeypatch):
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    plugin = flutter.plugin.FlutterPlugin()
+
+    apk32, sha32 = _synthetic_aot_apk(tmp_path, "flutter-32bit.apk", [], include_arm64=False)
+    res32 = plugin.run_static({
+        "apk": str(apk32),
+        "out_dir": str(tmp_path / "out32"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": sha32,
+    })
+    assert res32["metadata"]["status"] == "unavailable"
+    assert res32["metadata"]["mode"] == "aot_static_only"
+    assert res32["metadata"]["reason"] == "arm64_libapp_not_present"
+    assert res32["metadata"]["runtime_observed"] is False
+    assert res32["endpoints"] == []
+    assert res32["metadata"]["business_terms"] == []
+
+    # Mixed-ABI APK (arm64 libapp.so + x86 libflutter.so, missing arm64 libflutter.so) MUST fail closed
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    mixed_apk = tmp_path / "flutter-mixed-abi.apk"
+    with zipfile.ZipFile(mixed_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr(
+            "lib/arm64-v8a/libapp.so",
+            _build_multi_string_elf([(b"https://api.portal-alpha.test/v1/mixed", False)]),
+        )
+        z.writestr("lib/x86/libflutter.so", elf_bytes())
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    mixed_sha = hashlib.sha256(mixed_apk.read_bytes()).hexdigest()
+    res_mixed = plugin.run_static({
+        "apk": str(mixed_apk),
+        "out_dir": str(tmp_path / "out-mixed"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": mixed_sha,
+    })
+    assert res_mixed["metadata"]["status"] == "unavailable"
+    assert res_mixed["metadata"]["reason"] == "arm64_flutter_engine_missing"
+    assert res_mixed["endpoints"] == []
+    assert res_mixed["metadata"]["business_terms"] == []
+
+    # Wrong SHA-256 MUST fail closed
+    mismatch = plugin.run_static({
+        "apk": str(apk32),
+        "out_dir": str(tmp_path / "out-bad"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": "0" * 64,
+    })
+    assert mismatch["metadata"]["status"] == "failed"
+    assert mismatch["metadata"]["reason"] == "apk_identity_mismatch"
+    assert mismatch["endpoints"] == []
+
+
+def test_required_mode_still_fails_without_blutter_toolchain(flutter, fake_ctx, tmp_path, monkeypatch):
+    from fxapk.analyzers.classify import _build_corpus
+    from fxapk.core import pipeline
+    from fxapk.core.models import Endpoint, Evidence
+
+    apk, apk_sha = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-required.apk",
+        [
+            (b"https://api.portal-alpha.test/v1/ping", False),
+            ("个人借款额度".encode("utf-16-le"), True),
+        ],
+    )
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    _stub_pipeline(monkeypatch, flutter.plugin.FlutterPlugin())
+    fake_ctx.apk_path = str(apk)
+    fake_ctx.sample_sha256 = apk_sha
+
+    report = pipeline.run(fake_ctx, AnalysisConfig(online=False, flutter="required", out_dir=str(tmp_path / "out")))
+    assert report.meta["flutter_analysis"]["status"] == "partial"
+    assert report.meta["flutter_analysis"]["admitted"] is False
+    # Rejected required-mode fallback MUST strip business_terms so classifier cannot ingest them
+    assert "business_terms" not in report.meta["flutter_analysis"]
+    assert "个人借款额度" not in _build_corpus(report, report.meta)
+    statuses = {row["name"]: row["status"] for row in report.analyzer_status}
+    assert statuses["flutter"] == "error"
+    assert report.endpoints == []
+    assert report.analysis_status == "partial"
+
+    # Even with a direct /loan/apply URL, stripped required-mode terms MUST NOT push into classification
+    report.endpoints.append(
+        Endpoint(
+            value="https://api.example.test/loan/apply",
+            kind="url",
+            evidences=[Evidence(source="dex", location="classes.dex")],
+        )
+    )
+    from fxapk.analyzers.classify import classify_app
+
+    classify_app(report)
+    assert report.meta["app_classification"]["type"] == "未定"
+
+
+def test_benign_flutter_app_has_zero_primary_and_zero_review_false_positives(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    from fxapk.core import pipeline
+    from fxapk.core.sideload_correlator import assess_sideload
+    from fxapk.report.json import to_dict
+
+    apk, apk_sha = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-benign-notes.apk",
+        [
+            (b"https://api.notes-app.example.com/v1/sync", False),
+            ("我的云端笔记本".encode("utf-16-le"), True),
+            ("天气预报查询".encode("utf-16-le"), True),
+            ("个人资料设置".encode("utf-16-le"), True),
+        ],
+    )
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    _stub_pipeline(monkeypatch, flutter.plugin.FlutterPlugin())
+    fake_ctx.apk_path = str(apk)
+    fake_ctx.sample_sha256 = apk_sha
+
+    report = pipeline.run(fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out")))
+    assert report.meta["flutter_analysis"]["status"] == "partial"
+    assert report.meta["app_classification"]["type"] == "未定"
+
+    apk_report = to_dict(report)
+    web_report = {
+        "analysis_status": "complete",
+        "meta": {"web_sideload_surface": {}},
+        "endpoints": [{"kind": "url", "value": "https://notes-app.example.com/download"}],
+        "findings": [],
+        "leads": [],
+    }
+    assessment = assess_sideload(web_report=web_report, apk_report=apk_report)
+    assert assessment["primary"]["triggered"] is False
+    assert assessment["review"]["triggered"] is False
+
+
+def test_classify_app_quarantines_derived_only_flutter_lead_and_ignores_failed_status():
+    from fxapk.analyzers.classify import _build_corpus, classify_app
+    from fxapk.core.leads import quarantine_reference_only_leads
+    from fxapk.core.models import (
+        ADVICE_INVESTIGATE,
+        ADVICE_REVIEW,
+        DOWNGRADE_EVIDENCE_SCOPE,
+        Confidence,
+        Endpoint,
+        Evidence,
+        Report,
+        has_case_evidence,
+    )
+
+    # (a) Failed flutter_analysis status MUST NOT feed business_terms into corpus.
+    failed_report = Report(
+        package_name="com.example.failed.flutter",
+        meta={"flutter_analysis": {"status": "failed", "business_terms": ["个人借款额度"]}},
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    assert "个人借款额度" not in _build_corpus(failed_report, failed_report.meta)
+
+    # (b) Threshold crossed ONLY via derived-native endpoint + flutter_analysis.business_terms
+    #     MUST be quarantined as ADVICE_REVIEW / LOW / DOWNGRADE_EVIDENCE_SCOPE.
+    derived_report = Report(
+        package_name="com.example.derived.flutter",
+        meta={"flutter_analysis": {"status": "partial", "business_terms": ["个人借款额度"]}},
+        leads=[],
+        endpoints=[
+            Endpoint(
+                value="https://api.example.test/loan/apply",
+                kind="url",
+                evidences=[Evidence(source="derived-native", location="lib/arm64-v8a/libapp.so")],
+            )
+        ],
+        findings=[],
+        analyzer_status=[],
+    )
+    classify_app(derived_report)
+    quarantine_reference_only_leads(derived_report.leads, derived_report.endpoints)
+    assert len(derived_report.leads) == 1
+    lead = derived_report.leads[0]
+    assert lead.advice == ADVICE_REVIEW
+    assert lead.confidence is Confidence.LOW
+    assert DOWNGRADE_EVIDENCE_SCOPE in lead.downgrades
+    assert has_case_evidence(lead.source_refs) is False
+
+    # (c) Direct case evidence meeting threshold independently remains ADVICE_INVESTIGATE.
+    direct_report = Report(
+        package_name="com.example.direct.flutter",
+        meta={
+            "dangerous_matched": ["READ_CONTACTS", "READ_SMS"],
+            "flutter_analysis": {"status": "partial", "business_terms": ["个人借款额度"]},
+        },
+        leads=[],
+        endpoints=[
+            Endpoint(
+                value="https://api.example.test/loan/apply",
+                kind="url",
+                evidences=[Evidence(source="dex", location="classes.dex")],
+            )
+        ],
+        findings=[],
+        analyzer_status=[],
+    )
+    classify_app(direct_report)
+    assert len(direct_report.leads) == 1
+    direct_lead = direct_report.leads[0]
+    assert direct_lead.advice == ADVICE_INVESTIGATE
+    assert has_case_evidence(direct_lead.source_refs) is True
+
+
+def test_fallback_propagates_unavailable_cleartext_decompression_and_older_core(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    import builtins
+    import zlib
+    from fxapk.core import pipeline
+    from fxapk.report.digest import build_digest
+    from fxapk.report.json import to_dict
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    plugin = flutter.plugin.FlutterPlugin()
+
+    # (a) Cleartext flag: http:// and ws:// MUST set is_cleartext=True; https:// and wss:// False.
+    apk_clear, sha_clear = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-cleartext.apk",
+        [
+            (b"http://203.0.113.10/plain", False),
+            (b"ws://198.51.100.20/sock", False),
+            (b"https://api.example.test/tls", False),
+            (b"wss://api.example.test/wss", False),
+        ],
+    )
+    res_clear = plugin.run_static({
+        "apk": str(apk_clear),
+        "out_dir": str(tmp_path / "out-clear"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": sha_clear,
+    })
+    by_url = {ep.value: ep for ep in res_clear["endpoints"]}
+    assert by_url["http://203.0.113.10/plain"].is_cleartext is True
+    assert by_url["ws://198.51.100.20/sock"].is_cleartext is True
+    assert by_url["https://api.example.test/tls"].is_cleartext is False
+    assert by_url["wss://api.example.test/wss"].is_cleartext is False
+
+    # (b) Unavailable AOT extraction (unverified snapshot hash) MUST return status="unavailable",
+    #     degrade pipeline analysis_status to "partial", and expose failure reason in digest.
+    bad_snap_apk = tmp_path / "flutter-bad-snap.apk"
+    with zipfile.ZipFile(bad_snap_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr(
+            "lib/arm64-v8a/libapp.so",
+            _build_multi_string_elf([(b"https://api.example.test/v1", False)], snapshot=b"deadbeef" * 4),
+        )
+        z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    bad_snap_sha = hashlib.sha256(bad_snap_apk.read_bytes()).hexdigest()
+    _stub_pipeline(monkeypatch, plugin)
+    fake_ctx.apk_path = str(bad_snap_apk)
+    fake_ctx.sample_sha256 = bad_snap_sha
+    report = pipeline.run(fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-bad-snap")))
+    assert report.meta["flutter_analysis"]["status"] == "unavailable"
+    assert report.meta["flutter_analysis"]["reason"] == "unsupported_snapshot"
+    statuses = {row["name"]: row["status"] for row in report.analyzer_status}
+    assert statuses["flutter"] == "error"
+    assert report.analysis_status == "partial"
+    assert report.completeness < 1.0
+    digest = build_digest(to_dict(report))
+    assert digest["flutter_analysis"]["status"] == "unavailable"
+    assert digest["flutter_analysis"]["reason"] == "unsupported_snapshot"
+
+    # (c) Decompression error (zlib.error) reading libapp.so MUST return stable archive_decode_failed receipt.
+    with monkeypatch.context() as mp:
+        def _boom_read(self, name, cap):
+            raise zlib.error("corrupt deflate stream")
+
+        mp.setattr(flutter.plugin._StreamingApkZip, "read", _boom_read)
+        res_zlib = plugin.run_static({
+            "apk": str(apk_clear),
+            "out_dir": str(tmp_path / "out-zlib"),
+            "toolchain": None,
+            "timeout": 60,
+            "expected_apk_sha256": sha_clear,
+        })
+    assert res_zlib["metadata"]["status"] == "unavailable"
+    assert res_zlib["metadata"]["reason"] == "archive_decode_failed"
+    assert res_zlib["endpoints"] == []
+    assert res_zlib["metadata"]["business_terms"] == []
+
+    # (d) Older core lacking evidence_archive MUST return explicit unsupported_core without breaking plugin import.
+    real_import = builtins.__import__
+    with monkeypatch.context() as mp:
+        def _no_evidence_archive(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "fxapk.core.evidence_archive":
+                raise ImportError("missing on older core")
+            return real_import(name, globals, locals, fromlist, level)
+
+        mp.setattr(builtins, "__import__", _no_evidence_archive)
+        res_old = plugin.run_static({
+            "apk": str(apk_clear),
+            "out_dir": str(tmp_path / "out-old"),
+            "toolchain": None,
+            "timeout": 60,
+            "expected_apk_sha256": sha_clear,
+        })
+    assert res_old["metadata"]["status"] == "unavailable"
+    assert res_old["metadata"]["reason"] == "unsupported_core"
+    assert res_old["endpoints"] == []
+
+
+def test_fallback_validates_arm64_flutter_engine_elf_and_streams_large_apk_under_16mb(
+    flutter, tmp_path, monkeypatch
+):
+    import tracemalloc
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    plugin = flutter.plugin.FlutterPlugin()
+    valid_libapp = _build_multi_string_elf([(b"https://api.portal-alpha.test/v1/stream", False)])
+
+    # (a) 0-byte libflutter.so MUST fail closed as arm64_flutter_engine_invalid.
+    zero_engine_apk = tmp_path / "flutter-zero-engine.apk"
+    with zipfile.ZipFile(zero_engine_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", b"")
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    res_zero = plugin.run_static({
+        "apk": str(zero_engine_apk),
+        "out_dir": str(tmp_path / "out-zero"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(zero_engine_apk.read_bytes()).hexdigest(),
+    })
+    assert res_zero["metadata"]["status"] == "unavailable"
+    assert res_zero["metadata"]["reason"] == "arm64_flutter_engine_invalid"
+    assert res_zero["endpoints"] == [] and res_zero["metadata"]["business_terms"] == []
+
+    # (b) x86-64 ELF renamed into lib/arm64-v8a/libflutter.so MUST fail closed.
+    x86_64_elf = bytearray(elf_bytes())
+    struct.pack_into("<H", x86_64_elf, 18, 62)  # EM_X86_64 instead of EM_AARCH64 (183)
+    wrong_arch_apk = tmp_path / "flutter-x86-64-engine.apk"
+    with zipfile.ZipFile(wrong_arch_apk, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", bytes(x86_64_elf))
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    res_wrong = plugin.run_static({
+        "apk": str(wrong_arch_apk),
+        "out_dir": str(tmp_path / "out-wrong-arch"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(wrong_arch_apk.read_bytes()).hexdigest(),
+    })
+    assert res_wrong["metadata"]["status"] == "unavailable"
+    assert res_wrong["metadata"]["reason"] == "arm64_flutter_engine_invalid"
+    assert res_wrong["endpoints"] == [] and res_wrong["metadata"]["business_terms"] == []
+
+    # (c) 32 MiB APK with tiny Flutter libs MUST stream without full-APK buffering (peak < 16 MiB).
+    big_apk = tmp_path / "flutter-32mb-stream.apk"
+    pad_chunk = b"P" * (1024 * 1024)
+    with zipfile.ZipFile(big_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        with z.open("assets/padding.bin", "w") as dst:
+            for _ in range(32):
+                dst.write(pad_chunk)
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    big_hasher = hashlib.sha256()
+    with big_apk.open("rb") as fh:
+        for block in iter(lambda: fh.read(256 * 1024), b""):
+            big_hasher.update(block)
+    big_sha = big_hasher.hexdigest()
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        res_big = plugin.run_static({
+            "apk": str(big_apk),
+            "out_dir": str(tmp_path / "out-big"),
+            "toolchain": None,
+            "timeout": 60,
+            "expected_apk_sha256": big_sha,
+        })
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert res_big["metadata"]["status"] == "partial"
+    assert [ep.value for ep in res_big["endpoints"]] == ["https://api.portal-alpha.test/v1/stream"]
+    assert peak_bytes < 16 * 1024 * 1024, f"Expected streaming peak < 16 MiB, got {peak_bytes / (1024 * 1024):.2f} MiB"
+
+    # (d) Mid-read chunk tampering after Pass-1 SHA-256 verification MUST fail closed as apk_input_changed.
+    real_load_chunk = flutter.plugin._VerifiedChunkStream._load_chunk
+
+    def _tampered_chunk(self, idx):
+        self._chunk_digests[idx] = b"\x00" * 32
+        return real_load_chunk(self, idx)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(flutter.plugin._VerifiedChunkStream, "_load_chunk", _tampered_chunk)
+        res_tamper = plugin.run_static({
+            "apk": str(big_apk),
+            "out_dir": str(tmp_path / "out-tamper"),
+            "toolchain": None,
+            "timeout": 60,
+            "expected_apk_sha256": big_sha,
+        })
+    assert res_tamper["metadata"]["status"] == "failed"
+    assert res_tamper["metadata"]["reason"] == "apk_input_changed"
+    assert res_tamper["endpoints"] == []
+
+
+def test_blutter_cache_invalidates_when_aot_unicode_grammar_version_changes(
+    flutter, prepared, tmp_path, monkeypatch
+):
+    aot_mod = importlib.import_module("fxapk_flutter.aot_unicode")
+    first = flutter.runtime.analyze(prepared.apks[0], tmp_path / "v1", prepared.config)
+    assert not first["cache_hit"] and len(prepared.executions) == 1
+
+    # Same grammar version hits cache
+    second = flutter.runtime.analyze(prepared.apks[0], tmp_path / "v1-hit", prepared.config)
+    assert second["cache_hit"] and second["cache_key"] == first["cache_key"]
+    assert len(prepared.executions) == 1
+
+    # Bumping AOT_UNICODE_GRAMMAR_VERSION MUST invalidate cache key and recompute coverage
+    monkeypatch.setattr(aot_mod, "AOT_UNICODE_GRAMMAR_VERSION", "aot-unicode/999")
+    third = flutter.runtime.analyze(prepared.apks[0], tmp_path / "v2", prepared.config)
+    assert not third["cache_hit"] and third["cache_key"] != first["cache_key"]
+    assert len(prepared.executions) == 2
+
+
+def test_round3_engine_elf_crc_zip64_empty_zip_single_buffer_evidence_id_and_partial_gate(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    import tracemalloc
+    from fxapk.analyzers.classify import _build_corpus
+    from fxapk.core import pipeline
+    from fxapk.core.models import Endpoint, Evidence
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    plugin = flutter.plugin.FlutterPlugin()
+    valid_libapp = _build_multi_string_elf([
+        (b"https://first.example.test/v1", False),
+        ("https://second.example.test/v2，https://third.example.test/v3".encode("utf-16-le"), True),
+    ])
+
+    # (7a) Truncated 64-byte ELF declaring phdr beyond EOF MUST fail closed.
+    truncated_engine = elf_bytes()[:64]
+    trunc_apk = tmp_path / "flutter-trunc-engine.apk"
+    with zipfile.ZipFile(trunc_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", truncated_engine)
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    res_trunc = plugin.run_static({
+        "apk": str(trunc_apk),
+        "out_dir": str(tmp_path / "out-trunc"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(trunc_apk.read_bytes()).hexdigest(),
+    })
+    assert res_trunc["metadata"]["status"] == "unavailable"
+    assert res_trunc["metadata"]["reason"] == "arm64_flutter_engine_invalid"
+    assert res_trunc["endpoints"] == []
+
+    # (7b) ET_EXEC (non-shared-object) engine MUST fail closed.
+    exec_engine = bytearray(elf_bytes())
+    struct.pack_into("<H", exec_engine, 16, 2)  # ET_EXEC instead of ET_DYN (3)
+    exec_apk = tmp_path / "flutter-exec-engine.apk"
+    with zipfile.ZipFile(exec_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", bytes(exec_engine))
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    res_exec = plugin.run_static({
+        "apk": str(exec_apk),
+        "out_dir": str(tmp_path / "out-exec"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(exec_apk.read_bytes()).hexdigest(),
+    })
+    assert res_exec["metadata"]["status"] == "unavailable"
+    assert res_exec["metadata"]["reason"] == "arm64_flutter_engine_invalid"
+    assert res_exec["endpoints"] == []
+
+    # (7c) Engine with bad ZIP CRC (stored) MUST fail closed during full streaming CRC verification.
+    bad_crc_apk = tmp_path / "flutter-bad-engine-crc.apk"
+    with zipfile.ZipFile(bad_crc_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    raw_bad = bytearray(bad_crc_apk.read_bytes())
+    with zipfile.ZipFile(bad_crc_apk, "r") as z:
+        eng_info = z.getinfo("lib/arm64-v8a/libflutter.so")
+        # Flip one byte inside libflutter.so payload past the 64-byte ELF header (keeping header valid!).
+        payload_start = eng_info.header_offset + 30 + len(eng_info.filename.encode("utf-8"))
+        raw_bad[payload_start + 128] ^= 0xFF
+    bad_crc_apk.write_bytes(bytes(raw_bad))
+    res_crc = plugin.run_static({
+        "apk": str(bad_crc_apk),
+        "out_dir": str(tmp_path / "out-crc"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(bad_crc_apk.read_bytes()).hexdigest(),
+    })
+    assert res_crc["metadata"]["status"] == "unavailable"
+    assert res_crc["metadata"]["reason"] == "apk_zip_crc_mismatch"
+    assert res_crc["endpoints"] == []
+
+    # (8) Conflicting ZIP64 locator + non-sentinel classic EOCD MUST fail closed at preflight.
+    base_zip = tmp_path / "zip64-conflict.apk"
+    with zipfile.ZipFile(base_zip, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    orig = base_zip.read_bytes()
+    eocd_pos = orig.rfind(b"PK\x05\x06")
+    _, disk, cd_disk, dcnt, cnt, cd_size, cd_off, cmt = struct.unpack_from("<4s4H2LH", orig, eocd_pos)
+    # Build a ZIP64 EOCD record claiming a conflicting huge count (999) + ZIP64 locator right before classic EOCD.
+    z64_off = eocd_pos
+    z64_eocd = struct.pack("<4sQ2H2L4Q", b"PK\x06\x06", 44, 45, 45, 0, 0, 999, 999, cd_size, cd_off)
+    z64_loc = struct.pack("<4sLQL", b"PK\x06\x07", 0, z64_off, 1)
+    classic_eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", disk, cd_disk, dcnt, cnt, cd_size, cd_off, cmt)
+    conflict_bytes = orig[:eocd_pos] + z64_eocd + z64_loc + classic_eocd
+    base_zip.write_bytes(conflict_bytes)
+    res_z64 = plugin.run_static({
+        "apk": str(base_zip),
+        "out_dir": str(tmp_path / "out-z64"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(conflict_bytes).hexdigest(),
+    })
+    assert res_z64["metadata"]["status"] == "failed"
+    assert res_z64["metadata"]["reason"] == "archive_directory_invalid"
+    assert res_z64["endpoints"] == []
+
+    # (13) Valid 22-byte empty ZIP MUST return structured arm64_libapp_not_present (never uncaught ValueError).
+    empty_zip = tmp_path / "empty.apk"
+    empty_bytes = b"PK\x05\x06" + b"\x00" * 18
+    empty_zip.write_bytes(empty_bytes)
+    res_empty = plugin.run_static({
+        "apk": str(empty_zip),
+        "out_dir": str(tmp_path / "out-empty"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(empty_bytes).hexdigest(),
+    })
+    assert res_empty["metadata"]["status"] == "unavailable"
+    assert res_empty["metadata"]["reason"] == "arm64_libapp_not_present"
+    assert res_empty["endpoints"] == []
+
+    # (14) Large 16 MiB libapp.so (STORED and DEFLATED) MUST NOT duplicate full buffer (peak < 1.35x).
+    big_libapp = _build_multi_string_elf(
+        [(b"https://biglib.example.test/v1/ok", False)],
+        min_size=16 * 1024 * 1024,
+    )
+    for label, comp in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+        big_lib_apk = tmp_path / f"flutter-16mb-libapp-{label}.apk"
+        with zipfile.ZipFile(big_lib_apk, "w", compression=comp) as z:
+            z.writestr("lib/arm64-v8a/libapp.so", big_libapp)
+            z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+            z.writestr("AndroidManifest.xml", b"synthetic")
+        big_sha = hashlib.sha256(big_lib_apk.read_bytes()).hexdigest()
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            res_lib = plugin.run_static({
+                "apk": str(big_lib_apk),
+                "out_dir": str(tmp_path / f"out-big-{label}"),
+                "toolchain": None,
+                "timeout": 60,
+                "expected_apk_sha256": big_sha,
+            })
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert res_lib["metadata"]["status"] == "partial"
+        assert [ep.value for ep in res_lib["endpoints"]] == ["https://biglib.example.test/v1/ok"]
+        assert peak_bytes < int(1.35 * 16 * 1024 * 1024), (
+            f"16 MiB {label} libapp.so duplicated buffer: peak={peak_bytes / (1024 * 1024):.2f} MiB"
+        )
+
+    # (15) Distinct extracted URLs (across strings & within same string) MUST have unique evidence_id & occurrence_id.
+    multi_apk = tmp_path / "flutter-multi-id.apk"
+    with zipfile.ZipFile(multi_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    res_multi = plugin.run_static({
+        "apk": str(multi_apk),
+        "out_dir": str(tmp_path / "out-multi"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(multi_apk.read_bytes()).hexdigest(),
+    })
+    assert len(res_multi["endpoints"]) == 3
+    serialized_evs = [_to_jsonable(ep)["evidences"][0] for ep in res_multi["endpoints"]]
+    ev_ids = [ev["evidence_id"] for ev in serialized_evs]
+    occ_ids = [ev["occurrence_id"] for ev in serialized_evs]
+    assert len(set(ev_ids)) == 3, f"Duplicate evidence_id across distinct URLs: {ev_ids!r}"
+    assert len(set(occ_ids)) == 3 and all(isinstance(oid, str) and oid.startswith("occ-v1-") for oid in occ_ids)
+
+    # (9) Auto mode MUST reject arbitrary partial plugin results (admitted=False, unverified contract, runtime endpoint).
+    for case_name, bad_meta, bad_eps in (
+        (
+            "explicit-admitted-false",
+            {
+                "schema_version": "fxapk-flutter/1",
+                "status": "partial",
+                "mode": "aot_static_only",
+                "reason": "toolchain_not_configured_aot_static_fallback",
+                "runtime_observed": False,
+                "admitted": False,
+                "source": {"apk_sha256": "a" * 64},
+                "aot_static": {"available": True, "reason": "canonical_isolate_only"},
+                "business_terms": ["个人借款额度"],
+            },
+            [],
+        ),
+        (
+            "arbitrary-partial-contract",
+            {
+                "schema_version": "fxapk-flutter/1",
+                "status": "partial",
+                "mode": "custom_unverified",
+                "reason": "custom_partial",
+                "runtime_observed": False,
+                "source": {"apk_sha256": "a" * 64},
+                "business_terms": ["个人借款额度"],
+            },
+            [],
+        ),
+        (
+            "runtime-labelled-endpoint",
+            {
+                "schema_version": "fxapk-flutter/1",
+                "status": "partial",
+                "mode": "aot_static_only",
+                "reason": "toolchain_not_configured_aot_static_fallback",
+                "runtime_observed": False,
+                "source": {"apk_sha256": "a" * 64},
+                "aot_static": {"available": True, "reason": "canonical_isolate_only"},
+                "business_terms": ["个人借款额度"],
+            },
+            [
+                Endpoint(
+                    value="https://rogue.example.test/api",
+                    kind="url",
+                    evidences=[
+                        Evidence(
+                            source="runtime",
+                            location="rogue",
+                            provenance={"runtime_observed": True, "apk_sha256": "a" * 64},
+                        )
+                    ],
+                )
+            ],
+        ),
+    ):
+        class _RoguePartialPlugin:
+            name = "flutter"
+
+            def run_static(self, request, _m=bad_meta, _e=bad_eps):
+                return {"metadata": dict(_m), "endpoints": list(_e)}
+
+        _stub_pipeline(monkeypatch, _RoguePartialPlugin())
+        fake_ctx.sample_sha256 = "a" * 64
+        rep = pipeline.run(
+            fake_ctx,
+            AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / f"out-rogue-{case_name}")),
+        )
+        statuses = {row["name"]: row["status"] for row in rep.analyzer_status}
+        assert statuses["flutter"] == "error", f"{case_name} should not be marked ran"
+        assert rep.meta["flutter_analysis"]["status"] == "failed"
+        assert rep.meta["flutter_analysis"]["admitted"] is False
+        assert "business_terms" not in rep.meta["flutter_analysis"]
+        assert "个人借款额度" not in _build_corpus(rep, rep.meta)
+        assert all(ep.value != "https://rogue.example.test/api" for ep in rep.endpoints)
+        assert rep.analysis_status == "partial"
+
+
+def test_round4_contradictory_partial_required_exit4_elf_shoff_provenance_and_eocd(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from fxapk.analyzers.classify import _build_corpus
+    from fxapk.cli import app
+    from fxapk.core import pipeline
+    from fxapk.core.models import Endpoint, Evidence, Report
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    plugin = flutter.plugin.FlutterPlugin()
+    expected_sha = "a" * 64
+    libapp_sha = "b" * 64
+
+    # (2) Contradictory outer reason="canonical_isolate_only" + aot_static.available=False MUST be rejected!
+    class _ContradictoryPartialPlugin:
+        name = "flutter"
+
+        def run_static(self, request):
+            return {
+                "metadata": {
+                    "schema_version": "fxapk-flutter/1",
+                    "status": "partial",
+                    "mode": "aot_static_only",
+                    "reason": "canonical_isolate_only",
+                    "runtime_observed": False,
+                    "source": {
+                        "apk_sha256": expected_sha,
+                        "libapp": {"member": "lib/arm64-v8a/libapp.so", "sha256": libapp_sha, "size": 64},
+                    },
+                    "aot_static": {
+                        "available": False,
+                        "status": "unavailable",
+                        "reason": "invalid_layout",
+                    },
+                    "business_terms": ["个人借款额度"],
+                },
+                "endpoints": [],
+            }
+
+    _stub_pipeline(monkeypatch, _ContradictoryPartialPlugin())
+    fake_ctx.sample_sha256 = expected_sha
+    rep_contra = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-contra"))
+    )
+    assert rep_contra.meta["flutter_analysis"]["status"] == "failed"
+    assert rep_contra.meta["flutter_analysis"]["admitted"] is False
+    assert "business_terms" not in rep_contra.meta["flutter_analysis"]
+    assert "个人借款额度" not in _build_corpus(rep_contra, rep_contra.meta)
+    statuses_c = {row["name"]: row["status"] for row in rep_contra.analyzer_status}
+    assert statuses_c["flutter"] == "error"
+    assert rep_contra.analysis_status == "partial"
+
+    # (3) Rejected ok receipts (ok + admitted=False, ok + runtime evidence) MUST NOT satisfy --flutter required (exit 4)!
+    apk_dummy = tmp_path / "req-check.apk"
+    apk_dummy.write_bytes(b"synthetic")
+    for case_name, plugin_result, expected_exit in (
+        (
+            "valid-ok",
+            {
+                "metadata": {
+                    "schema_version": "fxapk-flutter/1",
+                    "status": "ok",
+                    "runtime_observed": False,
+                    "source": {"apk_sha256": expected_sha},
+                },
+                "endpoints": [
+                    Endpoint(
+                        value="https://ok.example.test/api",
+                        kind="url",
+                        evidences=[Evidence(source="derived-native", location="lib/arm64-v8a/libapp.so@0x10")],
+                    )
+                ],
+            },
+            0,
+        ),
+        (
+            "ok-admitted-false",
+            {
+                "metadata": {
+                    "schema_version": "fxapk-flutter/1",
+                    "status": "ok",
+                    "admitted": False,
+                    "runtime_observed": False,
+                    "source": {"apk_sha256": expected_sha},
+                },
+                "endpoints": [],
+            },
+            4,
+        ),
+        (
+            "ok-runtime-endpoint",
+            {
+                "metadata": {
+                    "schema_version": "fxapk-flutter/1",
+                    "status": "ok",
+                    "runtime_observed": False,
+                    "source": {"apk_sha256": expected_sha},
+                },
+                "endpoints": [
+                    Endpoint(
+                        value="https://rt.example.test/api",
+                        kind="url",
+                        evidences=[
+                            Evidence(
+                                source="runtime",
+                                location="rt",
+                                provenance={"runtime_observed": True},
+                            )
+                        ],
+                    )
+                ],
+            },
+            4,
+        ),
+    ):
+        class _ReqPlugin:
+            name = "flutter"
+
+            def run_static(self, request, _res=plugin_result):
+                return {"metadata": dict(_res["metadata"]), "endpoints": list(_res["endpoints"])}
+
+        _stub_pipeline(monkeypatch, _ReqPlugin())
+        fake_ctx.sample_sha256 = expected_sha
+        built_report = pipeline.run(
+            fake_ctx, AnalysisConfig(online=False, flutter="required", out_dir=str(tmp_path / f"pipe-{case_name}"))
+        )
+        if expected_exit == 4:
+            assert built_report.meta["flutter_analysis"]["status"] == "failed"
+            assert built_report.meta["flutter_analysis"]["admitted"] is False
+        else:
+            assert built_report.meta["flutter_analysis"]["status"] == "ok"
+
+        with monkeypatch.context() as cli_mp:
+            _stub_cli(cli_mp, built_report)
+            cli_res = CliRunner().invoke(
+                app,
+                ["analyze", str(apk_dummy), "--offline", "--flutter", "required", "--fmt", "json", "--out", str(tmp_path / f"cli-{case_name}")],
+            )
+        assert cli_res.exit_code == expected_exit, f"{case_name}: expected exit {expected_exit}, got {cli_res.exit_code}"
+
+    # Defense-in-depth CLI check: even a forged Report with status="ok" + admitted=False MUST exit 4.
+    forged_report = Report(
+        package_name="synthetic.test",
+        meta={"flutter_analysis": {"status": "ok", "admitted": False}},
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[{"name": "flutter", "status": "error", "reason": "rejected"}],
+        analysis_status="partial",
+    )
+    with monkeypatch.context() as cli_mp:
+        _stub_cli(cli_mp, forged_report)
+        res_forged_cli = CliRunner().invoke(
+            app,
+            ["analyze", str(apk_dummy), "--offline", "--flutter", "required", "--fmt", "json", "--out", str(tmp_path / "cli-forged")],
+        )
+    assert res_forged_cli.exit_code == 4
+
+    # (9) ELF section-header offset out-of-bounds (e_shoff=4353 with e_shnum=0 on 4352-byte ELF) MUST fail closed!
+    valid_libapp = _build_multi_string_elf([(b"https://shoff.example.test/v1", False)])
+    bad_shoff_elf = bytearray(elf_bytes())
+    assert len(bad_shoff_elf) == 4352
+    struct.pack_into("<Q", bad_shoff_elf, 40, 4353)  # e_shoff past EOF while e_shnum == 0
+    for label, comp in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+        shoff_apk = tmp_path / f"flutter-bad-shoff-{label}.apk"
+        with zipfile.ZipFile(shoff_apk, "w", compression=comp) as z:
+            z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+            z.writestr("lib/arm64-v8a/libflutter.so", bytes(bad_shoff_elf))
+            z.writestr("AndroidManifest.xml", b"synthetic")
+        res_shoff = plugin.run_static({
+            "apk": str(shoff_apk),
+            "out_dir": str(tmp_path / f"out-shoff-{label}"),
+            "toolchain": None,
+            "timeout": 60,
+            "expected_apk_sha256": hashlib.sha256(shoff_apk.read_bytes()).hexdigest(),
+        })
+        assert res_shoff["metadata"]["status"] == "unavailable"
+        assert res_shoff["metadata"]["reason"] == "arm64_flutter_engine_invalid"
+        assert res_shoff["endpoints"] == []
+
+    # (10) Incomplete endpoint provenance (wrong binary_sha256, duplicate location, empty locator) MUST be rejected!
+    valid_two_url_libapp = _build_multi_string_elf([
+        (b"https://prov1.example.test/a", False),
+        (b"https://prov2.example.test/b", False),
+    ])
+    good_apk = tmp_path / "flutter-good-prov.apk"
+    with zipfile.ZipFile(good_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_two_url_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    good_sha = hashlib.sha256(good_apk.read_bytes()).hexdigest()
+    genuine = plugin.run_static({
+        "apk": str(good_apk),
+        "out_dir": str(tmp_path / "out-good-prov"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": good_sha,
+    })
+    assert genuine["metadata"]["status"] == "partial" and len(genuine["endpoints"]) == 2
+
+    import copy
+
+    for mutation in ("bad_binary_sha256", "empty_locator", "duplicate_location"):
+        mutated = copy.deepcopy(genuine)
+        second_ev = mutated["endpoints"][1].evidences[0]
+        if mutation == "bad_binary_sha256":
+            second_ev.provenance["binary_sha256"] = "0" * 64
+        elif mutation == "empty_locator":
+            second_ev.locator = {}
+        elif mutation == "duplicate_location":
+            second_ev.location = mutated["endpoints"][0].evidences[0].location
+
+        class _MutatedFallbackPlugin:
+            name = "flutter"
+
+            def run_static(self, request, _payload=mutated):
+                return _payload
+
+        _stub_pipeline(monkeypatch, _MutatedFallbackPlugin())
+        fake_ctx.sample_sha256 = good_sha
+        rep_mut = pipeline.run(
+            fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / f"out-mut-{mutation}"))
+        )
+        assert rep_mut.meta["flutter_analysis"]["status"] == "failed", f"{mutation} should fail admission"
+        assert rep_mut.meta["flutter_analysis"]["reason"] == "invalid_endpoint_provenance"
+        assert rep_mut.meta["flutter_analysis"]["admitted"] is False
+        assert {row["name"]: row["status"] for row in rep_mut.analyzer_status}["flutter"] == "error"
+        assert rep_mut.endpoints == []
+
+    # (11) EOCD fast-path MUST handle spurious PK\x05\x06 bytes inside real zero-comment EOCD AND commented ZIPs!
+    # Build a synthetic tail where real 22-byte EOCD at EOF has count=0x4b50 (19280) and cd_size=0x100605,
+    # causing bytes [10:14] of the EOCD to literally spell b"PK\x05\x06" (50 4b 05 06).
+    spurious_eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 0x4B50, 0x4B50, 0x00100605, 0x00001000, 0)
+    assert spurious_eocd.count(b"PK\x05\x06") == 2
+    located = flutter.plugin._locate_eocd_in_tail(b"prefix" + spurious_eocd)
+    assert located is not None and located[0] == 6 and located[4] == 0x4B50 and located[5] == 0x00100605
+
+    # Build a REAL valid zero-comment ZIP with 19,280 entries (0x4b50) and cd_size=0x100605
+    # so both CPython zipfile and _validate_zip_directory_preflight agree end-to-end!
+    import io
+    from fxapk.core.evidence_archive import ArchiveError, Limits
+
+    cd_buf = bytearray()
+    local_buf = bytearray()
+    for idx in range(0x4B50):
+        # 19279 entries with 8-byte names (54-byte CD each -> 1,041,066 bytes) + 1 final entry
+        # padded to reach exact cd_size == 0x100605 (1,050,117 bytes).
+        if idx < 0x4B4F:
+            name_b = f"f{idx:07d}".encode("ascii")
+        else:
+            pad_len = 0x100605 - len(cd_buf) - 46
+            name_b = b"z" * pad_len
+        lh_off = len(local_buf)
+        local_buf.extend(struct.pack("<4s5H3L2H", b"PK\x03\x04", 20, 0, 0, 0, 0, 0, 0, 0, len(name_b), 0))
+        local_buf.extend(name_b)
+        cd_buf.extend(
+            struct.pack(
+                "<4s6H3L5H2L",
+                b"PK\x01\x02", 20, 20, 0, 0, 0, 0, 0, 0, 0,
+                len(name_b), 0, 0, 0, 0, 0, lh_off,
+            )
+        )
+        cd_buf.extend(name_b)
+    assert len(cd_buf) == 0x100605
+    real_spurious_eocd = struct.pack(
+        "<4s4H2LH", b"PK\x05\x06", 0, 0, 0x4B50, 0x4B50, len(cd_buf), len(local_buf), 0
+    )
+    assert real_spurious_eocd.count(b"PK\x05\x06") == 2
+    real_spurious_zip = bytes(local_buf) + bytes(cd_buf) + real_spurious_eocd
+    with zipfile.ZipFile(io.BytesIO(real_spurious_zip), "r") as zchk:
+        assert len(zchk.infolist()) == 0x4B50 and zchk.testzip() is None
+    preflight_res = flutter.plugin._validate_zip_directory_preflight(
+        io.BytesIO(real_spurious_zip),
+        len(real_spurious_zip),
+        Limits(archive_bytes=64 << 20, total_bytes=64 << 20, member_bytes=64 << 20, members=100_000, metadata_bytes=32 << 20),
+        ArchiveError,
+    )
+    assert preflight_res == (0x4B50, 0x100605, len(local_buf))
+
+    # Also verify a real commented ZIP opens cleanly via plugin.run_static().
+    comment_apk = tmp_path / "flutter-comment-eocd.apk"
+    with zipfile.ZipFile(comment_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+        z.writestr("AndroidManifest.xml", b"synthetic")
+        z.comment = b"valid zip archive comment"
+    res_cmt = plugin.run_static({
+        "apk": str(comment_apk),
+        "out_dir": str(tmp_path / "out-cmt"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": hashlib.sha256(comment_apk.read_bytes()).hexdigest(),
+    })
+    assert res_cmt["metadata"]["status"] == "partial"
+    assert [ep.value for ep in res_cmt["endpoints"]] == ["https://shoff.example.test/v1"]
+
+
+def test_round5_contradictory_ok_fallback_duplicate_locator_and_single_rfind_eocd(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    import copy
+    from typer.testing import CliRunner
+
+    from fxapk.cli import app
+    from fxapk.core import pipeline
+    from fxapk.core.models import Report
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    plugin = flutter.plugin.FlutterPlugin()
+    valid_two_url_libapp = _build_multi_string_elf([
+        (b"https://loc1.example.test/a", False),
+        (b"https://loc2.example.test/b", False),
+    ])
+    good_apk = tmp_path / "flutter-r5.apk"
+    with zipfile.ZipFile(good_apk, "w", compression=zipfile.ZIP_STORED) as z:
+        z.writestr("lib/arm64-v8a/libapp.so", valid_two_url_libapp)
+        z.writestr("lib/arm64-v8a/libflutter.so", elf_bytes())
+        z.writestr("AndroidManifest.xml", b"synthetic")
+    good_sha = hashlib.sha256(good_apk.read_bytes()).hexdigest()
+    genuine = plugin.run_static({
+        "apk": str(good_apk),
+        "out_dir": str(tmp_path / "out-r5-genuine"),
+        "toolchain": None,
+        "timeout": 60,
+        "expected_apk_sha256": good_sha,
+    })
+    assert genuine["metadata"]["status"] == "partial" and len(genuine["endpoints"]) == 2
+
+    # (P1-2) Changing outer status="partial" -> "ok" while keeping mode="aot_static_only" /
+    # nested aot_static.status="partial" MUST fail admission AND exit 4 under --flutter required!
+    masquerade = copy.deepcopy(genuine)
+    masquerade["metadata"]["status"] = "ok"
+
+    class _MasqueradeOkPlugin:
+        name = "flutter"
+
+        def run_static(self, request):
+            return copy.deepcopy(masquerade)
+
+    _stub_pipeline(monkeypatch, _MasqueradeOkPlugin())
+    fake_ctx.sample_sha256 = good_sha
+    rep_masq = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="required", out_dir=str(tmp_path / "out-masq"))
+    )
+    assert rep_masq.meta["flutter_analysis"]["status"] == "failed"
+    assert rep_masq.meta["flutter_analysis"]["reason"] == "contradictory_flutter_receipt"
+    assert rep_masq.meta["flutter_analysis"]["admitted"] is False
+    assert {row["name"]: row["status"] for row in rep_masq.analyzer_status}["flutter"] == "error"
+    assert rep_masq.endpoints == []
+
+    with monkeypatch.context() as cli_mp:
+        _stub_cli(cli_mp, rep_masq)
+        cli_masq = CliRunner().invoke(
+            app,
+            ["analyze", str(good_apk), "--offline", "--flutter", "required", "--fmt", "json", "--out", str(tmp_path / "cli-masq")],
+        )
+    assert cli_masq.exit_code == 4
+
+    # Defense-in-depth CLI check: even a forged Report with status="ok" + mode="aot_static_only" exits 4.
+    forged_ok_mode = Report(
+        package_name="synthetic.test",
+        meta={
+            "flutter_analysis": {
+                "status": "ok",
+                "mode": "aot_static_only",
+                "aot_static": {"status": "partial"},
+            }
+        },
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[{"name": "flutter", "status": "ran"}],
+        analysis_status="complete",
+    )
+    with monkeypatch.context() as cli_mp:
+        _stub_cli(cli_mp, forged_ok_mode)
+        cli_forged_mode = CliRunner().invoke(
+            app,
+            ["analyze", str(good_apk), "--offline", "--flutter", "required", "--fmt", "json", "--out", str(tmp_path / "cli-forged-mode")],
+        )
+    assert cli_forged_mode.exit_code == 4
+
+    # (P2-7) Duplicate structured locator MUST fail admission even when textual ev.location differs!
+    dup_loc = copy.deepcopy(genuine)
+    dup_loc["endpoints"][1].evidences[0].locator = dict(dup_loc["endpoints"][0].evidences[0].locator)
+    assert dup_loc["endpoints"][1].evidences[0].location != dup_loc["endpoints"][0].evidences[0].location
+
+    class _DupLocatorPlugin:
+        name = "flutter"
+
+        def run_static(self, request):
+            return copy.deepcopy(dup_loc)
+
+    _stub_pipeline(monkeypatch, _DupLocatorPlugin())
+    fake_ctx.sample_sha256 = good_sha
+    rep_duploc = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-duploc"))
+    )
+    assert rep_duploc.meta["flutter_analysis"]["status"] == "failed"
+    assert rep_duploc.meta["flutter_analysis"]["reason"] == "invalid_endpoint_provenance"
+    assert rep_duploc.meta["flutter_analysis"]["admitted"] is False
+    assert {row["name"]: row["status"] for row in rep_duploc.analyzer_status}["flutter"] == "error"
+    assert rep_duploc.endpoints == []
+
+    # (EOCD alignment) Comment containing embedded PK\x05\x06 MUST return None in _locate_eocd_in_tail,
+    # matching CPython zipfile._EndRecData single-rfind behavior byte-for-byte.
+    comment = b"nested PK\x05\x06 signature inside comment"
+    commented_eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 0, 0, 0, 0, len(comment)) + comment
+    assert flutter.plugin._locate_eocd_in_tail(commented_eocd) is None

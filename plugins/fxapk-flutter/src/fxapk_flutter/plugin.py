@@ -2,20 +2,43 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import errno
+import hashlib
+import hmac
+import io
 import json
+import os
 from pathlib import Path
+import re
+import stat
+import struct
 from sys import platform
-from typing import Any
+import time
+from typing import Any, BinaryIO, Callable, Iterator, cast
+from urllib.parse import urlsplit
 import uuid
+import zipfile
+import zlib
 
 import typer
 
+from fxapk.core.models import Endpoint, Evidence
 from fxapk.plugins.contracts import PLUGIN_API_VERSION
 
+from . import evidence as _evidence
+from .aot_unicode import extract_aot_static_candidates, unicode_coverage
 from .evidence import FlutterError, validate_bundle
 from .index import query
 from .projection import attach, project
-from .runtime import analyze, capabilities
+from .runtime import analyze, capabilities, config_path
+
+_MAX_APK_BYTES = 512 * 1024 * 1024
+_STREAM_CHUNK = 256 * 1024
+_ELF_HEADER_BYTES = 64
+_HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+_LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
+_LIBFLUTTER_ARM64 = "lib/arm64-v8a/libflutter.so"
 
 app = typer.Typer(help="Offline Flutter AOT tools. Deep analysis requires a prepared Blutter toolchain.")
 
@@ -126,6 +149,729 @@ def attach_command(bundle: Path, report: Path = typer.Option(..., "--report"), o
         fail(exc)
 
 
+def _failed_static_result(reason: str, *, bundle: str | None = None) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "schema_version": "fxapk-flutter/1",
+        "status": "failed",
+        "reason": reason,
+        "runtime_observed": False,
+    }
+    if bundle is not None:
+        metadata["bundle"] = bundle
+    return {"metadata": metadata, "endpoints": []}
+
+
+def _unavailable_static_result(
+    reason: str,
+    *,
+    source: dict[str, Any] | None = None,
+    aot_unicode: dict[str, Any] | None = None,
+    aot_static: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "schema_version": "fxapk-flutter/1",
+        "status": "unavailable",
+        "mode": "aot_static_only",
+        "reason": reason,
+        "runtime_observed": False,
+        "aot_unicode": aot_unicode if aot_unicode is not None else {"status": "unavailable", "reason": reason},
+        "business_terms": [],
+        "extracted_url_count": 0,
+        "business_term_count": 0,
+    }
+    if source is not None:
+        metadata["source"] = source
+    if aot_static is not None:
+        metadata["aot_static"] = aot_static
+    return {"metadata": metadata, "endpoints": []}
+
+
+def _is_valid_arm64_elf_header(header: bytes, actual_size: int) -> bool:
+    """Pure-stdlib ELF64 little-endian AArch64 shared-object header & table bounds check."""
+    if len(header) < _ELF_HEADER_BYTES or actual_size < _ELF_HEADER_BYTES:
+        return False
+    if header[:7] != b"\x7fELF\x02\x01\x01":
+        return False
+    e_type, e_machine, e_version = struct.unpack_from("<HHI", header, 16)
+    if e_type != 3 or e_machine != 183 or e_version != 1:  # ET_DYN, EM_AARCH64, EV_CURRENT
+        return False
+    e_phoff, e_shoff, _e_flags, e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum = (
+        struct.unpack_from("<QQIHHHHH", header, 32)
+    )
+    if e_ehsize < _ELF_HEADER_BYTES or e_phentsize != 56 or e_phnum == 0:
+        return False
+    if e_phoff < e_ehsize or e_phoff + e_phentsize * e_phnum > actual_size:
+        return False
+    if e_shnum > 0:
+        if e_shentsize != 64 or e_shoff < e_ehsize or e_shoff + e_shentsize * e_shnum > actual_size:
+            return False
+    elif e_shoff != 0:
+        # Reject out-of-bounds section-header offsets even when e_shnum == 0.
+        if e_shentsize != 64 or e_shoff < e_ehsize or e_shoff + 64 > actual_size:
+            return False
+    return True
+
+
+def _locate_eocd_in_tail(tail: bytes) -> tuple[int, int, int, int, int, int, int, int] | None:
+    """Match CPython zipfile._EndRecData: fast-path zero-comment EOCD, then single rfind."""
+    tlen = len(tail)
+    if tlen < 22:
+        return None
+    # Fast path: exact 22-byte zero-comment EOCD at EOF (immune to spurious PK\x05\x06
+    # bytes occurring inside the EOCD fields themselves).
+    fast = tlen - 22
+    if tail[fast : fast + 4] == b"PK\x05\x06":
+        _, disk, cd_disk, disk_count, count, cd_size, cd_offset, comment = struct.unpack_from(
+            "<4s4H2LH", tail, fast
+        )
+        if comment == 0:
+            return fast, disk, cd_disk, disk_count, count, cd_size, cd_offset, comment
+    # Fallback: match CPython Lib/zipfile/__init__.py single-rfind behavior exactly.
+    cand = tail.rfind(b"PK\x05\x06")
+    if cand < 0 or tlen - cand < 22:
+        return None
+    _, disk, cd_disk, disk_count, count, cd_size, cd_offset, comment = struct.unpack_from(
+        "<4s4H2LH", tail, cand
+    )
+    if cand + 22 + comment != tlen:
+        return None
+    return cand, disk, cd_disk, disk_count, count, cd_size, cd_offset, comment
+
+
+def _validate_zip_directory_preflight(
+    stream: BinaryIO,
+    size: int,
+    limits: Any,
+    archive_error: type[Exception],
+) -> tuple[int, int, int]:
+    """Authoritative EOCD + unconditional ZIP64 locator check matching CPython zipfile."""
+    stream.seek(max(0, size - 65557))
+    tail = stream.read(65557)
+    found = _locate_eocd_in_tail(tail)
+    if found is None:
+        raise archive_error("archive_directory_invalid")
+    offset, disk, cd_disk, disk_count, count, cd_size, cd_offset, comment = found
+    if disk or cd_disk or disk_count != count or offset + 22 + comment != len(tail):
+        raise archive_error("archive_directory_invalid")
+    eocd = size - len(tail) + offset
+    directory_end = eocd
+
+    # Mirror CPython zipfile._EndRecData64 by probing the 20 bytes before EOCD even when
+    # classic EOCD fields are not 0xFFFF/0xFFFFFFFF, rejecting conflicting representations.
+    has_zip64_locator = False
+    if eocd >= 20:
+        stream.seek(eocd - 20)
+        locator = stream.read(20)
+        if len(locator) == 20 and locator[:4] == b"PK\x06\x07":
+            has_zip64_locator = True
+            _, loc_disk, zip64_offset, disks = struct.unpack("<4sLQL", locator)
+            if loc_disk or disks != 1 or zip64_offset > eocd - 76 or zip64_offset + 56 != eocd - 20:
+                raise archive_error("archive_directory_invalid")
+            stream.seek(zip64_offset)
+            record = stream.read(56)
+            if len(record) != 56:
+                raise archive_error("archive_directory_invalid")
+            (
+                sig64,
+                rec_size,
+                _,
+                _,
+                disk64,
+                cd_disk64,
+                disk_count64,
+                count64,
+                cd_size64,
+                cd_offset64,
+            ) = struct.unpack("<4sQ2H2L4Q", record)
+            if sig64 != b"PK\x06\x06" or rec_size != 44 or disk64 or cd_disk64 or count64 != disk_count64:
+                raise archive_error("archive_directory_invalid")
+            if count != 0xFFFF and count != count64:
+                raise archive_error("archive_directory_invalid")
+            if cd_size != 0xFFFFFFFF and cd_size != cd_size64:
+                raise archive_error("archive_directory_invalid")
+            if cd_offset != 0xFFFFFFFF and cd_offset != cd_offset64:
+                raise archive_error("archive_directory_invalid")
+            count, cd_size, cd_offset = count64, cd_size64, cd_offset64
+            directory_end = zip64_offset
+
+    if not has_zip64_locator and (cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF):
+        raise archive_error("archive_directory_invalid")
+    if count > limits.members or cd_size > limits.metadata_bytes or cd_offset + cd_size > size:
+        raise archive_error("archive_directory_budget")
+    if cd_offset + cd_size != directory_end:
+        raise archive_error("archive_directory_invalid")
+
+    # Walk actual PK\x01\x02 headers within the exact validated span before ZipFile opens.
+    end = cd_offset + cd_size
+    actual = 0
+    stream.seek(cd_offset)
+    while stream.tell() < end:
+        actual += 1
+        if actual > limits.members:
+            raise archive_error("archive_directory_budget")
+        header = stream.read(46)
+        if len(header) != 46 or header[:4] != b"PK\x01\x02":
+            raise archive_error("archive_directory_invalid")
+        namesize, extrasize, commentsize = struct.unpack_from("<3H", header, 28)
+        next_offset = stream.tell() + namesize + extrasize + commentsize
+        if next_offset > end:
+            raise archive_error("archive_directory_invalid")
+        stream.seek(next_offset)
+    if actual != count:
+        raise archive_error("archive_directory_invalid")
+    stream.seek(0)
+    return count, cd_size, cd_offset
+
+
+def _read_exact(handle: BinaryIO, length: int) -> bytes:
+    data = handle.read(length)
+    if not data or len(data) == length:
+        return data
+    buf = bytearray(data)
+    while len(buf) < length:
+        more = handle.read(length - len(buf))
+        if not more:
+            break
+        buf.extend(more)
+    return bytes(buf)
+
+
+class _VerifiedChunkStream(io.BufferedIOBase):
+    """Seekable read-only stream over a pinned fd verified against Pass-1 chunk SHA-256s."""
+
+    def __init__(
+        self,
+        handle: BinaryIO,
+        size: int,
+        chunk_digests: list[bytes],
+        chunk_size: int,
+        error_cls: type[Exception],
+    ) -> None:
+        self._handle = handle
+        self._size = size
+        self._chunk_digests = chunk_digests
+        self._chunk_size = chunk_size
+        self._error_cls = error_cls
+        self._pos = 0
+        self._cached_idx = -1
+        self._cached_bytes = b""
+        self._read_budget_remaining: int | None = None
+
+    @contextmanager
+    def read_budget(self, max_bytes: int) -> Iterator[None]:
+        prev = self._read_budget_remaining
+        self._read_budget_remaining = max_bytes
+        try:
+            yield
+        finally:
+            self._read_budget_remaining = prev
+
+    def _charge_budget(self, count: int) -> None:
+        if self._read_budget_remaining is None:
+            return
+        self._read_budget_remaining -= count
+        if self._read_budget_remaining < 0:
+            raise self._error_cls("archive_directory_budget")
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._size + offset
+        else:
+            raise ValueError("invalid whence")
+        if target < 0:
+            raise OSError(errno.EINVAL, "Invalid argument")
+        self._pos = target
+        return self._pos
+
+    def _load_chunk(self, idx: int) -> bytes:
+        if idx == self._cached_idx:
+            return self._cached_bytes
+        if idx < 0 or idx >= len(self._chunk_digests):
+            raise self._error_cls("apk_input_changed")
+        offset = idx * self._chunk_size
+        expected_len = min(self._chunk_size, self._size - offset)
+        self._handle.seek(offset)
+        data = _read_exact(self._handle, expected_len)
+        if len(data) != expected_len:
+            raise self._error_cls("apk_input_changed")
+        if not hmac.compare_digest(hashlib.sha256(data).digest(), self._chunk_digests[idx]):
+            raise self._error_cls("apk_input_changed")
+        self._cached_idx = idx
+        self._cached_bytes = data
+        return data
+
+    def readinto_exact(self, dest: bytearray, length: int) -> int:
+        """Fill *dest* directly from verified chunks without duplicating the full buffer."""
+        if self._pos >= self._size or length <= 0:
+            return 0
+        to_read = min(length, self._size - self._pos, len(dest))
+        self._charge_budget(to_read)
+        view = memoryview(dest)
+        written = 0
+        while written < to_read:
+            idx = self._pos // self._chunk_size
+            inner = self._pos % self._chunk_size
+            chunk = self._load_chunk(idx)
+            take = min(to_read - written, len(chunk) - inner)
+            view[written : written + take] = chunk[inner : inner + take]
+            self._pos += take
+            written += take
+        return written
+
+    def read(self, size: int | None = -1) -> bytes:
+        if self._pos >= self._size or size == 0:
+            return b""
+        remaining = self._size - self._pos
+        to_read = remaining if size is None or size < 0 else min(size, remaining)
+        self._charge_budget(to_read)
+        idx = self._pos // self._chunk_size
+        inner = self._pos % self._chunk_size
+        if inner + to_read <= self._chunk_size:
+            chunk = self._load_chunk(idx)
+            self._pos += to_read
+            return chunk[inner : inner + to_read]
+        out = bytearray(to_read)
+        view = memoryview(out)
+        written = 0
+        while written < to_read:
+            idx = self._pos // self._chunk_size
+            inner = self._pos % self._chunk_size
+            chunk = self._load_chunk(idx)
+            take = min(to_read - written, len(chunk) - inner)
+            view[written : written + take] = chunk[inner : inner + take]
+            self._pos += take
+            written += take
+        return bytes(out)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
+
+
+class _StreamingApkZip:
+    """Streaming bounded APK ZIP reader preserving BoundedApkZip invariants in O(chunk) RAM."""
+
+    def __init__(
+        self,
+        stream: _VerifiedChunkStream,
+        size: int,
+        limits: Any,
+        deadline: float,
+        *,
+        archive_error: type[Exception],
+        read_local_header: Callable[..., None],
+        deflate_payload: Callable[[BinaryIO, zipfile.ZipInfo, int, float], Iterator[bytes]],
+        check_deadline: Callable[[float], None],
+        validate_name: Callable[[object], str],
+        fold_key: Callable[[str], str],
+    ) -> None:
+        if size > limits.archive_bytes:
+            raise archive_error("apk_zip_input_budget")
+        self._chunk_stream = stream
+        self.stream = cast(BinaryIO, stream)
+        self.deadline = deadline
+        self._error = archive_error
+        self._deflate_payload = deflate_payload
+        self._check_deadline = check_deadline
+        expected_count, expected_cd_size, expected_cd_offset = _validate_zip_directory_preflight(
+            self.stream, size, limits, archive_error
+        )
+        # Bound total bytes ZipFile may read during directory construction to the
+        # already-validated central-directory + EOCD window, then assert exact agreement.
+        with self._chunk_stream.read_budget(expected_cd_size + 131_072):
+            with zipfile.ZipFile(self.stream) as archive:
+                infos = archive.infolist()
+                if len(infos) != expected_count or len(infos) > limits.members:
+                    raise archive_error("archive_directory_invalid")
+                if archive.start_dir != expected_cd_offset:
+                    raise archive_error("archive_directory_invalid")
+                boundary = archive.start_dir
+        self.files: dict[str, zipfile.ZipInfo] = {}
+        namespaces: dict[str, tuple[str, bool]] = {}
+        explicit: set[str] = set()
+        prefix_work = 0
+        self.total_bytes = 0
+        self._payloads: dict[str, int] = {}
+        for item in sorted(infos, key=lambda row: row.header_offset, reverse=True):
+            check_deadline(deadline)
+            is_dir = item.is_dir()
+            if item.orig_filename != item.filename:
+                raise archive_error("apk_zip_invalid_member_name")
+            name = validate_name(item.filename[:-1] if is_dir else item.filename)
+            key = fold_key(name)
+            if key in explicit:
+                raise archive_error("apk_zip_duplicate_member")
+            explicit.add(key)
+            parts = name.split("/")
+            prefix_work += len(parts) * len(name)
+            if len(parts) > 32 or prefix_work > 8 * 1024**2:
+                raise archive_error("apk_zip_path_index_budget")
+            for i in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:i])
+                role = (prefix, i < len(parts) or is_dir)
+                if namespaces.setdefault(fold_key(prefix), role) != role:
+                    raise archive_error("apk_zip_path_collision")
+            mode = stat.S_IFMT(item.external_attr >> 16)
+            if mode not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG) or item.external_attr & 0x400:
+                raise archive_error("apk_zip_unsupported_member_type")
+            if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise archive_error("apk_zip_unsupported_compression")
+            if item.file_size > limits.member_bytes or (is_dir and item.file_size):
+                raise archive_error("apk_zip_member_budget")
+            self.total_bytes += item.file_size
+            if self.total_bytes > limits.total_bytes:
+                raise archive_error("apk_zip_total_budget")
+            read_local_header(self.stream, item, apk_alignment=True)
+            pos = self.stream.tell()
+            if item.header_offset < 0 or pos + item.compress_size > boundary:
+                raise archive_error("apk_zip_member_overlap")
+            boundary = item.header_offset
+            if is_dir:
+                if item.compress_type == zipfile.ZIP_DEFLATED:
+                    if any(deflate_payload(self.stream, item, 0, deadline)):
+                        raise archive_error("apk_zip_directory_data")
+                elif item.compress_size or item.CRC:
+                    raise archive_error("apk_zip_directory_data")
+            else:
+                self.files[name] = item
+                self._payloads[name] = pos
+        if boundary != 0:
+            raise archive_error("apk_zip_invalid_first_offset")
+
+    def stream_verify_and_prefix(self, name: str, prefix_len: int, cap: int) -> tuple[bytes, int]:
+        """Stream an entire member to EOF verifying size & CRC while retaining only *prefix_len* bytes."""
+        self._check_deadline(self.deadline)
+        item = self.files[name]
+        if item.file_size > cap:
+            raise self._error("apk_zip_member_budget")
+        self.stream.seek(self._payloads[name])
+        prefix = bytearray()
+        total = 0
+        if item.compress_type == zipfile.ZIP_STORED:
+            if item.file_size != item.compress_size:
+                raise self._error("apk_zip_size_mismatch")
+            remaining = item.file_size
+            crc = 0
+            while remaining > 0:
+                self._check_deadline(self.deadline)
+                chunk = self.stream.read(min(_STREAM_CHUNK, remaining))
+                if not chunk:
+                    raise self._error("apk_zip_size_mismatch")
+                remaining -= len(chunk)
+                total += len(chunk)
+                crc = zlib.crc32(chunk, crc)
+                if len(prefix) < prefix_len:
+                    prefix.extend(chunk[: prefix_len - len(prefix)])
+            if total != item.file_size:
+                raise self._error("apk_zip_size_mismatch")
+            if crc != item.CRC:
+                raise self._error("apk_zip_crc_mismatch")
+            return bytes(prefix), total
+        for chunk in self._deflate_payload(self.stream, item, cap, self.deadline):
+            total += len(chunk)
+            if len(prefix) < prefix_len:
+                prefix.extend(chunk[: prefix_len - len(prefix)])
+        if total != item.file_size:
+            raise self._error("apk_zip_size_mismatch")
+        return bytes(prefix), total
+
+    def read(self, name: str, cap: int) -> bytearray:
+        """Read and verify a member into a single bounded bytearray (no 2x bytes() copy)."""
+        self._check_deadline(self.deadline)
+        item = self.files[name]
+        if item.file_size > cap:
+            raise self._error("apk_zip_member_budget")
+        self.stream.seek(self._payloads[name])
+        if item.compress_type == zipfile.ZIP_STORED:
+            if item.file_size != item.compress_size:
+                raise self._error("apk_zip_size_mismatch")
+            buf = bytearray(item.file_size)
+            got = self._chunk_stream.readinto_exact(buf, item.file_size)
+            if got != item.file_size:
+                raise self._error("apk_zip_size_mismatch")
+            if zlib.crc32(buf) != item.CRC:
+                raise self._error("apk_zip_crc_mismatch")
+            return buf
+        buf = bytearray()
+        for chunk in self._deflate_payload(self.stream, item, cap, self.deadline):
+            buf.extend(chunk)
+        if len(buf) != item.file_size:
+            raise self._error("apk_zip_size_mismatch")
+        return buf
+
+
+def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[str, Any]:
+    """Docker-free bounded streaming static extraction of ARM64 Dart AOT canonical strings."""
+    if not isinstance(expected_apk_sha256, str) or not _HEX64_RE.fullmatch(expected_apk_sha256):
+        return _failed_static_result("apk_identity_mismatch")
+
+    try:
+        # Guard newer core APIs so fxapk_flutter.plugin stays importable on fxapk >= 2.0.6.
+        from fxapk.core.evidence_archive import (
+            ArchiveError,
+            Limits,
+            _deadline,
+            _deflate_payload,
+            _key,
+            _name,
+            _read_local_header,
+        )
+    except ImportError:
+        return _unavailable_static_result("unsupported_core")
+
+    def _open_regular(name: str, flags: int) -> int:
+        return os.open(
+            name,
+            flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+
+    try:
+        before = apk.lstat()
+        if stat.S_ISLNK(before.st_mode) or getattr(before, "st_file_attributes", 0) & 0x400:
+            return _failed_static_result("io_failed")
+        if not stat.S_ISREG(before.st_mode):
+            return _failed_static_result("io_failed")
+        if before.st_size > _MAX_APK_BYTES:
+            return _failed_static_result("apk_size_limit_exceeded")
+        handle = open(apk, "rb", opener=_open_regular)
+    except OSError:
+        return _failed_static_result("io_failed")
+
+    try:
+        with handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                return _failed_static_result("io_failed")
+            if opened.st_ino and (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                return _failed_static_result("apk_input_changed")
+            if opened.st_size > _MAX_APK_BYTES:
+                return _failed_static_result("apk_size_limit_exceeded")
+
+            # Pass 1: stream SHA-256 + 256 KiB chunk commitment table without buffering whole APK.
+            apk_hasher = hashlib.sha256()
+            chunk_digests: list[bytes] = []
+            apk_size = 0
+            while True:
+                chunk = _read_exact(handle, _STREAM_CHUNK)
+                if not chunk:
+                    break
+                apk_size += len(chunk)
+                if apk_size > _MAX_APK_BYTES:
+                    return _failed_static_result("apk_size_limit_exceeded")
+                apk_hasher.update(chunk)
+                chunk_digests.append(hashlib.sha256(chunk).digest())
+
+            actual_sha256 = apk_hasher.hexdigest()
+            if not hmac.compare_digest(actual_sha256, expected_apk_sha256):
+                return _failed_static_result("apk_identity_mismatch")
+
+            verified_stream = _VerifiedChunkStream(
+                handle, apk_size, chunk_digests, _STREAM_CHUNK, ArchiveError
+            )
+            try:
+                archive = _StreamingApkZip(
+                    verified_stream,
+                    apk_size,
+                    Limits(
+                        archive_bytes=_MAX_APK_BYTES,
+                        total_bytes=_MAX_APK_BYTES,
+                        member_bytes=_MAX_APK_BYTES,
+                        members=100_000,
+                        metadata_bytes=32 * 1024 * 1024,
+                    ),
+                    deadline=time.monotonic() + 30.0,
+                    archive_error=ArchiveError,
+                    read_local_header=_read_local_header,
+                    deflate_payload=_deflate_payload,
+                    check_deadline=_deadline,
+                    validate_name=_name,
+                    fold_key=_key,
+                )
+            except (
+                ArchiveError,
+                zipfile.BadZipFile,
+                UnicodeError,
+                zlib.error,
+                EOFError,
+                NotImplementedError,
+                OSError,
+            ) as exc:
+                code = exc.code if isinstance(exc, ArchiveError) else "invalid_apk_archive"
+                return _failed_static_result(code)
+
+            if _LIBAPP_ARM64 not in archive.files:
+                return _unavailable_static_result(
+                    "arm64_libapp_not_present",
+                    source={"apk_sha256": actual_sha256},
+                )
+            if _LIBFLUTTER_ARM64 not in archive.files:
+                return _unavailable_static_result(
+                    "arm64_flutter_engine_missing",
+                    source={"apk_sha256": actual_sha256},
+                )
+
+            engine_info = archive.files[_LIBFLUTTER_ARM64]
+            if engine_info.file_size < _ELF_HEADER_BYTES or engine_info.file_size > _evidence.MAX_FILE:
+                return _unavailable_static_result(
+                    "arm64_flutter_engine_invalid",
+                    source={"apk_sha256": actual_sha256},
+                )
+            try:
+                engine_header, engine_size = archive.stream_verify_and_prefix(
+                    _LIBFLUTTER_ARM64, _ELF_HEADER_BYTES, _evidence.MAX_FILE
+                )
+            except (ArchiveError, zipfile.BadZipFile, UnicodeError, zlib.error, EOFError, OSError) as exc:
+                if isinstance(exc, ArchiveError) and exc.code == "apk_input_changed":
+                    return _failed_static_result("apk_input_changed")
+                code = exc.code if isinstance(exc, ArchiveError) else "archive_decode_failed"
+                return _unavailable_static_result(
+                    code,
+                    source={"apk_sha256": actual_sha256},
+                )
+            if not _is_valid_arm64_elf_header(engine_header, engine_size):
+                return _unavailable_static_result(
+                    "arm64_flutter_engine_invalid",
+                    source={"apk_sha256": actual_sha256},
+                )
+
+            try:
+                libapp_raw = archive.read(_LIBAPP_ARM64, _evidence.MAX_FILE)
+            except (ArchiveError, zipfile.BadZipFile, UnicodeError, zlib.error, EOFError, OSError) as exc:
+                if isinstance(exc, ArchiveError) and exc.code == "apk_input_changed":
+                    return _failed_static_result("apk_input_changed")
+                code = exc.code if isinstance(exc, ArchiveError) else "archive_decode_failed"
+                return _unavailable_static_result(
+                    code,
+                    source={"apk_sha256": actual_sha256},
+                )
+    except OSError:
+        return _failed_static_result("io_failed")
+
+    libapp_sha256 = hashlib.sha256(libapp_raw).hexdigest()
+    source_info: dict[str, Any] = {
+        "apk_sha256": actual_sha256,
+        "libapp": {
+            "member": _LIBAPP_ARM64,
+            "sha256": libapp_sha256,
+            "size": len(libapp_raw),
+        },
+    }
+    coverage = unicode_coverage(libapp_raw)
+    candidates = extract_aot_static_candidates(libapp_raw)
+    aot_static_summary = {
+        key: candidates[key]
+        for key in (
+            "available", "status", "reason", "snapshot", "dart_version_hint",
+            "canonical_strings", "onebyte_strings", "utf16le_objects",
+            "basic_han_objects", "oversized_strings_skipped",
+        )
+        if key in candidates
+    }
+    if candidates.get("available") is not True:
+        extract_reason = str(candidates.get("reason") or "aot_static_unavailable")
+        return _unavailable_static_result(
+            extract_reason,
+            source=source_info,
+            aot_unicode=dict(coverage),
+            aot_static=aot_static_summary,
+        )
+
+    raw_records = candidates.get("url_records")
+    url_records: list[dict[str, Any]] = []
+    if isinstance(raw_records, list):
+        for row in raw_records:
+            if isinstance(row, dict) and isinstance(row.get("url"), str):
+                url_records.append(row)
+    if not url_records:
+        raw_urls = candidates.get("urls")
+        if isinstance(raw_urls, list):
+            url_records = [
+                {
+                    "url": u,
+                    "string_index": idx,
+                    "elf_offset": 0,
+                    "encoding": "unknown",
+                    "char_offset": 0,
+                }
+                for idx, u in enumerate(raw_urls)
+                if isinstance(u, str)
+            ]
+    raw_terms = candidates.get("business_terms")
+    business_terms = [t for t in raw_terms if isinstance(t, str)] if isinstance(raw_terms, list) else []
+
+    endpoints: list[Endpoint] = []
+    for row in url_records:
+        url = str(row["url"])
+        string_index = int(row.get("string_index", 0))
+        elf_offset = int(row.get("elf_offset", 0))
+        encoding = str(row.get("encoding", "unknown"))
+        char_offset = int(row.get("char_offset", 0))
+        location = f"{_LIBAPP_ARM64}@0x{elf_offset:x}#str{string_index}:{encoding}+c{char_offset}"
+        endpoints.append(
+            Endpoint(
+                value=url,
+                kind="url",
+                is_cleartext=urlsplit(url).scheme.lower() in {"http", "ws"},
+                evidences=[
+                    Evidence(
+                        source="derived-native",
+                        location=location,
+                        snippet="dart aot static string pool candidate (runtime_observed=false)",
+                        provenance={
+                            "producer": "fxapk-flutter",
+                            "mode": "aot_static_only",
+                            "basis": "derived_static",
+                            "runtime_observed": False,
+                            "apk_sha256": actual_sha256,
+                            "binary_sha256": libapp_sha256,
+                        },
+                        locator={
+                            "member": _LIBAPP_ARM64,
+                            "string_index": string_index,
+                            "elf_offset": elf_offset,
+                            "encoding": encoding,
+                            "char_offset": char_offset,
+                        },
+                        structure_status="parsed",
+                        reference_status="static_literal",
+                        reachability="unknown",
+                    )
+                ],
+            )
+        )
+    return {
+        "metadata": {
+            "schema_version": "fxapk-flutter/1",
+            "status": "partial",
+            "mode": "aot_static_only",
+            "reason": "toolchain_not_configured_aot_static_fallback",
+            "runtime_observed": False,
+            "source": source_info,
+            "aot_unicode": coverage,
+            "aot_static": aot_static_summary,
+            "business_terms": business_terms,
+            "extracted_url_count": len(endpoints),
+            "business_term_count": len(business_terms),
+        },
+        "endpoints": endpoints,
+    }
+
+
 class FlutterPlugin:
     name = "flutter"
     api_version = PLUGIN_API_VERSION
@@ -137,17 +883,24 @@ class FlutterPlugin:
         return {"analyze": "prepared_docker_toolchain", "query": "offline", "attach": "offline"}
 
     def run_static(self, request: dict[str, Any]) -> dict[str, Any]:
+        explicit_toolchain = request.get("toolchain")
+        toolchain_path = Path(explicit_toolchain) if explicit_toolchain else None
+        if toolchain_path is None and not config_path(None).is_file():
+            return _run_aot_static_fallback(
+                Path(request["apk"]),
+                expected_apk_sha256=request.get("expected_apk_sha256"),
+            )
         relative = "flutter/" + uuid.uuid4().hex
         root = Path(request["out_dir"]) / relative
         try:
-            path = Path(request["toolchain"]) if request.get("toolchain") else None
-            analyze(Path(request["apk"]), root, path, timeout=request.get("timeout", 300),
+            analyze(Path(request["apk"]), root, toolchain_path, timeout=request.get("timeout", 300),
                     expected_apk_sha256=request["expected_apk_sha256"])
             return project(root, relative)
         except (FlutterError, OSError) as exc:
-            return {"metadata": {"schema_version": "fxapk-flutter/1", "status": "failed",
-                                 "reason": str(exc) if isinstance(exc, FlutterError) else "io_failed",
-                                 "bundle": relative, "runtime_observed": False}, "endpoints": []}
+            return _failed_static_result(
+                str(exc) if isinstance(exc, FlutterError) else "io_failed",
+                bundle=relative,
+            )
 
 
 def plugin_factory() -> FlutterPlugin:
