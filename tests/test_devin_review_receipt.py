@@ -34,7 +34,19 @@ def status(
 
 
 @pytest.fixture
-def history(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+def live_pr() -> dict[str, Any]:
+    return {
+        "headRefOid": SHA,
+        "baseRefName": "master",
+        "timelineItems": {"nodes": []},
+        "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+    }
+
+
+@pytest.fixture
+def history(
+    monkeypatch: pytest.MonkeyPatch, live_pr: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     monkeypatch.setattr(mod, "TRUSTED_CREATOR_ID", 424242)
     monkeypatch.setattr(mod, "TRUSTED_CREATOR_LOGIN", "fixture-reviewer[bot]")
     monkeypatch.setattr(mod, "TRUSTED_TARGET_URL_PREFIX", "https://example.com/review/pull/")
@@ -43,6 +55,9 @@ def history(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list
 
     def read(cmd: list[str], **kwargs: Any) -> bytes:
         assert cmd[:2] == ["gh", "api"]
+        if cmd[2] == "graphql":
+            assert "pr=42" in cmd
+            return json.dumps({"data": {"repository": {"pullRequest": live_pr}}}).encode()
         if cmd[2] == f"repos/s-silt/fxapk/commits/{SHA}/pulls?per_page=100":
             return json.dumps(
                 [{"number": 42, "head": {"sha": SHA}, "base": {"ref": "master"}}]
@@ -218,7 +233,12 @@ def test_new_run_does_not_reuse_previous_success(history) -> None:
 
 
 @pytest.mark.parametrize("blocked", [MAIN, CUSTOM])
-def test_exhausted_retry_cannot_clear_threads(history, blocked: str) -> None:
+def test_exhausted_retry_cannot_clear_threads(history, blocked: str, live_pr: dict) -> None:
+    thread = {
+        "isResolved": False,
+        "comments": {"nodes": [{"author": {"login": "fixture-reviewer"}}]},
+    }
+    live_pr["reviewThreads"]["nodes"].append(thread)
     rows, writes = history
     rows.extend(
         [
@@ -229,6 +249,12 @@ def test_exhausted_retry_cannot_clear_threads(history, blocked: str) -> None:
     )
     mod.main()
     assert writes[0]["state"] == "pending"
+    thread["isResolved"] = True
+    if blocked == CUSTOM:
+        rows.insert(0, status(CUSTOM, "All comments resolved"))
+    mod.main()
+    assert writes[-1]["state"] == "success"
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
 
 
 def test_previous_separate_review_cannot_be_replaced_by_timing(history) -> None:
@@ -267,3 +293,89 @@ def test_commit_must_bind_one_matching_pr(
     else:
         mod.main()
     assert writes[-1]["state"] in {"failure", "error"}
+
+
+def test_retarget_requires_new_analysis_not_just_resolution(history, live_pr: dict) -> None:
+    rows, writes = history
+    started = status(MAIN, "Analyzing your changes", "pending")
+    started["created_at"] = "2026-01-01T12:00:00Z"
+    rows.extend([status(), status(CUSTOM), started])
+    mod.main()
+    assert writes[-1]["state"] == "success"
+    live_pr["timelineItems"]["nodes"] = [{"createdAt": "2026-01-02T12:00:00Z"}]
+    rows.insert(0, status(text="All comments resolved"))
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows[:0] = [status(), status(CUSTOM), {**started, "created_at": "2026-01-03T12:00:00Z"}]
+    mod.main()
+    assert writes[-1]["state"] == "success"
+
+
+def test_retarget_blocks_old_quota_skip(history, live_pr: dict) -> None:
+    rows, writes = history
+    live_pr["timelineItems"]["nodes"] = [{"createdAt": "2026-01-02T12:00:00Z"}]
+    rows.append({**status(text=EXHAUSTED), "created_at": "2026-01-01T12:00:00Z"})
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows.insert(0, {**status(text=EXHAUSTED), "created_at": "2026-01-03T12:00:00Z"})
+    mod.main()
+    assert writes[-1]["description"] == "Quota exhausted - review skipped"
+
+
+def test_custom_only_quota_skip_requires_actual_thread_resolution(history, live_pr: dict) -> None:
+    rows, writes = history
+    thread = {
+        "isResolved": False,
+        "comments": {"nodes": [{"author": {"login": "fixture-reviewer"}}]},
+    }
+    live_pr["reviewThreads"]["nodes"].append(thread)
+    rows.extend(
+        [
+            status(),
+            status(CUSTOM, "Skipped: spend limit reached"),
+            status(MAIN, "Analyzing your changes", "pending"),
+            status(CUSTOM, "1 of 1 comment unresolved", "pending"),
+        ]
+    )
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    thread["isResolved"] = True
+    mod.main()
+    assert writes[-1]["state"] == "success"
+    assert "reviewer skipped" in writes[-1]["description"]
+
+
+def test_old_blocker_on_second_page_and_non_devin_thread(
+    history, live_pr: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows, writes = history
+    rows.append(status(text=EXHAUSTED))
+    live_pr["reviewThreads"] = {
+        "nodes": [
+            {"isResolved": False, "comments": {"nodes": [{"author": {"login": "fixture-other"}}]}}
+        ],
+        "pageInfo": {"hasNextPage": True, "endCursor": "next"},
+    }
+    read = subprocess.check_output
+
+    def read_page(cmd: list[str], **kwargs: Any) -> bytes:
+        if "cursor=next" in cmd:
+            live_pr["reviewThreads"] = {
+                "nodes": [
+                    {
+                        "isResolved": False,
+                        "comments": {"nodes": [{"author": {"login": "fixture-reviewer"}}]},
+                    }
+                ],
+                "pageInfo": {"hasNextPage": False},
+            }
+        return read(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", read_page)
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    live_pr["reviewThreads"]["nodes"][0]["comments"]["nodes"][0]["author"]["login"] = (
+        "fixture-other"
+    )
+    mod.main()
+    assert writes[-1]["state"] == "success"

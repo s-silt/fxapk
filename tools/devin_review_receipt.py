@@ -46,8 +46,8 @@ def is_trusted_creator(creator: Any) -> bool:
 
 class History(NamedTuple):
     latest: dict[str, Status]
-    prior_custom: Status | None
-    prior_main: Status | None
+    had_custom: bool
+    started_at: str | None
 
 
 def evaluate(history: History, pr_number: int) -> Decision:
@@ -70,14 +70,9 @@ def evaluate(history: History, pr_number: int) -> Decision:
     # 只有明确的额度耗尽回执可以跳过。不能把未知跳过、失败或缺失当成完成。
     skipped = detail in QUOTA_SKIPS
     custom = statuses.get(CUSTOM_CONTEXT)
-    if skipped:
-        # 额度不足时不发起重审，旧一轮未解决的评论仍需处理。
-        for prior in (history.prior_main, history.prior_custom):
-            if prior and "unresolved" in (prior.get("description") or ""):
-                return Decision("pending", "Quota exhausted, existing comments unresolved")
-        if custom is None:
-            return Decision("success", SKIPPED)
-    if COMPLETED.fullmatch(detail) and custom is None and history.prior_custom is None:
+    if skipped and custom is None:
+        return Decision("success", SKIPPED)
+    if COMPLETED.fullmatch(detail) and custom is None and not history.had_custom:
         # 启用独立检查前已审的在途提交只有合并的计时回执。
         return Decision("success", "Devin review completed (combined check)")
     if not skipped and not RESOLVED.fullmatch(detail) and not COMPLETED.fullmatch(detail):
@@ -121,7 +116,8 @@ def pull_number(sha: str) -> int:
 def latest_statuses(sha: str) -> History:
     # API 按时间倒序，同名记录只认最新一条。旧轮次只能阻止误放行。
     latest: dict[str, Status] = {}
-    prior: dict[str, Status] = {}
+    started_at = None
+    had_custom = False
     current_run = True
     for page in range(1, 21):
         path = f"repos/{ALLOWED_REPOSITORY}/commits/{sha}/statuses?per_page=100&page={page}"
@@ -133,20 +129,73 @@ def latest_statuses(sha: str) -> History:
             if context == RECEIPT_CONTEXT:
                 latest.setdefault(context, row)
             elif context in (SOURCE_CONTEXT, CUSTOM_CONTEXT):
+                had_custom |= context == CUSTOM_CONTEXT
                 if not current_run:
-                    prior.setdefault(context, row)
-                else:
-                    latest.setdefault(context, row)
+                    continue
+                latest.setdefault(context, row)
                 if (
                     context == SOURCE_CONTEXT
                     and row.get("state") == "pending"
                     and row.get("description") == "Analyzing your changes"
                     and is_trusted_creator(row.get("creator"))
                 ):
+                    started_at = row.get("created_at")
                     current_run = False
-        if len(rows) < 100 or (len(latest) == 3 and len(prior) == 2):
-            return History(latest, prior.get(CUSTOM_CONTEXT), prior.get(SOURCE_CONTEXT))
+        if len(rows) < 100 or (not current_run and had_custom and RECEIPT_CONTEXT in latest):
+            return History(latest, had_custom, started_at)
     raise RuntimeError("Commit status pagination limit exceeded")
+
+
+# 只取基线变更时间和讨论状态。旧回执上的 unresolved 文案不会随讨论解决而更新。
+PR_QUERY = """
+query($pr: Int!, $cursor: String) {
+  repository(owner: "s-silt", name: "fxapk") {
+    pullRequest(number: $pr) {
+      baseRefName headRefOid
+      timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) {
+        nodes { ... on BaseRefChangedEvent { createdAt } }
+      }
+      reviewThreads(first: 100, after: $cursor) {
+        nodes { isResolved comments(first: 1) { nodes { author { login } } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+def check_live_pr(sha: str, number: int, history: History, decision: Decision) -> Decision:
+    if decision.state != "success":
+        return decision
+    cmd = ["gh", "api", "graphql", "-f", f"query={PR_QUERY}", "-F", f"pr={number}"]
+    cursor_args: list[str] = []
+    for _ in range(20):
+        raw = subprocess.check_output(cmd + cursor_args, timeout=30)
+        pr = json.loads(raw)["data"]["repository"]["pullRequest"]
+        if pr["headRefOid"] != sha or pr["baseRefName"] != "master":
+            return Decision("failure", "PR head or base changed during verification")
+        changes = pr["timelineItems"]["nodes"]
+        if changes:
+            # 改投后仅认新分析。额度耗尽可直接跳过，但回执本身必须晚于改投。
+            main = history.latest[SOURCE_CONTEXT]
+            observed = (
+                main.get("created_at") if main["description"] in QUOTA_SKIPS else history.started_at
+            )
+            if not observed or observed <= changes[0]["createdAt"]:
+                return Decision("pending", "Waiting for a new review after PR base change")
+        threads = pr["reviewThreads"]
+        for thread in threads["nodes"]:
+            if thread["isResolved"]:
+                continue
+            author = thread["comments"]["nodes"][0]["author"]
+            if author and author["login"] == TRUSTED_CREATOR_LOGIN.removesuffix("[bot]"):
+                return Decision("pending", "Unresolved Devin review comments")
+        info = threads["pageInfo"]
+        if not info["hasNextPage"]:
+            return decision
+        cursor_args = ["-f", "cursor=" + info["endCursor"]]
+    raise RuntimeError("Review thread pagination limit exceeded")
 
 
 def publish(sha: str, decision: Decision) -> None:
@@ -174,7 +223,7 @@ def main() -> None:
     try:
         pr_number = pull_number(sha)
         history = latest_statuses(sha)
-        decision = evaluate(history, pr_number)
+        decision = check_live_pr(sha, pr_number, history, evaluate(history, pr_number))
         previous = history.latest.get(RECEIPT_CONTEXT, {})
         print(sha, pr_number, decision.state, decision.description)
         if dry_run or (
@@ -192,6 +241,7 @@ def main() -> None:
         RuntimeError,
         TypeError,
         AttributeError,
+        IndexError,
     ):
         if not dry_run:
             # 若 GitHub 连写入也不可用，工作流保持失败，待恢复后手动重算。
