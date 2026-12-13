@@ -105,6 +105,43 @@ def test_reference_and_changed_report(tmp_path):
         project(tmp_path, h, stages, {}, archive, None, time.monotonic()+10)
 
 
+def test_project_releases_reference_and_app_buffers_before_next_read(tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    from fxapk.core import fetch_correlation
+
+    class Buffer(bytes):
+        pass
+
+    class Marker:
+        pass
+
+    handoff, stages, archive = snapshot(tmp_path)
+    reference = tmp_path / "package-001/original.apk"
+    live = weakref.WeakSet()
+    observed = []
+    read = fetch_correlation.read_bytes
+
+    def tracked(path, *args):
+        if path == reference or path.name == "material-0001.json":
+            if live:
+                gc.collect()
+            observed.append(len(live))
+        data = read(path, *args)
+        if path.name not in {"original.apk", "original.json"}:
+            return data
+        buffer = Buffer(data)
+        buffer.marker = Marker()  # bytes subclasses cannot be weak-referenced directly.
+        live.add(buffer.marker)
+        return buffer
+
+    monkeypatch.setattr(fetch_correlation, "read_bytes", tracked)
+    result = project(tmp_path, handoff, stages, {}, archive, reference, time.monotonic()+10)
+    assert result["leads"] == [] and result["reference_sha256"] == stages[1]["sha256"]
+    assert observed == [0, 0, 0]  # reference, original APK, saved web response
+
+
 def test_gateway_receipt_omits_raw_resource_and_member_paths(tmp_path):
     from fxapk.core.fetch_correlation import _model
     from fxapk.core.handoff_correlator import Observation

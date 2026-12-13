@@ -295,6 +295,7 @@ def project(output: Path, handoff: Mapping[str, Any], stages: list[dict], cfg: M
         raw = read_bytes(reference, MAX_APP_BYTES)
         inherited = {_digest(v) for v in _assets(raw, deadline).values()}
         result["reference_sha256"] = _digest(raw)
+        del raw  # Keep only inherited digests while reading the first package.
     source_manifest = handoff.get("source_manifest")
     raw_packages = source_manifest.get("attachments") if isinstance(source_manifest, Mapping) else None
     packages = [p for p in raw_packages if isinstance(p, Mapping)] if isinstance(raw_packages, list) else []
@@ -335,6 +336,8 @@ def project(output: Path, handoff: Mapping[str, Any], stages: list[dict], cfg: M
                 or meta.get("sample_sha256") != sample or meta.get("online") is not False):
             raise ValueError("static_report_sample_mismatch")
         app = _app_rows(raw, archive, inherited, redirects, deadline, _member_recipes(meta, sample))
+        # Do not retain this APK and report across web projection or the next bounded read.
+        del raw, report_raw, report, meta
         if not app:
             notes.add("typed_apk_config_unavailable")
             continue
