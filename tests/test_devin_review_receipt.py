@@ -808,3 +808,40 @@ def test_both_reviewers_restart_after_a_direct_skip(history, skipped: str, rever
     rows.extend([status(), status(CUSTOM), *pair, status(skipped, EXHAUSTED)])
     mod.main()
     assert writes[-1]["description"] == "Both Devin reviews completed"
+
+
+@pytest.mark.parametrize("skipped,active", [(MAIN, CUSTOM), (CUSTOM, MAIN)])
+def test_timing_does_not_split_the_new_review_after_skip(
+    history, skipped: str, active: str
+) -> None:
+    rows, writes = history
+    rows.extend(
+        [
+            status(skipped),
+            status(skipped, mod.STARTS[skipped], "pending"),
+            status(active, "Completed analysis in 42s"),
+            status(active, mod.STARTS[active], "pending"),
+            status(skipped, EXHAUSTED),
+        ]
+    )
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows.insert(0, status(active))
+    mod.main()
+    assert writes[-1]["description"] == "Both Devin reviews completed"
+
+
+@pytest.mark.parametrize(
+    "label", ["2 comments resolved", "All comments resolved", "All 2 comments resolved"]
+)
+def test_quota_does_not_waive_evidence_of_claimed_resolutions(
+    history, label: str, live_pr: dict
+) -> None:
+    rows, writes = history
+    rows.extend([status(text=EXHAUSTED), status(CUSTOM, label)])
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows.extend([status(CUSTOM, "1 of 1 comment unresolved", "pending"), *starts()])
+    live_pr["reviewThreads"]["nodes"].append({**old_discussion(CUSTOM), "isResolved": True})
+    mod.main()
+    assert writes[-1]["state"] == ("success" if label == "All comments resolved" else "pending")

@@ -167,8 +167,8 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     findings: dict[str, Evidence] = {}
     failed: set[str] = set()
     reported: list[tuple[str, Evidence]] = []
-    participants: set[str] = set()
-    last_start: str | None = None
+    skipped: set[str] = set()
+    running: set[str] = set()
     previous: dict[str, Evidence] = {}
     for row in reversed(records):
         context = row["context"]
@@ -178,11 +178,17 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
         detail = row.get("description") or ""
         state = row.get("state")
         is_start = state == "pending" and detail == STARTS[context]
-        adjacent_start = last_start
-        last_start = context if is_start else None
+        # 进行中的审查可能先上报耗时。只有明确的结论能结束这一阶段。
+        if (
+            state in {"failure", "error"}
+            or detail in QUOTA_SKIPS
+            or RESOLVED.fullmatch(detail)
+            or UNRESOLVED.fullmatch(detail)
+        ):
+            running.discard(context)
         if state == "success" and detail in QUOTA_SKIPS:
             # 跳过可直接到达。它占用本轮该审查器的位置，但永远不能当作分析启动。
-            participants.add(context)
+            skipped.add(context)
         elif state in {"failure", "error"}:
             failed.add(context)
             starts.pop(context, None)
@@ -198,14 +204,19 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             # 按审查器分别记录本轮启动。首次启动另一项时允许前一项已给出结论。
             # 同一项再次启动才重置两项的放行资格，历史待核对的讨论独立保存。
             other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
-            # 前轮直接跳过后收到相邻的双启动时，两者同属新轮，不能丢弃刚启动的另一项。
-            paired = adjacent_start == other and context not in starts
-            if not participants or (context in participants and not paired):
+            # 跳过项补跑时只保留仍在分析的另一项，避免继承旧轮已完成的结论。
+            if (
+                context in starts
+                or (context in skipped and other not in running)
+                or not (starts or skipped)
+            ):
                 latest.pop(other, None)
                 starts.clear()
                 findings.clear()
-                participants.clear()
-            participants.add(context)
+                skipped.clear()
+                running.clear()
+            skipped.discard(context)
+            running.add(context)
             previous.pop(context, None)
             starts[context] = row.get("created_at") or ""
         elif state == "pending" and (count := UNRESOLVED.fullmatch(detail)):
@@ -263,15 +274,17 @@ def check_live_pr(
         if not row:
             continue
         detail = row["description"]
-        if detail == "No comments" or detail in QUOTA_SKIPS or context in history.findings:
+        if detail == "No comments" or detail in QUOTA_SKIPS or COMPLETED.fullmatch(detail):
             continue
-        if (
-            decision.description == SKIPPED
-            and context == CUSTOM_CONTEXT
-            and (row["state"] == "success" or UNRESOLVED.fullmatch(detail))
-        ):
-            continue
-        return Decision("pending", "Waiting for matching review evidence")
+        # 已声称解决的意见必须有可复核的讨论，即使主审报告额度跳过。
+        evidence = history.findings.get(context)
+        if not evidence and decision.description == SKIPPED and context == CUSTOM_CONTEXT:
+            evidence = next(
+                (ev for name, ev in reversed(history.reported) if name == context), None
+            )
+        claimed = re.search(r"[0-9]+", detail) if RESOLVED.fullmatch(detail) else None
+        if not evidence or (claimed and evidence.count != int(claimed[0])):
+            return Decision("pending", "Waiting for matching review evidence")
     cmd = ["gh", "api", "graphql", "-f", f"query={PR_QUERY}", "-F", f"pr={number}"]
     cursor_args: list[str] = []
     for _ in range(20):
