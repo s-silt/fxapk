@@ -1,0 +1,63 @@
+name: Devin Review Receipt
+
+on:
+  status:
+  # GitHub Actions 不直接支持 pull_request_review_thread。缺少状态事件时按 REVIEW.md 手动重算。
+  pull_request_target:
+    branches: [master]
+    types: [opened, reopened, synchronize, ready_for_review, edited, auto_merge_enabled]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 待核验的完整 40 位提交 SHA（仅小写十六进制）
+        required: true
+        type: string
+      dry_run:
+        description: 仅输出核验判定，不发布 commit status
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+jobs:
+  verify-and-publish:
+    name: Verify Devin Review receipt
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    if: >-
+      github.repository == 's-silt/fxapk' &&
+      github.ref == 'refs/heads/master' &&
+      (
+        (github.event_name == 'status' &&
+          (github.event.context == 'Devin Review' ||
+           github.event.context == 'Devin Review / fxapk 证据与回归审查')) ||
+        (github.event_name == 'pull_request_target' &&
+          (github.event.action != 'edited' || github.event.changes.base)) ||
+        github.event_name == 'workflow_dispatch'
+      )
+    concurrency:
+      group: devin-review-receipt-${{ inputs.dry_run && 'dry' || 'write' }}-${{ github.event.sha || github.event.pull_request.head.sha || inputs.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Checkout trusted default branch workflow commit
+        uses: actions/checkout@v5
+        timeout-minutes: 2
+        with:
+          # status 事件的 github.sha 属于默认分支。绝不检出待审 PR 的代码。
+          ref: ${{ github.sha }}
+          sparse-checkout: tools/devin_review_receipt.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify Devin Review status and publish receipt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ github.event.sha || github.event.pull_request.head.sha || inputs.sha }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: python3 -I tools/devin_review_receipt.py
