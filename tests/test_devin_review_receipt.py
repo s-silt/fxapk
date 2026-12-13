@@ -776,3 +776,35 @@ def test_repeated_unresolved_count_uses_original_review_window(history, live_pr:
     rows.insert(0, status(CUSTOM, "2 of 2 comments unresolved", "pending"))
     mod.main()
     assert writes[-1]["state"] == "pending"
+
+
+@pytest.mark.parametrize("skipped,reviewed", [(MAIN, CUSTOM), (CUSTOM, MAIN)])
+@pytest.mark.parametrize("skip_first", [True, False])
+def test_direct_skip_belongs_to_one_round_only(
+    history, skipped: str, reviewed: str, skip_first: bool
+) -> None:
+    rows, writes = history
+    reviewed_result = [status(reviewed), status(reviewed, mod.STARTS[reviewed], "pending")]
+    direct_skip = status(skipped, EXHAUSTED)
+    rows.extend([*reviewed_result, direct_skip] if skip_first else [direct_skip, *reviewed_result])
+    mod.main()
+    assert writes[-1]["state"] == "success"
+    assert "skipped" in writes[-1]["description"]
+    rows[:0] = [status(skipped), status(skipped, mod.STARTS[skipped], "pending")]
+    mod.main()
+    assert writes[-1]["state"] == "pending"
+    rows[:0] = reviewed_result
+    mod.main()
+    assert writes[-1]["description"] == "Both Devin reviews completed"
+
+
+@pytest.mark.parametrize("skipped", [MAIN, CUSTOM])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_both_reviewers_restart_after_a_direct_skip(history, skipped: str, reverse: bool) -> None:
+    rows, writes = history
+    pair = starts()
+    if reverse:
+        pair.reverse()
+    rows.extend([status(), status(CUSTOM), *pair, status(skipped, EXHAUSTED)])
+    mod.main()
+    assert writes[-1]["description"] == "Both Devin reviews completed"

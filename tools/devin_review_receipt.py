@@ -167,7 +167,8 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
     findings: dict[str, Evidence] = {}
     failed: set[str] = set()
     reported: list[tuple[str, Evidence]] = []
-    started: set[str] = set()
+    participants: set[str] = set()
+    last_start: str | None = None
     previous: dict[str, Evidence] = {}
     for row in reversed(records):
         context = row["context"]
@@ -176,7 +177,13 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             continue
         detail = row.get("description") or ""
         state = row.get("state")
-        if state in {"failure", "error"}:
+        is_start = state == "pending" and detail == STARTS[context]
+        adjacent_start = last_start
+        last_start = context if is_start else None
+        if state == "success" and detail in QUOTA_SKIPS:
+            # 跳过可直接到达。它占用本轮该审查器的位置，但永远不能当作分析启动。
+            participants.add(context)
+        elif state in {"failure", "error"}:
             failed.add(context)
             starts.pop(context, None)
             findings.pop(context, None)
@@ -187,16 +194,18 @@ def latest_statuses(sha: str, number: int, deadline: float) -> History:
             and context not in findings
         ):
             failed.discard(context)
-        elif state == "pending" and detail == STARTS[context]:
+        elif is_start:
             # 按审查器分别记录本轮启动。首次启动另一项时允许前一项已给出结论。
             # 同一项再次启动才重置两项的放行资格，历史待核对的讨论独立保存。
-            if not started or context in started:
-                other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
+            other = CUSTOM_CONTEXT if context == SOURCE_CONTEXT else SOURCE_CONTEXT
+            # 前轮直接跳过后收到相邻的双启动时，两者同属新轮，不能丢弃刚启动的另一项。
+            paired = adjacent_start == other and context not in starts
+            if not participants or (context in participants and not paired):
                 latest.pop(other, None)
                 starts.clear()
                 findings.clear()
-                started.clear()
-            started.add(context)
+                participants.clear()
+            participants.add(context)
             previous.pop(context, None)
             starts[context] = row.get("created_at") or ""
         elif state == "pending" and (count := UNRESOLVED.fullmatch(detail)):
