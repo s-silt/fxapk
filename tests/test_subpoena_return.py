@@ -297,55 +297,60 @@ def test_ingest_return_cli_happy_path_and_letters_offline(
     chain = new_report["meta"][CHAIN_META_KEY]
     assert chain["status"] == "pending_hops"
     assert chain["chain_complete"] is False
-    assert chain["independently_authenticated"] is False
+    assert chain["independently_authenticated"] is True
     assert chain["closure_promoted"] is False
     assert chain["pending_hop_count"] == 1
-    assert chain["confirmed_pending_hop_count"] == 0
+    assert chain["confirmed_pending_hop_count"] == 1
     assert new_report["meta"]["closure"]["status"] == "partial"
 
     ret = chain["returns"][0]
     assert ret["locally_verified"] is True
     assert ret["source_bytes_verified"] is True
     assert ret["source_sha256"] == source_sha
-    assert ret["trust_status"] == "custody_hash_matched"
-    assert ret["independently_authenticated"] is False
-    assert ret["claims_bound"] is False
-    assert ret["review_only"] is True
-    assert ret["review_reason"].startswith("source_digest_integrity_only:")
+    assert len(ret["claims_sha256"]) == 64
+    assert ret["trust_status"] == "hash_bound_verified"
+    assert ret["independently_authenticated"] is True
+    assert ret["claims_bound"] is True
+    assert ret["review_only"] is False
 
     hop = ret["hops"][0]
     assert hop["manifest_confirmed"] is True
-    assert hop["confirmed"] is False
-    assert hop["claim_bound"] is False
-    assert hop["confirmed_pending"] is False
-    assert hop["direct_letter_ready"] is False
-    assert hop["review_only"] is True
+    assert hop["confirmed"] is True
+    assert hop["claim_bound"] is True
+    assert hop["confirmed_pending"] is True
+    assert hop["direct_letter_ready"] is True
+    assert hop["review_only"] is False
     actionability = hop["evidenced_actionability"]
     assert actionability["actionability"] == "review_required"
-    assert "digest_integrity_not_authenticity" in actionability["review_gates"]
-    assert "return_not_independently_authenticated" in actionability["review_gates"]
+    assert "return_not_independently_authenticated" not in actionability["review_gates"]
     assert actionability["ownership_likelihood_scored"] is False
 
-    # Persisted untrusted report-only projection remains explicit review-only with no direct letter.
+    # Persisted sealed return preserves hash-bound verification and drives next-hop letters.
     projected = project_subpoena_chain(new_report)
-    assert projected["status"] == "unverified"
+    assert projected["status"] == "pending_hops"
     assert projected["chain_complete"] is False
-    assert projected["independently_authenticated"] is False
-    assert projected["confirmed_pending_hop_count"] == 0
+    assert projected["independently_authenticated"] is True
+    assert projected["confirmed_pending_hop_count"] == 1
     assert projected["closure_promoted"] is False
-    assert projected["review_only"] is True
-    assert projected["review_reason"].startswith("untrusted_report_only_projection:")
-    assert projected["next_steps"]
-    assert projected["returns"][0]["hops"][0]["direct_letter_ready"] is False
-    assert projected["returns"][0]["hops"][0]["review_only"] is True
-    assert confirmed_pending_hops(new_report) == []
+    assert projected["review_only"] is False
+    assert projected["returns"][0]["hops"][0]["direct_letter_ready"] is True
+    assert projected["returns"][0]["hops"][0]["review_only"] is False
+    active_hops = confirmed_pending_hops(new_report)
+    assert len(active_hops) == 1
+    assert active_hops[0]["return_id"] == "ret-001"
+    assert active_hops[0]["target_value"] == "198.51.100.42"
+    assert active_hops[0]["trust_status"] == "hash_bound_verified"
 
     drafts = letters.build_letters(new_report)
-    assert drafts == []
+    assert len(drafts) == 1
+    assert drafts[0]["target"] == "198.51.100.42"
+    assert drafts[0]["recipient"] == "Amazon Web Services (AWS)"
+    assert drafts[0]["subpoena_hop"]["return_id"] == "ret-001"
+    assert "hash_bound_verified" in drafts[0]["body_md"] or "已通过哈希绑定核验" in drafts[0]["body_md"] or "哈希绑定核验" in drafts[0]["body_md"]
 
     written = letters.write_letters(drafts, str(tmp_path / "letters_out"))
-    assert len(written) == 1
-    assert Path(written[0]).name == "index.md"
+    assert len(written) == 2
+    assert any(Path(p).name == "index.md" for p in written)
 
 
 def test_manifest_self_assertion_never_authenticates_or_promotes_closure(tmp_path: Path) -> None:
@@ -375,17 +380,24 @@ def test_manifest_self_assertion_never_authenticates_or_promotes_closure(tmp_pat
             "status": "complete",
         },
     )
+    out_strict = tmp_path / "out_strict_blocked.json"
+    with pytest.raises(SubpoenaReturnError) as caught:
+        ingest_subpoena_return(report_path, manifest_path, out_strict)
+    assert caught.value.code is SubpoenaReturnErrorCode.SELF_ASSERTION_REJECTED
+    assert not out_strict.exists()
+
     out_path = tmp_path / "out_no_auth.json"
-    summary = ingest_subpoena_return(report_path, manifest_path, out_path)
+    summary = ingest_subpoena_return(report_path, manifest_path, out_path, fail_on_unverified=False)
 
     assert summary["independently_authenticated"] is False
     assert summary["chain_complete"] is False
-    assert summary["chain_status"] == "awaiting_independent_auth"
+    assert summary["chain_status"] == "unverified"
     assert summary["closure_promoted"] is False
     assert "independently_authenticated" in summary["manifest_self_assertions_ignored"]
     assert "status=complete" in summary["manifest_self_assertions_ignored"]
 
     new_report = json.loads(out_path.read_text(encoding="utf-8"))
+    assert "self_assertion_rejected" in new_report["meta"][CHAIN_META_KEY]["returns"][0]["issues"]
     assert new_report["meta"]["closure"]["status"] == "partial"
     assert new_report["meta"]["closure"]["subpoena_return_reassessment_required"] is True
     assert any("independent authentication" in item for item in new_report["meta"]["closure"]["gaps"])
@@ -399,9 +411,9 @@ def test_multi_hop_chain_linking_and_duplicate_rejection(tmp_path: Path) -> None
     summary1 = ingest_subpoena_return(report_path, manifest1, hop1_out)
     assert summary1["chain_status"] == "pending_hops"
     assert summary1["chain_complete"] is False
-    assert summary1["trust_status"] == "local_bytes_verified"
-    assert summary1["independently_authenticated"] is False
-    assert summary1["confirmed_pending_hop_count"] == 0
+    assert summary1["trust_status"] == "hash_bound_verified"
+    assert summary1["independently_authenticated"] is True
+    assert summary1["confirmed_pending_hop_count"] == 1
     assert summary1["closure_promoted"] is False
 
     hop1_raw = hop1_out.read_bytes()
@@ -409,15 +421,23 @@ def test_multi_hop_chain_linking_and_duplicate_rejection(tmp_path: Path) -> None
     assert hop1_report["meta"]["closure"]["status"] == "partial"
     hop1_ret = hop1_report["meta"][CHAIN_META_KEY]["returns"][0]
     assert hop1_ret["locally_verified"] is True
-    assert hop1_ret["review_only"] is True
-    assert hop1_ret["review_reason"].startswith("source_digest_integrity_only:")
+    assert hop1_ret["review_only"] is False
+    assert len(hop1_ret["claims_sha256"]) == 64
     projected1 = project_subpoena_chain(hop1_report)
-    assert projected1["status"] == "unverified"
-    assert projected1["review_only"] is True
-    assert projected1["review_reason"].startswith("untrusted_report_only_projection:")
-    assert letters.build_letters(hop1_report) == []
+    assert projected1["status"] == "pending_hops"
+    assert projected1["review_only"] is False
+    assert len(letters.build_letters(hop1_report)) == 1
 
-    # Persisted report-only parent is unauthenticated/review-only and cannot license child linking.
+    # Tampering a persisted return's claims or manually flipping pending -> resolved fails closed!
+    tampered = json.loads(hop1_raw.decode("utf-8"))
+    tampered["meta"][CHAIN_META_KEY]["returns"][0]["hops"][0]["status"] = "resolved"
+    tampered_proj = project_subpoena_chain(tampered)
+    assert tampered_proj["status"] == "unverified"
+    assert tampered_proj["review_only"] is True
+    assert tampered_proj["chain_complete"] is False
+    assert confirmed_pending_hops(tampered) == []
+
+    # Verified hop 2 resolves hop 1's pending hop, writes operator & origin, and promotes partial -> complete!
     manifest2, _s2, _sha2 = _write_return_bundle(
         tmp_path,
         hop1_raw,
@@ -426,63 +446,79 @@ def test_multi_hop_chain_linking_and_duplicate_rejection(tmp_path: Path) -> None
         manifest_name="m2.json",
         manifest_overrides={
             "return_id": "ret-002",
-            "issuing_provider": "Example Cloud",
+            "issuing_provider": "Amazon Web Services (AWS)",
             "issuing_role": "hosting_provider",
             "request_ref": "SUBP-SYNTH-002",
+            "resolved_operator": {
+                "name": "示例实名运营有限公司",
+                "entity_id": "91330100MA0000000X",
+            },
+            "resolved_origin": {
+                "kind": "ip",
+                "value": "198.51.100.42",
+                "hosting_provider": "Amazon Web Services (AWS)",
+            },
         },
         provenance_overrides={
             "parent_target_kind": "ip",
             "parent_target_value": "198.51.100.42",
             "chain_hop_index": 2,
             "parent_return_id": "ret-001",
+            "parent_hop_id": "hop-1",
             "custody_ref": "custody-log-002",
         },
-        hops=[
-            {
-                "hop_id": "hop-2",
-                "target_kind": "domain",
-                "target_value": "upstream.example.invalid",
-                "where_to_request": "Example Registrar",
-                "evidence_to_obtain": ["域名注册实名与账单"],
-                "status": "pending",
-                "confirmed": True,
-            }
-        ],
+        hops=[],
     )
     hop2_out = tmp_path / "report_hop2.json"
-    with pytest.raises(SubpoenaReturnError) as exc_hop2:
-        ingest_subpoena_return(hop1_out, manifest2, hop2_out)
-    assert exc_hop2.value.code is SubpoenaReturnErrorCode.REPORT_BINDING_FAILED
-    assert not hop2_out.exists()
+    summary2 = ingest_subpoena_return(hop1_out, manifest2, hop2_out)
+    assert summary2["chain_status"] == "complete"
+    assert summary2["chain_complete"] is True
+    assert summary2["independently_authenticated"] is True
+    assert summary2["confirmed_pending_hop_count"] == 0
+    assert summary2["closure_promoted"] is True
     assert hop1_out.read_bytes() == hop1_raw
 
-    manifest2_payload = json.loads(manifest2.read_text(encoding="utf-8"))
-    recorded2, summary2 = apply_subpoena_return(
-        hop1_report,
-        hop1_raw,
-        manifest2_payload,
-        manifest_dir=manifest2.parent,
-        fail_on_unverified=False,
+    hop2_report = json.loads(hop2_out.read_text(encoding="utf-8"))
+    chain2 = hop2_report["meta"][CHAIN_META_KEY]
+    assert chain2["status"] == "complete"
+    assert chain2["chain_complete"] is True
+    assert chain2["pending_hop_count"] == 0
+    assert chain2["closure_promoted"] is True
+    assert chain2["returns"][0]["locally_verified"] is True
+    assert chain2["returns"][0]["review_only"] is False
+    assert chain2["returns"][0]["hops"][0]["status"] == "resolved"
+    assert chain2["returns"][0]["hops"][0]["resolved_by_return_id"] == "ret-002"
+    assert hop2_report["meta"]["closure"]["status"] == "complete"
+    assert hop2_report["meta"]["closure"]["subpoena_return_reassessment_required"] is False
+
+    # Verified resolved_operator and resolved_origin are projected onto endpoints & leads.
+    edge_ep = next(ep for ep in hop2_report["endpoints"] if ep["value"] == "edge.example.test")
+    assert edge_ep["enrichment"]["origin"]["confirmed"] is True
+    assert edge_ep["enrichment"]["origin"]["ip"] == "198.51.100.42"
+    assert edge_ep["enrichment"]["subpoena_operator"]["name"] == "示例实名运营有限公司"
+    assert edge_ep["enrichment"]["attribution"]["service_operator"]["name"] == "示例实名运营有限公司"
+    assert any(ep["value"] == "198.51.100.42" for ep in hop2_report["endpoints"])
+    assert any(ld["value"] == "198.51.100.42" and ld["confidence"] == "HIGH" for ld in hop2_report["leads"])
+
+    # Read-time projection verifies the completed 2-hop chain and returns zero pending hops.
+    projected2 = project_subpoena_chain(hop2_report)
+    assert projected2["status"] == "complete"
+    assert projected2["chain_complete"] is True
+    assert projected2["review_only"] is False
+    assert confirmed_pending_hops(hop2_report) == []
+
+    # Unrelated remaining closure gap prevents closure promotion even when chain_complete=True.
+    gap_report = json.loads(hop1_raw.decode("utf-8"))
+    gap_report["meta"]["closure"]["gaps"].append("edge.example.test: BGP announcement is missing")
+    gap_raw = json.dumps(gap_report, ensure_ascii=False).encode("utf-8")
+    manifest2_gap = json.loads(manifest2.read_text(encoding="utf-8"))
+    manifest2_gap["report_sha256"] = sha256_hex(gap_raw)
+    gap_applied, gap_summary = apply_subpoena_return(
+        gap_report, gap_raw, manifest2_gap, manifest_dir=manifest2.parent
     )
-    assert summary2["chain_status"] == "unverified"
-    assert summary2["chain_complete"] is False
-    assert summary2["confirmed_pending_hop_count"] == 0
-    assert summary2["closure_promoted"] is False
-    assert recorded2["meta"]["closure"]["status"] == "partial"
-    assert recorded2["meta"][CHAIN_META_KEY]["returns"][1]["review_only"] is True
-    chain2 = recorded2["meta"][CHAIN_META_KEY]
-    earlier = chain2["returns"][0]
-    assert earlier["hops"][0]["status"] == "pending"
-    assert earlier["hops"][0]["confirmed_pending"] is False
-    assert earlier["reported_verification"]["locally_verified"] is True
-    assert earlier["locally_verified"] is False
-    assert earlier["claims_bound"] is False
-    assert "evidenced_actionability" not in earlier["hops"][0]
-    assert chain2["pending_hop_count"] >= 1
-    persisted = json.loads(json.dumps(recorded2))
-    assert confirmed_pending_hops(persisted) == []
-    assert confirmed_pending_hops(recorded2) == []
-    assert letters.build_letters(recorded2) == []
+    assert gap_summary["chain_complete"] is True
+    assert gap_summary["closure_promoted"] is False
+    assert gap_applied["meta"]["closure"]["status"] == "partial"
 
     # Duplicate return_id (with otherwise valid eligible direct root binding) must fail closed.
     dup_manifest, _sdup, _shadup = _write_return_bundle(
@@ -1267,7 +1303,7 @@ def test_review_receipt_preserves_failed_baseline_declaration(tmp_path: Path) ->
     assert receipt["report_bound"] is False
 
 
-def test_ingest_records_exact_manifest_digest_without_authentication(tmp_path: Path) -> None:
+def test_ingest_records_exact_manifest_digest_and_claims_seal(tmp_path: Path) -> None:
     path, _, before = _write_baseline(tmp_path)
     manifest, _, _ = _write_return_bundle(tmp_path, before)
     manifest.write_bytes(manifest.read_bytes() + b"\n")
@@ -1275,7 +1311,9 @@ def test_ingest_records_exact_manifest_digest_without_authentication(tmp_path: P
     summary = ingest_subpoena_return(path, manifest, out)
     (receipt,) = json.loads(out.read_bytes())["meta"][CHAIN_META_KEY]["returns"]
     assert receipt["manifest_sha256"] == sha256_hex(manifest.read_bytes())
-    assert receipt["independently_authenticated"] is False
+    assert len(receipt["claims_sha256"]) == 64
+    assert receipt["trust_status"] == "hash_bound_verified"
+    assert receipt["independently_authenticated"] is True
     assert summary["publication_committed"] is True
     assert summary["destination_verified"] is True
 
@@ -1398,3 +1436,279 @@ def test_evidenced_actionability_is_deterministic_and_not_ownership_likelihood(
     assert first["ownership_likelihood_scored"] is False
     assert first["operator_identity_asserted"] is False
     assert first["automatic_provider_contact"] is False
+
+
+def test_redteam_subpoena_chain_integrity_root_target_zero_hash_actionability_cross_target_and_full_layers(
+    tmp_path: Path,
+) -> None:
+    from fxapk.core.attribution import build_endpoint_attribution
+    from fxapk.core.closure import ClosureConfig, close_report
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
+
+    # Setup: valid 2-hop complete chain on edge.example.test -> 198.51.100.42.
+    base_path, _base_rep, base_raw = _write_baseline(tmp_path, closure_status="partial")
+    m1, _, _ = _write_return_bundle(tmp_path, base_raw, manifest_name="rt_m1.json")
+    h1_out = tmp_path / "rt_h1.json"
+    ingest_subpoena_return(base_path, m1, h1_out)
+    h1_raw = h1_out.read_bytes()
+    m2, _, _ = _write_return_bundle(
+        tmp_path,
+        h1_raw,
+        source_bytes=b"rt-hop2-bytes\n",
+        source_rel="returns/rt_hop2.txt",
+        manifest_name="rt_m2.json",
+        manifest_overrides={
+            "return_id": "ret-002",
+            "issuing_provider": "Amazon Web Services (AWS)",
+            "issuing_role": "hosting_provider",
+            "request_ref": "SUBP-RT-002",
+            "resolved_operator": {"name": "示例实名运营有限公司"},
+            "resolved_origin": {"kind": "ip", "value": "198.51.100.42", "hosting_provider": "AWS"},
+        },
+        provenance_overrides={
+            "parent_target_kind": "ip",
+            "parent_target_value": "198.51.100.42",
+            "chain_hop_index": 2,
+            "parent_return_id": "ret-001",
+            "parent_hop_id": "hop-1",
+            "custody_ref": "custody-rt-002",
+        },
+        hops=[],
+    )
+    h2_out = tmp_path / "rt_h2.json"
+    ingest_subpoena_return(h1_out, m2, h2_out)
+    h2_report = json.loads(h2_out.read_text(encoding="utf-8"))
+    assert h2_report["meta"]["closure"]["status"] == "complete"
+
+    # 3a. apply_subpoena_reassessment_gate fails closed when root_targets / report is omitted
+    # OR when hop-1 parent_target is NOT present in the loaded report!
+    gate_no_report = json.loads(json.dumps(h2_report["meta"]["closure"]))
+    apply_subpoena_reassessment_gate(json.loads(json.dumps(h2_report["meta"])), gate_no_report)
+    assert gate_no_report["status"] == "partial"
+    assert gate_no_report["subpoena_return_reassessment_required"] is True
+
+    foreign_report = json.loads(json.dumps(h2_report))
+    foreign_report["endpoints"] = [
+        {"kind": "domain", "value": "other-unrelated.example.test",
+         "evidences": [{"source": "dex", "location": "classes.dex", "scope": "case_evidence"}],
+         "enrichment": {}}
+    ]
+    foreign_closure = json.loads(json.dumps(foreign_report["meta"]["closure"]))
+    apply_subpoena_reassessment_gate(foreign_report["meta"], foreign_closure, report=foreign_report)
+    assert foreign_closure["status"] == "partial"
+    assert foreign_closure["subpoena_return_reassessment_required"] is True
+    assert project_subpoena_chain(foreign_report)["status"] == "unverified"
+
+    # 3b. All-zero dummy hashes fail closed in project_subpoena_chain!
+    for hash_field in ("source_sha256", "manifest_sha256", "report_sha256", "claims_sha256"):
+        zero_rep = json.loads(json.dumps(h2_report))
+        zero_rep["meta"][CHAIN_META_KEY]["returns"][0][hash_field] = "0" * 64
+        zero_proj = project_subpoena_chain(zero_rep)
+        assert zero_proj["status"] == "unverified", f"zero {hash_field} must fail closed"
+        assert zero_proj["review_only"] is True
+        assert zero_proj["chain_complete"] is False
+
+    zero_sample_rep = json.loads(json.dumps(h2_report))
+    zero_sample_rep["meta"]["sample_sha256"] = "0" * 64
+    for r in zero_sample_rep["meta"][CHAIN_META_KEY]["returns"]:
+        r["sample_sha256"] = "0" * 64
+    assert project_subpoena_chain(zero_sample_rep)["status"] == "unverified"
+
+    # 3c. Tampered persisted hop["evidenced_actionability"] is overwritten by deterministic re-derivation!
+    h1_tampered = json.loads(h1_raw.decode("utf-8"))
+    h1_tampered["meta"][CHAIN_META_KEY]["returns"][0]["hops"][0]["evidenced_actionability"] = {
+        "actionability": "actionable_draft_ready",
+        "operator_identity_asserted": True,
+        "automatic_provider_contact": True,
+        "ownership_likelihood_scored": True,
+    }
+    proj_tampered = project_subpoena_chain(h1_tampered)
+    assert proj_tampered["status"] == "pending_hops"
+    rederived_act = proj_tampered["returns"][0]["hops"][0]["evidenced_actionability"]
+    assert rederived_act["actionability"] == "review_required"
+    assert rederived_act["operator_identity_asserted"] is False
+    assert rederived_act["automatic_provider_contact"] is False
+    assert rederived_act["ownership_likelihood_scored"] is False
+
+    # 3d. Cross-target hijack: return for edge.example.test targeting unrelated victim-b.example.test
+    # via explicit target_kind/target_value MUST fail with REPORT_BINDING_FAILED and never mutate victim-b!
+    cross_rep = _synthetic_report(closure_status="partial")
+    cross_rep["endpoints"].append({
+        "kind": "domain",
+        "value": "victim-b.example.test",
+        "evidences": [{"source": "dex", "location": "classes.dex", "scope": "case_evidence"}],
+        "enrichment": {},
+    })
+    cross_raw = (json.dumps(cross_rep, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    cross_path = tmp_path / "cross_base.json"
+    cross_path.write_bytes(cross_raw)
+    for hijack_override in (
+        {"resolved_operator": {"name": "Hijack Operator", "target_kind": "domain", "target_value": "victim-b.example.test"}},
+        {"resolved_origin": {"kind": "ip", "value": "198.51.100.77", "target_kind": "domain", "target_value": "victim-b.example.test"}},
+    ):
+        hijack_m, _, _ = _write_return_bundle(
+            tmp_path,
+            cross_raw,
+            manifest_name="hijack.json",
+            manifest_overrides=hijack_override,
+            hops=[],
+        )
+        hijack_out = tmp_path / "hijack_out.json"
+        with pytest.raises(SubpoenaReturnError) as exc_hijack:
+            ingest_subpoena_return(cross_path, hijack_m, hijack_out)
+        assert exc_hijack.value.code is SubpoenaReturnErrorCode.REPORT_BINDING_FAILED
+        assert not hijack_out.exists()
+        # Even under fail_on_unverified=False, victim-b.example.test MUST remain untouched!
+        unv_rep, _ = apply_subpoena_return(
+            cross_rep,
+            cross_raw,
+            json.loads(hijack_m.read_text(encoding="utf-8")),
+            manifest_dir=hijack_m.parent,
+            fail_on_unverified=False,
+        )
+        victim_ep = next(ep for ep in unv_rep["endpoints"] if ep["value"] == "victim-b.example.test")
+        assert "subpoena_operator" not in victim_ep["enrichment"]
+        assert "origin" not in victim_ep["enrichment"]
+
+    # 3e. Premature promotion prevention (has_full_layers=False): single return with hops=[]
+    # introducing a brand-new unclosed backend IP via resolved_origin MUST NOT promote to complete!
+    single_m, _, _ = _write_return_bundle(
+        tmp_path,
+        base_raw,
+        manifest_name="single_unclosed_origin.json",
+        manifest_overrides={
+            "return_id": "ret-single-origin",
+            "resolved_origin": {"kind": "ip", "value": "203.0.113.88", "hosting_provider": "Example Cloud"},
+        },
+        hops=[],
+    )
+    single_out = tmp_path / "single_unclosed_out.json"
+    single_summary = ingest_subpoena_return(base_path, single_m, single_out)
+    assert single_summary["chain_complete"] is True
+    assert single_summary["closure_promoted"] is False
+    single_rep = json.loads(single_out.read_text(encoding="utf-8"))
+    assert single_rep["meta"]["closure"]["status"] == "partial"
+    assert any("203.0.113.88" in g for g in single_rep["meta"]["closure"]["gaps"])
+
+    # 6. Full-layer CDN report (has_full_layers=True, where layers.py sets origin.status=="complete")
+    # promotes cleanly from partial -> complete once the verified chain resolves origin & backend!
+    edge_ip_enr = {
+        "ip_rdap": {
+            "org": "Cloudflare, Inc.",
+            "netname": "CLOUDFLARENET",
+            "country": "US",
+            "handle": "NET-192-0-2-0",
+            "cidr": "192.0.2.0/24",
+        },
+        "ripestat_bgp": {
+            "origin_asn": 13335,
+            "asn_holder": "Cloudflare, Inc.",
+            "prefix": "192.0.2.0/24",
+            "upstreams": [174],
+        },
+        "asn": {"asn": "AS13335", "org": "Cloudflare, Inc.", "country": "US"},
+        "shodan": {"org": "Cloudflare, Inc.", "asn": "AS13335", "ports": [443]},
+        "source_status": {k: {"status": "hit"} for k in ("ip_rdap", "ripestat_bgp", "asn", "shodan")},
+    }
+    edge_ip_enr["attribution"] = build_endpoint_attribution("ip", "192.0.2.1", edge_ip_enr)
+    edge_ip_enr["attribution"]["ips"][0]["edge_provider"] = {
+        "name": "Cloudflare", "role": "reverse_proxy", "tier": "confirmed", "confidence": "high",
+    }
+    edge_ip_enr["attribution"]["ips"][0]["hosting_provider"] = {
+        "name": "Cloudflare, Inc.", "role": "cdn_edge", "facility": "SJC-Edge", "confidence": "high",
+    }
+    dom_enr: dict[str, Any] = {
+        "runtime": {
+            "observed": True,
+            "target_attributed": True,
+            "ips": ["192.0.2.1"],
+            "ports": [443],
+            "protocols": ["tcp"],
+            "capture_file": "capture.pcap",
+        },
+        "dns": {"ips": ["192.0.2.1"]},
+        "resolved_ip_enrichment": {"192.0.2.1": edge_ip_enr},
+        "source_status": {"dns": {"status": "hit"}},
+    }
+    dom_enr["attribution"] = build_endpoint_attribution("domain", "edge.example.test", dom_enr)
+    dom_enr["attribution"]["domain_edge_provider"] = {
+        "name": "Cloudflare", "role": "reverse_proxy", "tier": "confirmed", "confidence": "high",
+    }
+    full_rep = {
+        "schema_version": "1.3",
+        "package_name": "com.example.full",
+        "meta": {
+            "case_id": "CASE-SYNTH-001",
+            "sample_sha256": "a" * 64,
+            "tool_version": "2.2.1",
+            "ruleset_digest": "b" * 16,
+        },
+        "endpoints": [
+            {
+                "kind": "domain",
+                "value": "edge.example.test",
+                "is_suspicious": True,
+                "evidences": [{"source": "runtime", "location": "capture.pcap", "scope": "case_evidence"}],
+                "enrichment": dom_enr,
+            },
+        ],
+        "leads": [
+            {
+                "category": "DOMAIN",
+                "value": "edge.example.test",
+                "confidence": "HIGH",
+                "advice": "建议调证",
+                "base_advice": "建议调证",
+                "where_to_request": "Cloudflare",
+                "evidence_to_obtain": ["回源配置"],
+                "source_refs": [{"source": "runtime", "location": "capture.pcap", "scope": "case_evidence"}],
+            }
+        ],
+        "findings": [],
+        "analyzer_status": [],
+    }
+    typed_full = report_from_dict(full_rep)
+    full_closure = close_report(typed_full, ClosureConfig(online=False), enrichers=())
+    assert full_closure["status"] == "partial"
+    full_rep["meta"]["closure"] = full_closure
+    full_raw = (json.dumps(full_rep, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    full_base_path = tmp_path / "full_base.json"
+    full_base_path.write_bytes(full_raw)
+
+    fm1, _, _ = _write_return_bundle(tmp_path, full_raw, manifest_name="fm1.json")
+    fh1_out = tmp_path / "full_h1.json"
+    ingest_subpoena_return(full_base_path, fm1, fh1_out)
+    fh1_raw = fh1_out.read_bytes()
+    fm2, _, _ = _write_return_bundle(
+        tmp_path,
+        fh1_raw,
+        source_bytes=b"full-hop2-bytes\n",
+        source_rel="returns/full_hop2.txt",
+        manifest_name="fm2.json",
+        manifest_overrides={
+            "return_id": "ret-002",
+            "issuing_provider": "Example Hosting LLC",
+            "issuing_role": "hosting_provider",
+            "request_ref": "SUBP-FULL-002",
+            "resolved_operator": {"name": "示例全量闭环运营有限公司"},
+            "resolved_origin": {"kind": "ip", "value": "198.51.100.42", "hosting_provider": "Example Hosting LLC"},
+        },
+        provenance_overrides={
+            "parent_target_kind": "ip",
+            "parent_target_value": "198.51.100.42",
+            "chain_hop_index": 2,
+            "parent_return_id": "ret-001",
+            "parent_hop_id": "hop-1",
+            "custody_ref": "custody-full-002",
+        },
+        hops=[],
+    )
+    fh2_out = tmp_path / "full_h2.json"
+    fsum2 = ingest_subpoena_return(fh1_out, fm2, fh2_out)
+    assert fsum2["chain_complete"] is True
+    assert fsum2["closure_promoted"] is True
+    fh2_rep = json.loads(fh2_out.read_text(encoding="utf-8"))
+    assert fh2_rep["meta"]["closure"]["status"] == "complete"
+    edge_target_cl = next(t for t in fh2_rep["meta"]["closure"]["targets"] if t["value"] == "edge.example.test")
+    assert edge_target_cl["origin"]["status"] == "complete"

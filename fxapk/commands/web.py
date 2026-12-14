@@ -219,6 +219,11 @@ def capture_web(
     out: Path = typer.Option(..., "--out", help="新建私有 HAR 文件，拒绝覆盖"),
     authorized: bool = typer.Option(False, "--authorized", help="确认对输入网址及允许的跳转主机有采集授权"),
     allow_host: list[str] = typer.Option([], "--allow-host", help="允许的额外跳转主机，可重复"),
+    follow_cross_host: bool = typer.Option(
+        False,
+        "--follow-cross-host",
+        help="允许跟随跨主机 HTTP 重定向（每跳仍强制公网 DNS/IP SSRF 校验、固定 IP、禁 Cookie 与字节上限）",
+    ),
     max_hops: int = typer.Option(5, "--max-hops", min=1, max=10),
 ) -> None:
     """联网抓取授权 HTTP 跳转与响应，供 analyze-web 分析；不执行网页 JS。"""
@@ -232,7 +237,13 @@ def capture_web(
         typer.echo("输出已存在，拒绝覆盖；未发起请求。", err=True)
         raise typer.Exit(code=2)
     try:
-        result = capture_http(url, authorized=True, allowed_hosts=tuple(allow_host), max_hops=max_hops)
+        result = capture_http(
+            url,
+            authorized=True,
+            allowed_hosts=tuple(allow_host),
+            allow_cross_host_redirects=follow_cross_host,
+            max_hops=max_hops,
+        )
         raw = (json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
         if not atomic_create_bytes(out, raw):
             raise ValueError("output_exists")

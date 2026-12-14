@@ -333,3 +333,67 @@ def test_unknown_censys_target_does_not_take_shared_budget_from_explicit_ip(kind
         "await_resolved_ip_evidence", "deferred_query_budget"]
     assert work["proposed_query_count"] == 1
     assert work["deferred_query_count"] == 9
+
+
+def test_provider_review_surfaces_verified_operator_but_hides_in_omit_and_rejects_forged():
+    # Subpoena-verified operator with complete proof fields -> verified in raw, redacted in omit.
+    verified_target = target()
+    verified_target["actual_service_operator"] = {
+        "status": "complete",
+        "evidence": {
+            "name": "VERIFIED OPERATOR CANARY",
+            "source": "subpoena_return",
+            "confidence": "high",
+            "return_id": "ret-002",
+            "source_sha256": "1" * 64,
+            "claims_sha256": "2" * 64,
+        },
+    }
+    omit_plan = build_provider_review_plan([verified_target], evidence_values="omit")
+    assert "VERIFIED OPERATOR CANARY" not in json.dumps(omit_plan)
+    omit_op = next(r for r in omit_plan["targets"][0]["roles"] if r["role"] == "service_operator")
+    assert omit_op["verified"] is True
+    assert omit_op["verification_status"] == "verified"
+    assert "candidate_entities" not in omit_op
+
+    raw_plan = build_provider_review_plan([verified_target], evidence_values="raw")
+    assert raw_plan["operator_identity_asserted"] is True
+    raw_op = next(r for r in raw_plan["targets"][0]["roles"] if r["role"] == "service_operator")
+    assert raw_op["verified"] is True
+    assert raw_op["candidate_entities"] == ["VERIFIED OPERATOR CANARY"]
+
+    # Verified ICP filing -> candidate_entities populated in raw, verified=False (requires subpoena corroboration).
+    icp_target = target()
+    icp_target["actual_service_operator"] = {
+        "status": "partial",
+        "evidence": {
+            "name": "ICP OPERATOR CANARY",
+            "source": "icp_filing",
+            "confidence": "medium",
+            "license_no": "京ICP备2026000001号",
+        },
+    }
+    icp_plan = build_provider_review_plan([icp_target], evidence_values="raw")
+    assert icp_plan["operator_identity_asserted"] is False
+    icp_op = next(r for r in icp_plan["targets"][0]["roles"] if r["role"] == "service_operator")
+    assert icp_op["verified"] is False
+    assert icp_op["verification_status"] == "candidate_requires_review"
+    assert icp_op["candidate_entities"] == ["ICP OPERATOR CANARY"]
+
+    # Forged / incomplete / zero-hash / placeholder / CDN operator evidence must be rejected!
+    for bad_ev in (
+        {"name": "FORGED NO CLAIMS", "source": "subpoena_return", "return_id": "ret-1", "source_sha256": "1" * 64},
+        {"name": "FORGED ZERO HASH", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "0" * 64, "claims_sha256": "2" * 64},
+        {"name": "FORGED DV CERT", "source": "tls_certificate_ov_ev", "cert_type": "DV", "certificate_sha256": "a" * 64},
+        {"name": "Unknown", "source": "icp_filing", "license_no": "京ICP备1号"},
+        {"name": "Cloudflare, Inc.", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "2" * 64},
+    ):
+        forged_target = target()
+        forged_target["actual_service_operator"] = {"status": "complete", "evidence": bad_ev}
+        forged_plan = build_provider_review_plan([forged_target], evidence_values="raw")
+        assert forged_plan["operator_identity_asserted"] is False
+        forged_op = next(r for r in forged_plan["targets"][0]["roles"] if r["role"] == "service_operator")
+        assert forged_op["verified"] is False
+        assert "candidate_entities" not in forged_op or not forged_op["candidate_entities"]

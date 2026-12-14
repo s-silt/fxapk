@@ -249,3 +249,113 @@ def test_http_budget_and_allowlist_stop_later_connections(tmp_path, monkeypatch)
                       checks=["business"], url="https://api.example.test/public")
     path = pt.run_plan(p, tmp_path, report(), authorized=True)
     assert calls == [] and json.loads(path.read_text())["outcome"] == "skipped_not_allowed"
+
+
+def test_compare_http_and_run_http_check_preserve_computed_origin_status(monkeypatch):
+    from fxapk.core import probe_checks as pc
+
+    ref_row = {
+        "outcome": "observed",
+        "body_complete": True,
+        "representation_complete": True,
+        "http_status": 200,
+        "body_sha256": "a" * 64,
+        "peer_ip": "192.0.2.1",
+        "sni": "api.example.test",
+        "port": 443,
+        "request_target": "/static.json",
+        "method": "GET",
+        "host_header": "api.example.test",
+        "tls_verified": True,
+        "certificate_sha256": "d" * 64,
+        "certificate_subject": {"organizationName": "Acme Direct Corp"},
+        "certificate_san": ["api.example.test"],
+        "characteristic_headers": {"etag": '"etag-1"'},
+    }
+    cand_match = {**ref_row, "peer_ip": "192.0.2.2"}
+    confirmed = pc.compare_http("resource", [ref_row, cand_match])
+    assert confirmed["outcome"] == "resource_bytes_match"
+    assert confirmed["origin_status"] == "confirmed"
+    assert "body_sha256_match" in confirmed["matched_signals"]
+    assert any(s.startswith("tls_") for s in confirmed["matched_signals"])
+    assert any(s.startswith("header_") for s in confirmed["matched_signals"])
+
+    cand_body_only = {
+        **ref_row,
+        "peer_ip": "192.0.2.2",
+        "tls_verified": False,
+        "certificate_sha256": None,
+        "characteristic_headers": {},
+    }
+    single = pc.compare_http("resource", [{**ref_row, "characteristic_headers": {}, "certificate_sha256": None}, cand_body_only])
+    assert single["origin_status"] == "candidate_matched"
+
+    cand_mismatch = {
+        **ref_row,
+        "peer_ip": "192.0.2.2",
+        "body_sha256": "b" * 64,
+        "tls_verified": False,
+        "certificate_sha256": None,
+        "characteristic_headers": {},
+    }
+    mismatch = pc.compare_http("resource", [ref_row, cand_mismatch])
+    assert mismatch["outcome"] == "resource_bytes_differ"
+    assert mismatch["origin_status"] == "mismatch"
+
+    # run_http_check must NOT overwrite computed origin_status back to "not_confirmed".
+    responses = iter([
+        {**ref_row, "label": "reference", "consumed_bytes": 10},
+        {**cand_match, "label": "candidate", "consumed_bytes": 10},
+    ])
+    monkeypatch.setattr(pc, "observe_http", lambda req, **kw: {**req, **next(responses)})
+    p = plan(checks=["resource"], resource_url="https://api.example.test/static.json")
+    result = pc.run_http_check(
+        "resource", p, {"requests": 4, "bytes": 4096, "deadline": 10**12}
+    )
+    assert result["origin_status"] == "confirmed"
+
+
+def test_compare_http_blocks_cdn_edge_candidate_on_resource_and_host_compare():
+    from fxapk.core import probe_checks as pc
+
+    ref_row = {
+        "outcome": "observed",
+        "body_complete": True,
+        "representation_complete": True,
+        "http_status": 200,
+        "body_sha256": "a" * 64,
+        "peer_ip": "192.0.2.1",
+        "sni": "api.example.test",
+        "port": 443,
+        "request_target": "/static.json",
+        "method": "GET",
+        "host_header": "api.example.test",
+        "tls_verified": True,
+        "certificate_sha256": "d" * 64,
+        "certificate_subject": {"organization": "Acme Customer Corp"},
+        "certificate_san": ["api.example.test"],
+        "characteristic_headers": {"etag": '"etag-1"'},
+    }
+    cand_cdn_edge = {
+        **ref_row,
+        "peer_ip": "192.0.2.2",
+        "response_headers": [["cf-ray", "8a1234567890abcd-LAX"], ["etag", '"etag-1"']],
+    }
+    res_cdn = pc.compare_http("resource", [ref_row, cand_cdn_edge])
+    assert res_cdn["origin_status"] == "not_confirmed"
+    assert "candidate_is_cdn_edge" in res_cdn["reasons"]
+
+    hc_a = {
+        **ref_row,
+        "host_header": "api.example.test",
+        "response_headers": [["cf-ray", "8a1234567890abcd-LAX"]],
+    }
+    hc_b = {
+        **ref_row,
+        "host_header": "default.invalid",
+        "body_sha256": "b" * 64,
+        "response_headers": [["cf-ray", "8a1234567890abcd-LAX"]],
+    }
+    hc_cdn = pc.compare_http("host-compare", [hc_a, hc_b])
+    assert hc_cdn["origin_status"] == "not_confirmed"
+    assert "candidate_is_cdn_edge" in hc_cdn["reasons"]

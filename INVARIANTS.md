@@ -62,8 +62,8 @@
 - 文件：`tests/formal/test_z3_subpoena_chain.py`（依赖可选 `z3-solver`；本轮文档更新未执行测试，执行状态以最近一次 CI/本地运行为准）。
 - 被测：`fxapk.core.subpoena_return` 中的 `can_complete_chain`、`evaluate_chain_status`、`project_closure_after_return`、`hop_is_confirmed_pending`、`can_publish_exclusive_output`。
 - 不变量：
-  - 回执链完结：未绑定基线报告、未核验本地原件字节、非直接 `case_evidence` 作用域、溯源无效、缺乏独立认证（自述不作数）、空回执列表或仍有 `pending` 下一跳 → 永不为 `complete`（UNSAT）；全部满足且无待办下一跳存在 `complete`（SAT），并与生产函数做有限域穷举差分比对。
-  - 闭环不升级：非 `complete` 闭环永不因回执摄入升为 `complete`（UNSAT）；原为 `complete` 但存在未完结或未核验回执时必须降为 `partial`（UNSAT）。
+  - 回执链完结：未绑定基线报告、未核验本地原件字节、非直接 `case_evidence` 作用域、溯源无效、未生成规范 `claims_sha256` 封签、缺乏哈希绑定核验（清单自述字段以 `SELF_ASSERTION_REJECTED` 拒绝）、空回执列表或仍有 `pending` 下一跳 → 永不为 `complete`（UNSAT）；全部满足且无待办下一跳存在 `complete`（SAT），并与生产函数做有限域穷举差分比对。
+  - 有条件闭环晋升（Sound Conditional Promotion）：未核验、未封签、非 `case_evidence` 或仍有待办下一跳的回执链永不晋升闭环（UNSAT）；闭环门禁未全部满足时永不晋升（UNSAT）；致命 `failed` 或 `None` 闭环永不晋升（UNSAT）；原为 `complete` 但存在未完结或未核验回执时必须降为 `partial`（UNSAT）；仅当全链经 `claims_sha256` 封签核验完结且所有闭环门禁满足时，确定性将 `partial` 晋升为 `complete`（SAT，且结果不为 `complete` 为 UNSAT）。
   - 下一跳发函资格：任一绑定、字节核验、直接作用域、溯源、确认、待办状态、目标格式、受文方或取证清单条件不满足 → 永不具备发函资格（UNSAT）。
   - 独占原子发布：目标已存在、目标或其祖先含符号链接、或与任一输入路径互为别名 → 永不发布（UNSAT）。
 - 范围外：文件描述符固定、Windows ACL 保护检查与 JSON 字节流上限由单元测试而非有限 Z3 模型覆盖。

@@ -91,6 +91,8 @@ def evaluate_evidence(evidence: object, purpose: str) -> Verdict:
         reasons.add("not_reachable")
     if source == "static-dex-xref" and purpose not in {"dex_query", "model_summary"}:
         reasons.add("static_xref_not_runtime")
+    if source in {"origin-check", "subpoena-return"} and purpose == "closure_candidate":
+        reasons.add("downstream_evidence_not_app_contact")
     if reasons:
         return Verdict("review", tuple(sorted(reasons)))
     runtime = isinstance(source, str) and source in OBSERVED_CONTACT_SOURCES

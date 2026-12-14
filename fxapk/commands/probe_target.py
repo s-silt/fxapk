@@ -69,7 +69,17 @@ def probe_target(
         typer.echo(f"按计划对白名单目标最多执行 {plan['planned_requests']} 次连接；目标会收到所列 SNI/Host/路径。归档含原始响应，未脱敏。", err=True)
         receipt = run_plan(plan, out, payload, authorized=True, ownership_material=material, ownership_key=key,
                            binding_material=bindings, binding_key=bindings_key)
-        typer.echo(json.dumps({"receipt": str(receipt), "origin_status": "not_confirmed"}))
+        archived_plan_path = receipt.parent / "plan.json"
+        computed_origin_status = "not_confirmed"
+        if archived_plan_path.is_file():
+            archived_plan = json.loads(archived_plan_path.read_bytes())
+            if isinstance(archived_plan, dict):
+                computed_origin_status = str(archived_plan.get("origin_status") or "not_confirmed")
+        elif receipt.is_file():
+            receipt_data = json.loads(receipt.read_bytes())
+            if isinstance(receipt_data, dict):
+                computed_origin_status = str(receipt_data.get("origin_status") or "not_confirmed")
+        typer.echo(json.dumps({"receipt": str(receipt), "origin_status": computed_origin_status}))
     except (ValueError, OSError) as exc:
         typer.echo(f"probe-target failed: {type(exc).__name__}: {exc}", err=True)
         raise typer.Exit(code=2) from exc

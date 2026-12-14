@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import base64
+from collections.abc import Mapping
 import ipaddress
 import logging
 import math
@@ -603,6 +605,333 @@ def _fronting_candidate(observed: dict[str, Any]) -> dict[str, Any]:
                   tier="clustered", cluster_id=None, confidence=CONF_LOW)
 
 
+_OID_EV = "2.23.140.1.1"
+_OID_OV = "2.23.140.1.2.2"
+_OID_DV = "2.23.140.1.2.1"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_OPERATOR_SOURCE_PRECEDENCE: dict[str, int] = {
+    "subpoena_return": 3,
+    "tls_certificate_ov_ev": 2,
+    "icp_filing": 1,
+}
+VERIFIED_OPERATOR_SOURCES: frozenset[str] = frozenset(_OPERATOR_SOURCE_PRECEDENCE)
+_DV_ISSUER_SUBSTRINGS: tuple[str, ...] = (
+    "let's encrypt",
+    "lets encrypt",
+    "zerossl",
+    "buypass",
+    "gts-dv",
+    "gts ca 1p5",
+    "sectigo-dv",
+    "sectigo rsa domain validation",
+    "sectigo ecc domain validation",
+    "domain validation",
+    "domain control validated",
+    "dv ssl",
+    "dv tls",
+)
+_DV_ISSUER_EXACT_CN: frozenset[str] = frozenset({
+    "we1", "we2", "wr1", "wr2", "e1", "e5", "e6", "e7", "e8", "e9",
+    "r3", "r10", "r11", "r12", "r13", "r14", "gts ca 1p5",
+})
+_DV_ISSUER_CN_PREFIXES: tuple[str, ...] = (
+    "r10", "r11", "r12", "r13", "r14", "e5", "e6", "e7", "e8", "e9",
+    "we1", "we2", "wr1", "wr2",
+)
+_ZERO_SHA256 = "0" * 64
+_PLACEHOLDER_OPERATOR_NAMES: frozenset[str] = frozenset({
+    "unknown", "n/a", "na", "none", "null", "default", "example",
+    "example inc", "example inc.", "example corp", "example org",
+    "test", "localhost", "my company", "company", "organization",
+    "org", "inc", "ltd", "private", "redacted", "not provided",
+    "domain control validated", "internet widgits pty ltd",
+    "someorganization", "some-organization", "default company ltd",
+    "-", "--", "未知", "无",
+})
+
+
+def _valid_operator_name(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(value.strip().split())
+    if not cleaned or cleaned.lower() in _PLACEHOLDER_OPERATOR_NAMES:
+        return ""
+    return cleaned
+
+
+def _is_nonzero_sha256(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value)) and value.lower() != _ZERO_SHA256
+
+
+def _is_dv_issuer(issuer: Mapping[str, Any]) -> bool:
+    org = _s(issuer.get("organization"))
+    cn = _s(issuer.get("common_name"))
+    if cn in _DV_ISSUER_EXACT_CN:
+        return True
+    if any(cn.startswith(prefix + " ") or cn.startswith(prefix + "-") for prefix in _DV_ISSUER_CN_PREFIXES):
+        return True
+    combined = f"{org} {cn}".strip()
+    if not combined:
+        return False
+    return any(marker in combined for marker in _DV_ISSUER_SUBSTRINGS)
+
+
+def validate_verified_service_operator(evidence: object) -> dict[str, Any] | None:
+    """Shared strict validator for layer-5 ``service_operator`` across all views.
+
+    Rejects missing/forged proof fields, all-zero digests, placeholder names,
+    and shared CDN/platform organizations. Returns a normalized verified record
+    with ``closure_status`` (``complete`` for ``subpoena_return``, ``partial``
+    for ``tls_certificate_ov_ev`` / ``icp_filing``), or ``None``.
+    """
+    from fxapk.core.origin_check import is_shared_cdn_or_platform_org
+
+    if not isinstance(evidence, Mapping):
+        return None
+    source = str(evidence.get("source") or "").strip()
+    if source not in VERIFIED_OPERATOR_SOURCES:
+        return None
+    name = _valid_operator_name(evidence.get("name"))
+    if not name or is_shared_cdn_or_platform_org(name):
+        return None
+    if source == "subpoena_return":
+        return_id = str(evidence.get("return_id") or "").strip()
+        src_sha = str(evidence.get("source_sha256") or "").lower()
+        claims_sha = str(evidence.get("claims_sha256") or "").lower()
+        if not (return_id and _is_nonzero_sha256(src_sha) and _is_nonzero_sha256(claims_sha)):
+            return None
+        return _layer(
+            name=name,
+            source="subpoena_return",
+            confidence=CONF_HIGH,
+            closure_status="complete",
+            return_id=return_id,
+            source_sha256=src_sha,
+            claims_sha256=claims_sha,
+        )
+    if source == "tls_certificate_ov_ev":
+        cert_type = str(evidence.get("cert_type") or "").strip().upper()
+        cert_sha = str(evidence.get("certificate_sha256") or "").lower()
+        if cert_type not in {"OV", "EV"} or not _is_nonzero_sha256(cert_sha):
+            return None
+        return _layer(
+            name=name,
+            source="tls_certificate_ov_ev",
+            confidence=CONF_HIGH if cert_type == "EV" else CONF_MEDIUM,
+            closure_status="partial",
+            cert_type=cert_type,
+            certificate_sha256=cert_sha,
+        )
+    if source == "icp_filing":
+        license_no = str(evidence.get("license_no") or "").strip()
+        if not license_no:
+            return None
+        return _layer(
+            name=name,
+            source="icp_filing",
+            confidence=CONF_MEDIUM,
+            closure_status="partial",
+            license_no=license_no,
+        )
+    return None
+
+
+def _iter_tls_cert_records(enrichment: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    records: list[Mapping[str, Any]] = []
+    tls_block = enrichment.get("tls")
+    if isinstance(tls_block, Mapping):
+        records.append(tls_block)
+    active_obs = enrichment.get("active_observation")
+    if isinstance(active_obs, list):
+        for obs in active_obs:
+            if not isinstance(obs, Mapping):
+                continue
+            records.append(obs)
+            reqs = obs.get("requests")
+            if isinstance(reqs, list):
+                for req in reqs:
+                    if isinstance(req, Mapping):
+                        records.append(req)
+    return records
+
+
+def _extract_ov_ev_cert_operator(
+    enrichment: Mapping[str, Any], *, host: str = ""
+) -> dict[str, Any] | None:
+    from fxapk.core.origin_check import (
+        _is_ip_literal,
+        is_shared_cdn_or_platform_cert,
+        parse_leaf_certificate_der,
+        san_matches_host,
+    )
+
+    best: dict[str, Any] | None = None
+    best_rank = 0
+    for rec in _iter_tls_cert_records(enrichment):
+        if rec.get("tls_verified") is not True:
+            continue
+        parsed: dict[str, Any] = {}
+        raw_b64 = rec.get("certificate_der_base64") or rec.get("der_base64")
+        declared_sha = str(rec.get("certificate_sha256") or "").lower()
+        if isinstance(raw_b64, str) and raw_b64.strip():
+            try:
+                der = base64.b64decode(raw_b64, validate=True)
+                parsed = parse_leaf_certificate_der(der)
+            except (ValueError, TypeError) as exc:
+                logger.debug("[attribution] invalid certificate_der_base64 skipped: %s", type(exc).__name__)
+                continue
+            parsed_sha = str(parsed.get("certificate_sha256") or "").lower()
+            if declared_sha and parsed_sha and declared_sha != parsed_sha:
+                continue
+        has_x509 = "certificate_subject" in parsed or "certificate_issuer" in parsed
+        subject = (
+            parsed.get("certificate_subject")
+            if has_x509
+            else (rec.get("certificate_subject") or rec.get("subject"))
+        )
+        issuer = (
+            parsed.get("certificate_issuer")
+            if has_x509
+            else (rec.get("certificate_issuer") or rec.get("issuer"))
+        )
+        raw_sans = (
+            parsed.get("certificate_san")
+            if has_x509
+            else (rec.get("certificate_san") or rec.get("san"))
+        )
+        raw_oids = (
+            parsed.get("certificate_policy_oids")
+            if has_x509
+            else (rec.get("certificate_policy_oids") or rec.get("policy_oids"))
+        )
+        cert_sha = str(
+            parsed.get("certificate_sha256") or rec.get("certificate_sha256") or ""
+        ).lower()
+        if not isinstance(subject, Mapping):
+            continue
+        issuer_map: Mapping[str, Any] = issuer if isinstance(issuer, Mapping) else {}
+        sans = [str(s).strip().lower().rstrip(".") for s in raw_sans] if isinstance(raw_sans, (list, tuple)) else []
+        policy_oids = {str(o).strip() for o in raw_oids if isinstance(o, str) and o.strip()} if isinstance(raw_oids, (list, tuple, set)) else set()
+
+        target_host = host.strip().lower().rstrip(".")
+        if not target_host or _is_ip_literal(target_host):
+            target_host = str(rec.get("sni") or rec.get("host") or "").strip().lower().rstrip(".")
+        if not target_host or not san_matches_host(target_host, sans):
+            continue
+        if _OID_DV in policy_oids:
+            continue
+        if _is_dv_issuer(issuer_map):
+            continue
+
+        org_name = _valid_operator_name(subject.get("organization") or subject.get("O"))
+        if not org_name:
+            continue
+        if is_shared_cdn_or_platform_cert(
+            subject_org=org_name,
+            sans=sans,
+            edge_provider_observation=rec.get("edge_provider_observation")
+            if isinstance(rec.get("edge_provider_observation"), Mapping)
+            else None,
+        ):
+            continue
+
+        has_loc_state = bool(
+            _valid_operator_name(subject.get("locality") or subject.get("L"))
+            or _valid_operator_name(subject.get("state") or subject.get("ST"))
+        )
+        has_country = bool(str(subject.get("country") or subject.get("C") or "").strip())
+
+        if _OID_EV in policy_oids:
+            cert_type, conf, rank = "EV", CONF_HIGH, 2
+        elif _OID_OV in policy_oids:
+            cert_type, conf, rank = "OV", CONF_MEDIUM, 1
+        elif has_loc_state and has_country:
+            cert_type, conf, rank = "OV", CONF_MEDIUM, 1
+        else:
+            continue
+
+        if not _is_nonzero_sha256(cert_sha):
+            continue
+        if rank > best_rank:
+            best_rank = rank
+            best = _layer(
+                name=org_name,
+                source="tls_certificate_ov_ev",
+                confidence=conf,
+                cert_type=cert_type,
+                certificate_sha256=cert_sha,
+            )
+    return best
+
+
+def resolve_service_operator(
+    enrichment: Mapping[str, Any] | None, *, host: str = ""
+) -> dict[str, Any]:
+    """Resolve layer-5 ``service_operator`` ONLY from 3 verified positive sources.
+
+    Precedence:
+      1. Verified hash-bound ``subpoena_return`` (``confidence="high"``)
+      2. Verified OV/EV TLS leaf certificate Subject O (``high`` EV / ``medium`` OV)
+      3. Verified ICP filing entity (``confidence="medium"``)
+
+    NEVER infers ``service_operator`` from IP RDAP, BGP ASN, cloud/IDC hosting,
+    CDN edge, or Shodan/Censys/FOFA/Hunter AS orgs.
+    """
+    if not isinstance(enrichment, Mapping):
+        return _layer(name=None)
+
+    # 1. Verified hash-bound subpoena return
+    subpoena_op = enrichment.get("subpoena_operator")
+    if (
+        isinstance(subpoena_op, Mapping)
+        and subpoena_op.get("verified") is True
+        and subpoena_op.get("scope") == "case_evidence"
+    ):
+        validated_sub = validate_verified_service_operator(
+            {**subpoena_op, "source": "subpoena_return"}
+        )
+        if validated_sub is not None:
+            validated_sub.pop("closure_status", None)
+            return validated_sub
+
+    # 2. Verified OV/EV TLS leaf certificate Subject O
+    cert_op = _extract_ov_ev_cert_operator(enrichment, host=host)
+    if cert_op is not None:
+        return cert_op
+
+    # 3. Verified ICP filing entity
+    icp = provider_payload_if_hit(enrichment, "icp")
+    if icp and str(icp.get("status") or "").strip().lower() not in {
+        "manual_required", "error", "failed", "no_record", "disabled",
+    }:
+        validated_icp = validate_verified_service_operator(
+            {
+                "name": icp.get("subject"),
+                "source": "icp_filing",
+                "license_no": icp.get("license_no"),
+            }
+        )
+        if validated_icp is not None:
+            validated_icp.pop("closure_status", None)
+            return validated_icp
+
+    return _layer(name=None)
+
+
+def _prefer_operator(first: dict[str, Any] | None, second: dict[str, Any] | None) -> dict[str, Any]:
+    def _rank(op: dict[str, Any] | None) -> int:
+        if not isinstance(op, dict) or not op.get("name"):
+            return 0
+        return _OPERATOR_SOURCE_PRECEDENCE.get(str(op.get("source") or ""), 0)
+
+    r1, r2 = _rank(first), _rank(second)
+    if r1 >= r2 and r1 > 0 and isinstance(first, dict):
+        return dict(first)
+    if r2 > 0 and isinstance(second, dict):
+        return dict(second)
+    return _layer(name=None)
+
+
 def build_ip_attribution(ip: str, signals: dict[str, Any]) -> dict[str, Any]:
     """把一个 IP 的多源信号组装成五层归因（不塌缩）。``signals`` 见各层 + score_edge_provider。绝不抛。
 
@@ -617,6 +946,13 @@ def build_ip_attribution(ip: str, signals: dict[str, Any]) -> dict[str, Any]:
     edge_signals = {**signals, "ip": ip, "origin_category": origin.get("category"),
                     "asn": origin.get("asn") if origin.get("asn") is not None else signals.get("asn")}
     edge = score_edge_provider(edge_signals)
+    raw_op = signals.get("service_operator")
+    validated_op = validate_verified_service_operator(raw_op)
+    if validated_op is not None:
+        validated_op.pop("closure_status", None)
+        service_op = validated_op
+    else:
+        service_op = _layer(name=None)
     return {
         "ip": ip,
         "country": _s(signals.get("country")).upper() or None,
@@ -625,8 +961,8 @@ def build_ip_attribution(ip: str, signals: dict[str, Any]) -> dict[str, Any]:
         "hosting_provider": _hosting_provider(origin, signals.get("ptr")),
         # 命名 edge → 用之；认不出名但有前置指纹 → clustered 候选保留证据；都没有 → 空 edge 层。
         "edge_provider": edge if edge is not None else _fronting_candidate(edge_signals),
-        # ★第 5 层：实际站点运营者——绝不从 ASN/RDAP 推断（那只是基础设施持有方，不是运营者）。
-        "service_operator": _layer(name=None),
+        # ★第 5 层：实际站点运营者——绝不从 ASN/RDAP 推断，仅来自三类正向权威实证。
+        "service_operator": service_op,
     }
 
 
@@ -702,6 +1038,7 @@ _ATTRIBUTION_PROVIDER_SOURCES = (
     "asn",
     "dns",
     "ip_rdap",
+    "icp",
     "response_headers",
     *_ONLINE_ASORG_SOURCES,
 )
@@ -746,7 +1083,9 @@ def _online_as_org(enrichment: dict[str, Any]) -> str | None:
     return None
 
 
-def attribution_from_enrichment(enrichment: dict[str, Any], ip: str = "") -> dict[str, Any] | None:
+def attribution_from_enrichment(
+    enrichment: dict[str, Any], ip: str = "", *, host: str = ""
+) -> dict[str, Any] | None:
     """把端点既有扁平 ``enrichment``（asn/dns/ip_rdap 等子键）映射到五层归因。无可用 IP 归属信号 → None。绝不抛。
 
     映射（诚实、按各富化器**真实 schema**）：``asn`` 子键 {asn,org,isp,country} → origin_network + hosting_provider；
@@ -758,6 +1097,7 @@ def attribution_from_enrichment(enrichment: dict[str, Any], ip: str = "") -> dic
     """
     if not isinstance(enrichment, dict):
         return None
+    service_op = resolve_service_operator(enrichment, host=host)
     enrichment = _licensed_attribution_enrichment(enrichment)
     asn_e = provider_payload_if_hit(enrichment, "asn")
     dns_e = provider_payload_if_hit(enrichment, "dns")
@@ -768,12 +1108,22 @@ def attribution_from_enrichment(enrichment: dict[str, Any], ip: str = "") -> dic
     # ip-api org/isp 优先；均空时回落 case-close 在线源（FOFA/Hunter/Shodan…）的 as_org 补网络运营方。
     # 提前算并纳入早期返回判据——否则只有 fofa/hunter（无 asn/dns/ip_rdap）时会在提取 as_org 前误返回 None。
     online_org = _online_as_org(enrichment)
-    if not asn_e and not dns_e and not ip_rdap and not online_org and not tls_e and not response_headers:
+    if (
+        not asn_e
+        and not dns_e
+        and not ip_rdap
+        and not online_org
+        and not tls_e
+        and not response_headers
+        and not service_op.get("name")
+    ):
         return None
     signals: dict[str, Any] = {
         "country": asn_e.get("country"),
         "asn": {"asn": asn_e.get("asn"), "org": asn_e.get("org") or asn_e.get("isp") or online_org},
     }
+    if service_op.get("name"):
+        signals["service_operator"] = service_op
     if response_headers:
         signals["response_headers"] = response_headers
     # ★IP-RDAP（IpRdapEnricher，applies_to=['ip']）是 IP **资源登记方** → resource_holder（第 1 层）。
@@ -794,12 +1144,13 @@ def attribution_from_enrichment(enrichment: dict[str, Any], ip: str = "") -> dic
         if _s(sval):
             signals[skey] = _s(sval)
     # ★有效信号判据（不塞空壳）：子键非空但字段全 None（如 {"asn":{"asn":None}}）时，至少要有一个可解析
-    # ASN / 资源登记方 / 国家 / CNAME / 响应头 / 前置指纹，否则五层全 unknown 无归因价值 → 返回 None。
+    # ASN / 资源登记方 / 国家 / CNAME / 响应头 / 前置指纹 / 正向核验运营主体，否则五层全 unknown 无归因价值 → 返回 None。
     asn_num, _ = _parse_asn(signals["asn"].get("asn"))
     if not (asn_num is not None or signals.get("rdap") or _s(signals.get("country"))
             or signals.get("cname_chain") or signals.get("response_headers")
             or _fronting_fingerprint(signals)          # 高区分度前置指纹单独也算有效（可聚 fronting-cluster）
-            or _s(signals["asn"].get("org"))):  # ★仅在线 as_org（无 asn 数值）也算有效——能把 org 归类定 origin_network
+            or _s(signals["asn"].get("org"))           # ★仅在线 as_org（无 asn 数值）也算有效——能把 org 归类定 origin_network
+            or service_op.get("name")):
         return None
     return build_ip_attribution(ip, signals)
 
@@ -903,12 +1254,16 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
     kind_s = _s(kind)
     ips: list[dict[str, Any]] = []
     domain_edge_provider: dict[str, Any] | None = None
+    domain_service_operator: dict[str, Any] | None = None
     dns_e: dict[str, Any] = {}
 
     if kind_s == "domain":
         # 只把 source_status 许可的 DNS payload 交给 CNAME 识别；失败/跳过的旧值不得复活。
         dns_e = provider_payload_if_hit(enrichment, "dns")
         domain_edge_provider = tenant_distribution_edge(str(value or ""), dns_e)
+        resolved_dom_op = resolve_service_operator(enrichment, host=str(value or ""))
+        if resolved_dom_op.get("name"):
+            domain_service_operator = resolved_dom_op
 
     if kind_s == "ip":
         att = attribution_from_enrichment(enrichment, ip=str(value or ""))
@@ -990,6 +1345,13 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
             inherited_edge["inherited_from_domain"] = True
             ip_attribution["edge_provider"] = inherited_edge
 
+    if domain_service_operator is not None:
+        for ip_attribution in ips:
+            ip_attribution["service_operator"] = _prefer_operator(
+                ip_attribution.get("service_operator"),
+                domain_service_operator,
+            )
+
     network_topology = None
     if kind_s == "ip":
         # 独立的路由拓扑投影：只来自 source_status 许可的 bgp_topology payload，前缀须覆盖端点；
@@ -999,7 +1361,7 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
         network_topology = project_network_topology(
             provider_payload_if_hit(enrichment, "bgp_topology"), ip=str(value or ""))
 
-    if not ips and domain_edge_provider is None and network_topology is None:
+    if not ips and domain_edge_provider is None and network_topology is None and domain_service_operator is None:
         return None
     result: dict[str, Any] = {
         "endpoint": str(value or ""),
@@ -1008,6 +1370,8 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
     }
     if domain_edge_provider is not None:
         result["domain_edge_provider"] = domain_edge_provider
+    if domain_service_operator is not None:
+        result["service_operator"] = domain_service_operator
     if network_topology is not None:
         result["network_topology"] = network_topology
     return result

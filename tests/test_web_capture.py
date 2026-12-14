@@ -190,3 +190,125 @@ def test_interrupted_body_preserves_received_prefix(monkeypatch):
     assert row["_body_truncated"] is True
     assert "private error payload" not in json.dumps(result)
     assert result["_capture"]["gaps"] == ["read_failed:TimeoutError"]
+
+
+def test_allow_cross_host_redirects_tracks_hops_and_cli_flag(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+    from fxapk.cli import app
+
+    responses = [
+        Response(status=302, headers={"Location": "https://cdn.other.example.test/landing"}),
+        Response(b"<html>cross-host-ok</html>", headers={"Content-Type": "text/html"}),
+    ]
+    session = setup(monkeypatch, responses)
+    result = web_capture.capture_http(
+        "https://entry.example.test/",
+        authorized=True,
+        allow_cross_host_redirects=True,
+    )
+    assert result["_capture"]["status"] == "captured_http"
+    assert result["_capture"]["allow_cross_host_redirects"] is True
+    assert result["_capture"]["cross_host_hops"] == [
+        {"hop_index": 1, "from_host": "entry.example.test", "to_host": "cdn.other.example.test"}
+    ]
+    assert len(session.calls) == 2
+
+    # CLI --follow-cross-host flag wires allow_cross_host_redirects=True.
+    responses2 = [
+        Response(status=302, headers={"Location": "https://jump.example.test/final"}),
+        Response(b"ok"),
+    ]
+    setup(monkeypatch, responses2)
+    out = tmp_path / "cross.har"
+    cli_res = CliRunner().invoke(
+        app,
+        [
+            "capture-web",
+            "https://entry.example.test/",
+            "--authorized",
+            "--follow-cross-host",
+            "--out",
+            str(out),
+        ],
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    saved = json.loads(out.read_text(encoding="utf-8"))
+    assert saved["_capture"]["allow_cross_host_redirects"] is True
+    assert saved["_capture"]["cross_host_hops"] == [
+        {"hop_index": 1, "from_host": "entry.example.test", "to_host": "jump.example.test"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "blocked_ip",
+    [
+        "127.0.0.1",
+        "::1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        _NAT64_REBIND,
+        "::ffff:127.0.0.1",
+    ],
+)
+def test_cross_host_redirect_enforces_per_hop_ssrf_guard(monkeypatch, blocked_ip):
+    import socket
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "entry.example.test":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (_PINNED_IP, 0))]
+        family = socket.AF_INET6 if ":" in blocked_ip else socket.AF_INET
+        sockaddr = (blocked_ip, 0, 0, 0) if family == socket.AF_INET6 else (blocked_ip, 0)
+        return [(family, socket.SOCK_STREAM, 6, "", sockaddr)]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    session = Session([
+        Response(status=302, headers={"Location": "https://ssrf-hop.example.test/secret"}),
+        Response(b"must-never-be-fetched"),
+    ])
+    monkeypatch.setattr(web_capture, "_new_session", lambda: session)
+    result = web_capture.capture_http(
+        "https://entry.example.test/",
+        authorized=True,
+        allow_cross_host_redirects=True,
+    )
+    assert len(session.calls) == 1
+    assert "target_not_verified_public" in result["_capture"]["gaps"]
+    assert result["_capture"]["status"] == "partial"
+
+
+def test_cross_host_redirect_enforces_scheme_userinfo_cycle_and_null_cookies(monkeypatch):
+    # Non-HTTP scheme and credentialed redirect blocked on cross-host hop.
+    for bad_loc in ("file:///etc/passwd", "ftp://other.example.test/x", "https://u:p@other.example.test/"):
+        session = setup(monkeypatch, [Response(status=302, headers={"Location": bad_loc})])
+        res = web_capture.capture_http(
+            "https://entry.example.test/", authorized=True, allow_cross_host_redirects=True
+        )
+        assert len(session.calls) == 1
+        assert "unsupported_or_credentialed_url" in res["_capture"]["gaps"]
+
+    # Redirect cycle detected on cross-host loop.
+    session = setup(
+        monkeypatch,
+        [
+            Response(status=302, headers={"Location": "https://b.example.test/"}),
+            Response(status=302, headers={"Location": "https://entry.example.test/"}),
+        ],
+    )
+    res_cycle = web_capture.capture_http(
+        "https://entry.example.test/", authorized=True, allow_cross_host_redirects=True
+    )
+    assert len(session.calls) == 2
+    assert "redirect_cycle" in res_cycle["_capture"]["gaps"]
+
+    # Real session enforces null cookie policy and trust_env=False.
+    monkeypatch.undo()
+    real_sess = web_capture._new_session()
+    try:
+        assert real_sess.trust_env is False
+        policy = getattr(real_sess.cookies, "_policy", None)
+        assert isinstance(policy, web_capture._NullCookiePolicy)
+        assert policy.set_ok(None, None) is False
+        assert policy.return_ok(None, None) is False
+    finally:
+        real_sess.close()

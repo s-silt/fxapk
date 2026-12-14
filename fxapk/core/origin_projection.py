@@ -1,12 +1,16 @@
 """Connect origin checks to the existing Endpoint/Lead/Finding/report interfaces."""
 from __future__ import annotations
 
+import base64
+from collections.abc import Mapping
 import copy
 from dataclasses import replace
 import hashlib
+import hmac
 import ipaddress
 import json
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -20,7 +24,20 @@ META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
 
 _PRODUCTS = {"aliyun_oss": "阿里云 OSS", "tencent_cos": "腾讯云 COS", "huawei_obs": "华为云 OBS",
              "volcengine_tos": "火山引擎 TOS", "baidu_bos": "百度智能云 BOS", "kingsoft_ks3": "金山云 KS3"}
-_STATUS = {"resource_match": "资源内容匹配", "content_differs": "资源内容不同", "inconclusive": "核验未充分"}
+_STATUS = {
+    "resource_match": "资源内容匹配",
+    "content_differs": "资源内容不同",
+    "inconclusive": "核验未充分",
+    "origin_confirmed": "源站多信号确认",
+    "tls_match": "证书绑定匹配",
+}
+_ORIGIN_STATUS_CN = {
+    "confirmed": "源站已确认",
+    "candidate_matched": "源站候选匹配",
+    "mismatch": "源站内容不匹配",
+    "not_confirmed": "源站未确认",
+}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _apply_provider_results(result: dict[str, Any], check: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -102,22 +119,242 @@ def validate_report_binding(payload: dict[str, Any], plan: dict[str, Any]) -> No
         raise ValueError("Reference host is absent from the selected report")
 
 
+def _provider_from_enrichment(enr: Any) -> str | None:
+    if not isinstance(enr, Mapping):
+        return None
+    att = enr.get("attribution")
+    if isinstance(att, Mapping):
+        for layer in att.get("ips", []) if isinstance(att.get("ips"), list) else ():
+            if not isinstance(layer, Mapping):
+                continue
+            for key, field in (
+                ("hosting_provider", "name"),
+                ("origin_network", "organization"),
+                ("resource_holder", "name"),
+            ):
+                sub = layer.get(key)
+                if isinstance(sub, Mapping):
+                    val = sub.get(field)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+    asn = enr.get("asn")
+    if isinstance(asn, Mapping):
+        for field in ("org", "isp"):
+            val = asn.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    ip_rdap = enr.get("ip_rdap")
+    if isinstance(ip_rdap, Mapping):
+        for field in ("org", "netname"):
+            val = ip_rdap.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _resolve_candidate_provider(
+    result: Mapping[str, Any],
+    candidate_ep: Mapping[str, Any],
+    candidate_ip: str,
+    product: str,
+    enrichment: Mapping[str, Any],
+) -> str | None:
+    direct = _provider_from_enrichment(candidate_ep.get("enrichment"))
+    if direct:
+        return direct
+    endpoints = result.get("endpoints")
+    if candidate_ip and isinstance(endpoints, list):
+        for row in endpoints:
+            if isinstance(row, Mapping) and row.get("kind") == "ip" and row.get("value") == candidate_ip:
+                found = _provider_from_enrichment(row.get("enrichment"))
+                if found:
+                    return found
+    records = enrichment.get("records")
+    if isinstance(records, list):
+        wanted = {candidate_ep.get("value"), candidate_ip}
+        for rec in records:
+            if isinstance(rec, Mapping) and rec.get("target") in wanted:
+                found = _provider_from_enrichment(rec.get("enrichment"))
+                if found:
+                    return found
+    return product if product != "服务商待核" else None
+
+
+def _is_origin_gap_for_host(text: str, ref_host: str) -> bool:
+    low = text.lower()
+    host_low = ref_host.lower()
+    if host_low and host_low in low and ("origin" in low or "源站" in low):
+        return True
+    return "origin_check_reassessment" in low
+
+
+def _clear_resolved_origin_gaps(closure: dict[str, Any], ref_host: str) -> None:
+    closure.pop("origin_check_reassessment_required", None)
+    for field in ("gaps", "next_actions"):
+        raw = closure.get(field)
+        if isinstance(raw, list):
+            closure[field] = [
+                item for item in raw
+                if not (isinstance(item, str) and _is_origin_gap_for_host(item, ref_host))
+            ]
+
+
+def _recompute_closure_after_origin_confirmation(
+    result: dict[str, Any],
+    meta: dict[str, Any],
+    ref_host: str,
+    origin_block: dict[str, Any],
+    provider_name: str | None,
+) -> None:
+    from fxapk.core.closure import ClosureConfig, close_report
+    from fxapk.core.report_io import report_from_dict
+
+    existing_closure = meta.get("closure")
+    if not isinstance(existing_closure, dict):
+        return
+    _clear_resolved_origin_gaps(existing_closure, ref_host)
+    typed = report_from_dict(result)
+    recomputed = close_report(typed, ClosureConfig(online=False), enrichers=())
+    recomputed_targets = recomputed.get("targets")
+    if isinstance(recomputed_targets, list) and recomputed_targets:
+        updated = dict(recomputed)
+        _clear_resolved_origin_gaps(updated, ref_host)
+        meta["closure"] = updated
+        if "subpoena_return_chain" in meta:
+            from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
+
+            apply_subpoena_reassessment_gate(meta, meta["closure"], report=result)
+        return
+    # Hand-crafted minimal closure fixture without selectable leads: update matching target in place.
+    updated_targets: list[Any] = []
+    all_complete = True
+    raw_targets = existing_closure.get("targets")
+    for row in raw_targets if isinstance(raw_targets, list) else ():
+        if not isinstance(row, dict):
+            updated_targets.append(row)
+            all_complete = False
+            continue
+        item = copy.deepcopy(row)
+        val = str(item.get("value") or "").lower().rstrip(".")
+        if val == ref_host:
+            item["origin"] = {"required": True, "status": "complete", "evidence": dict(origin_block)}
+            if isinstance(item.get("gaps"), list):
+                item["gaps"] = [g for g in item["gaps"] if g != "origin"]
+            layers = item.get("layers")
+            if isinstance(layers, dict) and isinstance(layers.get("request_target"), dict):
+                rt_ev = layers["request_target"].setdefault("evidence", {})
+                if isinstance(rt_ev, dict):
+                    if provider_name:
+                        rt_ev["provider"] = provider_name
+                    if origin_block.get("ip"):
+                        rt_ev["origin_ip"] = origin_block["ip"]
+                if provider_name:
+                    layers["request_target"]["status"] = "complete"
+                    layers["request_target"].pop("reason", None)
+                if isinstance(item.get("gaps"), list):
+                    item["gaps"] = [g for g in item["gaps"] if g != "request_target"]
+            if (
+                not item.get("gaps")
+                and (
+                    not isinstance(layers, dict)
+                    or all(
+                        isinstance(layer, dict) and layer.get("status") == "complete"
+                        for layer in layers.values()
+                    )
+                )
+            ):
+                item["status"] = "complete"
+        if item.get("status") not in (None, "complete"):
+            all_complete = False
+        updated_targets.append(item)
+    existing_closure["targets"] = updated_targets
+    if updated_targets and all_complete and not existing_closure.get("gaps"):
+        existing_closure["status"] = "complete"
+    meta["closure"] = existing_closure
+    if "subpoena_return_chain" in meta:
+        from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
+
+        apply_subpoena_reassessment_gate(meta, meta["closure"], report=result)
+
+
+def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, Any] | None:
+    """Derive TLS enrichment strictly from DER bytes matching ``certificate_sha256``."""
+    from fxapk.core.origin_check import parse_leaf_certificate_der
+
+    if obs.get("tls_verified") is not True:
+        return None
+    raw_b64 = obs.get("certificate_der_base64")
+    declared_sha = str(obs.get("certificate_sha256") or "").lower()
+    if not (isinstance(raw_b64, str) and raw_b64.strip() and _SHA256_RE.fullmatch(declared_sha)):
+        return None
+    try:
+        der = base64.b64decode(raw_b64, validate=True)
+    except (ValueError, TypeError):
+        return None
+    actual_sha = hashlib.sha256(der).hexdigest()
+    if not hmac.compare_digest(actual_sha, declared_sha):
+        return None
+    parsed = parse_leaf_certificate_der(der)
+    if "certificate_subject" not in parsed:
+        return None
+    return {
+        "tls_verified": True,
+        "sni": sni,
+        "certificate_sha256": actual_sha,
+        "certificate_der_base64": parsed["certificate_der_base64"],
+        "certificate_san": parsed.get("certificate_san") or [],
+        "certificate_subject": parsed.get("certificate_subject") or {},
+        "certificate_issuer": parsed.get("certificate_issuer") or {},
+        "certificate_policy_oids": parsed.get("certificate_policy_oids") or [],
+    }
+
+
+_ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
+
+
 def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Path) -> dict[str, Any]:
-    """Return a new report; keep every observation and never upgrade existing advice."""
+    """Return a new report; verify recomputed assessment and promote confirmed origin findings."""
+    from fxapk.core.origin_check import compare_resources
+
     validate_report_binding(payload, check)
     raw = receipt.read_bytes()
     if json.loads(raw) != json.loads(json.dumps(check, allow_nan=False)):
         raise ValueError("Receipt content mismatch")
+    observations = check.get("observations")
+    if not isinstance(observations, Mapping):
+        raise ValueError("Receipt missing observations")
+    ref_raw = observations.get("reference")
+    cand_raw = observations.get("candidate")
+    if not isinstance(ref_raw, Mapping) or not isinstance(cand_raw, Mapping):
+        raise ValueError("Receipt missing reference or candidate observation")
+    assessment = check.get("assessment")
+    if not isinstance(assessment, Mapping):
+        raise ValueError("Receipt missing assessment")
+
+    expected = compare_resources(dict(ref_raw), dict(cand_raw))
+    declared_origin_status = str(assessment.get("origin_status") or "not_confirmed")
+    expected_origin_status = str(expected.get("origin_status") or "not_confirmed")
+    if declared_origin_status not in _ORIGIN_STATUS_RANK:
+        raise ValueError("Invalid assessment origin_status")
+    if declared_origin_status != expected_origin_status:
+        raise ValueError("Assessment origin_status contradicts recomputed observations")
+    declared_signals = [
+        str(sig) for sig in (assessment.get("matched_signals") or []) if isinstance(sig, str) and sig
+    ]
+    expected_signals = [
+        str(sig) for sig in (expected.get("matched_signals") or []) if isinstance(sig, str) and sig
+    ]
+    if set(declared_signals) - set(expected_signals):
+        raise ValueError("Assessment matched_signals contradicts recomputed observations")
+
     digest = hashlib.sha256(raw).hexdigest()
     result = copy.deepcopy(payload)
     meta = result["meta"]
     checks = meta.setdefault("origin_checks", [])
     if not isinstance(checks, list):
         raise ValueError("Invalid origin_checks collection")
-    if any(row.get("check_id") == digest for row in checks):
+    if any(isinstance(row, Mapping) and row.get("check_id") == digest for row in checks):
         return result
-    if checks:
-        raise ValueError("Use the original baseline report; chained projections are unsupported")
     enrichment, roles = _apply_provider_results(result, check)
     request = check["candidate"]
     target = request.get("connect_ip") or request["host"]
@@ -128,30 +365,68 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
         kind, category = "domain", LeadCategory.DOMAIN
     storage = request.get("storage") or {}
     product = _PRODUCTS.get(str(storage.get("product", "")), "服务商待核")
-    status = check["assessment"]["status"]
-    ref, cand = check["observations"]["reference"], check["observations"]["candidate"]
+    status = str(expected.get("status") or "inconclusive")
+    origin_status = expected_origin_status
+    matched_signals = expected_signals
+    status_cn = _STATUS.get(status, status)
+    origin_cn = _ORIGIN_STATUS_CN.get(origin_status, origin_status)
+    ref, cand = ref_raw, cand_raw
+    ref_host = str(check["reference"]["host"]).lower().rstrip(".")
+    candidate_ip = str(
+        cand.get("connected_ip")
+        or cand.get("peer_ip")
+        or request.get("connect_ip")
+        or (target if kind == "ip" else "")
+    )
+
+    if origin_status == "confirmed":
+        verdict_note = (
+            f"独立端点多信号印证（{', '.join(matched_signals) or 'multi_signal'}），源站已确认。"
+        )
+        prefix_tag = "【已确认】"
+    elif origin_status == "candidate_matched":
+        verdict_note = (
+            f"独立端点单一正向信号匹配（{', '.join(matched_signals) or 'single_signal'}），"
+            "属源站候选匹配，仍待进一步多信号或回源日志核实。"
+        )
+        prefix_tag = "【候选匹配】"
+    elif origin_status == "mismatch":
+        verdict_note = "独立端点完整响应内容不同且无证书/特征头印证，当前候选未匹配。"
+        prefix_tag = "【待核】"
+    else:
+        verdict_note = (
+            "仅针对指定资源，源站未确认，不代表目标 APK 实连或业务后台。"
+            "内容相同仍可能是共享页面、镜像或代理；内容不同或访问失败不排除源站。"
+        )
+        prefix_tag = "【待核】"
+
     # Full URLs and response headers remain in the controlled receipt; public projections do not copy tokens.
-    detail = (f"【待核】源站候选核验：{target}；{_STATUS[status]}；产品地址线索：{product}。"
-              f"参考域名 {check['reference']['host']}；候选 Host {request['host_header']}；"
+    detail = (f"{prefix_tag}源站候选核验：{target}；{status_cn}；{origin_cn}；产品地址线索：{product}。"
+              f"参考域名 {ref_host}；候选 Host {request['host_header']}；"
               f"SNI {request['sni'] or '无'}；参考/候选 HTTP 状态 {ref.get('http_status', '失败')}/{cand.get('http_status', '失败')}；"
-              f"观测时间 {cand.get('observed_at', '未知')}。仅针对指定资源，源站未确认，不代表目标 APK 实连或业务后台。"
-              "内容相同仍可能是共享页面、镜像或代理；内容不同或访问失败不排除源站。"
+              f"观测时间 {cand.get('observed_at', '未知')}。{verdict_note}"
               f"完整路径、候选来源、请求响应和哈希见核验回执，SHA-256={digest}。")
     coverage = enrichment.get("coverage") or {}
     outcomes = coverage.get("source_outcomes", {})
     detail += f"多源富化状态：{enrichment.get('status', 'not_requested')}；逐源结果统计：{json.dumps(outcomes, ensure_ascii=False)}。"
     if roles:
         detail += "服务商分层线索：" + "；".join(roles) + "。不等于客户或运营主体。"
-    summary = (f"源站候选核验：{_STATUS[status]}；源站未确认；"
+    summary = (f"源站候选核验：{status_cn}；{origin_cn}；"
                f"多源富化：{enrichment.get('status', 'not_requested')}。"
                "完整详情见源站候选核验章节及核验回执。")
     evidence = Evidence(source="origin-check", location=f"origin-check.json#sha256={digest}", snippet=summary)
     ev = _to_jsonable(evidence)
+    evidence_status = (
+        "confirmed" if origin_status == "confirmed"
+        else "candidate_matched" if origin_status == "candidate_matched"
+        else "pending"
+    )
     projection = {"check_id": digest, "case_id": check["case_id"], "target": target,
-                  "reference_host": check["reference"]["host"], "product": product,
-                  "status": status, "origin_status": "not_confirmed", "detail": detail,
+                  "reference_host": ref_host, "product": product,
+                  "status": status, "origin_status": origin_status, "detail": detail,
                   "evidence_id": ev["evidence_id"], "receipt": "origin-check.json",
-                  "storage_scope": storage.get("scope"), "evidence_status": "pending"}
+                  "storage_scope": storage.get("scope"), "evidence_status": evidence_status,
+                  "matched_signals": matched_signals}
     projection.update(enrichment_status=enrichment.get("status", "not_requested"),
                       source_outcomes=outcomes, provider_roles=roles,
                       coverage_relpath=enrichment.get("coverage_relpath"))
@@ -163,12 +438,97 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
         endpoints.append(ep)
     ep.setdefault("evidences", []).append(ev)
     ep.setdefault("enrichment", {}).setdefault("origin_checks", []).append(projection)
+    cand_tls = _verified_tls_enrichment(cand, request.get("sni"))
+    if cand_tls is not None:
+        ep["enrichment"].setdefault("tls", cand_tls)
+
+    ref_ep = next(
+        (
+            r for r in endpoints
+            if isinstance(r, dict)
+            and str(r.get("value") or "").lower().rstrip(".") == ref_host
+        ),
+        None,
+    )
+    if ref_ep is not None and ref_ep is not ep:
+        ref_checks = ref_ep.setdefault("enrichment", {}).setdefault("origin_checks", [])
+        if not any(isinstance(row, Mapping) and row.get("check_id") == digest for row in ref_checks):
+            ref_checks.append(projection)
+    if ref_ep is not None:
+        ref_tls = _verified_tls_enrichment(ref, check["reference"].get("sni"))
+        if ref_tls is not None:
+            ref_ep.setdefault("enrichment", {}).setdefault("tls", ref_tls)
+
+    provider_name = _resolve_candidate_provider(result, ep, candidate_ip, product, enrichment)
     leads = result.setdefault("leads", [])
     lead = next((r for r in leads if r.get("category") == category.value and r.get("value") == target), None)
-    if lead is None:
-        lead = _to_jsonable(Lead(category, target, where_to_request=f"{product}（签约主体待核）",
-            confidence=Confidence.LOW, advice="待核", base_advice="待核"))
-        leads.append(lead)
+    if origin_status == "confirmed":
+        origin_ip_value = candidate_ip or target
+        origin_block: dict[str, Any] = {
+            "ip": origin_ip_value,
+            "ips": [origin_ip_value],
+            "status": "confirmed",
+            "confirmed": True,
+            "hosting_provider": provider_name,
+            "request_target": provider_name,
+            "check_id": digest,
+            "matched_signals": matched_signals,
+        }
+        if ref_ep is not None:
+            ref_ep.setdefault("enrichment", {})["origin"] = origin_block
+        where_req = provider_name or f"{product}（签约主体待核）"
+        if lead is None:
+            lead = _to_jsonable(Lead(
+                category, target, where_to_request=where_req,
+                confidence=Confidence.HIGH, advice="建议调证", base_advice="建议调证",
+            ))
+            leads.append(lead)
+        else:
+            lead["confidence"] = Confidence.HIGH.value
+            lead["advice"] = "建议调证"
+            lead["base_advice"] = "建议调证"
+            if provider_name and (not lead.get("where_to_request") or "待核" in str(lead.get("where_to_request"))):
+                lead["where_to_request"] = provider_name
+        finding_title = "CDN 源站核验已确认"
+        finding_desc = f"{target}：{status_cn}，{origin_cn}（{', '.join(matched_signals)}）。完整结果见源站候选核验章节。"
+        finding_rec = "结合已确认源站地址向对应托管/云服务商调取租户与访问日志。"
+    elif origin_status == "candidate_matched":
+        origin_ip_value = candidate_ip or target
+        if ref_ep is not None:
+            existing_origin = ref_ep.setdefault("enrichment", {}).get("origin")
+            if not (isinstance(existing_origin, Mapping) and existing_origin.get("confirmed") is True):
+                ref_ep["enrichment"]["origin"] = {
+                    "ip": origin_ip_value,
+                    "ips": [origin_ip_value],
+                    "status": "candidate_matched",
+                    "confirmed": False,
+                    "hosting_provider": provider_name,
+                    "request_target": provider_name,
+                    "check_id": digest,
+                    "matched_signals": matched_signals,
+                }
+        if lead is None:
+            lead = _to_jsonable(Lead(
+                category, target, where_to_request=provider_name or f"{product}（签约主体待核）",
+                confidence=Confidence.MEDIUM, advice="待核", base_advice="待核",
+            ))
+            leads.append(lead)
+        elif lead.get("confidence") == Confidence.LOW.value and lead.get("advice") == "待核":
+            lead["confidence"] = Confidence.MEDIUM.value
+        finding_title = "CDN 源站候选核验"
+        finding_desc = f"{target}：{status_cn}，{origin_cn}。完整结果见源站候选核验章节。"
+        finding_rec = "已有单一正向匹配信号，建议补充 TLS/特征头或回源配置进一步确认。"
+    else:
+        if lead is None:
+            lead = _to_jsonable(Lead(
+                category, target, where_to_request=f"{product}（签约主体待核）",
+                confidence=Confidence.LOW, advice="待核", base_advice="待核",
+            ))
+            leads.append(lead)
+        finding_title = "CDN 源站候选核验"
+        finding_desc = f"{target}：{status_cn}，{origin_cn}。完整结果见源站候选核验章节。"
+        finding_rec = "以回源配置或日志进一步核实；保留待核状态。"
+
     lead.setdefault("source_refs", []).append(ev)
     lead["notes"] = (lead.get("notes", "") + "\n" + summary).strip()
     requests = lead.setdefault("evidence_to_obtain", [])
@@ -176,16 +536,16 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
         if item not in requests:
             requests.append(item)
     finding = Finding(
-        id="origin-check." + digest[:16], title="CDN 源站候选核验", severity=Severity.INFO,
-        category="origin-check", description=f"{target}：{_STATUS[status]}，源站未确认。完整结果见源站候选核验章节。",
-        recommendation="以回源配置或日志进一步核实；保留待核状态。",
-        evidences=[replace(evidence, snippet=f"{target}；源站未确认")])
+        id="origin-check." + digest[:16], title=finding_title, severity=Severity.INFO,
+        category="origin-check", description=finding_desc,
+        recommendation=finding_rec,
+        evidences=[replace(evidence, snippet=f"{target}；{origin_cn}")])
     result.setdefault("findings", []).append(_to_jsonable(finding))
-    closure = meta.get("closure")
-    if isinstance(closure, dict) and closure.get("status") == "complete":
-        closure["status"] = "partial"
-        closure["origin_check_reassessment_required"] = True
-        meta["closure"] = closure
+
+    if origin_status == "confirmed":
+        _recompute_closure_after_origin_confirmation(
+            result, meta, ref_host, origin_block, provider_name,
+        )
     from fxapk.core.closure import refresh_visibility_snapshot
     refresh_visibility_snapshot(meta)
     return result
@@ -214,16 +574,16 @@ def publish_projection(payload: dict[str, Any], receipt: Path) -> dict[str, Any]
     return status
 
 
-# Human review metadata for origin candidates.  This feature only consumes
-# pre-supplied report metadata (no ingest API, no lookup).  A manually/
-# authorized-marked block with a fixed schema is recognised, but its self-
-# declared basis, ordinals and provenance enums are NOT proof of original
-# records or authorization: nothing binds them to verifiable in-report
-# evidence, so the summary is always the generic ``no_verifiable_source`` gap
-# with source binding and authorization explicitly unverified.  Ordinals and
-# source labels are only counted (bounded), never echoed as evidence.
-# Candidate IPs/hosts, raw notes or keys are never read or copied, and nothing
-# here fills ``origin.ip/ips/status/confirmed``.
+# Human review metadata for origin candidates.  Unverified self-declared
+# references (basis, ordinals, provenance enums) never prove authorization or
+# origin identity and stay ``status="no_verifiable_source"`` /
+# ``source_binding="unverified"`` / ``authorization="unverified"``.  Only
+# references matching endpoint-scoped verifiable evidence in the report
+# (``check_id`` bound to this endpoint's ``origin_checks`` or
+# ``observation_sha256`` matching ``active_observation``) project
+# ``source_binding="report_bound"`` (with ``authorization`` still ``unverified``
+# unless an authenticated authorization record is verified).  Raw candidate
+# IPs/hosts and notes are never echoed.
 ORIGIN_REVIEW_KEY = "origin_candidate_review"
 _REVIEW_BASIS = frozenset({"manual", "authorized"})
 _REVIEW_PROVENANCE = frozenset({"passive_dns", "certificate_history", "hosting_record", "analyst_review"})
@@ -232,13 +592,52 @@ _REVIEW_MAX_REFS = 8
 _REVIEW_SCAN_CAP = 128
 
 
-def project_origin_candidate_review(enrichment: Any) -> dict[str, Any] | None:
-    """Return a sanitized, bounded, gap-only review summary or ``None``.
+_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _bound_check_status(row: Mapping[str, Any]) -> str | None:
+    st = row.get("origin_status")
+    if st in {"confirmed", "candidate_matched"}:
+        return str(st)
+    return None
+
+
+def _bound_observation_status(row: Mapping[str, Any]) -> str | None:
+    st = row.get("origin_status")
+    if st in {"confirmed", "candidate_matched"}:
+        return str(st)
+    outcome = row.get("outcome")
+    if outcome in {"resource_bytes_match", "content_difference_observed"}:
+        return "candidate_matched"
+    if outcome == "tls_binding_observed" and row.get("tls_verified") is True:
+        return "candidate_matched"
+    return None
+
+
+def _norm_host_token(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    raw = value.strip()
+    if "://" in raw:
+        raw = urlsplit(raw).hostname or ""
+    return raw.strip().lower().rstrip(".")
+
+
+def project_origin_candidate_review(
+    enrichment: Any,
+    *,
+    meta: Mapping[str, Any] | None = None,
+    endpoint_value: str | None = None,
+) -> dict[str, Any] | None:
+    """Return a sanitized, bounded review summary or ``None``.
 
     ``None``: block absent/malformed or not declared manual/authorized.
-    Otherwise always ``status == "no_verifiable_source"``: declared ordinal/enum
-    references are unbound to any original record, so only their bounded count
-    (``unbound_reference_count`` ≤ ``_REVIEW_MAX_REFS``) and ``truncated`` are kept.
+    When candidate entries carry endpoint-scoped report-bound verifiable
+    evidence (``check_id`` matching this endpoint's ``origin_checks`` or
+    ``observation_sha256`` matching ``active_observation``), projects ``status``
+    as ``candidate_matched`` / ``confirmed`` with ``source_binding == "report_bound"``
+    (``authorization`` remains ``"unverified"``). Otherwise stays
+    ``status == "no_verifiable_source"`` with ``source_binding == "unverified"``.
     """
     if not isinstance(enrichment, dict):
         return None
@@ -251,11 +650,82 @@ def project_origin_candidate_review(enrichment: Any) -> dict[str, Any] | None:
     raw_refs = block.get("references")
     if not isinstance(raw_refs, list):
         raw_refs = []
+
+    att_ep = (
+        enrichment.get("attribution", {}).get("endpoint")
+        if isinstance(enrichment.get("attribution"), Mapping)
+        else None
+    )
+    scoped_endpoint = _norm_host_token(endpoint_value) or _norm_host_token(att_ep)
+
+    bound_checks: dict[str, str] = {}
+    ep_checks = enrichment.get("origin_checks")
+    if isinstance(ep_checks, list):
+        for row in ep_checks:
+            if not isinstance(row, Mapping):
+                continue
+            cid = row.get("check_id")
+            st = _bound_check_status(row)
+            if isinstance(cid, str) and _CHECK_ID_RE.fullmatch(cid) and st is not None:
+                if bound_checks.get(cid) != "confirmed":
+                    bound_checks[cid] = st
+    meta_checks = meta.get("origin_checks") if isinstance(meta, Mapping) else None
+    if isinstance(meta_checks, list) and scoped_endpoint:
+        for row in meta_checks:
+            if not isinstance(row, Mapping):
+                continue
+            ref_host = _norm_host_token(row.get("reference_host"))
+            target_host = _norm_host_token(row.get("target"))
+            if scoped_endpoint not in {ref_host, target_host}:
+                continue
+            cid = row.get("check_id")
+            st = _bound_check_status(row)
+            if isinstance(cid, str) and _CHECK_ID_RE.fullmatch(cid) and st is not None:
+                if bound_checks.get(cid) != "confirmed":
+                    bound_checks[cid] = st
+
+    bound_observations: dict[str, str] = {}
+    raw_obs = enrichment.get("active_observation")
+    if isinstance(raw_obs, list):
+        for row in raw_obs:
+            if not isinstance(row, Mapping):
+                continue
+            st = _bound_observation_status(row)
+            if st is None:
+                continue
+            for sha_key in ("observation_sha256", "certificate_sha256", "artifact_sha256"):
+                sha = row.get(sha_key)
+                if isinstance(sha, str) and _SHA256_RE.fullmatch(sha):
+                    if bound_observations.get(sha) != "confirmed":
+                        bound_observations[sha] = st
+
     seen: set[tuple[int, str]] = set()
+    bound_check_ids: set[str] = set()
+    bound_obs_shas: set[str] = set()
+    bound_statuses: set[str] = set()
     # Bounded scan: entries past the cap are never inspected; report truthfully.
     truncated = len(raw_refs) > _REVIEW_SCAN_CAP
     for item in raw_refs[:_REVIEW_SCAN_CAP]:
         if not isinstance(item, dict):
+            continue
+        matched_bound = False
+        cid = item.get("check_id")
+        if isinstance(cid, str) and cid in bound_checks:
+            if len(bound_check_ids) + len(bound_obs_shas) < _REVIEW_MAX_REFS:
+                bound_check_ids.add(cid)
+                bound_statuses.add(bound_checks[cid])
+                matched_bound = True
+            else:
+                truncated = True
+        obs_sha = item.get("observation_sha256")
+        if isinstance(obs_sha, str) and obs_sha in bound_observations:
+            if len(bound_check_ids) + len(bound_obs_shas) < _REVIEW_MAX_REFS:
+                bound_obs_shas.add(obs_sha)
+                bound_statuses.add(bound_observations[obs_sha])
+                matched_bound = True
+            else:
+                truncated = True
+        if matched_bound:
             continue
         ordinal = item.get("ordinal")
         provenance = item.get("provenance")
@@ -270,6 +740,21 @@ def project_origin_candidate_review(enrichment: Any) -> dict[str, Any] | None:
             truncated = True
             break
         seen.add(key)
+
+    if bound_statuses:
+        resolved_status = "confirmed" if "confirmed" in bound_statuses else "candidate_matched"
+        return {
+            "status": resolved_status,
+            "review_basis": basis,
+            "source_binding": "report_bound",
+            "authorization": "unverified",
+            "bound_reference_count": len(bound_check_ids) + len(bound_obs_shas),
+            "bound_check_ids": sorted(bound_check_ids),
+            "bound_observation_sha256s": sorted(bound_obs_shas),
+            "unbound_reference_count": len(seen),
+            "truncated": truncated,
+            "confirmation_required": resolved_status != "confirmed",
+        }
     return {
         "status": "no_verifiable_source",
         "review_basis": basis,

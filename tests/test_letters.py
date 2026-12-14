@@ -981,3 +981,82 @@ def test_write_letters_empty_index_includes_safe_local_next_step(tmp_path: Path)
     index_text = (tmp_path / "letters" / "index.md").read_text(encoding="utf-8")
     assert "（本样本无可套打的调证线索。）" in index_text
     assert "fxapk digest <report.json>" in index_text
+
+
+def test_verified_service_operator_renders_in_letters_and_diagnostics() -> None:
+    from fxapk.core.closure.layers import assemble_target_closure
+    from fxapk.core.models import Endpoint
+    from fxapk.report.diagnostics import compact_request_targets
+
+    layer = _five_layer("198.51.100.7", holder="EX-NET", asn=64500, asn_org="Example Cloud", category="cloud")
+    layer["service_operator"] = {
+        "name": "示例实名运营有限公司",
+        "source": "subpoena_return",
+        "confidence": "high",
+        "return_id": "ret-002",
+        "source_sha256": "1" * 64,
+        "claims_sha256": "2" * 64,
+    }
+    out = letters.build_letters(_report_with_attr("biz.example.test", [layer]))
+    assert len(out) == 1
+    body = out[0]["body_md"]
+    assert "实际运营者：示例实名运营有限公司" in body
+    assert "调证回执（哈希绑定核验）" in body
+    assert "实际运营者：未知" not in body
+
+    # ip_chain_view also surfaces verified service_operator and falls back cleanly when unknown
+    # or when forged/unproved/CDN operator dicts are supplied.
+    view_known = letters.ip_chain_view(layer)
+    assert view_known is not None
+    assert "示例实名运营有限公司" in dict(view_known[1])["实际运营者"]
+    view_unknown = letters.ip_chain_view(_five_layer("198.51.100.8", asn=64500, asn_org="Cloud", category="cloud"))
+    assert view_unknown is not None
+    assert dict(view_unknown[1])["实际运营者"] == letters.SERVICE_OPERATOR_ROW[1]
+
+    for bad_op in (
+        {"name": "未带证明公司", "source": "subpoena_return", "confidence": "high"},
+        {"name": "零哈希公司", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "0" * 64, "claims_sha256": "2" * 64},
+        {"name": "Cloudflare, Inc.", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "2" * 64},
+        {"name": "Unknown", "source": "icp_filing", "license_no": "京ICP备1号"},
+    ):
+        forged_layer = _five_layer("198.51.100.12", asn=64500, asn_org="Cloud", category="cloud")
+        forged_layer["service_operator"] = bad_op
+        forged_view = letters.ip_chain_view(forged_layer)
+        assert forged_view is not None
+        assert dict(forged_view[1])["实际运营者"] == letters.SERVICE_OPERATOR_ROW[1]
+
+    # diagnostics.py populates verified actual_service_operator and falls back to "unknown"
+    # (rejecting forged actual_service_operator lacking proof fields).
+    ep_verified = Endpoint(
+        value="biz.example.test",
+        kind="domain",
+        enrichment={
+            "subpoena_operator": {
+                "name": "示例实名运营有限公司",
+                "scope": "case_evidence",
+                "verified": True,
+                "return_id": "ret-002",
+                "source_sha256": "1" * 64,
+                "claims_sha256": "2" * 64,
+            },
+        },
+    )
+    ep_infra = Endpoint(
+        value="198.51.100.9",
+        kind="ip",
+        enrichment={"asn": {"asn": "AS64500", "org": "Example Hosting"}},
+    )
+    forged_target = assemble_target_closure(ep_infra)
+    forged_target["value"] = "forged.example.test"
+    forged_target["actual_service_operator"] = {
+        "status": "complete",
+        "evidence": {"name": "Forged Operator LLC", "source": "subpoena_return"},
+    }
+    closure = {"targets": [assemble_target_closure(ep_verified), assemble_target_closure(ep_infra), forged_target]}
+    diag = compact_request_targets(closure, redact=False)
+    rows = {r["value"]: r for r in diag["request_targets"]}
+    assert rows["biz.example.test"]["service_operator"] == "示例实名运营有限公司"
+    assert rows["198.51.100.9"]["service_operator"] == "unknown"
+    assert rows["forged.example.test"]["service_operator"] == "unknown"

@@ -1016,3 +1016,330 @@ def test_domain_control_rejects_non_hit_registration_payloads() -> None:
     }
 
     assert A.build_domain_control("api.example.com", enrichment) is None
+
+
+def _build_test_cert_der(
+    *,
+    cn: str = "app.example.test",
+    san: list[str] | None = None,
+    org: str | None = None,
+    issuer_org: str = "DigiCert Inc",
+    issuer_cn: str = "DigiCert Global G2 TLS RSA SHA256 2020 CA1",
+    locality: str | None = None,
+    state: str | None = None,
+    country: str | None = None,
+    policy_oids: list[str] | None = None,
+) -> tuple[bytes, str]:
+    import base64
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID, ObjectIdentifier
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subj_attrs = [x509.NameAttribute(NameOID.COMMON_NAME, cn)]
+    if org:
+        subj_attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, org))
+    if locality:
+        subj_attrs.append(x509.NameAttribute(NameOID.LOCALITY_NAME, locality))
+    if state:
+        subj_attrs.append(x509.NameAttribute(NameOID.STATE_OR_PROVINCE_NAME, state))
+    if country:
+        subj_attrs.append(x509.NameAttribute(NameOID.COUNTRY_NAME, country))
+    issuer_attrs = [
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, issuer_org),
+        x509.NameAttribute(NameOID.COMMON_NAME, issuer_cn),
+    ]
+    now = datetime.now(timezone.utc)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name(subj_attrs))
+        .issuer_name(x509.Name(issuer_attrs))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(h) for h in (san or [cn])]),
+            critical=False,
+        )
+    )
+    if policy_oids:
+        builder = builder.add_extension(
+            x509.CertificatePolicies([x509.PolicyInformation(ObjectIdentifier(o), None) for o in policy_oids]),
+            critical=False,
+        )
+    der = builder.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+    return der, base64.b64encode(der).decode("ascii")
+
+
+def test_service_operator_three_positive_sources_and_precedence() -> None:
+    import hashlib
+    from fxapk.core.closure.layers import assemble_target_closure
+    from fxapk.core.models import Endpoint
+
+    der_ev, b64_ev = _build_test_cert_der(
+        cn="biz.example.test",
+        san=["biz.example.test"],
+        org="Acme EV Technologies Co., Ltd.",
+        country="CN",
+        state="Zhejiang",
+        locality="Hangzhou",
+        policy_oids=["2.23.140.1.1"],
+    )
+    ev_sha = hashlib.sha256(der_ev).hexdigest()
+
+    # 3. Verified ICP filing alone -> medium
+    icp_enr: dict[str, Any] = {
+        "source_status": {"icp": {"status": "hit"}},
+        "icp": {"status": "ok", "subject": "示例ICP运营有限公司", "license_no": "浙ICP备2026000001号"},
+    }
+    op_icp = A.resolve_service_operator(icp_enr, host="biz.example.test")
+    assert op_icp["name"] == "示例ICP运营有限公司"
+    assert op_icp["source"] == "icp_filing"
+    assert op_icp["confidence"] == A.CONF_MEDIUM
+
+    # manual_required ICP must NEVER resolve
+    assert A.resolve_service_operator(
+        {"icp": {"status": "manual_required", "subject": "未核验公司", "license_no": "京ICP备1号"}}
+    )["name"] is None
+
+    # 2. EV TLS cert beats ICP filing
+    tls_plus_icp: dict[str, Any] = {
+        **icp_enr,
+        "active_observation": [{
+            "tls_verified": True,
+            "certificate_der_base64": b64_ev,
+            "certificate_sha256": ev_sha,
+            "san": ["biz.example.test"],
+        }],
+    }
+    op_ev = A.resolve_service_operator(tls_plus_icp, host="biz.example.test")
+    assert op_ev["name"] == "Acme EV Technologies Co., Ltd."
+    assert op_ev["source"] == "tls_certificate_ov_ev"
+    assert op_ev["confidence"] == A.CONF_HIGH
+    assert op_ev["cert_type"] == "EV"
+
+    # OV cert (OID 2.23.140.1.2.2) -> medium
+    der_ov, b64_ov = _build_test_cert_der(
+        cn="biz.example.test",
+        org="Acme OV Corp",
+        country="US",
+        state="California",
+        policy_oids=["2.23.140.1.2.2"],
+    )
+    op_ov = A.resolve_service_operator(
+        {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64_ov, "certificate_sha256": hashlib.sha256(der_ov).hexdigest()}]},
+        host="biz.example.test",
+    )
+    assert op_ov["name"] == "Acme OV Corp"
+    assert op_ov["source"] == "tls_certificate_ov_ev"
+    assert op_ov["confidence"] == A.CONF_MEDIUM
+    assert op_ov["cert_type"] == "OV"
+
+    # 1. Verified hash-bound subpoena_return beats BOTH EV TLS and ICP!
+    subpoena_enr: dict[str, Any] = {
+        **tls_plus_icp,
+        "subpoena_operator": {
+            "name": "调证核实实际运营有限公司",
+            "scope": "case_evidence",
+            "verified": True,
+            "return_id": "ret-002",
+            "source_sha256": "1" * 64,
+            "claims_sha256": "2" * 64,
+        },
+    }
+    op_sub = A.resolve_service_operator(subpoena_enr, host="biz.example.test")
+    assert op_sub["name"] == "调证核实实际运营有限公司"
+    assert op_sub["source"] == "subpoena_return"
+    assert op_sub["confidence"] == A.CONF_HIGH
+
+    # Closure layer reflects verified actual_service_operator: complete for subpoena_return, partial for OV/EV/ICP
+    ep_sub = Endpoint(value="biz.example.test", kind="domain", enrichment=subpoena_enr)
+    cl_sub = assemble_target_closure(ep_sub)
+    assert cl_sub["actual_service_operator"]["status"] == "complete"
+    assert cl_sub["actual_service_operator"]["evidence"]["name"] == "调证核实实际运营有限公司"
+
+    ep_ev = Endpoint(value="biz.example.test", kind="domain", enrichment=tls_plus_icp)
+    cl_ev = assemble_target_closure(ep_ev)
+    assert cl_ev["actual_service_operator"]["status"] == "partial"
+    assert cl_ev["actual_service_operator"]["evidence"]["source"] == "tls_certificate_ov_ev"
+
+
+def test_service_operator_strictly_rejects_dv_placeholder_cdn_and_infra() -> None:
+    import hashlib
+
+    # DV OID 2.23.140.1.2.1 even with Organization set -> rejected
+    der_dv, b64_dv = _build_test_cert_der(
+        cn="biz.example.test",
+        org="Sneaky DV Org",
+        country="US",
+        state="CA",
+        policy_oids=["2.23.140.1.2.1"],
+    )
+    assert A.resolve_service_operator(
+        {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64_dv, "certificate_sha256": hashlib.sha256(der_dv).hexdigest()}]},
+        host="biz.example.test",
+    )["name"] is None
+
+    # Let's Encrypt / ZeroSSL / Buypass / GTS-DV issuer -> rejected
+    for dv_issuer, dv_cn in (
+        ("Let's Encrypt", "R10"),
+        ("ZeroSSL", "ZeroSSL RSA Domain Secure Site CA"),
+        ("Buypass AS", "Buypass Class 2 CA 5"),
+        ("Google Trust Services", "WE1"),
+    ):
+        der, b64 = _build_test_cert_der(
+            cn="biz.example.test",
+            org="Should Be Ignored Corp",
+            issuer_org=dv_issuer,
+            issuer_cn=dv_cn,
+            country="US",
+            state="CA",
+        )
+        assert A.resolve_service_operator(
+            {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64}]},
+            host="biz.example.test",
+        )["name"] is None
+
+    # Shared CDN / platform orgs -> rejected even with OV/EV OID
+    for shared_org in (
+        "Cloudflare, Inc.",
+        "Amazon CloudFront",
+        "Akamai Technologies, Inc.",
+        "Fastly, Inc.",
+        "Alibaba Cloud Computing Ltd.",
+        "Tencent Cloud Computing",
+        "Vercel Inc.",
+        "GitHub, Inc.",
+        "Firebase",
+    ):
+        der, b64 = _build_test_cert_der(
+            cn="biz.example.test",
+            org=shared_org,
+            country="US",
+            state="CA",
+            policy_oids=["2.23.140.1.2.2"],
+        )
+        assert A.resolve_service_operator(
+            {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64}]},
+            host="biz.example.test",
+        )["name"] is None, f"shared cert {shared_org!r} must be excluded"
+
+    # Placeholder O or tls_verified=False or SAN mismatch -> rejected
+    for bad_org in ("Unknown", "N/A", "Default Company Ltd", "localhost"):
+        der, b64 = _build_test_cert_der(
+            cn="biz.example.test",
+            org=bad_org,
+            country="US",
+            state="CA",
+            policy_oids=["2.23.140.1.2.2"],
+        )
+        assert A.resolve_service_operator(
+            {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64}]},
+            host="biz.example.test",
+        )["name"] is None
+
+    der_ok, b64_ok = _build_test_cert_der(
+        cn="biz.example.test",
+        san=["biz.example.test"],
+        org="Genuine Org Ltd.",
+        country="US",
+        state="CA",
+        policy_oids=["2.23.140.1.1"],
+    )
+    assert A.resolve_service_operator(
+        {"active_observation": [{"tls_verified": False, "certificate_der_base64": b64_ok}]},
+        host="biz.example.test",
+    )["name"] is None
+    assert A.resolve_service_operator(
+        {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64_ok}]},
+        host="other.example.test",
+    )["name"] is None
+
+    # Infrastructure-only enrichment (RDAP + BGP + Shodan + CDN) -> strictly unknown!
+    infra_only = {
+        "asn": {"asn": "AS13335", "org": "Cloudflare, Inc."},
+        "ip_rdap": {"org": "Example Hosting Inc", "netname": "EX-HOST"},
+        "shodan": {"org": "Example Hosting Inc", "isp": "Example ISP"},
+        "dns": {"cname": ["biz.example.test.edge.example.invalid"]},
+    }
+    assert A.resolve_service_operator(infra_only, host="biz.example.test")["name"] is None
+
+
+def test_validate_verified_service_operator_and_newer_dv_issuers() -> None:
+    # Shared validator accepts well-formed positive proofs for all 3 sources.
+    ok_sub = A.validate_verified_service_operator({
+        "name": "示例实名运营有限公司",
+        "source": "subpoena_return",
+        "confidence": "high",
+        "return_id": "ret-002",
+        "source_sha256": "1" * 64,
+        "claims_sha256": "2" * 64,
+    })
+    assert ok_sub is not None and ok_sub["name"] == "示例实名运营有限公司"
+
+    ok_tls = A.validate_verified_service_operator({
+        "name": "Acme EV Corp",
+        "source": "tls_certificate_ov_ev",
+        "cert_type": "EV",
+        "certificate_sha256": "a" * 64,
+    })
+    assert ok_tls is not None and ok_tls["confidence"] == A.CONF_HIGH
+
+    ok_icp = A.validate_verified_service_operator({
+        "name": "示例备案运营有限公司",
+        "source": "icp_filing",
+        "license_no": "浙ICP备2026000001号",
+    })
+    assert ok_icp is not None and ok_icp["confidence"] == A.CONF_MEDIUM
+
+    # Reject missing proof fields, all-zero hashes, DV cert_type, placeholders, and shared CDN orgs.
+    invalid_cases = [
+        {"name": "示例公司", "source": "subpoena_return", "return_id": "ret-1"},
+        {"name": "示例公司", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "0" * 64, "claims_sha256": "2" * 64},
+        {"name": "示例公司", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "0" * 64},
+        {"name": "Acme Corp", "source": "tls_certificate_ov_ev", "cert_type": "DV", "certificate_sha256": "a" * 64},
+        {"name": "Acme Corp", "source": "tls_certificate_ov_ev", "cert_type": "OV", "certificate_sha256": "0" * 64},
+        {"name": "示例公司", "source": "icp_filing", "license_no": ""},
+        {"name": "Unknown", "source": "icp_filing", "license_no": "京ICP备1号"},
+        {"name": "Cloudflare, Inc.", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "2" * 64},
+        {"name": "示例公司", "source": "rdap", "license_no": "京ICP备1号"},
+    ]
+    for bad in invalid_cases:
+        assert A.validate_verified_service_operator(bad) is None, f"must reject {bad!r}"
+
+    # Newer DV issuer CN prefixes (R12, R13, E7, E8, WE2, WR2) are rejected.
+    for dv_issuer, dv_cn in (
+        ("Let's Encrypt", "R12"),
+        ("Let's Encrypt", "R13"),
+        ("Let's Encrypt", "E7"),
+        ("Let's Encrypt", "E8"),
+        ("Google Trust Services", "WE2"),
+        ("Google Trust Services", "WR2"),
+    ):
+        _der, b64 = _build_test_cert_der(
+            cn="biz.example.test",
+            org="Should Be Ignored Corp",
+            issuer_org=dv_issuer,
+            issuer_cn=dv_cn,
+            country="US",
+            state="CA",
+        )
+        assert A.resolve_service_operator(
+            {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64}]},
+            host="biz.example.test",
+        )["name"] is None, f"DV issuer {dv_cn!r} must be rejected"
+
+    # build_ip_attribution rejects forged service_operator lacking valid proof fields.
+    forged_attr = A.build_ip_attribution("198.51.100.7", {
+        "asn": 64500,
+        "org": "Example Cloud",
+        "service_operator": {"name": "Forged Without Proof", "source": "subpoena_return"},
+    })
+    assert forged_attr["service_operator"]["name"] is None
+    assert forged_attr["service_operator"]["source"] is None

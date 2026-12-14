@@ -91,7 +91,10 @@ def observe_http(request: dict[str, Any], *, max_bytes: int, timeout: float) -> 
             if not der or len(der) > meter["remaining"]:
                 raise ValueError("certificate_budget_exceeded")
             meter["remaining"] -= len(der)
-            row.update(certificate_sha256=hashlib.sha256(der).hexdigest(), certificate_der_base64=base64.b64encode(der).decode(), tls_verified=True)
+            from fxapk.core.origin_check import parse_leaf_certificate_der
+
+            cert_info = parse_leaf_certificate_der(der)
+            row.update(cert_info, tls_verified=True)
         response = connection.getresponse()
         headers = sorted([[k.lower(), v] for k, v in response.getheaders()])
         row.update(http_status=response.status, response_headers=headers)
@@ -133,7 +136,20 @@ def observe_http(request: dict[str, Any], *, max_bytes: int, timeout: float) -> 
 
 
 def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
-    result: dict[str, Any] = {"check": check, "outcome": "inconclusive", "origin_status": "not_confirmed"}
+    from fxapk.core.origin_check import (
+        _candidate_edge_observation,
+        _header_or_host_signals,
+        _verified_cert_fields,
+        is_shared_cdn_or_platform_cert,
+        san_matches_host,
+    )
+
+    result: dict[str, Any] = {
+        "check": check,
+        "outcome": "inconclusive",
+        "origin_status": "not_confirmed",
+        "matched_signals": [],
+    }
     if (len(rows) != 2 or any(r.get("outcome") != "observed" or r.get("body_complete") is not True
                               or r.get("representation_complete") is not True for r in rows)):
         return result
@@ -144,10 +160,82 @@ def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
     if check == "host-compare":
         if a.get("host_header") != b.get("host_header") and (a.get("body_sha256"), a.get("http_status")) != (b.get("body_sha256"), b.get("http_status")):
             result["outcome"] = "content_difference_observed"
+            cand_edge = _candidate_edge_observation(a) or _candidate_edge_observation(b)
+            if cand_edge is not None:
+                result["origin_status"] = "not_confirmed"
+                result["reasons"] = ["candidate_is_cdn_edge"]
+            else:
+                result["origin_status"] = "candidate_matched"
+                result["matched_signals"] = ["host_compare_content_difference"]
         else:
             result["outcome"] = "no_content_difference_observed"
-    elif check == "resource" and all(type(r.get("http_status")) is int and 200 <= r["http_status"] < 300 for r in rows):
-        result["outcome"] = "resource_bytes_match" if a.get("body_sha256") == b.get("body_sha256") else "resource_bytes_differ"
+    elif check == "resource" and all(
+        type(r.get("http_status")) is int and 200 <= r["http_status"] < 300 and r["http_status"] != 206
+        for r in rows
+    ):
+        body_match = a.get("body_sha256") == b.get("body_sha256") and bool(a.get("body_bytes", 1))
+        result["outcome"] = "resource_bytes_match" if body_match else "resource_bytes_differ"
+        if not a.get("peer_ip") or not b.get("peer_ip") or a.get("peer_ip") == b.get("peer_ip"):
+            return result
+        cand_edge = _candidate_edge_observation(b)
+        if cand_edge is not None:
+            result["origin_status"] = "not_confirmed"
+            result["reasons"] = ["candidate_is_cdn_edge"]
+            return result
+        tls_signals: list[str] = []
+        b_cert = _verified_cert_fields(b)
+        if b_cert is not None:
+            b_subj = b_cert.get("certificate_subject")
+            b_org = (
+                b_subj.get("organization")
+                or b_subj.get("organizationName")
+                or b_subj.get("O")
+                if isinstance(b_subj, dict)
+                else None
+            )
+            b_sans = b_cert.get("certificate_san") or ()
+            b_sans_list = [str(s) for s in b_sans] if isinstance(b_sans, (list, tuple)) else []
+            if not is_shared_cdn_or_platform_cert(
+                subject_org=b_org if isinstance(b_org, str) else None,
+                sans=b_sans_list,
+                edge_provider_observation=cand_edge,
+            ):
+                a_cert = _verified_cert_fields(a)
+                a_sha = str(a_cert.get("certificate_sha256") or "").lower() if a_cert is not None else ""
+                b_sha = str(b_cert.get("certificate_sha256") or "").lower()
+                if a_cert is not None and a_sha and a_sha == b_sha:
+                    a_subj = a_cert.get("certificate_subject")
+                    a_org = (
+                        a_subj.get("organization")
+                        or a_subj.get("organizationName")
+                        or a_subj.get("O")
+                        if isinstance(a_subj, dict)
+                        else None
+                    )
+                    a_sans = a_cert.get("certificate_san") or ()
+                    a_sans_list = [str(s) for s in a_sans] if isinstance(a_sans, (list, tuple)) else []
+                    if not is_shared_cdn_or_platform_cert(
+                        subject_org=a_org if isinstance(a_org, str) else None,
+                        sans=a_sans_list,
+                        edge_provider_observation=_candidate_edge_observation(a),
+                    ):
+                        tls_signals.append("tls_cert_fingerprint_match")
+                if san_matches_host(str(a.get("sni") or a.get("host_header") or ""), b_sans_list):
+                    tls_signals.append("tls_san_covers_reference_host")
+        header_signals = _header_or_host_signals(a, b)
+        matched_signals: list[str] = []
+        if body_match:
+            matched_signals.append("body_sha256_match")
+        matched_signals.extend(tls_signals)
+        matched_signals.extend(header_signals)
+        signal_count = int(body_match) + int(bool(tls_signals)) + int(bool(header_signals))
+        result["matched_signals"] = matched_signals
+        if signal_count >= 2:
+            result["origin_status"] = "confirmed"
+        elif signal_count == 1:
+            result["origin_status"] = "candidate_matched"
+        else:
+            result["origin_status"] = "mismatch"
     return result
 
 
@@ -207,9 +295,13 @@ def run_http_check(check: str, plan: dict, budget: dict[str, Any]) -> dict[str, 
             budget["bytes"] -= row["consumed_bytes"]
         rows.append(row)
         by_url[request["url"]] = row
-    outcome = compare_http(check, rows) if check in {"host-compare", "resource"} else {"check": check, "outcome": rows[0]["outcome"]}
+    outcome = (
+        compare_http(check, rows)
+        if check in {"host-compare", "resource"}
+        else {"check": check, "outcome": rows[0]["outcome"], "origin_status": "not_confirmed"}
+    )
     if check == "follow":
         outcome["outcome"] = "follow_observed" if all(r["outcome"] == "observed" and r.get("body_complete") for r in rows) else "inconclusive"
     return {**outcome, "observed_at": datetime.now(timezone.utc).isoformat(), "host_header": host,
             "sni": host, "peer_ip": next((r.get("peer_ip") for r in rows if r.get("connect_host") == target), None),
-            "requests": sorted(rows, key=lambda r: r["label"]), "origin_status": "not_confirmed"}
+            "requests": sorted(rows, key=lambda r: r["label"])}
