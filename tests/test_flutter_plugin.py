@@ -2287,3 +2287,464 @@ def test_pr_r2_flutter_companion_domain_and_ip_leads_dedup_and_benign_zero_fp(
     assert benign_report.leads == []
 
 
+def _build_raw_zip(
+    entries: list[dict[str, object]],
+    *,
+    leading_junk: bytes = b"",
+) -> bytes:
+    """Build a raw ZIP archive with full control over flags, names, offsets, and descriptors."""
+    import zlib
+
+    local_buf = bytearray(leading_junk)
+    cd_buf = bytearray()
+    for spec in entries:
+        name_bytes = bytes(spec["name"])  # type: ignore[arg-type]
+        lfh_name_bytes = bytes(spec.get("lfh_name", name_bytes))  # type: ignore[arg-type]
+        payload = bytes(spec.get("data", b""))  # type: ignore[arg-type]
+        flags = int(spec.get("flags", 0))  # type: ignore[arg-type]
+        method = int(spec.get("method", zipfile.ZIP_STORED))  # type: ignore[arg-type]
+        ext_attr = int(spec.get("external_attr", 0))  # type: ignore[arg-type]
+        cd_flags = int(spec.get("cd_flags", flags))  # type: ignore[arg-type]
+        crc = int(spec.get("crc_override", zlib.crc32(payload) & 0xFFFFFFFF))  # type: ignore[arg-type]
+        comp = zlib.compress(payload)[2:-4] if method == zipfile.ZIP_DEFLATED else payload
+        if "offset_override" in spec:
+            lh_off = int(spec["offset_override"])  # type: ignore[arg-type]
+        else:
+            lh_off = len(local_buf)
+            local_crc = 0 if (flags & 0x8) else crc
+            local_comp_size = int(
+                spec.get("lfh_comp_size_override", 0 if (flags & 0x8) else len(comp))  # type: ignore[arg-type]
+            )
+            local_plain_size = int(
+                spec.get("lfh_plain_size_override", 0 if (flags & 0x8) else len(payload))  # type: ignore[arg-type]
+            )
+            lfh_extra_bytes = bytes(spec.get("lfh_extra", b""))  # type: ignore[arg-type]
+            local_buf.extend(
+                struct.pack(
+                    "<4s5H3L2H",
+                    b"PK\x03\x04",
+                    20,
+                    flags,
+                    method,
+                    0,
+                    0,
+                    local_crc,
+                    local_comp_size,
+                    local_plain_size,
+                    len(lfh_name_bytes),
+                    len(lfh_extra_bytes),
+                )
+            )
+            local_buf.extend(lfh_name_bytes)
+            local_buf.extend(lfh_extra_bytes)
+            local_buf.extend(comp)
+            if flags & 0x8:
+                local_buf.extend(struct.pack("<4s3L", b"PK\x07\x08", crc, len(comp), len(payload)))
+        cd_buf.extend(
+            struct.pack(
+                "<4s6H3L5H2L",
+                b"PK\x01\x02",
+                20,
+                20,
+                cd_flags,
+                method,
+                0,
+                0,
+                crc,
+                len(comp),
+                len(payload),
+                len(name_bytes),
+                0,
+                0,
+                0,
+                0,
+                ext_attr,
+                lh_off,
+            )
+        )
+        cd_buf.extend(name_bytes)
+    cd_off = len(local_buf)
+    count = len(entries)
+    eocd = struct.pack(
+        "<4s4H2LH",
+        b"PK\x05\x06",
+        0,
+        0,
+        count,
+        count,
+        len(cd_buf),
+        cd_off,
+        0,
+    )
+    return bytes(local_buf) + bytes(cd_buf) + eocd
+
+
+def test_pr_i1_target_scoped_zip_accepts_unrelated_andresguard_decoys_and_rejects_target_attacks(
+    flutter, tmp_path, monkeypatch
+):
+    """PR-I1: Unrelated case collisions, decoy names, and pseudo-encrypted entries stay resilient; target attacks fail closed."""
+    from tests.test_flutter_unicode import _build_multi_string_elf
+
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    plugin = flutter.plugin.FlutterPlugin()
+    valid_libapp = _build_multi_string_elf([
+        (b"https://api.resilient.test/v1/ok", False),
+        ("账户充值管理".encode("utf-16-le"), True),
+    ])
+    valid_engine = elf_bytes()
+
+    def _run_apk(name: str, raw_zip: bytes) -> dict:
+        apk_path = tmp_path / name
+        apk_path.write_bytes(raw_zip)
+        return plugin.run_static({
+            "apk": str(apk_path),
+            "out_dir": str(tmp_path / f"out-{name}"),
+            "toolchain": None,
+            "timeout": 60,
+            "expected_apk_sha256": hashlib.sha256(raw_zip).hexdigest(),
+        })
+
+    # Positive resilience case: AndResGuard case-colliding resources, invalid decoy names,
+    # and unrelated pseudo-encrypted entries (0x809 with data descriptor and 0x1) MUST succeed.
+    resilient_zip = _build_raw_zip([
+        {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+        {"name": b"res/a.png", "data": b"png-lower"},
+        {"name": b"res/A.png", "data": b"png-upper"},
+        {"name": b"res/bad\x01.xml", "data": b"ctrl-decoy"},
+        {"name": b"assets/evil..name ", "data": b"trailing-space"},
+        {"name": b"assets/decoy.", "data": b"trailing-dot"},
+        {"name": b"assets/pseudo_0x809.bin", "data": b"decoy-dd", "flags": 0x809},
+        {"name": b"assets/pseudo_0x001.bin", "data": b"decoy-enc", "flags": 0x1},
+        {"name": b"lib/arm64-v8a/", "data": b""},
+        {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp, "method": zipfile.ZIP_DEFLATED},
+        {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine, "method": zipfile.ZIP_DEFLATED},
+    ])
+    res_ok = _run_apk("resilient-andresguard.apk", resilient_zip)
+    assert res_ok["metadata"]["status"] == "partial"
+    assert res_ok["metadata"]["mode"] == "aot_static_only"
+    assert [ep.value for ep in res_ok["endpoints"]] == ["https://api.resilient.test/v1/ok"]
+    assert res_ok["metadata"]["business_terms"] == ["账户充值管理"]
+
+    # Negative fail-closed security cases on target members and archive structure.
+    base_entries = [
+        {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+        {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+        {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+    ]
+
+    # 1) Exact duplicate lib/arm64-v8a/libapp.so
+    res_dup = _run_apk(
+        "dup-libapp.apk",
+        _build_raw_zip([*base_entries, {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp}]),
+    )
+    assert res_dup["metadata"]["status"] == "failed"
+    assert res_dup["metadata"]["reason"] == "apk_zip_duplicate_member"
+    assert res_dup["endpoints"] == []
+
+    # 2) Case-variant lib/arm64-v8a/LIBAPP.SO (alone and alongside exact target)
+    res_case_only = _run_apk(
+        "case-libapp-only.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/LIBAPP.SO", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_case_only["metadata"]["status"] == "failed"
+    assert res_case_only["metadata"]["reason"] == "apk_zip_duplicate_member"
+    assert res_case_only["endpoints"] == []
+
+    res_case_pair = _run_apk(
+        "case-libapp-pair.apk",
+        _build_raw_zip([*base_entries, {"name": b"lib/arm64-v8a/LIBAPP.SO", "data": valid_libapp}]),
+    )
+    assert res_case_pair["metadata"]["status"] == "failed"
+    assert res_case_pair["metadata"]["reason"] == "apk_zip_duplicate_member"
+    assert res_case_pair["endpoints"] == []
+
+    # 3) Ancestor non-directory file lib/arm64-v8a
+    res_anc = _run_apk(
+        "ancestor-file.apk",
+        _build_raw_zip([*base_entries, {"name": b"lib/arm64-v8a", "data": b"not-a-dir"}]),
+    )
+    assert res_anc["metadata"]["status"] == "failed"
+    assert res_anc["metadata"]["reason"] == "apk_zip_path_collision"
+    assert res_anc["endpoints"] == []
+
+    # 4) Descendant entry lib/arm64-v8a/libapp.so/x
+    res_desc = _run_apk(
+        "descendant-entry.apk",
+        _build_raw_zip([*base_entries, {"name": b"lib/arm64-v8a/libapp.so/x", "data": b"child"}]),
+    )
+    assert res_desc["metadata"]["status"] == "failed"
+    assert res_desc["metadata"]["reason"] == "apk_zip_path_collision"
+    assert res_desc["endpoints"] == []
+
+    # 5) Directory entry at exact target path lib/arm64-v8a/libapp.so/
+    res_tdir = _run_apk(
+        "target-as-dir.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/libapp.so/", "data": b""},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_tdir["metadata"]["status"] == "failed"
+    assert res_tdir["metadata"]["reason"] == "apk_zip_path_collision"
+    assert res_tdir["endpoints"] == []
+
+    # 6) Overlapping local header offsets
+    res_overlap = _run_apk(
+        "overlap-offsets.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"assets/overlap.bin", "data": b"synthetic", "offset_override": 0},
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_overlap["metadata"]["status"] == "failed"
+    assert res_overlap["metadata"]["reason"] == "apk_zip_member_overlap"
+    assert res_overlap["endpoints"] == []
+
+    # 7) Target libapp.so with pseudo-encrypted flag_bits |= 0x1
+    res_enc_target = _run_apk(
+        "encrypted-libapp.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp, "flags": 0x1},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_enc_target["metadata"]["status"] == "failed"
+    assert res_enc_target["metadata"]["reason"] == "archive_local_header_invalid"
+    assert res_enc_target["endpoints"] == []
+
+    # 8) Target libflutter.so with pseudo-encrypted flag_bits |= 0x1
+    res_enc_engine = _run_apk(
+        "encrypted-libflutter.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine, "flags": 0x809},
+        ]),
+    )
+    assert res_enc_engine["metadata"]["status"] == "failed"
+    assert res_enc_engine["metadata"]["reason"] == "archive_local_header_invalid"
+    assert res_enc_engine["endpoints"] == []
+
+    # 9) Prepended polyglot bytes before first local header MUST fail closed
+    res_poly = _run_apk("prepended-junk.apk", _build_raw_zip(base_entries, leading_junk=b"JUNK"))
+    assert res_poly["metadata"]["status"] == "failed"
+    assert res_poly["metadata"]["reason"] == "apk_zip_invalid_first_offset"
+    assert res_poly["endpoints"] == []
+
+    # 10) Red-team canonical smuggling vectors in CD (dot/slash/traversal/trailing/NUL/NFKC/backslash/ancestor/descendant)
+    import os
+    import stat
+
+    smuggle_cases: list[tuple[str, dict[str, object]]] = [
+        ("dot-prefix-target", {"name": b"./lib/arm64-v8a/libapp.so", "data": valid_libapp}),
+        ("abs-slash-target", {"name": b"/lib/arm64-v8a/libapp.so", "data": valid_libapp}),
+        ("double-slash-target", {"name": b"lib//arm64-v8a/libapp.so", "data": valid_libapp}),
+        ("dotdot-target", {"name": b"lib/x/../arm64-v8a/libapp.so", "data": valid_libapp}),
+        ("trailing-space-target", {"name": b"lib/arm64-v8a/libapp.so ", "data": valid_libapp}),
+        ("trailing-dot-target", {"name": b"lib/arm64-v8a/libapp.so.", "data": valid_libapp}),
+        ("trailing-tab-target", {"name": b"lib/arm64-v8a/libapp.so\t", "data": valid_libapp}),
+        ("nul-smuggle-target", {"name": b"lib/arm64-v8a/\x00libapp.so", "data": valid_libapp}),
+        (
+            "nfkc-fullwidth-utf8",
+            {"name": "\uff4cib/arm64-v8a/libapp.so".encode("utf-8"), "data": valid_libapp, "flags": 0x800},
+        ),
+        (
+            "nfkc-fullwidth-cp437",
+            {"name": "\uff4cib/arm64-v8a/libapp.so".encode("utf-8"), "data": valid_libapp, "flags": 0},
+        ),
+        ("backslash-target", {"name": b"lib\\arm64-v8a\\libapp.so", "data": valid_libapp}),
+        ("case-ancestor-dir", {"name": b"LIB/ARM64-V8A/", "data": b""}),
+        ("nonempty-ancestor-dir", {"name": b"lib/arm64-v8a/", "data": b"junk"}),
+        ("symlink-ancestor-dir", {"name": b"lib/arm64-v8a/", "data": b"", "external_attr": stat.S_IFLNK << 16}),
+        ("dot-prefix-ancestor", {"name": b"./lib/arm64-v8a", "data": b"file"}),
+        ("dot-prefix-descendant", {"name": b"./lib/arm64-v8a/libapp.so/x", "data": b"child"}),
+        ("backslash-descendant", {"name": b"lib\\arm64-v8a\\libapp.so\\x", "data": b"child"}),
+        # 11) LFH-vs-CD filename smuggling (CD looks innocent, LFH names target / descendant / ancestor)
+        (
+            "lfh-smuggle-target",
+            {"name": b"assets/innocent.bin", "lfh_name": b"lib/arm64-v8a/libapp.so", "data": b"decoy"},
+        ),
+        (
+            "lfh-smuggle-backslash-target",
+            {"name": b"assets/innocent2.bin", "lfh_name": b"lib\\arm64-v8a\\libapp.so", "data": b"decoy"},
+        ),
+        (
+            "lfh-smuggle-descendant",
+            {"name": b"assets/innocent3.bin", "lfh_name": b"./lib/arm64-v8a/libapp.so/x", "data": b"decoy"},
+        ),
+        (
+            "lfh-smuggle-ancestor",
+            {"name": b"assets/innocent4.bin", "lfh_name": b"lib/arm64-v8a/", "data": b"decoy"},
+        ),
+    ]
+    with monkeypatch.context() as mp:
+        # Force POSIX os.sep to prove backslash canonicalization is platform-independent.
+        mp.setattr(os, "sep", "/")
+        for label, entry_spec in smuggle_cases:
+            res_smuggle = _run_apk(
+                f"smuggle-{label}.apk",
+                _build_raw_zip([*base_entries, entry_spec]),
+            )
+            assert res_smuggle["metadata"]["status"] == "failed", f"{label} MUST fail closed"
+            assert res_smuggle["metadata"]["reason"] in {
+                "apk_zip_duplicate_member",
+                "apk_zip_path_collision",
+                "apk_zip_invalid_member_name",
+                "archive_local_header_invalid",
+            }, f"{label} unexpected reason: {res_smuggle['metadata']['reason']!r}"
+            assert res_smuggle["endpoints"] == []
+
+    # 12) DEFLATE-compressed empty ancestor directory (lib/arm64-v8a/) MUST succeed via run_static()!
+    deflated_dir_zip = _build_raw_zip([
+        {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+        {"name": b"lib/", "data": b"", "method": zipfile.ZIP_DEFLATED},
+        {"name": b"lib/arm64-v8a/", "data": b"", "method": zipfile.ZIP_DEFLATED},
+        {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp, "method": zipfile.ZIP_DEFLATED},
+        {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine, "method": zipfile.ZIP_DEFLATED},
+    ])
+    res_deflated_dir = _run_apk("deflated-ancestor-dir.apk", deflated_dir_zip)
+    assert res_deflated_dir["metadata"]["status"] == "partial"
+    assert [ep.value for ep in res_deflated_dir["endpoints"]] == ["https://api.resilient.test/v1/ok"]
+    assert "账户充值管理" in res_deflated_dir["metadata"]["business_terms"]
+
+    # 13) Non-target entry with benign CD size but oversized LFH compress_size / STORED plain_size
+    #     crossing into lib/arm64-v8a/libapp.so MUST fail closed as apk_zip_member_overlap!
+    res_lfh_csize = _run_apk(
+        "lfh-csize-overlap.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"assets/lfh_csize_bomb.bin",
+                "data": b"tiny",
+                "method": zipfile.ZIP_DEFLATED,
+                "lfh_comp_size_override": len(valid_libapp) + 512,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_lfh_csize["metadata"]["status"] == "failed"
+    assert res_lfh_csize["metadata"]["reason"] == "apk_zip_member_overlap"
+    assert res_lfh_csize["endpoints"] == []
+
+    res_lfh_usize = _run_apk(
+        "lfh-usize-overlap.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"assets/lfh_usize_bomb.bin",
+                "data": b"tiny",
+                "method": zipfile.ZIP_STORED,
+                "lfh_plain_size_override": len(valid_libapp) + 512,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_lfh_usize["metadata"]["status"] == "failed"
+    assert res_lfh_usize["metadata"]["reason"] == "apk_zip_member_overlap"
+    assert res_lfh_usize["endpoints"] == []
+
+    # 14) DEFLATE empty ancestor dir with data-descriptor flag (0x8) and conflicting oversized
+    #     LFH compress_size crossing into lib/arm64-v8a/libapp.so MUST fail closed!
+    res_anc_dd_overlap = _run_apk(
+        "deflated-ancestor-dd-lfh-overlap.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"lib/arm64-v8a/",
+                "data": b"",
+                "method": zipfile.ZIP_DEFLATED,
+                "flags": 0x8,
+                "lfh_comp_size_override": len(valid_libapp) + 512,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_anc_dd_overlap["metadata"]["status"] == "failed"
+    assert res_anc_dd_overlap["metadata"]["reason"] == "apk_zip_member_overlap"
+    assert res_anc_dd_overlap["endpoints"] == []
+
+    # 15) STORED exact ancestor dir with mismatched LFH flags or non-zero CRC MUST fail closed!
+    res_stored_anc_crc = _run_apk(
+        "stored-ancestor-bad-crc.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/", "data": b"", "crc_override": 0x12345678},
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_stored_anc_crc["metadata"]["status"] == "failed"
+    assert res_stored_anc_crc["metadata"]["reason"] in {
+        "apk_zip_crc_mismatch",
+        "archive_local_header_invalid",
+    }
+    assert res_stored_anc_crc["endpoints"] == []
+
+    res_stored_anc_flags = _run_apk(
+        "stored-ancestor-lfh-mismatch.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/", "data": b"", "flags": 0x800, "cd_flags": 0},
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_stored_anc_flags["metadata"]["status"] == "failed"
+    assert res_stored_anc_flags["metadata"]["reason"] == "archive_local_header_invalid"
+    assert res_stored_anc_flags["endpoints"] == []
+
+    # 16) Non-target ZIP64 local span (0xFFFFFFFF + tag 0x0001) crossing into libapp.so MUST fail closed,
+    #     and 0xFFFFFFFF without a valid ZIP64 extra field MUST fail closed as archive_local_header_invalid!
+    z64_overlap_extra = struct.pack("<HHQQ", 1, 16, 4, len(valid_libapp) + 512)
+    res_z64_overlap = _run_apk(
+        "nontarget-zip64-overlap.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"assets/z64_overlap.bin",
+                "data": b"tiny",
+                "method": zipfile.ZIP_DEFLATED,
+                "lfh_plain_size_override": 0xFFFFFFFF,
+                "lfh_comp_size_override": 0xFFFFFFFF,
+                "lfh_extra": z64_overlap_extra,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_z64_overlap["metadata"]["status"] == "failed"
+    assert res_z64_overlap["metadata"]["reason"] == "apk_zip_member_overlap"
+    assert res_z64_overlap["endpoints"] == []
+
+    res_z64_missing = _run_apk(
+        "nontarget-zip64-missing-extra.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"assets/z64_missing.bin",
+                "data": b"tiny",
+                "method": zipfile.ZIP_DEFLATED,
+                "lfh_comp_size_override": 0xFFFFFFFF,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_z64_missing["metadata"]["status"] == "failed"
+    assert res_z64_missing["metadata"]["reason"] == "archive_local_header_invalid"
+    assert res_z64_missing["endpoints"] == []
+
+
+
+
