@@ -23,7 +23,6 @@ from fxapk.enrichers import _http
 from fxapk.enrichers._profile import (
     SENSITIVE_HEADER_RE,
     coverage,
-    environment_secrets,
     scrub_environment_secrets,
     service_profile,
 )
@@ -688,7 +687,14 @@ def _business_error(payload: object) -> _ServiceError:
     return _ServiceError(category, data.get("code"))
 
 
-_environment_secrets = environment_secrets
+def _environment_secrets() -> set[str]:
+    return {
+        value
+        for name, raw in os.environ.items()
+        if any(word in name.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+        for value in (raw, raw.strip())
+        if value
+    }
 
 
 def _provider_origin(url: str) -> str:

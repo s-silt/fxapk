@@ -29,7 +29,7 @@ from fxapk.core.evidence_scope import (
     project_serialized_leads,
     serialized_lead_case_evidence_refs,
 )
-from fxapk.analyzers.config_keys import is_secret_config_value
+from fxapk.core.secrets import is_secret_config_value
 from fxapk.core.leads import (
     _overseas_target_coverage,
     _project_overseas_profiles,

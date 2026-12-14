@@ -33,7 +33,6 @@ import re
 import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
@@ -56,7 +55,13 @@ from fxapk.core.models import (
     Severity,
 )
 from fxapk.core.registry import BaseAnalyzer, load_rules
-from fxapk.core.secrets import SecretRules, is_real_secret, is_sdk_constant, load_secret_rules
+from fxapk.core.secrets import (
+    SecretRules,
+    is_protected_cloud_key as is_protected_cloud_key,
+    is_real_secret,
+    is_secret_config_value as is_secret_config_value,
+    load_secret_rules,
+)
 from fxapk.core.xmlutil import UnsafeXmlError as _UnsafeXmlError
 from fxapk.core.xmlutil import android_attr as _android_attr
 from fxapk.core.xmlutil import safe_fromstring as _safe_fromstring
@@ -126,8 +131,6 @@ _SECRET_TOKENS: tuple[str, ...] = (
     "KEY",
     "TOKEN",
 )
-# digest --redact 脱敏键名特征：在 _SECRET_TOKENS 基础上纳入常见口令键名。
-_DIGEST_SECRET_TOKENS: tuple[str, ...] = (*_SECRET_TOKENS, "PASSWORD", "PASSWD")
 
 # 默认兜底证据（规则 meta 缺失时使用）。
 _DEFAULT_EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
@@ -139,52 +142,6 @@ _DEFAULT_UNKNOWN_SUBJECT = "待核（应用配置）"
 _DEC_APP_RES_ID_RE = re.compile(r"^[0-9]{10}$")
 _APP_RES_ID_MIN = 0x7F000000
 _APP_RES_ID_MAX = 0x7FFFFFFF
-
-
-@lru_cache(maxsize=1)
-def _cached_protected_cloud_keys() -> frozenset[str]:
-    """缓存 7 家受保护云/SaaS 精确上下文配置键集合（小写）。"""
-    try:
-        from fxapk.analyzers.backend_credential import load_cloud_credential_providers
-
-        rules = load_cloud_credential_providers()
-    except Exception:  # noqa: BLE001 — 降级为空集合，不崩
-        logger.warning("[config_keys] 加载受保护云凭据配置键集合失败，降级为空集合")
-        return frozenset()
-    return frozenset(
-        key.strip().lower()
-        for rule in rules
-        for key in rule.config_keys
-        if isinstance(key, str) and key.strip()
-    )
-
-
-@lru_cache(maxsize=1)
-def _cached_secret_rules() -> SecretRules:
-    return load_secret_rules()
-
-
-def is_protected_cloud_key(key_name: str) -> bool:
-    """判断配置键名是否属于 7 家受保护云/SaaS 精确上下文配置键。"""
-    if not isinstance(key_name, str) or not key_name.strip():
-        return False
-    return key_name.strip().lower() in _cached_protected_cloud_keys()
-
-
-def is_secret_config_value(key_name: str, value: str) -> bool:
-    """判断 CONFIG_KEY 键值在 digest 脱敏时是否应按敏感凭据遮蔽。
-
-    对受保护云键或含敏感键名 token（含 PASSWORD/PASSWD）的配置项，只要不是规则库标明的
-    SDK 公开常量/占位名即一律遮蔽，避免低熵、全小写或短口令绕过脱敏。
-    """
-    if not isinstance(key_name, str) or not isinstance(value, str):
-        return False
-    if is_protected_cloud_key(key_name):
-        return True
-    upper = key_name.strip().upper()
-    if not any(tok in upper for tok in _DIGEST_SECRET_TOKENS):
-        return False
-    return not is_sdk_constant(key_name, value, _cached_secret_rules())
 
 # 调证研判建议三态。
 _ADVICE_NEED = "建议调证"
