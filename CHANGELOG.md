@@ -3,6 +3,31 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
+## 2.6.0
+
+### 隔离解析、流式 AXML 与分析器热路径
+- 升级单包周期隔离读取架构为受 Windows Job Object / 受控进程树监管的常驻单 FD `parser_worker` 会话，配套跨分析器二进制预取去重与单成员异常隔离恢复；`load` 阶段改为早释放重型 `ctx` 与受控临时文件承载快照传输，显著压平初始化内存与 IPC 峰值（#347、#355、#377–#382、#385、#386、#391）。
+- 新增纯标准库两遍有界流式二进制 AXML 解析器（统一供 `apk_sig_verify` 与 `apk` 复用）：扫描 chunk 结构与字符串偏移表并按需懒解码被引用槽位，救回填充数 MB 无引用垃圾字符串池的加固对抗清单，同时维持严格解码字节与节点深度上限（#357、#391）。
+- 对五大核心分析器（`endpoints`、`backend_credential`、`payment`、`native_fingerprint`、`sensitive_api`）实施无损热循环加速；扩展 `arsc_strings` 与 `config_keys` 解析 ARSC `integer`、`bool`、`xml` 资源及无环多跳别名引用，补齐 feature split `type_id_offset`、16-bit 稠密条目 ID 溢出校验、按 split 独立作用域与 SHA-256 溯源、`@null` 与别名失败回执区分及非凭据标量自动降级（#400）。
+- 加固 Windows Hunter 配额文件并发锁（仅重试瞬态 `winerror` 冲突、永久 `EACCES` 快速失败并移除死锁代码），以线程安全方式静默畸形 X.509 证书告警，并完成 `cryptography` 51 弃用密码接口兼容迁移（#401）。
+
+### 原始证据保留、云凭据文书与跨端静态提取
+- 本地 `report.json`、导出与 `letters` 完整保留提取到的真实云/SaaS 原始凭据 `provider:key=<原值>`（扩展覆盖 `resources.arsc`、`res/values*/strings.xml`、JS/TS/YAML/HTML）、资源引用解析结果、UniApp 完整配置子树与完整带路径/查询参数 URL；默认有限脱敏严格收敛于 `digest`（`--no-redact` 可出原值）与只读 `fxapk-mcp`；`cloud_credential_provider_routing` 对接云服务商受文主体与调证清单以正常产出协查函草稿，并支持高置信 `crypto_recipe` 试解（#394）。
+- `fxapk-hermes` 升级为表驱动 `v84–v99` HBC 字节码解析器（校验段边界、UTF-16 对齐与末尾 SHA-1 摘要，未核验版本继续显式报覆盖缺口）；`analyze` 默认 `--hermes auto` 在检测到 HBC 且已安装插件时经 `python -I` 隔离子进程自动提取，在本地报告保留完整 `scheme://host:port/path?query` URL（仅剥离 `#fragment`）及伴生 `domain`/`ip` `review` 档线索，同时保持 `meta.hermes_analysis` host-only 与 `digest` 仅投影计数和缺口码（#361、#362、#387、#392、#395）。
+- `fxapk-flutter` 支持免 Docker 原生提取多版本 Dart AOT `libapp.so` 的 UTF-16LE（`TwoByteString`）与 ASCII（`OneByteString`）静态完整 URL、伴生域名/IP 线索及中文业务词，并对目标成员采用作用域化 `_StreamingApkZip` 校验以抗非目标目录畸形；跨端衍生语料（`hermes_analysis`、`flutter_analysis`）经重打包隔离、反诈提醒剥离与截断后冻结归因接入 RD6 校准辅助语料，同时保持正版对照零误报（#359、#367、#384、#393、#399）。
+
+### 侧载信任门禁、插件默认启用、判型串案与归属晋升
+- 落地离线 APK V2/V3/V3.1 密码学验签、双层官方商店豁免门禁（锁定 MIUI 安装器中继不触发豁免）、H5 侧载面分析器与双平面 `int64` 联动核（含三端 0 bp 精度对拍与 Z3 形式化验证），接入 `intake-fetch` 侧载评估并新增 `recognize sideload` 与 `recognize seal-signer-baseline` 离线命令（#337–#343、#349、#353）。
+- 已安装的 `fxapk-rea` 与 `fxapk-ebpf` 默认按命令懒加载启用（核心冷启动与 `--version` 保持零插件导入，可通过 `FXAPK_DISABLE_REA=1` / `--disable-rea` 或 `FXAPK_DISABLE_EBPF=1` / `--disable-ebpf` 显式关闭）；`rea native recover` 支持卷宗佐证下的 `relation_verified=true`，`rea attach` 按上下文绑定等级汇入线索；解除 RD6 高置信校准独立定类与 `linkage` 完整交集输出封锁，`repack_suspected` 仅隔离继承基线/公共资产并豁免明确独立植入 C2；`analyze` / `auto` / `analyze-web` 新增 `--deep-enrich/--no-deep-enrich`（#331–#334、#396）。
+- `authorized-active` 模式下 `origin-check` / `probe-target` 按 TLS 证书指纹、静态资产哈希或特征头实证如实产出 `confirmed` / `candidate_matched` / `mismatch` 并支持投影升级 `closure` 源站层；已哈希绑定 `subpoena_return`（解除强制 `review_only` 死锁）、非共享 CDN 的 OV/EV 证书 Subject `O` 或有效 ICP 备案按优先级填充 `service_operator` 并允许闭环按实证晋升；`capture-web` 新增授权跨主机重定向开关（#397）。
+
+### Root 真机动态自动旁路、内置 Native 反检测与内存恢复
+- Root 真机 `auto` 检测到首轮基线反分析退场或零业务流量时默认 `--auto-bypass` 自动进入 Pass-2（`antidetect=both`，可用 `--no-auto-bypass` 关闭），并将经 `capture:<sha256>` 核验的 `runtime_report.json` 并回主报告；内置纯 Native `--antidetect native` Frida 脚本，统一多机型 `su` 探测并兼容 MIUI 双开 `user 999` 多用户 UID（#319、#360、#365、#373、#374、#389、#398）。
+- `fxapk ebpf collect` 新增显式授权 Root uprobe 实时采集通路；`modified-runtime`（保留审计标签且不入 `OBSERVED_CONTACT_SOURCES`）在具备已归属目标 UID 双向业务载荷时、以及独占 5-tuple 双向公网载荷的 eBPF 证据默认允许达成 `complete` 闭环（另提供 `--strict-unmodified-closure` 严格封顶 `partial`）；`recover-runtime` 新增 `--package` 自动寻 PID、拉取原 APK 与筛选 `/proc/<pid>/maps` 内存 DEX 重分析；`auto` / `capture` 默认惰性启用 `--android-ui` 并采集目标 UID WebView CDP DOM 回灌侧载评估（#398）。
+
+### 发行与打包清单
+- 核心版本升级为 `2.6.0`，7 个可选插件维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI。
+
 ## 2.5.1
 
 - 兼容 Android SDK Build Tools 37 的拆分 APK 验签输出；仍拒绝重复或歧义的证书摘要。

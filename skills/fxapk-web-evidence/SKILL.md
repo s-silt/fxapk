@@ -5,7 +5,7 @@ description: 在fxapk中处理授权范围内的网页观察、--web-supplement�
 
 # fxapk 网页证据
 
-REA 插件默认关闭：即使已安装也不导入、不注册命令、不用于自动补采。仅在明确需要时为该进程设置 `FXAPK_ENABLE_REA=1`（PowerShell `$env:FXAPK_ENABLE_REA='1'`）。未启用时 `selfcheck` 报 `disabled`。启用不等于授权浏览器、设备或联网，agent 不得自行设置该开关。
+已安装的 REA 插件默认按命令懒加载启用（核心冷启动零插件导入）；如需显式关闭，可为该进程设置 `FXAPK_DISABLE_REA=1`（PowerShell `$env:FXAPK_DISABLE_REA='1'`）或传入 `--disable-rea`，关闭时 `selfcheck` 报 `disabled`。插件启用不等于授权浏览器、设备或联网，仍须在对应授权内执行。
 
 本技能只编码方法，不是独立运行时，不产生浏览器访问、点击、设备、外发、探测或 `case close` 授权。权限边界以 [AGENTS.md](../../AGENTS.md) 为准；命令与限额见 [插件 README](../../plugins/fxapk-rea/README.md)；合成验收见 [references/synthetic-acceptance.md](references/synthetic-acceptance.md)。观察顺序借鉴 [reverse-skill js-reverse](https://github.com/zhaoxuya520/reverse-skill/blob/cab634bd855fc287f6e420c1f36fd1a6b9245960/skills/js-reverse/SKILL.md)，不复制其 agent 包、工具表或额外审批。
 
