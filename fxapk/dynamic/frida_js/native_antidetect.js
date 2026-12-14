@@ -56,6 +56,7 @@
     var _memfdCreate = null;
     var _fdopenRaw = null;
     var _syscallRaw = null;
+    var _strlenRaw = null;
 
     function _bindNative(name, retType, argTypes) {
         try {
@@ -75,6 +76,7 @@
     _memfdCreate = _bindNative('memfd_create', 'int', ['pointer', 'uint']);
     _fdopenRaw = _bindNative('fdopen', 'pointer', ['int', 'pointer']);
     _syscallRaw = _bindNative('syscall', 'long', ['long', 'pointer', 'uint']);
+    _strlenRaw = _bindNative('strlen', 'ulong', ['pointer']);
 
     function _createMemfd(tag) {
         var nameBuf = Memory.allocUtf8String(tag || 'anon');
@@ -204,12 +206,36 @@
         return { text: out.join('\n'), hitKind: hitKind };
     }
 
-    var _inHelper = false;
+    var _inHelperTids = {};
+
+    function _isInHelper() {
+        try {
+            return !!_inHelperTids[Process.getCurrentThreadId()];
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function _enterHelper() {
+        var tid = Process.getCurrentThreadId();
+        _inHelperTids[tid] = (_inHelperTids[tid] || 0) + 1;
+        return tid;
+    }
+
+    function _leaveHelper(tid) {
+        if (tid === undefined || tid === null) return;
+        var next = (_inHelperTids[tid] || 1) - 1;
+        if (next <= 0) {
+            delete _inHelperTids[tid];
+        } else {
+            _inHelperTids[tid] = next;
+        }
+    }
 
     function buildFilteredMemfd(origPath, filterKind) {
         if (!_openRaw || !_readRaw || !_writeRaw || !_closeRaw || !_lseekRaw) return -1;
-        if (_inHelper) return -1;
-        _inHelper = true;
+        if (_isInHelper()) return -1;
+        var tid = _enterHelper();
         var srcFd = -1;
         var dstFd = -1;
         try {
@@ -236,19 +262,15 @@
             if (dstFd < 0) return -1;
             var outBuf = Memory.allocUtf8String(filtered.text);
             var outLen = filtered.text.length;
-            var written = 0;
-            // 用 UTF-8 实际字节长度写入（避免多字节字符截断）
-            try {
-                var u8 = outBuf.readCString();
-                if (u8 !== null) {
-                    // 计算 C 字符串字节长度
-                    var cur = 0;
-                    while (outBuf.add(cur).readU8() !== 0 && cur < _MAX_PROC_READ) {
-                        cur += 1;
+            if (_strlenRaw) {
+                try {
+                    var nLen = Number(_strlenRaw(outBuf));
+                    if (nLen >= 0 && nLen <= _MAX_PROC_READ) {
+                        outLen = nLen;
                     }
-                    outLen = cur;
-                }
-            } catch (e) {}
+                } catch (e) {}
+            }
+            var written = 0;
             while (written < outLen) {
                 var w = _writeRaw(dstFd, outBuf.add(written), outLen - written);
                 if (w <= 0) {
@@ -268,7 +290,7 @@
             }
             return -1;
         } finally {
-            _inHelper = false;
+            _leaveHelper(tid);
         }
     }
 
@@ -283,7 +305,7 @@
                     this.origPath = '';
                     this.filterKind = '';
                     this.isReadOnly = true;
-                    if (_inHelper) return;
+                    if (_isInHelper()) return;
                     try {
                         var p = args[pathArgIdx];
                         if (!p || p.isNull()) return;
@@ -302,13 +324,13 @@
                     } catch (e) {}
                 },
                 onLeave: function (retval) {
-                    if (_inHelper) return;
+                    if (_isInHelper()) return;
                     try {
                         if (this.hideKind) {
                             nadEmit(this.hideKind, symName + ':' + this.origPath);
                             if (retval.toInt32() >= 0 && _closeRaw) {
-                                _inHelper = true;
-                                try { _closeRaw(retval.toInt32()); } finally { _inHelper = false; }
+                                var tid1 = _enterHelper();
+                                try { _closeRaw(retval.toInt32()); } finally { _leaveHelper(tid1); }
                             }
                             this.errno = _ENOENT;
                             retval.replace(ptr(-1));
@@ -318,8 +340,8 @@
                             var mfd = buildFilteredMemfd(this.origPath, this.filterKind);
                             if (mfd >= 0) {
                                 if (_closeRaw) {
-                                    _inHelper = true;
-                                    try { _closeRaw(retval.toInt32()); } finally { _inHelper = false; }
+                                    var tid2 = _enterHelper();
+                                    try { _closeRaw(retval.toInt32()); } finally { _leaveHelper(tid2); }
                                 }
                                 retval.replace(ptr(mfd));
                             }
@@ -345,7 +367,7 @@
                     this.origPath = '';
                     this.filterKind = '';
                     this.mode = 'r';
-                    if (_inHelper) return;
+                    if (_isInHelper()) return;
                     try {
                         if (!args[0] || args[0].isNull()) return;
                         var path = args[0].readUtf8String();
@@ -367,13 +389,13 @@
                     } catch (e) {}
                 },
                 onLeave: function (retval) {
-                    if (_inHelper) return;
+                    if (_isInHelper()) return;
                     try {
                         if (this.hideKind) {
                             nadEmit(this.hideKind, 'fopen:' + this.origPath);
                             if (!retval.isNull() && fcloseRaw) {
-                                _inHelper = true;
-                                try { fcloseRaw(retval); } finally { _inHelper = false; }
+                                var tid3 = _enterHelper();
+                                try { fcloseRaw(retval); } finally { _leaveHelper(tid3); }
                             }
                             this.errno = _ENOENT;
                             retval.replace(ptr(0));
@@ -382,22 +404,22 @@
                         if (this.filterKind && !retval.isNull() && _fdopenRaw) {
                             var mfd = buildFilteredMemfd(this.origPath, this.filterKind);
                             if (mfd >= 0) {
-                                _inHelper = true;
+                                var tid4 = _enterHelper();
                                 var newFp = ptr(0);
                                 try {
                                     newFp = _fdopenRaw(mfd, Memory.allocUtf8String(this.mode));
                                 } finally {
-                                    _inHelper = false;
+                                    _leaveHelper(tid4);
                                 }
                                 if (!newFp.isNull()) {
                                     if (fcloseRaw) {
-                                        _inHelper = true;
-                                        try { fcloseRaw(retval); } finally { _inHelper = false; }
+                                        var tid5 = _enterHelper();
+                                        try { fcloseRaw(retval); } finally { _leaveHelper(tid5); }
                                     }
                                     retval.replace(newFp);
                                 } else if (_closeRaw) {
-                                    _inHelper = true;
-                                    try { _closeRaw(mfd); } finally { _inHelper = false; }
+                                    var tid6 = _enterHelper();
+                                    try { _closeRaw(mfd); } finally { _leaveHelper(tid6); }
                                 }
                             }
                         }
@@ -594,12 +616,19 @@
                             }
                             if (isLoop6 && sa.add(23).readU8() === 1) {
                                 this.blockPort = port;
-                            } else if (
-                                sa.add(18).readU8() === 0xff &&
-                                sa.add(19).readU8() === 0xff &&
-                                sa.add(20).readU8() === 127
-                            ) {
-                                this.blockPort = port;
+                            } else {
+                                var isV4Mapped = true;
+                                for (var m = 0; m < 10; m++) {
+                                    if (sa.add(8 + m).readU8() !== 0) { isV4Mapped = false; break; }
+                                }
+                                if (
+                                    isV4Mapped &&
+                                    sa.add(18).readU8() === 0xff &&
+                                    sa.add(19).readU8() === 0xff &&
+                                    sa.add(20).readU8() === 127
+                                ) {
+                                    this.blockPort = port;
+                                }
                             }
                         }
                     } catch (e) {}

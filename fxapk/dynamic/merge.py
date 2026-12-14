@@ -229,7 +229,12 @@ def _stamp_process_observations(
     return stamped_observations
 
 
-def merge_capture_quality(report: Report, runtime_report_path: str) -> dict[str, object]:
+def merge_capture_quality(
+    report: Report,
+    runtime_report_path: str,
+    *,
+    strict_unmodified_closure: bool = False,
+) -> dict[str, object]:
     """Copy normalized capture-quality evidence into the main report metadata."""
     payload = _read_runtime_payload(runtime_report_path)
     if not isinstance(payload, Mapping):
@@ -248,7 +253,10 @@ def merge_capture_quality(report: Report, runtime_report_path: str) -> dict[str,
     identity = report.meta.get("capture_apk_identity")
     if isinstance(identity, Mapping):
         signals["capture_apk_identity_which"] = str(identity.get("which") or "original")
-    quality = evaluate_capture_quality(signals)
+    quality = evaluate_capture_quality(
+        signals,
+        **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+    )
     signals["quality"] = quality
     report.meta["capture_signals"] = signals
     report.meta["capture_quality"] = quality
@@ -2779,6 +2787,7 @@ def merge_ebpf_events(
     limits: Any = None,
     pcap_remotes: Any = None,
     base_sockets: Any = None,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, Any]:
     """合并 ``fxapk.ebpf-events.v1`` JSONL 并可选执行 5-tuple/UID PCAP 关联。
 
@@ -2854,23 +2863,39 @@ def merge_ebpf_events(
                 stats["ebpf_endpoints"] = len(ebpf_eps)
                 stats["merged"] = int(merged_res.get("merged", 0))
                 stats["new_leads"] = int(merged_res.get("new_leads", 0))
-                if "runtime_variant" not in report.meta:
-                    report.meta["runtime_variant"] = provenance.runtime_variant
                 existing_q = report.meta.get("capture_quality")
                 q_in: dict[str, Any] = dict(existing_q) if isinstance(existing_q, Mapping) else {}
+                existing_variant = str(report.meta.get("runtime_variant") or "")
+                q_variant = str(q_in.get("runtime_variant") or "")
+                prov_variant = str(provenance.runtime_variant or "")
+                if "modified-runtime" in (prov_variant, existing_variant, q_variant):
+                    effective_variant = "modified-runtime"
+                else:
+                    effective_variant = existing_variant or prov_variant or "original-runtime"
+                report.meta["runtime_variant"] = effective_variant
                 ebpf_n = len(ebpf_eps)
                 q_in["channel_ready"] = True
                 q_in["business_candidate_count"] = max(int(q_in.get("business_candidate_count") or 0), ebpf_n)
                 q_in["target_attributed_count"] = max(int(q_in.get("target_attributed_count") or 0), ebpf_n)
                 q_in["bidirectional_target_count"] = max(int(q_in.get("bidirectional_target_count") or 0), ebpf_n)
                 q_in["bidirectional_business_count"] = max(int(q_in.get("bidirectional_business_count") or 0), ebpf_n)
-                q_in["runtime_variant"] = str(report.meta.get("runtime_variant") or provenance.runtime_variant)
+                q_in["runtime_variant"] = effective_variant
                 identity = report.meta.get("capture_apk_identity")
-                which = str(identity.get("which")) if isinstance(identity, Mapping) and identity.get("which") else provenance.apk_identity_which
+                existing_which = str(identity.get("which")) if isinstance(identity, Mapping) and identity.get("which") else ""
+                prov_which = str(provenance.apk_identity_which or "")
+                if existing_which == "unknown" or prov_which == "unknown":
+                    which = "unknown"
+                elif "wrapper" in (existing_which, prov_which):
+                    which = "wrapper"
+                else:
+                    which = existing_which or prov_which or "original"
                 q_in["capture_apk_identity_which"] = which
                 if not q_in.get("quality_input_source") or q_in.get("quality_input_source") == "unknown":
                     q_in["quality_input_source"] = "ebpf_ingest"
-                report.meta["capture_quality"] = evaluate_capture_quality(q_in)
+                report.meta["capture_quality"] = evaluate_capture_quality(
+                    q_in,
+                    **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+                )
                 refresh_visibility_snapshot(report.meta)
 
         if correlation_requested:
@@ -3043,6 +3068,7 @@ def merge_and_rerender(
     runtime_report_path: str | None = None, evidence_namespace: str | None = None,
     ebpf_events_path: str | None = None, ebpf_provenance: Any = None,
     pcap_remotes: Any = None, base_sockets: Any = None,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, Any]:
     rr_path = runtime_report_path or str(Path(out_dir) / "runtime_report.json")
     with _runtime_payload_cache():
@@ -3065,6 +3091,7 @@ def merge_and_rerender(
                 on_progress=on_progress, runtime_report_path=rr_path,
                 ebpf_events_path=ebpf_events_path, ebpf_provenance=ebpf_provenance,
                 pcap_remotes=pcap_remotes, base_sockets=base_sockets,
+                strict_unmodified_closure=strict_unmodified_closure,
             )
 
 
@@ -3081,6 +3108,7 @@ def _merge_and_rerender(
     ebpf_provenance: Any = None,
     pcap_remotes: Any = None,
     base_sockets: Any = None,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, Any]:
     """并入运行时端点后按 ``formats`` 重渲报告，覆盖 ``out_dir`` 下的首次产出。
 
@@ -3114,7 +3142,11 @@ def _merge_and_rerender(
     rr_path = runtime_report_path or str(out_path / "runtime_report.json")
     # per-call 缓存作用域：下面各消费者对同一 runtime_report.json 只读+解析一次（去 11× IO）。
     with _runtime_payload_cache():
-        quality = merge_capture_quality(report, rr_path)
+        quality = merge_capture_quality(
+            report,
+            rr_path,
+            strict_unmodified_closure=strict_unmodified_closure,
+        )
         if quality:
             stats["capture_quality_status"] = quality.get("dynamic_status", "failed")
         caps = merge_capture_capabilities(report, rr_path)  # A1-3：能力计划快照 → report.meta
@@ -3204,6 +3236,7 @@ def _merge_and_rerender(
             provenance=ebpf_provenance,
             pcap_remotes=pcap_remotes,
             base_sockets=base_sockets,
+            strict_unmodified_closure=strict_unmodified_closure,
         )
         stats["ebpf_ingest_status"] = ebpf_stats.get("status", "rejected")
         stats["ebpf_ingest_reason"] = ebpf_stats.get("reason", "")

@@ -36,6 +36,12 @@ _TRACEFS_CANDIDATES: tuple[str, ...] = (
     "/sys/kernel/tracing",
     "/sys/kernel/debug/tracing",
 )
+_ABI_LEN_FETCHARG: dict[str, str] = {
+    "arm64-v8a": "len=%x2",
+    "armeabi-v7a": "len=%r2",
+    "x86_64": "len=%dx",
+}
+_TRACE_PREFIX_PID_RE = re.compile(r"^\s*\S+?-(\d+)\s+\[\d+\]")
 _MAX_DURATION_SEC = 600
 _POLL_INTERVAL_SEC = 0.5
 
@@ -132,42 +138,89 @@ def _snapshot_proc_net_events(
     return records
 
 
+def _resolve_target_pid_uids(
+    serial: str,
+    root_mode: str,
+    package: str,
+    target_uids: set[int],
+) -> dict[int, int]:
+    """Collect live PID -> verified UID mappings strictly owned by *target_uids*."""
+    pid_uids: dict[int, int] = {}
+    rc, out, _ = _run_root(serial, root_mode, f"pidof {package}", timeout=5.0)
+    if rc != 0 or not out:
+        return pid_uids
+    for tok in out.split():
+        if not tok.isdigit():
+            continue
+        pid = int(tok)
+        if pid <= 0 or pid > 2**31 - 1 or pid in pid_uids:
+            continue
+        st_rc, st_out, _ = _run_root(serial, root_mode, f"cat /proc/{pid}/status", timeout=5.0)
+        if st_rc != 0 or not st_out:
+            continue
+        uid_m = re.search(r"^Uid:\s*(\d+)", st_out, re.MULTILINE)
+        if uid_m is None:
+            continue
+        uid_val = int(uid_m.group(1))
+        if uid_val in target_uids:
+            pid_uids[pid] = uid_val
+    return pid_uids
+
+
 def _parse_uprobe_trace_lines(
     raw_trace: str,
     *,
     probe_events: dict[str, tuple[str, str]],
-    target_uid: int,
+    target_pid_uids: dict[int, int],
     base_ts: float,
     limit: int,
-) -> list[dict[str, Any]]:
-    """Parse tracefs uprobe hits into strictly plaintext-free fxapk.ebpf-events.v1 TLS records."""
+) -> tuple[list[dict[str, Any]], int]:
+    """Parse tracefs uprobe hits into strictly plaintext-free fxapk.ebpf-events.v1 TLS records.
+
+    Drops any hit whose ``<comm>-<pid>`` prefix cannot be parsed or whose PID is not
+    verified in ``target_pid_uids`` (preventing cross-UID misattribution).
+    """
     records: list[dict[str, Any]] = []
+    dropped_non_target = 0
     for idx, line in enumerate(raw_trace.splitlines()):
         if len(records) >= limit:
             break
         if not line or line.startswith("#"):
             continue
-        for probe_name, (ev_type, direction) in probe_events.items():
-            if f"{probe_name}:" not in line:
-                continue
-            rec: dict[str, Any] = {
-                "schema": EBPF_EVENTS_SCHEMA,
-                "event_type": ev_type,
-                "ts": round(base_ts + idx * 0.001, 6),
-                "uid": target_uid,
-                "direction": direction,
-                "tls_library": "boringssl",
-            }
-            if ev_type in ("tls_read", "tls_write"):
-                len_match = re.search(r"\blen=(?:0x([0-9a-fA-F]+)|(\d+))\b", line)
-                if len_match is not None:
-                    raw_len = int(len_match.group(1), 16) if len_match.group(1) else int(len_match.group(2))
-                    rec["byte_length"] = max(0, min(raw_len, 64 * 1024 * 1024))
-                else:
-                    rec["byte_length"] = 0
-            records.append(rec)
-            break
-    return records
+        matched_probe: tuple[str, str] | None = None
+        for probe_name, spec in probe_events.items():
+            if f"{probe_name}:" in line:
+                matched_probe = spec
+                break
+        if matched_probe is None:
+            continue
+        pid_m = _TRACE_PREFIX_PID_RE.match(line)
+        if pid_m is None:
+            dropped_non_target += 1
+            continue
+        pid = int(pid_m.group(1))
+        uid_val = target_pid_uids.get(pid)
+        if uid_val is None:
+            dropped_non_target += 1
+            continue
+        ev_type, direction = matched_probe
+        rec: dict[str, Any] = {
+            "schema": EBPF_EVENTS_SCHEMA,
+            "event_type": ev_type,
+            "ts": round(base_ts + idx * 0.001, 6),
+            "uid": uid_val,
+            "direction": direction,
+            "tls_library": "boringssl",
+        }
+        if ev_type in ("tls_read", "tls_write"):
+            len_match = re.search(r"\blen=(?:0x([0-9a-fA-F]+)|(\d+))\b", line)
+            if len_match is not None:
+                raw_len = int(len_match.group(1), 16) if len_match.group(1) else int(len_match.group(2))
+                rec["byte_length"] = max(0, min(raw_len, 64 * 1024 * 1024))
+            else:
+                rec["byte_length"] = 0
+        records.append(rec)
+    return records, dropped_non_target
 
 
 def collect_uprobe_events(
@@ -186,7 +239,14 @@ def collect_uprobe_events(
         raise LiveCollectorError("invalid_package")
     if type(duration) is not int or not 1 <= duration <= _MAX_DURATION_SEC:
         raise LiveCollectorError("invalid_duration")
-    if out.exists() or out.is_symlink():
+    from .plugin import EbpfPluginError, _is_reparse, _reject_reparse_ancestors
+
+    try:
+        _reject_reparse_ancestors(out)
+        _reject_reparse_ancestors(out.parent)
+    except EbpfPluginError as exc:
+        raise LiveCollectorError(exc.code) from exc
+    if out.exists() or _is_reparse(out):
         raise LiveCollectorError("output_exists")
 
     root_mode = device.probe_root_su_mode(serial)
@@ -204,11 +264,13 @@ def collect_uprobe_events(
         raise LiveCollectorError("tracefs_uprobe_events_unavailable")
 
     # Optionally resolve verified static uprobe offsets from the provided APK + member.
-    probe_specs: list[tuple[str, str, int, str, str]] = []
+    probe_specs: list[tuple[str, str, int, str, str, str]] = []
     if apk is not None and member is not None:
         from .plugin import locate_offsets
 
         loc = locate_offsets(apk, member=member)
+        abi = str(loc.get("abi") or "") if isinstance(loc, dict) else ""
+        len_fetcharg = _ABI_LEN_FETCHARG.get(abi, "")
         handoff = loc.get("ebpf_ingest_handoff") if isinstance(loc, dict) else None
         points = handoff.get("verified_uprobe_points") if isinstance(handoff, dict) else None
         if isinstance(points, list) and points:
@@ -221,19 +283,32 @@ def collect_uprobe_events(
                     direction = str(pt.get("ingest_direction") or "handshake")
                     if type(off) is int and off >= 0:
                         probe_name = f"fxapk_{primary_uid}_{idx}"
-                        probe_specs.append((probe_name, remote_so, off, ev_type, direction))
+                        fetcharg = len_fetcharg if ev_type in ("tls_read", "tls_write") else ""
+                        probe_specs.append((probe_name, remote_so, off, ev_type, direction, fetcharg))
 
     registered: list[str] = []
     unregistered: list[str] = []
     probe_event_map: dict[str, tuple[str, str]] = {}
     records: list[dict[str, Any]] = []
+    target_pid_uids: dict[int, int] = _resolve_target_pid_uids(serial, root_mode, package, target_uids)
+    dropped_non_target_pid_hits = 0
     window_start = time.time()
     window_end = window_start
 
     try:
-        for probe_name, remote_so, offset, ev_type, direction in probe_specs:
-            reg_cmd = f"printf 'p:{probe_name} {remote_so}:0x{offset:x}\\n' >> {tracefs}/uprobe_events"
+        for probe_name, remote_so, offset, ev_type, direction, fetcharg in probe_specs:
+            probe_def = f"p:{probe_name} {remote_so}:0x{offset:x}" + (f" {fetcharg}" if fetcharg else "")
+            reg_cmd = f"printf '{probe_def}\\n' >> {tracefs}/uprobe_events"
             rc, _, err = _run_root(serial, root_mode, reg_cmd, timeout=5.0)
+            if rc != 0 and fetcharg:
+                # Fallback without fetcharg if kernel rejects register syntax (byte_length stays 0 / review_only).
+                fallback_def = f"p:{probe_name} {remote_so}:0x{offset:x}"
+                rc, _, err = _run_root(
+                    serial,
+                    root_mode,
+                    f"printf '{fallback_def}\\n' >> {tracefs}/uprobe_events",
+                    timeout=5.0,
+                )
             if rc != 0:
                 logger.warning("[ebpf-collect] 注册 uprobe %s 失败：%s", probe_name, err.strip()[:120])
                 continue
@@ -249,6 +324,7 @@ def collect_uprobe_events(
         seen_socket_keys: set[tuple[str, str, int, str, int, int]] = set()
         while len(records) < DEFAULT_MAX_RECORDS:
             now_ts = time.time()
+            target_pid_uids.update(_resolve_target_pid_uids(serial, root_mode, package, target_uids))
             for srec in _snapshot_proc_net_events(serial, root_mode, target_uids, now_ts):
                 skey = (
                     srec["proto"], srec["local_ip"], srec["local_port"],
@@ -267,18 +343,18 @@ def collect_uprobe_events(
         window_end = time.time()
         if registered:
             _run_root(serial, root_mode, f"echo 0 > {tracefs}/tracing_on", timeout=5.0)
+            target_pid_uids.update(_resolve_target_pid_uids(serial, root_mode, package, target_uids))
             rc, trace_out, _ = _run_root(serial, root_mode, f"cat {tracefs}/trace", timeout=8.0)
             if rc == 0 and trace_out:
                 budget = max(0, DEFAULT_MAX_RECORDS - len(records))
-                records.extend(
-                    _parse_uprobe_trace_lines(
-                        trace_out,
-                        probe_events=probe_event_map,
-                        target_uid=primary_uid,
-                        base_ts=window_start,
-                        limit=budget,
-                    )
+                uprobe_recs, dropped_non_target_pid_hits = _parse_uprobe_trace_lines(
+                    trace_out,
+                    probe_events=probe_event_map,
+                    target_pid_uids=target_pid_uids,
+                    base_ts=window_start,
+                    limit=budget,
                 )
+                records.extend(uprobe_recs)
     finally:
         # Guaranteed teardown of every registered tracefs uprobe event.
         if registered:
@@ -300,7 +376,16 @@ def collect_uprobe_events(
     if jsonl_text:
         jsonl_text += "\n"
     raw_bytes = jsonl_text.encode("utf-8")
+    try:
+        _reject_reparse_ancestors(out)
+        _reject_reparse_ancestors(out.parent)
+    except EbpfPluginError as exc:
+        raise LiveCollectorError(exc.code) from exc
     out.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        _reject_reparse_ancestors(out.parent)
+    except EbpfPluginError as exc:
+        raise LiveCollectorError(exc.code) from exc
     if not atomic_create_bytes(out, raw_bytes):
         raise LiveCollectorError("output_exists")
 
@@ -315,6 +400,7 @@ def collect_uprobe_events(
         "registered_probes": registered,
         "unregistered_probes": unregistered,
         "event_count": len(records),
+        "dropped_non_target_pid_hits": dropped_non_target_pid_hits,
         "window_start_ts": window_start,
         "window_end_ts": max(window_end, window_start),
         "artifact_path": str(out),

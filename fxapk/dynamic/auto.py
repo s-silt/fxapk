@@ -704,6 +704,7 @@ def run(
                 report_paths=report_paths,
                 delivery_sink=delivery_sink,
                 pass2_verified_hashes=pass2_verified_hashes or None,
+                strict_unmodified_closure=strict_unmodified_closure,
             )
         except KeyboardInterrupt as exc:
             raise AutoCancelled("merge_interrupted") from exc
@@ -719,6 +720,22 @@ def run(
             report.meta["capture_quality"] = evaluate_capture_quality(
                 {"sequence_rounds": report.meta.get("capture_rounds", [])},
                 **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+            )
+            refresh_visibility_snapshot(report.meta)
+        elif (
+            not three_rounds
+            and strict_unmodified_closure
+            and isinstance(report, Report)
+            and isinstance(report.meta.get("capture_quality"), Mapping)
+        ):
+            from fxapk.core.closure import evaluate_capture_quality, refresh_visibility_snapshot
+
+            raw_signals = report.meta.get("capture_signals")
+            q_src: Mapping[str, Any] = (
+                raw_signals if isinstance(raw_signals, Mapping) else report.meta["capture_quality"]
+            )
+            report.meta["capture_quality"] = evaluate_capture_quality(
+                q_src, strict_unmodified_closure=True,
             )
             refresh_visibility_snapshot(report.meta)
 
@@ -1683,6 +1700,7 @@ def _merge_capture_stage(
     report_paths: list[str],
     delivery_sink: list[object],
     pass2_verified_hashes: Mapping[str, str] | None = None,
+    strict_unmodified_closure: bool = False,
 ) -> None:
     """Merge existing capture reports in order; multi-round and Pass-2 outputs enforce a hash gate.
 
@@ -1712,6 +1730,11 @@ def _merge_capture_stage(
                     steps.append(_step(_STEP_MERGE, _ERROR, "旁路轮运行时材料已变化或缺失，拒绝合并"))
                     continue
                 namespace = f"capture:{expected_pass2}"
+            merge_extra: dict[str, Any] = {}
+            if namespace:
+                merge_extra["evidence_namespace"] = namespace
+            if strict_unmodified_closure:
+                merge_extra["strict_unmodified_closure"] = True
             merge_step, merge_paths = _run_merge(
                 report,
                 round_path,
@@ -1720,7 +1743,7 @@ def _merge_capture_stage(
                 formats=formats,
                 on_progress=on_progress,
                 delivery_sink=delivery_sink,
-                **({"evidence_namespace": namespace} if namespace else {}),
+                **merge_extra,
             )
             steps.append(merge_step)
             _extend_unique(report_paths, merge_paths)
@@ -1835,6 +1858,7 @@ def _run_merge(
     on_progress: Callable[[str], None] | None,
     evidence_namespace: str | None = None,
     delivery_sink: list[object] | None = None,
+    strict_unmodified_closure: bool = False,
 ) -> tuple[StepResult, list[str]]:
     """步骤 5：把运行时端点并回主报告并重渲。失败 → error，但不破坏已产出静态报告。
 
@@ -1852,6 +1876,11 @@ def _run_merge(
             logger.warning("[auto] 合并步骤收到非 Report 对象，跳过：%r", type(report).__name__)
             return _step(_STEP_MERGE, _SKIPPED, "无有效静态报告，跳过合并"), []
 
+        rerender_extra: dict[str, Any] = {}
+        if evidence_namespace:
+            rerender_extra["evidence_namespace"] = evidence_namespace
+        if strict_unmodified_closure:
+            rerender_extra["strict_unmodified_closure"] = True
         stats = merge.merge_and_rerender(
             report,
             None,
@@ -1860,7 +1889,7 @@ def _run_merge(
             formats=list(formats),
             on_progress=on_progress,
             runtime_report_path=runtime_report_path,
-            **({"evidence_namespace": evidence_namespace} if evidence_namespace else {}),
+            **rerender_extra,
         )
         merged = stats.get("merged", 0)
         new_leads = stats.get("new_leads", 0)

@@ -410,7 +410,7 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
     sample = file_hash(apk, 1024**3)
     if sample != plan.get("sample_sha256"):
         raise ValueError("runtime_sample_hash_mismatch")
-    if output.exists():
+    if output.exists() or output.is_symlink():
         raise ValueError("runtime_output_exists")
     output.mkdir(parents=True)
     (output / "plan.json").write_bytes(raw)
@@ -441,7 +441,8 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
     stage("capture", captured["state"], captured.get("reason_codes", []))
     tasks = []
     seen = set()
-    if captured["state"] in {"ok", "partial"}:
+    identity_changed = "runtime_identity_changed" in (captured.get("reason_codes") or [])
+    if captured["state"] in {"ok", "partial"} and not identity_changed:
         for row in captured.get("dex_files", []):
             if row["sha256"] in seen:
                 continue
@@ -487,7 +488,7 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
         stage("reanalyze", execution["state"], execution["reason_codes"],
               extra_dex_visibility=execution.get("extra_dex_visibility", {}))
     else:
-        stage("reanalyze", "not_run", ["no_verified_capture_dex"])
+        stage("reanalyze", "not_run", ["runtime_identity_changed"] if identity_changed else ["no_verified_capture_dex"])
     for task in plan.get("tasks", []):
         task = dict(task)
         source = Path(task["input"])
@@ -565,7 +566,7 @@ def _launch_package_for_recovery(serial: str, package: str) -> None:
                 "",
             )
             if activity and re.fullmatch(r"[A-Za-z0-9_./$:-]{3,256}", activity):
-                _adb_shell_plain(serial, ["am", "start", "-n", activity], timeout=10.0)
+                _adb_shell_plain(serial, [f"am start -n {device._shq(activity)}"], timeout=10.0)
         except ValueError:
             logger.debug("[recovery] am start %s 失败", package, exc_info=True)
 
@@ -587,7 +588,10 @@ def _pull_base_apk(serial: str, package: str, destination: Path) -> Path:
         raise ValueError("package_apk_path_not_found")
     chosen = next((p for p in candidates if p.endswith("/base.apk")), candidates[0])
     size_out = _adb(serial, f"wc -c < {chosen}", 4096).strip()
-    if size_out.isdigit() and int(size_out) > _MAX_PULLED_APK_BYTES:
+    size_tok = size_out.split()[0] if size_out else ""
+    if not size_tok.isdigit() or int(size_tok) <= 0:
+        raise ValueError("apk_size_unreadable")
+    if int(size_tok) > _MAX_PULLED_APK_BYTES:
         raise ValueError("pulled_apk_oversize")
     if destination.exists() or destination.is_symlink():
         raise ValueError("pulled_apk_destination_exists")
@@ -634,7 +638,7 @@ def run_package(
     if backend not in {"proc_mem", "frida"}:
         raise ValueError("runtime_backend_unsupported")
     seconds = integer(wait_seconds, 1, 60)
-    if output.exists():
+    if output.exists() or output.is_symlink():
         raise ValueError("runtime_output_exists")
 
     resolved = _resolve_package_pid(target_serial, package)

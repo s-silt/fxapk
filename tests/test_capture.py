@@ -2970,6 +2970,18 @@ def test_capture_lazy_android_ui_discovery(monkeypatch, tmp_path):
     assert callable(seen_interaction[-1])
 
 
+def test_native_antidetect_js_thread_local_guard_strlen_and_v4mapped_prefix() -> None:
+    """PR-R5 红队 #5：native_antidetect.js 使用按 TID 隔离的 _inHelperTids、原生 strlen 与完整 ::ffff: 前缀校验。"""
+    from fxapk.dynamic import cryptohook
+
+    js = cryptohook.FRIDA_NATIVE_ANTIDETECT_JS
+    assert "var _inHelper =" not in js
+    assert "_inHelperTids" in js and "Process.getCurrentThreadId()" in js
+    assert "_bindNative('strlen', 'ulong', ['pointer'])" in js
+    assert "outBuf.add(cur).readU8()" not in js
+    assert "isV4Mapped" in js and "sa.add(8 + m).readU8() !== 0" in js
+
+
 def test_run_threads_behavior_flags_to_capture(monkeypatch, tmp_path):
     """★接线锁（走真入口 run）：run 必须把 allow_behavior_modification / antidetect 透传给 _capture。
 

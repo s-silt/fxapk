@@ -889,3 +889,88 @@ def test_run_package_pulls_base_apk_and_cli_plan_xor_package(monkeypatch, tmp_pa
     assert captured_plan["capture"]["process_name"] == "com.example.packed"
     assert apk_existed_during_run is True
     assert not Path(captured_plan["apk"]).exists()  # temp staging cleaned up
+
+
+def test_recovery_redteam_hardening_quotes_activity_fails_closed_size_broken_symlink_and_identity_changed(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    """PR-R5 红队 #6：引用 $Inner 内部类 Activity、wc -c 不可读 fail-closed、悬空 symlink 拒绝、
+    runtime_identity_changed 时排除 DEX 不进 --extra-dex 重分析。"""
+    from fxapk.core import device, tools
+
+    # 1) am start -n 必须用单引号保护 $Inner
+    seen_shell: list[list[str]] = []
+
+    def fake_shell_plain(serial: str, args: list[str], *, timeout: float = 15.0) -> str:
+        seen_shell.append(list(args))
+        if args[0] == "monkey":
+            raise ValueError("monkey_failed")
+        if args[0] == "cmd":
+            return "priority=0\ncom.example.app/.Main$Inner\n"
+        return ""
+
+    monkeypatch.setattr(recovery, "_adb_shell_plain", fake_shell_plain)
+    recovery._launch_package_for_recovery("DEV1", "com.example.app")
+    assert any(cmd == ["am start -n 'com.example.app/.Main$Inner'"] for cmd in seen_shell)
+
+    # 2) _pull_base_apk 遇到非数字 / 空 / 0 wc -c 必须 fail-closed 抛 apk_size_unreadable，不调用 adb pull
+    monkeypatch.setattr(tools, "adb_path", lambda: "adb")
+    pull_called = {"n": 0}
+    monkeypatch.setattr(recovery, "run_owned", lambda *a, **k: pull_called.__setitem__("n", pull_called["n"] + 1))
+    for bad_wc in ("", "error: permission denied", "0"):
+        monkeypatch.setattr(
+            recovery,
+            "_adb",
+            lambda serial, cmd, limit=0, _wc=bad_wc: "package:/data/app/com.example.app/base.apk\n" if cmd.startswith("pm path") else _wc,
+        )
+        with pytest.raises(ValueError, match="apk_size_unreadable"):
+            recovery._pull_base_apk("DEV1", "com.example.app", tmp_path / "base.apk")
+    assert pull_called["n"] == 0
+
+    # 3) 悬空 symlink（exists() False、is_symlink() True）在 run 与 run_package 均拒绝
+    broken_out = tmp_path / "broken_out"
+    orig_is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == broken_out or orig_is_symlink(self))
+    monkeypatch.setattr(device, "select_target_serial", lambda serial=None: "DEV1")
+    with pytest.raises(ValueError, match="runtime_output_exists"):
+        recovery.run_package("com.example.app", broken_out, serial="DEV1", launch=False)
+
+    apk = tmp_path / "orig.apk"
+    apk.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    plan_file = tmp_path / "p.json"
+    plan_file.write_text(json.dumps({
+        "schema_version": "fxapk.runtime-recovery.v1",
+        "apk": str(apk),
+        "sample_sha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+        "capture": {"serial": "DEV1", "pid": 1, "process_name": "com.example.app", "backend": "proc_mem"},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="runtime_output_exists"):
+        recovery.run(plan_file, broken_out)
+    monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+    # 4) runtime_identity_changed 时绝不把 carved DEX 送进 --extra-dex 重分析
+    reanalyze_invoked = {"yes": False}
+
+    def fake_process(cmd: list[str], folder: Path, deadline: float, allow_device: bool = False) -> dict:
+        if "-m" in cmd and "fxapk.dynamic.recovery" in cmd:
+            cap_dir = Path(cmd[-1])
+            dex_dir = cap_dir / "dex"
+            dex_dir.mkdir(parents=True, exist_ok=True)
+            dex_path = dex_dir / "carved.dex"
+            dex_path.write_bytes(b"dex\n035\x00" + b"\x00" * 104)
+            (cap_dir / "capture.json").write_text(json.dumps({
+                "state": "partial",
+                "reason_codes": ["runtime_identity_changed"],
+                "dex_files": [{"path": str(dex_path), "sha256": hashlib.sha256(dex_path.read_bytes()).hexdigest()}],
+            }), encoding="utf-8")
+            return {"state": "ok", "reason_codes": []}
+        if "analyze" in cmd:
+            reanalyze_invoked["yes"] = True
+        return {"state": "ok", "reason_codes": []}
+
+    monkeypatch.setattr(recovery, "_process", fake_process)
+    rec = recovery.run(plan_file, tmp_path / "identity_changed_out")
+    assert reanalyze_invoked["yes"] is False
+    reanalyze_stage = next(s for s in rec["stages"] if s["id"] == "reanalyze")
+    assert reanalyze_stage["state"] == "not_run"
+    assert "runtime_identity_changed" in reanalyze_stage["reason_codes"]

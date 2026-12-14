@@ -78,6 +78,8 @@ _PRIVATE_REMOTE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, .
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
 )
+_NAT64_WKP = ipaddress.IPv6Network("64:ff9b::/96")  # leak-scan: allow RFC 6052/8215 NAT64 前缀，协议常量非主机地址
+_NAT64_LOCAL = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 HARD_MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -476,6 +478,14 @@ def _is_private_remote_ip(ip_str: str) -> bool:
         return True
     if addr.is_multicast or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
         return True
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr in _NAT64_LOCAL or addr.sixtofour is not None:
+            return True
+        if addr in _NAT64_WKP:
+            embedded_v4 = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+            return _is_private_remote_ip(str(embedded_v4))
+        if addr.teredo is not None and any(_is_private_remote_ip(str(v4)) for v4 in addr.teredo):
+            return True
     return any(addr in net for net in _PRIVATE_REMOTE_NETWORKS)
 
 

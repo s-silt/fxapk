@@ -1952,3 +1952,67 @@ def test_auto_pass1_bypass_inspects_both_pcap_and_probe_and_refuses_undecidable(
     )
     assert suggest is True
     assert "探针轮" in reason
+
+
+def test_auto_single_round_strict_unmodified_syncs_capture_quality_with_closure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """PR-R5 红队 #7：单轮模式开启 --strict-unmodified-closure 时，report.meta.capture_quality 必须与 closure 同步降为 partial。"""
+    import hashlib
+    import fxapk.dynamic.capture as capture_mod
+    import fxapk.dynamic.doctor as doctor_mod
+    import fxapk.dynamic.provision as provision_mod
+
+    apk_path = tmp_path / "strict_single.apk"
+    apk_bytes = b"PK\x05\x06" + b"\x00" * 18
+    apk_path.write_bytes(apk_bytes)
+    report = _patch_static_ok(monkeypatch, "com.fraud.app")
+    report.meta["sample_sha256"] = hashlib.sha256(apk_bytes).hexdigest()
+    _set_device(monkeypatch, True)
+    monkeypatch.setattr(
+        doctor_mod,
+        "run",
+        lambda **kwargs: {"ok": True, "items": [{"name": "设备 root", "ok": True, "detail": "root"}]},
+    )
+    monkeypatch.setattr(auto, "_run_unpack", lambda *a, **k: ({"name": auto._STEP_UNPACK, "status": STATUS_SKIPPED, "detail": "skip"}, [], None))
+    monkeypatch.setattr(auto, "_run_repackage", lambda *a, **k: ({"name": auto._STEP_REPACKAGE, "status": STATUS_SKIPPED, "detail": "skip"}, None))
+    monkeypatch.setattr(provision_mod, "install_apk", lambda *a, **k: {"ok": True, "action": "installed", "detail": "ok"})
+
+    rr = tmp_path / "runtime_report.json"
+    rr.write_text(json.dumps({
+        "package_name": "com.fraud.app",
+        "runtime_variant": "modified-runtime",
+        "endpoints": [{
+            "value": "198.51.100.78",
+            "kind": "ip",
+            "evidences": [{"source": "runtime-modified", "location": "floor.pcap", "snippet": "198.51.100.78", "scope": "case_evidence"}],
+            "enrichment": {"runtime": {"target_attributed": True, "has_payload": True, "variant": "modified-runtime"}},
+        }],
+        "capture_signals": {
+            "channel_ready": True,
+            "pcap_valid": True,
+            "packet_count": 10,
+            "business_candidate_count": 1,
+            "target_attributed_count": 1,
+            "bidirectional_target_count": 1,
+            "runtime_variant": "modified-runtime",
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(capture_mod, "run", lambda *a, **k: _dynamic_result(STATUS_DONE, "ok", report_paths=[str(rr)]))
+    monkeypatch.setattr(
+        auto,
+        "_run_closure",
+        lambda r, **k: ({"name": auto._STEP_CLOSE, "status": STATUS_DONE, "detail": "ok"}, {"status": "partial"}, []),
+    )
+
+    auto.run(
+        str(apk_path),
+        out_dir=str(tmp_path),
+        formats=["json"],
+        three_rounds=False,
+        auto_bypass=False,
+        strict_unmodified_closure=True,
+        android_ui=False,
+    )
+    assert report.meta["capture_quality"]["runtime_variant"] == "modified-runtime"
+    assert report.meta["capture_quality"]["dynamic_status"] == "partial"

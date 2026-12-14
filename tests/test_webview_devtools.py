@@ -295,3 +295,156 @@ def test_capture_webview_cdp_loopback_teardown_and_dual_plane_sideload(
     assert dig["sideload_assessment"]["attribution"] == report.meta["sideload_assessment"]["attribution"]
     assert dig["sideload_assessment"]["primary"] == report.meta["sideload_assessment"]["primary"]
     assert dig["sideload_assessment"]["review"] == report.meta["sideload_assessment"]["review"]
+
+
+def _start_custom_ws_server(handler_fn: Any) -> tuple[int, threading.Thread]:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = int(srv.getsockname()[1])
+    srv.listen(1)
+
+    def _serve() -> None:
+        try:
+            srv.settimeout(5.0)
+            conn, _ = srv.accept()
+            with conn:
+                conn.settimeout(5.0)
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        return
+                    req += chunk
+                hdrs = {
+                    line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
+                    for line in req.decode("latin-1", errors="replace").splitlines()[1:]
+                    if ":" in line
+                }
+                accept = base64.b64encode(
+                    hashlib.sha1((hdrs["sec-websocket-key"] + _WS_GUID).encode("ascii")).digest()
+                ).decode("ascii")
+                handshake = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+                handler_fn(conn, handshake)
+        finally:
+            srv.close()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+    return port, t
+
+
+def test_ws_preserves_trailing_bytes_after_101_handshake() -> None:
+    """PR-R5 红队 #3：101 升级响应与首帧同包到达时，必须保留尾部字节不丢帧。"""
+    msg = json.dumps({
+        "id": 1,
+        "result": {"result": {"value": json.dumps({"href": "https://a.example.test", "html": "<html>ok</html>"})}},
+    }).encode("utf-8")
+    frame = bytes([0x81, len(msg)]) + msg
+
+    def _send_coalesced(conn: socket.socket, handshake: bytes) -> None:
+        # 故意把 101 响应头与首个 WS 响应帧合并在同一次 sendall 发出
+        conn.sendall(handshake + frame)
+        try:
+            conn.recv(1024)
+        except OSError:
+            return
+
+    port, t = _start_custom_ws_server(_send_coalesced)
+    try:
+        res = webview_devtools.cdp_eval_loopback_dom(port, "/devtools/page/COALESCE", timeout=3.0)
+        assert res == ("https://a.example.test", b"<html>ok</html>")
+    finally:
+        t.join(timeout=3.0)
+
+
+def test_ws_rejects_reserved_opcode_and_bounds_ping_flood_dos() -> None:
+    """PR-R5 红队 #3：拒绝保留 opcode 并封顶 PING 帧洪泛 DoS。"""
+    def _send_reserved(conn: socket.socket, handshake: bytes) -> None:
+        conn.sendall(handshake)
+        conn.recv(1024)
+        conn.sendall(bytes([0x83, 0x00]))  # opcode 0x3 reserved
+
+    port1, t1 = _start_custom_ws_server(_send_reserved)
+    try:
+        with pytest.raises(ValueError, match="ws_reserved_opcode"):
+            webview_devtools.cdp_eval_loopback_dom(port1, "/devtools/page/RES", timeout=3.0)
+    finally:
+        t1.join(timeout=3.0)
+
+    def _send_ping_flood(conn: socket.socket, handshake: bytes) -> None:
+        conn.sendall(handshake)
+        conn.recv(1024)
+        # 连续发送超过 MAX_WS_FRAMES_PER_MSG 的 PING 帧，并保持连接等待客户端主动断开（避免 Windows RST）
+        conn.sendall(bytes([0x89, 0x00]) * (webview_devtools.MAX_WS_FRAMES_PER_MSG + 4))
+        conn.settimeout(1.0)
+        try:
+            while conn.recv(1024):
+                pass
+        except OSError:
+            return
+
+    port2, t2 = _start_custom_ws_server(_send_ping_flood)
+    try:
+        with pytest.raises(ValueError, match="ws_frame_limit_exceeded"):
+            webview_devtools.cdp_eval_loopback_dom(port2, "/devtools/page/PING", timeout=3.0)
+    finally:
+        t2.join(timeout=3.0)
+
+
+def test_capture_webview_cdp_fails_closed_on_write_conflict_and_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """PR-R5 红队 #3：写冲突或 symlink 目录必须 fail-closed 且仍拆除 adb forward。"""
+    # 1) symlink out_dir / snap_dir 拒绝
+    out_sym = tmp_path / "sym_out"
+    monkeypatch.setattr(tools, "adb_path", lambda: "adb")
+    monkeypatch.setattr(device, "probe_root_su_mode", lambda serial=None: "su_0_sh")
+    monkeypatch.setattr(device, "resolve_package_uids", lambda pkg, serial=None, pid=None: ("10234",))
+    monkeypatch.setattr(
+        webview_devtools,
+        "_run_root_shell",
+        lambda adb_base, mode, cmd, **_k: (
+            (True, "0: 0 0 0 0 0 1 @webview_devtools_remote_2001\n") if "/proc/net/unix" in cmd
+            else (True, "Uid:\t10234\n") if "/status" in cmd
+            else (True, "com.example.target\x00")
+        ),
+    )
+    monkeypatch.setattr(webview_devtools, "_has_symlink_ancestor", lambda p: True)
+    sym_res = webview_devtools.capture_target_webview_dom("com.example.target", serial="DEV1", out_dir=out_sym)
+    assert sym_res["status"] == "failed" and sym_res["reason"] == "webview_cdp_symlink_forbidden"
+
+    # 2) atomic_create_bytes 返回 False（已存在文件冲突）→ fail-closed 且仍跑 adb forward --remove
+    monkeypatch.setattr(webview_devtools, "_has_symlink_ancestor", lambda p: False)
+    out_conflict = tmp_path / "conflict_out"
+    (out_conflict / "webview_cdp").mkdir(parents=True)
+    (out_conflict / "webview_cdp" / "page_1.html").write_bytes(b"preexisting")
+
+    adb_cmds: list[list[str]] = []
+
+    def fake_run_owned(argv: list[str], **_k: Any) -> proctree.OwnedRun:
+        adb_cmds.append(list(argv))
+        if "forward" in argv and "--remove" not in argv:
+            return proctree.OwnedRun(0, "45123\n", "", False, True, True, False, ())
+        return proctree.OwnedRun(0, "", "", False, True, True, False, ())
+
+    monkeypatch.setattr(webview_devtools, "run_owned", fake_run_owned)
+    monkeypatch.setattr(
+        webview_devtools,
+        "_http_get_loopback_json",
+        lambda port, path="/json", timeout=5.0: [{"type": "page", "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/1"}],
+    )
+    monkeypatch.setattr(
+        webview_devtools,
+        "cdp_eval_loopback_dom",
+        lambda port, ws_path, timeout=5.0: ("https://x.example.test", b"<html>new</html>"),
+    )
+    res = webview_devtools.capture_target_webview_dom("com.example.target", serial="DEV1", out_dir=out_conflict)
+    assert res["status"] == "failed" and res["reason"] == "webview_cdp_write_conflict"
+    assert (out_conflict / "webview_cdp" / "page_1.html").read_bytes() == b"preexisting"
+    assert any("forward" in c and "--remove" in c and "tcp:45123" in c for c in adb_cmds)

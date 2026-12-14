@@ -82,6 +82,22 @@ def test_modified_runtime_round_default_unlocked_and_strict_capped():
     assert blocked['proof_round_refs'] == []
 
 
+@pytest.mark.parametrize("mutator", [
+    lambda r: r.update(sample_sha256="b" * 64),
+    lambda r: r.update(package_matches=False),
+    lambda r: r.update(identity_which="repackaged"),
+    lambda r: r["quality_after_merge"].update(capture_apk_identity_which="unknown"),
+])
+def test_bypass_round_never_overrides_fatal_sample_package_or_identity_error(mutator):
+    """PR-R5 红队 #4：任一非跳过轮存在样本绑定、包名不符或未知/非法 APK 身份时，bypass 轮不得解锁 complete。"""
+    bad_round = row(1)
+    mutator(bad_round)
+    bypass = complete(2)
+    bypass.update(kind="bypass", runtime_variant="modified-runtime", identity_which="wrapper")
+    res = evaluate_capture_quality({"sequence_rounds": [bad_round, bypass]})
+    assert res["dynamic_status"] != "complete"
+
+
 def test_explained_inapplicable_targeting_does_not_create_failure():
     rows = [complete(1), complete(2), {'kind':'targeted', 'status':'skipped',
         'reason':'unpacked_evidence_or_supported_targeted_hook_missing'}]

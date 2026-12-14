@@ -25,10 +25,12 @@ def evaluate_sequence(
     not_applicable: list[str] = []
     seen_hashes: set[str] = set()
     any_unknown_identity = False
+    any_fatal_round_error = False
     for i, row in enumerate(records, 1):
         ref = f'round-{i}'
         if not isinstance(row, Mapping):
             gaps.append(ref)
+            any_fatal_round_error = True
             continue
         kind = str(row.get('kind') or '')
         if (kind == 'targeted' and row.get('status') == 'skipped'
@@ -52,8 +54,15 @@ def evaluate_sequence(
         if isinstance(digest, str):
             seen_hashes.add(digest)
         identity_which = row.get('identity_which')
-        if identity_which == 'unknown':
+        if identity_which == 'unknown' or raw.get('capture_apk_identity_which') == 'unknown':
             any_unknown_identity = True
+        if (
+            not sample_bound
+            or row.get('package_matches') is not True
+            or identity_which not in ('original', 'wrapper')
+            or raw.get('capture_apk_identity_which') == 'unknown'
+        ):
+            any_fatal_round_error = True
         if strict_unmodified_closure:
             identity_ok = identity_which == 'original'
             variant_ok = row.get('runtime_variant') == 'original-runtime'
@@ -86,6 +95,7 @@ def evaluate_sequence(
         not strict_unmodified_closure
         and bool(bypass_proof_refs)
         and not any_unknown_identity
+        and not any_fatal_round_error
     )
     status = 'complete' if (proof_refs and (not gaps or bypass_unlocked)) else ('partial' if observed else 'failed')
     if selected and not selected[2]:

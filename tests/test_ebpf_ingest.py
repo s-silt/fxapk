@@ -766,3 +766,74 @@ def test_shared_uid_and_report_sha_match_stays_review_only_in_merge(tmp_path: Pa
     missing_res = ingest_ebpf_file(tmp_path / "does_not_exist.jsonl", prov)
     assert missing_res.status == "rejected"
     assert missing_res.reason == "ebpf_file_missing"
+
+
+def test_merge_ebpf_events_modified_runtime_and_wrapper_sticky(tmp_path: Path) -> None:
+    """PR-R5 红队 #1：merge_ebpf_events 必须让 modified-runtime 与 wrapper 身份粘滞，防止绕过 --strict-unmodified-closure。"""
+    bidi_file = tmp_path / "mod_bidi.jsonl"
+    raw = _jsonl([
+        _socket_record(local_port=45011, remote_ip="198.51.100.88", remote_port=443, uid=TARGET_UID),
+        _tls_record("tls_write", local_port=45011, remote_ip="198.51.100.88", remote_port=443, byte_length=128),
+        _tls_record("tls_read", local_port=45011, remote_ip="198.51.100.88", remote_port=443, ts=WIN_START + 13.0, byte_length=256),
+    ])
+    bidi_file.write_bytes(raw)
+    # 报告先带 original-runtime；合入 modified-runtime + wrapper 的 eBPF 必须升级为 modified-runtime + wrapper。
+    report = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "original-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+            "capture_quality": {"runtime_variant": "original-runtime"},
+        },
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    prov_mod = _provenance(raw, runtime_variant="modified-runtime", apk_identity_which="wrapper")
+    stats = merge_ebpf_events(report, bidi_file, provenance=prov_mod, strict_unmodified_closure=True)
+    assert stats["status"] == "attributed"
+    assert report.meta["runtime_variant"] == "modified-runtime"
+    assert report.meta["capture_quality"]["runtime_variant"] == "modified-runtime"
+    assert report.meta["capture_quality"]["capture_apk_identity_which"] == "wrapper"
+    assert report.meta["capture_quality"]["dynamic_status"] == "partial"
+
+    # 反向：报告已有 modified-runtime，合入 original-runtime eBPF 仍须粘滞保持 modified-runtime。
+    report2 = Report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "runtime_variant": "modified-runtime",
+            "capture_apk_identity": {"which": "original", "original": {"sha256": SAMPLE_SHA}},
+        },
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    merge_ebpf_events(report2, bidi_file, provenance=_provenance(raw), strict_unmodified_closure=True)
+    assert report2.meta["runtime_variant"] == "modified-runtime"
+    assert report2.meta["capture_quality"]["runtime_variant"] == "modified-runtime"
+    assert report2.meta["capture_quality"]["dynamic_status"] == "partial"
+
+
+def test_ebpf_blocks_nat64_private_and_6to4_remote_ips() -> None:
+    """PR-R5 红队 #7：屏蔽 NAT64 私网包装（RFC 6052/8215）与 6to4（RFC 3056）地址。"""
+    import ipaddress
+
+    nat64_priv = str(ipaddress.IPv6Address((0x0064_FF9B << 96) | int(ipaddress.IPv4Address("10.0.0.1"))))
+    nat64_local = str(ipaddress.IPv6Address((0x0064_FF9B_0001 << 80) | 1))
+    sixtofour_ip = str(ipaddress.IPv6Address((0x2002 << 112) | (int(ipaddress.IPv4Address("198.51.100.10")) << 80) | 1))
+    for blocked_ip in (nat64_priv, nat64_local, sixtofour_ip):
+        raw = _jsonl([
+            _socket_record(proto="tcp6", local_ip="::1", local_port=45123, remote_ip=blocked_ip, remote_port=443),
+            _tls_record("tls_write", proto="tcp6", local_ip="::1", local_port=45123, remote_ip=blocked_ip, remote_port=443, byte_length=64),
+            _tls_record("tls_read", proto="tcp6", local_ip="::1", local_port=45123, remote_ip=blocked_ip, remote_port=443, ts=WIN_START + 13.0, byte_length=64),
+        ])
+        res = ingest_ebpf_bytes(raw, _provenance(raw))
+        assert res.status == "review_only"
+        assert res.eligible_for_attribution is False
+        assert endpoints_from_ebpf(res) == []

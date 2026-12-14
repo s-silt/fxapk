@@ -1013,6 +1013,12 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
         joined = " ".join(argv)
         if "pm path" in joined:
             return proctree.OwnedRun(0, "package:/data/app/com.example.synthetic/base.apk\n", "", False, True, True, False, ())
+        if "pidof com.example.synthetic" in joined:
+            return proctree.OwnedRun(0, "1234 9999\n", "", False, True, True, False, ())
+        if "/proc/1234/status" in joined:
+            return proctree.OwnedRun(0, "Uid:\t10234\t10234\t10234\t10234\n", "", False, True, True, False, ())
+        if "/proc/9999/status" in joined:
+            return proctree.OwnedRun(0, "Uid:\t10555\t10555\t10555\t10555\n", "", False, True, True, False, ())
         if "test -w /sys/kernel/tracing/uprobe_events" in joined or "test -f " in joined:
             return proctree.OwnedRun(0, "ok\n", "", False, True, True, False, ())
         if "cat /proc/net/tcp" in joined and "tcp6" not in joined:
@@ -1024,6 +1030,7 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
         if "cat /sys/kernel/tracing/trace" in joined:
             trace = (
                 "app-1234 [000] .... 100.000: fxapk_10234_0: (0x1000) len=256\n"
+                "other-9999 [000] .... 100.200: fxapk_10234_0: (0x1000) len=777\n"
                 "app-1234 [000] .... 100.500: fxapk_10234_1: (0x1004) len=512\n"
             )
             return proctree.OwnedRun(0, trace, "", False, True, True, False, ())
@@ -1061,12 +1068,28 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
     assert receipt["plaintext_free"] is True
     assert receipt["registered_probes"]
     assert set(receipt["registered_probes"]) == set(receipt["unregistered_probes"])
-    assert receipt["event_count"] >= 3
+    assert receipt["event_count"] == 3
+    # 非目标 UID PID 9999 命中被严格丢弃，绝不误贴到目标 UID 10234！
+    assert receipt["dropped_non_target_pid_hits"] == 1
     assert out_jsonl.is_file()
-    # 验证注册与 finally 卸载均使用 list-argv 且全部卸载。
+    # 验证注册带 arm64 len=%x2 fetcharg 且注册/finally 卸载均使用 list-argv。
     assert all(isinstance(cmd, list) and cmd[0] == "adb" for cmd in invocations)
-    assert any("uprobe_events" in " ".join(cmd) and "p:fxapk_" in " ".join(cmd) for cmd in invocations)
+    assert any("uprobe_events" in " ".join(cmd) and "p:fxapk_" in " ".join(cmd) and "len=%x2" in " ".join(cmd) for cmd in invocations)
     assert any("uprobe_events" in " ".join(cmd) and "-:fxapk_" in " ".join(cmd) for cmd in invocations)
+    rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert all(r.get("byte_length") != 777 for r in rows)
+
+    # 符号链接/重解析点祖先目录必须拒绝（reparse_forbidden），不得创建目录或写文件！
+    bad_parent = tmp_path / "symlink_ancestor"
+    monkeypatch.setattr(plugin_mod, "_is_reparse", lambda p: p == bad_parent)
+    with pytest.raises(live_collector.LiveCollectorError, match="reparse_forbidden"):
+        live_collector.collect_uprobe_events(
+            serial="DEV_EBPF_1",
+            package="com.example.synthetic",
+            out=bad_parent / "sub" / "out.jsonl",
+            duration=1,
+        )
+    assert not (bad_parent / "sub").exists()
 
     # 输出的 JSONL 必须无明文且可通过 ingest_ebpf_file 严格核验！
     raw = out_jsonl.read_bytes()
