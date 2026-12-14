@@ -8,7 +8,6 @@ import json
 import socket
 import struct
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -22,94 +21,137 @@ from fxapk.report import digest as report_digest
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def _run_ws_eval_server(response_payload: dict[str, Any], *, expected_path: str) -> tuple[int, threading.Thread, list[str]]:
-    """Minimal loopback RFC-6455 WebSocket server returning one CDP Runtime.evaluate response."""
+def _run_cdp_http_and_ws_server(
+    response_payload: dict[str, Any],
+    *,
+    ws_path: str,
+) -> tuple[int, threading.Event, threading.Thread, list[str]]:
+    """Single-port raw loopback server serving both HTTP GET /json and RFC-6455 WebSocket upgrade.
+
+    Avoids ``http.server.HTTPServer`` (whose ``server_bind`` calls ``socket.getfqdn("127.0.0.1")``,
+    stalling ~5s in macOS mDNSResponder reverse-DNS lookup on CI runners) and exercises the unpatched
+    same-port ``validate_loopback_ws_url`` and ``cdp_eval_loopback_dom`` paths directly.
+    """
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
     port = int(srv.getsockname()[1])
-    srv.listen(1)
+    srv.listen(4)
+    stop_event = threading.Event()
     seen: list[str] = []
 
+    def _recv_n(conn: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            part = conn.recv(n - len(buf))
+            if not part:
+                raise EOFError("ws_short_read")
+            buf.extend(part)
+        return bytes(buf)
+
     def _serve() -> None:
+        served_ws = False
         try:
-            srv.settimeout(5.0)
-            conn, _addr = srv.accept()
-            with conn:
-                conn.settimeout(5.0)
-                req = b""
-                while b"\r\n\r\n" not in req:
-                    chunk = conn.recv(1024)
-                    if not chunk:
-                        return
-                    req += chunk
-                text = req.decode("latin-1", errors="replace")
-                lines = text.splitlines()
-                seen.append(lines[0])
-                assert expected_path in lines[0]
-                hdrs = {
-                    line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
-                    for line in lines[1:]
-                    if ":" in line
-                }
-                accept = base64.b64encode(
-                    hashlib.sha1((hdrs["sec-websocket-key"] + _WS_GUID).encode("ascii")).digest()
-                ).decode("ascii")
-                conn.sendall(
-                    (
-                        "HTTP/1.1 101 Switching Protocols\r\n"
-                        "Upgrade: websocket\r\n"
-                        "Connection: Upgrade\r\n"
-                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
-                    ).encode("ascii")
-                )
-                def _recv_n(n: int) -> bytes:
-                    buf = bytearray()
-                    while len(buf) < n:
-                        part = conn.recv(n - len(buf))
-                        if not part:
-                            raise EOFError("ws_short_read")
-                        buf.extend(part)
-                    return bytes(buf)
-
-                # Read masked client frame
-                head = _recv_n(2)
-                assert len(head) == 2 and (head[1] & 0x80) != 0
-                length = head[1] & 0x7F
-                if length == 126:
-                    length = struct.unpack("!H", _recv_n(2))[0]
-                elif length == 127:
-                    length = struct.unpack("!Q", _recv_n(8))[0]
-                mask = _recv_n(4)
-                body = _recv_n(length)
-                unmasked = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
-                req_json = json.loads(unmasked.decode("utf-8"))
-                seen.append(str(req_json.get("method")))
-
-                # Send unmasked server text frame
-                msg = json.dumps({
-                    "id": req_json["id"],
-                    "result": {"result": {"value": json.dumps(response_payload)}},
-                }).encode("utf-8")
-                if len(msg) < 126:
-                    frame = bytes([0x81, len(msg)]) + msg
-                elif len(msg) < 65536:
-                    frame = bytes([0x81, 126]) + struct.pack("!H", len(msg)) + msg
-                else:
-                    frame = bytes([0x81, 127]) + struct.pack("!Q", len(msg)) + msg
-                conn.sendall(frame)
+            srv.settimeout(0.5)
+            deadline = 30
+            waited = 0
+            while not stop_event.is_set() and not served_ws and waited < deadline:
                 try:
-                    conn.shutdown(socket.SHUT_WR)
-                    while conn.recv(256):
+                    conn, _addr = srv.accept()
+                except TimeoutError:
+                    waited += 1
+                    continue
+                with conn:
+                    conn.settimeout(15.0)
+                    req = b""
+                    while b"\r\n\r\n" not in req:
+                        chunk = conn.recv(1024)
+                        if not chunk:
+                            break
+                        req += chunk
+                    if b"\r\n\r\n" not in req:
+                        continue
+                    text = req.decode("latin-1", errors="replace")
+                    lines = text.splitlines()
+                    if not lines:
+                        continue
+                    seen.append(lines[0])
+                    hdrs = {
+                        line.split(":", 1)[0].strip().lower(): line.split(":", 1)[1].strip()
+                        for line in lines[1:]
+                        if ":" in line
+                    }
+                    if hdrs.get("upgrade", "").lower() != "websocket":
+                        body = json.dumps([
+                            {
+                                "type": "page",
+                                "url": "https://landing.example.test/download",
+                                "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}{ws_path}",
+                            },
+                            {
+                                "type": "page",
+                                "url": "https://evil.example.test/off-host",
+                                "webSocketDebuggerUrl": "ws://198.51.100.99:9222/devtools/page/BAD",
+                            },
+                        ]).encode("utf-8")
+                        resp = (
+                            "HTTP/1.1 200 OK\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("ascii") + body
+                        conn.sendall(resp)
+                        continue
+
+                    assert ws_path in lines[0]
+                    accept = base64.b64encode(
+                        hashlib.sha1((hdrs["sec-websocket-key"] + _WS_GUID).encode("ascii")).digest()
+                    ).decode("ascii")
+                    conn.sendall(
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head = _recv_n(conn, 2)
+                    assert len(head) == 2 and (head[1] & 0x80) != 0
+                    length = head[1] & 0x7F
+                    if length == 126:
+                        length = struct.unpack("!H", _recv_n(conn, 2))[0]
+                    elif length == 127:
+                        length = struct.unpack("!Q", _recv_n(conn, 8))[0]
+                    mask = _recv_n(conn, 4)
+                    body = _recv_n(conn, length)
+                    unmasked = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
+                    req_json = json.loads(unmasked.decode("utf-8"))
+                    seen.append(str(req_json.get("method")))
+
+                    msg = json.dumps({
+                        "id": req_json["id"],
+                        "result": {"result": {"value": json.dumps(response_payload)}},
+                    }).encode("utf-8")
+                    if len(msg) < 126:
+                        frame = bytes([0x81, len(msg)]) + msg
+                    elif len(msg) < 65536:
+                        frame = bytes([0x81, 126]) + struct.pack("!H", len(msg)) + msg
+                    else:
+                        frame = bytes([0x81, 127]) + struct.pack("!Q", len(msg)) + msg
+                    conn.sendall(frame)
+                    served_ws = True
+                    try:
+                        conn.shutdown(socket.SHUT_WR)
+                        while conn.recv(256):
+                            pass
+                    except OSError:
                         pass
-                except OSError:
-                    pass
         finally:
             srv.close()
 
     t = threading.Thread(target=_serve, daemon=True)
     t.start()
-    return port, t, seen
+    return port, stop_event, t, seen
 
 
 def test_discover_sockets_enforces_target_uid_and_rejects_chrome() -> None:
@@ -171,39 +213,10 @@ def test_capture_webview_cdp_loopback_teardown_and_dual_plane_sideload(
         + "</body></html>"
     )
     ws_path = "/devtools/page/SYN1"
-    ws_port, ws_thread, ws_seen = _run_ws_eval_server(
+    cdp_port, stop_event, cdp_thread, ws_seen = _run_cdp_http_and_ws_server(
         {"href": "https://landing.example.test/download", "html": big_html},
-        expected_path=ws_path,
+        ws_path=ws_path,
     )
-
-    # Local HTTP server serving /json pointing to the loopback WS server
-    class _JsonHandler(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            body = json.dumps([
-                {
-                    "type": "page",
-                    "url": "https://landing.example.test/download",
-                    "webSocketDebuggerUrl": f"ws://127.0.0.1:{ws_port}{ws_path}",
-                },
-                {
-                    "type": "page",
-                    "url": "https://evil.example.test/off-host",
-                    "webSocketDebuggerUrl": "ws://198.51.100.99:9222/devtools/page/BAD",
-                },
-            ]).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return None
-
-    http_srv = HTTPServer(("127.0.0.1", 0), _JsonHandler)
-    http_port = int(http_srv.server_address[1])
-    http_thread = threading.Thread(target=http_srv.serve_forever, daemon=True)
-    http_thread.start()
 
     adb_cmds: list[list[str]] = []
 
@@ -211,7 +224,7 @@ def test_capture_webview_cdp_loopback_teardown_and_dual_plane_sideload(
         adb_cmds.append(list(argv))
         joined = " ".join(argv)
         if "forward" in argv and "--remove" not in argv:
-            return proctree.OwnedRun(0, f"{http_port}\n", "", False, True, True, False, ())
+            return proctree.OwnedRun(0, f"{cdp_port}\n", "", False, True, True, False, ())
         if "/proc/net/unix" in joined:
             return proctree.OwnedRun(
                 0,
@@ -239,22 +252,6 @@ def test_capture_webview_cdp_loopback_teardown_and_dual_plane_sideload(
     monkeypatch.setattr(device, "resolve_package_uids", lambda pkg, serial=None, pid=None: ("10234",))
     monkeypatch.setattr(webview_devtools, "run_owned", fake_run_owned)
 
-    # Patch WS port mismatch guard only for this dual-port test fixture by pointing WS eval to ws_port.
-    real_validate = webview_devtools.validate_loopback_ws_url
-
-    def _allow_test_ws_port(ws_url: object, expected_port: int) -> str | None:
-        if isinstance(ws_url, str) and f"127.0.0.1:{ws_port}" in ws_url:
-            return real_validate(ws_url, ws_port)
-        return real_validate(ws_url, expected_port)
-
-    real_eval = webview_devtools.cdp_eval_loopback_dom
-    monkeypatch.setattr(webview_devtools, "validate_loopback_ws_url", _allow_test_ws_port)
-    monkeypatch.setattr(
-        webview_devtools,
-        "cdp_eval_loopback_dom",
-        lambda port, path, timeout=5.0: real_eval(ws_port, path, timeout=timeout),
-    )
-
     try:
         cap = webview_devtools.capture_target_webview_dom(
             "com.example.target",
@@ -262,16 +259,15 @@ def test_capture_webview_cdp_loopback_teardown_and_dual_plane_sideload(
             out_dir=tmp_path / "cdp_out",
         )
     finally:
-        http_srv.shutdown()
-        http_srv.server_close()
-        ws_thread.join(timeout=3.0)
+        stop_event.set()
+        cdp_thread.join(timeout=3.0)
 
-    assert cap["status"] == "ok"
+    assert cap["status"] == "ok", f"cap={cap} ws_seen={ws_seen}"
     assert len(cap["pages"]) == 1
     assert cap["pages"][0]["pid"] == 2001
     assert "Runtime.evaluate" in ws_seen
     # Verify adb forward --remove always ran in finally!
-    assert any("forward" in c and "--remove" in c and f"tcp:{http_port}" in c for c in adb_cmds)
+    assert any("forward" in c and "--remove" in c and f"tcp:{cdp_port}" in c for c in adb_cmds)
 
     verified = cap["verified"]
     assert verified["provider"] == "fxapk-webview-cdp"
