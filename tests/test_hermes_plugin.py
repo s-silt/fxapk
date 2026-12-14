@@ -1503,3 +1503,46 @@ def test_round5_preflight_eocd_matches_cpython_single_rfind_before_zipfile(
     cands, scan_err = hermes_analysis.scan_hermes_candidates_verified(apk, expected_sha256=expected_sha)
     assert cands is None
     assert scan_err == "archive_directory_invalid"
+
+
+def test_pr392_plain_js_case_duplicate_bundles_do_not_abort_valid_hbc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #392 Finding 4: non-HBC plain-JS .bundle case duplicates must not abort valid HBC extraction."""
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "plugins/fxapk-hermes/src"))
+    worker = importlib.import_module("fxapk_hermes.worker")
+    plugin = importlib.import_module("fxapk_hermes.plugin")
+
+    v89_data = (FIXTURES / "v89.hbc").read_bytes()
+
+    # Valid HBC feature.bundle + two case-folded plain-JS .bundle files -> must succeed and parse feature.bundle!
+    apk_ok = tmp_path / "plain_case_dup.apk"
+    with zipfile.ZipFile(apk_ok, "w") as zf:
+        zf.writestr("assets/feature.bundle", v89_data)
+        zf.writestr("assets/plain.bundle", b"var plainLower = 1;")
+        zf.writestr("assets/Plain.bundle", b"var plainUpper = 2;")
+    res_ok = plugin._validate_rich_child_payload(json.dumps(worker.inspect_file_rich(str(apk_ok))))
+    assert res_ok["status"] == "ok"
+    assert res_ok["coverage_gap"] is None
+    assert res_ok["inspected_members"] == ["assets/feature.bundle"]
+    assert "fixture.test" in res_ok["endpoint_candidates"]
+
+    # Case-folded collision involving an ACTUAL HBC bundle (HBC vs plain JS) MUST still fail closed!
+    apk_hbc_vs_plain = tmp_path / "hbc_vs_plain_case.apk"
+    with zipfile.ZipFile(apk_hbc_vs_plain, "w") as zf:
+        zf.writestr("assets/feature.bundle", v89_data)
+        zf.writestr("assets/Feature.bundle", b"var decoyPlain = 1;")
+    res_mixed = worker.inspect_file_rich(str(apk_hbc_vs_plain))
+    assert res_mixed["status"] == "failed"
+    assert res_mixed["coverage_gap"] == "apk_zip_duplicate_member"
+    assert res_mixed["endpoint_candidates"] == []
+
+    # Duplicate case-folded HBC bundles MUST still fail closed!
+    apk_hbc_dup = tmp_path / "hbc_case_dup.apk"
+    with zipfile.ZipFile(apk_hbc_dup, "w") as zf:
+        zf.writestr("assets/feature.bundle", v89_data)
+        zf.writestr("assets/Feature.bundle", v89_data)
+    res_dup = worker.inspect_file_rich(str(apk_hbc_dup))
+    assert res_dup["status"] == "failed"
+    assert res_dup["coverage_gap"] == "apk_zip_duplicate_member"
+    assert res_dup["endpoint_candidates"] == []

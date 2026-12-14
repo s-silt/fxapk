@@ -266,23 +266,27 @@ def _scan_stream_for_hermes_candidates(
         if info.is_dir():
             continue
         name = info.filename
+        low = name.lower()
+        is_hbc = low.endswith(".hbc")
+        is_bundle = name == _RN_BUNDLE or (low.startswith("assets/") and low.endswith(".bundle"))
+        if not (is_hbc or is_bundle):
+            continue
         if info.orig_filename != name or not _is_safe_member_name(name):
-            continue
+            raise ArchiveError("archive_member_path_invalid")
         if ((info.external_attr >> 16) & 0o170000) == stat.S_IFLNK:
-            continue
+            raise ArchiveError("apk_zip_unsupported_member_type")
         if info.flag_bits & 0x1:
-            continue
+            raise ArchiveError("encrypted_archive_member")
         if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-            continue
+            raise ArchiveError("apk_zip_unsupported_compression")
         if name in seen_names:
             continue
-        low = name.lower()
-        if low.endswith(".hbc"):
+        if is_hbc:
             seen_names.add(name)
             explicit_hbc.append(name)
             if limit is not None and len(explicit_hbc) >= limit:
                 return sorted(explicit_hbc)[:limit]
-        elif name == _RN_BUNDLE or (low.startswith("assets/") and low.endswith(".bundle")):
+        else:
             if info.file_size < 8:
                 continue
             seen_names.add(name)
@@ -303,20 +307,30 @@ def _scan_stream_for_hermes_candidates(
     return found
 
 
-def list_hermes_candidate_members(apk_path: Path, *, limit: int | None = MAX_HBC_MEMBERS) -> list[str]:
-    """Return bounded list of Hermes candidate members via CD preflight + 8-byte magic peek."""
+def probe_hermes_candidates(
+    apk_path: Path,
+    *,
+    limit: int | None = MAX_HBC_MEMBERS,
+) -> tuple[list[str], str | None]:
+    """Bounded CD preflight + 8-byte magic peek distinguishing clean 0 candidates from errors/budget gaps."""
     deadline = time.monotonic() + _PRECHECK_DEADLINE_SECONDS
     try:
-        if apk_path.is_symlink() or not apk_path.is_file():
-            return []
+        if apk_path.is_symlink():
+            return [], "apk_not_regular_file"
+        if not apk_path.is_file():
+            return [], "apk_not_regular_file"
         file_size = apk_path.stat().st_size
         if file_size > MAX_APK_BYTES:
-            return []
+            return [], "apk_size_limit_exceeded"
         with apk_path.open("rb") as stream:
-            return _scan_stream_for_hermes_candidates(stream, file_size, deadline=deadline, limit=limit)
+            return _scan_stream_for_hermes_candidates(stream, file_size, deadline=deadline, limit=limit), None
+    except ArchiveError as exc:
+        logger.debug("Hermes fast pre-check failed (%s)", exc.code)
+        return [], exc.code
+    except OSError as exc:
+        logger.debug("Hermes fast pre-check read failed (%s)", type(exc).__name__)
+        return [], "apk_read_failed"
     except (
-        ArchiveError,
-        OSError,
         zipfile.BadZipFile,
         zlib.error,
         ValueError,
@@ -324,8 +338,14 @@ def list_hermes_candidate_members(apk_path: Path, *, limit: int | None = MAX_HBC
         NotImplementedError,
         RuntimeError,
     ) as exc:
-        logger.debug("Hermes fast pre-check skipped (%s)", type(exc).__name__)
-        return []
+        logger.debug("Hermes fast pre-check decode failed (%s)", type(exc).__name__)
+        return [], "archive_decode_failed"
+
+
+def list_hermes_candidate_members(apk_path: Path, *, limit: int | None = MAX_HBC_MEMBERS) -> list[str]:
+    """Return bounded list of Hermes candidate members via CD preflight + 8-byte magic peek."""
+    candidates, _err = probe_hermes_candidates(apk_path, limit=limit)
+    return candidates
 
 
 def scan_hermes_candidates_verified(
@@ -390,8 +410,8 @@ def apk_has_hermes_member(apk_path: Path) -> bool:
     return bool(list_hermes_candidate_members(apk_path, limit=1))
 
 
-def _resolve_rich_inspector() -> tuple[Callable[..., Any] | None, str]:
-    """Resolve ``fxapk_hermes.plugin.inspect_local_rich`` via the allowlisted registry."""
+def _resolve_hermes_inspector() -> tuple[str, Callable[..., Any] | None, str]:
+    """Resolve rich ``inspect_local_rich`` or legacy ``inspect_local`` via the allowlisted registry."""
     plugins, statuses = discover_plugins(("hermes",))
     if not plugins:
         reason = "hermes_plugin_unavailable"
@@ -399,16 +419,29 @@ def _resolve_rich_inspector() -> tuple[Callable[..., Any] | None, str]:
             if item.get("name") == "hermes" and item.get("reason"):
                 reason = str(item["reason"])
                 break
-        return None, reason
+        return "", None, reason
     plugin = plugins[0]
     module_name = type(plugin).__module__
     if module_name != "fxapk_hermes.plugin":
-        return None, "hermes_plugin_module_untrusted"
+        return "", None, "hermes_plugin_module_untrusted"
     module = sys.modules.get(module_name)
-    inspector = getattr(module, "inspect_local_rich", None) if module is not None else None
-    if not callable(inspector):
-        return None, "hermes_inspector_missing"
-    return inspector, ""
+    if module is None:
+        return "", None, "hermes_inspector_missing"
+    rich = getattr(module, "inspect_local_rich", None)
+    if callable(rich):
+        return "rich", rich, ""
+    legacy = getattr(module, "inspect_local", None)
+    if callable(legacy):
+        return "legacy", legacy, ""
+    return "", None, "hermes_inspector_missing"
+
+
+def _resolve_rich_inspector() -> tuple[Callable[..., Any] | None, str]:
+    """Resolve ``fxapk_hermes.plugin.inspect_local_rich`` via the allowlisted registry."""
+    kind, inspector, err = _resolve_hermes_inspector()
+    if kind == "rich" and inspector is not None:
+        return inspector, ""
+    return None, err or "hermes_inspector_missing"
 
 
 def _base_metadata(
@@ -449,6 +482,48 @@ def _base_metadata(
     }
 
 
+#: Coverage-limit or unsupported-format gaps that are not execution/decode crashes in auto mode.
+_NON_ERROR_COVERAGE_GAPS = frozenset({
+    "unsupported_version",
+    "unsupported_variant",
+    "endpoint_candidates_truncated",
+    "url_candidates_truncated",
+    "feature_candidate_truncated",
+    "host_candidate_limit_exceeded",
+    "hbc_member_limit_exceeded",
+    "hbc_member_oversize",
+    "hbc_total_budget_exceeded",
+    "apk_size_limit_exceeded",
+    "archive_directory_budget",
+    "legacy_plugin_host_only",
+})
+
+
+def _has_execution_failure(metadata: dict[str, Any]) -> bool:
+    """Return True when Hermes hit an actual execution/decode/read/timeout failure (not a clean coverage cap)."""
+    status = metadata.get("status")
+    if status in ("ok", "unavailable", "skipped"):
+        return False
+    members = metadata.get("inspected_members")
+    if isinstance(members, list):
+        for row in members:
+            if not isinstance(row, dict):
+                continue
+            if row.get("status") == "failed":
+                gap = row.get("coverage_gap")
+                if not isinstance(gap, str) or gap not in _NON_ERROR_COVERAGE_GAPS:
+                    return True
+    gaps = metadata.get("coverage_gaps")
+    gap_list = [g for g in gaps if isinstance(g, str) and g] if isinstance(gaps, list) else []
+    if any(g not in _NON_ERROR_COVERAGE_GAPS for g in gap_list):
+        return True
+    if status == "failed":
+        reason = metadata.get("reason")
+        if not isinstance(reason, str) or not reason or reason not in _NON_ERROR_COVERAGE_GAPS:
+            return True
+    return False
+
+
 def _record_stage_outcome(
     state: Any,
     *,
@@ -457,6 +532,7 @@ def _record_stage_outcome(
 ) -> None:
     state.meta["hermes_analysis"] = metadata
     status = metadata["status"]
+    exec_failed = _has_execution_failure(metadata)
     if status in ("ok", "partial"):
         hermes_pointers = [
             f"/meta/hermes_analysis/inspected_members/{idx}/status"
@@ -468,12 +544,12 @@ def _record_stage_outcome(
             state.meta["decode_provenance"] = pointers
         state.analyzer_status.append({
             "name": "hermes",
-            "status": "ran",
+            "status": "error" if exec_failed else "ran",
             "reason": metadata.get("reason", ""),
         })
         return
 
-    if mode == "required":
+    if mode == "required" or exec_failed:
         state.analyzer_status.append({
             "name": "hermes",
             "status": "error",
@@ -733,15 +809,29 @@ def run_hermes_stage(state: Any) -> None:
     has_apk = isinstance(apk_path_raw, str) and bool(apk_path_raw.strip())
     apk_path = Path(apk_path_raw) if has_apk else None
 
+    inspector_kind = ""
     inspector: Callable[..., Any] | None = None
     plugin_err = ""
+    detected_candidates: list[str] = []
     if mode == "auto":
-        if split_input or apk_path is None:
+        if split_input or apk_path is None or apk_path.is_dir():
             return
-        inspector, plugin_err = _resolve_rich_inspector()
+        inspector_kind, inspector, plugin_err = _resolve_hermes_inspector()
         if inspector is None:
             return
-        if not apk_has_hermes_member(apk_path):
+        detected_candidates, precheck_err = probe_hermes_candidates(apk_path, limit=1)
+        if precheck_err is not None:
+            _record_stage_outcome(
+                state,
+                mode=mode,
+                metadata=_base_metadata(
+                    status="failed",
+                    reason=precheck_err,
+                    coverage_gaps=[precheck_err],
+                ),
+            )
+            return
+        if not detected_candidates:
             return
 
     if split_input or apk_path is None or apk_path.is_dir():
@@ -783,7 +873,7 @@ def run_hermes_stage(state: Any) -> None:
         return
 
     if inspector is None:
-        inspector, plugin_err = _resolve_rich_inspector()
+        inspector_kind, inspector, plugin_err = _resolve_hermes_inspector()
     if inspector is None:
         _record_stage_outcome(
             state,
@@ -797,6 +887,67 @@ def run_hermes_stage(state: Any) -> None:
         return
 
     timeout = int(getattr(state.config, "hermes_timeout", DEFAULT_HERMES_TIMEOUT))
+    if inspector_kind == "legacy":
+        from fxapk.commands.hermes_bridge import (
+            _unsupported_rn_bytecode,
+            run_offline_hermes_analysis,
+        )
+
+        receipt = run_offline_hermes_analysis(
+            apk_path,
+            expected_sha256=expected_sha256,
+            timeout=timeout,
+            split_input=False,
+        )
+        if (
+            receipt.get("status") == "skipped"
+            and receipt.get("reason") == "no_hbc_members"
+            and detected_candidates
+        ):
+            verified_cands, scan_err = scan_hermes_candidates_verified(
+                apk_path, expected_sha256=expected_sha256
+            )
+            if scan_err is not None:
+                _record_stage_outcome(
+                    state,
+                    mode=mode,
+                    metadata=_base_metadata(
+                        status="failed",
+                        reason=scan_err,
+                        coverage_gaps=[scan_err],
+                    ),
+                )
+                return
+            cands = verified_cands or detected_candidates
+            _record_stage_outcome(
+                state,
+                mode=mode,
+                metadata={
+                    **receipt,
+                    "status": "unavailable",
+                    "reason": "legacy_plugin_host_only",
+                    "endpoint_projection": "host_only",
+                    "rich_extraction_covered": False,
+                    "member_count": len(cands),
+                    "skipped_members": cands[:MAX_HBC_MEMBERS],
+                    "coverage_gaps": ["legacy_plugin_host_only"],
+                },
+            )
+            return
+        if not _unsupported_rn_bytecode(receipt):
+            legacy_gaps = [
+                g for g in (receipt.get("coverage_gaps") or []) if isinstance(g, str) and g
+            ]
+            if "legacy_plugin_host_only" not in legacy_gaps and len(legacy_gaps) < MAX_COVERAGE_GAPS:
+                legacy_gaps.append("legacy_plugin_host_only")
+            receipt = {
+                **receipt,
+                "endpoint_projection": "host_only",
+                "rich_extraction_covered": False,
+                "coverage_gaps": legacy_gaps,
+            }
+        _record_stage_outcome(state, mode=mode, metadata=receipt)
+        return
     try:
         raw_result = inspector(apk_path, timeout=timeout, expected_sha256=expected_sha256)
     except Exception as exc:  # noqa: BLE001 - optional plugin failure must preserve other analyzers

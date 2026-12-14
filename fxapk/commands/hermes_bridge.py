@@ -79,6 +79,7 @@ _ALLOWED_DIGEST_CODES = frozenset({
     "apk_zip_duplicate_member",
     "archive_member_path_invalid",
     "apk_zip_unsupported_member_type",
+    "legacy_plugin_host_only",
 })
 
 

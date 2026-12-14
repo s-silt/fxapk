@@ -1424,23 +1424,23 @@ def test_native_handoff_keeps_gap_when_only_derived_hermes_or_native_endpoints_e
         assert "native_hash_endpoint_gap" in handoff["reasons"]
 
 
-def test_hermes_vendor_boilerplate_domains_pass_strict_leakscan_via_rules_catalog() -> None:
-    """Finding 14: vendor boilerplate hosts are allowed through rules/endpoints.yaml without inline exemptions."""
+def test_hermes_vendor_boilerplate_domains_pass_strict_leakscan_with_line_exemptions() -> None:
+    """PR #392 Finding 8: worker.py and newly added endpoints.yaml rules pass strict leakscan via specific per-line exemptions."""
     from fxapk.core import leakscan
 
-    diff = (
-        "--- /dev/null\n"
-        "+++ b/plugins/fxapk-hermes/src/fxapk_hermes/worker.py\n"
-        "@@ -0,0 +1,6 @@\n"
-        '+"reactjs.org",\n'
-        '+"fb.me",\n'
-        '+"npmjs.org",\n'
-        '+"developer.mozilla.org",\n'
-        '+"xmlpull.org",\n'
-        '+"ns.adobe.com",\n'
-    )
-    findings = leakscan.scan_diff(diff)
-    assert not leakscan.blocking(findings, strict=True), findings
+    repo_root = Path(__file__).resolve().parents[1]
+    worker_file = repo_root / "plugins/fxapk-hermes/src/fxapk_hermes/worker.py"
+    worker_findings = leakscan.scan_paths([worker_file])
+    assert not leakscan.blocking(worker_findings, strict=True), worker_findings
+    assert not any(f.rule == "bulk_exemption" for f in worker_findings), worker_findings
+
+    # Also verify the newly added React/MDN/npm/Meta lines in rules/endpoints.yaml carry valid per-line exemptions.
+    endpoints_lines = (repo_root / "fxapk/rules/endpoints.yaml").read_text(encoding="utf-8").splitlines()
+    added_lines = [line for line in endpoints_lines if leakscan._EXEMPT_RE.search(line)]
+    assert len(added_lines) >= 4
+    rule_findings = leakscan.scan_text("\n".join(added_lines), path="fxapk/rules/endpoints.yaml")
+    assert not leakscan.blocking(rule_findings, strict=True), rule_findings
+    assert not any(f.rule == "bulk_exemption" for f in rule_findings), rule_findings
 
 
 @pytest.mark.parametrize("source_kind", ["hermes", "flutter"])
@@ -2451,3 +2451,359 @@ def test_round5_cli_fallback_preserves_non_hash_archive_scan_error(
     assert rep_corrupt["meta"]["hermes_analysis"]["status"] == "failed"
     assert rep_corrupt["meta"]["hermes_analysis"]["reason"] == "archive_decode_failed"
     assert "archive_decode_failed" in rep_corrupt["meta"]["hermes_analysis"]["coverage_gaps"]
+
+
+def test_pr392_cli_analyze_required_legacy_inspect_local_only_plugin_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #392 Finding 1: real CLI analyze --offline --hermes required works with legacy inspect_local-only plugin."""
+    from fxapk.core import pipeline
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "plugins/fxapk-hermes/src"))
+    worker = importlib.import_module("fxapk_hermes.worker")
+
+    apk = _make_zip(tmp_path / "legacy_v89.apk", [(RN_BUNDLE, V89, None)])
+    apk_sha = _sha256(apk)
+
+    # Register a legacy plugin that exposes ONLY inspect_local (no inspect_local_rich).
+    _install_fake_hermes_plugin(
+        monkeypatch,
+        lambda path, **kw: worker.inspect_file(str(path)),
+        rich_inspector=None,
+    )
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+
+    def _fake_load_apk(path: str, *args: Any, **kwargs: Any) -> FakeContext:
+        del args, kwargs
+        ctx = FakeContext(
+            package_name="com.example.legacyhermes",
+            manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.legacyhermes"><application/></manifest>',
+            apk_path=path,
+        )
+        ctx.sample_sha256 = apk_sha
+        return ctx
+
+    monkeypatch.setattr(cli, "load_apk", _fake_load_apk)
+
+    out_dir = tmp_path / "out_legacy"
+    res = runner.invoke(
+        cli.app,
+        [
+            "analyze", str(apk), "--offline", "--no-companion", "--fmt", "json",
+            "--hermes", "required", "--out", str(out_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    rep = json.loads((out_dir / "legacy_v89.json").read_text(encoding="utf-8"))
+    hermes_meta = rep["meta"]["hermes_analysis"]
+    assert hermes_meta["status"] == "ok"
+    assert hermes_meta["host_only"] is True
+    assert hermes_meta["endpoint_projection"] == "host_only"
+    assert hermes_meta["rich_extraction_covered"] is False
+    assert "fixture.test" in hermes_meta["host_candidates"]
+    assert "legacy_plugin_host_only" in hermes_meta["coverage_gaps"]
+    # Must NOT falsely claim covered-empty URL/feature extraction.
+    assert "url_candidate_count" not in hermes_meta
+    assert "feature_candidates" not in hermes_meta
+    # Legacy host-only contract: no derived-hermes URLs injected into endpoints.
+    assert not any(
+        ev.get("source") == "derived-hermes"
+        for ep in rep["endpoints"]
+        for ev in ep.get("evidences", [])
+    )
+    # Visibility reflects partial coverage (URL/feature extraction not covered by legacy plugin).
+    assert rep["meta"]["visibility"]["supplemental"]["hermes"] == {"visibility": "partial"}
+    # Digest preserves explicit legacy_plugin_host_only gap instead of redacting.
+    digest = build_digest(rep)
+    assert digest["hermes_analysis"]["status"] == "ok"
+    assert "legacy_plugin_host_only" in digest["hermes_analysis"]["coverage_gaps"]
+
+
+def test_pr392_pipeline_preserves_standalone_trailing_path_punctuation_and_peels_embedded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #392 Finding 2: standalone RFC 3986 trailing path punctuation stays verbatim; embedded delimiters peel cleanly."""
+    from fxapk.core import pipeline
+
+    bundle = _build_hbc(
+        version=90,
+        strings=(
+            ("https://api.example.test/v1/files/report.", False, False),
+            ("https://api.example.test/v1/files/report;v=1!", False, False),
+            ("(https://api.example.test/v1/info)", False, False),
+            ("See (https://api.example.test/v1/nested).", False, False),
+            ("<https://api.example.test/v1/angle>", False, False),
+            ("Visit https://api.example.test/v1/prose. Next", False, False),
+        ),
+    )
+    apk = _make_zip(tmp_path / "punct.apk", [(RN_BUNDLE, bundle, None)])
+    apk_sha = _sha256(apk)
+    real_plugin, in_proc_rich = _in_process_rich_inspector(monkeypatch)
+    _install_fake_hermes_plugin(monkeypatch, real_plugin.inspect_local, in_proc_rich)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+
+    ctx = FakeContext(
+        package_name="com.example.punct",
+        manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.punct"><application/></manifest>',
+        apk_path=str(apk),
+    )
+    ctx.sample_sha256 = apk_sha
+    report = pipeline.run(ctx, AnalysisConfig(online=False, out_dir=str(tmp_path / "out")))
+    url_values = {ep.value for ep in report.endpoints if ep.kind == "url"}
+    assert "https://api.example.test/v1/files/report." in url_values
+    assert "https://api.example.test/v1/files/report" not in url_values
+    assert "https://api.example.test/v1/files/report;v=1!" in url_values
+    assert "https://api.example.test/v1/info" in url_values
+    assert "https://api.example.test/v1/nested" in url_values
+    assert "https://api.example.test/v1/angle" in url_values
+    assert "https://api.example.test/v1/prose" in url_values
+
+
+def test_pr392_pipeline_splits_query_before_template_and_ascii_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #392 Finding 3: ?query/#fragment templates/non-ASCII do not drop fixed endpoints; path/host templates still rejected."""
+    from fxapk.core import pipeline
+
+    bundle = _build_hbc(
+        version=90,
+        strings=(
+            ("https://api.example.test/v1/callback?code=${code}", False, False),
+            ("https://api.example.test/v1/search?q=中文#frag", True, False),
+            ("https://api.example.test/v1/${ver}/cb", False, False),
+            ("https://${host}.example.test/v1/cb", False, False),
+        ),
+    )
+    apk = _make_zip(tmp_path / "query_tmpl.apk", [(RN_BUNDLE, bundle, None)])
+    apk_sha = _sha256(apk)
+    real_plugin, in_proc_rich = _in_process_rich_inspector(monkeypatch)
+    _install_fake_hermes_plugin(monkeypatch, real_plugin.inspect_local, in_proc_rich)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+
+    ctx = FakeContext(
+        package_name="com.example.qtmpl",
+        manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.qtmpl"><application/></manifest>',
+        apk_path=str(apk),
+    )
+    ctx.sample_sha256 = apk_sha
+    report = pipeline.run(ctx, AnalysisConfig(online=False, out_dir=str(tmp_path / "out")))
+    url_values = {ep.value for ep in report.endpoints if ep.kind == "url"}
+    assert url_values == {
+        "https://api.example.test/v1/callback",
+        "https://api.example.test/v1/search",
+    }
+
+
+def test_pr392_pipeline_unconditionally_redacts_short_credential_path_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #392 Finding 5: short values after recognized credential path prefixes are unconditionally redacted."""
+    from fxapk.core import pipeline
+
+    bundle = _build_hbc(
+        version=90,
+        strings=(
+            ("https://api.example.test/v1/password/abc12", False, False),
+            ("https://api.example.test/v1/token/x9", False, False),
+            ("https://api.example.test/v1/secret/a/profile", False, False),
+            ("https://api.example.test/v1/users/profile", False, False),
+        ),
+    )
+    apk = _make_zip(tmp_path / "short_cred.apk", [(RN_BUNDLE, bundle, None)])
+    apk_sha = _sha256(apk)
+    real_plugin, in_proc_rich = _in_process_rich_inspector(monkeypatch)
+    _install_fake_hermes_plugin(monkeypatch, real_plugin.inspect_local, in_proc_rich)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+
+    ctx = FakeContext(
+        package_name="com.example.shortcred",
+        manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.shortcred"><application/></manifest>',
+        apk_path=str(apk),
+    )
+    ctx.sample_sha256 = apk_sha
+    report = pipeline.run(ctx, AnalysisConfig(online=False, out_dir=str(tmp_path / "out")))
+    url_values = {ep.value for ep in report.endpoints if ep.kind == "url"}
+    assert url_values == {
+        "https://api.example.test/v1/password/[redacted]",
+        "https://api.example.test/v1/token/[redacted]",
+        "https://api.example.test/v1/secret/[redacted]/profile",
+        "https://api.example.test/v1/users/profile",
+    }
+    serialized = json.dumps(sorted(url_values))
+    assert "abc12" not in serialized
+    assert "x9" not in serialized
+
+
+def test_pr392_default_auto_precheck_corrupt_bundle_oversize_and_timeout_write_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #392 Finding 6: default --hermes auto does not swallow precheck corrupt/oversize/timeout failures."""
+    import struct
+
+    from fxapk.core import hermes_analysis, pipeline
+
+    real_plugin, in_proc_rich = _in_process_rich_inspector(monkeypatch)
+    _install_fake_hermes_plugin(monkeypatch, real_plugin.inspect_local, in_proc_rich)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+
+    # (a) Corrupt DEFLATE assets/index.android.bundle via real CLI with DEFAULT --hermes auto (no --hermes flag!).
+    bundle_name = RN_BUNDLE.encode("utf-8")
+    bad_deflate = b"\xff\xff\xff\xff\xff\xff\xff\xff"
+    loc = (
+        struct.pack(
+            "<4s5H3L2H", b"PK\x03\x04", 20, 0, zipfile.ZIP_DEFLATED, 0, 0, 0, len(bad_deflate), 64, len(bundle_name), 0
+        )
+        + bundle_name
+        + bad_deflate
+    )
+    cd = (
+        struct.pack(
+            "<4s6H3L5H2L", b"PK\x01\x02", 20, 20, 0, zipfile.ZIP_DEFLATED, 0, 0, 0, len(bad_deflate), 64, len(bundle_name), 0, 0, 0, 0, 0, 0
+        )
+        + bundle_name
+    )
+    eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 1, 1, len(cd), len(loc), 0)
+    corrupt_apk = tmp_path / "corrupt_default_auto.apk"
+    corrupt_apk.write_bytes(loc + cd + eocd)
+    corrupt_sha = _sha256(corrupt_apk)
+
+    def _load_corrupt(path: str, *args: Any, **kwargs: Any) -> FakeContext:
+        del args, kwargs
+        ctx = FakeContext(
+            package_name="com.example.corruptauto",
+            manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.corruptauto"><application/></manifest>',
+            apk_path=path,
+        )
+        ctx.sample_sha256 = corrupt_sha
+        return ctx
+
+    monkeypatch.setattr(cli, "load_apk", _load_corrupt)
+    out_dir = tmp_path / "out_corrupt_auto"
+    res = runner.invoke(
+        cli.app,
+        ["analyze", str(corrupt_apk), "--offline", "--no-companion", "--fmt", "json", "--strict", "--out", str(out_dir)],
+    )
+    assert res.exit_code != 0, res.output
+    rep = json.loads((out_dir / "corrupt_default_auto.json").read_text(encoding="utf-8"))
+    assert rep["meta"]["hermes_analysis"]["status"] == "failed"
+    assert rep["meta"]["hermes_analysis"]["reason"] == "archive_decode_failed"
+    assert any(row["name"] == "hermes" and row["status"] == "error" for row in rep["analyzer_status"])
+    assert rep["analysis_status"] == "partial"
+
+    # (b) Oversized APK (> MAX_APK_BYTES) writes explicit budget-gap receipt in default auto mode.
+    normal_apk = _make_zip(tmp_path / "oversize_auto.apk", [("assets/plain.txt", b"x" * 128, None)])
+    ctx_big = FakeContext(
+        package_name="com.example.oversizeauto",
+        manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.oversizeauto"><application/></manifest>',
+        apk_path=str(normal_apk),
+    )
+    ctx_big.sample_sha256 = _sha256(normal_apk)
+    monkeypatch.setattr(hermes_analysis, "MAX_APK_BYTES", 32)
+    rep_big = pipeline.run(ctx_big, AnalysisConfig(online=False, out_dir=str(tmp_path / "out_big")))
+    assert rep_big.meta["hermes_analysis"]["status"] == "failed"
+    assert rep_big.meta["hermes_analysis"]["reason"] == "apk_size_limit_exceeded"
+    assert "apk_size_limit_exceeded" in rep_big.meta["hermes_analysis"]["coverage_gaps"]
+
+    # (c) Precheck timeout (archive_time_budget) writes explicit failure receipt and analyzer_status="error".
+    monkeypatch.setattr(hermes_analysis, "MAX_APK_BYTES", 256 * 1024 * 1024)
+    monkeypatch.setattr(hermes_analysis, "_PRECHECK_DEADLINE_SECONDS", -1.0)
+    rep_to = pipeline.run(ctx_big, AnalysisConfig(online=False, out_dir=str(tmp_path / "out_to")))
+    assert rep_to.meta["hermes_analysis"]["status"] == "failed"
+    assert rep_to.meta["hermes_analysis"]["reason"] == "archive_time_budget"
+    assert any(row["name"] == "hermes" and row["status"] == "error" for row in rep_to.analyzer_status)
+    assert rep_to.analysis_status == "partial"
+
+
+def test_pr392_auto_mode_execution_failures_propagate_to_analyzer_error_and_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #392 Finding 7: worker timeout and partial member decode failures mark hermes analyzer error in auto mode."""
+    from fxapk.core import pipeline
+
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+
+    # (a) Worker timeout in default auto mode -> analyzer_status="error", analysis_status="partial", --strict fails!
+    apk_timeout = _make_zip(tmp_path / "timeout_auto.apk", [(RN_BUNDLE, V89, None)])
+    timeout_sha = _sha256(apk_timeout)
+    real_plugin, in_proc_rich = _in_process_rich_inspector(monkeypatch)
+    _install_fake_hermes_plugin(
+        monkeypatch,
+        real_plugin.inspect_local,
+        lambda *a, **kw: real_plugin._fail_rich_payload("worker_timeout"),
+    )
+
+    def _load_timeout(path: str, *args: Any, **kwargs: Any) -> FakeContext:
+        del args, kwargs
+        ctx = FakeContext(
+            package_name="com.example.timeoutauto",
+            manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.timeoutauto"><application/></manifest>',
+            apk_path=path,
+        )
+        ctx.sample_sha256 = timeout_sha
+        return ctx
+
+    monkeypatch.setattr(cli, "load_apk", _load_timeout)
+    out_timeout = tmp_path / "out_timeout"
+    res_to = runner.invoke(
+        cli.app,
+        ["analyze", str(apk_timeout), "--offline", "--no-companion", "--fmt", "json", "--strict", "--out", str(out_timeout)],
+    )
+    assert res_to.exit_code != 0, res_to.output
+    rep_to = json.loads((out_timeout / "timeout_auto.json").read_text(encoding="utf-8"))
+    assert rep_to["meta"]["hermes_analysis"]["status"] == "failed"
+    assert rep_to["meta"]["hermes_analysis"]["reason"] == "worker_timeout"
+    assert any(row["name"] == "hermes" and row["status"] == "error" for row in rep_to["analyzer_status"])
+    assert rep_to["analysis_status"] == "partial"
+
+    # (b) Multi-member APK: 1 valid HBC + 1 corrupt HBC (tampered SHA-1 -> file_hash_mismatch).
+    # Valid leads & per-member receipts must be preserved AND analyzer_status="error" / analysis_status="partial"!
+    good_hbc = _build_hbc(version=90, strings=(("https://surviving.example.test/v1/ok", False, False),))
+    bad_hbc = bytearray(_build_hbc(version=90, strings=(("https://bad.example.test/v1", False, False),)))
+    bad_hbc[-1] ^= 0xFF  # Corrupt trailing SHA-1
+    apk_partial = _make_zip(
+        tmp_path / "partial_decode.apk",
+        [("assets/01_ok.hbc", good_hbc, None), ("assets/02_bad.hbc", bytes(bad_hbc), None)],
+    )
+    partial_sha = _sha256(apk_partial)
+    _install_fake_hermes_plugin(monkeypatch, real_plugin.inspect_local, in_proc_rich)
+
+    ctx_partial = FakeContext(
+        package_name="com.example.partialauto",
+        manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.partialauto"><application/></manifest>',
+        apk_path=str(apk_partial),
+    )
+    ctx_partial.sample_sha256 = partial_sha
+    rep_partial = pipeline.run(ctx_partial, AnalysisConfig(online=False, out_dir=str(tmp_path / "out_partial")))
+    assert rep_partial.meta["hermes_analysis"]["status"] == "partial"
+    assert any(ep.value == "https://surviving.example.test/v1/ok" for ep in rep_partial.endpoints)
+    members_by_name = {
+        row["member"]: row for row in rep_partial.meta["hermes_analysis"]["inspected_members"]
+    }
+    assert members_by_name["assets/01_ok.hbc"]["status"] == "ok"
+    assert members_by_name["assets/02_bad.hbc"]["status"] == "failed"
+    assert members_by_name["assets/02_bad.hbc"]["coverage_gap"] == "file_hash_mismatch"
+    assert any(row["name"] == "hermes" and row["status"] == "error" for row in rep_partial.analyzer_status)
+    assert rep_partial.analysis_status == "partial"
+
+    # (c) Contrast: 1 valid v90 + 1 clean unsupported_version v100 -> coverage gap, NOT execution error!
+    v100_hbc = _build_hbc(version=100)
+    apk_unsup = _make_zip(
+        tmp_path / "partial_unsup.apk",
+        [("assets/01_ok.hbc", good_hbc, None), ("assets/02_v100.hbc", v100_hbc, None)],
+    )
+    ctx_unsup = FakeContext(
+        package_name="com.example.partialunsup",
+        manifest_xml='<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.partialunsup"><application/></manifest>',
+        apk_path=str(apk_unsup),
+    )
+    ctx_unsup.sample_sha256 = _sha256(apk_unsup)
+    rep_unsup = pipeline.run(ctx_unsup, AnalysisConfig(online=False, out_dir=str(tmp_path / "out_unsup")))
+    assert rep_unsup.meta["hermes_analysis"]["status"] == "partial"
+    assert any(row["name"] == "hermes" and row["status"] == "ran" for row in rep_unsup.analyzer_status)
+    assert rep_unsup.analysis_status == "complete"

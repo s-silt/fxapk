@@ -68,7 +68,6 @@ _CREDENTIAL_PATH_PREFIXES = frozenset({
 _JWT_SEGMENT_RE = re.compile(r"^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}$")
 _LONG_HEX_SEGMENT_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
 _LONG_OPAQUE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_=-]{32,}$")
-_TOKEN_VALUE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]{12,}$")
 _DIGIT_RUN_RE = re.compile(r"\d{7,}")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _CN_ALLOWED_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9 _\-:：，。、()（）/·]+$")
@@ -80,16 +79,16 @@ _BOILERPLATE_HOSTS = frozenset({
     "schemas.android.com",
     "reactnative.dev",
     "facebook.github.io",
-    "reactjs.org",
+    "reactjs.org",  # leak-scan: allow Hermes worker 过滤 React 官网样板域
     "react.dev",
-    "fb.me",
+    "fb.me",  # leak-scan: allow Hermes worker 过滤 Meta 短链样板域
     "github.com",
     "githubusercontent.com",
-    "npmjs.org",
-    "developer.mozilla.org",
+    "npmjs.org",  # leak-scan: allow Hermes worker 过滤 npm 包注册表样板域
+    "developer.mozilla.org",  # leak-scan: allow Hermes worker 过滤 MDN 文档样板域
     "developer.android.com",
-    "xmlpull.org",
-    "ns.adobe.com",
+    "xmlpull.org",  # leak-scan: allow Hermes worker 过滤 XMLPull 命名空间样板域
+    "ns.adobe.com",  # leak-scan: allow Hermes worker 过滤 Adobe XMP 命名空间样板域
     "apache.org",
     "ietf.org",
     "iana.org",
@@ -506,12 +505,8 @@ def _check_segment_credential(value: str, *, prev_segment: str) -> bool:
         has_digit = any("0" <= ch <= "9" for ch in value)
         if (has_lower + has_upper + has_digit) >= 2:
             return True
-    if prev_segment in _CREDENTIAL_PATH_PREFIXES and _TOKEN_VALUE_SEGMENT_RE.fullmatch(value):
-        has_digit = any("0" <= ch <= "9" for ch in value)
-        has_upper = any("A" <= ch <= "Z" for ch in value)
-        has_lower = any("a" <= ch <= "z" for ch in value)
-        if has_digit or (has_upper and has_lower):
-            return True
+    if prev_segment in _CREDENTIAL_PATH_PREFIXES:
+        return True
     return False
 
 
@@ -568,13 +563,84 @@ def _strip_authority_trailing_punct(raw: str) -> str:
     return out
 
 
-def _sanitize_rich_url(raw_candidate: str) -> tuple[str, str] | None:
-    # Validate full raw authority & placeholders BEFORE stripping punctuation so
-    # `${env}`, `{{tenant}}`, `api.example.中国`, or `user.name:密码@real.test` never
-    # degrade into truncated host/path prefixes.
-    if not raw_candidate or len(raw_candidate) > MAX_URL_LENGTH * 2 or "://" not in raw_candidate:
-        return None
-    if _has_template_placeholder(raw_candidate):
+_OPEN_TO_CLOSE = {"(": ")", "[": "]", "<": ">", "{": "}"}
+_CLOSE_TO_OPEN = {v: k for k, v in _OPEN_TO_CLOSE.items()}
+_PROSE_SENTENCE_PUNCT = ".,;:!?"
+
+
+def _peel_embedded_suffix(
+    value: str,
+    *,
+    prefix: str,
+    suffix: str,
+    is_authority: bool,
+) -> str:
+    """Peel matched outer delimiters or unambiguous outer prose punctuation without mutating standalone paths."""
+    if not value:
+        return ""
+    out = value
+    # Collect immediately preceding outer openers (innermost first), e.g. "See (" -> [")"].
+    expected_closers: list[str] = []
+    idx = len(prefix) - 1
+    while idx >= 0 and prefix[idx] in _OPEN_TO_CLOSE:
+        expected_closers.append(_OPEN_TO_CLOSE[prefix[idx]])
+        idx -= 1
+
+    # If the URL is wrapped in matching quotes, the regex already stopped at the closing quote.
+    quote_wrapped = (
+        bool(prefix)
+        and bool(suffix)
+        and prefix[-1] in ("'", '"', "`")
+        and suffix[0] == prefix[-1]
+    )
+
+    # 1) Peel outer sentence punctuation strictly outside a matched closing delimiter, then the closer(s).
+    if expected_closers:
+        probe = out.rstrip(_PROSE_SENTENCE_PUNCT)
+        if probe != out and probe.endswith(expected_closers[0]):
+            out = probe
+        for closer in expected_closers:
+            opener = _CLOSE_TO_OPEN[closer]
+            if not out.endswith(closer):
+                break
+            if is_authority and closer == "]" and out.startswith("[") and out.count("[") == out.count("]"):
+                break
+            if out.count(closer) > out.count(opener):
+                out = out[:-1]
+
+    # 2) In clear prose context (not quote-wrapped), peel unambiguous trailing outer sentence punctuation
+    #    or trailing unmatched closing delimiters.
+    is_prose = (not quote_wrapped) and (
+        (bool(prefix) and prefix[-1].isspace())
+        or (bool(suffix) and suffix[0].isspace())
+    )
+    if is_authority and not quote_wrapped:
+        out = _strip_authority_trailing_punct(out)
+    elif is_prose:
+        # Peel a single unambiguous outer sentence punctuation char when whitespace frames the embedded URL.
+        if len(out) >= 2 and out[-1] in _PROSE_SENTENCE_PUNCT and out[-2] not in _PROSE_SENTENCE_PUNCT:
+            out = out[:-1]
+        while out and out[-1] in (")", "]", "}"):
+            closer = out[-1]
+            opener = _CLOSE_TO_OPEN[closer]
+            if out.count(closer) > out.count(opener):
+                out = out[:-1]
+            else:
+                break
+    return out
+
+
+def _sanitize_rich_url(
+    raw_candidate: str,
+    *,
+    standalone: bool = True,
+    prefix: str = "",
+    suffix: str = "",
+) -> tuple[str, str] | None:
+    # Split authority and discard ?query/#fragment BEFORE running template/ASCII checks on
+    # the retained scheme + authority + path, while still validating the full raw authority
+    # so `${host}`, `api.example.中国`, or `user:pass@real.test` never fabricate prefixes.
+    if not raw_candidate or len(raw_candidate) > MAX_URL_LENGTH * 4 or "://" not in raw_candidate:
         return None
     scheme_raw, rest = raw_candidate.split("://", 1)
     scheme = scheme_raw.lower()
@@ -586,29 +652,50 @@ def _sanitize_rich_url(raw_candidate: str) -> tuple[str, str] | None:
         auth_end = min(sep_positions)
         auth_raw = rest[:auth_end]
         tail_raw = rest[auth_end:]
+        qf_positions = [pos for sep in ("?", "#") if (pos := tail_raw.find(sep)) != -1]
+        if qf_positions:
+            path_raw = tail_raw[: min(qf_positions)]
+            has_query_or_frag = True
+        else:
+            path_raw = tail_raw
+            has_query_or_frag = False
     else:
-        auth_raw = _strip_authority_trailing_punct(rest)
-        tail_raw = ""
+        auth_raw = (
+            _strip_authority_trailing_punct(rest)
+            if standalone
+            else _peel_embedded_suffix(rest, prefix=prefix, suffix=suffix, is_authority=True)
+        )
+        path_raw = ""
+        has_query_or_frag = False
 
-    # Reject ambiguous or credential-bearing authorities (userinfo '@', apostrophes,
-    # non-ASCII/Han/IDNA dot equivalents, control chars).
+    # Reject ambiguous, template-bearing, or credential-bearing authorities.
     if (
         not auth_raw
         or not auth_raw.isascii()
         or "@" in auth_raw
         or "'" in auth_raw
+        or _has_template_placeholder(auth_raw)
         or any(unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES or ch.isspace() for ch in auth_raw)
     ):
         return None
 
-    tail_clean = tail_raw.rstrip(_RICH_TRAILING_PUNCT) if tail_raw else ""
-    if tail_clean and (
-        not tail_clean.isascii()
-        or any(unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES or ch.isspace() for ch in tail_clean)
+    # Preserve valid RFC 3986 path punctuation verbatim on standalone URLs and before ?query/#fragment.
+    # Only peel matched outer delimiters or clear outer prose punctuation when embedded in surrounding text.
+    if not path_raw:
+        path_clean = ""
+    elif standalone or has_query_or_frag:
+        path_clean = path_raw
+    else:
+        path_clean = _peel_embedded_suffix(path_raw, prefix=prefix, suffix=suffix, is_authority=False)
+
+    if path_clean and (
+        not path_clean.isascii()
+        or _has_template_placeholder(path_clean)
+        or any(unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES or ch.isspace() for ch in path_clean)
     ):
         return None
 
-    candidate = f"{scheme}://{auth_raw}{tail_clean}"
+    candidate = f"{scheme}://{auth_raw}{path_clean}"
     if not candidate or len(candidate) > MAX_URL_LENGTH:
         return None
     try:
@@ -699,7 +786,15 @@ def _extract_rich_from_strings(
                 raw_match = match.group(0)
                 if _has_ambiguous_authority_continuation(text, raw_match, match.end()):
                     continue
-                sanitized = _sanitize_rich_url(raw_match)
+                prefix = text[:start]
+                suffix = text[match.end() :]
+                standalone = not prefix.strip() and not suffix.strip()
+                sanitized = _sanitize_rich_url(
+                    raw_match,
+                    standalone=standalone,
+                    prefix=prefix,
+                    suffix=suffix,
+                )
                 if sanitized is None:
                     continue
                 clean_url, host = sanitized
@@ -1063,13 +1158,6 @@ def _peek_zip_member_magic(
     return int(magic)
 
 
-def _is_bundle_candidate_name(name: str) -> bool:
-    if name == _RN_DEFAULT_BUNDLE:
-        return True
-    lower = name.lower()
-    return name.startswith("assets/") and lower.endswith(".bundle")
-
-
 def _finalize_features(
     feature_hits: dict[str, int],
     *,
@@ -1101,17 +1189,19 @@ def _inspect_apk_zip_rich(data: bytes) -> dict[str, Any]:
         if overlap_err is not None:
             return _fail_rich_payload(overlap_err)
 
-        by_name: dict[str, zipfile.ZipInfo] = {}
-        seen_folded: set[str] = set()
+        folded_counts: dict[str, int] = {}
+        explicit_hbc_infos: list[zipfile.ZipInfo] = []
+        bundle_infos: list[zipfile.ZipInfo] = []
         for info in infos:
             name = info.filename
             if info.is_dir():
                 continue
+            folded_all = _fold_zip_path(name)
+            folded_counts[folded_all] = folded_counts.get(folded_all, 0) + 1
             low = name.lower()
-            is_hbc_or_bundle = low.endswith(".hbc") or (
-                low.startswith("assets/") and low.endswith(".bundle")
-            )
-            if not is_hbc_or_bundle:
+            is_hbc = low.endswith(".hbc")
+            is_bundle = low.startswith("assets/") and low.endswith(".bundle")
+            if not (is_hbc or is_bundle):
                 continue
             if info.orig_filename != name or not _is_safe_zip_member(name):
                 return _fail_rich_payload("archive_member_path_invalid")
@@ -1122,30 +1212,15 @@ def _inspect_apk_zip_rich(data: bytes) -> dict[str, Any]:
                 return _fail_rich_payload("encrypted_archive_member")
             if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                 return _fail_rich_payload("apk_zip_unsupported_compression")
-            folded = _fold_zip_path(name)
-            if folded in seen_folded:
-                return _fail_rich_payload("apk_zip_duplicate_member")
-            seen_folded.add(folded)
-            by_name[name] = info
+            if is_hbc:
+                explicit_hbc_infos.append(info)
+            else:
+                bundle_infos.append(info)
 
-        if by_name and _has_candidate_path_collision(infos, by_name):
-            return _fail_rich_payload("apk_zip_path_collision")
-
-        explicit_hbc = sorted(name for name in by_name if name.lower().endswith(".hbc"))
-        bundle_names: list[str] = []
-        if _RN_DEFAULT_BUNDLE in by_name:
-            bundle_names.append(_RN_DEFAULT_BUNDLE)
-        bundle_names.extend(
-            sorted(
-                name
-                for name in by_name
-                if name != _RN_DEFAULT_BUNDLE and _is_bundle_candidate_name(name)
-            )
-        )
-
-        candidates: list[str] = list(explicit_hbc)
-        for name in bundle_names:
-            info = by_name[name]
+        # Identify actual HBC members BEFORE checking case-folded duplicate collisions so
+        # unrelated plain-JS .bundle case siblings do not abort valid HBC extraction.
+        actual_hbc_infos: list[zipfile.ZipInfo] = list(explicit_hbc_infos)
+        for info in bundle_infos:
             if info.file_size < 8:
                 continue
             try:
@@ -1162,10 +1237,33 @@ def _inspect_apk_zip_rich(data: bytes) -> dict[str, Any]:
             ):
                 return _fail_rich_payload("archive_decode_failed")
             if magic in (MAGIC, DELTA_MAGIC):
-                candidates.append(name)
+                actual_hbc_infos.append(info)
 
-        if not candidates:
+        if not actual_hbc_infos:
             return _fail_rich_payload("no_hbc_members")
+
+        by_name: dict[str, zipfile.ZipInfo] = {}
+        for info in actual_hbc_infos:
+            folded = _fold_zip_path(info.filename)
+            if folded_counts.get(folded, 0) > 1 or info.filename in by_name:
+                return _fail_rich_payload("apk_zip_duplicate_member")
+            by_name[info.filename] = info
+
+        if _has_candidate_path_collision(infos, by_name):
+            return _fail_rich_payload("apk_zip_path_collision")
+
+        explicit_hbc = sorted(name for name in by_name if name.lower().endswith(".hbc"))
+        bundle_names: list[str] = []
+        if _RN_DEFAULT_BUNDLE in by_name:
+            bundle_names.append(_RN_DEFAULT_BUNDLE)
+        bundle_names.extend(
+            sorted(
+                name
+                for name in by_name
+                if not name.lower().endswith(".hbc") and name != _RN_DEFAULT_BUNDLE
+            )
+        )
+        candidates: list[str] = [*explicit_hbc, *bundle_names]
 
         selected: list[str] = []
         skipped_members: list[str] = []

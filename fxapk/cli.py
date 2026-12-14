@@ -703,7 +703,7 @@ def analyze(
                 build_decode_provenance,
                 run_offline_hermes_analysis,
             )
-            from fxapk.core.hermes_analysis import apk_has_hermes_member
+            from fxapk.core.hermes_analysis import probe_hermes_candidates
 
             if input_identity_changed:
                 if "hermes_analysis" in report.meta or hermes_explicit:
@@ -715,7 +715,7 @@ def analyze(
                     _invalidate_hermes_after_identity_change(report)
             elif "hermes_analysis" not in report.meta:
                 if hermes_explicit or (
-                    not hermes_ran_in_pipeline and apk_has_hermes_member(apk)
+                    not hermes_ran_in_pipeline and any(probe_hermes_candidates(apk, limit=1))
                 ):
                     expected_hermes_sha = report.meta.get("sample_sha256")
                     receipt = run_offline_hermes_analysis(
