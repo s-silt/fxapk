@@ -262,23 +262,46 @@ def validate_address(s: str) -> ChainAddress | None:
     return None
 
 
+# ★右边界 (?![0-9a-fA-F]) 不可省：没有它，正则会从**更长的 hex 串**里切出前 40 位，
+#   把 keccak256 摘要(64 hex)、secp256k1 曲线参数(64 hex)、创世块 extraData 切成
+#   「地址」。实测一份 Web3 应用因此把 ethers.js 的 keccak(空串) 与曲线阶 N 报成收款地址。
+#   左边界同理，防从 0x 前缀更长的串中途起切。
+_EVM_CAND_RE = re.compile(r"(?<![0-9a-fA-Fx])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+_TRON_CAND_RE = re.compile(r"T[1-9A-HJ-NP-Za-km-z]{33}")
+_BECH32_CAND_RE = re.compile(r"bc1[ac-hj-np-z02-9]{25,87}")
+_BTC_LEGACY_CAND_RE = re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[13][1-9A-HJ-NP-Za-km-z]{25,34}")
+
 _CANDIDATE_RES = (
-    # ★右边界 (?![0-9a-fA-F]) 不可省：没有它，正则会从**更长的 hex 串**里切出前 40 位，
-    #   把 keccak256 摘要(64 hex)、secp256k1 曲线参数(64 hex)、创世块 extraData 切成
-    #   「地址」。实测一份 Web3 应用因此把 ethers.js 的 keccak(空串) 与曲线阶 N 报成收款地址。
-    #   左边界同理，防从 0x 前缀更长的串中途起切。
-    re.compile(r"(?<![0-9a-fA-Fx])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])"),
-    re.compile(r"T[1-9A-HJ-NP-Za-km-z]{33}"),
-    re.compile(r"bc1[ac-hj-np-z02-9]{25,87}"),
-    re.compile(r"(?<![1-9A-HJ-NP-Za-km-z])[13][1-9A-HJ-NP-Za-km-z]{25,34}"),
+    _EVM_CAND_RE,
+    _TRON_CAND_RE,
+    _BECH32_CAND_RE,
+    _BTC_LEGACY_CAND_RE,
 )
 
 
 def find_addresses(text: str) -> list[ChainAddress]:
     """从文本扫所有候选地址并过校验和，去重保序返回。校验失败的随机串被滤掉。"""
+    n = len(text)
+    if n < 26:
+        return []
     seen: dict[str, ChainAddress] = {}
-    for pat in _CANDIDATE_RES:
-        for m in pat.finditer(text):
+    if n >= 42 and "0x" in text:
+        for m in _EVM_CAND_RE.finditer(text):
+            addr = validate_address(m.group(0))
+            if addr is not None and addr.value not in seen:
+                seen[addr.value] = addr
+    if n >= 34 and "T" in text:
+        for m in _TRON_CAND_RE.finditer(text):
+            addr = validate_address(m.group(0))
+            if addr is not None and addr.value not in seen:
+                seen[addr.value] = addr
+    if n >= 28 and "bc1" in text:
+        for m in _BECH32_CAND_RE.finditer(text):
+            addr = validate_address(m.group(0))
+            if addr is not None and addr.value not in seen:
+                seen[addr.value] = addr
+    if "1" in text or "3" in text:
+        for m in _BTC_LEGACY_CAND_RE.finditer(text):
             addr = validate_address(m.group(0))
             if addr is not None and addr.value not in seen:
                 seen[addr.value] = addr

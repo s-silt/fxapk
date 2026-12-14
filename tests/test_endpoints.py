@@ -966,3 +966,62 @@ def test_read_cache_caches_none_miss() -> None:
     assert ctx.read_file("assets/missing.txt") is None
     # 只调一次 → None 被缓存。
     assert stub.calls == ["assets/missing.txt"]
+
+
+def test_hotloop_prefilter_parity_native_runs_and_text_channels(monkeypatch) -> None:
+    """Bit-for-bit parity: prefilter skips dot/scheme-less runs while keeping all URL, domain, and IP hits."""
+    from fxapk.analyzers import endpoints as endpoints_mod
+    from tests.doc_addresses import DOC_BACKEND_IP, DOC_SECOND_IP, DOC_THIRD_IP
+
+    allowed_doc_ips = frozenset({DOC_SECOND_IP, DOC_THIRD_IP})
+    real_is_noise = endpoints_mod._is_noise_bare_ip
+    monkeypatch.setattr(
+        endpoints_mod,
+        "_is_noise_bare_ip",
+        lambda ip: False if ip in allowed_doc_ips else real_is_noise(ip),
+    )
+
+    native_blob = (
+        b"\x7fELF\x00SYMBOL_WITHOUT_DOT_OR_SCHEME_123456\x00"
+        b"ANOTHER_PLAIN_NATIVE_IDENTIFIER_ONLY\x00"
+        b"https://c2.example.test/beacon\x00"
+        b"HTTPS://UPPER.EXAMPLE.INVALID/v1\x00"
+        + f"ws://{DOC_BACKEND_IP}:9000/rt\x00".encode("ascii")
+        + b"host=bare.example.org\x00"
+        + f"ip={DOC_SECOND_IP}\x00".encode("ascii")
+        + b"http://localhost/health\x00"
+    )
+    result = _analyze(
+        dex_strings=[
+            "plain_string_no_dot_no_scheme",
+            "just:colons:and/slashes/without/double",
+            "https://dex-api.example.test/sync",
+            f"bare={DOC_THIRD_IP}",
+            "host=dex-bare.example.org",
+        ],
+        native_libs=["lib/arm64-v8a/libsynth.so"],
+        files={"lib/arm64-v8a/libsynth.so": native_blob},
+    )
+    assert result.error is None
+    eps = _by_value(result)
+
+    assert eps.get("https://c2.example.test/beacon") is not None
+    assert eps.get("c2.example.test") is not None
+    assert eps.get("HTTPS://UPPER.EXAMPLE.INVALID/v1") is not None
+    assert eps.get("upper.example.invalid") is not None
+    ws_url = f"ws://{DOC_BACKEND_IP}:9000/rt"
+    assert eps.get(ws_url) is not None
+    assert eps[ws_url].is_cleartext is True
+    assert eps.get(DOC_BACKEND_IP) is not None
+    assert eps.get("bare.example.org") is not None
+    assert eps.get(DOC_SECOND_IP) is not None
+    assert any(ev.source == "native" for ev in eps[DOC_SECOND_IP].evidences)
+    assert eps.get("https://dex-api.example.test/sync") is not None
+    assert eps.get("dex-bare.example.org") is not None
+    assert eps.get(DOC_THIRD_IP) is not None
+    assert any(ev.source == "dex" for ev in eps[DOC_THIRD_IP].evidences)
+    assert eps.get("http://localhost/health") is None
+    # Verify byte locator offset preserved on native hit after byte-level prefilter.
+    native_ev = next(ev for ev in eps["https://c2.example.test/beacon"].evidences if ev.source == "native")
+    expected_off = native_blob.index(b"https://c2.example.test/beacon")
+    assert native_ev.locator.get("byte_offset") == expected_off

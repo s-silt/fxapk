@@ -287,11 +287,11 @@ class PaymentAnalyzer(BaseAnalyzer):
     ) -> list[tuple[str, str, str]]:
         """构造关键字匹配语料：[(source, location, text)]。
 
-        - dex 字符串：source="dex"，location 用截断后的串本身。
+        - dex 字符串：source="dex"，location 置空并在真正命中产出 Evidence 时按需截断。
         - 文本资源：source="resource"，location=文件路径。
         """
         corpus: list[tuple[str, str, str]] = [
-            ("dex", _truncate(s), s) for s in dex_strings
+            ("dex", "", s) for s in dex_strings
         ]
         corpus.extend(
             _collect_text_resource_corpus_shared(
@@ -358,8 +358,9 @@ class PaymentAnalyzer(BaseAnalyzer):
                 if m is None:
                     continue
                 snippet = _snippet_around(text, m)
+                loc = _truncate(text) if source == "dex" and not location else location
                 hit.evidences.append(
-                    Evidence(source=source, location=location, snippet=snippet)
+                    Evidence(source=source, location=loc, snippet=snippet)
                 )
                 hit.matched_patterns.append(pattern)
                 break  # 同一 pattern 命中一次即可
@@ -453,6 +454,7 @@ class PaymentAnalyzer(BaseAnalyzer):
                     )
                     conf = Confidence.MEDIUM
                 note += "区分收款地址 vs 链 RPC / 官方合约 / SDK 内置地址需人工核实。"
+                loc = _truncate(text) if source == "dex" and not location else location
                 seen[addr.value] = Lead(
                     category=LeadCategory.PAYMENT,
                     value=addr.value,
@@ -460,7 +462,7 @@ class PaymentAnalyzer(BaseAnalyzer):
                     where_to_request=where,
                     evidence_to_obtain=evidence,
                     confidence=conf,
-                    source_refs=[Evidence(source=source, location=location, snippet=addr.value)],
+                    source_refs=[Evidence(source=source, location=loc, snippet=addr.value)],
                     notes=note,
                 )
         return list(seen.values())
@@ -616,8 +618,24 @@ def _prefilter_literal(pattern: str) -> str | None:
 def _compile_matcher(pattern: str):
     """把规则 pattern 编成匹配函数 text -> re.Match|None。
 
-    优先按正则编译（大小写不敏感）；编译失败回退为大小写不敏感子串匹配。
+    无元字符且无 Unicode 大小写折叠等价字符的纯中文/数字/下划线字面量直接走 C 级 str.find；
+    其余优先按正则编译（大小写不敏感）；编译失败回退为大小写不敏感子串匹配。
     """
+    if (
+        pattern
+        and re.escape(pattern) == pattern
+        and all(("\u4e00" <= ch <= "\u9fff") or ch.isdigit() or ch == "_" for ch in pattern)
+    ):
+        pat_len = len(pattern)
+
+        def _exact(text: str) -> re.Match | None:
+            idx = text.find(pattern)
+            if idx < 0:
+                return None
+            return _Span(idx, idx + pat_len)  # type: ignore[return-value]
+
+        return _exact
+
     try:
         rx = re.compile(pattern, re.IGNORECASE)
     except re.error:

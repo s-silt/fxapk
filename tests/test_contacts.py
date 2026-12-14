@@ -309,3 +309,92 @@ def test_phone_removal_does_not_break_other_contact_types():
     joined = " ".join(_contact_values(result))
     assert "800820820" in joined
     assert "kefu@fanzha-test.cn" in joined
+
+
+def test_extract_required_literals_soundness_and_custom_branch_rule():
+    """AST prefilter extracts sound required literals and never drops matches on BRANCH/optional rules."""
+    import re
+
+    from fxapk.analyzers.contacts import (
+        _SNIPPET_MAX,
+        _ContactType,
+        _extract_required_literals,
+        _truncate,
+    )
+
+    # Custom BRANCH pattern: must not extract branch-specific literals
+    min_len, req_lits = _extract_required_literals(r"foo|bar")
+    assert min_len == 3
+    assert req_lits == ()
+
+    min_len2, req_lits2 = _extract_required_literals(r"(?:alpha:|beta@)")
+    assert min_len2 == 5
+    assert req_lits2 == ()
+
+    # Optional group and negative lookahead must not leak literals
+    assert "@" not in _extract_required_literals(r"(?:@opt)?test")[1]
+    assert "@" not in _extract_required_literals(r"(?!@)test")[1]
+
+    # Required repeat (min >= 1) and contiguous ASCII case-invariant punctuation
+    r_min, r_lits = _extract_required_literals(r"https?://example\.test/(?:x=y)+")
+    assert r_min >= 20
+    assert "://" in r_lits
+    assert "." in r_lits
+    assert "=" in r_lits
+    assert ":" in _extract_required_literals(r"(?:x:y)+")[1]
+
+    # Invalid regex fails closed to (0, ())
+    assert _extract_required_literals("[unclosed") == (0, ())
+
+    # Built-in rules produce sound prefilters matching all real patterns
+    analyzer = ContactsAnalyzer()
+    types, _ = analyzer._load_rules()
+    by_kind = {t.kind: t for t in types}
+    assert "@" in by_kind["email"].compiled_patterns[0][2]
+    assert ":" in by_kind["telegram_bot"].compiled_patterns[0][2]
+    assert all("://" in req for _rx, _ml, req in by_kind["im_webhook"].compiled_patterns)
+
+    # Direct _ContactType instantiation with BRANCH pattern works and lazily truncates DEX locations
+    custom = _ContactType(
+        name="CustomBranch",
+        kind="custom",
+        patterns=[re.compile(r"foo|bar", re.IGNORECASE)],
+    )
+    long_dex = ("z" * (_SNIPPET_MAX + 20)) + " FOO"
+    corpus = [
+        ("dex", "", long_dex),
+        ("dex", "", "x"),
+        ("resource", "assets/a.txt", "prefix bar suffix"),
+        ("dex", "", "unrelated_value_without_hit"),
+    ]
+    hits = analyzer._match_type(custom, corpus)
+    hit_map = {h.value: h for h in hits}
+    assert set(hit_map) == {"FOO", "bar"}
+    assert hit_map["FOO"].evidences[0].location == _truncate(long_dex)
+    assert hit_map["bar"].evidences[0].location == "assets/a.txt"
+
+
+def test_extract_required_literals_respects_rx_flags_and_missing_parser(monkeypatch):
+    """AST prefilter honors compiled regex flags (e.g. re.VERBOSE) and degrades cleanly if parser is absent."""
+    import re
+
+    from fxapk.analyzers import contacts as contacts_mod
+    from fxapk.analyzers.contacts import _ContactType, _extract_required_literals
+
+    rx = re.compile("123 # comment\n456", re.VERBOSE)
+    assert _extract_required_literals(rx.pattern, rx.flags) == (6, ("123456",))
+
+    analyzer = ContactsAnalyzer()
+    ctype = _ContactType(name="VerboseRule", kind="custom", patterns=[rx])
+    hits = analyzer._match_type(ctype, [("dex", "", "prefix 123456 suffix"), ("dex", "", "123 456")])
+    assert [h.value for h in hits] == ["123456"]
+
+    # Post-init mutated patterns also forward rx.flags cleanly
+    mutated = _ContactType(name="MutatedVerbose", kind="custom")
+    mutated.patterns = [rx]
+    hits_mut = analyzer._match_type(mutated, [("dex", "", "123456")])
+    assert [h.value for h in hits_mut] == ["123456"]
+
+    # Missing private parser module degrades gracefully to (0, ()) without crashing
+    monkeypatch.setattr(contacts_mod, "_sre_parse", None)
+    assert _extract_required_literals(rx.pattern, rx.flags) == (0, ())

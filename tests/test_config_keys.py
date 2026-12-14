@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -548,3 +549,549 @@ def test_deep_nested_uniapp_manifest_and_oversized_config_fail_closed(
         cursor = nxt
     assert ck_mod.ConfigKeysAnalyzer._detect_confusion(deep_dict) is False
     assert ck_mod.ConfigKeysAnalyzer._detect_confusion({"app-plus": {"confusion": {"x": True}}}) is True
+
+
+def test_arsc_scalar_and_xml_metadata_resolution_emits_zero_non_string_noise() -> None:
+    """ARSC @integer/@bool/@xml and hex/decimal IDs resolve in <meta-data>; @color falls back and _from_arsc_strings ignores non-strings."""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=["res/xml/synth_provider_paths.xml"],
+        key_strings=[
+            "retry_limit",
+            "neg_offset",
+            "hex_mask",
+            "GETUI_APPID",
+            "push_enabled",
+            "debug_enabled",
+            "provider_paths",
+            "accent_color",
+        ],
+        type_strings=["integer", "bool", "xml", "color"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x10, 5, 0),           # 0x7F010000 -> "5"
+                    (1, 0x10, 0xFFFFFFF9, 1),  # 0x7F010001 -> "-7"
+                    (2, 0x11, 0x2A, 2),        # 0x7F010002 -> "0x2a"
+                    # Unreferenced integer named like a vendor key must NOT leak via _from_arsc_strings
+                    (3, 0x10, 123456, 3),
+                ],
+            ),
+            _build_type_chunk(
+                type_id=2,
+                entries=[
+                    (4, 0x12, 1, 0),  # 0x7F020000 -> "true"
+                    (5, 0x12, 0, 1),  # 0x7F020001 -> "false"
+                ],
+            ),
+            _build_type_chunk(
+                type_id=3,
+                entries=[(6, 0x03, 0, 0)],  # 0x7F030000 -> "res/xml/synth_provider_paths.xml"
+            ),
+            _build_type_chunk(
+                type_id=4,
+                entries=[(7, 0x1C, 0xFF00AAFF, 0)],  # 0x7F040000 -> unsupported color
+            ),
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.synthetic">\n'
+        "  <application>\n"
+        '    <meta-data android:name="SYNTH_RETRY" android:value="@integer/retry_limit"/>\n'
+        '    <meta-data android:name="SYNTH_NEG" android:value="@7F010001"/>\n'
+        f'    <meta-data android:name="SYNTH_LITERAL_NUM" android:value="{0x7F010000}"/>\n'
+        f'    <meta-data android:name="SYNTH_HEX" android:resource="{0x7F010002}"/>\n'
+        '    <meta-data android:name="SYNTH_PUSH" android:value="@bool/push_enabled"/>\n'
+        '    <meta-data android:name="SYNTH_DEBUG" android:value="@bool/debug_enabled"/>\n'
+        '    <meta-data android:name="SYNTH_PATHS" android:resource="@xml/provider_paths"/>\n'
+        '    <meta-data android:name="SYNTH_COLOR" android:resource="@color/accent_color"/>\n'
+        '    <meta-data android:name="SYNTH_COLOR_ID" android:resource="@7F040000"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    ctx = FakeContext(
+        package_name="com.example.synthetic",
+        manifest_xml=manifest,
+        files={
+            "resources.arsc": raw_arsc,
+            "res/xml/synth_provider_paths.xml": b"<paths/>",
+        },
+    )
+    result = _analyzer().analyze(ctx)
+    assert result.error is None
+    leads = _leads_by_value(result)
+
+    assert "SYNTH_RETRY=5" in leads
+    assert "SYNTH_NEG=-7" in leads
+    # Plain integer literal in android:value matching an integer resource ID MUST stay literal!
+    assert f"SYNTH_LITERAL_NUM={0x7F010000}" in leads
+    assert "SYNTH_LITERAL_NUM=5" not in leads
+    assert "SYNTH_HEX=0x2a" in leads
+    assert "SYNTH_PUSH=true" in leads
+    assert "SYNTH_DEBUG=false" in leads
+    assert "SYNTH_PATHS=res/xml/synth_provider_paths.xml" in leads
+    assert "SYNTH_COLOR=@资源引用" in leads
+    assert "SYNTH_COLOR_ID=@资源引用" in leads
+    # Unreferenced integer named GETUI_APPID must NOT be emitted by _from_arsc_strings.
+    assert "GETUI_APPID=123456" not in leads
+    assert all(not ref.location.startswith("resources.arsc:") for l in result.leads for ref in l.source_refs)
+
+
+def test_protected_cloud_keys_referencing_non_credential_typed_resources_do_not_emit_cloud_leads() -> None:
+    """Protected cloud keys resolving to bool/integer/xml stay low-confidence ordinary evidence (never HIGH/建议调证/vendor)."""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=["res/xml/synth_cloud_cfg.xml", "SYNTH_REAL_ALIYUN_SECRET_987654"],
+        key_strings=["flag_on", "int_code", "cloud_xml", "real_secret"],
+        type_strings=["bool", "integer", "xml", "string"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x12, 1, 0)]),          # 0x7F010000 -> true
+            _build_type_chunk(type_id=2, entries=[(1, 0x10, 12345678, 0)]),   # 0x7F020000 -> 12345678
+            _build_type_chunk(type_id=3, entries=[(2, 0x03, 0, 0)]),          # 0x7F030000 -> res/xml/synth_cloud_cfg.xml
+            _build_type_chunk(type_id=4, entries=[(3, 0x03, 1, 0)]),          # 0x7F040000 -> real string
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.cloudtyped">\n'
+        "  <application>\n"
+        '    <meta-data android:name="aliyun_access_key_secret" android:value="@bool/flag_on"/>\n'
+        '    <meta-data android:name="tencent_secret_key" android:value="@7F020000"/>\n'
+        '    <meta-data android:name="qiniu_secret_key" android:resource="@xml/cloud_xml"/>\n'
+        '    <meta-data android:name="huawei_secret_access_key" android:value="@string/real_secret"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    ctx = FakeContext(
+        package_name="com.example.cloudtyped",
+        manifest_xml=manifest,
+        files={
+            "resources.arsc": raw_arsc,
+            "res/xml/synth_cloud_cfg.xml": b"<cfg/>",
+        },
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    for non_cred_val, expected_type in (
+        ("aliyun_access_key_secret=true", "@bool"),
+        ("tencent_secret_key=12345678", "@integer"),
+        ("qiniu_secret_key=res/xml/synth_cloud_cfg.xml", "@xml"),
+    ):
+        lead = leads[non_cred_val]
+        assert lead.confidence is Confidence.LOW
+        assert lead.advice == "待核"
+        assert lead.where_to_request == "待核（应用配置）"
+        assert expected_type in lead.notes
+
+    # No secret Findings for bool/integer/xml; real string secret still produces HIGH vendor lead + Finding.
+    secret_titles = [f.title for f in result.findings if f.category == "secret"]
+    assert all("ALIYUN_ACCESS_KEY_SECRET" not in t.upper() for t in secret_titles)
+    assert all("TENCENT_SECRET_KEY" not in t.upper() for t in secret_titles)
+    assert all("QINIU_SECRET_KEY" not in t.upper() for t in secret_titles)
+    real_lead = leads["huawei_secret_access_key=SYNTH_REAL_ALIYUN_SECRET_987654"]
+    assert real_lead.confidence is Confidence.HIGH
+    assert real_lead.advice == "建议调证"
+    assert "华为" in (real_lead.where_to_request or "")
+    assert any("huawei_secret_access_key" in t for t in secret_titles)
+
+
+def test_unbound_missing_unsafe_and_ambiguous_xml_refs_preserve_ref_and_record_gap(
+    tmp_path: Path,
+) -> None:
+    """XML refs must match an exact unique APK member; missing/unsafe/host/ambiguous stay unbound and block no_remote_config."""
+    from fxapk.core import visibility
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    host_file = tmp_path / "host_decoy.xml"
+    host_file.write_text("<decoy/>", encoding="utf-8")
+
+    raw_arsc = _build_arsc(
+        global_strings=[
+            "res/xml/missing.xml",
+            "../evil.xml",
+            str(host_file),
+            "res/xml/dup.xml",
+            "res/xml/alias_missing.xml",
+        ],
+        key_strings=[
+            "xml_missing",
+            "xml_traversal",
+            "xml_host",
+            "xml_dup",
+            "str_alias_target",
+            "xml_alias_missing",
+        ],
+        type_strings=["string", "xml"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(4, 0x03, 4, 0)]),  # 0x7F010000 -> res/xml/alias_missing.xml
+            _build_type_chunk(
+                type_id=2,
+                entries=[
+                    (0, 0x03, 0, 0),           # 0x7F020000 -> missing
+                    (1, 0x03, 1, 1),           # 0x7F020001 -> traversal
+                    (2, 0x03, 2, 2),           # 0x7F020002 -> host filesystem path
+                    (3, 0x03, 3, 3),           # 0x7F020003 -> ambiguous duplicate member
+                    (5, 0x01, 0x7F010000, 4),  # 0x7F020004 -> xml->string alias to missing member
+                ],
+            ),
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.xmlbind">\n'
+        "  <application>\n"
+        '    <meta-data android:name="XML_MISSING" android:resource="@xml/xml_missing"/>\n'
+        '    <meta-data android:name="XML_TRAVERSAL" android:resource="@xml/xml_traversal"/>\n'
+        '    <meta-data android:name="XML_HOST" android:resource="@xml/xml_host"/>\n'
+        '    <meta-data android:name="XML_DUP" android:resource="@7F020003"/>\n'
+        '    <meta-data android:name="XML_ALIAS_MISSING" android:resource="@xml/xml_alias_missing"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+
+    class _DupListContext(FakeContext):
+        def list_files(self) -> list[str]:
+            return ["resources.arsc", "res/xml/dup.xml", "res/xml/dup.xml"]
+
+    ctx = _DupListContext(
+        package_name="com.example.xmlbind",
+        manifest_xml=manifest,
+        files={"resources.arsc": raw_arsc, "res/xml/dup.xml": b"<dup/>"},
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    assert "XML_MISSING=@xml/xml_missing" in leads
+    assert "未绑定" in leads["XML_MISSING=@xml/xml_missing"].notes
+    assert "XML_TRAVERSAL=@xml/xml_traversal" in leads
+    assert "未绑定" in leads["XML_TRAVERSAL=@xml/xml_traversal"].notes
+    assert "XML_HOST=@xml/xml_host" in leads
+    assert str(host_file) not in leads["XML_HOST=@xml/xml_host"].value
+    assert "XML_DUP=@7F020003" in leads
+    assert "ambiguous" in leads["XML_DUP=@7F020003"].notes
+    assert "XML_ALIAS_MISSING=@xml/xml_alias_missing" in leads
+    assert "missing" in leads["XML_ALIAS_MISSING=@xml/xml_alias_missing"].notes
+
+    errs = result.meta.get("config_keys_input_errors", {})
+    assert errs.get("arsc_xml_unbound_missing") == 2
+    assert errs.get("arsc_xml_unbound_unsafe_path") == 2
+    assert errs.get("arsc_xml_unbound_ambiguous") == 1
+    assert result.meta.get("config_keys_read_failed") == 5
+
+    vis = visibility.assess(
+        {"meta": {**result.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+    assert "no_remote_config" in vis.get("blocked_claims", [])
+
+
+def test_unbound_cloud_xml_preserved_and_non_cloud_sdk_xml_bool_downgraded() -> None:
+    """Unbound XML on protected cloud key stays visible as low-confidence unbound item; non-cloud SDK XML/bool stays ordinary evidence."""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=["res/xml/bound_sdk.xml", "res/xml/missing_cloud.xml"],
+        key_strings=["bound_sdk_xml", "missing_cloud_xml", "sdk_flag"],
+        type_strings=["xml", "bool"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x03, 0, 0),  # 0x7F010000 -> bound
+                    (1, 0x03, 1, 1),  # 0x7F010001 -> missing
+                ],
+            ),
+            _build_type_chunk(type_id=2, entries=[(2, 0x12, 1, 0)]),  # 0x7F020000 -> true
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.sdktyped">\n'
+        "  <application>\n"
+        '    <meta-data android:name="aliyun_access_key_secret" android:resource="@xml/missing_cloud_xml"/>\n'
+        '    <meta-data android:name="GETUI_APPID" android:resource="@xml/bound_sdk_xml"/>\n'
+        '    <meta-data android:name="UMENG_APPKEY" android:value="@bool/sdk_flag"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    ctx = FakeContext(
+        package_name="com.example.sdktyped",
+        manifest_xml=manifest,
+        files={
+            "resources.arsc": raw_arsc,
+            "res/xml/bound_sdk.xml": b"<cfg/>",
+        },
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    # Protected cloud key pointing to missing XML is NOT dropped; stays visible with location + unbound reason, never vendor/HIGH.
+    cloud_unbound = leads["aliyun_access_key_secret=@xml/missing_cloud_xml"]
+    assert cloud_unbound.confidence is Confidence.LOW
+    assert cloud_unbound.advice == "待核"
+    assert cloud_unbound.where_to_request == "待核（应用配置）"
+    assert cloud_unbound.source_refs[0].location == "meta-data[aliyun_access_key_secret]"
+    assert "missing" in cloud_unbound.notes
+    assert result.meta.get("config_keys_read_failed") == 1
+
+    # Non-cloud SDK keys referencing bound XML / bool stay ordinary low-confidence config evidence (not vendor/HIGH/建议调证).
+    for sdk_val, expected_type in (
+        ("GETUI_APPID=res/xml/bound_sdk.xml", "@xml"),
+        ("UMENG_APPKEY=true", "@bool"),
+    ):
+        sdk_lead = leads[sdk_val]
+        assert sdk_lead.confidence is Confidence.LOW
+        assert sdk_lead.advice == "待核"
+        assert sdk_lead.where_to_request == "待核（应用配置）"
+        assert expected_type in sdk_lead.notes
+    assert all(f.category != "secret" for f in result.findings)
+
+
+def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Via the real dual-split APK loader (unmodified merged manifest), each split resolves XML strictly against its own ARSC and members."""
+    import hashlib
+    import io
+    import struct
+    import zipfile
+
+    from fxapk.core import apk, visibility
+    from fxapk.core.axml_stream import AXML_NO_INDEX
+    from fxapk.core.models import AnalysisConfig
+    from fxapk.core.snapshot import SnapshotContext
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+    from tests.test_axml_stream import (
+        _build_string_pool as _build_axml_pool,
+        _chunk as _axml_chunk,
+        _end_elem,
+        _ns_chunk,
+        _start_elem,
+        _wrap_axml,
+    )
+    from tests.test_sideload_m1_trust_gate import _make_key_and_cert, _sign_zip_v2_v3
+
+    def _build_split_axml(split_name: str | None, meta_refs: list[tuple[str, int]]) -> bytes:
+        strings = [
+            "versionCode",
+            "name",
+            "value",
+            "resource",
+            "http://schemas.android.com/apk/res/android",
+            "android",
+            "manifest",
+            "package",
+            "com.example.splitcfg",
+            "split",
+            split_name or "",
+            "application",
+            "meta-data",
+        ]
+        meta_indices: list[tuple[int, int]] = []
+        for mname, mres in meta_refs:
+            idx = len(strings)
+            strings.append(mname)
+            meta_indices.append((idx, mres))
+        sp = _build_axml_pool(strings)
+        res_map = _axml_chunk(
+            0x0180,
+            b"",
+            struct.pack("<IIII", 0x0101021B, 0x01010003, 0x01010024, 0x01010025),
+        )
+        m_attrs: list[tuple[int, int, int, int, int]] = [
+            (AXML_NO_INDEX, 7, 8, 0x03, 8),
+            (4, 0, AXML_NO_INDEX, 0x10, 1),
+        ]
+        if split_name:
+            m_attrs.append((AXML_NO_INDEX, 9, 10, 0x03, 10))
+        body = bytearray()
+        body.extend(sp)
+        body.extend(res_map)
+        body.extend(_ns_chunk(0x0100, 5, 4))
+        body.extend(_start_elem(6, m_attrs))
+        body.extend(_start_elem(11, []))
+        for name_idx, res_id in meta_indices:
+            body.extend(
+                _start_elem(
+                    12,
+                    [
+                        (4, 1, name_idx, 0x03, name_idx),
+                        (4, 3, AXML_NO_INDEX, 0x01, res_id),
+                    ],
+                )
+            )
+            body.extend(_end_elem(12))
+        body.extend(_end_elem(11))
+        body.extend(_end_elem(6))
+        body.extend(_ns_chunk(0x0101, 5, 4))
+        return _wrap_axml(bytes(body))
+
+    def _signed_split_apk(files: dict[str, bytes], key: object, cert_der: bytes) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, fdata in files.items():
+                zf.writestr(fname, fdata)
+        return _sign_zip_v2_v3(buf.getvalue(), key, cert_der, include_v2=True, include_v3=False)
+
+    key, cert_der, _ = _make_key_and_cert(kind="rsa")
+    cert_sha256 = hashlib.sha256(cert_der).hexdigest()
+
+    # Base defines 0x7F010000 -> res/xml/base_cfg.xml (present in base.apk) + GETUI_APPID string.
+    base_arsc = _build_arsc(
+        global_strings=["res/xml/base_cfg.xml", "SYNTH_SHARED_GETUI_APPID_01"],
+        key_strings=["base_xml", "GETUI_APPID"],
+        type_strings=["xml", "string"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)]),
+            _build_type_chunk(type_id=2, entries=[(1, 0x03, 1, 0)]),
+        ],
+    )
+    # Feature uses type_id_offset=2 (so local type_id=1 -> 0x7F03xxxx, local type_id=2 -> 0x7F04xxxx):
+    # - 0x7F030000 -> res/xml/feat_cfg.xml (present in feature.apk; pre-offset 0x7F010000 MUST NOT match!)
+    # - 0x7F030001 -> res/xml/base_cfg.xml (present ONLY in base.apk -> cross-split missing!)
+    # - 0x7F040000 -> identical GETUI_APPID=SYNTH_SHARED_GETUI_APPID_01 to verify split provenance survives _dedup!
+    feat_arsc = _build_arsc(
+        global_strings=["res/xml/feat_cfg.xml", "res/xml/base_cfg.xml", "SYNTH_SHARED_GETUI_APPID_01"],
+        key_strings=["feat_xml", "cross_base_xml", "GETUI_APPID"],
+        type_strings=["xml", "string"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x03, 0, 0),  # 0x7F030000 -> res/xml/feat_cfg.xml
+                    (1, 0x03, 1, 1),  # 0x7F030001 -> res/xml/base_cfg.xml (cross-split!)
+                ],
+            ),
+            _build_type_chunk(type_id=2, entries=[(2, 0x03, 2, 0)]),
+        ],
+        type_id_offset=2,
+    )
+
+    base_apk = _signed_split_apk(
+        {
+            "AndroidManifest.xml": _build_split_axml(None, [("BASE_XML", 0x7F010000)]),
+            "resources.arsc": base_arsc,
+            "res/xml/base_cfg.xml": b"<base/>",
+        },
+        key,
+        cert_der,
+    )
+    feat_apk = _signed_split_apk(
+        {
+            "AndroidManifest.xml": _build_split_axml(
+                "feature",
+                [
+                    ("FEAT_OWN_XML", 0x7F030000),
+                    ("FEAT_PRE_OFFSET", 0x7F010000),
+                    ("FEAT_CROSS_XML", 0x7F030001),
+                ],
+            ),
+            "resources.arsc": feat_arsc,
+            "res/xml/feat_cfg.xml": b"<feat/>",
+        },
+        key,
+        cert_der,
+    )
+    bundle_path = tmp_path / "dual_split_cfg.xapk"
+    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("base.apk", base_apk)
+        zout.writestr("feature.apk", feat_apk)
+
+    monkeypatch.setattr(apk.tools, "resolve_apksigner", lambda: (["fake-apksigner"], {}))
+
+    def _fake_verify(args: list[str], **kwargs: object) -> apk.proctree.OwnedRun:
+        stdout = (
+            "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+            "Verified using v3 scheme (APK Signature Scheme v3): false\n"
+            f"Number of signers: 1\nSigner #1 certificate SHA-256 digest: {cert_sha256}\n"
+        )
+        return apk.proctree.OwnedRun(0, stdout, "", False, True, True, False, ())
+
+    monkeypatch.setattr(apk.proctree, "run_owned", _fake_verify)
+
+    ctx = apk.load_apk(str(bundle_path), AnalysisConfig(online=False))
+    assert isinstance(ctx, SnapshotContext)
+    # Do NOT mutate ctx.manifest_xml or ctx._files — exercise the real loaded split bundle directly!
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    assert "BASE_XML=res/xml/base_cfg.xml" in leads
+    # Feature's offset @7F030000 resolves to feature's OWN XML, while pre-offset @7F010000 MUST NOT hit base or feature XML!
+    assert "FEAT_OWN_XML=res/xml/feat_cfg.xml" in leads
+    assert "FEAT_PRE_OFFSET=@资源引用" in leads
+    assert "FEAT_PRE_OFFSET=res/xml/feat_cfg.xml" not in leads
+    assert "FEAT_PRE_OFFSET=res/xml/base_cfg.xml" not in leads
+    # Feature's @7F030001 targets res/xml/base_cfg.xml (only in base.apk) -> stays unbound missing!
+    assert "FEAT_CROSS_XML=@7F030001" in leads
+    assert "missing" in leads["FEAT_CROSS_XML=@7F030001"].notes
+    assert result.meta.get("config_keys_read_failed") == 1
+    assert result.meta.get("config_keys_input_errors", {}).get("arsc_xml_unbound_missing") == 1
+
+    # Identical GETUI_APPID in BOTH splits must NOT collapse in _dedup and MUST retain distinct split SHA-256 locations!
+    getui_leads = [l for l in result.leads if l.value == "GETUI_APPID=SYNTH_SHARED_GETUI_APPID_01"]
+    assert len(getui_leads) == 2
+    getui_locs = {l.source_refs[0].location for l in getui_leads}
+    base_sha12 = hashlib.sha256(base_apk).hexdigest()[:12]
+    feat_sha12 = hashlib.sha256(feat_apk).hexdigest()[:12]
+    assert f"resources.arsc[sha256={base_sha12}]:string/GETUI_APPID" in getui_locs
+    assert f"__fxapk_splits__/feature/resources.arsc[sha256={feat_sha12}]:string/GETUI_APPID" in getui_locs
+
+    vis = visibility.assess(
+        {"meta": {**result.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+
+    # Oversized feature split resources.arsc with literal-only manifest MUST emit config_keys_oversize_skipped & block no_remote_config.
+    from fxapk.core import arsc_strings as arsc_mod
+
+    lit_base = _signed_split_apk(
+        {"AndroidManifest.xml": _build_split_axml(None, []), "resources.arsc": base_arsc},
+        key,
+        cert_der,
+    )
+    lit_feat = _signed_split_apk(
+        {"AndroidManifest.xml": _build_split_axml("feature", []), "resources.arsc": feat_arsc},
+        key,
+        cert_der,
+    )
+    ovf_bundle = tmp_path / "split_oversize_arsc.xapk"
+    with zipfile.ZipFile(ovf_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("base.apk", lit_base)
+        zout.writestr("feature.apk", lit_feat)
+    ctx_ovf = apk.load_apk(str(ovf_bundle), AnalysisConfig(online=False))
+    assert isinstance(ctx_ovf, SnapshotContext)
+    # Lower MAX_ARSC_BYTES smaller than feat_arsc so feature ARSC is rejected as oversize.
+    monkeypatch.setattr(arsc_mod, "MAX_ARSC_BYTES", len(feat_arsc) - 1)
+    res_ovf = _analyzer().analyze(ctx_ovf)
+    assert res_ovf.meta.get("config_keys_oversize_skipped", 0) >= 1
+    vis_ovf = visibility.assess(
+        {"meta": {**res_ovf.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis_ovf["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis_ovf["claims"]["no_remote_config"]["eligible"] is False
+
+    # Missing split provenance fails closed with split_source_unknown.
+    ctx_no_src = FakeContext(
+        package_name="com.example.nosrc",
+        manifest_xml=(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.nosrc">\n'
+            '  <application><meta-data android:name="BASE_XML_REF" android:resource="@xml/base_xml"/></application>\n'
+            "</manifest>\n"
+        ),
+        files={"resources.arsc": base_arsc, "res/xml/base_cfg.xml": b"<base/>"},
+    )
+    setattr(ctx_no_src, "main_dex_report", {"split_bundle": {"input_kind": "xapk"}})
+    res_no_src = _analyzer().analyze(ctx_no_src)
+    leads_no_src = _leads_by_value(res_no_src)
+    assert "BASE_XML_REF=@xml/base_xml" in leads_no_src
+    assert "split_source_unknown" in leads_no_src["BASE_XML_REF=@xml/base_xml"].notes
+    assert res_no_src.meta.get("config_keys_read_failed") == 1

@@ -758,7 +758,10 @@ class EndpointsAnalyzer(BaseAnalyzer):
         """对一段 native bytes 抽可见 ASCII 串并逐串扫端点。单块异常吞 + logging，不炸整体。"""
         try:
             for m in _NATIVE_ASCII_RE.finditer(chunk):
-                ascii_run = m.group().decode("ascii", errors="ignore")
+                raw_run = m.group()
+                if b"." not in raw_run and b"://" not in raw_run:
+                    continue
+                ascii_run = raw_run.decode("ascii", errors="ignore")
                 if not ascii_run:
                     continue
                 self._scan_text(
@@ -797,6 +800,11 @@ class EndpointsAnalyzer(BaseAnalyzer):
         dex / native 逐条通道传 ``len(text)``（此时 text 就是单条），manifest /
         resource 整块通道传 0（只让路径 glob 判据生效，与 web_evidence 同取舍）。
         """
+        has_scheme = "://" in text
+        has_dot = "." in text
+        if not has_dot and not has_scheme:
+            return
+
         def make_evidence(snippet: str, match_start: int) -> Evidence:
             loc = dict(locator or {})
             if provenance and (locator is not None or offset_unit is not None):
@@ -816,57 +824,61 @@ class EndpointsAnalyzer(BaseAnalyzer):
 
         # 1) URL（最具体，先抽）。记录已被 URL 覆盖的区间，避免域名/IP 重复抽。
         consumed: list[tuple[int, int]] = []
-        for m in _URL_RE.finditer(text):
-            raw = m.group()
-            cleaned = _strip_url_tail(raw)
-            if not cleaned:
-                continue
-            host = _host_from_url(cleaned)
-            if not host:
-                continue
-            # 跳过 host 明显无效的 URL（http://%s、http://config 这类格式串/代码片段）。
-            if not _valid_url_host(host):
-                continue
-            if self._is_noise(cleaned, host, rules):
-                continue
-            consumed.append((m.start(), m.start() + len(cleaned)))
-            # 明文 scheme：http / ws / mqtt（对应加密的 https / wss / mqtts）。
-            is_cleartext = cleaned.lower().startswith(("http://", "ws://", "mqtt://"))
-            is_private = _host_is_private(host)
-            collector.add(
-                cleaned,
-                "url",
-                make_evidence(_truncate(raw, rules.snippet_max), m.start()),
-                is_cleartext=is_cleartext,
-                is_private=is_private,
-            )
-            # ★ 同时把 URL 的 host 作为独立 domain/ip 端点产出。否则 URL 里的域名/IP
-            #   永远拿不到 ICP/WHOIS/ASN 富化与归属 Lead（富化器只作用于 domain/ip）。
-            host_snippet = _truncate(raw, rules.snippet_max)
-            host_ip = _parse_ipv4(host)
-            if host_ip is not None:
-                # ★ URL 派生的 IP 也要过 noise_ips（实测：`https://1.12.12.12/dns-query` 里的
-                #   公共 DoH 解析器 IP 从这条路绕过了裸 IP 的 denylist，仍被判"建议调证"）。
-                #   与裸 IP 通道同口径，避免同一个值因来源不同而结论不一致。
-                if host not in rules.noise_ips:
+        if has_scheme:
+            for m in _URL_RE.finditer(text):
+                raw = m.group()
+                cleaned = _strip_url_tail(raw)
+                if not cleaned:
+                    continue
+                host = _host_from_url(cleaned)
+                if not host:
+                    continue
+                # 跳过 host 明显无效的 URL（http://%s、http://config 这类格式串/代码片段）。
+                if not _valid_url_host(host):
+                    continue
+                if self._is_noise(cleaned, host, rules):
+                    continue
+                consumed.append((m.start(), m.start() + len(cleaned)))
+                # 明文 scheme：http / ws / mqtt（对应加密的 https / wss / mqtts）。
+                is_cleartext = cleaned.lower().startswith(("http://", "ws://", "mqtt://"))
+                is_private = _host_is_private(host)
+                collector.add(
+                    cleaned,
+                    "url",
+                    make_evidence(_truncate(raw, rules.snippet_max), m.start()),
+                    is_cleartext=is_cleartext,
+                    is_private=is_private,
+                )
+                # ★ 同时把 URL 的 host 作为独立 domain/ip 端点产出。否则 URL 里的域名/IP
+                #   永远拿不到 ICP/WHOIS/ASN 富化与归属 Lead（富化器只作用于 domain/ip）。
+                host_snippet = _truncate(raw, rules.snippet_max)
+                host_ip = _parse_ipv4(host)
+                if host_ip is not None:
+                    # ★ URL 派生的 IP 也要过 noise_ips（实测：`https://1.12.12.12/dns-query` 里的
+                    #   公共 DoH 解析器 IP 从这条路绕过了裸 IP 的 denylist，仍被判"建议调证"）。
+                    #   与裸 IP 通道同口径，避免同一个值因来源不同而结论不一致。
+                    if host not in rules.noise_ips:
+                        collector.add(
+                            host,
+                            "ip",
+                            make_evidence(host_snippet, m.start()),
+                            is_private=_ip_is_private(host_ip),
+                        )
+                        # ★IP 与域名同样要标来源档，且这不只是「降档」的入口，也是「救回」的
+                        #   入口：pipeline 按 best_tier 合并多处出现，DEX/app 文件里的这次
+                        #   出现标上 app 档，才能把同值在某 vendor bundle 里的降档救回来。
+                        #   此前只有域名分支标，IP 整类两个方向都缺。
+                        collector.mark_tier(host, infra.domain_source_tier(location, bulk_len, context=self._tier_context))
+                elif _looks_like_domain(host) and _url_host_tld_ok(host):
                     collector.add(
                         host,
-                        "ip",
+                        "domain",
                         make_evidence(host_snippet, m.start()),
-                        is_private=_ip_is_private(host_ip),
                     )
-                    # ★IP 与域名同样要标来源档，且这不只是「降档」的入口，也是「救回」的
-                    #   入口：pipeline 按 best_tier 合并多处出现，DEX/app 文件里的这次
-                    #   出现标上 app 档，才能把同值在某 vendor bundle 里的降档救回来。
-                    #   此前只有域名分支标，IP 整类两个方向都缺。
                     collector.mark_tier(host, infra.domain_source_tier(location, bulk_len, context=self._tier_context))
-            elif _looks_like_domain(host) and _url_host_tld_ok(host):
-                collector.add(
-                    host,
-                    "domain",
-                    make_evidence(host_snippet, m.start()),
-                )
-                collector.mark_tier(host, infra.domain_source_tier(location, bulk_len, context=self._tier_context))
+
+        if not has_dot:
+            return
 
         # consumed 已按 URL 匹配顺序（start 升序、互不重叠）追加 → 用 bisect O(log n) 判定，
         # 不再对每个 IP/域名候选线性扫全部区间（密集样本上省下 O(URL×候选)）。
