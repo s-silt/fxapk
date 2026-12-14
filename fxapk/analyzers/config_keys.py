@@ -37,10 +37,12 @@ from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.core.arsc_strings import (
+    MAX_ARSC_BYTES,
     ResourceStringTable,
     extract_resource_strings,
     is_binary_axml,
     is_values_strings_xml_path,
+    parse_arsc_strings,
 )
 from fxapk.core.axml_stream import AxmlStreamError, BytesSliceStream, parse_axml_to_etree
 from fxapk.core.leads import cloud_credential_provider_routing
@@ -227,6 +229,8 @@ class _ConfigKey:
     resource_type: str | None = None
     #: XML 资源引用未能绑定到当前 APK 成员时的原因（missing / unsafe_path / ambiguous / unbound）。
     unbound_reason: str | None = None
+    #: ARSC 别名引用解析失败原因（cycle / type_mismatch / missing / hop_cap / step_cap）。
+    ref_error: str | None = None
 
 
 class ConfigKeysAnalyzer(BaseAnalyzer):
@@ -254,15 +258,27 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         protected_cloud_keys = frozenset(protected_cloud_rules)
         keys: list[_ConfigKey] = []
 
+        input_errors: dict[str, int] = {}
+        extra_arsc_tables: list[ResourceStringTable] = []
+        split_manifest_failures: list[int] = [0]
+
         arsc_table: ResourceStringTable | None = None
         try:
             arsc_table = extract_resource_strings(ctx)
         except Exception:  # noqa: BLE001 — ARSC 提取失败不影响其余源
             logger.exception("[%s] 加载资源字符串表失败", self.name)
 
-        # 1) manifest <meta-data>（逐源 try/except；通过 arsc_table 解析 @string/ 与资源 ID）。
+        # 1) manifest <meta-data>（逐源 try/except；拆分包按各分包独立 manifest + ARSC 绑定）。
         try:
-            keys.extend(self._from_manifest(ctx, arsc_table))
+            keys.extend(
+                self._from_manifest(
+                    ctx,
+                    arsc_table,
+                    input_errors=input_errors,
+                    extra_arsc_tables=extra_arsc_tables,
+                    split_manifest_failures=split_manifest_failures,
+                )
+            )
         except Exception:
             logger.exception("[%s] 解析 manifest <meta-data> 失败", self.name)
 
@@ -275,7 +291,6 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         # 3) 额外配置文件（dcloud_control.xml / dcloud_uniplugins.json / res/values*/strings.xml）。
         #    单文件解析错误按类型聚合，最终进 meta——"部分输入不可解析"不能被
         #    "分析器 ran / error=0" 盖过去（分析器确实跑完了，但有输入没读懂）。
-        input_errors: dict[str, int] = {}
         try:
             keys.extend(
                 self._from_extra_files(
@@ -290,43 +305,50 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             logger.exception("[%s] 解析额外配置文件失败", self.name)
 
         # 4) resources.arsc 编译字符串表（仅保留命中前缀规则 / 真凭据 / 受保护云键的条目，防 UI 串淹没）。
-        if arsc_table is not None and arsc_table.entries:
-            try:
-                keys.extend(
-                    self._from_arsc_strings(
-                        arsc_table,
-                        patterns,
-                        secret_rules,
-                        protected_cloud_keys,
-                    )
-                )
-            except Exception:  # noqa: BLE001 — 单源失败不影响其余
-                logger.exception("[%s] 扫描 resources.arsc 字符串表失败", self.name)
-
+        all_arsc_tables: list[ResourceStringTable] = []
         if arsc_table is not None:
-            if arsc_table.strings_truncated:
+            all_arsc_tables.append(arsc_table)
+        all_arsc_tables.extend(extra_arsc_tables)
+        for tbl in all_arsc_tables:
+            if tbl.entries:
+                try:
+                    keys.extend(
+                        self._from_arsc_strings(
+                            tbl,
+                            patterns,
+                            secret_rules,
+                            protected_cloud_keys,
+                        )
+                    )
+                except Exception:  # noqa: BLE001 — 单源失败不影响其余
+                    logger.exception("[%s] 扫描 resources.arsc 字符串表失败", self.name)
+            if tbl.strings_truncated:
                 input_errors["arsc_strings_truncated"] = (
                     input_errors.get("arsc_strings_truncated", 0) + 1
                 )
-            if arsc_table.typed_truncated:
+            if tbl.typed_truncated:
                 input_errors["arsc_typed_truncated"] = (
                     input_errors.get("arsc_typed_truncated", 0) + 1
                 )
-            if arsc_table.dense_id_overflow:
+            if tbl.dense_id_overflow:
                 input_errors["arsc_dense_id_overflow"] = (
                     input_errors.get("arsc_dense_id_overflow", 0) + 1
                 )
-            if arsc_table.strings_truncated or arsc_table.typed_truncated or arsc_table.dense_id_overflow:
+            if tbl.strings_truncated or tbl.typed_truncated or tbl.dense_id_overflow:
                 result.meta["config_keys_budget_exhausted"] = True
 
-        unbound_xml_count = 0
+        read_failed_count = split_manifest_failures[0]
         for ck in keys:
             if ck.unbound_reason is not None:
                 err_key = f"arsc_xml_unbound_{ck.unbound_reason}"
                 input_errors[err_key] = input_errors.get(err_key, 0) + 1
-                unbound_xml_count += 1
-        if unbound_xml_count > 0:
-            result.meta["config_keys_read_failed"] = unbound_xml_count
+                read_failed_count += 1
+            elif ck.ref_error is not None:
+                err_key = f"arsc_ref_{ck.ref_error}"
+                input_errors[err_key] = input_errors.get(err_key, 0) + 1
+                read_failed_count += 1
+        if read_failed_count > 0:
+            result.meta["config_keys_read_failed"] = read_failed_count
 
         if input_errors:
             result.meta["config_keys_input_errors"] = dict(input_errors)
@@ -338,12 +360,13 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             )
 
         # 受保护云键值缺失 / 空 / 纯空白，或仍为无法解析的资源引用：跳过，不产空壳线索；
-        # 但已识别为 XML 成员绑定失败（ck.unbound_reason is not None）的条目保留，走普通低置信未绑定分支留痕。
+        # 但已识别为 XML 成员绑定失败或 ARSC 别名解析失败（cycle/type_mismatch 等）的条目保留，走低置信失败分支留痕。
         keys = [
             ck
             for ck in keys
             if not self._is_protected_cloud_config_key(ck.name, protected_cloud_keys)
             or ck.unbound_reason is not None
+            or ck.ref_error is not None
             or (ck.value.strip() and not ck.reference and ck.value.strip() != "@资源引用")
         ]
         # 去重（同 name+value+location 只保留一条）。
@@ -352,7 +375,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         # 每个 key=value → 一条 CONFIG_KEY Lead；敏感凭据额外 Finding。
         for ck in keys:
             try:
-                if ck.unbound_reason is not None:
+                if ck.unbound_reason is not None or ck.ref_error is not None:
                     result.leads.append(
                         self._build_lead(ck, patterns, default_evidence, unknown_subject)
                     )
@@ -388,11 +411,190 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
     # 数据源 1：manifest <meta-data>
     # ------------------------------------------------------------------
 
+    def _extract_manifest_meta_data(
+        self,
+        root: Any,
+        arsc_table: ResourceStringTable | None,
+        *,
+        location_prefix: str = "",
+        unconfirmed_split_reason: str | None = None,
+    ) -> list[_ConfigKey]:
+        keys: list[_ConfigKey] = []
+        # <meta-data> 可出现在 application / activity / service 等下，统一全树遍历。
+        for elem in root.iter():
+            tag = elem.tag
+            # 兼容带命名空间的 tag（理论上 meta-data 无前缀）。
+            local = tag.rsplit("}", 1)[-1] if "}" in tag else tag
+            if local != "meta-data":
+                continue
+            name = _android_attr(elem, "name")
+            if not name:
+                continue
+            cleaned_name = name.strip()
+            value = _android_attr(elem, "value")
+            resource = _android_attr(elem, "resource")
+            display, reference, resource_type, unbound_reason, ref_error = self._resolve_manifest_detail(
+                value,
+                resource,
+                arsc_table,
+                unconfirmed_split_reason=unconfirmed_split_reason,
+            )
+            keys.append(
+                _ConfigKey(
+                    name=cleaned_name,
+                    value=display,
+                    source="manifest",
+                    location=f"{location_prefix}meta-data[{cleaned_name}]",
+                    reference=reference,
+                    resource_type=resource_type,
+                    unbound_reason=unbound_reason,
+                    ref_error=ref_error,
+                )
+            )
+        return keys
+
+    def _from_split_manifests(
+        self,
+        ctx: "AnalysisContext",
+        split_bundle: Any,
+        base_arsc_table: ResourceStringTable | None,
+        input_errors: dict[str, int],
+        extra_arsc_tables: list[ResourceStringTable],
+        split_manifest_failures: list[int],
+    ) -> list[_ConfigKey]:
+        """按分包独立解析每个 split 的 AndroidManifest.xml 与同源 resources.arsc，禁止跨分包错绑。"""
+        file_sources = split_bundle.get("file_sources") if isinstance(split_bundle, dict) else None
+        if not isinstance(file_sources, dict) or not file_sources:
+            xml_text = ctx.manifest_xml
+            if not xml_text or not xml_text.strip():
+                return []
+            try:
+                root = _safe_fromstring(xml_text)
+            except (_UnsafeXmlError, expat.ExpatError):
+                return []
+            return self._extract_manifest_meta_data(
+                root,
+                base_arsc_table,
+                unconfirmed_split_reason="split_source_unknown",
+            )
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for view_path, src in file_sources.items():
+            if not isinstance(view_path, str) or not isinstance(src, dict):
+                continue
+            split_sha = src.get("split_sha256")
+            member_path = src.get("split_member_path")
+            split_id = src.get("split_id")
+            if not isinstance(split_sha, str) or not split_sha or not isinstance(member_path, str):
+                continue
+            sid = split_id if isinstance(split_id, str) else ""
+            entry = grouped.setdefault(
+                split_sha,
+                {
+                    "split_id": sid,
+                    "members": [],
+                    "manifest_view": None,
+                    "arsc_view": None,
+                },
+            )
+            entry["members"].append(member_path)
+            if member_path == "AndroidManifest.xml" and entry["manifest_view"] is None:
+                entry["manifest_view"] = view_path
+            elif member_path.lower() == "resources.arsc" and entry["arsc_view"] is None:
+                entry["arsc_view"] = view_path
+
+        keys: list[_ConfigKey] = []
+        for split_sha, info in sorted(
+            grouped.items(),
+            key=lambda kv: (kv[1]["split_id"], kv[0]),
+        ):
+            sid = str(info["split_id"])
+            manifest_view = info["manifest_view"]
+            arsc_view = info["arsc_view"]
+            members: list[str] = info["members"]
+
+            split_table: ResourceStringTable | None = None
+            if arsc_view is not None:
+                if (
+                    sid == ""
+                    and isinstance(arsc_view, str)
+                    and arsc_view.replace("\\", "/").lower() == "resources.arsc"
+                    and base_arsc_table is not None
+                ):
+                    split_table = base_arsc_table
+                else:
+                    raw_arsc = self._read_config_bytes(
+                        ctx, arsc_view, max_bytes=MAX_ARSC_BYTES, errors=input_errors
+                    )
+                    if raw_arsc:
+                        split_table = parse_arsc_strings(raw_arsc, apk_members=members)
+                        extra_arsc_tables.append(split_table)
+
+            if not isinstance(manifest_view, str):
+                input_errors["split_manifest_missing"] = (
+                    input_errors.get("split_manifest_missing", 0) + 1
+                )
+                split_manifest_failures[0] += 1
+                continue
+
+            raw_manifest = self._read_config_bytes(ctx, manifest_view, errors=input_errors)
+            if not raw_manifest:
+                input_errors["split_manifest_read_failed"] = (
+                    input_errors.get("split_manifest_read_failed", 0) + 1
+                )
+                split_manifest_failures[0] += 1
+                continue
+
+            try:
+                if is_binary_axml(raw_manifest):
+                    root = parse_axml_to_etree(
+                        lambda raw=raw_manifest: BytesSliceStream(
+                            raw, max_bytes=MAX_CONFIG_FILE_BYTES
+                        ),
+                        max_stream_bytes=MAX_CONFIG_FILE_BYTES,
+                    )
+                else:
+                    root = _safe_fromstring(raw_manifest.decode("utf-8", errors="replace"))
+            except (AxmlStreamError, _UnsafeXmlError, expat.ExpatError, ValueError, RuntimeError):
+                logger.warning("[%s] 分包 manifest 解析失败：%s", self.name, manifest_view)
+                input_errors["split_manifest_parse_failed"] = (
+                    input_errors.get("split_manifest_parse_failed", 0) + 1
+                )
+                split_manifest_failures[0] += 1
+                continue
+
+            loc_prefix = "" if sid == "" else f"split[{sid}]:"
+            unconfirmed_reason = "split_arsc_missing" if split_table is None else None
+            keys.extend(
+                self._extract_manifest_meta_data(
+                    root,
+                    split_table,
+                    location_prefix=loc_prefix,
+                    unconfirmed_split_reason=unconfirmed_reason,
+                )
+            )
+        return keys
+
     def _from_manifest(
         self,
         ctx: "AnalysisContext",
         arsc_table: ResourceStringTable | None = None,
+        *,
+        input_errors: dict[str, int] | None = None,
+        extra_arsc_tables: list[ResourceStringTable] | None = None,
+        split_manifest_failures: list[int] | None = None,
     ) -> list[_ConfigKey]:
+        mdr = getattr(ctx, "main_dex_report", None)
+        if isinstance(mdr, dict) and "split_bundle" in mdr:
+            return self._from_split_manifests(
+                ctx,
+                mdr.get("split_bundle"),
+                arsc_table,
+                input_errors if input_errors is not None else {},
+                extra_arsc_tables if extra_arsc_tables is not None else [],
+                split_manifest_failures if split_manifest_failures is not None else [0],
+            )
+
         xml_text = ctx.manifest_xml
         if not xml_text or not xml_text.strip():
             logger.debug("[%s] manifest_xml 为空，跳过 meta-data 提取", self.name)
@@ -407,45 +609,20 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             logger.exception("[%s] manifest XML 解析失败", self.name)
             return []
 
-        keys: list[_ConfigKey] = []
-        # <meta-data> 可出现在 application / activity / service 等下，统一全树遍历。
-        for elem in root.iter():
-            tag = elem.tag
-            # 兼容带命名空间的 tag（理论上 meta-data 无前缀）。
-            local = tag.rsplit("}", 1)[-1] if "}" in tag else tag
-            if local != "meta-data":
-                continue
-            name = _android_attr(elem, "name")
-            if not name:
-                continue
-            value = _android_attr(elem, "value")
-            resource = _android_attr(elem, "resource")
-            display, reference, resource_type, unbound_reason = self._resolve_manifest_detail(
-                value, resource, arsc_table
-            )
-            keys.append(
-                _ConfigKey(
-                    name=name.strip(),
-                    value=display,
-                    source="manifest",
-                    location=f"meta-data[{name.strip()}]",
-                    reference=reference,
-                    resource_type=resource_type,
-                    unbound_reason=unbound_reason,
-                )
-            )
-        return keys
+        return self._extract_manifest_meta_data(root, arsc_table)
 
     @staticmethod
     def _resolve_manifest_detail(
         value: str | None,
         resource: str | None,
         arsc_table: ResourceStringTable | None = None,
-    ) -> tuple[str, bool, str | None, str | None]:
-        """解析 meta-data 的 value/resource，保留资源类型及 XML 成员未绑定原因。"""
+        *,
+        unconfirmed_split_reason: str | None = None,
+    ) -> tuple[str, bool, str | None, str | None, str | None]:
+        """解析 meta-data 的 value/resource，保留资源类型、XML 未绑定原因及别名解析失败原因。"""
         raw = value if value is not None else resource
         if raw is None:
-            return "", False, None, None
+            return "", False, None, None, None
         raw = raw.strip()
         is_resource_attr = value is None and resource is not None
         if arsc_table is not None and raw:
@@ -456,20 +633,34 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 rtype, val = resolved
                 if val.strip():
                     if rtype == "xml" and not arsc_table.xml_member_bound:
-                        return raw, True, "xml", "unbound"
-                    return val.strip(), False, rtype, None
+                        return raw, True, "xml", "unbound", None
+                    return val.strip(), False, rtype, None, None
             unbound = arsc_table.unbound_xml_reason(
                 raw, allow_bare_decimal_typed=is_resource_attr
             )
             if unbound is not None:
-                return raw, True, "xml", unbound
+                return raw, True, "xml", unbound, None
+            ref_err = arsc_table.unresolved_ref_reason(
+                raw, allow_bare_decimal_typed=is_resource_attr
+            )
+            if ref_err is not None:
+                rtype, reason = ref_err
+                return raw, True, rtype, None, reason
+        if unconfirmed_split_reason is not None and raw:
+            is_app_dec = (
+                is_resource_attr
+                and bool(_DEC_APP_RES_ID_RE.fullmatch(raw))
+                and _APP_RES_ID_MIN <= int(raw) <= _APP_RES_ID_MAX
+            )
+            if raw.startswith("@") or is_app_dec:
+                return raw, True, None, unconfirmed_split_reason, None
         if raw.startswith("@"):
-            return "@资源引用", True, None, None
+            return "@资源引用", True, None, None, None
         if is_resource_attr:
             if _DEC_APP_RES_ID_RE.fullmatch(raw) and _APP_RES_ID_MIN <= int(raw) <= _APP_RES_ID_MAX:
-                return "@资源引用", True, None, None
-            return raw, True, None, None
-        return raw, False, None, None
+                return "@资源引用", True, None, None, None
+            return raw, True, None, None, None
+        return raw, False, None, None, None
 
     @staticmethod
     def _resolve_manifest_value(
@@ -478,7 +669,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         arsc_table: ResourceStringTable | None = None,
     ) -> tuple[str, bool]:
         """解析 meta-data 的 value/resource：可解出非空字符串时返回 (字符串, False)；不可解引用返回 ("@资源引用", True)。"""
-        display, reference, _rtype, _unbound = ConfigKeysAnalyzer._resolve_manifest_detail(
+        display, reference, _rtype, _unbound, _ref_err = ConfigKeysAnalyzer._resolve_manifest_detail(
             value, resource, arsc_table
         )
         return display, reference
@@ -1012,6 +1203,29 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     "保留原引用，未回退本机路径。"
                 ),
             )
+        if ck.ref_error is not None:
+            advice = _ADVICE_SKIP if self._advice_for(ck.name, None) == _ADVICE_SKIP else _ADVICE_REVIEW
+            rtype = ck.resource_type or "resource"
+            return Lead(
+                category=LeadCategory.CONFIG_KEY,
+                value=f"{ck.name}={ck.value}",
+                subject=unknown_subject,
+                where_to_request=unknown_subject,
+                evidence_to_obtain=list(default_evidence),
+                confidence=Confidence.LOW,
+                advice=advice,
+                source_refs=[
+                    Evidence(
+                        source=ck.source,
+                        location=ck.location,
+                        snippet=_truncate(ck.value),
+                    )
+                ],
+                notes=(
+                    f"资源引用（@{rtype}）解析失败（{ck.ref_error}），"
+                    "保留原引用并记录覆盖缺口。"
+                ),
+            )
         if ck.resource_type in _NON_CREDENTIAL_GENERAL_RESOURCE_TYPES:
             advice = _ADVICE_SKIP if self._advice_for(ck.name, None) == _ADVICE_SKIP else _ADVICE_REVIEW
             return Lead(
@@ -1122,7 +1336,11 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         注意：CONFIG_KEY lead 仍照常产出 key=value（无信息损失），符合"宁标低勿误杀"。
         Finding.title 仅含键名，绝不携带原始凭据值。
         """
-        if ck.resource_type in _NON_CREDENTIAL_RESOURCE_TYPES or ck.unbound_reason is not None:
+        if (
+            ck.resource_type in _NON_CREDENTIAL_RESOURCE_TYPES
+            or ck.unbound_reason is not None
+            or ck.ref_error is not None
+        ):
             return None
         upper = ck.name.upper()
         if not is_protected_cloud and not any(tok in upper for tok in _SECRET_TOKENS):

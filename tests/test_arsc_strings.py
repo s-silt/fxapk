@@ -1030,6 +1030,131 @@ def test_broken_default_alias_preserves_locale_direct_string_evidence_and_record
     assert bc_res.meta.get("backend_credential_budget_exhausted") == 1
 
 
+def test_successful_default_alias_preserves_differing_locale_direct_credential() -> None:
+    """When default alias A->B->C->D resolves cleanly AND A has a differing locale direct value, entries MUST keep BOTH."""
+    from fxapk.analyzers.backend_credential import BackendCredentialAnalyzer
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+
+    default_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[
+            (0, 0x01, 0x7F010001, 0),  # A -> B
+            (1, 0x01, 0x7F010002, 1),  # B -> C
+            (2, 0x01, 0x7F010003, 2),  # C -> D
+            (3, 0x03, 0, 3),           # D = default credential
+        ],
+    )
+    locale_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[(0, 0x03, 1, 0)],  # A (en-GB) = distinct locale credential
+        config_locale=(b"en", b"GB"),
+    )
+    raw = _build_arsc(
+        global_strings=["SYNTH_DEFAULT_CRED_01", "SYNTH_LOCALE_CRED_02"],
+        key_strings=["aliyun_access_key_secret", "hop_b", "hop_c", "hop_d"],
+        type_strings=["string"],
+        type_chunks=[default_chunk, locale_chunk],
+    )
+    table = parse_resources_arsc(raw)
+    # Reference resolution returns the winning default alias value.
+    assert table.resolve_reference("@string/aliyun_access_key_secret") == "SYNTH_DEFAULT_CRED_01"
+    assert table.resolve_reference("@7F010000") == "SYNTH_DEFAULT_CRED_01"
+    # Scanner entries keep BOTH the resolved default alias value AND the en-GB direct string.
+    assert (0x7F010000, "aliyun_access_key_secret", "SYNTH_DEFAULT_CRED_01") in table.entries
+    assert (0x7F010000, "aliyun_access_key_secret", "SYNTH_LOCALE_CRED_02") in table.entries
+
+    ctx = FakeContext(
+        package_name="com.example.bothcred",
+        manifest_xml='<manifest package="com.example.bothcred"><application/></manifest>',
+        files={"resources.arsc": raw},
+    )
+    ck_res = ConfigKeysAnalyzer().analyze(ctx)
+    ck_vals = {lead.value for lead in ck_res.leads}
+    assert "aliyun_access_key_secret=SYNTH_DEFAULT_CRED_01" in ck_vals
+    assert "aliyun_access_key_secret=SYNTH_LOCALE_CRED_02" in ck_vals
+
+    bc_res = BackendCredentialAnalyzer().analyze(ctx)
+    bc_vals = {lead.value for lead in bc_res.leads}
+    assert any("SYNTH_DEFAULT_CRED_01" in v for v in bc_vals)
+    assert any("SYNTH_LOCALE_CRED_02" in v for v in bc_vals)
+
+
+def test_manifest_referenced_cycle_and_type_mismatch_emit_non_budget_coverage_gap() -> None:
+    """Cyclic and type-mismatched ARSC aliases referenced by manifest record arsc_ref_* + read_failed (NOT budget_exhausted) and block no_remote_config."""
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+    from fxapk.core import visibility
+
+    # Default self-cycle overrides en-GB direct string; integer cycle & int->bool mismatch also present.
+    str_default = _build_type_chunk(type_id=1, entries=[(0, 0x01, 0x7F010000, 0)])
+    str_locale = _build_type_chunk(
+        type_id=1,
+        entries=[(0, 0x03, 0, 0)],
+        config_locale=(b"en", b"GB"),
+    )
+    int_chunk = _build_type_chunk(
+        type_id=2,
+        entries=[
+            (1, 0x01, 0x7F020001, 0),  # cyc_int_a -> cyc_int_b
+            (2, 0x01, 0x7F020000, 1),  # cyc_int_b -> cyc_int_a
+            (3, 0x01, 0x7F030000, 2),  # int_to_bool -> @bool/flag
+        ],
+    )
+    bool_chunk = _build_type_chunk(type_id=3, entries=[(4, 0x12, 1, 0)])
+    raw = _build_arsc(
+        global_strings=["SYNTH_LOCALE_UNDER_CYCLE"],
+        key_strings=["str_self_cyc", "cyc_int_a", "cyc_int_b", "int_to_bool", "flag"],
+        type_strings=["string", "integer", "bool"],
+        type_chunks=[str_default, str_locale, int_chunk, bool_chunk],
+    )
+    table = parse_resources_arsc(raw)
+    assert table.resolve_reference("@string/str_self_cyc") is None
+    assert table.strings_truncated is False
+    assert table.typed_truncated is False
+    assert table.unresolved_ref_reason("@string/str_self_cyc") == ("string", "cycle")
+    assert table.unresolved_ref_reason("@integer/cyc_int_a") == ("integer", "cycle")
+    assert table.unresolved_ref_reason("@integer/int_to_bool") == ("integer", "type_mismatch")
+    assert (0x7F010000, "str_self_cyc", "SYNTH_LOCALE_UNDER_CYCLE") in table.entries
+
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.cycgap">\n'
+        "  <application>\n"
+        '    <meta-data android:name="SYNTH_STR_CYC" android:value="@string/str_self_cyc"/>\n'
+        '    <meta-data android:name="SYNTH_INT_CYC" android:value="@integer/cyc_int_a"/>\n'
+        '    <meta-data android:name="SYNTH_TYPE_BAD" android:value="@integer/int_to_bool"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    ck_res = ConfigKeysAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.cycgap",
+            manifest_xml=manifest,
+            files={"resources.arsc": raw},
+        )
+    )
+    leads = {lead.value: lead for lead in ck_res.leads}
+    assert "SYNTH_STR_CYC=@string/str_self_cyc" in leads
+    assert "cycle" in leads["SYNTH_STR_CYC=@string/str_self_cyc"].notes
+    assert "SYNTH_INT_CYC=@integer/cyc_int_a" in leads
+    assert "cycle" in leads["SYNTH_INT_CYC=@integer/cyc_int_a"].notes
+    assert "SYNTH_TYPE_BAD=@integer/int_to_bool" in leads
+    assert "type_mismatch" in leads["SYNTH_TYPE_BAD=@integer/int_to_bool"].notes
+
+    # Must NOT be conflated with budget_exhausted; must emit arsc_ref_* + config_keys_read_failed -> VIS_PARTIAL.
+    assert "config_keys_budget_exhausted" not in ck_res.meta
+    errs = ck_res.meta.get("config_keys_input_errors", {})
+    assert errs.get("arsc_ref_cycle") == 2
+    assert errs.get("arsc_ref_type_mismatch") == 1
+    assert ck_res.meta.get("config_keys_read_failed") == 3
+
+    vis = visibility.assess(
+        {"meta": {**ck_res.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+    assert "no_remote_config" in vis.get("blocked_claims", [])
+
+
 def test_xml_path_binding_caches_duplicate_paths_and_enforces_work_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

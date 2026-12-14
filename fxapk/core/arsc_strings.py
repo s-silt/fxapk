@@ -115,6 +115,9 @@ class ResourceStringTable:
     typed_type_by_id: dict[int, str] = field(default_factory=dict)
     unbound_xml_by_id: dict[int, str] = field(default_factory=dict)
     unbound_xml_by_key: dict[str, str] = field(default_factory=dict)
+    unresolved_ref_by_id: dict[int, str] = field(default_factory=dict)
+    unresolved_ref_type_by_id: dict[int, str] = field(default_factory=dict)
+    unresolved_ref_by_key: dict[tuple[str, str], str] = field(default_factory=dict)
     xml_member_bound: bool = False
     strings_truncated: bool = False
     typed_truncated: bool = False
@@ -227,6 +230,46 @@ class ResourceStringTable:
             rid = int(cleaned)
             if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
                 return self.unbound_xml_by_id.get(rid)
+        return None
+
+    def unresolved_ref_reason(
+        self,
+        raw_value: str,
+        *,
+        allow_bare_decimal_typed: bool = False,
+    ) -> tuple[str, str] | None:
+        """Return ``(resource_type, reason)`` if ``raw_value`` targets an alias that failed resolution."""
+        if not isinstance(raw_value, str):
+            return None
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+
+        m_ref = _AT_TYPED_REF_RE.fullmatch(cleaned)
+        if m_ref is not None:
+            rtype, name = m_ref.group(1), m_ref.group(2)
+            reason = self.unresolved_ref_by_key.get((rtype, name))
+            return (rtype, reason) if reason is not None else None
+
+        m_hex = _AT_HEX_ID_RE.fullmatch(cleaned)
+        if m_hex is not None:
+            rid = int(m_hex.group(1), 16)
+            if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
+                reason = self.unresolved_ref_by_id.get(rid)
+                if reason is not None:
+                    return (self.unresolved_ref_type_by_id.get(rid, "typed"), reason)
+            return None
+
+        if _DEC_ID_RE.fullmatch(cleaned):
+            rid = int(cleaned)
+            if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
+                reason = self.unresolved_ref_by_id.get(rid)
+                if reason is not None:
+                    rtype = self.unresolved_ref_type_by_id.get(rid, "typed")
+                    if rtype == "string" or allow_bare_decimal_typed:
+                        return (rtype, reason)
+            return None
+
         return None
 
 
@@ -627,17 +670,21 @@ def _resolve_string_alias_graph(
 ) -> tuple[
     dict[int, tuple[tuple[int, int, int], str, str]],
     dict[int, tuple[tuple[int, int, int], str, str]],
+    dict[int, tuple[tuple[int, int, int], str, str]],
 ]:
     """Resolve acyclic string aliases via O(V) memoized iterative traversal under hop & step caps.
 
-    Returns ``(resolved_ref_by_id, preserved_direct_only_by_id)``:
+    Returns ``(resolved_ref_by_id, direct_scan_by_id, unresolved_str_aliases)``:
     - ``resolved_ref_by_id`` backs reference lookups (``by_id`` / ``by_name``); a winning default
       alias that fails to resolve never falls back to a lower-priority locale value.
-    - ``preserved_direct_only_by_id`` retains any direct (e.g. locale) string whose ID was popped
-      from ``resolved_ref_by_id`` so analyzer scanning via ``entries`` never loses direct evidence.
+    - ``direct_scan_by_id`` preserves all pre-alias direct strings (including locale variants) so
+      analyzer scanning via ``entries`` sees BOTH default alias values AND differing locale strings.
+    - ``unresolved_str_aliases`` records ``res_id -> (prio, key_name, reason)`` for failed winning
+      aliases (``cycle`` / ``missing`` / ``hop_cap`` / ``step_cap``).
     """
     resolved_ref_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = dict(best_by_id)
-    preserved_direct_only_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = {}
+    direct_scan_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = dict(best_by_id)
+    unresolved_str_aliases: dict[int, tuple[tuple[int, int, int], str, str]] = {}
 
     # memo[node] = (status, value, hops_to_direct)
     # status in {"ok", "cycle", "missing", "hop_cap", "step_cap"}
@@ -714,11 +761,12 @@ def _resolve_string_alias_graph(
                 strings_truncated_flag[0] = True
                 break
             resolved_ref_by_id[res_id] = (alias[0], alias[1], resolved_val)
-        elif direct is not None:
-            resolved_ref_by_id.pop(res_id, None)
-            preserved_direct_only_by_id[res_id] = direct
+        else:
+            if direct is not None:
+                resolved_ref_by_id.pop(res_id, None)
+            unresolved_str_aliases[res_id] = (alias[0], alias[1], status)
 
-    return resolved_ref_by_id, preserved_direct_only_by_id
+    return resolved_ref_by_id, direct_scan_by_id, unresolved_str_aliases
 
 
 def _resolve_typed_alias_graph(
@@ -728,13 +776,15 @@ def _resolve_typed_alias_graph(
     typed_truncated_flag: list[bool],
 ) -> tuple[
     dict[int, tuple[tuple[int, int, int], str, str, str]],
-    dict[int, tuple[tuple[int, int, int], str]],
+    dict[int, tuple[tuple[int, int, int], str, str]],
+    dict[int, tuple[tuple[int, int, int], str, str, str]],
 ]:
     """Resolve acyclic typed scalar/xml aliases via O(V) memoized iterative traversal under hop & step caps."""
     resolved_typed_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = dict(
         typed_best_by_id
     )
-    unresolved_xml_aliases: dict[int, tuple[tuple[int, int, int], str]] = {}
+    unresolved_xml_aliases: dict[int, tuple[tuple[int, int, int], str, str]] = {}
+    unresolved_typed_aliases: dict[int, tuple[tuple[int, int, int], str, str, str]] = {}
 
     # memo[(type_low, node)] = (status, value, hops_to_direct)
     memo: dict[tuple[str, int], tuple[str, str | None, int]] = {}
@@ -838,9 +888,11 @@ def _resolve_typed_alias_graph(
             if direct is not None:
                 resolved_typed_by_id.pop(res_id, None)
             if type_low == "xml":
-                unresolved_xml_aliases[res_id] = (prio, key_name)
+                unresolved_xml_aliases[res_id] = (prio, key_name, status)
+            else:
+                unresolved_typed_aliases[res_id] = (prio, type_low, key_name, status)
 
-    return resolved_typed_by_id, unresolved_xml_aliases
+    return resolved_typed_by_id, unresolved_xml_aliases, unresolved_typed_aliases
 
 
 def parse_arsc_strings(
@@ -953,10 +1005,10 @@ def parse_arsc_strings(
                 dense_overflow_flag=dense_overflow_flag,
             )
 
-        best_by_id, preserved_direct_only_by_id = _resolve_string_alias_graph(
+        best_by_id, direct_scan_by_id, unresolved_str_aliases = _resolve_string_alias_graph(
             best_by_id, alias_by_id, strings_truncated_flag
         )
-        typed_best_by_id, unresolved_xml_aliases = _resolve_typed_alias_graph(
+        typed_best_by_id, unresolved_xml_aliases, unresolved_typed_aliases = _resolve_typed_alias_graph(
             typed_best_by_id, typed_alias_by_id, best_by_id, typed_truncated_flag
         )
 
@@ -975,21 +1027,45 @@ def parse_arsc_strings(
         by_id: dict[int, tuple[str, str]] = {}
         by_name: dict[str, str] = {}
         by_name_prio: dict[str, tuple[int, int, int]] = {}
-        entries_by_id: dict[int, tuple[str, str]] = {}
-        for res_id in sorted(best_by_id):
-            prio, key_name, val = best_by_id[res_id]
-            by_id[res_id] = (key_name, val)
-            entries_by_id[res_id] = (key_name, val)
+        unresolved_ref_by_id: dict[int, str] = {}
+        unresolved_ref_type_by_id: dict[int, str] = {}
+        unresolved_ref_by_key: dict[tuple[str, str], str] = {}
+
+        # Separate reference index (by_id/by_name) from scanner entries:
+        # entries keeps BOTH the winning resolved alias value AND any differing direct (e.g. locale) string.
+        entries_seen: set[tuple[int, str, str]] = set()
+        entries_list: list[tuple[int, str, str]] = []
+        all_string_ids = sorted(set(best_by_id) | set(direct_scan_by_id))
+        for res_id in all_string_ids:
+            resolved_entry = best_by_id.get(res_id)
+            if resolved_entry is not None:
+                prio, key_name, val = resolved_entry
+                by_id[res_id] = (key_name, val)
+                tup = (res_id, key_name, val)
+                if tup not in entries_seen:
+                    entries_seen.add(tup)
+                    entries_list.append(tup)
+                prev_prio = by_name_prio.get(key_name)
+                if prev_prio is None or prio < prev_prio:
+                    by_name[key_name] = val
+                    by_name_prio[key_name] = prio
+            direct_entry = direct_scan_by_id.get(res_id)
+            if direct_entry is not None:
+                _dprio, d_key, d_val = direct_entry
+                dtup = (res_id, d_key, d_val)
+                if dtup not in entries_seen:
+                    entries_seen.add(dtup)
+                    entries_list.append(dtup)
+
+        for res_id in sorted(unresolved_str_aliases):
+            prio, key_name, reason = unresolved_str_aliases[res_id]
+            unresolved_ref_by_id[res_id] = reason
+            unresolved_ref_type_by_id[res_id] = "string"
             prev_prio = by_name_prio.get(key_name)
             if prev_prio is None or prio < prev_prio:
-                by_name[key_name] = val
+                by_name.pop(key_name, None)
+                unresolved_ref_by_key[("string", key_name)] = reason
                 by_name_prio[key_name] = prio
-        for res_id, (_prio, key_name, val) in preserved_direct_only_by_id.items():
-            if res_id not in entries_by_id:
-                entries_by_id[res_id] = (key_name, val)
-        entries_list: list[tuple[int, str, str]] = [
-            (res_id, key_name, val) for res_id, (key_name, val) in sorted(entries_by_id.items())
-        ]
 
         typed_by_id: dict[int, str] = {}
         typed_by_key: dict[tuple[str, str], str] = {}
@@ -1041,13 +1117,23 @@ def parse_arsc_strings(
                     unbound_xml_by_key.pop(key_name, None)
                 typed_key_prio[tkey] = prio
         for res_id in sorted(unresolved_xml_aliases):
-            prio, key_name = unresolved_xml_aliases[res_id]
+            prio, key_name, _status = unresolved_xml_aliases[res_id]
             unbound_xml_by_id[res_id] = "unresolved_alias"
             tkey = ("xml", key_name)
             prev_tprio = typed_key_prio.get(tkey)
             if prev_tprio is None or prio < prev_tprio:
                 typed_by_key.pop(tkey, None)
                 unbound_xml_by_key[key_name] = "unresolved_alias"
+                typed_key_prio[tkey] = prio
+        for res_id in sorted(unresolved_typed_aliases):
+            prio, type_low, key_name, reason = unresolved_typed_aliases[res_id]
+            unresolved_ref_by_id[res_id] = reason
+            unresolved_ref_type_by_id[res_id] = type_low
+            tkey = (type_low, key_name)
+            prev_tprio = typed_key_prio.get(tkey)
+            if prev_tprio is None or prio < prev_tprio:
+                typed_by_key.pop(tkey, None)
+                unresolved_ref_by_key[tkey] = reason
                 typed_key_prio[tkey] = prio
 
         strings_truncated = bool(strings_truncated_flag[0] or str_budget.exhausted)
@@ -1059,6 +1145,7 @@ def parse_arsc_strings(
             and not entries_list
             and not typed_by_id
             and not unbound_xml_by_id
+            and not unresolved_ref_by_id
             and not strings_truncated
             and not typed_truncated
             and not dense_id_overflow
@@ -1074,6 +1161,9 @@ def parse_arsc_strings(
             typed_type_by_id=typed_type_by_id,
             unbound_xml_by_id=unbound_xml_by_id,
             unbound_xml_by_key=unbound_xml_by_key,
+            unresolved_ref_by_id=unresolved_ref_by_id,
+            unresolved_ref_type_by_id=unresolved_ref_type_by_id,
+            unresolved_ref_by_key=unresolved_ref_by_key,
             xml_member_bound=xml_member_bound,
             strings_truncated=strings_truncated,
             typed_truncated=typed_truncated,
@@ -1398,6 +1488,9 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
         typed_type_by_id = dict(arsc_table.typed_type_by_id)
         unbound_xml_by_id = dict(arsc_table.unbound_xml_by_id)
         unbound_xml_by_key = dict(arsc_table.unbound_xml_by_key)
+        unresolved_ref_by_id = dict(arsc_table.unresolved_ref_by_id)
+        unresolved_ref_type_by_id = dict(arsc_table.unresolved_ref_type_by_id)
+        unresolved_ref_by_key = dict(arsc_table.unresolved_ref_by_key)
 
         if xml_paths:
             xml_total = 0
@@ -1411,7 +1504,7 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                     continue
                 xml_total += len(raw)
                 for key_name, val in parse_strings_xml_bytes(raw):
-                    if key_name not in by_name:
+                    if key_name not in by_name and ("string", key_name) not in unresolved_ref_by_key:
                         by_name[key_name] = val
 
         table = (
@@ -1424,6 +1517,9 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 typed_type_by_id=typed_type_by_id,
                 unbound_xml_by_id=unbound_xml_by_id,
                 unbound_xml_by_key=unbound_xml_by_key,
+                unresolved_ref_by_id=unresolved_ref_by_id,
+                unresolved_ref_type_by_id=unresolved_ref_type_by_id,
+                unresolved_ref_by_key=unresolved_ref_by_key,
                 xml_member_bound=arsc_table.xml_member_bound,
                 strings_truncated=arsc_table.strings_truncated,
                 typed_truncated=arsc_table.typed_truncated,
@@ -1436,6 +1532,7 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 or typed_by_id
                 or typed_by_key
                 or unbound_xml_by_id
+                or unresolved_ref_by_id
                 or arsc_table.strings_truncated
                 or arsc_table.typed_truncated
                 or arsc_table.dense_id_overflow

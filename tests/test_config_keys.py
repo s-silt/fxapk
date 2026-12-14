@@ -854,72 +854,170 @@ def test_unbound_cloud_xml_preserved_and_non_cloud_sdk_xml_bool_downgraded() -> 
 
 
 def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Via the real split APK loader, base resources.arsc XML refs may ONLY bind members inside base.apk, never another split."""
+    """Via the real dual-split APK loader (unmodified merged manifest), each split resolves XML strictly against its own ARSC and members."""
     import hashlib
+    import io
+    import struct
+    import zipfile
 
     from fxapk.core import apk, visibility
+    from fxapk.core.axml_stream import AXML_NO_INDEX
     from fxapk.core.models import AnalysisConfig
     from fxapk.core.snapshot import SnapshotContext
     from tests.test_arsc_strings import _build_arsc, _build_type_chunk
-    from tests.test_split_apk_bundle import FIXTURES, SIGNER, SPLIT_HASHES
+    from tests.test_axml_stream import (
+        _build_string_pool as _build_axml_pool,
+        _chunk as _axml_chunk,
+        _end_elem,
+        _ns_chunk,
+        _start_elem,
+        _wrap_axml,
+    )
+    from tests.test_sideload_m1_trust_gate import _make_key_and_cert, _sign_zip_v2_v3
 
-    monkeypatch.setattr(apk.tools, "resolve_apksigner", lambda: (["fake-apksigner"], {}))
-
-    def _fake_verify(args: list[str], **kwargs: object) -> apk.proctree.OwnedRun:
-        valid = hashlib.sha256(Path(args[-1]).read_bytes()).hexdigest() in SPLIT_HASHES.values()
-        v3 = "--max-sdk-version" not in args
-        stdout = (
-            "Verified using v2 scheme (APK Signature Scheme v2): true\n"
-            f"Verified using v3 scheme (APK Signature Scheme v3): {str(v3).lower()}\n"
-            f"Number of signers: 1\nSigner #1 certificate SHA-256 digest: {SIGNER}\n"
+    def _build_split_axml(split_name: str | None, meta_refs: list[tuple[str, int]]) -> bytes:
+        strings = [
+            "versionCode",
+            "name",
+            "value",
+            "resource",
+            "http://schemas.android.com/apk/res/android",
+            "android",
+            "manifest",
+            "package",
+            "com.example.splitcfg",
+            "split",
+            split_name or "",
+            "application",
+            "meta-data",
+        ]
+        meta_indices: list[tuple[int, int]] = []
+        for mname, mres in meta_refs:
+            idx = len(strings)
+            strings.append(mname)
+            meta_indices.append((idx, mres))
+        sp = _build_axml_pool(strings)
+        res_map = _axml_chunk(
+            0x0180,
+            b"",
+            struct.pack("<IIII", 0x0101021B, 0x01010003, 0x01010024, 0x01010025),
         )
-        return apk.proctree.OwnedRun(0 if valid else 1, stdout, "", False, True, True, False, ())
+        m_attrs: list[tuple[int, int, int, int, int]] = [
+            (AXML_NO_INDEX, 7, 8, 0x03, 8),
+            (4, 0, AXML_NO_INDEX, 0x10, 1),
+        ]
+        if split_name:
+            m_attrs.append((AXML_NO_INDEX, 9, 10, 0x03, 10))
+        body = bytearray()
+        body.extend(sp)
+        body.extend(res_map)
+        body.extend(_ns_chunk(0x0100, 5, 4))
+        body.extend(_start_elem(6, m_attrs))
+        body.extend(_start_elem(11, []))
+        for name_idx, res_id in meta_indices:
+            body.extend(
+                _start_elem(
+                    12,
+                    [
+                        (4, 1, name_idx, 0x03, name_idx),
+                        (4, 3, AXML_NO_INDEX, 0x01, res_id),
+                    ],
+                )
+            )
+            body.extend(_end_elem(12))
+        body.extend(_end_elem(11))
+        body.extend(_end_elem(6))
+        body.extend(_ns_chunk(0x0101, 5, 4))
+        return _wrap_axml(bytes(body))
 
-    monkeypatch.setattr(apk.proctree, "run_owned", _fake_verify)
+    def _signed_split_apk(files: dict[str, bytes], key: object, cert_der: bytes) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, fdata in files.items():
+                zf.writestr(fname, fdata)
+        return _sign_zip_v2_v3(buf.getvalue(), key, cert_der, include_v2=True, include_v3=False)
 
-    ctx = apk.load_apk(str(FIXTURES / "fixture.xapk"), AnalysisConfig(online=False))
-    assert isinstance(ctx, SnapshotContext)
-    # Merged file list contains assets/fixture.txt (from assets.apk) and AndroidManifest.xml (from base.apk).
-    assert "assets/fixture.txt" in ctx.list_files()
-    assert "AndroidManifest.xml" in ctx.list_files()
-    file_sources = (ctx.main_dex_report or {})["split_bundle"]["file_sources"]
-    assert file_sources["resources.arsc"]["split_sha256"] == file_sources["AndroidManifest.xml"]["split_sha256"]
-    assert file_sources["resources.arsc"]["split_sha256"] != file_sources["assets/fixture.txt"]["split_sha256"]
+    key, cert_der, _ = _make_key_and_cert(kind="rsa")
+    cert_sha256 = hashlib.sha256(cert_der).hexdigest()
 
-    raw_arsc = _build_arsc(
-        global_strings=["AndroidManifest.xml", "assets/fixture.txt"],
-        key_strings=["base_xml", "cross_split_xml"],
+    # Base defines 0x7F010000 -> res/xml/base_cfg.xml (present in base.apk).
+    base_arsc = _build_arsc(
+        global_strings=["res/xml/base_cfg.xml"],
+        key_strings=["base_xml"],
+        type_strings=["xml"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])],
+    )
+    # Feature defines SAME ID 0x7F010000 -> res/xml/feat_cfg.xml (present in feature.apk)
+    # AND 0x7F010001 -> res/xml/base_cfg.xml (present ONLY in base.apk, NOT in feature.apk!).
+    feat_arsc = _build_arsc(
+        global_strings=["res/xml/feat_cfg.xml", "res/xml/base_cfg.xml"],
+        key_strings=["feat_xml", "cross_base_xml"],
         type_strings=["xml"],
         type_chunks=[
             _build_type_chunk(
                 type_id=1,
                 entries=[
-                    (0, 0x03, 0, 0),  # 0x7F010000 -> member owned by base.apk
-                    (1, 0x03, 1, 1),  # 0x7F010001 -> member owned ONLY by assets.apk
+                    (0, 0x03, 0, 0),  # 0x7F010000 -> res/xml/feat_cfg.xml
+                    (1, 0x03, 1, 1),  # 0x7F010001 -> res/xml/base_cfg.xml (cross-split!)
                 ],
             )
         ],
     )
-    ctx._files["resources.arsc"] = raw_arsc
-    assert ctx.declared_sizes is not None
-    ctx.declared_sizes["resources.arsc"] = len(raw_arsc)
-    ctx.manifest_xml = (
-        '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.wavezero.fixture">\n'
-        "  <application>\n"
-        '    <meta-data android:name="BASE_XML_REF" android:resource="@xml/base_xml"/>\n'
-        '    <meta-data android:name="SPLIT_XML_REF" android:resource="@xml/cross_split_xml"/>\n'
-        "  </application>\n"
-        "</manifest>\n"
+
+    base_apk = _signed_split_apk(
+        {
+            "AndroidManifest.xml": _build_split_axml(None, [("BASE_XML", 0x7F010000)]),
+            "resources.arsc": base_arsc,
+            "res/xml/base_cfg.xml": b"<base/>",
+        },
+        key,
+        cert_der,
     )
+    feat_apk = _signed_split_apk(
+        {
+            "AndroidManifest.xml": _build_split_axml(
+                "feature",
+                [("FEAT_OWN_XML", 0x7F010000), ("FEAT_CROSS_XML", 0x7F010001)],
+            ),
+            "resources.arsc": feat_arsc,
+            "res/xml/feat_cfg.xml": b"<feat/>",
+        },
+        key,
+        cert_der,
+    )
+    bundle_path = tmp_path / "dual_split_cfg.xapk"
+    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("base.apk", base_apk)
+        zout.writestr("feature.apk", feat_apk)
+
+    monkeypatch.setattr(apk.tools, "resolve_apksigner", lambda: (["fake-apksigner"], {}))
+
+    def _fake_verify(args: list[str], **kwargs: object) -> apk.proctree.OwnedRun:
+        stdout = (
+            "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+            "Verified using v3 scheme (APK Signature Scheme v3): false\n"
+            f"Number of signers: 1\nSigner #1 certificate SHA-256 digest: {cert_sha256}\n"
+        )
+        return apk.proctree.OwnedRun(0, stdout, "", False, True, True, False, ())
+
+    monkeypatch.setattr(apk.proctree, "run_owned", _fake_verify)
+
+    ctx = apk.load_apk(str(bundle_path), AnalysisConfig(online=False))
+    assert isinstance(ctx, SnapshotContext)
+    # Do NOT mutate ctx.manifest_xml or ctx._files — exercise the real loaded split bundle directly!
     result = _analyzer().analyze(ctx)
     leads = _leads_by_value(result)
 
-    assert "BASE_XML_REF=AndroidManifest.xml" in leads
-    assert "SPLIT_XML_REF=@xml/cross_split_xml" in leads
-    assert "missing" in leads["SPLIT_XML_REF=@xml/cross_split_xml"].notes
+    assert "BASE_XML=res/xml/base_cfg.xml" in leads
+    # Feature's @7F010000 resolves to feature's OWN XML, NEVER base's res/xml/base_cfg.xml!
+    assert "FEAT_OWN_XML=res/xml/feat_cfg.xml" in leads
+    assert "FEAT_OWN_XML=res/xml/base_cfg.xml" not in leads
+    # Feature's @7F010001 targets res/xml/base_cfg.xml (only in base.apk) -> stays unbound missing!
+    assert "FEAT_CROSS_XML=@7F010001" in leads
+    assert "missing" in leads["FEAT_CROSS_XML=@7F010001"].notes
     assert result.meta.get("config_keys_read_failed") == 1
     assert result.meta.get("config_keys_input_errors", {}).get("arsc_xml_unbound_missing") == 1
     vis = visibility.assess(
@@ -931,12 +1029,17 @@ def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
     # Missing split provenance fails closed with split_source_unknown.
     ctx_no_src = FakeContext(
         package_name="com.example.nosrc",
-        manifest_xml=ctx.manifest_xml,
-        files={"resources.arsc": raw_arsc, "AndroidManifest.xml": b"<base/>"},
+        manifest_xml=(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.nosrc">\n'
+            '  <application><meta-data android:name="BASE_XML_REF" android:resource="@xml/base_xml"/></application>\n'
+            "</manifest>\n"
+        ),
+        files={"resources.arsc": base_arsc, "res/xml/base_cfg.xml": b"<base/>"},
     )
     setattr(ctx_no_src, "main_dex_report", {"split_bundle": {"input_kind": "xapk"}})
     res_no_src = _analyzer().analyze(ctx_no_src)
     leads_no_src = _leads_by_value(res_no_src)
     assert "BASE_XML_REF=@xml/base_xml" in leads_no_src
     assert "split_source_unknown" in leads_no_src["BASE_XML_REF=@xml/base_xml"].notes
-    assert res_no_src.meta.get("config_keys_read_failed") == 2
+    assert res_no_src.meta.get("config_keys_read_failed") == 1
