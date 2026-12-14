@@ -867,8 +867,8 @@ def test_pipeline_default_hermes_auto_intake_and_online_suppression(
     bundle_v90 = _build_hbc(
         version=90,
         strings=(
-            ("https://api.example.test/v1/order", False, False),
-            ("wss://ws.example.test/push", False, False),
+            ("https://api.example.test/v1/order?channel=app&q=中文#frag", True, False),
+            ("wss://ws.example.test/push?token=syn_tok", False, False),
             ("CodePush", False, False),
             ("立即充值", True, False),
             ("钱包提现", True, False),
@@ -938,8 +938,8 @@ def test_pipeline_default_hermes_auto_intake_and_online_suppression(
     assert hermes_meta["status"] == "ok"
     assert hermes_meta["provenance"] == "derived-hermes"
     assert hermes_meta["host_only"] is True
-    assert hermes_meta["endpoint_projection"] == "sanitized_url_no_query"
-    assert hermes_meta["query_stripped"] is True
+    assert hermes_meta["endpoint_projection"] == "full_url"
+    assert hermes_meta["query_stripped"] is False
     assert hermes_meta["runtime_observed"] is False
     assert hermes_meta["closure_evidence"] is False
     assert hermes_meta["bytecode_versions"] == [90]
@@ -947,6 +947,15 @@ def test_pipeline_default_hermes_auto_intake_and_online_suppression(
     assert hermes_meta["endpoint_candidate_count"] == 4
     assert {"CodePush", "立即充值", "钱包提现"} <= set(hermes_meta["feature_candidates"])
     assert hermes_present(hermes_meta) is True
+
+    # Digest projection remains counts + allowlisted coverage_gaps only (never raw URLs/queries!)
+    from fxapk.report import json as report_json
+
+    digest = build_digest(report_json.to_dict(report))
+    digest_hermes_json = json.dumps(digest["hermes_analysis"], ensure_ascii=False)
+    assert "channel=app" not in digest_hermes_json
+    assert "syn_tok" not in digest_hermes_json
+    assert "api.example.test" not in digest_hermes_json
 
     # Coverage lattice join via visibility.with_hermes_coverage
     assert report.meta["visibility"]["supplemental"]["hermes"] == {"visibility": "complete"}
@@ -957,16 +966,22 @@ def test_pipeline_default_hermes_auto_intake_and_online_suppression(
         "json_pointer": "/meta/hermes_analysis/inspected_members/0/status",
     } in report.meta["decode_provenance"]
 
-    # Endpoints emitted with non-direct derived-hermes evidence
+    # Endpoints emitted with full URL + companion domain/ip non-direct derived-hermes evidence
     by_val = {ep.value: ep for ep in report.endpoints}
-    assert "https://api.example.test/v1/order" in by_val
-    assert "wss://ws.example.test/push" in by_val
+    assert "https://api.example.test/v1/order?channel=app&q=中文" in by_val
+    assert "wss://ws.example.test/push?token=syn_tok" in by_val
+    assert "api.example.test" in by_val and by_val["api.example.test"].kind == "domain"
+    assert "ws.example.test" in by_val and by_val["ws.example.test"].kind == "domain"
     assert "host-only.example.test" in by_val
     assert "198.51.100.77" in by_val
-    # URL hosts are not duplicated as bare domain endpoints
-    assert "api.example.test" not in by_val
 
-    for val in ("https://api.example.test/v1/order", "host-only.example.test", "198.51.100.77"):
+    for val in (
+        "https://api.example.test/v1/order?channel=app&q=中文",
+        "api.example.test",
+        "ws.example.test",
+        "host-only.example.test",
+        "198.51.100.77",
+    ):
         ep = by_val[val]
         ev = ep.evidences[0]
         assert ev.source == "derived-hermes"
@@ -979,8 +994,8 @@ def test_pipeline_default_hermes_auto_intake_and_online_suppression(
         assert evaluate_evidence(ev, "closure_candidate").state == "review"
         assert evaluate_evidence(ev, "lead_priority").state == "review"
 
-    # Domain/IP leads derived solely from derived-hermes stay review/LOW/non-C2
-    for val in ("host-only.example.test", "198.51.100.77"):
+    # Companion & host-only Domain/IP leads derived solely from derived-hermes stay review/LOW/non-C2
+    for val in ("api.example.test", "ws.example.test", "host-only.example.test", "198.51.100.77"):
         lead = next(item for item in report.leads if item.value == val)
         assert lead.advice == ADVICE_REVIEW
         assert lead.confidence is Confidence.LOW
@@ -1714,6 +1729,10 @@ def test_pipeline_hermes_dedup_provenance_oversize_ipv6_and_strict_validator(
     for priv_url in ("https://[fd00::2]/hello", "https://[fe80::1]/ping", "https://[::ffff:10.0.0.5]/local"):
         assert priv_url in by_val
         assert by_val[priv_url].is_private is True
+    for priv_ip in ("fd00::2", "fe80::1", "::ffff:10.0.0.5"):
+        assert priv_ip in by_val
+        assert by_val[priv_ip].kind == "ip"
+        assert by_val[priv_ip].is_private is True
     assert hermes_analysis._is_private_host("fd00::2") is True
     assert hermes_analysis._is_private_host("fe80::1") is True
     assert hermes_analysis._is_private_host("::1") is True
@@ -1738,7 +1757,8 @@ def test_pipeline_hermes_dedup_provenance_oversize_ipv6_and_strict_validator(
     assert rep_over.meta["hermes_analysis"]["skipped_members"] == [RN_BUNDLE]
     assert rep_over.meta["visibility"]["supplemental"]["hermes"] == {"visibility": "failed"}
 
-    # Finding 7: hermes_analysis._validate_rich_result rejects phantom members, query URLs, and count mismatches.
+    # Finding 7 + PR-R2: hermes_analysis._validate_rich_result accepts full query/Unicode URLs,
+    # and rejects phantom members, fragments, control/bidi/surrogate/whitespace chars, userinfo, and count mismatches.
     valid_payload = {
         "status": "ok",
         "coverage_gap": None,
@@ -1758,14 +1778,20 @@ def test_pipeline_hermes_dedup_provenance_oversize_ipv6_and_strict_validator(
         "skipped_members": [],
         "endpoint_candidates": ["api.example.test"],
         "host_candidates": [{"host": "api.example.test", "member": RN_BUNDLE}],
-        "url_candidates": [{"url": "https://api.example.test/v1", "host": "api.example.test", "member": RN_BUNDLE}],
+        "url_candidates": [{"url": "https://api.example.test/v1?q=中文&k=1", "host": "api.example.test", "member": RN_BUNDLE}],
         "feature_candidates": [],
     }
     assert hermes_analysis._validate_rich_result(valid_payload) is not None
     for spoof in (
         {"url_candidates": [{"url": "https://api.example.test/v1", "host": "api.example.test", "member": "assets/ghost.hbc"}]},
         {"host_candidates": [{"host": "api.example.test", "member": "assets/ghost.hbc"}]},
-        {"url_candidates": [{"url": "https://api.example.test/v1?access_token=synthetic", "host": "api.example.test", "member": RN_BUNDLE}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1#frag", "host": "api.example.test", "member": RN_BUNDLE}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1?q=bad\x81ctrl", "host": "api.example.test", "member": RN_BUNDLE}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1?q=bad\u202eexe", "host": "api.example.test", "member": RN_BUNDLE}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1?q=\ud800", "host": "api.example.test", "member": RN_BUNDLE}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1?q=has space", "host": "api.example.test", "member": RN_BUNDLE}]},
+        {"url_candidates": [{"url": "https://u:p@api.example.test/v1", "host": "api.example.test", "member": RN_BUNDLE}]},
+        {"url_candidates": [{"url": "https://other.example.test/v1", "host": "api.example.test", "member": RN_BUNDLE}]},
         {"member_results": [{**valid_payload["member_results"][0], "url_count": 0}]},
         {"coverage_gaps": ["url_candidates_truncated"]},
     ):
@@ -2527,10 +2553,14 @@ def test_pr392_pipeline_preserves_standalone_trailing_path_punctuation_and_peels
         strings=(
             ("https://api.example.test/v1/files/report.", False, False),
             ("https://api.example.test/v1/files/report;v=1!", False, False),
+            ("https://api.example.test/v1/search?q=1!", False, False),
             ("(https://api.example.test/v1/info)", False, False),
             ("See (https://api.example.test/v1/nested).", False, False),
+            ("See (https://api.example.test/v1/query?k=1).", False, False),
             ("<https://api.example.test/v1/angle>", False, False),
+            ("<https://api.example.test/v1/angle?k=2>", False, False),
             ("Visit https://api.example.test/v1/prose. Next", False, False),
+            ("Visit https://api.example.test/v1/prose?k=3. Next", False, False),
         ),
     )
     apk = _make_zip(tmp_path / "punct.apk", [(RN_BUNDLE, bundle, None)])
@@ -2550,23 +2580,29 @@ def test_pr392_pipeline_preserves_standalone_trailing_path_punctuation_and_peels
     assert "https://api.example.test/v1/files/report." in url_values
     assert "https://api.example.test/v1/files/report" not in url_values
     assert "https://api.example.test/v1/files/report;v=1!" in url_values
+    assert "https://api.example.test/v1/search?q=1!" in url_values
     assert "https://api.example.test/v1/info" in url_values
     assert "https://api.example.test/v1/nested" in url_values
+    assert "https://api.example.test/v1/query?k=1" in url_values
     assert "https://api.example.test/v1/angle" in url_values
+    assert "https://api.example.test/v1/angle?k=2" in url_values
     assert "https://api.example.test/v1/prose" in url_values
+    assert "https://api.example.test/v1/prose?k=3" in url_values
 
 
 def test_pr392_pipeline_splits_query_before_template_and_ascii_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PR #392 Finding 3: ?query/#fragment templates/non-ASCII do not drop fixed endpoints; path/host templates still rejected."""
+    """PR-R2: full ?query with Unicode/%XX is preserved (stripping only #frag); templates/printf in path or query are rejected."""
     from fxapk.core import pipeline
 
     bundle = _build_hbc(
         version=90,
         strings=(
             ("https://api.example.test/v1/callback?code=${code}", False, False),
+            ("https://api.example.test/v1/printf?id=%08x&n=%02d&s=%1$s", False, False),
             ("https://api.example.test/v1/search?q=中文#frag", True, False),
+            ("https://api.example.test/v1/pct?q=%E4%B8%AD%E6%96%87&msg=hello%20a#top", False, False),
             ("https://api.example.test/v1/${ver}/cb", False, False),
             ("https://${host}.example.test/v1/cb", False, False),
         ),
@@ -2586,22 +2622,25 @@ def test_pr392_pipeline_splits_query_before_template_and_ascii_validation(
     report = pipeline.run(ctx, AnalysisConfig(online=False, out_dir=str(tmp_path / "out")))
     url_values = {ep.value for ep in report.endpoints if ep.kind == "url"}
     assert url_values == {
-        "https://api.example.test/v1/callback",
-        "https://api.example.test/v1/search",
+        "https://api.example.test/v1/search?q=中文",
+        "https://api.example.test/v1/pct?q=%E4%B8%AD%E6%96%87&msg=hello%20a",
     }
+    assert any(ep.kind == "domain" and ep.value == "api.example.test" for ep in report.endpoints)
+    assert any(lead.value == "api.example.test" and lead.advice == ADVICE_REVIEW for lead in report.leads)
 
 
 def test_pr392_pipeline_unconditionally_redacts_short_credential_path_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """PR #392 Finding 5: short values after recognized credential path prefixes are unconditionally redacted."""
+    """PR-R2: static HBC business paths stay verbatim in local report.json while digest stays redacted."""
     from fxapk.core import pipeline
+    from fxapk.report import json as report_json
 
     bundle = _build_hbc(
         version=90,
         strings=(
             ("https://api.example.test/v1/password/abc12", False, False),
-            ("https://api.example.test/v1/token/x9", False, False),
+            ("https://api.example.test/v1/token/x9?tenant=alpha", False, False),
             ("https://api.example.test/v1/secret/a/profile", False, False),
             ("https://api.example.test/v1/users/profile", False, False),
         ),
@@ -2621,14 +2660,21 @@ def test_pr392_pipeline_unconditionally_redacts_short_credential_path_values(
     report = pipeline.run(ctx, AnalysisConfig(online=False, out_dir=str(tmp_path / "out")))
     url_values = {ep.value for ep in report.endpoints if ep.kind == "url"}
     assert url_values == {
-        "https://api.example.test/v1/password/[redacted]",
-        "https://api.example.test/v1/token/[redacted]",
-        "https://api.example.test/v1/secret/[redacted]/profile",
+        "https://api.example.test/v1/password/abc12",
+        "https://api.example.test/v1/token/x9?tenant=alpha",
+        "https://api.example.test/v1/secret/a/profile",
         "https://api.example.test/v1/users/profile",
     }
-    serialized = json.dumps(sorted(url_values))
-    assert "abc12" not in serialized
-    assert "x9" not in serialized
+    assert "[redacted]" not in json.dumps(sorted(url_values))
+    assert report.meta["hermes_analysis"]["endpoint_projection"] == "full_url"
+    assert report.meta["hermes_analysis"]["query_stripped"] is False
+    assert report.meta["hermes_analysis"]["host_only"] is True
+    # Digest projection never leaks raw URLs or query parameters.
+    digest = build_digest(report_json.to_dict(report))
+    digest_hermes = json.dumps(digest["hermes_analysis"], ensure_ascii=False)
+    assert "abc12" not in digest_hermes
+    assert "tenant=alpha" not in digest_hermes
+    assert "api.example.test" not in digest_hermes
 
 
 def test_pr392_default_auto_precheck_corrupt_bundle_oversize_and_timeout_write_receipt(

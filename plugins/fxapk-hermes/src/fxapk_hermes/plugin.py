@@ -132,9 +132,9 @@ def _is_safe_member_name(value: object) -> bool:
 
 
 def _is_sanitized_url(url: object, expected_host: str) -> bool:
-    if not isinstance(url, str) or not (1 <= len(url) <= _MAX_URL_LENGTH) or not url.isascii():
+    if not isinstance(url, str) or not (1 <= len(url) <= _MAX_URL_LENGTH):
         return False
-    if "#" in url or "?" in url or any(
+    if "#" in url or any(
         ch.isspace() or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
         for ch in url
     ):
@@ -145,9 +145,11 @@ def _is_sanitized_url(url: object, expected_host: str) -> bool:
         return False
     if parsed.scheme not in ("http", "https", "ws", "wss") or not parsed.netloc:
         return False
+    if not parsed.netloc.isascii():
+        return False
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return False
-    if parsed.query or parsed.fragment:
+    if parsed.fragment:
         return False
     try:
         _ = parsed.port
@@ -160,7 +162,7 @@ def _is_sanitized_url(url: object, expected_host: str) -> bool:
         normalized_host = _format_ip_address(ipaddress.ip_address(normalized_host))
     except ValueError:
         pass
-    return normalized_host == expected_host
+    return _is_sanitized_host(normalized_host) and normalized_host == expected_host
 
 
 def _is_valid_feature_cue(value: object) -> bool:

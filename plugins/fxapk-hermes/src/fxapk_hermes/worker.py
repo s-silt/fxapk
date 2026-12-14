@@ -15,7 +15,7 @@ import unicodedata
 import zipfile
 import zlib
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from .hbc import DELTA_MAGIC, HbcError, MAGIC, extract_strings, extract_strings_with_version
 
@@ -47,27 +47,12 @@ _RICH_URL_CANDIDATE_RE = re.compile(r"(?i)(?<![A-Za-z0-9+_.-])(?:https?|wss?)://
 _TRAILING_PUNCT = ".,;:!?)"
 _RICH_TRAILING_PUNCT = ".,;:!?)]}'\""
 _AUTHORITY_CONT_CHARS = frozenset("._~-/@:!$&()*+=%")
-_DECODED_SUBSEG_SPLIT_RE = re.compile(r"[/?;&#,]+")
-_RAW_SUBSEG_SPLIT_RE = re.compile(r"[;&#,]+")
+_GLUED_QUERY_SCHEME_RE = re.compile(r"(?i)[,;](?:https?|wss?)://")
 _STRUCTURAL_TEMPLATE_RE = re.compile(r"(?:\$\{|\{\{|\}\}|[{}<>]|\[object\b)", re.IGNORECASE)
 _PRINTF_PLACEHOLDER_RE = re.compile(
     r"%(?:\d+\$)?(?:[-+# 0]*\d*(?:\.\d+)?(?:hh?|ll?|z)?[sdiuoxXfFeEgGaAcp@])"
 )
 _HEX_BYTE_RE = re.compile(r"%([0-9A-Fa-f]{2})")
-_CREDENTIAL_KEY_RE = re.compile(
-    r"(?i)^(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|"
-    r"auth(?:orization)?|bearer|token|secret|password|passwd|pwd|session(?:[_-]?id)?|"
-    r"sid|jwt|sig(?:nature)?|credential|key)="
-)
-_CREDENTIAL_PATH_PREFIXES = frozenset({
-    "token", "tokens", "access_token", "access-token", "refresh_token", "refresh-token",
-    "id_token", "id-token", "auth", "secret", "secrets", "apikey", "api-key", "api_key",
-    "key", "keys", "bearer", "session", "session_id", "session-id", "jwt", "password",
-    "reset-password", "verify-token",
-})
-_JWT_SEGMENT_RE = re.compile(r"^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}$")
-_LONG_HEX_SEGMENT_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
-_LONG_OPAQUE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_=-]{32,}$")
 _DIGIT_RUN_RE = re.compile(r"\d{7,}")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _CN_ALLOWED_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9 _\-:：，。、()（）/·]+$")
@@ -479,83 +464,6 @@ def _has_template_placeholder(value: str) -> bool:
     return False
 
 
-def _decode_segment_bounded(segment: str, *, max_passes: int = 2) -> str:
-    cur = segment
-    for _ in range(max_passes):
-        if "%" not in cur:
-            break
-        nxt = unquote(cur)
-        if nxt == cur:
-            break
-        cur = nxt
-    return cur
-
-
-def _check_segment_credential(value: str, *, prev_segment: str) -> bool:
-    if not value:
-        return False
-    if _CREDENTIAL_KEY_RE.match(value) is not None:
-        return True
-    if ":" in value and "@" in value:
-        return True
-    if _JWT_SEGMENT_RE.fullmatch(value) is not None:
-        return True
-    if _LONG_HEX_SEGMENT_RE.fullmatch(value) is not None:
-        return True
-    if _LONG_OPAQUE_SEGMENT_RE.fullmatch(value) is not None:
-        has_lower = any("a" <= ch <= "z" for ch in value)
-        has_upper = any("A" <= ch <= "Z" for ch in value)
-        has_digit = any("0" <= ch <= "9" for ch in value)
-        if (has_lower + has_upper + has_digit) >= 2:
-            return True
-    if prev_segment in _CREDENTIAL_PATH_PREFIXES:
-        return True
-    return False
-
-
-def _segment_looks_credential(segment: str, *, prev_segment: str) -> bool:
-    if not segment:
-        return False
-    if _check_segment_credential(segment, prev_segment=prev_segment):
-        return True
-    decoded = _decode_segment_bounded(segment)
-    if decoded != segment and _check_segment_credential(decoded, prev_segment=prev_segment):
-        return True
-    for parts in (
-        _RAW_SUBSEG_SPLIT_RE.split(segment),
-        _DECODED_SUBSEG_SPLIT_RE.split(decoded),
-    ):
-        if len(parts) <= 1:
-            continue
-        sub_prev = prev_segment
-        for tok in parts:
-            if not tok:
-                continue
-            if _check_segment_credential(tok, prev_segment=sub_prev):
-                return True
-            sub_prev = tok.lower()
-    return False
-
-
-def _sanitize_url_path(path: str) -> str:
-    if not path:
-        return ""
-    segments = path.split("/")
-    out: list[str] = []
-    prev = ""
-    for seg in segments:
-        decoded = _decode_segment_bounded(seg)
-        parts = [p for p in _DECODED_SUBSEG_SPLIT_RE.split(decoded) if p]
-        last_tok = parts[-1].lower() if parts else decoded.lower()
-        if _segment_looks_credential(seg, prev_segment=prev):
-            out.append("[redacted]")
-            prev = last_tok if last_tok in _CREDENTIAL_PATH_PREFIXES else ""
-        else:
-            out.append(seg)
-            prev = last_tok
-    return "/".join(out)
-
-
 def _strip_authority_trailing_punct(raw: str) -> str:
     """Strip trailing punctuation while preserving structural IPv6 closing brackets."""
     out = raw
@@ -640,9 +548,9 @@ def _sanitize_rich_url(
     prefix: str = "",
     suffix: str = "",
 ) -> tuple[str, str] | None:
-    # Split authority and discard ?query/#fragment BEFORE running template/ASCII checks on
-    # the retained scheme + authority + path, while still validating the full raw authority
-    # so `${host}`, `api.example.中国`, or `user:pass@real.test` never fabricate prefixes.
+    # Split authority and strip only #fragment while preserving full scheme://host:port/path?query
+    # verbatim in local static reports. Still validate the full raw authority so `${host}`,
+    # `api.example.中国`, or `user:pass@real.test` never fabricate host prefixes.
     if not raw_candidate or len(raw_candidate) > MAX_URL_LENGTH * 4 or "://" not in raw_candidate:
         return None
     scheme_raw, rest = raw_candidate.split("://", 1)
@@ -655,21 +563,21 @@ def _sanitize_rich_url(
         auth_end = min(sep_positions)
         auth_raw = rest[:auth_end]
         tail_raw = rest[auth_end:]
-        qf_positions = [pos for sep in ("?", "#") if (pos := tail_raw.find(sep)) != -1]
-        if qf_positions:
-            path_raw = tail_raw[: min(qf_positions)]
-            has_query_or_frag = True
+        frag_pos = tail_raw.find("#")
+        if frag_pos != -1:
+            pq_raw = tail_raw[:frag_pos]
+            has_frag = True
         else:
-            path_raw = tail_raw
-            has_query_or_frag = False
+            pq_raw = tail_raw
+            has_frag = False
     else:
         auth_raw = (
             _strip_authority_trailing_punct(rest)
             if standalone
             else _peel_embedded_suffix(rest, prefix=prefix, suffix=suffix, is_authority=True)
         )
-        path_raw = ""
-        has_query_or_frag = False
+        pq_raw = ""
+        has_frag = False
 
     # Reject ambiguous, template-bearing, or credential-bearing authorities.
     if (
@@ -682,23 +590,22 @@ def _sanitize_rich_url(
     ):
         return None
 
-    # Preserve valid RFC 3986 path punctuation verbatim on standalone URLs and before ?query/#fragment.
+    # Preserve valid RFC 3986 path?query punctuation verbatim on standalone URLs and before #fragment.
     # Only peel matched outer delimiters or clear outer prose punctuation when embedded in surrounding text.
-    if not path_raw:
-        path_clean = ""
-    elif standalone or has_query_or_frag:
-        path_clean = path_raw
+    if not pq_raw:
+        pq_clean = ""
+    elif standalone or has_frag:
+        pq_clean = pq_raw
     else:
-        path_clean = _peel_embedded_suffix(path_raw, prefix=prefix, suffix=suffix, is_authority=False)
+        pq_clean = _peel_embedded_suffix(pq_raw, prefix=prefix, suffix=suffix, is_authority=False)
 
-    if path_clean and (
-        not path_clean.isascii()
-        or _has_template_placeholder(path_clean)
-        or any(unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES or ch.isspace() for ch in path_clean)
+    if pq_clean and (
+        _has_template_placeholder(pq_clean)
+        or any(unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES or ch.isspace() for ch in pq_clean)
     ):
         return None
 
-    candidate = f"{scheme}://{auth_raw}{path_clean}"
+    candidate = f"{scheme}://{auth_raw}{pq_clean}"
     if not candidate or len(candidate) > MAX_URL_LENGTH:
         return None
     try:
@@ -707,7 +614,7 @@ def _sanitize_rich_url(
         return None
     if parsed.scheme != scheme or not parsed.netloc:
         return None
-    if "://" in parsed.path:
+    if "://" in parsed.path or (parsed.query and _GLUED_QUERY_SCHEME_RE.search(parsed.query) is not None):
         return None
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return None
@@ -722,9 +629,7 @@ def _sanitize_rich_url(
         return None
     host_part = f"[{host}]" if ":" in host else host
     netloc = f"{host_part}:{port}" if port is not None else host_part
-    sanitized_path = _sanitize_url_path(parsed.path)
-    # Strip query strings and fragments completely so credentials never leak into reports.
-    clean_url = urlunsplit((scheme, netloc, sanitized_path, "", ""))
+    clean_url = urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
     if not clean_url or len(clean_url) > MAX_URL_LENGTH:
         return None
     if _has_template_placeholder(clean_url):

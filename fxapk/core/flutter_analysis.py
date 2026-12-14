@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
-from fxapk.core.models import Endpoint, Evidence, evidence_source_is_direct
+from fxapk.core.models import Endpoint, Evidence, endpoint_value_matches_kind, evidence_source_is_direct
+from fxapk.core.textutil import host_is_private
 from fxapk.plugins.registry import discover_plugins
 
 logger = logging.getLogger(__name__)
@@ -19,6 +22,92 @@ _ADMITTED_PARTIAL_MODES = frozenset({"aot_static_only"})
 _ADMITTED_PARTIAL_OUTER_REASON = "toolchain_not_configured_aot_static_fallback"
 _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _is_private_domain(host: str) -> bool:
+    if host == "home.arpa" or host.endswith(".home.arpa") or host.endswith(".localhost"):
+        return True
+    return host_is_private(host)
+
+
+def _extract_url_host_spec(url: str) -> tuple[str, str, bool] | None:
+    """Extract canonical ``(host, kind, is_private)`` from a validated static URL."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in {"http", "https", "ws", "wss"} or not parsed.netloc:
+        return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        _ = parsed.port
+    except ValueError:
+        return None
+    raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not raw_host:
+        return None
+    try:
+        addr = ipaddress.ip_address(raw_host)
+    except ValueError:
+        if not endpoint_value_matches_kind(raw_host, "domain") or "." not in raw_host:
+            return None
+        return raw_host, "domain", _is_private_domain(raw_host)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        host = f"::ffff:{addr.ipv4_mapped}"
+        check_addr: ipaddress.IPv4Address | ipaddress.IPv6Address = addr.ipv4_mapped
+    else:
+        host = str(addr)
+        check_addr = addr
+    if not endpoint_value_matches_kind(host, "ip"):
+        return None
+    is_private = bool(
+        check_addr.is_private
+        or check_addr.is_loopback
+        or check_addr.is_link_local
+        or check_addr.is_unspecified
+        or check_addr.is_reserved
+        or check_addr.is_multicast
+    )
+    return host, "ip", is_private
+
+
+def _derive_companion_host_endpoints(
+    endpoints: list[Endpoint],
+    existing_endpoints: list[Endpoint],
+) -> list[Endpoint]:
+    """Derive deduplicated companion domain/ip Endpoints from Flutter static URL endpoints."""
+    existing_keys: set[tuple[str, str]] = set()
+    for ep in existing_endpoints:
+        if ep.kind in {"domain", "ip"} and ep.value:
+            existing_keys.add((ep.value.strip().lower().rstrip("."), ep.kind))
+    for ep in endpoints:
+        if ep.kind in {"domain", "ip"} and ep.value:
+            existing_keys.add((ep.value.strip().lower().rstrip("."), ep.kind))
+    companions: dict[tuple[str, str], Endpoint] = {}
+    for ep in endpoints:
+        if ep.kind != "url" or not ep.value or not ep.evidences:
+            continue
+        spec = _extract_url_host_spec(ep.value)
+        if spec is None:
+            continue
+        host, kind, is_private = spec
+        key = (host, kind)
+        if key in existing_keys:
+            continue
+        companion = companions.get(key)
+        if companion is None:
+            companions[key] = Endpoint(
+                value=host,
+                kind=kind,
+                is_private=is_private,
+                evidences=list(ep.evidences),
+            )
+        else:
+            for ev in ep.evidences:
+                if ev not in companion.evidences and len(companion.evidences) < 20:
+                    companion.evidences.append(ev)
+    return list(companions.values())
 
 
 def _nonneg_int(value: object, default: int) -> int:
@@ -318,7 +407,9 @@ def run_flutter_stage(state: Any) -> None:
                                         "status": "unavailable",
                                         "reason": "not_reported",
                                     }
+                            companion_endpoints = _derive_companion_host_endpoints(endpoints, state.endpoints)
                             state.endpoints.extend(endpoints)
+                            state.endpoints.extend(companion_endpoints)
                             admitted = True
                     else:
                         metadata = _strip_rejected_metadata(metadata)

@@ -1667,8 +1667,8 @@ def test_b2_hermes_derived_source_isolation_blocks_enrichment_and_direct_evidenc
             _build_hbc(
                 version=94,
                 strings=(
-                    ("https://c2-probe.example.test/v1/beacon", False, False),
-                    ("http://203.0.113.55:8080/gate", False, False),
+                    ("https://c2-probe.example.test/v1/beacon?sid=syn01&q=中文#frag", True, False),
+                    ("http://203.0.113.55:8080/gate?ver=2", False, False),
                 ),
             ),
         )
@@ -1704,28 +1704,83 @@ def test_b2_hermes_derived_source_isolation_blocks_enrichment_and_direct_evidenc
     state = _FakeState()
     run_hermes_stage(state)
     assert state.meta["hermes_analysis"]["status"] == "ok"
+    assert state.meta["hermes_analysis"]["host_only"] is True
+    assert state.meta["hermes_analysis"]["endpoint_projection"] == "full_url"
+    assert state.meta["hermes_analysis"]["query_stripped"] is False
     assert state.endpoints, "Expected extracted Hermes endpoints"
 
-    # Every Hermes endpoint MUST be non-direct and excluded from live enrichment targets.
+    by_key = {(ep.kind, ep.value): ep for ep in state.endpoints}
+    assert ("url", "https://c2-probe.example.test/v1/beacon?sid=syn01&q=中文") in by_key
+    assert ("url", "http://203.0.113.55:8080/gate?ver=2") in by_key
+    assert ("domain", "c2-probe.example.test") in by_key
+    assert ("ip", "203.0.113.55") in by_key
+
+    # Every Hermes endpoint (URL + companion domain/ip) MUST be non-direct and excluded from live enrichment targets.
     for ep in state.endpoints:
         assert has_case_evidence(ep.evidences) is False
-    # Also construct domain/ip endpoints with derived-hermes evidence to verify lead & enrichment gates.
-    derived_domain_eps = [
-        Endpoint(
-            value="c2-probe.example.test",
-            kind="domain",
-            evidences=list(state.endpoints[0].evidences),
-        ),
-        Endpoint(
-            value="203.0.113.55",
-            kind="ip",
-            evidences=list(state.endpoints[0].evidences),
-        ),
-    ]
-    assert _enrichment_targets(state.endpoints + derived_domain_eps) == []
-    leads = build_endpoint_leads(derived_domain_eps, online=False)
+    assert _enrichment_targets(state.endpoints) == []
+    leads = build_endpoint_leads(state.endpoints, online=False)
     assert len(leads) == 2
     for lead in leads:
+        assert lead.advice == ADVICE_REVIEW
+        assert lead.confidence is Confidence.LOW
+        assert DOWNGRADE_EVIDENCE_SCOPE in lead.downgrades
+
+
+def test_r2_hermes_full_url_query_guard_and_flutter_companion_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[PR-R2] Hermes query/Unicode hardening rejects templates/controls while preserving %XX & Unicode; Flutter companions stay isolated."""
+    from fxapk.core.flutter_analysis import _derive_companion_host_endpoints
+
+    _hbc, worker, plugin = _import_hermes(monkeypatch)
+    hbc_path = tmp_path / "r2_redteam.hbc"
+    hbc_path.write_bytes(
+        _build_hbc(
+            version=94,
+            strings=(
+                ("https://ok.example.test/v1/search?q=%E4%B8%AD%E6%96%87&msg=hello%20a#frag", False, False),
+                ("https://ok.example.test/路径?关键词=充值", True, False),
+                ("https://bad-tmpl.example.test/v1?x=${secret}", False, False),
+                ("https://bad-mustache.example.test/v1?x={{id}}", False, False),
+                ("https://bad-angle.example.test/v1?x=<tag>", False, False),
+                ("https://bad-printf.example.test/v1?x=%08x&y=%02d&z=%1$s", False, False),
+                ("https://bad-ctrl.example.test/v1?x=a\x81b", True, False),
+                ("https://bad-bidi.example.test/v1?x=a\u202eb", True, False),
+                ("https://bad-glue.example.test/v1?x=1,https://user:pass@other.example.test/v2", False, False),
+            ),
+        )
+    )
+    res = plugin._validate_rich_child_payload(json.dumps(worker.inspect_file_rich(str(hbc_path))))
+    assert res["status"] == "ok"
+    urls = {row["url"] for row in res["url_candidates"]}
+    assert urls == {
+        "https://ok.example.test/v1/search?q=%E4%B8%AD%E6%96%87&msg=hello%20a",
+        "https://ok.example.test/路径?关键词=充值",
+    }
+    assert res["endpoint_candidates"] == ["ok.example.test"]
+
+    # Flutter companion endpoints keep derived-native isolation, 0 live enrichment, and review/LOW leads.
+    flutter_ev = Evidence(
+        source="derived-native",
+        location="lib/arm64-v8a/libapp.so@0x100#str0:latin1+c0",
+        snippet="dart aot static string pool candidate (runtime_observed=false)",
+        provenance={"producer": "fxapk-flutter", "mode": "aot_static_only", "basis": "derived_static", "runtime_observed": False},
+        reachability="unknown",
+    )
+    flutter_urls = [
+        Endpoint(value="https://api.redteam.test/v1/order?q=1", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="http://198.51.100.44:9000/push", kind="url", evidences=[flutter_ev]),
+    ]
+    companions = _derive_companion_host_endpoints(flutter_urls, [])
+    assert {(ep.kind, ep.value) for ep in companions} == {
+        ("domain", "api.redteam.test"),
+        ("ip", "198.51.100.44"),
+    }
+    assert _enrichment_targets(flutter_urls + companions) == []
+    flutter_leads = build_endpoint_leads(companions, online=False)
+    assert len(flutter_leads) == 2
+    for lead in flutter_leads:
         assert lead.advice == ADVICE_REVIEW
         assert lead.confidence is Confidence.LOW
         assert DOWNGRADE_EVIDENCE_SCOPE in lead.downgrades
