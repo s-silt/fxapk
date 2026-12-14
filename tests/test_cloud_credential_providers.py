@@ -1564,3 +1564,48 @@ def test_yaml_merge_key_exponential_bomb_and_deep_nesting_fail_closed() -> None:
     )
     assert [ld.value for ld in ok_res.leads] == [f"aliyun:aliyun_access_key_secret={synth_val}"]
     assert "backend_credential_budget_exhausted" not in ok_res.meta
+
+
+def test_yaml_empty_merge_and_alias_walk_quadratic_dos_fail_fast() -> None:
+    """Red-team regression: empty-dict <<: merge sequences and repeated YAML alias walks fail fast."""
+    import time
+
+    # 1. Empty-dict <<: sequence merge (5000x5000 and 2000x2000 exercising flatten_mapping charge)
+    empty_merge_5k = (
+        "a: &a {}\n"
+        "b: &b [" + ", ".join(["*a"] * 5000) + "]\n"
+        + "\n".join(f"c{i}: {{<<: *b}}" for i in range(5000))
+        + "\n"
+    ).encode("utf-8")
+    empty_merge_2k = (
+        "a: &a {}\n"
+        "b: &b [" + ", ".join(["*a"] * 2000) + "]\n"
+        + "\n".join(f"c{i}: {{<<: *b}}" for i in range(2000))
+        + "\n"
+    ).encode("utf-8")
+    # 2. Repeated scalar-list alias (3000x3000)
+    list_alias = (
+        "a: &a [" + ", ".join(["1"] * 3000) + "]\n"
+        "b: [" + ", ".join(["*a"] * 3000) + "]\n"
+    ).encode("utf-8")
+    # 3. Repeated dict-alias under distinct parent keys (2000x2000)
+    dict_alias_distinct = (
+        "a: &a {" + ", ".join(f"x{i}: 1" for i in range(2000)) + "}\n"
+        + "\n".join(f"k{i}: *a" for i in range(2000))
+        + "\n"
+    ).encode("utf-8")
+
+    for name, payload, expect_exhausted in (
+        ("assets/empty_merge_5k.yaml", empty_merge_5k, True),
+        ("assets/empty_merge_2k.yaml", empty_merge_2k, True),
+        ("assets/list_alias.yaml", list_alias, False),
+        ("assets/dict_alias.yaml", dict_alias_distinct, True),
+    ):
+        t0 = time.perf_counter()
+        res = BackendCredentialAnalyzer().analyze(_Ctx(files=[name], contents={name: payload}))
+        elapsed = time.perf_counter() - t0
+        assert res.error is None
+        assert res.leads == []
+        assert elapsed < 2.0, f"{name} took too long: {elapsed:.2f}s"
+        if expect_exhausted:
+            assert res.meta.get("backend_credential_budget_exhausted") == 1, name

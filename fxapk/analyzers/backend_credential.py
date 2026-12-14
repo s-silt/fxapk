@@ -417,12 +417,19 @@ def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_Clo
     """有界迭代遍历结构化映射/数组节点，提取精确键 + 字符串标量候选。"""
     key_rules = {k.lower(): r for r in rules for k in r.config_keys}
     out: _CloudCandidates = []
-    pending: list[object] = [tree]
+    pending: list[tuple[object, str]] = [(tree, "")]
+    seen_containers: set[tuple[int, str]] = set()
     visited = 0
+    work_items = 0
     while pending:
+        node, parent_key = pending.pop()
+        if isinstance(node, (_JsonObject, dict, list)):
+            container_key = (id(node), parent_key)
+            if container_key in seen_containers:
+                continue
+            seen_containers.add(container_key)
         if visited >= _MAX_CLOUD_JSON_NODES:
             return out, True
-        node = pending.pop()
         visited += 1
         if isinstance(node, _JsonObject):
             pairs = node.pairs
@@ -430,15 +437,23 @@ def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_Clo
             pairs = node.items()
         elif isinstance(node, list):
             for item in reversed(node):
+                work_items += 1
+                if work_items > _MAX_CLOUD_JSON_NODES:
+                    return out, True
                 if isinstance(item, (_JsonObject, dict, list)):
+                    if (id(item), parent_key) in seen_containers:
+                        continue
                     if len(pending) >= _MAX_CLOUD_JSON_NODES * 2:
                         return out, True
-                    pending.append(item)
+                    pending.append((item, parent_key))
             continue
         else:
             continue
-        children: list[object] = []
+        children: list[tuple[object, str]] = []
         for key, item in pairs:
+            work_items += 1
+            if work_items > _MAX_CLOUD_JSON_NODES:
+                return out, True
             if not isinstance(key, str):
                 continue
             if isinstance(item, str):
@@ -448,9 +463,11 @@ def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_Clo
                         return out, True
                     out.append((rule, key, item))
             elif isinstance(item, (_JsonObject, dict, list)):
+                if (id(item), key) in seen_containers:
+                    continue
                 if len(children) + len(pending) >= _MAX_CLOUD_JSON_NODES * 2:
                     return out, True
-                children.append(item)
+                children.append((item, key))
         pending.extend(reversed(children))
     return out, False
 
@@ -499,6 +516,7 @@ def _toml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_
 
 
 _MAX_YAML_DEPTH = 64
+_MAX_YAML_NODES = 16_384
 _YAML_STR_TAG: str = yaml.SafeLoader.DEFAULT_SCALAR_TAG
 _YAML_TAG_PREFIX: str = f"{_YAML_STR_TAG.rsplit(':', 1)[0]}:"
 _YAML_MERGE_TAG: str = f"{_YAML_TAG_PREFIX}merge"
@@ -514,6 +532,7 @@ class _BoundedYamlLoader(yaml.SafeLoader):
 
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
+        self._node_limit = min(_MAX_CLOUD_JSON_NODES, _MAX_YAML_NODES)
         self._composed_nodes = 0
         self._constructed_nodes = 0
         self._merged_pairs = 0
@@ -526,7 +545,7 @@ class _BoundedYamlLoader(yaml.SafeLoader):
     def compose_node(self, parent: Any, index: Any) -> Any:
         self._composed_nodes += 1
         self._compose_depth += 1
-        if self._composed_nodes > _MAX_CLOUD_JSON_NODES or self._compose_depth > _MAX_YAML_DEPTH:
+        if self._composed_nodes > self._node_limit or self._compose_depth > _MAX_YAML_DEPTH:
             raise _YamlBudgetExceeded
         try:
             return super().compose_node(parent, index)
@@ -539,7 +558,7 @@ class _BoundedYamlLoader(yaml.SafeLoader):
             return
         if node_id in self._flattening_nodes:
             raise _YamlBudgetExceeded
-        if len(node.value) > _MAX_CLOUD_JSON_NODES:
+        if len(node.value) > self._node_limit:
             raise _YamlBudgetExceeded
         self._flatten_depth += 1
         if self._flatten_depth > _MAX_YAML_DEPTH:
@@ -551,10 +570,10 @@ class _BoundedYamlLoader(yaml.SafeLoader):
 
             def _charge_merge(src_pairs: list[tuple[yaml.Node, yaml.Node]]) -> None:
                 add = len(src_pairs)
-                self._merged_pairs += add
+                self._merged_pairs += max(1, add)
                 if (
-                    self._merged_pairs > _MAX_CLOUD_JSON_NODES
-                    or len(merge) + add + len(node.value) > _MAX_CLOUD_JSON_NODES
+                    self._merged_pairs > self._node_limit
+                    or len(merge) + add + len(node.value) > self._node_limit
                 ):
                     raise _YamlBudgetExceeded
 
@@ -563,10 +582,14 @@ class _BoundedYamlLoader(yaml.SafeLoader):
                 key_node, value_node = node.value[index]
                 if key_node.tag == _YAML_MERGE_TAG:
                     del node.value[index]
+                    self._merged_pairs += 1
+                    if self._merged_pairs > self._node_limit:
+                        raise _YamlBudgetExceeded
                     if isinstance(value_node, yaml.MappingNode):
                         self.flatten_mapping(value_node)
                         _charge_merge(value_node.value)
-                        merge.extend(value_node.value)
+                        if value_node.value:
+                            merge.extend(value_node.value)
                     elif isinstance(value_node, yaml.SequenceNode):
                         submerge: list[list[tuple[yaml.Node, yaml.Node]]] = []
                         for subnode in value_node.value:
@@ -579,10 +602,11 @@ class _BoundedYamlLoader(yaml.SafeLoader):
                                 )
                             self.flatten_mapping(subnode)
                             _charge_merge(subnode.value)
-                            submerge.append(subnode.value)
+                            if subnode.value:
+                                submerge.append(subnode.value)
                         submerge.reverse()
                         for sub_pairs in submerge:
-                            if len(merge) + len(sub_pairs) + len(node.value) > _MAX_CLOUD_JSON_NODES:
+                            if len(merge) + len(sub_pairs) + len(node.value) > self._node_limit:
                                 raise _YamlBudgetExceeded
                             merge.extend(sub_pairs)
                     else:
@@ -598,7 +622,7 @@ class _BoundedYamlLoader(yaml.SafeLoader):
                 else:
                     index += 1
             if merge:
-                if len(merge) + len(node.value) > _MAX_CLOUD_JSON_NODES:
+                if len(merge) + len(node.value) > self._node_limit:
                     raise _YamlBudgetExceeded
                 node.value = merge + node.value
             self._flattened_nodes.add(node_id)
@@ -609,7 +633,7 @@ class _BoundedYamlLoader(yaml.SafeLoader):
     def construct_object(self, node: Any, deep: bool = False) -> Any:
         self._constructed_nodes += 1
         self._construct_depth += 1
-        if self._constructed_nodes > _MAX_CLOUD_JSON_NODES or self._construct_depth > _MAX_YAML_DEPTH:
+        if self._constructed_nodes > self._node_limit or self._construct_depth > _MAX_YAML_DEPTH:
             raise _YamlBudgetExceeded
         try:
             return super().construct_object(node, deep=deep)
