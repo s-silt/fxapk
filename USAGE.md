@@ -15,10 +15,10 @@
 | 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，不联网加 `--offline` |
 | 接入已保存的 fxfetch 任务包（离线） | `fxapk intake-fetch <ZIP> --fxfetch <可信本机CLI> --out <新目录>`；可加 `--review-manifest <清单>` |
 | 复核已提供的定点证据 | `fxapk evidence-review <清单> --report <已有报告.json> --out <新目录>`；`--report` 可省略 |
-| 已授权的定点 DEX/JNI 恢复 | `fxapk recover-runtime <计划.json> --out <新目录>`；计划显式指定原 APK 哈希、设备、PID 和范围 |
+| 已授权的定点 DEX/JNI 恢复 | `fxapk recover-runtime [<计划.json> \| --package <包名>] --out <新目录>`；支持包名自动寻 PID、`pm path` 拉包与 maps 自动筛选，兼容显式 JSON 计划 |
 | 批量 | `fxapk batch <目录>` |
-| 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`；深度富化支持 `--deep-enrich/--no-deep-enrich`，验收门加 `--strict-case`（退出码 0/5/6 = complete/partial/failed） |
-| 已有报告补多源查询与五层归属 | `fxapk case close out/app.json` |
+| 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`（默认开启 `--auto-bypass` / `--android-ui`、`--antidetect off\|java\|native\|both`，支持 `--deep-enrich/--no-deep-enrich`；加 `--strict-unmodified-closure` 严格限制 modified-runtime 结案；验收门加 `--strict-case`，退出码 0/5/6 = complete/partial/failed） |
+| 已有报告补多源查询与五层归属 | `fxapk case close out/app.json [--strict-unmodified-closure]` |
 | 离线导入调证回执并独占原子生成新报告（Linux/Windows；哈希封签核验，链完整且门禁全过时晋升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | 显式授权的有界主动核验（默认只出计划） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
 | 寻址链离线评估（只读） | `fxapk addressing-evaluate <清单.json> --out <结果.json>` |
@@ -154,7 +154,7 @@
 
 **仅做本机静态检查、跳过出网与设备探测：** 用 `fxapk selfcheck --offline` 或 `fxapk selfcheck --no-probe`。二者均跳过全部外部网络连通性与 `adb` 设备探测（`online-enrichment` 与 `device` 均报 `disabled`），仍检查本机可执行文件路径以及可选 Python extras（`extra:jadx/review/pcap/ml`）与可选插件的静态元数据存在性（不校验版本约束，不导入或验证运行时）。
 
-- `recover-runtime` 仅观察显式计划中的已运行进程；`proc_mem` 读取选定页，不采 JNI，`frida` 观察 DEX/JNI。最多 32 段、合计 32 MiB、每段 8 MiB，要求页对齐并核对进程启动标识。取得的 DEX 原字节接入 `analyze --offline --extra-dex`、方法验证和真实 JADX 子进程。重分析从报告顶层读取 `analysis_status`，后续成功不抹掉此前失败；`unpack` 请求的重分析失败时返回 error 并保留已取得 DEX。命令不安装/启动 App，不部署 Frida、不改代理或目标方法；详见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)。
+- `recover-runtime` 支持显式 JSON 计划或 `--package <包名>` 模式（自动解析/按需启动目标 PID、`pm path` 拉原 APK 且 `<=256 MiB`、自动按优先级筛选 `/proc/<pid>/maps` 并排除系统库与 `boot.art/oat/vdex`，记录 CompactDEX 账目）；`proc_mem` 读取选定页，不采 JNI，`frida` 观察 DEX/JNI。最多 32 段、合计 32 MiB、每段 8 MiB，要求页对齐并核对进程启动标识。取得的 DEX 原字节接入 `analyze --offline --extra-dex`、方法验证和真实 JADX 子进程。重分析从报告顶层读取 `analysis_status`，后续成功不抹掉此前失败；`unpack` 请求的重分析失败时返回 error 并保留已取得 DEX。详见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)。
 - `no-proxy` 观察轮不请求 TLS 校验修改；MITM 轮与原版 `floor-only` 轮分别留档。
   OkHttp 不再次执行请求正文的 `writeTo()`，正文标为 `not_read_non_interference`；
   SQLCipher 只观察路径与密钥，不在应用连接上执行导出 SQL，标为
@@ -331,7 +331,7 @@ fxapk case prepare-materials private/demo --out private/demo/pre-report.json
 
 ## 可选 Android UI 插件
 
-`fxapk-android-ui` 提供 `ui capabilities` / `ui snapshot` / `ui run-plan`；设备命令显式 `--serial`，观察/计划还须 `--package` 与新的 `--out`。安装插件不会自动为 `auto`/`capture` 接入 UI 观察。截图、布局与诊断可能含原值。见 [ANDROID-UI.md](ANDROID-UI.md)。
+`fxapk-android-ui` 提供 `ui capabilities` / `ui snapshot` / `ui run-plan`；设备命令显式 `--serial`，观察/计划还须 `--package` 与新的 `--out`。`auto` 与 `capture` 默认 `--android-ui`（可用 `--no-android-ui` 关闭），仅在真机动态采集路径惰性发现插件（纯离线命令零开销），并自动执行 Root 目标 UID WebView CDP DOM 采集接入侧载双平面评估。截图、布局与诊断可能含原值。见 [ANDROID-UI.md](ANDROID-UI.md)。
 
 ## Flutter 与 Hermes 安装
 

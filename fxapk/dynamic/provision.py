@@ -182,14 +182,18 @@ def _shq(cmd: str) -> str:
     return "'" + cmd.replace("'", "'\\''") + "'"
 
 
-def _su_ok(cmd: str, serial: str | None = None) -> bool:
-    """以 root 跑 cmd，尝试多种 su 调用形态（兼容 Magisk / Superuser.apk / KingUser）。
+#: 统一非 adbd 场景下的 su 形态（与 device.ROOT_SU_MODES 对齐：su 0 sh -c → su -c → su 0 -c → su root sh -c）。
+_SU_MODES: tuple[str, ...] = tuple(m for m in device.ROOT_SU_MODES if m != "adbd")
 
-    每条都把 cmd 单引号包裹成**单个** adb shell 参数（见 :func:`_shq`）。任一形态
-    returncode==0 → True。全失败 → False（含无 su / 设备已锁）。
+
+def _su_ok(cmd: str, serial: str | None = None) -> bool:
+    """以 root 跑 cmd，按统一优先级尝试多种 su 调用形态（兼容 Magisk / KernelSU / Superuser / MIUI）。
+
+    每条都把 cmd 单引号包裹成**单个** adb shell 参数（见 :func:`device.root_shell_command`）。
+    任一形态 returncode==0 → True。全失败 → False（含无 su / 设备已锁）。
     """
-    q = _shq(cmd)
-    for form in (f"su -c {q}", f"su 0 -c {q}", f"su root -c {q}"):
+    for mode in _SU_MODES:
+        form = device.root_shell_command(cmd, mode)
         if _adb_ok(["shell", form], serial):
             return True
     return False
@@ -197,7 +201,8 @@ def _su_ok(cmd: str, serial: str | None = None) -> bool:
 
 def _su_uid0(serial: str | None = None) -> bool:
     """设备 su 是否真能拿到 uid=0（权威 root 能力判定，不只是 returncode）。"""
-    for form in ("su -c id", "su 0 -c id", "su root -c id"):
+    for mode in _SU_MODES:
+        form = device.root_shell_command("id", mode)
         proc = _adb(["shell", form], serial)
         if proc is not None and proc.returncode == 0 and "uid=0" in (proc.stdout or ""):
             return True

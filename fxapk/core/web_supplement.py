@@ -60,6 +60,7 @@ logger = logging.getLogger(__name__)
 META_WRITE_OWNER = "core.web_supplement"
 META_WRITE_CATEGORIES = {
     "_web_supplement_raws": "record",
+    "sideload_assessment": "signal",
     "web_observation_plan": "coverage",
 }
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
@@ -83,7 +84,7 @@ _SAVED_STATE_LABELS = {
     "not_applicable": "网页补采不适用",
 }
 _ROUND_IDS = frozenset({"single", "static", "round-1", "round-2", "round-3", "three_rounds"})
-_PROVIDERS = frozenset({"", "rea", "inspect", "trace", "fxapk-cdp-trace"})
+_PROVIDERS = frozenset({"", "rea", "inspect", "trace", "fxapk-cdp-trace", "fxapk-webview-cdp"})
 _DISPLAY_RELATIONS = 64
 
 
@@ -504,7 +505,7 @@ def _parse_verified(verified: dict[str, Any]) -> dict[str, Any]:
     raw_sha = str(verified.get("raw_sha") or "")
     files: dict[str, bytes] = {}
     for name, blob in copies.items():
-        if isinstance(name, str) and name.endswith(".js") and isinstance(blob, bytes):
+        if isinstance(name, str) and name.lower().endswith((".js", ".html", ".htm")) and isinstance(blob, bytes):
             files[f"web/{name}"] = blob
     ctx = WebContext(AnalysisConfig(online=False), files=files, origin="")
     from fxapk.analyzers.js_bundle import JsBundleAnalyzer
@@ -513,21 +514,28 @@ def _parse_verified(verified: dict[str, Any]) -> dict[str, Any]:
         WebRedirectChainAnalyzer,
         WebRequestRecipeAnalyzer,
     )
+    from fxapk.analyzers.web_sideload_surface import WebSideloadSurfaceAnalyzer
 
     endpoints: list[Endpoint] = []
     leads: list[Lead] = []
     findings: list[Any] = []
+    web_sideload_surface: dict[str, Any] | None = None
     for analyzer in (
         JsBundleAnalyzer(),
         WebRedirectChainAnalyzer(),
         WebRequestRecipeAnalyzer(),
         WebInlineConfigAnalyzer(),
+        WebSideloadSurfaceAnalyzer(),
     ):
         try:
             result = analyzer.analyze(ctx)  # type: ignore[arg-type]
         except Exception:
             logger.exception("[web-supplement] analyzer failed")
             raise ValueError("parse_failed") from None
+        if analyzer.name == "web_sideload_surface" and isinstance(result.meta, dict):
+            surface = result.meta.get("web_sideload_surface")
+            if isinstance(surface, dict) and surface:
+                web_sideload_surface = dict(surface)
         for endpoint in result.endpoints:
             endpoint.evidences = [_retag(ev, raw_sha) for ev in endpoint.evidences]
             endpoint.enrichment = {}
@@ -571,7 +579,7 @@ def _parse_verified(verified: dict[str, Any]) -> dict[str, Any]:
                     leads[-1].notes = NOTE
                     leads[-1].source_refs = [_retag(ev, raw_sha) for ev in leads[-1].source_refs]
     relation_records = _request_relations(receipt, raw_sha, endpoints)
-    return {
+    parsed_out: dict[str, Any] = {
         "endpoints": endpoints,
         "leads": leads,
         "findings": findings,
@@ -583,6 +591,63 @@ def _parse_verified(verified: dict[str, Any]) -> dict[str, Any]:
         "copies": {name: blob for name, blob in copies.items() if isinstance(name, str) and isinstance(blob, bytes)},
         "coverage": clean_coverage(receipt.get("coverage")),
     }
+    if web_sideload_surface is not None:
+        parsed_out["web_sideload_surface"] = web_sideload_surface
+    return parsed_out
+
+
+def assess_report_sideload(
+    report_or_state: Any,
+    web_sideload_surface: dict[str, Any] | None,
+    *,
+    web_endpoints: list[Endpoint] | None = None,
+    apk_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Run #341 dual-plane ``sideload_correlator.assess_sideload`` and store ``meta['sideload_assessment']``."""
+    if not isinstance(web_sideload_surface, dict) or not web_sideload_surface:
+        return None
+    meta = getattr(report_or_state, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    try:
+        from fxapk.core.sideload_correlator import assess_sideload
+
+        pkg = str(getattr(report_or_state, "package_name", "") or meta.get("package_name") or "")
+        apk_endpoints = [
+            {"value": ep.value, "kind": ep.kind}
+            for ep in (getattr(report_or_state, "endpoints", None) or [])
+            if isinstance(ep, Endpoint)
+        ]
+        apk_findings = [
+            {"id": getattr(f, "id", ""), "category": getattr(f, "category", ""), "title": getattr(f, "title", "")}
+            for f in (getattr(report_or_state, "findings", None) or [])
+        ]
+        apk_report = {
+            "package_name": pkg,
+            "meta": dict(meta),
+            "endpoints": apk_endpoints,
+            "findings": apk_findings,
+        }
+        web_report = {
+            "meta": {"web_sideload_surface": dict(web_sideload_surface)},
+            "endpoints": [
+                {"value": ep.value, "kind": ep.kind}
+                for ep in (web_endpoints or [])
+                if isinstance(ep, Endpoint)
+            ],
+        }
+        assessment = assess_sideload(
+            web_report=web_report,
+            apk_report=apk_report,
+            apk_path=apk_path,
+            declared_pair=True,
+        )
+        if isinstance(assessment, dict) and assessment:
+            meta["sideload_assessment"] = assessment
+            return assessment
+    except Exception:  # noqa: BLE001 - dual-plane correlation is additive and must not break pipeline
+        logger.warning("[web-supplement] dual-plane sideload_assessment 计算失败", exc_info=True)
+    return None
 
 
 def _request_relations(
@@ -997,6 +1062,12 @@ def apply_static(state: Any) -> None:
             _merge_findings(found, parsed.get("findings") or [])
         if parsed["raw_sha"] and parsed["raw_sha"] not in seen:
             seen.append(parsed["raw_sha"])
+        if parsed.get("web_sideload_surface"):
+            assess_report_sideload(
+                state,
+                parsed.get("web_sideload_surface"),
+                web_endpoints=parsed.get("endpoints"),
+            )
     except Exception:
         logger.exception("[web-supplement] parse or publish failed")
         _store_supplement(meta, plan, status="failed", reason="parse_failed")

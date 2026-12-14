@@ -37,6 +37,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -104,6 +105,12 @@ class RunResult(TypedDict):
 
 
 logger = logging.getLogger(__name__)
+
+# 线程/协程局部容器：在 _run_doctor 返回 StepResult（保持既有签名与测试 mock 兼容）的同时，
+# 把 doctor.run 探测到的「设备 root」真值回传给 auto.run，供默认 rooted auto-bypass 决策使用。
+_DOCTOR_ROOT_SINK: contextvars.ContextVar[dict[str, bool] | None] = contextvars.ContextVar(
+    "_DOCTOR_ROOT_SINK", default=None
+)
 
 # 步骤名常量（避免裸字符串漂移；CLI / 测试以此识别步骤）。
 _STEP_DOCTOR = "环境体检"
@@ -220,6 +227,9 @@ def run(
     confirm: Callable[[str], object] | None = None,
     allow_behavior_modification: bool = False,
     antidetect: str = "off",
+    auto_bypass: bool = True,
+    strict_unmodified_closure: bool = False,
+    android_ui: bool = True,
     during_round: Callable[..., object] | None = None,
     android_ui_plugin: AndroidUiPlugin | None = None,
     web_supplement: str | None = None,
@@ -282,9 +292,14 @@ def run(
             )
 
         # 1) 环境体检（自检 + 自修）。带 serial：体检/装 CA 全程钉定同一台。失败不中断后续静态分析。
-        steps.append(
-            _run_doctor(serial=target_serial, auto_fix=auto_fix, on_progress=on_progress)
-        )
+        doctor_root_info: dict[str, bool] = {}
+        root_token = _DOCTOR_ROOT_SINK.set(doctor_root_info)
+        try:
+            steps.append(
+                _run_doctor(serial=target_serial, auto_fix=auto_fix, on_progress=on_progress)
+            )
+        finally:
+            _DOCTOR_ROOT_SINK.reset(root_token)
 
         # 2) 静态分析（load_apk → pipeline.run → 写报告）。
         static_step, report, package_name, static_paths, base = _run_static(
@@ -355,19 +370,21 @@ def run(
             package_name = report.package_name or package_name
 
         # 4) 第一遍（original 基线）：★始终跑原版 APK + floor PCAP，绝不重打包、绝不注入行为修改
-        #    shim。主报告**只采信这一遍**——它是「样本自发行为」的干净观测，是后续一切对照的基准。
-        #    产物落 out/pass1-original/，与第二遍物理隔离（两遍都会写 runtime_report.json/flows/pcap）。
+        #    shim。产物落 out/pass1-original/，与第二遍物理隔离（两遍都会写 runtime_report.json/flows/pcap）。
         pass1_out = str(Path(out_dir) / "pass1-original")
         capture_round_paths: list[str] = []
         round_records: list[dict] = []
+        active_ui_plugin = _resolve_android_ui_plugin(
+            android_ui_plugin, enabled=android_ui, has_device=has_device and bool(package_name),
+        )
         if three_rounds and has_device and package_name:
             from fxapk.dynamic.capture_sequence import run_rounds, targeted_hooks
             from fxapk.dynamic.capture_adaptation import build_capture_adaptation
             interaction_callback = _window_callbacks(
-                during_round, android_ui_plugin,
+                during_round, active_ui_plugin,
                 serial=target_serial, package_name=package_name, sample_sha256=_apk_sha256(apk_path),
             )
-            if android_ui_plugin is not None and target_serial is None:
+            if active_ui_plugin is not None and target_serial is None:
                 steps.append(_step("Android UI 插件", _SKIPPED, "未钉定设备 serial，跳过 UI round driver"))
             if isinstance(report, Report):
                 report.meta["capture_adaptation"] = build_capture_adaptation(
@@ -415,7 +432,7 @@ def run(
                                  f"三轮采集产生 {len(capture_round_paths)} 份运行时材料；逐轮状态见步骤")
         else:
             single_interaction = _single_window_interaction(
-                during_round, android_ui_plugin,
+                during_round, active_ui_plugin,
                 serial=target_serial, package_name=package_name, sample_sha256=_apk_sha256(apk_path),
                 directory=Path(pass1_out),
             )
@@ -485,9 +502,18 @@ def run(
             )
         pass2_runtime_report: str | None = None
         pass2_variant: str = ""  # 旁路轮实测 variant（由 capture 按是否真注入 shim 算出，不由本层假定）
+        pass2_sha: str | None = None
+        pass2_step_status: str = ""
+        pass2_step_detail: str = ""
+        pass2_out: str = str(Path(out_dir) / "pass2-modified")
+        pass2_ran_on_wrapper: bool = False
+        pass2_antidetect_used: str = ""
+        base_identity_which = str(apk_identity["which"])
 
-        # 4.5) 旁路轮（第二遍，modified-runtime）：仅当①第一遍确有基线产物、②判据建议、③取得显式
-        #      行为修改授权，三者同时成立才跑。任一不满足 → 结构化 skipped + 写明原因，绝不自动提权。
+        # 4.5) 旁路轮（第二遍，modified-runtime）：
+        #      硬前置①第一遍确有基线产物、②判据建议（三轮模式同时审视 pcap 基线与 probe 轮）、
+        #      ③取得显式行为修改授权 OR（已 root 设备 + auto_bypass=True）。
+        #      去壳重打包按 best-effort 执行：成功则在 wrapper 上跑，跳过/失败/禁用则在原包上直接跑旁路抓包。
         pass1_payload = _read_runtime_payload(runtime_report_path)
         pass1_status = (str(next((record.get("status", "error") for record in round_records
                                  if record.get("kind") == "pcap"), "error")) if three_rounds and round_records
@@ -499,49 +525,81 @@ def run(
                 _step(_STEP_BYPASS, _SKIPPED, "无第一遍 original 基线产物，拒绝执行旁路轮（先修环境/重抓）")
             )
         else:
-            suggests, reason = _pass1_suggests_bypass(pass1_status, pass1_payload,
-                **({"instrumentation_expected": False} if three_rounds and round_records else {}))
+            suggests, reason = _evaluate_pass1_bypass(
+                pass1_status,
+                pass1_payload,
+                three_rounds=bool(three_rounds and round_records),
+                round_records=round_records,
+            )
             if not suggests:
                 # 第一遍健康：不跑旁路是正常路径，记一条 skipped 让"为什么没跑"可查（非降级）。
                 steps.append(_step(_STEP_BYPASS, _SKIPPED, reason))
-            elif not (allow_behavior_modification is True and antidetect == "java"):
-                # ★判据是弱代理（见 _pass1_suggests_bypass 的诚实边界），故绝不自动提权：
-                #   只把建议摆出来，由人决定是否授权重跑。假阳的代价止于一次确认。
-                steps.append(
-                    _step(
-                        _STEP_BYPASS,
-                        _SKIPPED,
-                        f"判据建议旁路，但未取得行为修改授权（--allow-behavior-modification --antidetect java）：{reason}",
-                    )
-                )
-            elif not repackage:
-                steps.append(
-                    _step(_STEP_BYPASS, _SKIPPED, f"判据建议旁路且已授权，但调用方已禁用去壳重打包：{reason}")
-                )
             else:
-                _emit(on_progress, f"旁路轮：{reason}（已授权，去壳重打包 + 行为修改 shim 重抓一遍）")
-                pass2_out = str(Path(out_dir) / "pass2-modified")
-                # ★恰好尝试一次、绝不重试；且全程不得影响第一遍已产出的主报告（旁路失败即退回 PCAP 主链）。
-                repack_step, wrapper_apk_path = _run_repackage(
-                    apk_path,
-                    package_name,
-                    # ★必须传主 out_dir，不能传 pass2_out：repackage 固定从 <out_dir>/dump 取脱壳 DEX，
-                    #   而脱壳产物落在主 out/dump（第 3 步产出）。传 pass2 子目录会让它找不到 DEX、
-                    #   旁路轮恒报"无料可重打包"；更糟的是若 pass2/dump 有旧残留还会用错 DEX。
-                    #   repack 自身产物落 <out_dir>/repack/，与两遍的 capture 产物目录不冲突。
-                    out_dir=out_dir,
-                    has_device=has_device,
-                    serial=target_serial,
-                    on_progress=on_progress,
-                )
-                repack_step = repack_step.copy()
-                repack_step["name"] = _STEP_BYPASS_REPACKAGE
-                steps.append(repack_step)
-                if repack_step.get("status") == _DONE and wrapper_apk_path:
-                    apk_identity["wrapper"] = {
-                        "path": wrapper_apk_path,
-                        "sha256": _apk_sha256(wrapper_apk_path),
-                    }
+                explicit_auth = allow_behavior_modification is True and antidetect != "off"
+                auto_enabled = False
+                if not explicit_auth and auto_bypass and has_device:
+                    if "rooted" in doctor_root_info:
+                        is_rooted = doctor_root_info["rooted"]
+                    else:
+                        is_rooted = device.probe_root_su_mode(target_serial) is not None
+                    auto_enabled = is_rooted
+                if not (explicit_auth or auto_enabled):
+                    steps.append(
+                        _step(
+                            _STEP_BYPASS,
+                            _SKIPPED,
+                            f"判据建议旁路，但未取得行为修改授权（--allow-behavior-modification --antidetect both|java|native，或已 root 设备启用 --auto-bypass）：{reason}",
+                        )
+                    )
+                else:
+                    effective_allow_mod = True
+                    effective_antidetect = antidetect if antidetect != "off" else "both"
+                    pass2_antidetect_used = effective_antidetect
+                    auth_label = "显式授权" if explicit_auth else "Root 真机自动启用旁路"
+                    _emit(
+                        on_progress,
+                        f"旁路轮：{reason}（{auth_label}，antidetect={effective_antidetect}）",
+                    )
+                    # ★去壳重打包按 best-effort 执行：成功则跑 wrapper，禁用/跳过/失败则直接在已装原包上跑旁路抓包。
+                    if repackage:
+                        repack_step, wrapper_apk_path = _run_repackage(
+                            apk_path,
+                            package_name,
+                            # ★必须传主 out_dir，不能传 pass2_out：repackage 固定从 <out_dir>/dump 取脱壳 DEX，
+                            #   而脱壳产物落在主 out/dump（第 3 步产出）。
+                            out_dir=out_dir,
+                            has_device=has_device,
+                            serial=target_serial,
+                            on_progress=on_progress,
+                        )
+                        repack_step = repack_step.copy()
+                        repack_step["name"] = _STEP_BYPASS_REPACKAGE
+                        steps.append(repack_step)
+                        if repack_step.get("status") == _DONE and wrapper_apk_path:
+                            apk_identity["wrapper"] = {
+                                "path": wrapper_apk_path,
+                                "sha256": _apk_sha256(wrapper_apk_path),
+                            }
+                            pass2_ran_on_wrapper = True
+                        else:
+                            logger.info(
+                                "[auto] 去壳重打包未产出 wrapper（status=%s），旁路轮直接在原包上执行",
+                                repack_step.get("status"),
+                            )
+                    else:
+                        steps.append(
+                            _step(
+                                _STEP_BYPASS_REPACKAGE,
+                                _SKIPPED,
+                                "调用方已禁用去壳重打包，旁路轮直接在已安装原包上执行",
+                            )
+                        )
+                    pass2_interaction = _single_window_interaction(
+                        during_round, active_ui_plugin,
+                        serial=target_serial, package_name=package_name,
+                        sample_sha256=_apk_sha256(apk_path),
+                        directory=Path(pass2_out),
+                    )
                     pass2_step, pass2_path = _run_capture(
                         package_name,
                         out_dir=pass2_out,
@@ -550,38 +608,80 @@ def run(
                         duration=capture_duration,
                         on_progress=on_progress,
                         confirm=confirm,
-                        # ★不把静态 report 传进旁路轮：第二遍只产独立 runtime_report.json，
-                        #   不并入任何 Report、不跑第二份 closure（保 S2 的报告级 variant 单值不破）。
                         report=None,
-                        allow_behavior_modification=True,
-                        antidetect="java",
+                        allow_behavior_modification=effective_allow_mod,
+                        antidetect=effective_antidetect,
                         pass_tag="pass2",  # 设备侧 floor pcap 与第一遍分开，绝不覆盖 original 基线
+                        interaction=pass2_interaction,
                     )
                     pass2_step = pass2_step.copy()
                     pass2_step["name"] = _STEP_BYPASS_CAPTURE
                     steps.append(pass2_step)
-                    if pass2_step.get("status") in (_DONE, _DEGRADED) and pass2_path:
+                    pass2_step_status = str(pass2_step.get("status") or "")
+                    pass2_step_detail = str(pass2_step.get("detail") or "")
+                    if pass2_step_status in (_DONE, _DEGRADED) and pass2_path:
                         pass2_runtime_report = pass2_path
-                        # ★不假定旁路轮一定是 modified-runtime：capture 按**实际是否注入了 shim**
-                        #   计算 variant（frida 会话失败回退 subprocess 时它诚实写 original-runtime）。
-                        #   这里必须读回它的结论，否则主报告会宣称"诱导轮"而实际那轮根本没注入。
+                        # ★据实读回 capture 的实测 variant（shim 实际未注入时为 original-runtime）。
                         pass2_variant = str(
                             _read_runtime_payload(pass2_path).get("runtime_variant") or ""
                         ) or "unknown"
-                else:
-                    steps.append(
-                        _step(_STEP_BYPASS_CAPTURE, _SKIPPED, "去壳重打包未产出 wrapper APK，旁路轮未执行")
-                    )
+                        from fxapk.core.integrity import sha256_file
 
-        # 4.9) 落 APK 身份：★必须在合并**之前**写进 meta，否则 merge 重渲出的报告里没有这一栏——
-        #      「这份运行时证据采自哪个 APK（原版还是去壳重打包版）、哈希多少」是取证溯源的硬要求。
-        #      旁路轮若产出了独立 runtime_report，指针一并挂上（该份是 modified-runtime，不并入主报告）。
+                        try:
+                            if Path(pass2_path).is_file():
+                                pass2_sha = sha256_file(pass2_path)
+                        except OSError:
+                            logger.warning("[auto] 计算旁路轮 runtime_report sha256 失败：%s", pass2_path)
+                            pass2_sha = None
+
+        # 4.9) 落 APK 身份并把旁路轮产物接入主报告合并链：
+        #      - 保留 pass2_runtime_report / pass2_runtime_variant（实测值）与 pass2_runtime_report_sha256；
+        #      - 若旁路轮跑在 wrapper 上且当前身份非 unknown，更新 which="wrapper"（绝不覆盖安装失败产生的 unknown）；
+        #      - 把校验哈希后的旁路轮 runtime_report.json 并入主报告（端点、凭据、解密明文与 capture_quality）。
+        pass2_verified_hashes: dict[str, str] = {}
+        if pass2_runtime_report:
+            apk_identity["pass2_runtime_report"] = pass2_runtime_report
+            apk_identity["pass2_runtime_variant"] = pass2_variant or "unknown"
+            if pass2_sha:
+                apk_identity["pass2_runtime_report_sha256"] = pass2_sha
+            if pass2_ran_on_wrapper and apk_identity.get("which") != "unknown":
+                apk_identity["which"] = "wrapper"
+
+        if three_rounds and round_records:
+            for record in round_records:
+                record.setdefault("identity_which", base_identity_which)
+            if pass2_runtime_report and pass2_sha:
+                round_records.append({
+                    "round": len(round_records) + 1,
+                    "kind": "bypass",
+                    "mode": "both",
+                    "duration_seconds": capture_duration,
+                    "output_dir": pass2_out,
+                    "requested_hooks": [f"antidetect:{pass2_antidetect_used or 'both'}"],
+                    "status": pass2_step_status or _DONE,
+                    "reason": pass2_step_detail,
+                    "observation_method": "instrumented_bypass",
+                    "identity_verified": False,
+                    "identity_which": str(apk_identity.get("which") or "unknown"),
+                    "sample_sha256": _apk_sha256(apk_path),
+                    "runtime_report_path": pass2_runtime_report,
+                    "runtime_report_sha256": pass2_sha,
+                    "pass_tag": "pass2",
+                })
+                if pass2_runtime_report not in capture_round_paths:
+                    capture_round_paths.append(pass2_runtime_report)
+        elif pass2_runtime_report:
+            if pass2_sha:
+                pass2_verified_hashes[pass2_runtime_report] = pass2_sha
+                if pass2_runtime_report not in capture_round_paths:
+                    capture_round_paths.append(pass2_runtime_report)
+            else:
+                logger.warning(
+                    "[auto] 旁路轮 runtime_report.json 不存在或无法计算哈希，跳过并入主报告：%s",
+                    pass2_runtime_report,
+                )
+
         if report is not None:
-            if pass2_runtime_report:
-                apk_identity["pass2_runtime_report"] = pass2_runtime_report
-                # 旁路轮的**实测** variant（可能是 original-runtime——授权了但 frida 会话失败回退
-                # subprocess 时 shim 根本没进去）。据实记录，报告据此渲染，不替它宣称"诱导轮"。
-                apk_identity["pass2_runtime_variant"] = pass2_variant or "unknown"
             report.meta["capture_apk_identity"] = apk_identity
             if three_rounds and round_records:
                 report.meta["capture_rounds"] = [
@@ -603,6 +703,7 @@ def run(
                 steps=steps,
                 report_paths=report_paths,
                 delivery_sink=delivery_sink,
+                pass2_verified_hashes=pass2_verified_hashes or None,
             )
         except KeyboardInterrupt as exc:
             raise AutoCancelled("merge_interrupted") from exc
@@ -612,10 +713,13 @@ def run(
 
             report.meta["capture_safety_comparison"] = compare_rounds(report.meta.get("capture_rounds", []))
             from fxapk.dynamic.capture_sequence import complement_decryption
-            report.meta["cross_round_decryption"] = complement_decryption(report, round_records)
+            original_round_records = [rec for rec in round_records if rec.get("kind") != "bypass"]
+            report.meta["cross_round_decryption"] = complement_decryption(report, original_round_records)
             from fxapk.core.closure import evaluate_capture_quality, refresh_visibility_snapshot
             report.meta["capture_quality"] = evaluate_capture_quality(
-                {"sequence_rounds": report.meta.get("capture_rounds", [])})
+                {"sequence_rounds": report.meta.get("capture_rounds", [])},
+                **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+            )
             refresh_visibility_snapshot(report.meta)
 
         # 6) 案件闭环：无论动态是否完整，只要静态报告存在都执行并把缺口显式写入报告。
@@ -631,6 +735,7 @@ def run(
                     online=online,
                     mode=mode,
                     require_dynamic=has_device,
+                    strict_unmodified_closure=strict_unmodified_closure,
                     on_progress=on_progress,
                     delivery_sink=delivery_sink,
                     report_paths=report_paths,
@@ -763,6 +868,12 @@ def _run_doctor(
 
         result = doctor.run(serial=serial, auto_fix=auto_fix, on_progress=on_progress)
         items = result.get("items") or [] if isinstance(result, dict) else []
+        root_sink = _DOCTOR_ROOT_SINK.get()
+        if root_sink is not None and isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict) and it.get("name") == "设备 root":
+                    root_sink["rooted"] = bool(it.get("ok"))
+                    break
         ok = bool(result.get("ok")) if isinstance(result, dict) else False
         n_ok = sum(1 for it in items if isinstance(it, dict) and it.get("ok"))
         detail = (
@@ -774,6 +885,29 @@ def _run_doctor(
     except Exception:  # noqa: BLE001 - 体检失败不中断流水线
         logger.exception("[auto] 环境体检步骤异常")
         return _step(_STEP_DOCTOR, _ERROR, "环境体检发生未预期异常（详见日志）")
+
+
+def _resolve_android_ui_plugin(
+    explicit_plugin: AndroidUiPlugin | None,
+    *,
+    enabled: bool,
+    has_device: bool,
+) -> AndroidUiPlugin | None:
+    """仅在有设备且启用 --android-ui 时惰性发现 fxapk-android-ui 插件（离线零冷启动开销）。"""
+    if explicit_plugin is not None:
+        return explicit_plugin
+    if not enabled or not has_device:
+        return None
+    try:
+        from fxapk.plugins.registry import discover_plugins
+
+        plugins, _statuses = discover_plugins(("android_ui",))
+        for plugin in plugins:
+            if callable(getattr(plugin, "run_round", None)):
+                return plugin
+    except Exception:  # noqa: BLE001 - 可选插件发现失败绝不阻断抓包主链
+        logger.debug("[auto] 惰性发现 android_ui 插件失败（已忽略）", exc_info=True)
+    return None
 
 
 def _window_callbacks(
@@ -1320,26 +1454,32 @@ def _run_repackage(
         return _step(_STEP_REPACKAGE, _ERROR, "去壳重打包发生未预期异常（详见日志）"), None
 
 
+def _explicit_int_zero(sources: tuple[Mapping[str, Any], ...], key: str) -> bool:
+    """仅当某层级显式存在非 bool 整数键且等于 0 时返回 True；字段缺失返回 False。"""
+    for src in sources:
+        if key in src:
+            val = src.get(key)
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val == 0
+    return False
+
+
 def _pass1_suggests_bypass(capture_status: str, rr_payload: dict, *, instrumentation_expected: bool = True) -> tuple[bool, str]:
     """据第一遍（original 基线）的产出，判断是否**建议**跑第二遍旁路。纯函数，绝不抛。
 
     Returns:
         ``(建议与否, 理由)``。理由恒为人可读的中文串——即便判"不建议"也给出原因，
         调用方要拿它写进 skipped 步骤的 detail，说明"为什么没跑第二遍"。
-
-    ★判据的诚实边界（写死在这里，防后人把弱代理当强证据）：
-      - "业务端点为零" 与 "hook 未就绪" 都**区分不了**「样本装死/反检测顶回来了」与
-        「这个样本本来就没有业务流量」——两者在当前信号下形态相同。
-      - 第一遍不注入 shim，因此**没有**任何 antidetect 观测可用，"明确反检测"没有强信号。
-      → 故本函数只产出「建议」，第二遍必须另有显式授权才会真跑（见调用方）。弱代理的假阳
-        只会多花一次授权确认，不会自动把诱导观测灌进证据链。
     """
     if capture_status not in (_DONE, _DEGRADED):
         return False, "第一遍未产出 original 基线（先修环境/重抓），不进第二遍"
+    if not isinstance(rr_payload, Mapping):
+        return False, "第一遍基线不可判定（runtime_report 缺失），拒绝据以推荐旁路"
     signals = rr_payload.get("capture_signals")
     signals = signals if isinstance(signals, dict) else {}
-    # ★字段缺失 ≠ 零。缺 endpoint_total 说明这份 payload 本身不可信（旧格式/写坏），此时既不能说
-    #   「端点为零」（那是替它下结论、并据以推荐一次会污染证据的旁路），也不该放行——按「基线不可判定」
+    quality = signals.get("quality")
+    quality = quality if isinstance(quality, dict) else {}
+    # ★字段缺失 ≠ 零。缺 endpoint_total 说明这份 payload 本身不可信（旧格式/写坏），此时按「基线不可判定」
     #   拒绝，遵「不可判定不得返回正常值」。有合法 endpoints 数组时可退而求其次按其长度判。
     total = rr_payload.get("endpoint_total")
     if not isinstance(total, int) or isinstance(total, bool) or total < 0:
@@ -1349,24 +1489,79 @@ def _pass1_suggests_bypass(capture_status: str, rr_payload: dict, *, instrumenta
     if total is None:
         return False, "第一遍基线不可判定（runtime_report 缺 endpoint_total/endpoints），拒绝据以推荐旁路"
 
+    count_sources: tuple[Mapping[str, Any], ...] = (quality, signals, rr_payload)
     reasons: list[str] = []
     if total == 0:
         reasons.append("业务端点为零")
+    if _explicit_int_zero(count_sources, "business_candidate_count"):
+        reasons.append("业务候选端点为零")
+    if _explicit_int_zero(count_sources, "target_attributed_count"):
+        reasons.append("目标归属端点为零")
     if instrumentation_expected and signals.get("frida_retreated") is True:
         reasons.append(f"frida 秒退熔断（{signals.get('frida_retreat_count') or 0} 次）")
     hook_status = signals.get("hook_ready_status")
     if instrumentation_expected and hook_status in ("unconfirmed", "none"):
         reasons.append(f"frida hook 未就绪（{hook_status}，疑反 frida）")
     if capture_status == _DEGRADED:
-        # `_fold_dynamic_step` 会把 DynamicResult 的 degraded 折成 error（全局既有行为，不在本片动），
-        # 但 `_run_capture` 局部还原了该状态——degraded＝「跑完了、只是没有可用证据路径」，与「压根没
-        # 跑起来」的 error 语义完全不同，正是判断要不要旁路的关键信号，故本分支在生产链路可达。
         reasons.append("抓包降级（无证据路径）")
     if not reasons:
-        # ★措辞不得替信号下结论：hook_ready_status 缺失时我们只是"没看到触发信号"，不等于"hook 就绪"
-        #   （那是在报告一个我们并不知道的事实）。只陈述已知：没有任何一条旁路判据被触发。
         return False, "第一遍未出现旁路触发信号（业务端点非零、未秒退、无降级），无需旁路"
     return True, "；".join(reasons)
+
+
+def _evaluate_pass1_bypass(
+    pass1_status: str,
+    pass1_payload: dict,
+    *,
+    three_rounds: bool,
+    round_records: list[dict],
+) -> tuple[bool, str]:
+    """评估第一遍（单轮或三轮 pcap+probe）是否建议执行旁路轮。"""
+    if not three_rounds:
+        return _pass1_suggests_bypass(pass1_status, pass1_payload, instrumentation_expected=True)
+
+    pcap_suggests, pcap_reason = _pass1_suggests_bypass(
+        pass1_status, pass1_payload, instrumentation_expected=False,
+    )
+    if "不可判定" in pcap_reason:
+        return False, pcap_reason
+
+    probe_suggests = False
+    probe_reason = ""
+    probe_rec = next((rec for rec in round_records if rec.get("kind") == "probe"), None)
+    if isinstance(probe_rec, dict):
+        probe_status = str(probe_rec.get("status") or "")
+        probe_path = str(probe_rec.get("runtime_report_path") or "")
+        probe_payload = _read_runtime_payload(probe_path) if probe_path else {}
+        if probe_status in (_DONE, _DEGRADED) and probe_payload:
+            probe_suggests, probe_reason = _pass1_suggests_bypass(
+                probe_status, probe_payload, instrumentation_expected=True,
+            )
+            if "不可判定" in probe_reason:
+                probe_suggests = False
+                probe_reason = ""
+        elif probe_status == _ERROR and probe_payload:
+            probe_signals = probe_payload.get("capture_signals")
+            if isinstance(probe_signals, dict):
+                err_reasons: list[str] = []
+                if probe_signals.get("frida_retreated") is True:
+                    err_reasons.append(
+                        f"frida 秒退熔断（{probe_signals.get('frida_retreat_count') or 0} 次）"
+                    )
+                hook_status = probe_signals.get("hook_ready_status")
+                if hook_status in ("unconfirmed", "none"):
+                    err_reasons.append(f"frida hook 未就绪（{hook_status}，疑反 frida）")
+                if err_reasons:
+                    probe_suggests = True
+                    probe_reason = "；".join(err_reasons)
+
+    if pcap_suggests and probe_suggests:
+        if probe_reason == pcap_reason:
+            return True, pcap_reason
+        return True, f"基线轮：{pcap_reason}；探针轮：{probe_reason}"
+    if probe_suggests:
+        return True, f"探针轮：{probe_reason}"
+    return pcap_suggests, pcap_reason
 
 
 def _read_runtime_payload(runtime_report_path: str) -> dict:
@@ -1487,8 +1682,9 @@ def _merge_capture_stage(
     steps: list[StepResult],
     report_paths: list[str],
     delivery_sink: list[object],
+    pass2_verified_hashes: Mapping[str, str] | None = None,
 ) -> None:
-    """Merge existing capture reports in order; only multi-round output has a hash gate.
+    """Merge existing capture reports in order; multi-round and Pass-2 outputs enforce a hash gate.
 
     Single-round degraded capture still produced a runtime report: merge it so its quality and
     input gaps reach the report instead of reading as "no runtime observation".
@@ -1503,6 +1699,19 @@ def _merge_capture_stage(
                 if namespace is None:
                     steps.append(_step(_STEP_MERGE, _ERROR, "运行时材料已变化或缺失，拒绝合并"))
                     continue
+            elif pass2_verified_hashes and round_path in pass2_verified_hashes:
+                from fxapk.core.integrity import sha256_file
+
+                expected_pass2 = pass2_verified_hashes[round_path]
+                try:
+                    unchanged = sha256_file(round_path) == expected_pass2
+                except OSError:
+                    logger.warning("[auto] 旁路轮 runtime_report.json 校验读取失败：%s", round_path)
+                    unchanged = False
+                if not unchanged:
+                    steps.append(_step(_STEP_MERGE, _ERROR, "旁路轮运行时材料已变化或缺失，拒绝合并"))
+                    continue
+                namespace = f"capture:{expected_pass2}"
             merge_step, merge_paths = _run_merge(
                 report,
                 round_path,
@@ -1521,7 +1730,7 @@ def _merge_capture_stage(
                         row["merge_status"] = merge_step["status"]
                         payload = _read_runtime_payload(round_path)
                         row["artifact_verified"] = True
-                        row["identity_which"] = apk_identity.get("which", "unknown")
+                        row["identity_which"] = row.get("identity_which") or apk_identity.get("which", "unknown")
                         original_identity = apk_identity.get("original")
                         row["original_sample_sha256"] = (
                             original_identity.get("sha256") if isinstance(original_identity, dict) else None)
@@ -1688,6 +1897,7 @@ def _run_closure(
     online: bool,
     mode: str,
     require_dynamic: bool,
+    strict_unmodified_closure: bool = False,
     on_progress: Callable[[str], None] | None,
     report_paths: list[str],
     delivery_sink: list[object] | None = None,
@@ -1715,6 +1925,7 @@ def _run_closure(
                 online=online,
                 mode=mode,
                 require_dynamic=require_dynamic,
+                strict_unmodified_closure=strict_unmodified_closure,
             ),
         )
         json_written: Path | None = None

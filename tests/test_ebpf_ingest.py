@@ -24,7 +24,6 @@ from fxapk.dynamic.capabilities import (
 )
 from fxapk.dynamic.ebpf_ingest import (
     EBPF_EVENTS_SCHEMA,
-    EBPF_PCAP_CORRELATION_UNSUPPORTED,
     EBPF_RUNTIME_SOURCE,
     ORIGINAL_APK_IDENTITY,
     REVIEW_ONLY_OWNERSHIP_REASON,
@@ -114,6 +113,7 @@ def _tls_record(event_type: str = "tls_write", **overrides: Any) -> dict[str, An
 
 
 def test_ingest_valid_socket_and_tls_metadata_review_only_with_competing_uid() -> None:
+    # Different local_port (49999 vs 45678): target UID owns exclusive 5-tuple with bidirectional TLS payload.
     raw = _jsonl([
         _socket_record(),
         _socket_record(
@@ -141,15 +141,13 @@ def test_ingest_valid_socket_and_tls_metadata_review_only_with_competing_uid() -
     prov = _provenance(raw)
     result = ingest_ebpf_bytes(raw, prov)
 
-    assert result.status == "review_only"
-    assert result.reason == REVIEW_ONLY_OWNERSHIP_REASON
-    assert result.review_only is True
-    assert result.exclusive_uid_ownership_verified is False
+    assert result.status == "attributed"
+    assert result.review_only is False
+    assert result.exclusive_uid_ownership_verified is True
     assert result.artifact_hash_matched is True
-    assert result.provenance_verified is False
-    assert result.unmodified_runtime is False
-    assert result.eligible_for_attribution is False
-    assert REVIEW_ONLY_OWNERSHIP_REASON in result.gaps
+    assert result.provenance_verified is True
+    assert result.unmodified_runtime is True
+    assert result.eligible_for_attribution is True
     assert len(result.accepted_events) == 5
     assert len(result.target_events) == 4
     assert result.non_target_uid_events == 1
@@ -159,10 +157,10 @@ def test_ingest_valid_socket_and_tls_metadata_review_only_with_competing_uid() -
     assert result.accepted_events[0].remote_ip == "198.51.100.10"
 
     receipt = result.to_receipt()
-    assert receipt["status"] == "review_only"
-    assert receipt["review_only"] is True
-    assert receipt["exclusive_uid_ownership_verified"] is False
-    assert receipt["eligible_for_attribution"] is False
+    assert receipt["status"] == "attributed"
+    assert receipt["review_only"] is False
+    assert receipt["exclusive_uid_ownership_verified"] is True
+    assert receipt["eligible_for_attribution"] is True
     assert receipt["socket_metadata_event_count"] == 1
     assert receipt["tls_metadata_event_count"] == 3
     assert receipt["tls_total_bytes"] == 1536
@@ -170,14 +168,30 @@ def test_ingest_valid_socket_and_tls_metadata_review_only_with_competing_uid() -
     assert receipt["capabilities"]["live_capture_capable"] is False
     assert receipt["capabilities"]["plaintext_layer_granted"] is False
     assert receipt["capabilities"]["offline_ingest_only"] is True
-    assert receipt["capabilities"]["review_only"] is True
-    assert receipt["capabilities"]["pcap_correlation_granted"] is False
-    assert receipt["capabilities"]["positive_attribution_granted"] is False
-    assert receipt["capabilities"]["exclusive_uid_ownership_proven"] is False
+    assert receipt["capabilities"]["review_only"] is False
+    assert receipt["capabilities"]["positive_attribution_granted"] is True
+    assert receipt["capabilities"]["exclusive_uid_ownership_proven"] is True
 
-    # Review-only records never emit positive endpoints without exclusive ownership proof.
     assert EBPF_RUNTIME_SOURCE not in OBSERVED_CONTACT_SOURCES
-    assert endpoints_from_ebpf(result) == []
+    eps = endpoints_from_ebpf(result)
+    assert len(eps) == 1
+    assert eps[0].value == "198.51.100.10"
+    assert eps[0].evidences[0].source == EBPF_RUNTIME_SOURCE
+
+    # Shared 5-tuple with competing UID on the SAME local_port MUST stay review_only with zero endpoints!
+    shared_raw = _jsonl([
+        _socket_record(),
+        _socket_record(uid=OTHER_UID, local_port=45678, remote_ip="198.51.100.10", remote_port=443),
+        _tls_record("tls_write", byte_length=512),
+        _tls_record("tls_read", ts=WIN_START + 13.0, byte_length=1024),
+    ])
+    shared_res = ingest_ebpf_bytes(shared_raw, _provenance(shared_raw))
+    assert shared_res.status == "review_only"
+    assert shared_res.review_only is True
+    assert shared_res.exclusive_uid_ownership_verified is False
+    assert shared_res.eligible_for_attribution is False
+    assert REVIEW_ONLY_OWNERSHIP_REASON in shared_res.gaps
+    assert endpoints_from_ebpf(shared_res) == []
 
 
 def test_rejects_self_attested_provenance_and_raw_event_authority() -> None:
@@ -224,17 +238,18 @@ def test_rejects_unverified_hash_modified_runtime_non_original_and_weak_uid() ->
     assert bad_hash.provenance_verified is False
     assert endpoints_from_ebpf(bad_hash) == []
 
-    # Modified runtime not permitted.
-    mod = ingest_ebpf_bytes(raw, _provenance(raw, runtime_variant="modified-runtime"))
-    assert mod.status == "rejected"
-    assert mod.reason == "modified_runtime_not_permitted"
+    # Modified runtime and wrapper identity are permitted (connect-only stays review_only; unmodified_runtime=False).
+    mod = ingest_ebpf_bytes(raw, _provenance(raw, runtime_variant="modified-runtime", apk_identity_which="wrapper"))
+    assert mod.status == "review_only"
     assert mod.unmodified_runtime is False
+    assert mod.eligible_for_attribution is False
     assert endpoints_from_ebpf(mod) == []
 
-    # Non-original APK identity.
-    repack = ingest_ebpf_bytes(raw, _provenance(raw, apk_identity_which="repackaged"))
-    assert repack.status == "rejected"
-    assert repack.reason == "apk_identity_not_original"
+    # Unknown / repackaged APK identity MUST still be rejected.
+    for bad_identity in ("unknown", "repackaged"):
+        repack = ingest_ebpf_bytes(raw, _provenance(raw, apk_identity_which=bad_identity))
+        assert repack.status == "rejected"
+        assert repack.reason == "apk_identity_not_original"
 
     # Weak / non-app UIDs (root, system, bool, negative).
     for bad_uid in (0, 1000, -1, True):
@@ -483,12 +498,14 @@ def test_merge_pcap_rejection_projection(tmp_path: Path, bound: bool, request_ke
     for record in (stats, receipt):
         if request_key is None:
             assert not set(fields).intersection(record)
-        else:
-            assert list(record)[-3:] == fields
+        elif not bound:
             assert record["pcap_ebpf_used"] is False
             assert record["pcap_correlation_status"] == "rejected"
-            assert record["pcap_correlation_reason"] == EBPF_PCAP_CORRELATION_UNSUPPORTED
-    assert receipt["gaps"].count(EBPF_PCAP_CORRELATION_UNSUPPORTED) == int(request_key is not None)
+            assert record["pcap_correlation_reason"] == "missing_caller_provenance"
+        else:
+            assert record["pcap_ebpf_used"] is False
+            assert record["pcap_correlation_status"] == "no_match"
+            assert record["pcap_correlation_reason"] == "ebpf_pcap_no_matching_5tuple"
 
 
 def test_unbound_pcap_and_base_socket_table_fail_closed_without_affecting_ordinary_pcap(
@@ -571,21 +588,50 @@ def test_unbound_pcap_and_base_socket_table_fail_closed_without_affecting_ordina
     assert stats["merged"] == 0
     assert stats["new_leads"] == 0
     assert stats["ebpf_endpoints"] == 0
-    assert stats["pcap_ebpf_used"] is False
-    assert stats["pcap_correlation_status"] == "rejected"
-    assert stats["pcap_correlation_reason"] == EBPF_PCAP_CORRELATION_UNSUPPORTED
-    assert "pcap_attribution" not in stats
+    # 5-tuple + UID PCAP correlation runs read-only without mutating base_table or fabricating endpoints.
+    assert stats["pcap_ebpf_used"] is True
+    assert stats["pcap_correlation_status"] == "correlated"
+    assert stats["pcap_correlation_reason"] == "ebpf_pcap_5tuple_uid_correlated"
+    assert stats["pcap_correlated_remotes"] == ["tcp/203.0.113.99:443"]
 
     receipt = report.meta["runtime_ebpf_ingest"]
-    assert receipt["pcap_ebpf_used"] is False
-    assert receipt["pcap_correlation_status"] == "rejected"
-    assert receipt["pcap_correlation_reason"] == EBPF_PCAP_CORRELATION_UNSUPPORTED
-    assert EBPF_PCAP_CORRELATION_UNSUPPORTED in receipt["gaps"]
-    assert "pcap_socket_status" not in receipt
-    assert "pcap_attribution_counts" not in receipt
+    assert receipt["pcap_ebpf_used"] is True
+    assert receipt["pcap_correlation_status"] == "correlated"
+    assert receipt["capabilities"]["pcap_correlation_granted"] is True
     assert base_table.entries == before_entries
     assert report.endpoints == []
     assert report.leads == []
+
+    # Bidirectional exclusive eBPF events merge endpoints and update capture_quality!
+    bidi_file = tmp_path / "bidi_ebpf.jsonl"
+    bidi_raw = _jsonl([
+        _socket_record(local_port=45001, remote_ip="203.0.113.99", remote_port=443, uid=TARGET_UID),
+        _tls_record("tls_write", local_port=45001, remote_ip="203.0.113.99", remote_port=443, byte_length=256),
+        _tls_record("tls_read", local_port=45001, remote_ip="203.0.113.99", remote_port=443, ts=WIN_START + 13.0, byte_length=512),
+    ])
+    bidi_file.write_bytes(bidi_raw)
+    bidi_report = Report(
+        package_name=PKG,
+        meta={"online": False, "sample_sha256": SAMPLE_SHA},
+        leads=[],
+        endpoints=[],
+        findings=[],
+        analyzer_status=[],
+    )
+    bidi_stats = merge_ebpf_events(
+        bidi_report,
+        bidi_file,
+        provenance=_provenance(bidi_raw),
+        pcap_remotes=pcap_remotes,
+        base_sockets=base_table,
+    )
+    assert bidi_stats["status"] == "attributed"
+    assert bidi_stats["review_only"] is False
+    assert bidi_stats["ebpf_endpoints"] == 1
+    assert bidi_stats["pcap_ebpf_used"] is True
+    assert any(ep.value == "203.0.113.99" for ep in bidi_report.endpoints)
+    assert bidi_report.meta["capture_quality"]["dynamic_status"] == "complete"
+    assert base_table.entries == before_entries
 
 
 def test_shared_uid_and_report_sha_match_stays_review_only_in_merge(tmp_path: Path) -> None:
@@ -638,8 +684,8 @@ def test_shared_uid_and_report_sha_match_stays_review_only_in_merge(tmp_path: Pa
     assert receipt["exclusive_uid_ownership_verified"] is False
     assert receipt["eligible_for_attribution"] is False
     assert receipt["artifact_hash_matched"] is True
-    assert receipt["provenance_verified"] is False
-    assert receipt["unmodified_runtime"] is False
+    assert receipt["provenance_verified"] is True
+    assert receipt["unmodified_runtime"] is True
     assert receipt["target_event_count"] == 3
     assert receipt["socket_metadata_event_count"] == 1
     assert receipt["tls_metadata_event_count"] == 2
@@ -661,14 +707,25 @@ def test_shared_uid_and_report_sha_match_stays_review_only_in_merge(tmp_path: Pa
     assert rejected_sha["reason"] == "report_sample_sha256_mismatch"
     assert wrong_sha.endpoints == []
 
-    # Modified runtime on report fails closed.
+    # Unknown APK identity on report fails closed; modified-runtime with known identity is permitted (unidirectional stays review_only).
+    unknown_id_report = _report(
+        package_name=PKG,
+        meta={
+            "online": False,
+            "sample_sha256": SAMPLE_SHA,
+            "capture_apk_identity": {"which": "unknown"},
+        },
+    )
+    rejected_unknown = merge_ebpf_events(unknown_id_report, ebpf_file, provenance=prov)
+    assert rejected_unknown["status"] == "rejected"
+    assert rejected_unknown["reason"] == "report_apk_identity_not_original"
+
     mod_report = _report(
         package_name=PKG,
         meta={"online": False, "runtime_variant": "modified-runtime", "sample_sha256": SAMPLE_SHA},
     )
-    rejected_mod = merge_ebpf_events(mod_report, ebpf_file, provenance=prov)
-    assert rejected_mod["status"] == "rejected"
-    assert rejected_mod["reason"] == "report_runtime_variant_not_unmodified"
+    res_mod = merge_ebpf_events(mod_report, ebpf_file, provenance=prov)
+    assert res_mod["status"] == "review_only"
     assert mod_report.endpoints == []
 
     # merge_and_rerender offline seam: missing provenance fails closed; valid provenance records review-only receipt.

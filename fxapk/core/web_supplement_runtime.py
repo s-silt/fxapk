@@ -320,6 +320,7 @@ def apply_verified(
         _merge_findings,
         _parse_verified,
         _publish,
+        assess_report_sideload,
         clamp_web_only_leads,
         merge_candidates,
     )
@@ -465,6 +466,12 @@ def apply_verified(
     if isinstance(coverage, dict) and coverage:
         receipt["coverage"] = coverage
     receipt["capture_started"] = capture_started
+    if parsed.get("web_sideload_surface"):
+        assess_report_sideload(
+            report,
+            parsed.get("web_sideload_surface"),
+            web_endpoints=parsed.get("endpoints"),
+        )
     _remember_runtime(report, receipt, material_dir)
     return _jsonable_receipt(receipt)
 

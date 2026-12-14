@@ -38,7 +38,7 @@ from fxapk.core.json_contract import (
     reject_nonfinite_json_constant,
 )
 from fxapk.core.json_io import BoundedJsonError, loads_bounded
-from fxapk.core.models import Endpoint
+from fxapk.core.models import Endpoint, Evidence, EvidenceScope
 from fxapk.dynamic.capabilities import offline_ebpf_capability_summary
 
 logger = logging.getLogger(__name__)
@@ -46,9 +46,38 @@ logger = logging.getLogger(__name__)
 EBPF_EVENTS_SCHEMA = "fxapk.ebpf-events.v1"
 EBPF_RUNTIME_SOURCE = "runtime-ebpf"
 UNMODIFIED_RUNTIME_VARIANT = "original-runtime"
+MODIFIED_RUNTIME_VARIANT = "modified-runtime"
+ALLOWED_RUNTIME_VARIANTS: frozenset[str] = frozenset({
+    UNMODIFIED_RUNTIME_VARIANT,
+    MODIFIED_RUNTIME_VARIANT,
+})
 ORIGINAL_APK_IDENTITY = "original"
+WRAPPER_APK_IDENTITY = "wrapper"
+ALLOWED_APK_IDENTITIES: frozenset[str] = frozenset({
+    ORIGINAL_APK_IDENTITY,
+    WRAPPER_APK_IDENTITY,
+})
 REVIEW_ONLY_OWNERSHIP_REASON = "unverified_exclusive_uid_ownership"
 EBPF_PCAP_CORRELATION_UNSUPPORTED = "ebpf_pcap_correlation_unverified_capture_clock"
+
+# Explicit private/local CIDR denylist instead of ipaddress.is_private:
+# Python 3.12 marks RFC 5737 TEST-NET ranges (192.0.2.0/24, 198.51.100.0/24,
+# 203.0.113.0/24, 2001:db8::/32) as is_private=True, while leakscan requires
+# synthetic tests to use those ranges as public-routable remote peers.
+_PRIVATE_REMOTE_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
 
 DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 HARD_MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -440,6 +469,63 @@ def _normalize_ip(value: object) -> str | None:
     return addr.compressed
 
 
+def _is_private_remote_ip(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    if addr.is_multicast or addr.is_loopback or addr.is_link_local or addr.is_unspecified:
+        return True
+    return any(addr in net for net in _PRIVATE_REMOTE_NETWORKS)
+
+
+def _canon_proto(proto: str | None) -> str | None:
+    if proto in ("tcp", "tcp6"):
+        return "tcp"
+    if proto in ("udp", "udp6"):
+        return "udp"
+    return proto
+
+
+def _find_exclusive_bidirectional_tuples(
+    accepted: list[EbpfEvent],
+    target_uid: int,
+) -> tuple[tuple[str, str, int, str, int], ...]:
+    """Return 5-tuples owned exclusively by *target_uid* with bidirectional non-private payload."""
+    uids_by_tuple: dict[tuple[str, str, int, str, int], set[int]] = {}
+    out_bytes_by_tuple: dict[tuple[str, str, int, str, int], int] = {}
+    in_bytes_by_tuple: dict[tuple[str, str, int, str, int], int] = {}
+
+    for ev in accepted:
+        proto = _canon_proto(ev.proto)
+        if (
+            proto is None
+            or ev.local_ip is None
+            or ev.local_port is None
+            or ev.remote_ip is None
+            or ev.remote_port is None
+        ):
+            continue
+        key = (proto, ev.local_ip, ev.local_port, ev.remote_ip, ev.remote_port)
+        uids_by_tuple.setdefault(key, set()).add(ev.uid)
+        if ev.uid != target_uid or ev.byte_length is None or ev.byte_length <= 0:
+            continue
+        if ev.event_type in ("socket_send", "tls_write"):
+            out_bytes_by_tuple[key] = out_bytes_by_tuple.get(key, 0) + ev.byte_length
+        elif ev.event_type in ("socket_recv", "tls_read"):
+            in_bytes_by_tuple[key] = in_bytes_by_tuple.get(key, 0) + ev.byte_length
+
+    verified: list[tuple[str, str, int, str, int]] = []
+    for key, uids in uids_by_tuple.items():
+        if uids != {target_uid}:
+            continue
+        if _is_private_remote_ip(key[3]):
+            continue
+        if out_bytes_by_tuple.get(key, 0) > 0 and in_bytes_by_tuple.get(key, 0) > 0:
+            verified.append(key)
+    return tuple(sorted(verified))
+
+
 def _is_forbidden_plaintext_key(key: str) -> bool:
     norm = key.strip().lower()
     if norm in _FORBIDDEN_PLAINTEXT_KEYS:
@@ -542,9 +628,9 @@ class EbpfEvent:
 
 @dataclass(frozen=True)
 class EbpfIngestResult:
-    """Structured result of bounded offline ``fxapk.ebpf-events.v1`` ingestion."""
+    """Structured result of bounded ``fxapk.ebpf-events.v1`` ingestion."""
 
-    status: str  # review_only | partial | rejected
+    status: str  # attributed | review_only | partial | rejected
     reason: str
     schema: str = EBPF_EVENTS_SCHEMA
     artifact_sha256: str = ""
@@ -559,6 +645,7 @@ class EbpfIngestResult:
     total_lines: int = 0
     accepted_events: tuple[EbpfEvent, ...] = field(default_factory=tuple)
     target_events: tuple[EbpfEvent, ...] = field(default_factory=tuple)
+    verified_tuples: tuple[tuple[str, str, int, str, int], ...] = field(default_factory=tuple)
     non_target_uid_events: int = 0
     observed_uids: tuple[int, ...] = field(default_factory=tuple)
     rejected_counts: dict[str, int] = field(default_factory=dict)
@@ -567,8 +654,14 @@ class EbpfIngestResult:
 
     @property
     def eligible_for_attribution(self) -> bool:
-        """Always False without window-scoped exclusive UID or per-process ownership proof."""
-        return False
+        """True iff provenance + exclusive target-UID bidirectional non-private 5-tuple payload verified."""
+        return bool(
+            self.provenance_verified
+            and self.exclusive_uid_ownership_verified
+            and not self.review_only
+            and self.verified_tuples
+            and self.status in ("attributed", "partial")
+        )
 
     def to_receipt(self) -> dict[str, Any]:
         """Return a JSON-serializable, strictly minimized review-only metadata receipt."""
@@ -628,19 +721,23 @@ class EbpfIngestResult:
         cap = offline_ebpf_capability_summary(
             provenance_verified=self.provenance_verified,
             unmodified_runtime=self.unmodified_runtime,
+            exclusive_uid_ownership_proven=self.exclusive_uid_ownership_verified,
+            pcap_correlation_granted=self.eligible_for_attribution,
+            positive_attribution_granted=self.eligible_for_attribution,
         )
         return {
             "schema": self.schema,
             "status": self.status,
             "reason": self.reason,
-            "review_only": True,
-            "exclusive_uid_ownership_verified": False,
+            "review_only": self.review_only,
+            "exclusive_uid_ownership_verified": self.exclusive_uid_ownership_verified,
             "artifact_sha256": self.artifact_sha256,
             "artifact_bytes": self.artifact_bytes,
             "artifact_hash_matched": self.artifact_hash_matched,
             "provenance_verified": self.provenance_verified,
             "unmodified_runtime": self.unmodified_runtime,
-            "eligible_for_attribution": False,
+            "eligible_for_attribution": self.eligible_for_attribution,
+            "verified_tuple_count": len(self.verified_tuples),
             "provenance_errors": list(self.provenance_errors),
             "provenance_authority": prov.provenance_authority if prov is not None else "",
             "capture_id": prov.capture_id if prov is not None else "",
@@ -730,9 +827,9 @@ def validate_caller_provenance(provenance: object) -> tuple[bool, tuple[str, ...
     ):
         errors.append("invalid_provenance_authority")
 
-    if provenance.apk_identity_which != ORIGINAL_APK_IDENTITY:
+    if provenance.apk_identity_which not in ALLOWED_APK_IDENTITIES:
         errors.append("apk_identity_not_original")
-    if provenance.runtime_variant != UNMODIFIED_RUNTIME_VARIANT:
+    if provenance.runtime_variant not in ALLOWED_RUNTIME_VARIANTS:
         errors.append("modified_runtime_not_permitted")
 
     if provenance.evidence_namespace is not None and (
@@ -1218,15 +1315,31 @@ def ingest_ebpf_bytes(
             gaps=tuple(sorted(gaps)),
         )
 
-    gaps.add(REVIEW_ONLY_OWNERSHIP_REASON)
-    status = "partial" if rejected_counts else "review_only"
-    reason = "ebpf_partial_records" if rejected_counts else REVIEW_ONLY_OWNERSHIP_REASON
+    unmodified = (
+        provenance.runtime_variant == UNMODIFIED_RUNTIME_VARIANT
+        and provenance.apk_identity_which == ORIGINAL_APK_IDENTITY
+    )
+    verified_tuples = _find_exclusive_bidirectional_tuples(accepted, provenance.target_uid)
+    exclusive_ok = bool(verified_tuples)
+    review_only = not exclusive_ok
+    if not exclusive_ok:
+        gaps.add(REVIEW_ONLY_OWNERSHIP_REASON)
+    if rejected_counts:
+        status = "partial"
+        reason = "ebpf_partial_records"
+    elif exclusive_ok:
+        status = "attributed"
+        reason = "exclusive_uid_bidirectional_verified"
+    else:
+        status = "review_only"
+        reason = REVIEW_ONLY_OWNERSHIP_REASON
     logger.info(
-        "[ebpf_ingest] 离线只读复核接纳完成：status=%s accepted=%d target=%d non_target=%d rejected=%d artifact=%s",
+        "[ebpf_ingest] eBPF 事件接纳完成：status=%s accepted=%d target=%d non_target=%d verified_tuples=%d rejected=%d artifact=%s",
         status,
         len(accepted),
         len(target_events),
         non_target_count,
+        len(verified_tuples),
         sum(rejected_counts.values()),
         computed_sha[:12],
     )
@@ -1236,12 +1349,15 @@ def ingest_ebpf_bytes(
         artifact_sha256=computed_sha,
         artifact_bytes=len(raw_bytes),
         artifact_hash_matched=True,
-        review_only=True,
-        exclusive_uid_ownership_verified=False,
+        provenance_verified=True,
+        unmodified_runtime=unmodified,
+        review_only=review_only,
+        exclusive_uid_ownership_verified=exclusive_ok,
         provenance=provenance,
         total_lines=total_lines,
         accepted_events=tuple(accepted),
         target_events=target_events,
+        verified_tuples=verified_tuples,
         non_target_uid_events=non_target_count,
         observed_uids=observed_uids,
         rejected_counts=rejected_counts,
@@ -1360,15 +1476,108 @@ def ingest_ebpf_file(
 
 
 def endpoints_from_ebpf(result: EbpfIngestResult) -> list[Endpoint]:
-    """Fail closed: offline eBPF records are review-only without exclusive UID/process ownership proof."""
-    _ = result
-    return []
+    """Emit attributed IP endpoints only when exclusive target-UID bidirectional payload is verified."""
+    if not isinstance(result, EbpfIngestResult) or not result.eligible_for_attribution:
+        return []
+    if not result.verified_tuples or result.provenance is None:
+        return []
+
+    verified_set = set(result.verified_tuples)
+    by_remote_ip: dict[str, dict[str, Any]] = {}
+    for ev in result.target_events:
+        proto = _canon_proto(ev.proto)
+        if (
+            proto is None
+            or ev.local_ip is None
+            or ev.local_port is None
+            or ev.remote_ip is None
+            or ev.remote_port is None
+        ):
+            continue
+        key = (proto, ev.local_ip, ev.local_port, ev.remote_ip, ev.remote_port)
+        if key not in verified_set:
+            continue
+        bucket = by_remote_ip.setdefault(
+            ev.remote_ip,
+            {
+                "remote_endpoints": set(),
+                "ports": set(),
+                "first_ts": ev.ts,
+                "out_bytes": 0,
+                "in_bytes": 0,
+                "tls_libraries": set(),
+                "tls_versions": set(),
+                "alpns": set(),
+            },
+        )
+        bucket["remote_endpoints"].add(f"{proto}/{ev.remote_ip}:{ev.remote_port}")
+        bucket["ports"].add(ev.remote_port)
+        if ev.ts < bucket["first_ts"]:
+            bucket["first_ts"] = ev.ts
+        if ev.byte_length is not None and ev.byte_length > 0:
+            if ev.event_type in ("socket_send", "tls_write"):
+                bucket["out_bytes"] += ev.byte_length
+            elif ev.event_type in ("socket_recv", "tls_read"):
+                bucket["in_bytes"] += ev.byte_length
+        if ev.tls_library:
+            bucket["tls_libraries"].add(ev.tls_library)
+        if ev.tls_version:
+            bucket["tls_versions"].add(ev.tls_version)
+        if ev.alpn:
+            bucket["alpns"].add(ev.alpn)
+
+    endpoints: list[Endpoint] = []
+    art_tag = result.artifact_sha256[:12] or "ebpf"
+    ns_prefix = f"{result.provenance.evidence_namespace}::" if result.provenance.evidence_namespace else ""
+    for remote_ip in sorted(by_remote_ip):
+        bucket = by_remote_ip[remote_ip]
+        min_port = min(bucket["ports"])
+        remote_list = sorted(bucket["remote_endpoints"])
+        snippet = (
+            f"eBPF exclusive UID {result.provenance.target_uid} bidirectional payload "
+            f"(out={bucket['out_bytes']}B, in={bucket['in_bytes']}B, endpoints={len(remote_list)})"
+        )
+        ev_obj = Evidence(
+            source=EBPF_RUNTIME_SOURCE,
+            location=f"{ns_prefix}ebpf:{art_tag}:{remote_ip}:{min_port}",
+            snippet=snippet,
+            scope=EvidenceScope.CASE_EVIDENCE,
+        )
+        runtime_meta: dict[str, Any] = {
+            "target_attributed": True,
+            "has_payload": True,
+            "variant": result.provenance.runtime_variant,
+            "remote_endpoints": remote_list,
+            "first_contact_ts": bucket["first_ts"],
+            "attribution": ["ebpf_exclusive_uid"],
+            "ebpf_out_bytes": bucket["out_bytes"],
+            "ebpf_in_bytes": bucket["in_bytes"],
+        }
+        if bucket["tls_libraries"]:
+            runtime_meta["tls_libraries"] = sorted(bucket["tls_libraries"])
+        if bucket["tls_versions"]:
+            runtime_meta["tls_versions"] = sorted(bucket["tls_versions"])
+        if bucket["alpns"]:
+            runtime_meta["alpn"] = sorted(bucket["alpns"])
+        endpoints.append(
+            Endpoint(
+                value=remote_ip,
+                kind="ip",
+                evidences=[ev_obj],
+                is_private=False,
+                is_suspicious=True,
+                enrichment={"runtime": runtime_meta},
+            )
+        )
+    return endpoints
 
 
 __all__ = [
     "ALLOWED_ALPN_PROTOCOLS",
+    "ALLOWED_APK_IDENTITIES",
     "ALLOWED_EVENT_TYPES",
     "ALLOWED_PROTOS",
+    "ALLOWED_RUNTIME_VARIANTS",
     "ALLOWED_SOCKET_STATES",
     "ALLOWED_TLS_LIBRARIES",
     "ALLOWED_TLS_VERSIONS",
@@ -1388,11 +1597,13 @@ __all__ = [
     "EbpfIngestResult",
     "MAX_CLOCK_SKEW_TOLERANCE_S",
     "MIN_ANDROID_APP_UID",
+    "MODIFIED_RUNTIME_VARIANT",
     "ORIGINAL_APK_IDENTITY",
     "REVIEW_ONLY_OWNERSHIP_REASON",
     "SOCKET_EVENT_TYPES",
     "TLS_EVENT_TYPES",
     "UNMODIFIED_RUNTIME_VARIANT",
+    "WRAPPER_APK_IDENTITY",
     "endpoints_from_ebpf",
     "ingest_ebpf_bytes",
     "ingest_ebpf_file",

@@ -56,7 +56,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 | 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，`--offline` 显式离线） |
 | 已保存 fxfetch 任务 ZIP | `fxapk intake-fetch <zip> --fxfetch <可信本机CLI> --out <新目录>`；网页与原 APK 分别离线分析，不重访目标 |
 | 已有定点证据 | `fxapk evidence-review <清单> --out <新目录>`；输入绑定哈希，结果进入 report/digest/HTML，合同见 [OFFLINE-REVIEW.md](OFFLINE-REVIEW.md) |
-| 已授权 DEX/JNI 定点恢复 | `fxapk recover-runtime <计划> --out <新目录>`；显式 serial/PID/可读页范围，接重分析、JADX 和函数验证，合同见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)；macOS 有界阶段不支持，来源未绑定最多 partial，未作真机验收 |
+| 已授权 DEX/JNI 定点恢复 | `fxapk recover-runtime [<计划> \| --package <包名>] --out <新目录>`；支持包名模式自动寻 PID、`pm path` 拉原 APK（≤256 MiB）、自动筛选 `/proc/<pid>/maps`（32 块 / 32 MiB / 单段 8 MiB，记录 CompactDEX 账目），兼容 JSON 显式计划，合同见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)；macOS 有界阶段不支持，来源未绑定最多 partial |
 | 批量 | `fxapk batch <dir>` |
 | 真机环境 | `fxapk doctor --no-fix`，授权后 `fxapk doctor` |
 | 脱壳 / 重打包 / 抓包单步 | `fxapk unpack` / `fxapk repackage` / `fxapk capture <pkg>` |
@@ -82,14 +82,14 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 **流程**（只执行本次范围与授权内的步骤）：
 1. 静态：`analyze` → `report.json` + `digest`。
-2. 动态（已授权设备）：`capture --mode floor-only` 可不用 Frida 采 floor PCAP，但仍需 adb、root 与设备侧 tcpdump；默认 `capture`/`auto` 要 Frida。要明文优先 TLS keylog + tshark 被动解密。`auto` 默认三轮观察（PCAP / 通用探针 / 定向采集），`--single-round` 保留单轮；各轮分别留档，计数不跨轮拼接。去壳重打包的旁路轮只在原版基线可读、判据建议旁路、且显式 `--allow-behavior-modification --antidetect java` 双门时进入；`--antidetect` 只接受 `off`/`java`。只有实际注入行为修改 shim 的证据才标 `modified-runtime`；**旁路轮观测不得单独结案**。
+2. 动态（已授权设备）：`capture --mode floor-only` 可不用 Frida 采 floor PCAP，但仍需 adb、root 与设备侧 tcpdump；默认 `capture`/`auto` 要 Frida。统一 root `su` 探测按 `adbd` → `su 0 sh -c` → `su -c` → `su 0 -c` → `su root sh -c` 兼容多机型，并解析含 MIUI 双开 user 999 与工作资料在内的多用户 UID。要明文优先 TLS keylog + tshark 被动解密。`auto` 默认三轮观察（PCAP / 通用探针 / 定向采集），`--single-round` 保留单轮；各轮分别留档，计数不跨轮拼接。Root 设备上 Pass 1（含 3-round 的 baseline `pcap` 与 `probe` 轮）基线可读且判据建议旁路时，默认开启 `--auto-bypass` 自动执行 Pass-2（`antidetect=both`，可用 `--no-auto-bypass` 或显式 `--antidetect off` 关闭），重打包为 best-effort（跳过/失败时直接在原包跑 Pass-2），并将 Pass-2 `runtime_report.json` 经 `capture:<sha256>` 核验并回主报告。`--antidetect` 支持内置 `off`/`java`/`native`/`both`（`native`/`both` 注入纯 Native `native_antidetect.js`）；只有实际注入行为修改 shim 的证据才标 `modified-runtime`（且绝不混入 `OBSERVED_CONTACT_SOURCES`）。`auto`/`capture` 默认 `--android-ui` 仅在真机动态路径惰性发现 `fxapk-android-ui`（离线命令零冷启动开销），并自动采集目标 UID 的 WebView DevTools CDP DOM（`<=256 KiB`）接入 `#341` `sideload_assessment`。
 3. 富化/判型：读逐目标、逐来源回执，区分 `hit` / `no_record` / `failed` / `skipped` / `disabled`；命中少可能是真无记录。
 4. 降噪：剔反诈拦截页和大厂共享端点；CDN 边缘不当落地机。
 5. 串案（已提供授权库时）：独特字值跨案自查。语料库查询（`load_materialized_manifest`）按 `DERIVED_INDEX_MIN_ROWS=256` 分流：<256 行直接流式读取权威 JSONL 与 catalog，≥256 行在受支持 SQLite 版本上使用 WAL 派生索引（50/1,000 行验证逐字节一致）。被动 JA4 仅从案件级 PCAP 完整 ClientHello 观测投影入库（`manifest_entry.passive_ja4`），跨案重叠（`shared_ja4_sightings`）仅作弱关联（`strength="weak"`、`meaning="descriptive_compatibility_only"`），默认抑制常见指纹（`>5` 样本）与默认栈（OkHttp/Cronet/system）。共享 native SHA、证书、域名、包名或被动 JA4 不等于同族或同一主体，须排除公共库、SDK、壳、构建链和正版重打包继承。
 6. 五层闭环：`fxapk case close`，逐目标核验 ①运行时业务证据 ②IP 资源持有者 ③起源 ASN ④云/IDC/CDN 分发关系 ⑤最终调证对象。CDN 没有 Origin 必须保持 `partial`（`tests/test_closure.py::test_cdn_without_origin_cannot_be_complete`）。
 7. 验收：只有 `report.meta.closure.status=complete` 才能称证据闭环。`partial`/`failed` 原样汇报 `gaps` 与 `next_actions`。`auto --strict-case` 退出码 `0/5/6` = `complete/partial/failed`（`auto` 的 5/6 由 `tests/test_auto.py`、`case close` 的 0/5/6 由 `tests/test_case_cli.py` 锁定）。
 
-**动态证据口径**：`capture status=done` 只表示采集流程完成；`case close` 只有同一公网业务候选同时满足目标 App 归因、业务端点判定和双向载荷门才判 `complete`；归因不唯一、APK 身份未知或只有 modified-runtime 证据最多 `partial`；只有通道或零业务流量为 `failed`。探针线索的 confidence 是 advice 的投影：单源待核→LOW、建议调证→MEDIUM，只有 merge 阶段与静态/pcap 二次印证才升 HIGH。
+**动态证据口径**：`capture status=done` 只表示采集流程完成；`case close` 只有同一公网业务候选同时满足目标 App 归因、业务端点判定和双向载荷门且 APK 身份明确（`which != "unknown"`）才判 `complete`；`modified-runtime` 始终保留审计标签且不入 `OBSERVED_CONTACT_SOURCES`，默认允许已核验目标 UID 双向业务载荷的 `modified-runtime` 或独占 5-tuple 双向载荷的 eBPF 证据结案，传入 `--strict-unmodified-closure` 时严格将 `modified-runtime` 封顶 `partial`；归因不唯一或 APK 身份未知永不得 `complete`；只有通道或零业务流量为 `failed`。探针线索的 confidence 是 advice 的投影：单源待核→LOW、建议调证→MEDIUM，只有 merge 阶段与静态/pcap 二次印证才升 HIGH。
 
 **不会自动发生、需按范围手动补**：`corpus add`（库根须 `--corpus`/`FXAPK_CORPUS` 指向工作树外，否则 exit 2）；`corpus seen`/`shared-native`；`config-channel`（前缀与基域由你从样本常量判断）；`port-normalize`（声明端口来自你的解密结果）。
 
@@ -143,7 +143,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 ### 可选离线/只读插件（Hermes / MCP / eBPF）
 
-- 已安装的 `fxapk-ebpf` 默认启用离线 ELF 静态偏移核验（按命令懒加载，不连接设备、不下发探针）；可通过 `FXAPK_DISABLE_EBPF=1` / `FXAPK_ENABLE_EBPF=0` 或根参数 `--disable-ebpf` 显式禁用。
+- 已安装的 `fxapk-ebpf` 默认启用（按命令懒加载，可通过 `FXAPK_DISABLE_EBPF=1` / `FXAPK_ENABLE_EBPF=0` 或根参数 `--disable-ebpf` 显式禁用）：`capabilities` 与 `locate-offsets` 保持 100% 离线零子进程；另提供显式 Root uprobe 实时采集子命令 `fxapk ebpf collect --serial <S> --package <P> --out <jsonl>`（经 `proctree.run_owned` 注册并在 `finally:` 卸载 tracefs `uprobe_events`，仅输出无明文 `fxapk.ebpf-events.v1` JSONL）。离线合并时仅对独占 5-tuple 双向非私网载荷开放归因并支持 5-tuple/UID 只读 PCAP 关联，单向/共享 5-tuple 保持 `review_only`。
 
 - `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>` 及 `analyze --hermes auto|off|required`（默认 `auto`，已装插件且检测到 HBC 字节码时自动执行；`auto`/`batch`/动态脱壳重分析固定 `off`，显式启用不能与 `--dynamic` 同用），经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 HBC v84–v99 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；产出 host-only `hermes_analysis` 元数据（含 `endpoint_projection="full_url"` / `query_stripped=false`）、仅含计数与白名单缺口码的 digest 投影，以及在本地报告中保留完整 `scheme://host:port/path?query`（仅剥离 `#fragment`）并同步派生伴生 `domain`/`ip` 端点的 `derived-hermes` 静态候选（`runtime_observed=false`，严格隔离于直接证据，生成 `review` 档 Lead，不触发自动联网富化、不晋级 SDK 常量或闭环）。不发布到 PyPI，细节见 `plugins/fxapk-hermes/README.md`。
 - `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。建议搭配同源核心；视图缺所需 API 或报告证据时不补造观测、不提升闭环。不发布到 PyPI；该包在 [发行包清单](tools/release_preflight.py) 中声明，由 GitHub Release 附件分发。细节见 `plugins/fxapk-mcp/README.md`。

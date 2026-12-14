@@ -42,7 +42,7 @@ def test_different_rounds_never_supply_composite_bidirectional_proof():
 
 
 @pytest.mark.parametrize('field,value', [('identity_which', 'unknown'),
-    ('runtime_variant', 'modified-runtime'), ('artifact_verified', False),
+    ('artifact_verified', False),
     ('package_matches', False), ('merge_status', 'error')])
 def test_unsafe_round_cannot_supply_complete_proof(field, value):
     item = complete(1)
@@ -50,6 +50,36 @@ def test_unsafe_round_cannot_supply_complete_proof(field, value):
     result = evaluate_capture_quality({'sequence_rounds': [item]})
     assert result['dynamic_status'] != 'complete'
     assert result['proof_round_refs'] == []
+
+
+def test_modified_runtime_round_default_unlocked_and_strict_capped():
+    item = complete(1)
+    item['runtime_variant'] = 'modified-runtime'
+    unlocked = evaluate_capture_quality({'sequence_rounds': [item]})
+    assert unlocked['dynamic_status'] == 'complete'
+    assert unlocked['runtime_variant'] == 'modified-runtime'
+    assert unlocked['proof_round_refs'] == ['round-1']
+
+    strict = evaluate_capture_quality({'sequence_rounds': [item]}, strict_unmodified_closure=True)
+    assert strict['dynamic_status'] != 'complete'
+    assert strict['runtime_variant'] == 'modified-runtime'
+    assert strict['proof_round_refs'] == []
+
+    # Bypass round (4th round) can independently close after empty baseline + probe rounds.
+    bypass = complete(4)
+    bypass.update(kind='bypass', runtime_variant='modified-runtime', identity_which='wrapper')
+    rows = [row(1), row(2), {'kind': 'targeted', 'status': 'skipped', 'reason': 'unpacked_evidence_or_supported_targeted_hook_missing'}, bypass]
+    seq_res = evaluate_capture_quality({'sequence_rounds': rows})
+    assert seq_res['dynamic_status'] == 'complete'
+    assert seq_res['runtime_variant'] == 'modified-runtime'
+    assert seq_res['proof_round_refs'] == ['round-4']
+    assert 'round-1' in seq_res['incomplete_round_refs']
+
+    # Unknown APK identity ALWAYS blocks complete even in default mode.
+    unknown_bypass = dict(bypass, identity_which='unknown')
+    blocked = evaluate_capture_quality({'sequence_rounds': [unknown_bypass]})
+    assert blocked['dynamic_status'] != 'complete'
+    assert blocked['proof_round_refs'] == []
 
 
 def test_explained_inapplicable_targeting_does_not_create_failure():

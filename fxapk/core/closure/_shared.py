@@ -38,6 +38,7 @@ class ClosureConfig:
     refresh: bool = False
     require_dynamic: bool | None = None
     max_source_calls: int | None = None
+    strict_unmodified_closure: bool = False
 
     def __post_init__(self) -> None:
         if self.max_source_calls is not None and (type(self.max_source_calls) is not int or self.max_source_calls < 0):
@@ -46,6 +47,8 @@ class ClosureConfig:
             raise ValueError(f"unsupported analysis mode: {self.mode}")
         if self.max_targets <= 0:
             raise ValueError("max_targets must be greater than zero")
+        if not isinstance(self.strict_unmodified_closure, bool):
+            raise ValueError("strict_unmodified_closure must be a bool")
 
 
 def _mapping(value: object) -> dict[str, Any]:

@@ -90,18 +90,69 @@ def intake_fetch(
 
 
 def recover_runtime(
-    plan: Path = typer.Argument(..., help="Explicit serial/PID/ranges, original APK hash and target methods"),
+    plan: Path | None = typer.Argument(
+        None,
+        help="Explicit JSON plan (serial/PID/ranges/hash); optional when --package is given",
+    ),
+    package: str | None = typer.Option(
+        None,
+        "--package",
+        help="Target Android package name for automatic maps-based DEX recovery",
+    ),
+    serial: str | None = typer.Option(
+        None,
+        "--serial",
+        help="Target rooted device ADB serial (package mode; auto-selected when omitted)",
+    ),
+    apk: Path | None = typer.Option(
+        None,
+        "--apk",
+        help="Local base APK for offline --extra-dex reanalysis (pulled via pm path when omitted)",
+    ),
+    backend: str = typer.Option(
+        "proc_mem",
+        "--backend",
+        help="Memory capture backend for package mode: proc_mem | frida",
+    ),
+    launch: bool = typer.Option(
+        True,
+        "--launch/--no-launch",
+        help="Launch target package if not running (package mode only)",
+    ),
+    wait_seconds: int = typer.Option(
+        5,
+        "--wait-seconds",
+        min=1,
+        max=60,
+        help="Wait/capture seconds in package mode (1-60)",
+    ),
     out: Path | None = typer.Option(None, "--out", help="New capture, reanalysis and review revision"),
     archive_out: Path | None = typer.Option(None, "--archive-out", help="Verified ZIP64 output; retain staging on storage failure"),
     archive_compression: Compression = typer.Option(Compression.zstd, "--archive-compression", help="Compression for --archive-out; level 6"),
 ) -> None:
-    from fxapk.dynamic.recovery import run
+    from fxapk.dynamic.recovery import run, run_package
     from fxapk.core.evidence_output import EvidenceOutput
 
     destination = None
     try:
+        if (plan is None) == (package is None):
+            raise ValueError("choose_plan_or_package")
         with EvidenceOutput(out, archive_out, _progress, compression=archive_compression.value) as destination:
-            receipt = run(plan, destination.path, _progress, retain_review_inputs=archive_out is not None)
+            if package is not None:
+                receipt = run_package(
+                    package,
+                    destination.path,
+                    serial=serial,
+                    apk=apk,
+                    backend=backend,
+                    launch=launch,
+                    wait_seconds=wait_seconds,
+                    progress=_progress,
+                    retain_review_inputs=archive_out is not None,
+                )
+            else:
+                assert plan is not None
+                receipt = run(plan, destination.path, _progress, retain_review_inputs=archive_out is not None)
     except Exception as error:
         typer.echo(json.dumps({"state": "failed", "reason_code": failure_code(error, "runtime_recovery_failed"),
                                "exception_type": type(error).__name__}), err=True)

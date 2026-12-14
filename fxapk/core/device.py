@@ -14,7 +14,9 @@ import logging
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from fxapk.core import tools
 
@@ -410,22 +412,187 @@ def _shq(cmd: str) -> str:
     return "'" + cmd.replace("'", "'\\''") + "'"
 
 
-def _adb_root_command(command: str, serial: str | None = None) -> subprocess.CompletedProcess | None:
-    """以 root 跑一条设备命令并返回 CompletedProcess（含 stdout，供严格探针解析）。
+#: 统一 root shell 执行形态优先级：adbd uid=0 → su 0 sh -c → su -c → su 0 -c → su root sh -c。
+ROOT_SU_MODES: tuple[str, ...] = ("adbd", "su_0_sh", "su_c", "su_0_c", "su_root_sh")
 
-    ★复审 #3/#4：优先 ``su -c '<单引号包裹>'``（多数生产设备）；su 二进制缺失（adb-root 型设备：AOSP
-    rootful / AVD Google APIs 镜像，adbd 本身 uid0、根本无 su）→ 回退**直接 adb shell**（即以 root 执行），
-    否则严格探针会在 adb-root 设备上假报「未找到运行进程」。绝不抛（_run 已吞异常/超时 → None）。
+
+def root_shell_command(cmd: str, mode: str) -> str:
+    """按指定 root 形态组装传给 ``adb shell`` 的单条远端命令串。"""
+    q = _shq(cmd)
+    if mode == "adbd":
+        return cmd
+    if mode == "su_0_sh":
+        return f"su 0 sh -c {q}"
+    if mode == "su_c":
+        return f"su -c {q}"
+    if mode == "su_0_c":
+        return f"su 0 -c {q}"
+    if mode == "su_root_sh":
+        return f"su root sh -c {q}"
+    raise ValueError(f"unsupported root su mode: {mode!r}")
+
+
+def _proc_has_uid0(proc: object) -> bool:
+    if proc is None:
+        return False
+    if getattr(proc, "returncode", 1) != 0:
+        return False
+    out = (getattr(proc, "stdout", "") or "") + " " + (getattr(proc, "stderr", "") or "")
+    return "uid=0" in out
+
+
+def probe_root_su_mode(
+    serial: str | None = None,
+    *,
+    runner: Callable[..., Any] | None = None,
+    timeout: float = _DEFAULT_TIMEOUT,
+) -> str | None:
+    """统一探测设备可用 root 执行形态，按 ``adbd -> su 0 sh -c -> su -c -> su 0 -c -> su root sh -c`` 顺序。
+
+    仅在命令退出码为 0 且输出确含 ``uid=0`` 时认定该形态可用。绝不抛；全部失败返回 None。
     """
     base = ["adb"] + (["-s", serial] if serial else []) + ["shell"]
-    su = _run(base + ["su", "-c", _shq(command)])
-    if su is not None:
-        blob = (su.stdout or "") + (getattr(su, "stderr", "") or "")  # CompletedProcess/替身可能无 stderr
-        # su 存在即用其结果（命令本身 rc!=0 也可能有效，如 toybox ls 枚举 /proc 期间 PID 退出返回 1）；
-        # 仅当 shell 报 su 二进制缺失（not found / inaccessible）才判 adb-root、回退直执。
-        if not re.search(r"\bsu:\s.*(not found|inaccessible)", blob):
-            return su
-    return _run(base + [command])  # su 缺失 → adb-root 直执兜底
+    exec_fn = runner if runner is not None else _run
+    for mode in ROOT_SU_MODES:
+        remote = root_shell_command("id", mode)
+        try:
+            proc = exec_fn(base + [remote], timeout=timeout) if runner is None else exec_fn(base + [remote])
+        except Exception:
+            logger.debug("[device] 探测 root 形态 %s 异常", mode, exc_info=True)
+            continue
+        if _proc_has_uid0(proc):
+            return mode
+    return None
+
+
+def adb_root_shell(
+    cmd: str,
+    serial: str | None = None,
+    *,
+    timeout: float = 10.0,
+    mode: str | None = None,
+) -> subprocess.CompletedProcess | None:
+    """统一以 root 执行设备 shell 命令。
+
+    按 ``adbd uid=0 -> su 0 sh -c -> su -c -> su 0 -c -> su root sh -c`` 探测并执行；
+    未探测到可用 root 形态时 fail-closed 返回 None（不退化为非 root 静默执行）。绝不抛。
+    """
+    if not isinstance(cmd, str) or not cmd.strip():
+        return None
+    chosen = mode if mode in ROOT_SU_MODES else probe_root_su_mode(serial, timeout=min(timeout, _DEFAULT_TIMEOUT))
+    if chosen is None:
+        return None
+    base = ["adb"] + (["-s", serial] if serial else []) + ["shell"]
+    return _run(base + [root_shell_command(cmd, chosen)], timeout=timeout)
+
+
+def _adb_root_command(command: str, serial: str | None = None) -> subprocess.CompletedProcess | None:
+    """以 root 跑一条设备命令并返回 CompletedProcess。
+
+    先试 ``su -c '<cmd>'``（单引号整条包裹防 flags 外泄），若 su 缺失或失败无有效输出，
+    依次回退直接 ``adb shell <cmd>``（adbd uid=0 设备）及其余统一 su 形态（``su 0 sh -c`` /
+    ``su 0 -c`` / ``su root sh -c``）。
+    """
+    base = ["adb"] + (["-s", serial] if serial else []) + ["shell"]
+    proc = _run(base + ["su", "-c", _shq(command)])
+    if proc is not None and (proc.returncode == 0 or (proc.stdout or "").strip()):
+        return proc
+    direct = _run(base + [command])
+    if direct is not None and (direct.returncode == 0 or (direct.stdout or "").strip()):
+        return direct
+    for mode in ("su_0_sh", "su_0_c", "su_root_sh"):
+        alt = _run(base + [root_shell_command(command, mode)])
+        if alt is not None and (alt.returncode == 0 or (alt.stdout or "").strip()):
+            return alt
+    return proc if proc is not None else direct
+
+
+def resolve_package_uids(
+    package: str,
+    serial: str | None = None,
+    *,
+    pid: int | None = None,
+) -> tuple[str, ...]:
+    """解析目标包在设备上的全部有效 Android UID（支持主用户、工作资料 user 10+、MIUI 双开 user 999）。
+
+    汇总三路来源（按优先顺序去重保序，绝不抛）：
+      1. 活体 ``/proc/<pid>/status`` 的 ``Uid:`` 首列（显式 ``pid`` 及 ``pidof <package>``）。
+      2. ``pm list packages -U --user all`` 的 ``package:<pkg> uid:<uid>``。
+      3. ``dumpsys package <pkg>`` 的 ``userId=`` / ``appId=`` 结合 ``User <id>:`` 计算 ``user_id * 100000 + app_id``。
+    """
+    if not is_valid_package(package):
+        return ()
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _record_uid(raw: str) -> None:
+        token = raw.strip()
+        if token.isdigit() and token not in seen:
+            seen.add(token)
+            found.append(token)
+
+    base = ["adb"] + (["-s", serial] if serial else []) + ["shell"]
+    root_mode = probe_root_su_mode(serial)
+
+    def _run_best_effort(cmd: str) -> str:
+        proc: subprocess.CompletedProcess | None = None
+        if root_mode is not None:
+            proc = adb_root_shell(cmd, serial, timeout=_DEFAULT_TIMEOUT, mode=root_mode)
+        if proc is None or (proc.returncode != 0 and not (proc.stdout or "").strip()):
+            proc = _run(base + [cmd], timeout=_DEFAULT_TIMEOUT)
+        if proc is None:
+            return ""
+        return proc.stdout or ""
+
+    # 1) 活体 /proc/<pid>/status
+    candidate_pids: list[int] = []
+    if type(pid) is int and pid > 0:
+        candidate_pids.append(pid)
+    pidof_out = _run_best_effort(f"pidof {package}")
+    for tok in pidof_out.split():
+        if tok.isdigit():
+            val = int(tok)
+            if val > 0 and val not in candidate_pids:
+                candidate_pids.append(val)
+    for target_pid in candidate_pids[:8]:
+        status_out = _run_best_effort(f"cat /proc/{target_pid}/status")
+        uid_m = re.search(r"^Uid:\s*(\d+)", status_out, re.MULTILINE)
+        if uid_m is not None:
+            _record_uid(uid_m.group(1))
+
+    # 2) pm list packages -U --user all
+    pm_out = _run_best_effort("pm list packages -U --user all")
+    if pm_out:
+        pm_re = re.compile(rf"^package:{re.escape(package)}\s+uid:([0-9,]+)\b", re.MULTILINE)
+        for m in pm_re.finditer(pm_out):
+            for part in m.group(1).split(","):
+                _record_uid(part)
+
+    # 3) dumpsys package <package>：userId / appId + 多用户 User <N>:（含 MIUI 999 / 工作资料 10+）
+    dumpsys_out = _run_best_effort(f"dumpsys package {package}")
+    if dumpsys_out:
+        app_ids: list[int] = []
+        for m in re.finditer(r"\b(?:userId|appId)=(\d+)\b", dumpsys_out):
+            uid_str = m.group(1)
+            _record_uid(uid_str)
+            val = int(uid_str)
+            app_id = val % 100000
+            if app_id > 0 and app_id not in app_ids:
+                app_ids.append(app_id)
+        if app_ids:
+            user_matches = list(re.finditer(r"^\s*User\s+(\d+):", dumpsys_out, re.MULTILINE))
+            for idx, um in enumerate(user_matches):
+                user_id = int(um.group(1))
+                block_start = um.end()
+                block_end = user_matches[idx + 1].start() if idx + 1 < len(user_matches) else len(dumpsys_out)
+                block = dumpsys_out[block_start:block_end]
+                if re.search(r"\binstalled=false\b", block):
+                    continue
+                for app_id in app_ids:
+                    _record_uid(str(user_id * 100000 + app_id))
+
+    return tuple(found)
 
 
 #: 默认路由的判据（``ip route show table all`` 输出里）。
@@ -587,35 +754,44 @@ def _start_root_attach_helper(
     if not adb:
         return None, 0
     before = _root_sleep_pids(serial)
-    args = [adb]
-    if serial:
-        args += ["-s", serial]
-    # ★远端命令整条引用，不能拆成 ["su", "-c", "sleep 30"]：adb 把 shell 之后的参数拼成
-    #   一条命令串发给设备，设备 shell 再分词一次，``sleep`` 与 ``30`` 就此分家 ——
-    #   su 执行的是无参数 sleep（设备日志 "sleep: Needs 1 argument"），helper 立刻退出，
-    #   PID 永远等不到，probe 白等约 80 秒。与 _adb_root_command 同口径，复用 _shq。
-    args += ["shell", f"su -c {_shq(f'sleep {_FRIDA_HELPER_SECONDS}')}"]
-    try:
-        host = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        logger.exception("启动 Frida attach 验收辅助进程失败")
+    base_args = [adb] + (["-s", serial] if serial else []) + ["shell"]
+    sleep_cmd = f"sleep {_FRIDA_HELPER_SECONDS}"
+
+    def _try_spawn(remote_sleep: str) -> tuple[subprocess.Popen | None, int]:
+        try:
+            host = subprocess.Popen(
+                base_args + [remote_sleep],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            logger.exception("启动 Frida attach 验收辅助进程失败")
+            return None, 0
+        for _ in range(20):
+            new_pids = _root_sleep_pids(serial) - before
+            if new_pids:
+                return host, min(new_pids)
+            if host.poll() is not None:
+                break
+            time.sleep(0.1)
+        # ★复审 #1：未定位到 helper PID → best-effort 杀掉这期间新增的 root sleep（多为晚注册、没被 20 轮窗口
+        #   抓到 PID 的本 helper），避免残留设备侧 root 进程（sleep 虽 30s 自愈，但不依赖自愈）。
+        for leaked in _root_sleep_pids(serial) - before:
+            _adb_root_command(f"kill -9 {leaked} 2>/dev/null || true", serial)
+        try:
+            host.terminate()
+            host.wait(timeout=1.0)
+        except Exception:
+            logger.debug("清理未就绪的 Frida attach 辅助进程失败", exc_info=True)
         return None, 0
-    for _ in range(20):
-        new_pids = _root_sleep_pids(serial) - before
-        if new_pids:
-            return host, min(new_pids)
-        if host.poll() is not None:
-            break
-        time.sleep(0.1)
-    # ★复审 #1：未定位到 helper PID → best-effort 杀掉这期间新增的 root sleep（多为晚注册、没被 20 轮窗口
-    #   抓到 PID 的本 helper），避免残留设备侧 root 进程（sleep 虽 30s 自愈，但不依赖自愈）。
-    for leaked in _root_sleep_pids(serial) - before:
-        _adb_root_command(f"kill -9 {leaked} 2>/dev/null || true", serial)
-    try:
-        host.terminate()
-        host.wait(timeout=1.0)
-    except Exception:
-        logger.debug("清理未就绪的 Frida attach 辅助进程失败", exc_info=True)
+
+    # 先按最常见 su -c 启动（单次 Popen，不额外消耗探针）；若目标设备走 adbd uid=0 或 su 0 sh -c 等形态再切。
+    host, pid = _try_spawn(root_shell_command(sleep_cmd, "su_c"))
+    if host is not None and pid > 0:
+        return host, pid
+    detected_mode = probe_root_su_mode(serial)
+    if detected_mode is not None and detected_mode != "su_c":
+        return _try_spawn(root_shell_command(sleep_cmd, detected_mode))
     return None, 0
 
 

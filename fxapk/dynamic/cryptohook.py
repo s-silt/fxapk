@@ -148,6 +148,11 @@ FRIDA_SENSITIVE_API_HOOK_JS: str = _load_frida_js("sensitive_api_hook.js")
 # 独立 try/catch，单点失败不影响其它，绝不因兼容逻辑炸 app（中和失败顶多样本照常秒退）。
 FRIDA_ANTIDETECT_JS: str = _load_frida_js("sample_runtime_compat.js")
 
+# ---------------------------------------------------------------------------
+# P3-native：纯 native 取证运行时兼容层 —— 不依赖 Java.perform，拦截 libc/procfs/connect 检测
+# ---------------------------------------------------------------------------
+FRIDA_NATIVE_ANTIDETECT_JS: str = _load_frida_js("native_antidetect.js")
+
 
 # ---------------------------------------------------------------------------
 # 第二波：OkHttp interceptor-before 明文 dump —— 拿加密前明文 + 真实业务后端 host

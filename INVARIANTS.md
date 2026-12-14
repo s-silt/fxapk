@@ -20,9 +20,9 @@
 
 - 文件：`tests/formal/test_z3_closure_gates.py`
 - 被测：`fxapk.core.closure.gates.evaluate_capture_quality`、`evaluate_closure`。
-- 不变量：缺同轮双向业务证据 → 不得 complete；仅 modified-runtime 观测 → 封顶 partial；CDN origin 缺失在 `evaluate_closure` 聚合为缺口。
-- 控制：满足全部条件存在 complete（SAT）。
-- 已覆盖：两轮实际 sequence 求值；禁止跨轮 pooling，并含阳性控制。
+- 不变量：缺同轮双向业务证据 → 不得 complete；APK 身份 `unknown` 永不得 complete；`modified-runtime` 始终保留 `runtime_variant="modified-runtime"` 审计标识（默认模式 `strict_unmodified_closure=False` 仅在目标 UID 双向业务载荷核验通过且 APK 身份明确时允许 complete；开启 `--strict-unmodified-closure` 时严格封顶 partial）；CDN origin 缺失在 `evaluate_closure` 聚合为缺口。
+- 控制：满足全部条件存在 complete（SAT）；216 点有限域笛卡尔积跨 `strict_unmodified ∈ {False, True}` 与生产函数逐点差分对拍。
+- 已覆盖：两轮实际 sequence 求值及 4 轮含 `bypass` 轮核验；禁止跨轮 pooling，并含阳性控制。
 - 假设：计数截断到 {0,1,2}，门控只区分 0/非0/严格大于。
 - 范围外：`_capture_meta` 派生。
 
@@ -85,7 +85,7 @@
 - 3：未评估不等于无流量；对拍采集质量判定的解析失败原因。
 - 4：相同网络指纹不能反超 UID 归属门；对拍端点归属裁决。
 - 5：共享基础设施不能确证运营者；同 IP 异端口、同 CDN 异租户、共用证书、历史 IP、离线 BGP、同名线索均覆盖合成反例。
-- 6：运行时修改不同于原始运行证据；对拍采集质量门与运行变体投影。
+- 6：运行时修改不同于原始运行证据；始终保留 `runtime_variant="modified-runtime"` 审计标识且不混入 `OBSERVED_CONTACT_SOURCES`，对拍默认解锁与 `--strict-unmodified-closure` 严格封顶及 `identity=unknown` 恒阻断门。
 - 7：后续成功不能擦除已证实的覆盖缺口；对拍运行清单的持续降级。
 - 8：重复导入幂等，串并行产物一致；对拍运行清单合并的规范字节，另由流量及分析器回归覆盖实际执行路径。
 

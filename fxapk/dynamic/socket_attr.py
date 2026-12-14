@@ -84,6 +84,7 @@ class UidSockets:
     """一份 uid_sockets.txt 的解析结果：目标 app UID + 全部 socket 记录 + 倒排索引（远端 / 本地端口连接）。"""
 
     target_uid: int | None = None
+    target_uids: set[int] = field(default_factory=set)
     package: str | None = None
     entries: list[SocketEntry] = field(default_factory=list)
     #: (remote_ip, remote_port) → 命中的 SocketEntry 列表（同远端可有多条连接）。
@@ -92,6 +93,16 @@ class UidSockets:
     #: 连接——同远端多 UID（CDN/网关）时用它把 pcap 流消歧到具体 UID（五元组归因核心）。proto 按 tcp/udp 族
     #: 归一入键：tcp/udp 本地端口空间独立可同号，须分族避免 UDP 流撞 TCP socket 误确证。
     by_conn: dict[tuple[str, int, str, int], list[SocketEntry]] = field(default_factory=dict)
+
+    def all_target_uids(self) -> set[int]:
+        """返回全部归属目标应用的 UID 集合（含主用户及 MIUI 999 / 工作资料 10+ 多用户 UID）。"""
+        uids = set(self.target_uids)
+        if self.target_uid is not None:
+            uids.add(self.target_uid)
+        return uids
+
+    def is_target_uid(self, uid: int) -> bool:
+        return uid in self.all_target_uids()
 
     def owner_of(self, ip: str, port: int) -> SocketEntry | None:
         """按远端 (ip, port) 找拥有该连接的 socket 记录；优先返回目标 UID 的那条。无 → None。
@@ -102,9 +113,10 @@ class UidSockets:
         hits = self.by_remote.get((ip, port))
         if not hits:
             return None
-        if self.target_uid is not None:
+        targets = self.all_target_uids()
+        if targets:
             for e in hits:
-                if e.uid == self.target_uid:
+                if e.uid in targets:
                     return e
         return hits[0]
 
@@ -213,7 +225,17 @@ def parse_uid_sockets(text: str) -> UidSockets:
                 res.package = m.group(1)
             mu = re.search(r"uid=(\d+)", s)
             if mu:
-                res.target_uid = int(mu.group(1))
+                val = int(mu.group(1))
+                res.target_uid = val
+                res.target_uids.add(val)
+            mus = re.search(r"uids=([0-9,]+)", s)
+            if mus:
+                for tok in mus.group(1).split(","):
+                    if tok.isdigit():
+                        uid_int = int(tok)
+                        res.target_uids.add(uid_int)
+                        if res.target_uid is None:
+                            res.target_uid = uid_int
             continue
         if s.startswith("## "):
             # 顺序要紧：/proc/net/tcp6 含子串 "tcp"、udp6 含 "udp"——先判带 6 的。
@@ -283,10 +305,18 @@ def parse_socket_timeline(text: str) -> UidSockets:
         if obj.get("type") == "meta":
             package = obj.get("package")
             target_uid = obj.get("target_uid")
+            target_uids = obj.get("target_uids")
             if isinstance(package, str) and package:
                 res.package = package
             if isinstance(target_uid, int) and not isinstance(target_uid, bool):
                 res.target_uid = target_uid
+                res.target_uids.add(target_uid)
+            if isinstance(target_uids, list):
+                for item in target_uids:
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        res.target_uids.add(item)
+                        if res.target_uid is None:
+                            res.target_uid = item
             continue
 
         local = _split_ip_port(obj.get("local"))
@@ -382,6 +412,9 @@ def merge_uid_sockets(*tables: UidSockets) -> UidSockets:
     for t in tables:
         if out.target_uid is None and t.target_uid is not None:
             out.target_uid = t.target_uid
+        out.target_uids.update(t.all_target_uids())
+        if out.target_uid is None and out.target_uids:
+            out.target_uid = min(out.target_uids)
         if not out.package and t.package:
             out.package = t.package
         for e in t.entries:
@@ -417,7 +450,7 @@ def attribute_endpoints(
     ``matched_by=["remote_ip_port"]``：当前仅按远端匹配；后续加五元组/时间窗时并入该列表。
     """
     out: dict[tuple[str, int], dict] = {}
-    tgt = sockets.target_uid
+    targets = sockets.all_target_uids()
     for ip, port in endpoints:
         raw = sockets.by_remote.get((ip, port))
         if not raw:
@@ -434,7 +467,7 @@ def attribute_endpoints(
             uid, e = next(iter(by_uid.items()))
             out[(ip, port)] = {
                 "uid": uid,
-                "is_target_app": tgt is not None and uid == tgt,
+                "is_target_app": uid in targets,
                 "process": e.process,
                 "pid": e.pid,
                 "attribution": "confident",
@@ -446,7 +479,7 @@ def attribute_endpoints(
                     {
                         "uid": u,
                         "connections": sum(1 for e in hits if e.uid == u),
-                        "is_target_app": tgt is not None and u == tgt,
+                        "is_target_app": u in targets,
                         "process": e.process,
                         "pid": e.pid,
                     }
@@ -457,7 +490,7 @@ def attribute_endpoints(
             out[(ip, port)] = {
                 "attribution": "ambiguous",
                 "is_target_app": None,  # 仅远端无法定夺——不强选目标（复审：别把其它进程流量归给目标）
-                "target_uid_among_candidates": tgt is not None and tgt in by_uid,
+                "target_uid_among_candidates": bool(targets & set(by_uid)),
                 "candidates": candidates,
                 "matched_by": ["remote_ip_port"],
             }
@@ -544,7 +577,7 @@ def attribute_connections(
     互相覆盖（Fable 复审 P1-2）。``score`` 为 0–1 置信度（ambiguous 为 None，分数在各 candidate 上）。
     """
     out: dict[tuple[str, str, int], dict] = {}
-    tgt = sockets.target_uid
+    targets = sockets.all_target_uids()
     for ep in endpoints:
         fam = _proto_family(ep.proto)
         key = (fam, ep.remote_ip, ep.remote_port)
@@ -565,7 +598,7 @@ def attribute_connections(
         by_uid: dict[int, SocketEntry] = {}
         for e in hits:
             by_uid.setdefault(e.uid, e)
-        target_among = tgt is not None and tgt in by_uid
+        target_among = bool(targets & set(by_uid))
         # ① 本地临时端口精确匹配：逐 pcap 连接用 by_conn（同 proto 族）定位 socket，按 UID 汇总时间命中。
         #   区分三态——「时间重叠」加分、「时间未知」不否定、「时间已知冲突」（端口复用巧合）不算有效确证。
         precise: dict[int, dict] = {}
@@ -591,7 +624,7 @@ def attribute_connections(
                 score = 0.95
             out[key] = {
                 "uid": uid,
-                "is_target_app": tgt is not None and uid == tgt,
+                "is_target_app": uid in targets,
                 "process": e.process,
                 "pid": e.pid,
                 "attribution": "confirmed",
@@ -608,7 +641,7 @@ def attribute_connections(
             uid, e = next(iter(by_uid.items()))
             out[key] = {
                 "uid": uid,
-                "is_target_app": tgt is not None and uid == tgt,
+                "is_target_app": uid in targets,
                 "process": e.process,
                 "pid": e.pid,
                 "attribution": "probable",
@@ -631,7 +664,7 @@ def attribute_connections(
             candidates.append({
                 "uid": u,
                 "connections": conns,
-                "is_target_app": tgt is not None and u == tgt,
+                "is_target_app": u in targets,
                 "process": e.process,
                 "pid": e.pid,
                 "score": round(min(score, 1.0), 2),

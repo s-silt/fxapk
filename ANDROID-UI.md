@@ -89,9 +89,11 @@ fxapk ui run-plan --serial TEST_SERIAL --package com.example.synthetic --plan in
 
 工具缺失时核对 PATH 与 `capabilities`；前台不符时确认目标及权限弹窗；超时或布局缺失时检查观察回执和受控诊断，可按已授权范围重新尝试 `--no-idle`。保留原输出，在新的目录记录下一次尝试，不把两次部分结果拼成一次成功。诊断中的 UTF-8 规范化输出按 `output_format` 标识，不宣称是未经转换的原始管道字节。
 
-## 与三轮采集及阶段二的关系
+## 与三轮采集、WebView CDP 双平面及阶段二的关系
 
-安装插件后可运行独立 `fxapk ui ...` 命令。当前 `auto`/`capture` CLI 没有 UI 开关，不会自动执行 UI 计划。程序化 `fxapk.dynamic.auto.run` 只有显式传入 `android_ui_plugin` 且开启 `three_rounds=True` 时才接入轮内观察；还必须有已锁定的设备序列号和目标包，否则标记跳过。轮内 `CaptureRoundContext` 绑定样本 SHA、轮次、运行时变体、目录和共享截止时间，UI 观察不额外延长采集预算。
+安装插件后除独立运行 `fxapk ui ...` 命令外，`fxapk auto` 与 `fxapk capture` 现提供 `--android-ui/--no-android-ui`（默认开启）：仅在真机动态采集路径且未显式传入 `android_ui_plugin` 时惰性调用 `discover_plugins(("android_ui",))`，对纯离线命令保持零冷启动开销。接入轮内观察时，`CaptureRoundContext` 仍绑定样本 SHA、轮次、运行时变体、目录和共享截止时间，UI 观察不额外延长采集预算。
+
+Root 真机抓包窗口末还会自动扫描 `/proc/net/unix` 中的 `@webview_devtools_remote_<pid>`，严格按目标多用户 UID（`/proc/<pid>/status`）与 `/proc/<pid>/cmdline`（仅接受 `package` 或 `package:*`，拒绝 Chrome/系统浏览器）校验归属后，建立临时 `adb forward tcp:0`（`finally:` 保证移除转发），经本机回环 RFC-6455 客户端抓取有界（`<= 256 KiB`）`location.href` 与 DOM 快照并记为 `provider="fxapk-webview-cdp"`，接入 `#341` `web_supplement` 与 `WebSideloadSurfaceAnalyzer` 生成 `meta.sideload_assessment` 及 `digest.sideload_assessment`。
 
 保留 UI 与 PCAP/探针各自的原始材料、时间和来源，在报告前按 [材料工作流](PRE-REPORT-WORKFLOW.md) 核对。UI 不替代 Survey 的包、样本与抓包绑定，也不能清除缺失的连接或双向载荷证据。
 

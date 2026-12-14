@@ -322,6 +322,104 @@ def _report_sample_sha256(report: object) -> str | None:
     return lowered
 
 
+def _discover_android_ui_interaction(
+    package: str,
+    out_path: Path,
+    serial: str | None,
+    *,
+    mode: str,
+    sample_sha256: str | None,
+    explicit_plugin: Any | None = None,
+) -> Callable[..., object] | None:
+    """Lazily load ``fxapk-android-ui`` during live device capture (zero offline cold-start impact)."""
+    plugin = explicit_plugin
+    if plugin is None:
+        try:
+            from fxapk.plugins.registry import discover_plugins
+
+            plugins, _statuses = discover_plugins(("android_ui",))
+            plugin = next(
+                (item for item in plugins if callable(getattr(item, "run_round", None))),
+                None,
+            )
+        except Exception:  # noqa: BLE001 - optional UI plugin discovery must never break capture
+            logger.debug("[capture] 惰性发现 android_ui 插件失败（已忽略）", exc_info=True)
+            return None
+    if plugin is None:
+        return None
+    target_serial = serial or device.select_target_serial()
+    if not target_serial:
+        return None
+    from fxapk.plugins.contracts import CaptureRoundContext
+
+    def _run_ui(*, deadline_monotonic: float | None = None) -> object:
+        return plugin.run_round(CaptureRoundContext(
+            serial=target_serial,
+            package_name=package,
+            round_id="capture",
+            round_kind="capture",
+            out_dir=out_path,
+            sample_sha256=sample_sha256,
+            capture_mode=mode,
+            deadline_monotonic=deadline_monotonic,
+        ))
+
+    return _run_ui
+
+
+def _capture_webview_cdp(
+    package: str,
+    out_path: Path,
+    serial: str | None,
+    *,
+    pid: int | None = None,
+    report: Any = None,
+) -> dict[str, Any] | None:
+    """Best-effort Root target-UID WebView CDP DOM capture -> #341 dual-plane correlation."""
+    try:
+        from fxapk.dynamic.webview_devtools import capture_target_webview_dom
+
+        res = capture_target_webview_dom(package, serial=serial, out_dir=out_path, pid=pid)
+    except Exception:  # noqa: BLE001 - WebView CDP is best-effort and must never fail capture
+        logger.debug("[capture] WebView CDP 采集异常（已忽略）", exc_info=True)
+        return None
+    if not isinstance(res, dict) or res.get("status") != "ok":
+        return None
+    verified = res.get("verified")
+    if isinstance(verified, dict) and report is not None and isinstance(getattr(report, "meta", None), dict):
+        try:
+            from fxapk.core.web_supplement_runtime import apply_verified
+
+            apply_verified(
+                report,
+                verified,
+                publish_dir=str(out_path),
+                material_dir=str(out_path / "webview_cdp"),
+                live_cdp=True,
+                capture_started=True,
+            )
+        except Exception:  # noqa: BLE001 - dual-plane apply is best-effort
+            logger.debug("[capture] WebView CDP 写入双平面评估异常（已忽略）", exc_info=True)
+    return {
+        "status": "ok",
+        "provider": str(res.get("provider") or "fxapk-webview-cdp"),
+        "raw_sha256": str(res.get("raw_sha256") or ""),
+        "page_count": len(res.get("pages") or []),
+        "pages": [
+            {
+                "url": p.get("url", ""),
+                "relative_path": p.get("relative_path", ""),
+                "sha256": p.get("sha256", ""),
+                "size_bytes": p.get("size_bytes", 0),
+                "pid": p.get("pid"),
+                "uid": p.get("uid"),
+            }
+            for p in (res.get("pages") or [])
+            if isinstance(p, dict)
+        ],
+    }
+
+
 def run(
     package: str,
     out_dir: str = "out",
@@ -337,6 +435,9 @@ def run(
     selected_hooks: tuple[str, ...] | None = None,
     interaction: Callable[..., object] | None = None,
     web_observer: Any | None = None,
+    android_ui: bool = True,
+    android_ui_plugin: Any | None = None,
+    webview_cdp: bool = True,
 ) -> DynamicResult:
     """对运行中的目标应用做真机抓包，提取运行时端点。
 
@@ -384,16 +485,15 @@ def run(
     if mode not in _CAPTURE_MODES:
         logger.error("[capture] mode 取值非法：%r（可选 %s）", mode, "/".join(sorted(_CAPTURE_MODES)))
         return empty_result(STATUS_ERROR, f"mode 取值非法：{mode!r}（可选 {'/'.join(sorted(_CAPTURE_MODES))}）")
-    # ★行为修改档位校验（第二道授权门在 antidetect 之外，见 allow_behavior_modification）：只允许 off/java；
-    #    native 主仓暂无内置 native shim，取该值不静默降级而是拒绝——遵「不可判定不得返回正常值」。
+    # ★行为修改档位校验（第二道授权门在 antidetect 之外，见 allow_behavior_modification）：只允许 off/java/native/both。
     if antidetect not in _ANTIDETECT_MODES:
         logger.error(
-            "[capture] antidetect 取值非法：%r（可选 %s；native 主仓暂无内置 native shim）",
+            "[capture] antidetect 取值非法：%r（可选 %s）",
             antidetect, "/".join(capabilities.ANTIDETECT_MODES),
         )
         return empty_result(
             STATUS_ERROR,
-            f"antidetect 取值非法：{antidetect!r}（可选 {'/'.join(capabilities.ANTIDETECT_MODES)}；native 主仓暂无内置 native shim）",
+            f"antidetect 取值非法：{antidetect!r}（可选 {'/'.join(capabilities.ANTIDETECT_MODES)}）",
         )
     use_mitm = mode not in ("floor-only", "no-proxy")
     use_floor = mode != "mitm-only"
@@ -439,6 +539,17 @@ def run(
         return result
 
     # --- 前置满足：真·抓包编排 ------------------------------------------
+    sample_sha = _report_sample_sha256(report)
+    effective_interaction = interaction
+    if effective_interaction is None and (android_ui or android_ui_plugin is not None):
+        effective_interaction = _discover_android_ui_interaction(
+            package,
+            out_path,
+            serial,
+            mode=mode,
+            sample_sha256=sample_sha,
+            explicit_plugin=android_ui_plugin,
+        )
     logger.info(
         "[capture] 前置满足，开始真机抓包：package=%s duration=%ds serial=%s "
         "decision(floor_first=%s, retreat_threshold=%d, budget=%ds)",
@@ -449,8 +560,10 @@ def run(
         package, out_path, duration, serial, decision=decision, mitm=use_mitm, floor=use_floor,
         frida=use_frida, capabilities_plan=plan_dict,
         allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
-        pass_tag=pass_tag, interaction=interaction, web_observer=web_observer,
-        sample_sha256=_report_sample_sha256(report),
+        pass_tag=pass_tag, interaction=effective_interaction, web_observer=web_observer,
+        sample_sha256=sample_sha,
+        report=report,
+        webview_cdp=webview_cdp,
         **({"selected_hooks": selected_hooks} if selected_hooks is not None else {}),
     )
 
@@ -652,6 +765,8 @@ def _capture(
     interaction: Callable[..., object] | None = None,
     web_observer: Any | None = None,
     sample_sha256: str | None = None,
+    report: Any = None,
+    webview_cdp: bool = True,
 ) -> DynamicResult:
     """编排 mitmdump + adb 代理 + frida unpinning + 启 app，到时停并解析流量。
 
@@ -683,6 +798,7 @@ def _capture(
     floor_handle: Any = None
     floor_pcap: Path | None = None  # 收尾 adb pull 落盘的本地 floor.pcap（供 artifacts / 后续 pcap-leads）。
     uid_snapshot: Path | None = None  # ★P1(#10)：抓包窗口末抓的目标 UID socket 快照（供把 pcap 接入节点绑 app）。
+    webview_cdp_summary: dict[str, Any] | None = None
     socket_sampler: _SocketSampler | None = None
     socket_timeline: Path | None = None  # 抓包窗口内持续采样，补 uid_snapshot 漏掉的短连接。
 
@@ -1047,6 +1163,10 @@ def _capture(
         # ★P1(#10)：抓包窗口末、app 仍活、连接仍在时抓目标 UID 的 socket 快照——供把带外整机
         #   pcap 的接入节点绑定到【本 app】的连接（整机 pcap 未绑 UID 时的锚）。best-effort、不阻断。
         uid_snapshot = _capture_uid_socket_snapshot(package, out_path, serial)
+        if webview_cdp:
+            webview_cdp_summary = _capture_webview_cdp(
+                package, out_path, serial, pid=observed_pid, report=report,
+            )
 
     except _MitmStartupError:
         # status/reason 已在抛出点设好；跳到 finally 清理（mitmdump 已死，其它子进程未起）。
@@ -1474,6 +1594,8 @@ def _capture(
     result["playbook"] = playbook
     if ui_observations:
         result["ui_observations"] = ui_observations
+    if webview_cdp_summary is not None:
+        result["webview_cdp"] = webview_cdp_summary
     _cleanup_diag(out_path)  # 清掉 .diag/ 下空的 mitmdump/frida stderr 日志（成功时纯杂物）
     return result
 
@@ -1729,13 +1851,16 @@ def _build_injection_source(
     selected = set(hooks) - {"config_body", "config_consumer"} if selected_hooks is None else set(selected_hooks)
     if "config_consumer" in selected and "config_body" not in selected:
         raise ValueError("config_consumer_requires_config_body")
-    parts = [_FRIDA_JAVA_BRIDGE_LOADER_JS, probe_coverage.load_bootstrap()]
+    parts: list[str] = []
+    if allow_behavior_modification is True and antidetect in ("native", "both"):
+        parts.append(cryptohook.FRIDA_NATIVE_ANTIDETECT_JS)
+    parts.extend([_FRIDA_JAVA_BRIDGE_LOADER_JS, probe_coverage.load_bootstrap()])
     if enable_tls_unpinning:
         parts.append(FRIDA_UNPINNING_JS)
     for name in ("crypto", "jsbridge", "sensitive_api"):
         if name in selected:
             parts.append(hooks[name])
-    if allow_behavior_modification is True and antidetect == "java":
+    if allow_behavior_modification is True and antidetect in ("java", "both"):
         parts.append(cryptohook.FRIDA_ANTIDETECT_JS)
     for name in ("okhttp", "sqlcipher", "clipboard", "accessibility", "config_consumer", "config_body"):
         if name in selected:
@@ -1874,7 +1999,7 @@ def _start_frida_session(
             from fxapk.dynamic.config_artifacts import ConfigBodyCollector
 
             scope = _addressing_context(capture_context, serial or _frida_device_serial(device_handle),
-                                       modified=allow_behavior_modification and antidetect == "java")
+                                       modified=allow_behavior_modification is True and antidetect != "off")
             collector = ConfigBodyCollector(config_body_directory, scope)
 
             def _config_body_handler(message: Any, data: Any) -> None:
@@ -1941,7 +2066,7 @@ def _start_frida_session(
         #   事实写进调用方持有的 shim_state（而不是靠返回值）——resume 之后到 return 之间的任何异常都会
         #   让本函数返回 (None, None)，若 sticky 只在调用方按返回值置位，那段已被诱导的流量就会被标成
         #   original-runtime（假 original，放行诱导证据升"实连已观测"/complete）。
-        if shim_state is not None and allow_behavior_modification is True and antidetect == "java":
+        if shim_state is not None and allow_behavior_modification is True and antidetect != "off":
             shim_state["injected"] = True
         device_handle.resume(pid)
         logger.info("[capture] frida-core spawn+attach 成功：pid=%s package=%s", pid, package)
@@ -2518,31 +2643,82 @@ def _adb_capture(extra: list[str], serial: str | None = None) -> str | None:
     return proc.stdout or ""
 
 
+def _adb_root_capture(command: str, serial: str | None = None) -> str | None:
+    """经 ``device.adb_root_shell`` 以统一 root 形态取 stdout；失败返回 None。绝不抛。"""
+    try:
+        proc = device.adb_root_shell(command, serial, timeout=10.0)
+    except Exception:
+        logger.debug("[capture] adb_root_shell 执行异常：%s", command, exc_info=True)
+        return None
+    if proc is None:
+        return None
+    if proc.returncode != 0 and not (proc.stdout or "").strip():
+        return None
+    return proc.stdout or ""
+
+
+def _app_uids(package: str, serial: str | None = None, *, pid: int | None = None) -> tuple[str, ...]:
+    """解析目标 app 全部有效 UID（支持 MIUI 双开 user 999 / 工作资料 10+ / 活体 /proc/<pid>/status）。绝不抛。"""
+    uids: list[str] = []
+    try:
+        resolved = device.resolve_package_uids(package, serial, pid=pid)
+        for item in resolved:
+            if isinstance(item, str) and item.isdigit() and item not in uids:
+                uids.append(item)
+    except Exception:
+        logger.debug("[capture] resolve_package_uids 异常，回退 dumpsys", exc_info=True)
+    if not uids:
+        out = _adb_capture(["shell", "dumpsys", "package", package], serial) or ""
+        for m in re.finditer(r"\b(?:userId|appId)=(\d+)\b", out):
+            val = m.group(1)
+            if val not in uids:
+                uids.append(val)
+    return tuple(uids)
+
+
 def _app_uid(package: str, serial: str | None = None) -> str:
-    """取目标 app 的 UID（``dumpsys package <pkg>`` 的 ``userId=``）。取不到返回空串。绝不抛。"""
-    out = _adb_capture(["shell", "dumpsys", "package", package], serial) or ""
-    m = re.search(r"userId=(\d+)", out)
-    return m.group(1) if m else ""
+    """取目标 app 主 UID（向后兼容入口）。取不到返回空串。绝不抛。"""
+    uids = _app_uids(package, serial)
+    return uids[0] if uids else ""
+
+
+_DEFAULT_APP_UID = _app_uid
+
+
+def _resolve_target_uids(package: str, serial: str | None = None, *, pid: int | None = None) -> tuple[str, ...]:
+    """解析目标 app 全部 UID；若调用方/单测覆写了 ``_app_uid``，则尊重其覆写。"""
+    if _app_uid is not _DEFAULT_APP_UID:
+        uid = _app_uid(package, serial)
+        return (uid,) if isinstance(uid, str) and uid.isdigit() else ()
+    return _app_uids(package, serial, pid=pid)
 
 
 def _capture_uid_socket_snapshot(package: str, out_path: Path, serial: str | None = None) -> Path | None:
-    """★P1(#10)：抓目标 app（按 UID）的 socket 快照存 ``out/uid_sockets.txt``——供把带外整机
+    """★P1(#10)：抓目标 app（按全部解析到的 UID）的 socket 快照存 ``out/uid_sockets.txt``——供把带外整机
     pcap 的接入节点【绑定到本 app 的连接】（进程/UID→远端 IP:port），区分真后端 vs 背景噪音。
 
     抓 ``ss -tunp``（需 root 才显进程/UID）+ ``/proc/net/tcp``、``/proc/net/tcp6``（含 uid 列、
     地址端口十六进制）。任一取到即写文件；全空返回 None。best-effort、绝不抛。
     """
     try:
-        uid = _app_uid(package, serial)
-        parts = [f"# package={package} uid={uid or '(未取到)'}"]
+        uids = _resolve_target_uids(package, serial)
+        uid = uids[0] if uids else ""
+        uid_header = f"# package={package} uid={uid or '(未取到)'}"
+        if len(uids) > 1:
+            uid_header += f" uids={','.join(uids)}"
+        parts = [uid_header]
         got = False
         ss = _adb_capture(["shell", "ss", "-tunp"], serial)
+        if not (ss and ss.strip()):
+            ss = _adb_root_capture("ss -tunp", serial)
         if ss and ss.strip():
             parts.append("## ss -tunp（需 root 显进程/UID）\n" + ss.rstrip())
             got = True
         # tcp{,6}=长连后端；udp{,6}=QUIC/HTTP3 的 socket（UDP/443），补上才能给 QUIC 流做 UID 归因。
         for procfs in ("/proc/net/tcp", "/proc/net/tcp6", "/proc/net/udp", "/proc/net/udp6"):
             raw = _adb_capture(["shell", "cat", procfs], serial)
+            if not (raw and raw.strip()):
+                raw = _adb_root_capture(f"cat {procfs}", serial)
             if raw and raw.strip():
                 parts.append(f"## {procfs}（uid 在第 8 列，地址/端口十六进制）\n" + raw.rstrip())
                 got = True
@@ -2551,7 +2727,7 @@ def _capture_uid_socket_snapshot(package: str, out_path: Path, serial: str | Non
             return None
         dest = out_path / "uid_sockets.txt"
         dest.write_text("\n\n".join(parts) + "\n", encoding="utf-8")
-        logger.info("[capture] UID socket 快照已存 %s（uid=%s）", dest, uid or "?")
+        logger.info("[capture] UID socket 快照已存 %s（uids=%s）", dest, ",".join(uids) or "?")
         return dest
     except Exception:
         logger.exception("[capture] 抓 UID socket 快照失败（忽略）")
@@ -2559,7 +2735,7 @@ def _capture_uid_socket_snapshot(package: str, out_path: Path, serial: str | Non
 
 
 class _SocketSampler:
-    """抓包窗口内周期采集目标 UID 的 socket，落盘为有界 JSONL 时间线。"""
+    """抓包窗口内周期采集目标 UID（含多用户 / MIUI 双开 UID）的 socket，落盘为有界 JSONL 时间线。"""
 
     def __init__(
         self,
@@ -2573,8 +2749,10 @@ class _SocketSampler:
         self.package = package
         self.out_path = out_path
         self.serial = serial
-        uid_text = _app_uid(package, serial)
-        self.target_uid = int(uid_text) if uid_text.isdigit() else None
+        uid_texts = _resolve_target_uids(package, serial)
+        parsed_uids = [int(u) for u in uid_texts if u.isdigit()]
+        self.target_uids: set[int] = set(parsed_uids)
+        self.target_uid: int | None = parsed_uids[0] if parsed_uids else None
         self.interval = max(0.05, float(interval))
         # 采样轮次计数：靠同五元组是否在**相邻轮**出现来判连续/断裂，比墙钟差更抗 _sample_once 实际耗时与调度抖动
         # （四次 adb 读取顺序执行，慢时墙钟差会超 interval）。缺席≥1 整轮＝端口被新连接复用 → 按新段重置，
@@ -2592,7 +2770,7 @@ class _SocketSampler:
 
     def start(self) -> None:
         """同步抓首帧后起 daemon 线程；取不到 UID 时静默降级。"""
-        if self.target_uid is None or self._thread is not None:
+        if not self.target_uids or self._thread is not None:
             return
         try:
             self._sample_once()
@@ -2625,7 +2803,7 @@ class _SocketSampler:
     def _sample_once(self) -> None:
         """采一轮 /proc/net/tcp{,6}；同一 socket（5 元组，不含 state）相邻轮出现则扩 last_ts / 更新最新 state 成区间，
         缺席≥1 整轮后再现按新段就地重置（相邻轮判定，不用墙钟差，抗采样耗时/抖动）。"""
-        if self.target_uid is None:
+        if not self.target_uids:
             return
         ts = time.time()
         with self._lock:
@@ -2636,9 +2814,11 @@ class _SocketSampler:
             ("/proc/net/udp", "udp"), ("/proc/net/udp6", "udp6"),  # QUIC/HTTP3 = UDP，补归因
         ):
             raw = _adb_capture(["shell", "cat", procfs], self.serial) or ""
+            if not raw.strip():
+                raw = _adb_root_capture(f"cat {procfs}", self.serial) or ""
             for line in raw.splitlines():
                 entry = socket_attr._parse_proc_line(line, proto)
-                if entry is None or entry.uid != self.target_uid:
+                if entry is None or entry.uid not in self.target_uids:
                     continue
                 key = (
                     entry.proto,
@@ -2707,8 +2887,11 @@ class _SocketSampler:
                     return [first, {**first, "ts": last_ts}]
                 return [first]
 
+            meta_row: dict[str, Any] = {"type": "meta", "package": self.package, "target_uid": self.target_uid}
+            if len(self.target_uids) > 1:
+                meta_row["target_uids"] = sorted(self.target_uids)
             rows = [
-                {"type": "meta", "package": self.package, "target_uid": self.target_uid},
+                meta_row,
                 *(row for obs in observations for row in _interval_rows(obs)),
             ]
             temp.write_text(
@@ -2779,12 +2962,13 @@ def _pull_shared_prefs_credentials(
 def _list_shared_prefs_files(
     package: str, prefs_dir: str, serial: str | None = None
 ) -> list[str]:
-    """列出 shared_prefs 目录下的 *.xml 文件名（run-as 优先，回退 su）。失败 → []。"""
-    for cmd in (
-        ["shell", "run-as", package, "ls", prefs_dir],
-        ["shell", "su", "-c", f"ls {prefs_dir}"],
-    ):
-        out = _adb_capture(cmd, serial)
+    """列出 shared_prefs 目录下的 *.xml 文件名（run-as 优先，回退统一 root shell）。失败 → []。"""
+    candidates = [
+        _adb_capture(["shell", "run-as", package, "ls", prefs_dir], serial),
+        _adb_root_capture(f"ls {prefs_dir}", serial),
+        _adb_capture(["shell", "su", "-c", f"ls {prefs_dir}"], serial),
+    ]
+    for out in candidates:
         if out:
             names = [
                 line.strip().rsplit("/", 1)[-1]
@@ -2799,17 +2983,17 @@ def _list_shared_prefs_files(
 def _read_shared_prefs_file(
     package: str, prefs_dir: str, fname: str, serial: str | None = None
 ) -> str:
-    """读取单个 shared_prefs xml 文本（run-as 优先，回退 su）。失败 → 空串。"""
+    """读取单个 shared_prefs xml 文本（run-as 优先，回退统一 root shell）。失败 → 空串。"""
     # 防御：文件名取自设备 ls 输出，钉死只接受简单文件名，杜绝路径穿越/命令注入。
     if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.xml", fname):
         logger.debug("[capture] 跳过形态可疑的 prefs 文件名：%r", fname)
         return ""
     path = f"{prefs_dir}/{fname}"
-    for cmd in (
-        ["shell", "run-as", package, "cat", path],
-        ["shell", "su", "-c", f"cat {path}"],
+    for out in (
+        _adb_capture(["shell", "run-as", package, "cat", path], serial),
+        _adb_root_capture(f"cat {path}", serial),
+        _adb_capture(["shell", "su", "-c", f"cat {path}"], serial),
     ):
-        out = _adb_capture(cmd, serial)
         if out and "<map" in out:
             return out
     return ""
@@ -2928,11 +3112,11 @@ def _pull_plain_sqlite_databases(
     """
     db_dir = _DATABASES_DIR.format(pkg=package)
     names: list[str] = []
-    for cmd in (
-        ["shell", "run-as", package, "ls", db_dir],
-        ["shell", "su", "-c", f"ls {db_dir}"],
+    for out in (
+        _adb_capture(["shell", "run-as", package, "ls", db_dir], serial),
+        _adb_root_capture(f"ls {db_dir}", serial),
+        _adb_capture(["shell", "su", "-c", f"ls {db_dir}"], serial),
     ):
-        out = _adb_capture(cmd, serial)
         if out:
             names = [
                 line.strip().rsplit("/", 1)[-1]

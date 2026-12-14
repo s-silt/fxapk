@@ -121,6 +121,7 @@ class AndroidActions:
         self.package = package
         self.deadline = deadline
         self.root_actions = root_actions
+        self._root_mode: str | None = None
 
     def _run(
         self, args: list[str], *, log_args: list[str] | None = None,
@@ -141,13 +142,36 @@ class AndroidActions:
         failure = _command_failure(proc)
         return ActionResult("launch", not failure, failure or "launcher_requested")
 
-    def _input_args(self, *tokens: str) -> list[str]:
+    def _input_args(self, *tokens: str, mode: str | None = None) -> list[str]:
         command = ["input", *tokens]
         if self.root_actions:
-            # ADB joins shell argv, then su interprets its command argument.
-            # Tokens such as text are already quoted for the inner shell.
-            return _serial_args(self.serial) + ["shell", "su", "-c", device._shq(" ".join(command))]
+            active_mode = mode or self._root_mode or "su_c"
+            if active_mode == "su_c":
+                # ADB joins shell argv, then su interprets its command argument.
+                # Tokens such as text are already quoted for the inner shell.
+                return _serial_args(self.serial) + ["shell", "su", "-c", device._shq(" ".join(command))]
+            return _serial_args(self.serial) + ["shell", device.root_shell_command(" ".join(command), active_mode)]
         return _serial_args(self.serial) + ["shell", *command]
+
+    def _run_input(
+        self, *tokens: str, log_tokens: tuple[str, ...] | None = None,
+    ) -> subprocess.CompletedProcess | None:
+        args = self._input_args(*tokens)
+        log_args = self._input_args(*log_tokens) if log_tokens is not None else None
+        proc = self._run(args, log_args=log_args)
+        if not self.root_actions or self._root_mode is not None:
+            return proc
+        failure = _command_failure(proc)
+        if not failure or failure == "injection_permission_denied":
+            return proc
+        # 首选 su -c 失败时按统一 root 形态（adbd/su 0 sh -c/su 0 -c/su root sh -c）自动回退一次。
+        detected = device.probe_root_su_mode(self.serial)
+        if detected is not None and detected != "su_c":
+            self._root_mode = detected
+            retry_args = self._input_args(*tokens, mode=detected)
+            retry_log = self._input_args(*log_tokens, mode=detected) if log_tokens is not None else None
+            return self._run(retry_args, log_args=retry_log)
+        return proc
 
     def foreground_package(self) -> str | None:
         proc = self._run(_serial_args(self.serial) + ["shell", "dumpsys", "activity", "activities"])
@@ -177,7 +201,7 @@ class AndroidActions:
         x, y = _bounded_coordinate(x), _bounded_coordinate(y)
         if self.foreground_package() != self.package:
             return ActionResult("tap", False, "target_foreground_unconfirmed")
-        proc = self._run(self._input_args("tap", str(x), str(y)))
+        proc = self._run_input("tap", str(x), str(y))
         failure = _command_failure(proc)
         return ActionResult("tap", not failure, failure)
 
@@ -185,8 +209,7 @@ class AndroidActions:
         escaped = _encoded_text(value)
         if self.foreground_package() != self.package:
             return ActionResult("input_text", False, "target_foreground_unconfirmed", value_length=len(value))
-        args = self._input_args("text", escaped)
-        proc = self._run(args, log_args=self._input_args("text", "[redacted]"))
+        proc = self._run_input("text", escaped, log_tokens=("text", "[redacted]"))
         failure = _command_failure(proc)
         return ActionResult("input_text", not failure, failure, value_length=len(value))
 
@@ -195,7 +218,7 @@ class AndroidActions:
             raise ValueError("invalid_keyevent")
         if self.foreground_package() != self.package:
             return ActionResult("keyevent", False, "target_foreground_unconfirmed")
-        proc = self._run(self._input_args("keyevent", key))
+        proc = self._run_input("keyevent", key)
         failure = _command_failure(proc)
         return ActionResult("keyevent", not failure, failure or key)
 

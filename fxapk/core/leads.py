@@ -88,7 +88,10 @@ def _bounded_review_entity(value: object) -> bool:
 
 
 def _rd5_lead_review_input(
-    target: Mapping[str, Any], key: tuple[str, str],
+    target: Mapping[str, Any],
+    key: tuple[str, str],
+    *,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, Any] | None:
     # Do not rank paths whose current origin/request is unresolved. This never
     # declares an origin or operator: the existing RD5 assessor is review-only.
@@ -99,9 +102,13 @@ def _rd5_lead_review_input(
     request = _review_map(layers.get("request_target"))
     runtime = _review_map(layers.get("runtime_evidence"))
     runtime_evidence = _review_map(runtime.get("evidence"))
+    is_modified = runtime_evidence.get("variant") == "modified-runtime"
+    modified_blocked = is_modified and (
+        strict_unmodified_closure or runtime_evidence.get("has_payload") is not True
+    )
     if (request.get("status") != "complete" or runtime.get("status") != "complete"
             or runtime_evidence.get("target_attributed") is not True
-            or runtime_evidence.get("variant") == "modified-runtime"):
+            or modified_blocked):
         return None
     evidence = _review_map(request.get("evidence"))
     recipient, items = evidence.get("provider"), evidence.get("evidence_fields")
@@ -131,6 +138,7 @@ def _rd5_lead_review_input(
 def order_admitted_lead_reviews(
     ordered: list[dict[str, Any]], closure: Mapping[str, Any], *,
     band: Callable[[dict[str, Any]], tuple[int, int, int, str]],
+    strict_unmodified_closure: bool = False,
 ) -> list[dict[str, Any]]:
     """RD14 orders existing eligible digest rows in place of rank peers only.
 
@@ -163,11 +171,28 @@ def order_admitted_lead_reviews(
     for index, (lead, key) in enumerate(zip(ordered, lead_keys, strict=True)):
         if (key is None or key in ambiguous or counts[key] != 1
                 or key not in target_by_key or lead.get("advice") != ADVICE_INVESTIGATE
-                or lead.get("downgrades") or lead.get("is_runtime_contact") is not True
+                or lead.get("downgrades")
                 or _review_map(lead.get("evidence_admission")).get("state") != "allowed"
                 or (key[0] == "domain" and infra.is_known_infra(key[1]))):
             continue
-        target = _rd5_lead_review_input(target_by_key[key], key)
+        raw_target = target_by_key[key]
+        if lead.get("is_runtime_contact") is not True:
+            t_runtime = _review_map(_review_map(raw_target.get("layers")).get("runtime_evidence"))
+            t_ev = _review_map(t_runtime.get("evidence"))
+            t_sources_raw = t_ev.get("sources")
+            t_sources: list[Any] = t_sources_raw if isinstance(t_sources_raw, list) else []
+            verified_runtime_unlock = (
+                not strict_unmodified_closure
+                and t_runtime.get("status") == "complete"
+                and t_ev.get("target_attributed") is True
+                and t_ev.get("has_payload") is True
+                and any(src in {"runtime-modified", "runtime-ebpf"} for src in t_sources)
+            )
+            if not verified_runtime_unlock:
+                continue
+        target = _rd5_lead_review_input(
+            raw_target, key, strict_unmodified_closure=strict_unmodified_closure
+        )
         if target is None:
             continue
         assessment = assess_evidenced_actionability(target)
@@ -1638,8 +1663,18 @@ def _domain_lead(ep: Endpoint, online: bool = True) -> Lead:
     #   矛盾，且 runtime-first 的闭环候选被 advice 门挡掉。口径同样必须是严格的
     #   OBSERVED_CONTACT_SOURCES（runtime-derived 只证明"出现在 runtime 报告里"，不豁免）。
     eligible_refs = admitted_refs(ep.evidences, "lead_priority")
+    rt_meta = ep.enrichment.get("runtime") if isinstance(ep.enrichment, dict) else None
+    verified_rt_payload = (
+        isinstance(rt_meta, Mapping)
+        and rt_meta.get("target_attributed") is True
+        and rt_meta.get("has_payload") is True
+    )
     domain_runtime_observed = any(
-        ev.scope is EvidenceScope.CASE_EVIDENCE and str(ev.source) in OBSERVED_CONTACT_SOURCES
+        ev.scope is EvidenceScope.CASE_EVIDENCE
+        and (
+            str(ev.source) in OBSERVED_CONTACT_SOURCES
+            or (verified_rt_payload and str(ev.source) in {"runtime-modified", "runtime-ebpf"})
+        )
         for ev in eligible_refs
     )
     tier_suppressed = (
@@ -1792,8 +1827,18 @@ def _ip_lead(
     #   也当成实连证据。豁免形态判据这种事，必须用严格口径，与 attribution 侧同源。
     #   ★提取成变量：classify_ip 与下面的 tier 降档共用同一口径——真连过的 IP 两处都豁免。
     eligible_refs = admitted_refs(ep.evidences, "lead_priority")
+    rt_meta = ep.enrichment.get("runtime") if isinstance(ep.enrichment, dict) else None
+    verified_rt_payload = (
+        isinstance(rt_meta, Mapping)
+        and rt_meta.get("target_attributed") is True
+        and rt_meta.get("has_payload") is True
+    )
     runtime_observed = any(
-        ev.scope is EvidenceScope.CASE_EVIDENCE and str(ev.source) in OBSERVED_CONTACT_SOURCES
+        ev.scope is EvidenceScope.CASE_EVIDENCE
+        and (
+            str(ev.source) in OBSERVED_CONTACT_SOURCES
+            or (verified_rt_payload and str(ev.source) in {"runtime-modified", "runtime-ebpf"})
+        )
         for ev in eligible_refs
     )
     if ep.is_private:

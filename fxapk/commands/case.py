@@ -88,6 +88,11 @@ def close_command(
     ),
     max_targets: int = typer.Option(6, "--max-targets", min=1, max=50, help="最多闭环主目标数。"),
     strict: bool = typer.Option(True, "--strict/--no-strict", help="未闭环时返回非零退出码。"),
+    strict_unmodified_closure: bool = typer.Option(
+        False,
+        "--strict-unmodified-closure/--no-strict-unmodified-closure",
+        help="严格未修改运行闭环门：将 modified-runtime 封顶为 partial（默认关）。",
+    ),
     refresh: bool = typer.Option(False, "--refresh", help="忽略成功来源状态，重新执行联网查询。"),
     max_source_calls: int | None = typer.Option(None, "--max-source-calls", min=0, help="本次闭环及解析 IP 共用的富化器调用上限；不等于积分/金额上限。"),
 ) -> None:
@@ -108,6 +113,7 @@ def close_command(
             max_targets=max_targets,
             refresh=refresh,
             max_source_calls=max_source_calls,
+            strict_unmodified_closure=strict_unmodified_closure,
         )
     except ValueError as exc:
         typer.echo(f"错误：闭环参数无效：{safe_exception_text(exc)}", err=True)

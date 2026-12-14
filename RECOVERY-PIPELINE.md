@@ -1,10 +1,19 @@
 # Runtime recovery and verification
 
-`fxapk recover-runtime PLAN.json --out NEW_DIRECTORY` connects a selected device
-observation to recovered DEX, offline reanalysis, JADX checks, JNI receipts,
-explicit native function execution and report/digest/HTML output. It never
+`fxapk recover-runtime PLAN.json --out NEW_DIRECTORY` (or package mode:
+`fxapk recover-runtime --package com.example.app --out NEW_DIRECTORY [--serial SERIAL] [--apk base.apk] [--backend proc_mem|frida] [--launch/--no-launch] [--wait-seconds 4]`)
+connects a selected device observation to recovered DEX, offline reanalysis, JADX checks, JNI receipts,
+explicit native function execution and report/digest/HTML output. In plan mode it never
 installs or starts an app, starts Frida, changes proxy settings, or modifies a
-target function. Prepare an authorized observation window first.
+target function; in package mode (`--package`) it resolves (or launches unless `--no-launch`)
+the target PID via verified `/proc/<pid>/cmdline`, pulls the installed base APK via `pm path`
+(`<= 256 MiB`, no symlinks) when `--apk` is omitted, automatically selects `/proc/<pid>/maps`
+readable regions prioritizing `(deleted)` DEX/jar/apk/vdex, `memfd:`, app-private dalvik, and
+anonymous mappings (excluding `/system/`, `/apex/`, `/vendor/`, `boot.art/oat/vdex`), chunks
+regions `> 8 MiB` into page-aligned slices within the 32-chunk / 32 MiB budget, inventories
+CompactDEX (`cdex001`) alongside carved standard DEX, and feeds unique DEX files into offline
+`analyze --offline --extra-dex`. JSON `<plan>` and manual `ranges` remain fully supported as an
+optional override.
 
 The original APK and every supplied offline input require SHA-256. Output must
 be a new directory. A matching declared hash is not proof that runtime bytes

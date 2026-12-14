@@ -1766,3 +1766,189 @@ def test_auto_html_rewrite_failure_keeps_previous_complete_html(
     assert sorted(p.name for p in tmp_path.glob(".demo.html.*.tmp")) == [bystander.name]
     assert paths == [str(tmp_path / "demo.json")]
     assert sink == [ReportDelivery(("json", "html"), ("json",), ("html",), ())]
+
+
+def test_auto_rooted_auto_bypass_best_effort_repackage_and_pass2_merge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """PR-R5：Root 设备上 Pass 1 为空时默认自动启用 Pass-2（antidetect=both），
+    repackage 跳过/失败时仍直接在原包执行 Pass-2，并将 Pass-2 runtime_report.json 并入主报告。"""
+    import hashlib
+    import fxapk.dynamic.doctor as doctor_mod
+    import fxapk.dynamic.capture as capture_mod
+    import fxapk.dynamic.provision as provision_mod
+
+    apk_path = tmp_path / "sample.apk"
+    apk_bytes = b"PK\x05\x06" + b"\x00" * 18
+    apk_path.write_bytes(apk_bytes)
+    sample_sha = hashlib.sha256(apk_bytes).hexdigest()
+
+    report = _patch_static_ok(monkeypatch, "com.fraud.app")
+    report.meta["sample_sha256"] = sample_sha
+    _set_device(monkeypatch, True)
+    monkeypatch.setattr(
+        doctor_mod,
+        "run",
+        lambda **kwargs: {
+            "ok": True,
+            "items": [{"name": "设备 root", "ok": True, "detail": "root (su_0_sh)"}],
+        },
+    )
+    monkeypatch.setattr(auto, "_run_unpack", lambda *a, **k: ({"name": auto._STEP_UNPACK, "status": STATUS_SKIPPED, "detail": "skip"}, [], None))
+    monkeypatch.setattr(auto, "_run_repackage", lambda *a, **k: ({"name": auto._STEP_REPACKAGE, "status": STATUS_SKIPPED, "detail": "repack skipped"}, None))
+
+    pass1_dir = tmp_path / "pass1-original"
+    pass1_dir.mkdir(parents=True)
+    pass1_rr = pass1_dir / "runtime_report.json"
+    pass1_rr.write_text(json.dumps({
+        "package_name": "com.fraud.app",
+        "runtime_variant": "original-runtime",
+        "endpoints": [],
+        "capture_signals": {
+            "quality": {
+                "channel_ready": True,
+                "pcap_valid": True,
+                "packet_count": 4,
+                "business_candidate_count": 0,
+                "target_attributed_count": 0,
+                "bidirectional_target_count": 0,
+            }
+        },
+    }), encoding="utf-8")
+
+    pass2_dir = tmp_path / "pass2-bypass"
+    pass2_dir.mkdir(parents=True)
+    pass2_rr = pass2_dir / "runtime_report.json"
+    pass2_rr.write_text(json.dumps({
+        "package_name": "com.fraud.app",
+        "runtime_variant": "modified-runtime",
+        "endpoints": [{
+            "value": "198.51.100.77",
+            "kind": "ip",
+            "evidences": [{"source": "runtime-modified", "location": "floor.pcap", "snippet": "198.51.100.77", "scope": "case_evidence"}],
+            "enrichment": {"runtime": {"target_attributed": True, "has_payload": True, "variant": "modified-runtime"}},
+        }],
+        "capture_signals": {
+            "quality": {
+                "channel_ready": True,
+                "pcap_valid": True,
+                "packet_count": 12,
+                "business_candidate_count": 1,
+                "target_attributed_count": 1,
+                "bidirectional_target_count": 1,
+                "runtime_variant": "modified-runtime",
+            }
+        },
+    }), encoding="utf-8")
+
+    capture_calls: list[dict[str, Any]] = []
+
+    def fake_capture_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        capture_calls.append(dict(kwargs))
+        if len(capture_calls) == 1:
+            return _dynamic_result(STATUS_DONE, "pass1", report_paths=[str(pass1_rr)])
+        return _dynamic_result(STATUS_DONE, "pass2", report_paths=[str(pass2_rr)])
+
+    monkeypatch.setattr(capture_mod, "run", fake_capture_run)
+    monkeypatch.setattr(
+        auto,
+        "_run_closure",
+        lambda r, **_k: ({"name": auto._STEP_CLOSE, "status": STATUS_DONE, "detail": "ok"}, {"status": "complete"}, []),
+    )
+    monkeypatch.setattr(provision_mod, "install_apk", lambda *a, **k: {"ok": True, "action": "installed", "detail": "ok"})
+
+    merged_namespaces: list[str] = []
+    real_run_merge = auto._run_merge
+
+    def spy_merge(*args: Any, **kwargs: Any):
+        merged_namespaces.append(str(kwargs.get("evidence_namespace") or ""))
+        return real_run_merge(*args, **kwargs)
+
+    monkeypatch.setattr(auto, "_run_merge", spy_merge)
+
+    result = auto.run(
+        str(apk_path),
+        out_dir=str(tmp_path),
+        formats=["json"],
+        three_rounds=False,
+        repackage=True,
+        android_ui=False,
+    )
+    assert len(capture_calls) == 2
+    assert capture_calls[1]["allow_behavior_modification"] is True
+    assert capture_calls[1]["antidetect"] == "both"
+    assert capture_calls[1]["pass_tag"] == "pass2"
+    identity = report.meta["capture_apk_identity"]
+    assert identity["which"] == "original"
+    assert identity["pass2_runtime_report"] == str(pass2_rr)
+    assert identity["pass2_runtime_variant"] == "modified-runtime"
+    pass2_sha = hashlib.sha256(pass2_rr.read_bytes()).hexdigest()
+    assert f"capture:{pass2_sha}" in merged_namespaces
+    assert any(ep.value == "198.51.100.77" for ep in report.endpoints)
+    assert result["status"] in ("complete", STATUS_DONE)
+
+
+def test_auto_no_auto_bypass_and_cli_explicit_antidetect_off_skip_pass2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """PR-R5：--no-auto-bypass 或 CLI 显式 --antidetect off（无 --allow-behavior-modification）禁止自动 Pass-2。"""
+    seen: list[dict[str, Any]] = []
+    apk = tmp_path / "synthetic.apk"
+    apk.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    def fake_auto_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen.append(dict(kwargs))
+        return {"status": STATUS_DONE, "steps": [], "report_paths": [], "package_name": "com.x"}
+
+    monkeypatch.setattr(auto, "run", fake_auto_run)
+    res1 = runner.invoke(cli.app, ["auto", str(apk), "--no-auto-bypass", "--no-android-ui"])
+    assert res1.exit_code == 0, res1.output
+    assert seen[-1]["auto_bypass"] is False
+    assert seen[-1]["android_ui"] is False
+
+    res2 = runner.invoke(cli.app, ["auto", str(apk), "--antidetect", "off", "--strict-unmodified-closure"])
+    assert res2.exit_code == 0, res2.output
+    assert seen[-1]["auto_bypass"] is False
+    assert seen[-1]["strict_unmodified_closure"] is True
+
+    res3 = runner.invoke(cli.app, ["auto", str(apk)])
+    assert res3.exit_code == 0, res3.output
+    assert seen[-1]["auto_bypass"] is True
+    assert seen[-1]["strict_unmodified_closure"] is False
+    assert seen[-1]["android_ui"] is True
+
+
+def test_auto_pass1_bypass_inspects_both_pcap_and_probe_and_refuses_undecidable(tmp_path: Path) -> None:
+    """PR-R5：3-round Pass-1 判定同时核查 baseline pcap 与 probe 轮，且缺失基线仍拒绝旁路。"""
+    assert auto._pass1_suggests_bypass(STATUS_DONE, None)[0] is False
+    assert auto._pass1_suggests_bypass(
+        STATUS_DONE,
+        {"endpoint_total": 3, "capture_signals": {"quality": {"business_candidate_count": 0}}},
+        instrumentation_expected=False,
+    )[0] is True
+    assert auto._pass1_suggests_bypass(
+        STATUS_DONE,
+        {"endpoint_total": 3, "capture_signals": {"quality": {"target_attributed_count": 0}}},
+        instrumentation_expected=False,
+    )[0] is True
+    pcap_rr = tmp_path / "pcap.json"
+    probe_rr = tmp_path / "probe.json"
+    pcap_rr.write_text(json.dumps({
+        "endpoint_total": 2,
+        "capture_signals": {"quality": {"business_candidate_count": 1, "target_attributed_count": 1}},
+    }), encoding="utf-8")
+    probe_rr.write_text(json.dumps({
+        "endpoint_total": 2,
+        "capture_signals": {"hook_ready_status": "unconfirmed"},
+    }), encoding="utf-8")
+    suggest, reason = auto._evaluate_pass1_bypass(
+        STATUS_DONE,
+        json.loads(pcap_rr.read_text(encoding="utf-8")),
+        three_rounds=True,
+        round_records=[
+            {"kind": "pcap", "status": STATUS_DONE, "runtime_report_path": str(pcap_rr)},
+            {"kind": "probe", "status": STATUS_DONE, "runtime_report_path": str(probe_rr)},
+        ],
+    )
+    assert suggest is True
+    assert "探针轮" in reason
