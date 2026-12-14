@@ -376,7 +376,7 @@ def ingest_return_command(
         help="可选：外部核对的本地回执原件 SHA-256（64 位十六进制）。",
     ),
 ) -> None:
-    """离线导入调证回执并原子生成新报告；核对本地原件字节与绑定，不提升闭环状态。"""
+    """离线导入调证回执并原子生成新报告；核对本地原件字节与哈希封签，链路完整且闭环门禁通过时允许晋升闭环。"""
     from fxapk.core.subpoena_return import (
         SubpoenaReturnError,
         SubpoenaReturnErrorCode,
@@ -420,4 +420,10 @@ def ingest_return_command(
     typer.echo(f"新报告已原子生成：{out}")
     typer.echo(f"回执链路状态：{summary['chain_status']}")
     typer.echo(f"已确认待发函下一跳：{summary['confirmed_pending_hop_count']}")
-    typer.echo("独立认证状态：未独立认证（清单自述不构成独立认证，闭环状态未提升）")
+    trust_label = (
+        "已通过哈希绑定核验（hash_bound_verified）"
+        if summary.get("independently_authenticated") is True
+        else "未核验（仅复核，未提升闭环）"
+    )
+    promoted_label = "已晋升为 complete" if summary.get("closure_promoted") is True else "未晋升"
+    typer.echo(f"核验状态：{trust_label}；闭环状态：{promoted_label}")

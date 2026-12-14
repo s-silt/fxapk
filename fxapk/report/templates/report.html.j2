@@ -1669,10 +1669,12 @@
     {% if meta.get('origin_checks') %}
     <h3>源站候选核验与多源服务商线索</h3>
     {% for check in meta.get('origin_checks', []) %}
+    {% set _origin_st = check.get('origin_status', 'not_confirmed') %}
+    {% set _origin_cn = {'confirmed': '源站已确认', 'candidate_matched': '源站候选匹配', 'mismatch': '源站内容不匹配', 'not_confirmed': '源站未确认'}.get(_origin_st, _origin_st) %}
     <div style="margin:12px 0; overflow-wrap:anywhere; word-break:break-word">
-      <strong>{{ check.target }} · {{ check.status }} · 源站未确认</strong>
+      <strong>{{ check.target }} · {{ check.status }} · {{ _origin_cn }}</strong>
       <p>{{ check.detail }}</p>
-      <p class="muted">证据 ID：{{ check.evidence_id }}；回执：{{ check.receipt }}；仅限指定资源关联。</p>
+      <p class="muted">证据 ID：{{ check.evidence_id }}；回执：{{ check.receipt }}；状态：{{ _origin_st }}。</p>
     </div>
     {% endfor %}
     {% endif %}

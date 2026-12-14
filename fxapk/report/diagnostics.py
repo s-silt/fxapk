@@ -93,6 +93,27 @@ def _provider_role(evidence: dict[str, Any], redact: bool) -> str:
     return "unknown"
 
 
+_VERIFIED_OPERATOR_SOURCES = frozenset({
+    "subpoena_return",
+    "tls_certificate_ov_ev",
+    "icp_filing",
+})
+
+
+def _verified_operator_text(row: dict[str, Any], redact: bool) -> str:
+    block = row.get("actual_service_operator")
+    if not isinstance(block, dict):
+        return "unknown"
+    ev = block.get("evidence")
+    if not isinstance(ev, dict):
+        return "unknown"
+    source = ev.get("source")
+    if not isinstance(source, str) or source not in _VERIFIED_OPERATOR_SOURCES:
+        return "unknown"
+    name = _text(ev.get("name"), redact)
+    return name if name and name.strip() else "unknown"
+
+
 def _target(row: dict[str, Any], redact: bool) -> dict[str, Any]:
     layers = row.get("layers")
     layer = layers.get("request_target") if isinstance(layers, dict) else None
@@ -124,7 +145,7 @@ def _target(row: dict[str, Any], redact: bool) -> dict[str, Any]:
         "verification_questions": _texts(evidence.get("verification_questions"), redact),
         "legal_request_channel_status": "not_verified",
         "incident_time_correlation": "not_established",
-        "service_operator": "unknown",
+        "service_operator": _verified_operator_text(row, redact),
         "sources": contexts,
         "omitted_sources": len(sources) - len(contexts),
         "establishes_business_ownership": False,

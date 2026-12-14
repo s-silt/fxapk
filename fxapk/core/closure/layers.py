@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from fxapk.core.models import Endpoint, EvidenceScope
-from fxapk.core.attribution import classify_network
+from fxapk.core.attribution import classify_network, resolve_service_operator
 from fxapk.network.categories import CAT_CDN, CAT_SECURITY_PROXY
 from fxapk.core.source_status import normalize_source_status_map, provider_payload_if_hit
 from fxapk.core.source_semantics import source_contexts
@@ -546,6 +546,18 @@ def _normalize_source_status(enrichment: Mapping[str, object]) -> dict[str, dict
     return normalize_source_status_map(enrichment.get("source_status"))
 
 
+def _actual_service_operator(
+    enrichment: Mapping[str, object], *, host: str = ""
+) -> dict[str, object]:
+    """Assemble ``actual_service_operator`` ONLY from the 3 verified positive sources."""
+    op = resolve_service_operator(enrichment, host=host)
+    if not op.get("name"):
+        return {"status": "unknown", "evidence": {}}
+    evidence = {k: v for k, v in op.items() if v is not None}
+    status = CLOSURE_COMPLETE if op.get("source") == "subpoena_return" else CLOSURE_PARTIAL
+    return {"status": status, "evidence": evidence}
+
+
 def _single_target_closure(endpoint: Endpoint) -> dict[str, object]:
     enrichment = endpoint.enrichment
     origin = _origin_status(enrichment)
@@ -572,7 +584,9 @@ def _single_target_closure(endpoint: Endpoint) -> dict[str, object]:
         "source_status": _normalize_source_status(enrichment),
         "source_context": source_contexts(enrichment),
         "origin": origin,
-        "actual_service_operator": {"status": "unknown", "evidence": {}},
+        "actual_service_operator": _actual_service_operator(
+            enrichment, host=endpoint.value if endpoint.kind == "domain" else ""
+        ),
         "gaps": gaps,
     }
 
@@ -660,6 +674,12 @@ def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
         return _single_target_closure(endpoint)
 
     runtime = _mapping(endpoint.enrichment.get("runtime"))
+    parent_origin_raw = _mapping(endpoint.enrichment.get("origin"))
+    parent_origin_ips = parent_origin_raw.get("ips")
+    parent_origin_confirmed = bool(
+        (parent_origin_raw.get("ip") or (isinstance(parent_origin_ips, list) and parent_origin_ips))
+        and (parent_origin_raw.get("confirmed") is True or parent_origin_raw.get("status") == "confirmed")
+    )
     resolved_targets: list[dict[str, object]] = []
     for ip in sorted(str(value) for value in raw_resolved):
         enrichment = raw_resolved.get(ip)
@@ -668,6 +688,8 @@ def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
         merged = dict(enrichment)
         if runtime:
             merged["runtime"] = runtime
+        if parent_origin_confirmed and not _mapping(merged.get("origin")).get("confirmed"):
+            merged["origin"] = dict(parent_origin_raw)
         resolved_endpoint = Endpoint(
             value=ip,
             kind="ip",
@@ -699,7 +721,11 @@ def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
         if not required_origins:
             origin = {"required": False, "status": "not_applicable"}
         elif all(item.get("status") == CLOSURE_COMPLETE for item in required_origins):
-            origin = {"required": True, "status": CLOSURE_COMPLETE}
+            origin = (
+                {"required": True, "status": CLOSURE_COMPLETE, "evidence": dict(parent_origin_raw)}
+                if parent_origin_confirmed
+                else {"required": True, "status": CLOSURE_COMPLETE}
+            )
         else:
             origin = {"required": True, "status": "missing"}
             # 父域自带的复核上下文仅作展示附在父 origin 上；不注入子 IP 证据、不改结论。
@@ -734,6 +760,8 @@ def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
         "resolved_ip_selection": resolved_ip_selection,
         "resolved_ip_targets": resolved_targets,
         "source_context": source_contexts(endpoint.enrichment),
-        "actual_service_operator": {"status": "unknown", "evidence": {}},
+        "actual_service_operator": _actual_service_operator(
+            endpoint.enrichment, host=endpoint.value
+        ),
         "gaps": gaps,
     }

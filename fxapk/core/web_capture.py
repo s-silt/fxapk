@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
+from http import cookiejar
 import time
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -10,6 +11,16 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from fxapk.config.fetch import _checked_addresses
 
 _HEADER_ALLOWLIST = {"content-type", "content-length", "location", "server", "cache-control", "content-encoding"}
+
+
+class _NullCookiePolicy(cookiejar.DefaultCookiePolicy):
+    """Reject all incoming and outgoing cookies during authorized evidence captures."""
+
+    def set_ok(self, cookie: Any, request: Any) -> bool:
+        return False
+
+    def return_ok(self, cookie: Any, request: Any) -> bool:
+        return False
 
 
 def _new_session() -> Any:
@@ -36,10 +47,8 @@ def _new_session() -> Any:
     class Session:
         trust_env = False
         def __init__(self):
-            self.cookies = self
+            self.cookies = cookiejar.CookieJar(policy=_NullCookiePolicy())
             self.connections = []
-        def clear(self):
-            pass  # No cookie jar, authentication or environment proxy is used.
         def get(self, url, *, stream, allow_redirects, timeout, headers, connect_ip=None):
             if allow_redirects is not False:
                 raise ValueError("automatic_redirects_forbidden")
@@ -63,17 +72,26 @@ def _new_session() -> Any:
 
 
 def capture_http(url: str, *, authorized: bool = False,
-                 allowed_hosts: tuple[str, ...] = (), max_hops: int = 5,
+                 allowed_hosts: tuple[str, ...] = (),
+                 allow_cross_host_redirects: bool = False,
+                 max_hops: int = 5,
                  max_bytes: int = 4 * 1024 * 1024, timeout: float = 30.0) -> dict[str, Any]:
     """Capture a bounded GET/redirect chain into HAR-compatible private material.
 
-    Extra redirect hosts require explicit allow-listing. Initial hostname alone
-    is implicitly scoped. Missing bodies, failed requests and redirect stops are
+    Extra redirect hosts require either explicit ``allowed_hosts`` or explicit
+    ``allow_cross_host_redirects=True``. Every hop still enforces scheme/userinfo
+    validation, redirect-cycle detection, DNS-all-records ``_ip_is_blocked`` SSRF
+    validation, pinned socket IP, ``trust_env=False``, null cookie jar, and
+    streaming byte caps. Missing bodies, failed requests and redirect stops are
     evidence gaps; no negative lookup or complete browser-capture claim follows.
     """
+    if not isinstance(allow_cross_host_redirects, bool):
+        raise ValueError("invalid_cross_host_flag")
     result: dict[str, Any] = {"log": {"version": "1.2", "creator": {"name": "fxapk-http-capture", "version": "1"},
                                     "entries": []},
                              "_capture": {"status": "not_authorized", "gaps": [], "network_requests": 0,
+                                          "allow_cross_host_redirects": allow_cross_host_redirects,
+                                          "cross_host_hops": [],
                                           "javascript_executed": False, "subresources_captured": False,
                                           "headers_filtered": True, "body_representation": "HTTP entity bytes; identity encoding requested",
                                           "complete_export_verified": False}}
@@ -88,21 +106,24 @@ def capture_http(url: str, *, authorized: bool = False,
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 120:
         raise ValueError("invalid_time_budget")
     parsed = urlsplit(url)
-    hosts = {(parsed.hostname or "").lower().rstrip("."), *(host.lower().rstrip(".") for host in allowed_hosts)}
+    initial_host = (parsed.hostname or "").lower().rstrip(".")
+    hosts = {initial_host, *(host.lower().rstrip(".") for host in allowed_hosts)}
     result["_capture"]["requested_url"] = url
     session = _new_session()
     total = 0
     deadline = time.monotonic() + timeout
     seen: set[str] = set()
+    previous_host = initial_host
     result["_capture"]["status"] = "partial"
     try:
-        for _ in range(max_hops):
+        for hop_index in range(max_hops):
             parsed = urlsplit(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None:
                 result["_capture"]["gaps"].append("unsupported_or_credentialed_url")
                 break
             url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parsed.query, ""))
-            if parsed.hostname.lower().rstrip(".") not in hosts:
+            current_host = parsed.hostname.lower().rstrip(".")
+            if not allow_cross_host_redirects and current_host not in hosts:
                 result["_capture"]["gaps"].append("redirect_host_not_authorized")
                 break
             if url in seen:
@@ -113,6 +134,11 @@ def capture_http(url: str, *, authorized: bool = False,
             if not addresses:
                 result["_capture"]["gaps"].append("target_not_verified_public")
                 break
+            if hop_index > 0 and current_host != previous_host:
+                result["_capture"]["cross_host_hops"].append(
+                    {"hop_index": hop_index, "from_host": previous_host, "to_host": current_host}
+                )
+            previous_host = current_host
             pinned_ip = str(addresses[0])
             remaining = deadline - time.monotonic()
             if remaining <= 0:

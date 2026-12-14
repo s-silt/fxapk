@@ -105,12 +105,62 @@ def _source_action(status: Mapping[str, Any]) -> str:
     return "plan_authorized_lookup_with_budget"
 
 
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_VERIFIED_OPERATOR_SOURCES = frozenset({
+    "subpoena_return",
+    "tls_certificate_ov_ev",
+    "icp_filing",
+})
+
+
+def _verified_service_operator_evidence(
+    target: Mapping[str, Any],
+) -> tuple[str, str, str] | None:
+    """Return ``(name, source, status)`` iff ``actual_service_operator`` has verified positive proof."""
+    block = _mapping(target.get("actual_service_operator"))
+    ev = _mapping(block.get("evidence"))
+    source = ev.get("source")
+    raw_name = ev.get("name")
+    if not (isinstance(source, str) and source in _VERIFIED_OPERATOR_SOURCES):
+        return None
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    name = raw_name.strip()
+    if source == "subpoena_return":
+        ret_id = ev.get("return_id")
+        src_sha = ev.get("source_sha256")
+        claims_sha = ev.get("claims_sha256")
+        if not (
+            isinstance(ret_id, str) and ret_id.strip()
+            and isinstance(src_sha, str) and _SHA256_RE.fullmatch(src_sha)
+            and isinstance(claims_sha, str) and _SHA256_RE.fullmatch(claims_sha)
+        ):
+            return None
+        return name, source, "complete"
+    if source == "tls_certificate_ov_ev":
+        cert_type = ev.get("cert_type")
+        cert_sha = ev.get("certificate_sha256")
+        if cert_type not in {"OV", "EV"} or not (
+            isinstance(cert_sha, str) and _SHA256_RE.fullmatch(cert_sha)
+        ):
+            return None
+        return name, source, "partial"
+    if source == "icp_filing":
+        lic = ev.get("license_no")
+        if not isinstance(lic, str) or not lic.strip():
+            return None
+        return name, source, "partial"
+    return None
+
+
 def _role_review(role: str, target: Mapping[str, Any], sources: Mapping[str, Any],
                  raw: bool) -> dict[str, Any]:
     layer = _mapping(_mapping(target.get("layers")).get(_ROLE_LAYER.get(role, "")))
     evidence = _mapping(layer.get("evidence"))
     names = _entity_names(evidence, _ENTITY_FIELDS.get(role, ()))
     observed_status = layer.get("status")
+    verified_flag = False
+    verified_op: tuple[str, str, str] | None = None
     if role == "edge_provider":
         origin = _mapping(target.get("origin"))
         name = origin.get("edge_provider")
@@ -122,11 +172,25 @@ def _role_review(role: str, target: Mapping[str, Any], sources: Mapping[str, Any
                 names = [match.provider]
         observed_status = "partial" if names else "unknown"
     if role == "service_operator":
-        # Infrastructure/closure completeness is never operator identity proof.
-        names = []
-        observed_status = "unknown"
-    state = ("multiple_scoped_candidates" if len(names) > 1 else
-             "candidate_requires_review" if names else "unresolved")
+        # Infrastructure/closure completeness is never operator identity proof;
+        # only the 3 verified positive operator sources may populate this role.
+        verified_op = _verified_service_operator_evidence(target)
+        if verified_op is not None:
+            names = [verified_op[0]]
+            observed_status = verified_op[2]
+            verified_flag = verified_op[1] == "subpoena_return"
+        else:
+            names = []
+            observed_status = "unknown"
+    state = (
+        "verified"
+        if verified_flag
+        else (
+            "multiple_scoped_candidates" if len(names) > 1
+            else "candidate_requires_review" if names
+            else "unresolved"
+        )
+    )
     available = [(provider, _mapping(sources[provider]))
                  for provider in _ROLE_SOURCES[role] if provider in sources]
     gaps = []
@@ -139,9 +203,16 @@ def _role_review(role: str, target: Mapping[str, Any], sources: Mapping[str, Any
     # Collection time and TTL do not prove when a service was observed.
     gaps.append("observation_time_and_case_time_alignment_require_review")
     if role == "service_operator":
-        actions = [{"action": "obtain_authorized_first_party_operator_evidence",
-                    "automatic_query": False}]
-        gaps.append("asn_icp_shared_ip_and_family_links_are_not_operator_proof")
+        if verified_op is not None:
+            actions = [{
+                "action": "review_verified_service_operator_evidence",
+                "operator_source": verified_op[1],
+                "automatic_query": False,
+            }]
+        else:
+            actions = [{"action": "obtain_authorized_first_party_operator_evidence",
+                        "automatic_query": False}]
+            gaps.append("asn_icp_shared_ip_and_family_links_are_not_operator_proof")
     elif available:
         actions = [{"provider": provider, "source_family": source_family(provider),
                     "status": status.get("status"), "action": _source_action(status),
@@ -153,7 +224,8 @@ def _role_review(role: str, target: Mapping[str, Any], sources: Mapping[str, Any
             "existing_layer_status": observed_status if isinstance(observed_status, str) and observed_status in
             {"complete", "partial", "failed"} else "unknown",
             "entity_count": len(names), **({"candidate_entities": names} if raw else {}),
-            "verified": False, "gaps": gaps, "next_actions": actions}
+            **({"operator_source": verified_op[1]} if verified_op is not None else {}),
+            "verified": verified_flag, "gaps": gaps, "next_actions": actions}
 
 
 def project_provider_review(targets: Sequence[Mapping[str, Any]], *,
@@ -186,12 +258,17 @@ def project_provider_review(targets: Sequence[Mapping[str, Any]], *,
                      "hit_source_count": sum(s.get("status") == "hit" for s in sources.values()),
                      "known_hit_source_families": hit_families,
                      "independence_verified": False})
+    operator_asserted = any(
+        role_row.get("role") == "service_operator" and role_row.get("verified") is True
+        for row in rows
+        for role_row in row.get("roles", [])
+    )
     result = {"schema_version": SCHEMA_VERSION, "kind": "pre_report_provider_review",
             "evidence_values": evidence_values, "input_target_count": len(targets),
             "selected_target_count": len(rows), "truncated": len(targets) > len(rows),
             "status": "needs_review" if rows else "insufficient_input",
             "network_requests": 0, "automatic_retries": 0,
-            "formal_report_generated": False, "operator_identity_asserted": False,
+            "formal_report_generated": False, "operator_identity_asserted": operator_asserted,
             "targets": rows}
     return result
 
@@ -890,7 +967,12 @@ def assess_evidenced_actionability(
     )
 
     signals: set[str] = {f"reported_role_hint:{role}" for role in reported_roles}
-    review_gates: set[str] = {"service_operator_not_inferred"}
+    verified_op = _verified_service_operator_evidence(target)
+    review_gates: set[str] = set()
+    if verified_op is not None:
+        signals.add(f"verified_service_operator:{verified_op[1]}")
+    else:
+        review_gates.add("service_operator_not_inferred")
     if att and att_key != normalized_key:
         review_gates.add("attribution_target_unbound")
 
@@ -1007,7 +1089,7 @@ def assess_evidenced_actionability(
         "review_gates": sorted(review_gates),
         "evidenced_signal_count": len(sorted_signals),
         "ownership_likelihood_scored": False,
-        "operator_identity_asserted": False,
+        "operator_identity_asserted": bool(verified_op is not None and verified_op[1] == "subpoena_return"),
         "requires_human_authorization": True,
         "automatic_provider_contact": False,
     }

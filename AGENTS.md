@@ -121,7 +121,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 然后：`findings`（CRITICAL/HIGH/MEDIUM 事实判断，`counts.omitted` 告诉你省了多少）→ **leads**（`category`/`value`/`subject`/`advice`/`where_to_request`/`evidence_to_obtain`/`notes`，优先 advice=建议调证）。
 
-境外画像：`meta.overseas_targets` 是 **profile-only** 投影（只列 Shodan/CT 有实质画像的主机），必须同时读 `overseas_target_coverage` 与 `summary.overseas_*` 计数；「已画像 0」不等于「候选 0」。五层归因在 `endpoints[].enrichment["attribution"]`：`resource_holder → origin_network → hosting_provider → edge_provider → service_operator`，per-IP 产链，`service_operator` 恒 unknown，不从 ASN/RDAP 推断（`tests/test_attribution.py` 锁定）。**IP 落在某云厂商 ASN ≠ App 由该厂商运营。**
+境外画像：`meta.overseas_targets` 是 **profile-only** 投影（只列 Shodan/CT 有实质画像的主机），必须同时读 `overseas_target_coverage` 与 `summary.overseas_*` 计数；「已画像 0」不等于「候选 0」。五层归因在 `endpoints[].enrichment["attribution"]`：`resource_holder → origin_network → hosting_provider → edge_provider → service_operator`，per-IP 产链；`service_operator` 绝不从 IP RDAP、BGP ASN、云/IDC 托管、CDN 边缘或 Shodan AS 推断，仅按优先级采信三类正向核验来源（已哈希绑定 `subpoena_return` > 已验证非共享 CDN 的 OV/EV TLS 叶子证书 Subject `O` > 已命中有效 ICP 备案主体），其余恒 unknown（`tests/test_attribution.py` 与 `tests/formal/test_z3_wk01_eight_invariants.py` 锁定）。**IP 落在某云厂商 ASN ≠ App 由该厂商运营。**
 
 ## 6. 网页观察与 Native 恢复（可选 REA 插件）
 

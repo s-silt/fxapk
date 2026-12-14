@@ -338,3 +338,89 @@ def test_run_plan_upgrades_report_mode_to_authorized_active(tmp_path, monkeypatc
     assert base["meta"]["mode"] == "passive"
     assert saved["meta"]["mode"] == "authorized-active"
 
+
+def test_probe_target_multi_check_corroboration_confirms_origin_and_cli_reports_status(
+    tmp_path, monkeypatch
+):
+    from fxapk.cli import app
+    from fxapk.core import probe_checks as pc
+    from fxapk.core import probe_target as pt
+
+    der = b"synthetic-non-cdn-cert"
+    cert_sha = hashlib.sha256(der).hexdigest()
+    monkeypatch.setattr(
+        pt,
+        "probe_tls",
+        lambda *a, **k: (
+            {
+                "check": "tls",
+                "outcome": "tls_binding_observed",
+                "peer_ip": "192.0.2.1",
+                "sni": "api.example.test",
+                "host_header": None,
+                "observed_at": "2026-11-09T00:00:00Z",
+                "certificate_sha256": cert_sha,
+                "certificate_subject": {"organizationName": "Acme Direct Corp"},
+                "san": ["api.example.test"],
+                "tls_verified": True,
+                "origin_status": "candidate_matched",
+                "matched_signals": ["tls_match"],
+            },
+            der,
+        ),
+    )
+
+    def observe(request, **kwargs):
+        raw = b"business-payload" if request["label"] == "business" else b"default-vhost"
+        return {
+            **request,
+            "outcome": "observed",
+            "observed_at": "2026-11-09T00:00:00Z",
+            "peer_ip": "192.0.2.1",
+            "http_status": 200,
+            "body_complete": True,
+            "representation_complete": True,
+            "body_sha256": hashlib.sha256(raw).hexdigest(),
+            "body_base64": base64.b64encode(raw).decode(),
+            "consumed_bytes": len(raw),
+            "tls_verified": True,
+            "certificate_sha256": cert_sha,
+            "certificate_san": ["api.example.test"],
+        }
+
+    monkeypatch.setattr(pc, "observe_http", observe)
+    base_path = tmp_path / "base.json"
+    base_path.write_text(json.dumps(report()), encoding="utf-8")
+    out_dir = tmp_path / "probe_out"
+    res = CliRunner().invoke(
+        app,
+        [
+            "probe-target",
+            str(base_path),
+            "--target",
+            "192.0.2.1",
+            "--business-host",
+            "api.example.test",
+            "--allow",
+            "192.0.2.1",
+            "--checks",
+            "tls,host-compare",
+            "--url",
+            "https://api.example.test/public",
+            "--execute",
+            "--mode",
+            "authorized-active",
+            "--out",
+            str(out_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    from pathlib import Path
+    cli_out = json.loads(res.stdout)
+    assert cli_out["origin_status"] == "confirmed"
+    saved = json.loads((Path(cli_out["receipt"]).parent / "report.json").read_text(encoding="utf-8"))
+    biz_ep = next(ep for ep in saved["endpoints"] if ep["value"] == "api.example.test")
+    assert biz_ep["enrichment"]["origin"]["status"] == "confirmed"
+    assert biz_ep["enrichment"]["origin"]["confirmed"] is True
+    assert biz_ep["enrichment"]["origin"]["ip"] == "192.0.2.1"
+

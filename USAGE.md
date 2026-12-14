@@ -11,7 +11,7 @@
 | 想干什么 | 命令 |
 |---|---|
 | 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline`；深度富化可用 `--deep-enrich/--no-deep-enrich`（缺省在 `--mode authorized-active` 或配置显式深度富化 Key 时自动按两阶段辖区门控开启）；常规被动静态分析含 JSON 输出时，含默认在线与 `--offline` 且不新增联网，默认以独占不覆盖方式同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿，仅落盘绝不发送；加 `--no-companion` 关闭默认伴生产物并恢复传统单报告覆盖语义；`--with-offline-artifacts` 仍可用且与 `--no-companion` 互斥 |
-| 授权联网留存 HTTP 跳转与响应（不执行 JS） | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
+| 授权联网留存 HTTP 跳转与响应（不执行 JS；可加 `--follow-cross-host` 允许跨主机跳转且逐跳 SSRF 校验） | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
 | 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，不联网加 `--offline` |
 | 接入已保存的 fxfetch 任务包（离线） | `fxapk intake-fetch <ZIP> --fxfetch <可信本机CLI> --out <新目录>`；可加 `--review-manifest <清单>` |
 | 复核已提供的定点证据 | `fxapk evidence-review <清单> --report <已有报告.json> --out <新目录>`；`--report` 可省略 |
@@ -19,7 +19,7 @@
 | 批量 | `fxapk batch <目录>` |
 | 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`；深度富化支持 `--deep-enrich/--no-deep-enrich`，验收门加 `--strict-case`（退出码 0/5/6 = complete/partial/failed） |
 | 已有报告补多源查询与五层归属 | `fxapk case close out/app.json` |
-| 离线导入调证回执并独占原子生成新报告（Linux/Windows；不提升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
+| 离线导入调证回执并独占原子生成新报告（Linux/Windows；哈希封签核验，链完整且门禁全过时晋升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | 显式授权的有界主动核验（默认只出计划） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
 | 寻址链离线评估（只读） | `fxapk addressing-evaluate <清单.json> --out <结果.json>` |
 | 固化 Phase-1 证据包 | `fxapk case package out/app.json --case-id CASE-001 --producer analyst --out out/case-package.json` |
@@ -50,7 +50,7 @@
 | 线索查看、人工恢复与重放 | `fxapk lead --help` |
 | 无损证据归档与离线校验 | `fxapk evidence --help` |
 | 检查改动中的敏感字面值 | `fxapk leak-scan --help` |
-| 资源与候选地址比较；默认只计划，不确认 Origin | `fxapk origin-check --help` |
+| 资源与候选地址多信号源站核验；默认只出计划，显式授权执行 | `fxapk origin-check --help` |
 | 从已有探针日志生成台账（原值输出） | `fxapk probe-leads --help` |
 | 从已有 PCAP 提取台账（原值输出） | `fxapk pcap-leads --help` |
 | 离线枚举日期派生的配置通道候选 | `fxapk config-channel --help` |
@@ -241,9 +241,9 @@ Phase 1 产生报告、附件和不可变 `case-package.json`；Phase 2 只读�
 
 `network_topology`（报告 attribution 与 digest 段，digest 最多 20 条，域名解析子 IP 只用父/子序号，不回显端点原值）是被动路由观测参考，不参与 closure；未配置或非 hit 不影响 closure。读法：`completeness=partial` 不否定 `hit`，顶层 `observed_at=null` 表示 network-info 无文档化观测时间；`observed_upstream` 与 `adjacent_presence`（`verification=observed_not_verified`）是 AS-path 观测邻接，不证明转接合同；`facility_count`/`exchange_count` 是 PeeringDB 中该 ASN 的设施/IX 公开存在，不是目标物理位置；ASN、IRR、RPKI 不识别应用运营者。
 
-closure 的 origin 层若带 `candidate_review`，只表示报告里自述了人工/授权复核依据的元数据（自述，未核验），恒为 `no_verifiable_source`，来源绑定与授权均未核验；它不能把 `missing` 的 origin 升级，也不改变已独立确认的 origin。文书仅在受文机关与已有 CDN/分发服务商精确匹配时附「源站候选引用（未核验）」节，内容为引用条数、固定的自述复核依据标签与安全提示，不列候选原始地址或来源标签。
+closure 的 origin 层若带 `candidate_review`，未绑定报告内核验证据的自述元数据恒为 `no_verifiable_source`（来源绑定与授权均未核验），不能升级 `missing` 的 origin；仅当引用携带与报告内 `meta.origin_checks` / `active_observation` 匹配的 `check_id` 或 `observation_sha256` 时投影 `source_binding="report_bound"` 与对应 `candidate_matched` / `confirmed` 状态。文书在受文机关与已有 CDN/分发服务商精确匹配时附源站候选复核节，不泄露未绑定候选原始地址。
 
-证据化可操作性（`assess_evidenced_actionability`）、离线调证回执链（`fxapk case ingest-return` → `meta.subpoena_return_chain`）与解码溯源（`meta.control_chains`、`meta.crypto_recipe`）同样遵守 fail-closed 边界：可操作性仅输出离散就绪等级（`blocked` / `insufficient_evidence` / `review_required` / `actionable_draft_ready`），不评所有权概率、不认定运营者、恒需人工授权且阻断旧版 `=[REDACTED]` 脱敏云凭据标记；离线回执导入在 Linux/Windows 上绑定基线报告与本地回执原件 SHA-256 并独占原子写新报告，拒绝自述独立认证，不提升闭环，仅读报告时的投影恒回落为 `review_only` / `unverified`；解码溯源仅保留规范摘要、步骤/算法形态枚举、归因与截断标志及缺口码，`runtime_observed=false`，参数完备且带确定性密钥/IV（或 ECB/GCM）的 `javax.crypto.Cipher` 与次级配方设为 `decode_eligible=true`（动态/缺失/歧义参数仍保持 `decode_eligible=false`），脱敏视图不返回密钥、IV、AAD、明文、URL、成员路径或原始后端。
+证据化可操作性（`assess_evidenced_actionability`）、离线调证回执链（`fxapk case ingest-return` → `meta.subpoena_return_chain`）与解码溯源（`meta.control_chains`、`meta.crypto_recipe`）同样遵守 fail-closed 边界：可操作性仅输出离散就绪等级（`blocked` / `insufficient_evidence` / `review_required` / `actionable_draft_ready`），不评所有权概率、恒需人工授权且阻断旧版 `=[REDACTED]` 脱敏云凭据标记；离线回执导入在 Linux/Windows 上绑定基线报告、本地回执原件 SHA-256 与规范 `claims_sha256` 封签并独占原子写新报告，拒绝清单原始自述字段（`SELF_ASSERTION_REJECTED`），已核验待办跳可经 `confirmed_pending_hops` 生成下一跳协查函，子回执核销父待办跳并回填 `resolved_operator` / `resolved_origin`，仅在全链核验完结且所有闭环门禁满足时有条件将 `partial` 晋升为 `complete`（篡改或未封签记录在读取投影中回落为 `review_only` / `unverified`）；解码溯源仅保留规范摘要、步骤/算法形态枚举、归因与截断标志及缺口码，`runtime_observed=false`，参数完备且带确定性密钥/IV（或 ECB/GCM）的 `javax.crypto.Cipher` 与次级配方设为 `decode_eligible=true`（动态/缺失/歧义参数仍保持 `decode_eligible=false`），脱敏视图不返回密钥、IV、AAD、明文、URL、成员路径或原始后端。
 
 报告 schema 1.2 起每条 Evidence 带 `scope`：`case_evidence`（当前案件直接证据）、`batch_reference`（批量/跨案参考，只辅助复核，不能升级为"建议调证"或满足 closure）、`legacy_unspecified`（旧报告迁移）。该资格闸作用于摘要、调证函、IOC、JSONL 和 HTML/PDF；`--only-investigate` 排除参考值。闭环同走安全投影：声称 `complete` 但目标清单为空按 `failed` 消费，任一目标无显式 `case_evidence` 只能按 `partial` 消费；Phase-1 建包直接拒绝虚假 `complete`。`evidence_scope` 不能用 `lead restore/replay` 撤销。
 

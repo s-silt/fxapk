@@ -508,18 +508,24 @@ def _attribution_index(report: dict[str, Any]) -> dict[tuple[str, str], dict[str
         if not isinstance(att, dict):
             continue
         ips = att.get("ips")
-        # 仅域名级投影（CNAME/分发标签，ips 为空）同样是真归因，不得丢。
+        # 仅域名级投影（CNAME/分发标签或正向核验运营主体，ips 为空）同样是真归因，不得丢。
         dep = att.get("domain_edge_provider")
-        if not ((isinstance(ips, list) and ips) or (isinstance(dep, dict) and dep.get("name"))):
+        dom_op = att.get("service_operator")
+        has_dom_op = isinstance(dom_op, dict) and bool(dom_op.get("name"))
+        if not ((isinstance(ips, list) and ips) or (isinstance(dep, dict) and dep.get("name")) or has_dom_op):
             continue
         # 源站候选人工复核：缓存/原始 attribution 里自带的 origin_candidate_review 一律丢弃，
-        # 只采纳 project_origin_candidate_review 现算的脱敏摘要（序号+枚举来源），且仅附在
-        # 已有 CDN/分发证据的同一端点上；不新建受文机关/文书，不读原始候选字段。
+        # 只采纳 project_origin_candidate_review 现算的脱敏摘要（序号+枚举来源或报告绑定摘要），
+        # 且仅附在已有 CDN/分发证据的同一端点上；不新建受文机关/文书，不读原始候选字段。
         from fxapk.core.origin_projection import ORIGIN_REVIEW_KEY, project_origin_candidate_review
 
         if ORIGIN_REVIEW_KEY in att:
             att = {k: v for k, v in att.items() if k != ORIGIN_REVIEW_KEY}
-        review = project_origin_candidate_review(enr)
+        raw_meta = report.get("meta")
+        review = project_origin_candidate_review(
+            enr,
+            meta=raw_meta if isinstance(raw_meta, dict) else None,
+        )
         if review is not None and _has_edge_evidence(att):
             att = {**att, ORIGIN_REVIEW_KEY: review}
         if isinstance(kind, str) and kind.strip():
@@ -615,7 +621,7 @@ ORIGIN_REVIEW_NOTICE = (
 
 
 def _render_origin_review(attribution: dict[str, Any] | None) -> list[str]:
-    """渲染 gap-only 源站候选复核摘要（不列序号/来源标签）；无摘要 → 空 list。"""
+    """渲染源站候选复核摘要（报告绑定或未核验 gap-only，不泄露未核验原始候选地址）；无摘要 → 空 list。"""
     review = attribution.get("origin_candidate_review") if isinstance(attribution, dict) else None
     if not isinstance(review, dict):
         return []
@@ -624,6 +630,19 @@ def _render_origin_review(attribution: dict[str, Any] | None) -> list[str]:
     basis = _REVIEW_BASIS_CN.get(_str_or_empty(review.get("review_basis")))
     if basis is None:
         return []
+    if review.get("source_binding") == "report_bound" and review.get("status") in {"candidate_matched", "confirmed"}:
+        status_cn = "源站已确认" if review.get("status") == "confirmed" else "源站候选匹配"
+        bound_count = review.get("bound_reference_count")
+        lines = [
+            "## 源站候选核验引用（报告绑定）",
+            "",
+            f"- 复核依据：{basis}；核验状态：{status_cn}（source_binding=report_bound）",
+        ]
+        if type(bound_count) is int and 0 < bound_count <= _REVIEW_MAX_REFS:
+            lines.append(f"- 报告绑定核验引用：{bound_count} 条")
+        if review.get("truncated") is True:
+            lines.append("- （申报引用已按上限截断）")
+        return lines
     lines = [ORIGIN_REVIEW_HEADING, "", f"- 申报复核依据（未核验）：{basis}", ORIGIN_REVIEW_GAP,
              ORIGIN_REVIEW_BINDING]
     count = review.get("unbound_reference_count")
@@ -635,12 +654,45 @@ def _render_origin_review(attribution: dict[str, Any] | None) -> list[str]:
     return lines
 
 
-#: 五层归属链里「实际运营者」那一层的固定值。★恒为未知：五层模型里它**绝不**从基础设施
-#: 归属推断，任何出口都必须原样展示这句免责，否则读者会把某层基础设施持有方当成 App 运营者。
+#: 五层归属链里「实际运营者」那一层的未知兜底值。★仅当无三类正向实证时展示，
+#: 绝不从基础设施归属推断，防止读者把基础设施持有方当成 App 运营者。
 SERVICE_OPERATOR_ROW: tuple[str, str] = (
     "实际运营者",
     "未知（★不从基础设施归属推断，须另行落查）",
 )
+_OPERATOR_SOURCE_CN: dict[str, str] = {
+    "subpoena_return": "调证回执（哈希绑定核验）",
+    "tls_certificate_ov_ev": "OV/EV TLS 证书",
+    "icp_filing": "ICP 备案主体",
+}
+
+
+def _service_operator_row(
+    op: Any, escape: Callable[[str], str] | None = None
+) -> tuple[str, str]:
+    """仅接受三类正向核验来源的 service_operator；其余一律回落 SERVICE_OPERATOR_ROW。"""
+    if not isinstance(op, dict):
+        return SERVICE_OPERATOR_ROW
+    name = _str_or_empty(op.get("name")).strip()
+    source = _str_or_empty(op.get("source")).strip()
+    if not name or source not in _OPERATOR_SOURCE_CN:
+        return SERVICE_OPERATOR_ROW
+    esc = escape or (lambda s: s)
+    src_label = _OPERATOR_SOURCE_CN[source]
+    if source == "tls_certificate_ov_ev":
+        cert_type = _str_or_empty(op.get("cert_type")).strip()
+        if cert_type in {"OV", "EV"}:
+            src_label = f"{cert_type} TLS 证书"
+    extras: list[str] = [src_label, f"置信{_conf_cn(op)}"]
+    if source == "icp_filing":
+        lic = _str_or_empty(op.get("license_no")).strip()
+        if lic:
+            extras.append(f"备案号 {esc(lic)}")
+    elif source == "subpoena_return":
+        rid = _str_or_empty(op.get("return_id")).strip()
+        if rid:
+            extras.append(f"回执 {esc(rid)}")
+    return ("实际运营者", f"{esc(name)}（{'，'.join(extras)}）")
 
 
 def ip_chain_view(
@@ -701,7 +753,7 @@ def ip_chain_view(
     else:
         rows.append(("边缘/CDN/代理", "未识别专属特征"))
 
-    rows.append(SERVICE_OPERATOR_ROW)
+    rows.append(_service_operator_row(_sub_dict(layer, "service_operator"), escape=escape))
     return esc(_str_or_empty(layer.get("ip")).strip()), tuple(rows)
 
 
@@ -742,11 +794,18 @@ def _render_attribution_chain(attribution: dict[str, Any]) -> list[str]:
     views, remaining = attribution_chain_view(attribution, escape=_md_safe)
     if not views:
         dep = attribution.get("domain_edge_provider") if isinstance(attribution, dict) else None
-        if not isinstance(dep, dict):
-            return []
+        dom_op = attribution.get("service_operator") if isinstance(attribution, dict) else None
+        op_label, op_value = _service_operator_row(dom_op, escape=_md_safe)
+        if not isinstance(dep, dict) or not _str_or_empty(dep.get("name")).strip():
+            if op_value == SERVICE_OPERATOR_ROW[1]:
+                return []
+            return [
+                f"**{ATTRIBUTION_CHAIN_HEADING}**",
+                "",
+                f"- {op_label}：{op_value}",
+                "",
+            ]
         dep_name = _str_or_empty(dep.get("name")).strip()
-        if not dep_name:
-            return []
         dep_role = _str_or_empty(dep.get("role")).strip()
         dep_tier = _EDGE_TIER_CN.get(str(dep.get("tier") or ""), "")
         details = [part for part in (_md_safe(dep_role) if dep_role else "", dep_tier) if part]
@@ -755,7 +814,6 @@ def _render_attribution_chain(attribution: dict[str, Any]) -> list[str]:
             if details
             else "（边缘产品非源站、非实际运营者）"
         )
-        op_label, op_value = SERVICE_OPERATOR_ROW
         return [
             f"**{ATTRIBUTION_CHAIN_HEADING}**",
             "",
@@ -798,15 +856,21 @@ def _actionable_next_steps(
     has_deferred_rdap: bool,
     has_evidence_refs: bool,
     is_subpoena_hop: bool = False,
+    subpoena_hop_verified: bool = False,
 ) -> list[str]:
     """按既有门控与归因状态生成简明、不扩 scope 的发函前核验下一步。"""
     steps: list[str] = [
         "按涉案时间窗与时区核对候选受文机关、标的及最小必要调取范围，依法定程序审核签发。",
     ]
     if is_subpoena_hop:
-        steps.append(
-            "本标的系离线调证回执确认的待办下一跳（回执来源未经独立认证），发函前须人工核验本地回执原件、链路绑定与受文主体。"
-        )
+        if subpoena_hop_verified:
+            steps.append(
+                "本标的系哈希绑定核验通过的调证回执待办下一跳，发函前请依法定程序核对受文主体与涉案时间窗。"
+            )
+        else:
+            steps.append(
+                "本标的系离线调证回执确认的待办下一跳（回执来源未经独立认证），发函前须人工核验本地回执原件、链路绑定与受文主体。"
+            )
     if manual_restore_warning:
         steps.append("发函前先复核报告中的人工放行依据是否成立，确认后再决定是否签发。")
     if shape_uncertain:
@@ -827,7 +891,7 @@ def _actionable_next_steps(
 
 
 _SUBPOENA_HOP_TRUST_STATUSES = frozenset(
-    {"custody_hash_matched", "local_bytes_verified", "unverified"}
+    {"hash_bound_verified", "custody_hash_matched", "local_bytes_verified", "unverified"}
 )
 _SUBPOENA_HOP_SHA256_RE = re.compile(r"^[0-9a-fA-F]{1,64}$")
 _SUBPOENA_HOP_PUBLIC_KEYS: tuple[str, ...] = (
@@ -878,6 +942,9 @@ def _project_subpoena_hop(raw: Any) -> dict[str, Any] | None:
         trust_status = raw_trust
     else:
         trust_status = "unverified"
+    verified_auth = bool(
+        raw.get("independently_authenticated") is True and trust_status == "hash_bound_verified"
+    )
     projected: dict[str, Any] = {
         "return_id": return_id,
         "hop_id": hop_id,
@@ -886,7 +953,7 @@ def _project_subpoena_hop(raw: Any) -> dict[str, Any] | None:
         "parent_target": parent_target,
         "source_sha256": source_sha256,
         "trust_status": trust_status,
-        "independently_authenticated": False,
+        "independently_authenticated": verified_auth,
     }
     return {key: projected[key] for key in _SUBPOENA_HOP_PUBLIC_KEYS}
 
@@ -922,7 +989,7 @@ def _confirmed_hop_to_lead(hop: dict[str, Any]) -> dict[str, Any]:
 
 
 def _render_subpoena_hop_section(hop_meta: dict[str, Any]) -> list[str]:
-    """渲染离线回执下一跳的溯源与未独立认证提示。"""
+    """渲染离线回执下一跳的溯源与核验状态提示。"""
     return_id = _md_safe(_str_or_empty(hop_meta.get("return_id")))
     hop_id = _md_safe(_str_or_empty(hop_meta.get("hop_id")))
     hop_index = hop_meta.get("chain_hop_index")
@@ -932,6 +999,18 @@ def _render_subpoena_hop_section(hop_meta: dict[str, Any]) -> list[str]:
     parent_val = _md_safe(_str_or_empty(parent.get("value"))) if isinstance(parent, dict) else ""
     sha_prefix = _code_safe(_str_or_empty(hop_meta.get("source_sha256"))[:16])
     trust_status = _code_safe(_str_or_empty(hop_meta.get("trust_status")) or "local_bytes_verified")
+    if hop_meta.get("independently_authenticated") is True and trust_status == "hash_bound_verified":
+        return [
+            "## 离线回执链路溯源（哈希绑定核验通过）",
+            "",
+            f"- 回执标识：{return_id}（第 {hop_index} 跳，跳次项 {hop_id}）",
+            f"- 上游出具方：{issuing}",
+            f"- 上游标的：{parent_kind}:{parent_val}",
+            f"- 本地回执原件 SHA-256（前 16 位）：`{sha_prefix}`（`{trust_status}`）",
+            "- **核验状态：哈希绑定核验通过（hash_bound_verified / independently_authenticated=true）**；"
+            "本地回执原件字节、清单与基线报告摘要均已绑定封签，发函前请依法定程序审核受文机关与涉案时间窗。",
+            "",
+        ]
     return [
         "## 离线回执链路溯源（本地核验，未经独立认证）",
         "",
@@ -1083,6 +1162,9 @@ def _lead_to_letter(
         has_deferred_rdap=_has_deferred_resource_holder(attribution),
         has_evidence_refs=bool(evidence_refs),
         is_subpoena_hop=hop_meta is not None,
+        subpoena_hop_verified=bool(
+            hop_meta is not None and hop_meta.get("independently_authenticated") is True
+        ),
     )
 
     body_md = _build_body_md(
@@ -1172,14 +1254,29 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
     attr_index = _attribution_index(report)  # {端点 value: 五层归因}，按 Lead.value 关联进正文
     # 人工放行索引：文书正文要写「本条系人工放行」——最危险的消费面，必须显式。
     restored_index = restore_index(report.get("meta"))
+    pending_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for hop in pending_hops:
+        hop_prov = _project_subpoena_hop(hop)
+        if hop_prov is None:
+            continue
+        hop_lead = _confirmed_hop_to_lead(hop)
+        if not _is_actionable(hop_lead):
+            continue
+        cat_upper = _str_or_empty(hop_lead.get("category")).strip().upper()
+        val_str = _str_or_empty(hop_lead.get("value")).strip()
+        key = (
+            cat_upper,
+            infra.match_key(cat_upper.lower(), val_str),
+            _norm_party(_str_or_empty(hop_lead.get("where_to_request"))),
+        )
+        pending_by_key.setdefault(key, hop_prov)
+
     out: list[dict[str, Any]] = []
     emitted_keys: set[tuple[str, str, str]] = set()
     for lead in leads:
         if not _is_actionable(lead):
             continue  # 严格过滤：不可办案化的不套打
         try:
-            letter = _lead_to_letter(lead, templates, attr_index, restored_index)
-            out.append(letter)
             cat_upper = _str_or_empty(lead.get("category")).strip().upper()
             val_str = _str_or_empty(lead.get("value")).strip()
             norm_val = (
@@ -1187,9 +1284,20 @@ def build_letters(report: dict[str, Any]) -> list[dict[str, Any]]:
                 if cat_upper in {"DOMAIN", "IP"} and val_str
                 else val_str.casefold()
             )
-            emitted_keys.add(
-                (cat_upper, norm_val, _norm_party(_str_or_empty(lead.get("where_to_request"))))
+            dedup_key = (
+                cat_upper,
+                norm_val,
+                _norm_party(_str_or_empty(lead.get("where_to_request"))),
             )
+            letter = _lead_to_letter(
+                lead,
+                templates,
+                attr_index,
+                restored_index,
+                _verified_subpoena_hop=pending_by_key.get(dedup_key),
+            )
+            out.append(letter)
+            emitted_keys.add(dedup_key)
         except Exception:  # 单条套打异常不应炸掉整体；记录后跳过。
             logger.exception("套打单条文书失败：value=%r", lead.get("value"))
 

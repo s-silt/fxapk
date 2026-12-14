@@ -99,13 +99,18 @@ def test_errors_truncation_empty_and_partial_content_never_match(tmp_path, chang
 def test_same_resource_is_not_origin_confirmation_and_different_is_not_exclusion(tmp_path) -> None:
     check, _ = receipt(tmp_path)
     assert check['assessment']['status'] == 'resource_match'
-    assert check['assessment']['origin_status'] == 'not_confirmed'
+    assert check['assessment']['origin_status'] == 'candidate_matched'
+    assert check['assessment']['matched_signals'] == ['body_sha256_match']
     cand = check['observations']['candidate']
     cand['body_sha256'] = 'b' * 64
-    assert oc.compare_resources(check['observations']['reference'], cand)['status'] == 'content_differs'
+    diff = oc.compare_resources(check['observations']['reference'], cand)
+    assert diff['status'] == 'content_differs'
+    assert diff['origin_status'] == 'mismatch'
     cand['request'] = check['observations']['reference']['request']
     cand['connected_ip'] = '192.0.2.1'
-    assert oc.compare_resources(check['observations']['reference'], cand)['status'] == 'inconclusive'
+    same_ip = oc.compare_resources(check['observations']['reference'], cand)
+    assert same_ip['status'] == 'inconclusive'
+    assert same_ip['origin_status'] == 'not_confirmed'
 
 
 def test_body_cap_retains_partial_and_no_redirect_follow(tmp_path, monkeypatch) -> None:
@@ -146,15 +151,17 @@ def test_projection_survives_all_existing_public_consumers(tmp_path, monkeypatch
     assert integrate_check(merged, check, path) == merged
     roundtrip = to_dict(report_from_dict(merged))
     assert roundtrip['meta']['origin_checks'][0]['status'] == 'resource_match'
+    assert roundtrip['meta']['origin_checks'][0]['origin_status'] == 'candidate_matched'
     assert roundtrip['leads'][0]['advice'] == '待核'
+    assert roundtrip['leads'][0]['confidence'] == 'MEDIUM'
     assert not roundtrip['leads'][0]['is_runtime_contact']
-    assert '源站未确认' in html.render_to_string(report_from_dict(roundtrip))
+    assert '源站候选匹配' in html.render_to_string(report_from_dict(roundtrip))
     assert '资源内容匹配' in ioc.leads_to_ioc_rows(roundtrip)[0]['origin_check_summary']
-    assert build_digest(roundtrip)['origin_checks'][0]['origin_status'] == 'not_confirmed'
+    assert build_digest(roundtrip)['origin_checks'][0]['origin_status'] == 'candidate_matched'
     monkeypatch.setattr(pdf, 'render', lambda *a, **kw: False)
     status = publish_projection(original, path)
     assert status['pdf'] == 'failed' and (tmp_path / 'report.json').is_file()
-    assert '源站未确认' in (tmp_path / 'ioc.csv').read_text(encoding='utf-8-sig')
+    assert '源站候选匹配' in (tmp_path / 'ioc.csv').read_text(encoding='utf-8-sig')
 
 
 def test_mismatch_binding_blocks_execution(tmp_path, monkeypatch) -> None:
@@ -209,7 +216,7 @@ def test_five_layer_provider_results_reach_projection_without_operator_claim(tmp
     item = merged['meta']['origin_checks'][0]
     assert any('Tencent' in role for role in item['provider_roles'])
     assert '网络机构' in item['detail'] and 'failed' in item['detail']
-    assert item['origin_status'] == 'not_confirmed'
+    assert item['origin_status'] == 'candidate_matched'
 
 
 def test_captured_edge_headers_reach_report_without_cross_ip_contamination(tmp_path) -> None:
@@ -263,19 +270,310 @@ def test_response_archive_gap_survives_batch_and_projection(tmp_path, monkeypatc
     assert json.loads(result.stdout)["enrichment_status"] == "partial"
 
 
-def test_chained_projection_rejected_before_any_network(tmp_path, monkeypatch):
-    check, path = receipt(tmp_path)
-    merged = integrate_check(base_report(), check, path)
-    baseline = tmp_path / "derived.json"
-    baseline.write_text(json.dumps(merged), encoding="utf-8")
-    import importlib
-    command = importlib.import_module("fxapk.commands.origin_check")
-    monkeypatch.setattr(command, "run_check", lambda *a: pytest.fail("must reject before network"))
-    result = CliRunner().invoke(app, ["origin-check", "--reference-url", "https://cdn.example.test/a",
-        "--candidate-url", "https://other.test/a", "--case-id", "fixture", "--source-note", "fixture",
-        "--report", str(baseline), "--mode", "authorized-active"])
-    assert result.exit_code == 2
-    assert "baseline" in result.output
+def test_multiple_distinct_origin_checks_append_and_dedup_by_check_id(tmp_path):
+    check1, path1 = receipt(tmp_path)
+    merged1 = integrate_check(base_report(), check1, path1)
+    assert len(merged1["meta"]["origin_checks"]) == 1
+    # Re-integrating the same check_id deduplicates idempotently.
+    assert len(integrate_check(merged1, check1, path1)["meta"]["origin_checks"]) == 1
+
+    p2 = oc.build_plan(
+        'https://cdn.example.test/object',
+        'https://origin2.example.test/object',
+        case_id='fixture',
+        source_note='synthetic evidence 2',
+    )
+    ref2, cand2 = observed(p2['reference'], '192.0.2.1'), observed(p2['candidate'], '192.0.2.3')
+    check2 = {
+        **p2,
+        'status': 'executed',
+        'observations': {'reference': ref2, 'candidate': cand2},
+        'assessment': oc.compare_resources(ref2, cand2),
+    }
+    path2 = tmp_path / 'origin-check-2.json'
+    path2.write_text(json.dumps(check2), encoding='utf-8')
+    merged2 = integrate_check(merged1, check2, path2)
+    assert len(merged2["meta"]["origin_checks"]) == 2
+    assert len({row["check_id"] for row in merged2["meta"]["origin_checks"]}) == 2
+
+
+def _make_x509_der(*, cn: str, san: list[str], org: str = "Acme Synthetic Corp") -> bytes:
+    from datetime import datetime, timedelta, timezone
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    attrs = [x509.NameAttribute(NameOID.COMMON_NAME, cn)]
+    if org:
+        attrs.append(x509.NameAttribute(NameOID.ORGANIZATION_NAME, org))
+    name = x509.Name(attrs)
+    now = datetime.now(timezone.utc)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=30))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(host) for host in san]),
+            critical=False,
+        )
+    )
+    return builder.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+
+
+def test_direct_ip_https_fetch_captures_tls_der_and_characteristic_headers(tmp_path, monkeypatch) -> None:
+    der = _make_x509_der(cn="cdn.example.test", san=["cdn.example.test"])
+    seen_requests: list[dict] = []
+
+    class FakeSock:
+        def getpeercert(self, binary_form: bool = False):
+            return der if binary_form else {}
+
+    class FakeResp:
+        status = 200
+        def getheaders(self):
+            return [
+                ("ETag", '"abc123"'),
+                ("Last-Modified", "Wed, 21 Oct 2026 07:28:00 GMT"),
+                ("Content-Type", "application/json"),
+                ("Server", "AliyunOSS"),
+                ("X-Oss-Request-Id", "req-999"),
+            ]
+        def getheader(self, _name: str):
+            return None
+        def read1(self, n: int) -> bytes:
+            if not getattr(self, "_done", False):
+                self._done = True
+                return b'{"ok":true}'[:n]
+            return b""
+
+    class FakeConn:
+        def __init__(self, request: dict, address: str):
+            seen_requests.append(dict(request))
+            self.sock = FakeSock()
+        def request(self, *args, **kw):
+            pass
+        def getresponse(self):
+            return FakeResp()
+        def close(self):
+            pass
+
+    monkeypatch.setattr(oc, "_resolve", lambda _: "198.51.100.25")
+    monkeypatch.setattr(oc, "_PinnedConnection", FakeConn)
+    p = oc.build_plan(
+        "https://cdn.example.test/data.json",
+        "https://198.51.100.25/data.json",
+        case_id="fixture",
+        source_note="direct-ip-sni",
+    )
+    assert p["candidate"]["sni"] == "cdn.example.test"
+    assert p["candidate"]["host_header"] == "cdn.example.test"
+    obs = oc.fetch_resource(p["candidate"], tmp_path, "cand", reference_host="cdn.example.test")
+    assert seen_requests[0]["sni"] == "cdn.example.test"
+    assert obs["tls_verified"] is True
+    assert obs["certificate_sha256"] == hashlib.sha256(der).hexdigest()
+    assert obs["certificate_san"] == ["cdn.example.test"]
+    assert obs["characteristic_headers"]["etag"] == '"abc123"'
+    assert obs["characteristic_headers"]["x-oss-request-id"] == "req-999"
+
+
+def test_shared_cdn_cert_does_not_corroborate_confirmation(tmp_path) -> None:
+    p = plan()
+    shared_sha = "c" * 64
+    ref = observed(p["reference"], "192.0.2.1")
+    cand = observed(p["candidate"], "192.0.2.2")
+    ref.update(
+        tls_verified=True,
+        certificate_sha256=shared_sha,
+        certificate_subject={"organizationName": "Cloudflare, Inc."},
+        certificate_san=["cdn.example.test"],
+    )
+    cand.update(
+        tls_verified=True,
+        certificate_sha256=shared_sha,
+        certificate_subject={"organizationName": "Cloudflare, Inc."},
+        certificate_san=["cdn.example.test"],
+    )
+    assessment = oc.compare_resources(ref, cand)
+    assert "tls_match" not in assessment["matched_signals"]
+    assert assessment["origin_status"] == "candidate_matched"
+
+
+def test_confirmed_origin_promotes_closure_and_survives_evidence_scope(tmp_path) -> None:
+    from fxapk.core.attribution import build_endpoint_attribution
+    from fxapk.core.closure import ClosureConfig, close_report
+    from fxapk.core.evidence_scope import project_serialized_closure
+    from fxapk.core.models import Confidence, Evidence, EvidenceScope, Lead, LeadCategory
+    from fxapk.report import html
+
+    rt_ev = Evidence(source="runtime", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE)
+    ip_enr = {
+        "ip_rdap": {
+            "org": "Cloudflare, Inc.",
+            "netname": "CLOUDFLARENET",
+            "country": "US",
+            "handle": "NET-192-0-2-0",
+            "cidr": "192.0.2.0/24",
+        },
+        "ripestat_bgp": {
+            "origin_asn": 13335,
+            "asn_holder": "Cloudflare, Inc.",
+            "prefix": "192.0.2.0/24",
+            "upstreams": [174],
+        },
+        "asn": {"asn": "AS13335", "org": "Cloudflare, Inc.", "country": "US"},
+        "shodan": {"org": "Cloudflare, Inc.", "asn": "AS13335", "ports": [443]},
+        "source_status": {
+            "ip_rdap": {"status": "hit"},
+            "ripestat_bgp": {"status": "hit"},
+            "asn": {"status": "hit"},
+            "shodan": {"status": "hit"},
+        },
+    }
+    ip_enr["attribution"] = build_endpoint_attribution("ip", "192.0.2.1", ip_enr)
+    ip_enr["attribution"]["ips"][0]["edge_provider"] = {
+        "name": "Cloudflare",
+        "role": "reverse_proxy",
+        "tier": "confirmed",
+        "confidence": "high",
+    }
+    ip_enr["attribution"]["ips"][0]["hosting_provider"] = {
+        "name": "Cloudflare, Inc.",
+        "role": "cdn_edge",
+        "facility": "SJC-Edge",
+        "confidence": "high",
+    }
+    dom_enr: dict = {
+        "runtime": {
+            "observed": True,
+            "target_attributed": True,
+            "ips": ["192.0.2.1"],
+            "ports": [443],
+            "protocols": ["tcp"],
+            "capture_file": "capture.pcap",
+        },
+        "dns": {"ips": ["192.0.2.1"]},
+        "resolved_ip_enrichment": {"192.0.2.1": ip_enr},
+        "source_status": {"dns": {"status": "hit"}},
+    }
+    dom_enr["attribution"] = build_endpoint_attribution("domain", "cdn.example.test", dom_enr)
+    dom_enr["attribution"]["domain_edge_provider"] = {
+        "name": "Cloudflare",
+        "role": "reverse_proxy",
+        "tier": "confirmed",
+        "confidence": "high",
+    }
+    cdn_ep = Endpoint(
+        value="cdn.example.test",
+        kind="domain",
+        is_suspicious=True,
+        evidences=[rt_ev],
+        enrichment=dom_enr,
+    )
+    cdn_lead = Lead(
+        category=LeadCategory.DOMAIN,
+        value="cdn.example.test",
+        confidence=Confidence.HIGH,
+        advice="建议调证",
+        base_advice="建议调证",
+        where_to_request="Cloudflare",
+        evidence_to_obtain=["回源配置与租户信息"],
+        source_refs=[rt_ev],
+    )
+    rep = Report(
+        package_name="com.example.confirmed",
+        meta={
+            "case_id": "fixture",
+            "sample_sha256": "a" * 64,
+            "tool_version": "2.2.1",
+            "ruleset_digest": "b" * 64,
+        },
+        findings=[],
+        endpoints=[cdn_ep],
+        leads=[cdn_lead],
+        analyzer_status=[],
+    )
+    before_closure = close_report(rep, ClosureConfig(online=False), enrichers=())
+    assert before_closure["status"] == "partial"
+    assert any("origin" in g.lower() for g in before_closure["gaps"])
+
+    p = oc.build_plan(
+        "https://cdn.example.test/object",
+        "https://198.51.100.99/object",
+        case_id="fixture",
+        source_note="confirmed-multi-signal",
+    )
+    der = _make_x509_der(cn="cdn.example.test", san=["cdn.example.test"], org="Acme Origin Corp")
+    cert_sha = hashlib.sha256(der).hexdigest()
+    ref = observed(p["reference"], "192.0.2.1")
+    cand = observed(p["candidate"], "198.51.100.99")
+    ref.update(
+        tls_verified=True,
+        certificate_sha256=cert_sha,
+        certificate_subject={"organizationName": "Acme Origin Corp"},
+        certificate_san=["cdn.example.test"],
+        characteristic_headers={"etag": '"v42"'},
+    )
+    cand.update(
+        tls_verified=True,
+        certificate_sha256=cert_sha,
+        certificate_subject={"organizationName": "Acme Origin Corp"},
+        certificate_san=["cdn.example.test"],
+        characteristic_headers={"etag": '"v42"'},
+    )
+    assessment = oc.compare_resources(ref, cand)
+    assert assessment["origin_status"] == "confirmed"
+    assert assessment["signal_summary"] == {
+        "body_match": True,
+        "tls_match": True,
+        "header_or_host_match": True,
+    }
+    assert "body_sha256_match" in assessment["matched_signals"]
+    assert "tls_cert_fingerprint_match" in assessment["matched_signals"]
+    assert "header_etag_match" in assessment["matched_signals"]
+
+    check = {
+        **p,
+        "status": "executed",
+        "observations": {"reference": ref, "candidate": cand},
+        "assessment": assessment,
+        "provider_enrichment": {
+            "status": "complete",
+            "records": [{
+                "target": "198.51.100.99",
+                "enrichment": {"asn": {"asn": "AS64500", "org": "Example Hosting LLC"}},
+            }],
+            "coverage": {"targets": [], "source_outcomes": {"hit": 1}},
+        },
+    }
+    check_path = tmp_path / "confirmed-origin.json"
+    check_path.write_text(json.dumps(check), encoding="utf-8")
+
+    merged = integrate_check(to_dict(rep), check, check_path)
+    ref_ep = next(ep for ep in merged["endpoints"] if ep["value"] == "cdn.example.test")
+    origin_block = ref_ep["enrichment"]["origin"]
+    assert origin_block["status"] == "confirmed"
+    assert origin_block["confirmed"] is True
+    assert origin_block["ip"] == "198.51.100.99"
+    assert origin_block["hosting_provider"] == "Example Hosting LLC"
+    assert origin_block["check_id"] == merged["meta"]["origin_checks"][0]["check_id"]
+    origin_lead = next(ld for ld in merged["leads"] if ld["value"] == "198.51.100.99")
+    assert origin_lead["confidence"] == "HIGH"
+    assert origin_lead["advice"] == "建议调证"
+    assert origin_lead["base_advice"] == "建议调证"
+
+    assert merged["meta"]["closure"]["status"] == "complete"
+    projected_cl = project_serialized_closure(merged)
+    assert projected_cl["status"] == "complete"
+    typed_merged = report_from_dict(merged)
+    rendered = html.render_to_string(typed_merged)
+    assert "源站已确认" in rendered
+    assert "源站未确认" not in rendered
 
 
 def test_slow_response_headers_obey_total_deadline(tmp_path, monkeypatch):

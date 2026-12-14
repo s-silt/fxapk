@@ -119,10 +119,27 @@ def probe_tls(plan: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
             raise ValueError("certificate_missing_or_budget_exceeded")
         certificate: Any = secured.getpeercert() or {}
         sans = sorted({value.lower().rstrip(".") for kind, value in certificate.get("subjectAltName", []) if kind == "DNS" and isinstance(value, str)})
+        from fxapk.core.origin_check import is_shared_cdn_or_platform_cert, parse_leaf_certificate_der
+
+        cert_info = parse_leaf_certificate_der(der)
+        if not sans and isinstance(cert_info.get("certificate_san"), list):
+            sans = list(cert_info["certificate_san"])
         host = plan["business_host"]
         matches = any(host == san or (san.startswith("*.") and host.endswith(san[1:]) and host.count(".") == san.count(".")) for san in sans)
+        cert_subj = cert_info.get("certificate_subject")
+        cert_org = cert_subj.get("organization") if isinstance(cert_subj, dict) else None
+        shared_cert = is_shared_cdn_or_platform_cert(subject_org=cert_org, sans=sans)
+        tls_origin_status = (
+            "candidate_matched"
+            if (check == "tls" and matches and not shared_cert)
+            else "not_confirmed"
+        )
+        for extra_key in ("certificate_subject", "certificate_issuer", "certificate_policy_oids"):
+            if extra_key in cert_info:
+                row[extra_key] = cert_info[extra_key]
         row.update(tls_verified=check == "tls", chain_verified=True, hostname_verified=check == "tls",
                    certificate_sha256=hashlib.sha256(der).hexdigest(), san=sans,
+                   origin_status=tls_origin_status,
                    outcome=("tls_binding_observed" if matches else "san_binding_unverified") if check == "tls" else "certificate_selection_observed")
     except (OSError, ValueError) as exc:
         row["error_type"] = type(exc).__name__
@@ -133,6 +150,28 @@ def probe_tls(plan: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
         elif raw is not None:
             raw.close()
     return row, der
+
+
+_ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
+
+
+def aggregate_origin_status(rows: list[dict[str, Any]]) -> str:
+    """Combine check-level origin statuses; corroborate distinct positive signals into confirmed."""
+    positive_checks = {
+        str(r.get("check") or "")
+        for r in rows
+        if r.get("origin_status") in {"candidate_matched", "confirmed"}
+    }
+    if any(r.get("origin_status") == "confirmed" for r in rows):
+        return "confirmed"
+    if len(positive_checks) >= 2:
+        return "confirmed"
+    best = "not_confirmed"
+    for row in rows:
+        st = str(row.get("origin_status") or "not_confirmed")
+        if _ORIGIN_STATUS_RANK.get(st, 0) > _ORIGIN_STATUS_RANK.get(best, 0):
+            best = st
+    return best
 
 
 def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool = False,
@@ -154,8 +193,9 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
     result = deepcopy(report)
     budget = {"bytes": plan["max_bytes"], "requests": plan["max_requests"], "deadline": time.monotonic() + plan["window"]}
     files = {}
+    executed_rows: list[dict[str, Any]] = []
     for check in plan["checks"]:
-        row: dict[str, Any] = {"check": check, "outcome": "skipped_not_allowed"}
+        row: dict[str, Any] = {"check": check, "outcome": "skipped_not_allowed", "origin_status": "not_confirmed"}
         if check.startswith("tls"):
             der = b""
             remaining = budget["deadline"] - time.monotonic()
@@ -173,7 +213,22 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
                 row.get("peer_ip", ""), row.get("certificate_sha256", ""), row.get("observed_at", ""))
         else:
             row = run_http_check(check, plan, budget)
+        executed_rows.append(row)
         files[f"{check}.json"] = _append_observation(result, plan["target"], row)
+    overall_origin_status = aggregate_origin_status(executed_rows)
+    if overall_origin_status == "confirmed":
+        peer_ip = next((r.get("peer_ip") for r in executed_rows if r.get("peer_ip")), None) or plan["target"]
+        for ep in result.get("endpoints", []):
+            if ep.get("kind") == "domain" and str(ep.get("value") or "").lower().rstrip(".") == plan["business_host"]:
+                ep.setdefault("enrichment", {})["origin"] = {
+                    "ip": peer_ip,
+                    "ips": [peer_ip],
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "matched_signals": sorted({
+                        sig for r in executed_rows for sig in (r.get("matched_signals") or [])
+                    }),
+                }
     _refresh_active_views(result)
     # ★网络模式痕迹要如实：run_plan 走到这里已在授权档向目标发起过请求（authorized 门在入口），
     #   归档报告不能再声称全程被动；corpus 与 jsonl 把 mode 当可信度/可复现性依据在读。
@@ -181,7 +236,8 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
     meta = result.get("meta")
     if isinstance(meta, dict):
         meta["mode"] = ANALYSIS_MODE_AUTHORIZED_ACTIVE
-    files.update({"plan.json": json.dumps(plan, sort_keys=True).encode(),
+    archived_plan = {**plan, "origin_status": overall_origin_status}
+    files.update({"plan.json": json.dumps(archived_plan, sort_keys=True).encode(),
                   "report.json": json.dumps(result, ensure_ascii=False, sort_keys=True).encode()})
     files.update(_retained_active_files(result))
     if ownership_material:

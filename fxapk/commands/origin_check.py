@@ -39,9 +39,6 @@ def origin_check(
         if not isinstance(payload, dict):
             raise ValueError("Report must be a JSON object")
         validate_report_binding(payload, plan)
-        if payload["meta"].get("origin_checks"):
-            typer.echo("Use the original baseline report; derived origin-check reports cannot be chained.", err=True)
-            raise typer.Exit(code=2)
         import hashlib
         plan["base_report_sha256"] = hashlib.sha256(baseline_bytes).hexdigest()
         if mode == "passive":
@@ -59,8 +56,9 @@ def origin_check(
             data["provider_enrichment"] = {"status": "failed", "error_type": type(exc).__name__, "records": [], "coverage": None}
         receipt.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         publication = publish_projection(payload, receipt)
+        computed_origin_status = str(data.get("assessment", {}).get("origin_status") or "not_confirmed")
         typer.echo(json.dumps({"report": str(receipt.parent / "report.json"), "status": data["assessment"]["status"],
-                              "origin_status": "not_confirmed", "projection": publication,
+                              "origin_status": computed_origin_status, "projection": publication,
                               "enrichment_status": data["provider_enrichment"]["status"]}, ensure_ascii=False))
         if (publication["pdf"] != "written" or data["provider_enrichment"]["status"] not in {"complete", "not_requested"}
                 or any(row["status"] == "failed" for row in data["observations"].values())):

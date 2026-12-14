@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
-"""NX-1B Z3 formal proof aligned with fxapk.core.subpoena_return predicates.
+"""NX-1B / PR-R4 Z3 formal proofs aligned with fxapk.core.subpoena_return predicates.
 
 Proved invariants over the finite decision domains:
 1. Chain completion (``can_complete_chain`` / ``evaluate_chain_status``):
    - Unbound return -> never ``complete`` (UNSAT).
-   - Unverified local bytes, non-direct scope, invalid provenance, or missing
-     independent authentication (e.g., manifest self-assertion) -> never ``complete`` (UNSAT).
+   - Unverified local bytes, non-direct scope, invalid provenance, unsealed claims,
+     or missing independent authentication -> never ``complete`` (UNSAT).
    - Pending hops > 0 or empty return count -> never ``complete`` (UNSAT).
    - Positive control when all requirements hold and pending_hops == 0 (SAT).
    - Exhaustive differential check: production Python == Z3 model at every state.
-2. Closure non-promotion (``project_closure_after_return``):
-   - Non-complete input closure can never be promoted to ``complete`` (UNSAT).
-   - Complete input closure with pending or unverified return must downgrade to ``partial`` (UNSAT).
+2. Sound Conditional Closure Promotion (``project_closure_after_return``):
+   - Unverified, pending, foreign-scope, or unsealed chains NEVER promote closure (UNSAT).
+   - Complete input closure with incomplete/pending/unverified chain MUST downgrade to ``partial`` (UNSAT).
+   - Fatal ``failed`` or ``None`` closure NEVER promotes even with complete chain + gates (UNSAT).
+   - Verified complete sealed chain + satisfied closure gates deterministically promotes
+     ``partial -> complete`` (SAT, and ``cl_out != complete`` is UNSAT).
    - Exhaustive differential check against production Python.
 3. Hop letter eligibility (``hop_is_confirmed_pending``):
    - Unbound, unverified bytes, non-direct scope, invalid provenance, unconfirmed,
@@ -75,8 +78,9 @@ def _model_chain_status(
     prov_ok: object,
     auth_ok: object,
     pending: object,
+    claims_sealed: object,
 ) -> object:
-    verified_local = z3.And(bound, bytes_ok, scope_ok, prov_ok)
+    verified_local = z3.And(bound, bytes_ok, scope_ok, prov_ok, claims_sealed)
     return z3.If(
         ret_cnt <= 0,
         _ST_EMPTY,
@@ -100,47 +104,59 @@ def _model_chain_complete(
     prov_ok: object,
     auth_ok: object,
     pending: object,
+    claims_sealed: object,
 ) -> object:
-    return z3.And(ret_cnt > 0, bound, bytes_ok, scope_ok, prov_ok, auth_ok, pending == 0)
+    return z3.And(ret_cnt > 0, bound, bytes_ok, scope_ok, prov_ok, auth_ok, claims_sealed, pending == 0)
 
 
 def test_unbound_chain_never_complete_unsat() -> None:
     rc, pend = z3.Ints("rc pend")
-    bound, b_ok, s_ok, p_ok, a_ok = z3.Bools("bound b_ok s_ok p_ok a_ok")
+    bound, b_ok, s_ok, p_ok, a_ok, sealed = z3.Bools("bound b_ok s_ok p_ok a_ok sealed")
     dom = z3.And(rc >= 0, pend >= 0)
-    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend)
+    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend, sealed)
     assert _check(dom, z3.Not(bound), status == _ST_COMPLETE) == z3.unsat
-    assert _check(dom, z3.Not(bound), _model_chain_complete(rc, bound, b_ok, s_ok, p_ok, a_ok, pend)) == z3.unsat
+    assert _check(dom, z3.Not(bound), _model_chain_complete(rc, bound, b_ok, s_ok, p_ok, a_ok, pend, sealed)) == z3.unsat
 
 
-def test_unverified_or_unauthenticated_chain_never_complete_unsat() -> None:
+def test_unverified_unsealed_or_unauthenticated_chain_never_complete_unsat() -> None:
     rc, pend = z3.Ints("rc pend")
-    bound, b_ok, s_ok, p_ok, a_ok = z3.Bools("bound b_ok s_ok p_ok a_ok")
+    bound, b_ok, s_ok, p_ok, a_ok, sealed = z3.Bools("bound b_ok s_ok p_ok a_ok sealed")
     dom = z3.And(rc >= 0, pend >= 0)
-    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend)
-    unverified = z3.Or(z3.Not(b_ok), z3.Not(s_ok), z3.Not(p_ok), z3.Not(a_ok))
+    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend, sealed)
+    unverified = z3.Or(z3.Not(b_ok), z3.Not(s_ok), z3.Not(p_ok), z3.Not(a_ok), z3.Not(sealed))
     assert _check(dom, unverified, status == _ST_COMPLETE) == z3.unsat
 
 
 def test_pending_hops_or_empty_never_complete_unsat() -> None:
     rc, pend = z3.Ints("rc pend")
-    bound, b_ok, s_ok, p_ok, a_ok = z3.Bools("bound b_ok s_ok p_ok a_ok")
+    bound, b_ok, s_ok, p_ok, a_ok, sealed = z3.Bools("bound b_ok s_ok p_ok a_ok sealed")
     dom = z3.And(rc >= 0, pend >= 0)
-    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend)
+    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend, sealed)
     assert _check(dom, z3.Or(rc == 0, pend > 0), status == _ST_COMPLETE) == z3.unsat
 
 
 def test_chain_complete_positive_control_sat() -> None:
     rc, pend = z3.Ints("rc pend")
-    bound, b_ok, s_ok, p_ok, a_ok = z3.Bools("bound b_ok s_ok p_ok a_ok")
+    bound, b_ok, s_ok, p_ok, a_ok, sealed = z3.Bools("bound b_ok s_ok p_ok a_ok sealed")
     dom = z3.And(rc >= 0, pend >= 0)
-    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend)
+    status = _model_chain_status(rc, bound, b_ok, s_ok, p_ok, a_ok, pend, sealed)
     assert _check(dom, status == _ST_COMPLETE) == z3.sat
 
 
 @pytest.mark.parametrize(
-    "rc,bound,b_ok,s_ok,p_ok,a_ok,pend",
-    list(itertools.product((0, 1), (False, True), (False, True), (False, True), (False, True), (False, True), (0, 1))),
+    "rc,bound,b_ok,s_ok,p_ok,a_ok,pend,sealed",
+    list(
+        itertools.product(
+            (0, 1),
+            (False, True),
+            (False, True),
+            (False, True),
+            (False, True),
+            (False, True),
+            (0, 1),
+            (False, True),
+        )
+    ),
 )
 def test_chain_production_matches_model(
     rc: int,
@@ -150,6 +166,7 @@ def test_chain_production_matches_model(
     p_ok: bool,
     a_ok: bool,
     pend: int,
+    sealed: bool,
 ) -> None:
     expected_idx = z3.simplify(
         _model_chain_status(
@@ -160,6 +177,7 @@ def test_chain_production_matches_model(
             z3.BoolVal(p_ok),
             z3.BoolVal(a_ok),
             z3.IntVal(pend),
+            z3.BoolVal(sealed),
         )
     ).as_long()
     expected_complete = z3.is_true(
@@ -172,6 +190,7 @@ def test_chain_production_matches_model(
                 z3.BoolVal(p_ok),
                 z3.BoolVal(a_ok),
                 z3.IntVal(pend),
+                z3.BoolVal(sealed),
             )
         )
     )
@@ -183,6 +202,7 @@ def test_chain_production_matches_model(
         all_provenance_valid=p_ok,
         all_independently_authenticated=a_ok,
         pending_hop_count=pend,
+        all_claims_sealed=sealed,
     )
     actual_complete = can_complete_chain(
         return_count=rc,
@@ -192,43 +212,104 @@ def test_chain_production_matches_model(
         all_provenance_valid=p_ok,
         all_independently_authenticated=a_ok,
         pending_hop_count=pend,
+        all_claims_sealed=sealed,
     )
     assert actual_status == _STATUS_NAMES[expected_idx]
     assert actual_complete is expected_complete
 
 
 # ---------------------------------------------------------------------------
-# 2. Closure non-promotion
+# 2. Sound Conditional Closure Promotion
 # ---------------------------------------------------------------------------
 
 
-def _model_closure_after(cl_in: object, chain_complete: object, pending_or_unverified: object) -> object:
+def _model_closure_after(
+    cl_in: object,
+    chain_complete: object,
+    pending_or_unverified: object,
+    closure_gates_ok: object,
+) -> object:
     return z3.If(
-        cl_in == _CL_COMPLETE,
-        z3.If(z3.Or(z3.Not(chain_complete), pending_or_unverified), _CL_PARTIAL, _CL_COMPLETE),
-        cl_in,
+        cl_in == _CL_NONE,
+        _CL_NONE,
+        z3.If(
+            z3.Or(z3.Not(chain_complete), pending_or_unverified),
+            z3.If(cl_in == _CL_COMPLETE, _CL_PARTIAL, cl_in),
+            z3.If(z3.And(cl_in == _CL_PARTIAL, closure_gates_ok), _CL_COMPLETE, cl_in),
+        ),
     )
 
 
-def test_closure_never_promoted_unsat() -> None:
-    cl_in = z3.Int("cl_in")
-    cc, pou = z3.Bools("cc pou")
-    dom = z3.And(cl_in >= 0, cl_in < len(_CLOSURE_VALUES))
-    cl_out = _model_closure_after(cl_in, cc, pou)
-    assert _check(dom, cl_in != _CL_COMPLETE, cl_out == _CL_COMPLETE) == z3.unsat
-    assert _check(dom, cl_in == _CL_COMPLETE, z3.Or(z3.Not(cc), pou), cl_out != _CL_PARTIAL) == z3.unsat
+def test_sound_conditional_promotion_unverified_pending_foreign_unsealed_never_promotes_unsat() -> None:
+    cl_in, rc, pend = z3.Ints("cl_in rc pend")
+    bound, b_ok, s_ok, p_ok, a_ok, sealed, gates_ok = z3.Bools(
+        "bound b_ok s_ok p_ok a_ok sealed gates_ok"
+    )
+    dom = z3.And(cl_in >= 0, cl_in < len(_CLOSURE_VALUES), rc >= 0, pend >= 0)
+    cc = _model_chain_complete(rc, bound, b_ok, s_ok, p_ok, a_ok, pend, sealed)
+    pou = z3.Or(pend > 0, z3.Not(cc))
+    cl_out = _model_closure_after(cl_in, cc, pou, gates_ok)
+
+    # Theorem 1: Unverified / pending / foreign-scope / unsealed chain NEVER promotes closure.
+    bad_chain = z3.Or(
+        rc == 0,
+        pend > 0,
+        z3.Not(bound),
+        z3.Not(b_ok),
+        z3.Not(s_ok),
+        z3.Not(p_ok),
+        z3.Not(a_ok),
+        z3.Not(sealed),
+    )
+    assert _check(dom, cl_in != _CL_COMPLETE, bad_chain, cl_out == _CL_COMPLETE) == z3.unsat
+
+    # Theorem 2: Unsatisfied closure gates NEVER promote partial closure.
+    assert _check(dom, cl_in == _CL_PARTIAL, z3.Not(gates_ok), cl_out == _CL_COMPLETE) == z3.unsat
+
+    # Theorem 3: Fatal failed or None closure NEVER promotes, even with complete chain & gates.
+    assert _check(dom, z3.Or(cl_in == _CL_NONE, cl_in == _CL_FAILED), cl_out == _CL_COMPLETE) == z3.unsat
+
+    # Theorem 4: Complete input closure with pending or unverified chain MUST downgrade to partial.
+    assert _check(dom, cl_in == _CL_COMPLETE, bad_chain, cl_out != _CL_PARTIAL) == z3.unsat
+
+
+def test_sound_conditional_promotion_verified_complete_chain_and_gates_promotes_sat() -> None:
+    cl_in, rc, pend = z3.Ints("cl_in rc pend")
+    bound, b_ok, s_ok, p_ok, a_ok, sealed, gates_ok = z3.Bools(
+        "bound b_ok s_ok p_ok a_ok sealed gates_ok"
+    )
+    dom = z3.And(cl_in >= 0, cl_in < len(_CLOSURE_VALUES), rc >= 0, pend >= 0)
+    cc = _model_chain_complete(rc, bound, b_ok, s_ok, p_ok, a_ok, pend, sealed)
+    pou = z3.Or(pend > 0, z3.Not(cc))
+    cl_out = _model_closure_after(cl_in, cc, pou, gates_ok)
+
+    # Positive control (SAT): verified complete sealed chain + satisfied gates promotes partial -> complete.
+    verified_complete = z3.And(rc > 0, bound, b_ok, s_ok, p_ok, a_ok, sealed, pend == 0, gates_ok)
+    assert _check(dom, cl_in == _CL_PARTIAL, verified_complete, cl_out == _CL_COMPLETE) == z3.sat
+    # Determinism (UNSAT): under verified complete sealed chain + satisfied gates, partial MUST become complete.
+    assert _check(dom, cl_in == _CL_PARTIAL, verified_complete, cl_out != _CL_COMPLETE) == z3.unsat
 
 
 @pytest.mark.parametrize(
-    "cl_idx,cc,pou",
-    list(itertools.product(range(len(_CLOSURE_VALUES)), (False, True), (False, True))),
+    "cl_idx,cc,pou,gates_ok",
+    list(itertools.product(range(len(_CLOSURE_VALUES)), (False, True), (False, True), (False, True))),
 )
-def test_closure_projection_production_matches_model(cl_idx: int, cc: bool, pou: bool) -> None:
+def test_closure_projection_production_matches_model(
+    cl_idx: int, cc: bool, pou: bool, gates_ok: bool
+) -> None:
     expected_idx = z3.simplify(
-        _model_closure_after(z3.IntVal(cl_idx), z3.BoolVal(cc), z3.BoolVal(pou))
+        _model_closure_after(
+            z3.IntVal(cl_idx),
+            z3.BoolVal(cc),
+            z3.BoolVal(pou),
+            z3.BoolVal(gates_ok),
+        )
     ).as_long()
     actual = project_closure_after_return(
-        _CLOSURE_VALUES[cl_idx], chain_complete=cc, has_pending_or_unverified=pou
+        _CLOSURE_VALUES[cl_idx],
+        chain_complete=cc,
+        has_pending_or_unverified=pou,
+        closure_gates_satisfied=gates_ok,
     )
     assert actual == _CLOSURE_VALUES[expected_idx]
 

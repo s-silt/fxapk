@@ -286,3 +286,54 @@ def test_confirmed_origin_notice_has_no_missing_origin_assertion() -> None:
     enr["origin"] = {"ip": "198.51.100.1", "confirmed": True}
     assert "candidate_review" not in _origin_status(enr)
     assert "缺失" not in letters.ORIGIN_REVIEW_NOTICE
+
+
+def test_report_bound_candidate_review_projects_verified_status() -> None:
+    meta_confirmed = {
+        "origin_checks": [
+            {"check_id": "chk-confirmed-1", "origin_status": "confirmed"},
+            {"check_id": "chk-cand-2", "origin_status": "candidate_matched"},
+        ]
+    }
+    enr_confirmed = _enrichment({
+        "review_basis": "authorized",
+        "references": [{"ordinal": 1, "provenance": "active_origin_check", "check_id": "chk-confirmed-1"}],
+    })
+    summary_conf = project_origin_candidate_review(enr_confirmed, meta=meta_confirmed)
+    assert summary_conf is not None
+    assert summary_conf["status"] == "confirmed"
+    assert summary_conf["source_binding"] == "report_bound"
+    assert summary_conf["bound_reference_count"] == 1
+    assert summary_conf["bound_check_ids"] == ["chk-confirmed-1"]
+
+    enr_cand = _enrichment({
+        "review_basis": "authorized",
+        "references": [{"ordinal": 1, "provenance": "active_origin_check", "check_id": "chk-cand-2"}],
+    })
+    summary_cand = project_origin_candidate_review(enr_cand, meta=meta_confirmed)
+    assert summary_cand is not None
+    assert summary_cand["status"] == "candidate_matched"
+    assert summary_cand["source_binding"] == "report_bound"
+
+    # Non-existent check_id stays unverified fail-closed.
+    enr_unbound = _enrichment({
+        "review_basis": "authorized",
+        "references": [{"ordinal": 1, "provenance": "active_origin_check", "check_id": "chk-missing"}],
+    })
+    summary_unb = project_origin_candidate_review(enr_unbound, meta=meta_confirmed)
+    assert summary_unb is not None
+    assert summary_unb["status"] == "no_verifiable_source"
+    assert summary_unb["source_binding"] == "unverified"
+
+    # Report-bound via active_observation sha256 also works.
+    enr_obs = _enrichment({
+        "review_basis": "authorized",
+        "references": [{"ordinal": 1, "provenance": "active_probe", "observation_sha256": "a" * 64}],
+    })
+    enr_obs["active_observation"] = [
+        {"certificate_sha256": "a" * 64, "origin_status": "candidate_matched"}
+    ]
+    summary_obs = project_origin_candidate_review(enr_obs)
+    assert summary_obs is not None
+    assert summary_obs["status"] == "candidate_matched"
+    assert summary_obs["source_binding"] == "report_bound"

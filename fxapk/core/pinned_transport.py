@@ -156,6 +156,8 @@ class PinnedConnection(http.client.HTTPConnection):
         self.addresses = [address] if isinstance(address, str) else list(address)
         self.address = self.addresses[0] if self.addresses else ""
         self.tls = request["scheme"] == "https"
+        raw_sni = request.get("sni")
+        self.sni = raw_sni if isinstance(raw_sni, str) and raw_sni else self.host
         self._deadline = time.monotonic() + timeout
         deadline = self._deadline
 
@@ -172,7 +174,7 @@ class PinnedConnection(http.client.HTTPConnection):
             if self.tls:
                 context = ssl.create_default_context()
                 context.minimum_version = ssl.TLSVersion.TLSv1_2
-                self.sock = context.wrap_socket(sock, server_hostname=self.host)
+                self.sock = context.wrap_socket(sock, server_hostname=self.sni)
             else:
                 self.sock = sock
         except Exception:
