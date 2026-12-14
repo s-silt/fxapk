@@ -7,6 +7,7 @@ Lead、按类别补默认研判 advice、并把境外被动富化信号聚合成
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import ipaddress
 import logging
@@ -870,28 +871,158 @@ _REPACK_SDK_PREFIXES: tuple[str, ...] = (
     "dalvik.",
     "com.android.",
     "com.google.",
+    "com.firebase.",
+    "com.crashlytics.",
     "com.facebook.",
     "com.tencent.",
+    "com.tencentcloudapi.",
+    "com.trtc.",
+    "com.qq.",
     "com.alipay.",
     "com.alibaba.",
     "com.aliyun.",
+    "com.taobao.",
     "com.umeng.",
     "com.huawei.",
+    "com.honor.",
     "com.xiaomi.",
     "com.heytap.",
+    "com.oppo.",
+    "com.coloros.",
     "com.vivo.",
+    "com.meizu.",
+    "com.samsung.",
+    "com.bytedance.",
+    "com.pangle.",
+    "com.ss.android.",
+    "com.volcengine.",
+    "com.baidu.",
+    "com.amap.",
+    "com.autonavi.",
+    "com.squareup.",
+    "com.bumptech.",
+    "com.appsflyer.",  # leak-scan: allow public third-party SDK prefix
+    "com.adjust.",
+    "io.sentry.",
+    "com.amazonaws.",
+    "com.microsoft.",
+    "com.sina.",
+    "com.weibo.",
+    "com.netease.",
+    "com.kuaishou.",
+    "com.kwad.",
+    "com.meituan.",
+    "com.jd.",
+    "com.pdd.",
+    "com.xunmeng.",
+    "com.igexin.",
+    "com.getui.",
     "cn.jpush.",
     "cn.jiguang.",
+    "com.mob.",
+    "com.sharesdk.",
+    "com.geetest.",
+    "com.shumei.",
+    "com.ishumei.",
+    "com.talkingdata.",
+    "com.sensorsdata.",
+    "com.growingio.",
+    "com.qiniu.",
+    "com.qcloud.",
+    "io.agora.",
+    "com.agora.",
+    "com.zego.",
+    "im.zego.",
+    "io.rong.",
+    "com.hyphenate.",
+    "com.easemob.",
     "io.flutter.",
     "io.reactivex.",
+    "io.card.",
+    "org.opencv.",
+    "org.webrtc.",
+    "net.sqlcipher.",
+    "org.bouncycastle.",
+    "org.greenrobot.",
+    "org.jetbrains.",
     "okhttp3.",
     "okio.",
     "retrofit2.",
+    "retrofit.",
+    "rx.",
+    "dagger.",
+    "butterknife.",
+    "timber.",
+    "com.airbnb.",
+    "com.fasterxml.",
+    "com.github.",
+    "com.jakewharton.",
+    "com.drakeet.",
+    "com.blankj.",
+    "com.unity3d.",
+    "com.flurry.",
+    "com.ironsource.",
+    "com.applovin.",
+    "com.vungle.",
+    "com.chartboost.",
+    "com.mbridge.",
+    "com.anythink.",
+    "com.sigmob.",
+    "com.stripe.",
+    "com.paypal.",
+    "com.braintreepayments.",
+    "com.twilio.",
+    "com.branch.",
+    "com.mixpanel.",
+    "com.amplitude.",
+    "com.segment.",
+    "com.onesignal.",
+    "com.braze.",
+    "com.zendesk.",
+    "com.intercom.",
+    "com.datadog.",
+    "com.newrelic.",
+    "com.bugsnag.",
+    "com.instabug.",
+    "com.mapbox.",
+    "com.iflytek.",
+    "com.megvii.",
+    "com.sensetime.",
+    "com.sun.",
+    "com.ibm.",
+    "com.oracle.",
+    "com.apple.",
+    "com.mozilla.",
     "org.apache.",
     "org.json.",
     "org.slf4j.",
     "org.chromium.",
 )
+
+
+@functools.lru_cache(maxsize=1)
+def _all_repack_sdk_prefixes() -> tuple[str, ...]:
+    """Union built-in stock/library prefixes with all ``dex_prefixes`` in ``sdks.yaml``."""
+    prefixes: set[str] = set(_REPACK_SDK_PREFIXES)
+    try:
+        from fxapk.core.registry import load_rules
+
+        data = load_rules("sdks")
+    except Exception:
+        data = None
+    if isinstance(data, Mapping):
+        raw_sdks = data.get("sdks")
+        if isinstance(raw_sdks, list):
+            for entry in raw_sdks:
+                if not isinstance(entry, Mapping):
+                    continue
+                for raw_pfx in entry.get("dex_prefixes") or ():
+                    if not isinstance(raw_pfx, str):
+                        continue
+                    norm = raw_pfx.strip().lstrip("L").rstrip(";").replace("/", ".").strip(".").lower()
+                    if "." in norm:
+                        prefixes.add(f"{norm}.")
+    return tuple(sorted(prefixes))
 
 _REPACK_CIPHER_DECODE_TOKENS: tuple[str, ...] = (
     "aes",
@@ -936,9 +1067,7 @@ _REPACK_IMPLANT_C2_PATHS: tuple[str, ...] = (
     "/sms/upload",
     "/sms/forward",
     "/implant/",
-    "/beacon/",
     "/bot/checkin",
-    "/c2/",
 )
 
 _REPACK_IMPLANT_ROLES: frozenset[str] = frozenset({"implant_c2", "trojan_c2", "c2"})
@@ -989,6 +1118,7 @@ def _isolated_non_brand_prefixes(meta: Mapping[str, Any] | None) -> list[str]:
     if not isinstance(raw_candidates, list):
         return []
     brand_tokens = _host_brand_tokens(meta)
+    sdk_prefixes = _all_repack_sdk_prefixes()
     prefixes: list[str] = []
     for item in raw_candidates:
         if isinstance(item, str):
@@ -1001,7 +1131,7 @@ def _isolated_non_brand_prefixes(meta: Mapping[str, Any] | None) -> list[str]:
         if not pref or "." not in pref:
             continue
         pref_dot = f"{pref}."
-        if any(pref_dot.startswith(sdk) for sdk in _REPACK_SDK_PREFIXES):
+        if any(pref_dot.startswith(sdk) for sdk in sdk_prefixes):
             continue
         parts = set(pref.split("."))
         if brand_tokens and (parts & brand_tokens):
@@ -1047,16 +1177,51 @@ def _endpoint_is_cdn_or_cloud(ep: Endpoint) -> bool:
                 continue
             if ip_row.get("edge_provider") or ip_row.get("is_cdn") or ip_row.get("cdn_provider"):
                 return True
-    for key in ("asn", "ipinfo", "whois"):
+            text = " ".join(
+                str(ip_row.get(field) or "")
+                for field in ("org", "as_name", "holder", "isp", "asn_holder", "provider")
+            ).lower()
+            if any(tok in text for tok in _REPACK_CDN_ORG_TOKENS):
+                return True
+    for key in ("asn", "ipinfo", "whois", "cymru", "ripestat_bgp"):
         blob = enrichment.get(key)
         if not isinstance(blob, Mapping):
             continue
         text = " ".join(
             str(blob.get(field) or "")
-            for field in ("org", "as_name", "holder", "isp", "registrant")
+            for field in ("org", "as_name", "holder", "isp", "asn_holder", "registrant")
         ).lower()
         if any(tok in text for tok in _REPACK_CDN_ORG_TOKENS):
             return True
+    return False
+
+
+def _endpoint_has_verified_non_cdn_asn(ep: Endpoint) -> bool:
+    """Return True ONLY when verified positive ASN/org enrichment confirms non-CDN/non-cloud hosting."""
+    enrichment = ep.enrichment if isinstance(ep.enrichment, Mapping) else {}
+    if not enrichment or _endpoint_is_cdn_or_cloud(ep):
+        return False
+    for provider in ("asn", "ipinfo", "whois", "cymru", "ripestat_bgp"):
+        blob = provider_payload_if_hit(enrichment, provider)
+        if not isinstance(blob, Mapping):
+            continue
+        if any(
+            str(blob.get(field) or "").strip()
+            for field in ("asn", "org", "as_name", "holder", "isp", "asn_holder", "registrant")
+        ):
+            return True
+    att = enrichment.get("attribution")
+    if isinstance(att, Mapping):
+        for ip_row in (att.get("ips") or []):
+            if not isinstance(ip_row, Mapping):
+                continue
+            if ip_row.get("edge_provider") or ip_row.get("is_cdn") or ip_row.get("cdn_provider"):
+                return False
+            if any(
+                str(ip_row.get(field) or "").strip()
+                for field in ("asn", "org", "as_name", "holder", "isp", "asn_holder")
+            ):
+                return True
     return False
 
 
@@ -1091,12 +1256,13 @@ def is_independent_repack_c2_lead(
     for ep in ep_list:
         if not isinstance(ep, Endpoint) or not ep.value:
             continue
+        ep_direct_evs = [ev for ev in (ep.evidences or []) if _is_direct_repack_ref(ev)]
         ep_val_low = ep.value.strip().lower()
         if ep.kind == lead.category.value.lower() and (
             ep_val_low == value_low or infra._strip_port_suffix(ep_val_low) == bare_value
         ):
             matched_host_eps.append(ep)
-        elif ep.kind == "url":
+        elif ep.kind == "url" and ep_direct_evs:
             try:
                 host = (urlsplit(ep.value).hostname or "").lower()
             except ValueError:
@@ -1105,20 +1271,15 @@ def is_independent_repack_c2_lead(
                 matched_url_eps.append(ep)
 
     direct_refs: list[Evidence] = []
-    all_refs: list[Evidence] = []
     for ev in (lead.source_refs or []):
-        if isinstance(ev, Evidence):
-            all_refs.append(ev)
-            if _is_direct_repack_ref(ev):
-                direct_refs.append(ev)
+        if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
+            direct_refs.append(ev)
     for ep in (*matched_host_eps, *matched_url_eps):
         for ev in (ep.evidences or []):
-            if isinstance(ev, Evidence):
-                all_refs.append(ev)
-                if _is_direct_repack_ref(ev):
-                    direct_refs.append(ev)
+            if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
+                direct_refs.append(ev)
 
-    if all_refs and not direct_refs:
+    if not direct_refs:
         return False
 
     brand_tokens = _host_brand_tokens(meta)
@@ -1166,27 +1327,36 @@ def is_independent_repack_c2_lead(
                     if bare_value in found_hosts or value_low in found_hosts:
                         return True
 
-    # 4) Raw non-private non-CDN public IP C2.
+    # 4) Raw non-private non-CDN public IP C2: fail closed unless observed at runtime
+    #    (OBSERVED_CONTACT_SOURCES) AND backed by verified non-CDN/non-cloud ASN enrichment.
     if lead.category is LeadCategory.IP:
         try:
             addr = ipaddress.ip_address(bare_value)
         except ValueError:
             addr = None
+        observed_runtime = any(
+            str(ev.source or "").strip().casefold() in OBSERVED_CONTACT_SOURCES
+            for ev in direct_refs
+        )
+        admitted_host_eps = [
+            ep
+            for ep in matched_host_eps
+            if not ep.evidences or any(_is_direct_repack_ref(ev) for ev in ep.evidences)
+        ]
         if (
             addr is not None
             and addr.is_global
+            and observed_runtime
             and not infra.is_public_dns_resolver(bare_value)
             and not infra.is_authoritative_dns_host(bare_value)
-            and not any(_endpoint_is_cdn_or_cloud(ep) for ep in matched_host_eps)
+            and not infra.is_low_octet_ipv4(bare_value)
+            and admitted_host_eps
+            and not any(_endpoint_is_cdn_or_cloud(ep) for ep in admitted_host_eps)
+            and any(_endpoint_has_verified_non_cdn_asn(ep) for ep in admitted_host_eps)
         ):
-            runtime_seen = any(
-                str(ev.source or "").strip().casefold().startswith("runtime")
-                for ev in direct_refs
-            )
-            if runtime_seen or not infra.is_low_octet_ipv4(bare_value):
-                return True
+            return True
 
-    # 5) Explicit implant/trojan C2 path or role unrelated to host brand.
+    # 5) Explicit implant/trojan C2 path or role unrelated to host brand (admitted direct evidence only).
     if not _host_matches_brand(bare_value, brand_tokens):
         for ep in matched_url_eps:
             try:
@@ -1196,6 +1366,8 @@ def is_independent_repack_c2_lead(
             if any(tok in path for tok in _REPACK_IMPLANT_C2_PATHS):
                 return True
         for ep in (*matched_host_eps, *matched_url_eps):
+            if not any(_is_direct_repack_ref(ev) for ev in (ep.evidences or [])):
+                continue
             enrichment = ep.enrichment if isinstance(ep.enrichment, Mapping) else {}
             role = str(enrichment.get("role") or "").strip().lower()
             if role in _REPACK_IMPLANT_ROLES:

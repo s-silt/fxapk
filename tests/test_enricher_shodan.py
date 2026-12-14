@@ -543,3 +543,13 @@ def test_deep_enrich_auto_trigger_explicit_flag_and_two_phase_jurisdiction_gate(
     monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [shodan_active])
     pipeline._stage_enrich(state_active)
     assert shodan_active.calls == ["foreign.example.test"]
+
+    # Companion cleanup: urlscan optional key triggers deep enrich, while requires_product_check adapters do not.
+    from fxapk.enrichers.infrastructure import ThreatBookEnricher
+    from fxapk.enrichers.multisource import UrlscanPassiveEnricher
+
+    urlscan = UrlscanPassiveEnricher()
+    threatbook = ThreatBookEnricher()
+    assert has_configured_deep_enrich_keys([urlscan], env={}) is False
+    assert has_configured_deep_enrich_keys([urlscan], env={"FXAPK_URLSCAN_KEY": "synthetic-key"}) is True
+    assert has_configured_deep_enrich_keys([threatbook], env={"FXAPK_THREATBOOK_KEY": "synthetic-key"}) is False

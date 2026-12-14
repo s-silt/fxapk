@@ -1146,3 +1146,179 @@ def test_verified_dossier_recovery_promotes_native_evidence_and_reconciles_histo
     (recovery_dir / "manifest.json").write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
     with pytest.raises(native.NativeError, match="result_mismatch"):
         native.attach(recovery_dir, report, tmp_path / "tampered-out")
+
+
+def test_dossier_verification_rejects_unstructured_and_coincidental_proofs(
+    native, monkeypatch, tmp_path: Path
+) -> None:
+    """Red-Team Finding 1 adversarial checks: structured xref pairs, strict XOR binding,
+    strict symbol/address/transform proof validation, fail-closed lead fallback, and handoff guard."""
+    from fxapk.core.native_handoff import project_native_handoff
+
+    secret = b"api.example.com"
+    key = 0x5A
+    xored = bytes(b ^ key for b in secret)
+    body = _elf(62) + b"\x00" * 64
+    off_a, off_b = 4, 24
+    mutable = bytearray(body)
+    part_a, part_b = xored[:7], xored[7:]
+    mutable[off_a : off_a + len(part_a)] = part_a
+    mutable[off_b : off_b + len(part_b)] = part_b
+    binary_bytes = bytes(mutable)
+    binary_sha = _sha(binary_bytes)
+
+    base_recipe = {
+        "schema_version": "fxapk-native-recipe/1",
+        "binary_sha256": binary_sha,
+        "evidence_sha256": "0" * 64,
+        "anchor": {"operation": "function", "query": "decode_host"},
+        "ranges": [
+            {"id": "a", "offset": off_a, "length": len(part_a), "expected_hex": part_a.hex()},
+            {"id": "b", "offset": off_b, "length": len(part_b), "expected_hex": part_b.hex()},
+        ],
+        "steps": [
+            {"op": "concat", "ids": ["a", "b"]},
+            {"op": "xor-byte", "key": key},
+            {"op": "ascii-domain"},
+        ],
+    }
+
+    def _env(val: dict[str, object]) -> dict[str, object]:
+        return {
+            "ok": True,
+            "data": {
+                "status": "ok",
+                "operation": "analyze_function",
+                "provider": {"id": "ghidra", "version": "12.1.4"},
+                "subject": {"digest": {"sha256": binary_sha}},
+                "raw_result": {"value": val},
+            },
+        }
+
+    # 1) Bare disassembly hex offsets (no structured xrefs) MUST fail closed.
+    asm_only = _env({
+        "procedure": {"name": "decode_host", "address": "0x1000"},
+        "pseudocode": "out[i] = data[i] ^ 0x5a;",
+        "assembly": ["0x1000: LDR R0, [SP, #0x4]", "0x1004: LDR R1, [SP, #0x18]", "0x1008: EOR R2, R2, #0x5a"],
+    })
+    assert native._verify_dossier_relation(asm_only, base_recipe) == (False, False)
+
+    # 2) Coincidental self-zeroing `xor eax, eax` + unrelated `0x5a` constant MUST fail closed.
+    coincidental_xor = _env({
+        "procedure": {"name": "decode_host", "address": "0x1000"},
+        "pseudocode": "int magic = 0x5a; int z = 0;",
+        "assembly": ["0x1000: XOR EAX, EAX", "0x1004: MOV EBX, 0x5a"],
+        "xrefs": [
+            {"address": "0x402004", "file_offset": off_a},
+            {"address": "0x402018", "file_offset": off_b},
+        ],
+    })
+    assert native._verify_dossier_relation(coincidental_xor, base_recipe) == (False, False)
+
+    # 3) Unanchored substring symbol/address inside comment text (not structured) MUST fail closed.
+    valid_xref_val = {
+        "procedure": {"name": "decode_host", "address": "0x1000"},
+        "pseudocode": "// fake_sym 0x999999\nout[i] = data[i] ^ 0x5a;",
+        "assembly": ["0x1008: EOR R2, R2, #0x5a"],
+        "xrefs": [
+            {"address": "0x402004", "file_offset": off_a},
+            {"address": "0x402018", "file_offset": off_b},
+        ],
+    }
+    bad_sym_recipe = {**base_recipe, "relation_proof": {"symbol": "fake_sym"}}
+    assert native._verify_dossier_relation(_env(valid_xref_val), bad_sym_recipe) == (False, False)
+
+    bad_addr_recipe = {**base_recipe, "relation_proof": {"xref_address": "0x999999", "file_offsets": [off_a, off_b]}}
+    assert native._verify_dossier_relation(_env(valid_xref_val), bad_addr_recipe) == (False, False)
+
+    # 4) Non-xor transform dict with mismatched op MUST fail closed.
+    bad_transform_recipe = {**base_recipe, "relation_proof": {"transform": {"op": "aes-decrypt"}}}
+    assert native._verify_dossier_relation(_env(valid_xref_val), bad_transform_recipe) == (False, False)
+
+    # 5) Structured offsets list WITHOUT address/xref pairs MUST fail closed even when proof omits pairs.
+    bare_offsets_env = _env({
+        "procedure": {"name": "decode_host", "address": "0x1000"},
+        "pseudocode": "out[i] = data[i] ^ 0x5a;",
+        "offsets": [off_a, off_b],
+    })
+    assert native._verify_dossier_relation(bare_offsets_env, base_recipe) == (False, False)
+
+    # 6) Valid structured symbol + structured transform metadata passes cleanly.
+    structured_ok_env = _env({
+        "procedure": {"name": "decode_host", "address": "0x1000"},
+        "pseudocode": "",
+        "assembly": [],
+        "transforms": [{"op": "xor-byte", "key": key}],
+        "xrefs": [
+            {"address": "0x402004", "file_offset": off_a},
+            {"address": "0x402018", "file_offset": off_b},
+        ],
+    })
+    good_proof_recipe = {
+        **base_recipe,
+        "relation_proof": {
+            "symbol": "decode_host",
+            "xref_addresses": ["0x402004", "0x402018"],
+            "file_offsets": [off_a, off_b],
+            "transform": {"op": "xor-byte", "key": key},
+        },
+    }
+    assert native._verify_dossier_relation(structured_ok_env, good_proof_recipe) == (True, True)
+
+    # 7) _build_verified_native_lead MUST fail closed to 待核/LOW when build_endpoint_leads returns empty.
+    import fxapk.core.leads as core_leads
+
+    monkeypatch.setattr(core_leads, "build_endpoint_leads", lambda *_a, **_k: [])
+    fallback_lead = native._build_verified_native_lead(
+        {"kind": "domain", "value": "api.example.com", "confidence": "HIGH", "advice": "建议调证"},
+        {"source": "native", "location": "decode_host", "snippet": "api.example.com", "scope": "case_evidence"},
+        {"repack_identity": {"verdict": "repack_suspected"}},
+    )
+    assert fallback_lead["advice"] == "待核"
+    assert fallback_lead["base_advice"] == "待核"
+    assert fallback_lead["confidence"] == "LOW"
+
+    # 8) project_native_handoff rejects forged relation_verified=True unless label/flags match contract.
+    forged_report = {
+        "meta": {
+            "native_lib_hashes": [{"sha256": "a" * 64}],
+            "native_recovery": [
+                {
+                    "relation_verified": True,
+                    "label": "analyst_reconstruction",
+                    "runtime_observed": False,
+                    "closure_evaluated": False,
+                },
+                {
+                    "relation_verified": True,
+                    "label": "verified_static_recovery",
+                    "runtime_observed": True,
+                    "closure_evaluated": False,
+                },
+            ],
+        },
+        "endpoints": [],
+        "findings": [],
+    }
+    handoff_forged = project_native_handoff(forged_report)
+    assert handoff_forged is not None
+    assert handoff_forged["relation_verified"] is False
+
+    valid_handoff_report = {
+        "meta": {
+            "native_lib_hashes": [{"sha256": "a" * 64}],
+            "native_recovery": [
+                {
+                    "relation_verified": True,
+                    "label": "verified_static_recovery",
+                    "runtime_observed": False,
+                    "closure_evaluated": False,
+                }
+            ],
+        },
+        "endpoints": [],
+        "findings": [],
+    }
+    handoff_ok = project_native_handoff(valid_handoff_report)
+    assert handoff_ok is not None
+    assert handoff_ok["relation_verified"] is True

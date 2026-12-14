@@ -180,7 +180,7 @@ _NON_PACKER_VALUES: frozenset[str] = frozenset(
     {"", "false", "0", "none", "null", "no", "unknown", "unpacked", "n/a", "na", "nil", "-"}
 )
 _RE_PRIOR_CLASSIFIER_HITS: re.Pattern[str] = re.compile(
-    r"（命中信号[:：][^）\n]{0,512}）|命中信号[:：][^\s。；;\n]{0,512}"
+    r"（命中(?:信号|特征)[:：][^）\n]{0,512}）|命中(?:信号|特征)[:：][^\s。；;\n]{0,512}"
 )
 _ANTI_FRAUD_WARNING_MARKERS: tuple[str, ...] = (
     "反诈",
@@ -646,7 +646,11 @@ def _strip_prior_classifier_corpus(corpus: str) -> str:
     """Remove prior classifier lead segments from view corpus to prevent self-reinforcement."""
     if not corpus:
         return ""
-    if not any(pfx in corpus for pfx in _PRIOR_CLASSIFIER_LEAD_PREFIXES) and "命中信号" not in corpus:
+    if (
+        not any(pfx in corpus for pfx in _PRIOR_CLASSIFIER_LEAD_PREFIXES)
+        and "命中信号" not in corpus
+        and "命中特征" not in corpus
+    ):
         return corpus
 
     cleaned = corpus
@@ -692,7 +696,7 @@ def _strip_prior_classifier_corpus(corpus: str) -> str:
             pos = head_end
         cleaned = "".join(out)
 
-    if "命中信号" in cleaned:
+    if "命中信号" in cleaned or "命中特征" in cleaned:
         cleaned = _RE_PRIOR_CLASSIFIER_HITS.sub(" ", cleaned)
     return cleaned
 

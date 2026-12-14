@@ -754,7 +754,27 @@ def _write_new(path: Path, blob: bytes) -> None:
         raise AttachError("publish_failed")
 
 
-_PROMOTED_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+_PROMOTED_URL_RE = re.compile(
+    r"(?:(?:https?|wss?)://[^\s\"'<>]+|(?<![A-Za-z0-9:/])//(?:[^\s\"'<>/@]+@)?[A-Za-z0-9._-]+(?::\d+)?/[^\s\"'<>]*)",
+    re.IGNORECASE,
+)
+_RELATIVE_QUERY_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(/[A-Za-z0-9._~:/@!$&'()*+,;=%-]*)[?#][^\s\"'<>]*"
+)
+_ANY_QUERY_OR_FRAGMENT_RE = re.compile(r"[?#][^\s\"'<>]*")
+
+
+def _clean_netloc(parts: Any) -> str:
+    host = parts.hostname or ""
+    if not host:
+        return str(parts.netloc or "").rsplit("@", 1)[-1]
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    return f"{host}:{port}" if port is not None else host
 
 
 def _strip_url_query(url: str) -> str:
@@ -762,15 +782,27 @@ def _strip_url_query(url: str) -> str:
         from urllib.parse import urlsplit, urlunsplit
 
         parts = urlsplit(url)
-        if parts.scheme and parts.netloc:
-            return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        if parts.netloc:
+            return urlunsplit((parts.scheme, _clean_netloc(parts), parts.path, "", ""))
     except ValueError:
         pass
     return url.split("?", 1)[0].split("#", 1)[0]
 
 
-def _scrub_text_urls(text: str) -> str:
-    return _PROMOTED_URL_RE.sub(lambda match: _strip_url_query(match.group(0)), text)
+def _scrub_text_urls(text: str | None) -> str:
+    if not text:
+        return ""
+    scrubbed = _PROMOTED_URL_RE.sub(lambda match: _strip_url_query(match.group(0)), text)
+    return _RELATIVE_QUERY_PATH_RE.sub(r"\1", scrubbed)
+
+
+def _scrub_opt_urls(text: str | None) -> str | None:
+    return None if text is None else _scrub_text_urls(text)
+
+
+def _scrub_config_value(text: str) -> str:
+    scrubbed = _scrub_text_urls(text)
+    return _ANY_QUERY_OR_FRAGMENT_RE.sub("", scrubbed)
 
 
 def _merge_repack_quarantine(meta: dict[str, Any], quarantined: list[str]) -> None:
@@ -855,7 +887,11 @@ def _promote_verified_observation(
     for ep in parsed.get("endpoints") or []:
         if not isinstance(ep, Endpoint) or not ep.value:
             continue
-        cleaned_value = _strip_url_query(ep.value) if ep.kind == "url" else ep.value
+        cleaned_value = (
+            _strip_url_query(ep.value)
+            if (ep.kind == "url" or "://" in ep.value or ep.value.startswith("//"))
+            else _scrub_text_urls(ep.value)
+        )
         key = (ep.kind.lower(), cleaned_value)
         cleaned_evs = [
             _clean_ev(ev, cleaned_value)
@@ -900,6 +936,10 @@ def _promote_verified_observation(
     new_ep_leads: list[Lead] = []
     if promoted_ep_objs:
         for lead in build_endpoint_leads(promoted_ep_objs, online=False):
+            lead.subject = _scrub_opt_urls(lead.subject)
+            lead.where_to_request = _scrub_opt_urls(lead.where_to_request)
+            lead.evidence_to_obtain = [_scrub_text_urls(item) for item in lead.evidence_to_obtain]
+            lead.notes = _scrub_text_urls(lead.notes)
             lkey = (lead.category.value.upper(), lead.value)
             if lkey in existing_lead_keys:
                 continue
@@ -910,7 +950,11 @@ def _promote_verified_observation(
     for lead in parsed.get("leads") or []:
         if not isinstance(lead, Lead) or not lead.value:
             continue
-        cleaned_val = _scrub_text_urls(lead.value)
+        cleaned_val = (
+            _scrub_config_value(lead.value)
+            if lead.category.value.upper() == "CONFIG_KEY"
+            else _scrub_text_urls(lead.value)
+        )
         lkey = (lead.category.value.upper(), cleaned_val)
         if lkey in existing_lead_keys:
             continue
@@ -923,9 +967,9 @@ def _promote_verified_observation(
             category=lead.category,
             value=cleaned_val,
             confidence=Confidence.MEDIUM if context_bound else Confidence.LOW,
-            subject=lead.subject,
-            where_to_request=lead.where_to_request,
-            evidence_to_obtain=list(lead.evidence_to_obtain),
+            subject=_scrub_opt_urls(lead.subject),
+            where_to_request=_scrub_opt_urls(lead.where_to_request),
+            evidence_to_obtain=[_scrub_text_urls(item) for item in lead.evidence_to_obtain],
             advice=lead.advice,
             notes=_scrub_text_urls(lead.notes),
             source_refs=cleaned_refs,
@@ -956,7 +1000,7 @@ def _promote_verified_observation(
         existing_finding_ids.add(finding.id)
         finding_copy = Finding(
             id=finding.id,
-            title=finding.title,
+            title=_scrub_text_urls(finding.title),
             severity=finding.severity,
             category=finding.category,
             description=_scrub_text_urls(finding.description),

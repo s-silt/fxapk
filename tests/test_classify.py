@@ -659,3 +659,83 @@ def test_rd6_calibrated_direct_and_derived_only_classification_and_digest() -> N
         assert d_lead.advice == ADVICE_REVIEW
         assert d_lead.confidence is Confidence.LOW
         assert DOWNGRADE_EVIDENCE_SCOPE in d_lead.downgrades
+
+
+def test_classify_app_is_idempotent_no_self_reinforcement_and_repack_guard_abstains_calibrated() -> None:
+    """Red-Team Finding 4 adversarial checks:
+    1) Repeated classify_app(report) calls produce ZERO duplicate classifier leads and ZERO score drift
+       (including stripping both 命中信号 and 命中特征).
+    2) When repack_guard_blocks_vector fires, calibrated metadata is explicitly abstained."""
+    from fxapk.core import _rd6_classifier as rd6
+    from fxapk.core.models import Evidence, EvidenceScope, Finding, Severity
+
+    # 1) Repeated classify_app calls on a direct RD6 hit must remain idempotent.
+    direct = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+    )
+    direct.endpoints = [
+        Endpoint(
+            value="https://ctrl.example.net/rat/cmd",
+            kind="url",
+            evidences=[Evidence(source="dex", location="Lcom/example/Rat;", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+    ]
+    direct.findings = [
+        Finding(
+            id="R-IDEM",
+            title="远控行为",
+            severity=Severity.HIGH,
+            category="behavior",
+            description="无障碍静默劫持与黑屏保活控屏",
+            evidences=[Evidence(source="dex", location="Lcom/example/Rat;", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+    ]
+    classify_app(direct)
+    first_cls = dict(direct.meta["app_classification"])
+    first_leads = [row for row in direct.leads if row.category == LeadCategory.CONFIG_KEY]
+    assert len(first_leads) == 1
+    assert "命中特征" in (first_leads[0].notes or "")
+
+    # Run a second time: no duplicate leads, identical score/type, and RD6 strips 命中特征.
+    classify_app(direct)
+    second_cls = dict(direct.meta["app_classification"])
+    second_leads = [row for row in direct.leads if row.category == LeadCategory.CONFIG_KEY]
+    assert len(second_leads) == 1
+    assert second_cls["type"] == first_cls["type"]
+    assert second_cls["score"] == first_cls["score"]
+
+    cleaned = rd6._strip_prior_classifier_corpus(
+        "应用类型研判：远程控制（命中特征：perm_accessibility_overlay、text_remote_control） 命中特征：path_gambling_bet"
+    )
+    assert "perm_accessibility_overlay" not in cleaned
+    assert "path_gambling_bet" not in cleaned
+
+    # 2) Repack guard firing MUST abstain calibrated dict inside meta["app_classification"].
+    repacked = _blank_report(
+        permissions=["android.permission.READ_CONTACTS"],
+        repack_identity={"verdict": "repack_suspected", "host_package": "com.legit.wallet"},
+    )
+    repacked.findings = [
+        Finding(
+            id="F-INVEST",
+            title="理财平台页面",
+            severity=Severity.MEDIUM,
+            category="ui",
+            description="充值 提现 收益率 钱包余额 合约交易 导师带单",
+            evidences=[Evidence(source="dex", location="Lcom/legit/wallet/Ui;", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+    ]
+    classify_app(repacked)
+    r_cls = repacked.meta["app_classification"]
+    assert r_cls["type"] == "未定"
+    assert r_cls["engine"] == "rd6_repack_guard"
+    cal = r_cls["calibrated"]
+    assert cal["type"] == "未定"
+    assert cal["produce_investigation_lead"] is False
+    assert cal["advisory_only"] is True
+    assert cal["decision_kind"] == "heuristic_candidate"
+    assert cal["investigation"] is None
+    assert not any(row.category == LeadCategory.CONFIG_KEY for row in repacked.leads)

@@ -62,6 +62,12 @@ _RULES_NAME = "app_types"
 _DEFAULT_THRESHOLD = 3.0
 # 写入 Lead.value 的前缀，便于报告/测试识别这是「分类研判」Lead。
 _LEAD_VALUE_PREFIX = "涉诈类型研判"
+_CLASSIFIER_LEAD_PREFIXES: tuple[str, ...] = (
+    f"{_LEAD_VALUE_PREFIX}：",
+    f"{_LEAD_VALUE_PREFIX}:",
+    "应用类型研判：",
+    "应用类型研判:",
+)
 _USABLE_DERIVED_STATUSES = frozenset({"ok", "partial"})
 _DERIVED_CLASSIFY_NOTE = (
     "该类型研判依赖未核静态派生候选（derived-hermes/derived-native 或非直接参考），"
@@ -166,6 +172,30 @@ def _run_rd6_calibrated(
     return cal_result, meta
 
 
+def _is_classifier_lead(lead: object) -> bool:
+    """Return True when ``lead`` was emitted by a prior ``classify_app`` run."""
+    if getattr(lead, "category", None) != LeadCategory.CONFIG_KEY:
+        return False
+    val = str(getattr(lead, "value", "") or "").strip()
+    if any(val.startswith(pfx) for pfx in _CLASSIFIER_LEAD_PREFIXES):
+        return True
+    refs = getattr(lead, "source_refs", None)
+    if isinstance(refs, list) and refs and all(
+        isinstance(r, Evidence)
+        and str(r.source or "").strip().casefold() == "analysis-derived"
+        and str(r.location or "").strip() in {"rd6_calibrated", "app_classification"}
+        for r in refs
+    ):
+        return True
+    return False
+
+
+def _remove_prior_classifier_leads(report: "Report") -> None:
+    leads = getattr(report, "leads", None)
+    if isinstance(leads, list):
+        leads[:] = [lead for lead in leads if not _is_classifier_lead(lead)]
+
+
 def _build_direct_report(report: "Report") -> Any:
     """Build a lightweight direct-evidence-only view of ``report`` for RD6 scoring."""
     from types import SimpleNamespace
@@ -184,7 +214,8 @@ def _build_direct_report(report: "Report") -> Any:
     direct_leads = [
         lead
         for lead in (getattr(report, "leads", None) or [])
-        if _lead_selected(lead, include_direct=True, derived_sources=frozenset())
+        if not _is_classifier_lead(lead)
+        and _lead_selected(lead, include_direct=True, derived_sources=frozenset())
     ]
     direct_findings = [
         finding
@@ -204,7 +235,14 @@ def _collect_report_derived_refs(report: "Report", label: str) -> tuple[list[Evi
     seen: set[str] = set()
     for collection, attr in (
         (getattr(report, "endpoints", None) or [], "evidences"),
-        (getattr(report, "leads", None) or [], "source_refs"),
+        (
+            [
+                lead
+                for lead in (getattr(report, "leads", None) or [])
+                if not _is_classifier_lead(lead)
+            ],
+            "source_refs",
+        ),
         (getattr(report, "findings", None) or [], "evidences"),
     ):
         for item in collection:
@@ -387,10 +425,25 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
 
         # Repack suspicion alone must not drive a category.
         if repack_guard_blocks_vector(features):
+            blocked_calibrated = (
+                {
+                    **calibrated_meta,
+                    "type": "未定",
+                    "produce_investigation_lead": False,
+                    "investigation": None,
+                    "all_scores_bp": None,
+                    "decision_kind": "heuristic_candidate",
+                    "advisory_only": True,
+                    "reason": "repack_suspected_without_independent_c2_or_stealer",
+                }
+                if calibrated_meta.get("status") == "ok"
+                else calibrated_meta
+            )
+            _remove_prior_classifier_leads(report)
             _write_undetermined(
                 report,
                 reason="repack_suspected_without_independent_c2_or_stealer",
-                calibrated=calibrated_meta,
+                calibrated=blocked_calibrated,
                 engine="rd6_repack_guard",
             )
             return
@@ -473,6 +526,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
                     signal_rows=primary_signals,
                     derived_candidate=derived_candidate,
                 )
+                _remove_prior_classifier_leads(report)
                 _append_investigation_lead(
                     report,
                     primary,
@@ -503,6 +557,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
                 direct_score=best_direct.score,
                 signal_rows=signal_rows,
             )
+            _remove_prior_classifier_leads(report)
             _append_investigation_lead(
                 report,
                 best,
@@ -518,6 +573,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
                 direct_calibrated_meta,
                 direct_supported=True,
             )
+            _remove_prior_classifier_leads(report)
             _append_calibrated_lead(
                 report,
                 direct_cal_result,
@@ -534,6 +590,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
                 direct_supported=False,
                 derived_sources=derived_sources,
             )
+            _remove_prior_classifier_leads(report)
             _append_calibrated_lead(
                 report,
                 cal_result,
@@ -564,6 +621,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
             reason = cal_result.reason
         else:
             reason = "无任何类型规则命中信号"
+        _remove_prior_classifier_leads(report)
         _write_undetermined(
             report,
             reason=reason,
@@ -894,6 +952,8 @@ def _build_corpus(
         parts.append(str(getattr(finding, "description", "") or ""))
 
     for lead in getattr(report, "leads", None) or []:
+        if _is_classifier_lead(lead):
+            continue
         if not _lead_selected(
             lead, include_direct=include_direct, derived_sources=derived_sources
         ):

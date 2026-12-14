@@ -294,7 +294,7 @@ def resolve_request(config: AnalysisConfig) -> tuple[WebSupplementRequest | None
 def discover_plugins() -> tuple[list[Any], list[dict[str, str]]]:
     from fxapk.plugins.registry import discover_plugins as load
 
-    return load()
+    return load(("rea",))
 
 
 def _plugin() -> tuple[Any | None, str]:

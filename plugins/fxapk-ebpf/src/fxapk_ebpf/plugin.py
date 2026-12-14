@@ -1,10 +1,11 @@
-"""Opt-in CLI plugin for offline ELF/APK SSL uprobe static offset verification.
+"""Lazy-loaded CLI plugin for offline ELF/APK SSL uprobe static offset verification.
 
 Cold-start & forensic invariants:
 - Importing this module or calling :func:`load_plugin` / ``register_cli`` NEVER
   imports ``uprobe_offset_locator`` or loads ``ssl_uprobe_signatures.v1.json``.
-- ``fxapk/plugins/registry.py`` keeps this plugin disabled unless
-  ``FXAPK_ENABLE_EBPF=1`` is explicitly set in the process environment.
+- ``fxapk/plugins/registry.py`` enables this plugin by default via command-scoped
+  lazy loading and disables it when ``FXAPK_DISABLE_EBPF=1``,
+  ``FXAPK_ENABLE_EBPF=0``, or root CLI ``--disable-ebpf`` is set.
   Enabling the CLI never authorizes live device access, ``adb``, or BPF attachment.
 - Read-only bounded local file / APK-member parsing only; rejects symlinks,
   Windows junctions/reparse points, path traversal, and ambiguous/unverified offsets.

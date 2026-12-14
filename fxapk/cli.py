@@ -2527,7 +2527,7 @@ def _merge_config_probe_into_report(report_json_path: str, result: object) -> tu
         #   样本判为正版重打包时，配置服务器下发的域名/IP 属**被仿冒的正版厂商**，必须机制化
         #   降到「待核」——advice 的最高档是文书套打 / ioc --only-investigate / HTML 红标 /
         #   closure 的共同闸门，而本函数正是把 Lead 新接进这些出口的地方。
-        quarantined = apply_repack_quarantine(new_leads, meta)
+        quarantined = apply_repack_quarantine(new_leads, meta, endpoints=fresh)
         if quarantined:
             # 并入而非覆盖：目标报告多半已带静态侧的隔离记录，整块覆盖会把那批 values 抹掉
             # ——而它们是闭环兜底门放行时查的凭据。

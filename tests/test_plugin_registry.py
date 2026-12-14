@@ -385,3 +385,33 @@ def test_ebpf_command_selection_supports_default_on_and_opt_out(monkeypatch, opt
     assert loaded == ([True] if enabled else [])
     assert statuses[0]["status"] == ("ok" if enabled else "disabled")
     assert statuses[0]["reason"] == ("" if enabled else "ebpf_disabled")
+
+
+def test_flutter_and_web_supplement_request_scoped_plugin_names(monkeypatch) -> None:
+    """Red-Team Finding 5 regression: internal stages MUST scope discover_plugins to their own plugin."""
+    from fxapk.core import flutter_analysis, web_supplement, web_supplement_runtime
+    from fxapk.core.models import AnalysisConfig
+
+    seen_calls: list[object] = []
+
+    def fake_discover(names=None):
+        seen_calls.append(tuple(names) if names is not None else None)
+        return [], []
+
+    monkeypatch.setattr(flutter_analysis, "discover_plugins", fake_discover)
+    state = SimpleNamespace(
+        config=AnalysisConfig(flutter="auto"),
+        platform="android",
+        meta={"app_framework": {"identified": True, "name": "flutter", "own_code_libs": ["libapp.so"]}},
+        ctx=SimpleNamespace(apk_path="synthetic.apk", sample_sha256="a" * 64),
+        endpoints=[],
+        analyzer_status=[],
+    )
+    flutter_analysis.run_flutter_stage(state)
+    assert seen_calls == [("flutter",)]
+
+    seen_calls.clear()
+    monkeypatch.setattr(registry, "discover_plugins", fake_discover)
+    web_supplement.discover_plugins()
+    web_supplement_runtime._load_plugin()
+    assert seen_calls == [("rea",), ("rea",)]

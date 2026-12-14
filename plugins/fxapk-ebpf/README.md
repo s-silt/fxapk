@@ -2,12 +2,12 @@
 
 独立安装的可选 fxapk 静态偏移核验插件：面向 stripped BoringSSL / OpenSSL / Flutter / Cronet 原生共享库（`.so` 或 APK 内显式成员），提供纯离线只读 uprobe 挂载点静态偏移定位与 `ebpf_ingest` 对接回执。
 
-## 默认关闭门控
+## 默认启用与显式禁用
 
-- 安装后**默认保持关闭**，不会被 `fxapk` 导入、不会加载签名权重文件，也不会注册 CLI 子命令。
-- 未启用时，`fxapk selfcheck` 对已安装的 `fxapk-ebpf` 报告 `disabled`（`ebpf_opt_in_required`）。
-- 仅在明确需要离线偏移核验时，为当前进程显式设置环境变量 `FXAPK_ENABLE_EBPF=1`（PowerShell：`$env:FXAPK_ENABLE_EBPF='1'`；Linux/macOS：`FXAPK_ENABLE_EBPF=1 fxapk ebpf --help`）。
-- **启用开关不代表真机挂载授权**：该开关仅注册本机离线只读 CLI 子命令，自动化代理不得擅自开启该开关，亦不得将其解释为内核探针或设备采集许可。
+- 安装后**默认启用并按命令懒加载**：核心命令（`analyze` / `digest` / `--version` / `selfcheck`）冷启动不会导入 `fxapk-ebpf` 或加载签名权重文件；仅在调用 `fxapk ebpf ...` 时按需注册与加载。
+- 默认情况下，`fxapk selfcheck` 对已安装的 `fxapk-ebpf` 报告 `ok`（仍保持零运行时导入）。
+- 如需在特定进程禁用，可显式设置环境变量 `FXAPK_DISABLE_EBPF=1`、`FXAPK_ENABLE_EBPF=0` 或传入根参数 `--disable-ebpf`（此时 `selfcheck` 报告 `disabled` / `ebpf_disabled`，`fxapk ebpf ...` 退出码为 `2`）。
+- **默认启用不代表真机挂载授权**：该插件仅提供本机离线只读静态偏移核验 CLI 子命令，绝不连接设备或下发内核探针。
 
 ## 取证与安全边界
 
@@ -19,9 +19,9 @@
 ## 命令
 
 ```bash
-FXAPK_ENABLE_EBPF=1 fxapk ebpf capabilities
-FXAPK_ENABLE_EBPF=1 fxapk ebpf locate-offsets ./libssl.so
-FXAPK_ENABLE_EBPF=1 fxapk ebpf locate-offsets ./sample.apk --member lib/arm64-v8a/libflutter.so --out ./out/uprobe-receipt.json
+fxapk ebpf capabilities
+fxapk ebpf locate-offsets ./libssl.so
+fxapk ebpf locate-offsets ./sample.apk --member lib/arm64-v8a/libflutter.so --out ./out/uprobe-receipt.json
 ```
 
 许可证见同目录 `LICENSE`（MIT）。本包仅通过 GitHub Release 附件分发，不单独发布至 PyPI。

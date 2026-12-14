@@ -906,7 +906,18 @@ def _inspect_files(bundle: Path) -> dict[str, bytes]:
     return {name: _read_file(path, MAX_BINARY_BYTES if name == "binary.bin" else MAX_JSON_BYTES) for name, path in names.items()}
 
 
-def _dossier_references(envelope: dict[str, Any]) -> tuple[str, set[int], set[str], set[tuple[str, int]]]:
+def _dossier_references(
+    envelope: dict[str, Any],
+) -> tuple[
+    str,
+    list[str],
+    set[int],
+    set[str],
+    set[str],
+    set[tuple[str, int]],
+    list[tuple[str, int | None]],
+]:
+    """Extract structured offsets, addresses, symbols, xref pairs, transforms, and code lines from dossier."""
     raw_data = envelope.get("data")
     data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
     raw_res = data.get("raw_result")
@@ -919,11 +930,47 @@ def _dossier_references(envelope: dict[str, Any]) -> tuple[str, set[int], set[st
     pseudocode = raw_pseudo if isinstance(raw_pseudo, str) else ""
     raw_asm = body.get("assembly")
     assembly = [item for item in raw_asm if isinstance(item, str)] if isinstance(raw_asm, list) else []
-    dossier_text = (pseudocode + "\n" + "\n".join(assembly)).casefold()
     offsets: set[int] = set()
     addrs: set[str] = set()
+    symbols: set[str] = set()
     pairs: set[tuple[str, int]] = set()
+    structured_transforms: list[tuple[str, int | None]] = []
     for container in (body, normalized):
+        proc = container.get("procedure")
+        if isinstance(proc, dict):
+            pname = proc.get("name")
+            if isinstance(pname, str) and pname.strip():
+                symbols.add(pname.strip().casefold())
+            paddr = proc.get("address")
+            if isinstance(paddr, str) and paddr.strip():
+                addrs.add(paddr.strip().casefold())
+        for sym_field in ("symbols", "functions"):
+            sym_rows = container.get(sym_field)
+            if not isinstance(sym_rows, list):
+                continue
+            for row in sym_rows:
+                if isinstance(row, str) and row.strip():
+                    symbols.add(row.strip().casefold())
+                elif isinstance(row, dict):
+                    for sk in ("symbol", "name"):
+                        val = row.get(sk)
+                        if isinstance(val, str) and val.strip():
+                            symbols.add(val.strip().casefold())
+                    for ak in ("address", "va"):
+                        val = row.get(ak)
+                        if isinstance(val, str) and val.strip():
+                            addrs.add(val.strip().casefold())
+        tr_rows = container.get("transforms")
+        if isinstance(tr_rows, list):
+            for row in tr_rows:
+                if not isinstance(row, dict):
+                    continue
+                op_val = row.get("op")
+                if not isinstance(op_val, str) or not op_val.strip():
+                    continue
+                key_raw = row.get("key")
+                key_val = key_raw if type(key_raw) is int else None
+                structured_transforms.append((op_val.strip().casefold(), key_val))
         for field in ("xrefs", "references", "data_refs", "address_mappings", "reads", "offsets"):
             rows = container.get(field)
             if not isinstance(rows, list):
@@ -941,52 +988,92 @@ def _dossier_references(envelope: dict[str, Any]) -> tuple[str, set[int], set[st
                             offsets.add(val)
                             row_offsets.append(val)
                     row_addrs: list[str] = []
-                    for ak in ("address", "va", "target", "to", "from", "symbol", "name"):
+                    for ak in ("address", "va", "target", "to", "from"):
                         val = row.get(ak)
                         if isinstance(val, str) and val.strip():
                             folded = val.strip().casefold()
                             addrs.add(folded)
                             row_addrs.append(folded)
-                    for addr in row_addrs:
+                    row_syms: list[str] = []
+                    for sk in ("symbol", "name"):
+                        val = row.get(sk)
+                        if isinstance(val, str) and val.strip():
+                            folded = val.strip().casefold()
+                            symbols.add(folded)
+                            row_syms.append(folded)
+                    for addr in (*row_addrs, *row_syms):
                         for off in row_offsets:
                             pairs.add((addr, off))
-    return dossier_text, offsets, addrs, pairs
+    return pseudocode, assembly, offsets, addrs, symbols, pairs, structured_transforms
 
 
-def _hex_mentioned(dossier_text: str, value: int) -> bool:
-    return bool(re.search(rf"(?<![0-9a-f])0x0*{value:x}(?![0-9a-f])", dossier_text))
+def _xor_key_bound_in_dossier(
+    pseudocode: str,
+    assembly: list[str],
+    structured_transforms: list[tuple[str, int | None]],
+    key: int,
+) -> bool:
+    """Require structured transform metadata OR same-statement/same-instruction XOR+key binding."""
+    for tr_op, tr_key in structured_transforms:
+        if tr_op in {"xor", "xor-byte"} and tr_key == key:
+            return True
+    hex_pat = rf"0x0*{key:x}(?![0-9a-f])"
+    dec_pat = rf"{key}(?![0-9a-fx])" if key >= 10 else rf"0x0*{key:x}(?![0-9a-f])"
+    pseudo_rhs = re.compile(rf"(?:\^|\^=)\s*\(?\s*(?:{hex_pat}|{dec_pat})")
+    pseudo_lhs = re.compile(rf"(?:(?<![0-9a-fx]){hex_pat}|(?<![0-9a-fx]){dec_pat})\s*\)?\s*\^")
+    for stmt in re.split(r"[\n;]+", pseudocode.casefold()):
+        code = re.sub(r"//.*$", "", stmt)
+        code = re.sub(r"/\*.*?\*/", "", code)
+        if pseudo_rhs.search(code) or pseudo_lhs.search(code):
+            return True
+    self_zero_re = re.compile(
+        r"^\s*(?:0x[0-9a-f]+:\s*)?(?:xor|eor|pxor)\s+([a-z][a-z0-9]*)\s*,\s*\1\s*$"
+    )
+    asm_imm_pat = (
+        rf"(?:,\s*#?{hex_pat}|,\s*#{key}(?![0-9a-f])|,\s*{key}(?![0-9a-fx]))"
+        if key >= 10
+        else rf"(?:,\s*#?{hex_pat}|,\s*#{key}(?![0-9a-f]))"
+    )
+    asm_xor_re = re.compile(rf"\b(?:xor|xori|eor|eors|pxor|vpxor|veor)\b[^;\n]*?{asm_imm_pat}")
+    for line in assembly:
+        code = re.sub(r"(?:;|//).*$", "", line.casefold()).strip()
+        if not code or self_zero_re.match(code):
+            continue
+        if asm_xor_re.search(code):
+            return True
+    return False
 
 
 def _verify_dossier_relation(envelope: dict[str, Any], recipe: dict[str, Any]) -> tuple[bool, bool]:
     """Deterministically verify whether the Ghidra function dossier corroborates the recipe."""
-    dossier_text, structured_offsets, structured_addrs, structured_pairs = _dossier_references(envelope)
+    (
+        pseudocode,
+        assembly,
+        structured_offsets,
+        structured_addrs,
+        structured_symbols,
+        structured_pairs,
+        structured_transforms,
+    ) = _dossier_references(envelope)
     range_offsets = [int(item["offset"]) for item in recipe["ranges"]]
     if not range_offsets:
         return False, False
 
-    def _offset_corroborated(off: int) -> bool:
-        if off in structured_offsets:
-            return True
-        return off > 0 and _hex_mentioned(dossier_text, off)
-
-    all_offsets_structured = all(off in structured_offsets for off in range_offsets)
-    all_offsets_corroborated = all(_offset_corroborated(off) for off in range_offsets)
-    if not all_offsets_corroborated:
+    pair_offsets = {off for _, off in structured_pairs}
+    all_offsets_structured = bool(structured_pairs) and all(
+        off in structured_offsets and off in pair_offsets for off in range_offsets
+    )
+    if not all_offsets_structured:
         return False, False
 
     xor_keys = [int(step["key"]) for step in recipe["steps"] if step.get("op") == "xor-byte"]
     if xor_keys:
-        has_xor_op = bool(re.search(r"\b(?:xor|eor|pxor)\b|\^", dossier_text))
-        keys_ok = all(
-            _hex_mentioned(dossier_text, key)
-            or (key >= 10 and bool(re.search(rf"(?<![0-9a-fx]){key}(?![0-9a-f])", dossier_text)))
+        transform_ok = all(
+            _xor_key_bound_in_dossier(pseudocode, assembly, structured_transforms, key)
             for key in xor_keys
         )
-        transform_ok = has_xor_op and keys_ok
     else:
-        transform_ok = all_offsets_structured or bool(
-            re.search(r"\b(?:ldr|lea|mov|adr|adrp|memcpy|strcpy|inet_ntoa|inet_ntop)\b|\[|->|\*", dossier_text)
-        )
+        transform_ok = True
     if not transform_ok:
         return False, False
 
@@ -998,33 +1085,49 @@ def _verify_dossier_relation(envelope: dict[str, Any], recipe: dict[str, Any]) -
             proof_addrs.append(proof["xref_address"].strip().casefold())
         if isinstance(proof.get("xref_addresses"), list):
             proof_addrs.extend(a.strip().casefold() for a in proof["xref_addresses"] if isinstance(a, str))
-        if proof_addrs and not all(addr in structured_addrs or addr in dossier_text for addr in proof_addrs):
-            return False, False
+        if proof_addrs:
+            if not structured_pairs:
+                return False, False
+            if not all(addr in structured_addrs for addr in proof_addrs):
+                return False, False
+            if not all(any(p_addr == addr for p_addr, _ in structured_pairs) for addr in proof_addrs):
+                return False, False
+            if not all(any((addr, off) in structured_pairs for addr in proof_addrs) for off in range_offsets):
+                return False, False
         if "file_offsets" in proof:
+            if not structured_pairs:
+                return False, False
             declared_offsets = {int(v) for v in proof["file_offsets"]}
             if not set(range_offsets).issubset(declared_offsets):
                 return False, False
-            if not all(_offset_corroborated(off) for off in declared_offsets):
+            if not all(off in structured_offsets and off in pair_offsets for off in declared_offsets):
                 return False, False
-            if proof_addrs and structured_pairs:
-                if not any((addr, off) in structured_pairs for addr in proof_addrs for off in range_offsets):
-                    return False, False
+            if proof_addrs and not all(
+                any((addr, off) in structured_pairs for addr in proof_addrs) for off in declared_offsets
+            ):
+                return False, False
         if isinstance(proof.get("symbol"), str):
             sym = proof["symbol"].strip().casefold()
-            if sym not in structured_addrs and sym not in dossier_text:
+            if sym not in structured_symbols:
                 return False, False
         if "transform" in proof:
             tr = proof["transform"]
+            recipe_ops = {str(step.get("op", "")).strip().casefold() for step in recipe["steps"]}
             if isinstance(tr, str):
                 tr_op = tr.strip().casefold()
-                recipe_ops = {str(step.get("op", "")).casefold() for step in recipe["steps"]}
                 if tr_op not in recipe_ops and not (tr_op == "xor" and "xor-byte" in recipe_ops):
                     return False, False
             elif isinstance(tr, dict):
-                tr_op = str(tr.get("op", "")).casefold()
-                if tr_op == "xor-byte" and "key" in tr:
-                    if int(tr["key"]) not in xor_keys:
+                tr_op = str(tr.get("op", "")).strip().casefold()
+                if not tr_op or (tr_op not in recipe_ops and not (tr_op == "xor" and "xor-byte" in recipe_ops)):
+                    return False, False
+                if "key" in tr:
+                    if tr_op not in {"xor-byte", "xor"}:
                         return False, False
+                    if type(tr["key"]) is not int or tr["key"] not in xor_keys:
+                        return False, False
+            else:
+                return False, False
         proof_verified = True
 
     return True, (all_offsets_structured or proof_verified)
@@ -1583,10 +1686,10 @@ def _build_verified_native_lead(
     return {
         "category": str(candidate["kind"]).upper(),
         "value": candidate["value"],
-        "confidence": str(candidate.get("confidence") or "MEDIUM"),
-        "advice": str(candidate.get("advice") or "待核"),
-        "base_advice": str(candidate.get("advice") or "待核"),
-        "notes": "verified_static_recovery; relation_verified=true; runtime_observed=false; closure_evaluated=false",
+        "confidence": "LOW",
+        "advice": "待核",
+        "base_advice": "待核",
+        "notes": "verified_static_recovery; relation_verified=true; runtime_observed=false; closure_evaluated=false; endpoint_lead_unemitted_fail_closed",
         "source_refs": [evidence],
         "evidence_to_obtain": ["核对 native 函数交叉引用与字节变换；运行时未观察"],
     }

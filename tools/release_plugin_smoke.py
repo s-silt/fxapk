@@ -21,8 +21,8 @@ Modes:
 - ``registered``: core + 5 ``fxapk.plugins`` wheels + ``fxapk-mcp`` (CI/release compatibility).
 - ``full``: all 8 locally prebuilt wheels (core + 5 ``fxapk.plugins`` + ``fxapk-asc``
   + ``fxapk-mcp``), including isolated venv CLI/submodule origin checks (handling
-  namespace package ``fxapk_hermes`` via submodule spec paths), REA/eBPF disabled-by-default
-  and opt-in checks, ``selfcheck --offline`` / ``--no-probe``,
+  namespace package ``fxapk_hermes`` via submodule spec paths), REA/eBPF enabled-by-default,
+  cold-start zero-plugin-import, and opt-out checks, ``selfcheck --offline`` / ``--no-probe``,
   eight read-only MCP registrations, and a minimal synthetic offline ``analyze`` -> ``digest`` -> ``evidence pack/verify`` + damaged-copy check.
 
 Use separate environments for ``core`` and ``registered``/``full``. ``fxapk-asc`` and

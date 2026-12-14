@@ -691,3 +691,76 @@ def test_attach_promotes_context_bound_domain_and_keeps_unbound_non_direct(
         ref["source"] == "external-web-observation" and ref["scope"] == "batch_reference"
         for ref in unbound_lead["source_refs"]
     )
+
+
+def test_attach_scrubs_wss_userinfo_protocol_relative_relative_paths_and_lead_finding_fields(
+    plugin_src: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Red-Team Finding 3 adversarial check: wss://, user:pass@, //host/path?k=, relative /path?k=,
+    and lead/finding metadata fields MUST never leak tokens or credentials."""
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope, Finding, Lead, LeadCategory, Severity
+
+    mod = _attach_mod(plugin_src)
+    secret_a = "SECRET_WSS_TOKEN_991"
+    secret_b = "SECRET_USERINFO_PASS_992"
+    secret_c = "SECRET_PROTO_REL_993"
+    secret_d = "SECRET_REL_PATH_994"
+    secret_e = "SECRET_LEAD_SUBJECT_995"
+    secret_f = "SECRET_FINDING_TITLE_996"
+
+    assert mod._strip_url_query(f"wss://admin:{secret_b}@ws.example.com:8443/live?token={secret_a}#frag") == (
+        "wss://ws.example.com:8443/live"
+    )
+    assert mod._strip_url_query(f"//user:{secret_b}@cdn.example.com/app.js?sig={secret_c}#h") == (
+        "//cdn.example.com/app.js"
+    )
+    assert mod._scrub_config_value(f"apiPath=/v1/login?token={secret_d}#frag") == "apiPath=/v1/login"
+
+    parsed_stub = {
+        "endpoints": [
+            Endpoint(
+                value=f"wss://admin:{secret_b}@ws.example.com:8443/live?token={secret_a}",
+                kind="url",
+                evidences=[Evidence(source="web", location=f"//cdn.example.com/s.js?k={secret_c}", snippet="ws")],
+            ),
+            Endpoint(
+                value=f"//user:{secret_b}@cdn.example.com/cfg.js?sig={secret_c}",
+                kind="url",
+                evidences=[Evidence(source="web", location="bundle", snippet="cfg")],
+            ),
+        ],
+        "leads": [
+            Lead(
+                category=LeadCategory.CONFIG_KEY,
+                value=f"apiPath=/v1/login?token={secret_d}#frag",
+                subject=f"Config via https://admin:{secret_b}@api.example.com/s?x={secret_e}",
+                where_to_request=f"Check wss://ws.example.com/ws?tok={secret_e}",
+                evidence_to_obtain=[f"Capture //cdn.example.com/init?k={secret_e}"],
+                notes=f"Path /v2/auth?secret={secret_d}",
+                source_refs=[Evidence(source="web", location=f"https://api.example.com/a?t={secret_e}", snippet="x", scope=EvidenceScope.CASE_EVIDENCE)],
+            )
+        ],
+        "findings": [
+            Finding(
+                id="WEB-SCRUB-1",
+                title=f"Leak at wss://user:{secret_b}@ws.example.com/t?k={secret_f}",
+                severity=Severity.MEDIUM,
+                category="web",
+                description=f"See //cdn.example.com/app.js?t={secret_f}",
+                recommendation=f"Inspect /v1/auth?k={secret_f}",
+                evidences=[Evidence(source="web", location=f"https://api.example.com/?k={secret_f}", snippet="f")],
+            )
+        ],
+    }
+    monkeypatch.setattr("fxapk.core.web_supplement._parse_verified", lambda _v: parsed_stub)
+    payload: dict[str, object] = {"meta": {}, "endpoints": [], "leads": [], "findings": []}
+    counts = mod._promote_verified_observation(payload, {"raw_sha": "a" * 64}, identity="declared")
+    assert counts["endpoints"] == 2
+    assert counts["config_leads"] == 1
+    assert counts["findings"] == 1
+    blob = json.dumps(payload, ensure_ascii=False)
+    for leaked in (secret_a, secret_b, secret_c, secret_d, secret_e, secret_f):
+        assert leaked not in blob
+    assert "wss://ws.example.com:8443/live" in blob
+    assert "//cdn.example.com/cfg.js" in blob
+    assert "apiPath=/v1/login" in blob

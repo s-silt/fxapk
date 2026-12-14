@@ -221,7 +221,7 @@ def test_stage_modes_and_missing_plugin(flutter, monkeypatch):
     from fxapk.core.pipeline import _PipelineState, _analysis_health
     state = _PipelineState(ctx=SimpleNamespace(apk_path="synthetic.apk"), config=AnalysisConfig(), platform="android", capabilities=set())
     state.meta["app_framework"] = {"identified": True, "name": "flutter", "own_code_libs": ["libapp.so"]}
-    monkeypatch.setattr(stage, "discover_plugins", lambda: ([], []))
+    monkeypatch.setattr(stage, "discover_plugins", lambda names=None: ([], []))
     stage.run_flutter_stage(state)
     assert state.meta["flutter_analysis"]["reason"] == "plugin_not_installed"
     assert _analysis_health(state.analyzer_status)[0] == "failed"
@@ -236,7 +236,7 @@ def test_stage_uses_plugin_and_preserves_static_provenance(flutter, prepared, tm
     cfg = AnalysisConfig(out_dir=str(tmp_path / "pipeline"), flutter="required", flutter_toolchain=str(prepared.config))
     state = _PipelineState(ctx=SimpleNamespace(apk_path=str(prepared.apks[0]), sample_sha256=flutter.evidence.digest(prepared.apks[0])), config=cfg, platform="android", capabilities=set())
     state.meta["app_framework"] = {"identified": True, "name": "flutter"}
-    monkeypatch.setattr(stage, "discover_plugins", lambda: ([flutter.plugin.FlutterPlugin()], []))
+    monkeypatch.setattr(stage, "discover_plugins", lambda names=None: ([flutter.plugin.FlutterPlugin()], []))
     stage.run_flutter_stage(state)
     assert state.meta["flutter_analysis"]["status"] == "ok"
     assert asdict(state.endpoints[0])["evidences"][0]["reachability"] == "unknown"
@@ -399,7 +399,7 @@ def _stub_pipeline(monkeypatch, plugin=None):
     monkeypatch.setattr(pipeline, "_stage_run_analyzers", _analyzers)
     monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
     monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [])
-    monkeypatch.setattr(stage, "discover_plugins", lambda: ([plugin] if plugin else [], []))
+    monkeypatch.setattr(stage, "discover_plugins", lambda names=None: ([plugin] if plugin else [], []))
 
 
 def _fake_plugin(calls):
@@ -1949,7 +1949,7 @@ def test_pr393_flutter_partial_fallback_wires_visibility_and_blocks_exhaustive_c
     monkeypatch.setattr(pipeline, "_stage_run_analyzers", _analyzers_positive_native)
     monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
     monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [])
-    monkeypatch.setattr(stage, "discover_plugins", lambda: ([flutter.plugin.FlutterPlugin()], []))
+    monkeypatch.setattr(stage, "discover_plugins", lambda names=None: ([flutter.plugin.FlutterPlugin()], []))
     fake_ctx.apk_path = str(apk)
     fake_ctx.sample_sha256 = apk_sha
 

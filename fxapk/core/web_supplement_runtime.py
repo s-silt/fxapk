@@ -75,7 +75,7 @@ def _load_plugin() -> tuple[Any | None, str]:
         logger.exception("[web-supplement] plugin discovery import failed")
         return None, "plugin_unavailable"
     try:
-        plugins, statuses = discover_plugins()
+        plugins, statuses = discover_plugins(("rea",))
     except Exception:
         logger.exception("[web-supplement] plugin discovery failed")
         return None, "plugin_unavailable"
@@ -399,7 +399,7 @@ def apply_verified(
             _apply_default_advice(new_leads)
             clamp_web_only_leads(new_leads)
             seal_base_advice(new_leads)
-            apply_repack_quarantine(new_leads, meta)
+            apply_repack_quarantine(new_leads, meta, endpoints=endpoints)
     for endpoint in endpoints:
         for evidence in endpoint.evidences:
             if isinstance(evidence, Evidence):

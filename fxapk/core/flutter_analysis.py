@@ -318,7 +318,7 @@ def run_flutter_stage(state: Any) -> None:
     metadata: dict[str, Any] = {"schema_version": "fxapk-flutter/1", "status": "skipped",
                                 "reason": "disabled" if mode == "off" else "not_flutter", "runtime_observed": False}
     if identified and mode != "off":
-        plugins, statuses = discover_plugins()
+        plugins, statuses = discover_plugins(("flutter",))
         plugin = next((p for p in plugins if p.name == "flutter"), None)
         if plugin is None:
             status = next((s for s in statuses if s["name"] == "flutter"), {})

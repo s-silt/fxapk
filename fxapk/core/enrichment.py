@@ -900,8 +900,13 @@ DEEP_ENRICH_KEY_ENVS: frozenset[str] = frozenset(
         "FXAPK_DAYDAYMAP_KEY",
         "FXAPK_DAYDAYMAP_KEY2",
         "FXAPK_URLSCAN_KEY",
+        "URLSCAN_API_KEY",
     }
 )
+
+_OPTIONAL_DEEP_ENRICH_KEY_BY_PROVIDER: dict[str, tuple[str, ...]] = {
+    "urlscan": ("FXAPK_URLSCAN_KEY", "URLSCAN_API_KEY"),
+}
 
 
 def has_configured_deep_enrich_keys(
@@ -912,19 +917,26 @@ def has_configured_deep_enrich_keys(
 
     Zero-key ``case_close_only`` adapters (e.g. ``ripestat_bgp``, ``dns_records``,
     ``cymru``, ``internetdb``) have empty ``required_env`` and never trigger deep enrich.
+    Adapters gated by ``requires_product_check=True`` (unless explicitly selected) do not
+    trigger deep enrich either. ``urlscan`` accepts an optional API key
+    (``FXAPK_URLSCAN_KEY`` / ``URLSCAN_API_KEY``) and triggers when that key is set.
     """
     source = os.environ if env is None else env
     for enricher in enrichers:
         if not getattr(enricher, "case_close_only", False):
             continue
-        raw_required = getattr(enricher, "required_env", ())
-        if not isinstance(raw_required, (list, tuple)) or not raw_required:
+        if getattr(enricher, "requires_product_check", False) and not getattr(
+            enricher, "explicitly_selected", False
+        ):
             continue
-        key_names = [
-            str(name)
-            for name in raw_required
-            if isinstance(name, str) and name in DEEP_ENRICH_KEY_ENVS
-        ]
+        raw_required = getattr(enricher, "required_env", ())
+        candidates: list[str] = []
+        if isinstance(raw_required, (list, tuple)):
+            candidates.extend(str(name) for name in raw_required if isinstance(name, str))
+        opt_keys = _OPTIONAL_DEEP_ENRICH_KEY_BY_PROVIDER.get(getattr(enricher, "name", ""))
+        if opt_keys:
+            candidates.extend(opt_keys)
+        key_names = [name for name in candidates if name in DEEP_ENRICH_KEY_ENVS]
         if key_names and any((source.get(name) or "").strip() for name in key_names):
             return True
     return False

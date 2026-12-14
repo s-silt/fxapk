@@ -120,7 +120,11 @@ def project_native_handoff(report: object) -> dict[str, Any] | None:
     if isinstance(history, list):
         candidates = sum(1 for item in history if isinstance(item, dict))
         any_verified = any(
-            isinstance(item, dict) and item.get("relation_verified") is True
+            isinstance(item, dict)
+            and item.get("relation_verified") is True
+            and item.get("label") == "verified_static_recovery"
+            and item.get("runtime_observed") is False
+            and item.get("closure_evaluated") is False
             for item in history
         )
         if candidates:
