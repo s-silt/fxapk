@@ -146,29 +146,38 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
             raise RuntimeError("synthetic private diagnostic")
         return lambda: None
 
-    def run_cli(args: list[str], root: Path) -> subprocess.CompletedProcess[str]:
+    def run_cli(args: list[str], root: Path, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         if args == ["--version"]:
             stdout = "fxapk 2.0.6"
         elif args == ["hermes", "--help"]:
             stdout = "inspect"
+        elif args == ["rea", "--help"]:
+            stdout = "attach"
+        elif args == ["ebpf", "--help"]:
+            stdout = "locate-offsets"
         else:
             stdout = "capabilities"
         return subprocess.CompletedProcess(args, 0, stdout, "")
 
-    def run_installed(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
+    def run_installed(argv: list[str], root: Path, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(argv)
+        if "cold_start_plugin_import_detected" in joined:
+            return subprocess.CompletedProcess(argv, 0, "fxapk 2.0.6\n", "")
         if "rea_registration_ok" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0, "rea_registration_ok", "")
         if "ebpf_registration_ok" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0, "ebpf_registration_ok", "")
         if "mcp_offline_contract_ok" in argv[-1]:
             return subprocess.CompletedProcess(argv, 0, "mcp_offline_contract_ok", "")
-        if "ebpf_default_import_detected" in argv[-1]:
+        if "fxapk_ebpf" in argv:
             return subprocess.CompletedProcess(argv, 2, "", "No such command 'ebpf'")
         return subprocess.CompletedProcess(argv, 2, "", "No such command 'rea'")
 
     monkeypatch.setattr(EntryPoint, "load", load)
     monkeypatch.setattr(smoke, "run_cli", run_cli)
+    monkeypatch.setattr(smoke, "_run_cli_ex", run_cli)
     monkeypatch.setattr(smoke, "run_installed", run_installed)
+    monkeypatch.setattr(smoke, "_run_installed_ex", run_installed)
     rc = smoke.main(["registered", "--expect-version", "2.0.6"])
     captured = capsys.readouterr()
     assert not captured.err
@@ -180,19 +189,28 @@ def test_main_checks_installed_registry_and_sanitizes_failure(
     if not broken:
         assert receipt["checks"] == [
             "entry_point_inventory", "mcp_metadata_contract", "installed_version",
-            "entry_point_loading", "ui_help", "hermes_help", "rea_default_off",
-            "ebpf_default_off", "rea_registration_offline", "ebpf_registration_offline",
+            "entry_point_loading", "ui_help", "hermes_help", "cold_start_version_zero_plugins",
+            "rea_opt_out", "ebpf_opt_out", "rea_registration_offline", "ebpf_registration_offline",
+            "rea_default_help", "ebpf_default_help",
             "flutter_valid", "flutter_invalid", "hermes_invalid", "mcp_offline_contract",
         ]
 
 
-def test_default_off_rejects_hidden_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def result(argv: list[str], root: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 2, "", "No such command 'rea'\nrea_default_import_detected")
+def test_opt_out_rejects_hidden_import(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def result(argv: list[str], root: Path, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 2, "", "No such command 'rea'\nfxapk_rea_import_detected")
 
-    monkeypatch.setattr(smoke, "run_installed", result)
-    with pytest.raises(smoke.SmokeFailure, match="^rea_imported_by_default$"):
-        smoke.check_rea_default(tmp_path)
+    monkeypatch.setattr(smoke, "_run_installed_ex", result)
+    with pytest.raises(smoke.SmokeFailure, match="^rea_imported_when_env_disabled$"):
+        smoke.check_rea_default(tmp_path, installed=True)
+
+    monkeypatch.setattr(
+        smoke,
+        "run_installed",
+        lambda argv, root: subprocess.CompletedProcess(argv, 0, "fxapk 2.0.6\n", "cold_start_plugin_import_detected:fxapk_rea\n"),
+    )
+    with pytest.raises(smoke.SmokeFailure, match="^cold_start_imported_plugins$"):
+        smoke.check_cold_start_version(tmp_path)
 
 
 def test_registration_failure_is_not_an_optional_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,18 +222,18 @@ def test_registration_failure_is_not_an_optional_pass(tmp_path: Path, monkeypatc
         smoke.check_rea_registration(tmp_path)
 
 
-def test_ebpf_default_off_and_registration_contracts(
+def test_ebpf_opt_out_and_registration_contracts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         smoke,
-        "run_installed",
-        lambda argv, root: subprocess.CompletedProcess(
-            argv, 2, "", "No such command 'ebpf'\nebpf_default_import_detected",
+        "_run_installed_ex",
+        lambda argv, root, **_kwargs: subprocess.CompletedProcess(
+            argv, 2, "", "No such command 'ebpf'\nfxapk_ebpf_import_detected",
         ),
     )
-    with pytest.raises(smoke.SmokeFailure, match="^ebpf_imported_by_default$"):
-        smoke.check_ebpf_default(tmp_path)
+    with pytest.raises(smoke.SmokeFailure, match="^ebpf_imported_when_env_disabled$"):
+        smoke.check_ebpf_default(tmp_path, installed=True)
 
     monkeypatch.setattr(
         smoke,

@@ -681,6 +681,15 @@ def _existing(
             raise AttachError("existing_observation_mismatch")
         rebuilt = _entry(verified, identity, context_pointer)
         rebuilt["manifest_sha256"] = claimed
+        if "promoted_counts" in entry:
+            pc = entry["promoted_counts"]
+            if (
+                not isinstance(pc, dict)
+                or set(pc) != {"endpoints", "leads", "config_leads", "findings"}
+                or any(type(v) is not int or v < 0 for v in pc.values())
+            ):
+                raise AttachError("existing_observation_unverified")
+            rebuilt["promoted_counts"] = dict(pc)
         if rebuilt != entry:
             raise AttachError("existing_observation_unverified")
         published = dict(stored)
@@ -745,6 +754,225 @@ def _write_new(path: Path, blob: bytes) -> None:
         raise AttachError("publish_failed")
 
 
+_PROMOTED_URL_RE = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+
+
+def _strip_url_query(url: str) -> str:
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(url)
+        if parts.scheme and parts.netloc:
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    except ValueError:
+        pass
+    return url.split("?", 1)[0].split("#", 1)[0]
+
+
+def _scrub_text_urls(text: str) -> str:
+    return _PROMOTED_URL_RE.sub(lambda match: _strip_url_query(match.group(0)), text)
+
+
+def _merge_repack_quarantine(meta: dict[str, Any], quarantined: list[str]) -> None:
+    if not quarantined:
+        return
+    from fxapk.core.leads import _VERDICT_REPACK_SUSPECTED
+
+    blob = meta.get("repack_quarantine")
+    if not isinstance(blob, dict):
+        blob = {"reason": _VERDICT_REPACK_SUSPECTED, "count": 0, "values": []}
+        meta["repack_quarantine"] = blob
+    existing = [v for v in (blob.get("values") or []) if isinstance(v, str)]
+    merged = list(dict.fromkeys([*existing, *quarantined]))
+    blob["reason"] = str(blob.get("reason") or _VERDICT_REPACK_SUSPECTED)
+    blob["values"] = merged
+    blob["count"] = len(merged)
+
+
+def _promote_verified_observation(
+    payload: dict[str, Any],
+    verified: dict[str, Any],
+    identity: str,
+) -> dict[str, int]:
+    """Promote parsed endpoints/leads/findings from a verified bundle into the output payload."""
+    from fxapk.core.leads import _apply_default_advice, apply_repack_quarantine, build_endpoint_leads
+    from fxapk.core.models import (
+        Confidence,
+        Endpoint,
+        Evidence,
+        EvidenceScope,
+        Finding,
+        Lead,
+        seal_base_advice,
+    )
+    from fxapk.core.web_supplement import _parse_verified, clamp_web_only_leads
+    from fxapk.report.json import _to_jsonable
+
+    counts = {"endpoints": 0, "leads": 0, "config_leads": 0, "findings": 0}
+    try:
+        parsed = _parse_verified(verified)
+    except Exception:
+        logger.exception("verified observation parse failed during attach")
+        return counts
+
+    context_bound = identity == "declared"
+    ev_source = "web-observation" if context_bound else "external-web-observation"
+    ev_scope = EvidenceScope.CASE_EVIDENCE if context_bound else EvidenceScope.BATCH_REFERENCE
+    raw_sha = str(verified.get("raw_sha") or "")[:12]
+
+    def _clean_ev(ev: Evidence, safe_snippet: str) -> Evidence:
+        loc = _scrub_text_urls(str(ev.location or f"external_observations/{raw_sha}"))
+        return Evidence(
+            source=ev_source,
+            location=loc,
+            snippet=safe_snippet,
+            scope=ev_scope,
+        )
+
+    raw_endpoints = payload.get("endpoints")
+    if raw_endpoints is None:
+        raw_endpoints = []
+        payload["endpoints"] = raw_endpoints
+    raw_leads = payload.get("leads")
+    if raw_leads is None:
+        raw_leads = []
+        payload["leads"] = raw_leads
+    raw_findings = payload.get("findings")
+    if raw_findings is None:
+        raw_findings = []
+        payload["findings"] = raw_findings
+    meta = payload["meta"]
+    if not isinstance(raw_endpoints, list) or not isinstance(raw_leads, list) or not isinstance(raw_findings, list):
+        return counts
+
+    existing_ep_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in raw_endpoints:
+        if isinstance(row, dict) and isinstance(row.get("value"), str):
+            existing_ep_by_key[(str(row.get("kind", "")).lower(), row["value"])] = row
+
+    promoted_ep_objs: list[Endpoint] = []
+    seen_new_ep_keys: set[tuple[str, str]] = set()
+    for ep in parsed.get("endpoints") or []:
+        if not isinstance(ep, Endpoint) or not ep.value:
+            continue
+        cleaned_value = _strip_url_query(ep.value) if ep.kind == "url" else ep.value
+        key = (ep.kind.lower(), cleaned_value)
+        cleaned_evs = [
+            _clean_ev(ev, cleaned_value)
+            for ev in (ep.evidences or [Evidence(source=ev_source, location=f"external_observations/{raw_sha}", snippet=cleaned_value, scope=ev_scope)])
+        ]
+        if key in existing_ep_by_key:
+            target_row = existing_ep_by_key[key]
+            refs = target_row.get("evidences")
+            if not isinstance(refs, list):
+                refs = []
+                target_row["evidences"] = refs
+            for ev_obj in cleaned_evs:
+                ev_dict = _to_jsonable(ev_obj)
+                if ev_dict not in refs:
+                    refs.append(ev_dict)
+            continue
+        if key in seen_new_ep_keys:
+            continue
+        seen_new_ep_keys.add(key)
+        ep_copy = Endpoint(
+            value=cleaned_value,
+            kind=ep.kind,
+            evidences=cleaned_evs,
+            is_cleartext=ep.is_cleartext,
+            is_private=ep.is_private,
+            is_suspicious=ep.is_suspicious,
+            enrichment={},
+        )
+        promoted_ep_objs.append(ep_copy)
+        serialized_ep = _to_jsonable(ep_copy)
+        if isinstance(serialized_ep, dict):
+            raw_endpoints.append(serialized_ep)
+            existing_ep_by_key[key] = serialized_ep
+            counts["endpoints"] += 1
+
+    existing_lead_keys: set[tuple[str, str]] = {
+        (str(row.get("category", "")).upper(), str(row.get("value", "")))
+        for row in raw_leads
+        if isinstance(row, dict)
+    }
+
+    new_ep_leads: list[Lead] = []
+    if promoted_ep_objs:
+        for lead in build_endpoint_leads(promoted_ep_objs, online=False):
+            lkey = (lead.category.value.upper(), lead.value)
+            if lkey in existing_lead_keys:
+                continue
+            existing_lead_keys.add(lkey)
+            new_ep_leads.append(lead)
+
+    new_config_leads: list[Lead] = []
+    for lead in parsed.get("leads") or []:
+        if not isinstance(lead, Lead) or not lead.value:
+            continue
+        cleaned_val = _scrub_text_urls(lead.value)
+        lkey = (lead.category.value.upper(), cleaned_val)
+        if lkey in existing_lead_keys:
+            continue
+        existing_lead_keys.add(lkey)
+        cleaned_refs = [
+            _clean_ev(ev, cleaned_val)
+            for ev in (lead.source_refs or [Evidence(source=ev_source, location=f"external_observations/{raw_sha}", snippet=cleaned_val, scope=ev_scope)])
+        ]
+        lead_copy = Lead(
+            category=lead.category,
+            value=cleaned_val,
+            confidence=Confidence.MEDIUM if context_bound else Confidence.LOW,
+            subject=lead.subject,
+            where_to_request=lead.where_to_request,
+            evidence_to_obtain=list(lead.evidence_to_obtain),
+            advice=lead.advice,
+            notes=_scrub_text_urls(lead.notes),
+            source_refs=cleaned_refs,
+        )
+        new_config_leads.append(lead_copy)
+
+    all_new_leads = [*new_ep_leads, *new_config_leads]
+    if all_new_leads:
+        _apply_default_advice(all_new_leads)
+        if not context_bound:
+            clamp_web_only_leads(all_new_leads)
+        seal_base_advice(all_new_leads)
+        quarantined = apply_repack_quarantine(all_new_leads, meta, endpoints=promoted_ep_objs)
+        _merge_repack_quarantine(meta, quarantined)
+        for lead in all_new_leads:
+            serialized_lead = _to_jsonable(lead)
+            if isinstance(serialized_lead, dict):
+                raw_leads.append(serialized_lead)
+        counts["leads"] = len(new_ep_leads)
+        counts["config_leads"] = len(new_config_leads)
+
+    existing_finding_ids = {
+        str(row.get("id", "")) for row in raw_findings if isinstance(row, dict)
+    }
+    for finding in parsed.get("findings") or []:
+        if not isinstance(finding, Finding) or not finding.id or finding.id in existing_finding_ids:
+            continue
+        existing_finding_ids.add(finding.id)
+        finding_copy = Finding(
+            id=finding.id,
+            title=finding.title,
+            severity=finding.severity,
+            category=finding.category,
+            description=_scrub_text_urls(finding.description),
+            recommendation=_scrub_text_urls(finding.recommendation),
+            confidence=Confidence.MEDIUM if context_bound else Confidence.LOW,
+            evidences=[_clean_ev(ev, finding.id) for ev in finding.evidences],
+            kind=finding.kind,
+        )
+        serialized_finding = _to_jsonable(finding_copy)
+        if isinstance(serialized_finding, dict):
+            raw_findings.append(serialized_finding)
+            counts["findings"] += 1
+
+    return counts
+
+
 def attach(
     bundle: Path,
     report: Path,
@@ -792,6 +1020,7 @@ def attach(
     copies["manifest.json"] = manifest
     if kept_bytes + extra_bytes + sum(len(blob) for blob in copies.values()) > _MAX_ATTACHMENT_BYTES:
         raise AttachError("oversize")
+    entry["promoted_counts"] = _promote_verified_observation(payload, verified, identity)
     meta["web_observations"] = [item for item, _blobs in kept] + [entry]
     encoded_report = (
         json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"

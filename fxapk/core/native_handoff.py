@@ -116,8 +116,13 @@ def project_native_handoff(report: object) -> dict[str, Any] | None:
         reasons.append("native_hash_endpoint_gap")
     history = meta.get("native_recovery")
     candidates = 0
+    any_verified = False
     if isinstance(history, list):
         candidates = sum(1 for item in history if isinstance(item, dict))
+        any_verified = any(
+            isinstance(item, dict) and item.get("relation_verified") is True
+            for item in history
+        )
         if candidates:
             reasons.append("native_recovery_history")
     if not reasons:
@@ -137,7 +142,7 @@ def project_native_handoff(report: object) -> dict[str, Any] | None:
         "android_elf_on_windows": "unsupported",
         "linux_ghidra_elf_live_run": "unverified",
         "closure_evaluated": False,
-        "relation_verified": False,
+        "relation_verified": any_verified,
         "runtime_observed": False,
         "auto_execute": False,
         "web_only": False,
@@ -146,41 +151,65 @@ def project_native_handoff(report: object) -> dict[str, Any] | None:
 
 
 _HISTORY_BOOLS = ("relation_verified", "runtime_observed", "closure_evaluated")
+_ALWAYS_FALSE_HISTORY_BOOLS = ("runtime_observed", "closure_evaluated")
 _HISTORY_LABEL = "analyst_reconstruction"
+_VERIFIED_HISTORY_LABEL = "verified_static_recovery"
+_RELATION_LABELS: dict[bool, str] = {
+    False: _HISTORY_LABEL,
+    True: _VERIFIED_HISTORY_LABEL,
+}
+
+
+def _canonical_relation_state(result: dict[str, Any]) -> tuple[bool, str] | None:
+    """Return ``(relation_verified, expected_label)`` if ``result`` is a valid recovery receipt."""
+    candidate = result.get("candidate")
+    if not isinstance(candidate, dict):
+        return None
+    rv = result.get("relation_verified")
+    if type(rv) is not bool or candidate.get("relation_verified") is not rv:
+        return None
+    for key in _ALWAYS_FALSE_HISTORY_BOOLS:
+        if result.get(key) is not False or candidate.get(key) is not False:
+            return None
+    expected_label = _RELATION_LABELS[rv]
+    if candidate.get("label") != expected_label:
+        return None
+    if "label" in result and result.get("label") != expected_label:
+        return None
+    return rv, expected_label
 
 
 def align_native_history_item(item: dict[str, Any], result: dict[str, Any]) -> None:
     """Reject history flags that contradict a verified recovery result.
 
-    Absent flags are filled only on this in-memory item, and only from a result
-    whose own flags are already the canonical false reconstruction. The caller
-    writes a new directory and does not rewrite the source report. Unknown
-    fields on the item are left in place.
+    Absent flags are filled only on this in-memory item from a verified
+    recovery receipt (either ``analyst_reconstruction`` with
+    ``relation_verified=False`` or ``verified_static_recovery`` with
+    ``relation_verified=True``). Unknown fields on the item are left in place.
     """
     if not isinstance(result, dict):
         raise ValueError("result_mismatch")
-    candidate = result.get("candidate")
-    if not isinstance(candidate, dict):
+    state = _canonical_relation_state(result)
+    if state is None:
         raise ValueError("result_mismatch")
-    for key in _HISTORY_BOOLS:
-        if result.get(key) is not False or candidate.get(key) is not False:
-            raise ValueError("result_mismatch")
+    expected_rv, expected_label = state
+    if "relation_verified" not in item:
+        item["relation_verified"] = expected_rv
+    elif item["relation_verified"] is not expected_rv:
+        raise ValueError("result_mismatch")
+    for key in _ALWAYS_FALSE_HISTORY_BOOLS:
         if key not in item:
             item[key] = False
         elif item[key] is not False:
             raise ValueError("result_mismatch")
-    if candidate.get("label") != _HISTORY_LABEL:
-        raise ValueError("result_mismatch")
-    if "label" in result and result.get("label") != _HISTORY_LABEL:
-        raise ValueError("result_mismatch")
     if "label" not in item:
-        item["label"] = _HISTORY_LABEL
-    elif item.get("label") != _HISTORY_LABEL:
+        item["label"] = expected_label
+    elif item.get("label") != expected_label:
         raise ValueError("result_mismatch")
 
 
 def _explicit_history_conflict(record: object) -> bool:
-    """A present flag or label that is not the canonical reconstruction."""
+    """A present flag or label that is not the unverified fallback reconstruction."""
     if not isinstance(record, dict):
         return False
     if any(key in record and record.get(key) is not False for key in _HISTORY_BOOLS):
@@ -207,18 +236,14 @@ def reconcile_native_history_item(item: dict[str, Any], result: object) -> None:
     content or binary identity must match the history item.
     """
     if isinstance(result, dict):
-        candidate = result.get("candidate")
-        if (
-            _explicit_history_conflict(result)
-            or _explicit_history_conflict(candidate)
-            or _history_identity_conflict(item, result)
-        ):
+        if _history_identity_conflict(item, result):
             raise ValueError("result_mismatch")
-        if isinstance(candidate, dict) and candidate.get("label") == _HISTORY_LABEL and all(
-            result.get(key) is False and candidate.get(key) is False for key in _HISTORY_BOOLS
-        ) and ("label" not in result or result.get("label") == _HISTORY_LABEL):
+        if _canonical_relation_state(result) is not None:
             align_native_history_item(item, result)
             return
+        candidate = result.get("candidate")
+        if _explicit_history_conflict(result) or _explicit_history_conflict(candidate):
+            raise ValueError("result_mismatch")
     for key in _HISTORY_BOOLS:
         if isinstance(item, dict) and key in item and item[key] is not False:
             raise ValueError("result_mismatch")

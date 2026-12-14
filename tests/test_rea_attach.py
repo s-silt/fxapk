@@ -277,11 +277,23 @@ def test_rea_attach_digest_html_and_typed_load_keep_report_bytes(
     assert summary["closure_evaluated"] is False
     assert summary["identity"] == "declared"
     published = json.loads((out / "report.json").read_text(encoding="utf-8"))
-    assert _without_observations(published) == _without_observations(original)
     assert published["meta"]["closure"] == original["meta"]["closure"]
-    assert published["leads"] == original["leads"]
-    assert published["endpoints"] == original["endpoints"]
+    assert published["meta"]["custom_note"] == original["meta"]["custom_note"]
+    assert published["mystery_top"] == original["mystery_top"]
+    # Existing leads and endpoints stay intact while verified observations are promoted.
+    assert published["leads"][: len(original["leads"])] == original["leads"]
+    assert published["endpoints"][: len(original["endpoints"])] == original["endpoints"]
     entry = published["meta"]["web_observations"][0]
+    assert isinstance(entry.get("promoted_counts"), dict)
+    assert set(entry["promoted_counts"]) == {"endpoints", "leads", "config_leads", "findings"}
+    assert entry["promoted_counts"]["endpoints"] >= 1
+    promoted_eps = published["endpoints"][len(original["endpoints"]) :]
+    assert promoted_eps
+    assert all(
+        ev["source"] == "web-observation" and ev["scope"] == "case_evidence"
+        for ep in promoted_eps
+        for ev in ep.get("evidences", [])
+    )
     assert entry["source_sha256"] == raw_sha
     assert entry["provider"] == "rea"
     assert entry["coverage_status"] == "partial"
@@ -632,3 +644,50 @@ def test_attach_copies_dex_receipt_and_rejects_a_hash_mismatch(
         mod.attach(bundle, bad, rejected)
     assert str(raised.value) == "dex_receipt_mismatch"
     assert not rejected.exists()
+
+
+def test_attach_promotes_context_bound_domain_and_keeps_unbound_non_direct(
+    plugin_src: Path, tmp_path: Path
+) -> None:
+    bundle = tmp_path / "bundle-domain"
+    script_text = f'window.apiBase = "https://api.example.com/v1/init?auth={_TOKEN}";\n'
+    _rea_bundle(plugin_src, bundle, text=script_text)
+
+    report = tmp_path / "case.json"
+    _case(report)
+    context = tmp_path / "context.json"
+    _context(context)
+    mod = _attach_mod(plugin_src)
+
+    bound_out = tmp_path / "bound"
+    mod.attach(bundle, report, bound_out, context_record=context)
+    bound_payload = json.loads((bound_out / "report.json").read_text(encoding="utf-8"))
+    assert _TOKEN not in (bound_out / "report.json").read_text(encoding="utf-8")
+    assert _TOKEN not in (bound_out / "report.digest.json").read_text(encoding="utf-8")
+    assert _TOKEN not in (bound_out / "report.html").read_text(encoding="utf-8")
+    entry = bound_payload["meta"]["web_observations"][-1]
+    assert entry["promoted_counts"]["endpoints"] >= 1
+    domain_lead = next(
+        row for row in bound_payload["leads"]
+        if row.get("category") == "DOMAIN" and row.get("value") == "api.example.com"
+    )
+    assert domain_lead["advice"] == "建议调证"
+    assert domain_lead["base_advice"] == "建议调证"
+    assert all(
+        ref["source"] == "web-observation" and ref["scope"] == "case_evidence"
+        for ref in domain_lead["source_refs"]
+    )
+
+    # Without context binding, promoted leads stay non-direct external-web-observation (待核).
+    unbound_out = tmp_path / "unbound"
+    mod.attach(bundle, report, unbound_out)
+    unbound_payload = json.loads((unbound_out / "report.json").read_text(encoding="utf-8"))
+    unbound_lead = next(
+        row for row in unbound_payload["leads"]
+        if row.get("category") == "DOMAIN" and row.get("value") == "api.example.com"
+    )
+    assert unbound_lead["advice"] == "待核"
+    assert all(
+        ref["source"] == "external-web-observation" and ref["scope"] == "batch_reference"
+        for ref in unbound_lead["source_refs"]
+    )

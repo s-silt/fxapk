@@ -180,3 +180,118 @@ def test_discovered_production_enrichers_are_passive() -> None:
         if getattr(enricher, "active", False)
     ]
     assert active_names == [], f"unexpected active production enrichers: {active_names}"
+
+
+def test_analyze_web_enrich_option_profiles_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR-R3: analyze-web --enrich [all|attribution-only|offline] and conflict validation."""
+    _forbid_network(monkeypatch)
+
+    class _FakeOverseasEnricher(BaseEnricher):
+        name = "fake_overseas_ref"
+        applies_to = ["domain", "ip"]
+        phase = "overseas"
+        active = False
+
+        def __init__(self, seen: list[str]) -> None:
+            self._seen = seen
+
+        def enrich(self, ep: Endpoint) -> EnrichmentResult:
+            self._seen.append(ep.value)
+            return EnrichmentResult(provider=self.name, ok=True, data={"overseas_ref": "mocked"})
+
+    root = _make_web_evidence(tmp_path)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+
+    # 1) --enrich attribution-only runs attribution enricher and skips overseas phase.
+    attr_seen: list[str] = []
+    overseas_seen: list[str] = []
+    monkeypatch.setattr(
+        pipeline,
+        "discover_enrichers",
+        lambda: [_FakePassiveEnricher(attr_seen), _FakeOverseasEnricher(overseas_seen)],
+    )
+    out_attr = tmp_path / "out_attr"
+    res_attr = CliRunner().invoke(
+        cli.app,
+        [
+            "analyze-web",
+            str(root),
+            "--enrich",
+            "attribution-only",
+            "--out",
+            str(out_attr),
+            "--fmt",
+            "json",
+            "--origin",
+            "w2a-attr",
+        ],
+    )
+    assert res_attr.exit_code == 0, res_attr.output
+    assert DOC_HOST in attr_seen
+    assert overseas_seen == []
+
+    # 2) --enrich all runs both attribution and overseas phases.
+    attr_all: list[str] = []
+    overseas_all: list[str] = []
+    monkeypatch.setattr(
+        pipeline,
+        "discover_enrichers",
+        lambda: [_FakePassiveEnricher(attr_all), _FakeOverseasEnricher(overseas_all)],
+    )
+    out_all = tmp_path / "out_all"
+    res_all = CliRunner().invoke(
+        cli.app,
+        [
+            "analyze-web",
+            str(root),
+            "--enrich",
+            "all",
+            "--out",
+            str(out_all),
+            "--fmt",
+            "json",
+            "--origin",
+            "w2a-all",
+        ],
+    )
+    assert res_all.exit_code == 0, res_all.output
+    assert DOC_HOST in attr_all
+    assert DOC_HOST in overseas_all
+
+    # 3) --enrich offline disables enrichment.
+    attr_off: list[str] = []
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [_FakePassiveEnricher(attr_off)])
+    out_off = tmp_path / "out_enrich_off"
+    res_off = CliRunner().invoke(
+        cli.app,
+        [
+            "analyze-web",
+            str(root),
+            "--enrich",
+            "offline",
+            "--out",
+            str(out_off),
+            "--fmt",
+            "json",
+            "--origin",
+            "w2a-enrich-off",
+        ],
+    )
+    assert res_off.exit_code == 0, res_off.output
+    rep_off = json.loads((out_off / "w2a-enrich-off.json").read_text(encoding="utf-8"))
+    assert rep_off["meta"]["online"] is False
+    assert attr_off == []
+
+    # 4) Conflicting --offline --enrich all and invalid --enrich value fail closed with exit 2.
+    res_conflict = CliRunner().invoke(
+        cli.app,
+        ["analyze-web", str(root), "--offline", "--enrich", "all", "--out", str(tmp_path / "out_c")],
+    )
+    assert res_conflict.exit_code == 2
+    res_invalid = CliRunner().invoke(
+        cli.app,
+        ["analyze-web", str(root), "--enrich", "bogus", "--out", str(tmp_path / "out_inv")],
+    )
+    assert res_invalid.exit_code == 2

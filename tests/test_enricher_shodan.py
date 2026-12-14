@@ -456,3 +456,90 @@ def test_render_overseas_targets_empty_on_miss() -> None:
     # "查无记录"标记 / 非 dict → 不产证据行。
     assert forensic.render_overseas_targets({"note": "Shodan 库中无该主机记录", "source": "shodan"}) == []
     assert forensic.render_overseas_targets(None) == []
+
+
+def test_deep_enrich_auto_trigger_explicit_flag_and_two_phase_jurisdiction_gate(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from fxapk.core.enrichment import has_configured_deep_enrich_keys
+    from fxapk.core.models import ANALYSIS_MODE_AUTHORIZED_ACTIVE
+    from fxapk.core.registry import BaseEnricher
+
+    class _ZeroKeyCaseClose(BaseEnricher):
+        name = "ripestat_bgp"
+        applies_to = ["ip"]
+        phase = "attribution"
+        case_close_only = True
+        required_env: tuple[str, ...] = ()
+
+        def enrich(self, ep: Endpoint) -> EnrichmentResult:
+            return EnrichmentResult(provider=self.name, ok=True, data={"asn": "AS64500"})
+
+    class _DomesticAttr(BaseEnricher):
+        name = "asn"
+        applies_to = ["domain", "ip"]
+        phase = "attribution"
+        case_close_only = False
+
+        def enrich(self, ep: Endpoint) -> EnrichmentResult:
+            country = "CN" if "domestic" in ep.value else "US"
+            return EnrichmentResult(provider=self.name, ok=True, data={"country": country})
+
+    zero_key = _ZeroKeyCaseClose()
+    shodan = _CountingShodan()
+    # Zero-key case_close_only adapters MUST NOT trigger deep enrich.
+    assert has_configured_deep_enrich_keys([zero_key, shodan], env={}) is False
+    # Key-bearing case_close_only enricher with configured key DOES trigger deep enrich.
+    assert has_configured_deep_enrich_keys([zero_key, shodan], env={"FXAPK_SHODAN_KEY": "synthetic-key"}) is True
+
+    # Auto-enable when FXAPK_SHODAN_KEY is configured, preserving two-phase jurisdiction gating.
+    monkeypatch.setenv("FXAPK_SHODAN_KEY", "synthetic-key")
+    domestic_ep = Endpoint(value="domestic.example.test", kind="domain")
+    foreign_ep = Endpoint(value="foreign.example.test", kind="domain")
+    shodan_auto = _CountingShodan()
+    state = SimpleNamespace(
+        config=AnalysisConfig(online=True),
+        meta={},
+        endpoints=[domestic_ep, foreign_ep],
+        enricher_status=[],
+    )
+    monkeypatch.setattr(pipeline, "_enrichment_targets", lambda _eps: [domestic_ep, foreign_ep])
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [_DomesticAttr(), shodan_auto])
+    pipeline._stage_enrich(state)
+    assert shodan_auto.calls == ["foreign.example.test"]
+    assert domestic_ep.enrichment["source_status"]["shodan"] == {
+        "status": "skipped",
+        "reason": "jurisdiction_gate",
+    }
+
+    # Explicit deep_enrich=False suppresses Shodan even when key is configured.
+    shodan_off = _CountingShodan()
+    ep_off = Endpoint(value="foreign.example.test", kind="domain")
+    state_off = SimpleNamespace(
+        config=AnalysisConfig(online=True, deep_enrich=False),
+        meta={},
+        endpoints=[ep_off],
+        enricher_status=[],
+    )
+    monkeypatch.setattr(pipeline, "_enrichment_targets", lambda _eps: [ep_off])
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [shodan_off])
+    pipeline._stage_enrich(state_off)
+    assert shodan_off.calls == []
+    assert ep_off.enrichment["source_status"]["shodan"] == {
+        "status": "skipped",
+        "reason": "deferred_case_close",
+    }
+
+    # authorized-active mode auto-enables deep enrich when deep_enrich is None.
+    shodan_active = _CountingShodan()
+    ep_active = Endpoint(value="foreign.example.test", kind="domain")
+    state_active = SimpleNamespace(
+        config=AnalysisConfig(online=True, mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE),
+        meta={},
+        endpoints=[ep_active],
+        enricher_status=[],
+    )
+    monkeypatch.setattr(pipeline, "_enrichment_targets", lambda _eps: [ep_active])
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [shodan_active])
+    pipeline._stage_enrich(state_active)
+    assert shodan_active.calls == ["foreign.example.test"]

@@ -75,6 +75,8 @@ BUNDLE_FILES = (
     "dossier/provenance.json",
 )
 _RECIPE_FIELDS = frozenset({"schema_version", "binary_sha256", "evidence_sha256", "anchor", "ranges", "steps"})
+_OPTIONAL_RECIPE_FIELDS = frozenset({"relation_proof"})
+_RELATION_PROOF_FIELDS = frozenset({"xref_address", "xref_addresses", "file_offsets", "transform", "symbol"})
 _ANCHOR_FIELDS = frozenset({"operation", "query"})
 _RANGE_FIELDS = frozenset({"id", "offset", "length", "expected_hex"})
 _STEP_FIELDS = {
@@ -735,9 +737,44 @@ def _valid_ip(value: str) -> bool:
     return bool(addr.is_global) and str(addr) == value
 
 
-def _apply(body: bytes, recipe: dict[str, Any]) -> tuple[str, str]:
-    if set(recipe) != _RECIPE_FIELDS:
+def _validate_relation_proof(proof: object) -> dict[str, Any]:
+    if not isinstance(proof, dict) or not proof or not set(proof).issubset(_RELATION_PROOF_FIELDS):
         raise NativeError("invalid_recipe")
+    if "xref_address" in proof:
+        if not isinstance(proof["xref_address"], str) or not proof["xref_address"].strip():
+            raise NativeError("invalid_recipe")
+    if "xref_addresses" in proof:
+        addrs = proof["xref_addresses"]
+        if not isinstance(addrs, list) or not addrs or any(not isinstance(a, str) or not a.strip() for a in addrs):
+            raise NativeError("invalid_recipe")
+    if "file_offsets" in proof:
+        offsets = proof["file_offsets"]
+        if not isinstance(offsets, list) or not offsets or any(type(v) is not int or v < 0 for v in offsets):
+            raise NativeError("invalid_recipe")
+    if "symbol" in proof:
+        if not isinstance(proof["symbol"], str) or not proof["symbol"].strip():
+            raise NativeError("invalid_recipe")
+    if "transform" in proof:
+        transform = proof["transform"]
+        if isinstance(transform, str):
+            if not transform.strip():
+                raise NativeError("invalid_recipe")
+        elif isinstance(transform, dict):
+            if not set(transform).issubset({"op", "key"}) or not isinstance(transform.get("op"), str):
+                raise NativeError("invalid_recipe")
+            if "key" in transform:
+                _int(transform["key"], 0, 255)
+        else:
+            raise NativeError("invalid_recipe")
+    return proof
+
+
+def _apply(body: bytes, recipe: dict[str, Any]) -> tuple[str, str]:
+    keys = set(recipe)
+    if not _RECIPE_FIELDS.issubset(keys) or not keys.issubset(_RECIPE_FIELDS | _OPTIONAL_RECIPE_FIELDS):
+        raise NativeError("invalid_recipe")
+    if "relation_proof" in recipe:
+        _validate_relation_proof(recipe["relation_proof"])
     ranges = recipe.get("ranges")
     steps = recipe.get("steps")
     if not isinstance(ranges, list) or not isinstance(steps, list):
@@ -869,7 +906,192 @@ def _inspect_files(bundle: Path) -> dict[str, bytes]:
     return {name: _read_file(path, MAX_BINARY_BYTES if name == "binary.bin" else MAX_JSON_BYTES) for name, path in names.items()}
 
 
-def _recipe_for(bundle: Path, recipe_path: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
+def _dossier_references(envelope: dict[str, Any]) -> tuple[str, set[int], set[str], set[tuple[str, int]]]:
+    raw_data = envelope.get("data")
+    data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+    raw_res = data.get("raw_result")
+    raw_result: dict[str, Any] = raw_res if isinstance(raw_res, dict) else {}
+    raw_body = raw_result.get("value")
+    body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+    raw_norm = data.get("normalized_result")
+    normalized: dict[str, Any] = raw_norm if isinstance(raw_norm, dict) else {}
+    raw_pseudo = body.get("pseudocode")
+    pseudocode = raw_pseudo if isinstance(raw_pseudo, str) else ""
+    raw_asm = body.get("assembly")
+    assembly = [item for item in raw_asm if isinstance(item, str)] if isinstance(raw_asm, list) else []
+    dossier_text = (pseudocode + "\n" + "\n".join(assembly)).casefold()
+    offsets: set[int] = set()
+    addrs: set[str] = set()
+    pairs: set[tuple[str, int]] = set()
+    for container in (body, normalized):
+        for field in ("xrefs", "references", "data_refs", "address_mappings", "reads", "offsets"):
+            rows = container.get(field)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, int) and not isinstance(row, bool) and row >= 0:
+                    offsets.add(row)
+                elif isinstance(row, str) and row.strip():
+                    addrs.add(row.strip().casefold())
+                elif isinstance(row, dict):
+                    row_offsets: list[int] = []
+                    for ok in ("file_offset", "offset"):
+                        val = row.get(ok)
+                        if type(val) is int and val >= 0:
+                            offsets.add(val)
+                            row_offsets.append(val)
+                    row_addrs: list[str] = []
+                    for ak in ("address", "va", "target", "to", "from", "symbol", "name"):
+                        val = row.get(ak)
+                        if isinstance(val, str) and val.strip():
+                            folded = val.strip().casefold()
+                            addrs.add(folded)
+                            row_addrs.append(folded)
+                    for addr in row_addrs:
+                        for off in row_offsets:
+                            pairs.add((addr, off))
+    return dossier_text, offsets, addrs, pairs
+
+
+def _hex_mentioned(dossier_text: str, value: int) -> bool:
+    return bool(re.search(rf"(?<![0-9a-f])0x0*{value:x}(?![0-9a-f])", dossier_text))
+
+
+def _verify_dossier_relation(envelope: dict[str, Any], recipe: dict[str, Any]) -> tuple[bool, bool]:
+    """Deterministically verify whether the Ghidra function dossier corroborates the recipe."""
+    dossier_text, structured_offsets, structured_addrs, structured_pairs = _dossier_references(envelope)
+    range_offsets = [int(item["offset"]) for item in recipe["ranges"]]
+    if not range_offsets:
+        return False, False
+
+    def _offset_corroborated(off: int) -> bool:
+        if off in structured_offsets:
+            return True
+        return off > 0 and _hex_mentioned(dossier_text, off)
+
+    all_offsets_structured = all(off in structured_offsets for off in range_offsets)
+    all_offsets_corroborated = all(_offset_corroborated(off) for off in range_offsets)
+    if not all_offsets_corroborated:
+        return False, False
+
+    xor_keys = [int(step["key"]) for step in recipe["steps"] if step.get("op") == "xor-byte"]
+    if xor_keys:
+        has_xor_op = bool(re.search(r"\b(?:xor|eor|pxor)\b|\^", dossier_text))
+        keys_ok = all(
+            _hex_mentioned(dossier_text, key)
+            or (key >= 10 and bool(re.search(rf"(?<![0-9a-fx]){key}(?![0-9a-f])", dossier_text)))
+            for key in xor_keys
+        )
+        transform_ok = has_xor_op and keys_ok
+    else:
+        transform_ok = all_offsets_structured or bool(
+            re.search(r"\b(?:ldr|lea|mov|adr|adrp|memcpy|strcpy|inet_ntoa|inet_ntop)\b|\[|->|\*", dossier_text)
+        )
+    if not transform_ok:
+        return False, False
+
+    proof = recipe.get("relation_proof")
+    proof_verified = False
+    if isinstance(proof, dict):
+        proof_addrs: list[str] = []
+        if isinstance(proof.get("xref_address"), str):
+            proof_addrs.append(proof["xref_address"].strip().casefold())
+        if isinstance(proof.get("xref_addresses"), list):
+            proof_addrs.extend(a.strip().casefold() for a in proof["xref_addresses"] if isinstance(a, str))
+        if proof_addrs and not all(addr in structured_addrs or addr in dossier_text for addr in proof_addrs):
+            return False, False
+        if "file_offsets" in proof:
+            declared_offsets = {int(v) for v in proof["file_offsets"]}
+            if not set(range_offsets).issubset(declared_offsets):
+                return False, False
+            if not all(_offset_corroborated(off) for off in declared_offsets):
+                return False, False
+            if proof_addrs and structured_pairs:
+                if not any((addr, off) in structured_pairs for addr in proof_addrs for off in range_offsets):
+                    return False, False
+        if isinstance(proof.get("symbol"), str):
+            sym = proof["symbol"].strip().casefold()
+            if sym not in structured_addrs and sym not in dossier_text:
+                return False, False
+        if "transform" in proof:
+            tr = proof["transform"]
+            if isinstance(tr, str):
+                tr_op = tr.strip().casefold()
+                recipe_ops = {str(step.get("op", "")).casefold() for step in recipe["steps"]}
+                if tr_op not in recipe_ops and not (tr_op == "xor" and "xor-byte" in recipe_ops):
+                    return False, False
+            elif isinstance(tr, dict):
+                tr_op = str(tr.get("op", "")).casefold()
+                if tr_op == "xor-byte" and "key" in tr:
+                    if int(tr["key"]) not in xor_keys:
+                        return False, False
+        proof_verified = True
+
+    return True, (all_offsets_structured or proof_verified)
+
+
+def _expected_recovery(
+    envelope: dict[str, Any],
+    *,
+    binary_sha: str,
+    evidence_sha: str,
+    recipe_sha: str,
+    recipe: dict[str, Any],
+    kind: str,
+    value: str,
+) -> dict[str, Any]:
+    relation_verified, strong_xref_proof = _verify_dossier_relation(envelope, recipe)
+    if relation_verified:
+        from fxapk.core.infra import ADVICE_INVESTIGATE, classify_domain, classify_ip
+
+        advice, _reason = classify_domain(value) if kind == "domain" else classify_ip(value)
+        confidence = "HIGH" if (advice == ADVICE_INVESTIGATE and strong_xref_proof) else "MEDIUM"
+        label = "verified_static_recovery"
+        source = "native"
+        gaps = [
+            "runtime_observed_false",
+            "closure_not_evaluated",
+        ]
+    else:
+        advice = "待核"
+        confidence = "LOW"
+        label = "analyst_reconstruction"
+        source = "derived-native"
+        gaps = [
+            "byte_transform_only",
+            "relation_verified_false",
+            "runtime_observed_false",
+            "closure_not_evaluated",
+        ]
+    candidate = {
+        "label": label,
+        "kind": kind,
+        "value": value,
+        "confidence": confidence,
+        "advice": advice,
+        "source": source,
+        "relation_verified": relation_verified,
+        "runtime_observed": False,
+        "closure_evaluated": False,
+    }
+    digest = _content_digest(binary_sha, evidence_sha, recipe_sha, kind, value, recipe["anchor"]["query"])
+    return {
+        "schema_version": "fxapk-native-recovery/1",
+        "candidate": candidate,
+        "binary_sha256": binary_sha,
+        "evidence_sha256": evidence_sha,
+        "recipe_sha256": recipe_sha,
+        "anchor": recipe["anchor"],
+        "relation_verified": relation_verified,
+        "runtime_observed": False,
+        "closure_evaluated": False,
+        "verified_ranges": recipe["ranges"],
+        "gaps": gaps,
+        "content_digest": digest,
+    }
+
+
+def _recipe_for(bundle: Path, recipe_path: Path) -> tuple[dict[str, Any], dict[str, bytes], dict[str, Any]]:
     files = _inspect_files(bundle)
     manifest = _loads(files["dossier/inspect-manifest.json"])
     if not isinstance(manifest, dict) or manifest.get("schema_version") != "fxapk-native-inspect/1":
@@ -884,7 +1106,7 @@ def _recipe_for(bundle: Path, recipe_path: Path) -> tuple[dict[str, Any], dict[s
         raise NativeError("bundle_hash_mismatch")
     if _sha(files["dossier/stderr.bin"]) != manifest.get("stderr_sha256"):
         raise NativeError("bundle_hash_mismatch")
-    _envelope(
+    envelope = _envelope(
         stdout,
         binary_sha=binary_sha,
         provider=str(manifest.get("provider")),
@@ -905,48 +1127,27 @@ def _recipe_for(bundle: Path, recipe_path: Path) -> tuple[dict[str, Any], dict[s
     if recipe.get("evidence_sha256") != evidence_sha:
         raise NativeError("evidence_sha256_mismatch")
     files["recipe.json"] = recipe_bytes
-    return recipe, files
+    return recipe, files, envelope
 
 
 def recover(bundle: Path, recipe_path: Path, out: Path) -> dict[str, Any]:
-    """Recompute a declared transform. Byte match is not semantic linkage."""
-    recipe, files = _recipe_for(bundle, recipe_path)
+    """Recompute a declared transform and deterministically verify dossier relation."""
+    recipe, files, envelope = _recipe_for(bundle, recipe_path)
     kind, value = _apply(files["binary.bin"], recipe)
     recipe_bytes = files["recipe.json"]
     binary_sha = _sha(files["binary.bin"])
     evidence_sha = _sha(files["dossier/stdout.bin"])
     recipe_sha = _sha(recipe_bytes)
-    candidate = {
-        "label": "analyst_reconstruction",
-        "kind": kind,
-        "value": value,
-        "confidence": "LOW",
-        "advice": "待核",
-        "source": "derived-native",
-        "relation_verified": False,
-        "runtime_observed": False,
-        "closure_evaluated": False,
-    }
-    result = {
-        "schema_version": "fxapk-native-recovery/1",
-        "candidate": candidate,
-        "binary_sha256": binary_sha,
-        "evidence_sha256": evidence_sha,
-        "recipe_sha256": recipe_sha,
-        "anchor": recipe["anchor"],
-        "relation_verified": False,
-        "runtime_observed": False,
-        "closure_evaluated": False,
-        "verified_ranges": recipe["ranges"],
-        "gaps": [
-            "byte_transform_only",
-            "relation_verified_false",
-            "runtime_observed_false",
-            "closure_not_evaluated",
-        ],
-    }
-    digest = _content_digest(binary_sha, evidence_sha, recipe_sha, kind, value, recipe["anchor"]["query"])
-    result["content_digest"] = digest
+    result = _expected_recovery(
+        envelope,
+        binary_sha=binary_sha,
+        evidence_sha=evidence_sha,
+        recipe_sha=recipe_sha,
+        recipe=recipe,
+        kind=kind,
+        value=value,
+    )
+    digest = str(result["content_digest"])
     files["result.json"] = (json.dumps(result, indent=2) + "\n").encode()
     listing = {name: {"sha256": _sha(files[name]), "size": len(files[name])} for name in BUNDLE_FILES}
     recovery_manifest = {
@@ -966,7 +1167,7 @@ def recover(bundle: Path, recipe_path: Path, out: Path) -> dict[str, Any]:
         "content_digest": digest,
         "candidate_sha256": _sha(value.encode()),
         "kind": kind,
-        "relation_verified": False,
+        "relation_verified": bool(result["relation_verified"]),
         "runtime_observed": False,
         "closure_evaluated": False,
     }
@@ -1044,31 +1245,21 @@ def _load_recovery(bundle: Path) -> tuple[dict[str, Any], dict[str, bytes]]:
         or result.get("anchor") != anchor
     ):
         raise NativeError("function_dossier_mismatch")
-    _envelope(loaded["dossier/stdout.bin"], binary_sha=binary_sha, provider=provider, operation="function", query=query)
+    envelope = _envelope(
+        loaded["dossier/stdout.bin"], binary_sha=binary_sha, provider=provider, operation="function", query=query
+    )
     kind, value = _apply(loaded["binary.bin"], recipe)
-    digest = _content_digest(binary_sha, evidence_sha, recipe_sha, kind, value, query)
-    if result.get("content_digest") != digest or manifest.get("content_digest") != digest:
-        raise NativeError("result_mismatch")
-    if result.get("recipe_sha256") != recipe_sha:
-        raise NativeError("result_mismatch")
-    if result.get("verified_ranges") != recipe.get("ranges"):
-        raise NativeError("result_mismatch")
-    candidate = result.get("candidate")
-    if not isinstance(candidate, dict) or candidate.get("kind") != kind or candidate.get("value") != value:
-        raise NativeError("result_mismatch")
-    if candidate.get("label") != "analyst_reconstruction":
-        raise NativeError("result_mismatch")
-    if "label" in result and result.get("label") != "analyst_reconstruction":
-        raise NativeError("result_mismatch")
-    if result.get("relation_verified") is not False or candidate.get("relation_verified") is not False:
-        raise NativeError("result_mismatch")
-    if result.get("runtime_observed") is not False or candidate.get("runtime_observed") is not False:
-        raise NativeError("result_mismatch")
-    if candidate.get("closure_evaluated") is not False or result.get("closure_evaluated") is not False:
-        raise NativeError("result_mismatch")
-    if candidate.get("confidence") != "LOW" or candidate.get("advice") != "待核":
-        raise NativeError("result_mismatch")
-    if candidate.get("source") != "derived-native":
+    expected = _expected_recovery(
+        envelope,
+        binary_sha=binary_sha,
+        evidence_sha=evidence_sha,
+        recipe_sha=recipe_sha,
+        recipe=recipe,
+        kind=kind,
+        value=value,
+    )
+    digest = str(expected["content_digest"])
+    if manifest.get("content_digest") != digest or result != expected:
         raise NativeError("result_mismatch")
     loaded["content_digest"] = digest.encode()
     return result, loaded
@@ -1302,12 +1493,14 @@ def _bind_extract(
     raise NativeError("sample_binding_mismatch")
 
 
-def _history_flags(report: dict[str, Any]) -> None:
-    """Reject history flags that contradict the immutable false recovery result.
+def _history_flags(report: dict[str, Any], verified_results: dict[str, dict[str, Any]] | None = None) -> None:
+    """Reconcile history flags against each verified recovery ``result.json``.
 
     Missing flags are filled only on this in-memory copy. The caller writes a new
     directory and does not rewrite the input report.
     """
+    from fxapk.core.native_handoff import reconcile_native_history_item
+
     meta = report.get("meta")
     if not isinstance(meta, dict):
         return
@@ -1317,15 +1510,116 @@ def _history_flags(report: dict[str, Any]) -> None:
     for item in history:
         if not isinstance(item, dict):
             continue
-        for key in ("relation_verified", "runtime_observed", "closure_evaluated"):
-            if key not in item:
-                item[key] = False
-            elif item[key] is not False:
-                raise NativeError("result_mismatch")
-        if "label" not in item:
-            item["label"] = "analyst_reconstruction"
-        elif item.get("label") != "analyst_reconstruction":
-            raise NativeError("result_mismatch")
+        digest = item.get("content_digest")
+        verified = verified_results.get(digest) if (verified_results and isinstance(digest, str)) else None
+        try:
+            if verified is not None:
+                reconcile_native_history_item(item, verified)
+            else:
+                for key in ("runtime_observed", "closure_evaluated"):
+                    if key in item and item[key] is not False:
+                        raise ValueError("result_mismatch")
+                if "relation_verified" in item and type(item["relation_verified"]) is not bool:
+                    raise ValueError("result_mismatch")
+                if "label" in item and item.get("label") not in {"analyst_reconstruction", "verified_static_recovery"}:
+                    raise ValueError("result_mismatch")
+        except ValueError:
+            raise NativeError("result_mismatch") from None
+
+
+def _merge_repack_quarantine(meta: dict[str, Any], quarantined: list[str]) -> None:
+    if not quarantined:
+        return
+    from fxapk.core.leads import _VERDICT_REPACK_SUSPECTED
+
+    blob = meta.get("repack_quarantine")
+    if not isinstance(blob, dict):
+        blob = {"reason": _VERDICT_REPACK_SUSPECTED, "count": 0, "values": []}
+        meta["repack_quarantine"] = blob
+    existing = [v for v in (blob.get("values") or []) if isinstance(v, str)]
+    merged = list(dict.fromkeys([*existing, *quarantined]))
+    blob["reason"] = str(blob.get("reason") or _VERDICT_REPACK_SUSPECTED)
+    blob["values"] = merged
+    blob["count"] = len(merged)
+
+
+def _build_verified_native_lead(
+    candidate: dict[str, Any],
+    evidence: dict[str, Any],
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    from fxapk.core.leads import _apply_default_advice, apply_repack_quarantine, build_endpoint_leads
+    from fxapk.core.models import Confidence, Endpoint, Evidence, EvidenceScope, seal_base_advice
+    from fxapk.report.json import _to_jsonable
+
+    ev_obj = Evidence(
+        source="native",
+        location=str(evidence["location"]),
+        snippet=str(evidence["snippet"]),
+        scope=EvidenceScope.CASE_EVIDENCE,
+    )
+    ep_obj = Endpoint(
+        value=str(candidate["value"]),
+        kind=str(candidate["kind"]),
+        evidences=[ev_obj],
+        enrichment={},
+    )
+    new_leads = build_endpoint_leads([ep_obj], online=False)
+    _apply_default_advice(new_leads)
+    seal_base_advice(new_leads)
+    quarantined = apply_repack_quarantine(new_leads, meta, endpoints=[ep_obj])
+    _merge_repack_quarantine(meta, quarantined)
+    if new_leads:
+        lead = new_leads[0]
+        if str(candidate.get("confidence", "")).upper() == "HIGH" and lead.advice == "建议调证":
+            lead.confidence = Confidence.HIGH
+        elif lead.confidence == Confidence.LOW:
+            lead.confidence = Confidence.MEDIUM
+        suffix = "verified_static_recovery; relation_verified=true; runtime_observed=false; closure_evaluated=false"
+        lead.notes = f"{lead.notes} | {suffix}".strip(" |") if lead.notes else suffix
+        serialized = _to_jsonable(lead)
+        if isinstance(serialized, dict):
+            return serialized
+    return {
+        "category": str(candidate["kind"]).upper(),
+        "value": candidate["value"],
+        "confidence": str(candidate.get("confidence") or "MEDIUM"),
+        "advice": str(candidate.get("advice") or "待核"),
+        "base_advice": str(candidate.get("advice") or "待核"),
+        "notes": "verified_static_recovery; relation_verified=true; runtime_observed=false; closure_evaluated=false",
+        "source_refs": [evidence],
+        "evidence_to_obtain": ["核对 native 函数交叉引用与字节变换；运行时未观察"],
+    }
+
+
+def _read_history_with_results(report_path: Path, report: dict[str, Any]) -> tuple[list[tuple[str, bytes]], dict[str, dict[str, Any]]]:
+    groups = _history_groups(report)
+    copied: list[tuple[str, bytes]] = []
+    results: dict[str, dict[str, Any]] = {}
+    total = 0
+    for digest, group in groups.items():
+        root = report_path.parent / "native_recovery" / digest
+        blob_map: dict[str, bytes] = {}
+        for name, relative, claimed, size in group["names"]:
+            blob = _read_file(report_path.parent / relative, MAX_BINARY_BYTES if name == "binary.bin" else MAX_JSON_BYTES)
+            if _sha(blob) != claimed or len(blob) != size:
+                raise NativeError("history_snapshot_mismatch")
+            total += len(blob)
+            if total > MAX_HISTORY_BYTES:
+                raise NativeError("oversize")
+            blob_map[name] = blob
+            copied.append((relative, blob))
+        if _sha(blob_map["binary.bin"]) != group["binary_sha256"]:
+            raise NativeError("history_snapshot_mismatch")
+        if _bind(report, group["binary_sha256"]) != group["binding"]:
+            raise NativeError("history_snapshot_mismatch")
+        result, loaded = _load_recovery(root)
+        if result.get("content_digest") != digest or loaded["manifest.json"] != blob_map["manifest.json"]:
+            raise NativeError("history_snapshot_mismatch")
+        if result.get("binary_sha256") != group["binary_sha256"]:
+            raise NativeError("history_snapshot_mismatch")
+        results[digest] = result
+    return copied, results
 
 
 def attach(bundle: Path, report_path: Path, out: Path) -> dict[str, Any]:
@@ -1339,7 +1633,8 @@ def attach(bundle: Path, report_path: Path, out: Path) -> dict[str, Any]:
     _history_flags(report)
     binary_sha = _sha(loaded["binary.bin"])
     bound = _bind(report, binary_sha)
-    prior_files = _read_history(report_path, report)
+    prior_files, prior_results = _read_history_with_results(report_path, report)
+    _history_flags(report, prior_results)
     snapshots = _snapshot_chain(report_path, report)
     meta = report["meta"]
     history = meta.get("native_recovery")
@@ -1355,8 +1650,9 @@ def attach(bundle: Path, report_path: Path, out: Path) -> dict[str, Any]:
     candidate = result["candidate"]
     if not isinstance(candidate, dict) or not isinstance(candidate.get("value"), str):
         raise NativeError("result_mismatch")
+    relation_verified = bool(result.get("relation_verified"))
     evidence = {
-        "source": "derived-native",
+        "source": "native" if relation_verified else "derived-native",
         "location": f"native-recovery:{binary_sha[:12]}",
         "snippet": candidate["value"],
         "scope": "case_evidence",
@@ -1406,18 +1702,21 @@ def attach(bundle: Path, report_path: Path, out: Path) -> dict[str, Any]:
             None,
         )
         if lead is None:
-            leads.append(
-                {
-                    "category": str(candidate["kind"]).upper(),
-                    "value": candidate["value"],
-                    "confidence": "LOW",
-                    "advice": "待核",
-                    "base_advice": "待核",
-                    "notes": "analyst_reconstruction; relation_verified=false; runtime_observed=false; closure_evaluated=false",
-                    "source_refs": [evidence],
-                    "evidence_to_obtain": ["核对 native 字节变换与函数锚点；运行时未观察"],
-                }
-            )
+            if relation_verified:
+                leads.append(_build_verified_native_lead(candidate, evidence, meta))
+            else:
+                leads.append(
+                    {
+                        "category": str(candidate["kind"]).upper(),
+                        "value": candidate["value"],
+                        "confidence": "LOW",
+                        "advice": "待核",
+                        "base_advice": "待核",
+                        "notes": "analyst_reconstruction; relation_verified=false; runtime_observed=false; closure_evaluated=false",
+                        "source_refs": [evidence],
+                        "evidence_to_obtain": ["核对 native 字节变换与函数锚点；运行时未观察"],
+                    }
+                )
         else:
             refs = lead.get("source_refs")
             if refs is None:
@@ -1439,8 +1738,8 @@ def attach(bundle: Path, report_path: Path, out: Path) -> dict[str, Any]:
                 "content_digest": digest,
                 "binary_sha256": binary_sha,
                 "binding": bound,
-                "label": "analyst_reconstruction",
-                "relation_verified": False,
+                "label": str(candidate["label"]),
+                "relation_verified": relation_verified,
                 "runtime_observed": False,
                 "closure_evaluated": False,
                 "files": relative_files,
@@ -1480,6 +1779,7 @@ def attach(bundle: Path, report_path: Path, out: Path) -> dict[str, Any]:
         "status": "ok",
         "content_digest": digest,
         "history_count": len(history),
+        "relation_verified": relation_verified,
         "closure_evaluated": False,
         "candidate_sha256": _sha(str(candidate["value"]).encode()),
     }

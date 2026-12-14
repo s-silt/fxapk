@@ -81,6 +81,7 @@ from fxapk.core.enrichment import (
     _provider_configured,
     _run_enrichment,  # noqa: F401 - compatibility re-export
     enrich_selected_targets,
+    has_configured_deep_enrich_keys,
     mark_admission_excluded,
     mark_enrichment_skipped,
     mark_enrichment_unexecuted,
@@ -767,7 +768,8 @@ def _stage_enrich(state: _PipelineState) -> None:
             == "allowed"
         )
     )
-    if not config.online:
+    enrich_profile = str(getattr(config, "enrich_profile", "all") or "all").strip().lower()
+    if not config.online or enrich_profile == "offline":
         from fxapk.enrichers.bgp_topology import attach_offline_snapshot_review
 
         attach_offline_snapshot_review(
@@ -796,14 +798,37 @@ def _stage_enrich(state: _PipelineState) -> None:
         return
 
     all_discovered = list(discover_enrichers())
+    mode = getattr(config, "mode", ANALYSIS_MODE_PASSIVE)
+    deep_enrich_cfg = getattr(config, "deep_enrich", None)
+    if deep_enrich_cfg is True:
+        use_deep_enrich = True
+    elif deep_enrich_cfg is False:
+        use_deep_enrich = False
+    else:
+        use_deep_enrich = (
+            mode == ANALYSIS_MODE_AUTHORIZED_ACTIVE
+            or has_configured_deep_enrich_keys(all_discovered)
+        )
+    allowed_phases: frozenset[str] | None = (
+        frozenset({"attribution"}) if enrich_profile == "attribution-only" else None
+    )
+
+    def _phase_allowed(enricher: object) -> bool:
+        if allowed_phases is None:
+            return True
+        return (getattr(enricher, "phase", "attribution") or "attribution") in allowed_phases
+
     discovered = [
         enricher
         for enricher in all_discovered
-        if not getattr(enricher, "case_close_only", False)
+        if (use_deep_enrich or not getattr(enricher, "case_close_only", False))
+        and _phase_allowed(enricher)
     ]
-    case_close_only = [
-        enricher for enricher in all_discovered if getattr(enricher, "case_close_only", False)
-    ]
+    case_close_only = (
+        []
+        if use_deep_enrich
+        else [enricher for enricher in all_discovered if getattr(enricher, "case_close_only", False)]
+    )
     excluded_endpoints = [
         endpoint
         for endpoint in state.endpoints
@@ -819,7 +844,6 @@ def _stage_enrich(state: _PipelineState) -> None:
         )
     ]
     mark_admission_excluded(excluded_endpoints, discovered)
-    mode = getattr(config, "mode", ANALYSIS_MODE_PASSIVE)
     static_ip_targets = [
         endpoint
         for endpoint in targets
@@ -974,8 +998,10 @@ def _stage_enrich(state: _PipelineState) -> None:
         targets,
         all_discovered,
         mode=mode,
-        include_case_close=False,
+        include_case_close=use_deep_enrich,
         provider_limits=DEFAULT_ANALYZE_PROVIDER_LIMITS,
+        two_phase=True,
+        phases=allowed_phases,
     )
     meta["enriched_target_count"] = len(targets)
     skipped_by_reason, provider_deferred = _enrichment_reason_counts(state.endpoints)
@@ -1064,7 +1090,7 @@ def _stage_build_leads(state: _PipelineState) -> None:
     seal_base_advice(state.leads)
     # 正版重打包件的端点属被仿冒厂商，不能进调证出口。必须在 advice 定型之后立刻做——
     # 下游的 closure 目标选择 / letters / ioc / HTML 红标区块全以 advice 为闸门。
-    quarantined = apply_repack_quarantine(state.leads, state.meta)
+    quarantined = apply_repack_quarantine(state.leads, state.meta, endpoints=state.endpoints)
     if quarantined:
         state.meta["repack_quarantine"] = {
             "reason": _VERDICT_REPACK_SUSPECTED,
@@ -1320,7 +1346,7 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
     _apply_default_advice(report.leads)
     clamp_web_only_leads(report.leads)
     seal_base_advice(report.leads)
-    quarantined = apply_repack_quarantine(report.leads, meta)
+    quarantined = apply_repack_quarantine(report.leads, meta, endpoints=report.endpoints)
     if quarantined:
         meta["repack_quarantine"] = {
             "reason": _VERDICT_REPACK_SUSPECTED,

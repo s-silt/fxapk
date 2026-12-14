@@ -435,6 +435,18 @@ if mode == "disabled":
     assert "fxapk_ebpf" not in sys.modules
     assert "fxapk_ebpf.uprobe_offset_locator" not in sys.modules
     print("disabled_ok")
+elif mode == "flag_disabled":
+    sys.argv = ["fxapk", "--disable-ebpf", "ebpf", "--help"]
+    rc = 0
+    try:
+        cli.main()
+    except SystemExit as exc:
+        rc = 0 if exc.code is None else int(exc.code)
+    assert rc == 2, f"expected exit 2 when flag-disabled, got {rc}"
+    assert loaded == [], f"flag-disabled plugin must not load: {loaded}"
+    assert "fxapk_ebpf" not in sys.modules
+    assert "fxapk_ebpf.uprobe_offset_locator" not in sys.modules
+    print("flag_disabled_ok")
 elif mode == "enabled_help":
     sys.argv = ["fxapk", "ebpf", "--help"]
     rc = 0
@@ -459,24 +471,10 @@ elif mode == "enabled_help":
     base_env["PYTHONNOUSERSITE"] = "1"
     base_env["NO_COLOR"] = "1"
 
-    off_proc = subprocess.run(
-        [sys.executable, "-B", "-c", probe_script, str(ROOT), str(PLUGIN_SRC), "disabled"],
-        cwd=tmp_path,
-        env=base_env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-    )
-    assert off_proc.returncode == 0, off_proc.stderr
-    assert "disabled_ok" in off_proc.stdout
-    assert "No such command 'ebpf'" in off_proc.stderr
-
-    on_env = {**base_env, "FXAPK_ENABLE_EBPF": "1"}
     on_proc = subprocess.run(
         [sys.executable, "-B", "-c", probe_script, str(ROOT), str(PLUGIN_SRC), "enabled_help"],
         cwd=tmp_path,
-        env=on_env,
+        env=base_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -487,10 +485,50 @@ elif mode == "enabled_help":
     assert "locate-offsets" in on_proc.stdout
     assert "capabilities" in on_proc.stdout
 
+    for off_env in ({**base_env, "FXAPK_DISABLE_EBPF": "1"}, {**base_env, "FXAPK_ENABLE_EBPF": "0"}):
+        off_proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe_script, str(ROOT), str(PLUGIN_SRC), "disabled"],
+            cwd=tmp_path,
+            env=off_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+        assert off_proc.returncode == 0, off_proc.stderr
+        assert "disabled_ok" in off_proc.stdout
+        assert "No such command 'ebpf'" in off_proc.stderr
 
-@pytest.mark.parametrize("optin", [None, "0", "true", "1"])
-def test_selfcheck_reports_ebpf_disabled_by_default_and_ok_only_on_exact_1(
-    monkeypatch: pytest.MonkeyPatch, optin: str | None,
+    flag_proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe_script, str(ROOT), str(PLUGIN_SRC), "flag_disabled"],
+        cwd=tmp_path,
+        env=base_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert flag_proc.returncode == 0, flag_proc.stderr
+    assert "flag_disabled_ok" in flag_proc.stdout
+    assert "No such command 'ebpf'" in flag_proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("disable_val", "enable_val", "expect_ok"),
+    [
+        (None, None, True),
+        (None, "1", True),
+        (None, "true", True),
+        (None, "0", False),
+        ("1", None, False),
+        ("1", "1", False),
+    ],
+)
+def test_selfcheck_reports_ebpf_ok_by_default_and_disabled_on_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    disable_val: str | None,
+    enable_val: str | None,
+    expect_ok: bool,
 ) -> None:
     def fail_load() -> None:
         raise AssertionError("selfcheck static inventory must never import plugin runtime")
@@ -506,20 +544,22 @@ def test_selfcheck_reports_ebpf_disabled_by_default_and_ok_only_on_exact_1(
         "name": "version", "category": "core", "status": "ok", "detail": "ok", "fix": "",
     })
     monkeypatch.setattr("fxapk.selfcheck.build_credential_components", lambda: [])
-    if optin is None:
-        monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
-    else:
-        monkeypatch.setenv("FXAPK_ENABLE_EBPF", optin)
+    monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
+    monkeypatch.delenv("FXAPK_DISABLE_EBPF", raising=False)
+    if disable_val is not None:
+        monkeypatch.setenv("FXAPK_DISABLE_EBPF", disable_val)
+    if enable_val is not None:
+        monkeypatch.setenv("FXAPK_ENABLE_EBPF", enable_val)
 
     res = run_selfcheck(online=False, probe_network=False, _static_inventory=True)
     ebpf_row = next(c for c in res["components"] if c["name"] == "plugin:ebpf")
-    if optin == "1":
+    if expect_ok:
         assert ebpf_row["status"] == "ok"
         assert ebpf_row["fix"] == ""
     else:
         assert ebpf_row["status"] == "disabled"
-        assert ebpf_row["detail"] == "ebpf_opt_in_required"
-        assert "FXAPK_ENABLE_EBPF=1" in ebpf_row["fix"]
+        assert ebpf_row["detail"] == "ebpf_disabled"
+        assert "FXAPK_DISABLE_EBPF=1" in ebpf_row["fix"]
         assert "不代表授权真机挂载" in ebpf_row["fix"]
 
 

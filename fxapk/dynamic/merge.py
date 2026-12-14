@@ -531,7 +531,7 @@ def _quarantine_leads(report: Report, leads: list) -> None:
     审计块的 ``values`` 是闭环兜底门放行的**唯一凭据**（见 ``closure.targets``），所以每一条
     被隔离的值都必须记进去，不能只记个数。
     """
-    quarantined = pipeline.apply_repack_quarantine(leads, report.meta)
+    quarantined = pipeline.apply_repack_quarantine(leads, report.meta, endpoints=report.endpoints)
     if not quarantined:
         return
     blob = report.meta.setdefault(

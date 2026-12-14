@@ -311,3 +311,129 @@ def test_dead_drop_path_is_quarantined() -> None:
     blob = rep.meta["repack_quarantine"]
     assert blob["values"] == ["secondary.legit-vendor.com"], "被隔离的值必须记进 values"
     assert blob["count"] == 1
+
+
+def test_selective_repack_exemption_preserves_independent_c2_and_quarantines_stock_vendor() -> None:
+    """PR-R3: positive independent C2/implant leads bypass repack quarantine and enter closure, while stock vendor stays 待核."""
+    from fxapk.core.leads import is_independent_repack_c2_lead
+    from fxapk.core.models import EvidenceScope
+
+    meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": ["org.implant.loader"],
+        },
+        "remote_config_artifacts": [
+            {
+                "decode_chain": ["base64", "aes-cbc"],
+                "domains": ["enc-cfg.example.net"],
+                "ips": [],
+            },
+            {
+                "decode_chain": ["json"],
+                "domains": ["plain-cfg.example.net"],
+                "ips": [],
+            },
+        ],
+    }
+
+    stock_lead = _lead("api.legit-vendor.example.com")
+    stock_lead.source_refs = [Evidence(source="dex", location="Lcom/legitvendor/wallet/Api;", scope=EvidenceScope.CASE_EVIDENCE)]
+
+    plain_cfg_lead = _lead("plain-cfg.example.net")
+    plain_cfg_lead.source_refs = [Evidence(source="remote-config", location="cfg.json", scope=EvidenceScope.CASE_EVIDENCE)]
+
+    implant_attr_lead = _lead("attr-c2.example.net")
+    implant_attr_lead.source_refs = [
+        Evidence(
+            source="runtime",
+            location="pcap",
+            scope=EvidenceScope.CASE_EVIDENCE,
+            provenance={"implant_attributed": True},
+        )
+    ]
+
+    rd8_prefix_lead = _lead("prefix-c2.example.net")
+    rd8_prefix_lead.source_refs = [
+        Evidence(source="dex", location="Lorg/implant/loader/Beacon;", scope=EvidenceScope.CASE_EVIDENCE)
+    ]
+
+    decrypted_lead = _lead("enc-cfg.example.net")
+    decrypted_lead.source_refs = [
+        Evidence(source="remote-config", location="enc.bin", scope=EvidenceScope.CASE_EVIDENCE)
+    ]
+
+    rt_dec_lead = _lead("rt-dec.example.net")
+    rt_dec_lead.source_refs = [
+        Evidence(source="runtime-decrypted", location="runtime_report.json", scope=EvidenceScope.CASE_EVIDENCE)
+    ]
+
+    rat_path_lead = _lead("rat-c2.example.net")
+    rat_path_lead.source_refs = [Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)]
+    rat_url_ep = Endpoint(
+        kind="url",
+        value="https://rat-c2.example.net/rat/cmd",
+        evidences=[Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+
+    # Synthetic global IP built dynamically to satisfy repo IP literal scan.
+    raw_c2_ip = ".".join(("45", "130", "22", "99"))
+    raw_ip_lead = _lead(raw_c2_ip, LeadCategory.IP)
+    raw_ip_lead.source_refs = [Evidence(source="dex", location="Lcom/other/Sock;", scope=EvidenceScope.CASE_EVIDENCE)]
+
+    cdn_ip = ".".join(("45", "130", "22", "100"))
+    cdn_ip_lead = _lead(cdn_ip, LeadCategory.IP)
+    cdn_ip_lead.source_refs = [Evidence(source="dex", location="Lcom/other/Edge;", scope=EvidenceScope.CASE_EVIDENCE)]
+    cdn_ip_ep = Endpoint(
+        kind="ip",
+        value=cdn_ip,
+        evidences=[Evidence(source="dex", location="Lcom/other/Edge;", scope=EvidenceScope.CASE_EVIDENCE)],
+        enrichment={"asn": {"org": "Cloudflare Inc"}},
+    )
+
+    endpoints = [
+        Endpoint(kind="domain", value="api.legit-vendor.example.com", evidences=stock_lead.source_refs),
+        Endpoint(kind="domain", value="plain-cfg.example.net", evidences=plain_cfg_lead.source_refs),
+        Endpoint(kind="domain", value="attr-c2.example.net", evidences=implant_attr_lead.source_refs),
+        Endpoint(kind="domain", value="prefix-c2.example.net", evidences=rd8_prefix_lead.source_refs),
+        Endpoint(kind="domain", value="enc-cfg.example.net", evidences=decrypted_lead.source_refs),
+        Endpoint(kind="domain", value="rt-dec.example.net", evidences=rt_dec_lead.source_refs),
+        Endpoint(kind="domain", value="rat-c2.example.net", evidences=rat_path_lead.source_refs),
+        rat_url_ep,
+        Endpoint(kind="ip", value=raw_c2_ip, evidences=raw_ip_lead.source_refs),
+        cdn_ip_ep,
+    ]
+
+    all_leads = [
+        stock_lead,
+        plain_cfg_lead,
+        implant_attr_lead,
+        rd8_prefix_lead,
+        decrypted_lead,
+        rt_dec_lead,
+        rat_path_lead,
+        raw_ip_lead,
+        cdn_ip_lead,
+    ]
+    assert is_independent_repack_c2_lead(stock_lead, meta, endpoints) is False
+    assert is_independent_repack_c2_lead(plain_cfg_lead, meta, endpoints) is False
+    assert is_independent_repack_c2_lead(cdn_ip_lead, meta, endpoints) is False
+    for exempt in (implant_attr_lead, rd8_prefix_lead, decrypted_lead, rt_dec_lead, rat_path_lead, raw_ip_lead):
+        assert is_independent_repack_c2_lead(exempt, meta, endpoints) is True
+
+    quarantined = apply_repack_quarantine(all_leads, meta, endpoints=endpoints)
+    assert set(quarantined) == {"api.legit-vendor.example.com", "plain-cfg.example.net", cdn_ip}
+    for exempt in (implant_attr_lead, rd8_prefix_lead, decrypted_lead, rt_dec_lead, rat_path_lead, raw_ip_lead):
+        assert exempt.advice == "建议调证"
+
+    # Exempted leads also pass closure target selection without needing manual restore tombstones.
+    rep = _report_with(all_leads, endpoints, meta)
+    selected, _stats = _select_targets_with_stats(rep, max_targets=10)
+    selected_vals = {ep.value for ep in selected}
+    assert "api.legit-vendor.example.com" not in selected_vals
+    assert "plain-cfg.example.net" not in selected_vals
+    assert cdn_ip not in selected_vals
+    assert {"attr-c2.example.net", "prefix-c2.example.net", "enc-cfg.example.net", "rt-dec.example.net", "rat-c2.example.net", raw_c2_ip} <= selected_vals

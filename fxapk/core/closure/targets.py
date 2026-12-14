@@ -12,6 +12,7 @@ import logging
 from typing import Any
 
 from fxapk.core import infra
+from fxapk.core.leads import is_independent_repack_c2_lead
 from fxapk.core.models import (
     DOWNGRADE_REPACK_IDENTITY,
     DOWNGRADE_SNI_MASQUERADE,
@@ -249,7 +250,11 @@ def _select_targets_with_stats(report: Report, max_targets: int) -> tuple[list[E
             for rid in _KNOWN_DOWNGRADE_SOURCES
         ):
             manually_restored += 1
-        if is_repack and lead.value.lower() not in restored_values:
+        if (
+            is_repack
+            and lead.value.lower() not in restored_values
+            and not is_independent_repack_c2_lead(lead, meta, report.endpoints)
+        ):
             repack_excluded += 1
             continue
         key = (lead.category.value.lower(), _match_value(lead.category.value, lead.value))

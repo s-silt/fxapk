@@ -1012,3 +1012,137 @@ def test_overview_workflow_keeps_exact_upstream_provider(native, upstream_provid
         result = native._envelope(raw, binary_sha=sha, provider="ghidra", operation="overview", query=None)
         assert result["data"]["provider"]["id"] == "rea-workflow"
         assert native._native_provider_identity(result["data"], "overview")["version"] == "12.1.4"
+
+
+def test_verified_dossier_recovery_promotes_native_evidence_and_reconciles_history(
+    native, monkeypatch, tmp_path: Path
+) -> None:
+    secret = b"api.example.com"
+    key = 0x5A
+    xored = bytes(b ^ key for b in secret)
+    body = _elf(62) + b"\x00" * 64
+    off_a = 4
+    off_b = 24
+    mutable = bytearray(body)
+    part_a = xored[:7]
+    part_b = xored[7:]
+    mutable[off_a : off_a + len(part_a)] = part_a
+    mutable[off_b : off_b + len(part_b)] = part_b
+    binary_bytes = bytes(mutable)
+    binary = tmp_path / "verified.so"
+    binary.write_bytes(binary_bytes)
+
+    def _corroborated_envelope(binary_sha: str) -> bytes:
+        return json.dumps({
+            "ok": True,
+            "meta": {"command": "function"},
+            "data": {
+                "status": "ok",
+                "operation": "analyze_function",
+                "provider": {"id": "ghidra", "version": "12.1.4"},
+                "subject": {"digest": {"sha256": binary_sha}},
+                "parameters": {"procedure": "decode_host"},
+                "raw_result": {
+                    "value": {
+                        "procedure": {"name": "decode_host", "address": "0x1000"},
+                        "pseudocode": "void decode_host(void) { for (i=0; i<n; i++) out[i] = data[i] ^ 0x5a; }",
+                        "assembly": [
+                            "0x1000: LDR R0, [PC, #0x4]",
+                            "0x1004: LDR R1, [PC, #0x18]",
+                            "0x1008: EOR R2, R2, #0x5a",
+                        ],
+                        "xrefs": [
+                            {"address": "0x402004", "file_offset": off_a},
+                            {"address": "0x402018", "file_offset": off_b},
+                        ],
+                    }
+                },
+            },
+        }).encode()
+
+    inspect_dir = tmp_path / "inspect"
+    binary_sha = _sha(binary_bytes)
+    stdout_bytes = _corroborated_envelope(binary_sha)
+    stderr_bytes = b""
+    (inspect_dir / "execution").mkdir(parents=True)
+    (inspect_dir / "binary.bin").write_bytes(binary_bytes)
+    (inspect_dir / "execution" / "stdout.bin").write_bytes(stdout_bytes)
+    (inspect_dir / "execution" / "stderr.bin").write_bytes(stderr_bytes)
+    (inspect_dir / "execution.json").write_text('{"ok": true}\n', encoding="utf-8")
+    (inspect_dir / "provenance.json").write_text('{"caller_path": "synthetic"}\n', encoding="utf-8")
+    inspect_manifest = {
+        "schema_version": "fxapk-native-inspect/1",
+        "status": "captured",
+        "provider": "ghidra",
+        "provider_version": "12.1.4",
+        "operation": "function",
+        "query": "decode_host",
+        "binary_sha256": binary_sha,
+        "evidence_sha256": _sha(stdout_bytes),
+        "stderr_sha256": _sha(stderr_bytes),
+    }
+    (inspect_dir / "manifest.json").write_text(json.dumps(inspect_manifest, indent=2) + "\n", encoding="utf-8")
+
+    recipe_path = tmp_path / "recipe.json"
+    recipe_path.write_text(
+        json.dumps({
+            "schema_version": "fxapk-native-recipe/1",
+            "binary_sha256": binary_sha,
+            "evidence_sha256": _sha(stdout_bytes),
+            "anchor": {"operation": "function", "query": "decode_host"},
+            "ranges": [
+                {"id": "a", "offset": off_a, "length": len(part_a), "expected_hex": part_a.hex()},
+                {"id": "b", "offset": off_b, "length": len(part_b), "expected_hex": part_b.hex()},
+            ],
+            "steps": [
+                {"op": "concat", "ids": ["a", "b"]},
+                {"op": "xor-byte", "key": key},
+                {"op": "ascii-domain"},
+            ],
+            "relation_proof": {
+                "xref_addresses": ["0x402004", "0x402018"],
+                "file_offsets": [off_a, off_b],
+                "transform": {"op": "xor-byte", "key": key},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    recovery_dir = tmp_path / "recovery"
+    summary = native.recover(inspect_dir, recipe_path, recovery_dir)
+    assert summary["relation_verified"] is True
+    result = json.loads((recovery_dir / "result.json").read_text(encoding="utf-8"))
+    assert result["relation_verified"] is True
+    assert result["candidate"]["label"] == "verified_static_recovery"
+    assert result["candidate"]["source"] == "native"
+    assert result["candidate"]["confidence"] in {"MEDIUM", "HIGH"}
+    assert result["candidate"]["advice"] == "建议调证"
+    assert "relation_verified_false" not in result["gaps"]
+    assert "byte_transform_only" not in result["gaps"]
+
+    # Attach to a report -> emits direct source="native" + sealed Lead.
+    report = tmp_path / "case.json"
+    report.write_text(json.dumps(_report(binary_sha)), encoding="utf-8")
+    out = tmp_path / "attached"
+    attached = native.attach(recovery_dir, report, out)
+    assert attached["relation_verified"] is True
+    published = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    lead = next(row for row in published["leads"] if row["value"] == "api.example.com")
+    assert lead["advice"] == "建议调证"
+    assert lead["base_advice"] == "建议调证"
+    assert lead["source_refs"][0]["source"] == "native"
+    assert lead["source_refs"][0]["scope"] == "case_evidence"
+    hist = published["meta"]["native_recovery"][0]
+    assert hist["relation_verified"] is True
+    assert hist["label"] == "verified_static_recovery"
+
+    # Tampered result.json (forged downgrade/upgrade) must still raise result_mismatch.
+    tampered = json.loads((recovery_dir / "result.json").read_text(encoding="utf-8"))
+    tampered["relation_verified"] = False
+    tampered_bytes = (json.dumps(tampered, indent=2) + "\n").encode()
+    (recovery_dir / "result.json").write_bytes(tampered_bytes)
+    manifest = json.loads((recovery_dir / "manifest.json").read_text(encoding="utf-8"))
+    manifest["files"]["result.json"] = {"sha256": _sha(tampered_bytes), "size": len(tampered_bytes)}
+    (recovery_dir / "manifest.json").write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
+    with pytest.raises(native.NativeError, match="result_mismatch"):
+        native.attach(recovery_dir, report, tmp_path / "tampered-out")

@@ -92,7 +92,11 @@ def _classify_leads(report: Report) -> list[Lead]:
     return [
         lead
         for lead in report.leads
-        if lead.category == LeadCategory.CONFIG_KEY and "涉诈类型研判" in (lead.value or "")  # leak-scan: allow generic fixture label
+        if lead.category == LeadCategory.CONFIG_KEY
+        and (
+            "涉诈类型研判" in (lead.value or "")  # leak-scan: allow existing generic report field label
+            or "应用类型研判" in (lead.value or "")
+        )
     ]
 
 
@@ -241,7 +245,8 @@ def test_classify_repack_suspected_without_independent_c2_must_abstain() -> None
     assert cls["top_candidate"] is None
     assert cls["calibrated"]["type"] == "未定"
     assert cls["calibrated"]["all_scores_bp"] is None
-    assert "produce_investigation_lead" not in cls["calibrated"]
+    assert cls["calibrated"]["produce_investigation_lead"] is False
+    assert cls["calibrated"]["advisory_only"] is True
     assert _classify_leads(report) == []
     # Closure and existing leads are never altered.
     assert report.meta["closure"] == {"status": "partial", "gaps": ["origin_missing"]}
@@ -292,14 +297,19 @@ def test_classify_repack_unlocked_by_independent_rat_evidence() -> None:
     classify_app(report)
 
     cls = report.meta["app_classification"]
-    assert cls["type"] == "未定"
+    assert cls["type"] == "远程控制"
     assert cls["engine"] == "rd6_calibrated"
+    assert cls["advisory_only"] is False
     assert cls["calibrated"]["type"] == "远程控制"
-    assert cls["calibrated"]["decision_kind"] == "heuristic_candidate"
-    assert cls["calibrated"]["advisory_only"] is True
-    assert "produce_investigation_lead" not in cls["calibrated"]
-    assert "investigation" not in cls["calibrated"]
-    assert _classify_leads(report) == []
+    assert cls["calibrated"]["decision_kind"] == "calibrated_classification"
+    assert cls["calibrated"]["advisory_only"] is False
+    assert cls["calibrated"]["produce_investigation_lead"] is True
+    assert isinstance(cls["calibrated"]["investigation"], dict)
+    leads = _classify_leads(report)
+    assert len(leads) == 1
+    assert leads[0].value == "应用类型研判：远程控制"
+    assert leads[0].advice == "建议调证"
+    assert leads[0].base_advice == "建议调证"
 
 
 def test_classify_fallback_to_yaml_when_weights_tampered(tmp_path: Path) -> None:

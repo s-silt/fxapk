@@ -76,6 +76,16 @@ def analyze_web(
         "--online/--offline",
         help="是否对抽出的 IP/域名做被动归属富化（默认开，仅被动第三方查询，可用 --offline 关闭）。绝不抓取证据里的 URL 或直连样本主机。",
     ),
+    enrich: str | None = typer.Option(
+        None,
+        "--enrich",
+        help="联网富化档位：all（默认，全阶段）| attribution-only（仅归属阶段，跳过 overseas）| offline（关闭联网富化）。",
+    ),
+    deep_enrich: bool | None = typer.Option(
+        None,
+        "--deep-enrich/--no-deep-enrich",
+        help="是否启用深度富化源（case_close_only 适配器）；默认在配置显式深度富化 Key 时自动启用。",
+    ),
     web_supplement: str | None = typer.Option(
         None,
         "--web-supplement",
@@ -91,6 +101,25 @@ def analyze_web(
     from fxapk.core import pipeline
 
     formats = _parse_formats(fmt)
+    if enrich is not None:
+        normalized_enrich = enrich.strip().lower()
+        if normalized_enrich not in {"all", "attribution-only", "offline"}:
+            typer.echo(
+                f"错误：无效的 --enrich 值：{enrich!r}（仅支持 all | attribution-only | offline）。",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if not online and normalized_enrich != "offline":
+            typer.echo(
+                f"错误：--offline 与 --enrich {normalized_enrich} 冲突，请只指定其中一种口径。",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        effective_enrich = normalized_enrich
+        effective_online = normalized_enrich != "offline"
+    else:
+        effective_enrich = "all" if online else "offline"
+        effective_online = online
     out_dir = Path(out) if out else Path(evidence_dir) / "out"
 
     # ★输出目录**不得**等于证据根：``exclude_dirs`` 只能剪掉 root 的**子**目录，
@@ -114,10 +143,12 @@ def analyze_web(
         ctx = load_web_evidence(
             evidence_dir,
             AnalysisConfig(
-                online=online,
+                online=effective_online,
                 mode=ANALYSIS_MODE_PASSIVE,
                 out_dir=str(out_dir),
                 web_supplement=web_supplement,
+                deep_enrich=deep_enrich,
+                enrich_profile=effective_enrich,
             ),
             origin=origin,
             exclude_dirs=(out_dir,),
@@ -152,7 +183,7 @@ def analyze_web(
 
     typer.echo("运行分析流水线 ...")
     report = pipeline.run(ctx, ctx.config)  # type: ignore[arg-type]
-    report.meta["online"] = online
+    report.meta["online"] = effective_online
     try:
         from fxapk import __version__
         from fxapk.core.integrity import web_evidence_fingerprint

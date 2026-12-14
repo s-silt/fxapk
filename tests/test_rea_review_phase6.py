@@ -104,6 +104,26 @@ def test_history_fallback_rejects_result_and_candidate_conflicts() -> None:
     assert aligned["relation_verified"] is False
     assert aligned["label"] == "analyst_reconstruction"
 
+    verified_receipt = {
+        "relation_verified": True,
+        "runtime_observed": False,
+        "closure_evaluated": False,
+        "content_digest": digest,
+        "binary_sha256": binary,
+        "candidate": {
+            "label": "verified_static_recovery",
+            "relation_verified": True,
+            "runtime_observed": False,
+            "closure_evaluated": False,
+        },
+    }
+    aligned_verified = dict(item)
+    reconcile_native_history_item(aligned_verified, verified_receipt)
+    assert aligned_verified["relation_verified"] is True
+    assert aligned_verified["label"] == "verified_static_recovery"
+    with pytest.raises(ValueError, match="result_mismatch"):
+        reconcile_native_history_item({**item, "relation_verified": False}, verified_receipt)
+
     opaque = {"content_digest": digest, "unrelated": "kept"}
     before = dict(opaque)
     reconcile_native_history_item(opaque, {"content_digest": digest})

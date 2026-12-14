@@ -571,3 +571,91 @@ def test_classify_keeps_direct_ranking_and_corpus_score_when_two_rules_qualify_d
     boosted_entry = corpus.manifest_entry(report_json.to_dict(boosted))
     assert boosted_entry["app_type"] == "贷款盘"
     assert boosted_entry["app_score"] == 3.0
+
+
+def test_rd6_calibrated_direct_and_derived_only_classification_and_digest() -> None:
+    from fxapk.core.models import (
+        ADVICE_INVESTIGATE,
+        ADVICE_REVIEW,
+        DOWNGRADE_EVIDENCE_SCOPE,
+        Confidence,
+        EvidenceScope,
+        Finding,
+        Severity,
+    )
+    from fxapk.report import digest as digest_mod
+    from fxapk.report import json as report_json
+
+    # Direct RD6 hit (no YAML hit): promotes calibrated classification + actionable Lead + digest rd6 ok.
+    direct = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+    )
+    direct.endpoints = [
+        Endpoint(
+            value="https://ctrl.example.net/rat/cmd",
+            kind="url",
+            evidences=[Evidence(source="dex", location="Lcom/example/Rat;", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+    ]
+    direct.findings = [
+        Finding(
+            id="R1",
+            title="远控木马行为",
+            severity=Severity.HIGH,
+            category="behavior",
+            description="无障碍静默劫持与黑屏保活控屏",
+            evidences=[Evidence(source="dex", location="Lcom/example/Rat;", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+    ]
+    classify_app(direct)
+    cls = direct.meta["app_classification"]
+    assert cls["type"] == "远程控制"
+    assert cls["engine"] == "rd6_calibrated"
+    assert cls["advisory_only"] is False
+    assert cls["calibrated"]["decision_kind"] == "calibrated_classification"
+    assert cls["calibrated"]["advisory_only"] is False
+    assert cls["calibrated"]["produce_investigation_lead"] is True
+    cal_lead = next(
+        row for row in direct.leads
+        if row.category == LeadCategory.CONFIG_KEY and row.value == "应用类型研判：远程控制"
+    )
+    assert cal_lead.advice == ADVICE_INVESTIGATE
+    assert cal_lead.base_advice == ADVICE_INVESTIGATE
+
+    dig = digest_mod.build_digest(report_json.to_dict(direct))
+    assert dig["offline_model_review"]["rd6"] == {"status": "ok"}
+
+    # Derived-only RD6 hit (direct abstains, combined hits): downgraded review_only Lead.
+    derived = _blank_report()
+    derived.endpoints = [
+        Endpoint(
+            value="https://ctrl.example.net/rat/cmd",
+            kind="url",
+            evidences=[Evidence(source="derived-native", location="libfoo.so", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+    ]
+    derived.findings = [
+        Finding(
+            id="R2",
+            title="远控木马行为",
+            severity=Severity.HIGH,
+            category="behavior",
+            description="无障碍静默劫持与黑屏保活控屏",
+            evidences=[Evidence(source="derived-native", location="libfoo.so", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+    ]
+    classify_app(derived)
+    d_cls = derived.meta["app_classification"]
+    if d_cls["type"] != "未定":
+        assert d_cls["derived_only"] is True
+        assert d_cls["advisory_only"] is True
+        d_lead = next(
+            row for row in derived.leads
+            if row.category == LeadCategory.CONFIG_KEY and "应用类型研判：" in row.value
+        )
+        assert d_lead.advice == ADVICE_REVIEW
+        assert d_lead.confidence is Confidence.LOW
+        assert DOWNGRADE_EVIDENCE_SCOPE in d_lead.downgrades

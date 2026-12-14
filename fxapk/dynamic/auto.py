@@ -213,6 +213,7 @@ def run(
     three_rounds: bool = False,
     formats: list[str] | None = None,
     mode: str = ANALYSIS_MODE_PASSIVE,
+    deep_enrich: bool | None = None,
     repackage: bool = True,
     strict_case: bool = False,
     on_progress: Callable[[str], None] | None = None,
@@ -288,6 +289,7 @@ def run(
         # 2) 静态分析（load_apk → pipeline.run → 写报告）。
         static_step, report, package_name, static_paths, base = _run_static(
             apk_path, out_dir=out_dir, online=online, formats=fmts, mode=mode,
+            deep_enrich=deep_enrich,
             on_progress=on_progress, web_supplement=web_supplement,
             web_supplement_request=web_supplement_request,
             delivery_sink=delivery_sink,
@@ -879,6 +881,7 @@ def _run_static(
     online: bool,
     formats: list[str],
     mode: str = ANALYSIS_MODE_PASSIVE,
+    deep_enrich: bool | None = None,
     on_progress: Callable[[str], None] | None,
     web_supplement: str | None = None,
     web_supplement_request: dict | None = None,
@@ -904,6 +907,7 @@ def _run_static(
         static_path, static_request = static_web_arguments(web_supplement, web_supplement_request)
         config = AnalysisConfig(
             online=online, out_dir=out_dir, formats=list(formats), mode=mode,
+            deep_enrich=deep_enrich,
             web_supplement=static_path, web_supplement_request=static_request,
             hermes="off",
         )

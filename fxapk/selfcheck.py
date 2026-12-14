@@ -10,7 +10,6 @@ from __future__ import annotations
 import importlib.metadata
 import importlib.util
 import logging
-import os
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -448,21 +447,23 @@ def _build_entrypoint_plugin_component(
             "plugin_entry_point_untrusted",
             f"重新安装受信的 {expected_dist} 发行包",
         )
-    if name == "rea" and os.environ.get("FXAPK_ENABLE_REA") != "1":
+    from fxapk.plugins.registry import is_plugin_disabled
+
+    if name == "rea" and is_plugin_disabled("rea"):
         return _component(
             "plugin:rea",
             "plugin",
             _STATUS_DISABLED,
-            "rea_opt_in_required",
-            "如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1",
+            "rea_disabled",
+            "已显式禁用 REA；如需启用请取消 FXAPK_DISABLE_REA=1 / FXAPK_ENABLE_REA=0 或 --disable-rea",
         )
-    if name == "ebpf" and os.environ.get("FXAPK_ENABLE_EBPF") != "1":
+    if name == "ebpf" and is_plugin_disabled("ebpf"):
         return _component(
             "plugin:ebpf",
             "plugin",
             _STATUS_DISABLED,
-            "ebpf_opt_in_required",
-            "如需使用离线 eBPF uprobe 静态偏移核验，请在该进程环境显式设置 FXAPK_ENABLE_EBPF=1（不代表授权真机挂载）",
+            "ebpf_disabled",
+            "已显式禁用离线 eBPF uprobe 静态偏移核验；如需启用请取消 FXAPK_DISABLE_EBPF=1 / FXAPK_ENABLE_EBPF=0 或 --disable-ebpf（不代表授权真机挂载）",
         )
     missing = _missing_dists(_ENTRYPOINT_PLUGIN_DEPS.get(name, ()))
     if missing:
@@ -639,10 +640,10 @@ def _build_discovered_plugin_components() -> list[dict[str, str]]:
         if status == _STATUS_OK:
             out.append(_component(f"plugin:{name}", "plugin", _STATUS_OK, "可选 fxapk 插件"))
         elif status == _STATUS_DISABLED:
-            if reason == "rea_opt_in_required":
-                fix = "如需使用 REA，请在该进程环境显式设置 FXAPK_ENABLE_REA=1"
-            elif reason == "ebpf_opt_in_required":
-                fix = "如需使用离线 eBPF uprobe 静态偏移核验，请在该进程环境显式设置 FXAPK_ENABLE_EBPF=1（不代表授权真机挂载）"
+            if reason == "rea_disabled":
+                fix = "已显式禁用 REA；如需启用请取消 FXAPK_DISABLE_REA=1 / FXAPK_ENABLE_REA=0 或 --disable-rea"
+            elif reason == "ebpf_disabled":
+                fix = "已显式禁用离线 eBPF uprobe 静态偏移核验；如需启用请取消 FXAPK_DISABLE_EBPF=1 / FXAPK_ENABLE_EBPF=0 或 --disable-ebpf（不代表授权真机挂载）"
             else:
                 fix = ""
             out.append(

@@ -50,10 +50,10 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 | 用户想要 | 执行 |
 |---|---|
-| 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网，不联网加 `--offline`；常规被动静态含 JSON 默认独占写出伴生 `digest.json`/`provider-plan.json`/合格 `letters/`，加 `--no-companion` 关）→ `fxapk digest out/<名>.json` |
-| 一把梭 | `fxapk auto <apk> --fix --strict-case`（专用测试机已授权） |
+| 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网，不联网加 `--offline`；深度富化支持 `--deep-enrich/--no-deep-enrich`，未显式指定时在 `--mode authorized-active` 或配置显式深度富化 Key 时自动按两阶段辖区门控开启；常规被动静态含 JSON 默认独占写出伴生 `digest.json`/`provider-plan.json`/合格 `letters/`，加 `--no-companion` 关）→ `fxapk digest out/<名>.json` |
+| 一把梭 | `fxapk auto <apk> --fix --strict-case`（专用测试机已授权；同样支持 `--deep-enrich/--no-deep-enrich`） |
 | 已有报告补富化 + 五层闭环 | `fxapk case close <report.json>`（partial=5、failed=6） |
-| 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标，`--offline` 显式离线） |
+| 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，`--offline` 显式离线） |
 | 已保存 fxfetch 任务 ZIP | `fxapk intake-fetch <zip> --fxfetch <可信本机CLI> --out <新目录>`；网页与原 APK 分别离线分析，不重访目标 |
 | 已有定点证据 | `fxapk evidence-review <清单> --out <新目录>`；输入绑定哈希，结果进入 report/digest/HTML，合同见 [OFFLINE-REVIEW.md](OFFLINE-REVIEW.md) |
 | 已授权 DEX/JNI 定点恢复 | `fxapk recover-runtime <计划> --out <新目录>`；显式 serial/PID/可读页范围，接重分析、JADX 和函数验证，合同见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)；macOS 有界阶段不支持，来源未绑定最多 partial，未作真机验收 |
@@ -117,7 +117,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 读 leads 之前先过两道闸：
 
 1. **`visibility`**：本次实际看到了什么。`sources` 给 dex/native/resource/runtime 各自可见性（`complete`/`partial`/`stub_only`/`opaque`/`unavailable`/`unknown`）；`blocked_claims` 列出无资格下的穷尽性结论——对应的「未发现」不得写成「不存在」；`next_actions` 说明怎么补。它与 `analysis_status`（工具跑没跑好）是两码事。
-2. **`repack_identity`**：`self_built` 逐资产排除公共组件后才作候选；`repack_suspected` 先隔离可能继承的资产，与官方同版本差分后再判；`unknown` 人工核。工具只说「疑似重签名」，永远不说「植入了什么」。
+2. **`repack_identity`**：`self_built` 逐资产排除公共组件后才作候选；`repack_suspected` 默认隔离可能继承的原厂/SDK 资产（降档为 `待核`），仅对具备明确独立植入/C2 特征的线索（如 `implant_attributed` 溯源、RD8 隔离分叉非品牌/非 SDK 包前缀、加密远控配置解密/`runtime-decrypted`、非 CDN 裸公网 IP 或明确远控路径）选择性豁免隔离；`unknown` 人工核。工具只说「疑似重签名」，永远不说「植入了什么」。
 
 然后：`findings`（CRITICAL/HIGH/MEDIUM 事实判断，`counts.omitted` 告诉你省了多少）→ **leads**（`category`/`value`/`subject`/`advice`/`where_to_request`/`evidence_to_obtain`/`notes`，优先 advice=建议调证）。
 
@@ -125,12 +125,12 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 ## 6. 网页观察与 Native 恢复（可选 REA 插件）
 
-REA 插件默认关闭：即使已安装也不导入、不注册命令、不用于自动补采。仅在明确需要时为该进程设置 `FXAPK_ENABLE_REA=1`（PowerShell `$env:FXAPK_ENABLE_REA='1'`；Linux/macOS `FXAPK_ENABLE_REA=1 fxapk rea --help`）。未启用时 `selfcheck` 报 `disabled`。启用不等于授权浏览器、设备或联网，agent 不得自行设置该开关。
+已安装的 `fxapk-rea` 插件默认启用（按命令懒加载，核心命令及 `--version` 冷启动零插件导入）；如需显式关闭，可设置 `FXAPK_DISABLE_REA=1` / `FXAPK_ENABLE_REA=0` 或传入根参数 `--disable-rea`（显式禁用时不导入其运行时，且 `selfcheck` 报 `disabled`/`rea_disabled`）。插件启用不等于授权浏览器、设备或联网。
 
 - 先读 `meta.web_observation_plan.agent_handoff` 和 `meta.web_supplement` / `meta.web_supplement_runtime` 最新回执；digest 按状态重算 handoff，handoff 不是授权。
 - 无网页信号且无明示材料：不动作；`mode=off` 保持关闭。有信号但还没报告：在下一次本来要跑的 `analyze` / `analyze-web` / `auto` 上加 `--web-supplement <本地JSON>`。已有报告只补网页：`fxapk supplement-web <report.json> --web-supplement <config> --out <new-out-dir>`，不重跑 APK、不碰设备、不闭环。
-- 提供方边界：`fxapk rea inspect` 是独立 REA 入口；自动同窗口 CDP 只接受 `trace`/`fxapk-cdp-trace`；`rea-json` 是离线材料；`provider=rea|inspect` 且 `source=cdp` 以 `provider_mismatch` 跳过。`fxapk rea attach` 只把核验过的观察挂到新目录，不晋级 leads/endpoints/runtime。没有 `fxapk rea verify`。
-- Native：`digest.native_recovery` 只给固定命令。插件只认 PE/ELF；Windows 上 Ghidra 只接 x86/x64 PE，Linux/macOS 才 `fxapk rea native extract <apk> --member lib/<abi>/<name>.so` 再 inspect（Linux 实跑未验收）。配方只重算声明过的变换，`relation_verified` 保持 false。IDA/Hopper 未支持。
+- 提供方边界：`fxapk rea inspect` 是独立 REA 入口；自动同窗口 CDP 只接受 `trace`/`fxapk-cdp-trace`；`rea-json` 是离线材料；`provider=rea|inspect` 且 `source=cdp` 以 `provider_mismatch` 跳过。`fxapk rea attach` 校验观察包后经 `_parse_verified` 提取脱敏后的端点/配置线索/发现并写入新目录（上下文绑定 `identity=declared` 时以 `source="web-observation"`、`scope=case_evidence` 晋级并走四步 Lead 链，未绑定时维持非直证 `external-web-observation`/`待核`，计数记录在 `meta.web_observations[-1].promoted_counts`）。没有 `fxapk rea verify`。
+- Native：`digest.native_recovery` 只给固定命令。插件只认 PE/ELF；Windows 上 Ghidra 只接 x86/x64 PE，Linux/macOS 才 `fxapk rea native extract <apk> --member lib/<abi>/<name>.so` 再 inspect（Linux 实跑未验收）。`recover` 根据 Ghidra 函数卷宗对偏移/交叉引用/变换的确定性佐证计算 `relation_verified`：有卷宗佐证时置 `relation_verified=true`、`label="verified_static_recovery"` 并按 `infra` 分级，在 `attach` 中产出 `source="native"` 直证与四步 Lead 链；纯字节配方无卷宗佐证时维持 `relation_verified=false`、`analyst_reconstruction`、`待核`。IDA/Hopper 未支持。
 - 真实 Android WebView 尚未实机验收。细节见 `plugins/fxapk-rea/README.md` 与 `skills/fxapk-web-evidence/SKILL.md`。
 
 ## 7. Flutter AOT 插件（可选）
@@ -143,7 +143,7 @@ REA 插件默认关闭：即使已安装也不导入、不注册命令、不用�
 
 ### 可选离线/只读插件（Hermes / MCP / eBPF）
 
-- `fxapk-ebpf` 默认关闭，仅显式设置 `FXAPK_ENABLE_EBPF=1` 才启用离线 ELF 静态偏移核验，不连接设备、不下发探针。
+- 已安装的 `fxapk-ebpf` 默认启用离线 ELF 静态偏移核验（按命令懒加载，不连接设备、不下发探针）；可通过 `FXAPK_DISABLE_EBPF=1` / `FXAPK_ENABLE_EBPF=0` 或根参数 `--disable-ebpf` 显式禁用。
 
 - `fxapk-hermes`：独立安装的可选静态插件，提供 `fxapk hermes inspect <local.hbc>` 及 `analyze --hermes auto|off|required`（默认 `auto`，已装插件且检测到 HBC 字节码时自动执行；`auto`/`batch`/动态脱壳重分析固定 `off`，显式启用不能与 `--dynamic` 同用），经 `python -I -m fxapk_hermes.worker` 隔离子进程（限时、限输出）离线静态解析 HBC v84–v99 字符串表；不执行字节码、不联网、不改设备、不脱壳、不写运行时状态。未知版本或校验和失配记显式覆盖缺口；产出 host-only `hermes_analysis` 元数据（含 `endpoint_projection="full_url"` / `query_stripped=false`）、仅含计数与白名单缺口码的 digest 投影，以及在本地报告中保留完整 `scheme://host:port/path?query`（仅剥离 `#fragment`）并同步派生伴生 `domain`/`ip` 端点的 `derived-hermes` 静态候选（`runtime_observed=false`，严格隔离于直接证据，生成 `review` 档 Lead，不触发自动联网富化、不晋级 SDK 常量或闭环）。不发布到 PyPI，细节见 `plugins/fxapk-hermes/README.md`。
 - `fxapk-mcp`：独立安装的可选只读 MCP stdio 服务（`fxapk-mcp --corpus-root <目录>`），仅走本地 stdio，不监听网络、不改设备、不脱壳、不写入语料库或运行时状态。仅暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`）；`--corpus-root` 仅在启动时由宿主指定、不作工具参数，拒绝符号链接/重解析点/UNC，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL，仅返回白名单窄元数据（不含原始路径、密钥或异常堆栈）。建议搭配同源核心；视图缺所需 API 或报告证据时不补造观测、不提升闭环。不发布到 PyPI；该包在 [发行包清单](tools/release_preflight.py) 中声明，由 GitHub Release 附件分发。细节见 `plugins/fxapk-mcp/README.md`。

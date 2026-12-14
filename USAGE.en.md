@@ -10,14 +10,14 @@ This reference lists public core top-level commands and groups. Use each entry�
 
 | Goal | Command |
 |---|---|
-| Analyse an APK (**online by default** for attribution) | `fxapk analyze app.apk --out out`; add `--offline` for no network (ordinary passive static analysis with JSON output—including default online and `--offline`, with no new networking—writes `digest.json`, `provider-plan.json`, and eligible `letters/` drafts locally by default without overwriting and never sent; add `--no-companion` to disable default companion outputs and restore legacy single-report overwrite semantics; `--with-offline-artifacts` remains supported and is mutually exclusive with `--no-companion`) |
+| Analyse an APK (**online by default** for attribution) | `fxapk analyze app.apk --out out`; add `--offline` for no network; deep enrichment supports `--deep-enrich/--no-deep-enrich` (auto-enabled with two-phase jurisdiction gating under `--mode authorized-active` or configured explicit deep-enrich API keys); ordinary passive static analysis with JSON output—including default online and `--offline`, with no new networking—writes `digest.json`, `provider-plan.json`, and eligible `letters/` drafts locally by default without overwriting and never sent; add `--no-companion` to disable default companion outputs and restore legacy single-report overwrite semantics; `--with-offline-artifacts` remains supported and is mutually exclusive with `--no-companion` |
 | Authorized online retention of HTTP redirects and responses (no JS execution) | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
-| Analyse saved HTML/JS/HAR (**passive attribution by default**, never fetches sample URLs) | `fxapk analyze-web <dir> --out out`; add `--offline` for no network |
+| Analyse saved HTML/JS/HAR (**passive attribution by default**, never fetches sample URLs) | `fxapk analyze-web <dir> --out out`; supports `--enrich all\|attribution-only\|offline` and `--deep-enrich/--no-deep-enrich`; add `--offline` for no network |
 | Ingest a saved fxfetch task archive offline | `fxapk intake-fetch <ZIP> --fxfetch <trusted-local-CLI> --out <new-directory>`; optionally add `--review-manifest <manifest>` |
 | Review supplied targeted evidence | `fxapk evidence-review <manifest> --report <existing-report.json> --out <new-directory>`; `--report` is optional |
 | Authorized targeted DEX/JNI recovery | `fxapk recover-runtime <plan.json> --out <new-directory>`; explicitly select the original APK hash, device, PID and ranges |
 | Batch | `fxapk batch <dir>` |
-| Full pipeline (dynamic runs only on a rooted device; **modifies the device**) | `fxapk auto app.apk --out out`; add `--strict-case` for the acceptance gate (exit 0/5/6 = complete/partial/failed) |
+| Full pipeline (dynamic runs only on a rooted device; **modifies the device**) | `fxapk auto app.apk --out out`; supports `--deep-enrich/--no-deep-enrich`; add `--strict-case` for the acceptance gate (exit 0/5/6 = complete/partial/failed) |
 | Multi-source lookups and five-layer attribution on an existing report | `fxapk case close out/app.json` |
 | Ingest an offline subpoena return into an exclusive new report (Linux/Windows; never promotes closure) | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | Freeze a Phase-1 evidence package | `fxapk case package out/app.json --case-id CASE-001 --producer analyst --out out/case-package.json` |
@@ -28,7 +28,7 @@ This reference lists public core top-level commands and groups. Use each entry�
 | Android UI screenshots, layouts and fixed actions (optional plugin) | `fxapk ui --help`, see [ANDROID-UI.en.md](ANDROID-UI.en.md) |
 | Capture traffic on a device | `fxapk capture <package>` |
 | Device health check | `fxapk doctor --no-fix` checks only; `fxapk doctor` **makes repairs** (installs frida-server / CA) |
-| Environment self-check (`--offline` / `--no-probe` skip outward connectivity and adb device probes; local paths and static metadata only) | `fxapk selfcheck --offline` (default `--online --probe`) |
+| Environment self-check (`--offline` / `--no-probe` skip outward connectivity and adb device probes; installed `rea`/`ebpf` plugins are enabled by default and can be opted out via `--disable-rea`/`--disable-ebpf` or `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1`) | `fxapk selfcheck --offline` (default `--online --probe`) |
 | Batch target lists (default `--dry-run` only estimates quota; `--resume` supported) | `fxapk enrich batch -t targets.txt -o enrich_out` |
 | Report ingest / cross-version regression / reverse lookup / shared build environment | `fxapk corpus add out/app.json` / `regress` / `seen <value>` / `shared-build-env` (all need `--corpus <dir>`) |
 | Cross-case candidates (raw values; scores are not probabilities) | `fxapk corpus link-candidates --corpus <dir> [--model <model.json>]` |
