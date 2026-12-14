@@ -1698,8 +1698,8 @@ def test_b2_hermes_derived_source_isolation_blocks_enrichment_and_direct_evidenc
         inspector = _inproc_rich
 
     monkeypatch.setattr(
-        "fxapk.core.hermes_analysis._resolve_rich_inspector",
-        lambda: (inspector, ""),
+        "fxapk.core.hermes_analysis._resolve_hermes_inspector",
+        lambda: ("rich", inspector, ""),
     )
     state = _FakeState()
     run_hermes_stage(state)
