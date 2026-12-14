@@ -200,6 +200,18 @@ _ANTI_FRAUD_WARNING_MARKERS: tuple[str, ...] = (
 _RE_ANTI_FRAUD_MARKER: re.Pattern[str] = re.compile(
     "|".join(re.escape(m) for m in _ANTI_FRAUD_WARNING_MARKERS)
 )
+_EXPLICIT_ANTI_FRAUD_CONTEXT_MARKERS: tuple[str, ...] = (
+    "反诈",
+    "防诈",
+    "防骗",
+    "谨防",
+    "勿信",
+    "教育宣传",
+    "案例警示",
+)
+_RE_EXPLICIT_ANTI_FRAUD_CONTEXT: re.Pattern[str] = re.compile(
+    "|".join(re.escape(m) for m in _EXPLICIT_ANTI_FRAUD_CONTEXT_MARKERS)
+)
 _RE_CLAUSE_SPLIT: re.Pattern[str] = re.compile(r"[。！？!?；;\n]+")
 _VIEW_DISCRIMINATOR_KEYS: tuple[str, ...] = (
     "perms",
@@ -1639,7 +1651,8 @@ def _build_signal_fields(
             }
         else:
             raw_meta = _safe_field(report_or_view, "meta", None)
-            endpoints = _safe_iter(_safe_field(report_or_view, "endpoints", None), max_items=MAX_ENDPOINTS)
+            raw_endpoints_obj = _safe_field(report_or_view, "endpoints", None)
+            endpoints = _safe_iter(raw_endpoints_obj, max_items=MAX_ENDPOINTS)
             findings = _safe_iter(_safe_field(report_or_view, "findings", None), max_items=MAX_FINDINGS)
             leads = _safe_iter(_safe_field(report_or_view, "leads", None), max_items=MAX_LEADS)
 
@@ -1732,6 +1745,21 @@ def _build_signal_fields(
                         if is_direct_ep and rem_direct_ep_c_init > 0:
                             direct_ep_corpus_parts.append(ep_clean[:rem_direct_ep_c_init])
                             rem_direct_ep_c_init -= len(ep_clean) + 1
+            if isinstance(raw_endpoints_obj, (list, tuple)) and len(raw_endpoints_obj) > MAX_ENDPOINTS:
+                overflow_cap = MAX_ENDPOINTS + 4096
+                for overflow_ep in raw_endpoints_obj[MAX_ENDPOINTS:overflow_cap]:
+                    ov_val = (
+                        overflow_ep.get("value")
+                        if isinstance(overflow_ep, dict)
+                        else _safe_field(overflow_ep, "value", None)
+                    )
+                    if not isinstance(ov_val, str) or not ov_val or _endpoint_is_direct(overflow_ep):
+                        continue
+                    for src in _endpoint_derived_sources(overflow_ep):
+                        bucket = _ep_bucket(src)
+                        bucket["total"] += 1
+                        bucket["dropped"] += 1
+                        bucket["list_cap_dropped"] = bucket.get("list_cap_dropped", 0) + 1
             paths_lower = " ".join(ep_path_parts).lower() if ep_path_parts else ""
             path_mask = _scan_path_mask(paths_lower)
             direct_paths_lower = (
@@ -1981,10 +2009,11 @@ def _build_signal_fields(
                     valid_idx += 1
                     raw_cut = len(stripped) > MAX_ITEM_CHARS
                     raw_head = stripped[:MAX_ITEM_CHARS]
-                    # Drop the entire derived candidate string if any warning marker appears
-                    # (prevents multi-clause anti-fraud educational examples like
-                    # "反诈科普。无障碍静默劫持权限案例" from surviving clause splitting).
-                    if _RE_ANTI_FRAUD_MARKER.search(raw_head) is not None:
+                    # Drop the entire derived candidate string only when an explicit anti-fraud
+                    # educational context marker appears (e.g. "反诈科普。无障碍静默劫持权限案例"),
+                    # while keeping clause-level stripping for generic words like "提醒"
+                    # (e.g. "无障碍静默劫持。断开时提醒").
+                    if _RE_EXPLICIT_ANTI_FRAUD_CONTEXT.search(raw_head) is not None:
                         continue
                     cleaned = _strip_anti_fraud_warning_clauses(raw_head)
                     if not cleaned:

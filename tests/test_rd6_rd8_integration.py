@@ -805,6 +805,9 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
 
     # 4) Standalone RD6 hit from derived-only cross-platform strings emits quarantined
     #    ADVICE_REVIEW / LOW / BATCH_REFERENCE lead (for both Flutter and Hermes).
+    from fxapk.report.digest import build_digest
+    from fxapk.report.json import to_dict
+
     for expected_src, derived_meta in (
         (
             "derived-native",
@@ -830,6 +833,14 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
         assert cls["advisory_only"] is True
         assert cls["qualification"] == "review_only"
         assert cls["evidence_sources"] == [expected_src]
+        assert cls["calibrated"]["model_threshold_hit"] is True
+        assert cls["calibrated"]["produce_investigation_lead"] is False
+        assert cls["calibrated"]["investigation"] is None
+        assert cls["calibrated"]["advisory_only"] is True
+        derived_digest = build_digest(to_dict(derived_rd6_rep))
+        assert derived_digest["app_classification"]["calibrated"]["produce_investigation_lead"] is False
+        assert derived_digest["app_classification"]["calibrated"]["model_threshold_hit"] is True
+        assert derived_digest["app_classification"]["calibrated"]["investigation"] is None
         leads = _classify_leads(derived_rd6_rep)
         assert len(leads) == 1
         lead = leads[0]
@@ -963,9 +974,6 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
 
     # Endpoint text truncation receipt MUST record dropped trailing Hermes & Flutter endpoints
     # separately under derived_corpus_truncation["endpoints"] in both report and build_digest!
-    from fxapk.report.digest import build_digest
-    from fxapk.report.json import to_dict
-
     trunc_ep_receipt = trunc_cls.get("derived_corpus_truncation", {}).get("endpoints")
     assert isinstance(trunc_ep_receipt, dict)
     assert trunc_ep_receipt["derived-hermes"] == {
@@ -985,8 +993,9 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
         == trunc_ep_receipt
     )
 
-    # 6) Multi-clause anti-fraud educational examples in Flutter/Hermes derived candidates
-    #    (e.g. "反诈科普。无障碍静默劫持权限案例") MUST be excluded wholesale and produce no lead!
+    # 6) Explicit anti-fraud educational examples ("反诈科普。无障碍静默劫持权限案例") MUST be
+    #    excluded wholesale, while generic operational reminders ("无障碍静默劫持。断开时提醒")
+    #    MUST still strip only the reminder clause and keep the RAT signal!
     for edu_meta in (
         {"flutter_analysis": {"status": "partial", "business_terms": ["反诈科普。无障碍静默劫持权限案例"]}},
         {"hermes_analysis": {"status": "ok", "feature_candidates": ["反诈科普。无障碍静默劫持权限案例"]}},
@@ -1001,6 +1010,70 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
         classify_app(edu_rep)
         assert edu_rep.meta["app_classification"]["type"] == "未定"
         assert _classify_leads(edu_rep) == []
+
+    for ops_src, ops_meta in (
+        ("derived-native", {"flutter_analysis": {"status": "partial", "business_terms": ["无障碍静默劫持。断开时提醒"]}}),
+        ("derived-hermes", {"hermes_analysis": {"status": "ok", "feature_candidates": ["无障碍静默劫持。断开时提醒"]}}),
+    ):
+        ops_rep = _blank_report(
+            permissions=[
+                "android.permission.BIND_ACCESSIBILITY_SERVICE",
+                "android.permission.MEDIA_PROJECTION",
+            ],
+            **ops_meta,
+        )
+        classify_app(ops_rep)
+        assert ops_rep.meta["app_classification"]["type"] == "远程控制"
+        assert ops_rep.meta["app_classification"]["evidence_sources"] == [ops_src]
+        assert len(_classify_leads(ops_rep)) == 1
+
+    # 6b) Derived endpoints past MAX_ENDPOINTS (256) MUST still be recorded in
+    #     derived_corpus_truncation["endpoints"] without expanding the 256-item scoring cap!
+    ov_rep = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+    )
+    ov_rep.endpoints = [
+        *[
+            Endpoint(
+                value=f"https://plain-{idx:03d}.example.test/v1/ok",
+                kind="url",
+                evidences=[Evidence(source="dex", location=f"dex:{idx}")],
+            )
+            for idx in range(260)
+        ],
+        Endpoint(
+            value="https://late-fl.example.test/rat/cmd",
+            kind="url",
+            evidences=[
+                Evidence(
+                    source="derived-native",
+                    location="lib/arm64-v8a/libapp.so@0x10",
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            ],
+        ),
+        Endpoint(
+            value="https://late-hm.example.test/rat/cmd",
+            kind="url",
+            evidences=[
+                Evidence(
+                    source="derived-hermes",
+                    location="hermes:assets/index.android.bundle",
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            ],
+        ),
+    ]
+    classify_app(ov_rep)
+    ov_ep_trunc = ov_rep.meta["app_classification"].get("derived_corpus_truncation", {}).get("endpoints")
+    assert isinstance(ov_ep_trunc, dict)
+    assert ov_ep_trunc["derived-native"]["list_cap_dropped"] == 1
+    assert ov_ep_trunc["derived-hermes"]["list_cap_dropped"] == 1
+    ov_digest = build_digest(to_dict(ov_rep))
+    assert ov_digest["app_classification"]["derived_corpus_truncation"]["endpoints"] == ov_ep_trunc
 
     # 7) Exhausting RD6 shared corpus budget (16,384 chars) with neutral prior findings MUST
     #    record per-source derived_corpus_truncation receipts in both report & build_digest!
