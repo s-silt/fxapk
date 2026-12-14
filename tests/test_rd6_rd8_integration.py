@@ -844,3 +844,34 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
             for ref in lead.source_refs
         )
 
+    # 5) Non-contributing platform with ordinary SDK strings MUST NOT be cited as an evidence source.
+    mixed_rep = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+        flutter_analysis={"status": "partial", "business_terms": ["无障碍静默劫持"]},
+        hermes_analysis={"status": "ok", "feature_candidates": ["ReactNative", "normalSdkVersion"]},
+    )
+    classify_app(mixed_rep)
+    mixed_cls = mixed_rep.meta["app_classification"]
+    assert mixed_cls["type"] == "远程控制"
+    assert mixed_cls["evidence_sources"] == ["derived-native"]
+    mixed_leads = _classify_leads(mixed_rep)
+    assert len(mixed_leads) == 1
+    assert [ref.source for ref in mixed_leads[0].source_refs] == ["derived-native"]
+
+    # Redundant contributors (both Flutter and Hermes supplying the matched feature) cite both.
+    both_rep = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+        flutter_analysis={"status": "partial", "business_terms": ["无障碍静默劫持"]},
+        hermes_analysis={"status": "ok", "feature_candidates": ["无障碍静默劫持"]},
+    )
+    classify_app(both_rep)
+    both_cls = both_rep.meta["app_classification"]
+    assert both_cls["type"] == "远程控制"
+    assert sorted(both_cls["evidence_sources"]) == ["derived-hermes", "derived-native"]
+

@@ -519,12 +519,16 @@ def _is_exact_empty_ancestor_dir(item: zipfile.ZipInfo, ancestor: str) -> bool:
     """Return True iff *item* is an exact canonical empty directory entry for *ancestor*."""
     expected = f"{ancestor}/"
     mode = stat.S_IFMT(item.external_attr >> 16)
+    valid_compress = (
+        (item.compress_type == zipfile.ZIP_STORED and item.compress_size == 0)
+        or (item.compress_type == zipfile.ZIP_DEFLATED and item.compress_size > 0)
+    )
     return (
         item.is_dir()
         and item.filename == expected
         and item.orig_filename == expected
         and item.file_size == 0
-        and item.compress_size == 0
+        and valid_compress
         and mode in (0, stat.S_IFDIR)
         and (item.external_attr & 0x400) == 0
     )
@@ -633,19 +637,53 @@ class _StreamingApkZip:
                 self.files[target] = item
                 self._payloads[target] = pos
             else:
+                is_exact_ancestor_dir = any(
+                    key in target_ancestors and _is_exact_empty_ancestor_dir(item, key)
+                    for key in _item_collision_keys(item)
+                )
+                if is_exact_ancestor_dir and item.compress_type == zipfile.ZIP_DEFLATED:
+                    read_local_header(self.stream, item, apk_alignment=True)
+                    pos = self.stream.tell()
+                    if pos > size or pos + item.compress_size > boundary:
+                        raise archive_error("apk_zip_member_overlap")
+                    for chunk in self._deflate_payload(self.stream, item, 0, deadline):
+                        if chunk:
+                            raise archive_error("apk_zip_member_budget")
+                    boundary = item.header_offset
+                    continue
                 if item.header_offset + 30 > size or item.header_offset + 30 > boundary:
                     raise archive_error("apk_zip_member_overlap")
                 self.stream.seek(item.header_offset)
                 header = self.stream.read(30)
                 if len(header) != 30:
                     raise archive_error("archive_local_header_invalid")
-                signature, _, lfh_flags, _, _, _, _, _, _, namesize, extrasize = struct.unpack(
-                    "<4s5H3L2H", header
-                )
+                (
+                    signature,
+                    _,
+                    lfh_flags,
+                    lfh_method,
+                    _,
+                    _,
+                    _,
+                    lfh_csize,
+                    lfh_usize,
+                    namesize,
+                    extrasize,
+                ) = struct.unpack("<4s5H3L2H", header)
                 if signature != b"PK\x03\x04":
                     raise archive_error("archive_local_header_invalid")
                 pos = item.header_offset + 30 + namesize + extrasize
                 if pos > size or pos + item.compress_size > boundary:
+                    raise archive_error("apk_zip_member_overlap")
+                if lfh_csize not in (0, 0xFFFFFFFF) and (
+                    pos + lfh_csize > size or pos + lfh_csize > boundary
+                ):
+                    raise archive_error("apk_zip_member_overlap")
+                if (
+                    lfh_method == zipfile.ZIP_STORED
+                    and lfh_usize not in (0, 0xFFFFFFFF)
+                    and (pos + lfh_usize > size or pos + lfh_usize > boundary)
+                ):
                     raise archive_error("apk_zip_member_overlap")
                 lfh_name_raw = self.stream.read(namesize)
                 if len(lfh_name_raw) != namesize:
