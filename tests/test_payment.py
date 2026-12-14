@@ -191,14 +191,57 @@ def test_chinese_literal_matcher_parity_and_lazy_dex_truncation():
 
 def test_chainaddr_hotloop_prefilter_parity_and_lazy_crypto_location():
     """find_addresses prefilter matches all 4 chains identically to unfiltered _CANDIDATE_RES."""
+    import hashlib
+
     from fxapk.analyzers.payment import _SNIPPET_MAX, _truncate
     from fxapk.core import chainaddr
 
+    def _synth_b58check(payload: bytes) -> str:
+        alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        chk = hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4]
+        raw = payload + chk
+        num = int.from_bytes(raw, "big")
+        chars: list[str] = []
+        while num > 0:
+            num, rem = divmod(num, 58)
+            chars.append(alphabet[rem])
+        for b in raw:
+            if b == 0:
+                chars.append("1")
+            else:
+                break
+        return "".join(reversed(chars))
+
+    def _synth_bech32_p2wpkh(prog: bytes) -> str:
+        acc, bits, data = 0, 0, [0]
+        for b in prog:
+            acc = (acc << 8) | b
+            bits += 8
+            while bits >= 5:
+                bits -= 5
+                data.append((acc >> bits) & 31)
+        if bits:
+            data.append((acc << (5 - bits)) & 31)
+        hrp = "bc"
+        expand = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+        pm = chainaddr._bech32_polymod(expand + data + [0] * 6) ^ 1
+        chk = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
+        return hrp + "1" + "".join(chainaddr._BECH32_CHARSET[v] for v in (data + chk))
+
+    def _synth_eip55(hex_body: str) -> str:
+        digest = chainaddr.keccak256(hex_body.lower().encode()).hex()
+        return "0x" + "".join(
+            ch.upper() if (ch.isalpha() and int(digest[i], 16) >= 8) else ch.lower()
+            for i, ch in enumerate(hex_body)
+        )
+
     assert len(chainaddr._CANDIDATE_RES) == 4
-    tron = "TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE"
-    evm = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
-    bech32 = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
-    btc_legacy = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+    tron = _synth_b58check(b"\x41" + bytes(range(0x10, 0x24)))
+    evm = _synth_eip55("1234567890abcdef1234567890abcdef12345678")
+    bech32 = _synth_bech32_p2wpkh(bytes(range(0x20, 0x34)))
+    btc_legacy = _synth_b58check(b"\x00" + bytes(range(0x30, 0x44)))
+    for candidate in (tron, evm, bech32, btc_legacy):
+        assert chainaddr.validate_address(candidate) is not None
 
     def _ref_find(text: str):
         seen: dict[str, chainaddr.ChainAddress] = {}

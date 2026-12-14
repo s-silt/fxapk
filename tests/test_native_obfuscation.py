@@ -200,28 +200,3 @@ def test_pt_note_oversized_flagged_elf32():
     result = _analyze(files={"lib/armeabi-v7a/libvmp.so": _elf32_with_ptnote(p_flags=0x4, p_filesz=50_000)})
     sus = result.meta["native_obfuscation"]
     assert sus and any("PT_NOTE" in s for s in sus[0]["signals"])
-
-
-def test_entropy_matches_counter_reference_formula():
-    """C-level bytes.count(b) entropy matches reference Counter formula across byte distributions."""
-    import math
-    from collections import Counter
-
-    def _ref_entropy(data: bytes) -> float:
-        if not data:
-            return 0.0
-        n = len(data)
-        return -sum((c / n) * math.log2(c / n) for c in Counter(data).values())
-
-    samples = [
-        b"",
-        b"\x00" * 4096,
-        b"AB" * 2048,
-        bytes(range(256)) * 16,
-        b"\x00" * 3000 + b"\xff" * 100 + bytes(range(64)),
-        _encrypted_like(64 * 1024),
-    ]
-    for blob in samples:
-        got = NativeObfuscationAnalyzer._entropy(blob)
-        ref = _ref_entropy(blob)
-        assert abs(got - ref) < 1e-12, f"entropy mismatch: got={got} ref={ref}"

@@ -518,11 +518,16 @@ def test_parse_resources_arsc_resolves_integer_bool_xml_and_keeps_string_entries
     assert table.resolve_reference("@xml/file_paths") == "res/xml/synth_file_paths.xml"
     assert table.resolve_reference("@xml/empty_xml") is None
 
-    # Hex and decimal ID resolution across typed entries
+    # Hex IDs resolve across typed entries; bare decimal requires explicit allow_bare_decimal_typed=True
     assert table.resolve_reference("@7F020002") == "-1"
     assert table.resolve_reference("@0x7f020004") == "0x1a2b"
-    assert table.resolve_reference(str(0x7F030000)) == "true"
-    assert table.resolve_reference(str(0x7F040000)) == "res/xml/synth_file_paths.xml"
+    assert table.resolve_reference(str(0x7F030000)) is None
+    assert table.resolve_reference(str(0x7F040000)) is None
+    assert table.resolve_reference(str(0x7F030000), allow_bare_decimal_typed=True) == "true"
+    assert (
+        table.resolve_reference(str(0x7F040000), allow_bare_decimal_typed=True)
+        == "res/xml/synth_file_paths.xml"
+    )
 
     # Unsupported resource types remain unresolved
     for unsupported in (
@@ -595,36 +600,76 @@ def test_parse_resources_arsc_typed_two_hop_aliases_cycles_and_scalar_only_extra
     assert extracted.resolve_reference("@integer/only_int") == "123"
 
 
-def test_parse_resources_arsc_typed_shares_entry_and_scan_budgets(
+def test_parse_resources_arsc_typed_isolated_budgets_preserve_string_priority(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Oversized typed chunks preceding string chunks MUST NOT starve string extraction and record truncation."""
     monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 12)
     int_entries = [(i % 2, 0x10, i, i) for i in range(30)]
     raw_cap = _build_arsc(
         global_strings=["SYNTH_CAP_STR"],
         key_strings=["k_a", "k_b"],
-        type_strings=["string", "integer"],
+        type_strings=["integer", "string"],
         type_chunks=[
-            _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)]),
-            _build_type_chunk(type_id=2, entries=int_entries),
+            # Oversized integer chunk comes BEFORE string chunk!
+            _build_type_chunk(type_id=1, entries=int_entries),
+            _build_type_chunk(type_id=2, entries=[(0, 0x03, 0, 0)]),
         ],
     )
     capped = parse_resources_arsc(raw_cap)
-    assert len(capped.by_id) + len(capped.typed_by_id) <= 12
+    assert capped.resolve_reference("@string/k_a") == "SYNTH_CAP_STR"
+    assert len(capped.typed_by_id) <= 12
+    assert capped.strings_truncated is False
+    assert capped.typed_truncated is True
 
     monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 100_000)
     monkeypatch.setattr(arsc_strings, "MAX_SCANNED_ENTRIES", 40)
     raw_scan = _build_arsc(
-        global_strings=[],
+        global_strings=["SYNTH_LATE_STR"],
         key_strings=["k_late"],
-        type_strings=["integer", "bool"],
+        type_strings=["integer", "bool", "string"],
         type_chunks=[
             _build_type_chunk(type_id=1, entries=[None] * 100),
             _build_type_chunk(type_id=2, entries=[(0, 0x12, 1, 0)]),
+            _build_type_chunk(type_id=3, entries=[(0, 0x03, 0, 0)]),
         ],
     )
     scanned = parse_resources_arsc(raw_scan)
+    assert scanned.resolve_reference("@string/k_late") == "SYNTH_LATE_STR"
     assert 0x7F020000 not in scanned.typed_by_id
+    assert scanned.strings_truncated is False
+    assert scanned.typed_truncated is True
+
+    # When string chunk itself exceeds budget, strings_truncated is True and propagates to coverage receipts.
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 2)
+    monkeypatch.setattr(arsc_strings, "MAX_SCANNED_ENTRIES", 100_000)
+    raw_str_trunc = _build_arsc(
+        global_strings=["S0", "S1", "S2", "S3"],
+        key_strings=["k0", "k1", "k2", "k3"],
+        type_strings=["string"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[(i, 0x03, i, i) for i in range(4)],
+            )
+        ],
+    )
+    str_trunc = parse_resources_arsc(raw_str_trunc)
+    assert str_trunc.strings_truncated is True
+    assert len(str_trunc.by_id) == 2
+
+    from fxapk.analyzers.backend_credential import BackendCredentialAnalyzer
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+
+    ctx_trunc = FakeContext(
+        package_name="com.example.trunc",
+        manifest_xml='<manifest package="com.example.trunc"><application/></manifest>',
+        files={"resources.arsc": raw_str_trunc},
+    )
+    ck_res = ConfigKeysAnalyzer().analyze(ctx_trunc)
+    assert ck_res.meta.get("config_keys_input_errors", {}).get("arsc_strings_truncated") == 1
+    bc_res = BackendCredentialAnalyzer().analyze(ctx_trunc)
+    assert bc_res.meta.get("backend_credential_budget_exhausted") == 1
 
 
 def test_parse_resources_arsc_same_type_alias_enforcement_and_xml_nul_rejection() -> None:

@@ -1478,7 +1478,7 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
             budget_hit = budget_hit or exhausted
 
         if has_arsc and cloud_rules and cloud_hits is not None:
-            self._scan_arsc_strings(
+            arsc_truncated = self._scan_arsc_strings(
                 ctx,
                 patterns,
                 hits,
@@ -1487,6 +1487,7 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                 provider_rules=cloud_rules,
                 cloud_hits=cloud_hits,
             )
+            budget_hit = budget_hit or arsc_truncated
 
         return {
             key: value
@@ -1508,15 +1509,16 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
         default_evidence: tuple[str, ...],
         provider_rules: list[CloudProviderRule],
         cloud_hits: _CloudHits,
-    ) -> None:
-        """扫描 resources.arsc 中的 (key_name, value) 字符串资源项。绝不抛。"""
+    ) -> bool:
+        """扫描 resources.arsc 中的 (key_name, value) 字符串资源项；返回是否命中字符串预算截断。绝不抛。"""
         try:
             table = extract_resource_strings(ctx)
         except Exception:  # noqa: BLE001 — ARSC 解析失败不影响文本资源扫描
             logger.exception("[%s] 解析 resources.arsc 字符串表失败", self.name)
-            return
+            return False
+        truncated = bool(table.strings_truncated)
         if not table.entries:
-            return
+            return truncated
         key_rules = {k.lower(): r for r in provider_rules for k in r.config_keys}
         for _res_id, key_name, val in table.entries:
             if not key_name or not val:
@@ -1540,6 +1542,7 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
                                     p.evidence_to_obtain or default_evidence,
                                 ),
                             )
+        return truncated
 
     def _build_lead(
         self,

@@ -86,6 +86,8 @@ class ResourceStringTable:
     entries: tuple[tuple[int, str, str], ...]
     typed_by_id: dict[int, str] = field(default_factory=dict)
     typed_by_key: dict[tuple[str, str], str] = field(default_factory=dict)
+    strings_truncated: bool = False
+    typed_truncated: bool = False
 
     def is_empty(self) -> bool:
         return (
@@ -96,8 +98,18 @@ class ResourceStringTable:
             and not self.typed_by_key
         )
 
-    def resolve_reference(self, raw_value: str) -> str | None:
-        """Resolve ``@(string|integer|bool|xml)/<name>``, ``@7FXXXXXX``/``@0x7fxxxxxx``, or decimal app ID."""
+    def resolve_reference(
+        self,
+        raw_value: str,
+        *,
+        allow_bare_decimal_typed: bool = False,
+    ) -> str | None:
+        """Resolve ``@(string|integer|bool|xml)/<name>``, ``@7FXXXXXX``/``@0x7fxxxxxx``, or decimal app ID.
+
+        Bare decimal strings (without a leading ``@``) only resolve against ``typed_by_id``
+        when ``allow_bare_decimal_typed=True`` (e.g., ``android:resource`` attributes), so
+        plain integer literals in ``android:value`` are never misinterpreted as typed IDs.
+        """
         if not isinstance(raw_value, str):
             return None
         cleaned = raw_value.strip()
@@ -127,7 +139,8 @@ class ResourceStringTable:
                 hit = self.by_id.get(rid)
                 if hit is not None:
                     return hit[1]
-                return self.typed_by_id.get(rid)
+                if allow_bare_decimal_typed:
+                    return self.typed_by_id.get(rid)
             return None
 
         return None
@@ -334,18 +347,11 @@ def _parse_type_chunk(
     typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]],
     typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]],
     scanned_entries: list[int],
+    *,
+    target_mode: str,
+    truncated_flag: list[bool],
 ) -> None:
     if header_size < 20 or chunk_size < header_size:
-        return
-    if scanned_entries[0] >= MAX_SCANNED_ENTRIES:
-        return
-    if (
-        len(best_by_id)
-        + len(alias_by_id)
-        + len(typed_best_by_id)
-        + len(typed_alias_by_id)
-        >= MAX_STRING_ENTRIES
-    ):
         return
     type_id, flags, _reserved, entry_count, entries_start = struct.unpack_from(
         "<BBHII", mv, chunk_start + 8
@@ -355,13 +361,16 @@ def _parse_type_chunk(
     if entries_start < header_size or entries_start > chunk_size:
         return
 
-    # Resolve type name from package typeStrings pool; restrict to string + supported scalar/xml.
+    # Resolve type name from package typeStrings pool; restrict to active pass mode.
     type_idx = type_id - 1 - type_id_offset if type_id > type_id_offset else type_id - 1
     type_name = type_pool.get(type_idx)
     if type_name is None:
         return
     type_low = type_name.lower()
-    if type_low != "string" and type_low not in _SUPPORTED_SCALAR_TYPES:
+    if target_mode == "string":
+        if type_low != "string":
+            return
+    elif type_low not in _SUPPORTED_SCALAR_TYPES:
         return
 
     priority = _config_priority(mv, chunk_start, header_size)
@@ -374,19 +383,23 @@ def _parse_type_chunk(
     if offsets_start + entry_count * step > chunk_end:
         return
 
+    if entry_count > MAX_STRING_ENTRIES:
+        truncated_flag[0] = True
     capped_count = min(entry_count, MAX_STRING_ENTRIES)
     for i in range(capped_count):
         if global_pool._budget.exhausted or key_pool._budget.exhausted:
+            truncated_flag[0] = True
             break
-        if (
-            len(best_by_id)
-            + len(alias_by_id)
-            + len(typed_best_by_id)
-            + len(typed_alias_by_id)
-            >= MAX_STRING_ENTRIES
-        ):
-            break
+        if target_mode == "string":
+            if len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
+                truncated_flag[0] = True
+                break
+        else:
+            if len(typed_best_by_id) + len(typed_alias_by_id) >= MAX_STRING_ENTRIES:
+                truncated_flag[0] = True
+                break
         if scanned_entries[0] >= MAX_SCANNED_ENTRIES:
+            truncated_flag[0] = True
             break
         scanned_entries[0] += 1
 
@@ -429,7 +442,7 @@ def _parse_type_chunk(
 
         res_id = ((pkg_id & 0xFF) << 24) | ((type_id & 0xFF) << 16) | (entry_idx & 0xFFFF)
 
-        if type_low == "string":
+        if target_mode == "string":
             if val_type not in (RES_TYPE_STRING, RES_TYPE_REFERENCE):
                 continue
 
@@ -439,31 +452,34 @@ def _parse_type_chunk(
 
             key_name = key_pool.get(key_idx)
             if not key_name:
+                if key_pool._budget.exhausted:
+                    truncated_flag[0] = True
+                    break
                 continue
 
-            total_entries = (
-                len(best_by_id)
-                + len(alias_by_id)
-                + len(typed_best_by_id)
-                + len(typed_alias_by_id)
-            )
+            string_entries = len(best_by_id) + len(alias_by_id)
             if val_type == RES_TYPE_STRING:
-                if res_id not in best_by_id and total_entries >= MAX_STRING_ENTRIES:
+                if res_id not in best_by_id and string_entries >= MAX_STRING_ENTRIES:
+                    truncated_flag[0] = True
                     break
                 str_val = global_pool.get(val_data)
                 if str_val is not None:
                     best_by_id[res_id] = (priority, key_name, str_val)
+                elif global_pool._budget.exhausted:
+                    truncated_flag[0] = True
+                    break
             elif val_type == RES_TYPE_REFERENCE and _APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX:
                 prev_alias = alias_by_id.get(res_id)
                 if prev_alias is None:
-                    if total_entries >= MAX_STRING_ENTRIES:
+                    if string_entries >= MAX_STRING_ENTRIES:
+                        truncated_flag[0] = True
                         break
                     alias_by_id[res_id] = (priority, key_name, val_data)
                 elif priority < prev_alias[0]:
                     alias_by_id[res_id] = (priority, key_name, val_data)
             continue
 
-        # Scalar / xml resource types ("integer", "bool", "xml")
+        # Scalar / xml resource types ("integer", "bool", "xml") with independent budget
         if val_type == RES_TYPE_REFERENCE:
             if not (_APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX):
                 continue
@@ -483,28 +499,31 @@ def _parse_type_chunk(
 
         key_name = key_pool.get(key_idx)
         if not key_name:
+            if key_pool._budget.exhausted:
+                truncated_flag[0] = True
+                break
             continue
 
-        total_entries = (
-            len(best_by_id)
-            + len(alias_by_id)
-            + len(typed_best_by_id)
-            + len(typed_alias_by_id)
-        )
+        typed_entries = len(typed_best_by_id) + len(typed_alias_by_id)
         if val_type == RES_TYPE_REFERENCE:
             prev_typed_alias = typed_alias_by_id.get(res_id)
             if prev_typed_alias is None:
-                if total_entries >= MAX_STRING_ENTRIES:
+                if typed_entries >= MAX_STRING_ENTRIES:
+                    truncated_flag[0] = True
                     break
                 typed_alias_by_id[res_id] = (priority, type_low, key_name, val_data)
             elif priority < prev_typed_alias[0]:
                 typed_alias_by_id[res_id] = (priority, type_low, key_name, val_data)
         else:
-            if res_id not in typed_best_by_id and total_entries >= MAX_STRING_ENTRIES:
+            if res_id not in typed_best_by_id and typed_entries >= MAX_STRING_ENTRIES:
+                truncated_flag[0] = True
                 break
             formatted = _format_typed_scalar(type_low, val_type, val_data, global_pool)
             if formatted is not None:
                 typed_best_by_id[res_id] = (priority, type_low, key_name, formatted)
+            elif global_pool._budget.exhausted:
+                truncated_flag[0] = True
+                break
 
 
 def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTable:
@@ -519,55 +538,95 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
             return EMPTY_RESOURCE_STRING_TABLE
         limit = min(ftotal_size, total_len)
 
-        budget = _DecodeBudget(MAX_TOTAL_DECODED_BYTES)
-        global_pool: _StringPoolView | None = None
-        best_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = {}
-        alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]] = {}
-        typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = {}
-        typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]] = {}
-        scanned_entries: list[int] = [0]
+        global_pool_span: tuple[int, int, int] | None = None
+        package_chunks: list[tuple[int, int, int]] = []
+        strings_truncated_flag: list[bool] = [False]
+        typed_truncated_flag: list[bool] = [False]
 
         pos = fhdr_size
         chunks = 0
         while pos + 8 <= limit and chunks < MAX_ARSC_CHUNKS:
-            if (
-                scanned_entries[0] >= MAX_SCANNED_ENTRIES
-                or (
-                    len(best_by_id)
-                    + len(alias_by_id)
-                    + len(typed_best_by_id)
-                    + len(typed_alias_by_id)
-                    >= MAX_STRING_ENTRIES
-                )
-            ):
-                break
             chunks += 1
             ctype, chdr_size, csize = struct.unpack_from("<HHI", mv, pos)
             if chdr_size < 8 or csize < chdr_size or pos + csize > limit:
                 break
-
-            if ctype == RES_STRING_POOL_TYPE and global_pool is None:
-                try:
-                    global_pool = _StringPoolView(mv, pos, chdr_size, csize, budget)
-                except ValueError:
-                    logger.debug("[arsc_strings] 畸形全局字符串池，中止 ARSC 解析")
-                    return EMPTY_RESOURCE_STRING_TABLE
-            elif ctype == RES_TABLE_PACKAGE_TYPE and global_pool is not None:
-                _parse_package_chunk(
-                    mv,
-                    pos,
-                    chdr_size,
-                    csize,
-                    global_pool,
-                    budget,
-                    best_by_id,
-                    alias_by_id,
-                    typed_best_by_id,
-                    typed_alias_by_id,
-                    scanned_entries,
-                )
-
+            if ctype == RES_STRING_POOL_TYPE and global_pool_span is None:
+                global_pool_span = (pos, chdr_size, csize)
+            elif ctype == RES_TABLE_PACKAGE_TYPE and global_pool_span is not None:
+                package_chunks.append((pos, chdr_size, csize))
             pos += csize
+        if pos + 8 <= limit and chunks >= MAX_ARSC_CHUNKS:
+            strings_truncated_flag[0] = True
+            typed_truncated_flag[0] = True
+
+        if global_pool_span is None:
+            return EMPTY_RESOURCE_STRING_TABLE
+
+        str_budget = _DecodeBudget(MAX_TOTAL_DECODED_BYTES)
+        typed_budget = _DecodeBudget(MAX_TOTAL_DECODED_BYTES)
+        try:
+            str_global_pool = _StringPoolView(mv, *global_pool_span, str_budget)
+            typed_global_pool = _StringPoolView(mv, *global_pool_span, typed_budget)
+        except ValueError:
+            logger.debug("[arsc_strings] 畸形全局字符串池，中止 ARSC 解析")
+            return EMPTY_RESOURCE_STRING_TABLE
+
+        best_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = {}
+        alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]] = {}
+        typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = {}
+        typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]] = {}
+        str_scanned_entries: list[int] = [0]
+        typed_scanned_entries: list[int] = [0]
+
+        # Pass 1: parse all "string" chunks first with 100% baseline budget priority.
+        for pkg_pos, pkg_hdr_size, pkg_csize in package_chunks:
+            if (
+                str_budget.exhausted
+                or str_scanned_entries[0] >= MAX_SCANNED_ENTRIES
+                or (len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES)
+            ):
+                strings_truncated_flag[0] = True
+                break
+            _parse_package_chunk(
+                mv,
+                pkg_pos,
+                pkg_hdr_size,
+                pkg_csize,
+                str_global_pool,
+                str_budget,
+                best_by_id,
+                alias_by_id,
+                typed_best_by_id,
+                typed_alias_by_id,
+                str_scanned_entries,
+                target_mode="string",
+                truncated_flag=strings_truncated_flag,
+            )
+
+        # Pass 2: parse typed scalar/xml chunks with completely independent budgets.
+        for pkg_pos, pkg_hdr_size, pkg_csize in package_chunks:
+            if (
+                typed_budget.exhausted
+                or typed_scanned_entries[0] >= MAX_SCANNED_ENTRIES
+                or (len(typed_best_by_id) + len(typed_alias_by_id) >= MAX_STRING_ENTRIES)
+            ):
+                typed_truncated_flag[0] = True
+                break
+            _parse_package_chunk(
+                mv,
+                pkg_pos,
+                pkg_hdr_size,
+                pkg_csize,
+                typed_global_pool,
+                typed_budget,
+                best_by_id,
+                alias_by_id,
+                typed_best_by_id,
+                typed_alias_by_id,
+                typed_scanned_entries,
+                target_mode="typed",
+                truncated_flag=typed_truncated_flag,
+            )
 
         # Resolve up to 2 hops of string-to-string resource aliases (cycle-safe).
         for _ in range(2):
@@ -580,7 +639,8 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                     continue
                 existing = best_by_id.get(res_id)
                 if existing is None:
-                    if len(best_by_id) + len(typed_best_by_id) >= MAX_STRING_ENTRIES:
+                    if len(best_by_id) >= MAX_STRING_ENTRIES:
+                        strings_truncated_flag[0] = True
                         break
                     best_by_id[res_id] = (prio, key_name, target[2])
                     resolved_any = True
@@ -614,7 +674,8 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                     continue
                 existing_typed = typed_best_by_id.get(res_id)
                 if existing_typed is None:
-                    if len(best_by_id) + len(typed_best_by_id) >= MAX_STRING_ENTRIES:
+                    if len(typed_best_by_id) >= MAX_STRING_ENTRIES:
+                        typed_truncated_flag[0] = True
                         break
                     typed_best_by_id[res_id] = (prio, type_low, key_name, target_val)
                     resolved_any = True
@@ -624,7 +685,9 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
             if not resolved_any:
                 break
 
-        if not best_by_id and not typed_best_by_id:
+        strings_truncated = bool(strings_truncated_flag[0] or str_budget.exhausted)
+        typed_truncated = bool(typed_truncated_flag[0] or typed_budget.exhausted)
+        if not best_by_id and not typed_best_by_id and not strings_truncated and not typed_truncated:
             return EMPTY_RESOURCE_STRING_TABLE
 
         by_id: dict[int, tuple[str, str]] = {}
@@ -658,6 +721,8 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
             entries=tuple(entries_list),
             typed_by_id=typed_by_id,
             typed_by_key=typed_by_key,
+            strings_truncated=strings_truncated,
+            typed_truncated=typed_truncated,
         )
     except Exception:  # noqa: BLE001 — malformed ARSC must never crash analyzers
         logger.debug("[arsc_strings] 解析 resources.arsc 失败", exc_info=True)
@@ -678,6 +743,9 @@ def _parse_package_chunk(
     typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]],
     typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]],
     scanned_entries: list[int],
+    *,
+    target_mode: str,
+    truncated_flag: list[bool],
 ) -> None:
     if pkg_hdr_size < 284 or pkg_size < pkg_hdr_size:
         return
@@ -698,16 +766,17 @@ def _parse_package_chunk(
     pos = pkg_start + pkg_hdr_size
     chunks = 0
     while pos + 8 <= pkg_end and chunks < MAX_ARSC_CHUNKS:
+        entry_count_now = (
+            len(best_by_id) + len(alias_by_id)
+            if target_mode == "string"
+            else len(typed_best_by_id) + len(typed_alias_by_id)
+        )
         if (
-            scanned_entries[0] >= MAX_SCANNED_ENTRIES
-            or (
-                len(best_by_id)
-                + len(alias_by_id)
-                + len(typed_best_by_id)
-                + len(typed_alias_by_id)
-                >= MAX_STRING_ENTRIES
-            )
+            budget.exhausted
+            or scanned_entries[0] >= MAX_SCANNED_ENTRIES
+            or entry_count_now >= MAX_STRING_ENTRIES
         ):
+            truncated_flag[0] = True
             break
         chunks += 1
         ctype, chdr_size, csize = struct.unpack_from("<HHI", mv, pos)
@@ -729,8 +798,12 @@ def _parse_package_chunk(
                 typed_best_by_id,
                 typed_alias_by_id,
                 scanned_entries,
+                target_mode=target_mode,
+                truncated_flag=truncated_flag,
             )
         pos += csize
+    if pos + 8 <= pkg_end and chunks >= MAX_ARSC_CHUNKS:
+        truncated_flag[0] = True
 
 
 def _pool_at_offset(
@@ -943,8 +1016,18 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 entries=entries,
                 typed_by_id=typed_by_id,
                 typed_by_key=typed_by_key,
+                strings_truncated=arsc_table.strings_truncated,
+                typed_truncated=arsc_table.typed_truncated,
             )
-            if (by_id or by_name or entries or typed_by_id or typed_by_key)
+            if (
+                by_id
+                or by_name
+                or entries
+                or typed_by_id
+                or typed_by_key
+                or arsc_table.strings_truncated
+                or arsc_table.typed_truncated
+            )
             else EMPTY_RESOURCE_STRING_TABLE
         )
 

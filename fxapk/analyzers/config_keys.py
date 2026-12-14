@@ -295,6 +295,16 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             except Exception:  # noqa: BLE001 — 单源失败不影响其余
                 logger.exception("[%s] 扫描 resources.arsc 字符串表失败", self.name)
 
+        if arsc_table is not None:
+            if arsc_table.strings_truncated:
+                input_errors["arsc_strings_truncated"] = (
+                    input_errors.get("arsc_strings_truncated", 0) + 1
+                )
+            if arsc_table.typed_truncated:
+                input_errors["arsc_typed_truncated"] = (
+                    input_errors.get("arsc_typed_truncated", 0) + 1
+                )
+
         if input_errors:
             result.meta["config_keys_input_errors"] = dict(input_errors)
             logger.warning(
@@ -398,7 +408,9 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         raw = raw.strip()
         is_resource_attr = value is None and resource is not None
         if arsc_table is not None and raw:
-            resolved = arsc_table.resolve_reference(raw)
+            resolved = arsc_table.resolve_reference(
+                raw, allow_bare_decimal_typed=is_resource_attr
+            )
             if resolved is not None and resolved.strip():
                 return resolved.strip(), False
         if raw.startswith("@"):

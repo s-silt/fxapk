@@ -22,6 +22,7 @@ import logging
 import math
 import re
 import struct
+from collections import Counter
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import NATIVE_LIB_BENIGN_SUBSTR, sample_so_bytes
@@ -275,15 +276,7 @@ class NativeObfuscationAnalyzer(BaseAnalyzer):
         if not data:
             return 0.0
         n = len(data)
-        log2 = math.log2
-        count = data.count
-        total = 0.0
-        for b in range(256):
-            c = count(b)
-            if c:
-                p = c / n
-                total -= p * log2(p)
-        return total
+        return -sum((c / n) * math.log2(c / n) for c in Counter(data).values())
 
     @staticmethod
     def _string_density(data: bytes) -> float:

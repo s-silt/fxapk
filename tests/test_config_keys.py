@@ -601,6 +601,7 @@ def test_arsc_scalar_and_xml_metadata_resolution_emits_zero_non_string_noise() -
         "  <application>\n"
         '    <meta-data android:name="SYNTH_RETRY" android:value="@integer/retry_limit"/>\n'
         '    <meta-data android:name="SYNTH_NEG" android:value="@7F010001"/>\n'
+        f'    <meta-data android:name="SYNTH_LITERAL_NUM" android:value="{0x7F010000}"/>\n'
         f'    <meta-data android:name="SYNTH_HEX" android:resource="{0x7F010002}"/>\n'
         '    <meta-data android:name="SYNTH_PUSH" android:value="@bool/push_enabled"/>\n'
         '    <meta-data android:name="SYNTH_DEBUG" android:value="@bool/debug_enabled"/>\n'
@@ -621,6 +622,9 @@ def test_arsc_scalar_and_xml_metadata_resolution_emits_zero_non_string_noise() -
 
     assert "SYNTH_RETRY=5" in leads
     assert "SYNTH_NEG=-7" in leads
+    # Plain integer literal in android:value matching an integer resource ID MUST stay literal!
+    assert f"SYNTH_LITERAL_NUM={0x7F010000}" in leads
+    assert "SYNTH_LITERAL_NUM=5" not in leads
     assert "SYNTH_HEX=0x2a" in leads
     assert "SYNTH_PUSH=true" in leads
     assert "SYNTH_DEBUG=false" in leads
