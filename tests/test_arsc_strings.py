@@ -838,12 +838,43 @@ def test_parse_resources_arsc_same_type_alias_enforcement_and_xml_nul_rejection(
     assert table.resolve_reference("@xml/xml_direct_nul_embedded") is None
 
 
-def test_parse_resources_arsc_three_hop_alias_marks_truncation_and_blocks_no_remote_config() -> None:
-    """3-hop aliases stop at the 2-hop cap, set truncated flags, and block no_remote_config; cycles do NOT."""
+def test_parse_resources_arsc_multihop_aliases_hop_cap_and_cycles() -> None:
+    """3-hop acyclic aliases resolve regardless of order (no baseline regression); >MAX_ALIAS_HOPS marks truncation; cycles do NOT."""
+    from fxapk.analyzers.backend_credential import BackendCredentialAnalyzer
     from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
     from fxapk.core import visibility
 
-    # Typed 3-hop chain: int_a -> int_b -> int_c -> int_d (42)
+    # Target-first AND forward-order 3-hop string chains MUST both resolve (reusing memoized acyclic results).
+    # Target-first: entry 0 = direct, entry 1 -> 0, entry 2 -> 1, entry 3 -> 2 (protected cloud key).
+    raw_str_3hop_target_first = _build_arsc(
+        global_strings=["SYNTH_3HOP_ALIYUN_SECRET_778899"],
+        key_strings=["str_base", "str_h1", "str_h2", "aliyun_access_key_secret"],
+        type_strings=["string"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x03, 0, 0),
+                    (1, 0x01, 0x7F010000, 1),
+                    (2, 0x01, 0x7F010001, 2),
+                    (3, 0x01, 0x7F010002, 3),
+                ],
+            )
+        ],
+    )
+    t_str3 = parse_resources_arsc(raw_str_3hop_target_first)
+    assert t_str3.resolve_reference("@string/aliyun_access_key_secret") == "SYNTH_3HOP_ALIYUN_SECRET_778899"
+    assert t_str3.strings_truncated is False
+    bc_3hop = BackendCredentialAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.hop3cred",
+            manifest_xml='<manifest package="com.example.hop3cred"><application/></manifest>',
+            files={"resources.arsc": raw_str_3hop_target_first},
+        )
+    )
+    assert any("SYNTH_3HOP_ALIYUN_SECRET_778899" in lead.value for lead in bc_3hop.leads)
+
+    # Forward-order 3-hop typed chain also resolves cleanly.
     raw_int_3hop = _build_arsc(
         global_strings=[],
         key_strings=["int_a", "int_b", "int_c", "int_d"],
@@ -860,23 +891,39 @@ def test_parse_resources_arsc_three_hop_alias_marks_truncation_and_blocks_no_rem
             )
         ],
     )
-    t_int = parse_resources_arsc(raw_int_3hop)
-    assert t_int.resolve_reference("@integer/int_b") == "42"
-    assert t_int.resolve_reference("@integer/int_a") is None
-    assert t_int.typed_truncated is True
-    assert t_int.strings_truncated is False
+    t_int3 = parse_resources_arsc(raw_int_3hop)
+    assert t_int3.resolve_reference("@integer/int_a") == "42"
+    assert t_int3.typed_truncated is False
+
+    # Chain exceeding MAX_ALIAS_HOPS (17 hops) stops at cap, marks truncated, and blocks no_remote_config.
+    hop_limit = arsc_strings.MAX_ALIAS_HOPS
+    deep_keys = [f"k_{i}" for i in range(hop_limit + 2)]
+    deep_int_entries = [
+        (i, 0x01, 0x7F010000 + i + 1, i) for i in range(hop_limit + 1)
+    ] + [(hop_limit + 1, 0x10, 42, hop_limit + 1)]
+    raw_deep_int = _build_arsc(
+        global_strings=[],
+        key_strings=deep_keys,
+        type_strings=["integer"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=deep_int_entries)],
+    )
+    t_deep_int = parse_resources_arsc(raw_deep_int)
+    assert t_deep_int.resolve_reference("@integer/k_1") == "42"
+    assert t_deep_int.resolve_reference("@integer/k_0") is None
+    assert t_deep_int.typed_truncated is True
+    assert t_deep_int.strings_truncated is False
 
     manifest = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
-        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.hop3">\n'
-        '  <application><meta-data android:name="SYNTH_HOP3" android:value="@integer/int_a"/></application>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.hopcap">\n'
+        '  <application><meta-data android:name="SYNTH_HOPCAP" android:value="@integer/k_0"/></application>\n'
         "</manifest>\n"
     )
     ck_res = ConfigKeysAnalyzer().analyze(
         FakeContext(
-            package_name="com.example.hop3",
+            package_name="com.example.hopcap",
             manifest_xml=manifest,
-            files={"resources.arsc": raw_int_3hop},
+            files={"resources.arsc": raw_deep_int},
         )
     )
     assert ck_res.meta.get("config_keys_budget_exhausted") is True
@@ -888,28 +935,21 @@ def test_parse_resources_arsc_three_hop_alias_marks_truncation_and_blocks_no_rem
     assert vis["claims"]["no_remote_config"]["eligible"] is False
     assert "no_remote_config" in vis.get("blocked_claims", [])
 
-    # String 3-hop chain: str_a -> str_b -> str_c -> str_d ("SYNTH_STR_42")
-    raw_str_3hop = _build_arsc(
+    # Deep string chain exceeding MAX_ALIAS_HOPS also sets strings_truncated.
+    deep_str_entries = [
+        (i, 0x01, 0x7F010000 + i + 1, i) for i in range(hop_limit + 1)
+    ] + [(hop_limit + 1, 0x03, 0, hop_limit + 1)]
+    raw_deep_str = _build_arsc(
         global_strings=["SYNTH_STR_42"],
-        key_strings=["str_a", "str_b", "str_c", "str_d"],
+        key_strings=deep_keys,
         type_strings=["string"],
-        type_chunks=[
-            _build_type_chunk(
-                type_id=1,
-                entries=[
-                    (0, 0x01, 0x7F010001, 0),
-                    (1, 0x01, 0x7F010002, 1),
-                    (2, 0x01, 0x7F010003, 2),
-                    (3, 0x03, 0, 3),
-                ],
-            )
-        ],
+        type_chunks=[_build_type_chunk(type_id=1, entries=deep_str_entries)],
     )
-    t_str = parse_resources_arsc(raw_str_3hop)
-    assert t_str.resolve_reference("@string/str_b") == "SYNTH_STR_42"
-    assert t_str.resolve_reference("@string/str_a") is None
-    assert t_str.strings_truncated is True
-    assert t_str.typed_truncated is False
+    t_deep_str = parse_resources_arsc(raw_deep_str)
+    assert t_deep_str.resolve_reference("@string/k_1") == "SYNTH_STR_42"
+    assert t_deep_str.resolve_reference("@string/k_0") is None
+    assert t_deep_str.strings_truncated is True
+    assert t_deep_str.typed_truncated is False
 
     # Confirmed 2-, 3-, and 4-node alias cycles MUST NOT set truncated flags.
     raw_cycles = _build_arsc(
@@ -947,6 +987,80 @@ def test_parse_resources_arsc_three_hop_alias_marks_truncation_and_blocks_no_rem
     assert t_cyc.resolve_reference("@string/c3a") is None
     assert t_cyc.typed_truncated is False
     assert t_cyc.strings_truncated is False
+
+
+def test_broken_default_alias_preserves_locale_direct_string_evidence_and_records_gap() -> None:
+    """A dangling default alias must NOT leak locale fallback via resolve_reference, yet MUST preserve direct locale strings in entries and emit a coverage gap."""
+    from fxapk.analyzers.backend_credential import BackendCredentialAnalyzer
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+
+    default_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[(0, 0x01, 0x7F019999, 0)],  # default alias -> missing target
+    )
+    locale_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[(0, 0x03, 0, 0)],  # en-GB direct credential string
+        config_locale=(b"en", b"GB"),
+    )
+    raw = _build_arsc(
+        global_strings=["SYNTH_LOCALE_CREDENTIAL_01"],
+        key_strings=["aliyun_access_key_secret"],
+        type_strings=["string"],
+        type_chunks=[default_chunk, locale_chunk],
+    )
+    table = parse_resources_arsc(raw)
+    # Reference resolution does NOT impersonate the broken default alias with en-GB.
+    assert table.resolve_reference("@string/aliyun_access_key_secret") is None
+    assert table.resolve_reference("@7F010000") is None
+    # Direct locale evidence IS retained in entries for scanning, and coverage gap IS recorded.
+    assert (0x7F010000, "aliyun_access_key_secret", "SYNTH_LOCALE_CREDENTIAL_01") in table.entries
+    assert table.strings_truncated is True
+
+    ctx = FakeContext(
+        package_name="com.example.localecred",
+        manifest_xml='<manifest package="com.example.localecred"><application/></manifest>',
+        files={"resources.arsc": raw},
+    )
+    ck_res = ConfigKeysAnalyzer().analyze(ctx)
+    assert any("SYNTH_LOCALE_CREDENTIAL_01" in lead.value for lead in ck_res.leads)
+    assert ck_res.meta.get("config_keys_budget_exhausted") is True
+    bc_res = BackendCredentialAnalyzer().analyze(ctx)
+    assert any("SYNTH_LOCALE_CREDENTIAL_01" in lead.value for lead in bc_res.leads)
+    assert bc_res.meta.get("backend_credential_budget_exhausted") == 1
+
+
+def test_xml_path_binding_caches_duplicate_paths_and_enforces_work_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reused XML paths hit the validation cache without multiplying work; distinct paths exceeding the budget fail closed with typed_truncated."""
+    monkeypatch.setattr(arsc_strings, "MAX_XML_PATH_VALIDATION_CHARS", 128)
+    shared_path = "res/xml/" + ("a" * 52) + ".xml"  # 64 chars
+    # 50 XML entries sharing one 64-char path only charge 64 chars once (<= 128).
+    shared_entries = [(i % 2, 0x03, 0, i) for i in range(50)]
+    raw_shared = _build_arsc(
+        global_strings=[shared_path],
+        key_strings=["x0", "x1"],
+        type_strings=["xml"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=shared_entries)],
+    )
+    t_shared = parse_resources_arsc(raw_shared, apk_members=["resources.arsc"])
+    assert t_shared.typed_truncated is False
+    assert t_shared.unbound_xml_by_id[0x7F010000] == "missing"
+    assert t_shared.unbound_xml_by_id[0x7F010031] == "missing"
+
+    # 4 distinct 64-char paths = 256 chars > 128 budget -> later entries fail closed with budget_exhausted & typed_truncated.
+    distinct_paths = [f"res/xml/p{i}_" + ("b" * 49) + ".xml" for i in range(4)]
+    raw_distinct = _build_arsc(
+        global_strings=distinct_paths,
+        key_strings=["d0", "d1", "d2", "d3"],
+        type_strings=["xml"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(i, 0x03, i, i) for i in range(4)])],
+    )
+    t_distinct = parse_resources_arsc(raw_distinct, apk_members=["resources.arsc"])
+    assert t_distinct.typed_truncated is True
+    assert t_distinct.unbound_xml_by_id[0x7F010000] == "missing"
+    assert t_distinct.unbound_xml_by_id[0x7F010003] == "budget_exhausted"
 
 
 def test_parse_resources_arsc_rejects_dense_tables_exceeding_16bit_entry_id_width() -> None:

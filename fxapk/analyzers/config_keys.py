@@ -143,6 +143,7 @@ _DEC_APP_RES_ID_RE = re.compile(r"^[0-9]{10}$")
 _APP_RES_ID_MIN = 0x7F000000
 _APP_RES_ID_MAX = 0x7FFFFFFF
 _NON_CREDENTIAL_RESOURCE_TYPES: frozenset[str] = frozenset({"bool", "integer", "xml"})
+_NON_CREDENTIAL_GENERAL_RESOURCE_TYPES: frozenset[str] = frozenset({"bool", "xml"})
 
 # 调证研判建议三态。
 _ADVICE_NEED = "建议调证"
@@ -336,11 +337,13 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 "，".join(f"{k}×{v}" for k, v in sorted(input_errors.items())),
             )
 
-        # 受保护云键值缺失 / 空 / 纯空白，或仍为无法解析的资源引用：跳过，不产空壳线索。
+        # 受保护云键值缺失 / 空 / 纯空白，或仍为无法解析的资源引用：跳过，不产空壳线索；
+        # 但已识别为 XML 成员绑定失败（ck.unbound_reason is not None）的条目保留，走普通低置信未绑定分支留痕。
         keys = [
             ck
             for ck in keys
             if not self._is_protected_cloud_config_key(ck.name, protected_cloud_keys)
+            or ck.unbound_reason is not None
             or (ck.value.strip() and not ck.reference and ck.value.strip() != "@资源引用")
         ]
         # 去重（同 name+value+location 只保留一条）。
@@ -349,6 +352,11 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         # 每个 key=value → 一条 CONFIG_KEY Lead；敏感凭据额外 Finding。
         for ck in keys:
             try:
+                if ck.unbound_reason is not None:
+                    result.leads.append(
+                        self._build_lead(ck, patterns, default_evidence, unknown_subject)
+                    )
+                    continue
                 if self._is_protected_cloud_config_key(ck.name, protected_cloud_keys):
                     if ck.resource_type in _NON_CREDENTIAL_RESOURCE_TYPES:
                         result.leads.append(
@@ -1002,6 +1010,28 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 notes=(
                     f"XML 资源引用未绑定到当前 APK 成员（{ck.unbound_reason}），"
                     "保留原引用，未回退本机路径。"
+                ),
+            )
+        if ck.resource_type in _NON_CREDENTIAL_GENERAL_RESOURCE_TYPES:
+            advice = _ADVICE_SKIP if self._advice_for(ck.name, None) == _ADVICE_SKIP else _ADVICE_REVIEW
+            return Lead(
+                category=LeadCategory.CONFIG_KEY,
+                value=f"{ck.name}={ck.value}",
+                subject=unknown_subject,
+                where_to_request=unknown_subject,
+                evidence_to_obtain=list(default_evidence),
+                confidence=Confidence.LOW,
+                advice=advice,
+                source_refs=[
+                    Evidence(
+                        source=ck.source,
+                        location=ck.location,
+                        snippet=_truncate(ck.value),
+                    )
+                ],
+                notes=(
+                    f"配置项解析为非凭据资源类型（@{ck.resource_type}），"
+                    "仅留存普通配置证据，不作为凭据调证标的。"
                 ),
             )
         match = self._match_pattern(ck.name, patterns)

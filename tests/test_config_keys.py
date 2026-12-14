@@ -789,3 +789,154 @@ def test_unbound_missing_unsafe_and_ambiguous_xml_refs_preserve_ref_and_record_g
     assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
     assert vis["claims"]["no_remote_config"]["eligible"] is False
     assert "no_remote_config" in vis.get("blocked_claims", [])
+
+
+def test_unbound_cloud_xml_preserved_and_non_cloud_sdk_xml_bool_downgraded() -> None:
+    """Unbound XML on protected cloud key stays visible as low-confidence unbound item; non-cloud SDK XML/bool stays ordinary evidence."""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=["res/xml/bound_sdk.xml", "res/xml/missing_cloud.xml"],
+        key_strings=["bound_sdk_xml", "missing_cloud_xml", "sdk_flag"],
+        type_strings=["xml", "bool"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x03, 0, 0),  # 0x7F010000 -> bound
+                    (1, 0x03, 1, 1),  # 0x7F010001 -> missing
+                ],
+            ),
+            _build_type_chunk(type_id=2, entries=[(2, 0x12, 1, 0)]),  # 0x7F020000 -> true
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.sdktyped">\n'
+        "  <application>\n"
+        '    <meta-data android:name="aliyun_access_key_secret" android:resource="@xml/missing_cloud_xml"/>\n'
+        '    <meta-data android:name="GETUI_APPID" android:resource="@xml/bound_sdk_xml"/>\n'
+        '    <meta-data android:name="UMENG_APPKEY" android:value="@bool/sdk_flag"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    ctx = FakeContext(
+        package_name="com.example.sdktyped",
+        manifest_xml=manifest,
+        files={
+            "resources.arsc": raw_arsc,
+            "res/xml/bound_sdk.xml": b"<cfg/>",
+        },
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    # Protected cloud key pointing to missing XML is NOT dropped; stays visible with location + unbound reason, never vendor/HIGH.
+    cloud_unbound = leads["aliyun_access_key_secret=@xml/missing_cloud_xml"]
+    assert cloud_unbound.confidence is Confidence.LOW
+    assert cloud_unbound.advice == "待核"
+    assert cloud_unbound.where_to_request == "待核（应用配置）"
+    assert cloud_unbound.source_refs[0].location == "meta-data[aliyun_access_key_secret]"
+    assert "missing" in cloud_unbound.notes
+    assert result.meta.get("config_keys_read_failed") == 1
+
+    # Non-cloud SDK keys referencing bound XML / bool stay ordinary low-confidence config evidence (not vendor/HIGH/建议调证).
+    for sdk_val, expected_type in (
+        ("GETUI_APPID=res/xml/bound_sdk.xml", "@xml"),
+        ("UMENG_APPKEY=true", "@bool"),
+    ):
+        sdk_lead = leads[sdk_val]
+        assert sdk_lead.confidence is Confidence.LOW
+        assert sdk_lead.advice == "待核"
+        assert sdk_lead.where_to_request == "待核（应用配置）"
+        assert expected_type in sdk_lead.notes
+    assert all(f.category != "secret" for f in result.findings)
+
+
+def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Via the real split APK loader, base resources.arsc XML refs may ONLY bind members inside base.apk, never another split."""
+    import hashlib
+
+    from fxapk.core import apk, visibility
+    from fxapk.core.models import AnalysisConfig
+    from fxapk.core.snapshot import SnapshotContext
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+    from tests.test_split_apk_bundle import FIXTURES, SIGNER, SPLIT_HASHES
+
+    monkeypatch.setattr(apk.tools, "resolve_apksigner", lambda: (["fake-apksigner"], {}))
+
+    def _fake_verify(args: list[str], **kwargs: object) -> apk.proctree.OwnedRun:
+        valid = hashlib.sha256(Path(args[-1]).read_bytes()).hexdigest() in SPLIT_HASHES.values()
+        v3 = "--max-sdk-version" not in args
+        stdout = (
+            "Verified using v2 scheme (APK Signature Scheme v2): true\n"
+            f"Verified using v3 scheme (APK Signature Scheme v3): {str(v3).lower()}\n"
+            f"Number of signers: 1\nSigner #1 certificate SHA-256 digest: {SIGNER}\n"
+        )
+        return apk.proctree.OwnedRun(0 if valid else 1, stdout, "", False, True, True, False, ())
+
+    monkeypatch.setattr(apk.proctree, "run_owned", _fake_verify)
+
+    ctx = apk.load_apk(str(FIXTURES / "fixture.xapk"), AnalysisConfig(online=False))
+    assert isinstance(ctx, SnapshotContext)
+    # Merged file list contains assets/fixture.txt (from assets.apk) and AndroidManifest.xml (from base.apk).
+    assert "assets/fixture.txt" in ctx.list_files()
+    assert "AndroidManifest.xml" in ctx.list_files()
+    file_sources = (ctx.main_dex_report or {})["split_bundle"]["file_sources"]
+    assert file_sources["resources.arsc"]["split_sha256"] == file_sources["AndroidManifest.xml"]["split_sha256"]
+    assert file_sources["resources.arsc"]["split_sha256"] != file_sources["assets/fixture.txt"]["split_sha256"]
+
+    raw_arsc = _build_arsc(
+        global_strings=["AndroidManifest.xml", "assets/fixture.txt"],
+        key_strings=["base_xml", "cross_split_xml"],
+        type_strings=["xml"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x03, 0, 0),  # 0x7F010000 -> member owned by base.apk
+                    (1, 0x03, 1, 1),  # 0x7F010001 -> member owned ONLY by assets.apk
+                ],
+            )
+        ],
+    )
+    ctx._files["resources.arsc"] = raw_arsc
+    assert ctx.declared_sizes is not None
+    ctx.declared_sizes["resources.arsc"] = len(raw_arsc)
+    ctx.manifest_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.wavezero.fixture">\n'
+        "  <application>\n"
+        '    <meta-data android:name="BASE_XML_REF" android:resource="@xml/base_xml"/>\n'
+        '    <meta-data android:name="SPLIT_XML_REF" android:resource="@xml/cross_split_xml"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    assert "BASE_XML_REF=AndroidManifest.xml" in leads
+    assert "SPLIT_XML_REF=@xml/cross_split_xml" in leads
+    assert "missing" in leads["SPLIT_XML_REF=@xml/cross_split_xml"].notes
+    assert result.meta.get("config_keys_read_failed") == 1
+    assert result.meta.get("config_keys_input_errors", {}).get("arsc_xml_unbound_missing") == 1
+    vis = visibility.assess(
+        {"meta": {**result.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+
+    # Missing split provenance fails closed with split_source_unknown.
+    ctx_no_src = FakeContext(
+        package_name="com.example.nosrc",
+        manifest_xml=ctx.manifest_xml,
+        files={"resources.arsc": raw_arsc, "AndroidManifest.xml": b"<base/>"},
+    )
+    setattr(ctx_no_src, "main_dex_report", {"split_bundle": {"input_kind": "xapk"}})
+    res_no_src = _analyzer().analyze(ctx_no_src)
+    leads_no_src = _leads_by_value(res_no_src)
+    assert "BASE_XML_REF=@xml/base_xml" in leads_no_src
+    assert "split_source_unknown" in leads_no_src["BASE_XML_REF=@xml/base_xml"].notes
+    assert res_no_src.meta.get("config_keys_read_failed") == 2

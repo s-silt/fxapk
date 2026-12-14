@@ -35,6 +35,10 @@ MAX_SINGLE_STRING_BYTES: int = 32_768
 MAX_TOTAL_DECODED_BYTES: int = 16 * 1024 * 1024
 MAX_STRING_ENTRIES: int = 100_000
 MAX_SCANNED_ENTRIES: int = 500_000
+MAX_ALIAS_HOPS: int = 16
+MAX_ALIAS_RESOLUTION_STEPS: int = 200_000
+MAX_XML_MEMBER_PATH_CHARS: int = 4_096
+MAX_XML_PATH_VALIDATION_CHARS: int = 4 * 1024 * 1024
 
 MAX_XML_STRINGS_FILES: int = 64
 MAX_XML_STRINGS_FILE_BYTES: int = 4 * 1024 * 1024
@@ -68,7 +72,6 @@ _SUPPORTED_SCALAR_TYPES: frozenset[str] = frozenset({"integer", "bool", "xml"})
 _NO_ENTRY_32: int = 0xFFFFFFFF
 _NO_ENTRY_16: int = 0xFFFF
 _MAX_DENSE_ENTRY_COUNT: int = 0x10000  # 16-bit Android resource entry ID space (0x0000..0xFFFF)
-_MAX_ALIAS_CYCLE_PROBE: int = 4
 
 _APP_RES_ID_MIN: int = 0x7F000000
 _APP_RES_ID_MAX: int = 0x7FFFFFFF
@@ -82,7 +85,7 @@ _XML_ASCII_WS = " \t\r\n"
 
 def _is_safe_xml_member_path(path: str) -> bool:
     """Validate an Android ``R.xml.*`` APK member path syntactically (relative POSIX, no traversal)."""
-    if not isinstance(path, str) or not path or path != path.strip():
+    if not isinstance(path, str) or not path or len(path) > MAX_XML_MEMBER_PATH_CHARS or path != path.strip():
         return False
     if "\x00" in path or "\\" in path or ":" in path or path.startswith("/"):
         return False
@@ -617,10 +620,234 @@ def _parse_type_chunk(
                 break
 
 
+def _resolve_string_alias_graph(
+    best_by_id: dict[int, tuple[tuple[int, int, int], str, str]],
+    alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]],
+    strings_truncated_flag: list[bool],
+) -> tuple[
+    dict[int, tuple[tuple[int, int, int], str, str]],
+    dict[int, tuple[tuple[int, int, int], str, str]],
+]:
+    """Resolve acyclic string aliases via O(V) memoized iterative traversal under hop & step caps.
+
+    Returns ``(resolved_ref_by_id, preserved_direct_only_by_id)``:
+    - ``resolved_ref_by_id`` backs reference lookups (``by_id`` / ``by_name``); a winning default
+      alias that fails to resolve never falls back to a lower-priority locale value.
+    - ``preserved_direct_only_by_id`` retains any direct (e.g. locale) string whose ID was popped
+      from ``resolved_ref_by_id`` so analyzer scanning via ``entries`` never loses direct evidence.
+    """
+    resolved_ref_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = dict(best_by_id)
+    preserved_direct_only_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = {}
+
+    # memo[node] = (status, value, hops_to_direct)
+    # status in {"ok", "cycle", "missing", "hop_cap", "step_cap"}
+    memo: dict[int, tuple[str, str | None, int]] = {}
+    steps = 0
+
+    for res_id, alias in alias_by_id.items():
+        direct = best_by_id.get(res_id)
+        if direct is not None and direct[0] <= alias[0]:
+            continue
+
+        if res_id not in memo:
+            path: list[int] = [res_id]
+            path_index: dict[int, int] = {res_id: 0}
+            while True:
+                if steps >= MAX_ALIAS_RESOLUTION_STEPS:
+                    strings_truncated_flag[0] = True
+                    for node in path:
+                        memo[node] = ("step_cap", None, 0)
+                    break
+                steps += 1
+                cur = path[-1]
+                nxt = alias_by_id[cur][2]
+
+                cached = memo.get(nxt)
+                if cached is not None:
+                    c_status, c_val, c_depth = cached
+                    if c_status == "ok" and c_val is not None:
+                        for dist, node in enumerate(reversed(path), start=1):
+                            if c_depth + dist <= MAX_ALIAS_HOPS:
+                                memo[node] = ("ok", c_val, c_depth + dist)
+                            else:
+                                memo[node] = ("hop_cap", None, 0)
+                                strings_truncated_flag[0] = True
+                    elif c_status == "cycle":
+                        for node in path:
+                            memo[node] = ("cycle", None, 0)
+                    else:
+                        strings_truncated_flag[0] = True
+                        for node in path:
+                            memo[node] = (c_status, None, 0)
+                    break
+
+                if nxt in path_index:
+                    for node in path:
+                        memo[node] = ("cycle", None, 0)
+                    break
+
+                t_direct = best_by_id.get(nxt)
+                t_alias = alias_by_id.get(nxt)
+                if t_alias is not None and (t_direct is None or t_alias[0] < t_direct[0]):
+                    path_index[nxt] = len(path)
+                    path.append(nxt)
+                    continue
+                if t_direct is not None:
+                    val = t_direct[2]
+                    memo[nxt] = ("ok", val, 0)
+                    for dist, node in enumerate(reversed(path), start=1):
+                        if dist <= MAX_ALIAS_HOPS:
+                            memo[node] = ("ok", val, dist)
+                        else:
+                            memo[node] = ("hop_cap", None, 0)
+                            strings_truncated_flag[0] = True
+                    break
+
+                strings_truncated_flag[0] = True
+                for node in path:
+                    memo[node] = ("missing", None, 0)
+                break
+
+        status, resolved_val, _depth = memo[res_id]
+        if status == "ok" and resolved_val is not None:
+            if res_id not in resolved_ref_by_id and len(resolved_ref_by_id) >= MAX_STRING_ENTRIES:
+                strings_truncated_flag[0] = True
+                break
+            resolved_ref_by_id[res_id] = (alias[0], alias[1], resolved_val)
+        elif direct is not None:
+            resolved_ref_by_id.pop(res_id, None)
+            preserved_direct_only_by_id[res_id] = direct
+
+    return resolved_ref_by_id, preserved_direct_only_by_id
+
+
+def _resolve_typed_alias_graph(
+    typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]],
+    typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]],
+    resolved_strings_by_id: dict[int, tuple[tuple[int, int, int], str, str]],
+    typed_truncated_flag: list[bool],
+) -> tuple[
+    dict[int, tuple[tuple[int, int, int], str, str, str]],
+    dict[int, tuple[tuple[int, int, int], str]],
+]:
+    """Resolve acyclic typed scalar/xml aliases via O(V) memoized iterative traversal under hop & step caps."""
+    resolved_typed_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = dict(
+        typed_best_by_id
+    )
+    unresolved_xml_aliases: dict[int, tuple[tuple[int, int, int], str]] = {}
+
+    # memo[(type_low, node)] = (status, value, hops_to_direct)
+    memo: dict[tuple[str, int], tuple[str, str | None, int]] = {}
+    steps = 0
+
+    for res_id, alias in typed_alias_by_id.items():
+        prio, type_low, key_name, _target_id = alias
+        direct = typed_best_by_id.get(res_id)
+        if direct is not None and direct[0] <= prio:
+            continue
+
+        start_key = (type_low, res_id)
+        if start_key not in memo:
+            path: list[int] = [res_id]
+            path_index: dict[int, int] = {res_id: 0}
+            while True:
+                if steps >= MAX_ALIAS_RESOLUTION_STEPS:
+                    typed_truncated_flag[0] = True
+                    for node in path:
+                        memo[(type_low, node)] = ("step_cap", None, 0)
+                    break
+                steps += 1
+                cur = path[-1]
+                nxt = typed_alias_by_id[cur][3]
+                nxt_key = (type_low, nxt)
+
+                cached = memo.get(nxt_key)
+                if cached is not None:
+                    c_status, c_val, c_depth = cached
+                    if c_status == "ok" and c_val is not None:
+                        for dist, node in enumerate(reversed(path), start=1):
+                            if c_depth + dist <= MAX_ALIAS_HOPS:
+                                memo[(type_low, node)] = ("ok", c_val, c_depth + dist)
+                            else:
+                                memo[(type_low, node)] = ("hop_cap", None, 0)
+                                typed_truncated_flag[0] = True
+                    elif c_status in ("cycle", "type_mismatch"):
+                        for node in path:
+                            memo[(type_low, node)] = (c_status, None, 0)
+                    else:
+                        typed_truncated_flag[0] = True
+                        for node in path:
+                            memo[(type_low, node)] = (c_status, None, 0)
+                    break
+
+                if nxt in path_index:
+                    for node in path:
+                        memo[(type_low, node)] = ("cycle", None, 0)
+                    break
+
+                t_direct = typed_best_by_id.get(nxt)
+                t_alias = typed_alias_by_id.get(nxt)
+                t_direct_m = t_direct if (t_direct is not None and t_direct[1] == type_low) else None
+                t_alias_m = t_alias if (t_alias is not None and t_alias[1] == type_low) else None
+                if t_alias_m is not None and (t_direct_m is None or t_alias_m[0] < t_direct_m[0]):
+                    path_index[nxt] = len(path)
+                    path.append(nxt)
+                    continue
+                if t_direct_m is not None:
+                    val = t_direct_m[3]
+                    memo[nxt_key] = ("ok", val, 0)
+                    for dist, node in enumerate(reversed(path), start=1):
+                        if dist <= MAX_ALIAS_HOPS:
+                            memo[(type_low, node)] = ("ok", val, dist)
+                        else:
+                            memo[(type_low, node)] = ("hop_cap", None, 0)
+                            typed_truncated_flag[0] = True
+                    break
+                if type_low == "xml" and t_direct is None and t_alias is None:
+                    str_target = resolved_strings_by_id.get(nxt)
+                    if str_target is not None:
+                        val = str_target[2]
+                        memo[nxt_key] = ("ok", val, 0)
+                        for dist, node in enumerate(reversed(path), start=1):
+                            if dist <= MAX_ALIAS_HOPS:
+                                memo[(type_low, node)] = ("ok", val, dist)
+                            else:
+                                memo[(type_low, node)] = ("hop_cap", None, 0)
+                                typed_truncated_flag[0] = True
+                        break
+                if t_direct is not None or t_alias is not None or nxt in resolved_strings_by_id:
+                    for node in path:
+                        memo[(type_low, node)] = ("type_mismatch", None, 0)
+                    break
+
+                typed_truncated_flag[0] = True
+                for node in path:
+                    memo[(type_low, node)] = ("missing", None, 0)
+                break
+
+        status, resolved_typed_val, _depth = memo[start_key]
+        if status == "ok" and resolved_typed_val is not None:
+            if (
+                res_id not in resolved_typed_by_id
+                and len(resolved_typed_by_id) >= MAX_STRING_ENTRIES
+            ):
+                typed_truncated_flag[0] = True
+                break
+            resolved_typed_by_id[res_id] = (prio, type_low, key_name, resolved_typed_val)
+        else:
+            if direct is not None:
+                resolved_typed_by_id.pop(res_id, None)
+            if type_low == "xml":
+                unresolved_xml_aliases[res_id] = (prio, key_name)
+
+    return resolved_typed_by_id, unresolved_xml_aliases
+
+
 def parse_arsc_strings(
     raw: bytes | bytearray | memoryview,
     *,
     apk_members: Iterable[str] | None = None,
+    xml_binding_error: str | None = None,
 ) -> ResourceStringTable:
     """Parse Android binary ``resources.arsc`` into a bounded :class:`ResourceStringTable`."""
     mv = memoryview(raw)
@@ -726,140 +953,18 @@ def parse_arsc_strings(
                 dense_overflow_flag=dense_overflow_flag,
             )
 
-        # Resolve up to 2 hops of string-to-string resource aliases by first selecting each ID's
-        # highest-priority definition (direct vs alias), then evaluating the winning chain.
-        resolved_best_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = dict(best_by_id)
-        for res_id, alias in alias_by_id.items():
-            direct = best_by_id.get(res_id)
-            if direct is not None and direct[0] <= alias[0]:
-                continue
-            visited = {res_id}
-            cur_target = alias[2]
-            resolved_val: str | None = None
-            for hop in range(2):
-                if cur_target in visited:
-                    break
-                visited.add(cur_target)
-                t_direct = best_by_id.get(cur_target)
-                t_alias = alias_by_id.get(cur_target)
-                if t_alias is not None and (t_direct is None or t_alias[0] < t_direct[0]):
-                    next_target = t_alias[2]
-                    if hop == 0:
-                        cur_target = next_target
-                        continue
-                    # Hit 2-hop cap: mark truncated unless a bounded cycle probe confirms a loop.
-                    if next_target not in visited:
-                        probe = next_target
-                        probe_seen = set(visited)
-                        is_cycle = False
-                        for _ in range(_MAX_ALIAS_CYCLE_PROBE):
-                            if probe in probe_seen:
-                                is_cycle = True
-                                break
-                            probe_seen.add(probe)
-                            p_direct = best_by_id.get(probe)
-                            p_alias = alias_by_id.get(probe)
-                            if p_alias is not None and (
-                                p_direct is None or p_alias[0] < p_direct[0]
-                            ):
-                                probe = p_alias[2]
-                            else:
-                                break
-                        if not is_cycle:
-                            strings_truncated_flag[0] = True
-                    break
-                if t_direct is not None:
-                    resolved_val = t_direct[2]
-                break
-            if resolved_val is not None:
-                if res_id not in resolved_best_by_id and len(resolved_best_by_id) >= MAX_STRING_ENTRIES:
-                    strings_truncated_flag[0] = True
-                    break
-                resolved_best_by_id[res_id] = (alias[0], alias[1], resolved_val)
-            elif direct is not None:
-                resolved_best_by_id.pop(res_id, None)
-        best_by_id = resolved_best_by_id
-
-        # Resolve up to 2 hops of typed scalar/xml aliases by first selecting each ID's
-        # highest-priority definition (direct vs alias), enforcing same-type resolution
-        # (only xml aliases may fall back to resolved string targets, validated during member binding).
-        resolved_typed_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = dict(
-            typed_best_by_id
+        best_by_id, preserved_direct_only_by_id = _resolve_string_alias_graph(
+            best_by_id, alias_by_id, strings_truncated_flag
         )
-        unresolved_xml_aliases: dict[int, tuple[tuple[int, int, int], str]] = {}
-        for res_id, alias in typed_alias_by_id.items():
-            prio, type_low, key_name, target_id = alias
-            direct = typed_best_by_id.get(res_id)
-            if direct is not None and direct[0] <= prio:
-                continue
-            visited = {res_id}
-            cur_target = target_id
-            resolved_typed_val: str | None = None
-            for hop in range(2):
-                if cur_target in visited:
-                    break
-                visited.add(cur_target)
-                t_direct = typed_best_by_id.get(cur_target)
-                t_alias = typed_alias_by_id.get(cur_target)
-                t_direct_match = t_direct if (t_direct is not None and t_direct[1] == type_low) else None
-                t_alias_match = t_alias if (t_alias is not None and t_alias[1] == type_low) else None
-                if t_alias_match is not None and (
-                    t_direct_match is None or t_alias_match[0] < t_direct_match[0]
-                ):
-                    next_target = t_alias_match[3]
-                    if hop == 0:
-                        cur_target = next_target
-                        continue
-                    # Hit 2-hop cap: mark truncated unless a bounded cycle probe confirms a loop.
-                    if next_target not in visited:
-                        probe = next_target
-                        probe_seen = set(visited)
-                        is_cycle = False
-                        for _ in range(_MAX_ALIAS_CYCLE_PROBE):
-                            if probe in probe_seen:
-                                is_cycle = True
-                                break
-                            probe_seen.add(probe)
-                            p_direct = typed_best_by_id.get(probe)
-                            p_alias = typed_alias_by_id.get(probe)
-                            p_direct_m = p_direct if (p_direct is not None and p_direct[1] == type_low) else None
-                            p_alias_m = p_alias if (p_alias is not None and p_alias[1] == type_low) else None
-                            if p_alias_m is not None and (
-                                p_direct_m is None or p_alias_m[0] < p_direct_m[0]
-                            ):
-                                probe = p_alias_m[3]
-                            else:
-                                break
-                        if not is_cycle:
-                            typed_truncated_flag[0] = True
-                    break
-                if t_direct_match is not None:
-                    resolved_typed_val = t_direct_match[3]
-                    break
-                if type_low == "xml" and t_direct is None and t_alias is None:
-                    str_target = best_by_id.get(cur_target)
-                    if str_target is not None:
-                        resolved_typed_val = str_target[2]
-                break
-            if resolved_typed_val is not None:
-                if (
-                    res_id not in resolved_typed_by_id
-                    and len(resolved_typed_by_id) >= MAX_STRING_ENTRIES
-                ):
-                    typed_truncated_flag[0] = True
-                    break
-                resolved_typed_by_id[res_id] = (prio, type_low, key_name, resolved_typed_val)
-            else:
-                if direct is not None:
-                    resolved_typed_by_id.pop(res_id, None)
-                if type_low == "xml":
-                    unresolved_xml_aliases[res_id] = (prio, key_name)
-        typed_best_by_id = resolved_typed_by_id
+        typed_best_by_id, unresolved_xml_aliases = _resolve_typed_alias_graph(
+            typed_best_by_id, typed_alias_by_id, best_by_id, typed_truncated_flag
+        )
 
-        xml_member_bound = apk_members is not None
+        xml_member_bound = apk_members is not None or xml_binding_error is not None
+        has_xml_entries = any(item[1] == "xml" for item in typed_best_by_id.values())
         exact_member_counts: dict[str, int] = {}
         norm_member_counts: dict[str, int] = {}
-        if apk_members is not None:
+        if has_xml_entries and xml_binding_error is None and apk_members is not None:
             for member in apk_members:
                 if not isinstance(member, str):
                     continue
@@ -867,22 +972,24 @@ def parse_arsc_strings(
                 nkey = _normalize_member_collision_key(member)
                 norm_member_counts[nkey] = norm_member_counts.get(nkey, 0) + 1
 
-        strings_truncated = bool(strings_truncated_flag[0] or str_budget.exhausted)
-        typed_truncated = bool(typed_truncated_flag[0] or typed_budget.exhausted)
-        dense_id_overflow = bool(dense_overflow_flag[0])
-
         by_id: dict[int, tuple[str, str]] = {}
         by_name: dict[str, str] = {}
         by_name_prio: dict[str, tuple[int, int, int]] = {}
-        entries_list: list[tuple[int, str, str]] = []
+        entries_by_id: dict[int, tuple[str, str]] = {}
         for res_id in sorted(best_by_id):
             prio, key_name, val = best_by_id[res_id]
             by_id[res_id] = (key_name, val)
-            entries_list.append((res_id, key_name, val))
+            entries_by_id[res_id] = (key_name, val)
             prev_prio = by_name_prio.get(key_name)
             if prev_prio is None or prio < prev_prio:
                 by_name[key_name] = val
                 by_name_prio[key_name] = prio
+        for res_id, (_prio, key_name, val) in preserved_direct_only_by_id.items():
+            if res_id not in entries_by_id:
+                entries_by_id[res_id] = (key_name, val)
+        entries_list: list[tuple[int, str, str]] = [
+            (res_id, key_name, val) for res_id, (key_name, val) in sorted(entries_by_id.items())
+        ]
 
         typed_by_id: dict[int, str] = {}
         typed_by_key: dict[tuple[str, str], str] = {}
@@ -890,20 +997,33 @@ def parse_arsc_strings(
         typed_key_prio: dict[tuple[str, str], tuple[int, int, int]] = {}
         unbound_xml_by_id: dict[int, str] = {}
         unbound_xml_by_key: dict[str, str] = {}
+        xml_bind_cache: dict[str, str | None] = {}
+        xml_validation_chars = 0
         for res_id in sorted(typed_best_by_id):
             prio, type_low, key_name, val = typed_best_by_id[res_id]
             tkey = (type_low, key_name)
             if type_low == "xml":
                 xml_err: str | None = None
-                if not _is_safe_xml_member_path(val):
-                    xml_err = "unsafe_path"
-                elif xml_member_bound:
-                    exact_cnt = exact_member_counts.get(val, 0)
-                    norm_cnt = norm_member_counts.get(_normalize_member_collision_key(val), 0)
-                    if exact_cnt == 0:
-                        xml_err = "missing"
-                    elif exact_cnt > 1 or norm_cnt > 1:
-                        xml_err = "ambiguous"
+                if val in xml_bind_cache:
+                    xml_err = xml_bind_cache[val]
+                elif xml_binding_error is not None:
+                    xml_err = xml_binding_error
+                    xml_bind_cache[val] = xml_err
+                elif xml_validation_chars + len(val) > MAX_XML_PATH_VALIDATION_CHARS:
+                    xml_err = "budget_exhausted"
+                    typed_truncated_flag[0] = True
+                else:
+                    xml_validation_chars += len(val)
+                    if not _is_safe_xml_member_path(val):
+                        xml_err = "unsafe_path"
+                    elif xml_member_bound:
+                        exact_cnt = exact_member_counts.get(val, 0)
+                        norm_cnt = norm_member_counts.get(_normalize_member_collision_key(val), 0)
+                        if exact_cnt == 0:
+                            xml_err = "missing"
+                        elif exact_cnt > 1 or norm_cnt > 1:
+                            xml_err = "ambiguous"
+                    xml_bind_cache[val] = xml_err
                 if xml_err is not None:
                     unbound_xml_by_id[res_id] = xml_err
                     prev_tprio = typed_key_prio.get(tkey)
@@ -930,8 +1050,13 @@ def parse_arsc_strings(
                 unbound_xml_by_key[key_name] = "unresolved_alias"
                 typed_key_prio[tkey] = prio
 
+        strings_truncated = bool(strings_truncated_flag[0] or str_budget.exhausted)
+        typed_truncated = bool(typed_truncated_flag[0] or typed_budget.exhausted)
+        dense_id_overflow = bool(dense_overflow_flag[0])
+
         if (
             not by_id
+            and not entries_list
             and not typed_by_id
             and not unbound_xml_by_id
             and not strings_truncated
@@ -1191,6 +1316,42 @@ def _xml_strings_sort_key(path: str) -> tuple[int, str]:
     return (0 if is_default else 1, low)
 
 
+def _resolve_arsc_apk_members(
+    ctx: Any,
+    arsc_path: str,
+    file_list: list[str],
+) -> tuple[list[str] | None, str | None]:
+    """Return the exact member inventory belonging to the APK that owns ``arsc_path``.
+
+    For split APK bundles (``main_dex_report["split_bundle"]``), XML references in ``arsc_path``
+    may ONLY bind to original member paths from the same split APK (matched by ``split_sha256``).
+    If split provenance is missing or incomplete, fail closed with ``split_source_unknown``.
+    """
+    mdr = getattr(ctx, "main_dex_report", None)
+    if isinstance(mdr, dict) and "split_bundle" in mdr:
+        sb = mdr.get("split_bundle")
+        if not isinstance(sb, dict):
+            return None, "split_source_unknown"
+        file_sources = sb.get("file_sources")
+        if not isinstance(file_sources, dict):
+            return None, "split_source_unknown"
+        arsc_src = file_sources.get(arsc_path)
+        if not isinstance(arsc_src, dict):
+            return None, "split_source_unknown"
+        arsc_sha = arsc_src.get("split_sha256")
+        if not isinstance(arsc_sha, str) or not arsc_sha:
+            return None, "split_source_unknown"
+        same_split_members = [
+            src["split_member_path"]
+            for src in file_sources.values()
+            if isinstance(src, dict)
+            and src.get("split_sha256") == arsc_sha
+            and isinstance(src.get("split_member_path"), str)
+        ]
+        return same_split_members, None
+    return file_list, None
+
+
 def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
     """Extract and cache the APK's compiled + XML resource string table for ``ctx``."""
     try:
@@ -1222,7 +1383,12 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
         if arsc_path is not None:
             arsc_bytes = _read_bounded_bytes(ctx, arsc_path, MAX_ARSC_BYTES)
             if arsc_bytes:
-                arsc_table = parse_arsc_strings(arsc_bytes, apk_members=file_list)
+                scoped_members, xml_bind_err = _resolve_arsc_apk_members(ctx, arsc_path, file_list)
+                arsc_table = parse_arsc_strings(
+                    arsc_bytes,
+                    apk_members=scoped_members,
+                    xml_binding_error=xml_bind_err,
+                )
 
         by_id = dict(arsc_table.by_id)
         by_name = dict(arsc_table.by_name)
