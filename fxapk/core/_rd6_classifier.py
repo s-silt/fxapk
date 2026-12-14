@@ -1663,6 +1663,8 @@ def _build_signal_fields(
             direct_ep_path_parts: list[str] = []
             ep_corpus_parts: list[str] = []
             direct_ep_corpus_parts: list[str] = []
+            ep_corpus_meta: list[tuple[tuple[str, ...], bool]] = []
+            ep_trunc_counts: dict[str, dict[str, int]] = {}
             attr_path_items: list[tuple[tuple[str, ...], str]] = []
             attr_ep_corpus_items: list[tuple[tuple[str, ...], str]] = []
             attr_corpus_items: list[tuple[tuple[str, ...], str]] = []
@@ -1671,15 +1673,17 @@ def _build_signal_fields(
             rem_direct_paths = MAX_PATHS_CHARS
             rem_ep_c_init = MAX_ENDPOINT_CORPUS_CHARS
             rem_direct_ep_c_init = MAX_ENDPOINT_CORPUS_CHARS
+
+            def _ep_bucket(src: str) -> dict[str, int]:
+                return ep_trunc_counts.setdefault(
+                    src, {"total": 0, "included": 0, "truncated": 0, "dropped": 0}
+                )
+
             for ep in endpoints:
                 val = ep.get("value") if isinstance(ep, dict) else _safe_field(ep, "value", None)
                 if isinstance(val, str) and val:
                     is_direct_ep = _endpoint_is_direct(ep)
-                    ep_srcs: tuple[str, ...] = (
-                        ()
-                        if (not collect_attribution or is_direct_ep)
-                        else _endpoint_derived_sources(ep)
-                    )
+                    ep_srcs: tuple[str, ...] = () if is_direct_ep else _endpoint_derived_sources(ep)
                     path_only = (
                         _extract_url_path_bounded(val, MAX_ENDPOINT_CHARS)
                         if (rem_paths > 0 or (is_direct_ep and rem_direct_paths > 0))
@@ -1702,16 +1706,29 @@ def _build_signal_fields(
                                 rem_direct_paths -= len(bounded_d) + 1
                     ep_clean = (
                         _strip_anti_fraud_warning_clauses(val[:MAX_ENDPOINT_CHARS])
-                        if (rem_ep_c_init > 0 or (is_direct_ep and rem_direct_ep_c_init > 0))
+                        if (
+                            rem_ep_c_init > 0
+                            or (is_direct_ep and rem_direct_ep_c_init > 0)
+                            or bool(ep_srcs)
+                        )
                         else ""
                     )
                     if ep_clean:
                         if rem_ep_c_init > 0:
                             ep_piece = ep_clean[:rem_ep_c_init]
                             ep_corpus_parts.append(ep_piece)
+                            cut1_trunc = (len(val) > MAX_ENDPOINT_CHARS) or (
+                                len(ep_piece) < len(ep_clean)
+                            )
+                            ep_corpus_meta.append((ep_srcs, cut1_trunc))
                             if collect_attribution:
                                 attr_ep_corpus_items.append((ep_srcs, ep_piece))
                             rem_ep_c_init -= len(ep_clean) + 1
+                        elif ep_srcs:
+                            for src in ep_srcs:
+                                bucket = _ep_bucket(src)
+                                bucket["total"] += 1
+                                bucket["dropped"] += 1
                         if is_direct_ep and rem_direct_ep_c_init > 0:
                             direct_ep_corpus_parts.append(ep_clean[:rem_direct_ep_c_init])
                             rem_direct_ep_c_init -= len(ep_clean) + 1
@@ -1895,12 +1912,27 @@ def _build_signal_fields(
 
             rem_ep_c = min(MAX_ENDPOINT_CORPUS_CHARS, rem_corpus)
             for ep_idx, ep_val in enumerate(ep_corpus_parts):
+                ep_srcs_i, cut1_trunc = ep_corpus_meta[ep_idx]
                 if rem_ep_c <= 0:
+                    for rem_srcs, _ in ep_corpus_meta[ep_idx:]:
+                        for src in rem_srcs:
+                            bucket = _ep_bucket(src)
+                            bucket["total"] += 1
+                            bucket["dropped"] += 1
                     break
                 chunk = ep_val[: min(MAX_ENDPOINT_CHARS, rem_ep_c)]
                 corpus_parts.append(chunk)
                 if collect_attribution:
                     attr_corpus_items.append((attr_ep_corpus_items[ep_idx][0], chunk))
+                if ep_srcs_i:
+                    was_trunc = cut1_trunc or (len(chunk) < len(ep_val))
+                    for src in ep_srcs_i:
+                        bucket = _ep_bucket(src)
+                        bucket["total"] += 1
+                        if was_trunc:
+                            bucket["truncated"] += 1
+                        else:
+                            bucket["included"] += 1
                 used = len(chunk) + 1
                 rem_ep_c -= used
                 rem_corpus -= used
@@ -1915,7 +1947,14 @@ def _build_signal_fields(
                 rem_direct_ep_c -= used_d
                 rem_direct_corpus -= used_d
 
-            derived_truncation: dict[str, dict[str, int]] = {}
+            derived_truncation: dict[str, Any] = {}
+            ep_trunc_reported = {
+                src: counts
+                for src, counts in ep_trunc_counts.items()
+                if counts["truncated"] > 0 or counts["dropped"] > 0
+            }
+            if ep_trunc_reported:
+                derived_truncation["endpoints"] = ep_trunc_reported
 
             def _ingest_derived_candidates(raw_list: object, src_key: str) -> None:
                 nonlocal rem_corpus
@@ -1941,7 +1980,13 @@ def _build_signal_fields(
                         continue
                     valid_idx += 1
                     raw_cut = len(stripped) > MAX_ITEM_CHARS
-                    cleaned = _strip_anti_fraud_warning_clauses(stripped[:MAX_ITEM_CHARS])
+                    raw_head = stripped[:MAX_ITEM_CHARS]
+                    # Drop the entire derived candidate string if any warning marker appears
+                    # (prevents multi-clause anti-fraud educational examples like
+                    # "反诈科普。无障碍静默劫持权限案例" from surviving clause splitting).
+                    if _RE_ANTI_FRAUD_MARKER.search(raw_head) is not None:
+                        continue
+                    cleaned = _strip_anti_fraud_warning_clauses(raw_head)
                     if not cleaned:
                         continue
                     total += 1
@@ -2150,7 +2195,7 @@ def extract_signal_features_with_receipts(
     is_hardened: bool | None = None,
     runtime_c2_confirmed: bool | None = None,
     implant_attributed: bool | None = None,
-) -> tuple[list[int], dict[str, dict[str, int]]]:
+) -> tuple[list[int], dict[str, Any]]:
     """Extract ordered binary feature vector plus per-source derived corpus truncation receipts."""
     fields = _build_signal_fields(
         report_or_view,
@@ -2160,7 +2205,7 @@ def extract_signal_features_with_receipts(
         implant_attributed=implant_attributed,
     )
     trunc = fields.get("derived_corpus_truncation")
-    receipts: dict[str, dict[str, int]] = dict(trunc) if isinstance(trunc, dict) else {}
+    receipts: dict[str, Any] = dict(trunc) if isinstance(trunc, dict) else {}
     return _score_signal_fields(fields), receipts
 
 

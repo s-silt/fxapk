@@ -961,11 +961,49 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
     assert len(trunc_leads) == 1
     assert [ref.source for ref in trunc_leads[0].source_refs] == ["derived-native"]
 
-    # 6) Exhausting RD6 shared corpus budget (16,384 chars) with neutral prior findings MUST
-    #    record per-source derived_corpus_truncation receipts in both report & build_digest!
+    # Endpoint text truncation receipt MUST record dropped trailing Hermes & Flutter endpoints
+    # separately under derived_corpus_truncation["endpoints"] in both report and build_digest!
     from fxapk.report.digest import build_digest
     from fxapk.report.json import to_dict
 
+    trunc_ep_receipt = trunc_cls.get("derived_corpus_truncation", {}).get("endpoints")
+    assert isinstance(trunc_ep_receipt, dict)
+    assert trunc_ep_receipt["derived-hermes"] == {
+        "total": 1,
+        "included": 0,
+        "truncated": 0,
+        "dropped": 1,
+    }
+    assert trunc_ep_receipt["derived-native"]["dropped"] >= 1
+    trunc_dict = to_dict(truncated_rep)
+    assert (
+        trunc_dict["meta"]["app_classification"]["derived_corpus_truncation"]["endpoints"]
+        == trunc_ep_receipt
+    )
+    assert (
+        build_digest(trunc_dict)["app_classification"]["derived_corpus_truncation"]["endpoints"]
+        == trunc_ep_receipt
+    )
+
+    # 6) Multi-clause anti-fraud educational examples in Flutter/Hermes derived candidates
+    #    (e.g. "反诈科普。无障碍静默劫持权限案例") MUST be excluded wholesale and produce no lead!
+    for edu_meta in (
+        {"flutter_analysis": {"status": "partial", "business_terms": ["反诈科普。无障碍静默劫持权限案例"]}},
+        {"hermes_analysis": {"status": "ok", "feature_candidates": ["反诈科普。无障碍静默劫持权限案例"]}},
+    ):
+        edu_rep = _blank_report(
+            permissions=[
+                "android.permission.BIND_ACCESSIBILITY_SERVICE",
+                "android.permission.MEDIA_PROJECTION",
+            ],
+            **edu_meta,
+        )
+        classify_app(edu_rep)
+        assert edu_rep.meta["app_classification"]["type"] == "未定"
+        assert _classify_leads(edu_rep) == []
+
+    # 7) Exhausting RD6 shared corpus budget (16,384 chars) with neutral prior findings MUST
+    #    record per-source derived_corpus_truncation receipts in both report & build_digest!
     budget_rep = _blank_report(
         permissions=[
             "android.permission.BIND_ACCESSIBILITY_SERVICE",

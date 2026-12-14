@@ -401,7 +401,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
     3) 结合 ``app_types.yaml`` 规则与 RD6 校准结果写 ``report.meta["app_classification"]``
        并按需追加针对性调证 Lead（只追加、不改已有 Lead，不改 closure/评级上限）。
     """
-    derived_truncation: dict[str, dict[str, int]] = {}
+    derived_truncation: dict[str, Any] = {}
     try:
         if not isinstance(getattr(report, "meta", None), dict):
             return
