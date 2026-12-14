@@ -42,9 +42,10 @@ def _max_decompressed_file_bytes() -> int:
 
 #: 预读进快照的文本资源后缀（分析器实际扫描的；二进制不收以控快照体积）。
 _TEXT_SUFFIXES: tuple[str, ...] = (
-    ".js", ".json", ".xml", ".html", ".htm", ".txt", ".css", ".properties",
-    ".yaml", ".yml", ".ini", ".cfg", ".conf", ".smali", ".java", ".kt", ".vue",
-    ".ts", ".map", ".md", ".csv", ".sql", ".plist", ".pem", ".crt", ".key",
+    ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".json", ".xml", ".html", ".htm",
+    ".txt", ".css", ".properties", ".yaml", ".yml", ".toml", ".env", ".ini", ".cfg",
+    ".conf", ".smali", ".java", ".kt", ".vue", ".map", ".md", ".csv", ".sql", ".plist",
+    ".pem", ".crt", ".key",
 )
 
 #: 单文件预读上限：内容超过则不收进快照（worker 惰性兜底仍可读完整字节）。后缀属文本白名单不代表

@@ -410,10 +410,6 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
             result.findings.append(self._build_finding_for_recipes(ranked, rules))
             recipe_dicts = [self._to_meta(cand) for cand in ranked]
             for candidate, record in zip(ranked, recipe_dicts, strict=True):
-                # Additional heuristic hits are review observations. Preserve only
-                # the previously supported primary CryptoJS fast path.
-                if candidate is not top:
-                    record["decode_eligible"] = False
                 origins = _candidate_origins(candidate)
                 if len(origins) > 1:
                     record["source_attribution_incomplete"] = True
@@ -1095,9 +1091,7 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                 "origin": "javax.crypto.Cipher",
                 "source": cand.source,
                 "source_kind": "verified_jadx" if cand.evidence_source == "jadx" else "apk_source",
-                # A verified source snapshot is a static observation, not proof
-                # of target-language call binding or authority to decrypt.
-                "decode_eligible": False,
+                "decode_eligible": _is_recipe_decode_eligible(cand),
             }
             if cand.source_digest is not None:
                 item["source_sha256"] = cand.source_digest
@@ -1108,21 +1102,28 @@ class CryptoRecipeAnalyzer(BaseAnalyzer):
                 if cand.aad is not None:
                     item["aad"] = cand.aad
             return item
+        mode = cand.mode or "CFB"
+        iv_derive = (
+            "none"
+            if mode.strip().upper() == "ECB" and not cand.iv_value
+            else (cand.iv_derive or "unknown")
+        )
         return {
             "algo": cand.algo,
-            "mode": cand.mode or "CFB",
+            "mode": mode,
             "padding": cand.padding or "Pkcs7",
             "segment_size": 128,  # CryptoJS CFB 默认 128，JS 读不出，记默认留扩展位。
             "key": cand.key,
             "key_encoding": cand.key_encoding or "utf8",
             # iv_derive 忠实落 cand 值（含 unknown/fixed/same_as_key）——不再无脑兜成 md5，
             # 避免把 fixed/same_as_key/未识别样本错标成 md5 派生导致 C5b 误解密。
-            "iv_derive": cand.iv_derive or "unknown",
+            "iv_derive": iv_derive,
             "iv_value": cand.iv_value,
             "envelope_fields": list(cand.envelope_fields) or ["data", "timestamp"],
             "payload_encoding": "base64",  # 裸 base64（无 Salted__ 前缀）；C5b auto 兜底也试 hex。
             "origin": "cryptojs",
             "source": cand.source,
+            "decode_eligible": _is_recipe_decode_eligible(cand),
         }
 
     # ------------------------------------------------------------------
@@ -1338,6 +1339,72 @@ def _candidate_dedup_key(cand: _RecipeCandidate) -> tuple[Any, ...]:
     )
 
 
+def _is_recipe_decode_eligible(cand: _RecipeCandidate) -> bool:
+    """Whether static parameters are complete and deterministic enough for decryption."""
+    algo_raw = (cand.algo or "").strip().upper()
+    if algo_raw in ("3DES", "TRIPLEDES", "DES3"):
+        algo = "3DES"
+    elif algo_raw in ("AES", "DES"):
+        algo = algo_raw
+    else:
+        return False
+
+    key_enc = (cand.key_encoding or ("utf8" if cand.origin == "cryptojs" else "")).strip().lower()
+    key_bytes = cand.key_bytes or _decode_key_bytes_quiet(cand.key, key_enc)
+    if algo == "AES":
+        if len(key_bytes) not in (16, 24, 32):
+            return False
+        block_size = 16
+    elif algo == "DES":
+        if len(key_bytes) != 8:
+            return False
+        block_size = 8
+    else:
+        if len(key_bytes) not in (16, 24):
+            return False
+        block_size = 8
+
+    mode = (cand.mode or ("CFB" if cand.origin == "cryptojs" else "")).strip().upper()
+    pad_raw = (cand.padding or ("Pkcs7" if cand.origin == "cryptojs" else "")).strip().lower()
+    if pad_raw in ("pkcs7", "pkcs5", "pkcs7padding", "pkcs5padding"):
+        padding = "pkcs7"
+    elif pad_raw in ("nopadding", "none"):
+        padding = "nopadding"
+    else:
+        return False
+
+    iv_derive = (cand.iv_derive or ("unknown" if cand.origin == "cryptojs" else "")).strip().lower()
+    if mode == "ECB":
+        return padding in ("pkcs7", "nopadding") and iv_derive in ("none", "", "unknown")
+
+    iv_bytes = cand.iv_bytes or _decode_static_iv_bytes(
+        cand.algo,
+        iv_derive,
+        cand.iv_value,
+        cand.iv_encoding or key_enc,
+        key_bytes,
+    )
+    if mode == "GCM":
+        return (
+            algo == "AES"
+            and padding == "nopadding"
+            and cand.gcm_tag_bits in (96, 104, 112, 120, 128)
+            and iv_derive == "fixed"
+            and 8 <= len(iv_bytes) <= 128
+        )
+    if mode in ("CBC", "CFB", "CFB8", "CFB128"):
+        if padding not in ("pkcs7", "nopadding"):
+            return False
+        if iv_derive in ("md5(key+ts)[:16]", "md5(key+ts)", "md5"):
+            return block_size == 16
+        if iv_derive == "same_as_key":
+            return len(key_bytes) >= block_size
+        if iv_derive == "fixed":
+            return len(iv_bytes) == block_size
+        return False
+    return False
+
+
 def _candidate_rank_key(cand: _RecipeCandidate) -> tuple[Any, ...]:
     source_norm = cand.source.replace("\\", "/")
     key_enc = cand.key_encoding or "utf8"
@@ -1349,10 +1416,12 @@ def _candidate_rank_key(cand: _RecipeCandidate) -> tuple[Any, ...]:
         cand.iv_encoding or key_enc,
         key_bytes,
     )
+    elig_rank = 0 if _is_recipe_decode_eligible(cand) else 1
     if cand.origin == "cryptojs":
         # Python's stable sort preserves the singular recipe's legacy scan-order tie-break.
-        return (0, -_legacy_js_score(cand))
+        return (elig_rank, 0, -_legacy_js_score(cand))
     return (
+        elig_rank,
         1,
         0 if cand.evidence_source == "jadx" else 1,
         _JAVA_MODE_RANK.get(cand.mode.upper(), 9),

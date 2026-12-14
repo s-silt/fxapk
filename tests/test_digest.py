@@ -998,8 +998,7 @@ def test_digest_deduplicates_redundant_fields_and_preserves_redaction_and_claim_
     cred_lead = next(
         item for item in digest["leads"] if item["category"] == "BACKEND_CREDENTIAL"
     )
-    assert cred_lead["value"] != "aliyun:aliyun_access_key=[REDACTED]"
-    assert "aliyun_access_key=[REDACTED]" not in cred_lead["value"]
+    assert cred_lead["value"] == "aliyun:aliyun_access_key=[REDACTED]"
 
     vis = digest["visibility"]
     assert vis["notes"] == ["note-1"]

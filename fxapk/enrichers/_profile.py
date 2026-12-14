@@ -9,35 +9,54 @@ import hashlib
 import math
 import os
 import re
-import unicodedata
 from typing import Any
-from fxapk.core.redact import scrub_urls
+
+_ENRICHER_SECRET_ENV_VARS: frozenset[str] = frozenset({
+    "SHODAN_API_KEY",
+    "VT_API_KEY",
+    "OTX_API_KEY",
+    "CENSYS_API_TOKEN",
+    "ZOOMEYE_API_KEY",
+    "URLSCAN_API_KEY",
+})
+_ENRICHER_SECRET_WORDS: tuple[str, ...] = ("KEY", "TOKEN", "SECRET", "PASSWORD")
 
 
 def environment_secrets() -> set[str]:
-    return {value for name, raw in os.environ.items()
-            if any(word in name.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
-            for value in (raw, raw.strip()) if value}
+    """Return only configured local enricher API credentials, never arbitrary OS env vars."""
+    out: set[str] = set()
+    for name, raw in os.environ.items():
+        upper = name.upper()
+        if upper not in _ENRICHER_SECRET_ENV_VARS and not (
+            upper.startswith("FXAPK_") and any(word in upper for word in _ENRICHER_SECRET_WORDS)
+        ):
+            continue
+        for value in (raw, raw.strip()):
+            if value:
+                out.add(value)
+    return out
+
+
+def scrub_environment_secrets(text: str) -> str:
+    """Scrub configured local enricher API credentials from a string."""
+    if not text:
+        return text
+    for secret in sorted(environment_secrets(), key=len, reverse=True):
+        text = text.replace(secret, "[credential-redacted]")
+    return text
 
 
 SENSITIVE_HEADER_RE = re.compile(
     r"(?im)^[ \t]*(set-cookie|cookie|authorization|proxy-authorization)[ \t]*:[^\r\n]*"
 )
-_SENSITIVE_KEYS = {
-    "password", "secret", "token", "apikey", "authorization", "proxyauthorization",
-    "setcookie", "cookie", "cookies",
-}
-
-
-def _normalized_key(value: object) -> str:
-    return re.sub(r"[-_]", "", unicodedata.normalize("NFKC", str(value))).casefold().strip()
 
 
 def bounded_profile(value: object, *, max_chars: int = 16384) -> Any:
     """Hard limits: 256 nodes (including keys), and max_chars across keys/values.
 
-    Metadata and redaction replacements share the budget. At tiny budgets a
-    container may be empty because even a truncation marker cannot fit.
+    Local enricher API credentials are always scrubbed, while passive target evidence
+    (target server headers, cookies, dict fields, and target URLs) is preserved verbatim
+    within byte/node/depth bounds.
     """
     remaining = [max(0, max_chars), 256]
     secrets = sorted(environment_secrets(), key=len, reverse=True)
@@ -45,8 +64,7 @@ def bounded_profile(value: object, *, max_chars: int = 16384) -> Any:
     def clean(text: str) -> str:
         for secret in secrets:
             text = text.replace(secret, "[credential-redacted]")
-        text = SENSITIVE_HEADER_RE.sub(r"\1: [redacted]", text)
-        return scrub_urls(text)[0]
+        return text
 
     def reserve(chars: int, nodes: int) -> bool:
         if remaining[0] < chars or remaining[1] < nodes:
@@ -98,24 +116,13 @@ def bounded_profile(value: object, *, max_chars: int = 16384) -> Any:
         if isinstance(item, dict):
             marker = reserve(10, 2)  # _truncated key and boolean
             result: dict[str, Any] = {}
-            sensitive_pair = any(
-                _normalized_key(key) == "name" and _normalized_key(child) in _SENSITIVE_KEYS
-                for key, child in item.items() if isinstance(child, str)
-            )
             consumed = 0
             for key, child in list(item.items())[:40]:
-                normalized = _normalized_key(key)  # before cleaning or truncation
-                sensitive = normalized in _SENSITIVE_KEYS or (sensitive_pair and normalized == "value")
-                replacement_chars = len("[redacted]") if sensitive else 0
-                if remaining[1] < 2 or remaining[0] < replacement_chars:
+                if remaining[1] < 2:
                     break
-                name = (str(key) if sensitive else clean(str(key)))[:min(100, remaining[0] - replacement_chars)]
+                name = clean(str(key))[:min(100, remaining[0])]
                 reserve(len(name), 2)  # key and value nodes
-                if sensitive:
-                    reserve(replacement_chars, 0)
-                    result[name] = "[redacted]"
-                else:
-                    result[name] = visit(child, depth + 1)
+                result[name] = visit(child, depth + 1)
                 consumed += 1
             if consumed < len(item) and marker:
                 result["_truncated"] = True

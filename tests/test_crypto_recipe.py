@@ -250,6 +250,7 @@ def test_iv_derive_unknown_when_no_md5_no_iv() -> None:
     meta = result.meta.get("crypto_recipe")
     assert isinstance(meta, dict)
     assert meta["iv_derive"] == "unknown"
+    assert meta["decode_eligible"] is False
 
 
 # ---------------------------------------------------------------------------
@@ -449,10 +450,11 @@ def test_java_cipher_aes_ecb_cbc_gcm_extracted_and_roundtrips() -> None:
     assert meta["aad"] == "cfg-v1"
     assert meta["origin"] == "javax.crypto.Cipher"
 
-    assert not recipes_from_meta(meta)
+    parsed_recipes = recipes_from_meta(meta)
+    assert [r.mode for r in parsed_recipes] == ["GCM", "CBC", "ECB"]
     top_recipe = CryptoRecipe.from_meta(meta)
     assert top_recipe is not None
-    assert top_recipe.mode == "GCM" and not top_recipe.decode_eligible
+    assert top_recipe.mode == "GCM" and top_recipe.decode_eligible is True
     assert meta["source_kind"] == "apk_source"
     assert meta["source_sha256"] == hashlib.sha256(java_src.encode()).hexdigest()
     assert meta["source_call_offset_unit"] == "unicode_codepoint"
@@ -465,9 +467,11 @@ def test_java_cipher_aes_ecb_cbc_gcm_extracted_and_roundtrips() -> None:
     enc = Cipher(algorithms.AES(gcm_key), modes.GCM(gcm_nonce)).encryptor()
     enc.authenticate_additional_data(b"cfg-v1")
     ct = enc.update(b'{"api":"https://cfg.example.com"}') + enc.finalize() + enc.tag
-    assert decrypt_bytes(ct, top_recipe) is None
+    assert decrypt_bytes(ct, top_recipe) == b'{"api":"https://cfg.example.com"}'
     from fxapk.config.decode import decode_config_blob
-    assert not decode_config_blob(ct, recipes=meta).decoded
+    decoded = decode_config_blob(ct, recipes=meta)
+    assert decoded.decoded is True
+    assert decoded.domains == ("cfg.example.com",)
 
 
 def test_kotlin_explicit_base64_import_and_direct_init_extracted() -> None:
@@ -785,7 +789,7 @@ def test_structured_jadx_sources_context_supported_without_subprocess(tmp_path: 
     assert meta["mode"] == "ECB"
     assert meta["key"] == "0123456789abcdef"
     assert meta["source_sha256"] == digest and isinstance(meta["source_call_offset"], int)
-    assert meta["source_kind"] == "verified_jadx" and meta["decode_eligible"] is False
+    assert meta["source_kind"] == "verified_jadx" and meta["decode_eligible"] is True
     assert result.leads[0].source_refs[0].source == "jadx"
 
     pytest.importorskip("cryptography")
@@ -796,7 +800,7 @@ def test_structured_jadx_sources_context_supported_without_subprocess(tmp_path: 
     plaintext = b"fixture evidence"
     # Static legacy ciphertext fixture; this test does not encrypt with ECB.
     ciphertext = bytes.fromhex("69f535d1d3f2b7529ff715d21238d680377222e061a924c591cd9c27ea163ed4")
-    assert decrypt_bytes(ciphertext, recipe) is None
+    assert decrypt_bytes(ciphertext, recipe) == plaintext
     manual = CryptoRecipe(key="0123456789abcdef", mode="ECB", iv_derive="none", payload_encoding="raw")
     assert decrypt_bytes(ciphertext, manual) == plaintext
 
@@ -1169,8 +1173,8 @@ def test_legacy_js_top_recipe_retained_alongside_java_recipes() -> None:
     assert meta["recipes"][0]["origin"] == "cryptojs"
     assert meta["recipes"][1]["origin"] == "javax.crypto.Cipher"
     assert meta["recipes"][1]["mode"] == "GCM"
-    assert meta["recipes"][1]["decode_eligible"] is False
-    assert [recipe.origin for recipe in recipes_from_meta(meta)] == ["cryptojs"]
+    assert meta["recipes"][1]["decode_eligible"] is True
+    assert [recipe.origin for recipe in recipes_from_meta(meta)] == ["cryptojs", "javax.crypto.Cipher"]
 
     alternate_js = _SYNTHETIC_JS.replace("0123456789abcdef0123456789abcdef", "abcdef0123456789abcdef0123456789")
     secondary_path = "assets/PRIVATE_SECONDARY_MEMBER.js"
@@ -1178,8 +1182,8 @@ def test_legacy_js_top_recipe_retained_alongside_java_recipes() -> None:
         "assets/first.js": _SYNTHETIC_JS, secondary_path: alternate_js,
     }))
     two = result_two.meta["crypto_recipe"]
-    assert len(two["recipes"]) == 2 and two["recipes"][1]["decode_eligible"] is False
-    assert [r.key for r in recipes_from_meta(two)] == [two["key"]]
+    assert len(two["recipes"]) == 2 and two["recipes"][1]["decode_eligible"] is True
+    assert [r.key for r in recipes_from_meta(two)] == [two["recipes"][0]["key"], two["recipes"][1]["key"]]
     public_evidence = [(ev.location, ev.snippet) for finding in result_two.findings for ev in finding.evidences]
     assert all(secondary_path not in location for location, _ in public_evidence)
     assert all(two["recipes"][1]["key"] not in snippet for _, snippet in public_evidence)

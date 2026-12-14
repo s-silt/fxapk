@@ -344,17 +344,13 @@ def _derive_iv_static(recipe: CryptoRecipe) -> bytes:
 
 
 def _typed_recipe_decode_allowed(recipe: CryptoRecipe) -> bool:
-    return recipe.decode_eligible is True and recipe.origin != "javax.crypto.Cipher"
+    return recipe.decode_eligible is True
 
 
 def _metadata_decode_allowed(data: Mapping[str, Any]) -> bool:
-    # Provenance observations, including enclosing reports, cannot grant
-    # permission to decode JVM-marked data.
-    return (
-        ("decode_eligible" not in data or data.get("decode_eligible") is True)
-        and data.get("origin") != "javax.crypto.Cipher"
-        and not any(key in data for key in ("source_kind", "source_sha256", "source_call_offset", "source_call_offset_unit"))
-    )
+    # Honor explicit decode_eligible=False / malformed values while allowing
+    # verified javax.crypto.Cipher and secondary recipes with decode_eligible=True.
+    return "decode_eligible" not in data or data.get("decode_eligible") is True
 
 
 def _iter_raw_recipe_entries(
@@ -588,6 +584,8 @@ def decrypt_bytes(
             block = 8 if _normalize_algo(recipe.algo) in ("DES", "3DES") else 16
             unpadded = _unpad_pkcs7(plain, block_size=block)
             if unpadded is None:
+                if _AUTHENTICATION_REJECTED.get() is not None:
+                    _AUTHENTICATION_REJECTED.set(True)
                 logger.warning("[appcrypto] PKCS7 去填充失败（padding 错/配方不全），保留原密文")
                 return None
             plain = unpadded
@@ -956,6 +954,19 @@ def _decrypt_bytes(
         logger.warning("[appcrypto] unsupported_mode")
         return None
     if mode is None:
+        return None
+
+    mode_upper = (recipe.mode or "").strip().upper()
+    block_size = 8 if _normalize_algo(recipe.algo) in ("DES", "3DES") else 16
+    if mode_upper in ("CBC", "ECB") and len(ct) % block_size != 0:
+        if _AUTHENTICATION_REJECTED.get() is not None:
+            _AUTHENTICATION_REJECTED.set(True)
+        logger.warning(
+            "[appcrypto] %s 密文长度 %d 非块大小 %d 整数倍，跳过解密",
+            mode_upper,
+            len(ct),
+            block_size,
+        )
         return None
 
     try:

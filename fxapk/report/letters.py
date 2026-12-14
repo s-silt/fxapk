@@ -139,10 +139,12 @@ _CATALOG_ROLE_CN = {"edge_provider": "边缘/CDN（回源配置与边缘日志�
 
 
 #: 可展开云/CDN/DNS（基础设施角色）附录的线索类别。CONTACT / 注册商 / ICP 语境 /
-#: 凭据 / 签名 / 配方等类别永远不得附加基础设施附录；SDK_SERVICE / PAYMENT 等第三方
+#: 签名 / 配方等类别永远不得附加基础设施附录；SDK_SERVICE / PAYMENT 等第三方
 #: 服务 lane 各自的 im/sms/payment 模板经 roles==[] 服务条目走自己的路，不受此门控。
+#: BACKEND_CREDENTIAL 命中云厂商凭据时允许展开对应云厂商受理目录附录。
 _INFRA_LEAD_CATEGORIES = frozenset({
     "DOMAIN", "IP", "URL", "ADMIN_PANEL", "SELF_HOSTED_IM", "REMOTE_CONFIG",
+    "BACKEND_CREDENTIAL",
 })
 #: 注册商受文前缀（leads.py 域名线索 where 的固定形态）；同串里可能用「；」并入 CDN 等其他受文，
 #: 须逐段判断：只出现在注册商段里的厂商不得因注册商身份展开基础设施附录。
@@ -395,7 +397,7 @@ def _is_actionable(lead: dict[str, Any]) -> bool:
         str(lead.get("category") or "").strip().upper() == "BACKEND_CREDENTIAL"
         and is_redacted_cloud_provider_credential_value(lead.get("value"))
     ):
-        return False  # 条件 5：静态脱敏云/SaaS凭据标记未核实归属与授权，绝不直接出函
+        return False  # 条件 5：旧版脱敏占位标记（=[REDACTED]）缺少原始凭据值，不直接出函
     return True
 
 

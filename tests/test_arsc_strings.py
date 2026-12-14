@@ -1,0 +1,438 @@
+"""Tests for compiled resources.arsc and res/values*/strings.xml string table extraction."""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+from fxapk.core import arsc_strings
+from fxapk.core.arsc_strings import (
+    ResourceStringTable,
+    extract_resource_strings,
+    is_values_strings_xml_path,
+    parse_arsc_strings as parse_resources_arsc,
+)
+from fxapk.core.snapshot import _TEXT_SUFFIXES
+from tests.conftest import FakeContext
+
+
+# ---------------------------------------------------------------------------
+# Minimal binary resources.arsc & AXML builders (synthetic fixtures only)
+# ---------------------------------------------------------------------------
+
+
+def _encode_utf8_pool_entry(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    char_len = len(text)
+    byte_len = len(raw)
+
+    def _varint(n: int) -> bytes:
+        if n >= 0x80:
+            return bytes([0x80 | (n >> 8), n & 0xFF])
+        return bytes([n])
+
+    return _varint(char_len) + _varint(byte_len) + raw + b"\x00"
+
+
+def _encode_utf16_pool_entry(text: str) -> bytes:
+    raw = text.encode("utf-16-le")
+    units = len(raw) // 2
+    if units >= 0x8000:
+        hdr = struct.pack("<HH", 0x8000 | (units >> 16), units & 0xFFFF)
+    else:
+        hdr = struct.pack("<H", units)
+    return hdr + raw + b"\x00\x00"
+
+
+def _build_string_pool(strings: list[str], *, utf8: bool = True) -> bytes:
+    header_size = 28
+    offsets: list[int] = []
+    blob = bytearray()
+    for text in strings:
+        offsets.append(len(blob))
+        blob.extend(_encode_utf8_pool_entry(text) if utf8 else _encode_utf16_pool_entry(text))
+    while len(blob) % 4:
+        blob.append(0)
+    offsets_bytes = b"".join(struct.pack("<I", off) for off in offsets)
+    strings_start = header_size + len(offsets_bytes)
+    flags = 0x00000100 if utf8 else 0
+    total_size = strings_start + len(blob)
+    header = struct.pack(
+        "<HHIIIIII",
+        0x0001,  # RES_STRING_POOL_TYPE
+        header_size,
+        total_size,
+        len(strings),
+        0,  # styleCount
+        flags,
+        strings_start,
+        0,  # stylesStart
+    )
+    return header + offsets_bytes + bytes(blob)
+
+
+def _build_type_chunk(
+    *,
+    type_id: int,
+    entries: list[tuple[int, int, int, int]] | list[tuple[int, int, int, int] | None],
+    config_locale: tuple[bytes, bytes] = (b"\x00\x00", b"\x00\x00"),
+    flags: int = 0,
+    entry_count_override: int | None = None,
+) -> bytes:
+    """Build RES_TABLE_TYPE_TYPE (0x0201) chunk.
+
+    Each entry tuple is (key_idx, data_type, data_val, entry_index).
+    """
+    lang, country = config_locale
+    # 56-byte ResTable_config (size=56, locale at offset 8..12)
+    config = bytearray(56)
+    struct.pack_into("<I", config, 0, 56)
+    config[8:10] = lang
+    config[10:12] = country
+
+    header_size = 20 + len(config)
+    entry_blob = bytearray()
+
+    if flags & 0x01:  # FLAG_SPARSE
+        # entries are present tuples only: (key_idx, data_type, data_val, entry_idx)
+        present = [e for e in entries if e is not None]
+        index_table = bytearray()
+        for key_idx, data_type, data_val, entry_idx in present:
+            offset_units = len(entry_blob) // 4
+            index_table.extend(struct.pack("<HH", entry_idx, offset_units))
+            entry_blob.extend(struct.pack("<HHI", 8, 0, key_idx))
+            entry_blob.extend(struct.pack("<HBBI", 8, 0, data_type, data_val))
+        count = len(present)
+    elif flags & 0x02:  # FLAG_OFFSET16
+        index_table = bytearray()
+        for item in entries:
+            if item is None:
+                index_table.extend(struct.pack("<H", 0xFFFF))
+            else:
+                key_idx, data_type, data_val, _ = item
+                index_table.extend(struct.pack("<H", len(entry_blob) // 4))
+                entry_blob.extend(struct.pack("<HHI", 8, 0, key_idx))
+                entry_blob.extend(struct.pack("<HBBI", 8, 0, data_type, data_val))
+        while len(index_table) % 4:
+            index_table.extend(b"\xff\xff")
+        count = len(entries)
+    else:
+        index_table = bytearray()
+        for item in entries:
+            if item is None:
+                index_table.extend(struct.pack("<I", 0xFFFFFFFF))
+            else:
+                key_idx, data_type, data_val, _ = item
+                index_table.extend(struct.pack("<I", len(entry_blob)))
+                if flags & 0x08:  # FLAG_COMPACT (Android 14+)
+                    entry_blob.extend(struct.pack("<HH", key_idx, (data_type << 8) | 0x0008))
+                    entry_blob.extend(struct.pack("<I", data_val))
+                else:
+                    entry_blob.extend(struct.pack("<HHI", 8, 0, key_idx))
+                    entry_blob.extend(struct.pack("<HBBI", 8, 0, data_type, data_val))
+        count = entry_count_override if entry_count_override is not None else len(entries)
+
+    entries_start = header_size + len(index_table)
+    total_size = entries_start + len(entry_blob)
+    header = struct.pack(
+        "<HHIBBHI I".replace(" ", ""),
+        0x0201,  # RES_TABLE_TYPE_TYPE
+        header_size,
+        total_size,
+        type_id,
+        flags & 0x03,  # header flags only carry SPARSE / OFFSET16
+        0,
+        count,
+        entries_start,
+    )
+    return header + bytes(config) + bytes(index_table) + bytes(entry_blob)
+
+
+def _build_arsc(
+    *,
+    global_strings: list[str],
+    key_strings: list[str],
+    type_chunks: list[bytes],
+    type_strings: list[str] | None = None,
+    utf8: bool = True,
+    pkg_id: int = 0x7F,
+) -> bytes:
+    type_names = type_strings or ["string"]
+    global_pool = _build_string_pool(global_strings, utf8=utf8)
+    type_pool = _build_string_pool(type_names, utf8=utf8)
+    key_pool = _build_string_pool(key_strings, utf8=utf8)
+
+    pkg_header_size = 288
+    type_strings_off = pkg_header_size
+    key_strings_off = type_strings_off + len(type_pool)
+    pkg_body = type_pool + key_pool + b"".join(type_chunks)
+    pkg_size = pkg_header_size + len(pkg_body)
+    pkg_name = "com.example.synthetic".encode("utf-16-le").ljust(256, b"\x00")
+    pkg_header = (
+        struct.pack("<HHI", 0x0200, pkg_header_size, pkg_size)
+        + struct.pack("<I", pkg_id)
+        + pkg_name
+        + struct.pack("<IIIII", type_strings_off, len(type_names), key_strings_off, len(key_strings), 0)
+    )
+    pkg_chunk = pkg_header + pkg_body
+
+    table_header_size = 12
+    table_size = table_header_size + len(global_pool) + len(pkg_chunk)
+    table_header = struct.pack("<HHII", 0x0002, table_header_size, table_size, 1)
+    return table_header + global_pool + pkg_chunk
+
+
+def test_parse_strings_xml_binary_axml_fallback_and_oversize_arsc_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import xml.etree.ElementTree as ET
+
+    fake_root = ET.fromstring(
+        '<resources><string name="bin_synth_key">SYNTH_BIN_AXML_VAL_9999</string></resources>'
+    )
+    monkeypatch.setattr(arsc_strings, "parse_axml_to_etree", lambda _factory, **_kw: fake_root)
+
+    # Binary AXML header magic 0x0003 with valid header/total sizes triggers AXML fallback
+    binary_xml = struct.pack("<HHI", 0x0003, 8, 24) + b"\x00" * 16
+    ctx = FakeContext(
+        files={
+            "res/values/strings.xml": binary_xml,
+            "resources.arsc": b"\x02\x00\x0c\x00" + b"\x00" * 128,
+        },
+        declared_sizes={"resources.arsc": arsc_strings.MAX_ARSC_BYTES + 1},
+    )
+    table = extract_resource_strings(ctx)
+    assert table.by_name == {"bin_synth_key": "SYNTH_BIN_AXML_VAL_9999"}
+
+
+# ---------------------------------------------------------------------------
+# Core parser & reference resolution tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("utf8", [True, False])
+def test_parse_resources_arsc_utf8_and_utf16_with_default_locale_priority(utf8: bool) -> None:
+    global_strings = [
+        "SYNTH_DEFAULT_VALUE_1111",
+        "SYNTH_LOCALE_OVERRIDE_2222",
+        "SYNTH_ALIAS_TARGET_3333",
+        "SYNTH_ONLY_LOCALE_4444",
+    ]
+    key_strings = ["app_api_key", "aliased_key", "locale_only_key"]
+
+    # Locale override appears BEFORE default config to verify default always wins.
+    locale_chunk = _build_type_chunk(
+        type_id=1,
+        config_locale=(b"zh", b"CN"),
+        entries=[
+            (0, 0x03, 1, 0),  # app_api_key -> locale value
+            None,
+            (2, 0x03, 3, 2),  # locale_only_key -> only in locale
+        ],
+    )
+    default_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[
+            (0, 0x03, 0, 0),  # app_api_key -> default value
+            (1, 0x01, 0x7F010000, 1),  # aliased_key -> @0x7f010000 (app_api_key)
+            None,
+        ],
+    )
+    raw = _build_arsc(
+        global_strings=global_strings,
+        key_strings=key_strings,
+        type_chunks=[locale_chunk, default_chunk],
+        utf8=utf8,
+    )
+
+    table = parse_resources_arsc(raw)
+    assert table.by_name["app_api_key"] == "SYNTH_DEFAULT_VALUE_1111"
+    assert table.by_name["aliased_key"] == "SYNTH_DEFAULT_VALUE_1111"
+    assert table.by_name["locale_only_key"] == "SYNTH_ONLY_LOCALE_4444"
+    assert table.by_id[0x7F010000] == ("app_api_key", "SYNTH_DEFAULT_VALUE_1111")
+    assert table.by_id[0x7F010001] == ("aliased_key", "SYNTH_DEFAULT_VALUE_1111")
+
+    # resolve_reference supports @string/<name>, @7FXXXXXX, @0x7fxxxxxx, and decimal IDs
+    assert table.resolve_reference("@string/app_api_key") == "SYNTH_DEFAULT_VALUE_1111"
+    assert table.resolve_reference("@7F010000") == "SYNTH_DEFAULT_VALUE_1111"
+    assert table.resolve_reference("@0x7f010000") == "SYNTH_DEFAULT_VALUE_1111"
+    assert table.resolve_reference(str(0x7F010000)) == "SYNTH_DEFAULT_VALUE_1111"
+    assert table.resolve_reference("@color/primary") is None
+    assert table.resolve_reference("@string/nonexistent") is None
+    assert table.resolve_reference("12345") is None
+
+
+@pytest.mark.parametrize("flags", [0x01, 0x02, 0x08])
+def test_parse_resources_arsc_supports_sparse_offset16_and_compact_entries(flags: int) -> None:
+    global_strings = ["SYNTH_ENTRY_ALPHA_1234", "SYNTH_ENTRY_BETA_5678"]
+    key_strings = ["synth_alpha", "synth_beta"]
+    if flags == 0x01:
+        entries: list[tuple[int, int, int, int] | None] = [
+            (0, 0x03, 0, 2),
+            (1, 0x03, 1, 7),
+        ]
+        expected_ids = {0x7F010002: "SYNTH_ENTRY_ALPHA_1234", 0x7F010007: "SYNTH_ENTRY_BETA_5678"}
+    else:
+        entries = [(0, 0x03, 0, 0), None, (1, 0x03, 1, 2)]
+        expected_ids = {0x7F010000: "SYNTH_ENTRY_ALPHA_1234", 0x7F010002: "SYNTH_ENTRY_BETA_5678"}
+
+    chunk = _build_type_chunk(type_id=1, entries=entries, flags=flags)
+    raw = _build_arsc(global_strings=global_strings, key_strings=key_strings, type_chunks=[chunk])
+    table = parse_resources_arsc(raw)
+
+    assert table.by_name == {
+        "synth_alpha": "SYNTH_ENTRY_ALPHA_1234",
+        "synth_beta": "SYNTH_ENTRY_BETA_5678",
+    }
+    for res_id, expected_val in expected_ids.items():
+        assert table.resolve_reference(f"@{res_id:08X}") == expected_val
+
+
+def test_parse_resources_arsc_bounds_string_pool_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(arsc_strings, "MAX_TOTAL_DECODED_BYTES", 40)
+    global_strings = ["SYNTH_OK_01", "A" * 100]
+    key_strings = ["k1", "k2"]
+    chunk = _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0), (1, 0x03, 1, 1)])
+    raw = _build_arsc(global_strings=global_strings, key_strings=key_strings, type_chunks=[chunk])
+
+    table = parse_resources_arsc(raw)
+    assert isinstance(table, ResourceStringTable)
+    assert "k2" not in table.by_name
+
+
+def test_extract_resource_strings_caches_per_context_and_merges_xml_safely() -> None:
+    class _CountingCtx(FakeContext):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)  # type: ignore[arg-type]
+            self.reads: list[str] = []
+
+        def read_file(self, path: str) -> bytes | None:
+            self.reads.append(path)
+            return super().read_file(path)
+
+    raw_arsc = _build_arsc(
+        global_strings=["SYNTH_FROM_ARSC_1111"],
+        key_strings=["arsc_key"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])],
+    )
+    xml_default = b'<resources><string name="xml_key">SYNTH_FROM_XML_2222</string></resources>'
+    xml_locale = b'<resources><string name="xml_key">SYNTH_LOCALE_3333</string><string name="zh_only">SYNTH_ZH_4444</string></resources>'
+    xml_xxe = b'<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><resources><string name="bad">&xxe;</string></resources>'
+    poisoned = b'<resources><string name="poison">SYNTH_POISON_9999</string></resources>'
+
+    ctx = _CountingCtx(
+        files={
+            "resources.arsc": raw_arsc,
+            "res/values/strings.xml": xml_default,
+            "res/values-zh-rCN/strings.xml": xml_locale,
+            "res/values-en/strings.xml": xml_xxe,
+            "res/values/../raw/strings.xml": poisoned,
+        }
+    )
+
+    first = extract_resource_strings(ctx)
+    second = extract_resource_strings(ctx)
+    assert first is second
+    assert ctx.reads.count("resources.arsc") == 1
+    assert "res/values/../raw/strings.xml" not in ctx.reads
+
+    assert first.by_name["arsc_key"] == "SYNTH_FROM_ARSC_1111"
+    assert first.by_name["xml_key"] == "SYNTH_FROM_XML_2222"
+    assert first.by_name["zh_only"] == "SYNTH_ZH_4444"
+    assert "bad" not in first.by_name
+    assert "poison" not in first.by_name
+
+
+def test_extract_resource_strings_skips_reads_when_no_resource_files_listed() -> None:
+    class _CountingCtx(FakeContext):
+        def __init__(self, **kwargs: object) -> None:
+            super().__init__(**kwargs)  # type: ignore[arg-type]
+            self.reads: list[str] = []
+
+        def read_file(self, path: str) -> bytes | None:
+            self.reads.append(path)
+            return super().read_file(path)
+
+    ctx = _CountingCtx(files={"assets/config.json": b"{}"})
+    table = extract_resource_strings(ctx)
+    assert table.is_empty()
+    assert ctx.reads == []
+
+
+def test_is_values_strings_xml_path_and_snapshot_text_suffixes() -> None:
+    assert is_values_strings_xml_path("res/values/strings.xml")
+    assert is_values_strings_xml_path("res/values-zh-rCN/strings.xml")
+    assert is_values_strings_xml_path("res/values-b+zh+Hans+CN/strings.xml")
+    assert not is_values_strings_xml_path("res/values-/strings.xml")
+    assert not is_values_strings_xml_path("res/values/../raw/strings.xml")
+    assert not is_values_strings_xml_path("assets/res/values/strings.xml")
+
+    for suffix in (".mjs", ".cjs", ".jsx", ".tsx", ".toml", ".env"):
+        assert suffix in _TEXT_SUFFIXES
+
+
+def test_parse_resources_arsc_bounds_alias_by_id_and_total_scanned_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red-team regression: 240k-entry alias_by_id bomb & multi-chunk scan budget stay bounded."""
+    # Craft a compact 4-chunk x 60,000-entry = 240,000 alias_by_id bomb where every entry offset
+    # aliases offset 0 (a single 16-byte RES_TYPE_REFERENCE entry pointing to 0x7F010000).
+    def _build_alias_bomb_chunk(type_id: int, count: int, target_res_id: int) -> bytes:
+        config = bytearray(56)
+        struct.pack_into("<I", config, 0, 56)
+        header_size = 20 + len(config)
+        # All `count` offsets point to offset 0 (single 16-byte entry at entries_base)
+        index_table = b"\x00\x00\x00\x00" * count
+        entry_blob = struct.pack("<HHI", 8, 0, 0) + struct.pack("<HBBI", 8, 0, 0x01, target_res_id)
+        entries_start = header_size + len(index_table)
+        total_size = entries_start + len(entry_blob)
+        header = struct.pack(
+            "<HHIBBHII",
+            0x0201,
+            header_size,
+            total_size,
+            type_id,
+            0,
+            0,
+            count,
+            entries_start,
+        )
+        return header + bytes(config) + index_table + entry_blob
+
+    target_chunk = _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])
+    alias_chunks = [
+        _build_alias_bomb_chunk(type_id=tid, count=60_000, target_res_id=0x7F010000)
+        for tid in (2, 3, 4, 5)
+    ]
+    raw_bomb = _build_arsc(
+        global_strings=["SYNTH_ALIAS_TARGET_VAL"],
+        key_strings=["synth_alias_k"],
+        type_strings=["string", "string", "string", "string", "string"],
+        type_chunks=[target_chunk, *alias_chunks],
+    )
+
+    # 1. At default production limits, 240k-entry alias bomb is hard-capped at MAX_STRING_ENTRIES
+    default_table = parse_resources_arsc(raw_bomb)
+    assert len(default_table.by_id) <= arsc_strings.MAX_STRING_ENTRIES
+    assert default_table.by_id[0x7F010000] == ("synth_alias_k", "SYNTH_ALIAS_TARGET_VAL")
+
+    # 2. Under a tight cap, alias_by_id + best_by_id never exceeds MAX_STRING_ENTRIES
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 128)
+    small_table = parse_resources_arsc(raw_bomb)
+    assert len(small_table.by_id) <= 128
+    assert small_table.by_id[0x7F010000] == ("synth_alias_k", "SYNTH_ALIAS_TARGET_VAL")
+
+    # 2. Shared MAX_SCANNED_ENTRIES cuts off multi-chunk NO_ENTRY iteration bombs
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 100_000)
+    monkeypatch.setattr(arsc_strings, "MAX_SCANNED_ENTRIES", 500)
+    no_entry_chunk = _build_type_chunk(type_id=2, entries=[None] * 1000)
+    late_chunk = _build_type_chunk(type_id=3, entries=[(0, 0x03, 0, 0)])
+    raw_scan_bomb = _build_arsc(
+        global_strings=["SYNTH_LATE_VAL"],
+        key_strings=["synth_late_k"],
+        type_strings=["string", "string", "string"],
+        type_chunks=[no_entry_chunk, late_chunk],
+    )
+    scan_table = parse_resources_arsc(raw_scan_bomb)
+    assert 0x7F030000 not in scan_table.by_id

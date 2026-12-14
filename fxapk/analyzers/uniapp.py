@@ -19,7 +19,7 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from fxapk.analyzers._common import EndpointCollector
 from fxapk.core.context import BoundedReadContext
@@ -47,7 +47,6 @@ MAX_PROVIDERS = 128
 MAX_GAPS = 64
 MAX_ID_LEN = 128
 MAX_LOCATION_LEN = 256
-_PERCENT_DECODE_ROUNDS = 3
 _EXTRACTOR = "uniapp-v1"
 _OFFSET_UNIT = "decoded-text-codepoint"
 
@@ -69,8 +68,9 @@ _PROVIDER_CALL_RE = re.compile(
     r"""subscribePush|getUserInfo|getUserProfile))\s*\(\s*\{(?P<body>[^{}]{0,512})\}"""
 )
 _KV_STR_RE = re.compile(
-    r"""(?<![\w$.'"])(?P<q>['"]?)(?P<k>provider|spaceId|clientId|appid|appId|channel)(?P=q)"""
-    r"""\s*:\s*(?P<vq>['"])(?P<v>[A-Za-z0-9_.-]{2,128})(?P=vq)"""
+    r"""(?<![\w$.'"])(?P<q>['"]?)(?P<k>provider|spaceId|clientId|appid|appId|channel|"""
+    r"""appkey|appKey|apikey|apiKey|appsecret|appSecret|secret|clientsecret|clientSecret|token|key)(?P=q)"""
+    r"""\s*:\s*(?P<vq>['"])(?P<v>[A-Za-z0-9_.+/=-]{2,128})(?P=vq)"""
 )
 
 _PROVIDER_SECTIONS = frozenset(
@@ -88,14 +88,32 @@ _PROVIDER_SECTIONS = frozenset(
     }
 )
 _SAFE_ID_KEYS = frozenset(
-    {"provider", "appid", "appId", "spaceId", "clientId", "channel", "merchantId", "projectId"}
+    {
+        "provider",
+        "appid",
+        "appId",
+        "spaceId",
+        "clientId",
+        "channel",
+        "merchantId",
+        "projectId",
+        "appkey",
+        "appKey",
+        "apikey",
+        "apiKey",
+        "appsecret",
+        "appSecret",
+        "secret",
+        "clientsecret",
+        "clientSecret",
+        "token",
+        "key",
+    }
 )
-_SECRET_KEY_PARTS = ("secret", "token", "password", "passwd", "private", "apikey", "appkey", "key")
-
-
-def _is_secret_key(key: str) -> bool:
-    low = key.lower()
-    return any(part in low for part in _SECRET_KEY_PARTS)
+_SAFE_ID_KEYS_LOWER = frozenset(k.lower() for k in _SAFE_ID_KEYS)
+_JS_EXTRA_PROVIDER_KEYS = frozenset(
+    {"appkey", "apikey", "appsecret", "secret", "clientsecret", "token", "key"}
+)
 
 
 def _is_safe_text(text: str) -> bool:
@@ -139,65 +157,15 @@ def _append_gap(
     )
 
 
-def _segment_forms(seg: str) -> list[str] | None:
-    """Lowercased raw + percent-decoded forms of a path segment; None when decoding is unsafe."""
-    forms = [seg.lower()]
-    current = seg
-    for _ in range(_PERCENT_DECODE_ROUNDS):
-        if "%" not in current:
-            return forms
-        try:
-            decoded = unquote(current, errors="strict")
-        except UnicodeDecodeError:
-            return None
-        if decoded == current:
-            return forms
-        if not _is_safe_text(decoded):
-            return None
-        current = decoded
-        forms.append(decoded.lower())
-    # Still percent-decodable after the bounded rounds: treat as opaque.
-    return forms if unquote(current) == current else None
-
-
-def _sanitize_url_path(path: str) -> str:
-    if not path:
-        return ""
-    # Userinfo-like "@" or a nested scheme/authority marker anywhere in the path (literal
-    # or after bounded percent normalization) is ambiguous: mask the whole outer path.
-    whole_forms = _segment_forms(path)
-    if whole_forms is None or any(
-        marker in form for form in whole_forms for marker in ("@", "://", ":\\\\", ":/\\", ":\\/")
-    ):
-        return "/<redacted>"
-    sanitized: list[str] = []
-    redact_next = False
-    for seg in path.split("/"):
-        if not seg:
-            sanitized.append(seg)
-            continue
-        if redact_next:
-            sanitized.append("<redacted>")
-            redact_next = False
-            continue
-        forms = _segment_forms(seg)
-        if forms is None:
-            return "/<redacted>"
-        keyish = any(part in form for form in forms for part in _SECRET_KEY_PARTS)
-        # Decoded forms may hide separators ("%2F", "%3D", ...) that fold a key and its
-        # value into one raw segment: redact the whole segment when key-like.
-        if keyish and any(sep in form for form in forms for sep in "=;/\\?#&:@"):
-            sanitized.append("<redacted>")
-            continue
-        sanitized.append(seg)
-        redact_next = keyish
-    return "/".join(sanitized)
-
-
 def _sanitize_url(raw_url: str) -> tuple[str, str, str] | None:
-    """Sanitize a bounded literal (quote- or JSON-string-delimited): no tail stripping."""
+    """Normalize a bounded URL literal while preserving full path/query and rejecting unsafe/userinfo URLs."""
     url = raw_url.strip()
-    if not url or len(url) > MAX_LITERAL_LEN or not _is_safe_text(url):
+    if (
+        not url
+        or len(url) > MAX_LITERAL_LEN
+        or not _is_safe_text(url)
+        or any(ch.isspace() for ch in url)
+    ):
         return None
     try:
         parsed = urlsplit(url)
@@ -215,8 +183,8 @@ def _sanitize_url(raw_url: str) -> tuple[str, str, str] | None:
     netloc = f"[{host}]" if ":" in host else host
     if port is not None:
         netloc = f"{netloc}:{port}"
-    clean_path = _sanitize_url_path(parsed.path)
-    sanitized = f"{scheme}://{netloc}{clean_path}"
+    query = f"?{parsed.query}" if parsed.query else ""
+    sanitized = f"{scheme}://{netloc}{parsed.path}{query}"
     return sanitized, scheme, host
 
 
@@ -353,16 +321,13 @@ def _scan_manifest(
 
         next_provider = provider_ctx
         if is_dict:
-            if _is_secret_key(key) and isinstance(item, (str, dict, list)):
-                # Sensitive subtree: never collected, never recursed.
-                continue
             if key in _PROVIDER_SECTIONS:
                 next_provider = key
             elif provider_ctx in _PROVIDER_SECTIONS and isinstance(item, dict):
                 next_provider = f"{provider_ctx}.{key}"
             if (
                 next_provider
-                and key in _SAFE_ID_KEYS
+                and key.lower() in _SAFE_ID_KEYS_LOWER
                 and isinstance(item, str)
                 and item.strip()
             ):
@@ -466,6 +431,33 @@ def _scan_static_text(
             coverage,
             {"provider": name, "identifier": ident, "location": location},
         )
+        for kv_key, kv_val in kv_map.items():
+            if kv_key.lower() not in _JS_EXTRA_PROVIDER_KEYS:
+                continue
+            extra_provider = f"{name}.{kv_key}"
+            if len(extra_provider) > MAX_ID_LEN or len(kv_val) > MAX_ID_LEN:
+                _append_gap(
+                    gaps,
+                    location,
+                    "over_budget",
+                    f"provider identifier exceeds bound {MAX_ID_LEN}",
+                    coverage,
+                )
+                continue
+            if not _is_safe_text(kv_val):
+                _append_gap(
+                    gaps,
+                    location,
+                    "unsafe_text",
+                    "provider identifier has unsafe characters",
+                    coverage,
+                )
+                continue
+            _add_provider(
+                providers,
+                coverage,
+                {"provider": extra_provider, "identifier": kv_val, "location": location},
+            )
     return endpoints_added
 
 

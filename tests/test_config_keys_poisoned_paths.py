@@ -48,6 +48,11 @@ class _Ctx:
         "res/values/strings.xml/",
         "res/values//strings.xml",
         "res/values/../values/strings.xml",
+        "evil/res/values/strings.xml",
+        "assets/res/values/strings.xml",
+        "evil/res/values-zh-rCN/strings.xml",
+        "foo/assets/data/dcloud_control.xml",
+        "base/base/res/values/strings.xml",
     ],
 )
 def test_poisoned_paths_do_not_match(path: str) -> None:
@@ -59,9 +64,11 @@ def test_poisoned_paths_do_not_match(path: str) -> None:
     [
         "res/values/strings.xml",
         "RES/VALUES/STRINGS.XML",
+        "res/values-zh-rCN/strings.xml",
         "assets/data/dcloud_control.xml",
         "assets/data/dcloud_uniplugins.json",
         "base/res/values/strings.xml",
+        "base/res/values-zh-rCN/strings.xml",
     ],
 )
 def test_real_config_paths_still_match(path: str) -> None:

@@ -599,6 +599,85 @@ def test_nx1_ineligible_java_recipe_is_never_bypassed_or_decoded(
     assert results["items"][0]["recipe_id"] is None
 
 
+def test_nx1_eligible_java_and_secondary_recipes_decode_remote_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _forbid_network(monkeypatch)
+    blob = _aes_cbc_base64(_CONFIG_PAYLOAD)
+    other_key = "synthetic-key-01"
+    apk_report = {
+        "meta": {
+            "crypto_recipe": {
+                "algo": "AES",
+                "mode": "CBC",
+                "padding": "Pkcs7",
+                "key": other_key,
+                "key_encoding": "utf8",
+                "iv_derive": "fixed",
+                "iv_value": _IV,
+                "payload_encoding": "base64",
+                "origin": "cryptojs",
+                "decode_eligible": True,
+                "recipes": [
+                    {
+                        "recipe_id": "js-primary-01",
+                        "algo": "AES",
+                        "mode": "CBC",
+                        "padding": "Pkcs7",
+                        "key": other_key,
+                        "key_encoding": "utf8",
+                        "iv_derive": "fixed",
+                        "iv_value": _IV,
+                        "payload_encoding": "base64",
+                        "origin": "cryptojs",
+                        "decode_eligible": True,
+                    },
+                    {
+                        "recipe_id": "java-secondary-02",
+                        "algo": "AES",
+                        "mode": "CBC",
+                        "padding": "PKCS5Padding",
+                        "key": _KEY,
+                        "key_encoding": "utf8",
+                        "iv_derive": "fixed",
+                        "iv_value": _IV,
+                        "payload_encoding": "base64",
+                        "origin": "javax.crypto.Cipher",
+                        "source": "com/example/Net.java",
+                        "source_kind": "apk_source",
+                        "decode_eligible": True,
+                    },
+                ],
+            }
+        },
+        "leads": [{"category": "REMOTE_CONFIG", "value": "https://cfg.example.test/java.dat"}],
+    }
+    archive, _source_sha, _ = _build_intake_fixture(
+        tmp_path,
+        monkeypatch,
+        extra_members={"attachments/java.dat": blob},
+        extra_attachments=[
+            {
+                "kind": "config",
+                "path": "attachments/java.dat",
+                "sha256": hashlib.sha256(blob).hexdigest(),
+                "size": len(blob),
+                "complete": True,
+                "source_url": "https://cfg.example.test/java.dat",
+                "validation": {"status": "passed"},
+            }
+        ],
+        apk_reports={"default": apk_report},
+    )
+    out_dir = tmp_path / "out"
+    receipt = fetch_intake.run(archive, out_dir)
+    cfg_stage = next(row for row in receipt["stages"] if row["id"] == "config_decode")
+    assert cfg_stage["state"] == "ok"
+    results = json.loads((out_dir / "config-decode" / "results.json").read_text(encoding="utf-8"))
+    assert results["items"][0]["decoded"] is True
+    assert results["items"][0]["recipe_id"] == "java-secondary-02"
+
+
 @pytest.mark.parametrize(
     ("mutation", "expected_reason"),
     [

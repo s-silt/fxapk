@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from fxapk.core.registry import load_rules
 from fxapk.core.textutil import as_str_list as _as_str_list
@@ -193,3 +194,64 @@ def is_real_secret(key: str, value: str, rules: SecretRules) -> bool:
     if is_sdk_constant(key, value, rules):
         return False
     return looks_like_secret_value(value, rules)
+
+
+# digest --redact 脱敏键名特征（覆盖常见凭据与口令键名，脱离 analyzers 保持轻量启动）。
+_DIGEST_SECRET_TOKENS: tuple[str, ...] = (
+    "SECRET",
+    "APPKEY",
+    "APP_SECRET",
+    "PRIVATE",
+    "KEY",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+)
+
+
+@lru_cache(maxsize=1)
+def _cached_protected_cloud_keys() -> frozenset[str]:
+    """缓存受保护云/SaaS 精确上下文配置键集合（小写），直接读 rules 不经 analyzers。"""
+    data = load_rules("cloud_credential_providers")
+    if not isinstance(data, dict):
+        return frozenset()
+    providers = data.get("providers")
+    if not isinstance(providers, list):
+        return frozenset()
+    keys: set[str] = set()
+    for provider in providers:
+        if not isinstance(provider, dict):
+            continue
+        for key in _as_str_list(provider.get("config_keys")):
+            cleaned = key.strip().lower()
+            if cleaned:
+                keys.add(cleaned)
+    return frozenset(keys)
+
+
+@lru_cache(maxsize=1)
+def _cached_secret_rules() -> SecretRules:
+    return load_secret_rules()
+
+
+def is_protected_cloud_key(key_name: str) -> bool:
+    """判断配置键名是否属于受保护云/SaaS 精确上下文配置键。"""
+    if not isinstance(key_name, str) or not key_name.strip():
+        return False
+    return key_name.strip().lower() in _cached_protected_cloud_keys()
+
+
+def is_secret_config_value(key_name: str, value: str) -> bool:
+    """判断 CONFIG_KEY 键值在 digest 脱敏时是否应按敏感凭据遮蔽。
+
+    对受保护云键或含敏感键名 token（含 PASSWORD/PASSWD）的配置项，只要不是规则库标明的
+    SDK 公开常量/占位名即一律遮蔽，避免低熵、全小写或短口令绕过脱敏。
+    """
+    if not isinstance(key_name, str) or not isinstance(value, str):
+        return False
+    if is_protected_cloud_key(key_name):
+        return True
+    upper = key_name.strip().upper()
+    if not any(tok in upper for tok in _DIGEST_SECRET_TOKENS):
+        return False
+    return not is_sdk_constant(key_name, value, _cached_secret_rules())

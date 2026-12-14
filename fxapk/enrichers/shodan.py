@@ -35,7 +35,7 @@ from typing import Any
 
 
 from fxapk.enrichers import _cache, _http
-from fxapk.enrichers._profile import bounded_profile, coverage
+from fxapk.enrichers._profile import bounded_profile, coverage, scrub_environment_secrets
 from fxapk.enrichers.multisource import _ServiceError, _reject_redirect
 
 from fxapk.core.enrichment import safe_error_type
@@ -112,7 +112,7 @@ def _http_header_values(http: dict[str, Any], name: str) -> list[str]:
         for candidate in candidates:
             if not isinstance(candidate, str):
                 continue
-            value = candidate.strip()[:_MAX_HTTP_HEADER_VALUE_LENGTH]
+            value = scrub_environment_secrets(candidate.strip())[:_MAX_HTTP_HEADER_VALUE_LENGTH]
             folded = value.casefold()
             if not value or folded in seen:
                 continue
@@ -169,6 +169,8 @@ def _parse_host(payload: dict[str, Any]) -> dict[str, Any]:
             continue
         http = _as_dict(svc.get("http"))
         shodan_meta = _as_dict(svc.get("_shodan"))
+        raw_http_server = http.get("server")
+        raw_http_title = http.get("title")
         services.append(
             {
                 "port": svc.get("port"),
@@ -177,8 +179,16 @@ def _parse_host(payload: dict[str, Any]) -> dict[str, Any]:
                 "product": svc.get("product"),
                 "version": svc.get("version"),
                 "cpe": svc.get("cpe") or svc.get("cpe23"),  # 技术栈弱候选，非漏洞判定
-                "http_server": http.get("server"),
-                "http_title": http.get("title"),
+                "http_server": (
+                    scrub_environment_secrets(raw_http_server)
+                    if isinstance(raw_http_server, str)
+                    else raw_http_server
+                ),
+                "http_title": (
+                    scrub_environment_secrets(raw_http_title)
+                    if isinstance(raw_http_title, str)
+                    else raw_http_title
+                ),
                 "x_powered_by": _http_header_values(http, "x-powered-by"),
                 "cookie_names": _cookie_names(http),
                 "observed_at": svc.get("timestamp"),

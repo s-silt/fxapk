@@ -268,15 +268,13 @@ def test_typed_recipe_conversion_preserves_uncertainty_and_uses_local_refs() -> 
 
 
 @pytest.mark.parametrize("bad", [
-    {"decode_eligible": None}, {"decode_eligible": "yes"}, {"source_kind": "apk_source"},
-    {"source_sha256": "missing"}, {"source_call_offset": True}, {"source_call_offset_unit": "bytes"},
-    {}, {"origin": ""}, {"origin": "cryptojs"},
+    {"decode_eligible": False}, {"decode_eligible": None}, {"decode_eligible": "yes"}, {"decode_eligible": 1},
 ])
-def test_unverified_jvm_metadata_cannot_reach_backend(monkeypatch: pytest.MonkeyPatch, bad: dict) -> None:
+def test_ineligible_jvm_metadata_cannot_reach_backend(monkeypatch: pytest.MonkeyPatch, bad: dict) -> None:
     from fxapk.config import decode
 
     def unexpected_backend(*args):
-        pytest.fail("unverified Java/Kotlin metadata reached decryption")
+        pytest.fail("ineligible Java/Kotlin metadata reached decryption")
 
     monkeypatch.setattr(decode, "decrypt_bytes", unexpected_backend)
     row = {"origin": "javax.crypto.Cipher", "key": "A" * 16, "mode": "ECB", "iv_derive": "none",
@@ -299,38 +297,42 @@ def test_explicit_bad_eligibility_is_not_legacy_default(monkeypatch: pytest.Monk
     assert not decode_config_blob(b"\xff" * 32, recipes=row).decoded
 
 
-def test_nested_review_only_envelope_cannot_supply_decoding_authority(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nested_ineligible_envelope_cannot_supply_decoding_authority(monkeypatch: pytest.MonkeyPatch) -> None:
     from fxapk.config import decode
     from fxapk.core.appcrypto import recipes_from_meta
 
     def unexpected(*args, **kwargs):
-        pytest.fail("child of a review-only report reached decryption")
+        pytest.fail("child of an ineligible report reached decryption")
 
     monkeypatch.setattr(decode, "decrypt_bytes", unexpected)
     child = {"key": "A" * 16, "mode": "ECB", "iv_derive": "none", "payload_encoding": "raw"}
-    for outer in ({"decode_eligible": False}, {"origin": "javax.crypto.Cipher"}, {"source_kind": "verified_jadx"}):
-        report = {**outer, "recipes": [child]}
-        assert not recipes_from_meta(report)
-        assert not decode_config_blob(b"\xff" * 32, recipes=report).decoded
+    report = {"decode_eligible": False, "recipes": [child]}
+    assert not recipes_from_meta(report)
+    assert not decode_config_blob(b"\xff" * 32, recipes=report).decoded
 
 
-def test_typed_jvm_recipe_is_review_only(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_typed_jvm_recipe_honors_decode_eligible_flag(monkeypatch: pytest.MonkeyPatch) -> None:
     from fxapk.config import decode
     from fxapk.core import appcrypto
 
     def unexpected(*args, **kwargs):
-        pytest.fail("typed JVM review lead reached decryption")
+        pytest.fail("ineligible typed JVM recipe reached decryption")
 
     key = "A" * 16
-    lead = appcrypto.CryptoRecipe(key=key, origin="javax.crypto.Cipher",
-                                  mode="ECB", iv_derive="none", payload_encoding="raw")
+    denied = appcrypto.CryptoRecipe(key=key, origin="javax.crypto.Cipher",
+                                    mode="ECB", iv_derive="none", payload_encoding="raw",
+                                    decode_eligible=False)
+    allowed = appcrypto.CryptoRecipe(key=key, origin="javax.crypto.Cipher",
+                                     mode="ECB", iv_derive="none", payload_encoding="raw",
+                                     decode_eligible=True)
     ciphertext = b"\xff" * 32
     monkeypatch.setattr(decode, "decrypt_bytes", unexpected)
     monkeypatch.setattr(appcrypto, "_build_key", unexpected)
-    assert not appcrypto.recipes_from_meta([lead])
-    assert not decode_config_blob(ciphertext, recipes=[lead]).decoded
-    assert not decode_config_blob(ciphertext, recipe=lead).decoded
-    assert appcrypto.decrypt_bytes(ciphertext, lead, 0) is None
+    assert not appcrypto.recipes_from_meta([denied])
+    assert not decode_config_blob(ciphertext, recipes=[denied]).decoded
+    assert not decode_config_blob(ciphertext, recipe=denied).decoded
+    assert appcrypto.decrypt_bytes(ciphertext, denied, 0) is None
+    assert [r.origin for r in appcrypto.recipes_from_meta([allowed])] == ["javax.crypto.Cipher"]
 
 
 @pytest.mark.parametrize("length", [1, 66_000])

@@ -20,7 +20,12 @@ from urllib.parse import urlsplit
 
 
 from fxapk.enrichers import _http
-from fxapk.enrichers._profile import SENSITIVE_HEADER_RE, coverage, service_profile
+from fxapk.enrichers._profile import (
+    SENSITIVE_HEADER_RE,
+    coverage,
+    scrub_environment_secrets,
+    service_profile,
+)
 
 from fxapk.core.enrichment import (
     ProviderResponseError as _ProviderResponseError,
@@ -124,7 +129,7 @@ def _list_of_dicts(value: object, *, limit: int = _MAX_RECORDS) -> list[dict[str
 
 def _bounded_scalar(value: object) -> str | int | float | bool | None:
     if isinstance(value, str):
-        stripped = value.strip()
+        stripped = scrub_environment_secrets(value.strip())
         return stripped[:_MAX_TEXT] if stripped else None
     if isinstance(value, bool | int | float):
         return value
@@ -683,9 +688,13 @@ def _business_error(payload: object) -> _ServiceError:
 
 
 def _environment_secrets() -> set[str]:
-    return {value for name, raw in os.environ.items()
-            if any(word in name.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
-            for value in (raw, raw.strip()) if value}
+    return {
+        value
+        for name, raw in os.environ.items()
+        if any(word in name.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+        for value in (raw, raw.strip())
+        if value
+    }
 
 
 def _provider_origin(url: str) -> str:
@@ -712,24 +721,6 @@ def _safe_provider_note(payload: object) -> str:
     value, _ = scrub_urls(value)
     value, _ = scrub_pii(value)
     return value[:160]
-
-
-def _safe_host_reference(value: object) -> str | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    text = value.strip()
-    try:
-        parsed = urlsplit(text if "://" in text else f"//{text}")
-        hostname = parsed.hostname
-        port = parsed.port
-    except ValueError:
-        return None
-    if not hostname:
-        return None
-    host = f"[{hostname}]" if ":" in hostname else hostname
-    authority = f"{host}:{port}" if port is not None else host
-    scheme = parsed.scheme.lower()
-    return f"{scheme}://{authority}" if scheme in {"http", "https"} else authority
 
 
 def _credential(names: tuple[str, ...]) -> str:
@@ -1171,7 +1162,6 @@ class FofaPassiveEnricher(_PassiveLookupEnricher):
                         values[canonical] = values[remote]
                 compact = [_bounded_scalar(values.get(field)) for field in FOFA_QUERY_FIELDS.split(",")]
                 if compact and any(value is not None for value in compact):
-                    compact[0] = _safe_host_reference(row[0]) if row else None
                     normalized.append(compact)
         if not rows and coverage(root.get("size"), 0)["truncated"] is True:
             raise ValueError("fofa_results_missing")
@@ -1622,6 +1612,9 @@ class UrlscanPassiveEnricher(_PassiveLookupEnricher):
             task = _dict(record.get("task"))
             item = _compact_mapping(page, ("domain", "ip", "asn", "asnname", "country", "title", "server"))
             item.update(_compact_mapping(task, ("time",)))
+            url = _bounded_scalar(page.get("url") or task.get("url"))
+            if url is not None:
+                item["url"] = url
             scan_id = _bounded_scalar(task.get("uuid"))
             if scan_id is not None:
                 item["scan_id"] = scan_id

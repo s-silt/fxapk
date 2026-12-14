@@ -673,7 +673,7 @@ _DEFAULT_ADVICE_BY_CATEGORY: dict[LeadCategory, str] = {
 }
 
 
-# 静态候选云/SaaS凭据配置（仅精确厂商上下文键名 + 固定 [REDACTED] 标记，未验证归属与有效性）。
+# 静态提取云/SaaS凭据配置（精确厂商上下文键名）。
 # 受批厂商前缀的单一真源：analyzers/backend_credential 从这里导入，core 不反向依赖 analyzers。
 APPROVED_CLOUD_CREDENTIAL_PREFIXES: dict[str, tuple[str, ...]] = {
     "aliyun": ("aliyun_", "alicloud_"),
@@ -685,30 +685,164 @@ APPROVED_CLOUD_CREDENTIAL_PREFIXES: dict[str, tuple[str, ...]] = {
     "agora": ("agora_",),
 }
 
+_CLOUD_CONFIG_KEY_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{6,96}$")
+
+_CLOUD_PROVIDER_CORPORATE_ROUTING: dict[str, tuple[str, tuple[str, ...]]] = {
+    "aliyun": (
+        "阿里云计算有限公司（阿里云）",
+        (
+            "向阿里云计算有限公司（阿里云）调取该凭据所属主账号及 RAM 子账号的实名认证（KYC）主体信息与注册时间",
+            "调取该账号绑定的实名手机号、邮箱及支付宝/银行卡等支付结算账户与账单记录",
+            "调取该账号名下关联的 OSS Bucket、ECS 实例、域名及云资源绑定清单",
+            "调取涉案时间段内该凭据关联的近期 API 访问来源 IP 及操作审计（ActionTrail）日志",
+        ),
+    ),
+    "tencent_cloud": (
+        "腾讯云计算（北京）有限责任公司（腾讯云）",
+        (
+            "向腾讯云计算（北京）有限责任公司（腾讯云）调取该凭据所属主账号及 CAM 子账号的实名认证（KYC）主体信息与注册时间",
+            "调取该账号绑定的实名手机号、邮箱及微信支付/银行卡等支付结算账户与账单记录",
+            "调取该账号名下关联的 COS 存储桶、CVM 实例、域名及云资源绑定清单",
+            "调取涉案时间段内该凭据关联的近期 API 访问来源 IP 及云审计（CloudAudit）日志",
+        ),
+    ),
+    "huawei_cloud": (
+        "华为云计算技术有限公司（华为云）",
+        (
+            "向华为云计算技术有限公司（华为云）调取该凭据所属主账号及 IAM 子账号的实名认证（KYC）主体信息与注册时间",
+            "调取该账号绑定的实名手机号、邮箱及支付结算账户与账单记录",
+            "调取该账号名下关联的 OBS 存储桶、ECS 实例、域名及云资源绑定清单",
+            "调取涉案时间段内该凭据关联的近期 API 访问来源 IP 及云审计（CTS）日志",
+        ),
+    ),
+    "qiniu": (
+        "上海七牛信息技术有限公司（七牛云）",
+        (
+            "向上海七牛信息技术有限公司（七牛云）调取该凭据所属账号的实名认证（KYC）主体信息与注册时间",
+            "调取该账号绑定的实名手机号、邮箱及支付结算账户与账单记录",
+            "调取该账号名下关联的 Kodo 存储空间、CDN 加速域名及云资源绑定清单",
+            "调取涉案时间段内该凭据关联的近期 API 访问来源 IP 及操作审计日志",
+        ),
+    ),
+    "upyun": (
+        "杭州又拍云科技有限公司（又拍云）",
+        (
+            "向杭州又拍云科技有限公司（又拍云）调取该凭据所属主账号及操作员账号的实名认证（KYC）主体信息与注册时间",
+            "调取该账号绑定的实名手机号、邮箱及支付结算账户与账单记录",
+            "调取该账号名下关联的存储服务空间、加速域名及云资源绑定清单",
+            "调取涉案时间段内该凭据关联的近期 API 访问来源 IP 及操作审计日志",
+        ),
+    ),
+    "rongcloud": (
+        "北京云中融信网络科技有限公司（融云 RongCloud）",
+        (
+            "向北京云中融信网络科技有限公司（融云 RongCloud）调取该 AppSecret/AppKey 所属开发者账号的实名认证（KYC）主体信息与注册时间",
+            "调取该账号绑定的实名手机号、邮箱及支付结算账户与账单记录",
+            "调取该账号名下关联的应用实例、回调配置及服务资源绑定清单",
+            "调取涉案时间段内该凭据关联的近期 Server API 访问来源 IP 及操作审计日志",
+        ),
+    ),
+    "agora": (
+        "上海兆言网络科技有限公司（声网 Agora）",
+        (
+            "向上海兆言网络科技有限公司（声网 Agora）调取该 AppCertificate/CustomerSecret 所属开发者账号的实名认证（KYC）主体信息与注册时间",
+            "调取该账号绑定的实名手机号、邮箱及支付结算账户与账单记录",
+            "调取该账号名下关联的项目 AppID、频道配置及服务资源绑定清单",
+            "调取涉案时间段内该凭据关联的近期 API 访问来源 IP 及操作审计日志",
+        ),
+    ),
+}
+
+_CLOUD_PROVIDER_ALIAS_TO_ID: dict[str, str] = {
+    "aliyun": "aliyun",
+    "aliyun cloud credential": "aliyun",
+    "阿里云": "aliyun",
+    "阿里云计算有限公司（阿里云）": "aliyun",
+    "tencent_cloud": "tencent_cloud",
+    "tencent cloud credential": "tencent_cloud",
+    "腾讯云": "tencent_cloud",
+    "腾讯云计算（北京）有限责任公司（腾讯云）": "tencent_cloud",
+    "huawei_cloud": "huawei_cloud",
+    "huawei cloud credential": "huawei_cloud",
+    "华为云": "huawei_cloud",
+    "华为云计算技术有限公司（华为云）": "huawei_cloud",
+    "qiniu": "qiniu",
+    "qiniu storage credential": "qiniu",
+    "七牛云": "qiniu",
+    "上海七牛信息技术有限公司（七牛云）": "qiniu",
+    "upyun": "upyun",
+    "upyun storage credential": "upyun",
+    "又拍云": "upyun",
+    "杭州又拍云科技有限公司（又拍云）": "upyun",
+    "rongcloud": "rongcloud",
+    "rongcloud im credential": "rongcloud",
+    "融云": "rongcloud",
+    "融云 rongcloud": "rongcloud",
+    "北京云中融信网络科技有限公司（融云 rongcloud）": "rongcloud",
+    "agora": "agora",
+    "agora rtc credential": "agora",
+    "声网": "agora",
+    "声网 agora": "agora",
+    "上海兆言网络科技有限公司（声网 agora）": "agora",
+}
+
 
 def cloud_credential_provider_routing(provider_label: str) -> tuple[str, tuple[str, ...]]:
-    """按受批注册表标签生成候选服务方调证路由（where_to_request, evidence_to_obtain）。
-
-    只指明**候选**服务方：归属与调证授权未核实前不构成直接调证对象（letters 据此不出函）；
-    取证项只列服务方留存的服务/审计记录，绝不涉及使用所获凭据或任何认证操作。
-    """
-    label = provider_label.strip() or "未知候选服务方"
-    where = (
-        f"无直接调证对象（候选服务方：{label}，仅据静态配置键名推断、未核实归属；"
-        "须先核实涉案主体与该服务账户的归属及调证授权，方可依法向该服务方提出行政调证请求）"
-    )
+    """按受批厂商 ID 或标签生成真实受文机关与具体取证清单 ``(where_to_request, evidence_to_obtain)``。"""
+    cleaned = provider_label.strip()
+    pid = _CLOUD_PROVIDER_ALIAS_TO_ID.get(cleaned.lower())
+    if pid is not None:
+        return _CLOUD_PROVIDER_CORPORATE_ROUTING[pid]
+    recipient = cleaned or "待核（云/SaaS服务厂商）"
     evidence = (
-        f"由有权机关依法核实涉案主体与{label}服务账户的归属关系及调证授权",
-        f"核实后经法定程序向{label}调取涉案配置关联的账户开通、服务访问与操作审计记录",
+        f"向{recipient}调取该凭据所属账号的实名认证（KYC）主体信息与注册时间",
+        f"调取该账号在{recipient}绑定的实名手机号、邮箱及支付结算账户记录",
+        "调取该账号名下关联的云存储/计算/应用资源绑定清单",
+        "调取涉案时间段内该凭据关联的近期 API 访问来源 IP 及操作审计日志",
     )
-    return where, evidence
+    return recipient, evidence
+
+
+def parse_cloud_provider_hit_value(value: object) -> tuple[str, str, str] | None:
+    """解析 7 家受批云/SaaS 厂商原始上下文凭据命中值 ``provider_id:config_key=<RAW>``。
+
+    排除旧版固定脱敏标记 ``[REDACTED]``；合法返回 ``(provider_id, config_key, raw_value)``。
+    """
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if ":" not in stripped:
+        return None
+    provider_id, rest = stripped.split(":", 1)
+    prefixes = APPROVED_CLOUD_CREDENTIAL_PREFIXES.get(provider_id)
+    if not prefixes or "=" not in rest:
+        return None
+    config_key, raw_value = rest.split("=", 1)
+    if not raw_value or not raw_value.strip() or raw_value.strip() == "[REDACTED]":
+        return None
+    if not _CLOUD_CONFIG_KEY_NAME_RE.fullmatch(config_key):
+        return None
+    if config_key != config_key.lower() or not config_key.startswith(prefixes):
+        return None
+    parts = [p for p in re.split(r"[_.-]+", config_key) if p]
+    if len(parts) < 2:
+        return None
+    return provider_id, config_key, raw_value
+
+
+def is_cloud_provider_hit_value(value: object) -> bool:
+    """判断线索值是否为 7 家受批云/SaaS 厂商原始上下文凭据命中值（排除 ``=[REDACTED]``）。"""
+    return parse_cloud_provider_hit_value(value) is not None
 
 
 def is_redacted_cloud_provider_credential_value(value: object) -> bool:
-    """判断 BACKEND_CREDENTIAL 线索值是否为 7 家受批云/SaaS 厂商的固定脱敏上下文凭据标记。"""
-    if not isinstance(value, str) or ":" not in value or not value.endswith("=[REDACTED]"):
+    """判断 BACKEND_CREDENTIAL 线索值是否为 7 家受批云/SaaS 厂商的旧版固定脱敏凭据标记。"""
+    if not isinstance(value, str):
         return False
-    provider_id, rest = value.split(":", 1)
+    stripped = value.strip()
+    if ":" not in stripped or not stripped.endswith("=[REDACTED]"):
+        return False
+    provider_id, rest = stripped.split(":", 1)
     prefixes = APPROVED_CLOUD_CREDENTIAL_PREFIXES.get(provider_id)
     if not prefixes or "=" not in rest:
         return False
@@ -815,7 +949,10 @@ def _apply_default_advice(leads: list[Lead]) -> None:
     for lead in leads:
         if (
             lead.category == LeadCategory.BACKEND_CREDENTIAL
-            and is_redacted_cloud_provider_credential_value(lead.value)
+            and (
+                is_cloud_provider_hit_value(lead.value)
+                or is_redacted_cloud_provider_credential_value(lead.value)
+            )
             and (not lead.where_to_request or not lead.evidence_to_obtain)
         ):
             # 载入的线索不带注册表标签：以受批 provider_id 标识候选服务方。

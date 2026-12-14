@@ -39,6 +39,12 @@ CONFIG_KEY:
   target_desc: 涉案样本中硬编码的服务配置键值，可据此回溯 App 注册主体
   evidence_lead_in: 为核实应用注册与配置归属，建议依法调取以下材料：
 
+BACKEND_CREDENTIAL:
+  title: 协查（云服务/后端凭据归属）函
+  recipient_hint: 受文机关为该云服务 / SaaS 凭据对应的服务厂商（据线索推导的候选）
+  target_desc: 涉案样本中静态提取的云服务 / 后端访问凭据，可据此核查对应云账号实名主体、资源绑定及访问日志
+  evidence_lead_in: 为核实云账号归属主体、资源绑定与访问日志，建议依法调取以下材料：
+
 ADMIN_PANEL:
   title: 协查（后台管理系统/服务器归属）函
   recipient_hint: 受文机关为该后台所在域名注册商 / 云服务商 / IDC（据线索推导的候选）
