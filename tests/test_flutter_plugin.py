@@ -2120,7 +2120,7 @@ def test_pr_r2_flutter_companion_domain_and_ip_leads_dedup_and_benign_zero_fp(
     monkeypatch.setattr(pipeline, "_stage_run_analyzers", _analyzers_with_existing_domain)
     monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
     monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [_SpyEnricher()])
-    monkeypatch.setattr(stage, "discover_plugins", lambda: ([flutter.plugin.FlutterPlugin()], []))
+    monkeypatch.setattr(stage, "discover_plugins", lambda *_a, **_kw: ([flutter.plugin.FlutterPlugin()], []))
     fake_ctx.apk_path = str(apk)
     fake_ctx.sample_sha256 = apk_sha
 

@@ -245,6 +245,12 @@ def _config_from_request(value: object) -> AnalysisConfig:
             value.get("web_supplement_request") is not None
             and not isinstance(value.get("web_supplement_request"), dict)
         )
+        or (
+            value.get("deep_enrich") is not None
+            and type(value.get("deep_enrich")) is not bool
+        )
+        or not isinstance(value.get("enrich_profile"), str)
+        or value.get("enrich_profile") not in {"all", "attribution-only", "offline"}
     ):
         raise ValueError("parser_invalid_request")
     return AnalysisConfig(**value)
