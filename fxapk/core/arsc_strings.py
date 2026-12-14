@@ -118,6 +118,8 @@ class ResourceStringTable:
     unresolved_ref_by_id: dict[int, str] = field(default_factory=dict)
     unresolved_ref_type_by_id: dict[int, str] = field(default_factory=dict)
     unresolved_ref_by_key: dict[tuple[str, str], str] = field(default_factory=dict)
+    null_ref_by_id: dict[int, str] = field(default_factory=dict)
+    null_ref_by_key: frozenset[tuple[str, str]] = field(default_factory=frozenset)
     xml_member_bound: bool = False
     strings_truncated: bool = False
     typed_truncated: bool = False
@@ -271,6 +273,41 @@ class ResourceStringTable:
                     rtype = self.unresolved_ref_type_by_id.get(rid, "typed")
                     if rtype == "string" or allow_bare_decimal_typed:
                         return (rtype, reason)
+            return None
+
+        return None
+
+    def null_reference_type(
+        self,
+        raw_value: str,
+        *,
+        allow_bare_decimal_typed: bool = False,
+    ) -> str | None:
+        """Return ``resource_type`` if ``raw_value`` resolves to an explicit Android ``@null`` alias."""
+        if not isinstance(raw_value, str):
+            return None
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+
+        m_ref = _AT_TYPED_REF_RE.fullmatch(cleaned)
+        if m_ref is not None:
+            rtype, name = m_ref.group(1), m_ref.group(2)
+            return rtype if (rtype, name) in self.null_ref_by_key else None
+
+        m_hex = _AT_HEX_ID_RE.fullmatch(cleaned)
+        if m_hex is not None:
+            rid = int(m_hex.group(1), 16)
+            if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
+                return self.null_ref_by_id.get(rid)
+            return None
+
+        if _DEC_ID_RE.fullmatch(cleaned):
+            rid = int(cleaned)
+            if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
+                rtype = self.null_ref_by_id.get(rid)
+                if rtype is not None and (rtype == "string" or allow_bare_decimal_typed):
+                    return rtype
             return None
 
         return None
@@ -1060,6 +1097,8 @@ def parse_arsc_strings(
         unresolved_ref_by_id: dict[int, str] = {}
         unresolved_ref_type_by_id: dict[int, str] = {}
         unresolved_ref_by_key: dict[tuple[str, str], str] = {}
+        null_ref_by_id: dict[int, str] = {}
+        null_ref_keys: set[tuple[str, str]] = set()
 
         # Separate reference index (by_id/by_name) from scanner entries:
         # entries keeps BOTH the winning resolved alias value AND any differing direct (e.g. locale) string.
@@ -1089,11 +1128,20 @@ def parse_arsc_strings(
 
         for res_id in sorted(unresolved_str_aliases):
             prio, key_name, reason = unresolved_str_aliases[res_id]
+            prev_prio = by_name_prio.get(key_name)
+            if reason == "null_ref":
+                null_ref_by_id[res_id] = "string"
+                if prev_prio is None or prio < prev_prio:
+                    by_name.pop(key_name, None)
+                    unresolved_ref_by_key.pop(("string", key_name), None)
+                    null_ref_keys.add(("string", key_name))
+                    by_name_prio[key_name] = prio
+                continue
             unresolved_ref_by_id[res_id] = reason
             unresolved_ref_type_by_id[res_id] = "string"
-            prev_prio = by_name_prio.get(key_name)
             if prev_prio is None or prio < prev_prio:
                 by_name.pop(key_name, None)
+                null_ref_keys.discard(("string", key_name))
                 unresolved_ref_by_key[("string", key_name)] = reason
                 by_name_prio[key_name] = prio
 
@@ -1148,14 +1196,25 @@ def parse_arsc_strings(
                 typed_key_prio[tkey] = prio
         for res_id in sorted(unresolved_typed_aliases):
             prio, type_low, key_name, reason = unresolved_typed_aliases[res_id]
-            unresolved_ref_by_id[res_id] = reason
-            unresolved_ref_type_by_id[res_id] = type_low
             tkey = (type_low, key_name)
             prev_tprio = typed_key_prio.get(tkey)
+            if reason == "null_ref":
+                null_ref_by_id[res_id] = type_low
+                if prev_tprio is None or prio < prev_tprio:
+                    typed_by_key.pop(tkey, None)
+                    if type_low == "xml":
+                        unbound_xml_by_key.pop(key_name, None)
+                    unresolved_ref_by_key.pop(tkey, None)
+                    null_ref_keys.add(tkey)
+                    typed_key_prio[tkey] = prio
+                continue
+            unresolved_ref_by_id[res_id] = reason
+            unresolved_ref_type_by_id[res_id] = type_low
             if prev_tprio is None or prio < prev_tprio:
                 typed_by_key.pop(tkey, None)
                 if type_low == "xml":
                     unbound_xml_by_key.pop(key_name, None)
+                null_ref_keys.discard(tkey)
                 unresolved_ref_by_key[tkey] = reason
                 typed_key_prio[tkey] = prio
 
@@ -1170,6 +1229,7 @@ def parse_arsc_strings(
             and not typed_by_id
             and not unbound_xml_by_id
             and not unresolved_ref_by_id
+            and not null_ref_by_id
             and not strings_truncated
             and not typed_truncated
             and not structure_truncated
@@ -1189,6 +1249,8 @@ def parse_arsc_strings(
             unresolved_ref_by_id=unresolved_ref_by_id,
             unresolved_ref_type_by_id=unresolved_ref_type_by_id,
             unresolved_ref_by_key=unresolved_ref_by_key,
+            null_ref_by_id=null_ref_by_id,
+            null_ref_by_key=frozenset(null_ref_keys),
             xml_member_bound=xml_member_bound,
             strings_truncated=strings_truncated,
             typed_truncated=typed_truncated,
@@ -1546,6 +1608,8 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
         unresolved_ref_by_id = dict(arsc_table.unresolved_ref_by_id)
         unresolved_ref_type_by_id = dict(arsc_table.unresolved_ref_type_by_id)
         unresolved_ref_by_key = dict(arsc_table.unresolved_ref_by_key)
+        null_ref_by_id = dict(arsc_table.null_ref_by_id)
+        null_ref_by_key = arsc_table.null_ref_by_key
 
         if xml_paths:
             xml_total = 0
@@ -1559,7 +1623,11 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                     continue
                 xml_total += len(raw)
                 for key_name, val in parse_strings_xml_bytes(raw):
-                    if key_name not in by_name and ("string", key_name) not in unresolved_ref_by_key:
+                    if (
+                        key_name not in by_name
+                        and ("string", key_name) not in unresolved_ref_by_key
+                        and ("string", key_name) not in null_ref_by_key
+                    ):
                         by_name[key_name] = val
 
         table = (
@@ -1575,6 +1643,8 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 unresolved_ref_by_id=unresolved_ref_by_id,
                 unresolved_ref_type_by_id=unresolved_ref_type_by_id,
                 unresolved_ref_by_key=unresolved_ref_by_key,
+                null_ref_by_id=null_ref_by_id,
+                null_ref_by_key=null_ref_by_key,
                 xml_member_bound=arsc_table.xml_member_bound,
                 strings_truncated=arsc_table.strings_truncated,
                 typed_truncated=arsc_table.typed_truncated,
@@ -1591,6 +1661,7 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 or typed_by_key
                 or unbound_xml_by_id
                 or unresolved_ref_by_id
+                or null_ref_by_id
                 or arsc_table.strings_truncated
                 or arsc_table.typed_truncated
                 or arsc_table.structure_truncated

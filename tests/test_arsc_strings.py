@@ -1305,6 +1305,63 @@ def test_type_id_offset_external_default_alias_structure_truncation_and_xml_alia
     assert errs_xa.get("arsc_xml_unbound_missing") == 1
     assert "arsc_xml_unbound_unresolved_alias" not in errs_xa
 
+    # 5) Explicit @null resource alias overrides lower-priority locale fallback WITHOUT recording a read failure or blocking no_remote_config.
+    raw_null = _build_arsc(
+        global_strings=["res/xml/locale_cfg.xml", "SYNTH_LOCALE_SECRET_IGNORED_BY_NULL"],
+        key_strings=["optional_config", "optional_secret"],
+        type_strings=["xml", "string"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x01, 0, 0)]),  # default @null
+            _build_type_chunk(
+                type_id=1,
+                entries=[(0, 0x03, 0, 0)],
+                config_locale=(b"en", b"US"),
+            ),
+            _build_type_chunk(type_id=2, entries=[(1, 0x01, 0, 0)]),  # default @null string
+            _build_type_chunk(
+                type_id=2,
+                entries=[(1, 0x03, 1, 0)],
+                config_locale=(b"en", b"US"),
+            ),
+        ],
+    )
+    t_null = parse_resources_arsc(raw_null, apk_members=["resources.arsc", "res/xml/locale_cfg.xml"])
+    assert t_null.resolve_reference("@xml/optional_config") is None
+    assert t_null.resolve_reference("@string/optional_secret") is None
+    assert t_null.null_reference_type("@xml/optional_config") == "xml"
+    assert t_null.null_reference_type("@string/optional_secret") == "string"
+    assert t_null.unresolved_ref_reason("@xml/optional_config") is None
+    assert t_null.unresolved_ref_reason("@string/optional_secret") is None
+
+    ck_null = ConfigKeysAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.nullref",
+            manifest_xml=(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.nullref">'
+                "<application>"
+                '<meta-data android:name="SYNTH_CONFIG" android:resource="@xml/optional_config"/>'
+                '<meta-data android:name="GETUI_APPID" android:value="@string/optional_secret"/>'
+                '<meta-data android:name="aliyun_access_key_secret" android:value="@string/optional_secret"/>'
+                "</application></manifest>"
+            ),
+            files={"resources.arsc": raw_null, "res/xml/locale_cfg.xml": b"<cfg/>"},
+        )
+    )
+    null_leads = {lead.value: lead for lead in ck_null.leads}
+    assert "SYNTH_CONFIG=@null" in null_leads
+    assert null_leads["SYNTH_CONFIG=@null"].advice == "待核"
+    assert "GETUI_APPID=@null" in null_leads
+    assert null_leads["GETUI_APPID=@null"].advice == "待核"
+    assert all(not lead.value.startswith("aliyun_access_key_secret=") for lead in ck_null.leads)
+    assert "config_keys_read_failed" not in ck_null.meta
+    assert "config_keys_budget_exhausted" not in ck_null.meta
+    assert "config_keys_input_errors" not in ck_null.meta
+    vis_null = visibility.assess(
+        {"meta": {**ck_null.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis_null["sources"]["resource"]["visibility"] == visibility.VIS_COMPLETE
+    assert vis_null["claims"]["no_remote_config"]["eligible"] is True
+
 
 def test_xml_path_binding_caches_duplicate_paths_and_enforces_work_budget(
     monkeypatch: pytest.MonkeyPatch,

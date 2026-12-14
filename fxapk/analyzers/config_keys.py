@@ -231,6 +231,8 @@ class _ConfigKey:
     unbound_reason: str | None = None
     #: ARSC 别名引用解析失败原因（cycle / type_mismatch / missing / hop_cap / step_cap）。
     ref_error: str | None = None
+    #: 显式定义为 Android ``@null`` 的资源引用（非读取失败，也不作为凭据）。
+    explicit_null: bool = False
 
 
 class ConfigKeysAnalyzer(BaseAnalyzer):
@@ -457,7 +459,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             cleaned_name = name.strip()
             value = _android_attr(elem, "value")
             resource = _android_attr(elem, "resource")
-            display, reference, resource_type, unbound_reason, ref_error = self._resolve_manifest_detail(
+            display, reference, resource_type, unbound_reason, ref_error, explicit_null = self._resolve_manifest_detail(
                 value,
                 resource,
                 arsc_table,
@@ -473,6 +475,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     resource_type=resource_type,
                     unbound_reason=unbound_reason,
                     ref_error=ref_error,
+                    explicit_null=explicit_null,
                 )
             )
         return keys
@@ -667,11 +670,11 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         arsc_table: ResourceStringTable | None = None,
         *,
         unconfirmed_split_reason: str | None = None,
-    ) -> tuple[str, bool, str | None, str | None, str | None]:
-        """解析 meta-data 的 value/resource，保留资源类型、XML 未绑定原因及别名解析失败原因。"""
+    ) -> tuple[str, bool, str | None, str | None, str | None, bool]:
+        """解析 meta-data 的 value/resource，保留资源类型、XML 未绑定原因、别名失败原因及显式 @null 状态。"""
         raw = value if value is not None else resource
         if raw is None:
-            return "", False, None, None, None
+            return "", False, None, None, None, False
         raw = raw.strip()
         is_resource_attr = value is None and resource is not None
         if arsc_table is not None and raw:
@@ -682,19 +685,24 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 rtype, val = resolved
                 if val.strip():
                     if rtype == "xml" and not arsc_table.xml_member_bound:
-                        return raw, True, "xml", "unbound", None
-                    return val.strip(), False, rtype, None, None
+                        return raw, True, "xml", "unbound", None, False
+                    return val.strip(), False, rtype, None, None, False
             unbound = arsc_table.unbound_xml_reason(
                 raw, allow_bare_decimal_typed=is_resource_attr
             )
             if unbound is not None:
-                return raw, True, "xml", unbound, None
+                return raw, True, "xml", unbound, None, False
+            null_rtype = arsc_table.null_reference_type(
+                raw, allow_bare_decimal_typed=is_resource_attr
+            )
+            if null_rtype is not None:
+                return "@null", True, null_rtype, None, None, True
             ref_err = arsc_table.unresolved_ref_reason(
                 raw, allow_bare_decimal_typed=is_resource_attr
             )
             if ref_err is not None:
                 rtype, reason = ref_err
-                return raw, True, rtype, None, reason
+                return raw, True, rtype, None, reason, False
         if unconfirmed_split_reason is not None and raw:
             is_app_dec = (
                 is_resource_attr
@@ -702,14 +710,14 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 and _APP_RES_ID_MIN <= int(raw) <= _APP_RES_ID_MAX
             )
             if raw.startswith("@") or is_app_dec:
-                return raw, True, None, unconfirmed_split_reason, None
+                return raw, True, None, unconfirmed_split_reason, None, False
         if raw.startswith("@"):
-            return "@资源引用", True, None, None, None
+            return "@资源引用", True, None, None, None, False
         if is_resource_attr:
             if _DEC_APP_RES_ID_RE.fullmatch(raw) and _APP_RES_ID_MIN <= int(raw) <= _APP_RES_ID_MAX:
-                return "@资源引用", True, None, None, None
-            return raw, True, None, None, None
-        return raw, False, None, None, None
+                return "@资源引用", True, None, None, None, False
+            return raw, True, None, None, None, False
+        return raw, False, None, None, None, False
 
     @staticmethod
     def _resolve_manifest_value(
@@ -718,7 +726,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         arsc_table: ResourceStringTable | None = None,
     ) -> tuple[str, bool]:
         """解析 meta-data 的 value/resource：可解出非空字符串时返回 (字符串, False)；不可解引用返回 ("@资源引用", True)。"""
-        display, reference, _rtype, _unbound, _ref_err = ConfigKeysAnalyzer._resolve_manifest_detail(
+        display, reference, _rtype, _unbound, _ref_err, _is_null = ConfigKeysAnalyzer._resolve_manifest_detail(
             value, resource, arsc_table
         )
         return display, reference
@@ -1277,6 +1285,26 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     "保留原引用并记录覆盖缺口。"
                 ),
             )
+        if ck.explicit_null:
+            advice = _ADVICE_SKIP if self._advice_for(ck.name, None) == _ADVICE_SKIP else _ADVICE_REVIEW
+            rtype = ck.resource_type or "resource"
+            return Lead(
+                category=LeadCategory.CONFIG_KEY,
+                value=f"{ck.name}=@null",
+                subject=unknown_subject,
+                where_to_request=unknown_subject,
+                evidence_to_obtain=list(default_evidence),
+                confidence=Confidence.LOW,
+                advice=advice,
+                source_refs=[
+                    Evidence(
+                        source=ck.source,
+                        location=ck.location,
+                        snippet="@null",
+                    )
+                ],
+                notes=f"资源引用（@{rtype}）显式定义为 @null（未配置），不视为读取失败或凭据。",
+            )
         if ck.resource_type in _NON_CREDENTIAL_GENERAL_RESOURCE_TYPES:
             advice = _ADVICE_SKIP if self._advice_for(ck.name, None) == _ADVICE_SKIP else _ADVICE_REVIEW
             return Lead(
@@ -1391,6 +1419,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             ck.resource_type in _NON_CREDENTIAL_RESOURCE_TYPES
             or ck.unbound_reason is not None
             or ck.ref_error is not None
+            or ck.explicit_null
         ):
             return None
         upper = ck.name.upper()
