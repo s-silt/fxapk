@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -614,7 +615,10 @@ def test_arsc_scalar_and_xml_metadata_resolution_emits_zero_non_string_noise() -
     ctx = FakeContext(
         package_name="com.example.synthetic",
         manifest_xml=manifest,
-        files={"resources.arsc": raw_arsc},
+        files={
+            "resources.arsc": raw_arsc,
+            "res/xml/synth_provider_paths.xml": b"<paths/>",
+        },
     )
     result = _analyzer().analyze(ctx)
     assert result.error is None
@@ -634,3 +638,154 @@ def test_arsc_scalar_and_xml_metadata_resolution_emits_zero_non_string_noise() -
     # Unreferenced integer named GETUI_APPID must NOT be emitted by _from_arsc_strings.
     assert "GETUI_APPID=123456" not in leads
     assert all(not ref.location.startswith("resources.arsc:") for l in result.leads for ref in l.source_refs)
+
+
+def test_protected_cloud_keys_referencing_non_credential_typed_resources_do_not_emit_cloud_leads() -> None:
+    """Protected cloud keys resolving to bool/integer/xml stay low-confidence ordinary evidence (never HIGH/建议调证/vendor)."""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=["res/xml/synth_cloud_cfg.xml", "SYNTH_REAL_ALIYUN_SECRET_987654"],
+        key_strings=["flag_on", "int_code", "cloud_xml", "real_secret"],
+        type_strings=["bool", "integer", "xml", "string"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x12, 1, 0)]),          # 0x7F010000 -> true
+            _build_type_chunk(type_id=2, entries=[(1, 0x10, 12345678, 0)]),   # 0x7F020000 -> 12345678
+            _build_type_chunk(type_id=3, entries=[(2, 0x03, 0, 0)]),          # 0x7F030000 -> res/xml/synth_cloud_cfg.xml
+            _build_type_chunk(type_id=4, entries=[(3, 0x03, 1, 0)]),          # 0x7F040000 -> real string
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.cloudtyped">\n'
+        "  <application>\n"
+        '    <meta-data android:name="aliyun_access_key_secret" android:value="@bool/flag_on"/>\n'
+        '    <meta-data android:name="tencent_secret_key" android:value="@7F020000"/>\n'
+        '    <meta-data android:name="qiniu_secret_key" android:resource="@xml/cloud_xml"/>\n'
+        '    <meta-data android:name="huawei_secret_access_key" android:value="@string/real_secret"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    ctx = FakeContext(
+        package_name="com.example.cloudtyped",
+        manifest_xml=manifest,
+        files={
+            "resources.arsc": raw_arsc,
+            "res/xml/synth_cloud_cfg.xml": b"<cfg/>",
+        },
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    for non_cred_val, expected_type in (
+        ("aliyun_access_key_secret=true", "@bool"),
+        ("tencent_secret_key=12345678", "@integer"),
+        ("qiniu_secret_key=res/xml/synth_cloud_cfg.xml", "@xml"),
+    ):
+        lead = leads[non_cred_val]
+        assert lead.confidence is Confidence.LOW
+        assert lead.advice == "待核"
+        assert lead.where_to_request == "待核（应用配置）"
+        assert expected_type in lead.notes
+
+    # No secret Findings for bool/integer/xml; real string secret still produces HIGH vendor lead + Finding.
+    secret_titles = [f.title for f in result.findings if f.category == "secret"]
+    assert all("ALIYUN_ACCESS_KEY_SECRET" not in t.upper() for t in secret_titles)
+    assert all("TENCENT_SECRET_KEY" not in t.upper() for t in secret_titles)
+    assert all("QINIU_SECRET_KEY" not in t.upper() for t in secret_titles)
+    real_lead = leads["huawei_secret_access_key=SYNTH_REAL_ALIYUN_SECRET_987654"]
+    assert real_lead.confidence is Confidence.HIGH
+    assert real_lead.advice == "建议调证"
+    assert "华为" in (real_lead.where_to_request or "")
+    assert any("huawei_secret_access_key" in t for t in secret_titles)
+
+
+def test_unbound_missing_unsafe_and_ambiguous_xml_refs_preserve_ref_and_record_gap(
+    tmp_path: Path,
+) -> None:
+    """XML refs must match an exact unique APK member; missing/unsafe/host/ambiguous stay unbound and block no_remote_config."""
+    from fxapk.core import visibility
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    host_file = tmp_path / "host_decoy.xml"
+    host_file.write_text("<decoy/>", encoding="utf-8")
+
+    raw_arsc = _build_arsc(
+        global_strings=[
+            "res/xml/missing.xml",
+            "../evil.xml",
+            str(host_file),
+            "res/xml/dup.xml",
+            "res/xml/alias_missing.xml",
+        ],
+        key_strings=[
+            "xml_missing",
+            "xml_traversal",
+            "xml_host",
+            "xml_dup",
+            "str_alias_target",
+            "xml_alias_missing",
+        ],
+        type_strings=["string", "xml"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(4, 0x03, 4, 0)]),  # 0x7F010000 -> res/xml/alias_missing.xml
+            _build_type_chunk(
+                type_id=2,
+                entries=[
+                    (0, 0x03, 0, 0),           # 0x7F020000 -> missing
+                    (1, 0x03, 1, 1),           # 0x7F020001 -> traversal
+                    (2, 0x03, 2, 2),           # 0x7F020002 -> host filesystem path
+                    (3, 0x03, 3, 3),           # 0x7F020003 -> ambiguous duplicate member
+                    (5, 0x01, 0x7F010000, 4),  # 0x7F020004 -> xml->string alias to missing member
+                ],
+            ),
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.xmlbind">\n'
+        "  <application>\n"
+        '    <meta-data android:name="XML_MISSING" android:resource="@xml/xml_missing"/>\n'
+        '    <meta-data android:name="XML_TRAVERSAL" android:resource="@xml/xml_traversal"/>\n'
+        '    <meta-data android:name="XML_HOST" android:resource="@xml/xml_host"/>\n'
+        '    <meta-data android:name="XML_DUP" android:resource="@7F020003"/>\n'
+        '    <meta-data android:name="XML_ALIAS_MISSING" android:resource="@xml/xml_alias_missing"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+
+    class _DupListContext(FakeContext):
+        def list_files(self) -> list[str]:
+            return ["resources.arsc", "res/xml/dup.xml", "res/xml/dup.xml"]
+
+    ctx = _DupListContext(
+        package_name="com.example.xmlbind",
+        manifest_xml=manifest,
+        files={"resources.arsc": raw_arsc, "res/xml/dup.xml": b"<dup/>"},
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    assert "XML_MISSING=@xml/xml_missing" in leads
+    assert "未绑定" in leads["XML_MISSING=@xml/xml_missing"].notes
+    assert "XML_TRAVERSAL=@xml/xml_traversal" in leads
+    assert "未绑定" in leads["XML_TRAVERSAL=@xml/xml_traversal"].notes
+    assert "XML_HOST=@xml/xml_host" in leads
+    assert str(host_file) not in leads["XML_HOST=@xml/xml_host"].value
+    assert "XML_DUP=@7F020003" in leads
+    assert "ambiguous" in leads["XML_DUP=@7F020003"].notes
+    assert "XML_ALIAS_MISSING=@xml/xml_alias_missing" in leads
+    assert "missing" in leads["XML_ALIAS_MISSING=@xml/xml_alias_missing"].notes
+
+    errs = result.meta.get("config_keys_input_errors", {})
+    assert errs.get("arsc_xml_unbound_missing") == 2
+    assert errs.get("arsc_xml_unbound_unsafe_path") == 2
+    assert errs.get("arsc_xml_unbound_ambiguous") == 1
+    assert result.meta.get("config_keys_read_failed") == 5
+
+    vis = visibility.assess(
+        {"meta": {**result.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+    assert "no_remote_config" in vis.get("blocked_claims", [])

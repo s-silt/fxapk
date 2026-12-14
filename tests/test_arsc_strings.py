@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import struct
 
 import pytest
@@ -75,7 +76,7 @@ def _build_string_pool(strings: list[str], *, utf8: bool = True) -> bytes:
 def _build_type_chunk(
     *,
     type_id: int,
-    entries: list[tuple[int, int, int, int]] | list[tuple[int, int, int, int] | None],
+    entries: Sequence[tuple[int, int, int, int] | None],
     config_locale: tuple[bytes, bytes] = (b"\x00\x00", b"\x00\x00"),
     flags: int = 0,
     entry_count_override: int | None = None,
@@ -835,3 +836,192 @@ def test_parse_resources_arsc_same_type_alias_enforcement_and_xml_nul_rejection(
     assert table.resolve_reference("@xml/xml_ref_str_ws") is None
     assert table.resolve_reference("@xml/xml_direct_nul_only") is None
     assert table.resolve_reference("@xml/xml_direct_nul_embedded") is None
+
+
+def test_parse_resources_arsc_three_hop_alias_marks_truncation_and_blocks_no_remote_config() -> None:
+    """3-hop aliases stop at the 2-hop cap, set truncated flags, and block no_remote_config; cycles do NOT."""
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+    from fxapk.core import visibility
+
+    # Typed 3-hop chain: int_a -> int_b -> int_c -> int_d (42)
+    raw_int_3hop = _build_arsc(
+        global_strings=[],
+        key_strings=["int_a", "int_b", "int_c", "int_d"],
+        type_strings=["integer"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x01, 0x7F010001, 0),
+                    (1, 0x01, 0x7F010002, 1),
+                    (2, 0x01, 0x7F010003, 2),
+                    (3, 0x10, 42, 3),
+                ],
+            )
+        ],
+    )
+    t_int = parse_resources_arsc(raw_int_3hop)
+    assert t_int.resolve_reference("@integer/int_b") == "42"
+    assert t_int.resolve_reference("@integer/int_a") is None
+    assert t_int.typed_truncated is True
+    assert t_int.strings_truncated is False
+
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.hop3">\n'
+        '  <application><meta-data android:name="SYNTH_HOP3" android:value="@integer/int_a"/></application>\n'
+        "</manifest>\n"
+    )
+    ck_res = ConfigKeysAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.hop3",
+            manifest_xml=manifest,
+            files={"resources.arsc": raw_int_3hop},
+        )
+    )
+    assert ck_res.meta.get("config_keys_budget_exhausted") is True
+    assert ck_res.meta.get("config_keys_input_errors", {}).get("arsc_typed_truncated") == 1
+    vis = visibility.assess(
+        {"meta": {**ck_res.meta, "resource_files_scanned": 4, "dex_strings_count": 80}}
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+    assert "no_remote_config" in vis.get("blocked_claims", [])
+
+    # String 3-hop chain: str_a -> str_b -> str_c -> str_d ("SYNTH_STR_42")
+    raw_str_3hop = _build_arsc(
+        global_strings=["SYNTH_STR_42"],
+        key_strings=["str_a", "str_b", "str_c", "str_d"],
+        type_strings=["string"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x01, 0x7F010001, 0),
+                    (1, 0x01, 0x7F010002, 1),
+                    (2, 0x01, 0x7F010003, 2),
+                    (3, 0x03, 0, 3),
+                ],
+            )
+        ],
+    )
+    t_str = parse_resources_arsc(raw_str_3hop)
+    assert t_str.resolve_reference("@string/str_b") == "SYNTH_STR_42"
+    assert t_str.resolve_reference("@string/str_a") is None
+    assert t_str.strings_truncated is True
+    assert t_str.typed_truncated is False
+
+    # Confirmed 2-, 3-, and 4-node alias cycles MUST NOT set truncated flags.
+    raw_cycles = _build_arsc(
+        global_strings=[],
+        key_strings=["c2a", "c2b", "c3a", "c3b", "c3c", "c4a", "c4b", "c4c", "c4d"],
+        type_strings=["integer", "string"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x01, 0x7F010001, 0),
+                    (1, 0x01, 0x7F010000, 1),
+                    (2, 0x01, 0x7F010003, 2),
+                    (3, 0x01, 0x7F010004, 3),
+                    (4, 0x01, 0x7F010002, 4),
+                    (5, 0x01, 0x7F010006, 5),
+                    (6, 0x01, 0x7F010007, 6),
+                    (7, 0x01, 0x7F010008, 7),
+                    (8, 0x01, 0x7F010005, 8),
+                ],
+            ),
+            _build_type_chunk(
+                type_id=2,
+                entries=[
+                    (2, 0x01, 0x7F020001, 0),
+                    (3, 0x01, 0x7F020002, 1),
+                    (4, 0x01, 0x7F020000, 2),
+                ],
+            ),
+        ],
+    )
+    t_cyc = parse_resources_arsc(raw_cycles)
+    assert t_cyc.resolve_reference("@integer/c3a") is None
+    assert t_cyc.resolve_reference("@integer/c4a") is None
+    assert t_cyc.resolve_reference("@string/c3a") is None
+    assert t_cyc.typed_truncated is False
+    assert t_cyc.strings_truncated is False
+
+
+def test_parse_resources_arsc_rejects_dense_tables_exceeding_16bit_entry_id_width() -> None:
+    """Dense & OFFSET16 tables with entry_count > 65536 must NOT wrap slot 65536 to 0x0000 and must emit receipts."""
+    from fxapk.analyzers.backend_credential import BackendCredentialAnalyzer
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+    from fxapk.core import visibility
+
+    # Build a dense 32-bit integer chunk with 65537 slots: slots 0..65535 empty, slot 65536 = 999.
+    overflow_entries: list[tuple[int, int, int, int] | None] = [None] * 65536 + [(0, 0x10, 999, 65536)]
+    raw_dense_int = _build_arsc(
+        global_strings=[],
+        key_strings=["hijack_int"],
+        type_strings=["integer"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=overflow_entries)],
+    )
+    t_dense = parse_resources_arsc(raw_dense_int)
+    assert t_dense.resolve_reference("@7F010000") is None
+    assert t_dense.resolve_reference("@integer/hijack_int") is None
+    assert t_dense.dense_id_overflow is True
+    assert t_dense.typed_truncated is True
+
+    # OFFSET16 dense table with 65537 slots must also be rejected with receipt.
+    raw_off16_int = _build_arsc(
+        global_strings=[],
+        key_strings=["hijack_off16"],
+        type_strings=["integer"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=overflow_entries, flags=0x02)],
+    )
+    t_off16 = parse_resources_arsc(raw_off16_int)
+    assert t_off16.resolve_reference("@7F010000") is None
+    assert t_off16.dense_id_overflow is True
+    assert t_off16.typed_truncated is True
+
+    # ConfigKeysAnalyzer propagates dense overflow receipt -> resource partial & blocks no_remote_config.
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.wrap">\n'
+        '  <application><meta-data android:name="SYNTH_WRAP" android:value="@7F010000"/></application>\n'
+        "</manifest>\n"
+    )
+    ck_res = ConfigKeysAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.wrap",
+            manifest_xml=manifest,
+            files={"resources.arsc": raw_dense_int},
+        )
+    )
+    assert all(l.value != "SYNTH_WRAP=999" for l in ck_res.leads)
+    assert any(l.value == "SYNTH_WRAP=@资源引用" for l in ck_res.leads)
+    assert ck_res.meta.get("config_keys_budget_exhausted") is True
+    assert ck_res.meta.get("config_keys_input_errors", {}).get("arsc_dense_id_overflow") == 1
+    vis = visibility.assess(
+        {"meta": {**ck_res.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+
+    # Dense string table exceeding 16-bit ID space also fails closed and signals BackendCredentialAnalyzer.
+    overflow_str_entries: list[tuple[int, int, int, int] | None] = [None] * 65536 + [(0, 0x03, 0, 65536)]
+    raw_dense_str = _build_arsc(
+        global_strings=["SYNTH_HIJACK_STR"],
+        key_strings=["hijack_str"],
+        type_strings=["string"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=overflow_str_entries)],
+    )
+    t_str = parse_resources_arsc(raw_dense_str)
+    assert t_str.resolve_reference("@7F010000") is None
+    assert t_str.dense_id_overflow is True
+    assert t_str.strings_truncated is True
+    bc_res = BackendCredentialAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.wrapstr",
+            manifest_xml='<manifest package="com.example.wrapstr"><application/></manifest>',
+            files={"resources.arsc": raw_dense_str},
+        )
+    )
+    assert bc_res.meta.get("backend_credential_budget_exhausted") == 1

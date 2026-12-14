@@ -142,6 +142,7 @@ _DEFAULT_UNKNOWN_SUBJECT = "待核（应用配置）"
 _DEC_APP_RES_ID_RE = re.compile(r"^[0-9]{10}$")
 _APP_RES_ID_MIN = 0x7F000000
 _APP_RES_ID_MAX = 0x7FFFFFFF
+_NON_CREDENTIAL_RESOURCE_TYPES: frozenset[str] = frozenset({"bool", "integer", "xml"})
 
 # 调证研判建议三态。
 _ADVICE_NEED = "建议调证"
@@ -221,6 +222,10 @@ class _ConfigKey:
     location: str  # meta-data 名 / 文件路径
     #: 仅资源引用（manifest android:resource，或 android:value="@..."），非字面量值。
     reference: bool = False
+    #: 从 ARSC 解析得到的资源类型（``string`` / ``integer`` / ``bool`` / ``xml``），字面量为 None。
+    resource_type: str | None = None
+    #: XML 资源引用未能绑定到当前 APK 成员时的原因（missing / unsafe_path / ambiguous / unbound）。
+    unbound_reason: str | None = None
 
 
 class ConfigKeysAnalyzer(BaseAnalyzer):
@@ -231,6 +236,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         'config_key_count': 'record',
         'config_keys_budget_exhausted': 'coverage',
         'config_keys_input_errors': 'coverage',
+        'config_keys_read_failed': 'coverage',
         'uni_app_name': 'signal',
         'uni_appid': 'signal',
         'uni_encrypted': 'signal',
@@ -305,8 +311,21 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 input_errors["arsc_typed_truncated"] = (
                     input_errors.get("arsc_typed_truncated", 0) + 1
                 )
-            if arsc_table.strings_truncated or arsc_table.typed_truncated:
+            if arsc_table.dense_id_overflow:
+                input_errors["arsc_dense_id_overflow"] = (
+                    input_errors.get("arsc_dense_id_overflow", 0) + 1
+                )
+            if arsc_table.strings_truncated or arsc_table.typed_truncated or arsc_table.dense_id_overflow:
                 result.meta["config_keys_budget_exhausted"] = True
+
+        unbound_xml_count = 0
+        for ck in keys:
+            if ck.unbound_reason is not None:
+                err_key = f"arsc_xml_unbound_{ck.unbound_reason}"
+                input_errors[err_key] = input_errors.get(err_key, 0) + 1
+                unbound_xml_count += 1
+        if unbound_xml_count > 0:
+            result.meta["config_keys_read_failed"] = unbound_xml_count
 
         if input_errors:
             result.meta["config_keys_input_errors"] = dict(input_errors)
@@ -331,6 +350,13 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         for ck in keys:
             try:
                 if self._is_protected_cloud_config_key(ck.name, protected_cloud_keys):
+                    if ck.resource_type in _NON_CREDENTIAL_RESOURCE_TYPES:
+                        result.leads.append(
+                            self._build_non_credential_typed_lead(
+                                ck, default_evidence, unknown_subject
+                            )
+                        )
+                        continue
                     rule_info = protected_cloud_rules.get(ck.name.strip().lower())
                     result.leads.append(self._build_protected_cloud_lead(ck, rule_info))
                     secret_finding = self._maybe_secret_finding(
@@ -386,7 +412,9 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 continue
             value = _android_attr(elem, "value")
             resource = _android_attr(elem, "resource")
-            display, reference = self._resolve_manifest_value(value, resource, arsc_table)
+            display, reference, resource_type, unbound_reason = self._resolve_manifest_detail(
+                value, resource, arsc_table
+            )
             keys.append(
                 _ConfigKey(
                     name=name.strip(),
@@ -394,9 +422,46 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     source="manifest",
                     location=f"meta-data[{name.strip()}]",
                     reference=reference,
+                    resource_type=resource_type,
+                    unbound_reason=unbound_reason,
                 )
             )
         return keys
+
+    @staticmethod
+    def _resolve_manifest_detail(
+        value: str | None,
+        resource: str | None,
+        arsc_table: ResourceStringTable | None = None,
+    ) -> tuple[str, bool, str | None, str | None]:
+        """解析 meta-data 的 value/resource，保留资源类型及 XML 成员未绑定原因。"""
+        raw = value if value is not None else resource
+        if raw is None:
+            return "", False, None, None
+        raw = raw.strip()
+        is_resource_attr = value is None and resource is not None
+        if arsc_table is not None and raw:
+            resolved = arsc_table.resolve_reference_typed(
+                raw, allow_bare_decimal_typed=is_resource_attr
+            )
+            if resolved is not None:
+                rtype, val = resolved
+                if val.strip():
+                    if rtype == "xml" and not arsc_table.xml_member_bound:
+                        return raw, True, "xml", "unbound"
+                    return val.strip(), False, rtype, None
+            unbound = arsc_table.unbound_xml_reason(
+                raw, allow_bare_decimal_typed=is_resource_attr
+            )
+            if unbound is not None:
+                return raw, True, "xml", unbound
+        if raw.startswith("@"):
+            return "@资源引用", True, None, None
+        if is_resource_attr:
+            if _DEC_APP_RES_ID_RE.fullmatch(raw) and _APP_RES_ID_MIN <= int(raw) <= _APP_RES_ID_MAX:
+                return "@资源引用", True, None, None
+            return raw, True, None, None
+        return raw, False, None, None
 
     @staticmethod
     def _resolve_manifest_value(
@@ -405,24 +470,10 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         arsc_table: ResourceStringTable | None = None,
     ) -> tuple[str, bool]:
         """解析 meta-data 的 value/resource：可解出非空字符串时返回 (字符串, False)；不可解引用返回 ("@资源引用", True)。"""
-        raw = value if value is not None else resource
-        if raw is None:
-            return "", False
-        raw = raw.strip()
-        is_resource_attr = value is None and resource is not None
-        if arsc_table is not None and raw:
-            resolved = arsc_table.resolve_reference(
-                raw, allow_bare_decimal_typed=is_resource_attr
-            )
-            if resolved is not None and resolved.strip():
-                return resolved.strip(), False
-        if raw.startswith("@"):
-            return "@资源引用", True
-        if is_resource_attr:
-            if _DEC_APP_RES_ID_RE.fullmatch(raw) and _APP_RES_ID_MIN <= int(raw) <= _APP_RES_ID_MAX:
-                return "@资源引用", True
-            return raw, True
-        return raw, False
+        display, reference, _rtype, _unbound = ConfigKeysAnalyzer._resolve_manifest_detail(
+            value, resource, arsc_table
+        )
+        return display, reference
 
     @staticmethod
     def _normalize_value(
@@ -895,6 +946,35 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             notes=notes,
         )
 
+    @staticmethod
+    def _build_non_credential_typed_lead(
+        ck: _ConfigKey,
+        default_evidence: list[str],
+        unknown_subject: str,
+    ) -> Lead:
+        """受保护云键解析到非凭据标量/XML 资源时仅留存低置信普通配置证据，不产出云凭据调证线索。"""
+        rtype = ck.resource_type or "typed"
+        return Lead(
+            category=LeadCategory.CONFIG_KEY,
+            value=f"{ck.name}={ck.value}",
+            subject=unknown_subject,
+            where_to_request=unknown_subject,
+            evidence_to_obtain=list(default_evidence),
+            confidence=Confidence.LOW,
+            advice=_ADVICE_REVIEW,
+            source_refs=[
+                Evidence(
+                    source=ck.source,
+                    location=ck.location,
+                    snippet=f"{ck.name}={_truncate(ck.value)}",
+                )
+            ],
+            notes=(
+                f"受保护云配置键引用非凭据资源类型（@{rtype}），"
+                "仅留存普通配置证据，不作为云凭据调证线索。"
+            ),
+        )
+
     def _build_lead(
         self,
         ck: _ConfigKey,
@@ -902,6 +982,28 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         default_evidence: list[str],
         unknown_subject: str,
     ) -> Lead:
+        if ck.unbound_reason is not None:
+            advice = _ADVICE_SKIP if self._advice_for(ck.name, None) == _ADVICE_SKIP else _ADVICE_REVIEW
+            return Lead(
+                category=LeadCategory.CONFIG_KEY,
+                value=f"{ck.name}={ck.value}",
+                subject=unknown_subject,
+                where_to_request=unknown_subject,
+                evidence_to_obtain=list(default_evidence),
+                confidence=Confidence.LOW,
+                advice=advice,
+                source_refs=[
+                    Evidence(
+                        source=ck.source,
+                        location=ck.location,
+                        snippet=_truncate(ck.value),
+                    )
+                ],
+                notes=(
+                    f"XML 资源引用未绑定到当前 APK 成员（{ck.unbound_reason}），"
+                    "保留原引用，未回退本机路径。"
+                ),
+            )
         match = self._match_pattern(ck.name, patterns)
         if match is not None:
             subject = match.subject
@@ -990,6 +1092,8 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         注意：CONFIG_KEY lead 仍照常产出 key=value（无信息损失），符合"宁标低勿误杀"。
         Finding.title 仅含键名，绝不携带原始凭据值。
         """
+        if ck.resource_type in _NON_CREDENTIAL_RESOURCE_TYPES or ck.unbound_reason is not None:
+            return None
         upper = ck.name.upper()
         if not is_protected_cloud and not any(tok in upper for tok in _SECRET_TOKENS):
             return None

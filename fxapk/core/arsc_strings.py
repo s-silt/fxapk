@@ -14,6 +14,7 @@ import re
 import struct
 import weakref
 import xml.parsers.expat as expat
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -66,6 +67,8 @@ _SUPPORTED_SCALAR_TYPES: frozenset[str] = frozenset({"integer", "bool", "xml"})
 
 _NO_ENTRY_32: int = 0xFFFFFFFF
 _NO_ENTRY_16: int = 0xFFFF
+_MAX_DENSE_ENTRY_COUNT: int = 0x10000  # 16-bit Android resource entry ID space (0x0000..0xFFFF)
+_MAX_ALIAS_CYCLE_PROBE: int = 4
 
 _APP_RES_ID_MIN: int = 0x7F000000
 _APP_RES_ID_MAX: int = 0x7FFFFFFF
@@ -77,6 +80,26 @@ _DEC_ID_RE = re.compile(r"^[0-9]{10}$")
 _XML_ASCII_WS = " \t\r\n"
 
 
+def _is_safe_xml_member_path(path: str) -> bool:
+    """Validate an Android ``R.xml.*`` APK member path syntactically (relative POSIX, no traversal)."""
+    if not isinstance(path, str) or not path or path != path.strip():
+        return False
+    if "\x00" in path or "\\" in path or ":" in path or path.startswith("/"):
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        return False
+    segments = path.split("/")
+    return not any(seg in ("", ".", "..") for seg in segments)
+
+
+def _normalize_member_collision_key(path: str) -> str:
+    """Canonicalize slash/leading-``./``/trailing-``/`` variants solely to detect ambiguous ZIP member aliases."""
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.rstrip("/")
+
+
 @dataclass(frozen=True, slots=True)
 class ResourceStringTable:
     """Resolved string & scalar resources from ``resources.arsc`` and ``res/values*/strings.xml``."""
@@ -86,8 +109,13 @@ class ResourceStringTable:
     entries: tuple[tuple[int, str, str], ...]
     typed_by_id: dict[int, str] = field(default_factory=dict)
     typed_by_key: dict[tuple[str, str], str] = field(default_factory=dict)
+    typed_type_by_id: dict[int, str] = field(default_factory=dict)
+    unbound_xml_by_id: dict[int, str] = field(default_factory=dict)
+    unbound_xml_by_key: dict[str, str] = field(default_factory=dict)
+    xml_member_bound: bool = False
     strings_truncated: bool = False
     typed_truncated: bool = False
+    dense_id_overflow: bool = False
 
     def is_empty(self) -> bool:
         return (
@@ -98,14 +126,15 @@ class ResourceStringTable:
             and not self.typed_by_key
         )
 
-    def resolve_reference(
+    def resolve_reference_typed(
         self,
         raw_value: str,
         *,
         allow_bare_decimal_typed: bool = False,
-    ) -> str | None:
-        """Resolve ``@(string|integer|bool|xml)/<name>``, ``@7FXXXXXX``/``@0x7fxxxxxx``, or decimal app ID.
+    ) -> tuple[str, str] | None:
+        """Resolve a resource reference to ``(resource_type, value)``.
 
+        ``resource_type`` is one of ``"string"``, ``"integer"``, ``"bool"``, or ``"xml"``.
         Bare decimal strings (without a leading ``@``) only resolve against ``typed_by_id``
         when ``allow_bare_decimal_typed=True`` (e.g., ``android:resource`` attributes), so
         plain integer literals in ``android:value`` are never misinterpreted as typed IDs.
@@ -120,8 +149,10 @@ class ResourceStringTable:
         if m_ref is not None:
             rtype, name = m_ref.group(1), m_ref.group(2)
             if rtype == "string":
-                return self.by_name.get(name)
-            return self.typed_by_key.get((rtype, name))
+                val = self.by_name.get(name)
+                return ("string", val) if val is not None else None
+            val = self.typed_by_key.get((rtype, name))
+            return (rtype, val) if val is not None else None
 
         m_hex = _AT_HEX_ID_RE.fullmatch(cleaned)
         if m_hex is not None:
@@ -129,8 +160,10 @@ class ResourceStringTable:
             if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
                 hit = self.by_id.get(rid)
                 if hit is not None:
-                    return hit[1]
-                return self.typed_by_id.get(rid)
+                    return ("string", hit[1])
+                tval = self.typed_by_id.get(rid)
+                if tval is not None:
+                    return (self.typed_type_by_id.get(rid, "typed"), tval)
             return None
 
         if _DEC_ID_RE.fullmatch(cleaned):
@@ -138,11 +171,59 @@ class ResourceStringTable:
             if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
                 hit = self.by_id.get(rid)
                 if hit is not None:
-                    return hit[1]
+                    return ("string", hit[1])
                 if allow_bare_decimal_typed:
-                    return self.typed_by_id.get(rid)
+                    tval = self.typed_by_id.get(rid)
+                    if tval is not None:
+                        return (self.typed_type_by_id.get(rid, "typed"), tval)
             return None
 
+        return None
+
+    def resolve_reference(
+        self,
+        raw_value: str,
+        *,
+        allow_bare_decimal_typed: bool = False,
+    ) -> str | None:
+        """Resolve ``@(string|integer|bool|xml)/<name>``, ``@7FXXXXXX``/``@0x7fxxxxxx``, or decimal app ID."""
+        resolved = self.resolve_reference_typed(
+            raw_value,
+            allow_bare_decimal_typed=allow_bare_decimal_typed,
+        )
+        return resolved[1] if resolved is not None else None
+
+    def unbound_xml_reason(
+        self,
+        raw_value: str,
+        *,
+        allow_bare_decimal_typed: bool = False,
+    ) -> str | None:
+        """Return the failure reason if ``raw_value`` targets an XML entry that failed APK member binding."""
+        if not isinstance(raw_value, str):
+            return None
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return None
+
+        m_ref = _AT_TYPED_REF_RE.fullmatch(cleaned)
+        if m_ref is not None:
+            rtype, name = m_ref.group(1), m_ref.group(2)
+            if rtype == "xml":
+                return self.unbound_xml_by_key.get(name)
+            return None
+
+        m_hex = _AT_HEX_ID_RE.fullmatch(cleaned)
+        if m_hex is not None:
+            rid = int(m_hex.group(1), 16)
+            if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
+                return self.unbound_xml_by_id.get(rid)
+            return None
+
+        if allow_bare_decimal_typed and _DEC_ID_RE.fullmatch(cleaned):
+            rid = int(cleaned)
+            if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
+                return self.unbound_xml_by_id.get(rid)
         return None
 
 
@@ -325,9 +406,7 @@ def _format_typed_scalar(
         return None
     if type_low == "xml":
         if val_type == RES_TYPE_STRING:
-            xml_path = global_pool.get(val_data)
-            if xml_path and xml_path.strip() and "\x00" not in xml_path:
-                return xml_path
+            return global_pool.get(val_data)
         return None
     return None
 
@@ -350,6 +429,7 @@ def _parse_type_chunk(
     *,
     target_mode: str,
     truncated_flag: list[bool],
+    dense_overflow_flag: list[bool],
 ) -> None:
     if header_size < 20 or chunk_size < header_size:
         return
@@ -379,13 +459,20 @@ def _parse_type_chunk(
     chunk_end = chunk_start + chunk_size
     is_sparse = bool(flags & RES_TYPE_FLAG_SPARSE)
     is_offset16 = bool(flags & RES_TYPE_FLAG_OFFSET16) and not is_sparse
+    if not is_sparse and entry_count > _MAX_DENSE_ENTRY_COUNT:
+        # Dense (32-bit / OFFSET16) tables index entry IDs directly by slot number; >65536
+        # exceeds the 16-bit entry ID width and would wrap onto low IDs (e.g. slot 65536 -> 0x0000).
+        truncated_flag[0] = True
+        dense_overflow_flag[0] = True
+        return
     step = 2 if is_offset16 else 4
     if offsets_start + entry_count * step > chunk_end:
         return
 
-    if entry_count > MAX_STRING_ENTRIES:
+    max_entries_for_chunk = min(MAX_STRING_ENTRIES, _MAX_DENSE_ENTRY_COUNT)
+    if entry_count > max_entries_for_chunk:
         truncated_flag[0] = True
-    capped_count = min(entry_count, MAX_STRING_ENTRIES)
+    capped_count = min(entry_count, max_entries_for_chunk)
     for i in range(capped_count):
         if global_pool._budget.exhausted or key_pool._budget.exhausted:
             truncated_flag[0] = True
@@ -440,7 +527,11 @@ def _parse_type_chunk(
                 "<HBBI", mv, entry_pos + entry_size
             )
 
-        res_id = ((pkg_id & 0xFF) << 24) | ((type_id & 0xFF) << 16) | (entry_idx & 0xFFFF)
+        if entry_idx < 0 or entry_idx > 0xFFFF:
+            truncated_flag[0] = True
+            dense_overflow_flag[0] = True
+            continue
+        res_id = ((pkg_id & 0xFF) << 24) | ((type_id & 0xFF) << 16) | entry_idx
 
         if target_mode == "string":
             if val_type not in (RES_TYPE_STRING, RES_TYPE_REFERENCE):
@@ -526,7 +617,11 @@ def _parse_type_chunk(
                 break
 
 
-def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTable:
+def parse_arsc_strings(
+    raw: bytes | bytearray | memoryview,
+    *,
+    apk_members: Iterable[str] | None = None,
+) -> ResourceStringTable:
     """Parse Android binary ``resources.arsc`` into a bounded :class:`ResourceStringTable`."""
     mv = memoryview(raw)
     try:
@@ -542,6 +637,7 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
         package_chunks: list[tuple[int, int, int]] = []
         strings_truncated_flag: list[bool] = [False]
         typed_truncated_flag: list[bool] = [False]
+        dense_overflow_flag: list[bool] = [False]
 
         pos = fhdr_size
         chunks = 0
@@ -601,6 +697,7 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                 str_scanned_entries,
                 target_mode="string",
                 truncated_flag=strings_truncated_flag,
+                dense_overflow_flag=dense_overflow_flag,
             )
 
         # Pass 2: parse typed scalar/xml chunks with completely independent budgets.
@@ -626,6 +723,7 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                 typed_scanned_entries,
                 target_mode="typed",
                 truncated_flag=typed_truncated_flag,
+                dense_overflow_flag=dense_overflow_flag,
             )
 
         # Resolve up to 2 hops of string-to-string resource aliases by first selecting each ID's
@@ -645,9 +743,30 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                 t_direct = best_by_id.get(cur_target)
                 t_alias = alias_by_id.get(cur_target)
                 if t_alias is not None and (t_direct is None or t_alias[0] < t_direct[0]):
+                    next_target = t_alias[2]
                     if hop == 0:
-                        cur_target = t_alias[2]
+                        cur_target = next_target
                         continue
+                    # Hit 2-hop cap: mark truncated unless a bounded cycle probe confirms a loop.
+                    if next_target not in visited:
+                        probe = next_target
+                        probe_seen = set(visited)
+                        is_cycle = False
+                        for _ in range(_MAX_ALIAS_CYCLE_PROBE):
+                            if probe in probe_seen:
+                                is_cycle = True
+                                break
+                            probe_seen.add(probe)
+                            p_direct = best_by_id.get(probe)
+                            p_alias = alias_by_id.get(probe)
+                            if p_alias is not None and (
+                                p_direct is None or p_alias[0] < p_direct[0]
+                            ):
+                                probe = p_alias[2]
+                            else:
+                                break
+                        if not is_cycle:
+                            strings_truncated_flag[0] = True
                     break
                 if t_direct is not None:
                     resolved_val = t_direct[2]
@@ -657,14 +776,17 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                     strings_truncated_flag[0] = True
                     break
                 resolved_best_by_id[res_id] = (alias[0], alias[1], resolved_val)
+            elif direct is not None:
+                resolved_best_by_id.pop(res_id, None)
         best_by_id = resolved_best_by_id
 
         # Resolve up to 2 hops of typed scalar/xml aliases by first selecting each ID's
         # highest-priority definition (direct vs alias), enforcing same-type resolution
-        # (only xml aliases may fall back to non-empty, NUL-free resolved string targets).
+        # (only xml aliases may fall back to resolved string targets, validated during member binding).
         resolved_typed_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = dict(
             typed_best_by_id
         )
+        unresolved_xml_aliases: dict[int, tuple[tuple[int, int, int], str]] = {}
         for res_id, alias in typed_alias_by_id.items():
             prio, type_low, key_name, target_id = alias
             direct = typed_best_by_id.get(res_id)
@@ -684,9 +806,32 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                 if t_alias_match is not None and (
                     t_direct_match is None or t_alias_match[0] < t_direct_match[0]
                 ):
+                    next_target = t_alias_match[3]
                     if hop == 0:
-                        cur_target = t_alias_match[3]
+                        cur_target = next_target
                         continue
+                    # Hit 2-hop cap: mark truncated unless a bounded cycle probe confirms a loop.
+                    if next_target not in visited:
+                        probe = next_target
+                        probe_seen = set(visited)
+                        is_cycle = False
+                        for _ in range(_MAX_ALIAS_CYCLE_PROBE):
+                            if probe in probe_seen:
+                                is_cycle = True
+                                break
+                            probe_seen.add(probe)
+                            p_direct = typed_best_by_id.get(probe)
+                            p_alias = typed_alias_by_id.get(probe)
+                            p_direct_m = p_direct if (p_direct is not None and p_direct[1] == type_low) else None
+                            p_alias_m = p_alias if (p_alias is not None and p_alias[1] == type_low) else None
+                            if p_alias_m is not None and (
+                                p_direct_m is None or p_alias_m[0] < p_direct_m[0]
+                            ):
+                                probe = p_alias_m[3]
+                            else:
+                                break
+                        if not is_cycle:
+                            typed_truncated_flag[0] = True
                     break
                 if t_direct_match is not None:
                     resolved_typed_val = t_direct_match[3]
@@ -694,9 +839,7 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                 if type_low == "xml" and t_direct is None and t_alias is None:
                     str_target = best_by_id.get(cur_target)
                     if str_target is not None:
-                        cand_val = str_target[2]
-                        if cand_val and cand_val.strip() and "\x00" not in cand_val:
-                            resolved_typed_val = cand_val
+                        resolved_typed_val = str_target[2]
                 break
             if resolved_typed_val is not None:
                 if (
@@ -706,12 +849,27 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                     typed_truncated_flag[0] = True
                     break
                 resolved_typed_by_id[res_id] = (prio, type_low, key_name, resolved_typed_val)
+            else:
+                if direct is not None:
+                    resolved_typed_by_id.pop(res_id, None)
+                if type_low == "xml":
+                    unresolved_xml_aliases[res_id] = (prio, key_name)
         typed_best_by_id = resolved_typed_by_id
+
+        xml_member_bound = apk_members is not None
+        exact_member_counts: dict[str, int] = {}
+        norm_member_counts: dict[str, int] = {}
+        if apk_members is not None:
+            for member in apk_members:
+                if not isinstance(member, str):
+                    continue
+                exact_member_counts[member] = exact_member_counts.get(member, 0) + 1
+                nkey = _normalize_member_collision_key(member)
+                norm_member_counts[nkey] = norm_member_counts.get(nkey, 0) + 1
 
         strings_truncated = bool(strings_truncated_flag[0] or str_budget.exhausted)
         typed_truncated = bool(typed_truncated_flag[0] or typed_budget.exhausted)
-        if not best_by_id and not typed_best_by_id and not strings_truncated and not typed_truncated:
-            return EMPTY_RESOURCE_STRING_TABLE
+        dense_id_overflow = bool(dense_overflow_flag[0])
 
         by_id: dict[int, tuple[str, str]] = {}
         by_name: dict[str, str] = {}
@@ -728,15 +886,59 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
 
         typed_by_id: dict[int, str] = {}
         typed_by_key: dict[tuple[str, str], str] = {}
+        typed_type_by_id: dict[int, str] = {}
         typed_key_prio: dict[tuple[str, str], tuple[int, int, int]] = {}
+        unbound_xml_by_id: dict[int, str] = {}
+        unbound_xml_by_key: dict[str, str] = {}
         for res_id in sorted(typed_best_by_id):
             prio, type_low, key_name, val = typed_best_by_id[res_id]
-            typed_by_id[res_id] = val
             tkey = (type_low, key_name)
+            if type_low == "xml":
+                xml_err: str | None = None
+                if not _is_safe_xml_member_path(val):
+                    xml_err = "unsafe_path"
+                elif xml_member_bound:
+                    exact_cnt = exact_member_counts.get(val, 0)
+                    norm_cnt = norm_member_counts.get(_normalize_member_collision_key(val), 0)
+                    if exact_cnt == 0:
+                        xml_err = "missing"
+                    elif exact_cnt > 1 or norm_cnt > 1:
+                        xml_err = "ambiguous"
+                if xml_err is not None:
+                    unbound_xml_by_id[res_id] = xml_err
+                    prev_tprio = typed_key_prio.get(tkey)
+                    if prev_tprio is None or prio < prev_tprio:
+                        typed_by_key.pop(tkey, None)
+                        unbound_xml_by_key[key_name] = xml_err
+                        typed_key_prio[tkey] = prio
+                    continue
+            typed_by_id[res_id] = val
+            typed_type_by_id[res_id] = type_low
             prev_tprio = typed_key_prio.get(tkey)
             if prev_tprio is None or prio < prev_tprio:
                 typed_by_key[tkey] = val
+                if type_low == "xml":
+                    unbound_xml_by_key.pop(key_name, None)
                 typed_key_prio[tkey] = prio
+        for res_id in sorted(unresolved_xml_aliases):
+            prio, key_name = unresolved_xml_aliases[res_id]
+            unbound_xml_by_id[res_id] = "unresolved_alias"
+            tkey = ("xml", key_name)
+            prev_tprio = typed_key_prio.get(tkey)
+            if prev_tprio is None or prio < prev_tprio:
+                typed_by_key.pop(tkey, None)
+                unbound_xml_by_key[key_name] = "unresolved_alias"
+                typed_key_prio[tkey] = prio
+
+        if (
+            not by_id
+            and not typed_by_id
+            and not unbound_xml_by_id
+            and not strings_truncated
+            and not typed_truncated
+            and not dense_id_overflow
+        ):
+            return EMPTY_RESOURCE_STRING_TABLE
 
         return ResourceStringTable(
             by_id=by_id,
@@ -744,8 +946,13 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
             entries=tuple(entries_list),
             typed_by_id=typed_by_id,
             typed_by_key=typed_by_key,
+            typed_type_by_id=typed_type_by_id,
+            unbound_xml_by_id=unbound_xml_by_id,
+            unbound_xml_by_key=unbound_xml_by_key,
+            xml_member_bound=xml_member_bound,
             strings_truncated=strings_truncated,
             typed_truncated=typed_truncated,
+            dense_id_overflow=dense_id_overflow,
         )
     except Exception:  # noqa: BLE001 — malformed ARSC must never crash analyzers
         logger.debug("[arsc_strings] 解析 resources.arsc 失败", exc_info=True)
@@ -769,10 +976,15 @@ def _parse_package_chunk(
     *,
     target_mode: str,
     truncated_flag: list[bool],
+    dense_overflow_flag: list[bool],
 ) -> None:
     if pkg_hdr_size < 284 or pkg_size < pkg_hdr_size:
         return
     (pkg_id,) = struct.unpack_from("<I", mv, pkg_start + 8)
+    if pkg_id == 0 or pkg_id > 0xFF:
+        truncated_flag[0] = True
+        dense_overflow_flag[0] = True
+        return
     type_strings_off, _last_pub_type, key_strings_off, _last_pub_key = struct.unpack_from(
         "<IIII", mv, pkg_start + 268
     )
@@ -823,6 +1035,7 @@ def _parse_package_chunk(
                 scanned_entries,
                 target_mode=target_mode,
                 truncated_flag=truncated_flag,
+                dense_overflow_flag=dense_overflow_flag,
             )
         pos += csize
     if pos + 8 <= pkg_end and chunks >= MAX_ARSC_CHUNKS:
@@ -1009,13 +1222,16 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
         if arsc_path is not None:
             arsc_bytes = _read_bounded_bytes(ctx, arsc_path, MAX_ARSC_BYTES)
             if arsc_bytes:
-                arsc_table = parse_arsc_strings(arsc_bytes)
+                arsc_table = parse_arsc_strings(arsc_bytes, apk_members=file_list)
 
         by_id = dict(arsc_table.by_id)
         by_name = dict(arsc_table.by_name)
         entries = arsc_table.entries
         typed_by_id = dict(arsc_table.typed_by_id)
         typed_by_key = dict(arsc_table.typed_by_key)
+        typed_type_by_id = dict(arsc_table.typed_type_by_id)
+        unbound_xml_by_id = dict(arsc_table.unbound_xml_by_id)
+        unbound_xml_by_key = dict(arsc_table.unbound_xml_by_key)
 
         if xml_paths:
             xml_total = 0
@@ -1039,8 +1255,13 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 entries=entries,
                 typed_by_id=typed_by_id,
                 typed_by_key=typed_by_key,
+                typed_type_by_id=typed_type_by_id,
+                unbound_xml_by_id=unbound_xml_by_id,
+                unbound_xml_by_key=unbound_xml_by_key,
+                xml_member_bound=arsc_table.xml_member_bound,
                 strings_truncated=arsc_table.strings_truncated,
                 typed_truncated=arsc_table.typed_truncated,
+                dense_id_overflow=arsc_table.dense_id_overflow,
             )
             if (
                 by_id
@@ -1048,8 +1269,10 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 or entries
                 or typed_by_id
                 or typed_by_key
+                or unbound_xml_by_id
                 or arsc_table.strings_truncated
                 or arsc_table.typed_truncated
+                or arsc_table.dense_id_overflow
             )
             else EMPTY_RESOURCE_STRING_TABLE
         )
