@@ -29,11 +29,11 @@ from fxapk.analyzers._common import (
     str_or_empty as _str_or_empty,
 )
 from fxapk.core._rd6_classifier import (
-    FEATURE_NAMES,
     CalibratedModel,
     CalibratedModelError,
     ClassificationResult,
     classify_feature_vector,
+    collect_contributing_derived_sources,
     extract_signal_features,
     load_calibrated_weights,
     load_default_calibrated_weights,
@@ -244,154 +244,14 @@ def _collect_report_derived_refs(
     report: "Report",
     label: str,
     *,
-    features: list[int] | None = None,
     direct_features: list[int] | None = None,
-    direct_report: Any | None = None,
     matched_signals: tuple[str, ...] | None = None,
 ) -> tuple[list[Evidence], list[str]]:
-    from types import SimpleNamespace
-
-    meta = _safe_dict(getattr(report, "meta", None))
-    direct_rep = direct_report if direct_report is not None else _build_direct_report(report)
-    full_vec = features if features is not None else extract_signal_features(report)
-    direct_vec = direct_features if direct_features is not None else extract_signal_features(direct_rep)
-    diff_indices = [
-        idx for idx, (full_v, dir_v) in enumerate(zip(full_vec, direct_vec)) if full_v != dir_v
-    ]
-    if matched_signals is not None:
-        matched_set = set(matched_signals)
-        matched_diff = [idx for idx in diff_indices if FEATURE_NAMES[idx] in matched_set]
-        target_indices = matched_diff if matched_diff else diff_indices
-    else:
-        target_indices = diff_indices
-
-    all_eps = list(getattr(report, "endpoints", None) or [])
-    all_leads = [
-        lead
-        for lead in (getattr(report, "leads", None) or [])
-        if not _is_classifier_lead(lead)
-    ]
-    all_findings = list(getattr(report, "findings", None) or [])
-    direct_meta = _safe_dict(getattr(direct_rep, "meta", None))
-    direct_eps = list(getattr(direct_rep, "endpoints", None) or [])
-    direct_leads = list(getattr(direct_rep, "leads", None) or [])
-    direct_findings = list(getattr(direct_rep, "findings", None) or [])
-
-    def _item_has_source(item: Any, attr: str, target_src: str) -> bool:
-        refs = getattr(item, attr, None)
-        if not isinstance(refs, list) or _refs_are_direct(refs):
-            return False
-        return any(
-            isinstance(ref, Evidence)
-            and isinstance(ref.source, str)
-            and ref.source.strip().casefold() == target_src
-            for ref in refs
-        )
-
-    def _source_contributed_items(target_src: str) -> bool:
-        if not target_indices:
-            return False
-        add_rep = SimpleNamespace(
-            meta=direct_meta,
-            endpoints=[
-                ep
-                for ep in all_eps
-                if _endpoint_selected(ep, include_direct=True, derived_sources=frozenset())
-                or _item_has_source(ep, "evidences", target_src)
-            ],
-            leads=[
-                lead
-                for lead in all_leads
-                if _lead_selected(lead, include_direct=True, derived_sources=frozenset())
-                or _item_has_source(lead, "source_refs", target_src)
-            ],
-            findings=[
-                f
-                for f in all_findings
-                if _finding_selected(f, include_direct=True, derived_sources=frozenset())
-                or _item_has_source(f, "evidences", target_src)
-            ],
-        )
-        add_vec = extract_signal_features(add_rep)
-        if any(add_vec[idx] != direct_vec[idx] for idx in target_indices):
-            return True
-        sub_rep = SimpleNamespace(
-            meta=meta,
-            endpoints=[ep for ep in all_eps if not _item_has_source(ep, "evidences", target_src)],
-            leads=[lead for lead in all_leads if not _item_has_source(lead, "source_refs", target_src)],
-            findings=[f for f in all_findings if not _item_has_source(f, "evidences", target_src)],
-        )
-        sub_vec = extract_signal_features(sub_rep)
-        return any(sub_vec[idx] != full_vec[idx] for idx in target_indices)
-
-    def _source_contributed_meta(meta_key: str, meta_val: dict[str, Any]) -> bool:
-        if not target_indices:
-            return False
-        add_rep = SimpleNamespace(
-            meta={**direct_meta, meta_key: meta_val},
-            endpoints=direct_eps,
-            leads=direct_leads,
-            findings=direct_findings,
-        )
-        add_vec = extract_signal_features(add_rep)
-        if any(add_vec[idx] != direct_vec[idx] for idx in target_indices):
-            return True
-        sub_rep = SimpleNamespace(
-            meta={k: v for k, v in meta.items() if k != meta_key},
-            endpoints=all_eps,
-            leads=all_leads,
-            findings=all_findings,
-        )
-        sub_vec = extract_signal_features(sub_rep)
-        return any(sub_vec[idx] != full_vec[idx] for idx in target_indices)
-
-    sources: list[str] = []
-    seen: set[str] = set()
-    candidate_item_sources: list[str] = []
-    seen_item_candidates: set[str] = set()
-    for collection, attr in (
-        (all_eps, "evidences"),
-        (all_leads, "source_refs"),
-        (all_findings, "evidences"),
-    ):
-        for item in collection:
-            refs = getattr(item, attr, None)
-            if not isinstance(refs, list) or _refs_are_direct(refs):
-                continue
-            for ref in refs:
-                if not isinstance(ref, Evidence) or not isinstance(ref.source, str):
-                    continue
-                src = ref.source.strip().casefold()
-                if src and src not in seen_item_candidates:
-                    seen_item_candidates.add(src)
-                    candidate_item_sources.append(src)
-    for src in candidate_item_sources:
-        if src not in seen and _source_contributed_items(src):
-            seen.add(src)
-            sources.append(src)
-
-    hermes_meta = meta.get("hermes_analysis")
-    if (
-        isinstance(hermes_meta, dict)
-        and hermes_meta.get("status") in _USABLE_DERIVED_STATUSES
-        and _is_admitted_flag(hermes_meta.get("admitted"))
-        and _as_str_list(hermes_meta.get("feature_candidates"))
-        and "derived-hermes" not in seen
-        and _source_contributed_meta("hermes_analysis", hermes_meta)
-    ):
-        seen.add("derived-hermes")
-        sources.append("derived-hermes")
-    flutter_meta = meta.get("flutter_analysis")
-    if (
-        isinstance(flutter_meta, dict)
-        and flutter_meta.get("status") in _USABLE_DERIVED_STATUSES
-        and _is_admitted_flag(flutter_meta.get("admitted"))
-        and _as_str_list(flutter_meta.get("business_terms"))
-        and "derived-native" not in seen
-        and _source_contributed_meta("flutter_analysis", flutter_meta)
-    ):
-        seen.add("derived-native")
-        sources.append("derived-native")
+    sources = collect_contributing_derived_sources(
+        report,
+        matched_signals=matched_signals,
+        direct_features=direct_features,
+    )
     if sources:
         return [
             Evidence(
@@ -728,9 +588,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
             derived_refs, derived_sources = _collect_report_derived_refs(
                 report,
                 cal_result.type,
-                features=features,
                 direct_features=direct_features,
-                direct_report=direct_report,
                 matched_signals=cal_result.signals_matched,
             )
             _write_calibrated_classification(

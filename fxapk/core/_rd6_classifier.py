@@ -1349,6 +1349,44 @@ def _endpoint_is_direct(ep: object) -> bool:
     return _refs_are_direct(raw_evs)
 
 
+def _refs_derived_sources(raw_refs: object) -> tuple[str, ...]:
+    """Return normalized derived source labels for non-direct evidence refs (empty if direct)."""
+    if _refs_are_direct(raw_refs):
+        return ()
+    out: list[str] = []
+    for ev in _safe_iter(raw_refs, max_items=MAX_SOURCE_REFS_PER_LEAD):
+        if ev is None or isinstance(ev, (str, bytes, int, float, bool, list, tuple, set)):
+            continue
+        raw_src = ev.get("source") if isinstance(ev, dict) else _safe_field(ev, "source", None)
+        if isinstance(raw_src, str):
+            src = raw_src.strip().casefold()
+            if src and src not in out:
+                out.append(src)
+    return tuple(out) if out else ("non-direct-reference",)
+
+
+def _endpoint_derived_sources(ep: object) -> tuple[str, ...]:
+    """Return normalized derived source labels for a non-direct endpoint (empty if direct)."""
+    if _endpoint_is_direct(ep):
+        return ()
+    out: list[str] = []
+    ep_source = ep.get("source") if isinstance(ep, dict) else _safe_field(ep, "source", None)
+    if isinstance(ep_source, str):
+        src = ep_source.strip().casefold()
+        if src and src not in out:
+            out.append(src)
+    raw_evs = ep.get("evidences") if isinstance(ep, dict) else _safe_field(ep, "evidences", None)
+    for ev in _safe_iter(raw_evs, max_items=MAX_SOURCE_REFS_PER_LEAD):
+        if ev is None or isinstance(ev, (str, bytes, int, float, bool, list, tuple, set)):
+            continue
+        raw_src = ev.get("source") if isinstance(ev, dict) else _safe_field(ev, "source", None)
+        if isinstance(raw_src, str):
+            src = raw_src.strip().casefold()
+            if src and src not in out:
+                out.append(src)
+    return tuple(out) if out else ("non-direct-reference",)
+
+
 def _is_prior_classifier_lead(lead: object) -> bool:
     raw_val = lead.get("value") if isinstance(lead, dict) else _safe_field(lead, "value", None)
     refs = (
@@ -1485,6 +1523,7 @@ def _build_signal_fields(
     is_hardened: bool | None = None,
     runtime_c2_confirmed: bool | None = None,
     implant_attributed: bool | None = None,
+    collect_attribution: bool = False,
 ) -> dict[str, Any]:
     """Build bounded normalized signal fields from Report or _SignalView."""
     hardened_override = (
@@ -1624,6 +1663,10 @@ def _build_signal_fields(
             direct_ep_path_parts: list[str] = []
             ep_corpus_parts: list[str] = []
             direct_ep_corpus_parts: list[str] = []
+            attr_path_items: list[tuple[tuple[str, ...], str]] = []
+            attr_ep_corpus_items: list[tuple[tuple[str, ...], str]] = []
+            attr_corpus_items: list[tuple[tuple[str, ...], str]] = []
+            attr_c2_items: list[tuple[tuple[str, ...], bool, bool]] = []
             rem_paths = MAX_PATHS_CHARS
             rem_direct_paths = MAX_PATHS_CHARS
             rem_ep_c_init = MAX_ENDPOINT_CORPUS_CHARS
@@ -1632,6 +1675,11 @@ def _build_signal_fields(
                 val = ep.get("value") if isinstance(ep, dict) else _safe_field(ep, "value", None)
                 if isinstance(val, str) and val:
                     is_direct_ep = _endpoint_is_direct(ep)
+                    ep_srcs: tuple[str, ...] = (
+                        ()
+                        if (not collect_attribution or is_direct_ep)
+                        else _endpoint_derived_sources(ep)
+                    )
                     path_only = (
                         _extract_url_path_bounded(val, MAX_ENDPOINT_CHARS)
                         if (rem_paths > 0 or (is_direct_ep and rem_direct_paths > 0))
@@ -1642,6 +1690,8 @@ def _build_signal_fields(
                             bounded = _truncate_path_at_segment_boundary(path_only, rem_paths)
                             if bounded:
                                 ep_path_parts.append(bounded)
+                                if collect_attribution:
+                                    attr_path_items.append((ep_srcs, bounded))
                                 rem_paths -= len(bounded) + 1
                         if is_direct_ep and rem_direct_paths > 0:
                             bounded_d = _truncate_path_at_segment_boundary(
@@ -1657,7 +1707,10 @@ def _build_signal_fields(
                     )
                     if ep_clean:
                         if rem_ep_c_init > 0:
-                            ep_corpus_parts.append(ep_clean[:rem_ep_c_init])
+                            ep_piece = ep_clean[:rem_ep_c_init]
+                            ep_corpus_parts.append(ep_piece)
+                            if collect_attribution:
+                                attr_ep_corpus_items.append((ep_srcs, ep_piece))
                             rem_ep_c_init -= len(ep_clean) + 1
                         if is_direct_ep and rem_direct_ep_c_init > 0:
                             direct_ep_corpus_parts.append(ep_clean[:rem_direct_ep_c_init])
@@ -1690,6 +1743,11 @@ def _build_signal_fields(
                     else _safe_field(finding, "evidences", None)
                 )
                 is_direct_finding = _refs_are_direct(f_refs)
+                f_srcs: tuple[str, ...] = (
+                    ()
+                    if (not collect_attribution or is_direct_finding)
+                    else _refs_derived_sources(f_refs)
+                )
                 skip_desc = False
                 if isinstance(f_title, str) and f_title:
                     title_raw = f_title[:MAX_ITEM_CHARS]
@@ -1700,6 +1758,8 @@ def _build_signal_fields(
                         if rem_corpus > 0:
                             chunk = title_clean[:rem_corpus]
                             corpus_parts.append(chunk)
+                            if collect_attribution:
+                                attr_corpus_items.append((f_srcs, chunk))
                             rem_corpus -= len(chunk) + 1
                         if is_direct_finding and rem_direct_corpus > 0:
                             d_chunk = title_clean[:rem_direct_corpus]
@@ -1713,6 +1773,8 @@ def _build_signal_fields(
                         if rem_corpus > 0:
                             chunk = desc_clean[:rem_corpus]
                             corpus_parts.append(chunk)
+                            if collect_attribution:
+                                attr_corpus_items.append((f_srcs, chunk))
                             rem_corpus -= len(chunk) + 1
                         if is_direct_finding and rem_direct_corpus > 0:
                             d_chunk = desc_clean[:rem_direct_corpus]
@@ -1727,6 +1789,17 @@ def _build_signal_fields(
             for lead in leads:
                 if _is_prior_classifier_lead(lead):
                     continue
+                l_refs = (
+                    lead.get("source_refs")
+                    if isinstance(lead, dict)
+                    else _safe_field(lead, "source_refs", None)
+                )
+                is_direct_lead = _refs_are_direct(l_refs)
+                l_srcs: tuple[str, ...] = (
+                    ()
+                    if (not collect_attribution or is_direct_lead)
+                    else _refs_derived_sources(l_refs)
+                )
                 if rem_corpus > 0 or rem_direct_corpus > 0:
                     l_val = (
                         lead.get("value")
@@ -1738,12 +1811,6 @@ def _build_signal_fields(
                         if isinstance(lead, dict)
                         else _safe_field(lead, "notes", None)
                     )
-                    l_refs = (
-                        lead.get("source_refs")
-                        if isinstance(lead, dict)
-                        else _safe_field(lead, "source_refs", None)
-                    )
-                    is_direct_lead = _refs_are_direct(l_refs)
                     skip_notes = False
                     if isinstance(l_val, str) and l_val:
                         val_raw = l_val[:MAX_ITEM_CHARS]
@@ -1754,6 +1821,8 @@ def _build_signal_fields(
                             if rem_corpus > 0:
                                 chunk = val_clean[:rem_corpus]
                                 corpus_parts.append(chunk)
+                                if collect_attribution:
+                                    attr_corpus_items.append((l_srcs, chunk))
                                 rem_corpus -= len(chunk) + 1
                             if is_direct_lead and rem_direct_corpus > 0:
                                 d_chunk = val_clean[:rem_direct_corpus]
@@ -1770,12 +1839,14 @@ def _build_signal_fields(
                             if rem_corpus > 0:
                                 chunk = notes_clean[:rem_corpus]
                                 corpus_parts.append(chunk)
+                                if collect_attribution:
+                                    attr_corpus_items.append((l_srcs, chunk))
                                 rem_corpus -= len(chunk) + 1
                             if is_direct_lead and rem_direct_corpus > 0:
                                 d_chunk = notes_clean[:rem_direct_corpus]
                                 direct_corpus_parts.append(d_chunk)
                                 rem_direct_corpus -= len(d_chunk) + 1
-                if not (rt_c2_present and rt_implant_attr):
+                if collect_attribution or not (rt_c2_present and rt_implant_attr):
                     if _lead_is_c2(lead):
                         c2_present = True
                         has_rt, has_imp = _lead_runtime_c2_status(lead)
@@ -1783,6 +1854,8 @@ def _build_signal_fields(
                             rt_c2_present = True
                         if has_imp:
                             rt_implant_attr = True
+                        if collect_attribution:
+                            attr_c2_items.append((l_srcs, has_rt, has_imp))
 
             payment_kws = _as_str_list(
                 _safe_map_get(raw_meta, "payment_keywords"),
@@ -1793,6 +1866,8 @@ def _build_signal_fields(
                 if rem_corpus > 0:
                     chunk = kw[: min(128, rem_corpus)]
                     corpus_parts.append(chunk)
+                    if collect_attribution:
+                        attr_corpus_items.append(((), chunk))
                     rem_corpus -= len(chunk) + 1
                 if rem_direct_corpus > 0:
                     d_chunk = kw[: min(128, rem_direct_corpus)]
@@ -1803,21 +1878,29 @@ def _build_signal_fields(
 
             version_name_raw = _safe_map_get(raw_meta, "version_name")
             uni_app_name_raw = _safe_map_get(raw_meta, "uni_app_name")
+            n_before_ver = len(corpus_parts)
             rem_corpus = _append_bounded(corpus_parts, rem_corpus, version_name_raw, 256)
+            if collect_attribution and len(corpus_parts) > n_before_ver:
+                attr_corpus_items.append(((), corpus_parts[-1]))
             rem_direct_corpus = _append_bounded(
                 direct_corpus_parts, rem_direct_corpus, version_name_raw, 256
             )
+            n_before_uni = len(corpus_parts)
             rem_corpus = _append_bounded(corpus_parts, rem_corpus, uni_app_name_raw, 256)
+            if collect_attribution and len(corpus_parts) > n_before_uni:
+                attr_corpus_items.append(((), corpus_parts[-1]))
             rem_direct_corpus = _append_bounded(
                 direct_corpus_parts, rem_direct_corpus, uni_app_name_raw, 256
             )
 
             rem_ep_c = min(MAX_ENDPOINT_CORPUS_CHARS, rem_corpus)
-            for ep_val in ep_corpus_parts:
+            for ep_idx, ep_val in enumerate(ep_corpus_parts):
                 if rem_ep_c <= 0:
                     break
                 chunk = ep_val[: min(MAX_ENDPOINT_CHARS, rem_ep_c)]
                 corpus_parts.append(chunk)
+                if collect_attribution:
+                    attr_corpus_items.append((attr_ep_corpus_items[ep_idx][0], chunk))
                 used = len(chunk) + 1
                 rem_ep_c -= used
                 rem_corpus -= used
@@ -1845,6 +1928,7 @@ def _build_signal_fields(
                 ):
                     if rem_corpus <= 0:
                         break
+                    n_before = len(corpus_parts)
                     rem_corpus = _append_cleaned_bounded(
                         corpus_parts,
                         rem_corpus,
@@ -1852,6 +1936,8 @@ def _build_signal_fields(
                         read_cap=MAX_ITEM_CHARS,
                         emit_cap=128,
                     )
+                    if collect_attribution and len(corpus_parts) > n_before:
+                        attr_corpus_items.append((("derived-hermes",), corpus_parts[-1]))
 
             flutter_meta = _safe_map_get(raw_meta, "flutter_analysis")
             if (
@@ -1866,6 +1952,7 @@ def _build_signal_fields(
                 ):
                     if rem_corpus <= 0:
                         break
+                    n_before = len(corpus_parts)
                     rem_corpus = _append_cleaned_bounded(
                         corpus_parts,
                         rem_corpus,
@@ -1873,6 +1960,8 @@ def _build_signal_fields(
                         read_cap=MAX_ITEM_CHARS,
                         emit_cap=128,
                     )
+                    if collect_attribution and len(corpus_parts) > n_before:
+                        attr_corpus_items.append((("derived-native",), corpus_parts[-1]))
 
             corpus = " ".join(corpus_parts).lower()
             direct_corpus = " ".join(direct_corpus_parts).lower()
@@ -1916,6 +2005,10 @@ def _build_signal_fields(
                 "is_hardened": hardened_flag,
                 "corpus_provenance_verified": True,
             }
+            if collect_attribution:
+                fields["_attr_path_items"] = attr_path_items
+                fields["_attr_corpus_items"] = attr_corpus_items
+                fields["_attr_c2_items"] = attr_c2_items
 
     if repack_identity is not None:
         fields["repack_verdict"] = _extract_repack_verdict(repack_identity)
@@ -1931,22 +2024,8 @@ def _build_signal_fields(
     return fields
 
 
-def extract_signal_features(
-    report_or_view: Any,
-    *,
-    repack_identity: Any = None,
-    is_hardened: bool | None = None,
-    runtime_c2_confirmed: bool | None = None,
-    implant_attributed: bool | None = None,
-) -> list[int]:
-    """Extract ordered binary signal feature vector ``x in {0, 1}^D``."""
-    fields = _build_signal_fields(
-        report_or_view,
-        repack_identity=repack_identity,
-        is_hardened=is_hardened,
-        runtime_c2_confirmed=runtime_c2_confirmed,
-        implant_attributed=implant_attributed,
-    )
+def _score_signal_fields(fields: dict[str, Any]) -> list[int]:
+    """Compute ordered binary signal feature vector ``x in {0, 1}^D`` from normalized fields."""
     perms: set[str] = fields["perms"]
     path_mask: int = fields["path_mask"]
     corpus: str = fields["corpus"]
@@ -2043,6 +2122,104 @@ def extract_signal_features(
         1 if _contains_any(pay_kw, _PAY_KW_REBATE_TOKENS) else 0,
         1 if ("qq" in contacts or "wechat" in contacts) else 0,
     ]
+
+
+def extract_signal_features(
+    report_or_view: Any,
+    *,
+    repack_identity: Any = None,
+    is_hardened: bool | None = None,
+    runtime_c2_confirmed: bool | None = None,
+    implant_attributed: bool | None = None,
+) -> list[int]:
+    """Extract ordered binary signal feature vector ``x in {0, 1}^D``."""
+    fields = _build_signal_fields(
+        report_or_view,
+        repack_identity=repack_identity,
+        is_hardened=is_hardened,
+        runtime_c2_confirmed=runtime_c2_confirmed,
+        implant_attributed=implant_attributed,
+    )
+    return _score_signal_fields(fields)
+
+
+def collect_contributing_derived_sources(
+    report: Any,
+    *,
+    matched_signals: Sequence[str] | None = None,
+    direct_features: Sequence[int] | None = None,
+) -> list[str]:
+    """Return derived sources whose actually retained (post-truncation) fragments contributed to RD6."""
+    fields = _build_signal_fields(report, collect_attribution=True)
+    attr_path_items: list[tuple[tuple[str, ...], str]] = fields.get("_attr_path_items") or []
+    attr_corpus_items: list[tuple[tuple[str, ...], str]] = fields.get("_attr_corpus_items") or []
+    attr_c2_items: list[tuple[tuple[str, ...], bool, bool]] = fields.get("_attr_c2_items") or []
+    if not attr_path_items and not attr_corpus_items and not attr_c2_items:
+        return []
+
+    candidate_sources: list[str] = []
+    seen_candidates: set[str] = set()
+    for srcs, _ in attr_path_items:
+        for src in srcs:
+            if src not in seen_candidates:
+                seen_candidates.add(src)
+                candidate_sources.append(src)
+    for srcs, _ in attr_corpus_items:
+        for src in srcs:
+            if src not in seen_candidates:
+                seen_candidates.add(src)
+                candidate_sources.append(src)
+    for srcs, _, _ in attr_c2_items:
+        for src in srcs:
+            if src not in seen_candidates:
+                seen_candidates.add(src)
+                candidate_sources.append(src)
+    if not candidate_sources:
+        return []
+
+    def _filtered_vec(keep_srcs: Any) -> list[int]:
+        kept_paths = " ".join(chunk for srcs, chunk in attr_path_items if keep_srcs(srcs)).lower()
+        kept_corpus = " ".join(chunk for srcs, chunk in attr_corpus_items if keep_srcs(srcs)).lower()
+        kept_c2 = [item for item in attr_c2_items if keep_srcs(item[0])]
+        sub_fields = dict(fields)
+        sub_fields["path_mask"] = _scan_path_mask(kept_paths) if kept_paths else 0
+        sub_fields["corpus"] = kept_corpus
+        sub_fields["c2_present"] = bool(kept_c2)
+        sub_fields["runtime_c2_confirmed"] = any(item[1] for item in kept_c2)
+        sub_fields["implant_attributed"] = any(item[2] for item in kept_c2)
+        return _score_signal_fields(sub_fields)
+
+    full_vec = _score_signal_fields(fields)
+    frozen_direct_vec = _filtered_vec(lambda srcs: not srcs)
+    ref_direct_vec = (
+        list(direct_features)
+        if (direct_features is not None and len(direct_features) == len(full_vec))
+        else frozen_direct_vec
+    )
+    diff_indices = [
+        idx
+        for idx in range(len(full_vec))
+        if full_vec[idx] != frozen_direct_vec[idx] or full_vec[idx] != ref_direct_vec[idx]
+    ]
+    if not diff_indices:
+        return []
+    if matched_signals is not None:
+        matched_set = set(matched_signals)
+        matched_diff = [idx for idx in diff_indices if FEATURE_NAMES[idx] in matched_set]
+        target_indices = matched_diff if matched_diff else diff_indices
+    else:
+        target_indices = diff_indices
+
+    contributing: list[str] = []
+    for src in candidate_sources:
+        add_vec = _filtered_vec(lambda srcs, _s=src: (not srcs) or (_s in srcs))
+        if any(add_vec[idx] != frozen_direct_vec[idx] for idx in target_indices):
+            contributing.append(src)
+            continue
+        sub_vec = _filtered_vec(lambda srcs, _s=src: _s not in srcs)
+        if any(sub_vec[idx] != full_vec[idx] for idx in target_indices):
+            contributing.append(src)
+    return contributing
 
 
 def extract_signal_feature_dict(

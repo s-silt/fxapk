@@ -2305,7 +2305,7 @@ def _build_raw_zip(
         method = int(spec.get("method", zipfile.ZIP_STORED))  # type: ignore[arg-type]
         ext_attr = int(spec.get("external_attr", 0))  # type: ignore[arg-type]
         cd_flags = int(spec.get("cd_flags", flags))  # type: ignore[arg-type]
-        crc = zlib.crc32(payload) & 0xFFFFFFFF
+        crc = int(spec.get("crc_override", zlib.crc32(payload) & 0xFFFFFFFF))  # type: ignore[arg-type]
         comp = zlib.compress(payload)[2:-4] if method == zipfile.ZIP_DEFLATED else payload
         if "offset_override" in spec:
             lh_off = int(spec["offset_override"])  # type: ignore[arg-type]
@@ -2671,6 +2671,36 @@ def test_pr_i1_target_scoped_zip_accepts_unrelated_andresguard_decoys_and_reject
     assert res_anc_dd_overlap["metadata"]["status"] == "failed"
     assert res_anc_dd_overlap["metadata"]["reason"] == "apk_zip_member_overlap"
     assert res_anc_dd_overlap["endpoints"] == []
+
+    # 15) STORED exact ancestor dir with mismatched LFH flags or non-zero CRC MUST fail closed!
+    res_stored_anc_crc = _run_apk(
+        "stored-ancestor-bad-crc.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/", "data": b"", "crc_override": 0x12345678},
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_stored_anc_crc["metadata"]["status"] == "failed"
+    assert res_stored_anc_crc["metadata"]["reason"] in {
+        "apk_zip_crc_mismatch",
+        "archive_local_header_invalid",
+    }
+    assert res_stored_anc_crc["endpoints"] == []
+
+    res_stored_anc_flags = _run_apk(
+        "stored-ancestor-lfh-mismatch.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {"name": b"lib/arm64-v8a/", "data": b"", "flags": 0x800, "cd_flags": 0},
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_stored_anc_flags["metadata"]["status"] == "failed"
+    assert res_stored_anc_flags["metadata"]["reason"] == "archive_local_header_invalid"
+    assert res_stored_anc_flags["endpoints"] == []
 
 
 

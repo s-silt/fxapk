@@ -917,3 +917,47 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
         "derived-native",
     ]
 
+    # Truncated trailing endpoint MUST NOT be retroactively attributed when earlier derived
+    # endpoints already exhausted the 1,024-char endpoint corpus budget during full scoring!
+    truncated_rep = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+        flutter_analysis={"status": "partial", "business_terms": ["无障碍静默劫持"]},
+    )
+    truncated_rep.endpoints = [
+        *[
+            Endpoint(
+                value=f"https://fl-{idx:02d}.flutter-padding-domain.example.test/v1/assets/item",
+                kind="url",
+                evidences=[
+                    Evidence(
+                        source="derived-native",
+                        location=f"lib/arm64-v8a/libapp.so@0x{idx:x}",
+                        scope=EvidenceScope.BATCH_REFERENCE,
+                    )
+                ],
+            )
+            for idx in range(25)
+        ],
+        Endpoint(
+            value="https://late.hermes.example.test/v1/ping?note=无障碍静默劫持",
+            kind="url",
+            evidences=[
+                Evidence(
+                    source="derived-hermes",
+                    location="hermes:assets/index.android.bundle",
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            ],
+        ),
+    ]
+    classify_app(truncated_rep)
+    trunc_cls = truncated_rep.meta["app_classification"]
+    assert trunc_cls["type"] == "远程控制"
+    assert trunc_cls["evidence_sources"] == ["derived-native"]
+    trunc_leads = _classify_leads(truncated_rep)
+    assert len(trunc_leads) == 1
+    assert [ref.source for ref in trunc_leads[0].source_refs] == ["derived-native"]
+
