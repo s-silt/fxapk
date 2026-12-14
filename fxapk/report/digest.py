@@ -223,7 +223,7 @@ def project_offline_model_review(report: dict[str, Any]) -> dict[str, Any]:
     calibrated = classification.get("calibrated") if isinstance(classification, dict) else None
     if (
         isinstance(calibrated, dict)
-        and calibrated.get("advisory_only") is True
+        and isinstance(calibrated.get("advisory_only"), bool)
         and calibrated.get("heuristic_kind") == "weak_offline_calibrated_model"
         and calibrated.get("status") in ("ok", "unavailable")
     ):

@@ -1105,3 +1105,58 @@ def test_cli_link_candidates_surfaces_broad_shared_anchor_cap(tmp_path) -> None:
         (a["family"], a["sample_count"], a["case_count"], a["unrelated_group_count"])
         for a in broad["anchors"]
     } == {("native", 4, 4, 4), ("build", 4, 4, 4)}
+
+
+def test_review_only_pair_preserves_full_intersections_and_verified_native_weights() -> None:
+    """PR-R3: a review-only weak .so on a pair must not wipe out config, sign, build, IOC, or verified .so weights."""
+    weak_so = {"name": "libhermes.so", "sha256": "e" * 64, "size": 1024}
+    verified_so = {"name": "libcorebiz.so", "sha256": _NATIVE_A, "size": 2048}
+    shared_cfg = {"url": "https://cfg.example.test/app.json", "sha256": _CONFIG}
+    entries = [
+        _entry(
+            "rev-1",
+            cases=("case-1",),
+            sign=_SIGN,
+            native=[weak_so, verified_so],
+            builds=[_build("shared-builder")],
+            configs=[shared_cfg],
+            iocs=["https://c2.example.test/api"],
+        ),
+        _entry(
+            "rev-2",
+            cases=("case-2",),
+            sign=_SIGN,
+            native=[weak_so, verified_so],
+            builds=[_build("shared-builder")],
+            configs=[shared_cfg],
+            iocs=["https://c2.example.test/api"],
+        ),
+    ]
+    result = rank_link_candidates(entries, limit=None)
+    assert result["candidates"]
+    cand = result["candidates"][0]
+    families = {item["family"] for item in cand["supporting_evidence"]}
+    assert {"remote_config", "native", "signing", "build", "ioc"} <= families
+    # Valid shared signing cert must NOT be mislabeled as debug-certificate in excluded_evidence.
+    assert not any(
+        ex.get("family") == "signing" and ex.get("reason") == "debug-certificate"
+        for ex in cand["excluded_evidence"]
+    )
+    # Weak/unverified .so stays excluded at weight 0 while verified .so keeps positive weight.
+    assert any(
+        ex.get("family") == "native" and ex.get("value") == "e" * 64 and ex.get("weight") == 0
+        for ex in cand["excluded_evidence"]
+    )
+    native_support = next(item for item in cand["supporting_evidence"] if item["family"] == "native")
+    assert native_support["weight"] > 0
+    assert any(m["value"] == _NATIVE_A for m in native_support["matches"])
+
+    # Direct _score_pair call with review_only_pair=True also keeps all intersections intact.
+    collapsed = collapse_manifest_entries(entries)
+    scored = linkage._score_pair(collapsed[0], collapsed[1], review_only_pair=True)
+    scored_families = {item["family"] for item in scored["supporting_evidence"]}
+    assert {"remote_config", "native", "signing", "build", "ioc"} <= scored_families
+    assert not any(
+        ex.get("family") == "signing" and ex.get("reason") == "debug-certificate"
+        for ex in scored["excluded_evidence"]
+    )

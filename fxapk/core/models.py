@@ -938,6 +938,10 @@ class AnalysisConfig:
     enrich_static_ip_max_targets: int = DEFAULT_ANALYZE_STATIC_IP_MAX_TARGETS
     #: 只生成联网计划与预计调用量，不调用任何富化源。
     enrichment_dry_run: bool = False
+    #: 是否启用深度富化（case_close_only 适配器）：None（自动：authorized-active 或已配深度富化 Key）| True | False。
+    deep_enrich: bool | None = None
+    #: 联网富化阶段范围：all（全阶段，默认）| attribution-only（仅归属阶段）| offline（离线）。
+    enrich_profile: str = "all"
     #: 本地 web supplement 配置路径。实时 CDP 授权只读这份调用方配置。
     web_supplement: str | None = None
     #: 程序化调用可直接传已解析对象。与路径同时出现则拒绝执行。

@@ -141,10 +141,22 @@ def _register_plugins_for(argv: list[str]) -> None:
     """Load only the optional plugin(s) this argv can dispatch to."""
     global _PLUGIN_CLI_STATUS
     try:
-        from fxapk.plugins.registry import plugins_for_argv, register_plugin_clis
+        from fxapk.plugins.registry import (
+            disabled_plugins_from_argv,
+            plugins_for_argv,
+            register_plugin_clis,
+            set_cli_disabled_plugins,
+        )
 
         names = plugins_for_argv(argv, _core_command_names())
-        _PLUGIN_CLI_STATUS = [] if names is not None and not names else register_plugin_clis(app, names)
+        if names is not None and not names:
+            _PLUGIN_CLI_STATUS = []
+            return
+        previous = set_cli_disabled_plugins(disabled_plugins_from_argv(argv))
+        try:
+            _PLUGIN_CLI_STATUS = register_plugin_clis(app, names)
+        finally:
+            set_cli_disabled_plugins(previous)
     except Exception:  # noqa: BLE001 - plugin failure stays optional
         logger.exception("[plugins] CLI registration failed")
         _PLUGIN_CLI_STATUS = []
@@ -235,6 +247,7 @@ def _version_verbose_callback(value: bool) -> None:
 
 @app.callback()
 def _main(
+    ctx: typer.Context,
     version: bool = typer.Option(  # noqa: ARG001 - eager callback 内即退出，形参仅供 typer 注册
         False,
         "--version",
@@ -249,8 +262,29 @@ def _main(
         callback=_version_verbose_callback,
         is_eager=True,
     ),
+    disable_rea: bool = typer.Option(
+        False,
+        "--disable-rea",
+        help="本次调用显式禁用 fxapk-rea 可选插件（不导入其运行时）。",
+    ),
+    disable_ebpf: bool = typer.Option(
+        False,
+        "--disable-ebpf",
+        help="本次调用显式禁用 fxapk-ebpf 可选插件（不导入其运行时）。",
+    ),
 ) -> None:
-    """涉诈 APK 调证分析 CLI。"""
+    """应用分析 CLI。"""
+    if disable_rea or disable_ebpf:
+        from fxapk.plugins.registry import get_cli_disabled_plugins, set_cli_disabled_plugins
+
+        previous = get_cli_disabled_plugins()
+        merged = set(previous)
+        if disable_rea:
+            merged.add("rea")
+        if disable_ebpf:
+            merged.add("ebpf")
+        set_cli_disabled_plugins(merged)
+        ctx.call_on_close(lambda: set_cli_disabled_plugins(previous))
 
 
 def _adb_owned_at_start() -> bool:
@@ -477,6 +511,11 @@ def analyze(
         "--enrichment-dry-run",
         help="只生成联网富化计划和预计供应商调用量，不调用任何富化源。",
     ),
+    deep_enrich: bool | None = typer.Option(
+        None,
+        "--deep-enrich/--no-deep-enrich",
+        help="是否启用深度富化源（case_close_only 适配器）；默认在 authorized-active 或配置显式深度富化 Key 时自动启用。",
+    ),
     web_supplement: str | None = typer.Option(
         None,
         "--web-supplement",
@@ -580,6 +619,7 @@ def analyze(
             enrich_max_targets=enrich_max_targets,
             enrich_static_ip_max_targets=enrich_static_ip_max_targets,
             enrichment_dry_run=enrichment_dry_run,
+            deep_enrich=deep_enrich,
             web_supplement=static_web,
             flutter=flutter,
             flutter_toolchain=flutter_toolchain,
@@ -1484,6 +1524,11 @@ def auto(
         "--mode",
         help=_NETWORK_MODE_HELP,
     ),
+    deep_enrich: bool | None = typer.Option(
+        None,
+        "--deep-enrich/--no-deep-enrich",
+        help="是否在静态分析阶段启用深度富化源（case_close_only 适配器）；默认在 authorized-active 或配置显式深度富化 Key 时自动启用。",
+    ),
     web_supplement: str | None = typer.Option(
         None,
         "--web-supplement",
@@ -1558,6 +1603,7 @@ def auto(
             three_rounds=three_rounds,
             formats=formats,
             mode=mode,
+            deep_enrich=deep_enrich,
             repackage=repackage,
             strict_case=strict_case,
             on_progress=lambda m: typer.echo(f"... {m}"),
@@ -2481,7 +2527,7 @@ def _merge_config_probe_into_report(report_json_path: str, result: object) -> tu
         #   样本判为正版重打包时，配置服务器下发的域名/IP 属**被仿冒的正版厂商**，必须机制化
         #   降到「待核」——advice 的最高档是文书套打 / ioc --only-investigate / HTML 红标 /
         #   closure 的共同闸门，而本函数正是把 Lead 新接进这些出口的地方。
-        quarantined = apply_repack_quarantine(new_leads, meta)
+        quarantined = apply_repack_quarantine(new_leads, meta, endpoints=fresh)
         if quarantined:
             # 并入而非覆盖：目标报告多半已带静态侧的隔离记录，整块覆盖会把那批 values 抹掉
             # ——而它们是闭环兜底门放行时查的凭据。
@@ -3065,7 +3111,8 @@ def main() -> None:
     import sys
 
     argv = sys.argv[1:]
-    if not (argv[:1] in (["leak-scan"], ["ui"]) or argv in (["--version"], ["--help"])):
+    filtered_argv = [arg for arg in argv if arg not in ("--disable-rea", "--disable-ebpf")]
+    if not (filtered_argv[:1] in (["leak-scan"], ["ui"]) or filtered_argv in (["--version"], ["--help"])):
         load_dotenv()
     _register_plugins_for(argv)
     app()

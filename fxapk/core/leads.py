@@ -7,13 +7,15 @@ Lead、按类别补默认研判 advice、并把境外被动富化信号聚合成
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import ipaddress
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
+from urllib.parse import urlsplit
 
 from fxapk.core import appframework, exposure, forensic, infra
 from fxapk.core.attribution import classify_network, tenant_distribution_edge
@@ -859,8 +861,530 @@ _REPACK_QUARANTINE_NOTE = (
     "按疑似正版资产隔离（建议调证→待核）；差分确认属注入后可人工恢复"
 )
 
+_REPACK_SDK_PREFIXES: tuple[str, ...] = (
+    "android.",
+    "androidx.",
+    "java.",
+    "javax.",
+    "kotlin.",
+    "kotlinx.",
+    "dalvik.",
+    "com.android.",
+    "com.google.",
+    "com.firebase.",
+    "com.crashlytics.",
+    "com.facebook.",
+    "com.tencent.",
+    "com.tencentcloudapi.",
+    "com.trtc.",
+    "com.qq.",
+    "com.alipay.",
+    "com.alibaba.",
+    "com.aliyun.",
+    "com.taobao.",
+    "com.umeng.",
+    "com.huawei.",
+    "com.honor.",
+    "com.xiaomi.",
+    "com.heytap.",
+    "com.oppo.",
+    "com.coloros.",
+    "com.vivo.",
+    "com.meizu.",
+    "com.samsung.",
+    "com.bytedance.",
+    "com.pangle.",
+    "com.ss.android.",
+    "com.volcengine.",
+    "com.baidu.",
+    "com.amap.",
+    "com.autonavi.",
+    "com.squareup.",
+    "com.bumptech.",
+    "com.appsflyer.",  # leak-scan: allow public third-party SDK prefix
+    "com.adjust.",
+    "io.sentry.",
+    "com.amazonaws.",
+    "com.microsoft.",
+    "com.sina.",
+    "com.weibo.",
+    "com.netease.",
+    "com.kuaishou.",
+    "com.kwad.",
+    "com.meituan.",
+    "com.jd.",
+    "com.pdd.",
+    "com.xunmeng.",
+    "com.igexin.",
+    "com.getui.",
+    "cn.jpush.",
+    "cn.jiguang.",
+    "com.mob.",
+    "com.sharesdk.",
+    "com.geetest.",
+    "com.shumei.",
+    "com.ishumei.",
+    "com.talkingdata.",
+    "com.sensorsdata.",
+    "com.growingio.",
+    "com.qiniu.",
+    "com.qcloud.",
+    "io.agora.",
+    "com.agora.",
+    "com.zego.",
+    "im.zego.",
+    "io.rong.",
+    "com.hyphenate.",
+    "com.easemob.",
+    "io.flutter.",
+    "io.reactivex.",
+    "io.card.",
+    "org.opencv.",
+    "org.webrtc.",
+    "net.sqlcipher.",
+    "org.bouncycastle.",
+    "org.greenrobot.",
+    "org.jetbrains.",
+    "okhttp3.",
+    "okio.",
+    "retrofit2.",
+    "retrofit.",
+    "rx.",
+    "dagger.",
+    "butterknife.",
+    "timber.",
+    "com.airbnb.",
+    "com.fasterxml.",
+    "com.github.",
+    "com.jakewharton.",
+    "com.drakeet.",
+    "com.blankj.",
+    "com.unity3d.",
+    "com.flurry.",
+    "com.ironsource.",
+    "com.applovin.",
+    "com.vungle.",
+    "com.chartboost.",
+    "com.mbridge.",
+    "com.anythink.",
+    "com.sigmob.",
+    "com.stripe.",
+    "com.paypal.",
+    "com.braintreepayments.",
+    "com.twilio.",
+    "com.branch.",
+    "com.mixpanel.",
+    "com.amplitude.",
+    "com.segment.",
+    "com.onesignal.",
+    "com.braze.",
+    "com.zendesk.",
+    "com.intercom.",
+    "com.datadog.",
+    "com.newrelic.",
+    "com.bugsnag.",
+    "com.instabug.",
+    "com.mapbox.",
+    "com.iflytek.",
+    "com.megvii.",
+    "com.sensetime.",
+    "com.sun.",
+    "com.ibm.",
+    "com.oracle.",
+    "com.apple.",
+    "com.mozilla.",
+    "org.apache.",
+    "org.json.",
+    "org.slf4j.",
+    "org.chromium.",
+)
 
-def apply_repack_quarantine(leads: list[Lead], meta: dict) -> list[str]:
+
+@functools.lru_cache(maxsize=1)
+def _all_repack_sdk_prefixes() -> tuple[str, ...]:
+    """Union built-in stock/library prefixes with all ``dex_prefixes`` in ``sdks.yaml``."""
+    prefixes: set[str] = set(_REPACK_SDK_PREFIXES)
+    try:
+        from fxapk.core.registry import load_rules
+
+        data = load_rules("sdks")
+    except Exception:
+        data = None
+    if isinstance(data, Mapping):
+        raw_sdks = data.get("sdks")
+        if isinstance(raw_sdks, list):
+            for entry in raw_sdks:
+                if not isinstance(entry, Mapping):
+                    continue
+                for raw_pfx in entry.get("dex_prefixes") or ():
+                    if not isinstance(raw_pfx, str):
+                        continue
+                    norm = raw_pfx.strip().lstrip("L").rstrip(";").replace("/", ".").strip(".").lower()
+                    if "." in norm:
+                        prefixes.add(f"{norm}.")
+    return tuple(sorted(prefixes))
+
+_REPACK_CIPHER_DECODE_TOKENS: tuple[str, ...] = (
+    "aes",
+    "des",
+    "3des",
+    "rc4",
+    "xor",
+    "chacha",
+    "rsa",
+    "sm4",
+    "decrypt",
+    "cipher",
+)
+
+_REPACK_CDN_ORG_TOKENS: tuple[str, ...] = (
+    "cloudflare",
+    "akamai",
+    "fastly",
+    "cloudfront",
+    "cdn",
+    "wangsu",
+    "chinanetcenter",
+    "alibaba",
+    "aliyun",
+    "tencent",
+    "amazon",
+    "aws",
+    "google",
+    "microsoft",
+    "azure",
+)
+
+_REPACK_IMPLANT_C2_PATHS: tuple[str, ...] = (
+    "/rat/cmd",
+    "/rat/heartbeat",
+    "/rat/exec",
+    "/rat/ping",
+    "/accessibility/inject",
+    "/accessibility/hijack",
+    "/hook/sms",
+    "/sms/exfil",
+    "/sms/upload",
+    "/sms/forward",
+    "/implant/",
+    "/bot/checkin",
+)
+
+_REPACK_IMPLANT_ROLES: frozenset[str] = frozenset({"implant_c2", "trojan_c2", "c2"})
+
+
+def _normalize_java_location(location: str) -> str:
+    raw = str(location or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("L") and ";" in raw:
+        raw = raw[1:].split(";", 1)[0]
+    raw = raw.replace("/", ".").replace(":", ".").strip(".")
+    return raw.lower()
+
+
+def _host_brand_tokens(meta: Mapping[str, Any] | None) -> set[str]:
+    if not isinstance(meta, Mapping):
+        return set()
+    tokens: set[str] = set()
+    generic = {"com", "net", "org", "cn", "io", "app", "android", "mobile", "client", "wallet", "official", "example", "test"}
+    rid = meta.get("repack_identity")
+    candidates: list[str] = []
+    if isinstance(rid, Mapping):
+        for key in ("host_package", "host_package_prefix", "matched_brand", "brand"):
+            val = rid.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip().lower())
+    pkg = meta.get("package_name")
+    if isinstance(pkg, str) and pkg.strip():
+        candidates.append(pkg.strip().lower())
+    for item in candidates:
+        for seg in re.split(r"[._\-/]+", item):
+            if len(seg) >= 3 and seg not in generic:
+                tokens.add(seg)
+    return tokens
+
+
+def _isolated_non_brand_prefixes(meta: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(meta, Mapping):
+        return []
+    rid = meta.get("repack_identity")
+    if not isinstance(rid, Mapping):
+        return []
+    status = rid.get("prefix_isolation_status")
+    if isinstance(status, str) and status.startswith("unavailable"):
+        return []
+    raw_candidates = rid.get("isolated_package_prefix_candidates")
+    if not isinstance(raw_candidates, list):
+        return []
+    brand_tokens = _host_brand_tokens(meta)
+    sdk_prefixes = _all_repack_sdk_prefixes()
+    prefixes: list[str] = []
+    for item in raw_candidates:
+        if isinstance(item, str):
+            pref = item.strip().lower().strip(".")
+        elif isinstance(item, Mapping):
+            raw_pref = item.get("prefix") or item.get("package_prefix")
+            pref = raw_pref.strip().lower().strip(".") if isinstance(raw_pref, str) else ""
+        else:
+            pref = ""
+        if not pref or "." not in pref:
+            continue
+        pref_dot = f"{pref}."
+        if any(pref_dot.startswith(sdk) for sdk in sdk_prefixes):
+            continue
+        parts = set(pref.split("."))
+        if brand_tokens and (parts & brand_tokens):
+            continue
+        prefixes.append(pref)
+    return prefixes
+
+
+def _is_direct_repack_ref(ev: Evidence) -> bool:
+    if not isinstance(ev, Evidence):
+        return False
+    source = str(ev.source or "").strip().casefold()
+    if source in _UNVERIFIED_DERIVED_SOURCES or source == _EXTERNAL_WEB_SOURCE or source == "sdk":
+        return False
+    return ev.scope is EvidenceScope.CASE_EVIDENCE
+
+
+def _host_matches_brand(host: str, brand_tokens: set[str]) -> bool:
+    if not brand_tokens or not host:
+        return False
+    labels = set(re.split(r"[.\-]+", host.lower()))
+    return bool(labels & brand_tokens)
+
+
+def _decode_chain_is_encrypted(chain: object) -> bool:
+    if not isinstance(chain, (list, tuple)):
+        return False
+    for step in chain:
+        if not isinstance(step, str):
+            continue
+        low = step.strip().lower()
+        if any(tok in low for tok in _REPACK_CIPHER_DECODE_TOKENS):
+            return True
+    return False
+
+
+def _endpoint_is_cdn_or_cloud(ep: Endpoint) -> bool:
+    enrichment = ep.enrichment if isinstance(ep.enrichment, Mapping) else {}
+    att = enrichment.get("attribution")
+    if isinstance(att, Mapping):
+        for ip_row in (att.get("ips") or []):
+            if not isinstance(ip_row, Mapping):
+                continue
+            if ip_row.get("edge_provider") or ip_row.get("is_cdn") or ip_row.get("cdn_provider"):
+                return True
+            text = " ".join(
+                str(ip_row.get(field) or "")
+                for field in ("org", "as_name", "holder", "isp", "asn_holder", "provider")
+            ).lower()
+            if any(tok in text for tok in _REPACK_CDN_ORG_TOKENS):
+                return True
+    for key in ("asn", "ipinfo", "whois", "cymru", "ripestat_bgp"):
+        blob = enrichment.get(key)
+        if not isinstance(blob, Mapping):
+            continue
+        text = " ".join(
+            str(blob.get(field) or "")
+            for field in ("org", "as_name", "holder", "isp", "asn_holder", "registrant")
+        ).lower()
+        if any(tok in text for tok in _REPACK_CDN_ORG_TOKENS):
+            return True
+    return False
+
+
+def _endpoint_has_verified_non_cdn_asn(ep: Endpoint) -> bool:
+    """Return True ONLY when verified positive ASN/org enrichment confirms non-CDN/non-cloud hosting."""
+    enrichment = ep.enrichment if isinstance(ep.enrichment, Mapping) else {}
+    if not enrichment or _endpoint_is_cdn_or_cloud(ep):
+        return False
+    for provider in ("asn", "ipinfo", "whois", "cymru", "ripestat_bgp"):
+        blob = provider_payload_if_hit(enrichment, provider)
+        if not isinstance(blob, Mapping):
+            continue
+        if any(
+            str(blob.get(field) or "").strip()
+            for field in ("asn", "org", "as_name", "holder", "isp", "asn_holder", "registrant")
+        ):
+            return True
+    att = enrichment.get("attribution")
+    if isinstance(att, Mapping):
+        for ip_row in (att.get("ips") or []):
+            if not isinstance(ip_row, Mapping):
+                continue
+            if ip_row.get("edge_provider") or ip_row.get("is_cdn") or ip_row.get("cdn_provider"):
+                return False
+            if any(
+                str(ip_row.get(field) or "").strip()
+                for field in ("asn", "org", "as_name", "holder", "isp", "asn_holder")
+            ):
+                return True
+    return False
+
+
+def is_independent_repack_c2_lead(
+    lead: Lead,
+    meta: Mapping[str, Any] | None,
+    endpoints: Iterable[Endpoint] | None = None,
+) -> bool:
+    """Return True ONLY when a repack sample's network lead shows positive independent C2/implant specificity.
+
+    Inherited stock/vendor/SDK/baseline domains (such as ``api.legit-vendor.example.com``) MUST return False
+    so repack quarantine downgrades them to ``待核``.
+    """
+    if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP):
+        return False
+    value = str(lead.value or "").strip()
+    if not value:
+        return False
+    value_low = value.lower()
+    bare_value = infra._strip_port_suffix(value_low)
+
+    if lead.category is LeadCategory.DOMAIN:
+        if infra.classify_domain(bare_value)[0] != infra.ADVICE_INVESTIGATE:
+            return False
+    else:
+        if infra.classify_ip(bare_value)[0] == infra.ADVICE_SKIP:
+            return False
+
+    ep_list = list(endpoints) if endpoints is not None else []
+    matched_host_eps: list[Endpoint] = []
+    matched_url_eps: list[Endpoint] = []
+    for ep in ep_list:
+        if not isinstance(ep, Endpoint) or not ep.value:
+            continue
+        ep_direct_evs = [ev for ev in (ep.evidences or []) if _is_direct_repack_ref(ev)]
+        ep_val_low = ep.value.strip().lower()
+        if ep.kind == lead.category.value.lower() and (
+            ep_val_low == value_low or infra._strip_port_suffix(ep_val_low) == bare_value
+        ):
+            matched_host_eps.append(ep)
+        elif ep.kind == "url" and ep_direct_evs:
+            try:
+                host = (urlsplit(ep.value).hostname or "").lower()
+            except ValueError:
+                host = ""
+            if host and host == bare_value:
+                matched_url_eps.append(ep)
+
+    direct_refs: list[Evidence] = []
+    for ev in (lead.source_refs or []):
+        if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
+            direct_refs.append(ev)
+    for ep in (*matched_host_eps, *matched_url_eps):
+        for ev in (ep.evidences or []):
+            if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
+                direct_refs.append(ev)
+
+    if not direct_refs:
+        return False
+
+    brand_tokens = _host_brand_tokens(meta)
+
+    # 1) Explicit implant-attributed provenance on an admitted direct CASE_EVIDENCE ref.
+    for ev in direct_refs:
+        prov = ev.provenance
+        if isinstance(prov, Mapping) and prov.get("implant_attributed") is True:
+            return True
+
+    # 2) RD8 isolated divergent non-brand/non-SDK package prefix matching evidence location.
+    isolated_prefixes = _isolated_non_brand_prefixes(meta)
+    if isolated_prefixes and direct_refs:
+        for ev in direct_refs:
+            norm_loc = _normalize_java_location(ev.location)
+            if not norm_loc:
+                continue
+            for pref in isolated_prefixes:
+                if norm_loc == pref or norm_loc.startswith(f"{pref}."):
+                    return True
+
+    # 3) Decoded encrypted remote-config or runtime-decrypted non-infra host unrelated to brand.
+    if not _host_matches_brand(bare_value, brand_tokens):
+        for ev in direct_refs:
+            src = str(ev.source or "").strip().casefold()
+            if src == "runtime-decrypted":
+                return True
+            if src == "remote-config" and isinstance(ev.provenance, Mapping):
+                if _decode_chain_is_encrypted(ev.provenance.get("decode_chain")):
+                    return True
+        if isinstance(meta, Mapping):
+            artifacts = meta.get("remote_config_artifacts")
+            if isinstance(artifacts, list):
+                for art in artifacts:
+                    if not isinstance(art, Mapping):
+                        continue
+                    if not _decode_chain_is_encrypted(art.get("decode_chain")):
+                        continue
+                    found_hosts = {
+                        str(h).strip().lower()
+                        for field in ("domains", "ips")
+                        for h in (art.get(field) or [])
+                        if isinstance(h, str)
+                    }
+                    if bare_value in found_hosts or value_low in found_hosts:
+                        return True
+
+    # 4) Raw non-private non-CDN public IP C2: fail closed unless observed at runtime
+    #    (OBSERVED_CONTACT_SOURCES) AND backed by verified non-CDN/non-cloud ASN enrichment.
+    if lead.category is LeadCategory.IP:
+        try:
+            addr = ipaddress.ip_address(bare_value)
+        except ValueError:
+            addr = None
+        observed_runtime = any(
+            str(ev.source or "").strip().casefold() in OBSERVED_CONTACT_SOURCES
+            for ev in direct_refs
+        )
+        admitted_host_eps = [
+            ep
+            for ep in matched_host_eps
+            if not ep.evidences or any(_is_direct_repack_ref(ev) for ev in ep.evidences)
+        ]
+        if (
+            addr is not None
+            and addr.is_global
+            and observed_runtime
+            and not infra.is_public_dns_resolver(bare_value)
+            and not infra.is_authoritative_dns_host(bare_value)
+            and not infra.is_low_octet_ipv4(bare_value)
+            and admitted_host_eps
+            and not any(_endpoint_is_cdn_or_cloud(ep) for ep in admitted_host_eps)
+            and any(_endpoint_has_verified_non_cdn_asn(ep) for ep in admitted_host_eps)
+        ):
+            return True
+
+    # 5) Explicit implant/trojan C2 path or role unrelated to host brand (admitted direct evidence only).
+    if not _host_matches_brand(bare_value, brand_tokens):
+        for ep in matched_url_eps:
+            try:
+                path = (urlsplit(ep.value).path or "").lower()
+            except ValueError:
+                path = ""
+            if any(tok in path for tok in _REPACK_IMPLANT_C2_PATHS):
+                return True
+        for ep in (*matched_host_eps, *matched_url_eps):
+            if not any(_is_direct_repack_ref(ev) for ev in (ep.evidences or [])):
+                continue
+            enrichment = ep.enrichment if isinstance(ep.enrichment, Mapping) else {}
+            role = str(enrichment.get("role") or "").strip().lower()
+            if role in _REPACK_IMPLANT_ROLES:
+                return True
+        for ev in direct_refs:
+            snippet_low = str(ev.snippet or "").lower()
+            if any(tok in snippet_low for tok in _REPACK_IMPLANT_C2_PATHS):
+                return True
+
+    return False
+
+
+def apply_repack_quarantine(
+    leads: list[Lead],
+    meta: dict,
+    endpoints: Iterable[Endpoint] | None = None,
+) -> list[str]:
     """样本判为「正版重打包」时，把其网络端点从调证出口隔离。返回被隔离的值。
 
     **为什么必须机制化，而不能只发一条警告**：自研马甲包与正版重打包件的接口 / 域名
@@ -870,25 +1394,12 @@ def apply_repack_quarantine(leads: list[Lead], meta: dict) -> list[str]:
     自动生成的调证函草稿里，全靠人工在几十条 finding 中读到一条 MEDIUM 警告才能拦下。
     实测发生过同型错误：正版钱包的 156 条接口被整体错归为团伙资产。
 
-    **为什么是降档而不是删除**：重打包件里**确实可能**被注入了真的 C2，只是无法只凭本包
-    区分「原厂自带」与「注入」——那需要与官方同版本包做差分。删掉会漏掉真注入的；
-    留在「建议调证」会误伤正版厂商。故降为「待核」并写明理由，把判断交还给人，
-    人工差分核实后可改回。同理**绝不降到「无需调证」**——那等于替人下了"与本案无关"的结论。
+    **选择性放行**：若某条线索满足 :func:`is_independent_repack_c2_lead`（明确的独立植入/C2 特征，
+    如 ``implant_attributed`` 溯源、RD8 隔离分叉包前缀、加密远控配置解密或非 CDN 裸公网 IP 等），
+    则豁免重打包隔离，保留 ``建议调证``；其余继承自原厂/SDK/基线的域名一律降为 ``待核``。
 
     幂等：:func:`models.apply_downgrade` 对同一来源 id 只更新说明并返回 ``False``，故运行时
     回灌路径重复调用安全，返回值里也不会出现重复。
-
-    ★判的是 :attr:`Lead.base_advice`（判据链结论）而**不是**当前 ``advice``：一条 base 为最高档
-      （``ADVICE_INVESTIGATE``）、但已被来源档或伪装 SNI 压成待核的线索，照样要记上本条抑制。
-      旧写法看当前档位、发现已是待核就跳过，于是这条线索的账上没有重打包这一笔——将来撤销那条
-      来源时，档位就会错误地弹回最高档，被仿冒厂商的域名重新走进出口。那正是本机制要防的。
-      代价是审计块 ``repack_quarantine.values`` 会比旧版大，但它记的本就是「被本机制压过的值」，
-      语义一致。
-
-    ★不再压 ``confidence``、也不再把理由拼进 ``notes``：前者是证据强度（隔离撤销后证据并不会
-      因此变强或变弱，把各自的 HIGH/MEDIUM 一把塌缩成 LOW 是不可逆的信息销毁），后者混进
-      notes 就没法在撤销时精确删掉自己那句（见 :attr:`models.Lead.downgrades` 注释）。理由现在
-      存进 downgrades 的值里。
     """
     rid = meta.get("repack_identity") if isinstance(meta, dict) else None
     if not (isinstance(rid, dict) and rid.get("verdict") == _VERDICT_REPACK_SUSPECTED):
@@ -897,6 +1408,7 @@ def apply_repack_quarantine(leads: list[Lead], meta: dict) -> list[str]:
     # 而重跑是常态，等于人工恢复永远白做。墓碑按 (类别, 值, 来源) 精确匹配：同一条线索被别的
     # 来源压着的部分不受影响。
     restored = restore_index(meta if isinstance(meta, dict) else None)
+    ep_cache = list(endpoints) if endpoints is not None else None
     quarantined: list[str] = []
     for lead in leads:
         if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP):
@@ -905,6 +1417,8 @@ def apply_repack_quarantine(leads: list[Lead], meta: dict) -> list[str]:
         if base != infra.ADVICE_INVESTIGATE:
             continue
         if is_restored(restored, lead.category.value, lead.value, DOWNGRADE_REPACK_IDENTITY):
+            continue
+        if is_independent_repack_c2_lead(lead, meta, ep_cache):
             continue
         if apply_downgrade(lead, DOWNGRADE_REPACK_IDENTITY, _REPACK_QUARANTINE_NOTE):
             quarantined.append(lead.value)

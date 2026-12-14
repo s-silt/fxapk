@@ -73,9 +73,18 @@ def healthy_load():
     api_ver = "999" if mode == "bad_api_version" else PLUGIN_API_VERSION
     return lambda: SimpleNamespace(name="flutter", api_version=api_ver, register_cli=healthy_register)
 
+def rea_register(app: typer.Typer) -> None:
+    sub = typer.Typer()
+    @sub.command("probe")
+    def _probe() -> None:
+        typer.echo("rea-probe-ok")
+    app.add_typer(sub, name="rea")
+
 def rea_load():
     calls["rea_load"] += 1
-    raise AssertionError("rea entry point must not load without FXAPK_ENABLE_REA=1")
+    if "--disable-rea" in cli_args or mode == "rea_disabled":
+        raise AssertionError("rea entry point must not load when disabled")
+    return lambda: SimpleNamespace(name="rea", api_version=PLUGIN_API_VERSION, register_cli=rea_register)
 
 entries = [
     SimpleNamespace(
@@ -118,22 +127,36 @@ try:
 except SystemExit as exc:
     exit_code = 0 if exc.code is None else int(exc.code)
 
-scope = "none" if cli_args == ["--version"] else "flutter" if cli_args[:1] == ["flutter"] else "all"
+filtered_args = [arg for arg in cli_args if arg not in ("--disable-rea", "--disable-ebpf")]
+scope = (
+    "none"
+    if filtered_args == ["--version"]
+    else "flutter"
+    if filtered_args[:1] == ["flutter"]
+    else "rea"
+    if filtered_args[:1] == ["rea"]
+    else "all"
+)
 assert ("fxapk.plugins" in selected_groups) == (scope != "none")
 assert not blocked_http
 assert "requests" not in sys.modules
 assert "fxapk.config.fetch" not in sys.modules
 statuses = cli._PLUGIN_CLI_STATUS
 assert MARKER not in json.dumps(statuses)
+rea_off = "--disable-rea" in cli_args or mode == "rea_disabled"
 expected = []
-if scope != "none":
+if scope in ("flutter", "all"):
     expected.append({
         "name": "flutter",
         "status": "unavailable" if mode == "bad_api_version" else "ok",
         "reason": "ValueError" if mode == "bad_api_version" else "",
     })
-if scope == "all":
-    expected.append({"name": "rea", "status": "disabled", "reason": "rea_opt_in_required"})
+if scope in ("rea", "all"):
+    expected.append(
+        {"name": "rea", "status": "disabled", "reason": "rea_disabled"}
+        if rea_off
+        else {"name": "rea", "status": "ok", "reason": ""}
+    )
 broken = scope == "all" and failure != "absent"
 if broken:
     reason = "ModuleNotFoundError" if failure.endswith("_dependency") else "RuntimeError"
@@ -143,15 +166,21 @@ assert calls == {
     "broken_load": int(broken),
     "broken_factory": int(broken and failure != "load_dependency"),
     "broken_register": int(broken and failure == "register_failure"),
-    "healthy_register": int(scope != "none" and mode != "bad_api_version"),
-    "smoke_ran": int(mode == "healthy_registered" and cli_args[:2] == ["flutter", "smoke"]),
-    "rea_load": 0,
+    "healthy_register": int(scope in ("flutter", "all") and mode != "bad_api_version"),
+    "smoke_ran": int(mode == "healthy_registered" and filtered_args[:2] == ["flutter", "smoke"]),
+    "rea_load": int(scope in ("rea", "all") and not rea_off),
 }
 raise SystemExit(exit_code)
 '''
 
 
-def _run_cli_subprocess(tmp_path: Path, mode: str, failure: str, cli_args: list[str]) -> subprocess.CompletedProcess[str]:
+def _run_cli_subprocess(
+    tmp_path: Path,
+    mode: str,
+    failure: str,
+    cli_args: list[str],
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = {k: v for k in _RUNTIME_ENV_KEYS if (v := os.environ.get(k)) is not None}
     for key in ("HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"):
         env[key] = str(tmp_path)
@@ -160,6 +189,8 @@ def _run_cli_subprocess(tmp_path: Path, mode: str, failure: str, cli_args: list[
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONIOENCODING"] = "utf-8:strict"
     env["NO_COLOR"] = "1"
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [sys.executable, "-B", "-c", _SCRIPT, mode, failure, *cli_args],
         cwd=tmp_path, env=env, input="", capture_output=True, text=True, encoding="utf-8", timeout=30,
@@ -195,3 +226,20 @@ def test_negative_controls_reject_observe_only_or_incompatible_registration(tmp_
     assert "AssertionError" not in result.stderr
     assert result.stdout == ""
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("cli_args", "extra_env"),
+    [
+        (["--disable-rea", "rea", "--help"], None),
+        (["rea", "--help"], {"FXAPK_DISABLE_REA": "1"}),
+        (["rea", "--help"], {"FXAPK_ENABLE_REA": "0"}),
+    ],
+)
+def test_rea_explicit_opt_out_skips_import_and_exits_2(
+    tmp_path: Path, cli_args: list[str], extra_env: dict[str, str] | None
+) -> None:
+    result = _run_cli_subprocess(tmp_path, "rea_disabled", "absent", cli_args, extra_env=extra_env)
+    assert result.returncode == 2, result.stderr
+    assert "No such command 'rea'" in result.stderr
+    assert "AssertionError" not in result.stderr

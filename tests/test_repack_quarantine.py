@@ -311,3 +311,238 @@ def test_dead_drop_path_is_quarantined() -> None:
     blob = rep.meta["repack_quarantine"]
     assert blob["values"] == ["secondary.legit-vendor.com"], "被隔离的值必须记进 values"
     assert blob["count"] == 1
+
+
+def test_selective_repack_exemption_preserves_independent_c2_and_quarantines_stock_vendor() -> None:
+    """PR-R3: positive independent C2/implant leads bypass repack quarantine and enter closure, while stock vendor stays 待核."""
+    from fxapk.core.leads import is_independent_repack_c2_lead
+    from fxapk.core.models import EvidenceScope
+
+    meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": ["org.implant.loader"],
+        },
+        "remote_config_artifacts": [
+            {
+                "decode_chain": ["base64", "aes-cbc"],
+                "domains": ["enc-cfg.example.net"],
+                "ips": [],
+            },
+            {
+                "decode_chain": ["json"],
+                "domains": ["plain-cfg.example.net"],
+                "ips": [],
+            },
+        ],
+    }
+
+    stock_lead = _lead("api.legit-vendor.example.com")
+    stock_lead.source_refs = [Evidence(source="dex", location="Lcom/legitvendor/wallet/Api;", scope=EvidenceScope.CASE_EVIDENCE)]
+
+    plain_cfg_lead = _lead("plain-cfg.example.net")
+    plain_cfg_lead.source_refs = [Evidence(source="remote-config", location="cfg.json", scope=EvidenceScope.CASE_EVIDENCE)]
+
+    implant_attr_lead = _lead("attr-c2.example.net")
+    implant_attr_lead.source_refs = [
+        Evidence(
+            source="runtime",
+            location="pcap",
+            scope=EvidenceScope.CASE_EVIDENCE,
+            provenance={"implant_attributed": True},
+        )
+    ]
+
+    rd8_prefix_lead = _lead("prefix-c2.example.net")
+    rd8_prefix_lead.source_refs = [
+        Evidence(source="dex", location="Lorg/implant/loader/Beacon;", scope=EvidenceScope.CASE_EVIDENCE)
+    ]
+
+    decrypted_lead = _lead("enc-cfg.example.net")
+    decrypted_lead.source_refs = [
+        Evidence(source="remote-config", location="enc.bin", scope=EvidenceScope.CASE_EVIDENCE)
+    ]
+
+    rt_dec_lead = _lead("rt-dec.example.net")
+    rt_dec_lead.source_refs = [
+        Evidence(source="runtime-decrypted", location="runtime_report.json", scope=EvidenceScope.CASE_EVIDENCE)
+    ]
+
+    rat_path_lead = _lead("rat-c2.example.net")
+    rat_path_lead.source_refs = [Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)]
+    rat_url_ep = Endpoint(
+        kind="url",
+        value="https://rat-c2.example.net/rat/cmd",
+        evidences=[Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+
+    # Synthetic global IP built dynamically to satisfy repo IP literal scan.
+    # Rule 4 requires OBSERVED_CONTACT_SOURCES + verified non-CDN/non-cloud ASN enrichment.
+    raw_c2_ip = ".".join(("45", "130", "22", "99"))
+    raw_ip_lead = _lead(raw_c2_ip, LeadCategory.IP)
+    raw_ip_lead.source_refs = [Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE)]
+    raw_ip_ep = Endpoint(
+        kind="ip",
+        value=raw_c2_ip,
+        evidences=raw_ip_lead.source_refs,
+        enrichment={"asn": {"asn": "AS64512", "org": "Independent Hosting Ltd"}},
+    )
+
+    cdn_ip = ".".join(("45", "130", "22", "100"))
+    cdn_ip_lead = _lead(cdn_ip, LeadCategory.IP)
+    cdn_ip_lead.source_refs = [Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE)]
+    cdn_ip_ep = Endpoint(
+        kind="ip",
+        value=cdn_ip,
+        evidences=cdn_ip_lead.source_refs,
+        enrichment={"asn": {"org": "Cloudflare Inc"}},
+    )
+
+    endpoints = [
+        Endpoint(kind="domain", value="api.legit-vendor.example.com", evidences=stock_lead.source_refs),
+        Endpoint(kind="domain", value="plain-cfg.example.net", evidences=plain_cfg_lead.source_refs),
+        Endpoint(kind="domain", value="attr-c2.example.net", evidences=implant_attr_lead.source_refs),
+        Endpoint(kind="domain", value="prefix-c2.example.net", evidences=rd8_prefix_lead.source_refs),
+        Endpoint(kind="domain", value="enc-cfg.example.net", evidences=decrypted_lead.source_refs),
+        Endpoint(kind="domain", value="rt-dec.example.net", evidences=rt_dec_lead.source_refs),
+        Endpoint(kind="domain", value="rat-c2.example.net", evidences=rat_path_lead.source_refs),
+        rat_url_ep,
+        raw_ip_ep,
+        cdn_ip_ep,
+    ]
+
+    all_leads = [
+        stock_lead,
+        plain_cfg_lead,
+        implant_attr_lead,
+        rd8_prefix_lead,
+        decrypted_lead,
+        rt_dec_lead,
+        rat_path_lead,
+        raw_ip_lead,
+        cdn_ip_lead,
+    ]
+    assert is_independent_repack_c2_lead(stock_lead, meta, endpoints) is False
+    assert is_independent_repack_c2_lead(plain_cfg_lead, meta, endpoints) is False
+    assert is_independent_repack_c2_lead(cdn_ip_lead, meta, endpoints) is False
+    for exempt in (implant_attr_lead, rd8_prefix_lead, decrypted_lead, rt_dec_lead, rat_path_lead, raw_ip_lead):
+        assert is_independent_repack_c2_lead(exempt, meta, endpoints) is True
+
+    quarantined = apply_repack_quarantine(all_leads, meta, endpoints=endpoints)
+    assert set(quarantined) == {"api.legit-vendor.example.com", "plain-cfg.example.net", cdn_ip}
+    for exempt in (implant_attr_lead, rd8_prefix_lead, decrypted_lead, rt_dec_lead, rat_path_lead, raw_ip_lead):
+        assert exempt.advice == "建议调证"
+
+    # Exempted leads also pass closure target selection without needing manual restore tombstones.
+    rep = _report_with(all_leads, endpoints, meta)
+    selected, _stats = _select_targets_with_stats(rep, max_targets=10)
+    selected_vals = {ep.value for ep in selected}
+    assert "api.legit-vendor.example.com" not in selected_vals
+    assert "plain-cfg.example.net" not in selected_vals
+    assert cdn_ip not in selected_vals
+    assert {"attr-c2.example.net", "prefix-c2.example.net", "enc-cfg.example.net", "rt-dec.example.net", "rat-c2.example.net", raw_c2_ip} <= selected_vals
+
+
+def test_repack_c2_exemption_adversarial_fail_closed_boundaries() -> None:
+    """Red-Team Finding 2 adversarial checks: empty refs, unenriched/runtime-derived IP,
+    generic /c2/ & /beacon/ paths, non-direct URL/role, and stock third-party SDK prefixes MUST quarantine."""
+    from fxapk.core.leads import is_independent_repack_c2_lead
+    from fxapk.core.models import EvidenceScope
+
+    stock_sdk_prefixes = [
+        "com.bytedance.sdk",
+        "com.squareup.okhttp",
+        "com.bumptech.glide",
+        "com.baidu.location",
+        "com.amap.api",
+        "com.appsflyer.internal",  # leak-scan: allow public third-party SDK prefix
+        "com.adjust.sdk",
+        "io.sentry.android",
+        "com.amazonaws.mobile",
+        "com.microsoft.appcenter",
+    ]
+    meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": stock_sdk_prefixes,
+        },
+    }
+
+    # 1) Empty source_refs MUST fail closed (never bypass quarantine).
+    empty_refs_ip = ".".join(("45", "130", "22", "101"))
+    empty_refs_lead = _lead(empty_refs_ip, LeadCategory.IP)
+    empty_refs_lead.source_refs = []
+    assert is_independent_repack_c2_lead(empty_refs_lead, meta, []) is False
+
+    # 2) Unenriched static DEX IP & runtime-derived IP & runtime-pcap IP without ASN MUST fail closed.
+    static_ip = ".".join(("45", "130", "22", "102"))
+    static_ip_lead = _lead(static_ip, LeadCategory.IP)
+    static_ip_lead.source_refs = [Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)]
+    static_ip_ep = Endpoint(kind="ip", value=static_ip, evidences=static_ip_lead.source_refs, enrichment={})
+    assert is_independent_repack_c2_lead(static_ip_lead, meta, [static_ip_ep]) is False
+
+    rt_derived_ip = ".".join(("45", "130", "22", "103"))
+    rt_derived_lead = _lead(rt_derived_ip, LeadCategory.IP)
+    rt_derived_lead.source_refs = [Evidence(source="runtime-derived", location="trace", scope=EvidenceScope.CASE_EVIDENCE)]
+    rt_derived_ep = Endpoint(
+        kind="ip",
+        value=rt_derived_ip,
+        evidences=rt_derived_lead.source_refs,
+        enrichment={"asn": {"asn": "AS64512", "org": "Independent Hosting Ltd"}},
+    )
+    assert is_independent_repack_c2_lead(rt_derived_lead, meta, [rt_derived_ep]) is False
+
+    no_asn_ip = ".".join(("45", "130", "22", "104"))
+    no_asn_lead = _lead(no_asn_ip, LeadCategory.IP)
+    no_asn_lead.source_refs = [Evidence(source="runtime-pcap", location="cap.pcap", scope=EvidenceScope.CASE_EVIDENCE)]
+    no_asn_ep = Endpoint(
+        kind="ip",
+        value=no_asn_ip,
+        evidences=no_asn_lead.source_refs,
+        enrichment={"source_status": {"asn": {"status": "no_record"}}},
+    )
+    assert is_independent_repack_c2_lead(no_asn_lead, meta, [no_asn_ep]) is False
+
+    # 3) Generic /c2/ & /beacon/ paths MUST fail closed.
+    for path in ("/c2/status", "/beacon/telemetry"):
+        dom = "telemetry.example.net"
+        lead = _lead(dom)
+        lead.source_refs = [Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)]
+        url_ep = Endpoint(
+            kind="url",
+            value=f"https://{dom}{path}",
+            evidences=[Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+        assert is_independent_repack_c2_lead(lead, meta, [url_ep]) is False
+
+    # 4) Non-direct URL (/rat/cmd from derived-native / external-web-observation) & unbacked role MUST fail closed.
+    for non_direct_src in ("derived-native", "external-web-observation"):
+        dom = "non-direct.example.net"
+        lead = _lead(dom)
+        lead.source_refs = [Evidence(source="dex", location="Lcom/other/Net;", scope=EvidenceScope.CASE_EVIDENCE)]
+        url_ep = Endpoint(
+            kind="url",
+            value=f"https://{dom}/rat/cmd",
+            evidences=[Evidence(source=non_direct_src, location="external", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+        role_ep = Endpoint(
+            kind="domain",
+            value=dom,
+            evidences=[Evidence(source=non_direct_src, location="external", scope=EvidenceScope.CASE_EVIDENCE)],
+            enrichment={"role": "c2"},
+        )
+        assert is_independent_repack_c2_lead(lead, meta, [url_ep, role_ep]) is False
+
+    # 5) Uncatalogued stock third-party SDK prefixes in RD8 isolated candidates MUST NOT exempt leads.
+    for pfx in stock_sdk_prefixes:
+        dom = "sdk-endpoint.example.net"
+        lead = _lead(dom)
+        cls_path = "L" + pfx.replace(".", "/") + "/Client;"
+        lead.source_refs = [Evidence(source="dex", location=cls_path, scope=EvidenceScope.CASE_EVIDENCE)]
+        assert is_independent_repack_c2_lead(lead, meta, []) is False

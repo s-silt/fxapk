@@ -131,6 +131,7 @@ def test_selfcheck_reports_installed_rea_disabled_without_loading(
     )
     monkeypatch.setattr(registry, "_entry_points", lambda: [entry])
     monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    monkeypatch.setenv("FXAPK_DISABLE_REA", "1")
     monkeypatch.setattr("fxapk.core.registry.detect_capabilities", lambda **_kwargs: set())
     monkeypatch.setattr("fxapk.selfcheck.build_credential_components", lambda: [])
 
@@ -145,8 +146,8 @@ def test_selfcheck_reports_installed_rea_disabled_without_loading(
         assert [c["name"] for c in plugin_rows] == ["plugin:rea"]
     rea = next(item for item in plugin_rows if item["name"] == "plugin:rea")
     assert rea["status"] == "disabled"
-    assert rea["detail"] == "rea_opt_in_required"
-    assert "FXAPK_ENABLE_REA=1" in rea["fix"]
+    assert rea["detail"] == "rea_disabled"
+    assert "FXAPK_DISABLE_REA=1" in rea["fix"]
     assert "安装" not in rea["fix"]
     core = next(item for item in res["components"] if item["name"] == "core")
     assert core["status"] == "ok"
@@ -343,7 +344,9 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
     monkeypatch.setattr(registry, "_entry_points", lambda: entries)
     monkeypatch.setattr(importlib.metadata, "distribution", fake_distribution)
     monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    monkeypatch.delenv("FXAPK_DISABLE_REA", raising=False)
     monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
+    monkeypatch.delenv("FXAPK_DISABLE_EBPF", raising=False)
     monkeypatch.setattr("fxapk.selfcheck.build_version_component", lambda: {
         "name": "version", "category": "core", "status": "ok", "detail": "ok", "fix": "",
     })
@@ -364,19 +367,17 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
     for ready_name in (
         "plugin:android_ui",
         "plugin:asc",
+        "plugin:ebpf",
         "plugin:flutter",
         "plugin:hermes",
         "plugin:mcp",
+        "plugin:rea",
     ):
         assert plugin_rows[ready_name]["status"] == "ok"
         assert plugin_rows[ready_name]["fix"] == ""
         assert "仅静态" in plugin_rows[ready_name]["detail"]
         assert "未校验版本约束" in plugin_rows[ready_name]["detail"]
         assert "未导入或验证运行时" in plugin_rows[ready_name]["detail"]
-    assert plugin_rows["plugin:rea"]["status"] == "disabled"
-    assert plugin_rows["plugin:rea"]["detail"] == "rea_opt_in_required"
-    assert plugin_rows["plugin:ebpf"]["status"] == "disabled"
-    assert plugin_rows["plugin:ebpf"]["detail"] == "ebpf_opt_in_required"
     assert res["ok"] is True
 
     cli_res = runner.invoke(cli.app, ["selfcheck", "--offline", "--no-probe"])
@@ -384,8 +385,29 @@ def test_selfcheck_lists_all_six_plugins_from_metadata_without_importing_runtime
     cli_payload = json.loads(cli_res.output)
     cli_plugins = {c["name"]: c for c in cli_payload["components"] if c["category"] == "plugin"}
     assert set(cli_plugins) == set(plugin_rows)
-    assert cli_plugins["plugin:rea"]["status"] == "disabled"
-    assert cli_plugins["plugin:ebpf"]["status"] == "disabled"
+    assert cli_plugins["plugin:rea"]["status"] == "ok"
+    assert cli_plugins["plugin:ebpf"]["status"] == "ok"
+
+    # Root CLI --disable-rea / --disable-ebpf opt out cleanly without leaking state across calls.
+    opt_out_res = runner.invoke(
+        cli.app, ["--disable-rea", "--disable-ebpf", "selfcheck", "--offline", "--no-probe"]
+    )
+    assert opt_out_res.exit_code == 0
+    opt_out_plugins = {
+        c["name"]: c for c in json.loads(opt_out_res.output)["components"] if c["category"] == "plugin"
+    }
+    assert opt_out_plugins["plugin:rea"]["status"] == "disabled"
+    assert opt_out_plugins["plugin:rea"]["detail"] == "rea_disabled"
+    assert opt_out_plugins["plugin:ebpf"]["status"] == "disabled"
+    assert opt_out_plugins["plugin:ebpf"]["detail"] == "ebpf_disabled"
+
+    after_res = runner.invoke(cli.app, ["selfcheck", "--offline", "--no-probe"])
+    assert after_res.exit_code == 0
+    after_plugins = {
+        c["name"]: c for c in json.loads(after_res.output)["components"] if c["category"] == "plugin"
+    }
+    assert after_plugins["plugin:rea"]["status"] == "ok"
+    assert after_plugins["plugin:ebpf"]["status"] == "ok"
 
 
 def test_selfcheck_incomplete_optional_plugins_stay_missing_and_keep_overall_ok(
@@ -669,8 +691,8 @@ def test_selfcheck_always_lists_all_six_plugins_when_absent_and_rea_not_installe
         assert row["status"] == "missing"
         assert "plugin_not_installed" in row["detail"]
         assert row["fix"]
-    assert plugin_rows["plugin:rea"]["detail"] != "rea_opt_in_required"
-    assert plugin_rows["plugin:ebpf"]["detail"] != "ebpf_opt_in_required"
+    assert plugin_rows["plugin:rea"]["detail"] != "rea_disabled"
+    assert plugin_rows["plugin:ebpf"]["detail"] != "ebpf_disabled"
     assert res["ok"] is True
 
 
@@ -752,7 +774,9 @@ def test_selfcheck_malformed_single_plugin_metadata_does_not_hide_other_rows(
     ]
 
     monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    monkeypatch.delenv("FXAPK_DISABLE_REA", raising=False)
     monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
+    monkeypatch.delenv("FXAPK_DISABLE_EBPF", raising=False)
     monkeypatch.setattr(registry, "_entry_points", lambda: entries)
     monkeypatch.setattr(importlib.metadata, "distribution", fake_distribution)
     monkeypatch.setattr("fxapk.selfcheck.build_version_component", lambda: {
@@ -774,11 +798,11 @@ def test_selfcheck_malformed_single_plugin_metadata_does_not_hide_other_rows(
     }
     assert plugin_rows["plugin:android_ui"]["status"] == "missing"
     assert plugin_rows["plugin:asc"]["status"] == "missing"
-    assert plugin_rows["plugin:ebpf"]["status"] == "disabled"
+    assert plugin_rows["plugin:ebpf"]["status"] == "ok"
     assert plugin_rows["plugin:flutter"]["status"] == "ok"
     assert plugin_rows["plugin:hermes"]["status"] == "ok"
     assert plugin_rows["plugin:mcp"]["status"] == "ok"
-    assert plugin_rows["plugin:rea"]["status"] == "disabled"
+    assert plugin_rows["plugin:rea"]["status"] == "ok"
     assert res["ok"] is True
 
 

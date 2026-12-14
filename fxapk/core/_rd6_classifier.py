@@ -167,6 +167,7 @@ _REPACK_SUSPECTED_IDX: int = FEATURE_INDEX["repack_suspected"]
 
 _ADVICE_INVESTIGATE: str = "建议调证"
 _PRIOR_CLASSIFIER_LEAD_PREFIX: str = "涉诈类型研判"  # leak-scan: allow existing generic report field label
+_PRIOR_CLASSIFIER_LEAD_PREFIXES: tuple[str, ...] = (_PRIOR_CLASSIFIER_LEAD_PREFIX, "应用类型研判")
 _OBSERVED_CONTACT_SOURCES: frozenset[str] = frozenset({"runtime", "runtime-pcap"})
 _ADMISSION_WEAK_STRUCTURE: frozenset[str] = frozenset(
     {"invalid", "malformed", "failed", "unsupported", "name-only"}
@@ -179,7 +180,7 @@ _NON_PACKER_VALUES: frozenset[str] = frozenset(
     {"", "false", "0", "none", "null", "no", "unknown", "unpacked", "n/a", "na", "nil", "-"}
 )
 _RE_PRIOR_CLASSIFIER_HITS: re.Pattern[str] = re.compile(
-    r"（命中信号[:：][^）\n]{0,512}）|命中信号[:：][^\s。；;\n]{0,512}"
+    r"（命中(?:信号|特征)[:：][^）\n]{0,512}）|命中(?:信号|特征)[:：][^\s。；;\n]{0,512}"
 )
 _ANTI_FRAUD_WARNING_MARKERS: tuple[str, ...] = (
     "反诈",
@@ -645,50 +646,57 @@ def _strip_prior_classifier_corpus(corpus: str) -> str:
     """Remove prior classifier lead segments from view corpus to prevent self-reinforcement."""
     if not corpus:
         return ""
-    if _PRIOR_CLASSIFIER_LEAD_PREFIX not in corpus and "命中信号" not in corpus:
+    if (
+        not any(pfx in corpus for pfx in _PRIOR_CLASSIFIER_LEAD_PREFIXES)
+        and "命中信号" not in corpus
+        and "命中特征" not in corpus
+    ):
         return corpus
 
-    out: list[str] = []
-    pos = 0
-    n = len(corpus)
-    pfx = _PRIOR_CLASSIFIER_LEAD_PREFIX
-    while pos < n:
-        hit = corpus.find(pfx, pos)
-        if hit < 0:
-            out.append(corpus[pos:])
-            break
-        after_pfx = hit + len(pfx)
-        if after_pfx >= n or corpus[after_pfx] not in (":", "："):
-            out.append(corpus[pos:after_pfx])
-            pos = after_pfx
+    cleaned = corpus
+    for pfx in _PRIOR_CLASSIFIER_LEAD_PREFIXES:
+        if pfx not in cleaned:
             continue
-        out.append(corpus[pos:hit])
-        head_end = after_pfx + 1
-        while head_end < n and not corpus[head_end].isspace():
-            head_end += 1
-        search_limit = min(n, head_end + 640)
-        nl_idx = corpus.find("\n", head_end, search_limit)
-        if nl_idx >= 0:
-            search_limit = nl_idx
-        next_pfx = corpus.find(pfx, head_end, search_limit)
-        if next_pfx >= 0:
-            search_limit = next_pfx
-        marker_idx = -1
-        for m_tok in ("（命中信号：", "（命中信号:"):
-            cand = corpus.find(m_tok, head_end, search_limit)
-            if cand >= 0 and (marker_idx < 0 or cand < marker_idx):
-                marker_idx = cand
-        if marker_idx >= 0:
-            close_paren = corpus.find("）", marker_idx, min(n, marker_idx + 512))
-            if close_paren >= 0:
-                out.append(" ")
-                pos = close_paren + 1
+        out: list[str] = []
+        pos = 0
+        n = len(cleaned)
+        while pos < n:
+            hit = cleaned.find(pfx, pos)
+            if hit < 0:
+                out.append(cleaned[pos:])
+                break
+            after_pfx = hit + len(pfx)
+            if after_pfx >= n or cleaned[after_pfx] not in (":", "："):
+                out.append(cleaned[pos:after_pfx])
+                pos = after_pfx
                 continue
-        out.append(" ")
-        pos = head_end
+            out.append(cleaned[pos:hit])
+            head_end = after_pfx + 1
+            while head_end < n and not cleaned[head_end].isspace():
+                head_end += 1
+            search_limit = min(n, head_end + 640)
+            nl_idx = cleaned.find("\n", head_end, search_limit)
+            if nl_idx >= 0:
+                search_limit = nl_idx
+            next_pfx = cleaned.find(pfx, head_end, search_limit)
+            if next_pfx >= 0:
+                search_limit = next_pfx
+            marker_idx = -1
+            for m_tok in ("（命中信号：", "（命中信号:", "（命中特征：", "（命中特征:"):
+                cand = cleaned.find(m_tok, head_end, search_limit)
+                if cand >= 0 and (marker_idx < 0 or cand < marker_idx):
+                    marker_idx = cand
+            if marker_idx >= 0:
+                close_paren = cleaned.find("）", marker_idx, min(n, marker_idx + 512))
+                if close_paren >= 0:
+                    out.append(" ")
+                    pos = close_paren + 1
+                    continue
+            out.append(" ")
+            pos = head_end
+        cleaned = "".join(out)
 
-    cleaned = "".join(out)
-    if "命中信号" in cleaned:
+    if "命中信号" in cleaned or "命中特征" in cleaned:
         cleaned = _RE_PRIOR_CLASSIFIER_HITS.sub(" ", cleaned)
     return cleaned
 
@@ -1272,7 +1280,7 @@ def _is_prior_classifier_lead(lead: object) -> bool:
     )
     if (
         isinstance(raw_val, str)
-        and raw_val[:MAX_ITEM_CHARS].lstrip().startswith(_PRIOR_CLASSIFIER_LEAD_PREFIX)
+        and raw_val[:MAX_ITEM_CHARS].lstrip().startswith(_PRIOR_CLASSIFIER_LEAD_PREFIXES)
     ):
         return True
     for ev in _safe_iter(refs, max_items=MAX_SOURCE_REFS_PER_LEAD):

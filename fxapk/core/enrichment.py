@@ -19,7 +19,7 @@ from contextlib import contextmanager
 
 import psutil
 import requests
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING
 
@@ -880,6 +880,68 @@ def _authorize_provider_call(budget: EnrichmentBudget | None, provider: str) -> 
     return "ok"
 
 
+DEEP_ENRICH_KEY_ENVS: frozenset[str] = frozenset(
+    {
+        "FXAPK_SHODAN_KEY",
+        "SHODAN_API_KEY",
+        "FXAPK_FOFA_KEY",
+        "FXAPK_QUAKE_KEY",
+        "FXAPK_QUAKE_KEY2",
+        "FXAPK_HUNTER_KEY",
+        "FXAPK_VT_KEY",
+        "VT_API_KEY",
+        "FXAPK_OTX_KEY",
+        "OTX_API_KEY",
+        "FXAPK_CENSYS_TOKEN",
+        "CENSYS_API_TOKEN",
+        "FXAPK_ZOOMEYE_KEY",
+        "ZOOMEYE_API_KEY",
+        "FXAPK_ABUSEIPDB_KEY",
+        "FXAPK_DAYDAYMAP_KEY",
+        "FXAPK_DAYDAYMAP_KEY2",
+        "FXAPK_URLSCAN_KEY",
+        "URLSCAN_API_KEY",
+    }
+)
+
+_OPTIONAL_DEEP_ENRICH_KEY_BY_PROVIDER: dict[str, tuple[str, ...]] = {
+    "urlscan": ("FXAPK_URLSCAN_KEY", "URLSCAN_API_KEY"),
+}
+
+
+def has_configured_deep_enrich_keys(
+    enrichers: Iterable[BaseEnricher],
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when at least one key-bearing ``case_close_only`` enricher has its API key set.
+
+    Zero-key ``case_close_only`` adapters (e.g. ``ripestat_bgp``, ``dns_records``,
+    ``cymru``, ``internetdb``) have empty ``required_env`` and never trigger deep enrich.
+    Adapters gated by ``requires_product_check=True`` (unless explicitly selected) do not
+    trigger deep enrich either. ``urlscan`` accepts an optional API key
+    (``FXAPK_URLSCAN_KEY`` / ``URLSCAN_API_KEY``) and triggers when that key is set.
+    """
+    source = os.environ if env is None else env
+    for enricher in enrichers:
+        if not getattr(enricher, "case_close_only", False):
+            continue
+        if getattr(enricher, "requires_product_check", False) and not getattr(
+            enricher, "explicitly_selected", False
+        ):
+            continue
+        raw_required = getattr(enricher, "required_env", ())
+        candidates: list[str] = []
+        if isinstance(raw_required, (list, tuple)):
+            candidates.extend(str(name) for name in raw_required if isinstance(name, str))
+        opt_keys = _OPTIONAL_DEEP_ENRICH_KEY_BY_PROVIDER.get(getattr(enricher, "name", ""))
+        if opt_keys:
+            candidates.extend(opt_keys)
+        key_names = [name for name in candidates if name in DEEP_ENRICH_KEY_ENVS]
+        if key_names and any((source.get(name) or "").strip() for name in key_names):
+            return True
+    return False
+
+
 def _provider_configured(enricher: BaseEnricher) -> bool:
     raw_required = getattr(enricher, "required_env", ())
     if not isinstance(raw_required, (list, tuple)):
@@ -1087,11 +1149,15 @@ def enrich_selected_targets(
     include_case_close: bool = False,
     provider_limits: Mapping[str, int] | None = None,
     budget: EnrichmentBudget | None = None,
+    two_phase: bool = False,
+    phases: frozenset[str] | None = None,
 ) -> list[dict]:
     """Enrich an explicit bounded target set and record per-target source outcomes.
 
-    Ordinary analysis calls this with ``include_case_close=False`` so key-gated measurement
-    providers cannot multiply quota usage across every static endpoint. Case closure opts in.
+    Ordinary analysis calls this with ``two_phase=True`` so jurisdiction gating
+    (``phase="attribution"`` -> ``phase="overseas"``) stays intact even when deep
+    enrichers (``case_close_only``) are enabled. Direct callers with
+    ``include_case_close=False`` keep ``deferred_case_close`` semantics.
     """
     # A caller-supplied limit is a hard endpoint-invocation ceiling in both paths.
     # It is not an account-wide monetary quota or a bound on adapter subrequests.
@@ -1104,12 +1170,22 @@ def enrich_selected_targets(
     selected = [
         enricher
         for enricher in enrichers
-        if include_case_close or not getattr(enricher, "case_close_only", False)
+        if (include_case_close or not getattr(enricher, "case_close_only", False))
+        and (phases is None or _enricher_phase(enricher) in phases)
     ]
     if not include_case_close:
         # ★被 case-close 门挡下的源必须留痕：不记的话，报告里"结案才查所以现在没有"
         #   和"查过、没查到"完全无法区分，读的人会把前者读成后者。
         _mark_case_close_deferred(endpoints, enrichers)
+    if phases is not None:
+        excluded_phase = [
+            enricher
+            for enricher in enrichers
+            if (include_case_close or not getattr(enricher, "case_close_only", False))
+            and _enricher_phase(enricher) not in phases
+        ]
+        if excluded_phase:
+            mark_enrichment_skipped(endpoints, excluded_phase, reason="phase_excluded")
     if not selected:
         return []
     allowed_by_mode = _mode_gate(mode)
@@ -1144,7 +1220,7 @@ def enrich_selected_targets(
         )
 
 
-    if not include_case_close:
+    if not include_case_close or two_phase:
         def ordinary_gate(endpoint: Endpoint, enricher: BaseEnricher) -> bool:
             provider = _provider_name(enricher)
             if not allowed_by_mode(endpoint, enricher):

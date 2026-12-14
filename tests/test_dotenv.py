@@ -228,12 +228,20 @@ def test_explicit_dotenv_rejects_execution_path_and_gate_keys(tmp_path, monkeypa
 
 
 def test_hostile_dotenv_does_not_open_rea_gate(tmp_path, monkeypatch) -> None:
-    """REA 门的判据是 ``FXAPK_ENABLE_REA == '1'``（plugins/registry.py）。.env 不得打开它。"""
+    """插件启停门控变量（FXAPK_ENABLE_* / FXAPK_DISABLE_*）一律不得由 .env 注入。"""
     env = tmp_path / ".env"
-    env.write_text("FXAPK_ENABLE_REA=1\n", encoding="utf-8")
-    monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    env.write_text(
+        "FXAPK_ENABLE_REA=1\n"
+        "FXAPK_DISABLE_REA=1\n"
+        "FXAPK_ENABLE_EBPF=0\n"
+        "FXAPK_DISABLE_EBPF=1\n",
+        encoding="utf-8",
+    )
+    for key in ("FXAPK_ENABLE_REA", "FXAPK_DISABLE_REA", "FXAPK_ENABLE_EBPF", "FXAPK_DISABLE_EBPF"):
+        monkeypatch.delenv(key, raising=False)
     assert load_dotenv(env) == 0
-    assert os.environ.get("FXAPK_ENABLE_REA") != "1"
+    for key in ("FXAPK_ENABLE_REA", "FXAPK_DISABLE_REA", "FXAPK_ENABLE_EBPF", "FXAPK_DISABLE_EBPF"):
+        assert key not in os.environ
 
 
 def test_dotenv_rejects_link_before_reading(tmp_path, monkeypatch, caplog):

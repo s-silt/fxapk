@@ -2,7 +2,7 @@
 
 可选 REA 网页观察与 Native 地址恢复插件，版本 0.2.0。要求 Python 3.11+、fxapk 2.0.0+。
 
-**默认关闭**：即使已安装，也不会被 fxapk 导入、注册命令或用于自动补采。仅在明确需要时为该进程设置 `FXAPK_ENABLE_REA=1`（PowerShell `$env:FXAPK_ENABLE_REA='1'`；Linux/macOS `FXAPK_ENABLE_REA=1 fxapk rea --help`）。未启用时核心命令照常可用，`selfcheck` 对已安装的 REA 报 `disabled`。启用不等于授权浏览器、设备或联网操作，agent 不得自行设置该开关。
+**默认启用（按命令懒加载）**：安装后核心命令（`analyze` / `digest` / `--version` / `selfcheck`）冷启动仍保持零插件运行时导入；执行 `fxapk rea ...` 或 `--web-supplement` 时按需加载。如需显式禁用，可为当前进程设置 `FXAPK_DISABLE_REA=1`、`FXAPK_ENABLE_REA=0` 或传入根参数 `--disable-rea`。启用不等于授权浏览器、设备或联网操作，仍须遵守各命令授权边界。
 
 提供 `fxapk rea capabilities | inspect | import | trace | attach | native ...`。没有 auto / capture / case close 钩子；核心收到 `--web-supplement` 时按入口白名单调用本插件的 `run_supplement`。
 
@@ -13,7 +13,7 @@
 `python -m pip install ./fxapk_rea-0.2.0-py3-none-any.whl`。
 需要 trace 时使用
 `python -m pip install "./fxapk_rea-0.2.0-py3-none-any.whl[trace]"`。
-附件不是完整离线依赖包，安装可能下载声明依赖；安装后仍默认关闭。
+附件不是完整离线依赖包，安装可能下载声明依赖；安装后默认按命令懒加载，可通过 `--disable-rea` 或 `FXAPK_DISABLE_REA=1` 显式禁用。
 插件源码采用 MIT 许可（见 `LICENSE`），第三方工具与依赖遵循各自许可。
 
 从源码开发安装：
@@ -22,7 +22,6 @@
 python -m pip install -e .
 python -m pip install -e ./plugins/fxapk-rea          # 基础：import / inspect / attach / native
 python -m pip install -e "./plugins/fxapk-rea[trace]"  # 加 trace（websockets>=13.1,<14）
-$env:FXAPK_ENABLE_REA='1'
 fxapk rea --help
 ```
 
@@ -32,7 +31,7 @@ fxapk rea --help
 
 ## 两条入口：手工采集 + attach，或自动补采
 
-**手工**：`import` / `inspect` / `trace` 只采集到观察目录；`attach` 把核验过的观察挂进新目录的 `meta.web_observations`。不自动闭环，不把观察晋级成 leads、endpoints 或 runtime。
+**手工**：`import` / `inspect` / `trace` 只采集到观察目录；`attach` 把核验过的观察挂进新目录的 `meta.web_observations`，对绑定上下文且校验通过的观测提取并脱敏后按四步 Lead 链写入 `endpoints` / `leads` / `findings`（记录 `promoted_counts`，不自动闭环、不伪造 runtime）。
 
 **自动补采**：`analyze` / `analyze-web` / `auto` 加 `--web-supplement <本地JSON>`；已有报告用 `fxapk supplement-web <report.json> --web-supplement <config> --out <new-out-dir>`（只读报告，不重跑 APK、不碰设备、不闭环）。fxapk 按配置和本机能力调度本插件，低信任候选以待核 / LOW / `batch_reference` 进入现有解析器；同值旧线索保持原等级，不自动富化。
 
@@ -106,7 +105,7 @@ Chrome 明确报告脚本 length 超限时不取源码、记 `source_unavailable
 
 ## attach
 
-离线读取已发布的观察目录，重读 raw、回执和每份 `scripts/<sha256>.js`，对照 manifest 与哈希。篡改、链接或路径逃逸、重复 JSON 键、超量、失败包都拒绝。通过后只在新的 `--out` 目录复制核验过的原件，并发布 `report.json`、`report.digest.json`、`report.html`；原报告不覆盖，`report.json` 保留未知字段、只增加 `meta.web_observations`。已挂的旧观察（含上一轮解析进报告的 `external_observations/<sha>/`）按哈希再验一遍并一同搬运，缺失、损坏或链接即拒绝；同一哈希不重复计数。不新增 endpoints / leads，不改 closure / runtime。
+离线读取已发布的观察目录，重读 raw、回执和每份 `scripts/<sha256>.js`，对照 manifest 与哈希。篡改、链接或路径逃逸、重复 JSON 键、超量、失败包都拒绝。通过后只在新的 `--out` 目录复制核验过的原件，并发布 `report.json`、`report.digest.json`、`report.html`；原报告不覆盖，`report.json` 保留未知字段、追加 `meta.web_observations` 并记录 `promoted_counts`。经核验且已做 URL 凭证/查询串脱敏的观测会进入四步 Lead 链（带 `--context-record` 且绑定一致时记 `source=web-observation` / `case_evidence`；未绑定上下文时降级为 `external-web-observation` / `batch_reference` 待核）。已挂的旧观察（含上一轮解析进报告的 `external_observations/<sha>/`）按哈希再验一遍并一同搬运，缺失、损坏或链接即拒绝；同一哈希不重复计数。不改 closure / runtime。
 
 可选 `--context-record` 是本地声明（schema `fxapk-web-context/1`），必填 `schema_version`、`sample_sha256`、`target_id`、`origin`，可选 `package_name`、`process_id`、`webview_target_id`、`recorded_at`，多一个键即拒绝。匹配只表示文件对得上，`authentication=declared`，归因仍未验证。
 
@@ -121,7 +120,7 @@ fxapk rea native recover out/native-inspect-01 --recipe recipe.json --out out/na
 fxapk rea native attach out/native-recovery-01 --report out/app.json --out out/app-native-01
 ```
 
-`address-to-file-offset` 返回文件偏移（不是虚拟地址）；`read-bytes --length` 只是有界观察；两者都不自动进入 recover。配方必须显式文件偏移和期望字节，只重算声明过的变换，终止转换是最后一步；字节对上也只说明声明的变换重算成功，`relation_verified` 保持 false。attach 搬运 `native_recovery_input`、native recovery 文件与网页观察附件；PCAP 等未搬运类型仍只指向 `source_artifact_base`。
+`address-to-file-offset` 返回文件偏移（不是虚拟地址）；`read-bytes --length` 只是有界观察；两者都不自动进入 recover。配方必须显式文件偏移和期望字节，只重算声明过的变换，终止转换是最后一步；当 Ghidra 函数档案以结构化交叉引用与同语句/结构化变换元数据完整佐证配方时，确定性置 `relation_verified=true`（`verified_static_recovery`、`source=native`）并走四步 Lead 链，否则保持 `relation_verified=false`（`analyst_reconstruction`、`derived-native` / `LOW` / `待核`）。attach 搬运 `native_recovery_input`、native recovery 文件与网页观察附件；PCAP 等未搬运类型仍只指向 `source_artifact_base`。
 
 ## REA 6.4.0 / 6.7.0 导航兼容修复
 

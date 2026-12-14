@@ -1852,14 +1852,15 @@ def _score_pair(
 ) -> dict[str, Any]:
     # broad_anchors 缺省为空映射＝没有任何锚被判广域（单测直调时的中性行为）；
     # 真入口 rank_link_candidates 恒传语料级 _broad_shared_anchors 结果。
+    del review_only_pair
     broad_anchors = broad_anchors or {}
     supports: list[dict[str, Any]] = []
     strong_families: set[str] = set()
     support_families: set[str] = set()
     raw_score = 0
 
-    config_sha = [] if review_only_pair else _intersection(left.config_sha256, right.config_sha256)
-    config_url = [] if review_only_pair else _intersection(left.config_urls, right.config_urls)
+    config_sha = _intersection(left.config_sha256, right.config_sha256)
+    config_url = _intersection(left.config_urls, right.config_urls)
     if config_sha or config_url:
         matches = [("content_sha256", value) for value in config_sha]
         matches.extend(("object_url", value) for value in config_url)
@@ -1962,7 +1963,7 @@ def _score_pair(
         support_families.add("native")
         raw_score += weight
 
-    signs = [] if review_only_pair else _intersection(left.sign_sha256, right.sign_sha256)
+    signs = _intersection(left.sign_sha256, right.sign_sha256)
     if signs:
         supports.append(
             _support(
@@ -1978,7 +1979,7 @@ def _score_pair(
         support_families.add("signing")
         raw_score += _SIGNING_WEIGHT
 
-    builds = [] if review_only_pair else _intersection(left.build_environments, right.build_environments)
+    builds = _intersection(left.build_environments, right.build_environments)
     if builds:
         weight = min(
             _BUILD_MAX_WEIGHT,
@@ -2004,7 +2005,7 @@ def _score_pair(
     #   excluded_evidence（标注而非删除）。
     config_credited = set(config_sha).union(config_url)
     left_iocs = set(left.key_iocs)
-    shared_iocs_all = [] if review_only_pair else sorted(left_iocs.intersection(right.key_iocs))
+    shared_iocs_all = sorted(left_iocs.intersection(right.key_iocs))
     echoed_iocs = [(kind, value) for kind, value in shared_iocs_all if value in config_credited]
     shared_iocs = [(kind, value) for kind, value in shared_iocs_all if value not in config_credited]
     if shared_iocs:
@@ -2420,9 +2421,9 @@ def rank_link_candidates(
         review_only = (left_id, right_id) in review_pairs
         candidate = _score_pair(
             left, right, broad_anchors=broad_anchors, corpus_veto=corpus_veto,
-            disable_native_structure=not assess_structure or review_only,
+            disable_native_structure=not assess_structure,
             disable_native_bytes=not within_exact_budget,
-            hold_out_exact_weight=envelopes_truncated or exact_prevalence_incomplete or review_only,
+            hold_out_exact_weight=envelopes_truncated or exact_prevalence_incomplete,
             review_only_pair=review_only,
             disputed_exact_digests=(disputes_left | disputes_right) if within_exact_budget else frozenset(),
         )

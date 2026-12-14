@@ -21,8 +21,8 @@ Modes:
 - ``registered``: core + 5 ``fxapk.plugins`` wheels + ``fxapk-mcp`` (CI/release compatibility).
 - ``full``: all 8 locally prebuilt wheels (core + 5 ``fxapk.plugins`` + ``fxapk-asc``
   + ``fxapk-mcp``), including isolated venv CLI/submodule origin checks (handling
-  namespace package ``fxapk_hermes`` via submodule spec paths), REA/eBPF disabled-by-default
-  and opt-in checks, ``selfcheck --offline`` / ``--no-probe``,
+  namespace package ``fxapk_hermes`` via submodule spec paths), REA/eBPF enabled-by-default,
+  cold-start zero-plugin-import, and opt-out checks, ``selfcheck --offline`` / ``--no-probe``,
   eight read-only MCP registrations, and a minimal synthetic offline ``analyze`` -> ``digest`` -> ``evidence pack/verify`` + damaged-copy check.
 
 Use separate environments for ``core`` and ``registered``/``full``. ``fxapk-asc`` and
@@ -369,16 +369,10 @@ def check_selfcheck_offline(root: Path, mode: str) -> None:
     # mode == "full"
     rea_row = plugin_rows["rea"]
     assert isinstance(rea_row, dict)
-    require(
-        rea_row.get("status") == "disabled" and rea_row.get("detail") == "rea_opt_in_required",
-        "selfcheck_rea_not_disabled",
-    )
+    require(rea_row.get("status") == "ok", "selfcheck_rea_not_ok")
     ebpf_row = plugin_rows["ebpf"]
     assert isinstance(ebpf_row, dict)
-    require(
-        ebpf_row.get("status") == "disabled" and ebpf_row.get("detail") == "ebpf_opt_in_required",
-        "selfcheck_ebpf_not_disabled",
-    )
+    require(ebpf_row.get("status") == "ok", "selfcheck_ebpf_not_ok")
     for ready_name in ("android_ui", "hermes"):
         row = plugin_rows[ready_name]
         assert isinstance(row, dict)
@@ -411,38 +405,29 @@ def check_selfcheck_offline(root: Path, mode: str) -> None:
         "selfcheck_no_probe_not_disabled",
     )
 
-    # Verify explicit FXAPK_ENABLE_REA=1 turns plugin:rea to ok without mutating host env.
-    rea_on = _run_cli_ex(["selfcheck", "--offline"], root, extra_env={"FXAPK_ENABLE_REA": "1"})
-    require(rea_on.returncode == 0, "selfcheck_rea_opt_in_exit")
-    try:
-        rea_payload = json.loads(rea_on.stdout)
-    except ValueError as exc:
-        raise SmokeFailure("selfcheck_rea_opt_in_json") from exc
-    rea_by_name = {
-        row["name"]: row
-        for row in (rea_payload.get("components", []) if isinstance(rea_payload, dict) else [])
-        if isinstance(row, dict) and isinstance(row.get("name"), str)
-    }
-    require(
-        (rea_by_name.get("plugin:rea") or {}).get("status") == "ok",
-        "selfcheck_rea_opt_in_not_ok",
-    )
-
-    ebpf_on = _run_cli_ex(["selfcheck", "--offline"], root, extra_env={"FXAPK_ENABLE_EBPF": "1"})
-    require(ebpf_on.returncode == 0, "selfcheck_ebpf_opt_in_exit")
-    try:
-        ebpf_payload = json.loads(ebpf_on.stdout)
-    except ValueError as exc:
-        raise SmokeFailure("selfcheck_ebpf_opt_in_json") from exc
-    ebpf_by_name = {
-        row["name"]: row
-        for row in (ebpf_payload.get("components", []) if isinstance(ebpf_payload, dict) else [])
-        if isinstance(row, dict) and isinstance(row.get("name"), str)
-    }
-    require(
-        (ebpf_by_name.get("plugin:ebpf") or {}).get("status") == "ok",
-        "selfcheck_ebpf_opt_in_not_ok",
-    )
+    # Verify explicit opt-out turns plugin:rea / plugin:ebpf to disabled without mutating host env.
+    for plugin_name, cli_args, env_override, detail_code in (
+        ("rea", ["selfcheck", "--offline"], {"FXAPK_DISABLE_REA": "1"}, "rea_disabled"),
+        ("rea", ["--disable-rea", "selfcheck", "--offline"], None, "rea_disabled"),
+        ("ebpf", ["selfcheck", "--offline"], {"FXAPK_DISABLE_EBPF": "1"}, "ebpf_disabled"),
+        ("ebpf", ["--disable-ebpf", "selfcheck", "--offline"], None, "ebpf_disabled"),
+    ):
+        disabled_proc = _run_cli_ex(cli_args, root, extra_env=env_override)
+        require(disabled_proc.returncode == 0, f"selfcheck_{plugin_name}_opt_out_exit")
+        try:
+            disabled_payload = json.loads(disabled_proc.stdout)
+        except ValueError as exc:
+            raise SmokeFailure(f"selfcheck_{plugin_name}_opt_out_json") from exc
+        disabled_by_name = {
+            row["name"]: row
+            for row in (disabled_payload.get("components", []) if isinstance(disabled_payload, dict) else [])
+            if isinstance(row, dict) and isinstance(row.get("name"), str)
+        }
+        target_row = disabled_by_name.get(f"plugin:{plugin_name}") or {}
+        require(
+            target_row.get("status") == "disabled" and target_row.get("detail") == detail_code,
+            f"selfcheck_{plugin_name}_opt_out_not_disabled",
+        )
 
 
 def check_dex_capabilities(root: Path, mode: str) -> None:
@@ -471,12 +456,12 @@ def check_dex_capabilities(root: Path, mode: str) -> None:
 
 
 def check_rea_enabled_help(root: Path) -> None:
-    proc = _run_cli_ex(["rea", "--help"], root, extra_env={"FXAPK_ENABLE_REA": "1"})
+    proc = _run_cli_ex(["rea", "--help"], root)
     require(proc.returncode == 0 and "attach" in proc.stdout, "rea_enabled_help_failed")
 
 
 def check_ebpf_enabled_help(root: Path) -> None:
-    proc = _run_cli_ex(["ebpf", "--help"], root, extra_env={"FXAPK_ENABLE_EBPF": "1"})
+    proc = _run_cli_ex(["ebpf", "--help"], root)
     require(proc.returncode == 0 and "locate-offsets" in proc.stdout, "ebpf_enabled_help_failed")
 
 
@@ -573,31 +558,87 @@ def check_synthetic_offline_pipeline(root: Path) -> None:
     )
 
 
-_REA_PROBE = r"""
+_COLD_START_VERSION_PROBE = r"""
 import sys
 
+PLUGIN_ROOTS = {
+    "fxapk_rea",
+    "fxapk_ebpf",
+    "fxapk_flutter",
+    "fxapk_android_ui",
+    "fxapk_hermes",
+    "fxapk_asc",
+    "fxapk_mcp",
+}
+attempted = set()
+
+def audit(event, args):
+    if event == "import":
+        root = args[0].split(".")[0]
+        if root in PLUGIN_ROOTS:
+            attempted.add(root)
+
+sys.addaudithook(audit)
+sys.argv = ["fxapk", "--version"]
+try:
+    from fxapk.cli import main
+    main()
+finally:
+    loaded = attempted | {name.split(".")[0] for name in sys.modules if name.split(".")[0] in PLUGIN_ROOTS}
+    if loaded:
+        sys.stderr.write("cold_start_plugin_import_detected:" + ",".join(sorted(loaded)) + "\n")
+"""
+
+
+def check_cold_start_version(root: Path) -> None:
+    probe = run_installed([sys.executable, "-I", "-c", _COLD_START_VERSION_PROBE], root)
+    require("cold_start_plugin_import_detected" not in probe.stderr, "cold_start_imported_plugins")
+    require(probe.returncode == 0 and probe.stdout.strip().startswith("fxapk "), "cold_start_version_failed")
+
+
+_OPT_OUT_PROBE = r"""
+import sys
+
+plugin_root = sys.argv[1]
+cli_args = sys.argv[2:]
 attempted = False
 
 def audit(event, args):
     global attempted
-    if event == "import" and args[0].split(".")[0] == "fxapk_rea":
+    if event == "import" and args[0].split(".")[0] == plugin_root:
         attempted = True
 
 sys.addaudithook(audit)
-sys.argv = ["fxapk", "rea", "--help"]
+sys.argv = ["fxapk", *cli_args]
 try:
     from fxapk.cli import main
     main()
 finally:
     # importlib-based entry loaders may not fire the Python import audit event.
-    if attempted or any(name.split(".")[0] == "fxapk_rea" for name in sys.modules):
-        sys.stderr.write("rea_default_import_detected\n")
+    if attempted or any(name.split(".")[0] == plugin_root for name in sys.modules):
+        sys.stderr.write(f"{plugin_root}_import_detected\n")
 """
 
-def check_rea_default(root: Path) -> None:
-    probe = run_installed([sys.executable, "-I", "-c", _REA_PROBE], root)
-    require("rea_default_import_detected" not in probe.stderr, "rea_imported_by_default")
-    require(probe.returncode == 2 and "No such command 'rea'" in probe.stderr, "rea_not_disabled")
+
+def check_rea_default(root: Path, *, installed: bool = True) -> None:
+    if not installed:
+        probe = run_installed([sys.executable, "-I", "-c", _OPT_OUT_PROBE, "fxapk_rea", "rea", "--help"], root)
+        require("fxapk_rea_import_detected" not in probe.stderr, "rea_imported_when_missing")
+        require(probe.returncode == 2 and "No such command 'rea'" in probe.stderr, "rea_not_disabled")
+        return
+    env_probe = _run_installed_ex(
+        [sys.executable, "-I", "-c", _OPT_OUT_PROBE, "fxapk_rea", "rea", "--help"],
+        root,
+        extra_env={"FXAPK_DISABLE_REA": "1"},
+    )
+    require("fxapk_rea_import_detected" not in env_probe.stderr, "rea_imported_when_env_disabled")
+    require(env_probe.returncode == 2 and "No such command 'rea'" in env_probe.stderr, "rea_env_opt_out_failed")
+    flag_probe = _run_installed_ex(
+        [sys.executable, "-I", "-c", _OPT_OUT_PROBE, "fxapk_rea", "--disable-rea", "rea", "--help"],
+        root,
+    )
+    require("fxapk_rea_import_detected" not in flag_probe.stderr, "rea_imported_when_flag_disabled")
+    require(flag_probe.returncode == 2 and "No such command 'rea'" in flag_probe.stderr, "rea_flag_opt_out_failed")
 
 
 # Test only local command registration, without turning on REA in the core CLI.
@@ -639,31 +680,25 @@ def check_rea_registration(root: Path) -> None:
             "rea_registration_failed")
 
 
-_EBPF_PROBE = r"""
-import sys
-
-attempted = False
-
-def audit(event, args):
-    global attempted
-    if event == "import" and args[0].split(".")[0] == "fxapk_ebpf":
-        attempted = True
-
-sys.addaudithook(audit)
-sys.argv = ["fxapk", "ebpf", "--help"]
-try:
-    from fxapk.cli import main
-    main()
-finally:
-    if attempted or any(name.split(".")[0] == "fxapk_ebpf" for name in sys.modules):
-        sys.stderr.write("ebpf_default_import_detected\n")
-"""
-
-
-def check_ebpf_default(root: Path) -> None:
-    probe = run_installed([sys.executable, "-I", "-c", _EBPF_PROBE], root)
-    require("ebpf_default_import_detected" not in probe.stderr, "ebpf_imported_by_default")
-    require(probe.returncode == 2 and "No such command 'ebpf'" in probe.stderr, "ebpf_not_disabled")
+def check_ebpf_default(root: Path, *, installed: bool = True) -> None:
+    if not installed:
+        probe = run_installed([sys.executable, "-I", "-c", _OPT_OUT_PROBE, "fxapk_ebpf", "ebpf", "--help"], root)
+        require("fxapk_ebpf_import_detected" not in probe.stderr, "ebpf_imported_when_missing")
+        require(probe.returncode == 2 and "No such command 'ebpf'" in probe.stderr, "ebpf_not_disabled")
+        return
+    env_probe = _run_installed_ex(
+        [sys.executable, "-I", "-c", _OPT_OUT_PROBE, "fxapk_ebpf", "ebpf", "--help"],
+        root,
+        extra_env={"FXAPK_DISABLE_EBPF": "1"},
+    )
+    require("fxapk_ebpf_import_detected" not in env_probe.stderr, "ebpf_imported_when_env_disabled")
+    require(env_probe.returncode == 2 and "No such command 'ebpf'" in env_probe.stderr, "ebpf_env_opt_out_failed")
+    flag_probe = _run_installed_ex(
+        [sys.executable, "-I", "-c", _OPT_OUT_PROBE, "fxapk_ebpf", "--disable-ebpf", "ebpf", "--help"],
+        root,
+    )
+    require("fxapk_ebpf_import_detected" not in flag_probe.stderr, "ebpf_imported_when_flag_disabled")
+    require(flag_probe.returncode == 2 and "No such command 'ebpf'" in flag_probe.stderr, "ebpf_flag_opt_out_failed")
 
 
 _EBPF_REGISTRATION = """
@@ -909,10 +944,12 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
                 "dex_help",
             )
             checks.append("dex_help")
-    check_rea_default(root)
-    checks.append("rea_default_off")
-    check_ebpf_default(root)
-    checks.append("ebpf_default_off")
+    check_cold_start_version(root)
+    checks.append("cold_start_version_zero_plugins")
+    check_rea_default(root, installed=mode in {"registered", "full"})
+    checks.append("rea_opt_out" if mode in {"registered", "full"} else "rea_absent")
+    check_ebpf_default(root, installed=mode in {"registered", "full"})
+    checks.append("ebpf_opt_out" if mode in {"registered", "full"} else "ebpf_absent")
     if mode == "core":
         check_selfcheck_offline(root, "core")
         checks.append("selfcheck_offline_core")
@@ -923,11 +960,10 @@ def smoke(mode: str, expect_version: str, root: Path, checks: list[str]) -> None
         checks.append("rea_registration_offline")
         check_ebpf_registration(root)
         checks.append("ebpf_registration_offline")
-        if mode == "full":
-            check_rea_enabled_help(root)
-            checks.append("rea_enabled_help")
-            check_ebpf_enabled_help(root)
-            checks.append("ebpf_enabled_help")
+        check_rea_enabled_help(root)
+        checks.append("rea_default_help")
+        check_ebpf_enabled_help(root)
+        checks.append("ebpf_default_help")
         for valid in (True, False):
             flutter_check(root, valid=valid)
             checks.append("flutter_valid" if valid else "flutter_invalid")

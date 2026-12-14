@@ -10,14 +10,14 @@
 
 | 想干什么 | 命令 |
 |---|---|
-| 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline`（常规被动静态分析含 JSON 输出时，含默认在线与 `--offline` 且不新增联网，默认以独占不覆盖方式同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿，仅落盘绝不发送；加 `--no-companion` 关闭默认伴生产物并恢复传统单报告覆盖语义；`--with-offline-artifacts` 仍可用且与 `--no-companion` 互斥） |
+| 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline`；深度富化可用 `--deep-enrich/--no-deep-enrich`（缺省在 `--mode authorized-active` 或配置显式深度富化 Key 时自动按两阶段辖区门控开启）；常规被动静态分析含 JSON 输出时，含默认在线与 `--offline` 且不新增联网，默认以独占不覆盖方式同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿，仅落盘绝不发送；加 `--no-companion` 关闭默认伴生产物并恢复传统单报告覆盖语义；`--with-offline-artifacts` 仍可用且与 `--no-companion` 互斥 |
 | 授权联网留存 HTTP 跳转与响应（不执行 JS） | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
-| 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；不联网加 `--offline` |
+| 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，不联网加 `--offline` |
 | 接入已保存的 fxfetch 任务包（离线） | `fxapk intake-fetch <ZIP> --fxfetch <可信本机CLI> --out <新目录>`；可加 `--review-manifest <清单>` |
 | 复核已提供的定点证据 | `fxapk evidence-review <清单> --report <已有报告.json> --out <新目录>`；`--report` 可省略 |
 | 已授权的定点 DEX/JNI 恢复 | `fxapk recover-runtime <计划.json> --out <新目录>`；计划显式指定原 APK 哈希、设备、PID 和范围 |
 | 批量 | `fxapk batch <目录>` |
-| 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`；验收门加 `--strict-case`（退出码 0/5/6 = complete/partial/failed） |
+| 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`；深度富化支持 `--deep-enrich/--no-deep-enrich`，验收门加 `--strict-case`（退出码 0/5/6 = complete/partial/failed） |
 | 已有报告补多源查询与五层归属 | `fxapk case close out/app.json` |
 | 离线导入调证回执并独占原子生成新报告（Linux/Windows；不提升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | 显式授权的有界主动核验（默认只出计划） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
@@ -31,7 +31,7 @@
 | 真机抓包 | `fxapk capture <包名>` |
 | 设备基础信息 | `fxapk doctor --profile device-only` 仅读设备信息，即使加 `--fix` 也不修复；本机 adb 服务可能启停。通过不代表采集条件满足。 |
 | 设备体检 | `fxapk doctor --no-fix` 只检查；`fxapk doctor` **会动手修**（装 frida-server / CA） |
-| 环境自检（`--offline` / `--no-probe` 跳过出网与 adb 设备探测，仅查本机路径与静态元数据） | `fxapk selfcheck --offline`（默认 `--online --probe`） |
+| 环境自检（`--offline` / `--no-probe` 跳过出网与 adb 设备探测，仅查本机路径与静态元数据；已安装 `rea`/`ebpf` 默认启用，可用 `--disable-rea`/`--disable-ebpf` 或 `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1` 显式关闭） | `fxapk selfcheck --offline`（默认 `--online --probe`） |
 | 批量查目标清单（默认 `--dry-run` 只估配额；可 `--resume`） | `fxapk enrich batch -t targets.txt -o enrich_out` |
 | 报告入库 / 跨版本回归 / 反查 / 共享构建环境 | `fxapk corpus add out/app.json` / `regress` / `seen <值>` / `shared-build-env`（均需 `--corpus <库>`） |
 | 串案候选（原值输出；分数不是概率） | `fxapk corpus link-candidates --corpus <库> [--model <模型.json>]` |

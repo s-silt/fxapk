@@ -62,6 +62,12 @@ _RULES_NAME = "app_types"
 _DEFAULT_THRESHOLD = 3.0
 # 写入 Lead.value 的前缀，便于报告/测试识别这是「分类研判」Lead。
 _LEAD_VALUE_PREFIX = "涉诈类型研判"
+_CLASSIFIER_LEAD_PREFIXES: tuple[str, ...] = (
+    f"{_LEAD_VALUE_PREFIX}：",
+    f"{_LEAD_VALUE_PREFIX}:",
+    "应用类型研判：",
+    "应用类型研判:",
+)
 _USABLE_DERIVED_STATUSES = frozenset({"ok", "partial"})
 _DERIVED_CLASSIFY_NOTE = (
     "该类型研判依赖未核静态派生候选（derived-hermes/derived-native 或非直接参考），"
@@ -132,6 +138,7 @@ def _run_rd6_calibrated(
     features: list[int],
     *,
     weights_path: Path | None = None,
+    direct_supported: bool = True,
 ) -> tuple[ClassificationResult | None, dict[str, Any]]:
     """Run canonical-verified RD6 int64 classifier; fail closed to fallback metadata on error."""
     try:
@@ -151,19 +158,237 @@ def _run_rd6_calibrated(
         }
 
     cal_result = classify_feature_vector(features, model)
+    is_calibrated_decision = bool(cal_result.produce_investigation_lead and direct_supported)
     meta = {
         **cal_result.to_dict(include_diagnostics=False),
-        "decision_kind": "heuristic_candidate",
+        "decision_kind": "calibrated_classification" if is_calibrated_decision else "heuristic_candidate",
         "status": "ok",
         "model_version": model.model_version,
         "artifact_sha256": model.artifact_sha256,
         "scale": model.scale,
         "heuristic_kind": "weak_offline_calibrated_model",
-        "advisory_only": True,
+        "advisory_only": not is_calibrated_decision,
     }
-    meta.pop("investigation", None)
-    meta.pop("produce_investigation_lead", None)
     return cal_result, meta
+
+
+def _is_classifier_lead(lead: object) -> bool:
+    """Return True when ``lead`` was emitted by a prior ``classify_app`` run."""
+    if getattr(lead, "category", None) != LeadCategory.CONFIG_KEY:
+        return False
+    val = str(getattr(lead, "value", "") or "").strip()
+    if any(val.startswith(pfx) for pfx in _CLASSIFIER_LEAD_PREFIXES):
+        return True
+    refs = getattr(lead, "source_refs", None)
+    if isinstance(refs, list) and refs and all(
+        isinstance(r, Evidence)
+        and str(r.source or "").strip().casefold() == "analysis-derived"
+        and str(r.location or "").strip() in {"rd6_calibrated", "app_classification"}
+        for r in refs
+    ):
+        return True
+    return False
+
+
+def _remove_prior_classifier_leads(report: "Report") -> None:
+    leads = getattr(report, "leads", None)
+    if isinstance(leads, list):
+        leads[:] = [lead for lead in leads if not _is_classifier_lead(lead)]
+
+
+def _build_direct_report(report: "Report") -> Any:
+    """Build a lightweight direct-evidence-only view of ``report`` for RD6 scoring."""
+    from types import SimpleNamespace
+
+    meta_raw = _safe_dict(getattr(report, "meta", None))
+    direct_meta = {
+        k: v
+        for k, v in meta_raw.items()
+        if k not in ("hermes_analysis", "flutter_analysis")
+    }
+    direct_endpoints = [
+        ep
+        for ep in (getattr(report, "endpoints", None) or [])
+        if _endpoint_selected(ep, include_direct=True, derived_sources=frozenset())
+    ]
+    direct_leads = [
+        lead
+        for lead in (getattr(report, "leads", None) or [])
+        if not _is_classifier_lead(lead)
+        and _lead_selected(lead, include_direct=True, derived_sources=frozenset())
+    ]
+    direct_findings = [
+        finding
+        for finding in (getattr(report, "findings", None) or [])
+        if _finding_selected(finding, include_direct=True, derived_sources=frozenset())
+    ]
+    return SimpleNamespace(
+        meta=direct_meta,
+        endpoints=direct_endpoints,
+        leads=direct_leads,
+        findings=direct_findings,
+    )
+
+
+def _collect_report_derived_refs(report: "Report", label: str) -> tuple[list[Evidence], list[str]]:
+    sources: list[str] = []
+    seen: set[str] = set()
+    for collection, attr in (
+        (getattr(report, "endpoints", None) or [], "evidences"),
+        (
+            [
+                lead
+                for lead in (getattr(report, "leads", None) or [])
+                if not _is_classifier_lead(lead)
+            ],
+            "source_refs",
+        ),
+        (getattr(report, "findings", None) or [], "evidences"),
+    ):
+        for item in collection:
+            refs = getattr(item, attr, None)
+            if not isinstance(refs, list) or _refs_are_direct(refs):
+                continue
+            for ref in refs:
+                if not isinstance(ref, Evidence) or not isinstance(ref.source, str):
+                    continue
+                src = ref.source.strip().casefold()
+                if src and src not in seen:
+                    seen.add(src)
+                    sources.append(src)
+    meta = _safe_dict(getattr(report, "meta", None))
+    if isinstance(meta.get("hermes_analysis"), dict) and "derived-hermes" not in seen:
+        seen.add("derived-hermes")
+        sources.append("derived-hermes")
+    if isinstance(meta.get("flutter_analysis"), dict) and "derived-native" not in seen:
+        seen.add("derived-native")
+        sources.append("derived-native")
+    if sources:
+        return [
+            Evidence(
+                source=src,
+                location="rd6_calibrated",
+                snippet=label,
+                scope=EvidenceScope.BATCH_REFERENCE,
+            )
+            for src in sources
+        ], sources
+    return [
+        Evidence(
+            source="analysis-derived",
+            location="rd6_calibrated",
+            snippet=label,
+            scope=EvidenceScope.BATCH_REFERENCE,
+        )
+    ], ["non-direct-reference"]
+
+
+def _write_calibrated_classification(
+    report: "Report",
+    cal_result: ClassificationResult,
+    calibrated_meta: dict[str, Any],
+    *,
+    direct_supported: bool,
+    derived_sources: list[str] | None = None,
+) -> None:
+    scale = calibrated_meta.get("scale")
+    divisor = float(scale) if isinstance(scale, (int, float)) and scale > 0 else 10000.0
+    score_val = round(cal_result.score_bp / divisor, 4)
+    runner_raw = cal_result.runner_up
+    runner_brief: dict[str, Any] | None = None
+    if isinstance(runner_raw, dict) and isinstance(runner_raw.get("type"), str):
+        r_score_bp = runner_raw.get("score_bp")
+        r_score = round(float(r_score_bp) / divisor, 4) if isinstance(r_score_bp, (int, float)) else 0.0
+        runner_brief = {"type": runner_raw["type"], "score": r_score}
+    signals = [
+        {"desc": sig, "weight": 1.0, "source": "rd6_calibrated"}
+        for sig in cal_result.signals_matched
+    ]
+    payload: dict[str, Any] = {
+        "type": cal_result.type,
+        "score": score_val,
+        "signals": signals,
+        "runner_up": runner_brief,
+        "engine": "rd6_calibrated",
+        "heuristic_kind": "weak_offline_calibrated_model",
+        "advisory_only": not direct_supported,
+        "calibrated": calibrated_meta,
+    }
+    if not direct_supported:
+        payload["derived_only"] = True
+        payload["qualification"] = "review_only"
+        payload["direct_score"] = 0.0
+        payload["evidence_sources"] = list(derived_sources or [])
+        payload["note"] = _DERIVED_CLASSIFY_NOTE
+    report.meta["app_classification"] = payload
+
+
+def _append_calibrated_lead(
+    report: "Report",
+    cal_result: ClassificationResult,
+    *,
+    direct_supported: bool,
+    source_refs: list[Evidence] | None = None,
+) -> None:
+    inv = cal_result.investigation if isinstance(cal_result.investigation, dict) else {}
+    where = _str_or_empty(inv.get("where_to_request"))
+    obtain = _as_str_list(inv.get("evidence_to_obtain"))
+    base_notes = _str_or_empty(inv.get("notes"))
+    hits_desc = "、".join(cal_result.signals_matched)
+    notes = f"{base_notes}（命中特征：{hits_desc}）" if (base_notes and hits_desc) else (
+        f"命中特征：{hits_desc}" if hits_desc else base_notes
+    )
+    if direct_supported:
+        refs = (
+            list(source_refs)
+            if source_refs is not None
+            else [
+                Evidence(
+                    source="analysis-derived",
+                    location="rd6_calibrated",
+                    snippet=cal_result.type,
+                    scope=EvidenceScope.CASE_EVIDENCE,
+                )
+            ]
+        )
+        lead = Lead(
+            category=LeadCategory.CONFIG_KEY,
+            value=f"应用类型研判：{cal_result.type}",
+            subject=f"应用类型：{cal_result.type}",
+            where_to_request=where,
+            evidence_to_obtain=obtain,
+            notes=notes,
+            advice=ADVICE_INVESTIGATE,
+            base_advice=ADVICE_INVESTIGATE,
+            source_refs=refs,
+        )
+    else:
+        refs = (
+            list(source_refs)
+            if source_refs is not None
+            else [
+                Evidence(
+                    source="analysis-derived",
+                    location="rd6_calibrated",
+                    snippet=cal_result.type,
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            ]
+        )
+        lead = Lead(
+            category=LeadCategory.CONFIG_KEY,
+            value=f"应用类型研判：{cal_result.type}",
+            subject=f"应用类型：{cal_result.type}",
+            where_to_request=where,
+            evidence_to_obtain=obtain,
+            notes=notes,
+            confidence=Confidence.LOW,
+            advice=ADVICE_REVIEW,
+            base_advice=ADVICE_REVIEW,
+            source_refs=refs,
+        )
+        apply_downgrade(lead, DOWNGRADE_EVIDENCE_SCOPE, _DERIVED_CLASSIFY_NOTE)
+    report.leads.append(lead)
 
 
 def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
@@ -171,7 +396,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
 
     流程：
     1) 从 report 现成字段抽取有界 RD6 特征（零重扫 DEX），运行经规范 SHA-256 校验的
-       RD6 定点校准模型；权重缺失或篡改时 fail-closed 回退 ``app_types.yaml``；
+       RD6 定点校准模型（区分直证特征与合并派生特征）；权重缺失或篡改时 fail-closed 回退 ``app_types.yaml``；
     2) 强制执行重打包安全闸：``repack_suspected`` 且无独立 C2/窃密证据时一律标「未定」，
        Repack suspicion is not evidence of the app category.
     3) 结合 ``app_types.yaml`` 规则与 RD6 校准结果写 ``report.meta["app_classification"]``
@@ -182,14 +407,43 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
             return
 
         features = extract_signal_features(report)
-        cal_result, calibrated_meta = _run_rd6_calibrated(features, weights_path=weights_path)
+        direct_report = _build_direct_report(report)
+        direct_features = extract_signal_features(direct_report)
+        direct_cal_result, direct_calibrated_meta = _run_rd6_calibrated(
+            direct_features, weights_path=weights_path, direct_supported=True
+        )
+        direct_cal_hit = (
+            direct_cal_result is not None
+            and direct_cal_result.produce_investigation_lead
+            and not repack_guard_blocks_vector(direct_features)
+        )
+        cal_result, calibrated_meta = _run_rd6_calibrated(
+            features,
+            weights_path=weights_path,
+            direct_supported=direct_cal_hit,
+        )
 
         # Repack suspicion alone must not drive a category.
         if repack_guard_blocks_vector(features):
+            blocked_calibrated = (
+                {
+                    **calibrated_meta,
+                    "type": "未定",
+                    "produce_investigation_lead": False,
+                    "investigation": None,
+                    "all_scores_bp": None,
+                    "decision_kind": "heuristic_candidate",
+                    "advisory_only": True,
+                    "reason": "repack_suspected_without_independent_c2_or_stealer",
+                }
+                if calibrated_meta.get("status") == "ok"
+                else calibrated_meta
+            )
+            _remove_prior_classifier_leads(report)
             _write_undetermined(
                 report,
                 reason="repack_suspected_without_independent_c2_or_stealer",
-                calibrated=calibrated_meta,
+                calibrated=blocked_calibrated,
                 engine="rd6_repack_guard",
             )
             return
@@ -223,13 +477,17 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
         yaml_hit = best is not None and best.score >= threshold
         direct_yaml_hit = direct_best is not None and direct_best.score >= threshold
         cal_hit = cal_result is not None and cal_result.produce_investigation_lead
-        advisory = calibrated_meta if cal_hit or weights_path is not None else None
+        advisory = (
+            direct_calibrated_meta
+            if (direct_cal_hit or weights_path is not None)
+            else (calibrated_meta if cal_hit else None)
+        )
 
         if yaml_hit and best is not None:
             assert direct_view is not None
             best_direct = _score_rule(best.rule, direct_view)
             direct_supported = best_direct.score >= threshold
-            engine = "rd6_calibrated+app_types_yaml" if cal_hit else "app_types_yaml_fallback"
+            engine = "rd6_calibrated+app_types_yaml" if (direct_cal_hit or cal_hit) else "app_types_yaml_fallback"
             if direct_yaml_hit and direct_best is not None and best.rule.name != direct_best.rule.name:
                 # Direct evidence already qualifies a primary winner; never let unverified derived
                 # evidence reverse the direct primary ranking or inflate the persisted corpus score.
@@ -268,6 +526,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
                     signal_rows=primary_signals,
                     derived_candidate=derived_candidate,
                 )
+                _remove_prior_classifier_leads(report)
                 _append_investigation_lead(
                     report,
                     primary,
@@ -298,11 +557,45 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
                 direct_score=best_direct.score,
                 signal_rows=signal_rows,
             )
+            _remove_prior_classifier_leads(report)
             _append_investigation_lead(
                 report,
                 best,
                 source_refs=source_refs,
                 direct_supported=direct_supported,
+            )
+            return
+
+        if direct_cal_hit and direct_cal_result is not None:
+            _write_calibrated_classification(
+                report,
+                direct_cal_result,
+                direct_calibrated_meta,
+                direct_supported=True,
+            )
+            _remove_prior_classifier_leads(report)
+            _append_calibrated_lead(
+                report,
+                direct_cal_result,
+                direct_supported=True,
+            )
+            return
+
+        if cal_hit and cal_result is not None:
+            derived_refs, derived_sources = _collect_report_derived_refs(report, cal_result.type)
+            _write_calibrated_classification(
+                report,
+                cal_result,
+                calibrated_meta,
+                direct_supported=False,
+                derived_sources=derived_sources,
+            )
+            _remove_prior_classifier_leads(report)
+            _append_calibrated_lead(
+                report,
+                cal_result,
+                direct_supported=False,
+                source_refs=derived_refs,
             )
             return
 
@@ -328,6 +621,7 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
             reason = cal_result.reason
         else:
             reason = "无任何类型规则命中信号"
+        _remove_prior_classifier_leads(report)
         _write_undetermined(
             report,
             reason=reason,
@@ -658,6 +952,8 @@ def _build_corpus(
         parts.append(str(getattr(finding, "description", "") or ""))
 
     for lead in getattr(report, "leads", None) or []:
+        if _is_classifier_lead(lead):
+            continue
         if not _lead_selected(
             lead, include_direct=include_direct, derived_sources=derived_sources
         ):
@@ -800,7 +1096,7 @@ def _write_classification(
         "heuristic_kind": "weak_yaml_rule_fallback"
         if engine == "app_types_yaml_fallback"
         else "weak_offline_calibrated_model",
-        "advisory_only": True,
+        "advisory_only": not direct_supported,
     }
     if calibrated is not None:
         payload["calibrated"] = calibrated

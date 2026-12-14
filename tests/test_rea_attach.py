@@ -277,11 +277,23 @@ def test_rea_attach_digest_html_and_typed_load_keep_report_bytes(
     assert summary["closure_evaluated"] is False
     assert summary["identity"] == "declared"
     published = json.loads((out / "report.json").read_text(encoding="utf-8"))
-    assert _without_observations(published) == _without_observations(original)
     assert published["meta"]["closure"] == original["meta"]["closure"]
-    assert published["leads"] == original["leads"]
-    assert published["endpoints"] == original["endpoints"]
+    assert published["meta"]["custom_note"] == original["meta"]["custom_note"]
+    assert published["mystery_top"] == original["mystery_top"]
+    # Existing leads and endpoints stay intact while verified observations are promoted.
+    assert published["leads"][: len(original["leads"])] == original["leads"]
+    assert published["endpoints"][: len(original["endpoints"])] == original["endpoints"]
     entry = published["meta"]["web_observations"][0]
+    assert isinstance(entry.get("promoted_counts"), dict)
+    assert set(entry["promoted_counts"]) == {"endpoints", "leads", "config_leads", "findings"}
+    assert entry["promoted_counts"]["endpoints"] >= 1
+    promoted_eps = published["endpoints"][len(original["endpoints"]) :]
+    assert promoted_eps
+    assert all(
+        ev["source"] == "web-observation" and ev["scope"] == "case_evidence"
+        for ep in promoted_eps
+        for ev in ep.get("evidences", [])
+    )
     assert entry["source_sha256"] == raw_sha
     assert entry["provider"] == "rea"
     assert entry["coverage_status"] == "partial"
@@ -632,3 +644,123 @@ def test_attach_copies_dex_receipt_and_rejects_a_hash_mismatch(
         mod.attach(bundle, bad, rejected)
     assert str(raised.value) == "dex_receipt_mismatch"
     assert not rejected.exists()
+
+
+def test_attach_promotes_context_bound_domain_and_keeps_unbound_non_direct(
+    plugin_src: Path, tmp_path: Path
+) -> None:
+    bundle = tmp_path / "bundle-domain"
+    script_text = f'window.apiBase = "https://api.example.com/v1/init?auth={_TOKEN}";\n'
+    _rea_bundle(plugin_src, bundle, text=script_text)
+
+    report = tmp_path / "case.json"
+    _case(report)
+    context = tmp_path / "context.json"
+    _context(context)
+    mod = _attach_mod(plugin_src)
+
+    bound_out = tmp_path / "bound"
+    mod.attach(bundle, report, bound_out, context_record=context)
+    bound_payload = json.loads((bound_out / "report.json").read_text(encoding="utf-8"))
+    assert _TOKEN not in (bound_out / "report.json").read_text(encoding="utf-8")
+    assert _TOKEN not in (bound_out / "report.digest.json").read_text(encoding="utf-8")
+    assert _TOKEN not in (bound_out / "report.html").read_text(encoding="utf-8")
+    entry = bound_payload["meta"]["web_observations"][-1]
+    assert entry["promoted_counts"]["endpoints"] >= 1
+    domain_lead = next(
+        row for row in bound_payload["leads"]
+        if row.get("category") == "DOMAIN" and row.get("value") == "api.example.com"
+    )
+    assert domain_lead["advice"] == "建议调证"
+    assert domain_lead["base_advice"] == "建议调证"
+    assert all(
+        ref["source"] == "web-observation" and ref["scope"] == "case_evidence"
+        for ref in domain_lead["source_refs"]
+    )
+
+    # Without context binding, promoted leads stay non-direct external-web-observation (待核).
+    unbound_out = tmp_path / "unbound"
+    mod.attach(bundle, report, unbound_out)
+    unbound_payload = json.loads((unbound_out / "report.json").read_text(encoding="utf-8"))
+    unbound_lead = next(
+        row for row in unbound_payload["leads"]
+        if row.get("category") == "DOMAIN" and row.get("value") == "api.example.com"
+    )
+    assert unbound_lead["advice"] == "待核"
+    assert all(
+        ref["source"] == "external-web-observation" and ref["scope"] == "batch_reference"
+        for ref in unbound_lead["source_refs"]
+    )
+
+
+def test_attach_scrubs_wss_userinfo_protocol_relative_relative_paths_and_lead_finding_fields(
+    plugin_src: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Red-Team Finding 3 adversarial check: wss://, user:pass@, //host/path?k=, relative /path?k=,
+    and lead/finding metadata fields MUST never leak tokens or credentials."""
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope, Finding, Lead, LeadCategory, Severity
+
+    mod = _attach_mod(plugin_src)
+    secret_a = "SECRET_WSS_TOKEN_991"
+    secret_b = "SECRET_USERINFO_PASS_992"
+    secret_c = "SECRET_PROTO_REL_993"
+    secret_d = "SECRET_REL_PATH_994"
+    secret_e = "SECRET_LEAD_SUBJECT_995"
+    secret_f = "SECRET_FINDING_TITLE_996"
+
+    assert mod._strip_url_query(f"wss://admin:{secret_b}@ws.example.com:8443/live?token={secret_a}#frag") == (
+        "wss://ws.example.com:8443/live"
+    )
+    assert mod._strip_url_query(f"//user:{secret_b}@cdn.example.com/app.js?sig={secret_c}#h") == (
+        "//cdn.example.com/app.js"
+    )
+    assert mod._scrub_config_value(f"apiPath=/v1/login?token={secret_d}#frag") == "apiPath=/v1/login"
+
+    parsed_stub = {
+        "endpoints": [
+            Endpoint(
+                value=f"wss://admin:{secret_b}@ws.example.com:8443/live?token={secret_a}",
+                kind="url",
+                evidences=[Evidence(source="web", location=f"//cdn.example.com/s.js?k={secret_c}", snippet="ws")],
+            ),
+            Endpoint(
+                value=f"//user:{secret_b}@cdn.example.com/cfg.js?sig={secret_c}",
+                kind="url",
+                evidences=[Evidence(source="web", location="bundle", snippet="cfg")],
+            ),
+        ],
+        "leads": [
+            Lead(
+                category=LeadCategory.CONFIG_KEY,
+                value=f"apiPath=/v1/login?token={secret_d}#frag",
+                subject=f"Config via https://admin:{secret_b}@api.example.com/s?x={secret_e}",
+                where_to_request=f"Check wss://ws.example.com/ws?tok={secret_e}",
+                evidence_to_obtain=[f"Capture //cdn.example.com/init?k={secret_e}"],
+                notes=f"Path /v2/auth?secret={secret_d}",
+                source_refs=[Evidence(source="web", location=f"https://api.example.com/a?t={secret_e}", snippet="x", scope=EvidenceScope.CASE_EVIDENCE)],
+            )
+        ],
+        "findings": [
+            Finding(
+                id="WEB-SCRUB-1",
+                title=f"Leak at wss://user:{secret_b}@ws.example.com/t?k={secret_f}",
+                severity=Severity.MEDIUM,
+                category="web",
+                description=f"See //cdn.example.com/app.js?t={secret_f}",
+                recommendation=f"Inspect /v1/auth?k={secret_f}",
+                evidences=[Evidence(source="web", location=f"https://api.example.com/?k={secret_f}", snippet="f")],
+            )
+        ],
+    }
+    monkeypatch.setattr("fxapk.core.web_supplement._parse_verified", lambda _v: parsed_stub)
+    payload: dict[str, object] = {"meta": {}, "endpoints": [], "leads": [], "findings": []}
+    counts = mod._promote_verified_observation(payload, {"raw_sha": "a" * 64}, identity="declared")
+    assert counts["endpoints"] == 2
+    assert counts["config_leads"] == 1
+    assert counts["findings"] == 1
+    blob = json.dumps(payload, ensure_ascii=False)
+    for leaked in (secret_a, secret_b, secret_c, secret_d, secret_e, secret_f):
+        assert leaked not in blob
+    assert "wss://ws.example.com:8443/live" in blob
+    assert "//cdn.example.com/cfg.js" in blob
+    assert "apiPath=/v1/login" in blob

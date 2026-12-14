@@ -1,10 +1,11 @@
-"""Opt-in CLI plugin for offline ELF/APK SSL uprobe static offset verification.
+"""Lazy-loaded CLI plugin for offline ELF/APK SSL uprobe static offset verification.
 
 Cold-start & forensic invariants:
 - Importing this module or calling :func:`load_plugin` / ``register_cli`` NEVER
   imports ``uprobe_offset_locator`` or loads ``ssl_uprobe_signatures.v1.json``.
-- ``fxapk/plugins/registry.py`` keeps this plugin disabled unless
-  ``FXAPK_ENABLE_EBPF=1`` is explicitly set in the process environment.
+- ``fxapk/plugins/registry.py`` enables this plugin by default via command-scoped
+  lazy loading and disables it when ``FXAPK_DISABLE_EBPF=1``,
+  ``FXAPK_ENABLE_EBPF=0``, or root CLI ``--disable-ebpf`` is set.
   Enabling the CLI never authorizes live device access, ``adb``, or BPF attachment.
 - Read-only bounded local file / APK-member parsing only; rejects symlinks,
   Windows junctions/reparse points, path traversal, and ambiguous/unverified offsets.
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from .uprobe_offset_locator import UprobeOffsetLocator
 
 EBPF_OPT_IN_ENV = "FXAPK_ENABLE_EBPF"
+EBPF_OPT_OUT_ENV = "FXAPK_DISABLE_EBPF"
 CAPABILITIES_SCHEMA = "fxapk.ebpf_plugin_capabilities.v1"
 RECEIPT_SCHEMA = "fxapk.ebpf_uprobe_receipt.v1"
 SIGNATURES_RESOURCE_NAME = "ssl_uprobe_signatures.v1.json"
@@ -87,7 +89,7 @@ _CACHED_LOCATOR: UprobeOffsetLocator | None = None
 ebpf_app = typer.Typer(
     add_completion=False,
     rich_markup_mode=None,
-    help="Opt-in offline ELF/APK SSL uprobe static offset locator.",
+    help="Offline ELF/APK SSL uprobe static offset locator.",
 )
 
 
@@ -100,8 +102,10 @@ class EbpfPluginError(ValueError):
 
 
 def is_ebpf_enabled() -> bool:
-    """Return True only when ``FXAPK_ENABLE_EBPF=1`` is explicitly set."""
-    return os.environ.get(EBPF_OPT_IN_ENV) == "1"
+    """Return True unless eBPF is explicitly opted out via env or CLI."""
+    from fxapk.plugins.registry import is_plugin_disabled
+
+    return not is_plugin_disabled("ebpf")
 
 
 def _forensic_boundary() -> dict[str, bool]:
@@ -341,6 +345,7 @@ def capabilities_report() -> dict[str, Any]:
             "plugin": "fxapk-ebpf",
             "version": __version__,
             "opt_in_env": EBPF_OPT_IN_ENV,
+            "opt_out_env": EBPF_OPT_OUT_ENV,
             "opt_in_enabled": is_ebpf_enabled(),
             "live_attach_authorized": False,
             "forensic_boundary": _forensic_boundary(),
@@ -357,6 +362,7 @@ def capabilities_report() -> dict[str, Any]:
         "plugin": "fxapk-ebpf",
         "version": __version__,
         "opt_in_env": EBPF_OPT_IN_ENV,
+        "opt_out_env": EBPF_OPT_OUT_ENV,
         "opt_in_enabled": is_ebpf_enabled(),
         "live_attach_authorized": False,
         "supported_abis": sorted(SUPPORTED_ABIS),

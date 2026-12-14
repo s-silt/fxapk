@@ -102,28 +102,41 @@ def _rea_entry(load, *, distribution: str = "fxapk-rea", value: str = "fxapk_rea
     )
 
 
-def _set_rea_optin(monkeypatch, optin: str | None) -> None:
-    if optin is None:
-        monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
-    else:
-        monkeypatch.setenv("FXAPK_ENABLE_REA", optin)
+def _clear_rea_env(monkeypatch) -> None:
+    monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    monkeypatch.delenv("FXAPK_DISABLE_REA", raising=False)
 
 
-@pytest.mark.parametrize("optin", [None, "", "0", "false", "true", "yes", " 1 "])
-def test_rea_disabled_unless_exact_opt_in(monkeypatch, optin: str | None) -> None:
+def _clear_ebpf_env(monkeypatch) -> None:
+    monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
+    monkeypatch.delenv("FXAPK_DISABLE_EBPF", raising=False)
+
+
+@pytest.mark.parametrize(
+    ("disable_val", "enable_val"),
+    [("1", None), (None, "0"), ("1", "1"), ("1", "0")],
+)
+def test_rea_disabled_when_explicitly_opted_out(
+    monkeypatch, disable_val: str | None, enable_val: str | None
+) -> None:
     def fake_load():
         pytest.fail("disabled plugin imported")
 
     monkeypatch.setattr(registry, "_entry_points", lambda: [_rea_entry(fake_load)])
-    _set_rea_optin(monkeypatch, optin)
+    _clear_rea_env(monkeypatch)
+    if disable_val is not None:
+        monkeypatch.setenv("FXAPK_DISABLE_REA", disable_val)
+    if enable_val is not None:
+        monkeypatch.setenv("FXAPK_ENABLE_REA", enable_val)
 
     plugins, statuses = registry.discover_plugins()
 
     assert plugins == []
-    assert statuses == [{"name": "rea", "status": "disabled", "reason": "rea_opt_in_required"}]
+    assert statuses == [{"name": "rea", "status": "disabled", "reason": "rea_disabled"}]
 
 
-def test_rea_exact_opt_in_loads_stub_once(monkeypatch) -> None:
+@pytest.mark.parametrize("enable_val", [None, "", "1", "true"])
+def test_rea_enabled_by_default_loads_stub_once(monkeypatch, enable_val: str | None) -> None:
     calls: list[bool] = []
     plugin = SimpleNamespace(name="rea", api_version="1", register_cli=lambda app: None)
 
@@ -132,7 +145,9 @@ def test_rea_exact_opt_in_loads_stub_once(monkeypatch) -> None:
         return lambda: plugin
 
     monkeypatch.setattr(registry, "_entry_points", lambda: [_rea_entry(fake_load)])
-    monkeypatch.setenv("FXAPK_ENABLE_REA", "1")
+    _clear_rea_env(monkeypatch)
+    if enable_val is not None:
+        monkeypatch.setenv("FXAPK_ENABLE_REA", enable_val)
 
     plugins, statuses = registry.discover_plugins()
 
@@ -150,7 +165,7 @@ def test_enabled_rea_rejects_spoofed_distribution_without_load(monkeypatch) -> N
 
     entry = _rea_entry(fake_load, distribution="unrelated-distribution")
     monkeypatch.setattr(registry, "_entry_points", lambda: [entry])
-    monkeypatch.setenv("FXAPK_ENABLE_REA", "1")
+    _clear_rea_env(monkeypatch)
 
     plugins, statuses = registry.discover_plugins()
 
@@ -172,7 +187,7 @@ def test_enabled_rea_rejects_duplicate_entries_without_load(monkeypatch, reverse
         _rea_entry(fake_load, distribution="unrelated-distribution"),
     ]
     monkeypatch.setattr(registry, "_entry_points", lambda: list(reversed(entries)) if reverse else entries)
-    monkeypatch.setenv("FXAPK_ENABLE_REA", "1")
+    _clear_rea_env(monkeypatch)
 
     plugins, statuses = registry.discover_plugins()
 
@@ -191,7 +206,8 @@ def test_disabled_rea_leaves_android_ui_loaded(monkeypatch) -> None:
 
     entries = [_trusted_entry(loaded=android_loaded), _rea_entry(fake_load)]
     monkeypatch.setattr(registry, "_entry_points", lambda: entries)
-    monkeypatch.delenv("FXAPK_ENABLE_REA", raising=False)
+    _clear_rea_env(monkeypatch)
+    monkeypatch.setenv("FXAPK_DISABLE_REA", "1")
 
     plugins, statuses = registry.discover_plugins()
 
@@ -200,12 +216,12 @@ def test_disabled_rea_leaves_android_ui_loaded(monkeypatch) -> None:
     assert [plugin.name for plugin in plugins] == ["android_ui"]
     assert statuses == [
         {"name": "android_ui", "status": "ok", "reason": ""},
-        {"name": "rea", "status": "disabled", "reason": "rea_opt_in_required"},
+        {"name": "rea", "status": "disabled", "reason": "rea_disabled"},
     ]
 
 
-@pytest.mark.parametrize("optin", [None, "1"])
-def test_register_plugin_clis_and_web_supplement_share_rea_opt_in(monkeypatch, optin: str | None) -> None:
+@pytest.mark.parametrize("disabled", [False, True])
+def test_register_plugin_clis_and_web_supplement_share_rea_opt_out(monkeypatch, disabled: bool) -> None:
     import typer
     from typer.testing import CliRunner
 
@@ -235,7 +251,9 @@ def test_register_plugin_clis_and_web_supplement_share_rea_opt_in(monkeypatch, o
         return lambda: plugin
 
     monkeypatch.setattr(registry, "_entry_points", lambda: [_rea_entry(fake_load)])
-    _set_rea_optin(monkeypatch, optin)
+    _clear_rea_env(monkeypatch)
+    if disabled:
+        monkeypatch.setenv("FXAPK_DISABLE_REA", "1")
 
     app = typer.Typer(add_completion=False)
 
@@ -249,7 +267,7 @@ def test_register_plugin_clis_and_web_supplement_share_rea_opt_in(monkeypatch, o
     assert help_result.exit_code == 0
     assert "core" in help_result.stdout
     rea_result = runner.invoke(app, ["rea", "capabilities"])
-    if optin == "1":
+    if not disabled:
         assert rea_result.exit_code == 0
         assert calls == {"load": 1, "register": 1, "run": 0}
     else:
@@ -261,13 +279,18 @@ def test_register_plugin_clis_and_web_supplement_share_rea_opt_in(monkeypatch, o
 
 @pytest.mark.parametrize(("argv", "expected"), [
     (["--version"], frozenset()),
+    (["--disable-rea", "--version"], frozenset()),
     (["--version-verbose"], frozenset()),
     (["digest", "r.json"], frozenset()),
+    (["--disable-rea", "digest", "r.json"], frozenset()),
+    (["--disable-ebpf", "case", "--help"], frozenset()),
     (["case", "--help"], frozenset()),
     (["ui", "snapshot"], frozenset({"android_ui"})),
     (["flutter", "--help"], frozenset({"flutter"})),
     (["rea", "capabilities"], frozenset({"rea"})),
+    (["--disable-rea", "rea", "capabilities"], frozenset({"rea"})),
     (["ebpf", "capabilities"], frozenset({"ebpf"})),
+    (["--disable-ebpf", "ebpf", "capabilities"], frozenset({"ebpf"})),
     (["--help"], None),
     ([], None),
     (["hermes", "x"], None),
@@ -300,8 +323,8 @@ def test_empty_selection_skips_entry_point_discovery(monkeypatch) -> None:
     assert registry.register_plugin_clis(object(), frozenset()) == []
 
 
-@pytest.mark.parametrize("optin", [None, "1"])
-def test_rea_command_selection_keeps_opt_in_guard(monkeypatch, optin) -> None:
+@pytest.mark.parametrize("optout", [None, "disable_env", "enable_zero", "cli_flag"])
+def test_rea_command_selection_supports_default_on_and_opt_out(monkeypatch, optout: str | None) -> None:
     loaded: list[bool] = []
 
     def fake_load():
@@ -309,16 +332,28 @@ def test_rea_command_selection_keeps_opt_in_guard(monkeypatch, optin) -> None:
         return lambda: SimpleNamespace(name="rea", api_version="1", register_cli=lambda app: None)
 
     monkeypatch.setattr(registry, "_entry_points", lambda: [_rea_entry(fake_load)])
-    _set_rea_optin(monkeypatch, optin)
+    _clear_rea_env(monkeypatch)
+    prev = registry.set_cli_disabled_plugins(())
+    try:
+        if optout == "disable_env":
+            monkeypatch.setenv("FXAPK_DISABLE_REA", "1")
+        elif optout == "enable_zero":
+            monkeypatch.setenv("FXAPK_ENABLE_REA", "0")
+        elif optout == "cli_flag":
+            registry.set_cli_disabled_plugins({"rea"})
 
-    _plugins, statuses = registry.discover_plugins(registry.plugins_for_argv(["rea", "x"], set()))
+        _plugins, statuses = registry.discover_plugins(registry.plugins_for_argv(["rea", "x"], set()))
+    finally:
+        registry.set_cli_disabled_plugins(prev)
 
-    assert loaded == ([True] if optin == "1" else [])
-    assert statuses[0]["status"] == ("ok" if optin == "1" else "disabled")
+    enabled = optout is None
+    assert loaded == ([True] if enabled else [])
+    assert statuses[0]["status"] == ("ok" if enabled else "disabled")
+    assert statuses[0]["reason"] == ("" if enabled else "rea_disabled")
 
 
-@pytest.mark.parametrize("optin", [None, "", "0", "false", "1"])
-def test_ebpf_command_selection_keeps_opt_in_guard(monkeypatch, optin: str | None) -> None:
+@pytest.mark.parametrize("optout", [None, "disable_env", "enable_zero", "cli_flag"])
+def test_ebpf_command_selection_supports_default_on_and_opt_out(monkeypatch, optout: str | None) -> None:
     loaded: list[bool] = []
 
     def fake_load():
@@ -332,13 +367,51 @@ def test_ebpf_command_selection_keeps_opt_in_guard(monkeypatch, optin: str | Non
         load=fake_load,
     )
     monkeypatch.setattr(registry, "_entry_points", lambda: [entry])
-    if optin is None:
-        monkeypatch.delenv("FXAPK_ENABLE_EBPF", raising=False)
-    else:
-        monkeypatch.setenv("FXAPK_ENABLE_EBPF", optin)
+    _clear_ebpf_env(monkeypatch)
+    prev = registry.set_cli_disabled_plugins(())
+    try:
+        if optout == "disable_env":
+            monkeypatch.setenv("FXAPK_DISABLE_EBPF", "1")
+        elif optout == "enable_zero":
+            monkeypatch.setenv("FXAPK_ENABLE_EBPF", "0")
+        elif optout == "cli_flag":
+            registry.set_cli_disabled_plugins({"ebpf"})
 
-    _plugins, statuses = registry.discover_plugins(registry.plugins_for_argv(["ebpf", "capabilities"], set()))
+        _plugins, statuses = registry.discover_plugins(registry.plugins_for_argv(["ebpf", "capabilities"], set()))
+    finally:
+        registry.set_cli_disabled_plugins(prev)
 
-    assert loaded == ([True] if optin == "1" else [])
-    assert statuses[0]["status"] == ("ok" if optin == "1" else "disabled")
-    assert statuses[0]["reason"] == ("" if optin == "1" else "ebpf_opt_in_required")
+    enabled = optout is None
+    assert loaded == ([True] if enabled else [])
+    assert statuses[0]["status"] == ("ok" if enabled else "disabled")
+    assert statuses[0]["reason"] == ("" if enabled else "ebpf_disabled")
+
+
+def test_flutter_and_web_supplement_request_scoped_plugin_names(monkeypatch) -> None:
+    """Red-Team Finding 5 regression: internal stages MUST scope discover_plugins to their own plugin."""
+    from fxapk.core import flutter_analysis, web_supplement, web_supplement_runtime
+    from fxapk.core.models import AnalysisConfig
+
+    seen_calls: list[object] = []
+
+    def fake_discover(names=None):
+        seen_calls.append(tuple(names) if names is not None else None)
+        return [], []
+
+    monkeypatch.setattr(flutter_analysis, "discover_plugins", fake_discover)
+    state = SimpleNamespace(
+        config=AnalysisConfig(flutter="auto"),
+        platform="android",
+        meta={"app_framework": {"identified": True, "name": "flutter", "own_code_libs": ["libapp.so"]}},
+        ctx=SimpleNamespace(apk_path="synthetic.apk", sample_sha256="a" * 64),
+        endpoints=[],
+        analyzer_status=[],
+    )
+    flutter_analysis.run_flutter_stage(state)
+    assert seen_calls == [("flutter",)]
+
+    seen_calls.clear()
+    monkeypatch.setattr(registry, "discover_plugins", fake_discover)
+    web_supplement.discover_plugins()
+    web_supplement_runtime._load_plugin()
+    assert seen_calls == [("rea",), ("rea",)]
