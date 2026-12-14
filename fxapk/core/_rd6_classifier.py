@@ -1915,29 +1915,63 @@ def _build_signal_fields(
                 rem_direct_ep_c -= used_d
                 rem_direct_corpus -= used_d
 
+            derived_truncation: dict[str, dict[str, int]] = {}
+
+            def _ingest_derived_candidates(raw_list: object, src_key: str) -> None:
+                nonlocal rem_corpus
+                if not isinstance(raw_list, (list, tuple)):
+                    return
+                valid_idx = 0
+                total = 0
+                included = 0
+                truncated = 0
+                dropped = 0
+                scan_cap = MAX_ENDPOINTS
+                for seen_idx, raw_item in enumerate(raw_list):
+                    if seen_idx >= scan_cap:
+                        excess = len(raw_list) - scan_cap
+                        if excess > 0:
+                            total += excess
+                            dropped += excess
+                        break
+                    if not isinstance(raw_item, str):
+                        continue
+                    stripped = raw_item.strip()
+                    if not stripped:
+                        continue
+                    valid_idx += 1
+                    raw_cut = len(stripped) > MAX_ITEM_CHARS
+                    cleaned = _strip_anti_fraud_warning_clauses(stripped[:MAX_ITEM_CHARS])
+                    if not cleaned:
+                        continue
+                    total += 1
+                    if valid_idx > 128 or rem_corpus <= 0:
+                        dropped += 1
+                        continue
+                    chunk = cleaned[: min(128, rem_corpus)]
+                    corpus_parts.append(chunk)
+                    if collect_attribution:
+                        attr_corpus_items.append(((src_key,), chunk))
+                    rem_corpus -= len(chunk) + 1
+                    if raw_cut or len(chunk) < len(cleaned):
+                        truncated += 1
+                    else:
+                        included += 1
+                if truncated > 0 or dropped > 0:
+                    derived_truncation[src_key] = {
+                        "total": total,
+                        "included": included,
+                        "truncated": truncated,
+                        "dropped": dropped,
+                    }
+
             hermes_meta = _safe_map_get(raw_meta, "hermes_analysis")
             if (
                 isinstance(hermes_meta, dict)
                 and hermes_meta.get("status") in ("ok", "partial")
                 and _is_admitted_flag(hermes_meta.get("admitted"))
             ):
-                for cue in _as_str_list(
-                    hermes_meta.get("feature_candidates"),
-                    max_items=128,
-                    max_item_chars=MAX_ITEM_CHARS,
-                ):
-                    if rem_corpus <= 0:
-                        break
-                    n_before = len(corpus_parts)
-                    rem_corpus = _append_cleaned_bounded(
-                        corpus_parts,
-                        rem_corpus,
-                        cue,
-                        read_cap=MAX_ITEM_CHARS,
-                        emit_cap=128,
-                    )
-                    if collect_attribution and len(corpus_parts) > n_before:
-                        attr_corpus_items.append((("derived-hermes",), corpus_parts[-1]))
+                _ingest_derived_candidates(hermes_meta.get("feature_candidates"), "derived-hermes")
 
             flutter_meta = _safe_map_get(raw_meta, "flutter_analysis")
             if (
@@ -1945,23 +1979,7 @@ def _build_signal_fields(
                 and flutter_meta.get("status") in ("ok", "partial")
                 and _is_admitted_flag(flutter_meta.get("admitted"))
             ):
-                for term in _as_str_list(
-                    flutter_meta.get("business_terms"),
-                    max_items=128,
-                    max_item_chars=MAX_ITEM_CHARS,
-                ):
-                    if rem_corpus <= 0:
-                        break
-                    n_before = len(corpus_parts)
-                    rem_corpus = _append_cleaned_bounded(
-                        corpus_parts,
-                        rem_corpus,
-                        term,
-                        read_cap=MAX_ITEM_CHARS,
-                        emit_cap=128,
-                    )
-                    if collect_attribution and len(corpus_parts) > n_before:
-                        attr_corpus_items.append((("derived-native",), corpus_parts[-1]))
+                _ingest_derived_candidates(flutter_meta.get("business_terms"), "derived-native")
 
             corpus = " ".join(corpus_parts).lower()
             direct_corpus = " ".join(direct_corpus_parts).lower()
@@ -2004,6 +2022,7 @@ def _build_signal_fields(
                 "repack_verdict": repack_verdict,
                 "is_hardened": hardened_flag,
                 "corpus_provenance_verified": True,
+                "derived_corpus_truncation": derived_truncation,
             }
             if collect_attribution:
                 fields["_attr_path_items"] = attr_path_items
@@ -2122,6 +2141,27 @@ def _score_signal_fields(fields: dict[str, Any]) -> list[int]:
         1 if _contains_any(pay_kw, _PAY_KW_REBATE_TOKENS) else 0,
         1 if ("qq" in contacts or "wechat" in contacts) else 0,
     ]
+
+
+def extract_signal_features_with_receipts(
+    report_or_view: Any,
+    *,
+    repack_identity: Any = None,
+    is_hardened: bool | None = None,
+    runtime_c2_confirmed: bool | None = None,
+    implant_attributed: bool | None = None,
+) -> tuple[list[int], dict[str, dict[str, int]]]:
+    """Extract ordered binary feature vector plus per-source derived corpus truncation receipts."""
+    fields = _build_signal_fields(
+        report_or_view,
+        repack_identity=repack_identity,
+        is_hardened=is_hardened,
+        runtime_c2_confirmed=runtime_c2_confirmed,
+        implant_attributed=implant_attributed,
+    )
+    trunc = fields.get("derived_corpus_truncation")
+    receipts: dict[str, dict[str, int]] = dict(trunc) if isinstance(trunc, dict) else {}
+    return _score_signal_fields(fields), receipts
 
 
 def extract_signal_features(

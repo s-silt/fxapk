@@ -2318,6 +2318,7 @@ def _build_raw_zip(
             local_plain_size = int(
                 spec.get("lfh_plain_size_override", 0 if (flags & 0x8) else len(payload))  # type: ignore[arg-type]
             )
+            lfh_extra_bytes = bytes(spec.get("lfh_extra", b""))  # type: ignore[arg-type]
             local_buf.extend(
                 struct.pack(
                     "<4s5H3L2H",
@@ -2331,10 +2332,11 @@ def _build_raw_zip(
                     local_comp_size,
                     local_plain_size,
                     len(lfh_name_bytes),
-                    0,
+                    len(lfh_extra_bytes),
                 )
             )
             local_buf.extend(lfh_name_bytes)
+            local_buf.extend(lfh_extra_bytes)
             local_buf.extend(comp)
             if flags & 0x8:
                 local_buf.extend(struct.pack("<4s3L", b"PK\x07\x08", crc, len(comp), len(payload)))
@@ -2701,6 +2703,47 @@ def test_pr_i1_target_scoped_zip_accepts_unrelated_andresguard_decoys_and_reject
     assert res_stored_anc_flags["metadata"]["status"] == "failed"
     assert res_stored_anc_flags["metadata"]["reason"] == "archive_local_header_invalid"
     assert res_stored_anc_flags["endpoints"] == []
+
+    # 16) Non-target ZIP64 local span (0xFFFFFFFF + tag 0x0001) crossing into libapp.so MUST fail closed,
+    #     and 0xFFFFFFFF without a valid ZIP64 extra field MUST fail closed as archive_local_header_invalid!
+    z64_overlap_extra = struct.pack("<HHQQ", 1, 16, 4, len(valid_libapp) + 512)
+    res_z64_overlap = _run_apk(
+        "nontarget-zip64-overlap.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"assets/z64_overlap.bin",
+                "data": b"tiny",
+                "method": zipfile.ZIP_DEFLATED,
+                "lfh_plain_size_override": 0xFFFFFFFF,
+                "lfh_comp_size_override": 0xFFFFFFFF,
+                "lfh_extra": z64_overlap_extra,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_z64_overlap["metadata"]["status"] == "failed"
+    assert res_z64_overlap["metadata"]["reason"] == "apk_zip_member_overlap"
+    assert res_z64_overlap["endpoints"] == []
+
+    res_z64_missing = _run_apk(
+        "nontarget-zip64-missing-extra.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"assets/z64_missing.bin",
+                "data": b"tiny",
+                "method": zipfile.ZIP_DEFLATED,
+                "lfh_comp_size_override": 0xFFFFFFFF,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_z64_missing["metadata"]["status"] == "failed"
+    assert res_z64_missing["metadata"]["reason"] == "archive_local_header_invalid"
+    assert res_z64_missing["endpoints"] == []
 
 
 

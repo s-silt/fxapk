@@ -35,6 +35,7 @@ from fxapk.core._rd6_classifier import (
     classify_feature_vector,
     collect_contributing_derived_sources,
     extract_signal_features,
+    extract_signal_features_with_receipts,
     load_calibrated_weights,
     load_default_calibrated_weights,
     repack_guard_blocks_vector,
@@ -400,11 +401,12 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
     3) 结合 ``app_types.yaml`` 规则与 RD6 校准结果写 ``report.meta["app_classification"]``
        并按需追加针对性调证 Lead（只追加、不改已有 Lead，不改 closure/评级上限）。
     """
+    derived_truncation: dict[str, dict[str, int]] = {}
     try:
         if not isinstance(getattr(report, "meta", None), dict):
             return
 
-        features = extract_signal_features(report)
+        features, derived_truncation = extract_signal_features_with_receipts(report)
         direct_report = _build_direct_report(report)
         direct_features = extract_signal_features(direct_report)
         direct_cal_result, direct_calibrated_meta = _run_rd6_calibrated(
@@ -642,6 +644,11 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
         )
     except Exception:  # noqa: BLE001 — 分类失败绝不炸 pipeline，report 原样返回
         logger.exception("[classify] App 类型分类异常，report 原样返回（不影响其余结果）")
+    finally:
+        if derived_truncation and isinstance(getattr(report, "meta", None), dict):
+            cls_payload = report.meta.get("app_classification")
+            if isinstance(cls_payload, dict):
+                cls_payload["derived_corpus_truncation"] = derived_truncation
 
 
 # ---------------------------------------------------------------------------

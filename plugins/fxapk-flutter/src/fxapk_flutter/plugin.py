@@ -515,6 +515,51 @@ def _item_collision_keys(item: zipfile.ZipInfo) -> tuple[str, ...]:
     return tuple(keys)
 
 
+def _resolve_lfh_zip64_sizes(
+    lfh_usize: int,
+    lfh_csize: int,
+    extra: bytes,
+    archive_error: type[Exception],
+    *,
+    apk_alignment: bool = True,
+) -> tuple[int, int]:
+    """Resolve 0xFFFFFFFF ZIP64 sentinel sizes from an LFH extra field (fail closed if malformed)."""
+    if lfh_usize != 0xFFFFFFFF and lfh_csize != 0xFFFFFFFF:
+        return lfh_usize, lfh_csize
+    cursor = 0
+    extended: bytes | None = None
+    while cursor < len(extra):
+        if cursor + 4 > len(extra):
+            if apk_alignment and not any(extra[cursor:]):
+                break
+            raise archive_error("archive_local_header_invalid")
+        tag, length = struct.unpack_from("<HH", extra, cursor)
+        cursor += 4
+        if cursor + length > len(extra):
+            raise archive_error("archive_local_header_invalid")
+        if tag == 1:
+            if extended is not None:
+                raise archive_error("archive_local_header_invalid")
+            extended = extra[cursor : cursor + length]
+        cursor += length
+    if extended is None:
+        raise archive_error("archive_local_header_invalid")
+    offset = 0
+    resolved_usize = lfh_usize
+    resolved_csize = lfh_csize
+    if resolved_usize == 0xFFFFFFFF:
+        if len(extended) < offset + 8:
+            raise archive_error("archive_local_header_invalid")
+        resolved_usize = struct.unpack_from("<Q", extended, offset)[0]
+        offset += 8
+    if resolved_csize == 0xFFFFFFFF:
+        if len(extended) < offset + 8:
+            raise archive_error("archive_local_header_invalid")
+        resolved_csize = struct.unpack_from("<Q", extended, offset)[0]
+        offset += 8
+    return resolved_usize, resolved_csize
+
+
 def _is_exact_empty_ancestor_dir(item: zipfile.ZipInfo, ancestor: str) -> bool:
     """Return True iff *item* is an exact canonical empty directory entry for *ancestor*."""
     expected = f"{ancestor}/"
@@ -658,20 +703,34 @@ class _StreamingApkZip:
                         _,
                         anc_lfh_csize,
                         anc_lfh_usize,
-                        _,
-                        _,
+                        anc_namesize,
+                        anc_extrasize,
                     ) = struct.unpack("<4s5H3L2H", ancestor_hdr)
+                    anc_extra = b""
+                    if anc_lfh_csize == 0xFFFFFFFF or (
+                        anc_method == zipfile.ZIP_STORED and anc_lfh_usize == 0xFFFFFFFF
+                    ):
+                        anc_pos = item.header_offset + 30 + anc_namesize + anc_extrasize
+                        if anc_pos > size or anc_pos > boundary:
+                            raise archive_error("apk_zip_member_overlap")
+                        self.stream.seek(item.header_offset + 30 + anc_namesize)
+                        anc_extra = self.stream.read(anc_extrasize)
+                        if len(anc_extra) != anc_extrasize:
+                            raise archive_error("archive_local_header_invalid")
+                        anc_lfh_usize, anc_lfh_csize = _resolve_lfh_zip64_sizes(
+                            anc_lfh_usize, anc_lfh_csize, anc_extra, archive_error
+                        )
                     read_local_header(self.stream, item, apk_alignment=True)
                     pos = self.stream.tell()
                     if pos > size or pos + item.compress_size > boundary:
                         raise archive_error("apk_zip_member_overlap")
-                    if anc_lfh_csize not in (0, 0xFFFFFFFF) and (
+                    if anc_lfh_csize != 0 and (
                         pos + anc_lfh_csize > size or pos + anc_lfh_csize > boundary
                     ):
                         raise archive_error("apk_zip_member_overlap")
                     if (
                         anc_method == zipfile.ZIP_STORED
-                        and anc_lfh_usize not in (0, 0xFFFFFFFF)
+                        and anc_lfh_usize != 0
                         and (pos + anc_lfh_usize > size or pos + anc_lfh_usize > boundary)
                     ):
                         raise archive_error("apk_zip_member_overlap")
@@ -708,19 +767,29 @@ class _StreamingApkZip:
                 pos = item.header_offset + 30 + namesize + extrasize
                 if pos > size or pos + item.compress_size > boundary:
                     raise archive_error("apk_zip_member_overlap")
-                if lfh_csize not in (0, 0xFFFFFFFF) and (
-                    pos + lfh_csize > size or pos + lfh_csize > boundary
+                lfh_name_raw = self.stream.read(namesize)
+                if len(lfh_name_raw) != namesize:
+                    raise archive_error("archive_local_header_invalid")
+                resolved_usize, resolved_csize = lfh_usize, lfh_csize
+                if lfh_csize == 0xFFFFFFFF or (
+                    lfh_method == zipfile.ZIP_STORED and lfh_usize == 0xFFFFFFFF
+                ):
+                    lfh_extra_raw = self.stream.read(extrasize)
+                    if len(lfh_extra_raw) != extrasize:
+                        raise archive_error("archive_local_header_invalid")
+                    resolved_usize, resolved_csize = _resolve_lfh_zip64_sizes(
+                        lfh_usize, lfh_csize, lfh_extra_raw, archive_error
+                    )
+                if resolved_csize != 0 and (
+                    pos + resolved_csize > size or pos + resolved_csize > boundary
                 ):
                     raise archive_error("apk_zip_member_overlap")
                 if (
                     lfh_method == zipfile.ZIP_STORED
-                    and lfh_usize not in (0, 0xFFFFFFFF)
-                    and (pos + lfh_usize > size or pos + lfh_usize > boundary)
+                    and resolved_usize != 0
+                    and (pos + resolved_usize > size or pos + resolved_usize > boundary)
                 ):
                     raise archive_error("apk_zip_member_overlap")
-                lfh_name_raw = self.stream.read(namesize)
-                if len(lfh_name_raw) != namesize:
-                    raise archive_error("archive_local_header_invalid")
                 lfh_candidates = [
                     lfh_name_raw.decode("utf-8" if (lfh_flags & 0x800) else "cp437", errors="replace")
                 ]

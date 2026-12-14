@@ -961,3 +961,40 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
     assert len(trunc_leads) == 1
     assert [ref.source for ref in trunc_leads[0].source_refs] == ["derived-native"]
 
+    # 6) Exhausting RD6 shared corpus budget (16,384 chars) with neutral prior findings MUST
+    #    record per-source derived_corpus_truncation receipts in both report & build_digest!
+    from fxapk.report.digest import build_digest
+    from fxapk.report.json import to_dict
+
+    budget_rep = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+        hermes_analysis={"status": "ok", "feature_candidates": ["无障碍静默劫持"]},
+        flutter_analysis={"status": "partial", "business_terms": ["刷单返佣", "抢单任务"]},
+    )
+    neutral_pad = "neutral_diagnostic_token_" * 20  # 500 chars each; 40 findings > 16,384 chars
+    budget_rep.findings = [
+        Finding(
+            id=f"N{idx:02d}",
+            title=f"常规诊断项{idx:02d}",
+            severity=Severity.INFO,
+            category="info",
+            description=neutral_pad,
+        )
+        for idx in range(40)
+    ]
+    classify_app(budget_rep)
+    budget_cls = budget_rep.meta["app_classification"]
+    trunc_map = budget_cls.get("derived_corpus_truncation")
+    assert isinstance(trunc_map, dict)
+    assert trunc_map["derived-hermes"] == {"total": 1, "included": 0, "truncated": 0, "dropped": 1}
+    assert trunc_map["derived-native"] == {"total": 2, "included": 0, "truncated": 0, "dropped": 2}
+    budget_dict = to_dict(budget_rep)
+    assert budget_dict["meta"]["app_classification"]["derived_corpus_truncation"] == trunc_map
+    digest_out = build_digest(budget_dict)
+    assert digest_out["app_classification"]["derived_corpus_truncation"] == trunc_map
+    # Non-truncated reports MUST omit derived_corpus_truncation (zero noise / 0-diff).
+    assert "derived_corpus_truncation" not in mixed_cls
+
