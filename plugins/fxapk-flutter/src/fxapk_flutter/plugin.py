@@ -773,12 +773,14 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
     }
     coverage = unicode_coverage(libapp_raw)
     candidates = extract_aot_static_candidates(libapp_raw)
-    aot_static_summary = {
+    aot_static_summary: dict[str, Any] = {
         key: candidates[key]
         for key in (
             "available", "status", "reason", "snapshot", "dart_version_hint",
             "canonical_strings", "onebyte_strings", "utf16le_objects",
             "basic_han_objects", "oversized_strings_skipped",
+            "url_total_matched", "url_budget_truncated",
+            "business_term_total_matched", "business_term_budget_truncated",
         )
         if key in candidates
     }
@@ -854,6 +856,40 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
                 ],
             )
         )
+    raw_url_total = candidates.get("url_total_matched")
+    url_total_matched = (
+        raw_url_total
+        if isinstance(raw_url_total, int) and not isinstance(raw_url_total, bool) and raw_url_total >= len(endpoints)
+        else len(endpoints)
+    )
+    url_budget_truncated = (
+        bool(candidates.get("url_budget_truncated")) or url_total_matched > len(endpoints)
+    )
+    raw_term_total = candidates.get("business_term_total_matched")
+    business_term_total_matched = (
+        raw_term_total
+        if isinstance(raw_term_total, int)
+        and not isinstance(raw_term_total, bool)
+        and raw_term_total >= len(business_terms)
+        else len(business_terms)
+    )
+    business_term_budget_truncated = (
+        bool(candidates.get("business_term_budget_truncated"))
+        or business_term_total_matched > len(business_terms)
+    )
+    aot_static_summary["url_count"] = len(endpoints)
+    aot_static_summary["url_total_matched"] = url_total_matched
+    aot_static_summary["url_budget_truncated"] = url_budget_truncated
+    aot_static_summary["business_term_count"] = len(business_terms)
+    aot_static_summary["business_term_total_matched"] = business_term_total_matched
+    aot_static_summary["business_term_budget_truncated"] = business_term_budget_truncated
+
+    coverage_gaps = ["canonical_isolate_only"]
+    if url_budget_truncated:
+        coverage_gaps.append("url_budget_truncated")
+    if business_term_budget_truncated:
+        coverage_gaps.append("business_term_budget_truncated")
+
     return {
         "metadata": {
             "schema_version": "fxapk-flutter/1",
@@ -864,9 +900,14 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
             "source": source_info,
             "aot_unicode": coverage,
             "aot_static": aot_static_summary,
+            "coverage_gaps": coverage_gaps,
             "business_terms": business_terms,
             "extracted_url_count": len(endpoints),
+            "url_total_matched": url_total_matched,
+            "url_budget_truncated": url_budget_truncated,
             "business_term_count": len(business_terms),
+            "business_term_total_matched": business_term_total_matched,
+            "business_term_budget_truncated": business_term_budget_truncated,
         },
         "endpoints": endpoints,
     }

@@ -62,7 +62,6 @@ _PRIVATE_HOST_SUFFIXES = (".localhost", ".local", ".localdomain", ".lan", ".inte
 _URL_FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 _PRINTF_FLAGS = frozenset("-+ #0")
-_PRINTF_NON_ZERO_FLAGS = frozenset("-+ #")
 _PRINTF_NON_HEX_SPECS = frozenset("siuxXoOpnrgG@")
 _PRINTF_ALL_SPECS = frozenset("sdifuxXoObBcCpnaAeEgGr@")
 _ASCII_DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -962,7 +961,12 @@ def _has_ambiguous_authority_boundary(
 
 
 def _has_url_format_placeholder(url: str) -> bool:
-    """Linear O(N) case-consistent check for template placeholders and printf directives."""
+    """Linear O(N) case-consistent check for template placeholders and printf directives.
+
+    Valid RFC 3986 percent-encoded bytes (%[0-9A-Fa-f]{2} with byte value >= 0x20, e.g.
+    %20a, %20f, %20login, %E4%B8%AD) take precedence over printf placeholder detection,
+    matching fxapk-hermes worker semantics while keeping %0d/%0D and %0b/%0B case-consistent.
+    """
     if "${" in url or any(ch in url for ch in "{}<>"):
         return True
     n = len(url)
@@ -981,28 +985,26 @@ def _has_url_format_placeholder(url: str) -> bool:
         # This rejects %d/, %1$s, %.2f, %-5d, %+d, %ld, %zu, and malformed % escapes uniformly.
         if c1 not in _HEX_CHARS or c2 not in _HEX_CHARS:
             return True
-        # Valid 2-hex escapes (%0d/%0D, %0b/%0B, %20, %E4/%e4, ...) are case-equivalent;
-        # reject multi-char printf directives whose first two chars happen to be hex
-        # (e.g. %10s, %10p, %10g, %10c, %02d, %08x, %08xauth, %12$s, %10.2f) while
-        # preserving valid percent-encoded words (%20login, %20hello, %20test, %20file).
+        byte_val = int(url[pos + 1 : pos + 3], 16)
+        # Valid RFC 3986 percent-encoded bytes (>= 0x20) take strict precedence BEFORE printf
+        # checks, regardless of whether the following char is a letter ('a'..'f'), delimiter, or EOF.
+        if byte_val >= 0x20:
+            i = pos + 3
+            continue
+        # For control-byte hex prefixes (< 0x20, e.g. %02d, %08x, %08xauth, %10s, %10p, %10g,
+        # %10c, %10.2f, %12$s), reject multi-char printf directives while preserving case-consistent
+        # 2-hex escapes (%0d == %0D, %0b == %0B).
         j = pos + 1
-        has_positional = False
-        has_non_zero_flag = False
-        has_dot = False
         k = j
         while k < n and url[k].isdigit():
             k += 1
         if k > j and k < n and url[k] == "$":
-            has_positional = True
             j = k + 1
         while j < n and url[j] in _PRINTF_FLAGS:
-            if url[j] in _PRINTF_NON_ZERO_FLAGS:
-                has_non_zero_flag = True
             j += 1
         while j < n and url[j].isdigit():
             j += 1
         if j < n and url[j] == ".":
-            has_dot = True
             j += 1
             while j < n and url[j].isdigit():
                 j += 1
@@ -1011,18 +1013,16 @@ def _has_url_format_placeholder(url: str) -> bool:
         elif j < n and url[j] in "hlztj":
             j += 1
         if j >= pos + 3 and j < n and url[j] in _PRINTF_ALL_SPECS:
-            spec = url[j]
-            next_ch = url[j + 1] if j + 1 < n else ""
-            if has_positional or has_non_zero_flag or has_dot or not next_ch.isalpha():
-                return True
-            byte_val = int(url[pos + 1 : pos + 3], 16)
-            if byte_val < 0x20 and spec in _PRINTF_NON_HEX_SPECS:
-                return True
+            return True
         i = pos + 3
     return False
 
 
-def _trim_validated_authority_and_prose(raw_token: str) -> str | None:
+def _trim_validated_authority_and_prose(
+    raw_token: str,
+    *,
+    preserve_literal: bool = False,
+) -> str | None:
     """Validate full URL authority before trimming trailing CJK/ASCII prose delimiters."""
     # Reject control/format/surrogate/PUA chars anywhere in the token up front.
     if any(
@@ -1085,11 +1085,20 @@ def _trim_validated_authority_and_prose(raw_token: str) -> str | None:
                 return None
         candidate = scheme_prefix + raw_authority[:cut]
 
+    if preserve_literal:
+        return candidate
     return _strip_unmatched_trailing_punct(candidate)
 
 
-def _validate_url_candidate(raw_candidate: str) -> str | None:
-    candidate = _trim_validated_authority_and_prose(raw_candidate)
+def _validate_url_candidate(
+    raw_candidate: str,
+    *,
+    preserve_literal: bool = False,
+) -> str | None:
+    candidate = _trim_validated_authority_and_prose(
+        raw_candidate,
+        preserve_literal=preserve_literal,
+    )
     if candidate is None or not 10 <= len(candidate) <= 512:
         return None
     if _has_url_format_placeholder(candidate):
@@ -1312,6 +1321,9 @@ def _iter_urls_from_text(text: str) -> Iterator[tuple[int, str]]:
 
         raw_end = pos
         closed_by_quote = quote_end != -1 and raw_end == quote_end
+        preserve_literal = (not split_at_adjacent) and (
+            (start == 0 and raw_end == n) or closed_by_quote
+        )
         token = text[start:raw_end]
         next_scheme_start = matches[next_mi].start() if next_mi < num_matches else None
         validated: str | None = None
@@ -1326,7 +1338,7 @@ def _iter_urls_from_text(text: str) -> Iterator[tuple[int, str]]:
             scan_limit=quote_end if quote_end != -1 else None,
             next_scheme_start=next_scheme_start,
         ):
-            validated = _validate_url_candidate(token)
+            validated = _validate_url_candidate(token, preserve_literal=preserve_literal)
             if validated is not None:
                 yield start, validated
 
@@ -1352,24 +1364,23 @@ def _extract_urls_from_text(
     byte_length: int = 0,
     encoding: str = "latin1",
 ) -> None:
-    if "://" not in text or len(out) >= _MAX_EXTRACTED_URLS:
+    if "://" not in text:
         return
     for char_offset, validated in _iter_urls_from_text(text):
         if validated in seen:
             continue
         seen.add(validated)
-        out.append(validated)
-        if records is not None:
-            records.append({
-                "url": validated,
-                "string_index": string_index,
-                "elf_offset": elf_offset,
-                "byte_length": byte_length,
-                "encoding": encoding,
-                "char_offset": char_offset,
-            })
-        if len(out) >= _MAX_EXTRACTED_URLS:
-            return
+        if len(out) < _MAX_EXTRACTED_URLS:
+            out.append(validated)
+            if records is not None:
+                records.append({
+                    "url": validated,
+                    "string_index": string_index,
+                    "elf_offset": elf_offset,
+                    "byte_length": byte_length,
+                    "encoding": encoding,
+                    "char_offset": char_offset,
+                })
 
 
 def _is_legal_business_char(ch: str) -> bool:
@@ -1504,10 +1515,10 @@ def extract_aot_static_candidates(raw: _BytesLike) -> dict[str, object]:
                 text = _decode_slice(raw, left, right, "utf-16-le")
                 if _BASIC_HAN.search(text) is not None:
                     han_count += 1
-                    if len(terms) < _MAX_BUSINESS_TERMS:
-                        phrase = _is_valid_chinese_business_term(text)
-                        if phrase is not None and phrase not in seen_terms:
-                            seen_terms.add(phrase)
+                    phrase = _is_valid_chinese_business_term(text)
+                    if phrase is not None and phrase not in seen_terms:
+                        seen_terms.add(phrase)
+                        if len(terms) < _MAX_BUSINESS_TERMS:
                             terms.append(phrase)
                 _extract_urls_from_text(
                     text,
@@ -1532,6 +1543,8 @@ def extract_aot_static_candidates(raw: _BytesLike) -> dict[str, object]:
                     byte_length=right - left,
                     encoding="latin1",
                 )
+        url_total_matched = len(seen_urls)
+        business_term_total_matched = len(seen_terms)
         return {
             "available": True,
             "status": "partial",
@@ -1545,7 +1558,11 @@ def extract_aot_static_candidates(raw: _BytesLike) -> dict[str, object]:
             "oversized_strings_skipped": oversized,
             "urls": urls,
             "url_records": url_records,
+            "url_total_matched": url_total_matched,
+            "url_budget_truncated": url_total_matched > _MAX_EXTRACTED_URLS,
             "business_terms": terms,
+            "business_term_total_matched": business_term_total_matched,
+            "business_term_budget_truncated": business_term_total_matched > _MAX_BUSINESS_TERMS,
         }
     except _Gap as gap:
         return {

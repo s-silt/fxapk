@@ -1885,3 +1885,174 @@ def test_round5_contradictory_ok_fallback_duplicate_locator_and_single_rfind_eoc
     comment = b"nested PK\x05\x06 signature inside comment"
     commented_eocd = struct.pack("<4s4H2LH", b"PK\x05\x06", 0, 0, 0, 0, 0, 0, len(comment)) + comment
     assert flutter.plugin._locate_eocd_in_tail(commented_eocd) is None
+
+
+def test_pr393_standalone_aot_url_literal_preserves_rfc3986_trailing_punctuation_end_to_end(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    from fxapk.core import pipeline
+
+    apk, apk_sha = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-standalone-literal.apk",
+        [
+            (b"https://example.test/download!", False),
+            (b"https://example.test/v1/doc.", False),
+            (b"https://example.test/v1/item;", False),
+            (b"(https://example.test/v1/info)", False),
+            (b"Visit https://example.test/v1/help.", False),
+            (b"Visit https://example.test/download!?k=1.", False),
+        ],
+    )
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    _stub_pipeline(monkeypatch, flutter.plugin.FlutterPlugin())
+    fake_ctx.apk_path = str(apk)
+    fake_ctx.sample_sha256 = apk_sha
+
+    report = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-lit"))
+    )
+    values = [ep.value for ep in report.endpoints]
+    assert "https://example.test/download!" in values
+    assert "https://example.test/download" not in values
+    assert "https://example.test/v1/doc." in values
+    assert "https://example.test/v1/item;" in values
+    assert "https://example.test/v1/info" in values
+    assert "https://example.test/v1/help" in values
+    assert "https://example.test/download!?k=1" in values
+
+
+def test_pr393_flutter_partial_fallback_wires_visibility_and_blocks_exhaustive_claim(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    from fxapk.core import flutter_analysis as stage
+    from fxapk.core import pipeline, visibility
+    from fxapk.report.json import to_dict
+
+    apk, apk_sha = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-visibility-gap.apk",
+        [
+            (b"https://api.example.test/search?q=hello%20a", False),
+            ("账户安全中心".encode("utf-16-le"), True),
+        ],
+    )
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+
+    def _analyzers_positive_native(state):
+        state.meta["app_framework"] = {"identified": True, "name": "flutter"}
+        state.meta["native_files_scanned"] = 3
+        state.meta["native_obfuscation"] = []
+        state.meta.setdefault("analyzer_receipts", {})
+        state.analyzer_status.append({"name": "synthetic", "status": "ran"})
+
+    monkeypatch.setattr(pipeline, "_stage_run_analyzers", _analyzers_positive_native)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [])
+    monkeypatch.setattr(stage, "discover_plugins", lambda: ([flutter.plugin.FlutterPlugin()], []))
+    fake_ctx.apk_path = str(apk)
+    fake_ctx.sample_sha256 = apk_sha
+
+    report = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-vis"))
+    )
+    # Partial Flutter static fallback stays healthy (not an analyzer execution failure)
+    assert report.analysis_status == "complete"
+    assert {row["name"]: row["status"] for row in report.analyzer_status}["flutter"] == "ran"
+    assert report.meta["flutter_analysis"]["status"] == "partial"
+    assert report.meta["flutter_analysis"]["mode"] == "aot_static_only"
+    assert any(ep.value == "https://api.example.test/search?q=hello%20a" for ep in report.endpoints)
+
+    # Visibility MUST degrade native from complete -> partial and block static_endpoint_exhaustive!
+    assessment = visibility.assess(to_dict(report))
+    native_vis = assessment["sources"]["native"]
+    assert native_vis["visibility"] == visibility.VIS_PARTIAL
+    assert "flutter_analysis" in native_vis["inputs_seen"]
+    assert any("canonical isolate" in w for w in native_vis["why"])
+    claim = assessment["claims"]["static_endpoint_exhaustive"]
+    assert claim["eligible"] is False
+    assert "native" in claim["missing_sources"]
+    assert "static_endpoint_exhaustive" in assessment["blocked_claims"]
+
+    # When native is also opaque (obfuscated .so), opaque wins while preserving Flutter gap reason.
+    opaque_report = to_dict(report)
+    opaque_report["meta"]["native_obfuscation"] = ["libenc.so"]
+    opaque_assessment = visibility.assess(opaque_report)
+    assert opaque_assessment["sources"]["native"]["visibility"] == visibility.VIS_OPAQUE
+    assert any("libenc.so" in w or "加密/虚拟化" in w for w in opaque_assessment["sources"]["native"]["why"])
+    assert any("canonical isolate" in w for w in opaque_assessment["sources"]["native"]["why"])
+
+    # Non-Flutter report with identical positive native signals remains complete.
+    non_flutter = {
+        "meta": {"native_files_scanned": 3, "native_obfuscation": []},
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    assert visibility.assess(non_flutter)["sources"]["native"]["visibility"] == visibility.VIS_COMPLETE
+
+
+def test_pr393_flutter_budget_truncation_receipt_reaches_report_digest_and_visibility(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    from fxapk.core import pipeline, visibility
+    from fxapk.report.digest import build_digest
+    from fxapk.report.json import to_dict
+
+    sat_strings: list[tuple[bytes, bool]] = [
+        (f"https://u{idx:03d}.example.test/p".encode("ascii"), False)
+        for idx in range(257)
+    ] + [
+        (f"账户安全中心{idx:03d}".encode("utf-16-le"), True)
+        for idx in range(130)
+    ]
+    apk, apk_sha = _synthetic_aot_apk(tmp_path, "flutter-budget-sat.apk", sat_strings)
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+    _stub_pipeline(monkeypatch, flutter.plugin.FlutterPlugin())
+    fake_ctx.apk_path = str(apk)
+    fake_ctx.sample_sha256 = apk_sha
+
+    report = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-sat"))
+    )
+    fa = report.meta["flutter_analysis"]
+    assert len(report.endpoints) == 256
+    assert fa["extracted_url_count"] == 256
+    assert fa["url_total_matched"] == 257
+    assert fa["url_budget_truncated"] is True
+    assert fa["business_term_count"] == 128
+    assert fa["business_term_total_matched"] == 130
+    assert fa["business_term_budget_truncated"] is True
+    assert "url_budget_truncated" in fa["coverage_gaps"]
+    assert "business_term_budget_truncated" in fa["coverage_gaps"]
+    assert fa["aot_static"]["url_count"] == 256
+    assert fa["aot_static"]["url_total_matched"] == 257
+    assert fa["aot_static"]["url_budget_truncated"] is True
+    assert fa["aot_static"]["business_term_count"] == 128
+    assert fa["aot_static"]["business_term_total_matched"] == 130
+    assert fa["aot_static"]["business_term_budget_truncated"] is True
+
+    report_dict = to_dict(report)
+    digest = build_digest(report_dict)
+    dfa = digest["flutter_analysis"]
+    assert dfa["mode"] == "aot_static_only"
+    assert dfa["url_budget_truncated"] is True
+    assert dfa["business_term_budget_truncated"] is True
+    assert dfa["aot_static"]["url_count"] == 256
+    assert dfa["aot_static"]["url_total_matched"] == 257
+    assert dfa["aot_static"]["url_budget_truncated"] is True
+    assert dfa["aot_static"]["business_term_count"] == 128
+    assert dfa["aot_static"]["business_term_total_matched"] == 130
+    assert dfa["aot_static"]["business_term_budget_truncated"] is True
+    assert "url_budget_truncated" in dfa["coverage_gaps"]
+    assert "business_term_budget_truncated" in dfa["coverage_gaps"]
+    # Digest MUST NEVER leak raw business terms
+    assert "账户安全中心000" not in json.dumps(dfa, ensure_ascii=False)
+
+    # Visibility MUST reflect both URL and business-term budget truncation in native why.
+    vis = visibility.assess(report_dict)
+    native_why = " ".join(vis["sources"]["native"]["why"])
+    assert vis["sources"]["native"]["visibility"] == visibility.VIS_PARTIAL
+    assert "URL 候选达到上限已截断" in native_why
+    assert "业务词候选达到上限已截断" in native_why
+

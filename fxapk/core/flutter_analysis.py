@@ -21,6 +21,12 @@ _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def _nonneg_int(value: object, default: int) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return default
+
+
 def _strip_rejected_metadata(
     metadata: dict[str, Any],
     *,
@@ -235,18 +241,78 @@ def run_flutter_stage(state: Any) -> None:
                                 or "aot_unicode" in metadata
                             ):
                                 raw_terms = metadata.get("business_terms")
-                                clean_terms = (
+                                all_clean_terms = (
                                     [
                                         term.strip()
                                         for term in raw_terms
                                         if isinstance(term, str) and term.strip()
-                                    ][:_MAX_BUSINESS_TERMS]
+                                    ]
                                     if isinstance(raw_terms, list)
                                     else []
                                 )
+                                clean_terms = all_clean_terms[:_MAX_BUSINESS_TERMS]
+                                raw_aot_static = metadata.get("aot_static")
+                                aot_static = dict(raw_aot_static) if isinstance(raw_aot_static, dict) else None
+                                url_total_matched = max(
+                                    len(endpoints),
+                                    _nonneg_int(metadata.get("url_total_matched"), len(endpoints)),
+                                    _nonneg_int(
+                                        aot_static.get("url_total_matched") if aot_static is not None else None,
+                                        len(endpoints),
+                                    ),
+                                )
+                                url_budget_truncated = (
+                                    bool(metadata.get("url_budget_truncated"))
+                                    or bool(aot_static.get("url_budget_truncated") if aot_static is not None else False)
+                                    or url_total_matched > len(endpoints)
+                                )
+                                term_total_matched = max(
+                                    len(all_clean_terms),
+                                    _nonneg_int(metadata.get("business_term_total_matched"), len(all_clean_terms)),
+                                    _nonneg_int(
+                                        aot_static.get("business_term_total_matched") if aot_static is not None else None,
+                                        len(all_clean_terms),
+                                    ),
+                                )
+                                term_budget_truncated = (
+                                    bool(metadata.get("business_term_budget_truncated"))
+                                    or bool(
+                                        aot_static.get("business_term_budget_truncated")
+                                        if aot_static is not None
+                                        else False
+                                    )
+                                    or len(all_clean_terms) > len(clean_terms)
+                                    or term_total_matched > len(clean_terms)
+                                )
                                 metadata["business_terms"] = clean_terms
                                 metadata["extracted_url_count"] = len(endpoints)
+                                metadata["url_total_matched"] = url_total_matched
+                                metadata["url_budget_truncated"] = url_budget_truncated
                                 metadata["business_term_count"] = len(clean_terms)
+                                metadata["business_term_total_matched"] = term_total_matched
+                                metadata["business_term_budget_truncated"] = term_budget_truncated
+                                if aot_static is not None:
+                                    aot_static["url_count"] = len(endpoints)
+                                    aot_static["url_total_matched"] = url_total_matched
+                                    aot_static["url_budget_truncated"] = url_budget_truncated
+                                    aot_static["business_term_count"] = len(clean_terms)
+                                    aot_static["business_term_total_matched"] = term_total_matched
+                                    aot_static["business_term_budget_truncated"] = term_budget_truncated
+                                    metadata["aot_static"] = aot_static
+                                raw_gaps = metadata.get("coverage_gaps")
+                                gaps = (
+                                    [g for g in raw_gaps if isinstance(g, str) and g]
+                                    if isinstance(raw_gaps, list)
+                                    else []
+                                )
+                                if is_partial and "canonical_isolate_only" not in gaps:
+                                    gaps.append("canonical_isolate_only")
+                                if url_budget_truncated and "url_budget_truncated" not in gaps:
+                                    gaps.append("url_budget_truncated")
+                                if term_budget_truncated and "business_term_budget_truncated" not in gaps:
+                                    gaps.append("business_term_budget_truncated")
+                                if gaps:
+                                    metadata["coverage_gaps"] = gaps
                                 if not isinstance(metadata.get("aot_unicode"), dict):
                                     metadata["aot_unicode"] = {
                                         "status": "unavailable",

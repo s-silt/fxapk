@@ -320,8 +320,8 @@ def _build_multi_string_elf(
 
 def test_extract_onebyte_and_twobyte_urls_and_sdk_filtering(parser):
     strings = [
-        # Valid OneByteString URLs (http/https/ws/wss + RFC 5737 IP)
-        (b"https://api.portal-alpha.test/v1/login.", False),
+        # Valid OneByteString URLs (embedded prose period trimmed + http/https/ws/wss + RFC 5737 IP)
+        (b"Endpoint: https://api.portal-alpha.test/v1/login.", False),
         (b"http://203.0.113.42:8080/health", False),
         (b"wss://push.portal-alpha.test/ws?v=1", False),
         (b"ws://198.51.100.7/live", False),
@@ -339,11 +339,11 @@ def test_extract_onebyte_and_twobyte_urls_and_sdk_filtering(parser):
         (b"https://github.com/flutter/flutter/issues/1", False),
         (b"https://github.com/dart-lang/sdk/issues/2", False),
         # Rejected private/loopback/CGNAT/mapped-v6/placeholder/control/userinfo/single-label URLs
-        (b"http://127.0.0.1:8080/debug", False),
-        (b"http://192.168.1.10/admin", False),
-        (b"http://10.0.0.5/internal", False),
-        (b"http://100.64.0.1/cgnat", False),
-        (b"http://[::ffff:127.0.0.1]/v6loop", False),
+        (b"http://127.0.0.1:8080/debug", False),  # RFC 1122 loopback branch; RFC 5737 TEST-NET is admitted as synthetic public IP
+        (b"http://192.168.1.10/admin", False),  # RFC 1918 class-C private branch; RFC 5737 cannot trigger is_private rejection
+        (b"http://10.0.0.5/internal", False),  # RFC 1918 class-A private branch; RFC 5737 cannot trigger is_private rejection
+        (b"http://100.64.0.1/cgnat", False),  # RFC 6598 CGNAT non-global branch; RFC 5737 cannot trigger CGNAT rejection
+        (b"http://[::ffff:127.0.0.1]/v6loop", False),  # IPv4-mapped IPv6 loopback unwrap branch; RFC 5737 cannot trigger loopback rejection
         (b"https://localhost/api", False),
         (b"https://user:pass@secret.example.test/api", False),
         (b"https://api.example.test/%s/login", False),
@@ -690,10 +690,10 @@ def test_round3_split_authorities_schemes_numeric_hosts_brackets_quotes_adjacent
         (b"custom+https://example.test/path", False),
         (b"v2.https://example.test/path", False),
         # Rejected noncanonical numeric IPv4 & bare home.arpa (Finding 3)
-        (b"http://127.0x1/api", False),
-        (b"http://10.0x1/api", False),
-        (b"http://0177.0.0.1/api", False),
-        (b"http://192.168.0x1/api", False),
+        (b"http://127.0x1/api", False),  # Noncanonical hex IPv4 loopback form; RFC 5737 dotted-quad cannot test inet_aton rejection
+        (b"http://10.0x1/api", False),  # Noncanonical hex IPv4 private form; RFC 5737 dotted-quad cannot test inet_aton rejection
+        (b"http://0177.0.0.1/api", False),  # Noncanonical octal IPv4 loopback form; RFC 5737 dotted-quad cannot test octal rejection
+        (b"http://192.168.0x1/api", False),  # Noncanonical mixed-radix private form; RFC 5737 dotted-quad cannot test mixed-radix rejection
         (b"https://home.arpa/cfg", False),
         # Order-matched trailing parens & brackets (Finding 4)
         (b"https://example.test/one)two(42)", False),
@@ -961,3 +961,85 @@ def test_round5_unbounded_ctrl_split_linear_cjk_repeat_and_query_wrapper(parser)
         assert len(o60) == 60 * expected_per_unit
         assert len(o120) == 120 * expected_per_unit
         assert r120 / max(r60, 1) < 2.3, f"Quadratic scan on {pattern!r}: {r60} -> {r120}"
+
+
+def test_pr393_percent_encoding_precedence_standalone_literals_and_budget_truncation(parser):
+    # (1) RFC 3986 percent-encoding (%XX >= 0x20) MUST take precedence over printf placeholder
+    #     checks even when followed by a single hex/printf letter at EOF or delimiter.
+    pct_cases: list[tuple[bytes, bool]] = [
+        (b"https://api.example.test/search?q=hello%20a", False),
+        ("https://api.example.test/search?q=wide%20a".encode("utf-16-le"), True),
+        (b"https://api.example.test/search?q=hello%20f", False),
+        (b"https://api.example.test/search?q=hello%20x", False),
+        (b"https://api.example.test/search?q=hello%20d", False),
+        (b"https://api.example.test/search?q=hello%20s", False),
+        (b"https://api.example.test/item%20a/info", False),
+        # Unambiguous printf placeholders MUST still be rejected
+        (b"https://api.example.test/%s/login", False),
+        (b"https://api.example.test/%d/login", False),
+        (b"https://api.example.test/%1$s/login", False),
+        (b"https://api.example.test/%08x/login", False),
+        (b"https://api.example.test/%02d/v1", False),
+        (b"https://api.example.test/%10s/v1", False),
+        (b"https://api.example.test/%10p/v1", False),
+        (b"https://api.example.test/%10g/v1", False),
+        (b"https://api.example.test/%.2f/v1", False),
+    ]
+    res_pct = parser.extract_aot_static_candidates(_build_multi_string_elf(pct_cases))
+    assert res_pct["available"] is True
+    assert res_pct["urls"] == [
+        "https://api.example.test/search?q=hello%20a",
+        "https://api.example.test/search?q=wide%20a",
+        "https://api.example.test/search?q=hello%20f",
+        "https://api.example.test/search?q=hello%20x",
+        "https://api.example.test/search?q=hello%20d",
+        "https://api.example.test/search?q=hello%20s",
+        "https://api.example.test/item%20a/info",
+    ]
+    assert res_pct["url_total_matched"] == 7
+    assert res_pct["url_budget_truncated"] is False
+
+    # (2) Standalone AOT string constants MUST preserve valid RFC 3986 trailing path punctuation
+    #     ('!', '.', ';'), while embedded prose URLs still peel outer wrappers & sentence punctuation.
+    lit_cases: list[tuple[bytes, bool]] = [
+        (b"https://example.test/download!", False),
+        ("https://example.test/wide-download!".encode("utf-16-le"), True),
+        (b"https://example.test/v1/doc.", False),
+        (b"https://example.test/v1/item;", False),
+        (b'{"url":"https://example.test/json-literal!"}', False),
+        (b"(https://example.test/v1/info)", False),
+        (b"Visit https://example.test/v1/help.", False),
+        (b"Visit https://example.test/download!?k=1.", False),
+    ]
+    res_lit = parser.extract_aot_static_candidates(_build_multi_string_elf(lit_cases))
+    assert res_lit["available"] is True
+    assert res_lit["urls"] == [
+        "https://example.test/download!",
+        "https://example.test/wide-download!",
+        "https://example.test/v1/doc.",
+        "https://example.test/v1/item;",
+        "https://example.test/json-literal!",
+        "https://example.test/v1/info",
+        "https://example.test/v1/help",
+        "https://example.test/download!?k=1",
+    ]
+
+    # (4) Budget saturation MUST record url_budget_truncated (256 cap) AND business_term_budget_truncated (128 cap)
+    #     with accurate matched totals.
+    sat_strings: list[tuple[bytes, bool]] = [
+        (f"https://u{idx:03d}.example.test/p".encode("ascii"), False)
+        for idx in range(257)
+    ] + [
+        (f"账户安全中心{idx:03d}".encode("utf-16-le"), True)
+        for idx in range(130)
+    ]
+    res_sat = parser.extract_aot_static_candidates(_build_multi_string_elf(sat_strings))
+    assert res_sat["available"] is True
+    assert len(res_sat["urls"]) == 256
+    assert len(res_sat["url_records"]) == 256
+    assert res_sat["url_total_matched"] == 257
+    assert res_sat["url_budget_truncated"] is True
+    assert len(res_sat["business_terms"]) == 128
+    assert res_sat["business_term_total_matched"] == 130
+    assert res_sat["business_term_budget_truncated"] is True
+

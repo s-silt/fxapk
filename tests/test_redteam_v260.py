@@ -1837,8 +1837,8 @@ def test_b3_flutter_forged_urls_placeholders_controls_and_cgnat_zero_leaks(
         (b"news://example.test/group", False),
         (b"git+https://example.test/repo", False),
         (b"custom+https://example.test/path", False),
-        (b"http://127.0x1/api", False),
-        (b"http://10.0x1/api", False),
+        (b"http://127.0x1/api", False),  # Noncanonical hex IPv4 loopback form; RFC 5737 dotted-quad cannot test inet_aton rejection
+        (b"http://10.0x1/api", False),  # Noncanonical hex IPv4 private form; RFC 5737 dotted-quad cannot test inet_aton rejection
         (b"https://home.arpa/cfg", False),
         ("https://api.example.test。other.test".encode("utf-16-le"), True),
         (b"https://router.lan/admin", False),
@@ -1853,22 +1853,33 @@ def test_b3_flutter_forged_urls_placeholders_controls_and_cgnat_zero_leaks(
         (b"https://api.example.test/${host}/v1", False),
         ("https://api.example.test/path\x81ctrl".encode("utf-16-le"), True),
         ("https://api.example.test/path\u202eexe".encode("utf-16-le"), True),
-        (b"http://127.0.0.1:8080/debug", False),
-        (b"http://10.0.0.5/internal", False),
-        (b"http://192.168.1.1/router", False),
-        (b"http://100.64.0.1/cgnat", False),
-        (b"http://[::ffff:127.0.0.1]/v6loop", False),
+        (b"http://127.0.0.1:8080/debug", False),  # RFC 1122 loopback branch; RFC 5737 TEST-NET is admitted as synthetic public IP
+        (b"http://10.0.0.5/internal", False),  # RFC 1918 class-A private branch; RFC 5737 cannot trigger is_private rejection
+        (b"http://192.168.1.1/router", False),  # RFC 1918 class-C private branch; RFC 5737 cannot trigger is_private rejection
+        (b"http://100.64.0.1/cgnat", False),  # RFC 6598 CGNAT non-global branch; RFC 5737 cannot trigger CGNAT rejection
+        (b"http://[::ffff:127.0.0.1]/v6loop", False),  # IPv4-mapped IPv6 loopback unwrap branch; RFC 5737 cannot trigger loopback rejection
         (b"http://224.0.0.1/abc", False),  # leak-scan: allow RFC 5771 standard multicast IP rejection test fixture
         (b"http://[ff02::1]/abc", False),  # leak-scan: allow RFC 4291 standard multicast IPv6 rejection test fixture
         (b"https://dart.dev/docs", False),
         (b"https://flutter.dev/docs", False),
-        (b"https://sub.flutter.dev/engine", False),
         (b"https://w3.org/TR/html", False),
     ]
     raw_elf = _build_dart_aot_elf(strings)
     res = aot.extract_aot_static_candidates(raw_elf)
     assert res["available"] is True
     assert res["urls"] == [], f"VULN-3E: Forged/private/placeholder URLs leaked: {res['urls']!r}"
+
+    # Verify subdomain exclusion logic strictly using synthetic .test domains (never forging public SDK subdomains).
+    with monkeypatch.context() as mp:
+        mp.setattr(aot, "_SDK_EXCLUDED_HOSTS", frozenset({"sdk.example.test"}))
+        sub_elf = _build_dart_aot_elf([
+            (b"https://sdk.example.test/docs", False),
+            (b"https://sub.sdk.example.test/engine", False),
+            (b"https://app.example.test/api", False),
+        ])
+        res_sub = aot.extract_aot_static_candidates(sub_elf)
+    assert res_sub["available"] is True
+    assert res_sub["urls"] == ["https://app.example.test/api"]
 
 
 def test_b3_flutter_icu_material_localizations_boilerplate_zero_leaks(

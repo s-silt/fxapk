@@ -125,7 +125,7 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
         "main_dex_visibility", "dex_decode_visibility", "parser_execution",
     ),
     "java": ("analyzer_receipts", "jadx_receipt", "jadx_scan_truncated", "jadx_status"),
-    "native": ("native_obfuscation", "native_files_scanned", "file_read_visibility"),
+    "native": ("native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis"),
     "resource": (
         "uni_encrypted", "crypto_recipe", "resource_files_scanned",
         "resource_files_read_failed", "resource_listing_failed",
@@ -789,6 +789,46 @@ def _saved_java_scan_conflict(meta: dict[str, Any]) -> str | None:
     return conflict_note
 
 
+def _flutter_native_gap_reason(meta: dict) -> str | None:
+    """将 Flutter 免 Docker 静态回退 / 覆盖缺口归一到 native 面的部分可见性说明。"""
+    fa = meta.get("flutter_analysis")
+    if not isinstance(fa, dict):
+        return None
+    status = fa.get("status")
+    if status == "skipped":
+        return None
+    mode = fa.get("mode")
+    raw_aot_static = fa.get("aot_static")
+    aot_static = raw_aot_static if isinstance(raw_aot_static, dict) else {}
+    raw_gaps = fa.get("coverage_gaps")
+    gaps = [g for g in raw_gaps if isinstance(g, str) and g] if isinstance(raw_gaps, list) else []
+    url_trunc = bool(fa.get("url_budget_truncated") or aot_static.get("url_budget_truncated"))
+    term_trunc = bool(
+        fa.get("business_term_budget_truncated") or aot_static.get("business_term_budget_truncated")
+    )
+    if status == "partial" or mode == "aot_static_only" or gaps or url_trunc or term_trunc:
+        details: list[str] = []
+        if status == "partial" or mode == "aot_static_only" or "canonical_isolate_only" in gaps:
+            details.append("仅覆盖 Dart AOT canonical isolate 静态字符串池，未反编译完整对象池与函数体")
+        if url_trunc or "url_budget_truncated" in gaps:
+            details.append("URL 候选达到上限已截断")
+        if term_trunc or "business_term_budget_truncated" in gaps:
+            details.append("业务词候选达到上限已截断")
+        other_gaps = sorted(
+            {
+                g
+                for g in gaps
+                if g not in {"canonical_isolate_only", "url_budget_truncated", "business_term_budget_truncated"}
+            }
+        )
+        if other_gaps:
+            details.append("其他覆盖缺口：" + "、".join(other_gaps))
+        return "Flutter AOT 静态分析覆盖不完整（" + "；".join(details) + "）"
+    if status in {"unavailable", "failed"}:
+        return f"Flutter AOT 静态分析未完成（status={status}）：Dart 代码与对象池未覆盖"
+    return None
+
+
 def _native_visibility(meta: dict) -> tuple[str, list[str]]:
     """native 层可见性——声明式信号的单调格点归约。
 
@@ -805,6 +845,10 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
         failed_paths = {item["path"] for item in read_gaps}
         read_reason = _NATIVE_READ_FAILED_NOTE.format(count=len(failed_paths))
         entries.append({"status": VIS_PARTIAL, "reason": read_reason})
+
+    flutter_reason = _flutter_native_gap_reason(meta)
+    if flutter_reason is not None:
+        entries.append({"status": VIS_PARTIAL, "reason": flutter_reason})
 
     obf = meta.get("native_obfuscation")
     if isinstance(obf, list):
@@ -835,10 +879,12 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
     status, why = _join_visibility(entries)
     if status == VIS_UNKNOWN:
         return status, ["native 面无扫描信号（旧报告，或 native 扫描未运行）——完整性未评估"]
-    # opaque 在格点上压过 partial，但两者可能来自不同文件：读取失败是独立确证的缺口，
-    # 保持 opaque 档位的同时追加其理由（档位理由在前，读取失败在后，顺序确定）。
+    # opaque 在格点上压过 partial，但两者可能来自不同文件：读取失败与 Flutter 回退缺口均为
+    # 独立确证的缺口，保持当前档位的同时追加其理由（档位理由在前，独立缺口在后，顺序确定）。
     if status == VIS_OPAQUE and read_reason is not None and read_reason not in why:
         why = [*why, read_reason]
+    if status in (VIS_PARTIAL, VIS_OPAQUE) and flutter_reason is not None and flutter_reason not in why:
+        why = [*why, flutter_reason]
     return status, why
 
 
