@@ -169,8 +169,17 @@ def _run_rd6_calibrated(
     type_agrees = expected_direct_type is None or cal_result.type == expected_direct_type
     model_threshold_hit = bool(cal_result.produce_investigation_lead)
     is_calibrated_decision = bool(model_threshold_hit and direct_supported and type_agrees)
-    meta = {
+    calibrated_payload = {
         **cal_result.to_dict(include_diagnostics=False),
+        **(
+            {
+                "model_threshold_hit": True,
+                "produce_investigation_lead": False,
+                "investigation": None,
+            }
+            if (model_threshold_hit and not is_calibrated_decision)
+            else {}
+        ),
         "decision_kind": "calibrated_classification" if is_calibrated_decision else "heuristic_candidate",
         "status": "ok",
         "model_version": model.model_version,
@@ -179,11 +188,7 @@ def _run_rd6_calibrated(
         "heuristic_kind": "weak_offline_calibrated_model",
         "advisory_only": not is_calibrated_decision,
     }
-    if model_threshold_hit and not is_calibrated_decision:
-        meta["model_threshold_hit"] = True
-        meta["produce_investigation_lead"] = False
-        meta["investigation"] = None
-    return cal_result, meta
+    return cal_result, calibrated_payload
 
 
 def _is_classifier_lead(lead: object) -> bool:
