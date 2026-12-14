@@ -17,7 +17,11 @@ import re
 import stat
 import struct
 import tempfile
+import threading
+import warnings
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -470,13 +474,29 @@ def _der_fallback_haystacks(cert_der: bytes) -> tuple[bytes, bytes, bytes]:
     return der_low, no_nul, norm_no_nul
 
 
+_WARNINGS_LOCK = threading.Lock()
+
+
+@contextmanager
+def _quiet_x509_attr_warnings() -> Iterator[None]:
+    with _WARNINGS_LOCK:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r".*Attribute's length must be .*",
+                category=UserWarning,
+            )
+            yield
+
+
 def _is_debug_x509_cert(cert: Any, cert_der: bytes) -> bool:
     """Detect Android Debug X.509 certificates, falling back to raw/BMP-safe DER on DN errors."""
     fallback_needed = False
     for name_kind in ("subject", "issuer"):
         try:
-            name_obj = getattr(cert, name_kind)
-            rfc_norm = _norm_dn_value(name_obj.rfc4514_string())
+            with _quiet_x509_attr_warnings():
+                name_obj = getattr(cert, name_kind)
+                rfc_norm = _norm_dn_value(name_obj.rfc4514_string())
             if "android debug" in rfc_norm:
                 return True
         except Exception as exc:
@@ -513,20 +533,22 @@ def _extract_x509_rdn_map(name_obj: Any) -> tuple[dict[str, list[str]], str, boo
     rfc_text = ""
     had_error = False
     try:
-        for attr in name_obj:
-            tag = oid_tags.get(attr.oid)
-            if tag is not None:
-                val = attr.value
-                if isinstance(val, bytes):
-                    val_str = val.decode("utf-8", errors="ignore").strip().lower()
-                else:
-                    val_str = str(val).strip().lower()
-                values.setdefault(tag, []).append(val_str)
+        with _quiet_x509_attr_warnings():
+            for attr in name_obj:
+                tag = oid_tags.get(attr.oid)
+                if tag is not None:
+                    val = attr.value
+                    if isinstance(val, bytes):
+                        val_str = val.decode("utf-8", errors="ignore").strip().lower()
+                    else:
+                        val_str = str(val).strip().lower()
+                    values.setdefault(tag, []).append(val_str)
     except Exception as exc:
         logger.debug("X.509 RDN iteration failed (%s); falling back to DER scan", type(exc).__name__)
         had_error = True
     try:
-        rfc_text = name_obj.rfc4514_string().lower()
+        with _quiet_x509_attr_warnings():
+            rfc_text = name_obj.rfc4514_string().lower()
     except Exception as exc:
         logger.debug("X.509 rfc4514_string failed (%s); falling back to DER scan", type(exc).__name__)
         had_error = True
@@ -547,7 +569,8 @@ def _classify_test_or_debug_x509_cert(
 
     for name_kind in ("subject", "issuer"):
         try:
-            name_obj = getattr(cert, name_kind)
+            with _quiet_x509_attr_warnings():
+                name_obj = getattr(cert, name_kind)
         except Exception as exc:
             logger.debug(
                 "X.509 %s ASN.1 parse failed (%s); falling back to DER scan",

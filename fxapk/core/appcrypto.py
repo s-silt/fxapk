@@ -676,6 +676,18 @@ def _import_cfb8() -> Any:
         return CFB8
 
 
+def _import_triple_des() -> Any:
+    """前向兼容地拿到 TripleDES 算法类（43→48 从 primitives 移到 decrepit）。"""
+    try:
+        TripleDES = import_module("cryptography.hazmat.decrepit.ciphers.algorithms").TripleDES
+
+        return TripleDES
+    except (ImportError, AttributeError):
+        from cryptography.hazmat.primitives.ciphers.algorithms import TripleDES
+
+        return TripleDES
+
+
 # ---------------------------------------------------------------------------
 # 内部：key / iv / payload 解析
 # ---------------------------------------------------------------------------
@@ -837,11 +849,15 @@ def _build_algorithm(algo: str, key: bytes) -> Any:
     name = _normalize_algo(algo)
     if name == "AES":
         return algorithms.AES(key)
-    if name in ("3DES", "TRIPLEDES", "DES3"):
-        return algorithms.TripleDES(key)
-    if name == "DES":
-        # cryptography 无单 DES（罕见，且已弃用）；TripleDES 在 8 字节 key 下退化为单 DES。
-        return algorithms.TripleDES(key)
+    if name in ("3DES", "TRIPLEDES", "DES3", "DES"):
+        # cryptography 47+ 弃用 8/16 字节短键；显式按标准 3DES 语义扩展到 24 字节
+        # （8B 单 DES -> K1|K1|K1，16B 双键 3DES -> K1|K2|K1），避免弃用告警并兼容 51+。
+        triple_des = _import_triple_des()
+        if len(key) == 8:
+            key = key * 3
+        elif len(key) == 16:
+            key = key + key[:8]
+        return triple_des(key)
     logger.warning("[appcrypto] unsupported_algorithm")
     return None
 

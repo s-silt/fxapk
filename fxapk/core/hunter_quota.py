@@ -13,12 +13,19 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
+import threading
 import time
 from typing import Any, Iterator
 
 DAILY_LIMIT = 500
 PAGE_SIZE = 10
 CHINA_TIME = timezone(timedelta(hours=8))
+
+_INPROC_LOCKS: dict[str, threading.Lock] = {}
+_INPROC_LOCKS_GUARD = threading.Lock()
+_INPROC_LOCK_REFS: dict[str, int] = {}
+_INPROC_LOCKS_MAX = 256
 
 
 class HunterQuotaError(RuntimeError):
@@ -70,45 +77,118 @@ def consumed_points(payload: Any) -> int | None:
     return None
 
 
+def _inproc_lock_key(path: Path) -> str:
+    return os.path.normcase(str(path.resolve()))
+
+
+def _get_inproc_lock_unlocked(key: str) -> threading.Lock:
+    lock = _INPROC_LOCKS.get(key)
+    if lock is not None:
+        return lock
+    if len(_INPROC_LOCKS) >= _INPROC_LOCKS_MAX:
+        stale = [
+            k
+            for k, v in _INPROC_LOCKS.items()
+            if _INPROC_LOCK_REFS.get(k, 0) == 0 and not v.locked()
+        ]
+        for k in stale:
+            _INPROC_LOCKS.pop(k, None)
+    lock = threading.Lock()
+    _INPROC_LOCKS[key] = lock
+    return lock
+
+
+def _is_non_transient_lock_path(path: Path) -> bool:
+    """Return True when path is a directory or explicitly read-only (fail fast)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if stat.S_ISDIR(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    readonly_attr = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0)
+    if readonly_attr and bool(file_attrs & readonly_attr):
+        return True
+    try:
+        return not os.access(path, os.W_OK)
+    except OSError:
+        return False
+
+
+@contextmanager
+def _acquire_inproc_lock(path: Path, deadline: float) -> Iterator[None]:
+    key = _inproc_lock_key(path)
+    with _INPROC_LOCKS_GUARD:
+        inproc_lock = _get_inproc_lock_unlocked(key)
+        _INPROC_LOCK_REFS[key] = _INPROC_LOCK_REFS.get(key, 0) + 1
+    acquired = False
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not inproc_lock.acquire(timeout=remaining):
+            raise HunterQuotaError("hunter_quota_lock_timeout")
+        acquired = True
+        yield
+    finally:
+        if acquired:
+            inproc_lock.release()
+        with _INPROC_LOCKS_GUARD:
+            refs = _INPROC_LOCK_REFS.get(key, 1) - 1
+            if refs <= 0:
+                _INPROC_LOCK_REFS.pop(key, None)
+            else:
+                _INPROC_LOCK_REFS[key] = refs
+
+
 @contextmanager
 def _lock(path: Path) -> Iterator[None]:
     """OS lock is released on process death; the reservation is already durable."""
-    with path.open("a+b") as handle:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        deadline = time.monotonic() + 30
-        if os.name == "nt":
-            import msvcrt
-
-            def acquire() -> None:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-
-            def release() -> None:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            def acquire() -> None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-            def release() -> None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    deadline = time.monotonic() + 30
+    with _acquire_inproc_lock(path, deadline):
+        open_deadline = min(deadline, time.monotonic() + 0.5)
         while True:
             try:
-                acquire()
+                handle = path.open("a+b")
                 break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise HunterQuotaError("hunter_quota_lock_timeout") from None
-                time.sleep(0.05)
-        try:
-            yield
-        finally:
-            release()
+            except PermissionError:
+                if _is_non_transient_lock_path(path) or time.monotonic() >= open_deadline:
+                    raise
+                time.sleep(0.02)
+        with handle:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            if os.name == "nt":
+                import msvcrt
+
+                def acquire() -> None:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+                def release() -> None:
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                def acquire() -> None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+                def release() -> None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            while True:
+                try:
+                    acquire()
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise HunterQuotaError("hunter_quota_lock_timeout") from None
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                release()
 
 
 class QuotaStore:
@@ -172,6 +252,8 @@ def quota_store() -> Iterator[QuotaStore]:
         with _lock(path.with_suffix(".lock")):
             db = sqlite3.connect(path, timeout=5)
             try:
+                db.execute("PRAGMA busy_timeout=5000")
+                db.execute("PRAGMA journal_mode=TRUNCATE")
                 db.execute("PRAGMA synchronous=FULL")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version not in (0, 1):

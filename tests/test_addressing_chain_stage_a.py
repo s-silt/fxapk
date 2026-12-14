@@ -13,7 +13,7 @@ import pytest
 from fxapk.config import decode, fetch
 from fxapk.config.chain import build_control_chains
 from fxapk.core import config_probe_run as probe, pipeline
-from fxapk.core.appcrypto import CryptoRecipe
+from fxapk.core.appcrypto import CryptoRecipe, _import_cfb
 from fxapk.report.digest import build_digest
 
 URL = "https://cfg.example.test/config"
@@ -291,10 +291,10 @@ def _determinism_snapshot():
     import gzip
     import hashlib
     import socket
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
     recipe = CryptoRecipe(key="0123456789abcdef", padding="None")
     iv = hashlib.md5((recipe.key + "0").encode()).hexdigest()[:16].encode()
-    enc = Cipher(algorithms.AES(recipe.key.encode()), modes.CFB(iv)).encryptor()
+    enc = Cipher(algorithms.AES(recipe.key.encode()), _import_cfb()(iv)).encryptor()
     ciphertext = base64.b64encode(enc.update(BLOB) + enc.finalize())
     blobs = [BLOB, base64.b64encode(gzip.compress(BLOB, mtime=0)), b"api.example.test\nbackup.example.test", ciphertext]
     with pytest.MonkeyPatch.context() as patch:

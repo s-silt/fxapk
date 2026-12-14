@@ -336,10 +336,8 @@ def check_selfcheck_offline(root: Path, mode: str) -> None:
         if isinstance(row, dict) and isinstance(row.get("name"), str)
     }
     version_row = by_name.get("version")
-    require(
-        isinstance(version_row, dict) and version_row.get("status") == "ok",
-        "selfcheck_version_not_ok",
-    )
+    if not isinstance(version_row, dict) or version_row.get("status") != "ok":
+        raise SmokeFailure("selfcheck_version_not_ok")
     import_path = _extract_import_path(str(version_row.get("detail", "")))
     require(
         bool(import_path) and Path(import_path).resolve().is_relative_to(prefix),
