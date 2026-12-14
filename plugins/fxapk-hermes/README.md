@@ -13,7 +13,7 @@
   - `v98–v99`：`SmallFuncHeader` 12 字节，`debugInfoOffset` 偏移 108（compact debug，启用严格游程与溢出表顺序校验）。
   - `v84` 以下、`v100` 及以上、delta 变体（`DELTA_MAGIC`）、长度/SHA-1 尾校验失配、UTF-16 未对齐或非法代理项一律 fail-closed 并报告显式覆盖缺口（coverage gap），**不**猜测布局、不晋升证据。
 - 默认 `auto` 接入流水线：`fxapk analyze` 默认开启 `--hermes auto`（支持默认 `--online` 与 `--offline`，因 worker 始终在 `python -I` 离线运行，且产出的 `derived-hermes` 静态候选属于非直接证据，处于 `review` 准入档，绝不触发在线富化外发、不充当运行时或闭环证据）。对不含 Hermes 字节码的 APK 通过快速头预检直接跳过，零额外写入；传 `--hermes off` 可关闭，传 `--hermes required` 时若解析未完全成功则保留报告并退出码 4。
-- CLI 子命令向后兼容：`fxapk hermes inspect <file>` 保持严格的 3 键 host-only 契约（`status` / `coverage_gap` / `endpoint_candidates`）；流水线内部通过 `inspect_local_rich`（`worker --rich`）提取经过滤的 URL、host 与静态功能线索。
+- CLI 子命令向后兼容：`fxapk hermes inspect <file>` 保持严格的 3 键 host-only 契约（`status` / `coverage_gap` / `endpoint_candidates`）；流水线内部通过 `inspect_local_rich`（`worker --rich`）提取经过滤的完整 `scheme://host:port/path?query` URL（仅剥离 `#fragment`，支持路径/查询中的可打印 Unicode，拒绝模板/printf/控制字符与 userinfo）、伴生 `domain`/`ip` 主机候选与静态功能线索，且 `digest` 投影始终仅保留计数与白名单缺口码、不输出原始 URL 或查询串。
 
 ## 使用
 

@@ -2016,7 +2016,10 @@ def test_pr393_flutter_budget_truncation_receipt_reaches_report_digest_and_visib
         fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-sat"))
     )
     fa = report.meta["flutter_analysis"]
-    assert len(report.endpoints) == 256
+    url_endpoints = [ep for ep in report.endpoints if ep.kind == "url"]
+    domain_endpoints = [ep for ep in report.endpoints if ep.kind == "domain"]
+    assert len(url_endpoints) == 256
+    assert len(domain_endpoints) == 256
     assert fa["extracted_url_count"] == 256
     assert fa["url_total_matched"] == 257
     assert fa["url_budget_truncated"] is True
@@ -2055,4 +2058,232 @@ def test_pr393_flutter_budget_truncation_receipt_reaches_report_digest_and_visib
     assert vis["sources"]["native"]["visibility"] == visibility.VIS_PARTIAL
     assert "URL 候选达到上限已截断" in native_why
     assert "业务词候选达到上限已截断" in native_why
+
+
+def test_pr_r2_flutter_companion_domain_and_ip_leads_dedup_and_benign_zero_fp(
+    flutter, fake_ctx, tmp_path, monkeypatch
+):
+    """PR-R2: Flutter static URLs emit deduplicated companion domain/ip endpoints & review Leads without benign FPs."""
+    from fxapk.core import flutter_analysis as stage
+    from fxapk.core import pipeline
+    from fxapk.core.models import (
+        ADVICE_REVIEW,
+        DOWNGRADE_EVIDENCE_SCOPE,
+        Confidence,
+        Endpoint,
+        EnrichmentResult,
+        Evidence,
+        LeadCategory,
+        has_case_evidence,
+    )
+    from fxapk.core.registry import BaseEnricher
+    from fxapk.report.digest import build_digest
+    from fxapk.report.json import to_dict
+
+    apk, apk_sha = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-r2-leads.apk",
+        [
+            (b"https://api.portal-alpha.test/v1/login?app=1", False),
+            (b"https://api.portal-alpha.test/v1/pay?k=2", False),
+            (b"https://existing.example.test/v1/sub", False),
+            (b"http://203.0.113.10:8080/gate?id=9", False),
+            (b"ws://198.51.100.20:8443/ws", False),
+            (b"https://flutter.dev/docs", False),
+        ],
+    )
+    monkeypatch.setenv("FXAPK_FLUTTER_TOOLCHAIN", str(tmp_path / "nonexistent-toolchain.json"))
+
+    enriched_values: list[str] = []
+
+    class _SpyEnricher(BaseEnricher):
+        name = "spy_enrich"
+        applies_to = ["domain", "ip"]
+
+        def enrich(self, endpoint):
+            enriched_values.append(endpoint.value)
+            return EnrichmentResult(provider=self.name, ok=True, data={"hit": True})
+
+    def _analyzers_with_existing_domain(state):
+        state.meta["app_framework"] = {"identified": True, "name": "flutter"}
+        state.meta.setdefault("analyzer_receipts", {})
+        state.analyzer_status.append({"name": "synthetic", "status": "ran"})
+        # Pre-existing direct domain endpoint from DEX to test deduplication against existing endpoints.
+        state.endpoints.append(
+            Endpoint(
+                value="existing.example.test",
+                kind="domain",
+                evidences=[Evidence(source="dex", location="classes.dex")],
+            )
+        )
+
+    monkeypatch.setattr(pipeline, "_stage_run_analyzers", _analyzers_with_existing_domain)
+    monkeypatch.setattr(pipeline, "detect_capabilities", lambda online=True: set())
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [_SpyEnricher()])
+    monkeypatch.setattr(stage, "discover_plugins", lambda: ([flutter.plugin.FlutterPlugin()], []))
+    fake_ctx.apk_path = str(apk)
+    fake_ctx.sample_sha256 = apk_sha
+
+    report = pipeline.run(
+        fake_ctx, AnalysisConfig(online=True, flutter="auto", out_dir=str(tmp_path / "out-r2"))
+    )
+    # Zero live enrichment calls for derived-native Flutter companion endpoints!
+    assert enriched_values == []
+    from fxapk.core.admission import evaluate_evidence
+
+    fa = report.meta["flutter_analysis"]
+    assert fa["extracted_url_count"] == 5
+    assert fa["aot_static"]["url_count"] == 5
+
+    # Pre-existing DEX domain endpoint is deduplicated and not duplicated by Flutter companion derivation.
+    existing_domains = [ep for ep in report.endpoints if ep.kind == "domain" and ep.value == "existing.example.test"]
+    assert len(existing_domains) == 1
+    assert [ev.source for ev in existing_domains[0].evidences] == ["dex"]
+
+    companion_domains = [ep for ep in report.endpoints if ep.kind == "domain" and ep.value == "api.portal-alpha.test"]
+    assert len(companion_domains) == 1
+    assert len(companion_domains[0].evidences) == 2
+    assert has_case_evidence(companion_domains[0].evidences) is False
+    assert evaluate_evidence(companion_domains[0].evidences[0], "passive_enrichment").state == "review"
+
+    companion_ips = {ep.value: ep for ep in report.endpoints if ep.kind == "ip"}
+    assert set(companion_ips) == {"203.0.113.10", "198.51.100.20"}
+    for ip_ep in companion_ips.values():
+        assert ip_ep.is_private is False
+        assert has_case_evidence(ip_ep.evidences) is False
+        assert evaluate_evidence(ip_ep.evidences[0], "passive_enrichment").state == "review"
+
+    leads_by_key = {(ld.category, ld.value): ld for ld in report.leads}
+    for key in (
+        (LeadCategory.DOMAIN, "api.portal-alpha.test"),
+        (LeadCategory.IP, "203.0.113.10"),
+        (LeadCategory.IP, "198.51.100.20"),
+    ):
+        assert key in leads_by_key
+        ld = leads_by_key[key]
+        assert ld.advice == ADVICE_REVIEW
+        assert ld.confidence is Confidence.LOW
+        assert ld.is_c2 is False
+        assert DOWNGRADE_EVIDENCE_SCOPE in ld.downgrades
+
+    digest_raw = build_digest(to_dict(report), redact=False)
+    digest_lead_keys = {(item["category"], item["value"]) for item in digest_raw["leads"]}
+    assert ("DOMAIN", "api.portal-alpha.test") in digest_lead_keys
+    assert ("IP", "203.0.113.10") in digest_lead_keys
+    assert ("IP", "198.51.100.20") in digest_lead_keys
+
+    # Also verify IPv6 & IPv4-mapped IPv6 companion IP derivation in core helper (RFC 3849 / RFC 5737 -> is_private=False).
+    ipv6_companions = stage._derive_companion_host_endpoints(
+        [
+            Endpoint(
+                value="https://[2001:db8::42]:8443/v1",
+                kind="url",
+                evidences=[Evidence(source="derived-native", location="synthetic")],
+            ),
+            Endpoint(
+                value="https://[::ffff:198.51.100.9]/v1",
+                kind="url",
+                evidences=[Evidence(source="derived-native", location="synthetic")],
+            ),
+        ],
+        [],
+    )
+    assert {(ep.kind, ep.value, ep.is_private) for ep in ipv6_companions} == {
+        ("ip", "2001:db8::42", False),
+        ("ip", "::ffff:198.51.100.9", False),
+    }
+
+    # PR-R2 Red-Team Finding 3: Blutter ok-mode private/CGNAT/octal/numeric/SDK URLs MUST NOT emit companion Leads!
+    blutter_ev = Evidence(
+        source="derived-native",
+        location="flutter/cache/asm.dart:1",
+        snippet="https://synthetic.example.test",
+        provenance={"producer": "fxapk-flutter", "runtime_observed": False},
+        structure_status="parsed",
+        reference_status="static_literal",
+        reachability="unknown",
+    )
+    adversarial_blutter_urls = [
+        "http://127.0.0.1:8080/local",
+        "http://10.0.0.5/rfc1918",
+        "http://192.168.1.1/router",
+        "http://100.64.0.1/cgnat",
+        "http://[::ffff:127.0.0.1]/v6loop",
+        "http://[fd00::1]/ula",
+        "http://[fe80::1]/ll",
+        "http://224.0.0.1/mcast",  # leak-scan: allow RFC 5771 multicast IP rejection regression fixture
+        "http://[ff02::1]/mcast6",  # leak-scan: allow RFC 4291 multicast IPv6 rejection regression fixture
+        "https://0177.0.0.1/octal",
+        "https://1.2.3/short",
+        "https://foo_bar.123/badlabel",
+        "https://home.arpa/cfg",
+        "https://gw.home.arpa/cfg",
+        "https://router.lan/admin",
+        "https://api.example.internal/v1",
+        "https://docs.flutter.dev/ui",
+        "https://dart.dev/guides",
+        "https://pub.dev/packages/http",
+        "https://github.com/flutter/flutter",
+        "https://github.com/dart-lang/sdk",
+        "https://www.w3.org/1999/xhtml",
+        "https://schemas.android.com/apk/res/android",
+        "https://real-c2.example.test/v1/gate",
+        "http://203.0.113.77:9090/beacon",
+    ]
+
+    class _BlutterOkPlugin:
+        name = "flutter"
+
+        def run_static(self, request):
+            return {
+                "metadata": {
+                    "schema_version": "fxapk-flutter/1",
+                    "status": "ok",
+                    "runtime_observed": False,
+                    "source": {"apk_sha256": request["expected_apk_sha256"]},
+                },
+                "endpoints": [
+                    Endpoint(value=u, kind="url", evidences=[blutter_ev])
+                    for u in adversarial_blutter_urls
+                ],
+            }
+
+    _stub_pipeline(monkeypatch, _BlutterOkPlugin())
+    fake_ctx.sample_sha256 = "c" * 64
+    blutter_report = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="required", out_dir=str(tmp_path / "out-blutter-r2"))
+    )
+    blutter_companions = {
+        (ep.kind, ep.value, ep.is_private)
+        for ep in blutter_report.endpoints
+        if ep.kind in {"domain", "ip"}
+    }
+    assert blutter_companions == {
+        ("domain", "real-c2.example.test", False),
+        ("ip", "203.0.113.77", False),
+    }
+    assert {(ld.category, ld.value) for ld in blutter_report.leads} == {
+        (LeadCategory.DOMAIN, "real-c2.example.test"),
+        (LeadCategory.IP, "203.0.113.77"),
+    }
+
+    # Positive control: benign Flutter APK with only SDK boilerplate URLs emits 0 endpoints and 0 leads.
+    benign_apk, benign_sha = _synthetic_aot_apk(
+        tmp_path,
+        "flutter-r2-benign.apk",
+        [
+            (b"https://flutter.dev/docs", False),
+            (b"https://www.w3.org/1999/xhtml", False),
+            (b"https://schemas.android.com/apk/res/android", False),
+        ],
+    )
+    _stub_pipeline(monkeypatch, flutter.plugin.FlutterPlugin())
+    fake_ctx.apk_path = str(benign_apk)
+    fake_ctx.sample_sha256 = benign_sha
+    benign_report = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="auto", out_dir=str(tmp_path / "out-benign"))
+    )
+    assert benign_report.endpoints == []
+    assert benign_report.leads == []
+
 

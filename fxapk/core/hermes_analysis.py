@@ -15,6 +15,8 @@ import struct
 import sys
 import time
 from typing import Any
+import unicodedata
+from urllib.parse import urlsplit
 import zipfile
 import zlib
 
@@ -45,11 +47,17 @@ MAX_HBC_MEMBERS = 4
 MAX_HBC_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_HOST_CANDIDATES = 512
 MAX_URL_CANDIDATES = 256
+MAX_URL_LENGTH = 512
 MAX_FEATURE_CANDIDATES = 64
+MAX_FEATURE_LENGTH = 64
 MAX_COVERAGE_GAPS = 32
 DEFAULT_HERMES_TIMEOUT = 30
 _PRECHECK_DEADLINE_SECONDS = 5.0
 _READ_CHUNK_BYTES = 1 << 20
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_FORBIDDEN_FEATURE_CHARS = frozenset('<>{}[]"\';=\\|`@\r\n\t')
+_FORBIDDEN_URL_CHARS = frozenset("#|\\<>{}")
+_DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 
 _RN_BUNDLE = "assets/index.android.bundle"
 _HBC_MAGIC = (0x1F1903C103BC1FC6).to_bytes(8, "little")
@@ -444,6 +452,84 @@ def _resolve_rich_inspector() -> tuple[Callable[..., Any] | None, str]:
     return None, err or "hermes_inspector_missing"
 
 
+def _format_ip_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return f"::ffff:{addr.ipv4_mapped}"
+    return str(addr)
+
+
+def _is_sanitized_host(value: str) -> bool:
+    if not value or not value.isascii() or len(value) > 253 or any(ch.isspace() for ch in value):
+        return False
+    if any(ch in value for ch in ("://", "/", "\\", "?", "#", "@", "%")):
+        return False
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        if ":" in value or "." not in value or value != value.lower():
+            return False
+        labels = value.split(".")
+        if not all(_HOST_LABEL_RE.fullmatch(label) is not None for label in labels):
+            return False
+        tld = labels[-1]
+        return (tld.isalpha() and len(tld) >= 2) or (tld.startswith("xn--") and len(tld) > 4)
+    return value == _format_ip_address(addr)
+
+
+def _is_valid_feature_cue(value: object) -> bool:
+    if not isinstance(value, str) or not (2 <= len(value) <= MAX_FEATURE_LENGTH):
+        return False
+    if value != value.strip() or "://" in value:
+        return False
+    return not any(
+        ch in _FORBIDDEN_FEATURE_CHARS or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
+        for ch in value
+    )
+
+
+def _canonical_host(raw: str) -> str:
+    cleaned = raw.lower().rstrip(".")
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return cleaned
+    return _format_ip_address(addr)
+
+
+def _is_safe_rich_url(value: object, expected_host: str) -> bool:
+    if not isinstance(value, str) or not (1 <= len(value) <= MAX_URL_LENGTH):
+        return False
+    if not value.startswith(("http://", "https://", "ws://", "wss://")):
+        return False
+    if any(
+        ch in _FORBIDDEN_URL_CHARS
+        or ch.isspace()
+        or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
+        for ch in value
+    ):
+        return False
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https", "ws", "wss") or not parsed.netloc:
+        return False
+    if not parsed.netloc.isascii():
+        return False
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.fragment:
+        return False
+    try:
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.hostname is None:
+        return False
+    normalized = _canonical_host(parsed.hostname)
+    return _is_sanitized_host(normalized) and normalized == expected_host
+
+
 def _base_metadata(
     *,
     status: str,
@@ -456,6 +542,7 @@ def _base_metadata(
     url_candidate_count: int = 0,
     feature_candidates: list[str] | None = None,
     coverage_gaps: list[str] | None = None,
+    rich_extraction_covered: bool = False,
 ) -> dict[str, Any]:
     rows = (inspected_members or [])[:MAX_HBC_MEMBERS]
     hosts = (host_candidates or [])[:MAX_HOST_CANDIDATES]
@@ -466,8 +553,8 @@ def _base_metadata(
         "reason": reason,
         "provenance": "derived-hermes",
         "host_only": True,
-        "endpoint_projection": "sanitized_url_no_query" if url_candidate_count > 0 else "host_only",
-        "query_stripped": True,
+        "endpoint_projection": "full_url" if url_candidate_count > 0 else "host_only",
+        "query_stripped": not rich_extraction_covered,
         "runtime_observed": False,
         "closure_evidence": False,
         "member_count": resolved_count,
@@ -622,14 +709,14 @@ def _validate_rich_result(raw: object) -> dict[str, Any] | None:
         or not 0 <= member_count <= MAX_APK_MEMBERS
         or not isinstance(hosts, list)
         or len(hosts) > MAX_HOST_CANDIDATES
-        or any(not isinstance(h, str) or not h for h in hosts)
+        or any(not isinstance(h, str) or not _is_sanitized_host(h) for h in hosts)
         or not isinstance(raw_host_candidates, list)
         or len(raw_host_candidates) > MAX_HOST_CANDIDATES
         or not isinstance(urls, list)
         or len(urls) > MAX_URL_CANDIDATES
         or not isinstance(features, list)
         or len(features) > MAX_FEATURE_CANDIDATES
-        or any(not isinstance(f, str) or not f for f in features)
+        or any(not _is_valid_feature_cue(f) for f in features)
     ):
         return None
     if status == "failed" and (
@@ -707,7 +794,7 @@ def _validate_rich_result(raw: object) -> dict[str, Any] | None:
         h, m = item.get("host"), item.get("member")
         if (
             not isinstance(h, str)
-            or not h
+            or not _is_sanitized_host(h)
             or not isinstance(m, str)
             or not _is_safe_member_name(m)
             or m not in ok_members
@@ -730,19 +817,16 @@ def _validate_rich_result(raw: object) -> dict[str, Any] | None:
             return None
         u, h, m = item.get("url"), item.get("host"), item.get("member")
         if (
-            not isinstance(u, str)
-            or not u
-            or not u.isascii()
-            or "?" in u
-            or "#" in u
-            or not isinstance(h, str)
+            not isinstance(h, str)
             or not h
+            or not _is_safe_rich_url(u, h)
             or not isinstance(m, str)
             or not _is_safe_member_name(m)
             or m not in ok_members
             or (h, m) not in seen_host_pairs
         ):
             return None
+        assert isinstance(u, str)
         pair = (u, m)
         if pair in seen_url_pairs:
             return None
@@ -1042,14 +1126,12 @@ def run_hermes_stage(state: Any) -> None:
     if (gap is not None or coverage_gaps or skipped_members or has_member_issue) and status == "ok":
         status = "partial"
 
-    url_host_members: set[tuple[str, str]] = set()
     emitted_endpoints: list[Endpoint] = []
 
     for row in urls:
         url_val = row["url"]
         host_val = row["host"]
         member_val = row["member"]
-        url_host_members.add((host_val, member_val))
         emitted_endpoints.append(
             Endpoint(
                 value=url_val,
@@ -1063,8 +1145,6 @@ def run_hermes_stage(state: Any) -> None:
     for row in host_rows:
         host_val = row["host"]
         member_val = row["member"]
-        if (host_val, member_val) in url_host_members:
-            continue
         emitted_endpoints.append(
             Endpoint(
                 value=host_val,
@@ -1088,5 +1168,6 @@ def run_hermes_stage(state: Any) -> None:
         url_candidate_count=len(urls),
         feature_candidates=features,
         coverage_gaps=coverage_gaps,
+        rich_extraction_covered=True,
     )
     _record_stage_outcome(state, mode=mode, metadata=metadata)

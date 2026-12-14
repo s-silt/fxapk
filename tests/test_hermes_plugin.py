@@ -478,8 +478,13 @@ def test_rich_worker_extracts_urls_features_and_rejects_templates_and_collisions
         ("https://api.example.test/v1/access_token=syn_tok_123/info", False, False),
         (f"https://api.example.test/v1/{syn_hex}/data", False, False),
         (f"https://api.example.test/v1/{syn_jwt}/me", False, False),
-        # Valid RFC 3986 percent-encoded bytes (%D0, %F0, %20) must be preserved (Finding 10):
+        # Valid RFC 3986 percent-encoded bytes (%D0, %F0, %20, UTF-8 %E4%B8%AD) and printable Unicode pass:
         ("https://enc.example.test/%D0%BE/a%20file/%F0%9F%98%80", False, False),
+        ("https://enc.example.test/v1/search?q=%E4%B8%AD%E6%96%87&name=hello%20a", False, False),
+        ("https://enc.example.test/路径/查询?关键词=充值#section", True, False),
+        # Control / bidi chars in path or query must be rejected:
+        ("https://bad-ctrl.example.test/v1/search?q=bad\x81ctrl", True, False),
+        ("https://bad-bidi.example.test/v1/search?q=bad\u202eexe", True, False),
         # Userinfo & ambiguous Unicode/apostrophe/tab authorities must be rejected without host fabrication (Finding 2):
         ("https://user:secret@auth.example.invalid:8443/token#section", False, False),
         ("https://api.example.中国/path", True, False),
@@ -488,8 +493,8 @@ def test_rich_worker_extracts_urls_features_and_rejects_templates_and_collisions
         ("https://api.example。test/path", True, False),
         ("https://api.example\t.evil.test/path", False, False),
         ("https://user.name\t@real.example.test/path", False, False),
-        ("wss://ws.example.test/live", False, False),
-        ("http://198.51.100.25:8080/gate", False, False),
+        ("wss://ws.example.test/live?channel=main", False, False),
+        ("http://198.51.100.25:8080/gate?ver=2", False, False),
         # Boilerplate & placeholder URLs must be rejected (zero truncated prefixes!):
         ("https://www.w3.org/1999/xhtml", False, False),
         ("https://schemas.android.com/apk/res/android", False, False),
@@ -502,6 +507,10 @@ def test_rich_worker_extracts_urls_features_and_rejects_templates_and_collisions
         ("https://tmpl-angle.example.test/<token>/v1", False, False),
         ("https://tmpl-printf.example.test/%s/v1", False, False),
         ("https://tmpl-printf2.example.test/%1$s/%02d/%.2f", False, False),
+        ("https://tmpl-qprintf.example.test/v1/item?id=%08x&n=%02d&k=%1$s", False, False),
+        ("https://tmpl-qbrace.example.test/v1/item?id=${uid}", False, False),
+        ("https://tmpl-qmustache.example.test/v1/item?id={{uid}}", False, False),
+        ("https://tmpl-qangle.example.test/v1/item?id=<uid>", False, False),
         ("https://api.example.test/${env}/v1", False, False),
         ("https://api.example.test/{{tenant}}/v1", False, False),
         ("https://long.example.test/" + "a" * 520, False, False),
@@ -537,26 +546,34 @@ def test_rich_worker_extracts_urls_features_and_rejects_templates_and_collisions
     assert standalone_res["member_count"] == 1
     assert len(standalone_res["member_results"]) == 1
     assert standalone_res["member_results"][0]["status"] == "ok"
-    assert standalone_res["member_results"][0]["url_count"] == 8
+    assert standalone_res["member_results"][0]["url_count"] == 10
     assert standalone_res["member_results"][0]["host_count"] == 4
     urls = {row["url"]: row for row in standalone_res["url_candidates"]}
     assert set(urls) == {
-        "https://api.example.test/v1/order",
-        "https://api.example.test/v1/token/[redacted]/profile",
-        "https://api.example.test/v1/[redacted]/info",
-        "https://api.example.test/v1/[redacted]/data",
-        "https://api.example.test/v1/[redacted]/me",
+        "https://api.example.test/v1/order?access_token=synthetic&a=1",
+        "https://api.example.test/v1/token/tok123456789/profile",
+        "https://api.example.test/v1/access_token=syn_tok_123/info",
+        f"https://api.example.test/v1/{syn_hex}/data",
+        f"https://api.example.test/v1/{syn_jwt}/me",
         "https://enc.example.test/%D0%BE/a%20file/%F0%9F%98%80",
-        "wss://ws.example.test/live",
-        "http://198.51.100.25:8080/gate",
+        "https://enc.example.test/v1/search?q=%E4%B8%AD%E6%96%87&name=hello%20a",
+        "https://enc.example.test/路径/查询?关键词=充值",
+        "wss://ws.example.test/live?channel=main",
+        "http://198.51.100.25:8080/gate?ver=2",
     }
-    # Explicitly verify query strings, credentials, and fabricated Unicode/tab hosts never leak!
-    assert all("?" not in u and "#" not in u and "synthetic" not in u for u in urls)
-    assert all("tok123456789" not in u and syn_hex not in u and syn_jwt not in u for u in urls)
-    for bad_fabricated in ("auth.example.invalid", "api.example", "user.name", "real.example.test"):
+    # Fragments, userinfo, control/bidi chars, and fabricated Unicode/tab hosts never leak!
+    assert all("#" not in u and "[redacted]" not in u for u in urls)
+    for bad_fabricated in (
+        "auth.example.invalid",
+        "api.example",
+        "user.name",
+        "real.example.test",
+        "bad-ctrl.example.test",
+        "bad-bidi.example.test",
+    ):
         assert bad_fabricated not in standalone_res["endpoint_candidates"]
         assert all(row["host"] != bad_fabricated for row in standalone_res["url_candidates"])
-    # Explicitly verify template placeholders never leak truncated prefixes or hosts!
+    # Explicitly verify template placeholders (in path OR query) never leak truncated prefixes or hosts!
     assert "https://api.example.test/$" not in urls
     assert "https://api.example.test/" not in urls
     for tmpl_host in (
@@ -566,6 +583,10 @@ def test_rich_worker_extracts_urls_features_and_rejects_templates_and_collisions
         "tmpl-angle.example.test",
         "tmpl-printf.example.test",
         "tmpl-printf2.example.test",
+        "tmpl-qprintf.example.test",
+        "tmpl-qbrace.example.test",
+        "tmpl-qmustache.example.test",
+        "tmpl-qangle.example.test",
     ):
         assert tmpl_host not in standalone_res["endpoint_candidates"]
         assert all(tmpl_host not in u for u in urls)
@@ -768,6 +789,17 @@ def test_plugin_rich_validator_rejects_spoofed_payloads(monkeypatch):
         "feature_candidates": ["CodePush"],
     }
     assert plugin._validate_rich_child_payload(json.dumps(base))["status"] == "ok"
+    # Full URLs with query strings and printable non-control Unicode in path/query are valid!
+    for valid_url in (
+        "https://api.example.test/v1?access_token=synthetic&a=1",
+        "https://api.example.test/路径/查询?q=中文&name=hello%20a",
+    ):
+        ok_override = {
+            "url_candidates": [
+                {"url": valid_url, "host": "api.example.test", "member": "assets/index.android.bundle"}
+            ]
+        }
+        assert plugin._validate_rich_child_payload(json.dumps(base | ok_override))["status"] == "ok"
 
     bad_overrides = [
         {"bytecode_versions": [100]},
@@ -778,7 +810,10 @@ def test_plugin_rich_validator_rejects_spoofed_payloads(monkeypatch):
         {"host_candidates": [{"host": "api.example.test", "member": "../escape.hbc"}]},
         {"host_candidates": [{"host": "api.example.test", "member": "assets/absent.hbc"}]},
         {"url_candidates": [{"url": "https://api.example.test/v1", "host": "api.example.test", "member": "assets/absent.hbc"}]},
-        {"url_candidates": [{"url": "https://api.example.test/v1?access_token=synthetic", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1?q=bad\x81ctrl", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1?q=bad\u202eexe", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
+        {"url_candidates": [{"url": "https://api.example.test/v1?q=has space", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
+        {"url_candidates": [{"url": "https://api.example.test:99999/v1", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
         {"url_candidates": [{"url": "https://u:p@api.example.test/v1", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
         {"url_candidates": [{"url": "https://api.example.test/v1#frag", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
         {"url_candidates": [{"url": "https://other.example.test/v1", "host": "api.example.test", "member": "assets/index.android.bundle"}]},
@@ -789,6 +824,19 @@ def test_plugin_rich_validator_rejects_spoofed_payloads(monkeypatch):
         {"feature_candidates": ["<script>"]},
         {"status": "failed", "coverage_gap": "hbc_invalid", "endpoint_candidates": ["api.example.test"]},
     ]
+    assert plugin._is_sanitized_url("https://api.example.test/v1?q=\ud800", "api.example.test") is False
+    assert plugin._is_sanitized_url("https://api.example.中国/v1", "api.example.中国") is False
+    # Red-team audit Finding 1: reject uppercase scheme (cleartext bypass) and forbidden boundary chars | \ < > { }.
+    for bad_url in (
+        "HTTP://api.example.test/v1",
+        "WS://api.example.test/v1",
+        "HTTPS://api.example.test/v1",
+        "https://api.example.test/v1?a=1|b=2",
+        "https://api.example.test/v1\\evil",
+        "https://api.example.test/v1/<tag>",
+        "https://api.example.test/v1/{id}",
+    ):
+        assert plugin._is_sanitized_url(bad_url, "api.example.test") is False
     for override in bad_overrides:
         res = plugin._validate_rich_child_payload(json.dumps(base | override))
         assert res["status"] == "failed"
@@ -932,11 +980,12 @@ def test_rich_worker_round3_url_sanitization_hardening(tmp_path, monkeypatch):
     strings = (
         # Finding 1: adjacent single-quoted URLs tokenize independently; second URL userinfo rejected!
         ("https://a.example.test/v1','https://user:secret@b.example.test/v2", False, False),
-        # Finding 1: comma-glued multi-URL with embedded scheme rejected!
+        # Finding 1: comma-glued multi-URL with embedded scheme rejected (both path and query)!
         ("https://a2.example.test/v1,https://user:secret@b2.example.test/v2", False, False),
+        ("https://a3.example.test/v1?x=1,https://user:secret@b3.example.test/v2", False, False),
         # Finding 8: tab followed by whitespace/newline only must not raise IndexError!
         ("https://tab-ws.example.test/v1\t   \n", False, False),
-        # Finding 9: percent-encoded credential keys (single & double) redacted; benign escapes kept!
+        # PR-R2: static HBC business paths and valid RFC 3986 escapes are preserved verbatim!
         ("https://enc-cred.example.test/v1/access_token%3Dsynthetic/info", False, False),
         ("https://enc-cred.example.test/v1/api_key%253Dsynthetic/data", False, False),
         ("https://enc-ok.example.test/%D0%BE/a%20file", False, False),
@@ -961,17 +1010,19 @@ def test_rich_worker_round3_url_sanitization_hardening(tmp_path, monkeypatch):
     assert urls == {
         "https://a.example.test/v1",
         "https://tab-ws.example.test/v1",
-        "https://enc-cred.example.test/v1/[redacted]/info",
-        "https://enc-cred.example.test/v1/[redacted]/data",
+        "https://enc-cred.example.test/v1/access_token%3Dsynthetic/info",
+        "https://enc-cred.example.test/v1/api_key%253Dsynthetic/data",
         "https://enc-ok.example.test/%D0%BE/a%20file",
         "https://[2001:db8::42]",
         "https://[fd00::7]",
     }
-    assert all("secret" not in u and "synthetic" not in u for u in urls)
+    assert all("secret" not in u and "[redacted]" not in u for u in urls)
     for rejected_host in (
         "b.example.test",
         "a2.example.test",
         "b2.example.test",
+        "a3.example.test",
+        "b3.example.test",
         "news-host.example.test",
         "git-host.example.test",
         "dash-host.example.test",
@@ -1182,12 +1233,12 @@ def test_rich_worker_round4_apostrophe_userinfo_encoded_params_and_redirect_quer
         ("https://alice.example.test:1234',ops@real.example.test/v2", False, False),
         # P1-1 positive control: adjacent single-quoted URLs still yield clean first URL and reject second userinfo.
         ("'https://a.example.test/v1','https://user:secret@b.example.test/v2'", False, False),
-        # P1-2: encoded slash / semicolon / matrix credential parameters must be redacted!
+        # PR-R2: static HBC paths are preserved verbatim without [redacted] masking!
         ("https://a.example.test/v1%2Fapi_key%3Dsynthetic/data", False, False),
         ("https://a.example.test/v1;access_token%3Dsynthetic/info", False, False),
         ("https://a.example.test/v1;secret=synthetic123/item", False, False),
         ("https://a.example.test/v1%2Ftoken%2Ftok123456789/profile", False, False),
-        # P3-1: legitimate redirect query URL emits outer sanitized URL, while path-embedded scheme is rejected!
+        # P3-1: legitimate redirect query URL preserves full query while keeping outer host only; path-embedded scheme is rejected!
         ("https://outer.example.test/login?next=https://target.example.test/ok", False, False),
         ("https://outer2.example.test/v1,https://user:secret@b2.example.test/v2", False, False),
     )
@@ -1199,16 +1250,15 @@ def test_rich_worker_round4_apostrophe_userinfo_encoded_params_and_redirect_quer
     urls = {row["url"] for row in res["url_candidates"]}
     assert urls == {
         "https://a.example.test/v1",
-        "https://a.example.test/[redacted]/data",
-        "https://a.example.test/[redacted]/info",
-        "https://a.example.test/[redacted]/item",
-        "https://a.example.test/[redacted]/profile",
-        "https://outer.example.test/login",
+        "https://a.example.test/v1%2Fapi_key%3Dsynthetic/data",
+        "https://a.example.test/v1;access_token%3Dsynthetic/info",
+        "https://a.example.test/v1;secret=synthetic123/item",
+        "https://a.example.test/v1%2Ftoken%2Ftok123456789/profile",
+        "https://outer.example.test/login?next=https://target.example.test/ok",
     }
     for leak in ("alice.example.test", "real.example.test", "b.example.test", "outer2.example.test", "target.example.test"):
         assert leak not in res["endpoint_candidates"]
-    for forbidden in ("api_key", "access_token", "synthetic", "secret", "tok123456789", "target.example.test"):
-        assert all(forbidden not in u for u in urls)
+    assert all("[redacted]" not in u for u in urls)
 
 
 def _build_conflicting_zip64_apk(path: Path, members: list[tuple[str, bytes]]) -> Path:
@@ -1372,34 +1422,104 @@ def test_rich_worker_round4_zip64_conflict_overlap_and_large_deflate_preview(tmp
     ]
 
 
-def test_round5_composite_redacted_segment_preserves_trailing_token_context(
+def test_round5_pr_r2_preserves_verbatim_paths_queries_and_embedded_query_peeling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Round-5 P1-2: redacting a composite segment ending in a credential key keeps key context for the next segment."""
+    """PR-R2: static HBC paths & query strings stay verbatim; embedded query prose wrappers peel cleanly."""
     monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "plugins/fxapk-hermes/src"))
     worker = importlib.import_module("fxapk_hermes.worker")
+    plugin = importlib.import_module("fxapk_hermes.plugin")
 
-    hbc = tmp_path / "r5_composite.hbc"
+    hbc = tmp_path / "r2_full_urls.hbc"
     hbc.write_bytes(
         _build(
             version=90,
             strings=(
                 ("https://a.example.test/v1%2Fapi_key%3Dtest%2Ftoken/tok123456789/profile", False, False),
-                ("https://b.example.test/v1%2Fapi_key%3Dtest%2Faccess_token/tok987654321/profile", False, False),
-                ("https://c.example.test/token/tok123456789/profile", False, False),
+                ("https://b.example.test/token/tok987654321/profile?q=%E4%B8%AD%E6%96%87&x=hello%20a#frag", False, False),
+                ("https://c.example.test/v1/item?flag=1!", False, False),
+                ("See (https://d.example.test/v1/item?flag=1).", False, False),
+                ("Visit https://e.example.test/v1/item?q=中文. Next", True, False),
+                ("<https://f.example.test/v1/item?id=42>", False, False),
+                ("https://g.example.test:8443/v1/item?a=1#frag", False, False),
+                ("https://[::ffff:198.51.100.9]:8080/v1/mapped?k=1", False, False),
             ),
         )
     )
-    res = worker.inspect_file_rich(str(hbc))
+    res = plugin._validate_rich_child_payload(json.dumps(worker.inspect_file_rich(str(hbc))))
     assert res["status"] == "ok"
     urls = {row["host"]: row["url"] for row in res["url_candidates"]}
-    assert urls["a.example.test"] == "https://a.example.test/[redacted]/[redacted]/profile"
-    assert urls["b.example.test"] == "https://b.example.test/[redacted]/[redacted]/profile"
-    assert urls["c.example.test"] == "https://c.example.test/token/[redacted]/profile"
-    joined = json.dumps(res)
-    assert "tok123456789" not in joined
-    assert "tok987654321" not in joined
-    assert "api_key" not in joined
+    assert urls["a.example.test"] == "https://a.example.test/v1%2Fapi_key%3Dtest%2Ftoken/tok123456789/profile"
+    assert urls["b.example.test"] == "https://b.example.test/token/tok987654321/profile?q=%E4%B8%AD%E6%96%87&x=hello%20a"
+    assert urls["c.example.test"] == "https://c.example.test/v1/item?flag=1!"
+    assert urls["d.example.test"] == "https://d.example.test/v1/item?flag=1"
+    assert urls["e.example.test"] == "https://e.example.test/v1/item?q=中文"
+    assert urls["f.example.test"] == "https://f.example.test/v1/item?id=42"
+    assert urls["g.example.test"] == "https://g.example.test:8443/v1/item?a=1"
+    assert urls["::ffff:198.51.100.9"] == "https://[::ffff:198.51.100.9]:8080/v1/mapped?k=1"
+    assert "[redacted]" not in json.dumps(res)
+
+
+def test_pr_r2_redteam_query_glue_nested_userinfo_boilerplate_and_authority_continuations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR-R2 Red-Team Findings 2 & 4: pipe split, query scheme allowlist, nested userinfo, IPv4-mapped boilerplate, %0d/%0D, bare-auth continuation."""
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "plugins/fxapk-hermes/src"))
+    worker = importlib.import_module("fxapk_hermes.worker")
+    plugin = importlib.import_module("fxapk_hermes.plugin")
+
+    strings = (
+        # Pipe-separated URLs tokenize cleanly (matching Flutter aot_unicode.py).
+        ("https://pipe-a.example.test/v1?k=1|https://pipe-b.example.test/v2?m=2", False, False),
+        # Legitimate redirect query URL (clean key=https:// without @) passes; nested userinfo rejected!
+        ("https://redir-ok.example.test/login?a=1&next=https://target.example.test/ok", False, False),
+        ("https://redir-userinfo.example.test/login?next=https://user:pass@target.example.test/ok", False, False),
+        # Multi-URL glue in query (CJK prose punctuation, &, ), digit, ftp) must fail closed!
+        ("https://glue-cjk1.example.test/v1?x=1，https://evil.example.test/v2", True, False),
+        ("https://glue-cjk2.example.test/v1?x=1；https://evil.example.test/v2", True, False),
+        ("https://glue-cjk3.example.test/v1?x=1、https://evil.example.test/v2", True, False),
+        ("https://glue-cjk4.example.test/v1?x=1。https://evil.example.test/v2", True, False),
+        ("https://glue-amp.example.test/v1?x=1&https://evil.example.test/v2", False, False),
+        ("https://glue-paren.example.test/v1?x=(1)https://evil.example.test/v2", False, False),
+        ("https://glue-digit.example.test/v1?x=1https://evil.example.test/v2", False, False),
+        ("https://glue-ftp.example.test/v1?x=1,ftp://evil.example.test/v2", False, False),
+        # IPv4-mapped boilerplate hosts (dotted and hex form) must be blocked!
+        ("https://[::ffff:127.0.0.1]/admin", False, False),
+        ("https://[::ffff:7f00:1]/admin", False, False),
+        ("https://[::ffff:0.0.0.0]/zero", False, False),
+        ("https://[::ffff:10.0.2.2]/emu", False, False),
+        # Case-consistent control-byte %0d / %0D rejection!
+        ("https://ctrl-lower.example.test/v1?x=a%0db", False, False),
+        ("https://ctrl-upper.example.test/v1?x=a%0Db", False, False),
+        # Bare authority followed by \, ^, or control whitespace \x0b..\x85 rejected!
+        ("https://auth-bs.example.test\\user@real.example.test/v1", False, False),
+        ("https://auth-caret.example.test^user@real.example.test/v1", False, False),
+        ("https://auth-vt.example.test\x0buser@real.example.test/v1", False, False),
+        ("https://auth-ff.example.test\x0cuser@real.example.test/v1", False, False),
+        ("https://auth-nel.example.test\x85user@real.example.test/v1", True, False),
+    )
+    hbc = tmp_path / "r2_redteam_audit.hbc"
+    hbc.write_bytes(_build(version=90, strings=strings))
+    res = plugin._validate_rich_child_payload(json.dumps(worker.inspect_file_rich(str(hbc))))
+    assert res["status"] == "ok"
+    urls = {row["url"] for row in res["url_candidates"]}
+    assert urls == {
+        "https://pipe-a.example.test/v1?k=1",
+        "https://pipe-b.example.test/v2?m=2",
+        "https://redir-ok.example.test/login?a=1&next=https://target.example.test/ok",
+    }
+    assert set(res["endpoint_candidates"]) == {
+        "pipe-a.example.test",
+        "pipe-b.example.test",
+        "redir-ok.example.test",
+    }
+    assert worker._has_template_placeholder("a%0db") is True
+    assert worker._has_template_placeholder("a%0Db") is True
+    assert worker._has_template_placeholder("a%20b") is False
+    assert worker._is_boilerplate_host("::ffff:127.0.0.1") is True
+    assert worker._is_boilerplate_host("::ffff:0.0.0.0") is True
+    assert worker._is_boilerplate_host("::ffff:10.0.2.2") is True
+    assert worker._is_boilerplate_host("::ffff:198.51.100.9") is False
 
 
 def test_round5_legacy_inspect_rejects_apostrophe_userinfo_continuation(

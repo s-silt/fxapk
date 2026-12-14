@@ -1667,8 +1667,8 @@ def test_b2_hermes_derived_source_isolation_blocks_enrichment_and_direct_evidenc
             _build_hbc(
                 version=94,
                 strings=(
-                    ("https://c2-probe.example.test/v1/beacon", False, False),
-                    ("http://203.0.113.55:8080/gate", False, False),
+                    ("https://c2-probe.example.test/v1/beacon?sid=syn01&q=中文#frag", True, False),
+                    ("http://203.0.113.55:8080/gate?ver=2", False, False),
                 ),
             ),
         )
@@ -1704,28 +1704,116 @@ def test_b2_hermes_derived_source_isolation_blocks_enrichment_and_direct_evidenc
     state = _FakeState()
     run_hermes_stage(state)
     assert state.meta["hermes_analysis"]["status"] == "ok"
+    assert state.meta["hermes_analysis"]["host_only"] is True
+    assert state.meta["hermes_analysis"]["endpoint_projection"] == "full_url"
+    assert state.meta["hermes_analysis"]["query_stripped"] is False
     assert state.endpoints, "Expected extracted Hermes endpoints"
 
-    # Every Hermes endpoint MUST be non-direct and excluded from live enrichment targets.
+    by_key = {(ep.kind, ep.value): ep for ep in state.endpoints}
+    assert ("url", "https://c2-probe.example.test/v1/beacon?sid=syn01&q=中文") in by_key
+    assert ("url", "http://203.0.113.55:8080/gate?ver=2") in by_key
+    assert ("domain", "c2-probe.example.test") in by_key
+    assert ("ip", "203.0.113.55") in by_key
+
+    # Every Hermes endpoint (URL + companion domain/ip) MUST be non-direct and excluded from live enrichment targets.
     for ep in state.endpoints:
         assert has_case_evidence(ep.evidences) is False
-    # Also construct domain/ip endpoints with derived-hermes evidence to verify lead & enrichment gates.
-    derived_domain_eps = [
-        Endpoint(
-            value="c2-probe.example.test",
-            kind="domain",
-            evidences=list(state.endpoints[0].evidences),
-        ),
-        Endpoint(
-            value="203.0.113.55",
-            kind="ip",
-            evidences=list(state.endpoints[0].evidences),
-        ),
-    ]
-    assert _enrichment_targets(state.endpoints + derived_domain_eps) == []
-    leads = build_endpoint_leads(derived_domain_eps, online=False)
+    assert _enrichment_targets(state.endpoints) == []
+    leads = build_endpoint_leads(state.endpoints, online=False)
     assert len(leads) == 2
     for lead in leads:
+        assert lead.advice == ADVICE_REVIEW
+        assert lead.confidence is Confidence.LOW
+        assert DOWNGRADE_EVIDENCE_SCOPE in lead.downgrades
+
+
+def test_r2_hermes_full_url_query_guard_and_flutter_companion_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[PR-R2] Hermes query/Unicode/validator hardening & Flutter companion host filtering + isolation."""
+    from fxapk.core import hermes_analysis
+    from fxapk.core.flutter_analysis import _derive_companion_host_endpoints
+
+    _hbc, worker, plugin = _import_hermes(monkeypatch)
+    hbc_path = tmp_path / "r2_redteam.hbc"
+    hbc_path.write_bytes(
+        _build_hbc(
+            version=94,
+            strings=(
+                ("https://ok.example.test/v1/search?q=%E4%B8%AD%E6%96%87&msg=hello%20a#frag", False, False),
+                ("https://ok.example.test/路径?关键词=充值", True, False),
+                ("https://pipe-1.example.test/a|https://pipe-2.example.test/b", False, False),
+                ("https://redir.example.test/go?next=https://target.example.test/ok", False, False),
+                ("https://bad-nested-userinfo.example.test/go?next=https://user:pass@target.example.test/ok", False, False),
+                ("https://bad-cjk-glue.example.test/v1?x=1，https://evil.example.test/v2", True, False),
+                ("https://bad-amp-glue.example.test/v1?x=1&https://evil.example.test/v2", False, False),
+                ("https://bad-paren-glue.example.test/v1?x=(1)https://evil.example.test/v2", False, False),
+                ("https://bad-digit-glue.example.test/v1?x=1https://evil.example.test/v2", False, False),
+                ("https://bad-ftp-glue.example.test/v1?x=1,ftp://evil.example.test/v2", False, False),
+                ("https://[::ffff:127.0.0.1]/mapped-loopback", False, False),
+                ("https://[::ffff:10.0.2.2]/mapped-emu", False, False),
+                ("https://bad-pct0d.example.test/v1?x=%0d", False, False),
+                ("https://bad-pct0D.example.test/v1?x=%0D", False, False),
+                ("https://bad-bs-auth.example.test\\user@real.example.test/v1", False, False),
+                ("https://bad-vt-auth.example.test\x0buser@real.example.test/v1", False, False),
+                ("https://bad-tmpl.example.test/v1?x=${secret}", False, False),
+                ("https://bad-mustache.example.test/v1?x={{id}}", False, False),
+                ("https://bad-angle.example.test/v1?x=<tag>", False, False),
+                ("https://bad-printf.example.test/v1?x=%08x&y=%02d&z=%1$s", False, False),
+                ("https://bad-ctrl.example.test/v1?x=a\x81b", True, False),
+                ("https://bad-bidi.example.test/v1?x=a\u202eb", True, False),
+                ("https://bad-glue.example.test/v1?x=1,https://user:pass@other.example.test/v2", False, False),
+            ),
+        )
+    )
+    res = plugin._validate_rich_child_payload(json.dumps(worker.inspect_file_rich(str(hbc_path))))
+    assert res["status"] == "ok"
+    urls = {row["url"] for row in res["url_candidates"]}
+    assert urls == {
+        "https://ok.example.test/v1/search?q=%E4%B8%AD%E6%96%87&msg=hello%20a",
+        "https://ok.example.test/路径?关键词=充值",
+        "https://pipe-1.example.test/a",
+        "https://pipe-2.example.test/b",
+        "https://redir.example.test/go?next=https://target.example.test/ok",
+    }
+    assert set(res["endpoint_candidates"]) == {
+        "ok.example.test",
+        "pipe-1.example.test",
+        "pipe-2.example.test",
+        "redir.example.test",
+    }
+    # Core vs plugin validator parity: uppercase scheme, unsanitized host, and dirty feature cues fail closed!
+    assert hermes_analysis._is_safe_rich_url("HTTP://ok.example.test/v1", "ok.example.test") is False
+    assert plugin._is_sanitized_url("HTTP://ok.example.test/v1", "ok.example.test") is False
+    assert hermes_analysis._is_sanitized_host("bad host!") is False
+    assert hermes_analysis._is_valid_feature_cue("<script>") is False
+
+    # Flutter companion endpoints reject private/CGNAT/octal/SDK hosts while keeping public/RFC5737 is_private=False & isolated.
+    flutter_ev = Evidence(
+        source="derived-native",
+        location="lib/arm64-v8a/libapp.so@0x100#str0:latin1+c0",
+        snippet="dart aot static string pool candidate (runtime_observed=false)",
+        provenance={"producer": "fxapk-flutter", "mode": "aot_static_only", "basis": "derived_static", "runtime_observed": False},
+        reachability="unknown",
+    )
+    flutter_urls = [
+        Endpoint(value="https://api.redteam.test/v1/order?q=1", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="http://198.51.100.44:9000/push", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="http://100.64.0.1/cgnat", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="http://[::ffff:127.0.0.1]/loop", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="https://0177.0.0.1/octal", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="https://home.arpa/cfg", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="https://flutter.dev/docs", kind="url", evidences=[flutter_ev]),
+    ]
+    companions = _derive_companion_host_endpoints(flutter_urls, [])
+    assert {(ep.kind, ep.value, ep.is_private) for ep in companions} == {
+        ("domain", "api.redteam.test", False),
+        ("ip", "198.51.100.44", False),
+    }
+    assert _enrichment_targets(flutter_urls + companions) == []
+    flutter_leads = build_endpoint_leads(companions, online=False)
+    assert len(flutter_leads) == 2
+    for lead in flutter_leads:
         assert lead.advice == ADVICE_REVIEW
         assert lead.confidence is Confidence.LOW
         assert DOWNGRADE_EVIDENCE_SCOPE in lead.downgrades
