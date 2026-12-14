@@ -15,12 +15,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import logging
-import warnings
 
 import pytest
 
 from fxapk.core import appcrypto
-from fxapk.core.appcrypto import CryptoRecipe, decrypt_envelope
+from fxapk.core.appcrypto import (
+    CryptoRecipe,
+    _import_cfb,
+    _import_cfb8,
+    _import_triple_des,
+    decrypt_envelope,
+)
 
 _KEY = "0123456789abcdef0123456789abcdef"
 _TS = 1700000000000
@@ -33,17 +38,6 @@ _PLAINTEXT = (
 # ---------------------------------------------------------------------------
 # 合成密文构造（测试内用 cryptography 加密，复刻真样本配方）
 # ---------------------------------------------------------------------------
-
-
-def _import_cfb():  # type: ignore[no-untyped-def]
-    try:
-        from cryptography.hazmat.decrepit.ciphers.modes import CFB
-
-        return CFB
-    except ImportError:
-        from cryptography.hazmat.primitives.ciphers.modes import CFB
-
-        return CFB
 
 
 def _pkcs7_pad(data: bytes, block: int = 16) -> bytes:
@@ -63,11 +57,8 @@ def _encrypt_envelope_b64(
 
     kb = key.encode("utf-8")
     iv = hashlib.md5(kb + str(ts).encode()).hexdigest()[:16].encode("utf-8")
-    cfb = _import_cfb()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        enc = Cipher(algorithms.AES(kb), cfb(iv)).encryptor()
-        ct = enc.update(_pkcs7_pad(plaintext.encode("utf-8"))) + enc.finalize()
+    enc = Cipher(algorithms.AES(kb), _import_cfb()(iv)).encryptor()
+    ct = enc.update(_pkcs7_pad(plaintext.encode("utf-8"))) + enc.finalize()
     if payload_encoding == "hex":
         return ct.hex()
     return base64.b64encode(ct).decode("ascii")
@@ -88,15 +79,13 @@ def test_decrypt_envelope_roundtrip_success() -> None:
 def test_decrypt_cfb8_segment_size_honored() -> None:
     """★CFB8：段大小必须被尊重。``AES/CFB8`` 密文用默认 CFB(128) 解会得到乱码；
     修前 _build_mode 忽略 segment_size 恒用 CFB128 → 本用例失败。"""
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
     kb = _KEY.encode("utf-8")
     ts = _TS
     iv = hashlib.md5(kb + str(ts).encode()).hexdigest()[:16].encode("utf-8")
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        enc = Cipher(algorithms.AES(kb), modes.CFB8(iv)).encryptor()  # 8-bit 段
-        ct = enc.update(_pkcs7_pad(_PLAINTEXT.encode("utf-8"))) + enc.finalize()
+    enc = Cipher(algorithms.AES(kb), _import_cfb8()(iv)).encryptor()  # 8-bit 段
+    ct = enc.update(_pkcs7_pad(_PLAINTEXT.encode("utf-8"))) + enc.finalize()
     payload = base64.b64encode(ct).decode("ascii")
 
     # 段位经 mode 名 CFB8 携带。
@@ -135,11 +124,8 @@ def test_decrypt_hex_payload_and_hex_key() -> None:
 
     kb = bytes.fromhex(hex_key)
     iv = hashlib.md5(hex_key.encode() + str(_TS).encode()).hexdigest()[:16].encode("utf-8")
-    cfb = _import_cfb()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        enc = Cipher(algorithms.AES(kb), cfb(iv)).encryptor()
-        ct = enc.update(_pkcs7_pad(_PLAINTEXT.encode("utf-8"))) + enc.finalize()
+    enc = Cipher(algorithms.AES(kb), _import_cfb()(iv)).encryptor()
+    ct = enc.update(_pkcs7_pad(_PLAINTEXT.encode("utf-8"))) + enc.finalize()
     hex_payload = ct.hex()
 
     recipe = CryptoRecipe(key=hex_key, key_encoding="hex", payload_encoding="hex")
@@ -252,8 +238,55 @@ def test_invalid_hex_iv_is_not_logged(caplog) -> None:
 
 @pytest.mark.parametrize("symbol", ["CFB", "CFB8"])
 def test_mode_symbol_missing_keeps_legacy_fallback(monkeypatch, symbol) -> None:
+    import sys
     from types import SimpleNamespace
-    from cryptography.hazmat.primitives.ciphers import modes
+
+    legacy_modes = SimpleNamespace(CFB=object(), CFB8=object())
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.ciphers.modes", legacy_modes)
     monkeypatch.setattr(appcrypto, "import_module", lambda name: SimpleNamespace())
     helper = appcrypto._import_cfb if symbol == "CFB" else appcrypto._import_cfb8
-    assert helper() is getattr(modes, symbol)
+    assert helper() is getattr(legacy_modes, symbol)
+
+
+def test_triple_des_symbol_missing_keeps_legacy_fallback(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    legacy_algorithms = SimpleNamespace(TripleDES=object())
+    monkeypatch.setitem(
+        sys.modules,
+        "cryptography.hazmat.primitives.ciphers.algorithms",
+        legacy_algorithms,
+    )
+    monkeypatch.setattr(appcrypto, "import_module", lambda name: SimpleNamespace())
+    assert appcrypto._import_triple_des() is legacy_algorithms.TripleDES
+
+
+@pytest.mark.parametrize(
+    ("algo", "key_str", "expanded_key"),
+    [
+        ("3DES", "0123456789abcdefABCDEF01", b"0123456789abcdefABCDEF01"),
+        ("3DES", "0123456789abcdef", b"0123456789abcdef01234567"),
+        ("DES", "01234567", b"012345670123456701234567"),
+    ],
+)
+def test_decrypt_triple_des_and_des_no_deprecation_warnings(
+    algo: str,
+    key_str: str,
+    expanded_key: bytes,
+) -> None:
+    from cryptography.hazmat.primitives.ciphers import Cipher, modes
+
+    iv = b"12345678"
+    enc = Cipher(_import_triple_des()(expanded_key), modes.CBC(iv)).encryptor()
+    ct = enc.update(_pkcs7_pad(_PLAINTEXT.encode("utf-8"), block=8)) + enc.finalize()
+    payload = base64.b64encode(ct).decode("ascii")
+    recipe = CryptoRecipe(
+        algo=algo,
+        mode="CBC",
+        padding="Pkcs7",
+        key=key_str,
+        iv_derive="fixed",
+        iv_value=iv.decode("ascii"),
+    )
+    assert decrypt_envelope(payload, recipe, _TS) == _PLAINTEXT

@@ -282,3 +282,99 @@ def test_new_case_output_and_no_resume_cannot_reset_account(tmp_path, monkeypatc
         assert rows[0]["source_status"]["hunter"]["status"] == ("no_record" if index == 0 else "skipped")
     assert sum(url.endswith("/search") for url, _ in session.calls) == 1
     assert used() == 500
+
+
+def test_high_concurrency_multi_round_no_store_unavailable(tmp_path, monkeypatch):
+    """Multi-round high thread contention must never hit transient NTFS lock/SQLite failures."""
+    for round_idx in range(3):
+        monkeypatch.setenv(
+            "FXAPK_HUNTER_QUOTA_DB",
+            str(tmp_path / f"stress-round-{round_idx}.sqlite3"),
+        )
+
+        def _query(_: int) -> tuple[str, str | None]:
+            result, _ = run()
+            return result.data["_source_status"], result.data.get("_error_type")
+
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            outcomes = list(pool.map(_query, range(60)))
+
+        statuses = [status for status, _ in outcomes]
+        errors = [err for _, err in outcomes if err is not None]
+        assert "failed" not in statuses, f"round {round_idx} had failures: {outcomes}"
+        assert "hunter_quota_store_unavailable" not in errors
+        assert statuses.count("no_record") == 50
+        assert statuses.count("skipped") == 10
+        assert used() == 500
+
+
+def test_lock_retries_transient_permission_error_and_fails_fast_on_dir(tmp_path, monkeypatch):
+    lock_file = tmp_path / "transient.lock"
+    real_open = quota.Path.open
+    attempts = 0
+
+    def flaky_open(self, *args, **kwargs):
+        nonlocal attempts
+        if self == lock_file and attempts < 2:
+            attempts += 1
+            raise PermissionError("simulated transient NTFS sharing violation")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(quota.Path, "open", flaky_open)
+    with quota._lock(lock_file):
+        assert attempts == 2
+
+    lock_dir = tmp_path / "dir_as_lock"
+    lock_dir.mkdir()
+    with pytest.raises((PermissionError, IsADirectoryError)):
+        with quota._lock(lock_dir):
+            pass
+
+
+def test_readonly_and_permanent_permission_error_fail_fast_as_store_unavailable(
+    tmp_path, monkeypatch
+):
+    import stat
+    import time
+
+    # 1. Explicitly read-only lock file must fail fast (<2s) into hunter_quota_store_unavailable.
+    db_path = tmp_path / "readonly-quota.sqlite3"
+    lock_file = db_path.with_suffix(".lock")
+    lock_file.write_bytes(b"\0")
+    os.chmod(lock_file, stat.S_IREAD)
+    monkeypatch.setenv("FXAPK_HUNTER_QUOTA_DB", str(db_path))
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(PermissionError):
+            with quota._lock(lock_file):
+                pass
+        assert time.monotonic() - t0 < 2.0
+
+        t1 = time.monotonic()
+        with pytest.raises(quota.HunterQuotaError) as exc_info:
+            with quota.quota_store():
+                pass
+        assert time.monotonic() - t1 < 2.0
+        assert exc_info.value.category == "hunter_quota_store_unavailable"
+    finally:
+        os.chmod(lock_file, stat.S_IREAD | stat.S_IWRITE)
+
+    # 2. Permanent PermissionError (e.g. NTFS ACL denial on non-readonly path) must exhaust
+    #    the short open retry window (<2s) and map to hunter_quota_store_unavailable, not timeout.
+    acl_db = tmp_path / "acl-denied.sqlite3"
+    acl_lock = acl_db.with_suffix(".lock")
+    real_open = quota.Path.open
+
+    def always_denied(self, *args, **kwargs):
+        if self == acl_lock:
+            raise PermissionError("simulated permanent ACL denial")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setenv("FXAPK_HUNTER_QUOTA_DB", str(acl_db))
+    monkeypatch.setattr(quota.Path, "open", always_denied)
+    t2 = time.monotonic()
+    with pytest.raises(quota.HunterQuotaError) as acl_exc:
+        with quota.quota_store():
+            pass
+    assert time.monotonic() - t2 < 2.0
+    assert acl_exc.value.category == "hunter_quota_store_unavailable"

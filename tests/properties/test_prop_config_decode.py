@@ -389,13 +389,13 @@ def test_empty_parsed_result_preserves_truncation() -> None:
 @pytest.mark.parametrize("length", [180_000, 200_000, 270_000, 1_048_576])
 def test_folded_legacy_transport_is_eligible_above_text_gate(length: int) -> None:
     pytest.importorskip("cryptography")
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
-    from fxapk.core.appcrypto import CryptoRecipe
+    from fxapk.core.appcrypto import CryptoRecipe, _import_cfb
 
     key, iv = b"A" * 16, b"I" * 16
     plain = b'{"url":"https://fixture.example/","body":"' + b"a" * length + b'"}'
-    enc = Cipher(algorithms.AES(key), modes.CFB(iv)).encryptor()
+    enc = Cipher(algorithms.AES(key), _import_cfb()(iv)).encryptor()
     folded = base64.encodebytes(enc.update(plain) + enc.finalize()).replace(b"\n", b"\r\n")
     assert (len(folded) > 262_144) == (length >= 200_000)
     recipe = CryptoRecipe(key=key.decode(), mode="CFB", padding="NoPadding", iv_derive="fixed",
@@ -410,13 +410,13 @@ def test_folded_legacy_transport_is_eligible_above_text_gate(length: int) -> Non
 
 def test_large_legacy_decrypted_non_json_retains_endpoint() -> None:
     pytest.importorskip("cryptography")
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
-    from fxapk.core.appcrypto import CryptoRecipe
+    from fxapk.core.appcrypto import CryptoRecipe, _import_cfb
 
     key, iv = b"A" * 16, b"I" * 16
     plain = b"fixture https://fixture.example/ " + b"a" * 280_000
-    enc = Cipher(algorithms.AES(key), modes.CFB(iv)).encryptor()
+    enc = Cipher(algorithms.AES(key), _import_cfb()(iv)).encryptor()
     ct = base64.b64encode(enc.update(plain) + enc.finalize())
     row = CryptoRecipe(key=key.decode(), mode="CFB", padding="NoPadding", iv_derive="fixed",
                        iv_value=iv.decode(), payload_encoding="base64", origin="cryptojs")
@@ -517,14 +517,14 @@ def test_legacy_md5_iv_accepts_bounded_nonnumeric_timestamp() -> None:
     import hashlib
 
     pytest.importorskip("cryptography")
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
-    from fxapk.core.appcrypto import CryptoRecipe
+    from fxapk.core.appcrypto import CryptoRecipe, _import_cfb
 
     key = "A" * 16
     timestamp = "fixture-ts:001"
     iv = hashlib.md5((key + timestamp).encode()).hexdigest()[:16].encode()
-    enc = Cipher(algorithms.AES(key.encode()), modes.CFB(iv)).encryptor()
+    enc = Cipher(algorithms.AES(key.encode()), _import_cfb()(iv)).encryptor()
     plain = b'{"url":"https://fixture.example/"}'
     ct = base64.b64encode(enc.update(plain) + enc.finalize())
     recipe = CryptoRecipe(key=key, mode="CFB", padding="NoPadding")
@@ -560,14 +560,14 @@ def test_aes_does_not_allocate_full_plaintext_past_output_budget(monkeypatch: py
 
 def test_non_block_aligned_pkcs7_ciphertext_cannot_extract_endpoints() -> None:
     pytest.importorskip("cryptography")
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
 
-    from fxapk.core.appcrypto import CryptoRecipe
+    from fxapk.core.appcrypto import CryptoRecipe, _import_cfb
 
     key, iv = b"K" * 16, b"I" * 16
     plain = b'{"url":"https://synthetic.example/"}' + b"\x01"
     assert len(plain) % 16 != 0
-    encryptor = Cipher(algorithms.AES(key), modes.CFB(iv)).encryptor()
+    encryptor = Cipher(algorithms.AES(key), _import_cfb()(iv)).encryptor()
     encrypted = encryptor.update(plain) + encryptor.finalize()
     recipe = CryptoRecipe(key=key.decode(), mode="CFB", padding="Pkcs7", iv_derive="fixed",
                           iv_value=iv.decode(), payload_encoding="raw")

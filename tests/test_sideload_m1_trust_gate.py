@@ -2437,3 +2437,161 @@ def test_p2_4_multi_algo_verification_and_verity_precedence(tmp_path: Path) -> N
     p_vt3 = tmp_path / "verity_tier3.apk"
     p_vt3.write_bytes(verity_tier3)
     assert verify_apk_v2_v3_signature(p_vt3).verified is True
+
+
+def _build_malformed_country_cert_der(
+    private_key: rsa.RSAPrivateKey,
+    *,
+    common_name: str,
+    country: bytes = b"TEST",
+) -> bytes:
+    """Build a canonical self-signed X.509 v3 DER cert with non-2-byte countryName."""
+
+    def _der_len(n: int) -> bytes:
+        if n < 0x80:
+            return bytes([n])
+        raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        return bytes([0x80 | len(raw)]) + raw
+
+    def _der_tlv(tag: int, val: bytes) -> bytes:
+        return bytes([tag]) + _der_len(len(val)) + val
+
+    def _der_int(n: int) -> bytes:
+        raw = n.to_bytes((n.bit_length() + 8) // 8, "big")
+        return _der_tlv(0x02, raw)
+
+    pub_spki = private_key.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    # OID 2.5.4.6 (countryName) with 4-byte PrintableString + OID 2.5.4.3 (commonName).
+    rdn_c = _der_tlv(0x31, _der_tlv(0x30, b"\x06\x03\x55\x04\x06" + _der_tlv(0x13, country)))
+    rdn_cn = _der_tlv(
+        0x31,
+        _der_tlv(0x30, b"\x06\x03\x55\x04\x03" + _der_tlv(0x0C, common_name.encode("utf-8"))),
+    )
+    name_der = _der_tlv(0x30, rdn_c + rdn_cn)
+    # sha256WithRSAEncryption (1.2.840.113549.1.1.11) + NULL
+    sig_alg = _der_tlv(0x30, b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00")
+    validity = _der_tlv(
+        0x30,
+        _der_tlv(0x17, b"250101000000Z") + _der_tlv(0x17, b"350101000000Z"),
+    )
+    tbs = _der_tlv(
+        0x30,
+        _der_tlv(0xA0, _der_int(2))
+        + _der_int(123456789)
+        + sig_alg
+        + name_der
+        + validity
+        + name_der
+        + pub_spki,
+    )
+    sig = private_key.sign(tbs, padding.PKCS1v15(), hashes.SHA256())
+    return _der_tlv(0x30, tbs + sig_alg + _der_tlv(0x03, b"\x00" + sig))
+
+
+def test_malformed_x509_country_length_suppresses_attribute_length_warnings(
+    tmp_path: Path,
+) -> None:
+    import warnings
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    release_der = _build_malformed_country_cert_der(key, common_name="Alpha Release Signer")
+    debug_der = _build_malformed_country_cert_der(key, common_name="Android Debug")
+
+    release_cert = x509.load_der_x509_certificate(release_der)
+    debug_cert = x509.load_der_x509_certificate(debug_der)
+    assert release_cert.public_bytes(serialization.Encoding.DER) == release_der
+    assert debug_cert.public_bytes(serialization.Encoding.DER) == debug_der
+
+    # Confirm the fixture triggers cryptography's attribute-length UserWarning when unsuppressed.
+    with warnings.catch_warnings(record=True) as raw_warnings:
+        warnings.simplefilter("always")
+        _ = release_cert.subject
+    assert any(
+        issubclass(w.category, UserWarning) and "Attribute's length must be" in str(w.message)
+        for w in raw_warnings
+    )
+
+    unsigned = _build_unsigned_zip("com.example.malformed.country")
+    release_apk = tmp_path / "malformed_country_release.apk"
+    release_apk.write_bytes(_sign_zip_v2_v3(unsigned, key, release_der, include_v2=True))
+    debug_apk = tmp_path / "malformed_country_debug.apk"
+    debug_apk.write_bytes(_sign_zip_v2_v3(unsigned, key, debug_der, include_v2=True))
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        assert _asv._is_debug_x509_cert(release_cert, release_der) is False
+        assert (
+            _asv._classify_test_or_debug_x509_cert(
+                release_cert, release_der, hashlib.sha256(release_der).hexdigest()
+            )
+            is None
+        )
+        assert _asv._is_debug_x509_cert(debug_cert, debug_der) is True
+        assert (
+            _asv._classify_test_or_debug_x509_cert(
+                debug_cert, debug_der, hashlib.sha256(debug_der).hexdigest()
+            )
+            == "debug_signer"
+        )
+        ver_release = verify_apk_v2_v3_signature(release_apk)
+        ver_debug = verify_apk_v2_v3_signature(debug_apk)
+
+    attr_warnings = [
+        w
+        for w in recorded
+        if issubclass(w.category, UserWarning) and "Attribute's length must be" in str(w.message)
+    ]
+    assert attr_warnings == []
+    assert ver_release.verified is True
+    assert ver_release.is_debug_cert is False
+    assert ver_release.test_signer_reason is None
+    assert ver_debug.verified is True
+    assert ver_debug.is_debug_cert is True
+    assert ver_debug.test_signer_reason == "debug_signer"
+
+
+def test_malformed_x509_warning_suppression_is_thread_safe_and_leak_free() -> None:
+    import threading
+    import warnings
+    from concurrent.futures import ThreadPoolExecutor
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    release_der = _build_malformed_country_cert_der(key, common_name="Alpha Release Signer")
+    debug_der = _build_malformed_country_cert_der(key, common_name="Android Debug")
+    release_cert = x509.load_der_x509_certificate(release_der)
+    debug_cert = x509.load_der_x509_certificate(debug_der)
+    release_sha = hashlib.sha256(release_der).hexdigest()
+    debug_sha = hashlib.sha256(debug_der).hexdigest()
+
+    worker_count = 8
+    barrier = threading.Barrier(worker_count)
+
+    def _worker(_: int) -> None:
+        barrier.wait(timeout=10)
+        for _ in range(30):
+            assert _asv._is_debug_x509_cert(release_cert, release_der) is False
+            assert _asv._classify_test_or_debug_x509_cert(release_cert, release_der, release_sha) is None
+            assert _asv._is_debug_x509_cert(debug_cert, debug_der) is True
+            assert (
+                _asv._classify_test_or_debug_x509_cert(debug_cert, debug_der, debug_sha)
+                == "debug_signer"
+            )
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        filters_before = list(warnings.filters)
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            list(pool.map(_worker, range(worker_count)))
+        filters_after = list(warnings.filters)
+
+    assert len(filters_after) == len(filters_before)
+    assert filters_after == filters_before
+    attr_warnings = [
+        w
+        for w in recorded
+        if issubclass(w.category, UserWarning) and "Attribute's length must be" in str(w.message)
+    ]
+    assert attr_warnings == []
