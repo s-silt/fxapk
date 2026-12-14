@@ -642,9 +642,22 @@ class _StreamingApkZip:
                     for key in _item_collision_keys(item)
                 )
                 if is_exact_ancestor_dir and item.compress_type == zipfile.ZIP_DEFLATED:
+                    if item.header_offset + 30 > size or item.header_offset + 30 > boundary:
+                        raise archive_error("apk_zip_member_overlap")
+                    self.stream.seek(item.header_offset)
+                    ancestor_hdr = self.stream.read(30)
+                    if len(ancestor_hdr) != 30:
+                        raise archive_error("archive_local_header_invalid")
+                    (_, _, _, _, _, _, _, anc_lfh_csize, _, _, _) = struct.unpack(
+                        "<4s5H3L2H", ancestor_hdr
+                    )
                     read_local_header(self.stream, item, apk_alignment=True)
                     pos = self.stream.tell()
                     if pos > size or pos + item.compress_size > boundary:
+                        raise archive_error("apk_zip_member_overlap")
+                    if anc_lfh_csize not in (0, 0xFFFFFFFF) and (
+                        pos + anc_lfh_csize > size or pos + anc_lfh_csize > boundary
+                    ):
                         raise archive_error("apk_zip_member_overlap")
                     for chunk in self._deflate_payload(self.stream, item, 0, deadline):
                         if chunk:

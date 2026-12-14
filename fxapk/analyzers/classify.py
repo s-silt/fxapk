@@ -294,16 +294,22 @@ def _collect_report_derived_refs(
         add_rep = SimpleNamespace(
             meta=direct_meta,
             endpoints=[
-                *direct_eps,
-                *(ep for ep in all_eps if _item_has_source(ep, "evidences", target_src)),
+                ep
+                for ep in all_eps
+                if _endpoint_selected(ep, include_direct=True, derived_sources=frozenset())
+                or _item_has_source(ep, "evidences", target_src)
             ],
             leads=[
-                *direct_leads,
-                *(lead for lead in all_leads if _item_has_source(lead, "source_refs", target_src)),
+                lead
+                for lead in all_leads
+                if _lead_selected(lead, include_direct=True, derived_sources=frozenset())
+                or _item_has_source(lead, "source_refs", target_src)
             ],
             findings=[
-                *direct_findings,
-                *(f for f in all_findings if _item_has_source(f, "evidences", target_src)),
+                f
+                for f in all_findings
+                if _finding_selected(f, include_direct=True, derived_sources=frozenset())
+                or _item_has_source(f, "evidences", target_src)
             ],
         )
         add_vec = extract_signal_features(add_rep)

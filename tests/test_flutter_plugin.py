@@ -2651,6 +2651,27 @@ def test_pr_i1_target_scoped_zip_accepts_unrelated_andresguard_decoys_and_reject
     assert res_lfh_usize["metadata"]["reason"] == "apk_zip_member_overlap"
     assert res_lfh_usize["endpoints"] == []
 
+    # 14) DEFLATE empty ancestor dir with data-descriptor flag (0x8) and conflicting oversized
+    #     LFH compress_size crossing into lib/arm64-v8a/libapp.so MUST fail closed!
+    res_anc_dd_overlap = _run_apk(
+        "deflated-ancestor-dd-lfh-overlap.apk",
+        _build_raw_zip([
+            {"name": b"AndroidManifest.xml", "data": b"synthetic"},
+            {
+                "name": b"lib/arm64-v8a/",
+                "data": b"",
+                "method": zipfile.ZIP_DEFLATED,
+                "flags": 0x8,
+                "lfh_comp_size_override": len(valid_libapp) + 512,
+            },
+            {"name": b"lib/arm64-v8a/libapp.so", "data": valid_libapp},
+            {"name": b"lib/arm64-v8a/libflutter.so", "data": valid_engine},
+        ]),
+    )
+    assert res_anc_dd_overlap["metadata"]["status"] == "failed"
+    assert res_anc_dd_overlap["metadata"]["reason"] == "apk_zip_member_overlap"
+    assert res_anc_dd_overlap["endpoints"] == []
+
 
 
 

@@ -875,3 +875,45 @@ def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() 
     assert both_cls["type"] == "远程控制"
     assert sorted(both_cls["evidence_sources"]) == ["derived-hermes", "derived-native"]
 
+    # Order-preserving additive attribution: a contributing derived-native endpoint placed BEFORE
+    # 22 later direct endpoints (exhausting the 1,024-char endpoint corpus cap) alongside a
+    # redundant Hermes cue MUST retain both derived-native and derived-hermes!
+    ordered_rep = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+        hermes_analysis={"status": "ok", "feature_candidates": ["无障碍静默劫持"]},
+    )
+    ordered_rep.endpoints = [
+        Endpoint(
+            value="https://ctrl.example.test/rat/cmd?note=无障碍静默劫持",
+            kind="url",
+            evidences=[
+                Evidence(
+                    source="derived-native",
+                    location="lib/arm64-v8a/libapp.so@0x20",
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            ],
+        ),
+        *[
+            Endpoint(
+                value=f"https://cfg-{idx:02d}.remote-config-padding-domain.example.test/v1/cfg",
+                kind="url",
+                evidences=[Evidence(source="remote_config", location=f"rc:{idx}")],
+            )
+            for idx in range(22)
+        ],
+    ]
+    classify_app(ordered_rep)
+    ordered_cls = ordered_rep.meta["app_classification"]
+    assert ordered_cls["type"] == "远程控制"
+    assert sorted(ordered_cls["evidence_sources"]) == ["derived-hermes", "derived-native"]
+    ordered_leads = _classify_leads(ordered_rep)
+    assert len(ordered_leads) == 1
+    assert sorted(ref.source for ref in ordered_leads[0].source_refs) == [
+        "derived-hermes",
+        "derived-native",
+    ]
+
