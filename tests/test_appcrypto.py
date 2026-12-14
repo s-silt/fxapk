@@ -23,7 +23,6 @@ from fxapk.core.appcrypto import (
     CryptoRecipe,
     _import_cfb,
     _import_cfb8,
-    _import_triple_des,
     decrypt_envelope,
 )
 
@@ -263,30 +262,44 @@ def test_triple_des_symbol_missing_keeps_legacy_fallback(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("algo", "key_str", "expanded_key"),
+    ("algo", "key_str", "payload"),
     [
-        ("3DES", "0123456789abcdefABCDEF01", b"0123456789abcdefABCDEF01"),
-        ("3DES", "0123456789abcdef", b"0123456789abcdef01234567"),
-        ("DES", "01234567", b"012345670123456701234567"),
+        (
+            "3DES",
+            "0123456789abcdefABCDEF01",
+            "jvk2ydoKA3o5ewM6B67FAcLoadOZfMh5erETXe0xZiK2BAloopt8rvvlcUlbzYFV"
+            "855mxRhUYHNemOwk8gWXHQKLHUIuPFSUr/RFDHPTb7iKvmxLGzNuE7AP4Us/PJUH"
+            "oAWzF62A3E8=",
+        ),
+        (
+            "3DES",
+            "0123456789abcdef",
+            "pZwXaAmrBXQ8Yd+2ju7huEn6U7h9mTZB6xJAPw4Mp/LmOrhu72Yj/InlPZoATxKG"
+            "l7+QVnnAMKIoSb/msKYBaKlbNxNpdylnxx70EHmS510EYlcYSdcvYSWGVTUN/Sgn"
+            "UC16UYxr+14=",
+        ),
+        (
+            "DES",
+            "01234567",
+            "LZys18L4cp/0/aONKLuFpj2gRCRyiIZ5Ue2vRBTq/qKKw59TM4RjDaNXRbl9qXbA"
+            "kcULMlVIyFTXv8VfbuZb/mZlIuSaZkaEJwDSw7jGNwMkeYjSJjebD3hghLx5AI6B"
+            "0MMG2qjT5nA=",
+        ),
     ],
 )
 def test_decrypt_triple_des_and_des_no_deprecation_warnings(
     algo: str,
     key_str: str,
-    expanded_key: bytes,
+    payload: str,
 ) -> None:
-    from cryptography.hazmat.primitives.ciphers import Cipher, modes
-
-    iv = b"12345678"
-    enc = Cipher(_import_triple_des()(expanded_key), modes.CBC(iv)).encryptor()
-    ct = enc.update(_pkcs7_pad(_PLAINTEXT.encode("utf-8"), block=8)) + enc.finalize()
-    payload = base64.b64encode(ct).decode("ascii")
+    # Precomputed CBC/PKCS7 synthetic vectors (IV="12345678") exercise decryption of legacy
+    # 24B/16B 3DES and 8B DES sample recipes without calling a weak-cipher encryptor in tests.
     recipe = CryptoRecipe(
         algo=algo,
         mode="CBC",
         padding="Pkcs7",
         key=key_str,
         iv_derive="fixed",
-        iv_value=iv.decode("ascii"),
+        iv_value="12345678",
     )
     assert decrypt_envelope(payload, recipe, _TS) == _PLAINTEXT
