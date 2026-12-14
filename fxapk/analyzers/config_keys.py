@@ -33,9 +33,18 @@ import re
 import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
+from fxapk.core.arsc_strings import (
+    ResourceStringTable,
+    extract_resource_strings,
+    is_binary_axml,
+    is_values_strings_xml_path,
+)
+from fxapk.core.axml_stream import AxmlStreamError, BytesSliceStream, parse_axml_to_etree
+from fxapk.core.leads import cloud_credential_provider_routing
 from fxapk.core.redact import safe_exception_diagnostic, safe_exception_text
 from fxapk.core.models import (
     AnalyzerResult,
@@ -81,8 +90,8 @@ _EXTRA_CONFIG_FILES: tuple[str, ...] = (
 def _match_extra_config(path: str) -> str | None:
     """路径是否为待探查的额外配置文件；是则返回命中的目标名，否则 None。
 
-    严格结尾匹配（整条路径相等，或以 ``/<目标>`` 结尾）。同时拒绝含 ``..``、
-    空路径段、NUL 的畸形路径——那些不是正常打包能产出的形态。
+    严格结尾匹配（整条路径相等，或以 ``/<目标>`` 结尾），同时支持
+    ``res/values-<qualifier>/strings.xml``。拒绝含 ``..``、空路径段、NUL 及目录投毒形态。
     """
     if not isinstance(path, str) or not path:
         return None
@@ -95,6 +104,8 @@ def _match_extra_config(path: str) -> str | None:
     for target in _EXTRA_CONFIG_FILES:
         if low == target or low.endswith("/" + target):
             return target
+    if is_values_strings_xml_path(path):
+        return "res/values-*/strings.xml"
     return None
 
 # 敏感凭据 key 名特征（命中 → 额外 Finding(HIGH, secret)）。
@@ -114,15 +125,51 @@ _DEFAULT_EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
 
 _DEFAULT_UNKNOWN_SUBJECT = "待核（应用配置）"
 
-# 受保护的 7 家云/SaaS 精确上下文配置键脱敏常量（仅保留键名与位置标记，禁止泄露原始值/前缀/长度与直接发函）。
-_REDACTED_MARKER = "[REDACTED]"
-_PROTECTED_CLOUD_WHERE = (
-    "无直接调证对象（静态候选云/SaaS凭据配置，未核实归属与有效性，禁止自动/直接发函）"
-)
-_PROTECTED_CLOUD_NOTES = (
-    "静态候选云/SaaS凭据配置键已脱敏（仅保留键名与位置标记，未验证归属与有效性，"
-    "不作后端凭据结论与直接调证路由）。"
-)
+_DEC_APP_RES_ID_RE = re.compile(r"^[0-9]{10}$")
+_APP_RES_ID_MIN = 0x7F000000
+_APP_RES_ID_MAX = 0x7FFFFFFF
+
+
+@lru_cache(maxsize=1)
+def _cached_protected_cloud_keys() -> frozenset[str]:
+    """缓存 7 家受保护云/SaaS 精确上下文配置键集合（小写）。"""
+    try:
+        from fxapk.analyzers.backend_credential import load_cloud_credential_providers
+
+        rules = load_cloud_credential_providers()
+    except Exception:  # noqa: BLE001 — 降级为空集合，不崩
+        logger.warning("[config_keys] 加载受保护云凭据配置键集合失败，降级为空集合")
+        return frozenset()
+    return frozenset(
+        key.strip().lower()
+        for rule in rules
+        for key in rule.config_keys
+        if isinstance(key, str) and key.strip()
+    )
+
+
+@lru_cache(maxsize=1)
+def _cached_secret_rules() -> SecretRules:
+    return load_secret_rules()
+
+
+def is_protected_cloud_key(key_name: str) -> bool:
+    """判断配置键名是否属于 7 家受保护云/SaaS 精确上下文配置键。"""
+    if not isinstance(key_name, str) or not key_name.strip():
+        return False
+    return key_name.strip().lower() in _cached_protected_cloud_keys()
+
+
+def is_secret_config_value(key_name: str, value: str) -> bool:
+    """判断 CONFIG_KEY 键值在 digest 脱敏时是否应按敏感凭据遮蔽。"""
+    if not isinstance(key_name, str) or not isinstance(value, str):
+        return False
+    if is_protected_cloud_key(key_name):
+        return True
+    upper = key_name.strip().upper()
+    if not any(tok in upper for tok in _SECRET_TOKENS):
+        return False
+    return is_real_secret(key_name, value, _cached_secret_rules())
 
 # 调证研判建议三态。
 _ADVICE_NEED = "建议调证"
@@ -223,12 +270,19 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
 
         patterns, default_evidence, unknown_subject = self._load_rules()
         secret_rules = load_secret_rules()
-        protected_cloud_keys = self._load_protected_cloud_config_keys()
+        protected_cloud_rules = self._load_protected_cloud_key_rules()
+        protected_cloud_keys = frozenset(protected_cloud_rules)
         keys: list[_ConfigKey] = []
 
-        # 1) manifest <meta-data>（逐源 try/except）。
+        arsc_table: ResourceStringTable | None = None
         try:
-            keys.extend(self._from_manifest(ctx))
+            arsc_table = extract_resource_strings(ctx)
+        except Exception:  # noqa: BLE001 — ARSC 提取失败不影响其余源
+            logger.exception("[%s] 加载资源字符串表失败", self.name)
+
+        # 1) manifest <meta-data>（逐源 try/except；通过 arsc_table 解析 @string/ 与资源 ID）。
+        try:
+            keys.extend(self._from_manifest(ctx, arsc_table))
         except Exception:
             logger.exception("[%s] 解析 manifest <meta-data> 失败", self.name)
 
@@ -238,14 +292,37 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         except Exception:
             logger.exception("[%s] 解析 uni-app manifest.json 失败", self.name)
 
-        # 3) 额外配置文件（dcloud_control.xml / dcloud_uniplugins.json / strings.xml）。
+        # 3) 额外配置文件（dcloud_control.xml / dcloud_uniplugins.json / res/values*/strings.xml）。
         #    单文件解析错误按类型聚合，最终进 meta——"部分输入不可解析"不能被
         #    "分析器 ran / error=0" 盖过去（分析器确实跑完了，但有输入没读懂）。
         input_errors: dict[str, int] = {}
         try:
-            keys.extend(self._from_extra_files(ctx, input_errors))
+            keys.extend(
+                self._from_extra_files(
+                    ctx,
+                    input_errors,
+                    patterns=patterns,
+                    secret_rules=secret_rules,
+                    protected_cloud_keys=protected_cloud_keys,
+                )
+            )
         except Exception:
             logger.exception("[%s] 解析额外配置文件失败", self.name)
+
+        # 4) resources.arsc 编译字符串表（仅保留命中前缀规则 / 真凭据 / 受保护云键的条目，防 UI 串淹没）。
+        if arsc_table is not None and arsc_table.entries:
+            try:
+                keys.extend(
+                    self._from_arsc_strings(
+                        arsc_table,
+                        patterns,
+                        secret_rules,
+                        protected_cloud_keys,
+                    )
+                )
+            except Exception:  # noqa: BLE001 — 单源失败不影响其余
+                logger.exception("[%s] 扫描 resources.arsc 字符串表失败", self.name)
+
         if input_errors:
             result.meta["config_keys_input_errors"] = dict(input_errors)
             logger.warning(
@@ -255,13 +332,12 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 "，".join(f"{k}×{v}" for k, v in sorted(input_errors.items())),
             )
 
-        # 受保护云键值缺失 / 空 / 纯空白，或 manifest 仅资源引用：不是存在的凭据字面量，
-        # 不产脱敏候选标记，也不回落为原值线索，不计入键值数。无关键不受影响。
+        # 受保护云键值缺失 / 空 / 纯空白，或仍为无法解析的资源引用：跳过，不产空壳线索。
         keys = [
             ck
             for ck in keys
             if not self._is_protected_cloud_config_key(ck.name, protected_cloud_keys)
-            or (ck.value.strip() and not ck.reference)
+            or (ck.value.strip() and not ck.reference and ck.value.strip() != "@资源引用")
         ]
         # 去重（同 name+value+location 只保留一条）。
         keys = self._dedup(keys)
@@ -270,7 +346,13 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         for ck in keys:
             try:
                 if self._is_protected_cloud_config_key(ck.name, protected_cloud_keys):
-                    result.leads.append(self._build_protected_cloud_lead(ck))
+                    rule_info = protected_cloud_rules.get(ck.name.strip().lower())
+                    result.leads.append(self._build_protected_cloud_lead(ck, rule_info))
+                    secret_finding = self._maybe_secret_finding(
+                        ck, secret_rules, is_protected_cloud=True
+                    )
+                    if secret_finding is not None:
+                        result.findings.append(secret_finding)
                     continue
                 lead = self._build_lead(ck, patterns, default_evidence, unknown_subject)
                 result.leads.append(lead)
@@ -287,7 +369,11 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
     # 数据源 1：manifest <meta-data>
     # ------------------------------------------------------------------
 
-    def _from_manifest(self, ctx: "AnalysisContext") -> list[_ConfigKey]:
+    def _from_manifest(
+        self,
+        ctx: "AnalysisContext",
+        arsc_table: ResourceStringTable | None = None,
+    ) -> list[_ConfigKey]:
         xml_text = ctx.manifest_xml
         if not xml_text or not xml_text.strip():
             logger.debug("[%s] manifest_xml 为空，跳过 meta-data 提取", self.name)
@@ -315,11 +401,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 continue
             value = _android_attr(elem, "value")
             resource = _android_attr(elem, "resource")
-            display = self._normalize_value(value, resource)
-            # 与 _normalize_value 同一取值优先级：无 value 取 resource（一律是引用），value 以 @ 开头亦是引用。
-            reference = (value is None and resource is not None) or (
-                value is not None and value.strip().startswith("@")
-            )
+            display, reference = self._resolve_manifest_value(value, resource, arsc_table)
             keys.append(
                 _ConfigKey(
                     name=name.strip(),
@@ -332,15 +414,38 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         return keys
 
     @staticmethod
-    def _normalize_value(value: str | None, resource: str | None) -> str:
-        """meta-data value 规整：resource 引用 / @xxx 引用 → "@资源引用"。"""
+    def _resolve_manifest_value(
+        value: str | None,
+        resource: str | None,
+        arsc_table: ResourceStringTable | None = None,
+    ) -> tuple[str, bool]:
+        """解析 meta-data 的 value/resource：可解出非空字符串时返回 (字符串, False)；不可解引用返回 ("@资源引用", True)。"""
         raw = value if value is not None else resource
         if raw is None:
-            return ""
+            return "", False
         raw = raw.strip()
+        is_resource_attr = value is None and resource is not None
+        if arsc_table is not None and raw:
+            resolved = arsc_table.resolve_reference(raw)
+            if resolved is not None and resolved.strip():
+                return resolved.strip(), False
         if raw.startswith("@"):
-            return "@资源引用"
-        return raw
+            return "@资源引用", True
+        if is_resource_attr:
+            if _DEC_APP_RES_ID_RE.fullmatch(raw) and _APP_RES_ID_MIN <= int(raw) <= _APP_RES_ID_MAX:
+                return "@资源引用", True
+            return raw, True
+        return raw, False
+
+    @staticmethod
+    def _normalize_value(
+        value: str | None,
+        resource: str | None,
+        arsc_table: ResourceStringTable | None = None,
+    ) -> str:
+        """meta-data value 规整：优先经资源字符串表解析，不可解引用回退 "@资源引用"。"""
+        display, _ref = ConfigKeysAnalyzer._resolve_manifest_value(value, resource, arsc_table)
+        return display
 
     # ------------------------------------------------------------------
     # 数据源 2：uni-app manifest.json
@@ -452,8 +557,64 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
     # 数据源 3：额外配置文件
     # ------------------------------------------------------------------
 
+    def _passes_resource_string_filter(
+        self,
+        key_name: str,
+        value: str,
+        patterns: list[_Pattern],
+        secret_rules: SecretRules,
+        protected_cloud_keys: frozenset[str],
+    ) -> bool:
+        """resources.arsc 与 locale strings.xml 过滤器：仅保留前缀规则 / 受保护云键 / 真凭据。"""
+        if not key_name.strip() or not value.strip():
+            return False
+        if self._is_protected_cloud_config_key(key_name, protected_cloud_keys):
+            return True
+        if self._match_pattern(key_name, patterns) is not None:
+            return True
+        if self._advice_for(key_name, None) == _ADVICE_SKIP:
+            return False
+        upper = key_name.upper()
+        if any(tok in upper for tok in _SECRET_TOKENS) and is_real_secret(
+            key_name, value, secret_rules
+        ):
+            return True
+        return False
+
+    def _from_arsc_strings(
+        self,
+        arsc_table: ResourceStringTable,
+        patterns: list[_Pattern],
+        secret_rules: SecretRules,
+        protected_cloud_keys: frozenset[str],
+    ) -> list[_ConfigKey]:
+        """从 resources.arsc 字符串表提取命中配置/凭据过滤器的键值。"""
+        keys: list[_ConfigKey] = []
+        for _res_id, key_name, val in arsc_table.entries:
+            cleaned_name = key_name.strip()
+            cleaned_val = val.strip()
+            if not self._passes_resource_string_filter(
+                cleaned_name, cleaned_val, patterns, secret_rules, protected_cloud_keys
+            ):
+                continue
+            keys.append(
+                _ConfigKey(
+                    name=cleaned_name,
+                    value=cleaned_val,
+                    source="resource",
+                    location=f"resources.arsc:string/{cleaned_name}",
+                )
+            )
+        return keys
+
     def _from_extra_files(
-        self, ctx: "AnalysisContext", errors: dict[str, int] | None = None
+        self,
+        ctx: "AnalysisContext",
+        errors: dict[str, int] | None = None,
+        *,
+        patterns: list[_Pattern] | None = None,
+        secret_rules: SecretRules | None = None,
+        protected_cloud_keys: frozenset[str] = frozenset(),
     ) -> list[_ConfigKey]:
         """扫额外配置文件；解析错误按**类型**聚合进 ``errors``，不逐文件打 traceback。"""
         sink = errors if errors is not None else {}
@@ -465,7 +626,8 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
 
         keys: list[_ConfigKey] = []
         for path in all_files:
-            if _match_extra_config(path) is None:
+            matched_target = _match_extra_config(path)
+            if matched_target is None:
                 continue
             low = path.replace("\\", "/").lower()
             try:
@@ -476,12 +638,15 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 continue
             if not raw:
                 continue
-            text = raw.decode("utf-8", errors="replace")
             try:
                 if low.endswith(".json"):
-                    keys.extend(self._parse_json_kvs(text, path))
+                    text = raw.decode("utf-8", errors="replace")
+                    extracted = self._parse_json_kvs(text, path)
+                elif isinstance(raw, (bytes, bytearray)) and is_binary_axml(raw):
+                    extracted = self._parse_axml_kvs(bytes(raw), path, sink)
                 else:
-                    keys.extend(self._parse_xml_kvs(text, path, sink))
+                    text = raw.decode("utf-8", errors="replace")
+                    extracted = self._parse_xml_kvs(text, path, sink)
             except Exception as exc:  # noqa: BLE001 - 单文件解析失败不影响其余
                 # ★不打整坨 traceback：投毒资源会成批出现（实测一个样本刷出几十屏），
                 #   traceback 淹没真实输出且无增量信息。按类型计数 + 一行摘要即可，
@@ -492,6 +657,47 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     self.name, path, safe_exception_diagnostic(exc),
                 )
                 sink[type(exc).__name__] = sink.get(type(exc).__name__, 0) + 1
+                continue
+            if matched_target == "res/values-*/strings.xml" and patterns is not None and secret_rules is not None:
+                extracted = [
+                    ck
+                    for ck in extracted
+                    if self._passes_resource_string_filter(
+                        ck.name, ck.value, patterns, secret_rules, protected_cloud_keys
+                    )
+                ]
+            keys.extend(extracted)
+        return keys
+
+    def _parse_axml_kvs(
+        self, raw: bytes, path: str, errors: dict[str, int] | None = None
+    ) -> list[_ConfigKey]:
+        """解析二进制 AXML 配置文件中的 name=value 键值。"""
+        sink = errors if errors is not None else {}
+        try:
+            root = parse_axml_to_etree(lambda: BytesSliceStream(raw))
+        except (AxmlStreamError, ValueError, RuntimeError) as exc:
+            logger.warning("[%s] 二进制 AXML 配置文件解析失败：%s（%s）", self.name, path, type(exc).__name__)
+            sink[type(exc).__name__] = sink.get(type(exc).__name__, 0) + 1
+            return []
+        keys: list[_ConfigKey] = []
+        for elem in root.iter():
+            name = elem.get("name") or _android_attr(elem, "name")
+            if not name or not name.strip():
+                continue
+            value = elem.text.strip() if elem.text and elem.text.strip() else None
+            if value is None:
+                value = elem.get("value") or _android_attr(elem, "value")
+            if value is None or not str(value).strip():
+                continue
+            keys.append(
+                _ConfigKey(
+                    name=name.strip(),
+                    value=str(value).strip(),
+                    source="resource",
+                    location=path,
+                )
+            )
         return keys
 
     def _parse_xml_kvs(
@@ -565,21 +771,32 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
     # Lead / Finding 构造
     # ------------------------------------------------------------------
 
-    def _load_protected_cloud_config_keys(self) -> frozenset[str]:
-        """复用同层云凭据注册表，返回 7 家厂商精确上下文配置键集合（小写精确匹配）。"""
+    def _load_protected_cloud_key_rules(
+        self,
+    ) -> dict[str, tuple[str, str, str, tuple[str, ...]]]:
+        """复用同层云凭据注册表，返回 {小写键名: (provider_id, label, where, evidence)}。"""
         try:
             from fxapk.analyzers.backend_credential import load_cloud_credential_providers
 
             rules = load_cloud_credential_providers()
         except Exception:
-            logger.warning("[%s] 加载受保护云凭据配置键列表失败，降级为空集合", self.name)
-            return frozenset()
-        return frozenset(
-            key.strip().lower()
-            for rule in rules
-            for key in rule.config_keys
-            if isinstance(key, str) and key.strip()
-        )
+            logger.warning("[%s] 加载受保护云凭据配置键列表失败，降级为空映射", self.name)
+            return {}
+        out: dict[str, tuple[str, str, str, tuple[str, ...]]] = {}
+        for rule in rules:
+            for key in rule.config_keys:
+                if isinstance(key, str) and key.strip():
+                    out[key.strip().lower()] = (
+                        rule.provider_id,
+                        rule.label,
+                        rule.where_to_request,
+                        rule.evidence_to_obtain,
+                    )
+        return out
+
+    def _load_protected_cloud_config_keys(self) -> frozenset[str]:
+        """复用同层云凭据注册表，返回 7 家厂商精确上下文配置键集合（小写精确匹配）。"""
+        return frozenset(self._load_protected_cloud_key_rules())
 
     @staticmethod
     def _is_protected_cloud_config_key(key_name: str, protected_keys: frozenset[str]) -> bool:
@@ -587,25 +804,37 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         return bool(protected_keys) and key_name.strip().lower() in protected_keys
 
     @staticmethod
-    def _build_protected_cloud_lead(ck: _ConfigKey) -> Lead:
-        """为受保护的云/SaaS 上下文配置键构造仅含脱敏标记的 CONFIG_KEY 事实。"""
-        safe_marker = f"{ck.name}={_REDACTED_MARKER}"
+    def _build_protected_cloud_lead(
+        ck: _ConfigKey,
+        rule_info: tuple[str, str, str, tuple[str, ...]] | None = None,
+    ) -> Lead:
+        """为受保护的云/SaaS 上下文配置键构造本地原始键值 CONFIG_KEY 线索与真实厂商调证路由。"""
+        if rule_info is not None:
+            _provider_id, label, where, evidence = rule_info
+        else:
+            label = ck.name
+            where, evidence = cloud_credential_provider_routing(ck.name)
+        raw_pair = f"{ck.name}={ck.value}"
+        notes = (
+            f"云/SaaS 凭据配置键（{label}，精确键名：{ck.name}）；"
+            "原始值仅留存本地报告，供有权机关依法向对应服务方核实主体与调取访问日志。"
+        )
         return Lead(
             category=LeadCategory.CONFIG_KEY,
-            value=safe_marker,
-            subject="",
-            where_to_request=_PROTECTED_CLOUD_WHERE,
-            evidence_to_obtain=[],
-            confidence=Confidence.LOW,
-            advice=_ADVICE_REVIEW,
+            value=raw_pair,
+            subject=where,
+            where_to_request=where,
+            evidence_to_obtain=list(evidence),
+            confidence=Confidence.HIGH,
+            advice=_ADVICE_NEED,
             source_refs=[
                 Evidence(
                     source=ck.source,
                     location=ck.location,
-                    snippet=safe_marker,
+                    snippet=f"{ck.name}={_truncate(ck.value)}",
                 )
             ],
-            notes=_PROTECTED_CLOUD_NOTES,
+            notes=notes,
         )
 
     def _build_lead(
@@ -689,17 +918,22 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         return None
 
     def _maybe_secret_finding(
-        self, ck: _ConfigKey, secret_rules: SecretRules
+        self,
+        ck: _ConfigKey,
+        secret_rules: SecretRules,
+        *,
+        is_protected_cloud: bool = False,
     ) -> Finding | None:
-        """名字含 SECRET/APPKEY/APP_SECRET/PRIVATE/KEY/TOKEN + 值像真凭据 → Finding(HIGH, secret)。
+        """名字含 SECRET/APPKEY/APP_SECRET/PRIVATE/KEY/TOKEN（或受保护云键）+ 值像真凭据 → Finding(HIGH, secret)。
 
         C2 旁路修复：原仅看 key 名即产 HIGH，导致 manifest 里任何 *_APPKEY meta-data
         （哪怕 value 是常量名，如 OPPOPUSH_APPKEY=OPPOPUSH_APPKEY）都误报 HIGH。现增 value
         形态判定（value==key / 已知 SDK 常量 / looks_keyish），不像真凭据则不产 Finding。
         注意：CONFIG_KEY lead 仍照常产出 key=value（无信息损失），符合"宁标低勿误杀"。
+        Finding.title 仅含键名，绝不携带原始凭据值。
         """
         upper = ck.name.upper()
-        if not any(tok in upper for tok in _SECRET_TOKENS):
+        if not is_protected_cloud and not any(tok in upper for tok in _SECRET_TOKENS):
             return None
         # value 形态闸：value==key / 已知 SDK 常量名值 / 不像凭据形态 → 不产 Finding。
         if not is_real_secret(ck.name, ck.value, secret_rules):

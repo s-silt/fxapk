@@ -448,14 +448,14 @@ def test_ripestat_empty_response_is_no_record() -> None:
 
 
 @pytest.mark.parametrize(
-    ("adapter", "payload"),
+    ("adapter", "payload", "expected_preserved"),
     [
         (
             FofaPassiveEnricher(),
             {
                 "results": [
                     [
-                        "https://example.test/path?token=COOKIE-SENTINEL",
+                        "https://example.test/path?token=TARGET-SENTINEL",
                         "198.51.100.10",
                         443,
                         "https",
@@ -469,6 +469,7 @@ def test_ripestat_empty_response_is_no_record() -> None:
                     ]
                 ]
             },
+            True,
         ),
         (
             QuakePassiveEnricher(),
@@ -477,10 +478,11 @@ def test_ripestat_empty_response_is_no_record() -> None:
                     {
                         "ip": "198.51.100.10",
                         "port": 443,
-                        "service": {"name": "https", "banner": "Set-Cookie: COOKIE-SENTINEL"},
+                        "service": {"name": "https", "banner": "Set-Cookie: TARGET-SENTINEL"},
                     }
                 ]
             },
+            True,
         ),
         (
             HunterPassiveEnricher(),
@@ -491,11 +493,12 @@ def test_ripestat_empty_response_is_no_record() -> None:
                             "ip": "198.51.100.10",
                             "port": 443,
                             "web_title": "Example",
-                            "headers": {"set-cookie": "COOKIE-SENTINEL"},
+                            "headers": {"set-cookie": "TARGET-SENTINEL"},
                         }
                     ]
                 }
             },
+            False,
         ),
         (
             ZoomEyePassiveEnricher(),
@@ -506,11 +509,12 @@ def test_ripestat_empty_response_is_no_record() -> None:
                         "portinfo": {
                             "port": 443,
                             "service": "https",
-                            "banner": "Set-Cookie: COOKIE-SENTINEL",
+                            "banner": "Set-Cookie: TARGET-SENTINEL",
                         },
                     }
                 ]
             },
+            True,
         ),
         (
             CensysPassiveEnricher(),
@@ -518,12 +522,13 @@ def test_ripestat_empty_response_is_no_record() -> None:
                 "result": {
                     "ip": "198.51.100.10",
                     "services": [
-                        {"port": 443, "service_name": "HTTP", "banner": "Set-Cookie: COOKIE-SENTINEL"}
+                        {"port": 443, "service_name": "HTTP", "banner": "Set-Cookie: TARGET-SENTINEL"}
                     ],
-                    "location": {"country": "US", "raw": "COOKIE-SENTINEL"},
+                    "location": {"country": "US", "raw": "TARGET-SENTINEL"},
                     "autonomous_system": {"asn": 64500, "name": "Example"},
                 }
             },
+            True,
         ),
         (
             OtxPassiveEnricher(),
@@ -532,10 +537,11 @@ def test_ripestat_empty_response_is_no_record() -> None:
                 "pulse_info": {
                     "count": 1,
                     "pulses": [
-                        {"id": "pulse-1", "name": "Example", "description": "COOKIE-SENTINEL"}
+                        {"id": "pulse-1", "name": "Example", "description": "TARGET-SENTINEL"}
                     ],
                 },
             },
+            False,
         ),
         (
             UrlscanPassiveEnricher(),
@@ -548,21 +554,28 @@ def test_ripestat_empty_response_is_no_record() -> None:
                             "asn": "AS64500",
                         },
                         "task": {
-                            "url": "https://example.test/path?token=COOKIE-SENTINEL",
+                            "url": "https://example.test/path?token=TARGET-SENTINEL",
                             "uuid": "synthetic-scan-id",
                         },
                     }
                 ]
             },
+            True,
         ),
     ],
 )
-def test_provider_normalization_drops_raw_sensitive_payloads(
-    adapter, payload: dict
+def test_provider_normalization_preserves_target_evidence_and_scrubs_local_keys(
+    monkeypatch,
+    adapter,
+    payload: dict,
+    expected_preserved: bool,
 ) -> None:  # noqa: ANN001
+    monkeypatch.setenv("FXAPK_FOFA_KEY", "LOCAL-ENRICHER-SECRET")
+    monkeypatch.setenv("UNRELATED_APP_TOKEN", "TARGET-SENTINEL")
     normalized = adapter._normalize(payload, _ip())
-
-    assert "COOKIE-SENTINEL" not in json.dumps(normalized, ensure_ascii=False)
+    rendered = json.dumps(normalized, ensure_ascii=False)
+    assert ("TARGET-SENTINEL" in rendered) is expected_preserved
+    assert "LOCAL-ENRICHER-SECRET" not in rendered
 
 
 def test_provider_normalization_bounds_remaining_text_fields() -> None:

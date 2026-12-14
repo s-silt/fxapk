@@ -426,3 +426,76 @@ def test_vendor_push_credential_end_to_end_has_concrete_value_and_recipient() ->
     assert mi.subject and "小米" in mi.subject
     assert mz.subject and "魅族" in mz.subject, "魅族归属没锁住——删光魅族规则这条才会红"
     assert mi.advice == infra.ADVICE_INVESTIGATE
+
+
+def test_arsc_and_strings_xml_reference_resolution_and_protected_cloud_raw_output() -> None:
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=[
+            "SYNTH_GETUI_FROM_ARSC_1234",
+            "SYNTH_ALIYUN_FROM_ARSC_5678",
+            "普通欢迎文案",
+        ],
+        key_strings=["getui_appid_ref", "aliyun_access_key_secret", "hello_title"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[(0, 0x03, 0, 0), (1, 0x03, 1, 1), (2, 0x03, 2, 2)],
+            )
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.synthetic">\n'
+        "  <application>\n"
+        '    <meta-data android:name="GETUI_APPID" android:value="@string/getui_appid_ref"/>\n'
+        '    <meta-data android:name="PUSH_APPID" android:value="@7F010000"/>\n'
+        '    <meta-data android:name="ZX_APPID_GETUI" android:resource="2130771968"/>\n'
+        '    <meta-data android:name="THEME_COLOR" android:resource="@color/primary"/>\n'
+        '    <meta-data android:name="tencent_secret_key" android:value="SYNTH_TENCENT_RAW_9999"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    zh_strings = (
+        '<resources>'
+        '<string name="UMENG_APPKEY">SYNTH_UMENG_LOCALE_7777</string>'
+        '<string name="app_greeting">你好世界</string>'
+        '</resources>'
+    )
+    ctx = FakeContext(
+        package_name="com.example.synthetic",
+        manifest_xml=manifest,
+        files={
+            "resources.arsc": raw_arsc,
+            "res/values-zh-rCN/strings.xml": zh_strings.encode("utf-8"),
+        },
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+
+    # Manifest references resolved from resources.arsc (@string/, @7F..., decimal)
+    assert "GETUI_APPID=SYNTH_GETUI_FROM_ARSC_1234" in leads
+    assert "PUSH_APPID=SYNTH_GETUI_FROM_ARSC_1234" in leads
+    assert "ZX_APPID_GETUI=SYNTH_GETUI_FROM_ARSC_1234" in leads
+    # Non-string ref stays @资源引用
+    assert "THEME_COLOR=@资源引用" in leads
+    # Locale strings.xml filtered (UMENG_APPKEY kept, ordinary UI string skipped)
+    assert "UMENG_APPKEY=SYNTH_UMENG_LOCALE_7777" in leads
+    assert not any("app_greeting" in v or "hello_title" in v for v in leads)
+    # Protected cloud keys emit raw value, corporate recipient, and key-name-only Finding title
+    tencent = leads["tencent_secret_key=SYNTH_TENCENT_RAW_9999"]
+    assert tencent.advice == "建议调证"
+    assert tencent.where_to_request == "腾讯云计算（北京）有限责任公司（腾讯云）"
+    assert "SYNTH_TENCENT_RAW_9999" not in (tencent.notes or "")
+    aliyun = leads["aliyun_access_key_secret=SYNTH_ALIYUN_FROM_ARSC_5678"]
+    assert aliyun.where_to_request == "阿里云计算有限公司（阿里云）"
+    assert aliyun.source_refs[0].location == "resources.arsc:string/aliyun_access_key_secret"
+
+    secret_findings = [f for f in result.findings if f.category == "secret"]
+    assert any("tencent_secret_key" in f.title for f in secret_findings)
+    assert any("aliyun_access_key_secret" in f.title for f in secret_findings)
+    assert all(
+        "SYNTH_TENCENT_RAW_9999" not in f.title and "SYNTH_ALIYUN_FROM_ARSC_5678" not in f.title
+        for f in secret_findings
+    )

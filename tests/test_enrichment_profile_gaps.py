@@ -160,11 +160,16 @@ def test_resume_after_truncated_tail_does_not_lose_new_record(tmp_path, tail):
 
 def test_profile_redaction_and_tree_budget(monkeypatch):
     monkeypatch.setenv("FXAPK_SYNTHETIC_KEY", "sensitive-synthetic-marker")
-    result = bounded_profile({"header": "HTTP/1.1 200 OK\r\nSet-Cookie: SID=private\r\nServer: Example",
-        "cert": {"CN": "example.test"}, "token": "never-display", "banner": "sensitive-synthetic-marker",
+    monkeypatch.setenv("UNRELATED_OS_TOKEN", "do-not-corrupt-target")
+    result = bounded_profile({"header": "HTTP/1.1 200 OK\r\nSet-Cookie: SID=target-cookie\r\nServer: Example",
+        "cert": {"CN": "example.test"}, "token": "target-field-value", "banner": "sensitive-synthetic-marker",
+        "other": "do-not-corrupt-target",
         "large": ["x" * 10000 for _ in range(100)]})
     encoded = json.dumps(result)
-    assert "private" not in encoded and "never-display" not in encoded and "sensitive-synthetic-marker" not in encoded
+    # Local enricher API credentials are always scrubbed; passive target evidence & unrelated OS env text stay intact.
+    assert "sensitive-synthetic-marker" not in encoded
+    assert "[credential-redacted]" in encoded
+    assert "target-cookie" in encoded and "target-field-value" in encoded and "do-not-corrupt-target" in encoded
     assert "Example" in encoded and result["cert"]["CN"] == "example.test"
     assert len(encoded) < 22000 and "truncated" in encoded
 
@@ -177,10 +182,10 @@ def test_shodan_old_or_future_cache_not_reused():
 def test_shodan_keeps_measurement_not_collection_time_and_certificate():
     result = shodan._parse_host({"ip_str": "192.0.2.1", "last_update": "2026-01-01", "data": [
         {"port": 443, "timestamp": "2025-12-31", "ssl": {"cert": {"subject": {"CN": "example.test"}}},
-         "data": "HTTP/1.1 200 OK\r\nSet-Cookie: SID=private"}]})
+         "data": "HTTP/1.1 200 OK\r\nSet-Cookie: SID=target-cookie"}]})
     assert result["services"][0]["observed_at"] == "2025-12-31"
     assert result["services"][0]["tls"]["cert"]["subject"]["CN"] == "example.test"
-    assert "private" not in json.dumps(result)
+    assert "Set-Cookie: SID=target-cookie" in json.dumps(result)
 
 
 @pytest.mark.parametrize("status,expected", [(403, "permission_denied"), (429, "rate_limited"), (302, "redirect_not_followed")])
@@ -226,14 +231,18 @@ def test_closure_retains_profiles_without_double_counting_fofa_family():
 
 
 @pytest.mark.parametrize("key", ["token", "  API_KEY  ", "Ａｕｔｈｏｒｉｚａｔｉｏｎ", "_" * 120 + "token"])
-def test_sensitive_original_keys(key, monkeypatch):
-    monkeypatch.setenv("SYNTHETIC_TOKEN", "token")
-    assert "hidden-value" not in json.dumps(bounded_profile({key: "hidden-value"}))
+def test_target_dict_fields_preserved_and_non_enricher_env_ignored(key, monkeypatch):
+    monkeypatch.setenv("SYNTHETIC_TOKEN", "target-value")
+    monkeypatch.setenv("SHODAN_API_KEY", "local-shodan-key")
+    profile = bounded_profile({key: "target-value", "echo": "local-shodan-key"})
+    encoded = json.dumps(profile)
+    assert "target-value" in encoded
+    assert "local-shodan-key" not in encoded
 
 
 @pytest.mark.parametrize("name", ["Authorization", "cookie", "Ｐｒｏｘｙ－Ａｕｔｈｏｒｉｚａｔｉｏｎ"])
-def test_sensitive_header_pairs(name):
-    assert bounded_profile({"name": name, "value": "hidden-value"})["value"] == "[redacted]"
+def test_target_header_pairs_preserved(name):
+    assert bounded_profile({"name": name, "value": "target-header-value"})["value"] == "target-header-value"
 
 
 def _tree_size(value):

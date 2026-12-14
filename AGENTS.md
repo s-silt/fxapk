@@ -36,7 +36,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 |---|---|---|
 | `analyze` 默认联网 | 筛选后的域名/IP 交给 WHOIS、RDAP、备案、测绘等第三方；DNS 查询可能被解析器观察。不主动访问样本业务 URL，但不能说"零流量" | `--offline`；预演用 `--enrichment-dry-run` |
 | `doctor` / `auto` 默认改设备 | `doctor` 部署 frida-server、装抓包 CA；`auto` 安装样本、尝试脱壳、跑原版基线。去壳重打包另受双门约束（见 §4） | `doctor --no-fix`；`auto` 只在已授权的专用测试机跑 |
-| `digest` 默认有限脱敏 | 高敏类别值和线索自由文本里的固定形态隐私（邮箱/手机号/证件号/长数字串）被遮蔽；姓名、地址、境外号码和 findings/visibility/closure/overseas_targets 的说明文字不遮蔽 | 要原值加 `--no-redact`，那份输出别再贴给第三方 |
+| `digest` 默认有限脱敏 | 高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏 `CONFIG_KEY` `key=[REDACTED]`、带查询串/片段/凭据的 URL）和线索自由文本里的固定形态隐私（邮箱/手机号/证件号/长数字串）被遮蔽；姓名、地址、境外号码和 findings/visibility/closure/overseas_targets 的说明文字不遮蔽 | 要原值加 `--no-redact`，那份输出别再贴给第三方 |
 
 设备排查默认先 `fxapk doctor --no-fix`；修复前核对该设备和操作类别的授权。专用测试机身份不等于清数据、替换样本或行为修改授权。
 
@@ -76,7 +76,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 **调证优先级**（覆盖工具默认的高敏物证优先）：
 1. 可依法调证的后端服务器：先证明端点属于 App 业务后端，再按辖区和可达法律渠道定调证对象。IP 资源持有者/起源 ASN、承载或 CDN 服务商、域名注册主体、ICP 备案主体是不同角色；ICP 只证明备案登记，不是云服务商。离线 CDN/PSL 后缀索引（`core/tld_policy`）仅作产品角色与边缘/租户标注，不推断 Origin 或运营者；离线厂商调证受理目录（`rules/provider_subpoena_catalog.yaml`）仅区分已核验官方参考与未核实线索，文书仅对归属链已正向观测的边缘/托管角色附清单。CDN/PSL 边缘不得写成 Origin 或运营者，但分发服务商可调账户、绑定域名、回源配置、访问日志。任何一层都不能单独证明端点由 App 运营；closure 的 `candidate_review` 恒为 `no_verifiable_source`，只中性展示自述元数据的条数，绝不升级 `missing` 的 origin。
-2. 运营基础设施：后台入口、自建 IM/C2、短信转发、硬编码后端凭据。离线受保护云/SaaS 凭据检测（`rules/cloud_credential_providers.yaml`）仅覆盖 Android 平台的 DEX 字符串池与打包明文资源（不含 `resources.arsc`/`res/values/strings.xml`，不解析 JS/TS/YAML/HTML/CSV），按 `provider:key` 分组且仅输出固定脱敏标记（不含原值、前缀或长度）。有界离线 UniApp/DCloud 分析器只读 `assets/apps/__UNI__*/www/` 约定文件，跳过敏感子树并对疑似密钥 URL 段脱敏。发现凭据不构成登录或访问授权。
+2. 运营基础设施：后台入口、自建 IM/C2、短信转发、硬编码后端凭据。离线云/SaaS 凭据检测（`rules/cloud_credential_providers.yaml`）覆盖 Android 平台的 DEX 字符串池、打包配置与源码资源（含 JSON/TOML/INI/YAML/JS/TS/HTML、`res/xml/*.xml`、`res/values*/strings.xml` 与 `resources.arsc`），本地 `report.json` 按 `provider:key=<原值>` 保留各异原始凭据值并路由至对应云厂商企业受文主体与调证清单（支持直接生成协查函草稿），默认 `digest` 与只读 MCP 投影仍固定脱敏为 `provider:key=[REDACTED]`。有界离线 UniApp/DCloud 分析器只读 `assets/apps/__UNI__*/www/` 约定文件，在既有节点/深度/字节预算内遍历配置子树并保留完整 URL 路径与查询参数（仍拒绝含 userinfo `@`、畸形 URL 与不安全控制字符）。发现凭据不构成登录或访问授权。
 3. 境外/辖区未知基础设施：被动归属（RDAP/DNS/ASN/CT + 端口与技术栈作识别信号），分层列边缘、承载方、Origin 候选、运营者。被动路由富化器 `bgp_topology`（查询 RIPEstat 与 PeeringDB，须为两者显式配置 `FXAPK_HTTP_RATE_LIMITS`，`--offline` 不运行）输出独立的 `network_topology` 层，不进五层归属或 closure（`observed_at=null` 表示无文档化观测时间，PeeringDB 设施/IX 不是目标物理位置）。未经授权不主动探测。
 4. 资金与高敏物证：默认降低展示优先级；需要资金线或身份线时再按授权展开。HTML/PDF/JSON/文书是受控内部视图，对外发布必须另做经审核的安全投影。
 

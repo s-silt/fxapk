@@ -245,6 +245,80 @@ def test_cli_digest_redacts_without_any_flag(tmp_path) -> None:
     assert [ld["value"] for ld in raw_leads if ld["category"] == "WALLET_SECRET"] == [_RAW_MNEMONIC]
 
 
+def test_digest_default_redact_covers_cloud_creds_secret_config_keys_and_urls() -> None:
+    """PR-R1: raw cloud credentials, secret CONFIG_KEYs, and URLs with query/fragment/userinfo
+    are cleanly redacted in default digest while non-secret CONFIG_KEYs stay readable."""
+    cloud_raw = "SYNTHETIC_CLOUD_SECRET_987654321"
+    cfg_secret_raw = "SYNTHETIC_PUSH_SECRET_1234567890"
+    cfg_cloud_raw = "SYNTHETIC_OSS_KEY_555666777888"
+    url_raw = "https://api.example.test/v1/cfg?token=SYNTHETIC_URL_TOKEN_111#frag"
+    report = {
+        "meta": {"package_name": "com.example.synthetic"},
+        "leads": [
+            {
+                "category": "BACKEND_CREDENTIAL",
+                "value": f"aliyun:aliyun_access_key_secret={cloud_raw}",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "MEDIUM",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": f"aliyun_oss_access_key_secret={cfg_cloud_raw}",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "HIGH",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": f"PUSH_APPSECRET={cfg_secret_raw}",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "HIGH",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": "GETUI_APPID=DVRqpR8NztAJAfq8f4dbv3",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "HIGH",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": "应用类型研判：合成样例",
+                "advice": "待核",
+                "confidence": "MEDIUM",
+            },
+            {
+                "category": "REMOTE_CONFIG",
+                "value": url_raw,
+                "advice": "待核",
+                "confidence": "MEDIUM",
+            },
+        ],
+    }
+
+    redacted = build_digest(report, redact=True)
+    redacted_vals = [ld["value"] for ld in redacted["leads"]]
+    assert "aliyun:aliyun_access_key_secret=[REDACTED]" in redacted_vals
+    assert "aliyun_oss_access_key_secret=[REDACTED]" in redacted_vals
+    assert "PUSH_APPSECRET=[REDACTED]" in redacted_vals
+    assert "GETUI_APPID=DVRqpR8NztAJAfq8f4dbv3" in redacted_vals
+    assert "应用类型研判：合成样例" in redacted_vals
+    url_redacted = next(ld["value"] for ld in redacted["leads"] if ld["category"] == "REMOTE_CONFIG")
+    assert "SYNTHETIC_URL_TOKEN_111" not in url_redacted
+    assert "#frag" not in url_redacted
+    redacted_blob = json.dumps(redacted, ensure_ascii=False)
+    for raw in (cloud_raw, cfg_secret_raw, cfg_cloud_raw, "SYNTHETIC_URL_TOKEN_111"):
+        assert raw not in redacted_blob
+        assert raw[:6] not in redacted_blob
+        assert raw[-6:] not in redacted_blob
+
+    # --no-redact preserves full raw values
+    unredacted = build_digest(report, redact=False)
+    unredacted_vals = [ld["value"] for ld in unredacted["leads"]]
+    assert f"aliyun:aliyun_access_key_secret={cloud_raw}" in unredacted_vals
+    assert f"aliyun_oss_access_key_secret={cfg_cloud_raw}" in unredacted_vals
+    assert f"PUSH_APPSECRET={cfg_secret_raw}" in unredacted_vals
+    assert url_raw in unredacted_vals
+
+
 _CODE_SPAN_RE = re.compile(r"`+([^`\n]+)`+")
 
 

@@ -113,11 +113,11 @@ def test_seven_exact_provider_inventory() -> None:
     ]
     for rule in rules:
         assert rule.verification_status == "unverified"
-        assert (rule.where_to_request, rule.evidence_to_obtain) == cloud_credential_provider_routing(rule.label)
-        assert rule.label in rule.where_to_request
-        assert all(rule.label in item for item in rule.evidence_to_obtain)
+        assert (rule.where_to_request, rule.evidence_to_obtain) == cloud_credential_provider_routing(rule.provider_id)
+        assert not rule.where_to_request.startswith("无直接调证对象")
+        assert len(rule.evidence_to_obtain) >= 4
         assert all(is_contextual_config_key(k) for k in rule.config_keys)
-    # 七家路由互异，不是同一条通用文案
+    # 七家路由互异，且均指向具体云/SaaS 企业受文主体
     assert len({r.label for r in rules}) == 7
     assert len({r.where_to_request for r in rules}) == 7
     assert len({r.evidence_to_obtain for r in rules}) == 7
@@ -150,34 +150,29 @@ def test_seven_providers_analyze_output_redaction_and_routing() -> None:
     assert result.meta["backend_credential_count"] == 7
     assert len(result.leads) == 7
 
-    labels = {r.provider_id: r.label for r in load_cloud_credential_providers()}
     by_value = {lead.value: lead for lead in result.leads}
     serialized_leads = []
     seen_where: set[str] = set()
     seen_evidence: set[tuple[str, ...]] = set()
 
     for provider_id, config_key, placeholder in _SYNTHETIC_PROVIDER_CASES:
-        expected_value = f"{provider_id}:{config_key}=[REDACTED]"
+        expected_value = f"{provider_id}:{config_key}={placeholder}"
+        expected_redacted = f"{provider_id}:{config_key}=[REDACTED]"
         assert expected_value in by_value
         lead = by_value[expected_value]
 
         assert is_cloud_provider_hit_value(lead.value)
-        assert is_redacted_cloud_provider_credential_value(lead.value)
+        assert not is_redacted_cloud_provider_credential_value(lead.value)
         assert lead.category is LeadCategory.BACKEND_CREDENTIAL
         assert lead.confidence is Confidence.MEDIUM
         assert lead.advice == "建议调证"
-        # 不硬编码候选厂商归属
         assert lead.subject is None
 
-        # 按注册表标签指明候选服务方，且明确须先核实主体与授权；绝不指向「登录/使用所获凭据」
-        label = labels[provider_id]
-        expected_where, expected_evidence = cloud_credential_provider_routing(label)
+        # 按注册表指明真实云厂商企业受文主体与取证清单；绝不指向「登录/使用所获凭据」
+        expected_where, expected_evidence = cloud_credential_provider_routing(provider_id)
         assert lead.where_to_request == expected_where
         assert lead.evidence_to_obtain == list(expected_evidence)
-        assert lead.where_to_request.startswith("无直接调证对象")
-        assert f"候选服务方：{label}" in lead.where_to_request
-        assert "核实涉案主体" in lead.where_to_request and "授权" in lead.where_to_request
-        assert all(label in item for item in lead.evidence_to_obtain)
+        assert not lead.where_to_request.startswith("无直接调证对象")
         assert "登录" not in lead.where_to_request
         assert all("登录" not in item and "使用" not in item for item in lead.evidence_to_obtain)
         assert "未验证" in (lead.notes or "")
@@ -185,7 +180,21 @@ def test_seven_providers_analyze_output_redaction_and_routing() -> None:
         seen_where.add(lead.where_to_request)
         seen_evidence.add(tuple(lead.evidence_to_obtain))
 
-        # 任何 Evidence / Lead / notes / location / digest 投影均不出现原始值、前缀或长度
+        # 原始值仅留存在 Lead.value 与 Evidence.snippet；notes/subject/where/evidence 绝不泄露原始值
+        meta_blob = json.dumps(
+            {
+                "subject": lead.subject,
+                "where_to_request": lead.where_to_request,
+                "evidence_to_obtain": list(lead.evidence_to_obtain),
+                "notes": lead.notes,
+            },
+            ensure_ascii=False,
+        )
+        assert placeholder not in meta_blob
+        assert placeholder[:6] not in meta_blob
+        assert placeholder[-6:] not in meta_blob
+        assert any(placeholder in ev.snippet for ev in lead.source_refs)
+
         lead_dict = {
             "category": lead.category.value,
             "value": lead.value,
@@ -196,7 +205,7 @@ def test_seven_providers_analyze_output_redaction_and_routing() -> None:
             "evidence_to_obtain": list(lead.evidence_to_obtain),
             "notes": lead.notes,
             "source_refs": [
-                {"source": ev.source, "location": ev.location, "snippet": ev.snippet}
+                {"source": ev.source, "location": ev.location, "snippet": ev.snippet, "scope": "case_evidence"}
                 for ev in lead.source_refs
             ],
         }
@@ -204,35 +213,32 @@ def test_seven_providers_analyze_output_redaction_and_routing() -> None:
         compact_unredacted = _compact_lead(lead_dict, redact=False, pii_flag=[False])
         compact_redacted = _compact_lead(lead_dict, redact=True, pii_flag=[False])
 
-        combined_blob = json.dumps(
-            {
-                "lead": lead_dict,
-                "compact_unredacted": compact_unredacted,
-                "compact_redacted": compact_redacted,
-            },
-            ensure_ascii=False,
-        )
-        assert placeholder not in combined_blob
-        assert placeholder[:6] not in combined_blob
-        assert placeholder[-6:] not in combined_blob
-        assert str(len(placeholder)) not in combined_blob
-        # 默认受保护输出（digest redact=True）仍保留候选服务方路由，值只是固定标记
+        assert compact_unredacted["value"] == expected_value
         assert compact_redacted["where_to_request"] == expected_where
         assert compact_redacted["confidence"] == Confidence.MEDIUM.value
-        # digest 会对 BACKEND_CREDENTIAL 再次掩码：不回显固定标记，也不回退为原始值
-        redacted_value = str(compact_redacted["value"])
-        assert redacted_value != lead.value
-        assert expected_value not in redacted_value
-        assert placeholder not in redacted_value
-        # 掩码结果确定，与原始值内容/长度无关（只依赖已固定的标记）
-        assert _compact_lead(dict(lead_dict), redact=True, pii_flag=[False]) == compact_redacted
+        # 默认 digest (redact=True) 固定脱敏为 provider:key=[REDACTED]，零前缀/后缀/长度泄露
+        assert compact_redacted["value"] == expected_redacted
+        redacted_blob = json.dumps(compact_redacted, ensure_ascii=False)
+        assert placeholder not in redacted_blob
+        assert placeholder[:6] not in redacted_blob
+        assert placeholder[-6:] not in redacted_blob
+        assert str(len(placeholder)) not in redacted_blob
 
     # 七家实际输出路由互异
     assert len(seen_where) == 7
     assert len(seen_evidence) == 7
 
-    # 无直接调证对象 → letters 不生成空壳协查函
-    assert build_letters({"leads": serialized_leads}) == []
+    # 原始云凭据线索可生成 7 份真实受文云厂商协查文书
+    generated = build_letters({"leads": serialized_leads})
+    assert len(generated) == 7
+    assert {item["recipient"] for item in generated} == seen_where
+
+    # 兼容旧版报告：字面 =[REDACTED] 占位标记仍被拦截不生成协查函
+    legacy_redacted = [
+        dict(item, value=f"{item['value'].split('=', 1)[0]}=[REDACTED]")
+        for item in serialized_leads
+    ]
+    assert build_letters({"leads": legacy_redacted}) == []
 
 
 def test_generic_lookalikes_and_non_credentials_do_not_match() -> None:
@@ -269,7 +275,7 @@ def test_generic_lookalikes_and_non_credentials_do_not_match() -> None:
         ]
     )
     broken_xml = "<string name=\"agora_app_certificate'>SYNTH_GENERIC_LOOKALIKE_VALUE_1234567890</string>"
-    # 编译资源（ARSC/AXML）不在新检测器范围内，即使解码后形似明文也不扫
+    # AndroidManifest.xml 由 config_keys 扫描，不进入 backend_credential 资源扫描
     compiled = '<string name="upyun_secret_key">SYNTH_GENERIC_LOOKALIKE_VALUE_1234567890</string>'
     contents = {
         "assets/config/lookalike.txt": "\n".join(lookalikes),
@@ -283,8 +289,6 @@ def test_generic_lookalikes_and_non_credentials_do_not_match() -> None:
                 "upyun_secret_key": ["SYNTH_GENERIC_LOOKALIKE_VALUE_1234567890"],
             }
         ),
-        "res/values/strings.xml": compiled,
-        "res/xml/cloud_config.xml": compiled,
         "AndroidManifest.xml": compiled,
     }
     ctx = _Ctx(
@@ -303,32 +307,46 @@ def test_grouped_cloud_key_keeps_every_source_occurrence_across_reanalysis() -> 
         "SYNTH_INVALID_QINIU_FILE_B_PLACEHOLDER_B",
         "SYNTH_INVALID_QINIU_FILE_B_PLACEHOLDER_C",
     )
-    contents = {
+    # 同一键名下不同原始值各自成条（不塌缩）
+    distinct_contents = {
         "assets/a/cloud.json": json.dumps({"qiniu_secret_key": raw_values[0]}).encode("utf-8"),
         "assets/b/cloud.json": json.dumps(
             {"primary": {"qiniu_secret_key": raw_values[1]}, "backup": {"qiniu_secret_key": raw_values[2]}}
         ).encode("utf-8"),
     }
-    marker = "qiniu:qiniu_secret_key=[REDACTED]"
+    distinct_res = BackendCredentialAnalyzer().analyze(
+        _Ctx(files=sorted(distinct_contents, reverse=True), contents=distinct_contents)
+    )
+    assert distinct_res.meta["backend_credential_count"] == 3
+    assert {lead.value for lead in distinct_res.leads} == {
+        f"qiniu:qiniu_secret_key={raw}" for raw in raw_values
+    }
+
+    # 同一原始值跨文件/同文件多次出现时按 (provider, key, raw_val) 聚合，source_refs 确定且复分析幂等
+    same_val = raw_values[0]
+    same_contents = {
+        "assets/a/cloud.json": json.dumps({"qiniu_secret_key": same_val}).encode("utf-8"),
+        "assets/b/cloud.json": json.dumps(
+            {"primary": {"qiniu_secret_key": same_val}, "backup": {"qiniu_secret_key": same_val}}
+        ).encode("utf-8"),
+    }
+    hit_val = f"qiniu:qiniu_secret_key={same_val}"
     expected_refs = [
-        ("resource", "assets/a/cloud.json", f"{marker} #1"),
-        ("resource", "assets/b/cloud.json", f"{marker} #1"),
-        ("resource", "assets/b/cloud.json", f"{marker} #2"),
+        ("resource", "assets/a/cloud.json", f"{hit_val} #1"),
+        ("resource", "assets/b/cloud.json", f"{hit_val} #1"),
+        ("resource", "assets/b/cloud.json", f"{hit_val} #2"),
     ]
 
     def refs(lead: Lead) -> list[tuple[str, str, str]]:
         return [(ev.source, ev.location, ev.snippet) for ev in lead.source_refs]
 
-    first = BackendCredentialAnalyzer().analyze(_Ctx(files=sorted(contents, reverse=True), contents=contents))
-    # 计数是分组键数（1 组），不是不同凭据数（3 个）
+    first = BackendCredentialAnalyzer().analyze(_Ctx(files=sorted(same_contents, reverse=True), contents=same_contents))
     assert first.meta["backend_credential_count"] == 1
-    assert [lead.value for lead in first.leads] == [marker]
+    assert [lead.value for lead in first.leads] == [hit_val]
     assert refs(first.leads[0]) == expected_refs
-    blob = json.dumps(refs(first.leads[0]))
-    assert all(raw not in blob and raw[-6:] not in blob for raw in raw_values)
+    assert same_val not in first.leads[0].notes
 
-    # 复分析：文件列举顺序不同，source_refs 仍确定；与先前结果合并既不丢也不重
-    second = BackendCredentialAnalyzer().analyze(_Ctx(files=sorted(contents), contents=contents))
+    second = BackendCredentialAnalyzer().analyze(_Ctx(files=sorted(same_contents), contents=same_contents))
     assert refs(second.leads[0]) == expected_refs
     merged = dedup_leads(first.leads + second.leads)
     assert len(merged) == 1
@@ -345,7 +363,7 @@ def test_legacy_backend_credential_workflow_unaffected() -> None:
     by_val = {lead.value: lead for lead in leads}
 
     legacy_lead = by_val["Basic admin:LegacyPass123"]
-    cloud_lead = by_val["aliyun:aliyun_oss_access_key_secret=[REDACTED]"]
+    cloud_lead = by_val["aliyun:aliyun_oss_access_key_secret=SYNTH_ALIYUN_OSS_INVALID_PLACEHOLDER_889900"]
 
     assert legacy_lead.confidence is Confidence.HIGH
     assert legacy_lead.advice == "建议调证"
@@ -387,7 +405,9 @@ def test_cloud_dex_char_budget_skip_sets_truncated_and_preserves_legacy(
     # 恰好等于上限：仍扫描并命中，不置截断
     boundary_result = BackendCredentialAnalyzer().analyze(_Ctx(dex=[positive_dex]))
     assert "dex_strings_truncated" not in boundary_result.meta
-    assert [lead.value for lead in boundary_result.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
+    assert [lead.value for lead in boundary_result.leads] == [
+        "qiniu:qiniu_secret_key=SYNTH_INVALID_QINIU_SHORT_123456"
+    ]
 
     # 超过上限：跳过云扫描、置截断，传统凭据不受影响
     basic_raw = "Authorization: Basic " + base64.b64encode(b"admin:LegacyPass123").decode("ascii")
@@ -469,15 +489,18 @@ def test_cross_analyzer_decoded_manifest_and_plaintext_assets_end_to_end() -> No
     ck_res = ConfigKeysAnalyzer().analyze(ctx)
     bc_res = BackendCredentialAnalyzer().analyze(ctx)
 
-    assert ck_res.findings == []
+    # 受保护云密钥允许产出 secret Finding，但标题仅含键名、不含原始密钥值
+    assert len(ck_res.findings) == 1
+    assert "tencent_secret_key" in ck_res.findings[0].title
+    assert cloud_manifest_raw not in ck_res.findings[0].title
     assert bc_res.findings == []
 
     combined_leads = ck_res.leads + bc_res.leads
     by_val = {lead.value: lead for lead in combined_leads}
     assert set(by_val) == {
-        "tencent_secret_key=[REDACTED]",
+        f"tencent_secret_key={cloud_manifest_raw}",
         f"GETUI_APPID={legacy_push_val}",
-        "aliyun:aliyun_access_key_secret=[REDACTED]",
+        f"aliyun:aliyun_access_key_secret={cloud_asset_raw}",
     }
     # 无关传统配置键保持既有建议调证与厂商归属
     legacy_lead = by_val[f"GETUI_APPID={legacy_push_val}"]
@@ -499,7 +522,7 @@ def test_cross_analyzer_decoded_manifest_and_plaintext_assets_end_to_end() -> No
             "evidence_to_obtain": list(lead.evidence_to_obtain),
             "notes": lead.notes,
             "source_refs": [
-                {"source": ev.source, "location": ev.location, "snippet": ev.snippet}
+                {"source": ev.source, "location": ev.location, "snippet": ev.snippet, "scope": "case_evidence"}
                 for ev in lead.source_refs
             ],
         }
@@ -507,32 +530,23 @@ def test_cross_analyzer_decoded_manifest_and_plaintext_assets_end_to_end() -> No
         compact_leads.append(_compact_lead(lead_dict, redact=True, pii_flag=[False]))
 
     letters = build_letters({"leads": serialized_leads})
-    # 云凭据候选不产额外协查函：合并结果与仅传统键结果一致
-    legacy_only = [d for d in serialized_leads if d["value"] == f"GETUI_APPID={legacy_push_val}"]
-    assert letters == build_letters({"leads": legacy_only})
+    # 三条原始凭据/配置线索均具备受文主体与直接证据，均可生成协查函草稿
+    assert len(letters) == 3
+    assert {item["target"] for item in letters} == set(by_val)
 
-    # 已知可发函对照：同形状传统键 Lead，补当前案件直接证据 scope（仅生成草稿，不发送）
-    control = dict(legacy_only[0])
-    control["source_refs"] = [dict(ref, scope="case_evidence") for ref in control["source_refs"]]
-    control_letters = build_letters({"leads": [control]})
-    assert len(control_letters) == 1
-    assert control_letters[0]["target"] == f"GETUI_APPID={legacy_push_val}"
-    letters = letters + control_letters
-
-    full_blob = json.dumps(
-        {
-            "leads": serialized_leads,
-            "findings": [f.__dict__ for f in (ck_res.findings + bc_res.findings)],
-            "digest_leads": compact_leads,
-            "letters": letters,
-        },
-        ensure_ascii=False,
-    )
+    # 默认 digest (redact=True) 彻底脱敏两条云密钥，同时保留非高敏 GETUI_APPID 可读
+    compact_vals = {item["value"] for item in compact_leads}
+    assert compact_vals == {
+        "tencent_secret_key=[REDACTED]",
+        f"GETUI_APPID={legacy_push_val}",
+        "aliyun:aliyun_access_key_secret=[REDACTED]",
+    }
+    digest_blob = json.dumps(compact_leads, ensure_ascii=False)
     for secret in (cloud_manifest_raw, cloud_asset_raw):
-        assert secret not in full_blob
-        assert secret[:6] not in full_blob
-        assert secret[-6:] not in full_blob
-        assert str(len(secret)) not in full_blob
+        assert secret not in digest_blob
+        assert secret[:6] not in digest_blob
+        assert secret[-6:] not in digest_blob
+        assert str(len(secret)) not in digest_blob
 
 
 def test_extension_first_routing_and_json_malformed_nonfallback() -> None:
@@ -557,14 +571,14 @@ def test_extension_first_routing_and_json_malformed_nonfallback() -> None:
     )
     result = BackendCredentialAnalyzer().analyze(ctx)
     assert {lead.value for lead in result.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]",
-        "upyun:upyun_secret_key=[REDACTED]",
-        "rongcloud:rongcloud_app_secret=[REDACTED]",
-        "huawei_cloud:huaweicloud_sdk_sk=[REDACTED]",
+        f"qiniu:qiniu_secret_key={toml_val}",
+        f"upyun:upyun_secret_key={ini_val}",
+        f"rongcloud:rongcloud_app_secret={unknown_val}",
+        f"huawei_cloud:huaweicloud_sdk_sk={dex_json_val}",
     }
-    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (toml_val, ini_val, unknown_val, dex_json_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 def test_json_single_leading_utf8_bom_only() -> None:
@@ -580,7 +594,7 @@ def test_json_single_leading_utf8_bom_only() -> None:
     }
     ctx = _Ctx(files=list(contents), contents=contents)
     result = BackendCredentialAnalyzer().analyze(ctx)
-    assert [lead.value for lead in result.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
+    assert [lead.value for lead in result.leads] == [f"qiniu:qiniu_secret_key={single_bom_val}"]
     assert [(r.source, r.location) for r in result.leads[0].source_refs] == [
         ("resource", "assets/config/bom_single.json")
     ]
@@ -590,17 +604,20 @@ def test_res_raw_qualified_directory_boundary() -> None:
     zh_val = "SYNTH_INVALID_RAW_ZH_VALUE_111111111"
     bcp47_val = "SYNTH_INVALID_RAW_BCP47_VALUE_222222"
     extless_val = "SYNTH_INVALID_RAW_EXTLESS_VALUE_3333"
+    zh_strings_val = "SYNTH_INVALID_VALUES_LOCALE_999999"
     rejected_xml = '<resources><string name="agora_app_certificate">SYNTH_INVALID_REJECTED_BOUNDARY_99</string></resources>'
+    valid_locale_xml = f'<resources><string name="agora_app_certificate">{zh_strings_val}</string></resources>'
     rejected_json = json.dumps({"tencent_secret_key": "SYNTH_INVALID_REJECTED_RAW_BOUNDARY"})
     contents = {
         "res/raw-zh-rCN/cloud.json": json.dumps({"qiniu_secret_key": zh_val}),
         "res/raw-b+zh+Hans+CN/cloud.toml": f'[cloud]\nupyun_secret_key = "{bcp47_val}"\n[end]',
         "res/raw-v24/cloud_cfg": json.dumps({"rongcloud_app_secret": extless_val}),
-        # 越界/非法 raw 限定符形态、编译资源与二进制 ARSC 一律排除
+        # 合法 res/values-<locale>/strings.xml 现在纳入云凭据扫描
+        "res/values-zh-rCN/strings.xml": valid_locale_xml,
+        # 越界/非法 raw 限定符形态与非 ARSC 格式的伪造 resources.arsc 一律排除
         "res/raw-/cloud.json": rejected_json,
         "res/raw_backup/cloud.json": rejected_json,
         "res/raw-zh/../values/strings.xml": rejected_xml,
-        "res/values-zh-rCN/strings.xml": rejected_xml,
         "resources.arsc": rejected_json,
     }
     ctx = _Ctx(
@@ -609,9 +626,10 @@ def test_res_raw_qualified_directory_boundary() -> None:
     )
     result = BackendCredentialAnalyzer().analyze(ctx)
     assert {lead.value for lead in result.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]",
-        "upyun:upyun_secret_key=[REDACTED]",
-        "rongcloud:rongcloud_app_secret=[REDACTED]",
+        f"qiniu:qiniu_secret_key={zh_val}",
+        f"upyun:upyun_secret_key={bcp47_val}",
+        f"rongcloud:rongcloud_app_secret={extless_val}",
+        f"agora:agora_app_certificate={zh_strings_val}",
     }
 
 
@@ -632,7 +650,7 @@ def test_xml_ascii_edge_whitespace_strip_and_json_no_trim() -> None:
         contents={p: t.encode("utf-8") for p, t in contents.items()},
     )
     result = BackendCredentialAnalyzer().analyze(ctx)
-    assert [lead.value for lead in result.leads] == ["aliyun:aliyun_access_key_secret=[REDACTED]"]
+    assert [lead.value for lead in result.leads] == [f"aliyun:aliyun_access_key_secret={xml_val}"]
 
 
 def test_structured_json_and_xml_escaped_keys_detected_after_decode() -> None:
@@ -653,8 +671,8 @@ def test_structured_json_and_xml_escaped_keys_detected_after_decode() -> None:
     )
     result = BackendCredentialAnalyzer().analyze(ctx)
     assert {lead.value for lead in result.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]",
-        "agora:agora_app_certificate=[REDACTED]",
+        f"qiniu:qiniu_secret_key={json_val}",
+        f"agora:agora_app_certificate={xml_val}",
     }
 
 
@@ -677,9 +695,9 @@ def test_invalid_literals_do_not_consume_candidate_cap_and_overflow_flags_budget
     result = BackendCredentialAnalyzer().analyze(ctx)
     # 早期无效值不占上限，后续有效值不被遮蔽；恰好等于上限不误报截断
     assert {lead.value for lead in result.leads} == {
-        "upyun:upyun_secret_key=[REDACTED]",
-        "agora:agora_app_certificate=[REDACTED]",
-        "tencent_cloud:tencent_secret_key=[REDACTED]",
+        f"upyun:upyun_secret_key={valid}",
+        f"agora:agora_app_certificate={valid}",
+        f"tencent_cloud:tencent_secret_key={valid}",
     }
     assert "backend_credential_budget_exhausted" not in result.meta
 
@@ -697,7 +715,7 @@ def test_json_node_cap_boundary_and_exhaustion(monkeypatch: pytest.MonkeyPatch) 
     ctx = _Ctx(files=["assets/n.json"], contents={"assets/n.json": doc})
     monkeypatch.setattr(bc_mod, "_MAX_CLOUD_JSON_NODES", 2)
     exact = BackendCredentialAnalyzer().analyze(ctx)
-    assert [lead.value for lead in exact.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
+    assert [lead.value for lead in exact.leads] == [f"qiniu:qiniu_secret_key={valid}"]
     assert "backend_credential_budget_exhausted" not in exact.meta
     monkeypatch.setattr(bc_mod, "_MAX_CLOUD_JSON_NODES", 1)
     short = BackendCredentialAnalyzer().analyze(ctx)
@@ -707,27 +725,27 @@ def test_json_node_cap_boundary_and_exhaustion(monkeypatch: pytest.MonkeyPatch) 
 
 def test_capped_refs_deterministic_across_member_order(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bc_mod, "_MAX_CLOUD_REFS_PER_HIT", 2)
+    shared_val = "SYNTH_INVALID_REFCAP_SHARED_00000"
     contents = {
-        "assets/z/cloud.json": json.dumps({"qiniu_secret_key": "SYNTH_INVALID_REFCAP_Z_VALUE_00000"}),
+        "assets/z/cloud.json": json.dumps({"qiniu_secret_key": shared_val}),
         "assets/a/cloud.json": json.dumps(
-            {"x": {"qiniu_secret_key": "SYNTH_INVALID_REFCAP_A1_VALUE_9999"}, "y": {"qiniu_secret_key": "SYNTH_INVALID_REFCAP_A2_VALUE_1111"}}
+            {"x": {"qiniu_secret_key": shared_val}, "y": {"qiniu_secret_key": shared_val}}
         ),
-        "assets/m/cloud.json": json.dumps({"qiniu_secret_key": "SYNTH_INVALID_REFCAP_M_VALUE_55555"}),
+        "assets/m/cloud.json": json.dumps({"qiniu_secret_key": shared_val}),
     }
     data = {p: t.encode("utf-8") for p, t in contents.items()}
-    marker = "qiniu:qiniu_secret_key=[REDACTED]"
+    hit = f"qiniu:qiniu_secret_key={shared_val}"
     expected = [
-        ("resource", "assets/a/cloud.json", f"{marker} #1"),
-        ("resource", "assets/a/cloud.json", f"{marker} #2"),
+        ("resource", "assets/a/cloud.json", f"{hit} #1"),
+        ("resource", "assets/a/cloud.json", f"{hit} #2"),
     ]
     for order in (sorted(contents), sorted(contents, reverse=True)):
         result = BackendCredentialAnalyzer().analyze(_Ctx(files=order, contents=data))
-        assert [lead.value for lead in result.leads] == [marker]
+        assert [lead.value for lead in result.leads] == [hit]
         assert [(e.source, e.location, e.snippet) for e in result.leads[0].source_refs] == expected
         assert "backend_credential_budget_exhausted" not in result.meta
         assert "来源引用已截断：仅列确定性排序最小的 2 条" in result.leads[0].notes
-        blob = json.dumps([e.snippet for e in result.leads[0].source_refs])
-        assert "SYNTH" not in blob
+        assert shared_val not in result.leads[0].notes
 
 
 def test_cloud_only_resources_after_legacy_budget_without_legacy_leak(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -743,7 +761,7 @@ def test_cloud_only_resources_after_legacy_budget_without_legacy_leak(monkeypatc
     full = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=data))
     assert {lead.value for lead in full.leads} == {
         "Basic admin:LegacyPass123",
-        "qiniu:qiniu_secret_key=[REDACTED]",
+        f"qiniu:qiniu_secret_key={cloud_val}",
     }
     assert "backend_credential_budget_exhausted" not in full.meta
 
@@ -774,7 +792,7 @@ def test_cloud_only_pre_read_gate_skips_without_reading(monkeypatch: pytest.Monk
     assert ctx.reads == ["assets/legacy.txt", "res/raw-v24/ok_cfg"]
     assert {lead.value for lead in result.leads} == {
         "Basic admin:LegacyPass123",
-        "qiniu:qiniu_secret_key=[REDACTED]",
+        f"qiniu:qiniu_secret_key={valid}",
     }
     assert result.meta["backend_credential_oversize_skipped"] == 1
     assert result.meta["backend_credential_read_failed"] == 1
@@ -794,8 +812,8 @@ def test_dex_and_resource_cap_coverage_do_not_cross_taint(monkeypatch: pytest.Mo
     assert "dex_strings_truncated" not in dex_ref.meta
     assert "backend_credential_budget_exhausted" not in dex_ref.meta
     assert {lead.value: "来源引用已截断" in lead.notes for lead in dex_ref.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]": True,
-        "tencent_cloud:tencent_secret_key=[REDACTED]": False,
+        "qiniu:qiniu_secret_key=SYNTH_INVALID_QINIU_SHORT_123456": True,
+        f"tencent_cloud:tencent_secret_key={valid}": False,
     }
 
     monkeypatch.setattr(bc_mod, "_MAX_CLOUD_REFS_PER_HIT", 64)
@@ -812,11 +830,10 @@ def test_dex_and_resource_cap_coverage_do_not_cross_taint(monkeypatch: pytest.Mo
     assert res_cap.meta["backend_credential_budget_exhausted"] == 1
     assert "dex_strings_truncated" not in res_cap.meta
     assert {lead.value for lead in res_cap.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]",
-        "tencent_cloud:tencent_secret_key=[REDACTED]",
+        "qiniu:qiniu_secret_key=SYNTH_INVALID_QINIU_SHORT_123456",
+        f"tencent_cloud:tencent_secret_key={valid}",
     }
-    blob = json.dumps([e.snippet for lead in res_cap.leads for e in lead.source_refs])
-    assert valid not in blob
+    assert all(valid not in lead.notes for lead in res_cap.leads)
 
 
 def test_toml_uses_tomllib_and_ignores_multiline_example_body() -> None:
@@ -841,10 +858,10 @@ def test_toml_uses_tomllib_and_ignores_multiline_example_body() -> None:
     }
     ctx = _Ctx(files=list(contents), contents={p: t.encode("utf-8") for p, t in contents.items()})
     result = BackendCredentialAnalyzer().analyze(ctx)
-    assert [lead.value for lead in result.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
-    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    assert [lead.value for lead in result.leads] == [f"qiniu:qiniu_secret_key={real_val}"]
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (real_val, doc_basic, doc_literal, broken_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 def test_txt_neutral_routing_accepts_strict_json_and_preserves_json_nonfallback() -> None:
@@ -859,12 +876,12 @@ def test_txt_neutral_routing_accepts_strict_json_and_preserves_json_nonfallback(
     ctx = _Ctx(files=list(contents), contents={p: t.encode("utf-8") for p, t in contents.items()})
     result = BackendCredentialAnalyzer().analyze(ctx)
     assert {lead.value for lead in result.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]",
-        "upyun:upyun_secret_key=[REDACTED]",
+        f"qiniu:qiniu_secret_key={txt_json_val}",
+        f"upyun:upyun_secret_key={txt_kv_val}",
     }
-    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (txt_json_val, txt_kv_val, bad_json_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 def test_json_duplicate_exact_fields_preserve_sources() -> None:
@@ -880,22 +897,22 @@ def test_json_duplicate_exact_fields_preserve_sources() -> None:
     ctx = _Ctx(files=list(contents), contents={p: t.encode("utf-8") for p, t in contents.items()})
     result = BackendCredentialAnalyzer().analyze(ctx)
     by_val = {lead.value: lead for lead in result.leads}
-    qiniu_marker = "qiniu:qiniu_secret_key=[REDACTED]"
-    upyun_marker = "upyun:upyun_secret_key=[REDACTED]"
-    assert set(by_val) == {qiniu_marker, upyun_marker}
-    assert [(ev.source, ev.location, ev.snippet) for ev in by_val[qiniu_marker].source_refs] == [
-        ("resource", "assets/config/dup.json", f"{qiniu_marker} #1"),
-        ("resource", "assets/config/dup.json", f"{qiniu_marker} #2"),
+    qiniu_a = f"qiniu:qiniu_secret_key={val_a}"
+    qiniu_b = f"qiniu:qiniu_secret_key={val_b}"
+    upyun_c = f"upyun:upyun_secret_key={val_c}"
+    assert set(by_val) == {qiniu_a, qiniu_b, upyun_c}
+    assert [(ev.source, ev.location, ev.snippet) for ev in by_val[qiniu_a].source_refs] == [
+        ("resource", "assets/config/dup.json", f"{qiniu_a} #1"),
     ]
-    assert [(ev.source, ev.location, ev.snippet) for ev in by_val[upyun_marker].source_refs] == [
-        ("resource", "assets/config/dup.json", f"{upyun_marker} #1"),
+    assert [(ev.source, ev.location, ev.snippet) for ev in by_val[qiniu_b].source_refs] == [
+        ("resource", "assets/config/dup.json", f"{qiniu_b} #1"),
     ]
-    blob = json.dumps(
-        [[ev.snippet for ev in lead.source_refs] for lead in result.leads],
-        ensure_ascii=False,
-    )
+    assert [(ev.source, ev.location, ev.snippet) for ev in by_val[upyun_c].source_refs] == [
+        ("resource", "assets/config/dup.json", f"{upyun_c} #1"),
+    ]
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (val_a, val_b, val_c):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 _REFS_CAPPED = "来源引用已截断"
@@ -906,9 +923,9 @@ def test_ref_cap_after_full_scan_is_output_truncation_not_coverage() -> None:
     qiniu_line = 'qiniu_secret_key = "SYNTH_INVALID_QINIU_SHORT_123456"'
     tencent_val = "SYNTH_INVALID_CAP_VALID_VALUE_123456"
     upyun_val = "SYNTH_INVALID_INI_SECTION_VALUE_22222"
-    qiniu_marker = "qiniu:qiniu_secret_key=[REDACTED]"
-    tencent_marker = "tencent_cloud:tencent_secret_key=[REDACTED]"
-    upyun_marker = "upyun:upyun_secret_key=[REDACTED]"
+    qiniu_hit = "qiniu:qiniu_secret_key=SYNTH_INVALID_QINIU_SHORT_123456"
+    tencent_hit = f"tencent_cloud:tencent_secret_key={tencent_val}"
+    upyun_hit = f"upyun:upyun_secret_key={upyun_val}"
 
     # 恰好 64 次：不截断
     exact = BackendCredentialAnalyzer().analyze(_Ctx(dex=[qiniu_line] * 64))
@@ -920,7 +937,7 @@ def test_ref_cap_after_full_scan_is_output_truncation_not_coverage() -> None:
     assert "dex_strings_truncated" not in dex_only.meta
     assert "backend_credential_budget_exhausted" not in dex_only.meta
     [dex_lead] = dex_only.leads
-    assert [e.snippet for e in dex_lead.source_refs] == [f"{qiniu_marker} #{n}" for n in range(1, 65)]
+    assert [e.snippet for e in dex_lead.source_refs] == [f"{qiniu_hit} #{n}" for n in range(1, 65)]
     assert f"{_REFS_CAPPED}：仅列确定性排序最小的 64 条" in dex_lead.notes
 
     # 仅资源：单文件 65 次（未达候选上限）不记资源预算；另一组不受影响
@@ -932,11 +949,11 @@ def test_ref_cap_after_full_scan_is_output_truncation_not_coverage() -> None:
     assert "backend_credential_budget_exhausted" not in res_only.meta
     assert "dex_strings_truncated" not in res_only.meta
     by_val = {lead.value: lead for lead in res_only.leads}
-    assert set(by_val) == {tencent_marker, upyun_marker}
-    assert len(by_val[tencent_marker].source_refs) == 64
-    assert _REFS_CAPPED in by_val[tencent_marker].notes
-    assert len(by_val[upyun_marker].source_refs) == 1
-    assert _REFS_CAPPED not in by_val[upyun_marker].notes
+    assert set(by_val) == {tencent_hit, upyun_hit}
+    assert len(by_val[tencent_hit].source_refs) == 64
+    assert _REFS_CAPPED in by_val[tencent_hit].notes
+    assert len(by_val[upyun_hit].source_refs) == 1
+    assert _REFS_CAPPED not in by_val[upyun_hit].notes
 
     # DEX + 资源同组合计 70 次：两侧都不置全局缺口，按排序保留 40 条 DEX + 24 条资源
     mixed_res = {"assets/cap/qiniu.txt": "\n".join([qiniu_line] * 30).encode("utf-8")}
@@ -948,16 +965,15 @@ def test_ref_cap_after_full_scan_is_output_truncation_not_coverage() -> None:
     [mixed_lead] = mixed.leads
     sources = [e.source for e in mixed_lead.source_refs]
     assert sources == ["dex"] * 40 + ["resource"] * 24
-    assert mixed_lead.source_refs[-1].snippet == f"{qiniu_marker} #24"
+    assert mixed_lead.source_refs[-1].snippet == f"{qiniu_hit} #24"
     assert _REFS_CAPPED in mixed_lead.notes
 
-    blob = json.dumps(
-        [lead.notes for r in (dex_only, res_only, mixed) for lead in r.leads]
-        + [e.snippet for r in (dex_only, res_only, mixed) for lead in r.leads for e in lead.source_refs],
+    notes_blob = json.dumps(
+        [lead.notes for r in (dex_only, res_only, mixed) for lead in r.leads],
         ensure_ascii=False,
     )
     for secret in ("SYNTH_INVALID_QINIU_SHORT_123456", tencent_val, upyun_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 def test_txt_leading_section_header_is_config_not_json_array() -> None:
@@ -985,16 +1001,16 @@ def test_txt_leading_section_header_is_config_not_json_array() -> None:
     }
     result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
     assert {lead.value for lead in result.leads} == {
-        "upyun:upyun_secret_key=[REDACTED]",
-        "qiniu:qiniu_secret_key=[REDACTED]",
+        f"upyun:upyun_secret_key={section_val}",
+        f"qiniu:qiniu_secret_key={array_val}",
     }
     assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
-        "upyun:upyun_secret_key=[REDACTED]": ["assets/config/sectioned.txt"],
-        "qiniu:qiniu_secret_key=[REDACTED]": ["assets/config/array.txt"],
+        f"upyun:upyun_secret_key={section_val}": ["assets/config/sectioned.txt"],
+        f"qiniu:qiniu_secret_key={array_val}": ["assets/config/array.txt"],
     }
-    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (section_val, array_val, quoted_val, object_val, literal_val, strict_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 def test_ini_continuation_lines_and_multiline_values_are_not_literals() -> None:
@@ -1038,24 +1054,23 @@ def test_ini_continuation_lines_and_multiline_values_are_not_literals() -> None:
         "assets/config/sectionless.ini": f'huaweicloud_sdk_sk = "{sectionless_val}"\n'.encode("utf-8"),
     }
     result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
-    qiniu_marker = "qiniu:qiniu_secret_key=[REDACTED]"
-    agora_marker = "agora:agora_app_certificate=[REDACTED]"
+    qiniu_a = f"qiniu:qiniu_secret_key={dup_a}"
+    qiniu_b = f"qiniu:qiniu_secret_key={dup_b}"
+    agora_hit = f"agora:agora_app_certificate={txt_val}"
     by_val = {lead.value: lead for lead in result.leads}
-    assert set(by_val) == {qiniu_marker, agora_marker}
-    # 重复实际选项每次出现均保留
-    assert [(e.source, e.location, e.snippet) for e in by_val[qiniu_marker].source_refs] == [
-        ("resource", "assets/config/cloud.ini", f"{qiniu_marker} #1"),
-        ("resource", "assets/config/cloud.ini", f"{qiniu_marker} #2"),
+    assert set(by_val) == {qiniu_a, qiniu_b, agora_hit}
+    # 重复实际选项不同原始值各自保留
+    assert [(e.source, e.location, e.snippet) for e in by_val[qiniu_a].source_refs] == [
+        ("resource", "assets/config/cloud.ini", f"{qiniu_a} #1"),
     ]
-    assert [e.location for e in by_val[agora_marker].source_refs] == ["assets/config/sectioned_cont.txt"]
+    assert [(e.source, e.location, e.snippet) for e in by_val[qiniu_b].source_refs] == [
+        ("resource", "assets/config/cloud.ini", f"{qiniu_b} #1"),
+    ]
+    assert [e.location for e in by_val[agora_hit].source_refs] == ["assets/config/sectioned_cont.txt"]
     assert "backend_credential_budget_exhausted" not in result.meta
-    blob = json.dumps(
-        [lead.value + lead.notes for lead in result.leads]
-        + [e.snippet for lead in result.leads for e in lead.source_refs],
-        ensure_ascii=False,
-    )
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (dup_a, dup_b, cont_val, gap_val, multi_val, txt_cont_val, txt_val, malformed_val, sectionless_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 def test_structured_recursion_limit_is_source_specific_coverage_not_syntax_error(
@@ -1086,7 +1101,7 @@ def test_structured_recursion_limit_is_source_specific_coverage_not_syntax_error
         "assets/config/ok.json": json.dumps({"upyun_secret_key": valid}).encode("utf-8"),
     }
     res = BackendCredentialAnalyzer().analyze(_Ctx(files=list(json_res), contents=json_res))
-    assert [lead.value for lead in res.leads] == ["upyun:upyun_secret_key=[REDACTED]"]
+    assert [lead.value for lead in res.leads] == [f"upyun:upyun_secret_key={valid}"]
     assert _REFS_CAPPED not in res.leads[0].notes
     assert res.meta["backend_credential_budget_exhausted"] == 1
     assert "dex_strings_truncated" not in res.meta
@@ -1129,25 +1144,25 @@ def test_config_keys_protected_cloud_key_absent_or_blank_value_emits_no_marker()
         "</manifest>\n"
     )
     result = ConfigKeysAnalyzer().analyze(_Ctx(manifest_xml=manifest_xml))
-    assert [lead.value for lead in result.leads] == ["upyun_secret_key=[REDACTED]"]
-    assert result.findings == []
+    assert [lead.value for lead in result.leads] == [f"upyun_secret_key={present_val}"]
+    assert len(result.findings) == 1
+    assert "upyun_secret_key" in result.findings[0].title
+    assert present_val not in result.findings[0].title
     assert result.meta["config_key_count"] == 1
     assert [(e.source, e.location, e.snippet) for e in result.leads[0].source_refs] == [
-        ("manifest", "meta-data[upyun_secret_key]", "upyun_secret_key=[REDACTED]")
+        ("manifest", "meta-data[upyun_secret_key]", f"upyun_secret_key={present_val}")
     ]
-    blob = json.dumps(
-        [lead.value + lead.notes for lead in result.leads]
-        + [e.snippet for lead in result.leads for e in lead.source_refs],
-        ensure_ascii=False,
-    )
-    assert present_val not in blob
-    assert present_val[:6] not in blob
+    assert present_val not in result.leads[0].notes
 
 
-def test_packaged_source_and_yaml_documents_are_not_cloud_config_input() -> None:
+def test_expanded_yaml_js_ts_html_arsc_scanning_and_csv_help_exclusions() -> None:
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
     legacy_basic_js = "Authorization: Basic " + base64.b64encode(b"admin:LegacyPass123").decode("ascii")
     legacy_basic_html = "Authorization: Basic " + base64.b64encode(b"ops:KpqwzxMnnv319").decode("ascii")
-    code_val = "SYNTH_INVALID_CODE_HELP_STRING_11111"
+    code_help_val = "SYNTH_INVALID_CODE_HELP_STRING_11111"
+    js_real_val = "SYNTH_INVALID_JS_OBJ_SECRET_11111"
+    ts_real_val = "SYNTH_INVALID_TS_ASSIGN_SECRET_22"
     yaml_val = "SYNTH_INVALID_YAML_DOC_BLOCK_2222222"
     html_val = "SYNTH_INVALID_HTML_DOC_SNIPPET_66666"
     csv_val = "SYNTH_INVALID_CSV_ROW_SNIPPET_777777"
@@ -1155,81 +1170,70 @@ def test_packaged_source_and_yaml_documents_are_not_cloud_config_input() -> None
     props_val = "SYNTH_INVALID_EXPLICIT_PROPS_CFG_4444"
     env_val = "SYNTH_INVALID_EXPLICIT_ENV_CFG_888888"
     raw_ini_val = "SYNTH_INVALID_RAW_QUALIFIED_INI_55555"
-    # 代码里的帮助文本：内部行恰为整行完整键值字面量
-    code_help = f'const HELP = `\nqiniu_secret_key = "{code_val}"\n`;\n'
-    # YAML 文档块：注释示例与实际映射行均为完整键值形态
-    yaml_doc = f'# example:\n#   upyun_secret_key: "{yaml_val}"\nupyun_secret_key: "{yaml_val}"\n'
-    # HTML / CSV 非配置文档片段：含整行键值与 <string> 片段，均不应触发云检测
+    arsc_val = "SYNTH_INVALID_ARSC_COMPILED_999999"
+
+    # 多行模板字符串里的帮助文本与 JS 伪相似表达式（backup / == / +）不触发误报
+    code_help = (
+        f'const HELP = `\nqiniu_secret_key = "{code_help_val}"\n`;\n'
+        f'const qiniu_secret_key_backup = "{code_help_val}";\n'
+        f'if (qiniu_secret_key == "{code_help_val}") {{}}\n'
+        f'const x = qiniu_secret_key = "{code_help_val}" + suffix;\n'
+    )
+    js_cfg = f'const cfg = {{ qiniu_secret_key: "{js_real_val}" }};\n'
+    ts_cfg = f'export const agora_app_certificate = "{ts_real_val}";\n'
+    # YAML 仅解析真实映射（忽略注释示例）
+    yaml_doc = f'# example:\n#   upyun_secret_key: "{code_help_val}"\nupyun_secret_key: "{yaml_val}"\n'
     html_doc = (
-        f'<script>\naliyun_access_key_secret = "{html_val}"\n</script>\n'
+        f'<script>\nconst aliyun_access_key_secret = "{html_val}";\n</script>\n'
         f'<string name="aliyun_access_key_secret">{html_val}</string>\n'
     )
     csv_doc = f'key,value\nagora_app_certificate = "{csv_val}"\n'
-    contents = {
-        **{f"assets/www/help{suffix}": code_help for suffix in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".TSX")},
-        "assets/www/legacy.js": f"{code_help}{legacy_basic_js}\n",
-        "assets/www/legacy.html": f"{html_doc}<!-- {legacy_basic_html} -->\n",
-        "assets/www/page.html": html_doc,
-        "assets/www/snippet.HTM": html_doc,
-        "assets/data/export.csv": csv_doc,
-        "assets/docs/sample.yaml": yaml_doc,
-        "assets/docs/sample.yml": yaml_doc,
-        # res/raw-<qualifier>/ 中：.js/.html/.htm/.csv 命中既有 legacy TEXT_RESOURCE_SUFFIXES（照旧读取但不触发云检测）；
-        # .ts/.yaml/.yml 既不在 legacy 资格内也不属仅云配置，读前即排除
-        "res/raw-v24/help.js": code_help,
-        "res/raw-v24/help.ts": code_help,
-        "res/raw-zh/doc.yaml": yaml_doc,
-        "res/raw-zh/doc.yml": yaml_doc,
-        "res/raw-v24/page.html": html_doc,
-        "res/raw-zh/snippet.htm": html_doc,
-        "res/raw-v24/export.csv": csv_doc,
-        # 显式受支持配置正例
-        "assets/config/cloud.json": json.dumps({"aliyun_access_key_secret": json_val}),
-        "assets/config/cloud.properties": f'tencent_secret_key = "{props_val}"\n',
-        "assets/config/cloud.env": f'huaweicloud_sdk_sk = "{env_val}"\n',
-        "res/raw-v24/cloud.ini": f'[cloud]\nrongcloud_app_secret = "{raw_ini_val}"\n',
+    raw_arsc = _build_arsc(
+        global_strings=[arsc_val],
+        key_strings=["tencent_cloud_secret_key"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])],
+    )
+    contents: dict[str, bytes] = {
+        **{f"assets/www/help{suffix}": code_help.encode("utf-8") for suffix in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".TSX")},
+        "assets/www/real.mjs": js_cfg.encode("utf-8"),
+        "assets/www/real.tsx": ts_cfg.encode("utf-8"),
+        "assets/www/legacy.js": f"{code_help}{legacy_basic_js}\n".encode("utf-8"),
+        "assets/www/legacy.html": f"{html_doc}<!-- {legacy_basic_html} -->\n".encode("utf-8"),
+        "assets/www/page.html": html_doc.encode("utf-8"),
+        "assets/data/export.csv": csv_doc.encode("utf-8"),
+        "assets/docs/sample.yaml": yaml_doc.encode("utf-8"),
+        "res/raw-zh/doc.yml": yaml_doc.encode("utf-8"),
+        "assets/config/cloud.json": json.dumps({"aliyun_access_key_secret": json_val}).encode("utf-8"),
+        "assets/config/cloud.properties": f'tencent_secret_key = "{props_val}"\n'.encode("utf-8"),
+        "assets/config/cloud.env": f'huaweicloud_sdk_sk = "{env_val}"\n'.encode("utf-8"),
+        "res/raw-v24/cloud.ini": f'[cloud]\nrongcloud_app_secret = "{raw_ini_val}"\n'.encode("utf-8"),
+        "resources.arsc": raw_arsc,
     }
-    data = {p: t.encode("utf-8") for p, t in contents.items()}
-    ctx = _Ctx(files=list(contents), contents=data)
+    ctx = _Ctx(files=list(contents), contents=contents)
     result = BackendCredentialAnalyzer().analyze(ctx)
-    assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
+    by_val = {lead.value: sorted({e.location for e in lead.source_refs}) for lead in result.leads}
+    assert by_val == {
         "Basic admin:LegacyPass123": ["assets/www/legacy.js"],
         "Basic ops:KpqwzxMnnv319": ["assets/www/legacy.html"],
-        "aliyun:aliyun_access_key_secret=[REDACTED]": ["assets/config/cloud.json"],
-        "tencent_cloud:tencent_secret_key=[REDACTED]": ["assets/config/cloud.properties"],
-        "huawei_cloud:huaweicloud_sdk_sk=[REDACTED]": ["assets/config/cloud.env"],
-        "rongcloud:rongcloud_app_secret=[REDACTED]": ["res/raw-v24/cloud.ini"],
+        f"qiniu:qiniu_secret_key={js_real_val}": ["assets/www/real.mjs"],
+        f"agora:agora_app_certificate={ts_real_val}": ["assets/www/real.tsx"],
+        f"upyun:upyun_secret_key={yaml_val}": ["assets/docs/sample.yaml", "res/raw-zh/doc.yml"],
+        f"aliyun:aliyun_access_key_secret={html_val}": ["assets/www/legacy.html", "assets/www/page.html"],
+        f"aliyun:aliyun_access_key_secret={json_val}": ["assets/config/cloud.json"],
+        f"tencent_cloud:tencent_secret_key={props_val}": ["assets/config/cloud.properties"],
+        f"huawei_cloud:huaweicloud_sdk_sk={env_val}": ["assets/config/cloud.env"],
+        f"rongcloud:rongcloud_app_secret={raw_ini_val}": ["res/raw-v24/cloud.ini"],
+        f"tencent_cloud:tencent_cloud_secret_key={arsc_val}": ["resources.arsc:string/tencent_cloud_secret_key"],
     }
-    for legacy_admitted in (
-        "res/raw-v24/help.js",
-        "res/raw-v24/page.html",
-        "res/raw-zh/snippet.htm",
-        "res/raw-v24/export.csv",
-    ):
-        assert legacy_admitted in ctx.reads
-    for excluded in (
-        "res/raw-v24/help.ts",
-        "res/raw-zh/doc.yaml",
-        "res/raw-zh/doc.yml",
-    ):
-        assert excluded not in ctx.reads
-    assert "res/raw-v24/cloud.ini" in ctx.reads
-    # legacy 资源照旧读取（顺序在仅云资源之前）
-    assert ctx.reads.index("assets/www/legacy.js") < ctx.reads.index("res/raw-v24/cloud.ini")
-    assert ctx.reads.index("assets/www/legacy.html") < ctx.reads.index("res/raw-v24/cloud.ini")
     for key in (
         "backend_credential_budget_exhausted",
         "backend_credential_read_failed",
         "backend_credential_oversize_skipped",
     ):
         assert key not in result.meta
-    blob = json.dumps(
-        [lead.value + lead.notes for lead in result.leads]
-        + [e.snippet for lead in result.leads for e in lead.source_refs],
-        ensure_ascii=False,
-    )
-    for secret in (code_val, yaml_val, html_val, csv_val, json_val, props_val, env_val, raw_ini_val):
-        assert secret not in blob
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
+    for secret in (code_help_val, js_real_val, ts_real_val, yaml_val, html_val, csv_val, json_val, props_val, env_val, raw_ini_val, arsc_val):
+        assert secret not in notes_blob
 
 
 def test_json_numeric_tokens_never_candidates_and_do_not_drop_document() -> None:
@@ -1275,15 +1279,15 @@ def test_json_numeric_tokens_never_candidates_and_do_not_drop_document() -> None
         )
     )
     assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]": ["assets/config/numeric_sibling.json"],
-        "rongcloud:rongcloud_app_secret=[REDACTED]": ["assets/config/numeric_value.json"],
-        "huawei_cloud:huaweicloud_sdk_sk=[REDACTED]": ["dex_strings"],
+        f"qiniu:qiniu_secret_key={sibling_val}": ["assets/config/numeric_sibling.json"],
+        f"rongcloud:rongcloud_app_secret={num_sibling_val}": ["assets/config/numeric_value.json"],
+        f"huawei_cloud:huaweicloud_sdk_sk={dex_val}": ["dex_strings"],
     }
     assert "backend_credential_budget_exhausted" not in result.meta
     assert "dex_strings_truncated" not in result.meta
-    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (sibling_val, num_sibling_val, dex_val, nan_val, bad_num_val, long_int):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 def test_ini_narrow_section_name_rejects_embedded_space_whole_document() -> None:
     ok_val = "SYNTH_INVALID_INI_NARROW_SECTION_OK_1"
@@ -1302,12 +1306,12 @@ def test_ini_narrow_section_name_rejects_embedded_space_whole_document() -> None
         _Ctx(files=list(contents), contents={p: t.encode("utf-8") for p, t in contents.items()})
     )
     assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
-        "qiniu:qiniu_secret_key=[REDACTED]": ["assets/config/narrow.ini"],
+        f"qiniu:qiniu_secret_key={ok_val}": ["assets/config/narrow.ini"],
     }
     assert "backend_credential_budget_exhausted" not in result.meta
-    blob = json.dumps([lead.value + lead.notes for lead in result.leads], ensure_ascii=False)
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (ok_val, head_val, mid_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 _PLATFORM_JSON_DECOY = "SYNTH_INVALID_PLATFORM_JSON_DECOY_1111"
@@ -1337,8 +1341,9 @@ def test_cloud_recognition_gated_to_android_platform(monkeypatch: pytest.MonkeyP
     android = BackendCredentialAnalyzer().analyze(android_ctx)
     assert {lead.value: sorted(e.location for e in lead.source_refs) for lead in android.leads} == {
         "Basic admin:LegacyPass123": ["web/config.json"],
-        "aliyun:aliyun_access_key_secret=[REDACTED]": ["web/cloud.toml", "web/config.json"],
-        "qiniu:qiniu_secret_key=[REDACTED]": ["dex_strings"],
+        f"aliyun:aliyun_access_key_secret={_PLATFORM_JSON_DECOY}": ["web/config.json"],
+        f"aliyun:aliyun_access_key_secret={_PLATFORM_TOML_DECOY}": ["web/cloud.toml"],
+        f"qiniu:qiniu_secret_key={_PLATFORM_DEX_DECOY}": ["dex_strings"],
     }
     assert android_ctx.reads == ["web/config.json", "web/cloud.toml"]
 
@@ -1396,13 +1401,15 @@ def test_manifest_reference_only_protected_cloud_keys_emit_nothing() -> None:
         "</manifest>\n"
     )
     result = ConfigKeysAnalyzer().analyze(_Ctx(manifest_xml=manifest_xml))
-    # 受保护键仅引用 → 整条丢弃；字面量受保护键照常脱敏；无关键保持原行为（含数字 resource 原样值）
+    # 受保护键仅不可解析引用 → 整条丢弃；字面量受保护键保留原始值；不可解析资源 ID 回退 @资源引用
     assert [lead.value for lead in result.leads] == [
-        "upyun_secret_key=[REDACTED]",
-        "APP_UNLISTED_META_RES=2131755099",
+        f"upyun_secret_key={present_val}",
+        "APP_UNLISTED_META_RES=@资源引用",
         "APP_UNLISTED_META_REF=@资源引用",
     ]
-    assert result.findings == []
+    assert len(result.findings) == 1
+    assert "upyun_secret_key" in result.findings[0].title
+    assert present_val not in result.findings[0].title
     assert result.meta["config_key_count"] == 3
     blob = json.dumps(
         [lead.value + (lead.notes or "") + (lead.subject or "") for lead in result.leads]
@@ -1411,7 +1418,7 @@ def test_manifest_reference_only_protected_cloud_keys_emit_nothing() -> None:
     )
     for name, _attr in protected_refs:
         assert name not in blob
-    for token in ("2131755026", "7F0E0012", "synth_agora_cert", present_val, present_val[:6]):
+    for token in ("2131755026", "7F0E0012", "synth_agora_cert"):
         assert token not in blob
 
 
@@ -1424,7 +1431,7 @@ def test_cloud_only_read_none_counts_read_failed_but_empty_file_and_legacy_none_
     ctx = _Ctx(files=files, contents=contents, sizes={"res/raw-v24/gone_cfg": 32})
     result = BackendCredentialAnalyzer().analyze(ctx)
     assert ctx.reads == files
-    assert [lead.value for lead in result.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
+    assert [lead.value for lead in result.leads] == [f"qiniu:qiniu_secret_key={valid}"]
     assert result.meta["backend_credential_read_failed"] == 1
     assert "backend_credential_oversize_skipped" not in result.meta
     assert "backend_credential_budget_exhausted" not in result.meta
@@ -1432,10 +1439,10 @@ def test_cloud_only_read_none_counts_read_failed_but_empty_file_and_legacy_none_
     # 对照：空文件与 legacy None 均不记读失败
     control_files = ["assets/legacy_missing.txt", "res/raw-v24/empty_cfg", "res/raw-v24/ok_cfg"]
     control = BackendCredentialAnalyzer().analyze(_Ctx(files=control_files, contents=contents))
-    assert [lead.value for lead in control.leads] == ["qiniu:qiniu_secret_key=[REDACTED]"]
+    assert [lead.value for lead in control.leads] == [f"qiniu:qiniu_secret_key={valid}"]
     assert "backend_credential_read_failed" not in control.meta
-    blob = json.dumps([lead.value + lead.notes for lead in result.leads + control.leads], ensure_ascii=False)
-    assert valid not in blob
+    notes_blob = json.dumps([lead.notes for lead in result.leads + control.leads], ensure_ascii=False)
+    assert valid not in notes_blob
 
 
 def test_properties_backslash_continuation_lines_are_not_literals() -> None:
@@ -1472,18 +1479,14 @@ def test_properties_backslash_continuation_lines_are_not_literals() -> None:
     }
     result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
     assert {lead.value for lead in result.leads} == {
-        "rongcloud:rongcloud_app_secret=[REDACTED]",
-        "tencent_cloud:tencent_secret_key=[REDACTED]",
-        "agora:agora_app_certificate=[REDACTED]",
+        f"rongcloud:rongcloud_app_secret={indep_val}",
+        f"tencent_cloud:tencent_secret_key={even_val}",
+        f"agora:agora_app_certificate={comment_val}",
     }
     assert "backend_credential_budget_exhausted" not in result.meta
-    blob = json.dumps(
-        [lead.value + lead.notes for lead in result.leads]
-        + [e.snippet for lead in result.leads for e in lead.source_refs],
-        ensure_ascii=False,
-    )
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (head_val, cont_val, deep_val, crlf_val, indep_val, even_val, comment_val):
-        assert secret not in blob
+        assert secret not in notes_blob
 
 
 def test_ini_and_sectioned_txt_quoted_option_names_do_not_match_registry_keys() -> None:
@@ -1510,14 +1513,10 @@ def test_ini_and_sectioned_txt_quoted_option_names_do_not_match_registry_keys() 
     }
     result = BackendCredentialAnalyzer().analyze(_Ctx(files=list(contents), contents=contents))
     assert {lead.value: [e.location for e in lead.source_refs] for lead in result.leads} == {
-        "aliyun:aliyun_access_key_secret=[REDACTED]": ["assets/config/quoted.ini"],
-        "agora:agora_app_certificate=[REDACTED]": ["assets/config/quoted_section.txt"],
-        "rongcloud:rongcloud_app_secret=[REDACTED]": ["assets/config/quoted.cfg"],
+        f"aliyun:aliyun_access_key_secret={plain_ini}": ["assets/config/quoted.ini"],
+        f"agora:agora_app_certificate={plain_txt}": ["assets/config/quoted_section.txt"],
+        f"rongcloud:rongcloud_app_secret={cfg_quoted}": ["assets/config/quoted.cfg"],
     }
-    blob = json.dumps(
-        [lead.value + lead.notes for lead in result.leads]
-        + [e.snippet for lead in result.leads for e in lead.source_refs],
-        ensure_ascii=False,
-    )
+    notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (q_ini_double, q_ini_single, plain_ini, q_txt, plain_txt, cfg_quoted):
-        assert secret not in blob
+        assert secret not in notes_blob

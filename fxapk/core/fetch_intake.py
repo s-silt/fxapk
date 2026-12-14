@@ -367,10 +367,6 @@ def _redact_optional_url(url: object) -> str | None:
     return redact_url(url, include_fingerprint=False)
 
 
-def _is_jvm_origin(origin: object) -> bool:
-    return isinstance(origin, str) and origin.strip().lower() == "javax.crypto.cipher"
-
-
 def _recipe_secret_strings(raw: object, recipe: CryptoRecipe | None = None) -> tuple[str, ...]:
     found: list[str] = []
     if recipe is not None:
@@ -569,7 +565,7 @@ def _extract_explicit_recipes(
             reasons.append("recipes_truncated")
         if source.get("source_attribution_incomplete") is True:
             top_level_incomplete = True
-        if not _metadata_decode_allowed(source) or _is_jvm_origin(source.get("origin")):
+        if not _metadata_decode_allowed(source):
             if (rid := _safe_raw_recipe_id(source)) is not None:
                 ineligible_ids.add(rid)
             nested_denied = source.get("recipes")
@@ -613,7 +609,7 @@ def _extract_explicit_recipes(
         default_ts: int | str | None = None
         default_raw_deflate = False
         if isinstance(item, Mapping):
-            if not _metadata_decode_allowed(item) or _is_jvm_origin(item.get("origin")):
+            if not _metadata_decode_allowed(item):
                 if (rid := _safe_raw_recipe_id(item)) is not None:
                     ineligible_ids.add(rid)
                 reasons.append("recipe_not_decode_eligible")
@@ -651,7 +647,7 @@ def _extract_explicit_recipes(
             row_urls.update(extracted_urls)
             item_members.update(extracted_members)
         elif isinstance(item, CryptoRecipe):
-            if not _typed_recipe_decode_allowed(item) or _is_jvm_origin(item.origin):
+            if not _typed_recipe_decode_allowed(item):
                 reasons.append("recipe_not_decode_eligible")
                 continue
             if _eligible_recipe_exceeds_limits(item):
@@ -664,7 +660,6 @@ def _extract_explicit_recipes(
         if (
             rec is None
             or not _typed_recipe_decode_allowed(rec)
-            or _is_jvm_origin(rec.origin)
             or not _recipe_fields_within_bounds(rec)
         ):
             if (rid := _safe_raw_recipe_id(item)) is not None:

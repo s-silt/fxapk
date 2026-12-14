@@ -73,9 +73,9 @@
 - 文件：`tests/test_mcp_readonly.py`（确定性契约与零泄漏测试，非 Z3 模型；本轮文档更新未执行测试）。
 - 被测：`plugins/fxapk-mcp/src/fxapk_mcp/provenance_views.py`（`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`）。
 - 契约不变量：
-  - `evidenced_actionability`：仅输出白名单离散等级、信号码与复核门控码；调用核心时强制 `evidence_values="omit"`；脱敏云凭据标记恒为 `blocked`；恒保持 `ownership_likelihood_scored=false`、`operator_identity_asserted=false`、`requires_human_authorization=true`、`automatic_provider_contact=false`；绝不回显原始目标、受文方、凭据或路径。
+  - `evidenced_actionability`：仅输出白名单离散等级、信号码与复核门控码；调用核心时强制 `evidence_values="omit"`；旧版脱敏云凭据标记（`=[REDACTED]`）恒为 `blocked`；恒保持 `ownership_likelihood_scored=false`、`operator_identity_asserted=false`、`requires_human_authorization=true`、`automatic_provider_contact=false`；绝不回显原始目标、受文方、凭据或路径。
   - `subpoena_receipts`：报告级只读投影恒 fail-closed（`chain_complete=false`、`independently_authenticated=false`、`closure_promoted=false`、`confirmed_pending_hop_count=0`、`review_only=true`、`scope` 中的 `case_evidence` 降为 `legacy_unspecified`），剥离原始回执/跳点 ID、保管编号、时间戳原值、文件路径、目标地址与受文方/取证文本。
-  - `decode_provenance`：仅投影规范 64 位摘要、步骤/算法形态枚举、归因与截断标志及白名单缺口码；强制 `runtime_observed=false` 与 `establishes_operator=false`；外层 `decode_eligible=false` 与 JVM `javax.crypto.Cipher` 配方恒排除在可解码计数外；绝不回显密钥、IV、AAD、明文、URL、归档成员路径、`recipe_id` 或原始后端；超扫描/输出上限时向上传播为 `truncated=true` 与 `status="partial"`。
+  - `decode_provenance`：仅投影规范 64 位摘要、步骤/算法形态枚举、归因与截断标志及白名单缺口码；强制 `runtime_observed=false` 与 `establishes_operator=false`；外层或条目 `decode_eligible=false`（含动态/缺失/歧义参数）恒排除在可解码计数外，参数完备且带确定性密钥/IV（或 ECB/GCM）的 `javax.crypto.Cipher` 与次级配方纳入可解码资格；绝不回显密钥、IV、AAD、明文、URL、归档成员路径、`recipe_id` 或原始后端；超扫描/输出上限时向上传播为 `truncated=true` 与 `status="partial"`。
 
 ## 8. 周报 #001：归因、覆盖与可复核性（WK01-B）
 

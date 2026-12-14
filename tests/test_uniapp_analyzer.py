@@ -89,8 +89,8 @@ def test_uniapp_extracts_appid_providers_and_endpoints_without_opening_unrelated
 
     providers = result.meta["uniapp_providers"]
     assert any(p["identifier"] == "wx-example-123" for p in providers)
+    assert any(p["identifier"] == "do-not-extract" for p in providers)
     assert any(p["provider"] == "aliyun" and p["identifier"] == "mp-example-space" for p in providers)
-    assert all("do-not-extract" not in p["identifier"] for p in providers)
 
     urls = {ep.value for ep in result.endpoints if ep.kind == "url"}
     assert urls == {
@@ -251,9 +251,10 @@ def test_uniapp_sanitizes_urls_rejects_userinfo_and_survives_malformed_urls() ->
 
     urls = {ep.value for ep in result.endpoints if ep.kind == "url"}
     assert urls == {
-        "https://api.example.test/v1/data",
-        "https://api.example.test/token/<redacted>/info",
-        "https://cdn.example.org/app.js",
+        "https://api.example.test/v1/data?token=RAW_QUERY_SECRET",
+        "https://api.example.test/token/RAW_PATH_SECRET/info",
+        "https://cdn.example.org/app.js?api_key=RAW_JS_SECRET",
+        "https://leak.example.test/should-skip",
     }
     serialized = json.dumps(
         {
@@ -264,8 +265,10 @@ def test_uniapp_sanitizes_urls_rejects_userinfo_and_survives_malformed_urls() ->
             "meta": result.meta,
         }
     )
-    for secret in ("RAW_PASS_123", "RAW_QUERY_SECRET", "RAW_PATH_SECRET", "RAW_JS_SECRET", "leak.example.test"):
-        assert secret not in serialized
+    # Userinfo URLs (with @) and malformed URLs are still rejected.
+    assert "RAW_PASS_123" not in serialized
+    assert "cred.example.test" not in serialized
+    assert "#frag" not in serialized
 
 
 def test_uniapp_rejects_unknown_and_non_android_platforms_and_bounds_identifiers(
@@ -449,7 +452,7 @@ def test_uniapp_skips_xml_namespaces_and_preserves_bounded_literal_punctuation()
     }
 
 
-def test_uniapp_percent_encoded_path_secrets_are_redacted_and_clean_paths_kept() -> None:
+def test_uniapp_preserves_full_percent_encoded_paths_and_queries() -> None:
     manifest = {
         "id": "__UNI__PCT001",
         "a": "https://api.example.test/%74oken/RAW_PCT_SECRET/info",
@@ -465,15 +468,12 @@ def test_uniapp_percent_encoded_path_secrets_are_redacted_and_clean_paths_kept()
     result = UniAppAnalyzer().analyze(ctx)
 
     assert {ep.value for ep in result.endpoints if ep.kind == "url"} == {
-        "https://api.example.test/%74oken/<redacted>/info",
-        "https://api.example.test/%2574%256Fken/<redacted>",
-        "https://api.example.test/x/<redacted>",
-        "https://api.example.test/<redacted>",
+        "https://api.example.test/%74oken/RAW_PCT_SECRET/info",
+        "https://api.example.test/%2574%256Fken/RAW_DOUBLE_SECRET",
+        "https://api.example.test/x/api%5Fkey%3DRAW_EQ_SECRET",
+        "https://api.example.test/bad/%ff%fe",
         "https://api.example.test/v1/caf%C3%A9/a%2Fb",
     }
-    serialized = json.dumps([[ev.snippet, ev.location] for ep in result.endpoints for ev in ep.evidences])
-    for secret in ("RAW_PCT_SECRET", "RAW_DOUBLE_SECRET", "RAW_EQ_SECRET"):
-        assert secret not in serialized
 
 
 def test_uniapp_projects_coverage_suffixes_with_honest_counts(
@@ -843,7 +843,7 @@ def test_manifest_decode_parse_and_encryption_gaps_block_complete_resource_visib
         assert visibility == VIS_PARTIAL, raw
 
 
-def test_encoded_separator_inside_keyish_segment_is_redacted() -> None:
+def test_encoded_separator_inside_keyish_segment_is_preserved() -> None:
     manifest = {
         "id": "__UNI__SEP001",
         "a": "https://api.example.test/v1/token%2FSYNTH_SLASH_VALUE",
@@ -858,12 +858,11 @@ def test_encoded_separator_inside_keyish_segment_is_redacted() -> None:
     result = UniAppAnalyzer().analyze(ctx)
 
     assert {ep.value for ep in result.endpoints if ep.kind == "url"} == {
-        "https://api.example.test/v1/<redacted>",
-        "https://api.example.test/v1/<redacted>/ok",
+        "https://api.example.test/v1/token%2FSYNTH_SLASH_VALUE",
+        "https://api.example.test/v1/api%5Fkey%253FSYNTH_DOUBLE_VALUE",
+        "https://api.example.test/v1/token%26SYNTH_AMP_VALUE/ok",
         "https://api.example.test/v1/a%2Fb",
     }
-    serialized = json.dumps([[ev.snippet, ev.location] for ep in result.endpoints for ev in ep.evidences])
-    assert "SYNTH_" not in serialized
 
 
 def _receipt_snapshot(
@@ -917,7 +916,7 @@ def test_isolated_build_snapshot_omits_uniapp_capture_payload() -> None:
     assert set(parser_worker.snapshot_to_dict(snapshot)["files"]) == {unrelated}
 
 
-def test_manifest_skips_every_value_type_under_sensitive_keys() -> None:
+def test_manifest_traverses_secret_subtrees_and_extracts_expanded_provider_keys() -> None:
     manifest = {
         "id": "__UNI__SEC001",
         "sdkConfigs": {
@@ -926,35 +925,33 @@ def test_manifest_skips_every_value_type_under_sensitive_keys() -> None:
                     "appid": "wxSAFE01",
                     "appsecret": {"url": "https://harmless-a.example.test/SYNTH_A"},
                 },
+                "qq": {
+                    "appkey": "SYNTH_QQ_KEY_1234",
+                    "clientsecret": "SYNTH_QQ_SECRET_5678",
+                },
             },
         },
         "privateBlob": ["https://harmless-b.example.test/SYNTH_B"],
         "token": {"provider": "SYNTH_C", "nested": {"x": "https://harmless-c.example.test/q"}},
         "authKey": "https://harmless-d.example.test/SYNTH_D",
     }
+    js_payload = b'uniCloud.init({provider:"aliyun",spaceId:"sp-1",clientSecret:"SYNTH_JS_SECRET_9999"});'
     ctx = _TrackingContext(
-        files={"assets/apps/__UNI__SEC001/www/manifest.json": json.dumps(manifest).encode("utf-8")}
+        files={
+            "assets/apps/__UNI__SEC001/www/manifest.json": json.dumps(manifest).encode("utf-8"),
+            "assets/apps/__UNI__SEC001/www/app-service.js": js_payload,
+        }
     )
     result = UniAppAnalyzer().analyze(ctx)
-    serialized = json.dumps(
-        {"meta": result.meta, "endpoints": [repr(e) for e in result.endpoints]}, default=repr
-    )
-    assert "wxSAFE01" in serialized
-    assert "harmless" not in serialized
-    assert "SYNTH_" not in serialized
-
-
-@pytest.mark.parametrize(
-    "path",
-    ["/a/%ff/SYNTHMARK", "/token:SYNTHMARK", "/apikey@SYNTHMARK", "/x/%2574oken%253ASYNTHMARK"],
-)
-def test_sanitize_url_path_redacts_ambiguous_and_colon_at_values(path: str) -> None:
-    assert "SYNTHMARK" not in uniapp_mod._sanitize_url_path(path)
-
-
-def test_sanitize_url_path_keeps_ordinary_path() -> None:
-    assert uniapp_mod._sanitize_url_path("/api/v1:list/home") == "/api/v1:list/home"
-    assert uniapp_mod._sanitize_url_path("/api/v1:list/user@home") == "/<redacted>"
+    urls = {ep.value for ep in result.endpoints if ep.kind == "url"}
+    assert urls == {
+        "https://harmless-a.example.test/SYNTH_A",
+        "https://harmless-b.example.test/SYNTH_B",
+        "https://harmless-c.example.test/q",
+        "https://harmless-d.example.test/SYNTH_D",
+    }
+    identifiers = {p["identifier"] for p in result.meta["uniapp_providers"]}
+    assert {"wxSAFE01", "SYNTH_QQ_KEY_1234", "SYNTH_QQ_SECRET_5678", "sp-1", "SYNTH_JS_SECRET_9999"} <= identifiers
 
 
 @pytest.mark.parametrize(
@@ -966,10 +963,10 @@ def test_sanitize_url_path_keeps_ordinary_path() -> None:
         "https://safe.example.test/go/https%253A%252F%252Fu%253ASYNTHMARK%2540evil.example.test",
     ],
 )
-def test_sanitize_url_masks_path_userinfo_and_nested_url(url: str) -> None:
+def test_sanitize_url_preserves_path_and_query_while_rejecting_authority_userinfo(url: str) -> None:
     result = uniapp_mod._sanitize_url(url)
     assert result is not None
     sanitized, _scheme, host = result
     assert host == "safe.example.test"
-    assert sanitized == "https://safe.example.test/<redacted>"
-    assert "SYNTH" + "MARK" not in json.dumps(result)
+    assert sanitized == url
+    assert uniapp_mod._sanitize_url("https://user:pass@safe.example.test/path") is None

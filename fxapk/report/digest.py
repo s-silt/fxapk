@@ -29,10 +29,13 @@ from fxapk.core.evidence_scope import (
     project_serialized_leads,
     serialized_lead_case_evidence_refs,
 )
+from fxapk.analyzers.config_keys import is_secret_config_value
 from fxapk.core.leads import (
     _overseas_target_coverage,
     _project_overseas_profiles,
+    is_redacted_cloud_provider_credential_value,
     order_admitted_lead_reviews,
+    parse_cloud_provider_hit_value,
 )
 from fxapk.core.web_observations import digest_web_observations
 from fxapk.core.native_handoff import project_native_handoff
@@ -47,7 +50,7 @@ from fxapk.core.models import (
     EvidenceScope,
     display_lead_category,
 )
-from fxapk.core.redact import redact_value, scrub_pii
+from fxapk.core.redact import redact_url, redact_value, scrub_pii
 from fxapk.core.restore import restore_index, restored_sources_for
 from fxapk.report.diagnostics import (
     closure_status_for_display,
@@ -143,7 +146,26 @@ def _compact_lead(
         str(k): str(v) for k, v in sorted(raw_downgrades.items(), key=lambda pair: str(pair[0]))
     } if isinstance(raw_downgrades, dict) else {}
     if redact:
-        value = redact_value(category, value)
+        cat_upper = category.strip().upper() if isinstance(category, str) else ""
+        if cat_upper == "BACKEND_CREDENTIAL" and isinstance(value, str):
+            parsed_cloud = parse_cloud_provider_hit_value(value)
+            if parsed_cloud is not None:
+                provider_id, cfg_key, _raw = parsed_cloud
+                value = f"{provider_id}:{cfg_key}=[REDACTED]"
+            elif is_redacted_cloud_provider_credential_value(value):
+                value = value.strip()
+            else:
+                value = redact_value(category, value)
+        elif cat_upper == "CONFIG_KEY" and isinstance(value, str) and "=" in value:
+            cfg_key, _, cfg_val = value.partition("=")
+            if is_secret_config_value(cfg_key, cfg_val):
+                value = f"{cfg_key}=[REDACTED]"
+            elif "://" in cfg_val and any(ch in cfg_val for ch in ("?", "#", "@")):
+                value = f"{cfg_key}={redact_url(cfg_val)}"
+        else:
+            value = redact_value(category, value)
+            if isinstance(value, str) and "://" in value and any(ch in value for ch in ("?", "#", "@")):
+                value = redact_url(value)
         subject = _scrub_field(subject, pii_flag)
         where = _scrub_field(where, pii_flag)
         notes = _scrub_field(notes, pii_flag)

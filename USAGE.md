@@ -78,7 +78,7 @@
 
 在 JSON 报告的 `meta.file_read_visibility` 中，`reason: decompression_budget` 表示累计解压预算已用完，该文件未读取。这不是文件损坏，也不是“未发现”；以 `visibility` 中对应来源的状态为准。部分隔离读取失败还会带一项可选的 `diagnostic`，旧报告没有该项也正常。`digest` 和 HTML 只为已判为部分可见的来源显示预算跳过文件数，不显示路径。计数只含开始读取前因累计预算耗尽而跳过的文件；读取过程中才触及解压上限（`actual_decompression_limit`）的文件不计入。若报告因裁剪而沿用某来源的历史快照，则保留历史说明，不用剩余明细重算这个计数。只读取已保存报告时也保留已有计数；只有重新评估该来源时才按当前明细更新。
 
-有界离线 UniApp/DCloud 分析器只读取 `assets/apps/__UNI__*/www/` 下的 `manifest.json`、`app-service.js`、`__uniappservice.html`，受文件数、单文件字节与总字节预算约束；敏感键子树不采集，URL 路径中的疑似密钥段脱敏；超预算、读取失败或加密内容记为显式覆盖缺口。离线厂商调证受理目录 `fxapk/rules/provider_subpoena_catalog.yaml` 将受理参考分为「已核验官方」（含核验日期、不含链接）与「未核实线索」两类，文书附录仅对归属链已正向观测的边缘/托管角色附对应取证清单，未观测时不作认定。来源可见性采用声明式规则与单调最坏缺口归约，无任何信号记为 `unknown`（未评估），后续观察不抹掉前置缺口。
+有界离线 UniApp/DCloud 分析器只读取 `assets/apps/__UNI__*/www/` 下的 `manifest.json`、`app-service.js`、`__uniappservice.html`，受文件数、节点、单文件字节与总字节预算约束；在预算内遍历配置子树并保留完整 URL 路径与查询参数（仍拒绝含 userinfo `@`、畸形 URL 与不安全控制字符）；超预算、读取失败或加密内容记为显式覆盖缺口。离线厂商调证受理目录 `fxapk/rules/provider_subpoena_catalog.yaml` 将受理参考分为「已核验官方」（含核验日期、不含链接）与「未核实线索」两类，文书附录对基础设施及云厂商凭据线索附对应受理参考与取证清单，未观测时不作认定。来源可见性采用声明式规则与单调最坏缺口归约，无任何信号记为 `unknown`（未评估），后续观察不抹掉前置缺口。
 
 ## 比较两份报告
 
@@ -101,7 +101,7 @@
 
 ## 隐私与输出
 
-`digest` 默认有限脱敏：遮蔽高敏类别值及线索自由文本中固定形态的邮箱、国内手机号、证件号和长数字串；姓名、地址、境外号码及 findings/visibility/closure/overseas_targets 等说明文字不保证移除。`--no-redact` 恢复原值。
+`digest` 默认有限脱敏：遮蔽高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏/受保护 `CONFIG_KEY` `key=[REDACTED]`、含 `?`/`#`/`@` 的 URL）及线索自由文本中固定形态的邮箱、国内手机号、证件号和长数字串；姓名、地址、境外号码及 findings/visibility/closure/overseas_targets 等说明文字不保证移除。`--no-redact` 恢复原值。
 
 `digest` 和成功的 MCP `blocked_claims`、`five_layer_attribution` 响应按需附带 `offline_model_review`，仅供人工复核。
 
@@ -110,7 +110,7 @@
 - RD10 归档响应分类器独立运行，结果没有对应的已保存报告字段。
 - RD7 排序器仅在显式启用的合成评测中使用。
 
-受保护 Android 云候选（精确候选类别）仅做离线提取、不联网验密，且该类别在报告与摘要中始终脱敏。
+受保护 Android 云/SaaS 凭据（精确上下文键名）仅做离线提取、不联网验密，本地 `report.json` 与 `letters` 保留原始凭据并路由至对应云厂商企业受文主体；默认 `digest` 与只读 MCP 投影仍固定脱敏为 `provider:key=[REDACTED]` / `key=[REDACTED]`。
 
 以下出口原样输出高敏值，须单独审核：`jsonl`、`diff`、`lead show/restore/replay`、`corpus events/ls/seen/shared-config/shared-native/shared-build-env/link-candidates`、`probe-leads`、`pcap-leads`、`export` CSV、HTML/PDF、文书、corpus 存证、`case_correlation.json` 与 `report.json`。`corpus link-discover/link-explain/link-groups` 默认 `--evidence-values omit`，显式 `--evidence-values raw` 恢复原值；`link-labels-validate/link-evaluate/link-readiness/link-train` 只输出聚合结果。归档还可能包含源目录路径；压缩不脱敏，也不授权向第三方传输。
 
@@ -180,7 +180,7 @@
 
 `enrich batch` 可显式选择 `--providers fofa_profile,fofa_host,daydaymap_profile`，先 dry-run 核对服务、披露范围与预算，再加 `--no-dry-run`。搜索只取有界首屏，记录已报告总量、实际返回量与覆盖状态；未知总量、缺字段和权限失败不等于"没有资产"。产品、证书和测绘时间帮助判断服务类型，不能单独确认云实例、租户或运营者。
 
-结果按目标追加写 `enrich.ndjson`，`enrich.csv` 是重建投影。响应哈希是核对锚点，归一化字段是有界脱敏预览，不是原始响应存档。权限/额度错误及连续失败熔断后本轮其余目标标跳过。`--credential-slot 2` 支持 Quake、DayDayMap 及其画像，不自动换号。
+结果按目标追加写 `enrich.ndjson`，`enrich.csv` 是重建投影。响应哈希是核对锚点，归一化字段在节点与字节预算内保留被动目标响应头、Cookie 与完整目标 URL（同时严格剥离本机 `.env` 富化 API 密钥与错误回执敏感头），不是完整原始响应存档。权限/额度错误及连续失败熔断后本轮其余目标标跳过。`--credential-slot 2` 支持 Quake、DayDayMap 及其画像，不自动换号。
 
 配置 `https://fofoapi.com` 时，HTTP 200 中明确标注的“官方错误信息 [-403] 访问权限不足” <!-- leak-scan: allow public relay API hostname required for provider-specific protocol compatibility -->
 记为 `failed/upstream_permission_denied`，不能据此判定本机中转 Key 无效。
@@ -243,7 +243,7 @@ Phase 1 产生报告、附件和不可变 `case-package.json`；Phase 2 只读�
 
 closure 的 origin 层若带 `candidate_review`，只表示报告里自述了人工/授权复核依据的元数据（自述，未核验），恒为 `no_verifiable_source`，来源绑定与授权均未核验；它不能把 `missing` 的 origin 升级，也不改变已独立确认的 origin。文书仅在受文机关与已有 CDN/分发服务商精确匹配时附「源站候选引用（未核验）」节，内容为引用条数、固定的自述复核依据标签与安全提示，不列候选原始地址或来源标签。
 
-证据化可操作性（`assess_evidenced_actionability`）、离线调证回执链（`fxapk case ingest-return` → `meta.subpoena_return_chain`）与解码溯源（`meta.control_chains`、`meta.crypto_recipe`）同样遵守 fail-closed 边界：可操作性仅输出离散就绪等级（`blocked` / `insufficient_evidence` / `review_required` / `actionable_draft_ready`），不评所有权概率、不认定运营者、恒需人工授权且阻断脱敏云凭据标记；离线回执导入在 Linux/Windows 上绑定基线报告与本地回执原件 SHA-256 并独占原子写新报告，拒绝自述独立认证，不提升闭环，仅读报告时的投影恒回落为 `review_only` / `unverified`；解码溯源仅保留规范摘要、步骤/算法形态枚举、归因与截断标志及缺口码，`runtime_observed=false`，JVM `javax.crypto.Cipher` 配方保持 `decode_eligible=false`，脱敏视图不返回密钥、IV、AAD、明文、URL、成员路径或原始后端。
+证据化可操作性（`assess_evidenced_actionability`）、离线调证回执链（`fxapk case ingest-return` → `meta.subpoena_return_chain`）与解码溯源（`meta.control_chains`、`meta.crypto_recipe`）同样遵守 fail-closed 边界：可操作性仅输出离散就绪等级（`blocked` / `insufficient_evidence` / `review_required` / `actionable_draft_ready`），不评所有权概率、不认定运营者、恒需人工授权且阻断旧版 `=[REDACTED]` 脱敏云凭据标记；离线回执导入在 Linux/Windows 上绑定基线报告与本地回执原件 SHA-256 并独占原子写新报告，拒绝自述独立认证，不提升闭环，仅读报告时的投影恒回落为 `review_only` / `unverified`；解码溯源仅保留规范摘要、步骤/算法形态枚举、归因与截断标志及缺口码，`runtime_observed=false`，参数完备且带确定性密钥/IV（或 ECB/GCM）的 `javax.crypto.Cipher` 与次级配方设为 `decode_eligible=true`（动态/缺失/歧义参数仍保持 `decode_eligible=false`），脱敏视图不返回密钥、IV、AAD、明文、URL、成员路径或原始后端。
 
 报告 schema 1.2 起每条 Evidence 带 `scope`：`case_evidence`（当前案件直接证据）、`batch_reference`（批量/跨案参考，只辅助复核，不能升级为"建议调证"或满足 closure）、`legacy_unspecified`（旧报告迁移）。该资格闸作用于摘要、调证函、IOC、JSONL 和 HTML/PDF；`--only-investigate` 排除参考值。闭环同走安全投影：声称 `complete` 但目标清单为空按 `failed` 消费，任一目标无显式 `case_evidence` 只能按 `partial` 消费；Phase-1 建包直接拒绝虚假 `complete`。`evidence_scope` 不能用 `lead restore/replay` 撤销。
 

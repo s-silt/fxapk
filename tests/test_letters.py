@@ -932,6 +932,50 @@ def test_redacted_cloud_credential_marker_never_produces_letter() -> None:
     assert letters.build_letters(report) == []
 
 
+def test_raw_cloud_credential_and_ak_leads_produce_letters_with_catalog_appendix() -> None:
+    from fxapk.analyzers.backend_credential import BackendCredentialAnalyzer
+    from tests.conftest import FakeContext
+
+    raw_cloud = "SYNTH_ALIYUN_LETTER_PLACEHOLDER_1234"
+    raw_aws_ak = "AKIA" + "SYNTHPLACEHOLDER"
+    ctx = FakeContext(
+        dex_strings=[
+            f'aliyun_access_key_secret = "{raw_cloud}"',
+            f'aws_id = "{raw_aws_ak}"',
+            "mysql://root:synthpass@192.0.2.10:3306/app",
+        ]
+    )
+    res = BackendCredentialAnalyzer().analyze(ctx)
+    serialized = [
+        {
+            "category": lead.category.value,
+            "value": lead.value,
+            "subject": lead.subject,
+            "where_to_request": lead.where_to_request,
+            "evidence_to_obtain": list(lead.evidence_to_obtain),
+            "advice": lead.advice,
+            "source_refs": [
+                {"source": ev.source, "location": ev.location, "snippet": ev.snippet, "scope": "case_evidence"}
+                for ev in lead.source_refs
+            ],
+        }
+        for lead in res.leads
+    ]
+    out = letters.build_letters({"leads": serialized})
+    by_target = {item["target"]: item for item in out}
+    # Self-hosted DB DSN keeps "无直接调证对象" and never emits a letter.
+    assert not any("mysql://" in target for target in by_target)
+    # Raw cloud credential + AWS AK produce real subpoena letters with catalog appendix.
+    cloud_target = f"aliyun:aliyun_access_key_secret={raw_cloud}"
+    assert cloud_target in by_target
+    assert by_target[cloud_target]["recipient"] == "阿里云计算有限公司（阿里云）"
+    assert "协查（云服务/后端凭据归属）函" in by_target[cloud_target]["title"]
+    assert "厂商调证受理参考" in by_target[cloud_target]["body_md"]
+    assert raw_aws_ak in by_target
+    assert "Amazon Web Services" in by_target[raw_aws_ak]["recipient"]
+    assert "厂商调证受理参考" in by_target[raw_aws_ak]["body_md"]
+
+
 def test_write_letters_empty_index_includes_safe_local_next_step(tmp_path: Path) -> None:
     letters.write_letters([], str(tmp_path))
     index_text = (tmp_path / "letters" / "index.md").read_text(encoding="utf-8")
