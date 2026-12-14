@@ -147,7 +147,9 @@ def _enrichment_targets(endpoints: list[Endpoint]) -> list[Endpoint]:
                 else infra.effective_advice(ep.value, ep.enrichment.get("tier"))
             )
         elif ep.kind == "ip":
-            context = " ".join((ev.snippet or "") for ev in ep.evidences)
+            context = " ".join(
+                (ev.snippet or "") for ev in admitted_refs(ep.evidences, "passive_enrichment")
+            )
             advice = infra.effective_ip_advice(
                 ep.value,
                 ep.enrichment.get("tier"),

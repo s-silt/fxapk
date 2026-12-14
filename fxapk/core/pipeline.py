@@ -1231,6 +1231,142 @@ def _stage_config_probe_plan(state: _PipelineState) -> None:
         state.meta["config_probe_plan"] = plan
 
 
+def reconcile_hermes_identity_mismatch(report: Report) -> None:
+    """Recompute or drop Hermes-dependent projections after post-analysis APK identity mismatch."""
+    from fxapk.analyzers.classify import classify_app
+    from fxapk.attribution.assemble import build_network_attribution
+    from fxapk.core import visibility
+    from fxapk.core.admission import PURPOSES, evaluate_usage
+    from fxapk.core.config_probe import build_plan
+    from fxapk.core.web_supplement import clamp_web_only_leads
+
+    meta = report.meta
+    if not isinstance(meta, dict):
+        return
+
+    # 1) Refresh endpoint admission summaries after stripping derived-hermes evidences.
+    for ep in report.endpoints:
+        admission = ep.enrichment.get("evidence_admission")
+        if isinstance(admission, dict):
+            refreshed: dict[str, object] = {}
+            for purpose in list(admission.keys()):
+                if purpose in PURPOSES:
+                    refreshed[purpose] = evaluate_usage(ep.evidences, purpose)
+            if refreshed:
+                ep.enrichment["evidence_admission"] = refreshed
+            else:
+                ep.enrichment.pop("evidence_admission", None)
+
+    # 1b) Recompute aggregate enrichment_plan / execution admission counts from surviving endpoints.
+    plan_meta = meta.get("enrichment_plan")
+    if isinstance(plan_meta, dict):
+        targets = _enrichment_targets(report.endpoints)
+        admission_excluded = sum(
+            1
+            for endpoint in report.endpoints
+            if endpoint.kind in ("domain", "ip")
+            and not (
+                isinstance(endpoint.enrichment.get("evidence_admission"), dict)
+                and isinstance(
+                    endpoint.enrichment["evidence_admission"].get("passive_enrichment"),
+                    dict,
+                )
+                and endpoint.enrichment["evidence_admission"]["passive_enrichment"].get("state")
+                == "allowed"
+            )
+        )
+        updated_plan = dict(plan_meta)
+        updated_plan["candidate_total"] = len(targets)
+        updated_plan["candidate_by_kind"] = {
+            kind: sum(1 for endpoint in targets if endpoint.kind == kind)
+            for kind in ("domain", "ip")
+        }
+        updated_plan["admission_excluded"] = admission_excluded
+        if "static_ip_candidate_total" in updated_plan:
+            updated_plan["static_ip_candidate_total"] = sum(
+                1
+                for endpoint in targets
+                if endpoint.kind == "ip" and not _endpoint_runtime_observed(endpoint)
+            )
+        if "low_tier_static_excluded" in updated_plan:
+            updated_plan["low_tier_static_excluded"] = sum(
+                1 for endpoint in report.endpoints if _low_tier_static_suppressed(endpoint)
+            )
+        meta["enrichment_plan"] = updated_plan
+
+    exec_meta = meta.get("enrichment_execution")
+    if isinstance(exec_meta, dict) and "skipped_by_reason" in exec_meta:
+        skipped_by_reason, provider_deferred = _enrichment_reason_counts(report.endpoints)
+        updated_exec = dict(exec_meta)
+        updated_exec["skipped_by_reason"] = skipped_by_reason
+        if "provider_deferred" in updated_exec:
+            updated_exec["provider_deferred"] = provider_deferred
+        meta["enrichment_execution"] = updated_exec
+
+    # 2) Rebuild DOMAIN/IP endpoint leads from surviving endpoints so mixed-evidence
+    #    lead grades, downgrades, and is_c2 match a fresh surviving-only build.
+    framework = appframework.framework_from_meta(meta.get(appframework.META_KEY))
+    online = bool(meta.get("online", True))
+    rebuilt_endpoint_leads = build_endpoint_leads(
+        report.endpoints, online=online, framework=framework
+    )
+    rebuilt_keys = {(lead.category, lead.value) for lead in rebuilt_endpoint_leads}
+    surviving_other_leads = [
+        lead
+        for lead in report.leads
+        if (lead.category, lead.value) not in rebuilt_keys
+    ]
+    report.leads = surviving_other_leads + rebuilt_endpoint_leads
+    _apply_default_advice(report.leads)
+    clamp_web_only_leads(report.leads)
+    seal_base_advice(report.leads)
+    quarantined = apply_repack_quarantine(report.leads, meta)
+    if quarantined:
+        meta["repack_quarantine"] = {
+            "reason": _VERDICT_REPACK_SUSPECTED,
+            "count": len(quarantined),
+            "values": quarantined,
+        }
+    elif "repack_quarantine" in meta:
+        meta.pop("repack_quarantine", None)
+
+    # 3) Recompute classification after leads are reconciled.
+    if "app_classification" in meta:
+        classify_app(report)
+
+    # 4) Recompute or drop downstream asset/probe/attribution/visibility projections.
+    if "asset_scores" in meta:
+        scores = rank_assets(report.endpoints)
+        if scores:
+            meta["asset_scores"] = [
+                {"value": s.value, "kind": s.kind, "score": s.score, "reasons": list(s.reasons)}
+                for s in scores
+            ]
+        else:
+            meta.pop("asset_scores", None)
+
+    if "config_probe_plan" in meta:
+        plan = build_plan(meta)
+        if plan is not None:
+            meta["config_probe_plan"] = plan
+        else:
+            meta.pop("config_probe_plan", None)
+
+    if "network_attribution" in meta:
+        artifact_id = (
+            str(meta.get("sample_sha256") or "") or f"pkg:{report.package_name or 'unknown'}"
+        )
+        blob = build_network_attribution(report.endpoints, artifact_id=artifact_id, phase="analyze")
+        if blob is not None:
+            meta["network_attribution"] = blob
+        else:
+            meta.pop("network_attribution", None)
+
+    coverage = meta.get("visibility")
+    if isinstance(coverage, dict):
+        meta["visibility"] = visibility.reassess_derived(coverage, meta)
+
+
 def _assemble_report(state: _PipelineState) -> Report:
     """据累积态组装 Report（字段一一对应）。"""
     return Report(
@@ -1315,8 +1451,10 @@ def run(ctx: "AnalysisContext", config: AnalysisConfig) -> Report:
     _run_stage(state, "analyze", _stage_run_analyzers)              # 分析器执行 + 聚合 + 端点去重
     _run_stage(state, "degradation_flags", _stage_degradation_flags)  # 降级标志入 meta
     from fxapk.core.flutter_analysis import run_flutter_stage
+    from fxapk.core.hermes_analysis import run_hermes_stage
 
     _run_stage(state, "flutter", run_flutter_stage)                # serial offline optional AOT analysis
+    _run_stage(state, "hermes", run_hermes_stage)                  # serial offline isolated HBC analysis
     state.endpoints = _dedup_endpoints(state.endpoints)
     _run_stage(state, "web_supplement", _stage_web_supplement)      # 自动网页补采；失败不中断主分析
     _run_stage(state, "remote_config_fetch", _stage_remote_config_fetch)  # 授权档：下载+解码远程配置，回灌端点

@@ -1,16 +1,22 @@
-"""Hermes bytecode（HBC）静态字符串表的有界解析。
+"""Hermes bytecode（HBC）静态字符串表的有界解析（v84..v99）。
 
-独立实现，使用 Hermes 文件格式及同版编译器的合成夹具核对布局。
+独立实现，按上游 Meta ``facebook/hermes`` ``BytecodeFileFormat.h`` 文档化布局表驱动。
 只读字符串表，**绝不执行**字节码、不解码指令。
-任何不受支持或不确定的变体（未列出的版本、delta 包、长度/文件哈希/计数
-不一致、越界、非严格编码）一律抛 :class:`HbcError`，由调用方降级为显式覆盖缺口。
+任何不受支持或不确定的变体（v84..v99 之外版本、delta 包、长度/文件哈希/计数
+不一致、越界、UTF-16 未对齐、非严格编码）一律抛 :class:`HbcError`，由调用方降级为显式覆盖缺口。
 
 布局（小端、紧凑）：
 
 - 128 字节头：magic u64、version u32、sourceHash[20]（源码哈希，不是内容摘要，
   不校验），然后是 8 个共用 u32（fileLength、globalCodeIndex、functionCount、
   stringKindCount、identifierCount、stringCount、overflowStringCount、
-  stringStorageSize）。debugInfoOffset 的位置和函数头宽度见 _LAYOUTS。
+  stringStorageSize）。函数头宽度与 debugInfoOffset 偏移见 :data:`_LAYOUTS`：
+  - v84..v86：16 字节小函数头，debugInfoOffset @ 96（BigInt 字段引入前）。
+  - v87..v96：16 字节小函数头，debugInfoOffset @ 104（BigInt 字段插入 64..72）。
+  - v97：12 字节小函数头，debugInfoOffset @ 104（SmallFuncHeader 缩为 12 字节，
+    早于 v98 新增 numStringSwitchImms）。
+  - v98..v99：12 字节小函数头，debugInfoOffset @ 108（numStringSwitchImms 插入 88..92，
+    启用 compact debug / 严格游程与溢出表校验）。
 - 头之后依次：functionCount 个小函数头、stringKindCount×4 字节 string kind
   游程、identifierCount×4 字节标识符哈希、stringCount×4 字节小条目
   （bit0 isUTF16、bit1–23 offset、bit24–31 length；length=0xFF 时 offset 为溢出
@@ -25,27 +31,45 @@ UTF-16 单元），在解码前扣减。
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import hashlib
 import struct
 
-__all__ = ("HbcError", "extract_strings")
+__all__ = (
+    "DELTA_MAGIC",
+    "HbcError",
+    "MAGIC",
+    "SUPPORTED_VERSIONS",
+    "extract_strings",
+    "extract_strings_with_version",
+)
 
 MAGIC = 0x1F1903C103BC1FC6
 DELTA_MAGIC = MAGIC ^ 0xFFFF_FFFF_FFFF_FFFF
 
-# (sizeof(SmallFuncHeader), offsetof(BytecodeFileHeader, debugInfoOffset)).
-# Only admit layouts verified against matching compiler output.
-_COMPACT_LAYOUT = (12, 108)
-_LAYOUTS = {
-    84: (16, 96),
-    89: (16, 104),
-    93: (16, 104),
-    94: (16, 104),
-    95: (16, 104),
-    96: (16, 104),
+
+@dataclass(frozen=True)
+class _HbcLayout:
+    """Version-specific HBC header and table invariants."""
+
+    func_header_size: int
+    debug_info_offset_pos: int
+    compact_debug: bool = False
+
+
+_PRE_BIGINT_LAYOUT = _HbcLayout(func_header_size=16, debug_info_offset_pos=96, compact_debug=False)
+_BIGINT_LAYOUT = _HbcLayout(func_header_size=16, debug_info_offset_pos=104, compact_debug=False)
+_V97_LAYOUT = _HbcLayout(func_header_size=12, debug_info_offset_pos=104, compact_debug=False)
+_COMPACT_LAYOUT = _HbcLayout(func_header_size=12, debug_info_offset_pos=108, compact_debug=True)
+
+_LAYOUTS: dict[int, _HbcLayout] = {
+    **{version: _PRE_BIGINT_LAYOUT for version in range(84, 87)},
+    **{version: _BIGINT_LAYOUT for version in range(87, 97)},
+    97: _V97_LAYOUT,
     98: _COMPACT_LAYOUT,
     99: _COMPACT_LAYOUT,
 }
+SUPPORTED_VERSIONS: frozenset[int] = frozenset(_LAYOUTS)
 _COMPACT_DEBUG_HEADER_SIZE = 16
 
 HEADER_SIZE = 128
@@ -74,8 +98,8 @@ class HbcError(Exception):
         super().__init__(reason)
 
 
-def extract_strings(data: bytes) -> tuple[str, ...]:
-    """返回已支持 HBC 文件的字符串表；解析失败抛 :class:`HbcError`。"""
+def extract_strings_with_version(data: bytes) -> tuple[int, tuple[str, ...]]:
+    """返回 ``(bytecode_version, strings)``；解析失败抛 :class:`HbcError`。"""
     if not isinstance(data, bytes):
         raise HbcError("invalid_input")
     size = len(data)
@@ -95,7 +119,6 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     layout = _LAYOUTS.get(version)
     if layout is None:
         raise HbcError("unsupported_version")
-    function_header_size, debug_offset_position = layout
 
     (
         file_length,
@@ -107,7 +130,7 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
         overflow_count,
         storage_size,
     ) = _STRING_HEADER.unpack_from(data, 32)
-    (debug_info_offset,) = _U32.unpack_from(data, debug_offset_position)
+    (debug_info_offset,) = _U32.unpack_from(data, layout.debug_info_offset_pos)
 
     if file_length != size:
         raise HbcError("length_mismatch")
@@ -126,7 +149,7 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     ):
         raise HbcError("count_out_of_bounds")
 
-    kinds_start = HEADER_SIZE + function_count * function_header_size
+    kinds_start = HEADER_SIZE + function_count * layout.func_header_size
     hashes_start = kinds_start + string_kind_count * _U32.size
     small_start = hashes_start + identifier_count * _U32.size
     overflow_start = small_start + string_count * _U32.size
@@ -134,11 +157,11 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     storage_end = storage_start + storage_size
     if storage_end > body_end:
         raise HbcError("span_out_of_bounds")
+    if debug_info_offset < storage_end:
+        raise HbcError("inconsistent_header")
     # v98/v99 emit an aligned DebugInfoHeader even with stripped debug info.
-    compact = layout == _COMPACT_LAYOUT
-    if compact and (
+    if layout.compact_debug and (
         debug_info_offset % 4
-        or debug_info_offset < storage_end
         or debug_info_offset + _COMPACT_DEBUG_HEADER_SIZE > body_end
     ):
         raise HbcError("inconsistent_header")
@@ -146,7 +169,7 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
     total = identifiers = 0
     for (datum,) in _U32.iter_unpack(view[kinds_start:hashes_start]):
         count = datum & _KIND_COUNT_MASK
-        if compact and not count:
+        if layout.compact_debug and not count:
             raise HbcError("string_kind_mismatch")
         total += count
         if datum & _KIND_IDENTIFIER_BIT:
@@ -166,16 +189,20 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
             if offset >= overflow_count:
                 raise HbcError("overflow_index_out_of_bounds")
             # Meta v98/v99 serialize one overflow record per marker, in table order.
-            if compact and offset != next_overflow:
+            if layout.compact_debug and offset != next_overflow:
                 raise HbcError("overflow_table_mismatch")
             next_overflow += 1
             offset, length = _OVERFLOW_ENTRY.unpack_from(
                 view, overflow_start + offset * _OVERFLOW_ENTRY.size
             )
-            if compact and offset <= _SMALL_OFFSET_MASK and length < _SMALL_LENGTH_OVERFLOW:
+            if (
+                layout.compact_debug
+                and offset <= _SMALL_OFFSET_MASK
+                and length < _SMALL_LENGTH_OVERFLOW
+            ):
                 raise HbcError("overflow_table_mismatch")
-        # Check the resolved byte offset, never the overflow index.
-        if compact and is_utf16 and offset % 2:
+        # Check the resolved byte offset (not overflow index): UTF-16 storage is 2-byte aligned.
+        if is_utf16 and offset % 2:
             raise HbcError("unaligned_utf16")
         budget -= length
         if budget < 0:
@@ -187,6 +214,11 @@ def extract_strings(data: bytes) -> tuple[str, ...]:
             strings.append(str(storage[offset:end], "utf-16-le" if is_utf16 else "utf-8"))
         except UnicodeDecodeError:
             raise HbcError("invalid_encoding") from None
-    if compact and next_overflow != overflow_count:
+    if layout.compact_debug and next_overflow != overflow_count:
         raise HbcError("overflow_table_mismatch")
-    return tuple(strings)
+    return version, tuple(strings)
+
+
+def extract_strings(data: bytes) -> tuple[str, ...]:
+    """返回已支持 HBC 文件的字符串表；解析失败抛 :class:`HbcError`。"""
+    return extract_strings_with_version(data)[1]

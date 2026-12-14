@@ -1757,6 +1757,12 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
     sha, synthetic = sample_identity(report)
     classification = meta.get("app_classification")
     classification = classification if isinstance(classification, dict) else {}
+    derived_only_classification = classification.get("derived_only") is True
+    raw_direct_score = classification.get("direct_score")
+    use_direct_score = derived_only_classification or (
+        isinstance(raw_direct_score, (int, float))
+        and not isinstance(raw_direct_score, bool)
+    )
     domains, cname_edges = _domain_control_iocs(report)
     key_iocs = _key_iocs(report)
     remote_config_objects = _remote_config_objects(report)
@@ -1792,8 +1798,11 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
         # ---- 加固 / 分类 ----
         "packer": meta.get("packer"),
         "is_hardened": bool(meta.get("is_hardened", False)),
-        "app_type": classification.get("type"),
-        "app_score": classification.get("score"),
+        "app_type": "未定" if derived_only_classification else classification.get("type"),
+        "app_score": (
+            raw_direct_score if use_direct_score and isinstance(raw_direct_score, (int, float)) and not isinstance(raw_direct_score, bool)
+            else (0.0 if derived_only_classification else classification.get("score"))
+        ),
         # ---- 可信度 / 可复现 ----
         "mode": meta.get("mode"),
         "analysis_status": report.get("analysis_status"),

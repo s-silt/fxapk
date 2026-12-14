@@ -244,3 +244,330 @@ def test_classify_only_appends_does_not_mutate_existing_leads() -> None:
     assert existing.advice == "建议调证"
     # 只新增（>= 原数量）。
     assert len(report.leads) >= before_count
+
+
+def test_classify_attributes_each_hit_to_actual_contributing_source() -> None:
+    """Finding 8: per-hit attribution separates Hermes, Flutter/native, and direct evidence."""
+    from fxapk.core.models import (
+        ADVICE_INVESTIGATE,
+        ADVICE_REVIEW,
+        DOWNGRADE_EVIDENCE_SCOPE,
+        Confidence,
+        EvidenceScope,
+        Finding,
+        Severity,
+        has_case_evidence,
+    )
+
+    # Case A: unrelated Hermes cue ("CodePush") alongside Flutter loan signals must attribute
+    # every winning loan hit to derived-native (never derived-hermes).
+    flutter_loan = _blank_report(
+        hermes_analysis={"status": "ok", "feature_candidates": ["CodePush"]},
+        flutter_analysis={"status": "partial", "business_terms": ["个人借款额度"]},
+    )
+    flutter_loan.endpoints = [
+        Endpoint(
+            value="https://api.benign-bank.test/loan/apply",
+            kind="url",
+            evidences=[Evidence(source="derived-native", location="libapp.so", snippet="static")],
+        )
+    ]
+    classify_app(flutter_loan)
+    lead_a = _classify_lead(flutter_loan)
+    assert lead_a is not None
+    assert lead_a.advice == ADVICE_REVIEW
+    assert lead_a.confidence is Confidence.LOW
+    assert DOWNGRADE_EVIDENCE_SCOPE in lead_a.downgrades
+    assert has_case_evidence(lead_a.source_refs) is False
+    assert lead_a.source_refs
+    assert {ref.source for ref in lead_a.source_refs} == {"derived-native"}
+
+    # Case B: direct evidence already passes threshold (>= 3.0), while an extra hit comes ONLY
+    # from derived-hermes -> direct hits keep analysis-derived, extra hit stays derived-hermes.
+    direct_plus_hermes = _blank_report(
+        permissions=["android.permission.READ_CONTACTS", "android.permission.READ_SMS"],
+        dangerous_matched=["READ_CONTACTS", "READ_SMS"],
+    )
+    direct_plus_hermes.endpoints = [
+        Endpoint(
+            value="https://api.extra-hermes.test/loan/apply",
+            kind="url",
+            evidences=[Evidence(source="derived-hermes", location="hermes:assets/index.android.bundle")],
+        )
+    ]
+    classify_app(direct_plus_hermes)
+    lead_b = _classify_lead(direct_plus_hermes)
+    assert lead_b is not None
+    assert lead_b.advice == ADVICE_INVESTIGATE
+    assert has_case_evidence(lead_b.source_refs) is True
+    by_snippet = {ref.snippet: ref for ref in lead_b.source_refs}
+    hermes_ref = next(ref for snippet, ref in by_snippet.items() if "/loan" in snippet)
+    assert hermes_ref.source == "derived-hermes"
+    direct_refs = [ref for snippet, ref in by_snippet.items() if "/loan" not in snippet]
+    assert direct_refs and all(
+        ref.source == "analysis-derived" and ref.scope is EvidenceScope.CASE_EVIDENCE
+        for ref in direct_refs
+    )
+
+    # Case C: sub-threshold direct hit (1.5) + derived-hermes hit (2.0) -> quarantined,
+    # has_case_evidence(lead.source_refs) stays False while preserving per-hit sources.
+    mixed_sub = _blank_report()
+    mixed_sub.findings = [
+        Finding(id="F1", title="彩票活动", severity=Severity.INFO, category="text", description="彩票说明")
+    ]
+    mixed_sub.endpoints = [
+        Endpoint(
+            value="https://api.hermes-only.test/bet/draw",
+            kind="url",
+            evidences=[Evidence(source="derived-hermes", location="hermes:assets/index.android.bundle")],
+        )
+    ]
+    classify_app(mixed_sub)
+    lead_c = _classify_lead(mixed_sub)
+    assert lead_c is not None
+    assert lead_c.advice == ADVICE_REVIEW
+    assert lead_c.confidence is Confidence.LOW
+    assert DOWNGRADE_EVIDENCE_SCOPE in lead_c.downgrades
+    assert has_case_evidence(lead_c.source_refs) is False
+    assert any(ref.source == "derived-hermes" for ref in lead_c.source_refs)
+    assert any(
+        ref.source == "analysis-derived" and ref.scope is EvidenceScope.BATCH_REFERENCE
+        for ref in lead_c.source_refs
+    )
+
+
+def test_classify_derived_only_metadata_digest_and_corpus_qualification() -> None:
+    """Finding 5: derived-only classification carries review-only qualification into meta, digest, and corpus."""
+    from fxapk.core import corpus
+    from fxapk.report import digest as digest_mod
+    from fxapk.report import json as report_json
+
+    hermes_only = _blank_report(
+        hermes_analysis={"status": "ok", "feature_candidates": ["彩票下注"]},
+    )
+    hermes_only.endpoints = [
+        Endpoint(
+            value="https://api.benign-game.test/bet/draw",
+            kind="url",
+            evidences=[Evidence(source="derived-hermes", location="hermes:assets/index.android.bundle")],
+        )
+    ]
+    classify_app(hermes_only)
+    cls = hermes_only.meta["app_classification"]
+    assert cls["type"] == "赌博"
+    assert cls["advisory_only"] is True
+    assert cls["derived_only"] is True
+    assert cls["qualification"] == "review_only"
+    assert cls["direct_score"] == 0.0
+    assert cls["evidence_sources"] == ["derived-hermes"]
+    assert cls["note"]
+    assert cls["signals"] and all(
+        row.get("derived") is True and row.get("provenance") == "derived-hermes"
+        for row in cls["signals"]
+    )
+
+    serialized = report_json.to_dict(hermes_only)
+    dig = digest_mod.build_digest(serialized)
+    assert dig["app_classification"]["advisory_only"] is True
+    assert dig["app_classification"]["derived_only"] is True
+    assert dig["app_classification"]["qualification"] == "review_only"
+    assert dig["app_classification"]["evidence_sources"] == ["derived-hermes"]
+
+    entry = corpus.manifest_entry(serialized)
+    assert entry["app_type"] == "未定"
+    assert entry["app_score"] == 0.0
+
+    # Positive control: direct-supported classification keeps its corpus app_type and omits derived_only.
+    direct_report = _blank_report(
+        permissions=["android.permission.READ_CONTACTS", "android.permission.READ_SMS"],
+        dangerous_matched=["READ_CONTACTS", "READ_SMS"],
+    )
+    direct_report.endpoints = [
+        Endpoint(
+            value="https://api.direct-loan.test/loan/apply",
+            kind="url",
+            evidences=[Evidence(source="dex", location="Lcom/example/Api;")],
+        )
+    ]
+    classify_app(direct_report)
+    direct_cls = direct_report.meta["app_classification"]
+    assert direct_cls["type"] == "贷款盘"
+    assert "derived_only" not in direct_cls
+    direct_entry = corpus.manifest_entry(report_json.to_dict(direct_report))
+    assert direct_entry["app_type"] == "贷款盘"
+    assert direct_entry["app_score"] == direct_cls["score"]
+
+
+def test_classify_preserves_qualifying_direct_winner_against_stronger_derived_rival() -> None:
+    """Finding 5: a stronger derived-only rival never displaces a qualifying direct classification."""
+    from fxapk.analyzers.classify import _LEAD_VALUE_PREFIX
+    from fxapk.core import corpus
+    from fxapk.core.models import (
+        ADVICE_INVESTIGATE,
+        ADVICE_REVIEW,
+        DOWNGRADE_EVIDENCE_SCOPE,
+        Confidence,
+        has_case_evidence,
+    )
+    from fxapk.report import json as report_json
+
+    report = _blank_report(
+        permissions=["android.permission.READ_CONTACTS", "android.permission.READ_SMS"],
+        dangerous_matched=["READ_CONTACTS", "READ_SMS"],
+        hermes_analysis={"status": "ok", "feature_candidates": ["彩票下注"]},
+    )
+    report.endpoints = [
+        Endpoint(
+            value="https://api.hermes-rival.test/bet/draw",
+            kind="url",
+            evidences=[Evidence(source="derived-hermes", location="hermes:assets/index.android.bundle")],
+        )
+    ]
+    classify_app(report)
+
+    cls = report.meta["app_classification"]
+    assert cls["type"] == "贷款盘"
+    assert cls["score"] >= 3.0
+    assert "derived_only" not in cls
+
+    rival = cls["derived_candidate"]
+    assert rival["type"] == "赌博"
+    assert rival["score"] >= 3.5
+    assert rival["direct_score"] == 0.0
+    assert rival["advisory_only"] is True
+    assert rival["derived_only"] is True
+    assert rival["qualification"] == "review_only"
+    assert rival["evidence_sources"] == ["derived-hermes"]
+    assert all(row["source"] == "derived-hermes" and row["derived"] is True for row in rival["signals"])
+
+    cls_leads = [
+        lead
+        for lead in report.leads
+        if lead.category == LeadCategory.CONFIG_KEY and _LEAD_VALUE_PREFIX in (lead.value or "")
+    ]
+    assert len(cls_leads) == 2
+    by_type = {lead.value.split("：", 1)[1]: lead for lead in cls_leads}
+    assert by_type["贷款盘"].advice == ADVICE_INVESTIGATE
+    assert has_case_evidence(by_type["贷款盘"].source_refs) is True
+    assert by_type["赌博"].advice == ADVICE_REVIEW
+    assert by_type["赌博"].confidence is Confidence.LOW
+    assert DOWNGRADE_EVIDENCE_SCOPE in by_type["赌博"].downgrades
+    assert has_case_evidence(by_type["赌博"].source_refs) is False
+
+    entry = corpus.manifest_entry(report_json.to_dict(report))
+    assert entry["app_type"] == "贷款盘"
+    assert entry["app_score"] == cls["score"]
+
+
+def test_classify_attributes_derived_signals_below_threshold() -> None:
+    """Finding 6: below-threshold derived cues carry derived provenance and zero direct_score in corpus."""
+    from fxapk.core import corpus
+    from fxapk.report import json as report_json
+
+    report = _blank_report(
+        hermes_analysis={"status": "ok", "feature_candidates": ["彩票下注"]},
+    )
+    classify_app(report)
+
+    cls = report.meta["app_classification"]
+    assert cls["type"] == "未定"
+    assert cls["score"] == 1.5
+    assert cls["direct_score"] == 0.0
+    assert cls["derived_only"] is True
+    assert cls["advisory_only"] is True
+    assert cls["qualification"] == "review_only"
+    assert cls["evidence_sources"] == ["derived-hermes"]
+    assert len(cls["signals"]) == 1
+    assert cls["signals"][0]["source"] == "derived-hermes"
+    assert cls["signals"][0]["derived"] is True
+    assert cls["signals"][0]["provenance"] == "derived-hermes"
+
+    entry = corpus.manifest_entry(report_json.to_dict(report))
+    assert entry["app_type"] == "未定"
+    assert entry["app_score"] == 0.0
+
+
+def test_classify_keeps_direct_ranking_and_corpus_score_when_two_rules_qualify_directly() -> None:
+    """P2-6: unverified derived cues never reverse qualifying direct ranking or inflate persisted corpus score."""
+    from fxapk.analyzers.classify import _LEAD_VALUE_PREFIX
+    from fxapk.core import corpus
+    from fxapk.core.models import (
+        ADVICE_INVESTIGATE,
+        ADVICE_REVIEW,
+        DOWNGRADE_EVIDENCE_SCOPE,
+        Confidence,
+        Finding,
+        Severity,
+        has_case_evidence,
+    )
+    from fxapk.report import json as report_json
+
+    # Direct gambling = 3.5 (/bet path 2.0 + 彩票 text 1.5), direct loan = 3.0 (READ_CONTACTS + READ_SMS),
+    # while unverified Hermes cue "借款" boosts combined loan to 4.5 > 3.5.
+    report = _blank_report(
+        permissions=["android.permission.READ_CONTACTS", "android.permission.READ_SMS"],
+        dangerous_matched=["READ_CONTACTS", "READ_SMS"],
+        hermes_analysis={"status": "ok", "feature_candidates": ["借款额度"]},
+    )
+    report.endpoints = [
+        Endpoint(
+            value="https://api.direct-bet.test/bet/place",
+            kind="url",
+            evidences=[Evidence(source="dex", location="Lcom/example/Bet;")],
+        )
+    ]
+    report.findings = [
+        Finding(id="B1", title="彩票大厅", severity=Severity.INFO, category="text", description="彩票下注")
+    ]
+    classify_app(report)
+
+    cls = report.meta["app_classification"]
+    assert cls["type"] == "赌博"
+    assert cls["score"] == 3.5
+    assert "derived_only" not in cls
+
+    rival = cls["derived_candidate"]
+    assert rival["type"] == "贷款盘"
+    assert rival["score"] == 4.5
+    assert rival["direct_score"] == 3.0
+    assert rival["advisory_only"] is True
+    assert rival["derived_only"] is False
+    assert rival["qualification"] == "review_only"
+    assert rival["evidence_sources"] == ["derived-hermes"]
+
+    cls_leads = [
+        lead
+        for lead in report.leads
+        if lead.category == LeadCategory.CONFIG_KEY and _LEAD_VALUE_PREFIX in (lead.value or "")
+    ]
+    assert len(cls_leads) == 2
+    by_type = {lead.value.split("：", 1)[1]: lead for lead in cls_leads}
+    assert by_type["赌博"].advice == ADVICE_INVESTIGATE
+    assert has_case_evidence(by_type["赌博"].source_refs) is True
+    assert by_type["贷款盘"].advice == ADVICE_REVIEW
+    assert by_type["贷款盘"].confidence is Confidence.LOW
+    assert DOWNGRADE_EVIDENCE_SCOPE in by_type["贷款盘"].downgrades
+    assert has_case_evidence(by_type["贷款盘"].source_refs) is False
+
+    entry = corpus.manifest_entry(report_json.to_dict(report))
+    assert entry["app_type"] == "赌博"
+    assert entry["app_score"] == 3.5
+
+    # Same-winner boost: direct loan=3.0 + Hermes /loan/apply (+2.0 -> 5.0) must still persist corpus app_score=3.0.
+    boosted = _blank_report(
+        permissions=["android.permission.READ_CONTACTS", "android.permission.READ_SMS"],
+        dangerous_matched=["READ_CONTACTS", "READ_SMS"],
+    )
+    boosted.endpoints = [
+        Endpoint(
+            value="https://api.hermes-loan.test/loan/apply",
+            kind="url",
+            evidences=[Evidence(source="derived-hermes", location="hermes:assets/index.android.bundle")],
+        )
+    ]
+    classify_app(boosted)
+    assert boosted.meta["app_classification"]["type"] == "贷款盘"
+    assert boosted.meta["app_classification"]["direct_score"] == 3.0
+    boosted_entry = corpus.manifest_entry(report_json.to_dict(boosted))
+    assert boosted_entry["app_type"] == "贷款盘"
+    assert boosted_entry["app_score"] == 3.0

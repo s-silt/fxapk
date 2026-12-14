@@ -226,7 +226,7 @@ def _resolve_package_name(apk_path: str) -> str:
     """load_apk 后取 ctx.package_name。androguard 解析失败由 load_apk 抛，调用方转 error。"""
     from fxapk.core.apk import load_apk
 
-    ctx = load_apk(apk_path, AnalysisConfig(online=False))
+    ctx = load_apk(apk_path, AnalysisConfig(online=False, hermes="off"))
     return ctx.package_name or ""
 
 
@@ -445,7 +445,7 @@ def _reanalyze(apk_path: str, extra_dex: list[str], out_dir: str) -> tuple[list[
     from fxapk.report import html as html_report
     from fxapk.report import json as json_report
 
-    config = AnalysisConfig(online=False, out_dir=out_dir)
+    config = AnalysisConfig(online=False, out_dir=out_dir, hermes="off")
     ctx = load_apk(apk_path, config, extra_dex=extra_dex)
     # ApkContext 运行期满足 AnalysisContext 协议；pyright 对 cached_property→property
     # 协议匹配有已知局限，显式忽略（见 cli.analyze 同处说明）。
