@@ -98,6 +98,16 @@ class _Rules:
     sender_whitelist: list[str] = field(default_factory=list)  # 正规短信发送 SDK 标识（FP 排除）
     evidence_to_obtain: list[str] = field(default_factory=list)
     where_to_request: str = _DEFAULT_WHERE
+    all_keywords: tuple[str, ...] = field(default=(), repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.all_keywords and self.keywords:
+            self.refresh_keyword_index()
+
+    def refresh_keyword_index(self) -> None:
+        self.all_keywords = tuple(
+            dict.fromkeys(kw for kr in self.keywords for kw in kr.keywords if kw)
+        )
 
 
 @dataclass
@@ -237,6 +247,12 @@ class SmsForwardingAnalyzer(BaseAnalyzer):
     ) -> None:
         """扫一段文本：中文关键词 / 转发目标手机号 / forward webhook URL。绝不抛。"""
         try:
+            all_keywords = rules.all_keywords
+            if not all_keywords and rules.keywords:
+                rules.refresh_keyword_index()
+                all_keywords = rules.all_keywords
+            if "://" not in text and not any(kw in text for kw in all_keywords):
+                return
             for clause in _positive_clauses(text):
                 for kw_rule in rules.keywords:
                     if any(kw and kw in clause for kw in kw_rule.keywords):
@@ -292,8 +308,16 @@ class SmsForwardingAnalyzer(BaseAnalyzer):
         if not rules.combos:
             return
         try:
-            receive_tokens = {token for combo in rules.combos for token in combo.receive_tokens}
-            strings = (clause for text in dex_strings for clause in _positive_clauses(text))
+            receive_tokens = {
+                token for combo in rules.combos for token in combo.receive_tokens if token
+            }
+            if not receive_tokens:
+                return
+            token_tuple = tuple(receive_tokens)
+            # present_tokens 为大小写敏感的词边界精确匹配，且 _positive_clauses 仅产出原文子串，
+            # 因此不含任何 receive_token 原文子串的字符串必不命中，可安全前置过滤。
+            candidates = (text for text in dex_strings if any(tok in text for tok in token_tuple))
+            strings = (clause for text in candidates for clause in _positive_clauses(text))
             present = present_tokens(receive_tokens, strings)
             if present:
                 findings.record(
@@ -383,17 +407,15 @@ class SmsForwardingAnalyzer(BaseAnalyzer):
                 logger.warning("[%s] 规则顶层应为 dict，实际 %s", self.name, type(data).__name__)
             return _Rules()
 
-        rules = _Rules(
+        return _Rules(
+            keywords=self._parse_keywords(data.get("keyword_patterns")),
+            combos=self._parse_combos(data.get("combo_patterns")),
             evidence_to_obtain=as_str_list(data.get("evidence_to_obtain")),
             where_to_request=str_or_empty(data.get("where_to_request")) or _DEFAULT_WHERE,
             sender_whitelist=as_str_list(data.get("sender_sdk_whitelist")),
             webhook_host_re=self._compile(data.get("webhook_host_regex"), "webhook_host_regex"),
             webhook_path_re=self._compile(data.get("webhook_path_regex"), "webhook_path_regex"),
         )
-
-        rules.keywords = self._parse_keywords(data.get("keyword_patterns"))
-        rules.combos = self._parse_combos(data.get("combo_patterns"))
-        return rules
 
     def _parse_keywords(self, raw: object) -> list[_KeywordRule]:
         if not isinstance(raw, list):

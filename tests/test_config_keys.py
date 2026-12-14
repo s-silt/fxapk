@@ -548,3 +548,85 @@ def test_deep_nested_uniapp_manifest_and_oversized_config_fail_closed(
         cursor = nxt
     assert ck_mod.ConfigKeysAnalyzer._detect_confusion(deep_dict) is False
     assert ck_mod.ConfigKeysAnalyzer._detect_confusion({"app-plus": {"confusion": {"x": True}}}) is True
+
+
+def test_arsc_scalar_and_xml_metadata_resolution_emits_zero_non_string_noise() -> None:
+    """ARSC @integer/@bool/@xml and hex/decimal IDs resolve in <meta-data>; @color falls back and _from_arsc_strings ignores non-strings."""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=["res/xml/synth_provider_paths.xml"],
+        key_strings=[
+            "retry_limit",
+            "neg_offset",
+            "hex_mask",
+            "GETUI_APPID",
+            "push_enabled",
+            "debug_enabled",
+            "provider_paths",
+            "accent_color",
+        ],
+        type_strings=["integer", "bool", "xml", "color"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x10, 5, 0),           # 0x7F010000 -> "5"
+                    (1, 0x10, 0xFFFFFFF9, 1),  # 0x7F010001 -> "-7"
+                    (2, 0x11, 0x2A, 2),        # 0x7F010002 -> "0x2a"
+                    # Unreferenced integer named like a vendor key must NOT leak via _from_arsc_strings
+                    (3, 0x10, 123456, 3),
+                ],
+            ),
+            _build_type_chunk(
+                type_id=2,
+                entries=[
+                    (4, 0x12, 1, 0),  # 0x7F020000 -> "true"
+                    (5, 0x12, 0, 1),  # 0x7F020001 -> "false"
+                ],
+            ),
+            _build_type_chunk(
+                type_id=3,
+                entries=[(6, 0x03, 0, 0)],  # 0x7F030000 -> "res/xml/synth_provider_paths.xml"
+            ),
+            _build_type_chunk(
+                type_id=4,
+                entries=[(7, 0x1C, 0xFF00AAFF, 0)],  # 0x7F040000 -> unsupported color
+            ),
+        ],
+    )
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.synthetic">\n'
+        "  <application>\n"
+        '    <meta-data android:name="SYNTH_RETRY" android:value="@integer/retry_limit"/>\n'
+        '    <meta-data android:name="SYNTH_NEG" android:value="@7F010001"/>\n'
+        f'    <meta-data android:name="SYNTH_HEX" android:resource="{0x7F010002}"/>\n'
+        '    <meta-data android:name="SYNTH_PUSH" android:value="@bool/push_enabled"/>\n'
+        '    <meta-data android:name="SYNTH_DEBUG" android:value="@bool/debug_enabled"/>\n'
+        '    <meta-data android:name="SYNTH_PATHS" android:resource="@xml/provider_paths"/>\n'
+        '    <meta-data android:name="SYNTH_COLOR" android:resource="@color/accent_color"/>\n'
+        '    <meta-data android:name="SYNTH_COLOR_ID" android:resource="@7F040000"/>\n'
+        "  </application>\n"
+        "</manifest>\n"
+    )
+    ctx = FakeContext(
+        package_name="com.example.synthetic",
+        manifest_xml=manifest,
+        files={"resources.arsc": raw_arsc},
+    )
+    result = _analyzer().analyze(ctx)
+    assert result.error is None
+    leads = _leads_by_value(result)
+
+    assert "SYNTH_RETRY=5" in leads
+    assert "SYNTH_NEG=-7" in leads
+    assert "SYNTH_HEX=0x2a" in leads
+    assert "SYNTH_PUSH=true" in leads
+    assert "SYNTH_DEBUG=false" in leads
+    assert "SYNTH_PATHS=res/xml/synth_provider_paths.xml" in leads
+    assert "SYNTH_COLOR=@资源引用" in leads
+    assert "SYNTH_COLOR_ID=@资源引用" in leads
+    # Unreferenced integer named GETUI_APPID must NOT be emitted by _from_arsc_strings.
+    assert "GETUI_APPID=123456" not in leads
+    assert all(not ref.location.startswith("resources.arsc:") for l in result.leads for ref in l.source_refs)

@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.analyzers._common import (
@@ -76,6 +76,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_sre_parse: Any = None
+try:
+    import re._parser as _sre_parse  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover — Python < 3.11 / future stdlib fallback
+    try:
+        import sre_parse as _sre_parse  # type: ignore[no-redef]
+    except ImportError:  # pragma: no cover
+        _sre_parse = None
+
 _RULES_NAME = "contacts"
 
 _DEFAULT_EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
@@ -114,6 +123,16 @@ class _ContactType:
     # Lead 分类：联系方式默认 CONTACT；IM 回传通道（telegram_bot/im_webhook）声明 channel
     # → 走 CHANNEL（value 用裸 token/webhook，不带类型前缀）。
     category: LeadCategory = LeadCategory.CONTACT
+    compiled_patterns: list[tuple[re.Pattern[str], int, tuple[str, ...]]] = field(
+        default_factory=list, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        if not self.compiled_patterns and self.patterns:
+            self.compiled_patterns = [
+                (rx, *_extract_required_literals(rx.pattern, rx.flags))
+                for rx in self.patterns
+            ]
 
 
 @dataclass
@@ -188,11 +207,11 @@ class ContactsAnalyzer(BaseAnalyzer):
         """
         corpus: list[tuple[str, str, str]] = []
 
-        # dex 字符串
+        # dex 字符串（location 置空，命中产 Evidence 时按需截断）
         _ok, dex_strings = _collect_dex_strings_shared(
             ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result
         )
-        corpus.extend(("dex", _truncate(s), s) for s in dex_strings)
+        corpus.extend(("dex", "", s) for s in dex_strings)
 
         # manifest
         try:
@@ -231,8 +250,18 @@ class ContactsAnalyzer(BaseAnalyzer):
     ) -> list[_ContactHit]:
         """对一个类型扫全语料，按线索值去重聚合证据。"""
         by_value: dict[str, _ContactHit] = {}
-        for rx in ctype.patterns:
+        compiled = ctype.compiled_patterns
+        if len(compiled) != len(ctype.patterns):
+            compiled = [
+                (rx, *_extract_required_literals(rx.pattern, rx.flags))
+                for rx in ctype.patterns
+            ]
+        for rx, min_len, req_lits in compiled:
             for source, location, text in corpus:
+                if min_len and len(text) < min_len:
+                    continue
+                if req_lits and not all(req in text for req in req_lits):
+                    continue
                 for m in rx.finditer(text):
                     value = _match_value(m)
                     if not value:
@@ -262,10 +291,11 @@ class ContactsAnalyzer(BaseAnalyzer):
                         )
                         by_value[value] = hit
                     if len(hit.evidences) < _MAX_EVIDENCES:
+                        loc = _truncate(text) if source == "dex" and not location else location
                         hit.evidences.append(
                             Evidence(
                                 source=source,
-                                location=location,
+                                location=loc,
                                 snippet=_snippet_around(text, m),
                             )
                         )
@@ -465,6 +495,72 @@ class ContactsAnalyzer(BaseAnalyzer):
 # ---------------------------------------------------------------------------
 # 模块级工具
 # ---------------------------------------------------------------------------
+
+
+def _extract_required_literals(
+    pattern: str, flags: int = re.IGNORECASE
+) -> tuple[int, tuple[str, ...]]:
+    """从正则 AST 无条件顶层序列提取必选最小长度与大小写无关 ASCII 字面量。
+
+    仅遍历顶层顺序节点及无条件 SUBPATTERN；遇到 BRANCH、min==0 重复、断言或任意
+    未知节点均截断缓冲并跳过，保证零假阴性（100% 保命中集合不变）。异常回退 ``(0, ())``。
+    """
+    if not pattern or _sre_parse is None:
+        return 0, ()
+    try:
+        parsed = _sre_parse.parse(pattern, flags)
+        min_width = int(parsed.getwidth()[0])
+        op_literal = _sre_parse.LITERAL
+        op_subpattern = _sre_parse.SUBPATTERN
+        repeat_ops = tuple(
+            op
+            for name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT")
+            if (op := getattr(_sre_parse, name, None)) is not None
+        )
+        literals: list[str] = []
+        buf: list[str] = []
+
+        def _flush() -> None:
+            if buf:
+                literals.append("".join(buf))
+                buf.clear()
+
+        def _walk(nodes: Any) -> None:
+            for op, av in nodes:
+                if op == op_literal:
+                    if isinstance(av, int) and 0 < av < 128:
+                        ch = chr(av)
+                        if ch.lower() == ch.upper():
+                            buf.append(ch)
+                            continue
+                    _flush()
+                elif op == op_subpattern:
+                    _walk(av[3])
+                elif op in repeat_ops:
+                    _flush()
+                    if av[0] >= 1:
+                        _walk(av[2])
+                        _flush()
+                else:
+                    _flush()
+
+        _walk(parsed)
+        _flush()
+        deduped = list(dict.fromkeys(literals))
+        required = tuple(
+            sorted(
+                (
+                    lit
+                    for lit in deduped
+                    if not any(lit != other and lit in other for other in deduped)
+                ),
+                key=len,
+                reverse=True,
+            )
+        )
+        return max(0, min_width), required
+    except Exception:
+        return 0, ()
 
 
 def _match_value(m: re.Match) -> str:

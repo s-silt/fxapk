@@ -14,7 +14,7 @@ import re
 import struct
 import weakref
 import xml.parsers.expat as expat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from fxapk.core.axml_stream import AxmlStreamError, BytesSliceStream, parse_axml_to_etree
@@ -58,6 +58,11 @@ RES_ENTRY_FLAG_COMPACT: int = 0x0008
 
 RES_TYPE_REFERENCE: int = 0x01
 RES_TYPE_STRING: int = 0x03
+RES_TYPE_INT_DEC: int = 0x10
+RES_TYPE_INT_HEX: int = 0x11
+RES_TYPE_INT_BOOLEAN: int = 0x12
+
+_SUPPORTED_SCALAR_TYPES: frozenset[str] = frozenset({"integer", "bool", "xml"})
 
 _NO_ENTRY_32: int = 0xFFFFFFFF
 _NO_ENTRY_16: int = 0xFFFF
@@ -66,7 +71,7 @@ _APP_RES_ID_MIN: int = 0x7F000000
 _APP_RES_ID_MAX: int = 0x7FFFFFFF
 
 _VALUES_DIR_RE = re.compile(r"^values(?:-[a-z0-9]+(?:\+[a-z0-9]+)*)*$")
-_AT_STRING_RE = re.compile(r"^@(?:\+)?string/([^\s/]+)$")
+_AT_TYPED_REF_RE = re.compile(r"^@(?:\+)?(string|integer|bool|xml)/([^\s/]+)$")
 _AT_HEX_ID_RE = re.compile(r"^@(?:0[xX])?([0-9a-fA-F]{8})$")
 _DEC_ID_RE = re.compile(r"^[0-9]{10}$")
 _XML_ASCII_WS = " \t\r\n"
@@ -74,46 +79,67 @@ _XML_ASCII_WS = " \t\r\n"
 
 @dataclass(frozen=True, slots=True)
 class ResourceStringTable:
-    """Resolved string resources from ``resources.arsc`` and ``res/values*/strings.xml``."""
+    """Resolved string & scalar resources from ``resources.arsc`` and ``res/values*/strings.xml``."""
 
     by_id: dict[int, tuple[str, str]]
     by_name: dict[str, str]
     entries: tuple[tuple[int, str, str], ...]
+    typed_by_id: dict[int, str] = field(default_factory=dict)
+    typed_by_key: dict[tuple[str, str], str] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
-        return not self.by_id and not self.by_name and not self.entries
+        return (
+            not self.by_id
+            and not self.by_name
+            and not self.entries
+            and not self.typed_by_id
+            and not self.typed_by_key
+        )
 
     def resolve_reference(self, raw_value: str) -> str | None:
-        """Resolve ``@string/<name>``, ``@7FXXXXXX``/``@0x7fxxxxxx``, or decimal app ID."""
+        """Resolve ``@(string|integer|bool|xml)/<name>``, ``@7FXXXXXX``/``@0x7fxxxxxx``, or decimal app ID."""
         if not isinstance(raw_value, str):
             return None
         cleaned = raw_value.strip()
         if not cleaned:
             return None
 
-        m_str = _AT_STRING_RE.fullmatch(cleaned)
-        if m_str is not None:
-            return self.by_name.get(m_str.group(1))
+        m_ref = _AT_TYPED_REF_RE.fullmatch(cleaned)
+        if m_ref is not None:
+            rtype, name = m_ref.group(1), m_ref.group(2)
+            if rtype == "string":
+                return self.by_name.get(name)
+            return self.typed_by_key.get((rtype, name))
 
         m_hex = _AT_HEX_ID_RE.fullmatch(cleaned)
         if m_hex is not None:
             rid = int(m_hex.group(1), 16)
             if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
                 hit = self.by_id.get(rid)
-                return hit[1] if hit is not None else None
+                if hit is not None:
+                    return hit[1]
+                return self.typed_by_id.get(rid)
             return None
 
         if _DEC_ID_RE.fullmatch(cleaned):
             rid = int(cleaned)
             if _APP_RES_ID_MIN <= rid <= _APP_RES_ID_MAX:
                 hit = self.by_id.get(rid)
-                return hit[1] if hit is not None else None
+                if hit is not None:
+                    return hit[1]
+                return self.typed_by_id.get(rid)
             return None
 
         return None
 
 
-EMPTY_RESOURCE_STRING_TABLE = ResourceStringTable(by_id={}, by_name={}, entries=())
+EMPTY_RESOURCE_STRING_TABLE = ResourceStringTable(
+    by_id={},
+    by_name={},
+    entries=(),
+    typed_by_id={},
+    typed_by_key={},
+)
 
 
 class _DecodeBudget:
@@ -266,6 +292,33 @@ def _config_priority(mv: memoryview, chunk_start: int, header_size: int) -> tupl
     return (has_locale, int(non_zero > 0), non_zero)
 
 
+def _format_typed_scalar(
+    type_low: str,
+    val_type: int,
+    val_data: int,
+    global_pool: _StringPoolView,
+) -> str | None:
+    """Format a scalar/xml ARSC value for ``integer``, ``bool``, or ``xml`` resources."""
+    if type_low == "integer":
+        if val_type == RES_TYPE_INT_DEC:
+            signed = val_data - 0x100000000 if val_data & 0x80000000 else val_data
+            return str(signed)
+        if val_type == RES_TYPE_INT_HEX:
+            return f"0x{val_data:x}"
+        return None
+    if type_low == "bool":
+        if val_type == RES_TYPE_INT_BOOLEAN:
+            return "true" if val_data != 0 else "false"
+        return None
+    if type_low == "xml":
+        if val_type == RES_TYPE_STRING:
+            xml_path = global_pool.get(val_data)
+            if xml_path and xml_path.strip() and "\x00" not in xml_path:
+                return xml_path
+        return None
+    return None
+
+
 def _parse_type_chunk(
     mv: memoryview,
     chunk_start: int,
@@ -278,13 +331,21 @@ def _parse_type_chunk(
     global_pool: _StringPoolView,
     best_by_id: dict[int, tuple[tuple[int, int, int], str, str]],
     alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]],
+    typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]],
+    typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]],
     scanned_entries: list[int],
 ) -> None:
     if header_size < 20 or chunk_size < header_size:
         return
     if scanned_entries[0] >= MAX_SCANNED_ENTRIES:
         return
-    if len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
+    if (
+        len(best_by_id)
+        + len(alias_by_id)
+        + len(typed_best_by_id)
+        + len(typed_alias_by_id)
+        >= MAX_STRING_ENTRIES
+    ):
         return
     type_id, flags, _reserved, entry_count, entries_start = struct.unpack_from(
         "<BBHII", mv, chunk_start + 8
@@ -294,10 +355,13 @@ def _parse_type_chunk(
     if entries_start < header_size or entries_start > chunk_size:
         return
 
-    # Resolve type name from package typeStrings pool; restrict to "string" type.
+    # Resolve type name from package typeStrings pool; restrict to string + supported scalar/xml.
     type_idx = type_id - 1 - type_id_offset if type_id > type_id_offset else type_id - 1
     type_name = type_pool.get(type_idx)
-    if type_name is None or type_name.lower() != "string":
+    if type_name is None:
+        return
+    type_low = type_name.lower()
+    if type_low != "string" and type_low not in _SUPPORTED_SCALAR_TYPES:
         return
 
     priority = _config_priority(mv, chunk_start, header_size)
@@ -314,7 +378,13 @@ def _parse_type_chunk(
     for i in range(capped_count):
         if global_pool._budget.exhausted or key_pool._budget.exhausted:
             break
-        if len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
+        if (
+            len(best_by_id)
+            + len(alias_by_id)
+            + len(typed_best_by_id)
+            + len(typed_alias_by_id)
+            >= MAX_STRING_ENTRIES
+        ):
             break
         if scanned_entries[0] >= MAX_SCANNED_ENTRIES:
             break
@@ -357,32 +427,84 @@ def _parse_type_chunk(
                 "<HBBI", mv, entry_pos + entry_size
             )
 
-        if val_type not in (RES_TYPE_STRING, RES_TYPE_REFERENCE):
+        res_id = ((pkg_id & 0xFF) << 24) | ((type_id & 0xFF) << 16) | (entry_idx & 0xFFFF)
+
+        if type_low == "string":
+            if val_type not in (RES_TYPE_STRING, RES_TYPE_REFERENCE):
+                continue
+
+            existing = best_by_id.get(res_id)
+            if existing is not None and priority >= existing[0]:
+                continue
+
+            key_name = key_pool.get(key_idx)
+            if not key_name:
+                continue
+
+            total_entries = (
+                len(best_by_id)
+                + len(alias_by_id)
+                + len(typed_best_by_id)
+                + len(typed_alias_by_id)
+            )
+            if val_type == RES_TYPE_STRING:
+                if res_id not in best_by_id and total_entries >= MAX_STRING_ENTRIES:
+                    break
+                str_val = global_pool.get(val_data)
+                if str_val is not None:
+                    best_by_id[res_id] = (priority, key_name, str_val)
+            elif val_type == RES_TYPE_REFERENCE and _APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX:
+                prev_alias = alias_by_id.get(res_id)
+                if prev_alias is None:
+                    if total_entries >= MAX_STRING_ENTRIES:
+                        break
+                    alias_by_id[res_id] = (priority, key_name, val_data)
+                elif priority < prev_alias[0]:
+                    alias_by_id[res_id] = (priority, key_name, val_data)
             continue
 
-        res_id = ((pkg_id & 0xFF) << 24) | ((type_id & 0xFF) << 16) | (entry_idx & 0xFFFF)
-        existing = best_by_id.get(res_id)
-        if existing is not None and priority >= existing[0]:
+        # Scalar / xml resource types ("integer", "bool", "xml")
+        if val_type == RES_TYPE_REFERENCE:
+            if not (_APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX):
+                continue
+        elif type_low == "integer":
+            if val_type not in (RES_TYPE_INT_DEC, RES_TYPE_INT_HEX):
+                continue
+        elif type_low == "bool":
+            if val_type != RES_TYPE_INT_BOOLEAN:
+                continue
+        elif type_low == "xml":
+            if val_type != RES_TYPE_STRING:
+                continue
+
+        existing_typed = typed_best_by_id.get(res_id)
+        if existing_typed is not None and priority >= existing_typed[0]:
             continue
 
         key_name = key_pool.get(key_idx)
         if not key_name:
             continue
 
-        if val_type == RES_TYPE_STRING:
-            if res_id not in best_by_id and len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
-                break
-            str_val = global_pool.get(val_data)
-            if str_val is not None:
-                best_by_id[res_id] = (priority, key_name, str_val)
-        elif val_type == RES_TYPE_REFERENCE and _APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX:
-            prev_alias = alias_by_id.get(res_id)
-            if prev_alias is None:
-                if len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
+        total_entries = (
+            len(best_by_id)
+            + len(alias_by_id)
+            + len(typed_best_by_id)
+            + len(typed_alias_by_id)
+        )
+        if val_type == RES_TYPE_REFERENCE:
+            prev_typed_alias = typed_alias_by_id.get(res_id)
+            if prev_typed_alias is None:
+                if total_entries >= MAX_STRING_ENTRIES:
                     break
-                alias_by_id[res_id] = (priority, key_name, val_data)
-            elif priority < prev_alias[0]:
-                alias_by_id[res_id] = (priority, key_name, val_data)
+                typed_alias_by_id[res_id] = (priority, type_low, key_name, val_data)
+            elif priority < prev_typed_alias[0]:
+                typed_alias_by_id[res_id] = (priority, type_low, key_name, val_data)
+        else:
+            if res_id not in typed_best_by_id and total_entries >= MAX_STRING_ENTRIES:
+                break
+            formatted = _format_typed_scalar(type_low, val_type, val_data, global_pool)
+            if formatted is not None:
+                typed_best_by_id[res_id] = (priority, type_low, key_name, formatted)
 
 
 def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTable:
@@ -401,6 +523,8 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
         global_pool: _StringPoolView | None = None
         best_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = {}
         alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]] = {}
+        typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = {}
+        typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]] = {}
         scanned_entries: list[int] = [0]
 
         pos = fhdr_size
@@ -408,7 +532,13 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
         while pos + 8 <= limit and chunks < MAX_ARSC_CHUNKS:
             if (
                 scanned_entries[0] >= MAX_SCANNED_ENTRIES
-                or len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES
+                or (
+                    len(best_by_id)
+                    + len(alias_by_id)
+                    + len(typed_best_by_id)
+                    + len(typed_alias_by_id)
+                    >= MAX_STRING_ENTRIES
+                )
             ):
                 break
             chunks += 1
@@ -432,6 +562,8 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                     budget,
                     best_by_id,
                     alias_by_id,
+                    typed_best_by_id,
+                    typed_alias_by_id,
                     scanned_entries,
                 )
 
@@ -441,14 +573,14 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
         for _ in range(2):
             resolved_any = False
             for res_id, (prio, key_name, target_id) in list(alias_by_id.items()):
-                if len(best_by_id) >= MAX_STRING_ENTRIES:
-                    break
+                if target_id == res_id:
+                    continue
                 target = best_by_id.get(target_id)
                 if target is None:
                     continue
                 existing = best_by_id.get(res_id)
                 if existing is None:
-                    if len(best_by_id) >= MAX_STRING_ENTRIES:
+                    if len(best_by_id) + len(typed_best_by_id) >= MAX_STRING_ENTRIES:
                         break
                     best_by_id[res_id] = (prio, key_name, target[2])
                     resolved_any = True
@@ -458,7 +590,41 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
             if not resolved_any:
                 break
 
-        if not best_by_id:
+        # Resolve up to 2 hops of typed scalar/xml aliases (cycle-safe, same-type enforced;
+        # only xml aliases may fall back to non-empty, NUL-free string targets).
+        for _ in range(2):
+            resolved_any = False
+            for res_id, (prio, type_low, key_name, target_id) in list(typed_alias_by_id.items()):
+                if target_id == res_id:
+                    continue
+                typed_target = typed_best_by_id.get(target_id)
+                if typed_target is not None:
+                    if typed_target[1] != type_low:
+                        continue
+                    target_val = typed_target[3]
+                elif type_low == "xml":
+                    str_target = best_by_id.get(target_id)
+                    if str_target is None:
+                        continue
+                    cand_val = str_target[2]
+                    if not cand_val or not cand_val.strip() or "\x00" in cand_val:
+                        continue
+                    target_val = cand_val
+                else:
+                    continue
+                existing_typed = typed_best_by_id.get(res_id)
+                if existing_typed is None:
+                    if len(best_by_id) + len(typed_best_by_id) >= MAX_STRING_ENTRIES:
+                        break
+                    typed_best_by_id[res_id] = (prio, type_low, key_name, target_val)
+                    resolved_any = True
+                elif prio < existing_typed[0]:
+                    typed_best_by_id[res_id] = (prio, type_low, key_name, target_val)
+                    resolved_any = True
+            if not resolved_any:
+                break
+
+        if not best_by_id and not typed_best_by_id:
             return EMPTY_RESOURCE_STRING_TABLE
 
         by_id: dict[int, tuple[str, str]] = {}
@@ -473,10 +639,25 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
             if prev_prio is None or prio < prev_prio:
                 by_name[key_name] = val
                 by_name_prio[key_name] = prio
+
+        typed_by_id: dict[int, str] = {}
+        typed_by_key: dict[tuple[str, str], str] = {}
+        typed_key_prio: dict[tuple[str, str], tuple[int, int, int]] = {}
+        for res_id in sorted(typed_best_by_id):
+            prio, type_low, key_name, val = typed_best_by_id[res_id]
+            typed_by_id[res_id] = val
+            tkey = (type_low, key_name)
+            prev_tprio = typed_key_prio.get(tkey)
+            if prev_tprio is None or prio < prev_tprio:
+                typed_by_key[tkey] = val
+                typed_key_prio[tkey] = prio
+
         return ResourceStringTable(
             by_id=by_id,
             by_name=by_name,
             entries=tuple(entries_list),
+            typed_by_id=typed_by_id,
+            typed_by_key=typed_by_key,
         )
     except Exception:  # noqa: BLE001 — malformed ARSC must never crash analyzers
         logger.debug("[arsc_strings] 解析 resources.arsc 失败", exc_info=True)
@@ -494,6 +675,8 @@ def _parse_package_chunk(
     budget: _DecodeBudget,
     best_by_id: dict[int, tuple[tuple[int, int, int], str, str]],
     alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]],
+    typed_best_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]],
+    typed_alias_by_id: dict[int, tuple[tuple[int, int, int], str, str, int]],
     scanned_entries: list[int],
 ) -> None:
     if pkg_hdr_size < 284 or pkg_size < pkg_hdr_size:
@@ -517,7 +700,13 @@ def _parse_package_chunk(
     while pos + 8 <= pkg_end and chunks < MAX_ARSC_CHUNKS:
         if (
             scanned_entries[0] >= MAX_SCANNED_ENTRIES
-            or len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES
+            or (
+                len(best_by_id)
+                + len(alias_by_id)
+                + len(typed_best_by_id)
+                + len(typed_alias_by_id)
+                >= MAX_STRING_ENTRIES
+            )
         ):
             break
         chunks += 1
@@ -537,6 +726,8 @@ def _parse_package_chunk(
                 global_pool,
                 best_by_id,
                 alias_by_id,
+                typed_best_by_id,
+                typed_alias_by_id,
                 scanned_entries,
             )
         pos += csize
@@ -727,6 +918,8 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
         by_id = dict(arsc_table.by_id)
         by_name = dict(arsc_table.by_name)
         entries = arsc_table.entries
+        typed_by_id = dict(arsc_table.typed_by_id)
+        typed_by_key = dict(arsc_table.typed_by_key)
 
         if xml_paths:
             xml_total = 0
@@ -744,8 +937,14 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                         by_name[key_name] = val
 
         table = (
-            ResourceStringTable(by_id=by_id, by_name=by_name, entries=entries)
-            if (by_id or by_name or entries)
+            ResourceStringTable(
+                by_id=by_id,
+                by_name=by_name,
+                entries=entries,
+                typed_by_id=typed_by_id,
+                typed_by_key=typed_by_key,
+            )
+            if (by_id or by_name or entries or typed_by_id or typed_by_key)
             else EMPTY_RESOURCE_STRING_TABLE
         )
 

@@ -966,3 +966,49 @@ def test_read_cache_caches_none_miss() -> None:
     assert ctx.read_file("assets/missing.txt") is None
     # 只调一次 → None 被缓存。
     assert stub.calls == ["assets/missing.txt"]
+
+
+def test_hotloop_prefilter_parity_native_runs_and_text_channels() -> None:
+    """Bit-for-bit parity: prefilter skips dot/scheme-less runs while keeping all URL, domain, and IP hits."""
+    from tests.doc_addresses import DOC_BACKEND_IP, GLOBAL_FIXTURE_IP
+
+    native_blob = (
+        b"\x7fELF\x00SYMBOL_WITHOUT_DOT_OR_SCHEME_123456\x00"
+        b"ANOTHER_PLAIN_NATIVE_IDENTIFIER_ONLY\x00"
+        b"https://c2.example.test/beacon\x00"
+        b"HTTPS://UPPER.EXAMPLE.INVALID/v1\x00"
+        + f"ws://{DOC_BACKEND_IP}:9000/rt\x00".encode("ascii")
+        + b"host=bare.example.org\x00"
+        + f"ip={GLOBAL_FIXTURE_IP}\x00".encode("ascii")
+        + b"http://localhost/health\x00"
+    )
+    result = _analyze(
+        dex_strings=[
+            "plain_string_no_dot_no_scheme",
+            "just:colons:and/slashes/without/double",
+            "https://dex-api.example.test/sync",
+            f"bare={GLOBAL_FIXTURE_IP}",
+            "host=dex-bare.example.org",
+        ],
+        native_libs=["lib/arm64-v8a/libsynth.so"],
+        files={"lib/arm64-v8a/libsynth.so": native_blob},
+    )
+    assert result.error is None
+    eps = _by_value(result)
+
+    assert "https://c2.example.test/beacon" in eps
+    assert "c2.example.test" in eps
+    assert "HTTPS://UPPER.EXAMPLE.INVALID/v1" in eps
+    assert "upper.example.invalid" in eps
+    assert f"ws://{DOC_BACKEND_IP}:9000/rt" in eps
+    assert eps[f"ws://{DOC_BACKEND_IP}:9000/rt"].is_cleartext is True
+    assert DOC_BACKEND_IP in eps
+    assert "bare.example.org" in eps
+    assert GLOBAL_FIXTURE_IP in eps
+    assert "https://dex-api.example.test/sync" in eps
+    assert "dex-bare.example.org" in eps
+    assert "http://localhost/health" not in eps
+    # Verify byte locator offset preserved on native hit after byte-level prefilter.
+    native_ev = next(ev for ev in eps["https://c2.example.test/beacon"].evidences if ev.source == "native")
+    expected_off = native_blob.index(b"https://c2.example.test/beacon")
+    assert native_ev.locator.get("byte_offset") == expected_off

@@ -295,3 +295,51 @@ def test_formatting_does_not_end_an_educational_example_block() -> None:
     actual = "Security warning: never share a code.\n- Independent feature: message body preview."
     leads = _leads(_Ctx(dex=[actual]))
     assert len(leads) == 1 and leads[0].confidence is Confidence.MEDIUM
+
+
+def test_hotloop_prefilter_warning_suppression_and_direct_rules() -> None:
+    """Fast-exit prefilters preserve warning-clause suppression, case-sensitive token matching, and direct _Rules."""
+    from fxapk.analyzers.sms_forwarding import _Findings, _KeywordRule, _Rules
+
+    # 1. Warning clauses containing keywords or webhooks stay suppressed while independent sentences still match.
+    suppressed = _leads(
+        _Ctx(
+            dex=[
+                "plain string without any keyword or scheme",
+                "防骗提醒：切勿开启短信转发功能。示例：https://placeholder.example.test/bot123:INERT/sendMessage",
+                "Security warning: never forward SMS.\nExample: createFromPdu",
+                "createfrompdu",  # case-sensitive receive token must NOT match
+            ]
+        )
+    )
+    assert suppressed == []
+
+    independent = _leads(
+        _Ctx(
+            dex=[
+                "plain noise string",
+                "安全提醒：不要转发验证码。独立功能：将短信转发到远程端。",
+            ]
+        )
+    )
+    assert len(independent) == 1
+    assert independent[0].confidence is Confidence.HIGH
+
+    # 2. Directly constructed _Rules and post-init mutated .keywords work via all_keywords index.
+    analyzer = SmsForwardingAnalyzer()
+    direct_rules = _Rules(
+        keywords=[_KeywordRule(id="K1", title="合成转发规则", tier="high", keywords=["合成转发特征"])]
+    )
+    f1 = _Findings()
+    analyzer._scan_text("普通无关文本", "dex", "dex_strings", direct_rules, f1)
+    assert not f1.titles
+    analyzer._scan_text("包含合成转发特征的文本", "dex", "dex_strings", direct_rules, f1)
+    assert "合成转发规则" in f1.titles
+
+    mutated_rules = _Rules()
+    mutated_rules.keywords = [
+        _KeywordRule(id="K2", title="后置注入规则", tier="review", keywords=["后置转发词"])
+    ]
+    f2 = _Findings()
+    analyzer._scan_text("触发后置转发词", "dex", "dex_strings", mutated_rules, f2)
+    assert "后置注入规则" in f2.titles

@@ -436,3 +436,283 @@ def test_parse_resources_arsc_bounds_alias_by_id_and_total_scanned_entries(
     )
     scan_table = parse_resources_arsc(raw_scan_bomb)
     assert 0x7F030000 not in scan_table.by_id
+
+
+def test_parse_resources_arsc_resolves_integer_bool_xml_and_keeps_string_entries_clean() -> None:
+    global_strings = [
+        "SYNTH_STR_VALUE_1001",
+        "res/xml/synth_file_paths.xml",
+        "",
+    ]
+    key_strings = [
+        "synth_str_key",
+        "int_pos",
+        "int_zero",
+        "int_neg",
+        "int_min",
+        "int_hex",
+        "flag_on",
+        "flag_off",
+        "file_paths",
+        "empty_xml",
+        "primary_color",
+    ]
+    str_chunk = _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])
+    # Locale override appears before default config to verify default config wins for integers too.
+    int_locale_chunk = _build_type_chunk(
+        type_id=2,
+        config_locale=(b"zh", b"CN"),
+        entries=[(1, 0x10, 999, 0)],
+    )
+    int_default_chunk = _build_type_chunk(
+        type_id=2,
+        entries=[
+            (1, 0x10, 42, 0),          # positive int32 -> "42"
+            (2, 0x10, 0, 1),           # zero -> "0"
+            (3, 0x10, 0xFFFFFFFF, 2),  # signed int32 -1 -> "-1"
+            (4, 0x10, 0x80000000, 3),  # signed int32 min -> "-2147483648"
+            (5, 0x11, 0x1A2B, 4),      # hex int -> "0x1a2b"
+        ],
+    )
+    bool_chunk = _build_type_chunk(
+        type_id=3,
+        entries=[
+            (6, 0x12, 0xFFFFFFFF, 0),  # true
+            (7, 0x12, 0, 1),           # false
+        ],
+    )
+    xml_chunk = _build_type_chunk(
+        type_id=4,
+        entries=[
+            (8, 0x03, 1, 0),  # res/xml/synth_file_paths.xml
+            (9, 0x03, 2, 1),  # empty path ignored
+        ],
+    )
+    color_chunk = _build_type_chunk(
+        type_id=5,
+        entries=[(10, 0x1C, 0xFF112233, 0)],
+    )
+    raw = _build_arsc(
+        global_strings=global_strings,
+        key_strings=key_strings,
+        type_strings=["string", "integer", "bool", "xml", "color"],
+        type_chunks=[str_chunk, int_locale_chunk, int_default_chunk, bool_chunk, xml_chunk, color_chunk],
+    )
+
+    table = parse_resources_arsc(raw)
+    assert not table.is_empty()
+    # String-only structures remain strictly limited to R.string.* (zero scalar/xml noise).
+    assert list(table.by_id) == [0x7F010000]
+    assert table.by_name == {"synth_str_key": "SYNTH_STR_VALUE_1001"}
+    assert table.entries == ((0x7F010000, "synth_str_key", "SYNTH_STR_VALUE_1001"),)
+
+    # Named references
+    assert table.resolve_reference("@string/synth_str_key") == "SYNTH_STR_VALUE_1001"
+    assert table.resolve_reference("@integer/int_pos") == "42"
+    assert table.resolve_reference("@+integer/int_zero") == "0"
+    assert table.resolve_reference("@integer/int_neg") == "-1"
+    assert table.resolve_reference("@integer/int_min") == "-2147483648"
+    assert table.resolve_reference("@integer/int_hex") == "0x1a2b"
+    assert table.resolve_reference("@bool/flag_on") == "true"
+    assert table.resolve_reference("@bool/flag_off") == "false"
+    assert table.resolve_reference("@xml/file_paths") == "res/xml/synth_file_paths.xml"
+    assert table.resolve_reference("@xml/empty_xml") is None
+
+    # Hex and decimal ID resolution across typed entries
+    assert table.resolve_reference("@7F020002") == "-1"
+    assert table.resolve_reference("@0x7f020004") == "0x1a2b"
+    assert table.resolve_reference(str(0x7F030000)) == "true"
+    assert table.resolve_reference(str(0x7F040000)) == "res/xml/synth_file_paths.xml"
+
+    # Unsupported resource types remain unresolved
+    for unsupported in (
+        "@color/primary_color",
+        "@7F050000",
+        "@style/AppTheme",
+        "@drawable/ic_synth",
+        "@mipmap/ic_launcher",
+        "@layout/activity_main",
+    ):
+        assert table.resolve_reference(unsupported) is None
+
+
+def test_parse_resources_arsc_typed_two_hop_aliases_cycles_and_scalar_only_extract() -> None:
+    global_strings = ["SYNTH_CROSS_STR_VAL"]
+    key_strings = [
+        "str_target",
+        "int_hop2",
+        "int_hop1",
+        "int_base",
+        "cyc_a",
+        "cyc_b",
+        "cyc_self",
+        "xml_to_str",
+    ]
+    str_chunk = _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])
+    # int_hop2 (entry 0) -> int_hop1 (entry 1) -> int_base (entry 2) = 77;
+    # cyc_a (entry 3) <-> cyc_b (entry 4); cyc_self (entry 5) -> self.
+    int_chunk = _build_type_chunk(
+        type_id=2,
+        entries=[
+            (1, 0x01, 0x7F020001, 0),
+            (2, 0x01, 0x7F020002, 1),
+            (3, 0x10, 77, 2),
+            (4, 0x01, 0x7F020004, 3),
+            (5, 0x01, 0x7F020003, 4),
+            (6, 0x01, 0x7F020005, 5),
+        ],
+    )
+    xml_chunk = _build_type_chunk(
+        type_id=3,
+        entries=[(7, 0x01, 0x7F010000, 0)],
+    )
+    raw = _build_arsc(
+        global_strings=global_strings,
+        key_strings=key_strings,
+        type_strings=["string", "integer", "xml"],
+        type_chunks=[str_chunk, int_chunk, xml_chunk],
+    )
+    table = parse_resources_arsc(raw)
+    assert table.resolve_reference("@integer/int_base") == "77"
+    assert table.resolve_reference("@integer/int_hop1") == "77"
+    assert table.resolve_reference("@integer/int_hop2") == "77"
+    assert table.resolve_reference("@integer/cyc_a") is None
+    assert table.resolve_reference("@integer/cyc_b") is None
+    assert table.resolve_reference("@integer/cyc_self") is None
+    assert table.resolve_reference("@xml/xml_to_str") == "SYNTH_CROSS_STR_VAL"
+
+    # ARSC containing ONLY scalar entries (no string entries) stays non-empty through extract_resource_strings.
+    scalar_only_raw = _build_arsc(
+        global_strings=[],
+        key_strings=["only_int"],
+        type_strings=["integer"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x10, 123, 0)])],
+    )
+    ctx = FakeContext(files={"resources.arsc": scalar_only_raw})
+    extracted = extract_resource_strings(ctx)
+    assert not extracted.is_empty()
+    assert extracted.entries == ()
+    assert extracted.resolve_reference("@integer/only_int") == "123"
+
+
+def test_parse_resources_arsc_typed_shares_entry_and_scan_budgets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 12)
+    int_entries = [(i % 2, 0x10, i, i) for i in range(30)]
+    raw_cap = _build_arsc(
+        global_strings=["SYNTH_CAP_STR"],
+        key_strings=["k_a", "k_b"],
+        type_strings=["string", "integer"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)]),
+            _build_type_chunk(type_id=2, entries=int_entries),
+        ],
+    )
+    capped = parse_resources_arsc(raw_cap)
+    assert len(capped.by_id) + len(capped.typed_by_id) <= 12
+
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 100_000)
+    monkeypatch.setattr(arsc_strings, "MAX_SCANNED_ENTRIES", 40)
+    raw_scan = _build_arsc(
+        global_strings=[],
+        key_strings=["k_late"],
+        type_strings=["integer", "bool"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[None] * 100),
+            _build_type_chunk(type_id=2, entries=[(0, 0x12, 1, 0)]),
+        ],
+    )
+    scanned = parse_resources_arsc(raw_scan)
+    assert 0x7F020000 not in scanned.typed_by_id
+
+
+def test_parse_resources_arsc_same_type_alias_enforcement_and_xml_nul_rejection() -> None:
+    """Cross-type aliases fail closed (only xml may reference non-empty NUL-free strings) and NUL XML paths are rejected."""
+    global_strings = [
+        "res/xml/from_str.xml",
+        "res/xml/a.xml\x00evil",
+        "\x00",
+        "   ",
+    ]
+    key_strings = [
+        "str_ok_xml",
+        "str_nul_xml",
+        "str_ws",
+        "int_direct",
+        "int_ref_bool",
+        "int_ref_str",
+        "bool_direct",
+        "bool_ref_int",
+        "bool_ref_str",
+        "xml_ref_int",
+        "xml_ref_bool",
+        "xml_ref_str_ok",
+        "xml_ref_str_nul",
+        "xml_ref_str_ws",
+        "xml_direct_nul_only",
+        "xml_direct_nul_embedded",
+    ]
+    # type 1: string
+    str_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[
+            (0, 0x03, 0, 0),  # 0x7F010000 -> "res/xml/from_str.xml"
+            (1, 0x03, 1, 1),  # 0x7F010001 -> "res/xml/a.xml\x00evil"
+            (2, 0x03, 3, 2),  # 0x7F010002 -> "   "
+        ],
+    )
+    # type 2: integer
+    int_chunk = _build_type_chunk(
+        type_id=2,
+        entries=[
+            (3, 0x10, 99, 0),          # 0x7F020000 -> "99"
+            (4, 0x01, 0x7F030000, 1),  # int -> @bool/bool_direct (must NOT resolve)
+            (5, 0x01, 0x7F010000, 2),  # int -> @string/str_ok_xml (must NOT resolve)
+        ],
+    )
+    # type 3: bool
+    bool_chunk = _build_type_chunk(
+        type_id=3,
+        entries=[
+            (6, 0x12, 1, 0),           # 0x7F030000 -> "true"
+            (7, 0x01, 0x7F020000, 1),  # bool -> @integer/int_direct (must NOT resolve)
+            (8, 0x01, 0x7F010000, 2),  # bool -> @string/str_ok_xml (must NOT resolve)
+        ],
+    )
+    # type 4: xml
+    xml_chunk = _build_type_chunk(
+        type_id=4,
+        entries=[
+            (9, 0x01, 0x7F020000, 0),   # xml -> @integer/int_direct (must NOT resolve)
+            (10, 0x01, 0x7F030000, 1),  # xml -> @bool/bool_direct (must NOT resolve)
+            (11, 0x01, 0x7F010000, 2),  # xml -> @string/str_ok_xml (resolves)
+            (12, 0x01, 0x7F010001, 3),  # xml -> @string/str_nul_xml (must NOT resolve)
+            (13, 0x01, 0x7F010002, 4),  # xml -> @string/str_ws (must NOT resolve)
+            (14, 0x03, 2, 5),           # direct xml "\x00" (must NOT resolve)
+            (15, 0x03, 1, 6),           # direct xml "res/xml/a.xml\x00evil" (must NOT resolve)
+        ],
+    )
+    raw = _build_arsc(
+        global_strings=global_strings,
+        key_strings=key_strings,
+        type_strings=["string", "integer", "bool", "xml"],
+        type_chunks=[str_chunk, int_chunk, bool_chunk, xml_chunk],
+    )
+    table = parse_resources_arsc(raw)
+
+    assert table.resolve_reference("@integer/int_direct") == "99"
+    assert table.resolve_reference("@integer/int_ref_bool") is None
+    assert table.resolve_reference("@integer/int_ref_str") is None
+
+    assert table.resolve_reference("@bool/bool_direct") == "true"
+    assert table.resolve_reference("@bool/bool_ref_int") is None
+    assert table.resolve_reference("@bool/bool_ref_str") is None
+
+    assert table.resolve_reference("@xml/xml_ref_int") is None
+    assert table.resolve_reference("@xml/xml_ref_bool") is None
+    assert table.resolve_reference("@xml/xml_ref_str_ok") == "res/xml/from_str.xml"
+    assert table.resolve_reference("@xml/xml_ref_str_nul") is None
+    assert table.resolve_reference("@xml/xml_ref_str_ws") is None
+    assert table.resolve_reference("@xml/xml_direct_nul_only") is None
+    assert table.resolve_reference("@xml/xml_direct_nul_embedded") is None
