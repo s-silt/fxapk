@@ -49,10 +49,14 @@ MAX_HOST_CANDIDATES = 512
 MAX_URL_CANDIDATES = 256
 MAX_URL_LENGTH = 512
 MAX_FEATURE_CANDIDATES = 64
+MAX_FEATURE_LENGTH = 64
 MAX_COVERAGE_GAPS = 32
 DEFAULT_HERMES_TIMEOUT = 30
 _PRECHECK_DEADLINE_SECONDS = 5.0
 _READ_CHUNK_BYTES = 1 << 20
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_FORBIDDEN_FEATURE_CHARS = frozenset('<>{}[]"\';=\\|`@\r\n\t')
+_FORBIDDEN_URL_CHARS = frozenset("#|\\<>{}")
 _DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 
 _RN_BUNDLE = "assets/index.android.bundle"
@@ -448,22 +452,59 @@ def _resolve_rich_inspector() -> tuple[Callable[..., Any] | None, str]:
     return None, err or "hermes_inspector_missing"
 
 
+def _format_ip_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return f"::ffff:{addr.ipv4_mapped}"
+    return str(addr)
+
+
+def _is_sanitized_host(value: str) -> bool:
+    if not value or not value.isascii() or len(value) > 253 or any(ch.isspace() for ch in value):
+        return False
+    if any(ch in value for ch in ("://", "/", "\\", "?", "#", "@", "%")):
+        return False
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        if ":" in value or "." not in value or value != value.lower():
+            return False
+        labels = value.split(".")
+        if not all(_HOST_LABEL_RE.fullmatch(label) is not None for label in labels):
+            return False
+        tld = labels[-1]
+        return (tld.isalpha() and len(tld) >= 2) or (tld.startswith("xn--") and len(tld) > 4)
+    return value == _format_ip_address(addr)
+
+
+def _is_valid_feature_cue(value: object) -> bool:
+    if not isinstance(value, str) or not (2 <= len(value) <= MAX_FEATURE_LENGTH):
+        return False
+    if value != value.strip() or "://" in value:
+        return False
+    return not any(
+        ch in _FORBIDDEN_FEATURE_CHARS or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
+        for ch in value
+    )
+
+
 def _canonical_host(raw: str) -> str:
     cleaned = raw.lower().rstrip(".")
     try:
         addr = ipaddress.ip_address(cleaned)
     except ValueError:
         return cleaned
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return f"::ffff:{addr.ipv4_mapped}"
-    return str(addr)
+    return _format_ip_address(addr)
 
 
 def _is_safe_rich_url(value: object, expected_host: str) -> bool:
     if not isinstance(value, str) or not (1 <= len(value) <= MAX_URL_LENGTH):
         return False
-    if "#" in value or any(
-        ch.isspace() or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
+    if not value.startswith(("http://", "https://", "ws://", "wss://")):
+        return False
+    if any(
+        ch in _FORBIDDEN_URL_CHARS
+        or ch.isspace()
+        or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
         for ch in value
     ):
         return False
@@ -485,7 +526,8 @@ def _is_safe_rich_url(value: object, expected_host: str) -> bool:
         return False
     if parsed.hostname is None:
         return False
-    return _canonical_host(parsed.hostname) == expected_host
+    normalized = _canonical_host(parsed.hostname)
+    return _is_sanitized_host(normalized) and normalized == expected_host
 
 
 def _base_metadata(
@@ -667,14 +709,14 @@ def _validate_rich_result(raw: object) -> dict[str, Any] | None:
         or not 0 <= member_count <= MAX_APK_MEMBERS
         or not isinstance(hosts, list)
         or len(hosts) > MAX_HOST_CANDIDATES
-        or any(not isinstance(h, str) or not h for h in hosts)
+        or any(not isinstance(h, str) or not _is_sanitized_host(h) for h in hosts)
         or not isinstance(raw_host_candidates, list)
         or len(raw_host_candidates) > MAX_HOST_CANDIDATES
         or not isinstance(urls, list)
         or len(urls) > MAX_URL_CANDIDATES
         or not isinstance(features, list)
         or len(features) > MAX_FEATURE_CANDIDATES
-        or any(not isinstance(f, str) or not f for f in features)
+        or any(not _is_valid_feature_cue(f) for f in features)
     ):
         return None
     if status == "failed" and (
@@ -752,7 +794,7 @@ def _validate_rich_result(raw: object) -> dict[str, Any] | None:
         h, m = item.get("host"), item.get("member")
         if (
             not isinstance(h, str)
-            or not h
+            or not _is_sanitized_host(h)
             or not isinstance(m, str)
             or not _is_safe_member_name(m)
             or m not in ok_members

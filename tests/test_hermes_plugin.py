@@ -826,6 +826,17 @@ def test_plugin_rich_validator_rejects_spoofed_payloads(monkeypatch):
     ]
     assert plugin._is_sanitized_url("https://api.example.test/v1?q=\ud800", "api.example.test") is False
     assert plugin._is_sanitized_url("https://api.example.中国/v1", "api.example.中国") is False
+    # Red-team audit Finding 1: reject uppercase scheme (cleartext bypass) and forbidden boundary chars | \ < > { }.
+    for bad_url in (
+        "HTTP://api.example.test/v1",
+        "WS://api.example.test/v1",
+        "HTTPS://api.example.test/v1",
+        "https://api.example.test/v1?a=1|b=2",
+        "https://api.example.test/v1\\evil",
+        "https://api.example.test/v1/<tag>",
+        "https://api.example.test/v1/{id}",
+    ):
+        assert plugin._is_sanitized_url(bad_url, "api.example.test") is False
     for override in bad_overrides:
         res = plugin._validate_rich_child_payload(json.dumps(base | override))
         assert res["status"] == "failed"
@@ -1447,6 +1458,68 @@ def test_round5_pr_r2_preserves_verbatim_paths_queries_and_embedded_query_peelin
     assert urls["g.example.test"] == "https://g.example.test:8443/v1/item?a=1"
     assert urls["::ffff:198.51.100.9"] == "https://[::ffff:198.51.100.9]:8080/v1/mapped?k=1"
     assert "[redacted]" not in json.dumps(res)
+
+
+def test_pr_r2_redteam_query_glue_nested_userinfo_boilerplate_and_authority_continuations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR-R2 Red-Team Findings 2 & 4: pipe split, query scheme allowlist, nested userinfo, IPv4-mapped boilerplate, %0d/%0D, bare-auth continuation."""
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "plugins/fxapk-hermes/src"))
+    worker = importlib.import_module("fxapk_hermes.worker")
+    plugin = importlib.import_module("fxapk_hermes.plugin")
+
+    strings = (
+        # Pipe-separated URLs tokenize cleanly (matching Flutter aot_unicode.py).
+        ("https://pipe-a.example.test/v1?k=1|https://pipe-b.example.test/v2?m=2", False, False),
+        # Legitimate redirect query URL (clean key=https:// without @) passes; nested userinfo rejected!
+        ("https://redir-ok.example.test/login?a=1&next=https://target.example.test/ok", False, False),
+        ("https://redir-userinfo.example.test/login?next=https://user:pass@target.example.test/ok", False, False),
+        # Multi-URL glue in query (CJK prose punctuation, &, ), digit, ftp) must fail closed!
+        ("https://glue-cjk1.example.test/v1?x=1，https://evil.example.test/v2", True, False),
+        ("https://glue-cjk2.example.test/v1?x=1；https://evil.example.test/v2", True, False),
+        ("https://glue-cjk3.example.test/v1?x=1、https://evil.example.test/v2", True, False),
+        ("https://glue-cjk4.example.test/v1?x=1。https://evil.example.test/v2", True, False),
+        ("https://glue-amp.example.test/v1?x=1&https://evil.example.test/v2", False, False),
+        ("https://glue-paren.example.test/v1?x=(1)https://evil.example.test/v2", False, False),
+        ("https://glue-digit.example.test/v1?x=1https://evil.example.test/v2", False, False),
+        ("https://glue-ftp.example.test/v1?x=1,ftp://evil.example.test/v2", False, False),
+        # IPv4-mapped boilerplate hosts (dotted and hex form) must be blocked!
+        ("https://[::ffff:127.0.0.1]/admin", False, False),
+        ("https://[::ffff:7f00:1]/admin", False, False),
+        ("https://[::ffff:0.0.0.0]/zero", False, False),
+        ("https://[::ffff:10.0.2.2]/emu", False, False),
+        # Case-consistent control-byte %0d / %0D rejection!
+        ("https://ctrl-lower.example.test/v1?x=a%0db", False, False),
+        ("https://ctrl-upper.example.test/v1?x=a%0Db", False, False),
+        # Bare authority followed by \, ^, or control whitespace \x0b..\x85 rejected!
+        ("https://auth-bs.example.test\\user@real.example.test/v1", False, False),
+        ("https://auth-caret.example.test^user@real.example.test/v1", False, False),
+        ("https://auth-vt.example.test\x0buser@real.example.test/v1", False, False),
+        ("https://auth-ff.example.test\x0cuser@real.example.test/v1", False, False),
+        ("https://auth-nel.example.test\x85user@real.example.test/v1", True, False),
+    )
+    hbc = tmp_path / "r2_redteam_audit.hbc"
+    hbc.write_bytes(_build(version=90, strings=strings))
+    res = plugin._validate_rich_child_payload(json.dumps(worker.inspect_file_rich(str(hbc))))
+    assert res["status"] == "ok"
+    urls = {row["url"] for row in res["url_candidates"]}
+    assert urls == {
+        "https://pipe-a.example.test/v1?k=1",
+        "https://pipe-b.example.test/v2?m=2",
+        "https://redir-ok.example.test/login?a=1&next=https://target.example.test/ok",
+    }
+    assert set(res["endpoint_candidates"]) == {
+        "pipe-a.example.test",
+        "pipe-b.example.test",
+        "redir-ok.example.test",
+    }
+    assert worker._has_template_placeholder("a%0db") is True
+    assert worker._has_template_placeholder("a%0Db") is True
+    assert worker._has_template_placeholder("a%20b") is False
+    assert worker._is_boilerplate_host("::ffff:127.0.0.1") is True
+    assert worker._is_boilerplate_host("::ffff:0.0.0.0") is True
+    assert worker._is_boilerplate_host("::ffff:10.0.2.2") is True
+    assert worker._is_boilerplate_host("::ffff:198.51.100.9") is False
 
 
 def test_round5_legacy_inspect_rejects_apostrophe_userinfo_continuation(

@@ -22,21 +22,64 @@ _ADMITTED_PARTIAL_MODES = frozenset({"aot_static_only"})
 _ADMITTED_PARTIAL_OUTER_REASON = "toolchain_not_configured_aot_static_fallback"
 _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+_ASCII_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_VALID_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9]{1,59})$")
+_PRIVATE_HOST_EXACT = frozenset({"localhost", "localhost.localdomain", "home.arpa"})
+_PRIVATE_HOST_SUFFIXES = (".localhost", ".local", ".localdomain", ".lan", ".internal", ".home.arpa")
+_SYNTHETIC_TEST_IP_NETS = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("2001:db8::/32"),
+)
+_SDK_EXCLUDED_HOSTS = frozenset({
+    "dart.dev",
+    "flutter.dev",
+    "pub.dev",
+    "dartlang.org",  # leak-scan: allow Flutter 伴生主机过滤 Dart SDK 样板域
+    "w3.org",
+    "schemas.android.com",
+    "ns.adobe.com",  # leak-scan: allow Flutter 伴生主机过滤 Adobe XMP 命名空间域
+    "xml.org",  # leak-scan: allow Flutter 伴生主机过滤 XML 标准命名空间域
+    "unicode.org",  # leak-scan: allow Flutter 伴生主机过滤 Unicode ICU 样板域
+    "iana.org",
+    "skia.org",  # leak-scan: allow Flutter 伴生主机过滤 Skia 渲染引擎样板域
+    "chromium.org",  # leak-scan: allow Flutter 伴生主机过滤 Chromium 引擎样板域
+})
+_SDK_GITHUB_PREFIXES = ("/flutter", "/dart-lang")
 
 
 def _is_private_domain(host: str) -> bool:
-    if host == "home.arpa" or host.endswith(".home.arpa") or host.endswith(".localhost"):
+    if host in _PRIVATE_HOST_EXACT or host.endswith(_PRIVATE_HOST_SUFFIXES):
         return True
     return host_is_private(host)
 
 
+def _is_excluded_sdk_url(host: str, path: str) -> bool:
+    for sdk_host in _SDK_EXCLUDED_HOSTS:
+        if host == sdk_host or host.endswith("." + sdk_host):
+            return True
+    if host == "github.com":
+        low_path = path.lower()
+        for prefix in _SDK_GITHUB_PREFIXES:
+            if low_path == prefix or low_path.startswith(prefix + "/"):
+                return True
+    return False
+
+
+def _is_synthetic_test_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return any(addr in net for net in _SYNTHETIC_TEST_IP_NETS)
+
+
 def _extract_url_host_spec(url: str) -> tuple[str, str, bool] | None:
-    """Extract canonical ``(host, kind, is_private)`` from a validated static URL."""
+    """Extract canonical ``(host, kind, is_private)`` for public/synthetic companion endpoints."""
     try:
         parsed = urlsplit(url)
     except ValueError:
         return None
     if parsed.scheme.lower() not in {"http", "https", "ws", "wss"} or not parsed.netloc:
+        return None
+    if not parsed.netloc.isascii():
         return None
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return None
@@ -45,14 +88,23 @@ def _extract_url_host_spec(url: str) -> tuple[str, str, bool] | None:
     except ValueError:
         return None
     raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not raw_host:
+    if not raw_host or not raw_host.isascii():
         return None
     try:
         addr = ipaddress.ip_address(raw_host)
     except ValueError:
-        if not endpoint_value_matches_kind(raw_host, "domain") or "." not in raw_host:
+        if "." not in raw_host or not endpoint_value_matches_kind(raw_host, "domain"):
             return None
-        return raw_host, "domain", _is_private_domain(raw_host)
+        labels = raw_host.split(".")
+        if any(_ASCII_HOST_LABEL_RE.fullmatch(label) is None for label in labels):
+            return None
+        if _VALID_TLD_RE.fullmatch(labels[-1]) is None:
+            return None
+        if _is_private_domain(raw_host):
+            return None
+        if _is_excluded_sdk_url(raw_host, parsed.path):
+            return None
+        return raw_host, "domain", False
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         host = f"::ffff:{addr.ipv4_mapped}"
         check_addr: ipaddress.IPv4Address | ipaddress.IPv6Address = addr.ipv4_mapped
@@ -61,15 +113,18 @@ def _extract_url_host_spec(url: str) -> tuple[str, str, bool] | None:
         check_addr = addr
     if not endpoint_value_matches_kind(host, "ip"):
         return None
-    is_private = bool(
-        check_addr.is_private
+    if check_addr.is_multicast:
+        return None
+    if not _is_synthetic_test_ip(check_addr) and (
+        not check_addr.is_global
+        or check_addr.is_private
         or check_addr.is_loopback
         or check_addr.is_link_local
         or check_addr.is_unspecified
         or check_addr.is_reserved
-        or check_addr.is_multicast
-    )
-    return host, "ip", is_private
+    ):
+        return None
+    return host, "ip", False
 
 
 def _derive_companion_host_endpoints(

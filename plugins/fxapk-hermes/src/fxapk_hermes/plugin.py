@@ -63,6 +63,7 @@ _GAP_CODE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _FORBIDDEN_FEATURE_CHARS = frozenset('<>{}[]"\';=\\|`@\r\n\t')
+_FORBIDDEN_URL_CHARS = frozenset("#|\\<>{}")
 _DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 
 app = typer.Typer(help="Isolated offline Hermes bytecode inspection.")
@@ -134,8 +135,12 @@ def _is_safe_member_name(value: object) -> bool:
 def _is_sanitized_url(url: object, expected_host: str) -> bool:
     if not isinstance(url, str) or not (1 <= len(url) <= _MAX_URL_LENGTH):
         return False
-    if "#" in url or any(
-        ch.isspace() or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
+    if not url.startswith(("http://", "https://", "ws://", "wss://")):
+        return False
+    if any(
+        ch in _FORBIDDEN_URL_CHARS
+        or ch.isspace()
+        or unicodedata.category(ch) in _DISALLOWED_UNICODE_CATEGORIES
         for ch in url
     ):
         return False

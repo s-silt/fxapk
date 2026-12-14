@@ -2149,6 +2149,7 @@ def test_pr_r2_flutter_companion_domain_and_ip_leads_dedup_and_benign_zero_fp(
     companion_ips = {ep.value: ep for ep in report.endpoints if ep.kind == "ip"}
     assert set(companion_ips) == {"203.0.113.10", "198.51.100.20"}
     for ip_ep in companion_ips.values():
+        assert ip_ep.is_private is False
         assert has_case_evidence(ip_ep.evidences) is False
         assert evaluate_evidence(ip_ep.evidences[0], "passive_enrichment").state == "review"
 
@@ -2171,7 +2172,7 @@ def test_pr_r2_flutter_companion_domain_and_ip_leads_dedup_and_benign_zero_fp(
     assert ("IP", "203.0.113.10") in digest_lead_keys
     assert ("IP", "198.51.100.20") in digest_lead_keys
 
-    # Also verify IPv6 & IPv4-mapped IPv6 companion IP derivation in core helper.
+    # Also verify IPv6 & IPv4-mapped IPv6 companion IP derivation in core helper (RFC 3849 / RFC 5737 -> is_private=False).
     ipv6_companions = stage._derive_companion_host_endpoints(
         [
             Endpoint(
@@ -2187,9 +2188,83 @@ def test_pr_r2_flutter_companion_domain_and_ip_leads_dedup_and_benign_zero_fp(
         ],
         [],
     )
-    assert {(ep.kind, ep.value) for ep in ipv6_companions} == {
-        ("ip", "2001:db8::42"),
-        ("ip", "::ffff:198.51.100.9"),
+    assert {(ep.kind, ep.value, ep.is_private) for ep in ipv6_companions} == {
+        ("ip", "2001:db8::42", False),
+        ("ip", "::ffff:198.51.100.9", False),
+    }
+
+    # PR-R2 Red-Team Finding 3: Blutter ok-mode private/CGNAT/octal/numeric/SDK URLs MUST NOT emit companion Leads!
+    blutter_ev = Evidence(
+        source="derived-native",
+        location="flutter/cache/asm.dart:1",
+        snippet="https://synthetic.example.test",
+        provenance={"producer": "fxapk-flutter", "runtime_observed": False},
+        structure_status="parsed",
+        reference_status="static_literal",
+        reachability="unknown",
+    )
+    adversarial_blutter_urls = [
+        "http://127.0.0.1:8080/local",
+        "http://10.0.0.5/rfc1918",
+        "http://192.168.1.1/router",
+        "http://100.64.0.1/cgnat",
+        "http://[::ffff:127.0.0.1]/v6loop",
+        "http://[fd00::1]/ula",
+        "http://[fe80::1]/ll",
+        "http://224.0.0.1/mcast",  # leak-scan: allow RFC 5771 multicast IP rejection regression fixture
+        "http://[ff02::1]/mcast6",  # leak-scan: allow RFC 4291 multicast IPv6 rejection regression fixture
+        "https://0177.0.0.1/octal",
+        "https://1.2.3/short",
+        "https://foo_bar.123/badlabel",
+        "https://home.arpa/cfg",
+        "https://gw.home.arpa/cfg",
+        "https://router.lan/admin",
+        "https://api.example.internal/v1",
+        "https://docs.flutter.dev/ui",
+        "https://dart.dev/guides",
+        "https://pub.dev/packages/http",
+        "https://github.com/flutter/flutter",
+        "https://github.com/dart-lang/sdk",
+        "https://www.w3.org/1999/xhtml",
+        "https://schemas.android.com/apk/res/android",
+        "https://real-c2.example.test/v1/gate",
+        "http://203.0.113.77:9090/beacon",
+    ]
+
+    class _BlutterOkPlugin:
+        name = "flutter"
+
+        def run_static(self, request):
+            return {
+                "metadata": {
+                    "schema_version": "fxapk-flutter/1",
+                    "status": "ok",
+                    "runtime_observed": False,
+                    "source": {"apk_sha256": request["expected_apk_sha256"]},
+                },
+                "endpoints": [
+                    Endpoint(value=u, kind="url", evidences=[blutter_ev])
+                    for u in adversarial_blutter_urls
+                ],
+            }
+
+    _stub_pipeline(monkeypatch, _BlutterOkPlugin())
+    fake_ctx.sample_sha256 = "c" * 64
+    blutter_report = pipeline.run(
+        fake_ctx, AnalysisConfig(online=False, flutter="required", out_dir=str(tmp_path / "out-blutter-r2"))
+    )
+    blutter_companions = {
+        (ep.kind, ep.value, ep.is_private)
+        for ep in blutter_report.endpoints
+        if ep.kind in {"domain", "ip"}
+    }
+    assert blutter_companions == {
+        ("domain", "real-c2.example.test", False),
+        ("ip", "203.0.113.77", False),
+    }
+    assert {(ld.category, ld.value) for ld in blutter_report.leads} == {
+        (LeadCategory.DOMAIN, "real-c2.example.test"),
+        (LeadCategory.IP, "203.0.113.77"),
     }
 
     # Positive control: benign Flutter APK with only SDK boilerplate URLs emits 0 endpoints and 0 leads.

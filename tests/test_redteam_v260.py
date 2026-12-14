@@ -1730,7 +1730,8 @@ def test_b2_hermes_derived_source_isolation_blocks_enrichment_and_direct_evidenc
 def test_r2_hermes_full_url_query_guard_and_flutter_companion_isolation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """[PR-R2] Hermes query/Unicode hardening rejects templates/controls while preserving %XX & Unicode; Flutter companions stay isolated."""
+    """[PR-R2] Hermes query/Unicode/validator hardening & Flutter companion host filtering + isolation."""
+    from fxapk.core import hermes_analysis
     from fxapk.core.flutter_analysis import _derive_companion_host_endpoints
 
     _hbc, worker, plugin = _import_hermes(monkeypatch)
@@ -1741,6 +1742,20 @@ def test_r2_hermes_full_url_query_guard_and_flutter_companion_isolation(
             strings=(
                 ("https://ok.example.test/v1/search?q=%E4%B8%AD%E6%96%87&msg=hello%20a#frag", False, False),
                 ("https://ok.example.test/路径?关键词=充值", True, False),
+                ("https://pipe-1.example.test/a|https://pipe-2.example.test/b", False, False),
+                ("https://redir.example.test/go?next=https://target.example.test/ok", False, False),
+                ("https://bad-nested-userinfo.example.test/go?next=https://user:pass@target.example.test/ok", False, False),
+                ("https://bad-cjk-glue.example.test/v1?x=1，https://evil.example.test/v2", True, False),
+                ("https://bad-amp-glue.example.test/v1?x=1&https://evil.example.test/v2", False, False),
+                ("https://bad-paren-glue.example.test/v1?x=(1)https://evil.example.test/v2", False, False),
+                ("https://bad-digit-glue.example.test/v1?x=1https://evil.example.test/v2", False, False),
+                ("https://bad-ftp-glue.example.test/v1?x=1,ftp://evil.example.test/v2", False, False),
+                ("https://[::ffff:127.0.0.1]/mapped-loopback", False, False),
+                ("https://[::ffff:10.0.2.2]/mapped-emu", False, False),
+                ("https://bad-pct0d.example.test/v1?x=%0d", False, False),
+                ("https://bad-pct0D.example.test/v1?x=%0D", False, False),
+                ("https://bad-bs-auth.example.test\\user@real.example.test/v1", False, False),
+                ("https://bad-vt-auth.example.test\x0buser@real.example.test/v1", False, False),
                 ("https://bad-tmpl.example.test/v1?x=${secret}", False, False),
                 ("https://bad-mustache.example.test/v1?x={{id}}", False, False),
                 ("https://bad-angle.example.test/v1?x=<tag>", False, False),
@@ -1757,10 +1772,23 @@ def test_r2_hermes_full_url_query_guard_and_flutter_companion_isolation(
     assert urls == {
         "https://ok.example.test/v1/search?q=%E4%B8%AD%E6%96%87&msg=hello%20a",
         "https://ok.example.test/路径?关键词=充值",
+        "https://pipe-1.example.test/a",
+        "https://pipe-2.example.test/b",
+        "https://redir.example.test/go?next=https://target.example.test/ok",
     }
-    assert res["endpoint_candidates"] == ["ok.example.test"]
+    assert set(res["endpoint_candidates"]) == {
+        "ok.example.test",
+        "pipe-1.example.test",
+        "pipe-2.example.test",
+        "redir.example.test",
+    }
+    # Core vs plugin validator parity: uppercase scheme, unsanitized host, and dirty feature cues fail closed!
+    assert hermes_analysis._is_safe_rich_url("HTTP://ok.example.test/v1", "ok.example.test") is False
+    assert plugin._is_sanitized_url("HTTP://ok.example.test/v1", "ok.example.test") is False
+    assert hermes_analysis._is_sanitized_host("bad host!") is False
+    assert hermes_analysis._is_valid_feature_cue("<script>") is False
 
-    # Flutter companion endpoints keep derived-native isolation, 0 live enrichment, and review/LOW leads.
+    # Flutter companion endpoints reject private/CGNAT/octal/SDK hosts while keeping public/RFC5737 is_private=False & isolated.
     flutter_ev = Evidence(
         source="derived-native",
         location="lib/arm64-v8a/libapp.so@0x100#str0:latin1+c0",
@@ -1771,11 +1799,16 @@ def test_r2_hermes_full_url_query_guard_and_flutter_companion_isolation(
     flutter_urls = [
         Endpoint(value="https://api.redteam.test/v1/order?q=1", kind="url", evidences=[flutter_ev]),
         Endpoint(value="http://198.51.100.44:9000/push", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="http://100.64.0.1/cgnat", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="http://[::ffff:127.0.0.1]/loop", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="https://0177.0.0.1/octal", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="https://home.arpa/cfg", kind="url", evidences=[flutter_ev]),
+        Endpoint(value="https://flutter.dev/docs", kind="url", evidences=[flutter_ev]),
     ]
     companions = _derive_companion_host_endpoints(flutter_urls, [])
-    assert {(ep.kind, ep.value) for ep in companions} == {
-        ("domain", "api.redteam.test"),
-        ("ip", "198.51.100.44"),
+    assert {(ep.kind, ep.value, ep.is_private) for ep in companions} == {
+        ("domain", "api.redteam.test", False),
+        ("ip", "198.51.100.44", False),
     }
     assert _enrichment_targets(flutter_urls + companions) == []
     flutter_leads = build_endpoint_leads(companions, online=False)

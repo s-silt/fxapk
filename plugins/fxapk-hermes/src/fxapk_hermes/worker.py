@@ -43,11 +43,15 @@ _GAP_CODE_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _URL_CANDIDATE_RE = re.compile(r"(?i)(?<![A-Za-z0-9+_.-])https?://[^\s\"'<>`{}|\\^]+")
-_RICH_URL_CANDIDATE_RE = re.compile(r"(?i)(?<![A-Za-z0-9+_.-])(?:https?|wss?)://[^\s\"'`\\^]+")
+_RICH_URL_CANDIDATE_RE = re.compile(r"(?i)(?<![A-Za-z0-9+_.-])(?:https?|wss?)://[^\s\"'`|\\^]+")
 _TRAILING_PUNCT = ".,;:!?)"
 _RICH_TRAILING_PUNCT = ".,;:!?)]}'\""
 _AUTHORITY_CONT_CHARS = frozenset("._~-/@:!$&()*+=%")
-_GLUED_QUERY_SCHEME_RE = re.compile(r"(?i)[,;](?:https?|wss?)://")
+_FORBIDDEN_BARE_AUTH_FOLLOW = frozenset("\\^\x0b\x0c\x1c\x1d\x1e\x1f\x85")
+_ALLOWED_QUERY_SCHEME_PREFIX_RE = re.compile(
+    r"(?i)(?:^|[&;])[^&=/?#,;|，；、。]+=(?:https?|wss?)://$"
+)
+_NESTED_AUTH_DELIMS = ("/", "?", "#", "&", ";", ",", "，", "；", "、", "。")
 _STRUCTURAL_TEMPLATE_RE = re.compile(r"(?:\$\{|\{\{|\}\}|[{}<>]|\[object\b)", re.IGNORECASE)
 _PRINTF_PLACEHOLDER_RE = re.compile(
     r"%(?:\d+\$)?(?:[-+# 0]*\d*(?:\.\d+)?(?:hh?|ll?|z)?[sdiuoxXfFeEgGaAcp@])"
@@ -372,6 +376,8 @@ def _normalize_host(raw_host: str) -> str | None:
 def _is_boilerplate_host(host: str) -> bool:
     if host in _BOILERPLATE_HOSTS:
         return True
+    if host.startswith("::ffff:") and host[7:] in _BOILERPLATE_HOSTS:
+        return True
     return any(host.endswith("." + domain) for domain in _BOILERPLATE_HOSTS)
 
 
@@ -380,6 +386,10 @@ def _has_ambiguous_authority_continuation(text: str, raw_match: str, end: int) -
     if end >= len(text):
         return False
     next_ch = text[end]
+    rest_part = raw_match.split("://", 1)[1]
+    is_bare_authority = not any(sep in rest_part for sep in ("/", "?", "#"))
+    if is_bare_authority and next_ch in _FORBIDDEN_BARE_AUTH_FOLLOW:
+        return True
     if next_ch == "\t":
         after_tab = text[end:].lstrip("\t")
         tokens = after_tab.split(None, 1)
@@ -391,21 +401,19 @@ def _has_ambiguous_authority_continuation(text: str, raw_match: str, end: int) -
             ):
                 return True
         return False
-    if next_ch in ("'", '"', "`"):
-        rest_part = raw_match.split("://", 1)[1]
-        if not any(sep in rest_part for sep in ("/", "?", "#")):
-            after_q = text[end + 1 :]
-            if after_q:
-                if after_q[0].isalnum() or after_q[0] in _AUTHORITY_CONT_CHARS:
-                    return True
-                # Reject any userinfo continuation reaching '@' before hard delimiters.
-                cont_end = len(after_q)
-                for delim in (" ", "\t", "\r", "\n", '"', "`", "/", "?", "#", "://"):
-                    pos = after_q.find(delim)
-                    if pos != -1 and pos < cont_end:
-                        cont_end = pos
-                if "@" in after_q[:cont_end]:
-                    return True
+    if next_ch in ("'", '"', "`") and is_bare_authority:
+        after_q = text[end + 1 :]
+        if after_q:
+            if after_q[0].isalnum() or after_q[0] in _AUTHORITY_CONT_CHARS:
+                return True
+            # Reject any userinfo continuation reaching '@' before hard delimiters.
+            cont_end = len(after_q)
+            for delim in (" ", "\t", "\r", "\n", '"', "`", "/", "?", "#", "://"):
+                pos = after_q.find(delim)
+                if pos != -1 and pos < cont_end:
+                    cont_end = pos
+            if "@" in after_q[:cont_end]:
+                return True
     return False
 
 
@@ -445,7 +453,7 @@ def _extract_endpoint_candidates(strings: tuple[str, ...]) -> tuple[list[str], b
 
 
 def _has_template_placeholder(value: str) -> bool:
-    """Reject template expressions and printf placeholders while preserving valid %XX escapes."""
+    """Reject template expressions, control-byte %00..%1F escapes, and printf placeholders while preserving valid %XX (>= 0x20)."""
     if _STRUCTURAL_TEMPLATE_RE.search(value) is not None:
         return True
     idx = value.find("%")
@@ -453,14 +461,37 @@ def _has_template_placeholder(value: str) -> bool:
         hex_match = _HEX_BYTE_RE.match(value, idx)
         if hex_match is not None:
             byte_val = int(hex_match.group(1), 16)
-            # Reject zero-padded printf forms like %02d / %04x (control bytes 0x00..0x1f),
-            # while allowing valid RFC 3986 percent-encoded bytes (>= 0x20, e.g. %20, %D0, %F0).
-            if byte_val >= 0x20:
-                idx = value.find("%", idx + 3)
-                continue
+            # Reject control-byte hex forms (0x00..0x1f, making %0d/%0D case-consistent and
+            # blocking zero-padded printf forms like %02d / %08x / %10s), while allowing valid
+            # RFC 3986 percent-encoded bytes (>= 0x20, e.g. %20, %D0, %E4, %F0).
+            if byte_val < 0x20:
+                return True
+            idx = value.find("%", idx + 3)
+            continue
         if _PRINTF_PLACEHOLDER_RE.match(value, idx) is not None:
             return True
         idx = value.find("%", idx + 1)
+    return False
+
+
+def _has_disallowed_query_schemes(query: str) -> bool:
+    """Allow only clean key=<http|https|ws|wss>://host... query redirect params without glue or nested userinfo."""
+    if "://" not in query:
+        return False
+    pos = query.find("://")
+    while pos != -1:
+        if _ALLOWED_QUERY_SCHEME_PREFIX_RE.search(query[: pos + 3]) is None:
+            return True
+        auth_start = pos + 3
+        auth_end = len(query)
+        for delim in _NESTED_AUTH_DELIMS:
+            dpos = query.find(delim, auth_start)
+            if dpos != -1 and dpos < auth_end:
+                auth_end = dpos
+        nested_auth = query[auth_start:auth_end]
+        if not nested_auth or "@" in nested_auth:
+            return True
+        pos = query.find("://", pos + 3)
     return False
 
 
@@ -614,7 +645,7 @@ def _sanitize_rich_url(
         return None
     if parsed.scheme != scheme or not parsed.netloc:
         return None
-    if "://" in parsed.path or (parsed.query and _GLUED_QUERY_SCHEME_RE.search(parsed.query) is not None):
+    if "://" in parsed.path or (parsed.query and _has_disallowed_query_schemes(parsed.query)):
         return None
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return None
