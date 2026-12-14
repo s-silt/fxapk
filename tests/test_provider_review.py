@@ -379,3 +379,21 @@ def test_provider_review_surfaces_verified_operator_but_hides_in_omit_and_reject
     assert icp_op["verified"] is False
     assert icp_op["verification_status"] == "candidate_requires_review"
     assert icp_op["candidate_entities"] == ["ICP OPERATOR CANARY"]
+
+    # Forged / incomplete / zero-hash / placeholder / CDN operator evidence must be rejected!
+    for bad_ev in (
+        {"name": "FORGED NO CLAIMS", "source": "subpoena_return", "return_id": "ret-1", "source_sha256": "1" * 64},
+        {"name": "FORGED ZERO HASH", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "0" * 64, "claims_sha256": "2" * 64},
+        {"name": "FORGED DV CERT", "source": "tls_certificate_ov_ev", "cert_type": "DV", "certificate_sha256": "a" * 64},
+        {"name": "Unknown", "source": "icp_filing", "license_no": "京ICP备1号"},
+        {"name": "Cloudflare, Inc.", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "2" * 64},
+    ):
+        forged_target = target()
+        forged_target["actual_service_operator"] = {"status": "complete", "evidence": bad_ev}
+        forged_plan = build_provider_review_plan([forged_target], evidence_values="raw")
+        assert forged_plan["operator_identity_asserted"] is False
+        forged_op = next(r for r in forged_plan["targets"][0]["roles"] if r["role"] == "service_operator")
+        assert forged_op["verified"] is False
+        assert "candidate_entities" not in forged_op or not forged_op["candidate_entities"]

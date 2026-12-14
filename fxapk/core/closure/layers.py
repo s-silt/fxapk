@@ -731,7 +731,7 @@ def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
             # 父域自带的复核上下文仅作展示附在父 origin 上；不注入子 IP 证据、不改结论。
             from fxapk.core.origin_projection import project_origin_candidate_review
 
-            review = project_origin_candidate_review(dict(endpoint.enrichment))
+            review = project_origin_candidate_review(dict(endpoint.enrichment), endpoint_value=endpoint.value)
             if review is not None:
                 origin["candidate_review"] = review
     statuses = {str(layer.get("status")) for layer in layers.values()}

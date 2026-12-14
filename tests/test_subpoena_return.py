@@ -1436,3 +1436,279 @@ def test_evidenced_actionability_is_deterministic_and_not_ownership_likelihood(
     assert first["ownership_likelihood_scored"] is False
     assert first["operator_identity_asserted"] is False
     assert first["automatic_provider_contact"] is False
+
+
+def test_redteam_subpoena_chain_integrity_root_target_zero_hash_actionability_cross_target_and_full_layers(
+    tmp_path: Path,
+) -> None:
+    from fxapk.core.attribution import build_endpoint_attribution
+    from fxapk.core.closure import ClosureConfig, close_report
+    from fxapk.core.report_io import report_from_dict
+    from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
+
+    # Setup: valid 2-hop complete chain on edge.example.test -> 198.51.100.42.
+    base_path, _base_rep, base_raw = _write_baseline(tmp_path, closure_status="partial")
+    m1, _, _ = _write_return_bundle(tmp_path, base_raw, manifest_name="rt_m1.json")
+    h1_out = tmp_path / "rt_h1.json"
+    ingest_subpoena_return(base_path, m1, h1_out)
+    h1_raw = h1_out.read_bytes()
+    m2, _, _ = _write_return_bundle(
+        tmp_path,
+        h1_raw,
+        source_bytes=b"rt-hop2-bytes\n",
+        source_rel="returns/rt_hop2.txt",
+        manifest_name="rt_m2.json",
+        manifest_overrides={
+            "return_id": "ret-002",
+            "issuing_provider": "Amazon Web Services (AWS)",
+            "issuing_role": "hosting_provider",
+            "request_ref": "SUBP-RT-002",
+            "resolved_operator": {"name": "示例实名运营有限公司"},
+            "resolved_origin": {"kind": "ip", "value": "198.51.100.42", "hosting_provider": "AWS"},
+        },
+        provenance_overrides={
+            "parent_target_kind": "ip",
+            "parent_target_value": "198.51.100.42",
+            "chain_hop_index": 2,
+            "parent_return_id": "ret-001",
+            "parent_hop_id": "hop-1",
+            "custody_ref": "custody-rt-002",
+        },
+        hops=[],
+    )
+    h2_out = tmp_path / "rt_h2.json"
+    ingest_subpoena_return(h1_out, m2, h2_out)
+    h2_report = json.loads(h2_out.read_text(encoding="utf-8"))
+    assert h2_report["meta"]["closure"]["status"] == "complete"
+
+    # 3a. apply_subpoena_reassessment_gate fails closed when root_targets / report is omitted
+    # OR when hop-1 parent_target is NOT present in the loaded report!
+    gate_no_report = json.loads(json.dumps(h2_report["meta"]["closure"]))
+    apply_subpoena_reassessment_gate(json.loads(json.dumps(h2_report["meta"])), gate_no_report)
+    assert gate_no_report["status"] == "partial"
+    assert gate_no_report["subpoena_return_reassessment_required"] is True
+
+    foreign_report = json.loads(json.dumps(h2_report))
+    foreign_report["endpoints"] = [
+        {"kind": "domain", "value": "other-unrelated.example.test",
+         "evidences": [{"source": "dex", "location": "classes.dex", "scope": "case_evidence"}],
+         "enrichment": {}}
+    ]
+    foreign_closure = json.loads(json.dumps(foreign_report["meta"]["closure"]))
+    apply_subpoena_reassessment_gate(foreign_report["meta"], foreign_closure, report=foreign_report)
+    assert foreign_closure["status"] == "partial"
+    assert foreign_closure["subpoena_return_reassessment_required"] is True
+    assert project_subpoena_chain(foreign_report)["status"] == "unverified"
+
+    # 3b. All-zero dummy hashes fail closed in project_subpoena_chain!
+    for hash_field in ("source_sha256", "manifest_sha256", "report_sha256", "claims_sha256"):
+        zero_rep = json.loads(json.dumps(h2_report))
+        zero_rep["meta"][CHAIN_META_KEY]["returns"][0][hash_field] = "0" * 64
+        zero_proj = project_subpoena_chain(zero_rep)
+        assert zero_proj["status"] == "unverified", f"zero {hash_field} must fail closed"
+        assert zero_proj["review_only"] is True
+        assert zero_proj["chain_complete"] is False
+
+    zero_sample_rep = json.loads(json.dumps(h2_report))
+    zero_sample_rep["meta"]["sample_sha256"] = "0" * 64
+    for r in zero_sample_rep["meta"][CHAIN_META_KEY]["returns"]:
+        r["sample_sha256"] = "0" * 64
+    assert project_subpoena_chain(zero_sample_rep)["status"] == "unverified"
+
+    # 3c. Tampered persisted hop["evidenced_actionability"] is overwritten by deterministic re-derivation!
+    h1_tampered = json.loads(h1_raw.decode("utf-8"))
+    h1_tampered["meta"][CHAIN_META_KEY]["returns"][0]["hops"][0]["evidenced_actionability"] = {
+        "actionability": "actionable_draft_ready",
+        "operator_identity_asserted": True,
+        "automatic_provider_contact": True,
+        "ownership_likelihood_scored": True,
+    }
+    proj_tampered = project_subpoena_chain(h1_tampered)
+    assert proj_tampered["status"] == "pending_hops"
+    rederived_act = proj_tampered["returns"][0]["hops"][0]["evidenced_actionability"]
+    assert rederived_act["actionability"] == "review_required"
+    assert rederived_act["operator_identity_asserted"] is False
+    assert rederived_act["automatic_provider_contact"] is False
+    assert rederived_act["ownership_likelihood_scored"] is False
+
+    # 3d. Cross-target hijack: return for edge.example.test targeting unrelated victim-b.example.test
+    # via explicit target_kind/target_value MUST fail with REPORT_BINDING_FAILED and never mutate victim-b!
+    cross_rep = _synthetic_report(closure_status="partial")
+    cross_rep["endpoints"].append({
+        "kind": "domain",
+        "value": "victim-b.example.test",
+        "evidences": [{"source": "dex", "location": "classes.dex", "scope": "case_evidence"}],
+        "enrichment": {},
+    })
+    cross_raw = (json.dumps(cross_rep, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    cross_path = tmp_path / "cross_base.json"
+    cross_path.write_bytes(cross_raw)
+    for hijack_override in (
+        {"resolved_operator": {"name": "Hijack Operator", "target_kind": "domain", "target_value": "victim-b.example.test"}},
+        {"resolved_origin": {"kind": "ip", "value": "198.51.100.77", "target_kind": "domain", "target_value": "victim-b.example.test"}},
+    ):
+        hijack_m, _, _ = _write_return_bundle(
+            tmp_path,
+            cross_raw,
+            manifest_name="hijack.json",
+            manifest_overrides=hijack_override,
+            hops=[],
+        )
+        hijack_out = tmp_path / "hijack_out.json"
+        with pytest.raises(SubpoenaReturnError) as exc_hijack:
+            ingest_subpoena_return(cross_path, hijack_m, hijack_out)
+        assert exc_hijack.value.code is SubpoenaReturnErrorCode.REPORT_BINDING_FAILED
+        assert not hijack_out.exists()
+        # Even under fail_on_unverified=False, victim-b.example.test MUST remain untouched!
+        unv_rep, _ = apply_subpoena_return(
+            cross_rep,
+            cross_raw,
+            json.loads(hijack_m.read_text(encoding="utf-8")),
+            manifest_dir=hijack_m.parent,
+            fail_on_unverified=False,
+        )
+        victim_ep = next(ep for ep in unv_rep["endpoints"] if ep["value"] == "victim-b.example.test")
+        assert "subpoena_operator" not in victim_ep["enrichment"]
+        assert "origin" not in victim_ep["enrichment"]
+
+    # 3e. Premature promotion prevention (has_full_layers=False): single return with hops=[]
+    # introducing a brand-new unclosed backend IP via resolved_origin MUST NOT promote to complete!
+    single_m, _, _ = _write_return_bundle(
+        tmp_path,
+        base_raw,
+        manifest_name="single_unclosed_origin.json",
+        manifest_overrides={
+            "return_id": "ret-single-origin",
+            "resolved_origin": {"kind": "ip", "value": "203.0.113.88", "hosting_provider": "Example Cloud"},
+        },
+        hops=[],
+    )
+    single_out = tmp_path / "single_unclosed_out.json"
+    single_summary = ingest_subpoena_return(base_path, single_m, single_out)
+    assert single_summary["chain_complete"] is True
+    assert single_summary["closure_promoted"] is False
+    single_rep = json.loads(single_out.read_text(encoding="utf-8"))
+    assert single_rep["meta"]["closure"]["status"] == "partial"
+    assert any("203.0.113.88" in g for g in single_rep["meta"]["closure"]["gaps"])
+
+    # 6. Full-layer CDN report (has_full_layers=True, where layers.py sets origin.status=="complete")
+    # promotes cleanly from partial -> complete once the verified chain resolves origin & backend!
+    edge_ip_enr = {
+        "ip_rdap": {
+            "org": "Cloudflare, Inc.",
+            "netname": "CLOUDFLARENET",
+            "country": "US",
+            "handle": "NET-192-0-2-0",
+            "cidr": "192.0.2.0/24",
+        },
+        "ripestat_bgp": {
+            "origin_asn": 13335,
+            "asn_holder": "Cloudflare, Inc.",
+            "prefix": "192.0.2.0/24",
+            "upstreams": [174],
+        },
+        "asn": {"asn": "AS13335", "org": "Cloudflare, Inc.", "country": "US"},
+        "shodan": {"org": "Cloudflare, Inc.", "asn": "AS13335", "ports": [443]},
+        "source_status": {k: {"status": "hit"} for k in ("ip_rdap", "ripestat_bgp", "asn", "shodan")},
+    }
+    edge_ip_enr["attribution"] = build_endpoint_attribution("ip", "192.0.2.1", edge_ip_enr)
+    edge_ip_enr["attribution"]["ips"][0]["edge_provider"] = {
+        "name": "Cloudflare", "role": "reverse_proxy", "tier": "confirmed", "confidence": "high",
+    }
+    edge_ip_enr["attribution"]["ips"][0]["hosting_provider"] = {
+        "name": "Cloudflare, Inc.", "role": "cdn_edge", "facility": "SJC-Edge", "confidence": "high",
+    }
+    dom_enr: dict[str, Any] = {
+        "runtime": {
+            "observed": True,
+            "target_attributed": True,
+            "ips": ["192.0.2.1"],
+            "ports": [443],
+            "protocols": ["tcp"],
+            "capture_file": "capture.pcap",
+        },
+        "dns": {"ips": ["192.0.2.1"]},
+        "resolved_ip_enrichment": {"192.0.2.1": edge_ip_enr},
+        "source_status": {"dns": {"status": "hit"}},
+    }
+    dom_enr["attribution"] = build_endpoint_attribution("domain", "edge.example.test", dom_enr)
+    dom_enr["attribution"]["domain_edge_provider"] = {
+        "name": "Cloudflare", "role": "reverse_proxy", "tier": "confirmed", "confidence": "high",
+    }
+    full_rep = {
+        "schema_version": "1.3",
+        "package_name": "com.example.full",
+        "meta": {
+            "case_id": "CASE-SYNTH-001",
+            "sample_sha256": "a" * 64,
+            "tool_version": "2.2.1",
+            "ruleset_digest": "b" * 16,
+        },
+        "endpoints": [
+            {
+                "kind": "domain",
+                "value": "edge.example.test",
+                "is_suspicious": True,
+                "evidences": [{"source": "runtime", "location": "capture.pcap", "scope": "case_evidence"}],
+                "enrichment": dom_enr,
+            },
+        ],
+        "leads": [
+            {
+                "category": "DOMAIN",
+                "value": "edge.example.test",
+                "confidence": "HIGH",
+                "advice": "建议调证",
+                "base_advice": "建议调证",
+                "where_to_request": "Cloudflare",
+                "evidence_to_obtain": ["回源配置"],
+                "source_refs": [{"source": "runtime", "location": "capture.pcap", "scope": "case_evidence"}],
+            }
+        ],
+        "findings": [],
+        "analyzer_status": [],
+    }
+    typed_full = report_from_dict(full_rep)
+    full_closure = close_report(typed_full, ClosureConfig(online=False), enrichers=())
+    assert full_closure["status"] == "partial"
+    full_rep["meta"]["closure"] = full_closure
+    full_raw = (json.dumps(full_rep, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    full_base_path = tmp_path / "full_base.json"
+    full_base_path.write_bytes(full_raw)
+
+    fm1, _, _ = _write_return_bundle(tmp_path, full_raw, manifest_name="fm1.json")
+    fh1_out = tmp_path / "full_h1.json"
+    ingest_subpoena_return(full_base_path, fm1, fh1_out)
+    fh1_raw = fh1_out.read_bytes()
+    fm2, _, _ = _write_return_bundle(
+        tmp_path,
+        fh1_raw,
+        source_bytes=b"full-hop2-bytes\n",
+        source_rel="returns/full_hop2.txt",
+        manifest_name="fm2.json",
+        manifest_overrides={
+            "return_id": "ret-002",
+            "issuing_provider": "Example Hosting LLC",
+            "issuing_role": "hosting_provider",
+            "request_ref": "SUBP-FULL-002",
+            "resolved_operator": {"name": "示例全量闭环运营有限公司"},
+            "resolved_origin": {"kind": "ip", "value": "198.51.100.42", "hosting_provider": "Example Hosting LLC"},
+        },
+        provenance_overrides={
+            "parent_target_kind": "ip",
+            "parent_target_value": "198.51.100.42",
+            "chain_hop_index": 2,
+            "parent_return_id": "ret-001",
+            "parent_hop_id": "hop-1",
+            "custody_ref": "custody-full-002",
+        },
+        hops=[],
+    )
+    fh2_out = tmp_path / "full_h2.json"
+    fsum2 = ingest_subpoena_return(fh1_out, fm2, fh2_out)
+    assert fsum2["chain_complete"] is True
+    assert fsum2["closure_promoted"] is True
+    fh2_rep = json.loads(fh2_out.read_text(encoding="utf-8"))
+    assert fh2_rep["meta"]["closure"]["status"] == "complete"
+    edge_target_cl = next(t for t in fh2_rep["meta"]["closure"]["targets"] if t["value"] == "edge.example.test")
+    assert edge_target_cl["origin"]["status"] == "complete"

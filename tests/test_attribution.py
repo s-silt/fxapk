@@ -1266,3 +1266,80 @@ def test_service_operator_strictly_rejects_dv_placeholder_cdn_and_infra() -> Non
         "dns": {"cname": ["biz.example.test.edge.example.invalid"]},
     }
     assert A.resolve_service_operator(infra_only, host="biz.example.test")["name"] is None
+
+
+def test_validate_verified_service_operator_and_newer_dv_issuers() -> None:
+    # Shared validator accepts well-formed positive proofs for all 3 sources.
+    ok_sub = A.validate_verified_service_operator({
+        "name": "示例实名运营有限公司",
+        "source": "subpoena_return",
+        "confidence": "high",
+        "return_id": "ret-002",
+        "source_sha256": "1" * 64,
+        "claims_sha256": "2" * 64,
+    })
+    assert ok_sub is not None and ok_sub["name"] == "示例实名运营有限公司"
+
+    ok_tls = A.validate_verified_service_operator({
+        "name": "Acme EV Corp",
+        "source": "tls_certificate_ov_ev",
+        "cert_type": "EV",
+        "certificate_sha256": "a" * 64,
+    })
+    assert ok_tls is not None and ok_tls["confidence"] == A.CONF_HIGH
+
+    ok_icp = A.validate_verified_service_operator({
+        "name": "示例备案运营有限公司",
+        "source": "icp_filing",
+        "license_no": "浙ICP备2026000001号",
+    })
+    assert ok_icp is not None and ok_icp["confidence"] == A.CONF_MEDIUM
+
+    # Reject missing proof fields, all-zero hashes, DV cert_type, placeholders, and shared CDN orgs.
+    invalid_cases = [
+        {"name": "示例公司", "source": "subpoena_return", "return_id": "ret-1"},
+        {"name": "示例公司", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "0" * 64, "claims_sha256": "2" * 64},
+        {"name": "示例公司", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "0" * 64},
+        {"name": "Acme Corp", "source": "tls_certificate_ov_ev", "cert_type": "DV", "certificate_sha256": "a" * 64},
+        {"name": "Acme Corp", "source": "tls_certificate_ov_ev", "cert_type": "OV", "certificate_sha256": "0" * 64},
+        {"name": "示例公司", "source": "icp_filing", "license_no": ""},
+        {"name": "Unknown", "source": "icp_filing", "license_no": "京ICP备1号"},
+        {"name": "Cloudflare, Inc.", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "2" * 64},
+        {"name": "示例公司", "source": "rdap", "license_no": "京ICP备1号"},
+    ]
+    for bad in invalid_cases:
+        assert A.validate_verified_service_operator(bad) is None, f"must reject {bad!r}"
+
+    # Newer DV issuer CN prefixes (R12, R13, E7, E8, WE2, WR2) are rejected.
+    for dv_issuer, dv_cn in (
+        ("Let's Encrypt", "R12"),
+        ("Let's Encrypt", "R13"),
+        ("Let's Encrypt", "E7"),
+        ("Let's Encrypt", "E8"),
+        ("Google Trust Services", "WE2"),
+        ("Google Trust Services", "WR2"),
+    ):
+        _der, b64 = _build_test_cert_der(
+            cn="biz.example.test",
+            org="Should Be Ignored Corp",
+            issuer_org=dv_issuer,
+            issuer_cn=dv_cn,
+            country="US",
+            state="CA",
+        )
+        assert A.resolve_service_operator(
+            {"active_observation": [{"tls_verified": True, "certificate_der_base64": b64}]},
+            host="biz.example.test",
+        )["name"] is None, f"DV issuer {dv_cn!r} must be rejected"
+
+    # build_ip_attribution rejects forged service_operator lacking valid proof fields.
+    forged_attr = A.build_ip_attribution("198.51.100.7", {
+        "asn": 64500,
+        "org": "Example Cloud",
+        "service_operator": {"name": "Forged Without Proof", "source": "subpoena_return"},
+    })
+    assert forged_attr["service_operator"]["name"] is None
+    assert forged_attr["service_operator"]["source"] is None

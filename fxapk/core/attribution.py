@@ -631,8 +631,14 @@ _DV_ISSUER_SUBSTRINGS: tuple[str, ...] = (
     "dv tls",
 )
 _DV_ISSUER_EXACT_CN: frozenset[str] = frozenset({
-    "we1", "wr1", "e5", "e6", "r10", "r11", "r3", "e1", "gts ca 1p5",
+    "we1", "we2", "wr1", "wr2", "e1", "e5", "e6", "e7", "e8", "e9",
+    "r3", "r10", "r11", "r12", "r13", "r14", "gts ca 1p5",
 })
+_DV_ISSUER_CN_PREFIXES: tuple[str, ...] = (
+    "r10", "r11", "r12", "r13", "r14", "e5", "e6", "e7", "e8", "e9",
+    "we1", "we2", "wr1", "wr2",
+)
+_ZERO_SHA256 = "0" * 64
 _PLACEHOLDER_OPERATOR_NAMES: frozenset[str] = frozenset({
     "unknown", "n/a", "na", "none", "null", "default", "example",
     "example inc", "example inc.", "example corp", "example org",
@@ -653,15 +659,81 @@ def _valid_operator_name(value: object) -> str:
     return cleaned
 
 
+def _is_nonzero_sha256(value: object) -> bool:
+    return isinstance(value, str) and bool(_SHA256_HEX_RE.fullmatch(value)) and value.lower() != _ZERO_SHA256
+
+
 def _is_dv_issuer(issuer: Mapping[str, Any]) -> bool:
     org = _s(issuer.get("organization"))
     cn = _s(issuer.get("common_name"))
     if cn in _DV_ISSUER_EXACT_CN:
         return True
+    if any(cn.startswith(prefix + " ") or cn.startswith(prefix + "-") for prefix in _DV_ISSUER_CN_PREFIXES):
+        return True
     combined = f"{org} {cn}".strip()
     if not combined:
         return False
     return any(marker in combined for marker in _DV_ISSUER_SUBSTRINGS)
+
+
+def validate_verified_service_operator(evidence: object) -> dict[str, Any] | None:
+    """Shared strict validator for layer-5 ``service_operator`` across all views.
+
+    Rejects missing/forged proof fields, all-zero digests, placeholder names,
+    and shared CDN/platform organizations. Returns a normalized verified record
+    with ``closure_status`` (``complete`` for ``subpoena_return``, ``partial``
+    for ``tls_certificate_ov_ev`` / ``icp_filing``), or ``None``.
+    """
+    from fxapk.core.origin_check import is_shared_cdn_or_platform_org
+
+    if not isinstance(evidence, Mapping):
+        return None
+    source = str(evidence.get("source") or "").strip()
+    if source not in VERIFIED_OPERATOR_SOURCES:
+        return None
+    name = _valid_operator_name(evidence.get("name"))
+    if not name or is_shared_cdn_or_platform_org(name):
+        return None
+    if source == "subpoena_return":
+        return_id = str(evidence.get("return_id") or "").strip()
+        src_sha = str(evidence.get("source_sha256") or "").lower()
+        claims_sha = str(evidence.get("claims_sha256") or "").lower()
+        if not (return_id and _is_nonzero_sha256(src_sha) and _is_nonzero_sha256(claims_sha)):
+            return None
+        return _layer(
+            name=name,
+            source="subpoena_return",
+            confidence=CONF_HIGH,
+            closure_status="complete",
+            return_id=return_id,
+            source_sha256=src_sha,
+            claims_sha256=claims_sha,
+        )
+    if source == "tls_certificate_ov_ev":
+        cert_type = str(evidence.get("cert_type") or "").strip().upper()
+        cert_sha = str(evidence.get("certificate_sha256") or "").lower()
+        if cert_type not in {"OV", "EV"} or not _is_nonzero_sha256(cert_sha):
+            return None
+        return _layer(
+            name=name,
+            source="tls_certificate_ov_ev",
+            confidence=CONF_HIGH if cert_type == "EV" else CONF_MEDIUM,
+            closure_status="partial",
+            cert_type=cert_type,
+            certificate_sha256=cert_sha,
+        )
+    if source == "icp_filing":
+        license_no = str(evidence.get("license_no") or "").strip()
+        if not license_no:
+            return None
+        return _layer(
+            name=name,
+            source="icp_filing",
+            confidence=CONF_MEDIUM,
+            closure_status="partial",
+            license_no=license_no,
+        )
+    return None
 
 
 def _iter_tls_cert_records(enrichment: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -700,12 +772,16 @@ def _extract_ov_ev_cert_operator(
             continue
         parsed: dict[str, Any] = {}
         raw_b64 = rec.get("certificate_der_base64") or rec.get("der_base64")
+        declared_sha = str(rec.get("certificate_sha256") or "").lower()
         if isinstance(raw_b64, str) and raw_b64.strip():
             try:
                 der = base64.b64decode(raw_b64, validate=True)
                 parsed = parse_leaf_certificate_der(der)
             except (ValueError, TypeError) as exc:
                 logger.debug("[attribution] invalid certificate_der_base64 skipped: %s", type(exc).__name__)
+                continue
+            parsed_sha = str(parsed.get("certificate_sha256") or "").lower()
+            if declared_sha and parsed_sha and declared_sha != parsed_sha:
                 continue
         has_x509 = "certificate_subject" in parsed or "certificate_issuer" in parsed
         subject = (
@@ -750,7 +826,13 @@ def _extract_ov_ev_cert_operator(
         org_name = _valid_operator_name(subject.get("organization") or subject.get("O"))
         if not org_name:
             continue
-        if is_shared_cdn_or_platform_cert(subject_org=org_name, sans=sans):
+        if is_shared_cdn_or_platform_cert(
+            subject_org=org_name,
+            sans=sans,
+            edge_provider_observation=rec.get("edge_provider_observation")
+            if isinstance(rec.get("edge_provider_observation"), Mapping)
+            else None,
+        ):
             continue
 
         has_loc_state = bool(
@@ -768,6 +850,8 @@ def _extract_ov_ev_cert_operator(
         else:
             continue
 
+        if not _is_nonzero_sha256(cert_sha):
+            continue
         if rank > best_rank:
             best_rank = rank
             best = _layer(
@@ -775,7 +859,7 @@ def _extract_ov_ev_cert_operator(
                 source="tls_certificate_ov_ev",
                 confidence=conf,
                 cert_type=cert_type,
-                certificate_sha256=cert_sha if _SHA256_HEX_RE.fullmatch(cert_sha) else None,
+                certificate_sha256=cert_sha,
             )
     return best
 
@@ -798,27 +882,17 @@ def resolve_service_operator(
 
     # 1. Verified hash-bound subpoena return
     subpoena_op = enrichment.get("subpoena_operator")
-    if isinstance(subpoena_op, Mapping) and subpoena_op.get("verified") is True:
-        name = _valid_operator_name(subpoena_op.get("name"))
-        scope = subpoena_op.get("scope")
-        return_id = str(subpoena_op.get("return_id") or "").strip()
-        src_sha = str(subpoena_op.get("source_sha256") or "").lower()
-        claims_sha = str(subpoena_op.get("claims_sha256") or "").lower()
-        if (
-            name
-            and scope == "case_evidence"
-            and return_id
-            and _SHA256_HEX_RE.fullmatch(src_sha)
-            and _SHA256_HEX_RE.fullmatch(claims_sha)
-        ):
-            return _layer(
-                name=name,
-                source="subpoena_return",
-                confidence=CONF_HIGH,
-                return_id=return_id,
-                source_sha256=src_sha,
-                claims_sha256=claims_sha,
-            )
+    if (
+        isinstance(subpoena_op, Mapping)
+        and subpoena_op.get("verified") is True
+        and subpoena_op.get("scope") == "case_evidence"
+    ):
+        validated_sub = validate_verified_service_operator(
+            {**subpoena_op, "source": "subpoena_return"}
+        )
+        if validated_sub is not None:
+            validated_sub.pop("closure_status", None)
+            return validated_sub
 
     # 2. Verified OV/EV TLS leaf certificate Subject O
     cert_op = _extract_ov_ev_cert_operator(enrichment, host=host)
@@ -830,15 +904,16 @@ def resolve_service_operator(
     if icp and str(icp.get("status") or "").strip().lower() not in {
         "manual_required", "error", "failed", "no_record", "disabled",
     }:
-        subject = _valid_operator_name(icp.get("subject"))
-        license_no = str(icp.get("license_no") or "").strip()
-        if subject and license_no:
-            return _layer(
-                name=subject,
-                source="icp_filing",
-                confidence=CONF_MEDIUM,
-                license_no=license_no,
-            )
+        validated_icp = validate_verified_service_operator(
+            {
+                "name": icp.get("subject"),
+                "source": "icp_filing",
+                "license_no": icp.get("license_no"),
+            }
+        )
+        if validated_icp is not None:
+            validated_icp.pop("closure_status", None)
+            return validated_icp
 
     return _layer(name=None)
 
@@ -872,12 +947,10 @@ def build_ip_attribution(ip: str, signals: dict[str, Any]) -> dict[str, Any]:
                     "asn": origin.get("asn") if origin.get("asn") is not None else signals.get("asn")}
     edge = score_edge_provider(edge_signals)
     raw_op = signals.get("service_operator")
-    if (
-        isinstance(raw_op, dict)
-        and raw_op.get("name")
-        and raw_op.get("source") in VERIFIED_OPERATOR_SOURCES
-    ):
-        service_op = dict(raw_op)
+    validated_op = validate_verified_service_operator(raw_op)
+    if validated_op is not None:
+        validated_op.pop("closure_status", None)
+        service_op = validated_op
     else:
         service_op = _layer(name=None)
     return {

@@ -137,7 +137,9 @@ def observe_http(request: dict[str, Any], *, max_bytes: int, timeout: float) -> 
 
 def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
     from fxapk.core.origin_check import (
+        _candidate_edge_observation,
         _header_or_host_signals,
+        _verified_cert_fields,
         is_shared_cdn_or_platform_cert,
         san_matches_host,
     )
@@ -158,8 +160,13 @@ def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
     if check == "host-compare":
         if a.get("host_header") != b.get("host_header") and (a.get("body_sha256"), a.get("http_status")) != (b.get("body_sha256"), b.get("http_status")):
             result["outcome"] = "content_difference_observed"
-            result["origin_status"] = "candidate_matched"
-            result["matched_signals"] = ["host_compare_content_difference"]
+            cand_edge = _candidate_edge_observation(a) or _candidate_edge_observation(b)
+            if cand_edge is not None:
+                result["origin_status"] = "not_confirmed"
+                result["reasons"] = ["candidate_is_cdn_edge"]
+            else:
+                result["origin_status"] = "candidate_matched"
+                result["matched_signals"] = ["host_compare_content_difference"]
         else:
             result["outcome"] = "no_content_difference_observed"
     elif check == "resource" and all(
@@ -170,25 +177,49 @@ def compare_http(check: str, rows: list[dict]) -> dict[str, Any]:
         result["outcome"] = "resource_bytes_match" if body_match else "resource_bytes_differ"
         if not a.get("peer_ip") or not b.get("peer_ip") or a.get("peer_ip") == b.get("peer_ip"):
             return result
+        cand_edge = _candidate_edge_observation(b)
+        if cand_edge is not None:
+            result["origin_status"] = "not_confirmed"
+            result["reasons"] = ["candidate_is_cdn_edge"]
+            return result
         tls_signals: list[str] = []
-        if b.get("tls_verified") is True:
-            b_subj = b.get("certificate_subject")
-            b_org = b_subj.get("organization") if isinstance(b_subj, dict) else None
-            b_sans = b.get("certificate_san") or b.get("san") or ()
+        b_cert = _verified_cert_fields(b)
+        if b_cert is not None:
+            b_subj = b_cert.get("certificate_subject")
+            b_org = (
+                b_subj.get("organization")
+                or b_subj.get("organizationName")
+                or b_subj.get("O")
+                if isinstance(b_subj, dict)
+                else None
+            )
+            b_sans = b_cert.get("certificate_san") or ()
             b_sans_list = [str(s) for s in b_sans] if isinstance(b_sans, (list, tuple)) else []
             if not is_shared_cdn_or_platform_cert(
                 subject_org=b_org if isinstance(b_org, str) else None,
                 sans=b_sans_list,
-                edge_provider_observation=b.get("edge_provider_observation")
-                if isinstance(b.get("edge_provider_observation"), dict)
-                else None,
+                edge_provider_observation=cand_edge,
             ):
-                if (
-                    a.get("tls_verified") is True
-                    and a.get("certificate_sha256")
-                    and a.get("certificate_sha256") == b.get("certificate_sha256")
-                ):
-                    tls_signals.append("tls_cert_fingerprint_match")
+                a_cert = _verified_cert_fields(a)
+                a_sha = str(a_cert.get("certificate_sha256") or "").lower() if a_cert is not None else ""
+                b_sha = str(b_cert.get("certificate_sha256") or "").lower()
+                if a_cert is not None and a_sha and a_sha == b_sha:
+                    a_subj = a_cert.get("certificate_subject")
+                    a_org = (
+                        a_subj.get("organization")
+                        or a_subj.get("organizationName")
+                        or a_subj.get("O")
+                        if isinstance(a_subj, dict)
+                        else None
+                    )
+                    a_sans = a_cert.get("certificate_san") or ()
+                    a_sans_list = [str(s) for s in a_sans] if isinstance(a_sans, (list, tuple)) else []
+                    if not is_shared_cdn_or_platform_cert(
+                        subject_org=a_org if isinstance(a_org, str) else None,
+                        sans=a_sans_list,
+                        edge_provider_observation=_candidate_edge_observation(a),
+                    ):
+                        tls_signals.append("tls_cert_fingerprint_match")
                 if san_matches_host(str(a.get("sni") or a.get("host_header") or ""), b_sans_list):
                     tls_signals.append("tls_san_covers_reference_host")
         header_signals = _header_or_host_signals(a, b)

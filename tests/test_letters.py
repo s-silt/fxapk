@@ -993,6 +993,9 @@ def test_verified_service_operator_renders_in_letters_and_diagnostics() -> None:
         "name": "示例实名运营有限公司",
         "source": "subpoena_return",
         "confidence": "high",
+        "return_id": "ret-002",
+        "source_sha256": "1" * 64,
+        "claims_sha256": "2" * 64,
     }
     out = letters.build_letters(_report_with_attr("biz.example.test", [layer]))
     assert len(out) == 1
@@ -1001,7 +1004,8 @@ def test_verified_service_operator_renders_in_letters_and_diagnostics() -> None:
     assert "调证回执（哈希绑定核验）" in body
     assert "实际运营者：未知" not in body
 
-    # ip_chain_view also surfaces verified service_operator and falls back cleanly when unknown.
+    # ip_chain_view also surfaces verified service_operator and falls back cleanly when unknown
+    # or when forged/unproved/CDN operator dicts are supplied.
     view_known = letters.ip_chain_view(layer)
     assert view_known is not None
     assert "示例实名运营有限公司" in dict(view_known[1])["实际运营者"]
@@ -1009,7 +1013,22 @@ def test_verified_service_operator_renders_in_letters_and_diagnostics() -> None:
     assert view_unknown is not None
     assert dict(view_unknown[1])["实际运营者"] == letters.SERVICE_OPERATOR_ROW[1]
 
-    # diagnostics.py populates verified actual_service_operator and falls back to "unknown".
+    for bad_op in (
+        {"name": "未带证明公司", "source": "subpoena_return", "confidence": "high"},
+        {"name": "零哈希公司", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "0" * 64, "claims_sha256": "2" * 64},
+        {"name": "Cloudflare, Inc.", "source": "subpoena_return", "return_id": "ret-1",
+         "source_sha256": "1" * 64, "claims_sha256": "2" * 64},
+        {"name": "Unknown", "source": "icp_filing", "license_no": "京ICP备1号"},
+    ):
+        forged_layer = _five_layer("198.51.100.12", asn=64500, asn_org="Cloud", category="cloud")
+        forged_layer["service_operator"] = bad_op
+        forged_view = letters.ip_chain_view(forged_layer)
+        assert forged_view is not None
+        assert dict(forged_view[1])["实际运营者"] == letters.SERVICE_OPERATOR_ROW[1]
+
+    # diagnostics.py populates verified actual_service_operator and falls back to "unknown"
+    # (rejecting forged actual_service_operator lacking proof fields).
     ep_verified = Endpoint(
         value="biz.example.test",
         kind="domain",
@@ -1029,8 +1048,15 @@ def test_verified_service_operator_renders_in_letters_and_diagnostics() -> None:
         kind="ip",
         enrichment={"asn": {"asn": "AS64500", "org": "Example Hosting"}},
     )
-    closure = {"targets": [assemble_target_closure(ep_verified), assemble_target_closure(ep_infra)]}
+    forged_target = assemble_target_closure(ep_infra)
+    forged_target["value"] = "forged.example.test"
+    forged_target["actual_service_operator"] = {
+        "status": "complete",
+        "evidence": {"name": "Forged Operator LLC", "source": "subpoena_return"},
+    }
+    closure = {"targets": [assemble_target_closure(ep_verified), assemble_target_closure(ep_infra), forged_target]}
     diag = compact_request_targets(closure, redact=False)
     rows = {r["value"]: r for r in diag["request_targets"]}
     assert rows["biz.example.test"]["service_operator"] == "示例实名运营有限公司"
     assert rows["198.51.100.9"]["service_operator"] == "unknown"
+    assert rows["forged.example.test"]["service_operator"] == "unknown"

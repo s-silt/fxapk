@@ -155,20 +155,66 @@ def probe_tls(plan: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
 _ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
 
 
+def _signal_families(signals: Any) -> set[str]:
+    families: set[str] = set()
+    if not isinstance(signals, (list, tuple, set)):
+        return families
+    for raw in signals:
+        sig = str(raw or "")
+        if sig.startswith("body_"):
+            families.add("body")
+        elif sig.startswith("tls_"):
+            families.add("tls")
+        elif sig.startswith(("header_", "host_compare_")):
+            families.add("header_or_host")
+    return families
+
+
 def aggregate_origin_status(rows: list[dict[str, Any]]) -> str:
-    """Combine check-level origin statuses; corroborate distinct positive signals into confirmed."""
-    positive_checks = {
-        str(r.get("check") or "")
+    """Combine check-level origin statuses; require independent-IP ``resource`` for confirmed.
+
+    Same-IP checks (``tls`` + ``host-compare``) never verify an independent reference IP
+    vs candidate IP and cap at ``candidate_matched``. Any ``candidate_is_cdn_edge``
+    observation caps the overall result at ``not_confirmed``. Corroboration across
+    ``resource`` and another check requires at least two distinct signal families
+    (never double-counting TLS alone).
+    """
+    if any(
+        isinstance(r.get("reasons"), list) and "candidate_is_cdn_edge" in r["reasons"]
         for r in rows
-        if r.get("origin_status") in {"candidate_matched", "confirmed"}
-    }
-    if any(r.get("origin_status") == "confirmed" for r in rows):
+    ):
+        return "not_confirmed"
+    resource_rows = [r for r in rows if r.get("check") == "resource"]
+    if any(r.get("origin_status") == "confirmed" for r in resource_rows):
         return "confirmed"
-    if len(positive_checks) >= 2:
-        return "confirmed"
+    matched_resource_rows = [
+        r for r in resource_rows if r.get("origin_status") == "candidate_matched"
+    ]
+    if matched_resource_rows:
+        combined_families: set[str] = set()
+        for r in matched_resource_rows:
+            combined_families.update(_signal_families(r.get("matched_signals")))
+            if r.get("outcome") == "resource_bytes_match":
+                combined_families.add("body")
+        other_positive = False
+        for r in rows:
+            if r.get("check") == "resource":
+                continue
+            if r.get("origin_status") in {"candidate_matched", "confirmed"}:
+                other_positive = True
+                fams = _signal_families(r.get("matched_signals"))
+                if not fams and str(r.get("check") or "").startswith("tls"):
+                    fams.add("tls")
+                elif not fams and r.get("check") == "host-compare":
+                    fams.add("header_or_host")
+                combined_families.update(fams)
+        if other_positive and len(combined_families) >= 2:
+            return "confirmed"
     best = "not_confirmed"
     for row in rows:
         st = str(row.get("origin_status") or "not_confirmed")
+        if st == "confirmed" and row.get("check") != "resource":
+            st = "candidate_matched"
         if _ORIGIN_STATUS_RANK.get(st, 0) > _ORIGIN_STATUS_RANK.get(best, 0):
             best = st
     return best
@@ -217,7 +263,19 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
         files[f"{check}.json"] = _append_observation(result, plan["target"], row)
     overall_origin_status = aggregate_origin_status(executed_rows)
     if overall_origin_status == "confirmed":
-        peer_ip = next((r.get("peer_ip") for r in executed_rows if r.get("peer_ip")), None) or plan["target"]
+        peer_ip = next((r.get("peer_ip") for r in executed_rows if r.get("peer_ip")), None)
+        if not peer_ip:
+            for r in executed_rows:
+                reqs = r.get("requests")
+                if isinstance(reqs, list):
+                    cand_req = next(
+                        (q for q in reqs if isinstance(q, dict) and q.get("label") == "candidate" and q.get("peer_ip")),
+                        None,
+                    )
+                    if cand_req is not None:
+                        peer_ip = cand_req["peer_ip"]
+                        break
+        peer_ip = peer_ip or plan["target"]
         for ep in result.get("endpoints", []):
             if ep.get("kind") == "domain" and str(ep.get("value") or "").lower().rstrip(".") == plan["business_host"]:
                 ep.setdefault("enrichment", {})["origin"] = {

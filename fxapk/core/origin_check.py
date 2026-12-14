@@ -174,7 +174,7 @@ def is_shared_cdn_or_platform_cert(
         if len(labels) >= 2 and labels[-2] in _SHARED_CERT_SAN_BRAND_LABELS:
             return True
     if isinstance(edge_provider_observation, Mapping) and edge_provider_observation.get("name"):
-        if edge_provider_observation.get("tier") in {"confirmed", "probable"} and not subject_org:
+        if edge_provider_observation.get("tier") in {"confirmed", "probable"}:
             return True
     return False
 
@@ -274,12 +274,12 @@ def build_plan(reference_url: str, candidate_url: str, *, case_id: str,
     reference, candidate = _url(reference_url), _url(candidate_url)
     if candidate_ip:
         candidate["connect_ip"] = str(ipaddress.ip_address(candidate_ip))
-    elif (
+    if (
         candidate["scheme"] == "https"
         and _is_ip_literal(candidate["host"])
         and not _is_ip_literal(reference["host"])
     ):
-        candidate["connect_ip"] = candidate["host"]
+        candidate.setdefault("connect_ip", candidate["host"])
         candidate["sni"] = reference["host"]
         candidate["host_header"] = (
             reference["host"]
@@ -426,11 +426,75 @@ def fetch_resource(
     return result
 
 
+def _candidate_edge_observation(obs: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return a confirmed/probable CDN or edge observation from stored field or headers/ASN."""
+    stored = obs.get("edge_provider_observation")
+    if (
+        isinstance(stored, Mapping)
+        and stored.get("name")
+        and stored.get("tier") in {"confirmed", "probable"}
+    ):
+        return stored
+    header_map = {
+        **_normalize_headers(obs.get("characteristic_headers")),
+        **_normalize_headers(obs.get("response_headers")),
+    }
+    edge_signals: dict[str, Any] = {}
+    if header_map:
+        edge_signals["response_headers"] = header_map
+    if obs.get("asn") is not None:
+        edge_signals["asn"] = obs.get("asn")
+    if isinstance(obs.get("cname_chain"), list) and obs["cname_chain"]:
+        edge_signals["cname_chain"] = obs["cname_chain"]
+    if not edge_signals:
+        return None
+    from fxapk.core.attribution import score_edge_provider
+
+    scored = score_edge_provider(edge_signals)
+    if (
+        isinstance(scored, Mapping)
+        and scored.get("name")
+        and scored.get("tier") in {"confirmed", "probable"}
+    ):
+        return scored
+    return None
+
+
+def _verified_cert_fields(obs: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate optional DER base64 against certificate_sha256; return normalized cert metadata."""
+    if obs.get("tls_verified") is not True:
+        return None
+    raw_b64 = obs.get("certificate_der_base64") or obs.get("der_base64")
+    declared_sha = str(obs.get("certificate_sha256") or "").lower()
+    if isinstance(raw_b64, str) and raw_b64.strip():
+        try:
+            der = base64.b64decode(raw_b64, validate=True)
+        except (ValueError, TypeError):
+            return None
+        actual_sha = hashlib.sha256(der).hexdigest()
+        if declared_sha and actual_sha != declared_sha:
+            return None
+        parsed = parse_leaf_certificate_der(der)
+        if "certificate_subject" in parsed:
+            return parsed
+        return {
+            "certificate_sha256": actual_sha,
+            "certificate_subject": obs.get("certificate_subject") or {},
+            "certificate_san": obs.get("certificate_san") or obs.get("san") or [],
+        }
+    return {
+        "certificate_sha256": declared_sha,
+        "certificate_subject": obs.get("certificate_subject") or {},
+        "certificate_san": obs.get("certificate_san") or obs.get("san") or [],
+    }
+
+
 def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> list[str]:
     signals: list[str] = []
-    if candidate.get("tls_verified") is not True:
+    cand_cert = _verified_cert_fields(candidate)
+    if cand_cert is None:
         return signals
-    cand_subj = candidate.get("certificate_subject")
+    cand_subj = cand_cert.get("certificate_subject")
     cand_org = (
         cand_subj.get("organization")
         or cand_subj.get("organizationName")
@@ -438,24 +502,25 @@ def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) ->
         if isinstance(cand_subj, Mapping)
         else None
     )
-    cand_sans = candidate.get("certificate_san") or candidate.get("san") or ()
+    cand_sans = cand_cert.get("certificate_san") or ()
     cand_sans_list = [str(s) for s in cand_sans] if isinstance(cand_sans, (list, tuple)) else []
-    cand_edge = candidate.get("edge_provider_observation")
+    cand_edge = _candidate_edge_observation(candidate)
     if is_shared_cdn_or_platform_cert(
         subject_org=cand_org if isinstance(cand_org, str) else None,
         sans=cand_sans_list,
-        edge_provider_observation=cand_edge if isinstance(cand_edge, Mapping) else None,
+        edge_provider_observation=cand_edge,
     ):
         return signals
 
-    ref_sha = str(reference.get("certificate_sha256") or "").lower()
-    cand_sha = str(candidate.get("certificate_sha256") or "").lower()
+    ref_cert = _verified_cert_fields(reference)
+    ref_sha = str(ref_cert.get("certificate_sha256") or "").lower() if ref_cert is not None else ""
+    cand_sha = str(cand_cert.get("certificate_sha256") or "").lower()
     if (
-        reference.get("tls_verified") is True
+        ref_cert is not None
         and re.fullmatch(r"[0-9a-f]{64}", ref_sha)
         and ref_sha == cand_sha
     ):
-        ref_subj = reference.get("certificate_subject")
+        ref_subj = ref_cert.get("certificate_subject")
         ref_org = (
             ref_subj.get("organization")
             or ref_subj.get("organizationName")
@@ -463,11 +528,12 @@ def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) ->
             if isinstance(ref_subj, Mapping)
             else None
         )
-        ref_sans = reference.get("certificate_san") or reference.get("san") or ()
+        ref_sans = ref_cert.get("certificate_san") or ()
         ref_sans_list = [str(s) for s in ref_sans] if isinstance(ref_sans, (list, tuple)) else []
         if not is_shared_cdn_or_platform_cert(
             subject_org=ref_org if isinstance(ref_org, str) else None,
             sans=ref_sans_list,
+            edge_provider_observation=_candidate_edge_observation(reference),
         ):
             signals.append("tls_cert_fingerprint_match")
 
@@ -532,6 +598,12 @@ def compare_resources(reference: dict[str, Any], candidate: dict[str, Any]) -> d
     if not ref_ip or not cand_ip or ref_ip == cand_ip:
         result["reasons"].append("same_network_endpoint_not_independent")
     if result["reasons"]:
+        return result
+
+    cand_edge = _candidate_edge_observation(candidate)
+    if cand_edge is not None:
+        result["reasons"] = ["candidate_is_cdn_edge"]
+        result["candidate_edge_provider"] = str(cand_edge.get("name") or "")
         return result
 
     body_match = (

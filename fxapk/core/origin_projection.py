@@ -1,10 +1,12 @@
 """Connect origin checks to the existing Endpoint/Lead/Finding/report interfaces."""
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping
 import copy
 from dataclasses import replace
 import hashlib
+import hmac
 import ipaddress
 import json
 from pathlib import Path
@@ -218,6 +220,10 @@ def _recompute_closure_after_origin_confirmation(
         updated = dict(recomputed)
         _clear_resolved_origin_gaps(updated, ref_host)
         meta["closure"] = updated
+        if "subpoena_return_chain" in meta:
+            from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
+
+            apply_subpoena_reassessment_gate(meta, meta["closure"], report=result)
         return
     # Hand-crafted minimal closure fixture without selectable leads: update matching target in place.
     updated_targets: list[Any] = []
@@ -265,14 +271,82 @@ def _recompute_closure_after_origin_confirmation(
     if updated_targets and all_complete and not existing_closure.get("gaps"):
         existing_closure["status"] = "complete"
     meta["closure"] = existing_closure
+    if "subpoena_return_chain" in meta:
+        from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
+
+        apply_subpoena_reassessment_gate(meta, meta["closure"], report=result)
+
+
+def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, Any] | None:
+    """Derive TLS enrichment strictly from DER bytes matching ``certificate_sha256``."""
+    from fxapk.core.origin_check import parse_leaf_certificate_der
+
+    if obs.get("tls_verified") is not True:
+        return None
+    raw_b64 = obs.get("certificate_der_base64")
+    declared_sha = str(obs.get("certificate_sha256") or "").lower()
+    if not (isinstance(raw_b64, str) and raw_b64.strip() and _SHA256_RE.fullmatch(declared_sha)):
+        return None
+    try:
+        der = base64.b64decode(raw_b64, validate=True)
+    except (ValueError, TypeError):
+        return None
+    actual_sha = hashlib.sha256(der).hexdigest()
+    if not hmac.compare_digest(actual_sha, declared_sha):
+        return None
+    parsed = parse_leaf_certificate_der(der)
+    if "certificate_subject" not in parsed:
+        return None
+    return {
+        "tls_verified": True,
+        "sni": sni,
+        "certificate_sha256": actual_sha,
+        "certificate_der_base64": parsed["certificate_der_base64"],
+        "certificate_san": parsed.get("certificate_san") or [],
+        "certificate_subject": parsed.get("certificate_subject") or {},
+        "certificate_issuer": parsed.get("certificate_issuer") or {},
+        "certificate_policy_oids": parsed.get("certificate_policy_oids") or [],
+    }
+
+
+_ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
 
 
 def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Path) -> dict[str, Any]:
-    """Return a new report; retain multiple checks and promote confirmed origin findings."""
+    """Return a new report; verify recomputed assessment and promote confirmed origin findings."""
+    from fxapk.core.origin_check import compare_resources
+
     validate_report_binding(payload, check)
     raw = receipt.read_bytes()
     if json.loads(raw) != json.loads(json.dumps(check, allow_nan=False)):
         raise ValueError("Receipt content mismatch")
+    observations = check.get("observations")
+    if not isinstance(observations, Mapping):
+        raise ValueError("Receipt missing observations")
+    ref_raw = observations.get("reference")
+    cand_raw = observations.get("candidate")
+    if not isinstance(ref_raw, Mapping) or not isinstance(cand_raw, Mapping):
+        raise ValueError("Receipt missing reference or candidate observation")
+    assessment = check.get("assessment")
+    if not isinstance(assessment, Mapping):
+        raise ValueError("Receipt missing assessment")
+
+    expected = compare_resources(dict(ref_raw), dict(cand_raw))
+    declared_origin_status = str(assessment.get("origin_status") or "not_confirmed")
+    expected_origin_status = str(expected.get("origin_status") or "not_confirmed")
+    if declared_origin_status not in _ORIGIN_STATUS_RANK:
+        raise ValueError("Invalid assessment origin_status")
+    if declared_origin_status != expected_origin_status:
+        raise ValueError("Assessment origin_status contradicts recomputed observations")
+    declared_signals = [
+        str(sig) for sig in (assessment.get("matched_signals") or []) if isinstance(sig, str) and sig
+    ]
+    expected_signals = [
+        str(sig) for sig in (expected.get("matched_signals") or []) if isinstance(sig, str) and sig
+    ]
+    if set(declared_signals) - set(expected_signals):
+        raise ValueError("Assessment matched_signals contradicts recomputed observations")
+
     digest = hashlib.sha256(raw).hexdigest()
     result = copy.deepcopy(payload)
     meta = result["meta"]
@@ -291,15 +365,12 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
         kind, category = "domain", LeadCategory.DOMAIN
     storage = request.get("storage") or {}
     product = _PRODUCTS.get(str(storage.get("product", "")), "服务商待核")
-    assessment = check["assessment"]
-    status = str(assessment.get("status") or "inconclusive")
-    origin_status = str(assessment.get("origin_status") or "not_confirmed")
-    matched_signals = [
-        str(sig) for sig in (assessment.get("matched_signals") or []) if isinstance(sig, str) and sig
-    ]
+    status = str(expected.get("status") or "inconclusive")
+    origin_status = expected_origin_status
+    matched_signals = expected_signals
     status_cn = _STATUS.get(status, status)
     origin_cn = _ORIGIN_STATUS_CN.get(origin_status, origin_status)
-    ref, cand = check["observations"]["reference"], check["observations"]["candidate"]
+    ref, cand = ref_raw, cand_raw
     ref_host = str(check["reference"]["host"]).lower().rstrip(".")
     candidate_ip = str(
         cand.get("connected_ip")
@@ -367,17 +438,9 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
         endpoints.append(ep)
     ep.setdefault("evidences", []).append(ev)
     ep.setdefault("enrichment", {}).setdefault("origin_checks", []).append(projection)
-    if cand.get("tls_verified") is True and cand.get("certificate_sha256"):
-        ep["enrichment"].setdefault("tls", {
-            "tls_verified": True,
-            "sni": request.get("sni"),
-            "certificate_sha256": cand.get("certificate_sha256"),
-            "certificate_der_base64": cand.get("certificate_der_base64"),
-            "certificate_san": cand.get("certificate_san") or [],
-            "certificate_subject": cand.get("certificate_subject") or {},
-            "certificate_issuer": cand.get("certificate_issuer") or {},
-            "certificate_policy_oids": cand.get("certificate_policy_oids") or [],
-        })
+    cand_tls = _verified_tls_enrichment(cand, request.get("sni"))
+    if cand_tls is not None:
+        ep["enrichment"].setdefault("tls", cand_tls)
 
     ref_ep = next(
         (
@@ -391,17 +454,10 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
         ref_checks = ref_ep.setdefault("enrichment", {}).setdefault("origin_checks", [])
         if not any(isinstance(row, Mapping) and row.get("check_id") == digest for row in ref_checks):
             ref_checks.append(projection)
-    if ref_ep is not None and ref.get("tls_verified") is True and ref.get("certificate_sha256"):
-        ref_ep.setdefault("enrichment", {}).setdefault("tls", {
-            "tls_verified": True,
-            "sni": check["reference"].get("sni"),
-            "certificate_sha256": ref.get("certificate_sha256"),
-            "certificate_der_base64": ref.get("certificate_der_base64"),
-            "certificate_san": ref.get("certificate_san") or [],
-            "certificate_subject": ref.get("certificate_subject") or {},
-            "certificate_issuer": ref.get("certificate_issuer") or {},
-            "certificate_policy_oids": ref.get("certificate_policy_oids") or [],
-        })
+    if ref_ep is not None:
+        ref_tls = _verified_tls_enrichment(ref, check["reference"].get("sni"))
+        if ref_tls is not None:
+            ref_ep.setdefault("enrichment", {}).setdefault("tls", ref_tls)
 
     provider_name = _resolve_candidate_provider(result, ep, candidate_ip, product, enrichment)
     leads = result.setdefault("leads", [])
@@ -518,16 +574,16 @@ def publish_projection(payload: dict[str, Any], receipt: Path) -> dict[str, Any]
     return status
 
 
-# Human review metadata for origin candidates.  This feature only consumes
-# pre-supplied report metadata (no ingest API, no lookup).  A manually/
-# authorized-marked block with a fixed schema is recognised, but its self-
-# declared basis, ordinals and provenance enums are NOT proof of original
-# records or authorization: nothing binds them to verifiable in-report
-# evidence, so the summary is always the generic ``no_verifiable_source`` gap
-# with source binding and authorization explicitly unverified.  Ordinals and
-# source labels are only counted (bounded), never echoed as evidence.
-# Candidate IPs/hosts, raw notes or keys are never read or copied, and nothing
-# here fills ``origin.ip/ips/status/confirmed``.
+# Human review metadata for origin candidates.  Unverified self-declared
+# references (basis, ordinals, provenance enums) never prove authorization or
+# origin identity and stay ``status="no_verifiable_source"`` /
+# ``source_binding="unverified"`` / ``authorization="unverified"``.  Only
+# references matching endpoint-scoped verifiable evidence in the report
+# (``check_id`` bound to this endpoint's ``origin_checks`` or
+# ``observation_sha256`` matching ``active_observation``) project
+# ``source_binding="report_bound"`` (with ``authorization`` still ``unverified``
+# unless an authenticated authorization record is verified).  Raw candidate
+# IPs/hosts and notes are never echoed.
 ORIGIN_REVIEW_KEY = "origin_candidate_review"
 _REVIEW_BASIS = frozenset({"manual", "authorized"})
 _REVIEW_PROVENANCE = frozenset({"passive_dns", "certificate_history", "hosting_record", "analyst_review"})
@@ -558,18 +614,29 @@ def _bound_observation_status(row: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _norm_host_token(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    raw = value.strip()
+    if "://" in raw:
+        raw = urlsplit(raw).hostname or ""
+    return raw.strip().lower().rstrip(".")
+
+
 def project_origin_candidate_review(
     enrichment: Any,
     *,
     meta: Mapping[str, Any] | None = None,
+    endpoint_value: str | None = None,
 ) -> dict[str, Any] | None:
     """Return a sanitized, bounded review summary or ``None``.
 
     ``None``: block absent/malformed or not declared manual/authorized.
-    When candidate entries carry report-bound verifiable evidence (``check_id``
-    matching ``origin_checks`` or ``observation_sha256`` matching
-    ``active_observation``), projects ``status`` as ``candidate_matched`` /
-    ``confirmed`` with ``source_binding == "report_bound"``. Otherwise stays
+    When candidate entries carry endpoint-scoped report-bound verifiable
+    evidence (``check_id`` matching this endpoint's ``origin_checks`` or
+    ``observation_sha256`` matching ``active_observation``), projects ``status``
+    as ``candidate_matched`` / ``confirmed`` with ``source_binding == "report_bound"``
+    (``authorization`` remains ``"unverified"``). Otherwise stays
     ``status == "no_verifiable_source"`` with ``source_binding == "unverified"``.
     """
     if not isinstance(enrichment, dict):
@@ -584,15 +651,32 @@ def project_origin_candidate_review(
     if not isinstance(raw_refs, list):
         raw_refs = []
 
+    att_ep = (
+        enrichment.get("attribution", {}).get("endpoint")
+        if isinstance(enrichment.get("attribution"), Mapping)
+        else None
+    )
+    scoped_endpoint = _norm_host_token(endpoint_value) or _norm_host_token(att_ep)
+
     bound_checks: dict[str, str] = {}
-    for container in (
-        enrichment.get("origin_checks"),
-        meta.get("origin_checks") if isinstance(meta, Mapping) else None,
-    ):
-        if not isinstance(container, list):
-            continue
-        for row in container:
+    ep_checks = enrichment.get("origin_checks")
+    if isinstance(ep_checks, list):
+        for row in ep_checks:
             if not isinstance(row, Mapping):
+                continue
+            cid = row.get("check_id")
+            st = _bound_check_status(row)
+            if isinstance(cid, str) and _CHECK_ID_RE.fullmatch(cid) and st is not None:
+                if bound_checks.get(cid) != "confirmed":
+                    bound_checks[cid] = st
+    meta_checks = meta.get("origin_checks") if isinstance(meta, Mapping) else None
+    if isinstance(meta_checks, list) and scoped_endpoint:
+        for row in meta_checks:
+            if not isinstance(row, Mapping):
+                continue
+            ref_host = _norm_host_token(row.get("reference_host"))
+            target_host = _norm_host_token(row.get("target"))
+            if scoped_endpoint not in {ref_host, target_host}:
                 continue
             cid = row.get("check_id")
             st = _bound_check_status(row)
@@ -663,7 +747,7 @@ def project_origin_candidate_review(
             "status": resolved_status,
             "review_basis": basis,
             "source_binding": "report_bound",
-            "authorization": "authorized" if basis == "authorized" else "unverified",
+            "authorization": "unverified",
             "bound_reference_count": len(bound_check_ids) + len(bound_obs_shas),
             "bound_check_ids": sorted(bound_check_ids),
             "bound_observation_sha256s": sorted(bound_obs_shas),

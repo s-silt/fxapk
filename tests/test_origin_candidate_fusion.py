@@ -291,18 +291,31 @@ def test_confirmed_origin_notice_has_no_missing_origin_assertion() -> None:
 def test_report_bound_candidate_review_projects_verified_status() -> None:
     meta_confirmed = {
         "origin_checks": [
-            {"check_id": "chk-confirmed-1", "origin_status": "confirmed"},
-            {"check_id": "chk-cand-2", "origin_status": "candidate_matched"},
+            {
+                "check_id": "chk-confirmed-1",
+                "reference_host": "cdn.example.test",
+                "target": "198.51.100.1",
+                "origin_status": "confirmed",
+            },
+            {
+                "check_id": "chk-cand-2",
+                "reference_host": "cdn.example.test",
+                "target": "198.51.100.2",
+                "origin_status": "candidate_matched",
+            },
         ]
     }
     enr_confirmed = _enrichment({
         "review_basis": "authorized",
         "references": [{"ordinal": 1, "provenance": "active_origin_check", "check_id": "chk-confirmed-1"}],
     })
-    summary_conf = project_origin_candidate_review(enr_confirmed, meta=meta_confirmed)
+    summary_conf = project_origin_candidate_review(
+        enr_confirmed, meta=meta_confirmed, endpoint_value="cdn.example.test"
+    )
     assert summary_conf is not None
     assert summary_conf["status"] == "confirmed"
     assert summary_conf["source_binding"] == "report_bound"
+    assert summary_conf["authorization"] == "unverified"
     assert summary_conf["bound_reference_count"] == 1
     assert summary_conf["bound_check_ids"] == ["chk-confirmed-1"]
 
@@ -310,22 +323,28 @@ def test_report_bound_candidate_review_projects_verified_status() -> None:
         "review_basis": "authorized",
         "references": [{"ordinal": 1, "provenance": "active_origin_check", "check_id": "chk-cand-2"}],
     })
-    summary_cand = project_origin_candidate_review(enr_cand, meta=meta_confirmed)
+    summary_cand = project_origin_candidate_review(
+        enr_cand, meta=meta_confirmed, endpoint_value="cdn.example.test"
+    )
     assert summary_cand is not None
     assert summary_cand["status"] == "candidate_matched"
     assert summary_cand["source_binding"] == "report_bound"
+    assert summary_cand["authorization"] == "unverified"
 
     # Non-existent check_id stays unverified fail-closed.
     enr_unbound = _enrichment({
         "review_basis": "authorized",
         "references": [{"ordinal": 1, "provenance": "active_origin_check", "check_id": "chk-missing"}],
     })
-    summary_unb = project_origin_candidate_review(enr_unbound, meta=meta_confirmed)
+    summary_unb = project_origin_candidate_review(
+        enr_unbound, meta=meta_confirmed, endpoint_value="cdn.example.test"
+    )
     assert summary_unb is not None
     assert summary_unb["status"] == "no_verifiable_source"
     assert summary_unb["source_binding"] == "unverified"
+    assert summary_unb["authorization"] == "unverified"
 
-    # Report-bound via active_observation sha256 also works.
+    # Report-bound via active_observation sha256 also works (authorization stays unverified).
     enr_obs = _enrichment({
         "review_basis": "authorized",
         "references": [{"ordinal": 1, "provenance": "active_probe", "observation_sha256": "a" * 64}],
@@ -333,7 +352,41 @@ def test_report_bound_candidate_review_projects_verified_status() -> None:
     enr_obs["active_observation"] = [
         {"certificate_sha256": "a" * 64, "origin_status": "candidate_matched"}
     ]
-    summary_obs = project_origin_candidate_review(enr_obs)
+    summary_obs = project_origin_candidate_review(enr_obs, endpoint_value="cdn.example.test")
     assert summary_obs is not None
     assert summary_obs["status"] == "candidate_matched"
     assert summary_obs["source_binding"] == "report_bound"
+    assert summary_obs["authorization"] == "unverified"
+
+
+def test_origin_candidate_review_blocks_cross_endpoint_check_id_hijack_and_self_declared_auth() -> None:
+    meta = {
+        "origin_checks": [
+            {
+                "check_id": "chk-host-a",
+                "reference_host": "host-a.example.test",
+                "target": "198.51.100.10",
+                "origin_status": "confirmed",
+            }
+        ]
+    }
+    enr_host_b = _enrichment({
+        "review_basis": "authorized",
+        "references": [{"ordinal": 1, "provenance": "active_origin_check", "check_id": "chk-host-a"}],
+    })
+    # Host B citing Host A's check_id MUST fail closed!
+    hijack = project_origin_candidate_review(
+        enr_host_b, meta=meta, endpoint_value="host-b.example.test"
+    )
+    assert hijack is not None
+    assert hijack["status"] == "no_verifiable_source"
+    assert hijack["source_binding"] == "unverified"
+    assert hijack["authorization"] == "unverified"
+    assert "bound_reference_count" not in hijack
+
+    # Calling without endpoint scope also refuses unscoped meta origin_checks.
+    unscoped = project_origin_candidate_review(enr_host_b, meta=meta)
+    assert unscoped is not None
+    assert unscoped["status"] == "no_verifiable_source"
+    assert unscoped["source_binding"] == "unverified"
+    assert unscoped["authorization"] == "unverified"

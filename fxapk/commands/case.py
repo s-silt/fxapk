@@ -125,7 +125,7 @@ def close_command(
         if "subpoena_return_chain" in report.meta:
             from fxapk.core.subpoena_return import apply_subpoena_reassessment_gate
 
-            apply_subpoena_reassessment_gate(report.meta, closure)
+            apply_subpoena_reassessment_gate(report.meta, closure, report=report)
         calculated = True
         write_report(
             report, report_json, on_json_written=acknowledge_json, preserve_null_health=null_health,

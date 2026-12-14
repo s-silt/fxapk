@@ -525,6 +525,7 @@ def _attribution_index(report: dict[str, Any]) -> dict[tuple[str, str], dict[str
         review = project_origin_candidate_review(
             enr,
             meta=raw_meta if isinstance(raw_meta, dict) else None,
+            endpoint_value=value,
         )
         if review is not None and _has_edge_evidence(att):
             att = {**att, ORIGIN_REVIEW_KEY: review}
@@ -670,26 +671,27 @@ _OPERATOR_SOURCE_CN: dict[str, str] = {
 def _service_operator_row(
     op: Any, escape: Callable[[str], str] | None = None
 ) -> tuple[str, str]:
-    """仅接受三类正向核验来源的 service_operator；其余一律回落 SERVICE_OPERATOR_ROW。"""
-    if not isinstance(op, dict):
+    """仅接受通过共享证明校验的 service_operator；其余一律回落 SERVICE_OPERATOR_ROW。"""
+    from fxapk.core.attribution import validate_verified_service_operator
+
+    validated = validate_verified_service_operator(op)
+    if validated is None:
         return SERVICE_OPERATOR_ROW
-    name = _str_or_empty(op.get("name")).strip()
-    source = _str_or_empty(op.get("source")).strip()
-    if not name or source not in _OPERATOR_SOURCE_CN:
-        return SERVICE_OPERATOR_ROW
+    name = str(validated["name"])
+    source = str(validated["source"])
     esc = escape or (lambda s: s)
     src_label = _OPERATOR_SOURCE_CN[source]
     if source == "tls_certificate_ov_ev":
-        cert_type = _str_or_empty(op.get("cert_type")).strip()
+        cert_type = _str_or_empty(validated.get("cert_type")).strip()
         if cert_type in {"OV", "EV"}:
             src_label = f"{cert_type} TLS 证书"
-    extras: list[str] = [src_label, f"置信{_conf_cn(op)}"]
+    extras: list[str] = [src_label, f"置信{_conf_cn(validated)}"]
     if source == "icp_filing":
-        lic = _str_or_empty(op.get("license_no")).strip()
+        lic = _str_or_empty(validated.get("license_no")).strip()
         if lic:
             extras.append(f"备案号 {esc(lic)}")
     elif source == "subpoena_return":
-        rid = _str_or_empty(op.get("return_id")).strip()
+        rid = _str_or_empty(validated.get("return_id")).strip()
         if rid:
             extras.append(f"回执 {esc(rid)}")
     return ("实际运营者", f"{esc(name)}（{'，'.join(extras)}）")

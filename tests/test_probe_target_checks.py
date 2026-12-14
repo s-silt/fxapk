@@ -313,3 +313,49 @@ def test_compare_http_and_run_http_check_preserve_computed_origin_status(monkeyp
         "resource", p, {"requests": 4, "bytes": 4096, "deadline": 10**12}
     )
     assert result["origin_status"] == "confirmed"
+
+
+def test_compare_http_blocks_cdn_edge_candidate_on_resource_and_host_compare():
+    from fxapk.core import probe_checks as pc
+
+    ref_row = {
+        "outcome": "observed",
+        "body_complete": True,
+        "representation_complete": True,
+        "http_status": 200,
+        "body_sha256": "a" * 64,
+        "peer_ip": "192.0.2.1",
+        "sni": "api.example.test",
+        "port": 443,
+        "request_target": "/static.json",
+        "method": "GET",
+        "host_header": "api.example.test",
+        "tls_verified": True,
+        "certificate_sha256": "d" * 64,
+        "certificate_subject": {"organization": "Acme Customer Corp"},
+        "certificate_san": ["api.example.test"],
+        "characteristic_headers": {"etag": '"etag-1"'},
+    }
+    cand_cdn_edge = {
+        **ref_row,
+        "peer_ip": "192.0.2.2",
+        "response_headers": [["cf-ray", "8a1234567890abcd-LAX"], ["etag", '"etag-1"']],
+    }
+    res_cdn = pc.compare_http("resource", [ref_row, cand_cdn_edge])
+    assert res_cdn["origin_status"] == "not_confirmed"
+    assert "candidate_is_cdn_edge" in res_cdn["reasons"]
+
+    hc_a = {
+        **ref_row,
+        "host_header": "api.example.test",
+        "response_headers": [["cf-ray", "8a1234567890abcd-LAX"]],
+    }
+    hc_b = {
+        **ref_row,
+        "host_header": "default.invalid",
+        "body_sha256": "b" * 64,
+        "response_headers": [["cf-ray", "8a1234567890abcd-LAX"]],
+    }
+    hc_cdn = pc.compare_http("host-compare", [hc_a, hc_b])
+    assert hc_cdn["origin_status"] == "not_confirmed"
+    assert "candidate_is_cdn_edge" in hc_cdn["reasons"]

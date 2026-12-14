@@ -116,41 +116,19 @@ _VERIFIED_OPERATOR_SOURCES = frozenset({
 def _verified_service_operator_evidence(
     target: Mapping[str, Any],
 ) -> tuple[str, str, str] | None:
-    """Return ``(name, source, status)`` iff ``actual_service_operator`` has verified positive proof."""
+    """Return ``(name, source, status)`` iff ``actual_service_operator`` passes shared proof validation."""
+    from fxapk.core.attribution import validate_verified_service_operator
+
     block = _mapping(target.get("actual_service_operator"))
     ev = _mapping(block.get("evidence"))
-    source = ev.get("source")
-    raw_name = ev.get("name")
-    if not (isinstance(source, str) and source in _VERIFIED_OPERATOR_SOURCES):
+    validated = validate_verified_service_operator(ev)
+    if validated is None:
         return None
-    if not isinstance(raw_name, str) or not raw_name.strip():
-        return None
-    name = raw_name.strip()
-    if source == "subpoena_return":
-        ret_id = ev.get("return_id")
-        src_sha = ev.get("source_sha256")
-        claims_sha = ev.get("claims_sha256")
-        if not (
-            isinstance(ret_id, str) and ret_id.strip()
-            and isinstance(src_sha, str) and _SHA256_RE.fullmatch(src_sha)
-            and isinstance(claims_sha, str) and _SHA256_RE.fullmatch(claims_sha)
-        ):
-            return None
-        return name, source, "complete"
-    if source == "tls_certificate_ov_ev":
-        cert_type = ev.get("cert_type")
-        cert_sha = ev.get("certificate_sha256")
-        if cert_type not in {"OV", "EV"} or not (
-            isinstance(cert_sha, str) and _SHA256_RE.fullmatch(cert_sha)
-        ):
-            return None
-        return name, source, "partial"
-    if source == "icp_filing":
-        lic = ev.get("license_no")
-        if not isinstance(lic, str) or not lic.strip():
-            return None
-        return name, source, "partial"
-    return None
+    return (
+        str(validated["name"]),
+        str(validated["source"]),
+        str(validated["closure_status"]),
+    )
 
 
 def _role_review(role: str, target: Mapping[str, Any], sources: Mapping[str, Any],

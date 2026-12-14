@@ -575,6 +575,20 @@ def test_confirmed_origin_promotes_closure_and_survives_evidence_scope(tmp_path)
     assert "源站已确认" in rendered
     assert "源站未确认" not in rendered
 
+    # Full-layer close_report branch also honors pending/unverified subpoena_return_chain gate!
+    from fxapk.core.subpoena_return import CHAIN_META_KEY, SCHEMA_VERSION
+
+    gated_base = to_dict(rep)
+    gated_base["meta"][CHAIN_META_KEY] = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "unverified",
+        "chain_complete": False,
+        "returns": [{"return_id": "ret-pending-1", "locally_verified": False}],
+    }
+    gated_merged = integrate_check(gated_base, check, check_path)
+    assert gated_merged["meta"]["closure"]["status"] == "partial"
+    assert gated_merged["meta"]["closure"]["subpoena_return_reassessment_required"] is True
+
 
 def test_slow_response_headers_obey_total_deadline(tmp_path, monkeypatch):
     import socket
@@ -623,3 +637,154 @@ def test_pinned_https_enforces_tls12_floor(monkeypatch):
     connection = oc._PinnedConnection(plan()["candidate"], "192.0.2.1")
     connection.connect()
     connection.close()
+
+
+def test_dual_cdn_edge_candidate_capped_not_confirmed_and_direct_ip_sni_preserved() -> None:
+    import base64
+
+    # Customer OV cert uploaded to a CDN edge must still be disqualified from TLS origin proof.
+    assert oc.is_shared_cdn_or_platform_cert(
+        subject_org="Acme Customer Corp",
+        sans=["cdn.example.test"],
+        edge_provider_observation={"name": "Cloudflare", "tier": "confirmed"},
+    ) is True
+
+    # build_plan sets sni & host_header even when BOTH IP URL and candidate_ip are passed.
+    p = oc.build_plan(
+        "https://cdn.example.test/object",
+        "https://198.51.100.25/object",
+        candidate_ip="198.51.100.25",
+        case_id="fixture",
+        source_note="both-ip-and-url",
+    )
+    assert p["candidate"]["sni"] == "cdn.example.test"
+    assert p["candidate"]["host_header"] == "cdn.example.test"
+
+    # Dual-edge CDN candidate (distinct IP, same body, same customer OV cert, same ETag,
+    # plus CF-RAY response header) must NEVER confirm or candidate-match.
+    der = _make_x509_der(cn="cdn.example.test", san=["cdn.example.test"], org="Acme Customer Corp")
+    cert_sha = hashlib.sha256(der).hexdigest()
+    cert_b64 = base64.b64encode(der).decode("ascii")
+    ref = observed(p["reference"], "192.0.2.1")
+    cand = observed(p["candidate"], "198.51.100.25")
+    for row in (ref, cand):
+        row.update(
+            tls_verified=True,
+            certificate_sha256=cert_sha,
+            certificate_der_base64=cert_b64,
+            certificate_subject={"organization": "Acme Customer Corp"},
+            certificate_san=["cdn.example.test"],
+            characteristic_headers={"etag": '"v42"'},
+        )
+    cand["response_headers"] = [["CF-RAY", "8a1234567890abcd-SJC"], ["ETag", '"v42"']]
+    assessment = oc.compare_resources(ref, cand)
+    assert assessment["origin_status"] == "not_confirmed"
+    assert "candidate_is_cdn_edge" in assessment["reasons"]
+
+
+def test_integrate_check_rejects_tampered_assessment_and_unverified_tls_der_and_respects_subpoena_gate(
+    tmp_path: Path,
+) -> None:
+    import base64
+    from fxapk.core.subpoena_return import CHAIN_META_KEY, SCHEMA_VERSION
+
+    # 1a. Tampered assessment origin_status="confirmed" on a single-signal receipt raises ValueError.
+    check_tampered, _ = receipt(tmp_path)
+    check_tampered["assessment"]["origin_status"] = "confirmed"
+    bad_path = tmp_path / "tampered-status.json"
+    bad_path.write_text(json.dumps(check_tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="contradicts recomputed"):
+        integrate_check(base_report(), check_tampered, bad_path)
+
+    # 1b. Fabricated matched_signals raises ValueError.
+    check_sig, _ = receipt(tmp_path)
+    check_sig["assessment"]["matched_signals"] = ["body_sha256_match", "tls_cert_fingerprint_match"]
+    sig_path = tmp_path / "tampered-signals.json"
+    sig_path.write_text(json.dumps(check_sig), encoding="utf-8")
+    with pytest.raises(ValueError, match="matched_signals"):
+        integrate_check(base_report(), check_sig, sig_path)
+
+    # 1c. Forged certificate_subject without matching DER never populates enrichment["tls"];
+    # valid DER re-derives X.509 fields instead of trusting raw JSON certificate_subject.
+    p = oc.build_plan(
+        "https://cdn.example.test/object",
+        "https://198.51.100.99/object",
+        case_id="fixture",
+        source_note="der-verify",
+    )
+    real_der = _make_x509_der(cn="cdn.example.test", san=["cdn.example.test"], org="Real Origin Corp")
+    real_sha = hashlib.sha256(real_der).hexdigest()
+    real_b64 = base64.b64encode(real_der).decode("ascii")
+
+    ref_no_der = observed(p["reference"], "192.0.2.1")
+    cand_no_der = observed(p["candidate"], "198.51.100.99")
+    cand_no_der.update(
+        tls_verified=True,
+        certificate_sha256=real_sha,
+        certificate_subject={"organization": "Forged Without DER Corp"},
+        certificate_san=["cdn.example.test"],
+    )
+    check_no_der = {
+        **p,
+        "status": "executed",
+        "observations": {"reference": ref_no_der, "candidate": cand_no_der},
+        "assessment": oc.compare_resources(ref_no_der, cand_no_der),
+    }
+    no_der_path = tmp_path / "no-der.json"
+    no_der_path.write_text(json.dumps(check_no_der), encoding="utf-8")
+    merged_no_der = integrate_check(base_report(), check_no_der, no_der_path)
+    cand_ep_no_der = next(ep for ep in merged_no_der["endpoints"] if ep["value"] == "198.51.100.99")
+    assert "tls" not in cand_ep_no_der["enrichment"]
+
+    # Valid DER with tampered JSON certificate_subject -> re-derived subject is "Real Origin Corp".
+    ref_with_der = observed(p["reference"], "192.0.2.1")
+    cand_with_der = observed(p["candidate"], "198.51.100.99")
+    for row in (ref_with_der, cand_with_der):
+        row.update(
+            tls_verified=True,
+            certificate_sha256=real_sha,
+            certificate_der_base64=real_b64,
+            certificate_subject={"organization": "Tampered JSON Org"},
+            certificate_san=["cdn.example.test"],
+            characteristic_headers={"etag": '"v99"'},
+        )
+    check_with_der = {
+        **p,
+        "status": "executed",
+        "observations": {"reference": ref_with_der, "candidate": cand_with_der},
+        "assessment": oc.compare_resources(ref_with_der, cand_with_der),
+    }
+    der_path = tmp_path / "with-der.json"
+    der_path.write_text(json.dumps(check_with_der), encoding="utf-8")
+    merged_der = integrate_check(base_report(), check_with_der, der_path)
+    cand_ep_der = next(ep for ep in merged_der["endpoints"] if ep["value"] == "198.51.100.99")
+    assert cand_ep_der["enrichment"]["tls"]["certificate_subject"]["organization"] == "Real Origin Corp"
+
+    # 1d. Origin confirmation MUST NOT bypass an unverified/pending subpoena_return_chain gate
+    # (minimal fallback closure branch).
+    rep_with_subpoena = base_report()
+    rep_with_subpoena["meta"]["sample_sha256"] = "a" * 64
+    rep_with_subpoena["meta"]["closure"] = {
+        "schema_version": "1.0",
+        "status": "partial",
+        "targets": [
+            {
+                "kind": "domain",
+                "value": "cdn.example.test",
+                "status": "partial",
+                "gaps": ["origin"],
+                "origin": {"required": True, "status": "missing"},
+            }
+        ],
+        "gaps": ["cdn.example.test: Origin is missing"],
+        "next_actions": [],
+    }
+    rep_with_subpoena["meta"][CHAIN_META_KEY] = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "unverified",
+        "chain_complete": False,
+        "returns": [{"return_id": "ret-unverified", "locally_verified": False}],
+    }
+    merged_gated = integrate_check(rep_with_subpoena, check_with_der, der_path)
+    assert merged_gated["meta"]["closure"]["status"] == "partial"
+    assert merged_gated["meta"]["closure"]["subpoena_return_reassessment_required"] is True

@@ -309,8 +309,15 @@ def can_publish_exclusive_output(
 # ---------------------------------------------------------------------------
 
 
+_ZERO_SHA256 = "0" * 64
+
+
 def _is_sha256(value: object) -> bool:
     return isinstance(value, str) and bool(_SHA256_RE.fullmatch(value))
+
+
+def _is_nonzero_sha256(value: object) -> bool:
+    return _is_sha256(value) and cast(str, value).lower() != _ZERO_SHA256
 
 
 def _nonempty_str(value: object) -> str:
@@ -1170,8 +1177,8 @@ def _verify_subpoena_return_bound(
     meta_map = meta if isinstance(meta, Mapping) else {}
     report_sample_sha = meta_map.get("sample_sha256")
     manifest_sample_sha = manifest_payload.get("sample_sha256")
-    if _is_sha256(report_sample_sha):
-        sample_ok = _is_sha256(manifest_sample_sha) and hmac.compare_digest(
+    if _is_nonzero_sha256(report_sample_sha):
+        sample_ok = _is_nonzero_sha256(manifest_sample_sha) and hmac.compare_digest(
             cast(str, report_sample_sha).lower(), cast(str, manifest_sample_sha).lower()
         )
     else:
@@ -1303,6 +1310,44 @@ def _verify_subpoena_return_bound(
     if not valid_hop_collection:
         issues.append(SubpoenaReturnErrorCode.INVALID_MANIFEST)
 
+    # Restrict any explicit target_kind/target_value on resolved_operator / resolved_origin
+    # strictly to this return's ancestor chain or its own hop targets (no cross-target overwrite).
+    ancestor_chain_keys: set[tuple[str, str]] = set()
+    if parent_key is not None:
+        ancestor_chain_keys.add(parent_key)
+    if parent_return_id and parent_return_id in existing_by_id:
+        ancestor_chain_keys.update(
+            _ancestor_targets_for_return(existing_by_id, existing_by_id[parent_return_id])
+        )
+    own_hop_keys: set[tuple[str, str]] = set()
+    for row in hop_rows:
+        if isinstance(row, Mapping):
+            hk = _normalized_target_key(row.get("target_kind"), row.get("target_value"))
+            if hk is not None:
+                own_hop_keys.add(hk)
+    allowed_top_targets = ancestor_chain_keys | own_hop_keys
+    cross_target_violation = False
+    for extra_claim in (top_resolved_operator, top_resolved_origin):
+        if isinstance(extra_claim, Mapping) and ("target_kind" in extra_claim or "target_value" in extra_claim):
+            exp_key = _normalized_target_key(extra_claim.get("target_kind"), extra_claim.get("target_value"))
+            if exp_key is None or exp_key not in allowed_top_targets:
+                cross_target_violation = True
+    for idx, row in enumerate(hop_rows):
+        if not isinstance(row, Mapping):
+            continue
+        hk = _normalized_target_key(row.get("target_kind"), row.get("target_value"))
+        allowed_hop_targets = ancestor_chain_keys | ({hk} if hk is not None else set())
+        h_op, h_orig = parsed_hop_extras[idx]
+        for extra_claim in (h_op, h_orig):
+            if isinstance(extra_claim, Mapping) and ("target_kind" in extra_claim or "target_value" in extra_claim):
+                exp_key = _normalized_target_key(extra_claim.get("target_kind"), extra_claim.get("target_value"))
+                if exp_key is None or exp_key not in allowed_hop_targets:
+                    cross_target_violation = True
+    if cross_target_violation:
+        report_bound = False
+        if SubpoenaReturnErrorCode.REPORT_BINDING_FAILED not in issues:
+            issues.append(SubpoenaReturnErrorCode.REPORT_BINDING_FAILED)
+
     if manifest_raw_bytes is not None:
         manifest_sha256 = sha256_hex(manifest_raw_bytes)
     else:
@@ -1318,6 +1363,9 @@ def _verify_subpoena_return_bound(
 
     locally_verified = (
         bytes_ok
+        and _is_nonzero_sha256(actual_source_sha256)
+        and _is_nonzero_sha256(actual_report_sha256)
+        and _is_nonzero_sha256(manifest_sha256)
         and scope_direct
         and report_bound
         and provenance_valid
@@ -1667,7 +1715,7 @@ def _closure_gates_satisfied(closure: Mapping[str, Any]) -> bool:
                 return False
             origin = target.get("origin")
             if isinstance(origin, Mapping) and origin.get("required") is True:
-                if origin.get("status") != "confirmed":
+                if origin.get("status") not in {"confirmed", "complete"}:
                     return False
             layers = target.get("layers")
             if isinstance(layers, Mapping):
@@ -1842,6 +1890,64 @@ def _fail_closed_persisted_return(
     return rec
 
 
+def _derive_verified_hop_actionability(
+    *,
+    target_kind: str,
+    target_value: str,
+    recipient: str,
+    provider_hint: str,
+    evidence_items: list[str],
+    direct_letter_ready: bool,
+    hop_index: int,
+) -> dict[str, Any]:
+    """Deterministically derive ``evidenced_actionability`` for a verified sealed hop."""
+    actionability = assess_evidenced_actionability(
+        {
+            "kind": target_kind,
+            "value": target_value,
+            "where_to_request": recipient,
+            "provider_hint": provider_hint,
+            "evidence_to_obtain": evidence_items,
+        },
+        confirmed_subpoena_hop=direct_letter_ready,
+        hop_independently_authenticated=True,
+    )
+    actionability.pop("review_priority", None)
+    if direct_letter_ready and actionability.get("actionability") == "review_required":
+        from fxapk.core._rd5_actionability import advisory_priority
+
+        priority = advisory_priority(
+            jurisdiction=1,
+            authenticated=True,
+            hop_depth=hop_index,
+        )
+        if priority is not None:
+            actionability["review_priority"] = priority
+    return actionability
+
+
+def _assign_hop_review_ranks(hops: Sequence[dict[str, Any]]) -> None:
+    ranked: list[tuple[int, int, dict[str, Any]]] = []
+    for index, hop in enumerate(hops):
+        act = hop.get("evidenced_actionability")
+        if not isinstance(act, dict):
+            continue
+        priority = act.get("review_priority")
+        if isinstance(priority, dict) and type(score := priority.get("priority_score")) is int:
+            ranked.append((-score, index, priority))
+    ranked.sort(key=lambda row: (row[0], row[1]))
+    for rank, (_, _, priority) in enumerate(ranked, 1):
+        priority["review_rank"] = rank
+
+
+def _report_direct_root_targets_from_any(report: object) -> set[tuple[str, str]]:
+    if isinstance(report, Mapping):
+        return _report_direct_root_targets(report)
+    if hasattr(report, "endpoints") or hasattr(report, "leads"):
+        return _report_direct_root_targets(_to_jsonable(report))
+    return set()
+
+
 def _verify_persisted_chain(
     raw_returns: Sequence[Mapping[str, Any]],
     *,
@@ -1926,13 +2032,13 @@ def _verify_persisted_chain(
             and return_id not in verified_by_id
             and bool(report_case_id)
             and stored_case == report_case_id
-            and _is_sha256(report_sample_sha)
-            and _is_sha256(stored_sample)
+            and _is_nonzero_sha256(report_sample_sha)
+            and _is_nonzero_sha256(stored_sample)
             and hmac.compare_digest(cast(str, stored_sample).lower(), report_sample_sha.lower())
-            and _is_sha256(stored_report_sha)
-            and _is_sha256(stored_source_sha)
-            and _is_sha256(stored_manifest_sha)
-            and _is_sha256(stored_claims_sha)
+            and _is_nonzero_sha256(stored_report_sha)
+            and _is_nonzero_sha256(stored_source_sha)
+            and _is_nonzero_sha256(stored_manifest_sha)
+            and _is_nonzero_sha256(stored_claims_sha)
             and bool(issuing_provider)
             and issuing_role in VALID_ISSUING_ROLES
             and bool(request_ref)
@@ -2028,12 +2134,19 @@ def _verify_persisted_chain(
                 "review_only": False,
                 "review_reason": "",
                 "next_steps": [],
+                "evidenced_actionability": _derive_verified_hop_actionability(
+                    target_kind=t_kind,
+                    target_value=t_val,
+                    recipient=recipient,
+                    provider_hint=_nonempty_str(hop.get("provider_hint")),
+                    evidence_items=ev_items,
+                    direct_letter_ready=confirmed_pending,
+                    hop_index=hop_index,
+                ),
             }
             resolved_by = _nonempty_str(hop.get("resolved_by_return_id"))
             if resolved_by:
                 hop_copy["resolved_by_return_id"] = resolved_by
-            if isinstance(hop.get("evidenced_actionability"), Mapping):
-                hop_copy["evidenced_actionability"] = copy.deepcopy(dict(hop["evidenced_actionability"]))
             if h_op is not None:
                 hop_copy["resolved_operator"] = h_op
             if h_orig is not None:
@@ -2041,6 +2154,7 @@ def _verify_persisted_chain(
             rebuilt_hops.append(hop_copy)
         if not hops_ok:
             continue
+        _assign_hop_review_ranks(rebuilt_hops)
 
         expected_claims_sha = _compute_claims_sha256(
             schema_version=SCHEMA_VERSION,
@@ -2186,14 +2300,19 @@ def _verify_persisted_chain(
 
 
 def apply_subpoena_reassessment_gate(
-    meta: Mapping[str, Any], closure: dict[str, Any],
+    meta: Mapping[str, Any],
+    closure: dict[str, Any],
+    *,
+    report: object | None = None,
+    root_targets: set[tuple[str, str]] | None = None,
 ) -> None:
     """Enforce sound conditional closure gating against ``meta.subpoena_return_chain``.
 
     - Incomplete, pending, unverified, or tampered chains downgrade ``complete`` to
       ``partial`` and require reassessment.
     - Verified hash-bound complete chains with zero pending hops clear subpoena
-      reassessment gaps and promote ``partial -> complete`` iff all closure gates pass.
+      reassessment gaps and promote ``partial -> complete`` iff all closure gates pass
+      and hop-1 parent targets bind to actual direct targets in the report.
     """
     if CHAIN_META_KEY not in meta:
         return
@@ -2205,7 +2324,14 @@ def apply_subpoena_reassessment_gate(
     except ValueError:
         report_case_id = ""
     raw_sample = meta.get("sample_sha256")
-    report_sample_sha = cast(str, raw_sample).lower() if _is_sha256(raw_sample) else ""
+    report_sample_sha = cast(str, raw_sample).lower() if _is_nonzero_sha256(raw_sample) else ""
+
+    if root_targets is None:
+        resolved_roots = (
+            _report_direct_root_targets_from_any(report) if report is not None else set()
+        )
+    else:
+        resolved_roots = root_targets
 
     chain_complete = False
     has_pending_or_unverified = True
@@ -2221,7 +2347,7 @@ def apply_subpoena_reassessment_gate(
             cast(list[Mapping[str, Any]], raw_returns),
             report_case_id=report_case_id,
             report_sample_sha=report_sample_sha,
-            root_targets=None,
+            root_targets=resolved_roots,
         )
         envelope = _recompute_chain_envelope(verified_returns)
         chain_complete = bool(envelope["chain_complete"])
@@ -2352,14 +2478,26 @@ def _upsert_subpoena_lead(
 
 
 def _refresh_endpoint_attribution(ep: dict[str, Any]) -> None:
-    from fxapk.core.attribution import build_endpoint_attribution
+    from fxapk.core.attribution import build_endpoint_attribution, resolve_service_operator
 
     kind = str(ep.get("kind") or "").strip().lower()
     value = _nonempty_str(ep.get("value"))
     enr = ep.get("enrichment")
     if not kind or not value or not isinstance(enr, dict):
         return
-    enr["attribution"] = build_endpoint_attribution(kind, value, enr)
+    existing = enr.get("attribution")
+    if isinstance(existing, dict):
+        op = resolve_service_operator(enr, host=value if kind in {"domain", "url"} else "")
+        existing["service_operator"] = copy.deepcopy(op)
+        raw_ips = existing.get("ips")
+        if isinstance(raw_ips, list):
+            for layer in raw_ips:
+                if isinstance(layer, dict):
+                    layer["service_operator"] = copy.deepcopy(op)
+        return
+    rebuilt = build_endpoint_attribution(kind, value, enr)
+    if rebuilt is not None:
+        enr["attribution"] = rebuilt
 
 
 def _ancestor_targets_for_return(
@@ -2463,6 +2601,15 @@ def _apply_verified_subpoena_return(
                             hop["confirmed_pending"] = False
                             hop["direct_letter_ready"] = False
                             hop["resolved_by_return_id"] = stored_return["return_id"]
+                            hop["evidenced_actionability"] = _derive_verified_hop_actionability(
+                                target_kind=str(hop.get("target_kind") or ""),
+                                target_value=str(hop.get("target_value") or ""),
+                                recipient=_valid_recipient(hop.get("where_to_request")),
+                                provider_hint=_nonempty_str(hop.get("provider_hint")),
+                                evidence_items=_evidence_items(hop.get("evidence_to_obtain")),
+                                direct_letter_ready=False,
+                                hop_index=int(prior.get("chain_hop_index") or 1),
+                            )
                             break
 
     all_returns = [*existing, stored_return]
@@ -2471,6 +2618,7 @@ def _apply_verified_subpoena_return(
 
     # Apply verified resolved_operator / resolved_origin / disclosed backend hops to endpoints & leads.
     resolved_origin_targets: set[str] = set()
+    disclosed_origin_keys: set[tuple[str, str]] = set()
     applied_operator = False
     if is_new_verified:
         raw_endpoints = result.get("endpoints")
@@ -2500,9 +2648,20 @@ def _apply_verified_subpoena_return(
             if _nonempty_str(r.get("return_id"))
         }
         ancestor_targets = _ancestor_targets_for_return(returns_by_id, stored_return)
+        own_hop_target_keys = [
+            hk
+            for hop in stored_return.get("hops", [])
+            if isinstance(hop, Mapping)
+            and (hk := _normalized_target_key(hop.get("target_kind"), hop.get("target_value"))) is not None
+        ]
+        allowed_top_set = set(ancestor_targets) | set(own_hop_target_keys)
         touched_endpoints: list[dict[str, Any]] = []
 
-        def _apply_operator(op: Mapping[str, Any], default_targets: Sequence[tuple[str, str]]) -> None:
+        def _apply_operator(
+            op: Mapping[str, Any],
+            default_targets: Sequence[tuple[str, str]],
+            allowed_targets: set[tuple[str, str]],
+        ) -> None:
             nonlocal applied_operator
             op_payload: dict[str, Any] = {
                 "name": str(op["name"]),
@@ -2520,7 +2679,12 @@ def _apply_verified_subpoena_return(
                 if extra in op:
                     op_payload[extra] = op[extra]
             explicit_key = _normalized_target_key(op.get("target_kind"), op.get("target_value"))
-            targets_to_update = [explicit_key] if explicit_key is not None else list(default_targets)
+            if explicit_key is not None:
+                if explicit_key not in allowed_targets:
+                    return
+                targets_to_update = [explicit_key]
+            else:
+                targets_to_update = list(default_targets)
             for t_kind, t_val in targets_to_update:
                 ep = _upsert_subpoena_endpoint(
                     endpoints, kind=t_kind, value=t_val, evidence_dict=evidence_dict
@@ -2530,7 +2694,11 @@ def _apply_verified_subpoena_return(
                     touched_endpoints.append(ep)
                 applied_operator = True
 
-        def _apply_origin(ro: Mapping[str, Any], default_targets: Sequence[tuple[str, str]]) -> None:
+        def _apply_origin(
+            ro: Mapping[str, Any],
+            default_targets: Sequence[tuple[str, str]],
+            allowed_targets: set[tuple[str, str]],
+        ) -> None:
             origin_block: dict[str, Any] = {
                 "status": "confirmed",
                 "confirmed": True,
@@ -2553,7 +2721,12 @@ def _apply_verified_subpoena_return(
             if req_target:
                 origin_block["request_target"] = req_target
             explicit_key = _normalized_target_key(ro.get("target_kind"), ro.get("target_value"))
-            targets_to_update = [explicit_key] if explicit_key is not None else list(default_targets)
+            if explicit_key is not None:
+                if explicit_key not in allowed_targets:
+                    return
+                targets_to_update = [explicit_key]
+            else:
+                targets_to_update = list(default_targets)
             for t_kind, t_val in targets_to_update:
                 ep = _upsert_subpoena_endpoint(
                     endpoints, kind=t_kind, value=t_val, evidence_dict=evidence_dict
@@ -2562,6 +2735,9 @@ def _apply_verified_subpoena_return(
                 resolved_origin_targets.add(t_val)
                 if ep not in touched_endpoints:
                     touched_endpoints.append(ep)
+            disclosed_key = _normalized_target_key(ro["kind"], ro["value"])
+            if disclosed_key is not None:
+                disclosed_origin_keys.add(disclosed_key)
             # Ensure disclosed backend origin endpoint & HIGH-confidence Lead exist.
             backend_ep = _upsert_subpoena_endpoint(
                 endpoints, kind=str(ro["kind"]), value=str(ro["value"]), evidence_dict=evidence_dict
@@ -2580,22 +2756,23 @@ def _apply_verified_subpoena_return(
 
         top_op = stored_return.get("resolved_operator")
         if isinstance(top_op, Mapping):
-            _apply_operator(top_op, ancestor_targets)
+            _apply_operator(top_op, ancestor_targets, allowed_top_set)
         top_orig = stored_return.get("resolved_origin")
         if isinstance(top_orig, Mapping):
-            _apply_origin(top_orig, ancestor_targets)
+            _apply_origin(top_orig, ancestor_targets, allowed_top_set)
 
         for hop in stored_return.get("hops", []):
             if not isinstance(hop, Mapping):
                 continue
             hop_key = _normalized_target_key(hop.get("target_kind"), hop.get("target_value"))
             hop_targets = [hop_key, *ancestor_targets] if hop_key is not None else list(ancestor_targets)
+            allowed_hop_set = set(hop_targets)
             h_op = hop.get("resolved_operator")
             if isinstance(h_op, Mapping):
-                _apply_operator(h_op, hop_targets)
+                _apply_operator(h_op, hop_targets, allowed_hop_set)
             h_orig = hop.get("resolved_origin")
             if isinstance(h_orig, Mapping):
-                _apply_origin(h_orig, ancestor_targets)
+                _apply_origin(h_orig, ancestor_targets, allowed_hop_set)
             if (
                 hop.get("confirmed") is True
                 and hop_key is not None
@@ -2651,11 +2828,15 @@ def _apply_verified_subpoena_return(
                     if not (isinstance(g, str) and _is_origin_gap_text(g, resolved_origin_targets))
                 ]
             t_list = closure.get("targets")
+            existing_closure_keys: set[tuple[str, str]] = set()
             if isinstance(t_list, list):
                 for t in t_list:
                     if not isinstance(t, dict):
                         continue
                     t_val = _nonempty_str(t.get("value") or t.get("target"))
+                    t_key = _normalized_target_key(t.get("kind"), t_val)
+                    if t_key is not None:
+                        existing_closure_keys.add(t_key)
                     if t_val in resolved_origin_targets:
                         if isinstance(t.get("origin"), dict):
                             t["origin"]["status"] = "confirmed"
@@ -2665,8 +2846,49 @@ def _apply_verified_subpoena_return(
                                 for g in t["gaps"]
                                 if not (isinstance(g, str) and _is_origin_gap_text(g, resolved_origin_targets))
                             ]
+            # Do NOT promote partial -> complete if resolved_origin introduced a
+            # brand-new backend target that lacks full closure or direct return resolution.
+            answered_return_keys: set[tuple[str, str]] = set()
+            for ret_row in all_returns:
+                if (
+                    ret_row.get("locally_verified") is True
+                    and ret_row.get("claims_bound") is True
+                    and ret_row.get("review_only") is not True
+                ):
+                    pt = ret_row.get("parent_target")
+                    if isinstance(pt, Mapping):
+                        pk = _normalized_target_key(pt.get("kind"), pt.get("value"))
+                        if pk is not None:
+                            answered_return_keys.add(pk)
+            from fxapk.core.closure.layers import assemble_target_closure
+            from fxapk.core.report_io import report_from_dict
 
-        apply_subpoena_reassessment_gate(meta, closure)
+            typed_for_check = report_from_dict({**result, "meta": meta})
+            ep_by_key = {
+                k: ep
+                for ep in typed_for_check.endpoints
+                if (k := _normalized_target_key(ep.kind, ep.value)) is not None
+            }
+            for new_key in sorted(disclosed_origin_keys):
+                if new_key in existing_closure_keys or new_key in answered_return_keys:
+                    continue
+                ep_obj = ep_by_key.get(new_key)
+                if ep_obj is not None and assemble_target_closure(ep_obj).get("status") == "complete":
+                    continue
+                note = f"{new_key[1]}: newly disclosed origin backend lacks attribution closure"
+                g_list = closure.get("gaps")
+                gaps_out = list(g_list) if isinstance(g_list, list) else []
+                if note not in gaps_out:
+                    gaps_out.append(note)
+                closure["gaps"] = gaps_out
+                act_note = f"Close or subpoena newly disclosed origin backend {new_key[1]}."
+                a_list = closure.get("next_actions")
+                acts_out = list(a_list) if isinstance(a_list, list) else []
+                if act_note not in acts_out:
+                    acts_out.append(act_note)
+                closure["next_actions"] = acts_out
+
+        apply_subpoena_reassessment_gate(meta, closure, report=result)
         meta["closure"] = closure
         promoted = bool(
             old_str == "partial"

@@ -93,24 +93,17 @@ def _provider_role(evidence: dict[str, Any], redact: bool) -> str:
     return "unknown"
 
 
-_VERIFIED_OPERATOR_SOURCES = frozenset({
-    "subpoena_return",
-    "tls_certificate_ov_ev",
-    "icp_filing",
-})
-
-
 def _verified_operator_text(row: dict[str, Any], redact: bool) -> str:
+    from fxapk.core.attribution import validate_verified_service_operator
+
     block = row.get("actual_service_operator")
     if not isinstance(block, dict):
         return "unknown"
     ev = block.get("evidence")
-    if not isinstance(ev, dict):
+    validated = validate_verified_service_operator(ev)
+    if validated is None:
         return "unknown"
-    source = ev.get("source")
-    if not isinstance(source, str) or source not in _VERIFIED_OPERATOR_SOURCES:
-        return "unknown"
-    name = _text(ev.get("name"), redact)
+    name = _text(validated.get("name"), redact)
     return name if name and name.strip() else "unknown"
 
 
