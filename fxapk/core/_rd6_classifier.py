@@ -169,6 +169,9 @@ _ADVICE_INVESTIGATE: str = "建议调证"
 _PRIOR_CLASSIFIER_LEAD_PREFIX: str = "涉诈类型研判"  # leak-scan: allow existing generic report field label
 _PRIOR_CLASSIFIER_LEAD_PREFIXES: tuple[str, ...] = (_PRIOR_CLASSIFIER_LEAD_PREFIX, "应用类型研判")
 _OBSERVED_CONTACT_SOURCES: frozenset[str] = frozenset({"runtime", "runtime-pcap"})
+_NON_DIRECT_CASE_SOURCES: frozenset[str] = frozenset(
+    {"derived-native", "derived-hermes", "external-web-observation"}
+)
 _ADMISSION_WEAK_STRUCTURE: frozenset[str] = frozenset(
     {"invalid", "malformed", "failed", "unsupported", "name-only"}
 )
@@ -1273,6 +1276,79 @@ def _append_bounded(parts: list[str], remaining: int, raw: object, item_cap: int
     return remaining
 
 
+def _append_cleaned_bounded(
+    parts: list[str],
+    remaining: int,
+    raw: object,
+    *,
+    read_cap: int = MAX_ITEM_CHARS,
+    emit_cap: int = 128,
+) -> int:
+    """Strip anti-fraud warning clauses before applying the shorter emission cap."""
+    if remaining <= 0 or not isinstance(raw, str) or not raw:
+        return remaining
+    cleaned = _strip_anti_fraud_warning_clauses(raw[:read_cap])
+    if not cleaned:
+        return remaining
+    chunk = cleaned[: min(emit_cap, remaining)]
+    if chunk:
+        parts.append(chunk)
+        return remaining - len(chunk) - 1
+    return remaining
+
+
+def _is_admitted_flag(value: object) -> bool:
+    """Strictly accept only omitted (None) or boolean True; reject False, 0, 1, strings."""
+    return value is None or value is True
+
+
+def _evidence_item_is_direct(ev: object) -> bool:
+    source = ev.get("source") if isinstance(ev, dict) else _safe_field(ev, "source", None)
+    if isinstance(source, str) and source.strip().casefold() in _NON_DIRECT_CASE_SOURCES:
+        return False
+    raw_scope = ev.get("scope") if isinstance(ev, dict) else _safe_field(ev, "scope", None)
+    if raw_scope is None:
+        raw_scope = (
+            ev.get("evidence_scope")
+            if isinstance(ev, dict)
+            else _safe_field(ev, "evidence_scope", None)
+        )
+    if raw_scope is not None and _strict_scope_str(raw_scope) != "case_evidence":
+        return False
+    return True
+
+
+def _refs_are_direct(raw_refs: object) -> bool:
+    refs = _safe_iter(raw_refs, max_items=MAX_SOURCE_REFS_PER_LEAD)
+    structured = [
+        ev
+        for ev in refs
+        if ev is not None
+        and not isinstance(ev, (str, bytes, int, float, bool, list, tuple, set))
+    ]
+    if not structured:
+        return True
+    return any(_evidence_item_is_direct(ev) for ev in structured)
+
+
+def _endpoint_is_direct(ep: object) -> bool:
+    """Return False when an endpoint carries non-direct source or non-case-evidence scope."""
+    ep_source = ep.get("source") if isinstance(ep, dict) else _safe_field(ep, "source", None)
+    if isinstance(ep_source, str) and ep_source.strip().casefold() in _NON_DIRECT_CASE_SOURCES:
+        return False
+    ep_scope = (
+        ep.get("evidence_scope")
+        if isinstance(ep, dict)
+        else _safe_field(ep, "evidence_scope", None)
+    )
+    if ep_scope is None:
+        ep_scope = ep.get("scope") if isinstance(ep, dict) else _safe_field(ep, "scope", None)
+    if ep_scope is not None and _strict_scope_str(ep_scope) != "case_evidence":
+        return False
+    raw_evs = ep.get("evidences") if isinstance(ep, dict) else _safe_field(ep, "evidences", None)
+    return _refs_are_direct(raw_evs)
+
+
 def _is_prior_classifier_lead(lead: object) -> bool:
     raw_val = lead.get("value") if isinstance(lead, dict) else _safe_field(lead, "value", None)
     refs = (
@@ -1428,7 +1504,9 @@ def _build_signal_fields(
     fields: dict[str, Any] = {
         "perms": set(),
         "path_mask": 0,
+        "direct_path_mask": 0,
         "corpus": "",
+        "direct_corpus": "",
         "sdks_text": "",
         "payment_kw_text": "",
         "contact_kinds": set(),
@@ -1500,10 +1578,13 @@ def _build_signal_fields(
                 if isinstance(corpus_raw, str)
                 else ""
             )
+            view_path_mask = _scan_path_mask(paths_lower)
             fields = {
                 "perms": perms,
-                "path_mask": _scan_path_mask(paths_lower),
+                "path_mask": view_path_mask,
+                "direct_path_mask": view_path_mask,
                 "corpus": corpus_clean,
+                "direct_corpus": corpus_clean,
                 "sdks_text": sdks_raw[:MAX_SDKS_CHARS].lower() if isinstance(sdks_raw, str) else "",
                 "payment_kw_text": pay_raw[:MAX_PAY_KW_CHARS].lower()
                 if isinstance(pay_raw, str)
@@ -1540,28 +1621,58 @@ def _build_signal_fields(
                     perms_set.add(short.upper())
 
             ep_path_parts: list[str] = []
+            direct_ep_path_parts: list[str] = []
             ep_corpus_parts: list[str] = []
+            direct_ep_corpus_parts: list[str] = []
             rem_paths = MAX_PATHS_CHARS
+            rem_direct_paths = MAX_PATHS_CHARS
             rem_ep_c_init = MAX_ENDPOINT_CORPUS_CHARS
+            rem_direct_ep_c_init = MAX_ENDPOINT_CORPUS_CHARS
             for ep in endpoints:
                 val = ep.get("value") if isinstance(ep, dict) else _safe_field(ep, "value", None)
                 if isinstance(val, str) and val:
-                    if rem_paths > 0:
-                        path_only = _extract_url_path_bounded(val, MAX_ENDPOINT_CHARS)
-                        if path_only:
+                    is_direct_ep = _endpoint_is_direct(ep)
+                    path_only = (
+                        _extract_url_path_bounded(val, MAX_ENDPOINT_CHARS)
+                        if (rem_paths > 0 or (is_direct_ep and rem_direct_paths > 0))
+                        else ""
+                    )
+                    if path_only:
+                        if rem_paths > 0:
                             bounded = _truncate_path_at_segment_boundary(path_only, rem_paths)
                             if bounded:
                                 ep_path_parts.append(bounded)
                                 rem_paths -= len(bounded) + 1
-                    if rem_ep_c_init > 0:
-                        ep_slice = val[:MAX_ENDPOINT_CHARS]
-                        ep_corpus_parts.append(ep_slice[:rem_ep_c_init])
-                        rem_ep_c_init -= len(ep_slice) + 1
+                        if is_direct_ep and rem_direct_paths > 0:
+                            bounded_d = _truncate_path_at_segment_boundary(
+                                path_only, rem_direct_paths
+                            )
+                            if bounded_d:
+                                direct_ep_path_parts.append(bounded_d)
+                                rem_direct_paths -= len(bounded_d) + 1
+                    ep_clean = (
+                        _strip_anti_fraud_warning_clauses(val[:MAX_ENDPOINT_CHARS])
+                        if (rem_ep_c_init > 0 or (is_direct_ep and rem_direct_ep_c_init > 0))
+                        else ""
+                    )
+                    if ep_clean:
+                        if rem_ep_c_init > 0:
+                            ep_corpus_parts.append(ep_clean[:rem_ep_c_init])
+                            rem_ep_c_init -= len(ep_clean) + 1
+                        if is_direct_ep and rem_direct_ep_c_init > 0:
+                            direct_ep_corpus_parts.append(ep_clean[:rem_direct_ep_c_init])
+                            rem_direct_ep_c_init -= len(ep_clean) + 1
             paths_lower = " ".join(ep_path_parts).lower() if ep_path_parts else ""
             path_mask = _scan_path_mask(paths_lower)
+            direct_paths_lower = (
+                " ".join(direct_ep_path_parts).lower() if direct_ep_path_parts else ""
+            )
+            direct_path_mask = _scan_path_mask(direct_paths_lower)
 
             corpus_parts: list[str] = []
+            direct_corpus_parts: list[str] = []
             rem_corpus = MAX_CORPUS_CHARS
+            rem_direct_corpus = MAX_CORPUS_CHARS
             for finding in findings:
                 f_title = (
                     finding.get("title")
@@ -1573,6 +1684,12 @@ def _build_signal_fields(
                     if isinstance(finding, dict)
                     else _safe_field(finding, "description", None)
                 )
+                f_refs = (
+                    finding.get("evidences")
+                    if isinstance(finding, dict)
+                    else _safe_field(finding, "evidences", None)
+                )
+                is_direct_finding = _refs_are_direct(f_refs)
                 skip_desc = False
                 if isinstance(f_title, str) and f_title:
                     title_raw = f_title[:MAX_ITEM_CHARS]
@@ -1580,18 +1697,28 @@ def _build_signal_fields(
                     if not title_clean and _RE_ANTI_FRAUD_MARKER.search(title_raw) is not None:
                         skip_desc = True
                     elif title_clean:
-                        chunk = title_clean[:rem_corpus]
-                        corpus_parts.append(chunk)
-                        rem_corpus -= len(chunk) + 1
-                        if rem_corpus <= 0:
+                        if rem_corpus > 0:
+                            chunk = title_clean[:rem_corpus]
+                            corpus_parts.append(chunk)
+                            rem_corpus -= len(chunk) + 1
+                        if is_direct_finding and rem_direct_corpus > 0:
+                            d_chunk = title_clean[:rem_direct_corpus]
+                            direct_corpus_parts.append(d_chunk)
+                            rem_direct_corpus -= len(d_chunk) + 1
+                        if rem_corpus <= 0 and rem_direct_corpus <= 0:
                             break
                 if (not skip_desc) and isinstance(f_desc, str) and f_desc:
                     desc_clean = _strip_anti_fraud_warning_clauses(f_desc[:MAX_ITEM_CHARS])
                     if desc_clean:
-                        chunk = desc_clean[:rem_corpus]
-                        corpus_parts.append(chunk)
-                        rem_corpus -= len(chunk) + 1
-                        if rem_corpus <= 0:
+                        if rem_corpus > 0:
+                            chunk = desc_clean[:rem_corpus]
+                            corpus_parts.append(chunk)
+                            rem_corpus -= len(chunk) + 1
+                        if is_direct_finding and rem_direct_corpus > 0:
+                            d_chunk = desc_clean[:rem_direct_corpus]
+                            direct_corpus_parts.append(d_chunk)
+                            rem_direct_corpus -= len(d_chunk) + 1
+                        if rem_corpus <= 0 and rem_direct_corpus <= 0:
                             break
 
             c2_present = False
@@ -1600,7 +1727,7 @@ def _build_signal_fields(
             for lead in leads:
                 if _is_prior_classifier_lead(lead):
                     continue
-                if rem_corpus > 0:
+                if rem_corpus > 0 or rem_direct_corpus > 0:
                     l_val = (
                         lead.get("value")
                         if isinstance(lead, dict)
@@ -1611,6 +1738,12 @@ def _build_signal_fields(
                         if isinstance(lead, dict)
                         else _safe_field(lead, "notes", None)
                     )
+                    l_refs = (
+                        lead.get("source_refs")
+                        if isinstance(lead, dict)
+                        else _safe_field(lead, "source_refs", None)
+                    )
+                    is_direct_lead = _refs_are_direct(l_refs)
                     skip_notes = False
                     if isinstance(l_val, str) and l_val:
                         val_raw = l_val[:MAX_ITEM_CHARS]
@@ -1618,15 +1751,30 @@ def _build_signal_fields(
                         if not val_clean and _RE_ANTI_FRAUD_MARKER.search(val_raw) is not None:
                             skip_notes = True
                         elif val_clean:
-                            chunk = val_clean[:rem_corpus]
-                            corpus_parts.append(chunk)
-                            rem_corpus -= len(chunk) + 1
-                    if (not skip_notes) and rem_corpus > 0 and isinstance(l_notes, str) and l_notes:
+                            if rem_corpus > 0:
+                                chunk = val_clean[:rem_corpus]
+                                corpus_parts.append(chunk)
+                                rem_corpus -= len(chunk) + 1
+                            if is_direct_lead and rem_direct_corpus > 0:
+                                d_chunk = val_clean[:rem_direct_corpus]
+                                direct_corpus_parts.append(d_chunk)
+                                rem_direct_corpus -= len(d_chunk) + 1
+                    if (
+                        (not skip_notes)
+                        and (rem_corpus > 0 or (is_direct_lead and rem_direct_corpus > 0))
+                        and isinstance(l_notes, str)
+                        and l_notes
+                    ):
                         notes_clean = _strip_anti_fraud_warning_clauses(l_notes[:MAX_ITEM_CHARS])
                         if notes_clean:
-                            chunk = notes_clean[:rem_corpus]
-                            corpus_parts.append(chunk)
-                            rem_corpus -= len(chunk) + 1
+                            if rem_corpus > 0:
+                                chunk = notes_clean[:rem_corpus]
+                                corpus_parts.append(chunk)
+                                rem_corpus -= len(chunk) + 1
+                            if is_direct_lead and rem_direct_corpus > 0:
+                                d_chunk = notes_clean[:rem_direct_corpus]
+                                direct_corpus_parts.append(d_chunk)
+                                rem_direct_corpus -= len(d_chunk) + 1
                 if not (rt_c2_present and rt_implant_attr):
                     if _lead_is_c2(lead):
                         c2_present = True
@@ -1642,27 +1790,92 @@ def _build_signal_fields(
                 max_item_chars=128,
             )
             for kw in payment_kws:
-                if rem_corpus <= 0:
+                if rem_corpus > 0:
+                    chunk = kw[: min(128, rem_corpus)]
+                    corpus_parts.append(chunk)
+                    rem_corpus -= len(chunk) + 1
+                if rem_direct_corpus > 0:
+                    d_chunk = kw[: min(128, rem_direct_corpus)]
+                    direct_corpus_parts.append(d_chunk)
+                    rem_direct_corpus -= len(d_chunk) + 1
+                if rem_corpus <= 0 and rem_direct_corpus <= 0:
                     break
-                chunk = kw[: min(128, rem_corpus)]
-                corpus_parts.append(chunk)
-                rem_corpus -= len(chunk) + 1
 
-            rem_corpus = _append_bounded(
-                corpus_parts, rem_corpus, _safe_map_get(raw_meta, "version_name"), 256
+            version_name_raw = _safe_map_get(raw_meta, "version_name")
+            uni_app_name_raw = _safe_map_get(raw_meta, "uni_app_name")
+            rem_corpus = _append_bounded(corpus_parts, rem_corpus, version_name_raw, 256)
+            rem_direct_corpus = _append_bounded(
+                direct_corpus_parts, rem_direct_corpus, version_name_raw, 256
             )
-            rem_corpus = _append_bounded(
-                corpus_parts, rem_corpus, _safe_map_get(raw_meta, "uni_app_name"), 256
+            rem_corpus = _append_bounded(corpus_parts, rem_corpus, uni_app_name_raw, 256)
+            rem_direct_corpus = _append_bounded(
+                direct_corpus_parts, rem_direct_corpus, uni_app_name_raw, 256
             )
+
             rem_ep_c = min(MAX_ENDPOINT_CORPUS_CHARS, rem_corpus)
             for ep_val in ep_corpus_parts:
                 if rem_ep_c <= 0:
                     break
                 chunk = ep_val[: min(MAX_ENDPOINT_CHARS, rem_ep_c)]
                 corpus_parts.append(chunk)
-                rem_ep_c -= len(chunk) + 1
+                used = len(chunk) + 1
+                rem_ep_c -= used
+                rem_corpus -= used
+
+            rem_direct_ep_c = min(MAX_ENDPOINT_CORPUS_CHARS, rem_direct_corpus)
+            for ep_val in direct_ep_corpus_parts:
+                if rem_direct_ep_c <= 0:
+                    break
+                d_chunk = ep_val[: min(MAX_ENDPOINT_CHARS, rem_direct_ep_c)]
+                direct_corpus_parts.append(d_chunk)
+                used_d = len(d_chunk) + 1
+                rem_direct_ep_c -= used_d
+                rem_direct_corpus -= used_d
+
+            hermes_meta = _safe_map_get(raw_meta, "hermes_analysis")
+            if (
+                isinstance(hermes_meta, dict)
+                and hermes_meta.get("status") in ("ok", "partial")
+                and _is_admitted_flag(hermes_meta.get("admitted"))
+            ):
+                for cue in _as_str_list(
+                    hermes_meta.get("feature_candidates"),
+                    max_items=128,
+                    max_item_chars=MAX_ITEM_CHARS,
+                ):
+                    if rem_corpus <= 0:
+                        break
+                    rem_corpus = _append_cleaned_bounded(
+                        corpus_parts,
+                        rem_corpus,
+                        cue,
+                        read_cap=MAX_ITEM_CHARS,
+                        emit_cap=128,
+                    )
+
+            flutter_meta = _safe_map_get(raw_meta, "flutter_analysis")
+            if (
+                isinstance(flutter_meta, dict)
+                and flutter_meta.get("status") in ("ok", "partial")
+                and _is_admitted_flag(flutter_meta.get("admitted"))
+            ):
+                for term in _as_str_list(
+                    flutter_meta.get("business_terms"),
+                    max_items=128,
+                    max_item_chars=MAX_ITEM_CHARS,
+                ):
+                    if rem_corpus <= 0:
+                        break
+                    rem_corpus = _append_cleaned_bounded(
+                        corpus_parts,
+                        rem_corpus,
+                        term,
+                        read_cap=MAX_ITEM_CHARS,
+                        emit_cap=128,
+                    )
 
             corpus = " ".join(corpus_parts).lower()
+            direct_corpus = " ".join(direct_corpus_parts).lower()
             sdks_list = _as_str_list(
                 _safe_map_get(raw_meta, "sdks"), max_items=MAX_SDKS, max_item_chars=128
             )
@@ -1689,7 +1902,9 @@ def _build_signal_fields(
             fields = {
                 "perms": perms_set,
                 "path_mask": path_mask,
+                "direct_path_mask": direct_path_mask,
                 "corpus": corpus,
+                "direct_corpus": direct_corpus,
                 "sdks_text": sdks_text,
                 "payment_kw_text": payment_kw_text,
                 "contact_kinds": contact_kinds_set,
@@ -1749,14 +1964,20 @@ def extract_signal_features(
     sms_stealer_combo = ("READ_SMS" in perms and "RECEIVE_SMS" in perms) or (
         "SEND_SMS" in perms and "RECEIVE_SMS" in perms
     )
-    has_path_rat = bool(path_mask & _PATH_BIT_RAT)
-    has_path_sms_exfil = bool(path_mask & _PATH_BIT_SMS_EXFIL)
-    has_text_rat = _contains_any(corpus, _TEXT_RAT_CONTROL_TOKENS)
+    guard_corpus: str = (
+        fields["direct_corpus"] if repack_verdict == "repack_suspected" else corpus
+    )
+    guard_path_mask: int = (
+        fields["direct_path_mask"] if repack_verdict == "repack_suspected" else path_mask
+    )
+    has_path_rat = bool(guard_path_mask & _PATH_BIT_RAT)
+    has_path_sms_exfil = bool(guard_path_mask & _PATH_BIT_SMS_EXFIL)
+    has_text_rat = _contains_any(guard_corpus, _TEXT_RAT_CONTROL_TOKENS)
     has_text_sms_trojan = allow_corpus_guard_unlock and _contains_any(
-        corpus, _TEXT_SMS_TROJAN_TOKENS
+        guard_corpus, _TEXT_SMS_TROJAN_TOKENS
     )
     has_text_blackmail = allow_corpus_guard_unlock and _contains_any(
-        corpus, _TEXT_BLACKMAIL_TOKENS
+        guard_corpus, _TEXT_BLACKMAIL_TOKENS
     )
     sms_stealer_exfil_combo = sms_stealer_combo and (
         has_text_sms_trojan or has_path_sms_exfil or bool(fields["implant_attributed"])

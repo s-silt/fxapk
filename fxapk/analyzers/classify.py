@@ -134,11 +134,17 @@ class _Score:
 # ---------------------------------------------------------------------------
 
 
+def _is_admitted_flag(value: object) -> bool:
+    """Strictly accept only omitted (None) or boolean True; reject False, 0, 1, strings."""
+    return value is None or value is True
+
+
 def _run_rd6_calibrated(
     features: list[int],
     *,
     weights_path: Path | None = None,
     direct_supported: bool = True,
+    expected_direct_type: str | None = None,
 ) -> tuple[ClassificationResult | None, dict[str, Any]]:
     """Run canonical-verified RD6 int64 classifier; fail closed to fallback metadata on error."""
     try:
@@ -158,7 +164,10 @@ def _run_rd6_calibrated(
         }
 
     cal_result = classify_feature_vector(features, model)
-    is_calibrated_decision = bool(cal_result.produce_investigation_lead and direct_supported)
+    type_agrees = expected_direct_type is None or cal_result.type == expected_direct_type
+    is_calibrated_decision = bool(
+        cal_result.produce_investigation_lead and direct_supported and type_agrees
+    )
     meta = {
         **cal_result.to_dict(include_diagnostics=False),
         "decision_kind": "calibrated_classification" if is_calibrated_decision else "heuristic_candidate",
@@ -257,10 +266,24 @@ def _collect_report_derived_refs(report: "Report", label: str) -> tuple[list[Evi
                     seen.add(src)
                     sources.append(src)
     meta = _safe_dict(getattr(report, "meta", None))
-    if isinstance(meta.get("hermes_analysis"), dict) and "derived-hermes" not in seen:
+    hermes_meta = meta.get("hermes_analysis")
+    if (
+        isinstance(hermes_meta, dict)
+        and hermes_meta.get("status") in _USABLE_DERIVED_STATUSES
+        and _is_admitted_flag(hermes_meta.get("admitted"))
+        and _as_str_list(hermes_meta.get("feature_candidates"))
+        and "derived-hermes" not in seen
+    ):
         seen.add("derived-hermes")
         sources.append("derived-hermes")
-    if isinstance(meta.get("flutter_analysis"), dict) and "derived-native" not in seen:
+    flutter_meta = meta.get("flutter_analysis")
+    if (
+        isinstance(flutter_meta, dict)
+        and flutter_meta.get("status") in _USABLE_DERIVED_STATUSES
+        and _is_admitted_flag(flutter_meta.get("admitted"))
+        and _as_str_list(flutter_meta.get("business_terms"))
+        and "derived-native" not in seen
+    ):
         seen.add("derived-native")
         sources.append("derived-native")
     if sources:
@@ -363,10 +386,20 @@ def _append_calibrated_lead(
             source_refs=refs,
         )
     else:
-        refs = (
-            list(source_refs)
-            if source_refs is not None
-            else [
+        if source_refs:
+            refs = [
+                ref
+                if ref.scope is EvidenceScope.BATCH_REFERENCE
+                else Evidence(
+                    source=ref.source,
+                    location=ref.location,
+                    snippet=ref.snippet,
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+                for ref in source_refs
+            ]
+        else:
+            refs = [
                 Evidence(
                     source="analysis-derived",
                     location="rd6_calibrated",
@@ -374,7 +407,6 @@ def _append_calibrated_lead(
                     scope=EvidenceScope.BATCH_REFERENCE,
                 )
             ]
-        )
         lead = Lead(
             category=LeadCategory.CONFIG_KEY,
             value=f"应用类型研判：{cal_result.type}",
@@ -421,6 +453,11 @@ def classify_app(report: "Report", *, weights_path: Path | None = None) -> None:
             features,
             weights_path=weights_path,
             direct_supported=direct_cal_hit,
+            expected_direct_type=(
+                direct_cal_result.type
+                if (direct_cal_hit and direct_cal_result is not None)
+                else None
+            ),
         )
 
         # Repack suspicion alone must not drive a category.
@@ -978,12 +1015,20 @@ def _build_corpus(
 
     if derived_sources is None or "derived-hermes" in derived_sources:
         hermes = meta.get("hermes_analysis")
-        if isinstance(hermes, dict) and hermes.get("status") in _USABLE_DERIVED_STATUSES:
+        if (
+            isinstance(hermes, dict)
+            and hermes.get("status") in _USABLE_DERIVED_STATUSES
+            and _is_admitted_flag(hermes.get("admitted"))
+        ):
             for cue in _as_str_list(hermes.get("feature_candidates")):
                 parts.append(cue)
     if derived_sources is None or "derived-native" in derived_sources:
         flutter = meta.get("flutter_analysis")
-        if isinstance(flutter, dict) and flutter.get("status") in _USABLE_DERIVED_STATUSES:
+        if (
+            isinstance(flutter, dict)
+            and flutter.get("status") in _USABLE_DERIVED_STATUSES
+            and _is_admitted_flag(flutter.get("admitted"))
+        ):
             for term in _as_str_list(flutter.get("business_terms"))[:128]:
                 parts.append(term)
 

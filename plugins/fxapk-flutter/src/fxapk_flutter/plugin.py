@@ -16,6 +16,7 @@ import struct
 from sys import platform
 import time
 from typing import Any, BinaryIO, Callable, Iterator, cast
+import unicodedata
 from urllib.parse import urlsplit
 import uuid
 import zipfile
@@ -39,6 +40,7 @@ _ELF_HEADER_BYTES = 64
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
 _LIBFLUTTER_ARM64 = "lib/arm64-v8a/libflutter.so"
+_TARGET_MEMBERS = (_LIBAPP_ARM64, _LIBFLUTTER_ARM64)
 
 app = typer.Typer(help="Offline Flutter AOT tools. Deep analysis requires a prepared Blutter toolchain.")
 
@@ -463,6 +465,71 @@ class _VerifiedChunkStream(io.BufferedIOBase):
         return self.read(size)
 
 
+def _canonical_collision_key(raw_name: str) -> str:
+    """Canonicalize a ZIP member name for fail-closed target/ancestor/descendant collision checks."""
+    normalized = unicodedata.normalize("NFKC", raw_name).replace("\\", "/").casefold()
+    stack: list[str] = []
+    for raw_seg in normalized.split("/"):
+        seg = "".join(ch for ch in raw_seg if ord(ch) >= 32).strip()
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if stack:
+                stack.pop()
+            continue
+        while seg and (seg[-1] == "." or seg[-1].isspace()):
+            seg = seg[:-1]
+        seg = seg.lstrip()
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(seg)
+    return "/".join(stack)
+
+
+def _canonical_collision_keys(raw_name: str) -> tuple[str, ...]:
+    """Return canonical collision keys for *raw_name* (full NUL-stripped plus pre-NUL prefix)."""
+    full = _canonical_collision_key(raw_name)
+    if "\x00" not in raw_name:
+        return (full,)
+    prefix = _canonical_collision_key(raw_name.split("\x00", 1)[0])
+    if prefix == full:
+        return (full,)
+    return (full, prefix)
+
+
+def _item_collision_keys(item: zipfile.ZipInfo) -> tuple[str, ...]:
+    """Collect deduplicated canonical collision keys from filename, orig_filename, and UTF-8 fallback."""
+    candidates = [item.filename, item.orig_filename]
+    if not (item.flag_bits & 0x800) and not item.orig_filename.isascii():
+        utf8_alt = item.orig_filename.encode("cp437", errors="ignore").decode("utf-8", errors="replace")
+        candidates.append(utf8_alt)
+    keys: list[str] = []
+    for raw in candidates:
+        for key in _canonical_collision_keys(raw):
+            if key not in keys:
+                keys.append(key)
+    return tuple(keys)
+
+
+def _is_exact_empty_ancestor_dir(item: zipfile.ZipInfo, ancestor: str) -> bool:
+    """Return True iff *item* is an exact canonical empty directory entry for *ancestor*."""
+    expected = f"{ancestor}/"
+    mode = stat.S_IFMT(item.external_attr >> 16)
+    return (
+        item.is_dir()
+        and item.filename == expected
+        and item.orig_filename == expected
+        and item.file_size == 0
+        and item.compress_size == 0
+        and mode in (0, stat.S_IFDIR)
+        and (item.external_attr & 0x400) == 0
+    )
+
+
 class _StreamingApkZip:
     """Streaming bounded APK ZIP reader preserving BoundedApkZip invariants in O(chunk) RAM."""
 
@@ -501,55 +568,107 @@ class _StreamingApkZip:
                 if archive.start_dir != expected_cd_offset:
                     raise archive_error("archive_directory_invalid")
                 boundary = archive.start_dir
+        target_by_canonical = {
+            _canonical_collision_key(fold_key(target)): target for target in _TARGET_MEMBERS
+        }
+        target_ancestors = {
+            _canonical_collision_key("/".join(parts[:i]))
+            for target in _TARGET_MEMBERS
+            for parts in (target.split("/"),)
+            for i in range(1, len(parts))
+        }
+        target_descendant_prefixes = tuple(f"{canon}/" for canon in target_by_canonical)
+
+        canonical_target_counts: dict[str, int] = {}
+        for item in infos:
+            check_deadline(deadline)
+            for key in _item_collision_keys(item):
+                if key in target_by_canonical:
+                    canonical_target_counts[key] = canonical_target_counts.get(key, 0) + 1
+                if any(key.startswith(prefix) for prefix in target_descendant_prefixes):
+                    raise archive_error("apk_zip_path_collision")
+                if key in target_ancestors and not _is_exact_empty_ancestor_dir(item, key):
+                    raise archive_error("apk_zip_path_collision")
+
         self.files: dict[str, zipfile.ZipInfo] = {}
-        namespaces: dict[str, tuple[str, bool]] = {}
-        explicit: set[str] = set()
-        prefix_work = 0
         self.total_bytes = 0
         self._payloads: dict[str, int] = {}
         for item in sorted(infos, key=lambda row: row.header_offset, reverse=True):
             check_deadline(deadline)
-            is_dir = item.is_dir()
-            if item.orig_filename != item.filename:
-                raise archive_error("apk_zip_invalid_member_name")
-            name = validate_name(item.filename[:-1] if is_dir else item.filename)
-            key = fold_key(name)
-            if key in explicit:
-                raise archive_error("apk_zip_duplicate_member")
-            explicit.add(key)
-            parts = name.split("/")
-            prefix_work += len(parts) * len(name)
-            if len(parts) > 32 or prefix_work > 8 * 1024**2:
-                raise archive_error("apk_zip_path_index_budget")
-            for i in range(1, len(parts) + 1):
-                prefix = "/".join(parts[:i])
-                role = (prefix, i < len(parts) or is_dir)
-                if namespaces.setdefault(fold_key(prefix), role) != role:
-                    raise archive_error("apk_zip_path_collision")
-            mode = stat.S_IFMT(item.external_attr >> 16)
-            if mode not in (0, stat.S_IFDIR if is_dir else stat.S_IFREG) or item.external_attr & 0x400:
-                raise archive_error("apk_zip_unsupported_member_type")
-            if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                raise archive_error("apk_zip_unsupported_compression")
-            if item.file_size > limits.member_bytes or (is_dir and item.file_size):
+            if item.file_size < 0 or item.file_size > limits.member_bytes:
                 raise archive_error("apk_zip_member_budget")
             self.total_bytes += item.file_size
             if self.total_bytes > limits.total_bytes:
                 raise archive_error("apk_zip_total_budget")
-            read_local_header(self.stream, item, apk_alignment=True)
-            pos = self.stream.tell()
-            if item.header_offset < 0 or pos + item.compress_size > boundary:
+            if item.header_offset < 0 or item.compress_size < 0:
                 raise archive_error("apk_zip_member_overlap")
-            boundary = item.header_offset
-            if is_dir:
-                if item.compress_type == zipfile.ZIP_DEFLATED:
-                    if any(deflate_payload(self.stream, item, 0, deadline)):
-                        raise archive_error("apk_zip_directory_data")
-                elif item.compress_size or item.CRC:
-                    raise archive_error("apk_zip_directory_data")
+
+            matched_target_keys = [
+                key for key in _item_collision_keys(item) if key in target_by_canonical
+            ]
+            if matched_target_keys:
+                if len(matched_target_keys) > 1:
+                    raise archive_error("apk_zip_duplicate_member")
+                target_key = matched_target_keys[0]
+                target = target_by_canonical[target_key]
+                if item.is_dir():
+                    raise archive_error("apk_zip_path_collision")
+                if canonical_target_counts[target_key] > 1:
+                    raise archive_error("apk_zip_duplicate_member")
+                if item.orig_filename != item.filename:
+                    raise archive_error("apk_zip_invalid_member_name")
+                if item.filename != target:
+                    raise archive_error("apk_zip_duplicate_member")
+                validate_name(item.filename)
+                mode = stat.S_IFMT(item.external_attr >> 16)
+                if mode not in (0, stat.S_IFREG) or item.external_attr & 0x400:
+                    raise archive_error("apk_zip_unsupported_member_type")
+                if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise archive_error("apk_zip_unsupported_compression")
+                read_local_header(self.stream, item, apk_alignment=True)
+                pos = self.stream.tell()
+                if pos > size or pos + item.compress_size > boundary:
+                    raise archive_error("apk_zip_member_overlap")
+                boundary = item.header_offset
+                self.files[target] = item
+                self._payloads[target] = pos
             else:
-                self.files[name] = item
-                self._payloads[name] = pos
+                if item.header_offset + 30 > size or item.header_offset + 30 > boundary:
+                    raise archive_error("apk_zip_member_overlap")
+                self.stream.seek(item.header_offset)
+                header = self.stream.read(30)
+                if len(header) != 30:
+                    raise archive_error("archive_local_header_invalid")
+                signature, _, lfh_flags, _, _, _, _, _, _, namesize, extrasize = struct.unpack(
+                    "<4s5H3L2H", header
+                )
+                if signature != b"PK\x03\x04":
+                    raise archive_error("archive_local_header_invalid")
+                pos = item.header_offset + 30 + namesize + extrasize
+                if pos > size or pos + item.compress_size > boundary:
+                    raise archive_error("apk_zip_member_overlap")
+                lfh_name_raw = self.stream.read(namesize)
+                if len(lfh_name_raw) != namesize:
+                    raise archive_error("archive_local_header_invalid")
+                lfh_candidates = [
+                    lfh_name_raw.decode("utf-8" if (lfh_flags & 0x800) else "cp437", errors="replace")
+                ]
+                if not (lfh_flags & 0x800) and not lfh_name_raw.isascii():
+                    lfh_utf8 = lfh_name_raw.decode("utf-8", errors="replace")
+                    if lfh_utf8 not in lfh_candidates:
+                        lfh_candidates.append(lfh_utf8)
+                for lfh_name in lfh_candidates:
+                    for lfh_key in _canonical_collision_keys(lfh_name):
+                        if lfh_key in target_by_canonical:
+                            raise archive_error("archive_local_header_invalid")
+                        if any(lfh_key.startswith(prefix) for prefix in target_descendant_prefixes):
+                            raise archive_error("archive_local_header_invalid")
+                        if lfh_key in target_ancestors and not (
+                            lfh_name == f"{lfh_key}/"
+                            and _is_exact_empty_ancestor_dir(item, lfh_key)
+                        ):
+                            raise archive_error("archive_local_header_invalid")
+                boundary = item.header_offset
         if boundary != 0:
             raise archive_error("apk_zip_invalid_first_offset")
 

@@ -616,3 +616,231 @@ def test_rd8_incomplete_evidence_blocks_self_built() -> None:
         out = rd8.evaluate_repack_isolation(broken, policy)
         assert out["verdict"] != "self_built", f"{field}={bad_val!r} must block self_built"
         assert out["safety_gates"]["evidence_incomplete"] is True
+
+
+def test_rd6_cross_platform_derived_corpus_gating_repack_guard_and_quarantine() -> None:
+    """PR-I1: Flutter/Hermes derived strings feed RD6 corpus with strict status/admitted/repack/quarantine gates."""
+    from fxapk.analyzers.classify import _build_direct_report, _collect_report_derived_refs
+    from fxapk.core.models import (
+        ADVICE_REVIEW,
+        DOWNGRADE_EVIDENCE_SCOPE,
+        Confidence,
+        has_case_evidence,
+    )
+
+    # 1) Usable flutter_analysis.business_terms & hermes_analysis.feature_candidates enter RD6 features
+    #    and differ strictly from _build_direct_report(report).
+    flutter_rep = _blank_report(
+        flutter_analysis={
+            "status": "partial",
+            "business_terms": ["刷单返佣", "抢单任务", "反诈提醒：警惕裸聊敲诈上传通讯录"],
+        }
+    )
+    flutter_vec = rd6.extract_signal_features(flutter_rep)
+    flutter_direct_vec = rd6.extract_signal_features(_build_direct_report(flutter_rep))
+    assert flutter_vec != flutter_direct_vec
+    flutter_dict = rd6.extract_signal_feature_dict(flutter_rep)
+    assert flutter_dict["text_task_rebate"] == 1
+    assert flutter_dict["text_blackmail_extortion"] == 0
+
+    hermes_rep = _blank_report(
+        hermes_analysis={
+            "status": "ok",
+            "feature_candidates": ["彩票下注", "反诈宣传：防范刷单返佣"],
+        }
+    )
+    hermes_vec = rd6.extract_signal_features(hermes_rep)
+    hermes_direct_vec = rd6.extract_signal_features(_build_direct_report(hermes_rep))
+    assert hermes_vec != hermes_direct_vec
+    hermes_dict = rd6.extract_signal_feature_dict(hermes_rep)
+    assert hermes_dict["text_gambling_bet"] == 1
+    assert hermes_dict["text_task_rebate"] == 0
+
+    # 2) status="failed", status="unavailable", admitted!=True/None, and empty candidate lists
+    #    are ignored in RD6 & derived refs.
+    for bad_meta in (
+        {"flutter_analysis": {"status": "failed", "business_terms": ["刷单返佣"]}},
+        {"flutter_analysis": {"status": "unavailable", "business_terms": ["刷单返佣"]}},
+        {"flutter_analysis": {"status": "partial", "admitted": False, "business_terms": ["刷单返佣"]}},
+        {"flutter_analysis": {"status": "partial", "admitted": 0, "business_terms": ["刷单返佣"]}},
+        {"flutter_analysis": {"status": "partial", "admitted": "false", "business_terms": ["刷单返佣"]}},
+        {"flutter_analysis": {"status": "ok", "business_terms": []}},
+        {"hermes_analysis": {"status": "failed", "feature_candidates": ["彩票下注"]}},
+        {"hermes_analysis": {"status": "ok", "admitted": False, "feature_candidates": ["彩票下注"]}},
+        {"hermes_analysis": {"status": "ok", "admitted": 0, "feature_candidates": ["彩票下注"]}},
+        {"hermes_analysis": {"status": "ok", "admitted": "false", "feature_candidates": ["彩票下注"]}},
+        {"hermes_analysis": {"status": "ok", "feature_candidates": []}},
+    ):
+        bad_rep = _blank_report(**bad_meta)
+        bad_dict = rd6.extract_signal_feature_dict(bad_rep)
+        assert bad_dict["text_task_rebate"] == 0
+        assert bad_dict["text_gambling_bet"] == 0
+        _, ref_sources = _collect_report_derived_refs(bad_rep, "未定")
+        assert "derived-native" not in ref_sources
+        assert "derived-hermes" not in ref_sources
+
+    # 2b) Long (>128 char) anti-fraud warning sentence with warning marker past char 128 MUST
+    #     strip cleanly BEFORE 128-char truncation in both Flutter and Hermes derived lists.
+    long_warning_pad = "安全合规说明内容" * 16  # 128 chars
+    long_warning = f"刷单返佣与裸聊敲诈上传通讯录，{long_warning_pad}，反诈提醒切勿轻信"
+    assert len(long_warning) == 152 and long_warning.index("反诈") > 128
+    for long_meta in (
+        {"flutter_analysis": {"status": "partial", "business_terms": [long_warning]}},
+        {"hermes_analysis": {"status": "ok", "feature_candidates": [long_warning]}},
+    ):
+        long_rep = _blank_report(**long_meta)
+        long_feats = rd6.extract_signal_feature_dict(long_rep)
+        assert long_feats["text_task_rebate"] == 0
+        assert long_feats["text_blackmail_extortion"] == 0
+
+    # 3) repack_suspected CANNOT be unlocked by derived cross-platform strings alone.
+    repack_rep = _blank_report(
+        repack_identity={"verdict": "repack_suspected"},
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+            "android.permission.READ_SMS",
+            "android.permission.RECEIVE_SMS",
+        ],
+        flutter_analysis={
+            "status": "partial",
+            "business_terms": ["无障碍静默劫持", "短信转发木马", "通讯录群发敲诈"],
+        },
+        hermes_analysis={
+            "status": "ok",
+            "feature_candidates": ["黑屏保活控屏", "拦截银行验证码", "录屏敲诈勒索"],
+        },
+    )
+    repack_dict = rd6.extract_signal_feature_dict(repack_rep)
+    assert repack_dict["repack_suspected"] == 1
+    assert repack_dict["text_rat_remote_control"] == 0
+    assert repack_dict["rat_stealth_combo"] == 0
+    assert repack_dict["text_sms_trojan_forward"] == 0
+    assert repack_dict["sms_stealer_exfil_combo"] == 0
+    assert repack_dict["text_blackmail_extortion"] == 0
+    cal_repack = rd6.classify_feature_vector(
+        rd6.extract_signal_features(repack_rep), rd6.load_default_calibrated_weights()
+    )
+    assert cal_repack.type == rd6.UNDETERMINED_CLASS
+    assert cal_repack.produce_investigation_lead is False
+    classify_app(repack_rep)
+    assert repack_rep.meta["app_classification"]["type"] == "未定"
+    assert repack_rep.meta["app_classification"]["engine"] == "rd6_repack_guard"
+    assert _classify_leads(repack_rep) == []
+
+    # 3b) Standalone rd6.extract_signal_features + classify_feature_vector on repack_suspected
+    #     with a derived-native BATCH_REFERENCE RAT endpoint MUST stay blocked by Gate 1.
+    repack_ep_rep = _blank_report(
+        repack_identity={"verdict": "repack_suspected"},
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+            "android.permission.READ_SMS",
+            "android.permission.RECEIVE_SMS",
+        ],
+    )
+    repack_ep_rep.endpoints = [
+        Endpoint(
+            value="https://ctrl.example.test/rat/cmd?note=无障碍静默劫持",
+            kind="url",
+            evidences=[
+                Evidence(
+                    source="derived-native",
+                    location="lib/arm64-v8a/libapp.so@0x10",
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            ],
+        ),
+        Endpoint(
+            value="https://ctrl.example.test/sms/exfil",
+            kind="url",
+            evidences=[
+                Evidence(
+                    source="derived-hermes",
+                    location="hermes:assets/index.android.bundle",
+                    scope=EvidenceScope.CASE_EVIDENCE,
+                )
+            ],
+        ),
+    ]
+    repack_ep_feats = rd6.extract_signal_feature_dict(repack_ep_rep)
+    assert repack_ep_feats["repack_suspected"] == 1
+    assert repack_ep_feats["path_rat_remote_control"] == 0
+    assert repack_ep_feats["rat_stealth_combo"] == 0
+    assert repack_ep_feats["text_rat_remote_control"] == 0
+    assert repack_ep_feats["sms_stealer_exfil_combo"] == 0
+    cal_repack_ep = rd6.classify_feature_vector(
+        rd6.extract_signal_features(repack_ep_rep), rd6.load_default_calibrated_weights()
+    )
+    assert cal_repack_ep.type == rd6.UNDETERMINED_CLASS
+    assert cal_repack_ep.produce_investigation_lead is False
+    assert cal_repack_ep.reason == "repack_suspected_without_independent_c2_or_stealer"
+
+    # 3c) _run_rd6_calibrated keeps advisory_only=True when combined class disagrees with direct_cal_result.type.
+    from fxapk.analyzers.classify import _run_rd6_calibrated
+
+    rat_direct_rep = _blank_report(
+        permissions=[
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+            "android.permission.MEDIA_PROJECTION",
+        ],
+    )
+    rat_direct_rep.endpoints = [Endpoint(value="https://ctrl.example.test/rat/cmd", kind="url")]
+    rat_direct_rep.findings = [
+        Finding(id="R1", title="远控", severity=Severity.HIGH, category="behavior", description="无障碍静默劫持")
+    ]
+    rat_feats = rd6.extract_signal_features(rat_direct_rep)
+    res_same, meta_same = _run_rd6_calibrated(
+        rat_feats, direct_supported=True, expected_direct_type="远程控制"
+    )
+    assert res_same is not None and res_same.type == "远程控制"
+    assert meta_same["decision_kind"] == "calibrated_classification"
+    assert meta_same["advisory_only"] is False
+    res_diff, meta_diff = _run_rd6_calibrated(
+        rat_feats, direct_supported=True, expected_direct_type="违规放贷"
+    )
+    assert res_diff is not None and res_diff.type == "远程控制"
+    assert meta_diff["decision_kind"] == "heuristic_candidate"
+    assert meta_diff["advisory_only"] is True
+
+    # 4) Standalone RD6 hit from derived-only cross-platform strings emits quarantined
+    #    ADVICE_REVIEW / LOW / BATCH_REFERENCE lead (for both Flutter and Hermes).
+    for expected_src, derived_meta in (
+        (
+            "derived-native",
+            {"flutter_analysis": {"status": "partial", "business_terms": ["无障碍静默劫持"]}},
+        ),
+        (
+            "derived-hermes",
+            {"hermes_analysis": {"status": "ok", "feature_candidates": ["无障碍静默劫持"]}},
+        ),
+    ):
+        derived_rd6_rep = _blank_report(
+            permissions=[
+                "android.permission.BIND_ACCESSIBILITY_SERVICE",
+                "android.permission.MEDIA_PROJECTION",
+            ],
+            **derived_meta,
+        )
+        classify_app(derived_rd6_rep)
+        cls = derived_rd6_rep.meta["app_classification"]
+        assert cls["type"] == "远程控制"
+        assert cls["engine"] == "rd6_calibrated"
+        assert cls["derived_only"] is True
+        assert cls["advisory_only"] is True
+        assert cls["qualification"] == "review_only"
+        assert cls["evidence_sources"] == [expected_src]
+        leads = _classify_leads(derived_rd6_rep)
+        assert len(leads) == 1
+        lead = leads[0]
+        assert lead.value == "应用类型研判：远程控制"
+        assert lead.advice == ADVICE_REVIEW
+        assert lead.base_advice == ADVICE_REVIEW
+        assert lead.confidence is Confidence.LOW
+        assert DOWNGRADE_EVIDENCE_SCOPE in lead.downgrades
+        assert has_case_evidence(lead.source_refs) is False
+        assert lead.source_refs and all(
+            ref.source == expected_src and ref.scope is EvidenceScope.BATCH_REFERENCE
+            for ref in lead.source_refs
+        )
+
