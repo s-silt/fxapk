@@ -57,12 +57,6 @@ noise_hosts:
   - "rfc-editor.org"
   - "unicode.org"
   - "www.unicode.org"
-  - "reactjs.org"  # leak-scan: allow React 官网文档噪音域过滤规则
-  - "reactnative.dev"
-  - "react.dev"
-  - "fb.me"  # leak-scan: allow Meta 短链文档噪音域过滤规则
-  - "npmjs.org"  # leak-scan: allow npm 注册表文档噪音域过滤规则
-  - "developer.mozilla.org"  # leak-scan: allow MDN Web 标准文档噪音域过滤规则
   - "localhost"
 
 # ---- 噪音子串（命名空间 URI / 资源标识里常见，整段 URL 含之即丢弃）----

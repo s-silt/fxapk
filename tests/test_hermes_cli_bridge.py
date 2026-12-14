@@ -1425,7 +1425,7 @@ def test_native_handoff_keeps_gap_when_only_derived_hermes_or_native_endpoints_e
 
 
 def test_hermes_vendor_boilerplate_domains_pass_strict_leakscan_with_line_exemptions() -> None:
-    """PR #392 Finding 8: worker.py and newly added endpoints.yaml rules pass strict leakscan via specific per-line exemptions."""
+    """PR #392 Finding 8: worker.py vendor boilerplate rules pass strict leakscan via specific per-line exemptions."""
     from fxapk.core import leakscan
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -1433,14 +1433,9 @@ def test_hermes_vendor_boilerplate_domains_pass_strict_leakscan_with_line_exempt
     worker_findings = leakscan.scan_paths([worker_file])
     assert not leakscan.blocking(worker_findings, strict=True), worker_findings
     assert not any(f.rule == "bulk_exemption" for f in worker_findings), worker_findings
-
-    # Also verify the newly added React/MDN/npm/Meta lines in rules/endpoints.yaml carry valid per-line exemptions.
-    endpoints_lines = (repo_root / "fxapk/rules/endpoints.yaml").read_text(encoding="utf-8").splitlines()
-    added_lines = [line for line in endpoints_lines if leakscan._EXEMPT_RE.search(line)]
-    assert len(added_lines) >= 4
-    rule_findings = leakscan.scan_text("\n".join(added_lines), path="fxapk/rules/endpoints.yaml")
-    assert not leakscan.blocking(rule_findings, strict=True), rule_findings
-    assert not any(f.rule == "bulk_exemption" for f in rule_findings), rule_findings
+    worker_lines = worker_file.read_text(encoding="utf-8").splitlines()
+    exempt_lines = [line for line in worker_lines if leakscan._EXEMPT_RE.search(line)]
+    assert len(exempt_lines) >= 6
 
 
 @pytest.mark.parametrize("source_kind", ["hermes", "flutter"])

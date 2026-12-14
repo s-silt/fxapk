@@ -49,7 +49,7 @@ _PUBLIC_IPV6 = "2001:1::1"  # leak-scan: allow ip 判据阳性夹具，RFC7723 �
 #: 触发 ``domain`` 判据用：不在允许清单里的合成域名（未注册、语义自证合成）。
 _OUTSIDE_DOMAIN = "synthetic-backend.top"  # leak-scan: allow domain 判据阳性夹具，合成未注册域名
 #: 触发 ``domain`` 判据用：验证 ``rules/endpoints.yaml`` 的 ``noise_hosts`` 不被全局豁免。
-_RULE_NOISE_DOMAIN = "reactjs.org"  # leak-scan: allow 验证 endpoints.yaml noise_hosts 不全局豁免的阳性夹具
+_RULE_NOISE_DOMAIN = "kotlinlang.org"  # leak-scan: allow 验证 endpoints.yaml noise_hosts 不全局豁免的阳性夹具
 #: 触发 ``secret`` 判据用：随机键盘串，不是任何服务的凭据。刻意不含占位标记词，
 #: 否则 ``_looks_placeholder`` 会把它放行、阳性测试变成空测。
 _SECRET_VALUE = "Zk3Qw9Lm2Rt7Yb4Nc8Vp"  # leak-scan: allow secret 判据阳性夹具，合成随机串非真实凭据
