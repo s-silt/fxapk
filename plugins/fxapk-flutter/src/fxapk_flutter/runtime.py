@@ -15,6 +15,7 @@ import uuid
 from fxapk.core.proctree import run_owned
 
 from . import __version__
+from . import aot_unicode as _aot_unicode
 from .detect import inspect_pair
 from .evidence import SCHEMA, FlutterError, digest, extract, inventory, load, reject_overlapping_paths, save, validate_bundle
 from .index import INDEX_VERSION, build
@@ -138,7 +139,9 @@ def analyze(apk: Path, out: Path, toolchain: Path | None = None, *, timeout: int
         if not docker:
             raise FlutterError("docker_unavailable")
         identity = {"libapp": source["libapp"]["sha256"], "libflutter": source["libflutter"]["sha256"],
-                    "compatibility": compatibility, "tool": entry, "plugin_version": __version__, "index_version": INDEX_VERSION}
+                    "compatibility": compatibility, "tool": entry, "plugin_version": __version__,
+                    "index_version": INDEX_VERSION,
+                    "aot_unicode_grammar_version": _aot_unicode.AOT_UNICODE_GRAMMAR_VERSION}
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         cached = cache / key
         cache_hit = False

@@ -60,11 +60,16 @@ fxapk flutter query flutter-result --text contacts
 fxapk flutter attach flutter-result --report analysis/sample.json --out new-revision
 ```
 
-`auto` runs the prepared backend for identified Flutter APKs. Missing/incompatible
-tools leave explicit coverage errors while other analyzers continue. `off` skips
-deep analysis. `required` returns a nonzero exit after preserving the report if
-Flutter analysis did not succeed. `--flutter-timeout` controls the per-analysis container
-deadline; standalone `analyze` uses `--timeout`. `--no-cache` forces a fresh run.
+`auto` runs the prepared Blutter/Docker backend when a toolchain is configured,
+and falls back to bounded Docker-free Dart AOT canonical string extraction
+(`status="partial"`, `mode="aot_static_only"`, `runtime_observed=false`) when
+no toolchain is configured. Missing plugins, APK identity mismatches, or
+incompatible explicit toolchains still record explicit coverage errors while
+other analyzers continue. `off` skips deep analysis. `required` strictly
+requires a full Blutter run (`status="ok"`) and returns a nonzero exit after
+preserving the report if Flutter analysis did not succeed. `--flutter-timeout`
+controls the per-analysis container deadline; standalone `analyze` uses
+`--timeout`. `--no-cache` forces a fresh run.
 
 Every standalone output directory must be new. The content cache keys include
 both library digests, exact compatibility, toolchain identity, plugin and index
@@ -128,11 +133,21 @@ business coverage. The VM pool, noncanonical strings and arbitrary rodata are
 not searched. Unknown layouts, budget exhaustion and invalid text return
 `unavailable` with a reason and **no counts**.
 
-Only the tested compressed-pointer Android ARM64 product snapshot is admitted.
-The reader bounds the stream to 16 MiB, 262144 objects, 4096 clusters, 65536
-canonical strings and 4096 UTF-16 units per wide string. It walks supported
+Only the eight empirically verified compressed-pointer Android ARM64 product
+Dart AOT snapshots (Dart 3.2.6, 3.5.3, 3.6.0, 3.9.2, 3.10.9, 3.11.4, 3.12.0,
+3.12.2) are admitted; unverified snapshot hashes, non-ARM64 ELFs, corrupted
+clusters, and unpaired UTF-16 surrogates fail closed as `unavailable`.
+The reader bounds the stream to 16 MiB, 524288 objects, 4096 clusters, 131072
+canonical strings and 4096 UTF-16 units per decoded string. It walks verified
 allocation records and cross-checks **every** first-cluster fill length before
 decoding. Uncompressed snapshots use a different representation.
+In Docker-free `auto` fallback mode (`extract_aot_static_candidates`), verified
+`OneByteString` and `TwoByteString` entries yield bounded static URL candidates
+(`<= 256`, tagged `derived-native`, `runtime_observed=false`, `reachability=unknown`,
+excluding Dart/Flutter/W3C/ICU SDK boilerplate) and bounded readable Chinese
+business phrases (`<= 128`, gated by whole-object character legality,
+GB2312/Big5 Level-1 density, and ICU/MaterialLocalizations boilerplate
+filtering). Raw `business_terms` are never projected into compact digests.
 See Dart 3.10.9 [snapshot boundaries](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/snapshot.h),
 [cluster order and StringSerializationCluster](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/app_snapshot.cc)
 and [integer encoding](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/datastream.h).

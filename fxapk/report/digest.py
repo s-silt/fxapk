@@ -1024,7 +1024,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         coverage = coverage if isinstance(coverage, dict) else {}
         compatibility = flutter.get("compatibility")
         compatibility = compatibility if isinstance(compatibility, dict) else {}
-        digest["flutter_analysis"] = {
+        flutter_view: dict[str, Any] = {
             "status": flutter.get("status"), "reason": flutter.get("reason"),
             "dart_version": compatibility.get("dart_version"), "abi": compatibility.get("abi"),
             "functions": coverage.get("functions"), "direct_calls": coverage.get("direct_calls"),
@@ -1032,6 +1032,51 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
             "unresolved_indirect_calls": coverage.get("unresolved_indirect_calls"),
             "runtime_observed": False,
         }
+        aot_static = flutter.get("aot_static")
+        if isinstance(aot_static, dict):
+            mode = flutter.get("mode")
+            if isinstance(mode, str) and mode:
+                flutter_view["mode"] = mode
+            url_count = flutter.get("extracted_url_count")
+            if not (isinstance(url_count, int) and not isinstance(url_count, bool)):
+                raw_uc = aot_static.get("url_count")
+                url_count = raw_uc if isinstance(raw_uc, int) and not isinstance(raw_uc, bool) else None
+            url_total = aot_static.get("url_total_matched")
+            if not (isinstance(url_total, int) and not isinstance(url_total, bool)):
+                raw_ut = flutter.get("url_total_matched")
+                url_total = raw_ut if isinstance(raw_ut, int) and not isinstance(raw_ut, bool) else None
+            url_truncated = bool(
+                aot_static.get("url_budget_truncated") or flutter.get("url_budget_truncated")
+            )
+            term_count = flutter.get("business_term_count")
+            if not (isinstance(term_count, int) and not isinstance(term_count, bool)):
+                raw_tc = aot_static.get("business_term_count")
+                term_count = raw_tc if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) else None
+            term_total = aot_static.get("business_term_total_matched")
+            if not (isinstance(term_total, int) and not isinstance(term_total, bool)):
+                raw_tt = flutter.get("business_term_total_matched")
+                term_total = raw_tt if isinstance(raw_tt, int) and not isinstance(raw_tt, bool) else None
+            term_truncated = bool(
+                aot_static.get("business_term_budget_truncated")
+                or flutter.get("business_term_budget_truncated")
+            )
+            flutter_view["aot_static"] = {
+                "available": aot_static.get("available"),
+                "status": aot_static.get("status"),
+                "reason": aot_static.get("reason"),
+                "url_count": url_count,
+                "url_total_matched": url_total,
+                "url_budget_truncated": url_truncated,
+                "business_term_count": term_count,
+                "business_term_total_matched": term_total,
+                "business_term_budget_truncated": term_truncated,
+            }
+            flutter_view["url_budget_truncated"] = url_truncated
+            flutter_view["business_term_budget_truncated"] = term_truncated
+            raw_gaps = flutter.get("coverage_gaps")
+            if isinstance(raw_gaps, list):
+                flutter_view["coverage_gaps"] = [g for g in raw_gaps if isinstance(g, str) and g]
+        digest["flutter_analysis"] = flutter_view
     from fxapk.commands.hermes_bridge import project_hermes_for_digest
 
     if (hermes_view := project_hermes_for_digest(meta.get("hermes_analysis"))) is not None:

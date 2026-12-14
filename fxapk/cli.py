@@ -908,9 +908,26 @@ def analyze(
         combined_delivery = combine_deliveries(deliveries)
         _exit_if_report_delivery_failed(combined_delivery)
 
-        if flutter == "required" and report.meta.get("flutter_analysis", {}).get("status") != "ok":
-            typer.echo("Flutter analysis incomplete; retained other analysis results.", err=True)
-            raise typer.Exit(code=4)
+        if flutter == "required":
+            flutter_meta = report.meta.get("flutter_analysis")
+            flutter_rows = [
+                row
+                for row in (report.analyzer_status or [])
+                if isinstance(row, dict) and row.get("name") == "flutter"
+            ]
+            aot_static = flutter_meta.get("aot_static") if isinstance(flutter_meta, dict) else None
+            flutter_ok = (
+                isinstance(flutter_meta, dict)
+                and flutter_meta.get("status") == "ok"
+                and flutter_meta.get("admitted") is not False
+                and flutter_meta.get("mode") != "aot_static_only"
+                and not (isinstance(aot_static, dict) and aot_static.get("status") != "ok")
+                and bool(flutter_rows)
+                and all(row.get("status") == "ran" for row in flutter_rows)
+            )
+            if not flutter_ok:
+                typer.echo("Flutter analysis incomplete; retained other analysis results.", err=True)
+                raise typer.Exit(code=4)
 
         if effective_hermes == "required" and report.meta.get("hermes_analysis", {}).get("status") != "ok":
             typer.echo("Hermes analysis incomplete; retained other analysis results.", err=True)
