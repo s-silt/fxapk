@@ -358,7 +358,10 @@ def _normalize_host(raw_host: str) -> str | None:
         return None
 
     try:
-        return str(ipaddress.ip_address(host))
+        addr = ipaddress.ip_address(host)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            return f"::ffff:{addr.ipv4_mapped}"
+        return str(addr)
     except ValueError:
         pass
 

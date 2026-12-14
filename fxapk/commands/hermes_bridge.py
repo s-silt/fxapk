@@ -120,7 +120,13 @@ def _is_sanitized_host(value: object) -> bool:
     if any(ch in value for ch in ("://", "/", "\\", "?", "#", "@", "%")):
         return False
     try:
-        return value == str(ipaddress.ip_address(value))
+        addr = ipaddress.ip_address(value)
+        canonical = (
+            f"::ffff:{addr.ipv4_mapped}"
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None
+            else str(addr)
+        )
+        return value == canonical or value == str(addr)
     except ValueError:
         if ":" in value or "." not in value or value != value.lower():
             return False

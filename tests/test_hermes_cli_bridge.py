@@ -1711,7 +1711,7 @@ def test_pipeline_hermes_dedup_provenance_oversize_ipv6_and_strict_validator(
     shared_locs = {ev.location for ev in by_val["https://shared.example.test/v1/sync"].evidences}
     assert shared_locs == {"hermes:assets/01_a.hbc", "hermes:assets/02_b.hbc"}
     assert by_val["https://shared.example.test/v1/sync"].is_private is False
-    for priv_url in ("https://[fd00::2]/hello", "https://[fe80::1]/ping", "https://[::ffff:a00:5]/local"):
+    for priv_url in ("https://[fd00::2]/hello", "https://[fe80::1]/ping", "https://[::ffff:10.0.0.5]/local"):
         assert priv_url in by_val
         assert by_val[priv_url].is_private is True
     assert hermes_analysis._is_private_host("fd00::2") is True

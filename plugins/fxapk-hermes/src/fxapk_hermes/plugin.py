@@ -97,13 +97,20 @@ def _fail_rich_payload(reason: str) -> dict[str, Any]:
     }
 
 
+def _format_ip_address(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return f"::ffff:{addr.ipv4_mapped}"
+    return str(addr)
+
+
 def _is_sanitized_host(value: str) -> bool:
     if not value or not value.isascii() or len(value) > 253 or any(ch.isspace() for ch in value):
         return False
     if any(ch in value for ch in ("://", "/", "\\", "?", "#", "@", "%")):
         return False
     try:
-        return value == str(ipaddress.ip_address(value))
+        addr = ipaddress.ip_address(value)
+        return value == _format_ip_address(addr)
     except ValueError:
         pass
     if ":" in value or "." not in value or value != value.lower():
@@ -150,7 +157,7 @@ def _is_sanitized_url(url: object, expected_host: str) -> bool:
         return False
     normalized_host = parsed.hostname.lower().rstrip(".")
     try:
-        normalized_host = str(ipaddress.ip_address(normalized_host))
+        normalized_host = _format_ip_address(ipaddress.ip_address(normalized_host))
     except ValueError:
         pass
     return normalized_host == expected_host
