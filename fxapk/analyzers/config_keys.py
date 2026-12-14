@@ -229,6 +229,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
     name: str = "config_keys"
     meta_key_categories = {
         'config_key_count': 'record',
+        'config_keys_budget_exhausted': 'coverage',
         'config_keys_input_errors': 'coverage',
         'uni_app_name': 'signal',
         'uni_appid': 'signal',
@@ -304,6 +305,8 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 input_errors["arsc_typed_truncated"] = (
                     input_errors.get("arsc_typed_truncated", 0) + 1
                 )
+            if arsc_table.strings_truncated or arsc_table.typed_truncated:
+                result.meta["config_keys_budget_exhausted"] = True
 
         if input_errors:
             result.meta["config_keys_input_errors"] = dict(input_errors)

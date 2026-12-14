@@ -668,8 +668,82 @@ def test_parse_resources_arsc_typed_isolated_budgets_preserve_string_priority(
     )
     ck_res = ConfigKeysAnalyzer().analyze(ctx_trunc)
     assert ck_res.meta.get("config_keys_input_errors", {}).get("arsc_strings_truncated") == 1
+    assert ck_res.meta.get("config_keys_budget_exhausted") is True
     bc_res = BackendCredentialAnalyzer().analyze(ctx_trunc)
     assert bc_res.meta.get("backend_credential_budget_exhausted") == 1
+
+    # Typed-only truncation MUST emit top-level config_keys_budget_exhausted so visibility marks
+    # resources partial and blocks no_remote_config even when strings/DEX/text scans are complete!
+    from fxapk.core import visibility
+
+    ctx_typed_trunc = FakeContext(
+        package_name="com.example.typedtrunc",
+        manifest_xml='<manifest package="com.example.typedtrunc"><application/></manifest>',
+        files={"resources.arsc": raw_cap},
+    )
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 12)
+    ck_typed = ConfigKeysAnalyzer().analyze(ctx_typed_trunc)
+    assert ck_typed.meta.get("config_keys_input_errors", {}).get("arsc_typed_truncated") == 1
+    assert ck_typed.meta.get("config_keys_budget_exhausted") is True
+    vis = visibility.assess(
+        {
+            "meta": {
+                **ck_typed.meta,
+                "resource_files_scanned": 5,
+                "dex_strings_count": 100,
+            }
+        }
+    )
+    assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis["claims"]["no_remote_config"]["eligible"] is False
+    assert "no_remote_config" in vis.get("blocked_claims", [])
+
+
+def test_parse_resources_arsc_two_hop_default_alias_beats_locale_fallback() -> None:
+    """Two-hop default alias A -> B -> C (42) MUST NOT resolve to B's locale fallback (99)."""
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+
+    # A (0x7F010000): default alias -> B (0x7F010001)
+    # B (0x7F010001): default alias -> C (0x7F010002), PLUS locale direct value 99
+    # C (0x7F010002): default direct value 42
+    default_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[
+            (0, 0x01, 0x7F010001, 0),
+            (1, 0x01, 0x7F010002, 1),
+            (2, 0x10, 42, 2),
+        ],
+    )
+    locale_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[None, (1, 0x10, 99, 1)],
+        config_locale=(b"en", b"US"),
+    )
+    raw = _build_arsc(
+        global_strings=[],
+        key_strings=["int_a", "int_b", "int_c"],
+        type_strings=["integer"],
+        type_chunks=[locale_chunk, default_chunk],
+    )
+    table = parse_resources_arsc(raw)
+    assert table.resolve_reference("@integer/int_a") == "42"
+    assert table.resolve_reference("@integer/int_b") == "42"
+    assert table.resolve_reference("@integer/int_c") == "42"
+
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.alias">\n'
+        '  <application><meta-data android:name="SYNTH_RETRY" android:value="@integer/int_a"/></application>\n'
+        "</manifest>\n"
+    )
+    ctx = FakeContext(
+        package_name="com.example.alias",
+        manifest_xml=manifest,
+        files={"resources.arsc": raw},
+    )
+    res = ConfigKeysAnalyzer().analyze(ctx)
+    assert any(l.value == "SYNTH_RETRY=42" for l in res.leads)
+    assert all(l.value != "SYNTH_RETRY=99" for l in res.leads)
 
 
 def test_parse_resources_arsc_same_type_alias_enforcement_and_xml_nul_rejection() -> None:

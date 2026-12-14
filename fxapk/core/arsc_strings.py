@@ -628,62 +628,85 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                 truncated_flag=typed_truncated_flag,
             )
 
-        # Resolve up to 2 hops of string-to-string resource aliases (cycle-safe).
-        for _ in range(2):
-            resolved_any = False
-            for res_id, (prio, key_name, target_id) in list(alias_by_id.items()):
-                if target_id == res_id:
-                    continue
-                target = best_by_id.get(target_id)
-                if target is None:
-                    continue
-                existing = best_by_id.get(res_id)
-                if existing is None:
-                    if len(best_by_id) >= MAX_STRING_ENTRIES:
-                        strings_truncated_flag[0] = True
-                        break
-                    best_by_id[res_id] = (prio, key_name, target[2])
-                    resolved_any = True
-                elif prio < existing[0]:
-                    best_by_id[res_id] = (prio, key_name, target[2])
-                    resolved_any = True
-            if not resolved_any:
+        # Resolve up to 2 hops of string-to-string resource aliases by first selecting each ID's
+        # highest-priority definition (direct vs alias), then evaluating the winning chain.
+        resolved_best_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = dict(best_by_id)
+        for res_id, alias in alias_by_id.items():
+            direct = best_by_id.get(res_id)
+            if direct is not None and direct[0] <= alias[0]:
+                continue
+            visited = {res_id}
+            cur_target = alias[2]
+            resolved_val: str | None = None
+            for hop in range(2):
+                if cur_target in visited:
+                    break
+                visited.add(cur_target)
+                t_direct = best_by_id.get(cur_target)
+                t_alias = alias_by_id.get(cur_target)
+                if t_alias is not None and (t_direct is None or t_alias[0] < t_direct[0]):
+                    if hop == 0:
+                        cur_target = t_alias[2]
+                        continue
+                    break
+                if t_direct is not None:
+                    resolved_val = t_direct[2]
                 break
+            if resolved_val is not None:
+                if res_id not in resolved_best_by_id and len(resolved_best_by_id) >= MAX_STRING_ENTRIES:
+                    strings_truncated_flag[0] = True
+                    break
+                resolved_best_by_id[res_id] = (alias[0], alias[1], resolved_val)
+        best_by_id = resolved_best_by_id
 
-        # Resolve up to 2 hops of typed scalar/xml aliases (cycle-safe, same-type enforced;
-        # only xml aliases may fall back to non-empty, NUL-free string targets).
-        for _ in range(2):
-            resolved_any = False
-            for res_id, (prio, type_low, key_name, target_id) in list(typed_alias_by_id.items()):
-                if target_id == res_id:
-                    continue
-                typed_target = typed_best_by_id.get(target_id)
-                if typed_target is not None:
-                    if typed_target[1] != type_low:
+        # Resolve up to 2 hops of typed scalar/xml aliases by first selecting each ID's
+        # highest-priority definition (direct vs alias), enforcing same-type resolution
+        # (only xml aliases may fall back to non-empty, NUL-free resolved string targets).
+        resolved_typed_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = dict(
+            typed_best_by_id
+        )
+        for res_id, alias in typed_alias_by_id.items():
+            prio, type_low, key_name, target_id = alias
+            direct = typed_best_by_id.get(res_id)
+            if direct is not None and direct[0] <= prio:
+                continue
+            visited = {res_id}
+            cur_target = target_id
+            resolved_typed_val: str | None = None
+            for hop in range(2):
+                if cur_target in visited:
+                    break
+                visited.add(cur_target)
+                t_direct = typed_best_by_id.get(cur_target)
+                t_alias = typed_alias_by_id.get(cur_target)
+                t_direct_match = t_direct if (t_direct is not None and t_direct[1] == type_low) else None
+                t_alias_match = t_alias if (t_alias is not None and t_alias[1] == type_low) else None
+                if t_alias_match is not None and (
+                    t_direct_match is None or t_alias_match[0] < t_direct_match[0]
+                ):
+                    if hop == 0:
+                        cur_target = t_alias_match[3]
                         continue
-                    target_val = typed_target[3]
-                elif type_low == "xml":
-                    str_target = best_by_id.get(target_id)
-                    if str_target is None:
-                        continue
-                    cand_val = str_target[2]
-                    if not cand_val or not cand_val.strip() or "\x00" in cand_val:
-                        continue
-                    target_val = cand_val
-                else:
-                    continue
-                existing_typed = typed_best_by_id.get(res_id)
-                if existing_typed is None:
-                    if len(typed_best_by_id) >= MAX_STRING_ENTRIES:
-                        typed_truncated_flag[0] = True
-                        break
-                    typed_best_by_id[res_id] = (prio, type_low, key_name, target_val)
-                    resolved_any = True
-                elif prio < existing_typed[0]:
-                    typed_best_by_id[res_id] = (prio, type_low, key_name, target_val)
-                    resolved_any = True
-            if not resolved_any:
+                    break
+                if t_direct_match is not None:
+                    resolved_typed_val = t_direct_match[3]
+                    break
+                if type_low == "xml" and t_direct is None and t_alias is None:
+                    str_target = best_by_id.get(cur_target)
+                    if str_target is not None:
+                        cand_val = str_target[2]
+                        if cand_val and cand_val.strip() and "\x00" not in cand_val:
+                            resolved_typed_val = cand_val
                 break
+            if resolved_typed_val is not None:
+                if (
+                    res_id not in resolved_typed_by_id
+                    and len(resolved_typed_by_id) >= MAX_STRING_ENTRIES
+                ):
+                    typed_truncated_flag[0] = True
+                    break
+                resolved_typed_by_id[res_id] = (prio, type_low, key_name, resolved_typed_val)
+        typed_best_by_id = resolved_typed_by_id
 
         strings_truncated = bool(strings_truncated_flag[0] or str_budget.exhausted)
         typed_truncated = bool(typed_truncated_flag[0] or typed_budget.exhausted)
