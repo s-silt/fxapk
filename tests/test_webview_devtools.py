@@ -63,18 +63,25 @@ def _run_ws_eval_server(response_payload: dict[str, Any], *, expected_path: str)
                         f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
                     ).encode("ascii")
                 )
+                def _recv_n(n: int) -> bytes:
+                    buf = bytearray()
+                    while len(buf) < n:
+                        part = conn.recv(n - len(buf))
+                        if not part:
+                            raise EOFError("ws_short_read")
+                        buf.extend(part)
+                    return bytes(buf)
+
                 # Read masked client frame
-                head = conn.recv(2)
+                head = _recv_n(2)
                 assert len(head) == 2 and (head[1] & 0x80) != 0
                 length = head[1] & 0x7F
                 if length == 126:
-                    length = struct.unpack("!H", conn.recv(2))[0]
+                    length = struct.unpack("!H", _recv_n(2))[0]
                 elif length == 127:
-                    length = struct.unpack("!Q", conn.recv(8))[0]
-                mask = conn.recv(4)
-                body = bytearray()
-                while len(body) < length:
-                    body.extend(conn.recv(length - len(body)))
+                    length = struct.unpack("!Q", _recv_n(8))[0]
+                mask = _recv_n(4)
+                body = _recv_n(length)
                 unmasked = bytes(b ^ mask[i % 4] for i, b in enumerate(body))
                 req_json = json.loads(unmasked.decode("utf-8"))
                 seen.append(str(req_json.get("method")))
@@ -91,6 +98,12 @@ def _run_ws_eval_server(response_payload: dict[str, Any], *, expected_path: str)
                 else:
                     frame = bytes([0x81, 127]) + struct.pack("!Q", len(msg)) + msg
                 conn.sendall(frame)
+                try:
+                    conn.shutdown(socket.SHUT_WR)
+                    while conn.recv(256):
+                        pass
+                except OSError:
+                    pass
         finally:
             srv.close()
 

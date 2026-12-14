@@ -122,7 +122,17 @@ def test_capture_quality_reuses_same_endpoint_gate_and_modified_ceiling():
     report.meta["capture_quality"]["bidirectional_target_count"] = 1
     assert _stage_observations(payload, report)["dynamic"]["status"] == "complete"
     report.meta["capture_quality"]["runtime_variant"] = "modified-runtime"
-    assert _stage_observations(payload, report)["dynamic"]["status"] == "partial"
+    mod_stage = _stage_observations(payload, report)["dynamic"]
+    assert mod_stage["status"] == "complete"
+    assert mod_stage["modified_runtime"] is True
+    from fxapk.core.closure.gates import evaluate_capture_quality
+
+    assert (
+        evaluate_capture_quality(
+            report.meta["capture_quality"], strict_unmodified_closure=True
+        )["dynamic_status"]
+        == "partial"
+    )
 
 
 def test_core_requires_paired_coverage_and_clues(tmp_path):

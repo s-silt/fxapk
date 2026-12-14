@@ -520,18 +520,25 @@ def test_quality_input_source_is_reported(setup: str, expected: str) -> None:
 
 
 def test_modified_runtime_overlay_still_caps_at_partial() -> None:
-    """★T-A6：overlay 路径不得成为 modified-runtime 封顶守卫的旁路。
+    """★T-A6：overlay 路径须透传 runtime_variant=modified-runtime，且在 strict_unmodified_closure 下封顶。
 
-    signals 里带 runtime_variant=modified-runtime 时，即便清单派生出业务候选，
-    也只能到 partial —— 诱导出来的行为不能当作样本自发行为据以结案。
+    PR-R5 解锁默认口径后，无双向实连载荷时仍为 partial（单向流量不证明触达），同时保留
+    runtime_variant=modified-runtime 审计标记；启用 strict_unmodified_closure=True 时由
+    modified-runtime 封顶守卫直接封顶并带出对应原因。
     """
+    from fxapk.core.closure.gates import _capture_meta
+
     report = _pcap_only_report(remote_endpoints=2, uid_attributed=True, target_attributed=1)
     report.meta["capture_signals"] = {**_ATTRIB_SIGNALS, "runtime_variant": "modified-runtime"}
 
     quality = _quality_of(report)
     assert quality["dynamic_status"] == "partial"
     assert quality["runtime_variant"] == "modified-runtime"
-    assert "modified-runtime" in str(quality["reason"])
+
+    strict_quality = evaluate_capture_quality(_capture_meta(report), strict_unmodified_closure=True)
+    assert strict_quality["dynamic_status"] == "partial"
+    assert strict_quality["runtime_variant"] == "modified-runtime"
+    assert "modified-runtime" in str(strict_quality["reason"])
 
 
 def test_quality_input_source_survives_merge_roundtrip() -> None:

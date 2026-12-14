@@ -87,11 +87,11 @@ def test_full_not_ok_when_root_and_tcpdump_missing(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.parametrize("profile", ["full", "floor-only"])
-@pytest.mark.parametrize("path", ["first", "fallback", "no-reply", "nonzero"])
+@pytest.mark.parametrize("path", ["first", "fallback", "adb-root", "no-reply", "nonzero"])
 def test_root_detail_reports_only_probe_result(
     monkeypatch: pytest.MonkeyPatch, profile: str, path: str,
 ) -> None:
-    """只保留 root 项真实判定；两路都可能无回执，成功也不能反推是哪一路。"""
+    """只保留 root 项真实判定；支持多形态 su（adbd/su 0 sh/su -c/su 0 -c/su root sh）与 adb root 兜底。"""
     from subprocess import CompletedProcess
     from unittest.mock import Mock
 
@@ -106,11 +106,12 @@ def test_root_detail_reports_only_probe_result(
     monkeypatch.setattr(cli, "_cleanup_adb_quiet", lambda owned: None)
     hit = CompletedProcess([], 0, "uid=0(root)", "")
     miss = CompletedProcess([], 1, "", "")
-    replies = {
-        "first": [hit],
-        "fallback": [miss, hit],
-        "no-reply": [None, None],
-        "nonzero": [miss, miss],
+    replies, expected_aux = {
+        "first": ([hit], 0),
+        "fallback": ([miss, hit], 0),
+        "adb-root": ([miss, miss, miss, miss, miss, hit], 1),
+        "no-reply": ([None] * 6, 1),
+        "nonzero": ([miss] * 6, 1),
     }[path]
     probe = Mock(side_effect=replies)
     auxiliary = Mock(return_value=False)
@@ -118,9 +119,9 @@ def test_root_detail_reports_only_probe_result(
     monkeypatch.setattr(doctor.provision, "_adb_ok", auxiliary)
 
     result = CliRunner().invoke(cli.app, ["doctor", "--profile", profile, "--no-fix"])
-    ok = path in {"first", "fallback"}
+    ok = path in {"first", "fallback", "adb-root"}
     assert result.exit_code == (0 if ok else 1)
-    assert probe.call_count == len(replies) and auxiliary.call_count == len(replies) - 1
+    assert probe.call_count == len(replies) and auxiliary.call_count == expected_aux
     detail = "本次探测输出含 uid=0" if ok else "本次探测未确认 uid=0，无法据此判断设备是否已 root"
     tag = "[OK]  " if ok else "[FAIL]"
     assert f"{tag} {doctor._NAME_ROOT}：{detail}" in result.output.splitlines()
