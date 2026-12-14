@@ -1520,3 +1520,47 @@ def test_ini_and_sectioned_txt_quoted_option_names_do_not_match_registry_keys() 
     notes_blob = json.dumps([lead.notes for lead in result.leads], ensure_ascii=False)
     for secret in (q_ini_double, q_ini_single, plain_ini, q_txt, plain_txt, cfg_quoted):
         assert secret not in notes_blob
+
+
+def test_yaml_merge_key_exponential_bomb_and_deep_nesting_fail_closed() -> None:
+    """Red-team regression: YAML ``<<:`` merge bombs, cyclic merges, and deep nesting fail closed."""
+    import time
+
+    # ~316-byte N=15 YAML merge bomb (2^15 = 32,768 merged pairs if unguarded)
+    lines = ["a: &a {k1: v1, k2: v2}"]
+    prev = "a"
+    for idx in range(1, 16):
+        name = f"n{idx}"
+        lines.append(f"{name}: &{name} {{<<: [*{prev}, *{prev}]}}")
+        prev = name
+    yaml_bomb = ("\n".join(lines) + "\n").encode("utf-8")
+    cyclic_yaml = b"a: &a\n  <<: *a\n  k: v\n"
+    deep_yaml = ("[" * 2000 + "]" * 2000).encode("utf-8")
+
+    for name, payload in (
+        ("assets/bomb.yaml", yaml_bomb),
+        ("assets/cyclic.yaml", cyclic_yaml),
+        ("assets/deep.yaml", deep_yaml),
+    ):
+        t0 = time.monotonic()
+        res = BackendCredentialAnalyzer().analyze(_Ctx(files=[name], contents={name: payload}))
+        elapsed = time.monotonic() - t0
+        assert res.error is None
+        assert res.leads == []
+        assert res.meta.get("backend_credential_budget_exhausted") == 1, name
+        assert elapsed < 3.0, f"{name} took too long: {elapsed:.2f}s"
+
+    # Control: valid small YAML using <<: merge key still extracts raw cloud credential
+    synth_val = "SYNTH_YAML_MERGE_OK_123456"
+    valid_yaml = (
+        "defaults: &defs\n"
+        "  region: cn-hangzhou\n"
+        "cloud:\n"
+        "  <<: *defs\n"
+        f"  aliyun_access_key_secret: \"{synth_val}\"\n"
+    ).encode("utf-8")
+    ok_res = BackendCredentialAnalyzer().analyze(
+        _Ctx(files=["assets/ok.yaml"], contents={"assets/ok.yaml": valid_yaml})
+    )
+    assert [ld.value for ld in ok_res.leads] == [f"aliyun:aliyun_access_key_secret={synth_val}"]
+    assert "backend_credential_budget_exhausted" not in ok_res.meta

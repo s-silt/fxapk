@@ -499,3 +499,52 @@ def test_arsc_and_strings_xml_reference_resolution_and_protected_cloud_raw_outpu
         "SYNTH_TENCENT_RAW_9999" not in f.title and "SYNTH_ALIYUN_FROM_ARSC_5678" not in f.title
         for f in secret_findings
     )
+
+
+def test_deep_nested_uniapp_manifest_and_oversized_config_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red-team regression: 1500-deep JSON never raises RecursionError and oversized configs are capped."""
+    from fxapk.analyzers import config_keys as ck_mod
+
+    # Genuine 1500-deep nested JSON object (reaches json.loads under default 8 MiB cap)
+    deep_json = ('{"a":' * 1500 + "1" + "}" * 1500).encode("utf-8")
+    valid_manifest = b'{"id": "__UNI__OK1500", "name": "SyntheticApp"}'
+    ctx_deep = FakeContext(
+        package_name="com.example.synthetic",
+        files={
+            "assets/apps/__UNI__DEEP1500/www/manifest.json": deep_json,
+            "assets/apps/__UNI__OK1500/www/manifest.json": valid_manifest,
+            "assets/data/dcloud_uniplugins.json": deep_json,
+        },
+    )
+    deep_result = _analyzer().analyze(ctx_deep)
+    assert deep_result.error is None
+    assert deep_result.meta.get("uni_appid") == "__UNI__OK1500"
+
+    # Oversized config file is skipped cleanly under MAX_CONFIG_FILE_BYTES
+    oversized_xml = (
+        b'<resources><string name="GETUI_APPID">' + b"X" * 512 + b"</string></resources>"
+    )
+    monkeypatch.setattr(ck_mod, "MAX_CONFIG_FILE_BYTES", 256)
+    ctx_oversize = FakeContext(
+        package_name="com.example.synthetic",
+        files={
+            "assets/apps/__UNI__OK1500/www/manifest.json": valid_manifest,
+            "res/values/strings.xml": oversized_xml,
+        },
+    )
+    oversize_result = _analyzer().analyze(ctx_oversize)
+    assert oversize_result.error is None
+    assert oversize_result.meta.get("uni_appid") == "__UNI__OK1500"
+    assert oversize_result.meta.get("config_keys_input_errors", {}).get("OversizedConfigFile") == 1
+
+    # Iterative _detect_confusion handles 1500-deep nested dicts without RecursionError
+    deep_dict: dict[str, object] = {}
+    cursor = deep_dict
+    for _ in range(1500):
+        nxt: dict[str, object] = {}
+        cursor["child"] = nxt
+        cursor = nxt
+    assert ck_mod.ConfigKeysAnalyzer._detect_confusion(deep_dict) is False
+    assert ck_mod.ConfigKeysAnalyzer._detect_confusion({"app-plus": {"confusion": {"x": True}}}) is True

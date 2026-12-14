@@ -1730,3 +1730,60 @@ def test_safe_error_type_classifies_socket_timeout() -> None:
     「socket 超时归 timeout」这条**契约**：将来别名关系若变，这条会先红。
     """
     assert safe_error_type(socket.timeout("/cases/CASE-CANARY")) == "timeout"
+
+
+def test_fofa_and_urlscan_normalize_scrub_reflected_local_api_keys_before_slicing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red-team regression: reflected .env enricher API keys are scrubbed in _bounded_scalar BEFORE slicing."""
+    fofa_secret = "synthetic-fofa-reflect-key-987654"
+    urlscan_secret = "synthetic-urlscan-reflect-key-123456"
+    monkeypatch.setenv("FXAPK_FOFA_KEY", fofa_secret)
+    monkeypatch.setenv("URLSCAN_API_KEY", urlscan_secret)
+    monkeypatch.setenv("UNRELATED_OS_VAR", "harmless-os-marker")
+
+    # Reflect key straddling the 500-char _MAX_TEXT slice boundary so slicing before scrubbing would leak a prefix.
+    reflected_host = f"https://target.example.test/{'a' * 465}?q=keep&leak={fofa_secret}"
+    fofa_payload = {
+        "size": 1,
+        "results": [[
+            reflected_host,
+            "198.51.100.10",
+            "443",
+            "https",
+            f"Title harmless-os-marker {fofa_secret}",
+            "nginx",
+            "CN",
+            "GD",
+            "SZ",
+            "64500",
+            "Synthetic Org",
+        ]],
+    }
+    fofa_norm = FofaPassiveEnricher()._normalize(fofa_payload, _ip())
+    fofa_blob = json.dumps(fofa_norm, ensure_ascii=False)
+    assert fofa_secret not in fofa_blob
+    assert "synthetic-fofa-reflect" not in fofa_blob
+    assert "[credential-redacted]" in fofa_blob
+    assert "harmless-os-marker" in fofa_blob
+
+    urlscan_payload = {
+        "total": 1,
+        "results": [
+            {
+                "page": {
+                    "domain": "target.example.test",
+                    "ip": "198.51.100.10",
+                    "url": f"https://target.example.test/api/v1?page=2&echo={urlscan_secret}",
+                    "title": f"Portal {fofa_secret}",
+                },
+                "task": {"time": "2026-07-01T00:00:00Z", "uuid": "synth-uuid-1"},
+            }
+        ],
+    }
+    urlscan_norm = UrlscanPassiveEnricher()._normalize(urlscan_payload, _ip())
+    urlscan_blob = json.dumps(urlscan_norm, ensure_ascii=False)
+    assert urlscan_secret not in urlscan_blob
+    assert fofa_secret not in urlscan_blob
+    assert "[credential-redacted]" in urlscan_blob
+    assert "https://target.example.test/api/v1?page=2&echo=[credential-redacted]" in urlscan_blob

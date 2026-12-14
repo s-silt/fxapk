@@ -33,6 +33,7 @@ MAX_POOL_STRING_COUNT: int = 2_000_000
 MAX_SINGLE_STRING_BYTES: int = 32_768
 MAX_TOTAL_DECODED_BYTES: int = 16 * 1024 * 1024
 MAX_STRING_ENTRIES: int = 100_000
+MAX_SCANNED_ENTRIES: int = 500_000
 
 MAX_XML_STRINGS_FILES: int = 64
 MAX_XML_STRINGS_FILE_BYTES: int = 4 * 1024 * 1024
@@ -277,8 +278,13 @@ def _parse_type_chunk(
     global_pool: _StringPoolView,
     best_by_id: dict[int, tuple[tuple[int, int, int], str, str]],
     alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]],
+    scanned_entries: list[int],
 ) -> None:
     if header_size < 20 or chunk_size < header_size:
+        return
+    if scanned_entries[0] >= MAX_SCANNED_ENTRIES:
+        return
+    if len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
         return
     type_id, flags, _reserved, entry_count, entries_start = struct.unpack_from(
         "<BBHII", mv, chunk_start + 8
@@ -308,8 +314,11 @@ def _parse_type_chunk(
     for i in range(capped_count):
         if global_pool._budget.exhausted or key_pool._budget.exhausted:
             break
-        if len(best_by_id) >= MAX_STRING_ENTRIES:
+        if len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
             break
+        if scanned_entries[0] >= MAX_SCANNED_ENTRIES:
+            break
+        scanned_entries[0] += 1
 
         if is_sparse:
             entry_idx, off_div4 = struct.unpack_from("<HH", mv, offsets_start + i * 4)
@@ -361,12 +370,18 @@ def _parse_type_chunk(
             continue
 
         if val_type == RES_TYPE_STRING:
+            if res_id not in best_by_id and len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
+                break
             str_val = global_pool.get(val_data)
             if str_val is not None:
                 best_by_id[res_id] = (priority, key_name, str_val)
         elif val_type == RES_TYPE_REFERENCE and _APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX:
             prev_alias = alias_by_id.get(res_id)
-            if prev_alias is None or priority < prev_alias[0]:
+            if prev_alias is None:
+                if len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES:
+                    break
+                alias_by_id[res_id] = (priority, key_name, val_data)
+            elif priority < prev_alias[0]:
                 alias_by_id[res_id] = (priority, key_name, val_data)
 
 
@@ -386,10 +401,16 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
         global_pool: _StringPoolView | None = None
         best_by_id: dict[int, tuple[tuple[int, int, int], str, str]] = {}
         alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]] = {}
+        scanned_entries: list[int] = [0]
 
         pos = fhdr_size
         chunks = 0
         while pos + 8 <= limit and chunks < MAX_ARSC_CHUNKS:
+            if (
+                scanned_entries[0] >= MAX_SCANNED_ENTRIES
+                or len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES
+            ):
+                break
             chunks += 1
             ctype, chdr_size, csize = struct.unpack_from("<HHI", mv, pos)
             if chdr_size < 8 or csize < chdr_size or pos + csize > limit:
@@ -411,6 +432,7 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
                     budget,
                     best_by_id,
                     alias_by_id,
+                    scanned_entries,
                 )
 
             pos += csize
@@ -419,11 +441,18 @@ def parse_arsc_strings(raw: bytes | bytearray | memoryview) -> ResourceStringTab
         for _ in range(2):
             resolved_any = False
             for res_id, (prio, key_name, target_id) in list(alias_by_id.items()):
+                if len(best_by_id) >= MAX_STRING_ENTRIES:
+                    break
                 target = best_by_id.get(target_id)
                 if target is None:
                     continue
                 existing = best_by_id.get(res_id)
-                if existing is None or prio < existing[0]:
+                if existing is None:
+                    if len(best_by_id) >= MAX_STRING_ENTRIES:
+                        break
+                    best_by_id[res_id] = (prio, key_name, target[2])
+                    resolved_any = True
+                elif prio < existing[0]:
                     best_by_id[res_id] = (prio, key_name, target[2])
                     resolved_any = True
             if not resolved_any:
@@ -465,6 +494,7 @@ def _parse_package_chunk(
     budget: _DecodeBudget,
     best_by_id: dict[int, tuple[tuple[int, int, int], str, str]],
     alias_by_id: dict[int, tuple[tuple[int, int, int], str, int]],
+    scanned_entries: list[int],
 ) -> None:
     if pkg_hdr_size < 284 or pkg_size < pkg_hdr_size:
         return
@@ -485,6 +515,11 @@ def _parse_package_chunk(
     pos = pkg_start + pkg_hdr_size
     chunks = 0
     while pos + 8 <= pkg_end and chunks < MAX_ARSC_CHUNKS:
+        if (
+            scanned_entries[0] >= MAX_SCANNED_ENTRIES
+            or len(best_by_id) + len(alias_by_id) >= MAX_STRING_ENTRIES
+        ):
+            break
         chunks += 1
         ctype, chdr_size, csize = struct.unpack_from("<HHI", mv, pos)
         if chdr_size < 8 or csize < chdr_size or pos + csize > pkg_end:
@@ -502,6 +537,7 @@ def _parse_package_chunk(
                 global_pool,
                 best_by_id,
                 alias_by_id,
+                scanned_entries,
             )
         pos += csize
 
@@ -723,6 +759,8 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
 __all__ = [
     "EMPTY_RESOURCE_STRING_TABLE",
     "MAX_ARSC_BYTES",
+    "MAX_SCANNED_ENTRIES",
+    "MAX_STRING_ENTRIES",
     "ResourceStringTable",
     "extract_resource_strings",
     "is_binary_axml",

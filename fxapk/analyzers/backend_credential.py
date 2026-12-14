@@ -54,6 +54,7 @@ import xml.parsers.expat as expat
 from typing import TYPE_CHECKING, Any
 
 import yaml
+from yaml.constructor import ConstructorError
 
 from fxapk.analyzers._common import (
     BINARY_RESOURCE_SUFFIXES,
@@ -428,7 +429,11 @@ def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_Clo
         elif isinstance(node, dict):
             pairs = node.items()
         elif isinstance(node, list):
-            pending.extend(reversed([item for item in node if isinstance(item, (_JsonObject, dict, list))]))
+            for item in reversed(node):
+                if isinstance(item, (_JsonObject, dict, list)):
+                    if len(pending) >= _MAX_CLOUD_JSON_NODES * 2:
+                        return out, True
+                    pending.append(item)
             continue
         else:
             continue
@@ -443,6 +448,8 @@ def _walk_cloud_tree(tree: object, rules: list[CloudProviderRule]) -> tuple[_Clo
                         return out, True
                     out.append((rule, key, item))
             elif isinstance(item, (_JsonObject, dict, list)):
+                if len(children) + len(pending) >= _MAX_CLOUD_JSON_NODES * 2:
+                    return out, True
                 children.append(item)
         pending.extend(reversed(children))
     return out, False
@@ -491,29 +498,123 @@ def _toml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_
     return _walk_cloud_tree(tree, rules)
 
 
+_MAX_YAML_DEPTH = 64
+_YAML_STR_TAG: str = yaml.SafeLoader.DEFAULT_SCALAR_TAG
+_YAML_TAG_PREFIX: str = f"{_YAML_STR_TAG.rsplit(':', 1)[0]}:"
+_YAML_MERGE_TAG: str = f"{_YAML_TAG_PREFIX}merge"
+_YAML_VALUE_TAG: str = f"{_YAML_TAG_PREFIX}value"
+
+
 class _YamlBudgetExceeded(Exception):
-    """Raised when YAML composition/construction exceeds ``_MAX_CLOUD_JSON_NODES``."""
+    """Raised when YAML composition/merge/construction exceeds hard budgets."""
 
 
 class _BoundedYamlLoader(yaml.SafeLoader):
-    """PyYAML SafeLoader with hard node budgets defending against alias/anchor bombs."""
+    """PyYAML SafeLoader with hard node, merge-pair, and nesting depth budgets."""
 
     def __init__(self, stream: str) -> None:
         super().__init__(stream)
         self._composed_nodes = 0
         self._constructed_nodes = 0
+        self._merged_pairs = 0
+        self._compose_depth = 0
+        self._construct_depth = 0
+        self._flatten_depth = 0
+        self._flattened_nodes: set[int] = set()
+        self._flattening_nodes: set[int] = set()
 
     def compose_node(self, parent: Any, index: Any) -> Any:
         self._composed_nodes += 1
-        if self._composed_nodes > _MAX_CLOUD_JSON_NODES:
+        self._compose_depth += 1
+        if self._composed_nodes > _MAX_CLOUD_JSON_NODES or self._compose_depth > _MAX_YAML_DEPTH:
             raise _YamlBudgetExceeded
-        return super().compose_node(parent, index)
+        try:
+            return super().compose_node(parent, index)
+        finally:
+            self._compose_depth -= 1
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        node_id = id(node)
+        if node_id in self._flattened_nodes:
+            return
+        if node_id in self._flattening_nodes:
+            raise _YamlBudgetExceeded
+        if len(node.value) > _MAX_CLOUD_JSON_NODES:
+            raise _YamlBudgetExceeded
+        self._flatten_depth += 1
+        if self._flatten_depth > _MAX_YAML_DEPTH:
+            self._flatten_depth -= 1
+            raise _YamlBudgetExceeded
+        self._flattening_nodes.add(node_id)
+        try:
+            merge: list[tuple[yaml.Node, yaml.Node]] = []
+
+            def _charge_merge(src_pairs: list[tuple[yaml.Node, yaml.Node]]) -> None:
+                add = len(src_pairs)
+                self._merged_pairs += add
+                if (
+                    self._merged_pairs > _MAX_CLOUD_JSON_NODES
+                    or len(merge) + add + len(node.value) > _MAX_CLOUD_JSON_NODES
+                ):
+                    raise _YamlBudgetExceeded
+
+            index = 0
+            while index < len(node.value):
+                key_node, value_node = node.value[index]
+                if key_node.tag == _YAML_MERGE_TAG:
+                    del node.value[index]
+                    if isinstance(value_node, yaml.MappingNode):
+                        self.flatten_mapping(value_node)
+                        _charge_merge(value_node.value)
+                        merge.extend(value_node.value)
+                    elif isinstance(value_node, yaml.SequenceNode):
+                        submerge: list[list[tuple[yaml.Node, yaml.Node]]] = []
+                        for subnode in value_node.value:
+                            if not isinstance(subnode, yaml.MappingNode):
+                                raise ConstructorError(
+                                    "while constructing a mapping",
+                                    node.start_mark,
+                                    f"expected a mapping for merging, but found {subnode.id}",
+                                    subnode.start_mark,
+                                )
+                            self.flatten_mapping(subnode)
+                            _charge_merge(subnode.value)
+                            submerge.append(subnode.value)
+                        submerge.reverse()
+                        for sub_pairs in submerge:
+                            if len(merge) + len(sub_pairs) + len(node.value) > _MAX_CLOUD_JSON_NODES:
+                                raise _YamlBudgetExceeded
+                            merge.extend(sub_pairs)
+                    else:
+                        raise ConstructorError(
+                            "while constructing a mapping",
+                            node.start_mark,
+                            f"expected a mapping or list of mappings for merging, but found {value_node.id}",
+                            value_node.start_mark,
+                        )
+                elif key_node.tag == _YAML_VALUE_TAG:
+                    key_node.tag = _YAML_STR_TAG
+                    index += 1
+                else:
+                    index += 1
+            if merge:
+                if len(merge) + len(node.value) > _MAX_CLOUD_JSON_NODES:
+                    raise _YamlBudgetExceeded
+                node.value = merge + node.value
+            self._flattened_nodes.add(node_id)
+        finally:
+            self._flattening_nodes.discard(node_id)
+            self._flatten_depth -= 1
 
     def construct_object(self, node: Any, deep: bool = False) -> Any:
         self._constructed_nodes += 1
-        if self._constructed_nodes > _MAX_CLOUD_JSON_NODES:
+        self._construct_depth += 1
+        if self._constructed_nodes > _MAX_CLOUD_JSON_NODES or self._construct_depth > _MAX_YAML_DEPTH:
             raise _YamlBudgetExceeded
-        return super().construct_object(node, deep=deep)
+        try:
+            return super().construct_object(node, deep=deep)
+        finally:
+            self._construct_depth -= 1
 
 
 def _yaml_cloud_candidates(text: str, rules: list[CloudProviderRule]) -> tuple[_CloudCandidates, bool]:

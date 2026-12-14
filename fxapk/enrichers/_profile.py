@@ -37,6 +37,15 @@ def environment_secrets() -> set[str]:
     return out
 
 
+def scrub_environment_secrets(text: str) -> str:
+    """Scrub configured local enricher API credentials from a string."""
+    if not text:
+        return text
+    for secret in sorted(environment_secrets(), key=len, reverse=True):
+        text = text.replace(secret, "[credential-redacted]")
+    return text
+
+
 SENSITIVE_HEADER_RE = re.compile(
     r"(?im)^[ \t]*(set-cookie|cookie|authorization|proxy-authorization)[ \t]*:[^\r\n]*"
 )

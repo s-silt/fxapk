@@ -370,3 +370,69 @@ def test_is_values_strings_xml_path_and_snapshot_text_suffixes() -> None:
 
     for suffix in (".mjs", ".cjs", ".jsx", ".tsx", ".toml", ".env"):
         assert suffix in _TEXT_SUFFIXES
+
+
+def test_parse_resources_arsc_bounds_alias_by_id_and_total_scanned_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red-team regression: 240k-entry alias_by_id bomb & multi-chunk scan budget stay bounded."""
+    # Craft a compact 4-chunk x 60,000-entry = 240,000 alias_by_id bomb where every entry offset
+    # aliases offset 0 (a single 16-byte RES_TYPE_REFERENCE entry pointing to 0x7F010000).
+    def _build_alias_bomb_chunk(type_id: int, count: int, target_res_id: int) -> bytes:
+        config = bytearray(56)
+        struct.pack_into("<I", config, 0, 56)
+        header_size = 20 + len(config)
+        # All `count` offsets point to offset 0 (single 16-byte entry at entries_base)
+        index_table = b"\x00\x00\x00\x00" * count
+        entry_blob = struct.pack("<HHI", 8, 0, 0) + struct.pack("<HBBI", 8, 0, 0x01, target_res_id)
+        entries_start = header_size + len(index_table)
+        total_size = entries_start + len(entry_blob)
+        header = struct.pack(
+            "<HHIBBHII",
+            0x0201,
+            header_size,
+            total_size,
+            type_id,
+            0,
+            0,
+            count,
+            entries_start,
+        )
+        return header + bytes(config) + index_table + entry_blob
+
+    target_chunk = _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])
+    alias_chunks = [
+        _build_alias_bomb_chunk(type_id=tid, count=60_000, target_res_id=0x7F010000)
+        for tid in (2, 3, 4, 5)
+    ]
+    raw_bomb = _build_arsc(
+        global_strings=["SYNTH_ALIAS_TARGET_VAL"],
+        key_strings=["synth_alias_k"],
+        type_strings=["string", "string", "string", "string", "string"],
+        type_chunks=[target_chunk, *alias_chunks],
+    )
+
+    # 1. At default production limits, 240k-entry alias bomb is hard-capped at MAX_STRING_ENTRIES
+    default_table = parse_resources_arsc(raw_bomb)
+    assert len(default_table.by_id) <= arsc_strings.MAX_STRING_ENTRIES
+    assert default_table.by_id[0x7F010000] == ("synth_alias_k", "SYNTH_ALIAS_TARGET_VAL")
+
+    # 2. Under a tight cap, alias_by_id + best_by_id never exceeds MAX_STRING_ENTRIES
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 128)
+    small_table = parse_resources_arsc(raw_bomb)
+    assert len(small_table.by_id) <= 128
+    assert small_table.by_id[0x7F010000] == ("synth_alias_k", "SYNTH_ALIAS_TARGET_VAL")
+
+    # 2. Shared MAX_SCANNED_ENTRIES cuts off multi-chunk NO_ENTRY iteration bombs
+    monkeypatch.setattr(arsc_strings, "MAX_STRING_ENTRIES", 100_000)
+    monkeypatch.setattr(arsc_strings, "MAX_SCANNED_ENTRIES", 500)
+    no_entry_chunk = _build_type_chunk(type_id=2, entries=[None] * 1000)
+    late_chunk = _build_type_chunk(type_id=3, entries=[(0, 0x03, 0, 0)])
+    raw_scan_bomb = _build_arsc(
+        global_strings=["SYNTH_LATE_VAL"],
+        key_strings=["synth_late_k"],
+        type_strings=["string", "string", "string"],
+        type_chunks=[no_entry_chunk, late_chunk],
+    )
+    scan_table = parse_resources_arsc(raw_scan_bomb)
+    assert 0x7F030000 not in scan_table.by_id

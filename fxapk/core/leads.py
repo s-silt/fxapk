@@ -808,14 +808,17 @@ def parse_cloud_provider_hit_value(value: object) -> tuple[str, str, str] | None
 
     排除旧版固定脱敏标记 ``[REDACTED]``；合法返回 ``(provider_id, config_key, raw_value)``。
     """
-    if not isinstance(value, str) or ":" not in value:
+    if not isinstance(value, str):
         return None
-    provider_id, rest = value.split(":", 1)
+    stripped = value.strip()
+    if ":" not in stripped:
+        return None
+    provider_id, rest = stripped.split(":", 1)
     prefixes = APPROVED_CLOUD_CREDENTIAL_PREFIXES.get(provider_id)
     if not prefixes or "=" not in rest:
         return None
     config_key, raw_value = rest.split("=", 1)
-    if not raw_value or not raw_value.strip() or raw_value == "[REDACTED]":
+    if not raw_value or not raw_value.strip() or raw_value.strip() == "[REDACTED]":
         return None
     if not _CLOUD_CONFIG_KEY_NAME_RE.fullmatch(config_key):
         return None
@@ -834,9 +837,12 @@ def is_cloud_provider_hit_value(value: object) -> bool:
 
 def is_redacted_cloud_provider_credential_value(value: object) -> bool:
     """判断 BACKEND_CREDENTIAL 线索值是否为 7 家受批云/SaaS 厂商的旧版固定脱敏凭据标记。"""
-    if not isinstance(value, str) or ":" not in value or not value.endswith("=[REDACTED]"):
+    if not isinstance(value, str):
         return False
-    provider_id, rest = value.split(":", 1)
+    stripped = value.strip()
+    if ":" not in stripped or not stripped.endswith("=[REDACTED]"):
+        return False
+    provider_id, rest = stripped.split(":", 1)
     prefixes = APPROVED_CLOUD_CREDENTIAL_PREFIXES.get(provider_id)
     if not prefixes or "=" not in rest:
         return False

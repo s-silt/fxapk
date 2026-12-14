@@ -24,6 +24,7 @@ from fxapk.enrichers._profile import (
     SENSITIVE_HEADER_RE,
     coverage,
     environment_secrets,
+    scrub_environment_secrets,
     service_profile,
 )
 
@@ -129,7 +130,7 @@ def _list_of_dicts(value: object, *, limit: int = _MAX_RECORDS) -> list[dict[str
 
 def _bounded_scalar(value: object) -> str | int | float | bool | None:
     if isinstance(value, str):
-        stripped = value.strip()
+        stripped = scrub_environment_secrets(value.strip())
         return stripped[:_MAX_TEXT] if stripped else None
     if isinstance(value, bool | int | float):
         return value

@@ -319,6 +319,70 @@ def test_digest_default_redact_covers_cloud_creds_secret_config_keys_and_urls() 
     assert url_raw in unredacted_vals
 
 
+def test_digest_redact_closes_low_entropy_config_secrets_and_whitespace_padded_cloud_leads() -> None:
+    """Red-team regression: low-entropy/lowercase/short secrets and padded cloud leads are redacted."""
+    report = {
+        "meta": {"package_name": "com.example.synthetic"},
+        "leads": [
+            {
+                "category": "CONFIG_KEY",
+                "value": "MY_APP_SECRET=alllowercasesecretpasswordvalue",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "HIGH",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": "API_TOKEN=s3cr3t!",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "HIGH",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": "DB_PASSWORD=synthpass",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "HIGH",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": "OPPOPUSH_APPKEY=OPPOPUSH_APPKEY",
+                "advice": "待核",
+                "confidence": "LOW",
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": "GETUI_APPID=DVRqpR8NztAJAfq8f4dbv3",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "HIGH",
+            },
+            {
+                "category": "BACKEND_CREDENTIAL",
+                "value": "  aliyun:aliyun_access_key_secret=SYNTH_PADDED_CLOUD_999  ",
+                "advice": ADVICE_INVESTIGATE,
+                "confidence": "MEDIUM",
+            },
+            {
+                "category": "BACKEND_CREDENTIAL",
+                "value": "  qiniu:qiniu_secret_key=[REDACTED]  ",
+                "advice": "待核",
+                "confidence": "MEDIUM",
+            },
+        ],
+    }
+
+    redacted = build_digest(report, redact=True)
+    vals = [ld["value"] for ld in redacted["leads"]]
+    assert "MY_APP_SECRET=[REDACTED]" in vals
+    assert "API_TOKEN=[REDACTED]" in vals
+    assert "DB_PASSWORD=[REDACTED]" in vals
+    assert "OPPOPUSH_APPKEY=OPPOPUSH_APPKEY" in vals
+    assert "GETUI_APPID=DVRqpR8NztAJAfq8f4dbv3" in vals
+    assert "aliyun:aliyun_access_key_secret=[REDACTED]" in vals
+    assert "qiniu:qiniu_secret_key=[REDACTED]" in vals
+    blob = json.dumps(redacted, ensure_ascii=False)
+    for leaked in ("alllowercasesecretpasswordvalue", "s3cr3t!", "synthpass", "SYNTH_PADDED_CLOUD_999"):
+        assert leaked not in blob
+
+
 _CODE_SPAN_RE = re.compile(r"`+([^`\n]+)`+")
 
 

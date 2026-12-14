@@ -970,3 +970,20 @@ def test_sanitize_url_preserves_path_and_query_while_rejecting_authority_userinf
     assert host == "safe.example.test"
     assert sanitized == url
     assert uniapp_mod._sanitize_url("https://user:pass@safe.example.test/path") is None
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://api.example.test/v1?q=hello world",
+        "https://api.example.test/v1/my path",
+        "https://api.example.test/v1?q=a\tb",
+        "https://api.example.test/v1?q=a\nb",
+        "https://api.example.test/v1?q=a\u00a0b",
+    ],
+)
+def test_sanitize_url_rejects_raw_whitespace_while_allowing_percent_encoded(bad_url: str) -> None:
+    """Red-team regression: raw ASCII/Unicode whitespace in UniApp URLs is rejected cleanly."""
+    assert uniapp_mod._sanitize_url(bad_url) is None
+    ok = uniapp_mod._sanitize_url("https://api.example.test/v1?q=hello%20world")
+    assert ok is not None and ok[0] == "https://api.example.test/v1?q=hello%20world"

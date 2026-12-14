@@ -160,7 +160,12 @@ def _append_gap(
 def _sanitize_url(raw_url: str) -> tuple[str, str, str] | None:
     """Normalize a bounded URL literal while preserving full path/query and rejecting unsafe/userinfo URLs."""
     url = raw_url.strip()
-    if not url or len(url) > MAX_LITERAL_LEN or not _is_safe_text(url):
+    if (
+        not url
+        or len(url) > MAX_LITERAL_LEN
+        or not _is_safe_text(url)
+        or any(ch.isspace() for ch in url)
+    ):
         return None
     try:
         parsed = urlsplit(url)

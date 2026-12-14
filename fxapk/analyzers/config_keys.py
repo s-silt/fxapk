@@ -56,7 +56,7 @@ from fxapk.core.models import (
     Severity,
 )
 from fxapk.core.registry import BaseAnalyzer, load_rules
-from fxapk.core.secrets import SecretRules, is_real_secret, load_secret_rules
+from fxapk.core.secrets import SecretRules, is_real_secret, is_sdk_constant, load_secret_rules
 from fxapk.core.xmlutil import UnsafeXmlError as _UnsafeXmlError
 from fxapk.core.xmlutil import android_attr as _android_attr
 from fxapk.core.xmlutil import safe_fromstring as _safe_fromstring
@@ -70,6 +70,11 @@ _RULES_NAME = "config_keys"
 
 # value 片段截断长度（写入 Evidence.snippet）。
 _SNIPPET_MAX = 200
+
+# 单份额外配置文件 / uni-app manifest 读取上限（防恶意超大配置耗尽内存）。
+MAX_CONFIG_FILE_BYTES: int = 8 * 1024 * 1024
+_MAX_CONFUSION_DEPTH: int = 64
+_MAX_CONFUSION_NODES: int = 10_000
 
 # uni-app manifest.json 路径模式（assets/apps/<__UNI__xxx>/www/manifest.json）。
 _UNI_MANIFEST_GLOB = "assets/apps/*/www/manifest.json"
@@ -90,8 +95,11 @@ _EXTRA_CONFIG_FILES: tuple[str, ...] = (
 def _match_extra_config(path: str) -> str | None:
     """路径是否为待探查的额外配置文件；是则返回命中的目标名，否则 None。
 
-    严格结尾匹配（整条路径相等，或以 ``/<目标>`` 结尾），同时支持
-    ``res/values-<qualifier>/strings.xml``。拒绝含 ``..``、空路径段、NUL 及目录投毒形态。
+    严格锚定 APK 根路径（或 AAB ``base/`` 根前缀）：支持
+    ``assets/data/dcloud_control.xml``、``assets/data/dcloud_uniplugins.json``、
+    ``res/values/strings.xml`` 与 ``res/values-<qualifier>/strings.xml``。
+    拒绝任意伪造目录前缀（如 ``evil/res/values/strings.xml``）、含 ``..``、
+    空路径段、NUL 及目录投毒形态。
     """
     if not isinstance(path, str) or not path:
         return None
@@ -101,10 +109,11 @@ def _match_extra_config(path: str) -> str | None:
     segments = low.split("/")
     if any(seg in ("", ".", "..") for seg in segments):
         return None
+    rel = low.removeprefix("base/")
     for target in _EXTRA_CONFIG_FILES:
-        if low == target or low.endswith("/" + target):
+        if rel == target:
             return target
-    if is_values_strings_xml_path(path):
+    if is_values_strings_xml_path(rel):
         return "res/values-*/strings.xml"
     return None
 
@@ -117,6 +126,8 @@ _SECRET_TOKENS: tuple[str, ...] = (
     "KEY",
     "TOKEN",
 )
+# digest --redact 脱敏键名特征：在 _SECRET_TOKENS 基础上纳入常见口令键名。
+_DIGEST_SECRET_TOKENS: tuple[str, ...] = (*_SECRET_TOKENS, "PASSWORD", "PASSWD")
 
 # 默认兜底证据（规则 meta 缺失时使用）。
 _DEFAULT_EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
@@ -161,15 +172,19 @@ def is_protected_cloud_key(key_name: str) -> bool:
 
 
 def is_secret_config_value(key_name: str, value: str) -> bool:
-    """判断 CONFIG_KEY 键值在 digest 脱敏时是否应按敏感凭据遮蔽。"""
+    """判断 CONFIG_KEY 键值在 digest 脱敏时是否应按敏感凭据遮蔽。
+
+    对受保护云键或含敏感键名 token（含 PASSWORD/PASSWD）的配置项，只要不是规则库标明的
+    SDK 公开常量/占位名即一律遮蔽，避免低熵、全小写或短口令绕过脱敏。
+    """
     if not isinstance(key_name, str) or not isinstance(value, str):
         return False
     if is_protected_cloud_key(key_name):
         return True
     upper = key_name.strip().upper()
-    if not any(tok in upper for tok in _SECRET_TOKENS):
+    if not any(tok in upper for tok in _DIGEST_SECRET_TOKENS):
         return False
-    return is_real_secret(key_name, value, _cached_secret_rules())
+    return not is_sdk_constant(key_name, value, _cached_secret_rules())
 
 # 调证研判建议三态。
 _ADVICE_NEED = "建议调证"
@@ -451,6 +466,73 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
     # 数据源 2：uni-app manifest.json
     # ------------------------------------------------------------------
 
+    def _read_config_bytes(
+        self,
+        ctx: "AnalysisContext",
+        path: str,
+        *,
+        max_bytes: int | None = None,
+        errors: dict[str, int] | None = None,
+    ) -> bytes | None:
+        """有界读取配置文件，兼容 ApkContext / SnapshotContext / FakeContext。"""
+        limit = MAX_CONFIG_FILE_BYTES if max_bytes is None else max_bytes
+        sink = errors if errors is not None else {}
+        bounded_fn = getattr(ctx, "read_file_bounded", None)
+        if callable(bounded_fn):
+            try:
+                res = bounded_fn(path, limit)
+            except Exception as exc:  # noqa: BLE001 - 单文件读失败不影响其余
+                logger.warning("[%s] 读取配置文件失败：%s（%s）", self.name, path, type(exc).__name__)
+                sink[type(exc).__name__] = sink.get(type(exc).__name__, 0) + 1
+                return None
+            if isinstance(res, tuple) and len(res) == 2:
+                data, reason = res
+                if isinstance(data, (bytes, bytearray)):
+                    if len(data) > limit:
+                        logger.warning(
+                            "[%s] 配置文件超出读取上限已跳过：%s（%d > %d）",
+                            self.name, path, len(data), limit,
+                        )
+                        sink["OversizedConfigFile"] = sink.get("OversizedConfigFile", 0) + 1
+                        return None
+                    return bytes(data)
+                if reason:
+                    logger.warning("[%s] 跳过受限配置文件：%s（%s）", self.name, path, reason)
+                    sink["OversizedConfigFile"] = sink.get("OversizedConfigFile", 0) + 1
+                return None
+
+        declared_fn = getattr(ctx, "declared_size", None)
+        if callable(declared_fn):
+            try:
+                declared = declared_fn(path)
+            except Exception as exc:  # noqa: BLE001 - 回退到读后长度检查
+                logger.debug("[%s] declared_size 检查失败：%s（%s）", self.name, path, type(exc).__name__)
+                declared = None
+            if isinstance(declared, int) and not isinstance(declared, bool) and declared > limit:
+                logger.warning(
+                    "[%s] 配置文件声明大小超出上限已跳过：%s（%d > %d）",
+                    self.name, path, declared, limit,
+                )
+                sink["OversizedConfigFile"] = sink.get("OversizedConfigFile", 0) + 1
+                return None
+
+        try:
+            raw = ctx.read_file(path)
+        except Exception as exc:  # noqa: BLE001 - 单文件读失败不影响其余
+            logger.warning("[%s] 读取配置文件失败：%s（%s）", self.name, path, type(exc).__name__)
+            sink[type(exc).__name__] = sink.get(type(exc).__name__, 0) + 1
+            return None
+        if not raw or not isinstance(raw, (bytes, bytearray)):
+            return None
+        if len(raw) > limit:
+            logger.warning(
+                "[%s] 配置文件超出读取上限已跳过：%s（%d > %d）",
+                self.name, path, len(raw), limit,
+            )
+            sink["OversizedConfigFile"] = sink.get("OversizedConfigFile", 0) + 1
+            return None
+        return bytes(raw)
+
     def _from_uni_app(
         self, ctx: "AnalysisContext", result: AnalyzerResult
     ) -> list[_ConfigKey]:
@@ -467,17 +549,16 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
 
         keys: list[_ConfigKey] = []
         for path in paths:
-            try:
-                raw = ctx.read_file(path)
-            except Exception:
-                logger.exception("[%s] 读取 uni-app manifest 失败：%s", self.name, path)
-                continue
+            raw = self._read_config_bytes(ctx, path)
             if not raw:
                 continue
             try:
                 data = json.loads(raw.decode("utf-8", errors="replace"))
-            except (ValueError, UnicodeError):
-                logger.exception("[%s] uni-app manifest JSON 解析失败：%s", self.name, path)
+            except (ValueError, UnicodeError, RecursionError) as exc:
+                logger.warning(
+                    "[%s] uni-app manifest JSON 解析失败：%s（%s）",
+                    self.name, path, type(exc).__name__,
+                )
                 continue
             if not isinstance(data, dict):
                 logger.warning("[%s] uni-app manifest 顶层非 dict：%s", self.name, path)
@@ -545,12 +626,19 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
 
     @staticmethod
     def _detect_confusion(data: dict[str, Any]) -> bool:
-        """递归探测 uni-app manifest 中是否含 confusion（代码加密）标志。"""
-        if "confusion" in data:
-            return True
-        for val in data.values():
-            if isinstance(val, dict) and ConfigKeysAnalyzer._detect_confusion(val):
+        """有界迭代探测 uni-app manifest 中是否含 confusion（代码加密）标志。"""
+        stack: list[tuple[dict[str, Any], int]] = [(data, 0)]
+        visited = 0
+        while stack and visited < _MAX_CONFUSION_NODES:
+            current, depth = stack.pop()
+            visited += 1
+            if "confusion" in current:
                 return True
+            if depth >= _MAX_CONFUSION_DEPTH:
+                continue
+            for val in current.values():
+                if isinstance(val, dict):
+                    stack.append((val, depth + 1))
         return False
 
     # ------------------------------------------------------------------
@@ -630,12 +718,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             if matched_target is None:
                 continue
             low = path.replace("\\", "/").lower()
-            try:
-                raw = ctx.read_file(path)
-            except Exception as exc:  # noqa: BLE001 - 单文件读失败不影响其余
-                logger.warning("[%s] 读取配置文件失败：%s（%s）", self.name, path, type(exc).__name__)
-                sink[type(exc).__name__] = sink.get(type(exc).__name__, 0) + 1
-                continue
+            raw = self._read_config_bytes(ctx, path, errors=sink)
             if not raw:
                 continue
             try:
@@ -675,7 +758,10 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         """解析二进制 AXML 配置文件中的 name=value 键值。"""
         sink = errors if errors is not None else {}
         try:
-            root = parse_axml_to_etree(lambda: BytesSliceStream(raw))
+            root = parse_axml_to_etree(
+                lambda: BytesSliceStream(raw, max_bytes=MAX_CONFIG_FILE_BYTES),
+                max_stream_bytes=MAX_CONFIG_FILE_BYTES,
+            )
         except (AxmlStreamError, ValueError, RuntimeError) as exc:
             logger.warning("[%s] 二进制 AXML 配置文件解析失败：%s（%s）", self.name, path, type(exc).__name__)
             sink[type(exc).__name__] = sink.get(type(exc).__name__, 0) + 1
@@ -756,8 +842,8 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             return []
         try:
             data = json.loads(text)
-        except ValueError:
-            logger.exception("[%s] 配置 JSON 解析失败：%s", self.name, path)
+        except (ValueError, RecursionError) as exc:
+            logger.warning("[%s] 配置 JSON 解析失败：%s（%s）", self.name, path, type(exc).__name__)
             return []
         keys: list[_ConfigKey] = []
         if isinstance(data, dict):

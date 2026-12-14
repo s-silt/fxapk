@@ -326,3 +326,34 @@ def test_censys_invalid_services_are_failure(services, monkeypatch):
     result = adapter.enrich(ep())
     assert not result.ok and result.data["_source_status"] != "no_record"
     assert "invalid_service_entries" in json.dumps(result.data)
+
+
+def test_shodan_parse_host_scrubs_reflected_local_api_keys_from_http_fields(monkeypatch):
+    """Red-team regression: Shodan HTTP metadata scrubs local .env enricher API keys before slicing."""
+    shodan_secret = "synthetic-shodan-reflect-key-88888"
+    monkeypatch.setenv("FXAPK_SHODAN_KEY", shodan_secret)
+    result = shodan._parse_host(
+        {
+            "ip_str": "192.0.2.1",
+            "data": [
+                {
+                    "port": 443,
+                    "http": {
+                        "server": f"nginx/{shodan_secret}",
+                        "title": f"Dashboard {shodan_secret}",
+                        "headers": {
+                            "X-Powered-By": f"{'p' * 490}-{shodan_secret}",
+                        },
+                    },
+                    "data": f"HTTP/1.1 200 OK\r\nX-Echo: {shodan_secret}",
+                }
+            ],
+        }
+    )
+    encoded = json.dumps(result, ensure_ascii=False)
+    assert shodan_secret not in encoded
+    assert "synthetic-shodan-reflect" not in encoded
+    svc = result["services"][0]
+    assert svc["http_server"] == "nginx/[credential-redacted]"
+    assert svc["http_title"] == "Dashboard [credential-redacted]"
+    assert svc["x_powered_by"] and "[credential-redacted]" in svc["x_powered_by"][0]
