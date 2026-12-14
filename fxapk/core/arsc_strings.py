@@ -121,7 +121,10 @@ class ResourceStringTable:
     xml_member_bound: bool = False
     strings_truncated: bool = False
     typed_truncated: bool = False
+    structure_truncated: bool = False
     dense_id_overflow: bool = False
+    arsc_oversize_skipped: bool = False
+    arsc_read_failed: bool = False
 
     def is_empty(self) -> bool:
         return (
@@ -476,8 +479,10 @@ def _parse_type_chunk(
     target_mode: str,
     truncated_flag: list[bool],
     dense_overflow_flag: list[bool],
+    structure_truncated_flag: list[bool],
 ) -> None:
     if header_size < 20 or chunk_size < header_size:
+        structure_truncated_flag[0] = True
         return
     type_id, flags, _reserved, entry_count, entries_start = struct.unpack_from(
         "<BBHII", mv, chunk_start + 8
@@ -485,10 +490,11 @@ def _parse_type_chunk(
     if type_id == 0 or entry_count == 0:
         return
     if entries_start < header_size or entries_start > chunk_size:
+        structure_truncated_flag[0] = True
         return
 
-    # Resolve type name from package typeStrings pool; restrict to active pass mode.
-    type_idx = type_id - 1 - type_id_offset if type_id > type_id_offset else type_id - 1
+    # Resolve type name from package local typeStrings pool (1-based type_id -> type_id - 1).
+    type_idx = type_id - 1
     type_name = type_pool.get(type_idx)
     if type_name is None:
         return
@@ -497,6 +503,13 @@ def _parse_type_chunk(
         if type_low != "string":
             return
     elif type_low not in _SUPPORTED_SCALAR_TYPES:
+        return
+
+    # Feature splits store a package-header typeIdOffset added to local type_id for full resource IDs.
+    effective_type_id = type_id + type_id_offset
+    if effective_type_id <= 0 or effective_type_id > 0xFF:
+        truncated_flag[0] = True
+        dense_overflow_flag[0] = True
         return
 
     priority = _config_priority(mv, chunk_start, header_size)
@@ -513,6 +526,7 @@ def _parse_type_chunk(
         return
     step = 2 if is_offset16 else 4
     if offsets_start + entry_count * step > chunk_end:
+        structure_truncated_flag[0] = True
         return
 
     max_entries_for_chunk = min(MAX_STRING_ENTRIES, _MAX_DENSE_ENTRY_COUNT)
@@ -577,7 +591,7 @@ def _parse_type_chunk(
             truncated_flag[0] = True
             dense_overflow_flag[0] = True
             continue
-        res_id = ((pkg_id & 0xFF) << 24) | ((type_id & 0xFF) << 16) | entry_idx
+        res_id = ((pkg_id & 0xFF) << 24) | (effective_type_id << 16) | entry_idx
 
         if target_mode == "string":
             if val_type not in (RES_TYPE_STRING, RES_TYPE_REFERENCE):
@@ -605,7 +619,7 @@ def _parse_type_chunk(
                 elif global_pool._budget.exhausted:
                     truncated_flag[0] = True
                     break
-            elif val_type == RES_TYPE_REFERENCE and _APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX:
+            elif val_type == RES_TYPE_REFERENCE:
                 prev_alias = alias_by_id.get(res_id)
                 if prev_alias is None:
                     if string_entries >= MAX_STRING_ENTRIES:
@@ -618,8 +632,7 @@ def _parse_type_chunk(
 
         # Scalar / xml resource types ("integer", "bool", "xml") with independent budget
         if val_type == RES_TYPE_REFERENCE:
-            if not (_APP_RES_ID_MIN <= val_data <= _APP_RES_ID_MAX):
-                continue
+            pass
         elif type_low == "integer":
             if val_type not in (RES_TYPE_INT_DEC, RES_TYPE_INT_HEX):
                 continue
@@ -708,6 +721,14 @@ def _resolve_string_alias_graph(
                 steps += 1
                 cur = path[-1]
                 nxt = alias_by_id[cur][2]
+                if nxt == 0:
+                    for node in path:
+                        memo[node] = ("null_ref", None, 0)
+                    break
+                if not (_APP_RES_ID_MIN <= nxt <= _APP_RES_ID_MAX):
+                    for node in path:
+                        memo[node] = ("external_ref", None, 0)
+                    break
 
                 cached = memo.get(nxt)
                 if cached is not None:
@@ -719,9 +740,9 @@ def _resolve_string_alias_graph(
                             else:
                                 memo[node] = ("hop_cap", None, 0)
                                 strings_truncated_flag[0] = True
-                    elif c_status == "cycle":
+                    elif c_status in ("cycle", "external_ref", "null_ref"):
                         for node in path:
-                            memo[node] = ("cycle", None, 0)
+                            memo[node] = (c_status, None, 0)
                     else:
                         strings_truncated_flag[0] = True
                         for node in path:
@@ -776,14 +797,12 @@ def _resolve_typed_alias_graph(
     typed_truncated_flag: list[bool],
 ) -> tuple[
     dict[int, tuple[tuple[int, int, int], str, str, str]],
-    dict[int, tuple[tuple[int, int, int], str, str]],
     dict[int, tuple[tuple[int, int, int], str, str, str]],
 ]:
     """Resolve acyclic typed scalar/xml aliases via O(V) memoized iterative traversal under hop & step caps."""
     resolved_typed_by_id: dict[int, tuple[tuple[int, int, int], str, str, str]] = dict(
         typed_best_by_id
     )
-    unresolved_xml_aliases: dict[int, tuple[tuple[int, int, int], str, str]] = {}
     unresolved_typed_aliases: dict[int, tuple[tuple[int, int, int], str, str, str]] = {}
 
     # memo[(type_low, node)] = (status, value, hops_to_direct)
@@ -809,6 +828,14 @@ def _resolve_typed_alias_graph(
                 steps += 1
                 cur = path[-1]
                 nxt = typed_alias_by_id[cur][3]
+                if nxt == 0:
+                    for node in path:
+                        memo[(type_low, node)] = ("null_ref", None, 0)
+                    break
+                if not (_APP_RES_ID_MIN <= nxt <= _APP_RES_ID_MAX):
+                    for node in path:
+                        memo[(type_low, node)] = ("external_ref", None, 0)
+                    break
                 nxt_key = (type_low, nxt)
 
                 cached = memo.get(nxt_key)
@@ -821,7 +848,7 @@ def _resolve_typed_alias_graph(
                             else:
                                 memo[(type_low, node)] = ("hop_cap", None, 0)
                                 typed_truncated_flag[0] = True
-                    elif c_status in ("cycle", "type_mismatch"):
+                    elif c_status in ("cycle", "type_mismatch", "external_ref", "null_ref"):
                         for node in path:
                             memo[(type_low, node)] = (c_status, None, 0)
                     else:
@@ -887,12 +914,9 @@ def _resolve_typed_alias_graph(
         else:
             if direct is not None:
                 resolved_typed_by_id.pop(res_id, None)
-            if type_low == "xml":
-                unresolved_xml_aliases[res_id] = (prio, key_name, status)
-            else:
-                unresolved_typed_aliases[res_id] = (prio, type_low, key_name, status)
+            unresolved_typed_aliases[res_id] = (prio, type_low, key_name, status)
 
-    return resolved_typed_by_id, unresolved_xml_aliases, unresolved_typed_aliases
+    return resolved_typed_by_id, unresolved_typed_aliases
 
 
 def parse_arsc_strings(
@@ -917,6 +941,7 @@ def parse_arsc_strings(
         strings_truncated_flag: list[bool] = [False]
         typed_truncated_flag: list[bool] = [False]
         dense_overflow_flag: list[bool] = [False]
+        structure_truncated_flag: list[bool] = [ftotal_size > total_len]
 
         pos = fhdr_size
         chunks = 0
@@ -924,6 +949,7 @@ def parse_arsc_strings(
             chunks += 1
             ctype, chdr_size, csize = struct.unpack_from("<HHI", mv, pos)
             if chdr_size < 8 or csize < chdr_size or pos + csize > limit:
+                structure_truncated_flag[0] = True
                 break
             if ctype == RES_STRING_POOL_TYPE and global_pool_span is None:
                 global_pool_span = (pos, chdr_size, csize)
@@ -933,6 +959,8 @@ def parse_arsc_strings(
         if pos + 8 <= limit and chunks >= MAX_ARSC_CHUNKS:
             strings_truncated_flag[0] = True
             typed_truncated_flag[0] = True
+        elif pos < limit:
+            structure_truncated_flag[0] = True
 
         if global_pool_span is None:
             return EMPTY_RESOURCE_STRING_TABLE
@@ -977,6 +1005,7 @@ def parse_arsc_strings(
                 target_mode="string",
                 truncated_flag=strings_truncated_flag,
                 dense_overflow_flag=dense_overflow_flag,
+                structure_truncated_flag=structure_truncated_flag,
             )
 
         # Pass 2: parse typed scalar/xml chunks with completely independent budgets.
@@ -1003,12 +1032,13 @@ def parse_arsc_strings(
                 target_mode="typed",
                 truncated_flag=typed_truncated_flag,
                 dense_overflow_flag=dense_overflow_flag,
+                structure_truncated_flag=structure_truncated_flag,
             )
 
         best_by_id, direct_scan_by_id, unresolved_str_aliases = _resolve_string_alias_graph(
             best_by_id, alias_by_id, strings_truncated_flag
         )
-        typed_best_by_id, unresolved_xml_aliases, unresolved_typed_aliases = _resolve_typed_alias_graph(
+        typed_best_by_id, unresolved_typed_aliases = _resolve_typed_alias_graph(
             typed_best_by_id, typed_alias_by_id, best_by_id, typed_truncated_flag
         )
 
@@ -1116,15 +1146,6 @@ def parse_arsc_strings(
                 if type_low == "xml":
                     unbound_xml_by_key.pop(key_name, None)
                 typed_key_prio[tkey] = prio
-        for res_id in sorted(unresolved_xml_aliases):
-            prio, key_name, _status = unresolved_xml_aliases[res_id]
-            unbound_xml_by_id[res_id] = "unresolved_alias"
-            tkey = ("xml", key_name)
-            prev_tprio = typed_key_prio.get(tkey)
-            if prev_tprio is None or prio < prev_tprio:
-                typed_by_key.pop(tkey, None)
-                unbound_xml_by_key[key_name] = "unresolved_alias"
-                typed_key_prio[tkey] = prio
         for res_id in sorted(unresolved_typed_aliases):
             prio, type_low, key_name, reason = unresolved_typed_aliases[res_id]
             unresolved_ref_by_id[res_id] = reason
@@ -1133,11 +1154,14 @@ def parse_arsc_strings(
             prev_tprio = typed_key_prio.get(tkey)
             if prev_tprio is None or prio < prev_tprio:
                 typed_by_key.pop(tkey, None)
+                if type_low == "xml":
+                    unbound_xml_by_key.pop(key_name, None)
                 unresolved_ref_by_key[tkey] = reason
                 typed_key_prio[tkey] = prio
 
         strings_truncated = bool(strings_truncated_flag[0] or str_budget.exhausted)
         typed_truncated = bool(typed_truncated_flag[0] or typed_budget.exhausted)
+        structure_truncated = bool(structure_truncated_flag[0])
         dense_id_overflow = bool(dense_overflow_flag[0])
 
         if (
@@ -1148,6 +1172,7 @@ def parse_arsc_strings(
             and not unresolved_ref_by_id
             and not strings_truncated
             and not typed_truncated
+            and not structure_truncated
             and not dense_id_overflow
         ):
             return EMPTY_RESOURCE_STRING_TABLE
@@ -1167,6 +1192,7 @@ def parse_arsc_strings(
             xml_member_bound=xml_member_bound,
             strings_truncated=strings_truncated,
             typed_truncated=typed_truncated,
+            structure_truncated=structure_truncated,
             dense_id_overflow=dense_id_overflow,
         )
     except Exception:  # noqa: BLE001 — malformed ARSC must never crash analyzers
@@ -1192,8 +1218,10 @@ def _parse_package_chunk(
     target_mode: str,
     truncated_flag: list[bool],
     dense_overflow_flag: list[bool],
+    structure_truncated_flag: list[bool],
 ) -> None:
     if pkg_hdr_size < 284 or pkg_size < pkg_hdr_size:
+        structure_truncated_flag[0] = True
         return
     (pkg_id,) = struct.unpack_from("<I", mv, pkg_start + 8)
     if pkg_id == 0 or pkg_id > 0xFF:
@@ -1215,6 +1243,7 @@ def _parse_package_chunk(
 
     pos = pkg_start + pkg_hdr_size
     chunks = 0
+    budget_stopped = False
     while pos + 8 <= pkg_end and chunks < MAX_ARSC_CHUNKS:
         entry_count_now = (
             len(best_by_id) + len(alias_by_id)
@@ -1227,10 +1256,12 @@ def _parse_package_chunk(
             or entry_count_now >= MAX_STRING_ENTRIES
         ):
             truncated_flag[0] = True
+            budget_stopped = True
             break
         chunks += 1
         ctype, chdr_size, csize = struct.unpack_from("<HHI", mv, pos)
         if chdr_size < 8 or csize < chdr_size or pos + csize > pkg_end:
+            structure_truncated_flag[0] = True
             break
         if ctype == RES_TABLE_TYPE_TYPE:
             _parse_type_chunk(
@@ -1251,10 +1282,13 @@ def _parse_package_chunk(
                 target_mode=target_mode,
                 truncated_flag=truncated_flag,
                 dense_overflow_flag=dense_overflow_flag,
+                structure_truncated_flag=structure_truncated_flag,
             )
         pos += csize
     if pos + 8 <= pkg_end and chunks >= MAX_ARSC_CHUNKS:
         truncated_flag[0] = True
+    elif not budget_stopped and pos < pkg_end:
+        structure_truncated_flag[0] = True
 
 
 def _pool_at_offset(
@@ -1362,20 +1396,27 @@ def parse_strings_xml_bytes(raw: bytes) -> list[tuple[str, str]]:
 _CONTEXT_CACHE: weakref.WeakKeyDictionary[Any, ResourceStringTable] = weakref.WeakKeyDictionary()
 
 
-def _read_bounded_bytes(ctx: Any, path: str, max_bytes: int) -> bytes | None:
-    """Read a member bounded by ``max_bytes`` across ApkContext, SnapshotContext & FakeContext."""
+def _read_bounded_bytes_status(ctx: Any, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+    """Read a member bounded by ``max_bytes`` and return ``(bytes_or_none, failure_kind)``."""
     bounded_fn = getattr(ctx, "read_file_bounded", None)
     if callable(bounded_fn):
         try:
             res = bounded_fn(path, max_bytes)
         except Exception:  # noqa: BLE001 — never propagate reader error
             logger.debug("[arsc_strings] read_file_bounded 失败：%s", path, exc_info=True)
-            return None
+            return None, "read_failed"
         if isinstance(res, tuple) and len(res) == 2:
-            data, _reason = res
-            if isinstance(data, (bytes, bytearray)) and len(data) <= max_bytes:
-                return bytes(data)
-            return None
+            data, reason = res
+            if isinstance(data, (bytes, bytearray)):
+                if len(data) <= max_bytes:
+                    return bytes(data), None
+                return None, "oversize"
+            if isinstance(reason, str) and reason:
+                rlow = reason.lower()
+                if "over" in rlow or "size" in rlow or "cap" in rlow or "limit" in rlow:
+                    return None, "oversize"
+                return None, "read_failed"
+            return None, None
 
     declared_fn = getattr(ctx, "declared_size", None)
     if callable(declared_fn):
@@ -1386,16 +1427,24 @@ def _read_bounded_bytes(ctx: Any, path: str, max_bytes: int) -> bytes | None:
             declared = None
         if isinstance(declared, int) and not isinstance(declared, bool) and declared > max_bytes:
             logger.debug("[arsc_strings] 跳过超大资源：%s (%d > %d)", path, declared, max_bytes)
-            return None
+            return None, "oversize"
 
     try:
         raw = ctx.read_file(path)
     except Exception:  # noqa: BLE001 — never propagate reader error
         logger.debug("[arsc_strings] read_file 失败：%s", path, exc_info=True)
-        return None
-    if not isinstance(raw, (bytes, bytearray)) or len(raw) > max_bytes:
-        return None
-    return bytes(raw)
+        return None, "read_failed"
+    if not isinstance(raw, (bytes, bytearray)):
+        return None, None
+    if len(raw) > max_bytes:
+        return None, "oversize"
+    return bytes(raw), None
+
+
+def _read_bounded_bytes(ctx: Any, path: str, max_bytes: int) -> bytes | None:
+    """Read a member bounded by ``max_bytes`` across ApkContext, SnapshotContext & FakeContext."""
+    data, _status = _read_bounded_bytes_status(ctx, path, max_bytes)
+    return data
 
 
 def _xml_strings_sort_key(path: str) -> tuple[int, str]:
@@ -1470,8 +1519,10 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
         table = EMPTY_RESOURCE_STRING_TABLE
     else:
         arsc_table = EMPTY_RESOURCE_STRING_TABLE
+        arsc_oversize = False
+        arsc_read_err = False
         if arsc_path is not None:
-            arsc_bytes = _read_bounded_bytes(ctx, arsc_path, MAX_ARSC_BYTES)
+            arsc_bytes, arsc_status = _read_bounded_bytes_status(ctx, arsc_path, MAX_ARSC_BYTES)
             if arsc_bytes:
                 scoped_members, xml_bind_err = _resolve_arsc_apk_members(ctx, arsc_path, file_list)
                 arsc_table = parse_arsc_strings(
@@ -1479,6 +1530,10 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                     apk_members=scoped_members,
                     xml_binding_error=xml_bind_err,
                 )
+            elif arsc_status == "oversize":
+                arsc_oversize = True
+            elif arsc_status == "read_failed":
+                arsc_read_err = True
 
         by_id = dict(arsc_table.by_id)
         by_name = dict(arsc_table.by_name)
@@ -1523,7 +1578,10 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 xml_member_bound=arsc_table.xml_member_bound,
                 strings_truncated=arsc_table.strings_truncated,
                 typed_truncated=arsc_table.typed_truncated,
+                structure_truncated=arsc_table.structure_truncated,
                 dense_id_overflow=arsc_table.dense_id_overflow,
+                arsc_oversize_skipped=arsc_oversize or arsc_table.arsc_oversize_skipped,
+                arsc_read_failed=arsc_read_err or arsc_table.arsc_read_failed,
             )
             if (
                 by_id
@@ -1535,7 +1593,10 @@ def extract_resource_strings(ctx: "AnalysisContext") -> ResourceStringTable:
                 or unresolved_ref_by_id
                 or arsc_table.strings_truncated
                 or arsc_table.typed_truncated
+                or arsc_table.structure_truncated
                 or arsc_table.dense_id_overflow
+                or arsc_oversize
+                or arsc_read_err
             )
             else EMPTY_RESOURCE_STRING_TABLE
         )

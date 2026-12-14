@@ -158,6 +158,7 @@ def _build_arsc(
     type_strings: list[str] | None = None,
     utf8: bool = True,
     pkg_id: int = 0x7F,
+    type_id_offset: int = 0,
 ) -> bytes:
     type_names = type_strings or ["string"]
     global_pool = _build_string_pool(global_strings, utf8=utf8)
@@ -174,7 +175,14 @@ def _build_arsc(
         struct.pack("<HHI", 0x0200, pkg_header_size, pkg_size)
         + struct.pack("<I", pkg_id)
         + pkg_name
-        + struct.pack("<IIIII", type_strings_off, len(type_names), key_strings_off, len(key_strings), 0)
+        + struct.pack(
+            "<IIIII",
+            type_strings_off,
+            len(type_names),
+            key_strings_off,
+            len(key_strings),
+            type_id_offset,
+        )
     )
     pkg_chunk = pkg_header + pkg_body
 
@@ -1153,6 +1161,149 @@ def test_manifest_referenced_cycle_and_type_mismatch_emit_non_budget_coverage_ga
     assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
     assert vis["claims"]["no_remote_config"]["eligible"] is False
     assert "no_remote_config" in vis.get("blocked_claims", [])
+
+
+def test_type_id_offset_external_default_alias_structure_truncation_and_xml_alias_reasons() -> None:
+    """Covers type_id_offset resource ID construction, external default alias priority, structural truncation, and XML alias distinct reasons."""
+    from fxapk.analyzers.config_keys import ConfigKeysAnalyzer
+    from fxapk.core import visibility
+
+    # 1) Feature split type_id_offset=2 with local XML type_id=1 -> full ID is 0x7F030000 (NOT 0x7F010000).
+    raw_offset = _build_arsc(
+        global_strings=["res/xml/feat_off.xml"],
+        key_strings=["feat_off_xml"],
+        type_strings=["xml"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])],
+        type_id_offset=2,
+    )
+    t_off = parse_resources_arsc(raw_offset, apk_members=["resources.arsc", "res/xml/feat_off.xml"])
+    assert t_off.resolve_reference("@7F030000") == "res/xml/feat_off.xml"
+    assert t_off.resolve_reference("@7F010000") is None
+
+    # 8-bit overflow (type_id + type_id_offset > 0xFF) fails closed with dense_id_overflow.
+    raw_off_ovf = _build_arsc(
+        global_strings=["res/xml/ovf.xml"],
+        key_strings=["ovf_xml"],
+        type_strings=["xml"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])],
+        type_id_offset=255,
+    )
+    t_off_ovf = parse_resources_arsc(raw_off_ovf, apk_members=["resources.arsc", "res/xml/ovf.xml"])
+    assert t_off_ovf.dense_id_overflow is True
+    assert t_off_ovf.typed_truncated is True
+    assert t_off_ovf.resolve_reference("@7F000000") is None
+
+    # 2) Default integer alias pointing to framework resource (0x010E0000) beats locale fallback 99 and records external_ref gap.
+    raw_ext = _build_arsc(
+        global_strings=[],
+        key_strings=["anim_dur"],
+        type_strings=["integer"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x01, 0x010E0000, 0)]),
+            _build_type_chunk(type_id=1, entries=[(0, 0x10, 99, 0)], config_locale=(b"en", b"US")),
+        ],
+    )
+    t_ext = parse_resources_arsc(raw_ext)
+    assert t_ext.resolve_reference("@integer/anim_dur") is None
+    assert t_ext.unresolved_ref_reason("@integer/anim_dur") == ("integer", "external_ref")
+    ck_ext = ConfigKeysAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.extref",
+            manifest_xml=(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.extref">'
+                '<application><meta-data android:name="SYNTH_ANIM" android:value="@integer/anim_dur"/></application>'
+                "</manifest>"
+            ),
+            files={"resources.arsc": raw_ext},
+        )
+    )
+    assert all(l.value != "SYNTH_ANIM=99" for l in ck_ext.leads)
+    assert ck_ext.meta.get("config_keys_input_errors", {}).get("arsc_ref_external_ref") == 1
+    assert ck_ext.meta.get("config_keys_read_failed") == 1
+    vis_ext = visibility.assess(
+        {"meta": {**ck_ext.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis_ext["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis_ext["claims"]["no_remote_config"]["eligible"] is False
+
+    # 3) Structural truncation (header ftotal_size > actual bytes by +16) preserves parsed value 42 AND blocks no_remote_config.
+    raw_ok_int = bytearray(
+        _build_arsc(
+            global_strings=[],
+            key_strings=["valid_int"],
+            type_strings=["integer"],
+            type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x10, 42, 0)])],
+        )
+    )
+    orig_total = struct.unpack_from("<I", raw_ok_int, 4)[0]
+    struct.pack_into("<I", raw_ok_int, 4, orig_total + 16)
+    t_trunc = parse_resources_arsc(bytes(raw_ok_int))
+    assert t_trunc.resolve_reference("@integer/valid_int") == "42"
+    assert t_trunc.structure_truncated is True
+    assert t_trunc.strings_truncated is False
+    assert t_trunc.typed_truncated is False
+    ck_trunc = ConfigKeysAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.structtrunc",
+            manifest_xml=(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.structtrunc">'
+                '<application><meta-data android:name="SYNTH_VALID" android:value="@integer/valid_int"/></application>'
+                "</manifest>"
+            ),
+            files={"resources.arsc": bytes(raw_ok_int)},
+        )
+    )
+    assert any(l.value == "SYNTH_VALID=42" for l in ck_trunc.leads)
+    assert ck_trunc.meta.get("config_keys_input_errors", {}).get("arsc_structure_truncated") == 1
+    assert ck_trunc.meta.get("config_keys_read_failed") == 1
+    vis_trunc = visibility.assess(
+        {"meta": {**ck_trunc.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis_trunc["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis_trunc["claims"]["no_remote_config"]["eligible"] is False
+
+    # 4) XML alias failures (self-cycle vs dangling missing target) preserve distinct arsc_ref_* reasons separate from member binding.
+    raw_xml_alias = _build_arsc(
+        global_strings=["res/xml/not_in_apk.xml"],
+        key_strings=["xml_cyc", "xml_missing_target", "xml_missing_member"],
+        type_strings=["xml"],
+        type_chunks=[
+            _build_type_chunk(
+                type_id=1,
+                entries=[
+                    (0, 0x01, 0x7F010000, 0),  # self-cycle
+                    (1, 0x01, 0x7F019999, 1),  # missing target
+                    (2, 0x03, 0, 2),           # valid path string, missing APK member
+                ],
+            )
+        ],
+    )
+    t_xa = parse_resources_arsc(raw_xml_alias, apk_members=["resources.arsc"])
+    assert t_xa.unresolved_ref_reason("@xml/xml_cyc") == ("xml", "cycle")
+    assert t_xa.unresolved_ref_reason("@xml/xml_missing_target") == ("xml", "missing")
+    assert t_xa.unbound_xml_reason("@xml/xml_cyc") is None
+    assert t_xa.unbound_xml_reason("@xml/xml_missing_target") is None
+    assert t_xa.unbound_xml_reason("@xml/xml_missing_member") == "missing"
+
+    ck_xa = ConfigKeysAnalyzer().analyze(
+        FakeContext(
+            package_name="com.example.xmlalias",
+            manifest_xml=(
+                '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.xmlalias">'
+                "<application>"
+                '<meta-data android:name="XA_CYC" android:resource="@xml/xml_cyc"/>'
+                '<meta-data android:name="XA_MISS_TGT" android:resource="@xml/xml_missing_target"/>'
+                '<meta-data android:name="XA_MISS_MEM" android:resource="@xml/xml_missing_member"/>'
+                "</application></manifest>"
+            ),
+            files={"resources.arsc": raw_xml_alias},
+        )
+    )
+    errs_xa = ck_xa.meta.get("config_keys_input_errors", {})
+    assert errs_xa.get("arsc_ref_cycle") == 1
+    assert errs_xa.get("arsc_ref_missing") == 1
+    assert errs_xa.get("arsc_xml_unbound_missing") == 1
+    assert "arsc_xml_unbound_unresolved_alias" not in errs_xa
 
 
 def test_xml_path_binding_caches_duplicate_paths_and_enforces_work_budget(

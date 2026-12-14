@@ -36,8 +36,8 @@ from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import as_str_list as _as_str_list
+from fxapk.core import arsc_strings as _arsc_strings
 from fxapk.core.arsc_strings import (
-    MAX_ARSC_BYTES,
     ResourceStringTable,
     extract_resource_strings,
     is_binary_axml,
@@ -241,6 +241,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         'config_key_count': 'record',
         'config_keys_budget_exhausted': 'coverage',
         'config_keys_input_errors': 'coverage',
+        'config_keys_oversize_skipped': 'coverage',
         'config_keys_read_failed': 'coverage',
         'uni_app_name': 'signal',
         'uni_appid': 'signal',
@@ -259,8 +260,10 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         keys: list[_ConfigKey] = []
 
         input_errors: dict[str, int] = {}
-        extra_arsc_tables: list[ResourceStringTable] = []
+        extra_arsc_tables: list[tuple[str, ResourceStringTable]] = []
+        base_arsc_loc_prefix: list[str] = ["resources.arsc"]
         split_manifest_failures: list[int] = [0]
+        split_arsc_oversize_skipped: list[int] = [0]
 
         arsc_table: ResourceStringTable | None = None
         try:
@@ -276,7 +279,9 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     arsc_table,
                     input_errors=input_errors,
                     extra_arsc_tables=extra_arsc_tables,
+                    base_arsc_loc_prefix=base_arsc_loc_prefix,
                     split_manifest_failures=split_manifest_failures,
+                    split_arsc_oversize_skipped=split_arsc_oversize_skipped,
                 )
             )
         except Exception:
@@ -305,11 +310,13 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
             logger.exception("[%s] 解析额外配置文件失败", self.name)
 
         # 4) resources.arsc 编译字符串表（仅保留命中前缀规则 / 真凭据 / 受保护云键的条目，防 UI 串淹没）。
-        all_arsc_tables: list[ResourceStringTable] = []
+        all_arsc_tables: list[tuple[str, ResourceStringTable]] = []
         if arsc_table is not None:
-            all_arsc_tables.append(arsc_table)
+            all_arsc_tables.append((base_arsc_loc_prefix[0], arsc_table))
         all_arsc_tables.extend(extra_arsc_tables)
-        for tbl in all_arsc_tables:
+        oversize_skipped_count = split_arsc_oversize_skipped[0]
+        read_failed_count = split_manifest_failures[0]
+        for arsc_loc_prefix, tbl in all_arsc_tables:
             if tbl.entries:
                 try:
                     keys.extend(
@@ -318,6 +325,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                             patterns,
                             secret_rules,
                             protected_cloud_keys,
+                            location_prefix=arsc_loc_prefix,
                         )
                     )
                 except Exception:  # noqa: BLE001 — 单源失败不影响其余
@@ -336,8 +344,22 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 )
             if tbl.strings_truncated or tbl.typed_truncated or tbl.dense_id_overflow:
                 result.meta["config_keys_budget_exhausted"] = True
+            if tbl.structure_truncated:
+                input_errors["arsc_structure_truncated"] = (
+                    input_errors.get("arsc_structure_truncated", 0) + 1
+                )
+                read_failed_count += 1
+            if tbl.arsc_oversize_skipped:
+                input_errors["arsc_oversize_skipped"] = (
+                    input_errors.get("arsc_oversize_skipped", 0) + 1
+                )
+                oversize_skipped_count += 1
+            if tbl.arsc_read_failed:
+                input_errors["arsc_read_failed"] = (
+                    input_errors.get("arsc_read_failed", 0) + 1
+                )
+                read_failed_count += 1
 
-        read_failed_count = split_manifest_failures[0]
         for ck in keys:
             if ck.unbound_reason is not None:
                 err_key = f"arsc_xml_unbound_{ck.unbound_reason}"
@@ -347,6 +369,8 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 err_key = f"arsc_ref_{ck.ref_error}"
                 input_errors[err_key] = input_errors.get(err_key, 0) + 1
                 read_failed_count += 1
+        if oversize_skipped_count > 0:
+            result.meta["config_keys_oversize_skipped"] = oversize_skipped_count
         if read_failed_count > 0:
             result.meta["config_keys_read_failed"] = read_failed_count
 
@@ -459,8 +483,10 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         split_bundle: Any,
         base_arsc_table: ResourceStringTable | None,
         input_errors: dict[str, int],
-        extra_arsc_tables: list[ResourceStringTable],
+        extra_arsc_tables: list[tuple[str, ResourceStringTable]],
+        base_arsc_loc_prefix: list[str],
         split_manifest_failures: list[int],
+        split_arsc_oversize_skipped: list[int],
     ) -> list[_ConfigKey]:
         """按分包独立解析每个 split 的 AndroidManifest.xml 与同源 resources.arsc，禁止跨分包错绑。"""
         file_sources = split_bundle.get("file_sources") if isinstance(split_bundle, dict) else None
@@ -522,13 +548,32 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     and base_arsc_table is not None
                 ):
                     split_table = base_arsc_table
+                    base_arsc_loc_prefix[0] = f"{arsc_view}[sha256={split_sha[:12]}]"
                 else:
+                    arsc_errs: dict[str, int] = {}
                     raw_arsc = self._read_config_bytes(
-                        ctx, arsc_view, max_bytes=MAX_ARSC_BYTES, errors=input_errors
+                        ctx,
+                        arsc_view,
+                        max_bytes=_arsc_strings.MAX_ARSC_BYTES,
+                        errors=arsc_errs,
                     )
                     if raw_arsc:
                         split_table = parse_arsc_strings(raw_arsc, apk_members=members)
-                        extra_arsc_tables.append(split_table)
+                        arsc_loc = f"{arsc_view}[sha256={split_sha[:12]}]"
+                        extra_arsc_tables.append((arsc_loc, split_table))
+                    else:
+                        for ek, ev in arsc_errs.items():
+                            input_errors[ek] = input_errors.get(ek, 0) + ev
+                        if arsc_errs.get("OversizedConfigFile", 0) > 0:
+                            input_errors["split_arsc_oversize_skipped"] = (
+                                input_errors.get("split_arsc_oversize_skipped", 0) + 1
+                            )
+                            split_arsc_oversize_skipped[0] += 1
+                        else:
+                            input_errors["split_arsc_read_failed"] = (
+                                input_errors.get("split_arsc_read_failed", 0) + 1
+                            )
+                            split_manifest_failures[0] += 1
 
             if not isinstance(manifest_view, str):
                 input_errors["split_manifest_missing"] = (
@@ -581,8 +626,10 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         arsc_table: ResourceStringTable | None = None,
         *,
         input_errors: dict[str, int] | None = None,
-        extra_arsc_tables: list[ResourceStringTable] | None = None,
+        extra_arsc_tables: list[tuple[str, ResourceStringTable]] | None = None,
+        base_arsc_loc_prefix: list[str] | None = None,
         split_manifest_failures: list[int] | None = None,
+        split_arsc_oversize_skipped: list[int] | None = None,
     ) -> list[_ConfigKey]:
         mdr = getattr(ctx, "main_dex_report", None)
         if isinstance(mdr, dict) and "split_bundle" in mdr:
@@ -592,7 +639,9 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                 arsc_table,
                 input_errors if input_errors is not None else {},
                 extra_arsc_tables if extra_arsc_tables is not None else [],
+                base_arsc_loc_prefix if base_arsc_loc_prefix is not None else ["resources.arsc"],
                 split_manifest_failures if split_manifest_failures is not None else [0],
+                split_arsc_oversize_skipped if split_arsc_oversize_skipped is not None else [0],
             )
 
         xml_text = ctx.manifest_xml
@@ -897,6 +946,8 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         patterns: list[_Pattern],
         secret_rules: SecretRules,
         protected_cloud_keys: frozenset[str],
+        *,
+        location_prefix: str = "resources.arsc",
     ) -> list[_ConfigKey]:
         """从 resources.arsc 字符串表提取命中配置/凭据过滤器的键值。"""
         keys: list[_ConfigKey] = []
@@ -912,7 +963,7 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     name=cleaned_name,
                     value=cleaned_val,
                     source="resource",
-                    location=f"resources.arsc:string/{cleaned_name}",
+                    location=f"{location_prefix}:string/{cleaned_name}",
                 )
             )
         return keys

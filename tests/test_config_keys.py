@@ -943,28 +943,35 @@ def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
     key, cert_der, _ = _make_key_and_cert(kind="rsa")
     cert_sha256 = hashlib.sha256(cert_der).hexdigest()
 
-    # Base defines 0x7F010000 -> res/xml/base_cfg.xml (present in base.apk).
+    # Base defines 0x7F010000 -> res/xml/base_cfg.xml (present in base.apk) + GETUI_APPID string.
     base_arsc = _build_arsc(
-        global_strings=["res/xml/base_cfg.xml"],
-        key_strings=["base_xml"],
-        type_strings=["xml"],
-        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)])],
+        global_strings=["res/xml/base_cfg.xml", "SYNTH_SHARED_GETUI_APPID_01"],
+        key_strings=["base_xml", "GETUI_APPID"],
+        type_strings=["xml", "string"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0)]),
+            _build_type_chunk(type_id=2, entries=[(1, 0x03, 1, 0)]),
+        ],
     )
-    # Feature defines SAME ID 0x7F010000 -> res/xml/feat_cfg.xml (present in feature.apk)
-    # AND 0x7F010001 -> res/xml/base_cfg.xml (present ONLY in base.apk, NOT in feature.apk!).
+    # Feature uses type_id_offset=2 (so local type_id=1 -> 0x7F03xxxx, local type_id=2 -> 0x7F04xxxx):
+    # - 0x7F030000 -> res/xml/feat_cfg.xml (present in feature.apk; pre-offset 0x7F010000 MUST NOT match!)
+    # - 0x7F030001 -> res/xml/base_cfg.xml (present ONLY in base.apk -> cross-split missing!)
+    # - 0x7F040000 -> identical GETUI_APPID=SYNTH_SHARED_GETUI_APPID_01 to verify split provenance survives _dedup!
     feat_arsc = _build_arsc(
-        global_strings=["res/xml/feat_cfg.xml", "res/xml/base_cfg.xml"],
-        key_strings=["feat_xml", "cross_base_xml"],
-        type_strings=["xml"],
+        global_strings=["res/xml/feat_cfg.xml", "res/xml/base_cfg.xml", "SYNTH_SHARED_GETUI_APPID_01"],
+        key_strings=["feat_xml", "cross_base_xml", "GETUI_APPID"],
+        type_strings=["xml", "string"],
         type_chunks=[
             _build_type_chunk(
                 type_id=1,
                 entries=[
-                    (0, 0x03, 0, 0),  # 0x7F010000 -> res/xml/feat_cfg.xml
-                    (1, 0x03, 1, 1),  # 0x7F010001 -> res/xml/base_cfg.xml (cross-split!)
+                    (0, 0x03, 0, 0),  # 0x7F030000 -> res/xml/feat_cfg.xml
+                    (1, 0x03, 1, 1),  # 0x7F030001 -> res/xml/base_cfg.xml (cross-split!)
                 ],
-            )
+            ),
+            _build_type_chunk(type_id=2, entries=[(2, 0x03, 2, 0)]),
         ],
+        type_id_offset=2,
     )
 
     base_apk = _signed_split_apk(
@@ -980,7 +987,11 @@ def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
         {
             "AndroidManifest.xml": _build_split_axml(
                 "feature",
-                [("FEAT_OWN_XML", 0x7F010000), ("FEAT_CROSS_XML", 0x7F010001)],
+                [
+                    ("FEAT_OWN_XML", 0x7F030000),
+                    ("FEAT_PRE_OFFSET", 0x7F010000),
+                    ("FEAT_CROSS_XML", 0x7F030001),
+                ],
             ),
             "resources.arsc": feat_arsc,
             "res/xml/feat_cfg.xml": b"<feat/>",
@@ -1012,19 +1023,60 @@ def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
     leads = _leads_by_value(result)
 
     assert "BASE_XML=res/xml/base_cfg.xml" in leads
-    # Feature's @7F010000 resolves to feature's OWN XML, NEVER base's res/xml/base_cfg.xml!
+    # Feature's offset @7F030000 resolves to feature's OWN XML, while pre-offset @7F010000 MUST NOT hit base or feature XML!
     assert "FEAT_OWN_XML=res/xml/feat_cfg.xml" in leads
-    assert "FEAT_OWN_XML=res/xml/base_cfg.xml" not in leads
-    # Feature's @7F010001 targets res/xml/base_cfg.xml (only in base.apk) -> stays unbound missing!
-    assert "FEAT_CROSS_XML=@7F010001" in leads
-    assert "missing" in leads["FEAT_CROSS_XML=@7F010001"].notes
+    assert "FEAT_PRE_OFFSET=@资源引用" in leads
+    assert "FEAT_PRE_OFFSET=res/xml/feat_cfg.xml" not in leads
+    assert "FEAT_PRE_OFFSET=res/xml/base_cfg.xml" not in leads
+    # Feature's @7F030001 targets res/xml/base_cfg.xml (only in base.apk) -> stays unbound missing!
+    assert "FEAT_CROSS_XML=@7F030001" in leads
+    assert "missing" in leads["FEAT_CROSS_XML=@7F030001"].notes
     assert result.meta.get("config_keys_read_failed") == 1
     assert result.meta.get("config_keys_input_errors", {}).get("arsc_xml_unbound_missing") == 1
+
+    # Identical GETUI_APPID in BOTH splits must NOT collapse in _dedup and MUST retain distinct split SHA-256 locations!
+    getui_leads = [l for l in result.leads if l.value == "GETUI_APPID=SYNTH_SHARED_GETUI_APPID_01"]
+    assert len(getui_leads) == 2
+    getui_locs = {l.source_refs[0].location for l in getui_leads}
+    base_sha12 = hashlib.sha256(base_apk).hexdigest()[:12]
+    feat_sha12 = hashlib.sha256(feat_apk).hexdigest()[:12]
+    assert f"resources.arsc[sha256={base_sha12}]:string/GETUI_APPID" in getui_locs
+    assert f"__fxapk_splits__/feature/resources.arsc[sha256={feat_sha12}]:string/GETUI_APPID" in getui_locs
+
     vis = visibility.assess(
         {"meta": {**result.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
     )
     assert vis["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
     assert vis["claims"]["no_remote_config"]["eligible"] is False
+
+    # Oversized feature split resources.arsc with literal-only manifest MUST emit config_keys_oversize_skipped & block no_remote_config.
+    from fxapk.core import arsc_strings as arsc_mod
+
+    lit_base = _signed_split_apk(
+        {"AndroidManifest.xml": _build_split_axml(None, []), "resources.arsc": base_arsc},
+        key,
+        cert_der,
+    )
+    lit_feat = _signed_split_apk(
+        {"AndroidManifest.xml": _build_split_axml("feature", []), "resources.arsc": feat_arsc},
+        key,
+        cert_der,
+    )
+    ovf_bundle = tmp_path / "split_oversize_arsc.xapk"
+    with zipfile.ZipFile(ovf_bundle, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("base.apk", lit_base)
+        zout.writestr("feature.apk", lit_feat)
+    ctx_ovf = apk.load_apk(str(ovf_bundle), AnalysisConfig(online=False))
+    assert isinstance(ctx_ovf, SnapshotContext)
+    # Lower MAX_ARSC_BYTES smaller than feat_arsc so feature ARSC is rejected as oversize.
+    monkeypatch.setattr(arsc_mod, "MAX_ARSC_BYTES", len(feat_arsc) - 1)
+    res_ovf = _analyzer().analyze(ctx_ovf)
+    assert res_ovf.meta.get("config_keys_oversize_skipped", 0) >= 1
+    vis_ovf = visibility.assess(
+        {"meta": {**res_ovf.meta, "resource_files_scanned": 3, "dex_strings_count": 50}}
+    )
+    assert vis_ovf["sources"]["resource"]["visibility"] == visibility.VIS_PARTIAL
+    assert vis_ovf["claims"]["no_remote_config"]["eligible"] is False
 
     # Missing split provenance fails closed with split_source_unknown.
     ctx_no_src = FakeContext(
