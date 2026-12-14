@@ -1114,6 +1114,21 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
             meta.get("web_supplement"),
             meta.get("web_supplement_runtime"),
         )
+    sideload_raw = meta.get("sideload_assessment")
+    if isinstance(sideload_raw, dict) and sideload_raw:
+        digest["sideload_assessment"] = {
+            key: sideload_raw[key]
+            for key in (
+                "schema_version",
+                "model_version",
+                "exemption",
+                "attribution",
+                "active_planes",
+                "primary",
+                "review",
+            )
+            if key in sideload_raw
+        }
     ui_observations = meta.get("ui_observations")
     if isinstance(ui_observations, list):
         clean_ui_observations = [item for item in ui_observations if isinstance(item, dict)]

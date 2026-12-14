@@ -496,3 +496,61 @@ def test_adb_root_command_keeps_su_result_on_nonzero_with_output(monkeypatch: An
     proc = device._adb_root_command("ls -l /proc/[0-9]*/exe")
     assert proc is not None and proc.returncode == 1 and "frida-server" in proc.stdout
     assert len(seen) == 1  # su 存在（非 su-not-found）→ 不回退
+
+
+def test_probe_root_su_mode_and_adb_root_shell_fallback_order(monkeypatch: Any) -> None:
+    """PR-R5：probe_root_su_mode 与 adb_root_shell 覆盖全部 5 种 root su 形态。"""
+    for working_mode, expected_marker in (
+        ("adbd", "id"),
+        ("su_0_sh", "su 0 sh -c"),
+        ("su_c", "su -c"),
+        ("su_0_c", "su 0 -c"),
+        ("su_root_sh", "su root sh -c"),
+    ):
+        seen: list[list[str]] = []
+
+        def fake_run(
+            args: list[str],
+            timeout: float = 5.0,
+            _mode: str = working_mode,
+            _marker: str = expected_marker,
+        ) -> Any:
+            seen.append(args)
+            joined = " ".join(args)
+            if _mode == "adbd" and "su" not in joined:
+                return _ns(0, "uid=0(root) gid=0(root)" if "id" in joined else "root-payload")
+            if _mode != "adbd" and _marker in joined:
+                return _ns(0, "uid=0(root) gid=0(root)" if "id" in joined else "root-payload")
+            return _ns(1, "", "permission denied")
+
+        monkeypatch.setattr(device, "_run", fake_run)
+        mode = device.probe_root_su_mode("DEV_TEST_SU")
+        assert mode == working_mode
+        proc = device.adb_root_shell("echo root-payload", "DEV_TEST_SU")
+        assert proc is not None and proc.returncode == 0
+        assert seen
+
+
+def test_resolve_package_uids_combines_proc_pm_and_miui_dumpsys(monkeypatch: Any) -> None:
+    """PR-R5：resolve_package_uids 融合 /proc/<pid>/status、pm --user all 与 dumpsys MIUI user 999 / 工作资料。"""
+    def fake_run(args: list[str], timeout: float = 5.0) -> Any:
+        joined = " ".join(args)
+        if "/proc/4321/status" in joined:
+            return _ns(0, "Name:\tcom.example.miui\nUid:\t10234\t10234\t10234\t10234\n")
+        if "pm list packages" in joined:
+            return _ns(0, "package:com.example.miui uid:10234\npackage:com.example.miui uid:99910234\n")
+        if "dumpsys package" in joined:
+            return _ns(
+                0,
+                "Package [com.example.miui] (abc):\n"
+                "  appId=10234\n"
+                "  User 0: installed=true\n"
+                "  User 10: installed=true\n"
+                "  User 999: installed=true\n",
+            )
+        return _ns(1, "")
+
+    monkeypatch.setattr(device, "_run", fake_run)
+    monkeypatch.setattr(device, "probe_root_su_mode", lambda serial=None: None)
+    uids = device.resolve_package_uids("com.example.miui", serial="MIUI1", pid=4321)
+    assert uids == ("10234", "99910234", "1010234")

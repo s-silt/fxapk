@@ -2653,7 +2653,7 @@ def test_capture_threads_behavior_flags_to_session(monkeypatch, tmp_path):
 def _fake_session_injecting_shim(*a, **k):
     """模拟真实 _start_frida_session：授权+java 时 script.load() 会把 shim 送进目标进程，
     并**立刻**在 shim_state 上置位（真实现如此，见其内部注释）。返回存活会话。"""
-    if k.get("allow_behavior_modification") is True and k.get("antidetect") == "java":
+    if k.get("allow_behavior_modification") is True and k.get("antidetect") != "off":
         state = k.get("shim_state")
         if state is not None:
             state["injected"] = True
@@ -2821,14 +2821,165 @@ def test_modified_variant_reaches_capture_quality_gate(monkeypatch, tmp_path):
 
 
 def test_run_rejects_native_antidetect(monkeypatch, tmp_path):
-    """★fail-closed：antidetect=native 主仓无落点，run 在任何前置探测/设备副作用之前早退 STATUS_ERROR。"""
+    """★fail-closed：未知 antidetect 档位在任何前置探测/设备副作用之前早退 STATUS_ERROR。"""
     def _boom(*a, **k):
-        raise AssertionError("native 必须在 _detect_missing/设备副作用之前被拒绝")
+        raise AssertionError("非法 antidetect 必须在 _detect_missing/设备副作用之前被拒绝")
 
     monkeypatch.setattr(capture, "_detect_missing", _boom)
-    result = capture.run("com.test.app", out=str(tmp_path), antidetect="native")
+    result = capture.run("com.test.app", out=str(tmp_path), antidetect="bogus")
     assert result["status"] == "error"
     assert "antidetect" in (result.get("reason") or "")
+
+
+@pytest.mark.parametrize("antidetect_mode,expect_native,expect_java", [
+    ("native", True, False),
+    ("both", True, True),
+])
+def test_native_and_both_antidetect_inject_scripts_and_mark_modified(
+    monkeypatch, tmp_path, antidetect_mode, expect_native, expect_java,
+):
+    """PR-R5：内置 --antidetect native / both 加载 FRIDA_NATIVE_ANTIDETECT_JS 并置位 modified-runtime。"""
+    import sys
+    import types
+    from fxapk.dynamic import cryptohook
+
+    loaded_scripts: list[str] = []
+
+    class _FakeScript:
+        def __init__(self, source: str) -> None:
+            self._source = source
+
+        def on(self, *_a, **_k) -> None:
+            return None
+
+        def load(self) -> None:
+            loaded_scripts.append(self._source)
+
+    class _FakeSession:
+        def create_script(self, source: str) -> _FakeScript:
+            return _FakeScript(source)
+
+        def detach(self) -> None:
+            return None
+
+    class _FakeDev:
+        def spawn(self, _args) -> int:
+            return 4321
+
+        def attach(self, _pid) -> _FakeSession:
+            return _FakeSession()
+
+        def resume(self, _pid) -> None:
+            return None
+
+    fake_frida = types.SimpleNamespace(get_usb_device=lambda **_k: _FakeDev())
+    monkeypatch.setitem(sys.modules, "frida", fake_frida)
+    monkeypatch.setattr(capture.device, "has_frida", lambda: True)
+    monkeypatch.setattr(capture.device, "frida_server_running", lambda serial=None: True)
+    monkeypatch.setattr(capture, "_adb_capture", lambda *a, **k: "")
+
+    shim_state: dict[str, bool] = {"injected": False}
+    session, scripts = capture._start_frida_session(
+        "com.example.synthetic",
+        tmp_path,
+        allow_behavior_modification=True,
+        antidetect=antidetect_mode,
+        shim_state=shim_state,
+    )
+    assert session is not None and scripts and loaded_scripts
+    assert shim_state["injected"] is True
+    combined = loaded_scripts[0]
+    has_native = cryptohook.FRIDA_NATIVE_ANTIDETECT_JS in combined
+    has_java = cryptohook.FRIDA_ANTIDETECT_JS in combined
+    assert has_native is expect_native
+    assert has_java is expect_java
+    if expect_native and expect_java:
+        assert combined.index(cryptohook.FRIDA_NATIVE_ANTIDETECT_JS) < combined.index(
+            cryptohook.FRIDA_ANTIDETECT_JS
+        )
+    # 端到端 runtime_report.json 也应标记 modified-runtime + runtime-modified。
+    payload = _run_capture_with_endpoint(
+        monkeypatch,
+        tmp_path / f"e2e_{antidetect_mode}",
+        live_session=True,
+        allow_behavior_modification=True,
+        antidetect=antidetect_mode,
+    )
+    assert payload["runtime_variant"] == "modified-runtime"
+    assert payload["endpoints"][0]["evidences"][0]["source"] == "runtime-modified"
+
+
+def test_socket_sampler_tracks_multi_user_miui_uids(monkeypatch, tmp_path):
+    """PR-R5：_SocketSampler 支持 MIUI 双开 user 999 等多 UID 同时归因。"""
+    def proc_line(remote_hex: str, remote_port: str, uid: int, inode: int) -> str:
+        return (
+            f" 0: 0F02000A:A852 {remote_hex}:{remote_port} 01 "
+            f"00000000:00000000 00:00000000 00000000 {uid} 0 {inode}\n"
+        )
+
+    def fake_capture(extra, serial=None):
+        if extra[-1] == "/proc/net/tcp":
+            return (
+                proc_line("0A6433C6", "01BB", 10234, 1)
+                + proc_line("0B6433C6", "20FB", 99910234, 2)
+                + proc_line("08080808", "0035", 1000, 3)
+            )
+        return ""
+
+    monkeypatch.setattr(capture, "_app_uids", lambda package, serial=None, pid=None: ("10234", "99910234"))
+    monkeypatch.setattr(capture, "_adb_capture", fake_capture)
+    sampler = capture._SocketSampler("com.example.miui", tmp_path, interval=0.25, max_observations=10)
+    sampler._sample_once()
+    timeline = sampler.stop()
+    assert timeline is not None
+    rows = [json.loads(line) for line in timeline.read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["target_uid"] == 10234
+    assert rows[0]["target_uids"] == [10234, 99910234]
+    assert {r["uid"] for r in rows[1:]} == {10234, 99910234}
+
+
+def test_capture_lazy_android_ui_discovery(monkeypatch, tmp_path):
+    """PR-R5：--android-ui 仅在真机采集时惰性调用 discover_plugins(('android_ui',))；--no-android-ui 零调用。"""
+    import types
+    from fxapk.plugins import registry
+
+    discovered: list[tuple[str, ...]] = []
+    fake_plugin = types.SimpleNamespace(name="android_ui", run_round=lambda ctx: {"status": "ok"})
+
+    def fake_discover(kinds=None):
+        discovered.append(tuple(kinds or ()))
+        return [fake_plugin], []
+
+    monkeypatch.setattr(registry, "discover_plugins", fake_discover)
+    monkeypatch.setattr(capture.device, "select_target_serial", lambda serial=None: "DEV_UI_1")
+    seen_interaction: list[Any] = []
+    monkeypatch.setattr(capture, "_detect_missing", lambda *a, **k: [])
+    monkeypatch.setattr(capture.capability_probe, "probe_available", lambda serial=None: {})
+
+    def fake_capture(package, out_path, duration, serial=None, **kw):
+        seen_interaction.append(kw.get("interaction"))
+        return capture.empty_result(capture.STATUS_DONE, "stub")
+
+    monkeypatch.setattr(capture, "_capture", fake_capture)
+    capture.run("com.example.app", out=str(tmp_path), android_ui=False)
+    assert discovered == []
+    assert seen_interaction == [None]
+
+    capture.run("com.example.app", out=str(tmp_path), serial="DEV_UI_1", android_ui=True)
+    assert discovered == [("android_ui",)]
+    assert callable(seen_interaction[-1])
+
+
+def test_native_antidetect_js_thread_local_guard_strlen_and_v4mapped_prefix() -> None:
+    """PR-R5 红队 #5：native_antidetect.js 使用按 TID 隔离的 _inHelperTids、原生 strlen 与完整 ::ffff: 前缀校验。"""
+    from fxapk.dynamic import cryptohook
+
+    js = cryptohook.FRIDA_NATIVE_ANTIDETECT_JS
+    assert "var _inHelper =" not in js
+    assert "_inHelperTids" in js and "Process.getCurrentThreadId()" in js
+    assert "_bindNative('strlen', 'ulong', ['pointer'])" in js
+    assert "outBuf.add(cur).readU8()" not in js
+    assert "isV4Mapped" in js and "sa.add(8 + m).readU8() !== 0" in js
 
 
 def test_run_threads_behavior_flags_to_capture(monkeypatch, tmp_path):

@@ -1,35 +1,208 @@
-"""Explicit PID/range observation -> immutable DEX -> reanalysis -> targeted receipts.
+"""Runtime memory DEX recovery -> immutable DEX -> offline --extra-dex reanalysis -> receipts.
 
-This entry point never installs/launches apps, starts servers, or changes network settings.
-All device operations require the caller's explicit runtime plan and selected serial.
+Supports both explicit JSON plans (serial/PID/ranges) and package-based automatic
+`/proc/<pid>/maps` selection on rooted Android devices with strict 32 MiB capture caps
+and before/after PID + start_ticks verification.
 """
 from __future__ import annotations
 
 import base64
 import json
+import logging
 import re
 import sys
+import tempfile
 import time
 import uuid
 from importlib.resources import files
 from pathlib import Path
 
-from fxapk.core import tools
+from fxapk.core import device, tools
 from fxapk.core.fetch_intake import _process, file_hash
 from fxapk.core.offline_review.common import integer, json_value, read_bytes, sha256
 from fxapk.core.offline_review.runner import run as review_run, write_json
 from fxapk.core.proctree import run_owned
+
+logger = logging.getLogger(__name__)
+
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_SAFE_REMOTE_APK_RE = re.compile(r"^/[A-Za-z0-9._/+:@-]{1,512}\.apk$")
+_MAX_PULLED_APK_BYTES = 256 * 1024**2
+_MAX_CHUNK_BYTES = 8 * 1024**2
+_MAX_TOTAL_BYTES = 32 * 1024**2
+_MAX_RANGES = 32
+_PAGE_SIZE = 4096
+_ROOT_MODE_CACHE: dict[str, str] = {}
+
+_EXCLUDED_MAP_PREFIXES: tuple[str, ...] = (
+    "/system/",
+    "/apex/",
+    "/vendor/",
+    "/product/",
+    "/system_ext/",
+    "/odm/",
+)
+_EXCLUDED_MAP_TOKENS: tuple[str, ...] = (
+    "boot.art",
+    "boot.oat",
+    "boot.vdex",
+    "boot-framework",
+    "[vdso]",
+    "[vvar]",
+    "[vsyscall]",
+    "[stack]",
+    "[vectors]",
+)
+_EXCLUDED_MAP_SUFFIXES: tuple[str, ...] = (
+    ".ttf",
+    ".otf",
+    ".ttc",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".ogg",
+    ".mp3",
+    ".mp4",
+    ".hyb",
+    ".pak",
+    ".dat",
+)
+
+
+def _resolve_root_mode(executable: str, serial: str) -> str:
+    cached = _ROOT_MODE_CACHE.get(serial)
+    if cached in device.ROOT_SU_MODES:
+        return cached
+    for mode in device.ROOT_SU_MODES:
+        remote = device.root_shell_command("id", mode)
+        probe = run_owned(
+            [executable, "-s", serial, "shell", remote],
+            timeout=10,
+            max_stdout_bytes=4096,
+            max_stderr_bytes=4096,
+        )
+        combined = (probe.stdout or "") + " " + (probe.stderr or "")
+        if (
+            probe.returncode == 0
+            and not probe.timed_out
+            and not probe.reason_codes
+            and probe.ownership_complete
+            and probe.termination_complete
+            and not probe.forced_tree_kill
+            and "uid=0" in combined
+        ):
+            _ROOT_MODE_CACHE[serial] = mode
+            return mode
+    return "su_c"
 
 
 def _adb(serial: str, command: str, limit: int = 1024**2) -> str:
     executable = tools.adb_path()
     if not executable:
         raise ValueError("adb_unavailable")
-    run = run_owned([executable, "-s", serial, "shell", "su", "-c", command], timeout=15,
+    mode = _resolve_root_mode(executable, serial)
+    remote = device.root_shell_command(command, mode)
+    run = run_owned([executable, "-s", serial, "shell", remote], timeout=15,
                     max_stdout_bytes=limit, max_stderr_bytes=65536)
     if run.returncode != 0 or run.timed_out or run.reason_codes or not run.ownership_complete or not run.termination_complete or run.forced_tree_kill:
         raise ValueError("adb_command_failed")
     return run.stdout
+
+
+def _adb_shell_plain(serial: str, argv_after_shell: list[str], *, timeout: float = 15.0, limit: int = 262144) -> str:
+    executable = tools.adb_path()
+    if not executable:
+        raise ValueError("adb_unavailable")
+    run = run_owned(
+        [executable, "-s", serial, "shell", *argv_after_shell],
+        timeout=timeout,
+        max_stdout_bytes=limit,
+        max_stderr_bytes=65536,
+    )
+    if run.returncode != 0 or run.timed_out or run.reason_codes or not run.ownership_complete or not run.termination_complete or run.forced_tree_kill:
+        raise ValueError("adb_command_failed")
+    return run.stdout
+
+
+def select_memory_ranges_from_maps(
+    raw_maps: str,
+    package: str = "",
+    *,
+    max_ranges: int = _MAX_RANGES,
+    max_chunk_bytes: int = _MAX_CHUNK_BYTES,
+    max_total_bytes: int = _MAX_TOTAL_BYTES,
+) -> list[dict[str, int]]:
+    """Prioritize readable DEX/memfd/app-dalvik/anon regions from ``/proc/<pid>/maps``.
+
+    Excludes ``/system/``, ``/apex/``, ``/vendor/``, ``boot.art/oat/vdex``, and chunks
+    regions larger than ``max_chunk_bytes`` into page-aligned slices capped at
+    ``max_ranges`` and ``max_total_bytes`` (default 32 chunks / 32 MiB).
+    """
+    candidates: list[tuple[int, int, int]] = []  # (priority_tier, start, end)
+    pkg_token = package.strip()
+    for line in raw_maps.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 5 or not parts[1].startswith("r"):
+            continue
+        bounds = parts[0].split("-", 1)
+        if len(bounds) != 2:
+            continue
+        try:
+            start = int(bounds[0], 16)
+            end = int(bounds[1], 16)
+        except ValueError:
+            logger.debug("[recovery] 跳过无法解析的 maps 地址段：%s", parts[0])
+            continue
+        size = end - start
+        if size < _PAGE_SIZE or start % _PAGE_SIZE != 0 or size % _PAGE_SIZE != 0:
+            continue
+        name = parts[5].strip() if len(parts) > 5 else ""
+        lower = name.lower()
+        if any(lower.startswith(prefix) for prefix in _EXCLUDED_MAP_PREFIXES):
+            continue
+        if any(tok in lower for tok in _EXCLUDED_MAP_TOKENS):
+            continue
+        if lower.endswith(_EXCLUDED_MAP_SUFFIXES):
+            continue
+        if lower.endswith(".so") and "(deleted)" not in lower:
+            continue
+
+        if "(deleted)" in lower and any(k in lower for k in (".dex", ".jar", ".apk", ".vdex")):
+            tier = 0
+        elif lower.startswith("memfd:") or "/memfd:" in lower:
+            tier = 1
+        elif "(deleted)" in lower:
+            tier = 1
+        elif (
+            (pkg_token and pkg_token.lower() in lower)
+            or any(k in lower for k in (".dex", ".vdex", ".odex", "dalvik-classes", "dalvik-main", "anon:dalvik"))
+        ):
+            tier = 2
+        elif not name or lower.startswith("[anon:"):
+            tier = 3
+        else:
+            continue
+        candidates.append((tier, start, end))
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    selected: list[dict[str, int]] = []
+    total = 0
+    for _tier, start, end in candidates:
+        cursor = start
+        while cursor < end and len(selected) < max_ranges and total < max_total_bytes:
+            remaining_region = end - cursor
+            remaining_budget = max_total_bytes - total
+            chunk = min(remaining_region, max_chunk_bytes, remaining_budget)
+            chunk = (chunk // _PAGE_SIZE) * _PAGE_SIZE
+            if chunk < _PAGE_SIZE:
+                break
+            selected.append({"address": cursor, "size": chunk})
+            cursor += chunk
+            total += chunk
+        if len(selected) >= max_ranges or total >= max_total_bytes:
+            break
+    return selected
 
 
 def _identity(serial: str, pid: int, process_name: str) -> dict:
@@ -53,11 +226,19 @@ def _ranges(serial: str, pid: int, config: dict, folder: Path) -> list[dict]:
         readable.append({"start": start, "end": end, "name": parts[5] if len(parts) > 5 else ""})
     selections = config.get("ranges")
     if selections is None:
-        match = config.get("map_name_contains")
-        if not isinstance(match, str) or not 4 <= len(match) <= 256:
-            raise ValueError("explicit_runtime_ranges_required")
-        selections = [{"address": row["start"], "size": row["end"] - row["start"]}
-                      for row in readable if match in row["name"]]
+        if config.get("auto_select_maps") is True:
+            selections = select_memory_ranges_from_maps(
+                raw_maps,
+                str(config.get("process_name") or ""),
+            )
+            if not selections:
+                raise ValueError("no_candidate_memory_ranges")
+        else:
+            match = config.get("map_name_contains")
+            if not isinstance(match, str) or not 4 <= len(match) <= 256:
+                raise ValueError("explicit_runtime_ranges_required")
+            selections = [{"address": row["start"], "size": row["end"] - row["start"]}
+                          for row in readable if match in row["name"]]
     if not isinstance(selections, list) or not 1 <= len(selections) <= 32:
         raise ValueError("runtime_ranges_missing_or_budget")
     ranges, total = [], 0
@@ -96,7 +277,8 @@ def capture(config: dict, folder: Path) -> dict:
     run_id = uuid.uuid4().hex
     receipt = {"state": "running", "reason_codes": [], "run_id": run_id, "serial": serial,
                "identity": before, "ranges": ranges, "backend": config.get("backend"),
-               "dex_files": [], "source_binding_verified": False, "started_unix_ns": time.time_ns()}
+               "dex_files": [], "compact_dex_inventory": [], "source_binding_verified": False,
+               "started_unix_ns": time.time_ns()}
     write_json(folder / "capture.json", receipt)
     output = folder / "dex"
     output.mkdir()
@@ -137,6 +319,16 @@ def capture(config: dict, folder: Path) -> dict:
                     receipt["reason_codes"].append("dex_outside_selected_range")
                 else:
                     save_dex(raw[start:start + length], hex(address + start))
+            for cmatch in re.finditer(rb"cdex(?:0[0-9]{2}|\n0[0-9]{2})\x00", raw):
+                if len(receipt["compact_dex_inventory"]) >= 64:
+                    break
+                cstart = cmatch.start()
+                clen = int.from_bytes(raw[cstart + 32:cstart + 36], "little") if cstart + 36 <= len(raw) else 0
+                receipt["compact_dex_inventory"].append({
+                    "address": hex(address + cstart),
+                    "magic": cmatch.group(0).rstrip(b"\x00").decode("ascii", errors="replace"),
+                    "file_size": clen,
+                })
         events.write_text(json.dumps({"type": "end", "run_id": run_id, "seq": 1, "backend": "proc_mem"}) + "\n", encoding="utf-8")
         if config.get("jni"):
             receipt["reason_codes"].append("proc_mem_does_not_observe_jni")
@@ -218,7 +410,7 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
     sample = file_hash(apk, 1024**3)
     if sample != plan.get("sample_sha256"):
         raise ValueError("runtime_sample_hash_mismatch")
-    if output.exists():
+    if output.exists() or output.is_symlink():
         raise ValueError("runtime_output_exists")
     output.mkdir(parents=True)
     (output / "plan.json").write_bytes(raw)
@@ -249,7 +441,8 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
     stage("capture", captured["state"], captured.get("reason_codes", []))
     tasks = []
     seen = set()
-    if captured["state"] in {"ok", "partial"}:
+    identity_changed = "runtime_identity_changed" in (captured.get("reason_codes") or [])
+    if captured["state"] in {"ok", "partial"} and not identity_changed:
         for row in captured.get("dex_files", []):
             if row["sha256"] in seen:
                 continue
@@ -295,7 +488,7 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
         stage("reanalyze", execution["state"], execution["reason_codes"],
               extra_dex_visibility=execution.get("extra_dex_visibility", {}))
     else:
-        stage("reanalyze", "not_run", ["no_verified_capture_dex"])
+        stage("reanalyze", "not_run", ["runtime_identity_changed"] if identity_changed else ["no_verified_capture_dex"])
     for task in plan.get("tasks", []):
         task = dict(task)
         source = Path(task["input"])
@@ -325,6 +518,167 @@ def _run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: 
         receipt["state"] = "failed"
     write_json(output / "recovery.json", receipt)
     return receipt
+
+
+def _resolve_package_pid(serial: str, package: str) -> tuple[int, str] | None:
+    """Resolve live PID and verified ``/proc/<pid>/cmdline`` for *package* (main process preferred)."""
+    try:
+        raw_pids = _adb(serial, f"pidof {package}", 16384)
+    except ValueError:
+        return None
+    fallback: tuple[int, str] | None = None
+    for tok in raw_pids.split():
+        if not tok.isdigit():
+            continue
+        pid = int(tok)
+        if pid <= 0 or pid > 2**31 - 1:
+            continue
+        try:
+            cmdline = _adb(serial, f"cat /proc/{pid}/cmdline", 65536).split("\x00")[0].strip()
+        except ValueError:
+            logger.debug("[recovery] 跳过无法读取 cmdline 的 PID=%d", pid)
+            continue
+        if cmdline == package:
+            return pid, cmdline
+        if cmdline.startswith(package + ":") and fallback is None:
+            fallback = (pid, cmdline)
+    return fallback
+
+
+def _launch_package_for_recovery(serial: str, package: str) -> None:
+    """Best-effort launch *package* on *serial* via list-argv ``adb shell monkey``."""
+    try:
+        _adb_shell_plain(
+            serial,
+            ["monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"],
+            timeout=15.0,
+        )
+    except ValueError:
+        logger.debug("[recovery] monkey 启动 %s 失败，尝试 resolve-activity", package, exc_info=True)
+        try:
+            resolved = _adb_shell_plain(
+                serial,
+                ["cmd", "package", "resolve-activity", "--brief", package],
+                timeout=10.0,
+            )
+            activity = next(
+                (line.strip() for line in reversed(resolved.splitlines()) if "/" in line and not line.startswith("priority=")),
+                "",
+            )
+            if activity and re.fullmatch(r"[A-Za-z0-9_./$:-]{3,256}", activity):
+                _adb_shell_plain(serial, [f"am start -n {device._shq(activity)}"], timeout=10.0)
+        except ValueError:
+            logger.debug("[recovery] am start %s 失败", package, exc_info=True)
+
+
+def _pull_base_apk(serial: str, package: str, destination: Path) -> Path:
+    """Pull installed base APK via ``pm path`` with strict 256 MiB cap and no-symlink check."""
+    executable = tools.adb_path()
+    if not executable:
+        raise ValueError("adb_unavailable")
+    pm_out = _adb(serial, f"pm path {package}", 65536)
+    candidates: list[str] = []
+    for line in pm_out.splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            remote = line[len("package:"):].strip()
+            if _SAFE_REMOTE_APK_RE.fullmatch(remote):
+                candidates.append(remote)
+    if not candidates:
+        raise ValueError("package_apk_path_not_found")
+    chosen = next((p for p in candidates if p.endswith("/base.apk")), candidates[0])
+    size_out = _adb(serial, f"wc -c < {chosen}", 4096).strip()
+    size_tok = size_out.split()[0] if size_out else ""
+    if not size_tok.isdigit() or int(size_tok) <= 0:
+        raise ValueError("apk_size_unreadable")
+    if int(size_tok) > _MAX_PULLED_APK_BYTES:
+        raise ValueError("pulled_apk_oversize")
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("pulled_apk_destination_exists")
+    pull_res = run_owned(
+        [executable, "-s", serial, "pull", chosen, str(destination)],
+        timeout=60,
+        max_stdout_bytes=65536,
+        max_stderr_bytes=65536,
+    )
+    if (
+        pull_res.returncode != 0
+        or pull_res.timed_out
+        or pull_res.reason_codes
+        or not pull_res.ownership_complete
+        or not pull_res.termination_complete
+        or pull_res.forced_tree_kill
+        or destination.is_symlink()
+        or not destination.is_file()
+    ):
+        raise ValueError("apk_pull_failed")
+    if destination.stat().st_size <= 0 or destination.stat().st_size > _MAX_PULLED_APK_BYTES:
+        raise ValueError("pulled_apk_oversize")
+    return destination
+
+
+def run_package(
+    package: str,
+    output: Path,
+    *,
+    serial: str | None = None,
+    apk: Path | None = None,
+    backend: str = "proc_mem",
+    launch: bool = True,
+    wait_seconds: int = 5,
+    progress=None,
+    retain_review_inputs: bool = False,
+) -> dict:
+    """Package-based automatic runtime DEX recovery + offline ``--extra-dex`` reanalysis."""
+    if not device.is_valid_package(package):
+        raise ValueError("invalid_package_name")
+    target_serial = serial or device.select_target_serial()
+    if not isinstance(target_serial, str) or not _SERIAL_RE.fullmatch(target_serial):
+        raise ValueError("runtime_serial_required")
+    if backend not in {"proc_mem", "frida"}:
+        raise ValueError("runtime_backend_unsupported")
+    seconds = integer(wait_seconds, 1, 60)
+    if output.exists() or output.is_symlink():
+        raise ValueError("runtime_output_exists")
+
+    resolved = _resolve_package_pid(target_serial, package)
+    if resolved is None and launch:
+        _launch_package_for_recovery(target_serial, package)
+        deadline = time.monotonic() + float(seconds)
+        while time.monotonic() < deadline:
+            resolved = _resolve_package_pid(target_serial, package)
+            if resolved is not None:
+                break
+            time.sleep(0.5)
+    if resolved is None:
+        raise ValueError("runtime_package_pid_not_found")
+    pid, proc_name = resolved
+
+    with tempfile.TemporaryDirectory(prefix="fxapk-recover-pkg-") as staging:
+        stage_dir = Path(staging)
+        if apk is not None:
+            if apk.is_symlink() or not apk.is_file():
+                raise ValueError("runtime_apk_invalid")
+            base_apk = apk
+        else:
+            base_apk = _pull_base_apk(target_serial, package, stage_dir / "base.apk")
+        sample_sha = file_hash(base_apk, _MAX_PULLED_APK_BYTES)
+        plan_payload = {
+            "schema_version": "fxapk.runtime-recovery.v1",
+            "apk": str(base_apk.resolve()),
+            "sample_sha256": sample_sha,
+            "capture": {
+                "serial": target_serial,
+                "pid": pid,
+                "process_name": proc_name,
+                "backend": backend,
+                "seconds": seconds,
+                "auto_select_maps": True,
+            },
+        }
+        plan_path = stage_dir / "package-plan.json"
+        write_json(plan_path, plan_payload)
+        return run(plan_path, output, progress=progress, retain_review_inputs=retain_review_inputs)
 
 
 def run(plan_path: Path, output: Path, progress=None, *, retain_review_inputs: bool = False) -> dict:

@@ -55,7 +55,7 @@ def test_no_hardcoded_copy_of_mode_sets(rel_path: str) -> None:
 
 def test_scanner_detects_hardcoded_copy() -> None:
     """扫描器自检：手写副本必须被认出来，否则上一条测试会假绿。"""
-    src = 'if antidetect not in ("off", "java"):\n    pass\nX = {"both", "floor-only", "mitm-only", "no-proxy"}\n'
+    src = 'if antidetect not in ("off", "java", "native", "both"):\n    pass\nX = {"both", "floor-only", "mitm-only", "no-proxy"}\n'
     hits = {values for _, values in _literal_string_collections(src)}
     assert set(_GUARDED_SETS) <= hits
 
@@ -75,7 +75,7 @@ def test_cli_rejects_unsupported_antidetect(command: str, tmp_path: Path) -> Non
         apk = tmp_path / "synthetic.apk"
         apk.write_bytes(b"PK\x05\x06" + b"\x00" * 18)  # 空 ZIP；校验在加载 APK 之前
         target = str(apk)
-    res = CliRunner().invoke(cli.app, [command, target, "--antidetect", "native"])
+    res = CliRunner().invoke(cli.app, [command, target, "--antidetect", "bogus"])
     assert res.exit_code == 2
     assert "--antidetect 取值非法" in res.output  # 防止因别的参数错误以 2 退出而假绿
     assert " / ".join(capabilities.ANTIDETECT_MODES) in res.output

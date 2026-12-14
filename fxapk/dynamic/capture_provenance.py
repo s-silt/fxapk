@@ -91,13 +91,24 @@ def retain_observations(report: Report, endpoints: list) -> None:
         runtime = endpoint.enrichment.get('runtime')
         if not isinstance(runtime, dict) or not runtime:
             continue
+        variant = str(runtime.get('variant') or 'original-runtime')
+        verified_rt_payload = (
+            runtime.get('target_attributed') is True and runtime.get('has_payload') is True
+        )
+        allowed_sources = set(OBSERVED_CONTACT_SOURCES)
+        if verified_rt_payload:
+            allowed_sources.add('runtime-ebpf')
+            if variant == 'modified-runtime':
+                allowed_sources.add('runtime-modified')
         refs = sorted({ev.location for ev in endpoint.evidences
                        if ev.scope is EvidenceScope.CASE_EVIDENCE
-                       and ev.source in OBSERVED_CONTACT_SOURCES
+                       and ev.source in allowed_sources
                        and ev.location.startswith(namespace + '::')})
         row = {'capture_ref': namespace, 'kind': endpoint.kind, 'value': endpoint.value,
                'runtime': deepcopy(runtime), 'contact_evidence_refs': refs,
-               'eligible': verified and bool(refs) and runtime.get('variant', 'original-runtime') == 'original-runtime'}
+               'eligible': verified and bool(refs) and (
+                   variant == 'original-runtime' or (variant == 'modified-runtime' and verified_rt_payload)
+               )}
         signature = _observation_signature(row)
         if signature in seen:
             continue
@@ -139,7 +150,9 @@ def project_observations(report: Report) -> None:
             def rank(row: dict) -> tuple:
                 runtime = row['runtime']
                 return (int(runtime.get('target_attributed') is True),
-                        int(runtime.get('has_payload') is True), row['capture_ref'])
+                        int(runtime.get('has_payload') is True),
+                        int(runtime.get('variant', 'original-runtime') == 'original-runtime'),
+                        row['capture_ref'])
             selected = max(candidates, key=rank)
             ep.enrichment['runtime'] = deepcopy(selected['runtime'])
             ep.enrichment['runtime']['selected_observation_ref'] = selected['capture_ref']

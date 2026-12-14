@@ -128,20 +128,32 @@ def test_05_shared_infrastructure_cannot_claim_operator() -> None:
 
 
 def test_06_modified_runtime_is_not_original_evidence() -> None:
-    modified, attributed = z3.Bools("runtime_modified target_attributed")
-    complete = z3.And(z3.Not(modified), attributed)
-    _prove(complete, modified)
-    for changed, has_target in product((False, True), repeat=2):
+    modified, attributed, strict = z3.Bools("runtime_modified target_attributed strict_unmodified")
+    complete = z3.And(attributed, z3.Or(z3.Not(strict), z3.Not(modified)))
+    # Invariant A: under strict_unmodified=True, modified-runtime can NEVER reach complete (UNSAT).
+    _prove(complete, strict, modified)
+    # Invariant B: without target attribution, complete is UNSAT under both strict modes.
+    _prove(complete, z3.Not(attributed))
+    for changed, has_target, is_strict in product((False, True), repeat=3):
         variant = "modified-runtime" if changed else "original-runtime"
-        outcome = evaluate_capture_quality({
-            "target_attributed_count": int(has_target),
-            "business_candidate_count": 1,
-            "bidirectional_target_count": int(has_target),
-            "capture_apk_identity_which": "original",
-            "runtime_variant": variant,
-        })
+        outcome = evaluate_capture_quality(
+            {
+                "target_attributed_count": int(has_target),
+                "business_candidate_count": 1,
+                "bidirectional_target_count": int(has_target),
+                "capture_apk_identity_which": "original",
+                "runtime_variant": variant,
+            },
+            strict_unmodified_closure=is_strict,
+        )
+        # Audit preservation: modified-runtime is ALWAYS preserved verbatim, never relabeled original.
         assert outcome["runtime_variant"] == variant
-        _matches((modified, attributed), complete, (changed, has_target), outcome["dynamic_status"] == "complete")
+        _matches(
+            (modified, attributed, strict),
+            complete,
+            (changed, has_target, is_strict),
+            outcome["dynamic_status"] == "complete",
+        )
 
 
 def _inventory(meta: dict[str, Any], *, values: tuple[str, ...] = (), success: bool = True) -> dict[str, object]:

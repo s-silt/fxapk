@@ -987,3 +987,149 @@ def test_2mib_stripped_elf_latency_under_15ms(ebpf_modules: tuple[Any, Any]) -> 
     assert 0.0 < median_ms < budget_ms, (
         f"2 MiB scan median latency exceeded {budget_ms:.1f} ms: {median_ms:.3f} ms"
     )
+
+
+def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ebpf_modules: tuple[Any, Any],
+) -> None:
+    """PR-R5：fxapk ebpf collect 走 list-argv + finally 强制卸载 uprobe_events，输出无明文 v1 JSONL。"""
+    plugin_mod, _locator_mod = ebpf_modules
+    from fxapk.core import device, proctree, tools
+    from fxapk.dynamic.ebpf_ingest import EbpfCallerProvenance, ingest_ebpf_file
+    from fxapk_ebpf import live_collector
+
+    payload = json.loads((PLUGIN_SRC / "fxapk_ebpf" / "ssl_uprobe_signatures.v1.json").read_text("utf-8"))
+    arm64_elf, _gt = _build_positive_elf(payload, "arm64-v8a", "arm64")
+    apk_path = tmp_path / "sample.apk"
+    with zipfile.ZipFile(apk_path, "w") as zf:
+        zf.writestr("lib/arm64-v8a/libssl.so", arm64_elf)
+
+    invocations: list[list[str]] = []
+
+    def fake_run_owned(argv: list[str], **_kwargs: Any) -> proctree.OwnedRun:
+        invocations.append(list(argv))
+        joined = " ".join(argv)
+        if "pm path" in joined:
+            return proctree.OwnedRun(0, "package:/data/app/com.example.synthetic/base.apk\n", "", False, True, True, False, ())
+        if "pidof com.example.synthetic" in joined:
+            return proctree.OwnedRun(0, "1234 9999\n", "", False, True, True, False, ())
+        if "/proc/1234/status" in joined:
+            return proctree.OwnedRun(0, "Uid:\t10234\t10234\t10234\t10234\n", "", False, True, True, False, ())
+        if "/proc/9999/status" in joined:
+            return proctree.OwnedRun(0, "Uid:\t10555\t10555\t10555\t10555\n", "", False, True, True, False, ())
+        if "test -w /sys/kernel/tracing/uprobe_events" in joined or "test -f " in joined:
+            return proctree.OwnedRun(0, "ok\n", "", False, True, True, False, ())
+        if "cat /proc/net/tcp" in joined and "tcp6" not in joined:
+            line = (
+                " 0: 0F02000A:B26E 0A6433C6:01BB 01 "
+                "00000000:00000000 00:00000000 00000000 10234 0 99\n"
+            )
+            return proctree.OwnedRun(0, line, "", False, True, True, False, ())
+        if "cat /sys/kernel/tracing/trace" in joined:
+            trace = (
+                "app-1234 [000] .... 100.000: fxapk_10234_0: (0x1000) len=256\n"
+                "other-9999 [000] .... 100.200: fxapk_10234_0: (0x1000) len=777\n"
+                "app-1234 [000] .... 100.500: fxapk_10234_1: (0x1004) len=512\n"
+            )
+            return proctree.OwnedRun(0, trace, "", False, True, True, False, ())
+        return proctree.OwnedRun(0, "", "", False, True, True, False, ())
+
+    monkeypatch.setattr(tools, "adb_path", lambda: "adb")
+    monkeypatch.setattr(device, "probe_root_su_mode", lambda serial=None: "su_0_sh")
+    monkeypatch.setattr(device, "resolve_package_uids", lambda pkg, serial=None: ("10234",))
+    monkeypatch.setattr(live_collector, "run_owned", fake_run_owned)
+
+    app = _build_enabled_cli_app(monkeypatch, plugin_mod)
+    out_jsonl = tmp_path / "ebpf_events.jsonl"
+    res = CliRunner().invoke(
+        app,
+        [
+            "ebpf",
+            "collect",
+            "--serial",
+            "DEV_EBPF_1",
+            "--package",
+            "com.example.synthetic",
+            "--apk",
+            str(apk_path),
+            "--member",
+            "lib/arm64-v8a/libssl.so",
+            "--out",
+            str(out_jsonl),
+            "--duration",
+            "1",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    receipt = json.loads(res.stdout)
+    assert receipt["status"] == "ok"
+    assert receipt["plaintext_free"] is True
+    assert receipt["registered_probes"]
+    assert set(receipt["registered_probes"]) == set(receipt["unregistered_probes"])
+    assert receipt["event_count"] == 3
+    # 非目标 UID PID 9999 命中被严格丢弃，绝不误贴到目标 UID 10234！
+    assert receipt["dropped_non_target_pid_hits"] == 1
+    assert out_jsonl.is_file()
+    # 验证注册带 arm64 len=%x2 fetcharg 且注册/finally 卸载均使用 list-argv。
+    assert all(isinstance(cmd, list) and cmd[0] == "adb" for cmd in invocations)
+    assert any("uprobe_events" in " ".join(cmd) and "p:fxapk_" in " ".join(cmd) and "len=%x2" in " ".join(cmd) for cmd in invocations)
+    assert any("uprobe_events" in " ".join(cmd) and "-:fxapk_" in " ".join(cmd) for cmd in invocations)
+    rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert all(r.get("byte_length") != 777 for r in rows)
+
+    # 符号链接/重解析点祖先目录必须拒绝（reparse_forbidden），不得创建目录或写文件！
+    bad_parent = tmp_path / "symlink_ancestor"
+    monkeypatch.setattr(plugin_mod, "_is_reparse", lambda p: p == bad_parent)
+    with pytest.raises(live_collector.LiveCollectorError, match="reparse_forbidden"):
+        live_collector.collect_uprobe_events(
+            serial="DEV_EBPF_1",
+            package="com.example.synthetic",
+            out=bad_parent / "sub" / "out.jsonl",
+            duration=1,
+        )
+    assert not (bad_parent / "sub").exists()
+
+    # 输出的 JSONL 必须无明文且可通过 ingest_ebpf_file 严格核验！
+    raw = out_jsonl.read_bytes()
+    prov = EbpfCallerProvenance(
+        artifact_sha256=hashlib.sha256(raw).hexdigest(),
+        sample_sha256="a" * 64,
+        package_name="com.example.synthetic",
+        target_uid=10234,
+        capture_id="live-collect-test",
+        window_start_ts=receipt["window_start_ts"] - 1.0,
+        window_end_ts=receipt["window_end_ts"] + 1.0,
+        runtime_variant="original-runtime",
+        apk_identity_which="original",
+        provenance_authority="signed_offline_ledger",
+    )
+    ingested = ingest_ebpf_file(out_jsonl, prov)
+    assert ingested.status in ("attributed", "review_only")
+    assert ingested.provenance_verified is True
+    assert len(ingested.target_events) >= 3
+    assert ingested.rejected_counts == {}
+
+    # 即使中途采集抛异常，finally 仍必须卸载已注册的 uprobe_events！
+    teardown_cmds: list[str] = []
+
+    def boom_on_trace(argv: list[str], **_kwargs: Any) -> proctree.OwnedRun:
+        joined = " ".join(argv)
+        if "-:fxapk_" in joined:
+            teardown_cmds.append(joined)
+        if "cat /sys/kernel/tracing/trace" in joined:
+            raise RuntimeError("simulated_mid_capture_failure")
+        return fake_run_owned(argv)
+
+    monkeypatch.setattr(live_collector, "run_owned", boom_on_trace)
+    with pytest.raises(RuntimeError, match="simulated_mid_capture_failure"):
+        live_collector.collect_uprobe_events(
+            serial="DEV_EBPF_1",
+            package="com.example.synthetic",
+            out=tmp_path / "fail.jsonl",
+            apk=apk_path,
+            member="lib/arm64-v8a/libssl.so",
+            duration=1,
+        )
+    assert teardown_cmds, "中途异常也必须在 finally 卸载所有 fxapk_* uprobe_events"

@@ -718,28 +718,35 @@ def test_modified_runtime_end_to_end_capture_merge_closure(tmp_path) -> None:
         return closure, report
 
     mod_closure, mod_report = _write_and_merge(allow=True, antidetect="java")
-    # ① 报告级 variant 落进 meta；② quality 门被封顶；③ 端点 source 已降钉、不再是 observed-contact。
+    # ① 报告级 variant 落进 meta；② 端点 source 保留 runtime-modified（不进 observed-contact allowlist）；
+    # ③ 默认模式下已核验目标 UID 双向载荷解锁 complete；strict_unmodified_closure=True 严格封顶 PARTIAL。
     assert mod_report.meta["runtime_variant"] == "modified-runtime"
-    assert mod_report.meta["capture_quality"]["dynamic_status"] != "complete"
+    assert mod_report.meta["capture_quality"]["dynamic_status"] == "complete"
     mod_eps = [ep for ep in mod_report.endpoints if ep.value == "198.51.100.10"]
     assert mod_eps and mod_eps[0].evidences[0].source == "runtime-modified"
-    # 令牌语义：仍算"运行时出现"（startswith runtime），但已出 observed-contact allowlist → C2 徽标关。
     assert mod_eps[0].evidences[0].source.startswith("runtime")
     assert mod_eps[0].evidences[0].source not in OBSERVED_CONTACT_SOURCES
-    assert mod_closure["status"] != "complete"
-    # ★证伪力关键：断言收紧到**该端点自身的 runtime 层**——否则 quality 门单独封顶也能让总 status
-    #   非 complete，_runtime_layer 守卫失效时测试仍会绿（假绿）。
     mod_target = next(t for t in mod_closure["targets"] if t["value"] == "198.51.100.10")
-    assert mod_target["layers"]["runtime_evidence"]["status"] != "complete"
-    assert "modified-runtime" in str(mod_target["layers"]["runtime_evidence"].get("reason", ""))
+    assert mod_target["layers"]["runtime_evidence"]["status"] == "complete"
+    assert mod_target["layers"]["runtime_evidence"]["evidence"]["variant"] == "modified-runtime"
 
-    # original 对照：同构造的干净轮仍应正常结案（证明降档只由 variant 触发）。
+    strict_closure = close_report(
+        mod_report,
+        ClosureConfig(online=False, require_dynamic=True, strict_unmodified_closure=True),
+        enrichers=[],
+    )
+    assert strict_closure["status"] != "complete"
+    strict_target = next(t for t in strict_closure["targets"] if t["value"] == "198.51.100.10")
+    assert strict_target["layers"]["runtime_evidence"]["status"] != "complete"
+    assert "modified-runtime" in str(strict_target["layers"]["runtime_evidence"].get("reason", ""))
+
+    # original 对照：同构造的干净轮即使 strict=True 仍保留 observed-contact 且动态质量 complete。
     orig_closure, orig_report = _write_and_merge(allow=False, antidetect="off")
     orig_eps = [ep for ep in orig_report.endpoints if ep.value == "198.51.100.10"]
     assert orig_eps and orig_eps[0].evidences[0].source == "runtime-pcap"
     assert orig_eps[0].evidences[0].source in OBSERVED_CONTACT_SOURCES  # 干净轮保留 observed-contact
     assert orig_report.meta["capture_quality"]["dynamic_status"] == "complete"
-    assert orig_closure["status"] != mod_closure["status"] or mod_closure["status"] != "complete"
+    assert orig_closure["status"] != strict_closure["status"] or strict_closure["status"] != "complete"
 
 
 def test_merge_and_rerender_refreshes_visibility(tmp_path) -> None:

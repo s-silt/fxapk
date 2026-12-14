@@ -36,6 +36,7 @@ from fxapk.core.closure._shared import CLOSURE_COMPLETE, CLOSURE_PARTIAL, CLOSUR
 _COUNT_DOMAIN = (0, 1, 2)
 _VARIANTS = ("original-runtime", "modified-runtime")
 _IDENTITY = ("original", "unknown")
+_STRICT_MODES = (False, True)
 
 
 def _z3_count(name: str):
@@ -67,26 +68,35 @@ def _capture_inputs(
 
 
 def _python_dynamic_status(
-    t: int, b: int, bt: int, variant: str, identity: str
+    t: int, b: int, bt: int, variant: str, identity: str, *, strict_unmodified: bool = False,
 ) -> str:
     meta = _capture_inputs(t, b, bt, variant=variant, identity=identity)
-    return str(evaluate_capture_quality(meta)["dynamic_status"])
+    return str(
+        evaluate_capture_quality(meta, strict_unmodified_closure=strict_unmodified)["dynamic_status"]
+    )
 
 
-def _z3_status_expr(t, b, bt, variant_is_modified: z3.BoolRef,
-                    identity_is_unknown: z3.BoolRef):
+def _z3_status_expr(
+    t,
+    b,
+    bt,
+    variant_is_modified: z3.BoolRef,
+    identity_is_unknown: z3.BoolRef,
+    strict_unmodified: z3.BoolRef | None = None,
+):
     """独立 Z3 编码 evaluate_capture_quality 直通分支的判定优先级。
 
     状态编码：0=COMPLETE, 1=PARTIAL, 2=FAILED（档位枚举，非严重度）。
     优先级与 Python 源码顺序一致，但是独立重写的规格 —— 这是差分的意义。
     """
     COMPLETE, PARTIAL, FAILED = 0, 1, 2
+    strict = z3.BoolVal(False) if strict_unmodified is None else strict_unmodified
     pos = lambda v: v > 0  # noqa: E731
     return z3.If(
         z3.And(identity_is_unknown, pos(t), pos(b)),
         z3.IntVal(PARTIAL),
         z3.If(
-            z3.And(variant_is_modified, pos(t), pos(b)),
+            z3.And(strict, variant_is_modified, pos(t), pos(b)),
             z3.IntVal(PARTIAL),
             z3.If(
                 z3.And(pos(t), pos(b), pos(bt)),
@@ -102,42 +112,49 @@ def _z3_status_expr(t, b, bt, variant_is_modified: z3.BoolRef,
 
 
 def test_differential_capture_quality_cross_product() -> None:
-    """核心差分：(t, b, bt, variant, identity) ∈ 3³×2×2 = 108 点叉积逐点比较。"""
+    """核心差分：(t, b, bt, variant, identity, strict_unmodified) ∈ 3³×2×2×2 = 216 点叉积逐点比较。"""
     mismatches: list[tuple[dict, str, str]] = []
+    points = 0
     for t in _COUNT_DOMAIN:
         for b in _COUNT_DOMAIN:
             for bt in _COUNT_DOMAIN:
                 for variant in _VARIANTS:
                     for identity in _IDENTITY:
-                        py = _python_dynamic_status(t, b, bt, variant, identity)
+                        for strict in _STRICT_MODES:
+                            points += 1
+                            py = _python_dynamic_status(
+                                t, b, bt, variant, identity, strict_unmodified=strict
+                            )
 
-                        s = z3.Solver()
-                        tv, tc = _z3_count("t")
-                        bv, bc = _z3_count("b")
-                        btv, btc = _z3_count("bt")
-                        s.add(tc, bc, btc, tv == t, bv == b, btv == bt)
-                        mod = z3.Bool("mod")
-                        unk = z3.Bool("unk")
-                        s.add(mod == (variant == "modified-runtime"))
-                        s.add(unk == (identity == "unknown"))
-                        expr = _z3_status_expr(tv, bv, btv, mod, unk)
+                            s = z3.Solver()
+                            tv, tc = _z3_count("t")
+                            bv, bc = _z3_count("b")
+                            btv, btc = _z3_count("bt")
+                            s.add(tc, bc, btc, tv == t, bv == b, btv == bt)
+                            mod = z3.Bool("mod")
+                            unk = z3.Bool("unk")
+                            st = z3.Bool("strict")
+                            s.add(mod == (variant == "modified-runtime"))
+                            s.add(unk == (identity == "unknown"))
+                            s.add(st == strict)
+                            expr = _z3_status_expr(tv, bv, btv, mod, unk, st)
 
-                        status_var = z3.Int("status")
-                        s.add(status_var == expr)
-                        # 逐档判定：求「status == COMPLETE」的可满足性
-                        r = s.check()
-                        assert r == z3.sat  # 约束本身一致，必可满足
-                        model = s.model()
-                        z3_code = model[status_var].as_long()
-                        z3_status = {
-                            0: CLOSURE_COMPLETE, 1: CLOSURE_PARTIAL, 2: CLOSURE_FAILED,
-                        }[z3_code]
-                        if z3_status != py:
-                            mismatches.append((
-                                {"t": t, "b": b, "bt": bt,
-                                 "variant": variant, "identity": identity},
-                                z3_status, py,
-                            ))
+                            status_var = z3.Int("status")
+                            s.add(status_var == expr)
+                            r = s.check()
+                            assert r == z3.sat
+                            model = s.model()
+                            z3_code = model[status_var].as_long()
+                            z3_status = {
+                                0: CLOSURE_COMPLETE, 1: CLOSURE_PARTIAL, 2: CLOSURE_FAILED,
+                            }[z3_code]
+                            if z3_status != py:
+                                mismatches.append((
+                                    {"t": t, "b": b, "bt": bt, "variant": variant,
+                                     "identity": identity, "strict": strict},
+                                    z3_status, py,
+                                ))
+    assert points == 216
     assert not mismatches, (
         f"Z3/Python capture-quality 分歧 {len(mismatches)} 处；"
         f"首个反例: {mismatches[0] if mismatches else '<none>'}"
@@ -145,55 +162,76 @@ def test_differential_capture_quality_cross_product() -> None:
 
 
 def test_missing_paired_bidirectional_forbids_complete_unsat() -> None:
-    """不变量 1：归因、业务候选均在，但同端点双向计数为 0 → complete 是 UNSAT。"""
+    """不变量 1：归因、业务候选均在，但同端点双向计数为 0 → 无论 strict 模式，complete 均为 UNSAT。"""
     s = z3.Solver()
     tv, tc = _z3_count("t")
     bv, bc = _z3_count("b")
     btv, btc = _z3_count("bt")
     s.add(tc, bc, btc)
     s.add(tv > 0, bv > 0, btv == 0)
-    mod, unk = z3.Bool("mod"), z3.Bool("unk")
-    s.add(z3.Not(mod), z3.Not(unk))  # 排除封顶路径，隔离双向条件本身
-    expr = _z3_status_expr(tv, bv, btv, mod, unk)
+    mod, unk, st = z3.Bools("mod unk strict")
+    s.add(z3.Not(unk))
+    expr = _z3_status_expr(tv, bv, btv, mod, unk, st)
     s.add(expr == z3.IntVal(0))  # COMPLETE
     assert s.check() == z3.unsat
 
-    # 同一抽象输入喂真实 Python 实现佐证
-    meta = _capture_inputs(1, 1, 0)
-    assert evaluate_capture_quality(meta)["dynamic_status"] != CLOSURE_COMPLETE
+    for variant in _VARIANTS:
+        for strict in _STRICT_MODES:
+            meta = _capture_inputs(1, 1, 0, variant=variant)
+            assert (
+                evaluate_capture_quality(meta, strict_unmodified_closure=strict)["dynamic_status"]
+                != CLOSURE_COMPLETE
+            )
 
 
 def test_modified_runtime_only_caps_at_partial_unsat() -> None:
-    """不变量 2：modified-runtime 一轮，即使全部正向计数齐备，complete 也是 UNSAT。"""
+    """不变量 2：strict_unmodified=True 时 modified-runtime 封顶 partial (UNSAT)；默认模式放行且保留审计标签，unknown 身份仍 UNSAT。"""
+    # (a) strict_unmodified=True -> complete UNSAT
     s = z3.Solver()
     tv, tc = _z3_count("t")
     bv, bc = _z3_count("b")
     btv, btc = _z3_count("bt")
-    s.add(tc, bc, btc)
-    s.add(tv > 0, bv > 0, btv > 0)
-    mod, unk = z3.Bool("mod"), z3.Bool("unk")
-    s.add(mod, z3.Not(unk))
-    expr = _z3_status_expr(tv, bv, btv, mod, unk)
-    s.add(expr == z3.IntVal(0))  # COMPLETE
+    s.add(tc, bc, btc, tv > 0, bv > 0, btv > 0)
+    mod, unk, st = z3.Bools("mod unk strict")
+    s.add(mod, z3.Not(unk), st)
+    s.add(_z3_status_expr(tv, bv, btv, mod, unk, st) == z3.IntVal(0))
     assert s.check() == z3.unsat
 
     meta = _capture_inputs(1, 1, 1, variant="modified-runtime")
-    result = evaluate_capture_quality(meta)
-    assert result["dynamic_status"] == CLOSURE_PARTIAL
+    strict_result = evaluate_capture_quality(meta, strict_unmodified_closure=True)
+    assert strict_result["dynamic_status"] == CLOSURE_PARTIAL
+    assert strict_result["runtime_variant"] == "modified-runtime"
+
+    # (b) default strict_unmodified=False -> UID 归属双向载荷可 complete，且保留 modified-runtime 审计标签
+    unlocked_result = evaluate_capture_quality(meta, strict_unmodified_closure=False)
+    assert unlocked_result["dynamic_status"] == CLOSURE_COMPLETE
+    assert unlocked_result["runtime_variant"] == "modified-runtime"
+
+    # (c) identity="unknown" -> 任何模式下 complete 均为 UNSAT
+    s_unk = z3.Solver()
+    tv2, tc2 = _z3_count("t2")
+    bv2, bc2 = _z3_count("b2")
+    btv2, btc2 = _z3_count("bt2")
+    s_unk.add(tc2, bc2, btc2, tv2 > 0, bv2 > 0, btv2 > 0)
+    mod2, unk2, st2 = z3.Bools("mod2 unk2 strict2")
+    s_unk.add(unk2)
+    s_unk.add(_z3_status_expr(tv2, bv2, btv2, mod2, unk2, st2) == z3.IntVal(0))
+    assert s_unk.check() == z3.unsat
+
+    unk_meta = _capture_inputs(1, 1, 1, variant="modified-runtime", identity="unknown")
+    assert evaluate_capture_quality(unk_meta, strict_unmodified_closure=False)["dynamic_status"] == CLOSURE_PARTIAL
 
 
 def test_positive_control_complete_is_sat() -> None:
-    """阳性控制：真实完整采集（original-runtime、同端点双向）→ complete 可达。
-
-    证明模型不是「永远 partial/failed」的退化重言式。
-    """
+    """阳性控制：完整采集（同端点双向 + 非 unknown 身份）→ complete 可达。"""
     s = z3.Solver()
     tv, tc = _z3_count("t")
     bv, bc = _z3_count("b")
     btv, btc = _z3_count("bt")
     s.add(tc, bc, btc)
-    mod, unk = z3.Bool("mod"), z3.Bool("unk")
-    expr = _z3_status_expr(tv, bv, btv, mod, unk)
+    mod, unk, st = z3.Bools("mod unk strict")
+    s.add(st)  # 严格模式下仍要求 original-runtime
+    expr = _z3_status_expr(tv, bv, btv, mod, unk, st)
     s.add(expr == z3.IntVal(0))
     r = s.check()
     assert r == z3.sat

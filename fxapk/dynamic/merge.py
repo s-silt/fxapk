@@ -229,7 +229,12 @@ def _stamp_process_observations(
     return stamped_observations
 
 
-def merge_capture_quality(report: Report, runtime_report_path: str) -> dict[str, object]:
+def merge_capture_quality(
+    report: Report,
+    runtime_report_path: str,
+    *,
+    strict_unmodified_closure: bool = False,
+) -> dict[str, object]:
     """Copy normalized capture-quality evidence into the main report metadata."""
     payload = _read_runtime_payload(runtime_report_path)
     if not isinstance(payload, Mapping):
@@ -248,7 +253,10 @@ def merge_capture_quality(report: Report, runtime_report_path: str) -> dict[str,
     identity = report.meta.get("capture_apk_identity")
     if isinstance(identity, Mapping):
         signals["capture_apk_identity_which"] = str(identity.get("which") or "original")
-    quality = evaluate_capture_quality(signals)
+    quality = evaluate_capture_quality(
+        signals,
+        **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+    )
     signals["quality"] = quality
     report.meta["capture_signals"] = signals
     report.meta["capture_quality"] = quality
@@ -2597,8 +2605,8 @@ def merge_config_addressing(report: Report, runtime_report_path: str) -> dict[st
 def _validate_ebpf_report_binding(report: Report, provenance: object) -> str | None:
     """Cross-check caller-supplied eBPF provenance against target Report identity."""
     from fxapk.dynamic.ebpf_ingest import (
-        ORIGINAL_APK_IDENTITY,
-        UNMODIFIED_RUNTIME_VARIANT,
+        ALLOWED_APK_IDENTITIES,
+        ALLOWED_RUNTIME_VARIANTS,
         EbpfCallerProvenance,
         is_valid_package_name,
         is_valid_sha256,
@@ -2627,7 +2635,7 @@ def _validate_ebpf_report_binding(report: Report, provenance: object) -> str | N
         if not isinstance(identity, Mapping):
             return "report_apk_identity_invalid"
         which = identity.get("which")
-        if which != ORIGINAL_APK_IDENTITY:
+        if which not in ALLOWED_APK_IDENTITIES:
             return "report_apk_identity_not_original"
         if "original" in identity:
             original = identity["original"]
@@ -2655,9 +2663,120 @@ def _validate_ebpf_report_binding(report: Report, provenance: object) -> str | N
 
     if "runtime_variant" in report.meta:
         variant = report.meta["runtime_variant"]
-        if not isinstance(variant, str) or variant != UNMODIFIED_RUNTIME_VARIANT:
+        if not isinstance(variant, str) or variant not in ALLOWED_RUNTIME_VARIANTS:
             return "report_runtime_variant_not_unmodified"
     return None
+
+
+def _correlate_ebpf_with_pcap(
+    result: Any,
+    provenance: Any,
+    *,
+    pcap_remotes: Any = None,
+    base_sockets: Any = None,
+) -> dict[str, Any]:
+    """Read-only 5-tuple + UID + window correlation between eBPF events and PCAP/socket tables.
+
+    Never mutates ``base_sockets`` or ``pcap_remotes``.
+    """
+    from fxapk.dynamic.ebpf_ingest import _canon_proto
+
+    target_uid = int(provenance.target_uid)
+    skew = max(float(getattr(provenance, "clock_skew_tolerance_s", 2.0)), 2.0)
+
+    # Index eBPF target tuples: (proto, local_port, remote_ip, remote_port) -> list[ts]
+    ebpf_by_tuple: dict[tuple[str, int, str, int], list[float]] = {}
+    competing_tuples: set[tuple[str, int, str, int]] = set()
+    for ev in getattr(result, "accepted_events", ()):
+        proto = _canon_proto(getattr(ev, "proto", None))
+        lport = getattr(ev, "local_port", None)
+        rip = getattr(ev, "remote_ip", None)
+        rport = getattr(ev, "remote_port", None)
+        if proto is None or lport is None or rip is None or rport is None:
+            continue
+        key = (proto, int(lport), str(rip), int(rport))
+        if getattr(ev, "uid", None) == target_uid:
+            ebpf_by_tuple.setdefault(key, []).append(float(ev.ts))
+        else:
+            competing_tuples.add(key)
+
+    # Read-only inspection of base_sockets (never mutate caller's table).
+    socket_uids_by_tuple: dict[tuple[str, int, str, int], set[int]] = {}
+    raw_entries = getattr(base_sockets, "entries", None)
+    if raw_entries is None and isinstance(base_sockets, (list, tuple)):
+        raw_entries = base_sockets
+    if isinstance(raw_entries, (list, tuple)):
+        for entry in raw_entries:
+            proto = _canon_proto(getattr(entry, "proto", None))
+            lport = getattr(entry, "local_port", None)
+            rip = getattr(entry, "remote_ip", None)
+            rport = getattr(entry, "remote_port", None)
+            uid = getattr(entry, "uid", None)
+            if proto is None or lport is None or rip is None or rport is None or type(uid) is not int:
+                continue
+            socket_uids_by_tuple.setdefault((proto, int(lport), str(rip), int(rport)), set()).add(uid)
+
+    correlated_remotes: set[str] = set()
+    correlated_tuples = 0
+    if isinstance(pcap_remotes, (list, tuple)):
+        for remote in pcap_remotes:
+            if isinstance(remote, Mapping):
+                proto = _canon_proto(str(remote.get("proto") or "tcp").lower())
+                rip = str(remote.get("ip") or remote.get("remote_ip") or "")
+                rport = remote.get("port") if "port" in remote else remote.get("remote_port")
+                conns = remote.get("connections") or remote.get("conns") or []
+            else:
+                proto = _canon_proto(str(getattr(remote, "proto", "tcp") or "tcp").lower())
+                rip = str(getattr(remote, "ip", None) or getattr(remote, "remote_ip", None) or "")
+                rport = getattr(remote, "port", None)
+                if rport is None:
+                    rport = getattr(remote, "remote_port", None)
+                conns = getattr(remote, "connections", None) or getattr(remote, "conns", None) or []
+            if not proto or not rip or type(rport) is not int:
+                continue
+            for conn in conns:
+                lport = conn.get("local_port") if isinstance(conn, Mapping) else getattr(conn, "local_port", None)
+                first_ts = conn.get("first_ts") if isinstance(conn, Mapping) else getattr(conn, "first_ts", None)
+                last_ts = conn.get("last_ts") if isinstance(conn, Mapping) else getattr(conn, "last_ts", None)
+                if type(lport) is not int:
+                    continue
+                key = (proto, lport, rip, rport)
+                if key in competing_tuples or key not in ebpf_by_tuple:
+                    continue
+                sock_uids = socket_uids_by_tuple.get(key)
+                if sock_uids is not None and sock_uids != {target_uid}:
+                    continue
+                ts_list = ebpf_by_tuple[key]
+                time_ok = True
+                if isinstance(first_ts, (int, float)) and isinstance(last_ts, (int, float)):
+                    lo = float(first_ts) - skew
+                    hi = float(last_ts) + skew
+                    time_ok = any(lo <= ts <= hi for ts in ts_list)
+                if time_ok:
+                    correlated_tuples += 1
+                    correlated_remotes.add(f"{proto}/{rip}:{rport}")
+    elif base_sockets is not None:
+        for key, sock_uids in socket_uids_by_tuple.items():
+            if key in ebpf_by_tuple and key not in competing_tuples and sock_uids == {target_uid}:
+                correlated_tuples += 1
+                correlated_remotes.add(f"{key[0]}/{key[2]}:{key[3]}")
+
+    matched = sorted(correlated_remotes)[:200]
+    if matched:
+        return {
+            "pcap_ebpf_used": True,
+            "pcap_correlation_status": "correlated",
+            "pcap_correlation_reason": "ebpf_pcap_5tuple_uid_correlated",
+            "pcap_correlated_count": correlated_tuples,
+            "pcap_correlated_remotes": matched,
+        }
+    return {
+        "pcap_ebpf_used": False,
+        "pcap_correlation_status": "no_match",
+        "pcap_correlation_reason": "ebpf_pcap_no_matching_5tuple",
+        "pcap_correlated_count": 0,
+        "pcap_correlated_remotes": [],
+    }
 
 
 def merge_ebpf_events(
@@ -2668,23 +2787,19 @@ def merge_ebpf_events(
     limits: Any = None,
     pcap_remotes: Any = None,
     base_sockets: Any = None,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, Any]:
-    """将已授权或合成的离线 ``fxapk.ebpf-events.v1`` JSONL 作为只读复核回执留存到主报告。
+    """合并 ``fxapk.ebpf-events.v1`` JSONL 并可选执行 5-tuple/UID PCAP 关联。
 
-    ★强边界：
-    - UID 与报告 SHA-256 相等不构成独占 UID 或逐进程归属证明；在缺乏既有可信机制的
-      窗口级独占归属证明前，离线 eBPF 事件仅作为只读复核回执写入
-      ``report.meta["runtime_ebpf_ingest"]``，绝不新增正向端点、线索或归因结论。
-    - 缺乏独立核验的同抓包/同时钟契约前，拒绝一切 eBPF 与 PCAP/既有 socket 表的关联
-      合并（固定拒绝码 ``ebpf_pcap_correlation_unverified_capture_clock``），不修改
-      ``base_sockets``，不给 PCAP 计入 eBPF 来源信用。
-    - 永不授予实时抓包/明文能力，永不保留或输出 TLS 明文/密钥/会话令牌/SNI/进程或连接标识。
-      绝不抛。
+    当且仅当目标 UID 具备独占 5-tuple 双向非私网载荷时，才提升为可归因证据并合并端点、
+    更新 ``capture_quality``；单向、仅连接或共享 5-tuple 记录保持 ``review_only=True``。
+    绝不修改调用方传入的 ``base_sockets``，绝不保留或输出 TLS 明文/密钥/SNI。绝不抛。
     """
+    from fxapk.core.closure import evaluate_capture_quality, refresh_visibility_snapshot
     from fxapk.dynamic.capabilities import offline_ebpf_capability_summary
     from fxapk.dynamic.ebpf_ingest import (
         EBPF_EVENTS_SCHEMA,
-        EBPF_PCAP_CORRELATION_UNSUPPORTED,
+        endpoints_from_ebpf,
         ingest_ebpf_file,
     )
 
@@ -2697,18 +2812,12 @@ def merge_ebpf_events(
         "ebpf_target_events": 0,
         "ebpf_endpoints": 0,
     }
-    pcap_rejection = None
-    if pcap_remotes is not None or base_sockets is not None:
-        pcap_rejection = {
-            "pcap_ebpf_used": False,
-            "pcap_correlation_status": "rejected",
-            "pcap_correlation_reason": EBPF_PCAP_CORRELATION_UNSUPPORTED,
-        }
+    correlation_requested = pcap_remotes is not None or base_sockets is not None
     try:
         binding_err = _validate_ebpf_report_binding(report, provenance)
         if binding_err is not None:
             logger.warning(
-                "[merge] 离线 eBPF 报告身份绑定未通过：reason=%s path=%s",
+                "[merge] eBPF 报告身份绑定未通过：reason=%s path=%s",
                 binding_err,
                 _path_log_tag(ebpf_path),
             )
@@ -2728,10 +2837,14 @@ def merge_ebpf_events(
                     unmodified_runtime=False,
                 ),
             }
-            if pcap_rejection is not None:
-                receipt.update(pcap_rejection)
-                receipt["gaps"] = sorted({*gaps, EBPF_PCAP_CORRELATION_UNSUPPORTED})
-                stats.update(pcap_rejection)
+            if correlation_requested:
+                rej = {
+                    "pcap_ebpf_used": False,
+                    "pcap_correlation_status": "rejected",
+                    "pcap_correlation_reason": binding_err,
+                }
+                receipt.update(rej)
+                stats.update(rej)
             report.meta["runtime_ebpf_ingest"] = receipt
             stats["reason"] = binding_err
             return stats
@@ -2740,33 +2853,83 @@ def merge_ebpf_events(
         receipt = result.to_receipt()
         stats["status"] = result.status
         stats["reason"] = result.reason
-        stats["review_only"] = True
+        stats["review_only"] = result.review_only
         stats["ebpf_target_events"] = len(result.target_events)
-        stats["ebpf_endpoints"] = 0
-        stats["merged"] = 0
-        stats["new_leads"] = 0
 
-        if pcap_rejection is not None:
-            logger.warning(
-                "[merge] 拒绝离线 eBPF 与 PCAP/socket 表关联：reason=%s path=%s",
-                EBPF_PCAP_CORRELATION_UNSUPPORTED,
-                _path_log_tag(ebpf_path),
-            )
-            receipt.update(pcap_rejection)
-            receipt["gaps"] = sorted({*receipt.get("gaps", []), EBPF_PCAP_CORRELATION_UNSUPPORTED})
-            stats.update(pcap_rejection)
+        if result.eligible_for_attribution:
+            ebpf_eps = endpoints_from_ebpf(result)
+            if ebpf_eps:
+                merged_res = merge_runtime_endpoints(report, ebpf_eps)
+                stats["ebpf_endpoints"] = len(ebpf_eps)
+                stats["merged"] = int(merged_res.get("merged", 0))
+                stats["new_leads"] = int(merged_res.get("new_leads", 0))
+                existing_q = report.meta.get("capture_quality")
+                q_in: dict[str, Any] = dict(existing_q) if isinstance(existing_q, Mapping) else {}
+                existing_variant = str(report.meta.get("runtime_variant") or "")
+                q_variant = str(q_in.get("runtime_variant") or "")
+                prov_variant = str(provenance.runtime_variant or "")
+                if "modified-runtime" in (prov_variant, existing_variant, q_variant):
+                    effective_variant = "modified-runtime"
+                else:
+                    effective_variant = existing_variant or prov_variant or "original-runtime"
+                report.meta["runtime_variant"] = effective_variant
+                ebpf_n = len(ebpf_eps)
+                q_in["channel_ready"] = True
+                q_in["business_candidate_count"] = max(int(q_in.get("business_candidate_count") or 0), ebpf_n)
+                q_in["target_attributed_count"] = max(int(q_in.get("target_attributed_count") or 0), ebpf_n)
+                q_in["bidirectional_target_count"] = max(int(q_in.get("bidirectional_target_count") or 0), ebpf_n)
+                q_in["bidirectional_business_count"] = max(int(q_in.get("bidirectional_business_count") or 0), ebpf_n)
+                q_in["runtime_variant"] = effective_variant
+                identity = report.meta.get("capture_apk_identity")
+                existing_which = str(identity.get("which")) if isinstance(identity, Mapping) and identity.get("which") else ""
+                prov_which = str(provenance.apk_identity_which or "")
+                if existing_which == "unknown" or prov_which == "unknown":
+                    which = "unknown"
+                elif "wrapper" in (existing_which, prov_which):
+                    which = "wrapper"
+                else:
+                    which = existing_which or prov_which or "original"
+                q_in["capture_apk_identity_which"] = which
+                if not q_in.get("quality_input_source") or q_in.get("quality_input_source") == "unknown":
+                    q_in["quality_input_source"] = "ebpf_ingest"
+                report.meta["capture_quality"] = evaluate_capture_quality(
+                    q_in,
+                    **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+                )
+                refresh_visibility_snapshot(report.meta)
+
+        if correlation_requested:
+            if result.status == "rejected":
+                corr = {
+                    "pcap_ebpf_used": False,
+                    "pcap_correlation_status": "rejected",
+                    "pcap_correlation_reason": result.reason,
+                }
+            else:
+                corr = _correlate_ebpf_with_pcap(
+                    result,
+                    provenance,
+                    pcap_remotes=pcap_remotes,
+                    base_sockets=base_sockets,
+                )
+                if corr.get("pcap_ebpf_used") and isinstance(receipt.get("capabilities"), dict):
+                    receipt["capabilities"]["pcap_correlation_granted"] = True
+            receipt.update(corr)
+            stats.update(corr)
 
         report.meta["runtime_ebpf_ingest"] = receipt
         logger.info(
-            "[merge] 离线 eBPF 只读复核回执已留存：status=%s reason=%s target_events=%d",
+            "[merge] eBPF 回执已写入：status=%s reason=%s review_only=%s target_events=%d endpoints=%d",
             stats["status"],
             stats["reason"],
+            stats["review_only"],
             stats["ebpf_target_events"],
+            stats["ebpf_endpoints"],
         )
-    except Exception:  # noqa: BLE001 - 离线 eBPF 复核留存失败不得破坏主报告
+    except Exception:  # noqa: BLE001 - eBPF 合并失败不得破坏主报告
         stats["status"] = "rejected"
         stats["reason"] = "ebpf_merge_error"
-        logger.exception("[merge] 离线 eBPF 只读复核留存异常：%s", _path_log_tag(ebpf_path))
+        logger.exception("[merge] eBPF 合并异常：%s", _path_log_tag(ebpf_path))
     return stats
 
 
@@ -2845,7 +3008,7 @@ _RUNTIME_MERGE_STEPS: tuple[_RuntimeMergeStep, ...] = (
 
 
 def runtime_scope_verified(report: Report, payload: object, evidence_namespace: str) -> bool:
-    """Reuse the existing original-APK/round gate for offline projections."""
+    """Reuse the APK/round/pass2 identity gate for offline projections."""
     identity = report.meta.get("capture_apk_identity", {})
     original = identity.get("original") if isinstance(identity, Mapping) else None
     sample_hash = original.get("sha256") if isinstance(original, Mapping) else None
@@ -2856,13 +3019,21 @@ def runtime_scope_verified(report: Report, payload: object, evidence_namespace: 
         isinstance(row, Mapping) and row.get("sample_sha256") == sample_hash
         and evidence_namespace == "capture:" + str(row.get("runtime_report_sha256") or "")
         for row in rounds)
+    pass2_sha = identity.get("pass2_runtime_report_sha256") if isinstance(identity, Mapping) else None
+    pass2_bound = (
+        isinstance(pass2_sha, str) and len(pass2_sha) == 64
+        and all(c in "0123456789abcdef" for c in pass2_sha)
+        and evidence_namespace == "capture:" + pass2_sha
+    )
     runtime_hash = payload.sha256 if isinstance(payload, RuntimePayload) else ""
+    which = identity.get("which") if isinstance(identity, Mapping) else None
+    variant = payload.get("runtime_variant") if isinstance(payload, RuntimePayload) else None
     return bool(
-        sample_bound and round_bound
-        and isinstance(identity, Mapping) and identity.get("which") == "original"
+        sample_bound and (round_bound or pass2_bound)
+        and isinstance(identity, Mapping) and which in ("original", "wrapper")
         and isinstance(payload, RuntimePayload)
         and payload.get("package_name") == report.package_name
-        and payload.get("runtime_variant") == "original-runtime"
+        and variant in ("original-runtime", "modified-runtime")
         and evidence_namespace == "capture:" + runtime_hash
     )
 
@@ -2896,6 +3067,8 @@ def merge_and_rerender(
     formats: list[str] | None = None, on_progress: Callable[[str], None] | None = None,
     runtime_report_path: str | None = None, evidence_namespace: str | None = None,
     ebpf_events_path: str | None = None, ebpf_provenance: Any = None,
+    pcap_remotes: Any = None, base_sockets: Any = None,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, Any]:
     rr_path = runtime_report_path or str(Path(out_dir) / "runtime_report.json")
     with _runtime_payload_cache():
@@ -2917,6 +3090,8 @@ def merge_and_rerender(
                 report, endpoints, out_dir, base, formats=formats,
                 on_progress=on_progress, runtime_report_path=rr_path,
                 ebpf_events_path=ebpf_events_path, ebpf_provenance=ebpf_provenance,
+                pcap_remotes=pcap_remotes, base_sockets=base_sockets,
+                strict_unmodified_closure=strict_unmodified_closure,
             )
 
 
@@ -2931,6 +3106,9 @@ def _merge_and_rerender(
     runtime_report_path: str | None = None,
     ebpf_events_path: str | None = None,
     ebpf_provenance: Any = None,
+    pcap_remotes: Any = None,
+    base_sockets: Any = None,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, Any]:
     """并入运行时端点后按 ``formats`` 重渲报告，覆盖 ``out_dir`` 下的首次产出。
 
@@ -2964,7 +3142,11 @@ def _merge_and_rerender(
     rr_path = runtime_report_path or str(out_path / "runtime_report.json")
     # per-call 缓存作用域：下面各消费者对同一 runtime_report.json 只读+解析一次（去 11× IO）。
     with _runtime_payload_cache():
-        quality = merge_capture_quality(report, rr_path)
+        quality = merge_capture_quality(
+            report,
+            rr_path,
+            strict_unmodified_closure=strict_unmodified_closure,
+        )
         if quality:
             stats["capture_quality_status"] = quality.get("dynamic_status", "failed")
         caps = merge_capture_capabilities(report, rr_path)  # A1-3：能力计划快照 → report.meta
@@ -3047,11 +3229,14 @@ def _merge_and_rerender(
         )
 
     if ebpf_events_path is not None:
-        _emit(on_progress, "记录离线 eBPF 只读复核回执 ...")
+        _emit(on_progress, "合并离线 eBPF 观测与 PCAP 关联回执 ...")
         ebpf_stats = merge_ebpf_events(
             report,
             ebpf_events_path,
             provenance=ebpf_provenance,
+            pcap_remotes=pcap_remotes,
+            base_sockets=base_sockets,
+            strict_unmodified_closure=strict_unmodified_closure,
         )
         stats["ebpf_ingest_status"] = ebpf_stats.get("status", "rejected")
         stats["ebpf_ingest_reason"] = ebpf_stats.get("reason", "")
@@ -3059,6 +3244,10 @@ def _merge_and_rerender(
         stats["ebpf_merged"] = ebpf_stats.get("merged", 0)
         stats["ebpf_new_leads"] = ebpf_stats.get("new_leads", 0)
         stats["ebpf_target_events"] = ebpf_stats.get("ebpf_target_events", 0)
+        if "pcap_ebpf_used" in ebpf_stats:
+            stats["pcap_ebpf_used"] = bool(ebpf_stats["pcap_ebpf_used"])
+            stats["pcap_correlation_status"] = ebpf_stats.get("pcap_correlation_status", "")
+            stats["pcap_correlation_reason"] = ebpf_stats.get("pcap_correlation_reason", "")
 
     if report.meta.get("runtime_observations_truncated"):
         raise ValueError("runtime_observation_budget_exceeded")

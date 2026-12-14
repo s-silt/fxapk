@@ -34,11 +34,21 @@ def _non_negative_int(value: object) -> int:
     return 0
 
 
-def evaluate_capture_quality(meta: Mapping[str, object]) -> dict[str, object]:
+def evaluate_capture_quality(
+    meta: Mapping[str, object],
+    *,
+    strict_unmodified_closure: bool = False,
+) -> dict[str, object]:
     """Separate channel readiness from target-attributed business evidence."""
     if "sequence_rounds" in meta:
         from .sequence import evaluate_sequence
-        return evaluate_sequence(meta["sequence_rounds"], evaluate_capture_quality)
+        return evaluate_sequence(
+            meta["sequence_rounds"],
+            lambda row: evaluate_capture_quality(
+                row, strict_unmodified_closure=strict_unmodified_closure
+            ),
+            strict_unmodified_closure=strict_unmodified_closure,
+        )
     raw = _mapping(meta.get("quality"))
     raw.update({key: value for key, value in meta.items() if key not in raw})
 
@@ -83,13 +93,10 @@ def evaluate_capture_quality(meta: Mapping[str, object]) -> dict[str, object]:
         # 正是本次要堵的洞；两者都缺时按 0 → partial（fail-closed）。
         target_bidirectional = _non_negative_int(raw.get("bidirectional_floor_count"))
 
-    # ★P0-a：行为修改 shim 注入轮（modified-runtime）的观测是**被我方诱导**出来的，不得据以主张
-    #   「已掌握运行时实连去向」。封顶 PARTIAL——否则本门产出的 complete 会与端点侧的 runtime-modified
-    #   降钉、报告告警自相矛盾（机器可读字段与证据档位打架），且本门确实参与总闭环 checks。
+    # ★P0-a：始终保留 runtime_variant 审计字段；当 strict_unmodified_closure=True 时延续旧口径
+    #   将 modified-runtime 封顶为 PARTIAL；默认（False）放行 UID 归属且同端点双向有载荷的实测闭环。
     modified_runtime = str(raw.get("runtime_variant") or "") == "modified-runtime"
-    # ★P0-c：运行 APK 身份不可确认（装原包失败——最常见是此前旁路轮的去壳重打包版仍在设备上），
-    #   则这一轮抓到的流量**未必出自本次要分析的样本**。它与 modified-runtime 同样不足以独立结案：
-    #   只标注不门控是无效的——机器消费方只读这里，HTML 告警约束不了它们。
+    # ★P0-c：运行 APK 身份不可确认（which=="unknown"）永远封顶 PARTIAL，绝不放行 complete。
     identity_unconfirmed = str(raw.get("capture_apk_identity_which") or "") == "unknown"
     if identity_unconfirmed and target_count > 0 and business_count > 0:
         status = CLOSURE_PARTIAL
@@ -97,15 +104,20 @@ def evaluate_capture_quality(meta: Mapping[str, object]) -> dict[str, object]:
             "running APK identity unconfirmed (install of the original APK failed; a leftover "
             "repackaged build may still be on the device); evidence cannot be attributed to this sample"
         )
-    elif modified_runtime and target_count > 0 and business_count > 0:
+    elif strict_unmodified_closure and modified_runtime and target_count > 0 and business_count > 0:
         status = CLOSURE_PARTIAL
         reason = (
             "runtime evidence captured under behavior-modification shim (modified-runtime); "
-            "induced observation cannot independently establish a reached backend"
+            "strict_unmodified_closure caps induced observations at partial"
         )
     elif target_count > 0 and business_count > 0 and target_bidirectional > 0:
         status = CLOSURE_COMPLETE
-        reason = "target-attributed endpoint observed with bidirectional payload on that same endpoint"
+        reason = (
+            "target-attributed endpoint observed with bidirectional payload on that same endpoint "
+            "(modified-runtime audit preserved)"
+            if modified_runtime
+            else "target-attributed endpoint observed with bidirectional payload on that same endpoint"
+        )
     elif target_count > 0 and business_count > 0 and bidirectional_count > 0:
         # 有双向载荷，但它不属于任何一个归因到目标 App 的端点——多半是整机代理抓到的旁人流量。
         status = CLOSURE_PARTIAL
@@ -323,6 +335,7 @@ def evaluate_closure(
     *,
     require_dynamic: bool | None,
     target_selection: Mapping[str, object] | None = None,
+    strict_unmodified_closure: bool = False,
 ) -> dict[str, object]:
     """Calculate complete/partial/failed from explicit static, dynamic, and target gates."""
     checks: list[dict[str, object]] = []
@@ -354,7 +367,10 @@ def evaluate_closure(
     if dynamic_required is None:
         dynamic_required = bool(report.meta.get("runtime_merged") or _capture_meta(report))
     if dynamic_required:
-        quality = evaluate_capture_quality(_capture_meta(report))
+        quality = evaluate_capture_quality(
+            _capture_meta(report),
+            strict_unmodified_closure=strict_unmodified_closure,
+        )
         dynamic_status = quality["dynamic_status"]
         check_status = "pass" if dynamic_status == CLOSURE_COMPLETE else "warn"
         if dynamic_status == CLOSURE_FAILED:

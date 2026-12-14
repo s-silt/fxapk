@@ -121,23 +121,27 @@ def _uid0_in(proc: object) -> bool:
 
 
 def _device_is_rooted(serial: str | None = None) -> bool:
-    """best-effort 判断设备是否 root，兼容两类 root 形态（不抛）：
+    """best-effort 判断设备是否 root，经 ``device.probe_root_su_mode`` 统一兼容全部 root 形态（不抛）：
 
-    1. **su 型**（Magisk / 夜神 / 雷电 / MuMu 等）：``adb shell su -c id`` → uid=0。
-    2. **adb root 型**（AVD Google APIs 镜像、雷电部分形态）：设备没有 su 二进制，
-       但 adbd 本身已 root，``adb shell id`` 直接就是 uid=0。仅查 su 会把这类设备
-       误判为未 root（无设备开发者最先接的 AVD 正属此类）。
-
-    adb 缺失 / 无设备 / 两路皆非 uid=0 / 异常一律 False。
+    顺序：``adbd uid=0 -> su 0 sh -c -> su -c -> su 0 -c -> su root sh -c``；
+    全未命中时再 best-effort 试一次 ``adb root`` 后复核 ``adb shell id``。
+    adb 缺失 / 无设备 / 全部未见 uid=0 / 异常一律 False。
     """
-    # 1) su 型。
-    if _uid0_in(provision._adb(["shell", "su", "-c", "id"], serial)):
+    def _runner(args: list[str]) -> object:
+        try:
+            idx = args.index("shell")
+            extra = args[idx:]
+        except ValueError:
+            extra = args[1:]
+        return provision._adb(extra, serial)
+
+    if device.probe_root_su_mode(serial, runner=_runner) is not None:
         return True
-    # 2) adb root 型：su 不存在但 adbd 已 root（先 best-effort adb root 再查 id）。
-    provision._adb_ok(["root"], serial)  # best-effort，失败不阻断
+    # adb root 型：初次 id 非 uid=0 且无 su 时，best-effort 提权 adbd 后再查一次 id。
+    provision._adb_ok(["root"], serial)
     if _uid0_in(provision._adb(["shell", "id"], serial)):
         return True
-    logger.debug("[doctor] 两类 root 探测均未见 uid=0（su 型 + adb root 型）")
+    logger.debug("[doctor] 全部 root 形态探测均未见 uid=0（adbd + 多形态 su + adb root）")
     return False
 
 

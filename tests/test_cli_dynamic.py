@@ -46,11 +46,10 @@ def test_behavior_modification_help_uses_real_cli_syntax() -> None:
     assert "--authorized-active" not in capture_help
     assert "不改变抓包 --mode" in capture_help
     assert "--mode authorized-active" in auto_help
-    assert "按 shim 是否实际注入记录" in auto_help
+    assert "旁路轮注入行为修改 shim" in auto_help
     assert "证据为 modified-runtime" not in auto_help
-    assert "original 基线已产出" in repackage_help
-    assert "判据建议旁路" in repackage_help
-    assert "--allow-behavior-modification --antidetect java" in repackage_help
+    assert "去壳重打包" in repackage_help
+    assert "--no-repackage" in repackage_help
 
 
 def test_analysis_mode_help_discloses_third_party_and_dns_visibility() -> None:
@@ -1077,9 +1076,20 @@ def test_cli_capture_threads_behavior_flags(monkeypatch):
     monkeypatch.setattr(tools, "kill_adb_server", lambda: None)
     seen: dict[str, Any] = {}
 
-    def _fake_run(package: str, *, out: str, duration: int, serial=None, mode="both", allow_behavior_modification=False, antidetect="off") -> dict[str, Any]:
+    def _fake_run(
+        package: str,
+        *,
+        out: str,
+        duration: int,
+        serial=None,
+        mode="both",
+        allow_behavior_modification=False,
+        antidetect="off",
+        android_ui=True,
+    ) -> dict[str, Any]:
         seen["allow"] = allow_behavior_modification
         seen["antidetect"] = antidetect
+        seen["android_ui"] = android_ui
         return _done_result()
 
     monkeypatch.setattr(capture, "run", _fake_run)
@@ -1087,7 +1097,7 @@ def test_cli_capture_threads_behavior_flags(monkeypatch):
         cli.app, ["capture", "com.x", "--allow-behavior-modification", "--antidetect", "java"]
     )
     assert res.exit_code == 0
-    assert seen == {"allow": True, "antidetect": "java"}
+    assert seen == {"allow": True, "antidetect": "java", "android_ui": True}
 
 
 def test_resolve_out_cwd_absolutizes(tmp_path: Path, monkeypatch) -> None:

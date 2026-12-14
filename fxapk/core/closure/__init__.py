@@ -307,9 +307,21 @@ def close_report(
         _set_attribution(endpoint)
 
     _refresh_visibility(report)
-    targets = [assemble_target_closure(endpoint) for endpoint in selected]
+    strict_kwargs = (
+        {"strict_unmodified_closure": True}
+        if config.strict_unmodified_closure
+        else {}
+    )
+    targets = [
+        assemble_target_closure(endpoint, **strict_kwargs)
+        for endpoint in selected
+    ]
     closure = evaluate_closure(
-        report, targets, require_dynamic=config.require_dynamic, target_selection=target_selection
+        report,
+        targets,
+        require_dynamic=config.require_dynamic,
+        target_selection=target_selection,
+        **strict_kwargs,
     )
     if budget is not None:
         closure["source_budget"] = budget.snapshot()

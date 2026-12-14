@@ -516,8 +516,12 @@ def _request_layer(hosting: Mapping[str, object], origin: Mapping[str, object]) 
     return result
 
 
-def _runtime_layer(endpoint: Endpoint) -> dict[str, object]:
-    runtime = _runtime_info(endpoint)
+def _runtime_layer(
+    endpoint: Endpoint,
+    *,
+    strict_unmodified_closure: bool = False,
+) -> dict[str, object]:
+    runtime = _runtime_info(endpoint, strict_unmodified_closure=strict_unmodified_closure)
     runtime_evidence = [
         ev
         for ev in endpoint.evidences
@@ -530,11 +534,18 @@ def _runtime_layer(endpoint: Endpoint) -> dict[str, object]:
         "has_payload": runtime.get("has_payload") is True,
         "variant": runtime.get("variant"),
     }
-    # ★modified-runtime 守卫：行为修改 shim（反检测/root 隐藏/Build 伪造）注入轮的运行时观测是**被我方
-    #   诱导**出来的，不得独立升 complete——封顶 PARTIAL，需 original 轮 / 静态调用路径 / 设备落地物 /
-    #   服务端调证独立印证。必须在 target_attributed 判定之前，否则该判定会先行返回 COMPLETE。
+    # ★modified-runtime 审计始终保留：strict_unmodified_closure=True 时封顶 PARTIAL；
+    #   默认（False）仅当 UID 归属且有双向业务载荷时放行 COMPLETE，否则仍为 PARTIAL。
     if runtime.get("variant") == "modified-runtime":
-        return _layer(CLOSURE_PARTIAL, evidence, reason="modified-runtime cannot independently close")
+        if strict_unmodified_closure:
+            return _layer(CLOSURE_PARTIAL, evidence, reason="modified-runtime cannot independently close")
+        if runtime.get("target_attributed") is True and runtime.get("has_payload") is True:
+            return _layer(CLOSURE_COMPLETE, evidence)
+        return _layer(
+            CLOSURE_PARTIAL,
+            evidence,
+            reason="modified-runtime requires UID-attributed payload evidence to close",
+        )
     if runtime.get("target_attributed") is True:
         return _layer(CLOSURE_COMPLETE, evidence)
     if runtime.get("observed"):
@@ -558,12 +569,18 @@ def _actual_service_operator(
     return {"status": status, "evidence": evidence}
 
 
-def _single_target_closure(endpoint: Endpoint) -> dict[str, object]:
+def _single_target_closure(
+    endpoint: Endpoint,
+    *,
+    strict_unmodified_closure: bool = False,
+) -> dict[str, object]:
     enrichment = endpoint.enrichment
     origin = _origin_status(enrichment)
     hosting = _hosting_layer(enrichment)
     layers = {
-        "runtime_evidence": _runtime_layer(endpoint),
+        "runtime_evidence": _runtime_layer(
+            endpoint, strict_unmodified_closure=strict_unmodified_closure
+        ),
         "resource_registration": _registration_layer(enrichment),
         "bgp_announcement": _bgp_layer(enrichment),
         "hosting_delivery": hosting,
@@ -667,11 +684,17 @@ def _active_references(layer: dict, endpoint: Endpoint) -> None:
         layer.setdefault("evidence", {})["active_evidence"] = refs
 
 
-def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
+def assemble_target_closure(
+    endpoint: Endpoint,
+    *,
+    strict_unmodified_closure: bool = False,
+) -> dict[str, object]:
     """Assemble five investigation layers and retain per-IP evidence for domains."""
     raw_resolved = endpoint.enrichment.get("resolved_ip_enrichment")
     if endpoint.kind != "domain" or not isinstance(raw_resolved, Mapping) or not raw_resolved:
-        return _single_target_closure(endpoint)
+        return _single_target_closure(
+            endpoint, strict_unmodified_closure=strict_unmodified_closure
+        )
 
     runtime = _mapping(endpoint.enrichment.get("runtime"))
     parent_origin_raw = _mapping(endpoint.enrichment.get("origin"))
@@ -697,12 +720,21 @@ def assemble_target_closure(endpoint: Endpoint) -> dict[str, object]:
             is_suspicious=True,
             enrichment=merged,
         )
-        resolved_targets.append(_single_target_closure(resolved_endpoint))
+        resolved_targets.append(
+            _single_target_closure(
+                resolved_endpoint,
+                strict_unmodified_closure=strict_unmodified_closure,
+            )
+        )
 
     domain_edge = _domain_edge_provider(endpoint.enrichment)
     parent_origin = _origin_status(endpoint.enrichment) if domain_edge else None
 
-    layers = {"runtime_evidence": _runtime_layer(endpoint)}
+    layers = {
+        "runtime_evidence": _runtime_layer(
+            endpoint, strict_unmodified_closure=strict_unmodified_closure
+        )
+    }
     for name in LAYER_NAMES[1:]:
         layers[name] = _aggregate_layer(name, resolved_targets)
 

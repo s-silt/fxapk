@@ -1361,7 +1361,12 @@ def capture(
     antidetect: str = typer.Option(
         "off",
         "--antidetect",
-        help="行为修改 shim 档位：off（默认，不改样本行为）| java（注入 shim）| native（预留，主仓暂无内置 native shim，取该值将报错）。",
+        help="行为修改 shim 档位：off（默认，不改样本行为）| java（Java shim）| native（内置 Native shim）| both（Native + Java shim）。",
+    ),
+    android_ui: bool = typer.Option(
+        True,
+        "--android-ui/--no-android-ui",
+        help="有设备时是否自动发现并启用 fxapk-android-ui 交互驱动（离线不加载插件）。",
     ),
     archive_out: Path | None = typer.Option(None, "--archive-out", help="采集后校验并压缩为新 ZIP64 包，与 --out 二选一；失败保留暂存证据。"),
     archive_compression: Compression = typer.Option(Compression.zstd, "--archive-compression", help="归档算法：zstd 均衡 / deflate 兼容旧工具；级别 6。"),
@@ -1388,7 +1393,7 @@ def capture(
             raise typer.Exit(code=2)
         if antidetect not in ANTIDETECT_MODES:
             typer.echo(
-                f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}；native 主仓暂无内置 native shim）"
+                f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}）"
             )
             raise typer.Exit(code=2)
         from fxapk.core.evidence_archive import ArchiveError
@@ -1401,6 +1406,7 @@ def capture(
                 result = _capture.run(
                     package, out=str(destination.path), duration=duration, serial=serial,
                     mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
+                    android_ui=android_ui,
                 )
             if archive_out:
                 result = destination.display(result)
@@ -1496,23 +1502,32 @@ def auto(
     repackage: bool = typer.Option(
         True,
         "--repackage/--no-repackage",
-        help="允许旁路轮尝试把去壳版重打包装回设备供 capture 重抓。即使默认开，也只有第一遍 "
-        "original 基线已产出、判据建议旁路，且同时给出 --allow-behavior-modification "
-        "--antidetect java 时才会执行；--no-repackage 禁用。重签安装会卸载原包并清空 app 数据/登录态。",
+        help="允许旁路轮按 best-effort 尝试去壳重打包；成功则抓去壳版，失败或 --no-repackage 时直接在已安装原包上执行旁路抓包。",
     ),
     allow_behavior_modification: bool = typer.Option(
         False,
         "--allow-behavior-modification",
-        help="第二道授权门：授权在**旁路轮**注入行为修改 shim（反检测/root 隐藏）。默认关；"
-        "与 --mode authorized-active 正交、不合并、不被继承。仅当第一遍 original 基线不足（秒退/零端点/"
-        "hook 未就绪）且判据建议旁路时才会用到。旁路轮的 runtime_variant 按 shim 是否实际注入记录，"
-        "不能仅凭授权参数断定为 modified-runtime，也不能作为独立结案依据。",
+        help="显式授权在旁路轮注入行为修改 shim（反检测/root 隐藏）。与 --mode authorized-active 正交、不合并、不被继承。",
     ),
     antidetect: str = typer.Option(
         "off",
         "--antidetect",
-        help="旁路轮的行为修改 shim 档位：off（默认，不改样本行为）| java（注入 shim）| "
-        "native（预留，主仓暂无内置 native shim，取该值将报错）。需与 --allow-behavior-modification 同时给。",
+        help="旁路轮的行为修改 shim 档位：off（默认；已 root 设备按 --auto-bypass 自动选 both）| java | native | both。",
+    ),
+    auto_bypass: bool = typer.Option(
+        True,
+        "--auto-bypass/--no-auto-bypass",
+        help="已 root 设备在第一遍基线不足时自动启用旁路轮并并入主报告（默认开；--no-auto-bypass 或单独 --antidetect off 可关闭）。",
+    ),
+    strict_unmodified_closure: bool = typer.Option(
+        False,
+        "--strict-unmodified-closure/--no-strict-unmodified-closure",
+        help="严格未修改运行闭环门：将 modified-runtime 封顶为 partial（默认关，UID 归属双向载荷可正常闭环）。",
+    ),
+    android_ui: bool = typer.Option(
+        True,
+        "--android-ui/--no-android-ui",
+        help="有设备时是否自动发现并启用 fxapk-android-ui 交互驱动（离线不加载插件）。",
     ),
     strict_case: bool = typer.Option(
         False,
@@ -1534,6 +1549,7 @@ def auto(
         "--web-supplement",
         help="本地网页补采配置 JSON。与 analyze 同一份契约；无授权 CDP 目标时不改设备。",
     ),
+    typer_ctx: typer.Context = None,  # type: ignore[assignment]
 ) -> None:
     """一键全自动：体检 → 静态分析 → 脱壳 → 原版基线抓包 → 合并 → 案件闭环。
 
@@ -1583,15 +1599,22 @@ def auto(
                 raise AutoCancelled("confirm_refused")
             return True
 
-        # ★与 capture 命令同口径：native 主仓无落点，显式拒绝而非静默当"未授权"跳过——
-        #   否则帮助说"将报错"、实际却只是悄悄不跑旁路，用户拿不到真实原因。
         from fxapk.dynamic.capabilities import ANTIDETECT_MODES
 
         if antidetect not in ANTIDETECT_MODES:
             typer.echo(
-                f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}；native 主仓暂无内置 native shim）"
+                f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}）"
             )
             raise typer.Exit(code=2)
+        antidetect_source = (
+            typer_ctx.get_parameter_source("antidetect")
+            if typer_ctx is not None
+            else None
+        )
+        antidetect_explicit = getattr(antidetect_source, "name", "") in {"COMMANDLINE", "ENVIRONMENT"}
+        effective_auto_bypass = auto_bypass
+        if antidetect_explicit and antidetect == "off" and not allow_behavior_modification:
+            effective_auto_bypass = False
         out = _resolve_out(out, apk)  # 未给 --out → 默认落到 APK 同目录下的 out/
         typer.echo(f"===== 一键全自动：{apk} =====")
         result = _auto.run(
@@ -1610,6 +1633,9 @@ def auto(
             confirm=_confirm,
             allow_behavior_modification=allow_behavior_modification,
             antidetect=antidetect,
+            auto_bypass=effective_auto_bypass,
+            strict_unmodified_closure=strict_unmodified_closure,
+            android_ui=android_ui,
             web_supplement=web_supplement,
         )
         if isinstance(result, dict) and result.get("status") == "cancelled":

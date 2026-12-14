@@ -66,7 +66,11 @@ def _parse_fofa_row(row: object) -> dict[str, Any] | None:
     return dict(zip(_FOFA_FIELDS, row))
 
 
-def _runtime_info(endpoint: Endpoint) -> dict[str, Any]:
+def _runtime_info(
+    endpoint: Endpoint,
+    *,
+    strict_unmodified_closure: bool = False,
+) -> dict[str, Any]:
     eligible_refs = admitted_refs(endpoint.evidences, "closure_candidate")
     observed = any(
         ev.scope is EvidenceScope.CASE_EVIDENCE and ev.source.startswith("runtime")
@@ -79,12 +83,17 @@ def _runtime_info(endpoint: Endpoint) -> dict[str, Any]:
         return {"observed": False}
     runtime = _mapping(endpoint.enrichment.get("runtime"))
     refs = runtime.get("selected_evidence_refs")
+    contact_sources = set(OBSERVED_CONTACT_SOURCES)
+    if runtime.get("target_attributed") is True and runtime.get("has_payload") is True:
+        contact_sources.add("runtime-ebpf")
+        if not strict_unmodified_closure:
+            contact_sources.add("runtime-modified")
     if runtime.get("sequence_identity_unconfirmed") is True or (
         "selected_observation_ref" in runtime and (
             not isinstance(refs, list) or not isinstance(runtime["selected_observation_ref"], str)
             or any(not isinstance(ref, str) or not ref.startswith(runtime["selected_observation_ref"] + "::") for ref in refs)
             or not any(
-                ev.scope is EvidenceScope.CASE_EVIDENCE and ev.source in OBSERVED_CONTACT_SOURCES
+                ev.scope is EvidenceScope.CASE_EVIDENCE and ev.source in contact_sources
                 and ev.location in refs for ev in eligible_refs))
     ):
         return {"observed": True, "sequence_identity_unconfirmed": True}

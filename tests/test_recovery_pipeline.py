@@ -761,3 +761,216 @@ def test_intake_deadline_stops_tasks_and_bounds_worker(monkeypatch, tmp_path, wo
         assert observed == []
         assert receipt["tasks"][0]["state"] == "not_run"
     assert "intake_time_budget" in receipt["tasks"][0]["reason_codes"]
+
+
+def test_select_memory_ranges_from_maps_priority_exclusions_and_chunking() -> None:
+    """PR-R5：/proc/<pid>/maps 自动筛选优先级（deleted DEX > memfd > app dalvik > anon）、
+    排除系统库/boot.art，超 8 MiB 自动页对齐切片且严守 32 块 / 32 MiB 上限。"""
+    big_start = 0x10000000
+    big_end = big_start + 12 * 1024 * 1024  # 12 MiB -> 应切为 8 MiB + 4 MiB
+    raw_maps = "\n".join([
+        "00001000-00003000 r--p 00000000 00:00 0 /system/framework/boot.art",
+        "00004000-00006000 r--p 00000000 00:00 0 /apex/com.android.art/javalib/core.vdex",
+        "00007000-00009000 r--p 00000000 00:00 0 /vendor/lib64/libvendor.so",
+        "00010000-00014000 rw-p 00000000 00:00 0 [anon:dalvik-main]",
+        "00020000-00024000 r--p 00000000 00:00 0 memfd:jit-dex (deleted)",
+        "00030000-00034000 r--p 00000000 00:00 0 /data/user/0/com.example.packed/cache/hidden.dex (deleted)",
+        f"{big_start:x}-{big_end:x} r--p 00000000 00:00 0 /data/app/com.example.packed/oat/base.vdex",
+        "00040000-00042000 ---p 00000000 00:00 0 /data/user/0/com.example.packed/unreadable.dex (deleted)",
+    ])
+    selected = recovery.select_memory_ranges_from_maps(raw_maps, "com.example.packed")
+    assert selected
+    assert selected[0] == {"address": 0x30000, "size": 0x4000}
+    assert selected[1] == {"address": 0x20000, "size": 0x4000}
+    addrs = {r["address"] for r in selected}
+    assert not ({0x1000, 0x4000, 0x7000, 0x40000} & addrs)
+    assert {"address": big_start, "size": 8 * 1024 * 1024} in selected
+    assert {"address": big_start + 8 * 1024 * 1024, "size": 4 * 1024 * 1024} in selected
+    assert len(selected) <= 32
+    assert sum(r["size"] for r in selected) <= 32 * 1024 * 1024
+    assert all(r["address"] % 4096 == 0 and r["size"] % 4096 == 0 for r in selected)
+
+
+def test_capture_records_compact_dex_inventory(monkeypatch, tmp_path: Path) -> None:
+    """PR-R5：CompactDEX（cdex001\\0）应单独入账到 compact_dex_files 而不冒充标准 DEX。"""
+    import base64
+
+    buf = bytearray(4096)
+    buf[:8] = b"cdex001\x00"
+    struct.pack_into("<I", buf, 32, 256)
+
+    def adb(serial, command, limit=0):
+        if command.endswith("cmdline"):
+            return "com.example.cdex\x00"
+        if command.endswith("stat"):
+            return "42 (com.example.cdex) " + " ".join(["1"] * 20)
+        if command.endswith("maps"):
+            return "1000-2000 r--p 00000000 00:00 0 /data/app/com.example.cdex/base.vdex"
+        return base64.b64encode(buf).decode()
+
+    monkeypatch.setattr(recovery, "_adb", adb)
+    res = recovery.capture(
+        {"serial": "dev1", "process_name": "com.example.cdex", "pid": 42, "backend": "proc_mem", "auto_select_maps": True},
+        tmp_path,
+    )
+    assert res["dex_files"] == []
+    assert len(res["compact_dex_inventory"]) == 1
+    assert res["compact_dex_inventory"][0]["magic"] == "cdex001"
+    assert res["compact_dex_inventory"][0]["file_size"] == 256
+
+
+def test_run_package_pulls_base_apk_and_cli_plan_xor_package(monkeypatch, tmp_path: Path) -> None:
+    """PR-R5：fxapk recover-runtime 支持 --package 自动寻 PID + pm path 拉包，并强制 plan XOR --package。"""
+    import base64
+    from typer.testing import CliRunner
+    from fxapk import cli
+    from fxapk.core import device, proctree, tools
+
+    runner_cli = CliRunner()
+    bad_empty = runner_cli.invoke(cli.app, ["recover-runtime", "--out", str(tmp_path / "empty")])
+    assert bad_empty.exit_code == 2
+    dummy_plan = tmp_path / "plan.json"
+    dummy_plan.write_text("{}", encoding="utf-8")
+    bad_both = runner_cli.invoke(
+        cli.app,
+        ["recover-runtime", str(dummy_plan), "--package", "com.example.app", "--out", str(tmp_path / "both")],
+    )
+    assert bad_both.exit_code == 2
+
+    dex_buf = bytearray(4096)
+    dex_buf[:8] = b"dex\n035\x00"
+    struct.pack_into("<I", dex_buf, 32, 112)
+    pulled_bytes = b"PK\x05\x06" + b"\x00" * 18
+
+    def fake_adb(serial, command, limit=0):
+        if command.startswith("pidof "):
+            return "777"
+        if command.endswith("cmdline"):
+            return "com.example.packed\x00"
+        if command.endswith("stat"):
+            return "777 (com.example.packed) " + " ".join(["1"] * 20)
+        if command.endswith("maps"):
+            return "1000-2000 r--p 00000000 00:00 0 /data/user/0/com.example.packed/hidden.dex (deleted)"
+        if command.startswith("pm path "):
+            return "package:/data/app/com.example.packed/base.apk\n"
+        if command.startswith("wc -c < "):
+            return str(len(pulled_bytes))
+        return base64.b64encode(dex_buf).decode()
+
+    def fake_run_owned(argv: list[str], **_kw: Any) -> proctree.OwnedRun:
+        if len(argv) >= 5 and argv[3] == "pull":
+            Path(argv[5]).write_bytes(pulled_bytes)
+            return proctree.OwnedRun(0, "", "", False, True, True, False, ())
+        return proctree.OwnedRun(0, "", "", False, True, True, False, ())
+
+    monkeypatch.setattr(tools, "adb_path", lambda: "adb")
+    monkeypatch.setattr(device, "select_target_serial", lambda serial=None: serial or "DEV_REC_1")
+    monkeypatch.setattr(recovery, "_adb", fake_adb)
+    monkeypatch.setattr(recovery, "run_owned", fake_run_owned)
+
+    captured_plan: dict[str, Any] = {}
+    apk_existed_during_run = False
+
+    def fake_recovery_run(plan_path: Path, output: Path, **_kw: Any) -> dict[str, Any]:
+        nonlocal apk_existed_during_run
+        captured_plan.update(json.loads(plan_path.read_text(encoding="utf-8")))
+        apk_existed_during_run = Path(captured_plan["apk"]).is_file()
+        return {"state": "ok", "stages": [{"id": "capture", "state": "ok", "reason_codes": []}]}
+
+    monkeypatch.setattr(recovery, "run", fake_recovery_run)
+    out_dir = tmp_path / "pkg_out"
+    res = runner_cli.invoke(
+        cli.app,
+        ["recover-runtime", "--package", "com.example.packed", "--serial", "DEV_REC_1", "--out", str(out_dir), "--no-launch"],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured_plan["capture"]["auto_select_maps"] is True
+    assert captured_plan["capture"]["pid"] == 777
+    assert captured_plan["capture"]["process_name"] == "com.example.packed"
+    assert apk_existed_during_run is True
+    assert not Path(captured_plan["apk"]).exists()  # temp staging cleaned up
+
+
+def test_recovery_redteam_hardening_quotes_activity_fails_closed_size_broken_symlink_and_identity_changed(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    """PR-R5 红队 #6：引用 $Inner 内部类 Activity、wc -c 不可读 fail-closed、悬空 symlink 拒绝、
+    runtime_identity_changed 时排除 DEX 不进 --extra-dex 重分析。"""
+    from fxapk.core import device, tools
+
+    # 1) am start -n 必须用单引号保护 $Inner
+    seen_shell: list[list[str]] = []
+
+    def fake_shell_plain(serial: str, args: list[str], *, timeout: float = 15.0) -> str:
+        seen_shell.append(list(args))
+        if args[0] == "monkey":
+            raise ValueError("monkey_failed")
+        if args[0] == "cmd":
+            return "priority=0\ncom.example.app/.Main$Inner\n"
+        return ""
+
+    monkeypatch.setattr(recovery, "_adb_shell_plain", fake_shell_plain)
+    recovery._launch_package_for_recovery("DEV1", "com.example.app")
+    assert any(cmd == ["am start -n 'com.example.app/.Main$Inner'"] for cmd in seen_shell)
+
+    # 2) _pull_base_apk 遇到非数字 / 空 / 0 wc -c 必须 fail-closed 抛 apk_size_unreadable，不调用 adb pull
+    monkeypatch.setattr(tools, "adb_path", lambda: "adb")
+    pull_called = {"n": 0}
+    monkeypatch.setattr(recovery, "run_owned", lambda *a, **k: pull_called.__setitem__("n", pull_called["n"] + 1))
+    for bad_wc in ("", "error: permission denied", "0"):
+        monkeypatch.setattr(
+            recovery,
+            "_adb",
+            lambda serial, cmd, limit=0, _wc=bad_wc: "package:/data/app/com.example.app/base.apk\n" if cmd.startswith("pm path") else _wc,
+        )
+        with pytest.raises(ValueError, match="apk_size_unreadable"):
+            recovery._pull_base_apk("DEV1", "com.example.app", tmp_path / "base.apk")
+    assert pull_called["n"] == 0
+
+    # 3) 悬空 symlink（exists() False、is_symlink() True）在 run 与 run_package 均拒绝
+    broken_out = tmp_path / "broken_out"
+    orig_is_symlink = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == broken_out or orig_is_symlink(self))
+    monkeypatch.setattr(device, "select_target_serial", lambda serial=None: "DEV1")
+    with pytest.raises(ValueError, match="runtime_output_exists"):
+        recovery.run_package("com.example.app", broken_out, serial="DEV1", launch=False)
+
+    apk = tmp_path / "orig.apk"
+    apk.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    plan_file = tmp_path / "p.json"
+    plan_file.write_text(json.dumps({
+        "schema_version": "fxapk.runtime-recovery.v1",
+        "apk": str(apk),
+        "sample_sha256": hashlib.sha256(apk.read_bytes()).hexdigest(),
+        "capture": {"serial": "DEV1", "pid": 1, "process_name": "com.example.app", "backend": "proc_mem"},
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="runtime_output_exists"):
+        recovery.run(plan_file, broken_out)
+    monkeypatch.setattr(Path, "is_symlink", orig_is_symlink)
+
+    # 4) runtime_identity_changed 时绝不把 carved DEX 送进 --extra-dex 重分析
+    reanalyze_invoked = {"yes": False}
+
+    def fake_process(cmd: list[str], folder: Path, deadline: float, allow_device: bool = False) -> dict:
+        if "-m" in cmd and "fxapk.dynamic.recovery" in cmd:
+            cap_dir = Path(cmd[-1])
+            dex_dir = cap_dir / "dex"
+            dex_dir.mkdir(parents=True, exist_ok=True)
+            dex_path = dex_dir / "carved.dex"
+            dex_path.write_bytes(b"dex\n035\x00" + b"\x00" * 104)
+            (cap_dir / "capture.json").write_text(json.dumps({
+                "state": "partial",
+                "reason_codes": ["runtime_identity_changed"],
+                "dex_files": [{"path": str(dex_path), "sha256": hashlib.sha256(dex_path.read_bytes()).hexdigest()}],
+            }), encoding="utf-8")
+            return {"state": "ok", "reason_codes": []}
+        if "analyze" in cmd:
+            reanalyze_invoked["yes"] = True
+        return {"state": "ok", "reason_codes": []}
+
+    monkeypatch.setattr(recovery, "_process", fake_process)
+    rec = recovery.run(plan_file, tmp_path / "identity_changed_out")
+    assert reanalyze_invoked["yes"] is False
+    reanalyze_stage = next(s for s in rec["stages"] if s["id"] == "reanalyze")
+    assert reanalyze_stage["state"] == "not_run"
+    assert "runtime_identity_changed" in reanalyze_stage["reason_codes"]

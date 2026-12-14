@@ -567,7 +567,7 @@ def test_su_ok_single_quotes_command_as_one_adb_arg(monkeypatch):
         assert "-c '" in extra[1]
         assert "'pkill -f frida-server'" in extra[1]
     forms = [e[1].split(" -c ")[0] for e in seen]
-    assert forms == ["su", "su 0", "su root"]  # 三种 su 形态都试（兼容性）
+    assert forms == ["su 0 sh", "su", "su 0", "su root sh"]  # 统一 root su 形态全试（兼容性）
 
 
 def test_su_ok_escapes_inner_single_quotes(monkeypatch):

@@ -54,7 +54,7 @@ def _is_offline_evidence_cap(cap: object) -> bool:
 CAPTURE_MODES: tuple[str, ...] = ("floor-only", "both", "mitm-only", "no-proxy")
 
 #: 支持的行为修改 shim 档位（单一事实源，cli.py capture/auto --antidetect 与 capture.py 共用）。
-ANTIDETECT_MODES: tuple[str, ...] = ("off", "java")
+ANTIDETECT_MODES: tuple[str, ...] = ("off", "java", "native", "both")
 
 #: 每种模式的**底座能力**——全满足即该模式能产出核心产物（floor.pcap / 代理明文流）。
 #: ★both 的底座 = floor（mitm 是增强）：缺 mitm/CA 时 both 自动等效降级为 floor-only，仍抓 pcap。
@@ -191,22 +191,30 @@ def plan_as_dict(plan: CapabilityPlan) -> dict[str, object]:
 
 
 def offline_ebpf_capability_summary(
-    *, provenance_verified: bool, unmodified_runtime: bool
+    *,
+    provenance_verified: bool,
+    unmodified_runtime: bool,
+    exclusive_uid_ownership_proven: bool = False,
+    pcap_correlation_granted: bool = False,
+    positive_attribution_granted: bool = False,
 ) -> dict[str, object]:
-    """返回离线 eBPF 回灌的纯只读能力边界声明（永不授予实时抓包、设备、PCAP 关联、归属或明文层能力）。"""
+    """返回离线 eBPF 回灌的能力边界声明（永不授予实时抓包、设备、内核探针或明文层能力）。"""
     verified = provenance_verified is True
     unmodified = verified and (unmodified_runtime is True)
+    exclusive = verified and (exclusive_uid_ownership_proven is True)
+    positive = exclusive and (positive_attribution_granted is True)
+    pcap_corr = verified and (pcap_correlation_granted is True)
     return {
         "schema": "fxapk.ebpf-events.v1",
         "offline_ingest_only": True,
-        "review_only": True,
+        "review_only": not positive,
         "device_capability_granted": False,
         "live_capture_capable": False,
         "live_kernel_probe_supported": False,
         "plaintext_layer_granted": False,
-        "pcap_correlation_granted": False,
-        "positive_attribution_granted": False,
-        "exclusive_uid_ownership_proven": False,
+        "pcap_correlation_granted": pcap_corr,
+        "positive_attribution_granted": positive,
+        "exclusive_uid_ownership_proven": exclusive,
         "provenance_verified": verified,
         "unmodified_runtime_only": unmodified,
     }

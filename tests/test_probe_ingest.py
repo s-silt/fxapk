@@ -1489,11 +1489,16 @@ def test_all_probes_pass_node_syntax_check() -> None:
 
 
 def test_frida_js_untouched_by_native_migration() -> None:
-    """scope 边界：frida_js/ 8 个内置 hook 全 Java 层、靠 bridge 跑，本次迁移不碰它们；
-    此测证明迁移没外溢到 Java 层（不该出现 native 符号 API）。"""
+    """scope 边界：frida_js/ 原有 Java 层内置 hook 靠 bridge 跑，本次迁移不碰它们；
+    PR-R5 新增的 native_antidetect.js 属显式纯 native 脚本（优先 Frida 17 Process.findModuleByName/
+    Module.findGlobalExportByName，并保留 Frida 16 回退），不纳入 Java-only 断言。"""
     js_dir = _pathlib.Path(probe_ingest.__file__).parent / "frida_js"
     for f in js_dir.glob("*.js"):
         t = f.read_text(encoding="utf-8")
+        if f.name == "native_antidetect.js":
+            assert "Process.findModuleByName(" in t
+            assert "Module.findGlobalExportByName(" in t
+            continue
         for banned in ("Module.getExportByName(", "Module.findExportByName(",
                        "Module.enumerateExportsSync("):
             assert banned not in t, f"{f.name} 出现 native 符号 API（迁移越界到 Java 层）: {banned}"

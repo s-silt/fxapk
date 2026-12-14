@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 _HEX = re.compile(r"[0-9a-f]{64}")
 _RELATIVE = re.compile(r"external_observations/[0-9a-f]{64}/")
-_PROVIDERS = frozenset({"rea", "fxapk-cdp-trace"})
+_PROVIDERS = frozenset({"rea", "fxapk-cdp-trace", "fxapk-webview-cdp"})
 _IDENTITIES = frozenset({"unknown", "declared"})
 _FLAGS = (
     "provenance_authenticated",

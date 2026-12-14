@@ -658,6 +658,33 @@ def locate_offsets_command(
         raise typer.Exit(1)
 
 
+@ebpf_app.command("collect")
+def collect_command(
+    serial: str = typer.Option(..., "--serial", help="Target rooted Android device ADB serial."),
+    package: str = typer.Option(..., "--package", help="Target Android package name."),
+    out: Path = typer.Option(..., "--out", help="New output path for plaintext-free fxapk.ebpf-events.v1 JSONL."),
+    apk: Path | None = typer.Option(None, "--apk", help="Optional local APK for verified uprobe offset registration."),
+    member: str | None = typer.Option(None, "--member", help="Optional APK shared library member path (lib/<abi>/<name>.so)."),
+    duration: int = typer.Option(10, "--duration", min=1, max=600, help="Collection window duration in seconds."),
+) -> None:
+    """Explicit opt-in Root tracefs uprobe collector emitting plaintext-free fxapk.ebpf-events.v1 JSONL."""
+    from .live_collector import LiveCollectorError, collect_uprobe_events
+
+    try:
+        receipt = collect_uprobe_events(
+            serial=serial,
+            package=package,
+            out=out,
+            apk=apk,
+            member=member,
+            duration=duration,
+        )
+    except (LiveCollectorError, EbpfPluginError) as exc:
+        _emit({"schema": EBPF_EVENTS_SCHEMA, "status": "failed", "reason": exc.code})
+        raise typer.Exit(1) from None
+    _emit(receipt)
+
+
 class EbpfPlugin:
     name = "ebpf"
     api_version = PLUGIN_API_VERSION

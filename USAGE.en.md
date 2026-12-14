@@ -15,10 +15,10 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | Analyse saved HTML/JS/HAR (**passive attribution by default**, never fetches sample URLs) | `fxapk analyze-web <dir> --out out`; supports `--enrich all\|attribution-only\|offline` and `--deep-enrich/--no-deep-enrich`; add `--offline` for no network |
 | Ingest a saved fxfetch task archive offline | `fxapk intake-fetch <ZIP> --fxfetch <trusted-local-CLI> --out <new-directory>`; optionally add `--review-manifest <manifest>` |
 | Review supplied targeted evidence | `fxapk evidence-review <manifest> --report <existing-report.json> --out <new-directory>`; `--report` is optional |
-| Authorized targeted DEX/JNI recovery | `fxapk recover-runtime <plan.json> --out <new-directory>`; explicitly select the original APK hash, device, PID and ranges |
+| Authorized targeted DEX/JNI recovery | `fxapk recover-runtime [<plan.json> \| --package <pkg>] --out <new-directory>`; supports automatic package PID/APK/maps recovery or explicit JSON plan |
 | Batch | `fxapk batch <dir>` |
-| Full pipeline (dynamic runs only on a rooted device; **modifies the device**) | `fxapk auto app.apk --out out`; supports `--deep-enrich/--no-deep-enrich`; add `--strict-case` for the acceptance gate (exit 0/5/6 = complete/partial/failed) |
-| Multi-source lookups and five-layer attribution on an existing report | `fxapk case close out/app.json` |
+| Full pipeline (dynamic runs only on a rooted device; **modifies the device**) | `fxapk auto app.apk --out out` (defaults `--auto-bypass` and `--android-ui`, supports `--antidetect off\|java\|native\|both`, `--deep-enrich/--no-deep-enrich`, and `--strict-unmodified-closure`; add `--strict-case` for the acceptance gate, exit 0/5/6 = complete/partial/failed) |
+| Multi-source lookups and five-layer attribution on an existing report | `fxapk case close out/app.json [--strict-unmodified-closure]` |
 | Ingest an offline subpoena return into an exclusive new report (Linux/Windows; hash-bound seal verification with conditional closure promotion when chain and gates complete) | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | Freeze a Phase-1 evidence package | `fxapk case package out/app.json --case-id CASE-001 --producer analyst --out out/case-package.json` |
 | Verify a package and reconcile against the out-of-worktree corpus (dry-run by default) | `fxapk corpus reconcile out/case-package.json --corpus <dir> [--apply]` |
@@ -155,7 +155,7 @@ Large offline parsing: plain PCAP files of at least 32 MiB and offline WebContex
 
 **Local static check without network or device probes:** Use `fxapk selfcheck --offline` or `fxapk selfcheck --no-probe`. Both skip all outward connectivity and `adb` device queries (`online-enrichment` and `device` report `disabled`), while still checking local executable paths and static metadata presence for optional Python extras (`extra:jadx/review/pcap/ml`) and optional plugins (neither checking version constraints nor importing/verifying runtimes).
 
-- `recover-runtime` observes only the running process selected in the explicit plan. `proc_mem` reads selected pages without JNI observation; `frida` observes DEX/JNI. Limits are 32 page-aligned ranges, 32 MiB total and 8 MiB per range, with process-start identity checks. Original DEX bytes feed `analyze --offline --extra-dex`, method validation and a real JADX subprocess. Reanalysis reads top-level `analysis_status`; later success never erases earlier failure. Requested `unpack` reanalysis failure returns error while retaining DEX files. It does not install/launch apps, deploy Frida, change proxies or modify target methods. See [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md).
+- `recover-runtime` supports either an explicit JSON plan or `--package <pkg>` mode (resolving/optionally launching the target PID, pulling the base APK via `pm path` up to 256 MiB when `--apk` is omitted, auto-selecting `/proc/<pid>/maps` regions while excluding system/vendor/boot artifacts, and inventorying CompactDEX). `proc_mem` reads selected pages without JNI observation; `frida` observes DEX/JNI. Limits remain 32 page-aligned ranges, 32 MiB total and 8 MiB per range, with process-start identity checks. Original DEX bytes feed `analyze --offline --extra-dex`, method validation and a real JADX subprocess. Reanalysis reads top-level `analysis_status`; later success never erases earlier failure. Requested `unpack` reanalysis failure returns error while retaining DEX files. See [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md).
 - The `no-proxy` observation round does not request TLS-verification changes. Preserve it,
   the original `floor-only` baseline and MITM rounds separately. OkHttp never replays
   request-body `writeTo()`; `not_read_non_interference` means unread, not empty. SQLCipher
@@ -347,7 +347,7 @@ fxapk case prepare-materials private/demo --out private/demo/pre-report.json
 
 ## Optional Android UI plugin
 
-`fxapk-android-ui` provides `ui capabilities` / `ui snapshot` / `ui run-plan`; device commands take an explicit `--serial`, and observations/plans also require `--package` and a new `--out`. Installing the plugin does not automatically attach UI observation to `auto`/`capture`. Screenshots, layouts and diagnostics may contain raw values. See [ANDROID-UI.en.md](ANDROID-UI.en.md).
+`fxapk-android-ui` provides `ui capabilities` / `ui snapshot` / `ui run-plan`; device commands take an explicit `--serial`, and observations/plans also require `--package` and a new `--out`. `auto` and `capture` enable `--android-ui` by default (use `--no-android-ui` to disable), lazily discovering the plugin only during live device runs with zero offline cold-start overhead, and run bounded target-UID WebView CDP DOM collection into dual-plane sideload assessment. Screenshots, layouts and diagnostics may contain raw values. See [ANDROID-UI.en.md](ANDROID-UI.en.md).
 
 ## Flutter and Hermes setup
 
