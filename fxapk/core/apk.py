@@ -1172,24 +1172,121 @@ class _DetachedStringSeq(list):
 class _DetachedDexSource:
     """Minimal DEX string source detached from heavy androguard DEX/ClassManager state."""
 
-    __slots__ = ("strings", "_fxapk_provenance")
+    __slots__ = ("strings", "_fxapk_provenance", "_fxapk_deobf_records", "_fxapk_deobf_stats")
 
-    def __init__(self, strings: _DetachedStringSeq, provenance: dict[str, Any] | None) -> None:
+    def __init__(
+        self,
+        strings: _DetachedStringSeq,
+        provenance: dict[str, Any] | None,
+        *,
+        deobf_records: tuple[DexStringRecord, ...] = (),
+        deobf_stats: dict[str, Any] | None = None,
+    ) -> None:
         self.strings = strings
         if provenance is not None:
             self._fxapk_provenance = provenance
+        self._fxapk_deobf_records = deobf_records
+        self._fxapk_deobf_stats = deobf_stats
 
     def get_strings(self) -> list[str]:
         return [item.get() for item in self.strings]
 
 
-def _detach_dex_object(dex: Any) -> Any:
+def _run_dex_string_deobf(
+    raw_bytes: bytes,
+    dex_name: str,
+    budget: Any,
+) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
+    """Best-effort bounded pure-stdlib static DEX string deobfuscation before raw bytes free."""
+    try:
+        from fxapk.core.dex_string_deobf import deobfuscate_dex_bytes
+
+        return deobfuscate_dex_bytes(raw_bytes, dex_name=dex_name, budget=budget)
+    except Exception:  # noqa: BLE001 - static deobf must never fail DEX loading
+        logger.debug("[apk] DEX 静态字符串反混淆跳过：%s", dex_name, exc_info=True)
+        return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": False}
+
+
+def _attach_deobf(
+    dex: Any,
+    deobf_records: tuple[DexStringRecord, ...],
+    deobf_stats: dict[str, Any] | None,
+) -> Any:
+    """Attach recovered static deobf records/stats onto a DEX source object."""
+    if deobf_records:
+        setattr(dex, "_fxapk_deobf_records", deobf_records)
+    if deobf_stats is not None:
+        setattr(dex, "_fxapk_deobf_stats", deobf_stats)
+    return dex
+
+
+def _merge_deobf_records(
+    records: tuple[DexStringRecord, ...],
+    decode_report: dict[str, Any],
+    deobf_records: list[DexStringRecord],
+    limits: DecodeLimits,
+    *,
+    elapsed_ms: float,
+    budget_exhausted: bool,
+) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
+    """Merge statically deobfuscated DEX records with priority under DecodeLimits."""
+    visited = int(decode_report.get("visited", len(records)))
+    reserved = int(decode_report.get("reserved_chars", 0))
+    kept: list[DexStringRecord] = []
+    deobf_chars = 0
+    for rec in deobf_records:
+        val_len = len(rec.value)
+        if (
+            len(kept) >= limits.records
+            or val_len > limits.record_chars
+            or deobf_chars + val_len > limits.total_chars
+        ):
+            budget_exhausted = True
+            break
+        kept.append(rec)
+        deobf_chars += val_len
+    if kept:
+        retained = list(records)
+        trimmed = False
+        max_raw = max(0, limits.records - len(kept))
+        if len(retained) > max_raw:
+            retained = retained[:max_raw]
+            trimmed = True
+        if trimmed or reserved + deobf_chars > limits.total_chars:
+            raw_chars = sum(len(r.value) for r in retained)
+            while retained and raw_chars + deobf_chars > limits.total_chars:
+                raw_chars -= len(retained.pop().value)
+                trimmed = True
+            reserved = raw_chars + deobf_chars
+        else:
+            reserved += deobf_chars
+        merged = tuple(retained) + tuple(kept)
+        if trimmed:
+            decode_report["status"] = "partial"
+        visited = min(limits.records, max(len(merged), visited + len(kept)))
+    else:
+        merged = records
+    decode_report["decoded"] = len(merged)
+    decode_report["visited"] = visited
+    decode_report["reserved_chars"] = reserved
+    decode_report["deobf_recovered_count"] = len(kept)
+    decode_report["deobf_elapsed_ms"] = round(elapsed_ms, 2)
+    decode_report["deobf_budget_exhausted"] = bool(budget_exhausted)
+    return merged, decode_report
+
+
+def _detach_dex_object(
+    dex: Any,
+    *,
+    deobf_records: tuple[DexStringRecord, ...] = (),
+    deobf_stats: dict[str, Any] | None = None,
+) -> Any:
     """Detach string data from a real androguard DEX so the heavy DEX object frees immediately."""
     if getattr(type(dex), "__module__", "") != "androguard.core.dex":
-        return dex
+        return _attach_deobf(dex, deobf_records, deobf_stats)
     items = getattr(dex, "strings", None)
     if not isinstance(items, (list, tuple)):
-        return dex
+        return _attach_deobf(dex, deobf_records, deobf_stats)
     max_records = DecodeLimits().records
     total_len = len(items)
     raw_items: list[bytes] = []
@@ -1200,13 +1297,15 @@ def _detach_dex_object(dex: Any) -> Any:
         raw = getattr(item, "data", None)
         off = getattr(item, "offset", None)
         if not isinstance(raw, bytes) or type(off) is not int or off < 0:
-            return dex
+            return _attach_deobf(dex, deobf_records, deobf_stats)
         raw_items.append(raw)
         offsets.append(off)
     provenance = getattr(dex, "_fxapk_provenance", None)
     return _DetachedDexSource(
         _DetachedStringSeq(raw_items, offsets, total_len),
         dict(provenance) if isinstance(provenance, dict) else None,
+        deobf_records=deobf_records,
+        deobf_stats=deobf_stats,
     )
 
 
@@ -2390,6 +2489,9 @@ class ApkContext:
     @cached_property
     def _dex_records_tuple(self) -> tuple[DexStringRecord, ...]:
         sources = []
+        deobf_records: list[DexStringRecord] = []
+        deobf_elapsed_ms = 0.0
+        deobf_budget_exhausted = False
         for kind, objects in (("main", self._dex_objs), ("extra", self._extra_dex_objs)):
             for index, dex in enumerate(objects):
                 origin = getattr(dex, "_fxapk_provenance", None)
@@ -2399,7 +2501,24 @@ class ApkContext:
                 }
                 provenance["extractor"] = "androguard-string-data-v1"
                 sources.append((dex, provenance))
-        records, self.dex_decode_report = collect_dex_records(sources, DecodeLimits())
+                extra_recs = getattr(dex, "_fxapk_deobf_records", ())
+                if extra_recs:
+                    deobf_records.extend(extra_recs)
+                stats = getattr(dex, "_fxapk_deobf_stats", None)
+                if isinstance(stats, dict):
+                    deobf_elapsed_ms += float(stats.get("elapsed_ms", 0.0) or 0.0)
+                    if stats.get("budget_exhausted"):
+                        deobf_budget_exhausted = True
+        limits = DecodeLimits()
+        records, decode_report = collect_dex_records(sources, limits)
+        records, self.dex_decode_report = _merge_deobf_records(
+            records,
+            decode_report,
+            deobf_records,
+            limits,
+            elapsed_ms=deobf_elapsed_ms,
+            budget_exhausted=deobf_budget_exhausted,
+        )
         return records
 
     def list_files(self) -> list[str]:
@@ -2721,6 +2840,7 @@ def _iter_dex_strings(dex: Any) -> Iterator[str]:
 def _load_extra_dex(
     extra_dex: list[str], *, byte_budget: int | None = None,
     count_budget: int | None = None,
+    deobf_budget: Any = None,
 ) -> tuple[list, list[dict[str, str]]]:
     """把 extra_dex 路径列表（脱壳 dump 的 .dex 文件）解析为 androguard DEX 实例列表。
 
@@ -2738,11 +2858,13 @@ def _load_extra_dex(
     _silence_androguard_logging()  # 用 androguard 前才禁其 loguru（避免启动期白付 loguru）
     _relax_hiddenapi_flags()  # 别让 androguard 不认识的 hidden-api flag 把整个 DEX 拒在门外
     from androguard.core.dex import DEX
+    from fxapk.core.dex_string_deobf import DeobfBudget
 
     out: list = []
     failures: list[dict[str, str]] = []
     remaining = _DEX_TOTAL_LIMIT_BYTES if byte_budget is None else byte_budget
     count_budget = _DEX_COUNT_LIMIT if count_budget is None else count_budget
+    active_deobf_budget = deobf_budget if deobf_budget is not None else DeobfBudget()
     for index, path in enumerate(extra_dex):
         digest = ""
         try:
@@ -2760,7 +2882,12 @@ def _load_extra_dex(
                 "source_kind": "extra", "member_path": str(path),
                 "member_sha256": digest, "member_resolution": "external-file",
             })
-            detached = _detach_dex_object(dex)
+            deobf_recs, deobf_stats = _run_dex_string_deobf(
+                buff, Path(path).name or str(path), active_deobf_budget,
+            )
+            detached = _detach_dex_object(
+                dex, deobf_records=deobf_recs, deobf_stats=deobf_stats,
+            )
             del dex, buff
             out.append(detached)
         except Exception as exc:  # noqa: BLE001 - 坏/不兼容 DEX 跳过即可，不炸主流程
@@ -3555,6 +3682,12 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
         claimed_parents: set[str] = set()
         dex_sources: list[tuple[Any, dict[str, Any]]] = []
         failures: list[dict[str, str]] = []
+        from fxapk.core.dex_string_deobf import DeobfBudget
+
+        split_deobf_budget = DeobfBudget()
+        split_deobf_records: list[DexStringRecord] = []
+        split_deobf_elapsed_ms = 0.0
+        split_deobf_exhausted = False
         for split in splits:
             for name, data in split.files.items():
                 if _key(name.split("/", 1)[0]) == _key(_SPLIT_PREFIX):
@@ -3590,7 +3723,22 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
                             "member_resolution": "split-member", "extractor": "androguard-string-data-v1",
                             **source,
                         }))
-        records, decode_report = collect_dex_records(dex_sources, DecodeLimits())
+                        d_recs, d_stats = _run_dex_string_deobf(data, view, split_deobf_budget)
+                        if d_recs:
+                            split_deobf_records.extend(d_recs)
+                        split_deobf_elapsed_ms += float(d_stats.get("elapsed_ms", 0.0) or 0.0)
+                        if d_stats.get("budget_exhausted"):
+                            split_deobf_exhausted = True
+        split_limits = DecodeLimits()
+        records, decode_report = collect_dex_records(dex_sources, split_limits)
+        records, decode_report = _merge_deobf_records(
+            records,
+            decode_report,
+            split_deobf_records,
+            split_limits,
+            elapsed_ms=split_deobf_elapsed_ms,
+            budget_exhausted=split_deobf_exhausted,
+        )
         manifest, permissions, components = _split_static_manifest(splits, package)
         file_list = sorted(files)
         ctx = SnapshotContext(
@@ -3729,6 +3877,9 @@ def _load_apk_inprocess(
 
         dex_objs: list = []
         dex_available = True
+        from fxapk.core.dex_string_deobf import DeobfBudget
+
+        apk_deobf_budget = DeobfBudget()
         try:
             names_getter = getattr(apk, "get_dex_names", None)
             if callable(names_getter):
@@ -3748,7 +3899,15 @@ def _load_apk_inprocess(
                         "member_path": member_path, "member_sha256": digest,
                         "member_resolution": "name-lookup",
                     })
-                    detached = _detach_dex_object(dex)
+                    deobf_name = member_path or (
+                        "classes.dex" if index == 0 else f"classes{index + 1}.dex"
+                    )
+                    deobf_recs, deobf_stats = _run_dex_string_deobf(
+                        dex_bytes, deobf_name, apk_deobf_budget,
+                    )
+                    detached = _detach_dex_object(
+                        dex, deobf_records=deobf_recs, deobf_stats=deobf_stats,
+                    )
                     del dex, dex_bytes
                     dex_objs.append(detached)
                 except Exception as exc:
@@ -3789,6 +3948,7 @@ def _load_apk_inprocess(
         _load_extra_dex(
             requested_extra, byte_budget=max(0, _DEX_TOTAL_LIMIT_BYTES - total_dex_bytes),
             count_budget=max(0, _DEX_COUNT_LIMIT - attempted),
+            deobf_budget=apk_deobf_budget,
         ) if requested_extra else ([], [])
     )
 

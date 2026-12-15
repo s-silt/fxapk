@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import socket
+import stat
 import struct
 from collections.abc import Iterator
 from io import BytesIO
-from typing import Protocol
+from pathlib import Path
+from typing import BinaryIO, Protocol
 
 # 沿用拆分前的 logger 名，日志过滤/捕获配置不变。
 logger = logging.getLogger("fxapk.dynamic.pcap_ingest")
@@ -25,6 +28,10 @@ logger = logging.getLogger("fxapk.dynamic.pcap_ingest")
 #: 底层流单次 read 上限：与 ``bounded_io.read_limited`` 同为 64 KiB，任何声明长度都不会触发整块预分配。
 _READ_CHUNK = 65536
 _PCAPNG_SHB = b"\x0a\x0d\x0d\x0a"
+_PCAPNG_DSB = 0x0000000A
+_DSB_SECRETS_TLSK = 0x544C534B
+_MAX_DSB_SCAN_BYTES = 256 * 1024 * 1024
+_MAX_DSB_BLOCKS = 2_000_000
 
 
 class _CaptureBudgetExceeded(Exception):
@@ -250,6 +257,137 @@ def _iter_pcapng_reader(reader: _BoundedReader, diag: dict[str, object] | None =
             lt = linktypes[0] if linktypes else 1
             if len(body) >= 4:
                 yield (0.0, lt, body[4:])
+
+
+def _open_regular_readonly(path: Path) -> BinaryIO | None:
+    """只读打开常规文件，拒绝符号链接、FIFO、目录等非规则文件。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    fh: BinaryIO | None = None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        fh = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return None
+    return fh
+
+
+def extract_pcapng_dsb_keylog(pcap_path: Path, max_bytes: int = 4 * 1024 * 1024) -> bytes:
+    """从 pcapng 提取 Decryption Secrets Block (0x0000000A) 中的 TLSK (0x544C534B) 密钥日志。
+
+    按 section 字节序解析（兼容 LE/BE 与多 section）；拒绝符号链接与非规则文件；
+    对块数、单块与总扫描/总提取字节施加硬上限，且所有输出均须通过尾部 blen 核验；
+    截断、畸形、非 pcapng 或读错一律安全降级返回已核验部分或空字节，绝不抛异常。
+    """
+    if max_bytes <= 0:
+        return b""
+    path = Path(pcap_path)
+    scan_limit = max(_MAX_DSB_SCAN_BYTES, max_bytes * 4)
+    chunks: list[bytes] = []
+    collected = 0
+    fh = _open_regular_readonly(path)
+    if fh is None:
+        return b""
+    try:
+        with fh:
+            reader = _BoundedReader(fh, scan_limit)
+            first = reader.read(4)
+            if first != _PCAPNG_SHB:
+                return b""
+            reader.unread(first)
+            endian = "<"
+            blocks = 0
+            while blocks < _MAX_DSB_BLOCKS and collected < max_bytes:
+                head = reader.read(8)
+                if len(head) < 8:
+                    break
+                blocks += 1
+                lead = b""
+                is_shb = head[:4] == _PCAPNG_SHB
+                if is_shb:
+                    lead = reader.read(4)
+                    if len(lead) < 4:
+                        break
+                    if lead == b"\x4d\x3c\x2b\x1a":
+                        endian = "<"
+                    elif lead == b"\x1a\x2b\x3c\x4d":
+                        endian = ">"
+                    else:
+                        break
+                btype, blen = struct.unpack(endian + "II", head)
+                need = blen - 8 - len(lead)
+                min_blen = 28 if is_shb else 12
+                if blen < min_blen or (blen & 3) != 0 or need < 0:
+                    break
+                if btype != _PCAPNG_DSB:
+                    if reader.skip(need) < need:
+                        break
+                    continue
+                if blen < 20:
+                    break
+                dsb_hdr = reader.read(8)
+                if len(dsb_hdr) < 8:
+                    break
+                secrets_type, secrets_len = struct.unpack(endian + "II", dsb_hdr)
+                rem = blen - 16  # secrets_data + padding + options + 4B trailing blen
+                if secrets_len > rem - 4:
+                    break
+                if secrets_type != _DSB_SECRETS_TLSK or secrets_len == 0:
+                    if reader.skip(rem) < rem:
+                        break
+                    continue
+                sep = b"\n" if chunks and not chunks[-1].endswith(b"\n") else b""
+                budget_left = max_bytes - collected - len(sep)
+                if budget_left <= 0:
+                    break
+                if secrets_len > budget_left:
+                    partial = reader.read(budget_left)
+                    if len(partial) < budget_left:
+                        break
+                    skip_rest = rem - budget_left - 4
+                    if skip_rest < 0 or (skip_rest and reader.skip(skip_rest) < skip_rest):
+                        break
+                    tail = reader.read(4)
+                    if len(tail) < 4 or struct.unpack(endian + "I", tail)[0] != blen:
+                        break
+                    nl = partial.rfind(b"\n")
+                    if nl > 0:
+                        if sep:
+                            chunks.append(sep)
+                            collected += len(sep)
+                        trimmed = partial[: nl + 1]
+                        chunks.append(trimmed)
+                        collected += len(trimmed)
+                    break
+                payload = reader.read(secrets_len)
+                if len(payload) < secrets_len:
+                    break
+                pad_and_opts = rem - secrets_len - 4
+                if pad_and_opts and reader.skip(pad_and_opts) < pad_and_opts:
+                    break
+                tail = reader.read(4)
+                if len(tail) < 4 or struct.unpack(endian + "I", tail)[0] != blen:
+                    break
+                if sep:
+                    chunks.append(sep)
+                    collected += len(sep)
+                chunks.append(payload)
+                collected += len(payload)
+    except (_CaptureBudgetExceeded, _CaptureReadError, OSError):
+        logger.debug("[pcap] 读取 pcapng DSB 密钥块中止（降级返回已核验部分）", exc_info=True)
+    return b"".join(chunks)
 
 
 # ---------------------------------------------------------------------------

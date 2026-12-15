@@ -30,6 +30,7 @@ def _stub_checks(
     monkeypatch.setattr(D, "_check_mitmproxy", lambda: D._item(D._NAME_MITMPROXY, mitm_ok, ""))
     monkeypatch.setattr(D, "_check_ca", lambda *a, **k: D._item(D._NAME_CA, ca_ok, ""))
     monkeypatch.setattr(D, "_check_pcap_capabilities", lambda: [])
+    monkeypatch.setattr(D, "_check_ecapture", lambda *a, **k: D._item(D._NAME_ECAPTURE, False, ""))
 
 
 def test_floor_only_ok_despite_missing_frida_mitm_ca(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -537,7 +537,7 @@ def test_run_never_prints_or_raises(monkeypatch, capsys):
     except Exception as exc:  # pragma: no cover
         pytest.fail(f"doctor.run raised: {exc}")
     assert res["ok"] is False
-    assert len(res["items"]) == 12  # 9 既有（含设备 tcpdump 与设备联网基线）+ 3 PCAP 深度能力
+    assert len(res["items"]) == 13  # 9 既有（含设备 tcpdump 与设备联网基线）+ 3 PCAP 深度能力 + 1 eCapture（信息项）
     captured = capsys.readouterr()
     assert captured.out == ""
 

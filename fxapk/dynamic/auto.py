@@ -227,6 +227,7 @@ def run(
     confirm: Callable[[str], object] | None = None,
     allow_behavior_modification: bool = False,
     antidetect: str = "off",
+    tls_backend: str = "auto",
     auto_bypass: bool = True,
     strict_unmodified_closure: bool = False,
     android_ui: bool = True,
@@ -275,6 +276,26 @@ def run(
     delivery_sink: list[object] = []
 
     try:
+        from fxapk.dynamic.capabilities import TLS_BACKENDS
+
+        if tls_backend not in TLS_BACKENDS:
+            steps.append(
+                _step(
+                    _STEP_CAPTURE,
+                    _ERROR,
+                    f"tls_backend 取值非法：{tls_backend!r}（可选 {' / '.join(TLS_BACKENDS)}）",
+                )
+            )
+            return _finish_run(
+                status="failed",
+                closure=closure,
+                strict_case=strict_case,
+                steps=steps,
+                report_paths=report_paths,
+                package_name=package_name,
+                out_dir=out_dir,
+                delivery_sink=delivery_sink,
+            )
         # 0) 设备探测 + **钉定单台 serial**：必须在体检之前选定。多设备/一机多 transport
         #    （模拟器常被列成多条目，尤其 adb root 触发重连后）下，下游 adb/frida 命令必须
         #    带 -s/-D，否则 "more than one device" → 体检装 CA/代理/reverse/getprop/frida
@@ -419,6 +440,7 @@ def run(
                     out_dir, web_supplement, web_supplement_request, report,
                 ),
                 runner=_deferring_capture,
+                **({"tls_backend": tls_backend} if tls_backend != "auto" else {}),
             )
             for record in round_records:
                 steps.append(_step(f"抓包轮{record['round']}:{record['kind']}", record["status"], record["reason"]))
@@ -452,6 +474,7 @@ def run(
                 # ★设备侧 floor pcap 的远端路径按 pass 区分：pull 失败时 capture 会**特意保留**远端那份
                 #   供手动重拉，两遍共用固定路径的话第二遍起手的 rm -f 会把它删掉（不可恢复的证据丢失）。
                 pass_tag="pass1",
+                tls_backend=tls_backend,
             )
             steps.append(capture_step)
             if (
@@ -611,6 +634,7 @@ def run(
                         report=None,
                         allow_behavior_modification=effective_allow_mod,
                         antidetect=effective_antidetect,
+                        tls_backend=tls_backend,
                         pass_tag="pass2",  # 设备侧 floor pcap 与第一遍分开，绝不覆盖 original 基线
                         interaction=pass2_interaction,
                     )
@@ -1605,6 +1629,7 @@ def _run_capture(
     report: object = None,
     allow_behavior_modification: bool = False,
     antidetect: str = "off",
+    tls_backend: str = "auto",
     pass_tag: str = "",
     web_observer: object | None = None,
     interaction: Callable[..., object] | None = None,
@@ -1645,6 +1670,7 @@ def _run_capture(
             report=report,
             allow_behavior_modification=allow_behavior_modification,
             antidetect=antidetect,
+            tls_backend=tls_backend,
             pass_tag=pass_tag,
             web_observer=web_observer,
             interaction=interaction,

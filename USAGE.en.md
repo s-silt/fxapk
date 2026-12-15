@@ -17,7 +17,7 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | Review supplied targeted evidence | `fxapk evidence-review <manifest> --report <existing-report.json> --out <new-directory>`; `--report` is optional |
 | Authorized targeted DEX/JNI recovery | `fxapk recover-runtime [<plan.json> \| --package <pkg>] --out <new-directory>`; supports automatic package PID/APK/maps recovery or explicit JSON plan |
 | Batch | `fxapk batch <dir>` |
-| Full pipeline (dynamic runs only on a rooted device; **modifies the device**) | `fxapk auto app.apk --out out` (defaults `--auto-bypass` and `--android-ui`, supports `--antidetect off\|java\|native\|both`, `--deep-enrich/--no-deep-enrich`, and `--strict-unmodified-closure`; add `--strict-case` for the acceptance gate, exit 0/5/6 = complete/partial/failed) |
+| Full pipeline (dynamic runs only on a rooted device; **modifies the device**) | `fxapk auto app.apk --out out` (defaults `--auto-bypass` and `--android-ui`, supports `--antidetect off\|java\|native\|both`, `--tls-backend auto\|frida\|ecapture`, `--deep-enrich/--no-deep-enrich`, and `--strict-unmodified-closure`; add `--strict-case` for the acceptance gate, exit 0/5/6 = complete/partial/failed) |
 | Multi-source lookups and five-layer attribution on an existing report | `fxapk case close out/app.json [--strict-unmodified-closure]` |
 | Ingest an offline subpoena return into an exclusive new report (Linux/Windows; hash-bound seal verification with conditional closure promotion when chain and gates complete) | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | Freeze a Phase-1 evidence package | `fxapk case package out/app.json --case-id CASE-001 --producer analyst --out out/case-package.json` |
@@ -26,7 +26,7 @@ This reference lists public core top-level commands and groups. Use each entryâ€
 | View the four states side by side | `fxapk case status out/case-package.json --review out/case-review.json` |
 | One-page digest (**redacted by default**; requires a top-level JSON object report, non-objects exit 1 before output) | `fxapk digest out/app.json`; add `--no-redact` for raw values |
 | Android UI screenshots, layouts and fixed actions (optional plugin) | `fxapk ui --help`, see [ANDROID-UI.en.md](ANDROID-UI.en.md) |
-| Capture traffic on a device | `fxapk capture <package>` |
+| Capture traffic on a device | `fxapk capture <package>` (supports `--mode`, `--antidetect`, and `--tls-backend auto\|frida\|ecapture`) |
 | Device health check | `fxapk doctor --no-fix` checks only; `fxapk doctor` **makes repairs** (installs frida-server / CA) |
 | Environment self-check (`--offline` / `--no-probe` skip outward connectivity and adb device probes; installed `rea`/`ebpf` plugins are enabled by default and can be opted out via `--disable-rea`/`--disable-ebpf` or `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1`) | `fxapk selfcheck --offline` (default `--online --probe`) |
 | Batch target lists (default `--dry-run` only estimates quota; `--resume` supported) | `fxapk enrich batch -t targets.txt -o enrich_out` |
@@ -163,6 +163,7 @@ Large offline parsing: plain PCAP files of at least 32 MiB and offline WebContex
   request-body `writeTo()`; `not_read_non_interference` means unread, not empty. SQLCipher
   observes paths/keys without exporting through the application's connection;
   `not_attempted_non_interference` is not an export failure.
+- `capture` and `auto` support `--tls-backend auto|frida|ecapture`: on ARM64 rooted devices with `/data/local/tmp/ecapture` (or host `FXAPK_ECAPTURE_BIN`), eCapture captures kernel-level TLS 1.2/1.3 and QUIC traffic with zero Frida injection (auto-discovering bundled `libflutter.so`/`libcronet.so` under strict path validation and degrading gracefully when `extractNativeLibs="false"` keeps `.so` inside `.apk`). Teardown atomically pulls `ecapture.pcapng`, extracts `pcapng` Decryption Secrets Blocks (`TLSK`) into `out/tls.keys`, and feeds `tshark` HTTP/1.1, HTTP/2, and HTTP/3 decryption (with automatic `http/http2` fallback on older `tshark`) to emit `source="runtime-tls-decrypted"` endpoints. `doctor` probes eCapture as an informational non-critical check.
 - Installation, triggering, dropped observations and truncation have separate receipts.
   Java bridge readiness does not confirm hook registration. Bundled and standalone Frida scripts maintain Frida 16/17 compatibility (preserving built-in `Java` on Frida 16 and avoiding missing-bridge deadlocks on Frida 17; `doctor` flags CLI vs. Python `frida` major-version mismatches across the 16/17 boundary and reports `java_bridge` status). Missing receipts stay unknown;
   an unavailable API or untriggered hook does not establish anti-analysis or absence of behavior.
@@ -292,6 +293,11 @@ Both `digest` and `letters` require top-level JSON object report inputs; non-obj
 
 DEX decoding reuses count, character and snapshot-size budgets. These limits do not
 isolate parser processes; isolation is enabled separately through the settings below.
+Loading main DEX, extra unpacked DEX, and split-bundle DEX members also runs bounded
+pure-stdlib static string deobfuscation (StringFog `byte[]`/`byte[]` XOR, static keys,
+Base64+XOR, and inline `fill-array-data` byte-array XOR within a 250ms / 4096-method /
+2048-record per-APK budget), merging standard `DexStringRecord` items and reporting
+counts inside existing `meta.dex_decode_visibility` without adding top-level `meta` keys.
 
 Parser process limits are opt-in. Set both `FXAPK_PARSER_TIMEOUT_SEC` and
 `FXAPK_PARSER_MEMORY_MB`; `FXAPK_PARSER_OUTPUT_MB` is optional and defaults to a 64 MiB
