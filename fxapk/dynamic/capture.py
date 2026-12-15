@@ -33,8 +33,10 @@ import uuid
 import logging
 import math
 import os
+import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -119,6 +121,17 @@ _TCPDUMP_ENV = "FXAPK_TCPDUMP_BIN"  # 用户提供的、与设备 ABI 匹配的 
 # tcpdump 常见路径（command -v 找不到时逐个探）：多数生产机型无自带 tcpdump。
 _TCPDUMP_KNOWN_PATHS = ("/system/xbin/tcpdump", "/system/bin/tcpdump", _TCPDUMP_REMOTE)
 
+# Root 真机 eCapture 内核级零注入 TLS/QUIC 明文后端常量（ARM64 Root）。
+_ECAPTURE_REMOTE = "/data/local/tmp/ecapture"
+_ECAPTURE_ENV = "FXAPK_ECAPTURE_BIN"
+_ECAPTURE_REMOTE_PCAPNG = "/data/local/tmp/fxapk_ecapture.pcapng"
+_ECAPTURE_PID_PATH = "/data/local/tmp/fxapk_ecapture.pid"
+_ECAPTURE_LOCAL_NAME = "ecapture.pcapng"
+_ECAPTURE_FLUSH_GRACE = 1.5
+_ECAPTURE_ARM64_ABIS = frozenset({"arm64-v8a", "arm64", "aarch64"})
+_ECAPTURE_LIBSSL_RE = re.compile(r"^/[A-Za-z0-9._/+:@=~-]{1,512}\.so$")
+_ECAPTURE_APP_DIR_RE = re.compile(r"^/[A-Za-z0-9._/+:@=~-]{1,400}$")
+
 # 抓包窗口内按 UID 周期采样 socket，补窗口末单次快照会漏掉的短连接。
 _SOCKET_SAMPLE_INTERVAL = 0.25
 _TLS_KEYLOG_NAME = "tls.keys"  # P2：授权插桩落下的 NSS TLS Key Log 约定路径（out/tls.keys）→ 解密 floor.pcap。
@@ -196,6 +209,7 @@ Java.perform(function () {
 # ★#8 合法抓包模式（both=mitm+floor；floor-only/no-proxy=不设代理只带外抓；mitm-only=不起 floor）。
 _CAPTURE_MODES = frozenset(capabilities.CAPTURE_MODES)
 _ANTIDETECT_MODES = frozenset(capabilities.ANTIDETECT_MODES)
+_TLS_BACKENDS = frozenset(capabilities.TLS_BACKENDS)
 
 #: P0-a：行为修改 shim 注入轮（modified-runtime）的 observed-contact 证据降钉令牌。仍以 "runtime" 开头
 #: → ``is_runtime_seen`` 保持 True（该值确实在运行时出现过）；但**不在**
@@ -433,6 +447,7 @@ def run(
     mode: str = "both",
     allow_behavior_modification: bool = False,
     antidetect: str = "off",
+    tls_backend: str = "auto",
     pass_tag: str = "",
     selected_hooks: tuple[str, ...] | None = None,
     interaction: Callable[..., object] | None = None,
@@ -497,11 +512,27 @@ def run(
             STATUS_ERROR,
             f"antidetect 取值非法：{antidetect!r}（可选 {'/'.join(capabilities.ANTIDETECT_MODES)}）",
         )
-    use_mitm = mode not in ("floor-only", "no-proxy")
-    use_floor = mode != "mitm-only"
-    # ★floor-only=纯带外 pcap（反 frida/加固场景）→ 不需要也不注入 frida；其余模式靠 frida 做 SSL unpinning +
-    #   运行时 hook。据此条件化前置：floor-only 只要 adb+设备+tcpdump 就能跑，不因缺 frida 被判缺前置而跳过。
-    use_frida = mode != "floor-only"
+    if tls_backend not in _TLS_BACKENDS:
+        logger.error(
+            "[capture] tls_backend 取值非法：%r（可选 %s）",
+            tls_backend, "/".join(capabilities.TLS_BACKENDS),
+        )
+        return empty_result(
+            STATUS_ERROR,
+            f"tls_backend 取值非法：{tls_backend!r}（可选 {'/'.join(capabilities.TLS_BACKENDS)}）",
+        )
+    use_ecapture = tls_backend != "frida"
+    if tls_backend == "ecapture":
+        # eCapture 显式模式：零 Frida TLS hook 注入，默认不启 MITM 代理（避免代理腿干扰直连 TLS/QUIC）。
+        use_mitm = mode == "mitm-only"
+        use_floor = mode != "mitm-only"
+        use_frida = False
+    else:
+        use_mitm = mode not in ("floor-only", "no-proxy")
+        use_floor = mode != "mitm-only"
+        # ★floor-only=纯带外 pcap（反 frida/加固场景）→ 不需要也不注入 frida；其余模式靠 frida 做 SSL unpinning +
+        #   运行时 hook。据此条件化前置：floor-only 只要 adb+设备+tcpdump 就能跑，不因缺 frida 被判缺前置而跳过。
+        use_frida = mode != "floor-only"
 
     # 防御：包名源自样本 manifest（不可信）。畸形包名直接拒绝，不下发到 frida/adb。
     if not device.is_valid_package(package):
@@ -560,7 +591,8 @@ def run(
     )
     return _capture(
         package, out_path, duration, serial, decision=decision, mitm=use_mitm, floor=use_floor,
-        frida=use_frida, capabilities_plan=plan_dict,
+        frida=use_frida, ecapture=use_ecapture, tls_backend=tls_backend,
+        capabilities_plan=plan_dict,
         allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
         pass_tag=pass_tag, interaction=effective_interaction, web_observer=web_observer,
         sample_sha256=sample_sha,
@@ -759,6 +791,8 @@ def _capture(
     mitm: bool = True,
     floor: bool = True,
     frida: bool = True,
+    ecapture: bool = False,
+    tls_backend: str = "auto",
     capabilities_plan: dict[str, Any] | None = None,
     allow_behavior_modification: bool = False,
     antidetect: str = "off",
@@ -799,6 +833,8 @@ def _capture(
     # ① floor：带外 pcap 保底 runner 句柄（floor_first 时起手启动，finally 收尾停）。
     floor_handle: Any = None
     floor_pcap: Path | None = None  # 收尾 adb pull 落盘的本地 floor.pcap（供 artifacts / 后续 pcap-leads）。
+    ecapture_handle: _EcaptureHandle | None = None
+    ecapture_pcapng: Path | None = None
     uid_snapshot: Path | None = None  # ★P1(#10)：抓包窗口末抓的目标 UID socket 快照（供把 pcap 接入节点绑 app）。
     webview_cdp_summary: dict[str, Any] | None = None
     socket_sampler: _SocketSampler | None = None
@@ -947,6 +983,25 @@ def _capture(
                 logger.info("[capture] floor 带外 pcap 已启动（保底，代理前起手）")
             else:
                 logger.info("[capture] floor 带外 pcap 未起（无设备侧 runner），仅靠主抓包链")
+
+        if ecapture:
+            ecapture_handle = _start_ecapture(
+                package, out_path, serial, pass_tag=pass_tag, observed_pid=observed_pid,
+            )
+            if ecapture_handle is not None:
+                lib_note = f"，libssl={ecapture_handle.libssl}" if ecapture_handle.libssl else ""
+                playbook.append(
+                    f"eCapture 内核零注入 TLS/QUIC 捕获已启动（uid={ecapture_handle.uid or 'all'}{lib_note}）"
+                )
+                logger.info("[capture] eCapture 内核级零注入 TLS/QUIC 捕获已启动")
+            elif tls_backend == "ecapture":
+                warn = (
+                    "eCapture 后端不可用（需 ARM64 Root 设备且部署 /data/local/tmp/ecapture 或设置 FXAPK_ECAPTURE_BIN），"
+                    "本轮无内核 TLS 解密密钥，降级依赖 floor pcap"
+                )
+                logger.warning("[capture] %s", warn)
+                playbook.append(warn)
+                warnings.append(warn)
 
         # Start UID sampling before either Frida path can spawn/resume the app.
         # Startup connections may finish before the later UI callback begins.
@@ -1201,6 +1256,13 @@ def _capture(
                 playbook.append(f"① floor 保底：带外 pcap 已停并落盘 {floor_pcap.name}")
             else:
                 playbook.append("① floor 保底：带外 pcap 收尾未取到（降级，见日志）")
+        if ecapture_handle is not None:
+            ecapture_pcapng, ecapture_keylog = _stop_ecapture(ecapture_handle, out_path)
+            if ecapture_pcapng is not None:
+                key_note = f" + DSB 密钥已写入 {ecapture_keylog.name}" if ecapture_keylog else ""
+                playbook.append(f"eCapture：内核捕获已停并落盘 {ecapture_pcapng.name}{key_note}")
+            else:
+                playbook.append("eCapture：内核捕获收尾未取到 pcapng（降级，见日志）")
         proxy_restored = True
         if proxy_attempted and original_proxy is not None:
             proxy_cleanup = _restore_proxy(cleanup_serial, original_proxy, proxy_write.acknowledged or proxy_set)
@@ -1244,6 +1306,8 @@ def _capture(
     if floor_pcap is not None and floor_pcap.is_file():
         # ① floor 带外 pcap 作产物（mitm 明文之外的接入节点兜底：反 frida/pinning/native 时的穿透锚点）。
         artifacts.append(str(floor_pcap))
+    if ecapture_pcapng is not None and ecapture_pcapng.is_file():
+        artifacts.append(str(ecapture_pcapng))
     if uid_snapshot is not None and uid_snapshot.is_file():
         # ★P1(#10)：UID socket 快照作产物，供人工把 floor.pcap 接入节点绑定到本 app 的连接。
         artifacts.append(str(uid_snapshot))
@@ -1305,64 +1369,96 @@ def _capture(
                 )
         except Exception:
             logger.exception("[capture] floor：解析/并入 floor.pcap 失败（忽略，pcap 仍作产物）")
+    if ecapture_pcapng is not None and ecapture_pcapng.is_file():
+        try:
+            ec_noise = _load_noise_patterns()
+            ec_summary = pcap_ingest.parse_pcap(str(ecapture_pcapng))
+            if floor_summary is None:
+                floor_summary = ec_summary
+            ec_eps = pcap_ingest.to_runtime_endpoints(ec_summary)
+            seen_ec = {ep.value for ep in endpoints}
+            ec_added = [
+                ep for ep in ec_eps
+                if ep.value not in seen_ec
+                and not (ep.kind == "domain" and _is_noise_host(ep.value, ec_noise))
+            ]
+            if ec_added:
+                endpoints.extend(ec_added)
+                playbook.append(f"eCapture pcapng 并入接入节点 {len(ec_added)} 个")
+        except Exception:
+            logger.exception("[capture] eCapture：解析/并入 ecapture.pcapng 失败（忽略，pcapng 仍作产物）")
     # tshark 可选深度后端：明文 HTTP（Host/URL）——pcap_ingest 只抽 IP/SNI/DNS、不解 HTTP，涉诈 App 常用
     # 明文 HTTP 下发配置/上报；tshark 在 PATH 时深抽接入域名并入端点。tshark 缺/失败静默降级、绝不影响主流程。
-    if floor_pcap is not None and floor_pcap.is_file():
+    pcap_candidates = [p for p in (floor_pcap, ecapture_pcapng) if p is not None and p.is_file()]
+    if pcap_candidates:
         try:
             from fxapk.dynamic import tshark_backend
 
             if tshark_backend.has_tshark():
-                http_eps = tshark_backend.to_endpoints(tshark_backend.extract_http(str(floor_pcap)))
-                seen_http = {ep.value for ep in endpoints}
                 http_noise = _load_noise_patterns()  # tshark 路径同样过噪音名单（复审 #1：captive-portal/遥测污染）
-                http_added = [
-                    ep for ep in http_eps
-                    if ep.value not in seen_http and not _is_noise_host(ep.value, http_noise)
-                ]
-                if http_added:
-                    endpoints.extend(http_added)
-                    mitm_endpoints.extend(http_added)
+                seen_http = {ep.value for ep in endpoints}
+                http_added_total = 0
+                for cand_pcap in pcap_candidates:
+                    http_eps = tshark_backend.to_endpoints(tshark_backend.extract_http(str(cand_pcap)))
+                    for ep in http_eps:
+                        if ep.value not in seen_http and not _is_noise_host(ep.value, http_noise):
+                            seen_http.add(ep.value)
+                            endpoints.append(ep)
+                            mitm_endpoints.append(ep)
+                            http_added_total += 1
+                if http_added_total:
                     playbook.append(
-                        f"tshark 深度后端：明文 HTTP 抽出接入域名 {len(http_added)} 个（pcap_ingest 不解 HTTP）"
+                        f"tshark 深度后端：明文 HTTP 抽出接入域名 {http_added_total} 个（pcap_ingest 不解 HTTP）"
                     )
         except Exception:
             logger.exception("[capture] tshark 明文 HTTP 抽取失败（忽略，不影响主流程）")
-    # P2：NSS TLS Key Log 解密——若 floor.pcap 旁存在授权插桩落下的 tls.keys（native agent / Frida SSL
-    # keylog / PCAPdroid / 分析者 SSLKEYLOGFILE），用它解密 TLS，抽出加密应用层 HTTP/2 端点：pcap_ingest 只
-    # 到 SNI、tshark 明文路径只到明文 HTTP，解密后才见 :authority/:path 的真实业务后端。★门控：仅当 keylog
-    # 文件显式存在且确是 NSS Key Log 时才解密——密钥出自授权设备/App 插桩，其存在即授权信号。缺/失败静默降级。
-    if floor_pcap is not None and floor_pcap.is_file():
+    # P2：NSS TLS Key Log 解密——若 floor.pcap / ecapture.pcapng 旁存在授权插桩或 eCapture DSB 落下的 tls.keys，
+    # 用它解密 TLS 1.2/1.3 与 QUIC，抽出加密应用层 HTTP/1.1+HTTP/2+HTTP/3 端点。★门控：仅当 keylog 文件显式存在
+    # 且确是 NSS Key Log 时才解密——密钥出自授权设备/App 插桩或内核 eCapture，其存在即授权信号。缺/失败静默降级。
+    if pcap_candidates:
         keylog = out_path / _TLS_KEYLOG_NAME
         if keylog.is_file():
             try:
                 from fxapk.dynamic import tshark_backend
 
                 if tshark_backend.has_tshark():
-                    dec_eps = tshark_backend.decrypted_to_endpoints(
-                        tshark_backend.extract_decrypted_http(str(floor_pcap), str(keylog))
-                    )
-                    seen_dec = {ep.value for ep in endpoints}
+                    by_val = {ep.value: ep for ep in endpoints}
                     dec_noise = _load_noise_patterns()
-                    dec_added = [
-                        ep for ep in dec_eps
-                        if ep.value not in seen_dec and not _is_noise_host(ep.value, dec_noise)
-                    ]
-                    if dec_added:
-                        endpoints.extend(dec_added)
-                        mitm_endpoints.extend(dec_added)
-                        artifacts.append(str(keylog))
+                    dec_added_total = 0
+                    cred_added = 0
+                    for cand_pcap in pcap_candidates:
+                        dec_eps = tshark_backend.decrypted_to_endpoints(
+                            tshark_backend.extract_decrypted_http(str(cand_pcap), str(keylog))
+                        )
+                        for ep in dec_eps:
+                            if _is_noise_host(ep.value, dec_noise):
+                                continue
+                            existing = by_val.get(ep.value)
+                            if existing is None:
+                                by_val[ep.value] = ep
+                                endpoints.append(ep)
+                                mitm_endpoints.append(ep)
+                                dec_added_total += 1
+                            elif not any(
+                                ev.source == "runtime-tls-decrypted" for ev in existing.evidences
+                            ):
+                                existing.evidences.extend(ep.evidences)
+                                mitm_endpoints.append(ep)
+                                dec_added_total += 1
+                        # P2 续：抠解密 HTTP 请求的凭据头（Authorization/Cookie=登录态/token）→ credential_events。
+                        #   ★脱敏：每条经 cryptohook.normalize_credential_event（高敏头整值截断），绝不把明文 token 落报告。
+                        for raw_cred in tshark_backend.extract_decrypted_credentials(str(cand_pcap), str(keylog)):
+                            ev = cryptohook.normalize_credential_event(raw_cred)
+                            if ev:
+                                credential_events.append(ev)
+                                cred_added += 1
+                    if dec_added_total:
+                        if str(keylog) not in artifacts:
+                            artifacts.append(str(keylog))
                         playbook.append(
-                            f"P2 NSS TLS Key Log 解密：还原 TLS 应用层接入域名 {len(dec_added)} 个"
+                            f"P2 NSS TLS Key Log 解密：还原 TLS 应用层接入域名 {dec_added_total} 个"
                             "（加密流量解密后才可见的真实业务后端）"
                         )
-                    # P2 续：抠解密 HTTP 请求的凭据头（Authorization/Cookie=登录态/token）→ credential_events。
-                    #   ★脱敏：每条经 cryptohook.normalize_credential_event（高敏头整值截断），绝不把明文 token 落报告。
-                    cred_added = 0
-                    for raw_cred in tshark_backend.extract_decrypted_credentials(str(floor_pcap), str(keylog)):
-                        ev = cryptohook.normalize_credential_event(raw_cred)
-                        if ev:
-                            credential_events.append(ev)
-                            cred_added += 1
                     if cred_added:
                         if str(keylog) not in artifacts:
                             artifacts.append(str(keylog))
@@ -1460,6 +1556,9 @@ def _capture(
         "reverse_set": bool(reverse_set),
         "floor_started": floor_handle is not None,
         "floor_pulled": floor_pcap is not None,
+        "tls_backend": tls_backend,
+        "ecapture_started": ecapture_handle is not None,
+        "ecapture_pulled": ecapture_pcapng is not None,
         "device_cleanup": {
             "proxy": proxy_cleanup,
             "reverse": reverse_cleanup,
@@ -1481,6 +1580,8 @@ def _capture(
         "socket_snapshot": socket_snapshot,
         "frida_readiness": frida_readiness,
     }
+    if ecapture_handle is not None and ecapture_handle.libssl:
+        capture_signals["ecapture_libssl"] = ecapture_handle.libssl
     if pcap_app_attr:  # floor pcap 接入节点→app UID/进程 归因（真后端 vs 背景噪音）
         capture_signals["pcap_app_attribution"] = pcap_app_attr
     if intercept_excluded:
@@ -1515,10 +1616,16 @@ def _capture(
         floor_summary,
         mitm_endpoints,
         pcap_app_attr,
-        channel_ready=mitm_channel_ok or floor_handle is not None,
+        channel_ready=mitm_channel_ok or floor_handle is not None or ecapture_handle is not None,
         runtime_variant=runtime_variant,
     )
-    evidence_path_ok = mitm_channel_ok or floor_pcap is not None or len(endpoints) > 0 or mitm_bytes > 0
+    evidence_path_ok = (
+        mitm_channel_ok
+        or floor_pcap is not None
+        or ecapture_pcapng is not None
+        or len(endpoints) > 0
+        or mitm_bytes > 0
+    )
     if result["status"] == STATUS_DONE and not evidence_path_ok:
         result["status"] = STATUS_DEGRADED
         result["reason"] = "抓包降级：无任何证据路径（MITM 通道未通[代理/reverse]、无 floor pcap、MITM 0 字节、端点 0）"
@@ -3684,6 +3791,252 @@ def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
     except Exception:
         logger.exception("[capture] floor：收尾设备侧 tcpdump 异常（忽略）")
         return None
+
+
+# ---------------------------------------------------------------------------
+# Root 真机 eCapture 内核级零注入 TLS/QUIC 明文后端
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _EcaptureHandle:
+    """设备侧 eCapture 后台捕获句柄（ARM64 Root）。"""
+
+    remote_pcapng: str
+    pid_path: str
+    serial: str | None
+    uid: str = ""
+    libssl: str = ""
+
+
+def _validate_ecapture_libssl_path(raw: str) -> str | None:
+    """严格校验设备侧 --libssl 路径：仅允许绝对安全字符集、禁止路径穿越、必须 .so 结尾。"""
+    if not isinstance(raw, str):
+        return None
+    cand = raw.strip()
+    if not _ECAPTURE_LIBSSL_RE.fullmatch(cand):
+        return None
+    if ".." in cand.split("/") or "//" in cand:
+        return None
+    return cand
+
+
+def _discover_ecapture_libssl(package: str, serial: str | None = None) -> str:
+    """通过 ``pm path <package>`` 定位应用自带的 ``libflutter.so`` / ``libcronet.so``（安全降级）。
+
+    当 ``extractNativeLibs="false"`` 将 ``.so`` 留在 APK 内部或应用走系统 BoringSSL/Conscrypt 时，
+    安全返回空串（交 eCapture 默认挂接系统 SSL 库），绝不抛异常。
+    """
+    if not device.is_valid_package(package):
+        return ""
+    try:
+        pm_out = _adb_capture(["shell", "pm", "path", package], serial) or ""
+        apk_path = ""
+        for line in pm_out.splitlines():
+            s = line.strip()
+            if s.startswith("package:"):
+                apk_path = s.split(":", 1)[1].strip()
+                break
+        if not apk_path:
+            return ""
+        app_dir = posixpath.dirname(apk_path)
+        if not _ECAPTURE_APP_DIR_RE.fullmatch(app_dir) or ".." in app_dir.split("/") or "//" in app_dir:
+            return ""
+        for sub in ("arm64", "arm64-v8a"):
+            cand_dir = f"{app_dir}/lib/{sub}"
+            listing = _adb_capture(["shell", "ls", cand_dir], serial)
+            if not (listing and listing.strip()):
+                listing = _adb_root_capture(f"ls {provision._shq(cand_dir)}", serial)
+            if not (listing and listing.strip()):
+                continue
+            entries = sorted(
+                tok.strip()
+                for tok in re.split(r"\s+", listing.strip())
+                if tok.strip().endswith(".so")
+                and tok.strip().startswith(("libflutter", "libcronet"))
+            )
+            for name in entries:
+                full = _validate_ecapture_libssl_path(f"{cand_dir}/{name}")
+                if full:
+                    return full
+    except Exception:  # noqa: BLE001 - best-effort discovery
+        logger.debug("[capture] eCapture：探测应用 bundled libssl 失败（降级默认系统库）", exc_info=True)
+    return ""
+
+
+def _is_valid_arm64_ecapture_bin(path: Path) -> bool:
+    """校验主机待推 eCapture 文件存在且为 ELF（若含完整 ELF 头则校验 ELF64 AArch64）。"""
+    try:
+        if not path.is_file():
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(20)
+        if len(head) < 4 or head[:4] != b"\x7fELF":
+            return False
+        if len(head) >= 20:
+            ei_class = head[4]
+            e_machine = struct.unpack_from("<H", head, 18)[0]
+            if ei_class != 2 or e_machine != 183:  # ELFCLASS64 + EM_AARCH64
+                return False
+        return True
+    except OSError:
+        logger.debug("[capture] eCapture：校验主机二进制失败", exc_info=True)
+        return False
+
+
+def _find_or_push_ecapture(serial: str | None) -> str | None:
+    """确认设备为 ARM64 Root 并定位或推送 ``/data/local/tmp/ecapture``。"""
+    try:
+        abi = (provision.device_abi(serial) or "").strip().lower()
+        if abi not in _ECAPTURE_ARM64_ABIS:
+            logger.debug("[capture] eCapture：设备 ABI=%r 非 ARM64，跳过", abi)
+            return None
+        if provision._adb_root_shell(f"test -x {_ECAPTURE_REMOTE}", serial):
+            return _ECAPTURE_REMOTE
+        src = (os.environ.get(_ECAPTURE_ENV) or "").strip()
+        if not src:
+            return None
+        src_path = Path(src)
+        if not _is_valid_arm64_ecapture_bin(src_path):
+            logger.warning("[capture] eCapture：%s 不是有效的 ARM64 ELF 二进制，拒绝推送", src)
+            return None
+        if not _adb(["push", str(src_path), _ECAPTURE_REMOTE], serial):
+            logger.warning("[capture] eCapture：adb push 失败")
+            return None
+        if not provision._adb_root_shell(f"chmod 755 {_ECAPTURE_REMOTE}", serial):
+            logger.warning("[capture] eCapture：chmod 755 失败（无 root？）")
+            return None
+        logger.info("[capture] eCapture：已推送 ARM64 二进制 → %s", _ECAPTURE_REMOTE)
+        return _ECAPTURE_REMOTE
+    except Exception:
+        logger.exception("[capture] eCapture：定位/推送设备侧二进制异常（降级）")
+        return None
+
+
+def _start_ecapture(
+    package: str,
+    out_path: Path,
+    serial: str | None = None,
+    *,
+    pass_tag: str = "",
+    observed_pid: int | None = None,
+) -> _EcaptureHandle | None:
+    """在 ARM64 Root 设备后台启动 ``/data/local/tmp/ecapture tls -m pcap``。绝不抛。"""
+    remote_pcapng = f"{_ECAPTURE_REMOTE_PCAPNG}.{pass_tag}" if pass_tag else _ECAPTURE_REMOTE_PCAPNG
+    remote_pid = f"{_ECAPTURE_PID_PATH}.{pass_tag}" if pass_tag else _ECAPTURE_PID_PATH
+    try:
+        if not tools.adb_path():
+            return None
+        ec_bin = _find_or_push_ecapture(serial)
+        if not ec_bin:
+            return None
+        uids = _resolve_target_uids(package, serial, pid=observed_pid)
+        uid = uids[0] if uids and uids[0].isdigit() else ""
+        libssl = _validate_ecapture_libssl_path(_discover_ecapture_libssl(package, serial)) or ""
+        cmd_parts = [ec_bin, "tls", "-m", "pcap", "-i", "any", "-w", remote_pcapng]
+        if uid:
+            cmd_parts.extend(["--uid", uid])
+        if libssl:
+            cmd_parts.extend(["--libssl", provision._shq(libssl)])
+        ec_cmd = " ".join(cmd_parts)
+        launch = (
+            '[ "$(id -u)" = 0 ] || exit 1; '
+            f"rm -f {remote_pcapng} {remote_pid}; "
+            f"nohup {ec_cmd} >/dev/null 2>&1 & "
+            f"echo $! > {remote_pid}; "
+            f"sleep 1; kill -0 $(cat {remote_pid} 2>/dev/null) 2>/dev/null"
+        )
+        if not provision._adb_root_shell(launch, serial):
+            logger.info("[capture] eCapture：未能以 root 起或起后即退，降级")
+            return None
+        logger.info(
+            "[capture] eCapture：内核 TLS/QUIC 捕获已起（%s → %s，uid=%s，libssl=%s）",
+            ec_bin, remote_pcapng, uid or "all", libssl or "(system)",
+        )
+        return _EcaptureHandle(
+            remote_pcapng=remote_pcapng,
+            pid_path=remote_pid,
+            serial=serial,
+            uid=uid,
+            libssl=libssl,
+        )
+    except Exception:
+        logger.exception("[capture] eCapture：启动异常（降级，不阻断）")
+        return None
+
+
+def _append_tls_keylog(out_path: Path, keylog_bytes: bytes) -> Path | None:
+    """将提取的 NSS TLS/QUIC 密钥日志原子写入/追加到 ``out/tls.keys``。"""
+    if not keylog_bytes:
+        return None
+    dest = out_path / _TLS_KEYLOG_NAME
+    tmp = out_path / (_TLS_KEYLOG_NAME + ".tmp")
+    try:
+        existing = dest.read_bytes() if dest.is_file() else b""
+        sep = b"\n" if existing and not existing.endswith(b"\n") else b""
+        suffix = b"" if keylog_bytes.endswith(b"\n") else b"\n"
+        tmp.write_bytes(existing + sep + keylog_bytes + suffix)
+        os.replace(tmp, dest)
+        return dest
+    except OSError:
+        logger.warning("[capture] eCapture：写入 %s 失败（忽略）", dest, exc_info=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("[capture] eCapture：清理 tls.keys 临时文件失败", exc_info=True)
+        return None
+
+
+def _stop_ecapture(handle: _EcaptureHandle, out_path: Path) -> tuple[Path | None, Path | None]:
+    """停设备侧 eCapture、原子拉回 ``out/ecapture.pcapng``、抽 DSB TLSK 写入 ``out/tls.keys``。"""
+    try:
+        serial = handle.serial
+        provision._adb_root_shell(
+            '[ "$(id -u)" = 0 ] || exit 1; '
+            f"kill -INT $(cat {handle.pid_path} 2>/dev/null) 2>/dev/null || pkill -INT ecapture",
+            serial,
+        )
+        _wait(_ECAPTURE_FLUSH_GRACE)
+        local = out_path / _ECAPTURE_LOCAL_NAME
+        tmp = out_path / (_ECAPTURE_LOCAL_NAME + ".tmp")
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("[capture] eCapture：清理临时文件失败（忽略）", exc_info=True)
+        pulled_ok = _adb_pull_to(handle.remote_pcapng, tmp, serial) and _floor_pcap_valid(tmp)
+        if not pulled_ok:
+            provision._adb_root_shell(f"chmod 644 {handle.remote_pcapng} 2>/dev/null", serial)
+            pulled_ok = _adb_pull_to(handle.remote_pcapng, tmp, serial) and _floor_pcap_valid(tmp)
+        if not pulled_ok:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("[capture] eCapture：清理失败临时文件失败（忽略）", exc_info=True)
+            logger.warning(
+                "[capture] eCapture：pcapng 拉回失败/为空/不可解析——已保留设备侧 %s",
+                handle.remote_pcapng,
+            )
+            provision._adb_root_shell(f"rm -f {handle.pid_path}", serial)
+            return None, None
+        try:
+            os.replace(tmp, local)
+        except OSError:
+            logger.exception("[capture] eCapture：原子替换 %s 失败（保留远端文件）", local)
+            provision._adb_root_shell(f"rm -f {handle.pid_path}", serial)
+            return None, None
+        provision._adb_root_shell(f"rm -f {handle.remote_pcapng} {handle.pid_path}", serial)
+        from fxapk.dynamic._pcap_wire import extract_pcapng_dsb_keylog
+
+        dsb_keys = extract_pcapng_dsb_keylog(local)
+        keylog_path = _append_tls_keylog(out_path, dsb_keys) if dsb_keys else None
+        logger.info(
+            "[capture] eCapture：pcapng 已拉回 %s（%d 字节，DSB 密钥 %d 字节）",
+            local, local.stat().st_size, len(dsb_keys),
+        )
+        return local, keylog_path
+    except Exception:
+        logger.exception("[capture] eCapture：收尾异常（忽略）")
+        return None, None
 
 
 def _terminate(proc: subprocess.Popen[bytes] | None, label: str) -> None:

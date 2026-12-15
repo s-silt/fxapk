@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 
 #: 设备无 tcpdump 时可 push 的二进制路径（与 capture._TCPDUMP_ENV 同名，须与设备 ABI 匹配）。
 _TCPDUMP_ENV = "FXAPK_TCPDUMP_BIN"
+#: 设备无 eCapture 时可 push 的 ARM64 二进制路径（与 capture._ECAPTURE_ENV 同名）。
+_ECAPTURE_ENV = "FXAPK_ECAPTURE_BIN"
+_ECAPTURE_REMOTE = "/data/local/tmp/ecapture"
 
 
 def probe_available(serial: str | None = None) -> set[str]:
@@ -75,6 +78,12 @@ def _probe_device_side(serial: str | None) -> set[str]:
             src = os.environ.get(_TCPDUMP_ENV)
             if src and Path(src).is_file():
                 caps.add(_caps.CAP_DEVICE_TCPDUMP)  # 可 push 上去
+        if provision._adb_root_shell(f"test -x {_ECAPTURE_REMOTE}", serial):
+            caps.add(_caps.CAP_ECAPTURE)
+        else:
+            esrc = os.environ.get(_ECAPTURE_ENV)
+            if esrc and Path(esrc).is_file():
+                caps.add(_caps.CAP_ECAPTURE)
     except Exception:
         logger.exception("[capability_probe] 设备侧能力探测异常")
     return caps

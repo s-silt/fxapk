@@ -17,7 +17,7 @@
 | 复核已提供的定点证据 | `fxapk evidence-review <清单> --report <已有报告.json> --out <新目录>`；`--report` 可省略 |
 | 已授权的定点 DEX/JNI 恢复 | `fxapk recover-runtime [<计划.json> \| --package <包名>] --out <新目录>`；支持包名自动寻 PID、`pm path` 拉包与 maps 自动筛选，兼容显式 JSON 计划 |
 | 批量 | `fxapk batch <目录>` |
-| 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`（默认开启 `--auto-bypass` / `--android-ui`、`--antidetect off\|java\|native\|both`，支持 `--deep-enrich/--no-deep-enrich`；加 `--strict-unmodified-closure` 严格限制 modified-runtime 结案；验收门加 `--strict-case`，退出码 0/5/6 = complete/partial/failed） |
+| 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`（默认开启 `--auto-bypass` / `--android-ui`、`--antidetect off\|java\|native\|both`、`--tls-backend auto\|frida\|ecapture`，支持 `--deep-enrich/--no-deep-enrich`；加 `--strict-unmodified-closure` 严格限制 modified-runtime 结案；验收门加 `--strict-case`，退出码 0/5/6 = complete/partial/failed） |
 | 已有报告补多源查询与五层归属 | `fxapk case close out/app.json [--strict-unmodified-closure]` |
 | 离线导入调证回执并独占原子生成新报告（Linux/Windows；哈希封签核验，链完整且门禁全过时晋升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | 显式授权的有界主动核验（默认只出计划） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
@@ -28,7 +28,7 @@
 | 并列查看四种状态 | `fxapk case status out/case-package.json --review out/case-review.json` |
 | 一页要点（**默认脱敏**；仅接受顶层 JSON 对象报告，非对象输出前退出码 1） | `fxapk digest out/app.json`；看原值加 `--no-redact` |
 | Android UI 截图、布局与固定动作（可选插件） | `fxapk ui --help`，见 [ANDROID-UI.md](ANDROID-UI.md) |
-| 真机抓包 | `fxapk capture <包名>` |
+| 真机抓包 | `fxapk capture <包名>`（支持 `--mode`、`--antidetect`、`--tls-backend auto\|frida\|ecapture`） |
 | 设备基础信息 | `fxapk doctor --profile device-only` 仅读设备信息，即使加 `--fix` 也不修复；本机 adb 服务可能启停。通过不代表采集条件满足。 |
 | 设备体检 | `fxapk doctor --no-fix` 只检查；`fxapk doctor` **会动手修**（装 frida-server / CA） |
 | 环境自检（`--offline` / `--no-probe` 跳过出网与 adb 设备探测，仅查本机路径与静态元数据；已安装 `rea`/`ebpf` 默认启用，可用 `--disable-rea`/`--disable-ebpf` 或 `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1` 显式关闭） | `fxapk selfcheck --offline`（默认 `--online --probe`） |
@@ -161,6 +161,7 @@
   OkHttp 不再次执行请求正文的 `writeTo()`，正文标为 `not_read_non_interference`；
   SQLCipher 只观察路径与密钥，不在应用连接上执行导出 SQL，标为
   `not_attempted_non_interference`。因此未读正文、未导出库不是阴性结果或导出失败。
+- `capture` 与 `auto` 支持 `--tls-backend auto|frida|ecapture`：在 ARM64 Root 真机已部署 `/data/local/tmp/ecapture` 或主机配置 `FXAPK_ECAPTURE_BIN` 时，可用内核级零 Frida 注入方式捕获 TLS 1.2/1.3 与 QUIC 流量（自动探测应用内嵌 `libflutter.so`/`libcronet.so` 并做严格路径校验，未展开 `.so` 时自动回退系统 SSL 库），收尾原子拉回 `ecapture.pcapng` 并提取 `pcapng` DSB（`TLSK`）密钥追加至 `out/tls.keys`，经 `tshark` 解密 HTTP/1.1、HTTP/2 与 HTTP/3（旧版 `tshark` 自动回退 `http/http2`）产出 `source="runtime-tls-decrypted"` 端点；`doctor` 中 eCapture 为可选信息项，不影响整体通过判定。
 - 探针安装、触发、丢弃和截断分别记录；Java bridge 就绪不等于各 hook 安装成功。内置与独立 Frida 脚本同时兼容 Frida 16/17（保留 Frida 16 内置 `Java`、Frida 17 缺 bridge 时安全降级不死锁，`doctor` 同时核对主机 CLI 与 Python `frida` 跨 16/17 主版本失配并报告 `java_bridge` 状态）。
   缺少回执保持 unknown，未触发或未找到 API 不等于反检测，也不证明不存在相应行为。
 - `probe-leads` 回灌保存原始日志字节哈希、解码文本哈希、行号及 codepoint 坐标；
@@ -279,7 +280,7 @@ closure 的 origin 层若带 `candidate_review`，未绑定报告内核验证据
 ## 解析预算
 
 DEX 解码预算复用既有数量、字符数和快照容量边界；这些边界本身不提供解析进程隔离，
-隔离通过以下环境变量单独启用。
+隔离通过以下环境变量单独启用。加载主 DEX、脱壳额外 DEX 与 Split Bundle DEX 时同步执行有界纯标准库静态字符串反混淆（覆盖 StringFog `byte[]`/`byte[]` XOR、静态密钥、Base64+XOR 及内联 `fill-array-data` 字节数组 XOR，单 APK 硬预算 250ms / 4096 方法 / 2048 条），恢复记录以标准 `DexStringRecord` 并入既有 `meta.dex_decode_visibility` 计数，不新增顶层 `meta` 键。
 
 可选解析器进程限制通过环境变量启用：必须同时设置 `FXAPK_PARSER_TIMEOUT_SEC` 与
 `FXAPK_PARSER_MEMORY_MB`；`FXAPK_PARSER_OUTPUT_MB` 可选，未设置时 IPC 输出上限为 64 MiB。

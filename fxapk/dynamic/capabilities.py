@@ -28,6 +28,7 @@ CAP_MITMPROXY = "mitmproxy"        # 主机侧 mitmproxy/mitmdump 可用
 CAP_CA_TRUSTED = "ca_trusted"      # mitm CA 已装进设备系统信任库
 CAP_TSHARK = "tshark"              # 主机侧 tshark 可用（keylog 深度解密）
 CAP_TLS_KEYS = "tls_keys"          # 抓包产出了 NSS TLS Key Log
+CAP_ECAPTURE = "ecapture"          # 设备侧内核级零注入 TLS/QUIC 捕获（ARM64 Root）
 
 #: 离线 eBPF 事件回灌标记（仅限离线已授权/合成产物，绝非实时设备抓包或明文能力）。
 CAP_OFFLINE_EBPF_INGEST = "offline_ebpf_ingest"
@@ -56,6 +57,9 @@ CAPTURE_MODES: tuple[str, ...] = ("floor-only", "both", "mitm-only", "no-proxy")
 #: 支持的行为修改 shim 档位（单一事实源，cli.py capture/auto --antidetect 与 capture.py 共用）。
 ANTIDETECT_MODES: tuple[str, ...] = ("off", "java", "native", "both")
 
+#: 支持的 TLS/QUIC 明文抓取后端（单一事实源，cli.py capture/auto --tls-backend 与 capture.py 共用）。
+TLS_BACKENDS: tuple[str, ...] = ("auto", "frida", "ecapture")
+
 #: 每种模式的**底座能力**——全满足即该模式能产出核心产物（floor.pcap / 代理明文流）。
 #: ★both 的底座 = floor（mitm 是增强）：缺 mitm/CA 时 both 自动等效降级为 floor-only，仍抓 pcap。
 #: ★no-proxy 底座 = floor（同 floor-only），但它**允许 frida**（capture 里 use_frida=True）→ 明文阶梯可达
@@ -76,6 +80,7 @@ _BOTH_ENHANCEMENT: frozenset[str] = frozenset({CAP_MITMPROXY, CAP_CA_TRUSTED})
 #: （它给的是"接入节点 IP:port"而非应用层明文）。对应明文路线文档的 both→keylog→SSL hook→Cipher hook。
 PLAINTEXT_LADDER: tuple[tuple[str, frozenset[str]], ...] = (
     ("mitm", frozenset({CAP_MITMPROXY, CAP_CA_TRUSTED})),          # 代理明文：CA 受信 + 无 pinning
+    ("ecapture_tls", frozenset({CAP_ROOT_CAPTURE, CAP_ECAPTURE, CAP_TSHARK})),  # 内核零注入 TLS/QUIC + tshark
     ("tls_keylog", frozenset({CAP_FRIDA, CAP_TSHARK})),            # keylog 探针 + tshark 离线解密
     ("ssl_hook", frozenset({CAP_FRIDA})),                         # SSL_read/write 明文边界 hook
     ("cipher_hook", frozenset({CAP_FRIDA})),                       # App 层 Cipher/codec hook

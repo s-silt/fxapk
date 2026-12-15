@@ -41,9 +41,9 @@ _HTTP_FIELDS = (
     "tcp.dstport",
 )
 
-#: P2 解密路径字段：HTTP/1.1 与 HTTP/2 成对（涉诈 App 常走 OkHttp/Cronet 的 h2）。列序即 TSV 列序；
-#: 解析时按对合并（http.* 空则取 http2.* 对应伪头）。h2 伪头在 tshark 里去掉冒号：:authority→authority 等。
-_DECRYPT_FIELDS = (
+#: P2 解密路径字段：HTTP/1.1 + HTTP/2（10 列基线）与 HTTP/3 + UDP（15 列扩展）。
+#: 保持前 10 列与既有契约逐列一致，解析时同时兼容 10 列（旧版 tshark 回退）与 15 列（现代 HTTP/3）。
+_DECRYPT_FIELDS_H12 = (
     "http.host",                # 0  HTTP/1.1 Host
     "http2.headers.authority",  # 1  HTTP/2 :authority
     "http.request.method",      # 2
@@ -54,6 +54,13 @@ _DECRYPT_FIELDS = (
     "http2.headers.user_agent", # 7
     "ip.dst",                   # 8
     "tcp.dstport",              # 9
+)
+_DECRYPT_FIELDS = _DECRYPT_FIELDS_H12 + (
+    "http3.headers.authority",  # 10 HTTP/3 :authority
+    "http3.headers.method",     # 11 HTTP/3 :method
+    "http3.headers.path",       # 12 HTTP/3 :path
+    "http3.headers.user_agent", # 13 HTTP/3 user-agent
+    "udp.dstport",              # 14 QUIC/UDP dstport
 )
 
 #: NSS Key Log 行标签（RFC-ish 事实标准；用于校验 tls.keys 确是 keylog 而非任意文件）。
@@ -182,12 +189,18 @@ def _looks_like_keylog(keylog_path: Path) -> bool:
     return False
 
 
-_DECRYPT_FILTER = "http.request or http2.headers.method"
+_DECRYPT_FILTER_H12 = "http.request or http2.headers.method"
+_DECRYPT_FILTER = "http.request or http2.headers.method or http3.headers.method"
 
-#: 凭据抽取 display filter：只取带 Authorization/Cookie（登录态/token）的解密请求。
-_CRED_FILTER = "http.authorization or http.cookie or http2.headers.authorization or http2.headers.cookie"
-#: 凭据字段：url host + method + uri（h1/h2 成对）+ Authorization/Cookie（h1/h2 成对）。列序即 TSV 列序。
-_CRED_FIELDS = (
+#: 凭据抽取 display filter：只取带 Authorization/Cookie（登录态/token）的解密请求（含 HTTP/3）。
+_CRED_FILTER_H12 = "http.authorization or http.cookie or http2.headers.authorization or http2.headers.cookie"
+_CRED_FILTER = (
+    "http.authorization or http.cookie "
+    "or http2.headers.authorization or http2.headers.cookie "
+    "or http3.headers.authorization or http3.headers.cookie"
+)
+#: 凭据字段：前 10 列为 h1/h2（向后兼容），后 5 列扩展 HTTP/3。列序即 TSV 列序。
+_CRED_FIELDS_H12 = (
     "http.host",                    # 0
     "http2.headers.authority",      # 1
     "http.request.method",          # 2
@@ -199,12 +212,26 @@ _CRED_FIELDS = (
     "http.cookie",                  # 8
     "http2.headers.cookie",         # 9
 )
+_CRED_FIELDS = _CRED_FIELDS_H12 + (
+    "http3.headers.authority",      # 10
+    "http3.headers.method",         # 11
+    "http3.headers.path",           # 12
+    "http3.headers.authorization",  # 13
+    "http3.headers.cookie",         # 14
+)
 
 
 def _run_tshark_decrypt(
-    pcap_path: str, keylog_path: str, display_filter: str, fields: tuple[str, ...], timeout: float
+    pcap_path: str,
+    keylog_path: str,
+    display_filter: str,
+    fields: tuple[str, ...],
+    timeout: float,
+    *,
+    fallback_filter: str | None = None,
+    fallback_fields: tuple[str, ...] | None = None,
 ) -> str | None:
-    """keylog 门控 + tls/ssl 回退，用指定 ``display_filter``/``fields`` 解密抽取 → TSV 文本 or None（绝不抛）。
+    """keylog 门控 + http3→http/http2 与 tls→ssl 回退，用指定 filter/fields 解密抽取 → TSV 或 None。
 
     keylog 校验：文件存在、非空、且确含 NSS 标签才放行（门控：无密钥不动 TLS）。内存/超时/截断防护见 _run_decrypt_once。
     """
@@ -219,14 +246,25 @@ def _run_tshark_decrypt(
         return None
     # ★-o pref 值用正斜杠：tshark 在 Windows 上对反斜杠的 pref 值可能解析异常（-r 是普通文件参数、反斜杠无碍）。
     keylog_arg = kp.as_posix()
-    # 先试 tls.keylog_file（Wireshark 3.0+）；旧版（<3.0，协议名还是 ssl，tls.keylog_file 为未知 pref →
-    # 非零退出且空产出）回退试 ssl.keylog_file。不与 tls 并传，避免现代 Wireshark 因未知 ssl 别名破功。
+    # 先试 tls.keylog_file + 完整 filter（含 http3）；若旧版 tshark 不认 http3 filter（非零退出且空产出），
+    # 优雅降级为 http/http2；仍非零且空产出再回退试 ssl.keylog_file（Wireshark <3.0）。
     rc, raw = _run_decrypt_once(bin_, pcap_path, "tls.keylog_file", keylog_arg, timeout, display_filter, fields)
     if rc is None:
         return None  # 超时/子进程失败 → 降级为空
+    if rc != 0 and not raw and fallback_filter and fallback_fields:
+        logger.warning("[tshark] 含 http3 解密过滤器非零且空产出，回退试 http/http2（疑似旧版 tshark）")
+        rc_h12, raw_h12 = _run_decrypt_once(
+            bin_, pcap_path, "tls.keylog_file", keylog_arg, timeout, fallback_filter, fallback_fields,
+        )
+        if rc_h12 is None:
+            return None
+        if rc_h12 == 0 or raw_h12:
+            rc, raw = rc_h12, raw_h12
     if rc != 0 and not raw:
         logger.warning("[tshark] tls.keylog_file 非零且空产出，回退试 ssl.keylog_file（疑似 Wireshark <3.0）")
-        rc2, raw2 = _run_decrypt_once(bin_, pcap_path, "ssl.keylog_file", keylog_arg, timeout, display_filter, fields)
+        fb_filter = fallback_filter or display_filter
+        fb_fields = fallback_fields or fields
+        rc2, raw2 = _run_decrypt_once(bin_, pcap_path, "ssl.keylog_file", keylog_arg, timeout, fb_filter, fb_fields)
         if rc2 is not None and raw2:
             rc, raw = rc2, raw2
     if rc != 0:
@@ -238,13 +276,19 @@ def _run_tshark_decrypt(
 
 
 def run_tshark_decrypt(pcap_path: str, keylog_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | None:
-    """用 NSS Key Log 解密 pcap 的 TLS，抽解密后 HTTP/1.1+HTTP/2 请求（端点）→ TSV。缺/无效/超时/出错 → None。"""
-    return _run_tshark_decrypt(pcap_path, keylog_path, _DECRYPT_FILTER, _DECRYPT_FIELDS, timeout)
+    """用 NSS Key Log 解密 pcap 的 TLS/QUIC，抽解密后 HTTP/1.1+HTTP/2+HTTP/3 请求 → TSV。"""
+    return _run_tshark_decrypt(
+        pcap_path, keylog_path, _DECRYPT_FILTER, _DECRYPT_FIELDS, timeout,
+        fallback_filter=_DECRYPT_FILTER_H12, fallback_fields=_DECRYPT_FIELDS_H12,
+    )
 
 
 def run_tshark_decrypt_creds(pcap_path: str, keylog_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | None:
-    """用 NSS Key Log 解密抽带 Authorization/Cookie（登录态/token）的 HTTP 请求 → TSV。缺/无效/超时/出错 → None。"""
-    return _run_tshark_decrypt(pcap_path, keylog_path, _CRED_FILTER, _CRED_FIELDS, timeout)
+    """用 NSS Key Log 解密抽带 Authorization/Cookie 的 HTTP/1.1+HTTP/2+HTTP/3 请求 → TSV。"""
+    return _run_tshark_decrypt(
+        pcap_path, keylog_path, _CRED_FILTER, _CRED_FIELDS, timeout,
+        fallback_filter=_CRED_FILTER_H12, fallback_fields=_CRED_FIELDS_H12,
+    )
 
 
 def _run_decrypt_once(
@@ -284,27 +328,31 @@ def _col(cols: list[str], i: int) -> str:
 
 
 def parse_decrypted_fields(text: str) -> list[HttpRequest]:
-    """解析解密 TSV（列序见 _DECRYPT_FIELDS；http.* 与 http2.* 成对，http.* 空则取 h2 伪头）→ HttpRequest 列表。绝不抛。"""
+    """解析解密 TSV（兼容 15 列 H1+H2+H3 与 10 列 H1+H2）→ HttpRequest 列表。绝不抛。"""
     out: list[HttpRequest] = []
     if not isinstance(text, str):
         return out
-    n = len(_DECRYPT_FIELDS)
+    n_h3 = len(_DECRYPT_FIELDS)
+    n_h12 = len(_DECRYPT_FIELDS_H12)
     for line in text.splitlines():
         if len(out) >= _MAX_REQUESTS:
             break
         if not line.strip():
             continue
         cols = line.split("\t")
-        host = _col(cols, 0) or _col(cols, 1)  # HTTP/1.1 Host || HTTP/2 :authority
+        is_h3 = len(cols) == n_h3
+        is_h12 = len(cols) == n_h12
+        host = _col(cols, 0) or _col(cols, 1) or (_col(cols, 10) if is_h3 else "")
         if not host:  # 无 host/authority → 非请求或未解出 → 跳过
             continue
-        method = _col(cols, 2) or _col(cols, 3)
+        method = _col(cols, 2) or _col(cols, 3) or (_col(cols, 11) if is_h3 else "")
         # tab 溢出防护同明文路径：列数≠预期时只信最左的 host/method（主机名/方法名不含 tab），其余置空。
         uri = ua = dst_ip = dst_port = ""
-        if len(cols) == n:
-            uri = _col(cols, 4) or _col(cols, 5)
-            ua = _col(cols, 6) or _col(cols, 7)
-            dst_ip, dst_port = _col(cols, 8), _col(cols, 9)
+        if is_h3 or is_h12:
+            uri = _col(cols, 4) or _col(cols, 5) or (_col(cols, 12) if is_h3 else "")
+            ua = _col(cols, 6) or _col(cols, 7) or (_col(cols, 13) if is_h3 else "")
+            dst_ip = _col(cols, 8)
+            dst_port = _col(cols, 9) or (_col(cols, 14) if is_h3 else "")
             try:
                 ipaddress.ip_address(dst_ip)
             except ValueError:
@@ -324,7 +372,7 @@ def extract_decrypted_http(pcap_path: str, keylog_path: str) -> list[HttpRequest
 
 
 def parse_decrypted_credentials(text: str) -> list[dict[str, Any]]:
-    """解析凭据 TSV（列序见 _CRED_FIELDS）→ **未脱敏**的 raw credential payload 列表（source=tls-decrypted）。绝不抛。
+    """解析凭据 TSV（兼容 15 列 H1+H2+H3 与 10 列 H1+H2）→ **未脱敏** raw credential payload 列表。绝不抛。
 
     ★脱敏不在此做（本模块不依赖 cryptohook）：caller（capture）须对每条 payload 调
     ``cryptohook.normalize_credential_event`` 脱敏后再落库/落报告，绝不把明文 token 写进 runtime_report.json。
@@ -333,21 +381,26 @@ def parse_decrypted_credentials(text: str) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if not isinstance(text, str):
         return out
-    n = len(_CRED_FIELDS)
+    n_h3 = len(_CRED_FIELDS)
+    n_h12 = len(_CRED_FIELDS_H12)
     for line in text.splitlines():
         if len(out) >= _MAX_REQUESTS:
             break
         if not line.strip():
             continue
         cols = line.split("\t")
-        host = _col(cols, 0) or _col(cols, 1)
-        if not host or len(cols) != n:  # 无 host / 列数≠预期（tab 溢出，凭据头值不可信）→ 丢弃
+        is_h3 = len(cols) == n_h3
+        is_h12 = len(cols) == n_h12
+        if not (is_h3 or is_h12):  # 列数≠预期（tab 溢出，凭据头值不可信）→ 丢弃
             continue
-        method = _col(cols, 2) or _col(cols, 3)
-        uri = _col(cols, 4) or _col(cols, 5)
+        host = _col(cols, 0) or _col(cols, 1) or (_col(cols, 10) if is_h3 else "")
+        if not host:
+            continue
+        method = _col(cols, 2) or _col(cols, 3) or (_col(cols, 11) if is_h3 else "")
+        uri = _col(cols, 4) or _col(cols, 5) or (_col(cols, 12) if is_h3 else "")
         headers: dict[str, str] = {}
-        authz = _col(cols, 6) or _col(cols, 7)
-        cookie = _col(cols, 8) or _col(cols, 9)
+        authz = _col(cols, 6) or _col(cols, 7) or (_col(cols, 13) if is_h3 else "")
+        cookie = _col(cols, 8) or _col(cols, 9) or (_col(cols, 14) if is_h3 else "")
         if authz:
             headers["Authorization"] = authz
         if cookie:

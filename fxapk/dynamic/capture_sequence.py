@@ -78,6 +78,7 @@ def run_rounds(package: str, *, report: Any, unpacked: bool, out_dir: str,
                before_round: Callable[[str], object] | None = None,
                during_round: Callable[..., object] | None = None,
                web_observer_factory: Callable[[int, str, Path], Any] | None = None,
+               tls_backend: str = "auto",
                ) -> list[dict[str, Any]]:
     """Keep separate outputs and failures; completion is not evidence completeness."""
     if isinstance(duration, bool) or not isinstance(duration, int) or duration < 1:
@@ -124,6 +125,8 @@ def run_rounds(package: str, *, report: Any, unpacked: bool, out_dir: str,
                     kwargs["interaction"] = interaction_callback
                 if web_observer_factory is not None:
                     kwargs["web_observer"] = web_observer_factory(number, name, out)
+                if tls_backend != "auto":
+                    kwargs["tls_backend"] = tls_backend
                 result = runner(
                     package, out=str(out), duration=seconds, serial=serial, report=report,
                     mode=mode, pass_tag=f"round{number}", **kwargs,

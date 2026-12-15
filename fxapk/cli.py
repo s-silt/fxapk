@@ -1363,6 +1363,11 @@ def capture(
         "--antidetect",
         help="行为修改 shim 档位：off（默认，不改样本行为）| java（Java shim）| native（内置 Native shim）| both（Native + Java shim）。",
     ),
+    tls_backend: str = typer.Option(
+        "auto",
+        "--tls-backend",
+        help="TLS/QUIC 明文捕获后端：auto（默认，ARM64 Root 设备可用时自动启用 eCapture）| frida（仅 Frida）| ecapture（零 Frida 注入内核级 eCapture）。",
+    ),
     android_ui: bool = typer.Option(
         True,
         "--android-ui/--no-android-ui",
@@ -1386,7 +1391,7 @@ def capture(
             typer.echo("该功能未安装：fxapk.dynamic.capture 不可用（动态抓包模块尚未就绪）。")
             raise typer.Exit(code=1) from None
 
-        from fxapk.dynamic.capabilities import ANTIDETECT_MODES, CAPTURE_MODES
+        from fxapk.dynamic.capabilities import ANTIDETECT_MODES, CAPTURE_MODES, TLS_BACKENDS
 
         if mode not in CAPTURE_MODES:
             typer.echo(f"--mode 取值非法：{mode!r}（可选 {' / '.join(CAPTURE_MODES)}）")
@@ -1396,6 +1401,11 @@ def capture(
                 f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}）"
             )
             raise typer.Exit(code=2)
+        if tls_backend not in TLS_BACKENDS:
+            typer.echo(
+                f"--tls-backend 取值非法：{tls_backend!r}（可选 {' / '.join(TLS_BACKENDS)}）"
+            )
+            raise typer.Exit(code=2)
         from fxapk.core.evidence_archive import ArchiveError
         from fxapk.core.evidence_output import EvidenceOutput
 
@@ -1403,11 +1413,19 @@ def capture(
         try:
             with EvidenceOutput(directory, archive_out, lambda event: typer.echo(json.dumps(event), err=True),
                                 compression=archive_compression.value) as destination:
-                result = _capture.run(
-                    package, out=str(destination.path), duration=duration, serial=serial,
-                    mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
-                    android_ui=android_ui,
-                )
+                if tls_backend != "auto":
+                    result = _capture.run(
+                        package, out=str(destination.path), duration=duration, serial=serial,
+                        mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
+                        tls_backend=tls_backend,
+                        android_ui=android_ui,
+                    )
+                else:
+                    result = _capture.run(
+                        package, out=str(destination.path), duration=duration, serial=serial,
+                        mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
+                        android_ui=android_ui,
+                    )
             if archive_out:
                 result = destination.display(result)
                 typer.echo(json.dumps({"archive": str(archive_out), "storage": destination.storage}))
@@ -1514,6 +1532,11 @@ def auto(
         "--antidetect",
         help="旁路轮的行为修改 shim 档位：off（默认；已 root 设备按 --auto-bypass 自动选 both）| java | native | both。",
     ),
+    tls_backend: str = typer.Option(
+        "auto",
+        "--tls-backend",
+        help="TLS/QUIC 明文捕获后端：auto（默认，ARM64 Root 设备可用时自动启用 eCapture）| frida（仅 Frida）| ecapture（零 Frida 注入内核级 eCapture）。",
+    ),
     auto_bypass: bool = typer.Option(
         True,
         "--auto-bypass/--no-auto-bypass",
@@ -1599,11 +1622,16 @@ def auto(
                 raise AutoCancelled("confirm_refused")
             return True
 
-        from fxapk.dynamic.capabilities import ANTIDETECT_MODES
+        from fxapk.dynamic.capabilities import ANTIDETECT_MODES, TLS_BACKENDS
 
         if antidetect not in ANTIDETECT_MODES:
             typer.echo(
                 f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}）"
+            )
+            raise typer.Exit(code=2)
+        if tls_backend not in TLS_BACKENDS:
+            typer.echo(
+                f"--tls-backend 取值非法：{tls_backend!r}（可选 {' / '.join(TLS_BACKENDS)}）"
             )
             raise typer.Exit(code=2)
         antidetect_source = (
@@ -1617,27 +1645,51 @@ def auto(
             effective_auto_bypass = False
         out = _resolve_out(out, apk)  # 未给 --out → 默认落到 APK 同目录下的 out/
         typer.echo(f"===== 一键全自动：{apk} =====")
-        result = _auto.run(
-            str(apk),
-            out_dir=out,
-            online=online,
-            auto_fix=auto_fix,
-            capture_duration=duration,
-            three_rounds=three_rounds,
-            formats=formats,
-            mode=mode,
-            deep_enrich=deep_enrich,
-            repackage=repackage,
-            strict_case=strict_case,
-            on_progress=lambda m: typer.echo(f"... {m}"),
-            confirm=_confirm,
-            allow_behavior_modification=allow_behavior_modification,
-            antidetect=antidetect,
-            auto_bypass=effective_auto_bypass,
-            strict_unmodified_closure=strict_unmodified_closure,
-            android_ui=android_ui,
-            web_supplement=web_supplement,
-        )
+        if tls_backend != "auto":
+            result = _auto.run(
+                str(apk),
+                out_dir=out,
+                online=online,
+                auto_fix=auto_fix,
+                capture_duration=duration,
+                three_rounds=three_rounds,
+                formats=formats,
+                mode=mode,
+                deep_enrich=deep_enrich,
+                repackage=repackage,
+                strict_case=strict_case,
+                on_progress=lambda m: typer.echo(f"... {m}"),
+                confirm=_confirm,
+                allow_behavior_modification=allow_behavior_modification,
+                antidetect=antidetect,
+                tls_backend=tls_backend,
+                auto_bypass=effective_auto_bypass,
+                strict_unmodified_closure=strict_unmodified_closure,
+                android_ui=android_ui,
+                web_supplement=web_supplement,
+            )
+        else:
+            result = _auto.run(
+                str(apk),
+                out_dir=out,
+                online=online,
+                auto_fix=auto_fix,
+                capture_duration=duration,
+                three_rounds=three_rounds,
+                formats=formats,
+                mode=mode,
+                deep_enrich=deep_enrich,
+                repackage=repackage,
+                strict_case=strict_case,
+                on_progress=lambda m: typer.echo(f"... {m}"),
+                confirm=_confirm,
+                allow_behavior_modification=allow_behavior_modification,
+                antidetect=antidetect,
+                auto_bypass=effective_auto_bypass,
+                strict_unmodified_closure=strict_unmodified_closure,
+                android_ui=android_ui,
+                web_supplement=web_supplement,
+            )
         if isinstance(result, dict) and result.get("status") == "cancelled":
             _print_auto_result(result)
             if result.get("cancel_reason") == "closure_interrupted":

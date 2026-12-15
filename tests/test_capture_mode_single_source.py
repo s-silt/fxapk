@@ -20,6 +20,7 @@ _GUARDED_FILES = ("fxapk/cli.py", "fxapk/dynamic/capture.py")
 _GUARDED_SETS = (
     frozenset(capabilities.CAPTURE_MODES),
     frozenset(capabilities.ANTIDETECT_MODES),
+    frozenset(capabilities.TLS_BACKENDS),
 )
 
 
@@ -37,6 +38,7 @@ def _literal_string_collections(source: str) -> list[tuple[int, frozenset[str]]]
 def test_capture_runtime_uses_capabilities_constants() -> None:
     assert capture._CAPTURE_MODES == frozenset(capabilities.CAPTURE_MODES)
     assert capture._ANTIDETECT_MODES == frozenset(capabilities.ANTIDETECT_MODES)
+    assert capture._TLS_BACKENDS == frozenset(capabilities.TLS_BACKENDS)
 
 
 @pytest.mark.parametrize("rel_path", _GUARDED_FILES)
@@ -55,7 +57,11 @@ def test_no_hardcoded_copy_of_mode_sets(rel_path: str) -> None:
 
 def test_scanner_detects_hardcoded_copy() -> None:
     """扫描器自检：手写副本必须被认出来，否则上一条测试会假绿。"""
-    src = 'if antidetect not in ("off", "java", "native", "both"):\n    pass\nX = {"both", "floor-only", "mitm-only", "no-proxy"}\n'
+    src = (
+        'if antidetect not in ("off", "java", "native", "both"):\n    pass\n'
+        'X = {"both", "floor-only", "mitm-only", "no-proxy"}\n'
+        'Y = ("auto", "frida", "ecapture")\n'
+    )
     hits = {values for _, values in _literal_string_collections(src)}
     assert set(_GUARDED_SETS) <= hits
 
