@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Mapping
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,34 @@ def norm_component(value: object) -> str:
 _norm = norm_component
 
 
+def norm_restore_value(category: object, value: object) -> str:
+    """按类别归一化墓碑 ``value``：``REMOTE_CONFIG`` 仅小写 scheme/host 并保留 path/query 大小写。"""
+    if _norm(category) != "remote_config":
+        return _norm(value)
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        if not scheme or "@" in parsed.netloc:
+            return raw
+        host = (parsed.hostname or "").rstrip(".").lower()
+        port = parsed.port
+    except ValueError:
+        return raw
+    if not host:
+        return raw
+    if (scheme in ("http", "ws") and port == 80) or (scheme in ("https", "wss") and port == 443):
+        port = None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{netloc}{path}{query}"
+
+
 def is_revocable_source(source: object) -> bool:
     """Whether a downgrade source may be lifted by an analyst credential."""
     normalized = _norm(source)
@@ -78,11 +107,14 @@ def restore_index(meta: Mapping[str, Any] | None) -> set[tuple[str, str, str]]:
     for item in raw:
         if not isinstance(item, Mapping):
             continue
-        if any(not _norm(item.get(k)) for k in _REQUIRED):
+        cat = _norm(item.get("category"))
+        val = norm_restore_value(cat, item.get("value"))
+        src = _norm(item.get("source"))
+        if not (cat and val and src):
             continue
-        if not is_revocable_source(item.get("source")):
+        if not is_revocable_source(src):
             continue
-        out.add((_norm(item.get("category")), _norm(item.get("value")), _norm(item.get("source"))))
+        out.add((cat, val, src))
     return out
 
 
@@ -92,7 +124,7 @@ def is_restored(
     """这条 ``(类别, 值, 抑制来源)`` 是否已被人工放行过。"""
     if not index:
         return False
-    return (_norm(category), _norm(value), _norm(source)) in index
+    return (_norm(category), norm_restore_value(category, value), _norm(source)) in index
 
 
 def normalize_downgrades(raw: object) -> dict[str, str]:
@@ -127,7 +159,8 @@ def restored_sources_for(lead: Mapping[str, Any], index: set[tuple[str, str, str
     """
     if not index:
         return set()
-    category, value = norm_component(lead.get("category")), norm_component(lead.get("value"))
+    raw_cat = lead.get("category")
+    category, value = norm_component(raw_cat), norm_restore_value(raw_cat, lead.get("value"))
     return {source for (cat, val, source) in index if cat == category and val == value}
 
 
@@ -196,7 +229,7 @@ def record_restore(
     if not isinstance(entries, list):
         entries = []
         meta[MANUAL_RESTORES_KEY] = entries
-    key = (_norm(category), _norm(value), _norm(source))
+    key = (_norm(category), norm_restore_value(category, value), _norm(source))
     record = {
         "category": category,
         "value": value,
@@ -209,7 +242,8 @@ def record_restore(
     for i, item in enumerate(entries):
         if not isinstance(item, Mapping):
             continue
-        if (_norm(item.get("category")), _norm(item.get("value")), _norm(item.get("source"))) == key:
+        item_cat = item.get("category")
+        if (_norm(item_cat), norm_restore_value(item_cat, item.get("value")), _norm(item.get("source"))) == key:
             entries[i] = record
             return record
     entries.append(record)
@@ -221,6 +255,7 @@ __all__ = [
     "NON_REVOCABLE_RESTORE_SOURCES",
     "is_restored",
     "is_revocable_source",
+    "norm_restore_value",
     "record_restore",
     "restore_index",
     "restored_sources_for",

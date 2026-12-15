@@ -157,6 +157,7 @@ _ALLOWED_DECODE_GAPS = frozenset(
         "doh_truncated",
         "doh_no_txt_question",
         "doh_no_txt_answer",
+        "doh_malformed_question",
         "doh_malformed_answer",
         "doh_invalid_txt",
         "doh_nested_envelope",

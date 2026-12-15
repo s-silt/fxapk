@@ -1151,3 +1151,76 @@ def test_cli_restore_rollback_notice_failure_keeps_original_exception(
     assert res.exit_code == 130, res.output
     assert not isinstance(res.exception, OSError)
     assert report.read_bytes() == report_before
+
+
+def test_remote_config_restore_preserves_path_and_query_case() -> None:
+    from fxapk.core.models import _is_restored_triplet
+    from fxapk.core.restore import norm_restore_value, restored_sources_for
+
+    orig = "https://cdn.example.test/Config.json?q=Abc"
+    same_host_case = "HTTPS://CDN.example.test.:443/Config.json?q=Abc"
+    diff_case = "https://cdn.example.test/config.json?q=abc"
+    meta: dict = dict(_REPACK_META)
+
+    record_restore(
+        meta,
+        category=LeadCategory.REMOTE_CONFIG.value,
+        value=orig,
+        source=DOWNGRADE_REPACK_IDENTITY,
+        note="first",
+        at="2026-08-01T10:00:00+08:00",
+        prior_advice=infra.ADVICE_REVIEW,
+        new_advice=infra.ADVICE_INVESTIGATE,
+    )
+    # Same host/scheme/default-port updates in place
+    record_restore(
+        meta,
+        category="remote_config",
+        value=same_host_case,
+        source=DOWNGRADE_REPACK_IDENTITY,
+        note="updated",
+        at="2026-08-01T11:00:00+08:00",
+        prior_advice=infra.ADVICE_REVIEW,
+        new_advice=infra.ADVICE_INVESTIGATE,
+    )
+    assert len(meta[MANUAL_RESTORES_KEY]) == 1
+    assert meta[MANUAL_RESTORES_KEY][0]["note"] == "updated"
+
+    index = restore_index(meta)
+    assert is_restored(index, "REMOTE_CONFIG", same_host_case, DOWNGRADE_REPACK_IDENTITY)
+    assert _is_restored_triplet(index, "REMOTE_CONFIG", orig, DOWNGRADE_REPACK_IDENTITY)
+    assert not is_restored(index, "REMOTE_CONFIG", diff_case, DOWNGRADE_REPACK_IDENTITY)
+    assert not _is_restored_triplet(index, "REMOTE_CONFIG", diff_case, DOWNGRADE_REPACK_IDENTITY)
+    assert restored_sources_for({"category": "REMOTE_CONFIG", "value": same_host_case}, index) == {
+        DOWNGRADE_REPACK_IDENTITY
+    }
+    assert restored_sources_for({"category": "REMOTE_CONFIG", "value": diff_case}, index) == set()
+
+    # apply_repack_quarantine exempts matching case only, quarantining lowercased path/query
+    lead_match = Lead(
+        category=LeadCategory.REMOTE_CONFIG,
+        value=same_host_case,
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        where_to_request="CDN",
+        evidence_to_obtain=["KYC"],
+        source_refs=[Evidence(source="dex", location="dex-string[0]")],
+    )
+    lead_diff = Lead(
+        category=LeadCategory.REMOTE_CONFIG,
+        value=diff_case,
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        where_to_request="CDN",
+        evidence_to_obtain=["KYC"],
+        source_refs=[Evidence(source="dex", location="dex-string[1]")],
+    )
+    assert apply_repack_quarantine([lead_match, lead_diff], meta) == [diff_case]
+    assert lead_match.advice == infra.ADVICE_INVESTIGATE
+    assert lead_diff.advice == infra.ADVICE_REVIEW
+
+    # Malformed / userinfo / empty REMOTE_CONFIG values preserve raw case without raising
+    assert norm_restore_value("REMOTE_CONFIG", "  ") == ""
+    assert norm_restore_value("REMOTE_CONFIG", "https://U:P@Host.example.test/Path") == "https://U:P@Host.example.test/Path"
+    assert norm_restore_value("REMOTE_CONFIG", "https://host.example.test:badport/Path") == "https://host.example.test:badport/Path"
+    assert norm_restore_value("DOMAIN", "API.Example.TEST") == "api.example.test"

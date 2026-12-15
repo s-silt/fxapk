@@ -1654,3 +1654,104 @@ def test_codex_r5_chrome_url_scrub_nested_doh_unquoted_escapes_code_frontier_and
     q_vals = apply_repack_quarantine(rc_leads, q_meta, url_eps)
     assert time.monotonic() - t1 < 1.0
     assert len(q_vals) == 256
+
+
+def test_codex_r6_inline_json_doh_malformed_q_dir_ctx_boundary_adj_urls_and_alias_cache() -> None:
+    # 2) Base64 inside recognized inline cfg={...} rejected DoH JSON is NOT re-extracted as standalone token
+    decoy_b64 = base64.b64encode(json.dumps({"domains": ["decoy.example.test"]}).encode()).decode()
+    nx_doh_json = json.dumps(
+        {
+            "Status": 3,
+            "Question": [{"name": "x.example.test.", "type": 16}],
+            "Answer": [{"name": "x.example.test.", "type": 16, "data": f'"{decoy_b64}"'}],
+        }
+    )
+    html_inline_nx = f"<html><body><article><p>cfg={nx_doh_json}</p></article></body></html>".encode("utf-8")
+    r_inx = decode_config_blob(html_inline_nx)
+    assert r_inx.decoded is False
+    assert r_inx.domains == ()
+
+    unrelated_doh_json = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "want.example.test.", "type": 16}],
+            "Answer": [{"name": "other.example.test.", "type": 16, "data": f'"{decoy_b64}"'}],
+        }
+    )
+    html_inline_unrel = f"<html><body><article><p>cfg={unrelated_doh_json}</p></article></body></html>".encode("utf-8")
+    r_iun = decode_config_blob(html_inline_unrel)
+    assert r_iun.decoded is False
+    assert r_iun.domains == ()
+
+    # 3) Malformed Question in recognized DoH envelope returns doh_malformed_question (never generic JSON)
+    bad_q_obj = {
+        "Status": 3,
+        "Question": [{"name": "x.example.test.", "type": 16}, {}],
+        "Answer": [{"name": "y.example.test.", "type": 16, "data": '"decoy.example.test"'}],
+    }
+    r_bq = decode_config_blob(json.dumps(bad_q_obj).encode("utf-8"))
+    assert r_bq.decoded is False
+    assert r_bq.domains == ()
+    assert r_bq.rejection_reason == "doh_malformed_question"
+
+    # Nested malformed Question inside doh-txt is rejected as doh_nested_envelope
+    nested_bq = base64.b64encode(json.dumps(bad_q_obj).encode("utf-8")).decode("ascii")
+    outer_bq = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "outer.example.test.", "type": 16}],
+            "Answer": [{"name": "outer.example.test.", "type": 16, "data": f'"{nested_bq}"'}],
+        }
+    ).encode("utf-8")
+    r_nbq = decode_config_blob(outer_bq)
+    assert r_nbq.decoded is False
+    assert r_nbq.domains == ()
+    assert r_nbq.rejection_reason == "doh_nested_envelope"
+
+    # Generic non-DNS JSON without DNS shape keys still decodes normally
+    gen_q = json.dumps({"Status": 0, "Question": [{"text": "hi"}], "domains": ["ok.example.test"]}).encode("utf-8")
+    r_gq = decode_config_blob(gen_q)
+    assert r_gq.decoded is True
+    assert r_gq.domains == ("ok.example.test",)
+
+    # 4) _DIR_CTX_TXT_DOMAIN_RE requires complete owner boundary (no partial truncation on _invalid or >63-char label)
+    long_label = "b" * 70
+    dir_res = RemoteConfigAnalyzer().analyze(
+        FakeContext(
+            dex_strings=[
+                "InitialDirContext",
+                "TXT",
+                "dns:///_a.example.test_invalid",
+                f"dns:///sub.example.{long_label}",
+                "dns:///_ok.example.test",
+                "dns:///_dot.example.test.",
+            ]
+        )
+    )
+    dir_domains = {ep.value for ep in dir_res.endpoints if ep.kind == "domain"}
+    assert dir_domains == {"_ok.example.test", "_dot.example.test"}
+
+    # 5) Adjacent comma/semicolon URLs split before chrome host filtering; query commas preserved
+    html_adj1 = (
+        "<html><body><article><p>https://telegra.ph/help,https://api1.example.test</p></article></body></html>"  # leak-scan: allow synthetic Telegraph nested-block fixture
+    ).encode("utf-8")
+    html_adj2 = (
+        f"<html><body><article><p>https://api2.example.test/x?q=1,2;https://telegra.ph/view?r={decoy_b64}</p></article></body></html>"  # leak-scan: allow synthetic Telegraph nested-block fixture
+    ).encode("utf-8")
+    assert decode_config_blob(html_adj1).domains == ("api1.example.test",)
+    r_adj2 = decode_config_blob(html_adj2)
+    assert r_adj2.decoded is True
+    assert r_adj2.domains == ("api2.example.test",)
+
+    # 6) Repeated raw uppercase/fragment UniApp URL aliases do not exhaust url_inspections
+    alias_dex = (
+        ["Lio/dcloud/uniapp/App;"]
+        + ["https://GitHub.com/help"] * 2048
+        + ["https://Dup-Biz.Example.Test/cfg#frag"] * 20
+        + ["https://after-alias.example.test/api"]
+    )
+    alias_res = UniAppAnalyzer().analyze(_TrackingApkCtx(dex_strings=alias_dex))
+    alias_urls = {ep.value for ep in alias_res.endpoints if ep.kind == "url"}
+    assert "https://after-alias.example.test/api" in alias_urls
+    assert "https://dup-biz.example.test/cfg" in alias_urls
+    assert alias_res.meta.get("uniapp_budget_exhausted") is None

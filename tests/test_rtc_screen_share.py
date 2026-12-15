@@ -1176,3 +1176,22 @@ def test_codex_r5_whitespace_props_extra_turn_guard_empty_override_and_yaml() ->
         "webrtc_turn:yaml-ok.example.test=validuser:password1#tag",
         "webrtc_turn:jscmp.example.test=ju:jp",
     }
+
+
+def test_codex_r6_dex_explicit_ice_key_assignment_context() -> None:
+    ctx = FakeContext(
+        dex_strings=[
+            "ICE_SERVERS=turn:dex-ice.example.test:3478",
+            "app.coturn_host = turns:dex-coturn.example.test:5349\r\n",
+            "header\nrtc.relay=stun:dex-relay.example.test:3478;extra",
+            "{turn:js-brace.example.test}",
+            "ICE_SERVERS: turn:colon-dex.example.test:3478",
+            "FOO_BAR=turn:non-ice-key.example.test:3478",
+        ],
+        files={"assets/app.js": b"ICE_SERVERS=turn:js-file.example.test:3478\n"},
+    )
+    eps = {ep.value for ep in RtcScreenShareAnalyzer().analyze(ctx).endpoints}
+    assert {"dex-ice.example.test", "dex-coturn.example.test", "dex-relay.example.test"} <= eps
+    assert eps.isdisjoint(
+        {"js-brace.example.test", "colon-dex.example.test", "non-ice-key.example.test", "js-file.example.test"}
+    )

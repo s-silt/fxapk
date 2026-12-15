@@ -908,6 +908,9 @@ class UniAppAnalyzer(BaseAnalyzer):
         seen_dex_urls: dict[str, int] = {}
         seen_dropped_urls: set[str] = set()
         seen_noise_urls: set[str] = set()
+        raw_alias_map: dict[str, str] = {}
+        url_cache_cap = _MAX_DEX_URLS * 4
+        url_alias_cap = _MAX_DEX_URLS * 2
         dup_url_occurrences = 0
         url_inspections = 0
         raw_url_segments = 0
@@ -1000,21 +1003,22 @@ class UniAppAnalyzer(BaseAnalyzer):
                     cleaned = strip_url_tail(s[seg_start:t_end])
                     if not cleaned:
                         continue
-                    if cleaned in seen_dex_urls:
+                    target_url = raw_alias_map.get(cleaned, cleaned)
+                    if target_url in seen_dex_urls:
                         if (
-                            seen_dex_urls[cleaned] >= _MAX_DEX_URL_OCCURRENCES
+                            seen_dex_urls[target_url] >= _MAX_DEX_URL_OCCURRENCES
                             or dup_url_occurrences >= _MAX_DEX_URL_DUP_OCCURRENCES
                         ):
                             coverage["items_omitted"] += 1
                             continue
-                        seen_dex_urls[cleaned] += 1
+                        seen_dex_urls[target_url] += 1
                         dup_url_occurrences += 1
                         url_prov = dict(rec_prov)
                         url_prov.setdefault("extractor", "uniappx-dex-v1")
                         url_prov["dex_index"] = str(idx)
-                        _record_url(collector, cleaned, loc, url_prov, rec_loc)
+                        _record_url(collector, target_url, loc, url_prov, rec_loc)
                         continue
-                    if cleaned in seen_dropped_urls or cleaned in seen_noise_urls:
+                    if cleaned in seen_dropped_urls or target_url in seen_dropped_urls or cleaned in seen_noise_urls:
                         continue
                     if url_inspections >= _MAX_DEX_URL_INSPECTIONS:
                         url_budget_hit = True
@@ -1023,16 +1027,18 @@ class UniAppAnalyzer(BaseAnalyzer):
                         break
                     url_inspections += 1
                     if infra.is_xml_namespace_url(cleaned):
-                        if len(seen_noise_urls) < _MAX_DEX_URLS * 4:
+                        if len(seen_noise_urls) < url_cache_cap:
                             seen_noise_urls.add(cleaned)
                         continue
                     parsed = _sanitize_url(cleaned)
                     if parsed is None:
-                        if len(seen_noise_urls) < _MAX_DEX_URLS * 4:
+                        if len(seen_noise_urls) < url_cache_cap:
                             seen_noise_urls.add(cleaned)
                         continue
                     sanitized_url, _scheme, host = parsed
                     if sanitized_url in seen_dex_urls:
+                        if sanitized_url != cleaned and len(raw_alias_map) < url_alias_cap:
+                            raw_alias_map[cleaned] = sanitized_url
                         if (
                             seen_dex_urls[sanitized_url] >= _MAX_DEX_URL_OCCURRENCES
                             or dup_url_occurrences >= _MAX_DEX_URL_DUP_OCCURRENCES
@@ -1046,13 +1052,21 @@ class UniAppAnalyzer(BaseAnalyzer):
                         url_prov["dex_index"] = str(idx)
                         _record_url(collector, sanitized_url, loc, url_prov, rec_loc)
                         continue
-                    if sanitized_url in seen_dropped_urls or sanitized_url in seen_noise_urls:
+                    if sanitized_url in seen_dropped_urls:
+                        if len(seen_dropped_urls) < url_cache_cap:
+                            seen_dropped_urls.add(cleaned)
+                        continue
+                    if sanitized_url in seen_noise_urls:
+                        if len(seen_noise_urls) < url_cache_cap:
+                            seen_noise_urls.add(cleaned)
                         continue
                     is_unicloud_ep = _is_unicloud_host(host)
                     if not is_unicloud_ep:
                         if host == "localhost":
-                            if len(seen_noise_urls) < _MAX_DEX_URLS * 4:
+                            if len(seen_noise_urls) < url_cache_cap:
                                 seen_noise_urls.add(sanitized_url)
+                            if cleaned != sanitized_url and len(seen_noise_urls) < url_cache_cap:
+                                seen_noise_urls.add(cleaned)
                             continue
                         if infra.is_known_infra(host):
                             is_tenant = (
@@ -1063,15 +1077,21 @@ class UniAppAnalyzer(BaseAnalyzer):
                                 if discovery_rules is None:
                                     discovery_rules = DiscoveryRules.load()
                                 if classify_dead_drop_url(sanitized_url, discovery_rules) is None:
-                                    if len(seen_noise_urls) < _MAX_DEX_URLS * 4:
+                                    if len(seen_noise_urls) < url_cache_cap:
                                         seen_noise_urls.add(sanitized_url)
+                                    if cleaned != sanitized_url and len(seen_noise_urls) < url_cache_cap:
+                                        seen_noise_urls.add(cleaned)
                                     continue
                     if len(seen_dex_urls) >= _MAX_DEX_URLS:
-                        if len(seen_dropped_urls) < _MAX_DEX_URLS * 4:
+                        if len(seen_dropped_urls) < url_cache_cap:
                             seen_dropped_urls.add(sanitized_url)
+                        if cleaned != sanitized_url and len(seen_dropped_urls) < url_cache_cap:
+                            seen_dropped_urls.add(cleaned)
                         coverage["items_omitted"] += 1
                         continue
                     seen_dex_urls[sanitized_url] = 1
+                    if sanitized_url != cleaned and len(raw_alias_map) < url_alias_cap:
+                        raw_alias_map[cleaned] = sanitized_url
                     url_prov = dict(rec_prov)
                     url_prov.setdefault("extractor", "uniappx-dex-v1")
                     url_prov["dex_index"] = str(idx)

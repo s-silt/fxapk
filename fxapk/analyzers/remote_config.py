@@ -99,7 +99,7 @@ _RESOLVE_TXT_DOMAIN_RE = re.compile(
     rf"""\bresolveTxt\s*\(\s*['"]({_TXT_OWNER_LABEL_PAT}(?:\.{_TXT_OWNER_LABEL_PAT})+)['"]""",
 )
 _DIR_CTX_TXT_DOMAIN_RE = re.compile(
-    rf"""(?:getAttributes\s*\(\s*['"]|dns:///)({_TXT_OWNER_LABEL_PAT}(?:\.{_TXT_OWNER_LABEL_PAT})+)""",
+    rf"""(?:getAttributes\s*\(\s*['"]|dns:///)({_TXT_OWNER_LABEL_PAT}(?:\.{_TXT_OWNER_LABEL_PAT})+)\.?(?![A-Za-z0-9_.-])""",
 )
 _TXT_LITERAL_RE = re.compile(r"""['"]TXT['"]""")
 _DNS_QNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")

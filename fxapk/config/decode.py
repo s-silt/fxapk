@@ -1545,13 +1545,18 @@ def _is_plausible_hex_payload(tok: str, *, has_recipes: bool) -> bool:
 
 
 _HTML_CHROME_URL_RE = re.compile(r"""https?://[^\s<>"'`]+""", re.IGNORECASE)
+_HTML_URL_LIST_SPLIT_RE = re.compile(r"([,;])(?=https?://)", re.IGNORECASE)
 
 
 def _strip_chrome_hosts_from_text(text: str) -> str:
     def _clean_url(match: re.Match[str]) -> str:
-        span = match.group(0)
-        host = textutil.host_from_url(span)
-        return " " if _is_html_chrome_host(host) else span
+        parts = _HTML_URL_LIST_SPLIT_RE.split(match.group(0))
+        if len(parts) == 1:
+            return " " if _is_html_chrome_host(textutil.host_from_url(parts[0])) else parts[0]
+        return "".join(
+            part if idx % 2 == 1 else (" " if _is_html_chrome_host(textutil.host_from_url(part)) else part)
+            for idx, part in enumerate(parts)
+        )
 
     def _clean_domain(match: re.Match[str]) -> str:
         return " " if _is_html_chrome_host(match.group(1)) else match.group(0)
@@ -1641,17 +1646,18 @@ def _extract_html_payload_candidates(
             if not _json_structure_over_limit(candidate_json) and _is_json(candidate_json):
                 _add_candidate(candidate_json.encode("utf-8"))
                 plain_rem = (stripped[:brace_start] + " " + stripped[brace_end + 1 :]).strip()
-        if plain_rem:
-            plain_blocks.append(plain_rem)
+        if not plain_rem:
+            continue
+        plain_blocks.append(plain_rem)
 
         if inspected_tokens >= _MAX_HTML_REGEX_TOKENS:
             incomplete = True
             tracker.capped = True
             continue
-        if not tracker.reserve_work(2 * len(stripped)):
+        if not tracker.reserve_work(2 * len(plain_rem)):
             return encoded, None, True
         for pattern, is_b64 in ((_HTML_B64_TOKEN_RE, True), (_HTML_HEX_TOKEN_RE, False)):
-            for m in pattern.finditer(stripped):
+            for m in pattern.finditer(plain_rem):
                 if inspected_tokens >= _MAX_HTML_REGEX_TOKENS:
                     incomplete = True
                     tracker.capped = True
@@ -1821,6 +1827,9 @@ def _norm_dns_name(raw: str) -> str:
     return raw.strip().rstrip(".").lower()
 
 
+_DOH_ENVELOPE_KEYS: frozenset[str] = frozenset({"TC", "RD", "RA", "AD", "CD", "Answer", "Authority"})
+
+
 def _extract_doh_json_envelope(
     obj: dict[str, Any] | list[Any],
     tracker: _BudgetTracker,
@@ -1829,20 +1838,25 @@ def _extract_doh_json_envelope(
     if not isinstance(obj, dict):
         return None
     status = obj.get("Status")
-    if type(status) is not int:
+    if type(status) is not int or not (0 <= status <= 4095):
         return None
     q_raw = obj.get("Question")
     if not isinstance(q_raw, list) or not q_raw:
         return None
     if not tracker.reserve_work(len(q_raw)):
         return None
+    has_dns_shape = any(k in obj for k in _DOH_ENVELOPE_KEYS) or any(
+        isinstance(it, dict) and ("name" in it or "type" in it) for it in q_raw
+    )
+    if not has_dns_shape:
+        return None
     for it in q_raw:
         if not (isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int):
-            return None
+            return status, [], False, "doh_malformed_question"
         if not tracker.reserve_work(len(it["name"])):
             return None
         if not it["name"].strip():
-            return None
+            return status, [], False, "doh_malformed_question"
     if status != 0:
         return status, [], False, "doh_status_nonzero"
     if obj.get("TC") is True:

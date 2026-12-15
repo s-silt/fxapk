@@ -51,6 +51,7 @@ KEY_PREFIX_RE = re.compile(r"""(?<![A-Za-z0-9_])(?P<k>[A-Za-z0-9_][A-Za-z0-9_.-]
 _YAML_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*]?[ \t]*[A-Za-z0-9_.-]{1,64}[ \t]*:[ \t]*|-[ \t]+)$")
 _ENV_PREFIX_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]{1,64}[ \t]*[:=][ \t]*$")
 _PROP_PREFIX_RE = re.compile(r"^[ \t]*[A-Za-z0-9_.-]{1,64}(?:[ \t]*[:=][ \t]*|[ \t]+)$")
+_DEX_ICE_PREFIX_RE = re.compile(r"(?i)^[ \t]*[A-Za-z0-9_.-]{0,48}?(?:ice|stun|turn|rtc|relay|coturn)[A-Za-z0-9_.-]{0,48}[ \t]*=[ \t]*$")
 _DNS_LABEL_RE, _TLD_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"), re.compile(r"^(?:[a-z]{2,24}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$")
 _PRIVATE_SUFFIXES, _LOOPBACK_HOSTS = (".localhost", ".local", ".lan", ".internal"), frozenset({"localhost", "localhost.localdomain", "::1"})
 
@@ -122,6 +123,8 @@ def has_ice_uri_context(text: str, match: re.Match[str], src: str, loc: str, bou
     low_loc = loc.lower()
     if (src == "native" or low_loc.endswith(".txt")) and _is_standalone_line(text, start, end):
         return True
+    if (src == "dex" or low_loc == "dex_strings") and (end == n or text[end] in "\r\n \t#;,"):
+        return (lp := _line_prefix_bounded(text, start)) is not None and _DEX_ICE_PREFIX_RE.fullmatch(lp) is not None
     if not low_loc.endswith(_STRUCTURED_EXTS):
         return False
     if low_loc.endswith(".xml"):
