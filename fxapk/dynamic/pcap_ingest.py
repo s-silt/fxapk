@@ -3264,6 +3264,23 @@ def _merge_passive_tls_enrichment(enr: dict, new_tls: object) -> bool:
     return True
 
 
+def _surviving_passive_pcap_fps(evs: list) -> tuple[set[str], set[str]]:
+    """从端点存活的非否定（非 ``runtime-derived``）``pcap`` 证据 provenance 收集被动 JA4S/JA4X。"""
+    surviving_s: set[str] = set()
+    surviving_x: set[str] = set()
+    for ev in evs:
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("location") != "pcap" or ev.get("source") == _UNATTRIBUTED_SOURCE:
+            continue
+        prov = ev.get("provenance")
+        if not isinstance(prov, dict):
+            continue
+        surviving_s.update(v for v in (prov.get("passive_ja4s") or []) if isinstance(v, str) and v)
+        surviving_x.update(v for v in (prov.get("passive_ja4x") or []) if isinstance(v, str) and v)
+    return surviving_s, surviving_x
+
+
 def _reconcile_passive_tls_enrichment(
     hit: dict,
     evs: list,
@@ -3271,7 +3288,7 @@ def _reconcile_passive_tls_enrichment(
     *,
     has_denial: bool,
 ) -> bool:
-    """在回放/合并时调和被动 TLS 指纹：保留 ``tls_verified``，载体被否定时剔除失效被动值。"""
+    """在回放/合并时调和被动 TLS 指纹：保留 ``tls_verified``，载体被否定时仅从存活合格证据重建。"""
     hit_enr = hit.get("enrichment")
     if not has_denial:
         if not (isinstance(new_tls, dict) and new_tls):
@@ -3284,11 +3301,14 @@ def _reconcile_passive_tls_enrichment(
                 hit["enrichment"] = created
                 return True
         return False
+    # 存在否定归因（含继承自旧报告的 runtime-derived 降档）时，绝不从降档前构造的 new_tls 播种，
+    # 仅以存活的非否定 pcap 证据 provenance 重建被动指纹。
+    surviving_s, surviving_x = _surviving_passive_pcap_fps(evs)
     if not isinstance(hit_enr, dict):
-        if hit_enr is None and isinstance(new_tls, dict) and new_tls:
-            created = {}
-            if _merge_passive_tls_enrichment(created, new_tls):
-                hit["enrichment"] = created
+        if hit_enr is None and (surviving_s or surviving_x):
+            rebuilt_new = _pcap_tls_enrichment(surviving_s, surviving_x)
+            if rebuilt_new:
+                hit["enrichment"] = {"tls": rebuilt_new}
                 return True
         return False
     cur_tls = hit_enr.get("tls")
@@ -3296,23 +3316,6 @@ def _reconcile_passive_tls_enrichment(
         return False
     if cur_tls is not None and not isinstance(cur_tls, dict):
         return False
-    surviving_s: set[str] = set()
-    surviving_x: set[str] = set()
-    if isinstance(new_tls, dict):
-        for s_k, l_k, dst in (("ja4s", "ja4s_values", surviving_s), ("ja4x", "ja4x_values", surviving_x)):
-            if isinstance(new_tls.get(s_k), str) and new_tls[s_k]:
-                dst.add(new_tls[s_k])
-            dst.update(v for v in (new_tls.get(l_k) or []) if isinstance(v, str) and v)
-    for ev in evs:
-        if not isinstance(ev, dict):
-            continue
-        if ev.get("location") != "pcap" or ev.get("source") == _UNATTRIBUTED_SOURCE:
-            continue
-        prov = ev.get("provenance")
-        if not isinstance(prov, dict):
-            continue
-        surviving_s.update(v for v in (prov.get("passive_ja4s") or []) if isinstance(v, str) and v)
-        surviving_x.update(v for v in (prov.get("passive_ja4x") or []) if isinstance(v, str) and v)
     rebuilt = dict(cur_tls) if isinstance(cur_tls, dict) else {}
     for key in ("ja4s", "ja4s_values", "ja4x", "ja4x_values"):
         rebuilt.pop(key, None)
@@ -3361,6 +3364,7 @@ def _merge_runtime_endpoint_dicts(payload: dict, fresh: list[dict]) -> int:
             # 与 leads 侧同法：本次归因判否的那条观测，撤销它此前写下的 observed-contact 证据（含旧版内联指纹 snippet）。
             # 不撤销的话两条并存，端点仍带着旧的 runtime-pcap，降档在端点侧同样落空。
             revoked = _revoke_superseded_pcap_evidence(evs, ep["evidences"])
+            _normalize_legacy_pcap_evidence(evs, ep["evidences"])
             # ★去重：同一份 pcap 重复 --into 时，此前每次都把同样的证据再追加一遍，
             #   报告里同一条连接被列 N 次，读的人以为观测到了 N 次。
             seen = {
@@ -3375,10 +3379,15 @@ def _merge_runtime_endpoint_dicts(payload: dict, fresh: list[dict]) -> int:
                 evs.append(e)
         if isinstance(evs, list):
             new_rt = ep["enrichment"].get("runtime")
-            has_denial = revoked > 0 and (
+            incoming_denied = (
                 (isinstance(new_rt, dict) and new_rt.get("target_attributed") is False)
                 or any(isinstance(e, dict) and e.get("source") == _UNATTRIBUTED_SOURCE for e in ep["evidences"])
             )
+            pcap_evs = [e for e in evs if isinstance(e, dict) and e.get("location") == "pcap"]
+            all_pcap_denied = bool(pcap_evs) and all(
+                e.get("source") == _UNATTRIBUTED_SOURCE for e in pcap_evs
+            )
+            has_denial = incoming_denied and (revoked > 0 or all_pcap_denied)
             _reconcile_passive_tls_enrichment(hit, evs, ep["enrichment"].get("tls"), has_denial=has_denial)
     return added
 
@@ -3425,12 +3434,12 @@ def _restamp_runtime_endpoint_evidence(payload: dict, fresh: list[dict]) -> int:
         # 撤销：仅当本轮证据取代了旧证据（降档）才有事可做，返回 0 是常态、不是"无需更新"。
         revoked = _revoke_superseded_pcap_evidence(evs, incoming)
         seen = {
-            (str(e.get("source")), str(e.get("location")), str(e.get("snippet")))
+            (str(e.get("source")), str(e.get("location")), str(e.get("snippet")), _obs_ts_key(e))
             for e in evs if isinstance(e, dict)
         }
         added = 0
         for e in incoming:
-            sig = (str(e.get("source")), str(e.get("location")), str(e.get("snippet")))
+            sig = (str(e.get("source")), str(e.get("location")), str(e.get("snippet")), _obs_ts_key(e))
             if sig not in seen:
                 seen.add(sig)
                 evs.append(e)
@@ -3486,35 +3495,84 @@ def _serialized_evidence_identity(evidence: object) -> tuple[str, str, str]:
 
 
 _LEGACY_PCAP_FP_TAG_RE = _re.compile(r"(?:，|\s*[·;]\s*)JA4[SX]=[^，·;]*")
-_LEGACY_PCAP_FP_TRUNC_TAIL_RE = _re.compile(r"(?:，|\s*[·;]\s*)JA4[SX]$")
+_LEGACY_PCAP_FP_TAIL_PREFIXES: tuple[str, ...] = tuple(sorted(
+    {
+        marker[:k]
+        for marker in ("，JA4S=", "，JA4X=", " · JA4S=", " · JA4X=", "; JA4S=", "; JA4X=", "·JA4S=", "·JA4X=")
+        for k in range(1, len(marker))
+        if any(sep in marker[:k] for sep in ("，", "·", ";"))
+    },
+    key=len,
+    reverse=True,
+))
+
+
+def _obs_ts_key(evidence: object) -> int | float | str | None:
+    if isinstance(evidence, dict):
+        raw = evidence.get("observed_at")
+    else:
+        raw = getattr(evidence, "observed_at", None)
+    return raw if isinstance(raw, (int, float, str)) and not isinstance(raw, bool) else None
+
+
+def _observations_timestamp_compatible(old_ev: object, new_ev: object) -> bool:
+    """两条证据均有非 None 的 ``observed_at`` 时，仅当时间戳一致才视为同一观测。"""
+    old_ts = _obs_ts_key(old_ev)
+    new_ts = _obs_ts_key(new_ev)
+    if old_ts is None or new_ts is None:
+        return True
+    return old_ts == new_ts
 
 
 def _strip_legacy_pcap_fp_snippet(snippet: str) -> str:
-    """剥除旧版 PCAP 证据 snippet 中内联的 ``，JA4S=...`` / ``，JA4X=...``（及 200 字符截断尾段）。"""
-    out = snippet
-    if "JA4S=" in out or "JA4X=" in out:
-        out = _LEGACY_PCAP_FP_TAG_RE.sub("", out)
-    if len(snippet) == 200 and (out.endswith("JA4S") or out.endswith("JA4X")):
-        out = _LEGACY_PCAP_FP_TRUNC_TAIL_RE.sub("", out)
-    return out
+    """剥除旧版 PCAP 证据 snippet 中内联的 ``，JA4S=...`` / ``，JA4X=...`` 段落。"""
+    if "JA4S=" not in snippet and "JA4X=" not in snippet:
+        return snippet
+    return _LEGACY_PCAP_FP_TAG_RE.sub("", snippet)
+
+
+def _valid_post_fp_tail(stem: str, new_snippet: str) -> bool:
+    """确认 ``new_snippet`` 在 ``stem`` 之后仅为空或 ``{quic}``（``，QUIC=`` / ``，ALPN=``）边界。"""
+    if not stem or not new_snippet.startswith(stem):
+        return False
+    tail = new_snippet[len(stem):]
+    if not tail:
+        return True
+    if tail.startswith(("，QUIC=", "，ALPN=")):
+        return True
+    return len(new_snippet) == 200 and ("，QUIC=".startswith(tail) or "，ALPN=".startswith(tail))
 
 
 def _matches_legacy_pcap_snippet(old_snippet: str, new_snippet: str) -> bool:
-    """判断旧版 ``location=='pcap'`` snippet 是否仅因内联 JA4S/JA4X（含 200 字符截断）而与新版不同。"""
+    """判断旧版 ``location=='pcap'`` snippet 是否仅因内联 JA4S/JA4X（含 200 字符任意边界截断）而与新版不同。"""
     if old_snippet == new_snippet or not (old_snippet.startswith("->") and new_snippet.startswith("->")):
         return False
     stripped = _strip_legacy_pcap_fp_snippet(old_snippet)
-    if stripped == old_snippet or not stripped:
+    if stripped != old_snippet:
+        if stripped == new_snippet:
+            return True
+        if len(old_snippet) == 200 and stripped:
+            if new_snippet.startswith(stripped):
+                return True
+            for pref in _LEGACY_PCAP_FP_TAIL_PREFIXES:
+                if stripped.endswith(pref):
+                    stem = stripped[: -len(pref)]
+                    if _valid_post_fp_tail(stem, new_snippet):
+                        return True
         return False
-    if stripped == new_snippet:
-        return True
-    return len(old_snippet) == 200 and new_snippet.startswith(stripped)
+    if len(old_snippet) == 200:
+        for pref in _LEGACY_PCAP_FP_TAIL_PREFIXES:
+            if old_snippet.endswith(pref):
+                stem = old_snippet[: -len(pref)]
+                if _valid_post_fp_tail(stem, new_snippet):
+                    return True
+    return False
 
 
 def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
-    """就地撤销被本轮取代的旧证据，兼容剥除旧版 PCAP snippet 中的内联 JA4S/JA4X。"""
+    """就地撤销被本轮取代的旧证据，兼容剥除旧版 PCAP snippet 中的内联 JA4S/JA4X（校验观测时间兼容）。"""
     dropped = revoke_superseded_evidence(existing, incoming)
-    pcap_rules: dict[tuple[str, str], list[tuple[str, frozenset[str]]]] = {}
+    pcap_rules: dict[tuple[str, str], list[tuple[str, frozenset[str], dict]]] = {}
     for ev in incoming:
         if not isinstance(ev, dict):
             continue
@@ -3522,7 +3580,7 @@ def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
         replaced = SUPERSEDED_EVIDENCE_SOURCES.get(source)
         loc, snip, scope = _serialized_evidence_identity(ev)
         if replaced and loc == "pcap" and snip.startswith("->"):
-            pcap_rules.setdefault((loc, scope), []).append((snip, replaced))
+            pcap_rules.setdefault((loc, scope), []).append((snip, replaced, ev))
     if not pcap_rules:
         return dropped
     kept = []
@@ -3532,8 +3590,10 @@ def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
             src = str(ev.get("source", ""))
             rules = pcap_rules.get((loc, scope))
             if rules and any(
-                src in replaced and _matches_legacy_pcap_snippet(old_snip, new_snip)
-                for new_snip, replaced in rules
+                src in replaced
+                and _observations_timestamp_compatible(ev, new_ev)
+                and _matches_legacy_pcap_snippet(old_snip, new_snip)
+                for new_snip, replaced, new_ev in rules
             ):
                 dropped += 1
                 continue
@@ -3542,29 +3602,71 @@ def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
     return dropped
 
 
+def _normalize_legacy_pcap_evidence(existing: list, incoming: list) -> int:
+    """将已有列表中同源、同观测、仅因旧版内联 JA4S/JA4X 不同的 PCAP 证据原位规范化，防止无归因回放重复追加。"""
+    pcap_incoming: dict[tuple[str, str, str], list[tuple[str, dict]]] = {}
+    for ev in incoming:
+        if not isinstance(ev, dict):
+            continue
+        loc, snip, scope = _serialized_evidence_identity(ev)
+        src = str(ev.get("source", ""))
+        if loc == "pcap" and snip.startswith("->"):
+            pcap_incoming.setdefault((src, loc, scope), []).append((snip, ev))
+    if not pcap_incoming:
+        return 0
+    changed = 0
+    for idx, ev in enumerate(existing):
+        if not isinstance(ev, dict):
+            continue
+        loc, old_snip, scope = _serialized_evidence_identity(ev)
+        src = str(ev.get("source", ""))
+        cands = pcap_incoming.get((src, loc, scope))
+        if not cands:
+            continue
+        match = next(
+            (
+                cand for new_snip, cand in cands
+                if _observations_timestamp_compatible(ev, cand)
+                and _matches_legacy_pcap_snippet(old_snip, new_snip)
+            ),
+            None,
+        )
+        if match is not None and ev != match:
+            existing[idx] = dict(match)
+            changed += 1
+    return changed
+
+
 def _replace_same_observation_evidence(existing: list, incoming: list) -> int:
-    """同一观测显式翻案时原位换来源，保留无关证据与原顺序（兼容旧版内联 JA4S/JA4X 的 PCAP snippet）。"""
-    replacements = {
-        _serialized_evidence_identity(evidence): evidence
-        for evidence in incoming
-        if isinstance(evidence, dict)
-    }
+    """同一观测显式翻案时原位换来源，保留不同时间戳的独立观测与无关证据（兼容旧版内联 JA4S/JA4X）。"""
+    replacements: dict[tuple[str, str, str], list[dict]] = {}
     pcap_incoming: dict[tuple[str, str], list[tuple[str, dict]]] = {}
     for evidence in incoming:
         if isinstance(evidence, dict):
-            loc, snip, scope = _serialized_evidence_identity(evidence)
+            ident = _serialized_evidence_identity(evidence)
+            replacements.setdefault(ident, []).append(evidence)
+            loc, snip, scope = ident
             if loc == "pcap" and snip.startswith("->"):
                 pcap_incoming.setdefault((loc, scope), []).append((snip, evidence))
     changed = 0
     for index, evidence in enumerate(existing):
+        if not isinstance(evidence, dict):
+            continue
         ident = _serialized_evidence_identity(evidence)
-        replacement = replacements.get(ident)
-        if replacement is None and isinstance(evidence, dict):
+        replacement = next(
+            (cand for cand in replacements.get(ident, ()) if _observations_timestamp_compatible(evidence, cand)),
+            None,
+        )
+        if replacement is None:
             loc, old_snip, scope = ident
             cands = pcap_incoming.get((loc, scope))
             if cands:
                 replacement = next(
-                    (cand for new_snip, cand in cands if _matches_legacy_pcap_snippet(old_snip, new_snip)),
+                    (
+                        cand for new_snip, cand in cands
+                        if _observations_timestamp_compatible(evidence, cand)
+                        and _matches_legacy_pcap_snippet(old_snip, new_snip)
+                    ),
                     None,
                 )
         if replacement is not None and evidence != replacement:
@@ -3604,8 +3706,8 @@ def _inherit_recorded_downgrades(payload: dict, fresh_leads: list, fresh_eps: li
     覆盖旧的观测"，这边管"新的缺信息不覆盖旧的否定"。带归因的轮次不走本函数——
     那时 ``is_target_app=true`` 是**新证据**，翻案是应当的。
     """
-    downgraded: set[tuple[str, str]] = set()
-    downgraded_pcap_by_val: dict[str, list[str]] = {}
+    downgraded_exact: dict[tuple[str, str], list[dict]] = {}
+    downgraded_pcap_by_val: dict[str, list[tuple[str, dict]]] = {}
     for bucket, value_key, ev_key in (("leads", "value", "source_refs"), ("endpoints", "value", "evidences")):
         for item in payload.get(bucket) or []:
             if not isinstance(item, dict):
@@ -3614,33 +3716,56 @@ def _inherit_recorded_downgrades(payload: dict, fresh_leads: list, fresh_eps: li
                 if isinstance(ev, dict) and ev.get("source") == _UNATTRIBUTED_SOURCE:
                     val_s = str(item.get(value_key))
                     snip_s = str(ev.get("snippet"))
-                    downgraded.add((val_s, snip_s))
+                    downgraded_exact.setdefault((val_s, snip_s), []).append(ev)
                     if str(ev.get("location", "")) == "pcap" and snip_s.startswith("->"):
-                        downgraded_pcap_by_val.setdefault(val_s, []).append(snip_s)
+                        downgraded_pcap_by_val.setdefault(val_s, []).append((snip_s, ev))
 
-    if not downgraded:
+    if not downgraded_exact:
         return
 
-    def _is_downgraded(val_s: str, loc_s: str, snip_s: str) -> bool:
-        if (val_s, snip_s) in downgraded:
+    def _is_downgraded(val_s: str, loc_s: str, snip_s: str, fresh_ev: object) -> bool:
+        exact_hits = downgraded_exact.get((val_s, snip_s))
+        if exact_hits and any(_observations_timestamp_compatible(old_ev, fresh_ev) for old_ev in exact_hits):
             return True
         if loc_s == "pcap":
             return any(
-                _matches_legacy_pcap_snippet(old_snip, snip_s)
-                for old_snip in downgraded_pcap_by_val.get(val_s, ())
+                _observations_timestamp_compatible(old_ev, fresh_ev)
+                and _matches_legacy_pcap_snippet(old_snip, snip_s)
+                for old_snip, old_ev in downgraded_pcap_by_val.get(val_s, ())
             )
         return False
 
     for lead in fresh_leads:
         for ev in lead.source_refs:
-            if ev.source == _SOURCE and _is_downgraded(str(lead.value), str(ev.location), str(ev.snippet)):
+            if ev.source == _SOURCE and _is_downgraded(str(lead.value), str(ev.location), str(ev.snippet), ev):
                 ev.source = _UNATTRIBUTED_SOURCE
     for ep in fresh_eps:
-        for ev in ep.get("evidences") or []:
+        ep_evs = ep.get("evidences") or []
+        ep_downgraded = False
+        for ev in ep_evs:
             if ev.get("source") == _SOURCE and _is_downgraded(
-                str(ep.get("value")), str(ev.get("location", "")), str(ev.get("snippet"))
+                str(ep.get("value")), str(ev.get("location", "")), str(ev.get("snippet")), ev
             ):
                 ev["source"] = _UNATTRIBUTED_SOURCE
+                ep_downgraded = True
+                prov = ev.get("provenance")
+                if isinstance(prov, dict):
+                    prov.pop("passive_ja4s", None)
+                    prov.pop("passive_ja4x", None)
+                    if not prov:
+                        ev.pop("provenance", None)
+        if ep_downgraded:
+            enr = ep.get("enrichment")
+            if isinstance(enr, dict):
+                cur_tls = enr.get("tls")
+                if isinstance(cur_tls, dict) and cur_tls.get("tls_verified") is True:
+                    continue
+                surv_s, surv_x = _surviving_passive_pcap_fps(ep_evs)
+                rebuilt = _pcap_tls_enrichment(surv_s, surv_x)
+                if rebuilt:
+                    enr["tls"] = rebuilt
+                else:
+                    enr.pop("tls", None)
 
 
 def _norm_dns_name(value: object) -> str:
@@ -4041,6 +4166,7 @@ def merge_into_report_json(
                         _replace_same_observation_evidence(refs, incoming_refs)
                     else:
                         _revoke_superseded_pcap_evidence(refs, incoming_refs)
+                        _normalize_legacy_pcap_evidence(refs, incoming_refs)
                 ev_merged, _ledger = merge_runtime_into_lead_dict(
                     hit, lead_dict, restored=restored_index
                 )

@@ -1688,3 +1688,127 @@ def test_pcap_ingest_revokes_legacy_fp_snippets_and_reconciles_denied_tls_on_rep
     assert pcap_ingest._restamp_runtime_endpoint_evidence(payload, fresh_deny) == 2
     assert payload["endpoints"][0]["enrichment"]["tls"] == {"tls_verified": True, "ja4s": fp_s_keep}
     assert payload["endpoints"][1]["enrichment"]["tls"] == {"ja4s": fp_s_keep, "ja4s_values": [fp_s_keep]}
+
+
+# ---------------------------------------------------------------------------
+# 10. Codex Astra 6.3 Slice C R3 regressions (Items 5, 6, 7, 8)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_pcap_replay_preserves_timestamps_truncation_dedup_and_inherited_denials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 #5-#8: distinct observed_at preserved; all 200-char tail prefixes matched; unattributed legacy deduped; inherited denials exclude tls."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    fp_a = "t1302h2_1301_aaaaaaaaaaaa"
+    fp_b = "t1302h2_1302_bbbbbbbbbbbb"
+    fp_x = "111122223333_444455556666_777788889999"
+
+    # #5: Two target-attributed captures with identical counters/SNI at t=10 and t=130 keep BOTH lead refs
+    def _cap(ts: float, fp: str) -> pcap_ingest.PcapSummary:
+        return pcap_ingest.PcapSummary(flows=[
+            pcap_ingest.Flow(
+                "tcp", "198.51.100.61", 443, "10.0.0.5", 51000,
+                packets=2, bytes_=200, payload_bytes=100, first_ts=ts, last_ts=ts + 1.0,
+                ja4s={fp}, sni={"repeat.example.test"},
+            ),
+        ])
+
+    r_ts = tmp_path / "r_ts.json"
+    r_ts.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "c" * 64}, "endpoints": [], "leads": [], "findings": [],
+    }), encoding="utf-8")
+    target_attr = {"tcp/198.51.100.61:443": {"is_target_app": True, "attribution": "confirmed"}}
+    pcap_ingest.merge_into_report_json(str(r_ts), _cap(10.0, fp_a), app_attr=target_attr)
+    pcap_ingest.merge_into_report_json(str(r_ts), _cap(130.0, fp_b), app_attr=target_attr)
+    rep_ts = json.loads(r_ts.read_text(encoding="utf-8"))
+    lead_ts = next(ld for ld in rep_ts["leads"] if ld["value"] == "198.51.100.61:443/tcp")
+    assert sorted(r["observed_at"] for r in lead_ts["source_refs"]) == [10.0, 130.0]
+
+    # #6: Every 200-char truncation boundary of ，JA4S= / ，JA4X= matches (with and without trailing ，QUIC=v1)
+    for tail in ("，", "，J", "，JA", "，JA4", "，JA4S", "，JA4X", "，JA4S="):
+        prefix_hdr = "->198.51.100.62:443/tcp state=unknown out=0B in=50B conns=1 pkts=2，SNI="
+        pad_len = 200 - len(prefix_hdr) - len(".example.test") - len(tail)
+        stem = prefix_hdr + ("x" * pad_len) + ".example.test"
+        old_200 = stem + tail
+        assert len(old_200) == 200
+        assert pcap_ingest._matches_legacy_pcap_snippet(old_200, stem) is True, f"failed no-quic for {tail!r}"
+        assert pcap_ingest._matches_legacy_pcap_snippet(old_200, (stem + "，QUIC=v1")[:200]) is (old_200 != (stem + "，QUIC=v1")[:200])
+        # Unrelated field continuation (e.g. ，JA3= / ，JA4=) must NOT false-match truncated tail
+        if len(tail) < 6:
+            assert pcap_ingest._matches_legacy_pcap_snippet(old_200, stem + "，JA3=deadbeef") is False
+
+    # Denied replay at t=130 does NOT revoke legacy ref at t=10 (timestamp mismatch)
+    lead_10 = pcap_ingest.to_report_leads(_cap(10.0, fp_a))[0]
+    leg_10 = f"{lead_10.source_refs[0].snippet}，JA4S={fp_a}"
+    existing_10 = [{"source": "runtime-pcap", "location": "pcap", "snippet": leg_10, "scope": "case_evidence", "observed_at": 10.0}]
+    incoming_130 = [{"source": "runtime-derived", "location": "pcap", "snippet": lead_10.source_refs[0].snippet, "scope": "case_evidence", "observed_at": 130.0}]
+    assert pcap_ingest._revoke_superseded_pcap_evidence(existing_10, incoming_130) == 0
+    assert len(existing_10) == 1
+
+    # #7: Unattributed replay of legacy inline-fingerprint lead deduplicates to 1 normalized ref
+    s_leg = _cap(10.0, fp_a)
+    s_leg.flows[0].ja4x.add(fp_x)
+    new_ld = pcap_ingest.to_report_leads(s_leg)[0]
+    legacy_snip = f"{new_ld.source_refs[0].snippet}，JA4S={fp_a}，JA4X={fp_x}"
+    r_leg = tmp_path / "r_leg.json"
+    r_leg.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "d" * 64}, "endpoints": [],
+        "leads": [{
+            "category": new_ld.category.value,
+            "value": "198.51.100.61:443/tcp",
+            "source_refs": [{
+                "source": "runtime-pcap", "location": "pcap", "snippet": legacy_snip,
+                "scope": "case_evidence", "observed_at": 10.0,
+            }],
+            "confidence": "high", "advice": "建议调证",
+        }],
+        "findings": [],
+    }, ensure_ascii=False), encoding="utf-8")
+    pcap_ingest.merge_into_report_json(str(r_leg), s_leg, app_attr=None)
+    rep_leg = json.loads(r_leg.read_text(encoding="utf-8"))
+    ld_leg = next(ld for ld in rep_leg["leads"] if ld["value"] == "198.51.100.61:443/tcp")
+    assert len(ld_leg["source_refs"]) == 1
+    assert "JA4S=" not in ld_leg["source_refs"][0]["snippet"]
+    assert ld_leg["source_refs"][0]["source"] == "runtime-pcap"
+
+    # #8: Older report with recorded runtime-derived downgrade (NO ledger) replayed unattributed does NOT restore tls
+    fp_merge = pcap_ingest.summary_merge_fingerprint(s_leg)
+    ep_snip = pcap_ingest._runtime_endpoint_dicts(s_leg)[0]["evidences"][0]["snippet"]
+    for idx, merges in enumerate(([fp_merge], [])):
+        r_inh = tmp_path / f"r_inh_{idx}.json"
+        r_inh.write_text(json.dumps({
+            "schema_version": "1.3", "package_name": "app.example.test",
+            "meta": {"sample_sha256": "e" * 64, "runtime_pcap_merges": merges},
+            "endpoints": [{
+                "kind": "ip", "value": "198.51.100.61",
+                "evidences": [{
+                    "source": "runtime-derived", "location": "pcap", "snippet": ep_snip,
+                    "scope": "case_evidence", "observed_at": 10.0,
+                }],
+                "enrichment": {"runtime": {"out_bytes": 0, "in_bytes": 100}},
+            }],
+            "leads": [], "findings": [],
+        }, ensure_ascii=False), encoding="utf-8")
+        pcap_ingest.merge_into_report_json(str(r_inh), s_leg, app_attr=None)
+        rep_inh = json.loads(r_inh.read_text(encoding="utf-8"))
+        ep_inh = next(ep for ep in rep_inh["endpoints"] if ep["value"] == "198.51.100.61")
+        assert "tls" not in ep_inh["enrichment"], f"inherited denial leaked tls (already={bool(merges)})"
+        assert all(ev["source"] == "runtime-derived" for ev in ep_inh["evidences"])
+        assert all("passive_ja4s" not in (ev.get("provenance") or {}) for ev in ep_inh["evidences"])
+
+    # Direct _reconcile_passive_tls_enrichment with stale pre-downgrade new_tls ignores new_tls on denial
+    hit_direct = {
+        "kind": "ip", "value": "198.51.100.61",
+        "evidences": [{"source": "runtime-derived", "location": "pcap", "snippet": ep_snip, "scope": "case_evidence"}],
+        "enrichment": {"runtime": {}},
+    }
+    fresh_stale_tls = [{
+        "kind": "ip", "value": "198.51.100.61",
+        "evidences": [{"source": "runtime-derived", "location": "pcap", "snippet": ep_snip, "scope": "case_evidence"}],
+        "enrichment": {"runtime": {}, "tls": {"ja4s": fp_a, "ja4s_values": [fp_a]}},
+    }]
+    pcap_ingest._restamp_runtime_endpoint_evidence({"endpoints": [hit_direct]}, fresh_stale_tls)
+    assert "tls" not in hit_direct["enrichment"]

@@ -1678,6 +1678,7 @@ def _capture(
             if raw_floor_summary is not None
             else "absent"
         ),
+        source_summaries=tuple(s for s in (raw_floor_summary, ec_summary) if s is not None),
     )
     if ecapture_parse_status != "absent":
         quality["ecapture_parse_status"] = ecapture_parse_status
@@ -3949,6 +3950,7 @@ class _EcaptureHandle:
     cleanup_verified: bool = True
     cleanup_warnings: list[str] = field(default_factory=list)
     keylog_status: str = ""
+    bin_path: str = ""
 
 
 def _validate_pass_tag(pass_tag: str) -> str | None:
@@ -4050,15 +4052,89 @@ def _set_ecapture_receipt(
         receipt["candidate_uids"] = list(candidate_uids)
 
 
-def _find_or_push_ecapture(
-    serial: str | None, *, receipt: dict[str, Any] | None = None
-) -> str | None:
-    """确认设备为 ARM64 Root 并按可信身份定位或推送 ``/data/local/tmp/ecapture``。
+def _remove_remote_files(paths: list[str], serial: str | None) -> bool:
+    """以 root 删除远端文件并校验全部路径（含悬空符号链接）均已不存在；绝不用 ``; true`` 掩盖失败。"""
+    targets = [p for p in dict.fromkeys(paths) if isinstance(p, str) and p]
+    if not targets:
+        return True
+    quoted = [provision._shq(p) for p in targets]
+    rm_part = " ".join(quoted)
+    checks = " && ".join(f"[ ! -e {q} ] && [ ! -L {q} ]" for q in quoted)
+    cmd = f'[ "$(id -u)" = 0 ] || exit 1; rm -f -- {rm_part} && {checks}'
+    return bool(provision._adb_root_shell(cmd, serial))
 
-    优先级 1：``FXAPK_ECAPTURE_BIN`` 优先于设备上任何既有未校验文件，校验/推送后以 ``sha256sum`` 复核。
-    优先级 2：未设 ``FXAPK_ECAPTURE_BIN`` 时，既有远端文件必须匹配 ``FXAPK_ECAPTURE_SHA256``（64 位十六进制）。
+
+def _stage_ecapture_binary(
+    src_remote: str,
+    target_bin: str,
+    expected_sha: str,
+    serial: str | None,
+    *,
+    remove_src: bool,
+    receipt: dict[str, Any] | None,
+) -> bool:
+    """以 root 将远端文件复制到 root 所属 ``0700`` 独立每轮路径（``set -C`` 防符号链接竞态）并复核 SHA-256。"""
+    q_src = provision._shq(src_remote)
+    q_bin = provision._shq(target_bin)
+    rm_src_part = f" && rm -f -- {q_src} && [ ! -e {q_src} ] && [ ! -L {q_src} ]" if remove_src else ""
+    seal_cmd = (
+        '[ "$(id -u)" = 0 ] || exit 1; '
+        "umask 077; "
+        f"test -f {q_src} && ! test -L {q_src} && "
+        f"rm -f -- {q_bin} && "
+        f"(set -C; cat -- {q_src} > {q_bin}) && "
+        f"chown 0:0 {q_bin} && "
+        f"chmod 0700 {q_bin}"
+        f"{rm_src_part}"
+    )
+
+    def _abort(reason: str, warn: str) -> bool:
+        cleanup_paths = [target_bin, *([src_remote] if remove_src else [])]
+        cleaned = _remove_remote_files(cleanup_paths, serial)
+        logger.warning("[capture] %s", warn)
+        _set_ecapture_receipt(receipt, reason, warn)
+        if not cleaned and receipt is not None:
+            receipt["cleanup_verified"] = False
+            receipt["remote_bin"] = target_bin
+        return False
+
+    if not provision._adb_root_shell(seal_cmd, serial):
+        return _abort(
+            "stage_failed",
+            f"eCapture：以 root 封装每轮二进制 {target_bin}（chown 0:0 / chmod 0700）失败，已保留既有远端文件并拒绝执行",
+        )
+    if not provision._adb_root_shell(capability_probe.ecapture_remote_sha256_cmd(expected_sha, target_bin), serial):
+        return _abort(
+            "remote_sha256_mismatch",
+            f"eCapture：每轮二进制 {target_bin} 的 sha256sum 校验失败或不匹配，已清理并拒绝以 root 执行",
+        )
+    return True
+
+
+def _find_or_push_ecapture(
+    serial: str | None,
+    *,
+    receipt: dict[str, Any] | None = None,
+    remote_bin: str | None = None,
+) -> str | None:
+    """确认设备为 ARM64 Root 并将可信 eCapture 二进制封装到独立的每轮 root-only ``0700`` 路径。
+
+    优先级 1：``FXAPK_ECAPTURE_BIN`` 经临时上传路径由 root 复制为新 inode（``0700``）并校验 SHA-256，
+    绝不修改或覆盖共享的 ``/data/local/tmp/ecapture``。
+    优先级 2：未设 ``FXAPK_ECAPTURE_BIN`` 时，校验既有 ``/data/local/tmp/ecapture`` 匹配
+    ``FXAPK_ECAPTURE_SHA256`` 后，由 root 复制到每轮 ``0700`` 路径并再次校验 SHA-256。
     """
-    staged: str | None = None
+    target_bin = remote_bin if remote_bin is not None else f"/data/local/tmp/fxapk_ecap_bin_default_{uuid.uuid4().hex[:16]}"
+    if (
+        not isinstance(target_bin, str)
+        or not capability_probe._SAFE_REMOTE_PATH_RE.fullmatch(target_bin)
+        or ".." in target_bin.split("/")
+        or target_bin == _ECAPTURE_REMOTE
+    ):
+        logger.warning("[capture] eCapture：非法每轮二进制路径 %r，拒绝执行", target_bin)
+        _set_ecapture_receipt(receipt, "invalid_remote_bin")
+        return None
+    created_paths: list[str] = []
     try:
         abi = (provision.device_abi(serial) or "").strip().lower()
         if not capability_probe.is_arm64_abi(abi):
@@ -4067,54 +4143,44 @@ def _find_or_push_ecapture(
             return None
         id_status, detail = capability_probe.ecapture_identity_status(serial)
         if id_status == "remote_verified":
-            return _ECAPTURE_REMOTE
+            pinned_sha = detail
+            created_paths.append(target_bin)
+            if not _stage_ecapture_binary(
+                _ECAPTURE_REMOTE, target_bin, pinned_sha, serial, remove_src=False, receipt=receipt,
+            ):
+                created_paths.clear()
+                return None
+            if receipt is not None:
+                receipt["verified_sha256"] = pinned_sha
+                receipt["remote_bin"] = target_bin
+            logger.info("[capture] eCapture：已将预置二进制封装并校验至每轮路径 → %s", target_bin)
+            return target_bin
         if id_status == "host_ready":
             host_sha = detail
-            verify_cmd = capability_probe.ecapture_remote_sha256_cmd(host_sha)
-            if provision._adb_root_shell(verify_cmd, serial):
-                return _ECAPTURE_REMOTE
-            src = (os.environ.get(_ECAPTURE_ENV) or "").strip()
-            src_path = Path(src)
-            # 先推送并校验至独立暂存路径，绝不在替换成功前删除既有 /data/local/tmp/ecapture。
-            staged = f"{_ECAPTURE_REMOTE}.tmp.{uuid.uuid4().hex[:16]}"
-            q_staged = provision._shq(staged)
-            q_remote = provision._shq(_ECAPTURE_REMOTE)
-
-            def _drop_staged() -> None:
-                provision._adb_root_shell(f"rm -f {q_staged}; true", serial)
-
-            if not _adb(["push", str(src_path), staged], serial):
-                _drop_staged()
-                staged = None
+            src_path = Path((os.environ.get(_ECAPTURE_ENV) or "").strip())
+            upload_tmp = f"{target_bin}.upload"
+            created_paths.append(upload_tmp)
+            if not _adb(["push", str(src_path), upload_tmp], serial):
+                cleaned = _remove_remote_files([upload_tmp], serial)
+                created_paths.clear()
                 warn = "eCapture：adb push 主机二进制至暂存路径失败，已保留既有远端文件并拒绝执行"
                 logger.warning("[capture] %s", warn)
                 _set_ecapture_receipt(receipt, "push_failed", warn)
+                if not cleaned and receipt is not None:
+                    receipt["cleanup_verified"] = False
+                    receipt["remote_bin"] = upload_tmp
                 return None
-            if not provision._adb_root_shell(f'[ "$(id -u)" = 0 ] && chmod 755 {q_staged}', serial):
-                _drop_staged()
-                staged = None
-                warn = "eCapture：暂存二进制 chmod 755 失败（无 root？），已清理暂存文件并保留既有远端文件"
-                logger.warning("[capture] %s", warn)
-                _set_ecapture_receipt(receipt, "chmod_failed", warn)
+            created_paths.append(target_bin)
+            if not _stage_ecapture_binary(
+                upload_tmp, target_bin, host_sha, serial, remove_src=True, receipt=receipt,
+            ):
+                created_paths.clear()
                 return None
-            staged_verify_cmd = capability_probe.ecapture_remote_sha256_cmd(host_sha, staged)
-            if not provision._adb_root_shell(staged_verify_cmd, serial):
-                _drop_staged()
-                staged = None
-                warn = "eCapture：暂存二进制 sha256sum 校验失败或不匹配，已删除暂存文件并保留既有远端文件"
-                logger.warning("[capture] %s", warn)
-                _set_ecapture_receipt(receipt, "remote_sha256_mismatch", warn)
-                return None
-            if not provision._adb_root_shell(f'[ "$(id -u)" = 0 ] && mv -f {q_staged} {q_remote}', serial):
-                _drop_staged()
-                staged = None
-                warn = "eCapture：原子替换远端 eCapture 二进制失败，已清理暂存文件并拒绝执行"
-                logger.warning("[capture] %s", warn)
-                _set_ecapture_receipt(receipt, "install_failed", warn)
-                return None
-            staged = None
-            logger.info("[capture] eCapture：已暂存校验 SHA-256 并原子替换 → %s", _ECAPTURE_REMOTE)
-            return _ECAPTURE_REMOTE
+            if receipt is not None:
+                receipt["verified_sha256"] = host_sha
+                receipt["remote_bin"] = target_bin
+            logger.info("[capture] eCapture：已推送封装并校验 SHA-256 → %s", target_bin)
+            return target_bin
         warnings_by_status = {
             "invalid_ecapture_sha256": (
                 f"eCapture：{_ECAPTURE_SHA256_ENV} 非合法 64 位十六进制 SHA-256，拒绝以 root 执行"
@@ -4136,13 +4202,23 @@ def _find_or_push_ecapture(
         _set_ecapture_receipt(receipt, id_status, warn_msg)
         return None
     except Exception:
-        logger.exception("[capture] eCapture：定位/推送设备侧二进制异常（降级）")
-        if staged:
+        logger.exception("[capture] eCapture：定位/封装设备侧二进制异常（降级）")
+        cleaned = True
+        if created_paths:
             try:
-                provision._adb_root_shell(f"rm -f {provision._shq(staged)}; true", serial)
+                cleaned = _remove_remote_files(created_paths, serial)
             except Exception:  # noqa: BLE001 - best-effort staged cleanup
-                logger.debug("[capture] eCapture：清理暂存二进制失败（忽略）", exc_info=True)
-        _set_ecapture_receipt(receipt, "binary_probe_error")
+                logger.debug("[capture] eCapture：清理每轮暂存二进制失败（按未验证处理）", exc_info=True)
+                cleaned = False
+        warn = (
+            f"eCapture：封装每轮二进制异常且清理未验证，请核查远端路径：{', '.join(created_paths)}"
+            if not cleaned
+            else ""
+        )
+        _set_ecapture_receipt(receipt, "binary_probe_error", warn)
+        if not cleaned and receipt is not None:
+            receipt["cleanup_verified"] = False
+            receipt["remote_bin"] = target_bin
         return None
 
 
@@ -4199,14 +4275,18 @@ def _probe_ecapture_pid_owner(q_pid: str, q_pcap: str, serial: str | None) -> st
 
 
 def _cleanup_ecapture_remote(
-    remote_pid: str, remote_pcapng: str, serial: str | None, *, remove_pcap: bool = True,
+    remote_pid: str,
+    remote_pcapng: str,
+    serial: str | None,
+    *,
+    remove_pcap: bool = True,
+    remote_bin: str = "",
 ) -> bool:
-    """结束本轮拥有的设备侧 eCapture 进程（逐次校验 cmdline），仅在复核已退出后才删除 pidfile/pcapng。"""
+    """结束本轮拥有的设备侧 eCapture 进程（逐次校验 cmdline），仅在复核已退出后以 root 校验删除全部产物。"""
     try:
         q_pid = provision._shq(remote_pid)
         q_pcap = provision._shq(remote_pcapng)
         guard = _ecapture_owner_guard(q_pcap)
-        rm_targets = f"{q_pid} {q_pcap}" if remove_pcap else q_pid
         cleanup_cmd = (
             '[ "$(id -u)" = 0 ] || exit 1; '
             f'_owned() {{ {guard}; }}; '
@@ -4221,8 +4301,18 @@ def _cleanup_ecapture_remote(
         sig_ok = provision._adb_root_shell(cleanup_cmd, serial)
         post_state = _probe_ecapture_pid_owner(q_pid, q_pcap, serial)
         if sig_ok and post_state == "exited":
-            provision._adb_root_shell(f'[ "$(id -u)" = 0 ] && rm -f {rm_targets}; true', serial)
-            return True
+            rm_targets = [
+                remote_pid,
+                *([remote_pcapng] if remove_pcap else []),
+                *([remote_bin] if remote_bin else []),
+            ]
+            if _remove_remote_files(rm_targets, serial):
+                return True
+            logger.warning(
+                "[capture] eCapture：进程已退出但 root 删除远端文件未确认成功，保留路径供排查：%s",
+                ", ".join(rm_targets),
+            )
+            return False
         logger.warning(
             "[capture] eCapture：远端清理未验证（sig_ok=%s，post_state=%s），保留 %s 供排查恢复",
             sig_ok, post_state, remote_pid,
@@ -4253,10 +4343,13 @@ def _attach_ecapture_signals(
             capture_signals["ecapture_libssl"] = ecapture_handle.libssl
         capture_signals["ecapture_cleanup"] = "verified" if ecapture_handle.cleanup_verified else "unverified"
         if not ecapture_handle.cleanup_verified:
-            capture_signals["ecapture_cleanup_recovery"] = {
+            recovery: dict[str, str] = {
                 "pid_path": ecapture_handle.pid_path,
                 "remote_pcapng": ecapture_handle.remote_pcapng,
             }
+            if ecapture_handle.bin_path:
+                recovery["remote_bin"] = ecapture_handle.bin_path
+            capture_signals["ecapture_cleanup_recovery"] = recovery
         if ecapture_handle.keylog_status and ecapture_handle.keylog_status != "ok":
             capture_signals["ecapture_keylog_status"] = ecapture_handle.keylog_status
     elif ecapture_receipt.get("reason"):
@@ -4266,10 +4359,13 @@ def _attach_ecapture_signals(
             capture_signals["ecapture_candidate_uids"] = list(cands)
         if ecapture_receipt.get("cleanup_verified") is False:
             capture_signals["ecapture_cleanup"] = "unverified"
-            capture_signals["ecapture_cleanup_recovery"] = {
+            recovery_r: dict[str, str] = {
                 "pid_path": str(ecapture_receipt.get("pid_path") or ""),
                 "remote_pcapng": str(ecapture_receipt.get("remote_pcapng") or ""),
             }
+            if ecapture_receipt.get("remote_bin"):
+                recovery_r["remote_bin"] = str(ecapture_receipt["remote_bin"])
+            capture_signals["ecapture_cleanup_recovery"] = recovery_r
     if ecapture_handle is not None or parse_status != "absent":
         capture_signals["ecapture_parse_status"] = parse_status
 
@@ -4299,14 +4395,16 @@ def _windows_overlap(a: tuple[float, float] | None, b: tuple[float, float] | Non
     return a[0] <= b[1] and b[0] <= a[1]
 
 
-def _extract_cred_correlation(raw_cred: Any) -> tuple[float, str, int, int] | None:
-    """提取凭据行的包级关联四元组 ``(epoch, dst_ip, src_port, dst_port)``；任一缺失返回 None。"""
+def _extract_cred_correlation(raw_cred: Any) -> tuple[float, str, str, int, str, int] | None:
+    """提取凭据行的包级关联六元组 ``(epoch, transport, src_ip, src_port, dst_ip, dst_port)``；任一缺失返回 None。"""
     if not isinstance(raw_cred, Mapping):
         return None
     meta = raw_cred.get("_capture_meta")
     if not isinstance(meta, Mapping):
         return None
     epoch = meta.get("epoch")
+    transport = meta.get("transport")
+    src_ip = meta.get("src_ip")
     dst_ip = meta.get("dst_ip")
     src_port = meta.get("src_port")
     dst_port = meta.get("dst_port")
@@ -4315,6 +4413,9 @@ def _extract_cred_correlation(raw_cred: Any) -> tuple[float, str, int, int] | No
         and not isinstance(epoch, bool)
         and math.isfinite(epoch)
         and epoch > 0
+        and transport in ("tcp", "udp")
+        and isinstance(src_ip, str)
+        and src_ip
         and isinstance(dst_ip, str)
         and dst_ip
         and type(src_port) is int
@@ -4323,7 +4424,7 @@ def _extract_cred_correlation(raw_cred: Any) -> tuple[float, str, int, int] | No
         and 0 < dst_port <= 65535
     ):
         return None
-    return (float(epoch), dst_ip, src_port, dst_port)
+    return (float(epoch), str(transport), src_ip, src_port, dst_ip, dst_port)
 
 
 def _collect_decrypted_credentials(
@@ -4363,8 +4464,8 @@ def _collect_decrypted_credentials(
         row_key = hashlib.sha256(key_payload).hexdigest()
         corr = _extract_cred_correlation(raw_cred)
         if corr is not None:
-            epoch, dst_ip, src_port, dst_port = corr
-            corr_key = f"{row_key}|{dst_ip}|{src_port}|{dst_port}"
+            epoch, transport, src_ip, src_port, dst_ip, dst_port = corr
+            corr_key = f"{row_key}|{transport}|{src_ip}|{src_port}|{dst_ip}|{dst_port}"
             prev_list = committed_obs.get(corr_key, ())
             used = consumed.setdefault(corr_key, set())
             best_idx: int | None = None
@@ -4451,25 +4552,48 @@ def _maybe_start_ecapture(
     return None
 
 
+def _flow_ts_interval(flow: Any) -> tuple[float, float] | None:
+    """提取单条 Flow 的有效 ``[first_ts, last_ts]`` 有限正时间区间；缺失返回 None。"""
+    vals: list[float] = []
+    for raw in (getattr(flow, "first_ts", 0.0), getattr(flow, "last_ts", 0.0)):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
+            vals.append(float(raw))
+    return (min(vals), max(vals)) if vals else None
+
+
 def _merge_pcap_summaries(floor_summary: Any, ec_summary: Any) -> Any:
-    """合并 floor 与 eCapture 摘要：保留 eCapture 独占流，重叠五元组以 max/并集调和避免双计。"""
+    """合并 floor 与 eCapture 摘要：保留 eCapture 独占流，仅当同五元组 ``[first_ts, last_ts]`` 重叠时去重合并。
+
+    在返回的 ``PcapSummary`` 上挂接 ``_fxapk_source_summaries``，使双向归因校验严格在**单文件内**独立执行，
+    绝不把 floor 的出站与 eCapture 的入站跨文件拼接，也不把不重叠的端口复用拓宽为单一区间。
+    """
     if ec_summary is None:
         return floor_summary
     if floor_summary is None:
         return ec_summary
-    merged_by_key: dict[tuple[str, str, int, str, int], Any] = {}
+    merged_flows: list[Any] = []
+    floor_by_key: dict[tuple[str, str, int, str, int], list[Any]] = {}
     for flow in getattr(floor_summary, "flows", []) or ():
+        copied = copy.deepcopy(flow)
+        merged_flows.append(copied)
         key = (flow.proto, flow.src_ip, flow.src_port, flow.dst_ip, flow.dst_port)
-        merged_by_key[key] = copy.deepcopy(flow)
+        floor_by_key.setdefault(key, []).append(copied)
     set_fields = (
         "sni", "ja3", "ja4", "ja4s", "ja4x", "flags",
         "quic_versions", "quic_dcids", "quic_scids", "alpn",
     )
     for ef in getattr(ec_summary, "flows", []) or ():
         key = (ef.proto, ef.src_ip, ef.src_port, ef.dst_ip, ef.dst_port)
-        hit = merged_by_key.get(key)
+        ef_win = _flow_ts_interval(ef)
+        hit = None
+        if ef_win is not None:
+            for cand in floor_by_key.get(key, ()):
+                c_win = _flow_ts_interval(cand)
+                if c_win is not None and c_win[0] <= ef_win[1] and ef_win[0] <= c_win[1]:
+                    hit = cand
+                    break
         if hit is None:
-            merged_by_key[key] = copy.deepcopy(ef)
+            merged_flows.append(copy.deepcopy(ef))
             continue
         hit.packets = max(int(hit.packets), int(ef.packets))
         hit.bytes_ = max(int(hit.bytes_), int(ef.bytes_))
@@ -4492,18 +4616,56 @@ def _merge_pcap_summaries(floor_summary: Any, ec_summary: Any) -> Any:
             seen_dns.add(dkey)
             dns_records.append(copy.deepcopy(rec))
     f_status = str(getattr(floor_summary, "parse_status", "ok") or "ok")
-    return pcap_ingest.PcapSummary(
-        flows=list(merged_by_key.values()),
+    merged = pcap_ingest.PcapSummary(
+        flows=merged_flows,
         dns_queries=dns_queries,
         dns_records=dns_records,
         # 保留 floor 自身的解析状态，绝不用 eCapture 解析失败覆写成功的 floor_parse_status。
         parse_status=f_status,
         error=getattr(floor_summary, "error", None),
     )
+    sources: list[Any] = []
+    for src in (floor_summary, ec_summary):
+        nested = getattr(src, "_fxapk_source_summaries", None)
+        if isinstance(nested, tuple) and nested:
+            sources.extend(nested)
+        else:
+            sources.append(src)
+    setattr(merged, "_fxapk_source_summaries", tuple(sources))
+    return merged
 
 
 def _as_nonneg_int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _is_conn_target_confirmed(
+    proto: str,
+    rip: str,
+    rport: int,
+    lport: int,
+    ft: float,
+    lt: float,
+    snapshot_table: Any,
+) -> bool:
+    """校验单条 ``(proto, lport, rip, rport, [ft, lt])`` 具备非冲突的本地端口级目标 UID 确证（拒绝 probable 回退）。"""
+    fam = socket_attr._proto_family(proto)
+    conn_attr = socket_attr.attribute_connections(
+        [socket_attr.PcapEndpoint(
+            remote_ip=rip,
+            remote_port=rport,
+            proto=proto,
+            conns=[socket_attr.PcapConn(lport, ft, lt)],
+        )],
+        snapshot_table,
+    )
+    hit = conn_attr.get((fam, rip, rport))
+    return (
+        isinstance(hit, dict)
+        and hit.get("is_target_app") is True
+        and hit.get("attribution") == "confirmed"
+        and "local_port" in (hit.get("matched_by") or ())
+    )
 
 
 def _count_same_conn_target_bidirectional(
@@ -4511,83 +4673,80 @@ def _count_same_conn_target_bidirectional(
     pcap_app_attr: Mapping[str, Any],
     *,
     snapshot_table: Any = None,
+    source_summaries: tuple[Any, ...] | None = None,
 ) -> int | None:
-    """统计存在**同一五元组连接**双向载荷且归因到目标的业务端点数（防止跨本地端口拼凑 bidirectional）。"""
-    flows = getattr(summary, "flows", None)
-    if not isinstance(flows, list) or not flows:
-        return None
-    if not all(hasattr(f, "src_ip") and hasattr(f, "dst_ip") and hasattr(f, "payload_bytes") for f in flows):
-        return None
-    # conn_key = (proto, local_ip, local_port, remote_ip, remote_port) -> [out_b, in_b, first_ts, last_ts]
-    conns: dict[tuple[str, str, int, str, int], list[float]] = {}
-    for f in flows:
-        dst_pub = pcap_ingest._ip_public(f.dst_ip)
-        src_pub = pcap_ingest._ip_public(f.src_ip)
-        if dst_pub and not src_pub:
-            remote_is_dst = True
-        elif src_pub and not dst_pub:
-            remote_is_dst = False
-        elif dst_pub and src_pub:
-            flags = getattr(f, "flags", ()) or ()
-            if "syn" in flags and "synack" not in flags:
+    """统计存在**单文件内同一五元组连接**双向载荷且具备连接级目标归因的业务端点数。"""
+    if source_summaries is not None:
+        summaries = tuple(s for s in source_summaries if s is not None)
+    else:
+        nested = getattr(summary, "_fxapk_source_summaries", None)
+        summaries = nested if isinstance(nested, tuple) and nested else (summary,)
+    saw_valid_flows = False
+    verified_eps: set[str] = set()
+    for src_summary in summaries:
+        flows = getattr(src_summary, "flows", None)
+        if not isinstance(flows, list):
+            return None
+        if flows and not all(hasattr(f, "src_ip") and hasattr(f, "dst_ip") and hasattr(f, "payload_bytes") for f in flows):
+            return None
+        if flows:
+            saw_valid_flows = True
+        # conn_key = (proto, local_ip, local_port, remote_ip, remote_port) -> (out_windows, in_windows)
+        conns: dict[tuple[str, str, int, str, int], tuple[list[tuple[float, float]], list[tuple[float, float]]]] = {}
+        for f in flows:
+            dst_pub = pcap_ingest._ip_public(f.dst_ip)
+            src_pub = pcap_ingest._ip_public(f.src_ip)
+            if dst_pub and not src_pub:
                 remote_is_dst = True
-            elif "synack" in flags:
+            elif src_pub and not dst_pub:
                 remote_is_dst = False
+            elif dst_pub and src_pub:
+                flags = getattr(f, "flags", ()) or ()
+                if "syn" in flags and "synack" not in flags:
+                    remote_is_dst = True
+                elif "synack" in flags:
+                    remote_is_dst = False
+                else:
+                    remote_is_dst = int(f.dst_port) <= int(f.src_port)
             else:
-                remote_is_dst = int(f.dst_port) <= int(f.src_port)
-        else:
-            continue
-        if remote_is_dst:
-            local_ip, local_port, remote_ip, remote_port = str(f.src_ip), int(f.src_port), str(f.dst_ip), int(f.dst_port)
-        else:
-            local_ip, local_port, remote_ip, remote_port = str(f.dst_ip), int(f.dst_port), str(f.src_ip), int(f.src_port)
-        if pcap_ingest.is_known_intercept_ip(remote_ip) or pcap_ingest.is_infrastructure_endpoint(remote_ip, remote_port):
-            continue
-        proto = str(f.proto)
-        ckey = (proto, local_ip, local_port, remote_ip, remote_port)
-        rec = conns.get(ckey)
-        if rec is None:
-            rec = [0.0, 0.0, 0.0, 0.0]
-            conns[ckey] = rec
-        pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
-        rec[0 if remote_is_dst else 1] += pbytes
-        ft = float(getattr(f, "first_ts", 0.0) or 0.0)
-        lt = float(getattr(f, "last_ts", 0.0) or 0.0)
-        if ft and (rec[2] == 0.0 or ft < rec[2]):
-            rec[2] = ft
-        if lt > rec[3]:
-            rec[3] = lt
-    bidir_by_ep: dict[str, list[tuple[str, str, int, int, float, float]]] = {}
-    for (proto, _lip, lport, rip, rport), (out_b, in_b, ft, lt) in conns.items():
-        if out_b > 0 and in_b > 0:
-            bidir_by_ep.setdefault(f"{proto}/{rip}:{rport}", []).append((proto, rip, rport, lport, ft, lt))
-    verified = 0
-    for ep_key, ep_conns in bidir_by_ep.items():
-        ep_attr = pcap_app_attr.get(ep_key)
-        if not (isinstance(ep_attr, dict) and ep_attr.get("is_target_app") is True):
-            continue
-        if snapshot_table is None:
-            verified += 1
-            continue
-        # 若端点级已通过具体本地端口确证（如 50000），则另一条未命中本地端口的双向连接（如 50500）不得借用 probable 冒充目标。
-        require_confirmed = ep_attr.get("attribution") == "confirmed"
-        for proto, rip, rport, lport, ft, lt in ep_conns:
-            fam = socket_attr._proto_family(proto)
-            conn_attr = socket_attr.attribute_connections(
-                [socket_attr.PcapEndpoint(
-                    remote_ip=rip,
-                    remote_port=rport,
-                    proto=proto,
-                    conns=[socket_attr.PcapConn(lport, ft, lt)],
-                )],
-                snapshot_table,
-            )
-            hit = conn_attr.get((fam, rip, rport))
-            if isinstance(hit, dict) and hit.get("is_target_app") is True:
-                if not require_confirmed or hit.get("attribution") == "confirmed":
-                    verified += 1
-                    break
-    return verified
+                continue
+            pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
+            if pbytes <= 0:
+                continue
+            if remote_is_dst:
+                local_ip, local_port, remote_ip, remote_port = str(f.src_ip), int(f.src_port), str(f.dst_ip), int(f.dst_port)
+            else:
+                local_ip, local_port, remote_ip, remote_port = str(f.dst_ip), int(f.dst_port), str(f.src_ip), int(f.src_port)
+            if pcap_ingest.is_known_intercept_ip(remote_ip) or pcap_ingest.is_infrastructure_endpoint(remote_ip, remote_port):
+                continue
+            proto = str(f.proto)
+            ckey = (proto, local_ip, local_port, remote_ip, remote_port)
+            bucket = conns.get(ckey)
+            if bucket is None:
+                bucket = ([], [])
+                conns[ckey] = bucket
+            ft = float(getattr(f, "first_ts", 0.0) or 0.0)
+            lt = float(getattr(f, "last_ts", 0.0) or 0.0)
+            bucket[0 if remote_is_dst else 1].append((ft, lt))
+        for (proto, _lip, lport, rip, rport), (out_wins, in_wins) in conns.items():
+            if not (out_wins and in_wins):
+                continue
+            ep_key = f"{proto}/{rip}:{rport}"
+            if ep_key in verified_eps:
+                continue
+            ep_attr = pcap_app_attr.get(ep_key)
+            if not (isinstance(ep_attr, dict) and ep_attr.get("is_target_app") is True):
+                continue
+            if snapshot_table is None:
+                verified_eps.add(ep_key)
+                continue
+            # 只要存在 snapshot_table，必须要求出站与入站各自具备非冲突的本地端口级 confirmed 目标匹配，
+            # 绝不放行仅按远端 IP:port 命中的 probable 回退，也防止同文件内被错误拼接的远隔时间窗绕过冲突检查。
+            if any(_is_conn_target_confirmed(proto, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in out_wins) and any(
+                _is_conn_target_confirmed(proto, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in in_wins
+            ):
+                verified_eps.add(ep_key)
+    return len(verified_eps) if saw_valid_flows else None
 
 
 def _build_capture_quality(
@@ -4599,8 +4758,9 @@ def _build_capture_quality(
     runtime_variant: str = "original-runtime",
     snapshot_table: Any = None,
     floor_parse_status: str | None = None,
+    source_summaries: tuple[Any, ...] | None = None,
 ) -> dict[str, object]:
-    """构建严格业务证据质量：在基线之上强制同一连接双向归因，并支持独立保留 floor_parse_status。"""
+    """构建严格业务证据质量：在基线之上强制单文件同连接双向归因，并支持独立保留 floor_parse_status。"""
     quality = _build_capture_quality_base(
         floor_summary,
         mitm_endpoints,
@@ -4613,7 +4773,10 @@ def _build_capture_quality(
     if orig_floor_bidir > 0 and floor_summary is not None:
         try:
             strict_floor_bidir = _count_same_conn_target_bidirectional(
-                floor_summary, pcap_app_attr, snapshot_table=snapshot_table,
+                floor_summary,
+                pcap_app_attr,
+                snapshot_table=snapshot_table,
+                source_summaries=source_summaries,
             )
         except Exception:  # noqa: BLE001 - quality guard must not crash capture
             logger.exception("[capture] 校验同连接双向归因失败（保留基线计数）")
@@ -4739,14 +4902,20 @@ def _start_ecapture(
     run_nonce = uuid.uuid4().hex[:16]
     remote_pcapng = f"/data/local/tmp/fxapk_ecap_{tag}_{run_nonce}.pcapng"
     remote_pid = f"/data/local/tmp/fxapk_ecap_{tag}_{run_nonce}.pid"
+    remote_bin = f"/data/local/tmp/fxapk_ecap_bin_{tag}_{run_nonce}"
     launched = False
+    owned_bin = ""
+    stage_receipt: dict[str, Any] = receipt if receipt is not None else {}
     try:
         if not tools.adb_path():
             _set_ecapture_receipt(receipt, "adb_missing")
             return None
-        ec_bin = _find_or_push_ecapture(serial, **({"receipt": receipt} if receipt is not None else {}))
+        ec_bin = _find_or_push_ecapture(serial, receipt=stage_receipt, remote_bin=remote_bin)
         if not ec_bin:
             return None
+        if ec_bin == remote_bin:
+            owned_bin = ec_bin
+        expected_sha = capability_probe.parse_ecapture_sha256(str(stage_receipt.get("verified_sha256") or ""))
         uids = _resolve_target_uids(package, serial, pid=observed_pid)
         valid_uids = tuple(dict.fromkeys(u for u in uids if isinstance(u, str) and u.isdigit()))
         effective_pid = observed_pid
@@ -4763,6 +4932,9 @@ def _start_ecapture(
                     "且无法通过活跃目标 PID 唯一收敛，拒绝启动以避免捕获其它分身/用户流量"
                 )
                 _set_ecapture_receipt(receipt, "target_uid_ambiguous", warn, candidate_uids=valid_uids)
+            if owned_bin and not _remove_remote_files([owned_bin], serial) and receipt is not None:
+                receipt["cleanup_verified"] = False
+                receipt["remote_bin"] = owned_bin
             logger.warning("[capture] %s", warn)
             return None
         libssl = _validate_ecapture_libssl_path(_discover_ecapture_libssl(package, serial)) or ""
@@ -4773,8 +4945,14 @@ def _start_ecapture(
         if libssl:
             cmd_parts.extend(["--libssl", provision._shq(libssl)])
         ec_cmd = " ".join(cmd_parts)
+        reverify = (
+            f"{{ {capability_probe.ecapture_remote_sha256_cmd(expected_sha, ec_bin)}; }} || exit 1; "
+            if expected_sha and owned_bin
+            else ""
+        )
         launch = (
             '[ "$(id -u)" = 0 ] || exit 1; '
+            f"{reverify}"
             "umask 077; "
             f"rm -f {q_pcap} {q_pid}; "
             f"nohup {ec_cmd} >/dev/null 2>&1 & "
@@ -4784,17 +4962,20 @@ def _start_ecapture(
         launched = True
         if not provision._adb_root_shell(launch, serial):
             logger.info("[capture] eCapture：未能以 root 起或起后即退，清理并降级")
-            cleaned = _cleanup_ecapture_remote(remote_pid, remote_pcapng, serial, remove_pcap=True)
+            cleaned = _cleanup_ecapture_remote(
+                remote_pid, remote_pcapng, serial, remove_pcap=True, remote_bin=owned_bin,
+            )
             warn = ""
             if not cleaned:
-                warn = (
-                    f"eCapture：启动失败且远端清理未验证，已保留 {remote_pid} 与 {remote_pcapng} 供人工排查恢复"
-                )
+                left = [remote_pid, remote_pcapng, *([owned_bin] if owned_bin else [])]
+                warn = f"eCapture：启动失败且远端清理未验证，已保留 {', '.join(left)} 供人工排查恢复"
             _set_ecapture_receipt(receipt, "launch_failed", warn)
             if not cleaned and receipt is not None:
                 receipt["cleanup_verified"] = False
                 receipt["pid_path"] = remote_pid
                 receipt["remote_pcapng"] = remote_pcapng
+                if owned_bin:
+                    receipt["remote_bin"] = owned_bin
             return None
         logger.info(
             "[capture] eCapture：内核 TLS/QUIC 捕获已起（%s → %s，uid=%s，libssl=%s）",
@@ -4806,22 +4987,31 @@ def _start_ecapture(
             serial=serial,
             uid=uid,
             libssl=libssl,
+            bin_path=owned_bin,
         )
     except Exception:
         logger.exception("[capture] eCapture：启动异常（降级，不阻断）")
         cleaned = True
         if launched:
-            cleaned = _cleanup_ecapture_remote(remote_pid, remote_pcapng, serial, remove_pcap=True)
+            cleaned = _cleanup_ecapture_remote(
+                remote_pid, remote_pcapng, serial, remove_pcap=True, remote_bin=owned_bin,
+            )
+        elif owned_bin:
+            cleaned = _remove_remote_files([owned_bin], serial)
+        left = [*([] if not launched else [remote_pid, remote_pcapng]), *([owned_bin] if owned_bin else [])]
         warn = (
-            f"eCapture：启动异常且远端清理未验证，已保留 {remote_pid} 与 {remote_pcapng} 供人工排查恢复"
+            f"eCapture：启动异常且远端清理未验证，已保留 {', '.join(left)} 供人工排查恢复"
             if not cleaned
             else ""
         )
         _set_ecapture_receipt(receipt, "start_error", warn)
         if not cleaned and receipt is not None:
             receipt["cleanup_verified"] = False
-            receipt["pid_path"] = remote_pid
-            receipt["remote_pcapng"] = remote_pcapng
+            if launched:
+                receipt["pid_path"] = remote_pid
+                receipt["remote_pcapng"] = remote_pcapng
+            if owned_bin:
+                receipt["remote_bin"] = owned_bin
         return None
 
 
@@ -5128,7 +5318,12 @@ def _stop_ecapture(handle: _EcaptureHandle, out_path: Path) -> tuple[Path | None
                     handle.remote_pcapng,
                 )
             if handle.cleanup_verified:
-                provision._adb_root_shell(f"rm -f {q_pid}; true", serial)
+                non_pcap = [handle.pid_path, *([handle.bin_path] if handle.bin_path else [])]
+                if not _remove_remote_files(non_pcap, serial):
+                    handle.cleanup_verified = False
+                    rm_msg = f"eCapture：root 删除远端 pidfile/二进制未确认成功，恢复路径：{', '.join(non_pcap)}"
+                    logger.warning("[capture] %s", rm_msg)
+                    handle.cleanup_warnings.append(rm_msg)
             return None, None
         try:
             os.chmod(tmp, 0o600)
@@ -5139,14 +5334,26 @@ def _stop_ecapture(handle: _EcaptureHandle, out_path: Path) -> tuple[Path | None
         except OSError:
             logger.exception("[capture] eCapture：原子替换 %s 失败（保留远端文件）", local)
             if handle.cleanup_verified:
-                provision._adb_root_shell(f"rm -f {q_pid}; true", serial)
+                non_pcap = [handle.pid_path, *([handle.bin_path] if handle.bin_path else [])]
+                if not _remove_remote_files(non_pcap, serial):
+                    handle.cleanup_verified = False
+                    rm_msg = f"eCapture：root 删除远端 pidfile/二进制未确认成功，恢复路径：{', '.join(non_pcap)}"
+                    logger.warning("[capture] %s", rm_msg)
+                    handle.cleanup_warnings.append(rm_msg)
             return None, None
         if handle.cleanup_verified:
-            provision._adb_root_shell(f"rm -f {q_pcap} {q_pid}; true", serial)
+            to_remove = [handle.remote_pcapng, handle.pid_path, *([handle.bin_path] if handle.bin_path else [])]
+            if not _remove_remote_files(to_remove, serial):
+                handle.cleanup_verified = False
+                rm_msg = (
+                    "eCapture：root 删除远端捕获文件/pidfile/二进制未确认成功（仍可能残留敏感文件），"
+                    f"恢复路径：{', '.join(to_remove)}"
+                )
+                logger.warning("[capture] %s", rm_msg)
+                handle.cleanup_warnings.append(rm_msg)
         else:
-            keep_msg = (
-                f"eCapture：因进程退出未验证，已保持 0600 保留设备侧 {handle.remote_pcapng} 与 {handle.pid_path}"
-            )
+            retained = [handle.remote_pcapng, handle.pid_path, *([handle.bin_path] if handle.bin_path else [])]
+            keep_msg = f"eCapture：因进程退出未验证，已保留设备侧 {', '.join(retained)}（捕获文件保持 0600）"
             logger.warning("[capture] %s", keep_msg)
             handle.cleanup_warnings.append(keep_msg)
         from fxapk.dynamic._pcap_wire import extract_pcapng_dsb_keylog

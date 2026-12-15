@@ -247,9 +247,11 @@ _CRED_FIELDS = _CRED_FIELDS_H12 + (
     "http3.headers.authorization",  # 13
     "http3.headers.cookie",         # 14
 )
-#: 凭据包级关联元数据（7 列；与 10/15 列基线相加为 17/22 列，零列数冲突），仅用于跨文件重叠去重，不落盘。
+#: 凭据包级关联元数据（9 列；与 10/15 列基线相加为 19/24 列，零列数冲突），仅用于跨文件重叠去重，不落盘。
 _CRED_META_FIELDS = (
     "frame.time_epoch",
+    "ip.src",
+    "ipv6.src",
     "ip.dst",
     "ipv6.dst",
     "tcp.srcport",
@@ -415,7 +417,7 @@ def extract_decrypted_http(pcap_path: str, keylog_path: str) -> list[HttpRequest
 
 
 def _parse_cred_capture_meta(cols: list[str], offset: int) -> dict[str, Any] | None:
-    """解析追加的 7 列包级关联元数据（epoch/dst_ip/src_port/dst_port）；全无效时返回 None。"""
+    """解析追加的 9 列包级关联元数据（epoch/transport/src_ip/dst_ip/src_port/dst_port）；全无效时返回 None。"""
     epoch: float | None = None
     raw_epoch = _col(cols, offset)
     if raw_epoch:
@@ -425,28 +427,47 @@ def _parse_cred_capture_meta(cols: list[str], offset: int) -> dict[str, Any] | N
                 epoch = val
         except ValueError:
             epoch = None
-    dst_ip = ""
-    raw_ip = _col(cols, offset + 1) or _col(cols, offset + 2)
-    if raw_ip:
-        try:
-            dst_ip = str(ipaddress.ip_address(raw_ip))
-        except ValueError:
-            dst_ip = ""
 
-    def _port(a: str, b: str) -> int | None:
-        raw_p = a or b
+    def _norm_ip(v4: str, v6: str) -> str:
+        if v4 and v6:
+            return ""  # 隧道嵌套双栈存在歧义，fail-closed 不猜
+        raw_ip = v4 or v6
+        if not raw_ip:
+            return ""
+        try:
+            return str(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            return ""
+
+    def _one_port(raw_p: str) -> int | None:
         if raw_p.isdigit():
             p = int(raw_p)
             if 0 < p <= 65535:
                 return p
         return None
 
-    src_port = _port(_col(cols, offset + 3), _col(cols, offset + 4))
-    dst_port = _port(_col(cols, offset + 5), _col(cols, offset + 6))
-    if epoch is None and not dst_ip and src_port is None and dst_port is None:
+    src_ip = _norm_ip(_col(cols, offset + 1), _col(cols, offset + 2))
+    dst_ip = _norm_ip(_col(cols, offset + 3), _col(cols, offset + 4))
+    tcp_sp = _one_port(_col(cols, offset + 5))
+    udp_sp = _one_port(_col(cols, offset + 6))
+    tcp_dp = _one_port(_col(cols, offset + 7))
+    udp_dp = _one_port(_col(cols, offset + 8))
+    has_tcp = tcp_sp is not None or tcp_dp is not None
+    has_udp = udp_sp is not None or udp_dp is not None
+    if has_tcp and has_udp:
+        transport, src_port, dst_port = "", None, None
+    elif has_tcp:
+        transport, src_port, dst_port = "tcp", tcp_sp, tcp_dp
+    elif has_udp:
+        transport, src_port, dst_port = "udp", udp_sp, udp_dp
+    else:
+        transport, src_port, dst_port = "", None, None
+    if epoch is None and not transport and not src_ip and not dst_ip and src_port is None and dst_port is None:
         return None
     return {
         "epoch": epoch,
+        "transport": transport,
+        "src_ip": src_ip,
         "dst_ip": dst_ip,
         "src_port": src_port,
         "dst_port": dst_port,
@@ -454,7 +475,7 @@ def _parse_cred_capture_meta(cols: list[str], offset: int) -> dict[str, Any] | N
 
 
 def parse_decrypted_credentials(text: str) -> list[dict[str, Any]]:
-    """解析凭据 TSV（兼容 10/15 列基线与 17/22 列含包级关联元数据）→ **未脱敏** raw credential payload 列表。绝不抛。
+    """解析凭据 TSV（兼容 10/15 列基线与 19/24 列含包级关联元数据）→ **未脱敏** raw credential payload 列表。绝不抛。
 
     ★脱敏不在此做（本模块不依赖 cryptohook）：caller（capture）须对每条 payload 调
     ``cryptohook.normalize_credential_event`` 脱敏后再落库/落报告，绝不把明文 token 写进 runtime_report.json。
