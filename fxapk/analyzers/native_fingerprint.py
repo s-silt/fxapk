@@ -411,7 +411,7 @@ def _validate_elf_structure(data: bytes, *, require_dynamic: bool = False) -> tu
 
     ph_fmt = endian + ("IIQQQQQQ" if bits == 64 else "IIIIIIII")
     address_limit = 1 << bits
-    loads: list[tuple[int, int, int, int]] = []
+    loads: list[tuple[int, int, int, int, int]] = []
     load_permissions: dict[int, int] = {}
     dynamic_span: tuple[int, int, int] | None = None
     _charge_elf_work(64 * e_phnum)
@@ -439,38 +439,33 @@ def _validate_elf_structure(data: bytes, *, require_dynamic: bool = False) -> tu
             ):
                 return False, 0
             if p_memsz:
-                loads.append((p_vaddr, p_offset, p_filesz, p_memsz))
+                loads.append((p_vaddr, p_offset, p_filesz, p_memsz, p_align))
                 load_permissions[p_vaddr] = p_flags
         else:
             if dynamic_span is not None or not p_filesz or p_filesz != p_memsz:
                 return False, 0
             dynamic_span = (p_vaddr, p_offset, p_filesz)
-    if not any(filesz for _, _, filesz, _ in loads):
+    if not any(filesz for _, _, filesz, _, _ in loads):
         return False, 0
     loads.sort()
     previous_end = 0
-    for vaddr, _, _, memsz in loads:
+    for vaddr, _, _, memsz, _ in loads:
         if vaddr < previous_end:
             return False, 0
         previous_end = vaddr + memsz
     if loads:
-        assessed_page_size = False
-        for page_size in (4096, 16384):
-            previous_page_end = 0
-            page_overlap = False
-            for vaddr, offset, _, memsz in loads:
-                if (vaddr - offset) % page_size:
-                    break
-                page_start = vaddr - vaddr % page_size
-                if page_start < previous_page_end:
-                    page_overlap = True
-                previous_page_end = ((vaddr + memsz + page_size - 1) // page_size) * page_size
-            else:
-                assessed_page_size = True
-                if page_overlap:
-                    return False, -1
-        if not assessed_page_size:
-            return False, -1
+        max_seg_align = max(align for _, _, _, _, align in loads)
+        effective_page_size = max(4096, min(max_seg_align, 65536))
+        previous_page_end = 0
+        for vaddr, offset, _, memsz, _ in loads:
+            if (vaddr - offset) % effective_page_size:
+                return False, -1
+            page_start = vaddr - vaddr % effective_page_size
+            if page_start < previous_page_end:
+                return False, -1
+            previous_page_end = (
+                (vaddr + memsz + effective_page_size - 1) // effective_page_size
+            ) * effective_page_size
     if sectionless:
         return False, -1
     if unsupported_sections:
@@ -521,7 +516,7 @@ def _validate_elf_structure(data: bytes, *, require_dynamic: bool = False) -> tu
             if sh_type != _SHT_NOBITS:
                 allocated_file_spans.append((sh_offset, sh_offset + sh_size))
         while load_idx < len(loads):
-            vaddr, offset, filesz, memsz = loads[load_idx]
+            vaddr, offset, filesz, memsz, _ = loads[load_idx]
             if addr < vaddr + memsz:
                 break
             load_idx += 1
@@ -633,7 +628,7 @@ def _validate_elf_structure(data: bytes, *, require_dynamic: bool = False) -> tu
         if gnu_hash_addr is not None:
             if gnu_hash_addr % (bits // 8) or not any(
                 vaddr <= gnu_hash_addr and gnu_hash_addr + 16 <= vaddr + filesz
-                for vaddr, _, filesz, _ in loads
+                for vaddr, _, filesz, _, _ in loads
             ):
                 return False, 0
         if hash_addr is None:
@@ -647,7 +642,7 @@ def _validate_elf_structure(data: bytes, *, require_dynamic: bool = False) -> tu
         if hash_addr % 4:
             return False, 0
 
-        for vaddr, offset, filesz, _ in loads:
+        for vaddr, offset, filesz, _, _ in loads:
             delta = hash_addr - vaddr
             if 0 <= delta and delta + 8 <= filesz:
                 if gnu_hash_addr is not None:

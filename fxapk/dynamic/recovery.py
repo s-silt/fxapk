@@ -16,6 +16,7 @@ import time
 import uuid
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 from fxapk.core import device, tools
 from fxapk.core.fetch_intake import _process, file_hash
@@ -32,6 +33,8 @@ _MAX_CHUNK_BYTES = 8 * 1024**2
 _MAX_TOTAL_BYTES = 32 * 1024**2
 _MAX_RANGES = 32
 _PAGE_SIZE = 4096
+_MIN_PAGE_SIZE = 4096
+_MAX_PAGE_SIZE = 65536
 _ROOT_MODE_CACHE: dict[str, str] = {}
 
 _EXCLUDED_MAP_PREFIXES: tuple[str, ...] = (
@@ -125,6 +128,30 @@ def _adb_shell_plain(serial: str, argv_after_shell: list[str], *, timeout: float
     return run.stdout
 
 
+def _validate_page_size(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("invalid_page_size")
+    if not (_MIN_PAGE_SIZE <= value <= _MAX_PAGE_SIZE) or (value & (value - 1)) != 0:
+        raise ValueError("invalid_page_size")
+    return value
+
+
+def probe_device_page_size(serial: str | None) -> int:
+    """Query device kernel page size via ``getconf PAGESIZE`` (4096..65536 power of two; fallback 4096)."""
+    if not isinstance(serial, str) or not _SERIAL_RE.fullmatch(serial):
+        return _PAGE_SIZE
+    try:
+        raw = _adb(serial, "getconf PAGESIZE", 4096).strip()
+        tok = raw.split()[0] if raw else ""
+        if tok.isdigit():
+            parsed = int(tok)
+            if _MIN_PAGE_SIZE <= parsed <= _MAX_PAGE_SIZE and (parsed & (parsed - 1)) == 0:
+                return parsed
+    except Exception:  # noqa: BLE001 — offline or unsupported getconf falls back to 4096
+        logger.debug("[recovery] 探测设备页大小失败，回退 4096", exc_info=True)
+    return _PAGE_SIZE
+
+
 def select_memory_ranges_from_maps(
     raw_maps: str,
     package: str = "",
@@ -132,6 +159,7 @@ def select_memory_ranges_from_maps(
     max_ranges: int = _MAX_RANGES,
     max_chunk_bytes: int = _MAX_CHUNK_BYTES,
     max_total_bytes: int = _MAX_TOTAL_BYTES,
+    page_size: int = _PAGE_SIZE,
 ) -> list[dict[str, int]]:
     """Prioritize readable DEX/memfd/app-dalvik/anon regions from ``/proc/<pid>/maps``.
 
@@ -139,6 +167,7 @@ def select_memory_ranges_from_maps(
     regions larger than ``max_chunk_bytes`` into page-aligned slices capped at
     ``max_ranges`` and ``max_total_bytes`` (default 32 chunks / 32 MiB).
     """
+    ps = _validate_page_size(page_size)
     candidates: list[tuple[int, int, int]] = []  # (priority_tier, start, end)
     pkg_token = package.strip()
     for line in raw_maps.splitlines():
@@ -155,7 +184,7 @@ def select_memory_ranges_from_maps(
             logger.debug("[recovery] 跳过无法解析的 maps 地址段：%s", parts[0])
             continue
         size = end - start
-        if size < _PAGE_SIZE or start % _PAGE_SIZE != 0 or size % _PAGE_SIZE != 0:
+        if size < ps or start % ps != 0 or size % ps != 0:
             continue
         name = parts[5].strip() if len(parts) > 5 else ""
         lower = name.lower()
@@ -194,8 +223,8 @@ def select_memory_ranges_from_maps(
             remaining_region = end - cursor
             remaining_budget = max_total_bytes - total
             chunk = min(remaining_region, max_chunk_bytes, remaining_budget)
-            chunk = (chunk // _PAGE_SIZE) * _PAGE_SIZE
-            if chunk < _PAGE_SIZE:
+            chunk = (chunk // ps) * ps
+            if chunk < ps:
                 break
             selected.append({"address": cursor, "size": chunk})
             cursor += chunk
@@ -214,7 +243,20 @@ def _identity(serial: str, pid: int, process_name: str) -> dict:
     return {"pid": pid, "process_name": name, "start_ticks": start}
 
 
-def _ranges(serial: str, pid: int, config: dict, folder: Path) -> list[dict]:
+def _ranges(
+    serial: str,
+    pid: int,
+    config: dict,
+    folder: Path,
+    *,
+    page_size: int | None = None,
+) -> list[dict]:
+    if page_size is not None:
+        ps = _validate_page_size(page_size)
+    elif config.get("page_size") is not None:
+        ps = _validate_page_size(config.get("page_size"))
+    else:
+        ps = probe_device_page_size(serial)
     raw_maps = _adb(serial, f"cat /proc/{pid}/maps")
     (folder / "maps.txt").write_text(raw_maps, encoding="utf-8")
     readable = []
@@ -230,6 +272,7 @@ def _ranges(serial: str, pid: int, config: dict, folder: Path) -> list[dict]:
             selections = select_memory_ranges_from_maps(
                 raw_maps,
                 str(config.get("process_name") or ""),
+                page_size=ps,
             )
             if not selections:
                 raise ValueError("no_candidate_memory_ranges")
@@ -245,7 +288,7 @@ def _ranges(serial: str, pid: int, config: dict, folder: Path) -> list[dict]:
     for selection in selections:
         address = integer(selection.get("address"))
         size = integer(selection.get("size"), 112, 8 * 1024**2)
-        if address % 4096 or size % 4096:
+        if address % ps or size % ps:
             raise ValueError("runtime_ranges_require_page_alignment")
         if not any(row["start"] <= address and address + size <= row["end"] for row in readable):
             raise ValueError("runtime_range_not_readable")
@@ -273,10 +316,15 @@ def capture(config: dict, folder: Path) -> dict:
             raise ValueError("runtime_module_selection_invalid")
         import frida  # type: ignore[import-not-found]  # optional dynamic extra; checked before device access
     before = _identity(serial, pid, name)
-    ranges = _ranges(serial, pid, config, folder)
+    page_size = (
+        _validate_page_size(config.get("page_size"))
+        if config.get("page_size") is not None
+        else probe_device_page_size(serial)
+    )
+    ranges = _ranges(serial, pid, config, folder, page_size=page_size)
     run_id = uuid.uuid4().hex
     receipt = {"state": "running", "reason_codes": [], "run_id": run_id, "serial": serial,
-               "identity": before, "ranges": ranges, "backend": config.get("backend"),
+               "identity": before, "page_size": page_size, "ranges": ranges, "backend": config.get("backend"),
                "dex_files": [], "compact_dex_inventory": [], "source_binding_verified": False,
                "started_unix_ns": time.time_ns()}
     write_json(folder / "capture.json", receipt)
@@ -305,7 +353,11 @@ def capture(config: dict, folder: Path) -> dict:
         # Root, ptrace-free reads of only preselected pages; no SIGSTOP or process changes.
         for region in ranges:
             address, size = int(region["address"], 16), region["size"]
-            text = _adb(serial, f"dd if=/proc/{pid}/mem bs=4096 skip={address // 4096} count={size // 4096} 2>/dev/null | base64", 12 * 1024**2)
+            text = _adb(
+                serial,
+                f"dd if=/proc/{pid}/mem bs={page_size} skip={address // page_size} count={size // page_size} 2>/dev/null | base64",
+                12 * 1024**2,
+            )
             raw = base64.b64decode("".join(text.split()), validate=True)
             if len(raw) != size:
                 receipt["reason_codes"].append("proc_memory_short_read")

@@ -134,6 +134,7 @@ class _MitmStartupError(RuntimeError):
 # （Android N+ 系统校验入口）。best-effort：单个 hook 失败不影响其它。
 FRIDA_UNPINNING_JS: str = r"""
 // fxapk 内置通用 SSL unpinning（best-effort，覆盖最常见的 pinning 路径）。
+if (typeof Java !== "undefined" && Java && Java.available) {
 Java.perform(function () {
     // 1) 自定义 TrustManager：替换为全放行的 X509TrustManager。
     try {
@@ -189,6 +190,7 @@ Java.perform(function () {
         console.log('[apkscan] TrustManagerImpl hook skip: ' + e);
     }
 });
+}
 """
 
 # ★#8 合法抓包模式（both=mitm+floor；floor-only/no-proxy=不设代理只带外抓；mitm-only=不起 floor）。
@@ -1740,25 +1742,41 @@ _BRIDGE_RESPONSE = "frida:bridge-loaded"
 #: ``Script.evaluate`` 装成真正的全局值。**必须排在任何 ``Java.perform`` 之前。**
 _FRIDA_JAVA_BRIDGE_LOADER_JS = r"""
 (() => {
-  Object.defineProperty(globalThis, "Java", {
-    enumerable: true,
-    configurable: true,
-    get() {
-      let bridge;
-      send({ type: "frida:load-bridge", name: "Java" });
-      recv("frida:bridge-loaded", message => {
-        bridge = Script.evaluate(
-          "/frida/bridges/" + message.filename,
+  function defineBridge(name) {
+    if (typeof globalThis[name] !== "undefined") return;
+    let loaded = false;
+    let value;
+    Object.defineProperty(globalThis, name, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (loaded) return value;
+        let filename = "";
+        let source = "";
+        send({ type: "frida:load-bridge", name: name });
+        recv("frida:bridge-loaded", message => {
+          filename = (message && message.filename) ? String(message.filename) : (name.toLowerCase() + ".js");
+          source = (message && typeof message.source === "string") ? message.source : "";
+        }).wait();
+        if (!source) {
+          value = undefined;
+          loaded = true;
+          return undefined;
+        }
+        value = Script.evaluate(
+          "/frida/bridges/" + filename,
           "(function () { " + [
-            message.source,
-            'Object.defineProperty(globalThis, "Java", { value: bridge });',
+            source,
+            'Object.defineProperty(globalThis, ' + JSON.stringify(name) + ', { value: bridge, enumerable: true, configurable: true });',
             "return bridge;"
           ].join("\n") + " })();"
         );
-      }).wait();
-      return bridge;
-    }
-  });
+        loaded = true;
+        return value;
+      }
+    });
+  }
+  defineBridge("Java");
 })();
 """
 
@@ -1808,9 +1826,10 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
                     "——Java hook 将全部失效，事件会是空的",
                     name,
                 )
+                script.post({"type": _BRIDGE_RESPONSE, "name": name, "source": ""})
                 return
             filename, source = found
-            script.post({"type": _BRIDGE_RESPONSE, "filename": filename, "source": source})
+            script.post({"type": _BRIDGE_RESPONSE, "name": name, "filename": filename, "source": source})
             state.setdefault("loaded", []).append(name)
             logger.info("[capture] 已向运行时提供 %s bridge（%s，Frida 17+ 不再内置）", name, filename)
         except Exception:

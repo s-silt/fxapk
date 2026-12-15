@@ -80,16 +80,18 @@ def test_real_frida_tools_bridge_is_readable() -> None:
 
 
 def test_missing_bridge_is_recorded_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """★取不到 bridge 时必须留痕。
+    """★取不到 bridge 时必须留痕，且回发空源码解除 recv(...).wait() 死锁。
 
-    否则表现是"会话建好了、hook 一个没装上、事件全空"——那正是本模块反复要避免的假成功。
+    否则一方面会表现为"会话建好了、hook 一个没装上、事件全空"（假成功），
+    另一方面脚本端 ``recv("frida:bridge-loaded", ...).wait()`` 会永久卡死 ``script.load()``。
     """
     monkeypatch.setattr(capture, "_bridge_source", lambda _n: None)
     script, state = _Script(), {}
     capture._make_bridge_loader(script, state)(_request(), None)
 
-    assert script.posted == []
+    assert script.posted == [{"type": "frida:bridge-loaded", "name": "java", "source": ""}]
     assert state["missing"] == ["java"], "取不到 bridge 这件事必须记下来"
+    assert not state.get("loaded")
 
 
 @pytest.mark.parametrize("msg", [
@@ -403,3 +405,98 @@ def test_capture_signals_carry_bridge_status() -> None:
     src = inspect.getsource(capture._capture)
     assert '"frida_bridges"' in src, "capture_signals 里没有 frida_bridges，状态没人读"
     assert "_frida_bridge_status(frida_session)" in src
+
+
+def test_bridge_loader_js_preserves_frida16_java_and_avoids_missing_bridge_deadlock() -> None:
+    """Frida <=16 内置 Java 绝不被覆写；Frida 17 缺 bridge 时返回 undefined 且不死锁。"""
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    loader_js = capture._FRIDA_JAVA_BRIDGE_LOADER_JS
+    assert 'if (typeof globalThis[name] !== "undefined") return;' in loader_js
+    assert "if (!source)" in loader_js
+    assert 'if (typeof Java !== "undefined" && Java && Java.available)' in capture.FRIDA_UNPINNING_JS
+    compat_js = (
+        Path(capture.__file__).parent / "frida_js" / "sample_runtime_compat.js"
+    ).read_text(encoding="utf-8")
+    assert 'if (typeof Java !== "undefined" && Java && Java.available)' in compat_js
+
+    if shutil.which("node") is None:
+        return
+
+    harness = (
+        "const vm = require('vm');\n"
+        f"const loader = {loader_js!r};\n"
+        f"const unpin = {capture.FRIDA_UNPINNING_JS!r};\n"
+        f"const compat = {compat_js!r};\n"
+        # 1) Frida <=16: builtin Java already exists -> never overwritten, zero send() calls
+        "const sent16 = [];\n"
+        "const builtinJava = { available: true, perform(fn) { builtinJava.calls++; } , calls: 0 };\n"
+        "const ctx16 = { console, send(m) { sent16.push(m); }, recv() { throw new Error('must not recv on Frida 16'); } };\n"
+        "ctx16.globalThis = ctx16; ctx16.Java = builtinJava;\n"
+        "vm.runInNewContext(loader + '\\n' + unpin + '\\n' + compat, ctx16);\n"
+        "if (ctx16.Java !== builtinJava) throw new Error('clobbered builtin Java');\n"
+        "if (sent16.length !== 0) throw new Error('unexpected bridge request on Frida 16');\n"
+        "if (builtinJava.calls !== 2) throw new Error('expected unpin + compat Java.perform');\n"
+        # 2) Frida 17 missing bridge: host replies with empty source -> no deadlock, cached undefined, guards skip cleanly
+        "const sent17m = [];\n"
+        "const ctx17m = { console, send(m) { sent17m.push(m); }, recv(t, cb) { return { wait() { cb({ type: t, name: 'Java', source: '' }); } }; }, Script: { evaluate() { throw new Error('must not evaluate empty bridge'); } } };\n"
+        "ctx17m.globalThis = ctx17m;\n"
+        "vm.runInNewContext(loader + '\\n' + unpin + '\\n' + compat + '\\nvar again = globalThis.Java;', ctx17m);\n"
+        "if (sent17m.length !== 1) throw new Error('expected single bridge request when missing, got ' + sent17m.length);\n"
+        "if (typeof ctx17m.Java !== 'undefined') throw new Error('missing bridge must resolve to undefined');\n"
+        # 3) Frida 17 valid bridge: evaluates bridge source once and installs globalThis.Java
+        "const sent17ok = [];\n"
+        "const ctx17ok = { console, send(m) { sent17ok.push(m); }, recv(t, cb) { return { wait() { cb({ type: t, name: 'Java', filename: 'java.js', source: 'const bridge = { available: true, calls: 0, perform() { this.calls++; } };' }); } }; }, Script: { evaluate(_p, code) { return vm.runInContext(code, ctx17ok); } } };\n"
+        "ctx17ok.globalThis = ctx17ok;\n"
+        "vm.createContext(ctx17ok);\n"
+        "vm.runInContext(loader + '\\n' + unpin + '\\n' + compat, ctx17ok);\n"
+        "if (sent17ok.length !== 1) throw new Error('expected single bridge request on load');\n"
+        "if (!ctx17ok.Java || ctx17ok.Java.calls !== 2) throw new Error('loaded bridge did not run Java.perform');\n"
+    )
+    proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}"
+
+
+def test_doctor_flags_cli_python_16_17_mismatch_and_reports_java_bridge_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """doctor 必须同时核对 CLI 与 Python frida 主版本，并明确报告 java_bridge 状态。"""
+    monkeypatch.setattr(capture, "_bridge_source", lambda _n: ("java.js", "// bridge"))
+
+    # CLI 16 vs Python 17 -> 跨 16/17 边界失配
+    monkeypatch.setattr(doctor.provision, "host_frida_version", lambda: "16.7.19")
+    monkeypatch.setattr(doctor, "_python_frida_version", lambda: "17.11.0")
+    item, host_ver = doctor._check_host_frida()
+    assert host_ver == "16.7.19"
+    assert item["ok"] is False
+    assert "16.7.19" in item["detail"] and "17.11.0" in item["detail"]
+    assert "16/17" in item["detail"]
+    assert any("pip install" in cmd for cmd in item["fix_cmd"])
+    assert item["java_bridge"] == "frida_tools.bridges.java:available"
+
+    # CLI 17 vs Python 16 -> 同样跨 16/17 边界失配
+    monkeypatch.setattr(doctor.provision, "host_frida_version", lambda: "17.11.0")
+    monkeypatch.setattr(doctor, "_python_frida_version", lambda: "16.7.19")
+    item_rev, _ = doctor._check_host_frida()
+    assert item_rev["ok"] is False
+    assert "16/17" in item_rev["detail"]
+    assert any("pip install" in cmd for cmd in item_rev["fix_cmd"])
+
+    # CLI 16 + Python 16 -> builtin 就绪
+    monkeypatch.setattr(doctor.provision, "host_frida_version", lambda: "16.7.19")
+    monkeypatch.setattr(doctor, "_python_frida_version", lambda: "16.7.19")
+    item16, _ = doctor._check_host_frida()
+    assert item16["ok"] is True
+    assert item16["java_bridge"] == "builtin"
+    assert "builtin" in item16["detail"]
+
+    # CLI 17 + Python 17 + bridge 缺失 -> missing 且不就绪
+    monkeypatch.setattr(capture, "_bridge_source", lambda _n: None)
+    monkeypatch.setattr(doctor.provision, "host_frida_version", lambda: "17.11.0")
+    monkeypatch.setattr(doctor, "_python_frida_version", lambda: "17.11.0")
+    item17m, _ = doctor._check_host_frida()
+    assert item17m["ok"] is False
+    assert item17m["java_bridge"] == "frida_tools.bridges.java:missing"
+    assert any("frida-tools" in cmd for cmd in item17m["fix_cmd"])

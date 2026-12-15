@@ -286,7 +286,7 @@ Java.perform(function () {
         console.log('[coldstart] 真源站提示：以上是「无账号可见的配置分发层」。真业务后端(客服/聊天/支付)常只在「按有效企业号下发的配置响应」里 -> 拿 [TENANT?] 端点交 tenant-enum-helper.js 枚举/重放。');
     }
     // 暴露给 REPL（在 frida 提示符里输入 dumpColdstart() 手动汇总）。
-    global.dumpColdstart = dumpColdstart;
+    globalThis.dumpColdstart = dumpColdstart;
     setTimeout(dumpColdstart, 8000);
     console.log('[coldstart] 已就绪。冷启动跑完(约8s)自动汇总一次；想随时汇总在 frida REPL 里输入: dumpColdstart()');
 });

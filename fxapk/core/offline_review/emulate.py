@@ -35,6 +35,10 @@ def review(data: bytes, options: dict) -> dict:
         if any(s["p_type"] in {"PT_DYNAMIC", "PT_TLS"} for s in elf.iter_segments()):
             return result("unsupported", ["dynamic_linker_or_tls_required"])
         segments = info["segments"]
+        max_align = max((int(s.get("align", 0)) for s in segments), default=0)
+        required_align = max(4096, max_align)
+        if base % required_align:
+            raise ValueError("emulation_code_alignment")
     else:
         raise ValueError("explicit_emulation_format_required")
     if entry % 4 or not any(s["flags"] & 1 and s["elf_va"] <= entry < s["elf_va"] + s["file_size"] for s in segments):

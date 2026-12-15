@@ -35,11 +35,15 @@ def review(data: bytes, options: dict) -> dict:
     for seg in elf.iter_segments():
         if seg["p_type"] != "PT_LOAD":
             continue
-        offset, address, filesz, memsz = (int(seg[key]) for key in ("p_offset", "p_vaddr", "p_filesz", "p_memsz"))
+        offset, address, filesz, memsz, align = (
+            int(seg[key]) for key in ("p_offset", "p_vaddr", "p_filesz", "p_memsz", "p_align")
+        )
         if filesz > memsz or offset + filesz > len(data) or address + memsz > 2**bits:
             raise ValueError("invalid_load_segment")
+        if align > 1 and (align & (align - 1) or (address - offset) % align):
+            raise ValueError("invalid_load_segment_alignment")
         segments.append({"file_offset": offset, "elf_va": address, "file_size": filesz,
-                         "memory_size": memsz, "flags": int(seg["p_flags"])})
+                         "memory_size": memsz, "flags": int(seg["p_flags"]), "align": align})
 
     def mapped(value: int, kind: str) -> list[dict]:
         output = []

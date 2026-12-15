@@ -71,12 +71,12 @@ def test_fs_paths_and_process_attribution_are_not_fabricated():
 
 
 def elf_fixture(machine=183):
-    data = bytearray(0x120)
+    data = bytearray(0x1020)
     data[:16] = b"\x7fELF\x02\x01\x01" + b"\0" * 9
     struct.pack_into("<HHIQQQIHHHHHH", data, 16, 3, machine, 1, 0x4000, 64, 0, 0, 64, 56, 1, 64, 0, 0)
-    struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0x100, 0x4000, 0x4000, 0x20, 0x40, 0x1000)
-    struct.pack_into("<IIII", data, 0x100, 0x94000004, 0xD503201F, 0xFFFFFFFF, 0xD65F03C0)
-    data[0x110:0x120] = b"needle-synthetic"
+    struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0x1000, 0x4000, 0x4000, 0x20, 0x40, 0x1000)
+    struct.pack_into("<IIII", data, 0x1000, 0x94000004, 0xD503201F, 0xFFFFFFFF, 0xD65F03C0)
+    data[0x1010:0x1020] = b"needle-synthetic"
     return bytes(data)
 
 
@@ -86,6 +86,33 @@ def test_elf_mapping_keeps_bss_without_fabricated_file_offset():
     assert result["mappings"] == [{"elf_va": 0x4030, "file_offset": None, "file_backed": False}]
     mapped = native.review(elf_fixture(), {"query": "strings", "needle": "synthetic"})
     assert mapped["matches"][0]["mappings"][0]["elf_va"] == 0x4010
+
+
+def test_elf_review_supports_16kb_p_align_congruence_and_rejects_broken_alignment():
+    pytest.importorskip("elftools")
+    # Valid Android 15/16 16KB PT_LOAD with non-zero congruent p_vaddr % 0x4000 == p_offset % 0x4000 == 0x1240.
+    data = bytearray(0x1280)
+    data[:16] = b"\x7fELF\x02\x01\x01" + b"\0" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", data, 16, 3, 183, 1, 0x5240, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+    struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0x1240, 0x5240, 0x5240, 0x40, 0x40, 0x4000)
+    data[0x1240:0x1250] = b"congruent-16kb!!"
+    info = native.review(bytes(data), {"query": "info"})
+    assert info["state"] == "ok" and info["segments"][0]["align"] == 0x4000
+    mapped = native.review(bytes(data), {"query": "map", "address_kind": "elf_va", "address": 0x5248})
+    assert mapped["state"] == "ok"
+    assert mapped["mappings"] == [{"elf_va": 0x5248, "file_offset": 0x1248, "file_backed": True}]
+
+    # Broken congruence: p_vaddr=0x5000 vs p_offset=0x1240 with p_align=0x4000 -> rejected.
+    bad_congruence = bytearray(data)
+    struct.pack_into("<IIQQQQQQ", bad_congruence, 64, 1, 5, 0x1240, 0x5000, 0x5000, 0x40, 0x40, 0x4000)
+    with pytest.raises(ValueError, match="invalid_load_segment_alignment"):
+        native.review(bytes(bad_congruence), {"query": "info"})
+
+    # Non-power-of-two p_align=0x3000 -> rejected.
+    bad_pow2 = bytearray(data)
+    struct.pack_into("<IIQQQQQQ", bad_pow2, 64, 1, 5, 0x1240, 0x4240, 0x4240, 0x40, 0x40, 0x3000)
+    with pytest.raises(ValueError, match="invalid_load_segment_alignment"):
+        native.review(bytes(bad_pow2), {"query": "info"})
 
 
 def test_arm64_callers_continue_after_invalid_instruction():

@@ -154,12 +154,12 @@
 
 **仅做本机静态检查、跳过出网与设备探测：** 用 `fxapk selfcheck --offline` 或 `fxapk selfcheck --no-probe`。二者均跳过全部外部网络连通性与 `adb` 设备探测（`online-enrichment` 与 `device` 均报 `disabled`），仍检查本机可执行文件路径以及可选 Python extras（`extra:jadx/review/pcap/ml`）与可选插件的静态元数据存在性（不校验版本约束，不导入或验证运行时）。
 
-- `recover-runtime` 支持显式 JSON 计划或 `--package <包名>` 模式（自动解析/按需启动目标 PID、`pm path` 拉原 APK 且 `<=256 MiB`、自动按优先级筛选 `/proc/<pid>/maps` 并排除系统库与 `boot.art/oat/vdex`，记录 CompactDEX 账目）；`proc_mem` 读取选定页，不采 JNI，`frida` 观察 DEX/JNI。最多 32 段、合计 32 MiB、每段 8 MiB，要求页对齐并核对进程启动标识。取得的 DEX 原字节接入 `analyze --offline --extra-dex`、方法验证和真实 JADX 子进程。重分析从报告顶层读取 `analysis_status`，后续成功不抹掉此前失败；`unpack` 请求的重分析失败时返回 error 并保留已取得 DEX。详见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)。
+- `recover-runtime` 支持显式 JSON 计划或 `--package <包名>` 模式（自动解析/按需启动目标 PID、`pm path` 拉原 APK 且 `<=256 MiB`、自动按优先级筛选 `/proc/<pid>/maps` 并排除系统库与 `boot.art/oat/vdex`，记录 CompactDEX 账目）；通过 `getconf PAGESIZE` 探测设备页大小（兼容 4 KB 与 Android 15/16 16 KB 页，离线/异常回退 4 KB）并按实测页大小校验区间对齐与 `proc_mem` `dd` 块读取。`proc_mem` 读取选定页，不采 JNI，`frida` 观察 DEX/JNI。最多 32 段、合计 32 MiB、每段 8 MiB，要求页对齐并核对进程启动标识。取得的 DEX 原字节接入 `analyze --offline --extra-dex`、方法验证和真实 JADX 子进程。重分析从报告顶层读取 `analysis_status`，后续成功不抹掉此前失败；`unpack` 请求的重分析失败时返回 error 并保留已取得 DEX。详见 [RECOVERY-PIPELINE.md](RECOVERY-PIPELINE.md)。
 - `no-proxy` 观察轮不请求 TLS 校验修改；MITM 轮与原版 `floor-only` 轮分别留档。
   OkHttp 不再次执行请求正文的 `writeTo()`，正文标为 `not_read_non_interference`；
   SQLCipher 只观察路径与密钥，不在应用连接上执行导出 SQL，标为
   `not_attempted_non_interference`。因此未读正文、未导出库不是阴性结果或导出失败。
-- 探针安装、触发、丢弃和截断分别记录；Java bridge 就绪不等于各 hook 安装成功。
+- 探针安装、触发、丢弃和截断分别记录；Java bridge 就绪不等于各 hook 安装成功。内置与独立 Frida 脚本同时兼容 Frida 16/17（保留 Frida 16 内置 `Java`、Frida 17 缺 bridge 时安全降级不死锁，`doctor` 同时核对主机 CLI 与 Python `frida` 跨 16/17 主版本失配并报告 `java_bridge` 状态）。
   缺少回执保持 unknown，未触发或未找到 API 不等于反检测，也不证明不存在相应行为。
 - `probe-leads` 回灌保存原始日志字节哈希、解码文本哈希、行号及 codepoint 坐标；
   日志超过 8 MiB 或导入线索超过 10,000 条时拒绝导入，而不是静默截断后声称完整。

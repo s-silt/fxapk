@@ -24,11 +24,11 @@ def plan_task(identifier, kind, path, **options):
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), **options}
 
 
-def elf(code):
-    data = bytearray(0x100) + code
+def elf(code, *, p_offset: int = 0x1000, p_vaddr: int = 0x4000, p_align: int = 0x1000):
+    data = bytearray(p_offset) + code
     data[:16] = b"\x7fELF\x02\x01\x01" + b"\0" * 9
-    struct.pack_into("<HHIQQQIHHHHHH", data, 16, 3, 183, 1, 0x4000, 64, 0, 0, 64, 56, 1, 64, 0, 0)
-    struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0x100, 0x4000, 0x4000, len(code), len(code), 0x1000)
+    struct.pack_into("<HHIQQQIHHHHHH", data, 16, 3, 183, 1, p_vaddr, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+    struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, p_offset, p_vaddr, p_vaddr, len(code), len(code), p_align)
     return bytes(data)
 
 
@@ -974,3 +974,97 @@ def test_recovery_redteam_hardening_quotes_activity_fails_closed_size_broken_sym
     reanalyze_stage = next(s for s in rec["stages"] if s["id"] == "reanalyze")
     assert reanalyze_stage["state"] == "not_run"
     assert "runtime_identity_changed" in reanalyze_stage["reason_codes"]
+
+
+def test_probe_device_page_size_16kb_and_proc_mem_dd_alignment(monkeypatch, tmp_path: Path) -> None:
+    """Android 15/16 16KB 页支持：getconf PAGESIZE=16384 驱动 maps 选段、页校验与 dd 块大小。"""
+    import base64
+
+    # 1) probe_device_page_size: 4096 / 16384 / 65536 valid; non-pow2 / out-of-range / None / error -> 4096
+    for raw_out, expected in (
+        ("16384\n", 16384),
+        ("4096\n", 4096),
+        ("65536\n", 65536),
+        ("12288\n", 4096),
+        ("2048\n", 4096),
+        ("131072\n", 4096),
+        ("not-a-number\n", 4096),
+    ):
+        monkeypatch.setattr(recovery, "_adb", lambda _s, cmd, _lim=0, _o=raw_out: _o if "getconf PAGESIZE" in cmd else "")
+        assert recovery.probe_device_page_size("DEV16K") == expected
+
+    assert recovery.probe_device_page_size(None) == 4096
+
+    def boom(_s, _cmd, _lim=0):
+        raise ValueError("adb_unavailable")
+
+    monkeypatch.setattr(recovery, "_adb", boom)
+    assert recovery.probe_device_page_size("DEV16K") == 4096
+
+    # 2) select_memory_ranges_from_maps with page_size=16384 skips 4KB-only ranges and slices at 16KB
+    maps_16k = "\n".join([
+        "00001000-00003000 r--p 00000000 00:00 0 /data/user/0/com.example.p16/only4k.dex (deleted)",
+        "00004000-0000c000 r--p 00000000 00:00 0 /data/user/0/com.example.p16/aligned16k.dex (deleted)",
+    ])
+    selected = recovery.select_memory_ranges_from_maps(maps_16k, "com.example.p16", page_size=16384)
+    assert selected == [{"address": 0x4000, "size": 0x8000}]
+
+    # 3) proc_mem capture on 16KB device uses dd bs=16384 skip=... count=...
+    dex_buf = bytearray(0x8000)
+    dex_buf[:8] = b"dex\n035\x00"
+    struct.pack_into("<I", dex_buf, 32, 112)
+    seen_dd: list[str] = []
+
+    def fake_adb_16k(serial, command, limit=0):
+        if "getconf PAGESIZE" in command:
+            return "16384\n"
+        if command.endswith("cmdline"):
+            return "com.example.p16\x00"
+        if command.endswith("stat"):
+            return "99 (com.example.p16) " + " ".join(["1"] * 20)
+        if command.endswith("maps"):
+            return maps_16k
+        if command.startswith("dd "):
+            seen_dd.append(command)
+            return base64.b64encode(dex_buf).decode()
+        return ""
+
+    monkeypatch.setattr(recovery, "_adb", fake_adb_16k)
+    cap_dir = tmp_path / "cap16k"
+    cap_dir.mkdir()
+    res = recovery.capture(
+        {"serial": "DEV16K", "process_name": "com.example.p16", "pid": 99, "backend": "proc_mem", "auto_select_maps": True},
+        cap_dir,
+    )
+    assert res["state"] == "ok"
+    assert res["page_size"] == 16384
+    assert len(res["dex_files"]) == 1
+    assert seen_dd == ["dd if=/proc/99/mem bs=16384 skip=1 count=2 2>/dev/null | base64"]
+
+    # Unaligned 4KB explicit range must be rejected on live 16KB device
+    with pytest.raises(ValueError, match="runtime_ranges_require_page_alignment"):
+        recovery._ranges(
+            "DEV16K",
+            99,
+            {"process_name": "com.example.p16", "ranges": [{"address": 0x1000, "size": 0x2000}]},
+            tmp_path,
+        )
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_emulation_16kb_elf_congruent_offset_and_base_alignment(tmp_path: Path) -> None:
+    """Unicorn ELF 仿真支持 p_align=0x4000 且 p_vaddr%0x4000==p_offset%0x4000==0x1240，并校验 base 16KB 对齐。"""
+    pytest.importorskip("unicorn")
+    pytest.importorskip("elftools")
+    code = bytes.fromhex("0000018bc0035fd6")  # add x0, x0, x1; ret
+    elf_16k = elf(code, p_offset=0x1240, p_vaddr=0x5240, p_align=0x4000)
+    vectors = [
+        {"args": [10, 5], "expected_return": 15},
+        {"args": [20, 7], "expected_return": 27},
+    ]
+    ok = execute(elf_16k, {"format": "elf", "base": 0x100000, "entry": 0x5240, "vectors": vectors}, tmp_path)
+    assert ok["state"] == "ok" and all(row["output_matches"] for row in ok["vectors"])
+
+    # base=0x101000 is only 4KB-aligned, not 16KB-aligned -> rejected
+    bad = execute(elf_16k, {"format": "elf", "base": 0x101000, "entry": 0x5240, "vectors": vectors}, tmp_path)
+    assert bad["state"] == "failed" and "emulation_code_alignment" in bad["reason_codes"]

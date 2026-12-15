@@ -62,6 +62,7 @@ def _all_present(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(doctor.tools, "has_adb", lambda: True)
     monkeypatch.setattr(provision, "device_abi", lambda serial=None: "arm64-v8a")
     monkeypatch.setattr(provision, "host_frida_version", lambda: "16.5.9")
+    monkeypatch.setattr(doctor, "_python_frida_version", lambda: "16.5.9")
     # 设备已 root：su -c id → uid=0。
     monkeypatch.setattr(
         provision, "_adb", lambda extra, serial=None: _FakeCompleted(0, "uid=0(root)")

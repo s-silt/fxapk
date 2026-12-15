@@ -505,3 +505,72 @@ def test_cli_shared_native_surfaces_weak_anchor(tmp_path) -> None:
     # 加固壳簇样本更多却仍排末位 → 沉底靠的是 weak_anchor，不是样本数
     assert len(packer["samples"]) > len(business["samples"])
     assert clusters[-1]["sha256"] == _sha(packer_blob)
+
+
+def _build_two_load_elf64(
+    seg0: tuple[int, int, int, int, int, int],
+    seg1: tuple[int, int, int, int, int, int],
+) -> bytes:
+    """Build a minimal ELF64 with two PT_LOAD segments (p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align)."""
+    import struct
+
+    shstrtab = b"\x00.text\x00.rodata\x00.shstrtab\x00"
+    end_file = max(seg0[1] + seg0[3], seg1[1] + seg1[3], 64 + 56 * 2)
+    shstr_off = (end_file + 7) & ~7
+    shoff = ((shstr_off + len(shstrtab)) + 7) & ~7
+    buf = bytearray(shoff + 64 * 4)
+    buf[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQIHHHHHH", buf, 16, 3, 183, 1, 0, 64, shoff, 0, 64, 56, 2, 64, 4, 3)
+    for idx, (flags, off, va, fsz, msz, align) in enumerate((seg0, seg1)):
+        struct.pack_into("<IIQQQQQQ", buf, 64 + idx * 56, 1, flags, off, va, va, fsz, msz, align)
+    buf[shstr_off : shstr_off + len(shstrtab)] = shstrtab
+    # Section 0: SHT_NULL
+    # Section 1: .text in seg0 (SHF_ALLOC | SHF_EXECINSTR)
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 64, 1, 1, 0x6, seg0[2], seg0[1], min(16, seg0[3]), 0, 0, 16, 0)
+    # Section 2: .rodata in seg1 (SHF_ALLOC)
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 128, 7, 1, 0x2, seg1[2], seg1[1], min(16, seg1[3]), 0, 0, 8, 0)
+    # Section 3: .shstrtab
+    struct.pack_into("<IIQQQQIIQQ", buf, shoff + 192, 15, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+    return bytes(buf)
+
+
+def test_validate_elf_structure_accepts_adjacent_4kb_and_16kb_congruent_segments() -> None:
+    """Fix false rejection of adjacent 4KB segments (vaddr==offset) while validating 16KB p_align=0x4000."""
+    from fxapk.analyzers.native_fingerprint import _validate_elf_structure
+
+    # 1) Adjacent 4KB-built segments with vaddr == offset (previously falsely rejected at 16KB!)
+    elf_4k = _build_two_load_elf64(
+        (5, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000),
+        (4, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000),
+    )
+    ok_4k, shnum_4k = _validate_elf_structure(elf_4k)
+    assert ok_4k is True and shnum_4k == 4
+
+    # 2) Valid Android 15/16 16KB ELF (p_align=0x4000) with non-zero congruent p_vaddr%0x4000 == p_offset%0x4000 == 0x1240
+    elf_16k = _build_two_load_elf64(
+        (5, 0x1240, 0x1240, 0x1000, 0x1000, 0x4000),
+        (4, 0x5240, 0x9240, 0x1000, 0x1000, 0x4000),
+    )
+    ok_16k, shnum_16k = _validate_elf_structure(elf_16k)
+    assert ok_16k is True and shnum_16k == 4
+
+    # 3) Genuine 16KB page overlap (p_align=0x4000, seg1 shares page 0 with seg0) -> rejected
+    overlap_16k = _build_two_load_elf64(
+        (5, 0x1000, 0x1000, 0x1000, 0x1000, 0x4000),
+        (4, 0x2000, 0x2000, 0x1000, 0x1000, 0x4000),
+    )
+    assert _validate_elf_structure(overlap_16k) == (False, -1)
+
+    # 4) Broken 16KB congruence (p_vaddr % 0x4000 != p_offset % 0x4000) -> rejected
+    bad_congruence = _build_two_load_elf64(
+        (5, 0x1240, 0x5000, 0x1000, 0x1000, 0x4000),
+        (4, 0x5240, 0x9240, 0x1000, 0x1000, 0x4000),
+    )
+    assert _validate_elf_structure(bad_congruence) == (False, 0)
+
+    # 5) Non-power-of-two p_align=0x3000 -> rejected
+    bad_pow2 = _build_two_load_elf64(
+        (5, 0x1240, 0x4240, 0x1000, 0x1000, 0x3000),
+        (4, 0x5240, 0x9240, 0x1000, 0x1000, 0x4000),
+    )
+    assert _validate_elf_structure(bad_pow2) == (False, 0)
