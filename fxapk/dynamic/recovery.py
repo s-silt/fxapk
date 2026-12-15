@@ -313,6 +313,19 @@ def _ranges(
     return ranges
 
 
+def _record_capture_failure(path: Path, error: Exception) -> None:
+    failed: dict[str, Any] = json_value(read_bytes(path)) if path.exists() else {"dex_files": []}
+    code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]{1,80}", str(error)) else "runtime_capture_failed"
+    if isinstance(error, ImportError):
+        code = "optional_dependency_unavailable"
+    failed.update(
+        state="unsupported" if isinstance(error, ImportError) else "failed",
+        reason_codes=sorted(set(failed.get("reason_codes", []) + [code])),
+        exception_type=type(error).__name__,
+    )
+    write_json(path, failed)
+
+
 def capture(config: dict, folder: Path) -> dict:
     serial = config.get("serial")
     name = config.get("process_name")
@@ -331,19 +344,26 @@ def capture(config: dict, folder: Path) -> dict:
         import frida  # type: ignore[import-not-found]  # optional dynamic extra; checked before device access
     before = _identity(serial, pid, name)
     page_size, ps_source, ps_err = _resolve_page_size(serial, config.get("page_size"))
-    ranges = _ranges(serial, pid, config, folder, page_size=page_size)
     run_id = uuid.uuid4().hex
     reason_codes = ["page_size_probe_fallback"] if ps_err is not None else []
     receipt: dict[str, Any] = {
         "state": "running", "reason_codes": reason_codes, "run_id": run_id, "serial": serial,
         "identity": before, "page_size": page_size, "page_size_source": ps_source,
-        "ranges": ranges, "backend": config.get("backend"),
+        "ranges": [], "backend": config.get("backend"),
         "dex_files": [], "compact_dex_inventory": [], "source_binding_verified": False,
         "started_unix_ns": time.time_ns(),
     }
     if ps_err is not None:
         receipt["page_size_probe_error"] = ps_err
-    write_json(folder / "capture.json", receipt)
+    capture_path = folder / "capture.json"
+    write_json(capture_path, receipt)
+    try:
+        ranges = _ranges(serial, pid, config, folder, page_size=page_size)
+    except Exception as error:
+        _record_capture_failure(capture_path, error)
+        raise
+    receipt["ranges"] = ranges
+    write_json(capture_path, receipt)
     output = folder / "dex"
     output.mkdir()
     events = folder / "events.jsonl"
@@ -770,12 +790,5 @@ if __name__ == "__main__":
     try:
         capture(json_value(read_bytes(config_file)), capture_folder)
     except Exception as error:
-        path = capture_folder / "capture.json"
-        failed: dict = json_value(read_bytes(path)) if path.exists() else {"dex_files": []}
-        code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]{1,80}", str(error)) else "runtime_capture_failed"
-        if isinstance(error, ImportError):
-            code = "optional_dependency_unavailable"
-        failed.update(state="unsupported" if isinstance(error, ImportError) else "failed",
-                      reason_codes=sorted(set(failed.get("reason_codes", []) + [code])), exception_type=type(error).__name__)
-        write_json(path, failed)
+        _record_capture_failure(capture_folder / "capture.json", error)
         sys.exit(6)

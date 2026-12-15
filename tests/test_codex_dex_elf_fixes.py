@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import struct
 import sys
+import time
 import zipfile
 from dataclasses import asdict
 from pathlib import Path
@@ -435,13 +437,11 @@ def test_pr4_15_deferred_confirmed_loop_enforces_deadline(monkeypatch: pytest.Mo
     w = [*_op_const16(1, len(payload)), *_op_new_array(0, 1, t_idx["[B"])]
     fpc = len(w)
     w.extend(_op_fill_array_data(0, 0))
-    w.append(_op_const4(2, 0))
-    lpc = len(w)
-    w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, 0x5A)])
     for _ in range(64):
-        w.extend(_op_aput_byte(3, 0, 2))
-    w.extend(_op_add_lit8(2, 2, 1))
-    w.extend(_op_if_lt(2, 1, lpc - len(w)))
+        w.extend([*_op_new_array(4, 1, t_idx["[B"]), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, 0x5A), *_op_aput_byte(3, 4, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend(_op_if_lt(2, 1, lpc - len(w)))
     w.append(0x000E)
     _append_fill_payload(w, fpc, 0, payload)
     spec.methods[0].words = w
@@ -666,3 +666,442 @@ def test_pr4_18_invalidates_stale_registers_on_overwrite_and_join() -> None:
     assert _run_case(lambda se, sk, _so, _fid, md: [
         *_op_const_string(0, se), *_op_const_string(1, sk), _op_goto(1), *_op_invoke_static(md, [0, 1]), 0x000E,
     ]) == ()
+
+
+def _op_if_ge(a: int, b: int, off: int) -> list[int]:
+    return [0x35 | ((a & 0xF) << 8) | ((b & 0xF) << 12), off & 0xFFFF]
+
+
+def _op_array_length(dst: int, arr: int) -> int:
+    return 0x21 | ((dst & 0xF) << 8) | ((arr & 0xF) << 12)
+
+
+def _op_move_object(dst: int, src: int) -> int:
+    return 0x07 | ((dst & 0xF) << 8) | ((src & 0xF) << 12)
+
+
+def _op_rem_int(dst: int, a: int, b: int) -> list[int]:
+    return [0x94 | ((dst & 0xFF) << 8), (a & 0xFF) | ((b & 0xFF) << 8)]
+
+
+def _op_xor_int(dst: int, a: int, b: int) -> list[int]:
+    return [0x97 | ((dst & 0xFF) << 8), (a & 0xFF) | ((b & 0xFF) << 8)]
+
+
+def test_rereview_1_loop_coverage_verification() -> None:
+    """Re-review #1 [P1]: require i=0, i+=1 (sole write), matching idx, exact bound, and rem-int for key array."""
+    secret = "https://strict.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+    mkey = b"K7x9Q2"
+    menc = _xor_bytes(secret.encode("utf-8"), mkey)
+
+    def _run(words_fn: Any, *, params: tuple[str, ...] = (), ins: int = 0) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/LoopChk;"
+        b.add_type("[B")
+        b.add_type("I")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", params, "V", 0x0009, 10, ins, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        spec.methods[0].words = words_fn(t_idx["[B"])
+        recs, _ = deobfuscate_dex_bytes(b.build())
+        return {r.value for r in recs}
+
+    # 1) Alternating-byte loop (i += 2) -> rejected
+    def _step2(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.append(_op_const4(2, 0))
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 2)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_step2) == set()
+
+    # 2) Double i += 1 (effective step 2) -> rejected
+    def _double_inc(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.append(_op_const4(2, 0))
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_double_inc) == set()
+
+    # 3) Initialized i = 1 (not 0) -> rejected
+    def _init1(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.append(_op_const4(2, 1))
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_init1) == set()
+
+    # 4) Bound len - 1 -> rejected
+    def _short_bound(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.extend([*_op_const16(4, len(enc) - 1), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 4, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_short_bound) == set()
+
+    # 5) Inverted branch if-ge i, len, :loop -> rejected
+    def _inverted(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.append(_op_const4(2, 0))
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_ge(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_inverted) == set()
+
+    # 6) Extra inner branch skipping aput -> rejected
+    def _skip_branch(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.append(_op_const4(2, 0))
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_if_eqz(9, 4), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_skip_branch, params=("I",), ins=1) == set()
+
+    # 7) Second aput overwriting arr[i] = 0 inside loop -> rejected
+    def _clobber_aput(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.extend([_op_const4(5, 0), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_aput_byte(5, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_clobber_aput) == set()
+
+    # 8) Mismatched aget index (v2) vs aput index (v9) -> rejected
+    def _mismatch_idx(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.append(_op_const4(2, 0))
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 9), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_mismatch_idx, params=("I",), ins=1) == set()
+
+    # 9) Canonical d8 for-loop with array-length + head if-ge + goto -> accepted
+    def _d8_for(bt: int) -> list[int]:
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.extend([_op_array_length(4, 0), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_if_ge(2, 4, 12), *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), 0x338D, *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([_op_goto(lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        return w
+
+    assert _run(_d8_for) == {secret}
+
+    # 10) Multi-byte key array with rem-int (idx % key_len) -> accepted; wrong mod or unrelated idx -> rejected
+    def _multibyte(mode: str):
+        def _fn(bt: int) -> list[int]:
+            w = [*_op_const16(1, len(menc)), *_op_new_array(0, 1, bt)]
+            fp0 = len(w)
+            w.extend(_op_fill_array_data(0, 0))
+            w.extend([*_op_const16(5, len(mkey)), *_op_new_array(4, 5, bt)])
+            fp1 = len(w)
+            w.extend(_op_fill_array_data(4, 0))
+            w.extend([_op_array_length(6, 4) if mode == "ok" else _op_const4(6, len(mkey) - 1), _op_const4(2, 0)])
+            lpc = len(w)
+            if mode == "unrelated":
+                w.extend([*_op_aget_byte(3, 0, 2), *_op_aget_byte(7, 4, 9)])
+            else:
+                w.extend([*_op_aget_byte(3, 0, 2), *_op_rem_int(7, 2, 6), *_op_aget_byte(7, 4, 7)])
+            w.extend([*_op_xor_int(3, 3, 7), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+            w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+            _append_fill_payload(w, fp0, 0, menc)
+            _append_fill_payload(w, fp1, 4, mkey)
+            return w
+        return _fn
+
+    assert _run(_multibyte("ok")) == {secret}
+    assert _run(_multibyte("bad_mod")) == set()
+    assert _run(_multibyte("unrelated"), params=("I",), ins=1) == set()
+
+
+def test_rereview_2_unrolled_and_alias_invalidation() -> None:
+    """Re-review #2 [P1]: unmodeled invoke, escaping store, and aliased fill-array-data invalidate xwritten."""
+    short = "https://a.test"
+    key = 0x5A
+    enc = _xor_bytes(short.encode("utf-8"), bytes([key]))
+    zeros = b"\x00" * len(enc)
+    mid_i = len(enc) // 2
+
+    def _run(kind: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/Alias;"
+        arr_cls = "Ljava/util/Arrays;"
+        b.add_type("[B")
+        b.add_type("B")
+        b.add_type("[[B")
+        b.add_method_ref(arr_cls, "fill", ("[B", "B"), "V")
+        b.add_field(cls, "sf", "[B")
+        b.add_field(cls, "inf", "[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 2)])
+        b.add_class(spec)
+        _s, t_idx, _p, f_idx, m_idx = b.finalize_indices()
+        bt = t_idx["[B"]
+        m_fill = m_idx[(arr_cls, "fill", ("[B", "B"), "V")]
+        f_sf = f_idx[(cls, "sf", "[B")]
+        f_inf = f_idx[(cls, "inf", "[B")]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        fp1: int | None = None
+        if kind == "alias_fill_zero":
+            w.append(_op_move_object(4, 0))
+        elif kind == "alias_fill_ok":
+            w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt), _op_move_object(4, 0)]
+            fp0 = len(w)
+            w.extend([*_op_fill_array_data(4, 0), _op_const4(2, 0)])
+            lpc = len(w)
+            w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+            w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+            _append_fill_payload(w, fp0, 4, enc)
+            spec.methods[0].words = w
+            return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+        for i in range(mid_i):
+            w.extend([*_op_const16(2, i), *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2)])
+        if kind == "arrays_fill":
+            w.extend([_op_const4(5, 0), *_op_invoke_static(m_fill, [0, 5])])
+        elif kind == "alias_fill_zero":
+            fp1 = len(w)
+            w.extend(_op_fill_array_data(4, 0))
+        elif kind == "sput":
+            w.extend([0x0069, f_sf & 0xFFFF])
+        elif kind == "iput":
+            w.extend([0x505B, f_inf & 0xFFFF])
+        elif kind == "aput_obj":
+            w.extend([0x004D, 0x0506])
+        for i in range(mid_i, len(enc)):
+            w.extend([*_op_const16(2, i), *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2)])
+        w.append(0x000E)
+        _append_fill_payload(w, fp0, 0, enc)
+        if fp1 is not None:
+            _append_fill_payload(w, fp1, 4, zeros)
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("arrays_fill") == set()
+    assert _run("alias_fill_zero") == set()
+    assert _run("sput") == set()
+    assert _run("iput") == set()
+    assert _run("aput_obj") == set()
+    assert _run("alias_fill_ok") == {short}
+
+
+def test_rereview_3_cfg_info_dense_overlapping_branches_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-review #3 [P1]: dense overlapping backward branches run in O(B log B) < 50ms and honor deadline."""
+    b = _MiniDexBuilder()
+    cls = "Lcom/example/obf/Dense;"
+    spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 4, 0, 0)])
+    b.add_class(spec)
+    b.finalize_indices()
+    w = [_op_const4(0, 1)]
+    for i in range(250):
+        off = -min(len(w), 120 if i % 2 == 0 else 2)
+        w.extend(_op_if_eqz(0, off))
+    w.append(0x000E)
+    assert len(w) <= 512
+    spec.methods[0].words = w
+    raw = b.build()
+
+    t0 = time.monotonic()
+    recs, stats = deobfuscate_dex_bytes(raw)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert recs == ()
+    assert elapsed_ms < 50.0
+    assert stats["budget_exhausted"] is False
+
+    # Deadline expiring directly inside _cfg_info returns None and flags budget_exhausted=True
+    cfg_calls = {"n": 0}
+
+    def cfg_mono() -> float:
+        cfg_calls["n"] += 1
+        return 10.0 if cfg_calls["n"] == 1 else 20.0
+
+    monkeypatch.setattr(dex_string_deobf.time, "monotonic", cfg_mono)
+    assert dex_string_deobf._cfg_info(tuple(w), 10.5) is None
+    assert cfg_calls["n"] == 2
+
+    calls = {"n": 0}
+
+    def fake_mono() -> float:
+        calls["n"] += 1
+        return 10.0 if calls["n"] <= 5 else 20.0
+
+    monkeypatch.setattr(dex_string_deobf.time, "monotonic", fake_mono)
+    recs2, stats2 = deobfuscate_dex_bytes(raw, budget=DeobfBudget(max_wall_sec=0.5))
+    assert recs2 == ()
+    assert stats2["budget_exhausted"] is True
+
+
+def test_rereview_4_deobf_budget_preserves_stronger_dex_visibility() -> None:
+    """Re-review #4 [P2]: deobf_budget_exhausted never overrides stub_only/opaque/unavailable."""
+    exhausted = {"status": "complete", "deobf_budget_exhausted": True}
+    a_stub = V.assess({"meta": {"dex_available": True, "is_hardened": True, "dex_decode_visibility": exhausted}})
+    assert a_stub["sources"]["dex"]["visibility"] == V.VIS_STUB_ONLY
+    assert any("unpack" in act for act in a_stub["next_actions"])
+
+    vis_opaque, _ = V._dex_visibility({
+        "dex_available": True, "dex_string_pool": {"suspicious": True}, "dex_decode_visibility": exhausted,
+    })
+    assert vis_opaque == V.VIS_OPAQUE
+
+    vis_unavail, _ = V._dex_visibility({
+        "dex_available": True, "dex_scanned": False, "dex_decode_visibility": exhausted,
+    })
+    assert vis_unavail == V.VIS_UNAVAILABLE
+
+    vis_trunc, why_trunc = V._dex_visibility({
+        "dex_available": True, "dex_strings_truncated": True, "dex_decode_visibility": exhausted,
+    })
+    assert vis_trunc == V.VIS_PARTIAL
+    assert "截断" in why_trunc[0]
+
+
+def test_rereview_5_short_candidates_skip_cap_and_65th_marks_exhausted() -> None:
+    """Re-review #5 [P2]: 64 1-byte XOR writes do not exhaust confirmed cap; 65th eligible loop does."""
+    secret = "https://cap.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+
+    b1 = _MiniDexBuilder()
+    cls = "Lcom/example/obf/Cap;"
+    b1.add_type("[B")
+    s1 = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0)])
+    b1.add_class(s1)
+    _s, t1, _p, _f, _m = b1.finalize_indices()
+    bt1 = t1["[B"]
+    w1 = [_op_const4(4, 1), *_op_new_array(5, 4, bt1), _op_const4(6, 0)]
+    for _ in range(64):
+        w1.extend([*_op_aget_byte(7, 5, 6), *_op_xor_lit8(7, 7, key), *_op_aput_byte(7, 5, 6)])
+    w1.extend([*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt1)])
+    fpc = len(w1)
+    w1.extend([*_op_fill_array_data(0, 0), _op_const4(2, 0)])
+    lpc = len(w1)
+    w1.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+    w1.extend([*_op_if_lt(2, 1, lpc - len(w1)), 0x000E])
+    _append_fill_payload(w1, fpc, 0, enc)
+    s1.methods[0].words = w1
+    recs1, stats1 = deobfuscate_dex_bytes(b1.build())
+    assert {r.value for r in recs1} == {secret}
+    assert stats1["budget_exhausted"] is False
+
+    b2 = _MiniDexBuilder()
+    b2.add_type("[B")
+    s2 = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0)])
+    b2.add_class(s2)
+    _s, t2, _p, _f, _m = b2.finalize_indices()
+    bt2 = t2["[B"]
+    w2 = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt2)]
+    fp2 = len(w2)
+    w2.extend(_op_fill_array_data(0, 0))
+    for _ in range(65):
+        w2.extend([*_op_new_array(4, 1, bt2), _op_const4(2, 0)])
+        lp2 = len(w2)
+        w2.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 4, 2), *_op_add_lit8(2, 2, 1)])
+        w2.extend(_op_if_lt(2, 1, lp2 - len(w2)))
+    w2.append(0x000E)
+    _append_fill_payload(w2, fp2, 0, enc)
+    s2.methods[0].words = w2
+    _recs2, stats2 = deobfuscate_dex_bytes(b2.build(), budget=DeobfBudget(max_code_units=2048))
+    assert stats2["budget_exhausted"] is True
+
+
+def test_rereview_6_recovery_persists_probe_fallback_before_ranges_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Re-review #6 [P2]: malformed probe + _ranges failure retains page_size_probe_fallback in capture.json."""
+    maps_only_4k = "00001000-00002000 r--p 00000000 00:00 0 /data/user/0/com.example.rec/only4k.dex (deleted)"
+    monkeypatch.setattr(recovery, "_adb", _make_fake_adb(pagesize_out="bogus\n", maps=maps_only_4k))
+    cap_dir = tmp_path / "ranges_fail"
+    cap_dir.mkdir()
+    with pytest.raises(ValueError, match="no_candidate_memory_ranges"):
+        recovery.capture(
+            {
+                "serial": "DEV1",
+                "process_name": "com.example.rec",
+                "pid": 7,
+                "backend": "proc_mem",
+                "page_size": 16384,
+                "auto_select_maps": True,
+            },
+            cap_dir,
+        )
+    persisted = json.loads((cap_dir / "capture.json").read_text(encoding="utf-8"))
+    assert persisted["state"] == "failed"
+    assert persisted["page_size"] == 16384
+    assert persisted["page_size_source"] == "plan_unverified"
+    assert persisted["page_size_probe_error"] == "probe_empty_or_malformed"
+    assert persisted["reason_codes"] == ["no_candidate_memory_ranges", "page_size_probe_fallback"]
+    assert persisted["ranges"] == []
+
+
+def test_rereview_7_next_actions_distinguishes_deobf_budget_from_truncation() -> None:
+    """Re-review #7 [P3]: deobf-only partial DEX advises DeobfBudget rather than string truncation."""
+    expected_advice = (
+        "DEX 静态字节码反混淆触发预算上限（DeobfBudget，原始字符串池已完整读取）："
+        "部分方法未完成静态反混淆扫描，可针对目标 DEX 单独提高 DeobfBudget 离线复核，或结合 JADX/运行时采集补全"
+    )
+    a_deobf = V.assess({
+        "meta": {
+            "dex_available": True,
+            "dex_decode_visibility": {"status": "complete", "deobf_budget_exhausted": True},
+        },
+    })
+    assert a_deobf["sources"]["dex"]["visibility"] == V.VIS_PARTIAL
+    assert expected_advice in a_deobf["next_actions"]
+    assert all("DEX 字符串被截断" not in act for act in a_deobf["next_actions"])
+
+    a_trunc = V.assess({
+        "meta": {
+            "dex_available": True,
+            "dex_strings_truncated": True,
+            "dex_decode_visibility": {"status": "complete", "deobf_budget_exhausted": True},
+        },
+    })
+    assert any("DEX 字符串被截断" in act for act in a_trunc["next_actions"])
+
