@@ -2289,3 +2289,133 @@ def test_r12_sget_alias_taint_escaped_invalidation_and_budget() -> None:
     assert stats["budget_exhausted"] is False
     assert {r.value for r in recs} == {url_perf}
 
+
+def test_r13_unmaterialized_sget_provenance_and_single_pass_drain() -> None:
+    """R13: per-register sget provenance across unmaterialized reads, pure consumers, return branches, and O(|regs|) drain."""
+    key = 0x5A
+    url_a, url_b, url_c = "https://a.example.test/ok", "https://b.example.test/ok", "https://c.example.test/ok"
+    enc_a = _xor_bytes(url_a.encode("utf-8"), bytes([key]))
+    enc_b = _xor_bytes(url_b.encode("utf-8"), bytes([key]))
+    enc_c = _xor_bytes(url_c.encode("utf-8"), bytes([key]))
+
+    def _op_aput(val: int, arr: int, idx: int) -> list[int]:
+        return [0x4B | ((val & 0xFF) << 8), (arr & 0xFF) | ((idx & 0xFF) << 8)]
+
+    def _loop_words(fid: int, enc_len: int) -> list[int]:
+        rw = [*_op_const16(1, enc_len), _op_const4(2, 0)]
+        lp = len(rw)
+        rw.extend([0x0062, fid & 0xFFFF, *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        rw.extend([*_op_if_lt(2, 1, lp - len(rw)), 0x000E])
+        return rw
+
+    # (a) 3-class chain: C1 sets A & B; C2 invalidates A across impure call; C3 mutates A then loads B (unmaterialized)
+    def _run_three_class(overwrite_b: bool) -> set[str]:
+        b = _MiniDexBuilder()
+        c1, c2, c3, evil = "Lcom/example/obf/R13C1;", "Lcom/example/obf/R13C2;", "Lcom/example/obf/R13C3;", "Lcom/example/obf/Evil;"
+        b.add_type("[B")
+        b.add_type("[I")
+        b.add_method_ref(evil, "touch", (), "V")
+        s1 = _ClassSpec(desc=c1, static_fields=[("A", "[B", 0x0009, None), ("B", "[B", 0x0009, None)], methods=[_MethodSpec(c1, "<clinit>", (), "V", 0x10008, 4, 0, 0), _MethodSpec(c1, "runA", (), "V", 0x0009, 5, 0, 0), _MethodSpec(c1, "runB", (), "V", 0x0009, 5, 0, 0)])
+        s2 = _ClassSpec(desc=c2, methods=[_MethodSpec(c2, "<clinit>", (), "V", 0x10008, 2, 0, 0)])
+        s3 = _ClassSpec(desc=c3, methods=[_MethodSpec(c3, "<clinit>", (), "V", 0x10008, 6, 0, 0)])
+        for sp in (s1, s2, s3):
+            b.add_class(sp)
+        _, ti, _, fi, mi = b.finalize_indices()
+        fa, fb, it, m_ev = fi[(c1, "A", "[B")], fi[(c1, "B", "[B")], ti["[I"], mi[(evil, "touch", (), "V")]
+        cw1 = [*_op_const16(1, len(enc_a)), *_op_new_array(0, 1, ti["[B"])]
+        fp1 = len(cw1)
+        cw1.extend([*_op_fill_array_data(0, 0), 0x0069, fa & 0xFFFF, *_op_const16(1, len(enc_b)), *_op_new_array(2, 1, ti["[B"])])
+        fp2 = len(cw1)
+        cw1.extend([*_op_fill_array_data(2, 0), 0x0269, fb & 0xFFFF, 0x000E])
+        _append_fill_payload(cw1, fp1, 0, enc_a)
+        _append_fill_payload(cw1, fp2, 2, enc_b)
+        s1.methods[0].words = cw1
+        s1.methods[1].words = _loop_words(fa, len(enc_a))
+        s1.methods[2].words = _loop_words(fb, len(enc_b))
+        s2.methods[0].words = [0x0062, fa & 0xFFFF, *_op_invoke_static(m_ev, []), 0x000E]
+        cw3 = [0x0062, fa & 0xFFFF, *_op_const16(2, 8), *_op_const16(3, enc_c[8]), *_op_aput_byte(3, 0, 2), 0x0162, fb & 0xFFFF]
+        if overwrite_b:
+            cw3.extend([_op_const4(1, 0), _op_const4(4, 1), *_op_new_array(2, 4, it), _op_const4(4, 0), _op_const4(5, 7), *_op_aput(5, 2, 4), 0x000E])
+        else:
+            cw3.extend([*_op_aput_byte(3, 1, 2), 0x000E])
+        s3.methods[0].words = cw3
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run_three_class(overwrite_b=False) == set()
+    assert _run_three_class(overwrite_b=True) == {url_b}
+
+    # (b) & (c) Pure consumer + overwrite / direct mut / alias mut, and mutually exclusive return-void vs live outgoing branch
+    def _run_two_class(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        c1, c2, sc = "Lcom/example/obf/R13P1;", "Lcom/example/obf/R13P2;", "Ljava/lang/String;"
+        b.add_type("[B")
+        b.add_type("[I")
+        b.add_type(sc)
+        b.add_method_ref(sc, "<init>", ("[B",), "V")
+        s1 = _ClassSpec(desc=c1, static_fields=[("A", "[B", 0x0009, None)], methods=[_MethodSpec(c1, "<clinit>", (), "V", 0x10008, 4, 0, 0), _MethodSpec(c1, "run", (), "V", 0x0009, 5, 0, 0)])
+        s2 = _ClassSpec(desc=c2, methods=[_MethodSpec(c2, "<clinit>", (), "V", 0x10008, 6, 0, 2)])
+        b.add_class(s1)
+        b.add_class(s2)
+        _, ti, _, fi, mi = b.finalize_indices()
+        fa, it, st, m_si = fi[(c1, "A", "[B")], ti["[I"], ti[sc], mi[(sc, "<init>", ("[B",), "V")]
+        cw1 = [*_op_const16(1, len(enc_a)), *_op_new_array(0, 1, ti["[B"])]
+        fp1 = len(cw1)
+        cw1.extend([*_op_fill_array_data(0, 0), 0x0069, fa & 0xFFFF, 0x000E])
+        _append_fill_payload(cw1, fp1, 0, enc_a)
+        s1.methods[0].words = cw1
+        s1.methods[1].words = _loop_words(fa, len(enc_a))
+        if mode == "pure_overwrite":
+            cw2 = [0x0062, fa & 0xFFFF, 0x0322, st & 0xFFFF, 0x2070, m_si & 0xFFFF, 0x0003, _op_const4(4, 1), *_op_new_array(0, 4, it), _op_const4(4, 0), _op_const4(5, 7), *_op_aput(5, 0, 4), 0x000E]
+        elif mode == "pure_mut":
+            cw2 = [0x0062, fa & 0xFFFF, 0x0322, st & 0xFFFF, 0x2070, m_si & 0xFFFF, 0x0003, _op_const4(4, 0), _op_const4(5, 7), *_op_aput_byte(5, 0, 4), 0x000E]
+        elif mode == "pure_alias_mut":
+            cw2 = [0x0062, fa & 0xFFFF, 0x0107, 0x0322, st & 0xFFFF, 0x2070, m_si & 0xFFFF, 0x0003, _op_const4(0, 0), _op_const4(4, 0), _op_const4(5, 7), *_op_aput_byte(5, 1, 4), 0x000E]
+        elif mode == "mutex_return":
+            # if-eqz v5, +5 (jumps past sget[2]+ret[1] to L_else)
+            cw2 = [*_op_if_eqz(5, 5), 0x0062, fa & 0xFFFF, 0x000E, _op_const4(4, 1), *_op_new_array(0, 4, it), _op_const4(4, 0), _op_const4(2, 1), *_op_aput(2, 0, 4), 0x000E]
+        else:  # live_branch_mut: if-eqz v5, +4 (jumps past const4[1]+ret[1] to L_mut)
+            cw2 = [0x0062, fa & 0xFFFF, *_op_if_eqz(5, 4), _op_const4(0, 0), 0x000E, *_op_const16(4, 8), _op_const4(2, 1), *_op_aput_byte(2, 0, 4), 0x000E]
+        s2.methods[0].words = cw2
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run_two_class("pure_overwrite") == {url_a}
+    assert _run_two_class("pure_mut") == set()
+    assert _run_two_class("pure_alias_mut") == set()
+    assert _run_two_class("mutex_return") == {url_a}
+    assert _run_two_class("live_branch_mut") == set()
+
+    # (d) 100 methods x (126 sget-object + forward jump flow reset + 126 const + 1 unknown call) + final URL recovery
+    url_perf = "https://perf13.example.test/ok"
+    enc_p = _xor_bytes(url_perf.encode("utf-8"), bytes([key]))
+    bp = _MiniDexBuilder()
+    cls_p, evil_p = "Lcom/example/obf/R13Perf;", "Lcom/example/obf/Evil;"
+    bp.add_type("[B")
+    bp.add_method_ref(evil_p, "touch", (), "V")
+    sfs = [(f"F{i:03d}", "[B", 0x0009, bytes([i, 1, 2, 3])) for i in range(126)]
+    pmethods = [_MethodSpec(cls_p, f"m{i:03d}", (), "V", 0x0009, 128, 0, 0) for i in range(100)]
+    pmethods.append(_MethodSpec(cls_p, "recover", (), "V", 0x0009, 5, 0, 0))
+    sp = _ClassSpec(desc=cls_p, static_fields=sfs, methods=pmethods)
+    bp.add_class(sp)
+    _, tp, _, fp_map, mp = bp.finalize_indices()
+    m_ev = mp[(evil_p, "touch", (), "V")]
+    body: list[int] = []
+    for i in range(126):
+        body.extend([0x62 | (i << 8), fp_map[(cls_p, f"F{i:03d}", "[B")] & 0xFFFF])
+    body.extend([*_op_if_eqz(0, 3), 0x0000])
+    for i in range(126):
+        body.extend(_op_const16(i, 1))
+    body.extend([*_op_invoke_static(m_ev, []), 0x000E])
+    for i in range(100):
+        sp.methods[i].words = body
+    rw = [*_op_const16(1, len(enc_p)), *_op_new_array(0, 1, tp["[B"])]
+    fpp = len(rw)
+    rw.extend([*_op_fill_array_data(0, 0), _op_const4(2, 0)])
+    lp = len(rw)
+    rw.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+    rw.extend([*_op_if_lt(2, 1, lp - len(rw)), 0x000E])
+    _append_fill_payload(rw, fpp, 0, enc_p)
+    sp.methods[100].words = rw
+    recs, stats = deobfuscate_dex_bytes(bp.build(), budget=DeobfBudget(max_wall_sec=0.25))
+    assert stats["budget_exhausted"] is False
+    assert {r.value for r in recs} == {url_perf}
+
