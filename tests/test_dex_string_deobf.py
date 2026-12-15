@@ -806,3 +806,127 @@ def test_filter_rejects_binary_garbage_and_null_bytes() -> None:
 
     recs, _stats = deobfuscate_dex_bytes(b.build())
     assert recs == ()
+
+
+def test_budget_cumulative_spent_sec_survives_external_parse_sleep() -> None:
+    """Finding #1: time spent outside deobfuscate_dex_bytes (e.g. Androguard DEX()) must not pre-expire DeobfBudget."""
+    dex_bytes, expected = _build_all_patterns_dex()
+    budget = DeobfBudget(max_wall_sec=0.05)
+    # Simulate Androguard DEX() taking longer than max_wall_sec before deobf runs.
+    time.sleep(0.08)
+    recs, stats = deobfuscate_dex_bytes(dex_bytes, budget=budget)
+    values = {r.value for r in recs}
+    for secret in expected.values():
+        assert secret in values
+    assert stats["budget_exhausted"] is False
+    assert 0.0 <= budget.spent_sec < 0.05
+
+    # Once cumulative spent_sec exhausts max_wall_sec, subsequent calls stop cleanly.
+    budget.spent_sec = budget.max_wall_sec
+    recs2, stats2 = deobfuscate_dex_bytes(dex_bytes, budget=budget)
+    assert recs2 == ()
+    assert stats2["budget_exhausted"] is True
+
+
+def test_max_methods_cap_in_pass1_still_executes_pass2_targets() -> None:
+    """Finding #2: hitting max_methods=6 in Pass 1 must still execute Pass 2 on collected targets."""
+    dex_bytes, expected = _build_all_patterns_dex()
+    budget = DeobfBudget(max_methods=6)
+    recs, stats = deobfuscate_dex_bytes(dex_bytes, budget=budget)
+    assert budget.methods_scanned == 6
+    assert stats["budget_exhausted"] is True
+    values = {r.value for r in recs}
+    # The first 6 methods (sorted by DEX method_id) include StringFog (5) + AppConfig.inlineDecode (1).
+    assert expected["inline_url"] in values
+    assert len(recs) >= 1
+
+
+def _build_adversarial_nested_array_and_huge_class_data_dex() -> bytes:
+    """Build a synthetic DEX with nested VALUE_ARRAY (0x1C inside 0x1C) + 65,000-entry class_data_item."""
+    # Craft valid header + 1 string ("Lcom/example/Adv;"), 1 type, 1 class pointing to huge class_data + nested static_values.
+    header_size = 0x70
+    str_off = header_size
+    type_off = str_off + 4
+    class_off = type_off + 4
+    data_off = class_off + 32
+
+    data = bytearray()
+    # 1) string_data_item at data_off
+    s_data_off = data_off + len(data)
+    desc = b"Lcom/example/Adv;"
+    data.extend(_uleb128(len(desc)))
+    data.extend(desc)
+    data.append(0)
+
+    # 2) encoded_array_item (static_values): 1 element containing deeply nested 0x1C arrays
+    sv_off = data_off + len(data)
+    data.extend(_uleb128(1))
+    # outer VALUE_ARRAY (size=1) -> inner VALUE_ARRAY (size=1) -> byte 0x41
+    data.extend(b"\x1c\x01\x1c\x01\x00\x41")
+
+    # 3) huge class_data_item: 0 static fields, 0 inst fields, 65000 direct methods (all code_off=0), 0 virtual methods
+    cd_off = data_off + len(data)
+    data.extend(_uleb128(0))
+    data.extend(_uleb128(0))
+    data.extend(_uleb128(65000))
+    data.extend(_uleb128(0))
+    data.extend(b"\x00\x00\x00" * 65000)
+
+    tables = bytearray()
+    tables.extend(struct.pack("<I", s_data_off))
+    tables.extend(struct.pack("<I", 0))
+    tables.extend(struct.pack("<8I", 0, 1, 0, 0, 0xFFFFFFFF, 0, cd_off, sv_off))
+
+    file_size = header_size + len(tables) + len(data)
+    header = bytearray(header_size)
+    header[0:8] = b"dex\n035\x00"
+    struct.pack_into(
+        "<20I", header, 32,
+        file_size, header_size, 0x12345678, 0, 0, 0,
+        1, str_off, 1, type_off, 0, 0, 0, 0, 0, 0, 1, class_off, len(data), data_off,
+    )
+    return bytes(header + tables + data)
+
+
+def test_adversarial_nested_value_array_and_65k_class_data_bounded() -> None:
+    """Finding #3: nested VALUE_ARRAY and 65k class_data entries must finish well under 250ms."""
+    raw = _build_adversarial_nested_array_and_huge_class_data_dex()
+    t0 = time.monotonic()
+    recs, stats = deobfuscate_dex_bytes(raw)
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    assert recs == ()
+    assert stats["budget_exhausted"] is True
+    assert elapsed_ms < 250.0
+
+
+def test_merge_deobf_records_prioritizes_deobf_strings_at_200k_raw_limit() -> None:
+    """Finding #11c: APKs hitting DecodeLimits.records (200,000) must still preserve recovered deobf strings."""
+    from fxapk.core.apk import _merge_deobf_records
+    from fxapk.core.dex_records import DecodeLimits
+    from fxapk.core.observations import DexStringRecord
+
+    limits = DecodeLimits()
+    raw_rec = DexStringRecord("raw_placeholder", {"source_kind": "main"}, {"byte_offset": 0, "offset_unit": "dex-bytes"})
+    raw_records = (raw_rec,) * limits.records
+    deobf = [
+        DexStringRecord(
+            f"https://recovered{i}.example/api",
+            {"kind": "dex_static_deobf", "extractor": "dex-string-deobf-v1", "deobf_kind": "stringfog_xor", "dex_name": "classes.dex"},
+            {"class_descriptor": "Lcom/example/A;", "method_name": "m", "code_offset": i, "offset_unit": "dex-code-units"},
+        )
+        for i in range(3)
+    ]
+    report: dict[str, Any] = {
+        "status": "complete",
+        "visited": limits.records,
+        "decoded": limits.records,
+        "reserved_chars": limits.records * len(raw_rec.value),
+    }
+    merged, out_report = _merge_deobf_records(
+        raw_records, report, deobf, limits, elapsed_ms=12.5, budget_exhausted=False,
+    )
+    assert len(merged) == limits.records
+    assert [r.value for r in merged[-3:]] == [r.value for r in deobf]
+    assert out_report["deobf_recovered_count"] == 3
+    assert out_report["status"] == "partial"
+    assert out_report["decoded"] == limits.records

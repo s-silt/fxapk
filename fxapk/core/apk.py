@@ -1207,6 +1207,19 @@ def _run_dex_string_deobf(
         return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": False}
 
 
+def _attach_deobf(
+    dex: Any,
+    deobf_records: tuple[DexStringRecord, ...],
+    deobf_stats: dict[str, Any] | None,
+) -> Any:
+    """Attach recovered static deobf records/stats onto a DEX source object."""
+    if deobf_records:
+        setattr(dex, "_fxapk_deobf_records", deobf_records)
+    if deobf_stats is not None:
+        setattr(dex, "_fxapk_deobf_stats", deobf_stats)
+    return dex
+
+
 def _merge_deobf_records(
     records: tuple[DexStringRecord, ...],
     decode_report: dict[str, Any],
@@ -1216,23 +1229,43 @@ def _merge_deobf_records(
     elapsed_ms: float,
     budget_exhausted: bool,
 ) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
-    """Merge statically deobfuscated DEX records under DecodeLimits and record visibility counts."""
+    """Merge statically deobfuscated DEX records with priority under DecodeLimits."""
     visited = int(decode_report.get("visited", len(records)))
     reserved = int(decode_report.get("reserved_chars", 0))
     kept: list[DexStringRecord] = []
+    deobf_chars = 0
     for rec in deobf_records:
         val_len = len(rec.value)
         if (
-            visited >= limits.records
+            len(kept) >= limits.records
             or val_len > limits.record_chars
-            or reserved + val_len > limits.total_chars
+            or deobf_chars + val_len > limits.total_chars
         ):
             budget_exhausted = True
             break
         kept.append(rec)
-        visited += 1
-        reserved += val_len
-    merged = records + tuple(kept) if kept else records
+        deobf_chars += val_len
+    if kept:
+        retained = list(records)
+        trimmed = False
+        max_raw = max(0, limits.records - len(kept))
+        if len(retained) > max_raw:
+            retained = retained[:max_raw]
+            trimmed = True
+        if trimmed or reserved + deobf_chars > limits.total_chars:
+            raw_chars = sum(len(r.value) for r in retained)
+            while retained and raw_chars + deobf_chars > limits.total_chars:
+                raw_chars -= len(retained.pop().value)
+                trimmed = True
+            reserved = raw_chars + deobf_chars
+        else:
+            reserved += deobf_chars
+        merged = tuple(retained) + tuple(kept)
+        if trimmed:
+            decode_report["status"] = "partial"
+        visited = min(limits.records, max(len(merged), visited + len(kept)))
+    else:
+        merged = records
     decode_report["decoded"] = len(merged)
     decode_report["visited"] = visited
     decode_report["reserved_chars"] = reserved
@@ -1250,18 +1283,10 @@ def _detach_dex_object(
 ) -> Any:
     """Detach string data from a real androguard DEX so the heavy DEX object frees immediately."""
     if getattr(type(dex), "__module__", "") != "androguard.core.dex":
-        if deobf_records:
-            setattr(dex, "_fxapk_deobf_records", deobf_records)
-        if deobf_stats is not None:
-            setattr(dex, "_fxapk_deobf_stats", deobf_stats)
-        return dex
+        return _attach_deobf(dex, deobf_records, deobf_stats)
     items = getattr(dex, "strings", None)
     if not isinstance(items, (list, tuple)):
-        if deobf_records:
-            setattr(dex, "_fxapk_deobf_records", deobf_records)
-        if deobf_stats is not None:
-            setattr(dex, "_fxapk_deobf_stats", deobf_stats)
-        return dex
+        return _attach_deobf(dex, deobf_records, deobf_stats)
     max_records = DecodeLimits().records
     total_len = len(items)
     raw_items: list[bytes] = []
@@ -1272,11 +1297,7 @@ def _detach_dex_object(
         raw = getattr(item, "data", None)
         off = getattr(item, "offset", None)
         if not isinstance(raw, bytes) or type(off) is not int or off < 0:
-            if deobf_records:
-                setattr(dex, "_fxapk_deobf_records", deobf_records)
-            if deobf_stats is not None:
-                setattr(dex, "_fxapk_deobf_stats", deobf_stats)
-            return dex
+            return _attach_deobf(dex, deobf_records, deobf_stats)
         raw_items.append(raw)
         offsets.append(off)
     provenance = getattr(dex, "_fxapk_provenance", None)

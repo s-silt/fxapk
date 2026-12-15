@@ -46,7 +46,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from fxapk.core import device, tools
-from fxapk.dynamic import provision
+from fxapk.dynamic import capability_probe, provision
 
 logger = logging.getLogger(__name__)
 
@@ -815,12 +815,19 @@ def _check_device_tcpdump(serial: str | None = None) -> dict:
     )
 
 
-def _check_ecapture(serial: str | None = None) -> dict:
+def _check_ecapture(
+    serial: str | None = None,
+    *,
+    has_device: bool | None = None,
+    abi: str | None = None,
+    rooted: bool | None = None,
+) -> dict:
     """可选内核级零注入 TLS/QUIC 明文后端（信息性、非关键——不进 _CRITICAL / _FLOOR_CRITICAL）。"""
     try:
         host_bin = (os.environ.get(_ECAPTURE_ENV) or "").strip()
-        host_ready = bool(host_bin and Path(host_bin).is_file())
-        if not device.has_device():
+        host_ready = bool(host_bin and capability_probe.is_valid_arm64_ecapture_bin(Path(host_bin)))
+        dev_ok = device.has_device() if has_device is None else has_device
+        if not dev_ok:
             if host_ready:
                 return _item(
                     _NAME_ECAPTURE,
@@ -832,20 +839,22 @@ def _check_ecapture(serial: str | None = None) -> dict:
                 False,
                 "无在线设备（可选：连接 ARM64 Root 设备并部署 /data/local/tmp/ecapture 或设 FXAPK_ECAPTURE_BIN）",
             )
-        abi = (provision.device_abi(serial) or "").strip().lower()
-        if abi not in _ECAPTURE_ARM64_ABIS:
+        abi_val = (provision.device_abi(serial) if abi is None else abi) or ""
+        abi_norm = abi_val.strip().lower()
+        if abi_norm not in _ECAPTURE_ARM64_ABIS:
             return _item(
                 _NAME_ECAPTURE,
                 False,
-                f"设备 ABI={abi or '未知'} 非 ARM64（eCapture 仅支持 ARM64 Root 设备；可选信息项）",
+                f"设备 ABI={abi_norm or '未知'} 非 ARM64（eCapture 仅支持 ARM64 Root 设备；可选信息项）",
             )
-        if not _device_is_rooted(serial):
+        root_ok = _device_is_rooted(serial) if rooted is None else rooted
+        if not root_ok:
             return _item(
                 _NAME_ECAPTURE,
                 False,
                 "设备未获取 root 权限（eCapture 需要 ARM64 Root 设备；可选信息项）",
             )
-        if provision._adb_root_shell(f"test -x {_ECAPTURE_REMOTE}", serial):
+        if provision._adb_root_shell(capability_probe.ECAPTURE_REMOTE_CHECK_CMD, serial):
             return _item(
                 _NAME_ECAPTURE,
                 True,
@@ -883,16 +892,19 @@ def _run_impl(
     enhancement_fix = auto_fix and profile != "floor-only"
 
     _emit(on_progress, "检查在线设备")
-    items.append(_check_device(serial))
+    dev_item = _check_device(serial)
+    items.append(dev_item)
 
     _emit(on_progress, "检查设备 root")
-    items.append(_check_root(serial))
+    root_item = _check_root(serial)
+    items.append(root_item)
 
     _emit(on_progress, "检查设备 tcpdump（floor pcap 底座）")
     items.append(_check_device_tcpdump(serial))
 
     _emit(on_progress, "检查设备 ABI")
-    items.append(_check_abi(serial))
+    abi_item = _check_abi(serial)
+    items.append(abi_item)
 
     _emit(on_progress, "检查主机 frida 版本")
     host_item, host_ver = _check_host_frida()
@@ -912,8 +924,19 @@ def _run_impl(
     items.append(_check_ca(serial, auto_fix=enhancement_fix, on_progress=on_progress))
     items.extend(_check_pcap_capabilities())  # PCAP 深度能力可用性（信息性、非关键）
 
+    probed_abi = ""
+    if abi_item.get("ok"):
+        detail_text = str(abi_item.get("detail") or "")
+        probed_abi = detail_text.split("：", 1)[1].strip() if "：" in detail_text else ""
     _emit(on_progress, "检查 eCapture（可选内核级 TLS/QUIC 明文后端）")
-    items.append(_check_ecapture(serial))  # 信息性、非关键——不进 _CRITICAL / _FLOOR_CRITICAL
+    items.append(
+        _check_ecapture(
+            serial,
+            has_device=bool(dev_item.get("ok")),
+            abi=probed_abi,
+            rooted=bool(root_item.get("ok")),
+        )
+    )  # 信息性、非关键——不进 _CRITICAL / _FLOOR_CRITICAL
 
     # ★按 profile 选关键项集：floor-only 只看 floor pcap 底座（缺 frida/mitm/CA 不拉整体 ok）。
     critical = _FLOOR_CRITICAL if profile == "floor-only" else _CRITICAL

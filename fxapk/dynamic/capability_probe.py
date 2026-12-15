@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
+import struct
 from pathlib import Path
 
 from fxapk.dynamic import capabilities as _caps
@@ -20,6 +22,37 @@ _TCPDUMP_ENV = "FXAPK_TCPDUMP_BIN"
 #: 设备无 eCapture 时可 push 的 ARM64 二进制路径（与 capture._ECAPTURE_ENV 同名）。
 _ECAPTURE_ENV = "FXAPK_ECAPTURE_BIN"
 _ECAPTURE_REMOTE = "/data/local/tmp/ecapture"
+ECAPTURE_REMOTE_CHECK_CMD = f'[ "$(id -u)" = 0 ] && test -x {_ECAPTURE_REMOTE}'
+
+
+def is_valid_arm64_ecapture_bin(path: Path) -> bool:
+    """严格校验主机待推 eCapture 二进制：非符号链接常规文件 + ELF64 LE ET_EXEC/ET_DYN AArch64。"""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        fh = None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                return False
+            fh = os.fdopen(fd, "rb")
+        except OSError:
+            os.close(fd)
+            return False
+        with fh:
+            head = fh.read(20)
+        if len(head) < 20 or head[:4] != b"\x7fELF":
+            return False
+        if head[4] != 2 or head[5] != 1:  # ELFCLASS64 + ELFDATA2LSB
+            return False
+        e_type, e_machine = struct.unpack_from("<HH", head, 16)
+        return e_type in (2, 3) and e_machine == 183  # ET_EXEC/ET_DYN + EM_AARCH64
+    except OSError:
+        logger.debug("[capability_probe] 校验 eCapture 二进制失败", exc_info=True)
+        return False
 
 
 def probe_available(serial: str | None = None) -> set[str]:
@@ -69,7 +102,8 @@ def _probe_device_side(serial: str | None) -> set[str]:
 
     caps: set[str] = set()
     try:
-        if provision._adb_root_shell('[ "$(id -u)" = 0 ]', serial):
+        is_root = provision._adb_root_shell('[ "$(id -u)" = 0 ]', serial)
+        if is_root:
             caps.add(_caps.CAP_ROOT_CAPTURE)
         # 设备 tcpdump：已装（command -v）→ 直接可用；否则配了 FXAPK_TCPDUMP_BIN 且文件在 → 可 push。
         if provision._adb_root_shell("command -v tcpdump >/dev/null 2>&1", serial):
@@ -78,12 +112,13 @@ def _probe_device_side(serial: str | None) -> set[str]:
             src = os.environ.get(_TCPDUMP_ENV)
             if src and Path(src).is_file():
                 caps.add(_caps.CAP_DEVICE_TCPDUMP)  # 可 push 上去
-        if provision._adb_root_shell(f"test -x {_ECAPTURE_REMOTE}", serial):
-            caps.add(_caps.CAP_ECAPTURE)
-        else:
-            esrc = os.environ.get(_ECAPTURE_ENV)
-            if esrc and Path(esrc).is_file():
+        if is_root:
+            if provision._adb_root_shell(ECAPTURE_REMOTE_CHECK_CMD, serial):
                 caps.add(_caps.CAP_ECAPTURE)
+            else:
+                esrc = (os.environ.get(_ECAPTURE_ENV) or "").strip()
+                if esrc and is_valid_arm64_ecapture_bin(Path(esrc)):
+                    caps.add(_caps.CAP_ECAPTURE)
     except Exception:
         logger.exception("[capability_probe] 设备侧能力探测异常")
     return caps

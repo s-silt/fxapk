@@ -1413,19 +1413,12 @@ def capture(
         try:
             with EvidenceOutput(directory, archive_out, lambda event: typer.echo(json.dumps(event), err=True),
                                 compression=archive_compression.value) as destination:
-                if tls_backend != "auto":
-                    result = _capture.run(
-                        package, out=str(destination.path), duration=duration, serial=serial,
-                        mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
-                        tls_backend=tls_backend,
-                        android_ui=android_ui,
-                    )
-                else:
-                    result = _capture.run(
-                        package, out=str(destination.path), duration=duration, serial=serial,
-                        mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
-                        android_ui=android_ui,
-                    )
+                tls_extra: dict[str, Any] = {"tls_backend": tls_backend} if tls_backend != "auto" else {}
+                result = _capture.run(
+                    package, out=str(destination.path), duration=duration, serial=serial,
+                    mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
+                    android_ui=android_ui, **tls_extra,
+                )
             if archive_out:
                 result = destination.display(result)
                 typer.echo(json.dumps({"archive": str(archive_out), "storage": destination.storage}))
@@ -1645,51 +1638,29 @@ def auto(
             effective_auto_bypass = False
         out = _resolve_out(out, apk)  # 未给 --out → 默认落到 APK 同目录下的 out/
         typer.echo(f"===== 一键全自动：{apk} =====")
-        if tls_backend != "auto":
-            result = _auto.run(
-                str(apk),
-                out_dir=out,
-                online=online,
-                auto_fix=auto_fix,
-                capture_duration=duration,
-                three_rounds=three_rounds,
-                formats=formats,
-                mode=mode,
-                deep_enrich=deep_enrich,
-                repackage=repackage,
-                strict_case=strict_case,
-                on_progress=lambda m: typer.echo(f"... {m}"),
-                confirm=_confirm,
-                allow_behavior_modification=allow_behavior_modification,
-                antidetect=antidetect,
-                tls_backend=tls_backend,
-                auto_bypass=effective_auto_bypass,
-                strict_unmodified_closure=strict_unmodified_closure,
-                android_ui=android_ui,
-                web_supplement=web_supplement,
-            )
-        else:
-            result = _auto.run(
-                str(apk),
-                out_dir=out,
-                online=online,
-                auto_fix=auto_fix,
-                capture_duration=duration,
-                three_rounds=three_rounds,
-                formats=formats,
-                mode=mode,
-                deep_enrich=deep_enrich,
-                repackage=repackage,
-                strict_case=strict_case,
-                on_progress=lambda m: typer.echo(f"... {m}"),
-                confirm=_confirm,
-                allow_behavior_modification=allow_behavior_modification,
-                antidetect=antidetect,
-                auto_bypass=effective_auto_bypass,
-                strict_unmodified_closure=strict_unmodified_closure,
-                android_ui=android_ui,
-                web_supplement=web_supplement,
-            )
+        tls_extra: dict[str, Any] = {"tls_backend": tls_backend} if tls_backend != "auto" else {}
+        result = _auto.run(
+            str(apk),
+            out_dir=out,
+            online=online,
+            auto_fix=auto_fix,
+            capture_duration=duration,
+            three_rounds=three_rounds,
+            formats=formats,
+            mode=mode,
+            deep_enrich=deep_enrich,
+            repackage=repackage,
+            strict_case=strict_case,
+            on_progress=lambda m: typer.echo(f"... {m}"),
+            confirm=_confirm,
+            allow_behavior_modification=allow_behavior_modification,
+            antidetect=antidetect,
+            auto_bypass=effective_auto_bypass,
+            strict_unmodified_closure=strict_unmodified_closure,
+            android_ui=android_ui,
+            web_supplement=web_supplement,
+            **tls_extra,
+        )
         if isinstance(result, dict) and result.get("status") == "cancelled":
             _print_auto_result(result)
             if result.get("cancel_reason") == "closure_interrupted":
