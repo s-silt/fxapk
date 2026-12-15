@@ -542,9 +542,22 @@ def test_official_sealed_signer_baseline_layer1_fail_closed(
         return ApkSignatureVerification(**base)  # type: ignore[arg-type]
 
     monkeypatch.setattr(apk_sig_verify, "verify_apk_v2_v3_signature", lambda _p: _mk_sig())
-    res_ok = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, apk_path=str(apk_stub)))
+    ctx_ok = FakeContext(**base_kwargs, apk_path=str(apk_stub))
+    setattr(ctx_ok, "sample_sha256", "0" * 64)
+    res_ok = RtcScreenShareAnalyzer().analyze(ctx_ok)
     assert res_ok.findings == []
     assert res_ok.meta["rtc_screen_share"]["official_signer_suppressed"] is True
+
+    # 2b) 缺少或不一致的 sample_sha256 → 不得豁免
+    res_missing_sha = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, apk_path=str(apk_stub)))
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_missing_sha.findings)
+    assert res_missing_sha.meta["rtc_screen_share"]["official_signer_suppressed"] is False
+
+    ctx_wrong_sha = FakeContext(**base_kwargs, apk_path=str(apk_stub))
+    setattr(ctx_wrong_sha, "sample_sha256", "f" * 64)
+    res_wrong_sha = RtcScreenShareAnalyzer().analyze(ctx_wrong_sha)
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_wrong_sha.findings)
+    assert res_wrong_sha.meta["rtc_screen_share"]["official_signer_suppressed"] is False
 
     # 3) test_signer_reason 非空 → 不得豁免
     monkeypatch.setattr(
@@ -582,7 +595,7 @@ def test_redos_xml_and_ice_uri_linear_time() -> None:
 
 def test_explicit_candidate_budget_survives_260_generic_stuffing() -> None:
     """红队回归 #4：260 条通用/裸候选不得挤掉显式 agora_app_id，且需置 budget_exhausted。"""
-    dex = [f"TRTCCloud room={1400000000 + i}" for i in range(260)]
+    dex = [f"TRTCCloud {1400000000 + i}" for i in range(260)]
     dex.append(f'agora_app_id = "{_AGORA_HEX}"')
     res = RtcScreenShareAnalyzer().analyze(FakeContext(dex_strings=dex))
     lead_vals = {l.value for l in res.leads}
@@ -671,3 +684,175 @@ def test_native_so_and_bounded_budget() -> None:
     assert any(ep.value == "so-turn.example.test" and ep.kind == "domain" for ep in res.endpoints)
     assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res.findings)
     assert res.meta.get("rtc_screen_share_budget_exhausted") is True
+
+
+def test_codex_pr2_ice_uri_context_punycode_and_boundary() -> None:
+    ctx_js = FakeContext(
+        files={
+            "assets/cfg.js": (
+                b"const x={turn:settings.turnUrl, stun:cfg.stunUrl};\n"
+                b'const ok = "turn:relay.xn--p1ai:3478?transport=udp";\n'
+                b'const bad = "turn:relay.example.test_bad:3478";\n'
+                b"const slash = turns://slash.example.test:5349;\n"
+            ),
+        },
+        dex_strings=["turn:dex-puny.xn--p1ai:3478"],
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx_js)
+    ep_map = {ep.value: ep for ep in res.endpoints}
+    assert ep_map.get("settings.turnurl") is None
+    assert ep_map.get("cfg.stunurl") is None
+    assert ep_map.get("relay.xn") is None
+    assert ep_map.get("relay.example.test") is None
+    assert ep_map.get("relay.xn--p1ai") is not None
+    assert ep_map["relay.xn--p1ai"].enrichment.get("rtc_port") == 3478
+    assert ep_map.get("dex-puny.xn--p1ai") is not None
+    assert ep_map.get("slash.example.test") is not None
+
+
+def test_codex_pr2_turn_dynamic_expr_and_concat_rejected() -> None:
+    js = (
+        'const a = {urls: "turn:turn.example.test:3478", username: cfg.username, credential: cfg.password};\n'
+        'const b = {urls: "turn:turn.example.test:3478", username: "lit_u", credential: "part1" + part2};\n'
+        'const c = {urls: "turn:turn.example.test:3478", username: `u_${id}`, credential: "lit_p"};\n'
+    ).encode("utf-8")
+    res = RtcScreenShareAnalyzer().analyze(FakeContext(files={"assets/ice.js": js}))
+    assert not any(ld.category is LeadCategory.BACKEND_CREDENTIAL for ld in res.leads)
+    assert any(ep.value == "turn.example.test" for ep in res.endpoints)
+
+
+def test_codex_pr2_agora_call_arg_positions_strict() -> None:
+    tok = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    ctx = FakeContext(
+        dex_strings=[
+            f'agoraClient.join(appId, "room", "{tok}", 0)',
+            f'rtcEngine.joinChannel("{tok}", "room", "", 0)',
+            f'AgoraRTC.createClient({{mode: "rtc", secret: "{tok}"}})',
+            f'RtcEngine.create(ctx, "not-32-hex", "{tok}")',
+            f'agoraClient.init("{_AGORA_HEX}")',
+        ]
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    assert {ld.value for ld in res.leads} == {f"agora:app_id={_AGORA_HEX}"}
+
+
+def test_codex_pr2_manifest_metadata_unresolved_resource_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fxapk.analyzers.rtc_screen_share as rtc_mod
+    from fxapk.core.arsc_strings import ResourceStringTable
+
+    manifest_xml = (
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.demo.res">'
+        "<application>"
+        '<meta-data android:name="trtc_sdk_app_id" android:resource="2131234567" />'
+        '<meta-data android:name="agora_app_id" android:value="@string/missing_agora" />'
+        '<meta-data android:name="zego_app_id" android:resource="2131234568" />'
+        "</application>"
+        "</manifest>"
+    )
+    table = ResourceStringTable(
+        by_id={},
+        by_name={},
+        entries=(),
+        typed_by_id={2131234568: _ZEGO_ID},
+        typed_type_by_id={2131234568: "integer"},
+        arsc_read_failed=True,
+        arsc_oversize_skipped=True,
+    )
+    monkeypatch.setattr(rtc_mod, "extract_resource_strings", lambda _ctx: table)
+    res = RtcScreenShareAnalyzer().analyze(FakeContext(manifest_xml=manifest_xml))
+    assert {ld.value for ld in res.leads} == {f"zego:app_id={_ZEGO_ID}"}
+    assert res.meta.get("rtc_screen_share_read_failed") == 1
+    assert res.meta.get("rtc_screen_share_budget_exhausted") is True
+
+
+def test_codex_pr2_bare_trtc_excludes_unrelated_key() -> None:
+    ctx = FakeContext(
+        dex_strings=[
+            f"TRTCCloud sdkAppId:1400234567 userId:{_TRTC_ID}",
+            'TRTCCloud {"roomId": 1400999888}',
+        ]
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    assert {ld.value for ld in res.leads} == {"trtc:sdk_app_id=1400234567"}
+
+
+def test_codex_pr2_loopback_downgraded_and_ipv6_and_livekit_count_and_paired_proto() -> None:
+    global_v6 = "2001:1::1"  # leak-scan: allow RFC 7723 PCP anycast synthetic global IPv6 fixture
+    ctx = FakeContext(
+        dex_strings=[
+            'LIVEKIT_URL="ws://127.0.0.1:7880"',
+            'turn:u1:p1@127.0.0.1:3478',
+            'turn:[2001:db8::42]:3478',
+            f"turns:ug:pg@[{global_v6}]:5349",
+            "stun:paired.example.test",
+            "turns:paired.example.test:5349",
+        ],
+        files={
+            "assets/v6.json": b'{"urls":"turn:[2001:db8::42]:3478","username":"u6","credential":"p6"}',
+        },
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    by_val = {ld.value: ld for ld in res.leads}
+    assert by_val["livekit:signaling_url=ws://127.0.0.1:7880"].advice == "待核"
+    assert by_val["webrtc_turn:127.0.0.1=u1:p1"].advice == "待核"
+    assert by_val["webrtc_turn:2001:db8::42=u6:p6"].advice == "待核"
+    assert by_val[f"webrtc_turn:{global_v6}=ug:pg"].advice == "建议调证"
+
+    ep_map = {ep.value: ep for ep in res.endpoints}
+    assert ep_map["2001:db8::42"].kind == "ip"
+    assert ep_map["2001:db8::42"].is_private is True
+    assert ep_map[global_v6].kind == "ip"
+    assert ep_map[global_v6].is_private is False
+    paired_enr = ep_map["paired.example.test"].enrichment
+    assert paired_enr.get("rtc_protocol") == "stun"
+    assert "rtc_port" not in paired_enr
+
+    # LiveKit-only sample must NOT increment private_ice_relay_count
+    lk_res = RtcScreenShareAnalyzer().analyze(
+        FakeContext(files={"assets/lk.env": b'LIVEKIT_URL="wss://lk-only.example.test:7880"'})
+    )
+    assert lk_res.meta["rtc_screen_share"]["private_ice_relay_count"] == 0
+    assert any(ep.value == "lk-only.example.test" for ep in lk_res.endpoints)
+
+
+def test_codex_pr2_bulk_string_tier_dup_evidence_takeover_rtc_ev_and_caps() -> None:
+    bulk = ("x" * 2400) + ' "turns:bulk-turn.example.test:5349"'
+    ctx = FakeContext(
+        dex_strings=[bulk, "RTCPeerConnection", "adb pair 198.51.100.7:37123"],
+        files={
+            f"assets/f{i:02d}.js": (
+                f'const agora_app_id = "{_AGORA_HEX}";\n'
+                'const ice = {urls: "turn:dup-turn.example.test:3478", username: "du", credential: "dp"};\n'
+            ).encode("utf-8")
+            for i in range(10)
+        },
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    ep_map = {ep.value: ep for ep in res.endpoints}
+    assert ep_map["bulk-turn.example.test"].enrichment.get("tier") == "bulk-string"
+
+    by_val = {ld.value: ld for ld in res.leads}
+    assert len(by_val[f"agora:app_id={_AGORA_HEX}"].source_refs) == 8
+    assert len(by_val["webrtc_turn:dup-turn.example.test=du:dp"].source_refs) == 8
+
+    finding = next(f for f in res.findings if f.id == "RTC-SCREEN-SHARE-TAKEOVER")
+    assert any("RTCPeerConnection" in ev.snippet or "agora" in ev.snippet or "turn" in ev.snippet for ev in finding.evidences)
+
+    # ICE host & TURN credential 256 caps
+    many = [f"turn:u{i}:p{i}@r{i}.cap.example.test:3478" for i in range(280)]
+    cap_res = RtcScreenShareAnalyzer().analyze(FakeContext(dex_strings=many))
+    assert cap_res.meta["rtc_screen_share"]["private_ice_relay_count"] == 256
+    assert cap_res.meta["rtc_screen_share"]["turn_credential_count"] == 256
+    assert len(cap_res.endpoints) == 256
+    assert cap_res.meta.get("rtc_screen_share_budget_exhausted") is True
+
+    # Linear time for repeated Agora calls in large input
+    from fxapk.analyzers._rtc_helpers import has_local_ctx
+
+    big = ("z" * 100_000) + "RtcEngine"
+    t0 = time.perf_counter()
+    for i in range(2000):
+        has_local_ctx(big, i, i + 10, ("RtcEngine",), whole_cfg=True, ci=True)
+    assert time.perf_counter() - t0 < 1.0

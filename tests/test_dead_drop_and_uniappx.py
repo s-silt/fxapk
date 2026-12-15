@@ -64,9 +64,9 @@ class _TrackingApkCtx(FakeContext):
             "https://gist.githubusercontent.com/cfg-user/abcdef123456/raw",
             "github-gist",
         ),
-        ("https://gitee.com/cfg-user/boot-repo/raw/master/api/nodes.json", "gitee-raw"),
-        ("https://telegra.ph/App-Nodes-04-15", "telegraph"),
-        ("https://pastebin.com/raw/AbCd1234", "pastebin-raw"),
+        ("https://gitee.com/cfg-user/boot-repo/raw/master/api/nodes.json", "gitee-raw"),  # leak-scan: allow synthetic Gitee dead-drop fixture
+        ("https://telegra.ph/App-Nodes-04-15", "telegraph"),  # leak-scan: allow synthetic Telegraph classify fixture
+        ("https://pastebin.com/raw/AbCd1234", "pastebin-raw"),  # leak-scan: allow synthetic Pastebin dead-drop fixture
         ("https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/v1/nodes.dat", "aliyun-oss"),  # leak-scan: allow synthetic Aliyun OSS fixture
         ("https://oss-cfg.oss-cn-hangzhou.aliyuncs.com/nodes.dat", "aliyun-oss"),  # leak-scan: allow synthetic Aliyun OSS fixture
         ("https://oss-cn-beijing.aliyuncs.com/cfg-bkt/v1/nodes.dat", "aliyun-oss"),  # leak-scan: allow synthetic Aliyun OSS fixture
@@ -107,28 +107,28 @@ def test_classify_dead_drop_url_accepts_specific_dead_drop_objects(
         "https://raw.githubusercontent.com/cfg-user/boot-repo/main/docs/guide.md",
         "https://raw.githubusercontent.com/google/guava/master/core/config.json",
         "https://gist.githubusercontent.com/cfg-user/0123456789abcdef",
-        "https://gitee.com/cfg-user/boot-repo",
-        "https://gitee.com/cfg-user/boot-repo/blob/master/nodes.json",
-        "https://gitee.com/cfg-user/boot-repo/raw/master/README.md",
+        "https://gitee.com/cfg-user/boot-repo",  # leak-scan: allow synthetic Gitee dead-drop fixture
+        "https://gitee.com/cfg-user/boot-repo/blob/master/nodes.json",  # leak-scan: allow synthetic Gitee dead-drop fixture
+        "https://gitee.com/cfg-user/boot-repo/raw/master/README.md",  # leak-scan: allow synthetic Gitee dead-drop fixture
         "https://telegra.ph/",
-        "https://telegra.ph/api",
-        "https://telegra.ph/ab",
-        "https://telegra.ph/style.css",
+        "https://telegra.ph/api",  # leak-scan: allow synthetic Telegraph classify fixture
+        "https://telegra.ph/ab",  # leak-scan: allow synthetic Telegraph classify fixture
+        "https://telegra.ph/style.css",  # leak-scan: allow synthetic Telegraph classify fixture
         "https://pastebin.com/",
-        "https://pastebin.com/AbCd1234",
-        "https://pastebin.com/raw/",
+        "https://pastebin.com/AbCd1234",  # leak-scan: allow synthetic Pastebin dead-drop fixture
+        "https://pastebin.com/raw/",  # leak-scan: allow synthetic Pastebin dead-drop fixture
         "https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/",  # leak-scan: allow synthetic Aliyun OSS fixture
         "https://oss-cn-beijing.aliyuncs.com/cfg-bkt",  # leak-scan: allow synthetic Aliyun OSS fixture
         "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/cfg-bkt",  # leak-scan: allow synthetic Cloudflare R2 fixture
         "https://www.upaiyun.com/products/file-storage",  # leak-scan: allow synthetic Upyun CDN fixture
-        "https://user:pass@telegra.ph/App-Nodes-04-15",
-        "https://@gitee.com/cfg-user/boot-repo/raw/master/nodes.json",
-        "https://telegra.ph:99999/App-Nodes-04-15",
+        "https://user:pass@telegra.ph/App-Nodes-04-15",  # leak-scan: allow synthetic Telegraph classify fixture
+        "https://@gitee.com/cfg-user/boot-repo/raw/master/nodes.json",  # leak-scan: allow synthetic Gitee dead-drop fixture
+        "https://telegra.ph:99999/App-Nodes-04-15",  # leak-scan: allow synthetic Telegraph classify fixture
         "https://oss-.aliyuncs.com/cfg-bkt/nodes.dat",  # leak-scan: allow malformed OSS label test
-        "https://telegra.ph/%2e%2e",
-        "https://gitee.com/cfg-user/boot-repo/raw/master/%2e%2e/nodes.json",
-        "https://telegra.ph/App%2fNodes-04-15",
-        "https://telegra.ph/App-Nodes\x1b[31m",
+        "https://telegra.ph/%2e%2e",  # leak-scan: allow synthetic Telegraph classify fixture
+        "https://gitee.com/cfg-user/boot-repo/raw/master/%2e%2e/nodes.json",  # leak-scan: allow synthetic Gitee dead-drop fixture
+        "https://telegra.ph/App%2fNodes-04-15",  # leak-scan: allow synthetic Telegraph classify fixture
+        "https://telegra.ph/App-Nodes\x1b[31m",  # leak-scan: allow synthetic Telegraph classify fixture
         "https://telegra.ph/" + ("a" * 4100),
     ],
 )
@@ -180,13 +180,13 @@ def test_bare_telegraph_and_pastebin_domains_are_known_infra_skip() -> None:
 
 
 def test_remote_config_multi_source_apk_and_domestic_subpoena_letters() -> None:
-    gitee_url = "https://gitee.com/cfg-user/boot-repo/raw/master/nodes.json?v=2"
+    gitee_url = "https://gitee.com/cfg-user/boot-repo/raw/master/nodes.json?v=2"  # leak-scan: allow synthetic Gitee dead-drop fixture
     oss_url = "https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/app/pool.dat?sig=1"  # leak-scan: allow synthetic Aliyun OSS fixture
     cos_url = "https://cfg-1250000001.cos.ap-guangzhou.myqcloud.com/cfg/routes.bin"  # leak-scan: allow synthetic Tencent COS fixture
     obs_url = "https://cfg-bkt.obs.cn-north-4.myhuaweicloud.com/init/c2.json"  # leak-scan: allow synthetic Huawei OBS fixture
     gh_url = "https://raw.githubusercontent.com/cfg-user/boot-repo/main/nodes.txt"
-    tg_url = "https://telegra.ph/App-Nodes-04-15"
-    pb_url = "https://pastebin.com/raw/AbCd1234"
+    tg_url = "https://telegra.ph/App-Nodes-04-15"  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
+    pb_url = "https://pastebin.com/raw/AbCd1234"  # leak-scan: allow synthetic Pastebin dead-drop fixture
     r2_url = "https://pub-0123456789abcdef.r2.dev/v1/nodes.json"
 
     ctx = FakeContext(
@@ -262,8 +262,8 @@ def test_remote_config_multi_source_apk_and_domestic_subpoena_letters() -> None:
 
 
 def test_remote_config_scans_web_context_files_and_har_bodies_with_evidence_inputs() -> None:
-    tg_url = "https://telegra.ph/Web-Bootstrap-05-01"
-    gitee_url = "https://gitee.com/cfg-user/web-repo/raw/main/endpoints.json"
+    tg_url = "https://telegra.ph/Web-Bootstrap-05-01"  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
+    gitee_url = "https://gitee.com/cfg-user/web-repo/raw/main/endpoints.json"  # leak-scan: allow synthetic Gitee dead-drop fixture
     har = {
         "log": {
             "entries": [
@@ -310,7 +310,7 @@ def test_decode_config_blob_peels_telegraph_html_b64_hex_json_and_filters_chrome
     b64_gz = base64.b64encode(gzip.compress(payload_json)).decode("ascii")
     html_b64_gz = (
         "<!DOCTYPE html><html><head>"
-        '<link rel="canonical" href="https://telegra.ph/App-Nodes-04-15">'
+        '<link rel="canonical" href="https://telegra.ph/App-Nodes-04-15">'  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
         "</head><body><article>"
         "<h1>Service Notes</h1>"
         f"<p>{b64_gz}</p>"
@@ -344,7 +344,7 @@ def test_decode_config_blob_peels_telegraph_html_b64_hex_json_and_filters_chrome
     # 4) 纯明文 HTML 正文：过滤 telegra.ph / telegram.org / t.me，只留真实 C2
     html_plain = (
         '<html><body><article><p>Mirror https://plain-c2.example.test/api</p>'
-        '<p><a href="https://telegra.ph/other">telegra.ph</a></p></article></body></html>'
+        '<p><a href="https://telegra.ph/other">telegra.ph</a></p></article></body></html>'  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
     ).encode("utf-8")
     r4 = decode_config_blob(html_plain)
     assert r4.decoded is True
@@ -393,8 +393,8 @@ def test_decode_config_blob_peels_aes_ciphertext_inside_telegraph_html() -> None
 def test_stage_remote_config_fetch_peels_telegraph_and_feeds_both_advice_tiers(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    tg_url = "https://telegra.ph/App-Nodes-04-15"
-    gitee_url = "https://gitee.com/cfg-user/boot-repo/raw/master/nodes.json"
+    tg_url = "https://telegra.ph/App-Nodes-04-15"  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
+    gitee_url = "https://gitee.com/cfg-user/boot-repo/raw/master/nodes.json"  # leak-scan: allow synthetic Gitee dead-drop fixture
     tg_inner = base64.b64encode(json.dumps({"domains": ["peeled-c2.example.com"]}).encode()).decode()
     tg_html = f"<html><body><article><p>{tg_inner}</p></article></body></html>".encode("utf-8")
     gitee_json = json.dumps({"domains": ["gitee-c2.example.com"]}).encode("utf-8")
@@ -656,7 +656,7 @@ def test_html_peeling_resists_br_bomb_malformed_lt_unclosed_header_a_and_large_p
 
     # 3) Unclosed chrome <a> inside <header> does not poison <article>
     unclosed_hdr = (
-        '<!DOCTYPE html><html><body><header><a href="https://telegra.ph/nav">Nav</header>'
+        '<!DOCTYPE html><html><body><header><a href="https://telegra.ph/nav">Nav</header>'  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
         "<article><p>Mirror https://after-header.example.test/api</p></article></body></html>"
     ).encode("utf-8")
     r_hdr = decode_config_blob(unclosed_hdr)
@@ -719,7 +719,7 @@ def test_remote_config_text_assets_uses_read_file_bounded_and_charges_spoofed_si
             self.bounded_calls.append((path, max_bytes))
             if "spoof" in path:
                 return None, "actual_over_cap"
-            return b'{"url":"https://telegra.ph/Should-Not-Read"}', None
+            return b'{"url":"https://telegra.ph/Should-Not-Read"}', None  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
 
         def read_file(self, path: str) -> bytes | None:
             self.unbounded_calls.append(path)
@@ -731,7 +731,7 @@ def test_remote_config_text_assets_uses_read_file_bounded_and_charges_spoofed_si
     assert ctx.unbounded_calls == [], "必须优先使用 read_file_bounded 而非无界 read_file"
     # bool declared_size skipped; two actual_over_cap reads charge 64+64=128 exhausting budget before d_after_budget
     assert [p for p, _ in ctx.bounded_calls] == ["assets/b_spoof1.json", "assets/c_spoof2.json"]
-    assert all(ld.value != "https://telegra.ph/Should-Not-Read" for ld in res.leads)
+    assert all(ld.value != "https://telegra.ph/Should-Not-Read" for ld in res.leads)  # leak-scan: allow synthetic Telegraph HTML/fetch fixture
 
 
 def test_uniappx_boundary_guards_and_classic_no_duplicate_lead_and_lead_cap() -> None:
@@ -789,3 +789,272 @@ def test_uniappx_boundary_guards_and_classic_no_duplicate_lead_and_lead_cap() ->
     assert len(cap_res.meta["uniapp_appids"]) == MAX_APPIDS
     assert len(cap_res.leads) == MAX_APPIDS
     assert cap_res.meta["uniapp_coverage"]["items_omitted"] == 6
+
+
+# ---------------------------------------------------------------------------
+# 8. Codex Astra 6.3 PR-3 回归用例（19/19）
+# ---------------------------------------------------------------------------
+
+
+def test_codex_pr3_doh_txt_json_envelope_decoding_and_nxdomain() -> None:
+    nx = json.dumps(
+        {"Status": 3, "Question": [{"name": "missing.example.test.", "type": 16}]}
+    ).encode("utf-8")
+    r_nx = decode_config_blob(nx)
+    assert r_nx.decoded is False
+    assert r_nx.domains == ()
+
+    inner = base64.b64encode(json.dumps({"domains": ["txt-c2.example.test"]}).encode()).decode()
+    chunk1, chunk2 = inner[:16], inner[16:]
+    ok = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "boot.example.test.", "type": 16}],
+            "Answer": [
+                {"name": "boot.example.test.", "type": 16, "TTL": 60, "data": f'"{chunk1}" "{chunk2}"'}
+            ],
+        }
+    ).encode("utf-8")
+    r_ok = decode_config_blob(ok)
+    assert r_ok.decoded is True
+    assert r_ok.decode_chain == ("doh-txt", "base64", "json")
+    assert r_ok.domains == ("txt-c2.example.test",)
+
+
+def test_codex_pr3_html_block_boundaries_malformed_priority_and_inline_kv() -> None:
+    # Block boundary: <div>Note</div><div>domain.example.test</div> must not merge
+    html_div = b"<html><body><article><div>Note</div><div>domain.example.test</div></article></body></html>"
+    r_div = decode_config_blob(html_div)
+    assert r_div.decoded is True
+    assert r_div.domains == ("domain.example.test",)
+
+    # Malformed HTML declaration degrades cleanly
+    r_bad = decode_config_blob(b"<html><![something]><article>hi</article></html>")
+    assert r_bad.decoded is False
+
+    # Encoded payload takes priority over plaintext prose domain
+    inner_b64 = base64.b64encode(json.dumps({"domains": ["enc-c2.example.test"]}).encode()).decode()
+    html_prio = (
+        f"<html><body><article><p>Contact support.example.test</p><p>{inner_b64}</p></article></body></html>"
+    ).encode("utf-8")
+    r_prio = decode_config_blob(html_prio)
+    assert r_prio.decoded is True
+    assert r_prio.domains == ("enc-c2.example.test",)
+
+    # Inline Base64 key-value assignment without matching mid-token padding
+    html_kv = f"<html><body><article><p>cfg={inner_b64}</p></article></body></html>".encode("utf-8")
+    r_kv = decode_config_blob(html_kv)
+    assert r_kv.decoded is True
+    assert r_kv.domains == ("enc-c2.example.test",)
+
+    html_mid = f"<html><body><article><p>YWJjZA=={inner_b64}</p></article></body></html>".encode("utf-8")
+    assert decode_config_blob(html_mid).decoded is False
+
+
+def test_codex_pr3_repack_quarantine_remote_config_and_exemptions() -> None:
+    from fxapk.core.leads import apply_repack_quarantine, is_independent_repack_c2_lead
+    from fxapk.core.models import DOWNGRADE_REPACK_IDENTITY, Evidence, Lead
+
+    gitee_url = "https://gitee.com/cfg-user/boot-repo/raw/master/nodes.json"  # leak-scan: allow synthetic Gitee repack quarantine fixture
+    meta = {
+        "repack_identity": {
+            "verdict": "repack_suspected",
+            "host_package": "com.legitvendor.wallet",
+            "isolated_package_prefix_candidates": ["org.implant.loader"],
+        }
+    }
+    inherited = Lead(
+        category=LeadCategory.REMOTE_CONFIG,
+        value=gitee_url,
+        where_to_request="深圳市奥思维网络科技有限公司（Gitee 码云）",
+        evidence_to_obtain=["KYC"],
+        confidence=Confidence.HIGH,
+        advice=ADVICE_INVESTIGATE,
+        source_refs=[Evidence(source="dex", location="dex-string[0]", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+    implanted = Lead(
+        category=LeadCategory.REMOTE_CONFIG,
+        value=gitee_url + "?imp=1",
+        where_to_request="深圳市奥思维网络科技有限公司（Gitee 码云）",
+        evidence_to_obtain=["KYC"],
+        confidence=Confidence.HIGH,
+        advice=ADVICE_INVESTIGATE,
+        source_refs=[
+            Evidence(
+                source="dex",
+                location="dex-string[1]",
+                scope=EvidenceScope.CASE_EVIDENCE,
+                provenance={"implant_attributed": True},
+            )
+        ],
+    )
+    rd8 = Lead(
+        category=LeadCategory.REMOTE_CONFIG,
+        value=gitee_url + "?rd8=1",
+        where_to_request="深圳市奥思维网络科技有限公司（Gitee 码云）",
+        evidence_to_obtain=["KYC"],
+        confidence=Confidence.HIGH,
+        advice=ADVICE_INVESTIGATE,
+        source_refs=[
+            Evidence(source="dex", location="Lorg/implant/loader/Cfg;", scope=EvidenceScope.CASE_EVIDENCE)
+        ],
+    )
+    assert is_independent_repack_c2_lead(inherited, meta) is False
+    assert is_independent_repack_c2_lead(implanted, meta) is True
+    assert is_independent_repack_c2_lead(rd8, meta) is True
+    q = apply_repack_quarantine([inherited, implanted, rd8], meta)
+    assert q == [gitee_url]
+    assert inherited.advice == ADVICE_REVIEW
+    assert DOWNGRADE_REPACK_IDENTITY in inherited.downgrades
+    assert implanted.advice == ADVICE_INVESTIGATE
+    assert rd8.advice == ADVICE_INVESTIGATE
+
+
+def test_codex_pr3_static_assets_excluded_and_doh_validation_caps_scope_m1_har() -> None:
+    from fxapk.core._m1_static_features import STATIC_SLOTS, static_presence
+
+    rules = DiscoveryRules.load()
+    for asset_url in (
+        "https://assets.b0.upaiyun.com/images/photo.jpg",  # leak-scan: allow synthetic Upyun static asset fixture
+        "https://assets.b0.upaiyun.com/media/clip.mp4",  # leak-scan: allow synthetic Upyun static asset fixture
+        "https://assets.b0.upaiyun.com/pkg/app.apk",  # leak-scan: allow synthetic Upyun static asset fixture
+        "https://gitee.com/cfg-user/repo/raw/main/icon.png",  # leak-scan: allow synthetic Gitee static asset fixture
+        "https://gitee.com/cfg-user/repo/raw/main/doc.pdf",  # leak-scan: allow synthetic Gitee static asset fixture
+    ):
+        assert classify_dead_drop_url(asset_url, rules) is None
+        assert classify_config_url(asset_url, "dex-string[0]", rules) is None
+
+    # Invalid DoH query names, non-segment path, bare TYPE_TXT without DNS context
+    bad_ctx = FakeContext(
+        dex_strings=[
+            "https://cloudflare-dns.com/dns-query?name=https%3A%2F%2Ffoo.example.test&type=TXT",
+            "https://cloudflare-dns.com/dns-query?name=bad%20host.example.test&type=TXT",
+            "https://cloudflare-dns.com/dns-query?name=198.51.100.1&type=TXT",
+            "https://cloudflare-dns.com/dns-query?name=%E0%A5%A7.%E0%A5%A8.%E0%A5%A9.%E0%A5%AA&type=TXT",
+            "https://docs.example.test/dns-query-guide.html",
+            "enum FileType { TYPE_TXT = 1, TYPE_PDF = 2 }",
+        ]
+    )
+    bad_res = RemoteConfigAnalyzer().analyze(bad_ctx)
+    assert bad_res.endpoints == []
+    assert bad_res.findings == []
+    assert bad_res.leads == []
+
+    # DoH 256 cap gates collector.add and sets items_truncated
+    many_doh = [f"https://doh{i}.example.test/dns-query" for i in range(260)]
+    cap_res = RemoteConfigAnalyzer().analyze(FakeContext(dex_strings=many_doh))
+    assert len([ep for ep in cap_res.endpoints if ep.kind == "url"]) == 256
+    assert cap_res.meta.get("remote_config_items_truncated") == 4
+
+    # Failing DEX iterator does not claim dex-strings scope and records read_failed
+    class _FailDexCtx(FakeContext):
+        def dex_strings(self):
+            raise RuntimeError("boom")
+
+    fail_res = RemoteConfigAnalyzer().analyze(_FailDexCtx())
+    assert "dex-strings" not in fail_res.meta["remote_config_source_scope"].split("+")
+    assert fail_res.meta.get("remote_config_read_failed") == 1
+
+    # Resource-only hit must not flip frozen M1 public_config_candidate
+    res_only = RemoteConfigAnalyzer().analyze(
+        FakeContext(
+            dex_strings=[],
+            files={"assets/config.json": b'{"u":"https://raw.githubusercontent.com/u/r/main/c.json"}'},
+        )
+    )
+    assert res_only.meta["remote_config_candidate_count"] == 1
+    assert res_only.meta["remote_config_dex_candidate_count"] == 0
+    idx_slot = STATIC_SLOTS.index("public_config_candidate")
+    assert static_presence(res_only.meta)[idx_slot] is None
+    # Legacy meta without remote_config_dex_candidate_count stays compatible
+    assert static_presence({"remote_config_candidate_count": 1, "remote_config_source_scope": "dex-strings"})[idx_slot] is True
+
+    # .har.json excluded from raw scan (only HAR decoded body used)
+    req_only_url = "https://telegra.ph/Req-Only-Should-Skip"  # leak-scan: allow synthetic Telegraph HAR-JSON fixture
+    body_url = "https://telegra.ph/Body-Only-Keep"  # leak-scan: allow synthetic Telegraph HAR-JSON fixture
+    har = {
+        "log": {
+            "entries": [
+                {
+                    "request": {"url": req_only_url},
+                    "response": {
+                        "status": 200,
+                        "content": {"mimeType": "application/javascript", "text": f'var u="{body_url}";'},
+                    },
+                }
+            ]
+        }
+    }
+    har_res = RemoteConfigAnalyzer().analyze(
+        WebContext(AnalysisConfig(online=False), files={"web/s.har.json": json.dumps(har).encode("utf-8")})
+    )
+    assert {ld.value for ld in har_res.leads} == {body_url}
+    assert har_res.leads[0].source_refs[0].location in har_res.evidence_inputs
+
+    # Original DEX ordinal preserved after leading empty strings
+    ord_url = "https://raw.githubusercontent.com/u/r/main/ord.json"
+    ord_res = RemoteConfigAnalyzer().analyze(FakeContext(dex_strings=["", "", ord_url]))
+    assert ord_res.leads[0].source_refs[0].location == "dex-string[2]"
+
+    # Oversize resource sets remote_config_budget_exhausted
+    ov_res = RemoteConfigAnalyzer().analyze(
+        FakeContext(
+            files={"assets/huge.json": b"{}"},
+            declared_sizes={"assets/huge.json": 3 * 1024 * 1024},
+        )
+    )
+    assert ov_res.meta.get("remote_config_budget_exhausted") is True
+
+
+def test_codex_pr3_uniapp_ordinals_urls_unicloud_and_dedup_cap() -> None:
+    overlong = "https://long.example.test/v1?q=" + ("a" * 2060)
+    ctx = _TrackingApkCtx(
+        dex_strings=[
+            "",
+            "Lio/dcloud/uniapp/App;",
+            "__UNI__AABBCCDD",
+            "https://foo.example.test/v1?a=1,2;b=red",
+            "https://evil;user@victim.example.test/x",
+            "https://badport.example.test:99999/x",
+            "https://zeroport.example.test:0/x",
+            overlong,
+            "https://notunicloud.example.test/path",
+            "https://api.unicloud.example.test/path",
+            "https://svc.dcloud.net.cn/path",  # leak-scan: allow synthetic DCloud uniCloud fixture
+        ]
+    )
+    res = UniAppAnalyzer().analyze(ctx)
+    assert res.meta["uniapp_appids"][0]["location"] == "dex-string[2]"
+    urls = {ep.value for ep in res.endpoints if ep.kind == "url"}
+    ep_domains = {ep.value for ep in res.endpoints if ep.kind == "domain"}
+    assert "https://foo.example.test/v1?a=1,2;b=red" in urls
+    assert ep_domains.isdisjoint(
+        {"long.example.test", "victim.example.test", "evil", "badport.example.test", "zeroport.example.test"}
+    )
+
+    cloud_eps = {p["identifier"] for p in res.meta["uniapp_providers"] if p["provider"] == "uniCloud.endpoint"}
+    assert "notunicloud.example.test" not in cloud_eps
+    assert "api.unicloud.example.test" in cloud_eps
+    assert "svc.dcloud.net.cn" in cloud_eps  # leak-scan: allow synthetic DCloud uniCloud fixture
+
+    # Dedup before 512 cap and record uniapp_items_truncated
+    dup_dex = ["Lio/dcloud/uniapp/App;"] + ["https://dup.example.test/a"] * 10 + [
+        f"https://u{i}.example.test/x" for i in range(512)
+    ]
+    cap_res = UniAppAnalyzer().analyze(_TrackingApkCtx(dex_strings=dup_dex))
+    assert len([ep for ep in cap_res.endpoints if ep.kind == "url"]) == 512
+    assert cap_res.meta["uniapp_coverage"]["items_omitted"] == 1
+    assert cap_res.meta.get("uniapp_items_truncated") == 1
+
+
+def test_codex_pr3_leakscan_flags_path_bearing_tenant_urls() -> None:
+    for sample in (
+        "https://gitee.com/cfg-user/boot-repo/raw/master/nodes.json",  # leak-scan: allow negative leakscan path-tenant assertion
+        "https://www.gitee.com/cfg-user/boot-repo",  # leak-scan: allow negative leakscan path-tenant assertion
+        "https://telegra.ph/App-Nodes-04-15",  # leak-scan: allow negative leakscan path-tenant assertion
+        "https://pastebin.com/raw/AbCd1234",  # leak-scan: allow negative leakscan path-tenant assertion
+        "https://www.pastebin.com/raw/AbCd1234",  # leak-scan: allow negative leakscan path-tenant assertion
+    ):
+        assert leakscan.scan_text(sample), f"expected finding for {sample}"
+    for bare in ("gitee.com", "https://gitee.com/", "telegra.ph", "pastebin.com", "https://pastebin.com/"):
+        assert leakscan.scan_text(bare) == []

@@ -1260,12 +1260,39 @@ def is_independent_repack_c2_lead(
     Inherited stock/vendor/SDK/baseline domains (such as ``api.legit-vendor.example.com``) MUST return False
     so repack quarantine downgrades them to ``待核``.
     """
-    if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP):
+    if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP, LeadCategory.REMOTE_CONFIG):
         return False
     value = str(lead.value or "").strip()
     if not value:
         return False
     value_low = value.lower()
+    if lead.category is LeadCategory.REMOTE_CONFIG:
+        try:
+            url_host = (urlsplit(value).hostname or "").strip().lower()
+        except ValueError:
+            url_host = ""
+        if not url_host:
+            return False
+        rc_refs: list[Evidence] = [
+            ev for ev in (lead.source_refs or []) if isinstance(ev, Evidence) and _is_direct_repack_ref(ev)
+        ]
+        for ep in (endpoints or ()):
+            if isinstance(ep, Endpoint) and ep.kind == "url" and ep.value and ep.value.strip().lower() == value_low:
+                for ev in (ep.evidences or []):
+                    if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
+                        rc_refs.append(ev)
+        if not rc_refs:
+            return False
+        for ev in rc_refs:
+            if isinstance(ev.provenance, Mapping) and ev.provenance.get("implant_attributed") is True:
+                return True
+        isolated_prefixes = _isolated_non_brand_prefixes(meta)
+        if isolated_prefixes:
+            for ev in rc_refs:
+                norm_loc = _normalize_java_location(ev.location)
+                if norm_loc and any(norm_loc == pref or norm_loc.startswith(f"{pref}.") for pref in isolated_prefixes):
+                    return True
+        return False
     bare_value = infra._strip_port_suffix(value_low)
 
     if lead.category is LeadCategory.DOMAIN:
@@ -1436,7 +1463,7 @@ def apply_repack_quarantine(
     ep_cache = list(endpoints) if endpoints is not None else None
     quarantined: list[str] = []
     for lead in leads:
-        if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP):
+        if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP, LeadCategory.REMOTE_CONFIG):
             continue
         base = lead.base_advice if lead.base_advice is not None else lead.advice
         if base != infra.ADVICE_INVESTIGATE:

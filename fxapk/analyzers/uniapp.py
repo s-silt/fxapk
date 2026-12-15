@@ -15,16 +15,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from fxapk.analyzers._common import EndpointCollector, collect_dex_strings
+from fxapk.analyzers._common import EndpointCollector
 from fxapk.config.discover import classify_dead_drop_url
 from fxapk.core import infra
-from fxapk.core.context import BoundedReadContext
+from fxapk.core.context import BoundedReadContext, iter_dex_records
+from fxapk.core.observations import DexStringRecord
 from fxapk.core.file_read import FILE_READ_FAILURE_REASONS
 from fxapk.core.json_contract import reject_nonfinite_json_constant
 from fxapk.core.models import (
@@ -78,9 +80,13 @@ _UNICLOUD_SPACE_RE = re.compile(r"(?<![A-Za-z0-9_-])(mp-[0-9a-fA-F-]{36})(?![A-Z
 _UTS_MODULE_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_/$])Luts/sdk/modules/|(?<![A-Za-z0-9_$.])uts\.sdk\.modules\.)([A-Za-z0-9_$-]{2,128})"
 )
-_DEX_URL_RE = re.compile(r"""(?:https?|wss?)://[^\s'"`<>()\[\]{}\\^|,;]{4,2048}""", re.IGNORECASE)
+_DEX_URL_RE = re.compile(r"""(?<![A-Za-z0-9_])(?:https?|wss?)://[^\s'"`<>()\[\]{}\\^|]{4,}""", re.IGNORECASE)
+_DEX_URL_SPLIT_RE = re.compile(r"[,;](?=(?:https?|wss?)://)", re.IGNORECASE)
 _MAX_DEX_STRINGS = 200_000
 _MAX_DEX_URLS = 512
+_MAX_DEX_URL_LEN = 2048
+_UNICLOUD_HOSTS = frozenset({"bspapp.com", "dcloud.net.cn", "dcloud.io"})  # leak-scan: allow DCloud uniCloud provider host
+_UNICLOUD_SUFFIXES = (".bspapp.com", ".dcloud.net.cn", ".dcloud.io")  # leak-scan: allow DCloud uniCloud provider suffix
 _DCLOUD_RECIPIENT = "数字天堂（北京）网络技术有限公司（DCloud）"
 _DCLOUD_EVIDENCE: tuple[str, ...] = (
     "向数字天堂（北京）网络技术有限公司（DCloud）调取该 uni-app x AppID 对应的开发者账号实名认证（KYC）信息、绑定手机与邮箱",
@@ -151,6 +157,29 @@ def _is_safe_text(text: str) -> bool:
     return text.isprintable()
 
 
+def _is_unicloud_host(host: str) -> bool:
+    """Match verified uniCloud host suffixes or exact ``unicloud`` subdomain labels only."""
+    if host in _UNICLOUD_HOSTS or host.endswith(_UNICLOUD_SUFFIXES):
+        return True
+    labels = host.split(".")
+    return len(labels) >= 2 and "unicloud" in labels[:-1]
+
+
+def _iter_dex_url_candidates(text: str) -> Iterator[str]:
+    """Yield complete delimiter-bounded URLs (allowing ``,``/``;`` in query strings, rejecting over-cap)."""
+    for match in _DEX_URL_RE.finditer(text):
+        token = match.group(0)
+        q_pos = token.find("?")
+        head = token if q_pos == -1 else token[:q_pos]
+        tail = "" if q_pos == -1 else token[q_pos:]
+        parts = _DEX_URL_SPLIT_RE.split(head)
+        parts[-1] = parts[-1] + tail
+        for part in parts:
+            cleaned = strip_url_tail(part)
+            if cleaned and len(cleaned) <= _MAX_DEX_URL_LEN:
+                yield cleaned
+
+
 def _looks_encrypted_or_binary(raw: bytes) -> bool:
     if not raw:
         return False
@@ -206,6 +235,8 @@ def _sanitize_url(raw_url: str) -> tuple[str, str, str] | None:
             return None
         host = (parsed.hostname or "").strip().lower()
         port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return None
     except ValueError:
         return None
     if not host or not _HOST_RE.fullmatch(host) or not valid_url_host(host):
@@ -821,24 +852,44 @@ class UniAppAnalyzer(BaseAnalyzer):
         has_classic_www: bool,
     ) -> None:
         """检测 uni-app x (UTS/Kotlin DEX) 标记并仅从 DEX 字符串提取 AppID/uniCloud/UTS/业务 URL。"""
-        if not callable(getattr(ctx, "dex_strings", None)):
+        if not (
+            callable(getattr(ctx, "dex_string_records", None))
+            or callable(getattr(ctx, "dex_strings", None))
+        ):
             return
-        dex_ok, dex_strings = collect_dex_strings(
-            ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result
-        )
-        if not dex_ok or not dex_strings:
+        records: list[tuple[int, DexStringRecord]] = []
+        has_marker = False
+        try:
+            for idx, record in enumerate(iter_dex_records(ctx)):
+                if idx >= _MAX_DEX_STRINGS:
+                    logging.getLogger(__name__).warning(
+                        "[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_DEX_STRINGS
+                    )
+                    result.meta["dex_strings_truncated"] = True
+                    break
+                if not record.value:
+                    continue
+                if not has_marker and _UNIAPPX_DEX_MARKER_RE.search(record.value):
+                    has_marker = True
+                records.append((idx, record))
+        except Exception:
+            logging.getLogger(__name__).exception("[%s] 遍历 dex_strings 失败", self.name)
             return
-        if not any(_UNIAPPX_DEX_MARKER_RE.search(s) for s in dex_strings):
+        if not records or not has_marker:
             return
 
         seen_dex_appids: set[str] = set()
         seen_uts_modules: set[str] = set()
         seen_spaces: set[str] = set()
         seen_cloud_hosts: set[str] = set()
-        dex_urls_added = 0
+        seen_dex_urls: set[str] = set()
+        seen_dropped_urls: set[str] = set()
 
-        for idx, s in enumerate(dex_strings):
+        for idx, record in records:
+            s = record.value
             loc = f"dex-string[{idx}]"
+            rec_prov = dict(record.provenance) if record.provenance else {}
+            rec_loc = dict(record.locator) if record.locator else None
 
             if "__UNI__" in s:
                 for m in _UNIAPPX_APPID_RE.finditer(s):
@@ -858,7 +909,13 @@ class UniAppAnalyzer(BaseAnalyzer):
                                     evidence_to_obtain=list(_DCLOUD_EVIDENCE),
                                     confidence=Confidence.HIGH,
                                     source_refs=[
-                                        Evidence(source="dex", location=loc, snippet=truncate(s, 160))
+                                        Evidence(
+                                            source="dex",
+                                            location=loc,
+                                            snippet=truncate(s, 160),
+                                            provenance=dict(rec_prov),
+                                            locator=dict(rec_loc or {}),
+                                        )
                                     ],
                                     notes="uni-app x（UTS/Kotlin 编译态 DEX）静态提取的 DCloud AppID。",
                                     advice=ADVICE_INVESTIGATE,
@@ -891,22 +948,15 @@ class UniAppAnalyzer(BaseAnalyzer):
                         {"provider": "uts.sdk.modules", "identifier": mod, "location": loc},
                     )
 
-            if "://" in s and dex_urls_added < _MAX_DEX_URLS:
-                for m in _DEX_URL_RE.finditer(s):
-                    if dex_urls_added >= _MAX_DEX_URLS:
-                        break
-                    cleaned = strip_url_tail(m.group(0))
-                    if not cleaned or infra.is_xml_namespace_url(cleaned):
+            if "://" in s:
+                for cleaned in _iter_dex_url_candidates(s):
+                    if infra.is_xml_namespace_url(cleaned):
                         continue
                     parsed = _sanitize_url(cleaned)
                     if parsed is None:
                         continue
                     sanitized_url, _scheme, host = parsed
-                    is_unicloud_ep = (
-                        host == "bspapp.com"
-                        or host.endswith(".bspapp.com")
-                        or "unicloud" in host
-                    )
+                    is_unicloud_ep = _is_unicloud_host(host)
                     is_dead_drop = classify_dead_drop_url(sanitized_url) is not None
                     is_tenant = (
                         infra.tenant_bucket(host) is not None
@@ -917,6 +967,19 @@ class UniAppAnalyzer(BaseAnalyzer):
                     )
                     if is_noise and not is_dead_drop and not is_unicloud_ep:
                         continue
+                    url_prov = dict(rec_prov)
+                    url_prov.setdefault("extractor", "uniappx-dex-v1")
+                    url_prov["dex_index"] = str(idx)
+                    if sanitized_url in seen_dex_urls:
+                        _record_url(collector, sanitized_url, loc, url_prov, rec_loc)
+                        continue
+                    if len(seen_dex_urls) >= _MAX_DEX_URLS:
+                        if sanitized_url not in seen_dropped_urls:
+                            if len(seen_dropped_urls) < _MAX_DEX_URLS * 4:
+                                seen_dropped_urls.add(sanitized_url)
+                            coverage["items_omitted"] += 1
+                        continue
+                    seen_dex_urls.add(sanitized_url)
                     if is_unicloud_ep and host not in seen_cloud_hosts and len(host) <= MAX_ID_LEN:
                         seen_cloud_hosts.add(host)
                         _add_provider(
@@ -924,13 +987,6 @@ class UniAppAnalyzer(BaseAnalyzer):
                             coverage,
                             {"provider": "uniCloud.endpoint", "identifier": host, "location": loc},
                         )
-                    added = _record_url(
-                        collector,
-                        sanitized_url,
-                        loc,
-                        {"extractor": "uniappx-dex-v1", "dex_index": str(idx)},
-                        None,
-                    )
+                    added = _record_url(collector, sanitized_url, loc, url_prov, rec_loc)
                     if added:
-                        dex_urls_added += added
                         coverage["endpoints_extracted"] += added

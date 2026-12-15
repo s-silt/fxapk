@@ -67,6 +67,12 @@ _BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 _STRICT_HEX_RE = re.compile(r"^[0-9A-Fa-f]{4,}$")
 # HTML 死信箱正文剥离（如 telegra.ph）：仅提取语义正文容器，剔除平台外框 chrome 链接。
 _HTML_LEAF_TAGS: frozenset[str] = frozenset({"p", "pre", "code"})
+_HTML_BLOCK_TAGS: frozenset[str] = frozenset({
+    "div", "p", "pre", "code", "li", "ul", "ol", "tr", "td", "th",
+    "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "section", "article",
+    "aside", "main", "header", "footer", "nav", "br", "hr", "dd", "dt",
+    "figcaption", "details", "summary",
+})
 _HTML_SKIP_TAGS: frozenset[str] = frozenset({
     "script", "style", "head", "nav", "footer", "header", "noscript", "title",
 })
@@ -75,7 +81,9 @@ _HTML_CHROME_HOSTS: frozenset[str] = frozenset({
     "github.com", "githubusercontent.com", "gitee.com",
     "w3.org",
 })
-_HTML_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=_-])")
+_HTML_B64_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9+/=_-])(?:[A-Za-z_][A-Za-z0-9_-]{0,31}=)?([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=_-])"
+)
 _HTML_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Fa-f])([0-9A-Fa-f]{16,})(?![0-9A-Fa-f])")
 _HTML_FEED_CHUNK_CHARS = 64 * 1024
 _MAX_HTML_EVENTS = 100_000
@@ -84,6 +92,7 @@ _MAX_HTML_CANDIDATES = 6
 _MAX_HTML_TEXT_CHARS = 262_144
 _MAX_HTML_REGEX_TOKENS = 256
 _MAX_HTML_TOKEN_LEN = 65_536
+_MAX_DOH_TXT_ANSWERS = 16
 
 _ExplicitRecipe = tuple[list[str], CryptoRecipe]
 _StepRecipe = tuple[tuple[str, ...], CryptoRecipe, str, str]
@@ -300,11 +309,14 @@ def decode_config_blob(
     last_chain: tuple[str, ...] = ()
     last_step_recipes: tuple[_StepRecipe | None, ...] = ()
     prior_depth_incomplete = False
+    deferred_plain: list[_FrontierState] = []
+    doh_rejection: str | None = None
 
-    for depth in range(len(frontier[0][1]), effective_budget.max_depth + 1):
+    while frontier:
+        depth = len(frontier[0][1])
         terminal_hits: list[_TerminalHit] = []
         expandable: list[
-            tuple[bytes, str | None, tuple[str, ...], tuple[_StepRecipe | None, ...], _TransportShape | None]
+            tuple[bytes, str | None, tuple[str, ...], tuple[_StepRecipe | None, ...], _TransportShape | None, list[bytes] | None]
         ] = []
         frontier_truncated = False
 
@@ -340,7 +352,7 @@ def decode_config_blob(
                     break
                 json_prefix = _starts_with_json(text)
                 if not json_prefix and "html-peel" not in chain and _looks_like_html(text):
-                    expandable.append((data, text, chain, step_recipes, None))
+                    expandable.append((data, text, chain, step_recipes, None, None))
                     continue
                 large_non_json = len(text) > 262_144 and not json_prefix
                 if large_non_json and "aes" not in chain:
@@ -355,7 +367,7 @@ def decode_config_blob(
                             break
                         declared_hex_text = re.fullmatch(r"[0-9a-fA-F \t\r\n\v\f]+", text) is not None
                     if transport[1] or transport[2] or declared_hex_text:
-                        expandable.append((data, text, chain, step_recipes, transport))
+                        expandable.append((data, text, chain, step_recipes, transport, None))
                         continue
                 if large_non_json and "aes" not in chain:
                     tracker.capped = True
@@ -374,7 +386,23 @@ def decode_config_blob(
                     if not tracker.reserve_work(2 * len(text)):
                         frontier_truncated = True
                         break
-                    is_json = _is_json(text)
+                    parsed_obj = _parse_json_container(text)
+                    is_json = parsed_obj is not None
+                    if parsed_obj is not None and "doh-txt" not in chain:
+                        doh = _extract_doh_json_envelope(parsed_obj)
+                        if doh is not None:
+                            doh_status, doh_payloads, doh_capped = doh
+                            if doh_capped:
+                                tracker.capped = True
+                                frontier_truncated = True
+                            if doh_status != 0:
+                                doh_rejection = doh_rejection or f"doh_status_{doh_status}"
+                                continue
+                            if not doh_payloads:
+                                doh_rejection = doh_rejection or "doh_no_txt_answer"
+                                continue
+                            expandable.append((data, text, chain, step_recipes, None, doh_payloads))
+                            continue
                 if not tracker.reserve_work(3 * len(text)):
                     frontier_truncated = True
                     break
@@ -399,7 +427,7 @@ def decode_config_blob(
                     )
                     continue
 
-            expandable.append((data, text, chain, step_recipes, None))
+            expandable.append((data, text, chain, step_recipes, None, None))
 
         if terminal_hits:
             distinct_outputs = {(h.text, h.domains, h.ips) for h in terminal_hits}
@@ -453,6 +481,16 @@ def decode_config_blob(
             )
 
         if not expandable or tracker.exhausted:
+            if (
+                not tracker.exhausted
+                and not tracker.capped
+                and not frontier_truncated
+                and not prior_depth_incomplete
+                and deferred_plain
+            ):
+                frontier = deferred_plain
+                deferred_plain = []
+                continue
             break
         if depth >= effective_budget.max_depth:
             tracker.capped = True
@@ -465,7 +503,7 @@ def decode_config_blob(
         # Phase B: 按硬帽展开下一层候选（所有变换在分配与尝试前检查预算/槽位）。
         nxt: list[_FrontierState] = []
         next_depth_incomplete = frontier_truncated
-        for data, text, chain, step_recipes, transport in expandable:
+        for data, text, chain, step_recipes, transport, doh_payloads in expandable:
             if tracker.exhausted:
                 next_depth_incomplete = True
                 break
@@ -480,15 +518,26 @@ def decode_config_blob(
                 nxt,
                 raw_auth_required=raw_auth_required and len(chain) == raw_input_depth,
                 transport=transport,
+                doh_payloads=doh_payloads,
+                deferred_plain=deferred_plain,
             ):
                 next_depth_incomplete = True
 
         prior_depth_incomplete = prior_depth_incomplete or next_depth_incomplete
         if not nxt or tracker.exhausted:
+            if (
+                not tracker.exhausted
+                and not tracker.capped
+                and not prior_depth_incomplete
+                and deferred_plain
+            ):
+                frontier = deferred_plain
+                deferred_plain = []
+                continue
             break
         frontier = nxt
 
-    reason = "budget_exhausted" if (tracker.exhausted or tracker.capped) else None
+    reason = "budget_exhausted" if (tracker.exhausted or tracker.capped) else doh_rejection
     return DecodeResult(
         False,
         None,
@@ -753,6 +802,8 @@ def _expand_node(
     nxt: list[_FrontierState],
     *, raw_auth_required: bool = False,
     transport: _TransportShape | None = None,
+    doh_payloads: list[bytes] | None = None,
+    deferred_plain: list[_FrontierState] | None = None,
 ) -> bool:
     """按硬帽展开单个节点，所有变换在分配或执行前检查预算与分支槽位。返回是否因限流遗漏候选。"""
     budget = tracker.budget
@@ -813,6 +864,15 @@ def _expand_node(
         return False
 
     require_auth = raw_auth_required
+    if not require_auth and doh_payloads is not None and not tracker.exhausted:
+        for payload in doh_payloads:
+            if not _has_slot():
+                tracker.capped = True
+                incomplete = True
+                break
+            _emit(payload, "doh-txt", None)
+        return incomplete
+
     if not require_auth and data[:2] == b"\x1f\x8b":  # gzip magic
         _try_inflate(31, "gzip")
 
@@ -828,7 +888,7 @@ def _expand_node(
         and _looks_like_html(text)
     ):
         html_peeled = True
-        html_payloads, html_incomplete = _extract_html_payload_candidates(
+        html_payloads, html_plain, html_incomplete = _extract_html_payload_candidates(
             text, tracker, has_recipes=bool(explicit_recipes),
         )
         if html_incomplete:
@@ -839,6 +899,22 @@ def _expand_node(
                 incomplete = True
                 break
             _emit(payload, "html-peel", None)
+        if html_plain is not None and not tracker.exhausted:
+            if html_payloads and deferred_plain is not None:
+                if not _has_slot():
+                    tracker.capped = True
+                    incomplete = True
+                elif tracker.accept_output(len(html_plain)):
+                    node_branches += 1
+                    tracker.total_branches += 1
+                    deferred_plain.append((html_plain, chain + ("html-peel",), step_recipes + (None,)))
+                else:
+                    incomplete = True
+            elif not _has_slot():
+                tracker.capped = True
+                incomplete = True
+            else:
+                _emit(html_plain, "html-peel", None)
 
     # 缓存本节点的 base64 / strict-hex 解析，供普通剥壳与显式配方复用（避免重复分配与重复扣费）。
     b64_text: str | None = None
@@ -1208,11 +1284,25 @@ class _DeadDropHtmlExtractor(HTMLParser):
         else:
             self.blocks_capped = True
 
+    def _append_break(self) -> None:
+        if not self._buf or self._buf[-1].endswith("\n"):
+            return
+        if len(self.blocks) >= _MAX_HTML_BLOCKS:
+            self.blocks_capped = True
+            return
+        if self._chars >= _MAX_HTML_TEXT_CHARS:
+            self.text_capped = True
+            return
+        self._buf.append("\n")
+        self._chars += 1
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if not self._bump_event():
             return
         t = tag.lower()
         if t in _HTML_SKIP_TAGS:
+            if self._skip_depth == 0 and (self._leaf_depth > 0 or self._container_depth > 0):
+                self._append_break()
             self._skip_depth += 1
             return
         if self._skip_depth > 0:
@@ -1226,21 +1316,19 @@ class _DeadDropHtmlExtractor(HTMLParser):
             self._in_chrome_link = False
             if self._leaf_depth == 0:
                 self._flush()
+            else:
+                self._append_break()
             self._leaf_depth += 1
         elif t in ("article", "main"):
+            self._in_chrome_link = False
+            if self._container_depth > 0 or self._leaf_depth > 0:
+                self._append_break()
             self._container_depth += 1
-        elif (
-            t == "br"
-            and not self._in_chrome_link
-            and (self._leaf_depth > 0 or self._container_depth > 0)
-            and self._buf
-            and len(self.blocks) < _MAX_HTML_BLOCKS
-        ):
-            if self._chars < _MAX_HTML_TEXT_CHARS:
-                self._buf.append("\n")
-                self._chars += 1
-            else:
-                self.text_capped = True
+        elif t in _HTML_BLOCK_TAGS:
+            if t != "br":
+                self._in_chrome_link = False
+            if (self._leaf_depth > 0 or self._container_depth > 0) and (t != "br" or not self._in_chrome_link):
+                self._append_break()
 
     def handle_endtag(self, tag: str) -> None:
         if not self._bump_event():
@@ -1249,6 +1337,8 @@ class _DeadDropHtmlExtractor(HTMLParser):
         if t in _HTML_SKIP_TAGS:
             if self._skip_depth > 0:
                 self._skip_depth -= 1
+                if self._skip_depth == 0 and (self._leaf_depth > 0 or self._container_depth > 0):
+                    self._append_break()
             return
         if self._skip_depth > 0:
             return
@@ -1261,12 +1351,20 @@ class _DeadDropHtmlExtractor(HTMLParser):
                 self._leaf_depth -= 1
                 if self._leaf_depth == 0:
                     self._flush()
+                else:
+                    self._append_break()
         elif t in ("article", "main"):
             self._in_chrome_link = False
             if self._container_depth > 0:
                 self._container_depth -= 1
                 if self._container_depth == 0:
                     self._flush()
+                else:
+                    self._append_break()
+        elif t in _HTML_BLOCK_TAGS:
+            self._in_chrome_link = False
+            if self._leaf_depth > 0 or self._container_depth > 0:
+                self._append_break()
 
     def handle_data(self, data: str) -> None:
         if not self._bump_event():
@@ -1357,25 +1455,28 @@ def _extract_html_payload_candidates(
     tracker: _BudgetTracker,
     *,
     has_recipes: bool,
-) -> tuple[list[bytes], bool]:
-    """从 HTML 正文容器提取内嵌 Base64/Hex/JSON/密文或过滤 chrome 后的明文端点载荷。"""
+) -> tuple[list[bytes], bytes | None, bool]:
+    """从 HTML 正文容器提取内嵌 Base64/Hex/JSON/密文，及过滤 chrome 后的明文回退载荷。"""
     if not tracker.reserve_work(len(text)):
-        return [], True
+        return [], None, True
     parser = _DeadDropHtmlExtractor()
     stopped_early = False
-    for pos in range(0, len(text), _HTML_FEED_CHUNK_CHARS):
-        if parser.stopped:
-            stopped_early = True
-            break
-        parser.feed(text[pos : pos + _HTML_FEED_CHUNK_CHARS])
-    if not stopped_early and not parser.stopped:
-        parser.close()
+    try:
+        for pos in range(0, len(text), _HTML_FEED_CHUNK_CHARS):
+            if parser.stopped:
+                stopped_early = True
+                break
+            parser.feed(text[pos : pos + _HTML_FEED_CHUNK_CHARS])
+        if not stopped_early and not parser.stopped:
+            parser.close()
+    except (AssertionError, ValueError, LookupError):
+        return [], None, False
     blocks = parser.finish()
     incomplete = stopped_early or parser.event_capped or parser.text_capped or parser.blocks_capped
     if incomplete:
         tracker.capped = True
     if not blocks:
-        return [], incomplete
+        return [], None, incomplete
 
     encoded: list[bytes] = []
     seen_payloads: set[bytes] = set()
@@ -1400,12 +1501,12 @@ def _extract_html_payload_candidates(
             continue
         if stripped[0] in "{[":
             if not tracker.reserve_work(2 * len(stripped)):
-                return encoded, True
+                return encoded, None, True
             if not _json_structure_over_limit(stripped) and _is_json(stripped):
                 _add_candidate(stripped.encode("utf-8"))
                 continue
         if not tracker.reserve_work(2 * len(stripped)):
-            return encoded, True
+            return encoded, None, True
         collapsed = _b64_normalize(stripped)
         if len(collapsed) <= _MAX_HTML_TOKEN_LEN and _is_plausible_b64_payload(
             collapsed, has_recipes=has_recipes, standalone=True
@@ -1425,7 +1526,7 @@ def _extract_html_payload_candidates(
         if 0 <= brace_start < brace_end and (brace_end - brace_start) < 65_536:
             candidate_json = stripped[brace_start : brace_end + 1]
             if not tracker.reserve_work(2 * len(candidate_json)):
-                return encoded, True
+                return encoded, None, True
             if not _json_structure_over_limit(candidate_json) and _is_json(candidate_json):
                 _add_candidate(candidate_json.encode("utf-8"))
                 plain_rem = (stripped[:brace_start] + " " + stripped[brace_end + 1 :]).strip()
@@ -1437,7 +1538,7 @@ def _extract_html_payload_candidates(
             tracker.capped = True
             continue
         if not tracker.reserve_work(2 * len(stripped)):
-            return encoded, True
+            return encoded, None, True
         for pattern, is_b64 in ((_HTML_B64_TOKEN_RE, True), (_HTML_HEX_TOKEN_RE, False)):
             for m in pattern.finditer(stripped):
                 if inspected_tokens >= _MAX_HTML_REGEX_TOKENS:
@@ -1446,12 +1547,25 @@ def _extract_html_payload_candidates(
                     break
                 inspected_tokens += 1
                 tok = m.group(1)
+                if is_b64 and m.start(1) > m.start(0):
+                    prefix = m.group(0)[: m.start(1) - m.start(0)]
+                    key = prefix[:-1]
+                    if (
+                        len(key) >= 7
+                        and key.isalnum()
+                        and len(prefix) % 4 == 0
+                        and any(c.isupper() for c in key)
+                        and any(c.islower() for c in key)
+                        and (pref_dec := _b64(prefix)) is not None
+                        and _as_text(pref_dec) is not None
+                    ):
+                        continue
                 if len(tok) > _MAX_HTML_TOKEN_LEN:
                     incomplete = True
                     tracker.capped = True
                     continue
                 if not tracker.reserve_work(len(tok)):
-                    return encoded, True
+                    return encoded, None, True
                 plausible = (
                     _is_plausible_b64_payload(tok, has_recipes=has_recipes, standalone=False)
                     if is_b64
@@ -1460,25 +1574,28 @@ def _extract_html_payload_candidates(
                 if plausible and not _add_candidate(tok.encode("utf-8")):
                     break
 
+    plain_fallback: bytes | None = None
     if plain_blocks:
         plain_chars = sum(len(b) for b in plain_blocks)
         if not tracker.reserve_work(2 * plain_chars):
-            return encoded, True
+            return encoded, None, True
         cleaned = "\n".join(
             line for b in plain_blocks if (line := _strip_chrome_hosts_from_text(b).strip())
         ).strip()
         if cleaned:
             if not tracker.reserve_work(3 * len(cleaned)):
-                return encoded, True
+                return encoded, None, True
             try:
                 domains, ips = _extract_endpoints(cleaned)
             except _EndpointInspectionLimit:
                 tracker.capped = True
-                return encoded, True
+                return encoded, None, True
             if domains or ips:
-                _add_candidate(cleaned.encode("utf-8"))
+                raw_plain = cleaned.encode("utf-8")
+                if raw_plain not in seen_payloads:
+                    plain_fallback = raw_plain
 
-    return encoded, incomplete
+    return encoded, plain_fallback, incomplete
 
 
 def _starts_with_json(text: str) -> bool:
@@ -1489,15 +1606,118 @@ def _json_structure_over_limit(text: str) -> bool:
     return sum(1 for char in text if char in "{[,:") > 4096
 
 
-def _is_json(text: str) -> bool:
+def _parse_json_container(text: str) -> dict[str, Any] | list[Any] | None:
     stripped = text.strip()
     if not stripped or stripped[0] not in "{[":
-        return False
+        return None
     try:
         obj = json.loads(stripped, parse_constant=_reject_nonfinite)
     except (ValueError, RecursionError):
-        return False
-    return isinstance(obj, (dict, list))
+        return None
+    return obj if isinstance(obj, (dict, list)) else None
+
+
+def _is_json(text: str) -> bool:
+    return _parse_json_container(text) is not None
+
+
+def _unquote_rfc1035_txt(raw: str) -> str | None:
+    """Unquote and join RFC 1035 TXT presentation chunks (or return plain unquoted text)."""
+    s = raw.strip()
+    if not s:
+        return None
+    if not s.startswith('"'):
+        return s
+    out: list[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        while i < n and s[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        if s[i] != '"':
+            return None
+        i += 1
+        chunk: list[str] = []
+        closed = False
+        while i < n:
+            ch = s[i]
+            if ch == "\\":
+                if i + 1 >= n:
+                    return None
+                if i + 3 < n and s[i + 1 : i + 4].isascii() and s[i + 1 : i + 4].isdigit():
+                    code = int(s[i + 1 : i + 4])
+                    if code > 255:
+                        return None
+                    chunk.append(chr(code))
+                    i += 4
+                else:
+                    chunk.append(s[i + 1])
+                    i += 2
+            elif ch == '"':
+                i += 1
+                closed = True
+                break
+            else:
+                chunk.append(ch)
+                i += 1
+        if not closed:
+            return None
+        out.append("".join(chunk))
+    joined = "".join(out)
+    return joined if joined else None
+
+
+def _extract_doh_json_envelope(obj: dict[str, Any] | list[Any]) -> tuple[int, list[bytes], bool] | None:
+    """Detect RFC 8427 DNS JSON response envelopes and extract TXT (type 16) payloads."""
+    if not isinstance(obj, dict):
+        return None
+    status = obj.get("Status")
+    if type(status) is not int:
+        return None
+    has_q, has_a = "Question" in obj, "Answer" in obj
+    if not (has_q or has_a):
+        return None
+    q_raw, a_raw = obj.get("Question"), obj.get("Answer")
+    if has_q and (
+        not isinstance(q_raw, list)
+        or not all(
+            isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int
+            for it in q_raw
+        )
+    ):
+        return None
+    if has_a and (
+        not isinstance(a_raw, list)
+        or not all(
+            isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int and "data" in it
+            for it in a_raw
+        )
+    ):
+        return None
+    if status != 0:
+        return status, [], False
+    payloads: list[bytes] = []
+    seen_p: set[bytes] = set()
+    capped = False
+    for it in (a_raw if isinstance(a_raw, list) else ()):
+        if it.get("type") != 16:
+            continue
+        raw_data = it.get("data")
+        if not isinstance(raw_data, str):
+            continue
+        txt = _unquote_rfc1035_txt(raw_data)
+        if not txt:
+            continue
+        encoded_txt = txt.encode("utf-8")
+        if encoded_txt in seen_p:
+            continue
+        if len(payloads) >= _MAX_DOH_TXT_ANSWERS:
+            capped = True
+            break
+        seen_p.add(encoded_txt)
+        payloads.append(encoded_txt)
+    return status, payloads, capped
 
 
 class _EndpointInspectionLimit(ValueError):

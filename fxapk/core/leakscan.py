@@ -544,6 +544,45 @@ _DOMAIN_RE = re.compile(
 )
 
 
+_PATH_TENANT_HOSTS: frozenset[str] = frozenset({
+    "gitee.com",
+    "www.gitee.com",
+    "telegra.ph",
+    "pastebin.com",
+    "www.pastebin.com",
+})
+_OPTIONAL_PORT_RE = re.compile(r":\d+")
+_TENANT_PATH_RE = re.compile(r"/[^\s\"'`()\[\]{}]+")
+_PLACEHOLDER_SEG_RE = re.compile(r"^<[^>\s]+>$")
+
+
+def _has_concrete_tenant_path(domain: str, tail: str) -> bool:
+    port_m = _OPTIONAL_PORT_RE.match(tail)
+    after = tail[port_m.end():] if port_m else tail
+    if not after.startswith("/"):
+        return False
+    path_m = _TENANT_PATH_RE.match(after)
+    if path_m is None:
+        return False
+    segs = [seg for seg in path_m.group(0).split("/") if seg]
+    if not segs or all(_PLACEHOLDER_SEG_RE.fullmatch(seg) for seg in segs):
+        return False
+    if (
+        domain in ("gitee.com", "www.gitee.com")
+        and _PLACEHOLDER_SEG_RE.fullmatch(segs[0])
+        and all(_PLACEHOLDER_SEG_RE.fullmatch(seg) or seg.lower() == "raw" for seg in segs)
+    ):
+        return False
+    if (
+        domain in ("pastebin.com", "www.pastebin.com")
+        and segs[0].lower() == "raw"
+        and len(segs) >= 2
+        and all(_PLACEHOLDER_SEG_RE.fullmatch(seg) for seg in segs[1:])
+    ):
+        return False
+    return True
+
+
 def _domain_allowed(domain: str) -> bool:
     if domain in ALLOWED_DOMAINS:
         return True
@@ -565,6 +604,11 @@ def _domain_findings(line: str) -> list[tuple[str, str]]:
         if labels[-1] not in _COMMON_TLDS:
             continue  # TLD 不在名单 → 大概率是文件名 / 属性访问，不判
         if _domain_allowed(domain):
+            if domain in _PATH_TENANT_HOSTS and _has_concrete_tenant_path(domain, line[match.end():]):
+                out.append((
+                    domain,
+                    "路径型托管平台的具体路径 URL 含租户/对象标识，不在裸域白名单内；请显式标注 leak-scan: allow <理由>",
+                ))
             continue
         out.append((
             domain,
