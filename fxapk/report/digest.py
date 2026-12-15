@@ -155,7 +155,7 @@ def _compact_lead(
             elif is_redacted_cloud_provider_credential_value(value):
                 value = value.strip()
             else:
-                value = redact_value(category, value)
+                value = redact_value(cat_upper, value)
         elif cat_upper == "CONFIG_KEY" and isinstance(value, str) and "=" in value:
             cfg_key, _, cfg_val = value.partition("=")
             if is_secret_config_value(cfg_key, cfg_val):
@@ -163,7 +163,7 @@ def _compact_lead(
             elif "://" in cfg_val and any(ch in cfg_val for ch in ("?", "#", "@")):
                 value = f"{cfg_key}={redact_url(cfg_val)}"
         else:
-            value = redact_value(category, value)
+            value = redact_value(cat_upper, value)
             if isinstance(value, str) and "://" in value and any(ch in value for ch in ("?", "#", "@")):
                 value = redact_url(value)
         subject = _scrub_field(subject, pii_flag)
@@ -624,6 +624,35 @@ def _compact_network_topology(endpoints: object) -> dict[str, Any] | None:
         "entries": rows,
         "caveat": TOPOLOGY_CAVEAT,
     }
+
+
+def _compact_rtc_screen_share(raw: object) -> dict[str, Any] | None:
+    """投影无敏感明文的 RTC / 屏幕共享计数摘要，供 digest 消费。"""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    providers = [
+        p for p in _list(raw.get("providers"))[:16]
+        if isinstance(p, str) and re.fullmatch(r"[a-z0-9_]{1,32}", p)
+    ]
+    out: dict[str, Any] = {"providers": providers}
+    for key in (
+        "commercial_key_count",
+        "private_ice_relay_count",
+        "turn_credential_count",
+        "public_stun_filtered_count",
+    ):
+        count = _nonneg_count(raw.get(key))
+        if count is not None:
+            out[key] = count
+    for key in (
+        "has_screen_capture",
+        "has_wireless_debug_cue",
+        "takeover_finding_emitted",
+        "official_signer_suppressed",
+    ):
+        if isinstance(raw.get(key), bool):
+            out[key] = raw[key]
+    return out if len(out) > 1 or providers else None
 
 
 def _claim_field(claims: dict, claim: str, key: str, fallback: Any) -> Any:
@@ -1225,6 +1254,8 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     diagnostics = project_runtime_diagnostics(meta)
     if diagnostics is not None:
         digest["runtime_diagnostics"] = diagnostics
+    if (rtc_view := _compact_rtc_screen_share(meta.get("rtc_screen_share"))) is not None:
+        digest["rtc_screen_share"] = rtc_view
     return digest
 
 

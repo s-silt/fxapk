@@ -1,0 +1,673 @@
+"""跨平台 WebRTC 屏幕共享与商业 RTC 调证分析器测试与红队回归用例。"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+import fxapk.core.apk_sig_verify as apk_sig_verify
+import fxapk.core.sideload_trust as sideload_trust
+from fxapk.analyzers.rtc_screen_share import RtcScreenShareAnalyzer
+from fxapk.core import pipeline
+from fxapk.core.apk_sig_verify import ApkSignatureVerification
+from fxapk.core.models import (
+    AnalysisConfig,
+    CertInfo,
+    Component,
+    ComponentSet,
+    Confidence,
+    LeadCategory,
+    Severity,
+)
+from fxapk.core.redact import is_redacted_turn_credential_value, redact_value
+from fxapk.core.sideload_trust import (
+    MODEL_SCOPE_POLICY,
+    TRUSTED_BASELINE_SCHEMA,
+    TrustedSignerBaseline,
+    TrustedSignerEntry,
+)
+from fxapk.core.webctx import WebContext
+from fxapk.report.digest import build_digest
+from fxapk.report.json import to_dict
+from fxapk.report.letters import _NON_RECIPIENT_MARKERS, build_letters
+from tests.conftest import FakeContext
+
+# 合成测试常量（非真实凭据 / 仅 RFC 2606 & RFC 5737 保留地址）
+_AGORA_HEX = "9f4c2b8e1a7d5063c8b4e2f9103a7d5c"
+_ZEGO_SIGN_HEX = "9f4c2b8e1a7d5063c8b4e2f9103a7d5c6e2f8a1b4c9d3e7f5a0b2c4d6e8f1a3b"
+_NERTC_HEX = "7a3e91c4d8b2056fa19e4c73b82d6f10"
+_VOLC_HEX = "65a9f2c8d1b4e7039a2f4c18"
+_LIVEKIT_TOKEN = "APIsyntheticLiveKit2026"
+_RONG_TOKEN = "rcSyntheticKey2026"
+_TRTC_ID = "1400765432"
+_ZEGO_ID = "1987654321"
+_TURN_DOMAIN = "turn.relay.example"
+_TURN_IP = "198.51.100.42"
+_TURN_USER = "synthetic_turn_user"
+_TURN_PASS = "synthetic_turn_pass_2026"
+_HAR_TURN_DOMAIN = "media-turn.example.test"
+
+
+def _make_har(body_text: str, url: str = "https://web-rtc.example.test/config.js") -> bytes:
+    har = {
+        "log": {
+            "version": "1.2",
+            "entries": [
+                {
+                    "request": {"method": "GET", "url": url},
+                    "response": {
+                        "status": 200,
+                        "content": {
+                            "mimeType": "application/javascript",
+                            "text": body_text,
+                        },
+                    },
+                }
+            ],
+        }
+    }
+    return json.dumps(har).encode("utf-8")
+
+
+def test_commercial_rtc_providers_apk_extraction() -> None:
+    manifest_xml = (
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.demo.rtc">'
+        "<application>"
+        '<meta-data android:name="trtc_sdk_app_id" android:value="@string/trtc_sdk_app_id" />'
+        f'<meta-data android:name="rongcloud_app_key" android:value="{_RONG_TOKEN}" />'
+        "</application>"
+        "</manifest>"
+    )
+    strings_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        "<resources>"
+        f'<string name="trtc_sdk_app_id">{_TRTC_ID}</string>'
+        "</resources>"
+    ).encode("utf-8")
+    assets_cfg = json.dumps(
+        {
+            "sdk": "im.zego.zegoexpress.ZegoExpressEngine",
+            "zego_app_id": _ZEGO_ID,
+            "zego_app_sign": _ZEGO_SIGN_HEX,
+            "volc_rtc_app_id": _VOLC_HEX,
+            "livekit_api_key": _LIVEKIT_TOKEN,
+            "livekit_url": "wss://lk.relay.example.test",
+        }
+    ).encode("utf-8")
+    js_bundle = (
+        "import 'com.netease.lava.nertc';\n"
+        f'const cfg = {{ nertc_app_key: "{_NERTC_HEX}" }};\n'
+    ).encode("utf-8")
+    ctx = FakeContext(
+        package_name="com.demo.rtc",
+        manifest_xml=manifest_xml,
+        dex_strings=[
+            f'io.agora.rtc.RtcEngine.create(context, "{_AGORA_HEX}", handler)',
+            "cn.rongcloud.rtc.RCRTCEngine",
+            "com.ss.bytertc.engine.ByteRTCEngine",
+            "io.livekit.android.LiveKit",
+        ],
+        files={
+            "res/values/strings.xml": strings_xml,
+            "assets/rtc_config.json": assets_cfg,
+            "assets/nertc.mjs": js_bundle,
+        },
+    )
+
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    values = {lead.value: lead for lead in res.leads}
+
+    expected = {
+        f"agora:app_id={_AGORA_HEX}": "上海兆言网络科技有限公司（声网 Agora）",
+        f"trtc:sdk_app_id={_TRTC_ID}": "深圳市腾讯计算机系统有限公司（腾讯云实时音视频 TRTC）",
+        f"zego:app_id={_ZEGO_ID}": "深圳市即构科技有限公司（ZEGO 即构）",
+        f"zego:app_sign={_ZEGO_SIGN_HEX}": "深圳市即构科技有限公司（ZEGO 即构）",
+        f"rongcloud_rtc:app_key={_RONG_TOKEN}": "北京云中融信网络科技有限公司（融云）",
+        f"netease_nertc:app_key={_NERTC_HEX}": "杭州网易质云科技有限公司（网易云信）",
+        f"volc_rtc:app_id={_VOLC_HEX}": "北京火山引擎科技有限公司（火山引擎 RTC）",
+        f"livekit:api_key={_LIVEKIT_TOKEN}": "LiveKit 服务运营方 / 自托管信令服务器归属云厂商或 IDC",
+        "livekit:signaling_url=wss://lk.relay.example.test": "LiveKit 服务运营方 / 自托管信令服务器归属云厂商或 IDC",
+    }
+    for key_val, recipient in expected.items():
+        assert key_val in values
+        lead = values[key_val]
+        assert lead.category is LeadCategory.CONFIG_KEY
+        assert lead.advice == "建议调证"
+        assert lead.confidence is Confidence.HIGH
+        assert lead.where_to_request == recipient
+        assert not any(m in lead.where_to_request for m in _NON_RECIPIENT_MARKERS)
+        assert len(lead.evidence_to_obtain) >= 3
+
+    ep_values = {ep.value: ep for ep in res.endpoints}
+    assert "lk.relay.example.test" in ep_values
+    assert ep_values["lk.relay.example.test"].kind == "domain"
+    assert all(lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP) for lead in res.leads)
+
+
+def test_agora_md5_and_placeholder_false_positive_rejection() -> None:
+    empty_md5 = "d41d8cd98f00b204e9800998ecf8427e"
+    seq_hex = "0123456789abcdef0123456789abcdef"
+    repeat_hex = "abcd" * 8
+    zero_hex = "0" * 32
+    ctx_no_agora = FakeContext(
+        dex_strings=[
+            f'app_id = "{_AGORA_HEX}"',
+            f'file_md5 = "{_AGORA_HEX}"',
+            f'checksum = "{empty_md5}"',
+            f'genericClient.join("{_AGORA_HEX}", "room")',
+        ],
+    )
+    assert RtcScreenShareAnalyzer().analyze(ctx_no_agora).leads == []
+
+    ctx_bad_vals = FakeContext(
+        dex_strings=[
+            "io.agora.rtc.RtcEngine",
+            f'file_md5 = "{_AGORA_HEX}"',
+            f'sha256_hash = "{_AGORA_HEX}"',
+            f'agora_app_id = "{empty_md5}"',
+            f'agora_app_id = "{seq_hex}"',
+            f'agora_app_id = "{repeat_hex}"',
+            f'agora_app_id = "{zero_hex}"',
+            f'RtcEngine.create(ctx, "{_AGORA_HEX}", cb) // md5 checksum',
+            f'md5_digest; RtcEngine.create(ctx, "{empty_md5}", cb)',
+        ],
+    )
+    assert RtcScreenShareAnalyzer().analyze(ctx_bad_vals).leads == []
+
+    ctx_valid = FakeContext(
+        dex_strings=[
+            f'agoraClient.join("{_AGORA_HEX}", "room", null)',
+        ],
+    )
+    res_valid = RtcScreenShareAnalyzer().analyze(ctx_valid)
+    assert [lead.value for lead in res_valid.leads] == [f"agora:app_id={_AGORA_HEX}"]
+
+
+def test_cross_file_md5_and_timestamp_zero_false_positive() -> None:
+    """红队回归 #2：全局 SDK 上下文不得污染无关文件中的通用 app_id / 时间戳；libliteavsdk 单体不得激活 TRTC。"""
+    ctx = FakeContext(
+        native_libs=["lib/arm64-v8a/libliteavsdk.so"],
+        dex_strings=[
+            "io.agora.rtc.RtcEngine",
+            "com.tencent.trtc.TRTCCloud",
+            'TRTCCloud {"created_at": 1600123456, "updatedAt": 1400654321, "timestamp": 1600777888}',
+        ],
+        files={
+            "assets/unrelated_meta.json": json.dumps(
+                {
+                    "app_id": _AGORA_HEX,
+                    "created_at": 1600123456,
+                    "time": 1400888999,
+                    "sdkAppId": 1400112233,
+                }
+            ).encode("utf-8"),
+        },
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    assert res.leads == []
+
+    # 仅带 libliteavsdk.so 不得激活 trtc
+    ctx_liteav = FakeContext(
+        native_libs=["lib/arm64-v8a/libliteavsdk.so"],
+        files={"assets/live.json": b'{"room": 1400555666}'},
+    )
+    res_liteav = RtcScreenShareAnalyzer().analyze(ctx_liteav)
+    assert res_liteav.leads == []
+    assert "trtc" not in res_liteav.meta.get("rtc_screen_share", {}).get("providers", [])
+
+
+def test_rongcloud_rcrtcengine_does_not_trigger_volc_rtc() -> None:
+    """红队回归 #2：融云 RCRTCEngine 不得误触发 volc_rtc。"""
+    ctx = FakeContext(
+        dex_strings=[
+            f'cn.rongcloud.rtc.RCRTCEngine; const app_id = "{_VOLC_HEX}";',
+        ],
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    providers = res.meta.get("rtc_screen_share", {}).get("providers", [])
+    assert "rongcloud_rtc" in providers
+    assert "volc_rtc" not in providers
+    assert not any(l.value.startswith("volc_rtc:") for l in res.leads)
+
+
+def test_commercial_rtc_letters_eligibility() -> None:
+    ctx = FakeContext(
+        dex_strings=[
+            f'io.agora.rtc.RtcEngine; agora_app_id = "{_AGORA_HEX}"',
+            f"com.tencent.trtc.TRTCCloud sdkAppId: {_TRTC_ID}",
+            f'im.zego.zegoexpress.ZegoEngineProfile({_ZEGO_ID}, "{_ZEGO_SIGN_HEX}")',
+        ],
+        files={
+            "assets/ice.json": json.dumps(
+                {
+                    "iceServers": [
+                        {
+                            "urls": f"turns:{_TURN_DOMAIN}:5349",
+                            "username": _TURN_USER,
+                            "credential": _TURN_PASS,
+                        }
+                    ]
+                }
+            ).encode("utf-8"),
+        },
+    )
+    report = pipeline.run(ctx, ctx.config)
+    report_dict = to_dict(report)
+    rendered = build_letters(report_dict)
+    by_target = {item["target"]: item for item in rendered}
+
+    assert f"agora:app_id={_AGORA_HEX}" in by_target
+    assert by_target[f"agora:app_id={_AGORA_HEX}"]["recipient"] == "上海兆言网络科技有限公司（声网 Agora）"
+    assert f"trtc:sdk_app_id={_TRTC_ID}" in by_target
+    assert by_target[f"trtc:sdk_app_id={_TRTC_ID}"]["recipient"] == "深圳市腾讯计算机系统有限公司（腾讯云实时音视频 TRTC）"
+    assert f"zego:app_id={_ZEGO_ID}" in by_target
+    assert by_target[f"zego:app_id={_ZEGO_ID}"]["recipient"] == "深圳市即构科技有限公司（ZEGO 即构）"
+    raw_turn_val = f"webrtc_turn:{_TURN_DOMAIN}={_TURN_USER}:{_TURN_PASS}"
+    assert raw_turn_val in by_target
+    assert by_target[raw_turn_val]["target"] == raw_turn_val
+    assert "[REDACTED]" not in by_target[raw_turn_val]["body_md"]
+    assert _TURN_PASS.replace("_", "\\_") in by_target[raw_turn_val]["body_md"]
+
+    redacted_report = {
+        "leads": [
+            {
+                "category": "BACKEND_CREDENTIAL",
+                "value": f"webrtc_turn:{_TURN_DOMAIN}=[REDACTED]",
+                "advice": "建议调证",
+                "where_to_request": "TURN 中继服务器所属云厂商 / IDC",
+                "evidence_to_obtain": ["云租户实名 KYC"],
+            }
+        ]
+    }
+    assert build_letters(redacted_report) == []
+
+
+def test_private_turn_endpoint_promotion_and_redaction_parity() -> None:
+    ice_cfg = {
+        "iceServers": [
+            {"urls": "stun:stun.l.google.com:19302"},  # leak-scan: allow public STUN filter test
+            {"urls": "stun:stun.services.mozilla.com:3478"},  # leak-scan: allow public STUN filter test
+            {"urls": "stun:stun.cloudflare.com:3478"},  # leak-scan: allow public STUN filter test
+            {
+                "urls": [f"turns:{_TURN_DOMAIN}:5349?transport=tcp", f"turn:{_TURN_IP}:3478"],
+                "username": _TURN_USER,
+                "credential": _TURN_PASS,
+            },
+        ]
+    }
+    ctx = FakeContext(
+        package_name="com.demo.turn.takeover",
+        permissions=["android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"],
+        dex_strings=[
+            "im.zego.zegoexpress.ZegoExpressEngine",
+            f'zego_app_sign = "{_ZEGO_SIGN_HEX}"',
+            "MediaProjectionManager",
+            "远程协助控制",
+        ],
+        files={"assets/webrtc.json": json.dumps(ice_cfg).encode("utf-8")},
+    )
+
+    raw_res = RtcScreenShareAnalyzer().analyze(ctx)
+    assert all(lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP) for lead in raw_res.leads)
+    ep_map = {ep.value: ep for ep in raw_res.endpoints}
+    assert _TURN_DOMAIN in ep_map and ep_map[_TURN_DOMAIN].kind == "domain"
+    assert ep_map[_TURN_DOMAIN].enrichment["rtc_protocol"] == "turns"
+    assert ep_map[_TURN_DOMAIN].enrichment["rtc_port"] == 5349
+    assert _TURN_IP in ep_map and ep_map[_TURN_IP].kind == "ip"
+    assert ep_map[_TURN_IP].enrichment["rtc_protocol"] == "turn"
+    assert ep_map[_TURN_IP].enrichment["rtc_port"] == 3478
+    assert "stun.l.google.com" not in ep_map  # leak-scan: allow public STUN filter test
+    assert "stun.services.mozilla.com" not in ep_map  # leak-scan: allow public STUN filter test
+    assert "stun.cloudflare.com" not in ep_map  # leak-scan: allow public STUN filter test
+    assert raw_res.meta["rtc_screen_share"]["public_stun_filtered_count"] == 3
+
+    report = pipeline.run(ctx, ctx.config)
+    report_dict = to_dict(report)
+    lead_pairs = {(l["category"], l["value"]) for l in report_dict["leads"]}
+    raw_turn_domain_cred = f"webrtc_turn:{_TURN_DOMAIN}={_TURN_USER}:{_TURN_PASS}"
+    raw_zego_sign = f"zego:app_sign={_ZEGO_SIGN_HEX}"
+
+    assert ("DOMAIN", _TURN_DOMAIN) in lead_pairs
+    assert ("IP", _TURN_IP) in lead_pairs
+    assert ("BACKEND_CREDENTIAL", raw_turn_domain_cred) in lead_pairs
+    assert ("CONFIG_KEY", raw_zego_sign) in lead_pairs
+
+    redacted_turn = redact_value("BACKEND_CREDENTIAL", raw_turn_domain_cred)
+    assert redacted_turn == f"webrtc_turn:{_TURN_DOMAIN}=[REDACTED]"
+    assert is_redacted_turn_credential_value(redacted_turn)
+    assert not is_redacted_turn_credential_value(raw_turn_domain_cred)
+
+    digest_redacted = build_digest(report_dict, redact=True)
+    digest_blob = json.dumps(digest_redacted, ensure_ascii=False)
+    assert _TURN_PASS not in digest_blob
+    assert _TURN_USER not in digest_blob
+    assert _ZEGO_SIGN_HEX not in digest_blob
+    assert f"webrtc_turn:{_TURN_DOMAIN}=[REDACTED]" in digest_blob
+    assert "zego:app_sign=[REDACTED]" in digest_blob
+    assert digest_redacted["rtc_screen_share"]["private_ice_relay_count"] == 2
+    assert digest_redacted["rtc_screen_share"]["turn_credential_count"] == 2
+    assert digest_redacted["rtc_screen_share"]["public_stun_filtered_count"] == 3
+    assert digest_redacted["rtc_screen_share"]["takeover_finding_emitted"] is True
+
+    digest_raw = build_digest(report_dict, redact=False)
+    digest_raw_blob = json.dumps(digest_raw, ensure_ascii=False)
+    assert raw_turn_domain_cred in digest_raw_blob
+    assert raw_zego_sign in digest_raw_blob
+
+
+def test_web_context_html_js_mjs_and_har_integration() -> None:
+    html_doc = (
+        "<!doctype html><html><body><p>客服远程指导入口</p><script>"
+        "navigator.mediaDevices.getDisplayMedia({video: true});"
+        "const pc = new RTCPeerConnection({iceServers: [{urls: 'stun:stun.l.google.com:19302'}]});"  # leak-scan: allow public STUN filter test
+        "</script></body></html>"
+    ).encode("utf-8")
+    mjs_doc = (
+        "import TRTC from 'trtc-js-sdk';\n"
+        f"const client = TRTC.createClient({{ mode: 'rtc', sdkAppId: {_TRTC_ID} }});\n"
+    ).encode("utf-8")
+    har_js = (
+        f'const agoraAppId = "{_AGORA_HEX}";\n'
+        f"const ice = {{ urls: 'turns:{_HAR_TURN_DOMAIN}:5349', username: 'synthetic_har_u', credential: 'synthetic_har_pass_2026' }};\n"
+    )
+    ctx = WebContext(
+        config=AnalysisConfig(online=False),
+        origin="rtc-web.example.test",
+        files={
+            "web/index.html": html_doc,
+            "web/share.mjs": mjs_doc,
+            "web/capture.har": _make_har(har_js),
+        },
+    )
+
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    lead_vals = {lead.value for lead in res.leads}
+    assert f"agora:app_id={_AGORA_HEX}" in lead_vals
+    assert f"trtc:sdk_app_id={_TRTC_ID}" in lead_vals
+    assert f"webrtc_turn:{_HAR_TURN_DOMAIN}=synthetic_har_u:synthetic_har_pass_2026" in lead_vals
+    assert any(loc.startswith("web/capture.har#") for loc in res.evidence_inputs)
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" and f.severity is Severity.HIGH for f in res.findings)
+
+    report = pipeline.run(ctx, ctx.config)
+    status_by_name = {s["name"]: s["status"] for s in report.analyzer_status}
+    assert status_by_name["rtc_screen_share"] == "ran"
+    assert any(
+        lead.category is LeadCategory.DOMAIN and lead.value == _HAR_TURN_DOMAIN
+        for lead in report.leads
+    )
+
+
+def test_takeover_finding_compound_branches() -> None:
+    ctx_wd = FakeContext(
+        permissions=["android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"],
+        dex_strings=["MediaProjectionManager", "请打开开发者选项中的无线调试，并告知6位配对码"],
+    )
+    res_wd = RtcScreenShareAnalyzer().analyze(ctx_wd)
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" and f.severity is Severity.HIGH for f in res_wd.findings)
+
+    ctx_adb = FakeContext(
+        dex_strings=["io.agora.rtc.RtcEngine", "adb pair 198.51.100.7:37123"],
+    )
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in RtcScreenShareAnalyzer().analyze(ctx_adb).findings)
+
+    ctx_a11y = FakeContext(
+        permissions=[
+            "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+        ],
+        dex_strings=["io.agora.rtc.RtcEngine", "MediaProjectionManager"],
+    )
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in RtcScreenShareAnalyzer().analyze(ctx_a11y).findings)
+
+    ctx_cues = FakeContext(
+        components=ComponentSet(
+            services=[Component(name="com.demo.ScreenShareService", exported=False, kind="service")]
+        ),
+        dex_strings=[
+            "com.tencent.trtc.TRTCCloud",
+            "请先关闭纯净模式再继续",
+            "远程期间可启用黑屏遮罩",
+        ],
+    )
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in RtcScreenShareAnalyzer().analyze(ctx_cues).findings)
+
+
+def test_enterprise_meeting_app_turns_and_ui_strings_zero_fp() -> None:
+    """红队回归 #3：正规会议/OA App（含自建企业 turns:、开启屏幕共享、打开支付宝等 UI 文本）零误报。"""
+    ice_cfg = {
+        "iceServers": [
+            {"urls": "stun:stun.l.google.com:19302"},  # leak-scan: allow public STUN filter test
+            {"urls": "stun:stun.services.mozilla.com:3478"},  # leak-scan: allow public STUN filter test
+            {
+                "urls": "turns:meet-turn.corp.example:5349",
+                "username": "synthetic_corp_u",
+                "credential": "synthetic_corp_pass_2026",
+            },
+        ]
+    }
+    ctx = FakeContext(
+        package_name="com.benign.meeting.example",
+        permissions=["android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"],
+        manifest_xml=(
+            '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.benign.meeting.example">'
+            '<application><service android:name=".MeetService" android:foregroundServiceType="mediaProjection" /></application>'
+            "</manifest>"
+        ),
+        dex_strings=[
+            "io.agora.rtc.RtcEngine",
+            f'agora_app_id = "{_AGORA_HEX}"',
+            "MediaProjectionManager",
+            "开启屏幕共享",
+            "打开屏幕共享",
+            "共享您的屏幕",
+            "打开支付宝",
+            "打开微信支付",
+        ],
+        files={"assets/meet_ice.json": json.dumps(ice_cfg).encode("utf-8")},
+    )
+
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    assert any(lead.value == f"agora:app_id={_AGORA_HEX}" for lead in res.leads)
+    assert any(ep.value == "meet-turn.corp.example" for ep in res.endpoints)
+    assert res.findings == []
+    assert res.meta["rtc_screen_share"]["takeover_finding_emitted"] is False
+    assert res.meta["rtc_screen_share"]["public_stun_filtered_count"] == 2
+
+
+def test_official_sealed_signer_baseline_layer1_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """红队回归 #8：无已验签 APK 字节、test_signer_reason 非空或包名不匹配时必须 fail-closed。"""
+    pinned_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    baseline = TrustedSignerBaseline(
+        schema_version=TRUSTED_BASELINE_SCHEMA,
+        model_scope=MODEL_SCOPE_POLICY,
+        baseline_sha256="0" * 64,
+        entries=(
+            TrustedSignerEntry(
+                vendor_id="official_meeting_example",
+                display_name="Official Meeting Example",
+                package_names=("com.official.meeting.example",),
+                package_prefixes=(),
+                trusted_cert_sha256s=frozenset({pinned_sha}),
+                verification_status="verified_signer_pin",
+            ),
+        ),
+    )
+    monkeypatch.setattr(sideload_trust, "load_trusted_signer_baseline", lambda: baseline)
+
+    apk_stub = tmp_path / "official.apk"
+    apk_stub.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    base_kwargs = {
+        "package_name": "com.official.meeting.example",
+        "permissions": [
+            "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
+            "android.permission.BIND_ACCESSIBILITY_SERVICE",
+        ],
+        "dex_strings": ["io.agora.rtc.RtcEngine", "MediaProjectionManager"],
+    }
+    cert = CertInfo(
+        sha256=pinned_sha,
+        is_debug=False,
+        schemes=["v2", "v3"],
+        subject="CN=Official Meeting Example",
+        issuer="CN=Official Meeting Example",
+        not_before="2025-01-01T00:00:00Z",
+        not_after="2035-01-01T00:00:00Z",
+    )
+
+    # 1) 无 apk_path 时即使 ctx.certificates() 匹配也必须 fail-closed（不得豁免）
+    res_no_apk = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, certificates=[cert]))
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_no_apk.findings)
+    assert res_no_apk.meta["rtc_screen_share"]["official_signer_suppressed"] is False
+
+    # 2) 已验签 APK + 包名一致 + 无 test_signer_reason → 豁免
+    def _mk_sig(**overrides: object) -> ApkSignatureVerification:
+        base = {
+            "verified": True,
+            "verified_schemes": ("v2",),
+            "signer_cert_sha256": pinned_sha,
+            "is_debug_cert": False,
+            "signed_package_name": "com.official.meeting.example",
+            "sample_sha256": "0" * 64,
+            "reason_code": "verified",
+            "all_verified_signer_sha256s": (pinned_sha,),
+            "signed_split_name": None,
+            "test_signer_reason": None,
+        }
+        base.update(overrides)
+        return ApkSignatureVerification(**base)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(apk_sig_verify, "verify_apk_v2_v3_signature", lambda _p: _mk_sig())
+    res_ok = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, apk_path=str(apk_stub)))
+    assert res_ok.findings == []
+    assert res_ok.meta["rtc_screen_share"]["official_signer_suppressed"] is True
+
+    # 3) test_signer_reason 非空 → 不得豁免
+    monkeypatch.setattr(
+        apk_sig_verify, "verify_apk_v2_v3_signature", lambda _p: _mk_sig(test_signer_reason="aosp_test_signer")
+    )
+    res_test_signer = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, apk_path=str(apk_stub)))
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_test_signer.findings)
+    assert res_test_signer.meta["rtc_screen_share"]["official_signer_suppressed"] is False
+
+    # 4) signed_package_name 缺失或不一致 → 不得豁免
+    monkeypatch.setattr(
+        apk_sig_verify, "verify_apk_v2_v3_signature", lambda _p: _mk_sig(signed_package_name=None)
+    )
+    res_missing_pkg = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, apk_path=str(apk_stub)))
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_missing_pkg.findings)
+    assert res_missing_pkg.meta["rtc_screen_share"]["official_signer_suppressed"] is False
+
+
+def test_redos_xml_and_ice_uri_linear_time() -> None:
+    """红队回归 #1：16 KB 畸形 <string 与 turn: 输入必须在亚秒内线性完成。"""
+    malformed_xml = "<string " + ('a="b" ' * 2700)
+    malformed_ice = "turn:" + ("a-" * 8000) + "example"
+    ctx = FakeContext(
+        files={
+            "assets/malformed.xml": malformed_xml.encode("utf-8"),
+            "assets/malformed.js": malformed_ice.encode("utf-8"),
+        },
+    )
+    t0 = time.perf_counter()
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5
+    assert res.leads == []
+
+
+def test_explicit_candidate_budget_survives_260_generic_stuffing() -> None:
+    """红队回归 #4：260 条通用/裸候选不得挤掉显式 agora_app_id，且需置 budget_exhausted。"""
+    dex = [f"TRTCCloud room={1400000000 + i}" for i in range(260)]
+    dex.append(f'agora_app_id = "{_AGORA_HEX}"')
+    res = RtcScreenShareAnalyzer().analyze(FakeContext(dex_strings=dex))
+    lead_vals = {l.value for l in res.leads}
+    assert f"agora:app_id={_AGORA_HEX}" in lead_vals
+    assert res.meta.get("rtc_screen_share_budget_exhausted") is True
+
+
+def test_har_json_not_double_scanned_and_bounded_read_coverage() -> None:
+    """红队回归 #6：.har.json 仅经 web_har 解码不重复直扫；cap 拒绝与 I/O 失败分账。"""
+    har_js = f'const agoraAppId = "{_AGORA_HEX}";'
+    ctx = WebContext(
+        config=AnalysisConfig(online=False),
+        origin="har-json.example.test",
+        files={"web/session.har.json": _make_har(har_js)},
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    agora_leads = [l for l in res.leads if l.value == f"agora:app_id={_AGORA_HEX}"]
+    assert len(agora_leads) == 1
+    assert all(ev.location.startswith("web/session.har.json#") for ev in agora_leads[0].source_refs)
+    assert any(loc.startswith("web/session.har.json#") for loc in res.evidence_inputs)
+
+    # 区分 read_file_bounded 的 cap 拒绝（budget_exhausted）与 I/O 异常（read_failed）
+    class _BoundedCtx(FakeContext):
+        def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+            if path == "assets/cap.json":
+                return (None, "declared_over_cap")
+            if path == "assets/corrupt.json":
+                return (None, "io_error")
+            return (self.read_file(path), None)
+
+    cap_ctx = _BoundedCtx(files={"assets/cap.json": b"{}"})
+    cap_res = RtcScreenShareAnalyzer().analyze(cap_ctx)
+    assert cap_res.meta.get("rtc_screen_share_budget_exhausted") is True
+    assert "rtc_screen_share_read_failed" not in cap_res.meta
+
+    io_ctx = _BoundedCtx(files={"assets/corrupt.json": b"{}"})
+    io_res = RtcScreenShareAnalyzer().analyze(io_ctx)
+    assert io_res.meta.get("rtc_screen_share_read_failed") == 1
+    assert "rtc_screen_share_budget_exhausted" not in io_res.meta
+
+
+def test_redact_lowercase_category_and_multiline_turn_credential() -> None:
+    """红队回归 #7：小写 backend_credential 与含换行 TURN 凭据均必须完整脱敏。"""
+    multiline = f"webrtc_turn:{_TURN_DOMAIN}={_TURN_USER}:line1\n{_TURN_PASS}"
+    assert redact_value("backend_credential", multiline) == f"webrtc_turn:{_TURN_DOMAIN}=[REDACTED]"
+    assert redact_value("  BACKEND_CREDENTIAL ", multiline) == f"webrtc_turn:{_TURN_DOMAIN}=[REDACTED]"
+
+    digest = build_digest(
+        {
+            "meta": {},
+            "leads": [
+                {
+                    "category": "backend_credential",
+                    "value": multiline,
+                    "advice": "建议调证",
+                    "where_to_request": "TURN 中继服务器所属云厂商 / IDC",
+                    "evidence_to_obtain": ["连接日志"],
+                }
+            ],
+            "findings": [],
+            "endpoints": [],
+        },
+        redact=True,
+    )
+    blob = json.dumps(digest, ensure_ascii=False)
+    assert _TURN_PASS not in blob
+    assert _TURN_USER not in blob
+    assert f"webrtc_turn:{_TURN_DOMAIN}=[REDACTED]" in blob
+
+
+def test_native_so_and_bounded_budget() -> None:
+    so_payload = (
+        b"\x7fELF\x00\x00turns:so-turn.example.test:5349\x00"
+        + "请开启无线调试并输入配对码".encode("utf-8")
+        + b"\x00adb pair 203.0.113.9:41234\x00"
+    )
+    ctx = FakeContext(
+        native_libs=["lib/arm64-v8a/libcustom_rtc_bridge.so"],
+        files={
+            "lib/arm64-v8a/libcustom_rtc_bridge.so": so_payload,
+            "assets/oversize.json": b"{}",
+        },
+        declared_sizes={"assets/oversize.json": 10 * 1024 * 1024},
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    assert any(ep.value == "so-turn.example.test" and ep.kind == "domain" for ep in res.endpoints)
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res.findings)
+    assert res.meta.get("rtc_screen_share_budget_exhausted") is True

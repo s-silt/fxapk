@@ -112,13 +112,39 @@ def mask(value: str) -> str:
     return f"{s[:3]}***{s[-2:]}（已脱敏，{len(s)} 字符）"
 
 
+_WEBRTC_TURN_CRED_RE = re.compile(r"^(webrtc_turn:[^=\s]+)=(.+)$", re.IGNORECASE | re.DOTALL)
+
+
+def redact_turn_credential(value: object) -> str | None:
+    """将 ``webrtc_turn:<host>=<username>:<credential>`` 脱敏为 ``webrtc_turn:<host>=[REDACTED]``。"""
+    if not isinstance(value, str):
+        return None
+    m = _WEBRTC_TURN_CRED_RE.match(value.strip())
+    if m is None:
+        return None
+    return f"{m.group(1)}=[REDACTED]"
+
+
+def is_redacted_turn_credential_value(value: object) -> bool:
+    """判断 BACKEND_CREDENTIAL 线索值是否为已脱敏的 ``webrtc_turn:<host>=[REDACTED]`` 标记。"""
+    if not isinstance(value, str):
+        return False
+    m = _WEBRTC_TURN_CRED_RE.match(value.strip())
+    return m is not None and m.group(2).strip() == "[REDACTED]"
+
+
 def redact_value(category: object, value: object) -> object:
     """高敏类别的 value → 脱敏；其余原样返回。
 
     非字符串高敏 value（如携带 key/iv 的 dict/list、数字）先 str() 再脱敏——否则会绕过
     脱敏把明文带进可能经云端模型处理的 agent 上下文。value 为 None 时原样放行（非敏感物证）。
     """
-    if str(category or "") in SENSITIVE_CATEGORIES and value is not None:
+    cat = str(category or "").strip().upper()
+    if cat in SENSITIVE_CATEGORIES and value is not None:
+        if cat == "BACKEND_CREDENTIAL":
+            turn_masked = redact_turn_credential(value)
+            if turn_masked is not None:
+                return turn_masked
         return mask(value if isinstance(value, str) else str(value))
     return value
 

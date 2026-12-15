@@ -128,6 +128,10 @@ EVIDENCE_EXITS: tuple[EvidenceExit, ...] = (
         (Sink.FINDING,), "web_sideload_surface_finding"),
     _ok("webview_signals", "webview_signals", ("signal_id",),
         (Sink.FINDING,), "webview_signal_finding"),
+    _ok("rtc_screen_share", "rtc_screen_share",
+        ("providers", "commercial_key_count", "private_ice_relay_count",
+         "turn_credential_count", "takeover_finding_emitted"),
+        (Sink.LEAD, Sink.ENDPOINT, Sink.FINDING, Sink.DIGEST), "rtc_screen_share_exits"),
 )
 
 
@@ -140,6 +144,7 @@ EVIDENCE_UNIT_INVENTORY = frozenset({
     "runtime_dead_drop_relations", "runtime_remote_control_targets", "decrypt_candidates",
     "denial_bomb_entries", "dns_bypass", "manifest_anomaly", "re_toolkit",
     "web_redirect_chain", "web_request_recipe", "web_sideload_surface", "webview_signals",
+    "rtc_screen_share",
 })
 
 
@@ -213,6 +218,7 @@ SCENARIO_TESTS: dict[str, str] = {
     "web_request_recipe_finding": "test_web_request_decoded_value_and_context_reach_finding",
     "web_sideload_surface_finding": "test_web_sideload_surface_reaches_finding",
     "webview_signal_finding": "test_webview_signal_id_reaches_matching_finding",
+    "rtc_screen_share_exits": "test_rtc_screen_share_reaches_lead_endpoint_finding_and_digest",
 }
 
 

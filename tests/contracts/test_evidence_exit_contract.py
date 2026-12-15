@@ -631,3 +631,41 @@ def test_web_sideload_surface_reaches_finding() -> None:
     assert "invite_only_auth_form" in " ".join(
         ev.snippet for ev in by_id["WEB-SIDELOAD-BUSINESS-DOM"].evidences
     )
+
+
+def test_rtc_screen_share_reaches_lead_endpoint_finding_and_digest() -> None:
+    from fxapk.analyzers.rtc_screen_share import RtcScreenShareAnalyzer
+    from fxapk.report.digest import build_digest
+
+    agora_hex = "9f4c2b8e1a7d5063c8b4e2f9103a7d5c"
+    ice_cfg = (
+        '{"iceServers":[{"urls":"turns:turn.relay.example:5349",'
+        '"username":"synthetic_u","credential":"synthetic_pass_2026"}]}'
+    ).encode("utf-8")
+    ctx = FakeContext(
+        permissions=["android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"],
+        dex_strings=[
+            "io.agora.rtc.RtcEngine",
+            f'agora_app_id = "{agora_hex}"',
+            "MediaProjectionManager",
+            "远程协助控制期间启用黑屏遮罩",
+        ],
+        files={"assets/ice.json": ice_cfg},
+    )
+    result = RtcScreenShareAnalyzer().analyze(ctx)
+    summary = result.meta["rtc_screen_share"]
+    assert "agora" in summary["providers"]
+    assert summary["commercial_key_count"] == 1
+    assert summary["private_ice_relay_count"] == 1
+    assert summary["turn_credential_count"] == 1
+    assert summary["takeover_finding_emitted"] is True
+    assert any(l.value == f"agora:app_id={agora_hex}" for l in result.leads)
+    assert any(l.value == "webrtc_turn:turn.relay.example=synthetic_u:synthetic_pass_2026" for l in result.leads)
+    assert any(ep.value == "turn.relay.example" and ep.kind == "domain" for ep in result.endpoints)
+    assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in result.findings)
+    digest = build_digest({"meta": result.meta, "leads": [], "findings": [], "endpoints": []}, redact=True)
+    assert digest["rtc_screen_share"]["providers"] == ["agora"]
+    assert digest["rtc_screen_share"]["commercial_key_count"] == 1
+    assert digest["rtc_screen_share"]["private_ice_relay_count"] == 1
+    assert digest["rtc_screen_share"]["turn_credential_count"] == 1
+    assert digest["rtc_screen_share"]["takeover_finding_emitted"] is True

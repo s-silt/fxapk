@@ -29,6 +29,7 @@ from fxapk.core import infra
 from fxapk.core.evidence_scope import project_serialized_leads
 from fxapk.core.leads import is_redacted_cloud_provider_credential_value
 from fxapk.core.models import display_lead_category
+from fxapk.core.redact import is_redacted_turn_credential_value
 from fxapk.core.registry import load_rules
 from fxapk.core.provider_review import (
     catalog_request_route,
@@ -395,7 +396,10 @@ def _is_actionable(lead: dict[str, Any]) -> bool:
         return False  # 条件 4：标的自身是被冒用的域名——绝不向其持有方发函
     if (
         str(lead.get("category") or "").strip().upper() == "BACKEND_CREDENTIAL"
-        and is_redacted_cloud_provider_credential_value(lead.get("value"))
+        and (
+            is_redacted_cloud_provider_credential_value(lead.get("value"))
+            or is_redacted_turn_credential_value(lead.get("value"))
+        )
     ):
         return False  # 条件 5：旧版脱敏占位标记（=[REDACTED]）缺少原始凭据值，不直接出函
     return True
