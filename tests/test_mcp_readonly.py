@@ -1652,6 +1652,98 @@ def test_decode_provenance_projects_digests_and_shapes_without_secrets(
         assert res["status"] == "invalid_query"
 
 
+def test_decode_provenance_roundtrips_doh_and_html_peel_without_leaking_txt(
+    mcp_modules: SimpleNamespace,
+) -> None:
+    import base64
+
+    from fxapk.config.chain import build_control_chains
+    from fxapk.config.decode import decode_config_blob
+
+    pv = mcp_modules.provenance_views
+    sentinel = "SECRET_TXT_SENTINEL_DO_NOT_LEAK"
+    inner_b64 = base64.b64encode(
+        json.dumps({"domains": ["doh-rt.example.test"], "token": sentinel}).encode("utf-8")
+    ).decode("ascii")
+    doh_ok = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "boot.example.test.", "type": 16}],
+            "Answer": [{"name": "boot.example.test.", "type": 16, "data": f'"{inner_b64}"'}],
+        }
+    ).encode("utf-8")
+    res_doh = decode_config_blob(doh_ok)
+    assert res_doh.decoded is True and res_doh.decode_chain == ("doh-txt", "base64", "json")
+
+    html_ok = f"<html><body><article><p>{inner_b64}</p></article></body></html>".encode("utf-8")
+    res_html = decode_config_blob(html_ok)
+    assert res_html.decoded is True and res_html.decode_chain == ("html-peel", "base64", "json")
+
+    nested_b64 = base64.b64encode(
+        json.dumps({"Status": 3, "Question": [{"name": "in.example.test.", "type": 16}]}).encode("utf-8")
+    ).decode("ascii")
+    bad_blobs = [
+        {"Status": 3, "Question": [{"name": "m.example.test.", "type": 16}]},
+        {"Status": 0, "Question": [{"name": "m.example.test.", "type": 1}]},
+        {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}]},
+        {"Status": 0, "RD": True, "Question": [{"name": "m.example.test.", "type": "TXT"}]},
+        {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}], "Answer": {}},
+        {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}], "Answer": [{"name": "m.example.test.", "type": 16, "data": r'"bad\12"'}]},
+        {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}], "Answer": [{"name": "m.example.test.", "type": 16, "data": f'"{nested_b64}"'}]},
+    ]
+    reasons = [decode_config_blob(json.dumps(b).encode("utf-8")).rejection_reason for b in bad_blobs]
+    assert set(reasons) == {
+        "doh_status_nonzero",
+        "doh_no_txt_question",
+        "doh_no_txt_answer",
+        "doh_malformed_question",
+        "doh_malformed_answer",
+        "doh_invalid_txt",
+        "doh_nested_envelope",
+    }
+
+    artifacts = [
+        {
+            "source_url": "https://dns.google/resolve?name=boot.example.test&type=TXT",
+            "decoded": res_doh.decoded,
+            "decode_chain": list(res_doh.decode_chain),
+            "transforms": res_doh.transforms,
+            "domains": list(res_doh.domains),
+            "fields": res_doh.fields,
+            "gaps": [],
+        },
+        {
+            "source_url": "https://dead.example.test/page",
+            "decoded": res_html.decoded,
+            "decode_chain": list(res_html.decode_chain),
+            "transforms": res_html.transforms,
+            "domains": list(res_html.domains),
+            "fields": res_html.fields,
+            "gaps": [],
+        },
+        {
+            "source_url": "https://dns.google/resolve?name=m.example.test&type=TXT",
+            "decoded": False,
+            "decode_chain": [],
+            "transforms": [],
+            "gaps": [*reasons, "doh_truncated"],
+        },
+    ]
+    chains = build_control_chains(artifacts, None, [])
+    projected = pv.project_decode_provenance({"meta": {"control_chains": chains}})
+    assert projected["status"] == "ok"
+    assert projected["chains"][0]["decode_chain"] == ["doh-txt", "base64", "json"]
+    assert projected["chains"][1]["decode_chain"] == ["html-peel", "base64", "json"]
+    assert "unknown" not in projected["chains"][0]["decode_chain"]
+    assert "unknown" not in projected["chains"][1]["decode_chain"]
+    assert [t["step"] for t in projected["chains"][0]["transforms"]] == ["doh-txt", "base64", "json"]
+    assert [t["step"] for t in projected["chains"][1]["transforms"]] == ["html-peel", "base64", "json"]
+    assert projected["chains"][2]["unrecognized_gap_count"] == 0
+    assert {*reasons, "doh_truncated"} <= set(projected["chains"][2]["gaps"])
+    dumped = json.dumps(projected)
+    assert sentinel not in dumped and inner_b64 not in dumped and "doh-rt.example.test" not in dumped
+
+
 def test_malformed_filters_reject_instead_of_widening(
     tmp_path: Path, mcp_modules: SimpleNamespace
 ) -> None:

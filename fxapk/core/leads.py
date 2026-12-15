@@ -1096,6 +1096,30 @@ _REPACK_IMPLANT_C2_PATHS: tuple[str, ...] = (
 )
 
 _REPACK_IMPLANT_ROLES: frozenset[str] = frozenset({"implant_c2", "trojan_c2", "c2"})
+_REPACK_JAVA_DEX_SOURCES: frozenset[str] = frozenset({"dex", "java", "derived-dex"})
+
+
+def _normalize_repack_url(raw: str) -> str:
+    """Normalize only scheme/host (plus root dot & default port); preserve path and query case."""
+    try:
+        parsed = urlsplit(raw.strip())
+        scheme = parsed.scheme.lower()
+        if not scheme or "@" in parsed.netloc:
+            return ""
+        host = (parsed.hostname or "").rstrip(".").lower()
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    if (scheme in ("http", "ws") and port == 80) or (scheme in ("https", "wss") and port == 443):
+        port = None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{netloc}{path}{query}"
 
 
 def _normalize_java_location(location: str) -> str:
@@ -1250,22 +1274,77 @@ def _endpoint_has_verified_non_cdn_asn(ep: Endpoint) -> bool:
     return False
 
 
+def _index_url_endpoint_refs(endpoints: Iterable[Endpoint] | None) -> dict[str, list[Evidence]]:
+    index: dict[str, list[Evidence]] = {}
+    for ep in (endpoints or ()):
+        if not (isinstance(ep, Endpoint) and ep.kind == "url" and ep.value):
+            continue
+        direct = [ev for ev in (ep.evidences or []) if isinstance(ev, Evidence) and _is_direct_repack_ref(ev)]
+        admitted = admitted_refs(direct, "lead_priority") if direct else []
+        if not admitted:
+            continue
+        norm = _normalize_repack_url(ep.value)
+        if norm:
+            index.setdefault(norm, []).extend(admitted)
+    return index
+
+
 def is_independent_repack_c2_lead(
     lead: Lead,
     meta: Mapping[str, Any] | None,
     endpoints: Iterable[Endpoint] | None = None,
+    *,
+    url_ep_refs_by_norm_url: Mapping[str, list[Evidence]] | None = None,
 ) -> bool:
     """Return True ONLY when a repack sample's network lead shows positive independent C2/implant specificity.
 
     Inherited stock/vendor/SDK/baseline domains (such as ``api.legit-vendor.example.com``) MUST return False
     so repack quarantine downgrades them to ``待核``.
     """
-    if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP):
+    if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP, LeadCategory.REMOTE_CONFIG):
         return False
     value = str(lead.value or "").strip()
     if not value:
         return False
     value_low = value.lower()
+    if lead.category is LeadCategory.REMOTE_CONFIG:
+        norm_lead_url = _normalize_repack_url(value)
+        if not norm_lead_url:
+            return False
+        rc_refs: list[Evidence] = [
+            ev for ev in (lead.source_refs or []) if isinstance(ev, Evidence) and _is_direct_repack_ref(ev)
+        ]
+        if url_ep_refs_by_norm_url is not None:
+            rc_refs.extend(url_ep_refs_by_norm_url.get(norm_lead_url, ()))
+        else:
+            for ep in (endpoints or ()):
+                if (
+                    isinstance(ep, Endpoint)
+                    and ep.kind == "url"
+                    and ep.value
+                    and _normalize_repack_url(ep.value) == norm_lead_url
+                ):
+                    for ev in (ep.evidences or []):
+                        if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
+                            rc_refs.append(ev)
+        rc_refs = admitted_refs(rc_refs, "lead_priority")
+        if not rc_refs:
+            return False
+        for ev in rc_refs:
+            if isinstance(ev.provenance, Mapping) and ev.provenance.get("implant_attributed") is True:
+                return True
+        isolated_prefixes = _isolated_non_brand_prefixes(meta)
+        if isolated_prefixes:
+            for ev in rc_refs:
+                if str(ev.source or "").strip().casefold() not in _REPACK_JAVA_DEX_SOURCES:
+                    continue
+                loc_obj = ev.locator if isinstance(ev.locator, Mapping) else {}
+                raw_desc = loc_obj.get("class_descriptor")
+                coord = raw_desc if isinstance(raw_desc, str) and raw_desc.strip() else ev.location
+                norm_loc = _normalize_java_location(coord)
+                if norm_loc and any(norm_loc == pref or norm_loc.startswith(f"{pref}.") for pref in isolated_prefixes):
+                    return True
+        return False
     bare_value = infra._strip_port_suffix(value_low)
 
     if lead.category is LeadCategory.DOMAIN:
@@ -1434,16 +1513,21 @@ def apply_repack_quarantine(
     # 来源压着的部分不受影响。
     restored = restore_index(meta if isinstance(meta, dict) else None)
     ep_cache = list(endpoints) if endpoints is not None else None
+    url_ep_refs: dict[str, list[Evidence]] | None = (
+        _index_url_endpoint_refs(ep_cache)
+        if any(ld.category is LeadCategory.REMOTE_CONFIG for ld in leads)
+        else None
+    )
     quarantined: list[str] = []
     for lead in leads:
-        if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP):
+        if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP, LeadCategory.REMOTE_CONFIG):
             continue
         base = lead.base_advice if lead.base_advice is not None else lead.advice
         if base != infra.ADVICE_INVESTIGATE:
             continue
         if is_restored(restored, lead.category.value, lead.value, DOWNGRADE_REPACK_IDENTITY):
             continue
-        if is_independent_repack_c2_lead(lead, meta, ep_cache):
+        if is_independent_repack_c2_lead(lead, meta, ep_cache, url_ep_refs_by_norm_url=url_ep_refs):
             continue
         if apply_downgrade(lead, DOWNGRADE_REPACK_IDENTITY, _REPACK_QUARANTINE_NOTE):
             quarantined.append(lead.value)

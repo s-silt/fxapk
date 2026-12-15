@@ -606,10 +606,9 @@ def _is_restored_triplet(
       匹配规则，两处分叉会让「已放行」在一处成立、另一处不成立，人工核实被静默抹掉。
       ``restore`` 同样只依赖 stdlib 且不 import 本模块，这条依赖不成环、也不破坏叶子性质。
     """
-    from fxapk.core.restore import norm_component
+    from fxapk.core.restore import is_restored
 
-    key = tuple(norm_component(x) for x in (category, value, source))
-    return key in index  # type: ignore[comparison-overlap]
+    return is_restored(index, category, value, source)
 
 
 def merge_runtime_into_lead_dict(

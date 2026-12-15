@@ -13,10 +13,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
 from fxapk.analyzers._common import (
@@ -25,7 +26,6 @@ from fxapk.analyzers._common import (
     TEXT_RESOURCE_SUFFIXES,
     EndpointCollector,
     app_so_paths,
-    collect_dex_strings,
     is_text_resource,
     iter_bounded_so_bytes,
     truncate,
@@ -34,6 +34,7 @@ from fxapk.analyzers.dns_bypass import _RESOLVER_MARKERS as _PUBLIC_DOH_DOMAINS
 from fxapk.config.discover import DiscoveryRules, classify_config_url, parse_http_url_safe
 from fxapk.config.models import RemoteConfigCandidate
 from fxapk.core import infra
+from fxapk.core.context import iter_dex_records
 from fxapk.core.models import (
     ADVICE_INVESTIGATE,
     ADVICE_REVIEW,
@@ -48,7 +49,6 @@ from fxapk.core.models import (
 from fxapk.core.registry import BaseAnalyzer
 from fxapk.core.textutil import (
     host_is_private,
-    parse_ipv4,
     strip_url_tail as _strip_url_tail,
     valid_url_host,
 )
@@ -94,13 +94,25 @@ _EXTRA_TEXT_SUFFIXES: tuple[str, ...] = (
 # DNS-TXT 引导 API 检测模式（DEX / JS / 资源）。
 _TYPE_TXT_RE = re.compile(r"\bTYPE_TXT\b")
 _RESOLVE_TXT_RE = re.compile(r"\bresolveTxt\b")
+_TXT_OWNER_LABEL_PAT = r"(?:_[A-Za-z0-9](?:[A-Za-z0-9_-]{0,60}[A-Za-z0-9])?|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
 _RESOLVE_TXT_DOMAIN_RE = re.compile(
-    r"""\bresolveTxt\s*\(\s*['"]([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)['"]""",
+    rf"""\bresolveTxt\s*\(\s*['"]({_TXT_OWNER_LABEL_PAT}(?:\.{_TXT_OWNER_LABEL_PAT})+)['"]""",
 )
 _DIR_CTX_TXT_DOMAIN_RE = re.compile(
-    r"""(?:getAttributes\s*\(\s*['"]|dns:///)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)""",
+    rf"""(?:getAttributes\s*\(\s*['"]|dns:///)({_TXT_OWNER_LABEL_PAT}(?:\.{_TXT_OWNER_LABEL_PAT})+)\.?(?![A-Za-z0-9_.-])""",
 )
 _TXT_LITERAL_RE = re.compile(r"""['"]TXT['"]""")
+_DNS_QNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DNS_TXT_OWNER_LABEL_RE = re.compile(r"^(?:_[a-z0-9](?:[a-z0-9_-]{0,60}[a-z0-9])?|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
+_DOH_QUERY_PATH_RE = re.compile(r"/dns-query(?:/|$)")
+_DOH_RESOLVE_PATH_RE = re.compile(r"/resolve(?:/|$)")
+_DNS_API_CTX_RE = re.compile(
+    r"(?i)(?:DnsResolver|android[./]net[./]Dns|javax[./]naming[./]directory|"
+    r"org[./]xbill[./]DNS|minidns|dnsjava|DnsClient|DnsQuery|DnsRecord|"
+    r"dns[._-]?query|resolveTxt|InitialDirContext|rawQuery|dns:///)"
+)
+_DNS_API_WIN = 256
+_CAP_READ_REASONS = frozenset({"actual_over_cap", "declared_over_cap", "decompression_budget", "missing_declaration"})
 
 _PUBLIC_DOH_SUFFIXES: tuple[str, ...] = tuple(
     dict.fromkeys(
@@ -162,21 +174,50 @@ def _is_public_doh_host(host: str) -> bool:
     return infra.is_known_infra(h)
 
 
-def _normalize_query_domain(raw: str) -> str | None:
-    cleaned = raw.strip().rstrip(".").lower()
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _normalize_query_domain(raw: str, *, allow_underscore_prefix: bool = False) -> str | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in raw):
+        return None
+    if any(ch in raw for ch in ("/", "@", ":", "?", "#", "\\")):
+        return None
+    cleaned = raw.rstrip(".").lower()
     if not cleaned or cleaned == "localhost" or len(cleaned) > 253:
         return None
-    if parse_ipv4(cleaned) is not None:
-        return cleaned
-    if "." in cleaned and valid_url_host(cleaned):
-        return cleaned
-    return None
+    labels = cleaned.split(".")
+    label_re = _DNS_TXT_OWNER_LABEL_RE if allow_underscore_prefix else _DNS_QNAME_LABEL_RE
+    if (
+        len(labels) < 2
+        or not all(label_re.fullmatch(lbl) for lbl in labels[:-1])
+        or not _DNS_QNAME_LABEL_RE.fullmatch(labels[-1])
+    ):
+        return None
+    if labels[-1].isdigit() or _is_ip_literal(cleaned):
+        return None
+    return cleaned
 
 
 @dataclass
 class _CandidateHit:
     candidate: RemoteConfigCandidate
     evidence_source: str
+    provenance: dict[str, Any] | None = None
+    locator: dict[str, Any] | None = None
+
+
+@dataclass
+class _ScanCoverage:
+    read_failed: int = 0
+    budget_exhausted: bool = False
+    items_truncated: int = 0
 
 
 @dataclass
@@ -219,7 +260,11 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
     meta_key_categories = {
         "dex_strings_truncated": "coverage",
         "remote_config_candidate_count": "record",
+        "remote_config_dex_candidate_count": "coverage",
         "remote_config_source_scope": "coverage",
+        "remote_config_read_failed": "coverage",
+        "remote_config_budget_exhausted": "coverage",
+        "remote_config_items_truncated": "coverage",
     }
     meta_keys = frozenset(meta_key_categories)
 
@@ -229,14 +274,15 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         candidates: dict[str, _CandidateHit] = {}
         collector = EndpointCollector()
         doh_state = _DohBootstrapState.empty()
+        cov = _ScanCoverage()
         scopes: list[str] = []
 
         platform = str(getattr(ctx, "platform", "android") or "android").strip().lower()
         if platform == "web":
-            self._scan_web(ctx, result, rules, candidates, collector, doh_state, scopes)
+            self._scan_web(ctx, result, rules, candidates, collector, doh_state, scopes, cov)
         else:
             dex_failed_only = self._scan_android(
-                ctx, result, rules, candidates, collector, doh_state, scopes
+                ctx, result, rules, candidates, collector, doh_state, scopes, cov
             )
             if dex_failed_only:
                 result.error = "dex 字符串扫描失败"
@@ -255,8 +301,16 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         if doh_state.triggered:
             result.findings.append(self._build_doh_finding(doh_state))
 
+        dex_count = sum(1 for lead in leads if any(ev.source == "dex" for ev in lead.source_refs))
         result.meta["remote_config_candidate_count"] = len(leads)
-        result.meta["remote_config_source_scope"] = "+".join(scopes) if scopes else "dex-strings"
+        result.meta["remote_config_dex_candidate_count"] = dex_count
+        result.meta["remote_config_source_scope"] = "+".join(scopes) if scopes else "none"
+        if cov.read_failed:
+            result.meta["remote_config_read_failed"] = cov.read_failed
+        if cov.budget_exhausted:
+            result.meta["remote_config_budget_exhausted"] = True
+        if cov.items_truncated:
+            result.meta["remote_config_items_truncated"] = cov.items_truncated
         return result
 
     # ------------------------------------------------------------------
@@ -272,33 +326,34 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
         scopes: list[str],
+        cov: _ScanCoverage,
     ) -> bool:
-        has_dex = callable(getattr(ctx, "dex_strings", None))
+        has_dex = callable(getattr(ctx, "dex_string_records", None)) or callable(
+            getattr(ctx, "dex_strings", None)
+        )
         has_files = callable(getattr(ctx, "list_files", None)) and callable(
             getattr(ctx, "read_file", None)
         )
         has_native = callable(getattr(ctx, "native_libs", None)) or has_files
 
-        dex_ok = False
         if has_dex:
-            dex_ok, dex_strings = collect_dex_strings(
-                ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result
-            )
+            dex_ok = self._scan_dex_corpus(ctx, result, rules, candidates, collector, doh_state, cov)
             if dex_ok:
                 scopes.append("dex-strings")
-                self._scan_dex_corpus(dex_strings, rules, candidates, collector, doh_state)
-            elif not has_files and not has_native:
-                return True
+            else:
+                cov.read_failed += 1
+                if not has_files and not has_native:
+                    return True
 
         if has_files:
             scanned_res = self._scan_text_assets(
-                ctx, rules, candidates, collector, doh_state, source="resource"
+                ctx, rules, candidates, collector, doh_state, cov, source="resource"
             )
             if scanned_res:
                 scopes.append("resources")
 
         if has_native and callable(getattr(ctx, "read_file", None)):
-            scanned_so = self._scan_native(ctx, rules, candidates, collector, doh_state)
+            scanned_so = self._scan_native(ctx, rules, candidates, collector, doh_state, cov)
             if scanned_so:
                 scopes.append("native")
 
@@ -313,20 +368,34 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
         scopes: list[str],
+        cov: _ScanCoverage,
     ) -> None:
         if callable(getattr(ctx, "list_files", None)) and callable(getattr(ctx, "read_file", None)):
-            self._scan_text_assets(
-                ctx, rules, candidates, collector, doh_state, source="web", web_mode=True
-            )
-            scopes.append("web-files")
+            if self._scan_text_assets(
+                ctx, rules, candidates, collector, doh_state, cov, source="web", web_mode=True
+            ):
+                scopes.append("web-files")
 
         try:
             from fxapk.analyzers.web_har import decode_har_evidence
 
-            _har_result, bodies = decode_har_evidence(ctx)
+            har_result, bodies = decode_har_evidence(ctx)
         except Exception:
             logger.exception("[%s] 解析 WebContext HAR 正文失败", self.name)
+            cov.read_failed += 1
             return
+
+        cov.read_failed += (
+            int(har_result.meta.get("web_har_read_failed", 0) or 0)
+            + int(bool(har_result.meta.get("web_har_list_failed")))
+            + int(bool(har_result.error))
+        )
+        if (
+            har_result.meta.get("web_har_content_truncated")
+            or har_result.meta.get("web_har_files_truncated")
+            or har_result.meta.get("web_har_items_truncated")
+        ):
+            cov.budget_exhausted = True
 
         if not bodies:
             return
@@ -335,7 +404,10 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         for body in bodies:
             if total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
                 logger.warning("[%s] HAR 正文扫描达总字节上限，停止", self.name)
+                cov.budget_exhausted = True
                 break
+            if len(body.data) > _MAX_RESOURCE_BYTES or body.body_truncated:
+                cov.budget_exhausted = True
             raw = body.data[:_MAX_RESOURCE_BYTES]
             total_bytes += len(raw)
             result.evidence_inputs[body.location] = body.provenance()
@@ -348,63 +420,96 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 candidates=candidates,
                 collector=collector,
                 doh_state=doh_state,
+                cov=cov,
             )
 
     def _scan_dex_corpus(
         self,
-        dex_strings: list[str],
+        ctx: "AnalysisContext",
+        result: AnalyzerResult,
         rules: DiscoveryRules,
         candidates: dict[str, _CandidateHit],
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
-    ) -> None:
+        cov: _ScanCoverage,
+    ) -> bool:
         initial_dir_loc: tuple[str, str] | None = None
         txt_literal_seen = False
+        dns_uri_domains: dict[str, tuple[int, str]] = {}
+        dns_uri_dropped: set[str] = set()
+        dns_uri_dropped_count = 0
 
-        for idx, s in enumerate(dex_strings):
-            if not s:
-                continue
-            loc = f"dex-string[{idx}]"
-            if "://" in s:
-                self._scan_urls_in_text(
+        try:
+            for idx, record in enumerate(iter_dex_records(ctx)):
+                if idx >= _MAX_DEX_STRINGS:
+                    logger.warning("[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_DEX_STRINGS)
+                    result.meta["dex_strings_truncated"] = True
+                    break
+                s = record.value
+                if not s:
+                    continue
+                loc = f"dex-string[{idx}]"
+                if "://" in s:
+                    self._scan_urls_in_text(
+                        s,
+                        ev_source="dex",
+                        location=loc,
+                        rules=rules,
+                        candidates=candidates,
+                        collector=collector,
+                        doh_state=doh_state,
+                        cov=cov,
+                        provenance=record.provenance or None,
+                        locator=record.locator or None,
+                    )
+                if "InitialDirContext" in s and initial_dir_loc is None:
+                    initial_dir_loc = (loc, s)
+                if s.strip() == "TXT" or _TXT_LITERAL_RE.search(s):
+                    txt_literal_seen = True
+                if "dns:///" in s:
+                    for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(s):
+                        if not m.group(0).startswith("dns:///"):
+                            continue
+                        qname = _normalize_query_domain(m.group(1), allow_underscore_prefix=True)
+                        if not qname or _is_public_doh_host(qname) or qname in dns_uri_domains:
+                            continue
+                        if len(dns_uri_domains) >= _MAX_DOH_ITEMS:
+                            if qname not in dns_uri_dropped:
+                                if len(dns_uri_dropped) < _MAX_DOH_ITEMS * 4:
+                                    dns_uri_dropped.add(qname)
+                                dns_uri_dropped_count += 1
+                            continue
+                        dns_uri_domains[qname] = (idx, m.group(0))
+                self._scan_dns_txt_api_in_text(
                     s,
                     ev_source="dex",
                     location=loc,
-                    rules=rules,
-                    candidates=candidates,
                     collector=collector,
                     doh_state=doh_state,
+                    cov=cov,
+                    check_dir_ctx_pair=False,
                 )
-            if "InitialDirContext" in s:
-                if initial_dir_loc is None:
-                    initial_dir_loc = (loc, s)
-            if s.strip() == "TXT" or _TXT_LITERAL_RE.search(s):
-                txt_literal_seen = True
-            self._scan_dns_txt_api_in_text(
-                s,
-                ev_source="dex",
-                location=loc,
-                collector=collector,
-                doh_state=doh_state,
-                check_dir_ctx_pair=False,
-            )
+        except Exception:
+            logger.exception("[%s] 遍历 dex_strings 失败", self.name)
+            return False
 
         if initial_dir_loc is not None and txt_literal_seen:
             loc, snippet = initial_dir_loc
             doh_state.api_signals.add("InitialDirContext+TXT")
             doh_state.add_evidence("dex", loc, f"{snippet} [TXT]")
-            for idx, s in enumerate(dex_strings):
-                if "dns:///" not in s:
-                    continue
-                for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(s):
-                    self._record_txt_domain(
-                        m.group(1),
-                        ev_source="dex",
-                        location=f"dex-string[{idx}]",
-                        snippet=m.group(0),
-                        collector=collector,
-                        doh_state=doh_state,
-                    )
+            for qname, (idx, snippet) in dns_uri_domains.items():
+                self._record_txt_domain(
+                    qname,
+                    ev_source="dex",
+                    location=f"dex-string[{idx}]",
+                    snippet=snippet,
+                    collector=collector,
+                    doh_state=doh_state,
+                    cov=cov,
+                )
+            if dns_uri_dropped_count:
+                cov.items_truncated += dns_uri_dropped_count
+        return True
 
     def _scan_text_assets(
         self,
@@ -413,6 +518,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         candidates: dict[str, _CandidateHit],
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
         *,
         source: str,
         web_mode: bool = False,
@@ -421,6 +527,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             paths = sorted(p for p in ctx.list_files() if isinstance(p, str))
         except Exception:
             logger.exception("[%s] 枚举资源文件失败", self.name)
+            cov.read_failed += 1
             return False
 
         scanned_count = 0
@@ -431,11 +538,8 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         if not callable(decl_fn):
             decl_fn = getattr(ctx, "declared_size", None)
         for path in paths:
-            if scanned_count >= _MAX_RESOURCE_FILES or total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
-                logger.warning("[%s] 文本资源扫描达上限，剩余文件跳过", self.name)
-                break
             low = path.replace("\\", "/").lower()
-            if low.endswith(BINARY_RESOURCE_SUFFIXES) or low.endswith(".har"):
+            if low.endswith(BINARY_RESOURCE_SUFFIXES) or low.endswith((".har", ".har.json")):
                 continue
             if web_mode:
                 if not low.endswith(_EXTRA_TEXT_SUFFIXES):
@@ -445,8 +549,14 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             ):
                 continue
 
+            if scanned_count >= _MAX_RESOURCE_FILES or total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
+                logger.warning("[%s] 文本资源扫描达上限，剩余文件跳过", self.name)
+                cov.budget_exhausted = True
+                break
+
             cap = min(_MAX_RESOURCE_BYTES, _MAX_TOTAL_RESOURCE_BYTES - total_bytes)
             if cap <= 0:
+                cov.budget_exhausted = True
                 break
 
             if callable(decl_fn):
@@ -457,9 +567,11 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     declared = None
                 if declared is not None:
                     if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+                        cov.read_failed += 1
                         scanned_count += 1
                         continue
                     if declared > _MAX_RESOURCE_BYTES or total_bytes + declared > _MAX_TOTAL_RESOURCE_BYTES:
+                        cov.budget_exhausted = True
                         scanned_count += 1
                         continue
 
@@ -470,25 +582,34 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     res = bounded_fn(path, cap)
                 except Exception:
                     logger.exception("[%s] 有界读取文本资源失败：%s", self.name, path)
+                    cov.read_failed += 1
                     total_bytes += cap
                     continue
                 if isinstance(res, tuple) and len(res) == 2:
                     raw, reason = res
-                    if reason == "actual_over_cap":
+                    reason_s = str(reason or "").strip().lower()
+                    if reason_s == "actual_over_cap":
+                        cov.budget_exhausted = True
                         total_bytes += cap
                         continue
                     if not isinstance(raw, (bytes, bytearray)):
-                        if reason == "declared_over_cap":
-                            total_bytes += cap
+                        if reason_s in _CAP_READ_REASONS:
+                            cov.budget_exhausted = True
+                            if reason_s == "declared_over_cap":
+                                total_bytes += cap
+                        elif reason_s:
+                            cov.read_failed += 1
                         continue
                     raw_bytes = bytes(raw)
                 else:
+                    cov.read_failed += 1
                     continue
             else:
                 try:
                     raw = ctx.read_file(path)
                 except Exception:
                     logger.exception("[%s] 读取文本资源失败：%s", self.name, path)
+                    cov.read_failed += 1
                     continue
                 if not isinstance(raw, (bytes, bytearray)):
                     continue
@@ -497,6 +618,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             if not raw_bytes:
                 continue
             if len(raw_bytes) > cap:
+                cov.budget_exhausted = True
                 total_bytes += len(raw_bytes)
                 continue
             total_bytes += len(raw_bytes)
@@ -510,6 +632,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 candidates=candidates,
                 collector=collector,
                 doh_state=doh_state,
+                cov=cov,
             )
         return examined_any
 
@@ -520,17 +643,20 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         candidates: dict[str, _CandidateHit],
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
     ) -> bool:
         so_paths = app_so_paths(ctx, self.name)
         if not so_paths:
             return False
         scanned = False
+        so_stats: dict[str, int] = {}
         for path, data in iter_bounded_so_bytes(
             ctx,
             self.name,
             so_paths,
             max_bytes=_MAX_SO_BYTES,
             max_total_bytes=_MAX_TOTAL_SO_BYTES,
+            stats=so_stats,
             budget_log_msg="[%s] native .so 累计读入达上限，剩余库未扫",
         ):
             scanned = True
@@ -549,7 +675,11 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     candidates=candidates,
                     collector=collector,
                     doh_state=doh_state,
+                    cov=cov,
                 )
+        cov.read_failed += so_stats.get("read_failed", 0)
+        if so_stats.get("oversize_skipped") or so_stats.get("budget_exhausted"):
+            cov.budget_exhausted = True
         return scanned
 
     def _scan_text_block(
@@ -562,6 +692,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         candidates: dict[str, _CandidateHit],
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
     ) -> None:
         if "://" in text:
             self._scan_urls_in_text(
@@ -572,6 +703,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 candidates=candidates,
                 collector=collector,
                 doh_state=doh_state,
+                cov=cov,
             )
         self._scan_dns_txt_api_in_text(
             text,
@@ -579,6 +711,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             location=location,
             collector=collector,
             doh_state=doh_state,
+            cov=cov,
             check_dir_ctx_pair=True,
         )
 
@@ -592,21 +725,33 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         candidates: dict[str, _CandidateHit],
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
+        provenance: dict[str, Any] | None = None,
+        locator: dict[str, Any] | None = None,
     ) -> None:
         for match in _URL_RE.finditer(text):
             url = _strip_url_tail(match.group(0))
             if not url:
                 continue
-            if url not in candidates and len(candidates) < _MAX_CANDIDATES:
+            if url not in candidates:
                 cand = classify_config_url(url, location, rules)
                 if cand is not None:
-                    candidates[url] = _CandidateHit(candidate=cand, evidence_source=ev_source)
+                    if len(candidates) >= _MAX_CANDIDATES:
+                        cov.items_truncated += 1
+                    else:
+                        candidates[url] = _CandidateHit(
+                            candidate=cand,
+                            evidence_source=ev_source,
+                            provenance=dict(provenance) if provenance else None,
+                            locator=dict(locator) if locator else None,
+                        )
             self._inspect_doh_url(
                 url,
                 ev_source=ev_source,
                 location=location,
                 collector=collector,
                 doh_state=doh_state,
+                cov=cov,
             )
 
     def _record_txt_domain(
@@ -618,21 +763,18 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         snippet: str,
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
     ) -> None:
-        qname = _normalize_query_domain(raw_domain)
+        qname = _normalize_query_domain(raw_domain, allow_underscore_prefix=True)
         if not qname or _is_public_doh_host(qname):
             return
         if qname not in doh_state.txt_domains:
             if len(doh_state.txt_domains) >= _MAX_DOH_ITEMS:
+                cov.items_truncated += 1
                 return
             doh_state.txt_domains.add(qname)
         ev = Evidence(source=ev_source, location=location, snippet=truncate(snippet, 200))
-        collector.add(
-            qname,
-            "ip" if parse_ipv4(qname) is not None else "domain",
-            ev,
-            is_private=host_is_private(qname),
-        )
+        collector.add(qname, "domain", ev, is_private=host_is_private(qname))
 
     def _inspect_doh_url(
         self,
@@ -642,16 +784,17 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         location: str,
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
     ) -> None:
         safe = parse_http_url_safe(url)
         if safe is None:
             return
         parsed, host, _segments = safe
-        if not valid_url_host(host) or host == "localhost":
+        if host == "localhost" or (not _is_ip_literal(host) and not valid_url_host(host)):
             return
         low_path = (parsed.path or "").lower()
-        has_dns_query_path = "/dns-query" in low_path
-        is_doh_endpoint = has_dns_query_path or low_path.endswith("/resolve")
+        has_dns_query_path = _DOH_QUERY_PATH_RE.search(low_path) is not None
+        is_doh_endpoint = has_dns_query_path or _DOH_RESOLVE_PATH_RE.search(low_path) is not None
         if not is_doh_endpoint:
             return
 
@@ -660,18 +803,19 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         is_txt_query = any(v in ("TXT", "16") for v in q_types)
         q_names: list[str] = []
         seen_qnames: set[str] = set()
+        qnames_dropped = 0
         for k, vs in qs.items():
             if k.lower() != "name":
                 continue
             for v in vs:
+                norm = _normalize_query_domain(v, allow_underscore_prefix=is_txt_query)
+                if norm is None or norm in seen_qnames:
+                    continue
                 if len(q_names) >= _MAX_DOH_QNAMES_PER_URL:
-                    break
-                norm = _normalize_query_domain(v)
-                if norm is not None and norm not in seen_qnames:
-                    seen_qnames.add(norm)
-                    q_names.append(norm)
-            if len(q_names) >= _MAX_DOH_QNAMES_PER_URL:
-                break
+                    qnames_dropped += 1
+                    continue
+                seen_qnames.add(norm)
+                q_names.append(norm)
 
         is_custom_doh = has_dns_query_path and not _is_public_doh_host(host)
         is_doh_txt = is_txt_query and bool(q_names)
@@ -680,34 +824,43 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
 
         ev = Evidence(source=ev_source, location=location, snippet=truncate(url, 200))
         if is_custom_doh:
-            if url not in doh_state.custom_doh_urls and len(doh_state.custom_doh_urls) < _MAX_DOH_ITEMS:
-                doh_state.custom_doh_urls.add(url)
-            doh_state.add_evidence(ev_source, location, url)
-            is_clear = parsed.scheme.lower() == "http"
-            host_ip = parse_ipv4(host)
-            is_priv = host_is_private(host)
-            collector.add(url, "url", ev, is_cleartext=is_clear, is_private=is_priv)
-            collector.add(
-                host,
-                "ip" if host_ip is not None else "domain",
-                ev,
-                is_cleartext=is_clear,
-                is_private=is_priv,
-            )
+            admitted = url in doh_state.custom_doh_urls
+            if not admitted:
+                if len(doh_state.custom_doh_urls) >= _MAX_DOH_ITEMS:
+                    cov.items_truncated += 1
+                else:
+                    doh_state.custom_doh_urls.add(url)
+                    admitted = True
+            if admitted:
+                doh_state.add_evidence(ev_source, location, url)
+                is_clear = parsed.scheme.lower() == "http"
+                is_ip = _is_ip_literal(host)
+                is_priv = host_is_private(host)
+                collector.add(url, "url", ev, is_cleartext=is_clear, is_private=is_priv)
+                collector.add(host, "ip" if is_ip else "domain", ev, is_cleartext=is_clear, is_private=is_priv)
 
         if is_doh_txt:
-            if url not in doh_state.doh_txt_urls and len(doh_state.doh_txt_urls) < _MAX_DOH_ITEMS:
-                doh_state.doh_txt_urls[url] = (ev_source, location)
-            doh_state.add_evidence(ev_source, location, url)
-            for qname in q_names:
-                self._record_txt_domain(
-                    qname,
-                    ev_source=ev_source,
-                    location=location,
-                    snippet=url,
-                    collector=collector,
-                    doh_state=doh_state,
-                )
+            txt_admitted = url in doh_state.doh_txt_urls
+            if not txt_admitted:
+                if len(doh_state.doh_txt_urls) >= _MAX_DOH_ITEMS:
+                    cov.items_truncated += 1
+                else:
+                    doh_state.doh_txt_urls[url] = (ev_source, location)
+                    txt_admitted = True
+            if txt_admitted:
+                if qnames_dropped:
+                    cov.items_truncated += qnames_dropped
+                doh_state.add_evidence(ev_source, location, url)
+                for qname in q_names:
+                    self._record_txt_domain(
+                        qname,
+                        ev_source=ev_source,
+                        location=location,
+                        snippet=url,
+                        collector=collector,
+                        doh_state=doh_state,
+                        cov=cov,
+                    )
 
     def _scan_dns_txt_api_in_text(
         self,
@@ -717,11 +870,16 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         location: str,
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
         check_dir_ctx_pair: bool,
     ) -> None:
-        if _TYPE_TXT_RE.search(text):
-            doh_state.api_signals.add("TYPE_TXT")
-            doh_state.add_evidence(ev_source, location, "TYPE_TXT")
+        if "TYPE_TXT" in text:
+            for m in _TYPE_TXT_RE.finditer(text):
+                win = text[max(0, m.start() - _DNS_API_WIN) : min(len(text), m.end() + _DNS_API_WIN)]
+                if _DNS_API_CTX_RE.search(win):
+                    doh_state.api_signals.add("TYPE_TXT")
+                    doh_state.add_evidence(ev_source, location, "TYPE_TXT")
+                    break
 
         if _RESOLVE_TXT_RE.search(text):
             doh_state.api_signals.add("resolveTxt")
@@ -734,6 +892,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     snippet=m.group(0),
                     collector=collector,
                     doh_state=doh_state,
+                    cov=cov,
                 )
 
         if check_dir_ctx_pair and "InitialDirContext" in text and _TXT_LITERAL_RE.search(text):
@@ -747,6 +906,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     snippet=m.group(0),
                     collector=collector,
                     doh_state=doh_state,
+                    cov=cov,
                 )
 
     # ------------------------------------------------------------------
@@ -755,7 +915,13 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
 
     def _to_lead(self, hit: _CandidateHit) -> Lead:
         cand = hit.candidate
-        ev = Evidence(source=hit.evidence_source, location=cand.source_ref, snippet=cand.url[:200])
+        ev = Evidence(
+            source=hit.evidence_source,
+            location=cand.source_ref,
+            snippet=cand.url[:200],
+            provenance=dict(hit.provenance) if hit.provenance else {},
+            locator=dict(hit.locator) if hit.locator else {},
+        )
 
         domestic_recipient = _DOMESTIC_DEAD_DROP_RECIPIENTS.get(cand.store_kind)
         if domestic_recipient is not None and "dead-drop-url" in cand.reasons:

@@ -64,7 +64,9 @@ _DOC_FILE_STEMS: frozenset[str] = frozenset({
 _DOC_DIR_NAMES: frozenset[str] = frozenset({"doc", "docs", "documentation"})
 _DOC_EXTS: tuple[str, ...] = (".md", ".markdown", ".rst", ".adoc")
 _STATIC_ASSET_EXTS: tuple[str, ...] = (
-    ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".bmp",
+    ".css", ".woff", ".woff2", ".ttf", ".otf",
+    ".mp3", ".mp4", ".webm", ".apk", ".so", ".zip", ".pdf",
 )
 _NON_RAW_GIT_REFS: frozenset[str] = frozenset({
     "blob", "tree", "wiki", "issues", "pull", "pulls", "commits", "releases", "compare",
@@ -177,6 +179,11 @@ def _is_doc_or_license_path(segments: list[str]) -> bool:
     return False
 
 
+def _is_static_asset_path(segments: list[str]) -> bool:
+    """路径末段是否为常见静态资源后缀（避免图片/字体/音视频/归档占满候选或触发调证）。"""
+    return bool(segments) and segments[-1].lower().endswith(_STATIC_ASSET_EXTS)
+
+
 def _is_path_style_storage(host: str, kind: str) -> bool:
     """对象存储 host 是否为 path-style 端点（要求 URL 路径至少包含 /<bucket>/<key>）。"""
     if kind == "cloudflare-r2" and host.endswith(".r2.cloudflarestorage.com"):
@@ -227,7 +234,7 @@ def _classify_dead_drop_parsed(
             return None
         if segments[3].lower() in _NON_RAW_GIT_REFS:
             return None
-        if _is_doc_or_license_path(segments[4:]):
+        if _is_doc_or_license_path(segments[4:]) or _is_static_asset_path(segments[4:]):
             return None
         return "gitee-raw"
 
@@ -266,7 +273,7 @@ def _classify_dead_drop_parsed(
         key_segments = segments[1:]
     else:
         key_segments = segments
-    if _is_doc_or_license_path(key_segments):
+    if _is_doc_or_license_path(key_segments) or _is_static_asset_path(key_segments):
         return None
     return kind
 
@@ -356,6 +363,8 @@ def classify_config_url(
     reasons: list[str] = []
     dead_drop_kind = _classify_dead_drop_parsed(host, segments, rules)
     store_kind = _store_kind(host, rules.families)
+    if store_kind and _is_static_asset_path(segments):
+        store_kind = None
     if store_kind:
         reasons.append("object-storage-host")
     if dead_drop_kind:

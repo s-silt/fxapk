@@ -118,7 +118,7 @@ _RECEIPT_HOP_STATUS_ORDER = ("pending", "resolved", "closed_no_lead", "invalid")
 _ALLOWED_EVIDENCE_SCOPES = frozenset(scope.value for scope in EvidenceScope)
 
 _ALLOWED_DECODE_STEPS = frozenset(
-    {"gzip", "zlib", "raw-deflate", "base64", "hex", "aes", "json", "text"}
+    {"gzip", "zlib", "raw-deflate", "base64", "hex", "aes", "doh-txt", "html-peel", "json", "text"}
 )
 _ALLOWED_CRYPTO_ALGOS = frozenset({"AES", "DES", "3DES"})
 _ALLOWED_CRYPTO_MODES = frozenset({"CFB", "CBC", "ECB", "GCM", "CTR", "OFB"})
@@ -153,6 +153,14 @@ _ALLOWED_DECODE_GAPS = frozenset(
         "invalid_raw_deflate",
         "input_over_cap",
         "empty_or_invalid_input",
+        "doh_status_nonzero",
+        "doh_truncated",
+        "doh_no_txt_question",
+        "doh_no_txt_answer",
+        "doh_malformed_question",
+        "doh_malformed_answer",
+        "doh_invalid_txt",
+        "doh_nested_envelope",
     }
 )
 

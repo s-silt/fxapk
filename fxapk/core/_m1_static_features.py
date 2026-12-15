@@ -84,7 +84,7 @@ def static_presence(meta: Mapping[str, Any]) -> Presence:
             "", "[REDACTED]", "<redacted>", "***",
         ):
             present.add("public_config_firebase")
-    count = meta.get("remote_config_candidate_count")
+    count = meta.get("remote_config_dex_candidate_count", meta.get("remote_config_candidate_count"))
     scope = meta.get("remote_config_source_scope")
     if (
         isinstance(scope, str)
