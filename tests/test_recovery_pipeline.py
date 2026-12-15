@@ -394,6 +394,8 @@ def test_proc_memory_collector_preserves_original_bytes_and_identity(monkeypatch
     data[:8] = b"dex\n035\0"
     struct.pack_into("<I", data, 32, 112)
     def adb(serial, command, limit=0):
+        if "getconf PAGESIZE" in command:
+            return "4096\n"
         if command.endswith("cmdline"):
             return "test.synthetic\x00"
         if command.endswith("stat"):

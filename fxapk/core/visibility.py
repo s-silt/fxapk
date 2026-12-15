@@ -390,8 +390,12 @@ def _dex_main_partial(meta: dict) -> dict | None:
 
 def _dex_decode_partial(meta: dict) -> dict | None:
     decoded = meta.get("dex_decode_visibility")
-    if isinstance(decoded, dict) and decoded.get("status") == "partial":
+    if not isinstance(decoded, dict):
+        return None
+    if decoded.get("status") == "partial":
         return _hit(VIS_PARTIAL, "DEX 字符串解码预算触发或解码中断；已读证据保留，见 dex_decode_visibility")
+    if decoded.get("deobf_budget_exhausted") is True:
+        return _hit(VIS_PARTIAL, "DEX 静态字节码反混淆预算触发（部分方法未完成扫描）；原始字符串池与已还原证据保留，见 dex_decode_visibility")
     return None
 
 

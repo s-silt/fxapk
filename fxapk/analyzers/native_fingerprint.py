@@ -454,17 +454,25 @@ def _validate_elf_structure(data: bytes, *, require_dynamic: bool = False) -> tu
             return False, 0
         previous_end = vaddr + memsz
     if loads:
-        effective_page_size = min(max(4096, min(align, 65536)) for _, _, _, _, align in loads)
-        previous_page_end = 0
-        for vaddr, offset, _, memsz, _ in loads:
-            if (vaddr - offset) % effective_page_size:
-                return False, -1
-            page_start = vaddr - vaddr % effective_page_size
-            if page_start < previous_page_end:
-                return False, -1
-            previous_page_end = (
-                (vaddr + memsz + effective_page_size - 1) // effective_page_size
-            ) * effective_page_size
+        # Keep per-segment p_align congruence separate from Android runtime page size (4/16 KiB).
+        min_align = min(max(4096, align) for _, _, _, _, align in loads)
+        assessed_page_size = False
+        for cand_ps in (ps for ps in (4096, 16384) if ps <= min_align):
+            previous_page_end = 0
+            page_overlap = False
+            for vaddr, offset, _, memsz, _ in loads:
+                if (vaddr - offset) % cand_ps:
+                    break
+                page_start = vaddr - vaddr % cand_ps
+                if page_start < previous_page_end:
+                    page_overlap = True
+                previous_page_end = ((vaddr + memsz + cand_ps - 1) // cand_ps) * cand_ps
+            else:
+                assessed_page_size = True
+                if page_overlap:
+                    return False, -1
+        if not assessed_page_size:
+            return False, -1
     if sectionless:
         return False, -1
     if unsupported_sections:
