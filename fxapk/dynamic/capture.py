@@ -47,6 +47,7 @@ import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from fxapk.core import device, infra, tools
@@ -4838,33 +4839,27 @@ def _is_conn_target_confirmed(
     if not flow_lip or flow_lip in ("0.0.0.0", "::"):
         return False
     fam = socket_attr._proto_family(proto)
-    conn = socket_attr.PcapConn(lport, ft, lt)
-    conn_attr = socket_attr.attribute_connections(
-        [socket_attr.PcapEndpoint(
-            remote_ip=rip,
-            remote_port=rport,
-            proto=proto,
-            conns=[conn],
-        )],
-        snapshot_table,
-    )
-    hit = conn_attr.get((fam, rip, rport))
-    if not (
-        isinstance(hit, dict)
-        and hit.get("is_target_app") is True
-        and hit.get("attribution") == "confirmed"
-        and "local_port" in (hit.get("matched_by") or ())
-    ):
+    entries = snapshot_table.by_conn.get((fam, lport, rip, rport))
+    if not entries or not snapshot_table.by_remote.get((rip, rport)):
         return False
     targets = snapshot_table.all_target_uids()
-    for entry in snapshot_table.by_conn.get((fam, lport, rip, rport), ()):
-        if socket_attr.is_orphan_record(entry) or entry.uid not in targets:
+    if not targets:
+        return False
+    conn = socket_attr.PcapConn(lport, ft, lt)
+    matched_uid: int | None = None
+    lip_ok = False
+    for entry in entries:
+        if socket_attr.is_orphan_record(entry):
             continue
         if socket_attr._ts_known_conflict(entry, conn, socket_attr._TIME_TOLERANCE):
             continue
-        if _canon_local_ip(getattr(entry, "local_ip", "")) == flow_lip:
-            return True
-    return False
+        if matched_uid is None:
+            matched_uid = entry.uid
+        elif entry.uid != matched_uid:
+            return False
+        if entry.uid in targets and _canon_local_ip(getattr(entry, "local_ip", "")) == flow_lip:
+            lip_ok = True
+    return matched_uid is not None and matched_uid in targets and lip_ok
 
 
 def _attr_record_rank(rec: Mapping[str, Any]) -> tuple[int, int, float]:
@@ -5094,6 +5089,7 @@ def _source_confirmed_mitm_flows(
     snapshot_table: Any,
     *,
     candidate_flows: Sequence[tuple[str, int, Any]] | None = None,
+    wanted_snis: AbstractSet[str] | None = None,
 ) -> tuple[bool, set[str]]:
     """在提供 ``snapshot_table`` 时，核验单文件内至少一条流具备匹配本地 IP+端口且非冲突纯载荷窗口的 ``confirmed`` 目标连接。"""
     if candidate_flows is None:
@@ -5102,11 +5098,16 @@ def _source_confirmed_mitm_flows(
     confirmed_snis: set[str] = set()
     for lip, lport, f in candidate_flows:
         pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
-        f_snis = getattr(f, "sni", None) or ()
-        if pbytes <= 0 and not f_snis:
+        raw_snis = getattr(f, "sni", None) or ()
+        if pbytes <= 0 and not raw_snis:
             continue
-        if confirmed_any and not f_snis:
+        norm_snis = {s for raw in raw_snis if (s := str(raw).strip().lower().rstrip("."))}
+        check_snis = ((norm_snis & wanted_snis) if wanted_snis is not None else norm_snis) - confirmed_snis
+        if confirmed_any and not check_snis:
             continue
+        raw_epochs = getattr(f, "payload_epochs", None)
+        has_epochs = isinstance(raw_epochs, list) and bool(raw_epochs)
+        epochs_overflow = bool(getattr(f, "epochs_overflow", False))
         windows = (
             [(p_ft, p_lt) for _g, p_ft, p_lt in _flow_payload_epochs(f)]
             if pbytes > 0
@@ -5115,10 +5116,28 @@ def _source_confirmed_mitm_flows(
         if not windows:
             continue
         canon_lip = _canon_local_ip(lip)
-        if any(_is_conn_target_confirmed(fam, canon_lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in windows):
-            confirmed_any = True
-            for sni in f_snis:
-                confirmed_snis.add(str(sni).lower().rstrip("."))
+        # Flow.sni 跨同一五元组的全部连接代次聚合，且 UDP 不按 SYN 切分 conn_gen：
+        # 多 SNI 或代次溢出时不得凭单代次命中桥接未确证代次的域名，须 TCP 且全代次均确证。
+        can_bridge_sni = bool(check_snis) and not epochs_overflow and (
+            len(norm_snis) <= 1 or (fam == "tcp" and has_epochs and len(norm_snis) <= len(windows))
+        )
+        if can_bridge_sni:
+            first_ok = False
+            all_ok = True
+            for ft, lt in windows:
+                if _is_conn_target_confirmed(fam, canon_lip, rip, rport, lport, ft, lt, snapshot_table):
+                    first_ok = True
+                else:
+                    all_ok = False
+                    if confirmed_any or first_ok:
+                        break
+            if first_ok:
+                confirmed_any = True
+            if all_ok:
+                confirmed_snis.update(check_snis)
+        elif not confirmed_any:
+            if any(_is_conn_target_confirmed(fam, canon_lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in windows):
+                confirmed_any = True
     return confirmed_any, confirmed_snis
 
 
@@ -5165,7 +5184,7 @@ def _count_per_source_mitm_attributed(
             fam = socket_attr._proto_family(str(remote.proto))
             peer_key = f"{fam}/{remote.ip}:{remote.port}"
             remote_snis = (
-                {str(s).lower().rstrip(".") for s in (getattr(remote, "sni", None) or ())}
+                {s for raw in (getattr(remote, "sni", None) or ()) if (s := str(raw).strip().lower().rstrip("."))}
                 if cand_hosts
                 else set()
             )
@@ -5182,6 +5201,11 @@ def _count_per_source_mitm_attributed(
             if not _is_confirmed_mitm_bridge_attr(rec, snapshot_table=snapshot_table):
                 continue
             if snapshot_table is not None:
+                wanted_snis = {
+                    h for h in remote_snis if (fam, h) in cand_hosts and (fam, h) not in attr_hosts
+                }
+                if (peer_key not in cand_transport_peers or peer_key in attr_transport_peers) and not wanted_snis:
+                    continue
                 if flows_by_remote is None:
                     flows_by_remote = _index_flows_by_remote(src_summary)
                 ok_conn, ok_snis = _source_confirmed_mitm_flows(
@@ -5191,6 +5215,7 @@ def _count_per_source_mitm_attributed(
                     int(remote.port),
                     snapshot_table,
                     candidate_flows=flows_by_remote.get((fam, remote.ip, int(remote.port)), ()),
+                    wanted_snis=wanted_snis,
                 )
                 if not ok_conn:
                     continue

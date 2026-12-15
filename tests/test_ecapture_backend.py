@@ -2735,3 +2735,155 @@ def test_r7_mitm_bridge_indexes_flows_once_and_skips_non_candidates(
         [], (("floor", summary),), {"floor": source_attr}, snapshot_table=tbl,
     )
     assert q_none == 0 and index_calls == 1 and check_calls == 1
+
+
+def test_r10_mitm_sni_bridge_gates_reused_generations_and_scales_linearly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R10: prevent multi-generation TCP/UDP SNI bleed and verify O(N) by_conn + repeated-SNI skip on 2,000 flows."""
+    import time
+
+    from fxapk.core.models import Endpoint
+    from fxapk.dynamic import pcap_ingest, socket_attr
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    rip = "198.51.100.44"
+    gen1_mitm = Endpoint(
+        kind="domain",
+        value="gen1.example.test",
+        enrichment={"runtime": {"mitm_response_seen": True, "mitm_transports": ["tcp"]}},
+    )
+    reused_tcp = pcap_ingest.Flow(
+        "tcp", "10.0.0.5", 50100, rip, 443,
+        packets=4, payload_bytes=200, first_ts=11.0, last_ts=101.0,
+        sni={"gen1.example.test", "gen2.example.test"},
+        payload_first_ts=11.0, payload_last_ts=101.0,
+        payload_epochs=[(0, 11.0, 11.0), (1, 101.0, 101.0)],
+    )
+    summ_tcp = pcap_ingest.PcapSummary(flows=[reused_tcp], parse_status="ok")
+    e_gen2 = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=50100,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10100, process="app.example.test", pid=111, first_ts=100.0, last_ts=105.0,
+    )
+    tbl_gen2 = socket_attr.UidSockets(
+        entries=[e_gen2], by_remote={(rip, 443): [e_gen2]},
+        by_conn={("tcp", 50100, rip, 443): [e_gen2]}, target_uid=10100,
+    )
+    attr_tcp = {f"tcp/{rip}:443": {"is_target_app": True, "attribution": "confirmed"}}
+
+    # (a) Only gen2 [100, 105] confirmed -> gen1.example.test must NOT bridge
+    q_partial = capture._build_capture_quality(
+        summ_tcp, [gen1_mitm], attr_tcp, channel_ready=True, snapshot_table=tbl_gen2,
+        labeled_sources=(("floor", summ_tcp),), source_attrs={"floor": attr_tcp},
+    )
+    assert q_partial["bidirectional_mitm_attributed_count"] == 0
+    assert q_partial["dynamic_status"] != "complete"
+
+    # (b) Both gen1 [10, 15] and gen2 [100, 105] confirmed -> gen1.example.test bridges
+    e_gen1 = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=50100,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10100, process="app.example.test", pid=111, first_ts=10.0, last_ts=15.0,
+    )
+    tbl_both = socket_attr.UidSockets(
+        entries=[e_gen1, e_gen2], by_remote={(rip, 443): [e_gen1, e_gen2]},
+        by_conn={("tcp", 50100, rip, 443): [e_gen1, e_gen2]}, target_uid=10100,
+    )
+    q_both = capture._build_capture_quality(
+        summ_tcp, [gen1_mitm], attr_tcp, channel_ready=True, snapshot_table=tbl_both,
+        labeled_sources=(("floor", summ_tcp),), source_attrs={"floor": attr_tcp},
+    )
+    assert q_both["bidirectional_mitm_attributed_count"] == 1
+    assert q_both["dynamic_status"] == "complete"
+
+    # (c) Reused UDP 5-tuple with 2 QUIC SNIs in one merged window -> declined; single-SNI UDP -> confirmed
+    q1_mitm = Endpoint(
+        kind="domain",
+        value="q1.example.test",
+        enrichment={"runtime": {"mitm_response_seen": True, "mitm_transports": ["udp"]}},
+    )
+    e_udp = socket_attr.SocketEntry(
+        proto="udp", local_ip="10.0.0.5", local_port=50200,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10100, process="app.example.test", pid=111, first_ts=9.0, last_ts=13.0,
+    )
+    tbl_udp = socket_attr.UidSockets(
+        entries=[e_udp], by_remote={(rip, 443): [e_udp]},
+        by_conn={("udp", 50200, rip, 443): [e_udp]}, target_uid=10100,
+    )
+    attr_udp = {f"udp/{rip}:443": {"is_target_app": True, "attribution": "confirmed"}}
+    udp_multi = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow(
+            "udp", "10.0.0.5", 50200, rip, 443,
+            packets=2, payload_bytes=120, first_ts=10.0, last_ts=12.0,
+            sni={"q1.example.test", "q2.example.test"},
+            payload_first_ts=10.0, payload_last_ts=12.0, payload_epochs=[(0, 10.0, 12.0)],
+        ),
+    ], parse_status="ok")
+    q_udp_ambig = capture._build_capture_quality(
+        udp_multi, [q1_mitm], attr_udp, channel_ready=True, snapshot_table=tbl_udp,
+        labeled_sources=(("floor", udp_multi),), source_attrs={"floor": attr_udp},
+    )
+    assert q_udp_ambig["bidirectional_mitm_attributed_count"] == 0
+    assert q_udp_ambig["dynamic_status"] != "complete"
+
+    udp_single = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow(
+            "udp", "10.0.0.5", 50200, rip, 443,
+            packets=2, payload_bytes=120, first_ts=10.0, last_ts=12.0,
+            sni={"q1.example.test"},
+            payload_first_ts=10.0, payload_last_ts=12.0, payload_epochs=[(0, 10.0, 12.0)],
+        ),
+    ], parse_status="ok")
+    q_udp_ok = capture._build_capture_quality(
+        udp_single, [q1_mitm], attr_udp, channel_ready=True, snapshot_table=tbl_udp,
+        labeled_sources=(("floor", udp_single),), source_attrs={"floor": attr_udp},
+    )
+    assert q_udp_ok["bidirectional_mitm_attributed_count"] == 1
+    assert q_udp_ok["dynamic_status"] == "complete"
+
+    # (d) 2,000 TLS flows sharing one remote IP:443 and SNI (all-target + 1,999-unconfirmed-then-target) stay linear
+    n_flows = 2000
+    hot_rip = "198.51.100.45"
+    hot_mitm = Endpoint(
+        kind="domain",
+        value="hot.example.test",
+        enrichment={"runtime": {"mitm_response_seen": True, "mitm_transports": ["tcp"]}},
+    )
+    hot_flows = [
+        pcap_ingest.Flow(
+            "tcp", "10.0.0.5", 40000 + i, hot_rip, 443,
+            packets=1, payload_bytes=64, first_ts=10.0, last_ts=11.0,
+            sni={"hot.example.test"},
+            payload_first_ts=10.0, payload_last_ts=11.0, payload_epochs=[(0, 10.0, 11.0)],
+        )
+        for i in range(n_flows)
+    ]
+    hot_summary = pcap_ingest.PcapSummary(flows=hot_flows, parse_status="ok")
+    hot_attr = {f"tcp/{hot_rip}:443": {"is_target_app": True, "attribution": "confirmed"}}
+    for mode in ("all_target", "last_target"):
+        entries: list[socket_attr.SocketEntry] = []
+        by_conn: dict[tuple[str, int, str, int], list[socket_attr.SocketEntry]] = {}
+        for i in range(n_flows):
+            uid = 10100 if (mode == "all_target" or i == n_flows - 1) else 10200
+            ent = socket_attr.SocketEntry(
+                proto="tcp", local_ip="10.0.0.5", local_port=40000 + i,
+                remote_ip=hot_rip, remote_port=443, state="established",
+                uid=uid, process="app.example.test" if uid == 10100 else "other.example.test",
+                pid=111 if uid == 10100 else 222, first_ts=9.0, last_ts=12.0,
+            )
+            entries.append(ent)
+            by_conn[("tcp", 40000 + i, hot_rip, 443)] = [ent]
+        tbl_hot = socket_attr.UidSockets(
+            entries=entries, by_remote={(hot_rip, 443): entries}, by_conn=by_conn, target_uid=10100,
+        )
+        t0 = time.perf_counter()
+        q_hot = capture._build_capture_quality(
+            hot_summary, [hot_mitm], hot_attr, channel_ready=True, snapshot_table=tbl_hot,
+            labeled_sources=(("floor", hot_summary),), source_attrs={"floor": hot_attr},
+        )
+        elapsed = time.perf_counter() - t0
+        assert q_hot["bidirectional_mitm_attributed_count"] == 1, mode
+        assert q_hot["dynamic_status"] == "complete", mode
+        assert elapsed < 0.5, f"{mode} took {elapsed:.3f}s"
