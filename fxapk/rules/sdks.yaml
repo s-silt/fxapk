@@ -486,3 +486,92 @@ sdks:
       - "腾讯位置服务账号实名信息（Key 注册主体）"
       - "定位 / 地图调用记录"
     note: "腾讯位置服务 / 地图 SDK；Key 注册主体可调。"
+
+  # ======================================================================
+  # 实时音视频 / RTC（rtc）—— 房间连接与屏幕共享通信实名调证点
+  # ======================================================================
+  - name: "声网 RTC (Agora RTC)"
+    vendor: "上海兆言网络科技有限公司（声网 Agora）"
+    category: "rtc"
+    dex_prefixes:
+      - "io.agora.rtc"
+      - "io.agora.rtc2"
+      - "io.agora.rtm"
+    so_names:
+      - "libagora-rtc-sdk"
+      - "libagora_rtc_sdk"
+      - "libagora-core"
+    evidence_to_obtain:
+      - "声网开发者账号实名认证信息（企业/个人 KYC）与支付账单"
+      - "AppID 注册主体及涉案时间窗房间/频道连接来源 IP 日志"
+    note: "声网 Agora 实时音视频 SDK；AppID 关联开户实名与房间连接日志。"
+
+  - name: "腾讯云实时音视频 (Tencent TRTC)"
+    vendor: "深圳市腾讯计算机系统有限公司（腾讯云实时音视频 TRTC）"
+    category: "rtc"
+    dex_prefixes:
+      - "com.tencent.trtc"
+      - "com.tencent.liteav.trtc"
+    so_names:
+      - "libliteavsdk"
+      - "libtrtc"
+    evidence_to_obtain:
+      - "腾讯云账号实名认证信息（企业/个人 KYC）与支付账单"
+      - "SDKAppID 注册主体及涉案时间窗 TRTC 房间连接来源 IP 日志"
+    note: "腾讯云实时音视频 TRTC SDK；SDKAppID 关联开户实名与通话日志。"
+
+  - name: "即构音视频 (ZEGO Express RTC)"
+    vendor: "深圳市即构科技有限公司（ZEGO 即构）"
+    category: "rtc"
+    dex_prefixes:
+      - "im.zego.zegoexpress"
+      - "im.zego.zim"
+      - "com.zego.zegoliveroom"
+    so_names:
+      - "libZegoExpressEngine"
+      - "libzegoavkit"
+    evidence_to_obtain:
+      - "即构开发者账号实名认证信息（企业/个人 KYC）与支付账单"
+      - "AppID/AppSign 注册主体及涉案时间窗房间连接来源 IP 日志"
+    note: "ZEGO 即构实时音视频 SDK；AppID/AppSign 关联开发者实名与房间日志。"
+
+  - name: "网易云信音视频 (NetEase NERTC)"
+    vendor: "杭州网易质云科技有限公司（网易云信）"
+    category: "rtc"
+    dex_prefixes:
+      - "com.netease.lava.nertc"
+      - "com.netease.yunxin.nertc"
+    so_names:
+      - "libnertc_sdk"
+      - "libne_nertc"
+    evidence_to_obtain:
+      - "网易云信账号实名认证信息（企业/个人 KYC）与支付账单"
+      - "AppKey 绑定主体及涉案时间窗 NERTC 房间连接来源 IP 日志"
+    note: "网易云信 NERTC 实时音视频 SDK；AppKey 关联注册主体与音视频连接日志。"
+
+  - name: "火山引擎音视频 (VolcEngine RTC)"
+    vendor: "北京火山引擎科技有限公司（火山引擎 RTC）"
+    category: "rtc"
+    dex_prefixes:
+      - "com.ss.bytertc"
+      - "com.volcengine.rtc"
+    so_names:
+      - "libVolcEngineRTC"
+      - "libbyteplusaudio"
+    evidence_to_obtain:
+      - "火山引擎账号实名认证信息（企业/个人 KYC）与支付账单"
+      - "AppID 绑定主体及涉案时间窗 RTC 房间连接来源 IP 日志"
+    note: "火山引擎 RTC 实时音视频 SDK；AppID 关联开户主体与房间连接日志。"
+
+  - name: "LiveKit RTC (LiveKit)"
+    vendor: "LiveKit 服务运营方 / 自托管信令服务器归属云厂商或 IDC"
+    category: "rtc"
+    dex_prefixes:
+      - "io.livekit.android"
+      - "io.livekit"
+    so_names:
+      - "liblkjingle_peerconnection_so"
+    evidence_to_obtain:
+      - "LiveKit Cloud 项目实名与账单或自托管信令服务器云租户 KYC 信息"
+      - "涉案时间窗内房间连接与客户端来源 IP 日志"
+    note: "LiveKit 实时音视频 SDK；可结合信令服务器地址与 API Key 溯源。"

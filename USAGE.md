@@ -112,6 +112,8 @@
 
 受保护 Android 云/SaaS 凭据（精确上下文键名）仅做离线提取、不联网验密，本地 `report.json` 与 `letters` 保留原始凭据并路由至对应云厂商企业受文主体；默认 `digest` 与只读 MCP 投影仍固定脱敏为 `provider:key=[REDACTED]` / `key=[REDACTED]`。
 
+跨平台 WebRTC 屏幕共享与商业 RTC 调证分析（`rtc_screen_share`，覆盖 APK 与 `analyze-web` HTML/JS/HAR）同样遵循本地原值留存与默认脱敏分离：商业 RTC 配置键（`provider:key=value`，`CONFIG_KEY`）与硬编码 TURN 中继凭据（`webrtc_turn:<host>=<user>:<pass>`，`BACKEND_CREDENTIAL`）在本地 `report.json`、HTML、CSV、`letters` 与 `digest --no-redact` 中原样保留并路由至对应境内法律主体；默认 `digest` 将 TURN 凭据遮蔽为 `webrtc_turn:<host>=[REDACTED]`、将 ZEGO `app_sign` 遮蔽为 `zego:app_sign=[REDACTED]`，`meta.rtc_screen_share` 仅投影无密文计数摘要。
+
 以下出口原样输出高敏值，须单独审核：`jsonl`、`diff`、`lead show/restore/replay`、`corpus events/ls/seen/shared-config/shared-native/shared-build-env/link-candidates`、`probe-leads`、`pcap-leads`、`export` CSV、HTML/PDF、文书、corpus 存证、`case_correlation.json` 与 `report.json`。`corpus link-discover/link-explain/link-groups` 默认 `--evidence-values omit`，显式 `--evidence-values raw` 恢复原值；`link-labels-validate/link-evaluate/link-readiness/link-train` 只输出聚合结果。归档还可能包含源目录路径；压缩不脱敏，也不授权向第三方传输。
 
 ## 证据归档

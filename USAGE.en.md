@@ -111,6 +111,8 @@ Use `--report-details` to include the fields below. Without it, the top-level ke
 
 Protected Android cloud exact-key credentials are extracted offline without credential verification; local `report.json` and `letters` retain raw values with corporate provider routing, while default `digest` and read-only MCP views always redact them to `provider:key=[REDACTED]` / `key=[REDACTED]`.
 
+Cross-platform WebRTC screen-share and commercial RTC evidence extraction (`rtc_screen_share`, covering APKs and `analyze-web` HTML/JS/HAR bundles) follows the same boundary: commercial RTC keys (`provider:key=value`, `CONFIG_KEY`) and hardcoded TURN relay credentials (`webrtc_turn:<host>=<user>:<pass>`, `BACKEND_CREDENTIAL`) remain raw in local `report.json`, HTML, CSV, `letters`, and `digest --no-redact` with corporate legal-entity routing, while default `digest` masks TURN credentials to `webrtc_turn:<host>=[REDACTED]` and ZEGO `app_sign` to `zego:app_sign=[REDACTED]` and projects only secret-free counts in `rtc_screen_share`.
+
 These outputs preserve sensitive values and need separate review: `jsonl`, `diff`, `lead show/restore/replay`, `corpus events/ls/seen/shared-config/shared-native/shared-build-env/link-candidates`, `probe-leads`, `pcap-leads`, `export` CSV, HTML/PDF, letters, corpus records, `case_correlation.json` and `report.json`. `corpus link-discover/link-explain/link-groups` default to `--evidence-values omit`; explicit `--evidence-values raw` restores values. `link-labels-validate/link-evaluate/link-readiness/link-train` emit aggregates only. Archives can also contain source-directory paths; compression neither redacts them nor authorizes third-party transmission.
 
 ## Evidence archives

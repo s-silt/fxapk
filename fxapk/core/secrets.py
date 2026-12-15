@@ -201,6 +201,8 @@ _DIGEST_SECRET_TOKENS: tuple[str, ...] = (
     "SECRET",
     "APPKEY",
     "APP_SECRET",
+    "APP_SIGN",
+    "APPSIGN",
     "PRIVATE",
     "KEY",
     "TOKEN",

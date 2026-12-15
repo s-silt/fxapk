@@ -1,0 +1,377 @@
+# 商业实时音视频（RTC）调证规则、公共 STUN 噪音名单与屏幕共享远控特征库。
+#
+# 由 fxapk.analyzers.rtc_screen_share 通过 registry.load_rules("rtc_providers") 读取。
+# 本地报告与调证文书保留原始 provider:key=value 与 TURN 凭据；仅 digest 默认脱敏。
+
+schema_version: 1
+
+providers:
+  - id: agora
+    name: "声网 Agora RTC"
+    where_to_request: "上海兆言网络科技有限公司（声网 Agora）"
+    evidence_to_obtain:
+      - "向上海兆言网络科技有限公司（声网 Agora）调取该 AppID 所属开发者账号的开户企业/个人实名认证（KYC）信息与注册时间"
+      - "调取该账号绑定的实名手机号、邮箱、支付结算账户及涉案周期充值/消费账单记录"
+      - "调取涉案时间窗内该 AppID 对应的频道/房间创建记录、音视频及屏幕共享会话成员连接与来源 IP 日志"
+      - "调取该账号名下关联项目配置、回调地址及其他 AppID 清单"
+    context_markers:
+      - "io.agora.rtc"
+      - "io.agora.rtc2"
+      - "io.agora.rtm"
+      - "RtcEngine"
+      - "AgoraRTC"
+      - "agora-rtc-sdk"
+      - "agora_app_id"
+      - "agoraAppId"
+      - "AGORA_APP_ID"
+      - "libagora-rtc-sdk"
+      - "libagora_rtc_sdk"
+    keys:
+      - key: app_id
+        explicit_kv_names:
+          - agora_app_id
+          - agoraAppId
+          - agora_appid
+          - AGORA_APP_ID
+          - AGORA_APPID
+        kv_names:
+          - agora_app_id
+          - agoraAppId
+          - agora_appid
+          - AGORA_APP_ID
+          - AGORA_APPID
+          - appId
+          - app_id
+        value_regex: "^[0-9a-fA-F]{32}$"
+        require_context: true
+        reject_md5_like: true
+
+  - id: trtc
+    name: "腾讯云实时音视频 TRTC"
+    where_to_request: "深圳市腾讯计算机系统有限公司（腾讯云实时音视频 TRTC）"
+    evidence_to_obtain:
+      - "向深圳市腾讯计算机系统有限公司（腾讯云实时音视频 TRTC）调取该 SDKAppID 所属账号的开户企业/个人实名认证（KYC）信息与注册时间"
+      - "调取该账号绑定的实名手机号、邮箱、微信支付/银行卡等支付结算账户及涉案周期账单记录"
+      - "调取涉案时间窗内该 SDKAppID 对应的 TRTC 房间创建、通话/屏幕共享连接记录与客户端来源 IP 日志"
+      - "调取该账号名下关联云资源、回调配置及其他 SDKAppID 清单"
+    context_markers:
+      - "com.tencent.trtc"
+      - "TRTCCloud"
+      - "com.tencent.liteav.trtc"
+      - "trtc-js-sdk"
+      - "TRTC.createClient"
+      - "trtc_sdk_app_id"
+      - "trtcSdkAppId"
+      - "TRTC_SDK_APP_ID"
+      - "libliteavsdk"
+    keys:
+      - key: sdk_app_id
+        explicit_kv_names:
+          - trtc_sdk_app_id
+          - trtcSdkAppId
+          - TRTC_SDK_APP_ID
+          - trtc_app_id
+          - trtcAppId
+          - tencent_trtc_appid
+        kv_names:
+          - trtc_sdk_app_id
+          - trtcSdkAppId
+          - TRTC_SDK_APP_ID
+          - trtc_app_id
+          - trtcAppId
+          - tencent_trtc_appid
+          - sdkAppId
+          - SDKAppID
+          - sdk_app_id
+        value_regex: "^(?:1400|1600)\\d{6}$"
+        explicit_value_regex: "^[1-9]\\d{8,9}$"
+        bare_regex: "(?<!\\d)(?:1400|1600)\\d{6}(?!\\d)"
+        require_context: true
+
+  - id: zego
+    name: "即构 ZEGO Express RTC"
+    where_to_request: "深圳市即构科技有限公司（ZEGO 即构）"
+    evidence_to_obtain:
+      - "向深圳市即构科技有限公司（ZEGO 即构）调取该 AppID/AppSign 所属开发者账号的开户企业/个人实名认证（KYC）信息与注册时间"
+      - "调取该账号绑定的实名手机号、邮箱、支付结算账户及涉案周期充值/消费账单记录"
+      - "调取涉案时间窗内该 AppID 对应的音视频房间、屏幕共享推拉流及客户端连接来源 IP 日志"
+      - "调取该账号名下关联应用配置、回调地址及其他 AppID 清单"
+    context_markers:
+      - "im.zego.zegoexpress"
+      - "ZegoExpressEngine"
+      - "ZegoEngineProfile"
+      - "zego-express-engine"
+      - "zego_app_id"
+      - "zegoAppId"
+      - "zego_app_sign"
+      - "zegoAppSign"
+      - "libZegoExpressEngine"
+    keys:
+      - key: app_id
+        explicit_kv_names:
+          - zego_app_id
+          - zegoAppId
+          - ZEGO_APP_ID
+          - zego_appid
+        kv_names:
+          - zego_app_id
+          - zegoAppId
+          - ZEGO_APP_ID
+          - zego_appid
+          - appID
+          - appId
+          - app_id
+        value_regex: "^[1-9]\\d{7,11}$"
+        require_context: true
+      - key: app_sign
+        explicit_kv_names:
+          - zego_app_sign
+          - zegoAppSign
+          - ZEGO_APP_SIGN
+        kv_names:
+          - zego_app_sign
+          - zegoAppSign
+          - ZEGO_APP_SIGN
+          - appSign
+          - app_sign
+        value_regex: "^[0-9a-fA-F]{64}$"
+        require_context: true
+        reject_md5_like: true
+        sensitive: true
+
+  - id: rongcloud_rtc
+    name: "融云 RTC"
+    where_to_request: "北京云中融信网络科技有限公司（融云）"
+    evidence_to_obtain:
+      - "向北京云中融信网络科技有限公司（融云）调取该 AppKey 所属开发者账号的开户企业/个人实名认证（KYC）信息与注册时间"
+      - "调取该账号绑定的实名手机号、邮箱、支付结算账户及涉案周期账单记录"
+      - "调取涉案时间窗内该 AppKey 对应的 RTC 房间会话、屏幕共享连接及客户端来源 IP 日志"
+      - "调取该账号名下关联应用实例、回调配置及 Token 签发记录"
+    context_markers:
+      - "cn.rongcloud.rtc"
+      - "RCRTCEngine"
+      - "@rongcloud/plugin-rtc"
+      - "rongcloud_rtc"
+      - "rongcloud_app_key"
+      - "rong_app_key"
+      - "rongAppKey"
+      - "RONG_APP_KEY"
+      - "librongrtc"
+    keys:
+      - key: app_key
+        explicit_kv_names:
+          - rongcloud_app_key
+          - rong_app_key
+          - rongAppKey
+          - RONG_APP_KEY
+          - RONG_CLOUD_APP_KEY
+          - rc_app_key
+        kv_names:
+          - rongcloud_app_key
+          - rong_app_key
+          - rongAppKey
+          - RONG_APP_KEY
+          - RONG_CLOUD_APP_KEY
+          - rc_app_key
+        value_regex: "^[A-Za-z0-9]{10,32}$"
+        require_context: true
+
+  - id: netease_nertc
+    name: "网易云信 NERTC"
+    where_to_request: "杭州网易质云科技有限公司（网易云信）"
+    evidence_to_obtain:
+      - "向杭州网易质云科技有限公司（网易云信）调取该 AppKey 所属账号的开户企业/个人实名认证（KYC）信息与注册时间"
+      - "调取该账号绑定的实名手机号、邮箱、支付结算账户及涉案周期账单记录"
+      - "调取涉案时间窗内该 AppKey 对应的 NERTC 房间通话、屏幕共享会话及客户端来源 IP 日志"
+      - "调取该账号名下关联应用配置与回调地址清单"
+    context_markers:
+      - "com.netease.lava.nertc"
+      - "com.netease.yunxin.nertc"
+      - "NERtcEx"
+      - "nertc-web-sdk"
+      - "nertc_app_key"
+      - "nertcAppKey"
+      - "NERTC_APP_KEY"
+      - "libnertc_sdk"
+    keys:
+      - key: app_key
+        explicit_kv_names:
+          - nertc_app_key
+          - nertcAppKey
+          - NERTC_APP_KEY
+          - yunxin_app_key
+          - com.netease.nim.appKey
+        kv_names:
+          - nertc_app_key
+          - nertcAppKey
+          - NERTC_APP_KEY
+          - yunxin_app_key
+          - com.netease.nim.appKey
+          - appKey
+          - app_key
+        value_regex: "^[0-9a-fA-F]{32}$"
+        require_context: true
+        reject_md5_like: true
+
+  - id: volc_rtc
+    name: "火山引擎 RTC"
+    where_to_request: "北京火山引擎科技有限公司（火山引擎 RTC）"
+    evidence_to_obtain:
+      - "向北京火山引擎科技有限公司（火山引擎 RTC）调取该 AppID 所属账号的开户企业/个人实名认证（KYC）信息与注册时间"
+      - "调取该账号绑定的实名手机号、邮箱、支付结算账户及涉案周期账单记录"
+      - "调取涉案时间窗内该 AppID 对应的 RTC 房间创建、屏幕共享会话及客户端来源 IP 日志"
+      - "调取该账号名下关联应用配置、回调地址及其他 RTC 项目清单"
+    context_markers:
+      - "com.ss.bytertc"
+      - "com.volcengine.rtc"
+      - "ByteRTC"
+      - "VERTC"
+      - "RTCEngine"
+      - "volc_rtc"
+      - "volc_app_id"
+      - "bytertc_app_id"
+      - "libVolcEngineRTC"
+    keys:
+      - key: app_id
+        explicit_kv_names:
+          - volc_rtc_app_id
+          - volc_app_id
+          - volcAppId
+          - bytertc_app_id
+          - BYTE_RTC_APP_ID
+        kv_names:
+          - volc_rtc_app_id
+          - volc_app_id
+          - volcAppId
+          - bytertc_app_id
+          - BYTE_RTC_APP_ID
+          - rtc_app_id
+          - appId
+          - app_id
+        value_regex: "^[0-9a-fA-F]{24}$"
+        explicit_value_regex: "^[A-Za-z0-9_-]{16,40}$"
+        require_context: true
+
+  - id: livekit
+    name: "LiveKit RTC"
+    where_to_request: "LiveKit 服务运营方 / 自托管信令服务器归属云厂商或 IDC"
+    evidence_to_obtain:
+      - "调取该 LiveKit API Key 或信令服务器所属云租户/项目账号的实名认证（KYC）信息与注册时间"
+      - "调取账号绑定支付结算账户、账单记录及关联云主机/域名清单"
+      - "调取涉案时间窗内 LiveKit 房间连接、Token 签发及客户端来源 IP 日志"
+    context_markers:
+      - "io.livekit.android"
+      - "livekit-client"
+      - "LiveKitClient"
+      - "livekit_api_key"
+      - "livekit_url"
+      - "LIVEKIT_API_KEY"
+      - "LIVEKIT_URL"
+    keys:
+      - key: api_key
+        explicit_kv_names:
+          - livekit_api_key
+          - livekitApiKey
+          - LIVEKIT_API_KEY
+        kv_names:
+          - livekit_api_key
+          - livekitApiKey
+          - LIVEKIT_API_KEY
+        value_regex: "^API[A-Za-z0-9_-]{8,48}$"
+        require_context: false
+      - key: signaling_url
+        explicit_kv_names:
+          - livekit_url
+          - livekitUrl
+          - LIVEKIT_URL
+          - livekit_ws_url
+        kv_names:
+          - livekit_url
+          - livekitUrl
+          - LIVEKIT_URL
+          - livekit_ws_url
+        value_regex: "^wss?://[^\\s\"'<>]{4,256}$"
+        require_context: false
+
+public_stun_hosts:
+  - "stun.l.google.com"           # leak-scan: allow Google 公共 STUN 噪音过滤名单
+  - "stun1.l.google.com"          # leak-scan: allow Google 公共 STUN 噪音过滤名单
+  - "stun2.l.google.com"          # leak-scan: allow Google 公共 STUN 噪音过滤名单
+  - "stun3.l.google.com"          # leak-scan: allow Google 公共 STUN 噪音过滤名单
+  - "stun4.l.google.com"          # leak-scan: allow Google 公共 STUN 噪音过滤名单
+  - "stun.cloudflare.com"         # leak-scan: allow Cloudflare 公共 STUN 噪音过滤名单
+  - "stun.services.mozilla.com"   # leak-scan: allow Mozilla 公共 STUN 噪音过滤名单
+  - "stun.twilio.com"             # leak-scan: allow Twilio 公共 STUN 噪音过滤名单
+  - "global.stun.twilio.com"      # leak-scan: allow Twilio 公共 STUN 噪音过滤名单
+  - "stun.ekiga.net"              # leak-scan: allow Ekiga 公共 STUN 噪音过滤名单
+  - "stun.stunprotocol.org"       # leak-scan: allow StunProtocol 公共 STUN 噪音过滤名单
+  - "stun.nextcloud.com"          # leak-scan: allow Nextcloud 公共 STUN 噪音过滤名单
+  - "stun.miwifi.com"             # leak-scan: allow MiWiFi 公共 STUN 噪音过滤名单
+  - "stun.qq.com"                 # leak-scan: allow QQ 公共 STUN 噪音过滤名单
+
+public_stun_suffixes:
+  - ".l.google.com"               # leak-scan: allow Google 公共 STUN 子域噪音过滤
+  - ".stun.twilio.com"            # leak-scan: allow Twilio 公共 STUN 子域噪音过滤
+
+webrtc_markers:
+  - "RTCPeerConnection"
+  - "org.webrtc.PeerConnection"
+  - "createPeerConnection"
+  - "iceServers"
+
+screen_capture_markers:
+  android:
+    - "MediaProjectionManager"
+    - "createScreenCaptureIntent"
+    - "getMediaProjection"
+    - "FOREGROUND_SERVICE_MEDIA_PROJECTION"
+    - "mediaProjection"
+  web:
+    - "getDisplayMedia"
+    - "desktopCapture"
+    - "chooseDesktopMedia"
+
+wireless_debug_cues:
+  direct_phrases:
+    - "使用配对码配对设备"
+    - "无线调试配对码"
+    - "开启无线调试"
+  debug_terms:
+    - "无线调试"
+    - "adb_wifi_enabled"
+    - "无线ADB"
+    - "无线adb"
+    - "ACTION_APPLICATION_DEVELOPMENT_SETTINGS"
+  pairing_terms:
+    - "配对码"
+    - "配对端口"
+    - "WLAN配对"
+    - "WLAN 配对"
+    - "pairing_code"
+    - "pairingCode"
+
+remote_takeover_cues:
+  - "开启屏幕共享"
+  - "打开屏幕共享"
+  - "共享您的屏幕"
+  - "远程操控手机"
+  - "远程协助控制"
+  - "投屏控制"
+  - "黑屏遮罩"
+  - "关闭纯净模式"
+  - "允许受限制的设置"
+  - "打开手机银行"
+  - "打开支付宝"
+  - "打开微信支付"
+  - "输入支付密码"
+  - "输入取款密码"
+  - "退出安全模式"
+  - "会议号远程协助"
+  - "客服远程指导"
+
+turn_relay:
+  where_to_request: "TURN 中继服务器所属云厂商 / IDC（结合本报告端点归属核实后发函）"
+  evidence_to_obtain:
+    - "该 TURN 中继服务器 IP/域名对应的云租户实名认证（KYC）主体信息与开户时间"
+    - "服务器绑定支付结算账户、账单记录及同账号下关联云资源清单"
+    - "涉案时间窗内 TURN 中继连接、转发会话及客户端来源 IP 日志"
