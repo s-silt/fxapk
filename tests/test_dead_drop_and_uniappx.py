@@ -1509,3 +1509,148 @@ def test_codex_r4_admission_doh_tc_escapes_html_txt_owner_and_uniapp_bounds() ->
     assert bulk_res.meta["uniapp_coverage"]["items_omitted"] >= 1
     assert bulk_res.meta.get("uniapp_items_truncated", 0) >= 1
     assert elapsed < 3.0, f"expected bounded scan < 3s, got {elapsed:.2f}s"
+
+
+def test_codex_r5_chrome_url_scrub_nested_doh_unquoted_escapes_code_frontier_and_bounds() -> None:
+    import tracemalloc
+
+    from fxapk.analyzers.uniapp import _iter_dex_url_candidates
+    from fxapk.config.models import DecodeBudget
+    from fxapk.core.leads import apply_repack_quarantine
+    from fxapk.core.models import Endpoint, Evidence, Lead
+
+    # 2) Chrome URL query param containing Base64 JSON is scrubbed before encoded extraction
+    fake_b64 = base64.b64encode(json.dumps({"domains": ["decoy.example.test"]}).encode()).decode()
+    html_chrome_q = (
+        f"<html><body><article><p>https://telegra.ph/view?r={fake_b64}</p>"  # leak-scan: allow synthetic Telegraph nested-block fixture
+        "<p>https://real-backend.example.test/v1</p></article></body></html>"
+    ).encode("utf-8")
+    r_cq = decode_config_blob(html_chrome_q)
+    assert r_cq.decoded is True
+    assert r_cq.domains == ("real-backend.example.test",)
+
+    # 5) Nested DNS JSON envelope inside TXT is rejected as doh_nested_envelope (never parsed as config)
+    nested_nx = json.dumps(
+        {
+            "Status": 3,
+            "Question": [{"name": "inner.example.test.", "type": 16}],
+            "Answer": [{"name": "leak.example.test.", "type": 16, "data": '"bad.example.test"'}],
+        }
+    ).encode("utf-8")
+    nested_b64 = base64.b64encode(nested_nx).decode()
+    outer_doh = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "outer.example.test.", "type": 16}],
+            "Answer": [{"name": "outer.example.test.", "type": 16, "data": f'"{nested_b64}"'}],
+        }
+    ).encode("utf-8")
+    r_nest = decode_config_blob(outer_doh)
+    assert r_nest.decoded is False
+    assert r_nest.domains == ()
+    assert r_nest.rejection_reason == "doh_nested_envelope"
+
+    # 6) Unquoted DNS TXT decodes valid RFC 1035 escapes and rejects malformed escapes / stray quotes
+    unq_ok = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "u.example.test.", "type": 16}],
+            "Answer": [{"name": "u.example.test.", "type": 16, "data": r"relay\046example.test"}],
+        }
+    ).encode("utf-8")
+    r_uok = decode_config_blob(unq_ok)
+    assert r_uok.decoded is True
+    assert r_uok.domains == ("relay.example.test",)
+
+    for bad_unq in (r"relay\12.example.test", r"relay\9a.example.test", r"relay\256.example.test", "relay\\", 'relay"bad'):
+        unq_bad = json.dumps(
+            {
+                "Status": 0,
+                "Question": [{"name": "u.example.test.", "type": 16}],
+                "Answer": [{"name": "u.example.test.", "type": 16, "data": bad_unq}],
+            }
+        ).encode("utf-8")
+        r_ub = decode_config_blob(unq_bad)
+        assert r_ub.decoded is False
+        assert r_ub.domains == ()
+        assert r_ub.rejection_reason == "doh_invalid_txt"
+
+    # 7) Inline <code> inside <p> joins prose; sibling <code> elements keep boundaries
+    cases = [
+        (b"<html><body><article><p>https://api.<code>example.test</code></p></article></body></html>", ("api.example.test",)),
+        (b"<html><body><article><p><code>api</code>.example.test</p></article></body></html>", ("api.example.test",)),
+        (b"<html><body><article><code>foo.example.test</code><code>bar.example.test</code></article></body></html>", ("bar.example.test", "foo.example.test")),
+        (b"<html><body><article><p><code>foo.example.test</code><code>bar.example.test</code></p></article></body></html>", ("bar.example.test", "foo.example.test")),
+    ]
+    for blob, expected_domains in cases:
+        res_c = decode_config_blob(blob)
+        assert res_c.decoded is True
+        assert res_c.domains == expected_domains
+
+    # 10) deferred_plain counts against DecodeBudget.max_frontier
+    enc_empty = base64.b64encode(b'{"build":1}').decode()
+    html1 = f"<html><body><article><p>{enc_empty}</p><p>https://p1.example.test/a</p></article></body></html>"
+    html2 = f"<html><body><article><p>{enc_empty}</p><p>https://p2.example.test/b</p></article></body></html>"
+    doh_two = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "f.example.test.", "type": 16}],
+            "Answer": [
+                {"name": "f.example.test.", "type": 16, "data": json.dumps(html1)},
+                {"name": "f.example.test.", "type": 16, "data": json.dumps(html2)},
+            ],
+        }
+    ).encode("utf-8")
+    r_fr = decode_config_blob(doh_two, budget=DecodeBudget(max_frontier=3))
+    assert r_fr.decoded is False
+    assert r_fr.rejection_reason == "budget_exhausted"
+
+    # 8) Lazy UniApp URL splitting allocates O(1) for first item & bounds 150k invalid tokens
+    huge_invalid = ",".join(f"http://bad{i}:99999" for i in range(150_000))
+    tracemalloc.start()
+    try:
+        first = next(_iter_dex_url_candidates(huge_invalid))
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert first == "http://bad0:99999"
+    assert peak < 1_000_000, f"expected lazy O(1) split, peak={peak}"
+
+    t0 = time.monotonic()
+    inv_res = UniAppAnalyzer().analyze(_TrackingApkCtx(dex_strings=["Lio/dcloud/uniapp/App;", huge_invalid]))
+    assert time.monotonic() - t0 < 2.0
+    assert inv_res.meta.get("uniapp_budget_exhausted") is True
+    assert inv_res.meta["uniapp_coverage"]["items_omitted"] >= 1
+
+    # 9) apply_repack_quarantine indexes normalized URLs once (256 leads x 2,000 URL endpoints is fast)
+    q_meta = {
+        "repack_identity": {
+            "verdict": "repack_suspected",
+            "host_package": "com.legitvendor.wallet",
+            "isolated_package_prefix_candidates": ["org.implant.loader"],
+        }
+    }
+    rc_leads = [
+        Lead(
+            category=LeadCategory.REMOTE_CONFIG,
+            value=f"https://cfg{i}.example.test/raw/main/cfg.json",
+            where_to_request="Provider",
+            evidence_to_obtain=["KYC"],
+            confidence=Confidence.HIGH,
+            advice=ADVICE_INVESTIGATE,
+            source_refs=[Evidence(source="dex", location=f"dex-string[{i}]", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+        for i in range(256)
+    ]
+    url_eps = [
+        Endpoint(
+            kind="url",
+            value=f"https://other{i}.example.test/path/{i}",
+            evidences=[Evidence(source="dex", location=f"dex-string[{i}]", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+        for i in range(2000)
+    ]
+    t1 = time.monotonic()
+    q_vals = apply_repack_quarantine(rc_leads, q_meta, url_eps)
+    assert time.monotonic() - t1 < 1.0
+    assert len(q_vals) == 256

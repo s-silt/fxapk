@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import (BINARY_RESOURCE_SUFFIXES, EndpointCollector, app_so_paths, as_str_list, collect_dex_strings, collect_so_basenames, compile_rule_regex, sample_so_bytes, snippet_around, str_or_empty, truncate)
-from fxapk.analyzers._rtc_helpers import (ADB_PAIR_RE, AGORA_CALL_RE, ENV_EXTS, ICE_BUILDER_RE, ICE_FIELD_RE, ICE_OBJ_RE, ICE_SCHEMES, ICE_URI_RE, MAX_EVIDENCE_REFS, MAX_ICE_HOSTS, MAX_TURN_CREDS, MD5_HINT_RE, TURN_SCHEMES, XML_STR_RE, ZEGO_CALL_RE, has_ice_uri_context, has_local_ctx, has_unrelated_key_prefix, is_loopback_host, is_non_routable_host, iter_ice_uris, parse_ice_host, parse_port, resolve_meta_value, turn_pair, url_port_str, valid_hex)
+from fxapk.analyzers._rtc_helpers import (ADB_PAIR_RE, AGORA_CALL_RE, ICE_BUILDER_RE, ICE_FIELD_RE, ICE_OBJ_RE, ICE_SCHEMES, ICE_URI_RE, MAX_EVIDENCE_REFS, MAX_ICE_HOSTS, MAX_TURN_CREDS, MD5_HINT_RE, TURN_SCHEMES, XML_STR_RE, ZEGO_CALL_RE, cfg_fmt, has_extra_turn_host, has_ice_uri_context, has_local_ctx, has_unrelated_key_prefix, is_loopback_host, is_non_routable_host, iter_ice_uris, parse_ice_host, parse_port, resolve_meta_value, turn_pair, url_port_str, valid_hex)
 from fxapk.core import infra
 from fxapk.core.arsc_strings import extract_resource_strings
 from fxapk.core.models import (ADVICE_INVESTIGATE, ADVICE_REVIEW, AnalyzerResult, Confidence, Evidence, EvidenceScope, Finding, Lead, LeadCategory, Severity, endpoint_value_matches_kind)
@@ -211,7 +211,7 @@ def _scan_text(st: _State, text: str, src: str, loc: str) -> None:
                 if (um := ICE_URI_RE.search(uri)) and has_ice_uri_context(uri, um, src, loc) and u and c and (ph := parse_ice_host(um.group("host"))) and ph[0] in st.ice_hosts:
                     st.add_turn_cred(ph[0], u, c, _ev(src, loc, bm.group(0)))
                     cred_hosts.add(ph[0])
-        if len(turn_hosts) == 1 and not turn_omitted and not (turn_hosts & cred_hosts) and all(pair := turn_pair(text, prefixed=True, allow_unquoted=(low_loc := loc.lower()).endswith(ENV_EXTS), strip_comments=not low_loc.endswith(".properties"))):
+        if len(turn_hosts) == 1 and not turn_omitted and not (turn_hosts & cred_hosts) and not has_extra_turn_host(text, turn_hosts) and all(pair := turn_pair(text, prefixed=True, fmt=cfg_fmt(loc))):
             st.add_turn_cred(next(iter(turn_hosts)), *pair, _ev(src, loc, text[:_SNIP]))
     if (kv_re := st.rules["kv_re"]) is not None and ("=" in text or ":" in text) and any(k in low for k in st.rules["kv_lookup"]):
         for m in kv_re.finditer(text):

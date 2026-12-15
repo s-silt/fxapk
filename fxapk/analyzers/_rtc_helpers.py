@@ -9,8 +9,8 @@ from urllib.parse import urlsplit
 
 MAX_ICE_HOSTS, MAX_TURN_CREDS, MAX_EVIDENCE_REFS, LOCAL_WIN = 256, 256, 8, 512
 ICE_SCHEMES, TURN_SCHEMES = frozenset({"stun", "stuns", "turn", "turns"}), frozenset({"turn", "turns"})
-ENV_EXTS, _YAML_EXTS = (".env", ".properties", ".ini", ".cfg", ".conf"), (".yaml", ".yml")
-_STRUCTURED_EXTS, _SCAN_EXTS = (".xml", *_YAML_EXTS, *ENV_EXTS), (".xml", ".txt", *_YAML_EXTS, *ENV_EXTS)
+ENV_EXTS, YAML_EXTS = (".env", ".properties", ".ini", ".cfg", ".conf"), (".yaml", ".yml")
+_STRUCTURED_EXTS, _SCAN_EXTS = (".xml", *YAML_EXTS, *ENV_EXTS), (".xml", ".txt", *YAML_EXTS, *ENV_EXTS)
 _ICE_STRICT_HINT_RE = re.compile(r"""(?i)["'`](?:stuns?|turns?):|(?:stuns?|turns?)://""")
 BAD_HEX = ("0123456789", "abcdef012", "123456789", "deadbeef", "cafebabe", "feedface", "baadf00d")
 _TURN_KEYS = r"username|credential|password|turn_username|turnUsername|turn_credential|turnCredential|turn_password|turnPassword"
@@ -22,9 +22,15 @@ ICE_URI_RE = re.compile(
 )
 ICE_OBJ_RE = re.compile(r"\{[^{}]{8,1024}\}")
 ICE_FIELD_RE = re.compile(rf"""(?i)(?<![A-Za-z0-9_])["']?(?P<k>{_TURN_KEYS})["']?\s*[:=]\s*(?P<q>["'`])(?P<v>[^"'`\r\n]{{1,128}})(?P=q)(?=\s*(?:[,}}\r\n;]|$))""")
-_ENV_FIELD_RE = re.compile(rf"""(?im)^[ \t]*(?:export[ \t]+)?(?P<k>{_TURN_KEYS})[ \t]*[:=][ \t]*(?:(?P<q>["'`])(?P<qv>[^"'`\r\n]{{1,128}})(?P=q)|(?P<uv>[^\s#"'`\r\n]{{1,128}}))[ \t]*(?:[#;][^\r\n]*)?\r?$""")
-_PROP_FIELD_RE = re.compile(rf"""(?im)^[ \t]*(?P<k>{_TURN_KEYS})[ \t]*[:=][ \t]*(?:(?P<q>["'`])(?P<qv>[^"'`\r\n]{{1,128}})(?P=q)|(?P<uv>[^\s"'`\r\n](?:[^"'`\r\n]{{0,126}}[^\s"'`\r\n])?))[ \t]*\r?$""")
-_ENV_DYN_RE = re.compile(r"\$|%[^%\s]+%")
+_ASSIGN_RE: dict[str, re.Pattern[str]] = {
+    "env": re.compile(rf"""(?im)^[ \t]*(?:export[ \t]+)?(?P<k>{_TURN_KEYS})[ \t]*[:=](?P<rhs>[^\r\n]*)"""),
+    "prop": re.compile(rf"""(?im)^[ \t]*(?P<k>{_TURN_KEYS})(?:[ \t]*[:=]|[ \t]+|[ \t]*(?=\r?$))(?P<rhs>[^\r\n]*)"""),
+    "yaml": re.compile(rf"""(?im)^[ \t]*(?:-[ \t]+)?["']?(?P<k>{_TURN_KEYS})["']?[ \t]*:(?=[ \t]|$|\r)(?P<rhs>[^\r\n]*)"""),
+    "js": re.compile(rf"""(?i)(?<![A-Za-z0-9_])["']?(?P<k>{_TURN_KEYS})["']?[ \t]*(?<![=!<>])[:=](?![=>])[ \t]*(?P<rhs>(?:"[^"\r\n]*"|'[^'\r\n]*'|`[^`\r\n]*`)[^,}};\r\n]*|[^,}};\r\n]*)"""),
+}
+_QUOTED_RHS_RE = re.compile(r"""^(?:"(?P<dq>[^"\r\n]{1,128})"|'(?P<sq>[^'\r\n]{1,128})'|`(?P<bq>[^`\r\n]{1,128})`)(?P<tail>.*)$""")
+_ENV_BARE_RE, _ENV_DYN_RE = re.compile(r"""^([^\s#"'`]{1,128})(?:[ \t]*[#;].*)?$"""), re.compile(r"\$|%[^%\s]+%")
+_YAML_COMMENT_RE, _YAML_KEYWORDS = re.compile(r"[ \t]+#"), frozenset({"null", "~", "true", "false"})
 ICE_BUILDER_RE = re.compile(
     r"""(?i)IceServer(?:\.builder)?\s*\(\s*["'](?P<uri>turns?:[^"'\r\n]{4,256})["']"""
     r"""(?:[^;]{0,240}?setUsername\s*\(\s*["'](?P<u1>[^"'\r\n]{1,128})["']\s*\)"""
@@ -44,6 +50,7 @@ TS_KEY_HINT_RE = re.compile(r"""(?i)(?:created_?at|updated_?at|deleted_?at|times
 KEY_PREFIX_RE = re.compile(r"""(?<![A-Za-z0-9_])(?P<k>[A-Za-z0-9_][A-Za-z0-9_.-]{0,63})["'`]?\s*[:=]\s*["'`]?$""")
 _YAML_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*]?[ \t]*[A-Za-z0-9_.-]{1,64}[ \t]*:[ \t]*|-[ \t]+)$")
 _ENV_PREFIX_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]{1,64}[ \t]*[:=][ \t]*$")
+_PROP_PREFIX_RE = re.compile(r"^[ \t]*[A-Za-z0-9_.-]{1,64}(?:[ \t]*[:=][ \t]*|[ \t]+)$")
 _DNS_LABEL_RE, _TLD_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"), re.compile(r"^(?:[a-z]{2,24}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$")
 _PRIVATE_SUFFIXES, _LOOPBACK_HOSTS = (".localhost", ".local", ".lan", ".internal"), frozenset({"localhost", "localhost.localdomain", "::1"})
 
@@ -119,8 +126,10 @@ def has_ice_uri_context(text: str, match: re.Match[str], src: str, loc: str, bou
         return False
     if low_loc.endswith(".xml"):
         return text[max(0, start - 64) : start].rstrip().endswith(">") and text[end : min(n, end + 64)].lstrip().startswith("<")
-    if low_loc.endswith(_YAML_EXTS) and (end == n or text[end] in "\r\n \t#,"):
+    if low_loc.endswith(YAML_EXTS) and (end == n or text[end] in "\r\n \t#,"):
         return (lp := _line_prefix_bounded(text, start)) is not None and _YAML_PREFIX_RE.fullmatch(lp) is not None
+    if low_loc.endswith(".properties") and (end == n or text[end] in "\r\n \t"):
+        return (lp := _line_prefix_bounded(text, start)) is not None and _PROP_PREFIX_RE.fullmatch(lp) is not None
     if low_loc.endswith(ENV_EXTS) and (end == n or text[end] in "\r\n \t#;"):
         return (lp := _line_prefix_bounded(text, start)) is not None and _ENV_PREFIX_RE.fullmatch(lp) is not None
     return False
@@ -205,15 +214,62 @@ def resolve_meta_value(val_attr: str | None, res_attr: str | None, arsc: object)
     return raw
 
 
-def turn_pair(text: str, *, prefixed: bool = False, allow_unquoted: bool = False, strip_comments: bool = True) -> tuple[str, str]:
-    """Extract a literal TURN ``(username, credential)`` pair (last assignment wins; rejects dynamic values)."""
-    pat, fields = (_ENV_FIELD_RE if strip_comments else _PROP_FIELD_RE) if allow_unquoted else ICE_FIELD_RE, dict[str, str]()
-    for m in pat.finditer(text):
-        gd = m.groupdict()
-        qv, uv = gd.get("qv" if allow_unquoted else "v"), gd.get("uv")
-        val = (qv if qv is not None else (uv or "")).strip()
-        fields[m.group("k").lower()] = "" if ((uv is not None and _ENV_DYN_RE.search(val)) or "${" in val) else val
+def cfg_fmt(loc: str) -> str:
+    low = loc.lower()
+    if low.endswith(YAML_EXTS):
+        return "yaml"
+    return "prop" if low.endswith(".properties") else ("env" if low.endswith(ENV_EXTS) else "js")
+
+
+def has_extra_turn_host(text: str, admitted: set[str]) -> bool:
+    """Return True if any raw TURN URI match in ``text`` parses to a host outside ``admitted``."""
+    return any(
+        m.group("scheme").lower() in TURN_SCHEMES and (ph := parse_ice_host(m.group("host"))) and ph[0] not in admitted
+        for m in ICE_URI_RE.finditer(text)
+    )
+
+
+def _parse_literal_rhs(rhs: str, fmt: str) -> str:
+    s = rhs.strip(" \t\r\n")
+    if not s:
+        return ""
+    if s[0] in ("\"'" if fmt == "yaml" else "\"'`"):
+        if (m := _QUOTED_RHS_RE.fullmatch(s)) is None:
+            return ""
+        tail = m.group("tail")
+        if fmt in ("js", "prop") and tail.strip(" \t"):
+            return ""
+        if fmt == "env" and (ts := tail.strip(" \t")) and not ts.startswith(("#", ";")):
+            return ""
+        if fmt == "yaml" and tail.strip(" \t") and not (tail[0] in " \t" and tail.lstrip(" \t").startswith("#")):
+            return ""
+        val = (m.group("dq") or m.group("sq") or m.group("bq") or "").strip()
+        return val if val and "${" not in val else ""
+    if fmt == "js":
+        return ""
+    if fmt == "env":
+        if (bm := _ENV_BARE_RE.fullmatch(s)) is None or _ENV_DYN_RE.search(bm.group(1)):
+            return ""
+        return bm.group(1)
+    if fmt == "prop":
+        return "" if len(s) > 128 or any(c in s for c in "\"'`") or _ENV_DYN_RE.search(s) else s
+    if s[0] in "!*&{[|>`@%,?#":
+        return ""
+    body = _YAML_COMMENT_RE.split(s, maxsplit=1)[0].strip(" \t")
+    if not body or len(body) > 128 or body.lower() in _YAML_KEYWORDS or any(c in body for c in "\"'`") or _ENV_DYN_RE.search(body):
+        return ""
+    return body
+
+
+def turn_pair(text: str, *, prefixed: bool = False, fmt: str = "js") -> tuple[str, str]:
+    """Extract literal TURN ``(user, cred)``; every assignment clears prior value before validation."""
     uk = ("turn_username", "turnusername") if prefixed else ("username", "turn_username", "turnusername")
     ck = ("turn_credential", "turncredential", "turn_password", "turnpassword") if prefixed else ("credential", "password", "turn_credential", "turncredential", "turn_password", "turnpassword")
-    user, cred = next((fields[k] for k in uk if fields.get(k)), ""), next((fields[k] for k in ck if fields.get(k)), "")
+    user = cred = ""
+    for m in _ASSIGN_RE.get(fmt, _ASSIGN_RE["js"]).finditer(text):
+        key = m.group("k").lower()
+        if key in uk:
+            user = _parse_literal_rhs(m.group("rhs"), fmt)
+        elif key in ck:
+            cred = _parse_literal_rhs(m.group("rhs"), fmt)
     return (user, cred) if user and cred else ("", "")

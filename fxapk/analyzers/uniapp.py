@@ -85,7 +85,9 @@ _DEX_URL_SPLIT_RE = re.compile(r"[,;](?=(?:https?|wss?)://)", re.IGNORECASE)
 _MAX_DEX_STRINGS = 200_000
 _MAX_DEX_URLS = 512
 _MAX_DEX_URL_INSPECTIONS = 2048
+_MAX_DEX_URL_RAW_SCAN = 32_768
 _MAX_DEX_URL_OCCURRENCES = 8
+_DEX_URL_TAIL_CHARS = ".,;:'\")]}>”’、，。； \t\r\n"
 _MAX_DEX_URL_DUP_OCCURRENCES = 512
 _MAX_DEX_URL_LEN = 2048
 _UNICLOUD_DCLOUD_DOMAIN = "dcloud.net.cn"
@@ -171,17 +173,33 @@ def _is_unicloud_host(host: str) -> bool:
     return len(labels) >= 2 and "unicloud" in labels[:-1]
 
 
-def _iter_dex_url_candidates(text: str, coverage: dict[str, int] | None = None) -> Iterator[str]:
-    """Yield complete delimiter-bounded URLs (splitting on ``,``/``;`` before schemes while keeping query commas)."""
+def _iter_dex_url_segments(text: str) -> Iterator[tuple[int, int]]:
+    """Lazily yield trimmed ``(start, end)`` index spans for scheme-delimited URL segments."""
     for match in _DEX_URL_RE.finditer(text):
-        for part in _DEX_URL_SPLIT_RE.split(match.group(0)):
-            cleaned = strip_url_tail(part)
-            if not cleaned:
-                continue
-            if len(cleaned) > _MAX_DEX_URL_LEN:
-                if coverage is not None:
-                    coverage["items_omitted"] += 1
-                continue
+        seg_start, m_end = match.start(), match.end()
+        for sep in _DEX_URL_SPLIT_RE.finditer(text, seg_start, m_end):
+            t_end = sep.start()
+            while t_end > seg_start and text[t_end - 1] in _DEX_URL_TAIL_CHARS:
+                t_end -= 1
+            if t_end > seg_start:
+                yield seg_start, t_end
+            seg_start = sep.end()
+        t_end = m_end
+        while t_end > seg_start and text[t_end - 1] in _DEX_URL_TAIL_CHARS:
+            t_end -= 1
+        if t_end > seg_start:
+            yield seg_start, t_end
+
+
+def _iter_dex_url_candidates(text: str, coverage: dict[str, int] | None = None) -> Iterator[str]:
+    """Lazily yield complete delimiter-bounded URLs without materializing full split lists."""
+    for seg_start, t_end in _iter_dex_url_segments(text):
+        if t_end - seg_start > _MAX_DEX_URL_LEN:
+            if coverage is not None:
+                coverage["items_omitted"] += 1
+            continue
+        cleaned = strip_url_tail(text[seg_start:t_end])
+        if cleaned:
             yield cleaned
 
 
@@ -892,6 +910,7 @@ class UniAppAnalyzer(BaseAnalyzer):
         seen_noise_urls: set[str] = set()
         dup_url_occurrences = 0
         url_inspections = 0
+        raw_url_segments = 0
         url_budget_hit = False
         discovery_rules: DiscoveryRules | None = None
 
@@ -962,7 +981,25 @@ class UniAppAnalyzer(BaseAnalyzer):
                 if url_budget_hit:
                     coverage["items_omitted"] += 1
                     continue
-                for cleaned in _iter_dex_url_candidates(s, coverage):
+                for seg_start, t_end in _iter_dex_url_segments(s):
+                    if raw_url_segments >= _MAX_DEX_URL_RAW_SCAN:
+                        url_budget_hit = True
+                        coverage["budget_exhausted"] = 1
+                        coverage["items_omitted"] += 1
+                        break
+                    raw_url_segments += 1
+                    if t_end - seg_start > _MAX_DEX_URL_LEN:
+                        if url_inspections >= _MAX_DEX_URL_INSPECTIONS:
+                            url_budget_hit = True
+                            coverage["budget_exhausted"] = 1
+                            coverage["items_omitted"] += 1
+                            break
+                        url_inspections += 1
+                        coverage["items_omitted"] += 1
+                        continue
+                    cleaned = strip_url_tail(s[seg_start:t_end])
+                    if not cleaned:
+                        continue
                     if cleaned in seen_dex_urls:
                         if (
                             seen_dex_urls[cleaned] >= _MAX_DEX_URL_OCCURRENCES
@@ -979,12 +1016,20 @@ class UniAppAnalyzer(BaseAnalyzer):
                         continue
                     if cleaned in seen_dropped_urls or cleaned in seen_noise_urls:
                         continue
+                    if url_inspections >= _MAX_DEX_URL_INSPECTIONS:
+                        url_budget_hit = True
+                        coverage["budget_exhausted"] = 1
+                        coverage["items_omitted"] += 1
+                        break
+                    url_inspections += 1
                     if infra.is_xml_namespace_url(cleaned):
                         if len(seen_noise_urls) < _MAX_DEX_URLS * 4:
                             seen_noise_urls.add(cleaned)
                         continue
                     parsed = _sanitize_url(cleaned)
                     if parsed is None:
+                        if len(seen_noise_urls) < _MAX_DEX_URLS * 4:
+                            seen_noise_urls.add(cleaned)
                         continue
                     sanitized_url, _scheme, host = parsed
                     if sanitized_url in seen_dex_urls:
@@ -1003,12 +1048,6 @@ class UniAppAnalyzer(BaseAnalyzer):
                         continue
                     if sanitized_url in seen_dropped_urls or sanitized_url in seen_noise_urls:
                         continue
-                    if url_inspections >= _MAX_DEX_URL_INSPECTIONS:
-                        url_budget_hit = True
-                        coverage["budget_exhausted"] = 1
-                        coverage["items_omitted"] += 1
-                        break
-                    url_inspections += 1
                     is_unicloud_ep = _is_unicloud_host(host)
                     if not is_unicloud_ep:
                         if host == "localhost":

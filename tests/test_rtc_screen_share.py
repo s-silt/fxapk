@@ -1085,3 +1085,94 @@ def test_codex_r4_colon_props_override_quoted_comment_and_txt_lines() -> None:
         "webrtc_turn:ovr-q.example.test=u_ovrq:new_q",
         "webrtc_turn:qenv.example.test=quser:qpass#1",
     }
+
+
+def test_codex_r5_whitespace_props_extra_turn_guard_empty_override_and_yaml() -> None:
+    # 1) Whitespace-separated .properties URI detected alongside '='; creds withheld (no backup misattribution)
+    ws_props = (
+        b"BACKUP_URL=turn:ws-backup.example.test:3478\n"
+        b"TURN_URL turn:ws-primary.example.test:3478\n"
+        b"TURN_USERNAME ws_user\n"
+        b"TURN_PASSWORD ws_pass\n"
+    )
+    # Single whitespace-separated .properties host + whitespace creds accepted
+    ws_single = (
+        b"TURN_URL turn:ws-only.example.test:3478\n"
+        b"TURN_USERNAME only_u\n"
+        b"TURN_PASSWORD only_p#1\n"
+    )
+    # Fail-closed guard: unclassified second TURN URI blocks file-wide credential pairing on backup host
+    unclass_conf = (
+        b"BACKUP_URL=turn:guard-backup.example.test:3478\n"
+        b"TURN_URL => turn:guard-extra.example.test:3478\n"
+        b"TURN_USERNAME=gu\n"
+        b"TURN_PASSWORD=gp\n"
+    )
+    # 3) Empty / null / dynamic / malformed overrides clear earlier literal values
+    clear_empty = b"TURN_URL=turn:clr1.example.test\nTURN_USERNAME=u\nTURN_PASSWORD=alpha!\nTURN_PASSWORD=\n"
+    clear_empty_q = b'TURN_URL=turn:clr2.example.test\nTURN_USERNAME=u\nTURN_PASSWORD=alpha!\nTURN_PASSWORD=""\n'
+    clear_concat = b'TURN_URL=turn:clr3.example.test\nTURN_USERNAME=u\nTURN_PASSWORD=alpha!\nTURN_PASSWORD="a" + b\n'
+    clear_prop_bare = b"TURN_URL=turn:clr4.example.test\nTURN_USERNAME=u\nTURN_PASSWORD=alpha!\nTURN_PASSWORD\n"
+    clear_js = (
+        b'const u = "turn:clr5.example.test";\n'
+        b'const a = {urls: "turn:clr5.example.test", username: "old", password: "p", password: ""};\n'
+    )
+    # 4) YAML literal scalars preserved; null/tag/anchor/flow/block/empty clear prior literal
+    yaml_ok = (
+        b"rtc:\n"
+        b"  turn_url: turn:yaml-ok.example.test:3478\n"
+        b"  turn_username: validuser\n"
+        b"  turn_password: password1#tag # inline comment\n"
+    )
+    yaml_cleared = (
+        b"turn_url: turn:yaml-clr.example.test:3478\n"
+        b"turn_username: u\n"
+        b"turn_password: secret\n"
+        b"turn_password: null\n"
+    )
+    yaml_tag = (
+        b"turn_url: turn:yaml-tag.example.test:3478\n"
+        b"turn_username: u\n"
+        b"turn_password: secret\n"
+        b"turn_password: !env TURN_PASS\n"
+    )
+    yaml_empty = (
+        b"turn_url: turn:yaml-emp.example.test:3478\n"
+        b"turn_username: u\n"
+        b"turn_password: secret\n"
+        b"turn_password:\n"
+    )
+    # JS comparison operator (===) must not clear prior literal assignment
+    js_cmp = (
+        b'const turn_url = "turn:jscmp.example.test:3478";\n'
+        b'const turn_username = "ju";\n'
+        b'const turn_password = "jp";\n'
+        b'if (turn_password === "") {}\n'
+    )
+    res = RtcScreenShareAnalyzer().analyze(
+        FakeContext(
+            files={
+                "assets/ws.properties": ws_props,
+                "assets/ws_single.properties": ws_single,
+                "assets/unclass.conf": unclass_conf,
+                "assets/clr1.env": clear_empty,
+                "assets/clr2.env": clear_empty_q,
+                "assets/clr3.env": clear_concat,
+                "assets/clr4.properties": clear_prop_bare,
+                "assets/clr5.js": clear_js,
+                "assets/ok.yaml": yaml_ok,
+                "assets/clr.yml": yaml_cleared,
+                "assets/tag.yaml": yaml_tag,
+                "assets/emp.yaml": yaml_empty,
+                "assets/cmp.js": js_cmp,
+            }
+        )
+    )
+    eps = {ep.value for ep in res.endpoints}
+    assert {"ws-backup.example.test", "ws-primary.example.test", "ws-only.example.test", "yaml-ok.example.test"} <= eps
+    turn_vals = {ld.value for ld in res.leads if ld.value.startswith("webrtc_turn:")}
+    assert turn_vals == {
+        "webrtc_turn:ws-only.example.test=only_u:only_p#1",
+        "webrtc_turn:yaml-ok.example.test=validuser:password1#tag",
+        "webrtc_turn:jscmp.example.test=ju:jp",
+    }

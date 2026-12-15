@@ -1274,10 +1274,27 @@ def _endpoint_has_verified_non_cdn_asn(ep: Endpoint) -> bool:
     return False
 
 
+def _index_url_endpoint_refs(endpoints: Iterable[Endpoint] | None) -> dict[str, list[Evidence]]:
+    index: dict[str, list[Evidence]] = {}
+    for ep in (endpoints or ()):
+        if not (isinstance(ep, Endpoint) and ep.kind == "url" and ep.value):
+            continue
+        direct = [ev for ev in (ep.evidences or []) if isinstance(ev, Evidence) and _is_direct_repack_ref(ev)]
+        admitted = admitted_refs(direct, "lead_priority") if direct else []
+        if not admitted:
+            continue
+        norm = _normalize_repack_url(ep.value)
+        if norm:
+            index.setdefault(norm, []).extend(admitted)
+    return index
+
+
 def is_independent_repack_c2_lead(
     lead: Lead,
     meta: Mapping[str, Any] | None,
     endpoints: Iterable[Endpoint] | None = None,
+    *,
+    url_ep_refs_by_norm_url: Mapping[str, list[Evidence]] | None = None,
 ) -> bool:
     """Return True ONLY when a repack sample's network lead shows positive independent C2/implant specificity.
 
@@ -1297,16 +1314,19 @@ def is_independent_repack_c2_lead(
         rc_refs: list[Evidence] = [
             ev for ev in (lead.source_refs or []) if isinstance(ev, Evidence) and _is_direct_repack_ref(ev)
         ]
-        for ep in (endpoints or ()):
-            if (
-                isinstance(ep, Endpoint)
-                and ep.kind == "url"
-                and ep.value
-                and _normalize_repack_url(ep.value) == norm_lead_url
-            ):
-                for ev in (ep.evidences or []):
-                    if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
-                        rc_refs.append(ev)
+        if url_ep_refs_by_norm_url is not None:
+            rc_refs.extend(url_ep_refs_by_norm_url.get(norm_lead_url, ()))
+        else:
+            for ep in (endpoints or ()):
+                if (
+                    isinstance(ep, Endpoint)
+                    and ep.kind == "url"
+                    and ep.value
+                    and _normalize_repack_url(ep.value) == norm_lead_url
+                ):
+                    for ev in (ep.evidences or []):
+                        if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
+                            rc_refs.append(ev)
         rc_refs = admitted_refs(rc_refs, "lead_priority")
         if not rc_refs:
             return False
@@ -1493,6 +1513,11 @@ def apply_repack_quarantine(
     # 来源压着的部分不受影响。
     restored = restore_index(meta if isinstance(meta, dict) else None)
     ep_cache = list(endpoints) if endpoints is not None else None
+    url_ep_refs: dict[str, list[Evidence]] | None = (
+        _index_url_endpoint_refs(ep_cache)
+        if any(ld.category is LeadCategory.REMOTE_CONFIG for ld in leads)
+        else None
+    )
     quarantined: list[str] = []
     for lead in leads:
         if lead.category not in (LeadCategory.DOMAIN, LeadCategory.IP, LeadCategory.REMOTE_CONFIG):
@@ -1502,7 +1527,7 @@ def apply_repack_quarantine(
             continue
         if is_restored(restored, lead.category.value, lead.value, DOWNGRADE_REPACK_IDENTITY):
             continue
-        if is_independent_repack_c2_lead(lead, meta, ep_cache):
+        if is_independent_repack_c2_lead(lead, meta, ep_cache, url_ep_refs_by_norm_url=url_ep_refs):
             continue
         if apply_downgrade(lead, DOWNGRADE_REPACK_IDENTITY, _REPACK_QUARANTINE_NOTE):
             quarantined.append(lead.value)

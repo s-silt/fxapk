@@ -390,12 +390,15 @@ def decode_config_blob(
                         break
                     parsed_obj = _parse_json_container(text)
                     is_json = parsed_obj is not None
-                    if parsed_obj is not None and "doh-txt" not in chain:
+                    if parsed_obj is not None:
                         doh = _extract_doh_json_envelope(parsed_obj, tracker)
                         if tracker.exhausted:
                             frontier_truncated = True
                             break
                         if doh is not None:
+                            if "doh-txt" in chain:
+                                doh_rejection = doh_rejection or "doh_nested_envelope"
+                                continue
                             _doh_status, doh_raw_txts, doh_capped, doh_err = doh
                             if doh_capped:
                                 tracker.capped = True
@@ -826,11 +829,14 @@ def _expand_node(
     node_branches = 0
     incomplete = False
 
+    def _deferred_len() -> int:
+        return len(deferred_plain) if deferred_plain is not None else 0
+
     def _has_slot() -> bool:
         return (
             node_branches < budget.max_branches_per_node
             and tracker.total_branches < budget.max_total_branches
-            and len(nxt) < budget.max_frontier
+            and (len(nxt) + _deferred_len()) < budget.max_frontier
         )
 
     def _emit(peeled: bytes, name: str, used_recipe: _StepRecipe | None) -> bool:
@@ -880,11 +886,14 @@ def _expand_node(
 
     require_auth = raw_auth_required
     if not require_auth and doh_raw_txts is not None and not tracker.exhausted:
-        slot_cap = min(
-            budget.max_branches_per_node - node_branches,
-            budget.max_total_branches - tracker.total_branches,
-            budget.max_frontier - len(nxt),
-            _MAX_DOH_TXT_ANSWERS,
+        slot_cap = max(
+            0,
+            min(
+                budget.max_branches_per_node - node_branches,
+                budget.max_total_branches - tracker.total_branches,
+                budget.max_frontier - len(nxt) - _deferred_len(),
+                _MAX_DOH_TXT_ANSWERS,
+            ),
         )
         pending: list[bytes] = []
         seen_p: set[bytes] = set()
@@ -1301,6 +1310,7 @@ class _DeadDropHtmlExtractor(HTMLParser):
         self._leaf_depth = 0
         self._block_depth = 0
         self._code_depth = 0
+        self._just_closed_code = False
         self._chrome_link_scope: tuple[int, int, int, int] | None = None
         self._chars = 0
         self._events = 0
@@ -1324,6 +1334,7 @@ class _DeadDropHtmlExtractor(HTMLParser):
         return True
 
     def _flush(self) -> None:
+        self._just_closed_code = False
         if not self._buf:
             return
         text = "".join(self._buf).strip()
@@ -1336,6 +1347,7 @@ class _DeadDropHtmlExtractor(HTMLParser):
             self.blocks_capped = True
 
     def _append_break(self) -> None:
+        self._just_closed_code = False
         if not self._buf or self._buf[-1].endswith("\n"):
             return
         if len(self.blocks) >= _MAX_HTML_BLOCKS:
@@ -1382,8 +1394,12 @@ class _DeadDropHtmlExtractor(HTMLParser):
             )
             return
         if t == "code":
-            if not self._in_text():
-                self._flush()
+            if self._leaf_depth == 0 or self._just_closed_code:
+                if not self._in_text():
+                    self._flush()
+                else:
+                    self._append_break()
+            self._just_closed_code = False
             self._code_depth += 1
             return
         if t in _HTML_LEAF_TAGS:
@@ -1420,8 +1436,14 @@ class _DeadDropHtmlExtractor(HTMLParser):
         if t == "code":
             if self._code_depth > 0:
                 self._code_depth -= 1
-                if not self._in_text():
-                    self._flush()
+                if self._code_depth == 0:
+                    if self._leaf_depth == 0:
+                        if not self._in_text():
+                            self._flush()
+                        else:
+                            self._append_break()
+                    else:
+                        self._just_closed_code = True
                 self._sync_chrome_link()
             return
         if t in _HTML_LEAF_TAGS:
@@ -1464,6 +1486,8 @@ class _DeadDropHtmlExtractor(HTMLParser):
         if len(data) > remaining:
             self.text_capped = True
         chunk = data[:remaining]
+        if chunk:
+            self._just_closed_code = False
         self._buf.append(chunk)
         self._chars += len(chunk)
 
@@ -1520,15 +1544,19 @@ def _is_plausible_hex_payload(tok: str, *, has_recipes: bool) -> bool:
     return _as_text(decoded) is not None
 
 
+_HTML_CHROME_URL_RE = re.compile(r"""https?://[^\s<>"'`]+""", re.IGNORECASE)
+
+
 def _strip_chrome_hosts_from_text(text: str) -> str:
     def _clean_url(match: re.Match[str]) -> str:
-        host = textutil.host_from_url(match.group(0))
-        return " " if _is_html_chrome_host(host) else match.group(0)
+        span = match.group(0)
+        host = textutil.host_from_url(span)
+        return " " if _is_html_chrome_host(host) else span
 
     def _clean_domain(match: re.Match[str]) -> str:
         return " " if _is_html_chrome_host(match.group(1)) else match.group(0)
 
-    return _DOMAIN_RE.sub(_clean_domain, _URL_RE.sub(_clean_url, text))
+    return _DOMAIN_RE.sub(_clean_domain, _HTML_CHROME_URL_RE.sub(_clean_url, text))
 
 
 def _extract_html_payload_candidates(
@@ -1577,7 +1605,9 @@ def _extract_html_payload_candidates(
         return True
 
     for block in blocks:
-        stripped = block.strip()
+        if not tracker.reserve_work(2 * len(block)):
+            return encoded, None, True
+        stripped = _strip_chrome_hosts_from_text(block).strip()
         if not stripped:
             continue
         if stripped[0] in "{[":
@@ -1657,12 +1687,7 @@ def _extract_html_payload_candidates(
 
     plain_fallback: bytes | None = None
     if plain_blocks:
-        plain_chars = sum(len(b) for b in plain_blocks)
-        if not tracker.reserve_work(2 * plain_chars):
-            return encoded, None, True
-        cleaned = "\n".join(
-            line for b in plain_blocks if (line := _strip_chrome_hosts_from_text(b).strip())
-        ).strip()
+        cleaned = "\n".join(line for b in plain_blocks if (line := b.strip())).strip()
         if cleaned:
             if not tracker.reserve_work(3 * len(cleaned)):
                 return encoded, None, True
@@ -1718,6 +1743,26 @@ def _append_utf8(out: bytearray, ch: str, max_bytes: int | None) -> str | None:
     return None
 
 
+def _append_rfc1035_escape(
+    raw: str, i: int, n: int, out: bytearray, max_bytes: int | None
+) -> tuple[int, str | None]:
+    if i + 1 >= n:
+        return i, "invalid"
+    nxt_ch = raw[i + 1]
+    if "0" <= nxt_ch <= "9":
+        digits = raw[i + 1 : i + 4]
+        if len(digits) != 3 or not all("0" <= d <= "9" for d in digits):
+            return i, "invalid"
+        code = int(digits)
+        if code > 255:
+            return i, "invalid"
+        if max_bytes is not None and len(out) + 1 > max_bytes:
+            return i, "output_capped"
+        out.append(code)
+        return i + 4, None
+    return i + 2, _append_utf8(out, nxt_ch, max_bytes)
+
+
 def _unquote_rfc1035_txt(raw: str, *, max_bytes: int | None = None) -> tuple[bytes | None, str]:
     """Unquote and join RFC 1035 TXT presentation chunks as raw octets."""
     lo, n = 0, len(raw)
@@ -1729,11 +1774,19 @@ def _unquote_rfc1035_txt(raw: str, *, max_bytes: int | None = None) -> tuple[byt
         return None, "empty"
     out = bytearray()
     if raw[lo] != '"':
-        if max_bytes is not None and (n - lo) > max_bytes:
-            return None, "output_capped"
-        for i in range(lo, n):
-            if (err := _append_utf8(out, raw[i], max_bytes)) is not None:
-                return None, err
+        i = lo
+        while i < n:
+            ch = raw[i]
+            if ch == "\\":
+                i, err = _append_rfc1035_escape(raw, i, n, out, max_bytes)
+                if err is not None:
+                    return None, err
+            elif ch == '"':
+                return None, "invalid"
+            else:
+                if (err := _append_utf8(out, ch, max_bytes)) is not None:
+                    return None, err
+                i += 1
         return bytes(out), "ok"
     i = lo
     while i < n:
@@ -1748,24 +1801,9 @@ def _unquote_rfc1035_txt(raw: str, *, max_bytes: int | None = None) -> tuple[byt
         while i < n:
             ch = raw[i]
             if ch == "\\":
-                if i + 1 >= n:
-                    return None, "invalid"
-                nxt_ch = raw[i + 1]
-                if "0" <= nxt_ch <= "9":
-                    digits = raw[i + 1 : i + 4]
-                    if len(digits) != 3 or not all("0" <= d <= "9" for d in digits):
-                        return None, "invalid"
-                    code = int(digits)
-                    if code > 255:
-                        return None, "invalid"
-                    if max_bytes is not None and len(out) + 1 > max_bytes:
-                        return None, "output_capped"
-                    out.append(code)
-                    i += 4
-                else:
-                    if (err := _append_utf8(out, nxt_ch, max_bytes)) is not None:
-                        return None, err
-                    i += 2
+                i, err = _append_rfc1035_escape(raw, i, n, out, max_bytes)
+                if err is not None:
+                    return None, err
             elif ch == '"':
                 i += 1
                 closed = True
