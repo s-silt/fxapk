@@ -206,10 +206,15 @@ def probe_quic(plan: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+_PEER_SNI_REFUSAL_KINDS = frozenset({
+    "tls_alert", "tcp_rst", "eof", "cert_verification_failed", "ssl_error",
+})
+
+
 def evaluate_sni_differential(
     target_row: Mapping[str, Any], random_row: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Deterministically compare target SNI vs pseudo-random SNI (within tls signal family)."""
+    """Deterministically compare target SNI vs pseudo-random SNI on the same peer IP (tls family)."""
     refusal = random_row.get("refusal_shape")
     out: dict[str, Any] = {
         "differential_observed": False,
@@ -219,11 +224,11 @@ def evaluate_sni_differential(
     }
     if target_row.get("tls_verified") is not True or target_row.get("origin_status") != "candidate_matched":
         return out
-    if isinstance(refusal, Mapping) and refusal.get("kind"):
-        out.update(differential_observed=True, basis=f"refusal:{refusal['kind']}")
+    target_ip = target_row.get("peer_ip")
+    if not isinstance(target_ip, str) or not target_ip or random_row.get("peer_ip") != target_ip:
         return out
-    if random_row.get("outcome") == "failed":
-        out.update(differential_observed=True, basis="random_sni_failed")
+    if isinstance(refusal, Mapping) and refusal.get("kind") in _PEER_SNI_REFUSAL_KINDS:
+        out.update(differential_observed=True, basis=f"refusal:{refusal['kind']}")
         return out
     for field, basis in (("certificate_sha256", "certificate_changed"), ("ja4x", "ja4x_changed"), ("ja4s", "ja4s_changed")):
         a, b = str(target_row.get(field) or ""), str(random_row.get(field) or "")

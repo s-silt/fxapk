@@ -27,6 +27,8 @@ __all__ = [
 
 _QUIC_V1_SALT = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
 _MAX_WIRE_TEE = 65536
+_MAX_TLS_HANDSHAKE_STEPS = 256
+_MAX_TLS_HANDSHAKE_BYTES = 262144
 _TLS_ALERTS = {
     0: "close_notify", 10: "unexpected_message", 40: "handshake_failure", 42: "bad_certificate",
     46: "certificate_unknown", 47: "illegal_parameter", 48: "unknown_ca",
@@ -60,9 +62,13 @@ def parse_wire_server_hello_and_alert(wire: bytes) -> tuple[dict[str, Any] | Non
             alert = {"kind": "tls_alert", "alert_level": rec[0], "alert_description": rec[1],
                      "alert_name": _TLS_ALERTS.get(rec[1], f"alert_{rec[1]}")}
             break
-        if ctype == 0x16 and maj == 0x03 and minor <= 0x03 and len(hs_buf) <= _MAX_WIRE_TEE:
+        if ctype == 0x16 and maj == 0x03 and minor <= 0x03:
+            if len(hs_buf) + len(rec) > _MAX_WIRE_TEE:
+                break
             hs_buf.extend(rec)
-        elif ctype in (0x14, 0x17):
+        elif ctype == 0x14:
+            continue
+        else:
             break
     hpos = 0
     while hpos + 4 <= len(hs_buf):
@@ -80,6 +86,8 @@ def _classify_tls_refusal(exc: BaseException, alert: dict[str, Any] | None) -> d
         return dict(alert)
     if isinstance(exc, ssl.SSLCertVerificationError):
         return {"kind": "cert_verification_failed", "verify_code": getattr(exc, "verify_code", None)}
+    if isinstance(exc, ValueError) and "budget" in str(exc):
+        return {"kind": "budget_exceeded"}
     kinds = ((ConnectionResetError, "tcp_rst"), (TimeoutError, "timeout"), (EOFError, "eof"), (ssl.SSLError, "ssl_error"))
     return {"kind": next((k for t, k in kinds if isinstance(exc, t)), "transport_error")}
 
@@ -119,18 +127,20 @@ def probe_tls_server_fingerprint(
             sock.settimeout(_rem(deadline, "tls_handshake_deadline"))
             sock.sendall(pending)
 
+    hs_cap = min(max_bytes, _MAX_TLS_HANDSHAKE_BYTES)
     try:
-        while True:
+        for _ in range(_MAX_TLS_HANDSHAKE_STEPS):
+            _rem(deadline, "tls_handshake_deadline")
             try:
                 ssl_obj.do_handshake()
                 _flush()
                 break
             except ssl.SSLWantReadError:
                 _flush()
-                if inbound >= max_bytes:
+                if inbound >= hs_cap:
                     raise ValueError("tls_byte_budget_exceeded")
                 sock.settimeout(_rem(deadline, "tls_handshake_deadline"))
-                chunk = sock.recv(min(16384, max_bytes - inbound))
+                chunk = sock.recv(min(16384, hs_cap - inbound))
                 if not chunk:
                     in_bio.write_eof()
                     raise EOFError("tls_handshake_eof")
@@ -140,6 +150,8 @@ def probe_tls_server_fingerprint(
                 in_bio.write(chunk)
             except ssl.SSLWantWriteError:
                 _flush()
+        else:
+            raise TimeoutError("tls_handshake_step_limit")
         sh, _ = parse_wire_server_hello_and_alert(bytes(wire_in))
         _apply_sh(info, sh)
         info["alpn"] = ssl_obj.selected_alpn_protocol() or info["alpn"]
@@ -331,7 +343,6 @@ def parse_quic_server_response(data: bytes, *, orig_dcid: bytes) -> dict[str, An
     out["quic_version"] = "00000001"
     if sh is not None and sh.get("is_hrr") is not True:
         _apply_sh(out, sh)
-        out["alpn"] = sh.get("alpn") or "h3"
         raw_tp = sh.get("quic_tp_raw")
         if isinstance(raw_tp, bytes) and (tp := parse_quic_transport_parameters(raw_tp)):
             out["quic_transport_parameters"] = tp

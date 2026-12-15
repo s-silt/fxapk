@@ -223,13 +223,13 @@ def test_ja4s_server_tls12_tls13_quic_wire_order_and_hrr_exclusion() -> None:
     assert fp1 != fp2, "JA4S must hash extensions in wire order, NOT sorted"
     assert fp1.endswith(hashlib.sha256(b"002b,0033").hexdigest()[:12])
 
-    # TLS 1.2 with SNI (0x0000) + ALPN (0x0010): counted in ext_cnt, excluded from part C
+    # TLS 1.2 with SNI (0x0000) + ALPN (0x0010): FoxIO JA4S hashes ALL non-GREASE ServerHello exts in wire order
     fp12 = ja4s_server(TlsServerHelloFields(
         transport="tcp", legacy_version=0x0303, selected_version=None,
         cipher_suite=0xC02F, extensions=(0x0000, 0x0010, 0xFF01),
         alpn_protocol=b"h2", complete=True,
     ))
-    assert fp12 == f"t1203h2_c02f_{hashlib.sha256(b'ff01').hexdigest()[:12]}"
+    assert fp12 == f"t1203h2_c02f_{hashlib.sha256(b'0000,0010,ff01').hexdigest()[:12]}"
 
     # QUIC v1 ServerHello
     fpq = ja4s_server(TlsServerHelloFields(
@@ -239,12 +239,12 @@ def test_ja4s_server_tls12_tls13_quic_wire_order_and_hrr_exclusion() -> None:
     assert fpq is not None and fpq.startswith("q130200_1302_")
     assert JA4S_CANONICAL_RE.fullmatch(fpq)
 
-    # Empty extensions after stripping 0000/0010 -> 000000000000
+    # Empty extensions -> 000000000000 per FoxIO JA4S spec
     fp_empty = ja4s_server(TlsServerHelloFields(
         transport="tcp", legacy_version=0x0303, cipher_suite=0x002F,
-        extensions=(0x0010,), alpn_protocol=b"http/1.1", complete=True,
+        extensions=(), alpn_protocol=None, complete=True,
     ))
-    assert fp_empty == "t1201h1_002f_000000000000"
+    assert fp_empty == "t120000_002f_000000000000"
 
     # Fail-closed: HRR random, incomplete, duplicate extensions, missing selected_version/ALPN
     assert ja4s_server(TlsServerHelloFields(
@@ -297,6 +297,14 @@ def test_ja4x_cert_wire_order_empty_sections_and_fail_closed_der() -> None:
     for _ in range(30):
         nested = _tlv(0x30, nested)
     assert ja4x_cert(nested) is None
+
+    # Non-canonical DER OIDs (X.690 §8.19.2 leading 0x80), oversized subidentifier (>16B), oversized OID (>128B) -> None
+    assert ja4x_cert(_der_synthetic_cert(["558004"], ["550403"], [])) is None
+    assert ja4x_cert(_der_synthetic_cert(["805504"], ["550403"], [])) is None
+    assert ja4x_cert(_der_synthetic_cert(["550403"], ["550403"], ["55" + "81" * 16 + "01"])) is None
+    assert ja4x_cert(_der_synthetic_cert(["55" * 129], ["550403"], [])) is None
+    # Valid non-leading 0x80 inside multi-byte base-128 subidentifier (e.g. 0x81 0x80 0x00 = 16384) and arc 0x00
+    assert ja4x_cert(_der_synthetic_cert(["2a818000", "550003"], ["550403"], [])) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +668,8 @@ def test_active_quic_single_packet_initial_retry_vneg_close_and_no_crypto(monkey
     assert res["outcome"] == "quic_initial_observed"
     assert res["origin_status"] == "not_confirmed"
     assert isinstance(res["ja4s"], str) and res["ja4s"].startswith("q13")
-    assert res["alpn"] == "h3"
+    assert res.get("alpn") is None, "RFC 9001 sends ALPN in EncryptedExtensions, never fabricated on Server Initial"
+    assert atq.parse_quic_server_response(srv_initial, orig_dcid=fixed_dcid)["alpn"] is None
     assert res["quic_transport_parameters"]["max_idle_timeout"] == 3000
     assert res["consumed_bytes"] == len(srv_initial)
 
@@ -756,7 +765,11 @@ def test_origin_check_and_projection_roundtrip_with_sni_diff_ja4s_ja4x_and_guard
         tls_verified=True, certificate_sha256=der_sha, certificate_der_base64=der_b64,
         ja4s=sample_ja4s, alpn="h2", tls_version="TLSv1.3",
         quic={"ja4s": sample_q_ja4s},
-        tls_random_sni={"outcome": "failed", "refusal_shape": {"kind": "tls_alert", "alert_description": 112}},
+        tls_random_sni={
+            "peer_ip": "198.51.100.55",
+            "outcome": "failed",
+            "refusal_shape": {"kind": "tls_alert", "alert_description": 112},
+        },
     )
     assess = oc.compare_resources(ref_stack, cand_sni_diff)
     assert assess["origin_status"] == "confirmed"
@@ -829,7 +842,7 @@ def test_probe_target_quic_and_sni_differential_respect_single_ip_and_cdn_caps(
     monkeypatch.setattr(pt, "probe_quic", lambda _p: {
         "check": "quic", "outcome": "quic_initial_observed", "origin_status": "not_confirmed",
         "peer_ip": "198.51.100.60", "sni": "api.example.test", "ja4s": "q130200_1301_aabbccddeeff",
-        "alpn": "h3", "observed_at": "2026-12-15T00:00:00Z", "consumed_bytes": 120,
+        "alpn": None, "observed_at": "2026-12-15T00:00:00Z", "consumed_bytes": 120,
     })
 
     receipt = pt.run_plan(plan, tmp_path, base, authorized=True)
@@ -849,3 +862,247 @@ def test_probe_target_quic_and_sni_differential_respect_single_ip_and_cdn_caps(
         {"check": "quic", "origin_status": "not_confirmed"},
         {"check": "resource", "origin_status": "not_confirmed", "reasons": ["candidate_is_cdn_edge"]},
     ]) == "not_confirmed"
+
+
+# ---------------------------------------------------------------------------
+# 7. Red-team audit regressions (bounded TLS loop, HRR+CCS, SNI binding, JA4X fallback, TLS merge)
+# ---------------------------------------------------------------------------
+
+def test_parse_wire_server_hello_skips_tls13_hrr_and_dummy_ccs() -> None:
+    hrr = _build_sh(
+        cipher=0x1301,
+        exts=[_ext(0x002B, b"\x03\x04"), _ext(0x0033, b"\x00\x1d")],
+        server_random=HELLO_RETRY_REQUEST_RANDOM,
+    )
+    real_sh = _build_sh(
+        cipher=0x1301,
+        exts=[_ext(0x002B, b"\x03\x04"), _ext(0x0033, b"\x00\x1d\x00\x02\xaa\xbb")],
+    )
+    expected = ja4s_server(TlsServerHelloFields(
+        transport="tcp", legacy_version=0x0303, selected_version=0x0304,
+        cipher_suite=0x1301, extensions=(0x002B, 0x0033), complete=True,
+    ))
+    wire = _tls_rec(hrr, 0x16) + _tls_rec(b"\x01", 0x14) + _tls_rec(real_sh, 0x16) + _tls_rec(b"\x99" * 32, 0x17)
+    sh, alert = atq.parse_wire_server_hello_and_alert(wire)
+    assert alert is None
+    assert sh is not None and sh["ja4s"] == expected
+
+
+def test_probe_tls_bounds_trickle_steps_want_write_deadline_and_hs_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A) 1-byte trickle server hits _MAX_TLS_HANDSHAKE_STEPS instead of looping forever
+    trickle_payload = _tls_rec(b"\x02" + struct.pack("!I", 4000)[1:] + b"\x00" * 4000, 0x16)
+    recv_calls = 0
+
+    class TrickleSock:
+        def __init__(self) -> None:
+            self._pos = 0
+        def settimeout(self, _t: float) -> None: ...
+        def sendall(self, _d: bytes) -> None: ...
+        def recv(self, _n: int) -> bytes:
+            nonlocal recv_calls
+            recv_calls += 1
+            b = trickle_payload[self._pos : self._pos + 1] or b"\x00"
+            self._pos += 1
+            return b
+
+    info, der = atq.probe_tls_server_fingerprint(
+        TrickleSock(), sni="trickle.example.test", deadline=time.monotonic() + 5.0, max_bytes=2 * 1024 * 1024,
+    )
+    assert info["handshake_ok"] is False and der == b""
+    assert info["error_type"] == "TimeoutError"
+    assert info["refusal_shape"] == {"kind": "timeout"}
+    assert recv_calls <= atq._MAX_TLS_HANDSHAKE_STEPS
+
+    # B) SSLWantWriteError spin stops immediately when deadline expires
+    class SpinSslObj:
+        def __init__(self) -> None:
+            self.calls = 0
+        def do_handshake(self) -> None:
+            self.calls += 1
+            raise ssl.SSLWantWriteError("want write")
+
+    spin_obj = SpinSslObj()
+
+    class FakeCtx:
+        minimum_version = ssl.TLSVersion.TLSv1_2
+        check_hostname = True
+        verify_mode = ssl.CERT_REQUIRED
+        def wrap_bio(self, *_a: Any, **_k: Any) -> Any: return spin_obj
+
+    clock = iter([0.0, 0.5, 2.0])
+    monkeypatch.setattr(atq.time, "monotonic", lambda: next(clock, 2.0))
+    info_w, _ = atq.probe_tls_server_fingerprint(
+        TrickleSock(), sni="spin.example.test", deadline=1.0, max_bytes=65536, ssl_context=FakeCtx(),  # type: ignore[arg-type]
+    )
+    assert info_w["handshake_ok"] is False
+    assert info_w["error_type"] == "TimeoutError"
+    assert spin_obj.calls == 2
+
+    # C) Handshake recv capped at _MAX_TLS_HANDSHAKE_BYTES even when caller max_bytes is 2 MiB
+    class AlwaysReadObj:
+        def do_handshake(self) -> None:
+            raise ssl.SSLWantReadError("need more")
+
+    class FloodCtx:
+        minimum_version = ssl.TLSVersion.TLSv1_2
+        check_hostname = True
+        verify_mode = ssl.CERT_REQUIRED
+        def wrap_bio(self, *_a: Any, **_k: Any) -> Any: return AlwaysReadObj()
+
+    class FloodSock:
+        def settimeout(self, _t: float) -> None: ...
+        def sendall(self, _d: bytes) -> None: ...
+        def recv(self, n: int) -> bytes: return b"\x16" * n
+
+    monkeypatch.undo()
+    info_b, _ = atq.probe_tls_server_fingerprint(
+        FloodSock(), sni="flood.example.test", deadline=time.monotonic() + 5.0,
+        max_bytes=2 * 1024 * 1024, ssl_context=FloodCtx(),  # type: ignore[arg-type]
+    )
+    assert info_b["handshake_ok"] is False
+    assert info_b["refusal_shape"] == {"kind": "budget_exceeded"}
+    assert info_b["consumed_bytes"] == atq._MAX_TLS_HANDSHAKE_BYTES
+
+
+def test_sni_differential_blocks_mirror_cert_nonpeer_refusals_and_ip_mismatch() -> None:
+    pytest.importorskip("cryptography")
+    ref_der, _, _ = _make_x509_cert_and_key("real.example.test", ["real.example.test"], org="Real Origin Co")
+    mirror_der, _, _ = _make_x509_cert_and_key("mirror.example.test", ["mirror.example.test"], org="Mirror Proxy Co")
+    body_sha = hashlib.sha256(b"mirrored-body").hexdigest()
+    plan = oc.build_plan(
+        "https://real.example.test/app.js", "https://198.51.100.77/app.js",
+        case_id="case_rt3", source_note="synthetic-origin",
+    )
+
+    def _obs(req: dict[str, Any], ip: str, der: bytes, **extra: Any) -> dict[str, Any]:
+        return {
+            "request": req, "status": "observed", "http_status": 200, "body_complete": True,
+            "body_bytes": 13, "body_sha256": body_sha, "connected_ip": ip, "peer_ip": ip,
+            "tls_verified": True, "certificate_sha256": hashlib.sha256(der).hexdigest(),
+            "certificate_der_base64": base64.b64encode(der).decode("ascii"),
+            "observed_at": "2026-12-15T00:00:00Z", **extra,
+        }
+
+    ref_obs = _obs(plan["reference"], "203.0.113.20", ref_der)
+
+    # (a) Unrelated mirror cert + peer tls_alert refusal on same IP MUST NOT upgrade body_match to confirmed
+    mirror_cand = _obs(
+        plan["candidate"], "198.51.100.77", mirror_der,
+        tls_random_sni={
+            "peer_ip": "198.51.100.77", "outcome": "failed",
+            "refusal_shape": {"kind": "tls_alert", "alert_description": 112},
+        },
+    )
+    mirror_res = oc.compare_resources(ref_obs, mirror_cand)
+    assert mirror_res["origin_status"] == "candidate_matched"
+    assert "tls_sni_differential_observed" not in mirror_res["matched_signals"]
+
+    # (b) Non-peer refusal kinds, bare outcome="failed", and mismatched/missing peer_ip MUST NOT trigger SNI diff
+    bad_random_rows: list[dict[str, Any]] = [
+        {"peer_ip": "198.51.100.77", "outcome": "failed", "refusal_shape": {"kind": "timeout"}},
+        {"peer_ip": "198.51.100.77", "outcome": "failed", "refusal_shape": {"kind": "budget_exceeded"}},
+        {"peer_ip": "198.51.100.77", "outcome": "failed", "refusal_shape": {"kind": "transport_error"}},
+        {"peer_ip": "198.51.100.77", "outcome": "failed"},
+        {"peer_ip": "198.51.100.88", "outcome": "failed", "refusal_shape": {"kind": "tls_alert", "alert_description": 112}},
+        {"outcome": "failed", "refusal_shape": {"kind": "tls_alert", "alert_description": 112}},
+    ]
+    target_row = {
+        "check": "tls", "tls_verified": True, "origin_status": "candidate_matched",
+        "peer_ip": "198.51.100.77", "certificate_sha256": hashlib.sha256(ref_der).hexdigest(),
+    }
+    for bad_rand in bad_random_rows:
+        cand_same_cert = _obs(plan["candidate"], "198.51.100.77", ref_der, tls_random_sni=bad_rand)
+        res = oc.compare_resources(ref_obs, cand_same_cert)
+        assert "tls_sni_differential_observed" not in res["matched_signals"], f"Rejected case leaked: {bad_rand}"
+        diff = pt.evaluate_sni_differential(target_row, bad_rand)
+        assert diff["differential_observed"] is False, f"probe_target leaked: {bad_rand}"
+
+
+def test_verified_cert_fields_preserves_ja4x_without_subject_or_cryptography(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Synthetic DER with empty subject (no certificate_subject key from parse_leaf_certificate_der)
+    der = _der_synthetic_cert(["550406", "550403"], [], ["551d11"])
+    expected_ja4x = ja4x_cert(der)
+    assert expected_ja4x is not None
+    obs = {
+        "tls_verified": True,
+        "certificate_sha256": hashlib.sha256(der).hexdigest(),
+        "certificate_der_base64": base64.b64encode(der).decode("ascii"),
+        "certificate_san": ["origin.example.test"],
+    }
+    monkeypatch.setattr(oc, "parse_leaf_certificate_der", lambda b: {
+        "certificate_sha256": hashlib.sha256(b).hexdigest(),
+        "certificate_der_base64": base64.b64encode(b).decode("ascii"),
+        "ja4x": ja4x_cert(b),
+    })
+    fields = oc._verified_cert_fields(obs)
+    assert fields is not None
+    assert fields.get("ja4x") == expected_ja4x
+    assert fields["certificate_san"] == ["origin.example.test"]
+
+
+def test_integrate_check_upgrades_passive_pcap_tls_enrichment_preserving_passive_lists(tmp_path: Path) -> None:
+    pytest.importorskip("cryptography")
+    der, _, _ = _make_x509_cert_and_key("app.example.test", ["app.example.test"], org="Direct Origin Co")
+    der_sha = hashlib.sha256(der).hexdigest()
+    der_b64 = base64.b64encode(der).decode("ascii")
+    active_ja4x = ja4x_cert(der)
+    active_ja4s = ja4s_server(TlsServerHelloFields(
+        transport="tcp", legacy_version=0x0303, selected_version=0x0304,
+        cipher_suite=0x1301, extensions=(0x002B, 0x0033), complete=True,
+    ))
+    passive_ja4s = ja4s_server(TlsServerHelloFields(
+        transport="tcp", legacy_version=0x0303, selected_version=None,
+        cipher_suite=0xC02F, extensions=(0xFF01,), complete=True,
+    ))
+    passive_ja4x = ja4x_cert(_der_synthetic_cert(["550403"], ["550403"], ["551d11"]))
+    assert active_ja4s and passive_ja4s and active_ja4x and passive_ja4x
+
+    body_sha = hashlib.sha256(b"payload").hexdigest()
+    plan = oc.build_plan(
+        "https://app.example.test/a.js", "https://198.51.100.55/a.js",
+        case_id="case_rt7", source_note="synthetic-origin",
+    )
+    ref_obs = {
+        "request": plan["reference"], "status": "observed", "http_status": 200, "body_complete": True,
+        "body_bytes": 7, "body_sha256": body_sha, "connected_ip": "203.0.113.10", "peer_ip": "203.0.113.10",
+        "tls_verified": True, "certificate_sha256": der_sha, "certificate_der_base64": der_b64,
+        "ja4s": active_ja4s, "alpn": "h2", "tls_version": "TLSv1.3", "observed_at": "2026-12-15T00:00:00Z",
+    }
+    cand_obs = {
+        "request": plan["candidate"], "status": "observed", "http_status": 200, "body_complete": True,
+        "body_bytes": 7, "body_sha256": body_sha, "connected_ip": "198.51.100.55", "peer_ip": "198.51.100.55",
+        "tls_verified": True, "certificate_sha256": der_sha, "certificate_der_base64": der_b64,
+        "ja4s": active_ja4s, "alpn": "h2", "tls_version": "TLSv1.3", "observed_at": "2026-12-15T00:00:00Z",
+    }
+    assess = oc.compare_resources(ref_obs, cand_obs)
+    receipt_obj = {
+        **plan, "status": "executed", "origin_status": assess["origin_status"],
+        "observations": {"reference": ref_obs, "candidate": cand_obs}, "assessment": assess,
+    }
+    receipt_path = tmp_path / "origin-check.json"
+    receipt_path.write_text(json.dumps(receipt_obj), encoding="utf-8")
+
+    # Pre-existing passive PCAP enrichment["tls"] (tls_verified absent) on BOTH candidate IP and ref domain
+    passive_tls = {
+        "ja4s": passive_ja4s, "ja4s_values": [passive_ja4s],
+        "ja4x": passive_ja4x, "ja4x_values": [passive_ja4x],
+    }
+    base_rep = {
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"case_id": "case_rt7", "sample_sha256": "a" * 64},
+        "endpoints": [
+            {"value": "198.51.100.55", "kind": "ip", "evidences": [], "enrichment": {"tls": dict(passive_tls)}},
+            {"value": "app.example.test", "kind": "domain", "evidences": [], "enrichment": {"tls": dict(passive_tls)}},
+        ],
+        "leads": [], "findings": [],
+    }
+    merged = integrate_check(base_rep, receipt_obj, receipt_path)
+    for ep_val in ("198.51.100.55", "app.example.test"):
+        tls_enr = next(ep for ep in merged["endpoints"] if ep["value"] == ep_val)["enrichment"]["tls"]
+        assert tls_enr["tls_verified"] is True
+        assert tls_enr["certificate_sha256"] == der_sha
+        assert tls_enr["ja4s"] == active_ja4s
+        assert tls_enr["ja4x"] == active_ja4x
+        assert tls_enr["ja4s_values"] == sorted({passive_ja4s, active_ja4s})
+        assert tls_enr["ja4x_values"] == sorted({passive_ja4x, active_ja4x})
+        assert tls_enr["alpn"] == "h2"

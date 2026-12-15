@@ -582,7 +582,7 @@ def ja4s_server(fields: TlsServerHelloFields) -> str | None:
     exts = [e for e in exts if not _is_grease(e)]
     part_a = f"{proto}{version}{min(len(exts), 99):02d}{alpn_code}"
     part_b = f"{cipher[0]:04x}"
-    ext_text = ",".join(f"{e:04x}" for e in exts if e not in (_EXT_SNI, _EXT_ALPN))
+    ext_text = ",".join(f"{e:04x}" for e in exts)
     return f"{part_a}_{part_b}_{_ja4_hash(ext_text)}"
 
 
@@ -741,8 +741,23 @@ def _der_read_tlv(
 
 def _der_oid_hex(buf: memoryview, start: int, end: int) -> str | None:
     """校验 DER OBJECT IDENTIFIER 内容字节并返回小写十六进制（无 tag/len，按 FoxIO JA4X 规范）。"""
-    if end <= start or (buf[end - 1] & 0x80) != 0:
+    if end <= start or end - start > 128:
         return None
+    pos = start
+    while pos < end:
+        if buf[pos] == 0x80:
+            return None  # X.690 §8.19.2: 禁止非最短前导 0x80
+        sub_len = 0
+        while pos < end:
+            b = buf[pos]
+            pos += 1
+            sub_len += 1
+            if sub_len > 16:
+                return None
+            if (b & 0x80) == 0:
+                break
+        else:
+            return None
     return bytes(buf[start:end]).hex()
 
 

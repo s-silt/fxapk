@@ -492,6 +492,7 @@ def _verified_cert_fields(obs: Mapping[str, Any]) -> dict[str, Any] | None:
             "certificate_sha256": actual_sha,
             "certificate_subject": obs.get("certificate_subject") or {},
             "certificate_san": obs.get("certificate_san") or obs.get("san") or [],
+            **({"ja4x": parsed["ja4x"]} if isinstance(parsed.get("ja4x"), str) and parsed["ja4x"] else {}),
         }
     return {
         "certificate_sha256": declared_sha,
@@ -501,17 +502,23 @@ def _verified_cert_fields(obs: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_PEER_SNI_REFUSAL_KINDS = frozenset({
+    "tls_alert", "tcp_rst", "eof", "cert_verification_failed", "ssl_error",
+})
+
+
 def _sni_differential_observed(
     candidate: Mapping[str, Any], cand_cert: Mapping[str, Any]
 ) -> bool:
-    """True when verified non-shared target SNI differs from pseudo-random SNI (refusal or cert/JA4S change)."""
+    """True when verified non-shared target SNI differs from pseudo-random SNI on the same peer IP."""
     rand_obs = candidate.get("tls_random_sni")
     if not isinstance(rand_obs, Mapping):
         return False
+    target_ip = candidate.get("connected_ip") or candidate.get("peer_ip")
+    if not isinstance(target_ip, str) or not target_ip or rand_obs.get("peer_ip") != target_ip:
+        return False
     refusal = rand_obs.get("refusal_shape")
-    if isinstance(refusal, Mapping) and refusal.get("kind"):
-        return True
-    if rand_obs.get("outcome") == "failed":
+    if isinstance(refusal, Mapping) and refusal.get("kind") in _PEER_SNI_REFUSAL_KINDS:
         return True
     cand_sha = str(cand_cert.get("certificate_sha256") or "").lower()
     rand_sha = str(rand_obs.get("certificate_sha256") or "").lower()
@@ -610,7 +617,7 @@ def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) ->
     ref_host = str(ref_request.get("host") or "") if isinstance(ref_request, Mapping) else ""
     if ref_host and san_matches_host(ref_host, cand_sans_list):
         strong_signals.append("tls_san_covers_reference_host")
-    if _sni_differential_observed(candidate, cand_cert):
+    if strong_signals and _sni_differential_observed(candidate, cand_cert):
         strong_signals.append("tls_sni_differential_observed")
     stack_signals = _tls_stack_signals(reference, candidate, ref_cert, cand_cert)
     return strong_signals, stack_signals
