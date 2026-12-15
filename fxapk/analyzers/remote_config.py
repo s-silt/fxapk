@@ -1,96 +1,798 @@
-"""远程配置对象分析器 —— 从 App 静态字符串里发现疑似运行时拉取的**远程配置对象**（OSS/COS/CDN 上的
-配置文件），产 ``LeadCategory.REMOTE_CONFIG`` 候选线索。
+"""远程配置对象、死信箱（MITRE T1481.001）与 DoH/DNS-TXT 二级配置引导分析器。
 
-涉诈 App 常把加密配置托管在对象存储/CDN，运行时下载后解密出**动态域名/IP 池**——这条链是"APK→控制面→
-业务基础设施"的关键一跳。本分析器是该链的**被动发现半**：纯离线、零网络，只按 ``rules/remote_config.yaml``
-的对象存储家族 + 配置类后缀/路径识别候选。下载 + 多层解码在授权档另行执行（复刻 pipeline 主被动硬隔离门）。
-
-数据源（slice-1a）：``ctx.dex_strings()``（硬编码 URL 的最高产源）。资源/native 源作后续扩展，当前 scope
-记入 meta（不静默截断）。
-
-约束：只依赖 AnalysisContext 公开接口；逐源 try/except + logging，单源失败不拖垮其余；无候选 → 干净返回
-error=None；全程 type hints。
+离线、零网络静态扫描多路来源（DEX 字符串、APK 文本/JSON/XML/JS/HTML 资源、有界 native ``.so``
+字符串，以及 ``WebContext`` 文件与 HAR 正文），识别：
+1. 对象存储与公开托管死信箱 URL → ``LeadCategory.REMOTE_CONFIG``（境内可控对象存储/Gitee 直出
+   ``advice="建议调证"`` 与法定受文主体；境外死信箱保留完整原始 URL 供授权档拉取解码）；
+2. 非公开 DoH 模板（``/dns-query``）、DoH TXT 引导 URL（``?name=<domain>&type=TXT|16``）与
+   DEX/JS 的 DNS-TXT 查询调用（``InitialDirContext`` + ``TXT`` / ``TYPE_TXT`` / ``resolveTxt``）
+   → ``Finding(id="DEAD-DROP-DOH-TXT-BOOTSTRAP", severity=Severity.HIGH)``、自定义解析端/查询域名
+   的 ``Endpoint``（绝不直接产 DOMAIN/IP Lead，统一交由 pipeline 建链）以及完整 DoH TXT 引导 URL 的
+   ``LeadCategory.REMOTE_CONFIG``。
 """
 
 from __future__ import annotations
 
 import logging
 import re
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from urllib.parse import parse_qs
 
-from fxapk.analyzers._common import DEX_TRUNCATED_META_KEY
-from fxapk.config.discover import DiscoveryRules, classify_config_url
+from fxapk.analyzers._common import (
+    BINARY_RESOURCE_SUFFIXES,
+    TEXT_RESOURCE_PREFIXES,
+    TEXT_RESOURCE_SUFFIXES,
+    EndpointCollector,
+    app_so_paths,
+    collect_dex_strings,
+    is_text_resource,
+    iter_bounded_so_bytes,
+    truncate,
+)
+from fxapk.analyzers.dns_bypass import _RESOLVER_MARKERS as _PUBLIC_DOH_DOMAINS
+from fxapk.config.discover import DiscoveryRules, classify_config_url, parse_http_url_safe
 from fxapk.config.models import RemoteConfigCandidate
-from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Lead, LeadCategory
+from fxapk.core import infra
+from fxapk.core.models import (
+    ADVICE_INVESTIGATE,
+    ADVICE_REVIEW,
+    AnalyzerResult,
+    Confidence,
+    Evidence,
+    Finding,
+    Lead,
+    LeadCategory,
+    Severity,
+)
 from fxapk.core.registry import BaseAnalyzer
-from fxapk.core.textutil import strip_url_tail as _strip_url_tail
+from fxapk.core.textutil import (
+    host_is_private,
+    parse_ipv4,
+    strip_url_tail as _strip_url_tail,
+    valid_url_host,
+)
+from fxapk.network.fingerprints import is_public_dns_resolver
 
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
 
 logger = logging.getLogger(__name__)
 
-# 仅 http/https 的对象 URL 可下载（ws/mqtt 等非配置对象通道由 endpoints 覆盖，此处不收）。
+# 仅 http/https 的对象 URL 可下载（ws/mqtt 等通道由 endpoints 覆盖，此处不收）。
 _URL_RE = re.compile(r"""https?://[^\s"'`<>()\[\]{}\\^|,;]+""", re.IGNORECASE)
+_NATIVE_ASCII_RE = re.compile(rb"[\x20-\x7e]{10,}")
+_NATIVE_PREFILTER_TOKENS: tuple[bytes, ...] = (
+    b"://",
+    b"dns-query",
+    b"TYPE_TXT",
+    b"resolveTxt",
+    b"InitialDirContext",
+)
 
-# dex 字符串扫描上限（与 endpoints 一致，防加固样本超大字符串池扫过久）。
+# 扫描预算上限（有界执行，防大包/加固样本拖垮）。
 _MAX_DEX_STRINGS = 200_000
+_MAX_RESOURCE_FILES = 500
+_MAX_RESOURCE_BYTES = 2 * 1024 * 1024
+_MAX_TOTAL_RESOURCE_BYTES = 16 * 1024 * 1024
+_MAX_SO_BYTES = 16 * 1024 * 1024
+_MAX_TOTAL_SO_BYTES = 64 * 1024 * 1024
+_MAX_DOH_EVIDENCE = 8
+_MAX_CANDIDATES = 256
+_MAX_DOH_ITEMS = 256
+_MAX_DOH_QNAMES_PER_URL = 16
+
+_EXTRA_TEXT_SUFFIXES: tuple[str, ...] = (
+    *TEXT_RESOURCE_SUFFIXES,
+    ".yaml",
+    ".yml",
+    ".ts",
+    ".vue",
+    ".wxml",
+)
+
+# DNS-TXT 引导 API 检测模式（DEX / JS / 资源）。
+_TYPE_TXT_RE = re.compile(r"\bTYPE_TXT\b")
+_RESOLVE_TXT_RE = re.compile(r"\bresolveTxt\b")
+_RESOLVE_TXT_DOMAIN_RE = re.compile(
+    r"""\bresolveTxt\s*\(\s*['"]([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)['"]""",
+)
+_DIR_CTX_TXT_DOMAIN_RE = re.compile(
+    r"""(?:getAttributes\s*\(\s*['"]|dns:///)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)""",
+)
+_TXT_LITERAL_RE = re.compile(r"""['"]TXT['"]""")
+
+_PUBLIC_DOH_SUFFIXES: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        item
+        for host in _PUBLIC_DOH_DOMAINS
+        for item in (host, ".".join(host.split(".")[-2:]) if host.count(".") >= 2 else host)
+    )
+)
+
+# 境内死信箱 / 对象存储法定受文主体（不含 _NON_RECIPIENT_MARKERS，直出协查文书）。
+_DOMESTIC_DEAD_DROP_RECIPIENTS: dict[str, str] = {
+    "gitee-raw": "深圳市奥思维网络科技有限公司（Gitee 码云）",
+    "aliyun-oss": "阿里云计算有限公司",
+    "tencent-cos": "腾讯云计算（北京）有限责任公司",
+    "huawei-obs": "华为云计算技术有限公司",
+    "qiniu": "上海七牛信息技术有限公司（七牛云）",
+    "upyun": "杭州又拍云科技有限公司（又拍云）",
+}
+
+_OVERSEAS_DEAD_DROP_RECIPIENTS: dict[str, str] = {
+    "github-raw": "GitHub, Inc.",
+    "github-gist": "GitHub, Inc.",
+    "telegraph": "Telegraph (Telegram)",
+    "pastebin-raw": "Pastebin",
+    "aws-s3": "Amazon Web Services, Inc.",
+    "cloudflare-r2": "Cloudflare, Inc.",
+}
+
+_DOMESTIC_DEAD_DROP_EVIDENCE: tuple[str, ...] = (
+    "上传者/Bucket 所属账号的实名认证（KYC）主体信息及注册时间",
+    "账号绑定手机号、邮箱与支付结算信息",
+    "涉案对象的上传记录、变更历史及操作来源 IP",
+    "涉案时段该对象的下载与访问 IP 日志",
+)
 
 _EVIDENCE_TO_OBTAIN: tuple[str, ...] = (
     "向对象存储/CDN 厂商调取该 bucket/对象的上传主体实名、访问日志与对象历史版本",
 )
 
+_OVERSEAS_DEAD_DROP_EVIDENCE: tuple[str, ...] = (
+    "在授权档抓取并多层解码该死信箱原始载荷，提取二级业务域名/IP 并固定原始内容哈希",
+    "必要时依法经跨境司法协助渠道调取上传账号元数据与操作日志",
+)
+
+_DOH_TXT_EVIDENCE: tuple[str, ...] = (
+    "在授权档拉取该 DoH TXT 引导地址并解码响应载荷，提取动态下发的二级域名/IP",
+    "核查所查询 TXT 域名注册商、权威 DNS 解析变更历史及对应账号信息",
+)
+
+
+def _is_public_doh_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    if not h:
+        return False
+    if is_public_dns_resolver(h):
+        return True
+    if any(h == marker or h.endswith("." + marker) for marker in _PUBLIC_DOH_SUFFIXES):
+        return True
+    return infra.is_known_infra(h)
+
+
+def _normalize_query_domain(raw: str) -> str | None:
+    cleaned = raw.strip().rstrip(".").lower()
+    if not cleaned or cleaned == "localhost" or len(cleaned) > 253:
+        return None
+    if parse_ipv4(cleaned) is not None:
+        return cleaned
+    if "." in cleaned and valid_url_host(cleaned):
+        return cleaned
+    return None
+
+
+@dataclass
+class _CandidateHit:
+    candidate: RemoteConfigCandidate
+    evidence_source: str
+
+
+@dataclass
+class _DohBootstrapState:
+    custom_doh_urls: set[str]
+    doh_txt_urls: dict[str, tuple[str, str]]  # url -> (ev_source, location)
+    txt_domains: set[str]
+    api_signals: set[str]
+    evidences: list[Evidence]
+    _ev_seen: set[tuple[str, str, str]]
+
+    @classmethod
+    def empty(cls) -> "_DohBootstrapState":
+        return cls(
+            custom_doh_urls=set(),
+            doh_txt_urls={},
+            txt_domains=set(),
+            api_signals=set(),
+            evidences=[],
+            _ev_seen=set(),
+        )
+
+    def add_evidence(self, source: str, location: str, snippet: str) -> None:
+        key = (source, location, snippet)
+        if key in self._ev_seen or len(self.evidences) >= _MAX_DOH_EVIDENCE:
+            return
+        self._ev_seen.add(key)
+        self.evidences.append(Evidence(source=source, location=location, snippet=truncate(snippet, 200)))
+
+    @property
+    def triggered(self) -> bool:
+        return bool(self.custom_doh_urls or self.doh_txt_urls or self.api_signals)
+
 
 class RemoteConfigAnalyzer(BaseAnalyzer):
-    """发现远程配置对象候选（被动）。"""
+    """发现远程配置、死信箱（T1481.001）与 DoH/DNS-TXT 二级配置引导线索（被动）。"""
 
     name = "remote_config"
+    requires: list[str] = []
     meta_key_categories = {
-        'dex_strings_truncated': 'coverage',
-        'remote_config_candidate_count': 'record',
-        'remote_config_source_scope': 'coverage',
+        "dex_strings_truncated": "coverage",
+        "remote_config_candidate_count": "record",
+        "remote_config_source_scope": "coverage",
     }
     meta_keys = frozenset(meta_key_categories)
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
+        result = AnalyzerResult(analyzer=self.name)
         rules = DiscoveryRules.load()
-        candidates: dict[str, RemoteConfigCandidate] = {}
+        candidates: dict[str, _CandidateHit] = {}
+        collector = EndpointCollector()
+        doh_state = _DohBootstrapState.empty()
+        scopes: list[str] = []
 
-        # ★截断先记局部量：本分析器最后才构造 AnalyzerResult，没法边扫边写 meta。
-        #   这条特别要紧——remote_config 找的就是配置对象候选，而配置链是取真实后端的入口；
-        #   截断导致"未发现候选"时若不吭声，读的人会以为这个样本不走远程配置。
-        truncated = False
+        platform = str(getattr(ctx, "platform", "android") or "android").strip().lower()
+        if platform == "web":
+            self._scan_web(ctx, result, rules, candidates, collector, doh_state, scopes)
+        else:
+            dex_failed_only = self._scan_android(
+                ctx, result, rules, candidates, collector, doh_state, scopes
+            )
+            if dex_failed_only:
+                result.error = "dex 字符串扫描失败"
+                return result
+
+        leads: list[Lead] = [self._to_lead(hit) for hit in candidates.values()]
+        seen_lead_urls = {lead.value for lead in leads}
+        for doh_url, (ev_source, location) in doh_state.doh_txt_urls.items():
+            if doh_url in seen_lead_urls:
+                continue
+            seen_lead_urls.add(doh_url)
+            leads.append(self._to_doh_txt_lead(doh_url, ev_source, location))
+
+        result.leads = leads
+        result.endpoints = collector.endpoints({"url": 0, "domain": 1, "ip": 2})
+        if doh_state.triggered:
+            result.findings.append(self._build_doh_finding(doh_state))
+
+        result.meta["remote_config_candidate_count"] = len(leads)
+        result.meta["remote_config_source_scope"] = "+".join(scopes) if scopes else "dex-strings"
+        return result
+
+    # ------------------------------------------------------------------
+    # 多源扫描：Android（DEX + 文本资源 + 有界 native .so）与 Web（文件 + HAR）
+    # ------------------------------------------------------------------
+
+    def _scan_android(
+        self,
+        ctx: "AnalysisContext",
+        result: AnalyzerResult,
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+        scopes: list[str],
+    ) -> bool:
+        has_dex = callable(getattr(ctx, "dex_strings", None))
+        has_files = callable(getattr(ctx, "list_files", None)) and callable(
+            getattr(ctx, "read_file", None)
+        )
+        has_native = callable(getattr(ctx, "native_libs", None)) or has_files
+
+        dex_ok = False
+        if has_dex:
+            dex_ok, dex_strings = collect_dex_strings(
+                ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result
+            )
+            if dex_ok:
+                scopes.append("dex-strings")
+                self._scan_dex_corpus(dex_strings, rules, candidates, collector, doh_state)
+            elif not has_files and not has_native:
+                return True
+
+        if has_files:
+            scanned_res = self._scan_text_assets(
+                ctx, rules, candidates, collector, doh_state, source="resource"
+            )
+            if scanned_res:
+                scopes.append("resources")
+
+        if has_native and callable(getattr(ctx, "read_file", None)):
+            scanned_so = self._scan_native(ctx, rules, candidates, collector, doh_state)
+            if scanned_so:
+                scopes.append("native")
+
+        return False
+
+    def _scan_web(
+        self,
+        ctx: "AnalysisContext",
+        result: AnalyzerResult,
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+        scopes: list[str],
+    ) -> None:
+        if callable(getattr(ctx, "list_files", None)) and callable(getattr(ctx, "read_file", None)):
+            self._scan_text_assets(
+                ctx, rules, candidates, collector, doh_state, source="web", web_mode=True
+            )
+            scopes.append("web-files")
+
         try:
-            for idx, s in enumerate(ctx.dex_strings()):
-                if idx >= _MAX_DEX_STRINGS:
-                    logger.warning(
-                        "[remote_config] dex 字符串超上限 %d，其余未扫（大型/加固样本）", _MAX_DEX_STRINGS
-                    )
-                    truncated = True
-                    break
-                if not isinstance(s, str) or "://" not in s:
-                    continue
-                for match in _URL_RE.finditer(s):
-                    url = _strip_url_tail(match.group(0))
-                    if url in candidates:
-                        continue
-                    cand = classify_config_url(url, f"dex-string[{idx}]", rules)
-                    if cand is not None:
-                        candidates[url] = cand
+            from fxapk.analyzers.web_har import decode_har_evidence
+
+            _har_result, bodies = decode_har_evidence(ctx)
         except Exception:
-            logger.exception("[remote_config] 扫描 dex 字符串失败")
-            return AnalyzerResult(analyzer=self.name, error="dex 字符串扫描失败")
+            logger.exception("[%s] 解析 WebContext HAR 正文失败", self.name)
+            return
 
-        leads = [self._to_lead(c) for c in candidates.values()]
-        meta: dict = {
-            "remote_config_candidate_count": len(leads),
-            "remote_config_source_scope": "dex-strings",  # 显式声明已扫范围（非静默截断）
-        }
-        if truncated:
-            meta[DEX_TRUNCATED_META_KEY] = True
-        return AnalyzerResult(analyzer=self.name, leads=leads, meta=meta)
+        if not bodies:
+            return
+        scopes.append("har")
+        total_bytes = 0
+        for body in bodies:
+            if total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
+                logger.warning("[%s] HAR 正文扫描达总字节上限，停止", self.name)
+                break
+            raw = body.data[:_MAX_RESOURCE_BYTES]
+            total_bytes += len(raw)
+            result.evidence_inputs[body.location] = body.provenance()
+            text = raw.decode("utf-8", errors="replace")
+            self._scan_text_block(
+                text,
+                ev_source="web",
+                location=body.location,
+                rules=rules,
+                candidates=candidates,
+                collector=collector,
+                doh_state=doh_state,
+            )
 
-    def _to_lead(self, cand: RemoteConfigCandidate) -> Lead:
+    def _scan_dex_corpus(
+        self,
+        dex_strings: list[str],
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+    ) -> None:
+        initial_dir_loc: tuple[str, str] | None = None
+        txt_literal_seen = False
+
+        for idx, s in enumerate(dex_strings):
+            if not s:
+                continue
+            loc = f"dex-string[{idx}]"
+            if "://" in s:
+                self._scan_urls_in_text(
+                    s,
+                    ev_source="dex",
+                    location=loc,
+                    rules=rules,
+                    candidates=candidates,
+                    collector=collector,
+                    doh_state=doh_state,
+                )
+            if "InitialDirContext" in s:
+                if initial_dir_loc is None:
+                    initial_dir_loc = (loc, s)
+            if s.strip() == "TXT" or _TXT_LITERAL_RE.search(s):
+                txt_literal_seen = True
+            self._scan_dns_txt_api_in_text(
+                s,
+                ev_source="dex",
+                location=loc,
+                collector=collector,
+                doh_state=doh_state,
+                check_dir_ctx_pair=False,
+            )
+
+        if initial_dir_loc is not None and txt_literal_seen:
+            loc, snippet = initial_dir_loc
+            doh_state.api_signals.add("InitialDirContext+TXT")
+            doh_state.add_evidence("dex", loc, f"{snippet} [TXT]")
+            for idx, s in enumerate(dex_strings):
+                if "dns:///" not in s:
+                    continue
+                for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(s):
+                    self._record_txt_domain(
+                        m.group(1),
+                        ev_source="dex",
+                        location=f"dex-string[{idx}]",
+                        snippet=m.group(0),
+                        collector=collector,
+                        doh_state=doh_state,
+                    )
+
+    def _scan_text_assets(
+        self,
+        ctx: "AnalysisContext",
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+        *,
+        source: str,
+        web_mode: bool = False,
+    ) -> bool:
+        try:
+            paths = sorted(p for p in ctx.list_files() if isinstance(p, str))
+        except Exception:
+            logger.exception("[%s] 枚举资源文件失败", self.name)
+            return False
+
+        scanned_count = 0
+        examined_any = False
+        total_bytes = 0
+        bounded_fn = getattr(ctx, "read_file_bounded", None)
+        decl_fn = getattr(ctx, "original_declared_size", None)
+        if not callable(decl_fn):
+            decl_fn = getattr(ctx, "declared_size", None)
+        for path in paths:
+            if scanned_count >= _MAX_RESOURCE_FILES or total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
+                logger.warning("[%s] 文本资源扫描达上限，剩余文件跳过", self.name)
+                break
+            low = path.replace("\\", "/").lower()
+            if low.endswith(BINARY_RESOURCE_SUFFIXES) or low.endswith(".har"):
+                continue
+            if web_mode:
+                if not low.endswith(_EXTRA_TEXT_SUFFIXES):
+                    continue
+            elif not is_text_resource(
+                low, suffixes=_EXTRA_TEXT_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
+            ):
+                continue
+
+            cap = min(_MAX_RESOURCE_BYTES, _MAX_TOTAL_RESOURCE_BYTES - total_bytes)
+            if cap <= 0:
+                break
+
+            if callable(decl_fn):
+                try:
+                    declared = decl_fn(path)
+                except Exception as exc:
+                    logger.debug("[%s] 查询资源声明大小失败：%s (%s)", self.name, path, type(exc).__name__)
+                    declared = None
+                if declared is not None:
+                    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+                        scanned_count += 1
+                        continue
+                    if declared > _MAX_RESOURCE_BYTES or total_bytes + declared > _MAX_TOTAL_RESOURCE_BYTES:
+                        scanned_count += 1
+                        continue
+
+            scanned_count += 1
+            raw_bytes: bytes | None = None
+            if callable(bounded_fn):
+                try:
+                    res = bounded_fn(path, cap)
+                except Exception:
+                    logger.exception("[%s] 有界读取文本资源失败：%s", self.name, path)
+                    total_bytes += cap
+                    continue
+                if isinstance(res, tuple) and len(res) == 2:
+                    raw, reason = res
+                    if reason == "actual_over_cap":
+                        total_bytes += cap
+                        continue
+                    if not isinstance(raw, (bytes, bytearray)):
+                        if reason == "declared_over_cap":
+                            total_bytes += cap
+                        continue
+                    raw_bytes = bytes(raw)
+                else:
+                    continue
+            else:
+                try:
+                    raw = ctx.read_file(path)
+                except Exception:
+                    logger.exception("[%s] 读取文本资源失败：%s", self.name, path)
+                    continue
+                if not isinstance(raw, (bytes, bytearray)):
+                    continue
+                raw_bytes = bytes(raw)
+
+            if not raw_bytes:
+                continue
+            if len(raw_bytes) > cap:
+                total_bytes += len(raw_bytes)
+                continue
+            total_bytes += len(raw_bytes)
+            examined_any = True
+            text = raw_bytes.decode("utf-8", errors="replace")
+            self._scan_text_block(
+                text,
+                ev_source=source,
+                location=path,
+                rules=rules,
+                candidates=candidates,
+                collector=collector,
+                doh_state=doh_state,
+            )
+        return examined_any
+
+    def _scan_native(
+        self,
+        ctx: "AnalysisContext",
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+    ) -> bool:
+        so_paths = app_so_paths(ctx, self.name)
+        if not so_paths:
+            return False
+        scanned = False
+        for path, data in iter_bounded_so_bytes(
+            ctx,
+            self.name,
+            so_paths,
+            max_bytes=_MAX_SO_BYTES,
+            max_total_bytes=_MAX_TOTAL_SO_BYTES,
+            budget_log_msg="[%s] native .so 累计读入达上限，剩余库未扫",
+        ):
+            scanned = True
+            for match in _NATIVE_ASCII_RE.finditer(data):
+                raw_run = match.group(0)
+                if not any(tok in raw_run for tok in _NATIVE_PREFILTER_TOKENS):
+                    continue
+                ascii_run = raw_run.decode("ascii", errors="ignore")
+                if not ascii_run:
+                    continue
+                self._scan_text_block(
+                    ascii_run,
+                    ev_source="native",
+                    location=path,
+                    rules=rules,
+                    candidates=candidates,
+                    collector=collector,
+                    doh_state=doh_state,
+                )
+        return scanned
+
+    def _scan_text_block(
+        self,
+        text: str,
+        *,
+        ev_source: str,
+        location: str,
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+    ) -> None:
+        if "://" in text:
+            self._scan_urls_in_text(
+                text,
+                ev_source=ev_source,
+                location=location,
+                rules=rules,
+                candidates=candidates,
+                collector=collector,
+                doh_state=doh_state,
+            )
+        self._scan_dns_txt_api_in_text(
+            text,
+            ev_source=ev_source,
+            location=location,
+            collector=collector,
+            doh_state=doh_state,
+            check_dir_ctx_pair=True,
+        )
+
+    def _scan_urls_in_text(
+        self,
+        text: str,
+        *,
+        ev_source: str,
+        location: str,
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+    ) -> None:
+        for match in _URL_RE.finditer(text):
+            url = _strip_url_tail(match.group(0))
+            if not url:
+                continue
+            if url not in candidates and len(candidates) < _MAX_CANDIDATES:
+                cand = classify_config_url(url, location, rules)
+                if cand is not None:
+                    candidates[url] = _CandidateHit(candidate=cand, evidence_source=ev_source)
+            self._inspect_doh_url(
+                url,
+                ev_source=ev_source,
+                location=location,
+                collector=collector,
+                doh_state=doh_state,
+            )
+
+    def _record_txt_domain(
+        self,
+        raw_domain: str,
+        *,
+        ev_source: str,
+        location: str,
+        snippet: str,
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+    ) -> None:
+        qname = _normalize_query_domain(raw_domain)
+        if not qname or _is_public_doh_host(qname):
+            return
+        if qname not in doh_state.txt_domains:
+            if len(doh_state.txt_domains) >= _MAX_DOH_ITEMS:
+                return
+            doh_state.txt_domains.add(qname)
+        ev = Evidence(source=ev_source, location=location, snippet=truncate(snippet, 200))
+        collector.add(
+            qname,
+            "ip" if parse_ipv4(qname) is not None else "domain",
+            ev,
+            is_private=host_is_private(qname),
+        )
+
+    def _inspect_doh_url(
+        self,
+        url: str,
+        *,
+        ev_source: str,
+        location: str,
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+    ) -> None:
+        safe = parse_http_url_safe(url)
+        if safe is None:
+            return
+        parsed, host, _segments = safe
+        if not valid_url_host(host) or host == "localhost":
+            return
+        low_path = (parsed.path or "").lower()
+        has_dns_query_path = "/dns-query" in low_path
+        is_doh_endpoint = has_dns_query_path or low_path.endswith("/resolve")
+        if not is_doh_endpoint:
+            return
+
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+        q_types = [v.strip().upper() for k, vs in qs.items() if k.lower() == "type" for v in vs]
+        is_txt_query = any(v in ("TXT", "16") for v in q_types)
+        q_names: list[str] = []
+        seen_qnames: set[str] = set()
+        for k, vs in qs.items():
+            if k.lower() != "name":
+                continue
+            for v in vs:
+                if len(q_names) >= _MAX_DOH_QNAMES_PER_URL:
+                    break
+                norm = _normalize_query_domain(v)
+                if norm is not None and norm not in seen_qnames:
+                    seen_qnames.add(norm)
+                    q_names.append(norm)
+            if len(q_names) >= _MAX_DOH_QNAMES_PER_URL:
+                break
+
+        is_custom_doh = has_dns_query_path and not _is_public_doh_host(host)
+        is_doh_txt = is_txt_query and bool(q_names)
+        if not (is_custom_doh or is_doh_txt):
+            return
+
+        ev = Evidence(source=ev_source, location=location, snippet=truncate(url, 200))
+        if is_custom_doh:
+            if url not in doh_state.custom_doh_urls and len(doh_state.custom_doh_urls) < _MAX_DOH_ITEMS:
+                doh_state.custom_doh_urls.add(url)
+            doh_state.add_evidence(ev_source, location, url)
+            is_clear = parsed.scheme.lower() == "http"
+            host_ip = parse_ipv4(host)
+            is_priv = host_is_private(host)
+            collector.add(url, "url", ev, is_cleartext=is_clear, is_private=is_priv)
+            collector.add(
+                host,
+                "ip" if host_ip is not None else "domain",
+                ev,
+                is_cleartext=is_clear,
+                is_private=is_priv,
+            )
+
+        if is_doh_txt:
+            if url not in doh_state.doh_txt_urls and len(doh_state.doh_txt_urls) < _MAX_DOH_ITEMS:
+                doh_state.doh_txt_urls[url] = (ev_source, location)
+            doh_state.add_evidence(ev_source, location, url)
+            for qname in q_names:
+                self._record_txt_domain(
+                    qname,
+                    ev_source=ev_source,
+                    location=location,
+                    snippet=url,
+                    collector=collector,
+                    doh_state=doh_state,
+                )
+
+    def _scan_dns_txt_api_in_text(
+        self,
+        text: str,
+        *,
+        ev_source: str,
+        location: str,
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+        check_dir_ctx_pair: bool,
+    ) -> None:
+        if _TYPE_TXT_RE.search(text):
+            doh_state.api_signals.add("TYPE_TXT")
+            doh_state.add_evidence(ev_source, location, "TYPE_TXT")
+
+        if _RESOLVE_TXT_RE.search(text):
+            doh_state.api_signals.add("resolveTxt")
+            doh_state.add_evidence(ev_source, location, "resolveTxt")
+            for m in _RESOLVE_TXT_DOMAIN_RE.finditer(text):
+                self._record_txt_domain(
+                    m.group(1),
+                    ev_source=ev_source,
+                    location=location,
+                    snippet=m.group(0),
+                    collector=collector,
+                    doh_state=doh_state,
+                )
+
+        if check_dir_ctx_pair and "InitialDirContext" in text and _TXT_LITERAL_RE.search(text):
+            doh_state.api_signals.add("InitialDirContext+TXT")
+            doh_state.add_evidence(ev_source, location, 'InitialDirContext ["TXT"]')
+            for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(text):
+                self._record_txt_domain(
+                    m.group(1),
+                    ev_source=ev_source,
+                    location=location,
+                    snippet=m.group(0),
+                    collector=collector,
+                    doh_state=doh_state,
+                )
+
+    # ------------------------------------------------------------------
+    # Lead / Finding 构造
+    # ------------------------------------------------------------------
+
+    def _to_lead(self, hit: _CandidateHit) -> Lead:
+        cand = hit.candidate
+        ev = Evidence(source=hit.evidence_source, location=cand.source_ref, snippet=cand.url[:200])
+
+        domestic_recipient = _DOMESTIC_DEAD_DROP_RECIPIENTS.get(cand.store_kind)
+        if domestic_recipient is not None and "dead-drop-url" in cand.reasons:
+            notes = (
+                f"境内对象存储/代码托管死信箱对象（{cand.store_kind}，MITRE T1481.001）；"
+                f"命中：{', '.join(cand.reasons)}。可依法向受文主体调取上传者/Bucket 实名与访问日志，"
+                "亦可在授权档拉取并多层解码动态域名/IP 池。"
+            )
+            return Lead(
+                category=LeadCategory.REMOTE_CONFIG,
+                value=cand.url,
+                subject=domestic_recipient,
+                where_to_request=domestic_recipient,
+                evidence_to_obtain=list(_DOMESTIC_DEAD_DROP_EVIDENCE),
+                confidence=Confidence.HIGH,
+                source_refs=[ev],
+                notes=notes,
+                advice=ADVICE_INVESTIGATE,
+            )
+
+        overseas_recipient = _OVERSEAS_DEAD_DROP_RECIPIENTS.get(cand.store_kind)
+        if overseas_recipient is not None and "dead-drop-url" in cand.reasons:
+            notes = (
+                f"境外公开托管/对象存储死信箱 URL（{cand.store_kind}，MITRE T1481.001）；"
+                f"命中：{', '.join(cand.reasons)}。保留完整原始地址，授权档可下载并剥离 HTML/多层编码载荷。"
+            )
+            return Lead(
+                category=LeadCategory.REMOTE_CONFIG,
+                value=cand.url,
+                where_to_request=overseas_recipient,
+                evidence_to_obtain=list(_OVERSEAS_DEAD_DROP_EVIDENCE),
+                confidence=Confidence.HIGH,
+                source_refs=[ev],
+                notes=notes,
+                advice=ADVICE_REVIEW,
+            )
+
         notes = (
             f"远程配置对象候选（{cand.store_kind}）；命中：{', '.join(cand.reasons)}。"
             "授权档可下载 + 多层解码，取其中的动态域名/IP 池。"
@@ -101,7 +803,48 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             where_to_request=cand.store_kind if cand.store_kind != "http" else None,
             evidence_to_obtain=list(_EVIDENCE_TO_OBTAIN),
             confidence=Confidence.MEDIUM,
-            source_refs=[Evidence(source="dex", location=cand.source_ref, snippet=cand.url[:200])],
+            source_refs=[ev],
             notes=notes,
-            advice="待核",  # 静态候选、未下载解码，不下"建议调证"结论
+            advice=ADVICE_REVIEW,
+        )
+
+    def _to_doh_txt_lead(self, url: str, ev_source: str, location: str) -> Lead:
+        return Lead(
+            category=LeadCategory.REMOTE_CONFIG,
+            value=url,
+            where_to_request=None,
+            evidence_to_obtain=list(_DOH_TXT_EVIDENCE),
+            confidence=Confidence.HIGH,
+            source_refs=[Evidence(source=ev_source, location=location, snippet=truncate(url, 200))],
+            notes="DoH DNS-TXT 二级配置引导 URL（MITRE T1481.001 / T1071.004）；授权档可直接拉取并解码 TXT 载荷。",
+            advice=ADVICE_REVIEW,
+        )
+
+    def _build_doh_finding(self, doh_state: _DohBootstrapState) -> Finding:
+        summary_parts: list[str] = []
+        if doh_state.custom_doh_urls:
+            summary_parts.append(f"自定义 DoH 模板 {len(doh_state.custom_doh_urls)} 条")
+        if doh_state.doh_txt_urls:
+            summary_parts.append(f"DoH TXT 引导 URL {len(doh_state.doh_txt_urls)} 条")
+        if doh_state.txt_domains:
+            summary_parts.append("TXT 查询域名：" + "、".join(sorted(doh_state.txt_domains)[:4]))
+        if doh_state.api_signals:
+            summary_parts.append("DNS-TXT 查询调用：" + "、".join(sorted(doh_state.api_signals)))
+        detail = "；".join(summary_parts)
+        return Finding(
+            id="DEAD-DROP-DOH-TXT-BOOTSTRAP",
+            title="疑似 DoH / DNS-TXT 二级配置引导通道",
+            severity=Severity.HIGH,
+            confidence=Confidence.HIGH if (doh_state.custom_doh_urls or doh_state.doh_txt_urls) else Confidence.MEDIUM,
+            category="network",
+            description=(
+                f"样本静态检出通过自定义 DoH（/dns-query）或 DNS TXT 记录拉取动态二级配置的引导特征（{detail}）。"
+                "区别于常规商用 HTTPDNS/公共 DoH 解析，该模式常用于隐藏真实控制端地址并动态轮换域名/IP 池。"
+            ),
+            recommendation=(
+                "核查自定义 DoH 服务端及所查询 TXT 域名的注册商、权威解析与托管归属；"
+                "在授权档使用 --online --mode authorized-active 拉取并解码对应配置载荷，固定二级端点证据。"
+            ),
+            evidences=list(doh_state.evidences),
+            references=["MITRE ATT&CK T1481.001", "MITRE ATT&CK T1071.004"],
         )

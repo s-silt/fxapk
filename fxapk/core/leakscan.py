@@ -462,6 +462,26 @@ ALLOWED_DOMAINS: frozenset[str] = frozenset({
     "android.com",
     "w3.org",
     "apache.org",
+    # 死信箱 / 公共托管与对象存储平台裸域（不含通配多租户后缀，避免屏蔽真实租户桶泄漏检查）
+    "gitee.com",
+    "www.gitee.com",
+    "telegra.ph",
+    "pastebin.com",
+    "www.pastebin.com",
+    "telegram.org",
+    "t.me",
+    "aliyuncs.com",
+    "myqcloud.com",
+    "myhuaweicloud.com",
+    "amazonaws.com",
+    "r2.cloudflarestorage.com",
+    "clouddn.com",
+    "qiniucdn.com",
+    "qbox.me",
+    "qnssl.com",
+    "upaiyun.com",
+    "upcdn.net",
+    "bspapp.com",
 })
 
 #: 允许的域名后缀（含其全部子域）。★提供方的 API 子域（``api.abuseipdb.com`` /

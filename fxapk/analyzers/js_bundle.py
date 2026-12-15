@@ -42,6 +42,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from fxapk.config.discover import classify_dead_drop_url
 from fxapk.core import infra
 from fxapk.core.tld_policy import BARE_STRICT_TLDS as _SAFE_BARE_TLDS
 from fxapk.core.models import (
@@ -967,6 +968,8 @@ class JsBundleAnalyzer(BaseAnalyzer):
         for sub in rules.noise_substrings:
             if sub.lower() in low_full:
                 return True
+        if "://" in full and classify_dead_drop_url(full) is not None:
+            return False
         host = host.lower().rstrip(".")
         for nh in rules.noise_hosts:
             if host == nh or host.endswith("." + nh):

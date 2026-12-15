@@ -31,6 +31,20 @@ store_families:
     - "*.qiniucdn.com"
     - "*.qbox.me"
     - "*.qnssl.com"
+  upyun:
+    - "*.b0.upaiyun.com"  # leak-scan: allow Upyun b0 storage family pattern
+    - "*.upaiyun.com"
+    - "*.upcdn.net"
+  cloudflare-r2:
+    - "*.r2.cloudflarestorage.com"
+    - "*.r2.dev"
+
+# 公开文本/代码托管死信箱（MITRE T1481.001）由 discover.classify_dead_drop_url 按精确路径形态识别：
+#   - raw.githubusercontent.com/<user>/<repo>/<ref>/<path>
+#   - gist.githubusercontent.com/<user>/<gist_id>/raw/...
+#   - gitee.com/<user>/<repo>/raw/<ref>/<path>
+#   - telegra.ph/<slug>
+#   - pastebin.com/raw/<paste_id>
 
 # 配置类对象后缀（object_path 结尾命中）
 config_object_exts:

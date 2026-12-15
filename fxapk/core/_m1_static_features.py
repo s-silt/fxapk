@@ -85,8 +85,10 @@ def static_presence(meta: Mapping[str, Any]) -> Presence:
         ):
             present.add("public_config_firebase")
     count = meta.get("remote_config_candidate_count")
+    scope = meta.get("remote_config_source_scope")
     if (
-        meta.get("remote_config_source_scope") == "dex-strings"
+        isinstance(scope, str)
+        and (scope == "dex-strings" or "dex-strings" in scope.split("+"))
         and type(count) is int and 1 <= count <= 2**31 - 1
     ):
         present.add("public_config_candidate")
