@@ -1,6 +1,7 @@
 """Explicit bounded active observations. Never App contact or origin proof."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from datetime import datetime, timezone
 import base64
@@ -22,7 +23,14 @@ from fxapk.core.pinned_transport import connect_first, resolve_public
 from fxapk.core.report_schema import ensure_writable_report_version
 from fxapk.report.json import _to_jsonable
 
-__all__ = ["build_plan", "probe_tls", "run_plan", "verify_certificate_ownership"]
+__all__ = [
+    "build_plan",
+    "evaluate_sni_differential",
+    "probe_quic",
+    "probe_tls",
+    "run_plan",
+    "verify_certificate_ownership",
+]
 
 META_WRITE_OWNER = "core.probe_target"
 META_WRITE_CATEGORIES = {"network_attribution": "signal", "closure": "signal", "mode": "signal"}
@@ -113,11 +121,43 @@ def probe_tls(plan: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
         if check != "tls":
             # Chain validation remains mandatory; no host identity claim for comparison SNI.
             context.check_hostname = False
-        secured = context.wrap_socket(raw, server_hostname=sni)
-        der = secured.getpeercert(binary_form=True) or b""
-        if not der or len(der) > plan["max_bytes"]:
-            raise ValueError("certificate_missing_or_budget_exceeded")
-        certificate: Any = secured.getpeercert() or {}
+        if (
+            callable(getattr(context, "wrap_bio", None))
+            and callable(getattr(raw, "sendall", None))
+            and callable(getattr(raw, "recv", None))
+        ):
+            from fxapk.network.active_tls_quic import probe_tls_server_fingerprint
+
+            fp_info, der = probe_tls_server_fingerprint(
+                raw,
+                sni=sni,
+                deadline=deadline,
+                max_bytes=plan["max_bytes"],
+                check_hostname=check == "tls",
+                verify_cert=True,
+                alpn_protocols=("h2", "http/1.1"),
+                ssl_context=context,
+            )
+            for fp_key in ("ja4s", "ja4x", "alpn", "tls_version", "cipher_suite", "refusal_shape"):
+                if fp_info.get(fp_key) is not None:
+                    row[fp_key] = fp_info[fp_key]
+            row["consumed_bytes"] = int(fp_info.get("consumed_bytes") or 0)
+            if fp_info.get("handshake_ok") is not True:
+                row["error_type"] = str(fp_info.get("error_type") or "SSLError")
+                return row, b""
+            certificate: Any = fp_info.get("peer_cert") or {}
+        else:
+            secured = context.wrap_socket(raw, server_hostname=sni)
+            der = secured.getpeercert(binary_form=True) or b""
+            if not der or len(der) > plan["max_bytes"]:
+                raise ValueError("certificate_missing_or_budget_exceeded")
+            certificate = secured.getpeercert() or {}
+            sel_alpn = getattr(secured, "selected_alpn_protocol", None)
+            if callable(sel_alpn) and isinstance(alpn := sel_alpn(), str) and alpn:
+                row["alpn"] = alpn
+            ver_fn = getattr(secured, "version", None)
+            if callable(ver_fn) and isinstance(tls_ver := ver_fn(), str) and tls_ver:
+                row["tls_version"] = tls_ver
         sans = sorted({value.lower().rstrip(".") for kind, value in certificate.get("subjectAltName", []) if kind == "DNS" and isinstance(value, str)})
         from fxapk.core.origin_check import is_shared_cdn_or_platform_cert, parse_leaf_certificate_der
 
@@ -134,8 +174,8 @@ def probe_tls(plan: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
             if (check == "tls" and matches and not shared_cert)
             else "not_confirmed"
         )
-        for extra_key in ("certificate_subject", "certificate_issuer", "certificate_policy_oids"):
-            if extra_key in cert_info:
+        for extra_key in ("certificate_subject", "certificate_issuer", "certificate_policy_oids", "ja4x"):
+            if extra_key in cert_info and extra_key not in row:
                 row[extra_key] = cert_info[extra_key]
         row.update(tls_verified=check == "tls", chain_verified=True, hostname_verified=check == "tls",
                    certificate_sha256=hashlib.sha256(der).hexdigest(), san=sans,
@@ -152,6 +192,47 @@ def probe_tls(plan: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
     return row, der
 
 
+def probe_quic(plan: dict[str, Any]) -> dict[str, Any]:
+    """Run one bounded single-packet QUIC v1 Initial probe (authorized-active only)."""
+    from fxapk.network.active_tls_quic import probe_quic_server_fingerprint
+
+    timeout = min(plan["window"], 15)
+    return probe_quic_server_fingerprint(
+        target=plan["target"],
+        sni=plan["business_host"],
+        port=int(plan.get("port") or 443),
+        deadline=time.monotonic() + timeout,
+        max_bytes=int(plan["max_bytes"]),
+    )
+
+
+def evaluate_sni_differential(
+    target_row: Mapping[str, Any], random_row: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Deterministically compare target SNI vs pseudo-random SNI (within tls signal family)."""
+    refusal = random_row.get("refusal_shape")
+    out: dict[str, Any] = {
+        "differential_observed": False,
+        "basis": "none",
+        "random_sni_outcome": random_row.get("outcome"),
+        "random_sni_refusal_shape": refusal if isinstance(refusal, Mapping) else None,
+    }
+    if target_row.get("tls_verified") is not True or target_row.get("origin_status") != "candidate_matched":
+        return out
+    if isinstance(refusal, Mapping) and refusal.get("kind"):
+        out.update(differential_observed=True, basis=f"refusal:{refusal['kind']}")
+        return out
+    if random_row.get("outcome") == "failed":
+        out.update(differential_observed=True, basis="random_sni_failed")
+        return out
+    for field, basis in (("certificate_sha256", "certificate_changed"), ("ja4x", "ja4x_changed"), ("ja4s", "ja4s_changed")):
+        a, b = str(target_row.get(field) or ""), str(random_row.get(field) or "")
+        if a and b and a != b:
+            out.update(differential_observed=True, basis=basis)
+            return out
+    return out
+
+
 _ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
 
 
@@ -163,7 +244,7 @@ def _signal_families(signals: Any) -> set[str]:
         sig = str(raw or "")
         if sig.startswith("body_"):
             families.add("body")
-        elif sig.startswith("tls_"):
+        elif sig.startswith(("tls_", "quic_")):
             families.add("tls")
         elif sig.startswith(("header_", "host_compare_")):
             families.add("header_or_host")
@@ -203,7 +284,7 @@ def aggregate_origin_status(rows: list[dict[str, Any]]) -> str:
             if r.get("origin_status") in {"candidate_matched", "confirmed"}:
                 other_positive = True
                 fams = _signal_families(r.get("matched_signals"))
-                if not fams and str(r.get("check") or "").startswith("tls"):
+                if not fams and (str(r.get("check") or "").startswith("tls") or r.get("check") == "quic"):
                     fams.add("tls")
                 elif not fams and r.get("check") == "host-compare":
                     fams.add("header_or_host")
@@ -250,13 +331,29 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
             elif plan["target"] in plan["allow"]:
                 budget["requests"] -= 1
                 row, der = probe_tls({**plan, "tls_check": check, "window": remaining, "max_bytes": budget["bytes"]})
-                budget["bytes"] -= len(der)
+                budget["bytes"] -= max(len(der), int(row.get("consumed_bytes") or 0))
             row["certificate_ownership"] = verify_certificate_ownership(
                 ownership_material, ownership_key, row.get("certificate_sha256", ""), plan["business_host"]) if check == "tls" else {"status": "unknown"}
             if der:
                 row["certificate_der_base64"] = base64.b64encode(der).decode("ascii")
             row["independent_tls_bindings"] = verify_tls_bindings(binding_material, binding_key,
                 row.get("peer_ip", ""), row.get("certificate_sha256", ""), row.get("observed_at", ""))
+            if check == "tls-random-sni":
+                prior_tls = next((r for r in executed_rows if r.get("check") == "tls"), None)
+                if prior_tls is not None:
+                    diff = evaluate_sni_differential(prior_tls, row)
+                    row["sni_differential"] = diff
+                    if diff["differential_observed"] is True:
+                        row["origin_status"] = "candidate_matched"
+                        row["matched_signals"] = sorted({*(row.get("matched_signals") or []), "tls_sni_differential_observed"})
+        elif check == "quic":
+            remaining = budget["deadline"] - time.monotonic()
+            if remaining <= 0 or budget["bytes"] <= 0 or budget["requests"] <= 0:
+                row["outcome"] = "skipped_budget_exhausted"
+            elif plan["target"] in plan["allow"]:
+                budget["requests"] -= 1
+                row = probe_quic({**plan, "window": remaining, "max_bytes": budget["bytes"]})
+                budget["bytes"] -= int(row.get("consumed_bytes") or 0)
         else:
             row = run_http_check(check, plan, budget)
         executed_rows.append(row)

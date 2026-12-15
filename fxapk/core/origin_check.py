@@ -180,11 +180,16 @@ def is_shared_cdn_or_platform_cert(
 
 
 def parse_leaf_certificate_der(der_bytes: bytes) -> dict[str, Any]:
-    """Parse X.509 leaf DER bytes into digest, subject, issuer, SANs, and policy OIDs."""
+    """Parse X.509 leaf DER bytes into digest, JA4X, subject, issuer, SANs, and policy OIDs."""
+    from fxapk.network.fingerprints import ja4x_cert
+
     info: dict[str, Any] = {
         "certificate_sha256": hashlib.sha256(der_bytes).hexdigest(),
         "certificate_der_base64": base64.b64encode(der_bytes).decode("ascii"),
     }
+    ja4x_val = ja4x_cert(der_bytes)
+    if ja4x_val is not None:
+        info["ja4x"] = ja4x_val
     try:
         from cryptography import x509
         from cryptography.x509.oid import NameOID
@@ -369,6 +374,12 @@ def fetch_resource(
                 cert_info = parse_leaf_certificate_der(bytes(der))
                 result.update(cert_info)
                 result["tls_verified"] = True
+                sel_alpn = getattr(sock, "selected_alpn_protocol", None)
+                if callable(sel_alpn) and isinstance(alpn := sel_alpn(), str) and alpn:
+                    result["alpn"] = alpn
+                ver_fn = getattr(sock, "version", None)
+                if callable(ver_fn) and isinstance(tls_ver := ver_fn(), str) and tls_ver:
+                    result["tls_version"] = tls_ver
                 if "certificate_san" not in result:
                     try:
                         peer_dict = getpeercert()
@@ -486,14 +497,72 @@ def _verified_cert_fields(obs: Mapping[str, Any]) -> dict[str, Any] | None:
         "certificate_sha256": declared_sha,
         "certificate_subject": obs.get("certificate_subject") or {},
         "certificate_san": obs.get("certificate_san") or obs.get("san") or [],
+        **({"ja4x": obs["ja4x"]} if isinstance(obs.get("ja4x"), str) and obs["ja4x"] else {}),
     }
 
 
-def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> list[str]:
+def _sni_differential_observed(
+    candidate: Mapping[str, Any], cand_cert: Mapping[str, Any]
+) -> bool:
+    """True when verified non-shared target SNI differs from pseudo-random SNI (refusal or cert/JA4S change)."""
+    rand_obs = candidate.get("tls_random_sni")
+    if not isinstance(rand_obs, Mapping):
+        return False
+    refusal = rand_obs.get("refusal_shape")
+    if isinstance(refusal, Mapping) and refusal.get("kind"):
+        return True
+    if rand_obs.get("outcome") == "failed":
+        return True
+    cand_sha = str(cand_cert.get("certificate_sha256") or "").lower()
+    rand_sha = str(rand_obs.get("certificate_sha256") or "").lower()
+    if cand_sha and rand_sha and cand_sha != rand_sha:
+        return True
+    cand_ja4x = str(cand_cert.get("ja4x") or "")
+    rand_ja4x = str(rand_obs.get("ja4x") or "")
+    if cand_ja4x and rand_ja4x and cand_ja4x != rand_ja4x:
+        return True
+    cand_ja4s = str(candidate.get("ja4s") or "")
+    rand_ja4s = str(rand_obs.get("ja4s") or "")
+    return bool(cand_ja4s and rand_ja4s and cand_ja4s != rand_ja4s)
+
+
+def _tls_stack_signals(
+    reference: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    ref_cert: Mapping[str, Any] | None,
+    cand_cert: Mapping[str, Any] | None,
+) -> list[str]:
+    """Auxiliary TLS/QUIC stack-consistency signals (never standalone origin confirmation)."""
+    from fxapk.network.fingerprints import JA4S_CANONICAL_RE, JA4X_CANONICAL_RE
+
     signals: list[str] = []
+    ref_ja4s = str(reference.get("ja4s") or "")
+    cand_ja4s = str(candidate.get("ja4s") or "")
+    if ref_ja4s and ref_ja4s == cand_ja4s and JA4S_CANONICAL_RE.fullmatch(cand_ja4s):
+        signals.append("tls_ja4s_match")
+    ref_ja4x = str((ref_cert or {}).get("ja4x") or reference.get("ja4x") or "")
+    cand_ja4x = str((cand_cert or {}).get("ja4x") or "")
+    if ref_ja4x and ref_ja4x == cand_ja4x and JA4X_CANONICAL_RE.fullmatch(cand_ja4x):
+        signals.append("tls_ja4x_match")
+    ref_alpn = str(reference.get("alpn") or "").strip().lower()
+    cand_alpn = str(candidate.get("alpn") or "").strip().lower()
+    if ref_alpn and ref_alpn == cand_alpn:
+        signals.append("tls_alpn_match")
+    ref_quic = reference.get("quic")
+    cand_quic = candidate.get("quic")
+    if isinstance(ref_quic, Mapping) and isinstance(cand_quic, Mapping):
+        rq_ja4s = str(ref_quic.get("ja4s") or "")
+        cq_ja4s = str(cand_quic.get("ja4s") or "")
+        if rq_ja4s and rq_ja4s == cq_ja4s and JA4S_CANONICAL_RE.fullmatch(cq_ja4s):
+            signals.append("tls_quic_stack_consistent")
+    return signals
+
+
+def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    strong_signals: list[str] = []
     cand_cert = _verified_cert_fields(candidate)
     if cand_cert is None:
-        return signals
+        return strong_signals, []
     cand_subj = cand_cert.get("certificate_subject")
     cand_org = (
         cand_subj.get("organization")
@@ -510,7 +579,7 @@ def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) ->
         sans=cand_sans_list,
         edge_provider_observation=cand_edge,
     ):
-        return signals
+        return strong_signals, []
 
     ref_cert = _verified_cert_fields(reference)
     ref_sha = str(ref_cert.get("certificate_sha256") or "").lower() if ref_cert is not None else ""
@@ -535,13 +604,16 @@ def _cert_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) ->
             sans=ref_sans_list,
             edge_provider_observation=_candidate_edge_observation(reference),
         ):
-            signals.append("tls_cert_fingerprint_match")
+            strong_signals.append("tls_cert_fingerprint_match")
 
     ref_request = reference.get("request")
     ref_host = str(ref_request.get("host") or "") if isinstance(ref_request, Mapping) else ""
     if ref_host and san_matches_host(ref_host, cand_sans_list):
-        signals.append("tls_san_covers_reference_host")
-    return signals
+        strong_signals.append("tls_san_covers_reference_host")
+    if _sni_differential_observed(candidate, cand_cert):
+        strong_signals.append("tls_sni_differential_observed")
+    stack_signals = _tls_stack_signals(reference, candidate, ref_cert, cand_cert)
+    return strong_signals, stack_signals
 
 
 def _header_or_host_signals(reference: Mapping[str, Any], candidate: Mapping[str, Any]) -> list[str]:
@@ -610,19 +682,25 @@ def compare_resources(reference: dict[str, Any], candidate: dict[str, Any]) -> d
         reference.get("body_sha256") == candidate.get("body_sha256")
         and reference.get("body_bytes") == candidate.get("body_bytes")
     )
-    tls_signals = _cert_signals(reference, candidate)
-    tls_match = bool(tls_signals)
+    strong_tls_signals, tls_stack_signals = _cert_signals(reference, candidate)
+    tls_match = bool(strong_tls_signals)
     header_signals = _header_or_host_signals(reference, candidate)
     header_or_host_match = bool(header_signals)
 
     matched_signals: list[str] = []
     if body_match:
         matched_signals.append("body_sha256_match")
-    matched_signals.extend(tls_signals)
+    matched_signals.extend(strong_tls_signals)
+    if tls_match:
+        # Stack fingerprints (JA4S/JA4X/ALPN/QUIC) stay within the single tls family
+        # and are never allowed to forge confirmed without a strong binding signal.
+        matched_signals.extend(tls_stack_signals)
     matched_signals.extend(header_signals)
 
     signal_count = int(body_match) + int(tls_match) + int(header_or_host_match)
     result["matched_signals"] = matched_signals
+    if tls_stack_signals:
+        result["tls_stack_signals"] = tls_stack_signals
     result["signal_summary"] = {
         "body_match": body_match,
         "tls_match": tls_match,

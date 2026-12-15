@@ -20,7 +20,7 @@ fxapk digest out/app.json
 - **离线静态分析与摘要**：无需设备即可分析 APK、检查本机环境并输出低 token `digest`，保留来源、归属链与覆盖缺口。
 - **扩展证据与配套插件**：网页材料分析、无损证据归档、离线复核、离线回执链、授权设备采集及只读 MCP 投影等可选插件用法详见 [USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) 与配套指南。
 
-**2.6 新增：**常驻单 FD Job Object 隔离解析会话、两遍有界流式二进制 AXML（抗垃圾字符串池膨胀）、五大核心分析器无损热循环加速与 ARSC 整型/布尔/XML 别名解析；本地报告与协查文书完整保留原始云/SaaS 凭据与带路径/查询参数 URL（默认有限脱敏严格收敛于 `digest` 与只读 `fxapk-mcp`）；`fxapk-hermes` 升级表驱动 v84–v99 且默认 `--hermes auto` 自动静态提取，`fxapk-flutter` 支持免 Docker 原生提取 Dart AOT UTF-16LE/ASCII 静态 URL 与中文业务词并接入 RD6 校准语料；落地离线 V2/V3/V3.1 验签与侧载双平面评估（`recognize sideload`）；已装 `fxapk-rea`/`fxapk-ebpf` 默认懒加载启用，支持授权源站实证确认、调证回执晋升、Root 真机自动旁路并表、内置 `--antidetect native`、包名模式 `recover-runtime` 与 `cryptography` 51 兼容。详见[更新记录](CHANGELOG.md#260)。
+**2.7 新增：**Frida 17 全栈兼容与 Android 16 KB 页/ELF 对齐；跨端 WebRTC/RTC 接管与商业音视频 AppID/TURN 分析器；Dead-Drop（T1481.001）与 HTML 剥离、DoH/TXT 动态引导发现及 `uni-app x` DEX 回退提取；纯标准库 DEX 字符串反混淆与 Root `eCapture` 零注入 TLS/QUIC 采集后端；被动 `JA4S`/`JA4X`（TCP 多段握手重组与 QUIC `server in` Initial 解密，严禁伪造 TLS 1.3/QUIC 证书指纹、保持 `evidence-admission/1` 索引兼容）与授权主动 TLS 1.3/QUIC 服务端指纹核验（`wrap_bio` 拒连形态、单包 QUIC Initial 与 SNI 差分比对）。详见[更新记录](CHANGELOG.md#270)。
 
 ## 文档入口
 

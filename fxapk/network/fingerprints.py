@@ -6,6 +6,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import struct
 import urllib.parse
 
 __all__ = [
@@ -13,6 +14,9 @@ __all__ = [
     "KNOWN_INTERCEPT_IPS",
     "AUTHORITATIVE_DNS_HOSTS",
     "PUBLIC_DNS_RESOLVERS",
+    "HELLO_RETRY_REQUEST_RANDOM",
+    "JA4S_CANONICAL_RE",
+    "JA4X_CANONICAL_RE",
     "is_authoritative_dns_host",
     "is_infrastructure_endpoint",
     "is_known_intercept_ip",
@@ -25,7 +29,12 @@ __all__ = [
     "sanitize_http_path",
     "stable_digest",
     "TlsClientHelloFields",
+    "TlsServerHelloFields",
     "ja4_client",
+    "ja4s_server",
+    "ja4x_cert",
+    "parse_tls_server_hello",
+    "extract_tls12_leaf_cert_der",
 ]
 
 _MAX_DOMAIN_LENGTH = 253
@@ -474,3 +483,403 @@ def ja4_client(fields: TlsClientHelloFields) -> str | None:
     if ext_text and sigs:
         ext_text += "_" + ",".join(f"{s:04x}" for s in sigs)
     return f"{part_a}_{part_b}_{_ja4_hash(ext_text)}"
+
+
+# ---------------------------------------------------------------------------
+# JA4S（TLS/QUIC 服务端）与 JA4X（X.509 证书 DER 结构）——按 FoxIO 公开规范
+# 纯标准库独立实现，严格 fail-closed：不完整/畸形/HelloRetryRequest 一律返回 None。
+# ---------------------------------------------------------------------------
+
+#: RFC 8446 §4.1.3 TLS 1.3 HelloRetryRequest 固定随机值，不得计为 ServerHello JA4S。
+HELLO_RETRY_REQUEST_RANDOM = bytes.fromhex(
+    "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+)
+JA4S_CANONICAL_RE = re.compile(
+    r"[tqd](?:1[0-3]|s[23]|d[1-3]|00)[0-9]{2}[0-9A-Za-z]{2}_[0-9a-f]{4}_[0-9a-f]{12}",
+    re.ASCII,
+)
+JA4X_CANONICAL_RE = re.compile(r"[0-9a-f]{12}_[0-9a-f]{12}_[0-9a-f]{12}", re.ASCII)
+_TLS_VERSION_NAMES = {
+    0x0304: "TLSv1.3",
+    0x0303: "TLSv1.2",
+    0x0302: "TLSv1.1",
+    0x0301: "TLSv1.0",
+    0x0300: "SSLv3",
+}
+
+
+class TlsServerHelloFields:
+    """一次 ServerHello 的已解码字段（线上原始扩展顺序）。``complete`` 须确认整条消息已重组。"""
+
+    __slots__ = (
+        "transport",
+        "legacy_version",
+        "selected_version",
+        "cipher_suite",
+        "extensions",
+        "alpn_protocol",
+        "complete",
+        "server_random",
+    )
+
+    def __init__(
+        self,
+        *,
+        transport: str,
+        legacy_version: int,
+        selected_version: int | None = None,
+        cipher_suite: int,
+        extensions: tuple[int, ...] = (),
+        alpn_protocol: bytes | None = None,
+        complete: bool,
+        server_random: bytes | None = None,
+    ) -> None:
+        self.transport = transport
+        self.legacy_version = legacy_version
+        self.selected_version = selected_version
+        self.cipher_suite = cipher_suite
+        self.extensions = tuple(extensions)
+        self.alpn_protocol = alpn_protocol
+        self.complete = complete
+        self.server_random = server_random
+
+
+def ja4s_server(fields: TlsServerHelloFields) -> str | None:
+    """计算 JA4S 服务端指纹 ``a_b_c``（保持线上扩展顺序，排除 HRR）；畸形或不完整返回 None。"""
+    if not isinstance(fields, TlsServerHelloFields) or fields.complete is not True:
+        return None
+    if fields.server_random is not None:
+        if not isinstance(fields.server_random, bytes) or len(fields.server_random) != 32:
+            return None
+        if fields.server_random == HELLO_RETRY_REQUEST_RANDOM:
+            return None
+    proto = _JA4_TRANSPORTS.get(fields.transport)
+    legacy = _u16_list((fields.legacy_version,))
+    cipher = _u16_list((fields.cipher_suite,))
+    exts = _u16_list(fields.extensions)
+    if proto is None or legacy is None or cipher is None or exts is None:
+        return None
+    if len(set(exts)) != len(exts):
+        return None
+    if 0x002B in exts:
+        sel = _u16_list((fields.selected_version,))
+        if sel is None or _is_grease(sel[0]):
+            return None
+        top = sel[0]
+    else:
+        if fields.selected_version is not None:
+            return None
+        top = legacy[0]
+    if _EXT_ALPN in exts:
+        if not isinstance(fields.alpn_protocol, bytes) or not fields.alpn_protocol:
+            return None
+        alpn_code = _ja4_alpn((fields.alpn_protocol,))
+    else:
+        if fields.alpn_protocol is not None:
+            return None
+        alpn_code = "00"
+    version = _JA4_TLS_VERSIONS.get(top, "00")
+    exts = [e for e in exts if not _is_grease(e)]
+    part_a = f"{proto}{version}{min(len(exts), 99):02d}{alpn_code}"
+    part_b = f"{cipher[0]:04x}"
+    ext_text = ",".join(f"{e:04x}" for e in exts if e not in (_EXT_SNI, _EXT_ALPN))
+    return f"{part_a}_{part_b}_{_ja4_hash(ext_text)}"
+
+
+def parse_tls_server_hello(hs: bytes, transport: str) -> dict[str, object] | None:
+    """严格解析裸 TLS ServerHello（0x02）握手消息，返回字段字典与 JA4S；畸形返回 None。"""
+    if not isinstance(hs, (bytes, bytearray)) or len(hs) < 4 or hs[0] != 0x02:
+        return None
+    hs_len = int.from_bytes(hs[1:4], "big")
+    if len(hs) < 4 + hs_len or hs_len < 38:
+        return None
+    body = bytes(hs[4 : 4 + hs_len])
+    legacy_version = struct.unpack("!H", body[:2])[0]
+    server_random = body[2:34]
+    sid_len = body[34]
+    p = 35 + sid_len
+    if sid_len > 32 or len(body) < p + 3:
+        return None
+    cipher_suite = struct.unpack("!H", body[p : p + 2])[0]
+    p += 3  # cipher_suite(2) + compression_method(1)
+    extensions: list[int] = []
+    seen_exts: set[int] = set()
+    selected_version: int | None = None
+    alpn_protocol: bytes | None = None
+    quic_tp_raw: bytes | None = None
+    if p != len(body):
+        if len(body) < p + 2:
+            return None
+        ext_total = struct.unpack("!H", body[p : p + 2])[0]
+        p += 2
+        end = p + ext_total
+        if end != len(body):
+            return None
+        while p < end:
+            if p + 4 > end:
+                return None
+            et, el = struct.unpack("!HH", body[p : p + 4])
+            if p + 4 + el > end or et in seen_exts:
+                return None
+            seen_exts.add(et)
+            ev = body[p + 4 : p + 4 + el]
+            p += 4 + el
+            extensions.append(et)
+            if et == 0x002B:
+                if len(ev) != 2:
+                    return None
+                selected_version = struct.unpack("!H", ev)[0]
+            elif et == _EXT_ALPN:
+                if len(ev) < 4:
+                    return None
+                total = struct.unpack("!H", ev[:2])[0]
+                if len(ev) != 2 + total:
+                    return None
+                ln = ev[2]
+                if ln < 1 or 3 + ln != len(ev):
+                    return None  # ServerHello ALPN 必须且仅含 1 个选定协议
+                alpn_protocol = ev[3 : 3 + ln]
+            elif et == 0x0039:
+                quic_tp_raw = ev
+    is_hrr = server_random == HELLO_RETRY_REQUEST_RANDOM
+    ja4s = (
+        None
+        if is_hrr
+        else ja4s_server(
+            TlsServerHelloFields(
+                transport=transport,
+                legacy_version=legacy_version,
+                selected_version=selected_version,
+                cipher_suite=cipher_suite,
+                extensions=tuple(extensions),
+                alpn_protocol=alpn_protocol,
+                complete=True,
+                server_random=server_random,
+            )
+        )
+    )
+    if not is_hrr and ja4s is None:
+        return None
+    eff_ver = selected_version if selected_version is not None else legacy_version
+    return {
+        "ja4s": ja4s,
+        "is_hrr": is_hrr,
+        "legacy_version": legacy_version,
+        "selected_version": selected_version,
+        "tls_version": _TLS_VERSION_NAMES.get(eff_ver, f"0x{eff_ver:04x}"),
+        "cipher_suite": cipher_suite,
+        "extensions": tuple(extensions),
+        "alpn": alpn_protocol.decode("ascii", "replace") if alpn_protocol else None,
+        "quic_tp_raw": quic_tp_raw,
+    }
+
+
+def extract_tls12_leaf_cert_der(hs: bytes) -> bytes | None:
+    """从 TLS <=1.2 明文 Certificate（0x0b）握手消息提取首个（叶）证书 DER 字节。"""
+    if not isinstance(hs, (bytes, bytearray)) or len(hs) < 10 or hs[0] != 0x0B:
+        return None
+    hs_len = int.from_bytes(hs[1:4], "big")
+    if len(hs) < 4 + hs_len or hs_len < 7:
+        return None
+    body = bytes(hs[4 : 4 + hs_len])
+    total_len = int.from_bytes(body[:3], "big")
+    if total_len + 3 != len(body) or total_len < 4:
+        return None
+    leaf_len = int.from_bytes(body[3:6], "big")
+    if leaf_len < 1 or 6 + leaf_len > len(body):
+        return None
+    return body[6 : 6 + leaf_len]
+
+
+# ---------------------------------------------------------------------------
+# JA4X：纯标准库 ASN.1 DER 解析（严格保持线上 RDN/扩展 OID 顺序，不经第三方重排）
+# ---------------------------------------------------------------------------
+
+_MAX_CERT_DER_BYTES = 262144
+_MAX_DER_DEPTH = 16
+
+
+def _der_read_tlv(
+    buf: memoryview, pos: int, end: int, depth: int = 0
+) -> tuple[int, int, int, int] | None:
+    """读取一个严格 DER TLV → (tag, val_start, val_end, next_pos)；畸形/越界/超深返回 None。"""
+    if depth > _MAX_DER_DEPTH or pos >= end:
+        return None
+    tag = buf[pos]
+    pos += 1
+    if (tag & 0x1F) == 0x1F:  # 高位多字节标签（仅支持有界 ≤4 字节以跳过合法罕见字段）
+        extra = 0
+        while pos < end and extra < 4:
+            b = buf[pos]
+            pos += 1
+            extra += 1
+            if (b & 0x80) == 0:
+                break
+        else:
+            return None
+    if pos >= end:
+        return None
+    first_len = buf[pos]
+    pos += 1
+    if first_len < 0x80:
+        length = first_len
+    elif first_len == 0x80:
+        return None  # DER 禁止 BER 不定长编码
+    else:
+        nlen = first_len & 0x7F
+        if nlen > 4 or pos + nlen > end or buf[pos] == 0:
+            return None  # 非最短长度编码或长度字段截断
+        length = int.from_bytes(buf[pos : pos + nlen], "big")
+        if length < 0x80:
+            return None
+        pos += nlen
+    val_end = pos + length
+    if val_end > end:
+        return None
+    return tag, pos, val_end, val_end
+
+
+def _der_oid_hex(buf: memoryview, start: int, end: int) -> str | None:
+    """校验 DER OBJECT IDENTIFIER 内容字节并返回小写十六进制（无 tag/len，按 FoxIO JA4X 规范）。"""
+    if end <= start or (buf[end - 1] & 0x80) != 0:
+        return None
+    return bytes(buf[start:end]).hex()
+
+
+def _der_name_oids(buf: memoryview, start: int, end: int, depth: int) -> list[str] | None:
+    """解析 X.509 Name（RDNSequence）→ 线上顺序 OID 十六进制列表。"""
+    oids: list[str] = []
+    pos = start
+    while pos < end:
+        rdn = _der_read_tlv(buf, pos, end, depth)
+        if rdn is None or rdn[0] != 0x31:  # SET (RelativeDistinguishedName)
+            return None
+        _, r_start, r_end, pos = rdn
+        rpos = r_start
+        if rpos == r_end:
+            return None
+        while rpos < r_end:
+            atv = _der_read_tlv(buf, rpos, r_end, depth + 1)
+            if atv is None or atv[0] != 0x30:  # SEQUENCE (AttributeTypeAndValue)
+                return None
+            _, a_start, a_end, rpos = atv
+            oid_tlv = _der_read_tlv(buf, a_start, a_end, depth + 2)
+            if oid_tlv is None or oid_tlv[0] != 0x06:  # OBJECT IDENTIFIER
+                return None
+            oid_hex = _der_oid_hex(buf, oid_tlv[1], oid_tlv[2])
+            if oid_hex is None:
+                return None
+            val_tlv = _der_read_tlv(buf, oid_tlv[3], a_end, depth + 2)
+            if val_tlv is None or val_tlv[3] != a_end:
+                return None
+            oids.append(oid_hex)
+    return oids
+
+
+def _der_extension_oids(buf: memoryview, start: int, end: int, depth: int) -> list[str] | None:
+    """解析 X.509 [3] EXPLICIT Extensions → 线上顺序扩展 OID 十六进制列表。"""
+    seq = _der_read_tlv(buf, start, end, depth)
+    if seq is None or seq[0] != 0x30 or seq[3] != end:
+        return None
+    oids: list[str] = []
+    pos, seq_end = seq[1], seq[2]
+    while pos < seq_end:
+        ext = _der_read_tlv(buf, pos, seq_end, depth + 1)
+        if ext is None or ext[0] != 0x30:  # SEQUENCE (Extension)
+            return None
+        _, e_start, e_end, pos = ext
+        oid_tlv = _der_read_tlv(buf, e_start, e_end, depth + 2)
+        if oid_tlv is None or oid_tlv[0] != 0x06:
+            return None
+        oid_hex = _der_oid_hex(buf, oid_tlv[1], oid_tlv[2])
+        if oid_hex is None:
+            return None
+        nxt = _der_read_tlv(buf, oid_tlv[3], e_end, depth + 2)
+        if nxt is None:
+            return None
+        if nxt[0] == 0x01:  # 可选 critical BOOLEAN
+            nxt = _der_read_tlv(buf, nxt[3], e_end, depth + 2)
+            if nxt is None:
+                return None
+        if nxt[0] != 0x04 or nxt[3] != e_end:  # extnValue OCTET STRING
+            return None
+        oids.append(oid_hex)
+    return oids
+
+
+def ja4x_cert(cert_der: bytes) -> str | None:
+    """计算 X.509 DER 证书的 FoxIO JA4X 指纹（纯标准库，保持线上 OID 顺序）；畸形返回 None。"""
+    if not isinstance(cert_der, (bytes, bytearray)) or not 0 < len(cert_der) <= _MAX_CERT_DER_BYTES:
+        return None
+    buf = memoryview(cert_der)
+    cert = _der_read_tlv(buf, 0, len(buf), 0)
+    if cert is None or cert[0] != 0x30 or cert[3] != len(buf):
+        return None
+    _, c_start, c_end, _ = cert
+    tbs = _der_read_tlv(buf, c_start, c_end, 1)
+    if tbs is None or tbs[0] != 0x30:
+        return None
+    sig_alg = _der_read_tlv(buf, tbs[3], c_end, 1)
+    if sig_alg is None or sig_alg[0] != 0x30:
+        return None
+    sig_val = _der_read_tlv(buf, sig_alg[3], c_end, 1)
+    if sig_val is None or sig_val[0] != 0x03 or sig_val[3] != c_end:
+        return None
+
+    pos, t_end = tbs[1], tbs[2]
+    first = _der_read_tlv(buf, pos, t_end, 2)
+    if first is None:
+        return None
+    if first[0] == 0xA0:  # 可选 [0] EXPLICIT version
+        serial = _der_read_tlv(buf, first[3], t_end, 2)
+    else:
+        serial = first
+    if serial is None or serial[0] != 0x02:  # serialNumber INTEGER
+        return None
+    tbs_sig = _der_read_tlv(buf, serial[3], t_end, 2)
+    if tbs_sig is None or tbs_sig[0] != 0x30:  # signature AlgorithmIdentifier
+        return None
+    issuer = _der_read_tlv(buf, tbs_sig[3], t_end, 2)
+    if issuer is None or issuer[0] != 0x30:  # issuer Name
+        return None
+    issuer_oids = _der_name_oids(buf, issuer[1], issuer[2], 3)
+    if issuer_oids is None:
+        return None
+    validity = _der_read_tlv(buf, issuer[3], t_end, 2)
+    if validity is None or validity[0] != 0x30:  # validity Validity
+        return None
+    subject = _der_read_tlv(buf, validity[3], t_end, 2)
+    if subject is None or subject[0] != 0x30:  # subject Name
+        return None
+    subject_oids = _der_name_oids(buf, subject[1], subject[2], 3)
+    if subject_oids is None:
+        return None
+    spki = _der_read_tlv(buf, subject[3], t_end, 2)
+    if spki is None or spki[0] != 0x30:  # subjectPublicKeyInfo
+        return None
+
+    ext_oids: list[str] = []
+    pos = spki[3]
+    seen_opt = 0
+    while pos < t_end:
+        opt = _der_read_tlv(buf, pos, t_end, 2)
+        if opt is None:
+            return None
+        tag, o_start, o_end, pos = opt
+        if tag == 0x81 and seen_opt < 1:  # issuerUniqueID [1]
+            seen_opt = 1
+        elif tag == 0x82 and seen_opt < 2:  # subjectUniqueID [2]
+            seen_opt = 2
+        elif tag == 0xA3 and seen_opt < 3:  # extensions [3] EXPLICIT
+            seen_opt = 3
+            parsed_exts = _der_extension_oids(buf, o_start, o_end, 3)
+            if parsed_exts is None:
+                return None
+            ext_oids = parsed_exts
+        else:
+            return None
+    return (
+        f"{_ja4_hash(','.join(issuer_oids))}"
+        f"_{_ja4_hash(','.join(subject_oids))}"
+        f"_{_ja4_hash(','.join(ext_oids))}"
+    )

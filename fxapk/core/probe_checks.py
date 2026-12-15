@@ -14,7 +14,10 @@ from urllib.parse import urlsplit, urlunsplit
 from fxapk.core.attribution import score_edge_provider
 from fxapk.core.pinned_transport import PinnedConnection, resolve_public
 
-CHECKS = frozenset({"tls", "tls-no-sni", "tls-random-sni", "host-compare", "resource", "business", "objstore-head", "objstore-get", "follow"})
+CHECKS = frozenset({
+    "tls", "tls-no-sni", "tls-random-sni", "quic",
+    "host-compare", "resource", "business", "objstore-head", "objstore-get", "follow",
+})
 
 
 def safe_url(value: str) -> str:
@@ -95,6 +98,12 @@ def observe_http(request: dict[str, Any], *, max_bytes: int, timeout: float) -> 
 
             cert_info = parse_leaf_certificate_der(der)
             row.update(cert_info, tls_verified=True)
+            sel_alpn = getattr(connection.sock, "selected_alpn_protocol", None)
+            if callable(sel_alpn) and isinstance(alpn := sel_alpn(), str) and alpn:
+                row["alpn"] = alpn
+            ver_fn = getattr(connection.sock, "version", None)
+            if callable(ver_fn) and isinstance(tls_ver := ver_fn(), str) and tls_ver:
+                row["tls_version"] = tls_ver
         response = connection.getresponse()
         headers = sorted([[k.lower(), v] for k, v in response.getheaders()])
         row.update(http_status=response.status, response_headers=headers)

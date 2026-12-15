@@ -70,8 +70,11 @@ from fxapk.core.restore import restore_index, strip_restored_downgrades
 from fxapk.core.report_schema import ensure_writable_report_version
 from fxapk.network.fingerprints import KNOWN_INTERCEPT_IPS as _KNOWN_FANZHA
 from fxapk.network.fingerprints import (  # noqa: F401 — public re-export (capture/closure/tests use pcap_ingest.is_known_intercept_ip)
+    extract_tls12_leaf_cert_der,
     is_infrastructure_endpoint,
     is_known_intercept_ip,
+    ja4x_cert,
+    parse_tls_server_hello,
 )
 
 logger = logging.getLogger(__name__)
@@ -511,6 +514,8 @@ class Flow:
     sni: set[str] = field(default_factory=set)
     ja3: set[str] = field(default_factory=set)
     ja4: set[str] = field(default_factory=set)  # JA4 指纹：仅严格长度校验的完整 ClientHello 产出；截断/畸形不猜
+    ja4s: set[str] = field(default_factory=set)  # 服务端 JA4S：严格 ServerHello 产出，绝不混入客户端 ja4
+    ja4x: set[str] = field(default_factory=set)  # 服务端叶证书 JA4X：仅 TLS <=1.2 明文 Certificate 产出
     flags: set[str] = field(default_factory=set)  # 本方向见到的 TCP 标志：syn/ack/synack/rst/fin/psh
     flow_shape_lengths: list[tuple[float, int]] = field(default_factory=list, repr=False)
     payload_bytes: int = 0  # 本方向 L4 应用层载荷累计字节（TCP：TCP 头之后）
@@ -571,6 +576,8 @@ class RemoteEndpoint:
     sni: set[str] = field(default_factory=set)
     ja3: set[str] = field(default_factory=set)
     ja4: set[str] = field(default_factory=set)  # JA4 指纹（跨流聚合，同 ja3 口径）
+    ja4s: set[str] = field(default_factory=set)  # 服务端 JA4S 指纹（独立集合，不混入客户端 ja4）
+    ja4x: set[str] = field(default_factory=set)  # TLS <=1.2 明文叶证书 JA4X 指纹
     first_ts: float = 0.0
     last_ts: float = 0.0
     state: str = STATE_UNKNOWN
@@ -694,12 +701,13 @@ def _parse_reader(reader: _BoundedReader) -> PcapSummary:
     reader.unread(prefix)
     flows: dict[tuple, Flow] = {}
     asm = _HelloReassembler()  # 每份 pcap 独立、无模块级态（并行分析器安全）
+    sasm = _ServerHandshakeReassembler()  # 服务端 TLS ServerHello/TLS<=1.2 Certificate 重组器（≤64KiB）
     qdec = _QuicDecryptor()    # QUIC Initial 解密态（密钥缓存 + CRYPTO 重组），同样每份 pcap 独立
     diag: dict[str, object] = {}  # 迭代器回传：某记录/块声明字节数超出实际 → 文件中途截断
     try:
         for ts, linktype, frame in _iter_frames_reader(reader, diag):
             try:
-                _process_frame(ts, linktype, frame, flows, summ, asm, qdec)
+                _process_frame(ts, linktype, frame, flows, summ, asm, qdec, sasm)
             except Exception:  # noqa: BLE001 - 单包坏不影响其余
                 logger.debug("[pcap] 跳过坏包", exc_info=True)
     except (_CaptureBudgetExceeded, _CaptureReadError):
@@ -834,8 +842,10 @@ def _read_quic_varint(b: bytes, p: int) -> tuple[int, int] | None:
     return val, p + ln
 
 
-def _quic_client_initial_keys(dcid: bytes, cache: dict) -> tuple[bytes, bytes, bytes] | None:
-    """RFC 9001 §5.2：客户端原始 DCID → client Initial (key, iv, hp)。缺 cryptography / 失败 → None。缓存。"""
+def _quic_derive_initial_keys(
+    dcid: bytes, label: bytes, cache: dict
+) -> tuple[bytes, bytes, bytes] | None:
+    """RFC 9001 §5.2：由客户端原始 DCID 与标签（client in / server in）派生 Initial (key, iv, hp)。"""
     if dcid in cache:
         return cache[dcid]
     keys: tuple[bytes, bytes, bytes] | None = None
@@ -844,21 +854,35 @@ def _quic_client_initial_keys(dcid: bytes, cache: dict) -> tuple[bytes, bytes, b
         from cryptography.hazmat.primitives.hmac import HMAC
         from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 
-        def expand(secret: bytes, label: bytes, length: int) -> bytes:
-            full = b"tls13 " + label  # RFC 8446 HKDF-Expand-Label 前缀
+        def expand(secret: bytes, lbl: bytes, length: int) -> bytes:
+            full = b"tls13 " + lbl  # RFC 8446 HKDF-Expand-Label 前缀
             info = struct.pack("!H", length) + bytes([len(full)]) + full + b"\x00"
             return HKDFExpand(algorithm=SHA256(), length=length, info=info).derive(secret)
 
         h = HMAC(_QUIC_INITIAL_SALT, SHA256())
         h.update(dcid)
-        cs = expand(h.finalize(), b"client in", 32)
-        keys = (expand(cs, b"quic key", 16), expand(cs, b"quic iv", 12), expand(cs, b"quic hp", 16))
+        secret = expand(h.finalize(), label, 32)
+        keys = (
+            expand(secret, b"quic key", 16),
+            expand(secret, b"quic iv", 12),
+            expand(secret, b"quic hp", 16),
+        )
     except Exception:  # noqa: BLE001 - 密钥派生失败静默降级
         keys = None
     if len(cache) >= _MAX_QUIC_KEYS:
         cache.pop(next(iter(cache)), None)  # FIFO 淘汰最老（复审 #B：防唯一 DCID 洪水撑爆缓存）
     cache[dcid] = keys
     return keys
+
+
+def _quic_client_initial_keys(dcid: bytes, cache: dict) -> tuple[bytes, bytes, bytes] | None:
+    """RFC 9001 §5.2：客户端原始 DCID → client Initial (key, iv, hp)。缺 cryptography / 失败 → None。缓存。"""
+    return _quic_derive_initial_keys(dcid, b"client in", cache)
+
+
+def _quic_server_initial_keys(dcid: bytes, cache: dict) -> tuple[bytes, bytes, bytes] | None:
+    """RFC 9001 §5.2：客户端原始 DCID → server Initial (key, iv, hp)。缺 cryptography / 失败 → None。缓存。"""
+    return _quic_derive_initial_keys(dcid, b"server in", cache)
 
 
 def _quic_try_decrypt(
@@ -887,10 +911,47 @@ def _quic_try_decrypt(
         return None
 
 
+def _parse_quic_v1_initial_header(app: bytes) -> tuple[bytes, int, int] | None:
+    """解析 QUIC v1 Initial 长包头明文段 → (dcid, pn_off, length)；非 Initial 或截断返回 None。"""
+    if (
+        len(app) < 7
+        or (app[0] & 0xF0) != 0xC0  # 长包头(0x80) + fixed(0x40) + type=Initial(0x00)
+        or int.from_bytes(app[1:5], "big") != 1
+    ):
+        return None
+    p = 5
+    dl = app[p]
+    p += 1
+    if dl > 20 or p + dl > len(app):
+        return None
+    dcid = app[p : p + dl]
+    p += dl
+    if p >= len(app):
+        return None
+    sl = app[p]
+    p += 1
+    if sl > 20 or p + sl > len(app):
+        return None
+    p += sl
+    tv = _read_quic_varint(app, p)
+    if tv is None:
+        return None
+    token_len, p = tv
+    p += token_len
+    lv = _read_quic_varint(app, p)
+    if lv is None:
+        return None
+    length, p = lv
+    pn_off = p
+    if pn_off + 4 + 16 > len(app) or pn_off + length > len(app) or length < 20:
+        return None
+    return dcid, pn_off, length
+
+
 def _decrypt_quic_initial(
     app: bytes, qdec: "_QuicDecryptor", flow_key: tuple
 ) -> tuple[tuple, bytes] | None:
-    """解 v1 Initial → (重组桶键=flow_key, 明文 frames)。AEAD 失败/非 v1/坏包 → None。绝不抛。
+    """解客户端 v1 Initial → (重组桶键=flow_key, 明文 frames)。AEAD 失败/非 v1/坏包 → None。绝不抛。
 
     ★RFC 9001 §5.2：整条连接的 Initial 密钥固定由客户端**首个** DCID 派生（DCID 切换后不变，仅 Retry
     重算）。故按候选序试：已记录的连接原始 DCID 优先（覆盖 §7.2 服务端回包后切 DCID 的重传），回退本包
@@ -898,34 +959,10 @@ def _decrypt_quic_initial(
     否则切换后同连接被劈成两桶永不凑齐，复审 #A）。
     """
     try:
-        if len(app) < 7 or (app[0] & 0xC0) != 0xC0 or int.from_bytes(app[1:5], "big") != 1:
+        parsed = _parse_quic_v1_initial_header(app)
+        if parsed is None:
             return None
-        p = 5
-        dl = app[p]
-        p += 1
-        if dl > 20 or p + dl > len(app):
-            return None
-        dcid = app[p : p + dl]
-        p += dl
-        if p >= len(app):
-            return None
-        sl = app[p]
-        p += 1
-        if sl > 20 or p + sl > len(app):
-            return None
-        p += sl  # 跳 SCID
-        tv = _read_quic_varint(app, p)  # token length
-        if tv is None:
-            return None
-        token_len, p = tv
-        p += token_len
-        lv = _read_quic_varint(app, p)  # length（= 包号 + 载荷含 16B AEAD tag）
-        if lv is None:
-            return None
-        length, p = lv
-        pn_off = p
-        if pn_off + 4 + 16 > len(app) or pn_off + length > len(app) or length < 20:
-            return None
+        dcid, pn_off, length = parsed
         prior = qdec.conn_dcid.get(flow_key)
         seen: set[bytes] = set()
         for cand in (prior, dcid):  # 连接原始 DCID 优先，回退本包 DCID
@@ -946,8 +983,34 @@ def _decrypt_quic_initial(
         return None
 
 
+def _decrypt_quic_server_initial(
+    app: bytes, qdec: "_QuicDecryptor", flow_key: tuple
+) -> tuple[tuple, bytes] | None:
+    """解服务端 v1 Initial（按反向 5 元组查客户端原始 DCID 派生 'server in' 密钥）→ (flow_key, 明文 frames)。"""
+    try:
+        if len(flow_key) != 4:
+            return None
+        rev_key = (flow_key[2], flow_key[3], flow_key[0], flow_key[1])
+        orig_dcid = qdec.conn_dcid.get(rev_key)
+        if orig_dcid is None:
+            return None
+        parsed = _parse_quic_v1_initial_header(app)
+        if parsed is None:
+            return None
+        _dcid, pn_off, length = parsed
+        keys = _quic_server_initial_keys(orig_dcid, qdec.server_key_cache)
+        if keys is None:
+            return None
+        plain = _quic_try_decrypt(app, pn_off, length, keys)
+        if plain is None:
+            return None
+        return flow_key, plain
+    except Exception:  # noqa: BLE001 - 解密失败静默 None
+        return None
+
+
 def _collect_crypto_frames(plain: bytes) -> dict[int, bytes]:
-    """遍历 QUIC frame 收 CRYPTO(0x06) → {offset: data}。PADDING/PING 跳；未知 frame 停。绝不抛。"""
+    """遍历 QUIC frame 收 CRYPTO(0x06) → {offset: data}。跳 PADDING/PING/ACK；未知 frame 停。绝不抛。"""
     chunks: dict[int, bytes] = {}
     try:
         p = 0
@@ -957,7 +1020,36 @@ def _collect_crypto_frames(plain: bytes) -> dict[int, bytes]:
             p += 1
             if ft in (0x00, 0x01):  # PADDING / PING
                 continue
-            if ft != 0x06:  # 其它 frame（ACK 等结构复杂）→ 停（Initial 里 CRYPTO 通常靠前）
+            if ft in (0x02, 0x03):  # ACK / ACK_ECN (RFC 9000 §19.3)：服务端 Initial 常先发 ACK 再发 CRYPTO
+                for _ in range(2):  # largest_acknowledged, ack_delay
+                    v = _read_quic_varint(plain, p)
+                    if v is None:
+                        return chunks
+                    _, p = v
+                cnt_v = _read_quic_varint(plain, p)
+                if cnt_v is None:
+                    return chunks
+                cnt, p = cnt_v
+                if cnt > 1024:
+                    return chunks
+                first_v = _read_quic_varint(plain, p)
+                if first_v is None:
+                    return chunks
+                _, p = first_v
+                for _ in range(cnt):
+                    for _ in range(2):  # gap, ack_range_length
+                        v = _read_quic_varint(plain, p)
+                        if v is None:
+                            return chunks
+                        _, p = v
+                if ft == 0x03:  # ect0, ect1, ecn_ce
+                    for _ in range(3):
+                        v = _read_quic_varint(plain, p)
+                        if v is None:
+                            return chunks
+                        _, p = v
+                continue
+            if ft != 0x06:  # 其它复杂 frame → 停
                 break
             ov = _read_quic_varint(plain, p)
             if ov is None:
@@ -987,9 +1079,10 @@ class _QuicCryptoState:
 
 
 class _QuicCryptoReassembler:
-    """按 DCID 重组跨 Initial 包/乱序的 CRYPTO 流 → 完整 ClientHello handshake。有界，绝不 OOM。"""
+    """按流键重组跨 Initial 包/乱序的 CRYPTO 流 → 完整 ClientHello/ServerHello handshake。有界，绝不 OOM。"""
 
-    def __init__(self) -> None:
+    def __init__(self, expected_hs_type: int = 0x01) -> None:
+        self.expected_hs_type = expected_hs_type
         self.pending: dict[object, _QuicCryptoState] = {}
         self.done: dict[object, None] = {}
 
@@ -1035,7 +1128,7 @@ class _QuicCryptoReassembler:
 
     def _try_complete(self, dcid: object, st: _QuicCryptoState) -> bytes | None:
         if st.needed is None and len(st.buf) >= 4:
-            if st.buf[0] != 0x01:  # 非 client_hello → 弃
+            if st.buf[0] != self.expected_hs_type:  # 非目标握手消息 → 弃
                 self._kill(dcid)
                 return None
             st.needed = 4 + int.from_bytes(bytes(st.buf[1:4]), "big")
@@ -1050,33 +1143,51 @@ class _QuicCryptoReassembler:
 
 
 class _QuicDecryptor:
-    """每份 pcap 一个：QUIC Initial 密钥缓存 + CRYPTO 重组器 + cryptography 可用性（无模块级态）。"""
+    """每份 pcap 一个：QUIC Initial 密钥缓存（客户端+服务端）+ CRYPTO 重组器 + cryptography 可用性（无模块级态）。"""
 
     def __init__(self) -> None:
         self.key_cache: dict[bytes, tuple[bytes, bytes, bytes] | None] = {}
+        self.server_key_cache: dict[bytes, tuple[bytes, bytes, bytes] | None] = {}
         self.conn_dcid: dict[tuple, bytes] = {}  # 客户端→服务端流键 → 连接原始 DCID（RFC 9001 §5.2）
-        self.reasm = _QuicCryptoReassembler()
+        self.reasm = _QuicCryptoReassembler(0x01)
+        self.server_reasm = _QuicCryptoReassembler(0x02)
         self.available = _quic_crypto_available()
 
 
 def _ingest_quic_initial(app: bytes, f: Flow, qdec: "_QuicDecryptor", flow_key: tuple) -> None:
-    """解 v1 Initial → CRYPTO 重组 → ClientHello 的 SNI/ALPN 填 Flow。任何失败静默降级（仍有元数据）。"""
+    """解 v1 Initial → CRYPTO 重组 → 客户端 SNI/ALPN/JA4 或服务端 ServerHello JA4S 填 Flow。任何失败静默降级。"""
     try:
         dec = _decrypt_quic_initial(app, qdec, flow_key)
-        if dec is None:
+        if dec is not None:
+            bucket, plain = dec
+            hs = qdec.reasm.feed(bucket, _collect_crypto_frames(plain))
+            if hs is None:
+                return
+            sni, _ja3v, alpn = _parse_hs_client_hello(hs)
+            if sni:
+                f.sni.add(sni)
+            for a in alpn[:8]:
+                f.alpn.add(a)
+            ja4v = _ja4_observed_from_hs(hs, "quic")  # hs 是 CRYPTO 重组出的完整裸 handshake——同一条完整解析路径
+            if ja4v:
+                f.ja4.add(ja4v)
             return
-        bucket, plain = dec
-        hs = qdec.reasm.feed(bucket, _collect_crypto_frames(plain))
-        if hs is None:
+        sdec = _decrypt_quic_server_initial(app, qdec, flow_key)
+        if sdec is None:
             return
-        sni, _ja3v, alpn = _parse_hs_client_hello(hs)
-        if sni:
-            f.sni.add(sni)
-        for a in alpn[:8]:
-            f.alpn.add(a)
-        ja4v = _ja4_observed_from_hs(hs, "quic")  # hs 是 CRYPTO 重组出的完整裸 handshake——同一条完整解析路径
-        if ja4v:
-            f.ja4.add(ja4v)
+        sbucket, splain = sdec
+        shs = qdec.server_reasm.feed(sbucket, _collect_crypto_frames(splain))
+        if shs is None:
+            return
+        parsed = parse_tls_server_hello(shs, "quic")
+        if parsed is None:
+            return
+        ja4s_val = parsed.get("ja4s")
+        if isinstance(ja4s_val, str) and ja4s_val:
+            f.ja4s.add(ja4s_val)
+        alpn_val = parsed.get("alpn")
+        if isinstance(alpn_val, str) and alpn_val:
+            f.alpn.add(alpn_val)
     except Exception:  # noqa: BLE001 - QUIC 解密任何异常不抛
         logger.debug("[pcap] QUIC Initial 处理异常（忽略）", exc_info=True)
 
@@ -1084,6 +1195,7 @@ def _ingest_quic_initial(app: bytes, f: Flow, qdec: "_QuicDecryptor", flow_key: 
 def _process_frame(
     ts: float, linktype: int, frame: bytes, flows: dict, summ: PcapSummary,
     asm: _HelloReassembler, qdec: "_QuicDecryptor",
+    sasm: "_ServerHandshakeReassembler | None" = None,
 ) -> None:
     et, ipp = _strip_link(linktype, frame)
     if not ipp:
@@ -1134,6 +1246,11 @@ def _process_frame(
             # 纯 SYN = 新连接：四元组复用则清该方向旧 stitch/tombstone。否则残留态会把新连接完整落
             # 单段的 ClientHello 引流进重组、按随机 ISN 算错偏移丢弃 → 破坏现有单段解析（复审 #1/#5）。
             asm.reset(dkey)
+            if sasm is not None:
+                sasm.reset(dkey)
+                sasm.reset((dst_ip, dport, src_ip, sport))
+        elif (tcp_flags & 0x12) == 0x12 and sasm is not None:
+            sasm.reset(dkey)
         # TLS 握手 record：完整落在本段内 → 走今天原样快路径（现有用例字节级不变）；不完整或该方向
         # 已在跨段 stitch 中 → 交定向重组器凑齐 record 再解，让跨段 ClientHello 的 SNI/JA3 不丢。
         r: tuple[str | None, str | None, str | None] | None = None
@@ -1155,6 +1272,14 @@ def _process_frame(
                 f.ja3.add(ja3)
             if ja4v:
                 f.ja4.add(ja4v)
+        # 服务端 TLS 握手重组（ServerHello JA4S + TLS <=1.2 明文 Certificate JA4X；严格 ≤64KiB，不碰 0x17 密文）
+        if sasm is not None and app:
+            sr = sasm.feed(dkey, seq, app, f.payload_bytes)
+            if sr is not None:
+                s_ja4s, s_ja4x, s_alpn = sr
+                f.ja4s |= s_ja4s
+                f.ja4x |= s_ja4x
+                f.alpn |= s_alpn
         if (dport == 53 or sport == 53) and app:
             # ★DNS over TCP（RFC 1035 §4.2.2）：报文前置 2 字节长度前缀，其余与 UDP 同构。
             #   此前整个 TCP 分支不解 DNS，于是走 TCP/53 的采集**一条记录都出不来**——
@@ -1644,6 +1769,170 @@ class _HelloReassembler:
         return None
 
 
+_MAX_SERVER_HS_BUF = 65536  # 服务端 TLS 握手重组缓冲上限（ServerHello + TLS<=1.2 证书链 ≤ 64 KiB）
+
+
+@dataclass
+class _ServerHsState:
+    """服务端 TCP 方向握手重组态（支持单段合并及多段/多 record 分片，上限 64 KiB）。"""
+
+    first_seq: int
+    buf: bytearray
+    ooo: dict[int, bytes] = field(default_factory=dict)
+    ooo_bytes: int = 0
+    pkts: int = 0
+    rec_off: int = 0
+    hs_buf: bytearray = field(default_factory=bytearray)
+    hs_off: int = 0
+    seen_server_hello: bool = False
+    is_tls13: bool = False
+
+
+class _ServerHandshakeReassembler:
+    """按方向四元组重组服务端 TLS ServerHello（JA4S）与 TLS <=1.2 明文 Certificate（JA4X）。
+
+    严格不解析 TLS 1.3 加密 0x17 记录，不伪造被动 JA4X；上限 64 KiB，绝不抛、绝不 OOM。
+    """
+
+    def __init__(self) -> None:
+        self.pending: dict[tuple, _ServerHsState] = {}
+        self.done: dict[tuple, None] = {}
+
+    def reset(self, key: tuple) -> None:
+        self.pending.pop(key, None)
+        self.done.pop(key, None)
+
+    def _kill(self, key: tuple) -> None:
+        self.pending.pop(key, None)
+        self.done[key] = None
+        if len(self.done) > _MAX_DONE:
+            self.done.pop(next(iter(self.done)), None)
+
+    def feed(
+        self, key: tuple, seq: int, app: bytes, flow_payload_bytes: int
+    ) -> tuple[set[str], set[str], set[str]] | None:
+        try:
+            if key in self.done or not app:
+                return None
+            st = self.pending.get(key)
+            if st is None:
+                if len(app) < 2 or app[0] != 0x16 or app[1] != 0x03:
+                    return None
+                if flow_payload_bytes - len(app) > _ANCHOR_MAX_PAYLOAD:
+                    return None
+                if len(app) >= 3 and app[2] > 0x03:
+                    return None
+                if len(app) >= 6 and app[5] != 0x02:  # 非 ServerHello 不锚
+                    return None
+                if len(self.pending) >= _MAX_PENDING:
+                    self.pending.pop(next(iter(self.pending)), None)
+                st = _ServerHsState(first_seq=seq, buf=bytearray(app), pkts=1)
+                self.pending[key] = st
+            else:
+                st.pkts += 1
+                if st.pkts > _MAX_STITCH_PKTS:
+                    self._kill(key)
+                    return None
+                rel = (seq - st.first_seq) & 0xFFFFFFFF
+                self._place(st, rel, app)
+                while st.ooo:
+                    k = min(st.ooo)
+                    if k > len(st.buf):
+                        break
+                    seg = st.ooo.pop(k)
+                    st.ooo_bytes -= len(seg)
+                    self._place(st, k, seg)
+            return self._scan(key, st)
+        except Exception:  # noqa: BLE001 - 坏服务端握手不抛
+            logger.debug("[pcap] ServerHello 重组异常（弃该方向）", exc_info=True)
+            self._kill(key)
+            return None
+
+    def _place(self, st: _ServerHsState, rel: int, app: bytes) -> None:
+        blen = len(st.buf)
+        if rel == blen:
+            st.buf += app
+        elif rel < blen:
+            extra = app[blen - rel :]
+            if extra:
+                st.buf += extra
+        elif rel <= _MAX_SERVER_HS_BUF and app:
+            if rel not in st.ooo and len(st.ooo) < _MAX_OOO_CHUNKS:
+                st.ooo[rel] = app
+                st.ooo_bytes += len(app)
+
+    def _scan(
+        self, key: tuple, st: _ServerHsState
+    ) -> tuple[set[str], set[str], set[str]] | None:
+        if len(st.buf) >= 6 and st.buf[5] != 0x02:
+            self._kill(key)
+            return None
+        out_ja4s: set[str] = set()
+        out_ja4x: set[str] = set()
+        out_alpn: set[str] = set()
+        stop = False
+        while st.rec_off + 5 <= len(st.buf):
+            ctype = st.buf[st.rec_off]
+            maj, minor = st.buf[st.rec_off + 1], st.buf[st.rec_off + 2]
+            rlen = struct.unpack("!H", bytes(st.buf[st.rec_off + 3 : st.rec_off + 5]))[0]
+            if ctype != 0x16 or maj != 0x03 or minor > 0x03 or rlen < 1 or rlen > 16384:
+                stop = True
+                break
+            if st.rec_off + 5 + rlen > len(st.buf):
+                break
+            st.hs_buf += st.buf[st.rec_off + 5 : st.rec_off + 5 + rlen]
+            st.rec_off += 5 + rlen
+            if len(st.hs_buf) > _MAX_SERVER_HS_BUF:
+                stop = True
+                break
+        while st.hs_off + 4 <= len(st.hs_buf):
+            htype = st.hs_buf[st.hs_off]
+            hlen = int.from_bytes(bytes(st.hs_buf[st.hs_off + 1 : st.hs_off + 4]), "big")
+            if hlen > _MAX_SERVER_HS_BUF:
+                stop = True
+                break
+            if st.hs_off + 4 + hlen > len(st.hs_buf):
+                break
+            msg = bytes(st.hs_buf[st.hs_off : st.hs_off + 4 + hlen])
+            st.hs_off += 4 + hlen
+            if htype == 0x02:
+                parsed = parse_tls_server_hello(msg, "tcp")
+                if parsed is None:
+                    stop = True
+                    break
+                if parsed.get("is_hrr") is True:
+                    continue
+                st.seen_server_hello = True
+                ja4s_val = parsed.get("ja4s")
+                if isinstance(ja4s_val, str) and ja4s_val:
+                    out_ja4s.add(ja4s_val)
+                alpn_val = parsed.get("alpn")
+                if isinstance(alpn_val, str) and alpn_val:
+                    out_alpn.add(alpn_val)
+                if parsed.get("selected_version") == 0x0304:
+                    # TLS 1.3：Certificate 密文位于 0x17 记录内，绝不宣称被动 JA4X。
+                    st.is_tls13 = True
+                    stop = True
+                    break
+            elif htype == 0x0B:
+                if st.seen_server_hello and not st.is_tls13:
+                    leaf_der = extract_tls12_leaf_cert_der(msg)
+                    if leaf_der is not None:
+                        ja4x_val = ja4x_cert(leaf_der)
+                        if ja4x_val:
+                            out_ja4x.add(ja4x_val)
+                stop = True
+                break
+            elif htype == 0x0E:  # ServerHelloDone
+                stop = True
+                break
+        if stop or st.ooo_bytes + len(st.buf) > _MAX_SERVER_HS_BUF:
+            self._kill(key)
+        if out_ja4s or out_ja4x or out_alpn:
+            return out_ja4s, out_ja4x, out_alpn
+        return None
+
+
 #: 单个 TCP 段里最多取几条 DNS 消息。流水线查询会把多条塞进一段；封顶防构造出来的
 #: 「一段几万条」把解析拖死（与 _MAX_QUIC_CIDS 等上限同一条防线）。
 _MAX_TCP_DNS_PER_SEGMENT = 32
@@ -1913,6 +2202,8 @@ def remote_endpoints(summary: PcapSummary) -> list[RemoteEndpoint]:
         re.packets += f.packets
         re.quic_versions |= f.quic_versions  # QUIC 版本聚合到远端（两方向共用）
         re.alpn |= f.alpn  # ALPN 聚合到远端
+        re.ja4s |= f.ja4s  # 服务端 JA4S 独立聚合（绝不混入客户端 ja4）
+        re.ja4x |= f.ja4x  # 服务端 TLS<=1.2 明文证书 JA4X 独立聚合
         if f.first_ts and (re.first_ts == 0.0 or f.first_ts < re.first_ts):
             re.first_ts = f.first_ts
         if f.last_ts > re.last_ts:
@@ -1989,6 +2280,32 @@ def sni_camouflage_carriers(summary: PcapSummary) -> dict[str, list[str]]:
     return out
 
 
+def _pcap_fp_provenance(
+    ja4: set[str], ja4s: set[str], ja4x: set[str]
+) -> dict[str, list[str]]:
+    prov: dict[str, list[str]] = {}
+    if ja4:
+        prov["passive_ja4"] = sorted(ja4)[:16]
+    if ja4s:
+        prov["passive_ja4s"] = sorted(ja4s)[:16]
+    if ja4x:
+        prov["passive_ja4x"] = sorted(ja4x)[:16]
+    return prov
+
+
+def _pcap_tls_enrichment(ja4s: set[str], ja4x: set[str]) -> dict[str, object]:
+    tls: dict[str, object] = {}
+    if ja4s:
+        ordered_s = sorted(ja4s)[:16]
+        tls["ja4s"] = ordered_s[0]
+        tls["ja4s_values"] = ordered_s
+    if ja4x:
+        ordered_x = sorted(ja4x)[:16]
+        tls["ja4x"] = ordered_x[0]
+        tls["ja4x_values"] = ordered_x
+    return tls
+
+
 def to_report_leads(
     summary: PcapSummary, app_attr: dict[str, dict] | None = None
 ) -> list[Lead]:
@@ -2006,6 +2323,8 @@ def to_report_leads(
         seen.add(key)
         ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
         ja4 = ("，JA4=" + "/".join(sorted(re.ja4))) if re.ja4 else ""
+        ja4s = ("，JA4S=" + "/".join(sorted(re.ja4s))) if re.ja4s else ""
+        ja4x = ("，JA4X=" + "/".join(sorted(re.ja4x))) if re.ja4x else ""
         sni = ("，SNI=" + "/".join(sorted(re.sni))) if re.sni else ""
         quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
         if re.alpn:
@@ -2050,10 +2369,10 @@ def to_report_leads(
                         location="pcap",
                         snippet=(
                             f"->{value} state={re.state} out={re.out_bytes}B in={re.in_bytes}B "
-                            f"conns={re.connection_count} pkts={re.packets}{sni}{ja3}{ja4}{quic}"
+                            f"conns={re.connection_count} pkts={re.packets}{sni}{ja3}{ja4}{ja4s}{ja4x}{quic}"
                         )[:200],
                         observed_at=re.first_ts or None,  # 首包时间 → 观测时刻（0.0 视作未知留 None）
-                        provenance={"passive_ja4": sorted(re.ja4)[:16]} if re.ja4 else {},
+                        provenance=_pcap_fp_provenance(re.ja4, re.ja4s, re.ja4x),
                     )
                 ],
                 # 结构化回带，让 letters 能自己渲染警示——上面那段 notes 文案下游出口读不到。
@@ -2155,10 +2474,17 @@ def to_runtime_endpoints(
     #   结论会随 flow 顺序摇摆——443 先出现就是 runtime-pcap、9000 先出现就是 runtime-derived。
     ip_carriers: dict[str, set[str]] = {}
     ip_ja4: dict[str, set[str]] = {}
+    ip_ja4s: dict[str, set[str]] = {}
+    ip_ja4x: dict[str, set[str]] = {}
     for re_ in remotes:
         ip_carriers.setdefault(re_.ip, set()).add(f"{re_.proto}/{re_.ip}:{re_.port}")
-        if re_.ip not in _KNOWN_FANZHA and re_.has_payload and re_.ja4:
-            ip_ja4.setdefault(re_.ip, set()).update(re_.ja4)
+        if re_.ip not in _KNOWN_FANZHA and re_.has_payload:
+            if re_.ja4:
+                ip_ja4.setdefault(re_.ip, set()).update(re_.ja4)
+            if re_.ja4s:
+                ip_ja4s.setdefault(re_.ip, set()).update(re_.ja4s)
+            if re_.ja4x:
+                ip_ja4x.setdefault(re_.ip, set()).update(re_.ja4x)
     for re in remotes:
         # ★反诈拦截节点排除（Codex fengzhixin 案抓包交接 §6）：涉诈域名被拦后解析至此的拦截页，即便
         #   有双向载荷也非业务接入/落地机，绝不升为 runtime 端点（会污染归因）；仍在 pcap 台账留证。
@@ -2180,13 +2506,21 @@ def to_runtime_endpoints(
         if re.ip in seen:
             continue
         seen.add(re.ip)
-        ip_ja4_sorted = sorted(ip_ja4.get(re.ip, ()))[:16]
+        ip_ja4_set = ip_ja4.get(re.ip, set())
+        ip_ja4s_set = ip_ja4s.get(re.ip, set())
+        ip_ja4x_set = ip_ja4x.get(re.ip, set())
+        ip_ja4_sorted = sorted(ip_ja4_set)[:16]
+        ip_ja4s_sorted = sorted(ip_ja4s_set)[:16]
+        ip_ja4x_sorted = sorted(ip_ja4x_set)[:16]
         ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
         ja4 = ("，JA4=" + "/".join(ip_ja4_sorted)) if ip_ja4_sorted else ""
+        ja4s = ("，JA4S=" + "/".join(ip_ja4s_sorted)) if ip_ja4s_sorted else ""
+        ja4x = ("，JA4X=" + "/".join(ip_ja4x_sorted)) if ip_ja4x_sorted else ""
         sni = ("，SNI=" + "/".join(sorted(re.sni))) if re.sni else ""
         quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
         if re.alpn:
             quic += "，ALPN=" + "/".join(sorted(re.alpn))
+        tls_enr = _pcap_tls_enrichment(ip_ja4s_set, ip_ja4x_set)
         endpoints.append(
             Endpoint(
                 value=re.ip,
@@ -2198,12 +2532,14 @@ def to_runtime_endpoints(
                         location="pcap",
                         snippet=(
                             f"->{format_peer(re.ip, re.port, re.proto)} state={re.state} "
-                            f"out={re.out_bytes}B in={re.in_bytes}B pkts={re.packets}{sni}{ja3}{ja4}{quic}"
+                            f"out={re.out_bytes}B in={re.in_bytes}B pkts={re.packets}"
+                            f"{sni}{ja3}{ja4}{ja4s}{ja4x}{quic}"
                         )[:200],
                         observed_at=re.first_ts or None,
-                        provenance={"passive_ja4": ip_ja4_sorted} if ip_ja4_sorted else {},
+                        provenance=_pcap_fp_provenance(ip_ja4_set, ip_ja4s_set, ip_ja4x_set),
                     )
                 ],
+                enrichment={"tls": tls_enr} if tls_enr else {},
             )
         )
     if dropped:
@@ -2498,8 +2834,10 @@ def to_ledger_dict(
             "sni": sorted(re.sni),
             "no_sni": not re.sni,
             "quic_versions": sorted(re.quic_versions),  # h3 归因（明文长包头元数据）
-            "alpn": sorted(re.alpn),  # ALPN 协商协议（QUIC Initial 解出，h3/h2）
+            "alpn": sorted(re.alpn),  # ALPN 协商协议（QUIC Initial / ServerHello 解出）
             "ja4": sorted(re.ja4),  # JA4 指纹（完整严格校验的 ClientHello 才有；无则为空列表）
+            "ja4s": sorted(re.ja4s),  # 服务端 JA4S 指纹（严格 ServerHello；无则为空列表）
+            "ja4x": sorted(re.ja4x),  # TLS <=1.2 明文叶证书 JA4X（TLS 1.3/QUIC 绝不伪造）
             # 归因摘要（做了才有键，见 _attr_block：缺失≠否定）
             **_attr_block(app_attr, re),
         }
@@ -2639,10 +2977,17 @@ def _runtime_endpoint_dicts(
     by_ip: dict[str, dict] = {}
     remotes = remote_endpoints(summary)
     ip_carriers: dict[str, set[str]] = {}
+    ip_ja4s: dict[str, set[str]] = {}
+    ip_ja4x: dict[str, set[str]] = {}
     for remote in remotes:
         ip_carriers.setdefault(remote.ip, set()).add(
             f"{remote.proto}/{remote.ip}:{remote.port}"
         )
+        if remote.ip not in _KNOWN_FANZHA:
+            if remote.ja4s:
+                ip_ja4s.setdefault(remote.ip, set()).update(remote.ja4s)
+            if remote.ja4x:
+                ip_ja4x.setdefault(remote.ip, set()).update(remote.ja4x)
     for re_ in remotes:
         sni = sorted(re_.sni)
         # 这个端点打出来的 SNI 里，哪些是"非标端口上的"——即无法据以判定运营方的（见
@@ -2654,48 +2999,57 @@ def _runtime_endpoint_dicts(
             f"out={re_.out_bytes}B in={re_.in_bytes}B conns={re_.connection_count}"
             + ("，SNI=" + "/".join(sni) if sni else "")
         )[:200]
+        ev_prov = _pcap_fp_provenance(re_.ja4, re_.ja4s, re_.ja4x)
+        ev_dict: dict[str, object] = {
+            # 逐端口诚实标记：该端口被判非目标应用就降档，与下方合并分支同法。
+            "source": _endpoint_source(re_.proto, re_.ip, re_.port, app_attr),
+            "location": "pcap",
+            "snippet": snippet,
+            "observed_at": re_.first_ts or None,
+            "scope": EvidenceScope.CASE_EVIDENCE.value,
+        }
+        if ev_prov:
+            ev_dict["provenance"] = ev_prov
 
         ep = by_ip.get(re_.ip)
         if ep is None:
+            tls_enr = _pcap_tls_enrichment(ip_ja4s.get(re_.ip, set()), ip_ja4x.get(re_.ip, set()))
+            enr_block: dict[str, object] = {"runtime": {
+                # ★端口级明细：``["ip:port", …]``。这是 port-normalize 的数据源
+                #   （config/port_norm.py 按 IP 配对 declared↔observed 端口），
+                #   此前该字段根本没被生成，文档说的"报告实测端口交叉校验"对 pcap 报告不可用。
+                "remote_endpoints": [peer],
+                "ports": [re_.port],
+                # ★``port`` 是**代表端口**（下方合并时取字节数最大的那个），保留它是为了
+                #   向后兼容既有消费方与展示；同 IP 多端口的**权威明细看 ``ports`` /
+                #   ``remote_endpoints``**，不要拿它当"该 IP 只有这一个端口"。
+                "port": re_.port,
+                "proto": re_.proto,
+                "state": re_.state,
+                # 以下为**IP 级聚合**语义（跨该 IP 的全部端口）：闭环排序与门控读的是这几个。
+                "out_bytes": re_.out_bytes,
+                "in_bytes": re_.in_bytes,
+                "has_payload": re_.has_payload,
+                "connection_count": re_.connection_count,
+                "sni": sni,
+                # ★这条连接以谁的名义握手。它**不是**减分项：非标端口 + 借用知名域名做 SNI，
+                #   本身就是自建协议在混入背景流量，反而使这个 IP 更值得查。
+                #   记在端点上，是为了让调证对象指向本 IP:端口，而不是被冒充那家公司。
+                **({"sni_masquerade": masquerading} if masquerading else {}),
+                "first_ts": re_.first_ts or None,
+                "last_ts": re_.last_ts or None,
+                # ★target_attributed 只在**给了 socket 快照**时才写（见 _attr_block）。
+                #   没给就是缺，绝不因为"这是目标的 pcap"默认填 True——带外抓的是整机流量。
+                **_attr_block_for_carriers(app_attr, ip_carriers[re_.ip]),
+            }}
+            if tls_enr:
+                enr_block["tls"] = tls_enr
             by_ip[re_.ip] = {
                 "value": re_.ip,
                 "kind": "ip",
                 "is_private": False,  # remote_endpoints 只收公网远端
-                "evidences": [{
-                    # 逐端口诚实标记：该端口被判非目标应用就降档，与下方合并分支同法。
-                    "source": _endpoint_source(re_.proto, re_.ip, re_.port, app_attr),
-                    "location": "pcap",
-                    "snippet": snippet, "observed_at": re_.first_ts or None,
-                    "scope": EvidenceScope.CASE_EVIDENCE.value,
-                }],
-                "enrichment": {"runtime": {
-                    # ★端口级明细：``["ip:port", …]``。这是 port-normalize 的数据源
-                    #   （config/port_norm.py 按 IP 配对 declared↔observed 端口），
-                    #   此前该字段根本没被生成，文档说的"报告实测端口交叉校验"对 pcap 报告不可用。
-                    "remote_endpoints": [peer],
-                    "ports": [re_.port],
-                    # ★``port`` 是**代表端口**（下方合并时取字节数最大的那个），保留它是为了
-                    #   向后兼容既有消费方与展示；同 IP 多端口的**权威明细看 ``ports`` /
-                    #   ``remote_endpoints``**，不要拿它当"该 IP 只有这一个端口"。
-                    "port": re_.port,
-                    "proto": re_.proto,
-                    "state": re_.state,
-                    # 以下为**IP 级聚合**语义（跨该 IP 的全部端口）：闭环排序与门控读的是这几个。
-                    "out_bytes": re_.out_bytes,
-                    "in_bytes": re_.in_bytes,
-                    "has_payload": re_.has_payload,
-                    "connection_count": re_.connection_count,
-                    "sni": sni,
-                    # ★这条连接以谁的名义握手。它**不是**减分项：非标端口 + 借用知名域名做 SNI，
-                    #   本身就是自建协议在混入背景流量，反而使这个 IP 更值得查。
-                    #   记在端点上，是为了让调证对象指向本 IP:端口，而不是被冒充那家公司。
-                    **({"sni_masquerade": masquerading} if masquerading else {}),
-                    "first_ts": re_.first_ts or None,
-                    "last_ts": re_.last_ts or None,
-                    # ★target_attributed 只在**给了 socket 快照**时才写（见 _attr_block）。
-                    #   没给就是缺，绝不因为"这是目标的 pcap"默认填 True——带外抓的是整机流量。
-                    **_attr_block_for_carriers(app_attr, ip_carriers[re_.ip]),
-                }},
+                "evidences": [ev_dict],
+                "enrichment": enr_block,
             }
             continue
 
@@ -2734,13 +3088,7 @@ def _runtime_endpoint_dicts(
             for key in _ATTRIBUTION_RUNTIME_KEYS:
                 rt.pop(key, None)
             rt.update(extra)
-        ep["evidences"].append({
-            # 逐端口诚实标记：同一 IP 下，属目标的端口与不属的端口各标各的来源。
-            "source": _endpoint_source(re_.proto, re_.ip, re_.port, app_attr),
-            "location": "pcap",
-            "snippet": snippet, "observed_at": re_.first_ts or None,
-            "scope": EvidenceScope.CASE_EVIDENCE.value,
-        })
+        ep["evidences"].append(ev_dict)
 
     shape_attr, coverage = shape_input if shape_input is not None else (app_attr, {})
     _attach_flow_shape_candidates(summary, remotes, shape_attr, by_ip, coverage)
@@ -2873,6 +3221,21 @@ def _merge_runtime_endpoint_dicts(payload: dict, fresh: list[dict]) -> int:
         enr = hit.setdefault("enrichment", {})
         if isinstance(enr, dict):
             enr["runtime"] = _merge_runtime_blocks(enr.get("runtime"), ep["enrichment"]["runtime"])
+            new_tls = ep["enrichment"].get("tls")
+            if isinstance(new_tls, dict) and new_tls:
+                cur_tls = enr.get("tls")
+                merged_tls = dict(cur_tls) if isinstance(cur_tls, dict) else {}
+                for single_k, list_k in (("ja4s", "ja4s_values"), ("ja4x", "ja4x_values")):
+                    vals = sorted({
+                        *(v for v in (merged_tls.get(list_k) or []) if isinstance(v, str) and v),
+                        *(v for v in (new_tls.get(list_k) or []) if isinstance(v, str) and v),
+                        *([merged_tls[single_k]] if isinstance(merged_tls.get(single_k), str) and merged_tls[single_k] else []),
+                        *([new_tls[single_k]] if isinstance(new_tls.get(single_k), str) and new_tls[single_k] else []),
+                    })[:16]
+                    if vals:
+                        merged_tls.setdefault(single_k, vals[0])
+                        merged_tls[list_k] = vals
+                enr["tls"] = merged_tls
         evs = hit.setdefault("evidences", [])
         if isinstance(evs, list):
             # 与 leads 侧同法：本次归因判否的那条观测，撤销它此前写下的 observed-contact 证据。

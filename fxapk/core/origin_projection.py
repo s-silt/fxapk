@@ -280,6 +280,7 @@ def _recompute_closure_after_origin_confirmation(
 def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, Any] | None:
     """Derive TLS enrichment strictly from DER bytes matching ``certificate_sha256``."""
     from fxapk.core.origin_check import parse_leaf_certificate_der
+    from fxapk.network.fingerprints import JA4S_CANONICAL_RE, JA4X_CANONICAL_RE
 
     if obs.get("tls_verified") is not True:
         return None
@@ -297,7 +298,7 @@ def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, A
     parsed = parse_leaf_certificate_der(der)
     if "certificate_subject" not in parsed:
         return None
-    return {
+    tls_enr: dict[str, Any] = {
         "tls_verified": True,
         "sni": sni,
         "certificate_sha256": actual_sha,
@@ -307,6 +308,18 @@ def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, A
         "certificate_issuer": parsed.get("certificate_issuer") or {},
         "certificate_policy_oids": parsed.get("certificate_policy_oids") or [],
     }
+    if isinstance(parsed.get("ja4x"), str) and JA4X_CANONICAL_RE.fullmatch(parsed["ja4x"]):
+        tls_enr["ja4x"] = parsed["ja4x"]
+    raw_ja4s = obs.get("ja4s")
+    if isinstance(raw_ja4s, str) and JA4S_CANONICAL_RE.fullmatch(raw_ja4s):
+        tls_enr["ja4s"] = raw_ja4s
+    raw_alpn = obs.get("alpn")
+    if isinstance(raw_alpn, str) and raw_alpn:
+        tls_enr["alpn"] = raw_alpn
+    raw_ver = obs.get("tls_version")
+    if isinstance(raw_ver, str) and raw_ver:
+        tls_enr["tls_version"] = raw_ver
+    return tls_enr
 
 
 _ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
