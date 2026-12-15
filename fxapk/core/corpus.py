@@ -1680,10 +1680,15 @@ _PASSIVE_JA4_MAX = 16
 _PASSIVE_JA4_MAX_ROWS = 4096
 _PASSIVE_JA4_MAX_EVIDENCE = 10000
 _CANONICAL_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_JA4_CANONICAL_RE = re.compile(r"[tq](?:1[0-3]|s3|00)[di][0-9]{4}[0-9A-Za-z]{2}_[0-9a-f]{12}_[0-9a-f]{12}", re.ASCII)
+_JA4S_CANONICAL_RE = re.compile(r"[tqd](?:1[0-3]|s[23]|d[1-3]|00)[0-9]{2}[0-9A-Za-z]{2}_[0-9a-f]{4}_[0-9a-f]{12}", re.ASCII)
+_JA4X_CANONICAL_RE = re.compile(r"[0-9a-f]{12}_[0-9a-f]{12}_[0-9a-f]{12}", re.ASCII)
 
 
-def _passive_ja4_fingerprints(report: dict) -> list[str]:
-    """Project bounded canonical passive JA4 fingerprints from case-scoped PCAP evidence."""
+def _passive_pcap_fingerprints(
+    report: dict, provenance_key: str, pattern: re.Pattern[str]
+) -> list[str]:
+    """Project bounded canonical passive TLS/QUIC fingerprints from case-scoped PCAP evidence."""
     if not isinstance(report, Mapping):
         return []
     raw_endpoints = report.get("endpoints")
@@ -1727,17 +1732,32 @@ def _passive_ja4_fingerprints(report: dict) -> list[str]:
             provenance = evidence.get("provenance")
             if not isinstance(provenance, Mapping):
                 continue
-            raw_ja4 = provenance.get("passive_ja4")
-            if raw_ja4 is None:
+            raw_vals = provenance.get(provenance_key)
+            if raw_vals is None:
                 continue
-            if not isinstance(raw_ja4, list) or len(raw_ja4) > _PASSIVE_JA4_MAX:
+            if not isinstance(raw_vals, list) or len(raw_vals) > _PASSIVE_JA4_MAX:
                 return []
-            for item in raw_ja4:
-                if isinstance(item, str) and _JA4_CANONICAL_RE.fullmatch(item):
+            for item in raw_vals:
+                if isinstance(item, str) and pattern.fullmatch(item):
                     fps.add(item)
     if not fps:
         return []
     return sorted(fps)[:_PASSIVE_JA4_MAX]
+
+
+def _passive_ja4_fingerprints(report: dict) -> list[str]:
+    """Project bounded canonical passive JA4 fingerprints from case-scoped PCAP evidence."""
+    return _passive_pcap_fingerprints(report, "passive_ja4", _JA4_CANONICAL_RE)
+
+
+def _passive_ja4s_fingerprints(report: dict) -> list[str]:
+    """Project bounded canonical passive JA4S server fingerprints from case-scoped PCAP evidence."""
+    return _passive_pcap_fingerprints(report, "passive_ja4s", _JA4S_CANONICAL_RE)
+
+
+def _passive_ja4x_fingerprints(report: dict) -> list[str]:
+    """Project bounded canonical passive JA4X cert fingerprints from case-scoped PCAP evidence."""
+    return _passive_pcap_fingerprints(report, "passive_ja4x", _JA4X_CANONICAL_RE)
 
 
 def manifest_entry(report: dict, case_id: str | None = None) -> dict:
@@ -1848,6 +1868,12 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
     passive_ja4 = _passive_ja4_fingerprints(report)
     if passive_ja4:
         entry["passive_ja4"] = passive_ja4
+    passive_ja4s = _passive_ja4s_fingerprints(report)
+    if passive_ja4s:
+        entry["passive_ja4s"] = passive_ja4s
+    passive_ja4x = _passive_ja4x_fingerprints(report)
+    if passive_ja4x:
+        entry["passive_ja4x"] = passive_ja4x
     return entry
 
 
@@ -1856,7 +1882,8 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
 # bytes and can only be refreshed by add/reindex after digest/scope checks.
 _REPORT_DERIVED_MANIFEST_FIELDS = (
     frozenset(manifest_entry({})) | {
-        "repack_identity_verdict", "passive_ja4", "native_input_truncated", "native_alias_coverage",
+        "repack_identity_verdict", "passive_ja4", "passive_ja4s", "passive_ja4x",
+        "native_input_truncated", "native_alias_coverage",
         "native_struct_budget_exhausted", "native_structure_unavailable",
     }
 ) - {
@@ -3757,8 +3784,11 @@ def shared_native_libs(entries: list[dict]) -> list[dict]:
 # 仅消费调用方显式给出的、已完整观测的被动 JA4 值；不解析原始抓包、不推断字段、不联网。
 # 输出只表示“弱描述性兼容”，不代表同一行为者/租户/来源/身份或活跃端点。
 
-_JA4_CANONICAL_RE = re.compile(r"[tq](?:1[0-3]|s3|00)[di][0-9]{4}[0-9A-Za-z]{2}_[0-9a-f]{12}_[0-9a-f]{12}", re.ASCII)
 _JA4_DEFAULT_STACKS = frozenset({"okhttp", "cronet", "system"})
+_JA4_SERVER_DEFAULT_STACKS = frozenset({
+    "nginx", "cloudflare", "cloudfront", "akamai", "fastly", "caddy", "envoy",
+    "apache", "cdn", "default", "letsencrypt", "digicert", "globalsign", "sectigo", "zerossl",
+})
 _JA4_MAX_OBSERVATIONS = 10000
 _JA4_MAX_CASE_IDS = 64
 _JA4_MAX_ID = 120
@@ -3786,17 +3816,14 @@ def _ja4_case_id(value: object) -> str | None:
     return normalized
 
 
-def shared_ja4_sightings(
+def _shared_fingerprint_sightings(
     observations: list[Mapping[str, object]],
     *,
+    field: str,
+    pattern: re.Pattern[str],
+    default_stacks: frozenset[str],
     common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
 ) -> list[dict]:
-    """跨案件 JA4 重叠：同一指纹出现在 ≥2 个不同案件的不同样本中。
-
-    observation 须为 {"case", "sample", "ja4", "complete": True[, "stack_label"]}；
-    非规范 JA4、未完整观测项被丢弃；同一样本内重复目击只计一次；
-    出现在 > common_threshold 个样本的常见指纹、或任一目击显式标注默认栈（OkHttp/Cronet/system）的指纹被抑制。
-    """
     if len(observations) > _JA4_MAX_OBSERVATIONS:
         return []
     by_fp: dict[str, set[tuple[str, str]]] = {}
@@ -3804,13 +3831,13 @@ def shared_ja4_sightings(
     for obs in observations:
         if not isinstance(obs, Mapping) or obs.get("complete") is not True:
             continue
-        fp = obs.get("ja4")
+        fp = obs.get(field)
         case = _ja4_case_id(obs.get("case"))
         sample = _ja4_id(obs.get("sample"))
-        if not isinstance(fp, str) or not _JA4_CANONICAL_RE.fullmatch(fp) or case is None or sample is None:
+        if not isinstance(fp, str) or not pattern.fullmatch(fp) or case is None or sample is None:
             continue
         label = obs.get("stack_label")
-        if isinstance(label, str) and label.strip().lower() in _JA4_DEFAULT_STACKS:
+        if isinstance(label, str) and label.strip().lower() in default_stacks:
             default_fp.add(fp)
         by_fp.setdefault(fp, set()).add((case, sample))
     out: list[dict] = []
@@ -3823,23 +3850,26 @@ def shared_ja4_sightings(
             continue
         out.append(
             {
-                "ja4": fp,
+                field: fp,
                 "cases": sorted(cases),
                 "samples": sorted(samples),
                 "strength": "weak",
                 "meaning": "descriptive_compatibility_only",
             }
         )
-    out.sort(key=lambda c: (-len(c["cases"]), c["ja4"]))
+    out.sort(key=lambda c: (-len(c["cases"]), c[field]))
     return out
 
 
-def shared_ja4_from_entries(
+def _shared_fingerprint_from_entries(
     entries: list[Mapping[str, object]],
     *,
+    manifest_key: str,
+    field: str,
+    pattern: re.Pattern[str],
+    default_stacks: frozenset[str],
     common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
 ) -> list[dict]:
-    """Map verified, non-quarantined manifest rows to :func:`shared_ja4_sightings`."""
     if not isinstance(entries, list) or len(entries) > _JA4_MAX_OBSERVATIONS:
         return []
     observations: list[Mapping[str, object]] = []
@@ -3850,7 +3880,7 @@ def shared_ja4_from_entries(
         sample = entry.get("sample_sha256")
         if not isinstance(sample, str) or not _CANONICAL_SHA256_RE.fullmatch(sample):
             continue
-        raw_fps = entry.get("passive_ja4")
+        raw_fps = entry.get(manifest_key)
         if not isinstance(raw_fps, list) or len(raw_fps) > _PASSIVE_JA4_MAX:
             continue
         if "case_ids" in entry:
@@ -3864,20 +3894,124 @@ def shared_ja4_from_entries(
         if not cases:
             continue
         for fp in raw_fps:
-            if not isinstance(fp, str) or not _JA4_CANONICAL_RE.fullmatch(fp):
+            if not isinstance(fp, str) or not pattern.fullmatch(fp):
                 continue
             for case in cases:
                 observations.append(
                     {
                         "case": case,
                         "sample": sample,
-                        "ja4": fp,
+                        field: fp,
                         "complete": True,
                     }
                 )
                 if len(observations) > _JA4_MAX_OBSERVATIONS:
                     return []
-    return shared_ja4_sightings(observations, common_threshold=common_threshold)
+    return _shared_fingerprint_sightings(
+        observations,
+        field=field,
+        pattern=pattern,
+        default_stacks=default_stacks,
+        common_threshold=common_threshold,
+    )
+
+
+def shared_ja4_sightings(
+    observations: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """跨案件 JA4 重叠：同一指纹出现在 ≥2 个不同案件的不同样本中。
+
+    observation 须为 {"case", "sample", "ja4", "complete": True[, "stack_label"]}；
+    非规范 JA4、未完整观测项被丢弃；同一样本内重复目击只计一次；
+    出现在 > common_threshold 个样本的常见指纹、或任一目击显式标注默认栈（OkHttp/Cronet/system）的指纹被抑制。
+    """
+    return _shared_fingerprint_sightings(
+        observations,
+        field="ja4",
+        pattern=_JA4_CANONICAL_RE,
+        default_stacks=_JA4_DEFAULT_STACKS,
+        common_threshold=common_threshold,
+    )
+
+
+def shared_ja4_from_entries(
+    entries: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """Map verified, non-quarantined manifest rows to :func:`shared_ja4_sightings`."""
+    return _shared_fingerprint_from_entries(
+        entries,
+        manifest_key="passive_ja4",
+        field="ja4",
+        pattern=_JA4_CANONICAL_RE,
+        default_stacks=_JA4_DEFAULT_STACKS,
+        common_threshold=common_threshold,
+    )
+
+
+def shared_ja4s_sightings(
+    observations: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """跨案件 JA4S 服务端指纹重叠（仅描述性弱共享，抑制常见服务器/CDN 栈与高频样本）。"""
+    return _shared_fingerprint_sightings(
+        observations,
+        field="ja4s",
+        pattern=_JA4S_CANONICAL_RE,
+        default_stacks=_JA4_SERVER_DEFAULT_STACKS,
+        common_threshold=common_threshold,
+    )
+
+
+def shared_ja4s_from_entries(
+    entries: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """Map verified, non-quarantined manifest rows to :func:`shared_ja4s_sightings`."""
+    return _shared_fingerprint_from_entries(
+        entries,
+        manifest_key="passive_ja4s",
+        field="ja4s",
+        pattern=_JA4S_CANONICAL_RE,
+        default_stacks=_JA4_SERVER_DEFAULT_STACKS,
+        common_threshold=common_threshold,
+    )
+
+
+def shared_ja4x_sightings(
+    observations: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """跨案件 JA4X 证书结构指纹重叠（仅描述性弱共享，抑制常见 CA/默认模板与高频样本）。"""
+    return _shared_fingerprint_sightings(
+        observations,
+        field="ja4x",
+        pattern=_JA4X_CANONICAL_RE,
+        default_stacks=_JA4_SERVER_DEFAULT_STACKS,
+        common_threshold=common_threshold,
+    )
+
+
+def shared_ja4x_from_entries(
+    entries: list[Mapping[str, object]],
+    *,
+    common_threshold: int = JA4_COMMON_SAMPLE_THRESHOLD,
+) -> list[dict]:
+    """Map verified, non-quarantined manifest rows to :func:`shared_ja4x_sightings`."""
+    return _shared_fingerprint_from_entries(
+        entries,
+        manifest_key="passive_ja4x",
+        field="ja4x",
+        pattern=_JA4X_CANONICAL_RE,
+        default_stacks=_JA4_SERVER_DEFAULT_STACKS,
+        common_threshold=common_threshold,
+    )
 
 
 def bridge_cross_view_preview(

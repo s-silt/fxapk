@@ -3,6 +3,29 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
+## 2.7.0
+
+### Frida 17 全栈兼容与 Android 16 KB 页/ELF 对齐
+- 完善 Frida 17 运行时、脚本注入协议与设备探针兼容，补齐 Android 15/16 16 KB 内存页大小检测与原生 ELF `PT_LOAD` 段对齐核验（PR-1）。
+
+### 跨端 WebRTC/RTC 接管与商业音视频信令分析
+- 新增跨平台 WebRTC/RTC 通信链路分析与商业音视频 AppID / STUN / TURN 服务器提取及归属路由，识别实时音视频外联通道与中继凭证（PR-2）。
+
+### 隐蔽引导通道、网页剥离与 uni-app x 支持
+- 新增 Dead-Drop Resolver（MITRE ATT&CK T1481.001）与 HTML 载荷剥离分析、DoH / DNS TXT 动态引导配置发现，以及针对 `uni-app x`（UTS 编译产物）的 DEX 回退静态提取路径（PR-3）。
+
+### DEX 反混淆与 Root eCapture 零注入明文采集
+- 新增纯标准库 DEX 字符串解密/反混淆静态还原能力，并集成 Root 真机 `eCapture`（eBPF uprobe）零注入 TLS/QUIC 明文抓包采集后端（PR-4）。
+
+### TLS 1.3 / QUIC 服务端指纹核验（JA4S / JA4X 与主动差分）
+- 在 `fxapk/network/fingerprints.py` 中以纯标准库独立实现 FoxIO `JA4S`（保持线上扩展顺序，严格排除 TLS 1.3 `HelloRetryRequest`）与纯 ASN.1 DER `JA4X`（保持线上 RDN 与扩展 OID 顺序，空段按规范输出 `000000000000`，畸形/截断/超深 DER 一律 fail-closed）。
+- `pcap_ingest` 新增有界 `≤ 64 KiB` TCP 服务端握手重组（支持单段合并与跨段分片的 `ServerHello` 与 TLS <= 1.2 明文叶证书提取，严格禁止在 TLS 1.3 加密 `0x17` 记录或 QUIC 上伪造被动 `JA4X`），并扩展 `_QuicDecryptor` 按反向五元组从客户端原始 Initial DCID 派生 `"server in"` 密钥解密 QUIC v1 Server Initial 产出 `q13...` `JA4S`；服务端指纹独立存于 `ja4s`/`ja4x` 集合与 `Evidence.provenance`（`passive_ja4s`/`passive_ja4x`），同步填充 `enrichment["tls"]["ja4s"]` 供 `attribution` 消费。
+- `corpus` 在保持 `RELATION_INDEX_VERSION = "evidence-admission/1"` 不变的前提下，向 `manifest_entry`（及 `_REPORT_DERIVED_MANIFEST_FIELDS` 不可变白名单）投影经 `location == "pcap"` 与 `scope == "case_evidence"` 校验的 `passive_ja4s`/`passive_ja4x`，新增弱描述性跨案目击接口 `shared_ja4s_sightings` / `shared_ja4x_sightings`（带常见服务器/CDN 栈抑制）。
+- `pinned_transport` 新增复用同源 SSRF 阻断判据与对端钉定的 `connect_pinned_udp`；`fxapk/network/active_tls_quic.py` 仅在 `--mode authorized-active` 下提供 `wrap_bio` 透传抓包的 TLS 1.3 `JA4S`/`JA4X`/ALPN/拒连形态探测与单包 1200B QUIC v1 Initial（零重试/零放大）探测；`probe-target` 新增 `quic` 检查项与目标 SNI vs 伪随机 SNI 差分比对，`origin-check` / `origin_projection` 在 `tls` 信号族内纳入确定性重算与 `_verified_tls_enrichment` 投影，严格遵守 CDN 边缘排除与单 IP `candidate_matched` 封顶（PR-5）。
+
+### 发行与打包清单（预演准备）
+- 核心版本预演升级为 `2.7.0`，7 个可选插件维持各自独立版本；发行清单固定为 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 面向 PyPI 分发。本次版本准备仅作本地预演（`no_tag=true, publish=false`），未创建 Git 标签且未执行远端发布。
+
 ## 2.6.0
 
 ### 隔离解析、流式 AXML 与分析器热路径

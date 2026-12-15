@@ -24,11 +24,11 @@ def public_ip(value: str) -> str:
 _DNS_SLOTS = threading.BoundedSemaphore(4)
 
 
-def _resolve_public(host: str, port: int) -> list[str]:
+def _resolve_public(host: str, port: int, *, socktype: int = socket.SOCK_STREAM) -> list[str]:
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        answers = socket.getaddrinfo(host, port, type=socktype)
         addresses = list(dict.fromkeys(public_ip(str(row[4][0])) for row in answers))
     else:
         addresses = [public_ip(host)]
@@ -37,9 +37,11 @@ def _resolve_public(host: str, port: int) -> list[str]:
     return addresses
 
 
-def resolve_public(host: str, port: int, *, timeout: float | None = None) -> list[str]:
+def resolve_public(
+    host: str, port: int, *, timeout: float | None = None, socktype: int = socket.SOCK_STREAM
+) -> list[str]:
     if timeout is None:
-        return _resolve_public(host, port)
+        return _resolve_public(host, port, socktype=socktype)
     if timeout <= 0 or not _DNS_SLOTS.acquire(blocking=False):
         raise TimeoutError("resolver_budget_unavailable")
     done = threading.Event()
@@ -47,7 +49,7 @@ def resolve_public(host: str, port: int, *, timeout: float | None = None) -> lis
 
     def resolve() -> None:
         try:
-            results.append(_resolve_public(host, port))
+            results.append(_resolve_public(host, port, socktype=socktype))
         except Exception as exc:
             results.append(exc)
         finally:
@@ -77,6 +79,36 @@ def connect_pinned(address: str, port: int, *, timeout: float | None, source_add
         if source_address:
             sock.bind(source_address)
         # socket.connect with a numeric address does not perform a second DNS lookup.
+        sock.connect((address, port, 0, 0) if family == socket.AF_INET6 else (address, port))
+        peer = public_ip(str(sock.getpeername()[0]))
+        if peer != address:
+            raise ValueError("connected_peer_mismatch")
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+def connect_pinned_udp(
+    address: str,
+    port: int,
+    timeout: float | None = None,
+    *,
+    source_address: Any = None,
+    socket_options: Any = None,
+) -> socket.socket:
+    """Connect a UDP socket to a validated public numeric IP with SSRF & peer-pinning enforcement."""
+    address = public_ip(address)
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ValueError("invalid_port")
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        for option in socket_options or []:
+            sock.setsockopt(*option)
+        if source_address:
+            sock.bind(source_address)
         sock.connect((address, port, 0, 0) if family == socket.AF_INET6 else (address, port))
         peer = public_ip(str(sock.getpeername()[0]))
         if peer != address:

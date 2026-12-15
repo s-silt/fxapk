@@ -280,6 +280,7 @@ def _recompute_closure_after_origin_confirmation(
 def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, Any] | None:
     """Derive TLS enrichment strictly from DER bytes matching ``certificate_sha256``."""
     from fxapk.core.origin_check import parse_leaf_certificate_der
+    from fxapk.network.fingerprints import JA4S_CANONICAL_RE, JA4X_CANONICAL_RE
 
     if obs.get("tls_verified") is not True:
         return None
@@ -297,7 +298,7 @@ def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, A
     parsed = parse_leaf_certificate_der(der)
     if "certificate_subject" not in parsed:
         return None
-    return {
+    tls_enr: dict[str, Any] = {
         "tls_verified": True,
         "sni": sni,
         "certificate_sha256": actual_sha,
@@ -307,6 +308,44 @@ def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, A
         "certificate_issuer": parsed.get("certificate_issuer") or {},
         "certificate_policy_oids": parsed.get("certificate_policy_oids") or [],
     }
+    if isinstance(parsed.get("ja4x"), str) and JA4X_CANONICAL_RE.fullmatch(parsed["ja4x"]):
+        tls_enr["ja4x"] = parsed["ja4x"]
+    raw_ja4s = obs.get("ja4s")
+    if isinstance(raw_ja4s, str) and JA4S_CANONICAL_RE.fullmatch(raw_ja4s):
+        tls_enr["ja4s"] = raw_ja4s
+    raw_alpn = obs.get("alpn")
+    if isinstance(raw_alpn, str) and raw_alpn:
+        tls_enr["alpn"] = raw_alpn
+    raw_ver = obs.get("tls_version")
+    if isinstance(raw_ver, str) and raw_ver:
+        tls_enr["tls_version"] = raw_ver
+    return tls_enr
+
+
+def _merge_verified_tls_enrichment(enrichment: dict[str, Any], verified_tls: dict[str, Any]) -> None:
+    """Merge verified active TLS into enrichment['tls'] unless already tls_verified, keeping passive lists."""
+    existing = enrichment.get("tls")
+    if isinstance(existing, Mapping):
+        if existing.get("tls_verified") is True:
+            return
+        merged = dict(existing)
+        merged.update(verified_tls)
+        for single_k, list_k in (("ja4s", "ja4s_values"), ("ja4x", "ja4x_values")):
+            vals: list[str] = []
+            raw_list = existing.get(list_k)
+            if isinstance(raw_list, list):
+                vals.extend(v for v in raw_list if isinstance(v, str) and v)
+            existing_single = existing.get(single_k)
+            if isinstance(existing_single, str) and existing_single:
+                vals.append(existing_single)
+            active_single = verified_tls.get(single_k)
+            if isinstance(active_single, str) and active_single:
+                vals.append(active_single)
+            if vals and (isinstance(raw_list, list) or len(set(vals)) > 1):
+                merged[list_k] = sorted(set(vals))[:16]
+        enrichment["tls"] = merged
+        return
+    enrichment["tls"] = dict(verified_tls)
 
 
 _ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
@@ -440,7 +479,7 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
     ep.setdefault("enrichment", {}).setdefault("origin_checks", []).append(projection)
     cand_tls = _verified_tls_enrichment(cand, request.get("sni"))
     if cand_tls is not None:
-        ep["enrichment"].setdefault("tls", cand_tls)
+        _merge_verified_tls_enrichment(ep["enrichment"], cand_tls)
 
     ref_ep = next(
         (
@@ -457,7 +496,7 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
     if ref_ep is not None:
         ref_tls = _verified_tls_enrichment(ref, check["reference"].get("sni"))
         if ref_tls is not None:
-            ref_ep.setdefault("enrichment", {}).setdefault("tls", ref_tls)
+            _merge_verified_tls_enrichment(ref_ep.setdefault("enrichment", {}), ref_tls)
 
     provider_name = _resolve_candidate_provider(result, ep, candidate_ip, product, enrichment)
     leads = result.setdefault("leads", [])

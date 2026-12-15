@@ -20,7 +20,7 @@
 | 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`（默认开启 `--auto-bypass` / `--android-ui`、`--antidetect off\|java\|native\|both`、`--tls-backend auto\|frida\|ecapture`，支持 `--deep-enrich/--no-deep-enrich`；加 `--strict-unmodified-closure` 严格限制 modified-runtime 结案；验收门加 `--strict-case`，退出码 0/5/6 = complete/partial/failed） |
 | 已有报告补多源查询与五层归属 | `fxapk case close out/app.json [--strict-unmodified-closure]` |
 | 离线导入调证回执并独占原子生成新报告（Linux/Windows；哈希封签核验，链完整且门禁全过时晋升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
-| 显式授权的有界主动核验（默认只出计划） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
+| 显式授权的有界主动核验（默认只出计划；支持 `tls`/`tls-random-sni` 服务端指纹与拒连形态、`quic` 单包 Initial 探测等检查项） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
 | 寻址链离线评估（只读） | `fxapk addressing-evaluate <清单.json> --out <结果.json>` |
 | 固化 Phase-1 证据包 | `fxapk case package out/app.json --case-id CASE-001 --producer analyst --out out/case-package.json` |
 | 校验包并与工作树外 corpus 对账（默认 dry-run） | `fxapk corpus reconcile out/case-package.json --corpus <库> [--apply]` |
@@ -199,7 +199,7 @@ Hunter 默认在搜索前读取账户免费余额并在本机账本（`~/.fxapk/
   `digest.closure.request_targets` 是有界摘要，正式判断回查完整 closure 和逐来源回执。
 - 离线规则覆盖包含固定版本 PSL（`===BEGIN PRIVATE DOMAINS===` 私有后缀离线标注，单独适用 MPL-2.0）与 cdncheck 风格的离线校验覆盖（仅用于佐证本地维护的阿里云/腾讯云规范 CDN 事实，不包含生成的 IP/CIDR 列表），详见 [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md)。本地 CDN 边缘或租户提示仅作归属线索，不等于源站（Origin）。
 - 被动路由富化器 `bgp_topology` 仅对 IP 端点查询 RIPEstat 与 PeeringDB（每端点最多 14 次请求，`--offline` 下不运行），须为两个 origin 显式配置 `FXAPK_HTTP_RATE_LIMITS` 才启用；结果投影为独立的 `network_topology` 层，不进五层归属或闭环门控（读法见下方[阶段间证据契约与四种状态](#阶段间证据契约与四种状态)）。
-- 被动 JA4 仅从已完整录制的 ClientHello 计算，在语料库中仅构成弱共享线索，不能据此认定为同一运营者或同一主体。
+- 被动 JA4 仅从已完整录制的 ClientHello 计算，被动 JA4S 仅从完整 TCP/QUIC ServerHello 计算（排除 TLS 1.3 HelloRetryRequest），被动 JA4X 仅从 TLS <= 1.2 明文叶证书 DER 计算（绝不在 TLS 1.3 密文记录或 QUIC 上伪造）；三者在语料库中均仅构成弱描述性共享线索，不能据此认定为同一运营者或同一主体。
 
 ## JADX 索引
 
@@ -229,7 +229,7 @@ Java 主扫描、持久索引和查询源快照的覆盖各自独立：分别看
 - `corpus regress` 把旧报告的缺失值或 `null` 视为未求值。结构异常单列计数，即使另一版报告不可读，也不把异常当作可见性结论发生变化的证据；默认仅列有变化的样本，用 `--all` 可查看其他样本哪一版异常。新版求值不再可用（缺失或结构异常）仍需复核。缺少受限主张列表不等于显式空列表；报告原始内容不变。若已保存的 Java 全量声明与可核验的 JADX 截断回执冲突，回归比较与 HTML/digest 一样保留受限主张；索引仍记录保存时的指纹。
 - `corpus reconcile` 默认只读列计划；`--apply` 只新增不可变报告或并入案件关联，字节冲突、隔离记录或包哈希变化非零退出。Phase 2 始终消费精确 package 哈希。
 - 语料库查询分流：`load_materialized_manifest` 默认以 `DERIVED_INDEX_MIN_ROWS=256` 为阈值——小库直接在内存中流式读取权威 `manifest.jsonl` 与 `catalog.jsonl`（避免每次调用的 SQLite/WAL 与目录 ACL 开销），大库在受支持的 SQLite 版本上使用 WAL 派生索引；50 行与 1,000 行语料库已验证输出逐字节一致。由于小规模 CLI 耗时结果参差，不宣称全局端到端加速。
-- 被动 JA4 命中属于弱语料共享线索，不能据此直接判定同一主体。若需向本机 MCP 宿主只读暴露语料库，见下方可选 `fxapk-mcp` 插件说明（启动时显式指定 `--corpus-root`，无联网、无写入，零写入核验复用既有派生索引并可回退权威 JSONL；正式 PyPI 不包含可选插件）。
+- 被动 JA4 / JA4S / JA4X 命中均属于弱语料共享线索（不改动 `relation_index_version=evidence-admission/1` 且抑制常见栈），不能据此直接判定同一主体。若需向本机 MCP 宿主只读暴露语料库，见下方可选 `fxapk-mcp` 插件说明（启动时显式指定 `--corpus-root`，无联网、无写入，零写入核验复用既有派生索引并可回退权威 JSONL；正式 PyPI 不包含可选插件）。
 
 ## 阶段间证据契约与四种状态
 

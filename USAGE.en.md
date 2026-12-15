@@ -57,7 +57,7 @@ This reference lists public core top-level commands and groups. Use each entry�
 | Compatibility entry point; prefer `fxapk case phase2` | `fxapk phase2 --help` |
 | Device unpacking; authorized devices only, help does not execute | `fxapk unpack --help` |
 | Repackage/reinstall on an authorized device; help does not execute | `fxapk repackage --help` |
-| Bounded checks; view help without executing | `fxapk probe-target --help` |
+| Bounded checks (supports `tls`/`tls-random-sni` server JA4S/JA4X/refusal-shape, single-packet `quic` Initial, etc.); view help without executing | `fxapk probe-target --help` |
 | Read-only offline addressing-chain evaluation | `fxapk addressing-evaluate <manifest.json> --out <result.json>`; verifies supplied hashes, missing independent labels remain unknown |
 
 ## Offline candidate review
@@ -210,7 +210,7 @@ Hunter reads the account's free balance before searching and reserves credits in
   `digest.closure.request_targets` is bounded; consult full closure and source receipts for decisions.
 - Offline rule coverage uses a pinned Public Suffix List (`===BEGIN PRIVATE DOMAINS===` for offline provider-suffix labelling, separately under MPL-2.0) and cdncheck-style offline corroboration of locally maintained canonical Aliyun/Tencent CDN facts (no generated IP/CIDR feeds); see [fxapk/rules/THIRD_PARTY_NOTICES.md](fxapk/rules/THIRD_PARTY_NOTICES.md). Local CDN or tenant hints are not Origin.
 - Passive routing enricher `bgp_topology` queries RIPEstat and PeeringDB for IP endpoints only (up to 14 requests per endpoint; skipped under `--offline`) and runs only when both origins are explicitly configured in `FXAPK_HTTP_RATE_LIMITS`. Results project into a separate `network_topology` layer outside five-layer attribution and closure gating (see [Cross-stage evidence contract and the four states](#cross-stage-evidence-contract-and-the-four-states)).
-- Passive JA4 is computed only from complete recorded ClientHello messages and provides weak corpus sharing only — never proof of the same actor.
+- Passive JA4 is computed only from complete recorded ClientHello messages, passive JA4S from complete TCP/QUIC ServerHello messages (excluding TLS 1.3 HelloRetryRequest), and passive JA4X from plaintext TLS <= 1.2 leaf certificate DER only (never fabricated for TLS 1.3 encrypted records or QUIC); all three provide weak descriptive corpus sharing only — never proof of the same actor.
 
 ## JADX index
 
@@ -239,7 +239,7 @@ Every `corpus` subcommand needs `--corpus <dir>` or `FXAPK_CORPUS` pointing at a
 - `corpus regress` treats an absent or null assessment in a legacy report as not assessed. It counts malformed assessments separately even if the other revision is unreadable, not as evidence of a change in the assessment; use `--all` to identify affected revisions for samples not shown by default. A previously usable assessment becoming unavailable (missing or malformed) still needs review. An absent blocked-claim list does not mean there are no blocked claims. Source reports are not modified. When verified JADX truncation contradicts a saved complete Java assessment, the comparison retains the blocked claims shown by HTML/digest; the index retains the saved fingerprint.
 - `corpus reconcile` is read-only and lists the plan by default; `--apply` only adds immutable reports or merges case relations. Byte conflicts, quarantine records or package-hash changes exit non-zero. Phase 2 always consumes exact package hashes.
 - Corpus query routing: `load_materialized_manifest` uses deterministic threshold routing (`DERIVED_INDEX_MIN_ROWS=256` by default): smaller corpora stream authoritative `manifest.jsonl` and `catalog.jsonl` directly in memory (avoiding per-invocation SQLite/WAL and ACL overhead), while larger corpora use the SQLite WAL derived index when supported; 50-row and 1,000-row corpora are verified byte-identical. Small-CLI timings were mixed, so no broad speedup is claimed.
-- Passive JA4 matches indicate weak corpus sharing only, never the same actor. For read-only local MCP stdio access to a corpus, see the optional `fxapk-mcp` plugin below (started with `--corpus-root`, no network or writes, zero-write verified reuse of a pre-existing derived SQLite index with authoritative JSONL fallback; optional plugins are not published to PyPI).
+- Passive JA4 / JA4S / JA4X matches indicate weak descriptive corpus sharing only (preserving `relation_index_version=evidence-admission/1` with common-stack suppression), never the same actor. For read-only local MCP stdio access to a corpus, see the optional `fxapk-mcp` plugin below (started with `--corpus-root`, no network or writes, zero-write verified reuse of a pre-existing derived SQLite index with authoritative JSONL fallback; optional plugins are not published to PyPI).
 
 ## Cross-stage evidence contract and the four states
 
