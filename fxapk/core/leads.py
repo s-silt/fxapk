@@ -1307,6 +1307,7 @@ def is_independent_repack_c2_lead(
                 for ev in (ep.evidences or []):
                     if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
                         rc_refs.append(ev)
+        rc_refs = admitted_refs(rc_refs, "lead_priority")
         if not rc_refs:
             return False
         for ev in rc_refs:

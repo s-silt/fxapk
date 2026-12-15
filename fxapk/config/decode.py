@@ -67,13 +67,14 @@ _BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 # 严格 hex 文本形态：仅 ASCII 十六进制字符、无空白、无 0x 前缀、偶数长度且至少 2 字节。
 _STRICT_HEX_RE = re.compile(r"^[0-9A-Fa-f]{4,}$")
 # HTML 死信箱正文剥离（如 telegra.ph）：仅提取语义正文容器，剔除平台外框 chrome 链接。
-_HTML_LEAF_TAGS: frozenset[str] = frozenset({"p", "pre", "code"})
+_HTML_LEAF_TAGS: frozenset[str] = frozenset({"p", "pre"})
 _HTML_BLOCK_TAGS: frozenset[str] = frozenset({
-    "div", "p", "pre", "code", "li", "ul", "ol", "tr", "td", "th",
+    "div", "p", "pre", "li", "ul", "ol", "tr", "td", "th",
     "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "section", "article",
     "aside", "main", "header", "footer", "nav", "br", "hr", "dd", "dt",
     "figcaption", "details", "summary",
 })
+_HTML_VOID_BLOCK_TAGS: frozenset[str] = frozenset({"br", "hr"})
 _HTML_SKIP_TAGS: frozenset[str] = frozenset({
     "script", "style", "head", "nav", "footer", "header", "noscript", "title",
 })
@@ -461,25 +462,33 @@ def decode_config_blob(
             if len(paths) > 1:
                 return DecodeResult(False, None, (), (), (), rejection_reason="ambiguous_provenance")
             chosen = terminal_hits[0]
-            if len(chosen.steps) == 1 and not tracker.accept_output(len(data0)):
-                return DecodeResult(False, None, (), (), (), rejection_reason="budget_exhausted")
-            field_paths = _field_paths(
-                chosen.text, chosen.is_json, chosen.domains, chosen.ips,
-                tracker, min(effective_budget.max_blob_bytes, tracker.remaining_output()),
-            )
-            if field_paths is None:
-                return DecodeResult(
-                    False, None, (), (), (), [], [], rejection_reason="budget_exhausted"
+            if (
+                chosen.domains
+                or chosen.ips
+                or not deferred_plain
+                or declared_transform_required
+                or tracker.exhausted
+                or tracker.capped
+            ):
+                if len(chosen.steps) == 1 and not tracker.accept_output(len(data0)):
+                    return DecodeResult(False, None, (), (), (), rejection_reason="budget_exhausted")
+                field_paths = _field_paths(
+                    chosen.text, chosen.is_json, chosen.domains, chosen.ips,
+                    tracker, min(effective_budget.max_blob_bytes, tracker.remaining_output()),
                 )
-            return DecodeResult(
-                True,
-                chosen.text,
-                chosen.steps,
-                chosen.domains,
-                chosen.ips,
-                field_paths,
-                _transforms(chosen.steps, chosen.step_recipes, timestamp),
-            )
+                if field_paths is None:
+                    return DecodeResult(
+                        False, None, (), (), (), [], [], rejection_reason="budget_exhausted"
+                    )
+                return DecodeResult(
+                    True,
+                    chosen.text,
+                    chosen.steps,
+                    chosen.domains,
+                    chosen.ips,
+                    field_paths,
+                    _transforms(chosen.steps, chosen.step_recipes, timestamp),
+                )
 
         if not expandable or tracker.exhausted:
             if (
@@ -1290,7 +1299,9 @@ class _DeadDropHtmlExtractor(HTMLParser):
         self._skip_depth = 0
         self._container_depth = 0
         self._leaf_depth = 0
-        self._in_chrome_link = False
+        self._block_depth = 0
+        self._code_depth = 0
+        self._chrome_link_scope: tuple[int, int, int, int] | None = None
         self._chars = 0
         self._events = 0
         self.event_capped = False
@@ -1336,12 +1347,26 @@ class _DeadDropHtmlExtractor(HTMLParser):
         self._buf.append("\n")
         self._chars += 1
 
+    def _in_text(self) -> bool:
+        return self._leaf_depth > 0 or self._container_depth > 0 or self._code_depth > 0
+
+    def _sync_chrome_link(self) -> None:
+        if self._chrome_link_scope is not None:
+            cd, ld, bd, kd = self._chrome_link_scope
+            if (
+                self._container_depth < cd
+                or self._leaf_depth < ld
+                or self._block_depth < bd
+                or self._code_depth < kd
+            ):
+                self._chrome_link_scope = None
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if not self._bump_event():
             return
         t = tag.lower()
         if t in _HTML_SKIP_TAGS:
-            if self._skip_depth == 0 and (self._leaf_depth > 0 or self._container_depth > 0):
+            if self._skip_depth == 0 and self._in_text():
                 self._append_break()
             self._skip_depth += 1
             return
@@ -1350,7 +1375,16 @@ class _DeadDropHtmlExtractor(HTMLParser):
         if t == "a":
             href = next((v for k, v in attrs if k.lower() == "href" and v), "")
             host = textutil.host_from_url(href) if "://" in href else ""
-            self._in_chrome_link = bool(host and _is_html_chrome_host(host))
+            self._chrome_link_scope = (
+                (self._container_depth, self._leaf_depth, self._block_depth, self._code_depth)
+                if (host and _is_html_chrome_host(host))
+                else None
+            )
+            return
+        if t == "code":
+            if not self._in_text():
+                self._flush()
+            self._code_depth += 1
             return
         if t in _HTML_LEAF_TAGS:
             if self._leaf_depth == 0:
@@ -1359,12 +1393,14 @@ class _DeadDropHtmlExtractor(HTMLParser):
                 self._append_break()
             self._leaf_depth += 1
         elif t in ("article", "main"):
-            if self._container_depth > 0 or self._leaf_depth > 0:
+            if self._in_text():
                 self._append_break()
             self._container_depth += 1
         elif t in _HTML_BLOCK_TAGS:
-            if (self._leaf_depth > 0 or self._container_depth > 0) and (t != "br" or not self._in_chrome_link):
+            if self._in_text() and (t != "br" or self._chrome_link_scope is None):
                 self._append_break()
+            if t not in _HTML_VOID_BLOCK_TAGS:
+                self._block_depth += 1
 
     def handle_endtag(self, tag: str) -> None:
         if not self._bump_event():
@@ -1373,13 +1409,20 @@ class _DeadDropHtmlExtractor(HTMLParser):
         if t in _HTML_SKIP_TAGS:
             if self._skip_depth > 0:
                 self._skip_depth -= 1
-                if self._skip_depth == 0 and (self._leaf_depth > 0 or self._container_depth > 0):
+                if self._skip_depth == 0 and self._in_text():
                     self._append_break()
             return
         if self._skip_depth > 0:
             return
         if t == "a":
-            self._in_chrome_link = False
+            self._chrome_link_scope = None
+            return
+        if t == "code":
+            if self._code_depth > 0:
+                self._code_depth -= 1
+                if not self._in_text():
+                    self._flush()
+                self._sync_chrome_link()
             return
         if t in _HTML_LEAF_TAGS:
             if self._leaf_depth > 0:
@@ -1388,6 +1431,7 @@ class _DeadDropHtmlExtractor(HTMLParser):
                     self._flush()
                 else:
                     self._append_break()
+                self._sync_chrome_link()
         elif t in ("article", "main"):
             if self._container_depth > 0:
                 self._container_depth -= 1
@@ -1395,16 +1439,20 @@ class _DeadDropHtmlExtractor(HTMLParser):
                     self._flush()
                 else:
                     self._append_break()
+                self._sync_chrome_link()
         elif t in _HTML_BLOCK_TAGS:
-            if self._leaf_depth > 0 or self._container_depth > 0:
+            if t not in _HTML_VOID_BLOCK_TAGS and self._block_depth > 0:
+                self._block_depth -= 1
+            if self._in_text():
                 self._append_break()
+            self._sync_chrome_link()
 
     def handle_data(self, data: str) -> None:
         if not self._bump_event():
             return
-        if self._skip_depth > 0 or self._in_chrome_link:
+        if self._skip_depth > 0 or self._chrome_link_scope is not None:
             return
-        if self._leaf_depth <= 0 and self._container_depth <= 0:
+        if not self._in_text():
             return
         if len(self.blocks) >= _MAX_HTML_BLOCKS:
             self.blocks_capped = True
@@ -1702,8 +1750,12 @@ def _unquote_rfc1035_txt(raw: str, *, max_bytes: int | None = None) -> tuple[byt
             if ch == "\\":
                 if i + 1 >= n:
                     return None, "invalid"
-                if i + 3 < n and raw[i + 1 : i + 4].isascii() and raw[i + 1 : i + 4].isdigit():
-                    code = int(raw[i + 1 : i + 4])
+                nxt_ch = raw[i + 1]
+                if "0" <= nxt_ch <= "9":
+                    digits = raw[i + 1 : i + 4]
+                    if len(digits) != 3 or not all("0" <= d <= "9" for d in digits):
+                        return None, "invalid"
+                    code = int(digits)
                     if code > 255:
                         return None, "invalid"
                     if max_bytes is not None and len(out) + 1 > max_bytes:
@@ -1711,7 +1763,7 @@ def _unquote_rfc1035_txt(raw: str, *, max_bytes: int | None = None) -> tuple[byt
                     out.append(code)
                     i += 4
                 else:
-                    if (err := _append_utf8(out, raw[i + 1], max_bytes)) is not None:
+                    if (err := _append_utf8(out, nxt_ch, max_bytes)) is not None:
                         return None, err
                     i += 2
             elif ch == '"':
@@ -1755,6 +1807,8 @@ def _extract_doh_json_envelope(
             return None
     if status != 0:
         return status, [], False, "doh_status_nonzero"
+    if obj.get("TC") is True:
+        return status, [], True, "doh_truncated"
     txt_questions = sorted({name for it in q_raw if it["type"] == 16 and (name := _norm_dns_name(it["name"]))})
     if not txt_questions:
         return status, [], False, "doh_no_txt_question"

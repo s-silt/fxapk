@@ -1363,3 +1363,149 @@ def test_codex_r3_doh_malformed_cname_budget_octets_and_uniapp_url_list(monkeypa
         "wss://w.example.test/s",
         "https://c.example.test/z?q=1,2;k=3,4",
     }
+
+
+def test_codex_r4_admission_doh_tc_escapes_html_txt_owner_and_uniapp_bounds() -> None:
+    from fxapk.core.leads import apply_repack_quarantine
+    from fxapk.core.models import Endpoint, Evidence, Lead
+
+    # 1) comment-only / unreachable endpoint refs must NOT exempt remote-config lead from repack quarantine
+    rc_url = "https://gitee.com/cfg-user/boot-repo/raw/master/r4.json"  # leak-scan: allow synthetic Gitee repack quarantine fixture
+    meta = {
+        "repack_identity": {
+            "verdict": "repack_suspected",
+            "host_package": "com.legitvendor.wallet",
+            "isolated_package_prefix_candidates": ["org.implant.loader"],
+        }
+    }
+    weak_refs = [
+        Evidence(
+            source="dex",
+            location="org.implant.loader.Commented",
+            scope=EvidenceScope.CASE_EVIDENCE,
+            reference_status="comment-only",
+        ),
+        Evidence(
+            source="dex",
+            location="org.implant.loader.Dead",
+            scope=EvidenceScope.CASE_EVIDENCE,
+            reachability="unreachable",
+            provenance={"implant_attributed": True},
+        ),
+    ]
+    for weak_ev in weak_refs:
+        lead = Lead(
+            category=LeadCategory.REMOTE_CONFIG,
+            value=rc_url,
+            where_to_request="深圳市奥思维网络科技有限公司（Gitee 码云）",
+            evidence_to_obtain=["KYC"],
+            confidence=Confidence.HIGH,
+            advice=ADVICE_INVESTIGATE,
+            source_refs=[Evidence(source="dex", location="dex-string[0]", scope=EvidenceScope.CASE_EVIDENCE)],
+        )
+        ep = Endpoint(kind="url", value=rc_url, evidences=[weak_ev])
+        quarantined = apply_repack_quarantine([lead], meta, [ep])
+        assert quarantined == [rc_url]
+        assert lead.advice == ADVICE_REVIEW
+
+        lead_direct = Lead(
+            category=LeadCategory.REMOTE_CONFIG,
+            value=rc_url,
+            where_to_request="深圳市奥思维网络科技有限公司（Gitee 码云）",
+            evidence_to_obtain=["KYC"],
+            confidence=Confidence.HIGH,
+            advice=ADVICE_INVESTIGATE,
+            source_refs=[weak_ev],
+        )
+        assert apply_repack_quarantine([lead_direct], meta, []) == [rc_url]
+        assert lead_direct.advice == ADVICE_REVIEW
+
+    # 3) DoH TC=true rejected as incomplete/truncated (not accepted as unique decode)
+    inner = base64.b64encode(json.dumps({"domains": ["tc-c2.example.test"]}).encode()).decode()
+    tc_blob = json.dumps(
+        {
+            "Status": 0,
+            "TC": True,
+            "Question": [{"name": "cfg.example.test.", "type": 16}],
+            "Answer": [{"name": "cfg.example.test.", "type": 16, "data": f'"{inner}"'}],
+        }
+    ).encode("utf-8")
+    r_tc = decode_config_blob(tc_blob)
+    assert r_tc.decoded is False
+    assert r_tc.domains == ()
+    assert r_tc.rejection_reason == "budget_exhausted"
+
+    # 4) Incomplete/mixed/out-of-range numeric escapes in DNS TXT rejected as doh_invalid_txt
+    for bad_txt in (r'"relay\12.example.test"', r'"relay\9a.example.test"', r'"relay\256.example.test"', r'"relay\1"'):
+        esc_blob = json.dumps(
+            {
+                "Status": 0,
+                "Question": [{"name": "cfg.example.test.", "type": 16}],
+                "Answer": [{"name": "cfg.example.test.", "type": 16, "data": bad_txt}],
+            }
+        ).encode("utf-8")
+        r_esc = decode_config_blob(esc_blob)
+        assert r_esc.decoded is False
+        assert r_esc.domains == ()
+        assert r_esc.rejection_reason == "doh_invalid_txt"
+
+    # 5) Plaintext fallback preserved when encoded JSON yields no endpoints
+    build_b64 = base64.b64encode(b'{"build":1234}').decode()
+    html_meta_json = (
+        f"<html><body><article><p>Build {build_b64}</p>"
+        f"<p>Endpoint https://api.example.test/v1</p></article></body></html>"
+    ).encode("utf-8")
+    r_mj = decode_config_blob(html_meta_json)
+    assert r_mj.decoded is True
+    assert r_mj.domains == ("api.example.test",)
+
+    # 6) Inline <code> does not split hostname across tags
+    html_inline_code = b"<html><body><article><p>https://api.<code>example.test</code></p></article></body></html>"
+    r_ic = decode_config_blob(html_inline_code)
+    assert r_ic.decoded is True
+    assert r_ic.domains == ("api.example.test",)
+
+    # 13) Unclosed chrome anchor inside <p> stops suppressing at </p>
+    html_unclosed_a = (
+        '<html><body><article><p><a href="https://telegra.ph/nav">Nav</p>'  # leak-scan: allow synthetic Telegraph nested-block fixture
+        '<p>api.example.test</p></article></body></html>'
+    ).encode("utf-8")
+    r_ua = decode_config_blob(html_unclosed_a)
+    assert r_ua.decoded is True
+    assert r_ua.domains == ("api.example.test",)
+
+    # 7) Underscore-prefixed DNS TXT owner labels allowed for type=TXT/16 and TXT APIs, not invalid forms/type=A
+    txt_owner_res = RemoteConfigAnalyzer().analyze(
+        FakeContext(
+            dex_strings=[
+                "https://cloudflare-dns.com/dns-query?name=_boot.example.test&type=TXT",
+                "https://dns.google/resolve?name=s1._cfg.example.test&type=16",
+                'resolveTxt("_api.example.test")',
+                "https://cloudflare-dns.com/dns-query?name=_.example.test&type=TXT",
+                "https://cloudflare-dns.com/dns-query?name=foo._bar&type=TXT",
+                "https://cloudflare-dns.com/dns-query?name=_aonly.example.test&type=A",
+            ]
+        )
+    )
+    txt_domains = {ep.value for ep in txt_owner_res.endpoints if ep.kind == "domain"}
+    assert txt_domains == {"_boot.example.test", "s1._cfg.example.test", "_api.example.test"}
+    assert any(ld.category is LeadCategory.REMOTE_CONFIG for ld in txt_owner_res.leads)
+
+    # 11) Overlength UniApp DEX URL recorded in items_omitted / uniapp_items_truncated
+    overlong_only = UniAppAnalyzer().analyze(
+        _TrackingApkCtx(dex_strings=["Lio/dcloud/uniapp/App;", "https://long.example.test/v1?q=" + ("a" * 2060)])
+    )
+    assert overlong_only.endpoints == []
+    assert overlong_only.meta["uniapp_coverage"]["items_omitted"] == 1
+    assert overlong_only.meta.get("uniapp_items_truncated") == 1
+
+    # 10) 15,000 distinct UniApp DEX URLs stay bounded with budget_exhausted receipt
+    many_urls = ["Lio/dcloud/uniapp/App;", *(f"https://u{i}.bulk.example.test/x" for i in range(15_000))]
+    t0 = time.monotonic()
+    bulk_res = UniAppAnalyzer().analyze(_TrackingApkCtx(dex_strings=many_urls))
+    elapsed = time.monotonic() - t0
+    assert len([ep for ep in bulk_res.endpoints if ep.kind == "url"]) == 512
+    assert bulk_res.meta.get("uniapp_budget_exhausted") is True
+    assert bulk_res.meta["uniapp_coverage"]["items_omitted"] >= 1
+    assert bulk_res.meta.get("uniapp_items_truncated", 0) >= 1
+    assert elapsed < 3.0, f"expected bounded scan < 3s, got {elapsed:.2f}s"

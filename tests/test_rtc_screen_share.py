@@ -1011,3 +1011,77 @@ def test_codex_r3_turn_cap_no_misattribution_and_env_properties_creds() -> None:
         "webrtc_turn:crlf.example.test=crlf_u:crlf_p",
         "webrtc_turn:prop.example.test=prop_u:abc#trailing",
     }
+
+
+def test_codex_r4_colon_props_override_quoted_comment_and_txt_lines() -> None:
+    # Colon-separated .properties URI recognized alongside '=' so backup host is NOT given creds
+    mixed_props = (
+        b"BACKUP_URL=turn:backup.example.test:3478\n"
+        b"TURN_URL: turn:primary.example.test:3478\n"
+        b"TURN_USERNAME=u_mix\n"
+        b"TURN_PASSWORD=p_mix\n"
+    )
+    # Last-assignment-wins across unquoted & quoted overrides (including dynamic override clearing prior literal)
+    override_props = (
+        b"TURN_URL=turn:override.example.test:3478\n"
+        b"TURN_USERNAME=u_ovr\n"
+        b'TURN_PASSWORD="old_q"\n'
+        b"TURN_PASSWORD=new_u\n"
+    )
+    override_quoted = (
+        b"TURN_URL=turn:ovr-q.example.test:3478\n"
+        b"TURN_USERNAME=u_ovrq\n"
+        b"TURN_PASSWORD=old_u\n"
+        b'TURN_PASSWORD="new_q" # trailing comment\n'
+    )
+    override_dyn = (
+        b"TURN_URL=turn:ovr-dyn.example.test:3478\n"
+        b"TURN_USERNAME=u_dyn\n"
+        b"TURN_PASSWORD=old_lit\n"
+        b"TURN_PASSWORD=$RUNTIME_SECRET\n"
+    )
+    # Quoted dotenv value with inline comment accepted; concatenated JS expression rejected
+    quoted_env = (
+        b"TURN_URL=turn:qenv.example.test:3478\n"
+        b'TURN_USERNAME="quser" # inline\n'
+        b'TURN_PASSWORD="qpass#1" # inline comment\r\n'
+    )
+    concat_env = (
+        b"TURN_URL=turn:concat.example.test:3478\n"
+        b'TURN_USERNAME="cuser"\n'
+        b'TURN_PASSWORD="cpass" + suffix\n'
+    )
+    # Standalone ICE URI lines in small and large (>512B) .txt resources; JS object key still rejected
+    small_txt = b"turn:relay1.example.test:3478\r\n  turns:relay2.example.test:5349  \n{turn:jskey.example.test}\n"
+    large_txt = (b"# " + (b"x" * 600) + b"\n") + b"turn:bigrelay.example.test:3478\n"
+    js_obj = b"const cfg = {\n  turn:jsfile.example.test\n};\n"
+    res = RtcScreenShareAnalyzer().analyze(
+        FakeContext(
+            files={
+                "assets/mixed.properties": mixed_props,
+                "assets/override.properties": override_props,
+                "assets/override.env": override_quoted,
+                "assets/ovr_dyn.env": override_dyn,
+                "assets/quoted.env": quoted_env,
+                "assets/concat.env": concat_env,
+                "assets/relays.txt": small_txt,
+                "assets/big_relays.txt": large_txt,
+                "assets/app.js": js_obj,
+            }
+        )
+    )
+    eps = {ep.value for ep in res.endpoints}
+    assert {
+        "backup.example.test",
+        "primary.example.test",
+        "relay1.example.test",
+        "relay2.example.test",
+        "bigrelay.example.test",
+    } <= eps
+    assert eps.isdisjoint({"jskey.example.test", "jsfile.example.test"})
+    turn_vals = {ld.value for ld in res.leads if ld.value.startswith("webrtc_turn:")}
+    assert turn_vals == {
+        "webrtc_turn:override.example.test=u_ovr:new_u",
+        "webrtc_turn:ovr-q.example.test=u_ovrq:new_q",
+        "webrtc_turn:qenv.example.test=quser:qpass#1",
+    }

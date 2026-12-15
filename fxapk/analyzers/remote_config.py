@@ -94,14 +94,16 @@ _EXTRA_TEXT_SUFFIXES: tuple[str, ...] = (
 # DNS-TXT 引导 API 检测模式（DEX / JS / 资源）。
 _TYPE_TXT_RE = re.compile(r"\bTYPE_TXT\b")
 _RESOLVE_TXT_RE = re.compile(r"\bresolveTxt\b")
+_TXT_OWNER_LABEL_PAT = r"(?:_[A-Za-z0-9](?:[A-Za-z0-9_-]{0,60}[A-Za-z0-9])?|[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)"
 _RESOLVE_TXT_DOMAIN_RE = re.compile(
-    r"""\bresolveTxt\s*\(\s*['"]([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)['"]""",
+    rf"""\bresolveTxt\s*\(\s*['"]({_TXT_OWNER_LABEL_PAT}(?:\.{_TXT_OWNER_LABEL_PAT})+)['"]""",
 )
 _DIR_CTX_TXT_DOMAIN_RE = re.compile(
-    r"""(?:getAttributes\s*\(\s*['"]|dns:///)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)""",
+    rf"""(?:getAttributes\s*\(\s*['"]|dns:///)({_TXT_OWNER_LABEL_PAT}(?:\.{_TXT_OWNER_LABEL_PAT})+)""",
 )
 _TXT_LITERAL_RE = re.compile(r"""['"]TXT['"]""")
 _DNS_QNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_DNS_TXT_OWNER_LABEL_RE = re.compile(r"^(?:_[a-z0-9](?:[a-z0-9_-]{0,60}[a-z0-9])?|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)$")
 _DOH_QUERY_PATH_RE = re.compile(r"/dns-query(?:/|$)")
 _DOH_RESOLVE_PATH_RE = re.compile(r"/resolve(?:/|$)")
 _DNS_API_CTX_RE = re.compile(
@@ -180,7 +182,7 @@ def _is_ip_literal(host: str) -> bool:
     return True
 
 
-def _normalize_query_domain(raw: str) -> str | None:
+def _normalize_query_domain(raw: str, *, allow_underscore_prefix: bool = False) -> str | None:
     if not isinstance(raw, str) or not raw:
         return None
     if any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in raw):
@@ -191,7 +193,12 @@ def _normalize_query_domain(raw: str) -> str | None:
     if not cleaned or cleaned == "localhost" or len(cleaned) > 253:
         return None
     labels = cleaned.split(".")
-    if len(labels) < 2 or not all(_DNS_QNAME_LABEL_RE.fullmatch(lbl) for lbl in labels):
+    label_re = _DNS_TXT_OWNER_LABEL_RE if allow_underscore_prefix else _DNS_QNAME_LABEL_RE
+    if (
+        len(labels) < 2
+        or not all(label_re.fullmatch(lbl) for lbl in labels[:-1])
+        or not _DNS_QNAME_LABEL_RE.fullmatch(labels[-1])
+    ):
         return None
     if labels[-1].isdigit() or _is_ip_literal(cleaned):
         return None
@@ -463,7 +470,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(s):
                         if not m.group(0).startswith("dns:///"):
                             continue
-                        qname = _normalize_query_domain(m.group(1))
+                        qname = _normalize_query_domain(m.group(1), allow_underscore_prefix=True)
                         if not qname or _is_public_doh_host(qname) or qname in dns_uri_domains:
                             continue
                         if len(dns_uri_domains) >= _MAX_DOH_ITEMS:
@@ -758,7 +765,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         doh_state: _DohBootstrapState,
         cov: _ScanCoverage,
     ) -> None:
-        qname = _normalize_query_domain(raw_domain)
+        qname = _normalize_query_domain(raw_domain, allow_underscore_prefix=True)
         if not qname or _is_public_doh_host(qname):
             return
         if qname not in doh_state.txt_domains:
@@ -801,7 +808,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             if k.lower() != "name":
                 continue
             for v in vs:
-                norm = _normalize_query_domain(v)
+                norm = _normalize_query_domain(v, allow_underscore_prefix=is_txt_query)
                 if norm is None or norm in seen_qnames:
                     continue
                 if len(q_names) >= _MAX_DOH_QNAMES_PER_URL:
