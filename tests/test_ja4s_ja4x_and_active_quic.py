@@ -53,7 +53,7 @@ def _der_name(oid_hex_list: list[str]) -> bytes:
     return _tlv(0x30, b"".join(rdns))
 
 
-def _der_synthetic_cert(
+def _der_synthetic_x509(
     issuer_oids: list[str], subject_oids: list[str], ext_oids: list[str]
 ) -> bytes:
     tbs_parts = [
@@ -104,8 +104,8 @@ def _build_sh(
     return b"\x02" + struct.pack("!I", len(body))[1:] + body
 
 
-def _build_cert_hs(cert_ders: list[bytes]) -> bytes:
-    entries = b"".join(struct.pack("!I", len(d))[1:] + d for d in cert_ders)
+def _build_x509_hs(der_blobs: list[bytes]) -> bytes:
+    entries = b"".join(struct.pack("!I", len(d))[1:] + d for d in der_blobs)
     body = struct.pack("!I", len(entries))[1:] + entries
     return b"\x0b" + struct.pack("!I", len(body))[1:] + body
 
@@ -151,7 +151,6 @@ def _build_quic_server_initial(
     pkt_scid: bytes = b"\x0a\x0b\x0c\x0d",
     pn: int = 0,
 ) -> bytes:
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     key, iv, hp = atq._derive_quic_keys(orig_dcid, b"server in")
@@ -162,7 +161,7 @@ def _build_quic_server_initial(
     aad = prefix + len_b + pn_b
     nonce = bytes(a ^ b for a, b in zip(iv, b"\x00" * 10 + pn_b))
     ct = AESGCM(key).encrypt(nonce, padded, aad)
-    mask = Cipher(algorithms.AES(hp), modes.ECB()).encryptor().update(ct[2:18])[:5]  # noqa: S305
+    mask = atq._quic_hp_mask(hp, ct[2:18])
     first = prefix[0] ^ (mask[0] & 0x0F)
     masked_pn = bytes(pn_b[i] ^ mask[1 + i] for i in range(2))
     return bytes([first]) + prefix[1:] + len_b + masked_pn + ct
@@ -271,8 +270,8 @@ def test_ja4s_server_tls12_tls13_quic_wire_order_and_hrr_exclusion() -> None:
 
 
 def test_ja4x_cert_wire_order_empty_sections_and_fail_closed_der() -> None:
-    c1 = _der_synthetic_cert(["550406", "55040a", "550403"], ["550403", "55040a"], ["551d13", "551d11"])
-    c2 = _der_synthetic_cert(["55040a", "550406", "550403"], ["550403", "55040a"], ["551d13", "551d11"])
+    c1 = _der_synthetic_x509(["550406", "55040a", "550403"], ["550403", "55040a"], ["551d13", "551d11"])
+    c2 = _der_synthetic_x509(["55040a", "550406", "550403"], ["550403", "55040a"], ["551d13", "551d11"])
     fp1 = ja4x_cert(c1)
     fp2 = ja4x_cert(c2)
     assert fp1 == (
@@ -284,7 +283,7 @@ def test_ja4x_cert_wire_order_empty_sections_and_fail_closed_der() -> None:
     assert JA4X_CANONICAL_RE.fullmatch(fp1)
 
     # Empty subject + no extensions -> "000000000000" per FoxIO spec
-    c_v1 = _der_synthetic_cert(["550403"], [], [])
+    c_v1 = _der_synthetic_x509(["550403"], [], [])
     fp_v1 = ja4x_cert(c_v1)
     assert fp_v1 == f"{hashlib.sha256(b'550403').hexdigest()[:12]}_000000000000_000000000000"
 
@@ -299,12 +298,12 @@ def test_ja4x_cert_wire_order_empty_sections_and_fail_closed_der() -> None:
     assert ja4x_cert(nested) is None
 
     # Non-canonical DER OIDs (X.690 §8.19.2 leading 0x80), oversized subidentifier (>16B), oversized OID (>128B) -> None
-    assert ja4x_cert(_der_synthetic_cert(["558004"], ["550403"], [])) is None
-    assert ja4x_cert(_der_synthetic_cert(["805504"], ["550403"], [])) is None
-    assert ja4x_cert(_der_synthetic_cert(["550403"], ["550403"], ["55" + "81" * 16 + "01"])) is None
-    assert ja4x_cert(_der_synthetic_cert(["55" * 129], ["550403"], [])) is None
+    assert ja4x_cert(_der_synthetic_x509(["558004"], ["550403"], [])) is None
+    assert ja4x_cert(_der_synthetic_x509(["805504"], ["550403"], [])) is None
+    assert ja4x_cert(_der_synthetic_x509(["550403"], ["550403"], ["55" + "81" * 16 + "01"])) is None
+    assert ja4x_cert(_der_synthetic_x509(["55" * 129], ["550403"], [])) is None
     # Valid non-leading 0x80 inside multi-byte base-128 subidentifier (e.g. 0x81 0x80 0x00 = 16384) and arc 0x00
-    assert ja4x_cert(_der_synthetic_cert(["2a818000", "550003"], ["550403"], [])) is not None
+    assert ja4x_cert(_der_synthetic_x509(["2a818000", "550003"], ["550403"], [])) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -313,17 +312,17 @@ def test_ja4x_cert_wire_order_empty_sections_and_fail_closed_der() -> None:
 
 def test_pcap_ingest_tls12_coalesced_and_multisegment_ja4s_ja4x(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
-    leaf_der = _der_synthetic_cert(["550406", "550403"], ["550403"], ["551d11"])
+    leaf_der = _der_synthetic_x509(["550406", "550403"], ["550403"], ["551d11"])
     expected_ja4x = ja4x_cert(leaf_der)
     sh = _build_sh(cipher=0xC02F, exts=[_alpn_ext((b"h2",)), _ext(0xFF01, b"\x00")])
     expected_ja4s = ja4s_server(TlsServerHelloFields(
         transport="tcp", legacy_version=0x0303, cipher_suite=0xC02F,
         extensions=(0x0010, 0xFF01), alpn_protocol=b"h2", complete=True,
     ))
-    cert_hs = _build_cert_hs([leaf_der])
+    x509_hs = _build_x509_hs([leaf_der])
 
     # A) Coalesced ServerHello + Certificate in one TCP segment (two consecutive 0x16 records)
-    wire_a = _tls_rec(sh) + _tls_rec(cert_hs)
+    wire_a = _tls_rec(sh) + _tls_rec(x509_hs)
     pkts_a = [_eth(_ipv4(_tcp(wire_a, 443, 52000, seq=2000), 6, "198.51.100.10", "10.0.0.5"))]
     sum_a = pcap_ingest.parse_pcap_bytes(_pcap(pkts_a))
     assert sum_a.parse_status == "ok"
@@ -332,7 +331,7 @@ def test_pcap_ingest_tls12_coalesced_and_multisegment_ja4s_ja4x(monkeypatch: pyt
     assert sum_a.flows[0].ja4 == set(), "Server JA4S must NEVER mix into client ja4"
 
     # B) Multi-segment out-of-order reassembly (ServerHello + split Certificate across 3 TCP segments)
-    wire_b = _tls_rec(sh + cert_hs)  # coalesced inside single 0x16 record, split across TCP segments
+    wire_b = _tls_rec(sh + x509_hs)  # coalesced inside single 0x16 record, split across TCP segments
     c1, c2 = 30, 80
     pkts_b = [
         _eth(_ipv4(_tcp(wire_b[:c1], 443, 52001, seq=3000), 6, "198.51.100.11", "10.0.0.5")),
@@ -369,14 +368,14 @@ def test_pcap_ingest_tls12_coalesced_and_multisegment_ja4s_ja4x(monkeypatch: pyt
 
 
 def test_pcap_ingest_tls13_never_fabricates_ja4x_and_excludes_hrr() -> None:
-    leaf_der = _der_synthetic_cert(["550403"], ["550403"], ["551d11"])
+    leaf_der = _der_synthetic_x509(["550403"], ["550403"], ["551d11"])
     sh13 = _build_sh(cipher=0x1301, exts=[_ext(0x002B, b"\x03\x04"), _ext(0x0033, b"\x00\x1d\x00\x02\xaa\xbb")])
     expected_ja4s = ja4s_server(TlsServerHelloFields(
         transport="tcp", legacy_version=0x0303, selected_version=0x0304,
         cipher_suite=0x1301, extensions=(0x002B, 0x0033), complete=True,
     ))
     # Even if a 0x17 encrypted record carries bytes looking like a Certificate handshake, NEVER emit JA4X
-    wire13 = _tls_rec(sh13, 0x16) + _tls_rec(b"\x01", 0x14) + _tls_rec(_build_cert_hs([leaf_der]), 0x17)
+    wire13 = _tls_rec(sh13, 0x16) + _tls_rec(b"\x01", 0x14) + _tls_rec(_build_x509_hs([leaf_der]), 0x17)
     s13 = pcap_ingest.parse_pcap_bytes(_pcap([
         _eth(_ipv4(_tcp(wire13, 443, 52002, seq=100), 6, "198.51.100.12", "10.0.0.5")),
     ]))
@@ -396,13 +395,13 @@ def test_pcap_ingest_tls13_never_fabricates_ja4x_and_excludes_hrr() -> None:
 
     # Oversized >64 KiB server handshake stays bounded without emitting fake JA4X
     sh12 = _build_sh(cipher=0xC02F, exts=[_ext(0xFF01, b"\x00")])
-    huge_cert_hdr = b"\x0b" + struct.pack("!I", 70000)[1:] + b"\x00" * 16000
+    huge_hs0b_hdr = b"\x0b" + struct.pack("!I", 70000)[1:] + b"\x00" * 16000
     huge_segs = [
         _eth(_ipv4(_tcp(_tls_rec(sh12, 0x16), 443, 52004, seq=1000), 6, "198.51.100.14", "10.0.0.5")),
     ]
     seq = 1000 + len(_tls_rec(sh12, 0x16))
     for _ in range(5):
-        rec = _tls_rec(huge_cert_hdr, 0x16)
+        rec = _tls_rec(huge_hs0b_hdr, 0x16)
         huge_segs.append(_eth(_ipv4(_tcp(rec, 443, 52004, seq=seq), 6, "198.51.100.14", "10.0.0.5")))
         seq += len(rec)
     shuge = pcap_ingest.parse_pcap_bytes(_pcap(huge_segs))
@@ -456,7 +455,7 @@ def test_corpus_passive_ja4s_ja4x_projection_and_sightings_keep_relation_version
         transport="tcp", legacy_version=0x0303, selected_version=0x0304,
         cipher_suite=0x1301, extensions=(0x002B, 0x0033), complete=True,
     ))
-    fp_x = ja4x_cert(_der_synthetic_cert(["550406", "550403"], ["550403"], ["551d11"]))
+    fp_x = ja4x_cert(_der_synthetic_x509(["550406", "550403"], ["550403"], ["551d11"]))
     assert fp_s is not None and fp_x is not None
 
     def _report(sha: str, *, location: str = "pcap", scope: str = "case_evidence") -> dict[str, Any]:
@@ -1020,7 +1019,7 @@ def test_sni_differential_blocks_mirror_cert_nonpeer_refusals_and_ip_mismatch() 
 
 def test_verified_cert_fields_preserves_ja4x_without_subject_or_cryptography(monkeypatch: pytest.MonkeyPatch) -> None:
     # Synthetic DER with empty subject (no certificate_subject key from parse_leaf_certificate_der)
-    der = _der_synthetic_cert(["550406", "550403"], [], ["551d11"])
+    der = _der_synthetic_x509(["550406", "550403"], [], ["551d11"])
     expected_ja4x = ja4x_cert(der)
     assert expected_ja4x is not None
     obs = {
@@ -1054,7 +1053,7 @@ def test_integrate_check_upgrades_passive_pcap_tls_enrichment_preserving_passive
         transport="tcp", legacy_version=0x0303, selected_version=None,
         cipher_suite=0xC02F, extensions=(0xFF01,), complete=True,
     ))
-    passive_ja4x = ja4x_cert(_der_synthetic_cert(["550403"], ["550403"], ["551d11"]))
+    passive_ja4x = ja4x_cert(_der_synthetic_x509(["550403"], ["550403"], ["551d11"]))
     assert active_ja4s and passive_ja4s and active_ja4x and passive_ja4x
 
     body_sha = hashlib.sha256(b"payload").hexdigest()

@@ -211,12 +211,18 @@ def _derive_quic_keys(dcid: bytes, label: bytes) -> tuple[bytes, bytes, bytes]:
     return _exp(s, b"quic key", 16), _exp(s, b"quic iv", 12), _exp(s, b"quic hp", 16)
 
 
+def _quic_hp_mask(hp: bytes, sample: bytes) -> bytes:
+    """RFC 9001 §5.4.3 header protection mask: AES-CTR(hp, nonce=sample) on 16 zero bytes == AES-128(hp, sample)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    return Cipher(algorithms.AES(hp), modes.CTR(sample)).encryptor().update(b"\x00" * 16)[:5]
+
+
 def build_quic_v1_initial_packet(
     *, sni: str | None, dcid: bytes, scid: bytes, alpn: tuple[bytes, ...] = (b"h3",)
 ) -> bytes:
     """Build one RFC 9000 §14.1 1200-byte padded QUIC v1 Client Initial datagram."""
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
-    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
     def _ext(et: int, b: bytes) -> bytes:
@@ -252,7 +258,7 @@ def build_quic_v1_initial_packet(
     len_b = struct.pack("!H", 0x4000 | (len(pn) + len(plaintext) + 16))
     key, iv, hp = _derive_quic_keys(dcid, b"client in")
     ct = AESGCM(key).encrypt(bytes(a ^ b for a, b in zip(iv, b"\x00" * 10 + pn)), plaintext, prefix + len_b + pn)
-    mask = Cipher(algorithms.AES(hp), modes.ECB()).encryptor().update(ct[2:18])[:5]  # noqa: S305
+    mask = _quic_hp_mask(hp, ct[2:18])
     return bytes([prefix[0] ^ (mask[0] & 0x0F)]) + prefix[1:] + len_b + bytes(pn[i] ^ mask[1 + i] for i in range(2)) + ct
 
 
@@ -299,11 +305,10 @@ def parse_quic_server_response(data: bytes, *, orig_dcid: bytes) -> dict[str, An
         return {**out, "refusal_shape": {"kind": "malformed_initial"}}
     length, pn_off = lv
     try:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         key, iv, hp = _derive_quic_keys(orig_dcid, b"server in")
-        mask = Cipher(algorithms.AES(hp), modes.ECB()).encryptor().update(data[pn_off + 4 : pn_off + 20])[:5]  # noqa: S305
+        mask = _quic_hp_mask(hp, data[pn_off + 4 : pn_off + 20])
         first = data[0] ^ (mask[0] & 0x0F)
         pnl = (first & 0x03) + 1
         pn_b = bytes(data[pn_off + i] ^ mask[1 + i] for i in range(pnl))
