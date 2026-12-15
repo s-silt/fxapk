@@ -1550,6 +1550,17 @@ def _pass1_suggests_bypass(capture_status: str, rr_payload: dict, *, instrumenta
     return True, "；".join(reasons)
 
 
+def _instrumentation_expected(payload: object, default: bool) -> bool:
+    """从 capture_signals.frida_instrumentation_requested 读取本轮是否实际请求了 Frida 插桩。"""
+    if isinstance(payload, Mapping):
+        signals = payload.get("capture_signals")
+        if isinstance(signals, Mapping):
+            requested = signals.get("frida_instrumentation_requested")
+            if isinstance(requested, bool):
+                return requested
+    return default
+
+
 def _evaluate_pass1_bypass(
     pass1_status: str,
     pass1_payload: dict,
@@ -1559,7 +1570,11 @@ def _evaluate_pass1_bypass(
 ) -> tuple[bool, str]:
     """评估第一遍（单轮或三轮 pcap+probe）是否建议执行旁路轮。"""
     if not three_rounds:
-        return _pass1_suggests_bypass(pass1_status, pass1_payload, instrumentation_expected=True)
+        return _pass1_suggests_bypass(
+            pass1_status,
+            pass1_payload,
+            instrumentation_expected=_instrumentation_expected(pass1_payload, True),
+        )
 
     pcap_suggests, pcap_reason = _pass1_suggests_bypass(
         pass1_status, pass1_payload, instrumentation_expected=False,
@@ -1574,14 +1589,15 @@ def _evaluate_pass1_bypass(
         probe_status = str(probe_rec.get("status") or "")
         probe_path = str(probe_rec.get("runtime_report_path") or "")
         probe_payload = _read_runtime_payload(probe_path) if probe_path else {}
+        probe_expected = _instrumentation_expected(probe_payload, True)
         if probe_status in (_DONE, _DEGRADED) and probe_payload:
             probe_suggests, probe_reason = _pass1_suggests_bypass(
-                probe_status, probe_payload, instrumentation_expected=True,
+                probe_status, probe_payload, instrumentation_expected=probe_expected,
             )
             if "不可判定" in probe_reason:
                 probe_suggests = False
                 probe_reason = ""
-        elif probe_status == _ERROR and probe_payload:
+        elif probe_status == _ERROR and probe_payload and probe_expected:
             probe_signals = probe_payload.get("capture_signals")
             if isinstance(probe_signals, dict):
                 err_reasons: list[str] = []

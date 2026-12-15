@@ -67,6 +67,7 @@ _NAME_TSHARK = "tshark 深度后端"
 _NAME_ECAPTURE = "设备 eCapture（内核级零注入 TLS/QUIC 明文后端）"
 _ECAPTURE_REMOTE = "/data/local/tmp/ecapture"
 _ECAPTURE_ENV = "FXAPK_ECAPTURE_BIN"
+_ECAPTURE_SHA256_ENV = "FXAPK_ECAPTURE_SHA256"
 _ECAPTURE_ARM64_ABIS = frozenset({"arm64-v8a", "arm64", "aarch64"})
 
 # ★floor-only profile 的关键项：只看 **floor pcap 底座**（设备 + root + 设备 tcpdump），**不含**
@@ -825,19 +826,30 @@ def _check_ecapture(
     """可选内核级零注入 TLS/QUIC 明文后端（信息性、非关键——不进 _CRITICAL / _FLOOR_CRITICAL）。"""
     try:
         host_bin = (os.environ.get(_ECAPTURE_ENV) or "").strip()
-        host_ready = bool(host_bin and capability_probe.is_valid_arm64_ecapture_bin(Path(host_bin)))
+        pinned_sha, sha_invalid = capability_probe.configured_ecapture_sha256()
+        host_ready = bool(
+            host_bin
+            and not sha_invalid
+            and capability_probe.is_valid_arm64_ecapture_bin(Path(host_bin))
+        )
         dev_ok = device.has_device() if has_device is None else has_device
         if not dev_ok:
+            if sha_invalid:
+                return _item(
+                    _NAME_ECAPTURE,
+                    False,
+                    f"无在线设备且 {_ECAPTURE_SHA256_ENV} 非合法 64 位十六进制 SHA-256（可选信息项）",
+                )
             if host_ready:
                 return _item(
                     _NAME_ECAPTURE,
                     False,
-                    f"主机已配置 {_ECAPTURE_ENV}，待连接 ARM64 Root 设备后可自动推送启用（可选信息项）",
+                    f"主机已配置 {_ECAPTURE_ENV}，待连接 ARM64 Root 设备后可校验 SHA-256 并推送启用（可选信息项）",
                 )
             return _item(
                 _NAME_ECAPTURE,
                 False,
-                "无在线设备（可选：连接 ARM64 Root 设备并部署 /data/local/tmp/ecapture 或设 FXAPK_ECAPTURE_BIN）",
+                f"无在线设备（可选：连接 ARM64 Root 设备并设 {_ECAPTURE_ENV}，或部署 {_ECAPTURE_REMOTE} 并设 {_ECAPTURE_SHA256_ENV}）",
             )
         abi_val = (provision.device_abi(serial) if abi is None else abi) or ""
         abi_norm = abi_val.strip().lower()
@@ -854,22 +866,52 @@ def _check_ecapture(
                 False,
                 "设备未获取 root 权限（eCapture 需要 ARM64 Root 设备；可选信息项）",
             )
-        if provision._adb_root_shell(capability_probe.ECAPTURE_REMOTE_CHECK_CMD, serial):
+        id_status, _ = capability_probe.ecapture_identity_status(serial)
+        if id_status == "host_ready":
             return _item(
                 _NAME_ECAPTURE,
                 True,
-                f"可用（ARM64 Root 设备已就绪 {_ECAPTURE_REMOTE} → 零注入 TLS/QUIC 明文捕获）",
+                f"可用（主机 {_ECAPTURE_ENV} 已配置，抓包时将校验 SHA-256 并自动推送至 ARM64 Root 设备 {_ECAPTURE_REMOTE}）",
             )
-        if host_ready:
+        if id_status == "remote_verified":
             return _item(
                 _NAME_ECAPTURE,
                 True,
-                f"可用（主机 {_ECAPTURE_ENV} 已配置，抓包时可自动推送至 ARM64 Root 设备 {_ECAPTURE_REMOTE}）",
+                f"可用（ARM64 Root 设备 {_ECAPTURE_REMOTE} 已通过 {_ECAPTURE_SHA256_ENV} SHA-256 校验 → 零注入 TLS/QUIC 明文捕获）",
+            )
+        if id_status == "invalid_ecapture_sha256":
+            return _item(
+                _NAME_ECAPTURE,
+                False,
+                f"{_ECAPTURE_SHA256_ENV} 非合法 64 位十六进制 SHA-256，已拒绝以 root 执行 eCapture（可选信息项）",
+            )
+        if id_status == "invalid_host_binary":
+            return _item(
+                _NAME_ECAPTURE,
+                False,
+                f"主机 {_ECAPTURE_ENV} 不是有效的 ARM64 ELF 二进制，已拒绝回退执行未校验远端文件（可选信息项）",
+            )
+        if id_status == "host_binary_sha256_mismatch":
+            return _item(
+                _NAME_ECAPTURE,
+                False,
+                f"主机 {_ECAPTURE_ENV} 的 SHA-256 与 {_ECAPTURE_SHA256_ENV} 不一致，已拒绝执行（可选信息项）",
+            )
+        if id_status == "unverified_binary":
+            hint = (
+                f"与 {_ECAPTURE_SHA256_ENV} 不匹配"
+                if pinned_sha is not None
+                else f"未配置 {_ECAPTURE_ENV} 或 {_ECAPTURE_SHA256_ENV}（64 位十六进制）"
+            )
+            return _item(
+                _NAME_ECAPTURE,
+                False,
+                f"未校验（检测到 {_ECAPTURE_REMOTE} 但{hint}，拒绝以 root 执行；不影响既有抓包）",
             )
         return _item(
             _NAME_ECAPTURE,
             False,
-            f"未部署（可选：推送 ARM64 eCapture 至 {_ECAPTURE_REMOTE} 或设置 {_ECAPTURE_ENV}；不影响既有抓包）",
+            f"未部署（可选：设置 {_ECAPTURE_ENV} 自动推送校验，或部署 {_ECAPTURE_REMOTE} 并设 {_ECAPTURE_SHA256_ENV}；不影响既有抓包）",
         )
     except Exception:
         logger.exception("[doctor] 检查 eCapture 异常")

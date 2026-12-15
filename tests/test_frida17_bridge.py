@@ -230,7 +230,9 @@ def test_bridge_status_separates_two_kinds_of_failure() -> None:
 
     st = capture._frida_bridge_status(_S())
     assert st["missing"] == ["java"] and st["loaded"] == []
-    assert capture._frida_bridge_status(None) == {"requested": [], "loaded": [], "missing": []}
+    assert capture._frida_bridge_status(None) == {
+        "requested": [], "loaded": [], "missing": [], "failed": {}, "eval_failed": [],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +468,9 @@ def test_bridge_loader_js_preserves_frida16_java_and_avoids_missing_bridge_deadl
         "ctx17bad.globalThis = ctx17bad;\n"
         "vm.createContext(ctx17bad);\n"
         "vm.runInContext(loader + '\\n' + unpin + '\\n' + compat + '\\nmarkDownstream();', ctx17bad);\n"
-        "if (sent17bad.length !== 1) throw new Error('corrupted bridge should request once');\n"
+        "if (sent17bad.filter(m => m.type === 'frida:load-bridge').length !== 1) throw new Error('corrupted bridge should request once');\n"
+        "const evalErrs17 = sent17bad.filter(m => m.type === 'fxapk_bridge_eval_error');\n"
+        "if (evalErrs17.length !== 1 || evalErrs17[0].bridge !== 'Java' || !String(evalErrs17[0].error).includes('corrupted bridge')) throw new Error('corrupted bridge must report fxapk_bridge_eval_error');\n"
         "if (errs17bad.length !== 1) throw new Error('corrupted bridge must log via console.error');\n"
         "if (!downstreamRan) throw new Error('corrupted bridge aborted downstream hooks');\n"
         "const desc17bad = Object.getOwnPropertyDescriptor(ctx17bad, 'Java');\n"
@@ -588,3 +592,55 @@ def test_doctor_flags_cli_python_16_17_mismatch_and_reports_java_bridge_status(
     assert item17m["ok"] is False
     assert item17m["java_bridge"] == "frida_tools.bridges.java:missing"
     assert any("frida-tools" in cmd for cmd in item17m["fix_cmd"])
+
+
+def test_bridge_eval_error_removes_loaded_and_surfaces_in_status_and_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR-1 #4: Script.evaluate failure must record state['failed'], drop from loaded, and surface in readiness."""
+    monkeypatch.setattr(capture, "_bridge_source", lambda _n: ("java.js", "throw new SyntaxError('bad');"))
+    script, state = _Script(), {}
+    handler = capture._make_bridge_loader(script, state)
+
+    handler(_request("Java"), None)
+    assert len(script.posted) == 1
+    assert state["loaded"] == ["Java"]
+
+    handler(
+        {
+            "type": "send",
+            "payload": {"type": "fxapk_bridge_eval_error", "bridge": "Java", "error": "SyntaxError: bad"},
+        },
+        None,
+    )
+    assert len(script.posted) == 1  # Must not send a spurious bridge-loaded reply
+    assert state["loaded"] == []
+    assert state["failed"] == {"Java": "SyntaxError: bad"}
+
+    class _Sess:
+        _fxapk_bridge_state = state
+
+    st = capture._frida_bridge_status(_Sess())
+    assert st["loaded"] == []
+    assert st["failed"] == {"Java": "SyntaxError: bad"}
+    assert st["eval_failed"] == ["Java"]
+
+    pre = capture._frida_readiness_projection(
+        frida_requested=True,
+        version_match_ok=True,
+        session_alive=True,
+        subprocess_started=False,
+        subprocess_exited=False,
+        retreated=False,
+        pre_window_hook_status="confirmed",
+        bridge_status=st,
+    )
+    assert pre["pre_window_hook_readiness"] == "not_ready"
+    assert pre["eval_failed"] == ["Java"]
+    assert pre["failed"] == {"Java": "SyntaxError: bad"}
+
+    final = capture._finalize_frida_readiness(pre, hook_status="confirmed", bridge_status=st)
+    assert final["status"] == "not_ready"
+    assert final["eval_failed"] == ["Java"]
+    assert final["failed"] == {"Java": "SyntaxError: bad"}
+    assert final["affected_evidence_layers"] == list(capture._FRIDA_DEPENDENT_LAYERS)

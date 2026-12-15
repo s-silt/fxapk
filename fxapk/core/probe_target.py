@@ -256,29 +256,39 @@ def _signal_families(signals: Any) -> set[str]:
     return families
 
 
-def aggregate_origin_status(rows: list[dict[str, Any]]) -> str:
-    """Combine check-level origin statuses; require independent-IP ``resource`` for confirmed.
-
-    Same-IP checks (``tls`` + ``host-compare``) never verify an independent reference IP
-    vs candidate IP and cap at ``candidate_matched``. Any ``candidate_is_cdn_edge``
-    observation caps the overall result at ``not_confirmed``. Corroboration across
-    ``resource`` and another check requires at least two distinct signal families
-    (never double-counting TLS alone).
-    """
+def _confirmed_origin_peers(rows: list[dict[str, Any]]) -> list[str | None]:
+    """Return distinct candidate peer IPs confirmed strictly by same-peer evidence."""
     if any(
         isinstance(r.get("reasons"), list) and "candidate_is_cdn_edge" in r["reasons"]
         for r in rows
     ):
-        return "not_confirmed"
+        return []
+    confirmed: list[str | None] = []
+    seen_none = False
+    seen_ips: set[str] = set()
+
+    def _add(peer: str | None) -> None:
+        nonlocal seen_none
+        if peer is None:
+            if not seen_none:
+                seen_none = True
+                confirmed.append(None)
+        elif peer not in seen_ips:
+            seen_ips.add(peer)
+            confirmed.append(peer)
+
     resource_rows = [r for r in rows if r.get("check") == "resource"]
-    if any(r.get("origin_status") == "confirmed" for r in resource_rows):
-        return "confirmed"
+    for r in resource_rows:
+        if r.get("origin_status") == "confirmed":
+            _add(_row_candidate_peer_ip(r))
     matched_resource_rows = [
         r for r in resource_rows if r.get("origin_status") == "candidate_matched"
     ]
-    if matched_resource_rows:
+    for peer in list(dict.fromkeys(_row_candidate_peer_ip(r) for r in matched_resource_rows)):
         combined_families: set[str] = set()
         for r in matched_resource_rows:
+            if _row_candidate_peer_ip(r) != peer:
+                continue
             combined_families.update(_signal_families(r.get("matched_signals")))
             if r.get("outcome") == "resource_bytes_match":
                 combined_families.add("body")
@@ -286,24 +296,69 @@ def aggregate_origin_status(rows: list[dict[str, Any]]) -> str:
         for r in rows:
             if r.get("check") == "resource":
                 continue
-            if r.get("origin_status") in {"candidate_matched", "confirmed"}:
-                other_positive = True
-                fams = _signal_families(r.get("matched_signals"))
-                if not fams and (str(r.get("check") or "").startswith("tls") or r.get("check") == "quic"):
-                    fams.add("tls")
-                elif not fams and r.get("check") == "host-compare":
-                    fams.add("header_or_host")
-                combined_families.update(fams)
+            if r.get("origin_status") not in {"candidate_matched", "confirmed"}:
+                continue
+            # Require strict same-peer match so a TLS match on IP A cannot confirm a body match on IP B
+            # (peer-less synthetic rows only corroborate other peer-less rows).
+            if _row_candidate_peer_ip(r) != peer:
+                continue
+            other_positive = True
+            fams = _signal_families(r.get("matched_signals"))
+            if not fams and (str(r.get("check") or "").startswith("tls") or r.get("check") == "quic"):
+                fams.add("tls")
+            elif not fams and r.get("check") == "host-compare":
+                fams.add("header_or_host")
+            combined_families.update(fams)
         if other_positive and len(combined_families) >= 2:
-            return "confirmed"
+            _add(peer)
+    return confirmed
+
+
+def aggregate_origin_status(rows: list[dict[str, Any]]) -> str:
+    """Combine check-level origin statuses; require independent-IP ``resource`` for confirmed.
+
+    Same-IP checks (``tls`` + ``host-compare``) never verify an independent reference IP
+    vs candidate IP and cap at ``candidate_matched``. Any ``candidate_is_cdn_edge``
+    observation caps the overall result at ``not_confirmed``. Corroboration across
+    ``resource`` and another check requires at least two distinct signal families on
+    the **same** candidate peer IP (never double-counting TLS alone or combining
+    different peers), and a single unambiguous confirmed peer IP.
+    """
+    if any(
+        isinstance(r.get("reasons"), list) and "candidate_is_cdn_edge" in r["reasons"]
+        for r in rows
+    ):
+        return "not_confirmed"
+    if len(_confirmed_origin_peers(rows)) == 1:
+        return "confirmed"
     best = "not_confirmed"
     for row in rows:
         st = str(row.get("origin_status") or "not_confirmed")
-        if st == "confirmed" and row.get("check") != "resource":
+        if st == "confirmed":
             st = "candidate_matched"
         if _ORIGIN_STATUS_RANK.get(st, 0) > _ORIGIN_STATUS_RANK.get(best, 0):
             best = st
     return best
+
+
+def _row_candidate_peer_ip(row: Mapping[str, Any]) -> str | None:
+    """Return the candidate peer IP for a check row (preferring explicit candidate/business request)."""
+    reqs = row.get("requests")
+    if isinstance(reqs, list):
+        for target_label in ("candidate", "business"):
+            cand = next(
+                (
+                    q.get("peer_ip")
+                    for q in reqs
+                    if isinstance(q, Mapping) and q.get("label") == target_label
+                    and isinstance(q.get("peer_ip"), str) and q["peer_ip"]
+                ),
+                None,
+            )
+            if cand:
+                return cand
+    raw = row.get("peer_ip")
+    return raw if isinstance(raw, str) and raw else None
 
 
 def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool = False,
@@ -363,21 +418,22 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
             row = run_http_check(check, plan, budget)
         executed_rows.append(row)
         files[f"{check}.json"] = _append_observation(result, plan["target"], row)
+    confirmed_peers = _confirmed_origin_peers(executed_rows)
     overall_origin_status = aggregate_origin_status(executed_rows)
-    if overall_origin_status == "confirmed":
-        peer_ip = next((r.get("peer_ip") for r in executed_rows if r.get("peer_ip")), None)
-        if not peer_ip:
-            for r in executed_rows:
-                reqs = r.get("requests")
-                if isinstance(reqs, list):
-                    cand_req = next(
-                        (q for q in reqs if isinstance(q, dict) and q.get("label") == "candidate" and q.get("peer_ip")),
-                        None,
-                    )
-                    if cand_req is not None:
-                        peer_ip = cand_req["peer_ip"]
-                        break
-        peer_ip = peer_ip or plan["target"]
+    if overall_origin_status == "confirmed" and len(confirmed_peers) == 1:
+        confirmed_peer = confirmed_peers[0]
+        peer_ip = confirmed_peer or plan["target"]
+        matched_signals = sorted({
+            sig
+            for r in executed_rows
+            if r.get("origin_status") in {"candidate_matched", "confirmed"}
+            and (
+                _row_candidate_peer_ip(r) == confirmed_peer
+                if confirmed_peer is not None
+                else _row_candidate_peer_ip(r) in (None, peer_ip)
+            )
+            for sig in (r.get("matched_signals") or [])
+        })
         for ep in result.get("endpoints", []):
             if ep.get("kind") == "domain" and str(ep.get("value") or "").lower().rstrip(".") == plan["business_host"]:
                 ep.setdefault("enrichment", {})["origin"] = {
@@ -385,9 +441,7 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
                     "ips": [peer_ip],
                     "status": "confirmed",
                     "confirmed": True,
-                    "matched_signals": sorted({
-                        sig for r in executed_rows for sig in (r.get("matched_signals") or [])
-                    }),
+                    "matched_signals": matched_signals,
                 }
     _refresh_active_views(result)
     # ★网络模式痕迹要如实：run_plan 走到这里已在授权档向目标发起过请求（authorized 门在入口），

@@ -25,6 +25,7 @@ status="skipped" + 手册（playbook，给出可手动复现的完整取证步�
 
 from __future__ import annotations
 
+import copy
 import inspect
 import hashlib
 import ipaddress
@@ -43,13 +44,15 @@ import threading
 import socket
 import time
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from fxapk.core import device, infra, tools
-from fxapk.core.models import OBSERVED_CONTACT_SOURCES, Endpoint, Evidence
+from fxapk.core.closure import evaluate_capture_quality
+from fxapk.core.models import OBSERVED_CONTACT_SOURCES, SNI_MASQUERADE_KEY, Endpoint, Evidence
 from fxapk.dynamic import (
     STATUS_DEGRADED,
     STATUS_DONE,
@@ -70,7 +73,7 @@ from fxapk.dynamic import (
 )
 from fxapk.dynamic.capture_plan import CaptureDecision, decide_capture
 from fxapk.dynamic._capture_procs import _path_is_ascii as _path_is_ascii
-from fxapk.dynamic._capture_quality import _build_capture_quality as _build_capture_quality
+from fxapk.dynamic._capture_quality import _build_capture_quality as _build_capture_quality_base
 from fxapk.report import json as report_json
 
 from fxapk.core.redact import redact_url
@@ -124,6 +127,7 @@ _TCPDUMP_KNOWN_PATHS = ("/system/xbin/tcpdump", "/system/bin/tcpdump", _TCPDUMP_
 # Root 真机 eCapture 内核级零注入 TLS/QUIC 明文后端常量（ARM64 Root）。
 _ECAPTURE_REMOTE = "/data/local/tmp/ecapture"
 _ECAPTURE_ENV = "FXAPK_ECAPTURE_BIN"
+_ECAPTURE_SHA256_ENV = "FXAPK_ECAPTURE_SHA256"
 _ECAPTURE_REMOTE_PCAPNG = "/data/local/tmp/fxapk_ecapture.pcapng"
 _ECAPTURE_PID_PATH = "/data/local/tmp/fxapk_ecapture.pid"
 _ECAPTURE_LOCAL_NAME = "ecapture.pcapng"
@@ -222,43 +226,90 @@ _TLS_BACKENDS = frozenset(capabilities.TLS_BACKENDS)
 RUNTIME_MODIFIED_SOURCE = "runtime-modified"
 
 
+def _ev_capture_source(evidence: Evidence) -> str:
+    prov = evidence.provenance
+    if isinstance(prov, dict):
+        val = prov.get("capture_source")
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _tag_pcap_evidence_source(endpoints: Sequence[Endpoint], source_label: str) -> None:
+    """为尚未标注来源的 PCAP 证据写入 ``provenance['capture_source']``（如 ``floor`` / ``ecapture``）。"""
+    if not source_label:
+        return
+    for ep in endpoints:
+        for ev in ep.evidences:
+            if ev.location == "pcap":
+                prov = dict(ev.provenance) if isinstance(ev.provenance, dict) else {}
+                prov.setdefault("capture_source", source_label)
+                ev.provenance = prov
+
+
 def _annotate_runtime_endpoints(
     endpoints: list[Endpoint],
     floor_summary: pcap_ingest.PcapSummary | None,
     pcap_app_attr: dict[str, Any],
+    *,
+    source_summaries: Sequence[tuple[str, Any]] | None = None,
+    source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Attach per-endpoint PCAP payload and UID attribution for five-layer closure."""
-    if floor_summary is None:
-        return
+    source_remotes: list[tuple[str, list[pcap_ingest.RemoteEndpoint]]] = []
     try:
-        remotes = pcap_ingest.remote_endpoints(floor_summary)
+        if source_summaries is not None:
+            for label, src_summary in source_summaries:
+                if src_summary is not None:
+                    source_remotes.append((label, pcap_ingest.remote_endpoints(src_summary)))
+        elif floor_summary is not None:
+            source_remotes.append(("", pcap_ingest.remote_endpoints(floor_summary)))
     except Exception:  # noqa: BLE001 - annotation is evidence metadata, never a capture blocker
         logger.exception("[capture] 无法把 floor UID 归因写回运行时端点")
         return
+    if not source_remotes:
+        return
 
     for endpoint in endpoints:
+        matched_by_source: list[tuple[str, list[pcap_ingest.RemoteEndpoint], Mapping[str, Any]]] = []
+        matched: list[pcap_ingest.RemoteEndpoint] = []
         if endpoint.kind == "ip":
-            matched = [remote for remote in remotes if remote.ip == endpoint.value]
+            for label, remotes in source_remotes:
+                hits = [remote for remote in remotes if remote.ip == endpoint.value]
+                if hits:
+                    s_attr = source_attrs[label] if (source_attrs is not None and label in source_attrs) else pcap_app_attr
+                    matched_by_source.append((label, hits, s_attr))
+                    matched.extend(hits)
         elif endpoint.kind == "domain":
             value = endpoint.value.lower().rstrip(".")
-            matched = [
-                remote
-                for remote in remotes
-                if value in {str(sni).lower().rstrip(".") for sni in getattr(remote, "sni", set())}
-            ]
+            for label, remotes in source_remotes:
+                hits = [
+                    remote
+                    for remote in remotes
+                    if value in {str(sni).lower().rstrip(".") for sni in getattr(remote, "sni", set())}
+                ]
+                if hits:
+                    s_attr = source_attrs[label] if (source_attrs is not None and label in source_attrs) else pcap_app_attr
+                    matched_by_source.append((label, hits, s_attr))
+                    matched.extend(hits)
         else:
             continue
         if not matched:
             continue
 
-        # A2：查归因用含 proto 族的键（"proto/ip:port"，对齐 pcap_app_attribution，避免 tcp/udp 同 ip:port
-        #   覆盖——纯内部 join 键，两侧同法拼接即可）；写回 remote_endpoints 则必须走
-        #   infra.format_hostport：那是**跨模块契约字段**，下游 assemble 的 tls_sni/network_flow 边
-        #   （域名→落地 IP，最强运行时真值信号）用 infra.split_hostport 解析它。
-        #   ★两条生产路径（本处与 pcap_ingest）必须同一个格式化函数：曾经 pcap 侧改成 IPv6 括号形态、
-        #     这里还在裸拼，同一个字段两套格式，assemble 把 "[2606:...]" 当地址解析 → IPv6 归因边全丢。
-        attr_keys = [f"{remote.proto}/{remote.ip}:{remote.port}" for remote in matched]
-        attributed = [pcap_app_attr[k] for k in attr_keys if isinstance(pcap_app_attr.get(k), dict)]
+        # 按来源隔离 carrier 归因：避免 floor 的被否定 SNI 借 eCapture 同 IP:port 的 TARGET 结论升位。
+        obs_keys: list[str] = []
+        per_obs_attr: dict[str, dict[str, Any]] = {}
+        attributed: list[dict[str, Any]] = []
+        for label, hits, s_attr in matched_by_source:
+            for remote in hits:
+                ckey = f"{remote.proto}/{remote.ip}:{remote.port}"
+                okey = f"{label}|{ckey}" if label else ckey
+                obs_keys.append(okey)
+                item = s_attr.get(ckey)
+                if isinstance(item, dict):
+                    per_obs_attr[okey] = item
+                    attributed.append(item)
         endpoint_keys = sorted({infra.format_hostport(remote.ip, remote.port) for remote in matched})
         # A2 时序穿透（供 network_attribution 的 SUBSEQUENT_OVERSEAS 时序关联）：该端点最早被接触的时刻。
         #   0.0 视作未知（pcap_ingest first_ts 默认 0.0）→ 过滤；只收有限正值（防 NaN/inf 让下游 max() 顺序敏感
@@ -317,12 +368,94 @@ def _annotate_runtime_endpoints(
         #   与 pcap_ingest 的实现靠注释同步——架构评审判为 P0：任一侧改了聚合量词、
         #   另一侧不动，同一份 floor pcap 经 capture 主路径与经 pcap-leads --into
         #   就会对同一端点给出相反的 observed-contact 结论（历史上已复发两次）。
-        if runtime_evidence.is_denied(
-            runtime_evidence.verdict_for_carriers(pcap_app_attr, attr_keys)
-        ):
-            for evidence in endpoint.evidences:
-                if evidence.source == pcap_ingest.RUNTIME_PCAP_SOURCE:
+        if endpoint.kind == "ip" and (pcap_app_attr or any(bool(sa) for _, _, sa in matched_by_source)):
+            _prune_denied_pcap_tls_fingerprints(
+                endpoint, matched, pcap_app_attr, matched_by_source=matched_by_source,
+            )
+        src_denied: dict[str, bool] = {}
+        for label, hits, s_attr in matched_by_source:
+            if not label or not s_attr:
+                continue
+            s_keys = [f"{remote.proto}/{remote.ip}:{remote.port}" for remote in hits]
+            s_dict = s_attr if isinstance(s_attr, dict) else dict(s_attr)
+            src_denied[label] = runtime_evidence.is_denied(
+                runtime_evidence.verdict_for_carriers(s_dict, s_keys)
+            )
+        all_denied = runtime_evidence.is_denied(
+            runtime_evidence.verdict_for_carriers(per_obs_attr if per_obs_attr else None, obs_keys)
+        )
+        for evidence in endpoint.evidences:
+            if evidence.source != pcap_ingest.RUNTIME_PCAP_SOURCE:
+                continue
+            ev_src = _ev_capture_source(evidence)
+            if ev_src and ev_src in src_denied:
+                if src_denied[ev_src]:
                     evidence.source = pcap_ingest.RUNTIME_UNATTRIBUTED_SOURCE
+            elif all_denied:
+                evidence.source = pcap_ingest.RUNTIME_UNATTRIBUTED_SOURCE
+
+
+def _prune_denied_pcap_tls_fingerprints(
+    endpoint: Endpoint,
+    matched: list[pcap_ingest.RemoteEndpoint],
+    pcap_app_attr: dict[str, Any],
+    *,
+    matched_by_source: Sequence[tuple[str, list[pcap_ingest.RemoteEndpoint], Mapping[str, Any]]] | None = None,
+) -> None:
+    """按来源独立剔除被 UID 归因显式否定的 ja4s/ja4x：端点富化保留允许并集，单条证据仅对自身记录做交集过滤。"""
+    groups = (
+        list(matched_by_source)
+        if matched_by_source is not None
+        else [("", matched, pcap_app_attr)]
+    )
+    any_denied = False
+    allowed_ja4s: set[str] = set()
+    allowed_ja4x: set[str] = set()
+    allowed_by_source: dict[str, tuple[set[str], set[str]]] = {}
+    has_labeled_sources = any(bool(label) for label, _, _ in groups)
+    for label, remotes, attr_map in groups:
+        attr_dict = attr_map if isinstance(attr_map, dict) else dict(attr_map)
+        src_s, src_x = allowed_by_source.setdefault(label, (set(), set()))
+        for r in remotes:
+            denied = runtime_evidence.is_denied(
+                runtime_evidence.verdict_for_endpoint(attr_dict, r.proto, r.ip, r.port)
+            )
+            if denied:
+                any_denied = True
+                continue
+            if r.ip in pcap_ingest._KNOWN_FANZHA or not r.has_payload:
+                continue
+            src_s.update(r.ja4s)
+            src_x.update(r.ja4x)
+            allowed_ja4s.update(r.ja4s)
+            allowed_ja4x.update(r.ja4x)
+    if not any_denied:
+        return
+    tls_enr = endpoint.enrichment.get("tls")
+    if isinstance(tls_enr, dict) and tls_enr.get("tls_verified") is not True:
+        for key in ("ja4s", "ja4s_values", "ja4x", "ja4x_values"):
+            tls_enr.pop(key, None)
+        tls_enr.update(pcap_ingest._pcap_tls_enrichment(allowed_ja4s, allowed_ja4x))
+        if not tls_enr:
+            endpoint.enrichment.pop("tls", None)
+    for evidence in endpoint.evidences:
+        if evidence.location != "pcap" or not isinstance(evidence.provenance, dict):
+            continue
+        ev_src = _ev_capture_source(evidence)
+        if has_labeled_sources and ev_src:
+            allow_s, allow_x = allowed_by_source.get(ev_src, (set(), set()))
+        else:
+            allow_s, allow_x = allowed_ja4s, allowed_ja4x
+        for pkey, allow_set in (("passive_ja4s", allow_s), ("passive_ja4x", allow_x)):
+            raw_vals = evidence.provenance.get(pkey)
+            if not isinstance(raw_vals, list):
+                evidence.provenance.pop(pkey, None)
+                continue
+            kept = sorted({str(v) for v in raw_vals if isinstance(v, str) and v in allow_set})[:16]
+            if kept:
+                evidence.provenance[pkey] = kept
+            else:
+                evidence.provenance.pop(pkey, None)
 
 
 def _report_sample_sha256(report: object) -> str | None:
@@ -842,6 +975,7 @@ def _capture(
     floor_pcap: Path | None = None  # 收尾 adb pull 落盘的本地 floor.pcap（供 artifacts / 后续 pcap-leads）。
     ecapture_handle: _EcaptureHandle | None = None
     ecapture_pcapng: Path | None = None
+    ecapture_receipt: dict[str, Any] = {}
     uid_snapshot: Path | None = None  # ★P1(#10)：抓包窗口末抓的目标 UID socket 快照（供把 pcap 接入节点绑 app）。
     webview_cdp_summary: dict[str, Any] | None = None
     socket_sampler: _SocketSampler | None = None
@@ -903,6 +1037,7 @@ def _capture(
     proxy_cleanup = "not_needed"
     reverse_cleanup = "not_needed"
     cleanup_serial = _device_cleanup_serial(serial)
+    allow_tls_unpinning = bool(mitm and tls_backend != "ecapture")
     # 抓包加固产生的告警（CA 未装系统库 / frida 版本不一致），收尾并入 reason，
     # 不假成功——但都不阻断抓包（HTTP 仍可抓；frida 不匹配仍尝试注入）。
     warnings: list[str] = []
@@ -993,9 +1128,10 @@ def _capture(
 
         if ecapture:
             ecapture_handle = _maybe_start_ecapture(
-                package, out_path, serial,
+                package, out_path, cleanup_serial,
                 pass_tag=pass_tag, observed_pid=observed_pid,
                 tls_backend=tls_backend, playbook=playbook, warnings=warnings,
+                receipt=ecapture_receipt,
             )
 
         # Start UID sampling before either Frida path can spawn/resume the app.
@@ -1035,7 +1171,6 @@ def _capture(
         #    ② 秒退熔断：会话建立后做 liveness（resume 后进程是否秒退）；秒退累计达
         #    decision.frida_retreat_threshold 即弃 frida、退 floor（不死磕明文）。
         # TODO(real-device): 需真机验证后方可依赖——liveness/秒退计数只有真机才有真实副作用。
-        allow_tls_unpinning = bool(mitm and tls_backend != "ecapture")
         if not frida:  # ★floor-only：纯带外 pcap，不注入 frida（契合反 frida/加固场景、不触发样本自检）。
             playbook.append("floor-only 模式：跳过 frida 注入（仅带外 pcap，不触发反 frida 检测）")
         while frida:  # floor-only（frida=False）跳过整段注入；其余模式等价 while True（靠内部 break 退出）
@@ -1156,6 +1291,7 @@ def _capture(
                 _frida_hook_status(frida_session, probe_state)
                 if frida_session is not None and isinstance(probe_state, dict) else None
             ),
+            bridge_status=_frida_bridge_status(frida_session),
         )
 
         # 4) 抓 duration 秒——③ 时间盒：受 decision.total_budget_sec 约束，超预算交付已捕获部分。
@@ -1254,6 +1390,7 @@ def _capture(
                 playbook.append("① floor 保底：带外 pcap 收尾未取到（降级，见日志）")
         if ecapture_handle is not None:
             ecapture_pcapng, ecapture_keylog = _stop_ecapture(ecapture_handle, out_path)
+            _record_ecapture_stop_warnings(ecapture_handle, playbook, warnings)
             if ecapture_pcapng is not None:
                 key_note = f" + DSB 密钥已写入 {ecapture_keylog.name}" if ecapture_keylog else ""
                 playbook.append(f"eCapture：内核捕获已停并落盘 {ecapture_pcapng.name}{key_note}")
@@ -1365,7 +1502,10 @@ def _capture(
                 )
         except Exception:
             logger.exception("[capture] floor：解析/并入 floor.pcap 失败（忽略，pcap 仍作产物）")
-    floor_summary = _ingest_ecapture_pcapng(ecapture_pcapng, endpoints, playbook, floor_summary)
+    raw_floor_summary = floor_summary
+    floor_summary, ec_summary, ecapture_parse_status = _ingest_ecapture_pcapng(
+        ecapture_pcapng, endpoints, playbook, warnings, raw_floor_summary,
+    )
     # tshark 可选深度后端：明文 HTTP（Host/URL）——pcap_ingest 只抽 IP/SNI/DNS、不解 HTTP，涉诈 App 常用
     # 明文 HTTP 下发配置/上报；tshark 在 PATH 时深抽接入域名并入端点。tshark 缺/失败静默降级、绝不影响主流程。
     pcap_candidates = [p for p in (floor_pcap, ecapture_pcapng) if p is not None and p.is_file()]
@@ -1405,6 +1545,12 @@ def _capture(
                     dec_noise = _load_noise_patterns()
                     dec_added_total = 0
                     cred_added = 0
+                    committed_cred_obs: dict[str, list[tuple[float, tuple[float, float] | None]]] = {}
+                    cred_windows: dict[Path, tuple[float, float] | None] = {}
+                    if floor_pcap is not None:
+                        cred_windows[floor_pcap] = _summary_time_window(raw_floor_summary)
+                    if ecapture_pcapng is not None:
+                        cred_windows[ecapture_pcapng] = _summary_time_window(ec_summary)
                     for cand_pcap in pcap_candidates:
                         dec_eps = tshark_backend.decrypted_to_endpoints(
                             tshark_backend.extract_decrypted_http(str(cand_pcap), str(keylog))
@@ -1425,12 +1571,13 @@ def _capture(
                                 mitm_endpoints.append(ep)
                                 dec_added_total += 1
                         # P2 续：抠解密 HTTP 请求的凭据头（Authorization/Cookie=登录态/token）→ credential_events。
-                        #   ★脱敏：每条经 cryptohook.normalize_credential_event（高敏头整值截断），绝不把明文 token 落报告。
-                        for raw_cred in tshark_backend.extract_decrypted_credentials(str(cand_pcap), str(keylog)):
-                            ev = cryptohook.normalize_credential_event(raw_cred)
-                            if ev:
-                                credential_events.append(ev)
-                                cred_added += 1
+                        #   ★脱敏与跨文件去重：每条经 cryptohook.normalize_credential_event（高敏头整值截断），
+                        #     仅当采集窗口重叠且具备包级时间/连接关联（epoch+dst_ip+端口）时去除跨文件重复请求；
+                        #     无关联元数据或窗口不重叠时保留各自事件，绝不合并不同轮询请求。
+                        cred_added += _collect_decrypted_credentials(
+                            cand_pcap, keylog, credential_events, committed_cred_obs, tshark_backend,
+                            file_window=cred_windows.get(cand_pcap),
+                        )
                     if dec_added_total:
                         if str(keylog) not in artifacts:
                             artifacts.append(str(keylog))
@@ -1450,6 +1597,12 @@ def _capture(
     # 哪个 UID/进程、是否 == 目标 app——自动区分真后端 vs 背景噪音（此前 uid_sockets.txt 只供人工比对）。
     # best-effort、绝不影响主流程（floor pcap 与 uid 快照都在才做；失败忽略）。
     pcap_app_attr: dict[str, Any] = {}
+    per_source_attr: dict[str, dict[str, Any]] = {}
+    labeled_pcap_sources = tuple(
+        (label, src)
+        for label, src in (("floor", raw_floor_summary), ("ecapture", ec_summary))
+        if src is not None
+    )
 
     # ★合并【时间线】（_SocketSampler 只采目标 UID、补短连）+【窗口末快照】（含全 UID，
     #   是歧义判定必需的竞争视图）——不能只用 target-only 时间线，否则同远端多 UID 时会
@@ -1466,14 +1619,17 @@ def _capture(
         logger.warning("[capture] socket 快照读取失败（按 unavailable 记录，不影响主流程）")
         snapshot_table, snapshot_names = None, []
     attribution_failed = False
-    if floor_summary is not None and snapshot_table is not None:
+    if labeled_pcap_sources and snapshot_table is not None:
         try:
             table, names = snapshot_table, snapshot_names
             attribution_source = "+".join(names)
-            res = pcap_ingest.remote_endpoints(floor_summary)  # 复用已解析的 summary，不重复解析
-            # A2：把每个远端接入节点连同其本机连接明细（本地端口 + pcap 流时间窗）喂给五元组归因引擎——
-            #   同远端多 UID（CDN/网关）时用本地端口/时间窗消歧到 confirmed/probable，四级评分。键含 proto 族。
-            pcap_app_attr = socket_attr.attribute_remote_endpoints(res, table)
+            # 逐文件独立归因后再按 carrier 汇总：绝不把合并后的 PcapSummary 喂给 remote_endpoints()，
+            # 防止 floor 与 eCapture 两个不相交时间窗被 _touch_win() 跨空隙拉宽成单一区间而误撞中段 socket。
+            per_source_attr = {
+                label: socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(src), table)
+                for label, src in labeled_pcap_sources
+            }
+            pcap_app_attr = _merge_per_source_attributions(list(per_source_attr.values()))
             if pcap_app_attr:
                 c = socket_attr.attribution_counts(pcap_app_attr)
                 playbook.append(
@@ -1486,7 +1642,11 @@ def _capture(
             attribution_failed = True
             logger.exception("[capture] floor：pcap↔app UID 归因失败（忽略，不影响主流程）")
     socket_snapshot = socket_attr.socket_snapshot_status(snapshot_table, snapshot_names, pcap_app_attr)
-    _finalize_socket_snapshot_status(socket_snapshot, floor_summary, attribution_failed=attribution_failed)
+    _finalize_socket_snapshot_status(
+        socket_snapshot,
+        raw_floor_summary if raw_floor_summary is not None else ec_summary,
+        attribution_failed=attribution_failed,
+    )
     playbook.append(f"socket 快照状态：{socket_snapshot['status']}（来源 {'+'.join(snapshot_names) or '无'}）")
     # C5b：额外抽出报文体（请求/响应），供 merge 阶段对 {data,timestamp} 信封解密。
     # 失败/缺 mitmproxy 包 → 空列表（不影响端点提取与报告写出）。
@@ -1522,7 +1682,14 @@ def _capture(
         warnings.append(
             f"frida hook 未确认就绪（{hook_status}）——运行时探针安装状态未知或不完整，运行时事件可能不全，靠 floor/pcap 兜底"
         )
-    frida_readiness = _finalize_frida_readiness(frida_readiness, hook_status=hook_status)
+    bridge_status = _frida_bridge_status(frida_session)
+    if bridge_status.get("eval_failed"):
+        warnings.append(
+            f"frida bridge 求值失败（{', '.join(bridge_status['eval_failed'])}）——Java hook 将失效，不能视为运行时 API 不可用"
+        )
+    frida_readiness = _finalize_frida_readiness(
+        frida_readiness, hook_status=hook_status, bridge_status=bridge_status,
+    )
     if frida_readiness["affected_evidence_layers"] or frida_readiness["pre_window_affected_evidence_layers"]:
         playbook.append(
             f"frida 就绪：{frida_readiness['status']}（窗口前 {frida_readiness['pre_window_status']}，"
@@ -1542,11 +1709,12 @@ def _capture(
             "proxy": proxy_cleanup,
             "reverse": reverse_cleanup,
         },
+        "frida_instrumentation_requested": bool(frida),
         "hook_ready": hook_status == "confirmed",  # Every requested family must confirm installation.
         "hook_ready_status": hook_status,  # confirmed / java-unavailable / unconfirmed / none
         "probe_coverage": probe_cov,
         # Java bridge readiness is reported separately; unavailable APIs are not anti-Frida evidence.
-        "frida_bridges": _frida_bridge_status(frida_session),
+        "frida_bridges": bridge_status,
         "tls_unpinning_requested": bool(frida and allow_tls_unpinning),
         "tls_policy": "interception_requested" if mitm else "no_tls_modification_requested",
         "mitm_bytes": mitm_bytes,
@@ -1559,8 +1727,9 @@ def _capture(
         "socket_snapshot": socket_snapshot,
         "frida_readiness": frida_readiness,
     }
-    if ecapture_handle is not None and ecapture_handle.libssl:
-        capture_signals["ecapture_libssl"] = ecapture_handle.libssl
+    _attach_ecapture_signals(
+        capture_signals, ecapture_handle, ecapture_receipt, parse_status=ecapture_parse_status,
+    )
     if pcap_app_attr:  # floor pcap 接入节点→app UID/进程 归因（真后端 vs 背景噪音）
         capture_signals["pcap_app_attribution"] = pcap_app_attr
     if intercept_excluded:
@@ -1573,7 +1742,13 @@ def _capture(
     # ★P0：MITM 通道需 代理【且】reverse 都成——只 proxy_set 不够（reverse 失败时设备代理
     # 指向死的本机 loopback、MITM 不可用，等价无证据路径）。
     capture_signals["mitm_channel_ok"] = mitm_channel_ok
-    _annotate_runtime_endpoints(endpoints, floor_summary, pcap_app_attr)
+    _annotate_runtime_endpoints(
+        endpoints,
+        floor_summary,
+        pcap_app_attr,
+        source_summaries=labeled_pcap_sources if labeled_pcap_sources else None,
+        source_attrs=per_source_attr if per_source_attr else None,
+    )
     # ★P0-a variant 判据：本轮**曾经**注入过行为修改 shim 即为 modified-runtime（sticky，见
     #   shim_injected_ever 的声明）。用「曾注入」而非「当前会话存活」：会话秒退会清空 frida_session，
     #   但 MITM/floor 早在注入前开录、收尾统一解析同一批文件——秒退前 grace 期内那段流量已被诱导，
@@ -1591,13 +1766,24 @@ def _capture(
                 if evidence.source in OBSERVED_CONTACT_SOURCES:
                     evidence.source = RUNTIME_MODIFIED_SOURCE
     capture_signals["runtime_variant"] = runtime_variant
-    capture_signals["quality"] = _build_capture_quality(
+    quality = _build_capture_quality(
         floor_summary,
         mitm_endpoints,
         pcap_app_attr,
         channel_ready=mitm_channel_ok or floor_handle is not None or ecapture_handle is not None,
         runtime_variant=runtime_variant,
+        snapshot_table=snapshot_table,
+        floor_parse_status=(
+            str(getattr(raw_floor_summary, "parse_status", "ok") or "ok")
+            if raw_floor_summary is not None
+            else "absent"
+        ),
+        ecapture_parse_status=ecapture_parse_status,
+        source_summaries=tuple(src for _, src in labeled_pcap_sources),
+        labeled_sources=labeled_pcap_sources if labeled_pcap_sources else None,
+        source_attrs=per_source_attr if per_source_attr else None,
     )
+    capture_signals["quality"] = quality
     evidence_path_ok = (
         mitm_channel_ok
         or floor_pcap is not None
@@ -1819,6 +2005,7 @@ CHANNELS: tuple[tuple[str, str, Any], ...] = (
 #: ``Java is not defined``。实测正是这条：CLI/REPL attach 成功而 Python runner 一个事件都收不到。
 _BRIDGE_REQUEST = "frida:load-bridge"
 _BRIDGE_RESPONSE = "frida:bridge-loaded"
+_BRIDGE_EVAL_ERROR = "fxapk_bridge_eval_error"
 
 #: ★注入端的另一半：Python ``create_script()`` 不会像 frida-tools REPL 那样自动安装语言桥的
 #: lazy global，于是脚本里的 ``Java`` 既不存在、也**永远不会发出** ``frida:load-bridge``。
@@ -1872,6 +2059,11 @@ _FRIDA_JAVA_BRIDGE_LOADER_JS = r"""
           return value;
         } catch (err) {
           console.error("[capture] failed to evaluate Frida " + name + " bridge: " + err);
+          try {
+            send({ type: "fxapk_bridge_eval_error", bridge: name, error: String(err && err.message || err) });
+          } catch (_sendErr) {
+            console.error("[capture] failed to send bridge eval error: " + _sendErr);
+          }
           return setMissing();
         }
       }
@@ -1923,7 +2115,30 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
             if not isinstance(message, dict) or message.get("type") != "send":
                 return
             payload = message.get("payload")
-            if not isinstance(payload, dict) or payload.get("type") != _BRIDGE_REQUEST:
+            if not isinstance(payload, dict):
+                return
+            msg_type = payload.get("type")
+            if msg_type == _BRIDGE_EVAL_ERROR:
+                bridge_name = str(payload.get("bridge") or payload.get("name") or "")
+                err_text = str(payload.get("error") or "unknown evaluation error")[:1024]
+                if bridge_name:
+                    failed = state.get("failed")
+                    if not isinstance(failed, dict):
+                        failed = {}
+                        state["failed"] = failed
+                    failed[bridge_name] = err_text
+                    loaded = state.get("loaded")
+                    if isinstance(loaded, list):
+                        state["loaded"] = [
+                            item for item in loaded if str(item).lower() != bridge_name.lower()
+                        ]
+                    logger.warning(
+                        "[capture] 运行时 %s bridge 求值失败：%s——该语言桥 hook 将失效",
+                        bridge_name,
+                        err_text,
+                    )
+                return
+            if msg_type != _BRIDGE_REQUEST:
                 return
             name = str(payload.get("name") or "")
             matched_name = name
@@ -3326,19 +3541,49 @@ def _budget_remaining(started_at: float, total_budget_sec: int) -> float:
 
 
 def _frida_bridge_status(session: Any) -> dict[str, Any]:
-    """本次会话的 Java/ObjC bridge 供给情况（Frida 17+）。绝不抛。
+    """本次会话的 Java/ObjC bridge 供给与求值情况（Frida 17+）。绝不抛。
 
-    Java bridge供给与家族级 hook 注册状态分开记录；unsupported API 本身不证明反检测。
+    Java bridge 供给/求值与家族级 hook 注册状态分开记录；unsupported API 本身不证明反检测。
     """
+    empty: dict[str, Any] = {"requested": [], "loaded": [], "missing": [], "failed": {}, "eval_failed": []}
     if session is None:
-        return {"requested": [], "loaded": [], "missing": []}
+        return empty
     try:
         st = getattr(session, "_fxapk_bridge_state", None)
         if isinstance(st, dict):
-            return {k: list(st.get(k) or []) for k in ("requested", "loaded", "missing")}
+            failed_raw = st.get("failed")
+            failed = (
+                {str(k): str(v) for k, v in failed_raw.items()}
+                if isinstance(failed_raw, Mapping)
+                else {}
+            )
+            failed_lower = {k.lower() for k in failed}
+            loaded = [x for x in (st.get("loaded") or []) if str(x).lower() not in failed_lower]
+            return {
+                "requested": list(st.get("requested") or []),
+                "loaded": loaded,
+                "missing": list(st.get("missing") or []),
+                "failed": failed,
+                "eval_failed": sorted(failed),
+            }
     except Exception:
         logger.debug("[capture] 读取 bridge 状态失败（忽略）", exc_info=True)
-    return {"requested": [], "loaded": [], "missing": []}
+    return empty
+
+
+def _extract_bridge_failures(bridge_status: Mapping[str, Any] | None) -> tuple[dict[str, str], list[str]]:
+    if not isinstance(bridge_status, Mapping):
+        return {}, []
+    failed_raw = bridge_status.get("failed")
+    failed = (
+        {str(k): str(v) for k, v in failed_raw.items()}
+        if isinstance(failed_raw, Mapping)
+        else {}
+    )
+    eval_failed = sorted(failed)
+    if not eval_failed and isinstance(bridge_status.get("eval_failed"), list):
+        eval_failed = sorted({str(x) for x in bridge_status["eval_failed"] if str(x)})
+    return failed, eval_failed
 
 
 #: frida 未就绪时受影响的既有证据层（仅列名，不采集/不暴露其内容）。
@@ -3355,6 +3600,7 @@ def _frida_readiness_projection(
     retreated: bool,
     observed: bool = True,
     pre_window_hook_status: str | None = None,
+    bridge_status: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把动态窗口前已测得的 frida 状态投影成纯状态元数据。不新增任何探测。
 
@@ -3365,6 +3611,7 @@ def _frida_readiness_projection(
     ``confirmed``（窗口前 probe_state 已报全部家族 installed）/ ``not_ready`` / ``unobserved`` /
     ``not_requested``。``pre_window_*`` 字段一经投影不随收尾 hook 状态改写。
     """
+    failed, eval_failed = _extract_bridge_failures(bridge_status)
     if not frida_requested:
         status = "not_requested"
     elif not observed:
@@ -3375,10 +3622,10 @@ def _frida_readiness_projection(
         status = "not_ready"
     if status in ("not_requested", "not_ready", "unobserved"):
         hook = status
+    elif eval_failed or pre_window_hook_status == "java-unavailable":
+        hook = "not_ready"
     elif pre_window_hook_status == "confirmed":
         hook = "confirmed"
-    elif pre_window_hook_status == "java-unavailable":
-        hook = "not_ready"
     else:
         hook = "unobserved"
     layers = list(_FRIDA_DEPENDENT_LAYERS) if hook in ("not_ready", "unobserved") else []
@@ -3391,12 +3638,19 @@ def _frida_readiness_projection(
         "retreated": retreated,
         "subprocess_exited": subprocess_exited,
         "hook_ready_status": None,
+        "failed": failed,
+        "eval_failed": eval_failed,
         "affected_evidence_layers": list(layers),
     }
 
 
-def _finalize_frida_readiness(readiness: dict[str, Any], *, hook_status: str | None) -> dict[str, Any]:
-    """并入收尾已测得的 hook_ready_status。窗口前 ready 但 hook 未确认 → 最终 unobserved（不当 ready）。"""
+def _finalize_frida_readiness(
+    readiness: dict[str, Any],
+    *,
+    hook_status: str | None,
+    bridge_status: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """并入收尾已测得的 hook_ready_status 与 bridge 求值失败状态。"""
     out = dict(readiness)
     out["hook_ready_status"] = hook_status
     pre = out.get("pre_window_status")
@@ -3404,6 +3658,11 @@ def _finalize_frida_readiness(readiness: dict[str, Any], *, hook_status: str | N
         out["status"] = "ready" if hook_status == "confirmed" else "unobserved"
     else:
         out["status"] = pre
+    failed, eval_failed = _extract_bridge_failures(bridge_status if bridge_status is not None else out)
+    out["failed"] = failed
+    out["eval_failed"] = eval_failed
+    if eval_failed and out.get("status") in ("session_alive", "ready", "unobserved"):
+        out["status"] = "not_ready"
     out["affected_evidence_layers"] = (
         list(_FRIDA_DEPENDENT_LAYERS) if out["status"] in ("not_ready", "unobserved") else []
     )
@@ -3789,6 +4048,12 @@ class _EcaptureHandle:
     serial: str | None
     uid: str = ""
     libssl: str = ""
+    cleanup_verified: bool = True
+    cleanup_warnings: list[str] = field(default_factory=list)
+    keylog_status: str = ""
+    bin_path: str = ""
+    cleanup_status: str = ""
+    cleanup_recovery: dict[str, Any] = field(default_factory=dict)
 
 
 def _validate_pass_tag(pass_tag: str) -> str | None:
@@ -3873,56 +4138,534 @@ def _is_valid_arm64_ecapture_bin(path: Path) -> bool:
     return capability_probe.is_valid_arm64_ecapture_bin(path)
 
 
-def _find_or_push_ecapture(serial: str | None) -> str | None:
-    """确认设备为 ARM64 Root 并定位或推送 ``/data/local/tmp/ecapture``。"""
+def _set_ecapture_receipt(
+    receipt: dict[str, Any] | None,
+    reason: str,
+    warning: str = "",
+    *,
+    candidate_uids: tuple[str, ...] = (),
+) -> None:
+    if receipt is None:
+        return
+    receipt["status"] = "declined"
+    receipt["reason"] = reason
+    if warning:
+        receipt["warning"] = warning
+    if candidate_uids:
+        receipt["candidate_uids"] = list(candidate_uids)
+
+
+def _remove_remote_files(paths: list[str], serial: str | None) -> bool:
+    """以 root 删除远端文件并校验全部路径（含悬空符号链接）均已不存在；绝不用 ``; true`` 掩盖失败。"""
+    targets = [p for p in dict.fromkeys(paths) if isinstance(p, str) and p]
+    if not targets:
+        return True
+    quoted = [provision._shq(p) for p in targets]
+    rm_part = " ".join(quoted)
+    checks = " && ".join(f"[ ! -e {q} ] && [ ! -L {q} ]" for q in quoted)
+    cmd = f'[ "$(id -u)" = 0 ] || exit 1; rm -f -- {rm_part} && {checks}'
+    return bool(provision._adb_root_shell(cmd, serial))
+
+
+def _remove_remote_files_best_effort(paths: list[str], serial: str | None) -> list[str]:
+    """尽力删除远端暂存路径并返回未能确认已移除的实际路径（先 root 整批，再逐路 root / shell 回退）。"""
+    targets = [p for p in dict.fromkeys(paths) if isinstance(p, str) and p]
+    if not targets:
+        return []
+    if _remove_remote_files(targets, serial):
+        return []
+    outstanding: list[str] = []
+    for p in targets:
+        if len(targets) > 1 and _remove_remote_files([p], serial):
+            continue
+        q = provision._shq(p)
+        if _adb(["shell", f"rm -f -- {q} && [ ! -e {q} ] && [ ! -L {q} ]"], serial):
+            continue
+        outstanding.append(p)
+    return outstanding
+
+
+def _record_outstanding_staged_paths(
+    receipt: dict[str, Any] | None,
+    outstanding: list[str],
+    *,
+    target_bin: str = "",
+    upload_tmp: str = "",
+) -> None:
+    if not outstanding or receipt is None:
+        return
+    receipt["cleanup_verified"] = False
+    receipt["outstanding_paths"] = list(outstanding)
+    if upload_tmp and upload_tmp in outstanding:
+        receipt["remote_upload"] = upload_tmp
+    if target_bin and target_bin in outstanding:
+        receipt["remote_bin"] = target_bin
+    elif not upload_tmp:
+        receipt["remote_bin"] = outstanding[0]
+
+
+def _stage_ecapture_binary(
+    src_remote: str,
+    target_bin: str,
+    expected_sha: str,
+    serial: str | None,
+    *,
+    remove_src: bool,
+    receipt: dict[str, Any] | None,
+) -> bool:
+    """以 root 将远端文件复制到 root 所属 ``0700`` 独立每轮路径（``set -C`` 防符号链接竞态）并复核 SHA-256。"""
+    q_src = provision._shq(src_remote)
+    q_bin = provision._shq(target_bin)
+    rm_src_part = f" && rm -f -- {q_src} && [ ! -e {q_src} ] && [ ! -L {q_src} ]" if remove_src else ""
+    seal_cmd = (
+        '[ "$(id -u)" = 0 ] || exit 1; '
+        "umask 077; "
+        f"test -f {q_src} && ! test -L {q_src} && "
+        f"rm -f -- {q_bin} && "
+        f"(set -C; cat -- {q_src} > {q_bin}) && "
+        f"chown 0:0 {q_bin} && "
+        f"chmod 0700 {q_bin}"
+        f"{rm_src_part}"
+    )
+
+    def _abort(reason: str, warn: str) -> bool:
+        cleanup_paths = [target_bin, *([src_remote] if remove_src else [])]
+        outstanding = _remove_remote_files_best_effort(cleanup_paths, serial)
+        full_warn = (
+            f"{warn}（清理未验证，残留路径：{', '.join(outstanding)}）"
+            if outstanding
+            else warn
+        )
+        logger.warning("[capture] %s", full_warn)
+        _set_ecapture_receipt(receipt, reason, full_warn)
+        _record_outstanding_staged_paths(
+            receipt, outstanding, target_bin=target_bin, upload_tmp=src_remote if remove_src else "",
+        )
+        return False
+
+    if not provision._adb_root_shell(seal_cmd, serial):
+        return _abort(
+            "stage_failed",
+            f"eCapture：以 root 封装每轮二进制 {target_bin}（chown 0:0 / chmod 0700）失败，已保留既有远端文件并拒绝执行",
+        )
+    if not provision._adb_root_shell(capability_probe.ecapture_remote_sha256_cmd(expected_sha, target_bin), serial):
+        return _abort(
+            "remote_sha256_mismatch",
+            f"eCapture：每轮二进制 {target_bin} 的 sha256sum 校验失败或不匹配，已清理并拒绝以 root 执行",
+        )
+    return True
+
+
+def _find_or_push_ecapture(
+    serial: str | None,
+    *,
+    receipt: dict[str, Any] | None = None,
+    remote_bin: str | None = None,
+) -> str | None:
+    """确认设备为 ARM64 Root 并将可信 eCapture 二进制封装到独立的每轮 root-only ``0700`` 路径。
+
+    优先级 1：``FXAPK_ECAPTURE_BIN`` 经临时上传路径由 root 复制为新 inode（``0700``）并校验 SHA-256，
+    绝不修改或覆盖共享的 ``/data/local/tmp/ecapture``。
+    优先级 2：未设 ``FXAPK_ECAPTURE_BIN`` 时，校验既有 ``/data/local/tmp/ecapture`` 匹配
+    ``FXAPK_ECAPTURE_SHA256`` 后，由 root 复制到每轮 ``0700`` 路径并再次校验 SHA-256。
+    """
+    target_bin = remote_bin if remote_bin is not None else f"/data/local/tmp/fxapk_ecap_bin_default_{uuid.uuid4().hex[:16]}"
+    if (
+        not isinstance(target_bin, str)
+        or not capability_probe._SAFE_REMOTE_PATH_RE.fullmatch(target_bin)
+        or ".." in target_bin.split("/")
+        or target_bin == _ECAPTURE_REMOTE
+    ):
+        logger.warning("[capture] eCapture：非法每轮二进制路径 %r，拒绝执行", target_bin)
+        _set_ecapture_receipt(receipt, "invalid_remote_bin")
+        return None
+    created_paths: list[str] = []
+    upload_path = ""
     try:
         abi = (provision.device_abi(serial) or "").strip().lower()
-        if abi not in _ECAPTURE_ARM64_ABIS:
+        if not capability_probe.is_arm64_abi(abi):
             logger.debug("[capture] eCapture：设备 ABI=%r 非 ARM64，跳过", abi)
+            _set_ecapture_receipt(receipt, "abi_unsupported")
             return None
-        if provision._adb_root_shell(capability_probe.ECAPTURE_REMOTE_CHECK_CMD, serial):
-            return _ECAPTURE_REMOTE
-        src = (os.environ.get(_ECAPTURE_ENV) or "").strip()
-        if not src:
-            return None
-        src_path = Path(src)
-        if not _is_valid_arm64_ecapture_bin(src_path):
-            logger.warning("[capture] eCapture：%s 不是有效的 ARM64 ELF 二进制，拒绝推送", src)
-            return None
-        if not _adb(["push", str(src_path), _ECAPTURE_REMOTE], serial):
-            logger.warning("[capture] eCapture：adb push 失败")
-            return None
-        if not provision._adb_root_shell(f"chmod 755 {provision._shq(_ECAPTURE_REMOTE)}", serial):
-            logger.warning("[capture] eCapture：chmod 755 失败（无 root？）")
-            return None
-        logger.info("[capture] eCapture：已推送 ARM64 二进制 → %s", _ECAPTURE_REMOTE)
-        return _ECAPTURE_REMOTE
+        id_status, detail = capability_probe.ecapture_identity_status(serial)
+        if id_status == "remote_verified":
+            pinned_sha = detail
+            created_paths.append(target_bin)
+            if not _stage_ecapture_binary(
+                _ECAPTURE_REMOTE, target_bin, pinned_sha, serial, remove_src=False, receipt=receipt,
+            ):
+                created_paths.clear()
+                return None
+            if receipt is not None:
+                receipt["verified_sha256"] = pinned_sha
+                receipt["remote_bin"] = target_bin
+            logger.info("[capture] eCapture：已将预置二进制封装并校验至每轮路径 → %s", target_bin)
+            return target_bin
+        if id_status == "host_ready":
+            if not provision._adb_root_shell('[ "$(id -u)" = 0 ]', serial):
+                warn = "eCapture：目标设备未确认 root 权限（id -u != 0），跳过上传主机二进制"
+                logger.warning("[capture] %s", warn)
+                _set_ecapture_receipt(receipt, "root_required", warn)
+                return None
+            host_sha = detail
+            src_path = Path((os.environ.get(_ECAPTURE_ENV) or "").strip())
+            upload_tmp = f"{target_bin}.upload"
+            upload_path = upload_tmp
+            created_paths.append(upload_tmp)
+            if not _adb(["push", str(src_path), upload_tmp], serial):
+                outstanding = _remove_remote_files_best_effort([upload_tmp], serial)
+                created_paths.clear()
+                warn = "eCapture：adb push 主机二进制至暂存路径失败，已保留既有远端文件并拒绝执行"
+                if outstanding:
+                    warn = f"{warn}（清理未验证，残留路径：{', '.join(outstanding)}）"
+                logger.warning("[capture] %s", warn)
+                _set_ecapture_receipt(receipt, "push_failed", warn)
+                _record_outstanding_staged_paths(receipt, outstanding, target_bin=target_bin, upload_tmp=upload_tmp)
+                return None
+            created_paths.append(target_bin)
+            if not _stage_ecapture_binary(
+                upload_tmp, target_bin, host_sha, serial, remove_src=True, receipt=receipt,
+            ):
+                created_paths.clear()
+                return None
+            if receipt is not None:
+                receipt["verified_sha256"] = host_sha
+                receipt["remote_bin"] = target_bin
+            logger.info("[capture] eCapture：已推送封装并校验 SHA-256 → %s", target_bin)
+            return target_bin
+        warnings_by_status = {
+            "invalid_ecapture_sha256": (
+                f"eCapture：{_ECAPTURE_SHA256_ENV} 非合法 64 位十六进制 SHA-256，拒绝以 root 执行"
+            ),
+            "invalid_host_binary": (
+                f"eCapture：{_ECAPTURE_ENV}（{detail}）不是有效的 ARM64 ELF 二进制，拒绝回退执行未校验远端文件"
+            ),
+            "host_binary_sha256_mismatch": (
+                f"eCapture：主机 {_ECAPTURE_ENV} 的 SHA-256 与 {_ECAPTURE_SHA256_ENV} 不一致，拒绝以 root 执行"
+            ),
+            "unverified_binary": (
+                f"eCapture：检测到未校验的 {_ECAPTURE_REMOTE}，拒绝以 root 执行；"
+                f"请设置 {_ECAPTURE_ENV}（自动推送并校验 SHA-256）或 {_ECAPTURE_SHA256_ENV}（64 位十六进制）"
+            ),
+        }
+        warn_msg = warnings_by_status.get(id_status, "")
+        if warn_msg:
+            logger.warning("[capture] %s", warn_msg)
+        _set_ecapture_receipt(receipt, id_status, warn_msg)
+        return None
     except Exception:
-        logger.exception("[capture] eCapture：定位/推送设备侧二进制异常（降级）")
+        logger.exception("[capture] eCapture：定位/封装设备侧二进制异常（降级）")
+        outstanding: list[str] = []
+        if created_paths:
+            try:
+                outstanding = _remove_remote_files_best_effort(created_paths, serial)
+            except Exception:  # noqa: BLE001 - best-effort staged cleanup
+                logger.debug("[capture] eCapture：清理每轮暂存二进制失败（按未验证处理）", exc_info=True)
+                outstanding = list(created_paths)
+        warn = (
+            f"eCapture：封装每轮二进制异常且清理未验证，请核查远端路径：{', '.join(outstanding)}"
+            if outstanding
+            else ""
+        )
+        _set_ecapture_receipt(receipt, "binary_probe_error", warn)
+        _record_outstanding_staged_paths(receipt, outstanding, target_bin=target_bin, upload_tmp=upload_path)
         return None
 
 
+def _ecapture_owner_guard(q_pcap: str) -> str:
+    """POSIX 守卫：仅当 ``/proc/$pid/cmdline`` 包含本轮唯一 ``remote_pcapng`` 时返回真。"""
+    return (
+        "[ -r /proc/$pid/cmdline ] "
+        f"&& tr '\\0' ' ' < /proc/$pid/cmdline 2>/dev/null | grep -F -- {q_pcap} >/dev/null 2>&1"
+    )
+
+
+def _ecapture_signal_cmd(q_pid: str, q_pcap: str, *, escalate: bool = False) -> str:
+    """构造带 cmdline 归属校验的 eCapture 信号命令（绝不执行全局 pkill；末尾 `; true` 避免干净退出重试 su）。"""
+    guard = _ecapture_owner_guard(q_pcap)
+    if escalate:
+        body = (
+            '_owned && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null; '
+            'sleep 0.3; '
+            '_owned && kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null; '
+            'sleep 0.2'
+        )
+    else:
+        body = '_owned && kill -INT "$pid" 2>/dev/null'
+    return (
+        '[ "$(id -u)" = 0 ] || exit 1; '
+        f'_owned() {{ {guard}; }}; '
+        f'pid=$(cat {q_pid} 2>/dev/null); '
+        'case "$pid" in ""|*[!0-9]*) pid="" ;; esac; '
+        f'if [ -n "$pid" ]; then {body}; fi; true'
+    )
+
+
+def _probe_ecapture_pid_owner(q_pid: str, q_pcap: str, serial: str | None) -> str:
+    """探测 pidfile 对应进程是否仍属本轮 eCapture → owned / exited / missing / mismatched / unknown。"""
+    guard = _ecapture_owner_guard(q_pcap)
+    cmd = (
+        '[ "$(id -u)" = 0 ] || exit 1; '
+        f'pid=$(cat {q_pid} 2>/dev/null); '
+        'case "$pid" in ""|*[!0-9]*) echo FXAPK_ECAP=missing; exit 0 ;; esac; '
+        'if [ ! -e "/proc/$pid" ]; then echo FXAPK_ECAP=exited; '
+        f'elif {guard}; then echo FXAPK_ECAP=owned; '
+        'else echo FXAPK_ECAP=mismatched; fi; true'
+    )
+    out = _adb_root_capture(cmd, serial)
+    if not out:
+        return "unknown"
+    for line in out.splitlines():
+        token = line.strip()
+        if token.startswith("FXAPK_ECAP="):
+            state = token.split("=", 1)[1].strip()
+            if state in ("owned", "exited", "missing", "mismatched"):
+                return state
+    return "unknown"
+
+
 def _cleanup_ecapture_remote(
-    remote_pid: str, remote_pcapng: str, serial: str | None, *, remove_pcap: bool = True,
-) -> None:
-    """最佳努力结束可能残留的设备侧 eCapture 进程并清理 pidfile（及可选 pcapng）。"""
+    remote_pid: str,
+    remote_pcapng: str,
+    serial: str | None,
+    *,
+    remove_pcap: bool = True,
+    remote_bin: str = "",
+) -> bool:
+    """结束本轮拥有的设备侧 eCapture 进程（逐次校验 cmdline），仅在复核已退出后以 root 校验删除全部产物。"""
     try:
         q_pid = provision._shq(remote_pid)
         q_pcap = provision._shq(remote_pcapng)
-        rm_targets = f"{q_pid} {q_pcap}" if remove_pcap else q_pid
+        guard = _ecapture_owner_guard(q_pcap)
         cleanup_cmd = (
             '[ "$(id -u)" = 0 ] || exit 1; '
+            f'_owned() {{ {guard}; }}; '
             f'pid=$(cat {q_pid} 2>/dev/null); '
+            'case "$pid" in ""|*[!0-9]*) pid="" ;; esac; '
             'if [ -n "$pid" ]; then '
-            'kill -INT "$pid" 2>/dev/null; sleep 0.2; '
-            'kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null; sleep 0.2; '
-            'kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null; '
-            'fi; '
-            f"rm -f {rm_targets}"
+            '_owned && kill -INT "$pid" 2>/dev/null; sleep 0.2; '
+            '_owned && kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null; sleep 0.2; '
+            '_owned && kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null; sleep 0.2; '
+            'fi; true'
         )
-        provision._adb_root_shell(cleanup_cmd, serial)
+        sig_ok = provision._adb_root_shell(cleanup_cmd, serial)
+        post_state = _probe_ecapture_pid_owner(q_pid, q_pcap, serial)
+        if sig_ok and post_state == "exited":
+            rm_targets = [
+                remote_pid,
+                *([remote_pcapng] if remove_pcap else []),
+                *([remote_bin] if remote_bin else []),
+            ]
+            if _remove_remote_files(rm_targets, serial):
+                return True
+            logger.warning(
+                "[capture] eCapture：进程已退出但 root 删除远端文件未确认成功，保留路径供排查：%s",
+                ", ".join(rm_targets),
+            )
+            return False
+        logger.warning(
+            "[capture] eCapture：远端清理未验证（sig_ok=%s，post_state=%s），保留 %s 供排查恢复",
+            sig_ok, post_state, remote_pid,
+        )
+        return False
     except Exception:  # noqa: BLE001 - best-effort cleanup
-        logger.debug("[capture] eCapture：远端清理异常（忽略）", exc_info=True)
+        logger.debug("[capture] eCapture：远端清理异常（按未验证处理）", exc_info=True)
+        return False
+
+
+def _record_ecapture_stop_warnings(
+    handle: _EcaptureHandle, playbook: list[str], warnings: list[str]
+) -> None:
+    for msg in handle.cleanup_warnings:
+        playbook.append(msg)
+        warnings.append(msg)
+
+
+def _attach_ecapture_signals(
+    capture_signals: dict[str, Any],
+    ecapture_handle: _EcaptureHandle | None,
+    ecapture_receipt: Mapping[str, Any],
+    *,
+    parse_status: str = "absent",
+) -> None:
+    if ecapture_handle is not None:
+        if ecapture_handle.libssl:
+            capture_signals["ecapture_libssl"] = ecapture_handle.libssl
+        capture_signals["ecapture_cleanup"] = (
+            "verified" if ecapture_handle.cleanup_verified else (ecapture_handle.cleanup_status or "unverified")
+        )
+        if not ecapture_handle.cleanup_verified:
+            if ecapture_handle.cleanup_recovery:
+                capture_signals["ecapture_cleanup_recovery"] = dict(ecapture_handle.cleanup_recovery)
+            else:
+                recovery: dict[str, Any] = {
+                    "pid_path": ecapture_handle.pid_path,
+                    "remote_pcapng": ecapture_handle.remote_pcapng,
+                }
+                if ecapture_handle.bin_path:
+                    recovery["remote_bin"] = ecapture_handle.bin_path
+                capture_signals["ecapture_cleanup_recovery"] = recovery
+        if ecapture_handle.keylog_status and ecapture_handle.keylog_status != "ok":
+            capture_signals["ecapture_keylog_status"] = ecapture_handle.keylog_status
+    elif ecapture_receipt.get("reason"):
+        capture_signals["ecapture_skip_reason"] = str(ecapture_receipt["reason"])
+        cands = ecapture_receipt.get("candidate_uids")
+        if isinstance(cands, list) and cands:
+            capture_signals["ecapture_candidate_uids"] = list(cands)
+        if ecapture_receipt.get("cleanup_verified") is False:
+            capture_signals["ecapture_cleanup"] = "unverified"
+            recovery_r: dict[str, Any] = {
+                "pid_path": str(ecapture_receipt.get("pid_path") or ""),
+                "remote_pcapng": str(ecapture_receipt.get("remote_pcapng") or ""),
+            }
+            if ecapture_receipt.get("remote_bin"):
+                recovery_r["remote_bin"] = str(ecapture_receipt["remote_bin"])
+            if ecapture_receipt.get("remote_upload"):
+                recovery_r["remote_upload"] = str(ecapture_receipt["remote_upload"])
+            out_paths = ecapture_receipt.get("outstanding_paths")
+            if isinstance(out_paths, list) and out_paths:
+                recovery_r["outstanding_paths"] = [str(p) for p in out_paths if p]
+            capture_signals["ecapture_cleanup_recovery"] = recovery_r
+    if ecapture_handle is not None or parse_status != "absent":
+        capture_signals["ecapture_parse_status"] = parse_status
+
+
+_CRED_OVERLAP_TOL_SEC = 1.0
+
+
+def _summary_time_window(summary: Any) -> tuple[float, float] | None:
+    """提取 PcapSummary 内所有有效流的 [min_ts, max_ts] 覆盖区间；无有效时间戳返回 None。"""
+    if summary is None:
+        return None
+    low: float | None = None
+    high: float | None = None
+    for flow in getattr(summary, "flows", []) or ():
+        for ts in (getattr(flow, "first_ts", 0.0), getattr(flow, "last_ts", 0.0)):
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts) and ts > 0:
+                val = float(ts)
+                low = val if low is None or val < low else low
+                high = val if high is None or val > high else high
+    return (low, high) if low is not None and high is not None else None
+
+
+def _shared_window(
+    a: tuple[float, float] | None, b: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """返回两个已知捕获时间窗的交集 ``(lo, hi)``；任一未知、倒置或不相交时返回 None。"""
+    if a is None or b is None or a[0] > a[1] or b[0] > b[1]:
+        return None
+    lo = max(a[0], b[0])
+    hi = min(a[1], b[1])
+    return (lo, hi) if lo <= hi else None
+
+
+def _extract_cred_correlation(raw_cred: Any) -> tuple[float, str, str, int, str, int] | None:
+    """提取凭据行的包级关联六元组 ``(epoch, transport, src_ip, src_port, dst_ip, dst_port)``；任一缺失返回 None。"""
+    if not isinstance(raw_cred, Mapping):
+        return None
+    meta = raw_cred.get("_capture_meta")
+    if not isinstance(meta, Mapping):
+        return None
+    epoch = meta.get("epoch")
+    transport = meta.get("transport")
+    src_ip = meta.get("src_ip")
+    dst_ip = meta.get("dst_ip")
+    src_port = meta.get("src_port")
+    dst_port = meta.get("dst_port")
+    if not (
+        isinstance(epoch, (int, float))
+        and not isinstance(epoch, bool)
+        and math.isfinite(epoch)
+        and epoch > 0
+        and transport in ("tcp", "udp")
+        and isinstance(src_ip, str)
+        and src_ip
+        and isinstance(dst_ip, str)
+        and dst_ip
+        and type(src_port) is int
+        and 0 < src_port <= 65535
+        and type(dst_port) is int
+        and 0 < dst_port <= 65535
+    ):
+        return None
+    return (float(epoch), str(transport), src_ip, src_port, dst_ip, dst_port)
+
+
+def _collect_decrypted_credentials(
+    cand_pcap: Path,
+    keylog: Path,
+    credential_events: list[dict[str, Any]],
+    committed_obs: dict[str, list[tuple[float, tuple[float, float] | None]]],
+    tshark_mod: Any,
+    *,
+    file_window: tuple[float, float] | None = None,
+) -> int:
+    """抽取解密凭据，仅在两文件均具已知捕获窗口且双方观测均落入共享交集窗口、时间与连接匹配时跨文件去重（保留单文件内重复请求）。"""
+    added = 0
+    consumed: dict[str, set[int]] = {}
+    file_new_obs: list[tuple[str, float]] = []
+    for raw_cred in tshark_mod.extract_decrypted_credentials(str(cand_pcap), str(keylog)):
+        ev = cryptohook.normalize_credential_event(raw_cred)
+        if not ev:
+            continue
+        raw_hdrs = raw_cred.get("headers") if isinstance(raw_cred, Mapping) else None
+        norm_hdrs = (
+            sorted((str(k).lower(), str(v)) for k, v in raw_hdrs.items())
+            if isinstance(raw_hdrs, Mapping)
+            else []
+        )
+        key_payload = json.dumps(
+            {
+                "s": str(ev.get("source") or ""),
+                "m": str(raw_cred.get("method") or "").upper() if isinstance(raw_cred, Mapping) else "",
+                "u": str(raw_cred.get("url") or "") if isinstance(raw_cred, Mapping) else "",
+                "h": norm_hdrs,
+                "b": str(raw_cred.get("body") or "") if isinstance(raw_cred, Mapping) else "",
+            },
+            sort_keys=True,
+            ensure_ascii=True,
+        ).encode("utf-8", "replace")
+        row_key = hashlib.sha256(key_payload).hexdigest()
+        corr = _extract_cred_correlation(raw_cred)
+        if corr is not None:
+            epoch, transport, src_ip, src_port, dst_ip, dst_port = corr
+            corr_key = f"{row_key}|{transport}|{src_ip}|{src_port}|{dst_ip}|{dst_port}"
+            prev_list = committed_obs.get(corr_key, ())
+            used = consumed.setdefault(corr_key, set())
+            best_idx: int | None = None
+            best_diff = _CRED_OVERLAP_TOL_SEC + 1.0
+            for idx, (prev_epoch, prev_win) in enumerate(prev_list):
+                if idx in used:
+                    continue
+                shared = _shared_window(prev_win, file_window)
+                if shared is None:
+                    continue
+                if not (shared[0] <= prev_epoch <= shared[1] and shared[0] <= epoch <= shared[1]):
+                    continue
+                diff = abs(epoch - prev_epoch)
+                if diff <= _CRED_OVERLAP_TOL_SEC and diff < best_diff:
+                    best_diff = diff
+                    best_idx = idx
+            if best_idx is not None:
+                used.add(best_idx)
+                continue
+            file_new_obs.append((corr_key, epoch))
+        credential_events.append(ev)
+        added += 1
+    for corr_key, epoch in file_new_obs:
+        committed_obs.setdefault(corr_key, []).append((epoch, file_window))
+    return added
+
+
+_ECAPTURE_ALWAYS_WARN_REASONS = frozenset({
+    "unverified_binary",
+    "invalid_host_binary",
+    "invalid_ecapture_sha256",
+    "host_binary_sha256_mismatch",
+    "remote_sha256_mismatch",
+    "target_uid_unresolved",
+    "target_uid_ambiguous",
+})
 
 
 def _maybe_start_ecapture(
@@ -3935,55 +4678,813 @@ def _maybe_start_ecapture(
     tls_backend: str,
     playbook: list[str],
     warnings: list[str],
+    receipt: dict[str, Any] | None = None,
 ) -> _EcaptureHandle | None:
     """按需启动 eCapture 并记入 playbook/warnings（拆出 _capture 降复杂度）。"""
+    local_receipt: dict[str, Any] = receipt if receipt is not None else {}
+    if not isinstance(serial, str) or not serial.strip():
+        warn = "eCapture：无法唯一解析目标设备 serial，拒绝启动以避免误操作其它设备"
+        logger.warning("[capture] %s", warn)
+        _set_ecapture_receipt(local_receipt, "serial_unresolved", warn)
+        if tls_backend == "ecapture":
+            playbook.append(warn)
+            warnings.append(warn)
+        return None
     handle = _start_ecapture(
-        package, out_path, serial, pass_tag=pass_tag, observed_pid=observed_pid,
+        package, out_path, serial, pass_tag=pass_tag, observed_pid=observed_pid, receipt=local_receipt,
     )
     if handle is not None:
         lib_note = f"，libssl={handle.libssl}" if handle.libssl else ""
         playbook.append(
-            f"eCapture 内核零注入 TLS/QUIC 捕获已启动（uid={handle.uid or 'all'}{lib_note}）"
+            f"eCapture 内核零注入 TLS/QUIC 捕获已启动（uid={handle.uid}{lib_note}）"
         )
         logger.info("[capture] eCapture 内核级零注入 TLS/QUIC 捕获已启动")
+        return handle
+    reason = str(local_receipt.get("reason") or "")
+    detail_warn = str(local_receipt.get("warning") or "")
+    if detail_warn and (
+        tls_backend == "ecapture"
+        or reason in _ECAPTURE_ALWAYS_WARN_REASONS
+        or local_receipt.get("cleanup_verified") is False
+    ):
+        playbook.append(detail_warn)
+        warnings.append(detail_warn)
     elif tls_backend == "ecapture":
         warn = (
-            "eCapture 后端不可用（需 ARM64 Root 设备且部署 /data/local/tmp/ecapture 或设置 FXAPK_ECAPTURE_BIN），"
+            f"eCapture 后端不可用（需 ARM64 Root 设备并设 {_ECAPTURE_ENV}，"
+            f"或部署 {_ECAPTURE_REMOTE} 并设 {_ECAPTURE_SHA256_ENV}），"
             "本轮无内核 TLS 解密密钥，降级依赖 floor pcap"
         )
         logger.warning("[capture] %s", warn)
         playbook.append(warn)
         warnings.append(warn)
-    return handle
+    return None
+
+
+def _flow_ts_interval(flow: Any) -> tuple[float, float] | None:
+    """提取单条 Flow 的有效 ``[first_ts, last_ts]`` 有限正时间区间；缺失返回 None。"""
+    vals: list[float] = []
+    for raw in (getattr(flow, "first_ts", 0.0), getattr(flow, "last_ts", 0.0)):
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0:
+            vals.append(float(raw))
+    return (min(vals), max(vals)) if vals else None
+
+
+def _merge_pcap_summaries(floor_summary: Any, ec_summary: Any) -> Any:
+    """合并 floor 与 eCapture 摘要：保留 eCapture 独占流，仅当同五元组 ``[first_ts, last_ts]`` 重叠时去重合并。
+
+    在返回的 ``PcapSummary`` 上挂接 ``_fxapk_source_summaries``，使双向归因校验严格在**单文件内**独立执行，
+    绝不把 floor 的出站与 eCapture 的入站跨文件拼接，也不把不重叠的端口复用拓宽为单一区间。
+    """
+    if ec_summary is None:
+        return floor_summary
+    if floor_summary is None:
+        return ec_summary
+    merged_flows: list[Any] = []
+    floor_by_key: dict[tuple[str, str, int, str, int], list[Any]] = {}
+    for flow in getattr(floor_summary, "flows", []) or ():
+        copied = copy.deepcopy(flow)
+        merged_flows.append(copied)
+        key = (flow.proto, flow.src_ip, flow.src_port, flow.dst_ip, flow.dst_port)
+        floor_by_key.setdefault(key, []).append(copied)
+    set_fields = (
+        "sni", "ja3", "ja4", "ja4s", "ja4x", "flags",
+        "quic_versions", "quic_dcids", "quic_scids", "alpn",
+    )
+    for ef in getattr(ec_summary, "flows", []) or ():
+        key = (ef.proto, ef.src_ip, ef.src_port, ef.dst_ip, ef.dst_port)
+        ef_win = _flow_ts_interval(ef)
+        hit = None
+        if ef_win is not None:
+            for cand in floor_by_key.get(key, ()):
+                c_win = _flow_ts_interval(cand)
+                if c_win is not None and c_win[0] <= ef_win[1] and ef_win[0] <= c_win[1]:
+                    hit = cand
+                    break
+        if hit is None:
+            merged_flows.append(copy.deepcopy(ef))
+            continue
+        hit.packets = max(int(hit.packets), int(ef.packets))
+        hit.bytes_ = max(int(hit.bytes_), int(ef.bytes_))
+        hit.payload_bytes = max(int(hit.payload_bytes), int(ef.payload_bytes))
+        if ef.first_ts and (not hit.first_ts or ef.first_ts < hit.first_ts):
+            hit.first_ts = ef.first_ts
+        if ef.last_ts > hit.last_ts:
+            hit.last_ts = ef.last_ts
+        for fname in set_fields:
+            getattr(hit, fname).update(getattr(ef, fname))
+    dns_queries: set[str] = {
+        *(str(q) for q in (getattr(floor_summary, "dns_queries", None) or ())),
+        *(str(q) for q in (getattr(ec_summary, "dns_queries", None) or ())),
+    }
+    dns_records: list[Any] = []
+    seen_dns: set[tuple[str, int, int, int]] = set()
+    for rec in (*(getattr(floor_summary, "dns_records", []) or ()), *(getattr(ec_summary, "dns_records", []) or ())):
+        dkey = (str(rec.qname), int(rec.qtype), int(rec.rcode), int(getattr(rec, "txid", 0)))
+        if dkey not in seen_dns:
+            seen_dns.add(dkey)
+            dns_records.append(copy.deepcopy(rec))
+    f_status = str(getattr(floor_summary, "parse_status", "ok") or "ok")
+    merged = pcap_ingest.PcapSummary(
+        flows=merged_flows,
+        dns_queries=dns_queries,
+        dns_records=dns_records,
+        # 保留 floor 自身的解析状态，绝不用 eCapture 解析失败覆写成功的 floor_parse_status。
+        parse_status=f_status,
+        error=getattr(floor_summary, "error", None),
+    )
+    sources: list[Any] = []
+    for src in (floor_summary, ec_summary):
+        nested = getattr(src, "_fxapk_source_summaries", None)
+        if isinstance(nested, tuple) and nested:
+            sources.extend(nested)
+        else:
+            sources.append(src)
+    setattr(merged, "_fxapk_source_summaries", tuple(sources))
+    return merged
+
+
+def _as_nonneg_int(value: object) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _canon_local_ip(raw: object) -> str:
+    """规范化本地 IP（剥除 %zone、将 IPv4-mapped IPv6 还原为 IPv4）；无效返回空串。"""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.split("%", 1)[0].strip()
+    if not text:
+        return ""
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return ""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
+def _is_conn_target_confirmed(
+    proto: str,
+    lip: str,
+    rip: str,
+    rport: int,
+    lport: int,
+    ft: float,
+    lt: float,
+    snapshot_table: Any,
+) -> bool:
+    """校验单条 ``(proto, lip, lport, rip, rport, [ft, lt])`` 具备非冲突且本地 IP 精确匹配的端口级目标 UID 确证。"""
+    flow_lip = _canon_local_ip(lip)
+    if not flow_lip or flow_lip in ("0.0.0.0", "::"):
+        return False
+    fam = socket_attr._proto_family(proto)
+    entries = snapshot_table.by_conn.get((fam, lport, rip, rport))
+    if not entries or not snapshot_table.by_remote.get((rip, rport)):
+        return False
+    targets = snapshot_table.all_target_uids()
+    if not targets:
+        return False
+    conn = socket_attr.PcapConn(lport, ft, lt)
+    matched_uid: int | None = None
+    lip_ok = False
+    for entry in entries:
+        if socket_attr.is_orphan_record(entry):
+            continue
+        if socket_attr._ts_known_conflict(entry, conn, socket_attr._TIME_TOLERANCE):
+            continue
+        if matched_uid is None:
+            matched_uid = entry.uid
+        elif entry.uid != matched_uid:
+            return False
+        if entry.uid in targets and _canon_local_ip(getattr(entry, "local_ip", "")) == flow_lip:
+            lip_ok = True
+    return matched_uid is not None and matched_uid in targets and lip_ok
+
+
+def _attr_record_rank(rec: Mapping[str, Any]) -> tuple[int, int, float]:
+    is_target = rec.get("is_target_app")
+    target_rank = 2 if is_target is True else (1 if is_target is False else 0)
+    level = str(rec.get("attribution") or "")
+    level_rank = {"confirmed": 3, "probable": 2}.get(level, 0 if level in ("ambiguous", "unattributed") else 1)
+    raw_score = rec.get("score")
+    score = float(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else 0.0
+    return (target_rank, level_rank, score)
+
+
+def _merge_per_source_attributions(
+    source_attrs: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """按 carrier 合并逐文件独立归因：任一文件独立判 ``is_target_app=True`` 即胜出（confirmed 优先于 probable）。"""
+    merged: dict[str, dict[str, Any]] = {}
+    candidate_flag: set[str] = set()
+    for attr in source_attrs:
+        for carrier, rec in attr.items():
+            if not isinstance(rec, Mapping):
+                continue
+            if rec.get("target_uid_among_candidates") is True:
+                candidate_flag.add(carrier)
+            prev = merged.get(carrier)
+            if prev is None or _attr_record_rank(rec) > _attr_record_rank(prev):
+                merged[carrier] = dict(rec)
+    for carrier in candidate_flag:
+        if carrier in merged and merged[carrier].get("is_target_app") is not True:
+            merged[carrier]["target_uid_among_candidates"] = True
+    return merged
+
+
+def _attribute_pcap_sources(
+    labeled_sources: Sequence[tuple[str, Any]],
+    snapshot_table: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """对每份 PCAP 摘要分别调用 ``remote_endpoints`` 与 ``attribute_remote_endpoints``，绝不跨文件拉宽时间窗。"""
+    per_source: dict[str, dict[str, Any]] = {}
+    for label, src_summary in labeled_sources:
+        if src_summary is None:
+            continue
+        remotes = pcap_ingest.remote_endpoints(src_summary)
+        per_source[label] = socket_attr.attribute_remote_endpoints(remotes, snapshot_table)
+    return _merge_per_source_attributions(list(per_source.values())), per_source
+
+
+def _flow_payload_epochs(flow: Any) -> list[tuple[int, float, float]]:
+    """提取单条 ``Flow`` 的纯载荷 ``(conn_gen, first_ts, last_ts)`` 列表；仅对无载荷时间戳的合成测试 Flow 回退。"""
+    raw_epochs = getattr(flow, "payload_epochs", None)
+    if isinstance(raw_epochs, list) and raw_epochs:
+        return [(int(g), float(eft), float(elt)) for g, eft, elt in raw_epochs]
+    p_ft = float(getattr(flow, "payload_first_ts", 0.0) or 0.0)
+    p_lt = float(getattr(flow, "payload_last_ts", 0.0) or 0.0)
+    if p_ft > 0.0 or p_lt > 0.0:
+        return [(0, p_ft, p_lt)]
+    if bool(getattr(flow, "epochs_overflow", False)):
+        return []
+    return [(0, float(getattr(flow, "first_ts", 0.0) or 0.0), float(getattr(flow, "last_ts", 0.0) or 0.0))]
+
+
+def _count_same_conn_target_bidirectional(
+    summary: Any,
+    pcap_app_attr: Mapping[str, Any],
+    *,
+    snapshot_table: Any = None,
+    source_summaries: tuple[Any, ...] | None = None,
+    labeled_sources: Sequence[tuple[str, Any]] | None = None,
+    source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+) -> int | None:
+    """统计存在**单文件内同一五元组、同一连接代次（conn_gen）**纯载荷双向交互且具备目标归因的业务端点数。"""
+    if labeled_sources is not None:
+        pairs = tuple((label, s) for label, s in labeled_sources if s is not None)
+    elif source_summaries is not None:
+        pairs = tuple(("", s) for s in source_summaries if s is not None)
+    else:
+        nested = getattr(summary, "_fxapk_source_summaries", None)
+        raw_list = nested if isinstance(nested, tuple) and nested else (summary,)
+        pairs = tuple(("", s) for s in raw_list if s is not None)
+    saw_valid_flows = False
+    verified_eps: set[str] = set()
+    for label, src_summary in pairs:
+        flows = getattr(src_summary, "flows", None)
+        if not isinstance(flows, list):
+            return None
+        if flows and not all(hasattr(f, "src_ip") and hasattr(f, "dst_ip") and hasattr(f, "payload_bytes") for f in flows):
+            return None
+        if flows:
+            saw_valid_flows = True
+        src_attr = source_attrs[label] if (source_attrs is not None and label in source_attrs) else pcap_app_attr
+        # conn_key = (proto, local_ip, local_port, remote_ip, remote_port) -> ({gen: out_wins}, {gen: in_wins})
+        conns: dict[
+            tuple[str, str, int, str, int],
+            tuple[dict[int, list[tuple[float, float]]], dict[int, list[tuple[float, float]]]],
+        ] = {}
+        for f in flows:
+            dst_pub = pcap_ingest._ip_public(f.dst_ip)
+            src_pub = pcap_ingest._ip_public(f.src_ip)
+            if dst_pub and not src_pub:
+                remote_is_dst = True
+            elif src_pub and not dst_pub:
+                remote_is_dst = False
+            elif dst_pub and src_pub:
+                flags = getattr(f, "flags", ()) or ()
+                if "syn" in flags and "synack" not in flags:
+                    remote_is_dst = True
+                elif "synack" in flags:
+                    remote_is_dst = False
+                else:
+                    remote_is_dst = int(f.dst_port) <= int(f.src_port)
+            else:
+                continue
+            pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
+            if pbytes <= 0:
+                continue
+            if remote_is_dst:
+                local_ip, local_port, remote_ip, remote_port = str(f.src_ip), int(f.src_port), str(f.dst_ip), int(f.dst_port)
+            else:
+                local_ip, local_port, remote_ip, remote_port = str(f.dst_ip), int(f.dst_port), str(f.src_ip), int(f.src_port)
+            if pcap_ingest.is_known_intercept_ip(remote_ip) or pcap_ingest.is_infrastructure_endpoint(remote_ip, remote_port):
+                continue
+            epochs = _flow_payload_epochs(f)
+            if not epochs:
+                continue
+            proto = str(f.proto)
+            canon_lip = _canon_local_ip(local_ip) or local_ip
+            ckey = (proto, canon_lip, local_port, remote_ip, remote_port)
+            bucket = conns.get(ckey)
+            if bucket is None:
+                bucket = ({}, {})
+                conns[ckey] = bucket
+            side = bucket[0 if remote_is_dst else 1]
+            for gen, p_ft, p_lt in epochs:
+                side.setdefault(gen, []).append((p_ft, p_lt))
+        for (proto, lip, lport, rip, rport), (out_by_gen, in_by_gen) in conns.items():
+            shared_gens = sorted(set(out_by_gen) & set(in_by_gen))
+            if not shared_gens:
+                continue
+            ep_key = f"{proto}/{rip}:{rport}"
+            if ep_key in verified_eps:
+                continue
+            ep_attr = src_attr.get(ep_key)
+            if not (isinstance(ep_attr, dict) and ep_attr.get("is_target_app") is True):
+                continue
+            if snapshot_table is None:
+                verified_eps.add(ep_key)
+                continue
+            # 要求同一 conn_gen 内的出站与入站纯载荷时间窗各自具备非冲突的本地 IP+端口级 confirmed 目标匹配，
+            # 绝不放行控制包拉宽的时间窗、跨连接代次复用、probable 回退或多宿主不同本地 IP。
+            if any(
+                any(_is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in out_by_gen[gen])
+                and any(_is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in in_by_gen[gen])
+                for gen in shared_gens
+            ):
+                verified_eps.add(ep_key)
+    return len(verified_eps) if saw_valid_flows else None
+
+
+def _mitm_transport_peers(rt: Mapping[str, Any]) -> set[str]:
+    """提取 MITM IP 端点的带传输层对端集合 ``{'tcp/ip:port', 'udp/ip:port'}``（无新字段时按 ``tcp`` 归一旧 ``mitm_peers``）。"""
+    raw = rt.get("mitm_transport_peers")
+    items = raw if isinstance(raw, (list, set, tuple)) else rt.get("mitm_peers")
+    if not isinstance(items, (list, set, tuple)):
+        return set()
+    out: set[str] = set()
+    for item in items:
+        s = str(item).strip()
+        if not s:
+            continue
+        if s.lower().startswith(("tcp/", "udp/")):
+            proto, rest = s.split("/", 1)
+            out.add(f"{proto.lower()}/{rest}")
+        else:
+            out.add(f"tcp/{s}")
+    return out
+
+
+def _mitm_transports(rt: Mapping[str, Any]) -> set[str]:
+    """提取 MITM 端点的传输层集合（无 ``mitm_transports`` 时从带前缀对端提取，默认 ``{'tcp'}``）。"""
+    raw = rt.get("mitm_transports")
+    if isinstance(raw, (list, set, tuple)):
+        vals = {str(v).strip().lower() for v in raw if str(v).strip().lower() in ("tcp", "udp")}
+        return vals if vals else {"tcp"}
+    peers = _mitm_transport_peers(rt)
+    if peers:
+        return {p.split("/", 1)[0] for p in peers}
+    return {"tcp"}
+
+
+def _is_confirmed_mitm_bridge_attr(rec: object, *, snapshot_table: Any) -> bool:
+    """MITM 桥接仅接受 ``confirmed`` 目标归因（拒绝 ``probable``）；仅当无 ``snapshot_table`` 且旧合成 dict 缺省 ``attribution`` 键时放行。"""
+    if not isinstance(rec, Mapping) or rec.get("is_target_app") is not True:
+        return False
+    if snapshot_table is not None or "attribution" in rec:
+        return rec.get("attribution") == "confirmed"
+    return True
+
+
+def _index_flows_by_remote(
+    src_summary: Any,
+) -> dict[tuple[str, str, int], list[tuple[str, int, Any]]]:
+    """按 ``(proto_family, ip, port)`` 单次索引单文件抓包中的有效流，避免逐远端 O(R*F) 扫描。"""
+    flows = getattr(src_summary, "flows", None)
+    if not isinstance(flows, list):
+        return {}
+    indexed: dict[tuple[str, str, int], list[tuple[str, int, Any]]] = {}
+    for f in flows:
+        if not (hasattr(f, "src_ip") and hasattr(f, "dst_ip") and hasattr(f, "proto")):
+            continue
+        pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
+        if pbytes <= 0 and not (getattr(f, "sni", None) or ()):
+            continue
+        fam = socket_attr._proto_family(str(f.proto))
+        sip, sport = str(f.src_ip), int(f.src_port)
+        dip, dport = str(f.dst_ip), int(f.dst_port)
+        indexed.setdefault((fam, dip, dport), []).append((sip, sport, f))
+        if (sip, sport) != (dip, dport):
+            indexed.setdefault((fam, sip, sport), []).append((dip, dport, f))
+    return indexed
+
+
+def _source_confirmed_mitm_flows(
+    src_summary: Any,
+    fam: str,
+    rip: str,
+    rport: int,
+    snapshot_table: Any,
+    *,
+    candidate_flows: Sequence[tuple[str, int, Any]] | None = None,
+    wanted_snis: AbstractSet[str] | None = None,
+) -> tuple[bool, set[str]]:
+    """在提供 ``snapshot_table`` 时，核验单文件内至少一条流具备匹配本地 IP+端口且非冲突纯载荷窗口的 ``confirmed`` 目标连接。"""
+    if candidate_flows is None:
+        candidate_flows = _index_flows_by_remote(src_summary).get((fam, rip, rport), ())
+    confirmed_any = False
+    confirmed_snis: set[str] = set()
+    for lip, lport, f in candidate_flows:
+        pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
+        raw_snis = getattr(f, "sni", None) or ()
+        if pbytes <= 0 and not raw_snis:
+            continue
+        norm_snis = {s for raw in raw_snis if (s := str(raw).strip().lower().rstrip("."))}
+        check_snis = ((norm_snis & wanted_snis) if wanted_snis is not None else norm_snis) - confirmed_snis
+        if confirmed_any and not check_snis:
+            continue
+        raw_epochs = getattr(f, "payload_epochs", None)
+        has_epochs = isinstance(raw_epochs, list) and bool(raw_epochs)
+        epochs_overflow = bool(getattr(f, "epochs_overflow", False))
+        windows = (
+            [(p_ft, p_lt) for _g, p_ft, p_lt in _flow_payload_epochs(f)]
+            if pbytes > 0
+            else [(float(getattr(f, "first_ts", 0.0) or 0.0), float(getattr(f, "last_ts", 0.0) or 0.0))]
+        )
+        if not windows:
+            continue
+        canon_lip = _canon_local_ip(lip)
+        # Flow.sni 跨同一五元组的全部连接代次聚合，且 UDP 不按 SYN 切分 conn_gen：
+        # 多 SNI 或代次溢出时不得凭单代次命中桥接未确证代次的域名，须 TCP 且全代次均确证。
+        can_bridge_sni = bool(check_snis) and not epochs_overflow and (
+            len(norm_snis) <= 1 or (fam == "tcp" and has_epochs and len(norm_snis) <= len(windows))
+        )
+        if can_bridge_sni:
+            first_ok = False
+            all_ok = True
+            for ft, lt in windows:
+                if _is_conn_target_confirmed(fam, canon_lip, rip, rport, lport, ft, lt, snapshot_table):
+                    first_ok = True
+                else:
+                    all_ok = False
+                    if confirmed_any or first_ok:
+                        break
+            if first_ok:
+                confirmed_any = True
+            if all_ok:
+                confirmed_snis.update(check_snis)
+        elif not confirmed_any:
+            if any(_is_conn_target_confirmed(fam, canon_lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in windows):
+                confirmed_any = True
+    return confirmed_any, confirmed_snis
+
+
+def _count_per_source_mitm_attributed(
+    mitm_endpoints: list[Endpoint],
+    labeled_sources: Sequence[tuple[str, Any]],
+    source_attrs: Mapping[str, Mapping[str, Any]],
+    *,
+    snapshot_table: Any = None,
+) -> int:
+    """按单文件独立 ``confirmed`` 归因与传输层（tcp/udp）精确计算 MITM 双向目标端点数。"""
+    responded_ips: list[set[str]] = []
+    responded_domains: list[tuple[str, set[str]]] = []
+    cand_transport_peers: set[str] = set()
+    cand_hosts: set[tuple[str, str]] = set()
+    for ep in mitm_endpoints:
+        rt = ep.enrichment.get("runtime") if isinstance(ep.enrichment, dict) else None
+        if not (isinstance(rt, dict) and bool(rt.get("mitm_response_seen"))):
+            continue
+        if ep.kind == "ip":
+            peers = _mitm_transport_peers(rt)
+            if peers:
+                responded_ips.append(peers)
+                cand_transport_peers.update(peers)
+        elif ep.kind == "domain":
+            host = ep.value.lower().rstrip(".")
+            transports = set(_mitm_transports(rt))
+            if host and transports:
+                responded_domains.append((host, transports))
+                for proto in transports:
+                    cand_hosts.add((proto, host))
+    if not cand_transport_peers and not cand_hosts:
+        return 0
+    attr_transport_peers: set[str] = set()
+    attr_hosts: set[tuple[str, str]] = set()
+    for label, src_summary in labeled_sources:
+        if src_summary is None:
+            continue
+        s_attr = source_attrs.get(label)
+        if not s_attr:
+            continue
+        flows_by_remote: dict[tuple[str, str, int], list[tuple[str, int, Any]]] | None = None
+        for remote in pcap_ingest.remote_endpoints(src_summary):
+            fam = socket_attr._proto_family(str(remote.proto))
+            peer_key = f"{fam}/{remote.ip}:{remote.port}"
+            remote_snis = (
+                {s for raw in (getattr(remote, "sni", None) or ()) if (s := str(raw).strip().lower().rstrip("."))}
+                if cand_hosts
+                else set()
+            )
+            if peer_key not in cand_transport_peers and not any((fam, host) in cand_hosts for host in remote_snis):
+                continue
+            if pcap_ingest.is_known_intercept_ip(remote.ip) or pcap_ingest.is_infrastructure_endpoint(remote.ip, remote.port):
+                continue
+            if not (bool(getattr(remote, "has_payload", False)) or bool(getattr(remote, "sni", set()))):
+                continue
+            key = f"{remote.proto}/{remote.ip}:{remote.port}"
+            rec = s_attr.get(key)
+            if rec is None and fam != str(remote.proto):
+                rec = s_attr.get(peer_key)
+            if not _is_confirmed_mitm_bridge_attr(rec, snapshot_table=snapshot_table):
+                continue
+            if snapshot_table is not None:
+                wanted_snis = {
+                    h for h in remote_snis if (fam, h) in cand_hosts and (fam, h) not in attr_hosts
+                }
+                if (peer_key not in cand_transport_peers or peer_key in attr_transport_peers) and not wanted_snis:
+                    continue
+                if flows_by_remote is None:
+                    flows_by_remote = _index_flows_by_remote(src_summary)
+                ok_conn, ok_snis = _source_confirmed_mitm_flows(
+                    src_summary,
+                    fam,
+                    remote.ip,
+                    int(remote.port),
+                    snapshot_table,
+                    candidate_flows=flows_by_remote.get((fam, remote.ip, int(remote.port)), ()),
+                    wanted_snis=wanted_snis,
+                )
+                if not ok_conn:
+                    continue
+                attr_transport_peers.add(peer_key)
+                for host in ok_snis:
+                    attr_hosts.add((fam, host))
+            else:
+                attr_transport_peers.add(peer_key)
+                for host in remote_snis:
+                    attr_hosts.add((fam, host))
+    return sum(1 for peers in responded_ips if peers & attr_transport_peers) + sum(
+        1 for host, transports in responded_domains if any((proto, host) in attr_hosts for proto in transports)
+    )
+
+
+def _build_capture_quality(
+    floor_summary: pcap_ingest.PcapSummary | None,
+    mitm_endpoints: list[Endpoint],
+    pcap_app_attr: dict[str, Any],
+    *,
+    channel_ready: bool,
+    runtime_variant: str = "original-runtime",
+    snapshot_table: Any = None,
+    floor_parse_status: str | None = None,
+    ecapture_parse_status: str | None = None,
+    source_summaries: tuple[Any, ...] | None = None,
+    labeled_sources: Sequence[tuple[str, Any]] | None = None,
+    source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, object]:
+    """构建严格业务证据质量：强制单文件同连接代次纯载荷双向归因，并独立保留 floor 与 eCapture 解析状态。"""
+    quality = _build_capture_quality_base(
+        floor_summary,
+        mitm_endpoints,
+        pcap_app_attr,
+        channel_ready=channel_ready,
+        runtime_variant=runtime_variant,
+    )
+    adjusted: dict[str, object] | None = None
+    orig_floor_bidir = _as_nonneg_int(quality.get("bidirectional_floor_count"))
+    if orig_floor_bidir > 0 and floor_summary is not None:
+        try:
+            strict_floor_bidir = _count_same_conn_target_bidirectional(
+                floor_summary,
+                pcap_app_attr,
+                snapshot_table=snapshot_table,
+                source_summaries=source_summaries,
+                labeled_sources=labeled_sources,
+                source_attrs=source_attrs,
+            )
+        except Exception:  # noqa: BLE001 - quality guard must not crash capture
+            logger.exception("[capture] 校验同连接双向归因失败（保留基线计数）")
+            strict_floor_bidir = None
+        if strict_floor_bidir is not None and strict_floor_bidir < orig_floor_bidir:
+            delta = orig_floor_bidir - strict_floor_bidir
+            adjusted = dict(quality)
+            adjusted["bidirectional_floor_count"] = strict_floor_bidir
+            adjusted["bidirectional_target_count"] = max(
+                0, _as_nonneg_int(quality.get("bidirectional_target_count")) - delta,
+            )
+            adjusted["bidirectional_business_count"] = max(
+                0, _as_nonneg_int(quality.get("bidirectional_business_count")) - delta,
+            )
+    orig_mitm_attr = _as_nonneg_int((adjusted or quality).get("bidirectional_mitm_attributed_count"))
+    if orig_mitm_attr > 0 and floor_summary is not None:
+        if labeled_sources and source_attrs:
+            mitm_labeled: Sequence[tuple[str, Any]] = labeled_sources
+            mitm_attrs: Mapping[str, Mapping[str, Any]] = source_attrs
+        else:
+            raw_srcs = source_summaries
+            if raw_srcs is None:
+                nested = getattr(floor_summary, "_fxapk_source_summaries", None)
+                raw_srcs = nested if isinstance(nested, tuple) and nested else (floor_summary,)
+            mitm_labeled = tuple(("", s) for s in raw_srcs if s is not None)
+            mitm_attrs = {"": pcap_app_attr} if pcap_app_attr else {}
+        try:
+            strict_mitm_attr = _count_per_source_mitm_attributed(
+                mitm_endpoints, mitm_labeled, mitm_attrs, snapshot_table=snapshot_table,
+            )
+        except Exception:  # noqa: BLE001 - quality guard must not crash capture
+            logger.exception("[capture] 校验按源 MITM 双向归因失败（保留基线计数）")
+            strict_mitm_attr = None
+        if strict_mitm_attr is not None and strict_mitm_attr < orig_mitm_attr:
+            delta_m = orig_mitm_attr - strict_mitm_attr
+            if adjusted is None:
+                adjusted = dict(quality)
+            adjusted["bidirectional_mitm_attributed_count"] = strict_mitm_attr
+            adjusted["bidirectional_target_count"] = max(
+                0, _as_nonneg_int(adjusted.get("bidirectional_target_count")) - delta_m,
+            )
+    if floor_parse_status is not None and str(quality.get("floor_parse_status") or "") != floor_parse_status:
+        if adjusted is None:
+            adjusted = dict(quality)
+        adjusted["floor_parse_status"] = floor_parse_status
+    if ecapture_parse_status is not None and ecapture_parse_status != "absent":
+        if adjusted is None:
+            adjusted = dict(quality)
+        adjusted["ecapture_parse_status"] = ecapture_parse_status
+    if adjusted is not None:
+        return evaluate_capture_quality(adjusted)
+    return quality
+
+
+def _recompute_sni_masquerade_enrichment(endpoints: Sequence[Endpoint], summaries: Sequence[Any]) -> None:
+    """按全部 PCAP 摘要的 SNI 承载端口并集确定性重算域名端点的 ``SNI_MASQUERADE_KEY``（与合并顺序无关）。"""
+    sni_carriers: dict[str, set[tuple[str, int, str]]] = {}
+    for summary in summaries:
+        if summary is None:
+            continue
+        for re_ in pcap_ingest.remote_endpoints(summary):
+            for raw_sni in getattr(re_, "sni", ()) or ():
+                name = str(raw_sni).strip().lower().rstrip(".")
+                if name:
+                    sni_carriers.setdefault(name, set()).add((re_.ip, re_.port, re_.proto))
+    if not sni_carriers:
+        return
+    standard_ports = pcap_ingest._STANDARD_TLS_PORTS
+    camouflage: dict[str, list[str]] = {}
+    for name, eps in sni_carriers.items():
+        if any(port in standard_ports for _ip, port, _proto in eps):
+            continue
+        camouflage[name] = sorted(pcap_ingest.format_peer(ip, port, proto) for ip, port, proto in eps)
+    for ep in endpoints:
+        if ep.kind != "domain":
+            continue
+        norm = str(ep.value).strip().lower().rstrip(".")
+        if norm not in sni_carriers:
+            continue
+        if not isinstance(ep.enrichment, dict):
+            ep.enrichment = {}
+        carriers = camouflage.get(norm)
+        if carriers:
+            ep.enrichment[SNI_MASQUERADE_KEY] = {"carriers": list(carriers)}
+        else:
+            ep.enrichment.pop(SNI_MASQUERADE_KEY, None)
+
+
+def _merge_endpoint_evidence(target: Endpoint, incoming: Endpoint) -> bool:
+    """将单文件投影出的附加 PCAP 证据与被动 TLS 指纹并入已有 ``Endpoint``（绝不跨文件拼接虚假 established）。"""
+    changed = False
+    by_sig = {
+        (ev.source, ev.location, ev.snippet, getattr(ev.scope, "value", ev.scope), ev.observed_at, _ev_capture_source(ev)): ev
+        for ev in target.evidences
+    }
+    for ev in incoming.evidences:
+        sig = (ev.source, ev.location, ev.snippet, getattr(ev.scope, "value", ev.scope), ev.observed_at, _ev_capture_source(ev))
+        existing_ev = by_sig.get(sig)
+        if existing_ev is None:
+            target.evidences.append(ev)
+            by_sig[sig] = ev
+            changed = True
+            continue
+        if isinstance(ev.provenance, dict) and ev.provenance:
+            cur_prov = existing_ev.provenance if isinstance(existing_ev.provenance, dict) else {}
+            for pk, pv in ev.provenance.items():
+                if isinstance(pv, list):
+                    old_list = cur_prov.get(pk)
+                    merged_vals = sorted({
+                        *(str(x) for x in (old_list if isinstance(old_list, list) else ()) if x),
+                        *(str(x) for x in pv if x),
+                    })[:16]
+                    if merged_vals != old_list:
+                        cur_prov[pk] = merged_vals
+                        changed = True
+                elif pk not in cur_prov:
+                    cur_prov[pk] = copy.deepcopy(pv)
+                    changed = True
+            if cur_prov:
+                existing_ev.provenance = cur_prov
+    inc_tls = incoming.enrichment.get("tls") if isinstance(incoming.enrichment, dict) else None
+    if inc_tls is not None:
+        if not isinstance(target.enrichment, dict):
+            target.enrichment = {}
+        if pcap_ingest._merge_passive_tls_enrichment(target.enrichment, inc_tls):
+            changed = True
+    return changed
 
 
 def _ingest_ecapture_pcapng(
     ecapture_pcapng: Path | None,
     endpoints: list[Endpoint],
     playbook: list[str],
+    warnings: list[str],
     floor_summary: Any,
-) -> Any:
-    """解析并合并 ecapture.pcapng 接入节点，返回更新后的 floor_summary。"""
+) -> tuple[Any, Any, str]:
+    """解析并合并 ecapture.pcapng 接入节点与流摘要（不双计重叠流、不覆写 floor 解析状态）。
+
+    返回 ``(combined_summary, ec_summary, ecapture_parse_status)``。
+    """
     if ecapture_pcapng is None or not ecapture_pcapng.is_file():
-        return floor_summary
+        return floor_summary, None, "absent"
     try:
         ec_noise = _load_noise_patterns()
         ec_summary = pcap_ingest.parse_pcap(str(ecapture_pcapng))
-        if floor_summary is None:
-            floor_summary = ec_summary
+        ec_status = str(getattr(ec_summary, "parse_status", "ok") or "ok")
+        if ec_status != "ok":
+            msg = (
+                f"eCapture：{ecapture_pcapng.name} 解析未成功（{ec_status}）——"
+                "存在内核捕获覆盖缺口，不影响 floor pcap 解析状态"
+            )
+            playbook.append(msg)
+            warnings.append(msg)
+        combined = _merge_pcap_summaries(floor_summary, ec_summary)
+        # 逐文件独立投影后合并证据与被动 TLS 指纹，既补齐已有端点的入站/JA4S，又不把跨文件单向流拼成虚假 established。
+        _tag_pcap_evidence_source(endpoints, "floor")
         ec_eps = pcap_ingest.to_runtime_endpoints(ec_summary)
-        seen_ec = {ep.value for ep in endpoints}
-        ec_added = [
-            ep for ep in ec_eps
-            if ep.value not in seen_ec
-            and not (ep.kind == "domain" and _is_noise_host(ep.value, ec_noise))
-        ]
+        _tag_pcap_evidence_source(ec_eps, "ecapture")
+        by_key = {(ep.kind, ep.value): ep for ep in endpoints}
+        ec_added = 0
+        ec_merged = 0
+        for ep in ec_eps:
+            if ep.kind == "domain" and _is_noise_host(ep.value, ec_noise):
+                continue
+            key = (ep.kind, ep.value)
+            hit = by_key.get(key)
+            if hit is None:
+                endpoints.append(ep)
+                by_key[key] = ep
+                ec_added += 1
+            elif _merge_endpoint_evidence(hit, ep):
+                ec_merged += 1
+        nested_sources = getattr(combined, "_fxapk_source_summaries", None)
+        sni_sources = nested_sources if isinstance(nested_sources, tuple) and nested_sources else (floor_summary, ec_summary)
+        _recompute_sni_masquerade_enrichment(endpoints, sni_sources)
         if ec_added:
-            endpoints.extend(ec_added)
-            playbook.append(f"eCapture pcapng 并入接入节点 {len(ec_added)} 个")
+            playbook.append(f"eCapture pcapng 并入接入节点 {ec_added} 个")
+        if ec_merged:
+            playbook.append(f"eCapture pcapng 补充已有接入节点证据 {ec_merged} 个")
+        return combined, ec_summary, ec_status
     except Exception:
         logger.exception("[capture] eCapture：解析/并入 ecapture.pcapng 失败（忽略，pcapng 仍作产物）")
-    return floor_summary
+        msg = f"eCapture：解析 {ecapture_pcapng.name} 异常（parse_error）——存在内核捕获覆盖缺口，不影响 floor pcap 解析状态"
+        playbook.append(msg)
+        warnings.append(msg)
+        return floor_summary, None, "parse_error"
+
+
+def _probe_unique_live_pid(package: str, serial: str) -> int | None:
+    """探测目标包名是否仅有唯一存活 PID（pidof 单一数字且 /proc/<pid>/cmdline 精确匹配 package）。"""
+    if not package or not device.is_valid_package(package):
+        return None
+    raw = (_adb_capture(["shell", "pidof", package], serial) or "").strip()
+    tokens = raw.split()
+    if len(tokens) != 1 or not tokens[0].isdigit():
+        return None
+    pid = int(tokens[0])
+    if pid <= 0:
+        return None
+    cmdline = _adb_root_capture(f"cat /proc/{pid}/cmdline", serial)
+    if not cmdline:
+        cmdline = _adb_capture(["shell", f"cat /proc/{pid}/cmdline"], serial)
+    proc_name = (cmdline or "").split("\x00", 1)[0].strip()
+    return pid if proc_name == package else None
+
+
+def _select_single_ecapture_uid(
+    serial: str, observed_pid: int | None, valid_uids: tuple[str, ...]
+) -> str:
+    """仅当目标 UID 唯一（或可由活跃目标 PID 唯一收敛）时返回该 UID；否则 fail-closed 返回空串。"""
+    if len(valid_uids) == 1:
+        return valid_uids[0]
+    if len(valid_uids) > 1 and type(observed_pid) is int and observed_pid > 0:
+        status_out = _adb_root_capture(f"cat /proc/{observed_pid}/status", serial)
+        if not status_out:
+            status_out = _adb_capture(["shell", f"cat /proc/{observed_pid}/status"], serial)
+        if status_out:
+            m = re.search(r"^Uid:\s*(\d+)", status_out, re.MULTILINE)
+            if m is not None and m.group(1) in valid_uids:
+                return m.group(1)
+    return ""
 
 
 def _start_ecapture(
@@ -3993,34 +5494,74 @@ def _start_ecapture(
     *,
     pass_tag: str = "",
     observed_pid: int | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> _EcaptureHandle | None:
     """在 ARM64 Root 设备后台启动 ``/data/local/tmp/ecapture tls -m pcap``。绝不抛。"""
     if _validate_pass_tag(pass_tag) is None:
         logger.warning("[capture] eCapture：非法 pass_tag=%r，拒绝启动", pass_tag)
+        _set_ecapture_receipt(receipt, "invalid_pass_tag")
         return None
-    remote_pcapng = f"{_ECAPTURE_REMOTE_PCAPNG}.{pass_tag}" if pass_tag else _ECAPTURE_REMOTE_PCAPNG
-    remote_pid = f"{_ECAPTURE_PID_PATH}.{pass_tag}" if pass_tag else _ECAPTURE_PID_PATH
+    if not isinstance(serial, str) or not serial.strip():
+        warn = "eCapture：未提供已钉定的设备 serial，拒绝启动"
+        logger.warning("[capture] %s", warn)
+        _set_ecapture_receipt(receipt, "serial_unresolved", warn)
+        return None
+    tag = pass_tag if pass_tag else "default"
+    run_nonce = uuid.uuid4().hex[:16]
+    remote_pcapng = f"/data/local/tmp/fxapk_ecap_{tag}_{run_nonce}.pcapng"
+    remote_pid = f"/data/local/tmp/fxapk_ecap_{tag}_{run_nonce}.pid"
+    remote_bin = f"/data/local/tmp/fxapk_ecap_bin_{tag}_{run_nonce}"
     launched = False
+    owned_bin = ""
+    stage_receipt: dict[str, Any] = receipt if receipt is not None else {}
     try:
         if not tools.adb_path():
+            _set_ecapture_receipt(receipt, "adb_missing")
             return None
-        ec_bin = _find_or_push_ecapture(serial)
+        ec_bin = _find_or_push_ecapture(serial, receipt=stage_receipt, remote_bin=remote_bin)
         if not ec_bin:
             return None
+        if ec_bin == remote_bin:
+            owned_bin = ec_bin
+        expected_sha = capability_probe.parse_ecapture_sha256(str(stage_receipt.get("verified_sha256") or ""))
         uids = _resolve_target_uids(package, serial, pid=observed_pid)
-        uid = uids[0] if uids and uids[0].isdigit() else ""
+        valid_uids = tuple(dict.fromkeys(u for u in uids if isinstance(u, str) and u.isdigit()))
+        effective_pid = observed_pid
+        if effective_pid is None and len(valid_uids) > 1:
+            effective_pid = _probe_unique_live_pid(package, serial)
+        uid = _select_single_ecapture_uid(serial, effective_pid, valid_uids)
+        if not uid:
+            if not valid_uids:
+                warn = f"eCapture：无法解析目标应用 {package} 的 UID，拒绝启动整机无 --uid 捕获"
+                _set_ecapture_receipt(receipt, "target_uid_unresolved", warn)
+            else:
+                warn = (
+                    f"eCapture：目标应用 {package} 解析出多个候选 UID（{', '.join(valid_uids)}）"
+                    "且无法通过活跃目标 PID 唯一收敛，拒绝启动以避免捕获其它分身/用户流量"
+                )
+                _set_ecapture_receipt(receipt, "target_uid_ambiguous", warn, candidate_uids=valid_uids)
+            if owned_bin and not _remove_remote_files([owned_bin], serial) and receipt is not None:
+                receipt["cleanup_verified"] = False
+                receipt["remote_bin"] = owned_bin
+            logger.warning("[capture] %s", warn)
+            return None
         libssl = _validate_ecapture_libssl_path(_discover_ecapture_libssl(package, serial)) or ""
         q_bin = provision._shq(ec_bin)
         q_pcap = provision._shq(remote_pcapng)
         q_pid = provision._shq(remote_pid)
-        cmd_parts = [q_bin, "tls", "-m", "pcap", "-i", "any", "-w", q_pcap]
-        if uid:
-            cmd_parts.extend(["--uid", uid])
+        cmd_parts = [q_bin, "tls", "-m", "pcap", "-i", "any", "-w", q_pcap, "--uid", uid]
         if libssl:
             cmd_parts.extend(["--libssl", provision._shq(libssl)])
         ec_cmd = " ".join(cmd_parts)
+        reverify = (
+            f"{{ {capability_probe.ecapture_remote_sha256_cmd(expected_sha, ec_bin)}; }} || exit 1; "
+            if expected_sha and owned_bin
+            else ""
+        )
         launch = (
             '[ "$(id -u)" = 0 ] || exit 1; '
+            f"{reverify}"
+            "umask 077; "
             f"rm -f {q_pcap} {q_pid}; "
             f"nohup {ec_cmd} >/dev/null 2>&1 & "
             f"echo $! > {q_pid}; "
@@ -4029,11 +5570,24 @@ def _start_ecapture(
         launched = True
         if not provision._adb_root_shell(launch, serial):
             logger.info("[capture] eCapture：未能以 root 起或起后即退，清理并降级")
-            _cleanup_ecapture_remote(remote_pid, remote_pcapng, serial, remove_pcap=True)
+            cleaned = _cleanup_ecapture_remote(
+                remote_pid, remote_pcapng, serial, remove_pcap=True, remote_bin=owned_bin,
+            )
+            warn = ""
+            if not cleaned:
+                left = [remote_pid, remote_pcapng, *([owned_bin] if owned_bin else [])]
+                warn = f"eCapture：启动失败且远端清理未验证，已保留 {', '.join(left)} 供人工排查恢复"
+            _set_ecapture_receipt(receipt, "launch_failed", warn)
+            if not cleaned and receipt is not None:
+                receipt["cleanup_verified"] = False
+                receipt["pid_path"] = remote_pid
+                receipt["remote_pcapng"] = remote_pcapng
+                if owned_bin:
+                    receipt["remote_bin"] = owned_bin
             return None
         logger.info(
             "[capture] eCapture：内核 TLS/QUIC 捕获已起（%s → %s，uid=%s，libssl=%s）",
-            ec_bin, remote_pcapng, uid or "all", libssl or "(system)",
+            ec_bin, remote_pcapng, uid, libssl or "(system)",
         )
         return _EcaptureHandle(
             remote_pcapng=remote_pcapng,
@@ -4041,22 +5595,59 @@ def _start_ecapture(
             serial=serial,
             uid=uid,
             libssl=libssl,
+            bin_path=owned_bin,
         )
     except Exception:
         logger.exception("[capture] eCapture：启动异常（降级，不阻断）")
+        cleaned = True
         if launched:
-            _cleanup_ecapture_remote(remote_pid, remote_pcapng, serial, remove_pcap=True)
+            cleaned = _cleanup_ecapture_remote(
+                remote_pid, remote_pcapng, serial, remove_pcap=True, remote_bin=owned_bin,
+            )
+        elif owned_bin:
+            cleaned = _remove_remote_files([owned_bin], serial)
+        left = [*([] if not launched else [remote_pid, remote_pcapng]), *([owned_bin] if owned_bin else [])]
+        warn = (
+            f"eCapture：启动异常且远端清理未验证，已保留 {', '.join(left)} 供人工排查恢复"
+            if not cleaned
+            else ""
+        )
+        _set_ecapture_receipt(receipt, "start_error", warn)
+        if not cleaned and receipt is not None:
+            receipt["cleanup_verified"] = False
+            if launched:
+                receipt["pid_path"] = remote_pid
+                receipt["remote_pcapng"] = remote_pcapng
+            if owned_bin:
+                receipt["remote_bin"] = owned_bin
         return None
 
 
-def _append_tls_keylog(out_path: Path, keylog_bytes: bytes) -> Path | None:
-    """将提取的 NSS TLS/QUIC 密钥日志原子写入/追加到 ``out/tls.keys``（拒绝符号链接，有界 4 MiB）。"""
+def _append_tls_keylog(
+    out_path: Path, keylog_bytes: bytes, *, receipt: dict[str, Any] | None = None
+) -> Path | None:
+    """将提取的 NSS TLS/QUIC 密钥日志原子写入/追加到 ``out/tls.keys``（拒绝符号链接，有界 4 MiB）。
+
+    既有文件已达上限或无法在不截断既有字节的前提下追加完整新行时，保持原文件完全不动并记录明确告警。
+    """
     if not keylog_bytes:
         return None
     dest = out_path / _TLS_KEYLOG_NAME
     tmp = out_path / (_TLS_KEYLOG_NAME + ".tmp")
     no_follow = getattr(os, "O_NOFOLLOW", 0)
     o_bin = getattr(os, "O_BINARY", 0)
+
+    def _warn_capacity(msg: str, *, status: str, existing_bytes: int, appended_bytes: int = 0) -> None:
+        logger.warning("[capture] %s", msg)
+        if receipt is not None:
+            receipt.update(
+                status=status,
+                truncated=True,
+                existing_bytes=existing_bytes,
+                appended_bytes=appended_bytes,
+                warning=msg,
+            )
+
     try:
         existing = b""
         try:
@@ -4070,26 +5661,60 @@ def _append_tls_keylog(out_path: Path, keylog_bytes: bytes) -> Path | None:
             rfd = os.open(dest, os.O_RDONLY | o_bin | no_follow)
             rfh = None
             try:
-                if not stat.S_ISREG(os.fstat(rfd).st_mode):
+                f_st = os.fstat(rfd)
+                if not stat.S_ISREG(f_st.st_mode):
                     os.close(rfd)
+                    return None
+                if f_st.st_size >= _TLS_KEYLOG_MAX_BYTES:
+                    os.close(rfd)
+                    _warn_capacity(
+                        f"eCapture：既有 {dest.name} 大小（{f_st.st_size} 字节）已达上限 "
+                        f"{_TLS_KEYLOG_MAX_BYTES} 字节，保留原文件未修改，本次新密钥未追加",
+                        status="capacity_full",
+                        existing_bytes=f_st.st_size,
+                    )
                     return None
                 rfh = os.fdopen(rfd, "rb")
             except OSError:
                 os.close(rfd)
                 raise
             with rfh:
-                existing = rfh.read(_TLS_KEYLOG_MAX_BYTES)
+                existing = rfh.read(_TLS_KEYLOG_MAX_BYTES + 1)
+            if len(existing) >= _TLS_KEYLOG_MAX_BYTES:
+                _warn_capacity(
+                    f"eCapture：既有 {dest.name} 读取时已达上限 {_TLS_KEYLOG_MAX_BYTES} 字节，"
+                    "保留原文件未修改，本次新密钥未追加",
+                    status="capacity_full",
+                    existing_bytes=len(existing),
+                )
+                return None
         sep = b"\n" if existing and not existing.endswith(b"\n") else b""
         suffix = b"" if keylog_bytes.endswith(b"\n") else b"\n"
+        add_full = keylog_bytes + suffix
         budget_left = _TLS_KEYLOG_MAX_BYTES - len(existing) - len(sep)
         if budget_left <= 0:
-            payload = existing
-        else:
-            add = keylog_bytes + suffix
-            if len(add) > budget_left:
-                cut = add[:budget_left].rfind(b"\n")
-                add = add[: cut + 1] if cut > 0 else b""
-            payload = existing + (sep + add if add else b"")
+            _warn_capacity(
+                f"eCapture：既有 {dest.name}（{len(existing)} 字节）无剩余空间追加新密钥，"
+                "保留原文件未修改",
+                status="capacity_full",
+                existing_bytes=len(existing),
+            )
+            return None
+        truncated = False
+        add = add_full
+        if len(add_full) > budget_left:
+            cut = add_full[:budget_left].rfind(b"\n")
+            add = add_full[: cut + 1] if cut >= 0 else b""
+            if not add:
+                _warn_capacity(
+                    f"eCapture：既有 {dest.name}（{len(existing)} 字节）剩余 {budget_left} 字节"
+                    "不足以容纳完整新密钥行，保留原文件未修改",
+                    status="capacity_full",
+                    existing_bytes=len(existing),
+                )
+                return None
+            truncated = True
+        payload = existing + sep + add
         tmp.unlink(missing_ok=True)
         wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_bin | no_follow, 0o600)
         wfh = None
@@ -4101,6 +5726,21 @@ def _append_tls_keylog(out_path: Path, keylog_bytes: bytes) -> Path | None:
         with wfh:
             wfh.write(payload)
         os.replace(tmp, dest)
+        if truncated:
+            _warn_capacity(
+                f"eCapture：{dest.name} 达到 {_TLS_KEYLOG_MAX_BYTES} 字节上限，保留既有字节并仅追加 "
+                f"{len(add)}/{len(add_full)} 字节完整新密钥行（其余已截断）",
+                status="truncated",
+                existing_bytes=len(existing),
+                appended_bytes=len(add),
+            )
+        elif receipt is not None:
+            receipt.update(
+                status="ok",
+                truncated=False,
+                existing_bytes=len(existing),
+                appended_bytes=len(add),
+            )
         return dest
     except OSError:
         logger.warning("[capture] eCapture：写入 %s 失败（忽略）", dest, exc_info=True)
@@ -4111,63 +5751,256 @@ def _append_tls_keylog(out_path: Path, keylog_bytes: bytes) -> Path | None:
         return None
 
 
+def _adb_root_stream_file(remote: str, dest: Path, serial: str | None) -> bool:
+    """以 root 通过 ``adb exec-out`` 流式拉取 ``0600`` 敏感文件（绝不放宽远端权限为 0644）。"""
+    exe = tools.adb_path()
+    if not exe:
+        return False
+    mode = device.probe_root_su_mode(serial)
+    if mode is None:
+        return False
+    q_remote = provision._shq(remote)
+    cat_cmd = f"[ -f {q_remote} ] && ! [ -L {q_remote} ] && cat -- {q_remote}"
+    remote_cmd = device.root_shell_command(cat_cmd, mode)
+    args = [exe, *(["-s", serial] if serial else []), "exec-out", "sh", "-c", remote_cmd]
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    o_bin = getattr(os, "O_BINARY", 0)
+    try:
+        dest.unlink(missing_ok=True)
+        wfd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | o_bin | no_follow, 0o600)
+        wfh = None
+        try:
+            wfh = os.fdopen(wfd, "wb")
+        except OSError:
+            os.close(wfd)
+            raise
+        with wfh:
+            proc = subprocess.run(
+                args,
+                stdout=wfh,
+                stderr=subprocess.DEVNULL,
+                timeout=60.0,
+                check=False,
+            )
+        return proc.returncode == 0
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        logger.warning("[capture] eCapture：root exec-out 流式拉取失败：%s", remote, exc_info=True)
+        return False
+
+
+def _probe_remote_file_integrity(remote: str, serial: str | None) -> tuple[int | None, str | None]:
+    """以 root 读取远端已停止常规文件的字节长度与可选 SHA-256；无法确认返回 ``(None, None)``。"""
+    q = provision._shq(remote)
+    cmd = (
+        '[ "$(id -u)" = 0 ] || exit 1; '
+        f'[ -f {q} ] && ! [ -L {q} ] || exit 0; '
+        f'sz=$(stat -c %s {q} 2>/dev/null || wc -c < {q} 2>/dev/null); '
+        'set -- $sz; case "$1" in ""|*[!0-9]*) ;; *) echo "FXAPK_SIZE=$1" ;; esac; '
+        'if command -v sha256sum >/dev/null 2>&1; then '
+        f'h=$(sha256sum {q} 2>/dev/null); set -- $h; '
+        '[ -n "$1" ] && echo "FXAPK_SHA256=$1"; '
+        'fi; true'
+    )
+    out = _adb_root_capture(cmd, serial)
+    if not out:
+        return None, None
+    size: int | None = None
+    digest: str | None = None
+    for line in out.splitlines():
+        tok = line.strip()
+        if tok.startswith("FXAPK_SIZE="):
+            raw_sz = tok.split("=", 1)[1].strip()
+            if raw_sz.isdigit():
+                size = int(raw_sz)
+        elif tok.startswith("FXAPK_SHA256="):
+            digest = capability_probe.parse_ecapture_sha256(tok.split("=", 1)[1].strip())
+    return size, digest
+
+
+def _verify_local_matches_remote(local: Path, remote_size: int | None, remote_sha: str | None) -> bool:
+    """校验本地临时文件与远端文件长度及（若可用）SHA-256 精确一致；双缺失时 fail-closed。"""
+    if remote_size is None and remote_sha is None:
+        return False
+    try:
+        if remote_size is not None and local.stat().st_size != remote_size:
+            return False
+        if remote_sha is not None:
+            hasher = hashlib.sha256()
+            with local.open("rb") as fh:
+                while chunk := fh.read(65536):
+                    hasher.update(chunk)
+            if hasher.hexdigest() != remote_sha:
+                return False
+        return True
+    except OSError:
+        logger.warning("[capture] eCapture：校验本地临时 pcapng 完整性失败：%s", local, exc_info=True)
+        return False
+
+
+def _pull_and_verify_ecapture(handle: _EcaptureHandle, tmp: Path) -> tuple[bool, bool]:
+    """拉取 eCapture pcapng 并核验远端长度/SHA-256；返回 ``(pulled_ok, integrity_failed)``。"""
+    serial = handle.serial
+    probed = False
+    remote_size: int | None = None
+    remote_sha: str | None = None
+    integrity_failed = False
+
+    def _check_complete() -> bool:
+        nonlocal probed, remote_size, remote_sha, integrity_failed
+        if not probed:
+            remote_size, remote_sha = _probe_remote_file_integrity(handle.remote_pcapng, serial)
+            probed = True
+        if _verify_local_matches_remote(tmp, remote_size, remote_sha):
+            return True
+        integrity_failed = True
+        return False
+
+    if _adb_pull_to(handle.remote_pcapng, tmp, serial) and _floor_pcap_valid(tmp) and _check_complete():
+        return True, False
+    # 含内嵌 TLS 密钥的 pcapng 严禁 chmod 0644；改为 root exec-out 流式读取，保持 0600 并复核完整性。
+    if _adb_root_stream_file(handle.remote_pcapng, tmp, serial) and _floor_pcap_valid(tmp) and _check_complete():
+        return True, False
+    return False, integrity_failed
+
+
+def _finalize_retained_pcap_cleanup(handle: _EcaptureHandle, serial: str | None, *, reason: str) -> None:
+    """远端 pcapng 因拉取/校验/本地替换失败被保留时，清理其余已退出产物并精确记录未清理状态与恢复路径。"""
+    non_pcap = [handle.pid_path, *([handle.bin_path] if handle.bin_path else [])]
+    if handle.cleanup_verified:
+        if _remove_remote_files(non_pcap, serial):
+            handle.cleanup_verified = False
+            handle.cleanup_status = "retained"
+            handle.cleanup_recovery = {
+                "remote_pcapng": handle.remote_pcapng,
+                "reason": reason,
+            }
+            return
+        rm_msg = f"eCapture：root 删除远端 pidfile/二进制未确认成功，恢复路径：{', '.join(non_pcap)}"
+        logger.warning("[capture] %s", rm_msg)
+        handle.cleanup_warnings.append(rm_msg)
+    handle.cleanup_verified = False
+    handle.cleanup_status = "unverified"
+    recovery: dict[str, Any] = {
+        "pid_path": handle.pid_path,
+        "remote_pcapng": handle.remote_pcapng,
+    }
+    if handle.bin_path:
+        recovery["remote_bin"] = handle.bin_path
+    recovery["reason"] = reason
+    handle.cleanup_recovery = recovery
+
+
 def _stop_ecapture(handle: _EcaptureHandle, out_path: Path) -> tuple[Path | None, Path | None]:
-    """停设备侧 eCapture、原子拉回 ``out/ecapture.pcapng``、抽 DSB TLSK 写入 ``out/tls.keys``。"""
+    """停设备侧 eCapture（仅信号本轮进程并复核退出）、保持 0600 拉回并校验完整性、抽 DSB TLSK 写入 ``out/tls.keys``。"""
     try:
         serial = handle.serial
         q_pcap = provision._shq(handle.remote_pcapng)
         q_pid = provision._shq(handle.pid_path)
-        provision._adb_root_shell(
-            '[ "$(id -u)" = 0 ] || exit 1; '
-            f'pid=$(cat {q_pid} 2>/dev/null); '
-            'if [ -n "$pid" ]; then kill -INT "$pid" 2>/dev/null; '
-            'else pkill -INT ecapture 2>/dev/null; fi; true',
-            serial,
-        )
-        _wait(_ECAPTURE_FLUSH_GRACE)
-        # 若 SIGINT 后进程仍未退出，逐级升级 TERM → KILL，绝不留孤儿 root 进程后再删 pidfile。
-        provision._adb_root_shell(
-            '[ "$(id -u)" = 0 ] || exit 1; '
-            f'pid=$(cat {q_pid} 2>/dev/null); '
-            'if [ -n "$pid" ]; then '
-            'kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null; '
-            'sleep 0.3; '
-            'kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null; '
-            'fi; true',
-            serial,
-        )
+        owner_state = _probe_ecapture_pid_owner(q_pid, q_pcap, serial)
+        handle.cleanup_verified = False
+        handle.cleanup_status = ""
+        handle.cleanup_recovery = {}
+        if owner_state == "exited":
+            handle.cleanup_verified = True
+        elif owner_state == "missing":
+            msg = (
+                "eCapture：收尾清理未验证（pidfile 缺失或无效），未发送信号且不执行全局 pkill；"
+                f"恢复路径：{handle.pid_path}"
+            )
+            logger.warning("[capture] %s", msg)
+            handle.cleanup_warnings.append(msg)
+        elif owner_state == "mismatched":
+            msg = (
+                "eCapture：收尾清理未验证（/proc/$pid/cmdline 与本轮捕获文件不匹配，疑似 PID 已复用），未发送信号；"
+                f"恢复路径：{handle.pid_path}"
+            )
+            logger.warning("[capture] %s", msg)
+            handle.cleanup_warnings.append(msg)
+        else:
+            int_ok = provision._adb_root_shell(_ecapture_signal_cmd(q_pid, q_pcap, escalate=False), serial)
+            _wait(_ECAPTURE_FLUSH_GRACE)
+            esc_ok = provision._adb_root_shell(_ecapture_signal_cmd(q_pid, q_pcap, escalate=True), serial)
+            post_state = _probe_ecapture_pid_owner(q_pid, q_pcap, serial)
+            if owner_state == "owned" and int_ok and esc_ok and post_state == "exited":
+                handle.cleanup_verified = True
+            else:
+                msg = (
+                    f"eCapture：收尾清理未验证（初始={owner_state}，信号后={post_state}，"
+                    f"int_ok={int_ok}，esc_ok={esc_ok}），已保留 {handle.pid_path} 供人工排查恢复"
+                )
+                logger.warning("[capture] %s", msg)
+                handle.cleanup_warnings.append(msg)
         local = out_path / _ECAPTURE_LOCAL_NAME
         tmp = out_path / (_ECAPTURE_LOCAL_NAME + ".tmp")
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             logger.debug("[capture] eCapture：清理临时文件失败（忽略）", exc_info=True)
-        pulled_ok = _adb_pull_to(handle.remote_pcapng, tmp, serial) and _floor_pcap_valid(tmp)
-        if not pulled_ok:
-            provision._adb_root_shell(f"chmod 644 {q_pcap} 2>/dev/null", serial)
-            pulled_ok = _adb_pull_to(handle.remote_pcapng, tmp, serial) and _floor_pcap_valid(tmp)
+        pulled_ok, integrity_failed = _pull_and_verify_ecapture(handle, tmp)
         if not pulled_ok:
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 logger.debug("[capture] eCapture：清理失败临时文件失败（忽略）", exc_info=True)
-            logger.warning(
-                "[capture] eCapture：pcapng 拉回失败/为空/不可解析——已保留设备侧 %s",
-                handle.remote_pcapng,
-            )
-            provision._adb_root_shell(f"rm -f {q_pid}", serial)
+            if integrity_failed:
+                warn_inc = (
+                    "eCapture：拉回的 pcapng 与远端文件长度/SHA-256 不一致或无法确认完整性，"
+                    f"已放弃替换并保持 0600 保留设备侧 {handle.remote_pcapng}"
+                )
+                logger.warning("[capture] %s", warn_inc)
+                handle.cleanup_warnings.append(warn_inc)
+                retain_reason = "pull_integrity_failed"
+            else:
+                warn_pull = (
+                    f"eCapture：pcapng 拉回失败/为空/不可解析——已保持 0600 权限保留设备侧 {handle.remote_pcapng}"
+                )
+                logger.warning("[capture] %s", warn_pull)
+                handle.cleanup_warnings.append(warn_pull)
+                retain_reason = "pull_failed"
+            _finalize_retained_pcap_cleanup(handle, serial, reason=retain_reason)
             return None, None
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            logger.debug("[capture] eCapture：设置本地临时 pcapng 0600 权限失败（忽略）", exc_info=True)
         try:
             os.replace(tmp, local)
         except OSError:
             logger.exception("[capture] eCapture：原子替换 %s 失败（保留远端文件）", local)
-            provision._adb_root_shell(f"rm -f {q_pid}", serial)
+            warn_rep = (
+                f"eCapture：原子替换本地 {local.name} 失败——已保持 0600 权限保留设备侧 {handle.remote_pcapng}"
+            )
+            handle.cleanup_warnings.append(warn_rep)
+            _finalize_retained_pcap_cleanup(handle, serial, reason="local_replace_failed")
             return None, None
-        provision._adb_root_shell(f"rm -f {q_pcap} {q_pid}", serial)
+        if handle.cleanup_verified:
+            to_remove = [handle.remote_pcapng, handle.pid_path, *([handle.bin_path] if handle.bin_path else [])]
+            if not _remove_remote_files(to_remove, serial):
+                handle.cleanup_verified = False
+                handle.cleanup_status = "unverified"
+                rm_msg = (
+                    "eCapture：root 删除远端捕获文件/pidfile/二进制未确认成功（仍可能残留敏感文件），"
+                    f"恢复路径：{', '.join(to_remove)}"
+                )
+                logger.warning("[capture] %s", rm_msg)
+                handle.cleanup_warnings.append(rm_msg)
+            else:
+                handle.cleanup_status = "verified"
+        else:
+            handle.cleanup_status = "unverified"
+            retained = [handle.remote_pcapng, handle.pid_path, *([handle.bin_path] if handle.bin_path else [])]
+            keep_msg = f"eCapture：因进程退出未验证，已保留设备侧 {', '.join(retained)}（捕获文件保持 0600）"
+            logger.warning("[capture] %s", keep_msg)
+            handle.cleanup_warnings.append(keep_msg)
         from fxapk.dynamic._pcap_wire import extract_pcapng_dsb_keylog
 
         dsb_keys = extract_pcapng_dsb_keylog(local)
-        keylog_path = _append_tls_keylog(out_path, dsb_keys) if dsb_keys else None
+        keylog_receipt: dict[str, Any] = {}
+        keylog_path = _append_tls_keylog(out_path, dsb_keys, receipt=keylog_receipt) if dsb_keys else None
+        if keylog_receipt.get("status"):
+            handle.keylog_status = str(keylog_receipt["status"])
+        if keylog_receipt.get("warning"):
+            handle.cleanup_warnings.append(str(keylog_receipt["warning"]))
         logger.info(
             "[capture] eCapture：pcapng 已拉回 %s（%d 字节，DSB 密钥 %d 字节）",
             local, local.stat().st_size, len(dsb_keys),
@@ -4175,6 +6008,11 @@ def _stop_ecapture(handle: _EcaptureHandle, out_path: Path) -> tuple[Path | None
         return local, keylog_path
     except Exception:
         logger.exception("[capture] eCapture：收尾异常（忽略）")
+        handle.cleanup_verified = False
+        handle.cleanup_status = "unverified"
+        handle.cleanup_warnings.append(
+            f"eCapture：收尾异常，远端清理未验证，请核查 {handle.remote_pcapng}"
+        )
         return None, None
 
 
@@ -4552,6 +6390,9 @@ def _collect_flow_endpoints(
     """
     request = getattr(flow, "request", None)
     has_response = getattr(flow, "response", None) is not None
+    server_conn = getattr(flow, "server_conn", None)
+    raw_tp = getattr(server_conn, "transport_protocol", "tcp") if server_conn is not None else "tcp"
+    proto = "udp" if str(raw_tp or "tcp").strip().lower() == "udp" else "tcp"
     host: str | None = None
     url: object = None
     if request is not None:
@@ -4581,9 +6422,12 @@ def _collect_flow_endpoints(
                 rt_host = collector[host].enrichment.setdefault("runtime", {})
                 if isinstance(rt_host, dict):
                     rt_host["mitm_response_seen"] = True
+                    transports = rt_host.setdefault("mitm_transports", [])
+                    if isinstance(transports, list) and proto not in transports:
+                        transports.append(proto)
+                        transports.sort()
 
     # 服务器实连 IP（C2 真实落点）：mitmproxy 上游连接的 peername=(ip, port)。
-    server_conn = getattr(flow, "server_conn", None)
     peername = getattr(server_conn, "peername", None) if server_conn is not None else None
     if isinstance(peername, (tuple, list)) and len(peername) >= 1:
         ip = peername[0]
@@ -4603,11 +6447,21 @@ def _collect_flow_endpoints(
             if isinstance(rt_gate, dict):
                 if has_response:
                     rt_gate["mitm_response_seen"] = True
+                    ip_transports = rt_gate.setdefault("mitm_transports", [])
+                    if isinstance(ip_transports, list) and proto not in ip_transports:
+                        ip_transports.append(proto)
+                        ip_transports.sort()
                 port = peername[1] if len(peername) >= 2 else None
-                if isinstance(port, int):
+                if isinstance(port, int) and not isinstance(port, bool):
                     peers = rt_gate.setdefault("mitm_peers", [])
                     if isinstance(peers, list) and f"{ip}:{port}" not in peers:
                         peers.append(f"{ip}:{port}")
+                    if has_response:
+                        t_peer = f"{proto}/{ip}:{port}"
+                        t_peers = rt_gate.setdefault("mitm_transport_peers", [])
+                        if isinstance(t_peers, list) and t_peer not in t_peers:
+                            t_peers.append(t_peer)
+                            t_peers.sort()
             # 该 IP 观测到的业务/登录路径类别（跨同 IP 多条流累积）——供 origin_candidate 的 BUSINESS_API/LOGIN_ENDPOINT。
             biz, login = _runtime_path_categories(url)
             # 该 IP 的响应边缘行为（跨 host 重定向 / 挑战 cookie 下发）——按请求 host 记，供 edge/cloaking 判同 host 共现。
