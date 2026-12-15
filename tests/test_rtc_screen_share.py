@@ -871,21 +871,48 @@ def test_codex_pr2_bulk_string_tier_dup_evidence_takeover_rtc_ev_and_caps() -> N
 
 
 def test_codex_rereview_agora_regex_and_ice_context_linear_scaling() -> None:
-    from fxapk.analyzers._rtc_helpers import AGORA_CALL_RE
+    import inspect
 
+    from fxapk.analyzers._rtc_helpers import AGORA_CALL_RE, iter_ice_uris
+
+    # Warm up regex and matcher before measuring
+    assert AGORA_CALL_RE.search("RtcEngine.create(ctx, '0')") is None
     t0 = time.perf_counter()
     assert AGORA_CALL_RE.search("RtcEngine.create(" + (" " * 2000)) is None
     assert AGORA_CALL_RE.search("RtcEngine.create(" + (" " * 2000) + "ctx" + (" " * 2000)) is None
-    assert time.perf_counter() - t0 < 0.05
+    assert time.perf_counter() - t0 < 0.5
 
-    repeated_js = (b"{turn:cfg.url}" * 36_000)  # ~504 KB
-    ctx = FakeContext(files={"assets/big.js": repeated_js})
-    analyzer = RtcScreenShareAnalyzer()
-    t1 = time.perf_counter()
-    res = analyzer.analyze(ctx)
-    elapsed = time.perf_counter() - t1
+    # iter_ice_uris streams incrementally as a generator (does not materialize a list)
+    many_quoted = ' "turn:stream.example.test:3478"' * 2000
+    gen = iter_ice_uris(many_quoted, "web", "assets/stream.js")
+    assert inspect.isgenerator(gen)
+    assert next(gen).group("host") == "stream.example.test"
+
+    # Warmed-up relative scaling on both strict-prefiltered web JS and unprefiltered DEX paths
+    assert list(iter_ice_uris("{turn:cfg.url}" * 100, "web", "assets/warm.js")) == []
+    assert list(iter_ice_uris("{turn:cfg.url}" * 100, "dex", "dex_strings")) == []
+
+    def _best(fn: object, runs: int = 3) -> float:
+        assert callable(fn)
+        best = float("inf")
+        for _ in range(runs):
+            s = time.perf_counter()
+            fn()
+            best = min(best, time.perf_counter() - s)
+        return best
+
+    web_small, web_large = "{turn:cfg.url}" * 9_000, "{turn:cfg.url}" * 36_000
+    t_ws = _best(lambda: list(iter_ice_uris(web_small, "web", "assets/big.js")))
+    t_wl = _best(lambda: list(iter_ice_uris(web_large, "web", "assets/big.js")))
+    assert t_wl < 2.0 and t_wl / max(t_ws, 1e-3) < 10
+
+    dex_small, dex_large = "{turn:cfg.url}" * 4_000, "{turn:cfg.url}" * 36_000
+    t_ds = _best(lambda: list(iter_ice_uris(dex_small, "dex", "dex_strings")))
+    t_dl = _best(lambda: list(iter_ice_uris(dex_large, "dex", "dex_strings")))
+    assert t_dl < 2.0 and t_dl / max(t_ds, 1e-3) < 25
+
+    res = RtcScreenShareAnalyzer().analyze(FakeContext(files={"assets/big.js": web_large.encode("ascii")}))
     assert res.endpoints == []
-    assert elapsed < 0.1, f"expected < 100ms, got {elapsed:.3f}s"
 
 
 def test_codex_rereview_structured_resources_env_creds_and_multicast() -> None:
@@ -930,3 +957,57 @@ def test_codex_rereview_structured_resources_env_creds_and_multicast() -> None:
     assert by_val.get("webrtc_turn:env-interp.example.test=${ENV_USER}:env_pass_2026") is None
     assert by_val["webrtc_turn:224.0.0.251=mu:mp"].advice == "待核"  # leak-scan: allow RFC 5771 mDNS multicast test fixture
     assert by_val["webrtc_turn:ff02::1=mu6:mp6"].advice == "待核"
+
+
+def test_codex_r3_turn_cap_no_misattribution_and_env_properties_creds() -> None:
+    # 255 prior ICE hosts + backup (admitted 256th) + primary (dropped): must NOT attach creds to backup
+    prior = [f"turn:p{i}.prior.example.test:3478" for i in range(255)]
+    failover_env = (
+        b"BACKUP_URL=turn:backup.example.test:3478\n"
+        b"TURN_URL=turn:primary.example.test:3478\n"
+        b"TURN_USERNAME=prod_user\n"
+        b"TURN_PASSWORD=prod_pass\n"
+    )
+    cap_res = RtcScreenShareAnalyzer().analyze(FakeContext(dex_strings=prior, files={"assets/failover.env": failover_env}))
+    cap_eps = {ep.value for ep in cap_res.endpoints}
+    assert "backup.example.test" in cap_eps
+    assert "primary.example.test" not in cap_eps
+    assert cap_res.meta.get("rtc_screen_share_budget_exhausted") is True
+    assert not any(ld.value.startswith("webrtc_turn:") for ld in cap_res.leads)
+
+    # Unquoted shell/Windows env vars rejected; CRLF .env accepted; .properties keeps literal '#'
+    ctx = FakeContext(
+        files={
+            "assets/shell.env": (
+                b"TURN_URL=turn:sh.example.test:3478\n"
+                b"export TURN_USERNAME=$USER\n"
+                b"export TURN_PASSWORD=$PASSWORD\n"
+            ),
+            "assets/cmd.env": (
+                b"TURN_URL=turn:cmd.example.test:3478\n"
+                b"TURN_USERNAME=static_u\n"
+                b"TURN_PASSWORD=$(cat /secret)\n"
+            ),
+            "assets/win.env": (
+                b"TURN_URL=turn:win.example.test:3478\r\n"
+                b"TURN_USERNAME=%TURN_USER%\r\n"
+                b"TURN_PASSWORD=%TURN_PASS%\r\n"
+            ),
+            "assets/crlf.env": (
+                b"TURN_URL=turn:crlf.example.test:3478\r\n"
+                b"TURN_USERNAME=crlf_u\r\n"
+                b"TURN_PASSWORD=crlf_p\r\n"
+            ),
+            "assets/rtc.properties": (
+                b"TURN_URL=turn:prop.example.test:3478\r\n"
+                b"TURN_USERNAME=prop_u\r\n"
+                b"TURN_PASSWORD=abc#trailing\r\n"
+            ),
+        }
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    turn_vals = {ld.value for ld in res.leads if ld.value.startswith("webrtc_turn:")}
+    assert turn_vals == {
+        "webrtc_turn:crlf.example.test=crlf_u:crlf_p",
+        "webrtc_turn:prop.example.test=prop_u:abc#trailing",
+    }

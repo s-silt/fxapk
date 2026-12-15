@@ -17,6 +17,7 @@ import json
 import logging
 import re
 import zlib
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -316,7 +317,7 @@ def decode_config_blob(
         depth = len(frontier[0][1])
         terminal_hits: list[_TerminalHit] = []
         expandable: list[
-            tuple[bytes, str | None, tuple[str, ...], tuple[_StepRecipe | None, ...], _TransportShape | None, list[bytes] | None]
+            tuple[bytes, str | None, tuple[str, ...], tuple[_StepRecipe | None, ...], _TransportShape | None, list[str] | None]
         ] = []
         frontier_truncated = False
 
@@ -389,16 +390,19 @@ def decode_config_blob(
                     parsed_obj = _parse_json_container(text)
                     is_json = parsed_obj is not None
                     if parsed_obj is not None and "doh-txt" not in chain:
-                        doh = _extract_doh_json_envelope(parsed_obj)
+                        doh = _extract_doh_json_envelope(parsed_obj, tracker)
+                        if tracker.exhausted:
+                            frontier_truncated = True
+                            break
                         if doh is not None:
-                            _doh_status, doh_payloads, doh_capped, doh_err = doh
+                            _doh_status, doh_raw_txts, doh_capped, doh_err = doh
                             if doh_capped:
                                 tracker.capped = True
                                 frontier_truncated = True
-                            if doh_err is not None or not doh_payloads:
+                            if doh_err is not None or not doh_raw_txts:
                                 doh_rejection = doh_rejection or doh_err or "doh_no_txt_answer"
                                 continue
-                            expandable.append((data, text, chain, step_recipes, None, doh_payloads))
+                            expandable.append((data, text, chain, step_recipes, None, doh_raw_txts))
                             continue
                 if not tracker.reserve_work(3 * len(text)):
                     frontier_truncated = True
@@ -500,7 +504,8 @@ def decode_config_blob(
         # Phase B: 按硬帽展开下一层候选（所有变换在分配与尝试前检查预算/槽位）。
         nxt: list[_FrontierState] = []
         next_depth_incomplete = frontier_truncated
-        for data, text, chain, step_recipes, transport, doh_payloads in expandable:
+        doh_errors: list[str] = []
+        for data, text, chain, step_recipes, transport, doh_raw_txts in expandable:
             if tracker.exhausted:
                 next_depth_incomplete = True
                 break
@@ -515,10 +520,13 @@ def decode_config_blob(
                 nxt,
                 raw_auth_required=raw_auth_required and len(chain) == raw_input_depth,
                 transport=transport,
-                doh_payloads=doh_payloads,
+                doh_raw_txts=doh_raw_txts,
+                doh_errors=doh_errors,
                 deferred_plain=deferred_plain,
             ):
                 next_depth_incomplete = True
+        if doh_errors and not doh_rejection:
+            doh_rejection = doh_errors[0]
 
         prior_depth_incomplete = prior_depth_incomplete or next_depth_incomplete
         if not nxt or tracker.exhausted:
@@ -799,7 +807,8 @@ def _expand_node(
     nxt: list[_FrontierState],
     *, raw_auth_required: bool = False,
     transport: _TransportShape | None = None,
-    doh_payloads: list[bytes] | None = None,
+    doh_raw_txts: list[str] | None = None,
+    doh_errors: list[str] | None = None,
     deferred_plain: list[_FrontierState] | None = None,
 ) -> bool:
     """按硬帽展开单个节点，所有变换在分配或执行前检查预算与分支槽位。返回是否因限流遗漏候选。"""
@@ -861,12 +870,46 @@ def _expand_node(
         return False
 
     require_auth = raw_auth_required
-    if not require_auth and doh_payloads is not None and not tracker.exhausted:
-        for payload in doh_payloads:
-            if not _has_slot():
+    if not require_auth and doh_raw_txts is not None and not tracker.exhausted:
+        slot_cap = min(
+            budget.max_branches_per_node - node_branches,
+            budget.max_total_branches - tracker.total_branches,
+            budget.max_frontier - len(nxt),
+            _MAX_DOH_TXT_ANSWERS,
+        )
+        pending: list[bytes] = []
+        seen_p: set[bytes] = set()
+        pending_bytes = 0
+        for raw_txt in doh_raw_txts:
+            if len(pending) >= slot_cap:
                 tracker.capped = True
                 incomplete = True
                 break
+            out_cap = min(blob_cap, tracker.remaining_output() - pending_bytes)
+            if out_cap <= 0:
+                tracker.capped = True
+                incomplete = True
+                break
+            if not tracker.reserve_work(max(1, len(raw_txt))):
+                incomplete = True
+                break
+            payload, txt_status = _unquote_rfc1035_txt(raw_txt, max_bytes=out_cap)
+            if txt_status == "output_capped":
+                tracker.capped = True
+                incomplete = True
+                break
+            if txt_status == "invalid":
+                if doh_errors is not None:
+                    doh_errors.append("doh_invalid_txt")
+                return incomplete
+            if payload is None or payload in seen_p:
+                continue
+            seen_p.add(payload)
+            pending.append(payload)
+            pending_bytes += len(payload)
+        if not pending and not incomplete and not tracker.exhausted and doh_errors is not None:
+            doh_errors.append("doh_no_txt_answer")
+        for payload in pending:
             _emit(payload, "doh-txt", None)
         return incomplete
 
@@ -1611,51 +1654,77 @@ def _is_json(text: str) -> bool:
     return _parse_json_container(text) is not None
 
 
-def _unquote_rfc1035_txt(raw: str) -> str | None:
-    """Unquote and join RFC 1035 TXT presentation chunks (or return plain unquoted text)."""
-    s = raw.strip()
-    if not s:
+def _append_utf8(out: bytearray, ch: str, max_bytes: int | None) -> str | None:
+    if (code := ord(ch)) < 128:
+        if max_bytes is not None and len(out) + 1 > max_bytes:
+            return "output_capped"
+        out.append(code)
         return None
-    if not s.startswith('"'):
-        return s
-    out: list[str] = []
-    i, n = 0, len(s)
+    try:
+        enc = ch.encode("utf-8")
+    except UnicodeEncodeError:
+        return "invalid"
+    if max_bytes is not None and len(out) + len(enc) > max_bytes:
+        return "output_capped"
+    out.extend(enc)
+    return None
+
+
+def _unquote_rfc1035_txt(raw: str, *, max_bytes: int | None = None) -> tuple[bytes | None, str]:
+    """Unquote and join RFC 1035 TXT presentation chunks as raw octets."""
+    lo, n = 0, len(raw)
+    while lo < n and raw[lo].isspace():
+        lo += 1
+    while n > lo and raw[n - 1].isspace():
+        n -= 1
+    if lo >= n:
+        return None, "empty"
+    out = bytearray()
+    if raw[lo] != '"':
+        if max_bytes is not None and (n - lo) > max_bytes:
+            return None, "output_capped"
+        for i in range(lo, n):
+            if (err := _append_utf8(out, raw[i], max_bytes)) is not None:
+                return None, err
+        return bytes(out), "ok"
+    i = lo
     while i < n:
-        while i < n and s[i] in " \t\r\n":
+        while i < n and raw[i] in " \t\r\n":
             i += 1
         if i >= n:
             break
-        if s[i] != '"':
-            return None
+        if raw[i] != '"':
+            return None, "invalid"
         i += 1
-        chunk: list[str] = []
         closed = False
         while i < n:
-            ch = s[i]
+            ch = raw[i]
             if ch == "\\":
                 if i + 1 >= n:
-                    return None
-                if i + 3 < n and s[i + 1 : i + 4].isascii() and s[i + 1 : i + 4].isdigit():
-                    code = int(s[i + 1 : i + 4])
+                    return None, "invalid"
+                if i + 3 < n and raw[i + 1 : i + 4].isascii() and raw[i + 1 : i + 4].isdigit():
+                    code = int(raw[i + 1 : i + 4])
                     if code > 255:
-                        return None
-                    chunk.append(chr(code))
+                        return None, "invalid"
+                    if max_bytes is not None and len(out) + 1 > max_bytes:
+                        return None, "output_capped"
+                    out.append(code)
                     i += 4
                 else:
-                    chunk.append(s[i + 1])
+                    if (err := _append_utf8(out, raw[i + 1], max_bytes)) is not None:
+                        return None, err
                     i += 2
             elif ch == '"':
                 i += 1
                 closed = True
                 break
             else:
-                chunk.append(ch)
+                if (err := _append_utf8(out, ch, max_bytes)) is not None:
+                    return None, err
                 i += 1
         if not closed:
-            return None
-        out.append("".join(chunk))
-    joined = "".join(out)
-    return joined if joined else None
+            return None, "invalid"
+    return (bytes(out), "ok") if out else (None, "empty")
 
 
 def _norm_dns_name(raw: str) -> str:
@@ -1664,8 +1733,9 @@ def _norm_dns_name(raw: str) -> str:
 
 def _extract_doh_json_envelope(
     obj: dict[str, Any] | list[Any],
-) -> tuple[int, list[bytes], bool, str | None] | None:
-    """Detect RFC 8427 DNS JSON response envelopes and extract question-bound TXT (type 16) payloads."""
+    tracker: _BudgetTracker,
+) -> tuple[int, list[str], bool, str | None] | None:
+    """Detect RFC 8427 DNS JSON response envelopes and return question-bound raw TXT strings."""
     if not isinstance(obj, dict):
         return None
     status = obj.get("Status")
@@ -1674,79 +1744,70 @@ def _extract_doh_json_envelope(
     q_raw = obj.get("Question")
     if not isinstance(q_raw, list) or not q_raw:
         return None
-    if not all(
-        isinstance(it, dict)
-        and isinstance(it.get("name"), str)
-        and bool(it["name"].strip())
-        and type(it.get("type")) is int
-        for it in q_raw
-    ):
+    if not tracker.reserve_work(len(q_raw)):
         return None
-    has_a = "Answer" in obj
-    a_raw = obj.get("Answer")
-    if has_a and (
-        not isinstance(a_raw, list)
-        or not all(
-            isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int and "data" in it
-            for it in a_raw
-        )
-    ):
-        return None
+    for it in q_raw:
+        if not (isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int):
+            return None
+        if not tracker.reserve_work(len(it["name"])):
+            return None
+        if not it["name"].strip():
+            return None
     if status != 0:
-        return status, [], False, f"doh_status_{status}"
-    txt_questions = {name for it in q_raw if it["type"] == 16 and (name := _norm_dns_name(it["name"]))}
+        return status, [], False, "doh_status_nonzero"
+    txt_questions = sorted({name for it in q_raw if it["type"] == 16 and (name := _norm_dns_name(it["name"]))})
     if not txt_questions:
         return status, [], False, "doh_no_txt_question"
-    answers = a_raw if isinstance(a_raw, list) else []
-    cnames: dict[str, list[str]] = {}
-    for it in answers:
+    if "Answer" not in obj:
+        return status, [], False, "doh_no_txt_answer"
+    a_raw = obj["Answer"]
+    if not isinstance(a_raw, list):
+        return status, [], False, "doh_malformed_answer"
+    if a_raw and not tracker.reserve_work(len(a_raw)):
+        return None
+    for it in a_raw:
+        if not (isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int and "data" in it):
+            return status, [], False, "doh_malformed_answer"
+        if not tracker.reserve_work(len(it["name"])):
+            return None
+    cnames: dict[str, set[str]] = {}
+    for it in a_raw:
         if it["type"] == 5 and isinstance(it.get("data"), str):
+            if not tracker.reserve_work(len(it["data"])):
+                return None
             owner = _norm_dns_name(it["name"])
             target = _norm_dns_name(it["data"])
             if owner and target:
-                cnames.setdefault(owner, []).append(target)
+                cnames.setdefault(owner, set()).add(target)
     reachable: set[str] = set()
-    queue = list(txt_questions)
+    queue: deque[str] = deque(txt_questions)
+    queued: set[str] = set(txt_questions)
     capped = False
     while queue:
+        if not tracker.reserve_work(1):
+            return None
+        cur = queue.popleft()
+        if cur in reachable:
+            continue
         if len(reachable) >= 32:
             capped = True
             break
-        cur = queue.pop(0)
-        if cur in reachable:
-            continue
         reachable.add(cur)
-        for nxt_name in cnames.get(cur, ()):
-            if nxt_name not in reachable:
+        for nxt_name in sorted(cnames.get(cur, ())):
+            if nxt_name not in reachable and nxt_name not in queued:
+                queued.add(nxt_name)
                 queue.append(nxt_name)
-    payloads: list[bytes] = []
-    seen_p: set[bytes] = set()
-    for it in answers:
+    raw_txts: list[str] = []
+    for it in a_raw:
         if it["type"] != 16 or _norm_dns_name(it["name"]) not in reachable:
             continue
         raw_data = it.get("data")
         if not isinstance(raw_data, str):
             return status, [], False, "doh_invalid_txt"
-        stripped_raw = raw_data.strip()
-        if not stripped_raw or stripped_raw == '""':
-            continue
-        txt = _unquote_rfc1035_txt(raw_data)
-        if txt is None:
-            return status, [], False, "doh_invalid_txt"
-        try:
-            encoded_txt = txt.encode("utf-8")
-        except UnicodeEncodeError:
-            return status, [], False, "doh_invalid_txt"
-        if encoded_txt in seen_p:
-            continue
-        if len(payloads) >= _MAX_DOH_TXT_ANSWERS:
-            capped = True
-            break
-        seen_p.add(encoded_txt)
-        payloads.append(encoded_txt)
-    if not payloads:
+        raw_txts.append(raw_data)
+    if not raw_txts:
         return status, [], capped, "doh_no_txt_answer"
-    return status, payloads, capped, None
+    return status, raw_txts, capped, None
 
 
 class _EndpointInspectionLimit(ValueError):

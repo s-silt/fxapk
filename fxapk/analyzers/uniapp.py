@@ -171,15 +171,9 @@ def _is_unicloud_host(host: str) -> bool:
 
 
 def _iter_dex_url_candidates(text: str) -> Iterator[str]:
-    """Yield complete delimiter-bounded URLs (allowing ``,``/``;`` in query strings, rejecting over-cap)."""
+    """Yield complete delimiter-bounded URLs (splitting on ``,``/``;`` before schemes while keeping query commas)."""
     for match in _DEX_URL_RE.finditer(text):
-        token = match.group(0)
-        q_pos = token.find("?")
-        head = token if q_pos == -1 else token[:q_pos]
-        tail = "" if q_pos == -1 else token[q_pos:]
-        parts = _DEX_URL_SPLIT_RE.split(head)
-        parts[-1] = parts[-1] + tail
-        for part in parts:
+        for part in _DEX_URL_SPLIT_RE.split(match.group(0)):
             cleaned = strip_url_tail(part)
             if cleaned and len(cleaned) <= _MAX_DEX_URL_LEN:
                 yield cleaned

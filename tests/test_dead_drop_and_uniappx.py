@@ -1236,3 +1236,130 @@ def test_codex_rereview_uniapp_dup_url_evidence_bound_and_deferred_dns_uri_cap()
     many_res = RemoteConfigAnalyzer().analyze(FakeContext(dex_strings=many_dns))
     assert len({ep.value for ep in many_res.endpoints if ep.kind == "domain"}) == 256
     assert many_res.meta.get("remote_config_items_truncated") == 4
+
+
+def test_codex_r3_doh_malformed_cname_budget_octets_and_uniapp_url_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fxapk.config.decode as decode_mod
+    from fxapk.config.models import DecodeBudget
+
+    # NXDOMAIN with unrelated TXT + malformed answer object must NOT fall through to generic JSON
+    nx_bad = json.dumps(
+        {
+            "Status": 3,
+            "Question": [{"name": "missing.example.test.", "type": 16}],
+            "Answer": [
+                {"name": "unrelated.example.test.", "type": 16, "data": '"leak.example.test"'},
+                {},
+            ],
+        }
+    ).encode("utf-8")
+    r_nx = decode_config_blob(nx_bad)
+    assert r_nx.decoded is False
+    assert r_nx.domains == ()
+    assert r_nx.rejection_reason == "doh_status_nonzero"
+
+    # Status=0 with malformed Answer must return doh_malformed_answer (not generic JSON fallback)
+    for bad_answer in ({}, "bad", [{}]):
+        bad_blob = json.dumps(
+            {
+                "Status": 0,
+                "Question": [{"name": "cfg.example.test.", "type": 16}],
+                "Answer": bad_answer,
+                "extra": "leak.example.test",
+            }
+        ).encode("utf-8")
+        r_bad = decode_config_blob(bad_blob)
+        assert r_bad.decoded is False
+        assert r_bad.domains == ()
+        assert r_bad.rejection_reason == "doh_malformed_answer"
+
+    # 32 TXT questions + CNAME q00->q01 succeeds deterministically regardless of Question order; 33rd caps
+    inner = base64.b64encode(json.dumps({"domains": ["det-c2.example.test"]}).encode()).decode()
+    qs = [{"name": f"q{i:02d}.example.test.", "type": 16} for i in range(32)]
+    for ordered_qs in (qs, list(reversed(qs))):
+        det_blob = json.dumps(
+            {
+                "Status": 0,
+                "Question": ordered_qs,
+                "Answer": [
+                    {"name": "q00.example.test.", "type": 5, "data": "q01.example.test."},
+                    {"name": "q01.example.test.", "type": 16, "data": f'"{inner}"'},
+                ],
+            }
+        ).encode("utf-8")
+        r_det = decode_config_blob(det_blob)
+        assert r_det.decoded is True
+        assert r_det.domains == ("det-c2.example.test",)
+
+    over_blob = json.dumps(
+        {
+            "Status": 0,
+            "Question": qs,
+            "Answer": [
+                {"name": "q00.example.test.", "type": 5, "data": "q32.example.test."},
+                {"name": "q01.example.test.", "type": 16, "data": f'"{inner}"'},
+            ],
+        }
+    ).encode("utf-8")
+    r_over = decode_config_blob(over_blob)
+    assert r_over.decoded is False
+    assert r_over.rejection_reason == "budget_exhausted"
+
+    # RFC 1035 \DDD escapes are raw octets (\195\169 -> UTF-8 é, not Ã©)
+    octet_blob = (
+        b'{"Status":0,"Question":[{"name":"oct.example.test.","type":16}],'
+        b'"Answer":[{"name":"oct.example.test.","type":16,'
+        b'"data":"\\"{\\\\\\"note\\\\\\":\\\\\\"caf\\\\195\\\\169\\\\\\",\\\\\\"host\\\\\\":\\\\\\"octet-c2.example.test\\\\\\"}\\""}]}'
+    )
+    r_oct = decode_config_blob(octet_blob)
+    assert r_oct.decoded is True
+    assert r_oct.domains == ("octet-c2.example.test",)
+    assert r_oct.text is not None and json.loads(r_oct.text)["note"] == "café"
+
+    # DoH TXT unquoting is deferred until depth, branch slot, output, and work budgets pass
+    big_txt_blob = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "big.example.test.", "type": 16}],
+            "Answer": [{"name": "big.example.test.", "type": 16, "data": '"' + ("a" * 10_000) + '"'}],
+        }
+    ).encode("utf-8")
+    calls = 0
+    orig_unquote = decode_mod._unquote_rfc1035_txt
+
+    def _counting_unquote(raw: str, *, max_bytes: int | None = None) -> tuple[bytes | None, str]:
+        nonlocal calls
+        calls += 1
+        return orig_unquote(raw, max_bytes=max_bytes)
+
+    monkeypatch.setattr(decode_mod, "_unquote_rfc1035_txt", _counting_unquote)
+    for b in (
+        DecodeBudget(max_depth=0),
+        DecodeBudget(max_output_bytes=0),
+        DecodeBudget(max_branches_per_node=0),
+        DecodeBudget(max_work_bytes=len(big_txt_blob) * 6 + 1),
+        DecodeBudget(max_work_bytes=len(big_txt_blob) * 6 + 200),
+    ):
+        calls = 0
+        r_lim = decode_config_blob(big_txt_blob, budget=b)
+        assert calls == 0, f"expected 0 unquote calls for {b}, got {calls}"
+        assert r_lim.decoded is False
+        assert r_lim.rejection_reason == "budget_exhausted"
+
+    # UniApp DEX URL list splits on ,/; before scheme even after '?', keeping ordinary query commas
+    u_res = UniAppAnalyzer().analyze(
+        _TrackingApkCtx(
+            dex_strings=[
+                "Lio/dcloud/uniapp/App;",
+                "https://a.example.test/x?q=1,https://b.example.test/y?q=2;wss://w.example.test/s",
+                "https://c.example.test/z?q=1,2;k=3,4",
+            ]
+        )
+    )
+    urls = {ep.value for ep in u_res.endpoints if ep.kind == "url"}
+    assert urls == {
+        "https://a.example.test/x?q=1",
+        "https://b.example.test/y?q=2",
+        "wss://w.example.test/s",
+        "https://c.example.test/z?q=1,2;k=3,4",
+    }

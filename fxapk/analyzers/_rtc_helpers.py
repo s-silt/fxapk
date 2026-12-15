@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Iterator
 from urllib.parse import urlsplit
 
 MAX_ICE_HOSTS, MAX_TURN_CREDS, MAX_EVIDENCE_REFS, LOCAL_WIN = 256, 256, 8, 512
@@ -24,7 +25,9 @@ ICE_URI_RE = re.compile(
 )
 ICE_OBJ_RE = re.compile(r"\{[^{}]{8,1024}\}")
 ICE_FIELD_RE = re.compile(rf"""(?i)(?<![A-Za-z0-9_])["']?(?P<k>{_TURN_KEYS})["']?\s*[:=]\s*(?P<q>["'`])(?P<v>[^"'`\r\n]{{1,128}})(?P=q)(?=\s*(?:[,}}\r\n;]|$))""")
-_ENV_FIELD_RE = re.compile(rf"""(?im)^[ \t]*(?:export[ \t]+)?(?P<k>{_TURN_KEYS})[ \t]*[:=][ \t]*(?P<v>[^\s#"'`\r\n]{{1,128}})[ \t]*(?:[#;].*)?$""")
+_ENV_FIELD_RE = re.compile(rf"""(?im)^[ \t]*(?:export[ \t]+)?(?P<k>{_TURN_KEYS})[ \t]*[:=][ \t]*(?P<v>[^\s#"'`\r\n]{{1,128}})[ \t]*(?:[#;][^\r\n]*)?\r?$""")
+_PROP_FIELD_RE = re.compile(rf"""(?im)^[ \t]*(?P<k>{_TURN_KEYS})[ \t]*[:=][ \t]*(?P<v>[^"'`\r\n]{{1,128}})[ \t]*\r?$""")
+_ENV_DYN_RE = re.compile(r"\$|%[^%\s]+%")
 ICE_BUILDER_RE = re.compile(
     r"""(?i)IceServer(?:\.builder)?\s*\(\s*["'](?P<uri>turns?:[^"'\r\n]{4,256})["']"""
     r"""(?:[^;]{0,240}?setUsername\s*\(\s*["'](?P<u1>[^"'\r\n]{1,128})["']\s*\)"""
@@ -45,10 +48,8 @@ TS_KEY_HINT_RE = re.compile(r"""(?i)(?:created_?at|updated_?at|deleted_?at|times
 KEY_PREFIX_RE = re.compile(r"""(?<![A-Za-z0-9_])(?P<k>[A-Za-z0-9_][A-Za-z0-9_.-]{0,63})["'`]?\s*[:=]\s*["'`]?$""")
 _YAML_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*]?[ \t]*[A-Za-z0-9_.-]{1,64}[ \t]*:[ \t]*|-[ \t]+)$")
 _ENV_PREFIX_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*$")
-_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
-_TLD_RE = re.compile(r"^(?:[a-z]{2,24}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$")
-_PRIVATE_SUFFIXES = (".localhost", ".local", ".lan", ".internal")
-_LOOPBACK_HOSTS = frozenset({"localhost", "localhost.localdomain", "::1"})
+_DNS_LABEL_RE, _TLD_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"), re.compile(r"^(?:[a-z]{2,24}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$")
+_PRIVATE_SUFFIXES, _LOOPBACK_HOSTS = (".localhost", ".local", ".lan", ".internal"), frozenset({"localhost", "localhost.localdomain", "::1"})
 
 
 def valid_hex(val: str) -> bool:
@@ -121,16 +122,15 @@ def has_ice_uri_context(text: str, match: re.Match[str], src: str, loc: str, bou
     return False
 
 
-def iter_ice_uris(text: str, src: str, loc: str) -> list[re.Match[str]]:
+def iter_ice_uris(text: str, src: str, loc: str) -> Iterator[re.Match[str]]:
     bounds = trimmed_bounds(text)
     if src in ("resource", "web") and not loc.lower().endswith(_STRUCTURED_EXTS) and bounds[1] - bounds[0] > 512:
-        out: list[re.Match[str]] = []
         for hm in _ICE_STRICT_HINT_RE.finditer(text):
             pos = hm.start() + (1 if text[hm.start()] in "\"'`" else 0)
             if (m := ICE_URI_RE.match(text, pos)) is not None and has_ice_uri_context(text, m, src, loc, bounds):
-                out.append(m)
-        return out
-    return [m for m in ICE_URI_RE.finditer(text) if has_ice_uri_context(text, m, src, loc, bounds)]
+                yield m
+        return
+    yield from (m for m in ICE_URI_RE.finditer(text) if has_ice_uri_context(text, m, src, loc, bounds))
 
 
 def valid_ice_domain(host: str) -> bool:
@@ -204,16 +204,15 @@ def resolve_meta_value(val_attr: str | None, res_attr: str | None, arsc: object)
     return raw
 
 
-def turn_pair(text: str, *, prefixed: bool = False, allow_unquoted: bool = False) -> tuple[str, str]:
-    """Extract a literal TURN ``(username, credential)`` pair, rejecting interpolations."""
+def turn_pair(text: str, *, prefixed: bool = False, allow_unquoted: bool = False, strip_comments: bool = True) -> tuple[str, str]:
+    """Extract a literal TURN ``(username, credential)`` pair, rejecting dynamic expressions."""
     fields = {m.group("k").lower(): (m.group("v") or "").strip() for m in ICE_FIELD_RE.finditer(text)}
     if allow_unquoted:
-        for m in _ENV_FIELD_RE.finditer(text):
-            fields.setdefault(m.group("k").lower(), m.group("v").strip())
+        for m in (_ENV_FIELD_RE if strip_comments else _PROP_FIELD_RE).finditer(text):
+            if (v := m.group("v").strip()) and not _ENV_DYN_RE.search(v):
+                fields.setdefault(m.group("k").lower(), v)
     uk = ("turn_username", "turnusername") if prefixed else ("username", "turn_username", "turnusername")
-    ck = ("turn_credential", "turncredential", "turn_password", "turnpassword")
-    if not prefixed:
-        ck = ("credential", "password", *ck)
+    ck = ("turn_credential", "turncredential", "turn_password", "turnpassword") if prefixed else ("credential", "password", "turn_credential", "turncredential", "turn_password", "turnpassword")
     user = next((fields[k] for k in uk if fields.get(k)), "")
     cred = next((fields[k] for k in ck if fields.get(k)), "")
     return (user, cred) if user and cred and "${" not in user and "${" not in cred else ("", "")

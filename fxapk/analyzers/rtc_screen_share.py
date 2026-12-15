@@ -188,7 +188,7 @@ def _scan_text(st: _State, text: str, src: str, loc: str) -> None:
             st.ev(key, src, loc, term)
     st.remote.update({c: _ev(src, loc, c) for c in st.rules["remote"] if c in text and c not in st.remote})
     if any(p in low for p in ("stun:", "stuns:", "turn:", "turns:")):
-        turn_hosts, cred_hosts = set[str](), set[str]()
+        turn_hosts, cred_hosts, turn_omitted = set[str](), set[str](), False
         for m in iter_ice_uris(text, src, loc):
             scheme, snip = m.group("scheme").lower(), snippet_around(text, m, radius=48)
             if (host := _add_ice_host(st, scheme, m.group("host"), m.group("port"), src, loc, snip, raw_len=raw_len)) and scheme in TURN_SCHEMES:
@@ -196,6 +196,8 @@ def _scan_text(st: _State, text: str, src: str, loc: str) -> None:
                 if m.group("user") and m.group("pass"):
                     st.add_turn_cred(host, m.group("user"), m.group("pass"), _ev(src, loc, snip))
                     cred_hosts.add(host)
+            elif scheme in TURN_SCHEMES and parse_ice_host(m.group("host")) is not None:
+                turn_omitted = True
         if "{" in text and any(k in low for k in ("user", "cred", "pass")):
             for om in ICE_OBJ_RE.finditer(text):
                 if ("turn:" in (blk := om.group(0)).lower() or "turns:" in blk.lower()) and all(pair := turn_pair(blk)):
@@ -209,7 +211,7 @@ def _scan_text(st: _State, text: str, src: str, loc: str) -> None:
                 if (um := ICE_URI_RE.search(uri)) and has_ice_uri_context(uri, um, src, loc) and u and c and (ph := parse_ice_host(um.group("host"))) and ph[0] in st.ice_hosts:
                     st.add_turn_cred(ph[0], u, c, _ev(src, loc, bm.group(0)))
                     cred_hosts.add(ph[0])
-        if len(turn_hosts) == 1 and not (turn_hosts & cred_hosts) and all(pair := turn_pair(text, prefixed=True, allow_unquoted=loc.lower().endswith(ENV_EXTS))):
+        if len(turn_hosts) == 1 and not turn_omitted and not (turn_hosts & cred_hosts) and all(pair := turn_pair(text, prefixed=True, allow_unquoted=(low_loc := loc.lower()).endswith(ENV_EXTS), strip_comments=not low_loc.endswith(".properties"))):
             st.add_turn_cred(next(iter(turn_hosts)), *pair, _ev(src, loc, text[:_SNIP]))
     if (kv_re := st.rules["kv_re"]) is not None and ("=" in text or ":" in text) and any(k in low for k in st.rules["kv_lookup"]):
         for m in kv_re.finditer(text):
@@ -372,7 +374,6 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
             slot = merged.setdefault((spec["pid"], spec["key"], val), (spec, val, []))
             for ev in evs:
                 _append_ev(slot[2], ev)
-        key_count = 0
         for ckey, (spec, val, evs) in merged.items():
             pid, key = spec["pid"], spec["key"]
             rule, advice = st.rules["providers"][pid], ADVICE_INVESTIGATE
@@ -381,7 +382,6 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
                 _add_ice_host(st, val.split("://", 1)[0].lower(), host, url_port_str(val), evs[0].source, evs[0].location, val, raw_len=st.cand_raw_len.get(ckey, 0))
                 advice = ADVICE_REVIEW if is_non_routable_host(host) else ADVICE_INVESTIGATE
             result.leads.append(Lead(category=LeadCategory.CONFIG_KEY, value=f"{pid}:{key}={val}", subject=rule["where"], where_to_request=rule["where"], evidence_to_obtain=list(rule["evidence"]), confidence=Confidence.HIGH, source_refs=evs, notes=f"商业实时音视频（{rule['name']}）配置键静态提取；原值仅留存本地报告与调证文书。", advice=advice))
-            key_count += 1
         result.leads.extend(Lead(category=LeadCategory.BACKEND_CREDENTIAL, value=f"webrtc_turn:{h}={u}:{c}", subject=None, where_to_request=st.rules["turn_where"], evidence_to_obtain=list(st.rules["turn_ev"]), confidence=Confidence.HIGH, source_refs=evs, notes="静态提取的 WebRTC TURN 中继硬编码凭据；仅供有权机关依法核查服务器归属与日志，严禁未授权使用。", advice=(ADVICE_REVIEW if is_non_routable_host(h) else ADVICE_INVESTIGATE)) for (h, u, c), evs in sorted(st.turn_creds.items()))
         result.endpoints = st.collector.endpoints({"domain": 0, "ip": 1, "url": 2})
         has_rtc, has_screen = bool(st.providers or st.webrtc or st.ice_hosts), bool(st.evs["screen"])
@@ -397,4 +397,4 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
         if st.budget_hit:
             result.meta["rtc_screen_share_budget_exhausted"] = True
         if has_rtc or has_screen or has_wd or st.stun_filtered or takeover_emitted:
-            result.meta["rtc_screen_share"] = {"providers": sorted(st.providers), "commercial_key_count": key_count, "private_ice_relay_count": len(st.ice_hosts), "turn_credential_count": len(st.turn_creds), "public_stun_filtered_count": st.stun_filtered, "has_screen_capture": has_screen, "has_wireless_debug_cue": has_wd, "takeover_finding_emitted": takeover_emitted, "official_signer_suppressed": official_suppressed}
+            result.meta["rtc_screen_share"] = {"providers": sorted(st.providers), "commercial_key_count": len(merged), "private_ice_relay_count": len(st.ice_hosts), "turn_credential_count": len(st.turn_creds), "public_stun_filtered_count": st.stun_filtered, "has_screen_capture": has_screen, "has_wireless_debug_cue": has_wd, "takeover_finding_emitted": takeover_emitted, "official_signer_suppressed": official_suppressed}
