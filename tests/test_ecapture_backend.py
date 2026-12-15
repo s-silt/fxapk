@@ -2014,14 +2014,25 @@ def test_r4_ingest_ecapture_merges_existing_endpoint_evidence_without_stitching(
     assert "tls" not in ip_eps[0].enrichment
     assert all("passive_ja4s" not in (ev.provenance or {}) for ev in ip_eps[0].evidences)
 
-    # Same-snippet provenance-only upgrade merges in place without duplicating the evidence
+    # Distinct floor vs eCapture observations with same snippet stay separately tagged for provenance;
+    # same-source provenance-only upgrade merges in place without duplicating the evidence.
     eps_same = pcap_ingest.to_runtime_endpoints(pcap_ingest.PcapSummary(flows=[
         pcap_ingest.Flow("tcp", "10.0.0.5", 50100, "198.51.100.40", 443, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0),
         pcap_ingest.Flow("tcp", "198.51.100.40", 443, "10.0.0.5", 50100, packets=3, payload_bytes=240, first_ts=10.1, last_ts=11.1),
     ]))
     capture._ingest_ecapture_pcapng(ec_file, eps_same, [], [], floor_out)
-    assert len(eps_same) == 1 and len(eps_same[0].evidences) == 1
-    assert fp_s in (eps_same[0].evidences[0].provenance or {}).get("passive_ja4s", [])
+    assert len(eps_same) == 1 and len(eps_same[0].evidences) == 2
+    assert {(ev.provenance or {}).get("capture_source") for ev in eps_same[0].evidences} == {"floor", "ecapture"}
+    ec_ev = next(ev for ev in eps_same[0].evidences if (ev.provenance or {}).get("capture_source") == "ecapture")
+    assert fp_s in (ec_ev.provenance or {}).get("passive_ja4s", [])
+    eps_same_src = pcap_ingest.to_runtime_endpoints(pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50100, "198.51.100.40", 443, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0),
+        pcap_ingest.Flow("tcp", "198.51.100.40", 443, "10.0.0.5", 50100, packets=3, payload_bytes=240, first_ts=10.1, last_ts=11.1),
+    ]))
+    capture._tag_pcap_evidence_source(eps_same_src, "ecapture")
+    capture._ingest_ecapture_pcapng(ec_file, eps_same_src, [], [], floor_out)
+    assert len(eps_same_src) == 1 and len(eps_same_src[0].evidences) == 1
+    assert fp_s in (eps_same_src[0].evidences[0].provenance or {}).get("passive_ja4s", [])
 
     # Disjoint cross-file one-way flows must NOT fabricate state=established on the endpoint evidence
     ec_late_in = pcap_ingest.PcapSummary(flows=[
@@ -2191,3 +2202,321 @@ def test_r4_credential_dedup_requires_both_timestamps_inside_shared_window(tmp_p
     assert _run(100.32, 100.38, (90.0, 100.4), None) == 2
     # Both inside shared window & within 1s -> deduplicated to 1
     assert _run(100.32, 100.38, (90.0, 100.4), (100.3, 110.0)) == 1
+
+
+# ---------------------------------------------------------------------------
+# 12. Codex Astra 6.3 Slice C R5 regressions (Items 1, 2, 4, 5, 8)
+# ---------------------------------------------------------------------------
+
+
+def _build_raw_tcp_pcap(frames: list[tuple[float, str, int, str, int, int, bytes]]) -> bytes:
+    """Build a minimal LINKTYPE_RAW (101) IPv4/TCP pcap for connection-instance tests."""
+    import socket as _sock
+    import struct as _struct
+
+    out = bytearray(_struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 101))
+    for ts, src, sport, dst, dport, flags, app in frames:
+        ip_hdr = _struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45, 0, 40 + len(app), 0, 0, 64, 6, 0,
+            _sock.inet_aton(src), _sock.inet_aton(dst),
+        )
+        tcp_hdr = _struct.pack("!HHIIBBHHH", sport, dport, 1, 1, 0x50, flags, 65535, 0, 0)
+        pkt = ip_hdr + tcp_hdr + app
+        sec = int(ts)
+        usec = int(round((ts - sec) * 1_000_000))
+        out += _struct.pack("<IIII", sec, usec, len(pkt), len(pkt)) + pkt
+    return bytes(out)
+
+
+def test_r5_per_file_uid_attribution_does_not_bridge_disjoint_windows_or_sni(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #1: disjoint floor/eCapture intervals never bridge a gap socket; SNI attribution stays per-source."""
+    from fxapk.core.models import Endpoint
+    from fxapk.dynamic import pcap_ingest, socket_attr
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    rip = "198.51.100.80"
+    e_target = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=50000,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=100.0, last_ts=101.0,
+    )
+    e_other = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=59999,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10200, process="com.example.other", pid=222, first_ts=5.0, last_ts=250.0,
+    )
+    tbl = socket_attr.UidSockets(
+        entries=[e_target, e_other],
+        by_remote={(rip, 443): [e_target, e_other]},
+        by_conn={
+            ("tcp", 50000, rip, 443): [e_target],
+            ("tcp", 59999, rip, 443): [e_other],
+        },
+        target_uid=10100,
+    )
+    floor_s = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50000, rip, 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0, sni={"gap.example.test"}),
+    ])
+    ec_s = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50000, rip, 443, packets=2, payload_bytes=80, first_ts=220.0, last_ts=221.0, sni={"gap.example.test"}),
+    ])
+    combined = capture._merge_pcap_summaries(floor_s, ec_s)
+    # Sanity: legacy merged remote_endpoints would have collapsed [10, 221] into a false confirmed match
+    merged_naive = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(combined), tbl)
+    assert merged_naive[f"tcp/{rip}:443"]["attribution"] == "confirmed"
+
+    # Per-file independent attribution rejects bridging the gap -> ambiguous (not target), MITM stays partial
+    labeled = (("floor", floor_s), ("ecapture", ec_s))
+    pcap_attr, per_src = capture._attribute_pcap_sources(labeled, tbl)
+    assert pcap_attr[f"tcp/{rip}:443"]["is_target_app"] is not True
+    mitm_dom = Endpoint(kind="domain", value="gap.example.test", enrichment={"runtime": {"mitm_response_seen": True}})
+    qual = capture._build_capture_quality(
+        combined, [mitm_dom], pcap_attr, channel_ready=True,
+        snapshot_table=tbl, labeled_sources=labeled, source_attrs=per_src,
+    )
+    assert qual["dynamic_status"] == "partial" and qual["bidirectional_mitm_attributed_count"] == 0
+
+    # Cross-source SNI isolation: denied floor SNI 'a' must NOT inherit target verdict from eCapture SNI 'b' on same carrier
+    f_sni = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 51000, rip, 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0, sni={"a.example.test"}),
+    ])
+    e_sni = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 51001, rip, 443, packets=2, payload_bytes=80, first_ts=20.0, last_ts=21.0, sni={"b.example.test"}),
+    ])
+    src_attrs = {
+        "floor": {f"tcp/{rip}:443": {"is_target_app": False, "attribution": "confirmed"}},
+        "ecapture": {f"tcp/{rip}:443": {"is_target_app": True, "attribution": "confirmed"}},
+    }
+    merged_attr = capture._merge_per_source_attributions(list(src_attrs.values()))
+    assert merged_attr[f"tcp/{rip}:443"]["is_target_app"] is True
+    ep_a = pcap_ingest.to_runtime_endpoints(f_sni)[1]
+    capture._tag_pcap_evidence_source([ep_a], "floor")
+    ep_b = pcap_ingest.to_runtime_endpoints(e_sni)[1]
+    capture._tag_pcap_evidence_source([ep_b], "ecapture")
+    labeled_sni = (("floor", f_sni), ("ecapture", e_sni))
+    comb_sni = capture._merge_pcap_summaries(f_sni, e_sni)
+    capture._annotate_runtime_endpoints([ep_a, ep_b], comb_sni, merged_attr, source_summaries=labeled_sni, source_attrs=src_attrs)
+    assert ep_a.enrichment["runtime"]["target_attributed"] is False
+    assert ep_a.evidences[0].source == "runtime-derived"
+    assert ep_b.enrichment["runtime"]["target_attributed"] is True
+    assert ep_b.evidences[0].source == "runtime-pcap"
+    mitm_a = Endpoint(kind="domain", value="a.example.test", enrichment={"runtime": {"mitm_response_seen": True}})
+    q_sni = capture._build_capture_quality(
+        comb_sni, [mitm_a], merged_attr, channel_ready=True,
+        labeled_sources=labeled_sni, source_attrs=src_attrs,
+    )
+    assert q_sni["bidirectional_mitm_attributed_count"] == 0 and q_sni["dynamic_status"] == "partial"
+
+
+def test_r5_tcp_payload_epochs_reject_control_packet_extension_and_tuple_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #2: reused TCP 5-tuple with old out payload + new control ACK + new in payload stays partial."""
+    from fxapk.dynamic import pcap_ingest, socket_attr
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    cli, srv = "10.0.0.5", "198.51.100.81"
+    SYN, SYNACK, ACK, PSHACK, FINACK = 0x02, 0x12, 0x10, 0x18, 0x11
+
+    e_tgt = socket_attr.SocketEntry(
+        proto="tcp", local_ip=cli, local_port=50000,
+        remote_ip=srv, remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=100.0, last_ts=101.0,
+    )
+    tbl = socket_attr.UidSockets(
+        entries=[e_tgt],
+        by_remote={(srv, 443): [e_tgt]},
+        by_conn={("tcp", 50000, srv, 443): [e_tgt]},
+        target_uid=10100,
+    )
+    attr = {f"tcp/{srv}:443": {"is_target_app": True, "attribution": "confirmed"}}
+
+    # A) Old out payload (t=11) + FIN + new SYN (t=100) + 0-byte out ACK (t=100.2) + new in payload (t=100.3) -> partial
+    reuse_raw = _build_raw_tcp_pcap([
+        (10.0, cli, 50000, srv, 443, SYN, b""),
+        (10.1, cli, 50000, srv, 443, SYN, b""),  # SYN retransmit before payload must stay gen 0
+        (10.2, srv, 443, cli, 50000, SYNACK, b""),
+        (11.0, cli, 50000, srv, 443, PSHACK, b"old-out"),
+        (12.0, cli, 50000, srv, 443, FINACK, b""),
+        (100.0, cli, 50000, srv, 443, SYN, b""),
+        (100.1, srv, 443, cli, 50000, SYNACK, b""),
+        (100.2, cli, 50000, srv, 443, ACK, b""),
+        (100.3, srv, 443, cli, 50000, PSHACK, b"new-in"),
+    ])
+    ec_reuse = pcap_ingest.parse_pcap_bytes(reuse_raw)
+    f_out = next(f for f in ec_reuse.flows if f.src_ip == cli)
+    f_in = next(f for f in ec_reuse.flows if f.src_ip == srv)
+    assert f_out.last_ts == 100.2 and f_out.payload_last_ts == 11.0
+    assert f_out.payload_epochs == [(0, 11.0, 11.0)]
+    assert f_in.payload_epochs == [(1, 100.3, 100.3)]
+    merged = capture._merge_pcap_summaries(pcap_ingest.PcapSummary(flows=[]), ec_reuse)
+    q_reuse = capture._build_capture_quality(merged, [], attr, channel_ready=True, snapshot_table=tbl)
+    assert q_reuse["dynamic_status"] == "partial" and q_reuse["bidirectional_floor_count"] == 0
+
+    # B) Missed SYN on reused connection (FIN then SYN+ACK within tolerance window) -> still splits conn_gen -> partial
+    missed_syn_raw = _build_raw_tcp_pcap([
+        (99.0, cli, 50000, srv, 443, PSHACK, b"old-out"),
+        (99.5, cli, 50000, srv, 443, FINACK, b""),
+        (100.0, srv, 443, cli, 50000, SYNACK, b""),
+        (100.2, srv, 443, cli, 50000, PSHACK, b"new-in"),
+    ])
+    ec_missed = pcap_ingest.parse_pcap_bytes(missed_syn_raw)
+    q_missed = capture._build_capture_quality(ec_missed, [], attr, channel_ready=True, snapshot_table=tbl)
+    assert q_missed["dynamic_status"] == "partial" and q_missed["bidirectional_floor_count"] == 0
+
+    # C) Legitimate bidirectional payload in same conn_gen (with initial SYN retransmit) -> complete
+    ok_raw = _build_raw_tcp_pcap([
+        (100.0, cli, 50000, srv, 443, SYN, b""),
+        (100.05, cli, 50000, srv, 443, SYN, b""),
+        (100.1, srv, 443, cli, 50000, SYNACK, b""),
+        (100.2, cli, 50000, srv, 443, PSHACK, b"req"),
+        (100.3, srv, 443, cli, 50000, PSHACK, b"resp"),
+    ])
+    ec_ok = pcap_ingest.parse_pcap_bytes(ok_raw)
+    q_ok = capture._build_capture_quality(ec_ok, [], attr, channel_ready=True, snapshot_table=tbl)
+    assert q_ok["dynamic_status"] == "complete" and q_ok["bidirectional_floor_count"] == 1
+
+    # D) Overflow beyond 16 payload epochs fails closed when only epoch 17 overlaps the socket
+    frames_ov: list[tuple[float, str, int, str, int, int, bytes]] = []
+    for gen in range(18):
+        t0 = 10.0 + gen * 5.0
+        if gen == 17:
+            t0 = 100.0
+        frames_ov.extend([
+            (t0, cli, 50000, srv, 443, SYN, b""),
+            (t0 + 0.1, srv, 443, cli, 50000, SYNACK, b""),
+            (t0 + 0.2, cli, 50000, srv, 443, PSHACK, b"q"),
+            (t0 + 0.3, srv, 443, cli, 50000, PSHACK, b"r"),
+            (t0 + 0.4, cli, 50000, srv, 443, FINACK, b""),
+        ])
+    ec_ov = pcap_ingest.parse_pcap_bytes(_build_raw_tcp_pcap(frames_ov))
+    assert any(f.epochs_overflow for f in ec_ov.flows)
+    q_ov = capture._build_capture_quality(ec_ov, [], attr, channel_ready=True, snapshot_table=tbl)
+    assert q_ov["dynamic_status"] == "partial" and q_ov["bidirectional_floor_count"] == 0
+
+
+def test_r5_provenance_pruning_per_source_and_order_independent_sni_masquerade(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """R5 #4 & #5: denied floor record never gains eCapture fingerprints; SNI_MASQUERADE_KEY is order-independent."""
+    from fxapk.core.models import SNI_MASQUERADE_KEY
+    from fxapk.dynamic import pcap_ingest
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    ec_file = tmp_path / "ecapture.pcapng"
+    ec_file.write_bytes(_pcapng_shb("<"))
+    rip = "198.51.100.82"
+    fp_bad = "t1302h2_1301_bad000000001"
+    fp_good = "t1302h2_1301_900d00000002"
+    fp_shared = "t1302h2_1301_5a5a00000003"
+
+    floor_s = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", rip, 443, "10.0.0.5", 52001, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0, ja4s={fp_bad, fp_shared}),
+    ])
+    ec_s = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", rip, 8443, "10.0.0.5", 52002, packets=2, payload_bytes=100, first_ts=20.0, last_ts=21.0, ja4s={fp_good, fp_shared}),
+    ])
+    eps = pcap_ingest.to_runtime_endpoints(floor_s)
+    monkeypatch.setattr(pcap_ingest, "parse_pcap", lambda _p: ec_s)
+    combined, _, _ = capture._ingest_ecapture_pcapng(ec_file, eps, [], [], floor_s)
+    src_attrs = {
+        "floor": {f"tcp/{rip}:443": {"is_target_app": False, "attribution": "confirmed"}},
+        "ecapture": {f"tcp/{rip}:8443": {"is_target_app": True, "attribution": "confirmed"}},
+    }
+    merged_attr = capture._merge_per_source_attributions(list(src_attrs.values()))
+    capture._annotate_runtime_endpoints(
+        eps, combined, merged_attr,
+        source_summaries=(("floor", floor_s), ("ecapture", ec_s)),
+        source_attrs=src_attrs,
+    )
+    ip_ep = next(ep for ep in eps if ep.kind == "ip" and ep.value == rip)
+    assert ip_ep.enrichment["tls"]["ja4s_values"] == sorted([fp_good, fp_shared])
+    ev_floor = next(ev for ev in ip_ep.evidences if (ev.provenance or {}).get("capture_source") == "floor")
+    ev_ec = next(ev for ev in ip_ep.evidences if (ev.provenance or {}).get("capture_source") == "ecapture")
+    assert "passive_ja4s" not in (ev_floor.provenance or {})
+    assert ev_floor.source == "runtime-derived"
+    assert (ev_ec.provenance or {}).get("passive_ja4s") == sorted([fp_good, fp_shared])
+    assert ev_ec.source == "runtime-pcap"
+
+    # R5 #5: SNI_MASQUERADE_KEY identical regardless of floor->ecapture vs ecapture->floor order
+    ip_m = "198.51.100.83"
+    s_a = pcap_ingest.PcapSummary(
+        flows=[
+            pcap_ingest.Flow("tcp", "10.0.0.5", 53001, ip_m, 30135, packets=2, payload_bytes=60, first_ts=1.0, last_ts=2.0, sni={"std.example.test", "both.example.test"}),
+        ],
+        dns_queries={"masq.example.test"},
+    )
+    s_b = pcap_ingest.PcapSummary(
+        flows=[
+            pcap_ingest.Flow("tcp", "10.0.0.5", 53002, ip_m, 30135, packets=2, payload_bytes=60, first_ts=3.0, last_ts=4.0, sni={"masq.example.test"}),
+            pcap_ingest.Flow("tcp", "10.0.0.5", 53003, ip_m, 443, packets=2, payload_bytes=60, first_ts=3.0, last_ts=4.0, sni={"std.example.test"}),
+            pcap_ingest.Flow("tcp", "10.0.0.5", 53004, ip_m, 40000, packets=2, payload_bytes=60, first_ts=3.0, last_ts=4.0, sni={"both.example.test"}),
+        ],
+    )
+
+    def _merge_order(first: Any, second: Any) -> dict[str, Any]:
+        out_eps = pcap_ingest.to_runtime_endpoints(first)
+        monkeypatch.setattr(pcap_ingest, "parse_pcap", lambda _p, _s=second: _s)
+        capture._ingest_ecapture_pcapng(ec_file, out_eps, [], [], first)
+        return {
+            ep.value: ep.enrichment.get(SNI_MASQUERADE_KEY)
+            for ep in out_eps
+            if ep.kind == "domain"
+        }
+
+    res_ab = _merge_order(s_a, s_b)
+    res_ba = _merge_order(s_b, s_a)
+    assert res_ab == res_ba == {
+        "masq.example.test": {"carriers": [f"{ip_m}:30135/tcp"]},
+        "std.example.test": None,
+        "both.example.test": {"carriers": [f"{ip_m}:30135/tcp", f"{ip_m}:40000/tcp"]},
+    }
+
+
+def test_r5_ecapture_parse_failure_propagates_through_gates_merge_and_readiness(tmp_path: Path) -> None:
+    """R5 #8: eCapture-only parse failure survives merge_capture_quality and triggers packet_capture_parse_incomplete."""
+    from fxapk.core.closure.gates import evaluate_capture_quality
+    from fxapk.core.models import Report
+    from fxapk.dynamic import capture_plan, merge, pcap_ingest
+
+    # Non-eCapture baseline omits ecapture_parse_status key (preserves exact 17-key contract)
+    base_q = evaluate_capture_quality({})
+    assert "ecapture_parse_status" not in base_q and len(base_q) == 17
+
+    # No floor file + eCapture parse_error
+    bad_ec = pcap_ingest.PcapSummary(flows=[], parse_status="parse_error", error="corrupt")
+    q = capture._build_capture_quality(
+        bad_ec, [], {}, channel_ready=True,
+        floor_parse_status="absent", ecapture_parse_status="parse_error",
+    )
+    assert q["dynamic_status"] == "failed"
+    assert q["floor_parse_status"] == "absent"
+    assert q["ecapture_parse_status"] == "parse_error"
+    assert q["reason"] == "ecapture pcapng parse failed (parse_error); empty result does not imply zero traffic"
+
+    rt_path = tmp_path / "runtime_report.json"
+    rt_path.write_text(json.dumps({
+        "capture_signals": {"quality": q, "ecapture_parse_status": "parse_error"},
+    }), encoding="utf-8")
+    rep = Report(package_name="app.example.test", leads=[], endpoints=[], findings=[], analyzer_status={}, meta={})
+    norm = merge.merge_capture_quality(rep, str(rt_path))
+    assert norm["dynamic_status"] == "failed"
+    assert norm["floor_parse_status"] == "absent"
+    assert norm["ecapture_parse_status"] == "parse_error"
+    assert norm["reason"] == "ecapture pcapng parse failed (parse_error); empty result does not imply zero traffic"
+    readiness = capture_plan.capture_evidence_readiness(rep)
+    assert "packet_capture_parse_incomplete" in readiness["gaps"]
+
+    # Floor ok + eCapture parse_error keeps floor_parse_status="ok" and still records gap
+    q_ok_floor = capture._build_capture_quality(
+        pcap_ingest.PcapSummary(flows=[], parse_status="ok"), [], {}, channel_ready=True,
+        floor_parse_status="ok", ecapture_parse_status="truncated",
+    )
+    assert q_ok_floor["floor_parse_status"] == "ok"
+    assert q_ok_floor["ecapture_parse_status"] == "truncated"
+    assert "packet_capture_parse_incomplete" in capture_plan.capture_evidence_readiness(
+        {"meta": {"capture_quality": q_ok_floor}},
+    )["gaps"]

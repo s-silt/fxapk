@@ -499,6 +499,9 @@ def _sni_carriers(summary: PcapSummary) -> dict[str, set[str]]:
 _GREASE = {(b << 8) | b for b in range(0x0A, 0x100, 0x10)}
 
 
+_MAX_FLOW_PAYLOAD_EPOCHS = 16
+
+
 @dataclass
 class Flow:
     """一条按 5 元组聚合的流（方向：src→dst）。"""
@@ -520,6 +523,10 @@ class Flow:
     flags: set[str] = field(default_factory=set)  # 本方向见到的 TCP 标志：syn/ack/synack/rst/fin/psh
     flow_shape_lengths: list[tuple[float, int]] = field(default_factory=list, repr=False)
     payload_bytes: int = 0  # 本方向 L4 应用层载荷累计字节（TCP：TCP 头之后）
+    payload_first_ts: float = 0.0
+    payload_last_ts: float = 0.0
+    payload_epochs: list[tuple[int, float, float]] = field(default_factory=list, repr=False)
+    epochs_overflow: bool = False
     # QUIC（HTTP/3）长包头明文元数据（RFC 9000 §17.2，纯 stdlib、无需解密）——供 h3 归因 + 按连接 ID
     # 跨 IP 迁移/NAT 重绑关联（五元组聚合做不到）。各 set 有 per-flow 上限（见 _MAX_QUIC_CIDS）。
     quic_versions: set[str] = field(default_factory=set)
@@ -704,11 +711,12 @@ def _parse_reader(reader: _BoundedReader) -> PcapSummary:
     asm = _HelloReassembler()  # 每份 pcap 独立、无模块级态（并行分析器安全）
     sasm = _ServerHandshakeReassembler()  # 服务端 TLS ServerHello/TLS<=1.2 Certificate 重组器（≤64KiB）
     qdec = _QuicDecryptor()    # QUIC Initial 解密态（密钥缓存 + CRYPTO 重组），同样每份 pcap 独立
+    tcp_gens: dict[tuple, list] = {}  # 无向 TCP 四元组 → [conn_gen, saw_data_or_close, saw_close]
     diag: dict[str, object] = {}  # 迭代器回传：某记录/块声明字节数超出实际 → 文件中途截断
     try:
         for ts, linktype, frame in _iter_frames_reader(reader, diag):
             try:
-                _process_frame(ts, linktype, frame, flows, summ, asm, qdec, sasm)
+                _process_frame(ts, linktype, frame, flows, summ, asm, qdec, sasm, tcp_gens)
             except Exception:  # noqa: BLE001 - 单包坏不影响其余
                 logger.debug("[pcap] 跳过坏包", exc_info=True)
     except (_CaptureBudgetExceeded, _CaptureReadError):
@@ -1197,6 +1205,7 @@ def _process_frame(
     ts: float, linktype: int, frame: bytes, flows: dict, summ: PcapSummary,
     asm: _HelloReassembler, qdec: "_QuicDecryptor",
     sasm: "_ServerHandshakeReassembler | None" = None,
+    tcp_gens: dict[tuple, list] | None = None,
 ) -> None:
     et, ipp = _strip_link(linktype, frame)
     if not ipp:
@@ -1233,9 +1242,44 @@ def _process_frame(
     f.packets += 1
     f.bytes_ += len(frame)
     f.last_ts = ts
-    if app and len(app) <= 65535 and len(flows) <= 256 and len(f.flow_shape_lengths) < 32:
-        f.flow_shape_lengths.append((ts, len(app)))
+    conn_gen = 0
+    gstate: list | None = None
+    if proto_num == 6 and tcp_gens is not None:
+        ep_a = (src_ip, sport)
+        ep_b = (dst_ip, dport)
+        ukey = (ep_a, ep_b) if ep_a <= ep_b else (ep_b, ep_a)
+        gstate = tcp_gens.get(ukey)
+        if gstate is None:
+            gstate = [0, False, False]  # [conn_gen, saw_data_or_close, saw_close]
+            tcp_gens[ukey] = gstate
+        if ((tcp_flags & 0x12) == 0x02 and gstate[1]) or ((tcp_flags & 0x12) == 0x12 and gstate[2]):
+            gstate[0] += 1
+            gstate[1] = False
+            gstate[2] = False
+        conn_gen = int(gstate[0])
+    if app:
+        if len(app) <= 65535 and len(flows) <= 256 and len(f.flow_shape_lengths) < 32:
+            f.flow_shape_lengths.append((ts, len(app)))
+        if ts and (f.payload_first_ts == 0.0 or ts < f.payload_first_ts):
+            f.payload_first_ts = ts
+        if ts > f.payload_last_ts:
+            f.payload_last_ts = ts
+        if f.payload_epochs and f.payload_epochs[-1][0] == conn_gen:
+            prev_gen, p_ft, p_lt = f.payload_epochs[-1]
+            new_ft = ts if (ts and (p_ft == 0.0 or ts < p_ft)) else p_ft
+            new_lt = ts if ts > p_lt else p_lt
+            f.payload_epochs[-1] = (prev_gen, new_ft, new_lt)
+        elif len(f.payload_epochs) < _MAX_FLOW_PAYLOAD_EPOCHS:
+            f.payload_epochs.append((conn_gen, ts, ts))
+        else:
+            f.epochs_overflow = True
     f.payload_bytes += len(app)  # TCP/UDP 均计 L4 应用层载荷（UDP C2/QUIC 只有 UDP 载荷也算有载荷）
+    if gstate is not None:
+        if tcp_flags & 0x05:  # FIN (0x01) or RST (0x04)
+            gstate[1] = True
+            gstate[2] = True
+        elif app:
+            gstate[1] = True
     if proto_num == 6:
         for name, bit in (("fin", 0x01), ("syn", 0x02), ("rst", 0x04), ("psh", 0x08), ("ack", 0x10)):
             if tcp_flags & bit:
@@ -2390,8 +2434,12 @@ def to_report_leads(
                 "SNI 系伪装、不代表运营方；调证对象是本 IP:端口（向其 IDC/云厂商调租户实名与访问日志），"
                 "**不是**被冒充域名的运营方。伪装本身是自建协议混流的加重信号。"
             )
-        lead_fp_denied = fp_app_attr is not None and runtime_evidence.is_denied(
-            runtime_evidence.verdict_for_endpoint(fp_app_attr, re.proto, re.ip, re.port)
+        lead_source = _endpoint_source(re.proto, re.ip, re.port, app_attr)
+        lead_fp_denied = lead_source == _UNATTRIBUTED_SOURCE or (
+            fp_app_attr is not None
+            and runtime_evidence.is_denied(
+                runtime_evidence.verdict_for_endpoint(fp_app_attr, re.proto, re.ip, re.port)
+            )
         )
         leads.append(
             Lead(
@@ -2403,7 +2451,7 @@ def to_report_leads(
                 source_refs=[
                     Evidence(
                         # 归因判定不属于目标应用时降为 runtime-derived，见 _endpoint_source。
-                        source=_endpoint_source(re.proto, re.ip, re.port, app_attr),
+                        source=lead_source,
                         location="pcap",
                         snippet=(
                             f"->{value} state={re.state} out={re.out_bytes}B in={re.in_bytes}B "
@@ -3278,20 +3326,37 @@ def _merge_passive_tls_enrichment(enr: dict, new_tls: object) -> bool:
     return True
 
 
+def _raw_passive_pcap_fps(ev: object) -> tuple[set[str], set[str]]:
+    """读取单条 ``pcap`` 证据 provenance 中的原始被动 JA4S/JA4X（不按 source/scope 过滤，供撤回比对）。"""
+    if not isinstance(ev, dict) or ev.get("location") != "pcap":
+        return set(), set()
+    prov = ev.get("provenance")
+    if not isinstance(prov, dict):
+        return set(), set()
+    return (
+        {v for v in (prov.get("passive_ja4s") or []) if isinstance(v, str) and v},
+        {v for v in (prov.get("passive_ja4x") or []) if isinstance(v, str) and v},
+    )
+
+
 def _surviving_passive_pcap_fps(evs: list) -> tuple[set[str], set[str]]:
-    """从端点存活的非否定（非 ``runtime-derived``）``pcap`` 证据 provenance 收集被动 JA4S/JA4X。"""
+    """从端点存活的当前案件（``case_evidence``）非否定 ``pcap`` 证据 provenance 收集被动 JA4S/JA4X。"""
     surviving_s: set[str] = set()
     surviving_x: set[str] = set()
     for ev in evs:
         if not isinstance(ev, dict):
             continue
-        if ev.get("location") != "pcap" or ev.get("source") == _UNATTRIBUTED_SOURCE:
+        raw_scope = ev.get("scope")
+        scope_val = raw_scope.value if isinstance(raw_scope, EvidenceScope) else raw_scope
+        if (
+            ev.get("location") != "pcap"
+            or ev.get("source") == _UNATTRIBUTED_SOURCE
+            or scope_val != EvidenceScope.CASE_EVIDENCE.value
+        ):
             continue
-        prov = ev.get("provenance")
-        if not isinstance(prov, dict):
-            continue
-        surviving_s.update(v for v in (prov.get("passive_ja4s") or []) if isinstance(v, str) and v)
-        surviving_x.update(v for v in (prov.get("passive_ja4x") or []) if isinstance(v, str) and v)
+        ev_s, ev_x = _raw_passive_pcap_fps(ev)
+        surviving_s.update(ev_s)
+        surviving_x.update(ev_x)
     return surviving_s, surviving_x
 
 
@@ -3350,6 +3415,8 @@ def _merge_runtime_endpoint_dicts(
     fresh: list[dict],
     *,
     locally_denied_ips: set[str] | None = None,
+    capture_fingerprint: str | None = None,
+    allow_legacy_revoke: bool = True,
 ) -> int:
     """把运行时端点并进 ``payload["endpoints"]``（按 (kind, value) 去重）。返回新增数。
 
@@ -3384,10 +3451,18 @@ def _merge_runtime_endpoint_dicts(
             before_s, before_x = _surviving_passive_pcap_fps(evs)
             # 与 leads 侧同法：本次归因判否的那条观测，撤销它此前写下的 observed-contact 证据（含旧版内联指纹 snippet）。
             # 不撤销的话两条并存，端点仍带着旧的 runtime-pcap，降档在端点侧同样落空。
-            revoked = _revoke_superseded_pcap_evidence(evs, ep["evidences"])
-            _normalize_legacy_pcap_evidence(evs, ep["evidences"])
+            revoked = _revoke_superseded_pcap_evidence(
+                evs, ep["evidences"], allow_legacy_unfingerprinted=allow_legacy_revoke,
+            )
+            _normalize_legacy_pcap_evidence(
+                evs, ep["evidences"], allow_legacy_unfingerprinted=allow_legacy_revoke,
+            )
             if locally_denied_ips and ep["value"] in locally_denied_ips:
-                _strip_same_source_retracted_pcap_fps(evs, ep["evidences"])
+                _strip_same_source_retracted_pcap_fps(
+                    evs, ep["evidences"],
+                    capture_fingerprint=capture_fingerprint,
+                    allow_legacy_unfingerprinted=False,
+                )
             # ★去重：同一份 pcap 重复 --into 时，此前每次都把同样的证据再追加一遍，
             #   报告里同一条连接被列 N 次，读的人以为观测到了 N 次。
             seen = {
@@ -3417,7 +3492,12 @@ def _merge_runtime_endpoint_dicts(
     return added
 
 
-def _restamp_runtime_endpoint_evidence(payload: dict, fresh: list[dict]) -> int:
+def _restamp_runtime_endpoint_evidence(
+    payload: dict,
+    fresh: list[dict],
+    *,
+    capture_fingerprint: str | None = None,
+) -> int:
     """幂等闸拦下重复合并时，仍让**归因结论**落到端点证据上。返回重标的端点数。
 
     ★闸的目的是防止字节数/连接数二次累加（那会凭空长出观测强度、直接改变闭环结论），
@@ -3456,16 +3536,21 @@ def _restamp_runtime_endpoint_evidence(payload: dict, fresh: list[dict]) -> int:
         before_s, before_x = _surviving_passive_pcap_fps(evs)
         # 显式翻案（TARGET 恢复）走原位替换：同一观测只留一条、来源换成本轮结论，
         # 不靠"撤销+追加"拼两条——那会让升档后旧的 runtime-derived 与新的 runtime-pcap 并存。
-        replaced = _replace_same_observation_evidence(evs, incoming)
+        replaced = _replace_same_observation_evidence(evs, incoming, allow_legacy_unfingerprinted=True)
         # 撤销：仅当本轮证据取代了旧证据（降档）才有事可做，返回 0 是常态、不是"无需更新"。
-        revoked = _revoke_superseded_pcap_evidence(evs, incoming)
+        revoked = _revoke_superseded_pcap_evidence(evs, incoming, allow_legacy_unfingerprinted=True)
+        stripped = _strip_same_source_retracted_pcap_fps(
+            evs, incoming,
+            capture_fingerprint=capture_fingerprint,
+            allow_legacy_unfingerprinted=True,
+        )
         seen = {
-            (str(e.get("source")), str(e.get("location")), str(e.get("snippet")), _obs_ts_key(e))
+            (str(e.get("source")), str(e.get("location")), str(e.get("snippet")), _obs_ts_key(e), _ev_capture_fingerprint(e))
             for e in evs if isinstance(e, dict)
         }
         added = 0
         for e in incoming:
-            sig = (str(e.get("source")), str(e.get("location")), str(e.get("snippet")), _obs_ts_key(e))
+            sig = (str(e.get("source")), str(e.get("location")), str(e.get("snippet")), _obs_ts_key(e), _ev_capture_fingerprint(e))
             if sig not in seen:
                 seen.add(sig)
                 evs.append(e)
@@ -3508,7 +3593,7 @@ def _restamp_runtime_endpoint_evidence(payload: dict, fresh: list[dict]) -> int:
             or fps_stripped
         )
         tls_changed = _reconcile_passive_tls_enrichment(hit, evs, new_tls, has_denial=has_denial)
-        if replaced or revoked or added or runtime_changed or tls_changed:
+        if replaced or revoked or stripped or added or runtime_changed or tls_changed:
             restamped += 1
     return restamped
 
@@ -3605,8 +3690,60 @@ def _matches_legacy_pcap_snippet(old_snippet: str, new_snippet: str) -> bool:
     return False
 
 
-def _strip_same_source_retracted_pcap_fps(existing: list, incoming: list) -> int:
-    """当本轮捕获局部判否撤回被动 JA4S/JA4X、但跨捕获聚合仍保持同源（runtime-pcap）时，原位更新对应旧证据。"""
+def _ev_capture_fingerprint(evidence: object) -> str | None:
+    prov = evidence.get("provenance") if isinstance(evidence, dict) else getattr(evidence, "provenance", None)
+    if isinstance(prov, dict):
+        val = prov.get("capture_fingerprint")
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _stamp_capture_fingerprint(evidences: list, fingerprint: str) -> None:
+    """将所属采集指纹写入 PCAP 证据的 ``provenance['capture_fingerprint']``，避免不同抓包误互相撤回。"""
+    if not fingerprint:
+        return
+    for ev in evidences:
+        if isinstance(ev, dict):
+            if ev.get("location") != "pcap":
+                continue
+            prov = ev.get("provenance")
+            stamped = dict(prov) if isinstance(prov, dict) else {}
+            stamped["capture_fingerprint"] = fingerprint
+            ev["provenance"] = stamped
+        elif isinstance(ev, Evidence) and ev.location == "pcap":
+            prov = ev.provenance
+            stamped = dict(prov) if isinstance(prov, dict) else {}
+            stamped["capture_fingerprint"] = fingerprint
+            ev.provenance = stamped
+
+
+def _observations_match(
+    old_ev: object,
+    new_ev: object,
+    *,
+    allow_legacy_unfingerprinted: bool = True,
+) -> bool:
+    """两条证据须观测时间兼容，且当双方或新证据带 ``capture_fingerprint`` 时不得跨捕获匹配。"""
+    if not _observations_timestamp_compatible(old_ev, new_ev):
+        return False
+    old_fp = _ev_capture_fingerprint(old_ev)
+    new_fp = _ev_capture_fingerprint(new_ev)
+    if new_fp is not None:
+        if old_fp is not None:
+            return old_fp == new_fp
+        return allow_legacy_unfingerprinted
+    return True
+
+
+def _strip_same_source_retracted_pcap_fps(
+    existing: list,
+    incoming: list,
+    *,
+    capture_fingerprint: str | None = None,
+    allow_legacy_unfingerprinted: bool = False,
+) -> int:
+    """按 ``capture_fingerprint`` 精确撤回同源（含 ``runtime-pcap`` 与 ``runtime-derived``）旧证据的被动 JA4S/JA4X。"""
     by_key: dict[tuple[str, str, str, str], list[dict]] = {}
     for ev in incoming:
         if not isinstance(ev, dict) or ev.get("location") != "pcap":
@@ -3615,21 +3752,32 @@ def _strip_same_source_retracted_pcap_fps(existing: list, incoming: list) -> int
         by_key.setdefault((str(ev.get("source", "")), loc, snip, scope), []).append(ev)
     if not by_key:
         return 0
+    known_fps = {fp for e in existing if (fp := _ev_capture_fingerprint(e)) is not None}
+    allow_legacy = allow_legacy_unfingerprinted and (
+        capture_fingerprint is None or capture_fingerprint not in known_fps
+    )
     changed = 0
     for idx, ev in enumerate(existing):
         if not isinstance(ev, dict) or ev.get("location") != "pcap":
             continue
+        old_fp = _ev_capture_fingerprint(ev)
+        if capture_fingerprint is not None:
+            if old_fp is not None:
+                if old_fp != capture_fingerprint:
+                    continue
+            elif not allow_legacy:
+                continue
         loc, snip, scope = _serialized_evidence_identity(ev)
         cands = by_key.get((str(ev.get("source", "")), loc, snip, scope))
         if not cands:
             continue
-        old_s, old_x = _surviving_passive_pcap_fps([ev])
+        old_s, old_x = _raw_passive_pcap_fps(ev)
         if not (old_s or old_x):
             continue
         for cand in cands:
-            if not _observations_timestamp_compatible(ev, cand):
+            if not _observations_match(ev, cand, allow_legacy_unfingerprinted=allow_legacy):
                 continue
-            new_s, new_x = _surviving_passive_pcap_fps([cand])
+            new_s, new_x = _raw_passive_pcap_fps(cand)
             if not (old_s <= new_s and old_x <= new_x):
                 existing[idx] = dict(cand)
                 changed += 1
@@ -3637,8 +3785,13 @@ def _strip_same_source_retracted_pcap_fps(existing: list, incoming: list) -> int
     return changed
 
 
-def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
-    """就地撤销被本轮取代的旧证据（精确匹配与旧版内联 JA4S/JA4X 均校验观测时间兼容）。"""
+def _revoke_superseded_pcap_evidence(
+    existing: list,
+    incoming: list,
+    *,
+    allow_legacy_unfingerprinted: bool = True,
+) -> int:
+    """就地撤销被本轮取代的旧证据（精确匹配与旧版内联 JA4S/JA4X 均校验观测时间与捕获指纹兼容）。"""
     exact_rules: dict[tuple[str, str, str], list[tuple[frozenset[str], dict]]] = {}
     pcap_rules: dict[tuple[str, str], list[tuple[str, frozenset[str], dict]]] = {}
     for ev in incoming:
@@ -3655,6 +3808,7 @@ def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
             pcap_rules.setdefault((loc, scope), []).append((snip, replaced, ev))
     if not exact_rules:
         return 0
+    known_fps = {fp for e in existing if (fp := _ev_capture_fingerprint(e)) is not None}
     dropped = 0
     kept = []
     for ev in existing:
@@ -3663,7 +3817,11 @@ def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
             src = str(ev.get("source", ""))
             e_rules = exact_rules.get(ident)
             if e_rules and any(
-                src in replaced and _observations_timestamp_compatible(ev, new_ev)
+                src in replaced
+                and _observations_match(
+                    ev, new_ev,
+                    allow_legacy_unfingerprinted=allow_legacy_unfingerprinted and _ev_capture_fingerprint(new_ev) not in known_fps,
+                )
                 for replaced, new_ev in e_rules
             ):
                 dropped += 1
@@ -3672,7 +3830,10 @@ def _revoke_superseded_pcap_evidence(existing: list, incoming: list) -> int:
             p_rules = pcap_rules.get((loc, scope))
             if p_rules and any(
                 src in replaced
-                and _observations_timestamp_compatible(ev, new_ev)
+                and _observations_match(
+                    ev, new_ev,
+                    allow_legacy_unfingerprinted=allow_legacy_unfingerprinted and _ev_capture_fingerprint(new_ev) not in known_fps,
+                )
                 and _matches_legacy_pcap_snippet(old_snip, new_snip)
                 for new_snip, replaced, new_ev in p_rules
             ):
@@ -3688,6 +3849,7 @@ def _merge_runtime_into_lead_dict_preserving_timestamps(
     runtime_lead: dict,
     *,
     restored: set[tuple[str, str, str]] | None = None,
+    allow_legacy_unfingerprinted: bool = True,
 ) -> tuple[bool, bool]:
     """调用 ``merge_runtime_into_lead_dict``，但阻止不同 ``observed_at`` 的精确否定撤销旧观测。"""
     refs = existing.get("source_refs")
@@ -3702,13 +3864,20 @@ def _merge_runtime_into_lead_dict_preserving_timestamps(
             if replaced:
                 sup_rules.setdefault(_serialized_evidence_identity(ev), []).append((replaced, ev))
         if sup_rules:
+            known_fps = {fp for r in refs if (fp := _ev_capture_fingerprint(r)) is not None}
             kept: list = []
             for idx, ref in enumerate(refs):
                 if isinstance(ref, dict):
                     rules = sup_rules.get(_serialized_evidence_identity(ref))
                     src = str(ref.get("source", ""))
                     matching = [new_ev for replaced, new_ev in (rules or ()) if src in replaced]
-                    if matching and all(not _observations_timestamp_compatible(ref, new_ev) for new_ev in matching):
+                    if matching and all(
+                        not _observations_match(
+                            ref, new_ev,
+                            allow_legacy_unfingerprinted=allow_legacy_unfingerprinted and _ev_capture_fingerprint(new_ev) not in known_fps,
+                        )
+                        for new_ev in matching
+                    ):
                         stashed.append((idx, ref))
                         continue
                 kept.append(ref)
@@ -3776,18 +3945,32 @@ def _merge_runtime_into_lead_dict_preserving_timestamps(
     return case_merged, ledger_changed
 
 
-def _normalize_legacy_pcap_evidence(existing: list, incoming: list) -> int:
-    """将已有列表中同源、同观测、仅因旧版内联 JA4S/JA4X 不同的 PCAP 证据原位规范化，防止无归因回放重复追加。"""
+def _prov_without_capture_fp(evidence: dict) -> dict:
+    prov = evidence.get("provenance")
+    if not isinstance(prov, dict):
+        return {}
+    return {k: v for k, v in prov.items() if k != "capture_fingerprint"}
+
+
+def _normalize_legacy_pcap_evidence(
+    existing: list,
+    incoming: list,
+    *,
+    allow_legacy_unfingerprinted: bool = True,
+    adopt_unfingerprinted: bool = False,
+) -> int:
+    """将已有列表中同源、同观测、仅因旧版内联 JA4S/JA4X（或重放时补写 capture_fingerprint）不同的 PCAP 证据原位规范化。"""
     pcap_incoming: dict[tuple[str, str, str], list[tuple[str, dict]]] = {}
     for ev in incoming:
         if not isinstance(ev, dict):
             continue
         loc, snip, scope = _serialized_evidence_identity(ev)
         src = str(ev.get("source", ""))
-        if loc == "pcap" and snip.startswith("->"):
+        if loc == "pcap":
             pcap_incoming.setdefault((src, loc, scope), []).append((snip, ev))
     if not pcap_incoming:
         return 0
+    known_fps = {fp for e in existing if (fp := _ev_capture_fingerprint(e)) is not None}
     changed = 0
     for idx, ev in enumerate(existing):
         if not isinstance(ev, dict):
@@ -3797,22 +3980,45 @@ def _normalize_legacy_pcap_evidence(existing: list, incoming: list) -> int:
         cands = pcap_incoming.get((src, loc, scope))
         if not cands:
             continue
+        old_fp = _ev_capture_fingerprint(ev)
         match = next(
             (
                 cand for new_snip, cand in cands
-                if _observations_timestamp_compatible(ev, cand)
+                if new_snip.startswith("->")
+                and _observations_match(
+                    ev, cand,
+                    allow_legacy_unfingerprinted=allow_legacy_unfingerprinted and _ev_capture_fingerprint(cand) not in known_fps,
+                )
                 and _matches_legacy_pcap_snippet(old_snip, new_snip)
             ),
             None,
         )
+        if match is None and adopt_unfingerprinted and old_fp is None:
+            old_prov = _prov_without_capture_fp(ev)
+            match = next(
+                (
+                    cand for new_snip, cand in cands
+                    if new_snip == old_snip
+                    and (cand_fp := _ev_capture_fingerprint(cand)) is not None
+                    and cand_fp not in known_fps
+                    and _observations_timestamp_compatible(ev, cand)
+                    and _prov_without_capture_fp(cand) == old_prov
+                ),
+                None,
+            )
         if match is not None and ev != match:
             existing[idx] = dict(match)
             changed += 1
     return changed
 
 
-def _replace_same_observation_evidence(existing: list, incoming: list) -> int:
-    """同一观测显式翻案时原位换来源，保留不同时间戳的独立观测与无关证据（兼容旧版内联 JA4S/JA4X）。"""
+def _replace_same_observation_evidence(
+    existing: list,
+    incoming: list,
+    *,
+    allow_legacy_unfingerprinted: bool = True,
+) -> int:
+    """同一观测显式翻案时原位换来源，保留不同时间戳与不同捕获指纹的独立观测（兼容旧版内联 JA4S/JA4X）。"""
     replacements: dict[tuple[str, str, str], list[dict]] = {}
     pcap_incoming: dict[tuple[str, str], list[tuple[str, dict]]] = {}
     for evidence in incoming:
@@ -3822,13 +4028,20 @@ def _replace_same_observation_evidence(existing: list, incoming: list) -> int:
             loc, snip, scope = ident
             if loc == "pcap" and snip.startswith("->"):
                 pcap_incoming.setdefault((loc, scope), []).append((snip, evidence))
+    known_fps = {fp for e in existing if (fp := _ev_capture_fingerprint(e)) is not None}
     changed = 0
     for index, evidence in enumerate(existing):
         if not isinstance(evidence, dict):
             continue
         ident = _serialized_evidence_identity(evidence)
         replacement = next(
-            (cand for cand in replacements.get(ident, ()) if _observations_timestamp_compatible(evidence, cand)),
+            (
+                cand for cand in replacements.get(ident, ())
+                if _observations_match(
+                    evidence, cand,
+                    allow_legacy_unfingerprinted=allow_legacy_unfingerprinted and _ev_capture_fingerprint(cand) not in known_fps,
+                )
+            ),
             None,
         )
         if replacement is None:
@@ -3838,7 +4051,10 @@ def _replace_same_observation_evidence(existing: list, incoming: list) -> int:
                 replacement = next(
                     (
                         cand for new_snip, cand in cands
-                        if _observations_timestamp_compatible(evidence, cand)
+                        if _observations_match(
+                            evidence, cand,
+                            allow_legacy_unfingerprinted=allow_legacy_unfingerprinted and _ev_capture_fingerprint(cand) not in known_fps,
+                        )
                         and _matches_legacy_pcap_snippet(old_snip, new_snip)
                     ),
                     None,
@@ -4316,10 +4532,23 @@ def merge_into_report_json(
         restored_index = restore_index(payload.get("meta"))
         pcap_domains: set[str] = set()   # 本次采集贡献的域名（用于 inventory，见下）
         fresh_leads = to_report_leads(summary, effective_app_attr, fp_app_attr=capture_local_attr)
+        for lead in fresh_leads:
+            _stamp_capture_fingerprint(lead.source_refs, fingerprint)
         flow_coverage: dict[str, object] = {}
         fresh_eps = _runtime_endpoint_dicts(
             summary, effective_app_attr, shape_input=(app_attr, flow_coverage), fp_app_attr=capture_local_attr,
         )
+        for endpoint in fresh_eps:
+            ep_evs = endpoint.get("evidences")
+            if isinstance(ep_evs, list):
+                _stamp_capture_fingerprint(ep_evs, fingerprint)
+        # ★幂等闸：提前计算 ``already``，使 lead 与 endpoint 两侧都能区分“重放旧无指纹报告”与“新抓包”。
+        merged_fps = meta.get("runtime_pcap_merges")
+        if not isinstance(merged_fps, list):
+            merged_fps = []          # 旧报告没有该键 / 键被写坏 → 安全重建
+        merged_fps = [f for f in merged_fps if isinstance(f, str)]
+        already = fingerprint in merged_fps
+        allow_legacy_revoke = already or not merged_fps
         # ★端点的 target_attributed 以**账本 IP 投影**为准，不以本轮 effective 表为准：
         #   同 IP 的另一次抓包（另一 fingerprint、另一端口）确证过 TARGET 时，
         #   本轮哪怕判否，该 IP 仍是"目标连过"——carrier 各说各的，IP 级归账本裁。
@@ -4359,12 +4588,27 @@ def merge_into_report_json(
                     if _lead_attribution_verdict(
                         lead, summary, effective_app_attr
                     ) is True:
-                        _replace_same_observation_evidence(refs, incoming_refs)
+                        _replace_same_observation_evidence(
+                            refs, incoming_refs, allow_legacy_unfingerprinted=already,
+                        )
                     else:
-                        _revoke_superseded_pcap_evidence(refs, incoming_refs)
-                        _normalize_legacy_pcap_evidence(refs, incoming_refs)
+                        _revoke_superseded_pcap_evidence(
+                            refs, incoming_refs, allow_legacy_unfingerprinted=allow_legacy_revoke,
+                        )
+                        _normalize_legacy_pcap_evidence(
+                            refs, incoming_refs,
+                            allow_legacy_unfingerprinted=allow_legacy_revoke,
+                            adopt_unfingerprinted=already,
+                        )
+                        _strip_same_source_retracted_pcap_fps(
+                            refs, incoming_refs,
+                            capture_fingerprint=fingerprint,
+                            allow_legacy_unfingerprinted=already,
+                        )
                 ev_merged, _ledger = _merge_runtime_into_lead_dict_preserving_timestamps(
-                    hit, lead_dict, restored=restored_index
+                    hit, lead_dict,
+                    restored=restored_index,
+                    allow_legacy_unfingerprinted=allow_legacy_revoke,
                 )
                 if ev_merged:
                     confirmed += 1
@@ -4377,15 +4621,6 @@ def merge_into_report_json(
             existing.append(lead_dict)
             added += 1
 
-        # ★幂等闸：同一份采集只并一次。Lead 侧本就按证据签名去重、天然幂等，但端点侧的
-        #   字节数/连接数是**求和**的（跨端口累计所必需），重复并入会让计数凭空翻倍——
-        #   而字节数正是闭环判"有无双向载荷"的输入，翻倍等于伪造观测强度。
-        #   （meta 与 fingerprint 已在账本记账时取好，见函数开头。）
-        merged_fps = meta.get("runtime_pcap_merges")
-        if not isinstance(merged_fps, list):
-            merged_fps = []          # 旧报告没有该键 / 键被写坏 → 安全重建
-        merged_fps = [f for f in merged_fps if isinstance(f, str)]
-        already = fingerprint in merged_fps
         # Reuse the existing capture dedup state: replay never replaces the latest
         # first-seen snapshot. Capture-level failure reasons are a bounded sticky
         # set, so a later success cannot silently clear an earlier coverage gap.
@@ -4427,7 +4662,9 @@ def merge_into_report_json(
                             pcap_domains.add(domain)
         if already:
             ep_added = 0
-            restamped = _restamp_runtime_endpoint_evidence(payload, fresh_eps)
+            restamped = _restamp_runtime_endpoint_evidence(
+                payload, fresh_eps, capture_fingerprint=fingerprint,
+            )
             logger.info(
                 "[pcap] 这份采集已并入过（fingerprint=%s…），跳过端点合并以保幂等"
                 "（归因结论仍重标 %d 个端点）",
@@ -4435,7 +4672,10 @@ def merge_into_report_json(
             )
         else:
             ep_added = _merge_runtime_endpoint_dicts(
-                payload, fresh_eps, locally_denied_ips=locally_denied_ips,
+                payload, fresh_eps,
+                locally_denied_ips=locally_denied_ips,
+                capture_fingerprint=fingerprint,
+                allow_legacy_revoke=allow_legacy_revoke,
             )
             merged_fps.append(fingerprint)
             # ★这份名单**不截尾**。曾经加过 64 条上限来防 meta 膨胀，但截尾会让最老的采集"失忆"：

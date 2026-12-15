@@ -72,6 +72,9 @@ def evaluate_capture_quality(
 
     floor_parse_status = str(raw.get("floor_parse_status") or "ok")
     floor_parse_failed = floor_parse_status not in ("ok", "absent", "")
+    has_ecapture_parse_status = "ecapture_parse_status" in raw
+    ecapture_parse_status = str(raw.get("ecapture_parse_status") or "absent")
+    ecapture_parse_failed = ecapture_parse_status not in ("ok", "absent", "")
 
     # 双向业务证据：出站与入站均有应用层载荷的、且归因到目标 App 的对端数量。
     # ★为什么必须单列：单向流量（DNS query、SYN-only、发出去没人应）证明不了"与后端通信过"，
@@ -139,11 +142,14 @@ def evaluate_capture_quality(
         # floor pcap 解析/采集失败：空结果**不代表零流量**——与「真实零业务流量」显式区分，提示重抓而非结案。
         status = CLOSURE_FAILED
         reason = f"floor pcap parse failed ({floor_parse_status}); empty result does not imply zero traffic"
+    elif ecapture_parse_failed:
+        status = CLOSURE_FAILED
+        reason = f"ecapture pcapng parse failed ({ecapture_parse_status}); empty result does not imply zero traffic"
     else:
         status = CLOSURE_FAILED
         reason = "no target business candidate observed"
 
-    return {
+    result_dict: dict[str, object] = {
         "channel_ready": channel_ready,
         "pcap_valid": pcap_valid,
         "packet_count": packet_count,
@@ -176,6 +182,9 @@ def evaluate_capture_quality(
         #   下一步动作完全不同（前者补采集面，后者去做归因）。取值见 :func:`_capture_meta`。
         "quality_input_source": str(raw.get("quality_input_source") or "unknown"),
     }
+    if has_ecapture_parse_status or ecapture_parse_status not in ("absent", ""):
+        result_dict["ecapture_parse_status"] = ecapture_parse_status
+    return result_dict
 
 
 def _capture_meta(report: Report) -> dict[str, Any]:

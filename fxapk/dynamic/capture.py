@@ -46,12 +46,12 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from fxapk.core import device, infra, tools
 from fxapk.core.closure import evaluate_capture_quality
-from fxapk.core.models import OBSERVED_CONTACT_SOURCES, Endpoint, Evidence
+from fxapk.core.models import OBSERVED_CONTACT_SOURCES, SNI_MASQUERADE_KEY, Endpoint, Evidence
 from fxapk.dynamic import (
     STATUS_DEGRADED,
     STATUS_DONE,
@@ -225,43 +225,90 @@ _TLS_BACKENDS = frozenset(capabilities.TLS_BACKENDS)
 RUNTIME_MODIFIED_SOURCE = "runtime-modified"
 
 
+def _ev_capture_source(evidence: Evidence) -> str:
+    prov = evidence.provenance
+    if isinstance(prov, dict):
+        val = prov.get("capture_source")
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _tag_pcap_evidence_source(endpoints: Sequence[Endpoint], source_label: str) -> None:
+    """为尚未标注来源的 PCAP 证据写入 ``provenance['capture_source']``（如 ``floor`` / ``ecapture``）。"""
+    if not source_label:
+        return
+    for ep in endpoints:
+        for ev in ep.evidences:
+            if ev.location == "pcap":
+                prov = dict(ev.provenance) if isinstance(ev.provenance, dict) else {}
+                prov.setdefault("capture_source", source_label)
+                ev.provenance = prov
+
+
 def _annotate_runtime_endpoints(
     endpoints: list[Endpoint],
     floor_summary: pcap_ingest.PcapSummary | None,
     pcap_app_attr: dict[str, Any],
+    *,
+    source_summaries: Sequence[tuple[str, Any]] | None = None,
+    source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> None:
     """Attach per-endpoint PCAP payload and UID attribution for five-layer closure."""
-    if floor_summary is None:
-        return
+    source_remotes: list[tuple[str, list[pcap_ingest.RemoteEndpoint]]] = []
     try:
-        remotes = pcap_ingest.remote_endpoints(floor_summary)
+        if source_summaries is not None:
+            for label, src_summary in source_summaries:
+                if src_summary is not None:
+                    source_remotes.append((label, pcap_ingest.remote_endpoints(src_summary)))
+        elif floor_summary is not None:
+            source_remotes.append(("", pcap_ingest.remote_endpoints(floor_summary)))
     except Exception:  # noqa: BLE001 - annotation is evidence metadata, never a capture blocker
         logger.exception("[capture] 无法把 floor UID 归因写回运行时端点")
         return
+    if not source_remotes:
+        return
 
     for endpoint in endpoints:
+        matched_by_source: list[tuple[str, list[pcap_ingest.RemoteEndpoint], Mapping[str, Any]]] = []
+        matched: list[pcap_ingest.RemoteEndpoint] = []
         if endpoint.kind == "ip":
-            matched = [remote for remote in remotes if remote.ip == endpoint.value]
+            for label, remotes in source_remotes:
+                hits = [remote for remote in remotes if remote.ip == endpoint.value]
+                if hits:
+                    s_attr = source_attrs[label] if (source_attrs is not None and label in source_attrs) else pcap_app_attr
+                    matched_by_source.append((label, hits, s_attr))
+                    matched.extend(hits)
         elif endpoint.kind == "domain":
             value = endpoint.value.lower().rstrip(".")
-            matched = [
-                remote
-                for remote in remotes
-                if value in {str(sni).lower().rstrip(".") for sni in getattr(remote, "sni", set())}
-            ]
+            for label, remotes in source_remotes:
+                hits = [
+                    remote
+                    for remote in remotes
+                    if value in {str(sni).lower().rstrip(".") for sni in getattr(remote, "sni", set())}
+                ]
+                if hits:
+                    s_attr = source_attrs[label] if (source_attrs is not None and label in source_attrs) else pcap_app_attr
+                    matched_by_source.append((label, hits, s_attr))
+                    matched.extend(hits)
         else:
             continue
         if not matched:
             continue
 
-        # A2：查归因用含 proto 族的键（"proto/ip:port"，对齐 pcap_app_attribution，避免 tcp/udp 同 ip:port
-        #   覆盖——纯内部 join 键，两侧同法拼接即可）；写回 remote_endpoints 则必须走
-        #   infra.format_hostport：那是**跨模块契约字段**，下游 assemble 的 tls_sni/network_flow 边
-        #   （域名→落地 IP，最强运行时真值信号）用 infra.split_hostport 解析它。
-        #   ★两条生产路径（本处与 pcap_ingest）必须同一个格式化函数：曾经 pcap 侧改成 IPv6 括号形态、
-        #     这里还在裸拼，同一个字段两套格式，assemble 把 "[2606:...]" 当地址解析 → IPv6 归因边全丢。
-        attr_keys = [f"{remote.proto}/{remote.ip}:{remote.port}" for remote in matched]
-        attributed = [pcap_app_attr[k] for k in attr_keys if isinstance(pcap_app_attr.get(k), dict)]
+        # 按来源隔离 carrier 归因：避免 floor 的被否定 SNI 借 eCapture 同 IP:port 的 TARGET 结论升位。
+        obs_keys: list[str] = []
+        per_obs_attr: dict[str, dict[str, Any]] = {}
+        attributed: list[dict[str, Any]] = []
+        for label, hits, s_attr in matched_by_source:
+            for remote in hits:
+                ckey = f"{remote.proto}/{remote.ip}:{remote.port}"
+                okey = f"{label}|{ckey}" if label else ckey
+                obs_keys.append(okey)
+                item = s_attr.get(ckey)
+                if isinstance(item, dict):
+                    per_obs_attr[okey] = item
+                    attributed.append(item)
         endpoint_keys = sorted({infra.format_hostport(remote.ip, remote.port) for remote in matched})
         # A2 时序穿透（供 network_attribution 的 SUBSEQUENT_OVERSEAS 时序关联）：该端点最早被接触的时刻。
         #   0.0 视作未知（pcap_ingest first_ts 默认 0.0）→ 过滤；只收有限正值（防 NaN/inf 让下游 max() 顺序敏感
@@ -320,40 +367,69 @@ def _annotate_runtime_endpoints(
         #   与 pcap_ingest 的实现靠注释同步——架构评审判为 P0：任一侧改了聚合量词、
         #   另一侧不动，同一份 floor pcap 经 capture 主路径与经 pcap-leads --into
         #   就会对同一端点给出相反的 observed-contact 结论（历史上已复发两次）。
-        if endpoint.kind == "ip" and pcap_app_attr:
-            _prune_denied_pcap_tls_fingerprints(endpoint, matched, pcap_app_attr)
-        if runtime_evidence.is_denied(
-            runtime_evidence.verdict_for_carriers(pcap_app_attr, attr_keys)
-        ):
-            for evidence in endpoint.evidences:
-                if evidence.source == pcap_ingest.RUNTIME_PCAP_SOURCE:
+        if endpoint.kind == "ip" and (pcap_app_attr or any(bool(sa) for _, _, sa in matched_by_source)):
+            _prune_denied_pcap_tls_fingerprints(
+                endpoint, matched, pcap_app_attr, matched_by_source=matched_by_source,
+            )
+        src_denied: dict[str, bool] = {}
+        for label, hits, s_attr in matched_by_source:
+            if not label or not s_attr:
+                continue
+            s_keys = [f"{remote.proto}/{remote.ip}:{remote.port}" for remote in hits]
+            s_dict = s_attr if isinstance(s_attr, dict) else dict(s_attr)
+            src_denied[label] = runtime_evidence.is_denied(
+                runtime_evidence.verdict_for_carriers(s_dict, s_keys)
+            )
+        all_denied = runtime_evidence.is_denied(
+            runtime_evidence.verdict_for_carriers(per_obs_attr if per_obs_attr else None, obs_keys)
+        )
+        for evidence in endpoint.evidences:
+            if evidence.source != pcap_ingest.RUNTIME_PCAP_SOURCE:
+                continue
+            ev_src = _ev_capture_source(evidence)
+            if ev_src and ev_src in src_denied:
+                if src_denied[ev_src]:
                     evidence.source = pcap_ingest.RUNTIME_UNATTRIBUTED_SOURCE
+            elif all_denied:
+                evidence.source = pcap_ingest.RUNTIME_UNATTRIBUTED_SOURCE
 
 
 def _prune_denied_pcap_tls_fingerprints(
     endpoint: Endpoint,
     matched: list[pcap_ingest.RemoteEndpoint],
     pcap_app_attr: dict[str, Any],
+    *,
+    matched_by_source: Sequence[tuple[str, list[pcap_ingest.RemoteEndpoint], Mapping[str, Any]]] | None = None,
 ) -> None:
-    """当同 IP 下存在被 UID 归因显式否定的承载连接时，从该 IP 的被动 TLS 指纹中剔除其 ja4s/ja4x。"""
-    if not any(
-        runtime_evidence.is_denied(
-            runtime_evidence.verdict_for_endpoint(pcap_app_attr, r.proto, r.ip, r.port)
-        )
-        for r in matched
-    ):
-        return
+    """按来源独立剔除被 UID 归因显式否定的 ja4s/ja4x：端点富化保留允许并集，单条证据仅对自身记录做交集过滤。"""
+    groups = (
+        list(matched_by_source)
+        if matched_by_source is not None
+        else [("", matched, pcap_app_attr)]
+    )
+    any_denied = False
     allowed_ja4s: set[str] = set()
     allowed_ja4x: set[str] = set()
-    for r in matched:
-        if r.ip in pcap_ingest._KNOWN_FANZHA or not r.has_payload:
-            continue
-        if runtime_evidence.is_denied(
-            runtime_evidence.verdict_for_endpoint(pcap_app_attr, r.proto, r.ip, r.port)
-        ):
-            continue
-        allowed_ja4s.update(r.ja4s)
-        allowed_ja4x.update(r.ja4x)
+    allowed_by_source: dict[str, tuple[set[str], set[str]]] = {}
+    has_labeled_sources = any(bool(label) for label, _, _ in groups)
+    for label, remotes, attr_map in groups:
+        attr_dict = attr_map if isinstance(attr_map, dict) else dict(attr_map)
+        src_s, src_x = allowed_by_source.setdefault(label, (set(), set()))
+        for r in remotes:
+            denied = runtime_evidence.is_denied(
+                runtime_evidence.verdict_for_endpoint(attr_dict, r.proto, r.ip, r.port)
+            )
+            if denied:
+                any_denied = True
+                continue
+            if r.ip in pcap_ingest._KNOWN_FANZHA or not r.has_payload:
+                continue
+            src_s.update(r.ja4s)
+            src_x.update(r.ja4x)
+            allowed_ja4s.update(r.ja4s)
+            allowed_ja4x.update(r.ja4x)
+    if not any_denied:
+        return
     tls_enr = endpoint.enrichment.get("tls")
     if isinstance(tls_enr, dict) and tls_enr.get("tls_verified") is not True:
         for key in ("ja4s", "ja4s_values", "ja4x", "ja4x_values"):
@@ -362,15 +438,23 @@ def _prune_denied_pcap_tls_fingerprints(
         if not tls_enr:
             endpoint.enrichment.pop("tls", None)
     for evidence in endpoint.evidences:
-        if evidence.location == "pcap" and isinstance(evidence.provenance, dict):
-            if allowed_ja4s:
-                evidence.provenance["passive_ja4s"] = sorted(allowed_ja4s)[:16]
+        if evidence.location != "pcap" or not isinstance(evidence.provenance, dict):
+            continue
+        ev_src = _ev_capture_source(evidence)
+        if has_labeled_sources and ev_src:
+            allow_s, allow_x = allowed_by_source.get(ev_src, (set(), set()))
+        else:
+            allow_s, allow_x = allowed_ja4s, allowed_ja4x
+        for pkey, allow_set in (("passive_ja4s", allow_s), ("passive_ja4x", allow_x)):
+            raw_vals = evidence.provenance.get(pkey)
+            if not isinstance(raw_vals, list):
+                evidence.provenance.pop(pkey, None)
+                continue
+            kept = sorted({str(v) for v in raw_vals if isinstance(v, str) and v in allow_set})[:16]
+            if kept:
+                evidence.provenance[pkey] = kept
             else:
-                evidence.provenance.pop("passive_ja4s", None)
-            if allowed_ja4x:
-                evidence.provenance["passive_ja4x"] = sorted(allowed_ja4x)[:16]
-            else:
-                evidence.provenance.pop("passive_ja4x", None)
+                evidence.provenance.pop(pkey, None)
 
 
 def _report_sample_sha256(report: object) -> str | None:
@@ -1512,6 +1596,12 @@ def _capture(
     # 哪个 UID/进程、是否 == 目标 app——自动区分真后端 vs 背景噪音（此前 uid_sockets.txt 只供人工比对）。
     # best-effort、绝不影响主流程（floor pcap 与 uid 快照都在才做；失败忽略）。
     pcap_app_attr: dict[str, Any] = {}
+    per_source_attr: dict[str, dict[str, Any]] = {}
+    labeled_pcap_sources = tuple(
+        (label, src)
+        for label, src in (("floor", raw_floor_summary), ("ecapture", ec_summary))
+        if src is not None
+    )
 
     # ★合并【时间线】（_SocketSampler 只采目标 UID、补短连）+【窗口末快照】（含全 UID，
     #   是歧义判定必需的竞争视图）——不能只用 target-only 时间线，否则同远端多 UID 时会
@@ -1528,14 +1618,17 @@ def _capture(
         logger.warning("[capture] socket 快照读取失败（按 unavailable 记录，不影响主流程）")
         snapshot_table, snapshot_names = None, []
     attribution_failed = False
-    if floor_summary is not None and snapshot_table is not None:
+    if labeled_pcap_sources and snapshot_table is not None:
         try:
             table, names = snapshot_table, snapshot_names
             attribution_source = "+".join(names)
-            res = pcap_ingest.remote_endpoints(floor_summary)  # 复用已解析的 summary，不重复解析
-            # A2：把每个远端接入节点连同其本机连接明细（本地端口 + pcap 流时间窗）喂给五元组归因引擎——
-            #   同远端多 UID（CDN/网关）时用本地端口/时间窗消歧到 confirmed/probable，四级评分。键含 proto 族。
-            pcap_app_attr = socket_attr.attribute_remote_endpoints(res, table)
+            # 逐文件独立归因后再按 carrier 汇总：绝不把合并后的 PcapSummary 喂给 remote_endpoints()，
+            # 防止 floor 与 eCapture 两个不相交时间窗被 _touch_win() 跨空隙拉宽成单一区间而误撞中段 socket。
+            per_source_attr = {
+                label: socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(src), table)
+                for label, src in labeled_pcap_sources
+            }
+            pcap_app_attr = _merge_per_source_attributions(list(per_source_attr.values()))
             if pcap_app_attr:
                 c = socket_attr.attribution_counts(pcap_app_attr)
                 playbook.append(
@@ -1648,7 +1741,13 @@ def _capture(
     # ★P0：MITM 通道需 代理【且】reverse 都成——只 proxy_set 不够（reverse 失败时设备代理
     # 指向死的本机 loopback、MITM 不可用，等价无证据路径）。
     capture_signals["mitm_channel_ok"] = mitm_channel_ok
-    _annotate_runtime_endpoints(endpoints, floor_summary, pcap_app_attr)
+    _annotate_runtime_endpoints(
+        endpoints,
+        floor_summary,
+        pcap_app_attr,
+        source_summaries=labeled_pcap_sources if labeled_pcap_sources else None,
+        source_attrs=per_source_attr if per_source_attr else None,
+    )
     # ★P0-a variant 判据：本轮**曾经**注入过行为修改 shim 即为 modified-runtime（sticky，见
     #   shim_injected_ever 的声明）。用「曾注入」而非「当前会话存活」：会话秒退会清空 frida_session，
     #   但 MITM/floor 早在注入前开录、收尾统一解析同一批文件——秒退前 grace 期内那段流量已被诱导，
@@ -1678,10 +1777,11 @@ def _capture(
             if raw_floor_summary is not None
             else "absent"
         ),
-        source_summaries=tuple(s for s in (raw_floor_summary, ec_summary) if s is not None),
+        ecapture_parse_status=ecapture_parse_status,
+        source_summaries=tuple(src for _, src in labeled_pcap_sources),
+        labeled_sources=labeled_pcap_sources if labeled_pcap_sources else None,
+        source_attrs=per_source_attr if per_source_attr else None,
     )
-    if ecapture_parse_status != "absent":
-        quality["ecapture_parse_status"] = ecapture_parse_status
     capture_signals["quality"] = quality
     evidence_path_ok = (
         mitm_channel_ok
@@ -4767,22 +4867,86 @@ def _is_conn_target_confirmed(
     return False
 
 
+def _attr_record_rank(rec: Mapping[str, Any]) -> tuple[int, int, float]:
+    is_target = rec.get("is_target_app")
+    target_rank = 2 if is_target is True else (1 if is_target is False else 0)
+    level = str(rec.get("attribution") or "")
+    level_rank = {"confirmed": 3, "probable": 2}.get(level, 0 if level in ("ambiguous", "unattributed") else 1)
+    raw_score = rec.get("score")
+    score = float(raw_score) if isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) else 0.0
+    return (target_rank, level_rank, score)
+
+
+def _merge_per_source_attributions(
+    source_attrs: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """按 carrier 合并逐文件独立归因：任一文件独立判 ``is_target_app=True`` 即胜出（confirmed 优先于 probable）。"""
+    merged: dict[str, dict[str, Any]] = {}
+    candidate_flag: set[str] = set()
+    for attr in source_attrs:
+        for carrier, rec in attr.items():
+            if not isinstance(rec, Mapping):
+                continue
+            if rec.get("target_uid_among_candidates") is True:
+                candidate_flag.add(carrier)
+            prev = merged.get(carrier)
+            if prev is None or _attr_record_rank(rec) > _attr_record_rank(prev):
+                merged[carrier] = dict(rec)
+    for carrier in candidate_flag:
+        if carrier in merged and merged[carrier].get("is_target_app") is not True:
+            merged[carrier]["target_uid_among_candidates"] = True
+    return merged
+
+
+def _attribute_pcap_sources(
+    labeled_sources: Sequence[tuple[str, Any]],
+    snapshot_table: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """对每份 PCAP 摘要分别调用 ``remote_endpoints`` 与 ``attribute_remote_endpoints``，绝不跨文件拉宽时间窗。"""
+    per_source: dict[str, dict[str, Any]] = {}
+    for label, src_summary in labeled_sources:
+        if src_summary is None:
+            continue
+        remotes = pcap_ingest.remote_endpoints(src_summary)
+        per_source[label] = socket_attr.attribute_remote_endpoints(remotes, snapshot_table)
+    return _merge_per_source_attributions(list(per_source.values())), per_source
+
+
+def _flow_payload_epochs(flow: Any) -> list[tuple[int, float, float]]:
+    """提取单条 ``Flow`` 的纯载荷 ``(conn_gen, first_ts, last_ts)`` 列表；仅对无载荷时间戳的合成测试 Flow 回退。"""
+    raw_epochs = getattr(flow, "payload_epochs", None)
+    if isinstance(raw_epochs, list) and raw_epochs:
+        return [(int(g), float(eft), float(elt)) for g, eft, elt in raw_epochs]
+    p_ft = float(getattr(flow, "payload_first_ts", 0.0) or 0.0)
+    p_lt = float(getattr(flow, "payload_last_ts", 0.0) or 0.0)
+    if p_ft > 0.0 or p_lt > 0.0:
+        return [(0, p_ft, p_lt)]
+    if bool(getattr(flow, "epochs_overflow", False)):
+        return []
+    return [(0, float(getattr(flow, "first_ts", 0.0) or 0.0), float(getattr(flow, "last_ts", 0.0) or 0.0))]
+
+
 def _count_same_conn_target_bidirectional(
     summary: Any,
     pcap_app_attr: Mapping[str, Any],
     *,
     snapshot_table: Any = None,
     source_summaries: tuple[Any, ...] | None = None,
+    labeled_sources: Sequence[tuple[str, Any]] | None = None,
+    source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
-    """统计存在**单文件内同一五元组连接**双向载荷且具备连接级目标归因的业务端点数。"""
-    if source_summaries is not None:
-        summaries = tuple(s for s in source_summaries if s is not None)
+    """统计存在**单文件内同一五元组、同一连接代次（conn_gen）**纯载荷双向交互且具备目标归因的业务端点数。"""
+    if labeled_sources is not None:
+        pairs = tuple((label, s) for label, s in labeled_sources if s is not None)
+    elif source_summaries is not None:
+        pairs = tuple(("", s) for s in source_summaries if s is not None)
     else:
         nested = getattr(summary, "_fxapk_source_summaries", None)
-        summaries = nested if isinstance(nested, tuple) and nested else (summary,)
+        raw_list = nested if isinstance(nested, tuple) and nested else (summary,)
+        pairs = tuple(("", s) for s in raw_list if s is not None)
     saw_valid_flows = False
     verified_eps: set[str] = set()
-    for src_summary in summaries:
+    for label, src_summary in pairs:
         flows = getattr(src_summary, "flows", None)
         if not isinstance(flows, list):
             return None
@@ -4790,8 +4954,12 @@ def _count_same_conn_target_bidirectional(
             return None
         if flows:
             saw_valid_flows = True
-        # conn_key = (proto, local_ip, local_port, remote_ip, remote_port) -> (out_windows, in_windows)
-        conns: dict[tuple[str, str, int, str, int], tuple[list[tuple[float, float]], list[tuple[float, float]]]] = {}
+        src_attr = source_attrs[label] if (source_attrs is not None and label in source_attrs) else pcap_app_attr
+        # conn_key = (proto, local_ip, local_port, remote_ip, remote_port) -> ({gen: out_wins}, {gen: in_wins})
+        conns: dict[
+            tuple[str, str, int, str, int],
+            tuple[dict[int, list[tuple[float, float]]], dict[int, list[tuple[float, float]]]],
+        ] = {}
         for f in flows:
             dst_pub = pcap_ingest._ip_public(f.dst_ip)
             src_pub = pcap_ingest._ip_public(f.src_ip)
@@ -4818,35 +4986,80 @@ def _count_same_conn_target_bidirectional(
                 local_ip, local_port, remote_ip, remote_port = str(f.dst_ip), int(f.dst_port), str(f.src_ip), int(f.src_port)
             if pcap_ingest.is_known_intercept_ip(remote_ip) or pcap_ingest.is_infrastructure_endpoint(remote_ip, remote_port):
                 continue
+            epochs = _flow_payload_epochs(f)
+            if not epochs:
+                continue
             proto = str(f.proto)
             canon_lip = _canon_local_ip(local_ip) or local_ip
             ckey = (proto, canon_lip, local_port, remote_ip, remote_port)
             bucket = conns.get(ckey)
             if bucket is None:
-                bucket = ([], [])
+                bucket = ({}, {})
                 conns[ckey] = bucket
-            ft = float(getattr(f, "first_ts", 0.0) or 0.0)
-            lt = float(getattr(f, "last_ts", 0.0) or 0.0)
-            bucket[0 if remote_is_dst else 1].append((ft, lt))
-        for (proto, lip, lport, rip, rport), (out_wins, in_wins) in conns.items():
-            if not (out_wins and in_wins):
+            side = bucket[0 if remote_is_dst else 1]
+            for gen, p_ft, p_lt in epochs:
+                side.setdefault(gen, []).append((p_ft, p_lt))
+        for (proto, lip, lport, rip, rport), (out_by_gen, in_by_gen) in conns.items():
+            shared_gens = sorted(set(out_by_gen) & set(in_by_gen))
+            if not shared_gens:
                 continue
             ep_key = f"{proto}/{rip}:{rport}"
             if ep_key in verified_eps:
                 continue
-            ep_attr = pcap_app_attr.get(ep_key)
+            ep_attr = src_attr.get(ep_key)
             if not (isinstance(ep_attr, dict) and ep_attr.get("is_target_app") is True):
                 continue
             if snapshot_table is None:
                 verified_eps.add(ep_key)
                 continue
-            # 只要存在 snapshot_table，必须要求出站与入站各自具备非冲突的本地 IP+端口级 confirmed 目标匹配，
-            # 绝不放行仅按远端 IP:port 命中的 probable 回退，也防止多宿主不同本地 IP 或远隔时间窗误确证。
-            if any(_is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in out_wins) and any(
-                _is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in in_wins
+            # 要求同一 conn_gen 内的出站与入站纯载荷时间窗各自具备非冲突的本地 IP+端口级 confirmed 目标匹配，
+            # 绝不放行控制包拉宽的时间窗、跨连接代次复用、probable 回退或多宿主不同本地 IP。
+            if any(
+                any(_is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in out_by_gen[gen])
+                and any(_is_conn_target_confirmed(proto, lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in in_by_gen[gen])
+                for gen in shared_gens
             ):
                 verified_eps.add(ep_key)
     return len(verified_eps) if saw_valid_flows else None
+
+
+def _count_per_source_mitm_attributed(
+    mitm_endpoints: list[Endpoint],
+    labeled_sources: Sequence[tuple[str, Any]],
+    source_attrs: Mapping[str, Mapping[str, Any]],
+) -> int:
+    """按单文件独立归因计算 MITM 双向目标端点数，防止某文件被否定的 SNI 借另一文件同 IP:port 的 TARGET 升位。"""
+    attr_ip_ports: set[str] = set()
+    attr_hosts: set[str] = set()
+    for label, src_summary in labeled_sources:
+        if src_summary is None:
+            continue
+        s_attr = source_attrs.get(label)
+        if not s_attr:
+            continue
+        for remote in pcap_ingest.remote_endpoints(src_summary):
+            if pcap_ingest.is_known_intercept_ip(remote.ip) or pcap_ingest.is_infrastructure_endpoint(remote.ip, remote.port):
+                continue
+            if not (bool(getattr(remote, "has_payload", False)) or bool(getattr(remote, "sni", set()))):
+                continue
+            key = f"{remote.proto}/{remote.ip}:{remote.port}"
+            rec = s_attr.get(key)
+            if isinstance(rec, Mapping) and rec.get("is_target_app") is True:
+                attr_ip_ports.add(key.split("/", 1)[-1])
+                for sni in getattr(remote, "sni", None) or ():
+                    attr_hosts.add(str(sni).lower().rstrip("."))
+    count = 0
+    for ep in mitm_endpoints:
+        rt = ep.enrichment.get("runtime") if isinstance(ep.enrichment, dict) else None
+        if not (isinstance(rt, dict) and bool(rt.get("mitm_response_seen"))):
+            continue
+        if ep.kind == "ip":
+            peers = rt.get("mitm_peers")
+            if isinstance(peers, (list, set, tuple)) and ({str(p) for p in peers} & attr_ip_ports):
+                count += 1
+        elif ep.kind == "domain" and ep.value.lower().rstrip(".") in attr_hosts:
+            count += 1
+    return count
 
 
 def _build_capture_quality(
@@ -4858,9 +5071,12 @@ def _build_capture_quality(
     runtime_variant: str = "original-runtime",
     snapshot_table: Any = None,
     floor_parse_status: str | None = None,
+    ecapture_parse_status: str | None = None,
     source_summaries: tuple[Any, ...] | None = None,
+    labeled_sources: Sequence[tuple[str, Any]] | None = None,
+    source_attrs: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, object]:
-    """构建严格业务证据质量：在基线之上强制单文件同连接双向归因，并支持独立保留 floor_parse_status。"""
+    """构建严格业务证据质量：强制单文件同连接代次纯载荷双向归因，并独立保留 floor 与 eCapture 解析状态。"""
     quality = _build_capture_quality_base(
         floor_summary,
         mitm_endpoints,
@@ -4877,6 +5093,8 @@ def _build_capture_quality(
                 pcap_app_attr,
                 snapshot_table=snapshot_table,
                 source_summaries=source_summaries,
+                labeled_sources=labeled_sources,
+                source_attrs=source_attrs,
             )
         except Exception:  # noqa: BLE001 - quality guard must not crash capture
             logger.exception("[capture] 校验同连接双向归因失败（保留基线计数）")
@@ -4891,24 +5109,77 @@ def _build_capture_quality(
             adjusted["bidirectional_business_count"] = max(
                 0, _as_nonneg_int(quality.get("bidirectional_business_count")) - delta,
             )
+    orig_mitm_attr = _as_nonneg_int((adjusted or quality).get("bidirectional_mitm_attributed_count"))
+    if orig_mitm_attr > 0 and labeled_sources and source_attrs:
+        try:
+            strict_mitm_attr = _count_per_source_mitm_attributed(mitm_endpoints, labeled_sources, source_attrs)
+        except Exception:  # noqa: BLE001 - quality guard must not crash capture
+            logger.exception("[capture] 校验按源 MITM 双向归因失败（保留基线计数）")
+            strict_mitm_attr = None
+        if strict_mitm_attr is not None and strict_mitm_attr < orig_mitm_attr:
+            delta_m = orig_mitm_attr - strict_mitm_attr
+            if adjusted is None:
+                adjusted = dict(quality)
+            adjusted["bidirectional_mitm_attributed_count"] = strict_mitm_attr
+            adjusted["bidirectional_target_count"] = max(
+                0, _as_nonneg_int(adjusted.get("bidirectional_target_count")) - delta_m,
+            )
     if floor_parse_status is not None and str(quality.get("floor_parse_status") or "") != floor_parse_status:
         if adjusted is None:
             adjusted = dict(quality)
         adjusted["floor_parse_status"] = floor_parse_status
+    if ecapture_parse_status is not None and ecapture_parse_status != "absent":
+        if adjusted is None:
+            adjusted = dict(quality)
+        adjusted["ecapture_parse_status"] = ecapture_parse_status
     if adjusted is not None:
         return evaluate_capture_quality(adjusted)
     return quality
+
+
+def _recompute_sni_masquerade_enrichment(endpoints: Sequence[Endpoint], summaries: Sequence[Any]) -> None:
+    """按全部 PCAP 摘要的 SNI 承载端口并集确定性重算域名端点的 ``SNI_MASQUERADE_KEY``（与合并顺序无关）。"""
+    sni_carriers: dict[str, set[tuple[str, int, str]]] = {}
+    for summary in summaries:
+        if summary is None:
+            continue
+        for re_ in pcap_ingest.remote_endpoints(summary):
+            for raw_sni in getattr(re_, "sni", ()) or ():
+                name = str(raw_sni).strip().lower().rstrip(".")
+                if name:
+                    sni_carriers.setdefault(name, set()).add((re_.ip, re_.port, re_.proto))
+    if not sni_carriers:
+        return
+    standard_ports = pcap_ingest._STANDARD_TLS_PORTS
+    camouflage: dict[str, list[str]] = {}
+    for name, eps in sni_carriers.items():
+        if any(port in standard_ports for _ip, port, _proto in eps):
+            continue
+        camouflage[name] = sorted(pcap_ingest.format_peer(ip, port, proto) for ip, port, proto in eps)
+    for ep in endpoints:
+        if ep.kind != "domain":
+            continue
+        norm = str(ep.value).strip().lower().rstrip(".")
+        if norm not in sni_carriers:
+            continue
+        if not isinstance(ep.enrichment, dict):
+            ep.enrichment = {}
+        carriers = camouflage.get(norm)
+        if carriers:
+            ep.enrichment[SNI_MASQUERADE_KEY] = {"carriers": list(carriers)}
+        else:
+            ep.enrichment.pop(SNI_MASQUERADE_KEY, None)
 
 
 def _merge_endpoint_evidence(target: Endpoint, incoming: Endpoint) -> bool:
     """将单文件投影出的附加 PCAP 证据与被动 TLS 指纹并入已有 ``Endpoint``（绝不跨文件拼接虚假 established）。"""
     changed = False
     by_sig = {
-        (ev.source, ev.location, ev.snippet, getattr(ev.scope, "value", ev.scope), ev.observed_at): ev
+        (ev.source, ev.location, ev.snippet, getattr(ev.scope, "value", ev.scope), ev.observed_at, _ev_capture_source(ev)): ev
         for ev in target.evidences
     }
     for ev in incoming.evidences:
-        sig = (ev.source, ev.location, ev.snippet, getattr(ev.scope, "value", ev.scope), ev.observed_at)
+        sig = (ev.source, ev.location, ev.snippet, getattr(ev.scope, "value", ev.scope), ev.observed_at, _ev_capture_source(ev))
         existing_ev = by_sig.get(sig)
         if existing_ev is None:
             target.evidences.append(ev)
@@ -4967,7 +5238,9 @@ def _ingest_ecapture_pcapng(
             warnings.append(msg)
         combined = _merge_pcap_summaries(floor_summary, ec_summary)
         # 逐文件独立投影后合并证据与被动 TLS 指纹，既补齐已有端点的入站/JA4S，又不把跨文件单向流拼成虚假 established。
+        _tag_pcap_evidence_source(endpoints, "floor")
         ec_eps = pcap_ingest.to_runtime_endpoints(ec_summary)
+        _tag_pcap_evidence_source(ec_eps, "ecapture")
         by_key = {(ep.kind, ep.value): ep for ep in endpoints}
         ec_added = 0
         ec_merged = 0
@@ -4982,6 +5255,9 @@ def _ingest_ecapture_pcapng(
                 ec_added += 1
             elif _merge_endpoint_evidence(hit, ep):
                 ec_merged += 1
+        nested_sources = getattr(combined, "_fxapk_source_summaries", None)
+        sni_sources = nested_sources if isinstance(nested_sources, tuple) and nested_sources else (floor_summary, ec_summary)
+        _recompute_sni_masquerade_enrichment(endpoints, sni_sources)
         if ec_added:
             playbook.append(f"eCapture pcapng 并入接入节点 {ec_added} 个")
         if ec_merged:

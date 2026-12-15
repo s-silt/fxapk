@@ -1248,7 +1248,9 @@ def test_pcap_ingest_excludes_denied_uid_fingerprints_and_preserves_snippet_iden
     )[0]
     assert old_lead.source_refs[0].snippet == new_lead.source_refs[0].snippet
     assert "JA4S=" not in new_lead.source_refs[0].snippet and "JA4X=" not in new_lead.source_refs[0].snippet
-    assert new_lead.source_refs[0].provenance["passive_ja4s"] == [fp_s]
+    unattr_with_fp = pcap_ingest.to_report_leads(pcap_ingest.PcapSummary(flows=[f_with_fp]))[0]
+    assert unattr_with_fp.source_refs[0].provenance["passive_ja4s"] == [fp_s]
+    assert "passive_ja4s" not in (new_lead.source_refs[0].provenance or {})
     existing_refs = [
         {"source": old_lead.source_refs[0].source, "location": "pcap", "snippet": old_lead.source_refs[0].snippet, "scope": "case_evidence"},
     ]
@@ -1935,3 +1937,164 @@ def test_r4_passive_tls_uses_capture_local_ledger_verdict(
     assert ep_fin["enrichment"]["runtime"]["target_attributed"] is True
     assert ep_fin["enrichment"]["tls"]["ja4s_values"] == [fp_one]
     assert all(fp_two not in (ev.get("provenance") or {}).get("passive_ja4s", []) for ev in ep_fin["evidences"])
+
+
+# ---------------------------------------------------------------------------
+# 12. Codex Astra 6.3 Slice C R5 regressions (Items 3, 6, 7)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_derived_lead_ref_does_not_leak_and_scrubs_on_local_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #3: runtime-derived lead refs never receive passive fps and legacy/existing ones scrub cleanly on denial."""
+    from fxapk.core import corpus
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    carrier = "tcp/198.51.100.91:443"
+    fp_one = "t1302h2_1301_a11111111111"
+    fp_two = "t1302h2_1301_b22222222222"
+    denied_attr = {carrier: {"is_target_app": False, "attribution": "confirmed", "uid": 10200}}
+    cap1 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.91", 443, "10.0.0.5", 54001, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0, ja4s={fp_one}),
+    ], parse_status="ok")
+    cap2 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.91", 443, "10.0.0.5", 54002, packets=3, payload_bytes=160, first_ts=50.0, last_ts=51.0, ja4s={fp_two}),
+    ], parse_status="ok")
+
+    rep_path = tmp_path / "r5_derived.json"
+    rep_path.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "3" * 64}, "endpoints": [], "leads": [], "findings": [],
+    }), encoding="utf-8")
+    pcap_ingest.merge_into_report_json(str(rep_path), cap1, app_attr=denied_attr)
+    pcap_ingest.merge_into_report_json(str(rep_path), cap2, app_attr=None)
+    rep_mid = json.loads(rep_path.read_text(encoding="utf-8"))
+    assert corpus._passive_ja4s_fingerprints(rep_mid) == []
+
+    # Simulate a pre-fix report whose existing runtime-derived lead ref for cap2 still carries fp_two
+    cap2_fp = pcap_ingest.summary_merge_fingerprint(cap2)
+    for drop_tag in (False, True):
+        data = json.loads(rep_path.read_text(encoding="utf-8"))
+        lead = next(ld for ld in data["leads"] if ld["value"] == "198.51.100.91:443/tcp")
+        ref2 = next(r for r in lead["source_refs"] if r.get("observed_at") == 50.0)
+        ref2["source"] = "runtime-derived"
+        ref2["provenance"] = {"passive_ja4s": [fp_two]} if drop_tag else {"passive_ja4s": [fp_two], "capture_fingerprint": cap2_fp}
+        p_case = tmp_path / f"r5_scrub_{drop_tag}.json"
+        p_case.write_text(json.dumps(data), encoding="utf-8")
+        assert corpus._passive_ja4s_fingerprints(data) == [fp_two]
+        pcap_ingest.merge_into_report_json(str(p_case), cap2, app_attr=denied_attr)
+        after = json.loads(p_case.read_text(encoding="utf-8"))
+        lead_after = next(ld for ld in after["leads"] if ld["value"] == "198.51.100.91:443/tcp")
+        refs_50 = [r for r in lead_after["source_refs"] if r.get("observed_at") == 50.0]
+        assert len(refs_50) == 1
+        assert refs_50[0]["source"] == "runtime-derived"
+        assert "passive_ja4s" not in (refs_50[0].get("provenance") or {})
+        assert corpus._passive_ja4s_fingerprints(after) == []
+
+
+def test_r5_retraction_scoped_by_capture_fingerprint_across_identical_snippets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #6: two captures sharing snippet & first_ts (different last_ts) never retract each other's JA4S."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    carrier = "tcp/198.51.100.92:443"
+    fp_one = "t1302h2_1301_c11111111111"
+    fp_two = "t1302h2_1301_d22222222222"
+    target_attr = {carrier: {"is_target_app": True, "attribution": "confirmed", "uid": 10100}}
+    denied_attr = {carrier: {"is_target_app": False, "attribution": "confirmed", "uid": 10200}}
+    cap1 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.92", 443, "10.0.0.5", 54101, packets=2, payload_bytes=120, first_ts=10.0, last_ts=11.0, ja4s={fp_one}),
+    ], parse_status="ok")
+    cap2 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.92", 443, "10.0.0.5", 54101, packets=2, payload_bytes=120, first_ts=10.0, last_ts=12.0, ja4s={fp_two}),
+    ], parse_status="ok")
+    assert pcap_ingest.summary_merge_fingerprint(cap1) != pcap_ingest.summary_merge_fingerprint(cap2)
+
+    for order_name, seq in (
+        ("target_then_denied", [(cap1, target_attr), (cap2, denied_attr), (cap2, None), (cap2, denied_attr)]),
+        ("denied_then_target", [(cap2, denied_attr), (cap1, target_attr), (cap2, denied_attr), (cap1, None)]),
+    ):
+        rp = tmp_path / f"r5_scope_{order_name}.json"
+        rp.write_text(json.dumps({
+            "schema_version": "1.3", "package_name": "app.example.test",
+            "meta": {"sample_sha256": "4" * 64}, "endpoints": [], "leads": [], "findings": [],
+        }), encoding="utf-8")
+        for summ, attr in seq:
+            pcap_ingest.merge_into_report_json(str(rp), summ, app_attr=attr)
+        rep = json.loads(rp.read_text(encoding="utf-8"))
+        ep = next(e for e in rep["endpoints"] if e["value"] == "198.51.100.92")
+        assert ep["enrichment"]["tls"]["ja4s_values"] == [fp_one], order_name
+        assert any(fp_one in (ev.get("provenance") or {}).get("passive_ja4s", []) for ev in ep["evidences"]), order_name
+        assert all(fp_two not in (ev.get("provenance") or {}).get("passive_ja4s", []) for ev in ep["evidences"]), order_name
+
+    # Brand-new cap2 (already=False) must NOT revoke or strip a legacy unfingerprinted cap1 ref sharing snippet & first_ts
+    ep_snip = pcap_ingest._runtime_endpoint_dicts(cap1)[0]["evidences"][0]["snippet"]
+    cap1_fp = pcap_ingest.summary_merge_fingerprint(cap1)
+    for with_ledger_target in (False, True):
+        meta_leg: dict[str, Any] = {"sample_sha256": "5" * 64, "runtime_pcap_merges": [cap1_fp]}
+        if with_ledger_target:
+            meta_leg["_pcap_attribution_ledger"] = {
+                "version": 1,
+                "captures": {cap1_fp: {
+                    "carrier_ips": {carrier: "198.51.100.92"},
+                    "sni_carriers": {},
+                    "verdicts": {carrier: {"is_target_app": True, "attribution": "confirmed"}},
+                }},
+                "legacy_target_ips": [], "legacy_target_count_floor": 0,
+            }
+        rp_leg = tmp_path / f"r5_legacy_keep_{with_ledger_target}.json"
+        rp_leg.write_text(json.dumps({
+            "schema_version": "1.3", "package_name": "app.example.test",
+            "meta": meta_leg,
+            "endpoints": [{
+                "kind": "ip", "value": "198.51.100.92",
+                "evidences": [{
+                    "source": "runtime-pcap", "location": "pcap", "snippet": ep_snip,
+                    "scope": "case_evidence", "observed_at": 10.0,
+                    "provenance": {"passive_ja4s": [fp_one]},
+                }],
+                "enrichment": {"runtime": {"out_bytes": 0, "in_bytes": 120, "target_attributed": True}, "tls": {"ja4s": fp_one, "ja4s_values": [fp_one]}},
+            }],
+            "leads": [], "findings": [],
+        }), encoding="utf-8")
+        pcap_ingest.merge_into_report_json(str(rp_leg), cap2, app_attr=denied_attr)
+        # Replaying cap2 after its tagged ref exists must still spare the legacy untagged cap1 ref
+        pcap_ingest.merge_into_report_json(str(rp_leg), cap2, app_attr=denied_attr)
+        rep_leg = json.loads(rp_leg.read_text(encoding="utf-8"))
+        ep_leg = next(e for e in rep_leg["endpoints"] if e["value"] == "198.51.100.92")
+        assert any(fp_one in (ev.get("provenance") or {}).get("passive_ja4s", []) for ev in ep_leg["evidences"])
+        assert fp_one in ep_leg["enrichment"]["tls"]["ja4s_values"]
+
+
+def test_r5_surviving_passive_fps_excludes_non_case_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #7: batch_reference PCAP evidence must not rebuild enrichment.tls when case_evidence is denied."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    carrier = "tcp/198.51.100.93:443"
+    fp_case = "t1302h2_1301_e11111111111"
+    fp_batch = "t1302h2_1301_f22222222222"
+    cap = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.93", 443, "10.0.0.5", 54201, packets=2, payload_bytes=90, first_ts=30.0, last_ts=31.0, ja4s={fp_case}),
+    ], parse_status="ok")
+    rp = tmp_path / "r5_scope_batch.json"
+    rp.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "6" * 64}, "endpoints": [], "leads": [], "findings": [],
+    }), encoding="utf-8")
+    pcap_ingest.merge_into_report_json(str(rp), cap, app_attr=None)
+    data = json.loads(rp.read_text(encoding="utf-8"))
+    ep = next(e for e in data["endpoints"] if e["value"] == "198.51.100.93")
+    ep["evidences"].append({
+        "source": "runtime-pcap", "location": "pcap",
+        "snippet": "->198.51.100.93:443/tcp state=unknown out=0B in=50B conns=1",
+        "scope": "batch_reference", "observed_at": 5.0,
+        "provenance": {"passive_ja4s": [fp_batch]},
+    })
+    rp.write_text(json.dumps(data), encoding="utf-8")
+    denied_attr = {carrier: {"is_target_app": False, "attribution": "confirmed", "uid": 10200}}
+    pcap_ingest.merge_into_report_json(str(rp), cap, app_attr=denied_attr)
+    after = json.loads(rp.read_text(encoding="utf-8"))
+    ep_after = next(e for e in after["endpoints"] if e["value"] == "198.51.100.93")
+    assert "tls" not in ep_after["enrichment"]

@@ -222,7 +222,10 @@ def capture_evidence_readiness(report: Any) -> dict[str, Any]:
         gaps.append("behavior_modified_observation_not_independent")
     if quality.get("capture_apk_identity_which") in (None, "", "unknown"):
         gaps.append("running_apk_identity_requires_confirmation")
-    if result["floor_parse_status"] not in ("ok", "absent", ""):
+    if (
+        result["floor_parse_status"] not in ("ok", "absent", "")
+        or str(result.get("ecapture_parse_status") or "") not in ("ok", "absent", "")
+    ):
         gaps.append("packet_capture_parse_incomplete")
     return {"status": "needs_review" if gaps else "quality_checks_satisfied",
             "dynamic_quality_status": result["dynamic_status"], "gaps": gaps,
