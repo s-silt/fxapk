@@ -1989,3 +1989,186 @@ def test_round6_4_sget_first_loaded_in_loop_recovers_while_move_result_rejected(
     spec2.methods[0].words = w2
     assert {r.value for r in deobfuscate_dex_bytes(b2.build())[0]} == set()
 
+
+def test_r10_clinit_per_class_lifetime_and_pure_stdlib() -> None:
+    """R10: bounded per-class <clinit> array lifetime, strict Base64 return type, and pure stdlib reads."""
+    url_a, url_b = "https://a.example.test/ok", "https://b.example.test/ok"
+    key = 0x5A
+    enc_a = _xor_bytes(url_a.encode("utf-8"), bytes([key]))
+    enc_b = _xor_bytes(url_b.encode("utf-8"), bytes([key]))
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R10Clinit;"
+        evil = "Lcom/example/obf/Evil;"
+        b64_cls = "Landroid/util/Base64;"
+        jdec_cls = "Ljava/util/Base64$Decoder;"
+        str_cls = "Ljava/lang/String;"
+        b.add_type("[B")
+        b.add_type("I")
+        b.add_type(str_cls)
+        b.add_field(cls, "A", "[B")
+        b.add_field(cls, "B", "[B")
+        b.add_method_ref(evil, "touch", (), "V")
+        b.add_method_ref(b64_cls, "decode", ("[B", "I"), "[B")
+        b.add_method_ref(jdec_cls, "decode", ("[B", "[B"), "I")
+        b.add_method_ref(str_cls, "<init>", ("[B",), "V")
+        init_sf = [("A", "[B", 0x0009, enc_a)] if mode in ("encoded_mut", "rebind_mut_old", "pure_enc") else []
+        spec = _ClassSpec(
+            desc=cls,
+            static_fields=init_sf,
+            methods=[
+                _MethodSpec(cls, "<clinit>", (), "V", 0x10008, 7, 0, 3),
+                _MethodSpec(cls, "run", (), "V", 0x0009, 6, 0, 0),
+            ],
+        )
+        b.add_class(spec)
+        _s, t_idx, _p, f_idx, m_idx = b.finalize_indices()
+        bt, st = t_idx["[B"], t_idx[str_cls]
+        fa, fb = f_idx[(cls, "A", "[B")], f_idx[(cls, "B", "[B")]
+        m_touch = m_idx[(evil, "touch", (), "V")]
+        m_b64 = m_idx[(b64_cls, "decode", ("[B", "I"), "[B")]
+        m_jdec = m_idx[(jdec_cls, "decode", ("[B", "[B"), "I")]
+        m_sinit = m_idx[(str_cls, "<init>", ("[B",), "V")]
+        cw: list[int] = []
+        cfp0 = cfp1 = None
+        if mode == "encoded_mut":
+            cw.extend([0x0062, fa & 0xFFFF, *_op_const16(1, 8), *_op_const16(2, enc_b[8]), *_op_aput_byte(2, 0, 1)])
+        elif mode == "rebind_mut_old":
+            cw.extend([0x0562, fa & 0xFFFF, *_op_const16(1, len(enc_b)), *_op_new_array(0, 1, bt)])
+            cfp0 = len(cw)
+            cw.extend([*_op_fill_array_data(0, 0), 0x0069, fa & 0xFFFF, *_op_const16(2, 8), *_op_const16(3, 0x11), *_op_aput_byte(3, 5, 2)])
+        elif mode == "pure_enc":
+            cw.extend([0x0062, fa & 0xFFFF, _op_const4(2, 0), *_op_invoke_static(m_b64, [0, 2]), 0x0322, st & 0xFFFF, 0x2070, m_sinit & 0xFFFF, 0x0003])
+        elif mode == "b64_dst":
+            cw.extend([*_op_const16(1, len(enc_a)), *_op_new_array(0, 1, bt)])
+            cfp0 = len(cw)
+            cw.extend([*_op_fill_array_data(0, 0), 0x306E, m_jdec & 0xFFFF, 0x0045, 0x0069, fa & 0xFFFF])
+        else:
+            cw.extend([*_op_const16(1, len(enc_a)), *_op_new_array(0, 1, bt)])
+            cfp0 = len(cw)
+            cw.extend([*_op_fill_array_data(0, 0), 0x0069, fa & 0xFFFF])
+            if mode == "mut_a":
+                cw.extend([*_op_const16(2, 8), *_op_const16(3, enc_b[8]), *_op_aput_byte(3, 0, 2)])
+            elif mode == "pure_sput":
+                cw.extend([_op_const4(2, 0), *_op_invoke_static(m_b64, [0, 2]), 0x0322, st & 0xFFFF, 0x2070, m_sinit & 0xFFFF, 0x0003])
+            elif mode == "impure_repub":
+                cw.extend([*_op_invoke_static(m_touch, []), 0x0069, fa & 0xFFFF])
+            elif mode == "mut_sget_mut_repub":
+                cw.extend([*_op_const16(2, 8), *_op_const16(3, 0x11), *_op_aput_byte(3, 0, 2), 0x0462, fa & 0xFFFF, *_op_const16(3, 0x22), *_op_aput_byte(3, 4, 2), 0x0069, fa & 0xFFFF])
+            elif mode == "skipped_swap":
+                cw.extend([*_op_const16(1, len(enc_b)), *_op_new_array(4, 1, bt)])
+                cfp1 = len(cw)
+                cw.extend([*_op_fill_array_data(4, 0), 0x0469, fb & 0xFFFF, 0x0032, 10, 0x0162, fa & 0xFFFF, 0x0262, fb & 0xFFFF, 0x0169, fb & 0xFFFF, 0x0269, fa & 0xFFFF])
+        cw.append(0x000E)
+        if cfp0 is not None:
+            _append_fill_payload(cw, cfp0, 0, enc_b if mode == "rebind_mut_old" else enc_a)
+        if cfp1 is not None:
+            _append_fill_payload(cw, cfp1, 4, enc_b)
+        spec.methods[0].words = cw
+        w = [*_op_const16(1, len(enc_a)), _op_const4(2, 0)]
+        lpc = len(w)
+        w.extend([0x0062, fa & 0xFFFF, *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend(_op_if_lt(2, 1, lpc - len(w)))
+        w.extend([*_op_const16(1, len(enc_b)), _op_const4(2, 0)])
+        lp2 = len(w)
+        w.extend([0x0462, fb & 0xFFFF, *_op_aget_byte(3, 4, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 4, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lp2 - len(w)), 0x000E])
+        spec.methods[1].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("mut_a") == set()
+    assert _run("encoded_mut") == set()
+    assert _run("rebind_mut_old") == {url_b}
+    assert _run("pure_sput") == {url_a}
+    assert _run("pure_enc") == {url_a}
+    assert _run("impure_repub") == set()
+    assert _run("mut_sget_mut_repub") == set()
+    assert _run("b64_dst") == set()
+    assert _run("skipped_swap") == set()
+
+    # Cross-class isolation: Class 2 <clinit> _unk_write never wipes Class 1's clean static array
+    b2 = _MiniDexBuilder()
+    c1, c2 = "Lcom/example/obf/R10C1;", "Lcom/example/obf/R10C2;"
+    b2.add_type("[B")
+    s1 = _ClassSpec(desc=c1, static_fields=[("A", "[B", 0x0009, None)], methods=[_MethodSpec(c1, "<clinit>", (), "V", 0x10008, 3, 0, 0), _MethodSpec(c1, "run", (), "V", 0x0009, 5, 0, 0)])
+    s2 = _ClassSpec(desc=c2, static_fields=[("B", "[B", 0x0009, None)], methods=[_MethodSpec(c2, "<clinit>", (), "V", 0x10008, 4, 0, 0), _MethodSpec(c2, "run", (), "V", 0x0009, 5, 0, 0)])
+    b2.add_class(s1)
+    b2.add_class(s2)
+    _s2, t2, _p2, f2, _m2 = b2.finalize_indices()
+    bt2, fa2, fb2 = t2["[B"], f2[(c1, "A", "[B")], f2[(c2, "B", "[B")]
+    cw1 = [*_op_const16(1, len(enc_a)), *_op_new_array(0, 1, bt2)]
+    fp1 = len(cw1)
+    cw1.extend([*_op_fill_array_data(0, 0), 0x0069, fa2 & 0xFFFF, 0x000E])
+    _append_fill_payload(cw1, fp1, 0, enc_a)
+    s1.methods[0].words = cw1
+    cw2 = [*_op_const16(1, len(enc_b)), *_op_new_array(0, 1, bt2)]
+    fp2 = len(cw2)
+    cw2.extend([*_op_fill_array_data(0, 0), 0x0069, fb2 & 0xFFFF, *_op_const16(2, 8), *_op_const16(3, 0), *_op_aput_byte(3, 0, 2), 0x000E])
+    _append_fill_payload(cw2, fp2, 0, enc_b)
+    s2.methods[0].words = cw2
+    for sp, fid, enc_len in ((s1, fa2, len(enc_a)), (s2, fb2, len(enc_b))):
+        rw = [*_op_const16(1, enc_len), _op_const4(2, 0)]
+        lp = len(rw)
+        rw.extend([0x0062, fid & 0xFFFF, *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        rw.extend([*_op_if_lt(2, 1, lp - len(rw)), 0x000E])
+        sp.methods[1].words = rw
+    assert {r.value for r in deobfuscate_dex_bytes(b2.build())[0]} == {url_a}
+
+
+def test_r10_classify_helper_skips_non_helper_signatures_deterministically(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R10: 3,200 ()->String methods bypass _classify_helper deterministically (call_count == 2)."""
+    u1, u2 = "https://h1.example.test/1", "https://h2.example.test/2"
+    skey, b64_key = b"FastKey8", "B64Key88"
+    e1 = _xor_bytes(u1.encode("utf-8"), skey)
+    e2_b64 = base64.b64encode(_xor_bytes(u2.encode("utf-8"), b64_key.encode("utf-8"))).decode("ascii")
+    b = _MiniDexBuilder()
+    cls = "Lcom/example/obf/R10Skip;"
+    b64_cls = "Landroid/util/Base64;"
+    b.add_type("[B")
+    b.add_type("I")
+    b.add_type("Ljava/lang/String;")
+    b.add_string("stub")
+    b.add_string(e2_b64)
+    b.add_string(b64_key)
+    b.add_method_ref(b64_cls, "decode", ("Ljava/lang/String;", "I"), "[B")
+    methods = [_MethodSpec(cls, f"s{i}", (), "Ljava/lang/String;", 0x0009, 2, 0, 0) for i in range(3200)]
+    methods.append(_MethodSpec(cls, "decBytes", ("[B", "[B"), "[B", 0x0009, 5, 2, 0))
+    methods.append(_MethodSpec(cls, "decB64", ("Ljava/lang/String;", "Ljava/lang/String;"), "Ljava/lang/String;", 0x0009, 5, 2, 2))
+    methods.append(_MethodSpec(cls, "run", (), "V", 0x0009, 5, 0, 2))
+    spec = _ClassSpec(desc=cls, methods=methods)
+    b.add_class(spec)
+    s_idx, t_idx, _p, _f, m_idx = b.finalize_indices()
+    stub_w = [*_op_const_string(0, s_idx["stub"]), 0x0011]
+    for i in range(3200):
+        spec.methods[i].words = stub_w
+    spec.methods[3200].words = [*_op_aget_byte(0, 3, 2), *_op_aget_byte(1, 4, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 3, 2), 0x0311]
+    m_b64 = m_idx[(b64_cls, "decode", ("Ljava/lang/String;", "I"), "[B")]
+    spec.methods[3201].words = [_op_const4(0, 0), *_op_invoke_static(m_b64, [3, 0]), 0x000C, 0x0197, 0x0201, 0x0011]
+    bt = t_idx["[B"]
+    m_db = m_idx[(cls, "decBytes", ("[B", "[B"), "[B")]
+    m_ds = m_idx[(cls, "decB64", ("Ljava/lang/String;", "Ljava/lang/String;"), "Ljava/lang/String;")]
+    w = [*_op_const16(1, len(skey)), *_op_new_array(2, 1, bt)]
+    fpk = len(w)
+    w.extend([*_op_fill_array_data(2, 0), *_op_const16(1, len(e1)), *_op_new_array(0, 1, bt)])
+    fp1 = len(w)
+    w.extend([*_op_fill_array_data(0, 0), *_op_invoke_static(m_db, [0, 2])])
+    w.extend([*_op_const_string(0, s_idx[e2_b64]), *_op_const_string(1, s_idx[b64_key]), *_op_invoke_static(m_ds, [0, 1]), 0x000E])
+    _append_fill_payload(w, fpk, 2, skey)
+    _append_fill_payload(w, fp1, 0, e1)
+    spec.methods[3202].words = w
+
+    call_count = 0
+    real_classify = dex_string_deobf._classify_helper
+
+    def counting_classify(*args: Any, **kwargs: Any) -> Any:
+        nonlocal call_count
+        call_count += 1
+        return real_classify(*args, **kwargs)
+
+    monkeypatch.setattr(dex_string_deobf, "_classify_helper", counting_classify)
+    recs, stats = deobfuscate_dex_bytes(b.build(), budget=DeobfBudget(max_wall_sec=5.0))
+    assert call_count == 2
+    assert {r.value for r in recs} == {u1, u2}
+    assert stats["budget_exhausted"] is False
+

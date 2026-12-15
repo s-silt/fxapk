@@ -191,10 +191,12 @@ def _is_pure_stdlib_call(mi: tuple[str, str, tuple[str, ...], str] | None, *, al
         return True
     if mi[0] == "Ljava/lang/String;" and mi[1] == "getBytes" and len(mi[2]) <= 1:
         return True
-    return mi[0] in _PURE_B64 and mi[1] == "decode"
+    return mi[0] in _PURE_B64 and mi[1] == "decode" and mi[3] == "[B"
+
+_HELPER_PARAMS = frozenset({("[B", "[B"), ("[B",), ("Ljava/lang/String;", "Ljava/lang/String;"), ("Ljava/lang/String;",)})
 
 def _classify_helper(v: _DexView, ioff: int, words: tuple[int, ...], params: tuple[str, ...], ret: str, cap: int, regs_sz: int, ins_sz: int) -> tuple[str, Any, tuple[int, ...] | None, bool] | None:
-    if ret not in ("Ljava/lang/String;", "[B"):
+    if ret not in ("Ljava/lang/String;", "[B") or params not in _HELPER_PARAMS:
         return None
     aget, xor, store, b64, side_eff = False, False, False, False, False
     sf, ik, lk, cm, impure_cm, pc, n = [], [], [], [], [], 0, len(words)
@@ -483,11 +485,12 @@ def _loop_ok(cand: _LoopCand, env: _LoopEnv) -> bool:
             return True
     return False
 
-def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True) -> None:
+def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True, clinit_fids: set[int] | None = None) -> None:
     if (cfg := _cfg_info(words, dl)) is None:
         b.budget_exhausted = True
         return
     cls_desc, m_name, proto_str, mid_self, dex_name, mkey, prov_base, fwd, hdr_w, loop_ends, m_starts, merged, cf, cfp, rdefs, inc1 = *m_id, *pctx, *cfg
+    clinit_lin_end = (0 if struct.unpack_from("<H", v.data, ioff - 10)[0] else min([len(words), *cfp, *fwd, *m_starts])) if clinit else 0
     regs: dict[int, Any] = {}
     xregs, dirty, sf_tainted, killed_arr = set(), set(), set(), set()
     kdeps: dict[int, _Deps] = {}
@@ -534,6 +537,15 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         if mode:
             _drop({k for k, rv in regs.items() if _refs(rv, oid) and (mode == 2 or id(rv) != oid)})
 
+    def _drop_clinit_enc(obj: Any) -> None:
+        if clinit and isinstance(obj, (bytearray, list)):
+            for fid in list(oid_to_sf.get(id(obj), ())):
+                _, _ = sfields.pop(fid, None), sf_tainted.add(fid)
+                if clinit_fids is not None:
+                    clinit_fids.discard(fid)
+                sf_cache.pop(fid, None) if sf_cache.get(fid) is obj else None
+            oid_to_sf.pop(id(obj), None)
+
     def _rec_unk(at_pc: int) -> None:
         if not unk_mut or unk_mut[-1] != at_pc:
             unk_mut.append(at_pc)
@@ -548,6 +560,10 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         sf_cache.clear()
         for oid in list(killed_arr):
             _mark(pin.get(oid), 2, True, at_pc)
+        if clinit and clinit_fids:
+            for pfid in list(clinit_fids):
+                _, _ = sfields.pop(pfid, None), sf_tainted.add(pfid)
+            clinit_fids.clear()
 
     def _flush_sf(taint_oids: set[int] | dict[int, Any]) -> None:
         for fid, ba in list(sf_cache.items()):
@@ -626,9 +642,9 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             old, arr = regs.get(r), _fill_payload(v, ioff, words, pc, cap)
             if arr is not None and ((isinstance(old, bytearray) and isinstance(arr, bytearray)) or (isinstance(old, list) and isinstance(arr, list))) and len(old) >= len(arr):
                 old[: len(arr)] = arr  # type: ignore[assignment,call-overload]
-                _mark(old, 1, in_loop, pc)
+                _, _ = _drop_clinit_enc(old), _mark(old, 1, in_loop, pc)
             else:
-                _mark(old, 2, True, pc) if isinstance(old, (bytearray, list)) else _unk_write(pc)
+                (_drop_clinit_enc(old), _mark(old, 2, True, pc)) if isinstance(old, (bytearray, list)) else _unk_write(pc)
                 _put(r, None)
         elif 0x32 <= op <= 0x37:
             ra, rb = (w0 >> 8) & 0xF, (w0 >> 12) & 0xF
@@ -657,9 +673,10 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                     grp = tuple(_LoopCand(pc, agp, xpc, ir, isinstance(sa, bytearray), id(sa), len(sa), bytes(sa) if isinstance(sa, bytearray) else tuple(sa), dw == 1, id(arr), len(arr), ks, kids, wd) for sa, ks, kids, xir, agp, wd, xpc in val[1] if ir == xir and wd == dw and len(sa) >= 4 and id(sa) not in dirty and not (isinstance(ks, bytes) and any(ka in dirty for ka, _ in kids)))
                     if grp:
                         lcands.append(grp)
-                _mark(arr, 1 if in_loop else 2, True, pc)
+                _, _ = _drop_clinit_enc(arr), _mark(arr, 1 if in_loop else 2, True, pc)
             elif dw == ew and type(val) is int and type(idx) is int and 0 <= idx < len(arr):
                 arr[idx] = val & (0xFF if dw == 1 else 0xFFFF)
+                _drop_clinit_enc(arr)
                 if in_loop:
                     _mark(arr, 1, True, pc)
                 else:
@@ -673,17 +690,21 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                     elif id(arr) in xw:
                         xw[id(arr)][1].discard(idx)
             else:
-                _mark(arr, 1 if in_loop else 2, True, pc)
+                _, _ = _drop_clinit_enc(arr), _mark(arr, 1 if in_loop else 2, True, pc)
         elif 0x67 <= op <= 0x6D:
             val, fid = regs.get((w0 >> 8) & 0xFF), words[pc + 1]
-            if clinit and op in (0x67, 0x69, 0x6A):
-                if op == 0x69 and isinstance(val, bytearray) and val and id(val) not in oid_to_sf:
+            if (old_ba := sf_cache.pop(fid, None)) is not None:
+                oid_to_sf.get(id(old_ba), set()).discard(fid)
+            if clinit:
+                if pc < clinit_lin_end and op == 0x69 and isinstance(val, bytearray) and val and id(val) not in dirty and not oid_to_sf.get(id(val)):
                     sfields[fid] = bytes(val)
-                elif (op == 0x69 and isinstance(val, (bytes, str)) and val) or (op in (0x67, 0x6A) and type(val) is int):
+                    clinit_fids.add(fid) if clinit_fids is not None else None
+                elif pc < clinit_lin_end and ((op == 0x69 and isinstance(val, (bytes, str)) and val) or (op in (0x67, 0x6A) and type(val) is int)):
                     sfields[fid] = val
+                    (clinit_fids.add(fid) if isinstance(val, bytes) else clinit_fids.discard(fid)) if clinit_fids is not None else None
                 else:
                     sfields.pop(fid, None)
-            sf_cache.pop(fid, None)
+                    clinit_fids.discard(fid) if clinit_fids is not None else None
             sf_tainted.add(fid)
             if not clinit:
                 _rec_unk(pc)
@@ -710,7 +731,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             _put(dst, ("xor", ((el[0], rv, rd, el[2], el[3], el[1], pc),)) if (el and type(el[2]) is int and type(rv) is int) else (("xor", ((er[0], lv, ld, er[2], er[3], er[1], pc),)) if (er and type(er[2]) is int and type(lv) is int) else ((("xor", opts) if (opts := tuple(c for c in (_pair_xor(el, er, pc), _pair_xor(er, el, pc)) if c is not None)) else None) if (el and er and el[1] == er[1] == 1 and isinstance(el[0], bytearray) and isinstance(er[0], bytearray)) else ((lv ^ rv) if (type(lv) is int and type(rv) is int) else None))), type(lv) is int and type(rv) is int, (ld | rd) if (type(lv) is int and type(rv) is int) else _NO_DEPS)
         elif op in _INV_ALL or op in _ESC_INV:
             mid, aregs = _inv_args(op, words, pc)
-            cregs, h, keep_ar = (aregs if op in _INV_STATIC else aregs[1:]), (helpers.get(mid) if (op in _INV_ALL and not clinit) else None), set()
+            cregs, h, keep_ar, is_pure_std = (aregs if op in _INV_STATIC else aregs[1:]), (helpers.get(mid) if (op in _INV_ALL and not clinit) else None), set(), False
             if h is not None and cregs:
                 hk, hkey, h_pure, key_ro, arg0 = h[0], h[1], h[2], h[3], regs.get(cregs[0])
                 arg1 = regs.get(cregs[1]) if (hkey is None and len(cregs) >= 2) else None
@@ -733,23 +754,27 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 elif mi[1] == "decode" or "base64" in mi[0].lower():
                     if cregs and isinstance(sv := regs.get(cregs[0]), str) and (rw := _b64(sv, cap)):
                         nxt = bytearray(rw)
-                if not _is_pure_stdlib_call(mi):
+                is_pure_std = _is_pure_stdlib_call(mi, allow_str_init=True)
+                if not is_pure_std:
                     _unk_write(pc)
             else:
                 _unk_write(pc)
             for ar in aregs:
                 if ar not in keep_ar:
-                    _mark(regs.get(ar), 2, True, pc)
+                    av = regs.get(ar)
+                    _drop_clinit_enc(av) if not is_pure_std else None
+                    _mark(av, 2, True, pc)
         elif op >= 0:
             if dead := set(_def_regs(words, pc)):
                 _drop(dead)
             if 0x4B <= op <= 0x4E:
                 t_arr = regs.get(words[pc + 1] & 0xFF)
-                _mark(t_arr, 1 if in_loop else 2, True, pc) if isinstance(t_arr, (bytearray, list)) else _unk_write(pc)
+                (_drop_clinit_enc(t_arr), _mark(t_arr, 1 if in_loop else 2, True, pc)) if isinstance(t_arr, (bytearray, list)) else _unk_write(pc)
             if 0x59 <= op <= 0x5F and not clinit:
                 _rec_unk(pc)
             if op in (0x4D, 0x5B):
-                _mark(regs.get((w0 >> 8) & (0xFF if op == 0x4D else 0xF)), 2, True, pc)
+                esc_v = regs.get((w0 >> 8) & (0xFF if op == 0x4D else 0xF))
+                _, _ = _drop_clinit_enc(esc_v), _mark(esc_v, 2, True, pc)
         if pc in cf:
             xw.clear()
         if op in _TERM:
@@ -810,9 +835,12 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
                     if (code := v.read_code(coff, b.max_code_units)) is None or (mi := v.method_info(mid)) is None:
                         continue
                     ioff, words, proto = code[0], code[1], f"({''.join(mi[2])}){mi[3]}"
-                    regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
-                    _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False) if mi[1] == "<clinit>" else None
-                    helpers.__setitem__(mid, h) if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes, regs_sz, ins_sz)) is not None else None
+                    if mi[1] == "<clinit>":
+                        _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False, clinit_fids={fid for fid in sf_ids if isinstance(sfields.get(fid), bytes)})
+                    if mi[3] in ("Ljava/lang/String;", "[B") and mi[2] in _HELPER_PARAMS:
+                        regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
+                        if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes, regs_sz, ins_sz)) is not None:
+                            helpers[mid] = h
                     targets.append((cdesc, mid, mi[1], proto, ioff, words))
             xor_bb = {m for m, (k, _, _, _) in helpers.items() if k == "xor_bb"}
             pure_xor_bb = {m for m, (k, _, deps, kro) in helpers.items() if k == "xor_bb" and deps == () and kro}
