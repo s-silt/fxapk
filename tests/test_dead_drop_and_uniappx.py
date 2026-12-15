@@ -418,8 +418,8 @@ def test_stage_remote_config_fetch_peels_telegraph_and_feeds_both_advice_tiers(
     pipeline._stage_build_leads(state)
 
     ep_by_val = {ep.value: ep for ep in state.endpoints}
-    assert "peeled-c2.example.com" in ep_by_val
-    assert "gitee-c2.example.com" in ep_by_val
+    assert ep_by_val.get("peeled-c2.example.com") is not None
+    assert ep_by_val.get("gitee-c2.example.com") is not None
     assert ep_by_val["peeled-c2.example.com"].evidences[0].source == "remote-config"
     assert state.meta["remote_config_fetched"] == 2
 
