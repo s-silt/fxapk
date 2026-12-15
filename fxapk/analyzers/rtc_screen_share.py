@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
 
 logger = logging.getLogger(__name__)
-_RULES_NAME, _MAX_DEX, _MAX_EXP_CANDS, _MAX_GEN_CANDS, _SNIP, _LOCAL_WIN = "rtc_providers", 200_000, 256, 256, 180, 512
+_RULES_NAME, _MAX_DEX_STRINGS, _MAX_EXP_CANDS, _MAX_GEN_CANDS, _SNIP, _LOCAL_WIN = "rtc_providers", 200_000, 256, 256, 180, 512
 _MAX_TFILES, _MAX_TBYTES, _MAX_TTOTAL = 300, 2 * 1024 * 1024, 16 * 1024 * 1024
 _MAX_SO, _MAX_SOBYTES, _MAX_SOTOTAL, _SO_WIN = 24, 2 * 1024 * 1024, 8 * 1024 * 1024, 256 * 1024
 _TEXT_EXT = (".json", ".xml", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".html", ".htm", ".body", ".txt", ".properties", ".cfg", ".conf", ".ini", ".env", ".yaml", ".yml")
@@ -271,7 +271,7 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
         st = _State(_load_ruleset(self.name), (getattr(ctx, "platform", "android") or "android") == "web")
-        _, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX, result=result)
+        _, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
         for s in dex_strings:
             _scan_text(st, s, "dex", "dex_strings")
         if not st.is_web:
