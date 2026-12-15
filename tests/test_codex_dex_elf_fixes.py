@@ -1280,3 +1280,272 @@ def test_round3_5_next_actions_requires_explicit_complete_status() -> None:
         assert neutral in res["next_actions"]
         assert all("原始字符串池已完整读取" not in act and "DEX 字符串被截断" not in act for act in res["next_actions"])
 
+
+def _append_char_payload(words: list[int], fill_pc: int, reg: int, chars: list[int]) -> None:
+    if len(words) & 1:
+        words.append(0x0000)
+    target = len(words)
+    words[fill_pc : fill_pc + 3] = _op_fill_array_data(reg, target - fill_pc)
+    words.extend([0x0300, 2, len(chars) & 0xFFFF, (len(chars) >> 16) & 0xFFFF, *(c & 0xFFFF for c in chars)])
+
+
+def test_round4_1_loop_carried_alias_write_and_fill_rejected() -> None:
+    """Round-4 #1 [P1]: loop-carried killed alias aput/fill-array-data and unknown invoke reject loop."""
+    secret = "https://r4alias.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+    zeros = b"\x00" * len(enc)
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R4Alias;"
+        evil = "Lcom/example/obf/Evil;"
+        b.add_type("[B")
+        b.add_method_ref(evil, "noop", (), "V")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 7, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, m_idx = b.finalize_indices()
+        m_noop = m_idx[(evil, "noop", (), "V")]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, t_idx["[B"])]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_move_object(4, 0), _op_const4(5, 0), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2)])
+        fp1: int | None = None
+        if mode == "aput":
+            w.extend([*_op_aput_byte(5, 4, 2), _op_move_object(4, 0)])
+        elif mode == "fill":
+            fp1 = len(w)
+            w.extend([*_op_fill_array_data(4, 0), _op_move_object(4, 0)])
+        elif mode == "invoke":
+            w.extend(_op_invoke_static(m_noop, []))
+        w.extend(_op_add_lit8(2, 2, 1))
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fp0, 0, enc)
+        if fp1 is not None:
+            _append_fill_payload(w, fp1, 4, zeros)
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("aput") == set()
+    assert _run("fill") == set()
+    assert _run("invoke") == set()
+    assert _run("clean") == {secret}
+
+    # Also verify a killed-alias write in a prior loop evicts the surviving array before a later clean loop
+    b2 = _MiniDexBuilder()
+    cls2 = "Lcom/example/obf/R4Post;"
+    b2.add_type("[B")
+    s2 = _ClassSpec(desc=cls2, methods=[_MethodSpec(cls2, "m", (), "V", 0x0009, 7, 0, 0)])
+    b2.add_class(s2)
+    _s2, t2, _p2, _f2, _m2 = b2.finalize_indices()
+    w2 = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, t2["[B"])]
+    fp2 = len(w2)
+    w2.extend([*_op_fill_array_data(0, 0), _op_move_object(4, 0), _op_const4(5, 0), _op_const4(6, 1), _op_const4(2, 0)])
+    lp1 = len(w2)
+    w2.extend([*_op_aput_byte(5, 4, 2), _op_move_object(4, 0), *_op_add_lit8(2, 2, 1)])
+    w2.extend([*_op_if_lt(2, 6, lp1 - len(w2)), _op_const4(2, 0)])
+    lp2 = len(w2)
+    w2.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+    w2.extend([*_op_if_lt(2, 1, lp2 - len(w2)), 0x000E])
+    _append_fill_payload(w2, fp2, 0, enc)
+    s2.methods[0].words = w2
+    assert {r.value for r in deobfuscate_dex_bytes(b2.build())[0]} == set()
+
+
+def test_round4_2_array_derived_bound_mutation_rejected() -> None:
+    """Round-4 #2 [P1]: bound read inside loop from a mutated array is rejected; hoisted or immutable passes."""
+    secret = "https://r4bnd.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R4Bnd;"
+        b.add_type("[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(4, 1), *_op_new_array(5, 4, bt)])
+        fp1 = len(w)
+        w.extend([*_op_fill_array_data(5, 0), _op_const4(6, 0), _op_const4(2, 0)])
+        if mode == "hoisted":
+            w.extend(_op_aget_byte(7, 5, 6))
+        lpc = len(w)
+        if mode != "hoisted":
+            w.extend(_op_aget_byte(7, 5, 6))
+        if mode in ("mutated", "hoisted"):
+            w.extend(_op_aput_byte(6, 5, 6))  # bounds[0] = 0
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 7, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fp0, 0, enc)
+        _append_fill_payload(w, fp1, 5, bytes([len(enc)]))
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("mutated") == set()
+    assert _run("hoisted") == {secret}
+    assert _run("immutable") == {secret}
+
+
+def test_round4_3_transitive_key_and_rem_dependencies_rejected() -> None:
+    """Round-4 #3 [P1]: mutating selector in key[selector[0]] or divisor in key[i % mod[0]] rejects loop."""
+    secret = "https://r4dep.example.test/ok"
+    kval = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([kval]))
+    mkey = b"K7x9Q2"
+    menc = _xor_bytes(secret.encode("utf-8"), mkey)
+
+    def _run_sel(mutate: bool) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R4Sel;"
+        b.add_type("[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 10, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(4, 1), *_op_new_array(5, 4, bt)])
+        fp1 = len(w)
+        w.extend([*_op_fill_array_data(5, 0), _op_const4(6, 2), *_op_new_array(7, 6, bt)])
+        fp2 = len(w)
+        w.extend([*_op_fill_array_data(7, 0), _op_const4(8, 0), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(9, 5, 8), *_op_aget_byte(9, 7, 9), *_op_aget_byte(3, 0, 2), *_op_xor_int(3, 3, 9), *_op_aput_byte(3, 0, 2)])
+        if mutate:
+            w.extend(_op_aput_byte(4, 5, 8))  # selector[0] = 1
+        w.extend(_op_add_lit8(2, 2, 1))
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fp0, 0, enc)
+        _append_fill_payload(w, fp1, 5, bytes([0]))
+        _append_fill_payload(w, fp2, 7, bytes([kval, 0]))
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run_sel(True) == set()
+    assert _run_sel(False) == {secret}
+
+    def _run_rem(mutate: bool) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R4Rem;"
+        b.add_type("[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 10, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        w = [*_op_const16(1, len(menc)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), *_op_const16(4, len(mkey)), *_op_new_array(5, 4, bt)])
+        fp1 = len(w)
+        w.extend([*_op_fill_array_data(5, 0), _op_const4(6, 1), *_op_new_array(7, 6, bt)])
+        fp2 = len(w)
+        w.extend([*_op_fill_array_data(7, 0), _op_const4(8, 0), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(9, 7, 8), *_op_rem_int(9, 2, 9), *_op_aget_byte(9, 5, 9), *_op_aget_byte(3, 0, 2), *_op_xor_int(3, 3, 9), *_op_aput_byte(3, 0, 2)])
+        if mutate:
+            w.extend(_op_aput_byte(6, 7, 8))  # mod_arr[0] = 1
+        w.extend(_op_add_lit8(2, 2, 1))
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fp0, 0, menc)
+        _append_fill_payload(w, fp1, 5, mkey)
+        _append_fill_payload(w, fp2, 7, bytes([len(mkey)]))
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run_rem(True) == set()
+    assert _run_rem(False) == {secret}
+
+
+def test_round4_4_repeated_sget_object_identity_and_invalidation() -> None:
+    """Round-4 #4 [P1]: repeated sget-object shares identity; clobber/escape/unknown call invalidates."""
+    short = "https://s.test"
+    key = 0x5A
+    enc = _xor_bytes(short.encode("utf-8"), bytes([key]))
+    mid_i = len(enc) // 2
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R4Sf;"
+        evil = "Lcom/example/obf/Evil;"
+        arr_cls = "Ljava/util/Arrays;"
+        b.add_type("[B")
+        b.add_type("B")
+        b.add_field(cls, "A", "[B")
+        b.add_method_ref(evil, "noop", (), "V")
+        b.add_method_ref(arr_cls, "fill", ("[B", "B"), "V")
+        spec = _ClassSpec(
+            desc=cls,
+            static_fields=[("A", "[B", 0x0009, enc)],
+            methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 6, 0, 2)],
+        )
+        b.add_class(spec)
+        _s, _t, _p, f_idx, m_idx = b.finalize_indices()
+        fid = f_idx[(cls, "A", "[B")]
+        m_noop = m_idx[(evil, "noop", (), "V")]
+        m_fill = m_idx[(arr_cls, "fill", ("[B", "B"), "V")]
+        w = [0x0062, fid & 0xFFFF, 0x0462, fid & 0xFFFF]  # v0 = A; v4 = A
+        for i in range(mid_i):
+            w.extend([*_op_const16(2, i), *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2)])
+        if mode == "clobber":
+            w.extend([_op_const4(5, 0), *_op_aput_byte(5, 4, 5)])
+        elif mode == "fill":
+            w.extend([_op_const4(5, 0), *_op_invoke_static(m_fill, [4, 5])])
+        elif mode == "invoke":
+            w.extend(_op_invoke_static(m_noop, []))
+        for i in range(mid_i, len(enc)):
+            w.extend([*_op_const16(2, i), *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2)])
+        w.append(0x000E)
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("clobber") == set()
+    assert _run("fill") == set()
+    assert _run("invoke") == set()
+    assert _run("clean") == {short}
+
+
+def test_round4_5_sign_extended_int_to_byte_and_short() -> None:
+    """Round-4 #5 [P2]: int-to-byte and int-to-short sign-extend; width-mismatched XOR cast is rejected."""
+    secret = "https://r4sx.example.test/ok"
+
+    def _run_char(mask: int, mode: str) -> set[str]:
+        enc_c = [ord(c) ^ mask for c in secret]
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R4Sx;"
+        b.add_type("[C")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        ct = t_idx["[C"]
+        w = [*_op_const16(1, len(enc_c)), *_op_new_array(0, 1, ct)]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(4, 1), *_op_new_array(5, 4, ct)])
+        fp1 = len(w)
+        w.extend([*_op_fill_array_data(5, 0), _op_const4(6, 0), _op_const4(2, 0)])
+        if mode == "short_cast":
+            w.extend([0x0714, 0xFFFF, 0x0000, 0x778F])  # const v7, 0xFFFF; int-to-short v7, v7 -> -1
+        else:
+            w.extend([0x0749, 0x0605])  # aget-char v7, v5, v6 (255)
+            if mode == "byte_cast":
+                w.append(0x778D)  # int-to-byte v7, v7 -> -1
+        lpc = len(w)
+        w.extend([0x0349, 0x0200, *_op_xor_int(3, 3, 7)])  # aget-char v3, v0, v2; xor-int v3, v3, v7
+        w.append(0x338D if mode == "bad_width_cast" else 0x338E)
+        w.extend([0x0350, 0x0200, *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_char_payload(w, fp0, 0, enc_c)
+        _append_char_payload(w, fp1, 5, [255])
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run_char(0xFF, "byte_cast") == set()
+    assert _run_char(0xFFFF, "byte_cast") == {secret}
+    assert _run_char(0xFF, "no_cast") == {secret}
+    assert _run_char(0xFF, "short_cast") == set()
+    assert _run_char(0xFFFF, "short_cast") == {secret}
+    assert _run_char(0xFF, "bad_width_cast") == set()
+
