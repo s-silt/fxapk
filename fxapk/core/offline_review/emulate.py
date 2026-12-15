@@ -16,7 +16,8 @@ def review(data: bytes, options: dict) -> dict:
         raise ValueError("emulation_vectors_required")
     budget = integer(options.get("instruction_limit", 100000), 1, 1000000)
     timeout = integer(options.get("timeout_ms", 1000), 1, 5000)
-    base = integer(options.get("base", 0x100000), 4096, 2**48 - 1)
+    explicit_base = "base" in options and options.get("base") is not None
+    base = integer(options["base"] if explicit_base else 0x100000, 4096, 2**48 - 1)
     entry = integer(options.get("entry"), 0, 2**48 - 1)
     segments = []
     if options.get("format") == "raw_aarch64":
@@ -36,9 +37,15 @@ def review(data: bytes, options: dict) -> dict:
             return result("unsupported", ["dynamic_linker_or_tls_required"])
         segments = info["segments"]
         max_align = max((int(s.get("align", 0)) for s in segments), default=0)
+        if max_align < 0 or (max_align > 1 and (max_align & (max_align - 1)) != 0):
+            raise ValueError("emulation_code_alignment")
         required_align = max(4096, max_align)
         if base % required_align:
-            raise ValueError("emulation_code_alignment")
+            if explicit_base:
+                raise ValueError("emulation_code_alignment")
+            base = ((base + required_align - 1) // required_align) * required_align
+            if base >= 2**48:
+                raise ValueError("emulation_code_alignment")
     else:
         raise ValueError("explicit_emulation_format_required")
     if entry % 4 or not any(s["flags"] & 1 and s["elf_va"] <= entry < s["elf_va"] + s["file_size"] for s in segments):

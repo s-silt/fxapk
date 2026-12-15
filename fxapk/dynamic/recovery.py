@@ -136,20 +136,35 @@ def _validate_page_size(value: Any) -> int:
     return value
 
 
-def probe_device_page_size(serial: str | None) -> int:
-    """Query device kernel page size via ``getconf PAGESIZE`` (4096..65536 power of two; fallback 4096)."""
+def probe_device_page_size_info(serial: str | None) -> tuple[int, str, str | None]:
+    """Query device kernel page size via ``getconf PAGESIZE`` and return ``(size, source, error)``."""
     if not isinstance(serial, str) or not _SERIAL_RE.fullmatch(serial):
-        return _PAGE_SIZE
+        return (_PAGE_SIZE, "fallback_default", "invalid_serial")
     try:
-        raw = _adb(serial, "getconf PAGESIZE", 4096).strip()
-        tok = raw.split()[0] if raw else ""
+        tok = _adb(serial, "getconf PAGESIZE", 4096).strip()
         if tok.isascii() and tok.isdigit() and len(tok) <= 6:
             parsed = int(tok)
             if _MIN_PAGE_SIZE <= parsed <= _MAX_PAGE_SIZE and (parsed & (parsed - 1)) == 0:
-                return parsed
+                return (parsed, "probed", None)
+        return (_PAGE_SIZE, "fallback_default", "probe_empty_or_malformed")
     except Exception:  # noqa: BLE001 — offline or unsupported getconf falls back to 4096
         logger.debug("[recovery] 探测设备页大小失败，回退 4096", exc_info=True)
-    return _PAGE_SIZE
+        return (_PAGE_SIZE, "fallback_default", "probe_failed")
+
+
+def probe_device_page_size(serial: str | None) -> int:
+    """Query device kernel page size via ``getconf PAGESIZE`` (4096..65536 power of two; fallback 4096)."""
+    return probe_device_page_size_info(serial)[0]
+
+
+def _resolve_page_size(serial: str, plan_value: Any) -> tuple[int, str, str | None]:
+    probed_ps, ps_source, ps_err = probe_device_page_size_info(serial)
+    if plan_value is not None:
+        plan_ps = _validate_page_size(plan_value)
+        if ps_source == "probed" and plan_ps != probed_ps:
+            raise ValueError("runtime_page_size_mismatch")
+        return (plan_ps, ps_source if ps_source == "probed" else "plan_unverified", ps_err)
+    return (probed_ps, ps_source, ps_err)
 
 
 def select_memory_ranges_from_maps(
@@ -253,10 +268,8 @@ def _ranges(
 ) -> list[dict]:
     if page_size is not None:
         ps = _validate_page_size(page_size)
-    elif config.get("page_size") is not None:
-        ps = _validate_page_size(config.get("page_size"))
     else:
-        ps = probe_device_page_size(serial)
+        ps, _, _ = _resolve_page_size(serial, config.get("page_size"))
     raw_maps = _adb(serial, f"cat /proc/{pid}/maps")
     (folder / "maps.txt").write_text(raw_maps, encoding="utf-8")
     readable = []
@@ -299,6 +312,19 @@ def _ranges(
     return ranges
 
 
+def _record_capture_failure(path: Path, error: Exception) -> None:
+    failed: dict[str, Any] = json_value(read_bytes(path)) if path.exists() else {"dex_files": []}
+    code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]{1,80}", str(error)) else "runtime_capture_failed"
+    if isinstance(error, ImportError):
+        code = "optional_dependency_unavailable"
+    failed.update(
+        state="unsupported" if isinstance(error, ImportError) else "failed",
+        reason_codes=sorted(set(failed.get("reason_codes", []) + [code])),
+        exception_type=type(error).__name__,
+    )
+    write_json(path, failed)
+
+
 def capture(config: dict, folder: Path) -> dict:
     serial = config.get("serial")
     name = config.get("process_name")
@@ -316,18 +342,27 @@ def capture(config: dict, folder: Path) -> dict:
             raise ValueError("runtime_module_selection_invalid")
         import frida  # type: ignore[import-not-found]  # optional dynamic extra; checked before device access
     before = _identity(serial, pid, name)
-    page_size = (
-        _validate_page_size(config.get("page_size"))
-        if config.get("page_size") is not None
-        else probe_device_page_size(serial)
-    )
-    ranges = _ranges(serial, pid, config, folder, page_size=page_size)
+    page_size, ps_source, ps_err = _resolve_page_size(serial, config.get("page_size"))
     run_id = uuid.uuid4().hex
-    receipt = {"state": "running", "reason_codes": [], "run_id": run_id, "serial": serial,
-               "identity": before, "page_size": page_size, "ranges": ranges, "backend": config.get("backend"),
-               "dex_files": [], "compact_dex_inventory": [], "source_binding_verified": False,
-               "started_unix_ns": time.time_ns()}
-    write_json(folder / "capture.json", receipt)
+    reason_codes = ["page_size_probe_fallback"] if ps_err is not None else []
+    receipt: dict[str, Any] = {
+        "state": "running", "reason_codes": reason_codes, "run_id": run_id, "serial": serial,
+        "identity": before, "page_size": page_size, "page_size_source": ps_source,
+        "ranges": [], "backend": config.get("backend"),
+        "dex_files": [], "compact_dex_inventory": [], "source_binding_verified": False,
+        "started_unix_ns": time.time_ns(),
+    }
+    if ps_err is not None:
+        receipt["page_size_probe_error"] = ps_err
+    capture_path = folder / "capture.json"
+    write_json(capture_path, receipt)
+    try:
+        ranges = _ranges(serial, pid, config, folder, page_size=page_size)
+    except Exception as error:
+        _record_capture_failure(capture_path, error)
+        raise
+    receipt["ranges"] = ranges
+    write_json(capture_path, receipt)
     output = folder / "dex"
     output.mkdir()
     events = folder / "events.jsonl"
@@ -754,12 +789,5 @@ if __name__ == "__main__":
     try:
         capture(json_value(read_bytes(config_file)), capture_folder)
     except Exception as error:
-        path = capture_folder / "capture.json"
-        failed: dict = json_value(read_bytes(path)) if path.exists() else {"dex_files": []}
-        code = str(error) if isinstance(error, ValueError) and re.fullmatch(r"[a-z_]{1,80}", str(error)) else "runtime_capture_failed"
-        if isinstance(error, ImportError):
-            code = "optional_dependency_unavailable"
-        failed.update(state="unsupported" if isinstance(error, ImportError) else "failed",
-                      reason_codes=sorted(set(failed.get("reason_codes", []) + [code])), exception_type=type(error).__name__)
-        write_json(path, failed)
+        _record_capture_failure(capture_folder / "capture.json", error)
         sys.exit(6)

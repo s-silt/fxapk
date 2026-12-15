@@ -1196,12 +1196,16 @@ def _run_dex_string_deobf(
     raw_bytes: bytes,
     dex_name: str,
     budget: Any,
+    *,
+    base_provenance: Mapping[str, Any] | None = None,
 ) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
     """Best-effort bounded pure-stdlib static DEX string deobfuscation before raw bytes free."""
     try:
         from fxapk.core.dex_string_deobf import deobfuscate_dex_bytes
 
-        return deobfuscate_dex_bytes(raw_bytes, dex_name=dex_name, budget=budget)
+        return deobfuscate_dex_bytes(
+            raw_bytes, dex_name=dex_name, budget=budget, base_provenance=base_provenance,
+        )
     except Exception:  # noqa: BLE001 - static deobf must never fail DEX loading
         logger.debug("[apk] DEX 静态字符串反混淆跳过：%s", dex_name, exc_info=True)
         return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": False}
@@ -2878,12 +2882,14 @@ def _load_extra_dex(
             remaining -= len(buff)
             digest = hashlib.sha256(buff).hexdigest()
             dex = DEX(buff)
-            setattr(dex, "_fxapk_provenance", {
+            dex_provenance = {
                 "source_kind": "extra", "member_path": str(path),
                 "member_sha256": digest, "member_resolution": "external-file",
-            })
+            }
+            setattr(dex, "_fxapk_provenance", dex_provenance)
             deobf_recs, deobf_stats = _run_dex_string_deobf(
                 buff, Path(path).name or str(path), active_deobf_budget,
+                base_provenance=dex_provenance,
             )
             detached = _detach_dex_object(
                 dex, deobf_records=deobf_recs, deobf_stats=deobf_stats,
@@ -3717,13 +3723,16 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
                         logger.debug("Split DEX parser rejected a member (%s)", type(exc).__name__)
                         failures.append({"path": view, "sha256": dex_hash, "error_type": type(exc).__name__, **source})
                     else:
-                        dex_sources.append((dex, {
+                        dex_provenance = {
                             "sample_sha256": sample_digest, "source_kind": "main",
                             "member_path": view, "member_sha256": dex_hash,
                             "member_resolution": "split-member", "extractor": "androguard-string-data-v1",
                             **source,
-                        }))
-                        d_recs, d_stats = _run_dex_string_deobf(data, view, split_deobf_budget)
+                        }
+                        dex_sources.append((dex, dex_provenance))
+                        d_recs, d_stats = _run_dex_string_deobf(
+                            data, view, split_deobf_budget, base_provenance=dex_provenance,
+                        )
                         if d_recs:
                             split_deobf_records.extend(d_recs)
                         split_deobf_elapsed_ms += float(d_stats.get("elapsed_ms", 0.0) or 0.0)
@@ -3894,16 +3903,18 @@ def _load_apk_inprocess(
                 digest = hashlib.sha256(dex_bytes).hexdigest()
                 try:
                     dex = DEX(dex_bytes)
-                    setattr(dex, "_fxapk_provenance", {
+                    dex_provenance = {
                         "sample_sha256": dex_sample_sha256, "source_kind": "main",
                         "member_path": member_path, "member_sha256": digest,
                         "member_resolution": "name-lookup",
-                    })
+                    }
+                    setattr(dex, "_fxapk_provenance", dex_provenance)
                     deobf_name = member_path or (
                         "classes.dex" if index == 0 else f"classes{index + 1}.dex"
                     )
                     deobf_recs, deobf_stats = _run_dex_string_deobf(
                         dex_bytes, deobf_name, apk_deobf_budget,
+                        base_provenance=dex_provenance,
                     )
                     detached = _detach_dex_object(
                         dex, deobf_records=deobf_recs, deobf_stats=deobf_stats,

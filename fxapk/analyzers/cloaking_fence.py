@@ -57,6 +57,8 @@ class CloakingFenceAnalyzer(BaseAnalyzer):
             if len(value) > 128 or value not in expected:
                 continue
             origin = record.provenance
+            if origin.get("kind") == "dex_static_deobf":
+                continue
             kind, resolution = origin.get("source_kind"), origin.get("member_resolution")
             path, digest = origin.get("member_path"), origin.get("member_sha256")
             if (

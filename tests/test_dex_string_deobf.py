@@ -556,17 +556,21 @@ def _build_all_patterns_dex() -> tuple[bytes, dict[str, str]]:
         body.extend(_fill_array_words(payload))
     app_spec.methods[0].words = body
 
-    # AppConfig.inlineDecode(): inline new-array + fill-array-data + aget-byte + xor-int/lit8 + int-to-byte + aput-byte
+    # AppConfig.inlineDecode(): inline new-array + fill-array-data + backward-branch XOR loop
     ibody: list[int] = []
     ibody.extend(_op_const16(1, len(enc_inline)))
     ibody.extend(_op_new_array(0, 1, byte_arr_tidx))
     ifill_pc = len(ibody)
     ibody.extend(_op_fill_array_data(0, 0))
     ibody.append(_op_const4(2, 0))
+    iloop_pc = len(ibody)
     ibody.extend([0x0348, 0x0200])            # aget-byte v3, v0, v2
     ibody.extend([0x03DF, (key_inline << 8) | 0x03])  # xor-int/lit8 v3, v3, #0x5a
     ibody.append(0x338D)                      # int-to-byte v3, v3
     ibody.extend([0x034F, 0x0200])            # aput-byte v3, v0, v2
+    ibody.extend([0x02D8, (1 << 8) | 0x02])   # add-int/lit8 v2, v2, #1
+    ibr_pc = len(ibody)
+    ibody.extend([0x1234, (iloop_pc - ibr_pc) & 0xFFFF])  # if-lt v2, v1, :loop
     ibody.append(0x000E)
     if len(ibody) & 1:
         ibody.append(0x0000)
@@ -617,7 +621,11 @@ def test_deobfuscate_all_four_patterns_and_exact_record_schema() -> None:
         assert rec.provenance["deobf_kind"] in {
             "stringfog_xor", "static_key_xor", "base64_xor", "inline_xor",
         }
-        assert set(rec.locator) == {"class_descriptor", "method_name", "code_offset", "offset_unit"}
+        assert set(rec.locator) == {
+            "class_descriptor", "method_name", "method_proto", "method_idx", "code_offset", "offset_unit",
+        }
+        assert isinstance(rec.locator["method_idx"], int) and rec.locator["method_idx"] >= 0
+        assert isinstance(rec.locator["method_proto"], str) and rec.locator["method_proto"].startswith("(")
         assert rec.locator["offset_unit"] == "dex-code-units"
         assert isinstance(rec.locator["code_offset"], int) and rec.locator["code_offset"] >= 0
 
@@ -670,9 +678,14 @@ def test_aput_byte_inline_xor_and_invoke_direct_instance_helper() -> None:
         rwords.extend(_op_const16(2, i))
         rwords.extend(_op_const16(3, bv))
         rwords.extend([0x034F, (2 << 8) | 0])  # aput-byte v3, v0, v2
+    rwords.append(_op_const4(2, 0))
+    rloop_pc = len(rwords)
     rwords.extend([0x0348, (2 << 8) | 0])      # aget-byte v3, v0, v2
     rwords.extend([0x03DF, (key_byte << 8) | 3])  # xor-int/lit8 v3, v3, #0x33
     rwords.extend([0x034F, (2 << 8) | 0])      # aput-byte v3, v0, v2
+    rwords.extend([0x02D8, (1 << 8) | 2])      # add-int/lit8 v2, v2, #1
+    rbr_pc = len(rwords)
+    rwords.extend([0x1234, (rloop_pc - rbr_pc) & 0xFFFF])  # if-lt v2, v1, :loop
     rwords.extend(_op_const_string(3, s_idx[enc_dir_b64]))
     rwords.extend(_op_const_string(4, s_idx[key_dir]))
     rwords.extend(_op_invoke_direct(m_dec, [5, 3, 4]))  # v5 = this, v3 = cipher, v4 = key
@@ -793,9 +806,13 @@ def test_filter_rejects_binary_garbage_and_null_bytes() -> None:
     fpc = len(w)
     w.extend(_op_fill_array_data(0, 0))
     w.append(_op_const4(2, 0))
+    jloop_pc = len(w)
     w.extend([0x0348, 0x0200])
     w.extend([0x03DF, (0x01 << 8) | 3])
     w.extend([0x034F, 0x0200])
+    w.extend([0x02D8, (1 << 8) | 2])
+    jbr_pc = len(w)
+    w.extend([0x1234, (jloop_pc - jbr_pc) & 0xFFFF])
     w.append(0x000E)
     if len(w) & 1:
         w.append(0x0000)

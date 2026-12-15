@@ -388,10 +388,22 @@ def _dex_main_partial(meta: dict) -> dict | None:
     return None
 
 
+_DEX_DEOBF_PARTIAL_REASON = (
+    "DEX 静态字节码反混淆预算触发（部分方法未完成扫描）；原始字符串池与已还原证据保留，见 dex_decode_visibility"
+)
+
+
 def _dex_decode_partial(meta: dict) -> dict | None:
     decoded = meta.get("dex_decode_visibility")
     if isinstance(decoded, dict) and decoded.get("status") == "partial":
         return _hit(VIS_PARTIAL, "DEX 字符串解码预算触发或解码中断；已读证据保留，见 dex_decode_visibility")
+    return None
+
+
+def _dex_deobf_partial(meta: dict) -> dict | None:
+    decoded = meta.get("dex_decode_visibility")
+    if isinstance(decoded, dict) and decoded.get("deobf_budget_exhausted") is True:
+        return _hit(VIS_PARTIAL, _DEX_DEOBF_PARTIAL_REASON)
     return None
 
 
@@ -419,6 +431,7 @@ _DEX_RULES: tuple[OrderedVisibilityRule, ...] = (
     OrderedVisibilityRule("dex_not_scanned", lambda m: _hit(
         VIS_UNAVAILABLE, "有分析器未完成 DEX 扫描（dex_scanned=False）"
     ) if m.get("dex_scanned") is False else None),
+    OrderedVisibilityRule("dex_deobf_partial", _dex_deobf_partial),
 )
 
 
@@ -1246,7 +1259,37 @@ def _next_actions(sources: dict, remediation: str, meta: dict) -> list[str]:
             "字符串在被使用时必然以明文存在于内存，这是静态看不见时唯一能拿到真实后端的路"
         )
     if dex == VIS_PARTIAL:
-        actions.append("DEX 字符串被截断：调高扫描上限或分片重跑，确认截断段内无遗漏端点")
+        dex_receipt = sources.get("dex")
+        dex_why = dex_receipt.get("why") if isinstance(dex_receipt, dict) else None
+        decoded = meta.get("dex_decode_visibility")
+        main_vis = meta.get("main_dex_visibility")
+        extra_vis = meta.get("extra_dex_visibility")
+        deobf_only = (
+            isinstance(dex_why, list)
+            and _DEX_DEOBF_PARTIAL_REASON in dex_why
+            and not any(
+                isinstance(w, str)
+                and w not in (_DEX_DEOBF_PARTIAL_REASON, RESTORED_SOURCE_NOTE)
+                and not w.startswith("原包加固")
+                for w in dex_why
+            )
+            and not meta.get("dex_strings_truncated")
+            and not (isinstance(decoded, dict) and decoded.get("status") == "partial")
+            and not (isinstance(main_vis, dict) and main_vis.get("complete") is False)
+            and not (isinstance(extra_vis, dict) and int(extra_vis.get("failed") or 0) > 0)
+        )
+        if deobf_only:
+            if isinstance(decoded, dict) and decoded.get("status") == "complete":
+                actions.append(
+                    "DEX 静态字节码反混淆触发预算上限（DeobfBudget，原始字符串池已完整读取）："
+                    "部分方法未完成静态反混淆扫描，可针对目标 DEX 单独提高 DeobfBudget 离线复核，或结合 JADX/运行时采集补全"
+                )
+            else:
+                actions.append(
+                    "DEX 静态字节码反混淆触发预算上限（部分方法未完成扫描）；调大 DeobfBudget 或配合动态/JADX 复核"
+                )
+        else:
+            actions.append("DEX 字符串被截断：调高扫描上限或分片重跑，确认截断段内无遗漏端点")
     if dex in _INSUFFICIENT and runtime == VIS_UNAVAILABLE:
         actions.append(
             "静态受限且未做运行时观测：跑 `fxapk capture <包名>` 抓包——"
