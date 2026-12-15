@@ -1279,10 +1279,15 @@ def _next_actions(sources: dict, remediation: str, meta: dict) -> list[str]:
             and not (isinstance(extra_vis, dict) and int(extra_vis.get("failed") or 0) > 0)
         )
         if deobf_only:
-            actions.append(
-                "DEX 静态字节码反混淆触发预算上限（DeobfBudget，原始字符串池已完整读取）："
-                "部分方法未完成静态反混淆扫描，可针对目标 DEX 单独提高 DeobfBudget 离线复核，或结合 JADX/运行时采集补全"
-            )
+            if isinstance(decoded, dict) and decoded.get("status") == "complete":
+                actions.append(
+                    "DEX 静态字节码反混淆触发预算上限（DeobfBudget，原始字符串池已完整读取）："
+                    "部分方法未完成静态反混淆扫描，可针对目标 DEX 单独提高 DeobfBudget 离线复核，或结合 JADX/运行时采集补全"
+                )
+            else:
+                actions.append(
+                    "DEX 静态字节码反混淆触发预算上限（部分方法未完成扫描）；调大 DeobfBudget 或配合动态/JADX 复核"
+                )
         else:
             actions.append("DEX 字符串被截断：调高扫描上限或分片重跑，确认截断段内无遗漏端点")
     if dex in _INSUFFICIENT and runtime == VIS_UNAVAILABLE:

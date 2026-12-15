@@ -141,8 +141,7 @@ def probe_device_page_size_info(serial: str | None) -> tuple[int, str, str | Non
     if not isinstance(serial, str) or not _SERIAL_RE.fullmatch(serial):
         return (_PAGE_SIZE, "fallback_default", "invalid_serial")
     try:
-        raw = _adb(serial, "getconf PAGESIZE", 4096).strip()
-        tok = raw.split()[0] if raw else ""
+        tok = _adb(serial, "getconf PAGESIZE", 4096).strip()
         if tok.isascii() and tok.isdigit() and len(tok) <= 6:
             parsed = int(tok)
             if _MIN_PAGE_SIZE <= parsed <= _MAX_PAGE_SIZE and (parsed & (parsed - 1)) == 0:

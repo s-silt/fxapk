@@ -1105,3 +1105,178 @@ def test_rereview_7_next_actions_distinguishes_deobf_budget_from_truncation() ->
     })
     assert any("DEX 字符串被截断" in act for act in a_trunc["next_actions"])
 
+
+def test_round3_1_const_index_key_array_mutation_rejected() -> None:
+    """Round-3 #1 [P1]: constant-index key read from an array mutated inside the loop is rejected."""
+    secret = "https://kdep.example.test/ok"
+    kval = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([kval]))
+
+    def _run(mutate: bool, via_move_cast: bool) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/KDep;"
+        b.add_type("[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 9, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        w.extend([_op_const4(4, 1), *_op_new_array(5, 4, bt)])
+        fp1 = len(w)
+        w.extend([*_op_fill_array_data(5, 0), _op_const4(6, 0), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(7, 5, 6), *_op_aget_byte(3, 0, 2)])
+        if via_move_cast:
+            w.extend([0x7801, 0x888D, *_op_xor_int(3, 3, 8)])  # move v8, v7; int-to-byte v8, v8
+        else:
+            w.extend(_op_xor_int(3, 3, 7))
+        w.extend(_op_aput_byte(3, 0, 2))
+        if mutate:
+            w.extend(_op_aput_byte(6, 5, 6))  # key[0] = 0
+        w.extend(_op_add_lit8(2, 2, 1))
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fp0, 0, enc)
+        _append_fill_payload(w, fp1, 5, bytes([kval]))
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run(mutate=True, via_move_cast=False) == set()
+    assert _run(mutate=True, via_move_cast=True) == set()
+    assert _run(mutate=False, via_move_cast=True) == {secret}
+
+
+def test_round3_2_loop_local_allocation_rejected() -> None:
+    """Round-3 #2 [P1]: XOR loops allocating dest (or loading fresh sget src) inside the loop are rejected."""
+    secret = "https://alloc.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/Alloc;"
+        b.add_type("[B")
+        b.add_field(cls, "src", "[B")
+        spec = _ClassSpec(
+            desc=cls,
+            methods=[
+                _MethodSpec(cls, "<clinit>", (), "V", 0x10008, 2, 0, 0),
+                _MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0),
+            ],
+        )
+        b.add_class(spec)
+        _s, t_idx, _p, f_idx, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        fid = f_idx[(cls, "src", "[B")]
+        cw = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        cfp = len(cw)
+        cw.extend([*_op_fill_array_data(0, 0), 0x0069, fid & 0xFFFF, 0x000E])
+        _append_fill_payload(cw, cfp, 0, enc)
+        spec.methods[0].words = cw
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        if mode != "local_dst":
+            w.extend(_op_new_array(4, 1, bt))
+        if mode == "preloop_sget_src":
+            w.extend([0x0562, fid & 0xFFFF])
+        w.append(_op_const4(2, 0))
+        lpc = len(w)
+        if mode == "local_dst":
+            w.extend(_op_new_array(4, 1, bt))
+        elif mode == "local_sget_src":
+            w.extend([0x0562, fid & 0xFFFF])  # sget-object v5, src
+        elif mode == "preloop_alias":
+            w.append(_op_move_object(6, 4))
+        src_r = 5 if mode in ("local_sget_src", "preloop_sget_src") else 0
+        dst_r = 6 if mode == "preloop_alias" else 4
+        w.extend([*_op_aget_byte(3, src_r, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, dst_r, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        spec.methods[1].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("local_dst") == set()
+    assert _run("local_sget_src") == set()
+    assert _run("preloop_sget_src") == {secret}
+    assert _run("preloop_alias") == {secret}
+
+
+def test_round3_3_equal_length_inplace_xor_both_operand_orders() -> None:
+    """Round-3 #3 [P2]: equal-length key[i] ^ data[i] and data[i] ^ key[i] both decode; cap is not doubled."""
+    secret = "https://eqord.example.test/ok"
+    raw_s = secret.encode("utf-8")
+    mkey = bytes((i * 13 + 7) & 0xFF for i in range(len(raw_s)))
+    enc = _xor_bytes(raw_s, mkey)
+
+    def _run(order: str, count: int = 1) -> tuple[set[str], bool]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/EqOrd;"
+        b.add_type("[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), *_op_new_array(4, 1, bt)])
+        fp1 = len(w)
+        w.extend(_op_fill_array_data(4, 0))
+        for _ in range(count):
+            dst_r = 0
+            if order == "out_rev":
+                w.extend(_op_new_array(6, 1, bt))
+                dst_r = 6
+            w.append(_op_const4(2, 0))
+            lpc = len(w)
+            w.extend([*_op_aget_byte(3, 0, 2), *_op_aget_byte(5, 4, 2)])
+            if order == "fwd":
+                w.extend(_op_xor_int(3, 3, 5))
+            elif order in ("rev", "out_rev"):
+                w.extend(_op_xor_int(3, 5, 3))
+            else:
+                w.extend(_op_xor_int(3, 3, 3))
+            w.extend([*_op_aput_byte(3, dst_r, 2), *_op_add_lit8(2, 2, 1)])
+            w.extend(_op_if_lt(2, 1, lpc - len(w)))
+        w.append(0x000E)
+        _append_fill_payload(w, fp0, 0, enc)
+        _append_fill_payload(w, fp1, 4, mkey)
+        spec.methods[0].words = w
+        recs, stats = deobfuscate_dex_bytes(b.build(), budget=DeobfBudget(max_code_units=2048))
+        return {r.value for r in recs}, bool(stats["budget_exhausted"])
+
+    assert _run("fwd") == ({secret}, False)
+    assert _run("rev") == ({secret}, False)
+    assert _run("self") == (set(), False)
+    assert _run("out_rev", count=64) == ({secret}, False)
+
+
+def test_round3_4_ambiguous_pagesize_probe_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Round-3 #4 [P2]: multi-line or trailing-token PAGESIZE output falls back instead of claiming probed."""
+    for raw_out in ("4096\n16384\n", "4096 16384", "16384 warning\n", "", "   \r\n"):
+        monkeypatch.setattr(recovery, "_adb", _make_fake_adb(pagesize_out=raw_out))
+        assert recovery.probe_device_page_size_info("DEV1") == (4096, "fallback_default", "probe_empty_or_malformed")
+
+    monkeypatch.setattr(recovery, "_adb", _make_fake_adb(pagesize_out="4096\n16384\n"))
+    out_dir = tmp_path / "ambig"
+    out_dir.mkdir()
+    receipt = recovery.capture(
+        {"serial": "DEV1", "process_name": "com.example.rec", "pid": 7, "backend": "proc_mem", "map_name_contains": "synthetic.dex"},
+        out_dir,
+    )
+    assert receipt["state"] == "partial"
+    assert receipt["page_size_source"] == "fallback_default"
+    assert receipt["page_size_probe_error"] == "probe_empty_or_malformed"
+    assert "page_size_probe_fallback" in receipt["reason_codes"]
+
+
+def test_round3_5_next_actions_requires_explicit_complete_status() -> None:
+    """Round-3 #5 [P2]: omit full string-pool claim unless dex_decode_visibility.status == 'complete'."""
+    neutral = "DEX 静态字节码反混淆触发预算上限（部分方法未完成扫描）；调大 DeobfBudget 或配合动态/JADX 复核"
+    for decoded in ({"deobf_budget_exhausted": True}, {"status": "unknown", "deobf_budget_exhausted": True}, {"status": None, "deobf_budget_exhausted": True}):
+        res = V.assess({"meta": {"dex_available": True, "dex_decode_visibility": decoded}})
+        assert res["sources"]["dex"]["visibility"] == V.VIS_PARTIAL
+        assert neutral in res["next_actions"]
+        assert all("原始字符串池已完整读取" not in act and "DEX 字符串被截断" not in act for act in res["next_actions"])
+

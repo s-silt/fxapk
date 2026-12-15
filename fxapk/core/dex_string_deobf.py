@@ -242,22 +242,22 @@ def _cfg_info(words: tuple[int, ...], dl: float) -> tuple[Any, ...] | None:
     return fwd, hdr_w, {br for _, br in loops}, [lo for lo, _ in merged], merged, cf, sorted(cf), rdefs, inc1
 
 def _refs(rv: Any, oid: int) -> bool:
-    return id(rv) == oid or (isinstance(rv, tuple) and bool(rv) and ((rv[0] == "elem" and id(rv[1]) == oid) or (rv[0] == "xor" and (id(rv[1][0]) == oid or rv[1][2] == oid))))
+    return id(rv) == oid or (isinstance(rv, tuple) and bool(rv) and ((rv[0] == "elem" and id(rv[1]) == oid) or (rv[0] == "xor" and any(id(c[0]) == oid or any(ka == oid for ka, _ in c[2]) for c in rv[1]))))
 
-def _mark(obj: Any, mode: int, dirty_add: bool, pc: int, regs: dict[int, Any], xregs: set[int], pin: dict[int, Any], dirty: set[int], xw: dict[int, Any], aw: dict[int, list[int]]) -> None:
+def _mark(obj: Any, mode: int, dirty_add: bool, pc: int, regs: dict[int, Any], xregs: set[int], kdeps: dict[int, frozenset[tuple[int, int]]], pin: dict[int, Any], dirty: set[int], xw: dict[int, Any], aw: dict[int, list[int]]) -> None:
     if isinstance(obj, (bytearray, list)):
         oid = id(obj)
         pin[oid], _, _ = obj, xw.pop(oid, None), aw.setdefault(oid, []).append(pc)
         dirty.add(oid) if dirty_add else None
         for rk in ([k for k, rv in regs.items() if _refs(rv, oid) and (mode == 2 or id(rv) != oid)] if mode else ()):
-            regs.pop(rk, None) if xregs.discard(rk) is None else None
+            _, _, _ = regs.pop(rk, None), xregs.discard(rk), kdeps.pop(rk, None)
 
-def _binop_lr(op: int, w0: int, words: tuple[int, ...], pc: int, regs: dict[int, Any], r2a: int, l16: int, rr: int) -> tuple[int, int, Any]:
-    dst = (w0 >> 8) & (0xF if op in (r2a, l16) else 0xFF)
-    return dst, (dst if op == r2a else (((w0 >> 12) & 0xF) if op == l16 else (words[pc + 1] & 0xFF))), (regs.get(((w0 >> 12) & 0xF) if op == r2a else ((words[pc + 1] >> 8) & 0xFF)) if op in (rr, r2a) else (_sx(words[pc + 1], 16) if op == l16 else _sx((words[pc + 1] >> 8) & 0xFF, 8)))
+def _binop_lr(op: int, w0: int, words: tuple[int, ...], pc: int, regs: dict[int, Any], r2a: int, l16: int, rr: int) -> tuple[int, int, int, Any]:
+    dst, rreg = (w0 >> 8) & (0xF if op in (r2a, l16) else 0xFF), (((w0 >> 12) & 0xF) if op == r2a else (((words[pc + 1] >> 8) & 0xFF) if op == rr else -1))
+    return dst, (dst if op == r2a else (((w0 >> 12) & 0xF) if op == l16 else (words[pc + 1] & 0xFF))), rreg, (regs.get(rreg) if rreg >= 0 else (_sx(words[pc + 1], 16) if op == l16 else _sx((words[pc + 1] >> 8) & 0xFF, 8)))
 
 def _pair_xor(a: tuple[Any, ...], b: tuple[Any, ...], xpc: int) -> tuple[Any, ...] | None:
-    return ("xor", (a[0], bytes(b[0]), id(b[0]), a[2], min(a[3], b[3]), 1, xpc)) if (type(a[2]) is int and ((isinstance(b[2], tuple) and b[2][0] == "rem" and b[2][1] == a[2] and b[2][2] == len(b[0])) or (b[2] == a[2] and len(b[0]) >= len(a[0])))) else None
+    return (a[0], bytes(b[0]), frozenset(((id(b[0]), b[3]),)), a[2], min(a[3], b[3]), 1, xpc) if (type(a[2]) is int and ((isinstance(b[2], tuple) and b[2][0] == "rem" and b[2][1] == a[2] and b[2][2] == len(b[0])) or (b[2] == a[2] and len(b[0]) >= len(a[0])))) else None
 
 def _cmp_ok(c: tuple[int, int, int, int | None, int | None, int] | None, ir: int, n_el: int, wt: int, ex: bool) -> bool:
     if c is None or (c[5] <= wt if ex else c[5] != wt):
@@ -268,13 +268,13 @@ def _cmp_ok(c: tuple[int, int, int, int | None, int | None, int] | None, ir: int
 def _other_mut(aw: dict[int, list[int]], aid: int, lo: int, hi: int, skip: int) -> bool:
     return bool((ps := aw.get(aid)) and any(p != skip for p in ps[bisect_left(ps, lo) : bisect_right(ps, hi)]))
 
-def _loop_ok(cand: tuple[Any, ...], fwd: set[int], cf: dict[int, tuple[int, int]], cfp: list[int], rdefs: dict[int, list[int]], inc1: dict[int, int], pz: dict[int, set[int]], cmps: dict[int, tuple[int, int, int, int | None, int | None, int]], aw: dict[int, list[int]]) -> bool:
-    ap, ag, xp, ir, sa, sid, snap, da, did, _ks, kid, _wd = cand
+def _loop_ok(cand: tuple[Any, ...], fwd: set[int], cf: dict[int, tuple[int, int]], cfp: list[int], rdefs: dict[int, list[int]], inc1: dict[int, int], pz: dict[int, set[int]], cmps: dict[int, tuple[int, int, int, int | None, int | None, int]], aw: dict[int, list[int]], alloc: dict[int, int]) -> bool:
+    ap, ag, xp, ir, sa, sid, snap, da, did, _ks, kids, _wd = cand
     if (n_el := len(snap)) < 4 or not (da is sa or (type(da) is type(sa) and len(da) == n_el)):
         return False
     for bi in range(ci := bisect_right(cfp, ap), min(len(cfp), ci + 2)):
         bop, tgt = cf[br := cfp[bi]]
-        if 0 <= tgt <= ag <= xp <= ap < br and ir in pz.get(tgt, ()) and not any(tgt <= f <= br for f in fwd) and (ri := bisect_right(cfp, br)) - (li := bisect_left(cfp, tgt)) <= 2 and bisect_right(dw := rdefs.get(ir, ()), br) - (di := bisect_left(dw, tgt)) == 1 and inc1.get(inc_pc := dw[di]) == ir and ap < inc_pc < br and not (_other_mut(aw, sid, tgt, br, ap) or _other_mut(aw, did, tgt, br, ap) or (kid and (kid == did or _other_mut(aw, kid, tgt, br, -1)))) and ((ri - li == 1 and _cmp_ok(cmps.get(br), ir, n_el, tgt, False)) or (ri - li == 2 and bop in (0x28, 0x29, 0x2A) and ((ep := cfp[li]) < ag or inc_pc < ep < br) and _cmp_ok(cmps.get(ep), ir, n_el, br, True))):
+        if 0 <= tgt <= ag <= xp <= ap < br and not (tgt <= alloc.get(sid, -1) <= br or tgt <= alloc.get(did, -1) <= br) and ir in pz.get(tgt, ()) and not any(tgt <= f <= br for f in fwd) and (ri := bisect_right(cfp, br)) - (li := bisect_left(cfp, tgt)) <= 2 and bisect_right(dw := rdefs.get(ir, ()), br) - (di := bisect_left(dw, tgt)) == 1 and inc1.get(inc_pc := dw[di]) == ir and ap < inc_pc < br and not (_other_mut(aw, sid, tgt, br, ap) or _other_mut(aw, did, tgt, br, ap) or any(kl >= tgt and (ka == did or _other_mut(aw, ka, tgt, br, -1)) for ka, kl in kids)) and ((ri - li == 1 and _cmp_ok(cmps.get(br), ir, n_el, tgt, False)) or (ri - li == 2 and bop in (0x28, 0x29, 0x2A) and ((ep := cfp[li]) < ag or inc_pc < ep < br) and _cmp_ok(cmps.get(ep), ir, n_el, br, True))):
             return True
     return False
 
@@ -283,11 +283,11 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         b.budget_exhausted = True
         return
     cls_desc, m_name, proto_str, mid_self, dex_name, mkey, prov_base, fwd, hdr_w, loop_ends, m_starts, merged, cf, cfp, rdefs, inc1 = *m_id, *pctx, *cfg
-    regs, xregs, pin, dirty, xw, aw, pz, cmps, lcands, confirmed = {}, set(), {}, set(), {}, {}, {}, {}, [], []
+    regs, xregs, kdeps, pin, dirty, alloc, xw, aw, pz, cmps, lcands, confirmed = {}, set(), {}, {}, set(), {}, {}, {}, {}, {}, [], []
     pending, pc, n, cap, ticks = None, 0, len(words), b.max_string_bytes, 0
 
-    def _put(r: int, val: Any, is_x: bool = False) -> None:
-        _, _ = (regs.pop(r, None) if val is None else regs.__setitem__(r, val)), (xregs.add(r) if (val is not None and is_x) else xregs.discard(r))
+    def _put(r: int, val: Any, is_x: bool = False, deps: frozenset[tuple[int, int]] = frozenset()) -> None:
+        _, _, _, _ = (regs.pop(r, None) if val is None else regs.__setitem__(r, val)), (xregs.add(r) if (val is not None and is_x) else xregs.discard(r)), (kdeps.__setitem__(r, deps) if (val is not None and deps) else kdeps.pop(r, None)), ((pin.__setitem__(id(val), val), alloc.setdefault(id(val), pc)) if isinstance(val, (bytearray, list)) else None)
 
     def _add_conf(snap: bytes | tuple[int, ...], ks: bytes | int, wd: int, coff: int) -> None:
         (setattr(b, "budget_exhausted", True) if len(confirmed) >= 64 else confirmed.append((snap, ks, wd, coff))) if len(snap) >= 4 else None
@@ -303,12 +303,12 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         if ((ticks := ticks + 1) & 0x3F) == 0 and _over(b, dl):
             break
         if pc in fwd:
-            regs, xregs, pending = {}, set(), None
+            regs, xregs, kdeps, pending = {}, set(), {}, None
         elif (kill := hdr_w.get(pc)) is not None:
-            pz[pc], regs, pending, _ = {k for k, rv in regs.items() if type(rv) is int and rv == 0}, {k: rv for k, rv in regs.items() if k not in kill}, None, xregs.difference_update(kill)
+            pz[pc], regs, kdeps, pending, _ = {k for k, rv in regs.items() if type(rv) is int and rv == 0}, {k: rv for k, rv in regs.items() if k not in kill}, {k: dv for k, dv in kdeps.items() if k not in kill}, None, xregs.difference_update(kill)
         op, nxt, in_loop = (-1 if (w0 := words[pc]) in _PAY else (w0 & 0xFF)), None, ((mi_l := bisect_right(m_starts, pc) - 1) >= 0 and pc <= merged[mi_l][1])
         if op in (0x01, 0x07, 0x02, 0x08, 0x03, 0x09):
-            _put(words[pc + 1] if op in (0x03, 0x09) else ((w0 >> 8) & (0xF if op in (0x01, 0x07) else 0xFF)), regs.get(src := ((w0 >> 12) & 0xF) if op in (0x01, 0x07) else (words[pc + 1] if op in (0x02, 0x08) else words[pc + 2])), src in xregs)
+            _put(words[pc + 1] if op in (0x03, 0x09) else ((w0 >> 8) & (0xF if op in (0x01, 0x07) else 0xFF)), regs.get(src := ((w0 >> 12) & 0xF) if op in (0x01, 0x07) else (words[pc + 1] if op in (0x02, 0x08) else words[pc + 2])), src in xregs, kdeps.get(src, frozenset()))
         elif op in (0x0C, 0x1A, 0x1B, 0x62):
             _put((w0 >> 8) & 0xFF, pending if op == 0x0C else (v.string(words[pc + 1] if op == 0x1A else (words[pc + 1] | (words[pc + 2] << 16)), cap * 2) if op != 0x62 else (bytearray(sv) if isinstance(sv := sfields.get(words[pc + 1]), bytes) else sv)))
         elif op in (0x12, 0x13, 0x14, 0x15):
@@ -319,23 +319,22 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             r, old, arr = (w0 >> 8) & 0xFF, regs.get((w0 >> 8) & 0xFF), _fill_payload(v, ioff, words, pc, cap)
             if arr is not None and ((isinstance(old, bytearray) and isinstance(arr, bytearray)) or (isinstance(old, list) and isinstance(arr, list))) and len(old) >= len(arr):
                 old[: len(arr)] = arr  # type: ignore[assignment,call-overload]
-                _mark(old, 1, in_loop, pc, regs, xregs, pin, dirty, xw, aw)
+                _mark(old, 1, in_loop, pc, regs, xregs, kdeps, pin, dirty, xw, aw)
             else:
-                _put(r, arr) if (arr is not None and not isinstance(old, (bytearray, list))) else (_mark(old, 2, True, pc, regs, xregs, pin, dirty, xw, aw), _put(r, None))
+                _put(r, arr) if (arr is not None and not isinstance(old, (bytearray, list))) else (_mark(old, 2, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw), _put(r, None))
         elif 0x32 <= op <= 0x37:
             cmps[pc] = (op, ra := (w0 >> 8) & 0xF, rb := (w0 >> 12) & 0xF, rav if type(rav := regs.get(ra)) is int else None, rbv if type(rbv := regs.get(rb)) is int else None, pc + _sx(words[pc + 1], 16))
         elif op in (0x48, 0x49, 0x4A):
             ir, arr, idx = (words[pc + 1] >> 8) & 0xFF, regs.get(words[pc + 1] & 0xFF), regs.get((words[pc + 1] >> 8) & 0xFF)
-            _put((w0 >> 8) & 0xFF, ((_sx(arr[idx] & 0xFF, 8) if op == 0x48 else (arr[idx] & 0xFFFF if op == 0x49 else _sx(arr[idx] & 0xFFFF, 16))) if 0 <= idx < len(arr) else None) if (isinstance(arr, (bytearray, list)) and type(idx) is int) else (("elem", arr, 1 if isinstance(arr, bytearray) else 2, idx if (isinstance(idx, tuple) and len(idx) == 4 and idx[0] == "rem") else ir, min(pc, idx[3]) if (isinstance(idx, tuple) and len(idx) == 4 and idx[0] == "rem") else pc) if isinstance(arr, (bytearray, list)) else None))
+            _put((w0 >> 8) & 0xFF, ((_sx(arr[idx] & 0xFF, 8) if op == 0x48 else (arr[idx] & 0xFFFF if op == 0x49 else _sx(arr[idx] & 0xFFFF, 16))) if 0 <= idx < len(arr) else None) if (isinstance(arr, (bytearray, list)) and type(idx) is int) else (("elem", arr, 1 if isinstance(arr, bytearray) else 2, idx if (isinstance(idx, tuple) and len(idx) == 4 and idx[0] == "rem") else ir, min(pc, idx[3]) if (isinstance(idx, tuple) and len(idx) == 4 and idx[0] == "rem") else pc) if isinstance(arr, (bytearray, list)) else None), False, frozenset(((id(arr), pc),)) if (isinstance(arr, (bytearray, list)) and type(idx) is int and 0 <= idx < len(arr)) else frozenset())
         elif op in (0x4F, 0x50, 0x51):
             vr, ir, arr, val, idx = (w0 >> 8) & 0xFF, (words[pc + 1] >> 8) & 0xFF, regs.get(words[pc + 1] & 0xFF), regs.get((w0 >> 8) & 0xFF), regs.get((words[pc + 1] >> 8) & 0xFF)
             if isinstance(val, tuple) and len(val) == 2 and val[0] == "xor" and isinstance(arr, (bytearray, list)):
-                sa, ks, kid, xir, agp, wd, xpc = val[1]
-                lcands.append((pc, agp, xpc, ir, sa, id(sa), bytes(sa) if isinstance(sa, bytearray) else tuple(sa), arr, id(arr), ks, kid, wd)) if (in_loop and type(idx) is not int and ir == xir and len(sa) >= 4) else None
-                _mark(arr, 1 if in_loop else 2, True, pc, regs, xregs, pin, dirty, xw, aw)
+                lcands.append(grp) if (in_loop and type(idx) is not int and (grp := tuple((pc, agp, xpc, ir, sa, id(sa), bytes(sa) if isinstance(sa, bytearray) else tuple(sa), arr, id(arr), ks, kids, wd) for sa, ks, kids, xir, agp, wd, xpc in val[1] if ir == xir and len(sa) >= 4))) else None
+                _mark(arr, 1 if in_loop else 2, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw)
             elif type(val) is int and type(idx) is int and isinstance(arr, (bytearray, list)) and 0 <= idx < len(arr):
                 arr[idx] = val & (0xFF if isinstance(arr, bytearray) else 0xFFFF)
-                _mark(arr, 1, True, pc, regs, xregs, pin, dirty, xw, aw) if in_loop else aw.setdefault(id(arr), []).append(pc)
+                _mark(arr, 1, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw) if in_loop else aw.setdefault(id(arr), []).append(pc)
                 if not in_loop and vr in xregs and len(arr) >= 4:
                     ws = xw.setdefault(id(arr), (arr, set()))[1]
                     if ws.add(idx) is None and len(ws) == len(arr):
@@ -344,21 +343,21 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 elif id(arr) in xw:
                     xw[id(arr)][1].discard(idx)
             else:
-                _mark(arr, 1 if in_loop else 2, True, pc, regs, xregs, pin, dirty, xw, aw)
+                _mark(arr, 1 if in_loop else 2, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw)
         elif op in (0x67, 0x69, 0x6A):
             val, fid = regs.get((w0 >> 8) & 0xFF), words[pc + 1]
             (sfields.__setitem__(fid, bytes(val) if isinstance(val, bytearray) else val) if ((op == 0x69 and isinstance(val, (bytearray, bytes, str)) and val) or (op in (0x67, 0x6A) and type(val) is int)) else sfields.pop(fid, None)) if clinit else None
-            _mark(val, 2, True, pc, regs, xregs, pin, dirty, xw, aw) if op == 0x69 else None
+            _mark(val, 2, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw) if op == 0x69 else None
         elif op in (0x8D, 0x8E, 0x8F):
-            _put((w0 >> 8) & 0xF, val if (isinstance(val := regs.get(src := (w0 >> 12) & 0xF), tuple) and val and val[0] == "xor") else (val & (0xFF if op == 0x8D else 0xFFFF) if type(val) is int else None), src in xregs and type(val) is int)
+            _put((w0 >> 8) & 0xF, val if (isinstance(val := regs.get(src := (w0 >> 12) & 0xF), tuple) and val and val[0] == "xor") else (val & (0xFF if op == 0x8D else 0xFFFF) if type(val) is int else None), src in xregs and type(val) is int, kdeps.get(src, frozenset()) if type(val) is int else frozenset())
         elif op in _REM_OPS:
-            dst, lr, rv = _binop_lr(op, w0, words, pc, regs, 0xB4, 0xD4, 0x94)
+            dst, lr, _rr, rv = _binop_lr(op, w0, words, pc, regs, 0xB4, 0xD4, 0x94)
             _put(dst, ("rem", lr, rv, pc) if (type(rv) is int and rv > 0 and type(regs.get(lr)) is not int) else None)
         elif op in _XOR_OPS:
-            dst, lr, rv = _binop_lr(op, w0, words, pc, regs, 0xB7, 0xD7, 0x97)
-            lv = regs.get(lr)
+            dst, lr, rreg, rv = _binop_lr(op, w0, words, pc, regs, 0xB7, 0xD7, 0x97)
+            lv, ld, rd = regs.get(lr), kdeps.get(lr, frozenset()), kdeps.get(rreg, frozenset())
             el, er = (lv[1:] if (isinstance(lv, tuple) and len(lv) == 5 and lv[0] == "elem") else None), (rv[1:] if (isinstance(rv, tuple) and len(rv) == 5 and rv[0] == "elem") else None)
-            _put(dst, ("xor", (el[0], rv, 0, el[2], el[3], el[1], pc)) if (el and type(el[2]) is int and type(rv) is int) else (("xor", (er[0], lv, 0, er[2], er[3], er[1], pc)) if (er and type(er[2]) is int and type(lv) is int) else ((_pair_xor(el, er, pc) or _pair_xor(er, el, pc)) if (el and er and el[1] == er[1] == 1 and isinstance(el[0], bytearray) and isinstance(er[0], bytearray)) else ((lv ^ rv) if (type(lv) is int and type(rv) is int) else None))), type(lv) is int and type(rv) is int)
+            _put(dst, ("xor", ((el[0], rv, rd, el[2], el[3], el[1], pc),)) if (el and type(el[2]) is int and type(rv) is int) else (("xor", ((er[0], lv, ld, er[2], er[3], er[1], pc),)) if (er and type(er[2]) is int and type(lv) is int) else ((("xor", opts) if (opts := tuple(c for c in (_pair_xor(el, er, pc), _pair_xor(er, el, pc)) if c is not None)) else None) if (el and er and el[1] == er[1] == 1 and isinstance(el[0], bytearray) and isinstance(er[0], bytearray)) else ((lv ^ rv) if (type(lv) is int and type(rv) is int) else None))), type(lv) is int and type(rv) is int, (ld | rd) if (type(lv) is int and type(rv) is int) else frozenset())
         elif op in _INV_ALL or op in _ESC_INV:
             mid, aregs = _inv_args(op, words, pc)
             cregs, h, keep_ar = (aregs if op in _INV_STATIC else aregs[1:]), (helpers.get(mid) if (op in _INV_ALL and not clinit) else None), set()
@@ -372,23 +371,23 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             elif op in _INV_ALL and (mi := v.method_info(mid)) is not None:
                 nxt = bytearray(rb) if (mi[0] == "Ljava/lang/String;" and mi[1] == "getBytes" and aregs and isinstance(sv := regs.get(aregs[0]), str) and len(rb := sv.encode("utf-8")) <= cap) else (bytearray(rw) if (("base64" in mi[0].lower() or mi[1] == "decode") and cregs and isinstance(sv := regs.get(cregs[0]), str) and (rw := _b64(sv, cap))) else None)
             for ar in aregs:
-                _mark(regs.get(ar), 2, True, pc, regs, xregs, pin, dirty, xw, aw) if ar not in keep_ar else None
+                _mark(regs.get(ar), 2, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw) if ar not in keep_ar else None
         elif op >= 0:
-            regs, _ = ({k: rv for k, rv in regs.items() if k not in dead} if (dead := set(_def_regs(words, pc))) else regs), xregs.difference_update(dead)
-            _mark(regs.get(words[pc + 1] & 0xFF), 1 if in_loop else 2, True, pc, regs, xregs, pin, dirty, xw, aw) if 0x4B <= op <= 0x4E else None
-            _mark(regs.get((w0 >> 8) & (0xFF if op == 0x4D else 0xF)), 2, True, pc, regs, xregs, pin, dirty, xw, aw) if op in (0x4D, 0x5B) else None
+            regs, kdeps, _ = ({k: rv for k, rv in regs.items() if k not in dead} if (dead := set(_def_regs(words, pc))) else regs), ({k: dv for k, dv in kdeps.items() if k not in dead} if dead else kdeps), xregs.difference_update(dead)
+            _mark(regs.get(words[pc + 1] & 0xFF), 1 if in_loop else 2, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw) if 0x4B <= op <= 0x4E else None
+            _mark(regs.get((w0 >> 8) & (0xFF if op == 0x4D else 0xF)), 2, True, pc, regs, xregs, kdeps, pin, dirty, xw, aw) if op in (0x4D, 0x5B) else None
         if op in _TERM:
-            regs, xregs, nxt = {}, set(), None
+            regs, xregs, kdeps, nxt = {}, set(), {}, None
         elif pc in loop_ends:
             dead = {k for k, rv in regs.items() if id(rv) in dirty} | hdr_w.get(cf.get(pc, (0, -1))[1], set())
-            regs, _ = {k: rv for k, rv in regs.items() if k not in dead}, xregs.difference_update(dead)
+            regs, kdeps, _ = {k: rv for k, rv in regs.items() if k not in dead}, {k: dv for k, dv in kdeps.items() if k not in dead}, xregs.difference_update(dead)
         pending, pc = nxt, pc + step
 
     if inline and not clinit:
-        for cand in lcands:
+        for grp in lcands:
             if _over(b, dl):
                 break
-            _add_conf(cand[6], cand[9], cand[11], cand[2]) if _loop_ok(cand, fwd, cf, cfp, rdefs, inc1, pz, cmps, aw) else None
+            _add_conf(hit[6], hit[9], hit[11], hit[2]) if (hit := next((c for c in grp if _loop_ok(c, fwd, cf, cfp, rdefs, inc1, pz, cmps, aw, alloc)), None)) is not None else None
         for data_arr, key_spec, width, coff in confirmed:
             if _over(b, dl):
                 break
