@@ -7,10 +7,12 @@ import re
 from urllib.parse import urlsplit
 
 MAX_ICE_HOSTS, MAX_TURN_CREDS, MAX_EVIDENCE_REFS, LOCAL_WIN = 256, 256, 8, 512
-ICE_SCHEMES = frozenset({"stun", "stuns", "turn", "turns"})
-TURN_SCHEMES = frozenset({"turn", "turns"})
-ENV_EXTS = (".env", ".properties", ".ini", ".cfg", ".conf")
+ICE_SCHEMES, TURN_SCHEMES = frozenset({"stun", "stuns", "turn", "turns"}), frozenset({"turn", "turns"})
+ENV_EXTS, _YAML_EXTS = (".env", ".properties", ".ini", ".cfg", ".conf"), (".yaml", ".yml")
+_STRUCTURED_EXTS = (".xml", *_YAML_EXTS, *ENV_EXTS)
+_ICE_STRICT_HINT_RE = re.compile(r"""(?i)["'`](?:stuns?|turns?):|(?:stuns?|turns?)://""")
 BAD_HEX = ("0123456789", "abcdef012", "123456789", "deadbeef", "cafebabe", "feedface", "baadf00d")
+_TURN_KEYS = r"username|credential|password|turn_username|turnUsername|turn_credential|turnCredential|turn_password|turnPassword"
 
 ICE_URI_RE = re.compile(
     r"""(?i)(?<![A-Za-z0-9_.-])(?P<scheme>stuns?|turns?):(?P<slashes>//)?"""
@@ -21,11 +23,8 @@ ICE_URI_RE = re.compile(
     r"""(?::(?P<port>\d{1,5}))?(?![A-Za-z0-9_.:-])(?:\?transport=(?:udp|tcp))?"""
 )
 ICE_OBJ_RE = re.compile(r"\{[^{}]{8,1024}\}")
-ICE_FIELD_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_])["']?(?P<k>username|credential|password|turn_username|turnUsername|"""
-    r"""turn_credential|turnCredential|turn_password|turnPassword)["']?\s*[:=]\s*"""
-    r"""(?P<q>["'`])(?P<v>[^"'`\r\n]{1,128})(?P=q)(?=\s*(?:[,}\r\n;]|$))"""
-)
+ICE_FIELD_RE = re.compile(rf"""(?i)(?<![A-Za-z0-9_])["']?(?P<k>{_TURN_KEYS})["']?\s*[:=]\s*(?P<q>["'`])(?P<v>[^"'`\r\n]{{1,128}})(?P=q)(?=\s*(?:[,}}\r\n;]|$))""")
+_ENV_FIELD_RE = re.compile(rf"""(?im)^[ \t]*(?:export[ \t]+)?(?P<k>{_TURN_KEYS})[ \t]*[:=][ \t]*(?P<v>[^\s#"'`\r\n]{{1,128}})[ \t]*(?:[#;].*)?$""")
 ICE_BUILDER_RE = re.compile(
     r"""(?i)IceServer(?:\.builder)?\s*\(\s*["'](?P<uri>turns?:[^"'\r\n]{4,256})["']"""
     r"""(?:[^;]{0,240}?setUsername\s*\(\s*["'](?P<u1>[^"'\r\n]{1,128})["']\s*\)"""
@@ -34,24 +33,18 @@ ICE_BUILDER_RE = re.compile(
 )
 AGORA_CALL_RE = re.compile(
     r"""(?i)(?<![A-Za-z0-9_])(?:"""
-    r"""RtcEngine\.create\s*\(\s*[^(),]{1,64}(?:\(\))?\s*,\s*"""
+    r"""RtcEngine\.create\s*\(\s*[^(),\s](?:[^(),]{0,62}[^(),\s])?(?:\(\))?\s*,\s*"""
     r"""(?P<q1>["'])(?P<v1>[0-9a-fA-F]{32})(?P=q1)\s*(?:,|\))"""
-    r"""|agoraClient\.(?:init|join)\s*\(\s*"""
-    r"""(?P<q2>["'])(?P<v2>[0-9a-fA-F]{32})(?P=q2)\s*(?:,|\)))"""
+    r"""|agoraClient\.(?:init|join)\s*\(\s*(?P<q2>["'])(?P<v2>[0-9a-fA-F]{32})(?P=q2)\s*(?:,|\)))"""
 )
-ZEGO_CALL_RE = re.compile(
-    r"""(?i)(?:ZegoEngineProfile|ZegoExpressEngine)\s*\([^()]{0,160}?"""
-    r"""(?P<id>[1-9]\d{7,11})(?:\s*,\s*["'](?P<sign>[0-9a-fA-F]{64})["'])?"""
-)
-XML_STR_RE = re.compile(
-    r"""<string[ \t]{1,8}(?:[^<>]{0,128}?[ \t])?name[ \t]{0,8}=[ \t]{0,8}"""
-    r"""["']([^"'<>]{1,96})["'][^<>]{0,128}>([^<]{1,256})</string>""",
-    re.IGNORECASE,
-)
+ZEGO_CALL_RE = re.compile(r"""(?i)(?:ZegoEngineProfile|ZegoExpressEngine)\s*\([^()]{0,160}?(?P<id>[1-9]\d{7,11})(?:\s*,\s*["'](?P<sign>[0-9a-fA-F]{64})["'])?""")
+XML_STR_RE = re.compile(r"""<string[ \t]{1,8}(?:[^<>]{0,128}?[ \t])?name[ \t]{0,8}=[ \t]{0,8}["']([^"'<>]{1,96})["'][^<>]{0,128}>([^<]{1,256})</string>""", re.IGNORECASE)
 ADB_PAIR_RE = re.compile(r"\badb\s+pair\b", re.IGNORECASE)
 MD5_HINT_RE = re.compile(r"(?i)(?:md5|sha1|sha256|hash|digest|checksum|etag|nonce|trace|uuid|commit|revision)")
 TS_KEY_HINT_RE = re.compile(r"""(?i)(?:created_?at|updated_?at|deleted_?at|timestamp|expire[sd]?_?at|last_?seen|mtime|ctime|atime|epoch|build_?time|create_?time|update_?time|expire_?time|time_?stamp|date|\btime\b)["']?\s*[:=]\s*["']?$""")
 KEY_PREFIX_RE = re.compile(r"""(?<![A-Za-z0-9_])(?P<k>[A-Za-z0-9_][A-Za-z0-9_.-]{0,63})["'`]?\s*[:=]\s*["'`]?$""")
+_YAML_PREFIX_RE = re.compile(r"^[ \t]*(?:[-*]?[ \t]*[A-Za-z0-9_.-]{1,64}[ \t]*:[ \t]*|-[ \t]+)$")
+_ENV_PREFIX_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*$")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _TLD_RE = re.compile(r"^(?:[a-z]{2,24}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$")
 _PRIVATE_SUFFIXES = (".localhost", ".local", ".lan", ".internal")
@@ -59,24 +52,33 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "localhost.localdomain", "::1"})
 
 
 def valid_hex(val: str) -> bool:
-    """Reject empty-MD5, low-entropy, sequential, and periodic placeholder hex strings."""
     low = val.lower()
     if low == "d41d8cd98f00b204e9800998ecf8427e" or len(set(low)) < 4 or any(t in low for t in BAD_HEX):
         return False
-    return not any(
-        len(low) % sz == 0 and low == low[:sz] * (len(low) // sz) for sz in (1, 2, 4, 8, 16) if sz < len(low)
-    )
+    return not any(len(low) % sz == 0 and low == low[:sz] * (len(low) // sz) for sz in (1, 2, 4, 8, 16) if sz < len(low))
 
 
-def has_local_ctx(
-    text: str, start: int, end: int, markers: tuple[str, ...], *, whole_cfg: bool = False, ci: bool = False
-) -> bool:
+def trimmed_bounds(text: str) -> tuple[int, int]:
+    lo, hi = 0, len(text)
+    while lo < hi and text[lo].isspace():
+        lo += 1
+    while hi > lo and text[hi - 1].isspace():
+        hi -= 1
+    return lo, hi
+
+
+def _line_prefix_bounded(text: str, start: int, limit: int = 128) -> str | None:
+    ws = max(0, start - limit)
+    nl = text.rfind("\n", ws, start)
+    return None if (nl == -1 and ws > 0) else text[0 if nl == -1 else nl + 1 : start]
+
+
+def has_local_ctx(text: str, start: int, end: int, markers: tuple[str, ...], *, whole_cfg: bool = False, ci: bool = False) -> bool:
     """Check context markers within a bounded window; lowercase full text only when eligible."""
     if not (text and markers):
         return False
     win = text[max(0, start - LOCAL_WIN) : min(len(text), end + LOCAL_WIN)]
-    hay = win.lower() if ci else win
-    ms = tuple(m.lower() for m in markers) if ci else markers
+    hay, ms = (win.lower(), tuple(m.lower() for m in markers)) if ci else (win, markers)
     if any(m in hay for m in ms):
         return True
     if whole_cfg and len(text) <= 4096:
@@ -86,42 +88,60 @@ def has_local_ctx(
 
 
 def has_unrelated_key_prefix(text: str, start: int, allowed_keys: frozenset[str]) -> bool:
-    """Return True when a bare TRTC number is bound to a timestamp or unrelated key name."""
     prefix = text[max(0, start - 48) : start]
     if TS_KEY_HINT_RE.search(prefix):
         return True
-    match = KEY_PREFIX_RE.search(prefix)
-    if match is None:
+    if (match := KEY_PREFIX_RE.search(prefix)) is None:
         return False
     key = match.group("k").lower()
     return key not in allowed_keys and key.rsplit(".", 1)[-1] not in allowed_keys
 
 
-def has_ice_uri_context(text: str, match: re.Match[str], src: str, loc: str) -> bool:
-    """Require genuine URI context so JS object keys like ``{turn:cfg.url}`` are rejected."""
+def has_ice_uri_context(text: str, match: re.Match[str], src: str, loc: str, bounds: tuple[int, int] | None = None) -> bool:
+    """Require genuine O(1) URI context so JS object keys like ``{turn:cfg.url}`` are rejected."""
     start, end = match.span()
     if match.group("slashes"):
         return True
-    if start > 0 and text[start - 1] in "\"'`" and end < len(text) and text[end] in (text[start - 1], "?"):
+    n = len(text)
+    if start > 0 and text[start - 1] in "\"'`" and end < n and text[end] in (text[start - 1], "?"):
         return True
-    if not text[:start].strip() and not text[end:].strip():
+    b_lo, b_hi = bounds if bounds is not None else trimmed_bounds(text)
+    if start == b_lo and end == b_hi:
         return True
-    if src == "native":
-        ls = text.rfind("\n", 0, start) + 1
-        le = text.find("\n", end)
-        if start == ls and end == (len(text) if le == -1 else le):
-            return True
-    if loc.lower().endswith(ENV_EXTS) and start > 0 and text[start - 1] == "=":
-        return end == len(text) or text[end] in "\r\n \t#"
+    if src == "native" and (start == 0 or text[start - 1] == "\n") and (end == n or text[end] == "\n"):
+        return True
+    if not (low_loc := loc.lower()).endswith(_STRUCTURED_EXTS):
+        return False
+    if low_loc.endswith(".xml"):
+        return text[max(0, start - 64) : start].rstrip().endswith(">") and text[end : min(n, end + 64)].lstrip().startswith("<")
+    if low_loc.endswith(_YAML_EXTS) and (end == n or text[end] in "\r\n \t#,"):
+        return (lp := _line_prefix_bounded(text, start)) is not None and _YAML_PREFIX_RE.fullmatch(lp) is not None
+    if low_loc.endswith(ENV_EXTS) and (end == n or text[end] in "\r\n \t#;"):
+        return (lp := _line_prefix_bounded(text, start)) is not None and _ENV_PREFIX_RE.fullmatch(lp) is not None
     return False
 
 
+def iter_ice_uris(text: str, src: str, loc: str) -> list[re.Match[str]]:
+    bounds = trimmed_bounds(text)
+    if src in ("resource", "web") and not loc.lower().endswith(_STRUCTURED_EXTS) and bounds[1] - bounds[0] > 512:
+        out: list[re.Match[str]] = []
+        for hm in _ICE_STRICT_HINT_RE.finditer(text):
+            pos = hm.start() + (1 if text[hm.start()] in "\"'`" else 0)
+            if (m := ICE_URI_RE.match(text, pos)) is not None and has_ice_uri_context(text, m, src, loc, bounds):
+                out.append(m)
+        return out
+    return [m for m in ICE_URI_RE.finditer(text) if has_ice_uri_context(text, m, src, loc, bounds)]
+
+
 def valid_ice_domain(host: str) -> bool:
-    """Validate an ASCII hostname including punycode TLDs."""
     if not host or len(host) > 253 or "." not in host:
         return False
     labels = host.split(".")
     return all(_DNS_LABEL_RE.fullmatch(lbl) for lbl in labels) and _TLD_RE.fullmatch(labels[-1]) is not None
+
+
+def _ip_non_routable(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return bool(not ip.is_global or ip.is_multicast or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified)
 
 
 def parse_ice_host(raw_host: str) -> tuple[str, str, bool] | None:
@@ -134,14 +154,11 @@ def parse_ice_host(raw_host: str) -> tuple[str, str, bool] | None:
     except ValueError:
         if cleaned in ("localhost", "localhost.localdomain"):
             return cleaned, "domain", True
-        if valid_ice_domain(cleaned):
-            return cleaned, "domain", cleaned.endswith(_PRIVATE_SUFFIXES)
-        return None
-    return None if ip_obj.is_unspecified else (ip_obj.compressed, "ip", not ip_obj.is_global)
+        return (cleaned, "domain", cleaned.endswith(_PRIVATE_SUFFIXES)) if valid_ice_domain(cleaned) else None
+    return None if ip_obj.is_unspecified else (ip_obj.compressed, "ip", _ip_non_routable(ip_obj))
 
 
 def is_loopback_host(host: str) -> bool:
-    """Return True for localhost aliases and IPv4/IPv6 loopback addresses."""
     cleaned = host.strip("[]").strip().rstrip(".").lower()
     if cleaned in _LOOPBACK_HOSTS:
         return True
@@ -152,25 +169,22 @@ def is_loopback_host(host: str) -> bool:
 
 
 def is_non_routable_host(host: str) -> bool:
-    """Return True for localhost, private domain suffixes, or non-global IP literals."""
     cleaned = host.strip("[]").strip().rstrip(".").lower()
     if not cleaned:
         return False
     if cleaned in _LOOPBACK_HOSTS or cleaned.endswith(_PRIVATE_SUFFIXES):
         return True
     try:
-        return not ipaddress.ip_address(cleaned).is_global
+        return _ip_non_routable(ipaddress.ip_address(cleaned))
     except ValueError:
         return False
 
 
 def parse_port(port_s: str | None) -> int | None:
-    """Parse a valid TCP/UDP port number ``1..65535``."""
     return int(port_s) if port_s and port_s.isascii() and port_s.isdigit() and 1 <= int(port_s) <= 65535 else None
 
 
 def url_port_str(url: str) -> str | None:
-    """Return the validated port string from a URL, or None if absent/invalid."""
     try:
         return None if (port := urlsplit(url).port) is None else str(port)
     except ValueError:
@@ -178,27 +192,24 @@ def url_port_str(url: str) -> str | None:
 
 
 def resolve_meta_value(val_attr: str | None, res_attr: str | None, arsc: object) -> str | None:
-    """Resolve manifest ``meta-data`` distinguishing ``android:value`` from ``android:resource``."""
     is_res = bool(res_attr is not None and (val_attr is None or not val_attr.strip()))
-    raw = ((res_attr or "") if is_res else (val_attr or "")).strip()
-    if not raw:
+    if not (raw := ((res_attr or "") if is_res else (val_attr or "")).strip()):
         return None
     resolver = getattr(arsc, "resolve_reference", None)
     if raw.startswith("@") or is_res:
-        if not callable(resolver):
-            return None
-        resolved = resolver(raw, allow_bare_decimal_typed=bool(res_attr and not val_attr))
+        resolved = resolver(raw, allow_bare_decimal_typed=bool(res_attr and not val_attr)) if callable(resolver) else None
         return resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
-    if callable(resolver) and raw.isascii() and raw.isdigit():
-        resolved = resolver(raw, allow_bare_decimal_typed=False)
-        if isinstance(resolved, str) and resolved.strip():
-            return resolved.strip()
+    if callable(resolver) and raw.isascii() and raw.isdigit() and isinstance(resolved := resolver(raw, allow_bare_decimal_typed=False), str) and resolved.strip():
+        return resolved.strip()
     return raw
 
 
-def turn_pair(text: str, *, prefixed: bool = False) -> tuple[str, str]:
-    """Extract a fully literal TURN ``(username, credential)`` pair, rejecting interpolations."""
+def turn_pair(text: str, *, prefixed: bool = False, allow_unquoted: bool = False) -> tuple[str, str]:
+    """Extract a literal TURN ``(username, credential)`` pair, rejecting interpolations."""
     fields = {m.group("k").lower(): (m.group("v") or "").strip() for m in ICE_FIELD_RE.finditer(text)}
+    if allow_unquoted:
+        for m in _ENV_FIELD_RE.finditer(text):
+            fields.setdefault(m.group("k").lower(), m.group("v").strip())
     uk = ("turn_username", "turnusername") if prefixed else ("username", "turn_username", "turnusername")
     ck = ("turn_credential", "turncredential", "turn_password", "turnpassword")
     if not prefixed:

@@ -428,7 +428,9 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
     ) -> bool:
         initial_dir_loc: tuple[str, str] | None = None
         txt_literal_seen = False
-        dns_uri_hits: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
+        dns_uri_domains: dict[str, tuple[int, str]] = {}
+        dns_uri_dropped: set[str] = set()
+        dns_uri_dropped_count = 0
 
         try:
             for idx, record in enumerate(iter_dex_records(ctx)):
@@ -457,8 +459,20 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     initial_dir_loc = (loc, s)
                 if s.strip() == "TXT" or _TXT_LITERAL_RE.search(s):
                     txt_literal_seen = True
-                if "dns:///" in s and len(dns_uri_hits) < _MAX_DOH_ITEMS * 4:
-                    dns_uri_hits.append((idx, s, record.provenance, record.locator))
+                if "dns:///" in s:
+                    for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(s):
+                        if not m.group(0).startswith("dns:///"):
+                            continue
+                        qname = _normalize_query_domain(m.group(1))
+                        if not qname or _is_public_doh_host(qname) or qname in dns_uri_domains:
+                            continue
+                        if len(dns_uri_domains) >= _MAX_DOH_ITEMS:
+                            if qname not in dns_uri_dropped:
+                                if len(dns_uri_dropped) < _MAX_DOH_ITEMS * 4:
+                                    dns_uri_dropped.add(qname)
+                                dns_uri_dropped_count += 1
+                            continue
+                        dns_uri_domains[qname] = (idx, m.group(0))
                 self._scan_dns_txt_api_in_text(
                     s,
                     ev_source="dex",
@@ -476,17 +490,18 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             loc, snippet = initial_dir_loc
             doh_state.api_signals.add("InitialDirContext+TXT")
             doh_state.add_evidence("dex", loc, f"{snippet} [TXT]")
-            for idx, s, _prov, _loc_meta in dns_uri_hits:
-                for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(s):
-                    self._record_txt_domain(
-                        m.group(1),
-                        ev_source="dex",
-                        location=f"dex-string[{idx}]",
-                        snippet=m.group(0),
-                        collector=collector,
-                        doh_state=doh_state,
-                        cov=cov,
-                    )
+            for qname, (idx, snippet) in dns_uri_domains.items():
+                self._record_txt_domain(
+                    qname,
+                    ev_source="dex",
+                    location=f"dex-string[{idx}]",
+                    snippet=snippet,
+                    collector=collector,
+                    doh_state=doh_state,
+                    cov=cov,
+                )
+            if dns_uri_dropped_count:
+                cov.items_truncated += dns_uri_dropped_count
         return True
 
     def _scan_text_assets(

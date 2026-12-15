@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers._common import (BINARY_RESOURCE_SUFFIXES, EndpointCollector, app_so_paths, as_str_list, collect_dex_strings, collect_so_basenames, compile_rule_regex, sample_so_bytes, snippet_around, str_or_empty, truncate)
-from fxapk.analyzers._rtc_helpers import (ADB_PAIR_RE, AGORA_CALL_RE, ICE_BUILDER_RE, ICE_FIELD_RE, ICE_OBJ_RE, ICE_SCHEMES, ICE_URI_RE, MAX_EVIDENCE_REFS, MAX_ICE_HOSTS, MAX_TURN_CREDS, MD5_HINT_RE, TURN_SCHEMES, XML_STR_RE, ZEGO_CALL_RE, has_ice_uri_context, has_local_ctx, has_unrelated_key_prefix, is_loopback_host, is_non_routable_host, parse_ice_host, parse_port, resolve_meta_value, turn_pair, url_port_str, valid_hex)
+from fxapk.analyzers._rtc_helpers import (ADB_PAIR_RE, AGORA_CALL_RE, ENV_EXTS, ICE_BUILDER_RE, ICE_FIELD_RE, ICE_OBJ_RE, ICE_SCHEMES, ICE_URI_RE, MAX_EVIDENCE_REFS, MAX_ICE_HOSTS, MAX_TURN_CREDS, MD5_HINT_RE, TURN_SCHEMES, XML_STR_RE, ZEGO_CALL_RE, has_ice_uri_context, has_local_ctx, has_unrelated_key_prefix, is_loopback_host, is_non_routable_host, iter_ice_uris, parse_ice_host, parse_port, resolve_meta_value, turn_pair, url_port_str, valid_hex)
 from fxapk.core import infra
 from fxapk.core.arsc_strings import extract_resource_strings
 from fxapk.core.models import (ADVICE_INVESTIGATE, ADVICE_REVIEW, AnalyzerResult, Confidence, Evidence, EvidenceScope, Finding, Lead, LeadCategory, Severity, endpoint_value_matches_kind)
@@ -189,27 +189,29 @@ def _scan_text(st: _State, text: str, src: str, loc: str) -> None:
     st.remote.update({c: _ev(src, loc, c) for c in st.rules["remote"] if c in text and c not in st.remote})
     if any(p in low for p in ("stun:", "stuns:", "turn:", "turns:")):
         turn_hosts, cred_hosts = set[str](), set[str]()
-        for m in (x for x in ICE_URI_RE.finditer(text) if has_ice_uri_context(text, x, src, loc)):
+        for m in iter_ice_uris(text, src, loc):
             scheme, snip = m.group("scheme").lower(), snippet_around(text, m, radius=48)
             if (host := _add_ice_host(st, scheme, m.group("host"), m.group("port"), src, loc, snip, raw_len=raw_len)) and scheme in TURN_SCHEMES:
                 turn_hosts.add(host)
                 if m.group("user") and m.group("pass"):
                     st.add_turn_cred(host, m.group("user"), m.group("pass"), _ev(src, loc, snip))
                     cred_hosts.add(host)
-        for om in ICE_OBJ_RE.finditer(text):
-            if ("turn:" in (blk := om.group(0)).lower() or "turns:" in blk.lower()) and all(pair := turn_pair(blk)):
-                for um in ICE_URI_RE.finditer(blk):
-                    if has_ice_uri_context(blk, um, src, loc) and um.group("scheme").lower() in TURN_SCHEMES and (ph := parse_ice_host(um.group("host"))) and ph[0] in st.ice_hosts:
-                        st.add_turn_cred(ph[0], *pair, _ev(src, loc, blk))
-                        cred_hosts.add(ph[0])
-        for bm in ICE_BUILDER_RE.finditer(text):
-            uri, u, c = bm.group("uri"), bm.group("u1") or bm.group("u2") or "", bm.group("p1") or bm.group("p2") or ""
-            if (um := ICE_URI_RE.search(uri)) and has_ice_uri_context(uri, um, src, loc) and u and c and (ph := parse_ice_host(um.group("host"))) and ph[0] in st.ice_hosts:
-                st.add_turn_cred(ph[0], u, c, _ev(src, loc, bm.group(0)))
-                cred_hosts.add(ph[0])
-        if len(turn_hosts) == 1 and not (turn_hosts & cred_hosts) and all(pair := turn_pair(text, prefixed=True)):
+        if "{" in text and any(k in low for k in ("user", "cred", "pass")):
+            for om in ICE_OBJ_RE.finditer(text):
+                if ("turn:" in (blk := om.group(0)).lower() or "turns:" in blk.lower()) and all(pair := turn_pair(blk)):
+                    for um in ICE_URI_RE.finditer(blk):
+                        if has_ice_uri_context(blk, um, src, loc, (0, len(blk))) and um.group("scheme").lower() in TURN_SCHEMES and (ph := parse_ice_host(um.group("host"))) and ph[0] in st.ice_hosts:
+                            st.add_turn_cred(ph[0], *pair, _ev(src, loc, blk))
+                            cred_hosts.add(ph[0])
+        if "iceserver" in low:
+            for bm in ICE_BUILDER_RE.finditer(text):
+                uri, u, c = bm.group("uri"), bm.group("u1") or bm.group("u2") or "", bm.group("p1") or bm.group("p2") or ""
+                if (um := ICE_URI_RE.search(uri)) and has_ice_uri_context(uri, um, src, loc) and u and c and (ph := parse_ice_host(um.group("host"))) and ph[0] in st.ice_hosts:
+                    st.add_turn_cred(ph[0], u, c, _ev(src, loc, bm.group(0)))
+                    cred_hosts.add(ph[0])
+        if len(turn_hosts) == 1 and not (turn_hosts & cred_hosts) and all(pair := turn_pair(text, prefixed=True, allow_unquoted=loc.lower().endswith(ENV_EXTS))):
             st.add_turn_cred(next(iter(turn_hosts)), *pair, _ev(src, loc, text[:_SNIP]))
-    if (kv_re := st.rules["kv_re"]) is not None and ("=" in text or ":" in text):
+    if (kv_re := st.rules["kv_re"]) is not None and ("=" in text or ":" in text) and any(k in low for k in st.rules["kv_lookup"]):
         for m in kv_re.finditer(text):
             _record_kv(st, m.group("k"), m.group("qv") or m.group("nv") or m.group("uv") or "", src, loc, snippet_around(text, m, radius=48), ctx_text=text, span=m.span(), whole_cfg=whole_cfg)
     if "<string" in low:

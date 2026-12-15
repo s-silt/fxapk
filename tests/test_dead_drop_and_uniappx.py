@@ -1020,7 +1020,12 @@ def test_codex_pr3_uniapp_ordinals_urls_unicloud_and_dedup_cap() -> None:
             overlong,
             "https://notunicloud.example.test/path",
             "https://api.unicloud.example.test/path",
-            "https://svc.dcloud.net.cn/path",  # leak-scan: allow synthetic DCloud uniCloud fixture
+            "https://unicloud.dcloud.net.cn/path",  # leak-scan: allow synthetic DCloud uniCloud fixture
+            "https://fc-space1.dcloud.net.cn/path",  # leak-scan: allow synthetic DCloud uniCloud fixture
+            "https://ask.dcloud.net.cn/q/1",  # leak-scan: allow synthetic DCloud docs noise fixture
+            "https://uniapp.dcloud.io/guide",  # leak-scan: allow synthetic DCloud docs noise fixture
+            "https://uniapp.dcloud.net.cn/guide",  # leak-scan: allow synthetic DCloud docs noise fixture
+            "https://svc.dcloud.net.cn/path",  # leak-scan: allow synthetic DCloud docs noise fixture
         ]
     )
     res = UniAppAnalyzer().analyze(ctx)
@@ -1029,16 +1034,28 @@ def test_codex_pr3_uniapp_ordinals_urls_unicloud_and_dedup_cap() -> None:
     ep_domains = {ep.value for ep in res.endpoints if ep.kind == "domain"}
     assert "https://foo.example.test/v1?a=1,2;b=red" in urls
     assert ep_domains.isdisjoint(
-        {"long.example.test", "victim.example.test", "evil", "badport.example.test", "zeroport.example.test"}
+        {
+            "long.example.test",
+            "victim.example.test",
+            "evil",
+            "badport.example.test",
+            "zeroport.example.test",
+            "ask.dcloud.net.cn",  # leak-scan: allow synthetic DCloud docs noise fixture
+            "uniapp.dcloud.io",  # leak-scan: allow synthetic DCloud docs noise fixture
+            "uniapp.dcloud.net.cn",  # leak-scan: allow synthetic DCloud docs noise fixture
+        }
     )
 
     cloud_eps = {p["identifier"] for p in res.meta["uniapp_providers"] if p["provider"] == "uniCloud.endpoint"}
     assert "notunicloud.example.test" not in cloud_eps
+    assert "svc.dcloud.net.cn" not in cloud_eps  # leak-scan: allow synthetic DCloud docs noise fixture
+    assert "ask.dcloud.net.cn" not in cloud_eps  # leak-scan: allow synthetic DCloud docs noise fixture
     assert "api.unicloud.example.test" in cloud_eps
-    assert "svc.dcloud.net.cn" in cloud_eps  # leak-scan: allow synthetic DCloud uniCloud fixture
+    assert "unicloud.dcloud.net.cn" in cloud_eps  # leak-scan: allow synthetic DCloud uniCloud fixture
+    assert "fc-space1.dcloud.net.cn" in cloud_eps  # leak-scan: allow synthetic DCloud uniCloud fixture
 
     # Dedup before 512 cap and record uniapp_items_truncated
-    dup_dex = ["Lio/dcloud/uniapp/App;"] + ["https://dup.example.test/a"] * 10 + [
+    dup_dex = ["Lio/dcloud/uniapp/App;"] + ["https://dup.example.test/a"] * 5 + [
         f"https://u{i}.example.test/x" for i in range(512)
     ]
     cap_res = UniAppAnalyzer().analyze(_TrackingApkCtx(dex_strings=dup_dex))
@@ -1056,5 +1073,166 @@ def test_codex_pr3_leakscan_flags_path_bearing_tenant_urls() -> None:
         "https://www.pastebin.com/raw/AbCd1234",  # leak-scan: allow negative leakscan path-tenant assertion
     ):
         assert leakscan.scan_text(sample), f"expected finding for {sample}"
-    for bare in ("gitee.com", "https://gitee.com/", "telegra.ph", "pastebin.com", "https://pastebin.com/"):
+    for bare in ("gitee.com", "gitee.com.", "https://gitee.com/", "telegra.ph", "pastebin.com", "https://pastebin.com/"):
         assert leakscan.scan_text(bare) == []
+    # Trailing DNS root dot must still flag concrete tenant path
+    root_dot_url = "https://gitee.com./cfg-user/boot-repo/raw/main/config.json"  # leak-scan: allow negative leakscan root-dot path assertion
+    assert leakscan.scan_text(root_dot_url)
+
+
+def test_codex_rereview_doh_surrogate_question_binding_and_generic_json() -> None:
+    # Lone surrogate in DoH TXT must not raise UnicodeEncodeError
+    surrogate_blob = (
+        b'{"Status":0,"Question":[{"name":"cfg.example.test.","type":16}],'
+        b'"Answer":[{"name":"cfg.example.test.","type":16,"data":"\\"\\ud800\\""}]}'
+    )
+    r_sur = decode_config_blob(surrogate_blob)
+    assert r_sur.decoded is False
+    assert r_sur.rejection_reason == "doh_invalid_txt"
+
+    # Empty Question array falls through to normal JSON decoding
+    generic_json = json.dumps({"Status": 0, "Question": [], "domains": ["data.example.test"]}).encode("utf-8")
+    r_gen = decode_config_blob(generic_json)
+    assert r_gen.decoded is True
+    assert r_gen.domains == ("data.example.test",)
+
+    # Unrelated TXT owner and non-TXT question are rejected; CNAME chain accepted; cycle safe
+    inner = base64.b64encode(json.dumps({"domains": ["bound-c2.example.test"]}).encode()).decode()
+    unrelated = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "cfg.example.test.", "type": 16}],
+            "Answer": [{"name": "other.example.test.", "type": 16, "data": f'"{inner}"'}],
+        }
+    ).encode("utf-8")
+    assert decode_config_blob(unrelated).decoded is False
+
+    wrong_qtype = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "cfg.example.test.", "type": 1}],
+            "Answer": [{"name": "cfg.example.test.", "type": 16, "data": f'"{inner}"'}],
+        }
+    ).encode("utf-8")
+    assert decode_config_blob(wrong_qtype).decoded is False
+
+    cname_ok = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "CFG.EXAMPLE.TEST.", "type": 16}],
+            "Answer": [
+                {"name": "cfg.example.test.", "type": 5, "data": "alias.example.test."},
+                {"name": "alias.example.test.", "type": 16, "data": f'"{inner}"'},
+            ],
+        }
+    ).encode("utf-8")
+    r_cname = decode_config_blob(cname_ok)
+    assert r_cname.decoded is True
+    assert r_cname.domains == ("bound-c2.example.test",)
+
+    cname_cycle = json.dumps(
+        {
+            "Status": 0,
+            "Question": [{"name": "a.example.test.", "type": 16}],
+            "Answer": [
+                {"name": "a.example.test.", "type": 5, "data": "b.example.test."},
+                {"name": "b.example.test.", "type": 5, "data": "a.example.test."},
+            ],
+        }
+    ).encode("utf-8")
+    assert decode_config_blob(cname_cycle).decoded is False
+
+
+def test_codex_rereview_html_chrome_link_preserved_across_nested_blocks() -> None:
+    html = (
+        '<html><body><article><a href="https://telegra.ph/nav"><div>promo.example.test</div></a></article></body></html>'  # leak-scan: allow synthetic Telegraph nested-block fixture
+    ).encode("utf-8")
+    assert decode_config_blob(html).decoded is False
+
+
+def test_codex_rereview_repack_url_case_and_rd8_dex_coordinates() -> None:
+    from fxapk.core.leads import is_independent_repack_c2_lead
+    from fxapk.core.models import Endpoint, Evidence, Lead
+
+    lower_url = "https://gitee.com/cfg-user/boot-repo/raw/master/config.json"  # leak-scan: allow synthetic Gitee case-sensitive quarantine fixture
+    upper_url = "https://gitee.com/cfg-user/boot-repo/raw/master/CONFIG.json"  # leak-scan: allow synthetic Gitee case-sensitive quarantine fixture
+    host_case_url = "https://GITEE.COM.:443/cfg-user/boot-repo/raw/master/config.json"  # leak-scan: allow synthetic Gitee case-sensitive quarantine fixture
+    meta = {
+        "repack_identity": {
+            "verdict": "repack_suspected",
+            "host_package": "com.legitvendor.wallet",
+            "isolated_package_prefix_candidates": ["org.implant.loader"],
+        }
+    }
+    ep_lower = Endpoint(
+        kind="url",
+        value=lower_url,
+        evidences=[
+            Evidence(
+                source="dex",
+                location="dex-string[0]",
+                scope=EvidenceScope.CASE_EVIDENCE,
+                provenance={"implant_attributed": True},
+            )
+        ],
+    )
+    def _mk_lead(url: str, ev: Evidence) -> Lead:
+        return Lead(
+            category=LeadCategory.REMOTE_CONFIG,
+            value=url,
+            where_to_request="深圳市奥思维网络科技有限公司（Gitee 码云）",
+            evidence_to_obtain=["KYC"],
+            confidence=Confidence.HIGH,
+            advice=ADVICE_INVESTIGATE,
+            source_refs=[ev],
+        )
+
+    plain_ev = Evidence(source="dex", location="dex-string[1]", scope=EvidenceScope.CASE_EVIDENCE)
+    assert is_independent_repack_c2_lead(_mk_lead(upper_url, plain_ev), meta, [ep_lower]) is False
+    assert is_independent_repack_c2_lead(_mk_lead(host_case_url, plain_ev), meta, [ep_lower]) is True
+
+    deobf_ev = Evidence(
+        source="dex",
+        location="dex-string[7]",
+        scope=EvidenceScope.CASE_EVIDENCE,
+        locator={"class_descriptor": "Lorg/implant/loader/Deobf;"},
+    )
+    res_ev = Evidence(source="resource", location="org/implant/loader/config.json", scope=EvidenceScope.CASE_EVIDENCE)
+    assert is_independent_repack_c2_lead(_mk_lead(upper_url, deobf_ev), meta) is True
+    assert is_independent_repack_c2_lead(_mk_lead(upper_url, res_ev), meta) is False
+
+
+def test_codex_rereview_uniapp_dup_url_evidence_bound_and_deferred_dns_uri_cap() -> None:
+    from pathlib import Path
+
+    # Zero inline leak-scan exemptions in uniapp.py
+    uniapp_src = (Path(__file__).resolve().parents[1] / "fxapk" / "analyzers" / "uniapp.py").read_text(encoding="utf-8")
+    assert "leak-scan:" not in uniapp_src
+
+    # 1,600 repetitions of one URL stay bounded with omission receipt
+    rep_url = "https://repeat.example.test/cfg"
+    rep_res = UniAppAnalyzer().analyze(
+        _TrackingApkCtx(dex_strings=["Lio/dcloud/uniapp/App;", *([rep_url] * 1600)])
+    )
+    url_ep = next(ep for ep in rep_res.endpoints if ep.kind == "url")
+    host_ep = next(ep for ep in rep_res.endpoints if ep.kind == "domain")
+    assert len(url_ep.evidences) == 8
+    assert len(host_ep.evidences) == 8
+    assert rep_res.meta["uniapp_coverage"]["items_omitted"] == 1592
+    assert rep_res.meta.get("uniapp_items_truncated") == 1592
+
+    # 1,024 invalid dns:/// strings do not starve a valid deferred dns:/// domain
+    noise_dex = (
+        ["Ljavax/naming/directory/InitialDirContext;", "TXT"]
+        + [f"dns:///invalid_label_{i}" for i in range(1024)]
+        + ["dns:///after-noise.example.test"]
+    )
+    noise_res = RemoteConfigAnalyzer().analyze(FakeContext(dex_strings=noise_dex))
+    assert any(ep.value == "after-noise.example.test" for ep in noise_res.endpoints)
+    assert "remote_config_items_truncated" not in noise_res.meta
+
+    # > 256 valid distinct dns:/// domains record truncation
+    many_dns = ["InitialDirContext", "TXT"] + [f"dns:///d{i}.jndi.example.test" for i in range(260)]
+    many_res = RemoteConfigAnalyzer().analyze(FakeContext(dex_strings=many_dns))
+    assert len({ep.value for ep in many_res.endpoints if ep.kind == "domain"}) == 256
+    assert many_res.meta.get("remote_config_items_truncated") == 4

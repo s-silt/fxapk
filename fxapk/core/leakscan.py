@@ -482,6 +482,7 @@ ALLOWED_DOMAINS: frozenset[str] = frozenset({
     "upaiyun.com",
     "upcdn.net",
     "bspapp.com",
+    "dcloud.net.cn",
 })
 
 #: 允许的域名后缀（含其全部子域）。★提供方的 API 子域（``api.abuseipdb.com`` /
@@ -557,6 +558,8 @@ _PLACEHOLDER_SEG_RE = re.compile(r"^<[^>\s]+>$")
 
 
 def _has_concrete_tenant_path(domain: str, tail: str) -> bool:
+    if tail.startswith("."):
+        tail = tail[1:]
     port_m = _OPTIONAL_PORT_RE.match(tail)
     after = tail[port_m.end():] if port_m else tail
     if not after.startswith("/"):

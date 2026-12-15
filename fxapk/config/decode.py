@@ -391,15 +391,12 @@ def decode_config_blob(
                     if parsed_obj is not None and "doh-txt" not in chain:
                         doh = _extract_doh_json_envelope(parsed_obj)
                         if doh is not None:
-                            doh_status, doh_payloads, doh_capped = doh
+                            _doh_status, doh_payloads, doh_capped, doh_err = doh
                             if doh_capped:
                                 tracker.capped = True
                                 frontier_truncated = True
-                            if doh_status != 0:
-                                doh_rejection = doh_rejection or f"doh_status_{doh_status}"
-                                continue
-                            if not doh_payloads:
-                                doh_rejection = doh_rejection or "doh_no_txt_answer"
+                            if doh_err is not None or not doh_payloads:
+                                doh_rejection = doh_rejection or doh_err or "doh_no_txt_answer"
                                 continue
                             expandable.append((data, text, chain, step_recipes, None, doh_payloads))
                             continue
@@ -1313,20 +1310,16 @@ class _DeadDropHtmlExtractor(HTMLParser):
             self._in_chrome_link = bool(host and _is_html_chrome_host(host))
             return
         if t in _HTML_LEAF_TAGS:
-            self._in_chrome_link = False
             if self._leaf_depth == 0:
                 self._flush()
             else:
                 self._append_break()
             self._leaf_depth += 1
         elif t in ("article", "main"):
-            self._in_chrome_link = False
             if self._container_depth > 0 or self._leaf_depth > 0:
                 self._append_break()
             self._container_depth += 1
         elif t in _HTML_BLOCK_TAGS:
-            if t != "br":
-                self._in_chrome_link = False
             if (self._leaf_depth > 0 or self._container_depth > 0) and (t != "br" or not self._in_chrome_link):
                 self._append_break()
 
@@ -1346,7 +1339,6 @@ class _DeadDropHtmlExtractor(HTMLParser):
             self._in_chrome_link = False
             return
         if t in _HTML_LEAF_TAGS:
-            self._in_chrome_link = False
             if self._leaf_depth > 0:
                 self._leaf_depth -= 1
                 if self._leaf_depth == 0:
@@ -1354,7 +1346,6 @@ class _DeadDropHtmlExtractor(HTMLParser):
                 else:
                     self._append_break()
         elif t in ("article", "main"):
-            self._in_chrome_link = False
             if self._container_depth > 0:
                 self._container_depth -= 1
                 if self._container_depth == 0:
@@ -1362,7 +1353,6 @@ class _DeadDropHtmlExtractor(HTMLParser):
                 else:
                     self._append_break()
         elif t in _HTML_BLOCK_TAGS:
-            self._in_chrome_link = False
             if self._leaf_depth > 0 or self._container_depth > 0:
                 self._append_break()
 
@@ -1668,25 +1658,32 @@ def _unquote_rfc1035_txt(raw: str) -> str | None:
     return joined if joined else None
 
 
-def _extract_doh_json_envelope(obj: dict[str, Any] | list[Any]) -> tuple[int, list[bytes], bool] | None:
-    """Detect RFC 8427 DNS JSON response envelopes and extract TXT (type 16) payloads."""
+def _norm_dns_name(raw: str) -> str:
+    return raw.strip().rstrip(".").lower()
+
+
+def _extract_doh_json_envelope(
+    obj: dict[str, Any] | list[Any],
+) -> tuple[int, list[bytes], bool, str | None] | None:
+    """Detect RFC 8427 DNS JSON response envelopes and extract question-bound TXT (type 16) payloads."""
     if not isinstance(obj, dict):
         return None
     status = obj.get("Status")
     if type(status) is not int:
         return None
-    has_q, has_a = "Question" in obj, "Answer" in obj
-    if not (has_q or has_a):
+    q_raw = obj.get("Question")
+    if not isinstance(q_raw, list) or not q_raw:
         return None
-    q_raw, a_raw = obj.get("Question"), obj.get("Answer")
-    if has_q and (
-        not isinstance(q_raw, list)
-        or not all(
-            isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int
-            for it in q_raw
-        )
+    if not all(
+        isinstance(it, dict)
+        and isinstance(it.get("name"), str)
+        and bool(it["name"].strip())
+        and type(it.get("type")) is int
+        for it in q_raw
     ):
         return None
+    has_a = "Answer" in obj
+    a_raw = obj.get("Answer")
     if has_a and (
         not isinstance(a_raw, list)
         or not all(
@@ -1696,20 +1693,50 @@ def _extract_doh_json_envelope(obj: dict[str, Any] | list[Any]) -> tuple[int, li
     ):
         return None
     if status != 0:
-        return status, [], False
+        return status, [], False, f"doh_status_{status}"
+    txt_questions = {name for it in q_raw if it["type"] == 16 and (name := _norm_dns_name(it["name"]))}
+    if not txt_questions:
+        return status, [], False, "doh_no_txt_question"
+    answers = a_raw if isinstance(a_raw, list) else []
+    cnames: dict[str, list[str]] = {}
+    for it in answers:
+        if it["type"] == 5 and isinstance(it.get("data"), str):
+            owner = _norm_dns_name(it["name"])
+            target = _norm_dns_name(it["data"])
+            if owner and target:
+                cnames.setdefault(owner, []).append(target)
+    reachable: set[str] = set()
+    queue = list(txt_questions)
+    capped = False
+    while queue:
+        if len(reachable) >= 32:
+            capped = True
+            break
+        cur = queue.pop(0)
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        for nxt_name in cnames.get(cur, ()):
+            if nxt_name not in reachable:
+                queue.append(nxt_name)
     payloads: list[bytes] = []
     seen_p: set[bytes] = set()
-    capped = False
-    for it in (a_raw if isinstance(a_raw, list) else ()):
-        if it.get("type") != 16:
+    for it in answers:
+        if it["type"] != 16 or _norm_dns_name(it["name"]) not in reachable:
             continue
         raw_data = it.get("data")
         if not isinstance(raw_data, str):
+            return status, [], False, "doh_invalid_txt"
+        stripped_raw = raw_data.strip()
+        if not stripped_raw or stripped_raw == '""':
             continue
         txt = _unquote_rfc1035_txt(raw_data)
-        if not txt:
-            continue
-        encoded_txt = txt.encode("utf-8")
+        if txt is None:
+            return status, [], False, "doh_invalid_txt"
+        try:
+            encoded_txt = txt.encode("utf-8")
+        except UnicodeEncodeError:
+            return status, [], False, "doh_invalid_txt"
         if encoded_txt in seen_p:
             continue
         if len(payloads) >= _MAX_DOH_TXT_ANSWERS:
@@ -1717,7 +1744,9 @@ def _extract_doh_json_envelope(obj: dict[str, Any] | list[Any]) -> tuple[int, li
             break
         seen_p.add(encoded_txt)
         payloads.append(encoded_txt)
-    return status, payloads, capped
+    if not payloads:
+        return status, [], capped, "doh_no_txt_answer"
+    return status, payloads, capped, None
 
 
 class _EndpointInspectionLimit(ValueError):

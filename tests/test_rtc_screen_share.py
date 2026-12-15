@@ -559,19 +559,31 @@ def test_official_sealed_signer_baseline_layer1_fail_closed(
     assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_wrong_sha.findings)
     assert res_wrong_sha.meta["rtc_screen_share"]["official_signer_suppressed"] is False
 
-    # 3) test_signer_reason 非空 → 不得豁免
-    monkeypatch.setattr(
-        apk_sig_verify, "verify_apk_v2_v3_signature", lambda _p: _mk_sig(test_signer_reason="aosp_test_signer")
-    )
-    res_test_signer = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, apk_path=str(apk_stub)))
+    # 3) test_signer_reason 非空 → 携带匹配 sample_sha256，确保真调用验签器且不豁免
+    verify_calls = 0
+
+    def _mk_verifier(**overrides: object):
+        def _verify(_p: object) -> ApkSignatureVerification:
+            nonlocal verify_calls
+            verify_calls += 1
+            return _mk_sig(**overrides)
+
+        return _verify
+
+    monkeypatch.setattr(apk_sig_verify, "verify_apk_v2_v3_signature", _mk_verifier(test_signer_reason="aosp_test_signer"))
+    ctx_test_signer = FakeContext(**base_kwargs, apk_path=str(apk_stub))
+    setattr(ctx_test_signer, "sample_sha256", "0" * 64)
+    res_test_signer = RtcScreenShareAnalyzer().analyze(ctx_test_signer)
+    assert verify_calls == 1
     assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_test_signer.findings)
     assert res_test_signer.meta["rtc_screen_share"]["official_signer_suppressed"] is False
 
-    # 4) signed_package_name 缺失或不一致 → 不得豁免
-    monkeypatch.setattr(
-        apk_sig_verify, "verify_apk_v2_v3_signature", lambda _p: _mk_sig(signed_package_name=None)
-    )
-    res_missing_pkg = RtcScreenShareAnalyzer().analyze(FakeContext(**base_kwargs, apk_path=str(apk_stub)))
+    # 4) signed_package_name 缺失或不一致 → 携带匹配 sample_sha256，确保真调用验签器且不豁免
+    monkeypatch.setattr(apk_sig_verify, "verify_apk_v2_v3_signature", _mk_verifier(signed_package_name=None))
+    ctx_missing_pkg = FakeContext(**base_kwargs, apk_path=str(apk_stub))
+    setattr(ctx_missing_pkg, "sample_sha256", "0" * 64)
+    res_missing_pkg = RtcScreenShareAnalyzer().analyze(ctx_missing_pkg)
+    assert verify_calls == 2
     assert any(f.id == "RTC-SCREEN-SHARE-TAKEOVER" for f in res_missing_pkg.findings)
     assert res_missing_pkg.meta["rtc_screen_share"]["official_signer_suppressed"] is False
 
@@ -856,3 +868,65 @@ def test_codex_pr2_bulk_string_tier_dup_evidence_takeover_rtc_ev_and_caps() -> N
     for i in range(2000):
         has_local_ctx(big, i, i + 10, ("RtcEngine",), whole_cfg=True, ci=True)
     assert time.perf_counter() - t0 < 1.0
+
+
+def test_codex_rereview_agora_regex_and_ice_context_linear_scaling() -> None:
+    from fxapk.analyzers._rtc_helpers import AGORA_CALL_RE
+
+    t0 = time.perf_counter()
+    assert AGORA_CALL_RE.search("RtcEngine.create(" + (" " * 2000)) is None
+    assert AGORA_CALL_RE.search("RtcEngine.create(" + (" " * 2000) + "ctx" + (" " * 2000)) is None
+    assert time.perf_counter() - t0 < 0.05
+
+    repeated_js = (b"{turn:cfg.url}" * 36_000)  # ~504 KB
+    ctx = FakeContext(files={"assets/big.js": repeated_js})
+    analyzer = RtcScreenShareAnalyzer()
+    t1 = time.perf_counter()
+    res = analyzer.analyze(ctx)
+    elapsed = time.perf_counter() - t1
+    assert res.endpoints == []
+    assert elapsed < 0.1, f"expected < 100ms, got {elapsed:.3f}s"
+
+
+def test_codex_rereview_structured_resources_env_creds_and_multicast() -> None:
+    xml_doc = b'<resources><string name="turn_url">turn:xml-turn.example.test:3478</string></resources>'
+    yaml_doc = b"rtc:\n  urls: turn:yaml-turn.example.test:3478\n  items:\n    - turns:yaml-list.example.test:5349\n"
+    ini_doc = b"[rtc]\nTURN_URL = turn:ini-turn.example.test:3478\n"
+    env_doc = (
+        b"TURN_URL = turn:env-turn.example.test:3478\n"
+        b"TURN_USERNAME = env_user_1 # inline comment\n"
+        b"TURN_PASSWORD = env_pass_2026\n"
+    )
+    env_interp = (
+        b"TURN_URL=turn:env-interp.example.test:3478\n"
+        b"TURN_USERNAME=${ENV_USER}\n"
+        b"TURN_PASSWORD=env_pass_2026\n"
+    )
+    ctx = FakeContext(
+        dex_strings=[
+            "turn:mu:mp@224.0.0.251:3478",  # leak-scan: allow RFC 5771 mDNS multicast test fixture
+            "turns:mu6:mp6@[ff02::1]:5349",  # leak-scan: allow RFC 4291 all-nodes IPv6 multicast test fixture
+        ],
+        files={
+            "res/xml/rtc.xml": xml_doc,
+            "assets/rtc.yaml": yaml_doc,
+            "assets/rtc.ini": ini_doc,
+            "assets/rtc.env": env_doc,
+            "assets/interp.env": env_interp,
+        },
+    )
+    res = RtcScreenShareAnalyzer().analyze(ctx)
+    ep_map = {ep.value: ep for ep in res.endpoints}
+    assert ep_map.get("xml-turn.example.test") is not None
+    assert ep_map.get("yaml-turn.example.test") is not None
+    assert ep_map.get("yaml-list.example.test") is not None
+    assert ep_map.get("ini-turn.example.test") is not None
+    assert ep_map.get("env-turn.example.test") is not None
+    assert ep_map["224.0.0.251"].is_private is True  # leak-scan: allow RFC 5771 mDNS multicast test fixture
+    assert ep_map["ff02::1"].is_private is True  # leak-scan: allow RFC 4291 all-nodes IPv6 multicast test fixture
+
+    by_val = {ld.value: ld for ld in res.leads}
+    assert by_val.get("webrtc_turn:env-turn.example.test=env_user_1:env_pass_2026") is not None
+    assert by_val.get("webrtc_turn:env-interp.example.test=${ENV_USER}:env_pass_2026") is None
+    assert by_val["webrtc_turn:224.0.0.251=mu:mp"].advice == "待核"  # leak-scan: allow RFC 5771 mDNS multicast test fixture
+    assert by_val["webrtc_turn:ff02::1=mu6:mp6"].advice == "待核"

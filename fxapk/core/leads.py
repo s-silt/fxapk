@@ -1096,6 +1096,30 @@ _REPACK_IMPLANT_C2_PATHS: tuple[str, ...] = (
 )
 
 _REPACK_IMPLANT_ROLES: frozenset[str] = frozenset({"implant_c2", "trojan_c2", "c2"})
+_REPACK_JAVA_DEX_SOURCES: frozenset[str] = frozenset({"dex", "java", "derived-dex"})
+
+
+def _normalize_repack_url(raw: str) -> str:
+    """Normalize only scheme/host (plus root dot & default port); preserve path and query case."""
+    try:
+        parsed = urlsplit(raw.strip())
+        scheme = parsed.scheme.lower()
+        if not scheme or "@" in parsed.netloc:
+            return ""
+        host = (parsed.hostname or "").rstrip(".").lower()
+        port = parsed.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    if (scheme in ("http", "ws") and port == 80) or (scheme in ("https", "wss") and port == 443):
+        port = None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path or "/"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{netloc}{path}{query}"
 
 
 def _normalize_java_location(location: str) -> str:
@@ -1267,17 +1291,19 @@ def is_independent_repack_c2_lead(
         return False
     value_low = value.lower()
     if lead.category is LeadCategory.REMOTE_CONFIG:
-        try:
-            url_host = (urlsplit(value).hostname or "").strip().lower()
-        except ValueError:
-            url_host = ""
-        if not url_host:
+        norm_lead_url = _normalize_repack_url(value)
+        if not norm_lead_url:
             return False
         rc_refs: list[Evidence] = [
             ev for ev in (lead.source_refs or []) if isinstance(ev, Evidence) and _is_direct_repack_ref(ev)
         ]
         for ep in (endpoints or ()):
-            if isinstance(ep, Endpoint) and ep.kind == "url" and ep.value and ep.value.strip().lower() == value_low:
+            if (
+                isinstance(ep, Endpoint)
+                and ep.kind == "url"
+                and ep.value
+                and _normalize_repack_url(ep.value) == norm_lead_url
+            ):
                 for ev in (ep.evidences or []):
                     if isinstance(ev, Evidence) and _is_direct_repack_ref(ev):
                         rc_refs.append(ev)
@@ -1289,7 +1315,12 @@ def is_independent_repack_c2_lead(
         isolated_prefixes = _isolated_non_brand_prefixes(meta)
         if isolated_prefixes:
             for ev in rc_refs:
-                norm_loc = _normalize_java_location(ev.location)
+                if str(ev.source or "").strip().casefold() not in _REPACK_JAVA_DEX_SOURCES:
+                    continue
+                loc_obj = ev.locator if isinstance(ev.locator, Mapping) else {}
+                raw_desc = loc_obj.get("class_descriptor")
+                coord = raw_desc if isinstance(raw_desc, str) and raw_desc.strip() else ev.location
+                norm_loc = _normalize_java_location(coord)
                 if norm_loc and any(norm_loc == pref or norm_loc.startswith(f"{pref}.") for pref in isolated_prefixes):
                     return True
         return False

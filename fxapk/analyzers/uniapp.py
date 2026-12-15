@@ -84,9 +84,11 @@ _DEX_URL_RE = re.compile(r"""(?<![A-Za-z0-9_])(?:https?|wss?)://[^\s'"`<>()\[\]{
 _DEX_URL_SPLIT_RE = re.compile(r"[,;](?=(?:https?|wss?)://)", re.IGNORECASE)
 _MAX_DEX_STRINGS = 200_000
 _MAX_DEX_URLS = 512
+_MAX_DEX_URL_OCCURRENCES = 8
+_MAX_DEX_URL_DUP_OCCURRENCES = 512
 _MAX_DEX_URL_LEN = 2048
-_UNICLOUD_HOSTS = frozenset({"bspapp.com", "dcloud.net.cn", "dcloud.io"})  # leak-scan: allow DCloud uniCloud provider host
-_UNICLOUD_SUFFIXES = (".bspapp.com", ".dcloud.net.cn", ".dcloud.io")  # leak-scan: allow DCloud uniCloud provider suffix
+_UNICLOUD_DCLOUD_DOMAIN = "dcloud.net.cn"
+_UNICLOUD_DCLOUD_PREFIXES = ("unicloud-", "tcb-", "fc-", "mp-")
 _DCLOUD_RECIPIENT = "数字天堂（北京）网络技术有限公司（DCloud）"
 _DCLOUD_EVIDENCE: tuple[str, ...] = (
     "向数字天堂（北京）网络技术有限公司（DCloud）调取该 uni-app x AppID 对应的开发者账号实名认证（KYC）信息、绑定手机与邮箱",
@@ -158,9 +160,12 @@ def _is_safe_text(text: str) -> bool:
 
 
 def _is_unicloud_host(host: str) -> bool:
-    """Match verified uniCloud host suffixes or exact ``unicloud`` subdomain labels only."""
-    if host in _UNICLOUD_HOSTS or host.endswith(_UNICLOUD_SUFFIXES):
+    """Match verified uniCloud service hosts or exact ``unicloud`` subdomain labels only."""
+    if host == "bspapp.com" or host.endswith(".bspapp.com"):
         return True
+    if host.endswith("." + _UNICLOUD_DCLOUD_DOMAIN):
+        sub_labels = host[: -len(_UNICLOUD_DCLOUD_DOMAIN) - 1].split(".")
+        return "unicloud" in sub_labels or sub_labels[0].startswith(_UNICLOUD_DCLOUD_PREFIXES)
     labels = host.split(".")
     return len(labels) >= 2 and "unicloud" in labels[:-1]
 
@@ -882,8 +887,9 @@ class UniAppAnalyzer(BaseAnalyzer):
         seen_uts_modules: set[str] = set()
         seen_spaces: set[str] = set()
         seen_cloud_hosts: set[str] = set()
-        seen_dex_urls: set[str] = set()
+        seen_dex_urls: dict[str, int] = {}
         seen_dropped_urls: set[str] = set()
+        dup_url_occurrences = 0
 
         for idx, record in records:
             s = record.value
@@ -971,6 +977,14 @@ class UniAppAnalyzer(BaseAnalyzer):
                     url_prov.setdefault("extractor", "uniappx-dex-v1")
                     url_prov["dex_index"] = str(idx)
                     if sanitized_url in seen_dex_urls:
+                        if (
+                            seen_dex_urls[sanitized_url] >= _MAX_DEX_URL_OCCURRENCES
+                            or dup_url_occurrences >= _MAX_DEX_URL_DUP_OCCURRENCES
+                        ):
+                            coverage["items_omitted"] += 1
+                            continue
+                        seen_dex_urls[sanitized_url] += 1
+                        dup_url_occurrences += 1
                         _record_url(collector, sanitized_url, loc, url_prov, rec_loc)
                         continue
                     if len(seen_dex_urls) >= _MAX_DEX_URLS:
@@ -979,7 +993,7 @@ class UniAppAnalyzer(BaseAnalyzer):
                                 seen_dropped_urls.add(sanitized_url)
                             coverage["items_omitted"] += 1
                         continue
-                    seen_dex_urls.add(sanitized_url)
+                    seen_dex_urls[sanitized_url] = 1
                     if is_unicloud_ep and host not in seen_cloud_hosts and len(host) <= MAX_ID_LEN:
                         seen_cloud_hosts.add(host)
                         _add_provider(
