@@ -68,17 +68,16 @@ _APPID_RE = re.compile(r"__UNI__[A-Za-z0-9_-]+")
 _HOST_RE = re.compile(r"[a-z0-9.:-]+")
 
 # uni-app x（UTS 编译至 Kotlin/DEX，无传统 assets/apps/__UNI__/www/）DEX 识别标记与提取模式。
-_UNIAPPX_DEX_MARKERS: tuple[str, ...] = (
-    "io.dcloud.uniapp",
-    "Lio/dcloud/uniapp/",
-    "uts.sdk.",
-    "Luts/sdk/",
-    "io.dcloud.uts",
-    "Lio/dcloud/uts/",
+_UNIAPPX_DEX_MARKER_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_$.])(?:io\.dcloud\.uniapp(?:\.|$|[^A-Za-z0-9_])"
+    r"|io\.dcloud\.uts(?:\.|$|[^A-Za-z0-9_])|uts\.sdk\.)"
+    r"|(?<![A-Za-z0-9_/$])L(?:io/dcloud/uniapp/|io/dcloud/uts/|uts/sdk/))"
 )
 _UNIAPPX_APPID_RE = re.compile(r"(?<![A-Za-z0-9_])(__UNI__[0-9A-Fa-f]{6,})(?![A-Za-z0-9_])")
 _UNICLOUD_SPACE_RE = re.compile(r"(?<![A-Za-z0-9_-])(mp-[0-9a-fA-F-]{36})(?![A-Za-z0-9_-])")
-_UTS_MODULE_RE = re.compile(r"(?:Luts/sdk/modules/|uts\.sdk\.modules\.)([A-Za-z0-9_$-]{2,128})")
+_UTS_MODULE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_/$])Luts/sdk/modules/|(?<![A-Za-z0-9_$.])uts\.sdk\.modules\.)([A-Za-z0-9_$-]{2,128})"
+)
 _DEX_URL_RE = re.compile(r"""(?:https?|wss?)://[^\s'"`<>()\[\]{}\\^|,;]{4,2048}""", re.IGNORECASE)
 _MAX_DEX_STRINGS = 200_000
 _MAX_DEX_URLS = 512
@@ -766,7 +765,18 @@ class UniAppAnalyzer(BaseAnalyzer):
                 )
 
         # uni-app x（UTS 编译至 Kotlin/DEX）：只读内存 DEX 字符串，绝不额外打开任何 ZIP 成员。
-        self._scan_uniappx_dex(ctx, result, collector, appids, providers, coverage)
+        classic_appids = {a["appid"] for a in appids}
+        has_classic_www = bool(target_paths or seen_dir_appids)
+        self._scan_uniappx_dex(
+            ctx,
+            result,
+            collector,
+            appids,
+            providers,
+            coverage,
+            classic_appids=classic_appids,
+            has_classic_www=has_classic_www,
+        )
 
         # Deduplicate appids and providers deterministically while preserving provenance.
         unique_appids = list({(a["appid"], a["source"], a["location"]): a for a in appids}.values())
@@ -806,6 +816,9 @@ class UniAppAnalyzer(BaseAnalyzer):
         appids: list[dict[str, str]],
         providers: list[dict[str, str]],
         coverage: dict[str, int],
+        *,
+        classic_appids: set[str],
+        has_classic_www: bool,
     ) -> None:
         """检测 uni-app x (UTS/Kotlin DEX) 标记并仅从 DEX 字符串提取 AppID/uniCloud/UTS/业务 URL。"""
         if not callable(getattr(ctx, "dex_strings", None)):
@@ -815,7 +828,7 @@ class UniAppAnalyzer(BaseAnalyzer):
         )
         if not dex_ok or not dex_strings:
             return
-        if not any(any(marker in s for marker in _UNIAPPX_DEX_MARKERS) for s in dex_strings):
+        if not any(_UNIAPPX_DEX_MARKER_RE.search(s) for s in dex_strings):
             return
 
         seen_dex_appids: set[str] = set()
@@ -835,21 +848,24 @@ class UniAppAnalyzer(BaseAnalyzer):
                     seen_dex_appids.add(appid)
                     if len(appids) < MAX_APPIDS:
                         appids.append({"appid": appid, "source": "dex", "location": loc})
+                        if not has_classic_www and appid not in classic_appids:
+                            result.leads.append(
+                                Lead(
+                                    category=LeadCategory.CONFIG_KEY,
+                                    value=f"DCLOUD_APPID={appid}",
+                                    subject=_DCLOUD_RECIPIENT,
+                                    where_to_request=_DCLOUD_RECIPIENT,
+                                    evidence_to_obtain=list(_DCLOUD_EVIDENCE),
+                                    confidence=Confidence.HIGH,
+                                    source_refs=[
+                                        Evidence(source="dex", location=loc, snippet=truncate(s, 160))
+                                    ],
+                                    notes="uni-app x（UTS/Kotlin 编译态 DEX）静态提取的 DCloud AppID。",
+                                    advice=ADVICE_INVESTIGATE,
+                                )
+                            )
                     else:
                         coverage["items_omitted"] += 1
-                    result.leads.append(
-                        Lead(
-                            category=LeadCategory.CONFIG_KEY,
-                            value=f"DCLOUD_APPID={appid}",
-                            subject=_DCLOUD_RECIPIENT,
-                            where_to_request=_DCLOUD_RECIPIENT,
-                            evidence_to_obtain=list(_DCLOUD_EVIDENCE),
-                            confidence=Confidence.HIGH,
-                            source_refs=[Evidence(source="dex", location=loc, snippet=truncate(s, 160))],
-                            notes="uni-app x（UTS/Kotlin 编译态 DEX）静态提取的 DCloud AppID。",
-                            advice=ADVICE_INVESTIGATE,
-                        )
-                    )
 
             if "mp-" in s:
                 for m in _UNICLOUD_SPACE_RE.finditer(s):

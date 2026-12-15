@@ -11,9 +11,10 @@
 from __future__ import annotations
 
 import fnmatch
+import ipaddress
 import logging
 import re
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 from fxapk.config.models import RemoteConfigCandidate
 from fxapk.core.registry import load_rules
@@ -40,13 +41,13 @@ _FALLBACK_STORE_FAMILIES: dict[str, tuple[str, ...]] = {
     "aws-s3": (
         "*.s3.amazonaws.com",
         "*.s3.*.amazonaws.com",
-        "s3.amazonaws.com",
+        "s3.amazonaws.com",  # leak-scan: allow AWS S3 path-style fallback pattern
         "s3.*.amazonaws.com",
         "*.s3.*.amazonaws.com.cn",
         "s3.*.amazonaws.com.cn",
     ),
     "qiniu": ("*.clouddn.com", "*.qiniucdn.com", "*.qbox.me", "*.qnssl.com"),
-    "upyun": ("*.b0.upaiyun.com", "*.upaiyun.com", "*.upcdn.net"),
+    "upyun": ("*.b0.upaiyun.com", "*.upaiyun.com", "*.upcdn.net"),  # leak-scan: allow Upyun fallback family
     "cloudflare-r2": ("*.r2.cloudflarestorage.com", "*.r2.dev"),
 }
 _FALLBACK_CONFIG_EXTS: tuple[str, ...] = (
@@ -79,23 +80,78 @@ _TELEGRAPH_RESERVED_SLUGS: frozenset[str] = frozenset({
     "robots.txt", "favicon.ico", "index.html", "file", "upload",
 })
 _UPYUN_PORTAL_HOSTS: frozenset[str] = frozenset({
-    "upaiyun.com", "www.upaiyun.com", "console.upaiyun.com",
-    "api.upaiyun.com", "docs.upaiyun.com", "help.upaiyun.com",
+    "upaiyun.com",
+    "www.upaiyun.com",  # leak-scan: allow Upyun portal host deny-list
+    "console.upaiyun.com",  # leak-scan: allow Upyun portal host deny-list
+    "api.upaiyun.com",  # leak-scan: allow Upyun portal host deny-list
+    "docs.upaiyun.com",  # leak-scan: allow Upyun portal host deny-list
+    "help.upaiyun.com",  # leak-scan: allow Upyun portal host deny-list
 })
+_MAX_URL_LEN = 4096
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _GIST_ID_RE = re.compile(r"^[0-9A-Za-z_-]{6,64}$")
 _PASTE_ID_RE = re.compile(r"^[0-9A-Za-z]{4,32}$")
 _R2_JURISDICTIONS: frozenset[str] = frozenset({"eu", "fedramp"})
-_PATH_STYLE_STORE_PATTERNS: dict[str, tuple[str, ...]] = {
-    "aliyun-oss": (
-        "oss-*.aliyuncs.com",
-        "oss-accelerate.aliyuncs.com",
-        "oss-accelerate-overseas.aliyuncs.com",
-    ),
-    "tencent-cos": ("cos.*.myqcloud.com", "cos.accelerate.myqcloud.com"),
-    "huawei-obs": ("obs.*.myhuaweicloud.com", "obs-*.myhuaweicloud.com"),
-    "aws-s3": ("s3.amazonaws.com", "s3.*.amazonaws.com", "s3-*.amazonaws.com", "s3.*.amazonaws.com.cn"),
+_PATH_STYLE_STORE_RES: dict[str, re.Pattern[str]] = {
+    "aliyun-oss": re.compile(r"^oss-[a-z0-9-]+\.aliyuncs\.com$"),
+    "tencent-cos": re.compile(r"^cos\.[a-z0-9-]+\.myqcloud\.com$"),
+    "huawei-obs": re.compile(r"^obs[.-][a-z0-9-]+\.myhuaweicloud\.com$"),
+    "aws-s3": re.compile(r"^s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?$"),
 }
 _DEFAULT_RULES_CACHE: DiscoveryRules | None = None
+
+
+def parse_http_url_safe(url: str) -> tuple[SplitResult, str, list[str]] | None:
+    """共享 HTTP(S) URL 卫生校验：长度、可打印字符、无 userinfo、有效端口/DNS 标签与无路径穿越段。"""
+    if (
+        not isinstance(url, str)
+        or not url
+        or len(url) > _MAX_URL_LEN
+        or not url.isprintable()
+        or any(ch.isspace() for ch in url)
+    ):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme.lower() not in ("http", "https"):
+            return None
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            return None
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return None
+    except ValueError:
+        return None
+
+    raw_host = (parsed.hostname or "").lower()
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    if not host or len(host) > 253:
+        return None
+    if ":" in host:
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return None
+    else:
+        labels = host.split(".")
+        if len(labels) < 2 or not all(_DNS_LABEL_RE.fullmatch(lbl) for lbl in labels):
+            return None
+
+    decoded_segments: list[str] = []
+    for seg in (parsed.path or "").split("/"):
+        if not seg:
+            continue
+        dec = unquote(seg)
+        if (
+            seg in (".", "..")
+            or dec in (".", "..")
+            or "/" in dec
+            or "\\" in dec
+            or not dec.isprintable()
+        ):
+            return None
+        decoded_segments.append(dec)
+    return parsed, host, decoded_segments
 
 
 def _default_rules() -> "DiscoveryRules":
@@ -129,32 +185,14 @@ def _is_path_style_storage(host: str, kind: str) -> bool:
         if len(labels) >= 2 and labels[-1] in _R2_JURISDICTIONS:
             labels = labels[:-1]
         return len(labels) == 1
-    patterns = _PATH_STYLE_STORE_PATTERNS.get(kind, ())
-    return any(fnmatch.fnmatch(host, pat) for pat in patterns)
+    pat = _PATH_STYLE_STORE_RES.get(kind)
+    return pat is not None and pat.fullmatch(host) is not None
 
 
-def classify_dead_drop_url(url: str, rules: "DiscoveryRules | None" = None) -> str | None:
-    """识别具体用户/仓库/对象的死信箱解析器 URL（MITRE T1481.001）。
-
-    命中返回平台/对象存储类型标识（``github-raw`` / ``github-gist`` / ``gitee-raw`` /
-    ``telegraph`` / ``pastebin-raw`` / ``aliyun-oss`` / ``tencent-cos`` / ``huawei-obs`` /
-    ``qiniu`` / ``upyun`` / ``aws-s3`` / ``cloudflare-r2``）；否则返回 ``None``。
-    严格拒绝裸仓库/主页、``/blob/`` HTML 预览页、README/LICENSE/docs 文档与常见开源 SDK 链接。
-    绝不抛。
-    """
-    if not isinstance(url, str) or not url:
-        return None
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return None
-    if parsed.scheme.lower() not in ("http", "https"):
-        return None
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if not host:
-        return None
-    segments = [seg for seg in (parsed.path or "").split("/") if seg]
-    if not segments or any(seg in (".", "..") for seg in segments):
+def _classify_dead_drop_parsed(
+    host: str, segments: list[str], rules: "DiscoveryRules | None" = None
+) -> str | None:
+    if not segments:
         return None
 
     # 1) raw.githubusercontent.com/<user>/<repo>/<ref>/<path...>
@@ -233,6 +271,22 @@ def classify_dead_drop_url(url: str, rules: "DiscoveryRules | None" = None) -> s
     return kind
 
 
+def classify_dead_drop_url(url: str, rules: "DiscoveryRules | None" = None) -> str | None:
+    """识别具体用户/仓库/对象的死信箱解析器 URL（MITRE T1481.001）。
+
+    命中返回平台/对象存储类型标识（``github-raw`` / ``github-gist`` / ``gitee-raw`` /
+    ``telegraph`` / ``pastebin-raw`` / ``aliyun-oss`` / ``tencent-cos`` / ``huawei-obs`` /
+    ``qiniu`` / ``upyun`` / ``aws-s3`` / ``cloudflare-r2``）；否则返回 ``None``。
+    严格拒绝裸仓库/主页、``/blob/`` HTML 预览页、README/LICENSE/docs 文档与常见开源 SDK 链接。
+    绝不抛。
+    """
+    safe = parse_http_url_safe(url)
+    if safe is None:
+        return None
+    _parsed, host, segments = safe
+    return _classify_dead_drop_parsed(host, segments, rules)
+
+
 class DiscoveryRules:
     """加载后的发现规则（host 家族 + 配置后缀 + 路径线索），规则缺失时回落内置兜底。"""
 
@@ -292,20 +346,15 @@ def classify_config_url(
 
     对象存储/CDN host → 入选；否则须配置后缀 + 配置路径双证。``reasons`` 记全部命中依据。
     """
-    if not isinstance(url, str) or not url:
+    safe = parse_http_url_safe(url)
+    if safe is None:
         return None
-    try:
-        parsed = urlsplit(url)
-    except ValueError:
-        return None
-    host = (parsed.hostname or "").lower()
-    if not host or parsed.scheme.lower() not in ("http", "https"):
-        return None
+    parsed, host, segments = safe
     path = parsed.path or ""
     low_path = path.lower()
 
     reasons: list[str] = []
-    dead_drop_kind = classify_dead_drop_url(url, rules)
+    dead_drop_kind = _classify_dead_drop_parsed(host, segments, rules)
     store_kind = _store_kind(host, rules.families)
     if store_kind:
         reasons.append("object-storage-host")
@@ -332,4 +381,9 @@ def classify_config_url(
     )
 
 
-__all__ = ["DiscoveryRules", "classify_config_url", "classify_dead_drop_url"]
+__all__ = [
+    "DiscoveryRules",
+    "classify_config_url",
+    "classify_dead_drop_url",
+    "parse_http_url_safe",
+]

@@ -17,7 +17,7 @@ import logging
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs
 
 from fxapk.analyzers._common import (
     BINARY_RESOURCE_SUFFIXES,
@@ -31,7 +31,7 @@ from fxapk.analyzers._common import (
     truncate,
 )
 from fxapk.analyzers.dns_bypass import _RESOLVER_MARKERS as _PUBLIC_DOH_DOMAINS
-from fxapk.config.discover import DiscoveryRules, classify_config_url
+from fxapk.config.discover import DiscoveryRules, classify_config_url, parse_http_url_safe
 from fxapk.config.models import RemoteConfigCandidate
 from fxapk.core import infra
 from fxapk.core.models import (
@@ -78,6 +78,9 @@ _MAX_TOTAL_RESOURCE_BYTES = 16 * 1024 * 1024
 _MAX_SO_BYTES = 16 * 1024 * 1024
 _MAX_TOTAL_SO_BYTES = 64 * 1024 * 1024
 _MAX_DOH_EVIDENCE = 8
+_MAX_CANDIDATES = 256
+_MAX_DOH_ITEMS = 256
+_MAX_DOH_QNAMES_PER_URL = 16
 
 _EXTRA_TEXT_SUFFIXES: tuple[str, ...] = (
     *TEXT_RESOURCE_SUFFIXES,
@@ -394,20 +397,14 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 if "dns:///" not in s:
                     continue
                 for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(s):
-                    qname = _normalize_query_domain(m.group(1))
-                    if qname and not _is_public_doh_host(qname):
-                        doh_state.txt_domains.add(qname)
-                        ev = Evidence(
-                            source="dex",
-                            location=f"dex-string[{idx}]",
-                            snippet=truncate(m.group(0), 200),
-                        )
-                        collector.add(
-                            qname,
-                            "ip" if parse_ipv4(qname) is not None else "domain",
-                            ev,
-                            is_private=host_is_private(qname),
-                        )
+                    self._record_txt_domain(
+                        m.group(1),
+                        ev_source="dex",
+                        location=f"dex-string[{idx}]",
+                        snippet=m.group(0),
+                        collector=collector,
+                        doh_state=doh_state,
+                    )
 
     def _scan_text_assets(
         self,
@@ -427,8 +424,12 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             return False
 
         scanned_count = 0
+        examined_any = False
         total_bytes = 0
-        decl_fn = getattr(ctx, "declared_size", None)
+        bounded_fn = getattr(ctx, "read_file_bounded", None)
+        decl_fn = getattr(ctx, "original_declared_size", None)
+        if not callable(decl_fn):
+            decl_fn = getattr(ctx, "declared_size", None)
         for path in paths:
             if scanned_count >= _MAX_RESOURCE_FILES or total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
                 logger.warning("[%s] 文本资源扫描达上限，剩余文件跳过", self.name)
@@ -444,27 +445,63 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             ):
                 continue
 
+            cap = min(_MAX_RESOURCE_BYTES, _MAX_TOTAL_RESOURCE_BYTES - total_bytes)
+            if cap <= 0:
+                break
+
             if callable(decl_fn):
                 try:
                     declared = decl_fn(path)
                 except Exception as exc:
                     logger.debug("[%s] 查询资源声明大小失败：%s (%s)", self.name, path, type(exc).__name__)
                     declared = None
-                if isinstance(declared, int) and declared > _MAX_RESOURCE_BYTES:
-                    continue
+                if declared is not None:
+                    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+                        scanned_count += 1
+                        continue
+                    if declared > _MAX_RESOURCE_BYTES or total_bytes + declared > _MAX_TOTAL_RESOURCE_BYTES:
+                        scanned_count += 1
+                        continue
 
-            try:
-                raw = ctx.read_file(path)
-            except Exception:
-                logger.exception("[%s] 读取文本资源失败：%s", self.name, path)
-                continue
-            if not isinstance(raw, (bytes, bytearray)) or not raw:
-                continue
-            if len(raw) > _MAX_RESOURCE_BYTES:
-                continue
-            total_bytes += len(raw)
             scanned_count += 1
-            text = bytes(raw).decode("utf-8", errors="replace")
+            raw_bytes: bytes | None = None
+            if callable(bounded_fn):
+                try:
+                    res = bounded_fn(path, cap)
+                except Exception:
+                    logger.exception("[%s] 有界读取文本资源失败：%s", self.name, path)
+                    total_bytes += cap
+                    continue
+                if isinstance(res, tuple) and len(res) == 2:
+                    raw, reason = res
+                    if reason == "actual_over_cap":
+                        total_bytes += cap
+                        continue
+                    if not isinstance(raw, (bytes, bytearray)):
+                        if reason == "declared_over_cap":
+                            total_bytes += cap
+                        continue
+                    raw_bytes = bytes(raw)
+                else:
+                    continue
+            else:
+                try:
+                    raw = ctx.read_file(path)
+                except Exception:
+                    logger.exception("[%s] 读取文本资源失败：%s", self.name, path)
+                    continue
+                if not isinstance(raw, (bytes, bytearray)):
+                    continue
+                raw_bytes = bytes(raw)
+
+            if not raw_bytes:
+                continue
+            if len(raw_bytes) > cap:
+                total_bytes += len(raw_bytes)
+                continue
+            total_bytes += len(raw_bytes)
+            examined_any = True
+            text = raw_bytes.decode("utf-8", errors="replace")
             self._scan_text_block(
                 text,
                 ev_source=source,
@@ -474,7 +511,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 collector=collector,
                 doh_state=doh_state,
             )
-        return scanned_count > 0
+        return examined_any
 
     def _scan_native(
         self,
@@ -560,7 +597,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             url = _strip_url_tail(match.group(0))
             if not url:
                 continue
-            if url not in candidates:
+            if url not in candidates and len(candidates) < _MAX_CANDIDATES:
                 cand = classify_config_url(url, location, rules)
                 if cand is not None:
                     candidates[url] = _CandidateHit(candidate=cand, evidence_source=ev_source)
@@ -572,6 +609,31 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 doh_state=doh_state,
             )
 
+    def _record_txt_domain(
+        self,
+        raw_domain: str,
+        *,
+        ev_source: str,
+        location: str,
+        snippet: str,
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+    ) -> None:
+        qname = _normalize_query_domain(raw_domain)
+        if not qname or _is_public_doh_host(qname):
+            return
+        if qname not in doh_state.txt_domains:
+            if len(doh_state.txt_domains) >= _MAX_DOH_ITEMS:
+                return
+            doh_state.txt_domains.add(qname)
+        ev = Evidence(source=ev_source, location=location, snippet=truncate(snippet, 200))
+        collector.add(
+            qname,
+            "ip" if parse_ipv4(qname) is not None else "domain",
+            ev,
+            is_private=host_is_private(qname),
+        )
+
     def _inspect_doh_url(
         self,
         url: str,
@@ -581,14 +643,11 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         collector: EndpointCollector,
         doh_state: _DohBootstrapState,
     ) -> None:
-        try:
-            parsed = urlsplit(url)
-        except ValueError:
+        safe = parse_http_url_safe(url)
+        if safe is None:
             return
-        if parsed.scheme.lower() not in ("http", "https"):
-            return
-        host = (parsed.hostname or "").strip().lower().rstrip(".")
-        if not host or not valid_url_host(host) or host == "localhost":
+        parsed, host, _segments = safe
+        if not valid_url_host(host) or host == "localhost":
             return
         low_path = (parsed.path or "").lower()
         has_dns_query_path = "/dns-query" in low_path
@@ -599,13 +658,20 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         qs = parse_qs(parsed.query, keep_blank_values=False)
         q_types = [v.strip().upper() for k, vs in qs.items() if k.lower() == "type" for v in vs]
         is_txt_query = any(v in ("TXT", "16") for v in q_types)
-        q_names = [
-            norm
-            for k, vs in qs.items()
-            if k.lower() == "name"
-            for v in vs
-            if (norm := _normalize_query_domain(v)) is not None
-        ]
+        q_names: list[str] = []
+        seen_qnames: set[str] = set()
+        for k, vs in qs.items():
+            if k.lower() != "name":
+                continue
+            for v in vs:
+                if len(q_names) >= _MAX_DOH_QNAMES_PER_URL:
+                    break
+                norm = _normalize_query_domain(v)
+                if norm is not None and norm not in seen_qnames:
+                    seen_qnames.add(norm)
+                    q_names.append(norm)
+            if len(q_names) >= _MAX_DOH_QNAMES_PER_URL:
+                break
 
         is_custom_doh = has_dns_query_path and not _is_public_doh_host(host)
         is_doh_txt = is_txt_query and bool(q_names)
@@ -614,7 +680,8 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
 
         ev = Evidence(source=ev_source, location=location, snippet=truncate(url, 200))
         if is_custom_doh:
-            doh_state.custom_doh_urls.add(url)
+            if url not in doh_state.custom_doh_urls and len(doh_state.custom_doh_urls) < _MAX_DOH_ITEMS:
+                doh_state.custom_doh_urls.add(url)
             doh_state.add_evidence(ev_source, location, url)
             is_clear = parsed.scheme.lower() == "http"
             host_ip = parse_ipv4(host)
@@ -629,18 +696,17 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             )
 
         if is_doh_txt:
-            doh_state.doh_txt_urls.setdefault(url, (ev_source, location))
+            if url not in doh_state.doh_txt_urls and len(doh_state.doh_txt_urls) < _MAX_DOH_ITEMS:
+                doh_state.doh_txt_urls[url] = (ev_source, location)
             doh_state.add_evidence(ev_source, location, url)
             for qname in q_names:
-                if _is_public_doh_host(qname):
-                    continue
-                doh_state.txt_domains.add(qname)
-                q_ip = parse_ipv4(qname)
-                collector.add(
+                self._record_txt_domain(
                     qname,
-                    "ip" if q_ip is not None else "domain",
-                    ev,
-                    is_private=host_is_private(qname),
+                    ev_source=ev_source,
+                    location=location,
+                    snippet=url,
+                    collector=collector,
+                    doh_state=doh_state,
                 )
 
     def _scan_dns_txt_api_in_text(
@@ -661,31 +727,27 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             doh_state.api_signals.add("resolveTxt")
             doh_state.add_evidence(ev_source, location, "resolveTxt")
             for m in _RESOLVE_TXT_DOMAIN_RE.finditer(text):
-                qname = _normalize_query_domain(m.group(1))
-                if qname and not _is_public_doh_host(qname):
-                    doh_state.txt_domains.add(qname)
-                    ev = Evidence(source=ev_source, location=location, snippet=truncate(m.group(0), 200))
-                    collector.add(
-                        qname,
-                        "ip" if parse_ipv4(qname) is not None else "domain",
-                        ev,
-                        is_private=host_is_private(qname),
-                    )
+                self._record_txt_domain(
+                    m.group(1),
+                    ev_source=ev_source,
+                    location=location,
+                    snippet=m.group(0),
+                    collector=collector,
+                    doh_state=doh_state,
+                )
 
         if check_dir_ctx_pair and "InitialDirContext" in text and _TXT_LITERAL_RE.search(text):
             doh_state.api_signals.add("InitialDirContext+TXT")
             doh_state.add_evidence(ev_source, location, 'InitialDirContext ["TXT"]')
             for m in _DIR_CTX_TXT_DOMAIN_RE.finditer(text):
-                qname = _normalize_query_domain(m.group(1))
-                if qname and not _is_public_doh_host(qname):
-                    doh_state.txt_domains.add(qname)
-                    ev = Evidence(source=ev_source, location=location, snippet=truncate(m.group(0), 200))
-                    collector.add(
-                        qname,
-                        "ip" if parse_ipv4(qname) is not None else "domain",
-                        ev,
-                        is_private=host_is_private(qname),
-                    )
+                self._record_txt_domain(
+                    m.group(1),
+                    ev_source=ev_source,
+                    location=location,
+                    snippet=m.group(0),
+                    collector=collector,
+                    doh_state=doh_state,
+                )
 
     # ------------------------------------------------------------------
     # Lead / Finding 构造

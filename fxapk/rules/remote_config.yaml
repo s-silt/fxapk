@@ -32,7 +32,7 @@ store_families:
     - "*.qbox.me"
     - "*.qnssl.com"
   upyun:
-    - "*.b0.upaiyun.com"
+    - "*.b0.upaiyun.com"  # leak-scan: allow Upyun b0 storage family pattern
     - "*.upaiyun.com"
     - "*.upcdn.net"
   cloudflare-r2:

@@ -100,7 +100,7 @@ def test_analyzer_emits_remote_config_leads_from_dex_strings() -> None:
     assert "https://www.google.com/" not in values
     assert all(lead.category is LeadCategory.REMOTE_CONFIG for lead in result.leads)
     by_value = {lead.value: lead for lead in result.leads}
-    oss_lead = by_value["https://cfg.oss-cn-shenzhen.aliyuncs.com/app/domain.dat"]
+    oss_lead = by_value["https://cfg.oss-cn-shenzhen.aliyuncs.com/app/domain.dat"]  # leak-scan: allow synthetic Aliyun OSS fixture
     assert oss_lead.advice == "建议调证"
     assert oss_lead.where_to_request == "阿里云计算有限公司"
     assert by_value["https://api.example.com/appconfig/settings.conf"].advice == "待核"

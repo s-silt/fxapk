@@ -6,16 +6,18 @@ import base64
 import gzip
 import json
 
+import time
+
 import pytest
 
 from fxapk.analyzers.endpoints import EndpointsAnalyzer
 from fxapk.analyzers.js_bundle import JsBundleAnalyzer
 from fxapk.analyzers.remote_config import RemoteConfigAnalyzer
-from fxapk.analyzers.uniapp import UniAppAnalyzer
+from fxapk.analyzers.uniapp import MAX_APPIDS, UniAppAnalyzer
 from fxapk.config.decode import decode_config_blob
-from fxapk.config.discover import classify_dead_drop_url
+from fxapk.config.discover import DiscoveryRules, classify_config_url, classify_dead_drop_url
 from fxapk.config.fetch import FetchResult
-from fxapk.core import infra, pipeline
+from fxapk.core import infra, leakscan, pipeline
 from fxapk.core.models import (
     ADVICE_INVESTIGATE,
     ADVICE_REVIEW,
@@ -65,22 +67,23 @@ class _TrackingApkCtx(FakeContext):
         ("https://gitee.com/cfg-user/boot-repo/raw/master/api/nodes.json", "gitee-raw"),
         ("https://telegra.ph/App-Nodes-04-15", "telegraph"),
         ("https://pastebin.com/raw/AbCd1234", "pastebin-raw"),
-        ("https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/v1/nodes.dat", "aliyun-oss"),
-        ("https://oss-cn-beijing.aliyuncs.com/cfg-bkt/v1/nodes.dat", "aliyun-oss"),
-        ("https://cfg-1250000001.cos.ap-guangzhou.myqcloud.com/boot.bin", "tencent-cos"),
-        ("https://cos.ap-shanghai.myqcloud.com/cfg-1250000001/boot.bin", "tencent-cos"),
-        ("https://cfg-bkt.obs.cn-north-4.myhuaweicloud.com/app/c2.json", "huawei-obs"),
-        ("https://obs.cn-north-4.myhuaweicloud.com/cfg-bkt/app/c2.json", "huawei-obs"),
-        ("https://static-cdn.qiniucdn.com/cfg/pool.txt", "qiniu"),
-        ("https://assets.b0.upaiyun.com/cfg/pool.json", "upyun"),
-        ("https://cfg-bkt.s3.us-east-1.amazonaws.com/c2/routes.json", "aws-s3"),
-        ("https://s3.us-east-1.amazonaws.com/cfg-bkt/c2/routes.json", "aws-s3"),
+        ("https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/v1/nodes.dat", "aliyun-oss"),  # leak-scan: allow synthetic Aliyun OSS fixture
+        ("https://oss-cfg.oss-cn-hangzhou.aliyuncs.com/nodes.dat", "aliyun-oss"),  # leak-scan: allow synthetic Aliyun OSS fixture
+        ("https://oss-cn-beijing.aliyuncs.com/cfg-bkt/v1/nodes.dat", "aliyun-oss"),  # leak-scan: allow synthetic Aliyun OSS fixture
+        ("https://cfg-1250000001.cos.ap-guangzhou.myqcloud.com/boot.bin", "tencent-cos"),  # leak-scan: allow synthetic Tencent COS fixture
+        ("https://cos.ap-shanghai.myqcloud.com/cfg-1250000001/boot.bin", "tencent-cos"),  # leak-scan: allow synthetic Tencent COS fixture
+        ("https://cfg-bkt.obs.cn-north-4.myhuaweicloud.com/app/c2.json", "huawei-obs"),  # leak-scan: allow synthetic Huawei OBS fixture
+        ("https://obs.cn-north-4.myhuaweicloud.com/cfg-bkt/app/c2.json", "huawei-obs"),  # leak-scan: allow synthetic Huawei OBS fixture
+        ("https://static-cdn.qiniucdn.com/cfg/pool.txt", "qiniu"),  # leak-scan: allow synthetic Qiniu CDN fixture
+        ("https://assets.b0.upaiyun.com/cfg/pool.json", "upyun"),  # leak-scan: allow synthetic Upyun CDN fixture
+        ("https://cfg-bkt.s3.us-east-1.amazonaws.com/c2/routes.json", "aws-s3"),  # leak-scan: allow synthetic AWS S3 fixture
+        ("https://s3.us-east-1.amazonaws.com/cfg-bkt/c2/routes.json", "aws-s3"),  # leak-scan: allow synthetic AWS S3 fixture
         (
-            "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/cfg-bkt/nodes.dat",
+            "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/cfg-bkt/nodes.dat",  # leak-scan: allow synthetic Cloudflare R2 fixture
             "cloudflare-r2",
         ),
         (
-            "https://cfg-bkt.0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/nodes.dat",
+            "https://cfg-bkt.0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/nodes.dat",  # leak-scan: allow synthetic Cloudflare R2 fixture
             "cloudflare-r2",
         ),
         ("https://pub-0123456789abcdef.r2.dev/v1/nodes.json", "cloudflare-r2"),
@@ -114,10 +117,19 @@ def test_classify_dead_drop_url_accepts_specific_dead_drop_objects(
         "https://pastebin.com/",
         "https://pastebin.com/AbCd1234",
         "https://pastebin.com/raw/",
-        "https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/",
-        "https://oss-cn-beijing.aliyuncs.com/cfg-bkt",
-        "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/cfg-bkt",
-        "https://www.upaiyun.com/products/file-storage",
+        "https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/",  # leak-scan: allow synthetic Aliyun OSS fixture
+        "https://oss-cn-beijing.aliyuncs.com/cfg-bkt",  # leak-scan: allow synthetic Aliyun OSS fixture
+        "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/cfg-bkt",  # leak-scan: allow synthetic Cloudflare R2 fixture
+        "https://www.upaiyun.com/products/file-storage",  # leak-scan: allow synthetic Upyun CDN fixture
+        "https://user:pass@telegra.ph/App-Nodes-04-15",
+        "https://@gitee.com/cfg-user/boot-repo/raw/master/nodes.json",
+        "https://telegra.ph:99999/App-Nodes-04-15",
+        "https://oss-.aliyuncs.com/cfg-bkt/nodes.dat",  # leak-scan: allow malformed OSS label test
+        "https://telegra.ph/%2e%2e",
+        "https://gitee.com/cfg-user/boot-repo/raw/master/%2e%2e/nodes.json",
+        "https://telegra.ph/App%2fNodes-04-15",
+        "https://telegra.ph/App-Nodes\x1b[31m",
+        "https://telegra.ph/" + ("a" * 4100),
     ],
 )
 def test_classify_dead_drop_url_rejects_homepages_viewers_docs_and_bare_buckets(url: str) -> None:
@@ -169,9 +181,9 @@ def test_bare_telegraph_and_pastebin_domains_are_known_infra_skip() -> None:
 
 def test_remote_config_multi_source_apk_and_domestic_subpoena_letters() -> None:
     gitee_url = "https://gitee.com/cfg-user/boot-repo/raw/master/nodes.json?v=2"
-    oss_url = "https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/app/pool.dat?sig=1"
-    cos_url = "https://cfg-1250000001.cos.ap-guangzhou.myqcloud.com/cfg/routes.bin"
-    obs_url = "https://cfg-bkt.obs.cn-north-4.myhuaweicloud.com/init/c2.json"
+    oss_url = "https://cfg-bkt.oss-cn-hangzhou.aliyuncs.com/app/pool.dat?sig=1"  # leak-scan: allow synthetic Aliyun OSS fixture
+    cos_url = "https://cfg-1250000001.cos.ap-guangzhou.myqcloud.com/cfg/routes.bin"  # leak-scan: allow synthetic Tencent COS fixture
+    obs_url = "https://cfg-bkt.obs.cn-north-4.myhuaweicloud.com/init/c2.json"  # leak-scan: allow synthetic Huawei OBS fixture
     gh_url = "https://raw.githubusercontent.com/cfg-user/boot-repo/main/nodes.txt"
     tg_url = "https://telegra.ph/App-Nodes-04-15"
     pb_url = "https://pastebin.com/raw/AbCd1234"
@@ -358,7 +370,10 @@ def test_decode_config_blob_peels_aes_ciphertext_inside_telegraph_html() -> None
     enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
     ct = enc.update(plain + bytes([pad]) * pad) + enc.finalize()
     b64_ct = base64.b64encode(ct).decode("ascii")
-    html = f"<!DOCTYPE html><html><body><article><p>{b64_ct}</p></article></body></html>".encode("utf-8")
+    html = (
+        f"<!DOCTYPE html><html><body><article><p>ConnectionFailed AndroidDeveloper</p>"
+        f"<p>{b64_ct}</p></article></body></html>"
+    ).encode("utf-8")
     recipe = CryptoRecipe(
         algo="AES",
         mode="CBC",
@@ -479,7 +494,7 @@ def test_plain_public_doh_url_without_txt_does_not_trigger_dead_drop_finding() -
 
 def test_uniappx_dex_only_extraction_with_zero_extra_zip_reads_and_dcloud_letter() -> None:
     space_id = "mp-12345678-1234-1234-1234-1234567890ab"
-    bsp_url = f"https://fc-{space_id}.next.bspapp.com/http/bootstrap"
+    bsp_url = f"https://fc-{space_id}.next.bspapp.com/http/bootstrap"  # leak-scan: allow synthetic uniCloud bspapp fixture
     biz_url = "https://api.uniappx.example.test/v2/config?ch=1"
     ctx = _TrackingApkCtx(
         files={
@@ -512,7 +527,7 @@ def test_uniappx_dex_only_extraction_with_zero_extra_zip_reads_and_dcloud_letter
     assert ("uniCloud", space_id) in providers
     assert ("uts.sdk.modules", "DCloudUniPayment") in providers
     assert ("uts.sdk.modules", "customWallet") in providers
-    assert ("uniCloud.endpoint", f"fc-{space_id}.next.bspapp.com") in providers
+    assert ("uniCloud.endpoint", f"fc-{space_id}.next.bspapp.com") in providers  # leak-scan: allow synthetic uniCloud bspapp fixture
 
     urls = {ep.value for ep in result.endpoints if ep.kind == "url"}
     assert bsp_url in urls
@@ -561,3 +576,216 @@ def test_uniappx_records_dex_strings_truncated_without_opening_zip(
     assert result.meta.get("dex_strings_truncated") is True
     assert "uniapp_detected" not in result.meta
     assert ctx.opened == []
+
+
+# ---------------------------------------------------------------------------
+# 7. 红队审计回归用例（Findings #1-#6）
+# ---------------------------------------------------------------------------
+
+
+def test_leakscan_does_not_wildcard_allow_multi_tenant_cloud_buckets() -> None:
+    for tenant_host in (
+        "real-tenant.oss-cn-hangzhou.aliyuncs.com",  # leak-scan: allow negative leakscan assertion
+        "real-tenant.cos.ap-guangzhou.myqcloud.com",  # leak-scan: allow negative leakscan assertion
+        "real-tenant.obs.cn-north-4.myhuaweicloud.com",  # leak-scan: allow negative leakscan assertion
+        "real-tenant.s3.us-east-1.amazonaws.com",  # leak-scan: allow negative leakscan assertion
+        "acct1234.r2.cloudflarestorage.com",  # leak-scan: allow negative leakscan assertion
+        "fc-tenant.next.bspapp.com",  # leak-scan: allow negative leakscan assertion
+    ):
+        assert leakscan._domain_allowed(tenant_host) is False
+
+
+def test_oss_prefix_virtual_hosted_bucket_emits_dead_drop_and_investigate_advice() -> None:
+    url = "https://oss-cfg.oss-cn-hangzhou.aliyuncs.com/nodes.dat"  # leak-scan: allow synthetic Aliyun OSS fixture
+    cand = classify_config_url(url, "dex-string[0]", DiscoveryRules.load())
+    assert cand is not None
+    assert cand.store_kind == "aliyun-oss"
+    assert "dead-drop-url" in cand.reasons
+
+    res = RemoteConfigAnalyzer().analyze(FakeContext(dex_strings=[url]))
+    lead = next(ld for ld in res.leads if ld.value == url)
+    assert lead.advice == ADVICE_INVESTIGATE
+    assert lead.where_to_request == "阿里云计算有限公司"
+
+
+def test_doh_url_hygiene_and_param_caps_block_abuse() -> None:
+    # 1) 5000-param DoH URL (>4096 chars) is rejected cleanly without DoS
+    huge_params = "&".join(f"name=d{i}.example.test" for i in range(5000))
+    huge_doh = f"https://cloudflare-dns.com/dns-query?type=TXT&{huge_params}"
+    # 2) Valid <=4096-byte DoH URL with 40 distinct name= params is capped at 16 q_names
+    many_params = "&".join(f"name=q{i}.example.test" for i in range(40))
+    capped_doh = f"https://cloudflare-dns.com/dns-query?type=TXT&{many_params}"
+    # 3) Userinfo / traversal / invalid port DoH URLs are rejected
+    bad_doh_urls = [
+        "https://user:pass@doh.c2.example.test/dns-query",
+        "https://doh.c2.example.test:99999/dns-query",
+        "https://doh.c2.example.test/%2e%2e/dns-query",
+    ]
+    t0 = time.monotonic()
+    res = RemoteConfigAnalyzer().analyze(
+        FakeContext(dex_strings=[huge_doh, capped_doh, *bad_doh_urls])
+    )
+    assert time.monotonic() - t0 < 2.0
+    ep_domains = {ep.value for ep in res.endpoints if ep.kind == "domain"}
+    assert "doh.c2.example.test" not in ep_domains
+    q_domains = {d for d in ep_domains if d.startswith("q") and d.endswith(".example.test")}
+    assert len(q_domains) == 16
+    assert not any(d.startswith("d") and d.endswith(".example.test") for d in ep_domains)
+
+
+def test_html_peeling_resists_br_bomb_malformed_lt_unclosed_header_a_and_large_page() -> None:
+    # 1) <br> bomb finishes quickly and stays bounded
+    br_bomb = (
+        "<!DOCTYPE html><html><body><article><p>a"
+        + ("<br>" * 150_000)
+        + "</p></article></body></html>"
+    ).encode("utf-8")
+    t0 = time.monotonic()
+    r_br = decode_config_blob(br_bomb)
+    assert time.monotonic() - t0 < 3.0
+    assert r_br.decoded is False
+    assert r_br.rejection_reason == "budget_exhausted"
+
+    # 2) 5 MiB malformed '<' flood stops early via chunked event cap
+    lt_flood = b"<!DOCTYPE html>" + (b"<" * (5 * 1024 * 1024 - 15))
+    t1 = time.monotonic()
+    r_lt = decode_config_blob(lt_flood)
+    assert time.monotonic() - t1 < 3.0
+    assert r_lt.decoded is False
+    assert r_lt.rejection_reason == "budget_exhausted"
+
+    # 3) Unclosed chrome <a> inside <header> does not poison <article>
+    unclosed_hdr = (
+        '<!DOCTYPE html><html><body><header><a href="https://telegra.ph/nav">Nav</header>'
+        "<article><p>Mirror https://after-header.example.test/api</p></article></body></html>"
+    ).encode("utf-8")
+    r_hdr = decode_config_blob(unclosed_hdr)
+    assert r_hdr.decoded is True
+    assert r_hdr.domains == ("after-header.example.test",)
+
+    # 4) Valid 4.8 MiB HTML page peels without hitting _transport_shape budget_exhausted
+    inner_b64 = base64.b64encode(json.dumps({"domains": ["large-page.example.test"]}).encode()).decode()
+    padding = "<!-- " + ("p" * (4_800_000 - 200)) + " -->"
+    large_html = (
+        f"<!DOCTYPE html><html><body>{padding}<article><p>{inner_b64}</p></article></body></html>"
+    ).encode("utf-8")
+    assert 4_700_000 < len(large_html) < 5 * 1024 * 1024
+    r_large = decode_config_blob(large_html)
+    assert r_large.decoded is True
+    assert r_large.decode_chain == ("html-peel", "base64", "json")
+    assert r_large.domains == ("large-page.example.test",)
+
+    # 5) Benign b64/hex token in same <article> does not hide plaintext C2 endpoint
+    mixed_html = (
+        "<!DOCTYPE html><html><body><article>"
+        "<p>Build MTIzNDU2Nzg5MDEy rev 3132333435363738</p>"
+        "<p>Endpoint https://not-hidden.example.test/v1</p>"
+        "</article></body></html>"
+    ).encode("utf-8")
+    r_mixed = decode_config_blob(mixed_html)
+    assert r_mixed.decoded is True
+    assert r_mixed.domains == ("not-hidden.example.test",)
+
+
+def test_remote_config_text_assets_uses_read_file_bounded_and_charges_spoofed_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fxapk.analyzers.remote_config as rc_mod
+
+    monkeypatch.setattr(rc_mod, "_MAX_RESOURCE_BYTES", 64)
+    monkeypatch.setattr(rc_mod, "_MAX_TOTAL_RESOURCE_BYTES", 128)
+
+    class _BoundedSpoofCtx:
+        platform = "android"
+
+        def __init__(self) -> None:
+            self.bounded_calls: list[tuple[str, int]] = []
+            self.unbounded_calls: list[str] = []
+
+        def list_files(self) -> list[str]:
+            return [
+                "assets/a_bool_decl.json",
+                "assets/b_spoof1.json",
+                "assets/c_spoof2.json",
+                "assets/d_after_budget.json",
+            ]
+
+        def declared_size(self, path: str) -> object:
+            if path.endswith("a_bool_decl.json"):
+                return True  # bool must be rejected
+            return 10  # spoofed small declaration
+
+        def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+            self.bounded_calls.append((path, max_bytes))
+            if "spoof" in path:
+                return None, "actual_over_cap"
+            return b'{"url":"https://telegra.ph/Should-Not-Read"}', None
+
+        def read_file(self, path: str) -> bytes | None:
+            self.unbounded_calls.append(path)
+            return b""
+
+    ctx = _BoundedSpoofCtx()
+    res = RemoteConfigAnalyzer().analyze(ctx)  # type: ignore[arg-type]
+    assert res.error is None
+    assert ctx.unbounded_calls == [], "必须优先使用 read_file_bounded 而非无界 read_file"
+    # bool declared_size skipped; two actual_over_cap reads charge 64+64=128 exhausting budget before d_after_budget
+    assert [p for p, _ in ctx.bounded_calls] == ["assets/b_spoof1.json", "assets/c_spoof2.json"]
+    assert all(ld.value != "https://telegra.ph/Should-Not-Read" for ld in res.leads)
+
+
+def test_uniappx_boundary_guards_and_classic_no_duplicate_lead_and_lead_cap() -> None:
+    # 1) Normal classes containing 'outputs.sdk.' / 'layouts.sdk.' must NOT false-positive
+    non_uniapp_ctx = _TrackingApkCtx(
+        dex_strings=[
+            "com.normal.app.outputs.sdk.Manager",
+            "com.example.layouts.sdk.Helper",
+            "Lcom/normal/app/outputs/sdk/Manager;",
+            "__UNI__1A2B3C4D",
+            "https://normal-biz.example.test/api",
+        ]
+    )
+    non_res = UniAppAnalyzer().analyze(non_uniapp_ctx)
+    assert non_res.meta["uniapp_appids"] == []
+    assert non_res.meta["uniapp_providers"] == []
+    assert non_res.leads == []
+    assert non_res.endpoints == []
+
+    # 2) Classic UniApp APK with assets/apps/__UNI__*/www/ must NOT emit duplicate DCloud leads from DEX
+    class _ClassicBoundedCtx(_TrackingApkCtx):
+        def original_declared_size(self, path: str) -> int | None:
+            raw = self._files.get(path)
+            return len(raw) if raw is not None else None
+
+        def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+            raw = self._files.get(path)
+            if raw is None:
+                return None, "missing"
+            if len(raw) > max_bytes:
+                return None, "actual_over_cap"
+            return raw, None
+
+    classic_ctx = _ClassicBoundedCtx(
+        files={
+            "assets/apps/__UNI__11223344/www/manifest.json": json.dumps(
+                {"id": "__UNI__11223344", "name": "demo"}
+            ).encode("utf-8"),
+        },
+        dex_strings=[
+            "Lio/dcloud/uniapp/framework/UniApp;",
+            "__UNI__11223344",
+        ],
+    )
+    classic_res = UniAppAnalyzer().analyze(classic_ctx)
+    assert classic_res.leads == []
+    assert any(a["appid"] == "__UNI__11223344" for a in classic_res.meta["uniapp_appids"])
+
+    # 3) uni-app x DEX with > MAX_APPIDS AppIDs strictly caps BOTH uniapp_appids and result.leads
+    many_appids = [f"__UNI__{i:08X}" for i in range(MAX_APPIDS + 6)]
+    cap_ctx = _TrackingApkCtx(
+        dex_strings=["Lio/dcloud/uniapp/App;", *many_appids],
+    )
+    cap_res = UniAppAnalyzer().analyze(cap_ctx)
+    assert len(cap_res.meta["uniapp_appids"]) == MAX_APPIDS
+    assert len(cap_res.leads) == MAX_APPIDS
+    assert cap_res.meta["uniapp_coverage"]["items_omitted"] == 6
