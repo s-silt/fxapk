@@ -2172,3 +2172,120 @@ def test_r10_classify_helper_skips_non_helper_signatures_deterministically(monke
     assert {r.value for r in recs} == {u1, u2}
     assert stats["budget_exhausted"] is False
 
+
+def test_r12_sget_alias_taint_escaped_invalidation_and_budget() -> None:
+    """R12: permanent sget alias taint, live/escaped cross-class invalidation, strict decode purity, O(1) drain."""
+    key = 0x5A
+    url_a, url_b, url_c = "https://a.example.test/ok", "https://b.example.test/ok", "https://c.example.test/ok"
+    enc_a = _xor_bytes(url_a.encode("utf-8"), bytes([key]))
+    enc_b = _xor_bytes(url_b.encode("utf-8"), bytes([key]))
+    enc_c = _xor_bytes(url_c.encode("utf-8"), bytes([key]))
+
+    def _loop_words(fid: int, enc_len: int) -> list[int]:
+        rw = [*_op_const16(1, enc_len), _op_const4(2, 0)]
+        lp = len(rw)
+        rw.extend([0x0062, fid & 0xFFFF, *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        rw.extend([*_op_if_lt(2, 1, lp - len(rw)), 0x000E])
+        return rw
+
+    # (a) & (b) Two-class cross-<clinit> alias taint and live/escaped sget invalidation
+    def _run_two_class(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        c1, c2 = "Lcom/example/obf/R12C1;", "Lcom/example/obf/R12C2;"
+        evil, b64 = "Lcom/example/obf/Evil;", "Landroid/util/Base64;"
+        b.add_type("[B")
+        b.add_type("I")
+        b.add_method_ref(evil, "touch", (), "V")
+        b.add_method_ref(b64, "decode", ("[B", "I"), "[B")
+        s1 = _ClassSpec(desc=c1, static_fields=[("A", "[B", 0x0009, None)], methods=[_MethodSpec(c1, "<clinit>", (), "V", 0x10008, 4, 0, 0), _MethodSpec(c1, "run", (), "V", 0x0009, 5, 0, 0)])
+        s2 = _ClassSpec(desc=c2, static_fields=[("B", "[B", 0x0009, None)], methods=[_MethodSpec(c2, "<clinit>", (), "V", 0x10008, 4, 0, 2), _MethodSpec(c2, "run", (), "V", 0x0009, 5, 0, 0)])
+        b.add_class(s1)
+        b.add_class(s2)
+        _, ti, _, fi, mi = b.finalize_indices()
+        fa, fb = fi[(c1, "A", "[B")], fi[(c2, "B", "[B")]
+        m_touch = mi[(evil, "touch", (), "V")]
+        m_b64 = mi[(b64, "decode", ("[B", "I"), "[B")]
+        cw1 = [*_op_const16(1, len(enc_a)), *_op_new_array(0, 1, ti["[B"])]
+        fp1 = len(cw1)
+        cw1.extend([*_op_fill_array_data(0, 0), 0x0069, fa & 0xFFFF, 0x000E])
+        _append_fill_payload(cw1, fp1, 0, enc_a)
+        s1.methods[0].words = cw1
+        if mode == "repub_mut":
+            cw2 = [
+                0x0062, fa & 0xFFFF, *_op_const16(2, 8), *_op_const16(3, enc_b[8]), *_op_aput_byte(3, 0, 2),
+                0x0162, fa & 0xFFFF, *_op_const16(3, enc_c[8]), *_op_aput_byte(3, 1, 2),
+                0x0069, fb & 0xFFFF, 0x000E,
+            ]
+        elif mode == "impure_then_mut":
+            cw2 = [0x0062, fa & 0xFFFF, *_op_invoke_static(m_touch, []), *_op_const16(2, 8), *_op_const16(3, enc_b[8]), *_op_aput_byte(3, 0, 2), 0x000E]
+        elif mode == "join_then_mut":
+            cw2 = [0x0062, fa & 0xFFFF, _op_const4(2, 0), *_op_if_eqz(2, 3), 0x0000, *_op_const16(2, 8), *_op_const16(3, enc_b[8]), *_op_aput_byte(3, 0, 2), 0x000E]
+        elif mode == "pure_b64_then_mut":
+            cw2 = [0x0062, fa & 0xFFFF, _op_const4(2, 0), *_op_invoke_static(m_b64, [0, 2]), *_op_const16(2, 8), *_op_const16(3, enc_b[8]), *_op_aput_byte(3, 0, 2), 0x000E]
+        else:  # overwritten_before_impure
+            cw2 = [0x0062, fa & 0xFFFF, 0x0121, _op_const4(0, 0), *_op_invoke_static(m_touch, []), 0x000E]
+        s2.methods[0].words = cw2
+        s1.methods[1].words = _loop_words(fa, len(enc_a))
+        s2.methods[1].words = _loop_words(fb, len(enc_a))
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run_two_class("repub_mut") == set()
+    assert _run_two_class("impure_then_mut") == set()
+    assert _run_two_class("join_then_mut") == set()
+    assert _run_two_class("pure_b64_then_mut") == set()
+    assert _run_two_class("overwritten_before_impure") == {url_a}
+
+    # (c) Strengthened b64_dst purity assertion + post-sput Base64$Decoder.decode([B[B)I invalidation
+    assert dex_string_deobf._is_pure_stdlib_call(("Ljava/util/Base64$Decoder;", "decode", ("[B", "[B"), "I"), allow_str_init=True) is False
+    assert dex_string_deobf._is_pure_stdlib_call(("Ljava/util/Base64$Decoder;", "decode", ("[B",), "[B"), allow_str_init=True) is True
+    bc = _MiniDexBuilder()
+    cls_c, jd = "Lcom/example/obf/R12B64;", "Ljava/util/Base64$Decoder;"
+    bc.add_type("[B")
+    bc.add_method_ref(jd, "decode", ("[B", "[B"), "I")
+    sc = _ClassSpec(desc=cls_c, static_fields=[("KEY", "[B", 0x0009, None)], methods=[_MethodSpec(cls_c, "<clinit>", (), "V", 0x10008, 6, 0, 3), _MethodSpec(cls_c, "run", (), "V", 0x0009, 5, 0, 0)])
+    bc.add_class(sc)
+    _, tc, _, fc, mc = bc.finalize_indices()
+    fk = fc[(cls_c, "KEY", "[B")]
+    m_jd = mc[(jd, "decode", ("[B", "[B"), "I")]
+    cwc = [*_op_const16(1, len(enc_a)), *_op_new_array(0, 1, tc["[B"])]
+    fpc = len(cwc)
+    cwc.extend([*_op_fill_array_data(0, 0), 0x0069, fk & 0xFFFF, _op_const4(3, 0), _op_const4(4, 0), _op_const4(5, 0), 0x306E, m_jd & 0xFFFF, 0x0345, 0x000E])
+    _append_fill_payload(cwc, fpc, 0, enc_a)
+    sc.methods[0].words = cwc
+    sc.methods[1].words = _loop_words(fk, len(enc_a))
+    assert {r.value for r in deobfuscate_dex_bytes(bc.build())[0]} == set()
+
+    # (d) O(1) amortized sget_live drain: 50 methods x (32 sget-object + 32 unknown calls) + final URL recovery
+    url_perf = "https://perf.example.test/ok"
+    enc_p = _xor_bytes(url_perf.encode("utf-8"), bytes([key]))
+    bp = _MiniDexBuilder()
+    cls_p, evil_p = "Lcom/example/obf/R12Perf;", "Lcom/example/obf/Evil;"
+    bp.add_type("[B")
+    bp.add_method_ref(evil_p, "touch", (), "V")
+    sfs = [(f"F{i:02d}", "[B", 0x0009, bytes([i, 1, 2, 3])) for i in range(32)]
+    pmethods = [_MethodSpec(cls_p, f"m{i:02d}", (), "V", 0x0009, 32, 0, 0) for i in range(50)]
+    pmethods.append(_MethodSpec(cls_p, "recover", (), "V", 0x0009, 5, 0, 0))
+    sp = _ClassSpec(desc=cls_p, static_fields=sfs, methods=pmethods)
+    bp.add_class(sp)
+    _, tp, _, fp_map, mp = bp.finalize_indices()
+    m_ev = mp[(evil_p, "touch", (), "V")]
+    body: list[int] = []
+    for i in range(32):
+        body.extend([0x62 | (i << 8), fp_map[(cls_p, f"F{i:02d}", "[B")] & 0xFFFF])
+    for _ in range(32):
+        body.extend(_op_invoke_static(m_ev, []))
+    body.append(0x000E)
+    for i in range(50):
+        sp.methods[i].words = body
+    rw = [*_op_const16(1, len(enc_p)), *_op_new_array(0, 1, tp["[B"])]
+    fpp = len(rw)
+    rw.extend([*_op_fill_array_data(0, 0), _op_const4(2, 0)])
+    lp = len(rw)
+    rw.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+    rw.extend([*_op_if_lt(2, 1, lp - len(rw)), 0x000E])
+    _append_fill_payload(rw, fpp, 0, enc_p)
+    sp.methods[50].words = rw
+    recs, stats = deobfuscate_dex_bytes(bp.build(), budget=DeobfBudget(max_wall_sec=0.25))
+    assert stats["budget_exhausted"] is False
+    assert {r.value for r in recs} == {url_perf}
+

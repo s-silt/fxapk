@@ -500,6 +500,8 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
     hdr_arrs: dict[int, list[Any]] = {}
     sf_cache: dict[int, bytearray] = {}
     oid_to_sf: dict[int, set[int]] = {}
+    sget_live: set[int] = set()
+    esc_sget: set[int] = set()
     sf_bytes_all_tainted = False
     unk_mut: list[int] = []
     lcands: list[tuple[_LoopCand, ...]] = []
@@ -531,6 +533,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         dirty.add(oid) if dirty_add else None
         if mode == 2:
             killed_arr.discard(oid)
+            sget_live.discard(oid)
             for fid in oid_to_sf.get(oid, ()):
                 sf_tainted.add(fid)
                 sf_cache.pop(fid, None) if sf_cache.get(fid) is obj else None
@@ -539,12 +542,15 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
 
     def _drop_clinit_enc(obj: Any) -> None:
         if clinit and isinstance(obj, (bytearray, list)):
-            for fid in list(oid_to_sf.get(id(obj), ())):
-                _, _ = sfields.pop(fid, None), sf_tainted.add(fid)
-                if clinit_fids is not None:
-                    clinit_fids.discard(fid)
-                sf_cache.pop(fid, None) if sf_cache.get(fid) is obj else None
-            oid_to_sf.pop(id(obj), None)
+            oid = id(obj)
+            if oid in oid_to_sf:
+                dirty.add(oid)
+                for fid in list(oid_to_sf[oid]):
+                    _, _ = sfields.pop(fid, None), sf_tainted.add(fid)
+                    if clinit_fids is not None:
+                        clinit_fids.discard(fid)
+                    sf_cache.pop(fid, None) if sf_cache.get(fid) is obj else None
+                oid_to_sf[oid].clear()
 
     def _rec_unk(at_pc: int) -> None:
         if not unk_mut or unk_mut[-1] != at_pc:
@@ -555,9 +561,17 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         _rec_unk(at_pc)
         sf_bytes_all_tainted = True
         xw.clear()
+        if clinit and (sget_live or esc_sget):
+            live_sget = ({id(rv) for rv in regs.values() if isinstance(rv, (bytearray, list))} | killed_arr) & sget_live
+            for oid in list(live_sget | esc_sget):
+                _drop_clinit_enc(pin.get(oid))
+            esc_sget.clear()
         for ba in list(sf_cache.values()):
             _mark(ba, 2, True, at_pc)
         sf_cache.clear()
+        for oid in list(sget_live):
+            _mark(pin.get(oid), 2, True, at_pc)
+        sget_live.clear()
         for oid in list(killed_arr):
             _mark(pin.get(oid), 2, True, at_pc)
         if clinit and clinit_fids:
@@ -572,6 +586,8 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 sf_cache.pop(fid, None)
 
     def _reset_flow() -> None:
+        if clinit and sget_live:
+            esc_sget.update(id(rv) for rv in regs.values() if isinstance(rv, (bytearray, list)) and id(rv) in oid_to_sf)
         _, _, _, _ = regs.clear(), xregs.clear(), kdeps.clear(), xw.clear()
         killed_arr.clear()
         _flush_sf(aw)
@@ -591,6 +607,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         pin[id(ba)] = ba
         sf_cache[fid] = ba
         oid_to_sf.setdefault(id(ba), set()).add(fid)
+        sget_live.add(id(ba))
         return ba
 
     def _add_conf(snap: bytes | tuple[int, ...], ks: bytes | int, wd: int, coff: int) -> None:
@@ -612,6 +629,8 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         elif (kill := hdr_w.get(pc)) is not None:
             hdr_arrs[pc] = [rv for rv in regs.values() if isinstance(rv, (bytearray, list))]
             pz[pc] = {k for k, rv in regs.items() if type(rv) is int and rv == 0}
+            if clinit and sget_live:
+                esc_sget.update(id(rv) for rk in kill if isinstance(rv := regs.get(rk), (bytearray, list)) and id(rv) in oid_to_sf)
             _drop(kill, track_alias=True)
             pending = None
         op, nxt, in_loop = (-1 if (w0 := words[pc]) in _PAY else (w0 & 0xFF)), None, ((mi_l := bisect_right(m_starts, pc) - 1) >= 0 and pc <= merged[mi_l][1])
@@ -696,7 +715,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             if (old_ba := sf_cache.pop(fid, None)) is not None:
                 oid_to_sf.get(id(old_ba), set()).discard(fid)
             if clinit:
-                if pc < clinit_lin_end and op == 0x69 and isinstance(val, bytearray) and val and id(val) not in dirty and not oid_to_sf.get(id(val)):
+                if pc < clinit_lin_end and op == 0x69 and isinstance(val, bytearray) and val and id(val) not in dirty and id(val) not in oid_to_sf:
                     sfields[fid] = bytes(val)
                     clinit_fids.add(fid) if clinit_fids is not None else None
                 elif pc < clinit_lin_end and ((op == 0x69 and isinstance(val, (bytes, str)) and val) or (op in (0x67, 0x6A) and type(val) is int)):
@@ -762,7 +781,10 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             for ar in aregs:
                 if ar not in keep_ar:
                     av = regs.get(ar)
-                    _drop_clinit_enc(av) if not is_pure_std else None
+                    if not is_pure_std:
+                        _drop_clinit_enc(av)
+                    elif clinit and isinstance(av, (bytearray, list)) and id(av) in oid_to_sf:
+                        esc_sget.add(id(av))
                     _mark(av, 2, True, pc)
         elif op >= 0:
             if dead := set(_def_regs(words, pc)):
