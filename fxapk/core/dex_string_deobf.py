@@ -193,39 +193,94 @@ def _is_pure_stdlib_call(mi: tuple[str, str, tuple[str, ...], str] | None, *, al
         return True
     return mi[0] in _PURE_B64 and mi[1] == "decode"
 
-def _classify_helper(v: _DexView, ioff: int, words: tuple[int, ...], params: tuple[str, ...], ret: str, cap: int) -> tuple[str, Any, tuple[int, ...] | None] | None:
+def _classify_helper(v: _DexView, ioff: int, words: tuple[int, ...], params: tuple[str, ...], ret: str, cap: int, regs_sz: int, ins_sz: int) -> tuple[str, Any, tuple[int, ...] | None, bool] | None:
     if ret not in ("Ljava/lang/String;", "[B"):
         return None
     aget, xor, store, b64, side_eff = False, False, False, False, False
     sf, ik, lk, cm, impure_cm, pc, n = [], [], [], [], [], 0, len(words)
+    writes_of: dict[int, int] = {}
+    new_arr_regs: set[int] = set()
+    mv_any: list[tuple[int, int]] = []
+    mv_obj: list[tuple[int, int]] = []
+    mut_targets: list[int] = []
+    esc_regs: set[int] = set()
     while pc < n and (step := _step_w(words, pc)) > 0 and pc + step <= n:
-        op = words[pc] & 0xFF
-        aget, xor, store = aget or op == 0x48, xor or op in _XOR_OPS, store or op in (0x4F, 0x8D)
-        if op in (0x46, 0x54, 0x62) or 0x59 <= op <= 0x5F or 0x67 <= op <= 0x6D or op in _ESC_INV:
-            side_eff = True
-        if op in (0xDF, 0xD7, 0x62):
-            sf.append(words[pc + 1]) if op == 0x62 else lk.append((_sx((words[pc + 1] >> 8) & 0xFF, 8) if op == 0xDF else _sx(words[pc + 1], 16)) & 0xFF)
-        elif (op == 0x1A and (ks := v.string(words[pc + 1], 256)) and (kb := ks.encode("utf-8"))) or (op == 0x26 and isinstance(ka := _fill_payload(v, ioff, words, pc, cap), bytearray) and ka and (kb := bytes(ka))):
-            ik.append(kb)
-        elif op in _INV_ALL:
-            mid = _inv_args(op, words, pc)[0]
-            cm.append(mid)
-            mi = v.method_info(mid)
-            if mi and ("base64" in mi[0].lower() or mi[1] == "decode"):
-                b64 = True
-            if not _is_pure_stdlib_call(mi, allow_str_init=True):
-                impure_cm.append(mid)
+        if (w0 := words[pc]) not in _PAY:
+            op = w0 & 0xFF
+            for dr in _def_regs(words, pc):
+                writes_of[dr] = writes_of.get(dr, 0) + 1
+            aget, xor, store = aget or op == 0x48, xor or op in _XOR_OPS, store or op in (0x4F, 0x8D)
+            if op in (0x46, 0x54, 0x62) or 0x59 <= op <= 0x5F or 0x67 <= op <= 0x6D or op in _ESC_INV:
+                side_eff = True
+            if op in (0x01, 0x02, 0x03, 0x07, 0x08, 0x09):
+                src = ((w0 >> 12) & 0xF) if op in (0x01, 0x07) else (words[pc + 1] if op in (0x02, 0x08) else words[pc + 2])
+                dst = words[pc + 1] if op in (0x03, 0x09) else ((w0 >> 8) & (0xF if op in (0x01, 0x07) else 0xFF))
+                mv_any.append((src, dst))
+                if op in (0x07, 0x08, 0x09):
+                    mv_obj.append((src, dst))
+            elif op == 0x23:
+                new_arr_regs.add((w0 >> 8) & 0xF)
+            elif op == 0x26:
+                mut_targets.append((w0 >> 8) & 0xFF)
+            elif 0x4B <= op <= 0x51:
+                mut_targets.append(words[pc + 1] & 0xFF)
+                if op == 0x4D:
+                    esc_regs.add((w0 >> 8) & 0xFF)
+            if op in (0xDF, 0xD7, 0x62):
+                sf.append(words[pc + 1]) if op == 0x62 else lk.append((_sx((words[pc + 1] >> 8) & 0xFF, 8) if op == 0xDF else _sx(words[pc + 1], 16)) & 0xFF)
+            elif (op == 0x1A and (ks := v.string(words[pc + 1], 256)) and (kb := ks.encode("utf-8"))) or (op == 0x26 and isinstance(ka := _fill_payload(v, ioff, words, pc, cap), bytearray) and ka and (kb := bytes(ka))):
+                ik.append(kb)
+            elif op in _INV_ALL:
+                mid, aregs = _inv_args(op, words, pc)
+                cm.append(mid)
+                esc_regs.update(aregs)
+                mi = v.method_info(mid)
+                if mi and ("base64" in mi[0].lower() or mi[1] == "decode"):
+                    b64 = True
+                if not _is_pure_stdlib_call(mi, allow_str_init=True):
+                    impure_cm.append(mid)
         pc += step
+    if pc != n:
+        side_eff = True
     deps = None if side_eff else tuple(impure_cm)
+    key_mutated, key_ro = False, True
+    if params == ("[B", "[B"):
+        if regs_sz >= ins_sz >= 2:
+            p0, p1 = regs_sz - 2, regs_sz - 1
+            adj: dict[int, set[int]] = {}
+            for src, dst in mv_any:
+                adj.setdefault(src, set()).add(dst)
+            p1_may, stack = {p1}, [p1]
+            while stack:
+                for nxt_r in adj.get(stack.pop(), ()):
+                    if nxt_r not in p1_may:
+                        p1_may.add(nxt_r)
+                        stack.append(nxt_r)
+            key_mutated = any(t in p1_may for t in mut_targets)
+            safe_dst = {r for r in new_arr_regs if writes_of.get(r, 0) == 1}
+            if writes_of.get(p0, 0) == 0:
+                safe_dst.add(p0)
+            obj_adj: dict[int, set[int]] = {}
+            for src, dst in mv_obj:
+                obj_adj.setdefault(src, set()).add(dst)
+            safe_stack = list(safe_dst)
+            while safe_stack:
+                for nxt_r in obj_adj.get(safe_stack.pop(), ()):
+                    if nxt_r not in safe_dst and nxt_r != p1 and writes_of.get(nxt_r, 0) == 1:
+                        safe_dst.add(nxt_r)
+                        safe_stack.append(nxt_r)
+            key_ro = (not side_eff) and (not impure_cm) and (not key_mutated) and all(t in safe_dst for t in mut_targets) and not (p1_may & esc_regs)
+        else:
+            key_ro = False
     if aget and xor and store and params in (("[B", "[B"), ("[B",)):
-        res: tuple[str, Any] | None = ("xor_bb", None) if len(params) == 2 else (("xor_b_field", sf[0]) if sf else (("xor_b_key", ik[0]) if ik else (("xor_b_key", bytes([lk[0]])) if lk else None)))
+        res: tuple[str, Any] | None = (None if key_mutated else ("xor_bb", None)) if len(params) == 2 else (("xor_b_field", sf[0]) if sf else (("xor_b_key", ik[0]) if ik else (("xor_b_key", bytes([lk[0]])) if lk else None)))
     elif b64 and params == ("Ljava/lang/String;", "Ljava/lang/String;"):
         res = ("b64_xor_ss", None) if xor else ("b64_maybe_ss", tuple(cm))
     elif b64 and xor and params == ("Ljava/lang/String;",):
         res = ("b64_xor_s_field", sf[0]) if sf else (("b64_xor_s_key", ik[0]) if ik else None)
     else:
         res = None
-    return (res[0], res[1], deps) if res is not None else None
+    return (res[0], res[1], deps, key_ro) if res is not None else None
 
 def _def_regs(words: tuple[int, ...], pc: int) -> tuple[int, ...]:
     r = -1 if (w0 := words[pc]) in _PAY else (((w0 >> 8) & 0xF) if (op := w0 & 0xFF) in _D4 else (((w0 >> 8) & 0xFF) if op in _D8 else (words[pc + 1] if op in (0x03, 0x06, 0x09) else -1)))
@@ -428,7 +483,7 @@ def _loop_ok(cand: _LoopCand, env: _LoopEnv) -> bool:
             return True
     return False
 
-def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True) -> None:
+def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True) -> None:
     if (cfg := _cfg_info(words, dl)) is None:
         b.budget_exhausted = True
         return
@@ -464,7 +519,6 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         kdeps.__setitem__(r, deps) if deps else kdeps.pop(r, None)
         if isinstance(val, (bytearray, list)):
             pin[id(val)] = val
-            alloc.setdefault(id(val), pc)
 
     def _mark(obj: Any, mode: int, dirty_add: bool, at_pc: int) -> None:
         if not isinstance(obj, (bytearray, list)):
@@ -550,6 +604,8 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             dst = words[pc + 1] if op in (0x03, 0x09) else ((w0 >> 8) & (0xF if op in (0x01, 0x07) else 0xFF))
             _put(dst, regs.get(src), src in xregs, kdeps.get(src, _NO_DEPS))
         elif op in (0x0C, 0x1A, 0x1B, 0x62):
+            if op == 0x0C and isinstance(pending, (bytearray, list)):
+                alloc[id(pending)] = pc
             _put((w0 >> 8) & 0xFF, pending if op == 0x0C else (_sget(words[pc + 1]) if op == 0x62 else v.string(words[pc + 1] if op == 0x1A else (words[pc + 1] | (words[pc + 2] << 16)), cap * 2)))
         elif op in (0x12, 0x13, 0x14, 0x15):
             _put((w0 >> 8) & (0xF if op == 0x12 else 0xFF), _sx((w0 >> 12) & 0xF, 4) if op == 0x12 else (_sx(words[pc + 1], 16) if op == 0x13 else _sx((words[pc + 1] << 16) if op == 0x15 else (words[pc + 1] | (words[pc + 2] << 16)), 32)))
@@ -560,8 +616,10 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             sr = (w0 >> 12) & 0xF
             sv2, td = regs.get(sr), v.type_desc(words[pc + 1])
             na: bytearray | list[int] | None = (bytearray(sv2) if td == "[B" else [0] * sv2) if (type(sv2) is int and 0 < sv2 <= cap and td in ("[B", "[C", "[S")) else None
-            if na is not None and (sd := kdeps.get(sr)):
-                len_deps[id(na)] = sd
+            if na is not None:
+                alloc[id(na)] = pc
+                if sd := kdeps.get(sr):
+                    len_deps[id(na)] = sd
             _put((w0 >> 8) & 0xF, na)
         elif op == 0x26:
             r = (w0 >> 8) & 0xFF
@@ -654,16 +712,17 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             mid, aregs = _inv_args(op, words, pc)
             cregs, h, keep_ar = (aregs if op in _INV_STATIC else aregs[1:]), (helpers.get(mid) if (op in _INV_ALL and not clinit) else None), set()
             if h is not None and cregs:
-                hk, hkey, h_pure, arg0 = h[0], h[1], h[2], regs.get(cregs[0])
-                kb = hkey if isinstance(hkey, bytes) else (_key_bytes(regs.get(cregs[1]), cap) if len(cregs) >= 2 else None)
+                hk, hkey, h_pure, key_ro, arg0 = h[0], h[1], h[2], h[3], regs.get(cregs[0])
+                arg1 = regs.get(cregs[1]) if (hkey is None and len(cregs) >= 2) else None
+                kb = hkey if isinstance(hkey, bytes) else (_key_bytes(arg1, cap) if arg1 is not None else None)
                 if hk in ("xor_bb", "xor_b_key"):
-                    keep_ar.update(r for r in cregs[1:] if regs.get(r) is not arg0)
-                    if kb and isinstance(arg0, (bytes, bytearray)) and (x := _cxor(arg0, kb, cap)):
+                    keep_ar.update(r for r in cregs[1:] if isinstance(rv := regs.get(r), str) or (h_pure and key_ro and rv is not arg0 and id(rv) not in dirty))
+                    if kb and isinstance(arg0, (bytes, bytearray)) and id(arg0) not in dirty and (arg1 is None or id(arg1) not in dirty) and (x := _cxor(arg0, kb, cap)):
                         _emit(x, "stringfog_xor" if hk == "xor_bb" else "static_key_xor", pc)
                         nxt = bytearray(x)
-                elif hk in ("b64_xor_ss", "b64_xor_s_key") and kb and isinstance(arg0, str) and (raw := _b64(arg0, cap)):
+                elif hk in ("b64_xor_ss", "b64_xor_s_key") and kb and isinstance(arg0, str) and (arg1 is None or id(arg1) not in dirty) and (raw := _b64(arg0, cap)):
                     _emit(_cxor(raw, kb, cap), "base64_xor" if hk == "b64_xor_ss" else "base64_static_key_xor", pc)
-                if not h_pure or (hk in ("xor_bb", "xor_b_key") and not isinstance(arg0, (bytearray, list))):
+                if not h_pure or (hk == "xor_bb" and not key_ro) or (hk in ("xor_bb", "xor_b_key") and not isinstance(arg0, (bytearray, list))):
                     _unk_write(pc)
                 elif in_loop:
                     _rec_unk(pc)
@@ -691,6 +750,8 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 _rec_unk(pc)
             if op in (0x4D, 0x5B):
                 _mark(regs.get((w0 >> 8) & (0xFF if op == 0x4D else 0xF)), 2, True, pc)
+        if pc in cf:
+            xw.clear()
         if op in _TERM:
             _reset_flow()
             nxt = None
@@ -749,22 +810,23 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
                     if (code := v.read_code(coff, b.max_code_units)) is None or (mi := v.method_info(mid)) is None:
                         continue
                     ioff, words, proto = code[0], code[1], f"({''.join(mi[2])}){mi[3]}"
+                    regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
                     _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False) if mi[1] == "<clinit>" else None
-                    helpers.__setitem__(mid, h) if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes)) is not None else None
+                    helpers.__setitem__(mid, h) if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes, regs_sz, ins_sz)) is not None else None
                     targets.append((cdesc, mid, mi[1], proto, ioff, words))
-            xor_bb = {m for m, (k, _, _) in helpers.items() if k == "xor_bb"}
-            pure_xor_bb = {m for m, (k, _, deps) in helpers.items() if k == "xor_bb" and deps == ()}
-            pure_helpers = {m for m, (_, _, deps) in helpers.items() if deps is not None and all(cm in pure_xor_bb for cm in deps)}
-            resolved: dict[int, tuple[str, Any, bool]] = {}
-            for mid, (hk, harg, _deps) in helpers.items():
+            xor_bb = {m for m, (k, _, _, _) in helpers.items() if k == "xor_bb"}
+            pure_xor_bb = {m for m, (k, _, deps, kro) in helpers.items() if k == "xor_bb" and deps == () and kro}
+            pure_helpers = {m for m, (_, _, deps, _) in helpers.items() if deps is not None and all(cm in pure_xor_bb for cm in deps)}
+            resolved: dict[int, tuple[str, Any, bool, bool]] = {}
+            for mid, (hk, harg, _deps, kro) in helpers.items():
                 if hk in ("xor_b_field", "b64_xor_s_field"):
                     if type(harg) is int and (kb := _key_bytes(sfields.get(harg), b.max_string_bytes)):
-                        resolved[mid] = ("xor_b_key" if hk == "xor_b_field" else "b64_xor_s_key", kb, mid in pure_helpers)
+                        resolved[mid] = ("xor_b_key" if hk == "xor_b_field" else "b64_xor_s_key", kb, mid in pure_helpers, kro)
                 elif hk == "b64_maybe_ss":
                     if isinstance(harg, tuple) and any(cm in xor_bb for cm in harg):
-                        resolved[mid] = ("b64_xor_ss", None, mid in pure_helpers)
+                        resolved[mid] = ("b64_xor_ss", None, mid in pure_helpers, kro)
                 else:
-                    resolved[mid] = (hk, harg, mid in pure_helpers)
+                    resolved[mid] = (hk, harg, mid in pure_helpers, kro)
             for cdesc, mid, m_name, proto, ioff, words in targets:
                 if _over(b, dl, b.recovered_count >= b.max_recovered):
                     break

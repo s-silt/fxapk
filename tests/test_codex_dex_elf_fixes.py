@@ -1148,7 +1148,7 @@ def test_round3_1_const_index_key_array_mutation_rejected() -> None:
 
 
 def test_round3_2_loop_local_allocation_rejected() -> None:
-    """Round-3 #2 [P1]: XOR loops allocating dest (or loading fresh sget src) inside the loop are rejected."""
+    """Round-3 #2 [P1] + Round-6 #4 [P2]: loop-local new-array is rejected; static sget-object load is allowed."""
     secret = "https://alloc.example.test/ok"
     key = 0x5A
     enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
@@ -1198,7 +1198,7 @@ def test_round3_2_loop_local_allocation_rejected() -> None:
         return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
 
     assert _run("local_dst") == set()
-    assert _run("local_sget_src") == set()
+    assert _run("local_sget_src") == {secret}  # R6 #4: static load is not a loop-local allocation
     assert _run("preloop_sget_src") == {secret}
     assert _run("preloop_alias") == {secret}
 
@@ -1784,4 +1784,208 @@ def test_round5_5_cloaking_fence_excludes_dex_static_deobf(tmp_path: Path) -> No
         assert static_presence(res.meta)[STATIC_SLOTS.index("guard_invite")] is None
     finally:
         ctx.release_heavy_state()
+
+
+def test_round6_1_dirty_array_args_rejected_by_xor_helper() -> None:
+    """Round-6 #1 [P1]: dirty ciphertext or key array inside a loop is rejected before XOR helper decode."""
+    secret = "https://r6dirty.example.test/ok"
+    skey = b"DirtKey9"
+    enc = _xor_bytes(secret.encode("utf-8"), skey)
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R6Dirty;"
+        b.add_type("[B")
+        spec = _ClassSpec(
+            desc=cls,
+            static_fields=[("K", "[B", 0x0019, skey)],
+            methods=[
+                _MethodSpec(cls, "dec", ("[B", "[B"), "[B", 0x0009, 5, 2, 0),
+                _MethodSpec(cls, "decS", ("[B",), "[B", 0x0009, 5, 1, 0),
+                _MethodSpec(cls, "run", (), "V", 0x0009, 7, 0, 2),
+            ],
+        )
+        b.add_class(spec)
+        _s, t_idx, _p, f_idx, m_idx = b.finalize_indices()
+        bt = t_idx["[B"]
+        m_dec = m_idx[(cls, "dec", ("[B", "[B"), "[B")]
+        m_decs = m_idx[(cls, "decS", ("[B",), "[B")]
+        spec.methods[0].words = [*_op_aget_byte(0, 3, 2), *_op_aget_byte(1, 4, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 3, 2), 0x0311]
+        spec.methods[1].words = [0x0162, f_idx[(cls, "K", "[B")] & 0xFFFF, *_op_aget_byte(0, 4, 2), *_op_aget_byte(3, 1, 2), *_op_xor_int(0, 0, 3), *_op_aput_byte(0, 4, 2), 0x0411]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), *_op_const16(4, len(skey)), *_op_new_array(3, 4, bt)])
+        fp1 = len(w)
+        w.extend([*_op_fill_array_data(3, 0), _op_const4(5, 0), _op_const4(6, 1), _op_const4(2, 0)])
+        lpc = len(w)
+        if mode == "dirty_data":
+            w.extend([*_op_aput_byte(5, 0, 2), *_op_invoke_static(m_dec, [0, 3])])
+        elif mode == "dirty_key":
+            w.extend([*_op_aput_byte(5, 3, 2), *_op_invoke_static(m_dec, [0, 3])])
+        elif mode == "dirty_static":
+            w.extend([*_op_aput_byte(5, 0, 2), *_op_invoke_static(m_decs, [0])])
+        else:
+            w.extend(_op_invoke_static(m_dec, [0, 3]))
+        w.extend(_op_add_lit8(2, 2, 1))
+        w.extend([*_op_if_lt(2, 6, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fp0, 0, enc)
+        _append_fill_payload(w, fp1, 3, skey)
+        spec.methods[2].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("dirty_data") == set()
+    assert _run("dirty_key") == set()
+    assert _run("dirty_static") == set()
+    assert _run("clean") == {secret}
+
+
+def test_round6_2_key_mutating_xor_helper_not_retained() -> None:
+    """Round-6 #2 [P1]: xor_bb helper that mutates key (directly, via alias, or via loop back edge) is rejected."""
+    secret = "https://r6key.example.test/ok"
+    k0 = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([k0 ^ 1]))
+    dummy_plain = "FAKE"
+    dummy = _xor_bytes(dummy_plain.encode("ascii"), bytes([k0]))
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R6Key;"
+        b.add_type("[B")
+        spec = _ClassSpec(
+            desc=cls,
+            methods=[
+                _MethodSpec(cls, "dec", ("[B", "[B"), "[B", 0x0009, 6, 2, 0),
+                _MethodSpec(cls, "run", (), "V", 0x0009, 8, 0, 2),
+            ],
+        )
+        b.add_class(spec)
+        _s, t_idx, _p, _f, m_idx = b.finalize_indices()
+        bt = t_idx["[B"]
+        m_dec = m_idx[(cls, "dec", ("[B", "[B"), "[B")]
+        # p0 = v4, p1 = v5 (regs_sz=6, ins_sz=2)
+        if mode == "direct":
+            spec.methods[0].words = [_op_const4(2, 0), *_op_aget_byte(0, 4, 2), *_op_aget_byte(1, 5, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 4, 2), *_op_aput_byte(2, 5, 2), 0x0411]
+        elif mode == "alias":
+            spec.methods[0].words = [_op_const4(2, 0), _op_move_object(3, 5), *_op_aget_byte(0, 4, 2), *_op_aget_byte(1, 5, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 4, 2), *_op_aput_byte(2, 3, 2), 0x0411]
+        elif mode == "loop_swap":
+            hw = [_op_const4(2, 0), _op_move_object(3, 4)]
+            hlp = len(hw)
+            hw.extend([*_op_aget_byte(0, 4, 2), *_op_aget_byte(1, 5, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 3, 2), _op_move_object(3, 5), *_op_add_lit8(2, 2, 1)])
+            hw.extend([*_op_if_lt(2, 1, hlp - len(hw)), 0x0411])
+            spec.methods[0].words = hw
+        elif mode == "unknown_dst":
+            spec.methods[0].words = [_op_const4(2, 0), _op_move_object(3, 4), _op_const4(3, 0), *_op_aget_byte(0, 4, 2), *_op_aget_byte(1, 5, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 3, 2), 0x0411]
+        elif mode == "fresh_out":
+            spec.methods[0].words = [_op_const4(2, 0), *_op_new_array(3, 2, bt), *_op_aget_byte(0, 4, 2), *_op_aget_byte(1, 5, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 3, 2), 0x0311]
+        else:
+            spec.methods[0].words = [_op_const4(2, 0), *_op_aget_byte(0, 4, 2), *_op_aget_byte(1, 5, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 4, 2), 0x0411]
+        w = [_op_const4(1, len(dummy)), *_op_new_array(0, 1, bt)]
+        fp0 = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(1, 1), *_op_new_array(4, 1, bt)])
+        fp1 = len(w)
+        w.extend([*_op_fill_array_data(4, 0), *_op_invoke_static(m_dec, [0, 4])])
+        w.extend([*_op_const16(1, len(enc)), *_op_new_array(5, 1, bt)])
+        fp2 = len(w)
+        w.extend([*_op_fill_array_data(5, 0), _op_const4(6, 0), *_op_aget_byte(7, 4, 6), *_op_xor_lit8(7, 7, 1), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 5, 2), *_op_xor_int(3, 3, 7), *_op_aput_byte(3, 5, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fp0, 0, dummy)
+        _append_fill_payload(w, fp1, 4, bytes([k0]))
+        _append_fill_payload(w, fp2, 5, enc)
+        spec.methods[1].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("direct") == set()
+    assert _run("alias") == set()
+    assert _run("loop_swap") == set()
+    assert _run("unknown_dst") == {dummy_plain}  # still xor_bb, but key_ro=False so key is not retained
+    assert _run("fresh_out") == {dummy_plain, secret}
+    assert _run("readonly") == {dummy_plain, secret}
+
+
+def test_round6_3_unrolled_xor_cleared_on_conditional_branch() -> None:
+    """Round-6 #3 [P1]: mutually exclusive guarded halves do not combine into full unrolled coverage."""
+    short = "https://b.test"
+    key = 0x5A
+    enc = _xor_bytes(short.encode("utf-8"), bytes([key]))
+    mid_i = len(enc) // 2
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R6Br;"
+        b.add_type("[B")
+        b.add_type("I")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", ("I",), "V", 0x0009, 6, 1, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, t_idx["[B"])]
+        fpc = len(w)
+        w.extend(_op_fill_array_data(0, 0))
+        b1 = len(w)
+        w.extend(_op_if_eqz(5, 0))  # guard before first half
+        for i in range(mid_i):
+            w.extend([*_op_const16(2, i), *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2)])
+        b2: int | None = None
+        if mode == "disjoint":
+            b2 = len(w)
+            w.extend([0x0539, 0])  # if-nez v5, :done (contradicts if-eqz above)
+        for i in range(mid_i, len(enc)):
+            w.extend([*_op_const16(2, i), *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2)])
+        done = len(w)
+        w.append(0x000E)
+        w[b1 : b1 + 2] = _op_if_eqz(5, done - b1)
+        if b2 is not None:
+            w[b2 : b2 + 2] = [0x0539, (done - b2) & 0xFFFF]
+        _append_fill_payload(w, fpc, 0, enc)
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("disjoint") == set()
+    assert _run("single_guard") == {short}
+
+
+def test_round6_4_sget_first_loaded_in_loop_recovers_while_move_result_rejected() -> None:
+    """Round-6 #4 [P2]: in-place static array first loaded via sget-object inside loop is recovered; 0x0C getBytes is rejected."""
+    secret = "https://r6sget.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+
+    b = _MiniDexBuilder()
+    cls = "Lcom/example/obf/R6Sget;"
+    b.add_type("[B")
+    spec = _ClassSpec(
+        desc=cls,
+        static_fields=[("DATA", "[B", 0x0019, enc)],
+        methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 5, 0, 0)],
+    )
+    b.add_class(spec)
+    _s, _t, _p, f_idx, _m = b.finalize_indices()
+    fd = f_idx[(cls, "DATA", "[B")]
+    w = [*_op_const16(1, len(enc)), _op_const4(2, 0)]
+    lpc = len(w)
+    w.extend([0x0062, fd & 0xFFFF, *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+    w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+    spec.methods[0].words = w
+    assert {r.value for r in deobfuscate_dex_bytes(b.build())[0]} == {secret}
+
+    # Loop-local move-result-object (0x0C) from String.getBytes stays rejected
+    b2 = _MiniDexBuilder()
+    cls2 = "Lcom/example/obf/R6Gb;"
+    s_cls = "Ljava/lang/String;"
+    raw_enc_s = "https://r6gb.example.test/ok"
+    b2.add_type("[B")
+    b2.add_type(s_cls)
+    b2.add_string(raw_enc_s)
+    b2.add_method_ref(s_cls, "getBytes", (), "[B")
+    spec2 = _ClassSpec(desc=cls2, methods=[_MethodSpec(cls2, "m", (), "V", 0x0009, 6, 0, 1)])
+    b2.add_class(spec2)
+    s2, _t2, _p2, _f2, m2 = b2.finalize_indices()
+    m_gb = m2[(s_cls, "getBytes", (), "[B")]
+    w2 = [*_op_const_string(4, s2[raw_enc_s]), *_op_const16(1, len(raw_enc_s)), _op_const4(2, 0)]
+    lp2 = len(w2)
+    w2.extend([0x106E, m_gb & 0xFFFF, 0x0004, 0x000C, *_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, 0), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+    w2.extend([*_op_if_lt(2, 1, lp2 - len(w2)), 0x000E])
+    spec2.methods[0].words = w2
+    assert {r.value for r in deobfuscate_dex_bytes(b2.build())[0]} == set()
 
