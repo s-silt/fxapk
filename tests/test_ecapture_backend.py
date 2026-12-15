@@ -18,7 +18,6 @@ import re
 import stat
 import struct
 import types
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -475,7 +474,18 @@ def test_capture_ecapture_mode_zero_frida_harvests_dsb_quic_endpoints_and_merges
         capture, "_discover_ecapture_libssl",
         lambda pkg, serial=None: "/data/app/com.example.flut/lib/arm64/libflutter.so",
     )
-    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: "FXAPK_ECAP=owned\n")
+    # Synthetic pcapng with embedded DSB TLSK secrets pulled into .tmp
+    keylog_line = b"CLIENT_TRAFFIC_SECRET_0 1122334455667788 aabbccddeeff0011\n"
+    synthetic_pcapng = _pcapng_shb("<") + _pcapng_idb("<") + _pcapng_dsb(keylog_line, endian="<")
+    synthetic_sha = hashlib.sha256(synthetic_pcapng).hexdigest()
+    owner_probes = iter(["FXAPK_ECAP=owned\n", "FXAPK_ECAP=exited\n"])
+
+    def _fake_root_capture(cmd: str, serial: str | None = None) -> str:
+        if "FXAPK_SIZE=" in cmd:
+            return f"FXAPK_SIZE={len(synthetic_pcapng)}\nFXAPK_SHA256={synthetic_sha}\n"
+        return next(owner_probes, "FXAPK_ECAP=exited\n")
+
+    monkeypatch.setattr(capture, "_adb_root_capture", _fake_root_capture)
 
     root_cmds: list[str] = []
 
@@ -484,10 +494,6 @@ def test_capture_ecapture_mode_zero_frida_harvests_dsb_quic_endpoints_and_merges
         return True
 
     monkeypatch.setattr(provision, "_adb_root_shell", _fake_root_shell)
-
-    # Synthetic pcapng with embedded DSB TLSK secrets pulled into .tmp
-    keylog_line = b"CLIENT_TRAFFIC_SECRET_0 1122334455667788 aabbccddeeff0011\n"
-    synthetic_pcapng = _pcapng_shb("<") + _pcapng_idb("<") + _pcapng_dsb(keylog_line, endian="<")
 
     def _fake_pull(remote: str, local_tmp: Path, serial: str | None = None) -> bool:
         assert local_tmp.name.endswith(".tmp")
@@ -708,7 +714,7 @@ def test_ecapture_start_failure_cleanup_and_stop_escalation(
     monkeypatch.setattr(capture, "_discover_ecapture_libssl", lambda pkg, serial=None: "")
     monkeypatch.setattr(capture, "_wait", lambda _s: None)
 
-    # 1) Launch returns False -> cleanup invoked with kill -INT/TERM/KILL + rm -f
+    # 1) Launch returns False -> cleanup signals, re-probes exit, then runs rm -f
     cmds: list[str] = []
 
     def _fail_launch(cmd: str, serial: str | None = None) -> bool:
@@ -716,8 +722,9 @@ def test_ecapture_start_failure_cleanup_and_stop_escalation(
         return "nohup" not in cmd
 
     monkeypatch.setattr(provision, "_adb_root_shell", _fail_launch)
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: "FXAPK_ECAP=exited\n")
     assert capture._start_ecapture("com.example.app", tmp_path, "dev1", pass_tag="pass1") is None
-    assert len(cmds) == 2
+    assert len(cmds) == 3
     assert "umask 077" in cmds[0]
     m_pcap = re.search(r"'(/data/local/tmp/fxapk_ecap_pass1_[0-9a-f]{16}\.pcapng)'", cmds[0])
     assert m_pcap is not None, cmds[0]
@@ -727,12 +734,15 @@ def test_ecapture_start_failure_cleanup_and_stop_escalation(
     assert f"grep -F -- '{pcap_path}'" in cmds[1]
     assert "pkill" not in cmds[1]
     assert cmds[1].endswith("; true")
-    assert "kill -KILL" in cmds[1] and f"rm -f '{pid_path}' '{pcap_path}'" in cmds[1]
+    assert "kill -KILL" in cmds[1]
+    assert "rm -f" not in cmds[1]
+    assert f"rm -f '{pid_path}' '{pcap_path}'" in cmds[2]
 
-    # 2) _stop_ecapture escalates kill -TERM -> kill -KILL before deleting pidfile (never pkill or chmod 644)
+    # 2) _stop_ecapture escalates kill -TERM -> kill -KILL, re-probes exited, then deletes pidfile
     stop_cmds: list[str] = []
+    stop_probes = iter(["FXAPK_ECAP=owned\n", "FXAPK_ECAP=exited\n"])
     monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: (stop_cmds.append(cmd), True)[1])
-    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: "FXAPK_ECAP=owned\n")
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: next(stop_probes))
     monkeypatch.setattr(capture, "_adb_pull_to", lambda remote, local_tmp, serial=None: False)
     monkeypatch.setattr(capture, "_adb_root_stream_file", lambda remote, local_tmp, serial=None: False)
     handle = capture._EcaptureHandle(
@@ -934,8 +944,9 @@ def test_ecapture_uid_fail_closed_and_pid_narrowing(
     assert rec0["reason"] == "target_uid_unresolved" and "warning" in rec0
     assert launched == []
 
-    # 2 UIDs, no PID -> fail closed, NEVER pick uids[0]
+    # 2 UIDs, no PID and pidof returns empty -> fail closed, NEVER pick uids[0]
     monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("10100", "99910100"))
+    monkeypatch.setattr(capture, "_adb_capture", lambda args, serial=None: "")
     rec2: dict[str, Any] = {}
     assert capture._start_ecapture("com.example.app", tmp_path, "dev1", receipt=rec2) is None
     assert rec2["reason"] == "target_uid_ambiguous"
@@ -978,7 +989,7 @@ def test_ecapture_trusted_binary_identity_precedence_and_verification(
     assert rec_inv["reason"] == "invalid_ecapture_sha256"
     monkeypatch.delenv("FXAPK_ECAPTURE_SHA256", raising=False)
 
-    # Priority 1: FXAPK_ECAPTURE_BIN pushes over unverified remote and verifies sha256sum
+    # Priority 1: FXAPK_ECAPTURE_BIN stages to .tmp.<nonce>, chmods, verifies sha256sum, then atomically mv -f
     host_bin = tmp_path / "ecapture_arm64"
     elf_bytes = _valid_arm64_elf(3) + b"\x90" * 32
     host_bin.write_bytes(elf_bytes)
@@ -987,30 +998,39 @@ def test_ecapture_trusted_binary_identity_precedence_and_verification(
     monkeypatch.setenv("FXAPK_ECAPTURE_BIN", str(host_bin))
 
     pushed: list[list[str]] = []
-    state = {"remote_matches": False}
+    root_log: list[str] = []
+    staged_path_box: list[str] = []
 
     def _fake_adb(args: list[str], serial: str | None = None) -> bool:
         pushed.append(list(args))
         if args and args[0] == "push":
-            state["remote_matches"] = True
+            staged_path_box.append(args[2])
         return True
 
     def _fake_root(cmd: str, serial: str | None = None) -> bool:
+        root_log.append(cmd)
         if cmd == verify_cmd:
-            return state["remote_matches"]
+            return False  # existing binary differs / unverified
+        if staged_path_box and cmd == capability_probe.ecapture_remote_sha256_cmd(host_sha, staged_path_box[-1]):
+            return True
         return True
 
     monkeypatch.setattr(capture, "_adb", _fake_adb)
     monkeypatch.setattr(provision, "_adb_root_shell", _fake_root)
     assert capture._find_or_push_ecapture("dev1") == "/data/local/tmp/ecapture"
-    assert any(a[0] == "push" for a in pushed)
+    assert len(staged_path_box) == 1
+    staged_p = staged_path_box[0]
+    assert re.fullmatch(r"/data/local/tmp/ecapture\.tmp\.[0-9a-f]{16}", staged_p)
+    assert any(f"mv -f '{staged_p}' '/data/local/tmp/ecapture'" in c for c in root_log)
+    assert not any("rm -f '/data/local/tmp/ecapture'" in c for c in root_log)
 
-    # Post-push sha256sum mismatch -> rejected and remote removed
+    # Staged sha256sum mismatch -> rejected, ONLY staged file removed (existing binary preserved)
     removed: list[str] = []
-    monkeypatch.setattr(capture, "_adb", lambda args, serial=None: True)
+    mm_staged: list[str] = []
+    monkeypatch.setattr(capture, "_adb", lambda args, serial=None: (mm_staged.append(args[2]), True)[1])
 
     def _fail_verify(cmd: str, serial: str | None = None) -> bool:
-        if cmd == verify_cmd:
+        if "sha256sum" in cmd:
             return False
         if "rm -f" in cmd:
             removed.append(cmd)
@@ -1020,7 +1040,9 @@ def test_ecapture_trusted_binary_identity_precedence_and_verification(
     rec_mm: dict[str, Any] = {}
     assert capture._find_or_push_ecapture("dev1", receipt=rec_mm) is None
     assert rec_mm["reason"] == "remote_sha256_mismatch"
-    assert removed
+    assert len(mm_staged) == 1
+    assert any(f"rm -f '{mm_staged[0]}'" in c for c in removed)
+    assert not any("rm -f '/data/local/tmp/ecapture'" in c for c in removed)
 
 
 def test_auto_pass1_bypass_skips_when_frida_instrumentation_not_requested(tmp_path: Path) -> None:
@@ -1100,19 +1122,28 @@ def test_ecapture_stop_unverified_cleanup_and_0600_stream_fallback(
         assert capture._stop_ecapture(h, tmp_path / state_name) == (None, None)
         assert h.cleanup_verified is False
         assert h.cleanup_warnings
-        assert not any("kill " in c or "pkill" in c or "chmod 644" in c for c in cmds)
+        assert not any("kill " in c or "pkill" in c or "chmod 644" in c or "rm -f" in c for c in cmds)
+        assert any(h.pid_path in w for w in h.cleanup_warnings)
 
-    # Pull fails -> root exec-out streams secret-bearing pcapng without chmod 644
+    # Pull fails -> root exec-out streams secret-bearing pcapng without chmod 644, verified via size+sha256
     monkeypatch.setattr(capture, "_adb_root_stream_file", orig_stream)
     out_stream = tmp_path / "stream_ok"
     out_stream.mkdir()
     key_line = b"CLIENT_RANDOM 1122 3344\n"
     blob = _pcapng_shb("<") + _pcapng_idb("<") + _pcapng_dsb(key_line, endian="<")
+    blob_sha = hashlib.sha256(blob).hexdigest()
     stream_cmds: list[list[str]] = []
     root_cmds: list[str] = []
     monkeypatch.setattr(capture.tools, "adb_path", lambda: "/usr/bin/adb")
     monkeypatch.setattr(device, "probe_root_su_mode", lambda serial=None: "su_0_sh")
-    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: "FXAPK_ECAP=exited\n")
+    monkeypatch.setattr(
+        capture, "_adb_root_capture",
+        lambda cmd, serial=None: (
+            f"FXAPK_SIZE={len(blob)}\nFXAPK_SHA256={blob_sha}\n"
+            if "FXAPK_SIZE=" in cmd
+            else "FXAPK_ECAP=exited\n"
+        ),
+    )
     monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: (root_cmds.append(cmd), True)[1])
 
     def _fake_subproc_run(args: list[str], **kw: Any) -> Any:
@@ -1296,17 +1327,356 @@ def test_ecapture_only_flows_reconciled_and_credentials_deduplicated(
     assert qual["packet_count"] == 12
     assert qual["target_attributed_count"] == 1
 
-    # Decrypted credential multiset dedup across floor.pcap and ecapture.pcapng
-    req_a = {"source": "tls-decrypted", "url": "https://api.example.test/login", "method": "POST", "headers": {"Authorization": "Bearer synth_tok_alpha_0001"}}
-    req_b = {"source": "tls-decrypted", "url": "https://api.example.test/login", "method": "POST", "headers": {"Authorization": "Bearer synth_tok_beta_0002"}}
+    # Decrypted credential overlap dedup across floor.pcap and ecapture.pcapng (requires packet-level meta + overlap)
+    meta_a = {"epoch": 1700000100.95, "dst_ip": "198.51.100.1", "src_port": 50000, "dst_port": 443}
+    meta_a_ec = {"epoch": 1700000101.05, "dst_ip": "198.51.100.1", "src_port": 50000, "dst_port": 443}
+    meta_b = {"epoch": 1700000102.0, "dst_ip": "198.51.100.1", "src_port": 50000, "dst_port": 443}
+    req_a = {
+        "source": "tls-decrypted", "url": "https://api.example.test/login", "method": "POST",
+        "headers": {"Authorization": "Bearer synth_tok_alpha_0001"}, "_capture_meta": meta_a,
+    }
+    req_a_ec = {**req_a, "_capture_meta": meta_a_ec}
+    req_b = {
+        "source": "tls-decrypted", "url": "https://api.example.test/login", "method": "POST",
+        "headers": {"Authorization": "Bearer synth_tok_beta_0002"}, "_capture_meta": meta_b,
+    }
     by_pcap = {
         str(tmp_path / "floor.pcap"): [req_a, req_a],
-        str(tmp_path / "ecapture.pcapng"): [req_a, req_a, req_b],
+        str(tmp_path / "ecapture.pcapng"): [req_a_ec, req_a_ec, req_b],
     }
     fake_tshark = types.SimpleNamespace(extract_decrypted_credentials=lambda p, _kl: by_pcap[p])
     events: list[dict[str, Any]] = []
-    committed: Counter[str] = Counter()
-    c1 = capture._collect_decrypted_credentials(tmp_path / "floor.pcap", tmp_path / "tls.keys", events, committed, fake_tshark)
-    c2 = capture._collect_decrypted_credentials(tmp_path / "ecapture.pcapng", tmp_path / "tls.keys", events, committed, fake_tshark)
+    committed: dict[str, list[tuple[float, tuple[float, float] | None]]] = {}
+    c1 = capture._collect_decrypted_credentials(
+        tmp_path / "floor.pcap", tmp_path / "tls.keys", events, committed, fake_tshark,
+        file_window=(1700000090.0, 1700000110.0),
+    )
+    c2 = capture._collect_decrypted_credentials(
+        tmp_path / "ecapture.pcapng", tmp_path / "tls.keys", events, committed, fake_tshark,
+        file_window=(1700000095.0, 1700000115.0),
+    )
     assert (c1, c2) == (2, 1)
     assert len(events) == 3
+    assert all("_capture_meta" not in ev for ev in events)
+
+
+# ---------------------------------------------------------------------------
+# 9. Codex Astra 6.3 Slice C re-review regressions (Items 1, 3, 4, 5, 8, 9, 10, 11)
+# ---------------------------------------------------------------------------
+
+
+def test_bidirectional_evidence_requires_same_attributed_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-review #1: cross-port inbound-only floor + outbound-only eCapture never promotes partial to complete."""
+    from fxapk.dynamic import pcap_ingest, socket_attr
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    entry_50000 = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=50000,
+        remote_ip="198.51.100.1", remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=1234, first_ts=10.0, last_ts=12.0,
+    )
+    table = socket_attr.UidSockets(
+        entries=[entry_50000],
+        by_remote={("198.51.100.1", 443): [entry_50000]},
+        by_conn={("tcp", 50000, "198.51.100.1", 443): [entry_50000]},
+        target_uid=10100,
+    )
+
+    # A) Exact Codex repro: floor inbound-only port 50500 + eCapture outbound-only port 50000
+    floor_sum = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.1", 443, "10.0.0.5", 50500, packets=2, payload_bytes=120, first_ts=10.0, last_ts=11.0),
+    ])
+    ec_sum = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50000, "198.51.100.1", 443, packets=2, payload_bytes=100, first_ts=10.5, last_ts=11.5),
+    ])
+    merged = capture._merge_pcap_summaries(floor_sum, ec_sum)
+    app_attr = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(merged), table)
+    q_with_tbl = capture._build_capture_quality(merged, [], app_attr, channel_ready=True, snapshot_table=table)
+    q_no_tbl = capture._build_capture_quality(merged, [], app_attr, channel_ready=True)
+    assert q_with_tbl["dynamic_status"] == "partial" and q_with_tbl["bidirectional_floor_count"] == 0
+    assert q_no_tbl["dynamic_status"] == "partial" and q_no_tbl["bidirectional_floor_count"] == 0
+    assert q_with_tbl["bidirectional_target_count"] == 0
+
+    # B) Unattributed bidirectional port 50500 + target outbound-only port 50000 -> rejected when snapshot_table given
+    floor_bidir_50500 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50500, "198.51.100.1", 443, packets=1, payload_bytes=50, first_ts=10.0, last_ts=10.5),
+        pcap_ingest.Flow("tcp", "198.51.100.1", 443, "10.0.0.5", 50500, packets=2, payload_bytes=120, first_ts=10.5, last_ts=11.0),
+    ])
+    merged_b = capture._merge_pcap_summaries(floor_bidir_50500, ec_sum)
+    attr_b = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(merged_b), table)
+    q_b = capture._build_capture_quality(merged_b, [], attr_b, channel_ready=True, snapshot_table=table)
+    assert q_b["dynamic_status"] == "partial" and q_b["bidirectional_floor_count"] == 0
+
+    # C) Same attributed connection (port 50000 out in eCapture + port 50000 in in floor) -> complete
+    floor_in_50000 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.1", 443, "10.0.0.5", 50000, packets=2, payload_bytes=120, first_ts=10.6, last_ts=11.6),
+    ])
+    merged_c = capture._merge_pcap_summaries(floor_in_50000, ec_sum)
+    attr_c = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(merged_c), table)
+    q_c = capture._build_capture_quality(merged_c, [], attr_c, channel_ready=True, snapshot_table=table)
+    assert q_c["dynamic_status"] == "complete" and q_c["bidirectional_floor_count"] == 1
+
+
+def test_ecapture_stop_retains_pidfile_when_exit_unverified_and_rejects_incomplete_pull(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Re-review #3 & #4: re-probe termination after escalation; verify length/sha256 before replace/delete."""
+    monkeypatch.setattr(capture, "_wait", lambda _s: None)
+    monkeypatch.setattr(capture.tools, "adb_path", lambda: "/usr/bin/adb")
+    monkeypatch.setattr(capture, "_adb_pull_to", lambda remote, tmp, serial=None: False)
+
+    # A) Process remains owned after escalation -> cleanup_verified=False, pidfile & remote pcapng kept
+    cmds_alive: list[str] = []
+    probes_alive = iter(["FXAPK_ECAP=owned\n", "FXAPK_ECAP=owned\n"])
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: (cmds_alive.append(cmd), True)[1])
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: next(probes_alive))
+    monkeypatch.setattr(capture, "_adb_root_stream_file", lambda remote, tmp, serial=None: False)
+    h_alive = capture._EcaptureHandle(
+        remote_pcapng="/data/local/tmp/fxapk_ecap_default_aaaa1111bbbb2222.pcapng",
+        pid_path="/data/local/tmp/fxapk_ecap_default_aaaa1111bbbb2222.pid",
+        serial="dev1",
+    )
+    assert capture._stop_ecapture(h_alive, tmp_path / "alive") == (None, None)
+    assert h_alive.cleanup_verified is False
+    assert not any("rm -f" in c for c in cmds_alive)
+    assert any(h_alive.pid_path in w for w in h_alive.cleanup_warnings)
+
+    # A2) Process stays alive even though pull succeeds -> remote pcapng & pidfile MUST still be retained
+    out_alive_pull = tmp_path / "alive_pull"
+    out_alive_pull.mkdir()
+    full_blob = _pcapng_shb("<") + _pcapng_idb("<") + _pcapng_dsb(b"CLIENT_RANDOM 11 22\n", endian="<")
+    full_sha = hashlib.sha256(full_blob).hexdigest()
+    cmds_ap: list[str] = []
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: (cmds_ap.append(cmd), True)[1])
+    monkeypatch.setattr(
+        capture, "_adb_root_stream_file",
+        lambda remote, tmp, serial=None: (tmp.write_bytes(full_blob), True)[1],
+    )
+    monkeypatch.setattr(
+        capture, "_adb_root_capture",
+        lambda cmd, serial=None: (
+            f"FXAPK_SIZE={len(full_blob)}\nFXAPK_SHA256={full_sha}\n"
+            if "FXAPK_SIZE=" in cmd
+            else "FXAPK_ECAP=owned\n"
+        ),
+    )
+    h_ap = capture._EcaptureHandle(
+        remote_pcapng="/data/local/tmp/fxapk_ecap_default_aaaa9999bbbb8888.pcapng",
+        pid_path="/data/local/tmp/fxapk_ecap_default_aaaa9999bbbb8888.pid",
+        serial="dev1",
+    )
+    got_ap, _ = capture._stop_ecapture(h_ap, out_alive_pull)
+    assert got_ap == out_alive_pull / "ecapture.pcapng" and h_ap.cleanup_verified is False
+    assert not any("rm -f" in c for c in cmds_ap)
+
+    # B) Truncated exec-out stream with valid SHB header -> rejected, existing local & remote untouched
+    out_trunc = tmp_path / "trunc"
+    out_trunc.mkdir()
+    existing_local = out_trunc / "ecapture.pcapng"
+    existing_local.write_bytes(b"PRIOR_LOCAL_CAPTURE")
+    truncated_blob = _pcapng_shb("<")  # 28 bytes, passes _floor_pcap_valid!
+    assert len(truncated_blob) < len(full_blob)
+    cmds_trunc: list[str] = []
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: (cmds_trunc.append(cmd), True)[1])
+    monkeypatch.setattr(
+        capture, "_adb_root_stream_file",
+        lambda remote, tmp, serial=None: (tmp.write_bytes(truncated_blob), True)[1],
+    )
+    monkeypatch.setattr(
+        capture, "_adb_root_capture",
+        lambda cmd, serial=None: (
+            f"FXAPK_SIZE={len(full_blob)}\nFXAPK_SHA256={hashlib.sha256(full_blob).hexdigest()}\n"
+            if "FXAPK_SIZE=" in cmd
+            else "FXAPK_ECAP=exited\n"
+        ),
+    )
+    h_trunc = capture._EcaptureHandle(
+        remote_pcapng="/data/local/tmp/fxapk_ecap_default_cccc3333dddd4444.pcapng",
+        pid_path="/data/local/tmp/fxapk_ecap_default_cccc3333dddd4444.pid",
+        serial="dev1",
+    )
+    assert capture._stop_ecapture(h_trunc, out_trunc) == (None, None)
+    assert existing_local.read_bytes() == b"PRIOR_LOCAL_CAPTURE"
+    assert not any(h_trunc.remote_pcapng in c for c in cmds_trunc)
+    assert any("长度/SHA-256" in w for w in h_trunc.cleanup_warnings)
+
+    # C) Unconfirmable remote integrity (neither size nor sha256) -> fail closed
+    cmds_none: list[str] = []
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: (cmds_none.append(cmd), True)[1])
+    monkeypatch.setattr(
+        capture, "_adb_root_stream_file",
+        lambda remote, tmp, serial=None: (tmp.write_bytes(full_blob), True)[1],
+    )
+    monkeypatch.setattr(
+        capture, "_adb_root_capture",
+        lambda cmd, serial=None: "" if "FXAPK_SIZE=" in cmd else "FXAPK_ECAP=exited\n",
+    )
+    assert capture._stop_ecapture(h_trunc, out_trunc) == (None, None)
+    assert not any(h_trunc.remote_pcapng in c for c in cmds_none)
+
+    # D) Size-only fallback (sha256sum unavailable) with exact length -> accepted
+    monkeypatch.setattr(
+        capture, "_adb_root_capture",
+        lambda cmd, serial=None: (
+            f"FXAPK_SIZE={len(full_blob)}\n" if "FXAPK_SIZE=" in cmd else "FXAPK_ECAP=exited\n"
+        ),
+    )
+    got_local, _ = capture._stop_ecapture(h_trunc, out_trunc)
+    assert got_local == existing_local and got_local.read_bytes() == full_blob
+
+
+def test_ecapture_preserves_existing_binary_on_push_failure_and_startup_cleanup_unverified(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Re-review #3 & #5: failed push/chmod/mv preserves /data/local/tmp/ecapture; unverified launch cleanup retains pid."""
+    monkeypatch.setattr(provision, "device_abi", lambda serial=None: "arm64-v8a")
+    monkeypatch.delenv("FXAPK_ECAPTURE_SHA256", raising=False)
+    host_bin = tmp_path / "ecapture_new"
+    host_bin.write_bytes(_valid_arm64_elf(3) + b"\x01" * 16)
+    monkeypatch.setenv("FXAPK_ECAPTURE_BIN", str(host_bin))
+
+    cmds: list[str] = []
+    monkeypatch.setattr(capture, "_adb", lambda args, serial=None: False)
+    monkeypatch.setattr(
+        provision, "_adb_root_shell",
+        lambda cmd, serial=None: (cmds.append(cmd), "sha256sum" not in cmd)[1],
+    )
+    rec: dict[str, Any] = {}
+    assert capture._find_or_push_ecapture("dev1", receipt=rec) is None
+    assert rec["reason"] == "push_failed"
+    assert not any("rm -f '/data/local/tmp/ecapture'" in c for c in cmds)
+
+    # Startup failure where post-cleanup probe still reports owned -> receipt records cleanup_verified=False, no rm
+    monkeypatch.setattr(capture.tools, "adb_path", lambda: "/usr/bin/adb")
+    monkeypatch.setattr(capture, "_find_or_push_ecapture", lambda serial=None, **_k: "/data/local/tmp/ecapture")
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("10001",))
+    monkeypatch.setattr(capture, "_discover_ecapture_libssl", lambda pkg, serial=None: "")
+    start_cmds: list[str] = []
+    monkeypatch.setattr(
+        provision, "_adb_root_shell",
+        lambda cmd, serial=None: (start_cmds.append(cmd), "nohup" not in cmd)[1],
+    )
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: "FXAPK_ECAP=owned\n")
+    srec: dict[str, Any] = {}
+    assert capture._start_ecapture("com.example.app", tmp_path, "dev1", receipt=srec) is None
+    assert srec["reason"] == "launch_failed" and srec["cleanup_verified"] is False
+    assert srec["pid_path"].endswith(".pid")
+    assert not any("rm -f" in c and "nohup" not in c for c in start_cmds)
+
+
+def test_ecapture_live_pidof_disambiguation_and_cred_overlap_guards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Re-review #8 & #9: unique live pidof+cmdline narrows multi-UID; creds without proven overlap stay separate."""
+    monkeypatch.setattr(capture.tools, "adb_path", lambda: "/usr/bin/adb")
+    monkeypatch.setattr(capture, "_find_or_push_ecapture", lambda serial=None, **_k: "/data/local/tmp/ecapture")
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("10100", "99910100"))
+    monkeypatch.setattr(capture, "_discover_ecapture_libssl", lambda pkg, serial=None: "")
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: True)
+
+    # 1) Multiple PIDs -> fail closed
+    monkeypatch.setattr(capture, "_adb_capture", lambda args, serial=None: "1234 5678\n")
+    assert capture._start_ecapture("com.example.app", tmp_path, "dev1") is None
+
+    # 2) Single PID whose cmdline is wrong -> fail closed
+    monkeypatch.setattr(capture, "_adb_capture", lambda args, serial=None: "1234\n")
+    monkeypatch.setattr(
+        capture, "_adb_root_capture",
+        lambda cmd, serial=None: "com.other.app\x00" if "cmdline" in cmd else "Uid:\t99910100\n",
+    )
+    assert capture._start_ecapture("com.example.app", tmp_path, "dev1") is None
+
+    # 3) Single PID whose cmdline matches package -> narrows to 99910100
+    monkeypatch.setattr(
+        capture, "_adb_root_capture",
+        lambda cmd, serial=None: "com.example.app\x00" if "cmdline" in cmd else "Uid:\t99910100\n",
+    )
+    h = capture._start_ecapture("com.example.app", tmp_path, "dev1")
+    assert h is not None and h.uid == "99910100"
+
+    # 4) Credential TSV with 7 appended meta cols (17-col H12 and 22-col H3)
+    h12_meta = "\t".join([
+        "api.example.test", "", "GET", "", "/poll", "", "Bearer synth_tok_1", "", "", "",
+        "1700000200.25", "198.51.100.9", "", "51234", "", "443", "",
+    ])
+    parsed = tshark_backend.parse_decrypted_credentials(h12_meta)
+    assert len(parsed) == 1
+    assert parsed[0]["_capture_meta"] == {
+        "epoch": 1700000200.25, "dst_ip": "198.51.100.9", "src_port": 51234, "dst_port": 443,
+    }
+    h3_meta = "\t".join([
+        "", "", "", "", "", "", "", "", "", "",
+        "q.example.test", "POST", "/h3", "Bearer synth_tok_2", "",
+        "1700000201.5", "", "2001:db8::9", "", "51236", "", "443",
+    ])
+    parsed_h3 = tshark_backend.parse_decrypted_credentials(h3_meta)
+    assert len(parsed_h3) == 1 and parsed_h3[0]["_capture_meta"] == {
+        "epoch": 1700000201.5, "dst_ip": "2001:db8::9", "src_port": 51236, "dst_port": 443,
+    }
+    base_req = parsed[0]
+    far_req = {**base_req, "_capture_meta": {**base_req["_capture_meta"], "epoch": 1700000210.0}}
+    diff_port = {**base_req, "_capture_meta": {**base_req["_capture_meta"], "src_port": 51235}}
+    no_meta = {k: v for k, v in base_req.items() if k != "_capture_meta"}
+
+    for label, r1, r2, w1, w2 in (
+        ("non_overlapping_epoch", base_req, far_req, (1700000190.0, 1700000220.0), (1700000190.0, 1700000220.0)),
+        ("different_src_port", base_req, diff_port, (1700000190.0, 1700000220.0), (1700000190.0, 1700000220.0)),
+        ("disjoint_windows", base_req, {**base_req, "_capture_meta": {**base_req["_capture_meta"], "epoch": 1700000200.8}}, (1700000190.0, 1700000200.3), (1700000200.7, 1700000210.0)),
+        ("missing_meta", no_meta, no_meta, (1700000190.0, 1700000220.0), (1700000190.0, 1700000220.0)),
+    ):
+        ev_list: list[dict[str, Any]] = []
+        obs: dict[str, list[tuple[float, tuple[float, float] | None]]] = {}
+        mapping = {str(tmp_path / "f1.pcap"): [r1], str(tmp_path / "f2.pcapng"): [r2]}
+        tmod = types.SimpleNamespace(extract_decrypted_credentials=lambda p, _kl, _m=mapping: _m[p])
+        capture._collect_decrypted_credentials(tmp_path / "f1.pcap", tmp_path / "tls.keys", ev_list, obs, tmod, file_window=w1)
+        capture._collect_decrypted_credentials(tmp_path / "f2.pcapng", tmp_path / "tls.keys", ev_list, obs, tmod, file_window=w2)
+        assert len(ev_list) == 2, f"expected separate events for {label}"
+
+
+def test_run_tshark_http_legacy_filter_fallback_and_separate_ecapture_parse_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Re-review #10 & #11: older tshark plaintext filter falls back to ssl; eCapture parse failure spares floor status."""
+    from fxapk.dynamic import pcap_ingest
+
+    monkeypatch.setattr(tshark_backend.tools.shutil, "which", lambda _n: "/usr/bin/tshark")
+    seen_filters: list[str] = []
+    http_row = "plain.example.test\tGET\t/cfg\tua\t198.51.100.7\t80\n"
+
+    def _legacy_tshark(cmd: list[str], **kw: Any) -> Any:
+        flt = cmd[cmd.index("-Y") + 1]
+        seen_filters.append(flt)
+        if flt == "http.request && !ssl":
+            kw["stdout"].write(http_row.encode("utf-8"))
+            return types.SimpleNamespace(returncode=0)
+        return types.SimpleNamespace(returncode=2)
+
+    monkeypatch.setattr(tshark_backend.subprocess, "run", _legacy_tshark)
+    reqs = tshark_backend.extract_http("cap.pcap")
+    assert [r.host for r in reqs] == ["plain.example.test"]
+    assert seen_filters == [
+        "http.request && !(tls || quic)",
+        "http.request && !(ssl || quic)",
+        "http.request && !ssl",
+    ]
+
+    # Floor ok + eCapture parse_error -> _merge_pcap_summaries keeps floor parse_status="ok"
+    ok_floor = pcap_ingest.PcapSummary(flows=[], parse_status="ok")
+    bad_ec = pcap_ingest.PcapSummary(flows=[], parse_status="parse_error", error="corrupt")
+    merged = capture._merge_pcap_summaries(ok_floor, bad_ec)
+    assert merged.parse_status == "ok"
+
+    # End-to-end _ingest_ecapture_pcapng + _finalize_socket_snapshot_status keeps floor ok & emits warning
+    ec_file = tmp_path / "ecapture.pcapng"
+    ec_file.write_bytes(_pcapng_shb("<"))
+    monkeypatch.setattr(pcap_ingest, "parse_pcap", lambda _p: bad_ec)
+    pb: list[str] = []
+    warns: list[str] = []
+    combined, ec_sum, ec_status = capture._ingest_ecapture_pcapng(ec_file, [], pb, warns, ok_floor)
+    assert combined.parse_status == "ok" and ec_sum is bad_ec and ec_status == "parse_error"
+    assert warns and any("parse_error" in w for w in warns)
+    snap = {"status": "no_target_match"}
+    capture._finalize_socket_snapshot_status(snap, ok_floor, attribution_failed=False)
+    assert snap["status"] == "no_target_match"
+    qual = capture._build_capture_quality(combined, [], {}, channel_ready=True, floor_parse_status="ok")
+    assert qual["floor_parse_status"] == "ok"

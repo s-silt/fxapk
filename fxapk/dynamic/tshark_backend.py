@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 import subprocess
 import sys
 import tempfile
@@ -93,36 +94,54 @@ def has_tshark() -> bool:
     return bool(tools.executable_path("tshark"))
 
 
+_HTTP_FILTERS = (
+    "http.request && !(tls || quic)",
+    "http.request && !(ssl || quic)",
+    "http.request && !ssl",
+)
+
+
 def run_tshark_http(pcap_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | None:
     """跑 ``tshark -Y http.request -T fields ...`` 抽明文 HTTP 请求 → TSV 文本。tshark 缺/超时/出错 → None。
 
     ``-E occurrence=f``：同帧多值字段只取首次（否则 tshark 逗号聚合会让 host="a,b"）。stdout 落临时文件、
     只读回 _MAX_OUTPUT 字节（内存有界，绝不 OOM）；UTF-8 解码（tshark 全平台输出 UTF-8，errors=replace 永不抛）；
-    达上限即丢拦腰截断的末行（防半截假域名）。
+    达上限即丢拦腰截断的末行（防半截假域名）。旧版 tshark 不认 ``tls``/``quic`` 时逐级回退 ``ssl`` 过滤器。
     """
     bin_ = tools.executable_path("tshark")
     if not bin_:
         return None
-    cmd = [bin_, "-r", str(pcap_path), "-Y", "http.request && !(tls || quic)", "-T", "fields", "-E", "occurrence=f"]
-    for f in _HTTP_FIELDS:
-        cmd += ["-e", f]
-    try:
-        with tempfile.TemporaryFile() as tmp:
-            proc = subprocess.run(
-                cmd,
-                stdout=tmp,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout,
-                check=False,
-                creationflags=(subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0),
+    raw = b""
+    last_rc = 0
+    for idx, display_filter in enumerate(_HTTP_FILTERS):
+        cmd = [bin_, "-r", str(pcap_path), "-Y", display_filter, "-T", "fields", "-E", "occurrence=f"]
+        for f in _HTTP_FIELDS:
+            cmd += ["-e", f]
+        try:
+            with tempfile.TemporaryFile() as tmp:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=tmp,
+                    stderr=subprocess.DEVNULL,
+                    timeout=timeout,
+                    check=False,
+                    creationflags=(subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0),
+                )
+                last_rc = proc.returncode
+                tmp.seek(0)
+                raw = tmp.read(_MAX_OUTPUT)  # 读侧封顶 → 内存有界
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            logger.warning("[tshark] 运行超时/失败（降级为空）", exc_info=True)
+            return None
+        if last_rc == 0 or raw:
+            break
+        if idx + 1 < len(_HTTP_FILTERS):
+            logger.warning(
+                "[tshark] 明文 HTTP 过滤器 %r 非零退出(%s)且空产出，回退试 %r（疑似旧版 tshark）",
+                display_filter, last_rc, _HTTP_FILTERS[idx + 1],
             )
-            if proc.returncode != 0:
-                logger.warning("[tshark] 非零退出码 %s（降级继续；可能坏 pcap / 不支持的格式）", proc.returncode)
-            tmp.seek(0)
-            raw = tmp.read(_MAX_OUTPUT)  # 读侧封顶 → 内存有界
-    except (subprocess.TimeoutExpired, OSError, ValueError):
-        logger.warning("[tshark] 运行超时/失败（降级为空）", exc_info=True)
-        return None
+    if last_rc != 0:
+        logger.warning("[tshark] 非零退出码 %s（降级继续；可能坏 pcap / 不支持的格式）", last_rc)
     text = raw.decode("utf-8", "replace")
     if len(raw) >= _MAX_OUTPUT:  # 达上限 = 可能被截断 → 丢拦腰末行（rfind 无 \n 得空串，安全降级）
         text = text[: text.rfind("\n") + 1]
@@ -228,6 +247,18 @@ _CRED_FIELDS = _CRED_FIELDS_H12 + (
     "http3.headers.authorization",  # 13
     "http3.headers.cookie",         # 14
 )
+#: 凭据包级关联元数据（7 列；与 10/15 列基线相加为 17/22 列，零列数冲突），仅用于跨文件重叠去重，不落盘。
+_CRED_META_FIELDS = (
+    "frame.time_epoch",
+    "ip.dst",
+    "ipv6.dst",
+    "tcp.srcport",
+    "udp.srcport",
+    "tcp.dstport",
+    "udp.dstport",
+)
+_CRED_QUERY_FIELDS_H12 = _CRED_FIELDS_H12 + _CRED_META_FIELDS
+_CRED_QUERY_FIELDS = _CRED_FIELDS + _CRED_META_FIELDS
 
 
 def _run_tshark_decrypt(
@@ -295,10 +326,10 @@ def run_tshark_decrypt(pcap_path: str, keylog_path: str, timeout: float = _TSHAR
 
 
 def run_tshark_decrypt_creds(pcap_path: str, keylog_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | None:
-    """用 NSS Key Log 解密抽带 Authorization/Cookie 的 HTTP/1.1+HTTP/2+HTTP/3 请求 → TSV。"""
+    """用 NSS Key Log 解密抽带 Authorization/Cookie 的 HTTP/1.1+HTTP/2+HTTP/3 请求（含包级关联列）→ TSV。"""
     return _run_tshark_decrypt(
-        pcap_path, keylog_path, _CRED_FILTER, _CRED_FIELDS, timeout,
-        fallback_filter=_CRED_FILTER_H12, fallback_fields=_CRED_FIELDS_H12,
+        pcap_path, keylog_path, _CRED_FILTER, _CRED_QUERY_FIELDS, timeout,
+        fallback_filter=_CRED_FILTER_H12, fallback_fields=_CRED_QUERY_FIELDS_H12,
         ssl_filter=_CRED_FILTER_SSL,
     )
 
@@ -383,8 +414,47 @@ def extract_decrypted_http(pcap_path: str, keylog_path: str) -> list[HttpRequest
     return parse_decrypted_fields(text)
 
 
+def _parse_cred_capture_meta(cols: list[str], offset: int) -> dict[str, Any] | None:
+    """解析追加的 7 列包级关联元数据（epoch/dst_ip/src_port/dst_port）；全无效时返回 None。"""
+    epoch: float | None = None
+    raw_epoch = _col(cols, offset)
+    if raw_epoch:
+        try:
+            val = float(raw_epoch)
+            if math.isfinite(val) and val > 0:
+                epoch = val
+        except ValueError:
+            epoch = None
+    dst_ip = ""
+    raw_ip = _col(cols, offset + 1) or _col(cols, offset + 2)
+    if raw_ip:
+        try:
+            dst_ip = str(ipaddress.ip_address(raw_ip))
+        except ValueError:
+            dst_ip = ""
+
+    def _port(a: str, b: str) -> int | None:
+        raw_p = a or b
+        if raw_p.isdigit():
+            p = int(raw_p)
+            if 0 < p <= 65535:
+                return p
+        return None
+
+    src_port = _port(_col(cols, offset + 3), _col(cols, offset + 4))
+    dst_port = _port(_col(cols, offset + 5), _col(cols, offset + 6))
+    if epoch is None and not dst_ip and src_port is None and dst_port is None:
+        return None
+    return {
+        "epoch": epoch,
+        "dst_ip": dst_ip,
+        "src_port": src_port,
+        "dst_port": dst_port,
+    }
+
+
 def parse_decrypted_credentials(text: str) -> list[dict[str, Any]]:
-    """解析凭据 TSV（兼容 15 列 H1+H2+H3 与 10 列 H1+H2）→ **未脱敏** raw credential payload 列表。绝不抛。
+    """解析凭据 TSV（兼容 10/15 列基线与 17/22 列含包级关联元数据）→ **未脱敏** raw credential payload 列表。绝不抛。
 
     ★脱敏不在此做（本模块不依赖 cryptohook）：caller（capture）须对每条 payload 调
     ``cryptohook.normalize_credential_event`` 脱敏后再落库/落报告，绝不把明文 token 写进 runtime_report.json。
@@ -395,14 +465,17 @@ def parse_decrypted_credentials(text: str) -> list[dict[str, Any]]:
         return out
     n_h3 = len(_CRED_FIELDS)
     n_h12 = len(_CRED_FIELDS_H12)
+    n_h3_meta = len(_CRED_QUERY_FIELDS)
+    n_h12_meta = len(_CRED_QUERY_FIELDS_H12)
     for line in text.splitlines():
         if len(out) >= _MAX_REQUESTS:
             break
         if not line.strip():
             continue
         cols = line.split("\t")
-        is_h3 = len(cols) == n_h3
-        is_h12 = len(cols) == n_h12
+        ncols = len(cols)
+        is_h3 = ncols in (n_h3, n_h3_meta)
+        is_h12 = ncols in (n_h12, n_h12_meta)
         if not (is_h3 or is_h12):  # 列数≠预期（tab 溢出，凭据头值不可信）→ 丢弃
             continue
         host = _col(cols, 0) or _col(cols, 1) or (_col(cols, 10) if is_h3 else "")
@@ -419,12 +492,17 @@ def parse_decrypted_credentials(text: str) -> list[dict[str, Any]]:
             headers["Cookie"] = cookie
         if not headers:  # 无凭据头 → 无取证价值
             continue
-        out.append({
+        item: dict[str, Any] = {
             "source": "tls-decrypted",
             "url": f"https://{host}{uri}" if uri.startswith("/") else f"https://{host}",
             "method": method,
             "headers": headers,
-        })
+        }
+        if ncols in (n_h3_meta, n_h12_meta):
+            meta = _parse_cred_capture_meta(cols, n_h3 if ncols == n_h3_meta else n_h12)
+            if meta is not None:
+                item["_capture_meta"] = meta
+        out.append(item)
     return out
 
 

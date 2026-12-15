@@ -29,6 +29,7 @@ _ECAPTURE_SHA256_ENV = "FXAPK_ECAPTURE_SHA256"
 _ECAPTURE_REMOTE = "/data/local/tmp/ecapture"
 _ECAPTURE_ARM64_ABIS = frozenset({"arm64-v8a", "arm64", "aarch64"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_SAFE_REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 ECAPTURE_REMOTE_CHECK_CMD = f'[ "$(id -u)" = 0 ] && test -x {_ECAPTURE_REMOTE}'
 
 
@@ -55,15 +56,21 @@ def configured_ecapture_sha256() -> tuple[str | None, bool]:
     return (parsed, False) if parsed is not None else (None, True)
 
 
-def ecapture_remote_sha256_cmd(expected_sha256: str) -> str:
-    """构造以 root 校验远端 ``/data/local/tmp/ecapture`` 非符号链接、可执行且 SHA-256 精确匹配的 shell 命令。"""
+def ecapture_remote_sha256_cmd(expected_sha256: str, remote_path: str = _ECAPTURE_REMOTE) -> str:
+    """构造以 root 校验远端文件非符号链接、可执行且 SHA-256 精确匹配的 shell 命令。"""
     digest = parse_ecapture_sha256(expected_sha256)
     if digest is None:
         raise ValueError("invalid ecapture sha256")
+    if (
+        not isinstance(remote_path, str)
+        or not _SAFE_REMOTE_PATH_RE.fullmatch(remote_path)
+        or ".." in remote_path
+    ):
+        raise ValueError("invalid remote ecapture path")
     return (
-        f'[ "$(id -u)" = 0 ] && test -f {_ECAPTURE_REMOTE} '
-        f'&& ! test -L {_ECAPTURE_REMOTE} && test -x {_ECAPTURE_REMOTE} '
-        f'&& out=$(sha256sum {_ECAPTURE_REMOTE} 2>/dev/null) '
+        f'[ "$(id -u)" = 0 ] && test -f {remote_path} '
+        f'&& ! test -L {remote_path} && test -x {remote_path} '
+        f'&& out=$(sha256sum {remote_path} 2>/dev/null) '
         f'&& set -- $out && [ "$(printf %s "$1" | tr A-F a-f)" = {digest} ]'
     )
 
