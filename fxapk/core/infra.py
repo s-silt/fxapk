@@ -361,6 +361,9 @@ KNOWN_INFRA: frozenset[str] = frozenset(
         # ---- 代码托管 / CI ----
         "gitee.com",
         "travisci.net",             # Travis CI 持续集成
+        # ---- 公开文本托管 / 粘贴板平台（裸域属公共基础设施，具体死信箱 URL 走 REMOTE_CONFIG）----
+        "telegra.ph",
+        "pastebin.com",
         # ---- 多媒体 / 编解码标准与厂商（DASH/AV1/音频专利引用）----
         "dashif.org",               # DASH Industry Forum
         "aomedia.org",              # AV1 编解码联盟

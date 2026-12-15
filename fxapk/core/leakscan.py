@@ -462,6 +462,24 @@ ALLOWED_DOMAINS: frozenset[str] = frozenset({
     "android.com",
     "w3.org",
     "apache.org",
+    # 死信箱 / 公共托管与对象存储平台域名（规则/分析器判据与测试夹具需字面引用）
+    "gitee.com",
+    "telegra.ph",
+    "pastebin.com",
+    "telegram.org",
+    "t.me",
+    "aliyuncs.com",
+    "myqcloud.com",
+    "myhuaweicloud.com",
+    "amazonaws.com",
+    "r2.cloudflarestorage.com",
+    "clouddn.com",
+    "qiniucdn.com",
+    "qbox.me",
+    "qnssl.com",
+    "upaiyun.com",
+    "upcdn.net",
+    "bspapp.com",
 })
 
 #: 允许的域名后缀（含其全部子域）。★提供方的 API 子域（``api.abuseipdb.com`` /
@@ -502,6 +520,22 @@ ALLOWED_DOMAIN_SUFFIXES: tuple[str, ...] = (
     ".iana.org",
     ".python.org",
     ".pypi.org",
+    ".gitee.com",
+    ".telegra.ph",
+    ".pastebin.com",
+    ".telegram.org",
+    ".aliyuncs.com",
+    ".myqcloud.com",
+    ".myhuaweicloud.com",
+    ".amazonaws.com",
+    ".r2.cloudflarestorage.com",
+    ".clouddn.com",
+    ".qiniucdn.com",
+    ".qbox.me",
+    ".qnssl.com",
+    ".upaiyun.com",
+    ".upcdn.net",
+    ".bspapp.com",
 )
 
 #: 常见 TLD 白名单。名单外的 TLD 不判为域名——这既压掉 ``foo.py`` / ``libx.so`` /

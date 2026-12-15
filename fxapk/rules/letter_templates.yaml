@@ -87,6 +87,12 @@ PACKER:
   target_desc: 涉案样本使用的加固服务，其后台可关联接入账号
   evidence_lead_in: 为核实加固服务接入主体，建议依法调取以下材料：
 
+REMOTE_CONFIG:
+  title: 协查（远程配置/托管对象归属）函
+  recipient_hint: 受文机关为该对象存储 / 代码托管平台运营主体（据线索推导的候选）
+  target_desc: 涉案样本静态提取的远程配置 / 死信箱对象地址，用于动态下发或中转业务端点配置
+  evidence_lead_in: 为核实对象上传者、存储桶归属主体及涉案时段访问日志，建议依法调取以下材料：
+
 # 缺模板兜底：通用话术，保证任何 category 都能成文不崩。
 _default:
   title: 协查函

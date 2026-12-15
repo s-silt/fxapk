@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+from html.parser import HTMLParser
 import json
 import logging
 import re
@@ -64,6 +65,22 @@ _IPV4_RE = re.compile(r"""(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])""")
 _BASE64_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 # 严格 hex 文本形态：仅 ASCII 十六进制字符、无空白、无 0x 前缀、偶数长度且至少 2 字节。
 _STRICT_HEX_RE = re.compile(r"^[0-9A-Fa-f]{4,}$")
+# HTML 死信箱正文剥离（如 telegra.ph）：仅提取语义正文容器，剔除平台外框 chrome 链接。
+_HTML_PAYLOAD_TAGS: frozenset[str] = frozenset({"article", "main", "p", "pre", "code"})
+_HTML_LEAF_TAGS: frozenset[str] = frozenset({"p", "pre", "code"})
+_HTML_SKIP_TAGS: frozenset[str] = frozenset({
+    "script", "style", "head", "nav", "footer", "header", "noscript", "title",
+})
+_HTML_CHROME_HOSTS: frozenset[str] = frozenset({
+    "telegra.ph", "telegram.org", "t.me", "pastebin.com",
+    "github.com", "githubusercontent.com", "gitee.com",
+    "w3.org",
+})
+_HTML_B64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=_-])([A-Za-z0-9+/]{16,}={0,2})(?![A-Za-z0-9+/=_-])")
+_HTML_HEX_TOKEN_RE = re.compile(r"(?<![0-9A-Fa-f])([0-9A-Fa-f]{16,})(?![0-9A-Fa-f])")
+_MAX_HTML_BLOCKS = 128
+_MAX_HTML_CANDIDATES = 6
+_MAX_HTML_TEXT_CHARS = 262_144
 
 _ExplicitRecipe = tuple[list[str], CryptoRecipe]
 _StepRecipe = tuple[tuple[str, ...], CryptoRecipe, str, str]
@@ -319,6 +336,9 @@ def decode_config_blob(
                     frontier_truncated = True
                     break
                 json_prefix = _starts_with_json(text)
+                if not json_prefix and "html-peel" not in chain and _looks_like_html(text):
+                    expandable.append((data, text, chain, step_recipes, None))
+                    continue
                 large_non_json = len(text) > 262_144 and not json_prefix
                 if large_non_json and "aes" not in chain:
                     transport = _transport_shape(text, tracker)
@@ -796,6 +816,25 @@ def _expand_node(
     if not require_auth and not tracker.exhausted and _looks_zlib_header(data):
         _try_inflate(15, "zlib")
 
+    if (
+        not require_auth
+        and text is not None
+        and not tracker.exhausted
+        and "html-peel" not in chain
+        and _looks_like_html(text)
+    ):
+        html_payloads, html_incomplete = _extract_html_payload_candidates(
+            text, tracker, has_recipes=bool(explicit_recipes),
+        )
+        if html_incomplete:
+            incomplete = True
+        for payload in html_payloads:
+            if not _has_slot():
+                tracker.capped = True
+                incomplete = True
+                break
+            _emit(payload, "html-peel", None)
+
     # 缓存本节点的 base64 / strict-hex 解析，供普通剥壳与显式配方复用（避免重复分配与重复扣费）。
     b64_text: str | None = None
     b64_cached: tuple[bytes | None, str] | None = None
@@ -1101,6 +1140,232 @@ def _as_text(data: bytes) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+def _looks_like_html(text: str) -> bool:
+    """O(1) 判断文本是否为 HTML 页面（避免对 JSON/Base64/Hex/纯文本增加工作预算）。"""
+    if len(text) < 12:
+        return False
+    head = text[:512].lstrip("\ufeff \t\r\n").lower()
+    if not head.startswith("<"):
+        return False
+    return head.startswith((
+        "<!doctype html", "<html", "<head", "<body", "<article", "<main",
+    )) or "<article" in head or "<main" in head or "<body" in head
+
+
+def _is_html_chrome_host(host: str) -> bool:
+    h = host.strip().lower().rstrip(".")
+    return bool(h) and any(h == marker or h.endswith("." + marker) for marker in _HTML_CHROME_HOSTS)
+
+
+class _DeadDropHtmlExtractor(HTMLParser):
+    """提取 HTML 正文容器（article/main/p/pre/code）内的纯文本块，过滤平台 chrome 链接。"""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.blocks: list[str] = []
+        self._buf: list[str] = []
+        self._skip_depth = 0
+        self._container_depth = 0
+        self._leaf_depth = 0
+        self._a_chrome_stack: list[bool] = []
+        self._chrome_link_depth = 0
+        self._chars = 0
+
+    def _flush(self) -> None:
+        if not self._buf:
+            return
+        text = "".join(self._buf).strip()
+        self._buf.clear()
+        if text and len(self.blocks) < _MAX_HTML_BLOCKS:
+            self.blocks.append(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _HTML_SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if t == "a":
+            href = next((v for k, v in attrs if k.lower() == "href" and v), "")
+            host = textutil.host_from_url(href) if "://" in href else ""
+            is_chrome = bool(host and _is_html_chrome_host(host))
+            self._a_chrome_stack.append(is_chrome)
+            if is_chrome:
+                self._chrome_link_depth += 1
+            return
+        if t in _HTML_LEAF_TAGS:
+            if self._leaf_depth == 0:
+                self._flush()
+            self._leaf_depth += 1
+        elif t in ("article", "main"):
+            self._container_depth += 1
+        elif t == "br" and self._buf:
+            self._buf.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _HTML_SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if t == "a":
+            if self._a_chrome_stack and self._a_chrome_stack.pop():
+                self._chrome_link_depth = max(0, self._chrome_link_depth - 1)
+            return
+        if t in _HTML_LEAF_TAGS:
+            if self._leaf_depth > 0:
+                self._leaf_depth -= 1
+                if self._leaf_depth == 0:
+                    self._flush()
+        elif t in ("article", "main"):
+            if self._container_depth > 0:
+                self._container_depth -= 1
+                if self._container_depth == 0:
+                    self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0 or self._chrome_link_depth > 0:
+            return
+        if self._leaf_depth <= 0 and self._container_depth <= 0:
+            return
+        if len(self.blocks) >= _MAX_HTML_BLOCKS or self._chars >= _MAX_HTML_TEXT_CHARS:
+            return
+        remaining = _MAX_HTML_TEXT_CHARS - self._chars
+        chunk = data[:remaining]
+        self._buf.append(chunk)
+        self._chars += len(chunk)
+
+    def finish(self) -> list[str]:
+        self._flush()
+        return self.blocks
+
+
+def _is_plausible_b64_payload(tok: str, *, has_recipes: bool) -> bool:
+    if not _looks_base64(tok, min_len=16):
+        return False
+    has_mix = (
+        any(ch in "+/=" for ch in tok)
+        or (any(ch.isdigit() for ch in tok) and any(ch.isalpha() for ch in tok))
+        or (any(ch.isupper() for ch in tok) and any(ch.islower() for ch in tok))
+    )
+    if not has_mix:
+        return False
+    decoded = _b64(tok)
+    if decoded is None:
+        return False
+    if has_recipes:
+        return True
+    if decoded[:2] == b"\x1f\x8b" or _looks_zlib_header(decoded):
+        return True
+    return _as_text(decoded) is not None
+
+
+def _is_plausible_hex_payload(tok: str, *, has_recipes: bool) -> bool:
+    if len(tok) < 16 or not _looks_strict_hex(tok):
+        return False
+    if not (any(ch.isdigit() for ch in tok) and any(ch.isalpha() for ch in tok)):
+        return False
+    decoded = _decode_strict_hex(tok, shape_verified=True)
+    if decoded is None:
+        return False
+    if has_recipes:
+        return True
+    if decoded[:2] == b"\x1f\x8b" or _looks_zlib_header(decoded):
+        return True
+    return _as_text(decoded) is not None
+
+
+def _strip_chrome_hosts_from_text(text: str) -> str:
+    def _clean_url(match: re.Match[str]) -> str:
+        host = textutil.host_from_url(match.group(0))
+        return " " if _is_html_chrome_host(host) else match.group(0)
+
+    def _clean_domain(match: re.Match[str]) -> str:
+        return " " if _is_html_chrome_host(match.group(1)) else match.group(0)
+
+    return _DOMAIN_RE.sub(_clean_domain, _URL_RE.sub(_clean_url, text))
+
+
+def _extract_html_payload_candidates(
+    text: str,
+    tracker: _BudgetTracker,
+    *,
+    has_recipes: bool,
+) -> tuple[list[bytes], bool]:
+    """从 HTML 正文容器提取内嵌 Base64/Hex/JSON/密文或过滤 chrome 后的明文端点载荷。"""
+    if not tracker.reserve_work(len(text)):
+        return [], True
+    parser = _DeadDropHtmlExtractor()
+    parser.feed(text)
+    parser.close()
+    blocks = parser.finish()
+    if not blocks:
+        return [], False
+
+    encoded: list[bytes] = []
+    seen_payloads: set[bytes] = set()
+
+    def _add_candidate(raw_bytes: bytes) -> bool:
+        if not raw_bytes or raw_bytes in seen_payloads:
+            return len(encoded) < _MAX_HTML_CANDIDATES
+        seen_payloads.add(raw_bytes)
+        encoded.append(raw_bytes)
+        return len(encoded) < _MAX_HTML_CANDIDATES
+
+    for block in blocks:
+        if len(encoded) >= _MAX_HTML_CANDIDATES:
+            break
+        stripped = block.strip()
+        if not stripped:
+            continue
+        if stripped[0] in "{[" and not _json_structure_over_limit(stripped) and _is_json(stripped):
+            _add_candidate(stripped.encode("utf-8"))
+            continue
+        collapsed = _b64_normalize(stripped)
+        if _is_plausible_b64_payload(collapsed, has_recipes=has_recipes):
+            _add_candidate(collapsed.encode("utf-8"))
+            continue
+        if _is_plausible_hex_payload(collapsed, has_recipes=has_recipes):
+            _add_candidate(collapsed.encode("utf-8"))
+            continue
+        # 行内 JSON 对象片段（如 <p>cfg={"domains":[...]}</p>）
+        brace_start = stripped.find("{")
+        brace_end = stripped.rfind("}")
+        if 0 <= brace_start < brace_end and (brace_end - brace_start) < 65_536:
+            candidate_json = stripped[brace_start : brace_end + 1]
+            if not _json_structure_over_limit(candidate_json) and _is_json(candidate_json):
+                if not _add_candidate(candidate_json.encode("utf-8")):
+                    break
+        for m in _HTML_B64_TOKEN_RE.finditer(stripped):
+            tok = m.group(1)
+            if _is_plausible_b64_payload(tok, has_recipes=has_recipes):
+                if not _add_candidate(tok.encode("utf-8")):
+                    break
+        for m in _HTML_HEX_TOKEN_RE.finditer(stripped):
+            tok = m.group(1)
+            if _is_plausible_hex_payload(tok, has_recipes=has_recipes):
+                if not _add_candidate(tok.encode("utf-8")):
+                    break
+
+    if encoded:
+        return encoded, False
+
+    cleaned = "\n".join(
+        line for b in blocks if (line := _strip_chrome_hosts_from_text(b).strip())
+    ).strip()
+    if not cleaned:
+        return [], False
+    if not tracker.reserve_work(len(cleaned)):
+        return [], True
+    try:
+        domains, ips = _extract_endpoints(cleaned)
+    except _EndpointInspectionLimit:
+        tracker.capped = True
+        return [], True
+    if domains or ips:
+        return [cleaned.encode("utf-8")], False
+    return [], False
 
 
 def _starts_with_json(text: str) -> bool:

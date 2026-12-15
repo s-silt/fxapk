@@ -32,6 +32,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from fxapk.config.discover import classify_dead_drop_url
 from fxapk.core import infra, tld_policy
 from fxapk.core._rd9_algo_domain import load_default_model as _load_rd9_model
 from fxapk.core.tld_policy import BARE_STRICT_TLDS as _SAFE_BARE_TLDS
@@ -933,6 +934,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
         for sub in rules.noise_substrings:
             if sub.lower() in low_full:
                 return True
+        if "://" in full and classify_dead_drop_url(full) is not None:
+            return False
         host = host.lower().rstrip(".")
         for nh in rules.noise_hosts:
             if host == nh or host.endswith("." + nh):

@@ -99,7 +99,11 @@ def test_analyzer_emits_remote_config_leads_from_dex_strings() -> None:
     assert "https://api.example.com/appconfig/settings.conf" in values
     assert "https://www.google.com/" not in values
     assert all(lead.category is LeadCategory.REMOTE_CONFIG for lead in result.leads)
-    assert all(lead.advice == "待核" for lead in result.leads)  # 未下载解码、不下调证结论
+    by_value = {lead.value: lead for lead in result.leads}
+    oss_lead = by_value["https://cfg.oss-cn-shenzhen.aliyuncs.com/app/domain.dat"]
+    assert oss_lead.advice == "建议调证"
+    assert oss_lead.where_to_request == "阿里云计算有限公司"
+    assert by_value["https://api.example.com/appconfig/settings.conf"].advice == "待核"
     assert result.meta["remote_config_candidate_count"] == 2
     assert result.meta["remote_config_source_scope"] == "dex-strings"
 

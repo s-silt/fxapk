@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import re
 from urllib.parse import urlsplit
 
 from fxapk.config.models import RemoteConfigCandidate
@@ -23,16 +24,213 @@ _RULES_NAME = "remote_config"
 
 # 规则缺失/损坏时的兜底（保证无 YAML 也能发现主流对象存储；与 rules/remote_config.yaml 对齐）。
 _FALLBACK_STORE_FAMILIES: dict[str, tuple[str, ...]] = {
-    "aliyun-oss": ("*.oss-*.aliyuncs.com", "oss-*.aliyuncs.com"),
-    "tencent-cos": ("*.cos.*.myqcloud.com", "cos.*.myqcloud.com", "*.file.myqcloud.com"),
+    "aliyun-oss": (
+        "*.oss-*.aliyuncs.com",
+        "oss-*.aliyuncs.com",
+        "*.oss-accelerate.aliyuncs.com",
+        "*.oss-accelerate-overseas.aliyuncs.com",
+    ),
+    "tencent-cos": (
+        "*.cos.*.myqcloud.com",
+        "cos.*.myqcloud.com",
+        "*.file.myqcloud.com",
+        "*.cos.accelerate.myqcloud.com",
+    ),
     "huawei-obs": ("*.obs.*.myhuaweicloud.com", "obs.*.myhuaweicloud.com"),
-    "aws-s3": ("*.s3.amazonaws.com", "*.s3.*.amazonaws.com", "s3.amazonaws.com", "s3.*.amazonaws.com"),
+    "aws-s3": (
+        "*.s3.amazonaws.com",
+        "*.s3.*.amazonaws.com",
+        "s3.amazonaws.com",
+        "s3.*.amazonaws.com",
+        "*.s3.*.amazonaws.com.cn",
+        "s3.*.amazonaws.com.cn",
+    ),
     "qiniu": ("*.clouddn.com", "*.qiniucdn.com", "*.qbox.me", "*.qnssl.com"),
+    "upyun": ("*.b0.upaiyun.com", "*.upaiyun.com", "*.upcdn.net"),
+    "cloudflare-r2": ("*.r2.cloudflarestorage.com", "*.r2.dev"),
 }
 _FALLBACK_CONFIG_EXTS: tuple[str, ...] = (
     ".dat", ".json", ".bin", ".conf", ".cfg", ".config", ".data", ".db", ".enc", ".txt", ".key",
 )
 _FALLBACK_CONFIG_PATH_HINTS: tuple[str, ...] = ("/config", "/conf/", "/appconfig", "/settings")
+
+# 代码/文本托管死信箱判定（MITRE T1481.001）：严格排除文档、许可证、viewer 与知名开源 SDK 仓库。
+_DOC_FILE_STEMS: frozenset[str] = frozenset({
+    "readme", "license", "copying", "notice", "changelog", "changes",
+    "contributing", "code_of_conduct", "security", "authors", "patents",
+    "third_party_notices", "history", "install",
+})
+_DOC_DIR_NAMES: frozenset[str] = frozenset({"doc", "docs", "documentation"})
+_DOC_EXTS: tuple[str, ...] = (".md", ".markdown", ".rst", ".adoc")
+_STATIC_ASSET_EXTS: tuple[str, ...] = (
+    ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".woff", ".woff2", ".ttf",
+)
+_NON_RAW_GIT_REFS: frozenset[str] = frozenset({
+    "blob", "tree", "wiki", "issues", "pull", "pulls", "commits", "releases", "compare",
+})
+_GENERIC_SDK_ORGS: frozenset[str] = frozenset({
+    "google", "googleapis", "android", "androidx", "apache", "square", "jetbrains",
+    "kotlin", "facebook", "meta", "microsoft", "apple", "vuejs", "reactjs",
+    "flutter", "dart-lang", "dcloudio", "bumptech", "reactivex", "grpc",
+    "openssl", "curl", "python", "nodejs",
+})
+_TELEGRAPH_RESERVED_SLUGS: frozenset[str] = frozenset({
+    "api", "about", "privacy", "terms", "faq", "help", "login",
+    "robots.txt", "favicon.ico", "index.html", "file", "upload",
+})
+_UPYUN_PORTAL_HOSTS: frozenset[str] = frozenset({
+    "upaiyun.com", "www.upaiyun.com", "console.upaiyun.com",
+    "api.upaiyun.com", "docs.upaiyun.com", "help.upaiyun.com",
+})
+_GIST_ID_RE = re.compile(r"^[0-9A-Za-z_-]{6,64}$")
+_PASTE_ID_RE = re.compile(r"^[0-9A-Za-z]{4,32}$")
+_R2_JURISDICTIONS: frozenset[str] = frozenset({"eu", "fedramp"})
+_PATH_STYLE_STORE_PATTERNS: dict[str, tuple[str, ...]] = {
+    "aliyun-oss": (
+        "oss-*.aliyuncs.com",
+        "oss-accelerate.aliyuncs.com",
+        "oss-accelerate-overseas.aliyuncs.com",
+    ),
+    "tencent-cos": ("cos.*.myqcloud.com", "cos.accelerate.myqcloud.com"),
+    "huawei-obs": ("obs.*.myhuaweicloud.com", "obs-*.myhuaweicloud.com"),
+    "aws-s3": ("s3.amazonaws.com", "s3.*.amazonaws.com", "s3-*.amazonaws.com", "s3.*.amazonaws.com.cn"),
+}
+_DEFAULT_RULES_CACHE: DiscoveryRules | None = None
+
+
+def _default_rules() -> "DiscoveryRules":
+    global _DEFAULT_RULES_CACHE
+    if _DEFAULT_RULES_CACHE is None:
+        _DEFAULT_RULES_CACHE = DiscoveryRules.load()
+    return _DEFAULT_RULES_CACHE
+
+
+def _is_doc_or_license_path(segments: list[str]) -> bool:
+    """路径是否明显指向 README/LICENSE/文档文件（避免把开源库文档误当死信箱）。"""
+    if not segments:
+        return True
+    low_segs = [seg.lower() for seg in segments]
+    leaf = low_segs[-1]
+    stem = leaf.split(".", 1)[0]
+    if stem in _DOC_FILE_STEMS:
+        return True
+    if any(seg in _DOC_DIR_NAMES for seg in low_segs[:-1]) and leaf.endswith(_DOC_EXTS):
+        return True
+    if leaf.endswith(_DOC_EXTS) and len(low_segs) == 1:
+        return True
+    return False
+
+
+def _is_path_style_storage(host: str, kind: str) -> bool:
+    """对象存储 host 是否为 path-style 端点（要求 URL 路径至少包含 /<bucket>/<key>）。"""
+    if kind == "cloudflare-r2" and host.endswith(".r2.cloudflarestorage.com"):
+        prefix = host[: -len(".r2.cloudflarestorage.com")]
+        labels = [lbl for lbl in prefix.split(".") if lbl]
+        if len(labels) >= 2 and labels[-1] in _R2_JURISDICTIONS:
+            labels = labels[:-1]
+        return len(labels) == 1
+    patterns = _PATH_STYLE_STORE_PATTERNS.get(kind, ())
+    return any(fnmatch.fnmatch(host, pat) for pat in patterns)
+
+
+def classify_dead_drop_url(url: str, rules: "DiscoveryRules | None" = None) -> str | None:
+    """识别具体用户/仓库/对象的死信箱解析器 URL（MITRE T1481.001）。
+
+    命中返回平台/对象存储类型标识（``github-raw`` / ``github-gist`` / ``gitee-raw`` /
+    ``telegraph`` / ``pastebin-raw`` / ``aliyun-oss`` / ``tencent-cos`` / ``huawei-obs`` /
+    ``qiniu`` / ``upyun`` / ``aws-s3`` / ``cloudflare-r2``）；否则返回 ``None``。
+    严格拒绝裸仓库/主页、``/blob/`` HTML 预览页、README/LICENSE/docs 文档与常见开源 SDK 链接。
+    绝不抛。
+    """
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    segments = [seg for seg in (parsed.path or "").split("/") if seg]
+    if not segments or any(seg in (".", "..") for seg in segments):
+        return None
+
+    # 1) raw.githubusercontent.com/<user>/<repo>/<ref>/<path...>
+    if host == "raw.githubusercontent.com":
+        if len(segments) < 4:
+            return None
+        if segments[0].lower() in _GENERIC_SDK_ORGS:
+            return None
+        if segments[2].lower() in _NON_RAW_GIT_REFS:
+            return None
+        if _is_doc_or_license_path(segments[3:]):
+            return None
+        return "github-raw"
+
+    # 2) gist.githubusercontent.com/<user>/<gist_id>/raw(/...)
+    if host == "gist.githubusercontent.com":
+        if len(segments) < 3 or segments[2].lower() != "raw":
+            return None
+        if segments[0].lower() in _GENERIC_SDK_ORGS:
+            return None
+        if not _GIST_ID_RE.fullmatch(segments[1]):
+            return None
+        if len(segments) >= 4 and _is_doc_or_license_path(segments[3:]):
+            return None
+        return "github-gist"
+
+    # 3) gitee.com/<user>/<repo>/raw/<ref>/<path...>
+    if host in ("gitee.com", "www.gitee.com"):
+        if len(segments) < 5 or segments[2].lower() != "raw":
+            return None
+        if segments[0].lower() in _GENERIC_SDK_ORGS:
+            return None
+        if segments[3].lower() in _NON_RAW_GIT_REFS:
+            return None
+        if _is_doc_or_license_path(segments[4:]):
+            return None
+        return "gitee-raw"
+
+    # 4) telegra.ph/<non_trivial_slug>
+    if host == "telegra.ph":
+        if len(segments) != 1:
+            return None
+        slug = segments[0]
+        low_slug = slug.lower()
+        if (
+            len(slug) < 4
+            or slug.startswith(".")
+            or low_slug in _TELEGRAPH_RESERVED_SLUGS
+            or low_slug.endswith(_STATIC_ASSET_EXTS)
+            or not any(ch.isalnum() for ch in slug)
+        ):
+            return None
+        return "telegraph"
+
+    # 5) pastebin.com/raw/<paste_id>
+    if host in ("pastebin.com", "www.pastebin.com"):
+        if len(segments) == 2 and segments[0].lower() == "raw" and _PASTE_ID_RE.fullmatch(segments[1]):
+            return "pastebin-raw"
+        return None
+
+    # 6) 对象存储显式对象路径（虚拟主机式与 path-style）
+    if host in _UPYUN_PORTAL_HOSTS:
+        return None
+    active_rules = rules if rules is not None else _default_rules()
+    kind = _store_kind(host, active_rules.families)
+    if kind is None:
+        return None
+    if _is_path_style_storage(host, kind):
+        if len(segments) < 2:
+            return None
+        key_segments = segments[1:]
+    else:
+        key_segments = segments
+    if _is_doc_or_license_path(key_segments):
+        return None
+    return kind
 
 
 class DiscoveryRules:
@@ -79,6 +277,8 @@ def _str_tuple(value: object) -> tuple[str, ...]:
 
 def _store_kind(host: str, families: dict[str, tuple[str, ...]]) -> str | None:
     """host（已小写）命中的对象存储/CDN 家族名；不命中 → None。"""
+    if host in _UPYUN_PORTAL_HOSTS:
+        return None
     for kind, patterns in families.items():
         if any(fnmatch.fnmatch(host, pat) for pat in patterns):
             return kind
@@ -105,9 +305,12 @@ def classify_config_url(
     low_path = path.lower()
 
     reasons: list[str] = []
-    kind = _store_kind(host, rules.families)
-    if kind:
+    dead_drop_kind = classify_dead_drop_url(url, rules)
+    store_kind = _store_kind(host, rules.families)
+    if store_kind:
         reasons.append("object-storage-host")
+    if dead_drop_kind:
+        reasons.append("dead-drop-url")
     has_ext = any(low_path.endswith(ext) for ext in rules.exts)
     has_hint = any(hint in low_path for hint in rules.path_hints)
     if has_ext:
@@ -115,7 +318,8 @@ def classify_config_url(
     if has_hint:
         reasons.append("config-like-path")
 
-    # 判定：对象存储 host 单证入选；非对象存储 host 须后缀 + 路径双证（降噪）。
+    # 判定：死信箱/对象存储入选；其余 host 须后缀 + 路径双证（降噪）。
+    kind = dead_drop_kind or store_kind
     if kind is None and not (has_ext and has_hint):
         return None
     return RemoteConfigCandidate(
@@ -128,4 +332,4 @@ def classify_config_url(
     )
 
 
-__all__ = ["DiscoveryRules", "classify_config_url"]
+__all__ = ["DiscoveryRules", "classify_config_url", "classify_dead_drop_url"]
