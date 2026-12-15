@@ -908,6 +908,8 @@ class UniAppAnalyzer(BaseAnalyzer):
         seen_dex_urls: dict[str, int] = {}
         seen_dropped_urls: set[str] = set()
         seen_noise_urls: set[str] = set()
+        seen_raw_dropped_urls: set[str] = set()
+        seen_raw_noise_urls: set[str] = set()
         raw_alias_map: dict[str, str] = {}
         url_cache_cap = _MAX_DEX_URLS * 4
         url_alias_cap = _MAX_DEX_URLS * 2
@@ -1018,7 +1020,13 @@ class UniAppAnalyzer(BaseAnalyzer):
                         url_prov["dex_index"] = str(idx)
                         _record_url(collector, target_url, loc, url_prov, rec_loc)
                         continue
-                    if cleaned in seen_dropped_urls or target_url in seen_dropped_urls or cleaned in seen_noise_urls:
+                    if (
+                        cleaned in seen_dropped_urls
+                        or cleaned in seen_raw_dropped_urls
+                        or target_url in seen_dropped_urls
+                        or cleaned in seen_noise_urls
+                        or cleaned in seen_raw_noise_urls
+                    ):
                         continue
                     if url_inspections >= _MAX_DEX_URL_INSPECTIONS:
                         url_budget_hit = True
@@ -1053,20 +1061,20 @@ class UniAppAnalyzer(BaseAnalyzer):
                         _record_url(collector, sanitized_url, loc, url_prov, rec_loc)
                         continue
                     if sanitized_url in seen_dropped_urls:
-                        if len(seen_dropped_urls) < url_cache_cap:
-                            seen_dropped_urls.add(cleaned)
+                        if cleaned != sanitized_url and len(seen_raw_dropped_urls) < url_cache_cap:
+                            seen_raw_dropped_urls.add(cleaned)
                         continue
                     if sanitized_url in seen_noise_urls:
-                        if len(seen_noise_urls) < url_cache_cap:
-                            seen_noise_urls.add(cleaned)
+                        if cleaned != sanitized_url and len(seen_raw_noise_urls) < url_cache_cap:
+                            seen_raw_noise_urls.add(cleaned)
                         continue
                     is_unicloud_ep = _is_unicloud_host(host)
                     if not is_unicloud_ep:
                         if host == "localhost":
                             if len(seen_noise_urls) < url_cache_cap:
                                 seen_noise_urls.add(sanitized_url)
-                            if cleaned != sanitized_url and len(seen_noise_urls) < url_cache_cap:
-                                seen_noise_urls.add(cleaned)
+                            if cleaned != sanitized_url and len(seen_raw_noise_urls) < url_cache_cap:
+                                seen_raw_noise_urls.add(cleaned)
                             continue
                         if infra.is_known_infra(host):
                             is_tenant = (
@@ -1079,14 +1087,14 @@ class UniAppAnalyzer(BaseAnalyzer):
                                 if classify_dead_drop_url(sanitized_url, discovery_rules) is None:
                                     if len(seen_noise_urls) < url_cache_cap:
                                         seen_noise_urls.add(sanitized_url)
-                                    if cleaned != sanitized_url and len(seen_noise_urls) < url_cache_cap:
-                                        seen_noise_urls.add(cleaned)
+                                    if cleaned != sanitized_url and len(seen_raw_noise_urls) < url_cache_cap:
+                                        seen_raw_noise_urls.add(cleaned)
                                     continue
                     if len(seen_dex_urls) >= _MAX_DEX_URLS:
                         if len(seen_dropped_urls) < url_cache_cap:
                             seen_dropped_urls.add(sanitized_url)
-                        if cleaned != sanitized_url and len(seen_dropped_urls) < url_cache_cap:
-                            seen_dropped_urls.add(cleaned)
+                        if cleaned != sanitized_url and len(seen_raw_dropped_urls) < url_cache_cap:
+                            seen_raw_dropped_urls.add(cleaned)
                         coverage["items_omitted"] += 1
                         continue
                     seen_dex_urls[sanitized_url] = 1

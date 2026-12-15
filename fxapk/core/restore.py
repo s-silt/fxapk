@@ -63,14 +63,30 @@ def norm_restore_value(category: object, value: object) -> str:
     if _norm(category) != "remote_config":
         return _norm(value)
     raw = str(value or "").strip()
-    if not raw:
-        return ""
+    if not raw or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in raw):
+        return raw
+    if "://" not in raw:
+        return raw
+    authority = raw.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if not authority or "@" in authority:
+        return raw
+    if authority.startswith("["):
+        if "]" not in authority or not authority[1 : authority.index("]")]:
+            return raw
+    else:
+        raw_host = authority.rsplit(":", 1)[0]
+        if not raw_host or ".." in raw_host or raw_host.startswith("."):
+            return raw
+        if not raw_host.removesuffix("."):
+            return raw
     try:
         parsed = urlsplit(raw)
         scheme = parsed.scheme.lower()
         if not scheme or "@" in parsed.netloc:
             return raw
-        host = (parsed.hostname or "").rstrip(".").lower()
+        host = (parsed.hostname or "").lower()
+        if ":" not in host:
+            host = host.removesuffix(".")
         port = parsed.port
     except ValueError:
         return raw

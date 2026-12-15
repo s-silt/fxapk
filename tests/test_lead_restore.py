@@ -1223,4 +1223,113 @@ def test_remote_config_restore_preserves_path_and_query_case() -> None:
     assert norm_restore_value("REMOTE_CONFIG", "  ") == ""
     assert norm_restore_value("REMOTE_CONFIG", "https://U:P@Host.example.test/Path") == "https://U:P@Host.example.test/Path"
     assert norm_restore_value("REMOTE_CONFIG", "https://host.example.test:badport/Path") == "https://host.example.test:badport/Path"
+    assert norm_restore_value("REMOTE_CONFIG", "https://cdn.example.test/a\tb") == "https://cdn.example.test/a\tb"
+    assert norm_restore_value("REMOTE_CONFIG", "https://cdn.example.test/a\nb") == "https://cdn.example.test/a\nb"
+    assert norm_restore_value("REMOTE_CONFIG", "https://cdn.example.test/a b") == "https://cdn.example.test/a b"
+    assert norm_restore_value("REMOTE_CONFIG", "https://cdn.example.test.../ab") == "https://cdn.example.test.../ab"
+    assert norm_restore_value("REMOTE_CONFIG", "https://cdn..example.test/ab") == "https://cdn..example.test/ab"
+    assert norm_restore_value("REMOTE_CONFIG", "https://.cdn.example.test/ab") == "https://.cdn.example.test/ab"
+    assert norm_restore_value("REMOTE_CONFIG", "https://cdn.example.test./ab") == "https://cdn.example.test/ab"
+    assert norm_restore_value("REMOTE_CONFIG", "https://[::1]:443/Config.json") == "https://[::1]/Config.json"
     assert norm_restore_value("DOMAIN", "API.Example.TEST") == "api.example.test"
+
+
+def test_cli_restore_upsert_match_and_replay_remote_config_case_sensitive(tmp_path: Path) -> None:
+    sha = "5" * 64
+    upper = "https://cdn.example.test/Config.json?q=Abc"
+    lower = "https://cdn.example.test/config.json?q=abc"
+    port_alias = "HTTPS://CDN.example.test:443/Config.json?q=Abc"
+
+    def _rc_lead(url: str) -> Lead:
+        return Lead(
+            category=LeadCategory.REMOTE_CONFIG,
+            value=url,
+            advice=infra.ADVICE_INVESTIGATE,
+            base_advice=infra.ADVICE_INVESTIGATE,
+            where_to_request="CDN",
+            evidence_to_obtain=["KYC"],
+            source_refs=[Evidence(source="dex", location="dex-string[0]")],
+        )
+
+    def _write_rc_report(path: Path, urls: list[str]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = dict(_REPACK_META, sample_sha256=sha)
+        leads = [_rc_lead(u) for u in urls]
+        apply_repack_quarantine(leads, meta)
+        assert all(ld.advice == infra.ADVICE_REVIEW for ld in leads)
+        rep = Report(
+            package_name="com.example.app",
+            meta=meta,
+            leads=leads,
+            endpoints=[],
+            findings=[],
+            analyzer_status=[],
+        )
+        write_report(rep, path, render_existing_html=False)
+
+    # _match preserves path/query case (with or without category) and matches default-port alias
+    lead_u = _rc_lead(upper)
+    assert lead_cmd._match(lead_u, port_alias, "REMOTE_CONFIG") is True
+    assert lead_cmd._match(lead_u, port_alias, None) is True
+    assert lead_cmd._match(lead_u, lower, "REMOTE_CONFIG") is False
+    assert lead_cmd._match(lead_u, lower, None) is False
+
+    # upsert_restore keeps distinct path/query cases separate and deduplicates default-port alias
+    entries = lead_cmd.upsert_restore([], {
+        "sample_sha256": sha, "category": "REMOTE_CONFIG", "value": upper,
+        "source": DOWNGRADE_REPACK_IDENTITY, "note": "n1", "at": "t1",
+    })
+    entries = lead_cmd.upsert_restore(entries, {
+        "sample_sha256": sha, "category": "REMOTE_CONFIG", "value": lower,
+        "source": DOWNGRADE_REPACK_IDENTITY, "note": "n2", "at": "t2",
+    })
+    assert len(entries) == 2
+    entries = lead_cmd.upsert_restore(entries, {
+        "sample_sha256": sha, "category": "REMOTE_CONFIG", "value": port_alias,
+        "source": DOWNGRADE_REPACK_IDENTITY, "note": "n1-alias", "at": "t3",
+    })
+    assert len(entries) == 2
+    assert {e["note"] for e in entries} == {"n1-alias", "n2"}
+
+    # CLI restore scopes to the reviewed URL case and matches default-port alias into the same corpus entry
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    r1 = tmp_path / "r1" / "report.json"
+    _write_rc_report(r1, [upper, lower])
+    res1 = runner.invoke(cli.app, [
+        "lead", "restore", str(r1), "--value", upper,
+        "--source", DOWNGRADE_REPACK_IDENTITY, "--note", "reviewed-upper",
+        "--corpus", str(corpus_dir),
+    ])
+    assert res1.exit_code == 0, res1.output
+    by_val1 = {ld.value: ld.advice for ld in load_report(r1).leads}
+    assert by_val1 == {upper: infra.ADVICE_INVESTIGATE, lower: infra.ADVICE_REVIEW}
+    assert len(lead_cmd.load_restores(corpus_dir)) == 1
+
+    # Replay against a fresh report containing the :443 alias lifts only the alias, not the lowercase URL
+    r2 = tmp_path / "r2" / "report.json"
+    _write_rc_report(r2, [port_alias, lower])
+    res2 = runner.invoke(cli.app, ["lead", "replay", str(r2), "--corpus", str(corpus_dir)])
+    assert res2.exit_code == 0, res2.output
+    out2 = json.loads(res2.stdout)
+    assert out2["candidates"] == 1 and out2["lifted"] == 1
+    by_val2 = {ld.value: ld.advice for ld in load_report(r2).leads}
+    assert by_val2 == {port_alias: infra.ADVICE_INVESTIGATE, lower: infra.ADVICE_REVIEW}
+
+    # Restoring via :443 alias updates the existing corpus entry in place; restoring lowercase adds a 2nd entry
+    r3 = tmp_path / "r3" / "report.json"
+    _write_rc_report(r3, [upper, lower])
+    res3 = runner.invoke(cli.app, [
+        "lead", "restore", str(r3), "--value", port_alias,
+        "--source", DOWNGRADE_REPACK_IDENTITY, "--note", "reviewed-alias",
+        "--corpus", str(corpus_dir),
+    ])
+    assert res3.exit_code == 0, res3.output
+    assert len(lead_cmd.load_restores(corpus_dir)) == 1
+    res4 = runner.invoke(cli.app, [
+        "lead", "restore", str(r3), "--value", lower,
+        "--source", DOWNGRADE_REPACK_IDENTITY, "--note", "reviewed-lower",
+        "--corpus", str(corpus_dir),
+    ])
+    assert res4.exit_code == 0, res4.output
+    assert len(lead_cmd.load_restores(corpus_dir)) == 2

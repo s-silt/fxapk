@@ -36,6 +36,8 @@ from fxapk.core.models import Lead, lift_downgrade
 from fxapk.core.restore import (
     MANUAL_RESTORES_KEY,
     is_revocable_source,
+    norm_component,
+    norm_restore_value,
     record_restore,
 )
 
@@ -122,10 +124,13 @@ def upsert_restore(entries: list[dict], record: dict) -> list[dict]:
     键里带 ``sample_sha256``：凭据是对**某个样本**的判断，不能跨样本生效——不同样本上的同名
     域名可能来源完全不同，一次放行就放行所有样本是越界。
     """
-    def _key(item: dict) -> tuple[str, ...]:
-        return tuple(
-            str(item.get(k, "")).strip().lower()
-            for k in ("sample_sha256", "category", "value", "source")
+    def _key(item: dict) -> tuple[str, str, str, str]:
+        cat = item.get("category", "")
+        return (
+            norm_component(item.get("sample_sha256", "")),
+            norm_component(cat),
+            norm_restore_value(cat, item.get("value", "")),
+            norm_component(item.get("source", "")),
         )
 
     key = _key(record)
@@ -135,9 +140,9 @@ def upsert_restore(entries: list[dict], record: dict) -> list[dict]:
 
 
 def _match(lead: Lead, value: str, category: str | None) -> bool:
-    if category and lead.category.value.lower() != category.strip().lower():
+    if category and (want_cat := norm_component(category)) and norm_component(lead.category.value) != want_cat:
         return False
-    return lead.value.strip().lower() == value.strip().lower()
+    return norm_restore_value(lead.category.value, lead.value) == norm_restore_value(lead.category.value, value)
 
 
 def _replay_payload(

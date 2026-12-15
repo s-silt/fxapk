@@ -1686,7 +1686,7 @@ def test_decode_provenance_roundtrips_doh_and_html_peel_without_leaking_txt(
         {"Status": 3, "Question": [{"name": "m.example.test.", "type": 16}]},
         {"Status": 0, "Question": [{"name": "m.example.test.", "type": 1}]},
         {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}]},
-        {"Status": 0, "Question": [{"name": "m.example.test.", "type": "TXT"}]},
+        {"Status": 0, "RD": True, "Question": [{"name": "m.example.test.", "type": "TXT"}]},
         {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}], "Answer": {}},
         {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}], "Answer": [{"name": "m.example.test.", "type": 16, "data": r'"bad\12"'}]},
         {"Status": 0, "Question": [{"name": "m.example.test.", "type": 16}], "Answer": [{"name": "m.example.test.", "type": 16, "data": f'"{nested_b64}"'}]},

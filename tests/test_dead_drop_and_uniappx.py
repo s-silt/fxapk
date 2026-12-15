@@ -1755,3 +1755,50 @@ def test_codex_r6_inline_json_doh_malformed_q_dir_ctx_boundary_adj_urls_and_alia
     assert "https://after-alias.example.test/api" in alias_urls
     assert "https://dup-biz.example.test/cfg" in alias_urls
     assert alias_res.meta.get("uniapp_budget_exhausted") is None
+
+
+def test_codex_r7_doh_status_range_dns_corroboration_and_uniapp_raw_cache() -> None:
+    # 1) Out-of-range integer DoH Status is rejected with doh_status_nonzero (never generic JSON)
+    for bad_status in (-1, 4096):
+        blob = json.dumps(
+            {
+                "Status": bad_status,
+                "Question": [{"name": "cfg.example.test.", "type": 16}],
+                "Answer": [{"name": "other.example.test.", "type": 16, "data": '"leak.example.test"'}],
+            }
+        ).encode("utf-8")
+        res = decode_config_blob(blob)
+        assert res.decoded is False
+        assert res.domains == ()
+        assert res.rejection_reason == "doh_status_nonzero"
+
+    # 3) Generic JSON with Question/Answer lacking DNS structure decodes normally; corroborated malformed DoH fails
+    for obj, want_domain in (
+        ({"Status": 200, "Question": [{"type": "checkbox", "text": "Continue?"}], "domains": ["ok.example.test"]}, "ok.example.test"),
+        ({"Status": 200, "Question": [{"type": "checkbox"}], "Answer": [{"choice": "yes"}], "domains": ["ok2.example.test"]}, "ok2.example.test"),
+    ):
+        res_ok = decode_config_blob(json.dumps(obj).encode("utf-8"))
+        assert res_ok.decoded is True
+        assert res_ok.domains == (want_domain,)
+
+    for bad_obj in (
+        {"Status": 0, "TC": False, "Question": [{}]},
+        {"Status": 0, "Question": [{}], "Answer": [{"name": "a.example.test.", "type": 16, "data": '"x"'}]},
+        {"Status": 3, "Question": [{"name": "a.example.test.", "type": 16}, {}]},
+    ):
+        res_bad = decode_config_blob(json.dumps(bad_obj).encode("utf-8"))
+        assert res_bad.decoded is False
+        assert res_bad.domains == ()
+        assert res_bad.rejection_reason == "doh_malformed_question"
+
+    # 4) Separate bounded raw alias cache keeps 1,024 uppercase aliases from evicting canonical noise cache
+    raw_cache_dex = (
+        ["Lio/dcloud/uniapp/App;"]
+        + [f"https://LOCALHOST/a{i}" for i in range(1024)]
+        + ["https://localhost/b"] * 1024
+        + ["https://biz-after-raw.example.test/api"]
+    )
+    rc_res = UniAppAnalyzer().analyze(_TrackingApkCtx(dex_strings=raw_cache_dex))
+    rc_urls = {ep.value for ep in rc_res.endpoints if ep.kind == "url"}
+    assert "https://biz-after-raw.example.test/api" in rc_urls
+    assert rc_res.meta.get("uniapp_budget_exhausted") is None

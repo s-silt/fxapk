@@ -1195,3 +1195,31 @@ def test_codex_r6_dex_explicit_ice_key_assignment_context() -> None:
     assert eps.isdisjoint(
         {"js-brace.example.test", "colon-dex.example.test", "non-ice-key.example.test", "js-file.example.test"}
     )
+
+
+def test_codex_r7_dex_ice_key_component_boundaries() -> None:
+    ctx = FakeContext(
+        dex_strings=[
+            "ICE_SERVERS=turn:a1.example.test:3478",
+            "TURN_URL=turn:a2.example.test",
+            "STUN_HOST=stun:a3.example.test",
+            "COTURN_URI=turns:a4.example.test",
+            "RELAY_SERVER=turn:a5.example.test",
+            "rtc.turn.url=turn:a6.example.test",
+            "iceServers=turn:a7.example.test",
+            "turnUrl=turn:a8.example.test",
+            "myTurnUrl=turn:a9.example.test",
+            "DEVICE=turn:r1.example.test",
+            "SERVICE=turn:r2.example.test",
+            "NOTICE=turn:r3.example.test",
+            "RETURN_URL=turn:r4.example.test",
+            "service=turn:r5.example.test",
+            "returnUrl=turn:r6.example.test",
+            "device_id=turn:r7.example.test",
+            "practice_url=turn:r8.example.test",
+            "const r = active ?\nservice=turn:settings.example.test;",
+        ]
+    )
+    eps = {ep.value for ep in RtcScreenShareAnalyzer().analyze(ctx).endpoints}
+    assert {f"a{i}.example.test" for i in range(1, 10)} <= eps
+    assert eps.isdisjoint({*(f"r{i}.example.test" for i in range(1, 9)), "settings.example.test"})
