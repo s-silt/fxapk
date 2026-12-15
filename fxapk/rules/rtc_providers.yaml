@@ -20,6 +20,7 @@ providers:
       - "io.agora.rtm"
       - "RtcEngine"
       - "AgoraRTC"
+      - "agoraClient"
       - "agora-rtc-sdk"
       - "agora_app_id"
       - "agoraAppId"
@@ -63,7 +64,7 @@ providers:
       - "trtc_sdk_app_id"
       - "trtcSdkAppId"
       - "TRTC_SDK_APP_ID"
-      - "libliteavsdk"
+      - "libtrtc"
     keys:
       - key: sdk_app_id
         explicit_kv_names:
@@ -224,9 +225,10 @@ providers:
     context_markers:
       - "com.ss.bytertc"
       - "com.volcengine.rtc"
+      - "byteplus.rtc"
+      - "ByteRTCEngine"
       - "ByteRTC"
       - "VERTC"
-      - "RTCEngine"
       - "volc_rtc"
       - "volc_app_id"
       - "bytertc_app_id"
@@ -351,18 +353,12 @@ wireless_debug_cues:
     - "pairingCode"
 
 remote_takeover_cues:
-  - "开启屏幕共享"
-  - "打开屏幕共享"
-  - "共享您的屏幕"
   - "远程操控手机"
   - "远程协助控制"
   - "投屏控制"
   - "黑屏遮罩"
   - "关闭纯净模式"
   - "允许受限制的设置"
-  - "打开手机银行"
-  - "打开支付宝"
-  - "打开微信支付"
   - "输入支付密码"
   - "输入取款密码"
   - "退出安全模式"

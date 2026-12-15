@@ -155,7 +155,7 @@ def _compact_lead(
             elif is_redacted_cloud_provider_credential_value(value):
                 value = value.strip()
             else:
-                value = redact_value(category, value)
+                value = redact_value(cat_upper, value)
         elif cat_upper == "CONFIG_KEY" and isinstance(value, str) and "=" in value:
             cfg_key, _, cfg_val = value.partition("=")
             if is_secret_config_value(cfg_key, cfg_val):
@@ -163,7 +163,7 @@ def _compact_lead(
             elif "://" in cfg_val and any(ch in cfg_val for ch in ("?", "#", "@")):
                 value = f"{cfg_key}={redact_url(cfg_val)}"
         else:
-            value = redact_value(category, value)
+            value = redact_value(cat_upper, value)
             if isinstance(value, str) and "://" in value and any(ch in value for ch in ("?", "#", "@")):
                 value = redact_url(value)
         subject = _scrub_field(subject, pii_flag)

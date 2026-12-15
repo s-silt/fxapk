@@ -28,21 +28,23 @@ if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
 
 logger = logging.getLogger(__name__)
-_RULES_NAME, _MAX_DEX, _MAX_CANDS, _SNIP = "rtc_providers", 200_000, 256, 180
+_RULES_NAME, _MAX_DEX, _MAX_EXP_CANDS, _MAX_GEN_CANDS, _SNIP, _LOCAL_WIN = "rtc_providers", 200_000, 256, 256, 180, 512
 _MAX_TFILES, _MAX_TBYTES, _MAX_TTOTAL = 300, 2 * 1024 * 1024, 16 * 1024 * 1024
 _MAX_SO, _MAX_SOBYTES, _MAX_SOTOTAL, _SO_WIN = 24, 2 * 1024 * 1024, 8 * 1024 * 1024, 256 * 1024
 _TEXT_EXT = (".json", ".xml", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".html", ".htm", ".body", ".txt", ".properties", ".cfg", ".conf", ".ini", ".env", ".yaml", ".yml")
 _TEXT_PRE = ("assets/", "res/raw/", "res/xml/", "web/")
+_CAP_REASONS = frozenset({"missing_declaration", "declared_over_cap", "actual_over_cap", "decompression_budget"})
 _SO_ASCII_RE = re.compile(rb"[\x20-\x7e]{6,512}")
-_ICE_URI_RE = re.compile(r"""(?i)\b(?P<scheme>stuns?|turns?):(?://)?(?:(?P<user>[A-Za-z0-9._~%+-]{1,64}):(?P<pass>[^\s"'`<>@]{1,128})@)?(?P<host>\[[0-9a-fA-F:]+\]|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.)+[A-Za-z]{2,24})|\d{1,3}(?:\.\d{1,3}){3})(?::(?P<port>\d{1,5}))?(?:\?transport=(?:udp|tcp))?""")
+_ICE_URI_RE = re.compile(r"""(?i)\b(?P<scheme>stuns?|turns?):(?://)?(?:(?P<user>[A-Za-z0-9._~%+-]{1,64}):(?P<pass>[^\s"'`<>@]{1,128})@)?(?P<host>\[[0-9a-fA-F:]{2,45}\]|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}\.){1,16}[A-Za-z]{2,24})|\d{1,3}(?:\.\d{1,3}){3})(?::(?P<port>\d{1,5}))?(?:\?transport=(?:udp|tcp))?""")
 _ICE_OBJ_RE = re.compile(r"\{[^{}]{8,1024}\}")
 _ICE_FIELD_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_])["']?(?P<k>username|credential|password|turn_username|turnUsername|turn_credential|turnCredential|turn_password|turnPassword)["']?\s*[:=]\s*(?:["'`](?P<v>[^"'`\r\n]{1,128})["'`]|(?P<uv>[A-Za-z0-9_.-]{2,128})(?=$|[\s,;}\]]))""")
 _ICE_BUILDER_RE = re.compile(r"""(?i)IceServer(?:\.builder)?\s*\(\s*["'](?P<uri>turns?:[^"'\r\n]{4,256})["'](?:[^;]{0,240}?setUsername\s*\(\s*["'](?P<u1>[^"'\r\n]{1,128})["']\s*\)[^;]{0,240}?setPassword\s*\(\s*["'](?P<p1>[^"'\r\n]{1,128})["']\s*\)|\s*,\s*["'](?P<u2>[^"'\r\n]{1,128})["']\s*,\s*["'](?P<p2>[^"'\r\n]{1,128})["']\s*\))""")
-_AGORA_CALL_RE = re.compile(r"""(?i)(?:RtcEngine\.create|AgoraRTC\.createClient|createClient|\.join)\s*\([^()]{0,160}?["'](?P<v>[0-9a-fA-F]{32})["']""")
+_AGORA_CALL_RE = re.compile(r"""(?i)(?:RtcEngine\.create|AgoraRTC\.createClient|agoraClient\.join|rtcEngine\.joinChannel)\s*\([^()]{0,160}?["'](?P<v>[0-9a-fA-F]{32})["']""")
 _ZEGO_CALL_RE = re.compile(r"""(?i)(?:ZegoEngineProfile|ZegoExpressEngine)\s*\([^()]{0,160}?(?P<id>[1-9]\d{7,11})(?:\s*,\s*["'](?P<sign>[0-9a-fA-F]{64})["'])?""")
-_XML_STR_RE = re.compile(r"""<string\s+[^>]*?name\s*=\s*["']([^"']{1,96})["'][^>]*>([^<]{1,256})</string>""", re.IGNORECASE)
+_XML_STR_RE = re.compile(r"""<string[ \t]{1,8}(?:[^<>]{0,128}?[ \t])?name[ \t]{0,8}=[ \t]{0,8}["']([^"'<>]{1,96})["'][^<>]{0,128}>([^<]{1,256})</string>""", re.IGNORECASE)
 _ADB_PAIR_RE = re.compile(r"\badb\s+pair\b", re.IGNORECASE)
 _MD5_HINT_RE = re.compile(r"(?i)(?:md5|sha1|sha256|hash|digest|checksum|etag|nonce|trace|uuid|commit|revision)")
+_TS_KEY_HINT_RE = re.compile(r"""(?i)(?:created_?at|updated_?at|deleted_?at|timestamp|expire[sd]?_?at|last_?seen|mtime|ctime|atime|epoch|build_?time|create_?time|update_?time|expire_?time|time_?stamp|date|\btime\b)["']?\s*[:=]\s*["']?$""")
 _BAD_HEX = ("0123456789", "abcdef012", "123456789", "deadbeef", "cafebabe", "feedface", "baadf00d")
 
 
@@ -54,13 +56,26 @@ class _State:
         self.ice_hosts: set[str] = set()
         self.evs: dict[str, list[Evidence]] = {k: [] for k in ("screen", "wd_direct", "wd_debug", "wd_pair", "a11y")}
         self.remote: dict[str, Evidence] = {}
-        self.cands: list[tuple[dict[str, Any], str, bool, Evidence]] = []
+        self.exp_cands: dict[tuple[str, str, str], tuple[dict[str, Any], str, Evidence]] = {}
+        self.gen_cands: dict[tuple[str, str, str], tuple[dict[str, Any], str, Evidence]] = {}
         self.turn_creds: dict[tuple[str, str, str], Evidence] = {}
         self.webrtc, self.stun_filtered, self.read_failed, self.budget_hit = False, 0, 0, False
 
     def ev(self, key: str, src: str, loc: str, snip: str) -> None:
         if len(self.evs[key]) < 8:
             self.evs[key].append(_ev(src, loc, snip))
+
+    def add_cand(self, spec: dict[str, Any], val: str, is_exp: bool, ev: Evidence) -> None:
+        key = (spec["pid"], spec["key"], val)
+        bucket, cap = (self.exp_cands, _MAX_EXP_CANDS) if is_exp else (self.gen_cands, _MAX_GEN_CANDS)
+        if key in bucket:
+            return
+        if len(bucket) >= cap:
+            self.budget_hit = True
+            return
+        bucket[key] = (spec, val, ev)
+        if is_exp:
+            self.providers.add(spec["pid"])
 
 
 def _ev(src: str, loc: str, snip: str) -> Evidence:
@@ -69,9 +84,16 @@ def _ev(src: str, loc: str, snip: str) -> Evidence:
 
 def _valid_hex(val: str) -> bool:
     low = val.lower()
-    if low == "d41d8cd98f00b204e9800998ecf8427e" or len(set(low)) < 4 or any(t in low for t in _BAD_HEX):
+    return low != "d41d8cd98f00b204e9800998ecf8427e" and len(set(low)) >= 4 and not any(t in low for t in _BAD_HEX) and not any(len(low) % sz == 0 and low == low[:sz] * (len(low) // sz) for sz in (1, 2, 4, 8, 16) if sz < len(low))
+
+
+def _has_local_ctx(text: str, start: int, end: int, markers: tuple[str, ...], *, whole_cfg: bool = False, ci: bool = False) -> bool:
+    if not (text and markers):
         return False
-    return not any(len(low) % sz == 0 and low == low[:sz] * (len(low) // sz) for sz in (1, 2, 4, 8, 16) if sz < len(low))
+    win = text[max(0, start - _LOCAL_WIN) : min(len(text), end + _LOCAL_WIN)]
+    hay, full = (win.lower(), text.lower()) if ci else (win, text)
+    ms = tuple(m.lower() for m in markers) if ci else markers
+    return any(m in hay for m in ms) or (whole_cfg and len(text) <= 4096 and any(m in full for m in ms))
 
 
 def _load_ruleset(name: str) -> dict[str, Any]:
@@ -101,33 +123,25 @@ def _load_ruleset(name: str) -> dict[str, Any]:
 
 
 def _is_official_signed_apk(ctx: "AnalysisContext", name: str) -> bool:
-    pkg = (getattr(ctx, "package_name", "") or "").strip()
-    if (getattr(ctx, "platform", "android") or "android") == "web" or not pkg:
+    pkg, apk_str = (getattr(ctx, "package_name", "") or "").strip(), (getattr(ctx, "apk_path", "") or "").strip()
+    if (getattr(ctx, "platform", "android") or "android") == "web" or not (pkg and apk_str):
         return False
     try:
         from fxapk.core.apk_sig_verify import verify_apk_v2_v3_signature
         from fxapk.core.sideload_trust import load_trusted_signer_baseline
-
         entry = load_trusted_signer_baseline().match_package(pkg, exact_case=True)
-        if not (entry and entry.verification_status == "verified_signer_pin" and entry.trusted_cert_sha256s):
+        if not (entry and entry.verification_status == "verified_signer_pin" and entry.trusted_cert_sha256s and (apk_file := Path(apk_str)).is_file()):
             return False
-        if apk_str := (getattr(ctx, "apk_path", "") or ""):
-            if not (apk_file := Path(apk_str)).is_file():
-                return False
-            sig = verify_apk_v2_v3_signature(apk_file)
-            signers = frozenset(s.lower() for s in (*sig.all_verified_signer_sha256s, sig.signer_cert_sha256) if isinstance(s, str) and s)
-            return bool(sig.verified and not sig.is_debug_cert and (not sig.signed_package_name or sig.signed_package_name == pkg) and signers and signers <= entry.trusted_cert_sha256s)
-        certs = list(ctx.certificates() or [])
-        shas = {c.sha256.lower().replace(":", "").strip() for c in certs if c.sha256}
-        return bool(certs and not any(c.is_debug for c in certs) and any(s.lower() in {"v2", "v3", "v3.1"} for c in certs for s in (c.schemes or [])) and shas and shas <= entry.trusted_cert_sha256s)
+        sig = verify_apk_v2_v3_signature(apk_file)
+        signers = frozenset(s.lower() for s in (*sig.all_verified_signer_sha256s, sig.signer_cert_sha256) if isinstance(s, str) and s)
+        return bool(sig.verified and not sig.is_debug_cert and not sig.test_signer_reason and sig.signed_package_name and sig.signed_package_name == pkg and signers and signers <= entry.trusted_cert_sha256s)
     except Exception as exc:
         logger.warning("[%s] 校验官方签名基线失败（保守不豁免）：%s", name, type(exc).__name__)
         return False
 
 
 def _add_ice_host(st: _State, scheme: str, raw_host: str, port_s: str | None, src: str, loc: str, snip: str) -> str | None:
-    host = raw_host.strip("[]").strip().rstrip(".").lower()
-    if not host:
+    if not (host := raw_host.strip("[]").strip().rstrip(".").lower()):
         return None
     if scheme in ("stun", "stuns") and (host in st.rules["stun_hosts"] or host.endswith(st.rules["stun_suffixes"])):
         st.stun_filtered += 1
@@ -152,16 +166,14 @@ def _add_ice_host(st: _State, scheme: str, raw_host: str, port_s: str | None, sr
     return host
 
 
-def _record_kv(st: _State, raw_key: str, raw_val: str, src: str, loc: str, snip: str) -> None:
+def _record_kv(st: _State, raw_key: str, raw_val: str, src: str, loc: str, snip: str, *, ctx_text: str = "", span: tuple[int, int] = (0, 0), whole_cfg: bool = False) -> None:
     val, klow = raw_val.strip(), raw_key.strip().lower()
-    if len(st.cands) >= _MAX_CANDS or not val or "${" in val or "%s" in val or val.startswith("@") or _MD5_HINT_RE.search(klow):
+    if not val or "${" in val or "%s" in val or val.startswith("@") or _MD5_HINT_RE.search(klow):
         return
     for spec in st.rules["kv_lookup"].get(klow, ()):
         is_exp = klow in spec["explicit"]
-        if len(st.cands) < _MAX_CANDS and (spec["val_re"].fullmatch(val) or (is_exp and spec["exp_re"] and spec["exp_re"].fullmatch(val))) and (not spec["no_md5"] or _valid_hex(val)):
-            st.cands.append((spec, val, is_exp, _ev(src, loc, snip)))
-            if is_exp:
-                st.providers.add(spec["pid"])
+        if (spec["val_re"].fullmatch(val) or (is_exp and spec["exp_re"] and spec["exp_re"].fullmatch(val))) and (not spec["no_md5"] or _valid_hex(val)) and (not spec["req_ctx"] or is_exp or _has_local_ctx(ctx_text, span[0], span[1], st.rules["providers"][spec["pid"]]["markers"], whole_cfg=whole_cfg)):
+            st.add_cand(spec, val, is_exp, _ev(src, loc, snip))
 
 
 def _turn_pair(text: str, *, prefixed: bool = False) -> tuple[str, str]:
@@ -175,7 +187,7 @@ def _turn_pair(text: str, *, prefixed: bool = False) -> tuple[str, str]:
 def _scan_text(st: _State, text: str, src: str, loc: str) -> None:
     if not text:
         return
-    low, provs = text.lower(), st.rules["providers"]
+    low, provs, whole_cfg = text.lower(), st.rules["providers"], src in ("resource", "web")
     st.providers.update(pid for pid, r in provs.items() if pid not in st.providers and any(m in text for m in r["markers"]))
     st.webrtc = st.webrtc or any(m in text for m in st.rules["webrtc"])
     if _ADB_PAIR_RE.search(text):
@@ -206,22 +218,26 @@ def _scan_text(st: _State, text: str, src: str, loc: str) -> None:
             st.turn_creds.setdefault((next(iter(turn_hosts)), *pair), _ev(src, loc, text[:_SNIP]))
     if (kv_re := st.rules["kv_re"]) is not None and ("=" in text or ":" in text):
         for m in kv_re.finditer(text):
-            _record_kv(st, m.group("k"), m.group("qv") or m.group("nv") or m.group("uv") or "", src, loc, snippet_around(text, m, radius=48))
+            _record_kv(st, m.group("k"), m.group("qv") or m.group("nv") or m.group("uv") or "", src, loc, snippet_around(text, m, radius=48), ctx_text=text, span=m.span(), whole_cfg=whole_cfg)
     if "<string" in low:
         for m in _XML_STR_RE.finditer(text):
-            _record_kv(st, m.group(1), m.group(2), src, loc, m.group(0))
-    if any(k in low for k in ("rtcengine", "agorartc", "createclient", ".join(")) and "agora" in provs:
-        st.cands.extend((provs["agora"]["keys"][0], m.group("v"), False, _ev(src, loc, m.group(0))) for m in _AGORA_CALL_RE.finditer(text) if _valid_hex(m.group("v")) and not _MD5_HINT_RE.search(text[max(0, m.start() - 32):m.start()]))
+            _record_kv(st, m.group(1), m.group(2), src, loc, m.group(0), ctx_text=text, span=m.span(), whole_cfg=whole_cfg)
+    if any(k in low for k in ("rtcengine", "agorartc", "agoraclient")) and "agora" in provs:
+        for m in _AGORA_CALL_RE.finditer(text):
+            if _valid_hex(m.group("v")) and not _MD5_HINT_RE.search(text[max(0, m.start() - 64) : min(len(text), m.end() + 32)]) and _has_local_ctx(text, m.start(), m.end(), provs["agora"]["markers"], whole_cfg=whole_cfg, ci=True):
+                st.add_cand(provs["agora"]["keys"][0], m.group("v"), False, _ev(src, loc, m.group(0)))
     if "zego" in low and "zego" in provs:
         zk = provs["zego"]["keys"]
         for m in _ZEGO_CALL_RE.finditer(text):
-            ev = _ev(src, loc, m.group(0))
-            st.cands.append((zk[0], m.group("id"), False, ev))
-            if m.group("sign") and len(zk) > 1 and _valid_hex(m.group("sign")):
-                st.cands.append((zk[1], m.group("sign"), False, ev))
+            if _has_local_ctx(text, m.start(), m.end(), provs["zego"]["markers"], whole_cfg=whole_cfg):
+                ev = _ev(src, loc, m.group(0))
+                st.add_cand(zk[0], m.group("id"), False, ev)
+                if m.group("sign") and len(zk) > 1 and _valid_hex(m.group("sign")):
+                    st.add_cand(zk[1], m.group("sign"), False, ev)
     if ("1400" in text or "1600" in text) and "trtc" in provs and (ts := provs["trtc"]["keys"][0])["bare_re"]:
-        st.cands.extend((ts, m.group(0), False, _ev(src, loc, snippet_around(text, m, radius=40))) for m in ts["bare_re"].finditer(text))
-    del st.cands[_MAX_CANDS:]
+        for m in ts["bare_re"].finditer(text):
+            if _has_local_ctx(text, m.start(), m.end(), provs["trtc"]["markers"], whole_cfg=whole_cfg) and not _TS_KEY_HINT_RE.search(text[max(0, m.start() - 48) : m.start()]):
+                st.add_cand(ts, m.group(0), False, _ev(src, loc, snippet_around(text, m, radius=40)))
 
 
 class RtcScreenShareAnalyzer(BaseAnalyzer):
@@ -237,7 +253,11 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
             if callable(bd := getattr(ctx, "read_file_bounded", None)) and isinstance(res := bd(path, limit), tuple) and len(res) == 2:
                 if isinstance(res[0], (bytes, bytearray)):
                     return bytes(res[0][:limit])
-                st.budget_hit = st.budget_hit or bool(res[1])
+                if (reason := str(res[1] or "").strip().lower()) in _CAP_REASONS:
+                    st.budget_hit = True
+                elif reason:
+                    logger.warning("[%s] 有界读取失败：%s（%s）", self.name, path, reason)
+                    st.read_failed += 1
                 return None
             if (isinstance(decl := ctx.declared_size(path), int) and decl > limit) or (isinstance(raw := ctx.read_file(path), (bytes, bytearray)) and len(raw) > limit):
                 st.budget_hit = True
@@ -265,7 +285,7 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
         try:
             arsc = extract_resource_strings(ctx)
             for _rid, kn, val in arsc.entries:
-                _record_kv(st, kn, val, "resource", f"resources.arsc:{kn}", f"{kn}={val}")
+                _record_kv(st, kn, val, "resource", f"resources.arsc:{kn}", f"{kn}={val}", ctx_text=val, span=(0, len(val)))
                 _scan_text(st, val, "resource", f"resources.arsc:{kn}")
         except Exception as exc:
             logger.warning("[%s] 扫描 resources.arsc 失败：%s", self.name, type(exc).__name__)
@@ -275,8 +295,7 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
                 if k := ("screen" if "FOREGROUND_SERVICE_MEDIA_PROJECTION" in p else ("a11y" if "BIND_ACCESSIBILITY_SERVICE" in p else "")):
                     st.ev(k, "manifest", "AndroidManifest.xml", p)
             for c in (*(comps := ctx.components()).services, *comps.activities, *comps.receivers):
-                cl = c.name.lower()
-                if k := ("screen" if ("mediaprojection" in cl or "screenshare" in cl) else ("a11y" if "accessibilityservice" in cl else "")):
+                if k := ("screen" if ("mediaprojection" in (cl := c.name.lower()) or "screenshare" in cl) else ("a11y" if "accessibilityservice" in cl else "")):
                     st.ev(k, "manifest", c.name, c.name)
         except Exception as exc:
             logger.warning("[%s] 读取权限或组件失败：%s", self.name, type(exc).__name__)
@@ -285,7 +304,8 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
                 for el in safe_fromstring(xml_text).iter():
                     tag = el.tag.rsplit("}", 1)[-1]
                     if tag == "meta-data" and (nm := android_attr(el, "name") or "") and (raw := android_attr(el, "value") or android_attr(el, "resource") or ""):
-                        _record_kv(st, nm, (arsc.resolve_reference(raw) or raw) if (arsc and (raw.startswith("@") or raw.isdigit())) else raw, "manifest", f"meta-data[{nm}]", f"{nm}={raw}")
+                        resolved, pos = ((arsc.resolve_reference(raw) or raw) if (arsc and (raw.startswith("@") or raw.isdigit())) else raw), max(0, xml_text.find(nm))
+                        _record_kv(st, nm, resolved, "manifest", f"meta-data[{nm}]", f"{nm}={resolved}", ctx_text=xml_text, span=(pos, pos + len(nm)), whole_cfg=True)
                     elif tag == "service":
                         if "mediaprojection" in (fst := android_attr(el, "foregroundServiceType") or "").lower():
                             st.ev("screen", "manifest", "AndroidManifest.xml", f"foregroundServiceType={fst}")
@@ -308,15 +328,14 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
                     _scan_text(st, "\n".join(hits), "native", path)
 
     def _scan_files_and_har(self, ctx: "AnalysisContext", st: _State, result: AnalyzerResult) -> None:
-        scanned, total, src = 0, 0, ("web" if st.is_web else "resource")
+        scanned, total, attempts, src = 0, 0, 0, ("web" if st.is_web else "resource")
         def _consume(data: bytes, source: str, loc: str) -> bool:
             nonlocal scanned, total
             if scanned >= _MAX_TFILES or total >= _MAX_TTOTAL:
                 st.budget_hit = True
                 return False
             chunk = data[: min(_MAX_TBYTES, _MAX_TTOTAL - total)]
-            st.budget_hit = st.budget_hit or len(chunk) < len(data)
-            scanned, total = scanned + 1, total + len(chunk)
+            st.budget_hit, scanned, total = (st.budget_hit or len(chunk) < len(data)), scanned + 1, total + len(chunk)
             _scan_text(st, chunk.decode("utf-8", errors="replace"), source, loc)
             return True
         try:
@@ -327,20 +346,23 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
             return
         for path in paths:
             low = path.replace("\\", "/").lower()
-            if low in ("androidmanifest.xml", "resources.arsc") or low.endswith(BINARY_RESOURCE_SUFFIXES) or low.endswith(".har") or not (low.endswith(_TEXT_EXT) or low.startswith(_TEXT_PRE)):
+            if low in ("androidmanifest.xml", "resources.arsc") or low.endswith(BINARY_RESOURCE_SUFFIXES) or low.endswith((".har", ".har.json")) or not (low.endswith(_TEXT_EXT) or low.startswith(_TEXT_PRE)):
                 continue
-            if (raw := self._read_bounded(ctx, path, min(_MAX_TBYTES, max(1, _MAX_TTOTAL - total)), st)) and not _consume(raw, src, path):
+            if scanned >= _MAX_TFILES or total >= _MAX_TTOTAL or attempts >= _MAX_TFILES * 2:
+                st.budget_hit = True
+                break
+            attempts += 1
+            if (raw := self._read_bounded(ctx, path, min(_MAX_TBYTES, _MAX_TTOTAL - total), st)) and not _consume(raw, src, path):
                 break
         if not st.is_web:
             return
         try:
             from fxapk.analyzers.web_har import decode_har_evidence
             har_res, bodies = decode_har_evidence(ctx)
-            st.read_failed += int(har_res.meta.get("web_har_read_failed", 0) or 0)
-            st.budget_hit = st.budget_hit or bool(har_res.meta.get("web_har_content_truncated") or har_res.meta.get("web_har_files_truncated"))
+            st.read_failed += int(har_res.meta.get("web_har_read_failed", 0) or 0) + int(bool(har_res.meta.get("web_har_list_failed"))) + int(bool(har_res.error))
+            st.budget_hit = st.budget_hit or bool(har_res.meta.get("web_har_content_truncated") or har_res.meta.get("web_har_files_truncated") or har_res.meta.get("web_har_items_truncated"))
             for b in bodies:
-                result.evidence_inputs[b.location] = b.provenance()
-                st.budget_hit = st.budget_hit or b.body_truncated
+                result.evidence_inputs[b.location], st.budget_hit = b.provenance(), (st.budget_hit or b.body_truncated)
                 if not _consume(b.data, "web", b.location):
                     break
         except Exception as exc:
@@ -349,9 +371,9 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
 
     def _emit(self, ctx: "AnalysisContext", st: _State, result: AnalyzerResult) -> None:
         seen, key_count = set(), 0
-        for spec, val, is_exp, ev in st.cands:
+        for spec, val, ev in (*st.exp_cands.values(), *st.gen_cands.values()):
             pid, key = spec["pid"], spec["key"]
-            if (spec["req_ctx"] and not is_exp and pid not in st.providers) or (pid, key, val) in seen:
+            if (pid, key, val) in seen:
                 continue
             seen.add((pid, key, val))
             rule = st.rules["providers"][pid]
@@ -364,7 +386,7 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
         result.endpoints = st.collector.endpoints({"domain": 0, "ip": 1, "url": 2})
         has_rtc, has_screen = bool(st.providers or st.webrtc or st.ice_hosts), bool(st.evs["screen"])
         has_wd = bool(st.evs["wd_direct"] or (st.evs["wd_debug"] and st.evs["wd_pair"]))
-        reasons = [m for cond, m in ((has_wd and (has_rtc or has_screen), "无线调试配对诱导 + RTC/屏幕共享能力"), (bool(st.turn_hosts) and has_screen, "私有自建 TURN 中继 + 屏幕采集能力"), (has_rtc and has_screen and (bool(st.evs["a11y"]) or len(st.remote) >= 2), "RTC + 屏幕共享 + 无障碍或高特异性远程协助控制特征")) if cond]
+        reasons = [m for cond, m in ((has_wd and (has_rtc or has_screen), "无线调试配对诱导 + RTC/屏幕共享能力"), (bool(st.turn_hosts) and has_screen and (has_wd or bool(st.evs["a11y"]) or bool(st.remote)), "私有自建 TURN 中继 + 屏幕采集 + 高风险接管信号"), (has_rtc and has_screen and (bool(st.evs["a11y"]) or len(st.remote) >= 2), "RTC + 屏幕共享 + 无障碍或高特异性远程协助控制特征")) if cond]
         official_suppressed = takeover_emitted = False
         if reasons and not (official_suppressed := _is_official_signed_apk(ctx, self.name)):
             evs = [e for k in ("wd_direct", "wd_debug", "wd_pair", "screen", "a11y") for e in st.evs[k][:2]] + list(st.remote.values())[:3]

@@ -112,7 +112,7 @@ def mask(value: str) -> str:
     return f"{s[:3]}***{s[-2:]}（已脱敏，{len(s)} 字符）"
 
 
-_WEBRTC_TURN_CRED_RE = re.compile(r"^(webrtc_turn:[^=\s]+)=(.+)$", re.IGNORECASE)
+_WEBRTC_TURN_CRED_RE = re.compile(r"^(webrtc_turn:[^=\s]+)=(.+)$", re.IGNORECASE | re.DOTALL)
 
 
 def redact_turn_credential(value: object) -> str | None:
@@ -139,7 +139,7 @@ def redact_value(category: object, value: object) -> object:
     非字符串高敏 value（如携带 key/iv 的 dict/list、数字）先 str() 再脱敏——否则会绕过
     脱敏把明文带进可能经云端模型处理的 agent 上下文。value 为 None 时原样放行（非敏感物证）。
     """
-    cat = str(category or "")
+    cat = str(category or "").strip().upper()
     if cat in SENSITIVE_CATEGORIES and value is not None:
         if cat == "BACKEND_CREDENTIAL":
             turn_masked = redact_turn_credential(value)
