@@ -22,21 +22,31 @@ def _patch(
     dev: bool = False,
     root: bool = False,
     tcpdump: bool = False,
+    abi: str = "arm64-v8a",
+    ecapture_remote: bool = False,
+    ecapture_remote_sha256: str = "",
 ) -> None:
     from fxapk.core import device, tools
     from fxapk.dynamic import provision
 
+    monkeypatch.delenv("FXAPK_ECAPTURE_BIN", raising=False)
+    monkeypatch.delenv("FXAPK_ECAPTURE_SHA256", raising=False)
     monkeypatch.setattr(tools, "has_adb", lambda: adb)
     monkeypatch.setattr(device, "has_frida", lambda: frida)
     monkeypatch.setattr(device, "has_mitmproxy", lambda: mitm)
     monkeypatch.setattr(device, "has_device", lambda: dev)
     monkeypatch.setattr(P, "_has_tshark", lambda: tshark)
+    monkeypatch.setattr(provision, "device_abi", lambda serial=None: abi)
 
     def _root_shell(cmd: str, serial: str | None = None) -> bool:
-        if "id -u" in cmd:
+        if cmd == '[ "$(id -u)" = 0 ]':
             return root
         if "tcpdump" in cmd:
             return tcpdump
+        if ecapture_remote_sha256 and cmd == P.ecapture_remote_sha256_cmd(ecapture_remote_sha256):
+            return root
+        if cmd == P.ECAPTURE_REMOTE_CHECK_CMD:
+            return root and ecapture_remote
         return False
 
     monkeypatch.setattr(provision, "_adb_root_shell", _root_shell)
@@ -86,3 +96,45 @@ def test_probe_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(tools, "has_adb", _boom)
     assert P.probe_available() == set()
+
+
+def test_ecapture_requires_arm64_abi_root_and_trusted_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path  # type: ignore[no-untyped-def]
+) -> None:
+    """PR-4 #2 & #13: CAP_ECAPTURE requires root + ARM64 ABI + pinned/verified binary identity."""
+    import struct
+
+    elf = tmp_path / "ecapture"
+    elf.write_bytes(b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + struct.pack("<HH", 3, 183) + b"\x00" * 16)
+    pinned = "a" * 64
+
+    # 1) Unverified remote without FXAPK_ECAPTURE_BIN or FXAPK_ECAPTURE_SHA256 -> NOT advertised
+    _patch(monkeypatch, adb=True, dev=True, root=True, abi="arm64-v8a", ecapture_remote=True)
+    assert C.CAP_ECAPTURE not in P.probe_available("dev1")
+
+    # 2) Remote matching pinned FXAPK_ECAPTURE_SHA256 on ARM64 root -> advertised
+    _patch(monkeypatch, adb=True, dev=True, root=True, abi="arm64-v8a", ecapture_remote=True, ecapture_remote_sha256=pinned)
+    monkeypatch.setenv("FXAPK_ECAPTURE_SHA256", pinned)
+    assert C.CAP_ECAPTURE in P.probe_available("dev1")
+
+    # 3) Non-ARM64 ABI (x86_64, armeabi-v7a, empty) -> NOT advertised even with valid FXAPK_ECAPTURE_BIN
+    for bad_abi in ("x86_64", "armeabi-v7a", "x86", ""):
+        _patch(monkeypatch, adb=True, dev=True, root=True, abi=bad_abi, ecapture_remote=True, ecapture_remote_sha256=pinned)
+        monkeypatch.setenv("FXAPK_ECAPTURE_BIN", str(elf))
+        assert C.CAP_ECAPTURE not in P.probe_available("dev1"), f"unexpected CAP_ECAPTURE for abi={bad_abi!r}"
+
+    # 4) Valid FXAPK_ECAPTURE_BIN on ARM64 root -> advertised; without root -> NOT advertised
+    _patch(monkeypatch, adb=True, dev=True, root=True, abi="arm64-v8a")
+    monkeypatch.setenv("FXAPK_ECAPTURE_BIN", str(elf))
+    assert C.CAP_ECAPTURE in P.probe_available("dev1")
+
+    _patch(monkeypatch, adb=True, dev=True, root=False, abi="arm64-v8a")
+    monkeypatch.setenv("FXAPK_ECAPTURE_BIN", str(elf))
+    assert C.CAP_ECAPTURE not in P.probe_available("dev1")
+
+    # 5) Invalid FXAPK_ECAPTURE_BIN takes precedence over remote (no fallback to unverified or remote)
+    bad_elf = tmp_path / "stub"
+    bad_elf.write_bytes(b"\x7fELF")
+    _patch(monkeypatch, adb=True, dev=True, root=True, abi="arm64-v8a", ecapture_remote=True, ecapture_remote_sha256=pinned)
+    monkeypatch.setenv("FXAPK_ECAPTURE_BIN", str(bad_elf))
+    assert C.CAP_ECAPTURE not in P.probe_available("dev1")

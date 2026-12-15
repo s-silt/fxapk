@@ -697,6 +697,8 @@ def extract_tls12_leaf_cert_der(hs: bytes) -> bytes | None:
 
 _MAX_CERT_DER_BYTES = 262144
 _MAX_DER_DEPTH = 16
+_MAX_DER_NODES = 32768
+_DER_PRIMITIVE_UNIVERSAL = frozenset({1, 2, 3, 4, 5, 6, 10, 12, 18, 19, 20, 22, 23, 24, 28, 30})
 
 
 def _der_read_tlv(
@@ -709,14 +711,20 @@ def _der_read_tlv(
     pos += 1
     if (tag & 0x1F) == 0x1F:  # 高位多字节标签（仅支持有界 ≤4 字节以跳过合法罕见字段）
         extra = 0
+        tag_num = 0
         while pos < end and extra < 4:
             b = buf[pos]
             pos += 1
             extra += 1
+            if extra == 1 and (b & 0x7F) == 0:
+                return None  # X.690 §8.1.2.4.2(c): 首后续字节低 7 位不得全 0
+            tag_num = (tag_num << 7) | (b & 0x7F)
             if (b & 0x80) == 0:
                 break
         else:
             return None
+        if tag_num < 31:
+            return None  # 低编号标签不得用多字节形式编码
     if pos >= end:
         return None
     first_len = buf[pos]
@@ -822,6 +830,69 @@ def _der_extension_oids(buf: memoryview, start: int, end: int, depth: int) -> li
     return oids
 
 
+def _der_validate_range(
+    buf: memoryview, start: int, end: int, depth: int, budget: list[int]
+) -> bool:
+    """递归校验严格 DER 定长 TLV 区间（无 BER 不定长、精确父边界、深度 ≤ _MAX_DER_DEPTH、规范标签/长度）。"""
+    if start == end:
+        return True
+    if depth > _MAX_DER_DEPTH:
+        return False
+    pos = start
+    while pos < end:
+        budget[0] -= 1
+        if budget[0] < 0:
+            return False
+        tlv = _der_read_tlv(buf, pos, end, depth)
+        if tlv is None:
+            return False
+        tag, v_start, v_end, pos = tlv
+        cls = tag & 0xC0
+        constructed = (tag & 0x20) != 0
+        num = tag & 0x1F
+        if cls == 0x00 and num < 0x1F:
+            if num in (0x10, 0x11) and not constructed:
+                return False
+            if num in _DER_PRIMITIVE_UNIVERSAL and constructed:
+                return False
+            if num == 0x01 and (v_end - v_start != 1 or buf[v_start] not in (0x00, 0xFF)):
+                return False
+            if num == 0x02:
+                if v_end <= v_start:
+                    return False
+                if v_end - v_start >= 2 and (
+                    (buf[v_start] == 0x00 and (buf[v_start + 1] & 0x80) == 0)
+                    or (buf[v_start] == 0xFF and (buf[v_start + 1] & 0x80) != 0)
+                ):
+                    return False
+            elif num == 0x03:
+                if v_end <= v_start:
+                    return False
+                unused = buf[v_start]
+                if unused > 7 or (v_end - v_start == 1 and unused != 0):
+                    return False
+                if unused and (buf[v_end - 1] & ((1 << unused) - 1)) != 0:
+                    return False
+            elif num == 0x05 and v_end != v_start:
+                return False
+            elif num == 0x06 and _der_oid_hex(buf, v_start, v_end) is None:
+                return False
+        if constructed and not _der_validate_range(buf, v_start, v_end, depth + 1, budget):
+            return False
+    return True
+
+
+def _der_is_alg_id(buf: memoryview, start: int, end: int, depth: int) -> bool:
+    """校验 AlgorithmIdentifier（SEQUENCE 内容）：OID + 至多 1 个可选 parameters TLV。"""
+    oid = _der_read_tlv(buf, start, end, depth)
+    if oid is None or oid[0] != 0x06:
+        return False
+    if oid[3] == end:
+        return True
+    params = _der_read_tlv(buf, oid[3], end, depth)
+    return params is not None and params[3] == end
+
+
 def ja4x_cert(cert_der: bytes) -> str | None:
     """计算 X.509 DER 证书的 FoxIO JA4X 指纹（纯标准库，保持线上 OID 顺序）；畸形返回 None。"""
     if not isinstance(cert_der, (bytes, bytearray)) or not 0 < len(cert_der) <= _MAX_CERT_DER_BYTES:
@@ -830,12 +901,14 @@ def ja4x_cert(cert_der: bytes) -> str | None:
     cert = _der_read_tlv(buf, 0, len(buf), 0)
     if cert is None or cert[0] != 0x30 or cert[3] != len(buf):
         return None
+    if not _der_validate_range(buf, 0, len(buf), 0, [_MAX_DER_NODES]):
+        return None
     _, c_start, c_end, _ = cert
     tbs = _der_read_tlv(buf, c_start, c_end, 1)
     if tbs is None or tbs[0] != 0x30:
         return None
     sig_alg = _der_read_tlv(buf, tbs[3], c_end, 1)
-    if sig_alg is None or sig_alg[0] != 0x30:
+    if sig_alg is None or sig_alg[0] != 0x30 or not _der_is_alg_id(buf, sig_alg[1], sig_alg[2], 2):
         return None
     sig_val = _der_read_tlv(buf, sig_alg[3], c_end, 1)
     if sig_val is None or sig_val[0] != 0x03 or sig_val[3] != c_end:
@@ -845,14 +918,17 @@ def ja4x_cert(cert_der: bytes) -> str | None:
     first = _der_read_tlv(buf, pos, t_end, 2)
     if first is None:
         return None
-    if first[0] == 0xA0:  # 可选 [0] EXPLICIT version
+    if first[0] == 0xA0:  # 可选 [0] EXPLICIT version（须恰好包含单个 INTEGER）
+        ver = _der_read_tlv(buf, first[1], first[2], 3)
+        if ver is None or ver[0] != 0x02 or ver[3] != first[2]:
+            return None
         serial = _der_read_tlv(buf, first[3], t_end, 2)
     else:
         serial = first
     if serial is None or serial[0] != 0x02:  # serialNumber INTEGER
         return None
     tbs_sig = _der_read_tlv(buf, serial[3], t_end, 2)
-    if tbs_sig is None or tbs_sig[0] != 0x30:  # signature AlgorithmIdentifier
+    if tbs_sig is None or tbs_sig[0] != 0x30 or not _der_is_alg_id(buf, tbs_sig[1], tbs_sig[2], 3):
         return None
     issuer = _der_read_tlv(buf, tbs_sig[3], t_end, 2)
     if issuer is None or issuer[0] != 0x30:  # issuer Name
@@ -863,6 +939,16 @@ def ja4x_cert(cert_der: bytes) -> str | None:
     validity = _der_read_tlv(buf, issuer[3], t_end, 2)
     if validity is None or validity[0] != 0x30:  # validity Validity
         return None
+    not_before = _der_read_tlv(buf, validity[1], validity[2], 3)
+    not_after = _der_read_tlv(buf, not_before[3], validity[2], 3) if not_before is not None else None
+    if (
+        not_before is None
+        or not_after is None
+        or not_before[0] not in (0x17, 0x18)
+        or not_after[0] not in (0x17, 0x18)
+        or not_after[3] != validity[2]
+    ):
+        return None
     subject = _der_read_tlv(buf, validity[3], t_end, 2)
     if subject is None or subject[0] != 0x30:  # subject Name
         return None
@@ -871,6 +957,17 @@ def ja4x_cert(cert_der: bytes) -> str | None:
         return None
     spki = _der_read_tlv(buf, subject[3], t_end, 2)
     if spki is None or spki[0] != 0x30:  # subjectPublicKeyInfo
+        return None
+    spki_alg = _der_read_tlv(buf, spki[1], spki[2], 3)
+    spki_key = _der_read_tlv(buf, spki_alg[3], spki[2], 3) if spki_alg is not None else None
+    if (
+        spki_alg is None
+        or spki_key is None
+        or spki_alg[0] != 0x30
+        or not _der_is_alg_id(buf, spki_alg[1], spki_alg[2], 4)
+        or spki_key[0] != 0x03
+        or spki_key[3] != spki[2]
+    ):
         return None
 
     ext_oids: list[str] = []

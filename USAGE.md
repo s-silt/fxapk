@@ -161,7 +161,7 @@
   OkHttp 不再次执行请求正文的 `writeTo()`，正文标为 `not_read_non_interference`；
   SQLCipher 只观察路径与密钥，不在应用连接上执行导出 SQL，标为
   `not_attempted_non_interference`。因此未读正文、未导出库不是阴性结果或导出失败。
-- `capture` 与 `auto` 支持 `--tls-backend auto|frida|ecapture`：在 ARM64 Root 真机已部署 `/data/local/tmp/ecapture` 或主机配置 `FXAPK_ECAPTURE_BIN` 时，可用内核级零 Frida 注入方式捕获 TLS 1.2/1.3 与 QUIC 流量（自动探测应用内嵌 `libflutter.so`/`libcronet.so` 并做严格路径校验，未展开 `.so` 时自动回退系统 SSL 库），收尾原子拉回 `ecapture.pcapng` 并提取 `pcapng` DSB（`TLSK`）密钥追加至 `out/tls.keys`，经 `tshark` 解密 HTTP/1.1、HTTP/2 与 HTTP/3（旧版 `tshark` 自动回退 `http/http2`）产出 `source="runtime-tls-decrypted"` 端点；`doctor` 中 eCapture 为可选信息项，不影响整体通过判定。
+- `capture` 与 `auto` 支持 `--tls-backend auto|frida|ecapture`：在 ARM64 Root 真机配置主机 `FXAPK_ECAPTURE_BIN`（优先推送并校验 SHA-256）或已部署 `/data/local/tmp/ecapture` 且通过 `FXAPK_ECAPTURE_SHA256` 钉定 64 位 SHA-256 身份时，可用内核级零 Frida 注入方式捕获 TLS 1.2/1.3 与 QUIC 流量（自动探测应用内嵌 `libflutter.so`/`libcronet.so` 并做严格路径校验，未展开 `.so` 时自动回退系统 SSL 库），收尾原子拉回 `ecapture.pcapng` 并提取 `pcapng` DSB（`TLSK`）密钥追加至 `out/tls.keys`，经 `tshark` 解密 HTTP/1.1、HTTP/2 与 HTTP/3（旧版 `tshark` 自动回退 `http/http2`）产出 `source="runtime-tls-decrypted"` 端点；`doctor` 中 eCapture 为可选信息项，不影响整体通过判定。
 - 探针安装、触发、丢弃和截断分别记录；Java bridge 就绪不等于各 hook 安装成功。内置与独立 Frida 脚本同时兼容 Frida 16/17（保留 Frida 16 内置 `Java`、Frida 17 缺 bridge 时安全降级不死锁，`doctor` 同时核对主机 CLI 与 Python `frida` 跨 16/17 主版本失配并报告 `java_bridge` 状态）。
   缺少回执保持 unknown，未触发或未找到 API 不等于反检测，也不证明不存在相应行为。
 - `probe-leads` 回灌保存原始日志字节哈希、解码文本哈希、行号及 codepoint 坐标；

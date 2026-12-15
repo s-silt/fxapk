@@ -103,7 +103,7 @@ def run_tshark_http(pcap_path: str, timeout: float = _TSHARK_TIMEOUT) -> str | N
     bin_ = tools.executable_path("tshark")
     if not bin_:
         return None
-    cmd = [bin_, "-r", str(pcap_path), "-Y", "http.request", "-T", "fields", "-E", "occurrence=f"]
+    cmd = [bin_, "-r", str(pcap_path), "-Y", "http.request && !(tls || quic)", "-T", "fields", "-E", "occurrence=f"]
     for f in _HTTP_FIELDS:
         cmd += ["-e", f]
     try:
@@ -189,15 +189,24 @@ def _looks_like_keylog(keylog_path: Path) -> bool:
     return False
 
 
-_DECRYPT_FILTER_H12 = "http.request or http2.headers.method"
-_DECRYPT_FILTER = "http.request or http2.headers.method or http3.headers.method"
+_DECRYPT_FILTER_H12 = "tls && (http.request || http2.headers.method)"
+_DECRYPT_FILTER_SSL = "ssl && (http.request || http2.headers.method)"
+_DECRYPT_FILTER = "(tls || quic) && (http.request || http2.headers.method || http3.headers.method)"
 
-#: 凭据抽取 display filter：只取带 Authorization/Cookie（登录态/token）的解密请求（含 HTTP/3）。
-_CRED_FILTER_H12 = "http.authorization or http.cookie or http2.headers.authorization or http2.headers.cookie"
+#: 凭据抽取 display filter：只取经 TLS/QUIC 加密传输且带 Authorization/Cookie 的解密请求（含 HTTP/3），
+#: 防止明文 80 端口 HTTP 被误标为 runtime-tls-decrypted / https 证据。
+_CRED_FILTER_H12 = (
+    "tls && (http.authorization || http.cookie "
+    "|| http2.headers.authorization || http2.headers.cookie)"
+)
+_CRED_FILTER_SSL = (
+    "ssl && (http.authorization || http.cookie "
+    "|| http2.headers.authorization || http2.headers.cookie)"
+)
 _CRED_FILTER = (
-    "http.authorization or http.cookie "
-    "or http2.headers.authorization or http2.headers.cookie "
-    "or http3.headers.authorization or http3.headers.cookie"
+    "(tls || quic) && (http.authorization || http.cookie "
+    "|| http2.headers.authorization || http2.headers.cookie "
+    "|| http3.headers.authorization || http3.headers.cookie)"
 )
 #: 凭据字段：前 10 列为 h1/h2（向后兼容），后 5 列扩展 HTTP/3。列序即 TSV 列序。
 _CRED_FIELDS_H12 = (
@@ -230,6 +239,7 @@ def _run_tshark_decrypt(
     *,
     fallback_filter: str | None = None,
     fallback_fields: tuple[str, ...] | None = None,
+    ssl_filter: str | None = None,
 ) -> str | None:
     """keylog 门控 + http3→http/http2 与 tls→ssl 回退，用指定 filter/fields 解密抽取 → TSV 或 None。
 
@@ -262,7 +272,7 @@ def _run_tshark_decrypt(
             rc, raw = rc_h12, raw_h12
     if rc != 0 and not raw:
         logger.warning("[tshark] tls.keylog_file 非零且空产出，回退试 ssl.keylog_file（疑似 Wireshark <3.0）")
-        fb_filter = fallback_filter or display_filter
+        fb_filter = ssl_filter or fallback_filter or display_filter
         fb_fields = fallback_fields or fields
         rc2, raw2 = _run_decrypt_once(bin_, pcap_path, "ssl.keylog_file", keylog_arg, timeout, fb_filter, fb_fields)
         if rc2 is not None and raw2:
@@ -280,6 +290,7 @@ def run_tshark_decrypt(pcap_path: str, keylog_path: str, timeout: float = _TSHAR
     return _run_tshark_decrypt(
         pcap_path, keylog_path, _DECRYPT_FILTER, _DECRYPT_FIELDS, timeout,
         fallback_filter=_DECRYPT_FILTER_H12, fallback_fields=_DECRYPT_FIELDS_H12,
+        ssl_filter=_DECRYPT_FILTER_SSL,
     )
 
 
@@ -288,6 +299,7 @@ def run_tshark_decrypt_creds(pcap_path: str, keylog_path: str, timeout: float = 
     return _run_tshark_decrypt(
         pcap_path, keylog_path, _CRED_FILTER, _CRED_FIELDS, timeout,
         fallback_filter=_CRED_FILTER_H12, fallback_fields=_CRED_FIELDS_H12,
+        ssl_filter=_CRED_FILTER_SSL,
     )
 
 

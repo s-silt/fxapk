@@ -119,7 +119,7 @@ def probe_tls_server_fingerprint(
     wire_in, inbound = bytearray(), 0
     info: dict[str, Any] = {
         "handshake_ok": False, "ja4s": None, "ja4x": None, "alpn": None, "tls_version": None,
-        "cipher_suite": None, "refusal_shape": None, "consumed_bytes": 0, "peer_cert": {},
+        "cipher_suite": None, "refusal_shape": None, "consumed_bytes": 0, "handshake_bytes": 0, "peer_cert": {},
     }
 
     def _flush() -> None:
@@ -127,7 +127,7 @@ def probe_tls_server_fingerprint(
             sock.settimeout(_rem(deadline, "tls_handshake_deadline"))
             sock.sendall(pending)
 
-    hs_cap = min(max_bytes, _MAX_TLS_HANDSHAKE_BYTES)
+    hs_cap = _MAX_TLS_HANDSHAKE_BYTES
     try:
         for _ in range(_MAX_TLS_HANDSHAKE_STEPS):
             _rem(deadline, "tls_handshake_deadline")
@@ -157,16 +157,16 @@ def probe_tls_server_fingerprint(
         info["alpn"] = ssl_obj.selected_alpn_protocol() or info["alpn"]
         info["tls_version"] = ssl_obj.version() or info["tls_version"]
         der = ssl_obj.getpeercert(binary_form=True) or b""
-        if not der or inbound + len(der) > max_bytes:
-            info.update(consumed_bytes=inbound, error_type="ValueError", refusal_shape={"kind": "budget_exceeded"})
+        if not der or len(der) > max_bytes:
+            info.update(consumed_bytes=0, handshake_bytes=inbound, error_type="ValueError", refusal_shape={"kind": "budget_exceeded"})
             return info, b""
-        info.update(consumed_bytes=inbound + len(der), ja4x=ja4x_cert(der),
+        info.update(consumed_bytes=len(der), handshake_bytes=inbound, ja4x=ja4x_cert(der),
                     peer_cert=ssl_obj.getpeercert() or {}, handshake_ok=True)
         return info, der
     except (OSError, ValueError, EOFError) as exc:
         sh, alert = parse_wire_server_hello_and_alert(bytes(wire_in))
         _apply_sh(info, sh)
-        info.update(consumed_bytes=inbound, error_type=type(exc).__name__,
+        info.update(consumed_bytes=0, handshake_bytes=inbound, error_type=type(exc).__name__,
                     refusal_shape=_classify_tls_refusal(exc, alert))
         return info, b""
 
@@ -289,12 +289,18 @@ def parse_quic_server_response(data: bytes, *, orig_dcid: bytes) -> dict[str, An
         return {**out, "refusal_shape": {"kind": "empty_response" if not data else "truncated_response"}}
     if (data[0] & 0x80) != 0 and data[1:5] == b"\x00\x00\x00\x00":
         p = 6 + data[5]
-        vers = ([f"{int.from_bytes(data[i : i + 4], 'big'):08x}" for i in range(p + 1 + data[p], len(data) - 3, 4)][:16] if p < len(data) else [])
+        if p >= len(data) or (rem := len(data) - (p + 1 + data[p])) < 4 or rem % 4 != 0:
+            return {**out, "refusal_shape": {"kind": "malformed_version_negotiation"}}
+        vers = [f"{int.from_bytes(data[i : i + 4], 'big'):08x}" for i in range(p + 1 + data[p], len(data), 4)][:16]
         return {**out, "outcome": "quic_version_negotiation", "refusal_shape": {"kind": "version_negotiation", "supported_versions": vers}}
     if (data[0] & 0xC0) != 0xC0 or data[1:5] != b"\x00\x00\x00\x01":
         return {**out, "refusal_shape": {"kind": "unrecognized_packet"}}
     if (ptype := (data[0] & 0x30) >> 4) == 3:
-        return {**out, "outcome": "quic_retry", "quic_version": "00000001", "refusal_shape": {"kind": "quic_retry", "has_retry_token": len(data) > 23}}
+        dl = data[5]
+        sl = data[6 + dl] if dl <= 20 and 6 + dl < len(data) else 99
+        if sl > 20 or len(data) - (7 + dl + sl) <= 16:
+            return {**out, "refusal_shape": {"kind": "malformed_retry"}}
+        return {**out, "outcome": "quic_retry", "quic_version": "00000001", "refusal_shape": {"kind": "quic_retry", "has_retry_token": True}}
     if ptype != 0:
         return {**out, "refusal_shape": {"kind": "non_initial_packet", "packet_type": ptype}}
     dl = data[5]

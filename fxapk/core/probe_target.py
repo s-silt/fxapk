@@ -306,6 +306,25 @@ def aggregate_origin_status(rows: list[dict[str, Any]]) -> str:
     return best
 
 
+def _row_candidate_peer_ip(row: Mapping[str, Any]) -> str | None:
+    """Return the candidate peer IP for a check row (preferring explicit candidate request)."""
+    reqs = row.get("requests")
+    if isinstance(reqs, list):
+        cand = next(
+            (
+                q.get("peer_ip")
+                for q in reqs
+                if isinstance(q, Mapping) and q.get("label") == "candidate"
+                and isinstance(q.get("peer_ip"), str) and q["peer_ip"]
+            ),
+            None,
+        )
+        if cand:
+            return cand
+    raw = row.get("peer_ip")
+    return raw if isinstance(raw, str) and raw else None
+
+
 def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool = False,
              ownership_material: bytes = b"", ownership_key: bytes = b"",
              binding_material: bytes = b"", binding_key: bytes = b"") -> Path:
@@ -365,19 +384,23 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
         files[f"{check}.json"] = _append_observation(result, plan["target"], row)
     overall_origin_status = aggregate_origin_status(executed_rows)
     if overall_origin_status == "confirmed":
-        peer_ip = next((r.get("peer_ip") for r in executed_rows if r.get("peer_ip")), None)
-        if not peer_ip:
-            for r in executed_rows:
-                reqs = r.get("requests")
-                if isinstance(reqs, list):
-                    cand_req = next(
-                        (q for q in reqs if isinstance(q, dict) and q.get("label") == "candidate" and q.get("peer_ip")),
-                        None,
-                    )
-                    if cand_req is not None:
-                        peer_ip = cand_req["peer_ip"]
-                        break
-        peer_ip = peer_ip or plan["target"]
+        corroborating_resources = [
+            r for r in executed_rows
+            if r.get("check") == "resource" and r.get("origin_status") == "confirmed"
+        ] or [
+            r for r in executed_rows
+            if r.get("check") == "resource" and r.get("origin_status") == "candidate_matched"
+        ]
+        peer_ip = next(
+            (ip for r in corroborating_resources if (ip := _row_candidate_peer_ip(r))),
+            None,
+        ) or plan["target"]
+        matched_signals = sorted({
+            sig
+            for r in executed_rows
+            if _row_candidate_peer_ip(r) in (None, peer_ip)
+            for sig in (r.get("matched_signals") or [])
+        })
         for ep in result.get("endpoints", []):
             if ep.get("kind") == "domain" and str(ep.get("value") or "").lower().rstrip(".") == plan["business_host"]:
                 ep.setdefault("enrichment", {})["origin"] = {
@@ -385,9 +408,7 @@ def run_plan(plan: dict[str, Any], out: Path, report: dict, *, authorized: bool 
                     "ips": [peer_ip],
                     "status": "confirmed",
                     "confirmed": True,
-                    "matched_signals": sorted({
-                        sig for r in executed_rows for sig in (r.get("matched_signals") or [])
-                    }),
+                    "matched_signals": matched_signals,
                 }
     _refresh_active_views(result)
     # ★网络模式痕迹要如实：run_plan 走到这里已在授权档向目标发起过请求（authorized 门在入口），

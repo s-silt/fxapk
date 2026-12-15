@@ -547,7 +547,7 @@ def _tls_stack_signals(
     cand_ja4s = str(candidate.get("ja4s") or "")
     if ref_ja4s and ref_ja4s == cand_ja4s and JA4S_CANONICAL_RE.fullmatch(cand_ja4s):
         signals.append("tls_ja4s_match")
-    ref_ja4x = str((ref_cert or {}).get("ja4x") or reference.get("ja4x") or "")
+    ref_ja4x = str((ref_cert or {}).get("ja4x") or "")
     cand_ja4x = str((cand_cert or {}).get("ja4x") or "")
     if ref_ja4x and ref_ja4x == cand_ja4x and JA4X_CANONICAL_RE.fullmatch(cand_ja4x):
         signals.append("tls_ja4x_match")

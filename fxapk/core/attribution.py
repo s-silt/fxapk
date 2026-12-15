@@ -575,12 +575,13 @@ def _score_one_edge(
     return score_add[0], strong, matched, weak
 
 
-#: 高区分度「前置指纹」观测键 → 标签前缀。TLS SPKI / JA4S / 默认页 body 哈希 / favicon mmh3 都是天然唯一
+#: 高区分度「前置指纹」观测键 → 标签前缀。TLS SPKI / 默认页 body 哈希 / favicon mmh3 都是天然唯一
 #: 的服务端指纹——即便 score_edge_provider 认不出是哪家 CDN/防红，跨端点共享同一枚即证同一（未命名）前置。
-#: 仅取哈希/指纹类（不取可通用的 header/cookie/asn/cidr，那些多家共用、单独不足以证同一前置）。
+#: 仅取哈希/指纹类（不取可通用的 header/cookie/asn/cidr，亦不取被动 JA4S——普通 TLS 1.3 服务端常共享
+#: 相同的密码套件与扩展序，单凭 JA4S 聚簇会把普通源站误判为 security_proxy；JA4S 仍在 score_edge_provider
+#: 中供显式厂商规则匹配）。
 _FRONTING_SIGNAL_KEYS: tuple[tuple[str, str], ...] = (
     ("tls_spki", "spki"),
-    ("tls_ja4s", "ja4s"),
     ("body_sha256", "body_hash"),
     ("favicon_mmh3", "favicon"),
 )
