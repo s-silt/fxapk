@@ -1549,3 +1549,239 @@ def test_round4_5_sign_extended_int_to_byte_and_short() -> None:
     assert _run_char(0xFFFF, "short_cast") == {secret}
     assert _run_char(0xFF, "bad_width_cast") == set()
 
+
+def test_round5_1_sput_and_iput_inside_loop_rejected() -> None:
+    """Round-5 #1 [P1]: sput* and iput* inside an inline XOR loop reject the candidate."""
+    secret = "https://r5put.example.test/ok"
+    kval = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([kval]))
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R5Put;"
+        b.add_type("[B")
+        b.add_type("I")
+        b.add_field(cls, "inst", "I")
+        spec = _ClassSpec(
+            desc=cls,
+            static_fields=[("A", "[B", 0x0009, bytes([kval]))],
+            methods=[_MethodSpec(cls, "m", (), "V", 0x0001, 9, 1, 0, is_direct=False)],
+        )
+        b.add_class(spec)
+        _s, t_idx, _p, f_idx, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        fa = f_idx[(cls, "A", "[B")]
+        fi = f_idx[(cls, "inst", "I")]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(4, 1), *_op_new_array(5, 4, bt), _op_const4(6, 0), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([0x0762, fa & 0xFFFF, *_op_aget_byte(7, 7, 6), *_op_aget_byte(3, 0, 2), *_op_xor_int(3, 3, 7), *_op_aput_byte(3, 0, 2)])
+        if mode == "sput":
+            w.extend([0x0569, fa & 0xFFFF])  # sput-object v5, A
+        elif mode == "iput":
+            w.extend([0x8659, fi & 0xFFFF])  # iput v6, v8, inst
+        w.extend(_op_add_lit8(2, 2, 1))
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("sput") == set()
+    assert _run("iput") == set()
+    assert _run("clean") == {secret}
+
+
+def test_round5_2_uncached_static_array_tainted_after_unknown_call() -> None:
+    """Round-5 #2 [P1]: unknown call or impure helper taints uncached static byte[]; Object.<init> and pure xor_bb stay clean."""
+    secret = "https://r5unc.example.test/ok"
+    kval = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([kval]))
+
+    def _run(mode: str) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R5Unc;"
+        obj = "Ljava/lang/Object;"
+        evil = "Lcom/example/obf/Evil;"
+        b.add_type("[B")
+        b.add_type("Ljava/lang/String;")
+        b.add_method_ref(obj, "<init>", (), "V")
+        b.add_method_ref(evil, "clearA", (), "V")
+        spec = _ClassSpec(
+            desc=cls,
+            static_fields=[("A", "[B", 0x0009, bytes([kval]))],
+            methods=[
+                _MethodSpec(cls, "impureXor", ("[B", "[B"), "[B", 0x0009, 5, 2, 0),
+                _MethodSpec(cls, "m", (), "V", 0x0001, 8, 1, 2, is_direct=False),
+            ],
+        )
+        b.add_class(spec)
+        _s, t_idx, _p, f_idx, m_idx = b.finalize_indices()
+        bt = t_idx["[B"]
+        fa = f_idx[(cls, "A", "[B")]
+        m_obj = m_idx[(obj, "<init>", (), "V")]
+        m_clear = m_idx[(evil, "clearA", (), "V")]
+        m_imp = m_idx[(cls, "impureXor", ("[B", "[B"), "[B")]
+        # impureXor matches xor_bb shape but reads sget-object A and zeroes A[0]
+        spec.methods[0].words = [
+            0x0062, fa & 0xFFFF, _op_const4(1, 0), *_op_aput_byte(1, 0, 1),
+            *_op_aget_byte(0, 3, 1), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 3, 1), 0x0311,
+        ]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(4, 1), *_op_new_array(5, 4, bt), _op_const4(6, 0)])
+        if mode == "unknown":
+            w.extend(_op_invoke_static(m_clear, []))
+        elif mode == "impure_helper":
+            w.extend(_op_invoke_static(m_imp, [5, 5]))
+        elif mode == "super":
+            w.extend([0x1070, m_obj & 0xFFFF, 0x0007])  # invoke-direct {v7}, Object.<init>()V
+        w.extend([0x0462, fa & 0xFFFF, *_op_aget_byte(4, 4, 6), _op_const4(2, 0)])
+        lpc = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_int(3, 3, 4), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        spec.methods[1].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run("unknown") == set()
+    assert _run("impure_helper") == set()
+    assert _run("super") == {secret}
+
+    # Multi-call pure StringFog xor_bb reusing a static byte[] key remains intact
+    s1, s2, skey = "https://r5a.example.test/1", "https://r5b.example.test/2", b"PureKey7"
+    e1, e2 = _xor_bytes(s1.encode("utf-8"), skey), _xor_bytes(s2.encode("utf-8"), skey)
+    b2 = _MiniDexBuilder()
+    cls2 = "Lcom/example/obf/R5Multi;"
+    b2.add_type("[B")
+    spec2 = _ClassSpec(
+        desc=cls2,
+        static_fields=[("K", "[B", 0x0019, skey)],
+        methods=[
+            _MethodSpec(cls2, "dec", ("[B", "[B"), "[B", 0x0009, 5, 2, 0),
+            _MethodSpec(cls2, "run", (), "V", 0x0009, 4, 0, 2),
+        ],
+    )
+    b2.add_class(spec2)
+    _s2, t2, _p2, f2, m2 = b2.finalize_indices()
+    spec2.methods[0].words = [*_op_aget_byte(0, 3, 2), *_op_aget_byte(1, 4, 2), *_op_xor_int(0, 0, 1), *_op_aput_byte(0, 3, 2), 0x0311]
+    w2 = [*_op_const16(1, len(e1)), *_op_new_array(0, 1, t2["[B"])]
+    fp1 = len(w2)
+    w2.extend([*_op_fill_array_data(0, 0), 0x0262, f2[(cls2, "K", "[B")] & 0xFFFF, *_op_invoke_static(m2[(cls2, "dec", ("[B", "[B"), "[B")], [0, 2])])
+    w2.extend([*_op_const16(1, len(e2)), *_op_new_array(3, 1, t2["[B"])])
+    fp2 = len(w2)
+    w2.extend([*_op_fill_array_data(3, 0), *_op_invoke_static(m2[(cls2, "dec", ("[B", "[B"), "[B")], [3, 2]), 0x000E])
+    _append_fill_payload(w2, fp1, 0, e1)
+    _append_fill_payload(w2, fp2, 3, e2)
+    spec2.methods[1].words = w2
+    assert {r.value for r in deobfuscate_dex_bytes(b2.build())[0]} == {s1, s2}
+
+
+def test_round5_3_back_edge_alias_after_unknown_write_evicts_array() -> None:
+    """Round-5 #3 [P1]: alias established on a loop back edge after an unknown write evicts live arrays at loop_ends."""
+    secret = "https://r5back.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+
+    def _run(write_alias: bool) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R5Back;"
+        b.add_type("[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        bt = t_idx["[B"]
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, bt)]
+        fpc = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(6, 2), *_op_new_array(4, 6, bt), _op_const4(5, 0), _op_const4(2, 0)])
+        lp1 = len(w)
+        if write_alias:
+            w.extend(_op_aput_byte(5, 4, 2))  # alias[i] = 0 (alias starts as other, becomes data on back edge)
+        w.extend([_op_move_object(4, 0), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 6, lp1 - len(w)), _op_const4(2, 0)])
+        lp2 = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, lp2 - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run(True) == set()
+    assert _run(False) == {secret}
+
+
+def test_round5_4_nested_loop_and_dirty_source_rejected() -> None:
+    """Round-5 #4 [P1]: nested inline-XOR loops (dirty outer write or clean multi-pass) are rejected."""
+    secret = "https://r5nest.example.test/ok"
+    key = 0x5A
+    enc = _xor_bytes(secret.encode("utf-8"), bytes([key]))
+
+    def _run(dirty_outer: bool) -> set[str]:
+        b = _MiniDexBuilder()
+        cls = "Lcom/example/obf/R5Nest;"
+        b.add_type("[B")
+        spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 8, 0, 0)])
+        b.add_class(spec)
+        _s, t_idx, _p, _f, _m = b.finalize_indices()
+        w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, t_idx["[B"])]
+        fpc = len(w)
+        w.extend([*_op_fill_array_data(0, 0), _op_const4(4, 0), _op_const4(5, 2), _op_const4(6, 0)])
+        outer_lp = len(w)
+        if dirty_outer:
+            w.extend(_op_aput_byte(6, 0, 4))  # data[j] = 0
+        w.append(_op_const4(2, 0))
+        inner_lp = len(w)
+        w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+        w.extend([*_op_if_lt(2, 1, inner_lp - len(w)), *_op_add_lit8(4, 4, 1)])
+        w.extend([*_op_if_lt(4, 5, outer_lp - len(w)), 0x000E])
+        _append_fill_payload(w, fpc, 0, enc)
+        spec.methods[0].words = w
+        return {r.value for r in deobfuscate_dex_bytes(b.build())[0]}
+
+    assert _run(True) == set()
+    assert _run(False) == set()
+
+
+def test_round5_5_cloaking_fence_excludes_dex_static_deobf(tmp_path: Path) -> None:
+    """Round-5 #5 [P2]: dex_static_deobf keeps full provenance but never triggers CloakingFenceAnalyzer or guard_invite."""
+    from fxapk.analyzers.cloaking_fence import CloakingFenceAnalyzer
+    from fxapk.core._m1_static_features import STATIC_SLOTS, static_presence
+
+    token = "invite_required"
+    key = 0x5A
+    enc = _xor_bytes(token.encode("utf-8"), bytes([key]))
+    b = _MiniDexBuilder()
+    cls = "Lcom/example/obf/R5Fence;"
+    b.add_type("[B")
+    spec = _ClassSpec(desc=cls, methods=[_MethodSpec(cls, "m", (), "V", 0x0009, 5, 0, 0)])
+    b.add_class(spec)
+    _s, t_idx, _p, _f, _m = b.finalize_indices()
+    w = [*_op_const16(1, len(enc)), *_op_new_array(0, 1, t_idx["[B"])]
+    fpc = len(w)
+    w.extend([*_op_fill_array_data(0, 0), _op_const4(2, 0)])
+    lpc = len(w)
+    w.extend([*_op_aget_byte(3, 0, 2), *_op_xor_lit8(3, 3, key), *_op_aput_byte(3, 0, 2), *_op_add_lit8(2, 2, 1)])
+    w.extend([*_op_if_lt(2, 1, lpc - len(w)), 0x000E])
+    _append_fill_payload(w, fpc, 0, enc)
+    spec.methods[0].words = w
+    dex_bytes = b.build()
+    assert token.encode("utf-8") not in dex_bytes
+
+    apk_path = tmp_path / "r5_fence.apk"
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("AndroidManifest.xml", _minimal_axml("com.example.r5fence"))
+        zf.writestr("classes.dex", dex_bytes)
+    extra_path = tmp_path / "extra.dex"
+    extra_path.write_bytes(dex_bytes)
+
+    ctx = load_apk(str(apk_path), AnalysisConfig(online=False), extra_dex=[str(extra_path)])
+    try:
+        deobf = [r for r in ctx.dex_string_records() if r.value == token and r.provenance.get("kind") == "dex_static_deobf"]
+        assert {r.provenance.get("source_kind") for r in deobf} == {"main", "extra"}
+        assert all({"member_resolution", "member_path", "member_sha256"} <= set(r.provenance) for r in deobf)
+        res = CloakingFenceAnalyzer().analyze(ctx)
+        assert "cloaking_fence" not in res.meta
+        assert static_presence(res.meta)[STATIC_SLOTS.index("guard_invite")] is None
+    finally:
+        ctx.release_heavy_state()
+
