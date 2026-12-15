@@ -2173,7 +2173,7 @@ def test_r10_classify_helper_skips_non_helper_signatures_deterministically(monke
     assert stats["budget_exhausted"] is False
 
 
-def test_r12_sget_alias_taint_escaped_invalidation_and_budget() -> None:
+def test_r12_sget_alias_taint_escaped_invalidation_and_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     """R12: permanent sget alias taint, live/escaped cross-class invalidation, strict decode purity, O(1) drain."""
     key = 0x5A
     url_a, url_b, url_c = "https://a.example.test/ok", "https://b.example.test/ok", "https://c.example.test/ok"
@@ -2285,12 +2285,23 @@ def test_r12_sget_alias_taint_escaped_invalidation_and_budget() -> None:
     rw.extend([*_op_if_lt(2, 1, lp - len(rw)), 0x000E])
     _append_fill_payload(rw, fpp, 0, enc_p)
     sp.methods[50].words = rw
-    recs, stats = deobfuscate_dex_bytes(bp.build(), budget=DeobfBudget(max_wall_sec=0.25))
+    refs_calls = 0
+    orig_refs = dex_string_deobf._refs
+
+    def _counting_refs(*args: Any, **kwargs: Any) -> bool:
+        nonlocal refs_calls
+        refs_calls += 1
+        return bool(orig_refs(*args, **kwargs))
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(dex_string_deobf, "_refs", _counting_refs)
+        recs, stats = deobfuscate_dex_bytes(bp.build(), budget=DeobfBudget(max_wall_sec=5.0))
+    assert refs_calls < 30_000, refs_calls
     assert stats["budget_exhausted"] is False
     assert {r.value for r in recs} == {url_perf}
 
 
-def test_r13_unmaterialized_sget_provenance_and_single_pass_drain() -> None:
+def test_r13_unmaterialized_sget_provenance_and_single_pass_drain(monkeypatch: pytest.MonkeyPatch) -> None:
     """R13: per-register sget provenance across unmaterialized reads, pure consumers, return branches, and O(|regs|) drain."""
     key = 0x5A
     url_a, url_b, url_c = "https://a.example.test/ok", "https://b.example.test/ok", "https://c.example.test/ok"
@@ -2415,7 +2426,18 @@ def test_r13_unmaterialized_sget_provenance_and_single_pass_drain() -> None:
     rw.extend([*_op_if_lt(2, 1, lp - len(rw)), 0x000E])
     _append_fill_payload(rw, fpp, 0, enc_p)
     sp.methods[100].words = rw
-    recs, stats = deobfuscate_dex_bytes(bp.build(), budget=DeobfBudget(max_wall_sec=0.25))
+    refs_calls = 0
+    orig_refs = dex_string_deobf._refs
+
+    def _counting_refs(*args: Any, **kwargs: Any) -> bool:
+        nonlocal refs_calls
+        refs_calls += 1
+        return bool(orig_refs(*args, **kwargs))
+
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(dex_string_deobf, "_refs", _counting_refs)
+        recs, stats = deobfuscate_dex_bytes(bp.build(), budget=DeobfBudget(max_wall_sec=5.0))
+    assert refs_calls <= 16, refs_calls
     assert stats["budget_exhausted"] is False
     assert {r.value for r in recs} == {url_perf}
 
