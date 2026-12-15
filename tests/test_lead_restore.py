@@ -1333,3 +1333,21 @@ def test_cli_restore_upsert_match_and_replay_remote_config_case_sensitive(tmp_pa
     ])
     assert res4.exit_code == 0, res4.output
     assert len(lead_cmd.load_restores(corpus_dir)) == 2
+
+    # Report containing both canonical URL and explicit :443 alias lifts both, stores 1 normalized key
+    corpus_alias = tmp_path / "corpus_alias"
+    corpus_alias.mkdir()
+    r4 = tmp_path / "r4" / "report.json"
+    canon = "https://cdn.example.test/config.json"
+    canon_443 = "https://cdn.example.test:443/config.json"
+    _write_rc_report(r4, [canon, canon_443])
+    res5 = runner.invoke(cli.app, [
+        "lead", "restore", str(r4), "--value", canon,
+        "--source", DOWNGRADE_REPACK_IDENTITY, "--note", "dedup-count",
+        "--corpus", str(corpus_alias),
+    ])
+    assert res5.exit_code == 0, res5.output
+    out5 = json.loads(res5.stdout)
+    assert len(out5["lifted"]) == 2
+    assert out5["stored_in_corpus"] == 1
+    assert len(lead_cmd.load_restores(corpus_alias)) == 1

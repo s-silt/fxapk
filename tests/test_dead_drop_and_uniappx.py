@@ -1802,3 +1802,47 @@ def test_codex_r7_doh_status_range_dns_corroboration_and_uniapp_raw_cache() -> N
     rc_urls = {ep.value for ep in rc_res.endpoints if ep.kind == "url"}
     assert "https://biz-after-raw.example.test/api" in rc_urls
     assert rc_res.meta.get("uniapp_budget_exhausted") is None
+
+
+def test_codex_r8_doh_qname_semantics_and_string_rr_type() -> None:
+    # Out-of-range Status on non-DNS questionnaire text falls through to generic JSON
+    for ok_obj, want in (
+        ({"Status": -1, "Question": [{"name": "Choose your plan", "type": 1}], "domains": ["ok.example.test"]}, ("ok.example.test",)),
+        ({"Status": 0, "Question": [{"name": " a.example.test ", "type": 16}], "domains": ["pad.example.test"]}, ("a.example.test", "pad.example.test")),
+        ({"Status": 3, "Question": [{"name": "a.example.test", "type": "TXT"}], "domains": ["uncorr.example.test"]}, ("a.example.test", "uncorr.example.test")),
+        (
+            {
+                "Status": 200,
+                "Question": [{"name": "Pick one", "type": "A"}],
+                "Answer": [{"name": "Option A", "type": "A", "data": "1"}],
+                "domains": ["survey.example.test"],
+            },
+            ("survey.example.test",),
+        ),
+    ):
+        res_ok = decode_config_blob(json.dumps(ok_obj).encode("utf-8"))
+        assert res_ok.decoded is True
+        assert res_ok.domains == want
+
+    # Corroborated malformed DoH using string RR types is rejected as doh_malformed_question
+    for bad_obj in (
+        {
+            "Status": 3,
+            "Question": [{"name": "a.example.test", "type": "TXT"}],
+            "Answer": [{"name": "a.example.test", "type": "TXT", "data": '"wrong.example.test"'}],
+        },
+        {
+            "Status": 0,
+            "Question": [{}],
+            "Answer": [{"name": "a.example.test.", "type": "txt", "data": '"wrong.example.test"'}],
+        },
+        {
+            "Status": 0,
+            "Question": [{"name": "a.example.test", "type": 0}],
+            "Answer": [{"name": "a.example.test", "type": 16, "data": '"wrong.example.test"'}],
+        },
+    ):
+        res_bad = decode_config_blob(json.dumps(bad_obj).encode("utf-8"))
+        assert res_bad.decoded is False
+        assert res_bad.domains == ()
+        assert res_bad.rejection_reason == "doh_malformed_question"

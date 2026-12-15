@@ -1829,6 +1829,28 @@ def _norm_dns_name(raw: str) -> str:
 
 _DOH_FLAG_KEYS: tuple[str, ...] = ("TC", "RD", "RA", "AD", "CD")
 _DOH_SECTION_KEYS: tuple[str, ...] = ("Answer", "Authority")
+_DOH_RR_TYPE_NAMES: frozenset[str] = frozenset(
+    {
+        "A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "PTR", "SOA", "CAA",
+        "HTTPS", "SVCB", "NAPTR", "DS", "DNSKEY", "RRSIG", "NSEC", "NSEC3", "SPF", "ANY",
+    }
+)
+
+
+def _looks_like_dns_qname(raw: object) -> bool:
+    if not isinstance(raw, str) or not raw or len(raw) > 254:
+        return False
+    if any(ord(ch) < 0x21 or ord(ch) >= 0x7F for ch in raw):
+        return False
+    return raw == "." or ("." in raw and ".." not in raw and not raw.startswith("."))
+
+
+def _is_doh_int_rr_type(raw: object) -> bool:
+    return type(raw) is int and 1 <= raw <= 65535
+
+
+def _is_doh_str_rr_type(raw: object) -> bool:
+    return isinstance(raw, str) and len(raw) <= 10 and raw.upper() in _DOH_RR_TYPE_NAMES
 
 
 def _extract_doh_json_envelope(
@@ -1849,15 +1871,14 @@ def _extract_doh_json_envelope(
     has_valid_dns_q = False
     all_valid_dns_q = True
     for it in q_raw:
-        if isinstance(it, dict) and isinstance(it.get("name"), str) and type(it.get("type")) is int:
-            if not tracker.reserve_work(len(it["name"])):
+        if isinstance(it, dict):
+            qname = it.get("name")
+            if isinstance(qname, str) and not tracker.reserve_work(min(len(qname), 255)):
                 return None
-            if it["name"].strip():
+            if _looks_like_dns_qname(qname) and _is_doh_int_rr_type(it.get("type")):
                 has_valid_dns_q = True
-            else:
-                all_valid_dns_q = False
-        else:
-            all_valid_dns_q = False
+                continue
+        all_valid_dns_q = False
     if not all_valid_dns_q:
         has_dns_flag = any(isinstance(obj.get(k), bool) for k in _DOH_FLAG_KEYS)
         has_dns_section = False
@@ -1868,14 +1889,17 @@ def _extract_doh_json_envelope(
                     continue
                 if not tracker.reserve_work(len(sec)):
                     return None
-                if any(
-                    isinstance(x, dict)
-                    and isinstance(x.get("name"), str)
-                    and type(x.get("type")) is int
-                    and "data" in x
-                    for x in sec
-                ):
-                    has_dns_section = True
+                for x in sec:
+                    if not isinstance(x, dict) or "data" not in x:
+                        continue
+                    xname = x.get("name")
+                    if isinstance(xname, str) and not tracker.reserve_work(min(len(xname), 255)):
+                        return None
+                    xtype = x.get("type")
+                    if _looks_like_dns_qname(xname) and (_is_doh_int_rr_type(xtype) or _is_doh_str_rr_type(xtype)):
+                        has_dns_section = True
+                        break
+                if has_dns_section:
                     break
         if has_valid_dns_q or has_dns_flag or has_dns_section:
             return status, [], False, "doh_malformed_question"

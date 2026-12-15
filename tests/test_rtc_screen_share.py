@@ -1209,6 +1209,9 @@ def test_codex_r7_dex_ice_key_component_boundaries() -> None:
             "iceServers=turn:a7.example.test",
             "turnUrl=turn:a8.example.test",
             "myTurnUrl=turn:a9.example.test",
+            "TURNS_URL=turns:relay.example.test:5349",
+            "STUNS_HOST=stuns:signals.example.test:5349",
+            "WEBRTC_URL=stun:one.example.test:3478",
             "DEVICE=turn:r1.example.test",
             "SERVICE=turn:r2.example.test",
             "NOTICE=turn:r3.example.test",
@@ -1221,5 +1224,10 @@ def test_codex_r7_dex_ice_key_component_boundaries() -> None:
         ]
     )
     eps = {ep.value for ep in RtcScreenShareAnalyzer().analyze(ctx).endpoints}
-    assert {f"a{i}.example.test" for i in range(1, 10)} <= eps
+    assert {
+        *(f"a{i}.example.test" for i in range(1, 10)),
+        "relay.example.test",
+        "signals.example.test",
+        "one.example.test",
+    } <= eps
     assert eps.isdisjoint({*(f"r{i}.example.test" for i in range(1, 9)), "settings.example.test"})

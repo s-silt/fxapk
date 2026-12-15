@@ -53,7 +53,7 @@ _ENV_PREFIX_RE = re.compile(r"^[ \t]*(?:export[ \t]+)?[A-Za-z0-9_.-]{1,64}[ \t]*
 _PROP_PREFIX_RE = re.compile(r"^[ \t]*[A-Za-z0-9_.-]{1,64}(?:[ \t]*[:=][ \t]*|[ \t]+)$")
 _DEX_KEY_PREFIX_RE = re.compile(r"^[ \t]*(?P<k>[A-Za-z_][A-Za-z0-9_.-]{0,63})[ \t]*=[ \t]*$")
 _KEY_PART_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|[^A-Za-z]|$)|[A-Z]?[a-z]+|[0-9]+")
-_ICE_KEY_TOKENS = frozenset({"ice", "stun", "turn", "rtc", "relay", "coturn"})
+_ICE_KEY_TOKENS = frozenset({"ice", "stun", "stuns", "turn", "turns", "rtc", "relay", "coturn", "webrtc"})
 _DNS_LABEL_RE, _TLD_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"), re.compile(r"^(?:[a-z]{2,24}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$")
 _PRIVATE_SUFFIXES, _LOOPBACK_HOSTS = (".localhost", ".local", ".lan", ".internal"), frozenset({"localhost", "localhost.localdomain", "::1"})
 

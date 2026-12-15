@@ -118,23 +118,24 @@ def save_restores(corpus_dir: str | Path, entries: list[dict]) -> None:
     atomic_write_text(str(restores_path(corpus_dir)), body)
 
 
+def _restore_key(item: dict[str, Any]) -> tuple[str, str, str, str]:
+    cat = item.get("category", "")
+    return (
+        norm_component(item.get("sample_sha256", "")),
+        norm_component(cat),
+        norm_restore_value(cat, item.get("value", "")),
+        norm_component(item.get("source", "")),
+    )
+
+
 def upsert_restore(entries: list[dict], record: dict) -> list[dict]:
     """按 ``(sample_sha256, category, value, source)`` 去重写入；同键覆盖。
 
     键里带 ``sample_sha256``：凭据是对**某个样本**的判断，不能跨样本生效——不同样本上的同名
     域名可能来源完全不同，一次放行就放行所有样本是越界。
     """
-    def _key(item: dict) -> tuple[str, str, str, str]:
-        cat = item.get("category", "")
-        return (
-            norm_component(item.get("sample_sha256", "")),
-            norm_component(cat),
-            norm_restore_value(cat, item.get("value", "")),
-            norm_component(item.get("source", "")),
-        )
-
-    key = _key(record)
-    out = [e for e in entries if _key(e) != key]
+    key = _restore_key(record)
+    out = [e for e in entries if _restore_key(e) != key]
     out.append(record)
     return out
 
@@ -335,8 +336,9 @@ def lead_restore(
             written = report_io.write_report(rep, path, preserve_null_health=null_health)
             raw = _load_report_payload(path)
             sha, synthetic = _corpus.sample_identity(raw)
+            stored_keys: set[tuple[str, str, str, str]] = set()
             for lead in lifted:
-                entries = upsert_restore(entries, {
+                rec = {
                     "sample_sha256": sha,
                     "sample_sha256_synthetic": synthetic,
                     "category": lead.category.value,
@@ -344,8 +346,10 @@ def lead_restore(
                     "source": source,
                     "note": note,
                     "at": _now_iso(),
-                })
-                stored += 1
+                }
+                entries = upsert_restore(entries, rec)
+                stored_keys.add(_restore_key(rec))
+            stored = len(stored_keys)
             save_restores(corpus_root, entries)
         except (OSError, ValueError) as exc:
             failed = _rollback_report(path, report_before, html_path, html_before)
