@@ -1547,7 +1547,7 @@ def _capture(
         "probe_coverage": probe_cov,
         # Java bridge readiness is reported separately; unavailable APIs are not anti-Frida evidence.
         "frida_bridges": _frida_bridge_status(frida_session),
-        "tls_unpinning_requested": bool(frida and mitm),
+        "tls_unpinning_requested": bool(frida and allow_tls_unpinning),
         "tls_policy": "interception_requested" if mitm else "no_tls_modification_requested",
         "mitm_bytes": mitm_bytes,
         "endpoint_total": len(endpoints),
@@ -4121,7 +4121,7 @@ def _stop_ecapture(handle: _EcaptureHandle, out_path: Path) -> tuple[Path | None
             '[ "$(id -u)" = 0 ] || exit 1; '
             f'pid=$(cat {q_pid} 2>/dev/null); '
             'if [ -n "$pid" ]; then kill -INT "$pid" 2>/dev/null; '
-            'else pkill -INT ecapture 2>/dev/null; fi',
+            'else pkill -INT ecapture 2>/dev/null; fi; true',
             serial,
         )
         _wait(_ECAPTURE_FLUSH_GRACE)
@@ -4133,7 +4133,7 @@ def _stop_ecapture(handle: _EcaptureHandle, out_path: Path) -> tuple[Path | None
             'kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" 2>/dev/null; '
             'sleep 0.3; '
             'kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null; '
-            'fi',
+            'fi; true',
             serial,
         )
         local = out_path / _ECAPTURE_LOCAL_NAME
