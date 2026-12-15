@@ -5023,43 +5023,187 @@ def _count_same_conn_target_bidirectional(
     return len(verified_eps) if saw_valid_flows else None
 
 
+def _mitm_transport_peers(rt: Mapping[str, Any]) -> set[str]:
+    """提取 MITM IP 端点的带传输层对端集合 ``{'tcp/ip:port', 'udp/ip:port'}``（无新字段时按 ``tcp`` 归一旧 ``mitm_peers``）。"""
+    raw = rt.get("mitm_transport_peers")
+    items = raw if isinstance(raw, (list, set, tuple)) else rt.get("mitm_peers")
+    if not isinstance(items, (list, set, tuple)):
+        return set()
+    out: set[str] = set()
+    for item in items:
+        s = str(item).strip()
+        if not s:
+            continue
+        if s.lower().startswith(("tcp/", "udp/")):
+            proto, rest = s.split("/", 1)
+            out.add(f"{proto.lower()}/{rest}")
+        else:
+            out.add(f"tcp/{s}")
+    return out
+
+
+def _mitm_transports(rt: Mapping[str, Any]) -> set[str]:
+    """提取 MITM 端点的传输层集合（无 ``mitm_transports`` 时从带前缀对端提取，默认 ``{'tcp'}``）。"""
+    raw = rt.get("mitm_transports")
+    if isinstance(raw, (list, set, tuple)):
+        vals = {str(v).strip().lower() for v in raw if str(v).strip().lower() in ("tcp", "udp")}
+        return vals if vals else {"tcp"}
+    peers = _mitm_transport_peers(rt)
+    if peers:
+        return {p.split("/", 1)[0] for p in peers}
+    return {"tcp"}
+
+
+def _is_confirmed_mitm_bridge_attr(rec: object, *, snapshot_table: Any) -> bool:
+    """MITM 桥接仅接受 ``confirmed`` 目标归因（拒绝 ``probable``）；仅当无 ``snapshot_table`` 且旧合成 dict 缺省 ``attribution`` 键时放行。"""
+    if not isinstance(rec, Mapping) or rec.get("is_target_app") is not True:
+        return False
+    if snapshot_table is not None or "attribution" in rec:
+        return rec.get("attribution") == "confirmed"
+    return True
+
+
+def _index_flows_by_remote(
+    src_summary: Any,
+) -> dict[tuple[str, str, int], list[tuple[str, int, Any]]]:
+    """按 ``(proto_family, ip, port)`` 单次索引单文件抓包中的有效流，避免逐远端 O(R*F) 扫描。"""
+    flows = getattr(src_summary, "flows", None)
+    if not isinstance(flows, list):
+        return {}
+    indexed: dict[tuple[str, str, int], list[tuple[str, int, Any]]] = {}
+    for f in flows:
+        if not (hasattr(f, "src_ip") and hasattr(f, "dst_ip") and hasattr(f, "proto")):
+            continue
+        pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
+        if pbytes <= 0 and not (getattr(f, "sni", None) or ()):
+            continue
+        fam = socket_attr._proto_family(str(f.proto))
+        sip, sport = str(f.src_ip), int(f.src_port)
+        dip, dport = str(f.dst_ip), int(f.dst_port)
+        indexed.setdefault((fam, dip, dport), []).append((sip, sport, f))
+        if (sip, sport) != (dip, dport):
+            indexed.setdefault((fam, sip, sport), []).append((dip, dport, f))
+    return indexed
+
+
+def _source_confirmed_mitm_flows(
+    src_summary: Any,
+    fam: str,
+    rip: str,
+    rport: int,
+    snapshot_table: Any,
+    *,
+    candidate_flows: Sequence[tuple[str, int, Any]] | None = None,
+) -> tuple[bool, set[str]]:
+    """在提供 ``snapshot_table`` 时，核验单文件内至少一条流具备匹配本地 IP+端口且非冲突纯载荷窗口的 ``confirmed`` 目标连接。"""
+    if candidate_flows is None:
+        candidate_flows = _index_flows_by_remote(src_summary).get((fam, rip, rport), ())
+    confirmed_any = False
+    confirmed_snis: set[str] = set()
+    for lip, lport, f in candidate_flows:
+        pbytes = max(0, int(getattr(f, "payload_bytes", 0) or 0))
+        f_snis = getattr(f, "sni", None) or ()
+        if pbytes <= 0 and not f_snis:
+            continue
+        if confirmed_any and not f_snis:
+            continue
+        windows = (
+            [(p_ft, p_lt) for _g, p_ft, p_lt in _flow_payload_epochs(f)]
+            if pbytes > 0
+            else [(float(getattr(f, "first_ts", 0.0) or 0.0), float(getattr(f, "last_ts", 0.0) or 0.0))]
+        )
+        if not windows:
+            continue
+        canon_lip = _canon_local_ip(lip)
+        if any(_is_conn_target_confirmed(fam, canon_lip, rip, rport, lport, ft, lt, snapshot_table) for ft, lt in windows):
+            confirmed_any = True
+            for sni in f_snis:
+                confirmed_snis.add(str(sni).lower().rstrip("."))
+    return confirmed_any, confirmed_snis
+
+
 def _count_per_source_mitm_attributed(
     mitm_endpoints: list[Endpoint],
     labeled_sources: Sequence[tuple[str, Any]],
     source_attrs: Mapping[str, Mapping[str, Any]],
+    *,
+    snapshot_table: Any = None,
 ) -> int:
-    """按单文件独立归因计算 MITM 双向目标端点数，防止某文件被否定的 SNI 借另一文件同 IP:port 的 TARGET 升位。"""
-    attr_ip_ports: set[str] = set()
-    attr_hosts: set[str] = set()
+    """按单文件独立 ``confirmed`` 归因与传输层（tcp/udp）精确计算 MITM 双向目标端点数。"""
+    responded_ips: list[set[str]] = []
+    responded_domains: list[tuple[str, set[str]]] = []
+    cand_transport_peers: set[str] = set()
+    cand_hosts: set[tuple[str, str]] = set()
+    for ep in mitm_endpoints:
+        rt = ep.enrichment.get("runtime") if isinstance(ep.enrichment, dict) else None
+        if not (isinstance(rt, dict) and bool(rt.get("mitm_response_seen"))):
+            continue
+        if ep.kind == "ip":
+            peers = _mitm_transport_peers(rt)
+            if peers:
+                responded_ips.append(peers)
+                cand_transport_peers.update(peers)
+        elif ep.kind == "domain":
+            host = ep.value.lower().rstrip(".")
+            transports = set(_mitm_transports(rt))
+            if host and transports:
+                responded_domains.append((host, transports))
+                for proto in transports:
+                    cand_hosts.add((proto, host))
+    if not cand_transport_peers and not cand_hosts:
+        return 0
+    attr_transport_peers: set[str] = set()
+    attr_hosts: set[tuple[str, str]] = set()
     for label, src_summary in labeled_sources:
         if src_summary is None:
             continue
         s_attr = source_attrs.get(label)
         if not s_attr:
             continue
+        flows_by_remote: dict[tuple[str, str, int], list[tuple[str, int, Any]]] | None = None
         for remote in pcap_ingest.remote_endpoints(src_summary):
+            fam = socket_attr._proto_family(str(remote.proto))
+            peer_key = f"{fam}/{remote.ip}:{remote.port}"
+            remote_snis = (
+                {str(s).lower().rstrip(".") for s in (getattr(remote, "sni", None) or ())}
+                if cand_hosts
+                else set()
+            )
+            if peer_key not in cand_transport_peers and not any((fam, host) in cand_hosts for host in remote_snis):
+                continue
             if pcap_ingest.is_known_intercept_ip(remote.ip) or pcap_ingest.is_infrastructure_endpoint(remote.ip, remote.port):
                 continue
             if not (bool(getattr(remote, "has_payload", False)) or bool(getattr(remote, "sni", set()))):
                 continue
             key = f"{remote.proto}/{remote.ip}:{remote.port}"
             rec = s_attr.get(key)
-            if isinstance(rec, Mapping) and rec.get("is_target_app") is True:
-                attr_ip_ports.add(key.split("/", 1)[-1])
-                for sni in getattr(remote, "sni", None) or ():
-                    attr_hosts.add(str(sni).lower().rstrip("."))
-    count = 0
-    for ep in mitm_endpoints:
-        rt = ep.enrichment.get("runtime") if isinstance(ep.enrichment, dict) else None
-        if not (isinstance(rt, dict) and bool(rt.get("mitm_response_seen"))):
-            continue
-        if ep.kind == "ip":
-            peers = rt.get("mitm_peers")
-            if isinstance(peers, (list, set, tuple)) and ({str(p) for p in peers} & attr_ip_ports):
-                count += 1
-        elif ep.kind == "domain" and ep.value.lower().rstrip(".") in attr_hosts:
-            count += 1
-    return count
+            if rec is None and fam != str(remote.proto):
+                rec = s_attr.get(peer_key)
+            if not _is_confirmed_mitm_bridge_attr(rec, snapshot_table=snapshot_table):
+                continue
+            if snapshot_table is not None:
+                if flows_by_remote is None:
+                    flows_by_remote = _index_flows_by_remote(src_summary)
+                ok_conn, ok_snis = _source_confirmed_mitm_flows(
+                    src_summary,
+                    fam,
+                    remote.ip,
+                    int(remote.port),
+                    snapshot_table,
+                    candidate_flows=flows_by_remote.get((fam, remote.ip, int(remote.port)), ()),
+                )
+                if not ok_conn:
+                    continue
+                attr_transport_peers.add(peer_key)
+                for host in ok_snis:
+                    attr_hosts.add((fam, host))
+            else:
+                attr_transport_peers.add(peer_key)
+                for host in remote_snis:
+                    attr_hosts.add((fam, host))
+    return sum(1 for peers in responded_ips if peers & attr_transport_peers) + sum(
+        1 for host, transports in responded_domains if any((proto, host) in attr_hosts for proto in transports)
+    )
 
 
 def _build_capture_quality(
@@ -5110,9 +5254,21 @@ def _build_capture_quality(
                 0, _as_nonneg_int(quality.get("bidirectional_business_count")) - delta,
             )
     orig_mitm_attr = _as_nonneg_int((adjusted or quality).get("bidirectional_mitm_attributed_count"))
-    if orig_mitm_attr > 0 and labeled_sources and source_attrs:
+    if orig_mitm_attr > 0 and floor_summary is not None:
+        if labeled_sources and source_attrs:
+            mitm_labeled: Sequence[tuple[str, Any]] = labeled_sources
+            mitm_attrs: Mapping[str, Mapping[str, Any]] = source_attrs
+        else:
+            raw_srcs = source_summaries
+            if raw_srcs is None:
+                nested = getattr(floor_summary, "_fxapk_source_summaries", None)
+                raw_srcs = nested if isinstance(nested, tuple) and nested else (floor_summary,)
+            mitm_labeled = tuple(("", s) for s in raw_srcs if s is not None)
+            mitm_attrs = {"": pcap_app_attr} if pcap_app_attr else {}
         try:
-            strict_mitm_attr = _count_per_source_mitm_attributed(mitm_endpoints, labeled_sources, source_attrs)
+            strict_mitm_attr = _count_per_source_mitm_attributed(
+                mitm_endpoints, mitm_labeled, mitm_attrs, snapshot_table=snapshot_table,
+            )
         except Exception:  # noqa: BLE001 - quality guard must not crash capture
             logger.exception("[capture] 校验按源 MITM 双向归因失败（保留基线计数）")
             strict_mitm_attr = None
@@ -6209,6 +6365,9 @@ def _collect_flow_endpoints(
     """
     request = getattr(flow, "request", None)
     has_response = getattr(flow, "response", None) is not None
+    server_conn = getattr(flow, "server_conn", None)
+    raw_tp = getattr(server_conn, "transport_protocol", "tcp") if server_conn is not None else "tcp"
+    proto = "udp" if str(raw_tp or "tcp").strip().lower() == "udp" else "tcp"
     host: str | None = None
     url: object = None
     if request is not None:
@@ -6238,9 +6397,12 @@ def _collect_flow_endpoints(
                 rt_host = collector[host].enrichment.setdefault("runtime", {})
                 if isinstance(rt_host, dict):
                     rt_host["mitm_response_seen"] = True
+                    transports = rt_host.setdefault("mitm_transports", [])
+                    if isinstance(transports, list) and proto not in transports:
+                        transports.append(proto)
+                        transports.sort()
 
     # 服务器实连 IP（C2 真实落点）：mitmproxy 上游连接的 peername=(ip, port)。
-    server_conn = getattr(flow, "server_conn", None)
     peername = getattr(server_conn, "peername", None) if server_conn is not None else None
     if isinstance(peername, (tuple, list)) and len(peername) >= 1:
         ip = peername[0]
@@ -6260,11 +6422,21 @@ def _collect_flow_endpoints(
             if isinstance(rt_gate, dict):
                 if has_response:
                     rt_gate["mitm_response_seen"] = True
+                    ip_transports = rt_gate.setdefault("mitm_transports", [])
+                    if isinstance(ip_transports, list) and proto not in ip_transports:
+                        ip_transports.append(proto)
+                        ip_transports.sort()
                 port = peername[1] if len(peername) >= 2 else None
-                if isinstance(port, int):
+                if isinstance(port, int) and not isinstance(port, bool):
                     peers = rt_gate.setdefault("mitm_peers", [])
                     if isinstance(peers, list) and f"{ip}:{port}" not in peers:
                         peers.append(f"{ip}:{port}")
+                    if has_response:
+                        t_peer = f"{proto}/{ip}:{port}"
+                        t_peers = rt_gate.setdefault("mitm_transport_peers", [])
+                        if isinstance(t_peers, list) and t_peer not in t_peers:
+                            t_peers.append(t_peer)
+                            t_peers.sort()
             # 该 IP 观测到的业务/登录路径类别（跨同 IP 多条流累积）——供 origin_candidate 的 BUSINESS_API/LOGIN_ENDPOINT。
             biz, login = _runtime_path_categories(url)
             # 该 IP 的响应边缘行为（跨 host 重定向 / 挑战 cookie 下发）——按请求 host 记，供 edge/cloaking 判同 host 共现。

@@ -2520,3 +2520,218 @@ def test_r5_ecapture_parse_failure_propagates_through_gates_merge_and_readiness(
     assert "packet_capture_parse_incomplete" in capture_plan.capture_evidence_readiness(
         {"meta": {"capture_quality": q_ok_floor}},
     )["gaps"]
+
+
+# ---------------------------------------------------------------------------
+# 13. Codex Astra 6.3 Slice C R6 regressions (Items 1 & 2)
+# ---------------------------------------------------------------------------
+
+
+def test_r6_mitm_bridge_requires_confirmed_attribution_and_matching_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6 #1 & #2: MITM bridge rejects probable attribution, mismatched local IP, and UDP/TCP mismatch."""
+    from fxapk.core.models import Endpoint
+    from fxapk.dynamic import pcap_ingest, socket_attr
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    rip = "198.51.100.88"
+
+    # A) _collect_flow_endpoints records mitm_transport_peers & mitm_transports only on responded flows (keeping mitm_peers)
+    collector: dict[str, Endpoint] = {}
+    silent_udp = types.SimpleNamespace(
+        request=types.SimpleNamespace(pretty_url="https://bridge.example.test/q", url="https://bridge.example.test/q", pretty_host="bridge.example.test", host="bridge.example.test", scheme="https"),
+        server_conn=types.SimpleNamespace(peername=(rip, 443), transport_protocol="udp"),
+        response=None,
+    )
+    ok_tcp = types.SimpleNamespace(
+        request=types.SimpleNamespace(pretty_url="https://bridge.example.test/r", url="https://bridge.example.test/r", pretty_host="bridge.example.test", host="bridge.example.test", scheme="https"),
+        server_conn=types.SimpleNamespace(peername=(rip, 443), transport_protocol="tcp"),
+        response=types.SimpleNamespace(status_code=200),
+    )
+    capture._collect_flow_endpoints(silent_udp, "loc", collector)
+    capture._collect_flow_endpoints(ok_tcp, "loc", collector)
+    ip_rt = collector[rip].enrichment["runtime"]
+    dom_rt = collector["bridge.example.test"].enrichment["runtime"]
+    assert ip_rt["mitm_peers"] == [f"{rip}:443"]
+    assert ip_rt["mitm_transport_peers"] == [f"tcp/{rip}:443"]
+    assert ip_rt["mitm_transports"] == ["tcp"]
+    assert dom_rt["mitm_transports"] == ["tcp"]
+
+    # B) R6 #1: probable attribution (different local port & non-overlapping time window) must NOT produce complete
+    e_other_port = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=59000,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=200.0, last_ts=201.0,
+    )
+    tbl_prob = socket_attr.UidSockets(
+        entries=[e_other_port],
+        by_remote={(rip, 443): [e_other_port]},
+        by_conn={("tcp", 59000, rip, 443): [e_other_port]},
+        target_uid=10100,
+    )
+    ec_oneway = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50000, rip, 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0, sni={"bridge.example.test"}),
+    ])
+    empty_floor = pcap_ingest.PcapSummary(flows=[])
+    labeled_prob = (("floor", empty_floor), ("ecapture", ec_oneway))
+    merged_prob = capture._merge_pcap_summaries(empty_floor, ec_oneway)
+    attr_prob, per_prob = capture._attribute_pcap_sources(labeled_prob, tbl_prob)
+    assert attr_prob[f"tcp/{rip}:443"]["attribution"] == "probable"
+    q_prob = capture._build_capture_quality(
+        merged_prob, [collector[rip], collector["bridge.example.test"]], attr_prob,
+        channel_ready=True, snapshot_table=tbl_prob, labeled_sources=labeled_prob, source_attrs=per_prob,
+    )
+    assert q_prob["bidirectional_mitm_attributed_count"] == 0 and q_prob["dynamic_status"] == "partial"
+
+    # C) R6 #1 with snapshot_table: confirmed attr on wrong local_ip is also rejected
+    e_wrong_lip = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.6", local_port=50000,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=10.0, last_ts=11.0,
+    )
+    tbl_wrong_lip = socket_attr.UidSockets(
+        entries=[e_wrong_lip],
+        by_remote={(rip, 443): [e_wrong_lip]},
+        by_conn={("tcp", 50000, rip, 443): [e_wrong_lip]},
+        target_uid=10100,
+    )
+    attr_wl, per_wl = capture._attribute_pcap_sources(labeled_prob, tbl_wrong_lip)
+    q_wl = capture._build_capture_quality(
+        merged_prob, [collector[rip]], attr_wl,
+        channel_ready=True, snapshot_table=tbl_wrong_lip, labeled_sources=labeled_prob, source_attrs=per_wl,
+    )
+    assert q_wl["bidirectional_mitm_attributed_count"] == 0 and q_wl["dynamic_status"] == "partial"
+
+    # D) R6 #2: confirmed target UDP/443 + other-UID TCP/443 must NOT authorize TCP MITM response (IP or domain)
+    e_udp_tgt = socket_attr.SocketEntry(
+        proto="udp", local_ip="10.0.0.5", local_port=50100,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=10.0, last_ts=12.0,
+    )
+    e_tcp_other = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=50200,
+        remote_ip=rip, remote_port=443, state="established",
+        uid=10200, process="com.example.other", pid=222, first_ts=10.0, last_ts=12.0,
+    )
+    tbl_proto = socket_attr.UidSockets(
+        entries=[e_udp_tgt, e_tcp_other],
+        by_remote={(rip, 443): [e_udp_tgt, e_tcp_other]},
+        by_conn={
+            ("udp", 50100, rip, 443): [e_udp_tgt],
+            ("tcp", 50200, rip, 443): [e_tcp_other],
+        },
+        target_uid=10100,
+    )
+    floor_tcp = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50200, rip, 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0, sni={"bridge.example.test"}),
+    ])
+    ec_udp = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("udp", "10.0.0.5", 50100, rip, 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0, sni={"bridge.example.test"}),
+    ])
+    labeled_proto = (("floor", floor_tcp), ("ecapture", ec_udp))
+    merged_proto = capture._merge_pcap_summaries(floor_tcp, ec_udp)
+    attr_proto, per_proto = capture._attribute_pcap_sources(labeled_proto, tbl_proto)
+    q_proto = capture._build_capture_quality(
+        merged_proto, [collector[rip], collector["bridge.example.test"]], attr_proto,
+        channel_ready=True, snapshot_table=tbl_proto, labeled_sources=labeled_proto, source_attrs=per_proto,
+    )
+    assert q_proto["bidirectional_mitm_attributed_count"] == 0 and q_proto["dynamic_status"] == "partial"
+
+    # Legacy MITM fixture lacking mitm_transport_peers defaults to TCP -> also rejected against UDP/443
+    legacy_mitm = Endpoint(kind="ip", value=rip, enrichment={"runtime": {"mitm_response_seen": True, "mitm_peers": [f"{rip}:443"]}})
+    q_leg = capture._build_capture_quality(
+        ec_udp, [legacy_mitm], {f"udp/{rip}:443": {"is_target_app": True, "attribution": "confirmed"}},
+        channel_ready=True,
+    )
+    assert q_leg["bidirectional_mitm_attributed_count"] == 0 and q_leg["dynamic_status"] == "partial"
+
+    # Matching UDP MITM response DOES authorize against confirmed UDP/443 -> complete
+    udp_collector: dict[str, Endpoint] = {}
+    ok_udp = types.SimpleNamespace(
+        request=types.SimpleNamespace(pretty_url="https://bridge.example.test/h3", url="https://bridge.example.test/h3", pretty_host="bridge.example.test", host="bridge.example.test", scheme="https"),
+        server_conn=types.SimpleNamespace(peername=(rip, 443), transport_protocol="udp"),
+        response=types.SimpleNamespace(status_code=200),
+    )
+    capture._collect_flow_endpoints(ok_udp, "loc", udp_collector)
+    q_udp_ok = capture._build_capture_quality(
+        merged_proto, [udp_collector[rip]], attr_proto,
+        channel_ready=True, snapshot_table=tbl_proto, labeled_sources=labeled_proto, source_attrs=per_proto,
+    )
+    assert q_udp_ok["bidirectional_mitm_attributed_count"] == 1 and q_udp_ok["dynamic_status"] == "complete"
+
+
+def test_r7_mitm_bridge_indexes_flows_once_and_skips_non_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R7 #5: 2,000 confirmed flows + 1 matching MITM peer only validates the single candidate (no O(R*F) rescan)."""
+    from fxapk.core.models import Endpoint
+    from fxapk.dynamic import pcap_ingest, socket_attr
+
+    n_flows = 2000
+    flows = []
+    entries = []
+    by_remote: dict[tuple[str, int], list[socket_attr.SocketEntry]] = {}
+    by_conn: dict[tuple[str, int, str, int], list[socket_attr.SocketEntry]] = {}
+    source_attr: dict[str, dict[str, object]] = {}
+    for i in range(n_flows):
+        rip = f"198.51.100.{(i % 250) + 1}"
+        rport = 4000 + (i // 250)
+        lport = 40000 + i
+        flows.append(pcap_ingest.Flow("tcp", "10.0.0.5", lport, rip, rport, packets=1, payload_bytes=64, first_ts=10.0, last_ts=11.0))
+        entry = socket_attr.SocketEntry(
+            proto="tcp", local_ip="10.0.0.5", local_port=lport,
+            remote_ip=rip, remote_port=rport, state="established",
+            uid=10100, process="app.example.test", pid=111, first_ts=9.0, last_ts=12.0,
+        )
+        entries.append(entry)
+        by_remote[(rip, rport)] = [entry]
+        by_conn[("tcp", lport, rip, rport)] = [entry]
+        source_attr[f"tcp/{rip}:{rport}"] = {"is_target_app": True, "attribution": "confirmed"}
+    target_rip = "198.51.100.10"
+    target_rport = 4005
+    summary = pcap_ingest.PcapSummary(flows=flows, parse_status="ok")
+    tbl = socket_attr.UidSockets(entries=entries, by_remote=by_remote, by_conn=by_conn, target_uid=10100)
+    mitm_ep = Endpoint(
+        kind="ip",
+        value=target_rip,
+        enrichment={"runtime": {
+            "mitm_response_seen": True,
+            "mitm_peers": [f"{target_rip}:{target_rport}"],
+            "mitm_transport_peers": [f"tcp/{target_rip}:{target_rport}"],
+        }},
+    )
+    index_calls = 0
+    check_calls = 0
+    orig_index = capture._index_flows_by_remote
+    orig_check = capture._source_confirmed_mitm_flows
+
+    def _spy_index(*args, **kwargs):
+        nonlocal index_calls
+        index_calls += 1
+        return orig_index(*args, **kwargs)
+
+    def _spy_check(*args, **kwargs):
+        nonlocal check_calls
+        check_calls += 1
+        return orig_check(*args, **kwargs)
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    monkeypatch.setattr(capture, "_index_flows_by_remote", _spy_index)
+    monkeypatch.setattr(capture, "_source_confirmed_mitm_flows", _spy_check)
+
+    q = capture._build_capture_quality(
+        summary, [mitm_ep], source_attr,
+        channel_ready=True, snapshot_table=tbl,
+        labeled_sources=(("floor", summary),), source_attrs={"floor": source_attr},
+    )
+    assert q["bidirectional_mitm_attributed_count"] == 1
+    assert q["dynamic_status"] == "complete"
+    assert index_calls == 1
+    assert check_calls == 1
+
+    # No responded MITM candidates -> exits early without indexing or validating any flow
+    q_none = capture._count_per_source_mitm_attributed(
+        [], (("floor", summary),), {"floor": source_attr}, snapshot_table=tbl,
+    )
+    assert q_none == 0 and index_calls == 1 and check_calls == 1

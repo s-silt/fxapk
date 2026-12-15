@@ -2034,7 +2034,7 @@ def test_r5_retraction_scoped_by_capture_fingerprint_across_identical_snippets(
     for with_ledger_target in (False, True):
         meta_leg: dict[str, Any] = {"sample_sha256": "5" * 64, "runtime_pcap_merges": [cap1_fp]}
         if with_ledger_target:
-            meta_leg["_pcap_attribution_ledger"] = {
+            meta_leg[pcap_ingest._ATTRIBUTION_LEDGER_KEY] = {
                 "version": 1,
                 "captures": {cap1_fp: {
                     "carrier_ips": {carrier: "198.51.100.92"},
@@ -2065,6 +2065,11 @@ def test_r5_retraction_scoped_by_capture_fingerprint_across_identical_snippets(
         ep_leg = next(e for e in rep_leg["endpoints"] if e["value"] == "198.51.100.92")
         assert any(fp_one in (ev.get("provenance") or {}).get("passive_ja4s", []) for ev in ep_leg["evidences"])
         assert fp_one in ep_leg["enrichment"]["tls"]["ja4s_values"]
+        if with_ledger_target:
+            assert rep_leg["meta"][pcap_ingest._ATTRIBUTION_LEDGER_KEY]["captures"][cap1_fp]["verdicts"][carrier]["is_target_app"] is True
+            assert ep_leg["enrichment"]["runtime"]["target_attributed"] is True
+        else:
+            assert ep_leg["enrichment"]["runtime"]["target_attributed"] is False
 
 
 def test_r5_surviving_passive_fps_excludes_non_case_scope(
@@ -2098,3 +2103,211 @@ def test_r5_surviving_passive_fps_excludes_non_case_scope(
     after = json.loads(rp.read_text(encoding="utf-8"))
     ep_after = next(e for e in after["endpoints"] if e["value"] == "198.51.100.93")
     assert "tls" not in ep_after["enrichment"]
+
+
+# ---------------------------------------------------------------------------
+# 13. Codex Astra 6.3 Slice C stabilization regressions (R6 #3/#4/#6, R7 #3)
+# ---------------------------------------------------------------------------
+
+
+def test_r6_capture_local_evidence_source_and_reversal_clears_contact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6 #3: A=TARGET, B=DENIED gives B runtime-derived; replaying A=DENIED clears is_runtime_contact."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    carrier = "tcp/198.51.100.94:443"
+    fp_a_s = "t1302h2_1301_aa0000000001"
+    fp_b_s = "t1302h2_1301_bb0000000002"
+    target_attr = {carrier: {"is_target_app": True, "attribution": "confirmed", "uid": 10100}}
+    denied_attr = {carrier: {"is_target_app": False, "attribution": "confirmed", "uid": 10200}}
+    cap_a = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.94", 443, "10.0.0.5", 55001, packets=2, payload_bytes=120, first_ts=10.0, last_ts=11.0, ja4s={fp_a_s}),
+    ], parse_status="ok")
+    cap_b = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.94", 443, "10.0.0.5", 55001, packets=2, payload_bytes=120, first_ts=10.0, last_ts=12.0, ja4s={fp_b_s}),
+    ], parse_status="ok")
+    fp_a = pcap_ingest.summary_merge_fingerprint(cap_a)
+    fp_b = pcap_ingest.summary_merge_fingerprint(cap_b)
+    rp = tmp_path / "r6_local_src.json"
+    rp.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "7" * 64}, "endpoints": [], "leads": [], "findings": [],
+    }), encoding="utf-8")
+
+    pcap_ingest.merge_into_report_json(str(rp), cap_a, app_attr=target_attr)
+    pcap_ingest.merge_into_report_json(str(rp), cap_b, app_attr=denied_attr)
+    mid = json.loads(rp.read_text(encoding="utf-8"))
+    lead_mid = next(ld for ld in mid["leads"] if ld["value"] == "198.51.100.94:443/tcp")
+    by_fp = {r["provenance"]["capture_fingerprint"]: r["source"] for r in lead_mid["source_refs"]}
+    assert by_fp == {fp_a: "runtime-pcap", fp_b: "runtime-derived"}
+    assert lead_mid["is_runtime_contact"] is True
+    ep_mid = next(e for e in mid["endpoints"] if e["value"] == "198.51.100.94")
+    assert ep_mid["enrichment"]["runtime"]["target_attributed"] is True
+    assert ep_mid["enrichment"]["tls"]["ja4s_values"] == [fp_a_s]
+
+    pcap_ingest.merge_into_report_json(str(rp), cap_a, app_attr=denied_attr)
+    fin = json.loads(rp.read_text(encoding="utf-8"))
+    lead_fin = next(ld for ld in fin["leads"] if ld["value"] == "198.51.100.94:443/tcp")
+    assert {r["source"] for r in lead_fin["source_refs"]} == {"runtime-derived"}
+    assert lead_fin["is_runtime_contact"] is False
+    ep_fin = next(e for e in fin["endpoints"] if e["value"] == "198.51.100.94")
+    assert ep_fin["enrichment"]["runtime"]["target_attributed"] is False
+    assert "tls" not in ep_fin["enrichment"]
+
+
+def test_r6_r7_downgrade_inheritance_scoped_to_fingerprint_and_preserves_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6 #4 & R7 #3: distinct capture fp and ledger TARGET survive replay; untagged legacy denial survives unrelated merge."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    carrier = "tcp/198.51.100.95:443"
+    fp_a_s = "t1302h2_1301_cc0000000001"
+    fp_b_s = "t1302h2_1301_dd0000000002"
+    target_attr = {carrier: {"is_target_app": True, "attribution": "confirmed", "uid": 10100}}
+    denied_attr = {carrier: {"is_target_app": False, "attribution": "confirmed", "uid": 10200}}
+    cap_a = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.95", 443, "10.0.0.5", 55101, packets=2, payload_bytes=120, first_ts=10.0, last_ts=11.0, ja4s={fp_a_s}),
+    ], parse_status="ok")
+    cap_b = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.95", 443, "10.0.0.5", 55101, packets=2, payload_bytes=120, first_ts=10.0, last_ts=12.0, ja4s={fp_b_s}),
+    ], parse_status="ok")
+    fp_a = pcap_ingest.summary_merge_fingerprint(cap_a)
+    fp_b = pcap_ingest.summary_merge_fingerprint(cap_b)
+    rp = tmp_path / "r6_inherit.json"
+    rp.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "8" * 64}, "endpoints": [], "leads": [], "findings": [],
+    }), encoding="utf-8")
+
+    pcap_ingest.merge_into_report_json(str(rp), cap_a, app_attr=denied_attr)
+    pcap_ingest.merge_into_report_json(str(rp), cap_b, app_attr=target_attr)
+    pcap_ingest.merge_into_report_json(str(rp), cap_b, app_attr=None)
+    rep = json.loads(rp.read_text(encoding="utf-8"))
+    lead = next(ld for ld in rep["leads"] if ld["value"] == "198.51.100.95:443/tcp")
+    by_fp = {r["provenance"]["capture_fingerprint"]: r["source"] for r in lead["source_refs"]}
+    assert by_fp == {fp_a: "runtime-derived", fp_b: "runtime-pcap"}
+    assert lead["is_runtime_contact"] is True
+    ep = next(e for e in rep["endpoints"] if e["value"] == "198.51.100.95")
+    assert ep["enrichment"]["tls"]["ja4s_values"] == [fp_b_s]
+
+    # Without ledger entry, tagged A denial still must not downgrade distinct tagged B on unattributed replay
+    rp_nol = tmp_path / "r6_inherit_no_ledger.json"
+    rp_nol.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "9" * 64, "runtime_pcap_merges": [fp_a, fp_b]},
+        "endpoints": [{
+            "kind": "ip", "value": "198.51.100.95",
+            "evidences": [{
+                "source": "runtime-derived", "location": "pcap",
+                "snippet": pcap_ingest._runtime_endpoint_dicts(cap_a)[0]["evidences"][0]["snippet"],
+                "scope": "case_evidence", "observed_at": 10.0,
+                "provenance": {"capture_fingerprint": fp_a},
+            }],
+            "enrichment": {"runtime": {"out_bytes": 0, "in_bytes": 120}},
+        }],
+        "leads": [{
+            "category": pcap_ingest.LeadCategory.IP.value, "value": "198.51.100.95:443/tcp",
+            "source_refs": [{
+                "source": "runtime-derived", "location": "pcap",
+                "snippet": pcap_ingest.to_report_leads(cap_a)[0].source_refs[0].snippet,
+                "scope": "case_evidence", "observed_at": 10.0,
+                "provenance": {"capture_fingerprint": fp_a},
+            }],
+            "confidence": "high", "advice": "建议调证", "is_runtime_seen": True, "is_runtime_contact": False,
+        }],
+        "findings": [],
+    }), encoding="utf-8")
+    pcap_ingest.merge_into_report_json(str(rp_nol), cap_b, app_attr=None)
+    rep_nol = json.loads(rp_nol.read_text(encoding="utf-8"))
+    ld_nol = next(ld for ld in rep_nol["leads"] if ld["value"] == "198.51.100.95:443/tcp")
+    by_fp_nol = {r["provenance"]["capture_fingerprint"]: r["source"] for r in ld_nol["source_refs"]}
+    assert by_fp_nol == {fp_a: "runtime-derived", fp_b: "runtime-pcap"}
+    assert ld_nol["is_runtime_contact"] is True
+
+    # R7 #3: untagged legacy denial survives unattributed replay even after an unrelated capture populates runtime_pcap_merges
+    fp_leg = "t1302h2_1301_ee0000000001"
+    cap_leg = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.98", 443, "10.0.0.5", 55501, packets=2, payload_bytes=120, first_ts=10.0, last_ts=12.0, ja4s={fp_leg}),
+    ], parse_status="ok")
+    cap_unrel = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.99", 443, "10.0.0.5", 55502, packets=1, payload_bytes=60, first_ts=20.0, last_ts=21.0),
+    ], parse_status="ok")
+    rp_leg = tmp_path / "r7_legacy_denial.json"
+    rp_leg.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "b" * 64},
+        "endpoints": [{
+            "kind": "ip", "value": "198.51.100.98",
+            "evidences": [{
+                "source": "runtime-derived", "location": "pcap",
+                "snippet": pcap_ingest._runtime_endpoint_dicts(cap_leg)[0]["evidences"][0]["snippet"],
+                "scope": "case_evidence", "observed_at": 10.0,
+            }],
+            "enrichment": {"runtime": {"out_bytes": 0, "in_bytes": 120}},
+        }],
+        "leads": [{
+            "category": pcap_ingest.LeadCategory.IP.value, "value": "198.51.100.98:443/tcp",
+            "source_refs": [{
+                "source": "runtime-derived", "location": "pcap",
+                "snippet": pcap_ingest.to_report_leads(cap_leg)[0].source_refs[0].snippet,
+                "scope": "case_evidence", "observed_at": 10.0,
+            }],
+            "confidence": "high", "advice": "建议调证", "is_runtime_seen": True, "is_runtime_contact": False,
+        }],
+        "findings": [],
+    }), encoding="utf-8")
+    pcap_ingest.merge_into_report_json(str(rp_leg), cap_unrel, app_attr=None)
+    pcap_ingest.merge_into_report_json(str(rp_leg), cap_leg, app_attr=None)
+    rep_leg = json.loads(rp_leg.read_text(encoding="utf-8"))
+    ld_leg = next(ld for ld in rep_leg["leads"] if ld["value"] == "198.51.100.98:443/tcp")
+    ep_leg = next(e for e in rep_leg["endpoints"] if e["value"] == "198.51.100.98")
+    assert ld_leg["is_runtime_contact"] is False
+    assert all(r["source"] == "runtime-derived" for r in ld_leg["source_refs"])
+    assert all(ev["source"] == "runtime-derived" for ev in ep_leg["evidences"])
+    assert "tls" not in ep_leg["enrichment"]
+
+
+def test_r6_pre_revocation_known_fps_preserves_legacy_lead_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R6 #6: untagged legacy ref A (no JA4S) survives denied replay of tagged ref B across both lead revocation passes."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    cap_b = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.97", 443, "10.0.0.5", 55301, packets=2, payload_bytes=120, first_ts=10.0, last_ts=12.0),
+    ], parse_status="ok")
+    lead_snip = pcap_ingest.to_report_leads(cap_b)[0].source_refs[0].snippet
+    ep_snip = pcap_ingest._runtime_endpoint_dicts(cap_b)[0]["evidences"][0]["snippet"]
+    rp_rev = tmp_path / "r6_pre_known.json"
+    rp_rev.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "a" * 64, "runtime_pcap_merges": ["legacy_other_fp"]},
+        "endpoints": [{
+            "kind": "ip", "value": "198.51.100.97",
+            "evidences": [{
+                "source": "runtime-pcap", "location": "pcap", "snippet": ep_snip,
+                "scope": "case_evidence", "observed_at": 10.0,
+            }],
+            "enrichment": {"runtime": {"out_bytes": 0, "in_bytes": 120}},
+        }],
+        "leads": [{
+            "category": pcap_ingest.LeadCategory.IP.value,
+            "value": "198.51.100.97:443/tcp",
+            "source_refs": [{
+                "source": "runtime-pcap", "location": "pcap", "snippet": lead_snip,
+                "scope": "case_evidence", "observed_at": 10.0,
+            }],
+            "confidence": "high", "advice": "建议调证",
+            "is_runtime_seen": True, "is_runtime_contact": True,
+        }],
+        "findings": [],
+    }), encoding="utf-8")
+    pcap_ingest.merge_into_report_json(str(rp_rev), cap_b, app_attr=None)
+    pcap_ingest.merge_into_report_json(
+        str(rp_rev), cap_b, app_attr={"tcp/198.51.100.97:443": {"is_target_app": False, "attribution": "confirmed"}},
+    )
+    after = json.loads(rp_rev.read_text(encoding="utf-8"))
+    ep_a = next(e for e in after["endpoints"] if e["value"] == "198.51.100.97")
+    ld_a = next(ld for ld in after["leads"] if ld["value"] == "198.51.100.97:443/tcp")
+    assert any(not (ev.get("provenance") or {}).get("capture_fingerprint") and ev["source"] == "runtime-pcap" for ev in ep_a["evidences"])
+    assert any(not (r.get("provenance") or {}).get("capture_fingerprint") and r["source"] == "runtime-pcap" for r in ld_a["source_refs"])
+    assert ld_a["is_runtime_contact"] is True
