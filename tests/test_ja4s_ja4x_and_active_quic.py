@@ -1812,3 +1812,126 @@ def test_r3_pcap_replay_preserves_timestamps_truncation_dedup_and_inherited_deni
     }]
     pcap_ingest._restamp_runtime_endpoint_evidence({"endpoints": [hit_direct]}, fresh_stale_tls)
     assert "tls" not in hit_direct["enrichment"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Codex Astra 6.3 Slice C R4 regressions (Items 2 & 3)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_exact_pcap_revocation_preserves_distinct_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #2: exact-snippet denial at t=130 preserves t=10 runtime-pcap (leads & endpoints); same-ts revokes."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    snip = "->198.51.100.71:443/tcp state=established out=100B in=200B conns=1 pkts=4"
+
+    # Unit check: multiple incoming denials with identical snippet at different timestamps
+    evs = [
+        {"source": "runtime-pcap", "location": "pcap", "snippet": snip, "scope": "case_evidence", "observed_at": 10.0},
+        {"source": "runtime-pcap", "location": "pcap", "snippet": snip, "scope": "case_evidence", "observed_at": 130.0},
+        {"source": "runtime-pcap", "location": "pcap", "snippet": snip, "scope": "case_evidence", "observed_at": 260.0},
+    ]
+    incoming = [
+        {"source": "runtime-derived", "location": "pcap", "snippet": snip, "scope": "case_evidence", "observed_at": 130.0},
+        {"source": "runtime-derived", "location": "pcap", "snippet": snip, "scope": "case_evidence", "observed_at": 260.0},
+    ]
+    dropped = pcap_ingest._revoke_superseded_pcap_evidence(evs, incoming)
+    assert dropped == 2
+    assert [e["observed_at"] for e in evs] == [10.0]
+
+    # End-to-end merge_into_report_json: unattributed t=10 preserved when denied t=130 shares identical counters & SNI
+    def _summary(ts: float, fp_val: str) -> pcap_ingest.PcapSummary:
+        return pcap_ingest.PcapSummary(flows=[
+            pcap_ingest.Flow(
+                "tcp", "10.0.0.5", 50700, "198.51.100.71", 443,
+                packets=2, bytes_=150, payload_bytes=100, first_ts=ts, last_ts=ts + 1.0,
+                sni={"same.example.test"}, quic_versions=set(),
+            ),
+            pcap_ingest.Flow(
+                "tcp", "198.51.100.71", 443, "10.0.0.5", 50700,
+                packets=2, bytes_=250, payload_bytes=200, first_ts=ts + 0.1, last_ts=ts + 1.1,
+                ja4s={fp_val}, quic_versions=set(),
+            ),
+        ], parse_status="ok")
+
+    rep_path = tmp_path / "r4_ts.json"
+    rep_path.write_text(json.dumps({
+        "schema_version": "1.3", "package_name": "app.example.test",
+        "meta": {"sample_sha256": "1" * 64}, "endpoints": [], "leads": [], "findings": [],
+    }), encoding="utf-8")
+    denied_attr = {"tcp/198.51.100.71:443": {"is_target_app": False, "attribution": "confirmed", "uid": 10200}}
+    pcap_ingest.merge_into_report_json(str(rep_path), _summary(10.0, "t1302h2_1301_000000000001"), app_attr=None)
+    pcap_ingest.merge_into_report_json(str(rep_path), _summary(130.0, "t1302h2_1301_000000000002"), app_attr=denied_attr)
+    rep = json.loads(rep_path.read_text(encoding="utf-8"))
+    lead = next(ld for ld in rep["leads"] if ld["value"] == "198.51.100.71:443/tcp")
+    by_ts_lead = {(r["observed_at"], r["source"]) for r in lead["source_refs"]}
+    assert (10.0, "runtime-pcap") in by_ts_lead
+    assert (130.0, "runtime-derived") in by_ts_lead
+    assert lead["is_runtime_contact"] is True and lead["is_runtime_seen"] is True
+    ep = next(e for e in rep["endpoints"] if e["value"] == "198.51.100.71")
+    by_ts_ep = {(r["observed_at"], r["source"]) for r in ep["evidences"]}
+    assert (10.0, "runtime-pcap") in by_ts_ep and (130.0, "runtime-derived") in by_ts_ep
+
+    # Same-timestamp denial on t=10 DOES revoke t=10 and clears is_runtime_contact
+    pcap_ingest.merge_into_report_json(str(rep_path), _summary(10.0, "t1302h2_1301_000000000001"), app_attr=denied_attr)
+    rep2 = json.loads(rep_path.read_text(encoding="utf-8"))
+    lead2 = next(ld for ld in rep2["leads"] if ld["value"] == "198.51.100.71:443/tcp")
+    assert all(r["source"] == "runtime-derived" for r in lead2["source_refs"])
+    assert lead2["is_runtime_contact"] is False
+
+
+def test_r4_passive_tls_uses_capture_local_ledger_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #3: capture 1 TARGET + capture 2 DENIED on same carrier keeps contact TARGET but excludes capture 2 fp."""
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    carrier = "tcp/198.51.100.72:443"
+    fp_one = "t1302h2_1301_111111111111"
+    fp_two = "t1302h2_1301_222222222222"
+    target_attr = {carrier: {"is_target_app": True, "attribution": "confirmed", "uid": 10100}}
+    denied_attr = {carrier: {"is_target_app": False, "attribution": "confirmed", "uid": 10200}}
+
+    cap1 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.72", 443, "10.0.0.5", 50801, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0, ja4s={fp_one}),
+    ], parse_status="ok")
+    cap2 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.72", 443, "10.0.0.5", 50802, packets=3, payload_bytes=180, first_ts=50.0, last_ts=51.0, ja4s={fp_two}),
+    ], parse_status="ok")
+
+    def _init(name: str) -> Path:
+        p = tmp_path / name
+        p.write_text(json.dumps({
+            "schema_version": "1.3", "package_name": "app.example.test",
+            "meta": {"sample_sha256": "2" * 64}, "endpoints": [], "leads": [], "findings": [],
+        }), encoding="utf-8")
+        return p
+
+    # A) cap1 TARGET then cap2 DENIED -> contact stays TARGET, only fp_one admitted; replaying cap2 never restores fp_two
+    p_a = _init("r4_local_a.json")
+    pcap_ingest.merge_into_report_json(str(p_a), cap1, app_attr=target_attr)
+    pcap_ingest.merge_into_report_json(str(p_a), cap2, app_attr=denied_attr)
+    for replay_attr in (None, denied_attr):
+        pcap_ingest.merge_into_report_json(str(p_a), cap2, app_attr=replay_attr)
+        rep = json.loads(p_a.read_text(encoding="utf-8"))
+        ep = next(e for e in rep["endpoints"] if e["value"] == "198.51.100.72")
+        assert ep["enrichment"]["runtime"]["target_attributed"] is True
+        assert ep["enrichment"]["tls"]["ja4s_values"] == [fp_one]
+        assert all(fp_two not in (ev.get("provenance") or {}).get("passive_ja4s", []) for ev in ep["evidences"])
+        lead = next(ld for ld in rep["leads"] if ld["value"] == "198.51.100.72:443/tcp")
+        assert lead["is_runtime_contact"] is True
+        assert all(fp_two not in (r.get("provenance") or {}).get("passive_ja4s", []) for r in lead["source_refs"])
+
+    # B) cap1 TARGET, cap2 first unattributed (stores fp_two), then cap2 replayed DENIED -> fp_two stripped, fp_one kept
+    p_b = _init("r4_local_b.json")
+    pcap_ingest.merge_into_report_json(str(p_b), cap1, app_attr=target_attr)
+    pcap_ingest.merge_into_report_json(str(p_b), cap2, app_attr=None)
+    rep_mid = json.loads(p_b.read_text(encoding="utf-8"))
+    ep_mid = next(e for e in rep_mid["endpoints"] if e["value"] == "198.51.100.72")
+    assert set(ep_mid["enrichment"]["tls"]["ja4s_values"]) == {fp_one, fp_two}
+    pcap_ingest.merge_into_report_json(str(p_b), cap2, app_attr=denied_attr)
+    rep_fin = json.loads(p_b.read_text(encoding="utf-8"))
+    ep_fin = next(e for e in rep_fin["endpoints"] if e["value"] == "198.51.100.72")
+    assert ep_fin["enrichment"]["runtime"]["target_attributed"] is True
+    assert ep_fin["enrichment"]["tls"]["ja4s_values"] == [fp_one]
+    assert all(fp_two not in (ev.get("provenance") or {}).get("passive_ja4s", []) for ev in ep_fin["evidences"])

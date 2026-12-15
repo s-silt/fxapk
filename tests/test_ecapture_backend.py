@@ -1866,3 +1866,328 @@ def test_r3_per_run_ecapture_binary_and_root_verified_removal(
         "remote_pcapng": h_rm.remote_pcapng,
         "remote_bin": h_rm.bin_path,
     }
+
+
+# ---------------------------------------------------------------------------
+# 11. Codex Astra 6.3 Slice C R4 regressions (Items 1, 4, 5, 6, 7)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_bidirectional_uid_requires_matching_canonical_local_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 #1: multihomed local IP mismatch stays partial; IPv4-mapped IPv6 and %zone match canonical IP."""
+    from fxapk.dynamic import pcap_ingest, socket_attr
+
+    monkeypatch.setattr(
+        pcap_ingest, "_ip_public",
+        lambda ip: ip.startswith(("198.51.100.", "2001:db8:99:")),
+    )
+
+    # Exact Codex R4 #1 repro: empty floor, bidir eCapture on 10.0.0.5, target socket on 10.0.0.6 -> partial
+    e_other_lip = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.6", local_port=50000,
+        remote_ip="198.51.100.31", remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=10.0, last_ts=12.0,
+    )
+    tbl_other = socket_attr.UidSockets(
+        entries=[e_other_lip],
+        by_remote={("198.51.100.31", 443): [e_other_lip]},
+        by_conn={("tcp", 50000, "198.51.100.31", 443): [e_other_lip]},
+        target_uid=10100,
+    )
+    ec_v4 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50000, "198.51.100.31", 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0),
+        pcap_ingest.Flow("tcp", "198.51.100.31", 443, "10.0.0.5", 50000, packets=2, payload_bytes=90, first_ts=10.2, last_ts=11.2),
+    ])
+    empty_floor = pcap_ingest.PcapSummary(flows=[])
+    merged = capture._merge_pcap_summaries(empty_floor, ec_v4)
+    attr_v4 = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(merged), tbl_other)
+    q_miss = capture._build_capture_quality(merged, [], attr_v4, channel_ready=True, snapshot_table=tbl_other)
+    assert q_miss["dynamic_status"] == "partial" and q_miss["bidirectional_floor_count"] == 0
+
+    # Stale matching local IP + fresh wrong local IP must NOT combine across entries
+    e_stale_match = socket_attr.SocketEntry(
+        proto="tcp", local_ip="10.0.0.5", local_port=50000,
+        remote_ip="198.51.100.31", remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=1.0, last_ts=2.0,
+    )
+    tbl_split = socket_attr.UidSockets(
+        entries=[e_stale_match, e_other_lip],
+        by_remote={("198.51.100.31", 443): [e_stale_match, e_other_lip]},
+        by_conn={("tcp", 50000, "198.51.100.31", 443): [e_stale_match, e_other_lip]},
+        target_uid=10100,
+    )
+    q_split = capture._build_capture_quality(merged, [], attr_v4, channel_ready=True, snapshot_table=tbl_split)
+    assert q_split["dynamic_status"] == "partial" and q_split["bidirectional_floor_count"] == 0
+
+    # Wildcard local_ip (0.0.0.0) must NOT confirm a specific local interface
+    e_wild = socket_attr.SocketEntry(
+        proto="udp", local_ip="0.0.0.0", local_port=50001,
+        remote_ip="198.51.100.31", remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=10.0, last_ts=12.0,
+    )
+    tbl_wild = socket_attr.UidSockets(
+        entries=[e_wild],
+        by_remote={("198.51.100.31", 443): [e_wild]},
+        by_conn={("udp", 50001, "198.51.100.31", 443): [e_wild]},
+        target_uid=10100,
+    )
+    ec_udp = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("udp", "10.0.0.5", 50001, "198.51.100.31", 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0),
+        pcap_ingest.Flow("udp", "198.51.100.31", 443, "10.0.0.5", 50001, packets=2, payload_bytes=90, first_ts=10.2, last_ts=11.2),
+    ])
+    attr_udp = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(ec_udp), tbl_wild)
+    assert capture._build_capture_quality(ec_udp, [], attr_udp, channel_ready=True, snapshot_table=tbl_wild)["dynamic_status"] == "partial"
+
+    # IPv4-mapped IPv6 socket (::ffff:10.0.0.5) matches IPv4 flow (10.0.0.5) -> complete
+    e_mapped = socket_attr.SocketEntry(
+        proto="tcp6", local_ip="::ffff:10.0.0.5", local_port=50000,
+        remote_ip="198.51.100.31", remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=10.0, last_ts=12.0,
+    )
+    tbl_mapped = socket_attr.UidSockets(
+        entries=[e_mapped],
+        by_remote={("198.51.100.31", 443): [e_mapped]},
+        by_conn={("tcp", 50000, "198.51.100.31", 443): [e_mapped]},
+        target_uid=10100,
+    )
+    attr_mapped = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(merged), tbl_mapped)
+    q_mapped = capture._build_capture_quality(merged, [], attr_mapped, channel_ready=True, snapshot_table=tbl_mapped)
+    assert q_mapped["dynamic_status"] == "complete" and q_mapped["bidirectional_floor_count"] == 1
+
+    # Link-local IPv6 zone suffix (%wlan0) matches bare fe80::1 -> complete
+    e_v6 = socket_attr.SocketEntry(
+        proto="tcp6", local_ip="fe80::1%wlan0", local_port=50002,
+        remote_ip="2001:db8:99::1", remote_port=443, state="established",
+        uid=10100, process="com.example.app", pid=111, first_ts=10.0, last_ts=12.0,
+    )
+    tbl_v6 = socket_attr.UidSockets(
+        entries=[e_v6],
+        by_remote={("2001:db8:99::1", 443): [e_v6]},
+        by_conn={("tcp", 50002, "2001:db8:99::1", 443): [e_v6]},
+        target_uid=10100,
+    )
+    ec_v6 = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "fe80::1", 50002, "2001:db8:99::1", 443, packets=2, payload_bytes=80, first_ts=10.0, last_ts=11.0),
+        pcap_ingest.Flow("tcp", "2001:db8:99::1", 443, "fe80::1%wlan0", 50002, packets=2, payload_bytes=90, first_ts=10.2, last_ts=11.2),
+    ])
+    attr_v6 = socket_attr.attribute_remote_endpoints(pcap_ingest.remote_endpoints(ec_v6), tbl_v6)
+    q_v6 = capture._build_capture_quality(ec_v6, [], attr_v6, channel_ready=True, snapshot_table=tbl_v6)
+    assert q_v6["dynamic_status"] == "complete" and q_v6["bidirectional_floor_count"] == 1
+
+
+def test_r4_ingest_ecapture_merges_existing_endpoint_evidence_without_stitching(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """R4 #4: existing floor endpoint gains eCapture bidir evidence & JA4S; denied carrier is pruned; no cross-file stitch."""
+    from fxapk.dynamic import pcap_ingest
+
+    monkeypatch.setattr(pcap_ingest, "_ip_public", lambda ip: ip.startswith("198.51.100."))
+    ec_file = tmp_path / "ecapture.pcapng"
+    ec_file.write_bytes(_pcapng_shb("<"))
+    fp_s = "t1302h2_1301_aabbccddeeff"
+
+    floor_out = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50100, "198.51.100.40", 443, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0),
+    ])
+    ec_bidir = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50100, "198.51.100.40", 443, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0),
+        pcap_ingest.Flow("tcp", "198.51.100.40", 443, "10.0.0.5", 50100, packets=3, payload_bytes=240, first_ts=10.1, last_ts=11.1, ja4s={fp_s}),
+    ])
+    eps = pcap_ingest.to_runtime_endpoints(floor_out)
+    assert len(eps) == 1 and "in=0B" in eps[0].evidences[0].snippet and "tls" not in eps[0].enrichment
+    monkeypatch.setattr(pcap_ingest, "parse_pcap", lambda _p: ec_bidir)
+    pb: list[str] = []
+    warns: list[str] = []
+    combined, _, _ = capture._ingest_ecapture_pcapng(ec_file, eps, pb, warns, floor_out)
+    ip_eps = [ep for ep in eps if ep.kind == "ip" and ep.value == "198.51.100.40"]
+    assert len(ip_eps) == 1
+    assert any("in=240B" in ev.snippet and "state=established" in ev.snippet for ev in ip_eps[0].evidences)
+    assert any(fp_s in (ev.provenance or {}).get("passive_ja4s", []) for ev in ip_eps[0].evidences)
+    assert ip_eps[0].enrichment.get("tls", {}).get("ja4s") == fp_s
+
+    # Denied carrier still gets its merged passive JA4S stripped by _annotate_runtime_endpoints
+    capture._annotate_runtime_endpoints(
+        eps, combined, {"tcp/198.51.100.40:443": {"is_target_app": False, "attribution": "confirmed"}},
+    )
+    assert "tls" not in ip_eps[0].enrichment
+    assert all("passive_ja4s" not in (ev.provenance or {}) for ev in ip_eps[0].evidences)
+
+    # Same-snippet provenance-only upgrade merges in place without duplicating the evidence
+    eps_same = pcap_ingest.to_runtime_endpoints(pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "10.0.0.5", 50100, "198.51.100.40", 443, packets=2, payload_bytes=100, first_ts=10.0, last_ts=11.0),
+        pcap_ingest.Flow("tcp", "198.51.100.40", 443, "10.0.0.5", 50100, packets=3, payload_bytes=240, first_ts=10.1, last_ts=11.1),
+    ]))
+    capture._ingest_ecapture_pcapng(ec_file, eps_same, [], [], floor_out)
+    assert len(eps_same) == 1 and len(eps_same[0].evidences) == 1
+    assert fp_s in (eps_same[0].evidences[0].provenance or {}).get("passive_ja4s", [])
+
+    # Disjoint cross-file one-way flows must NOT fabricate state=established on the endpoint evidence
+    ec_late_in = pcap_ingest.PcapSummary(flows=[
+        pcap_ingest.Flow("tcp", "198.51.100.40", 443, "10.0.0.5", 50100, packets=2, payload_bytes=120, first_ts=220.0, last_ts=221.0),
+    ])
+    eps_disj = pcap_ingest.to_runtime_endpoints(floor_out)
+    monkeypatch.setattr(pcap_ingest, "parse_pcap", lambda _p: ec_late_in)
+    capture._ingest_ecapture_pcapng(ec_file, eps_disj, [], [], floor_out)
+    assert len(eps_disj) == 1
+    assert not any("state=established" in ev.snippet for ev in eps_disj[0].evidences)
+
+
+def test_r4_stop_ecapture_reports_retained_remote_pcap_on_transfer_or_replace_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """R4 #5: verified stop + pid/bin removed + pull/replace failure reports retained (not verified) with remote_pcapng."""
+    monkeypatch.setattr(capture, "_wait", lambda _s: None)
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda cmd, serial=None: "FXAPK_ECAP=exited\n")
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: True)
+
+    def _make_handle(tag: str) -> capture._EcaptureHandle:
+        return capture._EcaptureHandle(
+            remote_pcapng=f"/data/local/tmp/fxapk_ecap_{tag}_0123456789abcdef.pcapng",
+            pid_path=f"/data/local/tmp/fxapk_ecap_{tag}_0123456789abcdef.pid",
+            serial="dev1",
+            bin_path=f"/data/local/tmp/fxapk_ecap_bin_{tag}_0123456789abcdef",
+        )
+
+    # A) Pull failure (non-integrity) -> retained, pid/bin omitted from recovery, warning emitted
+    monkeypatch.setattr(capture, "_pull_and_verify_ecapture", lambda h, tmp: (False, False))
+    h_pull = _make_handle("pull")
+    assert capture._stop_ecapture(h_pull, tmp_path) == (None, None)
+    assert h_pull.cleanup_verified is False
+    assert any(h_pull.remote_pcapng in w for w in h_pull.cleanup_warnings)
+    sigs_pull: dict[str, Any] = {}
+    capture._attach_ecapture_signals(sigs_pull, h_pull, {})
+    assert sigs_pull["ecapture_cleanup"] == "retained"
+    assert sigs_pull["ecapture_cleanup_recovery"] == {
+        "remote_pcapng": h_pull.remote_pcapng,
+        "reason": "pull_failed",
+    }
+
+    # B) Local os.replace OSError -> retained, remote_pcapng reported
+    monkeypatch.setattr(capture, "_pull_and_verify_ecapture", lambda h, tmp: (tmp.write_bytes(b"ok"), (True, False))[1])
+    monkeypatch.setattr(os, "replace", lambda _s, _d: (_ for _ in ()).throw(OSError("disk full")))
+    h_rep = _make_handle("rep")
+    assert capture._stop_ecapture(h_rep, tmp_path) == (None, None)
+    assert h_rep.cleanup_verified is False
+    assert any(h_rep.remote_pcapng in w for w in h_rep.cleanup_warnings)
+    sigs_rep: dict[str, Any] = {}
+    capture._attach_ecapture_signals(sigs_rep, h_rep, {})
+    assert sigs_rep["ecapture_cleanup"] == "retained"
+    assert sigs_rep["ecapture_cleanup_recovery"]["remote_pcapng"] == h_rep.remote_pcapng
+    assert sigs_rep["ecapture_cleanup_recovery"]["reason"] == "local_replace_failed"
+    assert "pid_path" not in sigs_rep["ecapture_cleanup_recovery"]
+    assert "remote_bin" not in sigs_rep["ecapture_cleanup_recovery"]
+
+    # C) Pull failure + non-pcap removal failure -> unverified with all 3 paths
+    monkeypatch.setattr(capture, "_pull_and_verify_ecapture", lambda h, tmp: (False, True))
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: False)
+    h_both = _make_handle("both")
+    assert capture._stop_ecapture(h_both, tmp_path) == (None, None)
+    assert h_both.cleanup_verified is False
+    sigs_both: dict[str, Any] = {}
+    capture._attach_ecapture_signals(sigs_both, h_both, {})
+    assert sigs_both["ecapture_cleanup"] == "unverified"
+    rec_both = sigs_both["ecapture_cleanup_recovery"]
+    assert rec_both["pid_path"] == h_both.pid_path
+    assert rec_both["remote_pcapng"] == h_both.remote_pcapng
+    assert rec_both["remote_bin"] == h_both.bin_path
+    assert rec_both["reason"] == "pull_integrity_failed"
+
+
+def test_r4_root_check_before_host_upload_and_accurate_outstanding_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """R4 #6: non-rooted device never uploads .upload; mid-flight failure removes via shell or reports actual leftover."""
+    monkeypatch.setattr(provision, "device_abi", lambda serial=None: "arm64-v8a")
+    monkeypatch.delenv("FXAPK_ECAPTURE_SHA256", raising=False)
+    host_bin = tmp_path / "ecapture_host"
+    host_bin.write_bytes(_valid_arm64_elf(3) + b"\x02" * 16)
+    monkeypatch.setenv("FXAPK_ECAPTURE_BIN", str(host_bin))
+
+    # A) Non-rooted device -> zero adb push call, reason=root_required
+    adb_calls: list[list[str]] = []
+    monkeypatch.setattr(capture, "_adb", lambda args, serial=None: (adb_calls.append(list(args)), True)[1])
+    monkeypatch.setattr(provision, "_adb_root_shell", lambda cmd, serial=None: False)
+    rec_noroot: dict[str, Any] = {}
+    assert capture._find_or_push_ecapture("dev1", receipt=rec_noroot) is None
+    assert rec_noroot["reason"] == "root_required"
+    assert not any(c and c[0] == "push" for c in adb_calls)
+
+    # B) Root passes check, push succeeds, seal & root-rm fail, shell-rm removes .upload -> clean
+    target_bin = "/data/local/tmp/fxapk_ecap_bin_p1_abcdef0123456789"
+    upload_tmp = f"{target_bin}.upload"
+    shell_rm_calls: list[str] = []
+
+    def _adb_clean(args: list[str], serial: str | None = None) -> bool:
+        if args and args[0] == "shell":
+            shell_rm_calls.append(args[1])
+        return True
+
+    monkeypatch.setattr(capture, "_adb", _adb_clean)
+    monkeypatch.setattr(
+        provision, "_adb_root_shell",
+        lambda cmd, serial=None: cmd == '[ "$(id -u)" = 0 ]',
+    )
+    rec_clean: dict[str, Any] = {}
+    assert capture._find_or_push_ecapture("dev1", receipt=rec_clean, remote_bin=target_bin) is None
+    assert rec_clean["reason"] == "stage_failed"
+    assert "cleanup_verified" not in rec_clean
+    assert any(upload_tmp in c for c in shell_rm_calls)
+
+    # C) Root passes check, push succeeds, seal & root-rm fail, shell-rm deletes nothing for .upload (target absent)
+    def _adb_stuck_upload(args: list[str], serial: str | None = None) -> bool:
+        if args and args[0] == "push":
+            return True
+        if args and args[0] == "shell":
+            return upload_tmp not in args[1]
+        return False
+
+    monkeypatch.setattr(capture, "_adb", _adb_stuck_upload)
+    rec_stuck: dict[str, Any] = {}
+    assert capture._find_or_push_ecapture("dev1", receipt=rec_stuck, remote_bin=target_bin) is None
+    assert rec_stuck["cleanup_verified"] is False
+    assert rec_stuck["outstanding_paths"] == [upload_tmp]
+    assert rec_stuck["remote_upload"] == upload_tmp
+    assert "remote_bin" not in rec_stuck
+    sigs_stuck: dict[str, Any] = {}
+    capture._attach_ecapture_signals(sigs_stuck, None, rec_stuck)
+    assert sigs_stuck["ecapture_cleanup"] == "unverified"
+    assert sigs_stuck["ecapture_cleanup_recovery"]["outstanding_paths"] == [upload_tmp]
+    assert sigs_stuck["ecapture_cleanup_recovery"]["remote_upload"] == upload_tmp
+    assert "remote_bin" not in sigs_stuck["ecapture_cleanup_recovery"]
+
+
+def test_r4_credential_dedup_requires_both_timestamps_inside_shared_window(tmp_path: Path) -> None:
+    """R4 #7: polls outside [max(a_lo,b_lo), min(a_hi,b_hi)] or with missing file_window stay separate."""
+    def _req(epoch: float) -> dict[str, Any]:
+        return {
+            "source": "tls-decrypted",
+            "url": "https://poll.example.test/status",
+            "method": "GET",
+            "headers": {"Authorization": "Bearer synth_tok_poll_0001"},
+            "_capture_meta": {
+                "epoch": epoch, "transport": "tcp",
+                "src_ip": "10.0.0.5", "dst_ip": "198.51.100.55",
+                "src_port": 52000, "dst_port": 443,
+            },
+        }
+
+    def _run(e1: float, e2: float, w1: tuple[float, float] | None, w2: tuple[float, float] | None) -> int:
+        ev_list: list[dict[str, Any]] = []
+        obs: dict[str, list[tuple[float, tuple[float, float] | None]]] = {}
+        mapping = {str(tmp_path / "a.pcap"): [_req(e1)], str(tmp_path / "b.pcapng"): [_req(e2)]}
+        tmod = types.SimpleNamespace(extract_decrypted_credentials=lambda p, _kl: mapping[p])
+        capture._collect_decrypted_credentials(tmp_path / "a.pcap", tmp_path / "tls.keys", ev_list, obs, tmod, file_window=w1)
+        capture._collect_decrypted_credentials(tmp_path / "b.pcapng", tmp_path / "tls.keys", ev_list, obs, tmod, file_window=w2)
+        return len(ev_list)
+
+    # Exact Codex R4 #7 repro: windows [90, 100.4] & [100.3, 110], shared [100.3, 100.4], polls 100.2 & 100.7 -> 2
+    assert _run(100.2, 100.7, (90.0, 100.4), (100.3, 110.0)) == 2
+    # Only one inside shared window -> 2
+    assert _run(100.35, 100.7, (90.0, 100.4), (100.3, 110.0)) == 2
+    # Missing file_window -> 2 (fail closed)
+    assert _run(100.32, 100.38, None, (100.3, 110.0)) == 2
+    assert _run(100.32, 100.38, (90.0, 100.4), None) == 2
+    # Both inside shared window & within 1s -> deduplicated to 1
+    assert _run(100.32, 100.38, (90.0, 100.4), (100.3, 110.0)) == 1
