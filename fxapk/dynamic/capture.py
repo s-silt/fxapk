@@ -1746,11 +1746,24 @@ _FRIDA_JAVA_BRIDGE_LOADER_JS = r"""
     if (typeof globalThis[name] !== "undefined") return;
     let loaded = false;
     let value;
+    function setMissing() {
+      value = undefined;
+      loaded = true;
+      Object.defineProperty(globalThis, name, {
+        value: undefined,
+        enumerable: true,
+        configurable: true,
+        writable: true
+      });
+      return undefined;
+    }
     Object.defineProperty(globalThis, name, {
       enumerable: true,
       configurable: true,
       get() {
         if (loaded) return value;
+        loaded = true;
+        value = undefined;
         let filename = "";
         let source = "";
         send({ type: "frida:load-bridge", name: name });
@@ -1759,20 +1772,22 @@ _FRIDA_JAVA_BRIDGE_LOADER_JS = r"""
           source = (message && typeof message.source === "string") ? message.source : "";
         }).wait();
         if (!source) {
-          value = undefined;
-          loaded = true;
-          return undefined;
+          return setMissing();
         }
-        value = Script.evaluate(
-          "/frida/bridges/" + filename,
-          "(function () { " + [
-            source,
-            'Object.defineProperty(globalThis, ' + JSON.stringify(name) + ', { value: bridge, enumerable: true, configurable: true });',
-            "return bridge;"
-          ].join("\n") + " })();"
-        );
-        loaded = true;
-        return value;
+        try {
+          value = Script.evaluate(
+            "/frida/bridges/" + filename,
+            "(function () { " + [
+              source,
+              'Object.defineProperty(globalThis, ' + JSON.stringify(name) + ', { value: bridge, enumerable: true, configurable: true });',
+              "return bridge;"
+            ].join("\n") + " })();"
+          );
+          return value;
+        } catch (err) {
+          console.error("[capture] failed to evaluate Frida " + name + " bridge: " + err);
+          return setMissing();
+        }
       }
     });
   }
@@ -1797,7 +1812,13 @@ def _bridge_source(name: str) -> tuple[str, str] | None:
         root = _Path(next(iter(spec.submodule_search_locations)))
         for cand in (root / "bridges").glob("*.js"):
             if cand.stem.lower() == str(name).lower():
-                return cand.name, cand.read_text(encoding="utf-8")
+                if not cand.is_file():
+                    continue
+                text = cand.read_text(encoding="utf-8")
+                if not text.strip():
+                    logger.warning("[capture] frida bridge 文件 %s 为空，视作缺失", cand.name)
+                    return None
+                return cand.name, text
     except Exception:  # noqa: BLE001 — 取 bridge 失败不得阻断注入
         logger.debug("[capture] 读取 frida bridge 源码失败", exc_info=True)
     return None
@@ -1810,6 +1831,8 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
       事件全空"——正是本模块反复要避免的假成功。
     """
     def _handler(message: Any, _data: Any) -> None:
+        matched_name: str | None = None
+        responded = False
         try:
             if not isinstance(message, dict) or message.get("type") != "send":
                 return
@@ -1817,6 +1840,7 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
             if not isinstance(payload, dict) or payload.get("type") != _BRIDGE_REQUEST:
                 return
             name = str(payload.get("name") or "")
+            matched_name = name
             state.setdefault("requested", []).append(name)
             found = _bridge_source(name)
             if found is None:
@@ -1827,13 +1851,22 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
                     name,
                 )
                 script.post({"type": _BRIDGE_RESPONSE, "name": name, "source": ""})
+                responded = True
                 return
             filename, source = found
             script.post({"type": _BRIDGE_RESPONSE, "name": name, "filename": filename, "source": source})
+            responded = True
             state.setdefault("loaded", []).append(name)
             logger.info("[capture] 已向运行时提供 %s bridge（%s，Frida 17+ 不再内置）", name, filename)
         except Exception:
             logger.debug("[capture] bridge 应答异常（忽略）", exc_info=True)
+            if matched_name is not None and not responded:
+                if matched_name not in state.get("missing", []):
+                    state.setdefault("missing", []).append(matched_name)
+                try:
+                    script.post({"type": _BRIDGE_RESPONSE, "name": matched_name, "source": ""})
+                except Exception:
+                    logger.debug("[capture] bridge 异常兜底空应答失败（忽略）", exc_info=True)
 
     return _handler
 

@@ -143,7 +143,7 @@ def probe_device_page_size(serial: str | None) -> int:
     try:
         raw = _adb(serial, "getconf PAGESIZE", 4096).strip()
         tok = raw.split()[0] if raw else ""
-        if tok.isdigit():
+        if tok.isascii() and tok.isdigit() and len(tok) <= 6:
             parsed = int(tok)
             if _MIN_PAGE_SIZE <= parsed <= _MAX_PAGE_SIZE and (parsed & (parsed - 1)) == 0:
                 return parsed

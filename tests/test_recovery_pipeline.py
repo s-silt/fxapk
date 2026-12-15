@@ -988,6 +988,9 @@ def test_probe_device_page_size_16kb_and_proc_mem_dd_alignment(monkeypatch, tmp_
         ("12288\n", 4096),
         ("2048\n", 4096),
         ("131072\n", 4096),
+        ("0016384\n", 4096),
+        ("１６３８４\n", 4096),
+        ("²\n", 4096),
         ("not-a-number\n", 4096),
     ):
         monkeypatch.setattr(recovery, "_adb", lambda _s, cmd, _lim=0, _o=raw_out: _o if "getconf PAGESIZE" in cmd else "")

@@ -454,8 +454,7 @@ def _validate_elf_structure(data: bytes, *, require_dynamic: bool = False) -> tu
             return False, 0
         previous_end = vaddr + memsz
     if loads:
-        max_seg_align = max(align for _, _, _, _, align in loads)
-        effective_page_size = max(4096, min(max_seg_align, 65536))
+        effective_page_size = min(max(4096, min(align, 65536)) for _, _, _, _, align in loads)
         previous_page_end = 0
         for vaddr, offset, _, memsz, _ in loads:
             if (vaddr - offset) % effective_page_size:

@@ -439,24 +439,112 @@ def test_bridge_loader_js_preserves_frida16_java_and_avoids_missing_bridge_deadl
         "if (ctx16.Java !== builtinJava) throw new Error('clobbered builtin Java');\n"
         "if (sent16.length !== 0) throw new Error('unexpected bridge request on Frida 16');\n"
         "if (builtinJava.calls !== 2) throw new Error('expected unpin + compat Java.perform');\n"
-        # 2) Frida 17 missing bridge: host replies with empty source -> no deadlock, cached undefined, guards skip cleanly
+        # 2) Frida 17 missing bridge: host replies with empty source -> no deadlock, defines undefined data property, guards skip cleanly
         "const sent17m = [];\n"
         "const ctx17m = { console, send(m) { sent17m.push(m); }, recv(t, cb) { return { wait() { cb({ type: t, name: 'Java', source: '' }); } }; }, Script: { evaluate() { throw new Error('must not evaluate empty bridge'); } } };\n"
         "ctx17m.globalThis = ctx17m;\n"
         "vm.runInNewContext(loader + '\\n' + unpin + '\\n' + compat + '\\nvar again = globalThis.Java;', ctx17m);\n"
         "if (sent17m.length !== 1) throw new Error('expected single bridge request when missing, got ' + sent17m.length);\n"
         "if (typeof ctx17m.Java !== 'undefined') throw new Error('missing bridge must resolve to undefined');\n"
-        # 3) Frida 17 valid bridge: evaluates bridge source once and installs globalThis.Java
+        "const desc17m = Object.getOwnPropertyDescriptor(ctx17m, 'Java');\n"
+        "if (!desc17m || desc17m.get !== undefined || desc17m.value !== undefined) throw new Error('missing bridge must define undefined data property');\n"
+        # 3) Frida 17 valid bridge with re-entrant globalThis.Java read during eval -> no recursion/deadlock, installs bridge
         "const sent17ok = [];\n"
-        "const ctx17ok = { console, send(m) { sent17ok.push(m); }, recv(t, cb) { return { wait() { cb({ type: t, name: 'Java', filename: 'java.js', source: 'const bridge = { available: true, calls: 0, perform() { this.calls++; } };' }); } }; }, Script: { evaluate(_p, code) { return vm.runInContext(code, ctx17ok); } } };\n"
+        "let reentrantType = '';\n"
+        "const ctx17ok = { console, send(m) { sent17ok.push(m); }, recordReentrant(t) { reentrantType = t; }, recv(t, cb) { return { wait() { cb({ type: t, name: 'Java', filename: 'java.js', source: 'recordReentrant(typeof globalThis.Java); const bridge = { available: true, calls: 0, perform() { this.calls++; } };' }); } }; }, Script: { evaluate(_p, code) { return vm.runInContext(code, ctx17ok); } } };\n"
         "ctx17ok.globalThis = ctx17ok;\n"
         "vm.createContext(ctx17ok);\n"
         "vm.runInContext(loader + '\\n' + unpin + '\\n' + compat, ctx17ok);\n"
-        "if (sent17ok.length !== 1) throw new Error('expected single bridge request on load');\n"
+        "if (sent17ok.length !== 1) throw new Error('expected single bridge request on load, got ' + sent17ok.length);\n"
+        "if (reentrantType !== 'undefined') throw new Error('re-entrant read during eval must see undefined, got ' + reentrantType);\n"
         "if (!ctx17ok.Java || ctx17ok.Java.calls !== 2) throw new Error('loaded bridge did not run Java.perform');\n"
+        # 4) Frida 17 corrupted bridge source: Script.evaluate throws -> logs via console.error, defines undefined, downstream hooks survive
+        "const sent17bad = [];\n"
+        "const errs17bad = [];\n"
+        "let downstreamRan = false;\n"
+        "const ctx17bad = { console: { log() {}, error(m) { errs17bad.push(String(m)); } }, send(m) { sent17bad.push(m); }, markDownstream() { downstreamRan = true; }, recv(t, cb) { return { wait() { cb({ type: t, name: 'Java', filename: 'java.js', source: 'throw new SyntaxError(\"corrupted bridge\");' }); } }; }, Script: { evaluate(_p, code) { return vm.runInContext(code, ctx17bad); } } };\n"
+        "ctx17bad.globalThis = ctx17bad;\n"
+        "vm.createContext(ctx17bad);\n"
+        "vm.runInContext(loader + '\\n' + unpin + '\\n' + compat + '\\nmarkDownstream();', ctx17bad);\n"
+        "if (sent17bad.length !== 1) throw new Error('corrupted bridge should request once');\n"
+        "if (errs17bad.length !== 1) throw new Error('corrupted bridge must log via console.error');\n"
+        "if (!downstreamRan) throw new Error('corrupted bridge aborted downstream hooks');\n"
+        "const desc17bad = Object.getOwnPropertyDescriptor(ctx17bad, 'Java');\n"
+        "if (!desc17bad || desc17bad.get !== undefined || desc17bad.value !== undefined) throw new Error('corrupted bridge must define undefined data property');\n"
     )
     proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}"
+
+
+def test_bridge_source_rejects_empty_whitespace_and_nonfile_bridges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any,
+) -> None:
+    """空文件、纯空白文件或同名目录 bridges/java.js 均不得视作可用 bridge。"""
+    import importlib.machinery
+    import importlib.util
+
+    fake_pkg = tmp_path / "frida_tools"
+    bridges_dir = fake_pkg / "bridges"
+    bridges_dir.mkdir(parents=True)
+    fake_spec = importlib.machinery.ModuleSpec("frida_tools", None, is_package=True)
+    fake_spec.submodule_search_locations = [str(fake_pkg)]
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, _orig=importlib.util.find_spec: fake_spec if name == "frida_tools" else _orig(name),
+    )
+
+    java_path = bridges_dir / "java.js"
+    # 1) Directory named java.js -> rejected
+    java_path.mkdir()
+    assert capture._bridge_source("java") is None
+    java_path.rmdir()
+
+    # 2) Empty file -> rejected
+    java_path.write_text("", encoding="utf-8")
+    assert capture._bridge_source("java") is None
+
+    # 3) Whitespace-only file -> rejected
+    java_path.write_text("   \n\t\r\n  ", encoding="utf-8")
+    assert capture._bridge_source("java") is None
+
+    # 4) Non-empty file -> accepted
+    java_path.write_text("const bridge = {};", encoding="utf-8")
+    assert capture._bridge_source("java") == ("java.js", "const bridge = {};")
+
+
+def test_bridge_loader_posts_fallback_empty_response_on_unexpected_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """命中 frida:load-bridge 后发生意外异常，仍须兜底回发空应答解除 recv(...).wait() 死锁。"""
+    def _boom(_name: str) -> Any:
+        raise RuntimeError("unexpected bridge lookup error")
+
+    monkeypatch.setattr(capture, "_bridge_source", _boom)
+    script, state = _Script(), {}
+    capture._make_bridge_loader(script, state)(_request("Java"), None)
+    assert script.posted == [{"type": "frida:bridge-loaded", "name": "Java", "source": ""}]
+    assert state["missing"] == ["Java"]
+
+    # First post() fails on normal source -> fallback empty post still attempted
+    monkeypatch.setattr(capture, "_bridge_source", lambda _n: ("java.js", "// bridge"))
+
+    class _FlakyScript:
+        def __init__(self) -> None:
+            self.posted: list[dict] = []
+            self.calls = 0
+
+        def post(self, obj: dict) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient post error")
+            self.posted.append(obj)
+
+    flaky, state2 = _FlakyScript(), {}
+    capture._make_bridge_loader(flaky, state2)(_request("Java"), None)
+    assert flaky.posted == [{"type": "frida:bridge-loaded", "name": "Java", "source": ""}]
+    assert state2["missing"] == ["Java"]
+    assert not state2.get("loaded")
 
 
 def test_doctor_flags_cli_python_16_17_mismatch_and_reports_java_bridge_status(

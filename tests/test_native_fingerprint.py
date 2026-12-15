@@ -574,3 +574,26 @@ def test_validate_elf_structure_accepts_adjacent_4kb_and_16kb_congruent_segments
         (4, 0x5240, 0x9240, 0x1000, 0x1000, 0x4000),
     )
     assert _validate_elf_structure(bad_pow2) == (False, 0)
+
+    # 6) Valid mixed-p_align 4KB ELF (p_align=0x1000 + p_align=0x4000 .bss) -> accepted
+    mixed_4k = _build_two_load_elf64(
+        (5, 0x1000, 0x1000, 0x1000, 0x1000, 0x1000),
+        (6, 0x2000, 0x2000, 0x1000, 0x2000, 0x4000),
+    )
+    ok_m4k, shnum_m4k = _validate_elf_structure(mixed_4k)
+    assert ok_m4k is True and shnum_m4k == 4
+
+    # 7) Valid mixed-p_align 16KB NDK r27+ ELF (p_align=0x4000 + p_align=0x10000 .bss) -> accepted
+    mixed_16k = _build_two_load_elf64(
+        (5, 0x1240, 0x1240, 0x1000, 0x1000, 0x4000),
+        (6, 0x5240, 0x5240, 0x1000, 0x3000, 0x10000),
+    )
+    ok_m16k, shnum_m16k = _validate_elf_structure(mixed_16k)
+    assert ok_m16k is True and shnum_m16k == 4
+
+    # 8) Genuine 16KB overlap on mixed 0x4000+0x10000 ELF -> still rejected
+    mixed_16k_overlap = _build_two_load_elf64(
+        (5, 0x1000, 0x1000, 0x1000, 0x1000, 0x4000),
+        (6, 0x2000, 0x2000, 0x1000, 0x1000, 0x10000),
+    )
+    assert _validate_elf_structure(mixed_16k_overlap) == (False, -1)

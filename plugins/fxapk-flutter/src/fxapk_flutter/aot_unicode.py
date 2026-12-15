@@ -511,12 +511,11 @@ def _isolate(raw: _BytesLike) -> tuple[int, int, _Profile]:
                 if p[0] == 1 and p[3] < addr + extent and addr < p[3] + p[6]
             ]
             _check(len(mappings) == 1, "snapshot_mapping")
-            _, mode, file, vaddr, _, backed, mem, align = mappings[0]
+            _, mode, file, vaddr, _, backed, mem, _ = mappings[0]
             _check(
                 mode == 4 and backed <= mem and file + backed <= len(raw)
                 and vaddr <= addr and addr + extent <= vaddr + backed
-                and file + addr - vaddr == base
-                and (align <= 1 or (align & (align - 1) == 0 and (vaddr - file) % align == 0)),
+                and file + addr - vaddr == base,
                 "snapshot_mapping",
             )
             found[key] = (base, extent, index)
