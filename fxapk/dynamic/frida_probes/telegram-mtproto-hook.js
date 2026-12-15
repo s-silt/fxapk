@@ -439,7 +439,7 @@ function resolveExport(moduleName, symbolName) {
   try {
     var c = resolveExport(null, 'connect') || resolveExport('libc.so', 'connect');
     if (c === null) {
-      console.log('[tg][native] connect 符号未命中(全局表+libc.so 均无) — 下一步：Module.enumerateModules() 找含 connect 的 libc/bionic 模块，或换静态偏移');
+      console.log('[tg][native] connect 符号未命中(全局表+libc.so 均无) — 下一步：Process.enumerateModules() 找含 connect 的 libc/bionic 模块，或换静态偏移');
     } else {
       Interceptor.attach(c, {
         onEnter: function (args) {

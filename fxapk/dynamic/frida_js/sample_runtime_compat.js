@@ -2,6 +2,7 @@
 // apkscan 取证运行时兼容层（best-effort）：中和样本对 root/模拟器/frida 的自我检测，
 // 使加固/反分析样本能在取证机上正常运行并被观测；仅作用于样本自身进程，不接触任何第三方。
 // 副产物——样本每一次自我检测尝试都作为反取证/反分析研判信号上报（消息 type=apkscan-antidetect）。
+if (typeof Java !== "undefined" && Java && Java.available) {
 Java.perform(function () {
     var _ad_count = 0;
     function adEmit(kind, probe) {
@@ -140,3 +141,4 @@ Java.perform(function () {
         console.log('[apkscan] PackageManager hook skip: ' + e);
     }
 });
+}

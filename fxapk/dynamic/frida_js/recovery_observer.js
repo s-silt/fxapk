@@ -38,42 +38,47 @@ function observeFunction(address, name, signature, module) {
 event('start', {pid: Process.id, arch: Process.arch, frida_version: Frida.version}); // leak-scan: allow Frida JavaScript property access, not network host literals.
 if (CONFIG.jni) {
   try {
-    const art = Process.getModuleByName('libart.so');
-    const symbols = art.enumerateSymbols().filter(s => s.name.indexOf('RegisterNatives') !== -1 && s.name.indexOf('JNIEnv') !== -1 && s.type === 'function');
-    const seen = new Set();
-    symbols.slice(0, 32).forEach(symbol => {
-      if (seen.has(symbol.address.toString())) return;
-      seen.add(symbol.address.toString());
-      Interceptor.attach(symbol.address, {onEnter(args) {
-        let phase = 'count';
-        try {
-          const count = args[3].toInt32();
-          if (count < 0 || count > 256) { error('jni_registration_budget'); return; }
-          for (let i = 0; i < count; i++) {
-            phase = 'method_row';
-            const row = args[2].add(i * Process.pointerSize * 3);
-            phase = 'name';
-            const name = boundedString(row.readPointer(), 256);
-            phase = 'signature';
-            const signature = boundedString(row.add(Process.pointerSize).readPointer(), 512);
-            phase = 'function';
-            const address = row.add(2 * Process.pointerSize).readPointer();
-            const owner = Process.findModuleByAddress(address);
-            const module = owner ? owner.name : 'unmapped';
-            event('jni_registration', {name: name, signature: signature, address: address.toString(),
-              module: module, module_offset: owner ? address.sub(owner.base).toString() : null});
-            observeFunction(address, name, signature, module);
-          }
-        } catch (failure) { event('error', {reason_code: 'jni_registration_read_failed', phase: phase,
-          exception: String(failure).slice(0, 160), symbol: symbol.name}); }
-      }});
-      event('hook_installed', {hook: 'RegisterNatives', address: symbol.address.toString()});
-    });
-    if (!seen.size) error('register_natives_symbol_missing');
+    const art = Process.findModuleByName('libart.so');
+    if (!art) {
+      error('libart_or_registration_unavailable');
+    } else {
+      const symbols = art.enumerateSymbols().filter(s => s.name.indexOf('RegisterNatives') !== -1 && s.name.indexOf('JNIEnv') !== -1 && s.type === 'function');
+      const seen = new Set();
+      symbols.slice(0, 32).forEach(symbol => {
+        if (seen.has(symbol.address.toString())) return;
+        seen.add(symbol.address.toString());
+        Interceptor.attach(symbol.address, {onEnter(args) {
+          let phase = 'count';
+          try {
+            const count = args[3].toInt32();
+            if (count < 0 || count > 256) { error('jni_registration_budget'); return; }
+            for (let i = 0; i < count; i++) {
+              phase = 'method_row';
+              const row = args[2].add(i * Process.pointerSize * 3);
+              phase = 'name';
+              const name = boundedString(row.readPointer(), 256);
+              phase = 'signature';
+              const signature = boundedString(row.add(Process.pointerSize).readPointer(), 512);
+              phase = 'function';
+              const address = row.add(2 * Process.pointerSize).readPointer();
+              const owner = Process.findModuleByAddress(address);
+              const module = owner ? owner.name : 'unmapped';
+              event('jni_registration', {name: name, signature: signature, address: address.toString(),
+                module: module, module_offset: owner ? address.sub(owner.base).toString() : null});
+              observeFunction(address, name, signature, module);
+            }
+          } catch (failure) { event('error', {reason_code: 'jni_registration_read_failed', phase: phase,
+            exception: String(failure).slice(0, 160), symbol: symbol.name}); }
+        }});
+        event('hook_installed', {hook: 'RegisterNatives', address: symbol.address.toString()});
+      });
+      if (!seen.size) error('register_natives_symbol_missing');
+    }
   } catch (_) { error('libart_or_registration_unavailable'); }
   CONFIG.modules.forEach(name => {
     try {
-      const module = Process.getModuleByName(name);
+      const module = Process.findModuleByName(name);
+      if (!module) { error('requested_module_unavailable'); return; }
       module.enumerateExports().filter(e => e.type === 'function' && e.name.startsWith('Java_'))
         .slice(0, 128).forEach(e => observeFunction(e.address, e.name, 'exported_signature_unknown', name));
     } catch (_) { error('requested_module_unavailable'); }

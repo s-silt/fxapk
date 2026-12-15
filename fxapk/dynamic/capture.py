@@ -134,6 +134,7 @@ class _MitmStartupError(RuntimeError):
 # （Android N+ 系统校验入口）。best-effort：单个 hook 失败不影响其它。
 FRIDA_UNPINNING_JS: str = r"""
 // fxapk 内置通用 SSL unpinning（best-effort，覆盖最常见的 pinning 路径）。
+if (typeof Java !== "undefined" && Java && Java.available) {
 Java.perform(function () {
     // 1) 自定义 TrustManager：替换为全放行的 X509TrustManager。
     try {
@@ -189,6 +190,7 @@ Java.perform(function () {
         console.log('[apkscan] TrustManagerImpl hook skip: ' + e);
     }
 });
+}
 """
 
 # ★#8 合法抓包模式（both=mitm+floor；floor-only/no-proxy=不设代理只带外抓；mitm-only=不起 floor）。
@@ -1740,25 +1742,56 @@ _BRIDGE_RESPONSE = "frida:bridge-loaded"
 #: ``Script.evaluate`` 装成真正的全局值。**必须排在任何 ``Java.perform`` 之前。**
 _FRIDA_JAVA_BRIDGE_LOADER_JS = r"""
 (() => {
-  Object.defineProperty(globalThis, "Java", {
-    enumerable: true,
-    configurable: true,
-    get() {
-      let bridge;
-      send({ type: "frida:load-bridge", name: "Java" });
-      recv("frida:bridge-loaded", message => {
-        bridge = Script.evaluate(
-          "/frida/bridges/" + message.filename,
-          "(function () { " + [
-            message.source,
-            'Object.defineProperty(globalThis, "Java", { value: bridge });',
-            "return bridge;"
-          ].join("\n") + " })();"
-        );
-      }).wait();
-      return bridge;
+  function defineBridge(name) {
+    if (typeof globalThis[name] !== "undefined") return;
+    let loaded = false;
+    let value;
+    function setMissing() {
+      value = undefined;
+      loaded = true;
+      Object.defineProperty(globalThis, name, {
+        value: undefined,
+        enumerable: true,
+        configurable: true,
+        writable: true
+      });
+      return undefined;
     }
-  });
+    Object.defineProperty(globalThis, name, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (loaded) return value;
+        loaded = true;
+        value = undefined;
+        let filename = "";
+        let source = "";
+        send({ type: "frida:load-bridge", name: name });
+        recv("frida:bridge-loaded", message => {
+          filename = (message && message.filename) ? String(message.filename) : (name.toLowerCase() + ".js");
+          source = (message && typeof message.source === "string") ? message.source : "";
+        }).wait();
+        if (!source) {
+          return setMissing();
+        }
+        try {
+          value = Script.evaluate(
+            "/frida/bridges/" + filename,
+            "(function () { " + [
+              source,
+              'Object.defineProperty(globalThis, ' + JSON.stringify(name) + ', { value: bridge, enumerable: true, configurable: true });',
+              "return bridge;"
+            ].join("\n") + " })();"
+          );
+          return value;
+        } catch (err) {
+          console.error("[capture] failed to evaluate Frida " + name + " bridge: " + err);
+          return setMissing();
+        }
+      }
+    });
+  }
+  defineBridge("Java");
 })();
 """
 
@@ -1779,7 +1812,13 @@ def _bridge_source(name: str) -> tuple[str, str] | None:
         root = _Path(next(iter(spec.submodule_search_locations)))
         for cand in (root / "bridges").glob("*.js"):
             if cand.stem.lower() == str(name).lower():
-                return cand.name, cand.read_text(encoding="utf-8")
+                if not cand.is_file():
+                    continue
+                text = cand.read_text(encoding="utf-8")
+                if not text.strip():
+                    logger.warning("[capture] frida bridge 文件 %s 为空，视作缺失", cand.name)
+                    return None
+                return cand.name, text
     except Exception:  # noqa: BLE001 — 取 bridge 失败不得阻断注入
         logger.debug("[capture] 读取 frida bridge 源码失败", exc_info=True)
     return None
@@ -1792,6 +1831,8 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
       事件全空"——正是本模块反复要避免的假成功。
     """
     def _handler(message: Any, _data: Any) -> None:
+        matched_name: str | None = None
+        responded = False
         try:
             if not isinstance(message, dict) or message.get("type") != "send":
                 return
@@ -1799,6 +1840,7 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
             if not isinstance(payload, dict) or payload.get("type") != _BRIDGE_REQUEST:
                 return
             name = str(payload.get("name") or "")
+            matched_name = name
             state.setdefault("requested", []).append(name)
             found = _bridge_source(name)
             if found is None:
@@ -1808,13 +1850,23 @@ def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
                     "——Java hook 将全部失效，事件会是空的",
                     name,
                 )
+                script.post({"type": _BRIDGE_RESPONSE, "name": name, "source": ""})
+                responded = True
                 return
             filename, source = found
-            script.post({"type": _BRIDGE_RESPONSE, "filename": filename, "source": source})
+            script.post({"type": _BRIDGE_RESPONSE, "name": name, "filename": filename, "source": source})
+            responded = True
             state.setdefault("loaded", []).append(name)
             logger.info("[capture] 已向运行时提供 %s bridge（%s，Frida 17+ 不再内置）", name, filename)
         except Exception:
             logger.debug("[capture] bridge 应答异常（忽略）", exc_info=True)
+            if matched_name is not None and not responded:
+                if matched_name not in state.get("missing", []):
+                    state.setdefault("missing", []).append(matched_name)
+                try:
+                    script.post({"type": _BRIDGE_RESPONSE, "name": matched_name, "source": ""})
+                except Exception:
+                    logger.debug("[capture] bridge 异常兜底空应答失败（忽略）", exc_info=True)
 
     return _handler
 

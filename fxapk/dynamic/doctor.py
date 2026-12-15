@@ -37,6 +37,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import re
 import subprocess
@@ -278,8 +279,22 @@ def _major(ver: str) -> int | None:
     return int(head) if head.isdigit() else None
 
 
-def _annotate_java_bridge(item: dict, host_ver: str) -> dict:
-    """★Frida 17+ 取不到 bridge 源码就把这一项判为不就绪。
+def _python_frida_version() -> str:
+    """读取当前 Python 环境安装的 ``frida`` 包版本（未安装 → ''，绝不抛）。"""
+    try:
+        raw = importlib.metadata.version("frida").strip()
+    except importlib.metadata.PackageNotFoundError:
+        logger.debug("[doctor] 当前 Python 环境未安装 frida 包")
+        return ""
+    except Exception:
+        logger.debug("[doctor] 读取 Python frida 包版本失败", exc_info=True)
+        return ""
+    match = re.search(r"(\d+\.\d+\.\d+)", raw)
+    return match.group(1) if match else raw
+
+
+def _annotate_java_bridge(item: dict, host_ver: str, *, py_ver: str = "") -> dict:
+    """★Frida 17+ 取不到 bridge 源码或 CLI/Python 跨 16/17 主版本失配时判为不就绪。
 
     Frida 17 起 GumJS 不再内置 Java bridge，须由注入端请求、宿主端回源码。
     宿主端拿不到 ``bridges/java.js`` 时，注入会"成功"、进程会存活、
@@ -293,42 +308,80 @@ def _annotate_java_bridge(item: dict, host_ver: str) -> dict:
       真运行时验收须靠一次实际注入（见 capture 的 ``frida_bridges`` 信号：
       ``requested``/``loaded``/``missing`` 三态）。
 
-    只在主号 ≥ 17 时改判：更早的版本内置 bridge，不装 frida-tools 也能用。
+    同时核对主机 CLI（``provision.host_frida_version()``）与 Python ``frida`` 包主版本，
+    避免 CLI 16 与 Python 17（或反之）混装导致的桥接/导出协议错配。
     版本读不出来 → 不改判（与 :func:`_annotate_frida_uid` 同口径）。
     """
     from fxapk.dynamic import capture
 
-    major = _major(host_ver)
-    if major is None or major < 17:
+    cli_major = _major(host_ver)
+    py_major = _major(py_ver) if py_ver else None
+
+    if cli_major is not None and py_major is not None and cli_major != py_major:
+        crosses_16_17 = (cli_major >= 17) != (py_major >= 17)
+        boundary_note = (
+            "（跨 Frida 16/17 主版本边界，GumJS Java bridge 与原生导出 API 不兼容）"
+            if crosses_16_17
+            else ""
+        )
+        item["ok"] = False
+        item["detail"] = (
+            f"{item.get('detail', '')}；主机 frida CLI ({host_ver}) 与 Python frida ({py_ver}) "
+            f"主版本不一致{boundary_note}"
+        )
+        fix_align = "pip install --upgrade frida frida-tools"
+        if fix_align not in item.get("fix_cmd", []):
+            item["fix_cmd"] = [*item.get("fix_cmd", []), fix_align]
+
+    majors = [m for m in (cli_major, py_major) if m is not None]
+    if not majors:
+        item["java_bridge"] = "unknown"
+        return item
+
+    major = max(majors)
+    if major < 17:
+        item["java_bridge"] = "builtin"
+        item["detail"] = f"{item.get('detail', '')}；Java bridge：builtin（Frida <17 内置）"
         return item
     if capture._bridge_source("java") is not None:
+        item["java_bridge"] = "frida_tools.bridges.java:available"
         item["detail"] = (
             f"{item.get('detail', '')}；Java bridge 源码可取得"
-            "（尚未运行时验证 Java.perform 是否可用）"
+            "（frida_tools.bridges.java，尚未运行时验证 Java.perform 是否可用）"
         )
         return item
+    item["java_bridge"] = "frida_tools.bridges.java:missing"
     item["ok"] = False
     item["detail"] = (
         f"{item.get('detail', '')}；★Frida {major} 起 GumJS 不再内置 Java bridge，"
         "而本机取不到 frida-tools 的 bridges/java.js —— "
         "注入会「成功」但所有 Java hook 静默失效、事件全空（现象酷似样本反检测）"
     )
-    item["fix_cmd"] = [*item.get("fix_cmd", []), "pip install -U frida-tools"]
+    fix_tools = "pip install -U frida-tools"
+    if fix_tools not in item.get("fix_cmd", []):
+        item["fix_cmd"] = [*item.get("fix_cmd", []), fix_tools]
     return item
 
 
 def _check_host_frida() -> tuple[dict, str]:
-    """(4) 主机 frida CLI 版本。返回 (item, host_ver)；host_ver 供 frida-server 项比对。"""
+    """(4) 主机 frida CLI 与 Python frida 包版本。返回 (item, host_ver)；host_ver 供 frida-server 项比对。"""
     try:
         ver = provision.host_frida_version()
+        py_ver = _python_frida_version()
         if ver:
-            item = _item(_NAME_HOST_FRIDA, True, f"主机 frida CLI 版本：{ver}")
-            return _annotate_java_bridge(item, ver), ver
+            detail = f"主机 frida CLI 版本：{ver}"
+            if py_ver:
+                detail = f"{detail}（Python frida：{py_ver}）"
+            item = _item(_NAME_HOST_FRIDA, True, detail)
+            return _annotate_java_bridge(item, ver, py_ver=py_ver), ver
+        missing_detail = "主机未安装 frida CLI（无法确定 frida-server 版本，也无法注入）"
+        if py_ver:
+            missing_detail = f"{missing_detail}；当前 Python frida：{py_ver}"
         return (
             _item(
                 _NAME_HOST_FRIDA,
                 False,
-                "主机未安装 frida CLI（无法确定 frida-server 版本，也无法注入）",
+                missing_detail,
                 ["pip install frida-tools"],
             ),
             "",

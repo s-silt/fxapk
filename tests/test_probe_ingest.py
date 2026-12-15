@@ -1488,6 +1488,26 @@ def test_all_probes_pass_node_syntax_check() -> None:
         assert r.returncode == 0, f"{js.name} 语法错误:\n{r.stderr}"
 
 
+def test_coldstart_uses_globalthis_and_frida_js_avoids_throwing_get_module() -> None:
+    """Frida 17 兼容锁：coldstart 使用 globalThis，recovery_observer 使用 null 安全 findModuleByName，全部 frida_js 通过语法检查。"""
+    cs = _probe_text("coldstart-config-hook.js")
+    assert "globalThis.dumpColdstart = dumpColdstart;" in cs
+    assert "global.dumpColdstart" not in cs
+
+    js_dir = _pathlib.Path(probe_ingest.__file__).parent / "frida_js"
+    rec = (js_dir / "recovery_observer.js").read_text(encoding="utf-8")
+    assert "Process.findModuleByName(" in rec
+    assert "Process.getModuleByName(" not in rec
+
+    compat = (js_dir / "sample_runtime_compat.js").read_text(encoding="utf-8")
+    assert 'if (typeof Java !== "undefined" && Java && Java.available)' in compat
+
+    if shutil.which("node") is not None:
+        for js in sorted(js_dir.glob("*.js")):
+            r = subprocess.run(["node", "--check", str(js)], capture_output=True, text=True)
+            assert r.returncode == 0, f"{js.name} 语法错误:\n{r.stderr}"
+
+
 def test_frida_js_untouched_by_native_migration() -> None:
     """scope 边界：frida_js/ 原有 Java 层内置 hook 靠 bridge 跑，本次迁移不碰它们；
     PR-R5 新增的 native_antidetect.js 属显式纯 native 脚本（优先 Frida 17 Process.findModuleByName/

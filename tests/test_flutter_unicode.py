@@ -1043,3 +1043,67 @@ def test_pr393_percent_encoding_precedence_standalone_literals_and_budget_trunca
     assert res_sat["business_term_total_matched"] == 130
     assert res_sat["business_term_budget_truncated"] is True
 
+
+def test_16kb_p_align_congruent_elf_and_broken_alignment_abstain(parser):
+    """Flutter AOT ELF parser supports p_align=0x4000 with p_vaddr%0x4000==p_offset%0x4000==0x1240 and rejects broken p_align."""
+    base_elf = _build_multi_string_elf([
+        (b"https://api.example.test/v16k/cfg", False),
+        ("账户安全中心".encode("utf-16-le"), True),
+    ])
+    # Repack the snapshot payload into a 16KB-aligned PT_LOAD with p_offset=0x1240, p_vaddr=0x5240, p_align=0x4000.
+    vm_off_old = 704
+    names_old = base_elf[512 : 512 + 50]
+    sym1 = struct.unpack_from("<IBBHQQ", base_elf, 576 + 24)
+    sym2 = struct.unpack_from("<IBBHQQ", base_elf, 576 + 48)
+    vm_bytes = base_elf[vm_off_old : vm_off_old + sym1[5]]
+    iso_off_old = sym2[4] - 0x1000
+    iso_bytes = base_elf[iso_off_old : iso_off_old + sym2[5]]
+
+    seg_off = 0x1240
+    seg_va = 0x5240  # seg_va % 0x4000 == seg_off % 0x4000 == 0x1240 != 0
+    vm_off = (seg_off + 63) & ~63
+    iso_off = (vm_off + len(vm_bytes) + 63) & ~63
+    raw = bytearray(iso_off + len(iso_bytes) + 64)
+    raw[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQIHHHHHH", raw, 16, 3, 183, 1, 0, 64, 256, 0, 64, 56, 1, 64, 4, 0)
+    struct.pack_into(
+        "<IIQQQQQQ",
+        raw,
+        64,
+        1,
+        4,
+        seg_off,
+        seg_va,
+        seg_va,
+        len(raw) - seg_off,
+        len(raw) - seg_off,
+        0x4000,
+    )
+    raw[512 : 512 + len(names_old)] = names_old
+    for i, kind, off, size, link, ent in (
+        (1, 3, 512, len(names_old), 0, 0),
+        (2, 11, 576, 72, 1, 24),
+        (3, 1, vm_off, len(raw) - vm_off, 0, 0),
+    ):
+        va = (seg_va + (off - seg_off)) if i == 3 else (0x1000 + off)
+        struct.pack_into("<IIQQQQIIQQ", raw, 256 + i * 64, 0, kind, 2, va, off, size, link, 0, 8, ent)
+    struct.pack_into("<IBBHQQ", raw, 576 + 24, sym1[0], 17, 0, 3, seg_va + (vm_off - seg_off), len(vm_bytes))
+    struct.pack_into("<IBBHQQ", raw, 576 + 48, sym2[0], 17, 0, 3, seg_va + (iso_off - seg_off), len(iso_bytes))
+    raw[vm_off : vm_off + len(vm_bytes)] = vm_bytes
+    raw[iso_off : iso_off + len(iso_bytes)] = iso_bytes
+
+    extracted = parser.extract_aot_static_candidates(bytes(raw))
+    assert extracted["available"] is True
+    assert extracted["urls"] == ["https://api.example.test/v16k/cfg"]
+    assert extracted["business_terms"] == ["账户安全中心"]
+
+    # Broken p_align congruence (p_vaddr=0x5000 vs p_offset=0x1240 with p_align=0x4000) -> abstain
+    bad_cong = bytearray(raw)
+    struct.pack_into("<IIQQQQQQ", bad_cong, 64, 1, 4, seg_off, 0x5000, 0x5000, len(raw) - seg_off, len(raw) - seg_off, 0x4000)
+    assert parser.unicode_coverage(bytes(bad_cong)) == {"status": "unavailable", "reason": "snapshot_mapping"}
+
+    # Non-power-of-two p_align=0x3000 -> abstain
+    bad_pow2 = bytearray(raw)
+    struct.pack_into("<IIQQQQQQ", bad_pow2, 64, 1, 4, seg_off, 0x4240, 0x4240, len(raw) - seg_off, len(raw) - seg_off, 0x3000)
+    assert parser.unicode_coverage(bytes(bad_pow2)) == {"status": "unavailable", "reason": "snapshot_mapping"}
+

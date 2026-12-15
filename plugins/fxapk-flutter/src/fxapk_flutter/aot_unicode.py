@@ -475,6 +475,14 @@ def _isolate(raw: _BytesLike) -> tuple[int, int, _Profile]:
     _, kind, flags, _, names, length, *_ = sections[link]
     _check(kind == 3 and flags == 2 and length <= 65536 and names + length <= len(raw))
     loads = [struct.unpack_from("<IIQQQQQQ", raw, ph + i * ps) for i in range(pn)]
+    for p in loads:
+        if p[0] == 1:
+            _, _, p_off, p_va, _, p_fsz, p_msz, p_al = p
+            _check(
+                p_fsz <= p_msz and p_off + p_fsz <= len(raw)
+                and (p_al <= 1 or (p_al & (p_al - 1) == 0 and (p_va - p_off) % p_al == 0)),
+                "snapshot_mapping",
+            )
     found: dict[bytes, tuple[int, int, int]] = {}
     for pos in range(start, start + size, entry):
         name, info, other, index, addr, extent = struct.unpack_from("<IBBHQQ", raw, pos)

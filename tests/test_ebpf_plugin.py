@@ -1133,3 +1133,93 @@ def test_cli_ebpf_collect_list_argv_finally_teardown_and_plaintext_free_jsonl(
             duration=1,
         )
     assert teardown_cmds, "中途异常也必须在 finally 卸载所有 fxapk_* uprobe_events"
+
+
+def test_locate_offsets_16kb_p_align_congruent_nonzero_vaddr_offset(
+    ebpf_modules: tuple[Any, Any],
+) -> None:
+    """16KB (p_align=0x4000) ELF with p_vaddr%0x4000==p_offset%0x4000==0x1240 yields exact vaddr->offset math."""
+    plugin_mod, _locator_mod = ebpf_modules
+    payload = json.loads(
+        (PLUGIN_SRC / "fxapk_ebpf" / "ssl_uprobe_signatures.v1.json").read_text(encoding="utf-8")
+    )
+    text_off = 0x1240
+    text_va = 0x5240  # text_va % 0x4000 == text_off % 0x4000 == 0x1240 != 0
+    assert text_va % 0x4000 == text_off % 0x4000 == 0x1240
+
+    ro_anchor_buf = bytearray()
+    ro_anchor_offs: dict[str, int] = {}
+    for t_k in LIT_TARGETS:
+        for anc_s in payload["abi_banks"]["arm64-v8a"][t_k].get("string_anchors", ()):
+            if anc_s not in ro_anchor_offs:
+                ro_anchor_offs[anc_s] = len(ro_anchor_buf)
+                ro_anchor_buf.extend(anc_s.encode("ascii") + b"\x00")
+
+    term = struct.pack("<I", 0xD65F03C0) + b"\x1f\x20\x03\xd5" * 3
+    prefix = _make_arm64_alu_padding(4096, 20261215) + term
+    tail = _make_arm64_alu_padding(4096, 20261215 ^ 0x5A5A)
+
+    def _pack_at_va(rodata_base_va: int) -> tuple[bytes, dict[str, int]]:
+        buf = bytearray()
+        rel_offs: dict[str, int] = {}
+        for t in LIT_TARGETS:
+            tcfg = payload["abi_banks"]["arm64-v8a"][t]
+            sigs = [s for s in tcfg["signatures"] if s["isa_mode"] == "arm64"]
+            if not sigs:
+                continue
+            rel_offs[t] = len(prefix) + len(buf)
+            sig = _pick_standalone_sig(sigs)
+            func_b = _sig_to_func_bytes(sig, "arm64-v8a")
+            if sig.get("require_xref") and ro_anchor_offs:
+                anchors = tcfg.get("string_anchors") or []
+                anc_rel = next((ro_anchor_offs[a] for a in anchors if a in ro_anchor_offs), None)
+                if anc_rel is not None:
+                    tgt_va = rodata_base_va + anc_rel
+                    body_no_ret = func_b[:-4]
+                    adrp_va = text_va + len(prefix) + len(buf) + len(body_no_ret)
+                    page_delta = (tgt_va >> 12) - (adrp_va >> 12)
+                    adrp_w = (
+                        0x90000009
+                        | ((page_delta & 3) << 29)
+                        | (((page_delta >> 2) & 0x7FFFF) << 5)
+                    )
+                    add_w = 0x91000129 | ((tgt_va & 0xFFF) << 10)
+                    func_b = body_no_ret + struct.pack("<III", adrp_w, add_w, 0xD65F03C0)
+            buf.extend(func_b)
+        for rel_off in rel_offs.values():
+            disp = rel_off - (len(prefix) + len(buf))
+            buf.extend(struct.pack("<I", 0x94000000 | ((disp // 4) & 0x3FFFFFF)))
+        return bytes(buf), rel_offs
+
+    probe_blk, _ = _pack_at_va(0x200000)
+    code_len = len(prefix) + len(probe_blk) + len(tail)
+    ro_off = (((text_off + code_len) + 0x3FFF) // 0x4000) * 0x4000 + 0x1240
+    ro_va = ro_off + 0x4000
+    assert ro_va % 0x4000 == ro_off % 0x4000 == 0x1240
+    blk, rel_offs = _pack_at_va(ro_va)
+    code = prefix + blk + tail
+
+    raw = bytearray(ro_off + len(ro_anchor_buf))
+    raw[:16] = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    struct.pack_into("<HHIQQQIHHHHHH", raw, 16, 3, 183, 1, text_va, 64, 0, 0, 64, 56, 2, 64, 0, 0)
+    struct.pack_into("<IIQQQQQQ", raw, 64, 1, 5, text_off, text_va, text_va, len(code), len(code), 0x4000)
+    struct.pack_into("<IIQQQQQQ", raw, 120, 1, 4, ro_off, ro_va, ro_va, len(ro_anchor_buf), len(ro_anchor_buf), 0x4000)
+    raw[text_off : text_off + len(code)] = code
+    raw[ro_off : ro_off + len(ro_anchor_buf)] = ro_anchor_buf
+
+    locator = plugin_mod.load_verified_locator()
+    res = locator.locate_in_elf_bytes(bytes(raw))
+    assert res["status"] == "ok" and res["abi"] == "arm64-v8a"
+    for target, rel_off in rel_offs.items():
+        entry = res["results"][target]
+        assert entry["status"] == "verified_candidate", f"{target} failed on 16KB ELF: {entry}"
+        assert entry["insn_file_offset"] == text_off + rel_off
+        assert entry["uprobe_register_offset"] == text_off + rel_off
+        assert entry["elf_va"] == text_va + rel_off
+        assert entry["elf_va"] - entry["uprobe_register_offset"] == 0x4000
+
+    # Broken p_align=0x4000 congruence (text_va=0x5000 vs text_off=0x1240) must fail closed
+    broken = bytearray(raw)
+    struct.pack_into("<IIQQQQQQ", broken, 64, 1, 5, text_off, 0x5000, 0x5000, len(code), len(code), 0x4000)
+    bad_res = locator.locate_in_elf_bytes(bytes(broken))
+    assert bad_res["status"] == "invalid" and bad_res["reason"] == "invalid_pt_load_alignment"
