@@ -76,6 +76,8 @@ _SCAN_CHUNK_BYTES = 4 * 1024 * 1024  # 单块 4MB（解码 + 正则的工作集�
 _SCAN_OVERLAP_BYTES = 8 * 1024
 # 触发分块的文件阈值：<= 此值直接整文件扫（小文件行为/性能与改前完全一致）。
 _CHUNK_THRESHOLD_BYTES = _SCAN_CHUNK_BYTES
+_CHUNK_EXTEND_MAX_BYTES = 64 * 1024
+_CHUNK_HARD_DELIMS = frozenset((0x20, 0x09, 0x0A, 0x0D, 0x22, 0x27, 0x2C, 0x3B, 0x3C, 0x3E))
 
 # native .so 内可见 ASCII 字符串的最小长度（短串多为噪音）。
 _MIN_NATIVE_RUN = 6
@@ -709,14 +711,19 @@ class EndpointsAnalyzer(BaseAnalyzer):
             start = 0
             prev_overlap_chars = 0
             while start < n:
-                end = min(n, start + _SCAN_CHUNK_BYTES)
+                raw_end = min(n, start + _SCAN_CHUNK_BYTES)
+                end, hit_delim = self._extend_to_delim_byte(view, raw_end)
                 is_final = end >= n
                 text = decode(bytes(view[start:end]))
-                next_start = n if is_final else min(end, start + step)
-                if next_start <= start:
+                if is_final:
+                    next_start = n
+                elif hit_delim:
                     next_start = end
+                else:
+                    next_start = min(end, start + step)
+                    if next_start <= start:
+                        next_start = end
                 exact_chars = len(text) == end - start
-                defer_after = (next_start - start) if (not is_final and exact_chars and next_start < end) else None
                 if text:
                     try:
                         self._scan_text(
@@ -724,11 +731,15 @@ class EndpointsAnalyzer(BaseAnalyzer):
                             provenance=provenance,
                             offset_unit="byte" if locator_enabled else None, base_offset=start,
                             min_match_end=prev_overlap_chars if exact_chars else 0,
-                            defer_end_after=defer_after,
+                            has_more_chunks=not is_final,
                         )
                     except Exception:
                         logger.exception("[%s] 分块扫描失败，跳过该块：%s", self.name, location)
-                prev_overlap_chars = (end - next_start) if (not is_final and exact_chars and next_start < end) else 0
+                prev_overlap_chars = (
+                    (end - next_start)
+                    if (not is_final and not hit_delim and exact_chars and next_start < end)
+                    else 0
+                )
                 start = next_start
         finally:
             view.release()
@@ -819,7 +830,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
         offset_unit: str | None = None,
         base_offset: int = 0,
         min_match_end: int = 0,
-        defer_end_after: int | None = None,
+        has_more_chunks: bool = False,
     ) -> None:
         """在一段文本里抽 URL / 域名 / IP，命中加入 collector。
 
@@ -857,7 +868,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
         consumed: list[tuple[int, int]] = []
         if has_scheme:
             for m in _URL_RE.finditer(text):
-                if defer_end_after is not None and m.end() == len(text) and m.start() >= defer_end_after:
+                if has_more_chunks and m.end() == len(text):
                     consumed.append((m.start(), len(text)))
                     continue
                 if m.end() < min_match_end:
@@ -923,7 +934,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
         for m in _IPV4_RE.finditer(text):
             if _pos_in_consumed(consumed, m.start()):
                 continue
-            if defer_end_after is not None and m.end() == len(text) and m.start() >= defer_end_after:
+            if has_more_chunks and m.end() == len(text):
                 continue
             if m.end() < min_match_end:
                 continue
@@ -949,7 +960,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
         for m in _DOMAIN_RE.finditer(text):
             if _pos_in_consumed(consumed, m.start()):
                 continue
-            if defer_end_after is not None and m.end() == len(text) and m.start() >= defer_end_after:
+            if has_more_chunks and m.end() == len(text):
                 continue
             if m.end() < min_match_end:
                 continue
@@ -1065,6 +1076,41 @@ class EndpointsAnalyzer(BaseAnalyzer):
         return None
 
     @staticmethod
+    def _extend_to_delim_byte(view: memoryview, end: int) -> tuple[int, bool]:
+        total = len(view)
+        if end >= total:
+            return total, True
+        if end > 0 and view[end - 1] in _CHUNK_HARD_DELIMS:
+            return end, True
+        limit = min(total, end + _CHUNK_EXTEND_MAX_BYTES)
+        for cursor in range(end, limit):
+            if view[cursor] in _CHUNK_HARD_DELIMS:
+                return cursor + 1, True
+        return end, False
+
+    @staticmethod
+    def _extend_to_delim_utf(
+        view: memoryview,
+        body_start: int,
+        end: int,
+        width: int,
+        byteorder: Literal["little", "big"],
+    ) -> tuple[int, bool]:
+        total = len(view)
+        if end >= total:
+            return total, True
+        if end >= body_start + width:
+            prev_unit = int.from_bytes(view[end - width : end], byteorder)
+            if prev_unit in _CHUNK_HARD_DELIMS:
+                return end, True
+        max_ext = (_CHUNK_EXTEND_MAX_BYTES // width) * width
+        limit = min(total, end + max_ext)
+        for cursor in range(end, limit - width + 1, width):
+            if int.from_bytes(view[cursor : cursor + width], byteorder) in _CHUNK_HARD_DELIMS:
+                return cursor + width, True
+        return end, False
+
+    @staticmethod
     def _align_utf_offset(
         view: memoryview,
         body_start: int,
@@ -1124,12 +1170,13 @@ class EndpointsAnalyzer(BaseAnalyzer):
             char_offset = 0
             prev_overlap_chars = 0
             while pos < total_len:
-                end = self._align_utf_offset(view, width, pos + chunk_bytes, width, byteorder)
-                if end <= pos:
-                    end = min(total_len, pos + width * 2)
+                raw_end = self._align_utf_offset(view, width, pos + chunk_bytes, width, byteorder)
+                if raw_end <= pos:
+                    raw_end = min(total_len, pos + width * 2)
+                end, hit_delim = self._extend_to_delim_utf(view, width, raw_end, width, byteorder)
                 is_final = end >= total_len
-                if is_final:
-                    next_pos = total_len
+                if is_final or hit_delim:
+                    next_pos = total_len if is_final else end
                     try:
                         text = bytes(view[pos:end]).decode(encoding, errors="strict")
                     except UnicodeDecodeError:
@@ -1137,7 +1184,6 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         return False
                     prefix_chars = len(text)
                     overlap_chars = 0
-                    defer_after: int | None = None
                 else:
                     next_pos = self._align_utf_offset(view, width, pos + step_bytes, width, byteorder)
                     if next_pos <= pos:
@@ -1155,14 +1201,13 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     text = prefix_text + overlap_text
                     prefix_chars = len(prefix_text)
                     overlap_chars = len(overlap_text)
-                    defer_after = prefix_chars if overlap_chars > 0 else None
                 if text:
                     try:
                         self._scan_text(
                             text, "resource", location, collector, rules, bulk_len=0,
                             provenance=prov, offset_unit=unit, base_offset=char_offset,
                             min_match_end=prev_overlap_chars,
-                            defer_end_after=defer_after,
+                            has_more_chunks=not is_final,
                         )
                     except Exception:
                         logger.exception("[%s] 分块扫描失败，跳过该块：%s", self.name, location)

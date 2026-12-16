@@ -244,6 +244,7 @@ class SnapshotContext:
             "_lazy_cache_bytes",
             "_lazy_stat_sig",
             "_last_session_cleanup_diagnostic",
+            "_file_set",
         ):
             state.pop(transient, None)
         return state
@@ -337,17 +338,22 @@ class SnapshotContext:
         )
 
     def _is_non_android(self) -> bool:
-        raw = self.platform
+        raw = getattr(self, "platform", "android")
         norm = (raw.strip().lower() if isinstance(raw, str) else "") or "android"
         return norm != "android"
 
     def _lazy_read(self, path: str) -> bytes | None:
         if self._is_non_android():
             existing = self.file_read_ledger.failure_for(path)
+            file_set = getattr(self, "_file_set", None)
+            if file_set is None:
+                file_set = frozenset(getattr(self, "_file_list", ()) or ())
+                self._file_set = file_set
+            declared = getattr(self, "declared_sizes", None)
             if (
                 existing is not None
-                or path in self._file_list
-                or (self.declared_sizes is not None and path in self.declared_sizes)
+                or path in file_set
+                or (declared is not None and path in declared)
             ):
                 self.file_read_ledger.record_failure(path, existing or "unavailable_context")
             return None

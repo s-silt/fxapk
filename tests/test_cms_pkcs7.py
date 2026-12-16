@@ -350,7 +350,7 @@ def test_stdlib_x509_fields() -> None:
     assert info.schemes == ["v1"]
     assert detail.is_self_issued is True
     assert detail.serial_number == "1234"
-    assert detail.sha1 == hashlib.sha1(cert).hexdigest()
+    assert detail.sha256 == hashlib.sha256(cert).hexdigest()
 
 
 def test_stdlib_x509_utctime_century_bmpstring_and_escaping() -> None:

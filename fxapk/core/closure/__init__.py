@@ -241,16 +241,20 @@ def _preserve_confirmed_gaps(previous: dict, fresh: dict, meta: dict) -> dict:
         old_vis = old_info.get("visibility")
         old_seen_raw = old_info.get("inputs_seen")
         new_seen_raw = new_info.get("inputs_seen")
+        raw_plat = meta.get("platform")
+        plat_missing_or_blank = not isinstance(raw_plat, str) or not raw_plat.strip()
         platform_unknown_upgraded = (
             old_vis == _visibility.VIS_UNKNOWN
             and new_info.get("visibility") == _visibility.VIS_COMPLETE
             and isinstance(old_seen_raw, list)
-            and isinstance(new_seen_raw, list)
-            and "platform" in ({str(key) for key in old_seen_raw} - {str(key) for key in new_seen_raw})
+            and "platform" in {str(key) for key in old_seen_raw}
+            and plat_missing_or_blank
         )
         if old_vis not in _visibility.INSUFFICIENT and not platform_unknown_upgraded:
             continue
-        if isinstance(old_seen_raw, list) and isinstance(new_seen_raw, list):
+        if platform_unknown_upgraded:
+            should_restore = True
+        elif isinstance(old_seen_raw, list) and isinstance(new_seen_raw, list):
             old_seen = {str(key) for key in old_seen_raw}
             current_seen = {str(key) for key in new_seen_raw}
             should_restore = bool(old_seen - current_seen)

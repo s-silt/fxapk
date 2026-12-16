@@ -98,7 +98,6 @@ _CRYPTO_UNAVAILABLE = _Sentinel.CRYPTO_UNAVAILABLE
 @dataclass(frozen=True)
 class ParsedCertDetail:
     sha256: str
-    sha1: str
     serial_number: str
     subject: str
     issuer: str
@@ -451,6 +450,10 @@ def _check_tbs_trailers(
             kids = _children(buf, field[2], field[3], depth, max_items=1, budget=budget)
             if len(kids) != 1 or kids[0][0] != _TAG_SEQUENCE:
                 raise DerError("x509_bad_extensions")
+            if kids[0][2] < kids[0][3]:
+                _validate_der_subtree(
+                    buf, kids[0][2], kids[0][3], depth + 2, budget=budget, allow_ber=False
+                )
 
 
 def _build(
@@ -465,7 +468,7 @@ def _build(
         schemes=[scheme] if scheme else [],
     )
     detail = ParsedCertDetail(
-        sha256=sha256, sha1=hashlib.sha1(cert_der).hexdigest(), serial_number=format(serial, "x"),
+        sha256=sha256, serial_number=format(serial, "x"),
         subject=subject, issuer=issuer, not_before=not_before, not_after=not_after,
         is_self_issued=bool(subject and subject == issuer), der_len=len(cert_der),
     )
@@ -616,6 +619,10 @@ def _parse_encap(
         )
         return oid, b"".join(chunks)
     if tag == _TAG_SEQUENCE:  # e.g. Authenticode SpcIndirectDataContent: full TLV.
+        if v_start < v_end:
+            _validate_der_subtree(
+                buf, v_start, v_end, depth + 2, budget=budget, allow_ber=allow_ber
+            )
         return oid, bytes(buf[tlv_start:nxt])
     raise DerError("cms_bad_econtent")
 

@@ -413,10 +413,10 @@ def test_worker_init_and_analyze_resolve_run_and_error(
 
 def _eligible_for(ctx: object) -> list[tuple]:
     """复刻 pipeline.run 的 requires 门控，返回 [(name, analyzer)]（android 上几乎全部分析器）。"""
-    from fxapk.core.registry import detect_capabilities, discover_analyzers
+    from fxapk.core.registry import detect_capabilities, discover_analyzers, platform_capabilities
 
     caps = detect_capabilities(online=False)
-    caps.add("apk")
+    caps.update(platform_capabilities(getattr(ctx, "platform", "android")))
     out: list[tuple] = []
     for a in discover_analyzers():
         name = getattr(a, "name", "") or a.__class__.__name__

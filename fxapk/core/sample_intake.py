@@ -78,6 +78,7 @@ _IPA_WEAK = re.compile(r"^Payload/[^/]+\.app/[^/]+$")
 _XML_ENTITY = re.compile(rb"<!ENTITY\b", re.IGNORECASE)
 _LEADING_WS = re.compile(rb"[ \t\r\n]*")
 _XML_PREFIXES = {b"<?xml", b"<!DOC", b"<plis"}
+_MAX_XML_COMMENTS = 32
 _WINDOWS_SUFFIXES = (
     ".exe", ".dll", ".msi", ".asar", ".ps1", ".bat", ".cmd", ".vbs", ".url", ".lnk", ".config",
 )
@@ -201,6 +202,25 @@ def _read_exact(fd: int, size: int) -> bytes:
     return b"".join(chunks)
 
 
+def _skip_xml_trivia(raw: bytes, start: int) -> int:
+    """Skip ASCII whitespace and up to 32 XML comments; return -1 on unclosed comment."""
+    pos = start
+    comments = 0
+    while True:
+        ws = _LEADING_WS.match(raw, pos)
+        if ws is not None:
+            pos = ws.end()
+        if not raw.startswith(b"<!--", pos):
+            return pos
+        comments += 1
+        if comments > _MAX_XML_COMMENTS:
+            return -1
+        close = raw.find(b"-->", pos + 4)
+        if close < 0:
+            return -1
+        pos = close + 3
+
+
 def _profile_dict(raw: bytes) -> dict[str, Any] | None:
     """Parse a binary or ASCII/UTF-8 XML plist dict; entity declarations are refused."""
     is_binary = raw.startswith(b"bplist00")
@@ -210,9 +230,8 @@ def _profile_dict(raw: bytes) -> dict[str, Any] | None:
             logger.debug("Intake plist rejected: UTF-16 encoding")
             return None
         start = 3 if raw.startswith(b"\xef\xbb\xbf") else 0
-        ws = _LEADING_WS.match(raw, start)
-        begin = ws.end() if ws is not None else start
-        if raw[begin:begin + 5] not in _XML_PREFIXES:
+        begin = _skip_xml_trivia(raw, start)
+        if begin < 0 or raw[begin:begin + 5] not in _XML_PREFIXES:
             return None
         if _XML_ENTITY.search(raw) is not None:
             logger.debug("Intake plist rejected: XML entity declaration")
@@ -513,7 +532,11 @@ def _classify_zip(path: Path, entries: list[tuple[str, int]]) -> SampleKind:
 def _is_profile(fd: int, hdr: bytes, file_size: int) -> bool:
     is_bplist = hdr[:8] == b"bplist00"
     xml_hdr = hdr[3:] if hdr.startswith(b"\xef\xbb\xbf") else hdr
-    is_xml = xml_hdr.lstrip()[:5] in _XML_PREFIXES
+    xml_start = _skip_xml_trivia(xml_hdr, 0)
+    is_xml = (
+        (xml_start >= 0 and xml_hdr[xml_start:xml_start + 5] in _XML_PREFIXES)
+        or (xml_hdr.lstrip().startswith(b"<!--") and file_size > len(hdr))
+    )
     is_cms = hdr[:1] == b"\x30" and _PKCS7_SIGNED_OID in hdr[:64]
     if not (is_bplist or is_xml or is_cms) or file_size > MAX_PROFILE_BYTES:
         return False

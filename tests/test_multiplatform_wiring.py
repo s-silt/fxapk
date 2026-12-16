@@ -688,3 +688,96 @@ def test_pr1_r4_chunk_boundary_visibility_cms_bom_and_prologue(
         b"</dict></plist>"
     )
     assert sample_intake.detect_sample_kind(long_mc) == sample_intake.KIND_IOS_PROFILE
+
+
+def test_pr1_r5_and_ci_regressions(tmp_path: Path, monkeypatch) -> None:
+    from fxapk.analyzers import endpoints as ep_mod
+    from fxapk.core import closure, cms_pkcs7, sample_intake, visibility
+    from fxapk.core.file_read import FileReadLedger
+    from fxapk.core.models import AnalysisConfig, ComponentSet
+    from fxapk.core.snapshot import SnapshotContext
+
+    # 1. SnapshotContext.__new__ without platform defaults to android; non-Android uses O(1) _file_set.
+    bare = SnapshotContext.__new__(SnapshotContext)
+    assert bare._is_non_android() is False
+    bare_win = SnapshotContext.__new__(SnapshotContext)
+    bare_win.platform = "windows"
+    bare_win._files = {}
+    bare_win._file_list = ["a.bin"]
+    bare_win.file_read_ledger = FileReadLedger()
+    assert bare_win.read_file("a.bin") is None
+    assert bare_win.file_read_ledger.failure_for("a.bin") == "unavailable_context"
+
+    # 2. Replacing platform with None/blank on a saved Windows snapshot cannot upgrade to complete.
+    saved: dict[str, object] = {"platform": "windows", "package_name": "app.exe", "dex_scanned": True}
+    closure.refresh_visibility_snapshot(saved)
+    for blank in (None, "", "   "):
+        mutated = dict(saved)
+        mutated["platform"] = blank
+        closure.refresh_visibility_snapshot(mutated)
+        vis = mutated["visibility"]
+        assert isinstance(vis, dict)
+        assert vis["sources"]["manifest"]["visibility"] == visibility.VIS_UNKNOWN
+        assert vis["sources"]["dex"]["visibility"] == visibility.VIS_UNKNOWN
+        assert "no_sms_interception" in vis["blocked_claims"]
+
+    # 3. Long UTF-16LE URL (> overlap) crossing chunk boundary is preserved intact via delimiter extension.
+    monkeypatch.setattr(ep_mod, "_CHUNK_THRESHOLD_BYTES", 256)
+    monkeypatch.setattr(ep_mod, "_SCAN_CHUNK_BYTES", 256)
+    monkeypatch.setattr(ep_mod, "_SCAN_OVERLAP_BYTES", 64)
+    long_url = "https://long.synthetic.test/" + ("p" * 4300)
+    u16 = (" " * 40) + long_url + " end"
+    ctx = SnapshotContext(
+        package_name="demo",
+        manifest_xml="",
+        platform="windows",
+        config=AnalysisConfig(online=False),
+        apk_path="",
+        extra_dex_paths=[],
+        jadx_cache_root=None,
+        jadx_baseline_index=None,
+        permissions=[],
+        components=ComponentSet(),
+        dex_strings=(),
+        file_list=["long.ps1"],
+        native_libs=[],
+        certificates=[],
+        files={"long.ps1": b"\xff\xfe" + u16.encode("utf-16-le")},
+        dex_available=False,
+    )
+    res = ep_mod.EndpointsAnalyzer().analyze(ctx)
+    assert {ep.value for ep in res.endpoints} == {long_url, "long.synthetic.test"}
+
+    # 4. Malformed SpcIndirectDataContent SEQUENCE eContent and X.509 extension TLV are rejected.
+    bad_econtent = b"\x02\x01\x01\x31\x00\x30\x0a\x06\x01\x2a\xa0\x05\x30\x03\x02\x05\x00"
+    assert not cms_pkcs7.parse_cms_signed_data(
+        b"\x30" + bytes([len(bad_econtent)]) + bad_econtent, scheme="authenticode"
+    ).ok
+
+    def _tlv(tag: int, body: bytes) -> bytes:
+        n = len(body)
+        if n < 128:
+            return bytes([tag, n]) + body
+        ln = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        return bytes([tag, 0x80 | len(ln)]) + ln + body
+
+    alg = _tlv(0x30, _tlv(0x06, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b"))
+    name = _tlv(0x30, _tlv(0x31, _tlv(0x30, _tlv(0x06, b"\x55\x04\x03") + _tlv(0x0C, b"demo"))))
+    validity = _tlv(0x30, _tlv(0x17, b"260101000000Z") + _tlv(0x17, b"270101000000Z"))
+    spki = _tlv(0x30, alg + _tlv(0x03, b"\x00\x01\x02"))
+    bad_ext = _tlv(0xA3, _tlv(0x30, b"\x30\x09\x06\x01"))
+    tbs = _tlv(
+        0x30,
+        _tlv(0xA0, _tlv(0x02, b"\x02")) + _tlv(0x02, b"\x01") + alg + name + validity + name + spki + bad_ext,
+    )
+    assert cms_pkcs7.parse_x509_der_stdlib(_tlv(0x30, tbs + alg + _tlv(0x03, b"\x00\x05")), scheme="cms") is None
+
+    # 5. Leading-comment unsigned XML .mobileconfig (without <?xml) routes to ios_profile.
+    cmt_mc = tmp_path / "comment_first.mobileconfig"
+    cmt_mc.write_bytes(
+        b"<!-- managed profile -->\n<plist version=\"1.0\"><dict>"
+        b"<key>PayloadType</key><string>Configuration</string>"
+        b"<key>PayloadUUID</key><string>00000000-0000-0000-0000-000000000004</string>"
+        b"</dict></plist>"
+    )
+    assert sample_intake.detect_sample_kind(cmt_mc) == sample_intake.KIND_IOS_PROFILE
