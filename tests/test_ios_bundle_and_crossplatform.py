@@ -1639,7 +1639,7 @@ def test_pr2_codex_r8_regressions(tmp_path: Path) -> None:
         )
     bp_ctx = load_ios_sample(bad_bp_ipa, AnalysisConfig(online=False), "ios_ipa")
     bp_rc = RemoteConfigAnalyzer().analyze(bp_ctx)
-    assert not any("raw.githubusercontent.com" in ld.value for ld in bp_rc.leads)
+    assert bp_rc.leads == []
     assert bp_rc.meta.get("remote_config_read_failed", 0) >= 1
     bp_api = ApiSurfaceAnalyzer().analyze(bp_ctx)
     assert not any(e["path"] == "/api/v1/user/leak" for e in bp_api.meta["api_surface"]["endpoints"])
@@ -1660,7 +1660,8 @@ def test_pr2_codex_r8_regressions(tmp_path: Path) -> None:
         ],
     }))
     r8_rep = pipeline.run(load_ios_sample(mc_r8, AnalysisConfig(online=False), "ios_profile"), AnalysisConfig(online=False))
-    assert not any("bad.example.com" in ld.value for ld in r8_rep.leads)  # leak-scan: allow 同上 RFC2606 断言
+    assert all(ld.value not in {"bad.example.com", "https://bad.example.com:99999/admin/login"} for ld in r8_rep.leads)  # leak-scan: allow 同上 RFC2606 断言
+    assert all(ld.category != LeadCategory.ADMIN_PANEL for ld in r8_rep.leads)
     assert not any("999.999.999.999" in e.value for e in r8_rep.endpoints)
     inv_leads = [ld for ld in r8_rep.leads if "demo.invalid" in ld.value]
     assert inv_leads and all(ld.advice == "待核" for ld in inv_leads)

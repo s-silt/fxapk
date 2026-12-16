@@ -1123,13 +1123,18 @@ def _run_aot_static_fallback(
     }
     if target_platform == "ios":
         candidates = extract_ios_macho_aot_candidates(libapp_raw)
+
+        def _cand_int(key: str) -> int:
+            raw_v = candidates.get(key)
+            return raw_v if isinstance(raw_v, int) and not isinstance(raw_v, bool) else 0
+
         coverage: dict[str, Any] = {
             "status": str(candidates.get("status", "unavailable")),
             "reason": str(candidates.get("reason", "unavailable")),
             "canonical_strings": 0,
-            "heuristic_runs": int(candidates.get("heuristic_runs", 0) or 0) if isinstance(candidates.get("heuristic_runs"), int) else 0,
-            "utf16le_objects": int(candidates.get("utf16le_objects", 0) or 0) if isinstance(candidates.get("utf16le_objects"), int) else 0,
-            "basic_han_objects": int(candidates.get("basic_han_objects", 0) or 0) if isinstance(candidates.get("basic_han_objects"), int) else 0,
+            "heuristic_runs": _cand_int("heuristic_runs"),
+            "utf16le_objects": _cand_int("utf16le_objects"),
+            "basic_han_objects": _cand_int("basic_han_objects"),
             "scan_truncated": bool(candidates.get("scan_truncated")),
         }
     else:
