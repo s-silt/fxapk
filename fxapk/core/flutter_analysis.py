@@ -21,6 +21,50 @@ _MAX_BUSINESS_TERMS = 128
 _ADMITTED_PARTIAL_MODES = frozenset({"aot_static_only"})
 _ADMITTED_PARTIAL_OUTER_REASON = "toolchain_not_configured_aot_static_fallback"
 _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
+_IOS_APP_FRAMEWORK_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/App\.framework/App\Z")
+_IOS_FLUTTER_ENGINE_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/Flutter\.framework/Flutter\Z")
+
+
+def _select_ios_flutter_app_member(ctx: Any) -> str | None:
+    """Select the single paired ``Payload/<App>.app/Frameworks/App.framework/App`` from ``ctx``."""
+    files_list = [p for p in ctx.list_files() if isinstance(p, str)]
+    files_set = set(files_list)
+    suffix = "Frameworks/App.framework/App"
+    engine_suffix = "Frameworks/Flutter.framework/Flutter"
+    read_fn = getattr(ctx, "read_file", None)
+    if callable(read_fn):
+        import json as _json
+
+        blob = read_fn(".fxapk-internal/ios_bundle.json")
+        if isinstance(blob, (bytes, bytearray)) and blob:
+            try:
+                parsed = _json.loads(bytes(blob).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError, TypeError) as exc:
+                logger.debug("Failed to read iOS bundle index for Flutter member binding (%s)", type(exc).__name__)
+                parsed = None
+            if isinstance(parsed, dict):
+                app_root = parsed.get("app_root")
+                if isinstance(app_root, str) and app_root:
+                    cand_app = app_root + suffix
+                    cand_eng = app_root + engine_suffix
+                    if (
+                        _IOS_APP_FRAMEWORK_RE.fullmatch(cand_app) is not None
+                        and cand_app in files_set
+                        and cand_eng in files_set
+                    ):
+                        return cand_app
+    for app_m in sorted(p for p in files_set if _IOS_APP_FRAMEWORK_RE.fullmatch(p) is not None):
+        if (app_m[: -len(suffix)] + engine_suffix) in files_set:
+            return app_m
+    return None
+
+
+def _is_allowed_flutter_member(member: object, platform: str) -> bool:
+    if not isinstance(member, str):
+        return False
+    if platform == "ios":
+        return _IOS_APP_FRAMEWORK_RE.fullmatch(member) is not None
+    return member == _LIBAPP_ARM64
 _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ASCII_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _VALID_TLD_RE = re.compile(r"^(?:[a-z]{2,63}|xn--[a-z0-9]{1,59})$")
@@ -196,6 +240,8 @@ def _validate_static_endpoints(
     expected_apk_sha256: str,
     expected_libapp_sha256: str | None,
     require_partial_fallback_provenance: bool,
+    platform: str = "android",
+    expected_member: str | None = None,
 ) -> bool:
     """Validate Flutter stage endpoints remain non-direct static evidence with unique coordinates."""
     seen_locations: set[tuple[str, str]] = set()
@@ -215,6 +261,10 @@ def _validate_static_endpoints(
                 return False
             if prov.get("runtime_observed") is True:
                 return False
+            if expected_member is not None and not require_partial_fallback_provenance:
+                raw_loc = ev.locator
+                if isinstance(raw_loc, dict) and "member" in raw_loc and raw_loc.get("member") != expected_member:
+                    return False
             if require_partial_fallback_provenance:
                 src_norm = ev.source.strip().casefold()
                 if src_norm != "derived-native":
@@ -225,7 +275,8 @@ def _validate_static_endpoints(
                     return False
                 if prov.get("runtime_observed") is not False:
                     return False
-                if prov.get("mode") != "aot_static_only" or prov.get("basis") != "derived_static":
+                expected_basis = "heuristic_static" if platform == "ios" else "derived_static"
+                if prov.get("mode") != "aot_static_only" or prov.get("basis") != expected_basis:
                     return False
                 if prov.get("apk_sha256") != expected_apk_sha256:
                     return False
@@ -234,8 +285,16 @@ def _validate_static_endpoints(
                 loc = ev.locator
                 if not isinstance(loc, dict) or not loc:
                     return False
-                if loc.get("member") != _LIBAPP_ARM64:
+                if not _is_allowed_flutter_member(loc.get("member"), platform):
                     return False
+                if expected_member is not None:
+                    if loc.get("member") != expected_member:
+                        return False
+                    if not (
+                        ev.location == expected_member
+                        or ev.location.startswith((f"{expected_member}@", f"{expected_member}:", f"{expected_member}#"))
+                    ):
+                        return False
                 if type(loc.get("string_index")) is not int or loc["string_index"] < 0:
                     return False
                 if type(loc.get("elf_offset")) is not int or loc["elf_offset"] < 0:
@@ -274,7 +333,9 @@ def _is_contradictory_ok_metadata(metadata: dict[str, Any]) -> bool:
     return False
 
 
-def _validated_partial_libapp_sha256(metadata: dict[str, Any]) -> str | None:
+def _validated_partial_libapp_sha256(
+    metadata: dict[str, Any], *, platform: str = "android", expected_member: str | None = None
+) -> str | None:
     """Restrict auto-mode partial admission strictly to consistent outer+nested fallback contracts."""
     if metadata.get("schema_version") != "fxapk-flutter/1":
         return None
@@ -285,16 +346,19 @@ def _validated_partial_libapp_sha256(metadata: dict[str, Any]) -> str | None:
     if metadata.get("reason") != _ADMITTED_PARTIAL_OUTER_REASON:
         return None
     aot_static = metadata.get("aot_static")
+    expected_reason = "ios_isolate_heuristic_scan" if platform == "ios" else "canonical_isolate_only"
     if (
         not isinstance(aot_static, dict)
         or aot_static.get("available") is not True
         or aot_static.get("status") != "partial"
-        or aot_static.get("reason") != "canonical_isolate_only"
+        or aot_static.get("reason") != expected_reason
     ):
         return None
     source = metadata.get("source")
     libapp = source.get("libapp") if isinstance(source, dict) else None
-    if not isinstance(libapp, dict) or libapp.get("member") != _LIBAPP_ARM64:
+    if not isinstance(libapp, dict) or not _is_allowed_flutter_member(libapp.get("member"), platform):
+        return None
+    if expected_member is not None and libapp.get("member") != expected_member:
         return None
     libapp_sha = libapp.get("sha256")
     if not isinstance(libapp_sha, str) or not _HEX64_RE.fullmatch(libapp_sha):
@@ -306,17 +370,31 @@ def run_flutter_stage(state: Any) -> None:
     mode = state.config.flutter
     if mode not in {"auto", "off", "required"}:
         raise ValueError("invalid_flutter_mode")
-    if state.platform != "android":
+    if state.platform not in {"android", "ios"}:
         return
-    framework = state.meta.get("app_framework", {})
-    own = framework.get("own_code_libs", []) if isinstance(framework, dict) else []
-    identified = isinstance(framework, dict) and framework.get("identified") and (framework.get("name") == "flutter" or "libapp.so" in own)
+    ios_dir_unsupported = False
+    selected_ios_member: str | None = None
+    if state.platform == "ios":
+        apk_path_raw = getattr(state.ctx, "apk_path", "")
+        if not isinstance(apk_path_raw, str) or not apk_path_raw.strip():
+            if mode != "required":
+                return
+            identified = False
+            ios_dir_unsupported = True
+        else:
+            selected_ios_member = _select_ios_flutter_app_member(state.ctx)
+            identified = selected_ios_member is not None
+    else:
+        framework = state.meta.get("app_framework", {})
+        own = framework.get("own_code_libs", []) if isinstance(framework, dict) else []
+        identified = isinstance(framework, dict) and framework.get("identified") and (framework.get("name") == "flutter" or "libapp.so" in own)
     if not identified and mode != "required":
         return
     admitted_statuses = {"ok"} if mode == "required" else {"ok", "partial"}
     admitted = False
+    skip_reason = "disabled" if mode == "off" else ("ios_directory_unsupported" if ios_dir_unsupported else "not_flutter")
     metadata: dict[str, Any] = {"schema_version": "fxapk-flutter/1", "status": "skipped",
-                                "reason": "disabled" if mode == "off" else "not_flutter", "runtime_observed": False}
+                                "reason": skip_reason, "runtime_observed": False}
     if identified and mode != "off":
         plugins, statuses = discover_plugins(("flutter",))
         plugin = next((p for p in plugins if p.name == "flutter"), None)
@@ -329,9 +407,16 @@ def run_flutter_stage(state: Any) -> None:
                 metadata.update(status="unavailable", reason="snapshot_identity_missing")
             else:
                 try:
-                    result = plugin.run_static({"apk": state.ctx.apk_path, "out_dir": state.config.out_dir,
-                                                "toolchain": state.config.flutter_toolchain, "timeout": state.config.flutter_timeout,
-                                                "expected_apk_sha256": expected})
+                    req_payload: dict[str, Any] = {
+                        "apk": state.ctx.apk_path, "out_dir": state.config.out_dir,
+                        "toolchain": state.config.flutter_toolchain, "timeout": state.config.flutter_timeout,
+                        "expected_apk_sha256": expected,
+                    }
+                    if state.platform != "android":
+                        req_payload["platform"] = state.platform
+                    if selected_ios_member is not None:
+                        req_payload["expected_app_member"] = selected_ios_member
+                    result = plugin.run_static(req_payload)
                     metadata = result["metadata"]
                     endpoints = result["endpoints"]
                     if not isinstance(metadata, dict) or metadata.get("status") not in {"ok", "failed", "partial", "unavailable"}:
@@ -342,11 +427,26 @@ def run_flutter_stage(state: Any) -> None:
                         source = metadata.get("source")
                         is_partial = metadata["status"] == "partial"
                         partial_libapp_sha = (
-                            _validated_partial_libapp_sha256(metadata) if is_partial else None
+                            _validated_partial_libapp_sha256(
+                                metadata, platform=state.platform, expected_member=selected_ios_member
+                            )
+                            if is_partial
+                            else None
                         )
                         if not isinstance(source, dict) or source.get("apk_sha256") != expected:
                             metadata = {"schema_version": "fxapk-flutter/1", "status": "failed",
                                         "reason": "apk_identity_mismatch", "runtime_observed": False}
+                        elif (
+                            state.platform == "ios"
+                            and selected_ios_member is not None
+                            and isinstance(source.get("libapp"), dict)
+                            and source["libapp"].get("member") != selected_ios_member
+                        ):
+                            metadata = _strip_rejected_metadata(
+                                metadata,
+                                reason="flutter_member_mismatch",
+                                force_failed_status=True,
+                            )
                         elif metadata.get("admitted") is False or metadata.get("runtime_observed") is True:
                             metadata = _strip_rejected_metadata(
                                 metadata,
@@ -370,6 +470,8 @@ def run_flutter_stage(state: Any) -> None:
                             expected_apk_sha256=expected,
                             expected_libapp_sha256=partial_libapp_sha,
                             require_partial_fallback_provenance=is_partial,
+                            platform=state.platform,
+                            expected_member=selected_ios_member,
                         ):
                             metadata = _strip_rejected_metadata(
                                 metadata,
@@ -449,8 +551,19 @@ def run_flutter_stage(state: Any) -> None:
                                     if isinstance(raw_gaps, list)
                                     else []
                                 )
-                                if is_partial and "canonical_isolate_only" not in gaps:
-                                    gaps.append("canonical_isolate_only")
+                                partial_gap = (
+                                    "ios_isolate_heuristic_scan"
+                                    if state.platform == "ios"
+                                    else "canonical_isolate_only"
+                                )
+                                if is_partial and partial_gap not in gaps:
+                                    gaps.append(partial_gap)
+                                if (
+                                    aot_static is not None
+                                    and aot_static.get("scan_truncated")
+                                    and "ios_scan_budget_truncated" not in gaps
+                                ):
+                                    gaps.append("ios_scan_budget_truncated")
                                 if url_budget_truncated and "url_budget_truncated" not in gaps:
                                     gaps.append("url_budget_truncated")
                                 if term_budget_truncated and "business_term_budget_truncated" not in gaps:

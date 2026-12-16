@@ -242,7 +242,10 @@ def _preserve_confirmed_gaps(previous: dict, fresh: dict, meta: dict) -> dict:
         old_seen_raw = old_info.get("inputs_seen")
         new_seen_raw = new_info.get("inputs_seen")
         raw_plat = meta.get("platform")
-        plat_missing_or_blank = not isinstance(raw_plat, str) or not raw_plat.strip()
+        plat_missing_or_blank = (
+            not isinstance(raw_plat, str)
+            or raw_plat.strip().lower() not in {"android", "ios", "windows", "web"}
+        )
         platform_unknown_upgraded = (
             old_vis == _visibility.VIS_UNKNOWN
             and new_info.get("visibility") == _visibility.VIS_COMPLETE

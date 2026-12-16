@@ -60,6 +60,9 @@ _FORBIDDEN_URL_CHARS = frozenset("#|\\<>{}")
 _DISALLOWED_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
 
 _RN_BUNDLE = "assets/index.android.bundle"
+_IOS_RN_BUNDLE_RE = re.compile(
+    r"^payload/[^/]+\.app/.+\.(?:jsbundle|bundle)\Z"
+)
 _HBC_MAGIC = (0x1F1903C103BC1FC6).to_bytes(8, "little")
 _HBC_DELTA_MAGIC = (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -253,6 +256,8 @@ def _scan_stream_for_hermes_candidates(
     *,
     deadline: float,
     limit: int | None,
+    allowed_members: frozenset[str] | None = None,
+    platform: str | None = None,
 ) -> list[str]:
     expected_cd_offset, expected_count = _preflight_apk_directory(
         stream,
@@ -274,9 +279,20 @@ def _scan_stream_for_hermes_candidates(
         if info.is_dir():
             continue
         name = info.filename
+        if allowed_members is not None and name not in allowed_members:
+            continue
         low = name.lower()
         is_hbc = low.endswith(".hbc")
-        is_bundle = name == _RN_BUNDLE or (low.startswith("assets/") and low.endswith(".bundle"))
+        if platform == "ios":
+            is_bundle = _IOS_RN_BUNDLE_RE.match(low) is not None
+        elif platform == "android":
+            is_bundle = name == _RN_BUNDLE or (low.startswith("assets/") and low.endswith(".bundle"))
+        else:
+            is_bundle = (
+                name == _RN_BUNDLE
+                or (low.startswith("assets/") and low.endswith(".bundle"))
+                or (_IOS_RN_BUNDLE_RE.match(low) is not None)
+            )
         if not (is_hbc or is_bundle):
             continue
         if info.orig_filename != name or not _is_safe_member_name(name):
@@ -319,6 +335,8 @@ def probe_hermes_candidates(
     apk_path: Path,
     *,
     limit: int | None = MAX_HBC_MEMBERS,
+    allowed_members: frozenset[str] | None = None,
+    platform: str | None = None,
 ) -> tuple[list[str], str | None]:
     """Bounded CD preflight + 8-byte magic peek distinguishing clean 0 candidates from errors/budget gaps."""
     deadline = time.monotonic() + _PRECHECK_DEADLINE_SECONDS
@@ -331,7 +349,10 @@ def probe_hermes_candidates(
         if file_size > MAX_APK_BYTES:
             return [], "apk_size_limit_exceeded"
         with apk_path.open("rb") as stream:
-            return _scan_stream_for_hermes_candidates(stream, file_size, deadline=deadline, limit=limit), None
+            return _scan_stream_for_hermes_candidates(
+                stream, file_size, deadline=deadline, limit=limit,
+                allowed_members=allowed_members, platform=platform,
+            ), None
     except ArchiveError as exc:
         logger.debug("Hermes fast pre-check failed (%s)", exc.code)
         return [], exc.code
@@ -360,6 +381,8 @@ def scan_hermes_candidates_verified(
     apk_path: Path,
     *,
     expected_sha256: str,
+    allowed_members: frozenset[str] | None = None,
+    platform: str | None = None,
 ) -> tuple[list[str] | None, str | None]:
     """Read APK once on a single fd, verify SHA-256, and enumerate ALL Hermes candidate members."""
     if not _is_valid_sha256(expected_sha256):
@@ -397,7 +420,8 @@ def scan_hermes_candidates_verified(
         if hashlib.sha256(raw).hexdigest() != expected_sha256:
             return None, "sample_sha256_mismatch"
         return _scan_stream_for_hermes_candidates(
-            io.BytesIO(raw), len(raw), deadline=deadline, limit=None
+            io.BytesIO(raw), len(raw), deadline=deadline, limit=None,
+            allowed_members=allowed_members, platform=platform,
         ), None
     except (
         ArchiveError,
@@ -884,14 +908,24 @@ def run_hermes_stage(state: Any) -> None:
     mode = getattr(state.config, "hermes", "auto")
     if mode not in {"auto", "off", "required"}:
         raise ValueError("invalid_hermes_mode")
-    if state.platform != "android" or mode == "off":
+    if state.platform not in {"android", "ios"} or mode == "off":
         return
 
-    split_receipt = (getattr(state.ctx, "main_dex_report", None) or {}).get("split_bundle")
-    split_input = split_receipt is not None
+    main_dex_rep = getattr(state.ctx, "main_dex_report", None) or {}
+    split_receipt = main_dex_rep.get("split_bundle")
+    dir_receipt = main_dex_rep.get("directory_bundle")
+    split_input = split_receipt is not None or (
+        isinstance(dir_receipt, dict) and dir_receipt.get("input_kind") == "directory"
+    )
     apk_path_raw = getattr(state.ctx, "apk_path", "")
     has_apk = isinstance(apk_path_raw, str) and bool(apk_path_raw.strip())
     apk_path = Path(apk_path_raw) if has_apk else None
+
+    ios_allowed_members: frozenset[str] | None = None
+    if state.platform == "ios":
+        list_fn = getattr(state.ctx, "list_files", None)
+        raw_ctx_files: Any = list_fn() if callable(list_fn) else ()
+        ios_allowed_members = frozenset(p for p in raw_ctx_files if isinstance(p, str))
 
     inspector_kind = ""
     inspector: Callable[..., Any] | None = None
@@ -900,10 +934,38 @@ def run_hermes_stage(state: Any) -> None:
     if mode == "auto":
         if split_input or apk_path is None or apk_path.is_dir():
             return
+        if state.platform == "ios":
+            # Raw Mach-O and .mobileconfig/.mobileprovision are not ZIP/IPA archives.
+            from fxapk.core.bounded_io import has_unsafe_link_in_chain, is_symlink_or_reparse_stat
+            from fxapk.core.sample_intake import _OPEN_FLAGS, _same_file
+
+            try:
+                if has_unsafe_link_in_chain(apk_path):
+                    return
+                lst = os.lstat(apk_path)
+                if is_symlink_or_reparse_stat(lst) or not stat.S_ISREG(lst.st_mode):
+                    return
+                pfd = os.open(apk_path, _OPEN_FLAGS)
+                try:
+                    fst = os.fstat(pfd)
+                    if (
+                        not stat.S_ISREG(fst.st_mode)
+                        or is_symlink_or_reparse_stat(fst)
+                        or not _same_file(fst, lst)
+                        or os.read(pfd, 2) != b"PK"
+                    ):
+                        return
+                finally:
+                    os.close(pfd)
+            except OSError:
+                logger.debug("Hermes iOS ZIP precheck open failed")
+                return
         inspector_kind, inspector, plugin_err = _resolve_hermes_inspector()
         if inspector is None:
             return
-        detected_candidates, precheck_err = probe_hermes_candidates(apk_path, limit=1)
+        detected_candidates, precheck_err = probe_hermes_candidates(
+            apk_path, limit=1, allowed_members=ios_allowed_members, platform=state.platform,
+        )
         if precheck_err is not None:
             _record_stage_outcome(
                 state,
@@ -972,6 +1034,17 @@ def run_hermes_stage(state: Any) -> None:
 
     timeout = int(getattr(state.config, "hermes_timeout", DEFAULT_HERMES_TIMEOUT))
     if inspector_kind == "legacy":
+        if state.platform == "ios":
+            _record_stage_outcome(
+                state,
+                mode=mode,
+                metadata=_base_metadata(
+                    status="unavailable",
+                    reason="legacy_plugin_ios_unsupported",
+                    coverage_gaps=["legacy_plugin_ios_unsupported"],
+                ),
+            )
+            return
         from fxapk.commands.hermes_bridge import (
             _unsupported_rn_bytecode,
             run_offline_hermes_analysis,
@@ -989,7 +1062,8 @@ def run_hermes_stage(state: Any) -> None:
             and detected_candidates
         ):
             verified_cands, scan_err = scan_hermes_candidates_verified(
-                apk_path, expected_sha256=expected_sha256
+                apk_path, expected_sha256=expected_sha256,
+                allowed_members=ios_allowed_members, platform=state.platform,
             )
             if scan_err is not None:
                 _record_stage_outcome(
@@ -1072,6 +1146,41 @@ def run_hermes_stage(state: Any) -> None:
     urls = parsed["url_candidates"]
     features = parsed["feature_candidates"]
     versions = parsed["bytecode_versions"]
+
+    if ios_allowed_members is not None and status != "failed":
+        orig_members = set(members)
+        members = [m for m in members if m in ios_allowed_members]
+        member_results = [row for row in member_results if row["member"] in ios_allowed_members]
+        skipped_members = [m for m in skipped_members if m in ios_allowed_members]
+        urls = [row for row in urls if row["member"] in ios_allowed_members]
+        host_rows = [row for row in host_rows if row["member"] in ios_allowed_members]
+        if set(members) != orig_members:
+            hosts = sorted(
+                {str(row["host"]) for row in host_rows if row.get("host")}
+                | {str(row["host"]) for row in urls if row.get("host")}
+            )
+            features = []
+            versions = sorted({
+                int(row["bytecode_version"])
+                for row in member_results
+                if row.get("bytecode_version") is not None
+            })
+            member_count = len(members) + len(skipped_members)
+            if "hermes_unbound_members_excluded" not in coverage_gaps and len(coverage_gaps) < MAX_COVERAGE_GAPS:
+                coverage_gaps.append("hermes_unbound_members_excluded")
+        if not members and not member_results:
+            if mode == "auto":
+                return
+            _record_stage_outcome(
+                state,
+                mode=mode,
+                metadata=_base_metadata(
+                    status="skipped",
+                    reason="no_hbc_members",
+                    coverage_gaps=["no_hbc_members"],
+                ),
+            )
+            return
 
     inspected_rows = [
         {

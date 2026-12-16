@@ -36,6 +36,9 @@ MAX_FEATURE_LENGTH = 64
 MAX_COVERAGE_GAPS = 32
 
 _RN_DEFAULT_BUNDLE = "assets/index.android.bundle"
+_IOS_RN_BUNDLE_RE = re.compile(
+    r"^payload/[^/]+\.app/.+\.(?:jsbundle|bundle)\Z"
+)
 _STANDALONE_MEMBER = "standalone.hbc"
 _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 
@@ -1128,6 +1131,23 @@ def _inspect_apk_zip_rich(data: bytes) -> dict[str, Any]:
         if overlap_err is not None:
             return _fail_rich_payload(overlap_err)
 
+        has_android_marker = any(
+            not info.is_dir()
+            and (
+                info.filename == "AndroidManifest.xml"
+                or re.fullmatch(r"classes\d*\.dex", info.filename) is not None
+            )
+            for info in infos
+        )
+        ios_roots = [] if has_android_marker else sorted({
+            m.group(0)
+            for info in infos
+            if not info.is_dir() and (m := re.match(r"^Payload/[^/]+\.app/", info.filename)) is not None
+        })
+        if len(ios_roots) > 1:
+            return _fail_rich_payload("archive_member_path_invalid")
+        ios_root = ios_roots[0] if ios_roots else None
+
         folded_counts: dict[str, int] = {}
         explicit_hbc_infos: list[zipfile.ZipInfo] = []
         bundle_infos: list[zipfile.ZipInfo] = []
@@ -1135,11 +1155,25 @@ def _inspect_apk_zip_rich(data: bytes) -> dict[str, Any]:
             name = info.filename
             if info.is_dir():
                 continue
+            if ios_root is not None and not name.startswith(ios_root):
+                continue
             folded_all = _fold_zip_path(name)
             folded_counts[folded_all] = folded_counts.get(folded_all, 0) + 1
             low = name.lower()
             is_hbc = low.endswith(".hbc")
-            is_bundle = low.startswith("assets/") and low.endswith(".bundle")
+            if ios_root is not None:
+                is_bundle = _IOS_RN_BUNDLE_RE.match(low) is not None
+            elif has_android_marker:
+                is_bundle = (
+                    name == "assets/index.android.bundle"
+                    or (low.startswith("assets/") and low.endswith(".bundle"))
+                )
+            else:
+                is_bundle = (
+                    name == "assets/index.android.bundle"
+                    or (low.startswith("assets/") and low.endswith(".bundle"))
+                    or (_IOS_RN_BUNDLE_RE.match(low) is not None)
+                )
             if not (is_hbc or is_bundle):
                 continue
             if info.orig_filename != name or not _is_safe_zip_member(name):

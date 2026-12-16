@@ -35,6 +35,7 @@ from fxapk.analyzers._common import (
     DEX_TRUNCATED_META_KEY,
     TEXT_RESOURCE_PREFIXES,
     is_text_resource,
+    record_evidence_source,
 )
 from fxapk.analyzers._common import (
     as_str_list as _as_str_list,
@@ -45,6 +46,7 @@ from fxapk.analyzers._common import (
 from fxapk.analyzers._common import (
     truncate as _truncate_shared,
 )
+from fxapk.core.context import iter_dex_records
 from fxapk.core.registry import BaseAnalyzer, load_rules
 from fxapk.core.textutil import looks_keyish as _looks_keyish
 
@@ -240,19 +242,38 @@ class CryptoAnalyzer(BaseAnalyzer):
         """
         items: list[tuple[str, str, str]] = []
         count = 0
+        plat = str(getattr(ctx, "platform", "android") or "android").strip().lower()
         try:
-            for s in ctx.dex_strings():
-                if count >= _MAX_STRINGS:
-                    logger.warning(
-                        "[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_STRINGS
-                    )
-                    meta = getattr(result, "meta", None)
-                    if isinstance(meta, dict):
-                        meta[DEX_TRUNCATED_META_KEY] = True
-                    break
-                if isinstance(s, str) and s:
-                    items.append(("dex", "dex_strings", s))
-                    count += 1
+            if plat == "android":
+                for s in ctx.dex_strings():
+                    if count >= _MAX_STRINGS:
+                        logger.warning(
+                            "[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_STRINGS
+                        )
+                        meta = getattr(result, "meta", None)
+                        if isinstance(meta, dict):
+                            meta[DEX_TRUNCATED_META_KEY] = True
+                        break
+                    if isinstance(s, str) and s:
+                        items.append(("dex", "dex_strings", s))
+                        count += 1
+            else:
+                for record in iter_dex_records(ctx):
+                    if count >= _MAX_STRINGS:
+                        logger.warning(
+                            "[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_STRINGS
+                        )
+                        meta = getattr(result, "meta", None)
+                        if isinstance(meta, dict):
+                            meta[DEX_TRUNCATED_META_KEY] = True
+                        break
+                    s = record.value
+                    if isinstance(s, str) and s:
+                        ev_src, ev_loc = record_evidence_source(
+                            record, default_source="dex", default_location="dex_strings", fallback_platform=plat,
+                        )
+                        items.append((ev_src, ev_loc, s))
+                        count += 1
         except Exception:  # noqa: BLE001
             logger.exception("[%s] 遍历 dex_strings 失败", self.name)
         return items, count
@@ -268,9 +289,15 @@ class CryptoAnalyzer(BaseAnalyzer):
             logger.exception("[%s] 读取 list_files 失败", self.name)
             return items, 0
 
+        from fxapk.analyzers._common import ios_bundle_member_sets, ios_incomplete_plist_members
+
+        ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
+        ios_incomplete_plists = ios_incomplete_plist_members(ctx)
         scanned = 0
         for path in paths:
             if not isinstance(path, str):
+                continue
+            if path in ios_hermes or path in ios_parsed_plists or path in ios_incomplete_plists:
                 continue
             if not self._is_text_resource(path):
                 continue

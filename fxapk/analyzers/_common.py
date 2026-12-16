@@ -59,7 +59,336 @@ __all__ = [
     "app_so_paths",
     "sample_so_bytes",
     "collect_app_so_string_blobs",
+    "HBC_MAGICS",
+    "ios_bundle_member_sets",
+    "ios_truncated_plist_members",
+    "ios_incomplete_plist_members",
+    "ios_directory_resource_gap_count",
+    "ios_known_bundle_identifiers",
+    "is_ios_profile_non_url_record",
+    "unescape_plist_path_segments",
+    "parse_ip_any",
+    "is_valid_domain_hostname",
+    "is_valid_network_url",
+    "is_single_structured_url_candidate",
+    "record_evidence_source",
 ]
+
+HBC_MAGICS: tuple[bytes, bytes] = (
+    (0x1F1903C103BC1FC6).to_bytes(8, "little"),
+    (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"),
+)
+_NATIVE_RECORD_SOURCES = frozenset({"macho", "pe", "dotnet", "native"})
+_RESOURCE_RECORD_SOURCES = frozenset({"plist", "msi", "asar", "resource"})
+
+
+def record_evidence_source(
+    record: Any,
+    *,
+    default_source: str = "dex",
+    default_location: str = "dex_strings",
+    fallback_platform: str = "android",
+) -> tuple[str, str]:
+    """Derive ``(evidence_source, location)`` from a ``DexStringRecord``'s provenance."""
+    prov = getattr(record, "provenance", None)
+    loc = getattr(record, "locator", None)
+    prov_d = prov if isinstance(prov, dict) else {}
+    loc_d = loc if isinstance(loc, dict) else {}
+    src = prov_d.get("source")
+    if isinstance(src, str):
+        if src in _NATIVE_RECORD_SOURCES:
+            member = str(loc_d.get("member") or prov_d.get("binary") or prov_d.get("member") or src)
+            section = str(loc_d.get("section") or prov_d.get("section") or "")
+            return "native", (f"{member}#{section}" if section else member)
+        if src in _RESOURCE_RECORD_SOURCES:
+            member = str(loc_d.get("member") or prov_d.get("member") or src)
+            ppath = str(loc_d.get("plist_path") or loc_d.get("path") or "")
+            return "resource", (f"{member}#{ppath}" if ppath else member)
+    if default_source == "dex" and fallback_platform not in {"android", "web", ""}:
+        return "native", "binary_strings" if default_location == "dex_strings" else default_location
+    return default_source, default_location
+
+
+def _read_ios_bundle_index(ctx: Any) -> dict[str, Any]:
+    if str(getattr(ctx, "platform", "android") or "android").strip().lower() != "ios":
+        return {}
+    raw_files = getattr(ctx, "_files", None)
+    if not isinstance(raw_files, dict):
+        return {}
+    blob = raw_files.get(".fxapk-internal/ios_bundle.json")
+    if not isinstance(blob, (bytes, bytearray)) or not blob:
+        return {}
+    import json as _json
+
+    try:
+        parsed = _json.loads(bytes(blob).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        logger.debug("Failed to decode internal iOS bundle index (%s)", type(exc).__name__)
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def ios_bundle_member_sets(ctx: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """Return ``(hermes_members, parsed_plist_members)`` for iOS snapshots without touching ledger."""
+    parsed = _read_ios_bundle_index(ctx)
+    if not parsed:
+        return frozenset(), frozenset()
+    hermes_raw = parsed.get("hermes_members")
+    plists_raw = parsed.get("parsed_plist_members")
+    hermes = frozenset(m for m in hermes_raw if isinstance(m, str)) if isinstance(hermes_raw, list) else frozenset()
+    plists = frozenset(m for m in plists_raw if isinstance(m, str)) if isinstance(plists_raw, list) else frozenset()
+    return hermes, plists
+
+
+def ios_truncated_plist_members(ctx: Any) -> frozenset[str]:
+    """Return iOS plist member paths whose decoded string extraction hit a budget cap."""
+    parsed = _read_ios_bundle_index(ctx)
+    raw = parsed.get("truncated_plist_members")
+    return frozenset(m for m in raw if isinstance(m, str)) if isinstance(raw, list) else frozenset()
+
+
+def ios_incomplete_plist_members(ctx: Any) -> frozenset[str]:
+    """Return iOS plist member paths that were truncated, encrypted, or failed structured decoding."""
+    parsed = _read_ios_bundle_index(ctx)
+    trunc = parsed.get("truncated_plist_members")
+    failed = parsed.get("failed_plist_members")
+    items: set[str] = set()
+    if isinstance(trunc, list):
+        items.update(m for m in trunc if isinstance(m, str))
+    if isinstance(failed, list):
+        items.update(m for m in failed if isinstance(m, str))
+    return frozenset(items)
+
+
+def ios_directory_resource_gap_count(ctx: Any) -> int:
+    """Return count of excluded in-root directory members and enumeration gaps for iOS snapshots."""
+    parsed = _read_ios_bundle_index(ctx)
+    if not parsed:
+        return 0
+    total = 0
+    in_root = parsed.get("in_root_excluded_count")
+    if type(in_root) is int and in_root > 0:
+        total += in_root
+    enum_gaps = parsed.get("directory_enumeration_gaps")
+    if isinstance(enum_gaps, list):
+        total += sum(1 for item in enum_gaps if isinstance(item, str) and item)
+    omitted_keys = parsed.get("omitted_keys")
+    if isinstance(omitted_keys, list):
+        total += sum(
+            1 for item in omitted_keys
+            if item in {"info_plist", "mobileconfigs", "mobileprovision", "mobileconfig", "*"}
+        )
+    if parsed.get("omitted"):
+        total += 1
+    return total
+
+
+def ios_known_bundle_identifiers(ctx: Any) -> frozenset[str]:
+    """Return lowercased verified bundle/executable identifiers for an iOS snapshot.
+
+    Excludes ``ctx.package_name`` because it falls back to the input filename stem when
+    a Mach-O or IPA declares no bundle identifier.
+    """
+    if str(getattr(ctx, "platform", "android") or "android").strip().lower() != "ios":
+        return frozenset()
+    ids: set[str] = set()
+    parsed = _read_ios_bundle_index(ctx)
+    for key in ("bundle_id", "executable_identifier"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            ids.add(val.strip().lower().rstrip("."))
+    macho = parsed.get("macho")
+    if isinstance(macho, dict):
+        cd = macho.get("code_directory")
+        if isinstance(cd, dict):
+            cid = cd.get("identifier")
+            if isinstance(cid, str) and cid.strip():
+                ids.add(cid.strip().lower().rstrip("."))
+    return frozenset(ids)
+
+
+_IOS_PROFILE_NON_URL_KEYS: frozenset[str] = frozenset({
+    "serveraddresses", "serveraddress", "servername", "remoteaddress",
+    "commremoteaddress", "dnsprotocol", "supplementalmatchdomains",
+    "dnsserveraddressmatch", "dnssearchdomainmatch", "requireddnsservers",
+    "domains", "ssidmatch", "interfacetypematch", "action", "domainaction",
+    "payloadidentifier", "payloaduuid", "payloadtype",
+    "payloadscope", "topic", "payloadcertificatefilename", "ssid_str",
+    "vpntype", "applicationidentifierprefix", "teamidentifier",
+    "appidname", "uuid",
+})
+
+
+_LIST_SUBSCRIPT_TAIL_RE = re.compile(r"(?:\[\d+\])+$")
+
+
+def unescape_plist_path_segments(ppath: str) -> list[str]:
+    """Decode an escaped ``plist_path`` into lowercased dictionary key segments.
+
+    Strips genuine trailing list indices (``[0]``) first, then unescapes ``~3``..``~1``
+    before ``~0`` (RFC 6901 order) so literal ``/``, ``~``, ``[``, and ``]`` round-trip.
+    """
+    segs: list[str] = []
+    for raw_part in ppath.split("/"):
+        if not raw_part or raw_part == "$":
+            continue
+        base = _LIST_SUBSCRIPT_TAIL_RE.sub("", raw_part)
+        if not base:
+            continue
+        decoded = (
+            base.replace("~3", "]")
+            .replace("~2", "[")
+            .replace("~1", "/")
+            .replace("~0", "~")
+            .strip()
+            .lower()
+        )
+        if decoded:
+            segs.append(decoded)
+    return segs
+
+
+def is_ios_profile_non_url_record(record: Any) -> bool:
+    """Return True when ``record`` is a typed non-URL field or violates its payload URL scheme."""
+    prov = getattr(record, "provenance", None)
+    if not isinstance(prov, dict) or prov.get("source") != "plist" or prov.get("is_profile_payload") is not True:
+        return False
+    loc = getattr(record, "locator", None)
+    ppath = str((loc or {}).get("plist_path") or "") if isinstance(loc, dict) else ""
+    segs = unescape_plist_path_segments(ppath)
+    if any(seg in _IOS_PROFILE_NON_URL_KEYS for seg in segs):
+        return True
+    leaf = segs[-1] if segs else ""
+    ptype = str(prov.get("profile_payload_type") or "").strip().lower()
+    dns_proto = str(prov.get("profile_dns_protocol") or "").strip().lower()
+    if leaf == "serverurl" and dns_proto == "tls" and (ptype == "com.apple.dnssettings.managed" or "dnssettings" in segs):
+        return True
+    required_schemes: tuple[str, ...] | None = None
+    if leaf in {"serverurl", "checkinurl"} and (
+        ptype in {"com.apple.mdm", "com.apple.dnssettings.managed"}
+        or leaf == "checkinurl"
+        or "dnssettings" in segs
+    ):
+        required_schemes = ("https",)
+    elif leaf == "url" and ptype in {"com.apple.webclip.managed", "profile service"}:
+        required_schemes = ("http", "https")
+    elif leaf in {"urlstringprobe", "requiredurlstringprobe", "proxyautoconfigurlstring"}:
+        required_schemes = ("http", "https")
+    if required_schemes is not None:
+        val = getattr(record, "value", None)
+        if not isinstance(val, str):
+            return True
+        cleaned = val.strip()
+        if not is_valid_network_url(cleaned):
+            return True
+        if cleaned.split("://", 1)[0].lower() not in required_schemes:
+            return True
+    return False
+
+
+_HOSTNAME_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def parse_ip_any(raw_host: str) -> tuple[Any, bool] | None:
+    """Parse IPv4 or IPv6 literal (stripping optional ``[]``) into ``(ip_obj, is_private)``."""
+    import ipaddress
+
+    from fxapk.core.textutil import ip_is_private, parse_ipv4
+
+    host = raw_host.strip().strip("[]")
+    if not host or "%" in host:
+        return None
+    ip4 = parse_ipv4(host)
+    if ip4 is not None:
+        return ip4, ip_is_private(ip4)
+    if ":" not in host:
+        return None
+    try:
+        ip6 = ipaddress.ip_address(host)
+    except ValueError as exc:
+        logger.debug("Invalid IPv6 host literal (%s)", type(exc).__name__)
+        return None
+    is_priv = bool(
+        ip6.is_private
+        or ip6.is_loopback
+        or ip6.is_link_local
+        or ip6.is_unspecified
+        or ip6.is_reserved
+        or ip6.is_multicast
+    )
+    return ip6, is_priv
+
+
+def is_valid_domain_hostname(raw_host: str) -> bool:
+    """Return True when ``raw_host`` is a syntactically valid non-IP, non-wildcard domain hostname."""
+    from fxapk.core.models import endpoint_value_matches_kind
+    from fxapk.core.textutil import parse_ipv4
+
+    host = raw_host.strip()
+    if host.endswith(".") and not host.endswith(".."):
+        host = host[:-1]
+    if not host or "*" in host or ":" in host or any(ch.isspace() for ch in host):
+        return False
+    if parse_ipv4(host) is not None or "." not in host:
+        return False
+    if not endpoint_value_matches_kind(host, "domain"):
+        return False
+    try:
+        ascii_host = host.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        logger.debug("Invalid IDNA host in URL candidate (%s)", type(exc).__name__)
+        return False
+    if not ascii_host or "." not in ascii_host or len(ascii_host) > 253:
+        return False
+    labels = ascii_host.split(".")
+    if not all(_HOSTNAME_LABEL_RE.fullmatch(lbl) is not None for lbl in labels):
+        return False
+    last = labels[-1]
+    if last.isdigit():
+        return False
+    return (last.isalpha() and 2 <= len(last) <= 24) or (last.startswith("xn--") and len(last) >= 5)
+
+
+def is_valid_network_url(url: str) -> bool:
+    """Return True when ``url`` is a single whitespace-free http(s)/ws(s) URL with valid host and port."""
+    from urllib.parse import urlsplit
+
+    cleaned = url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    if parts.scheme.lower() not in {"http", "https", "ws", "wss"}:
+        return False
+    host = parts.hostname or ""
+    if not host:
+        return False
+    return parse_ip_any(host) is not None or is_valid_domain_hostname(host)
+
+
+def is_single_structured_url_candidate(text: str) -> bool:
+    """Return True when ``text`` looks like a single structured URL leaf (allowing redirect URLs in query/fragment)."""
+    cleaned = text.strip()
+    low = cleaned.lower()
+    if not low.startswith(("http://", "https://", "ws://", "wss://")):
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in '<>"`' for ch in cleaned):
+        return False
+    q_idx = cleaned.find("?")
+    h_idx = cleaned.find("#")
+    stops = [i for i in (q_idx, h_idx) if i != -1]
+    q_pos = min(stops) if stops else len(cleaned)
+    prefix = low[:q_pos]
+    return not any(
+        sep in prefix[8:]
+        for sep in (",http://", ",https://", ",ws://", ",wss://", ";http://", ";https://", ";ws://", ";wss://")
+    )
+
 
 # DEX 字符串扫描上限：样本字符串池可能很大，避免极端情况下扫描过久。
 _MAX_DEX_STRINGS = 200_000
@@ -68,6 +397,7 @@ _MAX_DEX_STRINGS = 200_000
 TEXT_RESOURCE_SUFFIXES: tuple[str, ...] = (
     ".json", ".xml", ".txt", ".properties", ".js", ".mjs", ".cjs", ".html", ".htm",
     ".cfg", ".conf", ".config", ".ini", ".csv", ".kv", ".plist",
+    ".strings", ".url",
     ".ps1", ".bat", ".cmd", ".vbs",
 )
 TEXT_RESOURCE_PREFIXES: tuple[str, ...] = ("assets/", "res/raw/", "res/xml/")
@@ -267,16 +597,25 @@ def scan_text_resources(
         logger.exception("[%s] 读取 list_files 失败", analyzer_name)
         return {"list_failed": 1}
 
+    ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
+    ios_incomplete_plists = ios_incomplete_plist_members(ctx)
+    is_ios_platform = str(getattr(ctx, "platform", "android") or "android").strip().lower() == "ios"
     total = 0
     read_failed = 0
     oversize = 0
     budget_hit = False
     for path in files:
+        if path in ios_hermes or path in ios_parsed_plists:
+            continue
+        if path in ios_incomplete_plists:
+            read_failed += 1
+            continue
         if total >= max_total_bytes:
             budget_hit = True
             logger.warning("[%s] 文本资源扫描达总预算，停止", analyzer_name)
             break
-        if not is_text_resource(path, suffixes=suffixes, prefixes=prefixes):
+        is_ios_jsbundle = is_ios_platform and path.lower().endswith(".jsbundle")
+        if not is_ios_jsbundle and not is_text_resource(path, suffixes=suffixes, prefixes=prefixes):
             continue
         try:
             data = ctx.read_file(path)
@@ -284,7 +623,7 @@ def scan_text_resources(
             read_failed += 1
             logger.exception("[%s] 读取资源失败：%s", analyzer_name, path)
             continue
-        if not data:
+        if not data or bytes(data[:8]) in HBC_MAGICS:
             continue
         if len(data) > max_bytes:
             oversize += 1
@@ -323,8 +662,12 @@ def collect_text_resource_corpus(
 ) -> list[tuple[str, str, str]]:
     """有界读取文本资源并构造 ``[("resource", path, text), ...]`` 语料。绝不抛。"""
     corpus: list[tuple[str, str, str]] = []
+    ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
+    ios_incomplete_plists = ios_incomplete_plist_members(ctx)
     scanned = 0
     for path in file_paths:
+        if path in ios_hermes or path in ios_parsed_plists or path in ios_incomplete_plists:
+            continue
         if scanned >= max_files:
             logger.warning("[%s] 文本资源数超过上限 %d，截断扫描", analyzer_name, max_files)
             break
@@ -337,9 +680,9 @@ def collect_text_resource_corpus(
             continue
         if not raw:
             continue
-        if not isinstance(raw, (bytes, bytearray)):
-            logger.warning("[%s] read_file 返回非 bytes，跳过：%s", analyzer_name, path)
+        if not isinstance(raw, (bytes, bytearray)) or bytes(raw[:8]) in HBC_MAGICS:
             continue
+        scanned += 1
         try:
             decoded = decode_text_resource_bytes(raw, max_bytes=max_bytes)
         except Exception:
@@ -349,7 +692,6 @@ def collect_text_resource_corpus(
             logger.debug("[%s] BOM 文本资源解码失败，跳过：%s", analyzer_name, path)
             continue
         text = decoded
-        scanned += 1
         corpus.append(("resource", path, text))
     return corpus
 

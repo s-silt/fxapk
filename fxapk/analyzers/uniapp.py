@@ -66,6 +66,12 @@ _UNIAPP_TARGET_RE = re.compile(
     r"assets/apps/(__UNI__[A-Za-z0-9_-]+)/www/(manifest\.json|app-service\.js|__uniappservice\.html)"
 )
 _UNIAPP_DIR_RE = re.compile(r"assets/apps/(__UNI__[A-Za-z0-9_-]+)/www(?:/|\Z)")
+_IOS_UNIAPP_TARGET_RE = re.compile(
+    r"(?:(?:Payload/)?[^/]+\.app/)?Pandora/apps/(__UNI__[A-Za-z0-9_-]+)/www/(manifest\.json|app-service\.js|__uniappservice\.html)"
+)
+_IOS_UNIAPP_DIR_RE = re.compile(
+    r"(?:(?:Payload/)?[^/]+\.app/)?Pandora/apps/(__UNI__[A-Za-z0-9_-]+)/www(?:/|\Z)"
+)
 _APPID_RE = re.compile(r"__UNI__[A-Za-z0-9_-]+")
 _HOST_RE = re.compile(r"[a-z0-9.:-]+")
 
@@ -571,10 +577,11 @@ def bounded_read_charge(declared: int, cap: int, raw: object, reason: str | None
 
 
 class UniAppAnalyzer(BaseAnalyzer):
-    """Offline bounded analyzer for UniApp/DCloud APK payloads."""
+    """Offline bounded analyzer for UniApp/DCloud Android & iOS payloads."""
 
     name = "uniapp"
-    requires = ["apk"]
+    requires: list[str] = []
+    supported_platforms: frozenset[str] = frozenset({"android", "ios"})
     meta_key_categories = {
         "dex_strings_truncated": "coverage",
         "uniapp_appids": "record",
@@ -614,7 +621,7 @@ class UniAppAnalyzer(BaseAnalyzer):
 
         raw_platform = getattr(ctx, "platform", None)
         platform = raw_platform.strip().lower() if isinstance(raw_platform, str) else ""
-        if platform != "android":
+        if platform not in {"android", "ios"}:
             result.meta["uniapp_appids"] = []
             result.meta["uniapp_providers"] = []
             result.meta["uniapp_gaps"] = []
@@ -629,18 +636,21 @@ class UniAppAnalyzer(BaseAnalyzer):
             list_failed = True
             all_paths = []
 
+        dir_re = _IOS_UNIAPP_DIR_RE if platform == "ios" else _UNIAPP_DIR_RE
+        target_re = _IOS_UNIAPP_TARGET_RE if platform == "ios" else _UNIAPP_TARGET_RE
         seen_dir_appids: set[str] = set()
         target_paths: list[tuple[str, str]] = []
         for path in all_paths:
-            dir_match = _UNIAPP_DIR_RE.match(path)
+            dir_match = dir_re.match(path)
             if dir_match:
                 appid = dir_match.group(1)
+                dir_prefix = dir_match.group(0).rstrip("/") + "/"
                 if appid not in seen_dir_appids:
                     seen_dir_appids.add(appid)
                     if len(appid) > MAX_ID_LEN:
                         _append_gap(
                             gaps,
-                            f"assets/apps/{appid}/www/",
+                            dir_prefix,
                             "over_budget",
                             f"path appid length {len(appid)} exceeds bound {MAX_ID_LEN}",
                             coverage,
@@ -650,12 +660,12 @@ class UniAppAnalyzer(BaseAnalyzer):
                             {
                                 "appid": appid,
                                 "source": "path",
-                                "location": truncate(f"assets/apps/{appid}/www/", MAX_LOCATION_LEN),
+                                "location": truncate(dir_prefix, MAX_LOCATION_LEN),
                             }
                         )
                     else:
                         coverage["items_omitted"] += 1
-            target_match = _UNIAPP_TARGET_RE.fullmatch(path)
+            target_match = target_re.fullmatch(path)
             if target_match:
                 target_paths.append((path, target_match.group(2)))
 
@@ -875,6 +885,9 @@ class UniAppAnalyzer(BaseAnalyzer):
         has_classic_www: bool,
     ) -> None:
         """检测 uni-app x (UTS/Kotlin DEX) 标记并仅从 DEX 字符串提取 AppID/uniCloud/UTS/业务 URL。"""
+        raw_plat = getattr(ctx, "platform", "android")
+        if (raw_plat.strip().lower() if isinstance(raw_plat, str) else "android") not in {"", "android"}:
+            return
         if not (
             callable(getattr(ctx, "dex_string_records", None))
             or callable(getattr(ctx, "dex_strings", None))

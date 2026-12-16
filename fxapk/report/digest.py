@@ -50,7 +50,7 @@ from fxapk.core.models import (
     EvidenceScope,
     display_lead_category,
 )
-from fxapk.core.redact import redact_url, redact_value, scrub_pii
+from fxapk.core.redact import redact_url, redact_value, scrub_pii, scrub_urls
 from fxapk.core.restore import restore_index, restored_sources_for
 from fxapk.report.diagnostics import (
     closure_status_for_display,
@@ -80,12 +80,14 @@ def _lead_sort_key(lead: dict[str, Any]) -> tuple[int, int, int, str]:
 
 
 def _scrub_field(text: object, flag: list[bool]) -> object:
-    """redact 模式下对单个自由文本字段抹结构化 PII；命中即置 flag。None 保持 None（不改结构）。"""
+    """redact 模式下对单个自由文本字段抹结构化 PII 与嵌入式 URL 敏感段；PII 命中即置 flag。None 保持 None（不改结构）。"""
     if text is None:
         return None
     scrubbed, hit = scrub_pii(text)
     if hit:
         flag[0] = True
+    if "://" in scrubbed:
+        scrubbed, _ = scrub_urls(scrubbed)
     return scrubbed
 
 
@@ -1010,8 +1012,12 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         else 0
     )
 
+    raw_package = meta.get("package_name") or report.get("package_name")
+    if redact and isinstance(raw_package, str):
+        raw_package = scrub_urls(scrub_pii(raw_package)[0])[0]
+
     digest: dict[str, Any] = {
-        "package": meta.get("package_name") or report.get("package_name"),
+        "package": raw_package,
         "sha256": meta.get("sample_sha256"),
         "app_classification": meta.get("app_classification"),
         "summary": {
@@ -1132,6 +1138,52 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
 
     if (hermes_view := project_hermes_for_digest(meta.get("hermes_analysis"))) is not None:
         digest["hermes_analysis"] = hermes_view
+    ios_raw = meta.get("ios_bundle")
+    if isinstance(ios_raw, dict) and ios_raw:
+        ios_view: dict[str, Any] = {}
+
+        def _scrub_ios_text(text: str, limit: int) -> str:
+            if not redact:
+                return text[:limit]
+            return scrub_urls(scrub_pii(text)[0])[0][:limit]
+
+        for key in (
+            "kind", "bundle_id", "app_name", "version_name", "version_code",
+            "min_os_version", "selected_arch", "provision_type", "provision_verification",
+            "profile_verification", "team_id", "profile_team_id", "executable_team_id", "team_name", "cdhash",
+        ):
+            val = ios_raw.get(key)
+            if isinstance(val, str):
+                ios_view[key] = _scrub_ios_text(val, 512)
+        for key in (
+            "is_encrypted", "has_mapped_segments", "provision_signed",
+            "profile_signed", "ats_arbitrary_loads", "flutter_detected",
+        ):
+            val = ios_raw.get(key)
+            if isinstance(val, bool):
+                ios_view[key] = val
+        for key in (
+            "provisioned_device_count", "profile_count", "webclip_count",
+            "mdm_count", "custom_ca_count", "encrypted_dns_count",
+            "dylib_count", "embedded_framework_count", "plugin_count", "hermes_member_count",
+        ):
+            val = ios_raw.get(key)
+            if type(val) is int and val >= 0:
+                ios_view[key] = val
+        for key in ("architectures", "url_schemes", "associated_domains", "profile_associated_domains", "suspicious_dylibs", "coverage_gaps"):
+            val = ios_raw.get(key)
+            if isinstance(val, list):
+                ios_view[key] = [
+                    _scrub_ios_text(item, 256)
+                    for item in val[:64]
+                    if isinstance(item, str)
+                ]
+        if not redact:
+            if "mobileconfigs" in ios_raw:
+                ios_view["mobileconfigs"] = ios_raw["mobileconfigs"]
+            if "mobileprovision" in ios_raw:
+                ios_view["mobileprovision"] = ios_raw["mobileprovision"]
+        digest["ios_bundle"] = ios_view
     if native_handoff:
         digest["native_recovery"] = native_handoff
     if "web_observations" in meta:

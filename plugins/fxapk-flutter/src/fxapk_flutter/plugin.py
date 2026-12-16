@@ -28,7 +28,7 @@ from fxapk.core.models import Endpoint, Evidence
 from fxapk.plugins.contracts import PLUGIN_API_VERSION
 
 from . import evidence as _evidence
-from .aot_unicode import extract_aot_static_candidates, unicode_coverage
+from .aot_unicode import extract_aot_static_candidates, extract_ios_macho_aot_candidates, unicode_coverage
 from .evidence import FlutterError, validate_bundle
 from .index import query
 from .projection import attach, project
@@ -41,6 +41,9 @@ _HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
 _LIBAPP_ARM64 = "lib/arm64-v8a/libapp.so"
 _LIBFLUTTER_ARM64 = "lib/arm64-v8a/libflutter.so"
 _TARGET_MEMBERS = (_LIBAPP_ARM64, _LIBFLUTTER_ARM64)
+_IOS_APP_FRAMEWORK_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/App\.framework/App\Z")
+_IOS_FLUTTER_ENGINE_RE = re.compile(r"^Payload/[^/]+\.app/Frameworks/Flutter\.framework/Flutter\Z")
+_MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 
 app = typer.Typer(help="Offline Flutter AOT tools. Deep analysis requires a prepared Blutter toolchain.")
 
@@ -595,6 +598,8 @@ class _StreamingApkZip:
         check_deadline: Callable[[float], None],
         validate_name: Callable[[object], str],
         fold_key: Callable[[str], str],
+        ios_mode: bool = False,
+        expected_ios_app_member: str | None = None,
     ) -> None:
         if size > limits.archive_bytes:
             raise archive_error("apk_zip_input_budget")
@@ -617,15 +622,46 @@ class _StreamingApkZip:
                 if archive.start_dir != expected_cd_offset:
                     raise archive_error("archive_directory_invalid")
                 boundary = archive.start_dir
+        active_targets: tuple[str, ...]
+        if ios_mode:
+            if expected_ios_app_member is not None:
+                if _IOS_APP_FRAMEWORK_RE.fullmatch(expected_ios_app_member) is not None:
+                    app_prefix = expected_ios_app_member[: -len("Frameworks/App.framework/App")]
+                    paired_engine = app_prefix + "Frameworks/Flutter.framework/Flutter"
+                    active_targets = (expected_ios_app_member, paired_engine)
+                else:
+                    active_targets = ()
+            else:
+                ios_apps = sorted({
+                    item.filename
+                    for item in infos
+                    if _IOS_APP_FRAMEWORK_RE.fullmatch(item.filename) is not None
+                })
+                if ios_apps:
+                    all_names = {item.filename for item in infos}
+                    paired_apps = [
+                        app_m for app_m in ios_apps
+                        if (app_m[: -len("Frameworks/App.framework/App")] + "Frameworks/Flutter.framework/Flutter") in all_names
+                    ]
+                    chosen_app = (paired_apps or ios_apps)[0]
+                    app_prefix = chosen_app[: -len("Frameworks/App.framework/App")]
+                    paired_engine = app_prefix + "Frameworks/Flutter.framework/Flutter"
+                    active_targets = (chosen_app, paired_engine)
+                else:
+                    active_targets = ()
+        else:
+            active_targets = _TARGET_MEMBERS
         target_by_canonical = {
-            _canonical_collision_key(fold_key(target)): target for target in _TARGET_MEMBERS
+            _canonical_collision_key(fold_key(target)): target for target in active_targets
         }
-        target_ancestors = {
-            _canonical_collision_key("/".join(parts[:i]))
-            for target in _TARGET_MEMBERS
-            for parts in (target.split("/"),)
-            for i in range(1, len(parts))
-        }
+        target_ancestors: dict[str, set[str]] = {}
+        for target in active_targets:
+            parts = target.split("/")
+            for i in range(1, len(parts)):
+                raw_ancestor = "/".join(parts[:i])
+                target_ancestors.setdefault(
+                    _canonical_collision_key(raw_ancestor), set()
+                ).add(raw_ancestor)
         target_descendant_prefixes = tuple(f"{canon}/" for canon in target_by_canonical)
 
         canonical_target_counts: dict[str, int] = {}
@@ -636,7 +672,10 @@ class _StreamingApkZip:
                     canonical_target_counts[key] = canonical_target_counts.get(key, 0) + 1
                 if any(key.startswith(prefix) for prefix in target_descendant_prefixes):
                     raise archive_error("apk_zip_path_collision")
-                if key in target_ancestors and not _is_exact_empty_ancestor_dir(item, key):
+                allowed_ancestors = target_ancestors.get(key)
+                if allowed_ancestors is not None and not any(
+                    _is_exact_empty_ancestor_dir(item, anc) for anc in allowed_ancestors
+                ):
                     raise archive_error("apk_zip_path_collision")
 
         self.files: dict[str, zipfile.ZipInfo] = {}
@@ -674,7 +713,7 @@ class _StreamingApkZip:
                     raise archive_error("apk_zip_unsupported_member_type")
                 if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
                     raise archive_error("apk_zip_unsupported_compression")
-                read_local_header(self.stream, item, apk_alignment=True)
+                read_local_header(self.stream, item, apk_alignment=not ios_mode)
                 pos = self.stream.tell()
                 if pos > size or pos + item.compress_size > boundary:
                     raise archive_error("apk_zip_member_overlap")
@@ -683,7 +722,7 @@ class _StreamingApkZip:
                 self._payloads[target] = pos
             else:
                 is_exact_ancestor_dir = any(
-                    key in target_ancestors and _is_exact_empty_ancestor_dir(item, key)
+                    any(_is_exact_empty_ancestor_dir(item, anc) for anc in target_ancestors.get(key, ()))
                     for key in _item_collision_keys(item)
                 )
                 if is_exact_ancestor_dir:
@@ -720,7 +759,7 @@ class _StreamingApkZip:
                         anc_lfh_usize, anc_lfh_csize = _resolve_lfh_zip64_sizes(
                             anc_lfh_usize, anc_lfh_csize, anc_extra, archive_error
                         )
-                    read_local_header(self.stream, item, apk_alignment=True)
+                    read_local_header(self.stream, item, apk_alignment=not ios_mode)
                     pos = self.stream.tell()
                     if pos > size or pos + item.compress_size > boundary:
                         raise archive_error("apk_zip_member_overlap")
@@ -803,9 +842,10 @@ class _StreamingApkZip:
                             raise archive_error("archive_local_header_invalid")
                         if any(lfh_key.startswith(prefix) for prefix in target_descendant_prefixes):
                             raise archive_error("archive_local_header_invalid")
-                        if lfh_key in target_ancestors and not (
-                            lfh_name == f"{lfh_key}/"
-                            and _is_exact_empty_ancestor_dir(item, lfh_key)
+                        allowed_lfh_ancestors = target_ancestors.get(lfh_key)
+                        if allowed_lfh_ancestors is not None and not any(
+                            lfh_name == f"{anc}/" and _is_exact_empty_ancestor_dir(item, anc)
+                            for anc in allowed_lfh_ancestors
                         ):
                             raise archive_error("archive_local_header_invalid")
                 boundary = item.header_offset
@@ -874,10 +914,21 @@ class _StreamingApkZip:
         return buf
 
 
-def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[str, Any]:
+def _run_aot_static_fallback(
+    apk: Path,
+    *,
+    expected_apk_sha256: object,
+    target_platform: str = "android",
+    expected_app_member: object = None,
+) -> dict[str, Any]:
     """Docker-free bounded streaming static extraction of ARM64 Dart AOT canonical strings."""
     if not isinstance(expected_apk_sha256, str) or not _HEX64_RE.fullmatch(expected_apk_sha256):
         return _failed_static_result("apk_identity_mismatch")
+    pinned_ios_member: str | None = None
+    if target_platform == "ios" and expected_app_member is not None:
+        if not isinstance(expected_app_member, str) or _IOS_APP_FRAMEWORK_RE.fullmatch(expected_app_member) is None:
+            return _failed_static_result("invalid_expected_app_member")
+        pinned_ios_member = expected_app_member
 
     try:
         # Guard newer core APIs so fxapk_flutter.plugin stays importable on fxapk >= 2.0.6.
@@ -960,6 +1011,8 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
                     check_deadline=_deadline,
                     validate_name=_name,
                     fold_key=_key,
+                    ios_mode=(target_platform == "ios"),
+                    expected_ios_app_member=pinned_ios_member,
                 )
             except (
                 ArchiveError,
@@ -973,26 +1026,58 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
                 code = exc.code if isinstance(exc, ArchiveError) else "invalid_apk_archive"
                 return _failed_static_result(code)
 
-            if _LIBAPP_ARM64 not in archive.files:
-                return _unavailable_static_result(
-                    "arm64_libapp_not_present",
-                    source={"apk_sha256": actual_sha256},
-                )
-            if _LIBFLUTTER_ARM64 not in archive.files:
-                return _unavailable_static_result(
-                    "arm64_flutter_engine_missing",
-                    source={"apk_sha256": actual_sha256},
-                )
+            is_ios = target_platform == "ios"
+            if is_ios:
+                if pinned_ios_member is not None:
+                    if pinned_ios_member not in archive.files:
+                        return _unavailable_static_result(
+                            "ios_app_framework_not_present",
+                            source={"apk_sha256": actual_sha256},
+                        )
+                    app_member = pinned_ios_member
+                else:
+                    app_matches = sorted(m for m in archive.files if _IOS_APP_FRAMEWORK_RE.fullmatch(m))
+                    if not app_matches:
+                        return _unavailable_static_result(
+                            "ios_app_framework_not_present",
+                            source={"apk_sha256": actual_sha256},
+                        )
+                    paired = [
+                        m for m in app_matches
+                        if (m[: -len("Frameworks/App.framework/App")] + "Frameworks/Flutter.framework/Flutter") in archive.files
+                    ]
+                    app_member = (paired or app_matches)[0]
+                app_prefix = app_member[: -len("Frameworks/App.framework/App")]
+                engine_member = app_prefix + "Frameworks/Flutter.framework/Flutter"
+                if engine_member not in archive.files:
+                    return _unavailable_static_result(
+                        "ios_flutter_engine_missing",
+                        source={"apk_sha256": actual_sha256},
+                    )
+            else:
+                if _LIBAPP_ARM64 not in archive.files:
+                    return _unavailable_static_result(
+                        "arm64_libapp_not_present",
+                        source={"apk_sha256": actual_sha256},
+                    )
+                if _LIBFLUTTER_ARM64 not in archive.files:
+                    return _unavailable_static_result(
+                        "arm64_flutter_engine_missing",
+                        source={"apk_sha256": actual_sha256},
+                    )
+                app_member = _LIBAPP_ARM64
+                engine_member = _LIBFLUTTER_ARM64
 
-            engine_info = archive.files[_LIBFLUTTER_ARM64]
-            if engine_info.file_size < _ELF_HEADER_BYTES or engine_info.file_size > _evidence.MAX_FILE:
+            engine_info = archive.files[engine_member]
+            min_engine_hdr = 32 if is_ios else _ELF_HEADER_BYTES
+            if engine_info.file_size < min_engine_hdr or engine_info.file_size > _evidence.MAX_FILE:
                 return _unavailable_static_result(
-                    "arm64_flutter_engine_invalid",
+                    "ios_flutter_engine_invalid" if is_ios else "arm64_flutter_engine_invalid",
                     source={"apk_sha256": actual_sha256},
                 )
             try:
                 engine_header, engine_size = archive.stream_verify_and_prefix(
-                    _LIBFLUTTER_ARM64, _ELF_HEADER_BYTES, _evidence.MAX_FILE
+                    engine_member, _ELF_HEADER_BYTES, _evidence.MAX_FILE
                 )
             except (ArchiveError, zipfile.BadZipFile, UnicodeError, zlib.error, EOFError, OSError) as exc:
                 if isinstance(exc, ArchiveError) and exc.code == "apk_input_changed":
@@ -1002,14 +1087,20 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
                     code,
                     source={"apk_sha256": actual_sha256},
                 )
-            if not _is_valid_arm64_elf_header(engine_header, engine_size):
+            if is_ios:
+                if len(engine_header) < 4 or engine_header[:4] not in _MACHO_MAGICS:
+                    return _unavailable_static_result(
+                        "ios_flutter_engine_invalid",
+                        source={"apk_sha256": actual_sha256},
+                    )
+            elif not _is_valid_arm64_elf_header(engine_header, engine_size):
                 return _unavailable_static_result(
                     "arm64_flutter_engine_invalid",
                     source={"apk_sha256": actual_sha256},
                 )
 
             try:
-                libapp_raw = archive.read(_LIBAPP_ARM64, _evidence.MAX_FILE)
+                libapp_raw = archive.read(app_member, _evidence.MAX_FILE)
             except (ArchiveError, zipfile.BadZipFile, UnicodeError, zlib.error, EOFError, OSError) as exc:
                 if isinstance(exc, ArchiveError) and exc.code == "apk_input_changed":
                     return _failed_static_result("apk_input_changed")
@@ -1025,13 +1116,25 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
     source_info: dict[str, Any] = {
         "apk_sha256": actual_sha256,
         "libapp": {
-            "member": _LIBAPP_ARM64,
+            "member": app_member,
             "sha256": libapp_sha256,
             "size": len(libapp_raw),
         },
     }
-    coverage = unicode_coverage(libapp_raw)
-    candidates = extract_aot_static_candidates(libapp_raw)
+    if target_platform == "ios":
+        candidates = extract_ios_macho_aot_candidates(libapp_raw)
+        coverage: dict[str, Any] = {
+            "status": str(candidates.get("status", "unavailable")),
+            "reason": str(candidates.get("reason", "unavailable")),
+            "canonical_strings": 0,
+            "heuristic_runs": int(candidates.get("heuristic_runs", 0) or 0) if isinstance(candidates.get("heuristic_runs"), int) else 0,
+            "utf16le_objects": int(candidates.get("utf16le_objects", 0) or 0) if isinstance(candidates.get("utf16le_objects"), int) else 0,
+            "basic_han_objects": int(candidates.get("basic_han_objects", 0) or 0) if isinstance(candidates.get("basic_han_objects"), int) else 0,
+            "scan_truncated": bool(candidates.get("scan_truncated")),
+        }
+    else:
+        coverage = unicode_coverage(libapp_raw)
+        candidates = extract_aot_static_candidates(libapp_raw)
     aot_static_summary: dict[str, Any] = {
         key: candidates[key]
         for key in (
@@ -1075,6 +1178,12 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
     raw_terms = candidates.get("business_terms")
     business_terms = [t for t in raw_terms if isinstance(t, str)] if isinstance(raw_terms, list) else []
 
+    ev_snippet = (
+        "dart aot ios isolate heuristic string candidate (runtime_observed=false)"
+        if is_ios
+        else "dart aot static string pool candidate (runtime_observed=false)"
+    )
+    ev_basis = "heuristic_static" if is_ios else "derived_static"
     endpoints: list[Endpoint] = []
     for row in url_records:
         url = str(row["url"])
@@ -1082,7 +1191,7 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
         elf_offset = int(row.get("elf_offset", 0))
         encoding = str(row.get("encoding", "unknown"))
         char_offset = int(row.get("char_offset", 0))
-        location = f"{_LIBAPP_ARM64}@0x{elf_offset:x}#str{string_index}:{encoding}+c{char_offset}"
+        location = f"{app_member}@0x{elf_offset:x}#str{string_index}:{encoding}+c{char_offset}"
         endpoints.append(
             Endpoint(
                 value=url,
@@ -1092,17 +1201,17 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
                     Evidence(
                         source="derived-native",
                         location=location,
-                        snippet="dart aot static string pool candidate (runtime_observed=false)",
+                        snippet=ev_snippet,
                         provenance={
                             "producer": "fxapk-flutter",
                             "mode": "aot_static_only",
-                            "basis": "derived_static",
+                            "basis": ev_basis,
                             "runtime_observed": False,
                             "apk_sha256": actual_sha256,
                             "binary_sha256": libapp_sha256,
                         },
                         locator={
-                            "member": _LIBAPP_ARM64,
+                            "member": app_member,
                             "string_index": string_index,
                             "elf_offset": elf_offset,
                             "encoding": encoding,
@@ -1143,7 +1252,9 @@ def _run_aot_static_fallback(apk: Path, *, expected_apk_sha256: object) -> dict[
     aot_static_summary["business_term_total_matched"] = business_term_total_matched
     aot_static_summary["business_term_budget_truncated"] = business_term_budget_truncated
 
-    coverage_gaps = ["canonical_isolate_only"]
+    coverage_gaps = ["ios_isolate_heuristic_scan"] if is_ios else ["canonical_isolate_only"]
+    if is_ios and candidates.get("scan_truncated"):
+        coverage_gaps.append("ios_scan_budget_truncated")
     if url_budget_truncated:
         coverage_gaps.append("url_budget_truncated")
     if business_term_budget_truncated:
@@ -1183,12 +1294,15 @@ class FlutterPlugin:
         return {"analyze": "prepared_docker_toolchain", "query": "offline", "attach": "offline"}
 
     def run_static(self, request: dict[str, Any]) -> dict[str, Any]:
+        req_platform = str(request.get("platform") or "android").strip().lower()
         explicit_toolchain = request.get("toolchain")
         toolchain_path = Path(explicit_toolchain) if explicit_toolchain else None
-        if toolchain_path is None and not config_path(None).is_file():
+        if req_platform == "ios" or (toolchain_path is None and not config_path(None).is_file()):
             return _run_aot_static_fallback(
                 Path(request["apk"]),
                 expected_apk_sha256=request.get("expected_apk_sha256"),
+                target_platform=req_platform,
+                expected_app_member=request.get("expected_app_member"),
             )
         relative = "flutter/" + uuid.uuid4().hex
         root = Path(request["out_dir"]) / relative

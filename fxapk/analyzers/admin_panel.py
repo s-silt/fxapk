@@ -36,12 +36,18 @@ from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.analyzers._common import (
     collect_dex_strings,
     compile_rule_regex,
+    is_ios_profile_non_url_record,
+    is_single_structured_url_candidate,
+    is_valid_network_url,
+    record_evidence_source,
     scan_text_resources,
     str_or_empty,
     truncate,
+    unescape_plist_path_segments,
     url_path_of,
 )
 from fxapk.core import infra
+from fxapk.core.context import iter_dex_records
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Lead, LeadCategory
 from fxapk.core.registry import BaseAnalyzer, load_rules
 from fxapk.core.textutil import as_str_list, host_from_url, host_is_private, strip_url_tail
@@ -117,10 +123,41 @@ class AdminPanelAnalyzer(BaseAnalyzer):
 
         hits: dict[str, _Hit] = {}
 
-        # 1) DEX 字符串（代码内硬编码 URL）。
-        _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
-        for s in dex_strings:
-            self._scan_text(s, "dex", "dex_strings", patterns, hits)
+        # 1) DEX / 跨平台记录字符串（代码内或解码 plist 硬编码 URL）。
+        plat = str(getattr(ctx, "platform", "android") or "android").strip().lower()
+        if plat == "android":
+            _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
+            for s in dex_strings:
+                self._scan_text(s, "dex", "dex_strings", patterns, hits)
+        else:
+            try:
+                for idx, record in enumerate(iter_dex_records(ctx)):
+                    if idx >= _MAX_DEX_STRINGS:
+                        logger.warning("[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_DEX_STRINGS)
+                        result.meta["dex_strings_truncated"] = True
+                        break
+                    s = record.value
+                    if not s or is_ios_profile_non_url_record(record):
+                        continue
+                    prov = record.provenance if isinstance(record.provenance, dict) else None
+                    loc = record.locator if isinstance(record.locator, dict) else None
+                    if isinstance(prov, dict) and prov.get("source") in {"plist", "macho"}:
+                        s_strip = s.strip()
+                        segs = unescape_plist_path_segments(str((loc or {}).get("plist_path") or ""))
+                        leaf_key = segs[-1] if segs else ""
+                        is_prof_url = (
+                            prov.get("source") == "plist"
+                            and prov.get("is_profile_payload") is True
+                            and leaf_key in {"url", "serverurl", "checkinurl"}
+                        )
+                        if (is_prof_url or is_single_structured_url_candidate(s_strip)) and not is_valid_network_url(s_strip):
+                            continue
+                    ev_source, ev_location = record_evidence_source(
+                        record, default_source="dex", default_location="dex_strings", fallback_platform=plat,
+                    )
+                    self._scan_text(s, ev_source, ev_location, patterns, hits)
+            except Exception as exc:
+                logger.error("[%s] 遍历字符串记录失败：%s", self.name, safe_exception_diagnostic(exc))
 
         # 2) 文本资源（H5 / JS / json / xml 里的接口地址）。
         resource_coverage = self._scan_resources(ctx, patterns, hits)

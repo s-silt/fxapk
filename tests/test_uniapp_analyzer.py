@@ -161,7 +161,7 @@ def test_uniapp_enforces_separate_file_count_per_file_and_total_byte_bounds(
 def test_uniapp_is_registered_and_web_context_is_not_classified_as_apk() -> None:
     analyzers = {a.name: a for a in discover_analyzers()}
     assert "uniapp" in analyzers
-    assert analyzers["uniapp"].requires == ["apk"]
+    assert analyzers["uniapp"].requires == []
 
     web_ctx = WebContext(
         AnalysisConfig(online=False),
@@ -274,7 +274,7 @@ def test_uniapp_sanitizes_urls_rejects_userinfo_and_survives_malformed_urls() ->
 def test_uniapp_rejects_unknown_and_non_android_platforms_and_bounds_identifiers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for bad_platform in ("ios", "unknown", ""):
+    for bad_platform in ("windows", "web", "unknown", ""):
         ctx = _TrackingContext(
             platform=bad_platform,
             files={

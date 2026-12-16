@@ -29,10 +29,16 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from urllib.parse import urlsplit
+
 from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.analyzers._common import (
     collect_dex_strings,
+    is_ios_profile_non_url_record,
+    is_valid_domain_hostname,
+    parse_ip_any,
     present_tokens,
+    record_evidence_source,
     scan_text_resources,
     str_or_empty,
     truncate,
@@ -40,7 +46,7 @@ from fxapk.analyzers._common import (
 from fxapk.core import infra
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Lead, LeadCategory
 from fxapk.core.registry import BaseAnalyzer, load_rules
-from fxapk.core.textutil import as_str_list, host_from_url, host_is_private, strip_url_tail
+from fxapk.core.textutil import as_str_list, host_is_private, strip_url_tail
 
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
@@ -54,10 +60,15 @@ _MAX_RESOURCE_BYTES = 4_000_000
 # 文本资源扫描总字节预算（超出即停，防大样本拖慢）。
 _MAX_TOTAL_RESOURCE_BYTES = 64_000_000
 
+_CHANNEL_SCHEMES: frozenset[str] = frozenset({
+    "ws", "wss", "mqtt", "mqtts", "xmpp", "stomp", "amqp", "tcp", "ssl", "tls",
+})
+_SINGLE_PLIST_SCHEMES: frozenset[str] = _CHANNEL_SCHEMES | frozenset({"http", "https"})
+
 # 有界控制信道 URL 提取正则（字符类、无嵌套量词 → 线性、无 ReDoS）。
 # 仅匹配非 http(s) 的实时信道协议；http(s) 已由 admin_panel / endpoints 覆盖。
 _CHANNEL_RE = re.compile(
-    r"(?:wss?|mqtts?|xmpp|stomp|amqp|tcp|ssl|tls)://[^\s\"'<>)\]}\\]+",
+    r"(?:wss?|mqtts?|xmpp|stomp|amqp|tcp|ssl|tls)://(?:\[[0-9a-f:.]+\](?::\d+)?(?:/[^\s\"'<>)\]}\\]*)?|[^\s\"'<>)\]}\\]+)",
     re.IGNORECASE,
 )
 
@@ -112,10 +123,43 @@ class SelfHostedImAnalyzer(BaseAnalyzer):
 
         hits: dict[str, _Hit] = {}
 
-        # 1) DEX 字符串：硬编码控制信道 URL + IM 库包名指纹。
-        _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
-        for s in dex_strings:
-            self._scan_channel(s, "dex", "dex_strings", hits)
+        # 1) DEX / 跨端提取字符串：硬编码控制信道 URL + IM 库包名指纹（保留真实来源）。
+        from fxapk.core.context import iter_dex_records
+
+        plat = str(getattr(ctx, "platform", "android") or "android").strip().lower()
+        dex_strings: list[str] = []
+        if callable(getattr(ctx, "dex_string_records", None)):
+            try:
+                for idx, record in enumerate(iter_dex_records(ctx)):
+                    if idx >= _MAX_DEX_STRINGS:
+                        result.meta["dex_strings_truncated"] = True
+                        break
+                    val = record.value
+                    dex_strings.append(val)
+                    if is_ios_profile_non_url_record(record):
+                        continue
+                    ev_src, ev_loc = record_evidence_source(record, fallback_platform=plat)
+                    prov = record.provenance if isinstance(record.provenance, dict) else None
+                    if isinstance(prov, dict) and prov.get("source") == "plist":
+                        val_strip = val.strip()
+                        if "://" in val_strip and not any(
+                            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in '<>"`'
+                            for ch in val_strip
+                        ):
+                            scheme = val_strip.split("://", 1)[0].lower()
+                            if scheme in _SINGLE_PLIST_SCHEMES:
+                                if scheme in _CHANNEL_SCHEMES:
+                                    self._record_channel_url(val_strip, ev_src, ev_loc, hits)
+                                continue
+                    self._scan_channel(val, ev_src, ev_loc, hits)
+            except Exception:  # noqa: BLE001
+                logger.exception("[%s] 遍历字符串记录失败", self.name)
+        else:
+            _ok, dex_strings = collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)
+            fallback_src = "dex" if plat in {"", "android"} else "native"
+            fallback_loc = "dex_strings" if plat in {"", "android"} else "binary_strings"
+            for s in dex_strings:
+                self._scan_channel(s, fallback_src, fallback_loc, hits)
 
         # 2) 文本资源（H5/JS/json/xml 里的信道地址）。
         resource_coverage = self._scan_resources(ctx, hits)
@@ -165,6 +209,49 @@ class SelfHostedImAnalyzer(BaseAnalyzer):
     # 扫描：硬编码控制信道 URL（强证据）
     # ------------------------------------------------------------------
 
+    def _record_channel_url(
+        self, raw: str, source: str, location: str, hits: dict[str, _Hit]
+    ) -> None:
+        """校验单条控制信道 URL（含 IPv6 字面、端口与私网判断）并按 host 累积。"""
+        if not raw or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+            return
+        try:
+            parts = urlsplit(raw)
+            port = parts.port
+        except ValueError as exc:
+            logger.debug("[%s] 跳过非法控制信道 URL（%s）：%s", self.name, location, type(exc).__name__)
+            return
+        scheme = parts.scheme.lower()
+        if scheme not in _CHANNEL_SCHEMES:
+            return
+        if port is not None and not (1 <= port <= 65535):
+            return
+        raw_host = (parts.hostname or "").strip().lower().rstrip(".")
+        if not raw_host:
+            return
+        ip_res = parse_ip_any(raw_host)
+        if ip_res is not None:
+            if ip_res[1]:
+                return
+            host = str(ip_res[0])
+            advice, _reason = infra.classify_ip(host)
+        else:
+            if not is_valid_domain_hostname(raw_host) or host_is_private(raw_host):
+                return
+            host = raw_host
+            advice, _reason = infra.classify_domain(host)
+        if advice == infra.ADVICE_SKIP:
+            return  # 公共 IM/推送/MQTT 基础设施（getui/firebase/eclipse 等），非落点
+        if host not in hits:
+            hits[host] = _Hit(
+                host=host,
+                host_advice=advice,
+                scheme=scheme,
+                sample_url=raw,
+                sample_source=source,
+                sample_location=location,
+            )
+
     def _scan_channel(
         self,
         text: str,
@@ -178,23 +265,7 @@ class SelfHostedImAnalyzer(BaseAnalyzer):
         try:
             for m in _CHANNEL_RE.finditer(text):
                 raw = strip_url_tail(m.group(0))
-                scheme = raw.split("://", 1)[0].lower()
-                host = host_from_url(raw)
-                if not host or host_is_private(host):
-                    continue  # 私网 / 内网信道无对外调证落点
-                advice, _reason = infra.classify_domain(host)
-                if advice == infra.ADVICE_SKIP:
-                    continue  # 公共 IM/推送/MQTT 基础设施（getui/firebase/eclipse 等），非落点
-                hit = hits.get(host)
-                if hit is None:
-                    hits[host] = _Hit(
-                        host=host,
-                        host_advice=advice,
-                        scheme=scheme,
-                        sample_url=raw,
-                        sample_source=source,
-                        sample_location=location,
-                    )
+                self._record_channel_url(raw, source, location, hits)
         except Exception as exc:
             logger.error(
                 "[%s] 扫描控制信道 URL 失败：%s（%s）",

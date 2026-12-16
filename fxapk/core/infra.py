@@ -1187,6 +1187,8 @@ _RESERVED_TLDS: tuple[str, ...] = (
     ".local",        # RFC 6762：mDNS 链路本地
     ".home.arpa",    # RFC 8375：家庭网络
     ".localdomain",  # 约定俗成的本机后缀（localhost.localdomain），不可路由
+    ".internal",     # ICANN SSAC113：私网专用保留顶级域
+    ".lan",          # 常见局域网本机后缀，不可路由
 )
 
 

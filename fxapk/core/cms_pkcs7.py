@@ -105,6 +105,7 @@ class ParsedCertDetail:
     not_after: str
     is_self_issued: bool
     der_len: int
+    is_ca: bool | None = None
 
     @property
     def der_sha256(self) -> str:
@@ -121,6 +122,11 @@ class CmsParseResult:
     errors: tuple[str, ...] = ()
     #: Non-fatal anomalies (unparseable certificate, certificate cap reached, ...).
     warnings: tuple[str, ...] = ()
+    #: Count of parsed SignerInfo entries in ``signerInfos``.
+    signer_count: int = 0
+    #: Subset of ``certificates`` matched to ``SignerInfo.sid`` (order-independent of cert set).
+    signer_certificates: tuple[CertInfo, ...] = ()
+    signer_cert_details: tuple[ParsedCertDetail, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -263,6 +269,28 @@ def _children(
     )
 
 
+def _validate_algorithm_identifier(
+    buf: memoryview,
+    tlv: _Tlv,
+    depth: int,
+    *,
+    budget: list[int],
+    allow_ber: bool,
+    err_code: str,
+) -> None:
+    if tlv[0] != _TAG_SEQUENCE:
+        raise DerError(err_code)
+    try:
+        alg_kids = _children(
+            buf, tlv[2], tlv[3], depth, max_items=2, budget=budget, allow_ber=allow_ber
+        )
+    except DerError as exc:
+        raise DerError(err_code) from exc
+    if not alg_kids or alg_kids[0][0] != _TAG_OID:
+        raise DerError(err_code)
+    decode_oid(bytes(buf[alg_kids[0][2]:alg_kids[0][3]]))
+
+
 def decode_oid(raw: bytes) -> str:
     if not raw:
         raise DerError("oid_empty")
@@ -297,17 +325,20 @@ def _decode_string(tag: int, raw: bytes) -> str:
         raise DerError("x509_constructed_string")
     if len(raw) > MAX_DN_VALUE_BYTES:
         raise DerError("x509_dn_value_too_long")
-    if tag == 0x1E:
-        return raw.decode("utf-16-be", errors="replace")
-    if tag == 0x1C:
-        return raw.decode("utf-32-be", errors="replace")
     if tag == 0x14:
         return raw.decode("latin-1")
-    if tag in (0x13, 0x16, 0x12, 0x1A):
-        return raw.decode("ascii", errors="replace")
     if tag == 0x03:
         return raw.hex()
-    return raw.decode("utf-8", errors="replace")
+    try:
+        if tag == 0x1E:
+            return raw.decode("utf-16-be", errors="strict")
+        if tag == 0x1C:
+            return raw.decode("utf-32-be", errors="strict")
+        if tag in (0x13, 0x16, 0x12, 0x1A):
+            return raw.decode("ascii", errors="strict")
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise DerError("x509_bad_dn_string") from exc
 
 
 def _escape_dn_value(val: str) -> str:
@@ -324,20 +355,26 @@ def _escape_dn_value(val: str) -> str:
     return lead + val
 
 
-def _parse_name(buf: memoryview, start: int, end: int, depth: int, budget: list[int]) -> str:
+def _parse_name(
+    buf: memoryview, start: int, end: int, depth: int, budget: list[int],
+    *, allow_ber: bool = False,
+) -> str:
     rdns: list[str] = []
     for tag, _tlv, r_start, r_end, _n in _iter_children(
-        buf, start, end, depth, budget=budget, max_items=MAX_RDNS
+        buf, start, end, depth, budget=budget, max_items=MAX_RDNS, allow_ber=allow_ber
     ):
         if tag != _TAG_SET:
             raise DerError("x509_bad_rdn")
         parts: list[str] = []
         for a_tag, _a, a_start, a_end, _an in _iter_children(
-            buf, r_start, r_end, depth + 1, budget=budget, max_items=MAX_RDN_ATTRS
+            buf, r_start, r_end, depth + 1, budget=budget, max_items=MAX_RDN_ATTRS,
+            allow_ber=allow_ber,
         ):
             if a_tag != _TAG_SEQUENCE:
                 raise DerError("x509_bad_attribute")
-            pair = _children(buf, a_start, a_end, depth + 2, max_items=2, budget=budget)
+            pair = _children(
+                buf, a_start, a_end, depth + 2, max_items=2, budget=budget, allow_ber=allow_ber
+            )
             if len(pair) != 2 or pair[0][0] != _TAG_OID:
                 raise DerError("x509_bad_attribute")
             oid = decode_oid(bytes(buf[pair[0][2]:pair[0][3]]))
@@ -399,6 +436,14 @@ def _check_algorithm_identifier(
     if not kids or kids[0][0] != _TAG_OID:
         raise DerError("x509_bad_algorithm")
     decode_oid(bytes(buf[kids[0][2]:kids[0][3]]))
+    if (
+        len(kids) == 2
+        and (_leading_tag_byte(kids[1][0]) & 0x20) != 0
+        and kids[1][2] < kids[1][3]
+    ):
+        _validate_der_subtree(
+            buf, kids[1][2], kids[1][3], depth + 2, budget=budget, allow_ber=False
+        )
 
 
 def _check_bit_string(buf: memoryview, field: _Tlv, reason: str) -> None:
@@ -458,7 +503,7 @@ def _check_tbs_trailers(
 
 def _build(
     cert_der: bytes, scheme: str, *, subject: str, issuer: str, serial: int,
-    not_before: str, not_after: str,
+    not_before: str, not_after: str, is_ca: bool | None = None,
 ) -> tuple[CertInfo, ParsedCertDetail]:
     sha256 = hashlib.sha256(cert_der).hexdigest()
     lowered = f"{subject}\n{issuer}".lower()
@@ -471,6 +516,7 @@ def _build(
         sha256=sha256, serial_number=format(serial, "x"),
         subject=subject, issuer=issuer, not_before=not_before, not_after=not_after,
         is_self_issued=bool(subject and subject == issuer), der_len=len(cert_der),
+        is_ca=is_ca,
     )
     return info, detail
 
@@ -513,13 +559,91 @@ def parse_x509_der_stdlib(
         subject = _parse_name(buf, subject_f[2], subject_f[3], 3, budget)
         _check_spki(buf, spki_f, 3, budget)
         _check_tbs_trailers(buf, fields[6:], 3, budget)
+        is_ca: bool | None = None
+        for trailer in fields[6:]:
+            if trailer[0] != 0xA3:
+                continue
+            ext_wrap = _children(buf, trailer[2], trailer[3], 3, max_items=1, budget=budget)
+            if not ext_wrap or ext_wrap[0][0] != _TAG_SEQUENCE:
+                break
+            for ext_tag, _, e_start, e_end, _ in _iter_children(
+                buf, ext_wrap[0][2], ext_wrap[0][3], 4, budget=budget, max_items=64
+            ):
+                if ext_tag != _TAG_SEQUENCE:
+                    continue
+                ekids = _children(buf, e_start, e_end, 5, max_items=3, budget=budget)
+                if len(ekids) >= 2 and ekids[0][0] == _TAG_OID:
+                    if decode_oid(bytes(buf[ekids[0][2]:ekids[0][3]])) == "2.5.29.19":
+                        val_f = ekids[-1]
+                        if val_f[0] == _TAG_OCTET_STRING:
+                            bc_tag, bc_vs, bc_ve, bc_nxt = read_der_tlv(
+                                buf, val_f[2], val_f[3], depth=6, budget=budget
+                            )
+                            if bc_tag == _TAG_SEQUENCE and bc_nxt == val_f[3]:
+                                bc_kids = _children(buf, bc_vs, bc_ve, 7, max_items=2, budget=budget)
+                                if bc_kids and bc_kids[0][0] == 0x01 and bc_kids[0][3] - bc_kids[0][2] == 1:
+                                    is_ca = buf[bc_kids[0][2]] != 0
+                                else:
+                                    is_ca = False
+                        break
     except DerError as exc:
         logger.debug("stdlib X.509 parse rejected certificate (%s)", exc)
         return None
     return _build(
         cert_der, scheme, subject=subject, issuer=issuer, serial=serial,
-        not_before=not_before, not_after=not_after,
+        not_before=not_before, not_after=not_after, is_ca=is_ca,
     )
+
+
+def _cert_stdlib_ias_and_ski(
+    cert_der: bytes,
+) -> tuple[tuple[str, str] | None, bytes | None]:
+    """Extract stdlib ``(issuer_dn_lower, serial_hex)`` and optional SKI (OID 2.5.29.14)."""
+    budget = [0]
+    try:
+        buf = memoryview(cert_der)
+        tag, c_start, c_end, nxt = read_der_tlv(buf, 0, len(buf), depth=0)
+        if tag != _TAG_SEQUENCE or nxt != len(buf):
+            return None, None
+        tbs_tag, t_start, t_end, _ = read_der_tlv(buf, c_start, c_end, depth=1, budget=budget)
+        if tbs_tag != _TAG_SEQUENCE:
+            return None, None
+        fields = _children(buf, t_start, t_end, 2, max_items=10, budget=budget)
+        if fields and fields[0][0] == _TAG_CTX0:
+            fields = fields[1:]
+        if len(fields) < 6 or fields[2][0] != _TAG_SEQUENCE:
+            return None, None
+        serial = _parse_serial(buf, fields[0])
+        issuer = _parse_name(buf, fields[2][2], fields[2][3], 3, budget)
+        ias = (issuer.lower(), format(serial, "x"))
+        ski: bytes | None = None
+        for trailer in fields[6:]:
+            if trailer[0] != 0xA3:
+                continue
+            ext_wrap = _children(buf, trailer[2], trailer[3], 3, max_items=1, budget=budget)
+            if not ext_wrap or ext_wrap[0][0] != _TAG_SEQUENCE:
+                break
+            for ext_tag, _, e_start, e_end, _ in _iter_children(
+                buf, ext_wrap[0][2], ext_wrap[0][3], 4, budget=budget, max_items=64
+            ):
+                if ext_tag != _TAG_SEQUENCE:
+                    continue
+                ekids = _children(buf, e_start, e_end, 5, max_items=3, budget=budget)
+                if len(ekids) < 2 or ekids[0][0] != _TAG_OID:
+                    continue
+                if decode_oid(bytes(buf[ekids[0][2]:ekids[0][3]])) == "2.5.29.14":
+                    val_f = ekids[-1]
+                    if val_f[0] == _TAG_OCTET_STRING:
+                        s_tag, s_vs, s_ve, s_nxt = read_der_tlv(
+                            buf, val_f[2], val_f[3], depth=6, budget=budget
+                        )
+                        if s_tag == _TAG_OCTET_STRING and s_nxt == val_f[3] and 1 <= s_ve - s_vs <= 128:
+                            ski = bytes(buf[s_vs:s_ve])
+                    break
+        return ias, ski
+    except DerError as exc:
+        logger.debug("Skipping stdlib IAS/SKI extraction (%s)", exc)
+        return None, None
 
 
 def _parse_x509_cryptography(
@@ -539,12 +663,18 @@ def _parse_x509_cryptography(
         before = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before
         after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after
         serial = cert.serial_number
+        is_ca: bool | None = None
+        try:
+            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints)
+            is_ca = bool(bc.value.ca)
+        except x509.ExtensionNotFound:
+            is_ca = None
     except Exception as exc:  # noqa: BLE001 - untrusted DER: any rejection is final, no fallback
         logger.debug("cryptography rejected X.509 DER (%s)", type(exc).__name__)
         return None
     return _build(
         cert_der, scheme, subject=subject, issuer=issuer, serial=serial,
-        not_before=_iso_utc(before), not_after=_iso_utc(after),
+        not_before=_iso_utc(before), not_after=_iso_utc(after), is_ca=is_ca,
     )
 
 
@@ -730,7 +860,10 @@ def parse_cms_signed_data(
         warnings: dict[str, None] = {}
         certs: list[CertInfo] = []
         details: list[ParsedCertDetail] = []
+        cert_ias_ski: list[tuple[tuple[str, str] | None, bytes | None]] = []
         seen: set[str] = set()
+        signer_count = 0
+        signer_ids: list[tuple[str, tuple[str, str] | bytes]] = []
         stage = 0  # RFC 5652 5.1: [0] certificates, then [1] crls, then signerInfos SET.
         for f_tag, _tlv, f_start, f_end, _n in fields[3:]:
             rank = {_TAG_CTX0: 1, _TAG_CTX1: 2, _TAG_SET: 3}.get(f_tag)
@@ -751,6 +884,82 @@ def parse_cms_signed_data(
                     _validate_der_subtree(
                         buf, si_start, si_end, sd_depth + 2, budget=budget, allow_ber=allow_ber
                     )
+                    try:
+                        si_kids = _children(
+                            buf, si_start, si_end, sd_depth + 2,
+                            max_items=8, budget=budget, allow_ber=allow_ber,
+                        )
+                        if len(si_kids) < 5:
+                            raise DerError("cms_signer_info_truncated")
+                        v_tag, _, v_start, v_end, _ = si_kids[0]
+                        sid_tag, _, sid_start, sid_end, _ = si_kids[1]
+                        if v_tag != _TAG_INTEGER or not 1 <= v_end - v_start <= 2:
+                            raise DerError("cms_signer_info_bad_version")
+                        _check_canonical_integer(buf[v_start:v_end], "cms_signer_info_bad_version")
+                        ver_int = int.from_bytes(buf[v_start:v_end], "big", signed=False)
+                        parsed_sid: tuple[str, tuple[str, str] | bytes]
+                        if ver_int == 1 and sid_tag == _TAG_SEQUENCE:
+                            ias = _children(
+                                buf, sid_start, sid_end, sd_depth + 3,
+                                max_items=2, budget=budget, allow_ber=allow_ber,
+                            )
+                            if (
+                                len(ias) != 2
+                                or ias[0][0] != _TAG_SEQUENCE
+                                or ias[1][0] != _TAG_INTEGER
+                                or not 1 <= ias[1][3] - ias[1][2] <= MAX_SERIAL_BYTES
+                            ):
+                                raise DerError("cms_signer_info_bad_sid")
+                            serial_int = _parse_serial(buf, ias[1])
+                            issuer_dn = _parse_name(
+                                buf, ias[0][2], ias[0][3], sd_depth + 4, budget,
+                                allow_ber=allow_ber,
+                            )
+                            parsed_sid = ("ias", (issuer_dn.lower(), format(serial_int, "x")))
+                        elif ver_int == 3 and sid_tag == 0x80 and 1 <= sid_end - sid_start <= 128:
+                            parsed_sid = ("ski", bytes(buf[sid_start:sid_end]))
+                        else:
+                            raise DerError("cms_signer_info_bad_sid")
+                        k_idx = 2
+                        _validate_algorithm_identifier(
+                            buf, si_kids[k_idx], sd_depth + 3,
+                            budget=budget, allow_ber=allow_ber,
+                            err_code="cms_signer_info_bad_digest_alg",
+                        )
+                        k_idx += 1
+                        if k_idx < len(si_kids) and si_kids[k_idx][0] == _TAG_CTX0:  # signedAttrs
+                            k_idx += 1
+                        if k_idx + 1 >= len(si_kids):
+                            raise DerError("cms_signer_info_truncated")
+                        _validate_algorithm_identifier(
+                            buf, si_kids[k_idx], sd_depth + 3,
+                            budget=budget, allow_ber=allow_ber,
+                            err_code="cms_signer_info_bad_sig_alg",
+                        )
+                        sig_tlv = si_kids[k_idx + 1]
+                        if sig_tlv[0] == _TAG_OCTET_STRING:
+                            if sig_tlv[3] <= sig_tlv[2]:
+                                raise DerError("cms_signer_info_bad_signature")
+                        elif allow_ber and sig_tlv[0] == _TAG_CONSTRUCTED_OCTET_STRING:
+                            sig_chunks: list[bytes] = []
+                            _octet_chunks(
+                                buf, sig_tlv[2], sig_tlv[3], sd_depth + 3, sig_chunks,
+                                budget=budget, chunks_seen=[1], total=[0], allow_ber=True,
+                            )
+                            if sum(len(chunk) for chunk in sig_chunks) == 0:
+                                raise DerError("cms_signer_info_bad_signature")
+                        else:
+                            raise DerError("cms_signer_info_bad_signature")
+                        k_idx += 2
+                        if k_idx < len(si_kids) and si_kids[k_idx][0] == _TAG_CTX1:  # unsignedAttrs
+                            k_idx += 1
+                        if k_idx != len(si_kids):
+                            raise DerError("cms_signer_info_trailing_field")
+                        signer_count += 1
+                        signer_ids.append(parsed_sid)
+                    except DerError as exc:
+                        warnings["cms_signer_info_malformed"] = None
+                        logger.debug("Skipping malformed SignerInfo (%s)", exc)
                 continue
             attempted = 0
             # An indefinite [0] already excludes its EOC from [f_start, f_end); the
@@ -766,7 +975,8 @@ def parse_cms_signed_data(
                     logger.debug("Skipping non-X.509 CMS certificate choice tag 0x%x", c_tag)
                     warnings["cms_non_x509_certificate_skipped"] = None
                     continue
-                parsed = parse_x509_der(bytes(buf[c_tlv:c_next]), scheme=scheme)
+                cert_der = bytes(buf[c_tlv:c_next])
+                parsed = parse_x509_der(cert_der, scheme=scheme)
                 if parsed is None:
                     warnings["cms_certificate_unparseable"] = None
                     continue
@@ -775,12 +985,55 @@ def parse_cms_signed_data(
                 seen.add(parsed[1].sha256)
                 certs.append(parsed[0])
                 details.append(parsed[1])
+                cert_ias_ski.append(_cert_stdlib_ias_and_ski(cert_der))
         if stage < 3:
             warnings["cms_signer_infos_missing"] = None
     except DerError as exc:
         logger.debug("CMS SignedData rejected (%s)", exc)
         return _failure(str(exc))
+    signer_certs: list[CertInfo] = []
+    signer_details: list[ParsedCertDetail] = []
+    if signer_ids and details:
+        by_ias: dict[tuple[str, str], tuple[CertInfo, ParsedCertDetail] | None] = {}
+        by_ski: dict[bytes, tuple[CertInfo, ParsedCertDetail] | None] = {}
+        for c, d, (std_ias, ski) in zip(certs, details, cert_ias_ski):
+            ias_key = std_ias if std_ias is not None else (
+                d.issuer.lower(), d.serial_number.lower().lstrip("0") or "0"
+            )
+            if ias_key in by_ias:
+                prev_ias = by_ias[ias_key]
+                if prev_ias is not None and prev_ias[1].sha256 != d.sha256:
+                    by_ias[ias_key] = None
+            else:
+                by_ias[ias_key] = (c, d)
+            if ski is not None:
+                if ski in by_ski:
+                    prev_ski = by_ski[ski]
+                    if prev_ski is not None and prev_ski[1].sha256 != d.sha256:
+                        by_ski[ski] = None
+                else:
+                    by_ski[ski] = (c, d)
+        seen_signers: set[str] = set()
+        for sid_kind, sid_val in signer_ids:
+            hit: tuple[CertInfo, ParsedCertDetail] | None = None
+            if sid_kind == "ias" and isinstance(sid_val, tuple):
+                if sid_val in by_ias:
+                    hit = by_ias[sid_val]
+                    if hit is None:
+                        warnings["cms_signer_cert_ambiguous"] = None
+                        continue
+            elif sid_kind == "ski" and isinstance(sid_val, bytes):
+                if sid_val in by_ski:
+                    hit = by_ski[sid_val]
+                    if hit is None:
+                        warnings["cms_signer_cert_ambiguous"] = None
+                        continue
+            if hit is not None and hit[1].sha256 not in seen_signers:
+                seen_signers.add(hit[1].sha256)
+                signer_certs.append(hit[0])
+                signer_details.append(hit[1])
     return CmsParseResult(
         content_type_oid=content_oid, encap_content=encap, certificates=tuple(certs),
-        cert_details=tuple(details), warnings=tuple(warnings),
+        cert_details=tuple(details), warnings=tuple(warnings), signer_count=signer_count,
+        signer_certificates=tuple(signer_certs), signer_cert_details=tuple(signer_details),
     )

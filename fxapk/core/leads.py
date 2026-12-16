@@ -41,6 +41,7 @@ from fxapk.core.models import (
 from fxapk.network.categories import CAT_CLOUD, CAT_HOSTING_RESELLER, CAT_IDC
 from fxapk.core.source_status import provider_payload_if_hit
 from fxapk.core.admission import ADMISSION_NOTE, DOWNGRADE_ADMISSION, admitted_refs, evaluate_usage
+from fxapk.core.textutil import host_is_private
 
 logger = logging.getLogger(__name__)
 
@@ -1681,11 +1682,20 @@ def _domain_lead(ep: Endpoint, online: bool = True) -> Lead:
         evidence_to_obtain.append("RDAP / WHOIS / ICP 备案主体信息")
 
     confidence = Confidence.HIGH if subject else Confidence.MEDIUM
+    is_private_domain = bool(ep.is_private or host_is_private(ep.value))
 
-    # infra 分级：命中已知基础设施→无需调证；私网/无效→待核；否则→建议调证。
-    advice, cls_reason = infra.classify_domain(ep.value)
-    distribution_edge = tenant_distribution_edge(ep.value, dns)
-    cdn = forensic.cdn_vendor(dns)
+    # infra 分级：命中已知基础设施→无需调证；私网/无效→无需调证或待核；否则→建议调证。
+    if is_private_domain and not enriched:
+        where = "内网/私网保留域名（无公网注册商可调证）"
+        evidence_to_obtain = []
+        confidence = Confidence.LOW
+        advice, cls_reason = infra.ADVICE_SKIP, "私网/本机保留域名，不发起公网注册商调证"
+        distribution_edge = None
+        cdn = None
+    else:
+        advice, cls_reason = infra.classify_domain(ep.value)
+        distribution_edge = tenant_distribution_edge(ep.value, dns)
+        cdn = forensic.cdn_vendor(dns)
     if distribution_edge is not None:
         provider = str(distribution_edge.get("request_target") or "")
         distribution_domain = str(distribution_edge.get("distribution_domain") or "")

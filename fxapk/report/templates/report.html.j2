@@ -841,6 +841,27 @@
     {% endif %}
     {% endif %}
 
+    {% set ios_info = meta.get("ios_bundle") %}
+    {% if ios_info is mapping %}
+    <h3>iOS 样本与描述文件</h3>
+    <div class="kv">
+      <div class="k">样本形态</div><div class="mono">{{ ios_info.get("kind") or "ios" }}</div>
+      {% if ios_info.get("app_name") %}<div class="k">应用名称</div><div>{{ ios_info.get("app_name") }}</div>{% endif %}
+      {% if ios_info.get("bundle_id") %}<div class="k">Bundle ID</div><div class="mono">{{ ios_info.get("bundle_id") }}</div>{% endif %}
+      {% if ios_info.get("version_name") %}<div class="k">版本</div><div class="mono">{{ ios_info.get("version_name") }}{% if ios_info.get("version_code") %} ({{ ios_info.get("version_code") }}){% endif %}</div>{% endif %}
+      {% if ios_info.get("architectures") is sequence and ios_info.get("architectures") is not string and ios_info.get("architectures") %}<div class="k">架构</div><div class="mono">{{ ios_info.get("architectures") | join(", ") }}</div>{% endif %}
+      {% if ios_info.get("provision_type") %}<div class="k">签名描述类型</div><div class="mono">{{ ios_info.get("provision_type") }}</div>{% endif %}
+      {% if ios_info.get("profile_team_id") or ios_info.get("team_name") %}<div class="k">描述文件 Team</div><div class="mono">{{ ios_info.get("profile_team_id") or "未声明" }}{% if ios_info.get("team_name") %} · {{ ios_info.get("team_name") }}{% endif %}</div>{% endif %}
+      {% if ios_info.get("executable_team_id") %}<div class="k">可执行文件 Team ID</div><div class="mono">{{ ios_info.get("executable_team_id") }}</div>{% endif %}
+      {% if not ios_info.get("profile_team_id") and not ios_info.get("executable_team_id") and ios_info.get("team_id") %}<div class="k">Team ID</div><div class="mono">{{ ios_info.get("team_id") }}</div>{% endif %}
+      {% if ios_info.get("provisioned_device_count") %}<div class="k">登记 UDID 数</div><div class="mono">{{ ios_info.get("provisioned_device_count") }}</div>{% endif %}
+      {% if ios_info.get("cdhash") %}<div class="k">CDHash</div><div class="mono">{{ ios_info.get("cdhash") }}</div>{% endif %}
+    </div>
+    {% if ios_info.get("is_encrypted") %}
+    <div class="harden-warn">⚠ 主 Mach-O 含 FairPlay 加密段（cryptid != 0），静态字符串与端点可能不完整。</div>
+    {% endif %}
+    {% endif %}
+
     {% set flutter = meta.get("flutter_analysis") %}
     {% if flutter is mapping %}
     <div class="harden-ok" style="background:#eff6ff;color:#1e40af;border-color:#bfdbfe">

@@ -133,17 +133,25 @@ def ip_is_private(ip: ipaddress.IPv4Address) -> bool:
     )
 
 
+_PRIVATE_RESERVED_SUFFIXES: tuple[str, ...] = (
+    ".localhost",    # RFC 6761：恒指回环
+    ".local",        # RFC 6762：mDNS 链路本地
+    ".home.arpa",    # RFC 8375：家庭网络
+    ".localdomain",  # 本机后缀，不可路由
+    ".internal",     # ICANN SSAC113：私网专用保留顶级域
+    ".lan",          # 常见局域网后缀，不可路由
+)
+
+
 def host_is_private(host: str) -> bool:
-    """host 本身若是 IPv4 字面量且私网 → True；否则按本机别名 / .local 等判定。"""
-    ip = parse_ipv4(host)
+    """host 本身若是 IPv4 字面量且私网 → True；否则按本机别名 / 保留私网后缀判定。"""
+    bare = host.strip().lower().rstrip(".")
+    ip = parse_ipv4(bare)
     if ip is not None:
         return ip_is_private(ip)
-    # 常见局域网/本机别名
-    if host in ("localhost", "localhost.localdomain"):
+    if bare in ("localhost", "localhost.localdomain"):
         return True
-    if host.endswith(".local") or host.endswith(".lan") or host.endswith(".internal"):
-        return True
-    return False
+    return any(bare == suffix.lstrip(".") or bare.endswith(suffix) for suffix in _PRIVATE_RESERVED_SUFFIXES)
 
 
 def valid_url_host(host: str) -> bool:

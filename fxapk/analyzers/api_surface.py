@@ -30,15 +30,19 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from fxapk.analyzers._common import (
+    HBC_MAGICS,
     TEXT_RESOURCE_PREFIXES,
     TEXT_RESOURCE_SUFFIXES,
     app_so_paths,
     collect_dex_strings,
+    ios_bundle_member_sets,
+    ios_incomplete_plist_members,
     is_text_resource,
     iter_bounded_so_bytes,
+    record_evidence_source,
 )
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer
@@ -398,8 +402,9 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
 
         # path -> 出现过的来源集合（dex/native/asset）。先聚合去重，再统一分类计数。
         raw: dict[str, set[str]] = {}
+        locators: dict[tuple[str, str], str] = {}
         for scan, label in (
-            (self._scan_dex, "dex 字符串"),
+            (lambda c, r, res: self._scan_dex(c, r, res, locators=locators), "dex 字符串"),
             (self._scan_native, "native .so"),
             (self._scan_assets, "assets"),
         ):
@@ -444,7 +449,12 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
                 continue
 
             sems = semantics_for(path)
-            ep = {"path": path, "semantics": sems, "source": ",".join(sorted(raw[path]))}
+            src_csv = ",".join(sorted(raw[path]))
+            canon_src = _canonical_source(src_csv)
+            loc_key = (path, "asset" if canon_src == "resource" else canon_src)
+            ep: dict[str, Any] = {"path": path, "semantics": sems, "source": src_csv}
+            if loc_key in locators:
+                ep["locator"] = locators[loc_key]
             endpoints.append(ep)
             counts["own"] += 1
             for s in sems:
@@ -481,13 +491,43 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
     # ------------------------------------------------------------------
 
     def _scan_dex(
-        self, ctx: "AnalysisContext", raw: dict[str, set[str]], result: AnalyzerResult
+        self,
+        ctx: "AnalysisContext",
+        raw: dict[str, set[str]],
+        result: AnalyzerResult,
+        *,
+        locators: dict[tuple[str, str], str] | None = None,
     ) -> None:
         """DEX 字符串池：含类型描述符（`Lcom/…;`）——第 1 层过滤即为此而设。
 
         ★传 ``result`` 让截断可被观察到：本分析器提的是后端接口面，截断意味着可能漏掉接口，
         而"没提到某接口"与"没扫到那段"对读报告的人是完全不同的两件事。
         """
+        platform = str(getattr(ctx, "platform", "android") or "android").strip().lower()
+        if platform not in {"android", ""}:
+            rec_fn = getattr(ctx, "dex_string_records", None)
+            if callable(rec_fn):
+                from fxapk.analyzers._common import _MAX_DEX_STRINGS, is_ios_profile_non_url_record
+
+                for idx, rec in enumerate(cast("Any", rec_fn)()):
+                    if idx >= _MAX_DEX_STRINGS:
+                        result.meta["dex_strings_truncated"] = True
+                        break
+                    val = getattr(rec, "value", None)
+                    if not isinstance(val, str) or not val or is_ios_profile_non_url_record(rec):
+                        continue
+                    src, loc = record_evidence_source(
+                        rec,
+                        default_source="dex",
+                        default_location="binary_strings",
+                        fallback_platform=platform,
+                    )
+                    tag = "asset" if src == "resource" else src
+                    for m in _PATH_RE.findall(val):
+                        raw.setdefault(m, set()).add(tag)
+                        if locators is not None and (m, tag) not in locators:
+                            locators[(m, tag)] = loc
+                return
         _ok, strings = collect_dex_strings(ctx, self.name, result=result)
         for s in strings:
             for m in _PATH_RE.findall(s):
@@ -540,6 +580,9 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
             logger.exception("[%s] list_files 失败，跳过 assets 扫描", self.name)
             result.meta["api_surface_asset_list_failed"] = 1
             return
+        ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
+        ios_incomplete_plists = ios_incomplete_plist_members(ctx)
+        is_ios_platform = str(getattr(ctx, "platform", "android") or "android").strip().lower() == "ios"
         budget = _MAX_TOTAL_ASSET_BYTES
         scanned = 0
         oversize = 0
@@ -547,6 +590,11 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
         budget_hit = False
         for path in files:
             if not isinstance(path, str):
+                continue
+            if path in ios_hermes or path in ios_parsed_plists:
+                continue
+            if path in ios_incomplete_plists:
+                read_failed += 1
                 continue
             if scanned >= _MAX_ASSETS or budget <= 0:
                 # ★此前这里连日志都没有：达上限即静默停扫，空接口面与「确实没有」完全同形。
@@ -557,7 +605,8 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
                 and path.replace("\\", "/").lower().startswith("web/")
                 and path.lower().endswith(TEXT_RESOURCE_SUFFIXES)
             )
-            if not is_web_text and not is_text_resource(
+            is_ios_jsbundle = is_ios_platform and path.lower().endswith(".jsbundle")
+            if not is_web_text and not is_ios_jsbundle and not is_text_resource(
                 path, suffixes=TEXT_RESOURCE_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
             ):
                 continue
@@ -574,8 +623,8 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
                 read_failed += 1
                 logger.debug("[%s] 读 asset 失败，跳过：%s", self.name, path, exc_info=True)
                 continue
-            if not data:
-                continue  # 空文件不是覆盖缺口
+            if not data or bytes(data[:8]) in HBC_MAGICS:
+                continue  # 空文件或 Hermes 字节码不是文本资源覆盖缺口
             if len(data) > _MAX_ASSET_BYTES:
                 oversize += 1
                 continue
@@ -639,7 +688,11 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
                 "（发函对象是域名/IP），本清单用于研判后端功能与拼配置 URL。"
             ),
             evidences=[
-                Evidence(source=_canonical_source(e["source"]), location=e["path"], snippet=e["path"])
+                Evidence(
+                    source=_canonical_source(e["source"]),
+                    location=str(e.get("locator") or e["path"]),
+                    snippet=e["path"],
+                )
                 for e in sample
             ],
         )
@@ -660,7 +713,11 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
                 "确认功能落地后据此向后端服务器（域名/IP 归属方）依法调取相关记录。"
             ),
             evidences=[
-                Evidence(source=_canonical_source(e["source"]), location=e["path"], snippet=e["path"])
+                Evidence(
+                    source=_canonical_source(e["source"]),
+                    location=str(e.get("locator") or e["path"]),
+                    snippet=e["path"],
+                )
                 for e in eps[:_MAX_EVIDENCE]
             ],
         )

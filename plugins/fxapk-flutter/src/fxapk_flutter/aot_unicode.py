@@ -1599,3 +1599,201 @@ def extract_aot_static_candidates(raw: _BytesLike) -> dict[str, object]:
             "url_records": [],
             "business_terms": [],
         }
+
+
+_IOS_ASCII_RUN_RE = re.compile(rb"[\x20-\x7e]{12,4096}")
+_IOS_UTF16LE_RUN_RE = re.compile(rb"(?:[\x20-\x7e]\x00|[\x00-\xff][\x4e-\x9f\x30\xff]){2,2048}")
+
+
+def _ios_unavailable(reason: str) -> dict[str, object]:
+    return {
+        "available": False,
+        "status": "unavailable",
+        "reason": reason,
+        "urls": [],
+        "url_records": [],
+        "business_terms": [],
+    }
+
+
+def extract_ios_macho_aot_candidates(raw: _BytesLike) -> dict[str, object]:
+    """Docker-free bounded heuristic URL & Chinese business-term scan over iOS ARM64 App.framework.
+
+    Reuses :mod:`fxapk.core.macho_static` to select the ARM64 slice (preserving the slice's
+    member-relative base offset for Fat Mach-Os) and resolve ``_kDartVmSnapshotData`` /
+    ``_kDartIsolateSnapshotData`` across both ``LC_SYMTAB`` and the export trie.
+    """
+    if len(raw) > MAX_FILE:
+        return _ios_unavailable("budget")
+    from fxapk.core.macho_static import find_macho_symbol_offsets, parse_macho
+
+    parsed = parse_macho(raw, extract_strings=False)
+    if not parsed.ok or parsed.selected_arch not in {"arm64", "arm64e"} or parsed.slice_size < 32:
+        return _ios_unavailable("unsupported_macho")
+    slice_mv, syms = find_macho_symbol_offsets(
+        raw, frozenset({"_kDartVmSnapshotData", "_kDartIsolateSnapshotData"})
+    )
+    vm_off = syms.get("_kDartVmSnapshotData")
+    iso_off = syms.get("_kDartIsolateSnapshotData")
+    if vm_off is None or iso_off is None:
+        return _ios_unavailable("snapshot_symbols")
+    if vm_off == iso_off or vm_off + 56 > len(slice_mv) or iso_off + 56 > len(slice_mv):
+        return _ios_unavailable("invalid_layout")
+    vm_magic, vm_len, vm_kind = struct.unpack_from("<Iqq", slice_mv, vm_off)
+    iso_magic, iso_len, iso_kind = struct.unpack_from("<Iqq", slice_mv, iso_off)
+    if vm_magic != 0xDCDCF5F5 or iso_magic != 0xDCDCF5F5 or vm_kind != 3 or iso_kind != 3:
+        return _ios_unavailable("invalid_layout")
+    if (
+        vm_len <= 48
+        or iso_len <= 48
+        or vm_off + 4 + vm_len > len(slice_mv)
+        or iso_off + 4 + iso_len > len(slice_mv)
+    ):
+        return _ios_unavailable("invalid_layout")
+    vm_snap = bytes(slice_mv[vm_off + 20 : vm_off + 52])
+    iso_snap = bytes(slice_mv[iso_off + 20 : iso_off + 52])
+    if vm_snap != iso_snap or not all(c in b"0123456789abcdef" for c in iso_snap):
+        return _ios_unavailable("invalid_layout")
+    vm_end = vm_off + 4 + vm_len
+    iso_end = iso_off + 4 + iso_len
+    for clo, chi in parsed.crypt_ranges:
+        if chi > clo and ((vm_off < chi and clo < vm_end) or (iso_off < chi and clo < iso_end)):
+            return _ios_unavailable("encrypted_macho_payload")
+    iso_span = min(iso_len + 4, _MAX_CLUSTER_BYTES)
+    budget_clipped = (iso_len + 4) > _MAX_CLUSTER_BYTES
+    scan_truncated = budget_clipped
+    region = bytes(slice_mv[iso_off + 52 : iso_off + iso_span])
+    nul_flags = region.find(b"\x00", 0, 1024)
+    flags_bytes = region[:nul_flags] if nul_flags > 0 else b""
+    body_start = (nul_flags + 1) if nul_flags > 0 else 0
+    body = region[body_start:]
+    base_off = parsed.slice_offset + iso_off + 52 + body_start
+
+    profile = _VERIFIED_PROFILES.get(iso_snap)
+    dart_hint = profile.dart_version if profile is not None else "unknown"
+    urls: list[str] = []
+    url_records: list[dict[str, object]] = []
+    seen_urls: set[str] = set()
+    terms: list[str] = []
+    seen_terms: set[str] = set()
+    ascii_runs = 0
+    wide_runs = 0
+    onebyte_count = 0
+    han_count = 0
+    str_idx = 0
+
+    n_body = len(body)
+    a_pos = 0
+    while a_pos + 12 <= n_body:
+        m = _IOS_ASCII_RUN_RE.search(body, a_pos)
+        if m is None:
+            break
+        if ascii_runs >= _MAX_STRINGS:
+            scan_truncated = True
+            break
+        ascii_runs += 1
+        ms, me = m.start(), m.end()
+        if budget_clipped and me == n_body:
+            # Discard run touching the artificial _MAX_CLUSTER_BYTES boundary so clipped prefixes are never emitted.
+            break
+        if me - ms == 4096 and me < n_body and 0x20 <= body[me] <= 0x7E:
+            # Skip entire overlong printable run so we never emit a split/truncated URL prefix.
+            while me < n_body and 0x20 <= body[me] <= 0x7E:
+                me += 1
+            scan_truncated = True
+            a_pos = me
+            continue
+        a_pos = me
+        raw_run = m.group()
+        if b"://" not in raw_run:
+            continue
+        onebyte_count += 1
+        text = raw_run.decode("ascii", errors="strict")
+        url_text = text
+        if me < n_body and body[me] >= 0x7F:
+            last_ws = max(text.rfind(" "), text.rfind("\t"))
+            url_text = text[:last_ws] if last_ws >= 0 else ""
+        if "://" in url_text:
+            _extract_urls_from_text(
+                url_text, urls, seen_urls, records=url_records,
+                string_index=str_idx, elf_offset=base_off + ms,
+                byte_length=len(raw_run), encoding="latin1",
+            )
+        str_idx += 1
+
+    # Two parity-locked passes over body so even- and odd-aligned UTF-16LE strings never shadow each other.
+    max_steps = _MAX_STRINGS * 4
+    for parity in (0, 1):
+        pos = parity
+        steps = 0
+        while pos + 4 <= n_body:
+            if wide_runs >= _MAX_STRINGS or steps >= max_steps:
+                scan_truncated = True
+                break
+            steps += 1
+            m = _IOS_UTF16LE_RUN_RE.search(body, pos)
+            if m is None:
+                break
+            ms, me = m.start(), m.end()
+            if (ms & 1) != parity:
+                pos = ms + 1
+                continue
+            if budget_clipped and me >= n_body - 1:
+                # Discard UTF-16LE run touching the artificial _MAX_CLUSTER_BYTES boundary (including split trailing code unit).
+                break
+            if me - ms == 4096 and me + 2 <= n_body:
+                cont = _IOS_UTF16LE_RUN_RE.match(body, me - 2)
+                if cont is not None and cont.end() > me:
+                    while cont is not None and cont.end() > me:
+                        me = cont.end()
+                        cont = _IOS_UTF16LE_RUN_RE.match(body, me - 2) if me + 2 <= n_body else None
+                    scan_truncated = True
+                    pos = me
+                    continue
+            raw_run = m.group()
+            pos = me
+            wide_runs += 1
+            text = raw_run.decode("utf-16-le", errors="strict")
+            if _BASIC_HAN.search(text) is not None:
+                han_count += 1
+                phrase = _is_valid_chinese_business_term(text)
+                if phrase is not None and phrase not in seen_terms:
+                    seen_terms.add(phrase)
+                    if len(terms) < _MAX_BUSINESS_TERMS:
+                        terms.append(phrase)
+            if "://" in text:
+                url_text = text
+                if me + 2 <= n_body and int.from_bytes(body[me : me + 2], "little") > 0x20:
+                    last_ws = max(text.rfind(" "), text.rfind("\t"))
+                    url_text = text[:last_ws] if last_ws >= 0 else ""
+                if "://" in url_text:
+                    _extract_urls_from_text(
+                        url_text, urls, seen_urls, records=url_records,
+                        string_index=str_idx, elf_offset=base_off + ms,
+                        byte_length=len(raw_run), encoding="utf16le",
+                    )
+            str_idx += 1
+
+    return {
+        "available": True,
+        "status": "partial",
+        "reason": "ios_isolate_heuristic_scan",
+        "platform": "ios",
+        "snapshot": iso_snap.decode("ascii"),
+        "snapshot_flags": flags_bytes.decode("ascii", errors="ignore"),
+        "dart_version_hint": dart_hint,
+        "canonical_strings": 0,
+        "heuristic_runs": ascii_runs + wide_runs,
+        "scan_truncated": scan_truncated,
+        "onebyte_strings": onebyte_count,
+        "utf16le_objects": wide_runs,
+        "basic_han_objects": han_count,
+        "oversized_strings_skipped": 0,
+        "urls": urls,
+        "url_records": url_records,
+        "url_total_matched": len(seen_urls),
+        "url_budget_truncated": len(seen_urls) > _MAX_EXTRACTED_URLS,
+        "business_terms": terms,
+        "business_term_total_matched": len(seen_terms),
+        "business_term_budget_truncated": len(seen_terms) > _MAX_BUSINESS_TERMS,
+    }
