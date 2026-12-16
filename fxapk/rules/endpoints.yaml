@@ -58,6 +58,20 @@ noise_hosts:
   - "unicode.org"
   - "www.unicode.org"
   - "localhost"
+  # 签名证书标准 CA OCSP / CRL / 时间戳基础设施（Authenticode / Apple CMS 常见）
+  - "ocsp.digicert.com"  # leak-scan: allow DigiCert 公开 CA OCSP 吊销查询域名
+  - "crl3.digicert.com"  # leak-scan: allow DigiCert 公开 CA CRL 吊销列表域名
+  - "crl4.digicert.com"  # leak-scan: allow DigiCert 公开 CA CRL 吊销列表域名
+  - "cacerts.digicert.com"  # leak-scan: allow DigiCert 公开 CA 中间证书 AIA 域名
+  - "timestamp.digicert.com"  # leak-scan: allow DigiCert 公开代码签名时间戳 TSA 域名
+  - "ocsp.sectigo.com"  # leak-scan: allow Sectigo 公开 CA OCSP 吊销查询域名
+  - "crl.sectigo.com"  # leak-scan: allow Sectigo 公开 CA CRL 吊销列表域名
+  - "timestamp.sectigo.com"  # leak-scan: allow Sectigo 公开代码签名时间戳 TSA 域名
+  - "ocsp.apple.com"  # leak-scan: allow Apple PKI 公开 OCSP 吊销查询域名
+  - "crl.apple.com"  # leak-scan: allow Apple PKI 公开 CRL 吊销列表域名
+  - "certs.apple.com"  # leak-scan: allow Apple PKI 公开中间证书 AIA 域名
+  - "ts-ocsp.ws.symantec.com"  # leak-scan: allow Symantec 公开时间戳 OCSP 域名
+  - "ts-crl.ws.symantec.com"  # leak-scan: allow Symantec 公开时间戳 CRL 域名
 
 # ---- 噪音子串（命名空间 URI / 资源标识里常见，整段 URL 含之即丢弃）----
 noise_substrings:
@@ -94,6 +108,13 @@ resource_extensions:
   - ".vue"
   - ".ts"
   - ".sql"
+  - ".mjs"
+  - ".cjs"
+  - ".config"
+  - ".ps1"
+  - ".bat"
+  - ".cmd"
+  - ".vbs"
 
 # 这些目录前缀下的文件也参与资源扫描（覆盖小程序/H5 容器 res/raw/assets 等）。
 resource_dirs:

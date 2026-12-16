@@ -44,6 +44,7 @@ __all__ = [
     "TEXT_RESOURCE_PREFIXES",
     "BINARY_RESOURCE_SUFFIXES",
     "is_text_resource",
+    "decode_text_resource_bytes",
     "snippet_around",
     "scan_text_resources",
     "collect_text_resource_corpus",
@@ -65,8 +66,9 @@ _MAX_DEX_STRINGS = 200_000
 
 # 视为文本、值得做关键字扫描的资源后缀 / 路径前缀（payment / contacts 共用）。
 TEXT_RESOURCE_SUFFIXES: tuple[str, ...] = (
-    ".json", ".xml", ".txt", ".properties", ".js", ".html", ".htm",
-    ".cfg", ".conf", ".ini", ".csv", ".kv", ".plist",
+    ".json", ".xml", ".txt", ".properties", ".js", ".mjs", ".cjs", ".html", ".htm",
+    ".cfg", ".conf", ".config", ".ini", ".csv", ".kv", ".plist",
+    ".ps1", ".bat", ".cmd", ".vbs",
 )
 TEXT_RESOURCE_PREFIXES: tuple[str, ...] = ("assets/", "res/raw/", "res/xml/")
 
@@ -181,6 +183,54 @@ def is_text_resource(
     return low.startswith(prefixes)
 
 
+def decode_text_resource_bytes(
+    raw: bytes | bytearray | memoryview,
+    *,
+    max_bytes: int | None = None,
+) -> str | None:
+    """BOM-aware decode for text resources; returns ``None`` on malformed UTF-16/UTF-32 BOM data."""
+    view = memoryview(raw)
+    mv: memoryview | None = None
+    try:
+        truncated = max_bytes is not None and len(view) > max_bytes
+        mv = view[:max_bytes] if truncated else view
+        n = len(mv)
+        head4 = bytes(mv[:4])
+        if head4 == b"\xff\xfe\x00\x00":
+            encoding, width, byteorder = "utf-32-le", 4, "little"
+        elif head4 == b"\x00\x00\xfe\xff":
+            encoding, width, byteorder = "utf-32-be", 4, "big"
+        elif head4[:2] == b"\xff\xfe":
+            encoding, width, byteorder = "utf-16-le", 2, "little"
+        elif head4[:2] == b"\xfe\xff":
+            encoding, width, byteorder = "utf-16-be", 2, "big"
+        elif head4[:3] == b"\xef\xbb\xbf":
+            return bytes(mv[3:]).decode("utf-8", errors="replace")
+        else:
+            return bytes(mv).decode("utf-8", errors="replace")
+
+        body_len = n - width
+        if truncated:
+            body_len = (body_len // width) * width
+            if width == 2 and body_len >= 2:
+                tail_unit = int.from_bytes(
+                    mv[width + body_len - 2 : width + body_len],
+                    "little" if byteorder == "little" else "big",
+                )
+                if 0xD800 <= tail_unit <= 0xDBFF:
+                    body_len -= 2
+        elif body_len % width != 0:
+            return None
+        try:
+            return bytes(mv[width : width + body_len]).decode(encoding, errors="strict")
+        except UnicodeDecodeError:
+            return None
+    finally:
+        if mv is not None and mv is not view:
+            mv.release()
+        view.release()
+
+
 def snippet_around(text: str, m: object, radius: int = 60) -> str:
     """截取命中位置周边片段，便于人工复核。
 
@@ -240,11 +290,15 @@ def scan_text_resources(
             oversize += 1
             continue
         total += len(data)
-        text = (
-            data.decode("utf-8", errors="replace")
-            if isinstance(data, (bytes, bytearray))
-            else str(data)
-        )
+        if isinstance(data, (bytes, bytearray)):
+            decoded = decode_text_resource_bytes(data)
+            if decoded is None:
+                read_failed += 1
+                logger.debug("[%s] BOM 文本资源解码失败：%s", analyzer_name, path)
+                continue
+            text = decoded
+        else:
+            text = str(data)
         on_text(text, path)
 
     return {
@@ -287,10 +341,14 @@ def collect_text_resource_corpus(
             logger.warning("[%s] read_file 返回非 bytes，跳过：%s", analyzer_name, path)
             continue
         try:
-            text = bytes(raw[:max_bytes]).decode("utf-8", errors="replace")
+            decoded = decode_text_resource_bytes(raw, max_bytes=max_bytes)
         except Exception:
             logger.exception("[%s] 解码资源失败，跳过：%s", analyzer_name, path)
             continue
+        if decoded is None:
+            logger.debug("[%s] BOM 文本资源解码失败，跳过：%s", analyzer_name, path)
+            continue
+        text = decoded
         scanned += 1
         corpus.append(("resource", path, text))
     return corpus

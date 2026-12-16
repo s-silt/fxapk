@@ -118,9 +118,9 @@ RUNTIME_REPORT_NOT_LISTED = "runtime_report_not_listed"
 #: 每个可见性维度实际消费的 ``report.meta`` 原始信号键。快照会记录本轮见到的键集合，
 #: 让后续刷新能区分「合法新增信号」与「旧报告被裁掉了部分输入」。
 _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
-    "manifest": ("apk_validation_ok", "manifest_analysis_failed", "manifest_parse_reason", "package_name"),
+    "manifest": ("platform", "apk_validation_ok", "manifest_analysis_failed", "manifest_parse_reason", "package_name"),
     "dex": (
-        "dex_available", "dex_parse_failed", "dex_scanned", "dex_strings_truncated", "dex_string_pool",
+        "platform", "dex_available", "dex_parse_failed", "dex_scanned", "dex_strings_truncated", "dex_string_pool",
         "is_hardened", "hardening_structural", "extra_dex_visibility", "artifact_lineage", "unpacked",
         "main_dex_visibility", "dex_decode_visibility", "parser_execution",
     ),
@@ -137,9 +137,13 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
 }
 
 
+#: 纯上下文路由键：仅用于多平台语义分支与快照溯源回执，本身不构成任何扫描证据——
+#: 哪怕整份报告只含 ``{"platform": "android"}``（无 ``source`` 限定），也不得触发刷新凭空造快照。
+_CONTEXT_ONLY_INPUT_KEYS = frozenset({"platform"})
+
 #: 弱正向输入：可记入快照溯源/回执，但不构成旧快照（无 ``inputs_seen``）的维度在场判据——
 #: 仅凭它不能冲掉原始扫描/失败信号已丢失的确证盲区。
-_WEAK_INPUT_KEYS = frozenset({"package_name"})
+_WEAK_INPUT_KEYS = frozenset({"package_name"}) | _CONTEXT_ONLY_INPUT_KEYS
 
 
 def input_keys_seen(
@@ -149,13 +153,19 @@ def input_keys_seen(
 
     ``receipt=True``：如实枚举全部输入（快照 ``inputs_seen`` 溯源用）。
     指定 ``source`` 且非 receipt：旧快照兼容的逐维在场判据，排除弱正向键。
+    未指定 ``source`` 且非 receipt：排除纯上下文路由键（如 ``platform``），避免无扫描证据的旧报告被造出快照。
     """
     names = (
         _INPUT_KEYS_BY_SOURCE.get(source, ())
         if source is not None
         else tuple(key for keys in _INPUT_KEYS_BY_SOURCE.values() for key in keys)
     )
-    weak = _WEAK_INPUT_KEYS if source is not None and not receipt else frozenset()
+    if receipt:
+        weak: frozenset[str] = frozenset()
+    elif source is not None:
+        weak = _WEAK_INPUT_KEYS
+    else:
+        weak = _CONTEXT_ONLY_INPUT_KEYS
     return tuple(sorted(key for key in names if key in meta and key not in weak))
 
 
@@ -308,8 +318,11 @@ def _manifest_visibility(meta: dict) -> tuple[str, list[str]]:
             "status": VIS_UNAVAILABLE,
             "reason": f"Manifest 分析未成功完成（{reason}）：清单面不能作穷尽性结论",
         })
-    if isinstance(meta.get("package_name"), str) and meta["package_name"]:
+    platform = _norm_platform(meta)
+    if platform == "android" and isinstance(meta.get("package_name"), str) and meta["package_name"]:
         entries.append({"status": VIS_COMPLETE, "reason": None})
+    if platform in {"ios", "windows"} and not entries:
+        return VIS_UNKNOWN, ["该非 Android 样本不具备 AndroidManifest 清单面"]
     return _join_visibility(entries)
 
 
@@ -414,13 +427,32 @@ def _dex_opaque_pool(meta: dict) -> dict | None:
     return None
 
 
+def _norm_platform(meta: Mapping[str, object]) -> str:
+    raw = meta.get("platform")
+    return (raw.strip().lower() if isinstance(raw, str) else "") or "android"
+
+
+def _dex_unavailable_rule(meta: dict) -> dict | None:
+    if meta.get("dex_available") is not False:
+        return None
+    if _norm_platform(meta) in {"ios", "windows"}:
+        return None
+    return _hit(VIS_UNAVAILABLE, "DEX 解析失败（dex_available=False）")
+
+
+def _dex_not_scanned_rule(meta: dict) -> dict | None:
+    if meta.get("dex_scanned") is not False:
+        return None
+    if _norm_platform(meta) in {"ios", "windows"}:
+        return None
+    return _hit(VIS_UNAVAILABLE, "有分析器未完成 DEX 扫描（dex_scanned=False）")
+
+
 _DEX_RULES: tuple[OrderedVisibilityRule, ...] = (
     OrderedVisibilityRule("dex_parse_failed", lambda m: _hit(
         VIS_UNAVAILABLE, "未取得可解析的 DEX（dex_parse_failed=True）"
     ) if m.get("dex_parse_failed") is True else None),
-    OrderedVisibilityRule("dex_unavailable", lambda m: _hit(
-        VIS_UNAVAILABLE, "DEX 解析失败（dex_available=False）"
-    ) if m.get("dex_available") is False else None),
+    OrderedVisibilityRule("dex_unavailable", _dex_unavailable_rule),
     OrderedVisibilityRule("main_dex_partial", _dex_main_partial),
     OrderedVisibilityRule("dex_decode_partial", _dex_decode_partial),
     OrderedVisibilityRule("stub_only", _dex_stub_rule),
@@ -428,16 +460,21 @@ _DEX_RULES: tuple[OrderedVisibilityRule, ...] = (
     OrderedVisibilityRule("string_pool_opaque", _dex_opaque_pool),
     OrderedVisibilityRule("extra_dex_failed", _dex_extra_failed_rule),
     OrderedVisibilityRule("strings_truncated", _dex_truncated_rule),
-    OrderedVisibilityRule("dex_not_scanned", lambda m: _hit(
-        VIS_UNAVAILABLE, "有分析器未完成 DEX 扫描（dex_scanned=False）"
-    ) if m.get("dex_scanned") is False else None),
+    OrderedVisibilityRule("dex_not_scanned", _dex_not_scanned_rule),
     OrderedVisibilityRule("dex_deobf_partial", _dex_deobf_partial),
 )
 
 
 def _dex_visibility(meta: dict) -> tuple[str, list[str]]:
     """DEX 层可见性 + 判定依据：``_DEX_RULES`` 按优先级首个命中定档；全未命中 = 已扫描完整。"""
-    return _ordered_visibility(meta, _DEX_RULES, (VIS_COMPLETE, None))
+    if _norm_platform(meta) in {"ios", "windows"}:
+        default: tuple[str, str | None] = (
+            VIS_UNKNOWN,
+            "该非 Android 样本不具备 Android DEX 行为扫描面，不支撑基于 DEX 的否定性行为主张",
+        )
+    else:
+        default = (VIS_COMPLETE, None)
+    return _ordered_visibility(meta, _DEX_RULES, default)
 
 
 def _java_complete_conflicts(receipt: Mapping[str, object]) -> bool:

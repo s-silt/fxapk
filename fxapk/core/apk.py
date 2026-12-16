@@ -4005,14 +4005,16 @@ def _load_apk_inprocess(
     )
 
 
-def load_apk(
+def _load_with_limits(
     path: str,
     config: AnalysisConfig,
     extra_dex: list[str] | None = None,
     jadx_cache_root: str | None = None,
     jadx_baseline_index: str | None = None,
+    *,
+    sample_mode: str = "apk",
 ) -> ApkContext | SnapshotContext:
-    """Load a regular APK or a bounded static split view under the parser policy."""
+    """Load an APK or auto-detected sample under the configured parser policy."""
     from fxapk.core.parser_limits import ParserConfigurationError, ParserLimits
 
     try:
@@ -4027,13 +4029,24 @@ def load_apk(
             parser_receipt=receipt,
         ) from exc
     if limits is None:
-        ctx = _load_apk_inprocess(
-            path,
-            config,
-            extra_dex=extra_dex,
-            jadx_cache_root=jadx_cache_root,
-            jadx_baseline_index=jadx_baseline_index,
-        )
+        if sample_mode == "auto":
+            from fxapk.core.sample_loader import load_sample_inprocess
+
+            ctx = load_sample_inprocess(
+                path,
+                config,
+                extra_dex=extra_dex,
+                jadx_cache_root=jadx_cache_root,
+                jadx_baseline_index=jadx_baseline_index,
+            )
+        else:
+            ctx = _load_apk_inprocess(
+                path,
+                config,
+                extra_dex=extra_dex,
+                jadx_cache_root=jadx_cache_root,
+                jadx_baseline_index=jadx_baseline_index,
+            )
         ctx.parser_execution = _parser_not_enforced_receipt(
             status="not_enforced",
             reason="parser_limits_unconfigured",
@@ -4047,9 +4060,25 @@ def load_apk(
                 raise ApkParseError("Split archive input budget exceeded.")
         except (ArchiveError, OSError) as exc:
             raise ApkParseError("Split archive must be a regular file.") from exc
+    if sample_mode == "auto":
+        from fxapk.core.sample_loader import has_test_loader_overrides
+
+        if has_test_loader_overrides():
+            raise ApkParseError(
+                "In-process test loader overrides are not supported when parser limits are configured."
+            )
     from fxapk.core.parser_worker import ParserBridgeError, run_parser_load
 
     try:
+        if sample_mode == "apk":
+            return run_parser_load(
+                path,
+                config,
+                extra_dex,
+                jadx_cache_root,
+                jadx_baseline_index,
+                limits,
+            )
         return run_parser_load(
             path,
             config,
@@ -4057,8 +4086,19 @@ def load_apk(
             jadx_cache_root,
             jadx_baseline_index,
             limits,
+            sample_mode=sample_mode,
         )
     except ParserBridgeError as exc:
+        if exc.receipt.get("reason") == "sample_backend_unavailable":
+            from fxapk.core.sample_loader import KNOWN_SAMPLE_KINDS, SampleBackendUnavailableError
+
+            kind = str(exc).strip()
+            if kind in KNOWN_SAMPLE_KINDS:
+                raise SampleBackendUnavailableError(
+                    kind,
+                    f"当前版本尚未启用 {kind} 解析后端。",
+                    parser_receipt=exc.receipt,
+                ) from exc
         raise ApkParseError(
             str(exc),
             parser_receipt=exc.receipt,
@@ -4075,3 +4115,39 @@ def load_apk(
             "Parser worker failed before returning a snapshot.",
             parser_receipt=receipt,
         ) from exc
+
+
+def load_apk(
+    path: str,
+    config: AnalysisConfig,
+    extra_dex: list[str] | None = None,
+    jadx_cache_root: str | None = None,
+    jadx_baseline_index: str | None = None,
+) -> ApkContext | SnapshotContext:
+    """Load a regular APK or a bounded static split view under the parser policy."""
+    return _load_with_limits(
+        path,
+        config,
+        extra_dex=extra_dex,
+        jadx_cache_root=jadx_cache_root,
+        jadx_baseline_index=jadx_baseline_index,
+        sample_mode="apk",
+    )
+
+
+def load_sample(
+    path: str,
+    config: AnalysisConfig,
+    extra_dex: list[str] | None = None,
+    jadx_cache_root: str | None = None,
+    jadx_baseline_index: str | None = None,
+) -> ApkContext | SnapshotContext:
+    """Load an Android APK, iOS (.ipa/.mobileconfig/Mach-O), or Windows (.exe/.dll/.msi/.zip/dir) sample."""
+    return _load_with_limits(
+        path,
+        config,
+        extra_dex=extra_dex,
+        jadx_cache_root=jadx_cache_root,
+        jadx_baseline_index=jadx_baseline_index,
+        sample_mode="auto",
+    )

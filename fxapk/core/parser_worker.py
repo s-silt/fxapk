@@ -191,10 +191,13 @@ def _read_request(path: str) -> dict[str, Any]:
             "jadx_cache_root", "jadx_baseline_index", "parser_limits",
         }
         keys = set(value)
-        if not (required <= keys <= (required | {"response_path"})):
+        if not (required <= keys <= (required | {"response_path", "sample_mode"})):
             raise ValueError("parser_invalid_request")
         resp_path = value.get("response_path")
         if resp_path is not None and (not isinstance(resp_path, str) or not resp_path):
+            raise ValueError("parser_invalid_request")
+        sample_mode = value.get("sample_mode", "apk")
+        if not isinstance(sample_mode, str) or sample_mode not in {"apk", "auto"}:
             raise ValueError("parser_invalid_request")
     else:
         expected = {
@@ -728,6 +731,7 @@ def _run_operation(request: dict[str, Any], limits: ParserLimits) -> dict[str, A
                 reason = worker_reason if worker_reason in {
                     "parser_memory_limit", "parser_input_changed",
                     "parser_invalid_response", "parser_output_limit",
+                    "sample_backend_unavailable",
                 } else "parser_worker_failed"
                 raise ParserBridgeError(
                     response.get("message", "Parser worker failed."),
@@ -757,6 +761,59 @@ def _run_operation(request: dict[str, Any], limits: ParserLimits) -> dict[str, A
         ) from exc
 
 
+def _safe_lstat_auto(path_str: str) -> os.stat_result | None:
+    """Reject symlinks, NTFS reparse points, and unsafe ancestors before touching ``path_str``."""
+    from fxapk.core.bounded_io import has_unsafe_link_in_chain, is_symlink_or_reparse_stat
+
+    candidate = Path(path_str)
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        logger.debug("parser_worker auto lstat failed")
+        return None
+    if is_symlink_or_reparse_stat(st) or has_unsafe_link_in_chain(candidate):
+        logger.debug("parser_worker auto rejected symlink or reparse point")
+        return None
+    return st
+
+
+def _hash_regular_nofollow(path_str: str, expected_st: os.stat_result) -> str | None:
+    """Hash a verified regular file without following symlinks or blocking on FIFOs."""
+    from fxapk.core.bounded_io import is_symlink_or_reparse_stat
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path_str, flags)
+    except OSError:
+        logger.debug("parser_worker auto open failed")
+        return None
+    try:
+        fst = os.fstat(fd)
+        if (
+            not stat.S_ISREG(fst.st_mode)
+            or is_symlink_or_reparse_stat(fst)
+            or (expected_st.st_ino != 0 and (fst.st_dev, fst.st_ino) != (expected_st.st_dev, expected_st.st_ino))
+        ):
+            return None
+        hasher = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            hasher.update(chunk)
+        return hasher.hexdigest()
+    except OSError:
+        logger.debug("parser_worker auto hash read failed")
+        return None
+    finally:
+        os.close(fd)
+
+
 def run_parser_load(
     path: str,
     config: AnalysisConfig,
@@ -764,9 +821,22 @@ def run_parser_load(
     jadx_cache_root: str | None,
     jadx_baseline_index: str | None,
     limits: ParserLimits,
+    *,
+    sample_mode: str = "apk",
 ) -> Any:
-    directory_input = Path(path).is_dir()
-    request = {
+    if sample_mode not in {"apk", "auto"}:
+        raise ValueError("parser_invalid_request")
+    if sample_mode == "auto":
+        pre_st = _safe_lstat_auto(path)
+        if pre_st is None or not (stat.S_ISDIR(pre_st.st_mode) or stat.S_ISREG(pre_st.st_mode)):
+            raise ParserBridgeError(
+                "Sample input is missing, non-regular, or traverses a symlink/reparse point.",
+                _receipt(limits, status="failed", reason="parser_input_changed"),
+            )
+        directory_input = stat.S_ISDIR(pre_st.st_mode)
+    else:
+        directory_input = Path(path).is_dir()
+    request: dict[str, Any] = {
         "version": IPC_VERSION,
         "operation": "load",
         "path": path,
@@ -776,6 +846,8 @@ def run_parser_load(
         "jadx_baseline_index": jadx_baseline_index,
         "parser_limits": limits.to_dict(),
     }
+    if sample_mode != "apk":
+        request["sample_mode"] = sample_mode
     response = _run_operation(request, limits)
     run_receipt = response.pop("_run_receipt")
     if response["kind"] != "snapshot" or set(response) != {
@@ -806,8 +878,20 @@ def run_parser_load(
                 **run_receipt,
             ),
         )
+    snap_platform = (
+        (snapshot.platform.strip().lower() if isinstance(snapshot.platform, str) else "")
+        or "android"
+    )
+    allowed_platforms = {"android"} if sample_mode == "apk" else {"android", "ios", "windows"}
+    if snap_platform not in allowed_platforms or (
+        sample_mode == "apk" and "directory_bundle" in (snapshot.main_dex_report or {})
+    ):
+        raise ParserBridgeError(
+            "Parser worker returned a snapshot for a disallowed platform or bundle type.",
+            _receipt(limits, status="failed", reason="parser_invalid_response", **run_receipt),
+        )
     if _is_directory_snapshot(snapshot) != directory_input or (
-        directory_input and not _closed_directory_snapshot(snapshot)
+        directory_input and not _closed_directory_snapshot(snapshot, sample_mode=sample_mode)
     ):
         raise ParserBridgeError(
             "Parser worker returned a snapshot for a different input kind.",
@@ -820,19 +904,51 @@ def run_parser_load(
 
 
 def _is_directory_snapshot(snapshot: Any) -> bool:
-    split = (snapshot.main_dex_report or {}).get("split_bundle")
-    return isinstance(split, dict) and split.get("input_kind") == "directory"
+    report = snapshot.main_dex_report or {}
+    split = report.get("split_bundle")
+    if isinstance(split, dict) and split.get("input_kind") == "directory":
+        return True
+    bundle = report.get("directory_bundle")
+    return isinstance(bundle, dict) and bundle.get("input_kind") == "directory"
 
 
-def _closed_directory_snapshot(snapshot: Any) -> bool:
+def _closed_directory_snapshot(snapshot: Any, *, sample_mode: str = "apk") -> bool:
     if not _is_directory_snapshot(snapshot) or snapshot.apk_path:
         return False
-    split = snapshot.main_dex_report["split_bundle"]
-    digests = (snapshot.sample_sha256, split.get("verified_signer_sha256"))
-    return all(
-        isinstance(digest, str) and len(digest) == 64
+    report = snapshot.main_dex_report or {}
+    has_split = "split_bundle" in report
+    has_dir = "directory_bundle" in report
+    if has_split == has_dir:
+        return False
+    snap_platform = (
+        (snapshot.platform.strip().lower() if isinstance(snapshot.platform, str) else "")
+        or "android"
+    )
+    if has_split:
+        split = report.get("split_bundle")
+        if not isinstance(split, dict) or split.get("input_kind") != "directory" or snap_platform != "android":
+            return False
+        digests = (snapshot.sample_sha256, split.get("verified_signer_sha256"))
+        return all(
+            isinstance(digest, str) and len(digest) == 64
+            and all(char in "0123456789abcdef" for char in digest)
+            for digest in digests
+        )
+    if sample_mode != "auto":
+        return False
+    bundle = report.get("directory_bundle")
+    if not isinstance(bundle, dict) or bundle.get("input_kind") != "directory":
+        return False
+    if not set(bundle) <= {"input_kind", "platform", "member_count"}:
+        return False
+    bundle_platform = bundle.get("platform")
+    digest = snapshot.sample_sha256
+    return (
+        bundle_platform in {"ios", "windows"}
+        and snap_platform == bundle_platform
+        and isinstance(digest, str)
+        and len(digest) == 64
         and all(char in "0123456789abcdef" for char in digest)
-        for digest in digests
     )
 
 
@@ -947,28 +1063,69 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("parser_invalid_request")
         if baseline_index is not None and not isinstance(baseline_index, str):
             raise ValueError("parser_invalid_request")
-        directory_input = Path(request["path"]).is_dir()
-        try:
-            initial_digest = "" if directory_input else sha256_file(request["path"])
-        except OSError:
-            return {
-                "version": IPC_VERSION,
-                "kind": "error",
-                "reason": "parser_input_changed",
-                "message": "Parser worker could not verify the APK input before parsing.",
-            }
-        ctx: Any = _load_apk_inprocess(
-            request["path"],
-            config,
-            extra_dex=extra_dex,
-            jadx_cache_root=cache_root,
-            jadx_baseline_index=baseline_index,
-        )
+        sample_mode = request.get("sample_mode", "apk")
+        auto_stat: os.stat_result | None = None
+        if sample_mode == "auto":
+            auto_stat = _safe_lstat_auto(request["path"])
+            if auto_stat is None or not (
+                stat.S_ISDIR(auto_stat.st_mode) or stat.S_ISREG(auto_stat.st_mode)
+            ):
+                return {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Parser worker could not verify the sample input before parsing.",
+                }
+            directory_input = stat.S_ISDIR(auto_stat.st_mode)
+            if directory_input:
+                initial_digest = ""
+            else:
+                hashed = _hash_regular_nofollow(request["path"], auto_stat)
+                if hashed is None:
+                    return {
+                        "version": IPC_VERSION,
+                        "kind": "error",
+                        "reason": "parser_input_changed",
+                        "message": "Parser worker could not verify the sample input before parsing.",
+                    }
+                initial_digest = hashed
+        else:
+            directory_input = Path(request["path"]).is_dir()
+            try:
+                initial_digest = "" if directory_input else sha256_file(request["path"])
+            except OSError:
+                return {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Parser worker could not verify the APK input before parsing.",
+                }
+        if sample_mode == "auto":
+            from fxapk.core.sample_loader import load_sample_inprocess
+
+            ctx: Any = load_sample_inprocess(
+                request["path"],
+                config,
+                extra_dex=extra_dex,
+                jadx_cache_root=cache_root,
+                jadx_baseline_index=baseline_index,
+            )
+        else:
+            ctx = _load_apk_inprocess(
+                request["path"],
+                config,
+                extra_dex=extra_dex,
+                jadx_cache_root=cache_root,
+                jadx_baseline_index=baseline_index,
+            )
         ctx.parser_limits = limits.to_dict()
         ctx.hiddenapi_relaxation = hiddenapi_relax_report(
             getattr(ctx, "hiddenapi_flags_baseline", None)
         )
-        ctx.declared_sizes = dict(ctx._declared_sizes)
+        raw_declared = getattr(ctx, "_declared_sizes", None)
+        if raw_declared is None:
+            raw_declared = getattr(ctx, "declared_sizes", None) or {}
+        ctx.declared_sizes = dict(raw_declared)
         snapshot = build_snapshot(ctx)
         release = getattr(ctx, "release_heavy_state", None)
         if callable(release):
@@ -977,7 +1134,9 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
             # Only the verified split loader can return this closed, in-memory
             # view. Its digest covers the captured member names and bytes,
             # not a separate walk of the (possibly since changed) directory.
-            is_closed_dir = isinstance(ctx, SnapshotContext) and _closed_directory_snapshot(snapshot)
+            is_closed_dir = isinstance(ctx, SnapshotContext) and _closed_directory_snapshot(
+                snapshot, sample_mode=sample_mode
+            )
             del ctx
             gc.collect()
             if is_closed_dir:
@@ -988,10 +1147,23 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 "reason": "parser_input_changed",
                 "message": "Directory input did not produce a verified split snapshot.",
             }
-        try:
-            final_digest = sha256_file(request["path"])
-        except OSError:
-            final_digest = ""
+        if sample_mode == "auto":
+            final_stat = _safe_lstat_auto(request["path"])
+            final_digest = (
+                (_hash_regular_nofollow(request["path"], final_stat) or "")
+                if (
+                    final_stat is not None
+                    and auto_stat is not None
+                    and stat.S_ISREG(final_stat.st_mode)
+                    and (auto_stat.st_ino == 0 or (final_stat.st_dev, final_stat.st_ino) == (auto_stat.st_dev, auto_stat.st_ino))
+                )
+                else ""
+            )
+        else:
+            try:
+                final_digest = sha256_file(request["path"])
+            except OSError:
+                final_digest = ""
         if (
             final_digest != initial_digest
             or snapshot.sample_sha256 != initial_digest
@@ -2699,10 +2871,16 @@ def main(argv: list[str] | None = None) -> int:
             "message": "Parser worker raised MemoryError.",
         }, separators=(",", ":")).encode("utf-8")
     except Exception as exc:  # noqa: BLE001 - child errors cross the IPC as a stable failure
-        message = str(exc)
-        reason = "parser_invalid_response" if message.startswith("parser_invalid_response") else (
-            "parser_worker_failed"
-        )
+        from fxapk.core.sample_loader import SampleBackendUnavailableError
+
+        if isinstance(exc, SampleBackendUnavailableError):
+            reason = "sample_backend_unavailable"
+            message = exc.sample_kind
+        else:
+            message = str(exc)
+            reason = "parser_invalid_response" if message.startswith("parser_invalid_response") else (
+                "parser_worker_failed"
+            )
         encoded = json.dumps({
             "version": IPC_VERSION,
             "kind": "error",

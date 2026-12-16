@@ -76,6 +76,8 @@ from fxapk.commands.addressing_evaluate import addressing_evaluate
 from fxapk.commands.evidence_review import evidence_review, intake_fetch, recover_runtime
 from fxapk.commands.evidence_archive import app as evidence_archive_app
 
+_ORIG_LOAD_APK = load_apk
+
 META_WRITE_OWNER = "cli"
 META_WRITE_CATEGORIES = {
     'config_probe_run': 'coverage',
@@ -444,7 +446,7 @@ def analyze(
         ...,
         exists=True,
         readable=True,
-        help="待分析的 APK、拆分包归档或拆分 APK 目录。",
+        help="待分析的 APK、拆分包归档/目录或已启用解析后端的样本路径。",
     ),
     online: bool = typer.Option(
         True,
@@ -562,7 +564,7 @@ def analyze(
     ] = False,
     typer_ctx: typer.Context = None,  # type: ignore[assignment]
 ) -> None:
-    """分析一个 APK 并产出报告。"""
+    """分析一个样本（Android / iOS / Windows）并产出报告。"""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -632,13 +634,23 @@ def analyze(
             typer.echo(f"额外 DEX：发现 {len(extra_dex_files)} 个，加载中 ...")
 
         typer.echo(f"加载：{apk}")
+        from fxapk.core import apk as _apk_mod
+
+        if load_apk is not _ORIG_LOAD_APK:
+            _sample_loader = load_apk
+        elif _apk_mod.load_apk is not _ORIG_LOAD_APK:
+            _sample_loader = _apk_mod.load_apk
+        else:
+            _sample_loader = _apk_mod.load_sample
         try:
-            ctx = load_apk(
+            ctx = _sample_loader(
                 str(apk), config, extra_dex=extra_dex_files or None,
                 jadx_cache_root=jadx_cache_root,
                 jadx_baseline_index=jadx_baseline_index,
             )
         except ApkParseError as exc:
+            from fxapk.core.sample_loader import SampleBackendUnavailableError
+
             if exc.parser_receipt is not None:
                 sidecar = Path(out) / f"{apk.stem}.parser-failure.json"
                 from fxapk.core.atomic import atomic_write_text
@@ -658,18 +670,43 @@ def analyze(
                     ) + "\n",
                 )
                 typer.echo(f"解析器失败回执：{sidecar}", err=True)
-            typer.echo(f"错误：APK 解析失败：{apk}（{safe_exception_text(exc)}）", err=True)
+            if isinstance(exc, SampleBackendUnavailableError):
+                typer.echo(
+                    f"错误：检测到样本类型 {exc.sample_kind}，当前版本尚未启用对应解析后端。",
+                    err=True,
+                )
+            else:
+                typer.echo(f"错误：样本解析失败：{apk}（{safe_exception_text(exc)}）", err=True)
             raise typer.Exit(code=2) from exc
+
+        raw_ctx_platform = getattr(ctx, "platform", "android")
+        ctx_platform = (
+            (raw_ctx_platform.strip().lower() if isinstance(raw_ctx_platform, str) else "")
+            or "android"
+        )
+        if ctx_platform != "android" and (
+            dynamic or bool(extra_dex.strip()) or jadx_cache_root or jadx_baseline_index
+        ):
+            typer.echo("错误：--dynamic、--extra-dex 与 JADX 选项仅支持 Android APK 样本。", err=True)
+            raise typer.Exit(code=2)
 
         # Only the accepted snapshot can authorize device probing. The path's
         # kind at the early CLI check need not match what the parser accepted.
-        split_receipt = (getattr(ctx, "main_dex_report", None) or {}).get("split_bundle")
+        main_dex_rep = getattr(ctx, "main_dex_report", None) or {}
+        split_receipt = main_dex_rep.get("split_bundle")
+        dir_receipt = main_dex_rep.get("directory_bundle")
         split_input = split_receipt is not None
-        if split_input and dynamic:
+        dir_bundle_input = isinstance(dir_receipt, dict) and dir_receipt.get("input_kind") == "directory"
+        if (split_input or dir_bundle_input) and dynamic:
             typer.echo(_SINGLE_APK_REQUIRED, err=True)
             raise typer.Exit(code=2)
         # adb_path() blocks commands, but the ownership check itself opens a socket.
-        probe_device = not split_input and os.environ.get("FXAPK_NO_DEVICE_PROBE") != "1"
+        probe_device = (
+            ctx_platform == "android"
+            and not split_input
+            and not dir_bundle_input
+            and os.environ.get("FXAPK_NO_DEVICE_PROBE") != "1"
+        )
         if probe_device:
             _adb_owned = _adb_owned_at_start()
 
@@ -677,7 +714,12 @@ def analyze(
         #   在加载前写"N 个并入"等于替结果打包票。实测 33 个只成功 10 个。
         _echo_extra_dex_result(getattr(ctx, "extra_dex_report", None))
 
-        typer.echo(f"包名：{ctx.package_name or '(未知)'}  联网富化：{'是' if online else '否'}")
+        if ctx_platform == "android":
+            typer.echo(f"包名：{ctx.package_name or '(未知)'}  联网富化：{'是' if online else '否'}")
+        else:
+            typer.echo(
+                f"平台：{ctx_platform}  标识：{ctx.package_name or '(未知)'}  联网富化：{'是' if online else '否'}"
+            )
         typer.echo("运行分析流水线 ...")
         # 启动提速：pipeline（→registry）延迟到真正分析时才 import；--version/doctor/gui
         # 等不分析的命令不再付这份导入开销。
@@ -704,10 +746,13 @@ def analyze(
 
             snapshot_sha256 = getattr(ctx, "sample_sha256", "")
             is_split_directory = split_receipt is not None and split_receipt.get("input_kind") == "directory"
-            if is_split_directory:
+            is_closed_directory = is_split_directory or dir_bundle_input
+            if is_closed_directory:
                 manifest = {
                     "sha256": snapshot_sha256,
-                    "sha256_scope": "fxapk-split-directory-v1",
+                    "sha256_scope": (
+                        "fxapk-split-directory-v1" if is_split_directory else "fxapk-dir-bundle-v1"
+                    ),
                     "input_kind": "directory",
                     "tool_version": __version__,
                 }
@@ -723,7 +768,7 @@ def analyze(
             report.meta["evidence_manifest"] = manifest
             report.meta["sample_sha256"] = manifest.get("sha256", "")
             decode_identity_verified = (
-                not is_split_directory
+                not is_closed_directory
                 and isinstance(snapshot_sha256, str)
                 and len(snapshot_sha256) == 64
                 and all(c in "0123456789abcdef" for c in snapshot_sha256)
@@ -737,7 +782,7 @@ def analyze(
         hermes_ran_in_pipeline = isinstance(stage_status, list) and any(
             isinstance(row, dict) and row.get("name") == "hermes" for row in stage_status
         )
-        if effective_hermes != "off":
+        if effective_hermes != "off" and ctx_platform == "android":
             from fxapk.commands.hermes_bridge import (
                 _base_receipt as _hermes_base_receipt,
                 build_decode_provenance,

@@ -113,9 +113,11 @@ def _load_ruleset(name: str) -> dict[str, Any]:
 
 
 def _is_official_signed_apk(ctx: "AnalysisContext", name: str) -> bool:
+    from fxapk.core.registry import normalize_platform
+
     pkg, apk_str, raw_sha = (getattr(ctx, "package_name", "") or "").strip(), (getattr(ctx, "apk_path", "") or "").strip(), getattr(ctx, "sample_sha256", None)
     ctx_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) else ""
-    if (getattr(ctx, "platform", "android") or "android") == "web" or not (pkg and apk_str and ctx_sha):
+    if normalize_platform(getattr(ctx, "platform", "android")) != "android" or not (pkg and apk_str and ctx_sha):
         return False
     try:
         from fxapk.core.apk_sig_verify import verify_apk_v2_v3_signature
@@ -266,10 +268,13 @@ class RtcScreenShareAnalyzer(BaseAnalyzer):
             return None
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
-        result, st = AnalyzerResult(analyzer=self.name), _State(_load_ruleset(self.name), (getattr(ctx, "platform", "android") or "android") == "web")
+        from fxapk.core.registry import normalize_platform
+
+        platform = normalize_platform(getattr(ctx, "platform", "android"))
+        result, st = AnalyzerResult(analyzer=self.name), _State(_load_ruleset(self.name), platform == "web")
         for s in collect_dex_strings(ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result)[1]:
             _scan_text(st, s, "dex", "dex_strings")
-        if not st.is_web:
+        if platform == "android":
             self._scan_android(ctx, st)
         self._scan_files_and_har(ctx, st, result)
         self._emit(ctx, st, result)

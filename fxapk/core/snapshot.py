@@ -44,8 +44,8 @@ def _max_decompressed_file_bytes() -> int:
 _TEXT_SUFFIXES: tuple[str, ...] = (
     ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".json", ".xml", ".html", ".htm",
     ".txt", ".css", ".properties", ".yaml", ".yml", ".toml", ".env", ".ini", ".cfg",
-    ".conf", ".smali", ".java", ".kt", ".vue", ".map", ".md", ".csv", ".sql", ".plist",
-    ".pem", ".crt", ".key",
+    ".conf", ".config", ".smali", ".java", ".kt", ".vue", ".map", ".md", ".csv",
+    ".sql", ".plist", ".pem", ".crt", ".key", ".ps1", ".bat", ".cmd", ".vbs",
 )
 
 #: 单文件预读上限：内容超过则不收进快照（worker 惰性兜底仍可读完整字节）。后缀属文本白名单不代表
@@ -244,6 +244,7 @@ class SnapshotContext:
             "_lazy_cache_bytes",
             "_lazy_stat_sig",
             "_last_session_cleanup_diagnostic",
+            "_file_set",
         ):
             state.pop(transient, None)
         return state
@@ -336,7 +337,26 @@ class SnapshotContext:
             failed_work=overhead if known is None else 0,
         )
 
+    def _is_non_android(self) -> bool:
+        raw = getattr(self, "platform", "android")
+        norm = (raw.strip().lower() if isinstance(raw, str) else "") or "android"
+        return norm != "android"
+
     def _lazy_read(self, path: str) -> bytes | None:
+        if self._is_non_android():
+            existing = self.file_read_ledger.failure_for(path)
+            file_set = getattr(self, "_file_set", None)
+            if file_set is None:
+                file_set = frozenset(getattr(self, "_file_list", ()) or ())
+                self._file_set = file_set
+            declared = getattr(self, "declared_sizes", None)
+            if (
+                existing is not None
+                or path in file_set
+                or (declared is not None and path in declared)
+            ):
+                self.file_read_ledger.record_failure(path, existing or "unavailable_context")
+            return None
         from fxapk.core.apk import (
             ZipEntryTooLargeError,
             _MEMBER_READ_CAP,
@@ -595,6 +615,9 @@ class SnapshotContext:
         """
         if self._worker_declared_sizes is not None:
             return self._worker_declared_sizes
+        if self._is_non_android():
+            self._worker_declared_sizes = dict(self.declared_sizes or {})
+            return self._worker_declared_sizes
         if self.parser_limits is not None:
             self._worker_declared_sizes = dict(self.declared_sizes or {})
             return self._worker_declared_sizes
@@ -620,7 +643,7 @@ class SnapshotContext:
             return None
         if self._worker_apk is not None:  # 已建好的 APK 句柄
             return self._worker_apk
-        if not self.apk_path:
+        if self._is_non_android() or not self.apk_path:
             self._worker_apk = False
             return None
         try:
