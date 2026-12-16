@@ -446,7 +446,7 @@ def analyze(
         ...,
         exists=True,
         readable=True,
-        help="待分析的 APK、拆分包归档/目录或已启用解析后端的样本路径。",
+        help="待分析的样本路径：Android（.apk/.xapk/.apks/拆分目录）、iOS（.ipa/.app/Mach-O/.mobileconfig/.mobileprovision）或已启用后端的其他样本。",
     ),
     online: bool = typer.Option(
         True,
@@ -782,7 +782,25 @@ def analyze(
         hermes_ran_in_pipeline = isinstance(stage_status, list) and any(
             isinstance(row, dict) and row.get("name") == "hermes" for row in stage_status
         )
-        if effective_hermes != "off" and ctx_platform == "android":
+        if effective_hermes != "off" and ctx_platform == "ios" and input_identity_changed:
+            if "hermes_analysis" in report.meta or hermes_explicit:
+                from fxapk.commands.hermes_bridge import _base_receipt as _hermes_base_receipt_ios
+
+                report.meta["hermes_analysis"] = _hermes_base_receipt_ios(
+                    status="failed",
+                    reason="sample_sha256_mismatch",
+                    coverage_gaps=["sample_sha256_mismatch"],
+                )
+                _invalidate_hermes_after_identity_change(report)
+                from fxapk.core.visibility import with_hermes_coverage as _with_hermes_coverage_ios
+
+                coverage_ios = report.meta.get("visibility")
+                if isinstance(coverage_ios, dict):
+                    report.meta["visibility"] = _with_hermes_coverage_ios(
+                        coverage_ios, report.meta["hermes_analysis"]
+                    )
+                report.meta.pop("decode_provenance", None)
+        elif effective_hermes != "off" and ctx_platform == "android":
             from fxapk.commands.hermes_bridge import (
                 _base_receipt as _hermes_base_receipt,
                 build_decode_provenance,

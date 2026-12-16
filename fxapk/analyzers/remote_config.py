@@ -339,7 +339,8 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         if has_dex:
             dex_ok = self._scan_dex_corpus(ctx, result, rules, candidates, collector, doh_state, cov)
             if dex_ok:
-                scopes.append("dex-strings")
+                plat = str(getattr(ctx, "platform", "android") or "android").strip().lower()
+                scopes.append("dex-strings" if plat == "android" else "binary-strings")
             else:
                 cov.read_failed += 1
                 if not has_files and not has_native:
@@ -433,14 +434,23 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         doh_state: _DohBootstrapState,
         cov: _ScanCoverage,
     ) -> bool:
-        initial_dir_loc: tuple[str, str] | None = None
+        initial_dir_loc: tuple[str, str, str] | None = None
         txt_literal_seen = False
-        dns_uri_domains: dict[str, tuple[int, str]] = {}
+        dns_uri_domains: dict[str, tuple[str, str, str]] = {}
         dns_uri_dropped: set[str] = set()
         dns_uri_dropped_count = 0
 
+        from fxapk.analyzers._common import (
+            is_single_structured_url_candidate,
+            is_valid_network_url,
+            record_evidence_source,
+        )
+
+        plat = str(getattr(ctx, "platform", "android") or "android").strip().lower()
         try:
             for idx, record in enumerate(iter_dex_records(ctx)):
+                if isinstance(record.provenance, dict) and record.provenance.get("is_profile_payload") is True:
+                    continue
                 if idx >= _MAX_DEX_STRINGS:
                     logger.warning("[%s] DEX 字符串超过上限 %d，截断扫描", self.name, _MAX_DEX_STRINGS)
                     result.meta["dex_strings_truncated"] = True
@@ -448,22 +458,44 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 s = record.value
                 if not s:
                     continue
-                loc = f"dex-string[{idx}]"
+                ev_source, loc = record_evidence_source(
+                    record, default_location=f"dex-string[{idx}]", fallback_platform=plat,
+                )
                 if "://" in s:
-                    self._scan_urls_in_text(
-                        s,
-                        ev_source="dex",
-                        location=loc,
-                        rules=rules,
-                        candidates=candidates,
-                        collector=collector,
-                        doh_state=doh_state,
-                        cov=cov,
-                        provenance=record.provenance or None,
-                        locator=record.locator or None,
-                    )
+                    if (
+                        isinstance(record.provenance, dict)
+                        and record.provenance.get("source") in {"plist", "macho"}
+                        and is_single_structured_url_candidate(s)
+                    ):
+                        s_strip = s.strip()
+                        if is_valid_network_url(s_strip):
+                            self._record_single_url(
+                                s_strip,
+                                ev_source=ev_source,
+                                location=loc,
+                                rules=rules,
+                                candidates=candidates,
+                                collector=collector,
+                                doh_state=doh_state,
+                                cov=cov,
+                                provenance=record.provenance or None,
+                                locator=record.locator or None,
+                            )
+                    else:
+                        self._scan_urls_in_text(
+                            s,
+                            ev_source=ev_source,
+                            location=loc,
+                            rules=rules,
+                            candidates=candidates,
+                            collector=collector,
+                            doh_state=doh_state,
+                            cov=cov,
+                            provenance=record.provenance or None,
+                            locator=record.locator or None,
+                        )
                 if "InitialDirContext" in s and initial_dir_loc is None:
-                    initial_dir_loc = (loc, s)
+                    initial_dir_loc = (ev_source, loc, s)
                 if s.strip() == "TXT" or _TXT_LITERAL_RE.search(s):
                     txt_literal_seen = True
                 if "dns:///" in s:
@@ -479,10 +511,10 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                                     dns_uri_dropped.add(qname)
                                 dns_uri_dropped_count += 1
                             continue
-                        dns_uri_domains[qname] = (idx, m.group(0))
+                        dns_uri_domains[qname] = (ev_source, loc, m.group(0))
                 self._scan_dns_txt_api_in_text(
                     s,
-                    ev_source="dex",
+                    ev_source=ev_source,
                     location=loc,
                     collector=collector,
                     doh_state=doh_state,
@@ -494,14 +526,14 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             return False
 
         if initial_dir_loc is not None and txt_literal_seen:
-            loc, snippet = initial_dir_loc
+            init_src, loc, snippet = initial_dir_loc
             doh_state.api_signals.add("InitialDirContext+TXT")
-            doh_state.add_evidence("dex", loc, f"{snippet} [TXT]")
-            for qname, (idx, snippet) in dns_uri_domains.items():
+            doh_state.add_evidence(init_src, loc, f"{snippet} [TXT]")
+            for qname, (dns_src, dns_loc, snippet) in dns_uri_domains.items():
                 self._record_txt_domain(
                     qname,
-                    ev_source="dex",
-                    location=f"dex-string[{idx}]",
+                    ev_source=dns_src,
+                    location=dns_loc,
                     snippet=snippet,
                     collector=collector,
                     doh_state=doh_state,
@@ -537,14 +569,24 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
         decl_fn = getattr(ctx, "original_declared_size", None)
         if not callable(decl_fn):
             decl_fn = getattr(ctx, "declared_size", None)
+        from fxapk.analyzers._common import HBC_MAGICS, ios_bundle_member_sets, ios_incomplete_plist_members
+
+        ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
+        ios_incomplete_plists = ios_incomplete_plist_members(ctx)
+        is_ios_platform = str(getattr(ctx, "platform", "android") or "android").strip().lower() == "ios"
         for path in paths:
+            if path in ios_hermes or path in ios_parsed_plists:
+                continue
+            if path in ios_incomplete_plists:
+                cov.read_failed += 1
+                continue
             low = path.replace("\\", "/").lower()
-            if low.endswith(BINARY_RESOURCE_SUFFIXES) or low.endswith((".har", ".har.json")):
+            if low.endswith(BINARY_RESOURCE_SUFFIXES) or low.endswith((".har", ".har.json", ".mobileconfig", ".mobileprovision")):
                 continue
             if web_mode:
                 if not low.endswith(_EXTRA_TEXT_SUFFIXES):
                     continue
-            elif not is_text_resource(
+            elif not (is_ios_platform and low.endswith(".jsbundle")) and not is_text_resource(
                 low, suffixes=_EXTRA_TEXT_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
             ):
                 continue
@@ -615,7 +657,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                     continue
                 raw_bytes = bytes(raw)
 
-            if not raw_bytes:
+            if not raw_bytes or raw_bytes[:8] in HBC_MAGICS:
                 continue
             if len(raw_bytes) > cap:
                 cov.budget_exhausted = True
@@ -715,6 +757,41 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             check_dir_ctx_pair=True,
         )
 
+    def _record_single_url(
+        self,
+        url: str,
+        *,
+        ev_source: str,
+        location: str,
+        rules: DiscoveryRules,
+        candidates: dict[str, _CandidateHit],
+        collector: EndpointCollector,
+        doh_state: _DohBootstrapState,
+        cov: _ScanCoverage,
+        provenance: dict[str, Any] | None = None,
+        locator: dict[str, Any] | None = None,
+    ) -> None:
+        if url not in candidates:
+            cand = classify_config_url(url, location, rules)
+            if cand is not None:
+                if len(candidates) >= _MAX_CANDIDATES:
+                    cov.items_truncated += 1
+                else:
+                    candidates[url] = _CandidateHit(
+                        candidate=cand,
+                        evidence_source=ev_source,
+                        provenance=dict(provenance) if provenance else None,
+                        locator=dict(locator) if locator else None,
+                    )
+        self._inspect_doh_url(
+            url,
+            ev_source=ev_source,
+            location=location,
+            collector=collector,
+            doh_state=doh_state,
+            cov=cov,
+        )
+
     def _scan_urls_in_text(
         self,
         text: str,
@@ -733,25 +810,17 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             url = _strip_url_tail(match.group(0))
             if not url:
                 continue
-            if url not in candidates:
-                cand = classify_config_url(url, location, rules)
-                if cand is not None:
-                    if len(candidates) >= _MAX_CANDIDATES:
-                        cov.items_truncated += 1
-                    else:
-                        candidates[url] = _CandidateHit(
-                            candidate=cand,
-                            evidence_source=ev_source,
-                            provenance=dict(provenance) if provenance else None,
-                            locator=dict(locator) if locator else None,
-                        )
-            self._inspect_doh_url(
+            self._record_single_url(
                 url,
                 ev_source=ev_source,
                 location=location,
+                rules=rules,
+                candidates=candidates,
                 collector=collector,
                 doh_state=doh_state,
                 cov=cov,
+                provenance=provenance,
+                locator=locator,
             )
 
     def _record_txt_domain(

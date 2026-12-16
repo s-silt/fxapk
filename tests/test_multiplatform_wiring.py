@@ -27,7 +27,7 @@ from fxapk.core.parser_worker import (
     _is_directory_snapshot,
     _read_request,
 )
-from fxapk.core.sample_intake import KIND_IOS_IPA, KIND_WINDOWS_PE
+from fxapk.core.sample_intake import KIND_WINDOWS_PE
 from fxapk.core.snapshot import SnapshotContext
 from tests.conftest import FakeContext
 
@@ -357,15 +357,16 @@ def test_cli_analyze_routes_windows_without_adb_and_reports_unavailable_backend(
     assert "windows_pe" in res_unavail.output
     assert "尚未启用" in res_unavail.output
 
-    # Same distinct unavailable backend check for iOS IPA.
+    # iOS IPA backend is enabled in PR-2 and completes without probing ADB.
     ipa_path = tmp_path / "demo.ipa"
     with zipfile.ZipFile(ipa_path, "w") as zf:
         zf.writestr("Payload/Demo.app/Info.plist", b"<plist version='1.0'><dict/></plist>")
+    ipa_out = tmp_path / "out_i"
     res_ipa = runner.invoke(
-        cli.app, ["analyze", str(ipa_path), "--offline", "--no-companion", "--out", str(tmp_path / "out_i")]
+        cli.app, ["analyze", str(ipa_path), "--offline", "--no-companion", "--out", str(ipa_out)]
     )
-    assert res_ipa.exit_code == 2
-    assert KIND_IOS_IPA in res_ipa.output
+    assert res_ipa.exit_code == 0, res_ipa.output
+    assert any(ipa_out.glob("*.json"))
 
     def _fake_win_loader(path: Path, config: AnalysisConfig, kind: str) -> SnapshotContext:
         assert kind == KIND_WINDOWS_PE

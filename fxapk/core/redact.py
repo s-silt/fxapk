@@ -178,16 +178,10 @@ def scrub_pii(text: object) -> tuple[str, bool]:
     return s, hit
 
 
-_URL_TOKEN_RE = re.compile(
-    r"""(?ix)
-    \b
-    (?:
-        https?|wss?|ftp
-    )
-    ://
-    [^\s<>"'\]\[(){}]+
-    """
+_URL_SCHEME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:https?|wss?|ftps?|sftp|mqtts?|xmpp|stomp|amqps?|tcp|ssl|tls|rediss?)://"
 )
+_URL_STOP_CHARS = frozenset('<>"`')
 
 _URL_HASH_LENGTH = 12
 _REDACTED_URL = "<redacted-url>"
@@ -244,6 +238,8 @@ def redact_url(value: object, *, include_fingerprint: bool = True) -> str:
                     _REDACTED_FRAGMENT if parts.fragment else "",
                 )
             )
+            if _URL_SCHEME_RE.search(rendered, len(parts.scheme) + 3) is not None:
+                rendered = _REDACTED_URL
     except (TypeError, ValueError, UnicodeError):
         rendered = _REDACTED_URL
 
@@ -253,16 +249,89 @@ def redact_url(value: object, *, include_fingerprint: bool = True) -> str:
 
 
 def scrub_urls(text: object) -> tuple[str, bool]:
-    """Redact absolute URLs embedded in free text."""
+    """Redact absolute URLs embedded in free text using linear bracket-balanced scanning."""
     raw = text if isinstance(text, str) else str(text)
+    n = len(raw)
+    out: list[str] = []
+    cursor = 0
     changed = False
+    while cursor < n:
+        match = _URL_SCHEME_RE.search(raw, cursor)
+        if match is None:
+            out.append(raw[cursor:])
+            break
+        start = match.start()
+        pos = match.end()
+        open_apos = start > 0 and raw[start - 1] == "'"
+        depth_p = depth_b = depth_c = 0
+        matched_closes: set[int] = set()
 
-    def replace(match: re.Match[str]) -> str:
-        nonlocal changed
+        def _adjacent_scheme(idx: int) -> bool:
+            j = idx + 1
+            if j < n and raw[j] in ",;:":
+                j += 1
+            if j < n and raw[j] in "([{":
+                j += 1
+            return j < n and _URL_SCHEME_RE.match(raw, j) is not None
+
+        while pos < n:
+            ch = raw[pos]
+            if ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _URL_STOP_CHARS:
+                break
+            if ch == "'":
+                if open_apos and (
+                    pos + 1 >= n or raw[pos + 1].isspace() or raw[pos + 1] in ',.;:)]}>"`'
+                ):
+                    break
+                pos += 1
+                continue
+            if ch == "(":
+                depth_p += 1
+            elif ch == ")":
+                if depth_p > 0:
+                    depth_p -= 1
+                    matched_closes.add(pos)
+                elif _adjacent_scheme(pos):
+                    break
+            elif ch == "[":
+                depth_b += 1
+            elif ch == "]":
+                if depth_b > 0:
+                    depth_b -= 1
+                    matched_closes.add(pos)
+                elif _adjacent_scheme(pos):
+                    break
+            elif ch == "{":
+                depth_c += 1
+            elif ch == "}":
+                if depth_c > 0:
+                    depth_c -= 1
+                    matched_closes.add(pos)
+                elif _adjacent_scheme(pos):
+                    break
+            pos += 1
+        while pos > match.end():
+            last = raw[pos - 1]
+            if last in ")]}" and (pos - 1) not in matched_closes:
+                pos -= 1
+            elif (
+                last in ",.;:!?"
+                and pos - 1 > match.end()
+                and raw[pos - 2] in ")]}"
+                and (pos - 2) not in matched_closes
+            ):
+                pos -= 1
+            else:
+                break
+        if pos == match.end():
+            out.append(raw[cursor:pos])
+            cursor = pos
+            continue
+        out.append(raw[cursor:start])
+        out.append(redact_url(raw[start:pos]))
         changed = True
-        return redact_url(match.group(0))
-
-    return _URL_TOKEN_RE.sub(replace, raw), changed
+        cursor = pos
+    return ("".join(out), True) if changed else (raw, False)
 
 
 class PublicDiagnosticError(Exception):

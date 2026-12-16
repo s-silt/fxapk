@@ -422,18 +422,27 @@ class JsBundleAnalyzer(BaseAnalyzer):
         self._tier_context = "web" if platform == "web" else "apk"
         targets = self._collect_targets(all_files, platform=platform)
 
+        from fxapk.analyzers._common import ios_bundle_member_sets
+
+        ios_hermes, _ios_plists = ios_bundle_member_sets(ctx)
+        hbc_magics = (
+            (0x1F1903C103BC1FC6).to_bytes(8, "little"),
+            (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"),
+        )
         # 逐文件累积密钥命中（去重后再产 Finding）。
         secret_hits: dict[tuple[str, str], _SecretHit] = {}
         scanned = 0
         duplicate_targets = {path for path, count in Counter(all_files).items() if count > 1}
         for path in targets:
+            if path in ios_hermes:
+                continue
             if scanned >= _MAX_FILES:
                 logger.warning(
                     "[%s] JS 文件数超过上限 %d，截断扫描", self.name, _MAX_FILES
                 )
                 break
             raw = self._read_bytes(ctx, path)
-            if raw is None:
+            if raw is None or raw[:8] in hbc_magics:
                 continue
             text = bytes(raw).decode("utf-8", errors="ignore")
             if not text:
@@ -493,7 +502,7 @@ class JsBundleAnalyzer(BaseAnalyzer):
                 return FRAMEWORK_UNIAPP
             if f.startswith("assets/apps/") and f.endswith("/www/app-service.js"):
                 return FRAMEWORK_UNIAPP
-            if "/www/app-service.js" in f and "assets/apps/" in f:
+            if "/www/app-service.js" in f and ("assets/apps/" in f or "pandora/apps/" in f):
                 return FRAMEWORK_UNIAPP
         # manifest.json（uni-app 工程清单）含 uni 关键字。
         for path in norm:
@@ -508,9 +517,9 @@ class JsBundleAnalyzer(BaseAnalyzer):
             if f == _CORDOVA_MARKER or f.endswith("/www/cordova.js"):
                 return FRAMEWORK_CORDOVA
 
-        # React Native：assets/index.android.bundle。
+        # React Native：assets/index.android.bundle 或 iOS *.jsbundle。
         for f in low:
-            if posixpath.basename(f) == _RN_BUNDLE_NAME:
+            if posixpath.basename(f) == _RN_BUNDLE_NAME or f.endswith(".jsbundle"):
                 return FRAMEWORK_RN
 
         # 通用 H5：存在 assets/www 下的 JS / HTML。
@@ -554,6 +563,8 @@ class JsBundleAnalyzer(BaseAnalyzer):
             return True
         if platform == "web" and low.startswith("web/"):
             return low.endswith((".js", ".html", ".htm", ".json"))
+        if platform == "ios" and low.endswith(".jsbundle"):
+            return True
         # assets/ 或 www/ 路径下的 JS/HTML/JSON。
         in_scope = low.startswith("assets/") or "/www/" in low
         if not in_scope:

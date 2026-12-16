@@ -15,7 +15,7 @@ MAX_ORIGINS = 8
 MODES = frozenset({"auto", "off"})
 SOURCES = frozenset({"bundle", "rea-json", "cdp"})
 PROVIDERS = frozenset({"", "rea", "inspect", "trace", "fxapk-cdp-trace"})
-PLATFORMS = frozenset({"android", "web"})
+PLATFORMS = frozenset({"android", "ios", "windows", "web"})
 FIELDS = frozenset({
     "schema_version", "mode", "source", "path", "endpoint", "target",
     "exact_origins", "provider", "observation_ms", "authorized", "related_targets",
@@ -409,7 +409,7 @@ def _action(code: str, instruction: str, argv: tuple[str, ...] = ()) -> dict[str
 def _supplement_template(platform: str) -> tuple[str, ...] | None:
     if platform == "web":
         return _ARGV_ANALYZE_WEB_SUPPLEMENT
-    if platform == "android":
+    if platform in {"android", "ios", "windows"}:
         return _ARGV_ANALYZE_SUPPLEMENT
     return None
 

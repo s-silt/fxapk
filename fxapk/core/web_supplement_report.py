@@ -665,8 +665,10 @@ def _validate_manifest(sha: str, disk: dict[str, bytes], copies: dict[str, bytes
 
 def _platform(meta: dict[str, Any]) -> str:
     platform = meta.get("platform")
-    if platform == "web":
-        return "web"
+    if isinstance(platform, str):
+        norm = platform.strip().lower()
+        if norm in {"android", "ios", "windows", "web"}:
+            return norm
     return "android"
 
 

@@ -442,8 +442,8 @@ def _parse_cd(cd: bytes, total: int) -> list[tuple[str, int]] | None:
     return out if len(out) == total else None
 
 
-def _zip_entries(fd: int, file_size: int) -> list[tuple[str, int]] | None:
-    """Full central-directory ``(name, uncompressed_size)`` list; ``None`` unless consistent.
+def _zip_entries_with_eocd(fd: int, file_size: int) -> tuple[list[tuple[str, int]], int] | None:
+    """Return ``(entries, eocd_offset)`` for the validated central directory, else ``None``.
 
     Raises ``ValueError`` when a structurally consistent ZIP exceeds intake size, entry-count,
     or central-directory byte budgets so oversized archives are rejected instead of falling
@@ -493,10 +493,16 @@ def _zip_entries(fd: int, file_size: int) -> list[tuple[str, int]] | None:
             continue
         parsed = _parse_cd(cd, total)
         if parsed is not None:
-            return parsed
+            return parsed, eocd
     if budget_error is not None:
         raise ValueError(budget_error)
     return None
+
+
+def _zip_entries(fd: int, file_size: int) -> list[tuple[str, int]] | None:
+    """Full central-directory ``(name, uncompressed_size)`` list; ``None`` unless consistent."""
+    hit = _zip_entries_with_eocd(fd, file_size)
+    return None if hit is None else hit[0]
 
 
 def _is_dex_name(name: str) -> bool:

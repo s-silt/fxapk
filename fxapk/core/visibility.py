@@ -125,7 +125,7 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
         "main_dex_visibility", "dex_decode_visibility", "parser_execution",
     ),
     "java": ("analyzer_receipts", "jadx_receipt", "jadx_scan_truncated", "jadx_status"),
-    "native": ("native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis"),
+    "native": ("native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis", "ios_bundle"),
     "resource": (
         "uni_encrypted", "crypto_recipe", "resource_files_scanned",
         "resource_files_read_failed", "resource_listing_failed",
@@ -321,7 +321,7 @@ def _manifest_visibility(meta: dict) -> tuple[str, list[str]]:
     platform = _norm_platform(meta)
     if platform == "android" and isinstance(meta.get("package_name"), str) and meta["package_name"]:
         entries.append({"status": VIS_COMPLETE, "reason": None})
-    if platform in {"ios", "windows"} and not entries:
+    if platform not in {"android", "web"} and not entries:
         return VIS_UNKNOWN, ["该非 Android 样本不具备 AndroidManifest 清单面"]
     return _join_visibility(entries)
 
@@ -435,7 +435,7 @@ def _norm_platform(meta: Mapping[str, object]) -> str:
 def _dex_unavailable_rule(meta: dict) -> dict | None:
     if meta.get("dex_available") is not False:
         return None
-    if _norm_platform(meta) in {"ios", "windows"}:
+    if _norm_platform(meta) not in {"android", "web"}:
         return None
     return _hit(VIS_UNAVAILABLE, "DEX 解析失败（dex_available=False）")
 
@@ -443,7 +443,7 @@ def _dex_unavailable_rule(meta: dict) -> dict | None:
 def _dex_not_scanned_rule(meta: dict) -> dict | None:
     if meta.get("dex_scanned") is not False:
         return None
-    if _norm_platform(meta) in {"ios", "windows"}:
+    if _norm_platform(meta) not in {"android", "web"}:
         return None
     return _hit(VIS_UNAVAILABLE, "有分析器未完成 DEX 扫描（dex_scanned=False）")
 
@@ -467,7 +467,7 @@ _DEX_RULES: tuple[OrderedVisibilityRule, ...] = (
 
 def _dex_visibility(meta: dict) -> tuple[str, list[str]]:
     """DEX 层可见性 + 判定依据：``_DEX_RULES`` 按优先级首个命中定档；全未命中 = 已扫描完整。"""
-    if _norm_platform(meta) in {"ios", "windows"}:
+    if _norm_platform(meta) not in {"android", "web"}:
         default: tuple[str, str | None] = (
             VIS_UNKNOWN,
             "该非 Android 样本不具备 Android DEX 行为扫描面，不支撑基于 DEX 的否定性行为主张",
@@ -858,8 +858,21 @@ def _flutter_native_gap_reason(meta: dict) -> str | None:
     )
     if status == "partial" or mode == "aot_static_only" or gaps or url_trunc or term_trunc:
         details: list[str] = []
-        if status == "partial" or mode == "aot_static_only" or "canonical_isolate_only" in gaps:
-            details.append("仅覆盖 Dart AOT canonical isolate 静态字符串池，未反编译完整对象池与函数体")
+        is_ios_heuristic = (
+            aot_static.get("reason") == "ios_isolate_heuristic_scan"
+            or "ios_isolate_heuristic_scan" in gaps
+            or aot_static.get("platform") == "ios"
+        )
+        if (
+            status == "partial"
+            or mode == "aot_static_only"
+            or "canonical_isolate_only" in gaps
+            or "ios_isolate_heuristic_scan" in gaps
+        ):
+            if is_ios_heuristic:
+                details.append("仅对 iOS Dart AOT isolate 快照执行启发式边界字符串扫描，未解析规范对象池或反编译函数体")
+            else:
+                details.append("仅覆盖 Dart AOT canonical isolate 静态字符串池，未反编译完整对象池与函数体")
         if url_trunc or "url_budget_truncated" in gaps:
             details.append("URL 候选达到上限已截断")
         if term_trunc or "business_term_budget_truncated" in gaps:
@@ -868,7 +881,13 @@ def _flutter_native_gap_reason(meta: dict) -> str | None:
             {
                 g
                 for g in gaps
-                if g not in {"canonical_isolate_only", "url_budget_truncated", "business_term_budget_truncated"}
+                if g
+                not in {
+                    "canonical_isolate_only",
+                    "ios_isolate_heuristic_scan",
+                    "url_budget_truncated",
+                    "business_term_budget_truncated",
+                }
             }
         )
         if other_gaps:
@@ -899,6 +918,63 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
     flutter_reason = _flutter_native_gap_reason(meta)
     if flutter_reason is not None:
         entries.append({"status": VIS_PARTIAL, "reason": flutter_reason})
+
+    ios_info = meta.get("ios_bundle")
+    if isinstance(ios_info, dict):
+        ios_gaps = {g for g in (ios_info.get("coverage_gaps") or []) if isinstance(g, str)}
+        macho_partial_keys = (
+            "macho_parse_incomplete",
+            "macho_no_mapped_segments",
+            "macho_string_budget_reached",
+            "macho_section_scan_budget_reached",
+            "macho_overlong_strings_skipped",
+            "macho_cfstring_unresolved",
+            "macho_entitlements_incomplete",
+            "main_executable_unavailable",
+            "directory_native_members_excluded",
+            "directory_enumeration_incomplete",
+            "bundle_omitted:macho",
+            "bundle_omitted:macho.dylibs",
+            "bundle_omitted:macho.segments",
+            "bundle_omitted:frameworks",
+            "bundle_omitted:plugins",
+            "bundle_json_cap",
+        )
+        matched_macho_gaps = sorted(k for k in macho_partial_keys if k in ios_gaps)
+        if ios_info.get("is_encrypted") is True or "encrypted_macho_payload" in ios_gaps:
+            entries.append({
+                "status": VIS_OPAQUE,
+                "reason": "iOS 主 Mach-O 含 FairPlay 加密段（cryptid != 0），加密区间静态内容不可读",
+            })
+        elif matched_macho_gaps:
+            entries.append({
+                "status": VIS_PARTIAL,
+                "reason": "iOS Mach-O 静态扫描覆盖不完整：" + "、".join(matched_macho_gaps),
+            })
+        elif ios_info.get("is_encrypted") is False and ios_info.get("architectures"):
+            if ios_info.get("has_mapped_segments") is False:
+                entries.append({
+                    "status": VIS_PARTIAL,
+                    "reason": "iOS Mach-O 未包含任何文件映射段（mapped_segment_count=0），无可扫描代码/常量内容",
+                })
+            else:
+                unexamined: list[str] = []
+                fw_cnt = ios_info.get("embedded_framework_count")
+                if isinstance(fw_cnt, int) and not isinstance(fw_cnt, bool) and fw_cnt > 0:
+                    unexamined.append(f"{fw_cnt} 个内嵌 Frameworks 动态库")
+                plugin_cnt = ios_info.get("plugin_count")
+                if isinstance(plugin_cnt, int) and not isinstance(plugin_cnt, bool) and plugin_cnt > 0:
+                    unexamined.append(f"{plugin_cnt} 个 PlugIns 应用扩展")
+                archs = ios_info.get("architectures")
+                if isinstance(archs, list) and len(archs) > 1:
+                    unexamined.append(f"多架构通用二进制其余 {len(archs) - 1} 个切片")
+                if unexamined:
+                    entries.append({
+                        "status": VIS_PARTIAL,
+                        "reason": "iOS 主 Mach-O 已静态扫描，但" + "、".join(unexamined) + "未逐一解构字符串",
+                    })
+                else:
+                    entries.append({"status": VIS_COMPLETE, "reason": None})
 
     obf = meta.get("native_obfuscation")
     if isinstance(obf, list):

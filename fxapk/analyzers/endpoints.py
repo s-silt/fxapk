@@ -56,6 +56,60 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_PLIST_VERSION_KEYS: frozenset[str] = frozenset({
+    "cfbundleversion", "cfbundleshortversionstring", "minimumosversion",
+    "dtplatformversion", "dtsdkversion", "dtsdkbuild", "dtxcode",
+    "dtxcodebuild", "dtplatformbuild", "buildmachineosbuild",
+    "cfbundleinfodictionaryversion", "lsminimumsystemversion",
+    "osversion", "productversion", "fileversion", "payloadversion",
+})
+_APPLE_PLIST_PREFIXES: tuple[str, ...] = (
+    "cfbundle", "uttype", "utimported", "utexported", "bgtask",
+    "uiscene", "uiapplication", "uibackground", "uilaunch",
+    "uisupported", "uidocument", "lsitem", "lsapplication",
+    "lshandler", "ns", "wk", "dt", "inintents", "com.apple.",
+)
+_PLIST_ID_KEYS: frozenset[str] = frozenset({
+    "aps-environment", "keychain-access-groups", "application-identifier",
+    "payloadtype", "payloadscope", "payloaduuid", "payloadidentifier",
+    "uuid", "topic", "teamidentifier", "appidname", "applicationidentifier",
+})
+_PLIST_ID_SUFFIXES: tuple[str, ...] = (
+    "identifier", "identifiers", "contenttype", "contenttypes",
+    "typename", "class", "classname", "delegateclass", "schemes",
+    "urlname", "executable", "storyboardname", "nibfile",
+    "iconfile", "iconfiles", "iconname",
+)
+
+
+_PLIST_IP_ONLY_KEYS: frozenset[str] = frozenset({
+    "serveraddresses", "serveraddress", "dnsservers", "ipaddress", "ipaddresses",
+})
+
+
+def _plist_bare_host_flags(prov: dict[str, object], loc: dict[str, object] | None) -> tuple[bool, bool, str]:
+    """Return ``(allow_bare_ip, allow_bare_domain, leaf_key)`` for a decoded plist string."""
+    from fxapk.analyzers._common import unescape_plist_path_segments
+
+    ppath = str((loc or {}).get("plist_path") or "")
+    segs = unescape_plist_path_segments(ppath)
+    leaf = segs[-1] if segs else ""
+    if prov.get("is_profile_payload") is True:
+        return False, False, leaf
+    allow_ip = leaf not in _PLIST_VERSION_KEYS
+    allow_dom = leaf not in _PLIST_IP_ONLY_KEYS
+    is_entitlement = (
+        prov.get("kind") == "entitlements_plist"
+        or str(prov.get("member") or "").lower().endswith(".entitlements")
+        or "entitlements" in segs
+    )
+    if is_entitlement or leaf.endswith(_PLIST_ID_SUFFIXES) or any(seg in _PLIST_ID_KEYS for seg in segs):
+        return False, False, leaf
+    if "nsexceptiondomains" not in segs and any(seg.startswith(_APPLE_PLIST_PREFIXES) for seg in segs):
+        return False, False, leaf
+    return allow_ip, allow_dom, leaf
+
+
 _RULES_NAME = "endpoints"
 
 # DEX 字符串扫描上限：加固/大型样本字符串池可能很大，避免极端情况扫描过久。
@@ -542,6 +596,16 @@ class EndpointsAnalyzer(BaseAnalyzer):
         if getattr(ctx, "dex_available", True) is False:
             return False, False
         truncated = False
+        from fxapk.analyzers._common import (
+            ios_known_bundle_identifiers,
+            is_ios_profile_non_url_record,
+            is_single_structured_url_candidate,
+            is_valid_network_url,
+            parse_ip_any,
+            record_evidence_source,
+        )
+
+        excluded_bare_domains = ios_known_bundle_identifiers(ctx)
         try:
             for idx, record in enumerate(iter_dex_records(ctx)):
                 if idx >= _MAX_DEX_STRINGS:
@@ -554,11 +618,71 @@ class EndpointsAnalyzer(BaseAnalyzer):
                 if not s:
                     continue
                 try:
+                    from urllib.parse import urlsplit
+
+                    if is_ios_profile_non_url_record(record):
+                        continue
+                    prov = record.provenance if isinstance(record.provenance, dict) else None
+                    loc = record.locator if isinstance(record.locator, dict) else None
+                    allow_bare_ip = True
+                    allow_bare_domain = True
+                    leaf_key = ""
+                    is_plist = isinstance(prov, dict) and prov.get("source") == "plist"
+                    is_macho = isinstance(prov, dict) and prov.get("source") == "macho"
+                    if is_plist and isinstance(prov, dict):
+                        allow_bare_ip, allow_bare_domain, leaf_key = _plist_bare_host_flags(prov, loc)
+                    ev_source, ev_location = record_evidence_source(
+                        record,
+                        fallback_platform=str(getattr(ctx, "platform", "android") or "android").strip().lower(),
+                    )
+                    if (is_plist or is_macho) and isinstance(prov, dict):
+                        s_strip = s.strip()
+                        s_low = s_strip.lower()
+                        is_profile_url_leaf = (
+                            prov.get("is_profile_payload") is True
+                            and leaf_key in {"url", "serverurl", "checkinurl"}
+                        )
+                        looks_like_single_url = is_single_structured_url_candidate(s_strip)
+                        if is_profile_url_leaf or looks_like_single_url:
+                            if is_valid_network_url(s_strip):
+                                raw_host = (urlsplit(s_strip).hostname or "").strip().lower().rstrip(".")
+                                ip_res = parse_ip_any(raw_host)
+                                if raw_host and not self._is_noise(s_strip, raw_host, rules):
+                                    is_cleartext = s_low.startswith(("http://", "ws://"))
+                                    is_private = ip_res[1] if ip_res is not None else _host_is_private(raw_host)
+                                    ev_obj = Evidence(
+                                        source=ev_source,
+                                        location=ev_location,
+                                        snippet=_truncate(s_strip, rules.snippet_max),
+                                        provenance=dict(prov),
+                                        locator=dict(loc or {}),
+                                    )
+                                    collector.add(
+                                        s_strip, "url", ev_obj, is_cleartext=is_cleartext, is_private=is_private,
+                                    )
+                                    if ip_res is not None:
+                                        ip_str = str(ip_res[0])
+                                        if ip_str not in rules.noise_ips:
+                                            collector.add(ip_str, "ip", ev_obj, is_private=ip_res[1])
+                                            collector.mark_tier(
+                                                ip_str,
+                                                infra.domain_source_tier(ev_location, len(s), context=self._tier_context),
+                                            )
+                                    elif _url_host_tld_ok(raw_host) or raw_host.rsplit(".", 1)[-1].startswith("xn--"):
+                                        collector.add(raw_host, "domain", ev_obj, is_private=is_private)
+                                        collector.mark_tier(
+                                            raw_host,
+                                            infra.domain_source_tier(ev_location, len(s), context=self._tier_context),
+                                        )
+                            continue
                     self._scan_text(
-                        s, "dex", "dex_strings", collector, rules, bulk_len=len(s),
-                        provenance=record.provenance or None,
-                        locator=record.locator or None,
+                        s, ev_source, ev_location, collector, rules, bulk_len=len(s),
+                        provenance=prov or None,
+                        locator=loc or None,
                         offset_unit="decoded-text-codepoint",
+                        allow_bare_ip=allow_bare_ip,
+                        allow_bare_domain=allow_bare_domain,
+                        excluded_bare_domains=excluded_bare_domains,
                     )
                 except Exception:
                     logger.exception("[%s] 解析 DEX 字符串失败，跳过该条", self.name)
@@ -606,16 +730,38 @@ class EndpointsAnalyzer(BaseAnalyzer):
             # ★区别于「一个资源目标都没有」：那是 (0, 0, False)，这是"压根没能列举"。
             return 0, 0, True
 
+        from fxapk.analyzers._common import (
+            HBC_MAGICS,
+            ios_bundle_member_sets,
+            ios_directory_resource_gap_count,
+            ios_incomplete_plist_members,
+        )
+
+        ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
+        ios_incomplete_plists = ios_incomplete_plist_members(ctx)
         scanned = 0
         duplicate_paths = {path for path, count in Counter(files).items() if count > 1}
-        failed = 0
+        failed = ios_directory_resource_gap_count(ctx)
         for path in files:
             if not self._is_resource_target(path, rules):
+                continue
+            if path in ios_hermes:
                 continue
             data = self._safe_read(ctx, path)
             if data is None:
                 # 命中了资源目标却读不出来（坏 CRC / 畸形局部头 / 超尺寸闸）——这是本次分析的
                 # 实测缺口，必须计数，不能无痕 continue。
+                failed += 1
+                continue
+            if bytes(data[:8]) in HBC_MAGICS:
+                continue
+            if path in ios_parsed_plists:
+                if path in ios_incomplete_plists:
+                    failed += 1
+                else:
+                    scanned += 1
+                continue
+            if path in ios_incomplete_plists:
                 failed += 1
                 continue
             bom_spec = self._detect_utf_bom(data)
@@ -831,6 +977,9 @@ class EndpointsAnalyzer(BaseAnalyzer):
         base_offset: int = 0,
         min_match_end: int = 0,
         has_more_chunks: bool = False,
+        allow_bare_ip: bool = True,
+        allow_bare_domain: bool = True,
+        excluded_bare_domains: frozenset[str] = frozenset(),
     ) -> None:
         """在一段文本里抽 URL / 域名 / IP，命中加入 collector。
 
@@ -931,7 +1080,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
         # consumed 已按 URL 匹配顺序（start 升序、互不重叠）追加 → 用 bisect O(log n) 判定，
         # 不再对每个 IP/域名候选线性扫全部区间（密集样本上省下 O(URL×候选)）。
         # 2) IPv4（带可选端口）。
-        for m in _IPV4_RE.finditer(text):
+        for m in (_IPV4_RE.finditer(text) if allow_bare_ip else ()):
             if _pos_in_consumed(consumed, m.start()):
                 continue
             if has_more_chunks and m.end() == len(text):
@@ -957,7 +1106,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
             collector.mark_tier(ip_str, infra.domain_source_tier(location, bulk_len, context=self._tier_context))
 
         # 3) 裸域名。
-        for m in _DOMAIN_RE.finditer(text):
+        for m in (_DOMAIN_RE.finditer(text) if allow_bare_domain else ()):
             if _pos_in_consumed(consumed, m.start()):
                 continue
             if has_more_chunks and m.end() == len(text):
@@ -968,6 +1117,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
             if not _looks_like_domain(raw_domain):
                 continue
             domain = raw_domain.lower()
+            if domain in excluded_bare_domains:
+                continue
             # 裸域名走严格白名单（剔除与 JS 撞车的 TLD/代码词），把混合应用的海量误报压住。
             if not _is_strict_bare_domain(domain):
                 continue
@@ -1086,6 +1237,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
         for cursor in range(end, limit):
             if view[cursor] in _CHUNK_HARD_DELIMS:
                 return cursor + 1, True
+        if limit == total:
+            return total, True
         return end, False
 
     @staticmethod
@@ -1108,6 +1261,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
         for cursor in range(end, limit - width + 1, width):
             if int.from_bytes(view[cursor : cursor + width], byteorder) in _CHUNK_HARD_DELIMS:
                 return cursor + width, True
+        if limit == total:
+            return total, True
         return end, False
 
     @staticmethod

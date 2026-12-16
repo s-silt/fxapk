@@ -38,6 +38,7 @@ from fxapk.core.enrichment_budget import EnrichmentBudget
 from fxapk.core.source_status import provider_payload_if_hit
 from fxapk.core.admission import admitted_refs, evaluate_usage
 from fxapk.core.observations import evidence_identity
+from fxapk.core.textutil import host_is_private
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -131,11 +132,18 @@ def _enrichment_targets(endpoints: list[Endpoint]) -> list[Endpoint]:
     """
     targets: list[Endpoint] = []
     for ep in endpoints:
-        decision = evaluate_usage(ep.evidences, "passive_enrichment")
+        decision = dict(evaluate_usage(ep.evidences, "passive_enrichment"))
         admission = ep.enrichment.get("evidence_admission")
         if not isinstance(admission, dict):
             admission = {}
             ep.enrichment["evidence_admission"] = admission
+        if ep.is_private or (ep.kind == "domain" and host_is_private(ep.value)):
+            decision["state"] = "blocked"
+            decision["reason_codes"] = sorted(
+                {*(decision.get("reason_codes") or ()), "private_or_internal_endpoint"}
+            )
+            admission["passive_enrichment"] = decision
+            continue
         admission["passive_enrichment"] = decision
         if decision["state"] != "allowed":
             continue

@@ -12,7 +12,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers.classify import classify_app
 from fxapk.config.asset_score import rank_assets
@@ -32,6 +32,7 @@ from fxapk.core.models import (
     MAX_ANALYZE_ENRICH_TARGETS,
     MAX_ANALYZE_STATIC_IP_TARGETS,
     AnalysisConfig,
+    AnalyzerResult,
     Endpoint,
     Lead,
     LeadCategory,
@@ -335,6 +336,106 @@ def _init_pipeline_state(ctx: "AnalysisContext", config: AnalysisConfig) -> _Pip
     )
 
 
+def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> None:
+    """Rewrite generic ``source='dex'`` labels emitted by shared analyzers on iOS/Windows."""
+    from fxapk.analyzers._common import record_evidence_source
+
+    index_built = False
+    fallback_src = "native"
+    fallback_loc = "binary_strings"
+    exact_map: dict[str, tuple[str, str] | None] = {}
+    sample_records: list[tuple[str, str, str]] = []
+
+    def _ensure_index() -> None:
+        nonlocal index_built, fallback_src, fallback_loc
+        if index_built:
+            return
+        index_built = True
+        if ctx is None:
+            return
+        rec_fn = getattr(ctx, "dex_string_records", None)
+        if not callable(rec_fn):
+            return
+        seen_srcs: set[str] = set()
+        recs: Any = rec_fn()
+        for idx, rec in enumerate(recs):
+            if idx >= 200_000:
+                break
+            r_src, r_loc = record_evidence_source(rec, default_source="native", fallback_platform="non-android")
+            seen_srcs.add(r_src)
+            val = getattr(rec, "value", None)
+            if isinstance(val, str) and val:
+                if val in exact_map:
+                    prev = exact_map[val]
+                    if prev is not None and prev[0] != r_src:
+                        exact_map[val] = None
+                else:
+                    exact_map[val] = (r_src, r_loc)
+                if len(sample_records) < 20_000:
+                    sample_records.append((val, r_src, r_loc))
+        if seen_srcs == {"resource"}:
+            fallback_src = "resource"
+            fallback_loc = "resource_strings"
+        elif len(seen_srcs) > 1:
+            fallback_src = "static"
+            fallback_loc = "unresolved_static_strings"
+
+    def _lookup(text: str) -> tuple[str, str] | None:
+        cleaned = text.strip()
+        if not cleaned:
+            return None
+        if cleaned in exact_map:
+            return exact_map[cleaned]
+        if len(cleaned) < 8:
+            return None
+        matched_src: str | None = None
+        matched_loc: str | None = None
+        for val, r_src, r_loc in sample_records:
+            if cleaned in val:
+                if matched_src is None:
+                    matched_src, matched_loc = r_src, r_loc
+                elif matched_src != r_src:
+                    return None
+        if matched_src is not None and matched_loc is not None:
+            return matched_src, matched_loc
+        return None
+
+    def _fix(ev: Any) -> None:
+        if getattr(ev, "source", None) != "dex":
+            return
+        prov = getattr(ev, "provenance", None)
+        if isinstance(prov, dict) and prov.get("source"):
+            new_src, new_loc = record_evidence_source(
+                ev,
+                default_source="dex",
+                default_location=str(getattr(ev, "location", "") or fallback_loc),
+                fallback_platform="non-android",
+            )
+        else:
+            _ensure_index()
+            hit = _lookup(str(getattr(ev, "snippet", "") or "")) or _lookup(
+                str(getattr(ev, "location", "") or "")
+            )
+            if hit is not None:
+                new_src, new_loc = hit
+            else:
+                new_src, new_loc = fallback_src, fallback_loc
+        ev.source = new_src
+        loc = str(getattr(ev, "location", "") or "")
+        if not loc or loc == "dex_strings" or loc.startswith("dex-string["):
+            ev.location = new_loc
+
+    for ep in result.endpoints:
+        for ev in ep.evidences:
+            _fix(ev)
+    for ld in result.leads:
+        for ev in ld.source_refs:
+            _fix(ev)
+    for finding in result.findings:
+        for ev in finding.evidences:
+            _fix(ev)
+
+
 def _merge_file_read_gaps(meta: dict, raw_gaps: object) -> None:
     if not isinstance(raw_gaps, list):
         return
@@ -380,6 +481,9 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
     eligible: list[tuple[str, object]] = []  # (name, analyzer)，requires 已满足，发现顺序
     for analyzer in discovered:
         name = getattr(analyzer, "name", "") or analyzer.__class__.__name__
+        supp = getattr(analyzer, "supported_platforms", None)
+        if isinstance(supp, (set, frozenset)) and state.platform not in supp:
+            continue
         missing = [cap for cap in (getattr(analyzer, "requires", []) or []) if cap not in capabilities]
         if not missing:
             eligible.append((name, analyzer))
@@ -423,6 +527,12 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
     # 按发现顺序聚合 + 记 status（与串行行为一致）。
     for analyzer in discovered:
         name = getattr(analyzer, "name", "") or analyzer.__class__.__name__
+        supp = getattr(analyzer, "supported_platforms", None)
+        if isinstance(supp, (set, frozenset)) and state.platform not in supp:
+            reason = f"不支持平台：{state.platform}"
+            logger.info("跳过分析器 %s：%s", name, reason)
+            state.analyzer_status.append({"name": name, "status": "skipped", "reason": reason})
+            continue
         requires = list(getattr(analyzer, "requires", []) or [])
         missing = [cap for cap in requires if cap not in capabilities]
         if missing:
@@ -444,10 +554,13 @@ def _stage_run_analyzers(state: _PipelineState) -> None:
             )
             continue
 
-        if getattr(ctx, "platform", "android") == "web":
+        ctx_platform = str(getattr(ctx, "platform", "android") or "android").strip().lower()
+        if ctx_platform == "web":
             from fxapk.core.web_handoff import bind_result
 
             bind_result(ctx, result)
+        elif ctx_platform != "android":
+            _normalize_non_android_evidence(result, ctx)
         state.endpoints.extend(result.endpoints)
         state.leads.extend(result.leads)
         # 溯源：集中给每条 finding 盖上产出它的分析器名（此处 analyzer 归属仍在；一旦 extend 进
