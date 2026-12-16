@@ -238,10 +238,18 @@ def _preserve_confirmed_gaps(previous: dict, fresh: dict, meta: dict) -> dict:
         old_info = old_sources.get(name)
         if not (isinstance(old_info, dict) and isinstance(new_info, dict)):
             continue
-        if old_info.get("visibility") not in _visibility.INSUFFICIENT:
-            continue
+        old_vis = old_info.get("visibility")
         old_seen_raw = old_info.get("inputs_seen")
         new_seen_raw = new_info.get("inputs_seen")
+        platform_unknown_upgraded = (
+            old_vis == _visibility.VIS_UNKNOWN
+            and new_info.get("visibility") == _visibility.VIS_COMPLETE
+            and isinstance(old_seen_raw, list)
+            and isinstance(new_seen_raw, list)
+            and "platform" in ({str(key) for key in old_seen_raw} - {str(key) for key in new_seen_raw})
+        )
+        if old_vis not in _visibility.INSUFFICIENT and not platform_unknown_upgraded:
+            continue
         if isinstance(old_seen_raw, list) and isinstance(new_seen_raw, list):
             old_seen = {str(key) for key in old_seen_raw}
             current_seen = {str(key) for key in new_seen_raw}

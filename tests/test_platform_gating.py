@@ -126,7 +126,12 @@ def test_skipped_cross_platform_analyzer_is_visible_in_report(
 
 
 def test_android_platform_grants_apk_capability() -> None:
-    assert platform_capabilities("android") == {"android", "apk"}
+    assert platform_capabilities("android") == {"android", "apk", "signing_certs"}
+
+
+def test_ios_and_windows_platform_capabilities() -> None:
+    assert platform_capabilities("ios") == {"ios", "ipa", "signing_certs"}
+    assert platform_capabilities("windows") == {"windows", "pe", "signing_certs"}
 
 
 def test_web_platform_does_not_grant_apk_capability() -> None:
@@ -137,7 +142,7 @@ def test_web_platform_does_not_grant_apk_capability() -> None:
 
 def test_platform_name_is_normalized() -> None:
     """CLI / 手编 report 传进来的平台名大小写与空白不该导致能力全空。"""
-    assert platform_capabilities("  Android  ") == {"android", "apk"}
+    assert platform_capabilities("  Android  ") == {"android", "apk", "signing_certs"}
 
 
 def test_unknown_platform_grants_nothing_and_warns(caplog: pytest.LogCaptureFixture) -> None:
@@ -154,8 +159,8 @@ def test_blank_platform_is_treated_as_android() -> None:
     android 分析器。若这里返回空集，这次改动就会把既有 30 个 ``requires=["apk"]`` 分析器
     在**真实 APK** 上静默关掉——典型的"加门控顺手把主路径锁死"。
     """
-    assert platform_capabilities("") == {"android", "apk"}
-    assert platform_capabilities("   ") == {"android", "apk"}
+    assert platform_capabilities("") == {"android", "apk", "signing_certs"}
+    assert platform_capabilities("   ") == {"android", "apk", "signing_certs"}
 
 
 def test_missing_platform_attribute_defaults_to_android(monkeypatch: pytest.MonkeyPatch) -> None:

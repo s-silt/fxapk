@@ -30,7 +30,7 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from fxapk.config.discover import classify_dead_drop_url
 from fxapk.core import infra, tld_policy
@@ -616,6 +616,18 @@ class EndpointsAnalyzer(BaseAnalyzer):
                 # 实测缺口，必须计数，不能无痕 continue。
                 failed += 1
                 continue
+            bom_spec = self._detect_utf_bom(data)
+            if bom_spec is not None:
+                if not self._scan_utf_bom_resource(
+                    data, bom_spec, path, collector, rules,
+                    provenance={"extractor": "endpoints-v1", "member_path": path,
+                                "member_sha256": hashlib.sha256(data).hexdigest()},
+                    locator_enabled=path not in duplicate_paths,
+                ):
+                    failed += 1
+                    continue
+                scanned += 1
+                continue
             scanned += 1
             # 分块扫描：大文件按块解码 + 扫，块间重叠避免跨界漏匹配；小文件整体扫（行为不变）。
             self._scan_bytes_chunked(
@@ -691,19 +703,35 @@ class EndpointsAnalyzer(BaseAnalyzer):
             _SCAN_OVERLAP_BYTES,
             location,
         )
-        step = _SCAN_CHUNK_BYTES - _SCAN_OVERLAP_BYTES
-        start = 0
-        while start < n:
-            chunk = data[start : start + _SCAN_CHUNK_BYTES]
-            text = decode(chunk)
-            if text:
-                try:
-                    self._scan_text(text, source, location, collector, rules, bulk_len=0,
-                                    provenance=provenance,
-                                    offset_unit="byte" if locator_enabled else None, base_offset=start)
-                except Exception:
-                    logger.exception("[%s] 分块扫描失败，跳过该块：%s", self.name, location)
-            start += step
+        view = memoryview(data)
+        try:
+            step = _SCAN_CHUNK_BYTES - _SCAN_OVERLAP_BYTES
+            start = 0
+            prev_overlap_chars = 0
+            while start < n:
+                end = min(n, start + _SCAN_CHUNK_BYTES)
+                is_final = end >= n
+                text = decode(bytes(view[start:end]))
+                next_start = n if is_final else min(end, start + step)
+                if next_start <= start:
+                    next_start = end
+                exact_chars = len(text) == end - start
+                defer_after = (next_start - start) if (not is_final and exact_chars and next_start < end) else None
+                if text:
+                    try:
+                        self._scan_text(
+                            text, source, location, collector, rules, bulk_len=0,
+                            provenance=provenance,
+                            offset_unit="byte" if locator_enabled else None, base_offset=start,
+                            min_match_end=prev_overlap_chars if exact_chars else 0,
+                            defer_end_after=defer_after,
+                        )
+                    except Exception:
+                        logger.exception("[%s] 分块扫描失败，跳过该块：%s", self.name, location)
+                prev_overlap_chars = (end - next_start) if (not is_final and exact_chars and next_start < end) else 0
+                start = next_start
+        finally:
+            view.release()
 
     def _scan_native_bytes_chunked(
         self,
@@ -790,6 +818,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
         locator: dict[str, object] | None = None,
         offset_unit: str | None = None,
         base_offset: int = 0,
+        min_match_end: int = 0,
+        defer_end_after: int | None = None,
     ) -> None:
         """在一段文本里抽 URL / 域名 / IP，命中加入 collector。
 
@@ -827,6 +857,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
         consumed: list[tuple[int, int]] = []
         if has_scheme:
             for m in _URL_RE.finditer(text):
+                if defer_end_after is not None and m.end() == len(text) and m.start() >= defer_end_after:
+                    consumed.append((m.start(), len(text)))
+                    continue
+                if m.end() < min_match_end:
+                    consumed.append((m.start(), m.end()))
+                    continue
                 raw = m.group()
                 cleaned = _strip_url_tail(raw)
                 if not cleaned:
@@ -887,6 +923,10 @@ class EndpointsAnalyzer(BaseAnalyzer):
         for m in _IPV4_RE.finditer(text):
             if _pos_in_consumed(consumed, m.start()):
                 continue
+            if defer_end_after is not None and m.end() == len(text) and m.start() >= defer_end_after:
+                continue
+            if m.end() < min_match_end:
+                continue
             ip_str = m.group(1)
             ip_obj = _parse_ipv4(ip_str)
             if ip_obj is None:
@@ -908,6 +948,10 @@ class EndpointsAnalyzer(BaseAnalyzer):
         # 3) 裸域名。
         for m in _DOMAIN_RE.finditer(text):
             if _pos_in_consumed(consumed, m.start()):
+                continue
+            if defer_end_after is not None and m.end() == len(text) and m.start() >= defer_end_after:
+                continue
+            if m.end() < min_match_end:
                 continue
             raw_domain = m.group(1).rstrip(".")
             if not _looks_like_domain(raw_domain):
@@ -931,6 +975,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
 
     def _is_noise(self, full: str, host: str, rules: _Rules) -> bool:
         low_full = full.lower()
+        if low_full.startswith(("http://www.apple.com/dtds/", "https://www.apple.com/dtds/")):  # leak-scan: allow Apple PropertyList 标准 XML DTD 命名空间前缀
+            return True
         for sub in rules.noise_substrings:
             if sub.lower() in low_full:
                 return True
@@ -1004,6 +1050,128 @@ class EndpointsAnalyzer(BaseAnalyzer):
             logger.warning("[%s] read_file 返回非 bytes，跳过：%s", self.name, path)
             return None
         return bytes(data)  # 不再截断：完整返回，扫描侧分块处理大文件
+
+    @staticmethod
+    def _detect_utf_bom(data: bytes) -> tuple[str, int, Literal["little", "big"]] | None:
+        """Detect UTF-16/UTF-32 BOM as ``(encoding, unit_bytes, byteorder)``; UTF-8/plain stay None."""
+        if data.startswith(b"\xff\xfe\x00\x00"):
+            return ("utf-32-le", 4, "little")
+        if data.startswith(b"\x00\x00\xfe\xff"):
+            return ("utf-32-be", 4, "big")
+        if data.startswith(b"\xff\xfe"):
+            return ("utf-16-le", 2, "little")
+        if data.startswith(b"\xfe\xff"):
+            return ("utf-16-be", 2, "big")
+        return None
+
+    @staticmethod
+    def _align_utf_offset(
+        view: memoryview,
+        body_start: int,
+        pos: int,
+        width: int,
+        byteorder: Literal["little", "big"],
+    ) -> int:
+        body_len = len(view) - body_start
+        rel = min(body_len, max(0, ((pos - body_start) // width) * width))
+        if width == 2 and 2 <= rel < body_len:
+            unit = int.from_bytes(view[body_start + rel - 2 : body_start + rel], byteorder)
+            if 0xD800 <= unit <= 0xDBFF:
+                rel -= 2
+        return body_start + rel
+
+    def _scan_utf_bom_resource(
+        self,
+        data: bytes,
+        bom_spec: tuple[str, int, Literal["little", "big"]],
+        location: str,
+        collector: EndpointCollector,
+        rules: _Rules,
+        *,
+        provenance: dict[str, str],
+        locator_enabled: bool,
+    ) -> bool:
+        """Decode BOM-marked UTF-16/UTF-32 resources without copying the full buffer."""
+        encoding, width, byteorder = bom_spec
+        total_len = len(data)
+        body_len = total_len - width
+        if body_len % width != 0:
+            logger.debug("[%s] BOM 文本字节长度未按 %d 对齐，计入读取失败：%s", self.name, width, location)
+            return False
+        prov = {**provenance, "encoding": encoding}
+        unit = "decoded-text-codepoint" if locator_enabled else None
+        view = memoryview(data)
+        try:
+            if body_len <= _CHUNK_THRESHOLD_BYTES:
+                try:
+                    text = bytes(view[width:total_len]).decode(encoding, errors="strict")
+                except UnicodeDecodeError:
+                    logger.debug("[%s] BOM 文本 %s 解码失败，计入读取失败：%s", self.name, encoding, location)
+                    return False
+                if text:
+                    try:
+                        self._scan_text(
+                            text, "resource", location, collector, rules, bulk_len=0,
+                            provenance=prov, offset_unit=unit, base_offset=0,
+                        )
+                    except Exception:
+                        logger.exception("[%s] 解析文件失败，跳过：%s", self.name, location)
+                return True
+
+            chunk_bytes = max(width * 2, (_SCAN_CHUNK_BYTES // width) * width)
+            step_bytes = max(width * 2, ((_SCAN_CHUNK_BYTES - _SCAN_OVERLAP_BYTES) // width) * width)
+            pos = width
+            char_offset = 0
+            prev_overlap_chars = 0
+            while pos < total_len:
+                end = self._align_utf_offset(view, width, pos + chunk_bytes, width, byteorder)
+                if end <= pos:
+                    end = min(total_len, pos + width * 2)
+                is_final = end >= total_len
+                if is_final:
+                    next_pos = total_len
+                    try:
+                        text = bytes(view[pos:end]).decode(encoding, errors="strict")
+                    except UnicodeDecodeError:
+                        logger.debug("[%s] BOM 文本 %s 分块解码失败，计入读取失败：%s", self.name, encoding, location)
+                        return False
+                    prefix_chars = len(text)
+                    overlap_chars = 0
+                    defer_after: int | None = None
+                else:
+                    next_pos = self._align_utf_offset(view, width, pos + step_bytes, width, byteorder)
+                    if next_pos <= pos:
+                        next_pos = end
+                    try:
+                        prefix_text = bytes(view[pos:next_pos]).decode(encoding, errors="strict")
+                        overlap_text = (
+                            bytes(view[next_pos:end]).decode(encoding, errors="strict")
+                            if next_pos < end
+                            else ""
+                        )
+                    except UnicodeDecodeError:
+                        logger.debug("[%s] BOM 文本 %s 分块解码失败，计入读取失败：%s", self.name, encoding, location)
+                        return False
+                    text = prefix_text + overlap_text
+                    prefix_chars = len(prefix_text)
+                    overlap_chars = len(overlap_text)
+                    defer_after = prefix_chars if overlap_chars > 0 else None
+                if text:
+                    try:
+                        self._scan_text(
+                            text, "resource", location, collector, rules, bulk_len=0,
+                            provenance=prov, offset_unit=unit, base_offset=char_offset,
+                            min_match_end=prev_overlap_chars,
+                            defer_end_after=defer_after,
+                        )
+                    except Exception:
+                        logger.exception("[%s] 分块扫描失败，跳过该块：%s", self.name, location)
+                char_offset += prefix_chars
+                prev_overlap_chars = overlap_chars
+                pos = next_pos
+            return True
+        finally:
+            view.release()
 
     @staticmethod
     def _decode_latin1(data: bytes) -> str:

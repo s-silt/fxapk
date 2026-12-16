@@ -138,7 +138,9 @@ def _instantiate_subclasses(modules: list[ModuleType], base: type) -> list:
 #   "Android 专属"，挂到平台上后在网页上下文里自动 skip，无需逐个改声明；反之新的
 #   requires=["web"] 分析器在 android 上下文里自动 skip。两个方向都靠现成的 skip 通路。
 _PLATFORM_CAPABILITIES: dict[str, frozenset[str]] = {
-    "android": frozenset({"android", "apk"}),
+    "android": frozenset({"android", "apk", "signing_certs"}),
+    "ios": frozenset({"ios", "ipa", "signing_certs"}),
+    "windows": frozenset({"windows", "pe", "signing_certs"}),
     "web": frozenset({"web"}),
 }
 
@@ -159,6 +161,11 @@ _KNOWN_CAPABILITIES: frozenset[str] = frozenset(
 _DEFAULT_PLATFORM = "android"
 
 
+def normalize_platform(platform: object) -> str:
+    """规范化平台名（去空白、小写）；缺失/空串/非字符串按 ``android`` 兜底。"""
+    return (platform.strip().lower() if isinstance(platform, str) else "") or _DEFAULT_PLATFORM
+
+
 def platform_capabilities(platform: str) -> set[str]:
     """把 ``ctx.platform`` 映射成能力集合；空 = android，未知平台返回空集并告警。
 
@@ -168,7 +175,7 @@ def platform_capabilities(platform: str) -> set[str]:
     它们逐个记进 ``report.analyzer_status`` / ``report.skipped_analyzers`` 并压低 completeness，
     读报告即可见"哪些没跑、为什么"。此处再补一条 warning，便于 CLI 侧当场发现平台写错。
     """
-    key = (platform or "").strip().lower() or _DEFAULT_PLATFORM
+    key = normalize_platform(platform)
     caps = _PLATFORM_CAPABILITIES.get(key)
     if caps is None:
         logger.warning(
@@ -231,14 +238,14 @@ def discover_enrichers() -> list[BaseEnricher]:
 # ---------------------------------------------------------------------------
 
 
-def detect_capabilities(online: bool = True) -> set[str]:
+def detect_capabilities(online: bool = True, *, platform: str = "android") -> set[str]:
     """探测可用能力集合。
 
     静态/工具类：
-    - "jadx" / "adb"：对应外部工具在 PATH 中。
+    - "jadx" / "adb"：对应外部工具在 PATH 中（仅 Android 平台探测）。
     - "online"：当 online=True 且本机有出网连通性时加入。
 
-    动态(脱壳/抓包)类（探测助手见 fxapk.core.device，全部不抛）：
+    动态(脱壳/抓包)类（仅 Android 平台探测，探测助手见 fxapk.core.device，全部不抛）：
     - "frida" / "frida-dexdump" / "mitmproxy"：对应外部工具在 PATH 中。
     - "device"：有至少一台在线 adb 设备。
 
@@ -246,15 +253,18 @@ def detect_capabilities(online: bool = True) -> set[str]:
     """
     caps: set[str] = set()
 
+    if online and _has_network():
+        caps.add("online")
+
+    if normalize_platform(platform) != "android":
+        return caps
+
     # jadx 不内置：PATH 上有则用，否则看独立 jadx 插件包（jadx-addon/，自带 JRE）是否就位；
     # adb 走 tools.has_adb（frozen 看 exe 同目录随包 adb.exe）。
     if tools.has_jadx():
         caps.add("jadx")
     if tools.has_adb():
         caps.add("adb")
-
-    if online and _has_network():
-        caps.add("online")
 
     # 动态能力（无设备/工具时静默不加入；探测助手内部已 try/except+logging）。
     if device.has_frida():

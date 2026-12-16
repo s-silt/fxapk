@@ -51,7 +51,7 @@ def _release_cert(**overrides: object) -> CertInfo:
 def test_analyzer_name_and_requires():
     analyzer = CertificateAnalyzer()
     assert analyzer.name == "certificate"
-    assert analyzer.requires == ["apk"]
+    assert analyzer.requires == ["signing_certs"]
 
 
 # --- SIGNING Lead 产出 -----------------------------------------------------

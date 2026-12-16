@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -29,7 +30,7 @@ from fxapk.core.models import (
     LeadCategory,
     Severity,
 )
-from fxapk.core.registry import BaseAnalyzer, load_rules
+from fxapk.core.registry import BaseAnalyzer, load_rules, normalize_platform
 
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
@@ -59,7 +60,7 @@ class CertificateAnalyzer(BaseAnalyzer):
         'sign_subject': 'signal',
     }
     meta_keys = frozenset(meta_key_categories)
-    requires: list[str] = ["apk"]  # Android 专属
+    requires: list[str] = ["signing_certs"]  # Android / iOS / Windows 签名证书通用
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
@@ -84,6 +85,7 @@ class CertificateAnalyzer(BaseAnalyzer):
             return result
 
         result.meta["cert_count"] = len(certs)
+        is_android = normalize_platform(getattr(ctx, "platform", "android")) == "android"
         schemes_union: set[str] = set()
         cert_dicts: list[dict] = []
 
@@ -93,6 +95,7 @@ class CertificateAnalyzer(BaseAnalyzer):
                     cert,
                     idx,
                     result,
+                    is_android=is_android,
                     debug_issuers=debug_issuers,
                     debug_subjects=debug_subjects,
                     suspicious_subjects=suspicious_subjects,
@@ -103,7 +106,7 @@ class CertificateAnalyzer(BaseAnalyzer):
                     if isinstance(scheme, str):
                         schemes_union.add(scheme)
                 record = _cert_to_dict(cert)
-                if idx < 8:
+                if is_android and idx < 8:
                     hint = _certificate_template_hint(record)
                     if hint is not None:
                         record["template_review_hint"] = hint
@@ -130,6 +133,7 @@ class CertificateAnalyzer(BaseAnalyzer):
         idx: int,
         result: AnalyzerResult,
         *,
+        is_android: bool = True,
         debug_issuers: list[str],
         debug_subjects: list[str],
         suspicious_subjects: list[str],
@@ -160,6 +164,11 @@ class CertificateAnalyzer(BaseAnalyzer):
             notes=self._lead_notes(cert, issuer, subject),
         )
         result.leads.append(lead)
+
+        # Android keystore 启发式规则（debug keystore / 占位 DN / 25 年有效期假设）仅适用于 Android，
+        # 避免把 Apple WWDR / DigiCert 等正规 iOS / Windows CA 签发证书误判为可疑或短有效期。
+        if not is_android:
+            return
 
         # 2) 调试证书 → Finding(HIGH)
         if self._is_debug_cert(cert, issuer, subject, debug_issuers, debug_subjects):
@@ -360,13 +369,27 @@ def _as_int(value: object, *, default: int) -> int:
     return default
 
 
+_RDN_PREFIXES = ("cn=", "o=", "ou=", "c=", "st=", "l=")
+
+
 def _first_match(text: str, needles: list[str]) -> str | None:
-    """返回第一个出现在 text 中的特征子串（大小写不敏感），无则 None。"""
+    """返回第一个出现在 text 中的特征子串（大小写不敏感），无则 None。
+
+    对以 ``CN=`` / ``O=`` / ``OU=`` / ``C=`` / ``ST=`` / ``L=`` 开头且不以分隔符结尾的规则，
+    锚定至 RFC 4514 RDN 边界（起始或 ``,``/``+`` 之后，且后接 ``,``/``+`` 或串尾），
+    避免 ``CN=app`` 误命中 ``CN=Apple Worldwide Developer Relations Certification Authority``。
+    """
     if not text:
         return None
     haystack = text.lower()
     for needle in needles:
-        if needle and needle.lower() in haystack:
+        if not needle:
+            continue
+        low = needle.lower()
+        if low.startswith(_RDN_PREFIXES) and not low.rstrip().endswith((",", "+")):
+            if re.search(rf"(?:^|[,+]\s*){re.escape(low)}(?=\s*(?:[,+]|$))", haystack):
+                return needle
+        elif low in haystack:
             return needle
     return None
 

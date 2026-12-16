@@ -50,6 +50,7 @@ from fxapk.core.registry import (
     detect_capabilities,
     discover_analyzers,
     discover_enrichers,
+    normalize_platform,
     platform_capabilities,
     ruleset_digest,
 )
@@ -316,8 +317,13 @@ def _init_pipeline_state(ctx: "AnalysisContext", config: AnalysisConfig) -> _Pip
     空跑**：扫 dex/.so/assets 的分析器碰上网页证据只会白跑一趟，还让 completeness 显得很完整。
     meta 播种 package_name/platform + 网络模式留痕（passive / authorized-active，供报告审计声明
     是否纯被动）。"""
-    capabilities = detect_capabilities(online=config.online)
-    platform = getattr(ctx, "platform", "android")
+    import inspect
+
+    platform = normalize_platform(getattr(ctx, "platform", "android"))
+    if "platform" in inspect.signature(detect_capabilities).parameters:
+        capabilities = detect_capabilities(online=config.online, platform=platform)
+    else:
+        capabilities = detect_capabilities(online=config.online)
     capabilities |= platform_capabilities(platform)
     meta: dict = {"package_name": ctx.package_name, "platform": platform}
     meta["mode"] = getattr(config, "mode", ANALYSIS_MODE_PASSIVE)
