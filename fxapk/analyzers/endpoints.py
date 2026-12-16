@@ -603,9 +603,10 @@ class EndpointsAnalyzer(BaseAnalyzer):
             is_valid_network_url,
             parse_ip_any,
             record_evidence_source,
+            windows_known_binary_identifiers,
         )
 
-        excluded_bare_domains = ios_known_bundle_identifiers(ctx)
+        excluded_bare_domains = ios_known_bundle_identifiers(ctx) | windows_known_binary_identifiers(ctx)
         try:
             for idx, record in enumerate(iter_dex_records(ctx)):
                 if idx >= _MAX_DEX_STRINGS:
@@ -628,14 +629,32 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     allow_bare_domain = True
                     leaf_key = ""
                     is_plist = isinstance(prov, dict) and prov.get("source") == "plist"
-                    is_macho = isinstance(prov, dict) and prov.get("source") == "macho"
+                    is_binary_literal = isinstance(prov, dict) and prov.get("source") in {
+                        "macho", "pe", "dotnet", "pyinstaller",
+                    }
                     if is_plist and isinstance(prov, dict):
                         allow_bare_ip, allow_bare_domain, leaf_key = _plist_bare_host_flags(prov, loc)
+                    elif isinstance(prov, dict) and prov.get("source") == "pe" and prov.get("kind") == "pe_version":
+                        vkey = str(prov.get("version_key") or "").strip().replace(" ", "").replace("_", "").replace("-", "").lower()
+                        if vkey in {
+                            "fileversion", "productversion", "assemblyversion",
+                            "assemblyfileversion", "assemblyinformationalversion",
+                            "specialbuild", "privatebuild",
+                        } or vkey.endswith("version"):
+                            allow_bare_ip = False
+                        elif vkey in {"originalfilename", "internalname"}:
+                            allow_bare_domain = False
+                    elif isinstance(prov, dict) and prov.get("source") in {"pe", "dotnet", "pyinstaller"}:
+                        s_cand = s.strip()
+                        if s_cand.startswith(infra._OID_ARC_PREFIXES) and re.match(
+                            r"^\d+(?:\.\d+){3}(?:\s*=|$)", s_cand
+                        ):
+                            allow_bare_ip = False
                     ev_source, ev_location = record_evidence_source(
                         record,
                         fallback_platform=str(getattr(ctx, "platform", "android") or "android").strip().lower(),
                     )
-                    if (is_plist or is_macho) and isinstance(prov, dict):
+                    if (is_plist or is_binary_literal) and isinstance(prov, dict):
                         s_strip = s.strip()
                         s_low = s_strip.lower()
                         is_profile_url_leaf = (
@@ -735,15 +754,17 @@ class EndpointsAnalyzer(BaseAnalyzer):
             ios_bundle_member_sets,
             ios_directory_resource_gap_count,
             ios_incomplete_plist_members,
+            windows_resource_gap_count,
         )
 
         ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
         ios_incomplete_plists = ios_incomplete_plist_members(ctx)
         scanned = 0
         duplicate_paths = {path for path, count in Counter(files).items() if count > 1}
-        failed = ios_directory_resource_gap_count(ctx)
+        failed = ios_directory_resource_gap_count(ctx) + windows_resource_gap_count(ctx)
+        is_windows_ctx = str(getattr(ctx, "platform", "") or "").strip().lower() == "windows"
         for path in files:
-            if not self._is_resource_target(path, rules):
+            if not self._is_resource_target(path, rules, is_windows=is_windows_ctx):
                 continue
             if path in ios_hermes:
                 continue
@@ -764,25 +785,101 @@ class EndpointsAnalyzer(BaseAnalyzer):
             if path in ios_incomplete_plists:
                 failed += 1
                 continue
+            member_sha256 = hashlib.sha256(data).hexdigest()
+            low_path = path.lower()
+            is_windows_js = is_windows_ctx and low_path.endswith((".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"))
+            is_windows_html = is_windows_ctx and low_path.endswith((".html", ".htm"))
+            win_mask_kind = ""
+            if low_path.endswith(".manifest") or (is_windows_ctx and low_path.endswith((".config", ".xml"))):
+                win_mask_kind = "xml"
+            elif is_windows_ctx and low_path.endswith(".inf"):
+                win_mask_kind = "inf"
+            elif is_windows_ctx and low_path.endswith(".json"):
+                win_mask_kind = "json"
             bom_spec = self._detect_utf_bom(data)
             if bom_spec is not None:
                 if not self._scan_utf_bom_resource(
                     data, bom_spec, path, collector, rules,
                     provenance={"extractor": "endpoints-v1", "member_path": path,
-                                "member_sha256": hashlib.sha256(data).hexdigest()},
+                                "member_sha256": member_sha256},
                     locator_enabled=path not in duplicate_paths,
+                    mask_version_kind=win_mask_kind,
+                    allow_bare_ip=(not is_windows_js),
+                    allow_bare_domain=(not is_windows_js),
                 ):
                     failed += 1
                     continue
                 scanned += 1
                 continue
+            if is_windows_ctx:
+                win_enc = "utf-8"
+                win_text: str | None = None
+                try:
+                    win_text = data.decode("utf-8-sig", errors="strict")
+                except UnicodeDecodeError as exc:
+                    logger.debug("[%s] Windows 资源非 UTF-8，尝试 GB18030：%s (%s)", self.name, path, type(exc).__name__)
+                    if b"\x00" not in data:
+                        try:
+                            win_text = data.decode("gb18030", errors="strict")
+                            win_enc = "gb18030"
+                        except UnicodeDecodeError as gbk_exc:
+                            logger.debug("[%s] Windows 资源非 GB18030，保留 ASCII 片段并计缺口：%s (%s)", self.name, path, type(gbk_exc).__name__)
+                if win_text is None:
+                    failed += 1
+                    win_enc = "ascii-fallback"
+                    win_text = re.sub(
+                        rb"""[^\x00-\x20"'<>()\[\]{}\x7f]+""",
+                        lambda m: m.group(0) if m.group(0).isascii() else (b" " * len(m.group(0))),
+                        data,
+                    ).decode("ascii")
+                else:
+                    scanned += 1
+                if win_mask_kind:
+                    from fxapk.analyzers._common import mask_windows_version_text
+
+                    win_text = mask_windows_version_text(win_text, kind=win_mask_kind)
+                win_prov = {"extractor": "endpoints-v1", "member_path": path,
+                            "member_sha256": member_sha256, "encoding": win_enc}
+                win_unit = "decoded-text-codepoint" if path not in duplicate_paths else None
+                if is_windows_html:
+                    self._scan_text(
+                        win_text, "resource", path, collector, rules, bulk_len=0,
+                        provenance=win_prov, offset_unit=win_unit, base_offset=0,
+                        allow_bare_ip=False, allow_bare_domain=False,
+                    )
+                    html_no_script = re.sub(
+                        r"(<script\b[^>]*>)(.*?)(</script>)",
+                        lambda m: m.group(1) + (" " * len(m.group(2))) + m.group(3),
+                        win_text,
+                        flags=re.I | re.S,
+                    )
+                    self._scan_text(
+                        html_no_script, "resource", path, collector, rules, bulk_len=0,
+                        provenance=win_prov, offset_unit=win_unit, base_offset=0,
+                        allow_bare_ip=True, allow_bare_domain=True,
+                    )
+                else:
+                    self._scan_text(
+                        win_text, "resource", path, collector, rules, bulk_len=0,
+                        provenance=win_prov, offset_unit=win_unit, base_offset=0,
+                        allow_bare_ip=(not is_windows_js),
+                        allow_bare_domain=(not is_windows_js),
+                    )
+                continue
             scanned += 1
+            scan_data = data
+            if win_mask_kind:
+                from fxapk.analyzers._common import mask_windows_version_bytes
+
+                scan_data = mask_windows_version_bytes(data, kind=win_mask_kind)
             # 分块扫描：大文件按块解码 + 扫，块间重叠避免跨界漏匹配；小文件整体扫（行为不变）。
             self._scan_bytes_chunked(
-                data, "resource", path, collector, rules, self._decode_latin1,
+                scan_data, "resource", path, collector, rules, self._decode_latin1,
                 provenance={"extractor": "endpoints-v1", "member_path": path,
-                            "member_sha256": hashlib.sha256(data).hexdigest()},
+                            "member_sha256": member_sha256},
                 locator_enabled=path not in duplicate_paths,
+                allow_bare_ip=(not is_windows_js),
+                allow_bare_domain=(not is_windows_js),
             )
         return scanned, failed, False
 
@@ -822,6 +919,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
         *,
         provenance: dict[str, str] | None = None,
         locator_enabled: bool = True,
+        allow_bare_ip: bool = True,
+        allow_bare_domain: bool = True,
     ) -> None:
         """对完整 bytes 分块解码 + 扫描（resource 通道），块间重叠避免跨界漏匹配。
 
@@ -838,7 +937,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
                 try:
                     self._scan_text(text, source, location, collector, rules, bulk_len=0,
                                     provenance=provenance,
-                                    offset_unit="byte" if locator_enabled else None, base_offset=0)
+                                    offset_unit="byte" if locator_enabled else None, base_offset=0,
+                                    allow_bare_ip=allow_bare_ip, allow_bare_domain=allow_bare_domain)
                 except Exception:
                     logger.exception("[%s] 解析文件失败，跳过：%s", self.name, location)
             return
@@ -878,6 +978,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
                             offset_unit="byte" if locator_enabled else None, base_offset=start,
                             min_match_end=prev_overlap_chars if exact_chars else 0,
                             has_more_chunks=not is_final,
+                            allow_bare_ip=allow_bare_ip,
+                            allow_bare_domain=allow_bare_domain,
                         )
                     except Exception:
                         logger.exception("[%s] 分块扫描失败，跳过该块：%s", self.name, location)
@@ -1179,11 +1281,22 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     out.append(p)
         return out, duplicates
 
-    def _is_resource_target(self, path: str, rules: _Rules) -> bool:
+    def _is_resource_target(self, path: str, rules: _Rules, *, is_windows: bool = False) -> bool:
         low = path.replace("\\", "/").lower()
         if low.endswith(".so"):
             return False  # native 走单独通道
         ext = posixpath.splitext(low)[1]
+        if is_windows:
+            base = posixpath.basename(low)
+            if base == ".env" or base.startswith(".env."):
+                return True
+            if ext in {
+                ".toml", ".env", ".reg", ".inf", ".manifest", ".config", ".url",
+                ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
+            }:
+                return True
+            if low.startswith(("asar/", "pyi/")):
+                return not (ext in _BINARY_EXTS and ext not in rules.resource_exts)
         if ext in rules.resource_exts:
             return True
         for d in rules.resource_dirs:
@@ -1291,6 +1404,9 @@ class EndpointsAnalyzer(BaseAnalyzer):
         *,
         provenance: dict[str, str],
         locator_enabled: bool,
+        mask_version_kind: str = "",
+        allow_bare_ip: bool = True,
+        allow_bare_domain: bool = True,
     ) -> bool:
         """Decode BOM-marked UTF-16/UTF-32 resources without copying the full buffer."""
         encoding, width, byteorder = bom_spec
@@ -1310,10 +1426,15 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     logger.debug("[%s] BOM 文本 %s 解码失败，计入读取失败：%s", self.name, encoding, location)
                     return False
                 if text:
+                    if mask_version_kind:
+                        from fxapk.analyzers._common import mask_windows_version_text
+
+                        text = mask_windows_version_text(text, kind=mask_version_kind)
                     try:
                         self._scan_text(
                             text, "resource", location, collector, rules, bulk_len=0,
                             provenance=prov, offset_unit=unit, base_offset=0,
+                            allow_bare_ip=allow_bare_ip, allow_bare_domain=allow_bare_domain,
                         )
                     except Exception:
                         logger.exception("[%s] 解析文件失败，跳过：%s", self.name, location)
@@ -1357,12 +1478,18 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     prefix_chars = len(prefix_text)
                     overlap_chars = len(overlap_text)
                 if text:
+                    if mask_version_kind:
+                        from fxapk.analyzers._common import mask_windows_version_text
+
+                        text = mask_windows_version_text(text, kind=mask_version_kind)
                     try:
                         self._scan_text(
                             text, "resource", location, collector, rules, bulk_len=0,
                             provenance=prov, offset_unit=unit, base_offset=char_offset,
                             min_match_end=prev_overlap_chars,
                             has_more_chunks=not is_final,
+                            allow_bare_ip=allow_bare_ip,
+                            allow_bare_domain=allow_bare_domain,
                         )
                     except Exception:
                         logger.exception("[%s] 分块扫描失败，跳过该块：%s", self.name, location)

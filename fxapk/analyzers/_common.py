@@ -65,6 +65,11 @@ __all__ = [
     "ios_incomplete_plist_members",
     "ios_directory_resource_gap_count",
     "ios_known_bundle_identifiers",
+    "windows_resource_gap_count",
+    "windows_known_binary_identifiers",
+    "mask_windows_version_text",
+    "mask_windows_version_bytes",
+    "decode_windows_text_strict",
     "is_ios_profile_non_url_record",
     "unescape_plist_path_segments",
     "parse_ip_any",
@@ -78,7 +83,7 @@ HBC_MAGICS: tuple[bytes, bytes] = (
     (0x1F1903C103BC1FC6).to_bytes(8, "little"),
     (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"),
 )
-_NATIVE_RECORD_SOURCES = frozenset({"macho", "pe", "dotnet", "native"})
+_NATIVE_RECORD_SOURCES = frozenset({"macho", "pe", "dotnet", "pyinstaller", "native"})
 _RESOURCE_RECORD_SOURCES = frozenset({"plist", "msi", "asar", "resource"})
 
 
@@ -96,6 +101,10 @@ def record_evidence_source(
     loc_d = loc if isinstance(loc, dict) else {}
     src = prov_d.get("source")
     if isinstance(src, str):
+        if src == "pe" and prov_d.get("kind") == "pe_version":
+            member = str(loc_d.get("member") or prov_d.get("member") or "pe")
+            ppath = str(loc_d.get("plist_path") or loc_d.get("path") or "")
+            return "resource", (f"{member}#{ppath}" if ppath else member)
         if src in _NATIVE_RECORD_SOURCES:
             member = str(loc_d.get("member") or prov_d.get("binary") or prov_d.get("member") or src)
             section = str(loc_d.get("section") or prov_d.get("section") or "")
@@ -181,6 +190,212 @@ def ios_directory_resource_gap_count(ctx: Any) -> int:
     if parsed.get("omitted"):
         total += 1
     return total
+
+
+def _read_windows_bundle_index(ctx: Any) -> dict[str, Any]:
+    if str(getattr(ctx, "platform", "android") or "android").strip().lower() != "windows":
+        return {}
+    raw_files = getattr(ctx, "_files", None)
+    if not isinstance(raw_files, dict):
+        return {}
+    blob = raw_files.get(".fxapk-internal/windows_pe.json")
+    if not isinstance(blob, (bytes, bytearray)) or not blob:
+        return {}
+    import json as _json
+
+    try:
+        parsed = _json.loads(bytes(blob).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError) as exc:
+        logger.debug("Failed to decode internal Windows bundle index (%s)", type(exc).__name__)
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def windows_resource_gap_count(ctx: Any) -> int:
+    """Return count of excluded/truncated resource gaps for Windows snapshots."""
+    parsed = _read_windows_bundle_index(ctx)
+    if not parsed:
+        return 0
+    total = 0
+    excl_raw = parsed.get("in_root_excluded_count")
+    excl_cnt = excl_raw if type(excl_raw) is int and excl_raw > 0 else 0
+    enum_gaps = parsed.get("directory_enumeration_gaps")
+    enum_cnt = sum(1 for item in enum_gaps if isinstance(item, str) and item) if isinstance(enum_gaps, list) else 0
+    enum_only = parsed.get("directory_enum_only_gap_count")
+    if type(enum_only) is int and enum_only >= 0:
+        total += excl_cnt + enum_only
+    else:
+        total += max(excl_cnt, enum_cnt)
+    for key in ("files_omitted_budget", "asar_missing_unpacked"):
+        val = parsed.get(key)
+        if type(val) is int and val > 0:
+            total += val
+    asar_skip = parsed.get("asar_skipped_entries")
+    asar_skip_cnt = asar_skip if type(asar_skip) is int and asar_skip > 0 else 0
+    if asar_skip_cnt > 0:
+        total += asar_skip_cnt
+    elif parsed.get("asar_truncated") is True:
+        total += 1
+    pyi_skip = parsed.get("pyi_skipped_entries")
+    pyi_skip_cnt = pyi_skip if type(pyi_skip) is int and pyi_skip > 0 else 0
+    if pyi_skip_cnt > 0:
+        total += pyi_skip_cnt
+    elif parsed.get("pyi_truncated") is True:
+        total += 1
+    if parsed.get("asar_too_large") is True and (
+        parsed.get("input_kind") != "windows_dir" or (excl_cnt == 0 and enum_cnt == 0)
+    ):
+        total += 1
+    if parsed.get("omitted"):
+        total += 1
+    for fail_key in ("asar_ok", "pyi_ok"):
+        if parsed.get(fail_key) is False:
+            total += 1
+    omitted_keys = parsed.get("omitted_keys")
+    if isinstance(omitted_keys, list):
+        total += sum(1 for item in omitted_keys if item in {"pe", "*"})
+    return total
+
+
+_WIN_BINARY_ID_EXTS = (".exe", ".dll", ".sys", ".ocx", ".scr", ".cpl", ".drv", ".mui", ".node", ".pyd")
+_WIN_XML_VER_STR_RE = re.compile(
+    r"""(?<=\s)[A-Za-z0-9_:-]*version\s*=\s*(?:"(\d{1,5}(?:\.\d{1,5}){3}(?:\s*-\s*\d{1,5}(?:\.\d{1,5}){3})?)"|'(\d{1,5}(?:\.\d{1,5}){3}(?:\s*-\s*\d{1,5}(?:\.\d{1,5}){3})?)')""",
+    re.I,
+)
+_WIN_XML_KV_VER_STR_RE = re.compile(
+    r"""(?<=\s)key\s*=\s*(?:"[^"'<>]{0,48}version"|'[^"'<>]{0,48}version')[^>]{0,120}\svalue\s*=\s*(?:"(\d{1,5}(?:\.\d{1,5}){3})"|'(\d{1,5}(?:\.\d{1,5}){3})')""",
+    re.I,
+)
+_WIN_INF_DRV_STR_RE = re.compile(
+    r"""(?:^|(?<=[\r\n]))[ \t]*DriverVer\s*=\s*[^,\r\n]{1,64},\s*(\d{1,5}(?:\.\d{1,5}){3})""",
+    re.I,
+)
+_WIN_INF_VER_STR_RE = re.compile(
+    r"""(?:^|(?<=[\r\n]))[ \t]*[A-Za-z0-9_]*Version\s*=\s*(\d{1,5}(?:\.\d{1,5}){3})""",
+    re.I,
+)
+_WIN_JSON_VER_STR_RE = re.compile(
+    r""""[^"\\]{0,48}version"\s*:\s*"(\d{1,5}(?:\.\d{1,5}){3})(?:[-+][^"\\]{0,32})?\"""",
+    re.I,
+)
+_WIN_JS_VER_STR_RE = re.compile(
+    r"""(?:^|(?<=[\s{,;.\]]))(?:(?:[A-Za-z_$][A-Za-z0-9_$]{0,48})?version|["'][^"'\\]{0,48}version["'])\s*[:=]\s*(?:"(\d{1,5}(?:\.\d{1,5}){3})(?:[-+][^"\\]{0,32})?"|'(\d{1,5}(?:\.\d{1,5}){3})(?:[-+][^'\\]{0,32})?'|`(\d{1,5}(?:\.\d{1,5}){3})(?:[-+][^`\\]{0,32})?`)""",
+    re.I,
+)
+_WIN_XML_VER_BYTES_RE = re.compile(
+    rb"""(?<=\s)[A-Za-z0-9_:-]*version\s*=\s*(?:"(\d{1,5}(?:\.\d{1,5}){3}(?:\s*-\s*\d{1,5}(?:\.\d{1,5}){3})?)"|'(\d{1,5}(?:\.\d{1,5}){3}(?:\s*-\s*\d{1,5}(?:\.\d{1,5}){3})?)')""",
+    re.I,
+)
+_WIN_INF_DRV_BYTES_RE = re.compile(
+    rb"""(?:^|(?<=[\r\n]))[ \t]*DriverVer\s*=\s*[^,\r\n]{1,64},\s*(\d{1,5}(?:\.\d{1,5}){3})""",
+    re.I,
+)
+_WIN_INF_VER_BYTES_RE = re.compile(
+    rb"""(?:^|(?<=[\r\n]))[ \t]*[A-Za-z0-9_]*Version\s*=\s*(\d{1,5}(?:\.\d{1,5}){3})""",
+    re.I,
+)
+_WIN_JSON_VER_BYTES_RE = re.compile(
+    rb""""[^"\\]{0,48}version"\s*:\s*"(\d{1,5}(?:\.\d{1,5}){3})(?:[-+][^"\\]{0,32})?\"""",
+    re.I,
+)
+
+
+def _blank_groups_str(pattern: re.Pattern[str], text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        base = match.start(0)
+        chars = list(raw)
+        for idx in range(1, (match.lastindex or 0) + 1):
+            gs, ge = match.span(idx)
+            if gs >= 0 and ge > gs:
+                chars[gs - base : ge - base] = [" "] * (ge - gs)
+        return "".join(chars)
+
+    return pattern.sub(_repl, text)
+
+
+def _blank_groups_bytes(pattern: re.Pattern[bytes], data: bytes) -> bytes:
+    def _repl(match: re.Match[bytes]) -> bytes:
+        buf = bytearray(match.group(0))
+        base = match.start(0)
+        for idx in range(1, (match.lastindex or 0) + 1):
+            gs, ge = match.span(idx)
+            if gs >= 0 and ge > gs:
+                buf[gs - base : ge - base] = b" " * (ge - gs)
+        return bytes(buf)
+
+    return pattern.sub(_repl, data)
+
+
+def mask_windows_version_text(text: str, *, kind: str) -> str:
+    """Replace 4-part version digits with equal-length spaces without touching URL queries."""
+    if kind == "json":
+        return _blank_groups_str(_WIN_JSON_VER_STR_RE, text)
+    if kind == "js":
+        return _blank_groups_str(_WIN_JS_VER_STR_RE, text)
+    if kind == "inf":
+        return _blank_groups_str(_WIN_INF_VER_STR_RE, _blank_groups_str(_WIN_INF_DRV_STR_RE, text))
+    return _blank_groups_str(_WIN_XML_KV_VER_STR_RE, _blank_groups_str(_WIN_XML_VER_STR_RE, text))
+
+
+def mask_windows_version_bytes(data: bytes, *, kind: str) -> bytes:
+    """Byte-oriented twin of :func:`mask_windows_version_text` preserving exact byte offsets."""
+    if kind == "json":
+        return _blank_groups_bytes(_WIN_JSON_VER_BYTES_RE, data)
+    if kind == "inf":
+        return _blank_groups_bytes(_WIN_INF_VER_BYTES_RE, _blank_groups_bytes(_WIN_INF_DRV_BYTES_RE, data))
+    return _blank_groups_bytes(_WIN_XML_VER_BYTES_RE, data)
+
+
+def decode_windows_text_strict(raw: bytes) -> str | None:
+    """Strictly decode BOM-marked UTF-32/16/8 or plain UTF-8 bytes; return ``None`` on failure."""
+    if not raw:
+        return None
+    for bom, enc, width in (
+        (b"\xff\xfe\x00\x00", "utf-32-le", 4),
+        (b"\x00\x00\xfe\xff", "utf-32-be", 4),
+        (b"\xff\xfe", "utf-16-le", 2),
+        (b"\xfe\xff", "utf-16-be", 2),
+        (b"\xef\xbb\xbf", "utf-8", 3),
+    ):
+        if raw.startswith(bom):
+            body = raw[len(bom):]
+            if width in (2, 4) and len(body) % width != 0:
+                logger.debug("Windows BOM text misaligned for %s (%d bytes)", enc, len(body))
+                return None
+            try:
+                return body.decode(enc, errors="strict")
+            except UnicodeDecodeError as exc:
+                logger.debug("Windows BOM text %s decode failed (%s)", enc, type(exc).__name__)
+                return None
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        logger.debug("Windows text is not strict UTF-8, trying GB18030 (%s)", type(exc).__name__)
+    if b"\x00" not in raw:
+        try:
+            return raw.decode("gb18030", errors="strict")
+        except UnicodeDecodeError as gbk_exc:
+            logger.debug("Windows text is not strict GB18030 (%s)", type(gbk_exc).__name__)
+    return None
+
+
+def windows_known_binary_identifiers(ctx: Any) -> frozenset[str]:
+    """Return lowercased verified PE binary filenames (restricted to Windows module extensions)."""
+    parsed = _read_windows_bundle_index(ctx)
+    if not parsed:
+        return frozenset()
+    ids: set[str] = set()
+    for key in ("verified_original_filename", "verified_internal_name", "verified_export_dll_name"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            low = val.strip().lower().rstrip(".")
+            if not low.endswith(_WIN_BINARY_ID_EXTS):
+                continue
+            ids.add(low)
+            if low.endswith(".mui") and len(low) > 4:
+                ids.add(low[:-4])
+    return frozenset(ids)
 
 
 def ios_known_bundle_identifiers(ctx: Any) -> frozenset[str]:

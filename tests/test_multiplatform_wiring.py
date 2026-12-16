@@ -348,13 +348,17 @@ def test_cli_analyze_routes_windows_without_adb_and_reports_unavailable_backend(
     pe_path.write_bytes(pe_bytes)
     digest = hashlib.sha256(pe_bytes).hexdigest()
 
+    from fxapk.core.sample_intake import KIND_WINDOWS_MSI
+
+    msi_path = tmp_path / "demo.msi"
+    msi_path.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504)
     runner = CliRunner()
-    # Without override (and before PR-3), CLI emits distinct backend-unavailable message naming windows_pe.
+    # Without override (and before PR-4), CLI emits distinct backend-unavailable message naming windows_msi.
     res_unavail = runner.invoke(
-        cli.app, ["analyze", str(pe_path), "--offline", "--no-companion", "--out", str(tmp_path / "out_u")]
+        cli.app, ["analyze", str(msi_path), "--offline", "--no-companion", "--out", str(tmp_path / "out_u")]
     )
     assert res_unavail.exit_code == 2
-    assert "windows_pe" in res_unavail.output
+    assert "windows_msi" in res_unavail.output
     assert "尚未启用" in res_unavail.output
 
     # iOS IPA backend is enabled in PR-2 and completes without probing ADB.
@@ -389,8 +393,8 @@ def test_cli_analyze_routes_windows_without_adb_and_reports_unavailable_backend(
     monkeypatch.delitem(sample_loader._TEST_LOADERS, KIND_WINDOWS_PE)
     if __import__("sys").platform != "darwin":
         with pytest.raises(sample_loader.SampleBackendUnavailableError) as exc_info:
-            apk_mod.load_sample(str(pe_path), AnalysisConfig(online=False))
-        assert exc_info.value.sample_kind == KIND_WINDOWS_PE
+            apk_mod.load_sample(str(msi_path), AnalysisConfig(online=False))
+        assert exc_info.value.sample_kind == KIND_WINDOWS_MSI
         assert exc_info.value.parser_receipt is not None
         assert exc_info.value.parser_receipt["reason"] == "sample_backend_unavailable"
     monkeypatch.delenv("FXAPK_PARSER_TIMEOUT_SEC")

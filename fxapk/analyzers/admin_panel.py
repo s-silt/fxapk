@@ -141,7 +141,7 @@ class AdminPanelAnalyzer(BaseAnalyzer):
                         continue
                     prov = record.provenance if isinstance(record.provenance, dict) else None
                     loc = record.locator if isinstance(record.locator, dict) else None
-                    if isinstance(prov, dict) and prov.get("source") in {"plist", "macho"}:
+                    if isinstance(prov, dict) and prov.get("source") in {"plist", "macho", "pe", "dotnet", "pyinstaller"}:
                         s_strip = s.strip()
                         segs = unescape_plist_path_segments(str((loc or {}).get("plist_path") or ""))
                         leaf_key = segs[-1] if segs else ""

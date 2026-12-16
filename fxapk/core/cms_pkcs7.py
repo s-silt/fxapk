@@ -26,7 +26,9 @@ from fxapk.core.models import CertInfo
 logger = logging.getLogger(__name__)
 
 MAX_CMS_BYTES = 16 * 1024 * 1024
-MAX_DER_DEPTH = 24
+# Dual-signed Microsoft Authenticode blobs (spcNestedSignature + RFC 3161 timestamp inside
+# SignerInfo unauthenticatedAttributes) routinely nest ~30-36 levels deep; still bounded by MAX_DER_NODES.
+MAX_DER_DEPTH = 48
 MAX_DER_NODES = 16_384
 MAX_CMS_CERTS = 64
 MAX_OID_BYTES = 64
