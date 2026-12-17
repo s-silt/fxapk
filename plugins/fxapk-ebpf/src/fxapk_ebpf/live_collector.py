@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from fxapk.dynamic.ebpf_ingest import (
     DEFAULT_MAX_RECORDS,
     EBPF_EVENTS_SCHEMA,
     MIN_ANDROID_APP_UID,
+    MIN_VALID_EPOCH_S,
 )
 from fxapk.dynamic.socket_attr import _parse_proc_line
 
@@ -41,7 +43,8 @@ _ABI_LEN_FETCHARG: dict[str, str] = {
     "armeabi-v7a": "len=%r2",
     "x86_64": "len=%dx",
 }
-_TRACE_PREFIX_PID_RE = re.compile(r"^\s*\S+?-(\d+)\s+\[\d+\]")
+_TRACE_HEADER_RE = re.compile(r"^\s*.+?-(\d+)\s+\[\d+\]\s+(?:\S+\s+)?(\d+(?:\.\d+)?):")
+_TRACE_PREFIX_PID_RE = re.compile(r"^\s*.+?-(\d+)\s+\[\d+\]")
 _MAX_DURATION_SEC = 600
 _POLL_INTERVAL_SEC = 0.5
 
@@ -59,24 +62,62 @@ def _adb_prefix(serial: str) -> list[str]:
     return [adb, "-s", serial]
 
 
-def _run_root(serial: str, root_mode: str, cmd: str, *, timeout: float = 10.0) -> tuple[int, str, str]:
+def _record_gap(gaps: list[str] | None, code: str) -> None:
+    if gaps is not None and code not in gaps:
+        gaps.append(code)
+
+
+def _run_root(
+    serial: str,
+    root_mode: str,
+    cmd: str,
+    *,
+    timeout: float = 10.0,
+    gaps: list[str] | None = None,
+    step: str = "",
+) -> tuple[int, str, str, bool]:
     remote = device.root_shell_command(cmd, root_mode)
     res = run_owned([*_adb_prefix(serial), "shell", remote], timeout=timeout)
     rc = res.returncode if res.returncode is not None else -1
-    return rc, res.stdout or "", res.stderr or ""
+    timed_out = bool(getattr(res, "timed_out", False))
+    if timed_out and step:
+        _record_gap(gaps, f"command_timeout:{step}")
+    return rc, res.stdout or "", res.stderr or "", timed_out
 
 
-def _detect_tracefs(serial: str, root_mode: str) -> str | None:
+def _detect_tracefs(
+    serial: str,
+    root_mode: str,
+    *,
+    gaps: list[str] | None = None,
+) -> str | None:
     for root in _TRACEFS_CANDIDATES:
-        rc, out, _ = _run_root(serial, root_mode, f"test -w {root}/uprobe_events && echo ok", timeout=5.0)
+        rc, out, _, _ = _run_root(
+            serial,
+            root_mode,
+            f"test -w {root}/uprobe_events && echo ok",
+            timeout=5.0,
+            gaps=gaps,
+            step=f"detect_tracefs:{root}",
+        )
         if rc == 0 and "ok" in out:
             return root
     return None
 
 
-def _resolve_device_so_path(serial: str, root_mode: str, package: str, so_basename: str) -> str | None:
-    rc, out, _ = _run_root(serial, root_mode, f"pm path {package}", timeout=8.0)
-    if rc != 0 or not out:
+def _resolve_device_so_path(
+    serial: str,
+    root_mode: str,
+    package: str,
+    so_basename: str,
+    *,
+    gaps: list[str] | None = None,
+) -> str | None:
+    rc, out, _, timed_out = _run_root(
+        serial, root_mode, f"pm path {package}", timeout=8.0, gaps=gaps, step="pm_path"
+    )
+    if rc != 0 or not out or timed_out:
+        _record_gap(gaps, "pm_path_failed")
         return None
     for line in out.splitlines():
         line = line.strip()
@@ -88,9 +129,17 @@ def _resolve_device_so_path(serial: str, root_mode: str, package: str, so_basena
             candidate = f"{base_dir}/lib/{abi_dir}/{so_basename}"
             if not _SAFE_REMOTE_SO_RE.fullmatch(candidate):
                 continue
-            chk_rc, chk_out, _ = _run_root(serial, root_mode, f"test -f {candidate} && echo ok", timeout=5.0)
+            chk_rc, chk_out, _, _ = _run_root(
+                serial,
+                root_mode,
+                f"test -f {candidate} && echo ok",
+                timeout=5.0,
+                gaps=gaps,
+                step=f"check_device_so:{abi_dir}",
+            )
             if chk_rc == 0 and "ok" in chk_out:
                 return candidate
+    _record_gap(gaps, "device_so_not_found")
     return None
 
 
@@ -99,6 +148,8 @@ def _snapshot_proc_net_events(
     root_mode: str,
     target_uids: set[int],
     ts: float,
+    *,
+    gaps: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     tables = (
@@ -108,8 +159,18 @@ def _snapshot_proc_net_events(
         ("/proc/net/udp6", "udp6"),
     )
     for proc_path, proto in tables:
-        rc, out, _ = _run_root(serial, root_mode, f"cat {proc_path}", timeout=5.0)
-        if rc != 0 or not out:
+        rc, out, _, timed_out = _run_root(
+            serial,
+            root_mode,
+            f"cat {proc_path}",
+            timeout=5.0,
+            gaps=gaps,
+            step=f"proc_net_{proto}",
+        )
+        if rc != 0 or timed_out:
+            _record_gap(gaps, f"proc_net_read_failed:{proto}")
+            continue
+        if not out:
             continue
         for line in out.splitlines():
             entry = _parse_proc_line(line, proto)
@@ -143,11 +204,17 @@ def _resolve_target_pid_uids(
     root_mode: str,
     package: str,
     target_uids: set[int],
+    *,
+    gaps: list[str] | None = None,
 ) -> dict[int, int]:
     """Collect live PID -> verified UID mappings strictly owned by *target_uids*."""
     pid_uids: dict[int, int] = {}
-    rc, out, _ = _run_root(serial, root_mode, f"pidof {package}", timeout=5.0)
-    if rc != 0 or not out:
+    rc, out, _, to_pid = _run_root(
+        serial, root_mode, f"pidof {package}", timeout=5.0, gaps=gaps, step="pidof"
+    )
+    if rc != 0 or not out or to_pid:
+        if (rc not in (0, 1) and not to_pid) or to_pid:
+            _record_gap(gaps, "pidof_failed")
         return pid_uids
     for tok in out.split():
         if not tok.isdigit():
@@ -155,8 +222,11 @@ def _resolve_target_pid_uids(
         pid = int(tok)
         if pid <= 0 or pid > 2**31 - 1 or pid in pid_uids:
             continue
-        st_rc, st_out, _ = _run_root(serial, root_mode, f"cat /proc/{pid}/status", timeout=5.0)
-        if st_rc != 0 or not st_out:
+        st_rc, st_out, _, to_st = _run_root(
+            serial, root_mode, f"cat /proc/{pid}/status", timeout=5.0, gaps=gaps, step="proc_status"
+        )
+        if st_rc != 0 or not st_out or to_st:
+            _record_gap(gaps, "proc_status_read_failed")
             continue
         uid_m = re.search(r"^Uid:\s*(\d+)", st_out, re.MULTILINE)
         if uid_m is None:
@@ -172,16 +242,23 @@ def _parse_uprobe_trace_lines(
     *,
     probe_events: dict[str, tuple[str, str]],
     target_pid_uids: dict[int, int],
-    base_ts: float,
+    window_start: float,
+    window_end: float,
+    max_span: float,
     limit: int,
+    gaps: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Parse tracefs uprobe hits into strictly plaintext-free fxapk.ebpf-events.v1 TLS records.
 
     Drops any hit whose ``<comm>-<pid>`` prefix cannot be parsed or whose PID is not
     verified in ``target_pid_uids`` (preventing cross-UID misattribution).
+    Preserves parsed kernel trace timestamps (anchoring monotonic/boot clocks to
+    ``window_start`` so relative inter-event deltas remain accurate).
     """
     records: list[dict[str, Any]] = []
     dropped_non_target = 0
+    first_kernel_ts: float | None = None
+    win_hi = max(window_end, window_start)
     for idx, line in enumerate(raw_trace.splitlines()):
         if len(records) >= limit:
             break
@@ -194,20 +271,47 @@ def _parse_uprobe_trace_lines(
                 break
         if matched_probe is None:
             continue
-        pid_m = _TRACE_PREFIX_PID_RE.match(line)
-        if pid_m is None:
-            dropped_non_target += 1
-            continue
-        pid = int(pid_m.group(1))
+        hdr_m = _TRACE_HEADER_RE.match(line)
+        kernel_ts: float | None = None
+        if hdr_m is not None:
+            pid = int(hdr_m.group(1))
+            try:
+                kernel_ts = float(hdr_m.group(2))
+            except ValueError:
+                kernel_ts = None
+        else:
+            pid_m = _TRACE_PREFIX_PID_RE.match(line)
+            if pid_m is None:
+                dropped_non_target += 1
+                continue
+            pid = int(pid_m.group(1))
         uid_val = target_pid_uids.get(pid)
         if uid_val is None:
             dropped_non_target += 1
             continue
+        if kernel_ts is not None:
+            if kernel_ts >= MIN_VALID_EPOCH_S:
+                if window_start - 1.0 <= kernel_ts <= win_hi + 1.0:
+                    ev_ts = kernel_ts
+                else:
+                    _record_gap(gaps, "trace_timestamp_out_of_window")
+                    ev_ts = min(max(kernel_ts, window_start), win_hi)
+            else:
+                if first_kernel_ts is None:
+                    first_kernel_ts = kernel_ts
+                raw_delta = kernel_ts - first_kernel_ts
+                if raw_delta < 0.0 or raw_delta > max_span:
+                    _record_gap(gaps, "trace_timestamp_clamped")
+                delta = min(max(0.0, raw_delta), max_span)
+                ev_ts = window_start + delta
+        else:
+            _record_gap(gaps, "trace_timestamp_unparsed")
+            ev_ts = window_start + min(idx * 0.001, max_span)
         ev_type, direction = matched_probe
         rec: dict[str, Any] = {
             "schema": EBPF_EVENTS_SCHEMA,
             "event_type": ev_type,
-            "ts": round(base_ts + idx * 0.001, 6),
+            "ts": round(ev_ts, 6),
             "uid": uid_val,
             "direction": direction,
             "tls_library": "boringssl",
@@ -259,9 +363,14 @@ def collect_uprobe_events(
         raise LiveCollectorError("target_uid_unresolved")
     primary_uid = min(target_uids)
 
-    tracefs = _detect_tracefs(serial, root_mode)
+    gaps: list[str] = []
+    tracefs = _detect_tracefs(serial, root_mode, gaps=gaps)
     if tracefs is None:
         raise LiveCollectorError("tracefs_uprobe_events_unavailable")
+
+    nonce = secrets.token_hex(6)
+    instance_name = f"fxapk_{nonce}"
+    instance_dir = f"{tracefs}/instances/{instance_name}"
 
     # Optionally resolve verified static uprobe offsets from the provided APK + member.
     probe_specs: list[tuple[str, str, int, str, str, str]] = []
@@ -275,57 +384,104 @@ def collect_uprobe_events(
         points = handoff.get("verified_uprobe_points") if isinstance(handoff, dict) else None
         if isinstance(points, list) and points:
             so_name = Path(member).name
-            remote_so = _resolve_device_so_path(serial, root_mode, package, so_name)
+            remote_so = _resolve_device_so_path(serial, root_mode, package, so_name, gaps=gaps)
             if remote_so is not None:
                 for idx, pt in enumerate(points[:4]):
                     off = pt.get("uprobe_register_offset")
                     ev_type = str(pt.get("ingest_event_type") or "tls_handshake")
                     direction = str(pt.get("ingest_direction") or "handshake")
                     if type(off) is int and off >= 0:
-                        probe_name = f"fxapk_{primary_uid}_{idx}"
+                        probe_name = f"fxapk_{nonce}_{primary_uid}_{idx}"
                         fetcharg = len_fetcharg if ev_type in ("tls_read", "tls_write") else ""
                         probe_specs.append((probe_name, remote_so, off, ev_type, direction, fetcharg))
 
     registered: list[str] = []
+    maybe_registered: list[str] = []
     unregistered: list[str] = []
+    instance_created = False
+    instance_maybe_created = False
     probe_event_map: dict[str, tuple[str, str]] = {}
     records: list[dict[str, Any]] = []
-    target_pid_uids: dict[int, int] = _resolve_target_pid_uids(serial, root_mode, package, target_uids)
+    target_pid_uids: dict[int, int] = _resolve_target_pid_uids(
+        serial, root_mode, package, target_uids, gaps=gaps
+    )
     dropped_non_target_pid_hits = 0
     window_start = time.time()
     window_end = window_start
 
     try:
-        for probe_name, remote_so, offset, ev_type, direction, fetcharg in probe_specs:
-            probe_def = f"p:{probe_name} {remote_so}:0x{offset:x}" + (f" {fetcharg}" if fetcharg else "")
-            reg_cmd = f"printf '{probe_def}\\n' >> {tracefs}/uprobe_events"
-            rc, _, err = _run_root(serial, root_mode, reg_cmd, timeout=5.0)
-            if rc != 0 and fetcharg:
-                # Fallback without fetcharg if kernel rejects register syntax (byte_length stays 0 / review_only).
-                fallback_def = f"p:{probe_name} {remote_so}:0x{offset:x}"
-                rc, _, err = _run_root(
+        if probe_specs:
+            rc_mk, _, err_mk, to_mk = _run_root(
+                serial, root_mode, f"mkdir {instance_dir}", timeout=5.0, gaps=gaps, step="instance_mkdir"
+            )
+            if rc_mk == 0 and not to_mk:
+                instance_created = True
+            else:
+                if to_mk:
+                    instance_maybe_created = True
+                _record_gap(gaps, "tracefs_instance_mkdir_failed")
+                logger.warning(
+                    "[ebpf-collect] 创建隔离 tracefs 实例 %s 失败：%s", instance_name, err_mk.strip()[:120]
+                )
+
+        if instance_created:
+            for probe_name, remote_so, offset, ev_type, direction, fetcharg in probe_specs:
+                probe_def = f"p:{probe_name} {remote_so}:0x{offset:x}" + (f" {fetcharg}" if fetcharg else "")
+                reg_cmd = f"printf '{probe_def}\\n' >> {tracefs}/uprobe_events"
+                rc, _, err, to_reg = _run_root(
+                    serial, root_mode, reg_cmd, timeout=5.0, gaps=gaps, step=f"uprobe_register:{probe_name}"
+                )
+                if rc != 0 and not to_reg and fetcharg:
+                    # Record fetcharg failure before retrying without fetcharg (byte_length stays 0 / review_only).
+                    _record_gap(gaps, f"uprobe_fetcharg_fallback:{probe_name}")
+                    fallback_def = f"p:{probe_name} {remote_so}:0x{offset:x}"
+                    rc, _, err, to_reg = _run_root(
+                        serial,
+                        root_mode,
+                        f"printf '{fallback_def}\\n' >> {tracefs}/uprobe_events",
+                        timeout=5.0,
+                        gaps=gaps,
+                        step=f"uprobe_register_fallback:{probe_name}",
+                    )
+                if rc != 0 or to_reg:
+                    if to_reg and probe_name not in maybe_registered:
+                        maybe_registered.append(probe_name)
+                    _record_gap(gaps, f"uprobe_register_failed:{probe_name}")
+                    logger.warning("[ebpf-collect] 注册 uprobe %s 失败：%s", probe_name, err.strip()[:120])
+                    continue
+                registered.append(probe_name)
+                probe_event_map[probe_name] = (ev_type, direction)
+                rc_en, _, _, to_en = _run_root(
                     serial,
                     root_mode,
-                    f"printf '{fallback_def}\\n' >> {tracefs}/uprobe_events",
+                    f"echo 1 > {instance_dir}/events/uprobes/{probe_name}/enable",
                     timeout=5.0,
+                    gaps=gaps,
+                    step=f"uprobe_enable:{probe_name}",
                 )
-            if rc != 0:
-                logger.warning("[ebpf-collect] 注册 uprobe %s 失败：%s", probe_name, err.strip()[:120])
-                continue
-            registered.append(probe_name)
-            probe_event_map[probe_name] = (ev_type, direction)
-            _run_root(serial, root_mode, f"echo 1 > {tracefs}/events/uprobes/{probe_name}/enable", timeout=5.0)
+                if rc_en != 0 or to_en:
+                    _record_gap(gaps, f"uprobe_enable_failed:{probe_name}")
 
-        if registered:
-            _run_root(serial, root_mode, f"echo > {tracefs}/trace", timeout=5.0)
-            _run_root(serial, root_mode, f"echo 1 > {tracefs}/tracing_on", timeout=5.0)
+        if instance_created and registered:
+            rc_clr, _, _, to_clr = _run_root(
+                serial, root_mode, f"echo > {instance_dir}/trace", timeout=5.0, gaps=gaps, step="trace_clear"
+            )
+            if rc_clr != 0 or to_clr:
+                _record_gap(gaps, "trace_clear_failed")
+            rc_on, _, _, to_on = _run_root(
+                serial, root_mode, f"echo 1 > {instance_dir}/tracing_on", timeout=5.0, gaps=gaps, step="tracing_on"
+            )
+            if rc_on != 0 or to_on:
+                _record_gap(gaps, "tracing_on_failed")
 
         deadline = time.monotonic() + float(duration)
         seen_socket_keys: set[tuple[str, str, int, str, int, int]] = set()
         while len(records) < DEFAULT_MAX_RECORDS:
             now_ts = time.time()
-            target_pid_uids.update(_resolve_target_pid_uids(serial, root_mode, package, target_uids))
-            for srec in _snapshot_proc_net_events(serial, root_mode, target_uids, now_ts):
+            target_pid_uids.update(
+                _resolve_target_pid_uids(serial, root_mode, package, target_uids, gaps=gaps)
+            )
+            for srec in _snapshot_proc_net_events(serial, root_mode, target_uids, now_ts, gaps=gaps):
                 skey = (
                     srec["proto"], srec["local_ip"], srec["local_port"],
                     srec["remote_ip"], srec["remote_port"], srec["uid"],
@@ -340,36 +496,126 @@ def collect_uprobe_events(
                 break
             time.sleep(min(_POLL_INTERVAL_SEC, remaining))
 
-        window_end = time.time()
-        if registered:
-            _run_root(serial, root_mode, f"echo 0 > {tracefs}/tracing_on", timeout=5.0)
-            target_pid_uids.update(_resolve_target_pid_uids(serial, root_mode, package, target_uids))
-            rc, trace_out, _ = _run_root(serial, root_mode, f"cat {tracefs}/trace", timeout=8.0)
-            if rc == 0 and trace_out:
+        window_end = max(time.time(), window_start)
+        if instance_created and registered:
+            _run_root(
+                serial, root_mode, f"echo 0 > {instance_dir}/tracing_on", timeout=5.0, gaps=gaps, step="tracing_off"
+            )
+            target_pid_uids.update(
+                _resolve_target_pid_uids(serial, root_mode, package, target_uids, gaps=gaps)
+            )
+            rc_rd, trace_out, _, to_rd = _run_root(
+                serial, root_mode, f"cat {instance_dir}/trace", timeout=8.0, gaps=gaps, step="trace_read"
+            )
+            if rc_rd == 0 and not to_rd and trace_out:
                 budget = max(0, DEFAULT_MAX_RECORDS - len(records))
+                max_span = max(float(duration) + 1.0, window_end - window_start + 1.0)
                 uprobe_recs, dropped_non_target_pid_hits = _parse_uprobe_trace_lines(
                     trace_out,
                     probe_events=probe_event_map,
                     target_pid_uids=target_pid_uids,
-                    base_ts=window_start,
+                    window_start=window_start,
+                    window_end=window_end,
+                    max_span=max_span,
                     limit=budget,
+                    gaps=gaps,
                 )
-                records.extend(uprobe_recs)
+                if uprobe_recs:
+                    window_end = max(window_end, max(float(r["ts"]) for r in uprobe_recs))
+                    records.extend(uprobe_recs)
+            elif rc_rd != 0 or to_rd:
+                _record_gap(gaps, "trace_read_failed")
     finally:
-        # Guaranteed teardown of every registered tracefs uprobe event.
-        if registered:
-            _run_root(serial, root_mode, f"echo 0 > {tracefs}/tracing_on", timeout=5.0)
-        for probe_name in reversed(registered):
-            _run_root(serial, root_mode, f"echo 0 > {tracefs}/events/uprobes/{probe_name}/enable", timeout=5.0)
-            rc_rm, _, err_rm = _run_root(
+        # Guaranteed teardown order: verify any timed-out nonce-scoped resources,
+        # disable instance tracing/probes, remove instance dir, then unregister
+        # global tracefs uprobe_events to avoid kernel EBUSY.
+        instance_needs_teardown = instance_created
+        if not instance_needs_teardown and instance_maybe_created:
+            rc_chk, chk_out, _, to_chk = _run_root(
+                serial,
+                root_mode,
+                f"test -d {instance_dir} && echo exists",
+                timeout=5.0,
+                gaps=gaps,
+                step="teardown_verify_instance",
+            )
+            if to_chk or (rc_chk == 0 and "exists" in chk_out):
+                if to_chk:
+                    _record_gap(gaps, f"instance_verify_after_timeout_failed:{instance_name}")
+                instance_needs_teardown = True
+
+        probes_to_unregister: list[str] = list(reversed(registered))
+        if maybe_registered:
+            rc_ls, ls_out, _, to_ls = _run_root(
+                serial,
+                root_mode,
+                f"cat {tracefs}/uprobe_events",
+                timeout=5.0,
+                gaps=gaps,
+                step="teardown_verify_uprobes",
+            )
+            if rc_ls == 0 and not to_ls:
+                first_tokens = [line.split()[0] for line in ls_out.splitlines() if line.split()]
+                for probe_name in reversed(maybe_registered):
+                    if probe_name not in registered and probe_name.startswith(f"fxapk_{nonce}_"):
+                        if any(tok.endswith((f":{probe_name}", f"/{probe_name}")) for tok in first_tokens):
+                            probes_to_unregister.append(probe_name)
+            else:
+                _record_gap(gaps, "uprobe_verify_after_timeout_failed")
+                for probe_name in reversed(maybe_registered):
+                    if probe_name not in registered and probe_name.startswith(f"fxapk_{nonce}_"):
+                        probes_to_unregister.append(probe_name)
+
+        if instance_needs_teardown:
+            rc_off, _, _, to_off = _run_root(
+                serial,
+                root_mode,
+                f"echo 0 > {instance_dir}/tracing_on",
+                timeout=5.0,
+                gaps=gaps,
+                step="teardown_tracing_off",
+            )
+            if rc_off != 0 or to_off:
+                _record_gap(gaps, "teardown_tracing_off_failed")
+            for probe_name in probes_to_unregister:
+                rc_dis, _, _, to_dis = _run_root(
+                    serial,
+                    root_mode,
+                    f"echo 0 > {instance_dir}/events/uprobes/{probe_name}/enable",
+                    timeout=5.0,
+                    gaps=gaps,
+                    step=f"teardown_disable:{probe_name}",
+                )
+                if rc_dis != 0 or to_dis:
+                    _record_gap(gaps, f"uprobe_disable_failed:{probe_name}")
+            rc_rmdir, _, err_rmdir, to_rmdir = _run_root(
+                serial,
+                root_mode,
+                f"rmdir {instance_dir}",
+                timeout=5.0,
+                gaps=gaps,
+                step=f"instance_rmdir:{instance_name}",
+            )
+            if rc_rmdir != 0 or to_rmdir:
+                _record_gap(gaps, f"instance_rmdir_failed:{instance_name}")
+                logger.warning(
+                    "[ebpf-collect] 删除隔离 tracefs 实例 %s 失败：%s",
+                    instance_name,
+                    err_rmdir.strip()[:120],
+                )
+        for probe_name in probes_to_unregister:
+            rc_rm, _, err_rm, to_rm = _run_root(
                 serial,
                 root_mode,
                 f"printf -- '-:{probe_name}\\n' >> {tracefs}/uprobe_events",
                 timeout=5.0,
+                gaps=gaps,
+                step=f"uprobe_unregister:{probe_name}",
             )
-            if rc_rm == 0:
+            if rc_rm == 0 and not to_rm:
                 unregistered.append(probe_name)
             else:
+                _record_gap(gaps, f"uprobe_unregister_failed:{probe_name}")
                 logger.warning("[ebpf-collect] 注销 uprobe %s 失败：%s", probe_name, err_rm.strip()[:120])
 
     jsonl_text = "\n".join(json.dumps(rec, ensure_ascii=False, sort_keys=True) for rec in records)
@@ -392,13 +638,16 @@ def collect_uprobe_events(
     return {
         "schema": EBPF_EVENTS_SCHEMA,
         "status": "ok",
+        "closure_status_effect": "none",
         "serial": serial,
         "package_name": package,
         "target_uid": primary_uid,
         "target_uids": sorted(target_uids),
         "tracefs_root": tracefs,
+        "trace_instance": instance_dir if instance_created else "",
         "registered_probes": registered,
         "unregistered_probes": unregistered,
+        "gaps": gaps,
         "event_count": len(records),
         "dropped_non_target_pid_hits": dropped_non_target_pid_hits,
         "window_start_ts": window_start,

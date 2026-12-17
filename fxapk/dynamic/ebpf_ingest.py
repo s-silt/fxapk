@@ -38,8 +38,15 @@ from fxapk.core.json_contract import (
     reject_nonfinite_json_constant,
 )
 from fxapk.core.json_io import BoundedJsonError, loads_bounded
-from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+from fxapk.core.models import Endpoint, EvidenceScope
 from fxapk.dynamic.capabilities import offline_ebpf_capability_summary
+from fxapk.dynamic.capture_provenance import scoped_evidence
+from fxapk.network.fingerprints import (
+    DNS_SERVICE_PORTS,
+    is_authoritative_dns_host,
+    is_infrastructure_endpoint,
+    is_known_intercept_ip,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -489,6 +496,15 @@ def _is_private_remote_ip(ip_str: str) -> bool:
     return any(addr in net for net in _PRIVATE_REMOTE_NETWORKS)
 
 
+def _is_excluded_non_business_remote(remote_ip: str, remote_port: int) -> bool:
+    """Return True for known intercept nodes or public/authoritative DNS service ports."""
+    return (
+        is_known_intercept_ip(remote_ip)
+        or is_infrastructure_endpoint(remote_ip, remote_port)
+        or (remote_port in DNS_SERVICE_PORTS and is_authoritative_dns_host(remote_ip))
+    )
+
+
 def _canon_proto(proto: str | None) -> str | None:
     if proto in ("tcp", "tcp6"):
         return "tcp"
@@ -530,6 +546,8 @@ def _find_exclusive_bidirectional_tuples(
         if uids != {target_uid}:
             continue
         if _is_private_remote_ip(key[3]):
+            continue
+        if _is_excluded_non_business_remote(key[3], key[4]):
             continue
         if out_bytes_by_tuple.get(key, 0) > 0 and in_bytes_by_tuple.get(key, 0) > 0:
             verified.append(key)
@@ -739,6 +757,7 @@ class EbpfIngestResult:
             "schema": self.schema,
             "status": self.status,
             "reason": self.reason,
+            "closure_status_effect": "none",
             "review_only": self.review_only,
             "exclusive_uid_ownership_verified": self.exclusive_uid_ownership_verified,
             "artifact_sha256": self.artifact_sha256,
@@ -1507,12 +1526,16 @@ def endpoints_from_ebpf(result: EbpfIngestResult) -> list[Endpoint]:
         key = (proto, ev.local_ip, ev.local_port, ev.remote_ip, ev.remote_port)
         if key not in verified_set:
             continue
+        if _is_excluded_non_business_remote(ev.remote_ip, ev.remote_port):
+            continue
         bucket = by_remote_ip.setdefault(
             ev.remote_ip,
             {
                 "remote_endpoints": set(),
                 "ports": set(),
                 "first_ts": ev.ts,
+                "first_line_no": ev.line_no,
+                "line_numbers": set(),
                 "out_bytes": 0,
                 "in_bytes": 0,
                 "tls_libraries": set(),
@@ -1522,8 +1545,10 @@ def endpoints_from_ebpf(result: EbpfIngestResult) -> list[Endpoint]:
         )
         bucket["remote_endpoints"].add(f"{proto}/{ev.remote_ip}:{ev.remote_port}")
         bucket["ports"].add(ev.remote_port)
-        if ev.ts < bucket["first_ts"]:
+        bucket["line_numbers"].add(ev.line_no)
+        if (ev.ts, ev.line_no) < (bucket["first_ts"], bucket["first_line_no"]):
             bucket["first_ts"] = ev.ts
+            bucket["first_line_no"] = ev.line_no
         if ev.byte_length is not None and ev.byte_length > 0:
             if ev.event_type in ("socket_send", "tls_write"):
                 bucket["out_bytes"] += ev.byte_length
@@ -1547,11 +1572,33 @@ def endpoints_from_ebpf(result: EbpfIngestResult) -> list[Endpoint]:
             f"eBPF exclusive UID {result.provenance.target_uid} bidirectional payload "
             f"(out={bucket['out_bytes']}B, in={bucket['in_bytes']}B, endpoints={len(remote_list)})"
         )
-        ev_obj = Evidence(
+        first_ts = float(bucket["first_ts"])
+        observed_at = first_ts if (math.isfinite(first_ts) and 0.0 <= first_ts <= MAX_VALID_EPOCH_S) else None
+        ev_provenance: dict[str, Any] = {
+            "artifact_sha256": result.artifact_sha256,
+            "artifact_kind": "ebpf_events",
+            "schema": result.schema,
+            "capture_id": result.provenance.capture_id,
+            "provenance_authority": result.provenance.provenance_authority,
+            "sample_sha256": result.provenance.sample_sha256,
+            "target_uid": result.provenance.target_uid,
+            "runtime_variant": result.provenance.runtime_variant,
+            "apk_identity_which": result.provenance.apk_identity_which,
+            "event_time_semantics": "producer_reported_unix_seconds" if observed_at is not None else "unavailable",
+        }
+        ev_locator: dict[str, Any] = {
+            "coordinate_system": "jsonl_line",
+            "line_number": int(bucket["first_line_no"]),
+            "line_numbers": sorted(bucket["line_numbers"])[:32],
+        }
+        ev_obj = scoped_evidence(
             source=EBPF_RUNTIME_SOURCE,
             location=f"{ns_prefix}ebpf:{art_tag}:{remote_ip}:{min_port}",
             snippet=snippet,
+            observed_at=observed_at,
             scope=EvidenceScope.CASE_EVIDENCE,
+            provenance=ev_provenance,
+            locator=ev_locator,
         )
         runtime_meta: dict[str, Any] = {
             "target_attributed": True,

@@ -2679,7 +2679,7 @@ def _correlate_ebpf_with_pcap(
 
     Never mutates ``base_sockets`` or ``pcap_remotes``.
     """
-    from fxapk.dynamic.ebpf_ingest import _canon_proto
+    from fxapk.dynamic.ebpf_ingest import _canon_proto, _is_excluded_non_business_remote
 
     target_uid = int(provenance.target_uid)
     skew = max(float(getattr(provenance, "clock_skew_tolerance_s", 2.0)), 2.0)
@@ -2693,6 +2693,8 @@ def _correlate_ebpf_with_pcap(
         rip = getattr(ev, "remote_ip", None)
         rport = getattr(ev, "remote_port", None)
         if proto is None or lport is None or rip is None or rport is None:
+            continue
+        if _is_excluded_non_business_remote(str(rip), int(rport)):
             continue
         key = (proto, int(lport), str(rip), int(rport))
         if getattr(ev, "uid", None) == target_uid:
@@ -2733,6 +2735,8 @@ def _correlate_ebpf_with_pcap(
                     rport = getattr(remote, "remote_port", None)
                 conns = getattr(remote, "connections", None) or getattr(remote, "conns", None) or []
             if not proto or not rip or type(rport) is not int:
+                continue
+            if _is_excluded_non_business_remote(rip, rport):
                 continue
             for conn in conns:
                 lport = conn.get("local_port") if isinstance(conn, Mapping) else getattr(conn, "local_port", None)
@@ -2791,10 +2795,13 @@ def merge_ebpf_events(
 ) -> dict[str, Any]:
     """合并 ``fxapk.ebpf-events.v1`` JSONL 并可选执行 5-tuple/UID PCAP 关联。
 
-    当且仅当目标 UID 具备独占 5-tuple 双向非私网载荷时，才提升为可归因证据并合并端点、
-    更新 ``capture_quality``；单向、仅连接或共享 5-tuple 记录保持 ``review_only=True``。
+    当且仅当目标 UID 具备独占 5-tuple 双向非私网业务载荷时，才提升为可归因证据并合并端点；
+    单向、仅连接或共享 5-tuple 记录保持 ``review_only=True``。严守 ``closure_status_effect="none"``：
+    绝不新建或抬高 ``capture_quality``，仅在既有 ``capture_quality`` 上保留向下粘滞的
+    ``modified-runtime`` / ``wrapper`` / ``unknown`` 审计边界。
     绝不修改调用方传入的 ``base_sockets``，绝不保留或输出 TLS 明文/密钥/SNI。绝不抛。
     """
+    from copy import deepcopy
     from fxapk.core.closure import evaluate_capture_quality, refresh_visibility_snapshot
     from fxapk.dynamic.capabilities import offline_ebpf_capability_summary
     from fxapk.dynamic.ebpf_ingest import (
@@ -2806,6 +2813,7 @@ def merge_ebpf_events(
     stats: dict[str, Any] = {
         "status": "rejected",
         "reason": "",
+        "closure_status_effect": "none",
         "review_only": True,
         "merged": 0,
         "new_leads": 0,
@@ -2826,6 +2834,7 @@ def merge_ebpf_events(
                 "schema": EBPF_EVENTS_SCHEMA,
                 "status": "rejected",
                 "reason": binding_err,
+                "closure_status_effect": "none",
                 "review_only": True,
                 "exclusive_uid_ownership_verified": False,
                 "provenance_verified": False,
@@ -2864,39 +2873,100 @@ def merge_ebpf_events(
                 stats["merged"] = int(merged_res.get("merged", 0))
                 stats["new_leads"] = int(merged_res.get("new_leads", 0))
                 existing_q = report.meta.get("capture_quality")
-                q_in: dict[str, Any] = dict(existing_q) if isinstance(existing_q, Mapping) else {}
+                q_variant = str(existing_q.get("runtime_variant") or "") if isinstance(existing_q, Mapping) else ""
                 existing_variant = str(report.meta.get("runtime_variant") or "")
-                q_variant = str(q_in.get("runtime_variant") or "")
                 prov_variant = str(provenance.runtime_variant or "")
                 if "modified-runtime" in (prov_variant, existing_variant, q_variant):
                     effective_variant = "modified-runtime"
                 else:
                     effective_variant = existing_variant or prov_variant or "original-runtime"
-                report.meta["runtime_variant"] = effective_variant
-                ebpf_n = len(ebpf_eps)
-                q_in["channel_ready"] = True
-                q_in["business_candidate_count"] = max(int(q_in.get("business_candidate_count") or 0), ebpf_n)
-                q_in["target_attributed_count"] = max(int(q_in.get("target_attributed_count") or 0), ebpf_n)
-                q_in["bidirectional_target_count"] = max(int(q_in.get("bidirectional_target_count") or 0), ebpf_n)
-                q_in["bidirectional_business_count"] = max(int(q_in.get("bidirectional_business_count") or 0), ebpf_n)
-                q_in["runtime_variant"] = effective_variant
-                identity = report.meta.get("capture_apk_identity")
-                existing_which = str(identity.get("which")) if isinstance(identity, Mapping) and identity.get("which") else ""
-                prov_which = str(provenance.apk_identity_which or "")
-                if existing_which == "unknown" or prov_which == "unknown":
-                    which = "unknown"
-                elif "wrapper" in (existing_which, prov_which):
-                    which = "wrapper"
-                else:
-                    which = existing_which or prov_which or "original"
-                q_in["capture_apk_identity_which"] = which
-                if not q_in.get("quality_input_source") or q_in.get("quality_input_source") == "unknown":
-                    q_in["quality_input_source"] = "ebpf_ingest"
-                report.meta["capture_quality"] = evaluate_capture_quality(
-                    q_in,
-                    **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
-                )
-                refresh_visibility_snapshot(report.meta)
+                if existing_variant or effective_variant == "modified-runtime" or prov_variant:
+                    report.meta["runtime_variant"] = effective_variant
+                if isinstance(existing_q, Mapping):
+                    updated_q: dict[str, Any] = deepcopy(dict(existing_q))
+                    identity = report.meta.get("capture_apk_identity")
+                    existing_which = (
+                        str(identity.get("which"))
+                        if isinstance(identity, Mapping) and identity.get("which")
+                        else ""
+                    )
+                    q_which = str(updated_q.get("capture_apk_identity_which") or "")
+                    prov_which = str(provenance.apk_identity_which or "")
+                    if "unknown" in (existing_which, q_which, prov_which):
+                        which = "unknown"
+                    elif "wrapper" in (existing_which, q_which, prov_which):
+                        which = "wrapper"
+                    else:
+                        which = existing_which or q_which or prov_which or "original"
+
+                    def _propagate_sticky_round_bounds(rows: list[Any]) -> None:
+                        for row in rows:
+                            if not isinstance(row, dict):
+                                continue
+                            if effective_variant == "modified-runtime":
+                                row["runtime_variant"] = "modified-runtime"
+                            if which == "unknown":
+                                row["identity_which"] = "unknown"
+                            elif which == "wrapper" and row.get("identity_which") != "unknown":
+                                row["identity_which"] = "wrapper"
+                            qam = row.get("quality_after_merge")
+                            if isinstance(qam, dict):
+                                if effective_variant == "modified-runtime":
+                                    qam["runtime_variant"] = "modified-runtime"
+                                if which == "unknown":
+                                    qam["capture_apk_identity_which"] = "unknown"
+                                elif which == "wrapper" and qam.get("capture_apk_identity_which") != "unknown":
+                                    qam["capture_apk_identity_which"] = "wrapper"
+
+                    if isinstance(updated_q.get("sequence_rounds"), list):
+                        _propagate_sticky_round_bounds(updated_q["sequence_rounds"])
+                    existing_rounds = report.meta.get("capture_rounds")
+                    if isinstance(existing_rounds, list):
+                        _propagate_sticky_round_bounds(existing_rounds)
+
+                    updated_q["runtime_variant"] = effective_variant
+                    updated_q["capture_apk_identity_which"] = which
+                    status_rank = {"failed": 0, "partial": 1, "complete": 2}
+                    old_rank = status_rank.get(str(existing_q.get("dynamic_status") or ""))
+                    if old_rank is not None:
+                        evaluated = evaluate_capture_quality(
+                            updated_q,
+                            **({"strict_unmodified_closure": True} if strict_unmodified_closure else {}),
+                        )
+                        new_status = str(evaluated.get("dynamic_status") or "")
+                        new_rank = status_rank.get(new_status, 99)
+                        if new_rank < old_rank:
+                            updated_q["dynamic_status"] = new_status
+                            updated_q["reason"] = str(evaluated.get("reason") or updated_q.get("reason") or "")
+                            if (
+                                "sequence_business_evidence_status" in updated_q
+                                and status_rank.get(str(evaluated.get("sequence_business_evidence_status") or ""), 99)
+                                < status_rank.get(str(updated_q.get("sequence_business_evidence_status") or ""), -1)
+                            ):
+                                updated_q["sequence_business_evidence_status"] = evaluated[
+                                    "sequence_business_evidence_status"
+                                ]
+                            if (
+                                "sequence_collection_status" in updated_q
+                                and evaluated.get("sequence_collection_status") == "partial"
+                            ):
+                                updated_q["sequence_collection_status"] = "partial"
+                            if "proof_round_refs" in updated_q and isinstance(evaluated.get("proof_round_refs"), list):
+                                updated_q["proof_round_refs"] = evaluated["proof_round_refs"]
+                            if "incomplete_round_refs" in updated_q and isinstance(
+                                evaluated.get("incomplete_round_refs"), list
+                            ):
+                                updated_q["incomplete_round_refs"] = evaluated["incomplete_round_refs"]
+                    if updated_q.get("dynamic_status") == "complete" and (
+                        which == "unknown"
+                        or (
+                            strict_unmodified_closure
+                            and (effective_variant == "modified-runtime" or which == "wrapper")
+                        )
+                    ):
+                        updated_q["dynamic_status"] = "partial"
+                    report.meta["capture_quality"] = updated_q
+                    refresh_visibility_snapshot(report.meta)
 
         if correlation_requested:
             if result.status == "rejected":
