@@ -531,7 +531,7 @@ def test_confirmed_origin_promotes_closure_and_survives_evidence_scope(tmp_path)
     assert assessment["signal_summary"] == {
         "body_match": True,
         "tls_match": True,
-        "header_or_host_match": True,
+        "header_or_host_match": False,
     }
     assert "body_sha256_match" in assessment["matched_signals"]
     assert "tls_cert_fingerprint_match" in assessment["matched_signals"]
@@ -1071,3 +1071,158 @@ def test_a14_atomic_promotion_and_legacy_confirmed_replay_upgrade(
     assert r_ep["evidences"][0]["provenance"]["check_id"] == digest
     assert r_lead["source_refs"][0]["provenance"]["check_id"] == digest
     assert r_lead["is_c2"] is True
+
+
+def test_b1_6_etag_folded_into_body_family_header_tolerance_and_direct_enrichment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1-6: ETag/Last-Modified cannot double-count; body_match=False never confirms; headers & direct enrich."""
+    import sys
+    from fxapk.core import registry
+    from fxapk.core.models import EnrichmentResult
+
+    p = oc.build_plan(
+        "https://cdn.example.test/asset.bin",
+        "https://198.51.100.77/asset.bin",
+        case_id="fixture",
+        source_note="b1-6-test",
+    )
+    ref = observed(p["reference"], "192.0.2.1")
+    cand = observed(p["candidate"], "198.51.100.77")
+    for row in (ref, cand):
+        row["characteristic_headers"] = {
+            "etag": '"same-etag"',
+            "last-modified": "Wed, 21 Oct 2026 07:28:00 GMT",
+        }
+    only_body_and_repr = oc.compare_resources(ref, cand)
+    assert only_body_and_repr["origin_status"] == "candidate_matched"
+    assert only_body_and_repr["signal_summary"] == {
+        "body_match": True,
+        "tls_match": False,
+        "header_or_host_match": False,
+    }
+    assert "header_etag_match" in only_body_and_repr["matched_signals"]
+    assert "header_last_modified_match" in only_body_and_repr["matched_signals"]
+
+    # body_match=False with TLS + objstore header must NOT confirm resource origin.
+    der = _make_x509_der(cn="cdn.example.test", san=["cdn.example.test"], org="Acme Origin Corp")
+    cert_sha = hashlib.sha256(der).hexdigest()
+    ref_diff = observed(p["reference"], "192.0.2.1")
+    cand_diff = observed(p["candidate"], "198.51.100.77")
+    cand_diff["body_sha256"] = "0" * 64
+    for row in (ref_diff, cand_diff):
+        row.update(
+            tls_verified=True,
+            certificate_sha256=cert_sha,
+            certificate_subject={"organizationName": "Acme Origin Corp"},
+            certificate_san=["cdn.example.test"],
+            characteristic_headers={"etag": '"same-etag"', "x-oss-hash-crc64ecma": "123456"},
+        )
+    diff_res = oc.compare_resources(ref_diff, cand_diff)
+    assert diff_res["origin_status"] == "candidate_matched"
+    assert "header_etag_match" not in diff_res["matched_signals"]
+
+    # Content-Length duplicate/conflict/non-numeric & Content-Encoding validation.
+    assert oc.parse_content_length_headers([("Content-Length", "5"), ("Content-Length", "5")]) == (5, True)
+    assert oc.parse_content_length_headers([("Content-Length", "0" * 40 + "5"), ("Content-Length", "5")]) == (5, True)
+    assert oc.parse_content_length_headers([("Content-Length", "0" * 40)]) == (0, True)
+    assert oc.parse_content_length_headers([("Content-Length", "1" + "0" * 32)]) == (None, False)
+    assert oc.parse_content_length_headers([("Content-Length", "5, 6")]) == (None, False)
+    assert oc.parse_content_length_headers([("Content-Length", "bogus")]) == (None, False)
+    assert oc.parse_content_length_headers([("Content-Length", "-1")]) == (None, False)
+    assert oc.is_identity_content_encoding([("Content-Encoding", "identity")]) is True
+    assert oc.is_identity_content_encoding([("Content-Encoding", "gzip")]) is False
+
+    ref_gz = observed(p["reference"], "192.0.2.1")
+    ref_gz["response_headers"] = [("Content-Encoding", "gzip")]
+    gz_res = oc.compare_resources(ref_gz, cand)
+    assert gz_res["origin_status"] == "not_confirmed"
+    assert "reference:unexpected_content_encoding" in gz_res["reasons"]
+
+    # fetch_resource tolerates duplicate identical / non-numeric Content-Length and rejects gzip without raising.
+    for idx, (hdrs, expect_complete) in enumerate(
+        (
+            ([("Content-Length", "5"), ("Content-Length", "5")], True),
+            ([("Content-Length", "0" * 40 + "5"), ("Content-Length", "5")], True),
+            ([("Content-Length", "5"), ("Content-Encoding", ""), ("Content-Encoding", "identity")], True),
+            ([("Content-Length", "5"), ("Content-Length", "6")], False),
+            ([("Content-Length", "abc")], False),
+            ([("Content-Length", "5"), ("Content-Encoding", "gzip")], False),
+        )
+    ):
+        class _FakeResp:
+            status = 200
+            _sent = False
+
+            def getheaders(self):
+                return hdrs
+
+            def getheader(self, name, default=None):
+                vals = [v for k, v in hdrs if k.lower() == name.lower()]
+                return ", ".join(vals) if vals else default
+
+            def read1(self, _n):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return b"hello"
+
+        class _FakeConn:
+            peer_ip = "198.51.100.77"
+            sock = None
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def request(self, *_a, **_kw):
+                pass
+
+            def getresponse(self):
+                return _FakeResp()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(oc, "_resolve", lambda _r: ["198.51.100.77"])
+        monkeypatch.setattr(oc, "_PinnedConnection", _FakeConn)
+        fetched = oc.fetch_resource(oc._url("http://198.51.100.77/f"), tmp_path, f"hdr_{idx}")
+        assert fetched["status"] == "observed"
+        assert fetched["body_complete"] is expect_complete
+
+    # enrich_origin_candidates calls core logic directly even when providers emit noisy stdout/stderr.
+    class NoisyProvider:
+        name = "noisy"
+        active = False
+        applies_to = ["domain", "ip"]
+        required_env = ()
+
+        def enrich(self, _endpoint):
+            sys.stdout.write("not-json-stdout\n")
+            sys.stderr.write("not-json-stderr\n")
+            return EnrichmentResult(provider=self.name, ok=True, data={"ok": True})
+
+    monkeypatch.setattr(registry, "discover_enrichers", lambda: [NoisyProvider()])
+    enr_dir = tmp_path / "enr"
+    enr_dir.mkdir()
+    check_obj, _ = receipt(enr_dir)
+    enriched = oe.enrich_origin_candidates(check_obj, enr_dir, "noisy")
+    assert enriched["status"] == "partial"
+    assert enriched["coverage"]["coverage_complete"] is True
+    summary_doc = json.loads((enr_dir / "enrichment-summary.json").read_text(encoding="utf-8"))
+    for key in ("coverage", "csv", "ndjson"):
+        if key in summary_doc:
+            assert not Path(summary_doc[key]).is_absolute()
+            assert "/" not in summary_doc[key] and "\\" not in summary_doc[key]
+    assert tmp_path.as_posix() not in (enr_dir / "enrichment-summary.json").read_text(encoding="utf-8")
+    assert tmp_path.as_posix() not in (enr_dir / "enrichment-plan.json").read_text(encoding="utf-8")
+
+    # Relative output directory resolves cleanly without host-path leakage or ValueError.
+    rel_dir = tmp_path / "rel_enr"
+    rel_dir.mkdir()
+    rel_check, _ = receipt(rel_dir)
+    monkeypatch.chdir(tmp_path)
+    rel_enriched = oe.enrich_origin_candidates(rel_check, Path("rel_enr"), "noisy")
+    assert rel_enriched["status"] == "partial"
+    assert rel_enriched["coverage_relpath"].startswith("enrichment/coverage-")
+    rel_summary_doc = json.loads((rel_dir / "enrichment-summary.json").read_text(encoding="utf-8"))
+    assert not Path(rel_summary_doc["coverage"]).is_absolute()
