@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
@@ -35,6 +36,22 @@ REVIEWERS = {"native": native.review, "trace": trace.review, "filesystem": files
              "emulate": emulate.review, "recover": recover.review, "acquisition": acquisition.review}
 
 
+_WORKER_ROOT_ENV = "FXAPK_PRIVATE_OFFLINE_REVIEW_ROOT"
+_WORKER_BOOTSTRAP = (
+    "import os, sys; root = os.environ.pop('FXAPK_PRIVATE_OFFLINE_REVIEW_ROOT'); "
+    "sys.path.insert(0, root); del root; "
+    "from fxapk.core.offline_review.worker import main; main()"
+)
+_WORKER_ENV_ALLOWLIST: tuple[str, ...] = ("SystemRoot", "WINDIR", "TMP", "TEMP", "TMPDIR")
+
+
+def _worker_env() -> dict[str, str]:
+    """Minimal non-secret OS/temp allowlist; strips host API keys and PYTHONPATH."""
+    env = {key: os.environ[key] for key in _WORKER_ENV_ALLOWLIST if key in os.environ}
+    env[_WORKER_ROOT_ENV] = str(Path(__file__).resolve().parents[3])
+    return env
+
+
 def isolated_review(data: bytes, task: dict, output: Path, *, deadline: float | None = None) -> dict:
     from fxapk.core.proctree import run_owned
 
@@ -49,10 +66,15 @@ def isolated_review(data: bytes, task: dict, output: Path, *, deadline: float | 
     source.write_bytes(data)
     # Runtime paths are supplied by this runner, never accepted from the manifest.
     write_json(config, {**task, "_artifact_dir": str(artifacts.resolve())})
-    execution = run_owned([sys.executable, "-m", "fxapk.core.offline_review.worker",
-                           str(source.resolve()), str(config.resolve()), str(destination.resolve())],
-                          timeout=timeout,
-                          memory_bytes=3 * 1024**3, max_stdout_bytes=1024**2, max_stderr_bytes=1024**2)
+    execution = run_owned(
+        [
+            sys.executable, "-I", "-B", "-c", _WORKER_BOOTSTRAP,
+            str(source.resolve()), str(config.resolve()), str(destination.resolve()),
+        ],
+        env=_worker_env(),
+        timeout=timeout,
+        memory_bytes=3 * 1024**3, max_stdout_bytes=1024**2, max_stderr_bytes=1024**2,
+    )
     (artifacts / "worker.stdout.log").write_text(execution.stdout, encoding="utf-8")
     (artifacts / "worker.stderr.log").write_text(execution.stderr, encoding="utf-8")
     reasons = list(execution.reason_codes)
