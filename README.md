@@ -17,10 +17,10 @@ fxapk digest out/app.json
 
 ## 核心工作流
 
-- **离线静态分析与摘要**：无需设备即可分析 APK、检查本机环境并输出低 token `digest`，保留来源、归属链与覆盖缺口。
+- **离线静态分析与摘要**：无需设备即可静态分析 Android、iOS 与 Windows 样本、检查本机环境并输出低 token `digest`，保留来源、归属链与覆盖缺口。
 - **扩展证据与配套插件**：网页材料分析、无损证据归档、离线复核、离线回执链、授权设备采集及只读 MCP 投影等可选插件用法详见 [USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) 与配套指南。
 
-**2.8 新增：**统一 `fxapk analyze` 跨平台纯标准库静态分析（零 `adb` 探测，本地报告与文书保留原值）：新增 iOS（`.ipa`/`.app`/Mach-O/描述文件，#412）、Windows PE32/PE32+（.NET/Go/Rust/Electron ASAR/PyInstaller/Authenticode，#413），以及 Windows `.msi`（MS-CFB v3/v4、MSI 表、CAB `NONE`/`MSZIP`、`\x05DigitalSignature`）、便携 `.zip`、`.lnk`/`.url` 快捷方式与同目录伴生 DLL 侧载检测（`WIN-DLL-SIDELOADING-PAIR` / `WIN-MSI-CUSTOM-ACTION-SCRIPT` / `WIN-LNK-SUSPICIOUS-LAUNCH`）。详见[更新记录](CHANGELOG.md#280)。
+**2.8 新增：**统一 `fxapk analyze` 跨平台纯标准库静态分析（非 Android 样本零 `adb` 探测，本地报告与文书保留原值，#411）：新增 iOS（`.ipa`/`.app`/Mach-O/描述文件，#412）、Windows PE32/PE32+（.NET/Go/Rust/Electron ASAR/PyInstaller/Authenticode，#413），以及 Windows `.msi`（MS-CFB v3/v4、MSI 表、CAB `NONE`/`MSZIP`、`\x05DigitalSignature`）、便携 `.zip`、`.lnk`/`.url` 快捷方式与同目录伴生 DLL 侧载检测（`WIN-DLL-SIDELOADING-PAIR` / `WIN-MSI-CUSTOM-ACTION-SCRIPT` / `WIN-LNK-SUSPICIOUS-LAUNCH`，#414）。详见[更新记录](CHANGELOG.md#280)。
 
 **2.7 新增：**Frida 17 全栈兼容与 Android 16 KB 页/ELF 对齐；跨端 WebRTC/RTC 接管与商业音视频 AppID/TURN 分析器；Dead-Drop（T1481.001）与 HTML 剥离、DoH/TXT 动态引导发现及 `uni-app x` DEX 回退提取；纯标准库 DEX 字符串反混淆与 Root `eCapture` 零注入 TLS/QUIC 采集后端；被动 `JA4S`/`JA4X`（TCP 多段握手重组与 QUIC `server in` Initial 解密，严禁伪造 TLS 1.3/QUIC 证书指纹、保持 `evidence-admission/1` 索引兼容）与授权主动 TLS 1.3/QUIC 服务端指纹核验（`wrap_bio` 拒连形态、单包 QUIC Initial 与 SNI 差分比对）。详见[更新记录](CHANGELOG.md#270)。
 

@@ -6,12 +6,12 @@
 
 ## 1. 系统概览与信任边界
 
-fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 发布），分析员/agent 在本机运行 `fxapk analyze|auto|capture|case close|corpus ...`（`fxapk/cli.py`、`fxapk/commands/`）。产物（`report.json`、digest、corpus、phase2 包、文书）用于调证决策。
+fxapk（命令别名 `fxapk`）是跨平台调证取证 CLI（支持 Android、iOS 与 Windows 静态分析及授权设备/网页采集，Python ≥3.11，PyPI 发布），分析员/agent 在本机运行 `fxapk analyze|auto|capture|case close|corpus ...`（`fxapk/cli.py`、`fxapk/commands/`）。产物（`report.json`、digest、corpus、phase2 包、文书）用于调证决策。
 
 信任边界：
-1. **恶意 APK 样本 → 分析机**：androguard/apkInspector 解析（`fxapk/core/apk.py`：有界解压 shim `_bounded_extract_file_based_on_header_info`，单文件 500MB / 缓存总量 256MB 上限；AXML 包名交叉校验 `_decide_manifest_package`；nsmap 净化 `_sanitize_nsmap`）、JADX/Ghidra/aapt 子进程（`fxapk/analyzers/jadx.py`、`fxapk/core/tools.py`、`fxapk/core/jadx_index*.py`）、43 个分析器（`fxapk/analyzers/`）、进程池快照（`fxapk/core/snapshot.py`、`pipeline.py`，pickle 只在本机进程间）。
+1. **恶意样本（Android / iOS / Windows）→ 分析机**：Android 侧由 androguard/apkInspector 解析（`fxapk/core/apk.py`：有界解压 shim `_bounded_extract_file_based_on_header_info`，单文件 500MB / 缓存总量 256MB 上限；两遍有界流式二进制 AXML 与包名交叉校验 `_decide_manifest_package`；nsmap 净化 `_sanitize_nsmap`；`core/parser_worker.py` 受 Job Object / 进程树监管的单包常驻单 FD 隔离会话）、JADX/Ghidra/aapt 子进程（`fxapk/analyzers/jadx.py`、`fxapk/core/tools.py`、`fxapk/core/jadx_index*.py`）；iOS 侧对 `.ipa`/`.app`/Mach-O/CMS 描述文件执行纯标准库有界解析（`ios_loader.py`、`macho_static.py`、`cms_pkcs7.py`）；Windows 侧对 PE32/PE32+/ASAR/PyInstaller/MS-CFB OLE2 `.msi`/`.cab`（含 `MSZIP` 滑动窗口与解压总预算防炸弹）/便携 `.zip`/`.lnk`/`.url` 执行纯标准库有界解析（`windows_loader.py`、`pe_static.py`、`asar_pyinstaller.py`、`msi_ole_loader.py`，Authenticode 叶子证书显式标 `cms_envelope_unverified` 且不将 `cms_unexamined` 误报为未签名）；上述形态经统一单描述符魔数路由（`sample_intake.py`、`sample_loader.py`）接入 51 个分析器（`fxapk/analyzers/`）与进程池快照（`fxapk/core/snapshot.py`、`pipeline.py`，pickle 只在本机进程间）。
 2. **第三方富化服务 → 分析机**：WHOIS/RDAP/DNS/ASN/ICP/Shodan/crt.sh/FOFA/Hunter/Spamhaus（`fxapk/enrichers/`；`_http.py` `CappedSession` 流式限响应体、自行逐跳跟随重定向并在跟随前拦截）。API 密钥来自项目根 `.env`（`fxapk/core/dotenv.py`、`secrets.py`）。
-3. **分析机 ↔ 测试设备**：adb/Frida/tcpdump/mitmproxy CA（`fxapk/dynamic/`、`fxapk/core/device.py`，subprocess 列表参数 + 超时）；样本在设备上运行，其流量、Frida 回传消息回到主机（`probe_ingest.py`、`pcap_ingest.py`、`tshark_backend.py`、`merge.py`）。
+3. **分析机 ↔ 测试设备**：adb/Frida/tcpdump/mitmproxy CA、可选 Root `eCapture`（eBPF uprobe 零注入 TLS/QUIC 明文采集后端，`fxapk/dynamic/capture.py`）与显式授权 `fxapk ebpf collect`（`fxapk/dynamic/`、`fxapk/core/device.py`，subprocess 列表参数 + 超时）；样本在设备上运行，其流量、Frida 回传消息回到主机（`probe_ingest.py`、`pcap_ingest.py`、`tshark_backend.py`、`merge.py`）。
 4. **网页/HAR/CDP → 分析机**：`analyze-web`（默认被动归属富化，不抓样本 URL，支持 `--enrich all|attribution-only|offline` 与 `--offline`）、`fxapk/analyzers/web_har.py`、`web_evidence.py`；可选 REA 插件（`plugins/fxapk-rea`，已安装时按命令懒加载默认启用，可通过 `FXAPK_DISABLE_REA=1` / `FXAPK_ENABLE_REA=0` 或 `--disable-rea` 显式关闭，`.env` 禁止注入启停开关）。
 5. **DEX 查询隔离进程**：`plugins/fxapk-asc` 由 `fxapk/core/dex_query.py` 以 `python -I -m fxapk_asc.worker` 子进程调用。
 6. **插件加载与隔离边界**：`fxapk/plugins/registry.py` 只加载 `_ALLOWED` 白名单内的 entry point（`android_ui`、`rea`、`flutter`、`hermes`、`ebpf`），并校验发行包名、入口点字符串、`PLUGIN_API_VERSION` 与唯一性（重复入口点拒绝加载）。`fxapk-hermes` 以 `python -I -m fxapk_hermes.worker` 隔离子进程（`proctree.run_owned` 限时限输出）纯离线静态解析 `.hbc`，不执行字节码、不联网；`fxapk-mcp` 不走 `fxapk.plugins` registry，作为独立只读 MCP stdio 进程运行，`--corpus-root` 仅在启动时由宿主指定、不作工具参数，仅暴露 8 个白名单只读脱敏视图（含 `evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），语料库根目录的用户所有权与组/全局不可写校验仅在 POSIX 下由 `_assert_posix_root_permissions` 执行（Windows 上校验本地驱动器、绝对路径及无 UNC/重解析点/junction/符号链接，不校验属主 DACL；硬链接校验适用于普通输入文件），仅在通过有界权威 JSONL 与 catalog 独立校验、首轮一致、确认无 `-wal`/`-shm`/`-journal` 旁文件且逐行校验摘要后才经 `mode=ro&immutable=1` 零写入复用既有已完成 checkpoint 的派生 SQLite 索引（否则透明回退权威 JSONL），有界读取且仅返回白名单窄元数据（无原始目标/受文方/保管编号/路径、密钥/IV/AAD/明文或异常堆栈，报告级回执投影恒 fail-closed 不升级验证或闭环状态）。
@@ -25,7 +25,7 @@ fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 
 
 | 组件 | 覆盖代码 |
 |---|---|
-| fxapk-Static | `fxapk/core/apk.py`、`fxapk/analyzers/`、`fxapk/config/`（含远程配置拉取 `fetch.py` 的 SSRF 守卫）、`fxapk/core/`（解析、JADX 索引、快照、pipeline、config-probe、web/HAR 摄入） |
+| fxapk-Static | `fxapk/core/apk.py`、`sample_intake.py`、`sample_loader.py`、`ios_loader.py`、`macho_static.py`、`cms_pkcs7.py`、`windows_loader.py`、`pe_static.py`、`asar_pyinstaller.py`、`msi_ole_loader.py`、`dex_string_deobf.py`、`fxapk/analyzers/`、`fxapk/config/`（含远程配置拉取 `fetch.py` 的 SSRF 守卫）、`fxapk/core/`（解析、JADX 索引、快照、pipeline、config-probe、web/HAR 摄入） |
 | fxapk-Dynamic | `fxapk/dynamic/`、`fxapk/core/device.py` |
 | fxapk-Enrich | `fxapk/enrichers/`、`fxapk/core/enrichment*.py`、`fxapk/core/closure/`、`fxapk/attribution/`、`fxapk/network/`、`fxapk/core/dotenv.py`、`secrets.py` |
 | fxapk-Output | `fxapk/cli.py`、`fxapk/commands/`、`fxapk/report/`、`fxapk/core/corpus*.py`、`fxapk/core/phase2/`、`redact.py` |
@@ -33,7 +33,7 @@ fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 
 | Build-Release | `.github/workflows/`、`tools/`、`skills/`、`.githooks/`、`fxapk/core/leakscan.py`、`pyproject.toml`、`requirements.lock` |
 
 ## 3. 入口点与可达者
-- 输入文件：APK/目录/HAR/report.json/corpus/phase2 包/web-supplement JSON —— 样本作者可控（APK 及其派生内容），或经他人转交的案件材料。
+- 输入文件：Android（APK/XAPK/APKS/目录）/iOS（`.ipa`/`.app`/Mach-O/描述文件）/Windows（`.exe`/`.dll`/`.msi`/便携 `.zip`/目录）/HAR/report.json/corpus/phase2 包/web-supplement JSON —— 样本作者可控（样本及其派生内容），或经他人转交的案件材料。
 - 富化 API 响应 —— 第三方服务、中转或网络中间人可控。
 - 设备回传：Frida 消息、PCAP、TLS keylog —— 设备上运行的样本可控。
 - CDP trace / 网页 —— 网页作者可控。
@@ -49,7 +49,7 @@ fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 
 - 次要：测试设备（已授权专用机，`doctor`/`auto` 按设计修改）。
 
 ## 5. 攻击者画像（维护者确认：全部都算）
-1. **恶意 APK 样本作者**：构造畸形 ZIP/DEX/AXML/ELF、诱饵绝对路径条目（`APK-CORE-NAME-DECOY-ENTRIES`）、压缩炸弹、注入型字符串（HTML/CSV/Markdown/终端转义）、伪造运行时流量与 Frida 回传，干扰归因。
+1. **恶意样本作者（Android / iOS / Windows）**：构造畸形 ZIP/DEX/AXML/ELF/Mach-O/plist/PE/OLE2/CAB/LNK、诱饵绝对路径条目（`APK-CORE-NAME-DECOY-ENTRIES`）、压缩炸弹、注入型字符串（HTML/CSV/Markdown/终端转义）、伪造运行时流量与 Frida 回传，干扰归因。
 2. **恶意网页/HAR/CDP 来源**。
 3. **恶意或被劫持的富化服务/第三方中转/网络中间人**：超大、畸形、注入型响应，诱导重定向窃取密钥。
 4. **本机低权限进程/其他用户**：篡改缓存、临时文件、corpus，读取 `.env`、报告。
@@ -61,7 +61,7 @@ fxapk（命令别名 `fxapk`）是 APK 调证取证 CLI（Python ≥3.11，PyPI 
 - 测试在 HTTP 目标层拒绝外网。
 - corpus 须在工作树外 + fail-closed；`load_materialized_manifest` 按 `DERIVED_INDEX_MIN_ROWS=256` 分流（小库直接流式读权威 JSONL+catalog，避免不必要地创建 SQLite WAL 与 ACL 开销；大库在受支持 SQLite 上使用 WAL 派生索引）；POSIX 下新建语料库缺失目录用 `0700`、独占临时文件与锁文件用 `0600`（Windows 上保留独占创建与原子发布，不宣称提供等效仅属主 ACL）；phase2 不可变清单、路径校验拒绝父目录段（`..`）与覆盖审计。
 - `EvidenceArchive`（`core/evidence_archive.py`）校验 ZIP 成员原始名 `orig_filename == filename`、本地头文件名一致、NFC+casefold 去重（重复索引项返回结构化错误）、及非目录/非加密普通文件约束；`tools/verify_release_license.py` 在发布归档校验范围内对 wheel 同样要求 `orig_filename == filename` 与规范路径，并在 sdist（tar.gz）读取时以 `_TarBudget` 限制解压总量并拒绝符号链接、硬链接与稀疏文件。
-- ASC 与 Hermes 隔离子进程（`python -I`）；插件 entry point 白名单与发行包/入口点精确核验；REA 与 eBPF 已安装时按命令懒加载默认启用（核心命令与 `--version` 零插件导入，可通过 `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1`、`FXAPK_ENABLE_*=0` 或 `--disable-rea`/`--disable-ebpf` 显式禁用，且 `.env` 不允许注入）；eBPF 仅离线核验 ELF 静态偏移、不连接设备或下发探针；`analyze-web` 仅读本地落盘证据且强制被动模式（支持 `--enrich all|attribution-only|offline` 与 `--offline`）；有界离线 UniApp/DCloud 分析器限文件数、节点与字节预算、遍历配置子树并保留完整 URL 路径与查询参数（拒绝 userinfo `@`、畸形地址与不安全控制字符）；本地 `report.json` 保留原始云凭据与被动富化目标响应证据（同时严格剥离本机 `.env` 富化 API 密钥与错误回执敏感头），`digest` 默认与 `fxapk-mcp` 仅本地 stdio 只读投影统一收敛脱敏且强制启动期 `--corpus-root` 路径收口（根目录属主与组/全局不可写校验按 `_assert_posix_root_permissions` 仅限 POSIX，Windows 校验本地驱动器、绝对路径与无 UNC/重解析点而不查属主 DACL，硬链接校验作用于普通输入文件），只读复用经独立核验且无 WAL/SHM/journal 旁文件的派生 SQLite 索引并透明回退权威 JSONL。
+- ASC 与 Hermes 隔离子进程（`python -I`）；插件 entry point 白名单与发行包/入口点精确核验；REA 与 eBPF 已安装时按命令懒加载默认启用（核心命令与 `--version` 零插件导入，可通过 `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1`、`FXAPK_ENABLE_*=0` 或 `--disable-rea`/`--disable-ebpf` 显式禁用，且 `.env` 不允许注入）；eBPF 的 `capabilities` 与 `locate-offsets` 保持纯离线零子进程核验 ELF 静态偏移，仅显式 `fxapk ebpf collect` 在已授权 Root 真机受控注册并在退出时卸载 tracefs `uprobe_events`；`analyze-web` 仅读本地落盘证据且强制被动模式（支持 `--enrich all|attribution-only|offline` 与 `--offline`）；有界离线 UniApp/DCloud 分析器限文件数、节点与字节预算、遍历配置子树并保留完整 URL 路径与查询参数（拒绝 userinfo `@`、畸形地址与不安全控制字符）；本地 `report.json` 保留原始云凭据与被动富化目标响应证据（同时严格剥离本机 `.env` 富化 API 密钥与错误回执敏感头），`digest` 默认与 `fxapk-mcp` 仅本地 stdio 只读投影统一收敛脱敏且强制启动期 `--corpus-root` 路径收口（根目录属主与组/全局不可写校验按 `_assert_posix_root_permissions` 仅限 POSIX，Windows 校验本地驱动器、绝对路径与无 UNC/重解析点而不查属主 DACL，硬链接校验作用于普通输入文件），只读复用经独立核验且无 WAL/SHM/journal 旁文件的派生 SQLite 索引并透明回退权威 JSONL。
 - 设备命令走 subprocess 列表参数 + 超时。
 - 离线复核要求逐输入哈希、新输出目录和有限任务数；DEX/模拟/字段恢复 worker 使用进程树所有权（`core/proctree.py`）、时间、内存和输出限制。`proctree.run_owned`（`_OutputPipes`）将根进程退出与管道 EOF 解耦：先停止整树，再在有界宽限内排空 stdout/stderr（POSIX 非阻塞读），未排空记 `output_drain_unverified`、读异常记 `output_read_failed`、超字节上限记 `output_limit`，避免树外句柄阻塞回收。恢复只读选定页并核对进程启动标识，失败与未绑定状态传到报告，绝不凭恢复成功提升闭环。macOS 无法强制内存限额时不启动 worker；Linux 以随机继承标记清理嵌套 session，不覆盖主动清除环境并脱组的对抗性逃逸。同 UID 进程环境不可读时，只有可证明早于本次启动才跳过，否则记终止未确认并继续清理已知后代。离线接入和重分析子进程关闭 adb 探测；恢复前须准备已有 adb server，避免其作为作业后代被清理。
 - 离线大文件解析边界（#252）：普通 PCAP 文件 ≥32 MiB（既有 256 MiB 上限内）与离线 WebContext HAR 合计 ≥16 MiB（HAR 分析器及 `decode_har_evidence`）由受控子进程解析，校验进程所有权、终止、内存限额、输出排空和规范结果字节；失败不交出未核验结果、不回退进程内解析，原因示例包括 `memory_limit_unavailable`（如 macOS 无可强制内存限额，不视为已限额）、`output_drain_unverified`、`cleanup_failed`（超时等其他资源失败另有原因码）。嵌入证据不能选择 worker 启动模块。此为资源隔离，不是通用安全沙箱；小文件和归档成员 PCAP 仍走原进程内路径，不宣称全部抓包路径已隔离。
