@@ -12,8 +12,10 @@ import importlib.metadata
 import io
 import ipaddress
 import json
+import os
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -24,7 +26,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 
 from fxapk.core.atomic import atomic_create_bytes
-from fxapk.core.bounded_io import read_limited
+from fxapk.core.bounded_io import (
+    has_unsafe_link_in_chain,
+    is_symlink_or_reparse_stat,
+    read_limited,
+)
 from fxapk.core.integrity import evidence_id
 from fxapk.core.proctree import run_owned
 
@@ -1913,20 +1919,44 @@ def _retain_report_attachments(
 
 
 def _stable_snapshot(path: Path, limit: int) -> bytes:
-    """一次读完。读入长度和前后大小不一致就拒绝，避免 APK 哈希和 DEX 清单来自两份字节。"""
+    """校验路径链无符号链接/重解析点后单句柄有界读入，避免哈希与 DEX 清单来自不同字节。"""
+    if has_unsafe_link_in_chain(path):
+        raise DexQueryError("input_rejected")
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        size = path.stat().st_size
+        fd = os.open(path, flags)
     except OSError as exc:
         raise DexQueryError("input_rejected") from exc
-    if size > limit:
-        raise DexQueryError("oversize")
     try:
-        with path.open("rb") as handle:
-            blob = handle.read(limit + 1)
-        after = path.stat().st_size
+        handle = os.fdopen(fd, "rb")
+    except OSError as exc:
+        os.close(fd)
+        raise DexQueryError("input_rejected") from exc
+    try:
+        with handle:
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode) or is_symlink_or_reparse_stat(before):
+                raise DexQueryError("input_rejected")
+            if before.st_size > limit:
+                raise DexQueryError("oversize")
+            blob = read_limited(handle, limit)
+            after = os.fstat(handle.fileno())
     except OSError as exc:
         raise DexQueryError("input_rejected") from exc
-    if len(blob) != size or after != size or len(blob) > limit:
+    if (
+        not stat.S_ISREG(after.st_mode)
+        or is_symlink_or_reparse_stat(after)
+        or after.st_size != before.st_size
+        or after.st_dev != before.st_dev
+        or after.st_ino != before.st_ino
+        or len(blob) != before.st_size
+        or len(blob) > limit
+    ):
         raise DexQueryError("input_rejected")
     return blob
 
