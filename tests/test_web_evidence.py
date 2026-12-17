@@ -1204,3 +1204,34 @@ def test_web_analyzers_reject_regex_redenial_inputs() -> None:
             WebInlineConfigAnalyzer().analyze(_ctx({"web/x.html": text.encode()}))
         elapsed = time.monotonic() - start
         assert elapsed < 10.0, f"{name} took {elapsed:.1f}s"
+
+
+def test_load_web_evidence_decodes_gbk_meta_and_skips_reparse_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """显式声明 charset=gbk 的落地页应规范为 UTF-8 中文；Windows 重解析点/Junction 必须跳过。"""
+    import fxapk.core.webctx as webctx_mod
+
+    gbk_html = '<html><head><meta charset="gbk"></head><body>测试中文落地页</body></html>'.encode("gbk")
+    utf8_with_gbk_meta = (
+        '<html><head><meta charset="gbk"></head><body>已是UTF8中文</body></html>'.encode("utf-8")
+    )
+    (tmp_path / "landing.html").write_bytes(gbk_html)
+    (tmp_path / "utf8_meta.html").write_bytes(utf8_with_gbk_meta)
+    (tmp_path / "junction.html").write_text("<html>blocked</html>", encoding="utf-8")
+
+    real_check = webctx_mod.is_symlink_or_reparse_stat
+    junction_ino = (tmp_path / "junction.html").lstat().st_ino
+
+    def _fake_check(st) -> bool:  # noqa: ANN001
+        if getattr(st, "st_ino", None) == junction_ino and junction_ino != 0:
+            return True
+        return real_check(st)
+
+    monkeypatch.setattr(webctx_mod, "is_symlink_or_reparse_stat", _fake_check)
+    ctx = load_web_evidence(tmp_path, AnalysisConfig(online=False))
+    decoded = ctx.read_file(WEB_PREFIX + "landing.html")
+    assert decoded is not None and "测试中文落地页".encode("utf-8") in decoded
+    assert ctx.read_file(WEB_PREFIX + "utf8_meta.html") == utf8_with_gbk_meta
+    assert (WEB_PREFIX + "junction.html") not in ctx.list_files()
+    assert any("junction.html" in err for err in ctx.load_errors)

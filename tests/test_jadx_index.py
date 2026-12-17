@@ -1004,3 +1004,33 @@ def test_scan_postings_exact_saturation_still_partial(tmp_path: Path) -> None:
     result = scan_java_sources(src, ["A"], lineage=_lin(), limits=limits)
     assert len(result.postings) == 100
     assert result.coverage == "partial"  # A2.java 的 A 被跳过 → 覆盖不完整
+
+
+def test_scan_java_sources_skips_reparse_point_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """scan_java_sources 必须跳过符号链接与 Windows NTFS 重解析点（目录与 .java 文件）。"""
+    import fxapk.core.jadx_index as ji_mod
+
+    src = tmp_path / "java"
+    _java_tree(src, {
+        "Keep.java": 'class Keep { String s = "needle-ok"; }\n',
+        "SkipFile.java": 'class SkipFile { String s = "needle-file"; }\n',
+        "skipdir/Inside.java": 'class Inside { String s = "needle-dir"; }\n',
+    })
+    blocked_inos = {
+        (src / "SkipFile.java").lstat().st_ino,
+        (src / "skipdir").lstat().st_ino,
+    }
+    real_check = ji_mod.is_symlink_or_reparse_stat
+
+    def _fake_check(st) -> bool:  # noqa: ANN001
+        if getattr(st, "st_ino", 0) in blocked_inos:
+            return True
+        return real_check(st)
+
+    monkeypatch.setattr(ji_mod, "is_symlink_or_reparse_stat", _fake_check)
+    result = scan_java_sources(
+        src, ["needle-ok", "needle-file", "needle-dir"], lineage=_lin(), limits=Limits()
+    )
+    assert result.files == ("Keep.java",)
