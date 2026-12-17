@@ -15,6 +15,7 @@ RDAP 优先（HTTPS，rdap.org），TLD 无 RDAP / 404 时回退 python-whois。
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import types
 from datetime import datetime
@@ -425,3 +426,23 @@ def test_failed_query_not_cached(
     fake_whois.raises = TimeoutError("whois down")
     RdapEnricher().enrich(_ep("fail.com"))
     assert not _isolated_cache.exists()
+
+
+def test_rdap_and_whois_errors_sanitize_exception_text(
+    fake_requests: _FakeRequests,
+    fake_whois: _FakeWhoisModule,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """RDAP 与 whois 异常原文（含 URL 与 token）不得进入 EnrichmentResult.error 或日志。"""
+    canary = "https://user:SECRET@canary.example.test/rdap?token=TOKEN"
+    fake_requests.raises = RuntimeError(canary)
+    fake_whois.raises = TimeoutError(canary)
+    caplog.set_level(logging.DEBUG, logger=rdap_mod.__name__)
+
+    result = RdapEnricher().enrich(_ep("rdap-sanitize.example.test"))
+
+    assert result.ok is False
+    assert result.error
+    combined = f"{result.error}\n{caplog.text}"
+    for secret in ("user:SECRET", "canary.example.test", "token=TOKEN", canary):
+        assert secret not in combined

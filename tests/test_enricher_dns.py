@@ -16,6 +16,7 @@ DoH 解析 A 记录（国内优先 DoH 链），异常回退 socket.gethostbynam
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import socket
@@ -26,6 +27,20 @@ import pytest
 import fxapk.enrichers.dns as dns_mod
 from fxapk.core.models import Endpoint, EnrichmentResult
 from fxapk.enrichers.dns import DnsEnricher
+from tests.doc_addresses import is_documentation_address
+
+_REAL_IP_IS_BLOCKED = dns_mod._ip_is_blocked
+
+
+@pytest.fixture(autouse=True)
+def _allow_doc_fixture_ips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """按 doc_addresses 约定放行 RFC 5737/3849 文档保留段夹具，其余地址仍走真实判据。"""
+    def _patched(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        if is_documentation_address(str(addr)):
+            return False
+        return _REAL_IP_IS_BLOCKED(addr)
+
+    monkeypatch.setattr(dns_mod, "_ip_is_blocked", _patched)
 
 
 @pytest.fixture(autouse=True)
@@ -195,7 +210,7 @@ def test_only_fake_ip_is_retained_as_negative_evidence_without_hosting_lookup(
     fake_requests.response = _FakeResponse(_doh_payload(["198.18.0.7"]))
 
     def fake_gethostbyname_ex(name: str) -> tuple[str, list, list[str]]:
-        return (name, [], ["198.18.0.8"])
+        pytest.fail("DoH 200 rejected Fake-IP must not fall back to system UDP/53")
 
     monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", fake_gethostbyname_ex)
 
@@ -207,7 +222,6 @@ def test_only_fake_ip_is_retained_as_negative_evidence_without_hosting_lookup(
     assert result.data["resolution_status"] == "no_usable_public_a"
     assert result.data["rejected_answers"] == [
         {"value": "198.18.0.7", "reason": "benchmark_or_proxy_fake_ip"},
-        {"value": "198.18.0.8", "reason": "benchmark_or_proxy_fake_ip"},
     ]
     assert fake_lookup.calls == []
 
@@ -258,16 +272,17 @@ def test_doh_no_answer_returns_not_ok(
     fake_lookup: _FakeBatchLookup,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DoH 返回 Status=3（NXDOMAIN）/ 无 A 记录，socket 也无 → ok=False。"""
+    """DoH 返回 HTTP 200 Status=3（NXDOMAIN）/ 无 A 记录 → 不回退系统 UDP/53，ok=False 且 no_record。"""
     fake_requests.response = _FakeResponse({"Status": 3, "Answer": []})
 
     def boom(name: str) -> tuple[str, list, list[str]]:
-        raise socket.gaierror("nxdomain")
+        pytest.fail("DoH 200 empty answer must not fall back to system UDP/53")
 
     monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", boom)
 
     result = DnsEnricher().enrich(_ep())
     assert result.ok is False
+    assert result.error == "no_record"
 
 
 # --- 空域名（不触网）------------------------------------------------------
@@ -701,7 +716,13 @@ def test_doh_no_answer_socket_failure_is_not_reported_as_no_record(
     fake_lookup: _FakeBatchLookup,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fake_requests.response = _FakeResponse({"Status": 3, "Answer": []})
+    """DoH 返回 HTTP 异常并回退系统解析器失败时，必须报 dns_resolution_failed 而非 no_record。"""
+    fake_requests.response = _FakeResponse(
+        {"Status": 2},
+        raise_for_status_exc=RuntimeError(
+            "https://user:SECRET@canary.example.test/query?token=TOKEN"
+        ),
+    )
 
     def boom(name: str) -> tuple[str, list, list[str]]:
         raise socket.gaierror(
@@ -716,6 +737,61 @@ def test_doh_no_answer_socket_failure_is_not_reported_as_no_record(
     assert result.ok is False
     assert result.error == "dns_resolution_failed"
     assert result.error != "no_record"
+    assert fake_lookup.calls == []
+
+
+@pytest.mark.parametrize("payload", [{"Status": 0, "Answer": []}, {"Status": 3, "Answer": []}])
+def test_doh_200_empty_answer_never_queries_system_udp53(
+    payload: dict[str, object],
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DoH HTTP 200 空记录（NOERROR/NXDOMAIN）严禁回退 socket.gethostbyname_ex。"""
+    fake_requests.response = _FakeResponse(payload)
+    socket_calls: list[str] = []
+
+    def _forbid_socket(name: str) -> tuple[str, list, list[str]]:
+        socket_calls.append(name)
+        raise AssertionError("unexpected system UDP/53 lookup")
+
+    monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", _forbid_socket)
+
+    result = DnsEnricher().enrich(_ep("empty-doh.example.test"))
+
+    assert socket_calls == []
+    assert result.ok is False
+    assert result.error == "no_record"
+    assert fake_lookup.calls == []
+
+
+def test_doh_blocks_metadata_and_private_ips_from_hosting_lookup(
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """云元数据、私网与文档保留段 IP 经真实 _ip_is_blocked 隔离进 rejected_answers，零外发。"""
+    monkeypatch.setattr(dns_mod, "_ip_is_blocked", _REAL_IP_IS_BLOCKED)
+    fake_requests.response = _FakeResponse(
+        _doh_payload(["169.254.169.254", "10.0.0.1", "198.51.100.21"])
+    )
+
+    def _forbid_socket(name: str) -> tuple[str, list, list[str]]:
+        pytest.fail("DoH 200 blocked answers must not fall back to system UDP/53")
+
+    monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", _forbid_socket)
+
+    result = DnsEnricher().enrich(_ep("metadata-a.example.test"))
+
+    assert result.ok is True
+    assert result.data["ips"] == []
+    assert result.data["hosting"] == []
+    assert result.data["resolution_status"] == "no_usable_public_a"
+    assert result.data["rejected_answers"] == [
+        {"value": "169.254.169.254", "reason": "non_public_or_blocked_ip"},
+        {"value": "10.0.0.1", "reason": "non_public_or_blocked_ip"},
+        {"value": "198.51.100.21", "reason": "non_public_or_blocked_ip"},
+    ]
     assert fake_lookup.calls == []
 
 
