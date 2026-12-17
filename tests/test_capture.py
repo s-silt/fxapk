@@ -3835,7 +3835,7 @@ def test_capture_run_threads_serial_to_adb_and_frida(monkeypatch, tmp_path):
 
     monkeypatch.setattr(capture, "_start_frida_session", _fake_session)
     monkeypatch.setattr(capture, "_pull_shared_prefs_credentials", lambda pkg, op, sink, serial=None: None)
-    monkeypatch.setattr(capture, "_pull_exported_databases", lambda pkg, op, ev, serial=None: None)
+    monkeypatch.setattr(capture, "_pull_exported_databases", lambda pkg, op, ev, serial=None, **_k: None)
 
     result = capture.run("com.test.app", out_dir=str(tmp_path), duration=1, serial="emulator-5554")
     assert result["status"] == STATUS_DONE
@@ -5152,7 +5152,12 @@ def test_prior_loopback_proxy_retry_and_early_exit_warn_without_overwriting(monk
     values = {"http_proxy": "127.0.0.1:8080"}
     monkeypatch.setattr(capture, "_proxy_settings_residue", lambda serial=None: (True, values.copy()))
     monkeypatch.setattr(capture, "_reverse_destination", lambda serial: (True, None))
-    monkeypatch.setattr(capture, "_adb", lambda *a, **k: pytest.fail("must preserve an unknown prior proxy"))
+    def _forbid_proxy_adb(extra, serial=None):  # noqa: ANN001, ANN202
+        if len(extra) >= 4 and extra[:3] == ["shell", "rm", "-rf"] and capture._EXPORTED_DB_TMP_RE.fullmatch(extra[3]):
+            return True
+        pytest.fail("must preserve an unknown prior proxy")
+
+    monkeypatch.setattr(capture, "_adb", _forbid_proxy_adb)
 
     first = capture.run("com.test.app", out_dir=str(tmp_path), duration=1, serial="device")
     monkeypatch.setattr(capture, "_detect_missing", lambda *a, **k: ["mitmproxy 未安装"])
@@ -5316,3 +5321,96 @@ def test_body_text_unknown_encoding_treated_opaque() -> None:
     assert out == (b"\x00\x01binary" * 100)[: capture._MAX_BODY_BYTES].decode(
         "utf-8", errors="ignore"
     )
+
+
+def test_pull_exported_databases_rejects_untrusted_plain_paths_and_cleans_up(
+    monkeypatch, tmp_path: Path
+) -> None:  # noqa: ANN001
+    """仅允许回拉当次隔离目录直接子级的 .plain.db，越界路径拒拉并清空，且收尾清理远端目录。"""
+    remote = "/data/local/tmp/fxapk_db_0123456789abcdef"
+    pulled: list[str] = []
+    adb_calls: list[list[str]] = []
+
+    def _fake_pull(dev_path: str, dump_dir: Path, serial=None) -> Path:  # noqa: ANN001
+        pulled.append(dev_path)
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        local = dump_dir / dev_path.rsplit("/", 1)[-1]
+        local.write_bytes(b"sqlite")
+        return local
+
+    monkeypatch.setattr(capture, "_adb_pull_db", _fake_pull)
+    monkeypatch.setattr(capture, "_pull_plain_sqlite_databases", lambda *a, **k: None)
+    monkeypatch.setattr(capture, "_adb_capture", lambda *a, **k: "")
+    monkeypatch.setattr(capture, "_adb", lambda extra, serial=None: adb_calls.append(list(extra)) or True)
+
+    events = [
+        {"plain_path": "/etc/passwd.plain.db"},
+        {"plain_path": "/data/local/tmp/apkscan_db/stale.plain.db"},
+        {"plain_path": f"{remote}/../other/escape.plain.db"},
+        {"plain_path": f"{remote}/nested/sub.plain.db"},
+        {"plain_path": f"{remote}/a..b.plain.db"},
+        {"plain_path": None},
+        {"plain_path": False},
+        {"plain_path": f"{remote}/ok.plain.db"},
+    ]
+    capture._pull_exported_databases("com.example.app", tmp_path, events, "dev-1", remote_tmp_dir=remote)
+    assert pulled == [f"{remote}/ok.plain.db"]
+    for idx in range(7):
+        assert events[idx]["plain_path"] == ""
+    assert events[7]["plain_path"].endswith("ok.plain.db")
+    assert ["shell", "rm", "-rf", remote] in adb_calls
+
+
+def test_pull_exported_tmp_dir_ignores_stale_and_invalid_dirs(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """旧共享目录或非法目录不触发 ls/pull，隔离目录仅拉取安全 .plain.db 文件名。"""
+    pulled: list[str] = []
+    monkeypatch.setattr(capture, "_adb_capture", lambda extra, serial=None: "good.plain.db\n../bad.plain.db\na..b.plain.db\nnotes.txt\n")
+    monkeypatch.setattr(capture, "_adb_pull_db", lambda p, d, s=None: pulled.append(p) or (d / "x"))
+
+    for bad in (None, "", "/data/local/tmp/apkscan_db", "/data/local/tmp/fxapk_db_short", "/data/local/tmp/fxapk_db_0123456789abcdef/sub"):
+        capture._pull_exported_tmp_dir(tmp_path, "dev-1", bad)
+    assert pulled == []
+
+    remote = "/data/local/tmp/fxapk_db_fedcba9876543210"
+    capture._pull_exported_tmp_dir(tmp_path, "dev-1", remote)
+    assert pulled == [f"{remote}/good.plain.db"]
+
+
+def test_capture_cleans_isolated_exported_db_tmp_before_and_after_frida(
+    monkeypatch, tmp_path: Path
+) -> None:  # noqa: ANN001
+    """启用 Frida 时采集前后均清理同一隔离远端目录，绝不读取旧共享目录。"""
+    remote = "/data/local/tmp/fxapk_db_0011223344556677"
+    events_order: list[tuple[str, str]] = []
+    _set_capabilities(monkeypatch)
+    _stub_orchestration(monkeypatch, mitm=_FakeProc(), frida=_FakeProc())
+    monkeypatch.setattr(capture, "_new_exported_db_tmp", lambda: remote)
+    monkeypatch.setattr(
+        capture,
+        "_cleanup_exported_db_tmp",
+        lambda path, serial=None: (events_order.append(("cleanup", str(path))), True)[1],
+    )
+
+    def _fake_start(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        events_order.append(("start_frida", ""))
+        return None, None
+
+    monkeypatch.setattr(capture, "_start_frida_session", _fake_start)
+    monkeypatch.setattr(
+        capture,
+        "_pull_exported_databases",
+        lambda pkg, op, ev, serial=None, *, remote_tmp_dir=None: events_order.append(("pull", str(remote_tmp_dir))),
+    )
+    monkeypatch.setattr(
+        capture,
+        "_teardown_frida_session",
+        lambda *a, **k: events_order.append(("teardown_frida", "")),
+    )
+    capture.run("com.example.app", out_dir=str(tmp_path), duration=1, serial="dev-1")
+    assert ("cleanup", remote) in events_order
+    first_cleanup = events_order.index(("cleanup", remote))
+    start_idx = events_order.index(("start_frida", ""))
+    pull_idx = events_order.index(("pull", remote))
+    teardown_idx = events_order.index(("teardown_frida", ""))
+    last_cleanup = len(events_order) - 1 - events_order[::-1].index(("cleanup", remote))
+    assert first_cleanup < start_idx < pull_idx < teardown_idx < last_cleanup
