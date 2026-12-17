@@ -344,7 +344,7 @@ fxapk case prepare-materials private/demo --out private/demo/pre-report.json
 python -m pip install . ./plugins/fxapk-hermes ./plugins/fxapk-flutter
 ```
 
-安装时 pip 可能联网下载依赖。`analyze --offline` 关闭第三方归属查询；Android 样本仍可能检查本机 ADB 并探测设备，非 Android（iOS / Windows）样本全程零 `adb` 探测；静态检查不要求连接真机。
+安装时 pip 可能联网下载依赖。`analyze --offline` 关闭第三方归属查询；对常规 Android APK 仍可能启动本机 ADB 并探测设备，非 Android（iOS / Windows）样本全程零 `adb` 探测；静态检查不要求连接真机。
 
 ## 可选 Flutter AOT 插件
 

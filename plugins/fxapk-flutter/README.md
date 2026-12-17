@@ -2,9 +2,12 @@
 
 Offline Flutter AOT analysis with a prepared Blutter executable. Installed as an
 optional `fxapk.plugins` distribution; core analysis remains usable without it.
-Full Blutter/Docker disassembly and standalone `unicode-coverage` analyze
-Android ARM64 `libapp.so`, using the same APK's `libflutter.so` to identify
-Dart. In `fxapk analyze --flutter auto` Docker-free fallback, the plugin also
+Full Blutter/Docker disassembly analyzes Android ARM64 `libapp.so`, using the
+same APK's `libflutter.so` to identify Dart. Android APK `--flutter auto`
+Docker-free fallback also requires the paired `libflutter.so` ELF in the APK,
+whereas standalone `unicode-coverage` reads only a single supplied Android
+ARM64 `libapp.so` file and does not require the APK or `libflutter.so`.
+In `fxapk analyze --flutter auto` Docker-free fallback, the plugin also
 supports bounded heuristic static candidate extraction on paired iOS `.ipa`
 `Payload/<App>.app/Frameworks/App.framework/App` (paired with
 `Flutter.framework/Flutter`, not unpacked `.app` directories). It does not
@@ -72,7 +75,8 @@ canonical string extraction (`status="partial"`, `mode="aot_static_only"`,
 `.ipa` archives (`Payload/<App>.app/Frameworks/App.framework/App` +
 `Flutter.framework/Flutter`), `auto` runs bounded Docker-free Mach-O isolate
 snapshot heuristic static extraction (`status="partial"`,
-`mode="aot_static_only"`, `reason="ios_isolate_heuristic_scan"`,
+`mode="aot_static_only"`, outer `reason="toolchain_not_configured_aot_static_fallback"`,
+nested `aot_static.reason="ios_isolate_heuristic_scan"`,
 `runtime_observed=false`). Missing plugins, APK/IPA identity mismatches, or
 incompatible explicit toolchains still record explicit coverage errors while
 other analyzers continue. `off` skips deep analysis. `required` strictly
@@ -160,7 +164,9 @@ GB2312/Big5 Level-1 density, and ICU/MaterialLocalizations boilerplate
 filtering). Raw `business_terms` are never projected into compact digests. For paired iOS
 `.ipa` inputs in `auto` fallback (`extract_ios_macho_aot_candidates`), the
 plugin scans the Mach-O isolate snapshot with bounded parity-locked UTF-16LE
-and ASCII heuristics (`reason="ios_isolate_heuristic_scan"`,
+and ASCII heuristics (`aot_static.reason="ios_isolate_heuristic_scan"` and
+`aot_unicode.reason="ios_isolate_heuristic_scan"`, outer
+`reason="toolchain_not_configured_aot_static_fallback"`,
 `canonical_strings=0`, `runtime_observed=false`), emitting URL and Chinese
 business phrase candidates subject to the same budgets and digest exclusions.
 See Dart 3.10.9 [snapshot boundaries](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/snapshot.h),

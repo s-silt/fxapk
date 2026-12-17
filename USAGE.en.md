@@ -365,7 +365,7 @@ Default React Native bundle detection, newer HBC formats and Flutter string coun
 python -m pip install . ./plugins/fxapk-hermes ./plugins/fxapk-flutter
 ```
 
-Pip may download dependencies. `analyze --offline` disables third-party attribution lookups; Android inputs may still check local ADB and probe devices, while non-Android (iOS / Windows) inputs perform zero `adb` probes. Static checks do not require a connected device.
+Pip may download dependencies. `analyze --offline` disables third-party attribution lookups; regular Android APK inputs may still start local ADB and check for devices, while non-Android (iOS / Windows) inputs perform zero `adb` probes. Static checks do not require a connected device.
 
 ## Optional Flutter AOT plugin
 
