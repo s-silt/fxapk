@@ -470,7 +470,61 @@ def load_web_evidence(
         root_st = os.lstat(root)
     except OSError as exc:
         raise FileNotFoundError(f"网页证据目录不存在或不是目录：{root}") from exc
-    if is_symlink_or_reparse_stat(root_st) or not stat.S_ISDIR(root_st.st_mode):
+    if is_symlink_or_reparse_stat(root_st):
+        def _safe_is_dir(candidate: Path) -> bool:
+            try:
+                return candidate.is_dir()
+            except OSError:
+                return False
+
+        link_budget = rea_intake.ReaIntakeBudget(rea_intake.INTAKE_READ_BUDGET_BYTES)
+        link_cache: dict[str, bool] = {}
+        abs_parent = Path(os.path.abspath(root)).parent
+        candidate_dirs: list[Path] = list(rea_intake._ancestor_directories(root))
+        try:
+            resolved_parent = abs_parent.resolve(strict=True)
+        except (OSError, RuntimeError):
+            resolved_parent = None
+        if resolved_parent is not None:
+            if _safe_is_dir(resolved_parent):
+                candidate_dirs.append(resolved_parent)
+            candidate_dirs.extend(rea_intake._ancestor_directories(resolved_parent))
+        try:
+            resolved_link = root.resolve(strict=True)
+        except (OSError, RuntimeError):
+            resolved_link = None
+        if resolved_link is not None:
+            try:
+                raw_link = Path(os.readlink(root))
+            except (OSError, ValueError):
+                raw_link = None
+            if raw_link is not None:
+                direct_bases = [abs_parent]
+                if resolved_parent is not None and resolved_parent != abs_parent:
+                    direct_bases.append(resolved_parent)
+                for base in direct_bases:
+                    direct_target = Path(
+                        os.path.abspath(raw_link if raw_link.is_absolute() else (base / raw_link))
+                    )
+                    if _safe_is_dir(direct_target):
+                        candidate_dirs.append(direct_target)
+                        candidate_dirs.extend(rea_intake._ancestor_directories(direct_target))
+                    else:
+                        try:
+                            target_ok = direct_target.exists()
+                        except OSError:
+                            target_ok = False
+                        if target_ok:
+                            candidate_dirs.extend(rea_intake._ancestor_directories(direct_target))
+                    if raw_link.is_absolute():
+                        break
+            if _safe_is_dir(resolved_link):
+                candidate_dirs.insert(0, resolved_link)
+            candidate_dirs.extend(rea_intake._ancestor_directories(resolved_link))
+        for directory in candidate_dirs:
+            refuse_unverified_rea_directory(directory, cache=link_cache, budget=link_budget)
+        raise FileNotFoundError(f"网页证据目录不存在、不是常规目录或为符号链接/重解析点：{root}")
+    if not stat.S_ISDIR(root_st.st_mode):
         raise FileNotFoundError(f"网页证据目录不存在、不是常规目录或为符号链接/重解析点：{root}")
     resolved_root = root.resolve(strict=False)
 

@@ -171,13 +171,24 @@ def _host_is_public(host: str) -> bool:
 _DEFAULT_HOST_IS_PUBLIC = _host_is_public
 
 
+_DEFAULT_REQUESTS_GET = requests.get
+
+
 def _is_real_http_client(client: Any) -> bool:
-    """区分真实 HTTP 客户端与离线单测注入的假 client 替身（含 Mock(spec=Session)）。"""
-    return (
-        client is capped_requests
-        or client is requests
-        or issubclass(type(client), requests.Session)
-    )
+    """区分真实未打桩 HTTP 客户端与离线单测注入/打桩的假 client 替身。"""
+    if client is capped_requests:
+        return client.get is capped_get
+    if client is requests:
+        return client.get is _DEFAULT_REQUESTS_GET
+    if issubclass(type(client), requests.Session):
+        if "get" not in getattr(client, "__dict__", {}):
+            return True
+        bound = client.__dict__["get"]
+        return (
+            getattr(bound, "__self__", None) is client
+            and getattr(bound, "__func__", None) is type(client).get
+        )
+    return False
 
 
 def guarded_get(client: Any, url: str, *, timeout: Any = None,
