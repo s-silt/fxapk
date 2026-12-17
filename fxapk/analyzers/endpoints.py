@@ -87,6 +87,45 @@ _PLIST_IP_ONLY_KEYS: frozenset[str] = frozenset({
 })
 
 
+def _blank_html_scripts(text: str) -> str:
+    """Replace <script> element bodies with equal-length spaces using stdlib HTMLParser."""
+    from html.parser import HTMLParser
+
+    line_starts = [0]
+    nl = text.find("\n")
+    while nl >= 0:
+        line_starts.append(nl + 1)
+        nl = text.find("\n", nl + 1)
+    chars = list(text)
+
+    class _ScriptBlanker(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=False)
+            self.in_script = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            if tag.lower() == "script":
+                self.in_script = True
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() == "script":
+                self.in_script = False
+
+        def handle_data(self, data: str) -> None:
+            if self.in_script and data:
+                line, col = self.getpos()
+                if 1 <= line <= len(line_starts):
+                    start = line_starts[line - 1] + col
+                    end = min(start + len(data), len(chars))
+                    for idx in range(start, end):
+                        chars[idx] = " "
+
+    parser = _ScriptBlanker()
+    parser.feed(text)
+    parser.close()
+    return "".join(chars)
+
+
 def _plist_bare_host_flags(prov: dict[str, object], loc: dict[str, object] | None) -> tuple[bool, bool, str]:
     """Return ``(allow_bare_ip, allow_bare_domain, leaf_key)`` for a decoded plist string."""
     from fxapk.analyzers._common import unescape_plist_path_segments
@@ -849,12 +888,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         provenance=win_prov, offset_unit=win_unit, base_offset=0,
                         allow_bare_ip=False, allow_bare_domain=False,
                     )
-                    html_no_script = re.sub(
-                        r"(<script\b[^>]*>)(.*?)(</script\s*>)",
-                        lambda m: m.group(1) + (" " * len(m.group(2))) + m.group(3),
-                        win_text,
-                        flags=re.I | re.S,
-                    )
+                    html_no_script = _blank_html_scripts(win_text)
                     self._scan_text(
                         html_no_script, "resource", path, collector, rules, bulk_len=0,
                         provenance=win_prov, offset_unit=win_unit, base_offset=0,

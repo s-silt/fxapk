@@ -73,7 +73,8 @@ _TEXT_RUN = re.compile(
 _U16_RUN = re.compile("[\x20-\x7e\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+")
 _CJK = re.compile("[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
 _TEXTISH_BYTES = frozenset({0x00, 0x09, 0x0A, 0x0D, *range(0x20, 0x7F)})
-_CTRL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffd]")
+def _has_ctrl(text: str) -> bool:
+    return any((ord(ch) < 0x20 and ch not in "\t\n\r") or ch in "\x7f\ufffd" for ch in text)
 # Lexical string-object headers (short ASCII: type + 1-byte length; long: type + LE uint32).
 _SHORT_STR_HEADER = re.compile(rb"[\x7a\x5a\xfa\xda]")
 _LONG_STR_HEADER = re.compile(
@@ -566,7 +567,7 @@ def _emit_text(
     text: str, entry: str, state: _PyiState, stream_offset: int = 0, offset: int = 0,
     encoding: str | None = None,
 ) -> None:
-    if not text or _CTRL.search(text.replace("\t", " ").replace("\n", " ").replace("\r", " ")):
+    if not text or _has_ctrl(text):
         return
     if len(text) > _PYI_MAX_STRING_LEN:
         state.skip("overlong")
@@ -612,8 +613,8 @@ def _header_strings(blob: bytes, entry: str, state: _PyiState, stream_offset: in
             continue
         if hdr == 2 and not all(0x20 <= b < 0x7F or b in (0x09, 0x0A, 0x0D) for b in payload):
             continue
-        text = payload.decode("utf-8", "replace")  # U+FFFD is rejected by _CTRL below
-        if _CTRL.search(text.replace("\t", " ").replace("\n", " ").replace("\r", " ")):
+        text = payload.decode("utf-8", "replace")  # U+FFFD is rejected by _has_ctrl below
+        if _has_ctrl(text):
             continue
         covered.append((pos, end))
         last_end = end
