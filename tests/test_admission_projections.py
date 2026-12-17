@@ -361,3 +361,240 @@ def test_rejected_runtime_copy_cannot_launder_static_candidate(monkeypatch) -> N
     }
     assert _has_case_runtime_dns_evidence(serialized) is False
     assert len(serialized["evidences"]) == 2
+
+
+def test_downstream_closure_candidate_requires_verified_64hex_anchor() -> None:
+    from fxapk.core.admission import evaluate_evidence
+    from fxapk.core.models import OBSERVED_CONTACT_SOURCES
+
+    digest = "a" * 64
+    assert "origin-check" not in OBSERVED_CONTACT_SOURCES
+    assert "subpoena-return" not in OBSERVED_CONTACT_SOURCES
+
+    ok_origin = evaluate_evidence(
+        Evidence(
+            source="origin-check",
+            location="origin-check.json#sha256=" + digest,
+            scope=EvidenceScope.CASE_EVIDENCE,
+            provenance={"verified": True, "check_id": digest},
+        ),
+        "closure_candidate",
+    )
+    assert ok_origin.state == "allowed"
+    assert ok_origin.reason_codes == ("static_candidate_not_runtime",)
+
+    ok_return = evaluate_evidence(
+        Evidence(
+            source="subpoena-return",
+            location="subpoena_return:ret-1",
+            scope=EvidenceScope.CASE_EVIDENCE,
+            provenance={"verified": True, "return_id": "ret-1", "claims_sha256": digest},
+        ),
+        "closure_candidate",
+    )
+    assert ok_return.state == "allowed"
+
+    bad_cases = [
+        ("origin-check", {}),
+        ("origin-check", {"verified": False, "check_id": digest}),
+        ("origin-check", {"verified": "true", "check_id": digest}),
+        ("origin-check", {"verified": True, "check_id": digest.upper()}),
+        ("origin-check", {"verified": True, "check_id": digest + "\n"}),
+        ("origin-check", {"verified": True, "claims_sha256": digest}),
+        ("subpoena-return", {"verified": True, "check_id": digest}),
+        ("subpoena-return", {"verified": True, "claims_sha256": "short"}),
+    ]
+    for src, prov in bad_cases:
+        verdict = evaluate_evidence(
+            Evidence(source=src, location="synthetic", scope=EvidenceScope.CASE_EVIDENCE, provenance=prov),
+            "closure_candidate",
+        )
+        assert verdict.state == "review", (src, prov)
+        assert "downstream_evidence_not_app_contact" in verdict.reason_codes
+
+
+def test_closure_targets_cross_checks_origin_and_subpoena_ledgers(monkeypatch) -> None:
+    from fxapk.core import subpoena_return as sr
+    from fxapk.core.closure.targets import _select_targets_with_stats
+    from fxapk.core.models import Confidence, Lead, LeadCategory
+
+    cid = "b" * 64
+    claims_sha = "c" * 64
+    sample_sha = "d" * 64
+
+    def _make_report(ep_ev: list[Evidence], lead_ev: list[Evidence], enr: dict, meta: dict) -> Report:
+        return Report(
+            package_name="com.synthetic.test",
+            meta=meta,
+            leads=[
+                Lead(
+                    category=LeadCategory.IP,
+                    value="198.51.100.40",
+                    confidence=Confidence.HIGH,
+                    advice="建议调证",
+                    base_advice="建议调证",
+                    source_refs=lead_ev,
+                )
+            ],
+            endpoints=[
+                Endpoint(value="198.51.100.40", kind="ip", is_private=False, evidences=ep_ev, enrichment=enr)
+            ],
+            findings=[],
+            analyzer_status=[],
+        )
+
+    origin_ev = Evidence(
+        source="origin-check",
+        location=f"origin-check.json#sha256={cid}",
+        scope=EvidenceScope.CASE_EVIDENCE,
+        provenance={"verified": True, "check_id": cid},
+    )
+    # 1) Forged origin-check absent from enrichment.origin_checks -> rejected on both lead and endpoint sides.
+    for ep_list, lead_list in (([origin_ev], []), ([], [origin_ev])):
+        sel, stats = _select_targets_with_stats(_make_report(ep_list, lead_list, {}, {}), 5)
+        assert sel == []
+        assert stats["admission_excluded"] == 1
+
+    # 2) candidate_matched, explicit target=None, or target mismatch -> rejected.
+    for row in (
+        {"check_id": cid, "origin_status": "candidate_matched", "target": "198.51.100.40"},
+        {"check_id": cid, "origin_status": "confirmed", "target": None},
+        {"check_id": cid, "origin_status": "confirmed", "target": "203.0.113.99"},
+    ):
+        sel, stats = _select_targets_with_stats(
+            _make_report([origin_ev], [origin_ev], {"origin_checks": [row]}, {}), 5
+        )
+        assert sel == []
+        assert stats["admission_excluded"] == 1
+
+    # 2b) Lead-only forged downstream case_evidence missing check_id -> admission_excluded, not scope_excluded.
+    missing_digest_ev = Evidence(
+        source="origin-check",
+        location="origin-check.json#missing",
+        scope=EvidenceScope.CASE_EVIDENCE,
+        provenance={"verified": True},
+    )
+    sel, stats = _select_targets_with_stats(_make_report([], [missing_digest_ev], {}, {}), 5)
+    assert sel == []
+    assert stats["admission_excluded"] == 1
+    assert "scope_excluded" not in stats
+
+    # 3) Matching confirmed origin-check -> admitted.
+    ok_row = {"check_id": cid, "origin_status": "confirmed", "target": "198.51.100.40"}
+    sel, stats = _select_targets_with_stats(
+        _make_report([], [origin_ev], {"origin_checks": [ok_row]}, {}), 5
+    )
+    assert [e.value for e in sel] == ["198.51.100.40"]
+    assert stats["admission_excluded"] == 0
+
+    # 4) Forged unsealed subpoena_return_chain -> rejected by real _verify_persisted_chain.
+    ret_ev = Evidence(
+        source="subpoena-return",
+        location="subpoena_return:ret-1",
+        scope=EvidenceScope.CASE_EVIDENCE,
+        provenance={"verified": True, "return_id": "ret-1", "claims_sha256": claims_sha},
+    )
+    forged_meta = {
+        "case_id": "case-1",
+        "sample_sha256": sample_sha,
+        "subpoena_return_chain": {
+            "schema_version": sr.SCHEMA_VERSION,
+            "returns": [{"return_id": "ret-1", "claims_sha256": claims_sha, "locally_verified": True}],
+        },
+    }
+    sel, stats = _select_targets_with_stats(_make_report([], [ret_ev], {}, forged_meta), 5)
+    assert sel == []
+    assert stats["admission_excluded"] == 1
+
+    # 5) Verified sealed subpoena-return node admits disclosed IP + sealed ips list only,
+    #    never wrong return_id, unrelated IP, unmentioned ancestor, or unverified root bootstrap.
+    captured_roots: list[set[tuple[str, str]]] = []
+    child_sha = "e" * 64
+
+    def _fake_verify(*_a, **kwargs):
+        captured_roots.append(set(kwargs.get("root_targets") or ()))
+        return [
+            {
+                "return_id": "ret-1",
+                "claims_sha256": claims_sha,
+                "locally_verified": True,
+                "claims_bound": True,
+                "independently_authenticated": True,
+                "review_only": False,
+                "parent_target": {"kind": "domain", "value": "edge.example.test"},
+                "resolved_origin": {
+                    "kind": "ip",
+                    "value": "198.51.100.40",
+                    "ips": ["198.51.100.40", "198.51.100.41"],
+                },
+            },
+            {
+                "return_id": "ret-2",
+                "parent_return_id": "ret-1",
+                "claims_sha256": child_sha,
+                "locally_verified": True,
+                "claims_bound": True,
+                "independently_authenticated": True,
+                "review_only": False,
+                "parent_target": {"kind": "ip", "value": "198.51.100.40"},
+                "resolved_origin": {"kind": "ip", "value": "198.51.100.42"},
+            },
+        ]
+
+    monkeypatch.setattr(sr, "_verify_persisted_chain", _fake_verify)
+    # 5a) Disclosed IP admitted, and subpoena-return/unverified origin-check excluded from root_targets.
+    sel, stats = _select_targets_with_stats(_make_report([missing_digest_ev], [ret_ev], {}, forged_meta), 5)
+    assert [e.value for e in sel] == ["198.51.100.40"]
+    assert ("ip", "198.51.100.40") not in captured_roots[-1]
+
+    # 5b) Additional IP in resolved_origin.ips is admitted.
+    extra_ip_rep = _make_report([], [ret_ev], {}, forged_meta)
+    extra_ip_rep.leads[0].value = "198.51.100.41"
+    extra_ip_rep.endpoints[0].value = "198.51.100.41"
+    sel, stats = _select_targets_with_stats(extra_ip_rep, 5)
+    assert [e.value for e in sel] == ["198.51.100.41"]
+
+    # 5c) Unmentioned hop-1 ancestor cannot borrow child return claims_sha256.
+    child_ev = Evidence(
+        source="subpoena-return",
+        location="subpoena_return:ret-2",
+        scope=EvidenceScope.CASE_EVIDENCE,
+        provenance={"verified": True, "return_id": "ret-2", "claims_sha256": child_sha},
+    )
+    ancestor_rep = Report(
+        package_name="com.synthetic.test",
+        meta=forged_meta,
+        leads=[
+            Lead(
+                category=LeadCategory.DOMAIN,
+                value="edge.example.test",
+                confidence=Confidence.HIGH,
+                advice="建议调证",
+                base_advice="建议调证",
+                source_refs=[child_ev],
+            )
+        ],
+        endpoints=[Endpoint(value="edge.example.test", kind="domain", is_private=False)],
+        findings=[],
+        analyzer_status=[],
+    )
+    sel, stats = _select_targets_with_stats(ancestor_rep, 5)
+    assert sel == []
+    assert stats["admission_excluded"] == 1
+
+    wrong_ret_ev = Evidence(
+        source="subpoena-return",
+        location="subpoena_return:ret-2",
+        scope=EvidenceScope.CASE_EVIDENCE,
+        provenance={"verified": True, "return_id": "ret-2", "claims_sha256": claims_sha},
+    )
+    sel, stats = _select_targets_with_stats(_make_report([], [wrong_ret_ev], {}, forged_meta), 5)
+    assert sel == []
+    assert stats["admission_excluded"] == 1
+
+    unrelated = _make_report([], [ret_ev], {}, forged_meta)
+    unrelated.leads[0].value = "203.0.113.77"
+    unrelated.endpoints[0].value = "203.0.113.77"
+    sel, stats = _select_targets_with_stats(unrelated, 5)
+    assert sel == []
+    assert stats["admission_excluded"] == 1
