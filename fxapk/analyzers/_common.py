@@ -84,7 +84,7 @@ HBC_MAGICS: tuple[bytes, bytes] = (
     (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"),
 )
 _NATIVE_RECORD_SOURCES = frozenset({"macho", "pe", "dotnet", "pyinstaller", "native"})
-_RESOURCE_RECORD_SOURCES = frozenset({"plist", "msi", "asar", "resource"})
+_RESOURCE_RECORD_SOURCES = frozenset({"plist", "msi", "asar", "resource", "lnk", "url"})
 
 
 def record_evidence_source(
@@ -226,10 +226,26 @@ def windows_resource_gap_count(ctx: Any) -> int:
         total += excl_cnt + enum_only
     else:
         total += max(excl_cnt, enum_cnt)
-    for key in ("files_omitted_budget", "asar_missing_unpacked"):
+    for key in ("files_omitted_budget", "asar_missing_unpacked", "msi_external_cab_count",
+                "msi_unsupported_cab_count", "shortcut_parse_failed"):
         val = parsed.get(key)
         if type(val) is int and val > 0:
             total += val
+    msi_sub = 0
+    for key in ("msi_external_cab_count", "msi_unsupported_cab_count"):
+        mv = parsed.get(key)
+        if type(mv) is int and mv > 0:
+            msi_sub += mv
+    if parsed.get("msi_ok") is False or (parsed.get("msi_truncated") is True and msi_sub == 0):
+        total += 1
+    zip_excl_raw = parsed.get("zip_excluded_count")
+    zip_excl = zip_excl_raw if type(zip_excl_raw) is int and zip_excl_raw > 0 else 0
+    zip_sub = 0
+    for key in ("zip_encrypted_count", "zip_unsupported_compression_count", "zip_unsafe_member_count"):
+        zv = parsed.get(key)
+        if type(zv) is int and zv > 0:
+            zip_sub += zv
+    total += max(zip_excl, zip_sub)
     asar_skip = parsed.get("asar_skipped_entries")
     asar_skip_cnt = asar_skip if type(asar_skip) is int and asar_skip > 0 else 0
     if asar_skip_cnt > 0:
@@ -243,7 +259,7 @@ def windows_resource_gap_count(ctx: Any) -> int:
     elif parsed.get("pyi_truncated") is True:
         total += 1
     if parsed.get("asar_too_large") is True and (
-        parsed.get("input_kind") != "windows_dir" or (excl_cnt == 0 and enum_cnt == 0)
+        parsed.get("input_kind") not in {"windows_dir", "windows_zip"} or (excl_cnt == 0 and enum_cnt == 0 and zip_excl == 0)
     ):
         total += 1
     if parsed.get("omitted"):
@@ -253,7 +269,7 @@ def windows_resource_gap_count(ctx: Any) -> int:
             total += 1
     omitted_keys = parsed.get("omitted_keys")
     if isinstance(omitted_keys, list):
-        total += sum(1 for item in omitted_keys if item in {"pe", "*"})
+        total += sum(1 for item in omitted_keys if item in {"pe", "msi", "lnk_files", "url_shortcuts", "*"})
     return total
 
 

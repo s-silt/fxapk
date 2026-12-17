@@ -20,7 +20,7 @@ from fxapk.core.sample_intake import (
     KIND_WINDOWS_PE,
     KIND_WINDOWS_ZIP,
 )
-from fxapk.core.sample_loader import SampleBackendUnavailableError
+from fxapk.core.apk import ApkParseError
 from fxapk.core.snapshot import SnapshotContext
 from fxapk.report.digest import build_digest
 from fxapk.report.html import render_to_string
@@ -74,17 +74,18 @@ def _ctx_with_win_bundle(
     )
 
 
-def test_windows_msi_and_zip_fail_closed_before_pr4(tmp_path: Path) -> None:
+def test_windows_msi_truncated_and_zip_empty_fail_closed(tmp_path: Path) -> None:
     msi = tmp_path / "pkg.msi"
     msi.write_bytes(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 504)
+    ctx_msi = windows_loader.load_windows_sample(msi, AnalysisConfig(online=False), KIND_WINDOWS_MSI)
+    assert ctx_msi.platform == "windows"
+    assert ctx_msi.apk_validation_ok is False
+    rep_msi = pipeline.run(ctx_msi, AnalysisConfig(online=False))
+    assert "msi_parse_incomplete" in rep_msi.meta["windows_pe"]["coverage_gaps"]
     z = tmp_path / "pkg.zip"
     z.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
-    with pytest.raises(SampleBackendUnavailableError) as e_msi:
-        windows_loader.load_windows_sample(msi, AnalysisConfig(online=False), KIND_WINDOWS_MSI)
-    assert e_msi.value.sample_kind == KIND_WINDOWS_MSI
-    with pytest.raises(SampleBackendUnavailableError) as e_zip:
+    with pytest.raises(ApkParseError, match="windows_zip_empty"):
         windows_loader.load_windows_sample(z, AnalysisConfig(online=False), KIND_WINDOWS_ZIP)
-    assert e_zip.value.sample_kind == KIND_WINDOWS_ZIP
 
 
 def test_windows_full_pe_pipeline_digest_and_html(tmp_path: Path) -> None:

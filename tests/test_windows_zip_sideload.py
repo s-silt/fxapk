@@ -1,0 +1,439 @@
+"""End-to-end tests for Windows MSI, portable ZIP, DLL sideloading, shortcuts, and digest redaction."""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from fxapk.analyzers import _common
+from fxapk.analyzers.windows_pe import WindowsPeAnalyzer
+from fxapk.core import msi_ole_loader as mol
+from fxapk.core import pe_static, pipeline, visibility, windows_loader
+from fxapk.core.models import (
+    ADVICE_INVESTIGATE,
+    ADVICE_REVIEW,
+    AnalysisConfig,
+    ComponentSet,
+    Confidence,
+    LeadCategory,
+    Severity,
+)
+from fxapk.core.observations import DexStringRecord
+from fxapk.core.sample_intake import KIND_WINDOWS_DIR, KIND_WINDOWS_MSI, KIND_WINDOWS_ZIP
+from fxapk.core.snapshot import SnapshotContext
+from fxapk.report.digest import build_digest
+from fxapk.report.html import render_to_string
+from tests.test_asar_pyinstaller import valid_asar
+from tests.test_macho_static import make_cert, oid, seq, tlv
+from tests.test_msi_ole_loader import (
+    COLUMNS,
+    I2,
+    I4,
+    S72,
+    Pool,
+    build_cab,
+    build_cfb,
+    build_lnk,
+    encode_msi_name,
+    mszip_folder,
+    stored_folder,
+    summary_stream,
+    table,
+    tname,
+)
+from tests.test_pe_static import (
+    INTER,
+    LEAF,
+    TEXT_CHARS,
+    S,
+    Sec,
+    add_imports,
+    authenticode_cms,
+    build_pe,
+    win_cert,
+)
+
+
+def _make_ca_issued_cert(subject_cn: str, issuer_cn: str, *, serial: int = 0x223344) -> bytes:
+    subject = seq(
+        tlv(0x31, seq(oid("2.5.4.10"), tlv(0x0C, b"Synthetic Corp"))),
+        tlv(0x31, seq(oid("2.5.4.3"), tlv(0x0C, subject_cn.encode()))),
+    )
+    issuer = seq(
+        tlv(0x31, seq(oid("2.5.4.10"), tlv(0x0C, b"Synthetic CA"))),
+        tlv(0x31, seq(oid("2.5.4.3"), tlv(0x0C, issuer_cn.encode()))),
+    )
+    alg = seq(oid("1.2.840.113549.1.1.11"), tlv(0x05, b""))
+    spki = seq(
+        seq(oid("1.2.840.113549.1.1.1"), tlv(0x05, b"")),
+        tlv(0x03, b"\x00" + seq(tlv(0x02, b"\x00" + b"\xc1" * 64), tlv(0x02, b"\x01\x00\x01"))),
+    )
+    tbs = seq(
+        tlv(0xA0, tlv(0x02, b"\x02")), tlv(0x02, serial.to_bytes(3, "big")), alg, issuer,
+        seq(tlv(0x17, b"200101000000Z"), tlv(0x18, b"20500101000000Z")), subject, spki,
+    )
+    return seq(tbs, alg, tlv(0x03, b"\x00" + b"\x5a" * 32))
+
+
+def _make_pe(
+    imports: list[tuple[str, list[str | int]]] | None = None,
+    *,
+    signed_certs: list[bytes] | None = None,
+    signer_index: int = 0,
+    is_dll: bool = False,
+    strings: list[bytes] | None = None,
+) -> bytes:
+    rd = Sec(0x2000)
+    for item in strings or [b"synthetic-pe-marker"]:
+        rd.add(b"\x00" + item + b"\x00")
+    dirs: dict[int, tuple[int, int]] = {}
+    if imports:
+        dirs[1] = add_imports(rd, imports, is64=True)
+    wc = b""
+    if signed_certs is not None:
+        wc = win_cert(authenticode_cms(signed_certs, signer_index=signer_index))
+    return build_pe(
+        [S(b".text", 0x1000, b"\x48\x31\xc0\xc3", TEXT_CHARS), S(b".rdata", 0x2000, rd.data())],
+        dirs=dirs,
+        characteristics=0x2022 if is_dll else 0x0022,
+        win_certs=wc,
+    )
+
+
+def _endpoint_values(rep: Any) -> set[str]:
+    return {str(ep.value) for ep in rep.endpoints}
+
+
+def _finding_ids(rep: Any) -> set[str]:
+    return {f.id for f in rep.findings}
+
+
+def test_msi_pipeline_file_table_signatures_findings_and_digest(tmp_path: Path) -> None:
+    inner_pe = _make_pe(
+        [("KERNEL32.dll", ["ExitProcess"])],
+        strings=[b"https://inner.synthetic.test/beacon?k=1"],
+    )
+    lnk_bytes = build_lnk()
+    url_bytes = (
+        b"[InternetShortcut]\r\n"
+        b"URL=https://shortcut.synthetic.test/dl?a=1&b=2\r\n"
+        b"IconFile=C:\\Users\\alice_dev\\app.ico\r\n"
+    )
+    folder_data = inner_pe + lnk_bytes + url_bytes
+    cab = build_cab(
+        [mszip_folder(folder_data)],
+        [
+            (b"AppExe", len(inner_pe), 0, 0),
+            (b"LaunchLnk", len(lnk_bytes), len(inner_pe), 0),
+            (b"PortalUrl", len(url_bytes), len(inner_pe) + len(lnk_bytes), 0),
+        ],
+    )
+
+    pool = Pool(codepage=65001, long_refs=False)
+    cols = list(COLUMNS) + [
+        ("File", 1, "File", S72),
+        ("File", 2, "Component_", S72),
+        ("File", 3, "FileName", 0x0DFF),
+        ("File", 4, "FileSize", I4),
+        ("File", 5, "Version", 0x1D48),
+        ("File", 6, "Language", 0x1D14),
+        ("File", 7, "Attributes", I2),
+        ("File", 8, "Sequence", I2),
+    ]
+    props = [
+        ("ProductName", "Synthetic Suite"),
+        ("Manufacturer", "Synthetic Labs"),
+        ("ProductVersion", "192.0.2.99"),
+        ("UpdateUrl", "https://update.synthetic.test/pkg?v=1"),
+        ("ApiToken", "tok_synthetic_value_999"),
+    ]
+    ca_rows: list[tuple[str | int | None, ...]] = [
+        ("RunVbs", 6, "DropScript", "Main", None),
+        ("RunCmd", 2, "Helper", "powershell.exe -nop -enc AAAA C:\\Users\\alice_dev\\x.ps1", None),
+        ("SetProp", 51, "INSTALLDIR", "C:\\Program Files\\Synthetic", None),
+    ]
+    file_rows: list[tuple[str | int | None, ...]] = [
+        ("AppExe", "Comp1", "APP~1.EXE|app.exe", len(inner_pe), "", "", 0, 1),
+        ("LaunchLnk", "Comp1", "RUN~1.LNK|run.lnk", len(lnk_bytes), "", "", 0, 2),
+        ("PortalUrl", "Comp1", "WEB~1.URL|portal.url", len(url_bytes), "", "", 0, 3),
+    ]
+    media_rows: list[tuple[str | int | None, ...]] = [
+        (1, 3, "", "#disk1.cab", "", ""),
+        (2, 5, "", "missing_ext.cab", "", ""),
+    ]
+    streams: list[tuple[str, bytes]] = [
+        (tname("_Columns"), table(pool, ["str", "i2", "str", "i2"], [tuple(c) for c in cols])),
+        (tname("Property"), table(pool, ["str", "str"], list(props))),
+        (tname("CustomAction"), table(pool, ["str", "i2", "str", "str", "i4"], ca_rows)),
+        (tname("File"), table(pool, ["str", "str", "str", "i4", "str", "str", "i2", "i2"], file_rows)),
+        (tname("Media"), table(pool, ["i2", "i4", "str", "str", "str", "str"], media_rows)),
+    ]
+    streams = pool.streams() + streams
+    ca_leaf = _make_ca_issued_cert("Synthetic Publisher", "Synthetic Root CA")
+    streams.extend([
+        ("\x05SummaryInformation", summary_stream("Synthetic Installer", "Author One")),
+        ("\x05DigitalSignature", authenticode_cms([INTER, ca_leaf], signer_index=1)),
+        (encode_msi_name("disk1.cab"), cab),
+        (encode_msi_name("Binary.DropScript"), b'url = "https://vbs.synthetic.test/stage?t=9"\r\n'),
+    ])
+
+    msi_path = tmp_path / "installer.msi"
+    msi_path.write_bytes(build_cfb(streams))
+
+    ctx = windows_loader.load_windows_sample(msi_path, AnalysisConfig(online=False), KIND_WINDOWS_MSI)
+    assert ctx.platform == "windows"
+    assert ctx.apk_validation_ok is True
+    assert len(ctx.certificates()) == 1
+
+    # Provenance source mapping for msi / lnk / url records.
+    for src in ("msi", "lnk", "url"):
+        ev_src, _ = _common.record_evidence_source(DexStringRecord("x", provenance={"source": src, "member": "m"}))
+        assert ev_src == "resource"
+
+    rep = pipeline.run(ctx, AnalysisConfig(online=False))
+    wp = rep.meta["windows_pe"]
+    assert wp["kind"] == KIND_WINDOWS_MSI
+    assert wp["primary_member"] == "AppExe"
+    assert wp["msi_is_signed"] is True
+    assert wp["msi_authenticode_status"] == "cms_envelope_unverified"
+    assert wp["pe_authenticode_status"] == "unsigned"
+    assert wp["is_signed"] is False
+    assert wp["msi"]["cab_compression_types"] == ["MSZIP"]
+    assert wp["msi"]["properties"]["ApiToken"] == "tok_synthetic_value_999"
+
+    # Outer CA-signed MSI yields 1 actionable SIGNING lead; unsigned inner PE must not borrow it.
+    sig_leads = [ld for ld in rep.leads if ld.category == LeadCategory.SIGNING]
+    assert len(sig_leads) == 1
+    assert sig_leads[0].value == hashlib.sha256(ca_leaf).hexdigest()
+    assert sig_leads[0].advice == ADVICE_INVESTIGATE
+    assert sig_leads[0].confidence == Confidence.MEDIUM
+    assert any(ref.location == "installer.msi#msi-authenticode" for ref in sig_leads[0].source_refs)
+
+    fids = _finding_ids(rep)
+    assert {"WIN-MSI-CUSTOM-ACTION-SCRIPT", "WIN-LNK-SUSPICIOUS-LAUNCH"} <= fids
+    assert "msi_external_cab_missing" in wp["coverage_gaps"]
+
+    eps = _endpoint_values(rep)
+    assert "192.0.2.99" not in eps
+    assert {
+        "https://inner.synthetic.test/beacon?k=1",
+        "https://update.synthetic.test/pkg?v=1",
+        "https://vbs.synthetic.test/stage?t=9",
+        "https://shortcut.synthetic.test/dl?a=1&b=2",
+    } <= eps
+
+    # Visibility marks native and resource partial due to external CAB missing gap.
+    assert visibility._native_visibility(rep.meta)[0] == visibility.VIS_PARTIAL  # pyright: ignore[reportPrivateUsage]
+    assert visibility._resource_visibility(rep.meta)[0] == visibility.VIS_PARTIAL  # pyright: ignore[reportPrivateUsage]
+
+    # Digest redacts secret MSI property and user paths; unredacted digest retains originals.
+    dig_red = build_digest({"meta": rep.meta, "findings": [], "endpoints": [], "leads": []}, redact=True)
+    d_msi = dig_red["windows_pe"]["msi"]
+    assert d_msi["properties"]["ApiToken"] == "[REDACTED]"
+    assert "tok_synthetic_value_999" not in str(dig_red)
+    assert "alice_dev" not in str(dig_red)
+    dig_raw = build_digest({"meta": rep.meta, "findings": [], "endpoints": [], "leads": []}, redact=False)
+    assert dig_raw["windows_pe"]["msi"]["properties"]["ApiToken"] == "tok_synthetic_value_999"
+
+    html = render_to_string(rep)
+    assert "MSI 签名" in html
+    assert "Synthetic Suite" in html
+    assert "快捷方式" in html
+
+
+def test_msi_self_issued_cert_stays_review(tmp_path: Path) -> None:
+    self_cert = make_cert("Self Synthetic", serial=0x112233)
+    raw = build_cfb([("\x05DigitalSignature", authenticode_cms([self_cert]))])
+    msi_path = tmp_path / "self.msi"
+    msi_path.write_bytes(raw)
+    ctx = windows_loader.load_windows_sample(msi_path, AnalysisConfig(online=False), KIND_WINDOWS_MSI)
+    rep = pipeline.run(ctx, AnalysisConfig(online=False))
+    sig_leads = [ld for ld in rep.leads if ld.category == LeadCategory.SIGNING]
+    assert len(sig_leads) == 1
+    assert sig_leads[0].advice == ADVICE_REVIEW
+    assert sig_leads[0].confidence == Confidence.LOW
+
+
+def test_portable_zip_sideload_shortcuts_asar_and_gaps(tmp_path: Path) -> None:
+    host_pe = _make_pe(
+        [("KERNEL32.dll", ["ExitProcess"]), ("helper.dll", ["Run"]), ("big.dll", ["Init"])],
+        signed_certs=[INTER, LEAF],
+        signer_index=1,
+    )
+    unsigned_dll = _make_pe([("KERNEL32.dll", ["Sleep"])], is_dll=True)
+    sys_dll = _make_pe([("KERNEL32.dll", ["Sleep"])], is_dll=True)
+    asar_bytes = valid_asar()
+    url_bytes = b"[InternetShortcut]\r\nURL=https://zip.synthetic.test/go?id=9\r\n"
+
+    zpath = tmp_path / "portable.zip"
+    with zipfile.ZipFile(zpath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("App/app.exe", host_pe)
+        zf.writestr("App/helper.dll", unsigned_dll)
+        zf.writestr("App/kernel32.dll", sys_dll)
+        zf.writestr("App/sub/helper.dll", unsigned_dll)
+        zf.writestr("App/resources/app.asar", asar_bytes)
+        zf.writestr("App/launch.lnk", build_lnk())
+        zf.writestr("App/web.url", url_bytes)
+        zf.writestr("../escape.txt", b"nope")
+        zf.writestr("App/secret.txt", b"ciphertext")
+
+    # Python's zipfile.writestr resets flag_bits; set the encrypted bit (0x1) in LFH & CDH directly.
+    zraw = bytearray(zpath.read_bytes())
+    target_name = b"App/secret.txt"
+    cd_pos = 0
+    while True:
+        cd_pos = zraw.find(b"PK\x01\x02", cd_pos)
+        assert cd_pos >= 0
+        nlen = struct.unpack_from("<H", zraw, cd_pos + 28)[0]
+        if zraw[cd_pos + 46 : cd_pos + 46 + nlen] == target_name:
+            struct.pack_into("<H", zraw, cd_pos + 8, struct.unpack_from("<H", zraw, cd_pos + 8)[0] | 0x1)
+            lfh_off = struct.unpack_from("<I", zraw, cd_pos + 42)[0]
+            struct.pack_into("<H", zraw, lfh_off + 6, struct.unpack_from("<H", zraw, lfh_off + 6)[0] | 0x1)
+            break
+        cd_pos += 4
+    zpath.write_bytes(bytes(zraw))
+
+    ctx = windows_loader.load_windows_sample(zpath, AnalysisConfig(online=False), KIND_WINDOWS_ZIP)
+    assert ctx.platform == "windows"
+    rep = pipeline.run(ctx, AnalysisConfig(online=False))
+    wp = rep.meta["windows_pe"]
+    assert wp["kind"] == KIND_WINDOWS_ZIP
+    assert wp["packager"] == "electron"
+    assert [d["dll"] for d in wp["sideload_candidates"]] == ["helper.dll"]
+    assert wp["zip_encrypted_count"] == 1
+    assert {"zip_encrypted_members", "zip_unsafe_members_excluded", "zip_members_excluded"} <= set(wp["coverage_gaps"])
+    assert {"WIN-DLL-SIDELOADING-PAIR", "WIN-LNK-SUSPICIOUS-LAUNCH"} <= _finding_ids(rep)
+
+    eps = _endpoint_values(rep)
+    assert {"https://electron-c2.synthetic.test/api", "https://zip.synthetic.test/go?id=9"} <= eps
+
+    assert visibility._native_visibility(rep.meta)[0] == visibility.VIS_PARTIAL  # pyright: ignore[reportPrivateUsage]
+    assert visibility._resource_visibility(rep.meta)[0] == visibility.VIS_PARTIAL  # pyright: ignore[reportPrivateUsage]
+
+    html = render_to_string(rep)
+    assert "伴生导入 DLL" in html
+    assert "加密成员" in html
+
+
+def test_windows_dir_sideload_and_lnk(tmp_path: Path) -> None:
+    app_dir = tmp_path / "bundle"
+    app_dir.mkdir()
+    host_pe = _make_pe([("proxy.dll", ["Init"])], signed_certs=[INTER, LEAF], signer_index=1)
+    bad_dll = _make_pe([("KERNEL32.dll", ["Sleep"])], is_dll=True)
+    (app_dir / "client.exe").write_bytes(host_pe)
+    (app_dir / "proxy.dll").write_bytes(bad_dll)
+    (app_dir / "run.lnk").write_bytes(build_lnk())
+    (app_dir / "go.url").write_bytes(b"[InternetShortcut]\nURL=https://dir.synthetic.test/x\n")
+
+    ctx = windows_loader.load_windows_sample(app_dir, AnalysisConfig(online=False), KIND_WINDOWS_DIR)
+    rep = pipeline.run(ctx, AnalysisConfig(online=False))
+    assert {"WIN-DLL-SIDELOADING-PAIR", "WIN-LNK-SUSPICIOUS-LAUNCH"} <= _finding_ids(rep)
+    sl_finding = next(f for f in rep.findings if f.id == "WIN-DLL-SIDELOADING-PAIR")
+    assert sl_finding.severity == Severity.HIGH
+    assert "https://dir.synthetic.test/x" in _endpoint_values(rep)
+
+
+def test_subdir_dll_not_flagged_as_sideload(tmp_path: Path) -> None:
+    zpath = tmp_path / "subdir.zip"
+    host_pe = _make_pe([("helper.dll", ["Run"])], signed_certs=[INTER, LEAF], signer_index=1)
+    bad_dll = _make_pe([("KERNEL32.dll", ["Sleep"])], is_dll=True)
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("app.exe", host_pe)
+        zf.writestr("nested/helper.dll", bad_dll)
+    ctx = windows_loader.load_windows_sample(zpath, AnalysisConfig(online=False), KIND_WINDOWS_ZIP)
+    rep = pipeline.run(ctx, AnalysisConfig(online=False))
+    assert "WIN-DLL-SIDELOADING-PAIR" not in _finding_ids(rep)
+
+
+def test_cms_unexamined_sibling_dll_never_flagged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host_pe = _make_pe([("big.dll", ["Run"])], signed_certs=[INTER, LEAF], signer_index=1)
+    signed_dll = _make_pe([("KERNEL32.dll", ["Sleep"])], signed_certs=[LEAF], is_dll=True)
+    zpath = tmp_path / "unex.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("app.exe", host_pe)
+        zf.writestr("big.dll", signed_dll)
+
+    # Lower CMS limit only when parsing the sibling DLL via analyzer-level direct check as well.
+    monkeypatch.setattr(pe_static, "MAX_CMS_BLOB_BYTES", 64)
+    dll_res = pe_static.parse_pe(signed_dll, extract_strings=False)
+    assert dll_res.authenticode_status == "cms_unexamined"
+
+    bundle = {
+        "platform": "windows",
+        "input_kind": KIND_WINDOWS_ZIP,
+        "primary_member": "app.exe",
+        "pe_ok": True,
+        "pe_is_signed": True,
+        "pe_authenticode_status": "cms_envelope_unverified",
+        "sideload_candidates": [
+            {
+                "member": "big.dll",
+                "dll": "big.dll",
+                "pe_ok": True,
+                "is_signed": None,
+                "authenticode_status": "cms_unexamined",
+                "sha256": hashlib.sha256(signed_dll).hexdigest(),
+            }
+        ],
+    }
+    import json
+
+    ctx = SnapshotContext(
+        package_name="app",
+        manifest_xml="",
+        platform="windows",
+        config=AnalysisConfig(online=False),
+        apk_path="",
+        extra_dex_paths=[],
+        jadx_cache_root=None,
+        jadx_baseline_index=None,
+        permissions=[],
+        components=ComponentSet(),
+        dex_strings=(),
+        records=(),
+        file_list=[],
+        native_libs=[],
+        certificates=[],
+        files={windows_loader.WINDOWS_BUNDLE_META_KEY: json.dumps(bundle).encode("utf-8")},
+        dex_available=False,
+    )
+    res = WindowsPeAnalyzer().analyze(ctx)
+    assert all(f.id != "WIN-DLL-SIDELOADING-PAIR" for f in res.findings)
+
+
+def test_cab_overlapping_slice_budget_and_shortcut_fixes() -> None:
+    payload = b"A" * 4096
+    files = [(f"f{i}.bin".encode(), 4096, 0, 0) for i in range(10)]
+    cab = build_cab([stored_folder(payload)], files)
+    res = mol.parse_cab(cab, max_total_bytes=8192)
+    assert "cab_extracted_budget_exhausted" in res.warnings
+    assert res.truncated is True
+    assert len(res.files) == 2
+
+    # GB18030 .url without BOM preserves Chinese path.
+    gb_url = "https://cn.synthetic.test/\u6d4b\u8bd5?q=1"
+    gb_raw = f"[InternetShortcut]\r\nURL={gb_url}\r\n".encode("gb18030")
+    assert mol.parse_url_shortcut(gb_raw) == {"URL": gb_url}
+
+    # LNK local base path without trailing backslash joins suffix cleanly.
+    flags = 0x02 | 0x80
+    hdr = bytearray(struct.pack("<I16sIIQQQIiIHHII", 0x4C,
+                                b"\x01\x14\x02\x00\x00\x00\x00\x00\xc0\x00\x00\x00\x00\x00\x00\x46",
+                                flags, 0x20, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0))
+    vol = struct.pack("<IIII", 0x11, 3, 1, 0x10) + b"\x00"
+    local = b"C:\\Tools\x00"
+    suffix = b"run.exe\x00"
+    info_hdr_size = 0x1C
+    vol_off = info_hdr_size
+    local_off = vol_off + len(vol)
+    suffix_off = local_off + len(local)
+    info = struct.pack("<7I", info_hdr_size + len(vol) + len(local) + len(suffix),
+                       info_hdr_size, 0x01, vol_off, local_off, 0, suffix_off) + vol + local + suffix
+    lnk = mol.parse_lnk(bytes(hdr) + info)
+    assert lnk.ok is True
+    assert lnk.target_path == "C:\\Tools\\run.exe"

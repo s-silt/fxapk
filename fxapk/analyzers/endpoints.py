@@ -683,6 +683,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
                             allow_bare_ip = False
                         elif vkey in {"originalfilename", "internalname"}:
                             allow_bare_domain = False
+                    elif isinstance(prov, dict) and prov.get("source") == "msi" and prov.get("kind") == "msi_property":
+                        pkey = str(prov.get("property_key") or "").strip().replace(" ", "").replace("_", "").replace("-", "").lower()
+                        if pkey.endswith("version") or pkey in {
+                            "productversion", "fileversion", "installerversion", "versionnt", "versionnt64",
+                        }:
+                            allow_bare_ip = False
                     elif isinstance(prov, dict) and prov.get("source") in {"pe", "dotnet", "pyinstaller"}:
                         oid_m = re.match(r"^(\s*)(\d+(?:\.\d+){3})(?=\s*=|\s*$)", s)
                         if oid_m and oid_m.group(2).startswith(infra._OID_ARC_PREFIXES):
@@ -691,7 +697,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         record,
                         fallback_platform=str(getattr(ctx, "platform", "android") or "android").strip().lower(),
                     )
-                    if (is_plist or is_binary_literal) and isinstance(prov, dict):
+                    is_url_shortcut = (
+                        isinstance(prov, dict)
+                        and prov.get("source") == "url"
+                        and prov.get("field") == "URL"
+                    )
+                    if (is_plist or is_binary_literal or is_url_shortcut) and isinstance(prov, dict):
                         s_strip = s.strip()
                         s_low = s_strip.lower()
                         is_profile_url_leaf = (

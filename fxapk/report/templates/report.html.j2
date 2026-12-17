@@ -878,7 +878,19 @@
       {% if win_info.get("pdb_paths") is sequence and win_info.get("pdb_paths") is not string and win_info.get("pdb_paths") %}<div class="k">PDB 路径</div><div class="mono">{{ win_info.get("pdb_paths") | join(" ; ") }}</div>{% endif %}
       {% if win_info.get("version_info") is mapping and win_info.get("version_info").get("CompanyName") %}<div class="k">声明厂商</div><div>{{ win_info.get("version_info").get("CompanyName") }}</div>{% endif %}
       {% if win_info.get("version_info") is mapping and win_info.get("version_info").get("OriginalFilename") %}<div class="k">原始文件名</div><div class="mono">{{ win_info.get("version_info").get("OriginalFilename") }}</div>{% endif %}
+      {% set msi_info = win_info.get("msi") %}
+      {% if msi_info is mapping %}
+      <div class="k">MSI 签名</div><div class="mono">{{ msi_info.get("authenticode_status") or "unsigned" }}（CFB v{{ msi_info.get("cfb_version") or 0 }}）</div>
+      {% if msi_info.get("properties") is mapping and msi_info.get("properties").get("ProductName") %}<div class="k">MSI 产品名</div><div>{{ msi_info.get("properties").get("ProductName") }}{% if msi_info.get("properties").get("ProductVersion") %} {{ msi_info.get("properties").get("ProductVersion") }}{% endif %}</div>{% endif %}
+      {% if msi_info.get("properties") is mapping and msi_info.get("properties").get("Manufacturer") %}<div class="k">MSI 厂商</div><div>{{ msi_info.get("properties").get("Manufacturer") }}</div>{% endif %}
+      <div class="k">MSI CAB / 动作</div><div class="mono">{{ msi_info.get("cab_file_count", 0) }} 个 CAB 文件{% if msi_info.get("cab_compression_types") is sequence and msi_info.get("cab_compression_types") is not string and msi_info.get("cab_compression_types") %}（{{ msi_info.get("cab_compression_types") | join("/") }}）{% endif %} · {{ msi_info.get("custom_action_count", 0) }} 条 CustomAction</div>
+      {% endif %}
+      {% if win_info.get("sideload_candidates") is sequence and win_info.get("sideload_candidates") is not string and win_info.get("sideload_candidates") %}<div class="k">伴生导入 DLL</div><div class="mono">{{ win_info.get("sideload_candidates") | length }} 个（{% for d in win_info.get("sideload_candidates")[:8] %}{{ d.get("dll") }}:{{ d.get("authenticode_status") }}{% if not loop.last %}, {% endif %}{% endfor %}）</div>{% endif %}
+      {% if (win_info.get("lnk_files") is sequence and win_info.get("lnk_files") is not string and win_info.get("lnk_files")) or (win_info.get("url_shortcuts") is sequence and win_info.get("url_shortcuts") is not string and win_info.get("url_shortcuts")) %}<div class="k">快捷方式</div><div class="mono">.lnk {{ (win_info.get("lnk_files") or []) | length }} · .url {{ (win_info.get("url_shortcuts") or []) | length }}</div>{% endif %}
     </div>
+    {% if win_info.get("zip_encrypted_count") %}
+    <div class="harden-warn">⚠ 便携 ZIP 含 {{ win_info.get("zip_encrypted_count") }} 个加密成员，静态分析无法读取其明文内容。</div>
+    {% endif %}
     {% if win_info.get("is_packed") %}
     <div class="harden-warn">⚠ 主 PE 命中加壳或高熵可执行节区，静态字符串与导入表可能不完整。</div>
     {% endif %}

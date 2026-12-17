@@ -10,7 +10,7 @@
 
 | 想干什么 | 命令 |
 |---|---|
-| 分析一个 APK（**默认联网**查归属） | `fxapk analyze app.apk --out out`；不联网加 `--offline`；深度富化可用 `--deep-enrich/--no-deep-enrich`（缺省在 `--mode authorized-active` 或配置显式深度富化 Key 时自动按两阶段辖区门控开启）；常规被动静态分析含 JSON 输出时，含默认在线与 `--offline` 且不新增联网，默认以独占不覆盖方式同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿，仅落盘绝不发送；加 `--no-companion` 关闭默认伴生产物并恢复传统单报告覆盖语义；`--with-offline-artifacts` 仍可用且与 `--no-companion` 互斥 |
+| 分析一个样本（APK / IPA / EXE / MSI / ZIP；**默认联网**查归属） | `fxapk analyze app.apk --out out`（支持 Android APK/XAPK/APKS、iOS `.ipa`/`.app`/Mach-O/描述文件、Windows `.exe`/`.dll`/`.msi`/便携 `.zip`/目录；非 Android 样本零 `adb` 探测，不支持 `--dynamic`/`--extra-dex`）；不联网加 `--offline`；深度富化可用 `--deep-enrich/--no-deep-enrich`（缺省在 `--mode authorized-active` 或配置显式深度富化 Key 时自动按两阶段辖区门控开启）；常规被动静态分析含 JSON 输出时，含默认在线与 `--offline` 且不新增联网，默认以独占不覆盖方式同目录产出 `digest.json`、`provider-plan.json` 与合格 `letters/` 草稿，仅落盘绝不发送；加 `--no-companion` 关闭默认伴生产物并恢复传统单报告覆盖语义；`--with-offline-artifacts` 仍可用且与 `--no-companion` 互斥 |
 | 授权联网留存 HTTP 跳转与响应（不执行 JS；可加 `--follow-cross-host` 允许跨主机跳转且逐跳 SSRF 校验） | `fxapk capture-web https://example.invalid/start --authorized --out private/capture.har` |
 | 分析存下来的 HTML/JS/HAR（**默认被动归属富化**，不抓样本 URL） | `fxapk analyze-web <目录> --out out`；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，不联网加 `--offline` |
 | 接入已保存的 fxfetch 任务包（离线） | `fxapk intake-fetch <ZIP> --fxfetch <可信本机CLI> --out <新目录>`；可加 `--review-manifest <清单>` |
@@ -362,6 +362,14 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 `attach` 要求报告 `meta.sample_sha256` 与证据包绑定的 APK 哈希一致，输出必须是新目录；原报告字节原样保留为 `source-report.json`，不重算 lead 分级与闭环。流水线阶段还会为 Flutter 静态提取出的 URL 同步派生去重后的伴生 `domain`/`ip` 端点（`derived-native` 非直接证据），使纯 Flutter APK 在 `report.leads` / `digest.leads` 中生成 `review` 档线索且不触发自动联网富化。缓存与清单哈希只证明字节一致，不证明内容真实。查询与证据包未脱敏。配置、缓存键与支持范围见 [plugins/fxapk-flutter/README.md](plugins/fxapk-flutter/README.md)。
 
 **只看字符串覆盖**：`fxapk flutter unicode-coverage libapp.so` 只读 Windows 本地固定磁盘上的单个文件，无需 Docker 或 Blutter。仅支持[已验证的 Dart 3.10.9 快照布局](plugins/fxapk-flutter/README.md#raw-unicode-coverage-index-5)（Android ARM64，压缩指针）。`partial`（退出 0）只返回状态、原因和三项计数：isolate 中的 canonical 字符串、UTF-16LE 对象、含基本汉字的对象；不输出原文或偏移，不代表业务覆盖率。单文件检查返回 `unavailable` 时退出 1，不返回计数；参数数量错误退出 2。
+
+## 跨平台静态分析（iOS / Windows）
+
+`fxapk analyze <路径> --offline --out out` 按单文件描述符与魔数自动识别并路由以下非 Android 形态（纯标准库有界静态解析，不执行样本，零 `adb` 探测，拒绝符号链接/重解析点，`--dynamic` 与 `--extra-dex` 退出码 2）：
+
+- **iOS**：`.ipa`、`.app` 目录、Mach-O（含 Fat 通用二进制）、`.mobileprovision` / `.mobileconfig` 描述文件；输出 `meta.ios_bundle`、证书、URL Scheme / Associated Domains 与跨端候选。
+- **Windows**：`.exe`/`.dll`（PE32/PE32+/.NET/Go/Rust/Electron ASAR/PyInstaller）、解包目录、`.msi`（MS-CFB v3/v4、MSI 表、CAB `NONE`/`MSZIP`、`\x05DigitalSignature`）与便携 `.zip`（含 `.lnk`/`.url` 快捷方式及同目录伴生非系统导入 DLL 侧载检测）；输出 `meta.windows_pe`、`WIN-DLL-SIDELOADING-PAIR`、`WIN-MSI-CUSTOM-ACTION-SCRIPT`、`WIN-LNK-SUSPICIOUS-LAUNCH` 等发现与 Authenticode `SIGNING` 线索（诚实标注 `cms_envelope_unverified`，正式发函前须用 `Get-AuthenticodeSignature` 或 `osslsigncode` 复核）。
+- 本地 `report.json`、HTML、CSV 与 `letters` 保留全部提取原值；默认有限脱敏仅适用于 `digest`（`--redact`）与只读 `fxapk-mcp`。
 
 ## 可选 Hermes 与本地 MCP 插件
 

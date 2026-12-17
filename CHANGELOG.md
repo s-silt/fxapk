@@ -3,6 +3,24 @@
 记录 fxapk 的主要变更，版本遵循语义化版本规范。影响自动化、CI 或 agent 调用方的行为变更会明确说明。
 新增版本条目默认使用中文；命令、版本号、字段及接口标识符保持原样。历史版本记录保留发布时的语言与内容。
 
+## 2.8.0
+
+### 跨平台样本接入与统一隔离架构
+- 扩展统一入口 `fxapk analyze <路径>` 的样本识别与调度（`fxapk/core/sample_intake.py`、`sample_loader.py`），在保持 Android APK/XAPK/APKS 原有路径不变的前提下，按单文件描述符与魔数检测支持 iOS 与 Windows 静态样本，所有非 Android 样本零 `adb` 探测，且显式拒绝 `--dynamic` 与 `--extra-dex`（退出码 2）（#411）。
+
+### iOS 静态分析（`.ipa` / `.app` / Mach-O / 描述文件）
+- 新增纯标准库 Mach-O（含 Fat 通用二进制）、CMS/PKCS#7 描述文件（`.mobileprovision` / `.mobileconfig`）、`Info.plist` 与 `.ipa`/`.app` 有界静态解析器与 `ios_bundle` 分析器；覆盖签名/Team ID/CDHash/FairPlay 加密标记、URL Scheme、Associated Domains、可疑动态库与跨端资源（含 Flutter/Hermes/UniApp 候选），完整保留本地取证原值与覆盖缺口（#412）。
+
+### Windows PE / 打包器静态分析与 Authenticode 诚实投影
+- 新增纯标准库 Windows PE32/PE32+、.NET 元数据、Go/Rust 工具链、Electron `app.asar` 与 PyInstaller 覆盖层静态解析器（`pe_static.py`、`asar_pyinstaller.py`、`windows_loader.py`）及 `windows_pe` 分析器；覆盖 `WIN-PDB-BUILD-PATH`、`WIN-PACKED-BINARY`、链接导入表行为组合（注入/凭据/驻留）、UAC 提权、`WIN-FILENAME-MASQUERADE`、`WIN-UNSIGNED-VENDOR-SPOOF`（区分外部 Catalog 签名的系统组件为 `WIN-UNSIGNED-CATALOG-UNVERIFIED`），并将结构有效的 CA 签发 Authenticode 叶子证书映射为 `SIGNING` 调证线索（诚实标注 `cms_envelope_unverified` 且附前置核验提示），同步接入 `ctx.certificates()`、`digest` 脱敏投影与 HTML 报告（#413）。
+
+### Windows `.msi`（OLE2/CAB）、便携 `.zip`、快捷方式与 DLL 侧载检测
+- 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
+- 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口。
+
+### 发行与打包清单（预演准备）
+- 核心版本预演升级为 `2.8.0`，7 个可选插件维持各自独立版本；发行清单固定为 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 面向 PyPI 分发。本次版本准备仅作本地离线预演（`no_tag=true, publish=false`），未创建 Git 标签且未执行远端发布。
+
 ## 2.7.0
 
 ### Frida 17 全栈兼容与 Android 16 KB 页/ELF 对齐

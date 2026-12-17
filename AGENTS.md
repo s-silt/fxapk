@@ -1,6 +1,6 @@
 # AGENTS.md — fxapk 操作指南（给 AI agent）
 
-fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采集、被动基础设施归属，产出**仍需过证据门的线索（leads）**。本文件只讲怎么跑；项目背景见 `README.md`，命令细节见 `USAGE.md`。
+fxapk 是跨平台调证取证分析 CLI（支持 Android APK/XAPK/APKS、iOS `.ipa`/`.app`/Mach-O/描述文件、Windows `.exe`/`.dll`/`.msi`/便携 `.zip`/目录静态分析，以及 Android 授权动态采集）：按能力门控做证据采集与被动基础设施归属，产出**仍需过证据门的线索（leads）**。本文件只讲怎么跑；项目背景见 `README.md`，命令细节见 `USAGE.md`。
 
 - 案件分析由一个 agent 在本次授权范围内独立完成并自检；资料要么在仓库内、要么由用户提供，不依赖隐含的仓库外资料。
 - 不打包 exe/GUI。密钥放项目根 `.env`（已 gitignore）。输出面向 agent：调证信息进 `evidence_to_obtain` / `notes` / `report.meta`，`digest` 压成低 token 摘要。
@@ -50,7 +50,7 @@ fxapk 是 APK 调证取证分析 CLI：按能力门控做静态/动态证据采�
 
 | 用户想要 | 执行 |
 |---|---|
-| 分析一个 APK | `fxapk analyze <apk> --out out`（默认联网，不联网加 `--offline`；深度富化支持 `--deep-enrich/--no-deep-enrich`，未显式指定时在 `--mode authorized-active` 或配置显式深度富化 Key 时自动按两阶段辖区门控开启；常规被动静态含 JSON 默认独占写出伴生 `digest.json`/`provider-plan.json`/合格 `letters/`，加 `--no-companion` 关）→ `fxapk digest out/<名>.json` |
+| 分析一个样本（APK / IPA / EXE / MSI / ZIP） | `fxapk analyze <路径> --out out`（自动按单描述符魔数识别 Android/iOS/Windows 形态；非 Android 样本零 `adb` 探测，且不支持 `--dynamic`/`--extra-dex`（退出码 2）；默认联网，不联网加 `--offline`；深度富化支持 `--deep-enrich/--no-deep-enrich`，未显式指定时在 `--mode authorized-active` 或配置显式深度富化 Key 时自动按两阶段辖区门控开启；常规被动静态含 JSON 默认独占写出伴生 `digest.json`/`provider-plan.json`/合格 `letters/`，加 `--no-companion` 关）→ `fxapk digest out/<名>.json` |
 | 一把梭 | `fxapk auto <apk> --fix --strict-case`（专用测试机已授权；同样支持 `--deep-enrich/--no-deep-enrich`） |
 | 已有报告补富化 + 五层闭环 | `fxapk case close <report.json>`（partial=5、failed=6） |
 | 已落盘网页证据 | `fxapk analyze-web <目录> --out out`（默认被动归属富化，不抓 URL/不直连目标；支持 `--enrich all\|attribution-only\|offline` 与 `--deep-enrich/--no-deep-enrich`，`--offline` 显式离线） |
