@@ -125,7 +125,7 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
         "main_dex_visibility", "dex_decode_visibility", "parser_execution",
     ),
     "java": ("analyzer_receipts", "jadx_receipt", "jadx_scan_truncated", "jadx_status"),
-    "native": ("native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis", "ios_bundle"),
+    "native": ("native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis", "ios_bundle", "windows_pe"),
     "resource": (
         "uni_encrypted", "crypto_recipe", "resource_files_scanned",
         "resource_files_read_failed", "resource_listing_failed",
@@ -975,6 +975,52 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
                     })
                 else:
                     entries.append({"status": VIS_COMPLETE, "reason": None})
+
+    win_info = meta.get("windows_pe")
+    if isinstance(win_info, dict):
+        win_gaps = {g for g in (win_info.get("coverage_gaps") or []) if isinstance(g, str)}
+        win_partial_keys = (
+            "pe_parse_incomplete",
+            "pe_no_mapped_segments",
+            "pe_string_budget_reached",
+            "pe_section_scan_budget_reached",
+            "pe_overlong_strings_skipped",
+            "pe_unrecognized_overlay",
+            "pyinstaller_truncated",
+            "pyinstaller_parse_failed",
+            "pyinstaller_entries_skipped",
+            "asar_parse_failed",
+            "asar_too_large",
+            "asar_truncated",
+            "secondary_pe_uninspected",
+            "archived_native_uninspected",
+            "directory_native_members_excluded",
+            "directory_enumeration_incomplete",
+            "bundle_omitted:pe",
+            "bundle_omitted:pe.imports",
+            "bundle_omitted:pe.exports",
+            "bundle_json_cap",
+        )
+        matched_win_gaps = sorted(k for k in win_partial_keys if k in win_gaps)
+        if win_info.get("is_packed") is True or "pe_packed_or_high_entropy" in win_gaps:
+            entries.append({
+                "status": VIS_OPAQUE,
+                "reason": "Windows PE 命中加壳或高熵可执行节区，静态字符串与导入表可能不可读",
+            })
+        elif matched_win_gaps:
+            entries.append({
+                "status": VIS_PARTIAL,
+                "reason": "Windows PE 静态扫描覆盖不完整：" + "、".join(matched_win_gaps),
+            })
+        else:
+            msc = win_info.get("mapped_section_count")
+            if type(msc) is int and msc > 0 and win_info.get("arch"):
+                entries.append({"status": VIS_COMPLETE, "reason": None})
+            elif type(msc) is int and msc == 0:
+                entries.append({
+                    "status": VIS_PARTIAL,
+                    "reason": "Windows PE 未包含任何文件映射节区（mapped_section_count=0），无可扫描内容",
+                })
 
     obf = meta.get("native_obfuscation")
     if isinstance(obf, list):

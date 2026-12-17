@@ -444,9 +444,20 @@ class JsBundleAnalyzer(BaseAnalyzer):
             raw = self._read_bytes(ctx, path)
             if raw is None or raw[:8] in hbc_magics:
                 continue
-            text = bytes(raw).decode("utf-8", errors="ignore")
-            if not text:
-                continue
+            raw_b = bytes(raw)
+            if platform == "windows":
+                text = self._decode_windows_strict(raw_b, path)
+                if not text:
+                    continue
+                low_js = path.lower()
+                if low_js.endswith((".json", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html", ".htm")):
+                    from fxapk.analyzers._common import mask_windows_version_text
+
+                    text = mask_windows_version_text(text, kind=("json" if low_js.endswith(".json") else "js"))
+            else:
+                text = raw_b.decode("utf-8", errors="ignore")
+                if not text:
+                    continue
             scanned += 1
             self._scan_file_chunked(
                 text, path, collector, secret_hits, rules,
@@ -565,6 +576,8 @@ class JsBundleAnalyzer(BaseAnalyzer):
             return low.endswith((".js", ".html", ".htm", ".json"))
         if platform == "ios" and low.endswith(".jsbundle"):
             return True
+        if platform == "windows":
+            return low.endswith((".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".html", ".htm", ".json"))
         # assets/ 或 www/ 路径下的 JS/HTML/JSON。
         in_scope = low.startswith("assets/") or "/www/" in low
         if not in_scope:
@@ -990,6 +1003,15 @@ class JsBundleAnalyzer(BaseAnalyzer):
     # ------------------------------------------------------------------
     # IO 辅助
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _decode_windows_strict(raw: bytes, path: str) -> str | None:
+        from fxapk.analyzers._common import decode_windows_text_strict
+
+        text = decode_windows_text_strict(raw)
+        if text is None and raw:
+            logger.debug("[%s] Windows 文本解码失败，跳过避免丢字节串：%s", JsBundleAnalyzer.name, path)
+        return text
 
     def _read_text(self, ctx: "AnalysisContext", path: str) -> str | None:
         """read_file + utf-8 容错解码（**不截断**）；失败 / 空返回 None，记日志不抛。

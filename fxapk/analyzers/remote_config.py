@@ -464,7 +464,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 if "://" in s:
                     if (
                         isinstance(record.provenance, dict)
-                        and record.provenance.get("source") in {"plist", "macho"}
+                        and record.provenance.get("source") in {"plist", "macho", "pe", "dotnet", "pyinstaller"}
                         and is_single_structured_url_candidate(s)
                     ):
                         s_strip = s.strip()
@@ -664,8 +664,17 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
                 total_bytes += len(raw_bytes)
                 continue
             total_bytes += len(raw_bytes)
+            if str(getattr(ctx, "platform", "") or "").strip().lower() == "windows":
+                from fxapk.analyzers._common import decode_windows_text_strict
+
+                decoded_win = decode_windows_text_strict(raw_bytes)
+                if decoded_win is None:
+                    cov.read_failed += 1
+                    continue
+                text = decoded_win
+            else:
+                text = raw_bytes.decode("utf-8", errors="replace")
             examined_any = True
-            text = raw_bytes.decode("utf-8", errors="replace")
             self._scan_text_block(
                 text,
                 ev_source=source,

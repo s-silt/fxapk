@@ -63,6 +63,8 @@ _ADVICE_RANK = {"建议调证": 0, "待核": 1, "无需调证": 2}
 _CONF_RANK = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2}
 _UI_OBSERVATION_STATUSES = frozenset({"complete", "partial", "failed", "unavailable", "skipped", "unknown"})
+_WIN_USER_PATH_RE = re.compile(r"(?i)([a-z]:[\\/]+users[\\/]+|/(?:home|users)/)([^\\/]+)([\\/]+|$)")
+_HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
 def _dedup_strs(items: list[str]) -> list[str]:
@@ -1014,7 +1016,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
 
     raw_package = meta.get("package_name") or report.get("package_name")
     if redact and isinstance(raw_package, str):
-        raw_package = scrub_urls(scrub_pii(raw_package)[0])[0]
+        raw_package = scrub_urls(scrub_pii(_WIN_USER_PATH_RE.sub(r"\1[REDACTED]\3", raw_package))[0])[0]
 
     digest: dict[str, Any] = {
         "package": raw_package,
@@ -1184,6 +1186,61 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
             if "mobileprovision" in ios_raw:
                 ios_view["mobileprovision"] = ios_raw["mobileprovision"]
         digest["ios_bundle"] = ios_view
+    win_raw = meta.get("windows_pe")
+    if isinstance(win_raw, dict) and win_raw:
+        win_view: dict[str, Any] = {}
+
+        def _scrub_win_text(text: str, limit: int, *, scrub_user_path: bool = True) -> str:
+            if not redact:
+                return text[:limit]
+            cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED]\3", text) if scrub_user_path else text
+            return scrub_urls(scrub_pii(cleaned)[0])[0][:limit]
+
+        for key in (
+            "kind", "primary_member", "arch", "subsystem_name", "imphash",
+            "authenticode_status", "dotnet_runtime_version", "dotnet_mvid",
+            "go_version", "packager", "requested_execution_level",
+        ):
+            val = win_raw.get(key)
+            if isinstance(val, str):
+                if key == "imphash" and len(val) == 32 and _HEX_FP_RE.match(val):
+                    win_view[key] = val.lower()
+                else:
+                    win_view[key] = _scrub_win_text(val, 512)
+        for key in ("is_64", "is_dll", "is_signed", "is_packed", "is_dotnet", "is_go", "is_rust", "ui_access"):
+            val = win_raw.get(key)
+            if isinstance(val, bool):
+                win_view[key] = val
+        for key in (
+            "timestamp", "overlay_offset", "overlay_size", "mapped_section_count",
+            "section_count", "import_dll_count", "import_count", "export_count", "secondary_pe_count",
+        ):
+            val = win_raw.get(key)
+            if type(val) is int and val >= 0:
+                win_view[key] = val
+        for key in ("pdb_paths", "pdb_guids", "suspicious_imports", "signer_subjects", "signer_sha256s", "coverage_gaps"):
+            val = win_raw.get(key)
+            if isinstance(val, list):
+                win_view[key] = [
+                    item.lower()
+                    if (key == "signer_sha256s" and len(item) == 64 and _HEX_FP_RE.match(item))
+                    else _scrub_win_text(item, 256)
+                    for item in val[:64]
+                    if isinstance(item, str)
+                ]
+        vi_raw = win_raw.get("version_info")
+        if isinstance(vi_raw, dict):
+            vi_out: dict[str, str] = {}
+            for k, v in list(vi_raw.items())[:32]:
+                if isinstance(k, str) and isinstance(v, str):
+                    if not redact:
+                        vi_out.setdefault(k[:64], v[:256])
+                    elif is_secret_config_value(k, v):
+                        vi_out.setdefault(_scrub_win_text(k, 64), "[REDACTED]")
+                    else:
+                        vi_out.setdefault(_scrub_win_text(k, 64), _scrub_win_text(v, 256))
+            win_view["version_info"] = vi_out
+        digest["windows_pe"] = win_view
     if native_handoff:
         digest["native_recovery"] = native_handoff
     if "web_observations" in meta:

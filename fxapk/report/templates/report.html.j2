@@ -862,6 +862,28 @@
     {% endif %}
     {% endif %}
 
+    {% set win_info = meta.get("windows_pe") %}
+    {% if win_info is mapping %}
+    <h3>Windows 样本与 PE 结构</h3>
+    <div class="kv">
+      <div class="k">样本形态</div><div class="mono">{{ win_info.get("kind") or "windows" }}</div>
+      {% if win_info.get("primary_member") %}<div class="k">主目标</div><div class="mono">{{ win_info.get("primary_member") }}</div>{% endif %}
+      {% if win_info.get("arch") %}<div class="k">架构</div><div class="mono">{{ win_info.get("arch") }}{% if win_info.get("is_dll") %} (DLL){% endif %}</div>{% endif %}
+      {% if win_info.get("subsystem_name") %}<div class="k">子系统</div><div class="mono">{{ win_info.get("subsystem_name") }}</div>{% endif %}
+      {% if win_info.get("packager") %}<div class="k">打包框架</div><div class="mono">{{ win_info.get("packager") }}</div>{% endif %}
+      {% if win_info.get("is_dotnet") %}<div class="k">运行时</div><div class="mono">.NET{% if win_info.get("dotnet_runtime_version") %} {{ win_info.get("dotnet_runtime_version") }}{% endif %}</div>{% elif win_info.get("is_go") %}<div class="k">运行时</div><div class="mono">Go{% if win_info.get("go_version") %} {{ win_info.get("go_version") }}{% endif %}</div>{% elif win_info.get("is_rust") %}<div class="k">运行时</div><div class="mono">Rust</div>{% endif %}
+      {% if win_info.get("authenticode_status") %}<div class="k">Authenticode</div><div class="mono">{{ win_info.get("authenticode_status") }}{% if win_info.get("signer_subjects") is sequence and win_info.get("signer_subjects") is not string and win_info.get("signer_subjects") %} · {{ win_info.get("signer_subjects")[0] }}{% endif %}</div>{% endif %}
+      {% if win_info.get("requested_execution_level") %}<div class="k">UAC 权限</div><div class="mono">{{ win_info.get("requested_execution_level") }}</div>{% endif %}
+      {% if win_info.get("imphash") %}<div class="k">ImpHash</div><div class="mono">{{ win_info.get("imphash") }}</div>{% endif %}
+      {% if win_info.get("pdb_paths") is sequence and win_info.get("pdb_paths") is not string and win_info.get("pdb_paths") %}<div class="k">PDB 路径</div><div class="mono">{{ win_info.get("pdb_paths") | join(" ; ") }}</div>{% endif %}
+      {% if win_info.get("version_info") is mapping and win_info.get("version_info").get("CompanyName") %}<div class="k">声明厂商</div><div>{{ win_info.get("version_info").get("CompanyName") }}</div>{% endif %}
+      {% if win_info.get("version_info") is mapping and win_info.get("version_info").get("OriginalFilename") %}<div class="k">原始文件名</div><div class="mono">{{ win_info.get("version_info").get("OriginalFilename") }}</div>{% endif %}
+    </div>
+    {% if win_info.get("is_packed") %}
+    <div class="harden-warn">⚠ 主 PE 命中加壳或高熵可执行节区，静态字符串与导入表可能不完整。</div>
+    {% endif %}
+    {% endif %}
+
     {% set flutter = meta.get("flutter_analysis") %}
     {% if flutter is mapping %}
     <div class="harden-ok" style="background:#eff6ff;color:#1e40af;border-color:#bfdbfe">

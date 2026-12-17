@@ -85,7 +85,8 @@ class CertificateAnalyzer(BaseAnalyzer):
             return result
 
         result.meta["cert_count"] = len(certs)
-        is_android = normalize_platform(getattr(ctx, "platform", "android")) == "android"
+        platform = normalize_platform(getattr(ctx, "platform", "android"))
+        is_android = platform == "android"
         schemes_union: set[str] = set()
         cert_dicts: list[dict] = []
 
@@ -96,6 +97,7 @@ class CertificateAnalyzer(BaseAnalyzer):
                     idx,
                     result,
                     is_android=is_android,
+                    emit_signing_lead=(platform != "windows"),
                     debug_issuers=debug_issuers,
                     debug_subjects=debug_subjects,
                     suspicious_subjects=suspicious_subjects,
@@ -134,6 +136,7 @@ class CertificateAnalyzer(BaseAnalyzer):
         result: AnalyzerResult,
         *,
         is_android: bool = True,
+        emit_signing_lead: bool = True,
         debug_issuers: list[str],
         debug_subjects: list[str],
         suspicious_subjects: list[str],
@@ -163,7 +166,8 @@ class CertificateAnalyzer(BaseAnalyzer):
             source_refs=[cert_ev],
             notes=self._lead_notes(cert, issuer, subject),
         )
-        result.leads.append(lead)
+        if emit_signing_lead:
+            result.leads.append(lead)
 
         # Android keystore 启发式规则（debug keystore / 占位 DN / 25 年有效期假设）仅适用于 Android，
         # 避免把 Apple WWDR / DigiCert 等正规 iOS / Windows CA 签发证书误判为可疑或短有效期。
