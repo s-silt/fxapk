@@ -487,7 +487,12 @@ def _has_parent_component(relative_path: str) -> bool:
     return ".." in relative_path.replace("\\", "/").split("/")
 
 
-def verify_case_package(manifest_path: str | Path) -> dict[str, object]:
+def verify_case_package(
+    manifest_path: str | Path,
+    *,
+    rea_cache: dict[str, bool] | None = None,
+    rea_budget: ReaIntakeBudget | None = None,
+) -> dict[str, object]:
     """校验 manifest 自身 package_id、路径边界和全部附件字节哈希；绝不把 READY 当完整性。"""
     manifest = Path(manifest_path)
     issues: list[str] = []
@@ -544,7 +549,12 @@ def verify_case_package(manifest_path: str | Path) -> dict[str, object]:
     report_count = 0
     report_artifact: Path | None = None
     seen_artifact_paths: set[Path] = set()
-    recognition_budget = ReaIntakeBudget(rea_intake.INTAKE_READ_BUDGET_BYTES)
+    recognition_budget = (
+        rea_budget
+        if rea_budget is not None
+        else ReaIntakeBudget(rea_intake.INTAKE_READ_BUDGET_BYTES)
+    )
+    recognition_cache = rea_cache if rea_cache is not None else {}
     for index, item in enumerate(artifacts):
         if not isinstance(item, Mapping):
             issues.append(f"artifact[{index}] is not an object")
@@ -600,6 +610,7 @@ def verify_case_package(manifest_path: str | Path) -> dict[str, object]:
                     refuse_unverified_rea_direct_intake(
                         manifest.parent / rel,
                         root=manifest.parent,
+                        cache=recognition_cache,
                         budget=recognition_budget,
                     )
                 except ReaDirectIntakeError as exc:

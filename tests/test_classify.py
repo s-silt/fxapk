@@ -281,6 +281,7 @@ def test_classify_attributes_each_hit_to_actual_contributing_source() -> None:
     assert has_case_evidence(lead_a.source_refs) is False
     assert lead_a.source_refs
     assert {ref.source for ref in lead_a.source_refs} == {"derived-native"}
+    assert all(ref.scope is EvidenceScope.BATCH_REFERENCE for ref in lead_a.source_refs)
 
     # Case B: direct evidence already passes threshold (>= 3.0), while an extra hit comes ONLY
     # from derived-hermes -> direct hits keep analysis-derived, extra hit stays derived-hermes.
@@ -303,6 +304,7 @@ def test_classify_attributes_each_hit_to_actual_contributing_source() -> None:
     by_snippet = {ref.snippet: ref for ref in lead_b.source_refs}
     hermes_ref = next(ref for snippet, ref in by_snippet.items() if "/loan" in snippet)
     assert hermes_ref.source == "derived-hermes"
+    assert hermes_ref.scope is EvidenceScope.BATCH_REFERENCE
     direct_refs = [ref for snippet, ref in by_snippet.items() if "/loan" not in snippet]
     assert direct_refs and all(
         ref.source == "analysis-derived" and ref.scope is EvidenceScope.CASE_EVIDENCE
@@ -330,6 +332,7 @@ def test_classify_attributes_each_hit_to_actual_contributing_source() -> None:
     assert DOWNGRADE_EVIDENCE_SCOPE in lead_c.downgrades
     assert has_case_evidence(lead_c.source_refs) is False
     assert any(ref.source == "derived-hermes" for ref in lead_c.source_refs)
+    assert all(ref.scope is EvidenceScope.BATCH_REFERENCE for ref in lead_c.source_refs)
     assert any(
         ref.source == "analysis-derived" and ref.scope is EvidenceScope.BATCH_REFERENCE
         for ref in lead_c.source_refs
@@ -739,3 +742,68 @@ def test_classify_app_is_idempotent_no_self_reinforcement_and_repack_guard_absta
     assert cal["decision_kind"] == "heuristic_candidate"
     assert cal["investigation"] is None
     assert not any(row.category == LeadCategory.CONFIG_KEY for row in repacked.leads)
+
+
+def test_b1_7_derived_attributions_and_investigation_lead_enforce_batch_reference() -> None:
+    """B1-7: non-direct derived refs stay BATCH_REFERENCE and _append_investigation_lead normalizes scopes."""
+    from fxapk.analyzers import classify as classify_mod
+    from fxapk.core.models import EvidenceScope
+
+    mixed = _blank_report(
+        permissions=["android.permission.READ_CONTACTS", "android.permission.READ_SMS"],
+        dangerous_matched=["READ_CONTACTS", "READ_SMS"],
+    )
+    mixed.endpoints = [
+        Endpoint(
+            value="https://api.web-obs.test/loan/apply",
+            kind="url",
+            evidences=[
+                Evidence(
+                    source="external-web-observation",
+                    location="web:index.html",
+                    scope=EvidenceScope.BATCH_REFERENCE,
+                )
+            ],
+        )
+    ]
+    classify_app(mixed)
+    lead = _classify_lead(mixed)
+    assert lead is not None
+    web_refs = [ref for ref in lead.source_refs if ref.source == "external-web-observation"]
+    assert web_refs and all(ref.scope is EvidenceScope.BATCH_REFERENCE for ref in web_refs)
+
+    rules, _ = classify_mod._load_rules()
+    assert rules
+    hit = classify_mod._Hit(desc="synthetic-signal", weight=2.0, source="endpoint:url")
+    score = classify_mod._Score(rule=rules[0], score=2.0, hits=[hit])
+
+    rep_supplied = _blank_report()
+    classify_mod._append_investigation_lead(
+        rep_supplied,
+        score,
+        source_refs=[
+            Evidence(
+                source="dex",
+                location="Lcom/example/Synthetic;",
+                snippet="signal",
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+        direct_supported=False,
+    )
+    assert rep_supplied.leads[-1].source_refs
+    assert all(
+        ref.scope is EvidenceScope.BATCH_REFERENCE for ref in rep_supplied.leads[-1].source_refs
+    )
+
+    rep_fallback = _blank_report()
+    classify_mod._append_investigation_lead(
+        rep_fallback,
+        score,
+        source_refs=None,
+        direct_supported=False,
+    )
+    assert rep_fallback.leads[-1].source_refs
+    assert all(
+        ref.scope is EvidenceScope.BATCH_REFERENCE for ref in rep_fallback.leads[-1].source_refs
+    )

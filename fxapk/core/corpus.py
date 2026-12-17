@@ -80,6 +80,17 @@ from fxapk.core.json_contract import (
     parse_finite_json_float as _parse_finite_float,
     reject_nonfinite_json_constant as _reject_json_constant,
 )
+from fxapk.core.json_io import (
+    BoundedJsonError,
+    REPORT_JSON_MAX_BYTES,
+    SMALL_JSON_MAX_BYTES,
+    read_bytes_bounded,
+)
+from fxapk.core import rea_intake as _rea_intake
+from fxapk.core.rea_intake import (
+    ReaIntakeBudget,
+    refuse_unverified_rea_direct_intake,
+)
 from fxapk.core.source_status import provider_payload_if_hit
 
 logger = logging.getLogger(__name__)
@@ -3190,28 +3201,49 @@ def _reconcile_record_status(
     return "in_sync", None
 
 
-def _case_package_inventory_row(package_path: Path) -> tuple[dict[str, object] | None, str]:
+RECONCILE_MAX_INVENTORY_BYTES = SMALL_JSON_MAX_BYTES
+RECONCILE_MAX_REPORT_BYTES = REPORT_JSON_MAX_BYTES
+
+
+def _read_reconcile_bytes(path: Path, limit: int) -> bytes:
+    """Read a regular non-symlink file with a hard byte ceiling for corpus reconcile."""
+    st = os.lstat(path)
+    if _is_reparse_or_symlink_stat(st) or not stat.S_ISREG(st.st_mode):
+        raise ValueError("unsafe non-regular or symlink path")
+    if st.st_size > limit:
+        raise BoundedJsonError(f"file exceeds {limit} bytes")
+    return read_bytes_bounded(path, limit)
+
+
+def _case_package_inventory_row(
+    package_path: Path,
+    *,
+    rea_cache: dict[str, bool] | None = None,
+    rea_budget: ReaIntakeBudget | None = None,
+    package_rea_checked: bool = False,
+) -> tuple[dict[str, object] | None, str]:
     """Verify a Phase-1 package and project its sole hashed report artifact."""
     from fxapk.core.case_package import verify_case_package
 
     try:
-        before = package_path.read_bytes()
+        before = _read_reconcile_bytes(package_path, RECONCILE_MAX_INVENTORY_BYTES)
     except OSError as exc:
         return None, f"cannot read case package: {type(exc).__name__}"
-    checked = verify_case_package(package_path)
-    try:
-        after = package_path.read_bytes()
-    except OSError as exc:
-        return None, f"cannot reread case package: {type(exc).__name__}"
-    if before != after:
-        return None, "case package changed during verification"
-    if checked.get("status") != "verified":
-        issues = checked.get("issues")
-        details = "; ".join(str(item) for item in issues) if isinstance(issues, list) else ""
-        return None, details or "case package integrity verification failed"
+    except ValueError as exc:
+        return None, safe_exception_text(exc)
+    if not package_rea_checked:
+        try:
+            refuse_unverified_rea_direct_intake(
+                package_path,
+                root=package_path.parent,
+                cache=rea_cache,
+                budget=rea_budget,
+            )
+        except ValueError as exc:
+            return None, safe_exception_text(exc)
     try:
         payload = json.loads(
-            after.decode("utf-8"),
+            before.decode("utf-8"),
             parse_constant=_reject_json_constant,
             parse_float=_parse_finite_float,
         )
@@ -3239,21 +3271,53 @@ def _case_package_inventory_row(package_path: Path) -> tuple[dict[str, object] |
         if candidate.is_absolute():
             raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_PATH_ABSOLUTE)
         package_root = package_path.parent.resolve()
+        raw_report_path = package_path.parent / candidate
         report_path = (package_root / candidate).resolve()
         if not report_path.is_relative_to(package_root):
             raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_PATH_ESCAPES_ROOT)
+        cur = package_path.parent
+        for part in candidate.parts:
+            if part in {"", "."}:
+                continue
+            if part == "..":
+                raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_PATH_ESCAPES_ROOT)
+            cur = cur / part
+            if _is_reparse_or_symlink_stat(os.lstat(cur)):
+                raise ValueError("unsafe non-regular or symlink path")
         expected_hash = artifact.get("sha256")
         expected_size = artifact.get("size")
         if not isinstance(expected_hash, str) or len(expected_hash) != 64:
             raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_SHA256_INVALID)
         if not isinstance(expected_size, int) or isinstance(expected_size, bool):
             raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_SIZE_INVALID)
-        report_bytes = report_path.read_bytes()
-        if len(report_bytes) != expected_size:
+        pre_report_bytes = _read_reconcile_bytes(raw_report_path, RECONCILE_MAX_REPORT_BYTES)
+    except (OSError, UnicodeError, ValueError, RecursionError, RuntimeError) as exc:
+        return None, safe_exception_text(exc)
+
+    checked = verify_case_package(
+        package_path,
+        rea_cache=rea_cache,
+        rea_budget=rea_budget,
+    )
+    try:
+        after = _read_reconcile_bytes(package_path, RECONCILE_MAX_INVENTORY_BYTES)
+    except OSError as exc:
+        return None, f"cannot reread case package: {type(exc).__name__}"
+    except ValueError as exc:
+        return None, safe_exception_text(exc)
+    if before != after:
+        return None, "case package changed during verification"
+    if checked.get("status") != "verified":
+        issues = checked.get("issues")
+        details = "; ".join(str(item) for item in issues) if isinstance(issues, list) else ""
+        return None, details or "case package integrity verification failed"
+    try:
+        report_bytes = _read_reconcile_bytes(raw_report_path, RECONCILE_MAX_REPORT_BYTES)
+        if report_bytes != pre_report_bytes or len(report_bytes) != expected_size:
             raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_SIZE_CHANGED)
         if hashlib.sha256(report_bytes).hexdigest() != expected_hash:
             raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_HASH_CHANGED)
-    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+    except (OSError, UnicodeError, ValueError, RecursionError, RuntimeError) as exc:
         return None, safe_exception_text(exc)
     return {
         "case_id": case_id,
@@ -3284,16 +3348,26 @@ def reconcile_inventory(
     items: list[dict[str, object]] = []
     added = bound = 0
     input_kind = "inventory_jsonl"
+    rea_cache: dict[str, bool] = {}
+    rea_budget = ReaIntakeBudget(_rea_intake.INTAKE_READ_BUDGET_BYTES)
+    package_report_rea_checked = False
     try:
-        input_text = inventory.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
+        raw_inventory = _read_reconcile_bytes(inventory, RECONCILE_MAX_INVENTORY_BYTES)
+        refuse_unverified_rea_direct_intake(
+            inventory,
+            root=inventory.parent,
+            cache=rea_cache,
+            budget=rea_budget,
+        )
+        input_text = raw_inventory.decode("utf-8")
+    except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         return {
             "input_kind": input_kind,
             "applied": apply,
             "added": 0,
             "case_bound": 0,
             "counts": {**counts, "invalid_report": 1},
-            "items": [{"line": 0, "status": "invalid_report", "reason": type(exc).__name__}],
+            "items": [{"line": 0, "status": "invalid_report", "reason": safe_exception_text(exc)}],
         }
     package_like = False
     try:
@@ -3311,7 +3385,12 @@ def reconcile_inventory(
         pass
     if package_like:
         input_kind = "case_package"
-        package_row, package_error = _case_package_inventory_row(inventory)
+        package_row, package_error = _case_package_inventory_row(
+            inventory,
+            rea_cache=rea_cache,
+            rea_budget=rea_budget,
+            package_rea_checked=True,
+        )
         if package_row is None:
             counts["invalid_report"] = 1
             return {
@@ -3324,10 +3403,13 @@ def reconcile_inventory(
                     {"line": 1, "status": "invalid_report", "reason": package_error}
                 ],
             }
+        package_report_rea_checked = True
         lines = [json.dumps(package_row, ensure_ascii=False, allow_nan=False)]
     else:
         lines = input_text.splitlines()
 
+    staged_rows: list[tuple[dict[str, object], dict[str, Any] | None]] = []
+    intake_blocked = False
     for line_number, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -3350,13 +3432,20 @@ def reconcile_inventory(
             report_file = Path(raw_path.strip())
             if not report_file.is_absolute():
                 report_file = inventory.parent / report_file
-            raw_bytes = report_file.read_bytes()
+            raw_bytes = _read_reconcile_bytes(report_file, RECONCILE_MAX_REPORT_BYTES)
             expected_size = row.get("_artifact_size")
             expected_hash = row.get("_artifact_sha256")
             if isinstance(expected_size, int) and len(raw_bytes) != expected_size:
                 raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_SIZE_CHANGED)
             if isinstance(expected_hash, str) and hashlib.sha256(raw_bytes).hexdigest() != expected_hash:
                 raise CorpusRecordError(CorpusRecordErrorCode.PACKAGE_REPORT_HASH_CHANGED)
+            if not package_report_rea_checked:
+                refuse_unverified_rea_direct_intake(
+                    report_file,
+                    root=inventory.parent,
+                    cache=rea_cache,
+                    budget=rea_budget,
+                )
             raw_text = raw_bytes.decode("utf-8")
             report = json.loads(
                 raw_text,
@@ -3371,16 +3460,42 @@ def reconcile_inventory(
                 raise CorpusRecordError(CorpusRecordErrorCode.REPORT_MISSING_SAMPLE_SHA256)
             if not entry.get("tool_version") or not entry.get("ruleset_digest"):
                 raise CorpusRecordError(CorpusRecordErrorCode.REPORT_MISSING_TOOL_IDENTITY)
-        except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        except (OSError, UnicodeError, ValueError, RecursionError, RuntimeError) as exc:
             item.update({"status": "invalid_report", "reason": safe_exception_text(exc)})
-            counts["invalid_report"] += 1
-            items.append(item)
+            intake_blocked = True
+            staged_rows.append((item, None))
             continue
 
         item.update({"case_id": case_id, "report_path": str(report_file), "key": list(key)})
         package_id = row.get("package_id")
         if isinstance(package_id, str) and package_id:
             item["package_id"] = package_id
+        staged_rows.append(
+            (
+                item,
+                {
+                    "case_id": case_id,
+                    "key": key,
+                    "raw_bytes": raw_bytes,
+                    "raw_text": raw_text,
+                    "report": report,
+                    "package_id": package_id if isinstance(package_id, str) and package_id else None,
+                },
+            )
+        )
+
+    effective_apply = apply and not intake_blocked
+    for item, parsed in staged_rows:
+        if parsed is None:
+            counts["invalid_report"] += 1
+            items.append(item)
+            continue
+        case_id = str(parsed["case_id"])
+        key = parsed["key"]
+        raw_bytes = parsed["raw_bytes"]
+        raw_text = str(parsed["raw_text"])
+        report = parsed["report"]
+        cited_package = parsed["package_id"]
         entries = load_materialized_manifest(root, use_derived_index=False)
         status, reason = _reconcile_record_status(
             root, entries, key, case_id, raw_bytes
@@ -3388,9 +3503,7 @@ def reconcile_inventory(
         if reason:
             item["reason"] = reason
         mutation_conflict: str | None = None
-        if apply and status in {"missing_record", "case_unbound"}:
-            raw_package_id = row.get("package_id")
-            cited_package = raw_package_id if isinstance(raw_package_id, str) and raw_package_id else None
+        if effective_apply and status in {"missing_record", "case_unbound"}:
             result = add_report(root, report, raw_text, case_id=case_id, package_id=cited_package)
             added += int(bool(result.get("added")))
             bound += int(bool(result.get("case_bound")))
@@ -3399,7 +3512,7 @@ def reconcile_inventory(
                     "report path/content conflict"
                 )
 
-        if apply:
+        if effective_apply:
             # Re-read the authoritative joined view even for an apparent
             # no-write state.  This gives each final status a post-action
             # snapshot and prevents a concurrent quarantine/bind from being

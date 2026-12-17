@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -802,7 +802,7 @@ def _build_classification_attributions(
                             source=src,
                             location="app_classification",
                             snippet=hit.desc,
-                            scope=EvidenceScope.CASE_EVIDENCE,
+                            scope=EvidenceScope.BATCH_REFERENCE,
                         )
                     )
                     matched_sources.append(src)
@@ -1230,11 +1230,22 @@ def _append_investigation_lead(
                 source="analysis-derived",
                 location=hit.source,
                 snippet=hit.desc,
-                scope=EvidenceScope.CASE_EVIDENCE,
+                scope=(
+                    EvidenceScope.CASE_EVIDENCE
+                    if direct_supported
+                    else EvidenceScope.BATCH_REFERENCE
+                ),
             )
             for hit in best.hits
         ]
     )
+    if not direct_supported:
+        resolved_refs = [
+            ref
+            if ref.scope is EvidenceScope.BATCH_REFERENCE
+            else replace(ref, scope=EvidenceScope.BATCH_REFERENCE)
+            for ref in resolved_refs
+        ]
     lead = Lead(
         category=LeadCategory.CONFIG_KEY,
         value=f"{_LEAD_VALUE_PREFIX}：{best.rule.name}",
