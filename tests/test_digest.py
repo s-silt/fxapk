@@ -1095,3 +1095,166 @@ def test_digest_omits_network_topology_when_bgp_topology_unavailable_offline() -
     topo = build_digest(hit_report)["network_topology"]
     assert topo["count"] == 1
     assert topo["entries"][0]["caveat"] == TOPOLOGY_CAVEAT
+
+
+def test_b1_4_digest_redact_scrubs_all_blocks_and_runs_urls_before_pii() -> None:
+    url_secret = "https://alice:13800138000@api.example.test/v1/cfg?token=SECRET_TOK_99&phone=13900139000#frag99"
+    host_path = r"C:\Users\analyst_secret\work\report.json"
+    cert_sha = "c" * 64
+    report: dict[str, object] = {
+        "meta": {
+            "package_name": "app.example.test",
+            "sample_sha256": "a" * 64,
+            "visibility": {
+                "sources": {"java": {"visibility": "partial"}},
+                "degraded": True,
+                "blocked_claims": ["static_endpoint_exhaustive"],
+                "claims": {
+                    "static_endpoint_exhaustive": {
+                        "label": f"See {url_secret} at {host_path}",
+                        "missing_sources": [f"src {url_secret}"],
+                        "unassessed_sources": [f"unassessed {host_path}"],
+                    }
+                },
+                "remediation": f"Re-run on {url_secret} ({host_path})",
+                "notes": [f"vis note {url_secret}"],
+                "next_actions": [f"vis action {host_path}"],
+            },
+            "control_chains": [
+                {
+                    "source_url": url_secret,
+                    "artifact_sha256": cert_sha,
+                    "gaps": [f"gap {url_secret}"],
+                    "transforms": [{"step": f"fetch {url_secret} {host_path}"}],
+                    "backends": [
+                        {
+                            "kind": "url",
+                            "value": url_secret,
+                            "field_paths": [host_path],
+                            "consumer_gaps": [f"cg {host_path}"],
+                            "runtime_gaps": [f"rg {url_secret}"],
+                        }
+                    ],
+                },
+                {
+                    "source_url": "s3://ak:sk@bucket.example.test/cfg's.bin?X-Amz-Signature=SIG999#s3frag",
+                    "artifact_sha256": cert_sha,
+                    "backends": [],
+                },
+                {
+                    "source_url": "/relative/cfg.bin?token=RELTOK#relfrag",
+                    "artifact_sha256": cert_sha,
+                    "backends": [],
+                },
+            ],
+            "ios_bundle": {
+                "cdhash": "12345678901234567890abcdef1234567890abcd",
+                "app_name": 'Demo {"otp":"654321"}',
+            },
+            "overseas_targets": [
+                {
+                    "host": "edge.example.test",
+                    "otp": "778899",
+                    "banner": f"Redirect {url_secret} contact ops@example.test {host_path}",
+                }
+            ],
+            "closure": {
+                "status": "partial",
+                "gaps": [f"closure gap {url_secret}"],
+                "next_actions": [f"closure action {host_path}"],
+                "source_summary": {
+                    "note": f"summary {url_secret}",
+                    "https://u:p@sum.example.test/p?k=SUMKEY#sumfrag": 1,
+                },
+                "checks": [
+                    {
+                        "id": f"CHK-{url_secret}",
+                        "source": "https://u:p@src.example.test/p?k=SRCKEY#srcfrag",
+                        "detail": f"detail {url_secret} {host_path}",
+                    }
+                ],
+                "targets": [
+                    {
+                        "value": "edge.example.test",
+                        "kind": "domain",
+                        "status": "partial",
+                        "layers": {
+                            "request_target": {
+                                "status": "partial",
+                                "evidence": {
+                                    "provider": "ExampleHost",
+                                    "provider_role": "hosting_or_network_provider",
+                                    "required_identifiers": [url_secret],
+                                },
+                            }
+                        },
+                        "source_context": {
+                            "https://u:p@ctx.example.test/p?k=CTXTOK#ctxfrag": {"source_family": "rdap"},
+                        },
+                        "actual_service_operator": {
+                            "evidence": {
+                                "name": "Verified Ops Ltd.",
+                                "source": "tls_certificate_ov_ev",
+                                "cert_type": "OV",
+                                "certificate_sha256": cert_sha,
+                            }
+                        },
+                    }
+                ],
+            },
+        },
+        "findings": [
+            {
+                "id": "F-REDACT-1",
+                "severity": "HIGH",
+                "title": f"Fetch {url_secret} from {host_path} contact ops@example.test",
+            }
+        ],
+        "leads": [
+            {
+                "category": "DOMAIN",
+                "value": "edge.example.test",
+                "advice": "建议调证",
+                "confidence": "HIGH",
+                "notes": f"URL {url_secret}",
+                "source_refs": [
+                    {"source": "dex", "location": "A.java", "scope": "case_evidence"}
+                ],
+            }
+        ],
+    }
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (
+        "alice",
+        "13800138000",
+        "13900139000",
+        "SECRET_TOK_99",
+        "frag99",
+        "analyst_secret",
+        "ops@example.test",
+        "SIG999",
+        "s3frag",
+        "RELTOK",
+        "relfrag",
+        "CTXTOK",
+        "ctxfrag",
+        "SUMKEY",
+        "sumfrag",
+        "SRCKEY",
+        "srcfrag",
+        "654321",
+        "778899",
+    ):
+        assert leaked not in blob, f"leaked {leaked!r}"
+    # scrub_urls runs before scrub_pii so lead note keeps clean redacted URL without email-corrupted userinfo.
+    assert "https://api.example.test/v1/cfg?***#***" in d["leads"][0]["notes"]
+    assert d["control_chains"][0]["source_url"] == "https://api.example.test/v1/cfg?***#***"
+    assert d["control_chains"][1]["source_url"] == "s3://bucket.example.test/cfg's.bin?***#***"
+    assert d["control_chains"][2]["source_url"] == "<redacted-url>"
+    assert d["ios_bundle"]["cdhash"] == "12345678901234567890abcdef1234567890abcd"
+    assert d["overseas_targets"][0]["otp"] == "[REDACTED]"
+    assert d["control_chains"][0]["artifact_sha256"] == cert_sha
+    assert d["closure"]["request_targets"][0]["service_operator"] == "Verified Ops Ltd."
+    assert "remote_config_artifacts" not in d
+    assert d.get("redaction_warning")

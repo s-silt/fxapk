@@ -70,7 +70,47 @@ _WIN_USER_TRAIL_RE = re.compile(
     r"""[\\/\r\n"<>|;:]|'(?=$|[\s,;)\]])|(?<!\s)\s+(?:--?|/|[a-zA-Z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)"""
 )
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
+_SKIP_SAFE_RE = re.compile(r"[A-Za-z0-9_.:+\-\u4e00-\u9fff]{1,160}")
+_OBJECT_STORE_URL_RE = re.compile(r'(?i)(?<![A-Za-z0-9_])(?:s3|gs|oss|cos|obs)://[^\s"<>\`]+')
+_OTP_KEY_NAMES = frozenset({
+    "otp", "sms_code", "smscode", "verify_code", "verifycode", "vcode", "passcode",
+})
+_OTP_DIGITS_RE = re.compile(r"^\s*\d{4,8}\s*$")
+_OTP_KV_RE = re.compile(
+    r"""(?i)((?:["']?(?<![A-Za-z0-9_])(?:otp|sms_code|smscode|verify_code|verifycode|vcode|passcode)(?![A-Za-z0-9_])["']?\s*[:=]\s*["']?"""
+    r"""|验证码\s*[:：=]?\s*["']?))\d{4,8}(?!\d)"""
+)
 _URL_TOK_DELIMS = frozenset(" \t\r\n\"'<>(){}=,")
+_MAX_SCRUB_DEPTH = 64
+_SCRUB_SKIP_KEYS = frozenset({
+    "sha256",
+    "source_sha256",
+    "claims_sha256",
+    "certificate_sha256",
+    "artifact_sha256",
+    "manifest_sha256",
+    "check_id",
+    "digest",
+    "attempted_digest",
+    "imphash",
+    "cdhash",
+    "chain_hash",
+    "prev_hash",
+    "status",
+    "kind",
+    "role",
+    "provider_role",
+    "cert_type",
+    "source",
+    "claim",
+    "id",
+    "severity",
+    "query_time_status",
+    "legal_request_channel_status",
+    "incident_time_correlation",
+    "license_no",
+    "return_id",
+})
 
 
 def _redact_user_paths(text: str) -> str:
@@ -131,16 +171,150 @@ def _lead_sort_key(lead: dict[str, Any]) -> tuple[int, int, int, str]:
     )
 
 
+def _redact_object_store_urls(text: str) -> str:
+    """Redact object-store URIs without truncating on interior apostrophes unless single-quoted."""
+    out: list[str] = []
+    pos = 0
+    for m in _OBJECT_STORE_URL_RE.finditer(text):
+        start, end = m.span()
+        if start > 0 and text[start - 1] == "'":
+            q_idx = text.find("'", start, end)
+            if q_idx != -1:
+                end = q_idx
+        out.append(text[pos:start])
+        out.append(redact_url(text[start:end]))
+        pos = end
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _scrub_text_value(
+    text: str,
+    pii_flag: list[bool] | None = None,
+    *,
+    scrub_url: bool = True,
+    scrub_user_path: bool = True,
+) -> str:
+    """Apply ``scrub_urls`` first, then OTP/``scrub_pii``, then user-directory path redaction."""
+    cleaned = text
+    if scrub_url and "://" in cleaned:
+        cleaned, _ = scrub_urls(cleaned)
+        if _OBJECT_STORE_URL_RE.search(cleaned) is not None:
+            cleaned = _redact_object_store_urls(cleaned)
+    cleaned, otp_hits = _OTP_KV_RE.subn(r"\1[REDACTED]", cleaned)
+    if otp_hits and pii_flag is not None:
+        pii_flag[0] = True
+    cleaned, hit = scrub_pii(cleaned)
+    if hit and pii_flag is not None:
+        pii_flag[0] = True
+    if scrub_user_path:
+        cleaned = _redact_user_paths(cleaned)
+    return cleaned
+
+
+def _strip_invalid_service_operators(raw_closure: object, scrubbed_closure: object) -> None:
+    """Drop ``actual_service_operator`` from a scrubbed target if the raw evidence failed validation."""
+    from fxapk.core.attribution import validate_verified_service_operator
+
+    if not isinstance(raw_closure, dict) or not isinstance(scrubbed_closure, dict):
+        return
+    raw_targets = raw_closure.get("targets")
+    sc_targets = scrubbed_closure.get("targets")
+    if not isinstance(raw_targets, list) or not isinstance(sc_targets, list):
+        return
+    stack: list[tuple[object, object]] = list(zip(raw_targets, sc_targets))
+    while stack:
+        raw_t, sc_t = stack.pop()
+        if not isinstance(raw_t, dict) or not isinstance(sc_t, dict):
+            continue
+        raw_op = raw_t.get("actual_service_operator")
+        raw_ev = raw_op.get("evidence") if isinstance(raw_op, dict) else None
+        if validate_verified_service_operator(raw_ev) is None:
+            sc_t.pop("actual_service_operator", None)
+        raw_children = raw_t.get("resolved_ip_targets")
+        sc_children = sc_t.get("resolved_ip_targets")
+        if isinstance(raw_children, list) and isinstance(sc_children, list):
+            stack.extend(zip(raw_children, sc_children))
+
+
+def _is_structured_otp_value(value: object) -> bool:
+    if isinstance(value, str):
+        return _OTP_DIGITS_RE.fullmatch(value) is not None
+    if type(value) is int:
+        return 1000 <= value <= 99_999_999
+    return False
+
+
+def _scrub_structure(
+    obj: Any,
+    pii_flag: list[bool] | None = None,
+    *,
+    _depth: int = 0,
+    _seen: set[int] | None = None,
+) -> Any:
+    """Recursively scrub strings inside digest projection blocks while preserving digests/enums."""
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    if isinstance(obj, str):
+        if len(obj) in (32, 40, 64) and _HEX_FP_RE.fullmatch(obj) is not None:
+            return obj
+        return _scrub_text_value(obj, pii_flag)
+    if _depth >= _MAX_SCRUB_DEPTH:
+        return "[REDACTED]"
+    seen = _seen if _seen is not None else set()
+    obj_id = id(obj)
+    if obj_id in seen:
+        return "[REDACTED]"
+    if isinstance(obj, dict):
+        seen.add(obj_id)
+        try:
+            out: dict[Any, Any] = {}
+            for k, v in obj.items():
+                if isinstance(k, str) and k.strip().lower() in _OTP_KEY_NAMES and _is_structured_otp_value(v):
+                    if pii_flag is not None:
+                        pii_flag[0] = True
+                    out[k] = "[REDACTED]"
+                elif (
+                    isinstance(k, str)
+                    and k in _SCRUB_SKIP_KEYS
+                    and isinstance(v, str)
+                    and _SKIP_SAFE_RE.fullmatch(v) is not None
+                ):
+                    out[k] = v
+                else:
+                    clean_k = _scrub_text_value(k, pii_flag) if isinstance(k, str) else k
+                    out[clean_k] = _scrub_structure(v, pii_flag, _depth=_depth + 1, _seen=seen)
+            return out
+        finally:
+            seen.discard(obj_id)
+    if isinstance(obj, list):
+        seen.add(obj_id)
+        try:
+            return [
+                _scrub_structure(item, pii_flag, _depth=_depth + 1, _seen=seen)
+                for item in obj
+            ]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(obj, tuple):
+        seen.add(obj_id)
+        try:
+            return [
+                _scrub_structure(item, pii_flag, _depth=_depth + 1, _seen=seen)
+                for item in obj
+            ]
+        finally:
+            seen.discard(obj_id)
+    return _scrub_text_value(str(obj), pii_flag)
+
+
 def _scrub_field(text: object, flag: list[bool]) -> object:
-    """redact 模式下对单个自由文本字段抹结构化 PII 与嵌入式 URL 敏感段；PII 命中即置 flag。None 保持 None（不改结构）。"""
+    """redact 模式下对单个自由文本字段先抹嵌入式 URL 敏感段，再抹结构化 PII 与用户目录路径；PII 命中即置 flag。None 保持 None。"""
     if text is None:
         return None
-    scrubbed, hit = scrub_pii(text)
-    if hit:
-        flag[0] = True
-    if "://" in scrubbed:
-        scrubbed, _ = scrub_urls(scrubbed)
-    return scrubbed
+    return _scrub_text_value(str(text), flag)
 
 
 def _runtime_flags(lead: dict[str, Any]) -> tuple[bool, bool]:
@@ -175,9 +349,9 @@ def _compact_lead(
     where_to_request / evidence_to_obtain 等**本条 lead 自己的自由文本**兜底抹结构化 PII
     （不依赖类别标注是否正确，防个人手机号/证件号绕过脱敏进云端 agent）。
 
-    ★覆盖面**仅限本函数处理的 lead 字段**：digest 里 findings 的 title、visibility 与 closure
-      的说明文本、overseas_targets 都不经过这里，一律原样。别把「digest 默认脱敏」读成
-      「digest 的输出已净化」——确切的保证范围写在 :mod:`fxapk.core.redact` 的模块说明里。
+    ★本函数处理单条 lead 字段；``build_digest(..., redact=True)`` 还会同步对 ``findings``、
+      ``visibility``、``closure``、``overseas_targets``、``control_chains`` 等投影段的
+      URL/PII/宿主机用户目录路径执行统一脱敏（先 ``scrub_urls`` 后 ``scrub_pii``）。
     """
     restored_sources = restored_sources or set()
     category = lead.get("category")
@@ -725,7 +899,12 @@ _DIGEST_FINDING_SEVERITIES = frozenset({"critical", "high", "medium"})
 _OMITTED_ID_CAP = 40
 
 
-def _compact_findings(report: dict) -> dict[str, Any]:
+def _compact_findings(
+    report: dict,
+    *,
+    redact: bool = False,
+    pii_flag: list[bool] | None = None,
+) -> dict[str, Any]:
     """Finding → digest 紧凑段：只带 id / 严重度 / 标题，不带证据明细。
 
     ★为什么必须有这一段：digest 是喂 AI agent 的消费面，而 Finding 承载的是 **leads 不表达的
@@ -744,10 +923,13 @@ def _compact_findings(report: dict) -> dict[str, Any]:
         sev = _severity_name(f.get("severity"))
         by_sev[sev] += 1
         if sev.lower() in _DIGEST_FINDING_SEVERITIES:
+            raw_title = str(f.get("title") or "")
+            if redact:
+                raw_title = _scrub_text_value(raw_title, pii_flag)
             kept.append({
                 "id": str(f.get("id") or ""),
                 "severity": sev,
-                "title": str(f.get("title") or "")[:160],
+                "title": raw_title[:160],
             })
     kept.sort(key=lambda x: (_SEV_RANK.get(x["severity"].lower(), 9), x["id"]))
     kept_ids = {item["id"] for item in kept}
@@ -796,7 +978,12 @@ def _severity_name(value: object) -> str:
     return got if isinstance(got, str) else "UNKNOWN"
 
 
-def _compact_control_chains(raw: object, *, redact: bool) -> list[dict[str, Any]]:
+def _compact_control_chains(
+    raw: object,
+    *,
+    redact: bool,
+    pii_flag: list[bool] | None = None,
+) -> list[dict[str, Any]]:
     """控制链 → digest 紧凑段：远程配置对象 → 解密配方 → 后端 → 落地归因。
 
     ★为什么必须有这个出口：``build_control_chains`` 的存在理由就是「报告输出的不再是孤立
@@ -839,16 +1026,31 @@ def _compact_control_chains(raw: object, *, redact: bool) -> list[dict[str, Any]
             for b in (chain.get("backends") or [])
             if isinstance(b, dict)
         ]
+        raw_source_url = chain.get("source_url")
+        source_url: Any = raw_source_url
+        if redact and raw_source_url is not None and raw_source_url != "":
+            cleaned_url = str(redact_url(raw_source_url, include_fingerprint=False))
+            source_url = _scrub_text_value(cleaned_url, pii_flag, scrub_url=False)
+        gaps = sorted({g for g in (chain.get("gaps") or []) if isinstance(g, str)})
+        transforms = [{"step": t.get("step")} for t in (chain.get("transforms") or []) if isinstance(t, dict)]
+        decode_chain = [str(s) for s in (chain.get("decode_chain") or [])]
+        crypto_recipe = chain.get("crypto_recipe")
+        if redact:
+            backends = _scrub_structure(backends, pii_flag)
+            gaps = _scrub_structure(gaps, pii_flag)
+            transforms = _scrub_structure(transforms, pii_flag)
+            decode_chain = _scrub_structure(decode_chain, pii_flag)
+            crypto_recipe = _scrub_structure(crypto_recipe, pii_flag)
         out.append({
-            "source_url": redact_url(chain.get("source_url"), include_fingerprint=False) if redact else chain.get("source_url"),
+            "source_url": source_url,
             "artifact_sha256": chain.get("artifact_sha256"),
-            "gaps": sorted({g for g in (chain.get("gaps") or []) if isinstance(g, str)}),
+            "gaps": gaps,
             "material": {"complete": (chain.get("material") or {}).get("complete", "unknown")},
-            "transforms": [{"step": t.get("step")} for t in (chain.get("transforms") or []) if isinstance(t, dict)],
+            "transforms": transforms,
             "decoded": bool(chain.get("decoded")),
-            "decode_chain": [str(s) for s in (chain.get("decode_chain") or [])],
+            "decode_chain": decode_chain,
             # 配方只带形态摘要（算法/模式/编码），chain.py 已保证不含 key 明文。
-            "crypto_recipe": chain.get("crypto_recipe"),
+            "crypto_recipe": crypto_recipe,
             "backends": backends,
         })
     return out
@@ -895,7 +1097,12 @@ def _claim_sources(claims: dict, claim: str, key: str) -> list[str]:
     return _dedup_strs([s for s in raw if isinstance(s, str)])
 
 
-def _compact_visibility(raw: object) -> dict[str, Any]:
+def _compact_visibility(
+    raw: object,
+    *,
+    redact: bool = False,
+    pii_flag: list[bool] | None = None,
+) -> dict[str, Any]:
     """可见性求值 → digest 紧凑段。缺失（旧报告）→ unknown 而非"完整"。
 
     ★对旧报告的降级方向必须是 unknown：把"没有这个字段"当成"输入都看得见"，正是本段要防的
@@ -931,23 +1138,34 @@ def _compact_visibility(raw: object) -> dict[str, Any]:
         # 「未评估」与「查过、看不见」分开给：消费方补法不同，不能并成一个缺口列表；
         # 即使历史坏记录两表有重叠也各自保留、仅表内去重。
         unassessed = _claim_sources(claims, c, "unassessed_sources")
+        if redact:
+            missing = _dedup_strs([_scrub_text_value(item, pii_flag) for item in missing])
+            unassessed = _dedup_strs([_scrub_text_value(item, pii_flag) for item in unassessed])
         projected_blocked.append({
             "claim": c,
-            "label": label,
+            "label": _scrub_text_value(label, pii_flag) if redact else label,
             "missing_sources": missing,
             "unassessed_sources": unassessed,
         })
+    remediation = raw.get("remediation")
+    if redact:
+        remediation = _scrub_structure(remediation, pii_flag)
+        vis_notes = _dedup_strs([_scrub_text_value(str(n), pii_flag) for n in notes])
+        vis_actions = _dedup_strs([_scrub_text_value(str(a), pii_flag) for a in next_actions])
+    else:
+        vis_notes = _dedup_strs([str(n) for n in notes])
+        vis_actions = _dedup_strs([str(a) for a in next_actions])
     return {
         "available": True,
         "degraded": bool(raw.get("degraded")),
         "sources": levels,
         **({"note": PERSISTED_VISIBILITY_INVALID_NOTE} if invalid_level else {}),
-        "remediation": raw.get("remediation"),
+        "remediation": remediation,
         # 无资格下的结论：AI 读到这些名字时，不得把对应的"未发现"当成"不存在"
         "blocked_claims": projected_blocked,
-        "notes": _dedup_strs([str(n) for n in notes]),
+        "notes": vis_notes,
         # 只说"哪里瞎了"是半截活：消费方还需要知道怎么补，否则拿到 degraded 报告也只能干看着。
-        "next_actions": _dedup_strs([str(a) for a in next_actions]),
+        "next_actions": vis_actions,
     }
 
 
@@ -1003,6 +1221,8 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     overseas_targets = _project_overseas_profiles(
         raw_overseas_targets, final_leads_for_scope
     )
+    if redact:
+        overseas_targets = _scrub_structure(overseas_targets, pii_flag)
     overseas_target_coverage = _overseas_target_coverage(
         report.get("endpoints"), raw_overseas_targets, final_leads_for_scope
     )
@@ -1054,8 +1274,30 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
     } if isinstance(closure.get("target_selection"), dict) else {}
     # 与 coverage 同口径：没有排除事件就整键不出现（缺失=无事件），空字典占位是噪音。
     if _selection:
-        compact_closure["target_selection"] = _selection
-    compact_closure.update(compact_request_targets(closure, redact=redact))
+        compact_closure["target_selection"] = (
+            _scrub_structure(_selection, pii_flag) if redact else _selection
+        )
+    if redact:
+        compact_closure["gaps"] = _dedup_strs(
+            [_scrub_text_value(item, pii_flag) for item in compact_closure["gaps"]]
+        )
+        compact_closure["next_actions"] = _dedup_strs(
+            [_scrub_text_value(item, pii_flag) for item in compact_closure["next_actions"]]
+        )
+        compact_closure["source_summary"] = _scrub_structure(
+            compact_closure["source_summary"], pii_flag
+        )
+        compact_closure["checks"] = _scrub_structure(
+            compact_closure["checks"], pii_flag
+        )
+    closure_for_targets = (
+        _scrub_structure(closure, pii_flag)
+        if redact and isinstance(closure, dict)
+        else closure
+    )
+    if redact:
+        _strip_invalid_service_operators(closure, closure_for_targets)
+    compact_closure.update(compact_request_targets(closure_for_targets, redact=redact))
 
     network_attribution = _compact_network_attribution(meta.get("network_attribution"))
     role_candidate_count = (
@@ -1066,7 +1308,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
 
     raw_package = meta.get("package_name") or report.get("package_name")
     if redact and isinstance(raw_package, str):
-        raw_package = _redact_user_paths(scrub_pii(scrub_urls(raw_package)[0])[0])
+        raw_package = _scrub_text_value(raw_package, pii_flag)
 
     digest: dict[str, Any] = {
         "package": raw_package,
@@ -1094,14 +1336,18 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         },
         # ★证据可见性放在 leads **之前**：消费方（尤其是 AI）必须先知道「哪些输入没看见」，
         #   否则会把一份壳桩样本的空线索列表读成「该样本干净」。见 core/visibility.py。
-        "visibility": _compact_visibility(project_persisted_visibility(meta)),
+        "visibility": _compact_visibility(
+            project_persisted_visibility(meta), redact=redact, pii_flag=pii_flag
+        ),
         # ★控制链紧接 visibility：先知道哪里没看见，再看「看见的这些是怎么串起来的」。
         #   原先只写 meta、无出口——组成节点各自可见 ≠ 这条关系可见。
-        "control_chains": _compact_control_chains(meta.get("control_chains"), redact=redact),
+        "control_chains": _compact_control_chains(
+            meta.get("control_chains"), redact=redact, pii_flag=pii_flag
+        ),
         # ★三段的顺序即研判次序：哪里没看见 → 看见了什么事实 → 该向谁调证。
         #   findings 承载 leads 不表达的判断（重打包警示、通讯录窃取接口、未知壳…），
         #   此前完全不透出，对 AI 等于不存在。
-        "findings": _compact_findings(report),
+        "findings": _compact_findings(report, redact=redact, pii_flag=pii_flag),
         "leads": [
             _compact_lead(lead, redact, pii_flag, restored_sources_for(lead, restored_index))
             for lead in leads_sorted
@@ -1197,7 +1443,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         def _scrub_ios_text(text: str, limit: int) -> str:
             if not redact:
                 return text[:limit]
-            return scrub_urls(scrub_pii(text)[0])[0][:limit]
+            return _scrub_text_value(text, pii_flag)[:limit]
 
         for key in (
             "kind", "bundle_id", "app_name", "version_name", "version_code",
@@ -1206,7 +1452,10 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         ):
             val = ios_raw.get(key)
             if isinstance(val, str):
-                ios_view[key] = _scrub_ios_text(val, 512)
+                if key == "cdhash" and len(val) in (40, 64) and _HEX_FP_RE.match(val):
+                    ios_view[key] = val.lower()
+                else:
+                    ios_view[key] = _scrub_ios_text(val, 512)
         for key in (
             "is_encrypted", "has_mapped_segments", "provision_signed",
             "profile_signed", "ats_arbitrary_loads", "flutter_detected",
@@ -1243,10 +1492,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         def _scrub_win_text(text: str, limit: int, *, scrub_user_path: bool = True) -> str:
             if not redact:
                 return text[:limit]
-            cleaned = scrub_pii(scrub_urls(text)[0])[0]
-            if scrub_user_path:
-                cleaned = _redact_user_paths(cleaned)
-            return cleaned[:limit]
+            return _scrub_text_value(text, pii_flag, scrub_user_path=scrub_user_path)[:limit]
 
         for key in (
             "kind", "primary_member", "arch", "subsystem_name", "imphash",
@@ -1531,6 +1777,10 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         digest["runtime_diagnostics"] = diagnostics
     if (rtc_view := _compact_rtc_screen_share(meta.get("rtc_screen_share"))) is not None:
         digest["rtc_screen_share"] = rtc_view
+    if redact and "remote_config_artifacts" in digest:
+        digest["remote_config_artifacts"] = _scrub_structure(
+            digest["remote_config_artifacts"], pii_flag
+        )
     return digest
 
 
