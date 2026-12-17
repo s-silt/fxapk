@@ -65,7 +65,7 @@ __all__ = [
     "ios_incomplete_plist_members",
     "ios_directory_resource_gap_count",
     "ios_known_bundle_identifiers",
-    "windows_parsed_url_members",
+    "windows_zip_excluded_members",
     "windows_resource_gap_count",
     "windows_known_binary_identifiers",
     "mask_windows_version_text",
@@ -212,10 +212,10 @@ def _read_windows_bundle_index(ctx: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def windows_parsed_url_members(ctx: Any) -> frozenset[str]:
-    """Return Windows ``.url`` shortcut paths already extracted as structured URL records."""
+def windows_zip_excluded_members(ctx: Any) -> frozenset[str]:
+    """Return declared Windows ZIP member paths already counted in ``zip_excluded_count``."""
     parsed = _read_windows_bundle_index(ctx)
-    raw = parsed.get("parsed_url_members")
+    raw = parsed.get("zip_excluded_declared")
     return frozenset(m for m in raw if isinstance(m, str)) if isinstance(raw, list) else frozenset()
 
 
@@ -265,9 +265,7 @@ def windows_resource_gap_count(ctx: Any) -> int:
         zv = parsed.get(key)
         if type(zv) is int and zv > 0:
             zip_sub += zv
-    zip_text_decl_raw = parsed.get("zip_text_in_declared_count")
-    zip_text_decl = zip_text_decl_raw if type(zip_text_decl_raw) is int and zip_text_decl_raw > 0 else 0
-    total += max(0, max(zip_excl, zip_sub) - zip_text_decl)
+    total += max(zip_excl, zip_sub)
     asar_skip = parsed.get("asar_skipped_entries")
     asar_skip_cnt = asar_skip if type(asar_skip) is int and asar_skip > 0 else 0
     if asar_skip_cnt > 0:

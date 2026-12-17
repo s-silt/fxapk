@@ -642,3 +642,173 @@ def test_audit_regressions_cfb_cab_redaction_and_sideload(tmp_path: Path) -> Non
     rep_bin = pipeline.run(windows_loader.load_windows_sample(bin_msi, AnalysisConfig(online=False), KIND_WINDOWS_MSI), AnalysisConfig(online=False))
     assert "WIN-FILENAME-MASQUERADE" not in _finding_ids(rep_bin)
 
+
+def test_pr4_codex_inc_regressions(tmp_path: Path) -> None:
+    """Cover the 10 incremental Codex regressions fixed after 7f3cbb8."""
+    import tracemalloc
+
+    from fxapk.report.digest import _redact_user_paths
+    from tests.test_pe_static import RSRC_CHARS, build_rsrc, version_blob
+
+    # 1) Capped 66-column MSI Property table must NOT fall back to 2-col layout and fabricate rows.
+    p1 = Pool()
+    col_rows: list[tuple[str | int | None, ...]] = [
+        ("Property", 1, "Property", S72),
+        ("Property", 2, "Value", 0x0F00),
+        *[("Property", i + 3, f"C{i}", 0x0F00) for i in range(64)],
+    ]
+    cols_blob = table(p1, ["str", "i2", "str", "i2"], col_rows)
+    prop_row: tuple[str | int | None, ...] = tuple(["K1", "V1"] + ["C0"] * 64)
+    prop_blob = table(p1, ["str"] * 66, [prop_row])
+    capped_msi = build_cfb([
+        *p1.streams(),
+        (tname("_Columns"), cols_blob),
+        (tname("Property"), prop_blob),
+    ])
+    cap_res = mol.parse_msi(capped_msi)
+    assert cap_res.properties == {}
+    assert "msi_table_column_cap_reached:Property" in cap_res.warnings
+    assert "msi_columns_missing:Property" not in cap_res.warnings
+    assert cap_res.truncated is True
+
+    # 2) .url shortcut: >2048-char URL and extra sections stay scanned; semicolon URL has no truncated duplicate.
+    long_url = "https://long-url.synthetic.test/" + ("x" * 2100)
+    semi_url = "https://semi-url.synthetic.test/p;v=2?k=1"
+    extra_url = "https://extra-sec.synthetic.test/hook"
+    z_url = tmp_path / "urls.zip"
+    with zipfile.ZipFile(z_url, "w") as zf:
+        zf.writestr("long.url", f"[InternetShortcut]\r\nURL={long_url}\r\n".encode())
+        zf.writestr("multi.url", f"[InternetShortcut]\r\nURL={semi_url}\r\n[Extra]\r\nURL={extra_url}\r\n".encode())
+    rep_u = pipeline.run(
+        windows_loader.load_windows_sample(z_url, AnalysisConfig(online=False), KIND_WINDOWS_ZIP),
+        AnalysisConfig(online=False),
+    )
+    eps_u = _endpoint_values(rep_u)
+    assert long_url in eps_u
+    assert semi_url in eps_u
+    assert extra_url in eps_u
+    assert "https://semi-url.synthetic.test/p" not in eps_u
+
+    # 3) _redact_user_paths masks spaces/apostrophes and keeps trailing CLI flags/URLs intact.
+    assert _redact_user_paths(r"C:\Users\Synth User\src") == r"C:\Users\[REDACTED]\src"
+    assert _redact_user_paths(r"C:\Users\Synth'User\src") == r"C:\Users\[REDACTED]\src"
+    assert _redact_user_paths(r"C:\Users\Synth User") == r"C:\Users\[REDACTED]"
+    assert _redact_user_paths(r"C:\Users\user_b --flag C:\other\dir") == r"C:\Users\[REDACTED] --flag C:\other\dir"
+    assert _redact_user_paths(r"C:\Users\user_b /quiet") == r"C:\Users\[REDACTED] /quiet"
+    assert _redact_user_paths(r"C:\Users\user_b https://c2.synthetic.test/a") == r"C:\Users\[REDACTED] https://c2.synthetic.test/a"
+    assert _redact_user_paths(r"'C:\Users\user_a'") == r"'C:\Users\[REDACTED]'"
+    assert _redact_user_paths(r"'--dir=C:\Users\Synth'User'") == r"'--dir=C:\Users\[REDACTED]'"
+
+    # 4) A single 2,049-char PE version comment must NOT block indexing MSI properties.
+    rd = Sec(0x2000)
+    rsrc = build_rsrc(0x3000, [(16, version_blob({"Comments": "z" * 2049}))])
+    pe_long = build_pe(
+        [S(b".text", 0x1000, b"\x90" * 16, TEXT_CHARS), S(b".rdata", 0x2000, rd.data()), S(b".rsrc", 0x3000, rsrc, RSRC_CHARS)],
+        dirs={2: (0x3000, len(rsrc))},
+    )
+    portal = "https://portal-msi.synthetic.test/v1"
+    p2 = Pool()
+    prop2 = table(p2, ["str", "str"], [("PortalUrl", portal)])
+    msi_2049 = tmp_path / "comment2049.msi"
+    msi_2049.write_bytes(build_cfb([
+        *p2.streams(),
+        (tname("Property"), prop2),
+        (encode_msi_name("Binary.App"), pe_long),
+    ]))
+    rep_2049 = pipeline.run(
+        windows_loader.load_windows_sample(msi_2049, AnalysisConfig(online=False), KIND_WINDOWS_MSI),
+        AnalysisConfig(online=False),
+    )
+    assert portal in _endpoint_values(rep_2049)
+
+    # 5) Broken CFB sibling link marks traversal incomplete (truncated=True).
+    def _dentry(name: str, obj_type: int, start: int, size: int, left: int, right: int, child: int) -> bytes:
+        enc = name.encode("utf-16-le") + b"\x00\x00"
+        return struct.pack(
+            "<64sHBBIII16sIQQII4s",
+            enc.ljust(64, b"\x00"), len(enc), obj_type, 1, left, right, child,
+            b"\x00" * 16, 0, 0, 0, start, size, b"\x00" * 4,
+        )
+
+    ss, nostream, endchain = 512, 0xFFFFFFFF, 0xFFFFFFFE
+    fat = [0xFFFFFFFD, endchain] + [nostream] * 126
+    dirb = (
+        _dentry("Root Entry", 5, endchain, 0, nostream, nostream, 1)
+        + _dentry("Keep", 2, endchain, 0, nostream, 99, nostream)
+    ).ljust(ss, b"\x00")
+    hdr = bytearray(ss)
+    hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    struct.pack_into("<5H", hdr, 24, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<9I", hdr, 40, 0, 1, 1, 0, 4096, endchain, 0, endchain, 0)
+    struct.pack_into("<109I", hdr, 76, 0, *([nostream] * 108))
+    sib_res = mol.parse_msi(bytes(hdr) + struct.pack("<128I", *fat) + dirb)
+    assert "cfb_dir_bad_sibling" in sib_res.warnings and sib_res.truncated is True
+
+    # 6) tables_missing remains True even after 2,048 ignored root substorages fill warnings cap.
+    many_entries = [(f"S{i:04d}", b"") for i in range(mol.MAX_MSI_WARNINGS + 5)]
+    # Construct substorage directory chain (4 entries/sector) with no MSI table streams.
+    n_subs = mol.MAX_MSI_WARNINGS + 5
+    dir_secs = (n_subs + 1 + 3) // 4
+    fat_secs = (dir_secs + 16 + 127) // 128
+    fat_table = [0xFFFFFFFD] * fat_secs + [fat_secs + i + 1 for i in range(dir_secs - 1)] + [endchain]
+    fat_table += [nostream] * (fat_secs * 128 - len(fat_table))
+    d_chunks = [_dentry("Root Entry", 5, endchain, 0, nostream, nostream, 1)]
+    for i, (nm, _) in enumerate(many_entries, start=1):
+        d_chunks.append(_dentry(nm, 1, 0, 0, nostream, i + 1 if i < n_subs else nostream, nostream))
+    hdr_m = bytearray(ss)
+    hdr_m[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    struct.pack_into("<5H", hdr_m, 24, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<9I", hdr_m, 40, 0, fat_secs, fat_secs, 0, 4096, endchain, 0, endchain, 0)
+    struct.pack_into("<109I", hdr_m, 76, *(list(range(fat_secs)) + [nostream] * (109 - fat_secs)))
+    raw_many = bytes(hdr_m) + struct.pack(f"<{len(fat_table)}I", *fat_table) + b"".join(d_chunks).ljust(dir_secs * ss, b"\x00")
+    many_path = tmp_path / "many_sub.msi"
+    many_path.write_bytes(raw_many)
+    many_ctx = windows_loader.load_windows_sample(many_path, AnalysisConfig(online=False), KIND_WINDOWS_MSI)
+    assert many_ctx.apk_validation_ok is False
+
+    # 7) Rejected binary .css (not an EndpointsAnalyzer resource target) stays counted as a failed resource.
+    z_css = tmp_path / "css_bin.zip"
+    with zipfile.ZipFile(z_css, "w") as zf:
+        zf.writestr("base.txt", b"hello https://base.synthetic.test/ok")
+        zf.writestr("style.css", b"\x00\x01\x02\x03\x04\x05binary-css")
+    rep_css = pipeline.run(
+        windows_loader.load_windows_sample(z_css, AnalysisConfig(online=False), KIND_WINDOWS_ZIP),
+        AnalysisConfig(online=False),
+    )
+    assert rep_css.meta.get("resource_files_read_failed") == 1
+    assert visibility._resource_visibility(rep_css.meta)[0] == visibility.VIS_PARTIAL
+
+    # 8) Reversed-order overlapping CAB folder (later folder starts before earlier but extends into it) is rejected.
+    rev_cab = bytearray(build_cab([(0, [(b"", 0), (b"", 0)]), (0, [(b"", 0), (b"", 0), (b"", 0)])], [(b"a", 0, 0, 0), (b"b", 0, 0, 1)]))
+    c0 = struct.unpack_from("<I", rev_cab, 36)[0]
+    struct.pack_into("<I", rev_cab, 36, c0 + 8)
+    struct.pack_into("<I", rev_cab, 44, c0)
+    rev_res = mol.parse_cab(bytes(rev_cab))
+    assert "cab_overlapping_folder" in rev_res.warnings and rev_res.truncated is True
+
+    # 9) Rejected >256-char ZIP members do not collide with a valid 256-char member or with each other.
+    valid_256 = ("a" * 252) + ".txt"
+    assert len(valid_256) == 256
+    z_len = tmp_path / "long_names.zip"
+    with zipfile.ZipFile(z_len, "w") as zf:
+        zf.writestr(valid_256, b"https://keep256.synthetic.test/live")
+        zf.writestr(valid_256 + "1111", b"bad1")
+        zf.writestr(valid_256 + "2222", b"bad2")
+    rep_len = pipeline.run(
+        windows_loader.load_windows_sample(z_len, AnalysisConfig(online=False), KIND_WINDOWS_ZIP),
+        AnalysisConfig(online=False),
+    )
+    assert "https://keep256.synthetic.test/live" in _endpoint_values(rep_len)
+    assert rep_len.meta["windows_pe"]["zip_excluded_count"] == 2
+
+    # 10) Noncontiguous 2 MiB strided memoryview stays bounded in parse_url_shortcut.
+    backing = bytearray(b"A" * (4 * 1024 * 1024))
+    strided = memoryview(backing)[slice(None, None, 2)]
+    tracemalloc.start()
+    try:
+        mol.parse_url_shortcut(strided)
+        _cur, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 512 * 1024
+

@@ -149,10 +149,9 @@ _CONTROL_INDEX_KEYS = (
     "zip_unsupported_compression_count",
     "zip_unsafe_member_count",
     "zip_excluded_count",
-    "zip_text_in_declared_count",
+    "zip_excluded_declared",
     "sideload_candidate_count",
     "shortcut_parse_failed",
-    "parsed_url_members",
 )
 _ASAR_SKIP_WARN_PREFIXES = (
     "asar_unsafe_path:",
@@ -347,6 +346,7 @@ class _WinOut:
         self.records: list[DexStringRecord] = []
         self.record_bytes = 0
         self.records_truncated = False
+        self.records_budget_exhausted = False
         self.native_libs: list[str] = []
         self.read_failures: dict[str, str] = {}
         self.package_name = ""
@@ -382,6 +382,7 @@ class _WinOut:
         cost = len(value.encode("utf-8", "replace")) + loc_cost
         if len(self.records) >= MAX_TOTAL_RECORDS or self.record_bytes + cost > MAX_TOTAL_RECORD_BYTES:
             self.records_truncated = True
+            self.records_budget_exhausted = True
             return False
         self.records.append(DexStringRecord(value=value, provenance=provenance, locator=locator))
         self.record_bytes += cost
@@ -750,10 +751,6 @@ def _attach_shortcut(out: _WinOut, rel: str, data: bytes) -> None:
         url_list = cast("list[dict[str, str]]", out.summary.setdefault("url_shortcuts", []))
         if len(url_list) < MAX_SHORTCUTS:
             url_list.append({"member": rel, **url_map})
-        if url_map.get("URL"):
-            parsed_urls = cast("list[str]", out.summary.setdefault("parsed_url_members", []))
-            if len(parsed_urls) < MAX_SHORTCUTS:
-                parsed_urls.append(rel)
         for key in ("URL", "IconFile", "WorkingDirectory"):
             val = url_map.get(key, "")
             if val:
@@ -1115,7 +1112,7 @@ def _load_msi(path: Path, config: AnalysisConfig) -> SnapshotContext:
     msi_res = msi_ole_loader.parse_msi(data)
     out = _WinOut(KIND_WINDOWS_MSI)
     out.summary["container_filename"] = path.name
-    tables_missing = "msi_tables_missing" in msi_res.warnings
+    tables_missing = msi_res.tables_missing
     out.summary["msi"] = msi_res.summary()
     out.summary["msi_ok"] = msi_res.ok
     if tables_missing:
@@ -1205,7 +1202,7 @@ def _load_msi(path: Path, config: AnalysisConfig) -> SnapshotContext:
     if not out.package_name and prod_name:
         out.package_name = prod_name
 
-    records_open = not out.records_truncated
+    records_open = not out.records_budget_exhausted
     if records_open:
         for pkey, pval in sorted(msi_res.properties.items()):
             if not out.add_record(
@@ -1354,7 +1351,7 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                             fold_set.discard(rel)
                             if not fold_set:
                                 bundle.folds.pop(rel.casefold(), None)
-                        bundle.notes[rel[:256]] = "internal_prefix" if bad_reason == "internal" else "path_traversal"
+                        bundle.notes[rel] = "internal_prefix" if bad_reason == "internal" else "path_traversal"
                 members = list(bundle.sizes)
                 primary_exe_rel = min(
                     (rel for rel in members if rel.lower().endswith(".exe")),
@@ -1445,7 +1442,8 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                                 _attach_shortcut(out, rel, tblob)
                             prepared = _prepare_text_file(rel, tblob)
                             if prepared is not None:
-                                out.add_file(rel, prepared, count_budget_omission=False)
+                                if not out.add_file(rel, prepared, count_budget_omission=False):
+                                    bundle.notes.setdefault(rel, "total_budget")
                             else:
                                 bundle.notes.setdefault(rel, "binary_text_skipped")
 
@@ -1467,18 +1465,24 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                     out.summary["zip_unsafe_member_count"] = unsafe_cnt
                 if bundle.notes:
                     out.summary["zip_excluded_count"] = len(bundle.notes)
-                    out.summary["member_notes"] = dict(sorted(bundle.notes.items())[:MAX_LISTED])
+                    out.summary["member_notes"] = {
+                        (
+                            k if len(k) <= 256
+                            else f"{k[:240]}...#{hashlib.sha256(k.encode('utf-8', 'replace')).hexdigest()[:12]}"
+                        ): v
+                        for k, v in sorted(bundle.notes.items())[:MAX_LISTED]
+                    }
                     out.summary["warnings"].append("zip_members_excluded")
                 extra_native = {k for k in bundle.notes if _is_native_win(k)} | set(zip_sl_unreadable)
                 if extra_native:
                     out.summary["archived_native_count"] = int(out.summary.get("archived_native_count", 0)) + len(extra_native)
                 declared = dict(bundle.sizes)
-                zip_text_in_decl = sum(
-                    1 for k in bundle.notes
-                    if k in declared and _is_text_win(k) and k not in out.files
+                zip_excl_decl = sorted(
+                    k for k in bundle.notes
+                    if k in declared and k not in out.files
                 )
-                if zip_text_in_decl:
-                    out.summary["zip_text_in_declared_count"] = zip_text_in_decl
+                if zip_excl_decl:
+                    out.summary["zip_excluded_declared"] = zip_excl_decl[:4096]
         except ApkParseError:
             raise
         except ios_loader._ZIP_ERRORS as exc:

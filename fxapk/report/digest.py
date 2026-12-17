@@ -63,10 +63,42 @@ _ADVICE_RANK = {"建议调证": 0, "待核": 1, "无需调证": 2}
 _CONF_RANK = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2}
 _UI_OBSERVATION_STATUSES = frozenset({"complete", "partial", "failed", "unavailable", "skipped", "unknown"})
-_WIN_USER_PATH_RE = re.compile(
-    r"""(?i)([a-z]:[\\/]+users[\\/]+|\\\\[^\\/\s"']+\\+(?:[a-z]\$\\+)?users\\+|/(?:home|users)/)([^\\/\s"']+)([\\/]+|$|(?=[\s"']))"""
+_WIN_USER_PATH_PREFIX_RE = re.compile(
+    r"""(?i)(?:[a-z]:[\\/]+users[\\/]+|\\\\[^\\/\s"']+\\+(?:[a-z]\$\\+)?users\\+|/(?:home|users)/)"""
+)
+_WIN_USER_TRAIL_RE = re.compile(
+    r"""[\\/\r\n"<>|;:]|'(?=$|[\s,;)\]])|\s+(?:--?|/|[a-zA-Z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)"""
 )
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
+
+
+def _redact_user_paths(text: str) -> str:
+    """Redact full user-directory segments (including spaces/apostrophes) while keeping trailing flags."""
+    low = text.lower()
+    if "users" not in low and "/home/" not in low:
+        return text
+    out: list[str] = []
+    pos = 0
+    for match in _WIN_USER_PATH_PREFIX_RE.finditer(text):
+        start, end = match.span()
+        if start < pos:
+            continue
+        quote_before = text[start - 1] if start > 0 and text[start - 1] in {"'", '"'} else ""
+        stop_m = _WIN_USER_TRAIL_RE.search(text, end)
+        seg_end = stop_m.start() if stop_m is not None else len(text)
+        if quote_before == "'":
+            q_idx = text.find("'", end, seg_end)
+            if q_idx != -1:
+                seg_end = q_idx
+        if seg_end <= end:
+            continue
+        out.append(text[pos:end])
+        out.append("[REDACTED]")
+        pos = seg_end
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _dedup_strs(items: list[str]) -> list[str]:
@@ -1018,7 +1050,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
 
     raw_package = meta.get("package_name") or report.get("package_name")
     if redact and isinstance(raw_package, str):
-        raw_package = scrub_urls(scrub_pii(_WIN_USER_PATH_RE.sub(r"\1[REDACTED]\3", raw_package))[0])[0]
+        raw_package = scrub_urls(scrub_pii(_redact_user_paths(raw_package))[0])[0]
 
     digest: dict[str, Any] = {
         "package": raw_package,
@@ -1195,7 +1227,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         def _scrub_win_text(text: str, limit: int, *, scrub_user_path: bool = True) -> str:
             if not redact:
                 return text[:limit]
-            cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED]\3", text) if scrub_user_path else text
+            cleaned = _redact_user_paths(text) if scrub_user_path else text
             return scrub_urls(scrub_pii(cleaned)[0])[0][:limit]
 
         for key in (

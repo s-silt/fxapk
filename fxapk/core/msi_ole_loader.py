@@ -20,7 +20,7 @@ import struct
 import uuid
 import zlib
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 from fxapk.core import cms_pkcs7
 from fxapk.core.models import CertInfo
@@ -219,6 +219,7 @@ class MsiParseResult:
         default_factory=list[cms_pkcs7.ParsedCertDetail]
     )
     truncated: bool = False
+    tables_missing: bool = False
     warnings: list[str] = field(default_factory=list[str])
     errors: list[str] = field(default_factory=list[str])
 
@@ -603,6 +604,7 @@ class _Msi:
         self.strings: list[str] = [""]
         self.ref_size = 2
         self.columns: dict[str, _Schema] = {}
+        self.capped_tables: set[str] = set()
         self.payload_left = MAX_MSI_PAYLOAD_BYTES
         self.cab_comp_left = MAX_CAB_COMPRESSED_BYTES
         self.cab_blocks_left = MAX_CAB_BLOCKS
@@ -619,13 +621,15 @@ class _Msi:
                 visited.add(nid)
                 node = cfb.by_index.get(nid)
                 if node is None:
-                    self.warn("cfb_dir_bad_sibling", truncated=False)
+                    self.warn("cfb_dir_bad_sibling")
                     continue
                 reachable.append(node)
                 if node.right != _NOSTREAM:
                     stack.append(node.right)
                 if node.left != _NOSTREAM:
                     stack.append(node.left)
+            if stack:
+                self.warn("cfb_dir_tree_cap_reached")
         reachable.sort(key=lambda e: e.index)
         for entry in reachable:
             if entry.obj_type == 1:
@@ -692,6 +696,8 @@ class _Msi:
         return rows
 
     def schema(self, table: str, data: bytes) -> _Schema | None:
+        if table in self.capped_tables:
+            return None
         cols = self.columns.get(table)
         required = _REQUIRED_COLUMNS.get(table, frozenset[str]())
         if cols and required <= {name for name, _ in cols}:
@@ -725,6 +731,7 @@ def _text(row: dict[str, str | int | None], key: str) -> str:
 def _parse_tables(ctx: _Msi) -> None:
     result = ctx.result
     if not any(name.startswith("!") for name in ctx.streams):
+        result.tables_missing = True
         ctx.warn("msi_tables_missing", truncated=False)
         return
     pool_entry = ctx.streams.get("!_StringPool")
@@ -761,6 +768,7 @@ def _parse_tables(ctx: _Msi) -> None:
                     ctx.warn(f"msi_table_column_cap_reached:{tname_s}")
                 continue
             bucket.setdefault(number, (_text(row, "Name"), ctype & 0xFFFF))
+        ctx.capped_tables = capped_tables
         ctx.columns = {
             table: [(name, _column_kind(ctype)) for _, (name, ctype) in sorted(cols.items())]
             for table, cols in grouped.items()
@@ -1068,17 +1076,21 @@ def _cab_folder(cab: _Cab, coff: int, ndata: int, ctype: str, cb_data_res: int) 
         if pos in cab.seen_data_offsets or any(s <= pos < e for s, e in cab.folder_spans):
             cab.warn("cab_overlapping_folder")
             break
-        if pos + 8 + cb_data_res > n:
+        hdr_len = 8 + cb_data_res
+        if pos + hdr_len > n:
             cab.warn("cab_data_truncated")
+            break
+        _csum, cb_data, cb_uncomp = struct.unpack_from("<IHH", buf, pos)
+        blk_end = pos + hdr_len + cb_data
+        if blk_end > n:
+            cab.warn("cab_data_truncated")
+            break
+        if any(pos < e and blk_end > s for s, e in cab.folder_spans):
+            cab.warn("cab_overlapping_folder")
             break
         cab.blocks_left -= 1
         cab.seen_data_offsets.add(pos)
-        _csum, cb_data, cb_uncomp = struct.unpack_from("<IHH", buf, pos)
-        hdr_len = 8 + cb_data_res
         pos += hdr_len
-        if pos + cb_data > n:
-            cab.warn("cab_data_truncated")
-            break
         charge_comp = max(8, hdr_len + cb_data)
         if charge_comp > cab.comp_budget:
             cab.warn("cab_compressed_budget_exhausted")
@@ -1514,10 +1526,50 @@ def _decode_url_text(buf: bytes) -> str:
         return buf.decode("cp1252", "replace")
 
 
+def _head_bytes(data: bytes | bytearray | memoryview, limit: int) -> bytes:
+    """Copy at most ``limit`` bytes, slicing noncontiguous memoryviews before materializing."""
+    if limit <= 0:
+        return b""
+    if not isinstance(data, memoryview):
+        return bytes(data[:limit])
+    if data.nbytes == 0:
+        return b""
+    if data.c_contiguous:
+        return bytes(data.cast("B")[:limit])
+    if data.ndim == 0:
+        return data.tobytes()[:limit]
+    if data.ndim == 1:
+        step = max(1, data.itemsize)
+        return data[:(limit + step - 1) // step].tobytes()[:limit]
+    chunks = bytearray()
+    stack: list[tuple[memoryview, int]] = [(data, 0)]
+    while stack and len(chunks) < limit:
+        cur, axis = stack.pop()
+        rem = limit - len(chunks)
+        if cur.c_contiguous:
+            chunks += cur.cast("B")[:rem]
+        elif axis >= cur.ndim - 1:
+            step = max(1, cur.itemsize)
+            sel: tuple[Any, ...] = (0,) * axis + (slice(0, (rem + step - 1) // step),)
+            chunks += cast("memoryview", cur[sel]).tobytes()[:rem]
+        else:
+            shape = cur.shape
+            if shape is None or axis >= len(shape):
+                continue
+            dim = shape[axis]
+            if dim <= 0:
+                continue
+            row_b = max(1, cur.nbytes // dim)
+            need = min(dim, (rem + row_b - 1) // row_b)
+            for idx in range(need - 1, -1, -1):
+                sel = (slice(None),) * axis + (slice(idx, idx + 1),)
+                stack.append((cast("memoryview", cur[sel]), axis + 1))
+    return bytes(chunks)
+
+
 def parse_url_shortcut(data: bytes | bytearray | memoryview) -> dict[str, str]:
     """Read ``[InternetShortcut]`` keys from a ``.url`` file verbatim. Never raises."""
-    mv = memoryview(data)
-    buf = bytes(mv.cast("B")[:MAX_URL_BYTES]) if mv.c_contiguous else bytes(data)[:MAX_URL_BYTES]
+    buf = _head_bytes(data, MAX_URL_BYTES)
     out: dict[str, str] = {}
     in_section = False
     for line in _clean(_decode_url_text(buf)).splitlines():
