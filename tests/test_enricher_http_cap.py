@@ -160,3 +160,133 @@ def test_injected_session_is_not_overridden() -> None:
 
     sentinel = object()
     assert RipeStatBgpEnricher(session=sentinel)._http is sentinel
+
+
+def test_guarded_get_pins_real_client_with_trust_env_false(monkeypatch) -> None:  # noqa: ANN001
+    """真实 HTTP 客户端走 guarded_get 重定向链时，保留真实 Session.get，逐跳钉定 IP 并拦截超限 302。"""
+    import io
+    import requests as _rq
+
+    from fxapk.config import fetch as fetchmod
+
+    hops: list[dict[str, object]] = []
+    real_build = fetchmod._build_guarded_session
+
+    def _make_raw_resp(status_code: int, headers: dict[str, str], body: bytes) -> _rq.Response:
+        resp = _rq.Response()
+        resp.status_code = status_code
+        resp.headers.update(headers)
+        resp.raw = io.BytesIO(body)
+        resp.encoding = "utf-8"
+        resp._content = False  # type: ignore[assignment]
+        resp._content_consumed = False  # type: ignore[attr-defined]
+        return resp
+
+    def _spy_build(pinned_hosts=None):  # noqa: ANN001, ANN202
+        sess = real_build(pinned_hosts=pinned_hosts)
+        assert sess is not None
+        adapter = sess.get_adapter("https://rdap.example.test")
+        entry: dict[str, object] = {"pinned_hosts": pinned_hosts, "trust_env": sess.trust_env}
+        hops.append(entry)
+
+        def _fake_send(request, **kwargs):  # noqa: ANN001, ANN202
+            entry["url"] = request.url
+            entry["stream"] = kwargs.get("stream")
+            entry["proxies"] = kwargs.get("proxies")
+            if "rdap.example.test" in (request.url or ""):
+                return _make_raw_resp(302, {"Location": "https://reg.example.test/domain/x"}, b"redirect")
+            return _make_raw_resp(200, {}, b'{"ok":true}')
+
+        monkeypatch.setattr(adapter, "send", _fake_send)
+        return sess
+
+    ip_map = {
+        "rdap.example.test": ["8.8.8.8"],
+        "reg.example.test": ["8.8.4.4"],
+        "big302.example.test": ["8.8.8.8"],
+    }
+    def _in_memory_request(self, method, url, **kw):  # noqa: ANN001, ANN202
+        prep = self.prepare_request(_rq.Request(method, url, headers=kw.get("headers"), params=kw.get("params")))
+        settings = self.merge_environment_settings(prep.url, kw.get("proxies") or {}, kw.get("stream"), kw.get("verify"), kw.get("cert"))
+        return self.send(prep, timeout=kw.get("timeout"), allow_redirects=kw.get("allow_redirects", True), **settings)
+
+    monkeypatch.setattr(_rq.Session, "request", _in_memory_request)
+    monkeypatch.setattr(_http, "_resolve_public_ips", lambda host: list(ip_map.get(host, [])))
+    monkeypatch.setattr(_http, "_build_guarded_session", _spy_build)
+    resp = _http.guarded_get(
+        _http.capped_requests,
+        "https://rdap.example.test/domain/x",
+        proxies={"https": "http://127.0.0.1:9"},
+        stream=False,
+    )
+    assert resp._content == b'{"ok":true}'
+    assert hops == [
+        {
+            "pinned_hosts": {"rdap.example.test": ("8.8.8.8",)},
+            "trust_env": False,
+            "url": "https://rdap.example.test/domain/x",
+            "stream": True,
+            "proxies": {},
+        },
+        {
+            "pinned_hosts": {"reg.example.test": ("8.8.4.4",)},
+            "trust_env": False,
+            "url": "https://reg.example.test/domain/x",
+            "stream": True,
+            "proxies": {},
+        },
+    ]
+
+    # 超限 302 响应体在 _cap_body 前不得被 resolve_redirects 隐式预读进内存。
+    class _TrackingRaw(io.BytesIO):
+        def __init__(self, data: bytes) -> None:
+            super().__init__(data)
+            self.reads: list[int] = []
+
+        def read(self, size: int = -1) -> bytes:
+            chunk = super().read(size)
+            self.reads.append(len(chunk))
+            return chunk
+
+    tracked = _TrackingRaw(b"Z" * 100_000)
+
+    def _big302_build(pinned_hosts=None):  # noqa: ANN001, ANN202
+        sess = real_build(pinned_hosts=pinned_hosts)
+        assert sess is not None
+        adapter = sess.get_adapter("https://big302.example.test")
+
+        def _fake_big_send(request, **kwargs):  # noqa: ANN001, ANN202
+            r = _make_raw_resp(302, {"Location": "https://reg.example.test/next"}, b"")
+            r.raw = tracked
+            return r
+
+        monkeypatch.setattr(adapter, "send", _fake_big_send)
+        return sess
+
+    monkeypatch.setattr(_http, "_MAX_RESPONSE_BYTES", 16)
+    monkeypatch.setattr(_http, "_build_guarded_session", _big302_build)
+    with pytest.raises(_http.ResponseTooLarge):
+        _http.guarded_get(_http.capped_requests, "https://big302.example.test/r")
+    assert sum(tracked.reads) < 100_000
+
+
+def test_guarded_get_mock_session_spec_triggers_zero_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mock(spec=requests.Session) 不得被误判为真实会话，首跳保持零 DNS 解析。"""
+    from unittest.mock import Mock
+
+    import requests
+
+    def _forbid_dns(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("offline Mock(spec=Session) must not resolve DNS")
+
+    monkeypatch.setattr(_http.socket, "getaddrinfo", _forbid_dns)
+    fake_resp = requests.Response()
+    fake_resp.status_code = 200
+    fake_resp._content = b"ok"
+    mock_session = Mock(spec=requests.Session)
+    mock_session.get.return_value = fake_resp
+    assert _http._is_real_http_client(mock_session) is False
+    with requests.Session() as real_session:
+        assert _http._is_real_http_client(real_session) is True
+    got = _http.guarded_get(mock_session, "https://offline-mock.example.test/ok")
+    assert got is fake_resp

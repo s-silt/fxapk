@@ -261,11 +261,13 @@ def test_reserved_ip_fields_preserve_original_extraction(monkeypatch):
 
 @pytest.mark.parametrize("declared,expected", [("69", 69), (None, None), ("invalid", None)])
 def test_fetch_copies_response_metadata_without_changing_bytes(monkeypatch, declared, expected):
+    import ipaddress
     from types import SimpleNamespace
+    from tests.doc_addresses import GLOBAL_FIXTURE_IP
     response = SimpleNamespace(status_code=200, headers={"Content-Length": declared, "Content-Encoding": "gzip"},
                                iter_content=lambda size: iter([BLOB]), close=lambda: None)
-    monkeypatch.setattr(fetch, "_target_is_safe", lambda url: (True, ""))
-    monkeypatch.setattr(fetch, "_build_guarded_session", lambda: SimpleNamespace(get=lambda *a, **k: response, close=lambda: None))
+    monkeypatch.setattr(fetch, "_checked_addresses", lambda url: ([ipaddress.ip_address(GLOBAL_FIXTURE_IP)], ""))
+    monkeypatch.setattr(fetch, "_build_guarded_session", lambda **k: SimpleNamespace(get=lambda *a, **kw: response, close=lambda: None))
     fetched = fetch.fetch_config_object(URL)
     assert fetched.ok and fetched.raw == BLOB
     assert fetched.declared_length == expected and fetched.content_encoding == "gzip"

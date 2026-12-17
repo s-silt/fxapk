@@ -105,8 +105,10 @@ _SNIPPET_MAX = 160
 _KIND_TELEGRAM_BOT = "telegram_bot"
 _KIND_WEBHOOK = "im_webhook"
 
-# Telegram getMe 在线验证超时（秒）；仅在 online 能力下才会真的发请求。
+# Telegram getMe 在线验证超时（秒）与响应体上限；仅在授权主动富化阶段使用。
 _GETME_TIMEOUT = 8
+_GETME_MAX_BYTES = 64 * 1024
+_TELEGRAM_API_HOST = "api.telegram.org"  # leak-scan: allow Telegram Bot API 官方固定域名，非样本目标
 
 
 @dataclass
@@ -358,7 +360,7 @@ class ContactsAnalyzer(BaseAnalyzer):
             if vendor:
                 subject = vendor
         elif ctype.kind == _KIND_TELEGRAM_BOT:
-            note = f"{note} {self._maybe_getme(hit.value, ctx)}"
+            note = f"{note} {self._static_getme_note(ctx)}"
 
         return Lead(
             category=LeadCategory.CHANNEL,
@@ -371,47 +373,67 @@ class ContactsAnalyzer(BaseAnalyzer):
             notes=note.strip(),
         )
 
-    def _maybe_getme(self, token: str, ctx: "AnalysisContext") -> str:
-        """Telegram bot token 在线验证（getMe）—— **默认 OFF**。
-
-        默认不发：getMe 会用**接料人自己的 token** 主动触其 live bot，在 bot 持有者侧留下
-        可观测痕迹、可能致 token 被撤换（对照 enrichers/asn.py 对明文 ip-api 的告警范式）。须**同时**满足
-        ①online 能力（ctx.config.online）②``authorized-active`` 模式（ctx.config.mode，操作者
-        明确授权主动探测）才尝试发 getMe——与 pipeline 对主动富化器的门控同一原则。失败（token
-        失效 / 无网）优雅降级、保留静态 token 线索不丢。返回写入 Lead.notes 的告警 / 验证结果片段。
-        """
+    @staticmethod
+    def _static_getme_note(ctx: "AnalysisContext") -> str:
+        """静态分析阶段绝不发起网络请求，仅记录未验证/待授权主动富化提示。"""
         if not _ctx_online(ctx):
             return (
                 "未验证：默认离线未发 getMe（主动请求 api.telegram.org 会在对方侧留下"
                 "可观测痕迹、可能致 token 被撤换）；如需在线核验请显式启用 online 能力。"
             )
         if _ctx_mode(ctx) != ANALYSIS_MODE_AUTHORIZED_ACTIVE:
-            # ★ passive（默认）：getMe 会用**接料人自己的 token** 触其 live bot，属主动触达
-            #   （在对方侧留下可观测痕迹），与被动分析定位冲突 → 不发，只留静态 token 线索。
-            #   须 --mode authorized-active（操作者明确授权）才在线核验。
             return (
                 "未验证：passive 模式未发 getMe（用接料人 token 主动触其 live bot 会在对方侧留下可观测痕迹）；"
                 "如确需在线核验请显式 --mode authorized-active。"
             )
+        return (
+            "未验证：静态分析阶段不发起网络请求；Telegram getMe 核验已迁入授权主动富化阶段"
+            "（经 pinned_transport 执行）。"
+        )
+
+    def _maybe_getme(self, token: str, ctx: "AnalysisContext") -> str:
+        """Telegram bot token 在线核验（仅限授权主动富化阶段调用，默认 OFF）。"""
+        if not _ctx_online(ctx):
+            return self._static_getme_note(ctx)
+        if _ctx_mode(ctx) != ANALYSIS_MODE_AUTHORIZED_ACTIVE:
+            return self._static_getme_note(ctx)
         username = self._getme_username(token)
         if username:
             return f"getMe 在线验证通过：bot @{username}。"
         return "getMe 在线验证失败（token 可能已失效 / 无网）；保留静态 token 线索待人工核实。"
 
     def _getme_username(self, token: str) -> str | None:
-        """实际调 https://api.telegram.org/bot<token>/getMe 拿 bot username。
+        """经 ``pinned_transport`` 钉定会话调 Telegram Bot API ``getMe``。
 
-        全异常吞掉（不抛、不静默——记 warning），失败返回 None。仅在 online **且**
-        authorized-active 模式下被调用（passive 默认不发，见调用点门控）。
+        仅在授权主动富化阶段调用：禁用环境代理（``trust_env=False``）、禁止重定向、流式限体。
+        全异常捕获并记录脱敏日志（绝不打印 token）。
         """
-        try:
-            import requests
+        import json as _json
 
-            resp = requests.get(
-                f"https://api.telegram.org/bot{token}/getMe", timeout=_GETME_TIMEOUT
+        if not token or any(ch in token for ch in "/?#\\ \t\r\n"):
+            return None
+        url = f"https://{_TELEGRAM_API_HOST}/bot{token}/getMe"
+        session: Any = None
+        resp: Any = None
+        try:
+            from fxapk.config.fetch import _build_guarded_session, _checked_addresses
+            from fxapk.enrichers._http import _cap_body
+
+            candidates, why = _checked_addresses(url)
+            if not candidates:
+                logger.warning("[%s] Telegram getMe 目标地址被拒绝：%s", self.name, why)
+                return None
+            session = _build_guarded_session(
+                pinned_hosts={_TELEGRAM_API_HOST: tuple(str(ip) for ip in candidates)}
             )
-            resp.raise_for_status()
-            payload = resp.json()
+            if session is None:
+                logger.warning("[%s] Telegram getMe 钉定传输守卫不可用，跳过", self.name)
+                return None
+            resp = session.get(url, timeout=_GETME_TIMEOUT, stream=True, allow_redirects=False)
+            if getattr(resp, "status_code", 0) != 200:
+                return None
+            capped = _cap_body(resp, _GETME_MAX_BYTES)
+            payload = _json.loads(capped.content.decode("utf-8", "replace"))
         except Exception as exc:  # noqa: BLE001 — getMe 失败不得炸主流程
             logger.warning(
                 "[%s] Telegram getMe 失败（保留静态线索）：%s",
@@ -419,6 +441,17 @@ class ContactsAnalyzer(BaseAnalyzer):
                 safe_exception_diagnostic(exc),
             )
             return None
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[%s] 关闭 getMe 响应失败：%s", self.name, type(exc).__name__)
+            if session is not None:
+                try:
+                    session.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("[%s] 关闭 getMe 会话失败：%s", self.name, type(exc).__name__)
         if not isinstance(payload, dict) or not payload.get("ok"):
             return None
         result = payload.get("result")
@@ -614,6 +647,29 @@ def _webhook_vendor(url: str) -> str | None:
         if domain in low:
             return vendor
     return None
+
+
+def enrich_telegram_bot_leads(leads: list[Lead], config: Any) -> int:
+    """授权主动富化入口：仅在 ``online=True`` 且 ``authorized-active`` 下执行 getMe 核验。"""
+    if not bool(getattr(config, "online", False)):
+        return 0
+    if getattr(config, "mode", ANALYSIS_MODE_PASSIVE) != ANALYSIS_MODE_AUTHORIZED_ACTIVE:
+        return 0
+    from types import SimpleNamespace
+
+    analyzer = ContactsAnalyzer()
+    ctx_proxy: Any = SimpleNamespace(config=config)
+    updated = 0
+    for lead in leads:
+        if lead.category != LeadCategory.CHANNEL or "Telegram" not in (lead.subject or ""):
+            continue
+        existing = lead.notes or ""
+        if "getMe 在线验证" in existing:
+            continue
+        verdict = analyzer._maybe_getme(lead.value, ctx_proxy)
+        lead.notes = f"{existing} {verdict}".strip()
+        updated += 1
+    return updated
 
 
 def _ctx_online(ctx: "AnalysisContext") -> bool:

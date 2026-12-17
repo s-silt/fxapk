@@ -401,3 +401,62 @@ def test_remote_config_fetch_count_is_capped(monkeypatch, tmp_path) -> None:
     pipeline._stage_remote_config_fetch(st)
     assert len(st.meta["remote_config_artifacts"]) == pipeline._MAX_REMOTE_CONFIG_FETCHES
     assert st.meta["remote_config_fetch_capped"] == 10 - pipeline._MAX_REMOTE_CONFIG_FETCHES
+
+
+def test_fetch_pins_preresolved_ip_without_second_dns_lookup(monkeypatch) -> None:
+    """fetch_config_object 仅预解析一次，并将公网 IP 直接钉定至底层 Socket（trust_env=False）。"""
+    pytest.importorskip("requests")
+    from fxapk.config import fetch as fetchmod
+    from fxapk.core import pinned_transport
+
+    dns_calls = 0
+
+    def _fake_getaddrinfo(host, port, *a, **k):  # noqa: ANN001, ANN202
+        nonlocal dns_calls
+        dns_calls += 1
+        assert host == "cfg.example.test"
+        return [(2, 1, 6, "", ("8.8.4.4", 0))]
+
+    monkeypatch.setattr(fetchmod.socket, "getaddrinfo", _fake_getaddrinfo)
+    captured: dict[str, object] = {}
+    real_build = fetchmod._build_guarded_session
+
+    def _spy_build(pinned_hosts=None):  # noqa: ANN001, ANN202
+        captured["pinned_hosts"] = pinned_hosts
+        sess = real_build(pinned_hosts=pinned_hosts)
+        captured["trust_env"] = sess.trust_env if sess is not None else None
+        return sess
+
+    monkeypatch.setattr(fetchmod, "_build_guarded_session", _spy_build)
+    _patch_session_get(monkeypatch, lambda self, *a, **k: _FakeResp(200, {}, (b"ok",)))
+    res = fetch_config_object("https://cfg.example.test/c.bin")
+    assert res.ok is True
+    assert dns_calls == 1
+    assert captured["pinned_hosts"] == {"cfg.example.test": ("8.8.4.4",)}
+    assert captured["trust_env"] is False
+
+    monkeypatch.setattr(pinned_transport, "resolve_public", lambda *a, **k: pytest.fail("禁止二次 DNS"))
+    connected: list[tuple[list[str], int]] = []
+
+    def _fake_connect(addrs, port, **kw):  # noqa: ANN001, ANN202
+        connected.append((list(addrs), port))
+        return _FakeSock("8.8.4.4")
+
+    monkeypatch.setattr(pinned_transport, "connect_first", _fake_connect)
+    if fetchmod._GUARDED_ADAPTER_CLS is not None:
+        real_sess = real_build(pinned_hosts={"cfg.example.test": ("8.8.4.4",)})
+        assert real_sess is not None
+        try:
+            assert real_sess.trust_env is False
+            adapter = real_sess.get_adapter("https://cfg.example.test")
+            pool = adapter.poolmanager.connection_from_url("https://cfg.example.test")
+            conn = pool._new_conn()
+            conn._new_conn()
+            assert connected == [(["8.8.4.4"], 443)]
+            assert getattr(conn, "peer_ip", None) == "8.8.4.4"
+            other_pool = adapter.poolmanager.connection_from_url("https://other.example.test")
+            other_conn = other_pool._new_conn()
+            with pytest.raises(fetchmod._BlockedPeerError):
+                other_conn._new_conn()
+        finally:
+            real_sess.close()

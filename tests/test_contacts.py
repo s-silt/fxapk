@@ -398,3 +398,36 @@ def test_extract_required_literals_respects_rx_flags_and_missing_parser(monkeypa
     # Missing private parser module degrades gracefully to (0, ()) without crashing
     monkeypatch.setattr(contacts_mod, "_sre_parse", None)
     assert _extract_required_literals(rx.pattern, rx.flags) == (0, ())
+
+
+def test_contacts_static_analyze_has_no_network_and_no_bare_requests(monkeypatch):
+    """contacts.py 不含裸 requests.get；静态 analyze 即使在 authorized-active 下也不发网络请求。"""
+    import inspect
+
+    from fxapk.analyzers import contacts as contacts_mod
+    from fxapk.core.models import ANALYSIS_MODE_AUTHORIZED_ACTIVE, ANALYSIS_MODE_PASSIVE, AnalysisConfig
+
+    src = inspect.getsource(contacts_mod)
+    assert "import requests" not in src
+    assert "requests.get(" not in src
+
+    def _boom(_self, _token):
+        raise AssertionError("静态分析阶段不得触发 getMe 网络请求")
+
+    monkeypatch.setattr(ContactsAnalyzer, "_getme_username", _boom)
+    ctx = FakeContext(dex_strings=[f"botToken={_VALID_BOT_TOKEN}"], online=True)
+    ctx.config = AnalysisConfig(online=True, mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE)
+    result = ContactsAnalyzer().analyze(ctx)
+    tg = [l for l in _channel_leads(result) if "Telegram" in (l.subject or "")]
+    assert len(tg) == 1
+    assert "未验证" in (tg[0].notes or "")
+
+    assert contacts_mod.enrich_telegram_bot_leads(result.leads, AnalysisConfig(online=False)) == 0
+    assert contacts_mod.enrich_telegram_bot_leads(
+        result.leads, AnalysisConfig(online=True, mode=ANALYSIS_MODE_PASSIVE)
+    ) == 0
+    monkeypatch.setattr(ContactsAnalyzer, "_getme_username", lambda _s, _t: "verified_bot")
+    assert contacts_mod.enrich_telegram_bot_leads(
+        result.leads, AnalysisConfig(online=True, mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE)
+    ) == 1
+    assert "@verified_bot" in (tg[0].notes or "")
