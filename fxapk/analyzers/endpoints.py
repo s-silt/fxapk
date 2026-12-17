@@ -702,7 +702,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         and prov.get("source") == "url"
                         and prov.get("field") == "URL"
                     )
-                    if (is_plist or is_binary_literal or is_url_shortcut) and isinstance(prov, dict):
+                    is_msi_prop = (
+                        isinstance(prov, dict)
+                        and prov.get("source") == "msi"
+                        and prov.get("kind") == "msi_property"
+                    )
+                    if (is_plist or is_binary_literal or is_url_shortcut or is_msi_prop) and isinstance(prov, dict):
                         s_strip = s.strip()
                         s_low = s_strip.lower()
                         is_profile_url_leaf = (
@@ -802,6 +807,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
             ios_bundle_member_sets,
             ios_directory_resource_gap_count,
             ios_incomplete_plist_members,
+            windows_parsed_url_members,
             windows_resource_gap_count,
         )
 
@@ -811,10 +817,14 @@ class EndpointsAnalyzer(BaseAnalyzer):
         duplicate_paths = {path for path, count in Counter(files).items() if count > 1}
         failed = ios_directory_resource_gap_count(ctx) + windows_resource_gap_count(ctx)
         is_windows_ctx = str(getattr(ctx, "platform", "") or "").strip().lower() == "windows"
+        win_parsed_urls = windows_parsed_url_members(ctx) if is_windows_ctx else frozenset()
         for path in files:
             if not self._is_resource_target(path, rules, is_windows=is_windows_ctx):
                 continue
             if path in ios_hermes:
+                continue
+            if is_windows_ctx and path in win_parsed_urls:
+                scanned += 1
                 continue
             data = self._safe_read(ctx, path)
             if data is None:

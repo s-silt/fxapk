@@ -13,6 +13,7 @@ trust-verified. Results are leads for review, not proof of behaviour.
 
 from __future__ import annotations
 
+import codecs
 import copy
 import logging
 import struct
@@ -37,8 +38,15 @@ MAX_MSI_STRING_DATA_BYTES = 16 * 1024 * 1024
 MAX_MSI_TABLE_ROWS = 16_384
 MAX_MSI_BINARY_STREAMS = 128
 MAX_MSI_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_MSI_CABS = 32
+MAX_MSI_CAB_FILES_TOTAL = 8192
+MAX_MSI_COLUMNS = 64
+MAX_MSI_WARNINGS = 2048
+MAX_MSI_FILENAME_LEN = 4096
+MAX_MSI_SUMMARY_PROP_BYTES = 1 * 1024 * 1024
 MAX_CAB_FILES = 4096
 MAX_CAB_FOLDERS = 256
+MAX_CAB_BLOCKS = 65_536
 MAX_CAB_SINGLE_FILE_BYTES = 16 * 1024 * 1024
 MAX_CAB_FOLDER_BYTES = 48 * 1024 * 1024
 MAX_CAB_TOTAL_DECOMP_BYTES = 48 * 1024 * 1024
@@ -56,6 +64,7 @@ _DIFSECT = 0xFFFFFFFC
 _FATSECT = 0xFFFFFFFD
 _ENDOFCHAIN = 0xFFFFFFFE
 _FREESECT = 0xFFFFFFFF
+_NOSTREAM = 0xFFFFFFFF
 _MINI_SECTOR = 64
 _MINI_CUTOFF = 4096
 _MSI_ALPHA = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
@@ -124,17 +133,38 @@ _REQUIRED_COLUMNS = {
 _COLUMNS_SCHEMA: _Schema = [("Table", "str"), ("Number", "i2"), ("Name", "str"), ("Type", "i2")]
 
 
+def _append_warn(warnings: list[str], msg: str, limit: int = MAX_MSI_WARNINGS) -> None:
+    if len(warnings) < limit:
+        warnings.append(_clean(msg))
+    elif len(warnings) == limit:
+        warnings.append("msi_warnings_cap_reached")
+
+
 def _clean(text: str) -> str:
     """Replace lone surrogates so the value always survives a strict UTF-8 encode."""
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
-def _codec(codepage: int) -> str:
+def _codec(codepage: int, warn: Callable[[str], None] | None = None) -> str:
+    if codepage in (0, 1252):
+        return "cp1252"
     if codepage == 65001:
         return "utf-8"
     if codepage == 936:
         return "gb18030"
-    return "cp1252"
+    if codepage == 20127:
+        return "ascii"
+    if codepage == 1200:
+        return "utf-16-le"
+    if codepage == 1201:
+        return "utf-16-be"
+    try:
+        return codecs.lookup(f"cp{codepage}").name
+    except LookupError as exc:
+        logger.debug("Unsupported MSI codepage %s (%s); using cp1252", codepage, exc)
+        if warn is not None:
+            warn(f"msi_unsupported_codepage:{codepage}")
+        return "cp1252"
 
 
 # --- result types -------------------------------------------------------------------------------
@@ -209,8 +239,31 @@ class MsiParseResult:
         out["cert_details"] = [asdict(d) for d in self.cert_details]
         out["cert_chain_details"] = [asdict(d) for d in self.cert_chain_details]
         out["cab_file_count"] = len(self.cab_files)
-        out["file_table"] = dict(list(self.file_table.items())[:_SUMMARY_PREVIEW])
-        out["file_table_preview_truncated"] = len(self.file_table) > _SUMMARY_PREVIEW
+
+        def _bound_str_map(src: dict[str, str], *, keep_hidden: bool = False) -> tuple[dict[str, str], bool]:
+            bounded: dict[str, str] = {}
+            used = 0
+            trunc = False
+            for k, v in src.items():
+                if len(bounded) >= _SUMMARY_PREVIEW:
+                    trunc = True
+                    break
+                cost = len(k.encode("utf-8", "replace")) + len(v.encode("utf-8", "replace"))
+                if used + cost > MAX_MSI_SUMMARY_PROP_BYTES:
+                    trunc = True
+                    break
+                bounded[k] = v
+                used += cost
+            if keep_hidden:
+                for k, v in src.items():
+                    if k.strip().casefold() == "msihiddenproperties" and k not in bounded:
+                        bounded[k] = v[:65_536]
+                        break
+            return bounded, trunc
+
+        out["properties"], out["properties_preview_truncated"] = _bound_str_map(self.properties, keep_hidden=True)
+        out["summary_info"], out["summary_info_preview_truncated"] = _bound_str_map(self.summary_info)
+        out["file_table"], out["file_table_preview_truncated"] = _bound_str_map(self.file_table)
         out["binary_stream_names"] = sorted(self.binary_streams)[:_SUMMARY_PREVIEW]
         out["binary_stream_count"] = len(self.binary_streams)
         return out
@@ -240,6 +293,9 @@ class _DirEntry:
     obj_type: int
     start: int
     size: int
+    left: int = _NOSTREAM
+    right: int = _NOSTREAM
+    child: int = _NOSTREAM
 
 
 class _Cfb:
@@ -255,6 +311,7 @@ class _Cfb:
         self.truncated = False
         self.fat: list[int] = []
         self.entries: list[_DirEntry] = []
+        self.by_index: dict[int, _DirEntry] = {}
         self.root: _DirEntry | None = None
         self.first_minifat = _ENDOFCHAIN
         self._minifat: list[int] = []
@@ -262,7 +319,7 @@ class _Cfb:
         self._cache: dict[tuple[bool, int, int], bytes] = {}
 
     def warn(self, msg: str, *, truncated: bool = True) -> None:
-        self.warnings.append(_clean(msg))
+        _append_warn(self.warnings, msg)
         if truncated:
             self.truncated = True
 
@@ -392,12 +449,15 @@ class _Cfb:
                 self.warn(f"cfb_dir_bad_name_len:{idx}", truncated=False)
                 continue
             raw_name = raw[off:off + name_len].decode("utf-16-le", "replace").rstrip("\x00")
+            left, right, child = struct.unpack_from("<3I", raw, off + 68)
             start, size = struct.unpack_from("<IQ", raw, off + 116)
             if self.version == 3 and size >> 32:
                 self.warn(f"cfb_v3_high_size_bits:{idx}", truncated=False)
                 size &= 0xFFFFFFFF
-            entry = _DirEntry(idx, _clean(decode_msi_name(raw_name)), obj_type, start, size)
+            entry = _DirEntry(idx, _clean(decode_msi_name(raw_name)), obj_type, start, size,
+                              left, right, child)
             self.entries.append(entry)
+            self.by_index[idx] = entry
             if idx == 0 and obj_type == 5:
                 self.root = entry
         if self.entries and self.root is None:
@@ -411,13 +471,14 @@ class _Cfb:
         if root is None or root.size == 0 or root.start > _MAXREGSECT:
             return self._ministream
         ss = self.sector_size
-        mf = self._walk(self.first_minifat, MAX_CFB_STREAM_BYTES, self.fat, ss,
-                        self.total_sectors, self._sector)
-        self._minifat = [v for (v,) in struct.iter_unpack("<I", mf[:len(mf) // 4 * 4])]
         limit = root.size
         if limit > MAX_CFB_STREAM_BYTES:
             self.warn("cfb_ministream_capped")
             limit = MAX_CFB_STREAM_BYTES
+        mf_limit = min(MAX_CFB_STREAM_BYTES, ((limit + _MINI_SECTOR - 1) // _MINI_SECTOR) * 4)
+        mf = self._walk(self.first_minifat, mf_limit, self.fat, ss,
+                        self.total_sectors, self._sector)
+        self._minifat = [v for (v,) in struct.iter_unpack("<I", mf[:len(mf) // 4 * 4])]
         self._ministream = self._walk(root.start, limit, self.fat, ss, self.total_sectors,
                                       self._sector)
         return self._ministream
@@ -500,7 +561,7 @@ def _parse_string_pool(pool_bytes: bytes, data_bytes: bytes,
         return strings, 0, 2
     codepage, header_hi = struct.unpack_from("<HH", pool_bytes, 0)
     ref_size = 3 if header_hi & 0x8000 else 2
-    codec = _codec(codepage)
+    codec = _codec(codepage, lambda m: _append_warn(warnings, m))
     pos, data_pos = 4, 0
     while pos + 4 <= len(pool_bytes):
         if len(strings) >= MAX_MSI_STRINGS:
@@ -543,7 +604,33 @@ class _Msi:
         self.ref_size = 2
         self.columns: dict[str, _Schema] = {}
         self.payload_left = MAX_MSI_PAYLOAD_BYTES
-        for entry in cfb.entries:
+        self.cab_comp_left = MAX_CAB_COMPRESSED_BYTES
+        self.cab_blocks_left = MAX_CAB_BLOCKS
+        # Walk strictly the root storage's immediate child RB-tree so streams nested inside
+        # substorages or unreachable directory slots can never impersonate root MSI streams.
+        reachable: list[_DirEntry] = []
+        visited: set[int] = set()
+        if cfb.root is not None and cfb.root.child != _NOSTREAM:
+            stack: list[int] = [cfb.root.child]
+            while stack and len(visited) < MAX_CFB_DIR_ENTRIES:
+                nid = stack.pop()
+                if nid == _NOSTREAM or nid in visited:
+                    continue
+                visited.add(nid)
+                node = cfb.by_index.get(nid)
+                if node is None:
+                    self.warn("cfb_dir_bad_sibling", truncated=False)
+                    continue
+                reachable.append(node)
+                if node.right != _NOSTREAM:
+                    stack.append(node.right)
+                if node.left != _NOSTREAM:
+                    stack.append(node.left)
+        reachable.sort(key=lambda e: e.index)
+        for entry in reachable:
+            if entry.obj_type == 1:
+                self.warn(f"cfb_substorage_ignored:{entry.name}", truncated=False)
+                continue
             if entry.obj_type != 2:
                 continue
             result.stream_names.append(entry.name)
@@ -551,9 +638,11 @@ class _Msi:
                 self.warn(f"cfb_duplicate_stream_name:{entry.name}", truncated=False)
             else:
                 self.streams[entry.name] = entry
+        if any(e.obj_type == 2 and e.index not in visited for e in cfb.entries):
+            self.warn("cfb_unreachable_or_nested_stream", truncated=False)
 
     def warn(self, msg: str, *, truncated: bool = True) -> None:
-        self.result.warnings.append(_clean(msg))
+        _append_warn(self.result.warnings, msg)
         if truncated:
             self.result.truncated = True
 
@@ -580,7 +669,8 @@ class _Msi:
         return raw - (0x80000000 if kind == "i4" else 0x8000)
 
     def decode_table(self, table: str, data: bytes,
-                     schema: _Schema) -> list[dict[str, str | int | None]] | None:
+                     schema: _Schema,
+                     keep_cols: frozenset[str] | None = None) -> list[dict[str, str | int | None]] | None:
         widths = [self.width(kind) for _, kind in schema]
         row_w = sum(widths)
         if row_w == 0 or len(data) % row_w:
@@ -594,9 +684,10 @@ class _Msi:
         rows: list[dict[str, str | int | None]] = [{} for _ in range(take)]
         col_off = 0
         for (name, kind), w in zip(schema, widths):
-            for r in range(take):
-                off = col_off + r * w
-                rows[r][name] = self.cell(data[off:off + w], kind)
+            if keep_cols is None or name in keep_cols:
+                for r in range(take):
+                    off = col_off + r * w
+                    rows[r][name] = self.cell(data[off:off + w], kind)
             col_off += n_rows * w
         return rows
 
@@ -615,14 +706,15 @@ class _Msi:
                 return cand
         return candidates[0]
 
-    def table_rows(self, table: str) -> list[dict[str, str | int | None]]:
+    def table_rows(self, table: str,
+                   keep_cols: frozenset[str] | None = None) -> list[dict[str, str | int | None]]:
         data = self.read(f"!{table}")
         if data is None:
             return []
         schema = self.schema(table, data)
         if not schema:
             return []
-        return self.decode_table(table, data, schema) or []
+        return self.decode_table(table, data, schema, keep_cols=keep_cols) or []
 
 
 def _text(row: dict[str, str | int | None], key: str) -> str:
@@ -656,24 +748,31 @@ def _parse_tables(ctx: _Msi) -> None:
     col_data = ctx.read("!_Columns")
     if col_data is not None:
         grouped: dict[str, dict[int, tuple[str, int]]] = {}
+        capped_tables: set[str] = set()
         for row in ctx.decode_table("_Columns", col_data, _COLUMNS_SCHEMA) or []:
             number, ctype = row.get("Number"), row.get("Type")
             if not isinstance(number, int) or not isinstance(ctype, int):
                 continue
-            grouped.setdefault(_text(row, "Table"), {}).setdefault(
-                number, (_text(row, "Name"), ctype & 0xFFFF)
-            )
+            tname_s = _text(row, "Table")
+            bucket = grouped.setdefault(tname_s, {})
+            if number not in bucket and len(bucket) >= MAX_MSI_COLUMNS:
+                if tname_s not in capped_tables:
+                    capped_tables.add(tname_s)
+                    ctx.warn(f"msi_table_column_cap_reached:{tname_s}")
+                continue
+            bucket.setdefault(number, (_text(row, "Name"), ctype & 0xFFFF))
         ctx.columns = {
             table: [(name, _column_kind(ctype)) for _, (name, ctype) in sorted(cols.items())]
             for table, cols in grouped.items()
+            if table not in capped_tables
         }
 
-    for row in ctx.table_rows("Property"):
+    for row in ctx.table_rows("Property", frozenset({"Property", "Value"})):
         key = _text(row, "Property")
         if key and key not in result.properties:
             result.properties[key] = _text(row, "Value")
 
-    for row in ctx.table_rows("CustomAction"):
+    for row in ctx.table_rows("CustomAction", frozenset({"Action", "Type", "Source", "Target", "ExtendedType"})):
         action_type = row.get("Type")
         ext = row.get("ExtendedType")
         result.custom_actions.append(MsiCustomAction(
@@ -684,21 +783,37 @@ def _parse_tables(ctx: _Msi) -> None:
             extended_type=ext if isinstance(ext, int) else None,
         ))
 
-    for row in ctx.table_rows("Media"):
+    seen_internal: set[str] = set()
+    seen_external: set[str] = set()
+    for row in ctx.table_rows("Media", frozenset({"Cabinet"})):
         cab = _text(row, "Cabinet")
         if cab.startswith("#"):
-            if cab[1:] and cab[1:] not in result.internal_cabinets:
-                result.internal_cabinets.append(cab[1:])
-        elif cab and cab not in result.external_cabinets:
+            inner = cab[1:]
+            if inner and inner not in seen_internal:
+                seen_internal.add(inner)
+                result.internal_cabinets.append(inner)
+        elif cab and cab not in seen_external:
+            seen_external.add(cab)
             result.external_cabinets.append(cab)
             ctx.warn(f"external_cab_missing:{cab}")
 
-    for row in ctx.table_rows("File"):
+    long_name_cache: dict[int, str] = {}
+    for row in ctx.table_rows("File", frozenset({"File", "FileName"})):
         fkey = _text(row, "File")
         fname = _text(row, "FileName")
         if fkey and fname and fkey not in result.file_table:
-            long_name = fname.rsplit("|", 1)[-1] if "|" in fname else fname
-            result.file_table[fkey] = _clean(long_name)
+            if "|" in fname:
+                fid = id(fname)
+                long_name = long_name_cache.get(fid)
+                if long_name is None:
+                    long_name = fname.rsplit("|", 1)[-1]
+                    long_name_cache[fid] = long_name
+            else:
+                long_name = fname
+            if len(long_name) > MAX_MSI_FILENAME_LEN:
+                ctx.warn("msi_filename_too_long")
+                continue
+            result.file_table[fkey] = long_name
 
 
 def _parse_summary(data: bytes, warn: Callable[[str], None]) -> dict[str, str]:
@@ -737,7 +852,7 @@ def _parse_summary(data: bytes, warn: Callable[[str], None]) -> dict[str, str]:
         if pid == 1 and pos + 6 <= n and struct.unpack_from("<H", data, pos)[0] == 2:
             codepage = struct.unpack_from("<H", data, pos + 4)[0]
             out["Codepage"] = str(codepage)
-    codec = _codec(codepage)
+    codec = _codec(codepage, warn)
     for pid, pos in props:
         name = _SUMMARY_PIDS.get(pid)
         if name is None:
@@ -809,8 +924,13 @@ def _parse_signature(ctx: _Msi) -> None:
         ctx.warn("authenticode_cms_too_large")
         return
     blob = ctx.cfb.read_stream(entry, MAX_CMS_BLOB_BYTES)
+    if len(blob) < entry.size and ctx.cfb.budget < ctx.cfb.sector_size:
+        result.authenticode_status = "cms_unexamined"
+        ctx.warn("authenticode_cms_unexamined")
+        return
     cms = cms_pkcs7.parse_cms_signed_data(blob, scheme="authenticode", allow_ber=True)
-    result.warnings.extend(_clean(f"authenticode:{w}") for w in (*cms.errors, *cms.warnings))
+    for w in (*cms.errors, *cms.warnings):
+        _append_warn(result.warnings, f"authenticode:{w}")
     oid = cms.content_type_oid
     if oid and oid != SPC_INDIRECT_DATA_OID:
         ctx.warn(f"authenticode_unexpected_content_type:{oid}", truncated=False)
@@ -866,15 +986,20 @@ class _CabFile:
 
 
 class _Cab:
-    def __init__(self, buf: bytes, result: CabExtractResult, total_budget: int) -> None:
+    def __init__(self, buf: bytes, result: CabExtractResult, total_budget: int, *,
+                 comp_budget: int = MAX_CAB_COMPRESSED_BYTES,
+                 blocks_left: int = MAX_CAB_BLOCKS) -> None:
         self.buf = buf
         self.result = result
-        self.comp_budget = MAX_CAB_COMPRESSED_BYTES
+        self.comp_budget = comp_budget
         self.total_budget = total_budget
         self.extracted_budget = total_budget
+        self.blocks_left = blocks_left
+        self.folder_spans: list[tuple[int, int]] = []
+        self.seen_data_offsets: set[int] = set()
 
     def warn(self, msg: str) -> None:
-        self.result.warnings.append(_clean(msg))
+        _append_warn(self.result.warnings, msg)
         self.result.truncated = True
 
 
@@ -908,25 +1033,27 @@ def _safe_rel_path(name: str) -> tuple[str, str]:
             return display, "trailing_dot_space"
         if part.casefold() == _CAB_INTERNAL:
             return display, "internal"
-    return display, ""
+    if len(norm) > 256:
+        return display, "too_long"
+    return norm, ""
 
 
 def _mszip_block(cab: _Cab, payload: bytes, cb_uncomp: int, remaining: int,
-                 window: bytes) -> bytes | None:
+                 window: bytes) -> tuple[bytes | None, int]:
     if payload[:2] != b"CK":
         cab.warn("cab_mszip_bad_signature")
-        return None
+        return None, 0
     try:
         decomp = zlib.decompressobj(-15, zdict=window) if window else zlib.decompressobj(-15)
         block = decomp.decompress(payload[2:], min(cb_uncomp, remaining) + 1)
     except zlib.error as exc:
         logger.debug("MSZIP block failed (%s)", exc)
         cab.warn("cab_mszip_error")
-        return None
+        return None, min(remaining, max(cb_uncomp, 4096))
     if not decomp.eof or len(block) != cb_uncomp:
         cab.warn("cab_mszip_incomplete")
-        return None
-    return block
+        return None, len(block)
+    return block, len(block)
 
 
 def _cab_folder(cab: _Cab, coff: int, ndata: int, ctype: str, cb_data_res: int) -> bytearray:
@@ -935,18 +1062,28 @@ def _cab_folder(cab: _Cab, coff: int, ndata: int, ctype: str, cb_data_res: int) 
     window = b""
     pos = coff
     for _ in range(ndata):
+        if cab.blocks_left <= 0:
+            cab.warn("cab_block_cap_reached")
+            break
+        if pos in cab.seen_data_offsets or any(s <= pos < e for s, e in cab.folder_spans):
+            cab.warn("cab_overlapping_folder")
+            break
         if pos + 8 + cb_data_res > n:
             cab.warn("cab_data_truncated")
             break
+        cab.blocks_left -= 1
+        cab.seen_data_offsets.add(pos)
         _csum, cb_data, cb_uncomp = struct.unpack_from("<IHH", buf, pos)
-        pos += 8 + cb_data_res
+        hdr_len = 8 + cb_data_res
+        pos += hdr_len
         if pos + cb_data > n:
             cab.warn("cab_data_truncated")
             break
-        if cb_data > cab.comp_budget:
+        charge_comp = max(8, hdr_len + cb_data)
+        if charge_comp > cab.comp_budget:
             cab.warn("cab_compressed_budget_exhausted")
             break
-        cab.comp_budget -= cb_data
+        cab.comp_budget -= charge_comp
         payload = buf[pos:pos + cb_data]
         pos += cb_data
         remaining = min(MAX_CAB_FOLDER_BYTES - len(out), cab.total_budget)
@@ -957,14 +1094,17 @@ def _cab_folder(cab: _Cab, coff: int, ndata: int, ctype: str, cb_data_res: int) 
             if cb_data != cb_uncomp:
                 cab.warn("cab_none_size_mismatch")
             block = payload
+            cab.total_budget -= len(block)
         else:
-            mz = _mszip_block(cab, payload, cb_uncomp, remaining, window)
+            mz, produced = _mszip_block(cab, payload, cb_uncomp, remaining, window)
+            cab.total_budget -= min(cab.total_budget, produced)
             if mz is None:
                 break
             block = mz
             window = (window + block)[-_MSZIP_WINDOW:]
         out += block
-        cab.total_budget -= len(block)
+    if pos > coff:
+        cab.folder_spans.append((coff, pos))
     return out
 
 
@@ -1079,16 +1219,21 @@ def _parse_cab_into(cab: _Cab) -> None:
                 result.files[f.name] = bytes(folder_buf[f.uoff:f.uoff + f.size])
 
 
-def parse_cab(raw: bytes | bytearray | memoryview, *,
-              max_total_bytes: int = MAX_CAB_TOTAL_DECOMP_BYTES) -> CabExtractResult:
-    """Extract a single-volume cabinet (NONE / MSZIP). Never raises on malformed input."""
+def _parse_cab_budgeted(
+    raw: bytes | bytearray | memoryview,
+    max_total_bytes: int,
+    max_comp_bytes: int,
+    max_blocks: int,
+) -> tuple[CabExtractResult, int, int]:
     result = CabExtractResult()
     if memoryview(raw).nbytes > MAX_CAB_COMPRESSED_BYTES:
         result.errors.append("cab_too_large")
-        return result
+        return result, max_comp_bytes, max_blocks
     buf = raw if isinstance(raw, bytes) else bytes(raw)
     total_budget = max(0, min(max_total_bytes, MAX_CAB_TOTAL_DECOMP_BYTES))
-    cab = _Cab(buf, result, total_budget)
+    comp_budget = max(0, min(max_comp_bytes, MAX_CAB_COMPRESSED_BYTES))
+    blocks_left = max(0, min(max_blocks, MAX_CAB_BLOCKS))
+    cab = _Cab(buf, result, total_budget, comp_budget=comp_budget, blocks_left=blocks_left)
     try:
         _parse_cab_into(cab)
     except _STAGE_ERRORS as exc:
@@ -1098,37 +1243,62 @@ def parse_cab(raw: bytes | bytearray | memoryview, *,
                                     total_budget - cab.extracted_budget)
     result.warnings = list(dict.fromkeys(result.warnings))
     result.ok = not result.errors
-    return result
+    return result, cab.comp_budget, cab.blocks_left
+
+
+def parse_cab(raw: bytes | bytearray | memoryview, *,
+              max_total_bytes: int = MAX_CAB_TOTAL_DECOMP_BYTES) -> CabExtractResult:
+    """Extract a single-volume cabinet (NONE / MSZIP). Never raises on malformed input."""
+    res, _c, _b = _parse_cab_budgeted(raw, max_total_bytes, MAX_CAB_COMPRESSED_BYTES, MAX_CAB_BLOCKS)
+    return res
 
 
 def _parse_cabinets(ctx: _Msi) -> None:
     result, cfb = ctx.result, ctx.cfb
     order: list[tuple[str, _DirEntry]] = []
-    seen: set[str] = set()
+    seen_names: set[str] = set()
+    seen_starts: set[tuple[bool, int]] = set()
     for name in result.internal_cabinets:
         entry = ctx.streams.get(name)
         if entry is None:
             ctx.warn(f"msi_internal_cab_missing:{name}")
-        elif name not in seen:
-            seen.add(name)
+        elif name not in seen_names:
+            seen_names.add(name)
+            skey = (entry.size < _MINI_CUTOFF, entry.start)
+            if skey in seen_starts:
+                ctx.warn("msi_aliased_cab")
+                continue
+            seen_starts.add(skey)
             order.append((name, entry))
     for name in sorted(ctx.streams):
-        if name in seen or name.startswith(("!", "\x05")):
+        if name in seen_names or name.startswith(("!", "\x05")):
             continue
         entry = ctx.streams[name]
+        skey = (entry.size < _MINI_CUTOFF, entry.start)
+        if skey in seen_starts:
+            continue
         if cfb.read_stream(entry, len(_CAB_SIGNATURE), warn_cap=False) == _CAB_SIGNATURE:
-            seen.add(name)
+            seen_names.add(name)
+            seen_starts.add(skey)
             order.append((name, entry))
+    if len(order) > MAX_MSI_CABS:
+        ctx.warn("msi_cab_cap_reached")
+        order = order[:MAX_MSI_CABS]
     per_cab: list[tuple[str, CabExtractResult]] = []
     for name, entry in order:
-        if ctx.payload_left <= 0:
+        if ctx.payload_left <= 0 or ctx.cab_comp_left <= 0 or ctx.cab_blocks_left <= 0:
             ctx.warn("msi_payload_budget_exhausted")
             break
-        cab = parse_cab(cfb.read_stream(entry),
-                        max_total_bytes=min(MAX_CAB_TOTAL_DECOMP_BYTES, ctx.payload_left))
+        cab, ctx.cab_comp_left, ctx.cab_blocks_left = _parse_cab_budgeted(
+            cfb.read_stream(entry),
+            min(MAX_CAB_TOTAL_DECOMP_BYTES, ctx.payload_left),
+            ctx.cab_comp_left,
+            ctx.cab_blocks_left,
+        )
         ctx.payload_left -= cab.decompressed_bytes
         result.cab_names.append(name)
-        result.warnings.extend(_clean(f"cab:{name}:{w}") for w in (*cab.errors, *cab.warnings))
+        for w in (*cab.errors, *cab.warnings):
+            _append_warn(result.warnings, f"cab:{name}:{w}")
         if cab.truncated or cab.errors:
             result.truncated = True
         for ctype in cab.compression_types:
@@ -1145,6 +1315,9 @@ def _parse_cabinets(ctx: _Msi) -> None:
         safe_prefix, prefix_reason = _safe_rel_path(raw_prefix)
         prefix = f"cab_{cab_idx}" if prefix_reason else safe_prefix
         for fn in cab.file_names:
+            if len(result.cab_file_names) >= MAX_MSI_CAB_FILES_TOTAL:
+                ctx.warn("msi_cab_file_cap_reached")
+                return
             key = f"{prefix}/{fn}" if counts[fn.casefold()] > 1 else fn
             kf = key.casefold()
             if kf in seen_keys:
@@ -1343,7 +1516,8 @@ def _decode_url_text(buf: bytes) -> str:
 
 def parse_url_shortcut(data: bytes | bytearray | memoryview) -> dict[str, str]:
     """Read ``[InternetShortcut]`` keys from a ``.url`` file verbatim. Never raises."""
-    buf = bytes(memoryview(data)[:MAX_URL_BYTES])
+    mv = memoryview(data)
+    buf = bytes(mv.cast("B")[:MAX_URL_BYTES]) if mv.c_contiguous else bytes(data)[:MAX_URL_BYTES]
     out: dict[str, str] = {}
     in_section = False
     for line in _clean(_decode_url_text(buf)).splitlines():

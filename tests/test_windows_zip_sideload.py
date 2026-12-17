@@ -437,3 +437,208 @@ def test_cab_overlapping_slice_budget_and_shortcut_fixes() -> None:
     lnk = mol.parse_lnk(bytes(hdr) + info)
     assert lnk.ok is True
     assert lnk.target_path == "C:\\Tools\\run.exe"
+
+
+def test_audit_regressions_cfb_cab_redaction_and_sideload(tmp_path: Path) -> None:
+    import json
+    import time
+
+    from fxapk.core.redact import scrub_pii
+
+    # 1) _safe_rel_path rejects >256-char paths before truncation (no synthetic '/..' tail).
+    _, r_dotdot = mol._safe_rel_path("a" * 253 + "/..x")  # pyright: ignore[reportPrivateUsage]
+    _, r_int = mol._safe_rel_path("a" * 240 + "/.fxapk-internalX")  # pyright: ignore[reportPrivateUsage]
+    assert r_dotdot == "too_long" and r_int == "too_long"
+
+    # 2) Nested CFB substorage \x05DigitalSignature is NOT attributed to outer MSI.
+    ca_leaf = _make_ca_issued_cert("Nested Pub", "Nested CA")
+    cms_blob = authenticode_cms([INTER, ca_leaf], signer_index=1)
+    # Build 512B CFB v3 with Root -> Storage("Sub") -> Stream("\x05DigitalSignature") (nested child).
+    ss = 512
+    nostream = 0xFFFFFFFF
+    endchain = 0xFFFFFFFE
+    fatsect = 0xFFFFFFFD
+    n_cms_sec = -(-len(cms_blob) // ss)
+    fat = [fatsect, endchain] + list(range(3, 2 + n_cms_sec)) + [endchain]
+    fat += [nostream] * (128 - len(fat))
+
+    def _dentry(name: str, otype: int, start: int, size: int, left: int, right: int, child: int) -> bytes:
+        raw_n = name.encode("utf-16-le") + b"\x00\x00"
+        return (raw_n.ljust(64, b"\x00") + struct.pack("<HBB3I", len(raw_n), otype, 1, left, right, child)
+                + b"\x00" * 36 + struct.pack("<IQ", start, size))
+
+    dirb = (
+        _dentry("Root Entry", 5, endchain, 0, nostream, nostream, 1)
+        + _dentry("Sub", 1, 0, 0, nostream, nostream, 2)
+        + _dentry("\x05DigitalSignature", 2, 2, len(cms_blob), nostream, nostream, nostream)
+    ).ljust(ss, b"\x00")
+    hdr = bytearray(ss)
+    hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    struct.pack_into("<5H", hdr, 24, 0x3E, 3, 0xFFFE, 9, 6)
+    struct.pack_into("<9I", hdr, 40, 0, 1, 1, 0, 4096, endchain, 0, endchain, 0)
+    struct.pack_into("<109I", hdr, 76, 0, *([nostream] * 108))
+    nested_cfb = bytes(hdr) + struct.pack("<128I", *fat) + dirb + cms_blob.ljust(n_cms_sec * ss, b"\x00")
+    nested_res = mol.parse_msi(nested_cfb)
+    assert nested_res.is_signed is False
+    assert nested_res.authenticode_status == "unsigned"
+    assert "cfb_substorage_ignored:Sub" in nested_res.warnings
+
+    # 3) Shifted overlapping NONE CFFOLDERs are stopped and flagged.
+    f0 = (0, [(b"", 0), (b"", 0), (b"", 0)])
+    f1 = (0, [(b"", 0), (b"", 0)])
+    ov_cab = bytearray(build_cab([f0, f1], [(b"a", 0, 0, 0), (b"b", 0, 0, 1)]))
+    first_coff = struct.unpack_from("<I", ov_cab, 36)[0]
+    struct.pack_into("<I", ov_cab, 44, first_coff + 8)
+    ov_res = mol.parse_cab(bytes(ov_cab))
+    assert "cab_overlapping_folder" in ov_res.warnings and ov_res.truncated is True
+
+    # 4) Linear-time scrub_pii on long string without '@'.
+    t0 = time.monotonic()
+    assert scrub_pii("a" * 40_000) == ("a" * 40_000, False)
+    assert time.monotonic() - t0 < 0.5
+
+    # 5) digest redacts Type 51 CustomAction.source, MsiHiddenProperties, and UNC user paths while preserving flags.
+    dig = build_digest({
+        "meta": {
+            "windows_pe": {
+                "kind": KIND_WINDOWS_MSI,
+                "primary_member": "app.exe",
+                "msi": {
+                    "ok": True,
+                    "properties": {
+                        "MsiHiddenProperties": "CUSTOM_PASS",
+                        "CUSTOM_PASS": "hidden_val_42",
+                        "Share": r"\\srv.synthetic.test\Users\alice_dev\drop.exe",
+                        "Cmd": r"C:\Users\bob_dev --keep-flag",
+                    },
+                    "custom_actions": [
+                        {"action": "SetCfg", "action_type": 51, "source": "API_TOKEN", "target": "tok_ca_99"},
+                        {"action": "SetHid", "action_type": 51, "source": "CUSTOM_PASS", "target": "hid_ca_88"},
+                    ],
+                },
+            }
+        },
+        "findings": [], "endpoints": [], "leads": [],
+    }, redact=True)
+    dm = dig["windows_pe"]["msi"]
+    assert dm["properties"]["CUSTOM_PASS"] == "[REDACTED]"
+    assert "alice_dev" not in dm["properties"]["Share"]
+    assert "bob_dev" not in dm["properties"]["Cmd"]
+    assert "--keep-flag" in dm["properties"]["Cmd"]
+    assert dm["custom_actions"][0]["target"] == "[REDACTED]"
+    assert dm["custom_actions"][1]["target"] == "[REDACTED]"
+
+    # 6) Semicolon URL in MSI Property & .url shortcut stays intact with NO truncated duplicate.
+    semi_url = "https://api.synthetic.test/orders;version=2?id=7"
+    z_semi = tmp_path / "semi.zip"
+    with zipfile.ZipFile(z_semi, "w") as zf:
+        zf.writestr("go.url", f"[InternetShortcut]\r\nURL={semi_url}\r\n".encode())
+        zf.writestr("bad:ads.txt", b"ads")
+        zf.writestr("secret.txt", b"enc")
+    zraw = bytearray(z_semi.read_bytes())
+    cd_pos = zraw.find(b"PK\x01\x02")
+    while cd_pos >= 0:
+        nlen = struct.unpack_from("<H", zraw, cd_pos + 28)[0]
+        if zraw[cd_pos + 46 : cd_pos + 46 + nlen] == b"secret.txt":
+            struct.pack_into("<H", zraw, cd_pos + 8, struct.unpack_from("<H", zraw, cd_pos + 8)[0] | 0x1)
+            lfh = struct.unpack_from("<I", zraw, cd_pos + 42)[0]
+            struct.pack_into("<H", zraw, lfh + 6, struct.unpack_from("<H", zraw, lfh + 6)[0] | 0x1)
+            break
+        cd_pos = zraw.find(b"PK\x01\x02", cd_pos + 4)
+    z_semi.write_bytes(bytes(zraw))
+    rep_s = pipeline.run(
+        windows_loader.load_windows_sample(z_semi, AnalysisConfig(online=False), KIND_WINDOWS_ZIP),
+        AnalysisConfig(online=False),
+    )
+    eps_s = _endpoint_values(rep_s)
+    assert semi_url in eps_s
+    assert "https://api.synthetic.test/orders" not in eps_s
+    # 1 rejected ADS path (not in declared) + 1 encrypted text (in declared) = 2 total (no double-count).
+    assert rep_s.meta.get("resource_files_read_failed") == 2
+
+    # 7) Path-qualified DLL import ignored; case-ambiguous Helper.dll/helper.dll inspects unsigned variant at MEDIUM.
+    host_qual = _make_pe([("sub\\helper.dll", ["Run"])], signed_certs=[INTER, ca_leaf], signer_index=1)
+    host_amb = _make_pe([("helper.dll", ["Run"])], signed_certs=[INTER, ca_leaf], signer_index=1)
+    dll_sig = _make_pe([("KERNEL32.dll", ["Sleep"])], signed_certs=[INTER, ca_leaf], signer_index=1, is_dll=True)
+    dll_unsig = _make_pe([("KERNEL32.dll", ["Sleep"])], is_dll=True)
+    z_q = tmp_path / "qual.zip"
+    with zipfile.ZipFile(z_q, "w") as zf:
+        zf.writestr("app.exe", host_qual)
+        zf.writestr("helper.dll", dll_unsig)
+    rep_q = pipeline.run(windows_loader.load_windows_sample(z_q, AnalysisConfig(online=False), KIND_WINDOWS_ZIP), AnalysisConfig(online=False))
+    assert "WIN-DLL-SIDELOADING-PAIR" not in _finding_ids(rep_q)
+
+    z_a = tmp_path / "ambig.zip"
+    with zipfile.ZipFile(z_a, "w") as zf:
+        zf.writestr("app.exe", host_amb)
+        zf.writestr("Helper.dll", dll_sig)
+        zf.writestr("helper.dll", dll_unsig)
+    rep_a = pipeline.run(windows_loader.load_windows_sample(z_a, AnalysisConfig(online=False), KIND_WINDOWS_ZIP), AnalysisConfig(online=False))
+    sl_a = [f for f in rep_a.findings if f.id == "WIN-DLL-SIDELOADING-PAIR"]
+    assert len(sl_a) == 1 and sl_a[0].confidence == Confidence.MEDIUM
+
+    # 8) Outer MSI signer stays separate from unsigned inner PE; same CA cert upgrades cms_invalid PE lead.
+    sep_bundle = {
+        "platform": "windows",
+        "input_kind": KIND_WINDOWS_MSI,
+        "container_filename": "outer.msi",
+        "primary_member": "inner.exe",
+        "pe_ok": True,
+        "pe_is_signed": False,
+        "pe_authenticode_status": "cms_invalid",
+        "pe": {"ok": True, "arch": "x86_64", "cert_details": [{"subject": "CN=Pub", "issuer": "CN=CA", "sha256": "c" * 64, "is_self_issued": False}]},
+        "msi_ok": True,
+        "msi_is_signed": True,
+        "msi_authenticode_status": "cms_envelope_unverified",
+        "msi": {"ok": True, "cert_details": [{"subject": "CN=Pub", "issuer": "CN=CA", "sha256": "c" * 64, "is_self_issued": False}]},
+    }
+    ctx_sep = SnapshotContext(
+        package_name="outer", manifest_xml="", platform="windows", config=AnalysisConfig(online=False),
+        apk_path="", extra_dex_paths=[], jadx_cache_root=None, jadx_baseline_index=None,
+        permissions=[], components=ComponentSet(), dex_strings=(), records=(),
+        file_list=[], native_libs=[], certificates=[],
+        files={windows_loader.WINDOWS_BUNDLE_META_KEY: json.dumps(sep_bundle).encode()}, dex_available=False,
+    )
+    res_sep = WindowsPeAnalyzer().analyze(ctx_sep)
+    assert len(res_sep.leads) == 1 and res_sep.leads[0].advice == ADVICE_INVESTIGATE
+    assert len(res_sep.leads[0].source_refs) == 2
+
+    # 9) WordDocument-only OLE2 gets valid=False and msi_tables_missing.
+    doc_path = tmp_path / "note.msi"
+    doc_path.write_bytes(build_cfb([("WordDocument", b"doc-body")]))
+    ctx_doc = windows_loader.load_windows_sample(doc_path, AnalysisConfig(online=False), KIND_WINDOWS_MSI)
+    assert ctx_doc.apk_validation_ok is False
+    rep_doc = pipeline.run(ctx_doc, AnalysisConfig(online=False))
+    assert "msi_tables_missing" in rep_doc.meta["windows_pe"]["coverage_gaps"]
+    assert rep_doc.meta["windows_pe"]["msi"]["ok"] is False
+
+    # 10) cms_signer_cert_missing sibling DLL is NOT flagged as unsigned sideloading.
+    unres_bundle = {
+        "platform": "windows", "input_kind": KIND_WINDOWS_ZIP, "primary_member": "app.exe",
+        "pe_ok": True, "pe_is_signed": True, "pe_authenticode_status": "cms_envelope_unverified",
+        "sideload_candidates": [{"member": "x.dll", "dll": "x.dll", "pe_ok": True, "is_signed": False, "authenticode_status": "cms_signer_cert_missing", "sha256": "d" * 64}],
+    }
+    ctx_unres = SnapshotContext(
+        package_name="app", manifest_xml="", platform="windows", config=AnalysisConfig(online=False),
+        apk_path="", extra_dex_paths=[], jadx_cache_root=None, jadx_baseline_index=None,
+        permissions=[], components=ComponentSet(), dex_strings=(), records=(),
+        file_list=[], native_libs=[], certificates=[],
+        files={windows_loader.WINDOWS_BUNDLE_META_KEY: json.dumps(unres_bundle).encode()}, dex_available=False,
+    )
+    res_unres = WindowsPeAnalyzer().analyze(ctx_unres)
+    assert all(f.id != "WIN-DLL-SIDELOADING-PAIR" for f in res_unres.findings)
+    assert "sideload_dll_sig_unresolved" in res_unres.meta["windows_pe"]["coverage_gaps"]
+
+    # 11) Binary.* PE does not trigger WIN-FILENAME-MASQUERADE.
+    from tests.test_pe_static import RSRC_CHARS, build_rsrc, version_blob
+    rd = Sec(0x2000)
+    rsrc = build_rsrc(0x3000, [(16, version_blob({"OriginalFilename": "realtool.exe"}))])
+    bin_pe = build_pe(
+        [S(b".text", 0x1000, b"\x90" * 16, TEXT_CHARS), S(b".rdata", 0x2000, rd.data()), S(b".rsrc", 0x3000, rsrc, RSRC_CHARS)],
+        dirs={2: (0x3000, len(rsrc))},
+    )
+    bin_msi = tmp_path / "binonly.msi"
+    bin_msi.write_bytes(build_cfb([(encode_msi_name("Binary.InstallHelper"), bin_pe)]))
+    rep_bin = pipeline.run(windows_loader.load_windows_sample(bin_msi, AnalysisConfig(online=False), KIND_WINDOWS_MSI), AnalysisConfig(online=False))
+    assert "WIN-FILENAME-MASQUERADE" not in _finding_ids(rep_bin)
+

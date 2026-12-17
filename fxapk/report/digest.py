@@ -63,7 +63,9 @@ _ADVICE_RANK = {"建议调证": 0, "待核": 1, "无需调证": 2}
 _CONF_RANK = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2}
 _UI_OBSERVATION_STATUSES = frozenset({"complete", "partial", "failed", "unavailable", "skipped", "unknown"})
-_WIN_USER_PATH_RE = re.compile(r"(?i)([a-z]:[\\/]+users[\\/]+|/(?:home|users)/)([^\\/]+)([\\/]+|$)")
+_WIN_USER_PATH_RE = re.compile(
+    r"""(?i)([a-z]:[\\/]+users[\\/]+|\\\\[^\\/\s"']+\\+(?:[a-z]\$\\+)?users\\+|/(?:home|users)/)([^\\/\s"']+)([\\/]+|$|(?=[\s"']))"""
+)
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
@@ -1246,7 +1248,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
                         vi_out.setdefault(_scrub_win_text(k, 64), _scrub_win_text(v, 256))
             win_view["version_info"] = vi_out
 
-        def _scrub_kv(raw_map: object, max_items: int) -> dict[str, str]:
+        def _scrub_kv(raw_map: object, max_items: int, *, hidden_keys: frozenset[str] = frozenset()) -> dict[str, str]:
             out_map: dict[str, str] = {}
             if not isinstance(raw_map, dict):
                 return out_map
@@ -1254,7 +1256,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
                 if isinstance(k, str) and isinstance(v, str):
                     if not redact:
                         out_map.setdefault(k[:64], v[:256])
-                    elif is_secret_config_value(k, v):
+                    elif k.strip().casefold() in hidden_keys or is_secret_config_value(k, v):
                         out_map.setdefault(_scrub_win_text(k, 64), "[REDACTED]")
                     else:
                         out_map.setdefault(_scrub_win_text(k, 64), _scrub_win_text(v, 256))
@@ -1283,8 +1285,13 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
                         for item in val[:32]
                         if isinstance(item, str)
                     ]
+            raw_props = msi_raw.get("properties")
+            hidden_raw = raw_props.get("MsiHiddenProperties", "") if isinstance(raw_props, dict) else ""
+            hidden_keys = frozenset(
+                part.strip().casefold() for part in str(hidden_raw).split(";") if part.strip()
+            )
             msi_view["summary_info"] = _scrub_kv(msi_raw.get("summary_info"), 32)
-            msi_view["properties"] = _scrub_kv(msi_raw.get("properties"), 32)
+            msi_view["properties"] = _scrub_kv(raw_props, 32, hidden_keys=hidden_keys)
             cas_raw = msi_raw.get("custom_actions")
             if isinstance(cas_raw, list):
                 ca_out: list[dict[str, Any]] = []
@@ -1294,11 +1301,16 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
                     act = str(ca.get("action") or "")
                     tgt = str(ca.get("target") or "")
                     src = str(ca.get("source") or "")
+                    is_ca_secret = redact and (
+                        src.strip().casefold() in hidden_keys
+                        or is_secret_config_value(act, tgt)
+                        or is_secret_config_value(src, tgt)
+                    )
                     ca_out.append({
                         "action": _scrub_win_text(act, 128),
                         "action_type": ca.get("action_type") if type(ca.get("action_type")) is int else 0,
                         "source": _scrub_win_text(src, 256),
-                        "target": "[REDACTED]" if (redact and is_secret_config_value(act, tgt)) else _scrub_win_text(tgt, 256),
+                        "target": "[REDACTED]" if is_ca_secret else _scrub_win_text(tgt, 256),
                     })
                 msi_view["custom_actions"] = ca_out
             win_view["msi"] = msi_view

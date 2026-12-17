@@ -137,6 +137,7 @@ _CONTROL_INDEX_KEYS = (
     "in_root_excluded_native_count",
     "directory_enumeration_gaps",
     "msi_ok",
+    "msi_tables_missing",
     "msi_truncated",
     "msi_is_signed",
     "msi_authenticode_status",
@@ -148,8 +149,10 @@ _CONTROL_INDEX_KEYS = (
     "zip_unsupported_compression_count",
     "zip_unsafe_member_count",
     "zip_excluded_count",
+    "zip_text_in_declared_count",
     "sideload_candidate_count",
     "shortcut_parse_failed",
+    "parsed_url_members",
 )
 _ASAR_SKIP_WARN_PREFIXES = (
     "asar_unsafe_path:",
@@ -625,7 +628,10 @@ def _wanted_sideload_dlls(pe_res: pe_static.PeParseResult) -> set[str]:
         return set()
     wanted: set[str] = set()
     for dll in pe_res.imports:
-        base = dll.strip().replace("\\", "/").rsplit("/", 1)[-1].lower()
+        raw = dll.strip()
+        if not raw or "/" in raw or "\\" in raw:
+            continue
+        base = raw.lower()
         if base.endswith(".dll") and not _is_system_dll(base):
             wanted.add(base)
     return wanted
@@ -638,6 +644,8 @@ def _inspect_sideload_dlls(
     read_fn: Callable[[str, int], bytes | None],
     *,
     unreadable: list[str] | None = None,
+    is_ambiguous: Callable[[str], bool] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     wanted = _wanted_sideload_dlls(pe_res)
     if not wanted:
@@ -645,9 +653,9 @@ def _inspect_sideload_dlls(
     primary_dir = primary_rel.rsplit("/", 1)[0].lower() if "/" in primary_rel else ""
     hits: list[dict[str, Any]] = []
     seen_dlls: set[str] = set()
+    ambig_warned: set[str] = set()
+    cap_warned = False
     for rel in sorted(members):
-        if len(hits) >= MAX_SIDELOAD_DLLS:
-            break
         if rel == primary_rel:
             continue
         low = rel.lower()
@@ -657,8 +665,20 @@ def _inspect_sideload_dlls(
         if rel_dir != primary_dir:
             continue
         base = low.rsplit("/", 1)[-1]
-        if base not in wanted or base in seen_dlls:
+        if base not in wanted:
             continue
+        ambig = bool(is_ambiguous is not None and is_ambiguous(rel))
+        if ambig:
+            if base not in ambig_warned and warnings_out is not None:
+                ambig_warned.add(base)
+                warnings_out.append(f"sideload_dll_ambiguous:{base}")
+        elif base in seen_dlls:
+            continue
+        if len(hits) >= MAX_SIDELOAD_DLLS:
+            if not cap_warned and warnings_out is not None:
+                cap_warned = True
+                warnings_out.append("sideload_dll_cap_reached")
+            break
         seen_dlls.add(base)
         blob = read_fn(rel, MAX_PE_BYTES)
         if blob is None or not blob:
@@ -671,7 +691,7 @@ def _inspect_sideload_dlls(
             if (not dll_pe.ok or dll_pe.authenticode_status == "cms_unexamined")
             else dll_pe.is_signed
         )
-        hits.append({
+        entry: dict[str, Any] = {
             "member": rel,
             "dll": base,
             "pe_ok": dll_pe.ok,
@@ -680,7 +700,10 @@ def _inspect_sideload_dlls(
             "signer_subjects": [d.subject for d in dll_pe.cert_details[:4] if d.subject],
             "signer_sha256s": [d.sha256 for d in dll_pe.cert_details[:4] if d.sha256],
             "sha256": hashlib.sha256(blob).hexdigest(),
-        })
+        }
+        if ambig:
+            entry["ambiguous_case_collision"] = True
+        hits.append(entry)
     return hits
 
 
@@ -693,6 +716,7 @@ def _attach_shortcut(out: _WinOut, rel: str, data: bytes) -> None:
             out.summary["warnings"].extend(f"lnk_error:{rel}:{e}" for e in lnk.errors[:4])
             return
         if lnk.warnings:
+            out.summary["shortcut_parse_failed"] = int(out.summary.get("shortcut_parse_failed", 0)) + 1
             out.summary["warnings"].extend(f"lnk:{rel}:{w}" for w in lnk.warnings[:4])
         lnk_list = cast("list[dict[str, Any]]", out.summary.setdefault("lnk_files", []))
         if len(lnk_list) < MAX_SHORTCUTS:
@@ -706,6 +730,11 @@ def _attach_shortcut(out: _WinOut, rel: str, data: bytes) -> None:
                 "description": lnk.description,
                 "network_share": lnk.network_share,
             })
+        else:
+            out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
+            if "shortcut_cap_reached" not in out.summary["warnings"]:
+                out.summary["warnings"].append("shortcut_cap_reached")
+            return
         for fname in ("target_path", "arguments", "icon_location", "network_share", "relative_path", "working_dir"):
             val = getattr(lnk, fname, "")
             if val:
@@ -721,6 +750,10 @@ def _attach_shortcut(out: _WinOut, rel: str, data: bytes) -> None:
         url_list = cast("list[dict[str, str]]", out.summary.setdefault("url_shortcuts", []))
         if len(url_list) < MAX_SHORTCUTS:
             url_list.append({"member": rel, **url_map})
+        if url_map.get("URL"):
+            parsed_urls = cast("list[str]", out.summary.setdefault("parsed_url_members", []))
+            if len(parsed_urls) < MAX_SHORTCUTS:
+                parsed_urls.append(rel)
         for key in ("URL", "IconFile", "WorkingDirectory"):
             val = url_map.get(key, "")
             if val:
@@ -993,6 +1026,8 @@ def _load_dir(path: Path, config: AnalysisConfig) -> SnapshotContext:
                 sorted({r for r, _, _ in entries}),
                 lambda r, lim: bundle.kept.get(r) if len(bundle.kept.get(r, b"")) <= lim else None,
                 unreadable=dir_sl_unreadable,
+                is_ambiguous=bundle.ambiguous,
+                warnings_out=out.summary["warnings"],
             )
             if dir_sl_unreadable:
                 out.summary["warnings"].extend(f"sideload_dll_unreadable:{u}" for u in dir_sl_unreadable[:8])
@@ -1080,12 +1115,18 @@ def _load_msi(path: Path, config: AnalysisConfig) -> SnapshotContext:
     msi_res = msi_ole_loader.parse_msi(data)
     out = _WinOut(KIND_WINDOWS_MSI)
     out.summary["container_filename"] = path.name
+    tables_missing = "msi_tables_missing" in msi_res.warnings
     out.summary["msi"] = msi_res.summary()
     out.summary["msi_ok"] = msi_res.ok
+    if tables_missing:
+        out.summary["msi_tables_missing"] = True
     out.summary["msi_truncated"] = msi_res.truncated
-    if msi_res.authenticode_status != "cms_unexamined":
-        out.summary["msi_is_signed"] = msi_res.is_signed
-    out.summary["msi_authenticode_status"] = msi_res.authenticode_status
+    if not msi_res.ok:
+        out.summary["msi_authenticode_status"] = "unknown"
+    else:
+        if msi_res.authenticode_status != "cms_unexamined":
+            out.summary["msi_is_signed"] = msi_res.is_signed
+        out.summary["msi_authenticode_status"] = msi_res.authenticode_status
     out.summary["msi_external_cab_count"] = len(msi_res.external_cabinets)
     out.summary["msi_unsupported_cab_count"] = sum(
         1 for c in msi_res.cab_compression_types if c not in {"NONE", "MSZIP"}
@@ -1133,15 +1174,18 @@ def _load_msi(path: Path, config: AnalysisConfig) -> SnapshotContext:
     pe_candidates.sort(key=lambda item: item[:5])
     primary_member: str | None = None
     if pe_candidates:
-        _, _, _, _, primary_member, logical, pblob = pe_candidates[0]
+        _, _, source_rank, _, primary_member, logical, pblob = pe_candidates[0]
+        # Binary.* stream names are database identifiers, not deployed filenames.
+        pe_filename = "" if source_rank == 1 else logical
         if len(pblob) <= MAX_PE_BYTES:
             pe_res = pe_static.parse_pe(pblob, extract_strings=True)
-            out.attach_pe(pe_res, primary_member, logical)
+            out.attach_pe(pe_res, primary_member, pe_filename)
             if pe_res.ok:
                 _inspect_overlay(pblob, pe_res, primary_member, out)
         else:
             out.summary["primary_member"] = primary_member
-            out.summary["sample_filename"] = logical
+            if pe_filename:
+                out.summary["sample_filename"] = pe_filename
             out.summary["pe_ok"] = False
             out.summary["pe_authenticode_status"] = "unknown"
             out.summary["warnings"].append(f"primary_pe_too_large:{primary_member}")
@@ -1161,67 +1205,97 @@ def _load_msi(path: Path, config: AnalysisConfig) -> SnapshotContext:
     if not out.package_name and prod_name:
         out.package_name = prod_name
 
-    for pkey, pval in sorted(msi_res.properties.items()):
-        if not out.add_record(
-            pval,
-            provenance={"source": "msi", "kind": "msi_property", "member": path.name, "property_key": pkey},
-            locator={"member": path.name, "plist_path": f"$/MSI/Property/{_escape_key(pkey)}"},
-        ):
-            break
-    for skey, sval in sorted(msi_res.summary_info.items()):
-        if not out.add_record(
-            sval,
-            provenance={"source": "msi", "kind": "msi_summary", "member": path.name, "summary_key": skey},
-            locator={"member": path.name, "plist_path": f"$/MSI/SummaryInformation/{_escape_key(skey)}"},
-        ):
-            break
+    records_open = not out.records_truncated
+    if records_open:
+        for pkey, pval in sorted(msi_res.properties.items()):
+            if not out.add_record(
+                pval,
+                provenance={"source": "msi", "kind": "msi_property", "member": path.name, "property_key": pkey},
+                locator={"member": path.name, "plist_path": f"$/MSI/Property/{_escape_key(pkey)}"},
+            ):
+                records_open = False
+                break
+    if records_open:
+        for skey, sval in sorted(msi_res.summary_info.items()):
+            if not out.add_record(
+                sval,
+                provenance={"source": "msi", "kind": "msi_summary", "member": path.name, "summary_key": skey},
+                locator={"member": path.name, "plist_path": f"$/MSI/SummaryInformation/{_escape_key(skey)}"},
+            ):
+                records_open = False
+                break
     script_binary_ext: dict[str, str] = {}
+    escaped_actions: dict[str, str] = {}
     for ca in msi_res.custom_actions:
         base_t = ca.action_type & 0x3F
         if base_t in {5, 6} and ca.source:
             script_binary_ext[f"Binary.{ca.source}".casefold()] = ".js" if base_t == 5 else ".vbs"
+        if not records_open:
+            continue
+        esc_act = escaped_actions.get(ca.action)
+        if esc_act is None:
+            esc_act = _escape_key(ca.action)
+            escaped_actions[ca.action] = esc_act
         for field_name, val in (("source", ca.source), ("target", ca.target)):
             if val:
-                out.add_record(
+                if not out.add_record(
                     val,
                     provenance={
                         "source": "msi", "kind": "msi_custom_action", "member": path.name,
                         "action": ca.action, "action_type": ca.action_type,
                     },
-                    locator={"member": path.name, "plist_path": f"$/MSI/CustomAction/{_escape_key(ca.action)}/{field_name}"},
-                )
+                    locator={"member": path.name, "plist_path": f"$/MSI/CustomAction/{esc_act}/{field_name}"},
+                ):
+                    records_open = False
+                    break
+
+    def _add_msi_text(raw_exposed: str, label: str, blob: bytes) -> None:
+        safe_rel, bad_reason = msi_ole_loader._safe_rel_path(raw_exposed)
+        if bad_reason:
+            out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
+            out.summary["warnings"].append(f"msi_unsafe_path:{bad_reason}:{safe_rel}")
+            return
+        if len(blob) > MAX_SINGLE_TEXT_FILE:
+            out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
+            return
+        prepared = _prepare_text_file(label, blob)
+        if prepared is None:
+            out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
+            out.summary["warnings"].append(f"msi_text_rejected:{label}")
+            return
+        out.add_file(f"msi/{safe_rel}", prepared)
 
     for cab_key, blob in sorted(msi_res.cab_files.items()):
         logical = _logical_name(cab_key)
         l_low = logical.lower()
+        l_base = l_low.rsplit("/", 1)[-1]
         k_low = cab_key.lower()
         if l_low.endswith(".lnk") or k_low.endswith(".lnk"):
             exposed_lnk = cab_key if k_low.endswith(".lnk") else f"{cab_key}.lnk"
             _attach_shortcut(out, f"msi/{exposed_lnk}", blob)
             continue
-        if l_low.endswith(".url") or k_low.endswith(".url"):
+        is_url_file = l_low.endswith(".url") or k_low.endswith(".url")
+        if is_url_file:
             exposed_url = cab_key if k_low.endswith(".url") else f"{cab_key}.url"
-            _attach_shortcut(out, f"msi/{exposed_url}", blob)
+            safe_u, bad_u = msi_ole_loader._safe_rel_path(exposed_url)
+            if not bad_u:
+                _attach_shortcut(out, f"msi/{safe_u}", blob)
         if _is_text_win(logical) or _is_text_win(cab_key):
-            if len(blob) > MAX_SINGLE_TEXT_FILE:
-                out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
+            if _is_text_win(cab_key):
+                exposed = cab_key
+            elif l_base == ".env" or l_base.startswith(".env."):
+                exposed = f"{cab_key}.env"
             else:
-                prepared = _prepare_text_file(cab_key, blob)
-                if prepared is not None:
-                    exposed = cab_key if _is_text_win(cab_key) else f"{cab_key}.{logical.rsplit('.', 1)[-1]}"
-                    out.add_file(f"msi/{exposed}", prepared)
+                ext_part = logical.rsplit(".", 1)[-1]
+                exposed = f"{cab_key}.{ext_part}"
+            _add_msi_text(exposed, cab_key, blob)
     for bname, blob in sorted(msi_res.binary_streams.items()):
         if bname == primary_member or blob.startswith((b"MZ", b"MSCF")):
             continue
         ext = script_binary_ext.get(bname.casefold(), "")
         if _is_text_win(bname) or ext:
-            if len(blob) > MAX_SINGLE_TEXT_FILE:
-                out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
-            else:
-                prepared = _prepare_text_file(bname, blob)
-                if prepared is not None:
-                    exposed = bname if _is_text_win(bname) else (bname + ext)
-                    out.add_file(f"msi/{exposed}", prepared)
+            exposed = bname if _is_text_win(bname) else (bname + ext)
+            _add_msi_text(exposed, bname, blob)
 
     _reconcile_asar_unpacked(out, None, {k.lower() for k in out.files}, {k.lower() for k in msi_res.cab_files})
     file_list = sorted(out.files)
@@ -1234,7 +1308,7 @@ def _load_msi(path: Path, config: AnalysisConfig) -> SnapshotContext:
         file_list=file_list,
         declared=declared,
         fallback_name=path.stem,
-        valid=msi_res.ok,
+        valid=msi_res.ok and not tables_missing,
     )
 
 
@@ -1268,6 +1342,19 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                 bundle = ios_loader._ZipBundle(zf)
                 if not bundle.sizes and not bundle.notes:
                     raise ApkParseError("windows_zip_empty")
+                # Enforce stricter Windows-safe relative path rules (ADS colons, trailing dots/spaces,
+                # nested .fxapk-internal, control chars, empty segments, >256 len).
+                for rel in list(bundle.sizes):
+                    _safe_disp, bad_reason = msi_ole_loader._safe_rel_path(rel)
+                    if bad_reason:
+                        bundle.sizes.pop(rel, None)
+                        bundle.infos.pop(rel, None)
+                        fold_set = bundle.folds.get(rel.casefold())
+                        if fold_set is not None:
+                            fold_set.discard(rel)
+                            if not fold_set:
+                                bundle.folds.pop(rel.casefold(), None)
+                        bundle.notes[rel[:256]] = "internal_prefix" if bad_reason == "internal" else "path_traversal"
                 members = list(bundle.sizes)
                 primary_exe_rel = min(
                     (rel for rel in members if rel.lower().endswith(".exe")),
@@ -1306,6 +1393,8 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                                 members,
                                 lambda r, lim: bundle.read(r, min(lim, MAX_TOTAL_DIR_BYTES)),
                                 unreadable=zip_sl_unreadable,
+                                is_ambiguous=bundle.ambiguous,
+                                warnings_out=out.summary["warnings"],
                             )
                             if zip_sl_unreadable:
                                 out.summary["warnings"].extend(f"sideload_dll_unreadable:{u}" for u in zip_sl_unreadable[:8])
@@ -1340,7 +1429,6 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                         native_members.append(rel)
                     elif low.endswith(".lnk"):
                         if size > MAX_LNK_BYTES or lnk_count >= MAX_SHORTCUTS:
-                            out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
                             bundle.notes.setdefault(rel, "lnk_omitted")
                         else:
                             lblob = bundle.read(rel, MAX_LNK_BYTES)
@@ -1349,7 +1437,7 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                                 _attach_shortcut(out, rel, lblob)
                     elif _is_text_win(rel):
                         if size > MAX_SINGLE_TEXT_FILE or out.files_bytes + size > MAX_FILES_SNAPSHOT_BYTES:
-                            out.summary["files_omitted_budget"] = int(out.summary.get("files_omitted_budget", 0)) + 1
+                            bundle.notes.setdefault(rel, "total_budget")
                             continue
                         tblob = bundle.read(rel, MAX_SINGLE_TEXT_FILE)
                         if tblob is not None:
@@ -1385,6 +1473,12 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                 if extra_native:
                     out.summary["archived_native_count"] = int(out.summary.get("archived_native_count", 0)) + len(extra_native)
                 declared = dict(bundle.sizes)
+                zip_text_in_decl = sum(
+                    1 for k in bundle.notes
+                    if k in declared and _is_text_win(k) and k not in out.files
+                )
+                if zip_text_in_decl:
+                    out.summary["zip_text_in_declared_count"] = zip_text_in_decl
         except ApkParseError:
             raise
         except ios_loader._ZIP_ERRORS as exc:

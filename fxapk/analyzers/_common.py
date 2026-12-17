@@ -65,6 +65,7 @@ __all__ = [
     "ios_incomplete_plist_members",
     "ios_directory_resource_gap_count",
     "ios_known_bundle_identifiers",
+    "windows_parsed_url_members",
     "windows_resource_gap_count",
     "windows_known_binary_identifiers",
     "mask_windows_version_text",
@@ -211,6 +212,13 @@ def _read_windows_bundle_index(ctx: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def windows_parsed_url_members(ctx: Any) -> frozenset[str]:
+    """Return Windows ``.url`` shortcut paths already extracted as structured URL records."""
+    parsed = _read_windows_bundle_index(ctx)
+    raw = parsed.get("parsed_url_members")
+    return frozenset(m for m in raw if isinstance(m, str)) if isinstance(raw, list) else frozenset()
+
+
 def windows_resource_gap_count(ctx: Any) -> int:
     """Return count of excluded/truncated resource gaps for Windows snapshots."""
     parsed = _read_windows_bundle_index(ctx)
@@ -236,7 +244,19 @@ def windows_resource_gap_count(ctx: Any) -> int:
         mv = parsed.get(key)
         if type(mv) is int and mv > 0:
             msi_sub += mv
-    if parsed.get("msi_ok") is False or (parsed.get("msi_truncated") is True and msi_sub == 0):
+    if (
+        parsed.get("msi_ok") is False
+        or parsed.get("msi_tables_missing") is True
+        or (parsed.get("msi_truncated") is True and msi_sub == 0)
+    ):
+        total += 1
+    msi_obj = parsed.get("msi")
+    msi_ca_cnt = parsed.get("msi_custom_action_count")
+    if isinstance(msi_obj, dict) and (
+        msi_obj.get("custom_actions_preview_truncated") is True
+        or (type(msi_ca_cnt) is int and isinstance(msi_obj.get("custom_actions"), list)
+            and msi_ca_cnt > len(msi_obj["custom_actions"]))
+    ):
         total += 1
     zip_excl_raw = parsed.get("zip_excluded_count")
     zip_excl = zip_excl_raw if type(zip_excl_raw) is int and zip_excl_raw > 0 else 0
@@ -245,7 +265,9 @@ def windows_resource_gap_count(ctx: Any) -> int:
         zv = parsed.get(key)
         if type(zv) is int and zv > 0:
             zip_sub += zv
-    total += max(zip_excl, zip_sub)
+    zip_text_decl_raw = parsed.get("zip_text_in_declared_count")
+    zip_text_decl = zip_text_decl_raw if type(zip_text_decl_raw) is int and zip_text_decl_raw > 0 else 0
+    total += max(0, max(zip_excl, zip_sub) - zip_text_decl)
     asar_skip = parsed.get("asar_skipped_entries")
     asar_skip_cnt = asar_skip if type(asar_skip) is int and asar_skip > 0 else 0
     if asar_skip_cnt > 0:
