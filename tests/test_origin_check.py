@@ -567,9 +567,15 @@ def test_confirmed_origin_promotes_closure_and_survives_evidence_scope(tmp_path)
     assert origin_lead["advice"] == "建议调证"
     assert origin_lead["base_advice"] == "建议调证"
 
-    assert merged["meta"]["closure"]["status"] == "complete"
+    targets_by_val = {t["value"]: t for t in merged["meta"]["closure"]["targets"]}
+    assert targets_by_val["cdn.example.test"]["status"] == "complete"
+    assert targets_by_val["cdn.example.test"]["gaps"] == []
+    # Newly admitted two-hop origin IP without direct runtime contact stays capped at partial.
+    assert targets_by_val["198.51.100.99"]["status"] == "partial"
+    assert "runtime_evidence" in targets_by_val["198.51.100.99"]["gaps"]
+    assert merged["meta"]["closure"]["status"] == "partial"
     projected_cl = project_serialized_closure(merged)
-    assert projected_cl["status"] == "complete"
+    assert projected_cl["status"] == "partial"
     typed_merged = report_from_dict(merged)
     rendered = html.render_to_string(typed_merged)
     assert "源站已确认" in rendered
@@ -843,3 +849,225 @@ def test_fetch_resource_rejects_invalid_label_and_writes_atomically(
     with pytest.raises(FileExistsError, match="artifact_exists"):
         oc.fetch_resource(req, tmp_path, "cand")
     assert existing.read_bytes() == b"original"
+
+
+def test_a14_shared_lead_unseal_provider_hit_and_tls_status() -> None:
+    """验证 A14：非 hit 载荷忽略、TLS 写入标 hit、非 confirmed 不标 verified、共用 helper 幂等替换并清空全部降级。"""
+    from fxapk.core.models import EvidenceScope, Lead, LeadCategory, advice_is_consistent
+    from fxapk.core.origin_projection import (
+        _merge_verified_tls_enrichment,
+        _provider_from_enrichment,
+        promote_verified_downstream_lead,
+    )
+    from fxapk.core.subpoena_return import _upsert_subpoena_endpoint, _upsert_subpoena_lead
+
+    # 1) _provider_from_enrichment 走 provider_payload_if_hit
+    stale_enr = {
+        "asn": {"org": "Stale ASN"},
+        "ip_rdap": {"org": "Stale RDAP"},
+        "source_status": {"asn": {"status": "failed"}, "ip_rdap": {"status": "no_record"}},
+    }
+    assert _provider_from_enrichment(stale_enr) is None
+    stale_enr["source_status"]["ip_rdap"] = {"status": "hit"}
+    assert _provider_from_enrichment(stale_enr) == "Stale RDAP"
+
+    # 2) _merge_verified_tls_enrichment 写 source_status["tls"] = {"status": "hit"} 并替换陈旧非 hit TLS
+    tls_enr: dict = {
+        "tls": {"tls_verified": True, "certificate_sha256": "0" * 64},
+        "source_status": {"tls": {"status": "failed"}},
+    }
+    _merge_verified_tls_enrichment(tls_enr, {"tls_verified": True, "certificate_sha256": "1" * 64})
+    assert tls_enr["source_status"]["tls"] == {"status": "hit"}
+    assert tls_enr["tls"]["certificate_sha256"] == "1" * 64
+
+    # 3) 共用 helper：拒绝未验证/非 64 位摘要引用
+    unverified_ref = {
+        "source": "origin-check",
+        "location": "origin-check.json#sha256=" + "a" * 64,
+        "scope": EvidenceScope.BATCH_REFERENCE.value,
+        "provenance": {},
+    }
+    with pytest.raises(ValueError, match="Refusing to promote"):
+        promote_verified_downstream_lead({"category": "IP", "value": "198.51.100.55"}, unverified_ref)
+
+    # 4) 共用 helper：原地替换重复 (source, location) 并解封全部 5 类降级原因
+    cid = "a" * 64
+    loc = f"origin-check.json#sha256={cid}"
+    verified_ref = {
+        "source": "origin-check",
+        "location": loc,
+        "scope": EvidenceScope.CASE_EVIDENCE.value,
+        "provenance": {"verified": True, "check_id": cid},
+    }
+    lead_dict: dict = {
+        "category": "IP",
+        "value": "198.51.100.55",
+        "confidence": "LOW",
+        "advice": "待核",
+        "base_advice": None,
+        "downgrades": {
+            "source_tier": "n1",
+            "repack_identity": "n2",
+            "evidence_scope": "n3",
+            "evidence_admission": "n4",
+            "sni_masquerade": "n5",
+        },
+        "source_refs": [
+            {"source": "origin-check", "location": loc, "scope": "batch_reference", "provenance": {}},
+            {"source": "origin-check", "location": loc, "scope": "batch_reference", "provenance": {}},
+        ],
+    }
+    promote_verified_downstream_lead(lead_dict, verified_ref)
+    promote_verified_downstream_lead(lead_dict, verified_ref)
+    assert len(lead_dict["source_refs"]) == 1
+    assert lead_dict["source_refs"][0]["provenance"] == {"verified": True, "check_id": cid}
+    assert lead_dict["downgrades"] == {}
+    assert lead_dict["base_advice"] == "建议调证"
+    assert lead_dict["advice"] == "建议调证"
+    assert lead_dict["confidence"] == "HIGH"
+    assert lead_dict["is_c2"] is True
+    assert advice_is_consistent(
+        Lead(
+            category=LeadCategory.IP,
+            value=lead_dict["value"],
+            advice=lead_dict["advice"],
+            base_advice=lead_dict["base_advice"],
+            downgrades=lead_dict["downgrades"],
+        )
+    )
+
+    # 5) subpoena_return._upsert_subpoena_endpoint / _upsert_subpoena_lead 共享幂等替换与解封
+    claims = "b" * 64
+    ret_ref = {
+        "source": "subpoena-return",
+        "location": "subpoena_return:ret-9",
+        "scope": EvidenceScope.CASE_EVIDENCE.value,
+        "provenance": {"verified": True, "return_id": "ret-9", "claims_sha256": claims},
+    }
+    endpoints: list[dict] = [
+        {"kind": "ip", "value": "198.51.100.56", "evidences": [dict(ret_ref, provenance={})], "enrichment": {}}
+    ]
+    _upsert_subpoena_endpoint(endpoints, kind="ip", value="198.51.100.56", evidence_dict=ret_ref)
+    assert len(endpoints[0]["evidences"]) == 1
+    assert endpoints[0]["evidences"][0]["provenance"]["verified"] is True
+
+    leads: list[dict] = [
+        {
+            "category": "IP",
+            "value": "198.51.100.56",
+            "confidence": "LOW",
+            "advice": "待核",
+            "base_advice": "待核",
+            "downgrades": {"evidence_scope": "old", "source_tier": "old"},
+            "source_refs": [dict(ret_ref, provenance={})],
+        }
+    ]
+    _upsert_subpoena_lead(
+        leads,
+        kind="ip",
+        value="198.51.100.56",
+        where_to_request="Example Host",
+        evidence_to_obtain=["logs"],
+        reason="verified return",
+        evidence_dict=ret_ref,
+    )
+    assert len(leads[0]["source_refs"]) == 1
+    assert leads[0]["downgrades"] == {}
+    assert leads[0]["advice"] == "建议调证"
+
+
+def test_a14_atomic_promotion_and_legacy_confirmed_replay_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一致性断言失败时 source_refs 不得被修改；重放旧版 confirmed 回执须升级引用、解封降级并保持幂等。"""
+    import fxapk.core.origin_projection as op_mod
+
+    cid = "c" * 64
+    loc = f"origin-check.json#sha256={cid}"
+    orig_refs = [{"source": "origin-check", "location": loc, "scope": "case_evidence", "provenance": {}}]
+    bad_lead = {
+        "category": "IP",
+        "value": "198.51.100.57",
+        "advice": "待核",
+        "downgrades": {"sni_masquerade": "old"},
+        "source_refs": list(orig_refs),
+    }
+    good_ref = {
+        "source": "origin-check",
+        "location": loc,
+        "scope": "case_evidence",
+        "provenance": {"verified": True, "check_id": cid},
+    }
+    monkeypatch.setattr(op_mod, "advice_is_consistent", lambda _lead: False)
+    with pytest.raises(AssertionError):
+        op_mod.promote_verified_downstream_lead(bad_lead, good_ref)
+    assert bad_lead["source_refs"] == orig_refs
+    assert bad_lead["downgrades"] == {"sni_masquerade": "old"}
+    monkeypatch.undo()
+
+    # Legacy confirmed replay upgrade
+    p = oc.build_plan("https://cdn.example.test/object", "https://198.51.100.58/object", case_id="fixture", source_note="replay")
+    der = _make_x509_der(cn="cdn.example.test", san=["cdn.example.test"], org="Acme Origin Corp")
+    cert_sha = hashlib.sha256(der).hexdigest()
+    ref = observed(p["reference"], "192.0.2.1")
+    cand = observed(p["candidate"], "198.51.100.58")
+    for obs in (ref, cand):
+        obs.update(
+            tls_verified=True,
+            certificate_sha256=cert_sha,
+            certificate_subject={"organizationName": "Acme Origin Corp"},
+            certificate_san=["cdn.example.test"],
+        )
+    check = {**p, "status": "executed", "observations": {"reference": ref, "candidate": cand}, "assessment": oc.compare_resources(ref, cand)}
+    assert check["assessment"]["origin_status"] == "confirmed"
+    cpath = tmp_path / "legacy-confirmed.json"
+    cpath.write_text(json.dumps(check), encoding="utf-8")
+    digest = hashlib.sha256(cpath.read_bytes()).hexdigest()
+    cloc = f"origin-check.json#sha256={digest}"
+    legacy_report = base_report()
+    legacy_report["meta"]["case_id"] = "fixture"
+    legacy_report["endpoints"] = [
+        {"kind": "domain", "value": "cdn.example.test", "evidences": [], "enrichment": {}},
+        {
+            "kind": "ip",
+            "value": "198.51.100.58",
+            "evidences": [{"source": "origin-check", "location": cloc, "scope": "case_evidence", "snippet": "legacy", "provenance": {}}],
+            "enrichment": {"origin_checks": [{"check_id": digest, "origin_status": "confirmed", "target": "198.51.100.58"}]},
+        },
+    ]
+    legacy_report["leads"] = [
+        {
+            "category": "IP",
+            "value": "198.51.100.58",
+            "confidence": "LOW",
+            "advice": "待核",
+            "base_advice": "待核",
+            "downgrades": {"sni_masquerade": "legacy-mask"},
+            "source_refs": [{"source": "origin-check", "location": cloc, "scope": "case_evidence", "snippet": "legacy", "provenance": {}}],
+        }
+    ]
+    legacy_report["meta"]["origin_checks"] = [{"check_id": digest, "origin_status": "confirmed", "target": "198.51.100.58"}]
+
+    upgraded = integrate_check(legacy_report, check, cpath)
+    up_ep = next(ep for ep in upgraded["endpoints"] if ep["value"] == "198.51.100.58")
+    up_lead = next(ld for ld in upgraded["leads"] if ld["value"] == "198.51.100.58")
+    assert len(up_ep["evidences"]) == 1 and up_ep["evidences"][0]["provenance"] == {"verified": True, "check_id": digest}
+    assert len(up_lead["source_refs"]) == 1 and up_lead["source_refs"][0]["provenance"] == {"verified": True, "check_id": digest}
+    assert up_lead["downgrades"] == {}
+    assert up_lead["advice"] == "建议调证"
+    assert up_lead["is_c2"] is True
+    assert integrate_check(upgraded, check, cpath) == upgraded
+
+    # Wrong 64-hex check_id or stale is_c2=False on existing confirmed ref also gets repaired on replay.
+    corrupted = json.loads(json.dumps(upgraded))
+    c_ep = next(ep for ep in corrupted["endpoints"] if ep["value"] == "198.51.100.58")
+    c_lead = next(ld for ld in corrupted["leads"] if ld["value"] == "198.51.100.58")
+    c_ep["evidences"][0]["provenance"]["check_id"] = "f" * 64
+    c_lead["source_refs"][0]["provenance"]["check_id"] = "f" * 64
+    c_lead["is_c2"] = False
+    repaired = integrate_check(corrupted, check, cpath)
+    r_ep = next(ep for ep in repaired["endpoints"] if ep["value"] == "198.51.100.58")
+    r_lead = next(ld for ld in repaired["leads"] if ld["value"] == "198.51.100.58")
+    assert r_ep["evidences"][0]["provenance"]["check_id"] == digest
+    assert r_lead["source_refs"][0]["provenance"]["check_id"] == digest
+    assert r_lead["is_c2"] is True

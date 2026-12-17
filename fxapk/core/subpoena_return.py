@@ -2407,6 +2407,8 @@ def _upsert_subpoena_endpoint(
     value: str,
     evidence_dict: dict[str, Any],
 ) -> dict[str, Any]:
+    from fxapk.core.origin_projection import upsert_evidence_ref
+
     target_key = _normalized_target_key(kind, value)
     for ep in endpoints:
         if not isinstance(ep, dict):
@@ -2416,6 +2418,11 @@ def _upsert_subpoena_endpoint(
             if not isinstance(enr, dict):
                 enr = {}
                 ep["enrichment"] = enr
+            ev_list = ep.get("evidences")
+            if not isinstance(ev_list, list):
+                ev_list = []
+                ep["evidences"] = ev_list
+            upsert_evidence_ref(ev_list, evidence_dict)
             return ep
     new_ep: dict[str, Any] = _to_jsonable(
         Endpoint(kind=kind, value=value, evidences=[])
@@ -2436,15 +2443,19 @@ def _upsert_subpoena_lead(
     reason: str,
     evidence_dict: dict[str, Any],
 ) -> None:
+    from fxapk.core.origin_projection import (
+        is_verified_downstream_evidence,
+        promote_verified_downstream_lead,
+        upsert_evidence_ref,
+    )
+
     cat = LeadCategory.IP if kind == "ip" else LeadCategory.DOMAIN
     target_key = _normalized_target_key(kind, value)
+    verified = is_verified_downstream_evidence(evidence_dict)
     for lead in leads:
         if not isinstance(lead, dict):
             continue
         if _normalized_target_key(lead.get("category"), lead.get("value")) == target_key:
-            lead["confidence"] = Confidence.HIGH.value
-            lead["advice"] = "建议调证"
-            lead["base_advice"] = "建议调证"
             if where_to_request and not _nonempty_str(lead.get("where_to_request")):
                 lead["where_to_request"] = where_to_request
             if evidence_to_obtain:
@@ -2453,27 +2464,45 @@ def _upsert_subpoena_lead(
                     if item not in existing_items:
                         existing_items.append(item)
                 lead["evidence_to_obtain"] = existing_items
-            refs = lead.get("source_refs")
-            if not isinstance(refs, list):
-                refs = []
-                lead["source_refs"] = refs
-            if evidence_dict not in refs:
-                refs.append(copy.deepcopy(evidence_dict))
+            if verified:
+                promote_verified_downstream_lead(lead, evidence_dict)
+            else:
+                refs = lead.get("source_refs")
+                if not isinstance(refs, list):
+                    refs = []
+                    lead["source_refs"] = refs
+                upsert_evidence_ref(refs, evidence_dict)
             return
-    new_lead = _to_jsonable(
-        Lead(
-            category=cat,
-            value=value,
-            confidence=Confidence.HIGH,
-            notes=reason,
-            advice="建议调证",
-            base_advice="建议调证",
-            where_to_request=where_to_request,
-            evidence_to_obtain=list(evidence_to_obtain),
-            source_refs=[],
+    if verified:
+        new_lead = _to_jsonable(
+            Lead(
+                category=cat,
+                value=value,
+                confidence=Confidence.HIGH,
+                notes=reason,
+                advice="建议调证",
+                base_advice="建议调证",
+                where_to_request=where_to_request,
+                evidence_to_obtain=list(evidence_to_obtain),
+                source_refs=[],
+            )
         )
-    )
-    new_lead["source_refs"] = [copy.deepcopy(evidence_dict)]
+        promote_verified_downstream_lead(new_lead, evidence_dict)
+    else:
+        new_lead = _to_jsonable(
+            Lead(
+                category=cat,
+                value=value,
+                confidence=Confidence.LOW,
+                notes=reason,
+                advice="待核",
+                base_advice="待核",
+                where_to_request=where_to_request,
+                evidence_to_obtain=list(evidence_to_obtain),
+                source_refs=[],
+            )
+        )
+        new_lead["source_refs"] = [copy.deepcopy(evidence_dict)]
     leads.append(new_lead)
 
 
@@ -2640,6 +2669,11 @@ def _apply_verified_subpoena_return(
                     f"source_sha256={str(stored_return['source_sha256'])[:16]}"
                 ),
                 scope=EvidenceScope.CASE_EVIDENCE,
+                provenance={
+                    "verified": True,
+                    "return_id": ret_id,
+                    "claims_sha256": str(stored_return["claims_sha256"]).lower(),
+                },
             )
         )
         returns_by_id = {

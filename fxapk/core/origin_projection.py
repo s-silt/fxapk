@@ -14,8 +14,23 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from fxapk.core.models import Confidence, Endpoint, Evidence, Finding, Lead, LeadCategory, Severity
+from fxapk.core.models import (
+    VALID_ADVICE,
+    Confidence,
+    Endpoint,
+    Evidence,
+    EvidenceScope,
+    Finding,
+    Lead,
+    LeadCategory,
+    Severity,
+    advice_is_consistent,
+    lift_downgrade,
+    recompute_advice,
+)
 from fxapk.core.report_schema import ensure_writable_report_version
+from fxapk.core.restore import normalize_downgrades
+from fxapk.core.source_status import provider_payload_if_hit
 from fxapk.report.json import _to_jsonable
 
 META_WRITE_OWNER = "core.origin_projection"
@@ -37,7 +52,92 @@ _ORIGIN_STATUS_CN = {
     "mismatch": "源站内容不匹配",
     "not_confirmed": "源站未确认",
 }
-_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+def upsert_evidence_ref(refs: list[Any], evidence_dict: Mapping[str, Any]) -> None:
+    """Replace existing serialized evidence matching ``(source, location)`` in-place, else append."""
+    src = evidence_dict.get("source")
+    loc = evidence_dict.get("location")
+    cloned = copy.deepcopy(dict(evidence_dict))
+    replaced = False
+    deduped: list[Any] = []
+    for item in refs:
+        if (
+            isinstance(item, Mapping)
+            and item.get("source") == src
+            and item.get("location") == loc
+        ):
+            if not replaced:
+                deduped.append(cloned)
+                replaced = True
+            continue
+        deduped.append(item)
+    if not replaced:
+        deduped.append(cloned)
+    refs[:] = deduped
+
+
+def _valid_advice_anchor(value: object) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() in VALID_ADVICE else None
+
+
+def is_verified_downstream_evidence(evidence_dict: Mapping[str, Any]) -> bool:
+    """Return True iff ``evidence_dict`` is a verified 64-hex anchored downstream CASE_EVIDENCE ref."""
+    if evidence_dict.get("scope") != EvidenceScope.CASE_EVIDENCE.value:
+        return False
+    prov = evidence_dict.get("provenance")
+    if not isinstance(prov, Mapping) or prov.get("verified") is not True:
+        return False
+    src = evidence_dict.get("source")
+    if src == "origin-check":
+        check_id = prov.get("check_id")
+        return isinstance(check_id, str) and bool(_SHA256_RE.fullmatch(check_id))
+    if src == "subpoena-return":
+        claims_sha = prov.get("claims_sha256")
+        return isinstance(claims_sha, str) and bool(_SHA256_RE.fullmatch(claims_sha))
+    return False
+
+
+def promote_verified_downstream_lead(
+    lead: dict[str, Any],
+    evidence_dict: Mapping[str, Any],
+) -> None:
+    """Inject a verified CASE_EVIDENCE ref by ``(source, location)`` and atomically lift all downgrades."""
+    if not is_verified_downstream_evidence(evidence_dict):
+        raise ValueError("Refusing to promote lead without verified downstream CASE_EVIDENCE anchor")
+    refs = lead.get("source_refs")
+    new_refs = list(refs) if isinstance(refs, list) else []
+    upsert_evidence_ref(new_refs, evidence_dict)
+
+    raw_cat = str(lead.get("category") or "").strip().upper()
+    try:
+        cat = LeadCategory(raw_cat)
+    except ValueError:
+        cat = LeadCategory.UNKNOWN
+    current_dg = normalize_downgrades(lead.get("downgrades"))
+    shim = Lead(
+        category=cat,
+        value=str(lead.get("value") or ""),
+        confidence=Confidence.HIGH,
+        advice=str(lead.get("advice") or ""),
+        base_advice="建议调证",
+        downgrades=dict(current_dg),
+        legacy_effective_advice=_valid_advice_anchor(lead.get("legacy_effective_advice")),
+    )
+    for reason_id in list(shim.downgrades.keys()):
+        lift_downgrade(shim, reason_id)
+    recompute_advice(shim)
+    if not advice_is_consistent(shim):
+        raise AssertionError("lead advice inconsistent after lifting downgrades")
+
+    lead["source_refs"] = new_refs
+    lead["confidence"] = Confidence.HIGH.value
+    lead["base_advice"] = shim.base_advice
+    lead["advice"] = shim.advice
+    lead["downgrades"] = dict(shim.downgrades)
+    if "is_c2" in lead or cat in (LeadCategory.DOMAIN, LeadCategory.IP):
+        lead["is_c2"] = cat in (LeadCategory.DOMAIN, LeadCategory.IP) and shim.advice == "建议调证"
 
 
 def _apply_provider_results(result: dict[str, Any], check: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -137,13 +237,13 @@ def _provider_from_enrichment(enr: Any) -> str | None:
                     val = sub.get(field)
                     if isinstance(val, str) and val.strip():
                         return val.strip()
-    asn = enr.get("asn")
+    asn = provider_payload_if_hit(enr, "asn")
     if isinstance(asn, Mapping):
         for field in ("org", "isp"):
             val = asn.get(field)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-    ip_rdap = enr.get("ip_rdap")
+    ip_rdap = provider_payload_if_hit(enr, "ip_rdap")
     if isinstance(ip_rdap, Mapping):
         for field in ("org", "netname"):
             val = ip_rdap.get(field)
@@ -322,11 +422,18 @@ def _verified_tls_enrichment(obs: Mapping[str, Any], sni: object) -> dict[str, A
     return tls_enr
 
 
+def _mark_tls_source_hit(enrichment: dict[str, Any]) -> None:
+    source_status = enrichment.get("source_status")
+    if isinstance(source_status, dict):
+        source_status["tls"] = {"status": "hit"}
+
+
 def _merge_verified_tls_enrichment(enrichment: dict[str, Any], verified_tls: dict[str, Any]) -> None:
     """Merge verified active TLS into enrichment['tls'] unless already tls_verified, keeping passive lists."""
     existing = enrichment.get("tls")
     if isinstance(existing, Mapping):
-        if existing.get("tls_verified") is True:
+        hit_tls = provider_payload_if_hit(enrichment, "tls")
+        if existing.get("tls_verified") is True and hit_tls.get("tls_verified") is True:
             return
         merged = dict(existing)
         merged.update(verified_tls)
@@ -344,8 +451,10 @@ def _merge_verified_tls_enrichment(enrichment: dict[str, Any], verified_tls: dic
             if vals and (isinstance(raw_list, list) or len(set(vals)) > 1):
                 merged[list_k] = sorted(set(vals))[:16]
         enrichment["tls"] = merged
+        _mark_tls_source_hit(enrichment)
         return
     enrichment["tls"] = dict(verified_tls)
+    _mark_tls_source_hit(enrichment)
 
 
 _ORIGIN_STATUS_RANK = {"not_confirmed": 0, "mismatch": 1, "candidate_matched": 2, "confirmed": 3}
@@ -392,7 +501,148 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
     checks = meta.setdefault("origin_checks", [])
     if not isinstance(checks, list):
         raise ValueError("Invalid origin_checks collection")
-    if any(isinstance(row, Mapping) and row.get("check_id") == digest for row in checks):
+    existing_check = next(
+        (row for row in checks if isinstance(row, Mapping) and row.get("check_id") == digest),
+        None,
+    )
+    if existing_check is not None:
+        if expected_origin_status != "confirmed":
+            return result
+        request = check["candidate"]
+        target = request.get("connect_ip") or request["host"]
+        try:
+            ipaddress.ip_address(target)
+            kind, category = "ip", LeadCategory.IP
+        except ValueError:
+            kind, category = "domain", LeadCategory.DOMAIN
+        loc = f"origin-check.json#sha256={digest}"
+        endpoints = result.get("endpoints")
+        ep = (
+            next(
+                (r for r in endpoints if isinstance(r, dict) and r.get("kind") == kind and r.get("value") == target),
+                None,
+            )
+            if isinstance(endpoints, list)
+            else None
+        )
+        leads = result.get("leads")
+        lead = (
+            next(
+                (
+                    r
+                    for r in leads
+                    if isinstance(r, dict) and r.get("category") == category.value and r.get("value") == target
+                ),
+                None,
+            )
+            if isinstance(leads, list)
+            else None
+        )
+
+        def _needs_ref_upgrade(items: object) -> bool:
+            if not isinstance(items, list):
+                return True
+            matching = [
+                item
+                for item in items
+                if isinstance(item, Mapping)
+                and item.get("source") == "origin-check"
+                and item.get("location") == loc
+            ]
+            if len(matching) != 1 or not is_verified_downstream_evidence(matching[0]):
+                return True
+            prov = matching[0].get("provenance")
+            return not (isinstance(prov, Mapping) and prov.get("check_id") == digest)
+
+        ep_needs = ep is not None and _needs_ref_upgrade(ep.get("evidences"))
+        lead_needs = lead is not None and (
+            _needs_ref_upgrade(lead.get("source_refs"))
+            or bool(normalize_downgrades(lead.get("downgrades")))
+            or lead.get("advice") != "建议调证"
+            or lead.get("base_advice") != "建议调证"
+            or lead.get("confidence") != Confidence.HIGH.value
+            or lead.get("is_c2") is not True
+        )
+        if not ep_needs and not lead_needs:
+            return result
+        snippet = ""
+        for container, field in ((ep, "evidences"), (lead, "source_refs")):
+            if isinstance(container, dict) and isinstance(container.get(field), list):
+                for item in container[field]:
+                    if (
+                        isinstance(item, Mapping)
+                        and item.get("source") == "origin-check"
+                        and item.get("location") == loc
+                        and isinstance(item.get("snippet"), str)
+                    ):
+                        snippet = item["snippet"]
+                        break
+            if snippet:
+                break
+        if not snippet:
+            status_key = str(expected.get("status") or "inconclusive")
+            snippet = (
+                f"源站候选核验：{_STATUS.get(status_key, status_key)}；"
+                f"{_ORIGIN_STATUS_CN.get('confirmed', 'confirmed')}。"
+                "完整详情见源站候选核验章节及核验回执。"
+            )
+        upgraded_ev = _to_jsonable(
+            Evidence(
+                source="origin-check",
+                location=loc,
+                snippet=snippet,
+                scope=EvidenceScope.CASE_EVIDENCE,
+                provenance={"verified": True, "check_id": digest},
+            )
+        )
+        if ep is not None and ep_needs:
+            ep_evs = ep.get("evidences")
+            if not isinstance(ep_evs, list):
+                ep_evs = []
+                ep["evidences"] = ep_evs
+            upsert_evidence_ref(ep_evs, upgraded_ev)
+        if lead is not None and lead_needs:
+            promote_verified_downstream_lead(lead, upgraded_ev)
+        ref_host = str(check["reference"]["host"]).lower().rstrip(".")
+        ref_ep = (
+            next(
+                (
+                    r
+                    for r in endpoints
+                    if isinstance(r, dict) and str(r.get("value") or "").lower().rstrip(".") == ref_host
+                ),
+                None,
+            )
+            if isinstance(endpoints, list)
+            else None
+        )
+        existing_origin = (
+            ref_ep.get("enrichment", {}).get("origin")
+            if isinstance(ref_ep, dict) and isinstance(ref_ep.get("enrichment"), Mapping)
+            else None
+        )
+        if isinstance(existing_origin, Mapping):
+            origin_block_replay = dict(existing_origin)
+        else:
+            origin_block_replay = {
+                "ip": str(cand_raw.get("connected_ip") or cand_raw.get("peer_ip") or target),
+                "ips": [str(cand_raw.get("connected_ip") or cand_raw.get("peer_ip") or target)],
+                "status": "confirmed",
+                "confirmed": True,
+                "check_id": digest,
+                "matched_signals": expected_signals,
+            }
+        provider_name_replay = (
+            str(origin_block_replay.get("hosting_provider"))
+            if isinstance(origin_block_replay.get("hosting_provider"), str)
+            else None
+        )
+        _recompute_closure_after_origin_confirmation(
+            result, meta, ref_host, origin_block_replay, provider_name_replay,
+        )
+        from fxapk.core.closure import refresh_visibility_snapshot
+
+        refresh_visibility_snapshot(meta)
         return result
     enrichment, roles = _apply_provider_results(result, check)
     request = check["candidate"]
@@ -453,7 +703,20 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
     summary = (f"源站候选核验：{status_cn}；{origin_cn}；"
                f"多源富化：{enrichment.get('status', 'not_requested')}。"
                "完整详情见源站候选核验章节及核验回执。")
-    evidence = Evidence(source="origin-check", location=f"origin-check.json#sha256={digest}", snippet=summary)
+    if origin_status == "confirmed":
+        evidence = Evidence(
+            source="origin-check",
+            location=f"origin-check.json#sha256={digest}",
+            snippet=summary,
+            scope=EvidenceScope.CASE_EVIDENCE,
+            provenance={"verified": True, "check_id": digest},
+        )
+    else:
+        evidence = Evidence(
+            source="origin-check",
+            location=f"origin-check.json#sha256={digest}",
+            snippet=summary,
+        )
     ev = _to_jsonable(evidence)
     evidence_status = (
         "confirmed" if origin_status == "confirmed"
@@ -475,7 +738,11 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
     if ep is None:
         ep = _to_jsonable(Endpoint(target, kind))
         endpoints.append(ep)
-    ep.setdefault("evidences", []).append(ev)
+    ep_evidences = ep.get("evidences")
+    if not isinstance(ep_evidences, list):
+        ep_evidences = []
+        ep["evidences"] = ep_evidences
+    upsert_evidence_ref(ep_evidences, ev)
     ep.setdefault("enrichment", {}).setdefault("origin_checks", []).append(projection)
     cand_tls = _verified_tls_enrichment(cand, request.get("sni"))
     if cand_tls is not None:
@@ -522,12 +789,9 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
                 confidence=Confidence.HIGH, advice="建议调证", base_advice="建议调证",
             ))
             leads.append(lead)
-        else:
-            lead["confidence"] = Confidence.HIGH.value
-            lead["advice"] = "建议调证"
-            lead["base_advice"] = "建议调证"
-            if provider_name and (not lead.get("where_to_request") or "待核" in str(lead.get("where_to_request"))):
-                lead["where_to_request"] = provider_name
+        elif provider_name and (not lead.get("where_to_request") or "待核" in str(lead.get("where_to_request"))):
+            lead["where_to_request"] = provider_name
+        promote_verified_downstream_lead(lead, ev)
         finding_title = "CDN 源站核验已确认"
         finding_desc = f"{target}：{status_cn}，{origin_cn}（{', '.join(matched_signals)}）。完整结果见源站候选核验章节。"
         finding_rec = "结合已确认源站地址向对应托管/云服务商调取租户与访问日志。"
@@ -568,7 +832,12 @@ def integrate_check(payload: dict[str, Any], check: dict[str, Any], receipt: Pat
         finding_desc = f"{target}：{status_cn}，{origin_cn}。完整结果见源站候选核验章节。"
         finding_rec = "以回源配置或日志进一步核实；保留待核状态。"
 
-    lead.setdefault("source_refs", []).append(ev)
+    if origin_status != "confirmed":
+        lead_refs = lead.get("source_refs")
+        if not isinstance(lead_refs, list):
+            lead_refs = []
+            lead["source_refs"] = lead_refs
+        upsert_evidence_ref(lead_refs, ev)
     lead["notes"] = (lead.get("notes", "") + "\n" + summary).strip()
     requests = lead.setdefault("evidence_to_obtain", [])
     for item in ("指定时段的加速配置及回源日志", "相关域名、主机或存储桶的账号关系；签约主体待核"):
