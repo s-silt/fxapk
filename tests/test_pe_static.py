@@ -515,6 +515,14 @@ def test_dotnet_blob_version_quad_excluded_and_bad_wincert_unexamined() -> None:
     assert "version_bad_length" in trunc_res.warnings
     assert not any("Microsoft" in s.value for s in trunc_res.strings)
 
+    # Empty SpcIndirectDataContent SEQUENCE is rejected as cms_invalid.
+    empty_spc_cms = seq(
+        oid("1.2.840.113549.1.7.2"),
+        tlv(0xA0, seq(tlv(0x02, b"\x01"), tlv(0x31, sha256_alg), seq(oid(SPC_INDIRECT_DATA_OID), tlv(0xA0, seq())), tlv(0xA0, LEAF), tlv(0x31, si))),
+    )
+    empty_spc_res = _signed_stub(win_cert(empty_spc_cms))
+    assert empty_spc_res.is_signed is False and empty_spc_res.authenticode_status == "cms_invalid"
+
 
 def test_go_buildinfo_and_rust_markers() -> None:
     go_data = (b"\x00" * 32 + b"\xff Go buildinf:" + bytes([8, 2]) + b"\x00" * 16

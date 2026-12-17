@@ -645,11 +645,9 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         elif vkey in {"originalfilename", "internalname"}:
                             allow_bare_domain = False
                     elif isinstance(prov, dict) and prov.get("source") in {"pe", "dotnet", "pyinstaller"}:
-                        s_cand = s.strip()
-                        if s_cand.startswith(infra._OID_ARC_PREFIXES) and re.match(
-                            r"^\d+(?:\.\d+){3}(?:\s*=|$)", s_cand
-                        ):
-                            allow_bare_ip = False
+                        oid_m = re.match(r"^(\s*)(\d+(?:\.\d+){3})(?=\s*=|\s*$)", s)
+                        if oid_m and oid_m.group(2).startswith(infra._OID_ARC_PREFIXES):
+                            s = oid_m.group(1) + (" " * len(oid_m.group(2))) + s[oid_m.end(2):]
                     ev_source, ev_location = record_evidence_source(
                         record,
                         fallback_platform=str(getattr(ctx, "platform", "android") or "android").strip().lower(),
@@ -792,7 +790,11 @@ class EndpointsAnalyzer(BaseAnalyzer):
             win_mask_kind = ""
             if low_path.endswith(".manifest") or (is_windows_ctx and low_path.endswith((".config", ".xml"))):
                 win_mask_kind = "xml"
-            elif is_windows_ctx and low_path.endswith(".inf"):
+            elif is_windows_ctx and (
+                low_path.endswith((".inf", ".ini", ".cfg", ".conf", ".env", ".properties", ".toml"))
+                or posixpath.basename(low_path) == ".env"
+                or posixpath.basename(low_path).startswith(".env.")
+            ):
                 win_mask_kind = "inf"
             elif is_windows_ctx and low_path.endswith(".json"):
                 win_mask_kind = "json"
@@ -848,7 +850,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         allow_bare_ip=False, allow_bare_domain=False,
                     )
                     html_no_script = re.sub(
-                        r"(<script\b[^>]*>)(.*?)(</script>)",
+                        r"(<script\b[^>]*>)(.*?)(</script\s*>)",
                         lambda m: m.group(1) + (" " * len(m.group(2))) + m.group(3),
                         win_text,
                         flags=re.I | re.S,

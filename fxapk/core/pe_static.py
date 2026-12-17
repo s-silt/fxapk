@@ -491,7 +491,7 @@ def _parse_imports(pe: _Pe) -> None:
     tsz = 8 if result.is_64 else 4
     ord_flag = 1 << 63 if result.is_64 else 1 << 31
     name_mask = 0x7FFFFFFF
-    total = 0
+    total = attempted = 0
     import_symbols: list[str] = []
     stop = False
     for index in range(MAX_IMPORT_DLLS + 1):
@@ -518,7 +518,7 @@ def _parse_imports(pe: _Pe) -> None:
             continue
         syms = result.imports.setdefault(dll, [])
         for j in range(MAX_IMPORTS_PER_DLL + 1):
-            if total >= MAX_TOTAL_IMPORTS:
+            if total >= MAX_TOTAL_IMPORTS or attempted >= MAX_TOTAL_IMPORTS:
                 pe.warn("import_total_cap_reached")
                 stop = True
                 break
@@ -532,6 +532,7 @@ def _parse_imports(pe: _Pe) -> None:
             if j == MAX_IMPORTS_PER_DLL:
                 pe.warn(f"import_per_dll_cap_reached:{dll}")
                 break
+            attempted += 1
             if value & ord_flag:
                 sym = f"ord{value & 0xFFFF}"
             else:
@@ -938,6 +939,28 @@ def _parse_resources(pe: _Pe) -> None:
 # --- Authenticode -------------------------------------------------------------------------------
 
 
+def _valid_spc_indirect_data(encap: bytes | None) -> bool:
+    if not encap:
+        return False
+    view = memoryview(encap)
+    budget = [0]
+    try:
+        tag, vs, ve, nxt = cms_pkcs7.read_der_tlv(view, 0, len(view), allow_ber=True, budget=budget)
+        if tag != 0x30 or nxt != len(view):
+            return False
+        t1, s1, e1, p2 = cms_pkcs7.read_der_tlv(view, vs, ve, depth=1, allow_ber=True, budget=budget)
+        t2, s2, e2, p3 = cms_pkcs7.read_der_tlv(view, p2, ve, depth=1, allow_ber=True, budget=budget)
+        if t1 != 0x30 or t2 != 0x30 or p3 != ve:
+            return False
+        oid_tag, ovs, ove, _ = cms_pkcs7.read_der_tlv(view, s1, e1, depth=2, allow_ber=True, budget=budget)
+        alg_tag, _, _, dp = cms_pkcs7.read_der_tlv(view, s2, e2, depth=2, allow_ber=True, budget=budget)
+        dig_tag, dvs, dve, _ = cms_pkcs7.read_der_tlv(view, dp, e2, depth=2, allow_ber=True, budget=budget)
+        return oid_tag == 0x06 and ove > ovs and alg_tag == 0x30 and dig_tag == 0x04 and dve - dvs >= 16
+    except cms_pkcs7.DerError as exc:
+        logger.debug("Invalid SpcIndirectDataContent (%s)", exc)
+        return False
+
+
 def _parse_authenticode(pe: _Pe) -> None:
     if pe.security is None:
         return
@@ -984,11 +1007,7 @@ def _parse_authenticode(pe: _Pe) -> None:
                     invalid = True
             elif "cms_signer_info_malformed" in cms.warnings:
                 invalid = True
-            elif oid == SPC_INDIRECT_DATA_OID and (
-                cms.encap_content is None
-                or not cms.encap_content
-                or cms.encap_content[0] != 0x30
-            ):
+            elif oid == SPC_INDIRECT_DATA_OID and not _valid_spc_indirect_data(cms.encap_content):
                 pe.warn("authenticode_missing_content")
                 invalid = True
             else:

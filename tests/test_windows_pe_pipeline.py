@@ -660,6 +660,9 @@ def test_codex_r8_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     masked_js = _common.mask_windows_version_text(js_obj, kind="js")
     assert masked_js.count("192.0.2.89") == 1 and "192.0.2.90" not in masked_js and "?version=192.0.2.89" in masked_js
     assert "192.0.2.91" not in _common.mask_windows_version_text('<add key="example_version" value="192.0.2.91"/>', kind="xml")
+    xml_tag = "system." + "net"
+    assert xml_tag not in _common.mask_windows_version_text(f"<configuration><{xml_tag}><settings/></{xml_tag}></configuration>", kind="xml")
+    assert "192.0.2.92" not in _common.mask_windows_version_text('APP_VERSION="192.0.2.92"\n', kind="inf")
 
 
 @pytest.mark.skipif(not Path(r"C:\Windows\System32\notepad.exe").is_file(), reason="Windows notepad.exe absent")

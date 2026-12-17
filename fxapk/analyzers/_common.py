@@ -270,8 +270,11 @@ _WIN_INF_DRV_STR_RE = re.compile(
     r"""(?:^|(?<=[\r\n]))[ \t]*DriverVer\s*=\s*[^,\r\n]{1,64},\s*(\d{1,5}(?:\.\d{1,5}){3})""",
     re.I,
 )
+_WIN_XML_TAG_STR_RE = re.compile(
+    r"""(</?)([A-Za-z_][A-Za-z0-9_.-]*\.[A-Za-z]{2,})(?=[\s/>])""",
+)
 _WIN_INF_VER_STR_RE = re.compile(
-    r"""(?:^|(?<=[\r\n]))[ \t]*[A-Za-z0-9_]*Version\s*=\s*(\d{1,5}(?:\.\d{1,5}){3})""",
+    r"""(?:^|(?<=[\r\n]))[ \t]*[A-Za-z0-9_]*Version\s*=\s*["']?(\d{1,5}(?:\.\d{1,5}){3})["']?""",
     re.I,
 )
 _WIN_JSON_VER_STR_RE = re.compile(
@@ -285,6 +288,13 @@ _WIN_JS_VER_STR_RE = re.compile(
 _WIN_XML_VER_BYTES_RE = re.compile(
     rb"""(?<=\s)[A-Za-z0-9_:-]*version\s*=\s*(?:"(\d{1,5}(?:\.\d{1,5}){3}(?:\s*-\s*\d{1,5}(?:\.\d{1,5}){3})?)"|'(\d{1,5}(?:\.\d{1,5}){3}(?:\s*-\s*\d{1,5}(?:\.\d{1,5}){3})?)')""",
     re.I,
+)
+_WIN_XML_KV_VER_BYTES_RE = re.compile(
+    rb"""(?<=\s)key\s*=\s*(?:"[^"'<>]{0,48}version"|'[^"'<>]{0,48}version')[^>]{0,120}\svalue\s*=\s*(?:"(\d{1,5}(?:\.\d{1,5}){3})"|'(\d{1,5}(?:\.\d{1,5}){3})')""",
+    re.I,
+)
+_WIN_XML_TAG_BYTES_RE = re.compile(
+    rb"""(</?)([A-Za-z_][A-Za-z0-9_.-]*\.[A-Za-z]{2,})(?=[\s/>])""",
 )
 _WIN_INF_DRV_BYTES_RE = re.compile(
     rb"""(?:^|(?<=[\r\n]))[ \t]*DriverVer\s*=\s*[^,\r\n]{1,64},\s*(\d{1,5}(?:\.\d{1,5}){3})""",
@@ -335,7 +345,8 @@ def mask_windows_version_text(text: str, *, kind: str) -> str:
         return _blank_groups_str(_WIN_JS_VER_STR_RE, text)
     if kind == "inf":
         return _blank_groups_str(_WIN_INF_VER_STR_RE, _blank_groups_str(_WIN_INF_DRV_STR_RE, text))
-    return _blank_groups_str(_WIN_XML_KV_VER_STR_RE, _blank_groups_str(_WIN_XML_VER_STR_RE, text))
+    masked_xml = _blank_groups_str(_WIN_XML_KV_VER_STR_RE, _blank_groups_str(_WIN_XML_VER_STR_RE, text))
+    return _blank_groups_str(_WIN_XML_TAG_STR_RE, masked_xml)
 
 
 def mask_windows_version_bytes(data: bytes, *, kind: str) -> bytes:
@@ -344,7 +355,8 @@ def mask_windows_version_bytes(data: bytes, *, kind: str) -> bytes:
         return _blank_groups_bytes(_WIN_JSON_VER_BYTES_RE, data)
     if kind == "inf":
         return _blank_groups_bytes(_WIN_INF_VER_BYTES_RE, _blank_groups_bytes(_WIN_INF_DRV_BYTES_RE, data))
-    return _blank_groups_bytes(_WIN_XML_VER_BYTES_RE, data)
+    masked_b = _blank_groups_bytes(_WIN_XML_KV_VER_BYTES_RE, _blank_groups_bytes(_WIN_XML_VER_BYTES_RE, data))
+    return _blank_groups_bytes(_WIN_XML_TAG_BYTES_RE, masked_b)
 
 
 def decode_windows_text_strict(raw: bytes) -> str | None:
