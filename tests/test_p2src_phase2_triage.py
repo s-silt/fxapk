@@ -383,3 +383,94 @@ def test_重读失败使gate的G1阻断(tmp_path: Path, monkeypatch: pytest.Monk
     triage = pt.build_triage(inventory, tmp_path)
     report = run_gate(inventory, triage, [], [], {}, case_id=inventory.case_id)
     assert any("重读已登记报告失败" in line and line.startswith("G1") for line in report.blockers)
+
+
+def test_b1_7_r1_mirror_protects_multitenant_storage_paths(tmp_path: Path) -> None:
+    """B1-7: non-root paths on public multitenant storage domains route to human review, not R1-MIRROR."""
+    oss_host = "oss-cn-hangzhou.aliyuncs.com"  # leak-scan: allow 合成且不联网的云存储多租户路径夹具，验证 R1-MIRROR 不折叠：oss-cn-hangzhou.aliyuncs.com
+    bucket_host = "synthetic-tenant.oss-cn-hangzhou.aliyuncs.com"  # leak-scan: allow 合成且不联网的云存储多租户路径夹具，验证 R1-MIRROR 不折叠：synthetic-tenant.oss-cn-hangzhou.aliyuncs.com
+    gh_host = "raw.githubusercontent.com"  # leak-scan: allow 合成且不联网的公共多租户托管域夹具，验证 R1-MIRROR 不折叠：raw.githubusercontent.com
+    s3_cn_host = "s3.cn-north-1.amazonaws.com.cn"  # leak-scan: allow 合成且不联网的云存储多租户路径夹具，验证 R1-MIRROR 不折叠：s3.cn-north-1.amazonaws.com.cn
+    qiniu_host = "cdn.clouddn.com"  # leak-scan: allow 合成且不联网的云存储多租户路径夹具，验证 R1-MIRROR 不折叠：cdn.clouddn.com
+    upyun_host = "img.upaiyun.com"  # leak-scan: allow 合成且不联网的云存储多租户路径夹具，验证 R1-MIRROR 不折叠：img.upaiyun.com
+    paste_host = "pastebin.com"  # leak-scan: allow 合成且不联网的公共多租户托管域夹具，验证 R1-MIRROR 不折叠：pastebin.com
+    tgraph_host = "telegra.ph"  # leak-scan: allow 合成且不联网的公共多租户托管域夹具，验证 R1-MIRROR 不折叠：telegra.ph
+    gdrive_host = "drive.google.com"  # leak-scan: allow 合成且不联网的公共云盘多租户域夹具，验证 R1-MIRROR 不折叠：drive.google.com
+    bpan_host = "pan.baidu.com"  # leak-scan: allow 合成且不联网的公共云盘多租户域夹具，验证 R1-MIRROR 不折叠：pan.baidu.com
+    github_host = "github.com"  # leak-scan: allow 合成且不联网的公共代码托管域夹具，验证 R1-MIRROR 不折叠：github.com
+    gitee_pages_host = "demo.gitee.io"  # leak-scan: allow 合成且不联网的公共多租户托管域夹具，验证 R1-MIRROR 不折叠：demo.gitee.io
+    cf_pages_host = "demo.pages.dev"  # leak-scan: allow 合成且不联网的公共多租户托管域夹具，验证 R1-MIRROR 不折叠：demo.pages.dev
+
+    _write_package(
+        tmp_path,
+        "pkg-a",
+        leads=[
+            _lead(oss_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(bucket_host, "待核", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(gh_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(s3_cn_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(qiniu_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(upyun_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(paste_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(tgraph_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(gdrive_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(bpan_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(github_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(gitee_pages_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead(cf_pages_host, "无需调证", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+            _lead("api.example.test", "待核", category="DOMAIN", is_runtime_seen=False, is_runtime_contact=False, is_c2=False),
+        ],
+        endpoints=[
+            _endpoint("url", f"https://{oss_host}/tenant-bucket/config.json"),
+            _endpoint("url", f"https://{oss_host}/"),
+            _endpoint("url", f"https://{oss_host}//"),
+            _endpoint("domain", f"{oss_host}/tenant-bucket/file.bin"),
+            _endpoint("url", f"https://{bucket_host}/releases/payload.apk"),
+            _endpoint("url", f"https://{gh_host}/org/repo/main/config.json"),
+            _endpoint("url", f"https://{s3_cn_host}/tenant-bucket/obj.bin"),
+            _endpoint("url", f"https://{qiniu_host}/tenant-path/app.json"),
+            _endpoint("url", f"https://{upyun_host}/tenant-path/cfg.dat"),
+            _endpoint("url", f"https://{paste_host}/raw/syn123"),
+            _endpoint("url", f"https://{tgraph_host}/synthetic-drop"),
+            _endpoint("url", f"https://{gdrive_host}/file/d/syn123/view"),
+            _endpoint("domain", f"{bpan_host}/s/1synShare"),
+            _endpoint("url", f"https://{github_host}/org/repo/releases/download/v1/app.apk"),
+            _endpoint("url", f"https://{gitee_pages_host}/sub/config.json"),
+            _endpoint("domain", f"{cf_pages_host}/assets/payload.bin"),
+            _endpoint("url", "https://api.example.test/v1/login"),
+        ],
+    )
+    _, triage = _triage_of(tmp_path)
+    by_display = {p.display: p for p in _by_collection(triage, "endpoints")}
+
+    for protected_display in (
+        f"https://{oss_host}/tenant-bucket/config.json",
+        f"https://{oss_host}//",
+        f"{oss_host}/tenant-bucket/file.bin",
+        f"https://{bucket_host}/releases/payload.apk",
+        f"https://{gh_host}/org/repo/main/config.json",
+        f"https://{s3_cn_host}/tenant-bucket/obj.bin",
+        f"https://{qiniu_host}/tenant-path/app.json",
+        f"https://{upyun_host}/tenant-path/cfg.dat",
+        f"https://{paste_host}/raw/syn123",
+        f"https://{tgraph_host}/synthetic-drop",
+        f"https://{gdrive_host}/file/d/syn123/view",
+        f"{bpan_host}/s/1synShare",
+        f"https://{github_host}/org/repo/releases/download/v1/app.apk",
+        f"https://{gitee_pages_host}/sub/config.json",
+        f"{cf_pages_host}/assets/payload.bin",
+    ):
+        proposal = by_display[protected_display]
+        assert proposal.bucket == "human"
+        assert proposal.tier == "T1:multitenant_storage_path"
+        assert proposal.signals == ("multitenant_storage_path",)
+        assert proposal.merged_into == ()
+
+    # Root-path URL on storage host and non-storage host URL retain R1-MIRROR.
+    root_storage = by_display[f"https://{oss_host}/"]
+    assert root_storage.bucket == "auto:duplicate_or_merged"
+    assert root_storage.tier == "R1-MIRROR"
+
+    regular_url = by_display["https://api.example.test/v1/login"]
+    assert regular_url.bucket == "auto:duplicate_or_merged"
+    assert regular_url.tier == "R1-MIRROR"

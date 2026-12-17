@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from fxapk.core.fetch_correlation import PUBLIC as _PUBLIC_HOSTING_DOMAINS
+from fxapk.core.fetch_correlation import _object_storage
+from fxapk.core.infra import tenant_bucket, tenant_bucket_template, tenant_distribution
 from fxapk.core.json_io import read_json_bounded
+from fxapk.core.origin_check import storage_address
+from fxapk.core.tld_policy import _L2_LANZOU_MIRROR_RE, provider_suffix_label
 
 from . import inventory as pc
 
@@ -35,6 +40,104 @@ _RUNTIME_FIELDS: tuple[str, ...] = (
     "is_runtime_contact",
     "is_c2",
 )
+
+# 公共多租户对象存储与托管平台域后缀（域边界匹配，禁止 R1-MIRROR 折叠带非根路径的租户资源端点）。
+_MULTITENANT_STORAGE_SUFFIXES: tuple[str, ...] = (
+    "amazonaws.com",
+    "amazonaws.com.cn",  # leak-scan: allow AWS 中国区 S3 对象存储公开后缀，非样本域名
+    "cloudfront.net",  # leak-scan: allow AWS CloudFront 多租户分发公开后缀，非样本域名
+    "aliyuncs.com",
+    "myqcloud.com",
+    "myhuaweicloud.com",
+    "myhwclouds.com",  # leak-scan: allow 华为云 OBS 旧域公开后缀，非样本域名
+    "bcebos.com",  # leak-scan: allow 百度智能云 BOS 公开后缀，非样本域名
+    "volces.com",  # leak-scan: allow 火山引擎 TOS 公开后缀，非样本域名
+    "ksyuncs.com",  # leak-scan: allow 金山云 KS3 公开后缀，非样本域名
+    "ksyun.com",  # leak-scan: allow 金山云 KS3 公开后缀（旧域），非样本域名
+    "zos.ctyun.cn",  # leak-scan: allow 天翼云 ZOS 公开后缀，非样本域名
+    "ufileos.com",  # leak-scan: allow UCloud US3 公开后缀，非样本域名
+    "qingstor.com",  # leak-scan: allow 青云 QingStor 公开后缀，非样本域名
+    "jdcloud-oss.com",  # leak-scan: allow 京东云 OSS 公开后缀，非样本域名
+    "clouddn.com",  # leak-scan: allow 七牛云对象存储 clouddn 公开后缀，非样本域名
+    "qiniucdn.com",  # leak-scan: allow 七牛云对象存储 qiniucdn 公开后缀，非样本域名
+    "qbox.me",  # leak-scan: allow 七牛云对象存储 qbox 公开后缀，非样本域名
+    "qnssl.com",  # leak-scan: allow 七牛云对象存储 qnssl 公开后缀，非样本域名
+    "upaiyun.com",  # leak-scan: allow 又拍云对象存储 upaiyun 公开后缀，非样本域名
+    "upcdn.net",  # leak-scan: allow 又拍云对象存储 upcdn 公开后缀，非样本域名
+    "fds.api.xiaomi.com",  # leak-scan: allow 小米云 FDS path-style 存储公开后缀，非样本域名
+    "storage.googleapis.com",  # leak-scan: allow Google Cloud Storage 公开后缀，非样本域名
+    "firebasestorage.googleapis.com",  # leak-scan: allow Firebase Storage 公开后缀，非样本域名
+    "appspot.com",  # leak-scan: allow Google App Engine 多租户公开后缀，非样本域名
+    "core.windows.net",  # leak-scan: allow Azure Blob Storage 公开后缀，非样本域名
+    "r2.cloudflarestorage.com",
+    "r2.dev",
+    "digitaloceanspaces.com",  # leak-scan: allow DigitalOcean Spaces 公开后缀，非样本域名
+    "storage.yandexcloud.net",  # leak-scan: allow Yandex Object Storage 公开后缀，非样本域名
+    "backblazeb2.com",  # leak-scan: allow Backblaze B2 对象存储公开后缀，非样本域名
+    "supabase.co",  # leak-scan: allow Supabase 多租户托管公开后缀，非样本域名
+    "githubusercontent.com",
+    "github.com",  # leak-scan: allow GitHub 公共代码托管多租户后缀，非样本域名
+    "github.io",
+    "gitlab.com",  # leak-scan: allow GitLab 公共代码托管多租户后缀，非样本域名
+    "gitee.com",
+    "gitee.io",  # leak-scan: allow Gitee Pages 多租户托管后缀，非样本域名
+    "pages.dev",  # leak-scan: allow Cloudflare Pages 多租户托管后缀，非样本域名
+    "workers.dev",  # leak-scan: allow Cloudflare Workers 多租户托管后缀，非样本域名
+    "vercel.app",  # leak-scan: allow Vercel 多租户托管后缀，非样本域名
+    "netlify.app",  # leak-scan: allow Netlify 多租户托管后缀，非样本域名
+    "drive.google.com",  # leak-scan: allow Google Drive 公共云盘共享后缀，非样本域名
+    "pan.baidu.com",  # leak-scan: allow 百度网盘公共云盘共享后缀，非样本域名
+    "dropbox.com",  # leak-scan: allow Dropbox 公共云盘共享后缀，非样本域名
+    "telegra.ph",  # leak-scan: allow Telegraph 公开托管死信箱后缀，非样本域名
+    "pastebin.com",  # leak-scan: allow Pastebin 公开文本托管后缀，非样本域名
+    "jsdelivr.net",  # leak-scan: allow jsDelivr 多租户静态托管公开后缀，非样本域名
+)
+
+
+def _is_multitenant_storage_host(host: str) -> bool:
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    if (
+        tenant_bucket(normalized) is not None
+        or tenant_distribution(normalized) is not None
+        or tenant_bucket_template(normalized) is not None
+        or storage_address(normalized) is not None
+        or provider_suffix_label(normalized) is not None
+        or _L2_LANZOU_MIRROR_RE.search(normalized) is not None
+        or _object_storage(f"https://{normalized}")
+    ):
+        return True
+    return any(
+        normalized == suffix or normalized.endswith("." + suffix)
+        for suffix in (*_MULTITENANT_STORAGE_SUFFIXES, *_PUBLIC_HOSTING_DOMAINS)
+    )
+
+
+def _has_non_root_endpoint_path(kind: str, value: str) -> bool:
+    text = str(value).strip()
+    if not text:
+        return False
+    normalized_kind = str(kind).strip().lower()
+    if normalized_kind == "url":
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return False
+        if not parsed.hostname:
+            return False
+        return (parsed.path or "") not in {"", "/"}
+    if "/" not in text:
+        return False
+    rest = text.split("/", 1)[1].split("?", 1)[0].split("#", 1)[0]
+    return rest != ""
+
+
+def _is_multitenant_storage_path(kind: str, value: str) -> bool:
+    host = normalize_host(kind, value)
+    if not host:
+        return False
+    return _has_non_root_endpoint_path(kind, value) and _is_multitenant_storage_host(host)
 
 
 def normalize_host(kind: str, value: str) -> str:
@@ -450,6 +553,24 @@ def _make_proposal(
 
         merged_into = lead_index.get(host, ())
         if host and merged_into:
+            if any(
+                _is_multitenant_storage_path(
+                    str(version.parent.get("kind", "")),
+                    str(version.parent.get("value", "")),
+                )
+                for version in versions
+            ):
+                return Proposal(
+                    collection,
+                    parent_id,
+                    display,
+                    member_ids,
+                    len(package_ids),
+                    "human",
+                    "T1:multitenant_storage_path",
+                    "公共多租户存储或托管域下带非根路径的端点不可借 R1-MIRROR 折叠至裸域名 lead，须保留路径独立复核",
+                    ("multitenant_storage_path",),
+                )
             return Proposal(
                 collection,
                 parent_id,
