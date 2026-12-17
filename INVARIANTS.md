@@ -98,6 +98,13 @@ Z3 校验有限谓词；生产对拍是合成回归，不代表真实设备验�
 
 未发现经验证的生产代码 Z3 反例。早期的 import / mutation 失败来自测试 harness，不是生产代码问题。
 
+## 9. 跨平台静态分析边界（iOS / Windows）
+
+- **纯静态与单描述符防篡改**：`ios_loader`、`windows_loader`、`msi_ole_loader`、`pe_static` 与 `macho_static` 仅执行有界只读解析，绝不执行样本代码、不调用 `adb`，且通过 `O_NOFOLLOW` / 重解析点拒绝与读写前后 `fstat`（ZIP 配合 EOCD 截断视图）防 TOCTOU。
+- **预算与重叠切片防炸弹**：ZIP、ASAR、PyInstaller、MS-CFB 扇区链、MSI 字符串池与 CAB 解压/文件切片均受固定字节、条目与深度上限约束；超限、不支持的 CAB 压缩（`LZX`/`QUANTUM`）、缺失外部 CAB 或加密 ZIP 成员均显式落入 `coverage_gaps` 与 `visibility`（`partial`），绝不静默丢弃。
+- **签名与侧载诚实口径**：PE 与 MSI 外层 Authenticode（及 iOS CMS）仅做结构化信封解析（`cms_envelope_unverified`），未执行哈希绑定或证书链/吊销校验；`cms_unexamined` 与 `unknown` 伴生 DLL 绝不误判为未签名侧载。
+- **原始物证保留与脱敏边界**：本地 `report.json`、HTML、CSV 与 `letters` 保留提取到的完整明文属性、URL、PDB 路径与快捷方式参数；默认有限脱敏严格收敛于 `digest`（`--redact`）与只读 `fxapk-mcp`。
+
 ## 2.4 离线候选复核门
 
 流窗口只在已绑定同一目标 UID 的有限范围评估；跨视图只给候选；排序只在同级且证据已核验时生效。提示分数不能改变原件哈希绑定、归属、闭环或缺口。见 `test_z3_rd14_meta_triage.py` 的 28 项反例检查。

@@ -97,6 +97,20 @@ _GENERIC_STEMS: frozenset[str] = frozenset({
 })
 _MEANINGFUL_STEM_RE = re.compile(r"[a-zA-Z\u4e00-\u9fff]")
 _HEX_HASH_STEM_RE = re.compile(r"^[0-9a-f]{16,}$")
+_MSI_SCRIPT_ACTION_TYPES: frozenset[int] = frozenset({5, 6, 21, 22, 37, 38, 53, 54})
+_MSI_EXEC_ACTION_TYPES: frozenset[int] = frozenset({1, 2, 17, 18, 34, 50})
+_LNK_LOLBIN_BASES: frozenset[str] = frozenset({
+    "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+    "mshta.exe", "rundll32.exe", "regsvr32.exe", "conhost.exe", "forfiles.exe",
+    "pcalua.exe", "certutil.exe", "bitsadmin.exe", "msiexec.exe",
+})
+_SUSPICIOUS_LAUNCH_RE = re.compile(
+    r"(?:powershell|pwsh|cmd\.exe|\bcmd\s+/[ck]\b|wscript|cscript|mshta|rundll32|regsvr32"
+    r"|certutil|bitsadmin|msiexec|invoke-expression|\biex\b|frombase64string"
+    r"|downloadstring|downloadfile|-enc(?:odedcommand)?\b|-w(?:indowstyle)?\s+hidden"
+    r"|-nop(?:rofile)?\b|javascript:|vbscript:|https?://|\\\\[a-zA-Z0-9_.-]+\\)",
+    re.I,
+)
 _INCOMPLETE_PE_WARN_EXACT: frozenset[str] = frozenset({
     "pe_data_directories_truncated",
     "security_dir_out_of_bounds",
@@ -605,11 +619,20 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                         )
                     )
 
+        # Pre-compute MSI presence before section 9 so PE ctx.certificates() fallback never
+        # borrows an outer MSI certificate when pe_dict is omitted by the bundle cap.
+        container_name = _str(raw_bundle.get("container_filename")) or sample_filename or "package.msi"
+        msi_raw = raw_bundle.get("msi")
+        msi_dict = cast("dict[str, Any]", msi_raw) if isinstance(msi_raw, dict) else {}
+        msi_omitted = bool(msi_dict.get("omitted"))
+        msi_tables_missing = raw_bundle.get("msi_tables_missing") is True
+        has_msi = input_kind == "windows_msi" or bool(msi_dict) or raw_bundle.get("msi_ok") is not None
+
         # 9) Honest Authenticode signing leads (leaf signer certs only).
         signer_subjects: list[str] = []
         signer_sha256s: list[str] = []
         cert_entries: list[dict[str, Any]] = list(cert_details[:16])
-        if not cert_entries:
+        if not cert_entries and has_pe and is_signed is True and not has_msi:
             try:
                 for cert_obj in ctx.certificates()[:16]:
                     sha_obj = _str(getattr(cert_obj, "sha256", ""))
@@ -623,6 +646,7 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                     })
             except Exception as exc:
                 logger.debug("[%s] 读取上下文证书兜底失败：%s", _META_KEY, type(exc).__name__)
+        emitted_sig_leads: dict[str, Lead] = {}
         for idx, cert in enumerate(cert_entries):
             subj = _str(cert.get("subject"))
             sha = _str(cert.get("sha256"))
@@ -644,21 +668,223 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                 location=f"{loc_member}#authenticode",
                 snippet=f"subject={subj} issuer={_str(cert.get('issuer'))} sha256={sha}",
             )
-            result.leads.append(
-                Lead(
-                    category=LeadCategory.SIGNING,
-                    value=lead_val,
-                    subject=subj or None,
-                    where_to_request="代码签名证书签发 CA 机构 / 微软代码签名协查通道",
-                    evidence_to_obtain=[
-                        "该代码签名证书申请企业/个人实名 KYC 资料、经办人联系方式及签发订单",
-                        "证书吊销状态（CRL/OCSP）及同主体签发历史记录",
-                        "前置核验提示：静态分析仅解析 Authenticode CMS 信封，未校验 PE 摘要绑定与证书链签名，正式发函前请用 Get-AuthenticodeSignature 或 osslsigncode 复核",
-                    ],
-                    confidence=Confidence.MEDIUM if is_actionable_sig else Confidence.LOW,
-                    source_refs=[ev],
-                    notes=f"Authenticode CMS 状态={auth_status}（仅解析信封，未校验证书链与吊销） sha256={sha}",
-                    advice=ADVICE_INVESTIGATE if is_actionable_sig else ADVICE_REVIEW,
+            pe_lead = Lead(
+                category=LeadCategory.SIGNING,
+                value=lead_val,
+                subject=subj or None,
+                where_to_request="代码签名证书签发 CA 机构 / 微软代码签名协查通道",
+                evidence_to_obtain=[
+                    "该代码签名证书申请企业/个人实名 KYC 资料、经办人联系方式及签发订单",
+                    "证书吊销状态（CRL/OCSP）及同主体签发历史记录",
+                    "前置核验提示：静态分析仅解析 Authenticode CMS 信封，未校验 PE 摘要绑定与证书链签名，正式发函前请用 Get-AuthenticodeSignature 或 osslsigncode 复核",
+                ],
+                confidence=Confidence.MEDIUM if is_actionable_sig else Confidence.LOW,
+                source_refs=[ev],
+                notes=f"Authenticode CMS 状态={auth_status}（仅解析信封，未校验证书链与吊销） sha256={sha}",
+                advice=ADVICE_INVESTIGATE if is_actionable_sig else ADVICE_REVIEW,
+            )
+            emitted_sig_leads[lead_val] = pe_lead
+            result.leads.append(pe_lead)
+
+        # 9b) Distinct outer MSI Authenticode signing leads.
+        raw_msi_signed = raw_bundle.get("msi_is_signed")
+        msi_auth_status = _str(raw_bundle.get("msi_authenticode_status")) or _str(msi_dict.get("authenticode_status"))
+        msi_is_signed: bool | None = None
+        if has_msi:
+            if raw_bundle.get("msi_ok") is False:
+                msi_is_signed = None
+                msi_auth_status = "unknown"
+            elif msi_auth_status == "cms_unexamined" or (msi_omitted and not msi_auth_status):
+                msi_is_signed = None
+                msi_auth_status = msi_auth_status or "unknown"
+            else:
+                msi_is_signed = raw_msi_signed if isinstance(raw_msi_signed, bool) else bool(msi_dict.get("is_signed"))
+                msi_auth_status = msi_auth_status or "unsigned"
+        msi_signer_subjects: list[str] = []
+        msi_signer_sha256s: list[str] = []
+        msi_certs = [
+            cast("dict[str, Any]", c)
+            for c in (msi_dict.get("cert_details") or [])
+            if isinstance(c, dict)
+        ] if not msi_omitted else []
+        for idx, cert in enumerate(msi_certs[:16]):
+            subj = _str(cert.get("subject"))
+            sha = _str(cert.get("sha256"))
+            if subj:
+                msi_signer_subjects.append(subj)
+                if not has_pe and subj not in signer_subjects:
+                    signer_subjects.append(subj)
+            if sha:
+                msi_signer_sha256s.append(sha)
+                if not has_pe and sha not in signer_sha256s:
+                    signer_sha256s.append(sha)
+            if not sha and not subj:
+                continue
+            lead_val = sha or f"msi-cert[{idx}]"
+            is_self_issued = bool(cert.get("is_self_issued"))
+            is_actionable_msi = (
+                msi_is_signed is True
+                and msi_auth_status == "cms_envelope_unverified"
+                and not is_self_issued
+            )
+            ev = Evidence(
+                source="cert",
+                location=f"{container_name}#msi-authenticode",
+                snippet=f"msi_subject={subj} issuer={_str(cert.get('issuer'))} sha256={sha}",
+            )
+            if lead_val in emitted_sig_leads:
+                existing = emitted_sig_leads[lead_val]
+                existing.source_refs.append(ev)
+                if is_actionable_msi and existing.advice != ADVICE_INVESTIGATE:
+                    existing.confidence = Confidence.MEDIUM
+                    existing.advice = ADVICE_INVESTIGATE
+                    msi_note = f"MSI Authenticode CMS 状态={msi_auth_status} sha256={sha}"
+                    existing.notes = f"{existing.notes}; {msi_note}" if existing.notes else msi_note
+                continue
+            msi_lead = Lead(
+                category=LeadCategory.SIGNING,
+                value=lead_val,
+                subject=subj or None,
+                where_to_request="代码签名证书签发 CA 机构 / 微软代码签名协查通道",
+                evidence_to_obtain=[
+                    "该 MSI 代码签名证书申请企业/个人实名 KYC 资料、经办人联系方式及签发订单",
+                    "证书吊销状态（CRL/OCSP）及同主体签发历史记录",
+                    "前置核验提示：静态分析仅解析 MSI \\x05DigitalSignature CMS 信封，未校验 MSI 摘要绑定与证书链签名，正式发函前请用 Get-AuthenticodeSignature 或 osslsigncode 复核",
+                ],
+                confidence=Confidence.MEDIUM if is_actionable_msi else Confidence.LOW,
+                source_refs=[ev],
+                notes=f"MSI Authenticode CMS 状态={msi_auth_status}（仅解析信封，未校验证书链与吊销） sha256={sha}",
+                advice=ADVICE_INVESTIGATE if is_actionable_msi else ADVICE_REVIEW,
+            )
+            emitted_sig_leads[lead_val] = msi_lead
+            result.leads.append(msi_lead)
+
+        # 10) Companion DLL sideloading pair (signed host PE + unsigned sibling imported non-system DLL).
+        # Never flag cms_unexamined or unknown DLLs as unsigned.
+        sideload_raw = raw_bundle.get("sideload_candidates")
+        sideload_candidates = [
+            cast("dict[str, Any]", item)
+            for item in (sideload_raw if isinstance(sideload_raw, list) else [])
+            if isinstance(item, dict)
+        ][:16]
+        unsigned_siblings = [
+            d for d in sideload_candidates
+            if d.get("pe_ok") is True
+            and d.get("is_signed") is False
+            and _str(d.get("authenticode_status")) == "unsigned"
+        ]
+        if any(
+            _str(d.get("authenticode_status")) in {"cms_signer_cert_missing", "cms_unexamined", "unknown"}
+            for d in sideload_candidates
+        ):
+            coverage_gaps.append("sideload_dll_sig_unresolved")
+        if is_signed is True and unsigned_siblings:
+            has_ambig = any(bool(d.get("ambiguous_case_collision")) for d in unsigned_siblings)
+            sib_desc = ", ".join(
+                f"{_str(d.get('member')) or _str(d.get('dll'))}(sha256={_str(d.get('sha256'))[:16]})"
+                for d in unsigned_siblings[:8]
+            )
+            ambig_note = "（注意：归档中存在大小写同名 DLL 冲突，已逐一检查并按保守置信度标注）" if has_ambig else ""
+            ev = Evidence(
+                source="native",
+                location=f"{loc_member}#sideload",
+                snippet=f"host={primary_member} unsigned_dlls={sib_desc}",
+            )
+            result.findings.append(
+                Finding(
+                    id="WIN-DLL-SIDELOADING-PAIR",
+                    title="检测到疑似 DLL 侧载组合（已签名主程序 + 同目录未签名导入 DLL）",
+                    severity=Severity.HIGH,
+                    category="tampering",
+                    description=f"携带 Authenticode 签名的主程序 {primary_member} 直接导入了同目录未签名非系统 DLL：{sib_desc}，高度符合白加黑 DLL 侧载特征。{ambig_note}",
+                    recommendation="重点提取未签名伴生 DLL 的导出表、恶意载荷与外联 C2，并核对主程序是否为正版白文件。",
+                    evidences=[ev],
+                    confidence=Confidence.MEDIUM if has_ambig else Confidence.HIGH,
+                )
+            )
+
+        # 11) Suspicious MSI CustomAction (inspect all retained rows before preview slicing).
+        msi_cas_raw = msi_dict.get("custom_actions") if (has_msi and not msi_omitted) else []
+        msi_cas = [
+            cast("dict[str, Any]", c)
+            for c in (msi_cas_raw if isinstance(msi_cas_raw, list) else [])
+            if isinstance(c, dict)
+        ]
+        total_ca_count = max(_nonneg_int(raw_bundle.get("msi_custom_action_count")), len(msi_cas))
+        if has_msi and not msi_omitted and (
+            msi_dict.get("custom_actions_preview_truncated") is True or total_ca_count > len(msi_cas)
+        ):
+            coverage_gaps.append("msi_custom_actions_truncated")
+        suspicious_cas: list[str] = []
+        for ca in msi_cas:
+            atype_raw = ca.get("action_type")
+            atype = atype_raw if type(atype_raw) is int else 0
+            base_t = atype & 0x3F
+            aname = _str(ca.get("action")) or "unnamed"
+            src_s = _str(ca.get("source"))
+            tgt_s = _str(ca.get("target"))
+            is_script_ca = base_t in _MSI_SCRIPT_ACTION_TYPES
+            is_susp_exec = base_t in _MSI_EXEC_ACTION_TYPES and (
+                _SUSPICIOUS_LAUNCH_RE.search(src_s) is not None
+                or _SUSPICIOUS_LAUNCH_RE.search(tgt_s) is not None
+            )
+            if is_script_ca or is_susp_exec:
+                suspicious_cas.append(f"{aname}(type={atype}, base={base_t}, src={src_s}, target={tgt_s[:200]})")
+        if suspicious_cas:
+            ev = Evidence(
+                source="resource",
+                location=f"{container_name}#$/MSI/CustomAction",
+                snippet="; ".join(suspicious_cas[:6]),
+            )
+            result.findings.append(
+                Finding(
+                    id="WIN-MSI-CUSTOM-ACTION-SCRIPT",
+                    title="MSI 安装包包含可疑脚本或外部命令 CustomAction",
+                    severity=Severity.HIGH,
+                    category="behavior",
+                    description=f"MSI {container_name} 定义了 {len(suspicious_cas)} 条脚本执行（JScript/VBScript）或命中可疑命令行/下载器/URL 的 CustomAction：{'; '.join(suspicious_cas[:4])}。",
+                    recommendation="审查对应 CustomAction 的 Target 与 Binary.* 内嵌脚本/载荷，提取落盘路径与 C2。",
+                    evidences=[ev],
+                    confidence=Confidence.HIGH,
+                )
+            )
+
+        # 12) Suspicious Windows .lnk shortcut launch (inspect all retained shortcuts before preview slicing).
+        lnk_raw = raw_bundle.get("lnk_files")
+        all_lnk_files = [
+            cast("dict[str, Any]", item)
+            for item in (lnk_raw if isinstance(lnk_raw, list) else [])
+            if isinstance(item, dict)
+        ]
+        lnk_files = all_lnk_files[:64]
+        suspicious_lnks: list[tuple[str, str]] = []
+        for lnk in all_lnk_files:
+            member = _str(lnk.get("member")) or "shortcut.lnk"
+            tgt = _str(lnk.get("target_path"))
+            rel_p = _str(lnk.get("relative_path"))
+            args = _str(lnk.get("arguments"))
+            share = _str(lnk.get("network_share"))
+            tgt_base = (tgt or rel_p).replace("\\", "/").rsplit("/", 1)[-1].lower()
+            is_lolbin = tgt_base in _LNK_LOLBIN_BASES
+            is_unc = bool(share) or tgt.startswith("\\\\")
+            is_susp_args = _SUSPICIOUS_LAUNCH_RE.search(args) is not None or _SUSPICIOUS_LAUNCH_RE.search(tgt) is not None
+            if is_lolbin or is_unc or is_susp_args:
+                suspicious_lnks.append((member, f"{member}(target={tgt or rel_p}, share={share}, args={args[:200]})"))
+        if suspicious_lnks:
+            evidences = [
+                Evidence(source="resource", location=member, snippet=desc)
+                for member, desc in suspicious_lnks[:6]
+            ]
+            result.findings.append(
+                Finding(
+                    id="WIN-LNK-SUSPICIOUS-LAUNCH",
+                    title="检测到可疑 Windows 快捷方式（.lnk）启动指令",
+                    severity=Severity.HIGH,
+                    category="behavior",
+                    description=f"样本包含 {len(suspicious_lnks)} 个指向脚本宿主/LOLBin、UNC 共享或携带可疑命令行参数的快捷方式：{'; '.join(desc for _, desc in suspicious_lnks[:4])}。",
+                    recommendation="核查快捷方式参数中的编码脚本、远程 URL 与 UNC 路径。",
+                    evidences=evidences,
+                    confidence=Confidence.HIGH,
                 )
             )
 
@@ -711,6 +937,30 @@ class WindowsPeAnalyzer(BaseAnalyzer):
             coverage_gaps.append("directory_native_members_excluded")
         if "directory_enumeration_incomplete" in warnings:
             coverage_gaps.append("directory_enumeration_incomplete")
+        if raw_bundle.get("msi_ok") is False:
+            coverage_gaps.append("msi_parse_incomplete")
+        if msi_tables_missing:
+            coverage_gaps.append("msi_tables_missing")
+        if raw_bundle.get("msi_truncated") is True:
+            coverage_gaps.append("msi_truncated")
+        if _nonneg_int(raw_bundle.get("msi_external_cab_count")) > 0:
+            coverage_gaps.append("msi_external_cab_missing")
+        if _nonneg_int(raw_bundle.get("msi_unsupported_cab_count")) > 0:
+            coverage_gaps.append("msi_cab_compression_unsupported")
+        zip_enc_cnt = _nonneg_int(raw_bundle.get("zip_encrypted_count"))
+        zip_unsup_cnt = _nonneg_int(raw_bundle.get("zip_unsupported_compression_count"))
+        zip_unsafe_cnt = _nonneg_int(raw_bundle.get("zip_unsafe_member_count"))
+        zip_excl_cnt = _nonneg_int(raw_bundle.get("zip_excluded_count"))
+        if zip_enc_cnt > 0:
+            coverage_gaps.append("zip_encrypted_members")
+        if zip_unsup_cnt > 0:
+            coverage_gaps.append("zip_unsupported_compression")
+        if zip_unsafe_cnt > 0:
+            coverage_gaps.append("zip_unsafe_members_excluded")
+        if zip_excl_cnt > 0:
+            coverage_gaps.append("zip_members_excluded")
+        if _nonneg_int(raw_bundle.get("shortcut_parse_failed")) > 0:
+            coverage_gaps.append("shortcut_parse_failed")
         omitted_keys = raw_bundle.get("omitted_keys")
         if isinstance(omitted_keys, list):
             for ok_key in cast("list[Any]", omitted_keys):
@@ -728,8 +978,8 @@ class WindowsPeAnalyzer(BaseAnalyzer):
             "subsystem_name": subsystem_name,
             "timestamp": timestamp,
             "imphash": imphash,
-            "is_signed": is_signed,
-            "authenticode_status": auth_status,
+            "is_signed": is_signed if has_pe else msi_is_signed,
+            "authenticode_status": auth_status if has_pe else (msi_auth_status or "not_applicable"),
             "is_packed": is_packed,
             "is_dotnet": is_dotnet,
             "dotnet_runtime_version": dotnet_runtime_version,
@@ -772,5 +1022,64 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                 }
                 for s in sections[:64]
             ]
+        if has_msi:
+            summary["msi_is_signed"] = msi_is_signed
+            summary["msi_authenticode_status"] = msi_auth_status
+            summary["pe_authenticode_status"] = auth_status
+            if not msi_omitted and msi_dict:
+                props_raw = msi_dict.get("properties")
+                props_clean: dict[str, str] = {}
+                if isinstance(props_raw, dict):
+                    props_items = cast("dict[Any, Any]", props_raw)
+                    props_clean = {str(k): str(v) for k, v in list(props_items.items())[:64]}
+                    for k, v in props_items.items():
+                        ks = str(k)
+                        if ks.strip().casefold() == "msihiddenproperties" and ks not in props_clean:
+                            props_clean[ks] = str(v)
+                            break
+                sinfo_raw = msi_dict.get("summary_info")
+                sinfo_clean = (
+                    {str(k): str(v) for k, v in list(cast("dict[Any, Any]", sinfo_raw).items())[:32]}
+                    if isinstance(sinfo_raw, dict)
+                    else {}
+                )
+                summary["msi"] = {
+                    "ok": bool(msi_dict.get("ok")) and not msi_tables_missing,
+                    "cfb_version": _nonneg_int(msi_dict.get("cfb_version")),
+                    "codepage": _nonneg_int(msi_dict.get("codepage")),
+                    "is_signed": msi_is_signed,
+                    "authenticode_status": msi_auth_status,
+                    "signer_subjects": msi_signer_subjects,
+                    "signer_sha256s": msi_signer_sha256s,
+                    "properties": props_clean,
+                    "summary_info": sinfo_clean,
+                    "custom_actions": msi_cas[:64],
+                    "custom_action_count": total_ca_count,
+                    "internal_cabinets": [str(x) for x in (msi_dict.get("internal_cabinets") or [])[:64]],
+                    "external_cabinets": [str(x) for x in (msi_dict.get("external_cabinets") or [])[:64]],
+                    "cab_names": [str(x) for x in (msi_dict.get("cab_names") or [])[:64]],
+                    "cab_compression_types": [str(x) for x in (msi_dict.get("cab_compression_types") or [])[:16]],
+                    "cab_file_count": _nonneg_int(msi_dict.get("cab_file_count")),
+                    "binary_stream_count": _nonneg_int(msi_dict.get("binary_stream_count")),
+                    "truncated": bool(msi_dict.get("truncated")),
+                }
+        if sideload_candidates:
+            summary["sideload_candidates"] = sideload_candidates
+        if lnk_files:
+            summary["lnk_files"] = lnk_files
+            summary["lnk_file_count"] = len(all_lnk_files)
+        url_raw = raw_bundle.get("url_shortcuts")
+        url_shortcuts = [
+            cast("dict[str, Any]", item)
+            for item in (url_raw if isinstance(url_raw, list) else [])
+            if isinstance(item, dict)
+        ][:64]
+        if url_shortcuts:
+            summary["url_shortcuts"] = url_shortcuts
+        if input_kind == "windows_zip":
+            if zip_enc_cnt > 0:
+                summary["zip_encrypted_count"] = zip_enc_cnt
+            if zip_excl_cnt > 0:
+                summary["zip_excluded_count"] = zip_excl_cnt
         result.meta[_META_KEY] = summary
         return result

@@ -1,6 +1,6 @@
 # fxapk
 
-Python CLI for APK forensic analysis: extracts leads from samples, authorized traffic, and saved web evidence while preserving sources, attribution, and coverage gaps (no exe or GUI).
+Cross-platform Python CLI for forensic analysis: supports unified static analysis of Android (APK/XAPK/APKS), iOS (`.ipa`/`.app`/Mach-O/profiles), and Windows (`.exe`/`.dll`/`.msi`/portable `.zip`/directories), plus authorized device traffic and saved web evidence while preserving sources, attribution, and coverage gaps (no exe or GUI).
 
 [中文](https://github.com/s-silt/fxapk/blob/master/README.md) · **English** · [CI](https://github.com/s-silt/fxapk/actions/workflows/ci.yml) · [Latest release](https://github.com/s-silt/fxapk/releases/latest) · Python 3.11+ · [MIT](https://github.com/s-silt/fxapk/blob/master/LICENSE)
 
@@ -19,6 +19,8 @@ Core package is published on PyPI; available optional plugin wheels (including `
 
 - **Offline static analysis & digest**: Analyze APKs without a device, check local setup, and generate compact `digest` summaries with sources, attribution chains, and coverage gaps.
 - **Extended evidence & plugins**: See [USAGE.en.md](https://github.com/s-silt/fxapk/blob/master/USAGE.en.md) and companion guides for saved web evidence, lossless archiving, offline review, offline subpoena-return receipts, authorized capture, and optional plugins including read-only MCP views.
+
+**New in 2.8:** Unified pure-stdlib cross-platform static analysis via `fxapk analyze` (zero `adb` probes; full unredacted local reports and letters): iOS (`.ipa`/`.app`/Mach-O/profiles, #412), Windows PE32/PE32+ (.NET/Go/Rust/Electron ASAR/PyInstaller/Authenticode, #413), and Windows `.msi` (MS-CFB v3/v4, MSI tables, CAB `NONE`/`MSZIP`, `\x05DigitalSignature`), portable `.zip`, `.lnk`/`.url` shortcuts, and companion DLL sideloading detection (`WIN-DLL-SIDELOADING-PAIR`, `WIN-MSI-CUSTOM-ACTION-SCRIPT`, `WIN-LNK-SUSPICIOUS-LAUNCH`). See the [changelog](CHANGELOG.md#280).
 
 **New in 2.7:** Full Frida 17 compatibility and Android 16 KB page/ELF alignment checks; cross-platform WebRTC/RTC takeover and commercial RTC AppID/TURN analyzer; Dead-Drop (T1481.001) with HTML peeling, DoH/TXT bootstrap discovery, and `uni-app x` DEX fallback extraction; pure-stdlib DEX string deobfuscation and Root `eCapture` zero-injection TLS/QUIC capture backend; passive `JA4S`/`JA4X` (bounded TCP server handshake reassembly and QUIC `server in` Initial decryption, strictly omitting fabricated TLS 1.3/QUIC cert hashes while preserving `evidence-admission/1` corpus compatibility) plus authorized-active TLS 1.3/QUIC server fingerprinting (`wrap_bio` refusal shapes, single-packet QUIC Initial, and target-vs-random SNI differential). See the [changelog](CHANGELOG.md#270).
 

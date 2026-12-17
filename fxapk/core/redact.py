@@ -152,7 +152,7 @@ def redact_value(category: object, value: object) -> object:
 #: 结构化 PII 模式（用于自由文本兜底脱敏）：邮箱 / 中国手机号 / 18 位身份证 / 银行卡等长数字串。
 #: ★顺序有意：先邮箱，再身份证(18)，再手机(11)，最后泛长数字(13-19)——避免长数字规则先吞掉身份证/卡号的语义。
 _PII_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+"),        # email
+    re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+"),  # email (anchored against ReDoS)
     re.compile(r"(?<!\d)\d{17}[\dXx](?!\d)"),        # 18 位身份证
     re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"),         # 中国大陆手机号
     re.compile(r"(?<!\d)\d{13,19}(?!\d)"),           # 银行卡 / 其它长数字串
@@ -171,7 +171,9 @@ def scrub_pii(text: object) -> tuple[str, bool]:
     if not s:
         return s, False
     hit = False
-    for pat in _PII_PATTERNS:
+    for idx, pat in enumerate(_PII_PATTERNS):
+        if idx == 0 and "@" not in s:
+            continue
         s, n = pat.subn(_PII_MASK, s)
         if n:
             hit = True

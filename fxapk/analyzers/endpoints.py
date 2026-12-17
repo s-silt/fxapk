@@ -87,6 +87,28 @@ _PLIST_IP_ONLY_KEYS: frozenset[str] = frozenset({
 })
 
 
+def _blank_internet_shortcut_url(text: str, expected_url: str) -> str:
+    """Replace the first extracted ``URL=`` line in ``[InternetShortcut]`` with equal-length spaces."""
+    in_section = False
+    done = False
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if not done:
+            body = line.rstrip("\r\n")
+            stripped = body.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_section = stripped[1:-1].strip().casefold() == "internetshortcut"
+            elif in_section and "=" in stripped:
+                key, val = stripped.split("=", 1)
+                if key.strip().casefold() == "url":
+                    done = True
+                    if val.strip() == expected_url:
+                        out.append((" " * len(body)) + line[len(body):])
+                        continue
+        out.append(line)
+    return "".join(out)
+
+
 def _blank_html_scripts(text: str) -> str:
     """Replace <script> element bodies with equal-length spaces using stdlib HTMLParser."""
     from html.parser import HTMLParser
@@ -454,9 +476,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
         self._tier_context = "web" if getattr(ctx, "platform", "android") == "web" else "apk"
 
         # 四路数据源各自 try/except，单源失败不影响其余。
-        dex_ok, dex_truncated = self._scan_dex(ctx, collector, rules)
+        retained_url_shortcuts: dict[str, str] = {}
+        dex_ok, dex_truncated = self._scan_dex(ctx, collector, rules, retained_url_shortcuts=retained_url_shortcuts)
         self._scan_manifest(ctx, collector, rules)
-        res_count, res_failed, res_list_failed = self._scan_resources(ctx, collector, rules)
+        res_count, res_failed, res_list_failed = self._scan_resources(
+            ctx, collector, rules, retained_url_shortcuts=retained_url_shortcuts,
+        )
         native_count = self._scan_native(ctx, collector, rules)
 
         # 稳定排序：kind(url<domain<ip) → value，便于报告/测试确定。
@@ -625,7 +650,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
     # ------------------------------------------------------------------
 
     def _scan_dex(
-        self, ctx: "AnalysisContext", collector: EndpointCollector, rules: _Rules
+        self,
+        ctx: "AnalysisContext",
+        collector: EndpointCollector,
+        rules: _Rules,
+        *,
+        retained_url_shortcuts: dict[str, str] | None = None,
     ) -> tuple[bool, bool]:
         """扫 DEX 字符串池。返回 (是否成功遍历, 是否因超上限被截断)。
 
@@ -683,6 +713,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
                             allow_bare_ip = False
                         elif vkey in {"originalfilename", "internalname"}:
                             allow_bare_domain = False
+                    elif isinstance(prov, dict) and prov.get("source") == "msi" and prov.get("kind") == "msi_property":
+                        pkey = str(prov.get("property_key") or "").strip().replace(" ", "").replace("_", "").replace("-", "").lower()
+                        if pkey.endswith("version") or pkey in {
+                            "productversion", "fileversion", "installerversion", "versionnt", "versionnt64",
+                        }:
+                            allow_bare_ip = False
                     elif isinstance(prov, dict) and prov.get("source") in {"pe", "dotnet", "pyinstaller"}:
                         oid_m = re.match(r"^(\s*)(\d+(?:\.\d+){3})(?=\s*=|\s*$)", s)
                         if oid_m and oid_m.group(2).startswith(infra._OID_ARC_PREFIXES):
@@ -691,7 +727,17 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         record,
                         fallback_platform=str(getattr(ctx, "platform", "android") or "android").strip().lower(),
                     )
-                    if (is_plist or is_binary_literal) and isinstance(prov, dict):
+                    is_url_shortcut = (
+                        isinstance(prov, dict)
+                        and prov.get("source") == "url"
+                        and prov.get("field") == "URL"
+                    )
+                    is_msi_prop = (
+                        isinstance(prov, dict)
+                        and prov.get("source") == "msi"
+                        and prov.get("kind") == "msi_property"
+                    )
+                    if (is_plist or is_binary_literal or is_url_shortcut or is_msi_prop) and isinstance(prov, dict):
                         s_strip = s.strip()
                         s_low = s_strip.lower()
                         is_profile_url_leaf = (
@@ -701,6 +747,10 @@ class EndpointsAnalyzer(BaseAnalyzer):
                         looks_like_single_url = is_single_structured_url_candidate(s_strip)
                         if is_profile_url_leaf or looks_like_single_url:
                             if is_valid_network_url(s_strip):
+                                if is_url_shortcut and retained_url_shortcuts is not None:
+                                    u_member = prov.get("member")
+                                    if isinstance(u_member, str) and u_member:
+                                        retained_url_shortcuts.setdefault(u_member, s_strip)
                                 raw_host = (urlsplit(s_strip).hostname or "").strip().lower().rstrip(".")
                                 ip_res = parse_ip_any(raw_host)
                                 if raw_host and not self._is_noise(s_strip, raw_host, rules):
@@ -767,7 +817,12 @@ class EndpointsAnalyzer(BaseAnalyzer):
             logger.exception("[%s] 解析 manifest 文本失败", self.name)
 
     def _scan_resources(
-        self, ctx: "AnalysisContext", collector: EndpointCollector, rules: _Rules
+        self,
+        ctx: "AnalysisContext",
+        collector: EndpointCollector,
+        rules: _Rules,
+        *,
+        retained_url_shortcuts: dict[str, str] | None = None,
     ) -> tuple[int, int, bool]:
         """扫资源文本文件（.xml/.json/assets/res/raw 等）。
 
@@ -792,6 +847,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
             ios_directory_resource_gap_count,
             ios_incomplete_plist_members,
             windows_resource_gap_count,
+            windows_zip_excluded_members,
         )
 
         ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
@@ -800,6 +856,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
         duplicate_paths = {path for path, count in Counter(files).items() if count > 1}
         failed = ios_directory_resource_gap_count(ctx) + windows_resource_gap_count(ctx)
         is_windows_ctx = str(getattr(ctx, "platform", "") or "").strip().lower() == "windows"
+        win_zip_excluded = windows_zip_excluded_members(ctx) if is_windows_ctx else frozenset()
+        deduped_zip_excluded: set[str] = set()
         for path in files:
             if not self._is_resource_target(path, rules, is_windows=is_windows_ctx):
                 continue
@@ -808,8 +866,11 @@ class EndpointsAnalyzer(BaseAnalyzer):
             data = self._safe_read(ctx, path)
             if data is None:
                 # 命中了资源目标却读不出来（坏 CRC / 畸形局部头 / 超尺寸闸）——这是本次分析的
-                # 实测缺口，必须计数，不能无痕 continue。
-                failed += 1
+                # 实测缺口，必须计数，不能无痕 continue；已在 Windows ZIP 排除计数内的条目仅去重一次。
+                if path in win_zip_excluded and path not in deduped_zip_excluded:
+                    deduped_zip_excluded.add(path)
+                else:
+                    failed += 1
                 continue
             if bytes(data[:8]) in HBC_MAGICS:
                 continue
@@ -826,6 +887,11 @@ class EndpointsAnalyzer(BaseAnalyzer):
             low_path = path.lower()
             is_windows_js = is_windows_ctx and low_path.endswith((".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"))
             is_windows_html = is_windows_ctx and low_path.endswith((".html", ".htm"))
+            blank_shortcut_url = (
+                retained_url_shortcuts.get(path)
+                if (is_windows_ctx and retained_url_shortcuts and low_path.endswith(".url"))
+                else None
+            )
             win_mask_kind = ""
             if low_path.endswith(".manifest") or (is_windows_ctx and low_path.endswith((".config", ".xml"))):
                 win_mask_kind = "xml"
@@ -847,6 +913,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     mask_version_kind=win_mask_kind,
                     allow_bare_ip=(not is_windows_js),
                     allow_bare_domain=(not is_windows_js),
+                    blank_shortcut_url=blank_shortcut_url,
                 ):
                     failed += 1
                     continue
@@ -875,6 +942,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     ).decode("ascii")
                 else:
                     scanned += 1
+                if blank_shortcut_url:
+                    win_text = _blank_internet_shortcut_url(win_text, blank_shortcut_url)
                 if win_mask_kind:
                     from fxapk.analyzers._common import mask_windows_version_text
 
@@ -1443,6 +1512,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
         mask_version_kind: str = "",
         allow_bare_ip: bool = True,
         allow_bare_domain: bool = True,
+        blank_shortcut_url: str | None = None,
     ) -> bool:
         """Decode BOM-marked UTF-16/UTF-32 resources without copying the full buffer."""
         encoding, width, byteorder = bom_spec
@@ -1462,6 +1532,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     logger.debug("[%s] BOM 文本 %s 解码失败，计入读取失败：%s", self.name, encoding, location)
                     return False
                 if text:
+                    if blank_shortcut_url:
+                        text = _blank_internet_shortcut_url(text, blank_shortcut_url)
                     if mask_version_kind:
                         from fxapk.analyzers._common import mask_windows_version_text
 
@@ -1514,6 +1586,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
                     prefix_chars = len(prefix_text)
                     overlap_chars = len(overlap_text)
                 if text:
+                    if blank_shortcut_url and char_offset == 0:
+                        text = _blank_internet_shortcut_url(text, blank_shortcut_url)
                     if mask_version_kind:
                         from fxapk.analyzers._common import mask_windows_version_text
 

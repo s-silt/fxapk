@@ -65,6 +65,7 @@ __all__ = [
     "ios_incomplete_plist_members",
     "ios_directory_resource_gap_count",
     "ios_known_bundle_identifiers",
+    "windows_zip_excluded_members",
     "windows_resource_gap_count",
     "windows_known_binary_identifiers",
     "mask_windows_version_text",
@@ -84,7 +85,7 @@ HBC_MAGICS: tuple[bytes, bytes] = (
     (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"),
 )
 _NATIVE_RECORD_SOURCES = frozenset({"macho", "pe", "dotnet", "pyinstaller", "native"})
-_RESOURCE_RECORD_SOURCES = frozenset({"plist", "msi", "asar", "resource"})
+_RESOURCE_RECORD_SOURCES = frozenset({"plist", "msi", "asar", "resource", "lnk", "url"})
 
 
 def record_evidence_source(
@@ -211,6 +212,13 @@ def _read_windows_bundle_index(ctx: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
+def windows_zip_excluded_members(ctx: Any) -> frozenset[str]:
+    """Return declared Windows ZIP member paths already counted in ``zip_excluded_count``."""
+    parsed = _read_windows_bundle_index(ctx)
+    raw = parsed.get("zip_excluded_declared")
+    return frozenset(m for m in raw if isinstance(m, str)) if isinstance(raw, list) else frozenset()
+
+
 def windows_resource_gap_count(ctx: Any) -> int:
     """Return count of excluded/truncated resource gaps for Windows snapshots."""
     parsed = _read_windows_bundle_index(ctx)
@@ -226,10 +234,38 @@ def windows_resource_gap_count(ctx: Any) -> int:
         total += excl_cnt + enum_only
     else:
         total += max(excl_cnt, enum_cnt)
-    for key in ("files_omitted_budget", "asar_missing_unpacked"):
+    for key in ("files_omitted_budget", "asar_missing_unpacked", "msi_external_cab_count",
+                "msi_unsupported_cab_count", "shortcut_parse_failed"):
         val = parsed.get(key)
         if type(val) is int and val > 0:
             total += val
+    msi_sub = 0
+    for key in ("msi_external_cab_count", "msi_unsupported_cab_count"):
+        mv = parsed.get(key)
+        if type(mv) is int and mv > 0:
+            msi_sub += mv
+    if (
+        parsed.get("msi_ok") is False
+        or parsed.get("msi_tables_missing") is True
+        or (parsed.get("msi_truncated") is True and msi_sub == 0)
+    ):
+        total += 1
+    msi_obj = parsed.get("msi")
+    msi_ca_cnt = parsed.get("msi_custom_action_count")
+    if isinstance(msi_obj, dict) and (
+        msi_obj.get("custom_actions_preview_truncated") is True
+        or (type(msi_ca_cnt) is int and isinstance(msi_obj.get("custom_actions"), list)
+            and msi_ca_cnt > len(msi_obj["custom_actions"]))
+    ):
+        total += 1
+    zip_excl_raw = parsed.get("zip_excluded_count")
+    zip_excl = zip_excl_raw if type(zip_excl_raw) is int and zip_excl_raw > 0 else 0
+    zip_sub = 0
+    for key in ("zip_encrypted_count", "zip_unsupported_compression_count", "zip_unsafe_member_count"):
+        zv = parsed.get(key)
+        if type(zv) is int and zv > 0:
+            zip_sub += zv
+    total += max(zip_excl, zip_sub)
     asar_skip = parsed.get("asar_skipped_entries")
     asar_skip_cnt = asar_skip if type(asar_skip) is int and asar_skip > 0 else 0
     if asar_skip_cnt > 0:
@@ -243,7 +279,7 @@ def windows_resource_gap_count(ctx: Any) -> int:
     elif parsed.get("pyi_truncated") is True:
         total += 1
     if parsed.get("asar_too_large") is True and (
-        parsed.get("input_kind") != "windows_dir" or (excl_cnt == 0 and enum_cnt == 0)
+        parsed.get("input_kind") not in {"windows_dir", "windows_zip"} or (excl_cnt == 0 and enum_cnt == 0 and zip_excl == 0)
     ):
         total += 1
     if parsed.get("omitted"):
@@ -253,7 +289,7 @@ def windows_resource_gap_count(ctx: Any) -> int:
             total += 1
     omitted_keys = parsed.get("omitted_keys")
     if isinstance(omitted_keys, list):
-        total += sum(1 for item in omitted_keys if item in {"pe", "*"})
+        total += sum(1 for item in omitted_keys if item in {"pe", "msi", "lnk_files", "url_shortcuts", "*"})
     return total
 
 

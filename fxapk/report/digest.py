@@ -50,7 +50,7 @@ from fxapk.core.models import (
     EvidenceScope,
     display_lead_category,
 )
-from fxapk.core.redact import redact_url, redact_value, scrub_pii, scrub_urls
+from fxapk.core.redact import _URL_SCHEME_RE, redact_url, redact_value, scrub_pii, scrub_urls
 from fxapk.core.restore import restore_index, restored_sources_for
 from fxapk.report.diagnostics import (
     closure_status_for_display,
@@ -63,8 +63,58 @@ _ADVICE_RANK = {"建议调证": 0, "待核": 1, "无需调证": 2}
 _CONF_RANK = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2}
 _UI_OBSERVATION_STATUSES = frozenset({"complete", "partial", "failed", "unavailable", "skipped", "unknown"})
-_WIN_USER_PATH_RE = re.compile(r"(?i)([a-z]:[\\/]+users[\\/]+|/(?:home|users)/)([^\\/]+)([\\/]+|$)")
+_WIN_USER_PATH_PREFIX_RE = re.compile(
+    r"""(?i)(?:[a-z]:[\\/]+users[\\/]+|\\\\[^\\/\s"']+\\+(?:[a-z]\$\\+)?users\\+|/(?:home|users)/)"""
+)
+_WIN_USER_TRAIL_RE = re.compile(
+    r"""[\\/\r\n"<>|;:]|'(?=$|[\s,;)\]])|(?<!\s)\s+(?:--?|/|[a-zA-Z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)"""
+)
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
+_URL_TOK_DELIMS = frozenset(" \t\r\n\"'<>(){}=,")
+
+
+def _redact_user_paths(text: str) -> str:
+    """Redact full user-directory segments (including spaces/apostrophes) while keeping trailing flags."""
+    low = text.lower()
+    if "users" not in low and "/home/" not in low:
+        return text
+    out: list[str] = []
+    pos = 0
+    scan_i = 0
+    tok_start = 0
+    tok_cached = -1
+    tok_is_scrubbed_url = False
+    for match in _WIN_USER_PATH_PREFIX_RE.finditer(text):
+        start, end = match.span()
+        if start < pos:
+            continue
+        if text[start] == "/":
+            for idx in range(start - 1, scan_i - 1, -1):
+                if text[idx] in _URL_TOK_DELIMS:
+                    tok_start = idx + 1
+                    break
+            scan_i = start
+            if tok_cached != tok_start:
+                tok_cached = tok_start
+                tok_is_scrubbed_url = _URL_SCHEME_RE.match(text, tok_start) is not None
+            if tok_is_scrubbed_url:
+                continue
+        quote_before = text[start - 1] if start > 0 and text[start - 1] in {"'", '"'} else ""
+        stop_m = _WIN_USER_TRAIL_RE.search(text, end)
+        seg_end = stop_m.start() if stop_m is not None else len(text)
+        if quote_before == "'":
+            q_idx = text.find("'", end, seg_end)
+            if q_idx != -1:
+                seg_end = q_idx
+        if seg_end <= end:
+            continue
+        out.append(text[pos:end])
+        out.append("[REDACTED]")
+        pos = seg_end
+    if pos == 0:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _dedup_strs(items: list[str]) -> list[str]:
@@ -1016,7 +1066,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
 
     raw_package = meta.get("package_name") or report.get("package_name")
     if redact and isinstance(raw_package, str):
-        raw_package = scrub_urls(scrub_pii(_WIN_USER_PATH_RE.sub(r"\1[REDACTED]\3", raw_package))[0])[0]
+        raw_package = _redact_user_paths(scrub_pii(scrub_urls(raw_package)[0])[0])
 
     digest: dict[str, Any] = {
         "package": raw_package,
@@ -1193,12 +1243,15 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         def _scrub_win_text(text: str, limit: int, *, scrub_user_path: bool = True) -> str:
             if not redact:
                 return text[:limit]
-            cleaned = _WIN_USER_PATH_RE.sub(r"\1[REDACTED]\3", text) if scrub_user_path else text
-            return scrub_urls(scrub_pii(cleaned)[0])[0][:limit]
+            cleaned = scrub_pii(scrub_urls(text)[0])[0]
+            if scrub_user_path:
+                cleaned = _redact_user_paths(cleaned)
+            return cleaned[:limit]
 
         for key in (
             "kind", "primary_member", "arch", "subsystem_name", "imphash",
-            "authenticode_status", "dotnet_runtime_version", "dotnet_mvid",
+            "authenticode_status", "msi_authenticode_status", "pe_authenticode_status",
+            "dotnet_runtime_version", "dotnet_mvid",
             "go_version", "packager", "requested_execution_level",
         ):
             val = win_raw.get(key)
@@ -1207,13 +1260,17 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
                     win_view[key] = val.lower()
                 else:
                     win_view[key] = _scrub_win_text(val, 512)
-        for key in ("is_64", "is_dll", "is_signed", "is_packed", "is_dotnet", "is_go", "is_rust", "ui_access"):
+        for key in (
+            "is_64", "is_dll", "is_signed", "msi_is_signed", "is_packed",
+            "is_dotnet", "is_go", "is_rust", "ui_access",
+        ):
             val = win_raw.get(key)
             if isinstance(val, bool):
                 win_view[key] = val
         for key in (
             "timestamp", "overlay_offset", "overlay_size", "mapped_section_count",
             "section_count", "import_dll_count", "import_count", "export_count", "secondary_pe_count",
+            "zip_encrypted_count", "zip_excluded_count",
         ):
             val = win_raw.get(key)
             if type(val) is int and val >= 0:
@@ -1240,6 +1297,115 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
                     else:
                         vi_out.setdefault(_scrub_win_text(k, 64), _scrub_win_text(v, 256))
             win_view["version_info"] = vi_out
+
+        def _scrub_kv(raw_map: object, max_items: int, *, hidden_keys: frozenset[str] = frozenset()) -> dict[str, str]:
+            out_map: dict[str, str] = {}
+            if not isinstance(raw_map, dict):
+                return out_map
+            for k, v in list(raw_map.items())[:max_items]:
+                if isinstance(k, str) and isinstance(v, str):
+                    if not redact:
+                        out_map.setdefault(k[:64], v[:256])
+                    elif k.strip().casefold() in hidden_keys or is_secret_config_value(k, v):
+                        out_map.setdefault(_scrub_win_text(k, 64), "[REDACTED]")
+                    else:
+                        out_map.setdefault(_scrub_win_text(k, 64), _scrub_win_text(v, 256))
+            return out_map
+
+        msi_raw = win_raw.get("msi")
+        if isinstance(msi_raw, dict):
+            msi_view: dict[str, Any] = {}
+            for key in ("ok", "is_signed", "truncated"):
+                val = msi_raw.get(key)
+                if isinstance(val, bool):
+                    msi_view[key] = val
+            for key in ("cfb_version", "codepage", "cab_file_count", "binary_stream_count", "custom_action_count"):
+                val = msi_raw.get(key)
+                if type(val) is int and val >= 0:
+                    msi_view[key] = val
+            if isinstance(msi_auth := msi_raw.get("authenticode_status"), str):
+                msi_view["authenticode_status"] = _scrub_win_text(msi_auth, 128)
+            for key in ("cab_names", "cab_compression_types", "external_cabinets", "signer_subjects", "signer_sha256s"):
+                val = msi_raw.get(key)
+                if isinstance(val, list):
+                    msi_view[key] = [
+                        item.lower()
+                        if (key == "signer_sha256s" and len(item) == 64 and _HEX_FP_RE.match(item))
+                        else _scrub_win_text(item, 256)
+                        for item in val[:32]
+                        if isinstance(item, str)
+                    ]
+            raw_props = msi_raw.get("properties")
+            hidden_raw = raw_props.get("MsiHiddenProperties", "") if isinstance(raw_props, dict) else ""
+            hidden_keys = frozenset(
+                part.strip().casefold() for part in str(hidden_raw).split(";") if part.strip()
+            )
+            msi_view["summary_info"] = _scrub_kv(msi_raw.get("summary_info"), 32)
+            msi_view["properties"] = _scrub_kv(raw_props, 32, hidden_keys=hidden_keys)
+            cas_raw = msi_raw.get("custom_actions")
+            if isinstance(cas_raw, list):
+                ca_out: list[dict[str, Any]] = []
+                for ca in cas_raw[:32]:
+                    if not isinstance(ca, dict):
+                        continue
+                    act = str(ca.get("action") or "")
+                    tgt = str(ca.get("target") or "")
+                    src = str(ca.get("source") or "")
+                    is_ca_secret = redact and (
+                        src.strip().casefold() in hidden_keys
+                        or is_secret_config_value(act, tgt)
+                        or is_secret_config_value(src, tgt)
+                    )
+                    ca_out.append({
+                        "action": _scrub_win_text(act, 128),
+                        "action_type": ca.get("action_type") if type(ca.get("action_type")) is int else 0,
+                        "source": _scrub_win_text(src, 256),
+                        "target": "[REDACTED]" if is_ca_secret else _scrub_win_text(tgt, 256),
+                    })
+                msi_view["custom_actions"] = ca_out
+            win_view["msi"] = msi_view
+
+        sl_raw = win_raw.get("sideload_candidates")
+        if isinstance(sl_raw, list) and sl_raw:
+            sl_out: list[dict[str, Any]] = []
+            for item in sl_raw[:16]:
+                if not isinstance(item, dict):
+                    continue
+                sha = str(item.get("sha256") or "")
+                sl_out.append({
+                    "member": _scrub_win_text(str(item.get("member") or ""), 256),
+                    "dll": _scrub_win_text(str(item.get("dll") or ""), 128),
+                    "is_signed": item.get("is_signed") if isinstance(item.get("is_signed"), bool) else None,
+                    "authenticode_status": _scrub_win_text(str(item.get("authenticode_status") or ""), 64),
+                    "sha256": sha.lower() if len(sha) == 64 and _HEX_FP_RE.match(sha) else "",
+                })
+            win_view["sideload_candidates"] = sl_out
+
+        lnk_raw = win_raw.get("lnk_files")
+        if isinstance(lnk_raw, list) and lnk_raw:
+            lnk_out: list[dict[str, str]] = []
+            for item in lnk_raw[:32]:
+                if not isinstance(item, dict):
+                    continue
+                lnk_out.append({
+                    fk: _scrub_win_text(str(item.get(fk) or ""), 256)
+                    for fk in ("member", "target_path", "arguments", "network_share", "icon_location")
+                    if item.get(fk)
+                })
+            win_view["lnk_files"] = lnk_out
+
+        url_raw = win_raw.get("url_shortcuts")
+        if isinstance(url_raw, list) and url_raw:
+            url_out: list[dict[str, str]] = []
+            for item in url_raw[:32]:
+                if not isinstance(item, dict):
+                    continue
+                url_out.append({
+                    fk: _scrub_win_text(str(item.get(fk) or ""), 256)
+                    for fk in ("member", "URL", "IconFile", "WorkingDirectory")
+                    if item.get(fk)
+                })
+            win_view["url_shortcuts"] = url_out
         digest["windows_pe"] = win_view
     if native_handoff:
         digest["native_recovery"] = native_handoff
