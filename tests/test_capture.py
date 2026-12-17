@@ -3428,6 +3428,103 @@ def test_teardown_no_kill_when_session_has_no_pid(monkeypatch) -> None:  # noqa:
     assert killed == []
 
 
+def test_teardown_prefers_attached_device_handle_over_usb(monkeypatch) -> None:  # noqa: ANN001
+    """会话寄存了 _fxapk_device 时直接复用该句柄 kill，绝不调用 get_usb_device。"""
+    import sys
+    import types
+
+    killed_a: list[int] = []
+
+    class _Dev:
+        def kill(self, pid: int) -> None:
+            killed_a.append(pid)
+
+    class _Sess:
+        pid = 555
+        _fxapk_device = _Dev()
+
+        def detach(self) -> None: ...
+
+    fake_frida = types.SimpleNamespace(
+        get_usb_device=lambda **_k: pytest.fail("不应调用 get_usb_device"),
+        get_device=lambda *_a, **_k: pytest.fail("已有会话设备句柄时不应重新查 get_device"),
+    )
+    monkeypatch.setitem(sys.modules, "frida", fake_frida)
+    capture._teardown_frida_session(_Sess(), None, "emulator-5554")
+    assert killed_a == [555]
+
+
+def test_teardown_kills_only_target_serial_in_dual_device_env(monkeypatch) -> None:  # noqa: ANN001
+    """双设备并发环境下无寄存句柄时，kill(pid) 仅发往各自目标 serial，且不调用 get_usb_device。"""
+    import sys
+    import threading
+    import types
+
+    lock = threading.Lock()
+    killed: dict[str, list[int]] = {"emulator-5554": [], "emulator-5556": []}
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    class _Dev:
+        def __init__(self, serial: str) -> None:
+            self.serial = serial
+
+        def kill(self, pid: int) -> None:
+            with lock:
+                killed[self.serial].append(pid)
+
+    devices = {s: _Dev(s) for s in killed}
+
+    def _get_device(serial: str, **_k: object) -> _Dev:
+        return devices[serial]
+
+    fake_frida = types.SimpleNamespace(
+        get_usb_device=lambda **_k: pytest.fail("不应调用 get_usb_device"),
+        get_device=_get_device,
+    )
+    monkeypatch.setitem(sys.modules, "frida", fake_frida)
+
+    class _Sess:
+        def __init__(self, pid: object) -> None:
+            self.pid = pid
+
+        def detach(self) -> None: ...
+
+    def _worker(serial: str, pid: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            capture._teardown_frida_session(_Sess(pid), None, serial)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_worker, args=("emulator-5554", 666)),
+        threading.Thread(target=_worker, args=("emulator-5556", 777)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not errors
+    capture._teardown_frida_session(_Sess(True), None, "emulator-5554")
+    capture._teardown_frida_session(_Sess(0), None, "emulator-5556")
+    assert killed == {"emulator-5554": [666], "emulator-5556": [777]}
+
+
+def test_kill_spawned_app_skips_without_serial(monkeypatch) -> None:  # noqa: ANN001
+    """缺失 serial 时 _kill_spawned_app 安全跳过，不回退 get_usb_device。"""
+    import sys
+    import types
+
+    fake_frida = types.SimpleNamespace(
+        get_usb_device=lambda **_k: pytest.fail("不应调用 get_usb_device"),
+        get_device=lambda *_a, **_k: pytest.fail("无 serial 不应调用 get_device"),
+    )
+    monkeypatch.setitem(sys.modules, "frida", fake_frida)
+    capture._kill_spawned_app(999)
+    capture._kill_spawned_app(999, "")
+
+
 class _FakeServerConn:
     def __init__(self, peername) -> None:  # noqa: ANN001
         self.peername = peername
@@ -4979,11 +5076,13 @@ def test_proxy_restore_keeps_disabled_defaults_exact(monkeypatch):
 
     def fake_adb(extra, serial=None):
         assert serial == "device"
-        if extra[1] == "settings":
+        assert extra[0] == "shell" and extra[1] == "settings"
+        if extra[2] == "delete":
             current.pop(extra[-1], None)
+        elif extra[2] == "put":
+            current[extra[4]] = extra[5].strip("'")
         else:
-            _, _, _, key, value = extra[1].split(" ")
-            current[key] = value.strip("'")
+            raise AssertionError(f"unexpected adb args: {extra!r}")
         return True
 
     monkeypatch.setattr(capture, "_adb", fake_adb)

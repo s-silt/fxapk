@@ -36,6 +36,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1221,7 +1222,7 @@ def _capture(
                 )
                 break
             # 会话秒退：清理这次的死会话，计一次秒退。
-            _teardown_frida_session(frida_session, frida_script)
+            _teardown_frida_session(frida_session, frida_script, serial)
             frida_session, frida_script = None, None
             retreat_count += 1
             warn = (
@@ -1380,7 +1381,7 @@ def _capture(
         #     out/dump_db/，并把回拉后的本地路径回填 sqlcipher_events.plain_path（供 merge 只读抠值）。
         _pull_exported_databases(package, out_path, sqlcipher_events, serial)
         _terminate(frida_proc, "frida")
-        _teardown_frida_session(frida_session, frida_script)
+        _teardown_frida_session(frida_session, frida_script, serial)
         # ① floor：收尾停带外 pcap（起手起过才停；handle=None 说明没起、无需停）。
         if floor_handle is not None:
             floor_pcap = _stop_floor_pcap(floor_handle, out_path)
@@ -2444,13 +2445,16 @@ def _start_frida_session(
         return None, None
 
 
-def _teardown_frida_session(session: Any, script: Any) -> None:
-    """best-effort 收尾 frida-core 会话：unload → detach → kill spawned app。异常记日志不抛。
+def _teardown_frida_session(
+    session: Any, script: Any, serial: str | None = None
+) -> None:
+    """best-effort 收尾 frida-core 会话：unload → detach → kill 目标设备 spawned 进程。
 
-    收尾还会 kill 掉 spawn 出来的目标 app（与失败路径对称）：否则反复跑 auto 会在设备上堆叠同
-    包名进程，下次 spawn 可能 ``already running``。pid 在 detach 前取（detach 后可能失效）。
+    优先复用会话寄存的 ``_fxapk_device`` 句柄；缺失时仅在提供 ``serial`` 时按目标
+    ``serial`` 解析设备，避免多设备环境下误触其他 USB 设备。异常记日志不抛。
     """
     pid = getattr(session, "pid", None) if session is not None else None
+    device_handle = getattr(session, "_fxapk_device", None) if session is not None else None
     if script is not None:
         try:
             script.unload()
@@ -2461,20 +2465,43 @@ def _teardown_frida_session(session: Any, script: Any) -> None:
             session.detach()
         except Exception:
             logger.debug("[capture] frida-core session.detach 失败（忽略）", exc_info=True)
-    # 仅当拿到真实 int pid 才 kill（测试替身的 object() 会话无 pid → 跳过，不触真 frida）。
-    if isinstance(pid, int):
-        _kill_spawned_app(pid)
+    # 仅当拿到真实正整数 pid 才 kill（测试替身的 object() 会话无 pid → 跳过，不触真 frida）。
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        if device_handle is not None:
+            try:
+                device_handle.kill(pid)
+                logger.debug("[capture] 收尾已通过会话设备句柄 kill spawned app：pid=%s", pid)
+            except Exception:
+                logger.debug(
+                    "[capture] 收尾经会话设备句柄 kill spawned app 失败（忽略）：pid=%s",
+                    pid,
+                    exc_info=True,
+                )
+        elif serial:
+            _kill_spawned_app(pid, serial)
+        else:
+            _kill_spawned_app(pid)
 
 
-def _kill_spawned_app(pid: int) -> None:
-    """best-effort kill frida spawn 出来的目标 app 进程（重新取设备句柄）。绝不抛。"""
+def _kill_spawned_app(pid: int, serial: str | None = None) -> None:
+    """best-effort kill 指定 ``serial`` 设备上 frida spawn 的目标进程。绝不抛。"""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return
+    if not serial:
+        logger.debug("[capture] 收尾缺少目标设备 serial，跳过 kill spawned app：pid=%s", pid)
+        return
     try:
         import frida  # type: ignore[import-not-found]
 
-        frida.get_usb_device(timeout=_FRIDA_USB_TIMEOUT).kill(pid)
-        logger.debug("[capture] 收尾已 kill spawned app：pid=%s", pid)
+        frida.get_device(serial, timeout=_FRIDA_USB_TIMEOUT).kill(pid)
+        logger.debug("[capture] 收尾已 kill spawned app：serial=%s pid=%s", serial, pid)
     except Exception:
-        logger.debug("[capture] 收尾 kill spawned app 失败（忽略）：pid=%s", pid, exc_info=True)
+        logger.debug(
+            "[capture] 收尾 kill spawned app 失败（忽略）：serial=%s pid=%s",
+            serial,
+            pid,
+            exc_info=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2785,7 +2812,7 @@ def _restore_proxy(
             continue
         if key in original:
             value = original[key]
-            _adb(["shell", f"settings put global {key} '{value}'"], serial)
+            _adb(["shell", "settings", "put", "global", key, shlex.quote(value)], serial)
         else:
             _adb(["shell", "settings", "delete", "global", key], serial)
     ok, current = _proxy_settings_residue(serial)
