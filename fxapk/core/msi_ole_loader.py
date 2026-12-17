@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import codecs
 import copy
-import itertools
 import logging
 import struct
 import uuid
@@ -1543,23 +1542,27 @@ def _head_bytes(data: bytes | bytearray | memoryview, limit: int) -> bytes:
         step = max(1, data.itemsize)
         return data[:(limit + step - 1) // step].tobytes()[:limit]
     shape = data.shape
-    if not shape:
+    if not shape or shape[0] <= 0:
         return b""
-    step = max(1, data.itemsize)
-    need = (limit + step - 1) // step
-    fmt = data.format
+    row_b = max(1, data.nbytes // shape[0])
+    need_rows = min(shape[0], (limit + row_b - 1) // row_b)
     chunks = bytearray()
     try:
-        for coords in itertools.islice(itertools.product(*(range(d) for d in shape)), need):
-            val: Any = data[coords]
-            if fmt == "B" and isinstance(val, int):
-                chunks.append(val)
+        for idx in range(need_rows):
+            rem = limit - len(chunks)
+            if rem <= 0:
+                break
+            row = data[idx:idx + 1]
+            if row.c_contiguous:
+                chunks += row.cast("B")[:rem]
+            elif row.nbytes <= limit * 4:
+                chunks += row.tobytes()[:rem]
             else:
-                chunks += struct.pack(fmt, val)
-    except (NotImplementedError, TypeError, ValueError, struct.error, IndexError) as exc:
+                return b""
+    except (NotImplementedError, TypeError, ValueError, BufferError) as exc:
         logger.debug("Noncontiguous memoryview slice fallback (%s)", type(exc).__name__)
-        return data.tobytes()[:limit] if data.nbytes <= limit else b""
-    return bytes(chunks)[:limit]
+        return b""
+    return bytes(chunks)
 
 
 def parse_url_shortcut(data: bytes | bytearray | memoryview) -> dict[str, str]:

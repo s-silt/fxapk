@@ -50,7 +50,7 @@ from fxapk.core.models import (
     EvidenceScope,
     display_lead_category,
 )
-from fxapk.core.redact import redact_url, redact_value, scrub_pii, scrub_urls
+from fxapk.core.redact import _URL_SCHEME_RE, redact_url, redact_value, scrub_pii, scrub_urls
 from fxapk.core.restore import restore_index, restored_sources_for
 from fxapk.report.diagnostics import (
     closure_status_for_display,
@@ -70,6 +70,7 @@ _WIN_USER_TRAIL_RE = re.compile(
     r"""[\\/\r\n"<>|;:]|'(?=$|[\s,;)\]])|(?<!\s)\s+(?:--?|/|[a-zA-Z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)"""
 )
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
+_URL_TOK_DELIMS = frozenset(" \t\r\n\"'<>(){}=,")
 
 
 def _redact_user_paths(text: str) -> str:
@@ -79,14 +80,24 @@ def _redact_user_paths(text: str) -> str:
         return text
     out: list[str] = []
     pos = 0
+    scan_i = 0
+    tok_start = 0
+    tok_cached = -1
+    tok_is_scrubbed_url = False
     for match in _WIN_USER_PATH_PREFIX_RE.finditer(text):
         start, end = match.span()
         if start < pos:
             continue
         if text[start] == "/":
-            tok_start = max(text.rfind(ch, 0, start) for ch in " \t\r\n\"'<>()[]{}=,") + 1
-            scheme_idx = text.find("://", tok_start, start)
-            if scheme_idx != -1 and text[tok_start:scheme_idx].lower() != "file":
+            for idx in range(start - 1, scan_i - 1, -1):
+                if text[idx] in _URL_TOK_DELIMS:
+                    tok_start = idx + 1
+                    break
+            scan_i = start
+            if tok_cached != tok_start:
+                tok_cached = tok_start
+                tok_is_scrubbed_url = _URL_SCHEME_RE.match(text, tok_start) is not None
+            if tok_is_scrubbed_url:
                 continue
         quote_before = text[start - 1] if start > 0 and text[start - 1] in {"'", '"'} else ""
         stop_m = _WIN_USER_TRAIL_RE.search(text, end)

@@ -811,20 +811,43 @@ def test_pr4_codex_inc_regressions(tmp_path: Path) -> None:
     finally:
         tracemalloc.stop()
     assert peak < 512 * 1024
-    # 11) Multidimensional noncontiguous memoryview does not raise NotImplementedError,
-    #     digest scrubs URLs before user-path redaction, and long space runs stay linear.
+    # 11) Multidimensional noncontiguous memoryviews preserve raw bytes in bounded memory,
+    #     digest scrubs URLs before user-path redaction (incl. IPv6), still redacts non-scrubbed smb://,
+    #     and stays linear on long space runs and repeated /home/ segments.
+    import ctypes
     import time
 
-    mv2d = memoryview(bytearray(48)).cast("B", (6, 8))[slice(None, None, 2)]
+    step2 = slice(None, None, 2)
+    mv2d = memoryview(bytearray(48)).cast("B", (6, 8))[step2]
     assert mol.parse_url_shortcut(mv2d) == {}
+    ini_row = b"[InternetShortcut]\r\nURL=https://mv.synthetic.test/ok\r\n".ljust(64, b" ")
+    raw_q = bytearray(ini_row + (b"Z" * 64))
+    assert mol.parse_url_shortcut(memoryview(raw_q).cast("?", (2, 64))[step2]) == {"URL": "https://mv.synthetic.test/ok"}
+    raw_ct = (ctypes.c_ubyte * 64 * 2).from_buffer(raw_q)
+    assert mol.parse_url_shortcut(memoryview(raw_ct)[step2]) == {"URL": "https://mv.synthetic.test/ok"}
+    big2d = memoryview(bytearray(2 * 524_288)).cast("B", (2, 524_288))[step2]
+    tracemalloc.start()
+    try:
+        assert mol.parse_url_shortcut(big2d) == {}
+        _c2, peak2 = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak2 < 512 * 1024
     dig_u = build_digest({
-        "meta": {"windows_pe": {"url_shortcuts": [{"URL": "https://portal.synthetic.test/users/a?sig=prefix:private"}]}},
+        "meta": {"windows_pe": {"url_shortcuts": [
+            {"URL": "https://portal.synthetic.test/users/a?sig=prefix:private"},
+            {"URL": "https://[2001:db8::1]/users/a?sig=private"},
+            {"URL": "smb://server.synthetic.test/Users/demo?token=private"},
+        ]}},
         "endpoints": [], "leads": [], "findings": [],
     }, redact=True)
-    red_url = dig_u["windows_pe"]["url_shortcuts"][0]["URL"]
-    assert "private" not in red_url and "prefix" not in red_url
+    red_list = [item["URL"] for item in dig_u["windows_pe"]["url_shortcuts"]]
+    assert "private" not in red_list[0] and "prefix" not in red_list[0]
+    assert "private" not in red_list[1] and "[url:" in red_list[1] and "[REDACTED]:" not in red_list[1]
+    assert "demo" not in red_list[2] and "private" not in red_list[2]
     t_ws = time.monotonic()
     padded = r"C:\Users\user_a" + (" " * 4000) + "tail"
     assert _redact_user_paths(padded) == r"C:\Users\[REDACTED]"
-    assert time.monotonic() - t_ws < 0.2
+    assert "[REDACTED]" in _redact_user_paths("/home/u" * 8000)
+    assert time.monotonic() - t_ws < 0.5
 
