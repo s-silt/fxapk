@@ -446,14 +446,14 @@ def analyze(
         ...,
         exists=True,
         readable=True,
-        help="待分析的样本路径：Android（.apk/.xapk/.apks/拆分目录）、iOS（.ipa/.app/Mach-O/.mobileconfig/.mobileprovision）或已启用后端的其他样本。",
+        help="待分析的样本路径：Android（.apk/.xapk/.apks/拆分目录）、iOS（.ipa/.app/Mach-O/.mobileconfig/.mobileprovision）或 Windows（.exe/.dll/.msi/便携 .zip/目录）。",
     ),
     online: bool = typer.Option(
         True,
         "--online/--offline",
         help="是否联网富化归属信息（WHOIS/ICP/ASN）。",
     ),
-    out: str | None = typer.Option(None, "--out", help="报告输出目录（默认：APK 同目录下的 out/）。"),
+    out: str | None = typer.Option(None, "--out", help="报告输出目录（默认：样本同目录下的 out/）。"),
     fmt: str = typer.Option(
         "html,json",
         "--fmt",

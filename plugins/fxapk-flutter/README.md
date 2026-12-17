@@ -2,9 +2,17 @@
 
 Offline Flutter AOT analysis with a prepared Blutter executable. Installed as an
 optional `fxapk.plugins` distribution; core analysis remains usable without it.
-The implementation analyzes Android ARM64 `libapp.so`, using the same APK's
-`libflutter.so` to identify Dart. It does not execute the APK, contact its servers,
-inject the generated Frida template, or claim full Dart source recovery.
+Full Blutter/Docker disassembly analyzes Android ARM64 `libapp.so`, using the
+same APK's `libflutter.so` to identify Dart. Android APK `--flutter auto`
+Docker-free fallback also requires the paired `libflutter.so` ELF in the APK,
+whereas standalone `unicode-coverage` reads only a single supplied Android
+ARM64 `libapp.so` file and does not require the APK or `libflutter.so`.
+In `fxapk analyze --flutter auto` Docker-free fallback, the plugin also
+supports bounded heuristic static candidate extraction on paired iOS `.ipa`
+`Payload/<App>.app/Frameworks/App.framework/App` (paired with
+`Flutter.framework/Flutter`, not unpacked `.app` directories). It does not
+execute the sample, contact its servers, inject the generated Frida template,
+or claim full Dart source recovery.
 
 ## Local installation and toolchain
 
@@ -60,10 +68,16 @@ fxapk flutter query flutter-result --text contacts
 fxapk flutter attach flutter-result --report analysis/sample.json --out new-revision
 ```
 
-`auto` runs the prepared Blutter/Docker backend when a toolchain is configured,
-and falls back to bounded Docker-free Dart AOT canonical string extraction
-(`status="partial"`, `mode="aot_static_only"`, `runtime_observed=false`) when
-no toolchain is configured. Missing plugins, APK identity mismatches, or
+For Android ARM64 APKs, `auto` runs the prepared Blutter/Docker backend when a
+toolchain is configured, and falls back to bounded Docker-free Dart AOT
+canonical string extraction (`status="partial"`, `mode="aot_static_only"`,
+`runtime_observed=false`) when no toolchain is configured. For paired iOS
+`.ipa` archives (`Payload/<App>.app/Frameworks/App.framework/App` +
+`Flutter.framework/Flutter`), `auto` runs bounded Docker-free Mach-O isolate
+snapshot heuristic static extraction (`status="partial"`,
+`mode="aot_static_only"`, outer `reason="toolchain_not_configured_aot_static_fallback"`,
+nested `aot_static.reason="ios_isolate_heuristic_scan"`,
+`runtime_observed=false`). Missing plugins, APK/IPA identity mismatches, or
 incompatible explicit toolchains still record explicit coverage errors while
 other analyzers continue. `off` skips deep analysis. `required` strictly
 requires a full Blutter run (`status="ok"`) and returns a nonzero exit after
@@ -147,7 +161,14 @@ In Docker-free `auto` fallback mode (`extract_aot_static_candidates`), verified
 excluding Dart/Flutter/W3C/ICU SDK boilerplate) and bounded readable Chinese
 business phrases (`<= 128`, gated by whole-object character legality,
 GB2312/Big5 Level-1 density, and ICU/MaterialLocalizations boilerplate
-filtering). Raw `business_terms` are never projected into compact digests.
+filtering). Raw `business_terms` are never projected into compact digests. For paired iOS
+`.ipa` inputs in `auto` fallback (`extract_ios_macho_aot_candidates`), the
+plugin scans the Mach-O isolate snapshot with bounded parity-locked UTF-16LE
+and ASCII heuristics (`aot_static.reason="ios_isolate_heuristic_scan"` and
+`aot_unicode.reason="ios_isolate_heuristic_scan"`, outer
+`reason="toolchain_not_configured_aot_static_fallback"`,
+`canonical_strings=0`, `runtime_observed=false`), emitting URL and Chinese
+business phrase candidates subject to the same budgets and digest exclusions.
 See Dart 3.10.9 [snapshot boundaries](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/snapshot.h),
 [cluster order and StringSerializationCluster](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/app_snapshot.cc)
 and [integer encoding](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/datastream.h).

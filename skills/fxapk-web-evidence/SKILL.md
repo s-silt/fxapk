@@ -29,7 +29,7 @@ description: 在fxapk中处理授权范围内的网页观察、--web-supplement�
 
 **配置** schema `fxapk.web_supplement.v1`：`schema_version`、`mode`（`auto`/`off`）、`source`（`bundle`/`rea-json`/`cdp`）、`path`、`endpoint`、`target`、`exact_origins`（≤8）、`provider`（空/`rea`/`inspect`/`trace`/`fxapk-cdp-trace`）、`observation_ms`（0–60000）、`authorized`、可选严格布尔 `related_targets`。未知字段、重复键、链接、超过 65536 字节、`path` 写成 URL 都拒绝。`navigate` / `click_selector` / `pause_related_start` 不是配置字段：需要时先在授权的 `fxapk rea trace` 显式传参，再把 bundle 交给 `supplement-web`。
 
-**提供方边界**：`inspect` 是独立 REA 入口；同窗口自动采集只接受 `trace` / `fxapk-cdp-trace`；`provider=rea|inspect` 且 `source=cdp` 以 `provider_mismatch` 跳过。`attach` 只把观察挂到新目录的 `meta.web_observations`；解析进主报告走 `--web-supplement` / `supplement-web`，来源 `external-web-observation`，新候选为待核 / LOW / `batch_reference`，同值旧线索保持原等级，不自动富化、不改闭环。没有 `fxapk rea verify`、`fxapk jshook`、`fxapk rea analyze`。
+**提供方边界**：`inspect` 是独立 REA 入口；同窗口自动采集只接受 `trace` / `fxapk-cdp-trace`；`provider=rea|inspect` 且 `source=cdp` 以 `provider_mismatch` 跳过。`attach` 校验观察包后经 `_parse_verified` 提取脱敏后的端点、配置线索与发现写入新目录：传入 `--context-record` 且身份核对为 `declared` 时以 `source="web-observation"`、`scope=case_evidence` 走四步 Lead 链晋级，未绑定时保持 `external-web-observation` / `待核`，计数记入 `meta.web_observations[-1].promoted_counts`；始终不晋级 `runtime`、不自动富化、不改闭环。解析进主报告亦可走 `--web-supplement` / `supplement-web`，来源 `external-web-observation`，新候选为待核 / LOW / `batch_reference`，同值旧线索保持原等级，不自动富化、不改闭环。没有 `fxapk rea verify`、`fxapk jshook`、`fxapk rea analyze`。
 
 ## 手工命令
 
@@ -38,7 +38,7 @@ description: 在fxapk中处理授权范围内的网页观察、--web-supplement�
 1. 已有 REA 完整 CLI JSON：`fxapk rea import`，不依赖本机 REA / Node。
 2. 已授权现场观察：`capabilities`（只查本地启动条件，浏览器恒 `not_probed`）→ `inspect`。inspect 不点击、不导航、不启动浏览器，没有跨 frame / worker 桥。
 3. 已授权且要直接记录 CDP 请求身份：`fxapk rea trace`。调用方先启动 Chrome 并打开页面。`ready.json` 表示 Page/Runtime/Debugger/Network 已 ACK、顶层 frame 属于给定 origin、且看到该 origin 的执行上下文；附着前的脚本和请求不在包里。默认不点击、不导航、不附着相关 target；显式开关见插件 README。
-4. 挂进报告：`fxapk rea attach --bundle <目录> --report <原报告> --out <新目录>`，再照常 `fxapk digest`。不覆盖原报告，不晋级 leads / endpoints / runtime。
+4. 挂进报告：`fxapk rea attach --bundle <目录> --report <原报告> --out <新目录>`（可选 `--context-record`），再照常 `fxapk digest`。不覆盖原报告；带已核对 `context-record`（`identity=declared`）时按 `source="web-observation"`、`scope=case_evidence` 走四步 Lead 链晋级，未绑定时保持 `external-web-observation` / `待核`，始终不晋级 `runtime`、不自动富化、不改 `closure`。
 
 示例（PowerShell 变量，调用前改成本次已授权的实际值；每个输出目录须不存在；示例域名 `example.test` 和回环端点不要真实联网）：
 
