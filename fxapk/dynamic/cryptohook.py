@@ -35,6 +35,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from typing import Any
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from fxapk.core import chainaddr
 
@@ -457,10 +458,153 @@ _CREDENTIAL_SOURCES: frozenset[str] = frozenset({"okhttp", "sharedprefs", "tls-d
 #: 走 HTTP 请求归一化（url/method/headers/body）的来源。
 _HTTP_CREDENTIAL_SOURCES: frozenset[str] = frozenset({"okhttp", "tls-decrypted"})
 
-#: 高敏 header 名（命中即整值脱敏，只留前后片段）。
+_REDACTED_MARKER = "[REDACTED]"
+
+#: 显式资源归属键白名单（小写匹配）：本地 runtime_report 中完整保留原值，供服务商核查。
+_RESOURCE_ATTRIBUTION_KEYS: frozenset[str] = frozenset(
+    {
+        "mch_id",
+        "sub_mch_id",
+        "merchant_no",
+        "partner_id",
+        "appid",
+        "appkey",
+        "accesskeyid",
+        "ossaccesskeyid",
+        "x-amz-credential",
+        "invite_code",
+        "channel",
+        "agent_id",
+    }
+)
+
+#: 高敏鉴权/会话/密钥键（命中即全掩码为 [REDACTED]，不留首尾明文）。
+_AUTH_SECRET_KEYS: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "token",
+        "access_token",
+        "accesstoken",
+        "access-token",
+        "refresh_token",
+        "refreshtoken",
+        "refresh-token",
+        "id_token",
+        "x-token",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-id",
+        "auth",
+        "auth_token",
+        "jwt",
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "secret",
+        "secret_key",
+        "secretkey",
+        "client_secret",
+        "app_secret",
+        "appsecret",
+        "session",
+        "sessionid",
+        "session_id",
+        "jsessionid",
+        "phpsessid",
+        "sid",
+        "ticket",
+        "otp",
+        "sms_code",
+        "smscode",
+        "verify_code",
+        "verifycode",
+        "vcode",
+        "passcode",
+        "pin",
+        "captcha",
+        "x-amz-security-token",
+        "x-amz-signature",
+        "signature",
+        "security-token",
+        "security_token",
+    }
+)
+_AUTH_SECRET_SUFFIXES: tuple[str, ...] = (
+    "_password",
+    "_passwd",
+    "_pwd",
+    "_secret",
+    "_token",
+    "_jwt",
+    "_otp",
+    "_session",
+    "_cookie",
+)
+_ALWAYS_MASK_AUTH_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "pass",
+        "pin",
+        "otp",
+        "sms_code",
+        "smscode",
+        "verify_code",
+        "verifycode",
+        "vcode",
+        "passcode",
+        "captcha",
+        "sid",
+        "jsessionid",
+        "phpsessid",
+    }
+)
+_BENIGN_NUMERIC_KEYS: frozenset[str] = frozenset(
+    {
+        "login_status",
+        "is_login",
+        "islogin",
+        "logined",
+        "status",
+        "port",
+        "version",
+        "ver",
+        "page",
+        "pagesize",
+        "size",
+        "limit",
+        "offset",
+        "count",
+        "total",
+        "width",
+        "height",
+        "ts",
+        "timestamp",
+        "time",
+        "type",
+        "ret",
+        "errno",
+        "errcode",
+        "platform",
+        "os",
+        "uid",
+        "userid",
+        "lang",
+    }
+)
 _SENSITIVE_HEADER_KEYS: frozenset[str] = frozenset(
     {"authorization", "cookie", "token", "access-token", "x-token", "x-auth-token", "x-access-token"}
 )
+_JWT_RE = re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*(?![A-Za-z0-9_-])")
+_OTP_DIGITS_RE = re.compile(r"^\d{4,8}$")
+_MATRIX_SESSION_RE = re.compile(r"(?i);(?:jsessionid|phpsessid|sid|sessionid)=[^/?#;\s\"'<>]*")
+_FALLBACK_USERINFO_RE = re.compile(r"^((?:[A-Za-z][A-Za-z0-9+.-]*:)?//)[^/?#@\s]+@")
+_EMBEDDED_URL_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(?:https?|wss?|ftps?)://[^\s\"'<>]+")
 
 #: SharedPrefs 里视为「登录态/凭据」的敏感键名子串（小写匹配；命中即抠出）。
 _SHAREDPREFS_SENSITIVE_KEYS: tuple[str, ...] = (
@@ -476,9 +620,18 @@ _SHAREDPREFS_SENSITIVE_KEYS: tuple[str, ...] = (
     "merchant",      # 商户号
     "merchant_no",
     "mch_id",
+    "sub_mch_id",
+    "partner_id",
+    "appid",
+    "appkey",
+    "accesskeyid",
+    "ossaccesskeyid",
+    "x-amz-credential",
     "invite",        # 邀请码
     "invite_code",
     "invitecode",
+    "channel",
+    "agent_id",
     "mobile",        # 登录手机号
     "phone",
     "account",
@@ -560,38 +713,227 @@ def _truncate_secret(value: str) -> str:
     return f"{v[:_CRED_VALUE_HEAD]}…{v[-_CRED_VALUE_TAIL:]}"
 
 
-def _desensitize_url(url: str) -> str:
-    """URL query 串里的**值**脱敏（access_token/sid 等常挂 query）：保留 base + 参数名，截断参数值。
+def _is_auth_secret_key(low_key: str) -> bool:
+    if not low_key or low_key in _RESOURCE_ATTRIBUTION_KEYS:
+        return False
+    return low_key in _AUTH_SECRET_KEYS or low_key.endswith(_AUTH_SECRET_SUFFIXES)
 
-    无 query → 原样返回（host/path 完整，供 _host_of_url / _endpoints_from_plaintext 抽端点）。绝不抛。
-    ★与 header 脱敏同口径：query 里的 token 也是明文凭据，绝不落全文进报告。
-    """
+
+def _is_otp_kv(low_key: str, raw_val: str) -> bool:
+    v = raw_val.strip()
+    if not _OTP_DIGITS_RE.fullmatch(v):
+        return False
+    if low_key in _RESOURCE_ATTRIBUTION_KEYS or low_key in _BENIGN_NUMERIC_KEYS:
+        return False
+    if any(tok in low_key for tok in ("otp", "sms_code", "smscode", "verify", "vcode", "passcode", "pin")):
+        return True
+    return 0 < len(low_key) <= 12
+
+
+def _mask_jwts(text: str) -> str:
+    if "eyJ" not in text:
+        return text
+    return _JWT_RE.sub(_REDACTED_MARKER, text)
+
+
+def _clean_netloc(parts: Any) -> str:
+    host = parts.hostname or ""
+    if not host:
+        return str(parts.netloc or "").rsplit("@", 1)[-1]
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        return str(parts.netloc or "").rsplit("@", 1)[-1]
+    return f"{host}:{port}" if port is not None else host
+
+
+_URL_NEST_MAX = 4
+
+
+def _strip_fallback_url(url: str) -> str:
+    base = _MATRIX_SESSION_RE.sub("", url.split("#", 1)[0].split("?", 1)[0])
+    base = _FALLBACK_USERINFO_RE.sub(r"\1", base)
+    return _mask_jwts(base)
+
+
+def _scrub_inline_text(text: str, _depth: int = 0) -> str:
+    cleaned = text
+    if "://" in cleaned:
+        if _depth >= _URL_NEST_MAX:
+            cleaned = _EMBEDDED_URL_RE.sub(lambda m: _strip_fallback_url(m.group(0)), cleaned)
+        else:
+            cleaned = _EMBEDDED_URL_RE.sub(lambda m: _desensitize_url(m.group(0), _depth + 1), cleaned)
+    cleaned = _MATRIX_SESSION_RE.sub("", cleaned)
+    return _mask_jwts(_mask_phone_numbers(cleaned))
+
+
+def _desensitize_url(url: str, _depth: int = 0) -> str:
+    """URL 脱敏：剥离 user:pass@、#fragment 与 ;jsessionid=，白名单归属键保留原值，鉴权键/JWT/OTP 全掩码。"""
     if not isinstance(url, str):
         return ""
-    base, sep, query = url.partition("?")
-    if not sep:
-        return url
-    masked = []
-    for pair in query.split("&"):
-        k, eq, v = pair.partition("=")
-        masked.append(f"{k}{eq}{_truncate_secret(v)}" if (eq and v) else pair)
-    return f"{base}?{'&'.join(masked)}"
+    if _depth >= _URL_NEST_MAX:
+        return _mask_phone_numbers(_strip_fallback_url(url))
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return _strip_fallback_url(url)
+    netloc = _clean_netloc(parts) if parts.netloc else ""
+    path = _mask_jwts(_MATRIX_SESSION_RE.sub("", parts.path))
+    query = parts.query
+    if query:
+        masked: list[str] = []
+        for pair in query.split("&"):
+            k, eq, v = pair.partition("=")
+            if not eq or not v:
+                if _JWT_RE.search(unquote_plus(pair)) is not None:
+                    masked.append(_REDACTED_MARKER)
+                else:
+                    masked.append(_mask_jwts(_mask_phone_numbers(pair)))
+                continue
+            low_k = unquote_plus(k).strip().lower()
+            clean_k = _REDACTED_MARKER if _JWT_RE.search(unquote_plus(k)) is not None else _mask_jwts(k)
+            decoded_v = unquote_plus(v)
+            if low_k in _RESOURCE_ATTRIBUTION_KEYS and _JWT_RE.search(decoded_v) is None and "://" not in decoded_v:
+                masked.append(f"{clean_k}={v}")
+            elif (
+                _is_auth_secret_key(low_k)
+                or _JWT_RE.search(decoded_v) is not None
+                or _is_otp_kv(low_k, decoded_v)
+            ):
+                masked.append(f"{clean_k}={_REDACTED_MARKER}")
+            else:
+                cleaned_v = _scrub_inline_text(decoded_v, _depth) if "://" in decoded_v else _mask_jwts(_mask_phone_numbers(v))
+                if _looks_like_credential(decoded_v):
+                    cleaned_v = _REDACTED_MARKER
+                masked.append(f"{clean_k}={cleaned_v}")
+        query = "&".join(masked)
+    rendered = urlunsplit((parts.scheme, netloc, path, query, ""))
+    if not parts.netloc:
+        rendered = _FALLBACK_USERINFO_RE.sub(r"\1", rendered)
+    return rendered
 
 
 def _desensitize_header(name: str, value: str) -> str:
-    """header 值脱敏：高敏头（Authorization/Cookie/token 类）整值截断；其余仅手机号打码。
-
-    Authorization 形如 ``Bearer <token>``：保留方案前缀（Bearer/Basic）+ token 前后几位。
-    """
+    """header 值脱敏：白名单资源归属键保留原值；鉴权/会话头全掩码；其余复用 URL 脱敏并抹 JWT/手机号。"""
     if not isinstance(value, str):
         return ""
     low = name.strip().lower()
-    if low in _SENSITIVE_HEADER_KEYS:
-        parts = value.split(" ", 1)
-        if len(parts) == 2 and parts[0].lower() in ("bearer", "basic", "token", "jwt"):
-            return f"{parts[0]} {_truncate_secret(parts[1])}"
-        return _truncate_secret(value)
-    return _mask_phone_numbers(value)[:512]
+    if low in _RESOURCE_ATTRIBUTION_KEYS and _JWT_RE.search(value) is None and "://" not in value:
+        return value
+    if low in _SENSITIVE_HEADER_KEYS or _is_auth_secret_key(low):
+        if low in ("authorization", "proxy-authorization"):
+            parts = value.split(" ", 1)
+            if len(parts) == 2 and parts[0].lower() in ("bearer", "basic", "token", "jwt"):
+                return f"{parts[0]} {_REDACTED_MARKER}"
+        return _REDACTED_MARKER
+    if _is_otp_kv(low, value):
+        return _REDACTED_MARKER
+    return _scrub_inline_text(value)[:512]
+
+
+_BODY_JSON_MAX_DEPTH = 64
+
+
+def _desensitize_json_node(root: Any) -> Any:
+    """Bounded JSON body scrubber preserving allowlisted scalar attribution keys."""
+    if isinstance(root, str):
+        return _scrub_inline_text(root)
+    if not isinstance(root, (dict, list)):
+        return root
+
+    def _clone(node: Any, depth: int) -> Any:
+        if depth >= _BODY_JSON_MAX_DEPTH:
+            return _REDACTED_MARKER
+        if isinstance(node, dict):
+            out: dict[Any, Any] = {}
+            for k, v in node.items():
+                key_s = str(k)
+                clean_k: Any = _mask_jwts(key_s) if isinstance(k, str) else k
+                low_k = key_s.strip().lower()
+                if low_k in _RESOURCE_ATTRIBUTION_KEYS:
+                    if isinstance(v, (dict, list)):
+                        out[clean_k] = _clone(v, depth + 1)
+                    elif isinstance(v, str) and "://" in v:
+                        out[clean_k] = _scrub_inline_text(v)
+                    elif isinstance(v, str) and _JWT_RE.search(v) is not None:
+                        out[clean_k] = _mask_jwts(v)
+                    else:
+                        out[clean_k] = v
+                elif _is_auth_secret_key(low_k) and v not in (None, "", [], {}):
+                    out[clean_k] = _REDACTED_MARKER
+                elif isinstance(v, str) and _is_otp_kv(low_k, v):
+                    out[clean_k] = _REDACTED_MARKER
+                elif type(v) is int:
+                    num_s = str(v)
+                    if _is_otp_kv(low_k, num_s):
+                        out[clean_k] = _REDACTED_MARKER
+                    elif _PHONE_RE.fullmatch(num_s) is not None:
+                        out[clean_k] = _mask_phone_numbers(num_s)
+                    else:
+                        out[clean_k] = v
+                elif isinstance(v, str):
+                    out[clean_k] = _scrub_inline_text(v)
+                elif isinstance(v, (dict, list)):
+                    out[clean_k] = _clone(v, depth + 1)
+                else:
+                    out[clean_k] = v
+            return out
+        if isinstance(node, list):
+            return [_clone(item, depth + 1) for item in node]
+        if isinstance(node, str):
+            return _scrub_inline_text(node)
+        return node
+
+    return _clone(root, 0)
+
+
+def _desensitize_body(body: str) -> str:
+    """对 HTTP 请求体执行白名单保留 + 鉴权键/JWT/OTP 全掩码 + 手机号打码。绝不抛。"""
+    if not body:
+        return ""
+    stripped = body.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(body)
+        except (ValueError, TypeError, RecursionError):
+            logger.debug("[credential] JSON 请求体解析失败或被截断，整段脱敏")
+            return _REDACTED_MARKER
+        try:
+            return json.dumps(_desensitize_json_node(parsed), ensure_ascii=False, separators=(",", ":"))
+        except (ValueError, TypeError):
+            logger.debug("[credential] JSON 请求体序列化失败，整段脱敏")
+            return _REDACTED_MARKER
+    if "=" in body and not stripped.startswith("<"):
+        if "\n" in body or "\r" in body:
+            logger.debug("[credential] 含换行表单请求体无法安全解析，整段脱敏")
+            return _REDACTED_MARKER
+        pairs: list[str] = []
+        for part in body.split("&"):
+            k, eq, v = part.partition("=")
+            if not eq or not v:
+                if _JWT_RE.search(unquote_plus(part)) is not None:
+                    pairs.append(_REDACTED_MARKER)
+                else:
+                    pairs.append(_mask_jwts(_mask_phone_numbers(part)))
+                continue
+            low_k = unquote_plus(k).strip().lower()
+            clean_k = _REDACTED_MARKER if _JWT_RE.search(unquote_plus(k)) is not None else _mask_jwts(k)
+            decoded_v = unquote_plus(v)
+            if low_k in _RESOURCE_ATTRIBUTION_KEYS and _JWT_RE.search(decoded_v) is None and "://" not in decoded_v:
+                pairs.append(f"{clean_k}={v}")
+            elif (
+                _is_auth_secret_key(low_k)
+                or _JWT_RE.search(decoded_v) is not None
+                or _is_otp_kv(low_k, decoded_v)
+            ):
+                pairs.append(f"{clean_k}={_REDACTED_MARKER}")
+            else:
+                cleaned_v = _scrub_inline_text(decoded_v) if "://" in decoded_v else _mask_jwts(_mask_phone_numbers(v))
+                pairs.append(f"{clean_k}={cleaned_v}")
+        return "&".join(pairs)
+    return _scrub_inline_text(body)
 
 
 def normalize_credential_event(payload: Any) -> dict[str, Any] | None:
@@ -631,10 +973,11 @@ def _normalize_okhttp_credential(payload: dict[str, Any], source: str = "okhttp"
     if isinstance(headers_raw, dict):
         for k, v in headers_raw.items():
             key = str(k)
-            headers[key] = _desensitize_header(key, str(v) if v is not None else "")
+            clean_key = _mask_jwts(key)
+            headers[clean_key] = _desensitize_header(key, str(v) if v is not None else "")
 
-    body_raw = _as_clean_str(payload.get("body"), 8192)
-    body = _mask_phone_numbers(body_raw) if body_raw else ""
+    body_raw = _as_clean_str(payload.get("body"), _MAX_FIELD_CHARS)
+    body = _desensitize_body(body_raw) if body_raw else ""
 
     result = {
         "source": source,
@@ -676,18 +1019,32 @@ def _gate_and_mask_value(name: str, value: str) -> str:
     v = value.strip()
     if not v:
         return ""
-    # 状态量（登录态）：短布尔/数字直接留（是状态、非高敏个人信息）。
-    low_name = name.lower()
-    if any(tok in low_name for tok in ("login", "status", "is_login", "logined")):
+    low_name = name.strip().lower()
+    # 显式资源归属键白名单：本地完整保留原值（不截断；若值本身为 JWT 仍脱敏）。
+    if low_name in _RESOURCE_ATTRIBUTION_KEYS:
+        if "://" in v:
+            return _scrub_inline_text(v)
+        if _JWT_RE.search(v) is not None:
+            return _mask_jwts(v)
+        return v
+    # JWT、OTP 与显式鉴权/口令键判定必须先于登录态分支，防止 login_token=1234 绕过。
+    if _JWT_RE.search(v) is not None or _is_otp_kv(low_name, v) or low_name in _ALWAYS_MASK_AUTH_KEYS:
+        return _REDACTED_MARKER
+    if _is_auth_secret_key(low_name):
+        if _looks_like_credential(v):
+            return _REDACTED_MARKER
+        return "<非凭据形态>"
+    # 状态量（登录态）：仅限明确状态键的短布尔/数字（非高敏个人信息）。
+    if low_name in ("login_status", "is_login", "islogin", "logined", "status") or low_name.endswith("_status"):
         if v.lower() in ("0", "1", "true", "false", "yes", "no") or (v.isdigit() and len(v) <= 4):
             return v
     # 手机号/账号：打码后截断。
     masked = _mask_phone_numbers(v)
     if masked != v:
         return masked[:_CRED_VALUE_MAX]
-    # token/secret 类：形态闸过占位。
+    # token/secret 类：形态闸过占位，真凭据全掩码不留首尾。
     if _looks_like_credential(v):
-        return _truncate_secret(v)
+        return _REDACTED_MARKER
     # 不像凭据（占位/SDK 常量名 deviceToken 等）→ 占位标记，不回传非凭据明文。
     return "<非凭据形态>"
 

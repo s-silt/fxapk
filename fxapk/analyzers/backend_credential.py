@@ -63,7 +63,6 @@ from fxapk.analyzers._common import (
     collect_dex_strings,
     is_text_resource,
     str_or_empty,
-    truncate,
 )
 from fxapk.core.arsc_strings import extract_resource_strings, is_binary_axml
 from fxapk.core.axml_stream import AxmlStreamError, BytesSliceStream, parse_axml_to_etree
@@ -1328,9 +1327,12 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
 
     @staticmethod
     def _cloud_source_refs(value: str, occurrences: list[tuple[str, str, int]]) -> list[Evidence]:
-        """每条保留引用一条证据：(source, location, 同位置序号)，与原值无关、排序确定。"""
-        snippet = truncate(value, 120)
-        return [Evidence(source=s, location=loc, snippet=f"{snippet} #{n}") for s, loc, n in sorted(occurrences)]
+        """每条保留引用一条证据：(source, location, 同位置序号)，snippet 固定脱敏不留原值。"""
+        del value
+        return [
+            Evidence(source=s, location=loc, snippet=f"{_REDACTED_MARKER} #{n}")
+            for s, loc, n in sorted(occurrences)
+        ]
 
     @staticmethod
     def _extract_value(p: _Pattern, m: re.Match[str]) -> str:
@@ -1557,7 +1559,7 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
         confidence: Confidence = Confidence.HIGH,
         source_refs: list[Evidence] | None = None,
     ) -> Lead:
-        refs = source_refs or [Evidence(source=source, location=location, snippet=truncate(value, 120))]
+        refs = source_refs or [Evidence(source=source, location=location, snippet=_REDACTED_MARKER)]
         return Lead(
             category=LeadCategory.BACKEND_CREDENTIAL,
             value=value,
