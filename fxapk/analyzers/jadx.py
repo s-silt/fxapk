@@ -94,6 +94,8 @@ _TIMEOUT_MAX = 1200.0
 _MAX_JAVA_FILES = 12000
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 _SNIPPET_MAX = 200
+_MAX_STAGED_APK_BYTES = 512 * 1024 * 1024
+_STAGE_CHUNK_BYTES = 64 * 1024
 
 # 裸域名安全 TLD 白名单：单一真源在 core.tld_policy（BARE_STRICT_TLDS，顶部 import 别名），
 # 与 js_bundle / endpoints 同口径。URL 派生 host 走宽集 url_host_tld_ok，两档不许交叉。
@@ -319,6 +321,141 @@ def _append_index_reason(index_receipt: dict, code: str) -> None:
         logger.warning("[jadx-index] 非法 reason code 已折叠：%r", code)
         reasons.add(_INDEX_REASON_INVALID_CACHE_STATE)
     index_receipt["reason_codes"] = sorted(reasons)
+
+
+class _StageInputError(RuntimeError):
+    """输入文件安全暂存失败（软链、非常规文件或超出有界体积上限）。"""
+
+
+def _is_link_or_reparse(info: os.stat_result) -> bool:
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse_attr)
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _is_readonly_file(info: os.stat_result) -> bool:
+    readonly_attr = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0)
+    return bool(getattr(info, "st_file_attributes", 0) & readonly_attr) or not (info.st_mode & stat.S_IWRITE)
+
+
+def _stage_jadx_input(src: str, dst: Path, *, max_bytes: int, remaining_budget: int) -> int:
+    """将单个输入以只读语义暂存到固定安全路径；硬链接不改动源文件权限位。"""
+    try:
+        info = os.lstat(src)
+    except FileNotFoundError as exc:
+        logger.warning("[jadx] 输入文件不存在，拒绝暂存：%s", os.path.basename(src))
+        raise _StageInputError("input file missing") from exc
+    except OSError as exc:
+        raise _StageInputError(f"stat failed: {type(exc).__name__}") from exc
+    if _is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
+        raise _StageInputError("unsafe input file type")
+    limit = min(max_bytes, remaining_budget)
+    if limit < 0 or info.st_size > limit:
+        raise _StageInputError("input exceeds staging size limit")
+    if _is_readonly_file(info):
+        logger.debug("[jadx] 源文件为只读属性，改为有界流式复制以保障清理：%s", dst.name)
+    else:
+        try:
+            os.link(src, dst)
+            return info.st_size
+        except FileExistsError as exc:
+            raise _StageInputError("staged destination already exists") from exc
+        except OSError as exc:
+            logger.debug("[jadx] 硬链接不可用（%s），回退至有界流式复制：%s", type(exc).__name__, dst.name)
+    written = 0
+    try:
+        with open(src, "rb") as reader, open(dst, "xb") as writer:
+            while True:
+                chunk = reader.read(_STAGE_CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > limit:
+                    raise _StageInputError("input exceeds staging size limit during copy")
+                writer.write(chunk)
+        try:
+            os.chmod(dst, 0o444)
+        except OSError as exc:
+            logger.warning("[jadx] 设置暂存副本只读权限失败（%s）：%s", type(exc).__name__, dst.name)
+    except Exception:
+        if os.path.lexists(dst):
+            try:
+                os.chmod(dst, 0o600)
+                os.unlink(dst)
+            except OSError as cleanup_exc:
+                logger.warning("[jadx] 清理失败暂存副本异常（%s）：%s", type(cleanup_exc).__name__, dst.name)
+        raise
+    return written
+
+
+def _stage_jadx_inputs(
+    inputs_dir: Path,
+    apk_path: str,
+    dex_inputs: Sequence[str],
+) -> tuple[str, list[str]]:
+    """将 APK 与额外 DEX 暂存为 inputs/input.apk 与 inputs/extra_NNN.dex。"""
+    remaining = _MAX_MATERIALIZE_TOTAL_BYTES
+    staged_apk = inputs_dir / "input.apk"
+    used = _stage_jadx_input(
+        apk_path, staged_apk, max_bytes=_MAX_STAGED_APK_BYTES, remaining_budget=remaining
+    )
+    remaining -= used
+    staged_dex: list[str] = []
+    for idx, dex_path in enumerate(dex_inputs):
+        dst = inputs_dir / f"extra_{idx:03d}.dex"
+        used = _stage_jadx_input(
+            dex_path, dst, max_bytes=_MAX_MATERIALIZE_DEX_BYTES, remaining_budget=remaining
+        )
+        remaining -= used
+        staged_dex.append(str(dst))
+    return str(staged_apk), staged_dex
+
+
+def _resolve_jadx_command(jadx_cmd: Sequence[str], extra_env: dict[str, str]) -> list[str]:
+    """Windows 下若 jadx 入口旁存在 jadx JAR 与 Java，直调 java 绕开 cmd.exe。"""
+    if not _is_windows() or len(jadx_cmd) != 1:
+        return list(jadx_cmd)
+    entry = jadx_cmd[0]
+    bat_path = Path(entry)
+    if bat_path.stem.lower() in {"java", "javaw"} or (
+        bat_path.suffix and bat_path.suffix.lower() not in {".bat", ".cmd", ".exe"}
+    ):
+        return list(jadx_cmd)
+    classpath: str | None = None
+    for lib_dir in (bat_path.parent / "lib", bat_path.parent.parent / "lib"):
+        if lib_dir.is_dir() and any(lib_dir.glob("jadx-cli-*.jar")):
+            jars = sorted(str(p) for p in lib_dir.glob("*.jar") if p.is_file())
+            if jars:
+                classpath = ";".join(jars)
+                break
+    if classpath is None:
+        for all_jar in (
+            bat_path.parent / "jadx-all.jar",
+            bat_path.parent.parent / "jadx-all.jar",
+            bat_path.parent / "lib" / "jadx-all.jar",
+            bat_path.parent.parent / "lib" / "jadx-all.jar",
+        ):
+            if all_jar.is_file():
+                classpath = str(all_jar)
+                break
+    if not classpath:
+        return list(jadx_cmd)
+    java_exe: str | None = None
+    java_home = extra_env.get("JAVA_HOME") or os.environ.get("JAVA_HOME")
+    if java_home:
+        candidate = Path(java_home) / "bin" / "java.exe"
+        if candidate.is_file():
+            java_exe = str(candidate)
+    if not java_exe:
+        found = tools.safe_which("java")
+        if found and Path(found).suffix.lower() == ".exe":
+            java_exe = found
+    if not java_exe:
+        return list(jadx_cmd)
+    return [java_exe, "-cp", classpath, "jadx.cli.JadxCLI"]
 
 
 def _resolved_jadx_env(extra_env: dict[str, str]) -> dict[str, str] | None:
@@ -820,9 +957,12 @@ class JadxAnalyzer(BaseAnalyzer):
         # 反编译，否则只反编译出壳桩（jadx_java_files 停在个位数）、真实代码仅以字符串池可见。
         # 存在性过滤：路径来自 ctx（多经 cli/unpack 预校验），但防御性剔除已不存在的条目，
         # 免得单个坏路径让 jadx 整体非零退出。
-        extra_dex_paths = [
-            p for p in (getattr(ctx, "extra_dex_paths", None) or []) if p and os.path.isfile(p)
-        ]
+        extra_dex_paths: list[str] = []
+        for raw_dex in getattr(ctx, "extra_dex_paths", None) or []:
+            if raw_dex and os.path.isfile(raw_dex):
+                extra_dex_paths.append(raw_dex)
+            elif raw_dex:
+                logger.warning("[jadx] 跳过不存在的额外 DEX：%s", os.path.basename(str(raw_dex)))
 
         tmp = tempfile.mkdtemp(prefix="fxapk_jadx_")
         tmp_dirs = [tmp]  # 本次 analyze 创建过的全部输出目录（finally 逐个受检清理）
@@ -893,7 +1033,13 @@ class JadxAnalyzer(BaseAnalyzer):
             #   还差）。此时剔除 checksum 不符的 DEX 重跑一次，把好 DEX 的产出救回来。
             #   不做前置过滤的原因见 _dex_checksum_ok：checksum 过期但结构完好的 dump
             #   jadx 能正常反编译，先整体跑保住它们的信息，只在证实被拖垮后才降级。
-            if outcome.n_files == 0 and status != "ok" and extra_dex_paths:
+            if (
+                outcome.n_files == 0
+                and status != "ok"
+                and run1.process is not None
+                and run1.process.ownership_complete
+                and extra_dex_paths
+            ):
                 bad = [p for p in extra_dex_paths if not _dex_checksum_ok(p)]
                 if bad:
                     good = [p for p in extra_dex_paths if p not in bad]
@@ -1197,18 +1343,51 @@ class JadxAnalyzer(BaseAnalyzer):
             logger.warning("[jadx] 无可用 jadx（PATH 与插件包 jadx-addon 均无），跳过反编译")
             return _JadxRun(status="failed", options_digest=digest, process=None)
         jadx_cmd, extra_env = effective_resolved
+        inputs_dir = Path(out_dir) / "inputs"
+        created_inputs = False
+        try:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            if os.path.lexists(inputs_dir):
+                prev_info = os.lstat(inputs_dir)
+                if _is_link_or_reparse(prev_info) or not stat.S_ISDIR(prev_info.st_mode):
+                    raise _StageInputError("unsafe pre-existing inputs path")
+                else:
+                    prev_cleanup = _remove_tree_checked(str(inputs_dir))
+                    if not prev_cleanup.get("complete") or os.path.lexists(inputs_dir):
+                        raise _StageInputError("stale inputs directory cleanup failed")
+            inputs_dir.mkdir(exist_ok=False)
+            created_inputs = True
+            staged_apk, staged_dex = _stage_jadx_inputs(inputs_dir, apk_path, dex_inputs)
+        except (OSError, _StageInputError) as exc:
+            reason = str(exc) if isinstance(exc, _StageInputError) else type(exc).__name__
+            logger.warning("[jadx] 输入安全暂存失败（%s），中止本次反编译", reason)
+            if created_inputs and os.path.lexists(inputs_dir):
+                _remove_tree_checked(str(inputs_dir))
+            return _JadxRun(status="failed", options_digest=digest, process=None)
+        launch_cmd = _resolve_jadx_command(jadx_cmd, extra_env)
         # Concurrent JADX passes can emit different try/finally bodies for the
         # same DEX. Keep evidence source bytes reproducible across worker lanes.
-        cmd = [*jadx_cmd, "--no-res", "--threads-count", "1"]
-        if dex_inputs:
+        cmd = [*launch_cmd, "--no-res", "--threads-count", "1"]
+        if staged_dex:
             # dump DEX 常从进程内存抓取，checksum/signature 与磁盘态不一致，jadx 默认
             # verify-checksum=yes 会拒载它们。关掉校验让脱壳 DEX 也能反编译（正规 APK 无副作用）。
             cmd.append("-Pdex-input.verify-checksum=no")
-        cmd += ["-d", out_dir, apk_path, *dex_inputs]
+        cmd += ["-d", out_dir, staged_apk, *staged_dex]
         # 插件包自带 JRE 时把 JAVA_HOME 注入子进程环境（在系统环境基础上覆盖）。
         env = _resolved_jadx_env(extra_env)
-        logger.info("[jadx] 执行（超时 %ss，额外 DEX %d 个）：%s", timeout, len(dex_inputs), " ".join(cmd))
-        owned = proctree.run_owned(cmd, timeout=timeout, env=env)
+        launch_mode = "java-direct" if launch_cmd != list(jadx_cmd) else "jadx-cli"
+        logger.info(
+            "[jadx] 执行（模式=%s，超时 %ss，输入数 %d，额外 DEX %d 个）",
+            launch_mode,
+            timeout,
+            1 + len(staged_dex),
+            len(staged_dex),
+        )
+        try:
+            owned = proctree.run_owned(cmd, timeout=timeout, env=env)
+        finally:
+            if os.path.lexists(inputs_dir):
+                _remove_tree_checked(str(inputs_dir))
         if not owned.ownership_complete:
             # fail closed：没拿到进程树所有权（Job assign/spawn 失败）就没放行 jadx，
             # 按 failed 定性；具体原因在 owned.reason_codes 里随 receipt 留痕。

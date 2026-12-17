@@ -329,7 +329,7 @@ def test_analyzer_passes_specific_upstream_coverage_reasons(tmp_path, monkeypatc
     def run(cmd, *, timeout, env=None, **limits):
         if '--version' in cmd:
             return wiring._owned(0, stdout='1.5.2\n')
-        if exclude and any(str(arg).endswith('dump0.dex') for arg in cmd):
+        if exclude and any(str(arg).endswith('extra_000.dex') for arg in cmd):
             return wiring._owned(1)
         output = Path(cmd[cmd.index('-d') + 1]) / 'sources' / 'C.java'
         output.parent.mkdir(parents=True, exist_ok=True)
