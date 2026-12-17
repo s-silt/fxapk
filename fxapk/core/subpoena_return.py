@@ -2507,7 +2507,11 @@ def _upsert_subpoena_lead(
 
 
 def _refresh_endpoint_attribution(ep: dict[str, Any]) -> None:
-    from fxapk.core.attribution import build_endpoint_attribution, resolve_service_operator
+    from fxapk.core.attribution import (
+        build_endpoint_attribution,
+        is_edge_layer,
+        resolve_service_operator,
+    )
 
     kind = str(ep.get("kind") or "").strip().lower()
     value = _nonempty_str(ep.get("value"))
@@ -2518,11 +2522,22 @@ def _refresh_endpoint_attribution(ep: dict[str, Any]) -> None:
     if isinstance(existing, dict):
         op = resolve_service_operator(enr, host=value if kind in {"domain", "url"} else "")
         existing["service_operator"] = copy.deepcopy(op)
+        resolved_all = enr.get("resolved_ip_enrichment")
+        resolved_map = resolved_all if isinstance(resolved_all, dict) else {}
         raw_ips = existing.get("ips")
         if isinstance(raw_ips, list):
             for layer in raw_ips:
-                if isinstance(layer, dict):
+                if not isinstance(layer, dict):
+                    continue
+                if kind == "ip" or not is_edge_layer(layer.get("edge_provider")):
                     layer["service_operator"] = copy.deepcopy(op)
+                    continue
+                ip_key = layer.get("ip")
+                ip_enr = resolved_map.get(ip_key) if isinstance(ip_key, str) else None
+                layer["service_operator"] = resolve_service_operator(
+                    ip_enr if isinstance(ip_enr, dict) else {},
+                    host="",
+                )
         return
     rebuilt = build_endpoint_attribution(kind, value, enr)
     if rebuilt is not None:

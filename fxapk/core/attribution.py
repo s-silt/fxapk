@@ -45,6 +45,17 @@ CONF_MEDIUM = "medium"
 CONF_LOW = "low"
 CONF_UNKNOWN = "unknown"
 
+
+def is_edge_layer(edge: Mapping[str, Any] | None) -> bool:
+    """判断 per-IP 的 ``edge_provider`` 层是否属于 CDN/边缘/防红聚簇层（勿用 ``not edge``）。"""
+    if not isinstance(edge, Mapping):
+        return False
+    return (
+        bool(edge.get("name"))
+        or edge.get("tier") == "clustered"
+        or edge.get("inherited_from_domain") is True
+    )
+
 _CLOUDFRONT_REQUEST_FIELDS: tuple[str, ...] = (
     "AWS account/customer identity and payment records",
     "CloudFront Distribution ID and configuration",
@@ -737,10 +748,73 @@ def validate_verified_service_operator(evidence: object) -> dict[str, Any] | Non
     return None
 
 
+_CERT_DN_ALIASES: dict[str, str] = {
+    "cn": "common_name",
+    "commonname": "common_name",
+    "common_name": "common_name",
+    "o": "organization",
+    "org": "organization",
+    "organization": "organization",
+    "organization_name": "organization",
+    "organizationname": "organization",
+    "ou": "organizational_unit",
+    "organizationalunitname": "organizational_unit",
+    "organizational_unit": "organizational_unit",
+    "l": "locality",
+    "locality": "locality",
+    "locality_name": "locality",
+    "localityname": "locality",
+    "st": "state",
+    "s": "state",
+    "state": "state",
+    "province": "state",
+    "state_or_province": "state",
+    "state_or_province_name": "state",
+    "stateorprovincename": "state",
+    "c": "country",
+    "country": "country",
+    "country_name": "country",
+    "countryname": "country",
+    "e": "email_address",
+    "email": "email_address",
+    "emailaddress": "email_address",
+    "email_address": "email_address",
+    "serialnumber": "serial_number",
+    "serial_number": "serial_number",
+    "street": "street_address",
+    "streetaddress": "street_address",
+    "street_address": "street_address",
+    "dc": "domain_component",
+    "domaincomponent": "domain_component",
+    "domain_component": "domain_component",
+    "uid": "user_id",
+    "userid": "user_id",
+    "user_id": "user_id",
+}
+
+
+def _normalize_cert_dn(dn: Mapping[str, Any]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for raw_k, raw_v in dn.items():
+        if not isinstance(raw_k, str) or raw_v is None:
+            continue
+        k = _CERT_DN_ALIASES.get(raw_k.strip().lower(), raw_k.strip().lower())
+        v = " ".join(str(raw_v).split()).casefold()
+        if v:
+            normalized[k] = v
+    return normalized
+
+
+def _is_self_signed_dn(subject: Mapping[str, Any], issuer: Mapping[str, Any]) -> bool:
+    norm_sub = _normalize_cert_dn(subject)
+    norm_iss = _normalize_cert_dn(issuer)
+    return bool(norm_sub) and norm_sub == norm_iss
+
+
 def _iter_tls_cert_records(enrichment: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     records: list[Mapping[str, Any]] = []
-    tls_block = enrichment.get("tls")
-    if isinstance(tls_block, Mapping):
+    tls_block = provider_payload_if_hit(enrichment, "tls")
+    if isinstance(tls_block, Mapping) and tls_block:
         records.append(tls_block)
     active_obs = enrichment.get("active_observation")
     if isinstance(active_obs, list):
@@ -811,6 +885,8 @@ def _extract_ov_ev_cert_operator(
         if not isinstance(subject, Mapping):
             continue
         issuer_map: Mapping[str, Any] = issuer if isinstance(issuer, Mapping) else {}
+        if _is_self_signed_dn(subject, issuer_map):
+            continue
         sans = [str(s).strip().lower().rstrip(".") for s in raw_sans] if isinstance(raw_sans, (list, tuple)) else []
         policy_oids = {str(o).strip() for o in raw_oids if isinstance(o, str) and o.strip()} if isinstance(raw_oids, (list, tuple, set)) else set()
 
@@ -1061,6 +1137,18 @@ def _licensed_attribution_enrichment(enrichment: dict[str, Any]) -> dict[str, An
             licensed[provider] = payload
         else:
             licensed.pop(provider, None)
+    # ``tls`` carries either active enrichment tracked under source_status["tls"]
+    # or passive PCAP fingerprints (spki_sha256/ja4s) without a source_status["tls"]
+    # entry.  Strip it whenever source_status explicitly rejects "tls" or is malformed,
+    # while service_operator callers still gate strictly on provider_payload_if_hit.
+    if "source_status" in enrichment:
+        raw_status = enrichment.get("source_status")
+        if not isinstance(raw_status, Mapping) or "tls" in raw_status:
+            tls_payload = provider_payload_if_hit(enrichment, "tls")
+            if tls_payload:
+                licensed["tls"] = tls_payload
+            else:
+                licensed.pop("tls", None)
     licensed.pop("source_status", None)
     return licensed
 
@@ -1085,7 +1173,11 @@ def _online_as_org(enrichment: dict[str, Any]) -> str | None:
 
 
 def attribution_from_enrichment(
-    enrichment: dict[str, Any], ip: str = "", *, host: str = ""
+    enrichment: dict[str, Any],
+    ip: str = "",
+    *,
+    host: str = "",
+    _service_operator: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """把端点既有扁平 ``enrichment``（asn/dns/ip_rdap 等子键）映射到五层归因。无可用 IP 归属信号 → None。绝不抛。
 
@@ -1098,14 +1190,18 @@ def attribution_from_enrichment(
     """
     if not isinstance(enrichment, dict):
         return None
-    service_op = resolve_service_operator(enrichment, host=host)
+    service_op = (
+        dict(_service_operator)
+        if isinstance(_service_operator, Mapping)
+        else resolve_service_operator(enrichment, host=host)
+    )
     enrichment = _licensed_attribution_enrichment(enrichment)
     asn_e = provider_payload_if_hit(enrichment, "asn")
     dns_e = provider_payload_if_hit(enrichment, "dns")
     ip_rdap = provider_payload_if_hit(enrichment, "ip_rdap")
     response_headers = provider_payload_if_hit(enrichment, "response_headers")
-    tls_e = enrichment.get("tls")
-    tls_e = tls_e if isinstance(tls_e, dict) else {}
+    raw_tls = enrichment.get("tls")
+    tls_e = raw_tls if isinstance(raw_tls, dict) else {}
     # ip-api org/isp 优先；均空时回落 case-close 在线源（FOFA/Hunter/Shodan…）的 as_org 补网络运营方。
     # 提前算并纳入早期返回判据——否则只有 fofa/hunter（无 asn/dns/ip_rdap）时会在提取 as_org 前误返回 None。
     online_org = _online_as_org(enrichment)
@@ -1299,6 +1395,7 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
             h = host_by_ip.get(ip, {})
             resolved_ip = resolved_all.get(ip)
             if isinstance(resolved_ip, dict):
+                child_service_op = resolve_service_operator(resolved_ip, host="")
                 merged = _licensed_attribution_enrichment(resolved_ip)
                 # 域名级 CNAME 字段级注入：resolved 无 dns.cname 时补（含 resolved 有 dns dict 但缺 cname 的情形）。
                 merged_dns = merged.get("dns")
@@ -1316,7 +1413,9 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
                         "org": h.get("org") or h.get("isp"),
                         "country": h.get("country"),
                     }
-                att = attribution_from_enrichment(merged, ip=ip)
+                att = attribution_from_enrichment(
+                    merged, ip=ip, _service_operator=child_service_op
+                )
                 if att is not None:
                     ips.append(att)
                     continue
@@ -1348,6 +1447,8 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
 
     if domain_service_operator is not None:
         for ip_attribution in ips:
+            if is_edge_layer(ip_attribution.get("edge_provider")):
+                continue
             ip_attribution["service_operator"] = _prefer_operator(
                 ip_attribution.get("service_operator"),
                 domain_service_operator,

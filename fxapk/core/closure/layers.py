@@ -9,8 +9,10 @@ _shared（常量）→ targets（``_runtime_info``/``_parse_fofa_row`` 输入侧
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any, Mapping, Sequence
 
+from fxapk.core import infra
 from fxapk.core.models import Endpoint, EvidenceScope
 from fxapk.core.attribution import classify_network, resolve_service_operator
 from fxapk.network.categories import CAT_CDN, CAT_SECURITY_PROXY
@@ -684,6 +686,33 @@ def _active_references(layer: dict, endpoint: Endpoint) -> None:
         layer.setdefault("evidence", {})["active_evidence"] = refs
 
 
+def _canonical_ip(value: str) -> str | None:
+    text = value.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    if not text:
+        return None
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return None
+
+
+def _runtime_remote_ips(runtime: Mapping[str, object]) -> set[str]:
+    """Extract canonical IP literals from ``runtime.remote_endpoints`` via ``infra.split_hostport``."""
+    raw_remotes = runtime.get("remote_endpoints")
+    if not isinstance(raw_remotes, (list, tuple)):
+        return set()
+    ips: set[str] = set()
+    for entry in raw_remotes:
+        parsed = infra.split_hostport(entry)
+        if parsed is not None:
+            canon = _canonical_ip(parsed[0])
+            if canon is not None:
+                ips.add(canon)
+    return ips
+
+
 def assemble_target_closure(
     endpoint: Endpoint,
     *,
@@ -697,6 +726,7 @@ def assemble_target_closure(
         )
 
     runtime = _mapping(endpoint.enrichment.get("runtime"))
+    runtime_remote_ips = _runtime_remote_ips(runtime) if runtime else set()
     parent_origin_raw = _mapping(endpoint.enrichment.get("origin"))
     parent_origin_ips = parent_origin_raw.get("ips")
     parent_origin_confirmed = bool(
@@ -709,7 +739,9 @@ def assemble_target_closure(
         if not isinstance(enrichment, Mapping):
             continue
         merged = dict(enrichment)
-        if runtime:
+        merged.pop("runtime", None)
+        canon_ip = _canonical_ip(ip)
+        if runtime and canon_ip is not None and canon_ip in runtime_remote_ips:
             merged["runtime"] = runtime
         if parent_origin_confirmed and not _mapping(merged.get("origin")).get("confirmed"):
             merged["origin"] = dict(parent_origin_raw)
