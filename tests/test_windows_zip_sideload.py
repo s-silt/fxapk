@@ -811,4 +811,20 @@ def test_pr4_codex_inc_regressions(tmp_path: Path) -> None:
     finally:
         tracemalloc.stop()
     assert peak < 512 * 1024
+    # 11) Multidimensional noncontiguous memoryview does not raise NotImplementedError,
+    #     digest scrubs URLs before user-path redaction, and long space runs stay linear.
+    import time
+
+    mv2d = memoryview(bytearray(48)).cast("B", (6, 8))[slice(None, None, 2)]
+    assert mol.parse_url_shortcut(mv2d) == {}
+    dig_u = build_digest({
+        "meta": {"windows_pe": {"url_shortcuts": [{"URL": "https://portal.synthetic.test/users/a?sig=prefix:private"}]}},
+        "endpoints": [], "leads": [], "findings": [],
+    }, redact=True)
+    red_url = dig_u["windows_pe"]["url_shortcuts"][0]["URL"]
+    assert "private" not in red_url and "prefix" not in red_url
+    t_ws = time.monotonic()
+    padded = r"C:\Users\user_a" + (" " * 4000) + "tail"
+    assert _redact_user_paths(padded) == r"C:\Users\[REDACTED]"
+    assert time.monotonic() - t_ws < 0.2
 

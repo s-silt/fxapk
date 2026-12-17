@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import codecs
 import copy
+import itertools
 import logging
 import struct
 import uuid
 import zlib
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Callable, cast
+from typing import Any, Callable
 
 from fxapk.core import cms_pkcs7
 from fxapk.core.models import CertInfo
@@ -1541,30 +1542,24 @@ def _head_bytes(data: bytes | bytearray | memoryview, limit: int) -> bytes:
     if data.ndim == 1:
         step = max(1, data.itemsize)
         return data[:(limit + step - 1) // step].tobytes()[:limit]
+    shape = data.shape
+    if not shape:
+        return b""
+    step = max(1, data.itemsize)
+    need = (limit + step - 1) // step
+    fmt = data.format
     chunks = bytearray()
-    stack: list[tuple[memoryview, int]] = [(data, 0)]
-    while stack and len(chunks) < limit:
-        cur, axis = stack.pop()
-        rem = limit - len(chunks)
-        if cur.c_contiguous:
-            chunks += cur.cast("B")[:rem]
-        elif axis >= cur.ndim - 1:
-            step = max(1, cur.itemsize)
-            sel: tuple[Any, ...] = (0,) * axis + (slice(0, (rem + step - 1) // step),)
-            chunks += cast("memoryview", cur[sel]).tobytes()[:rem]
-        else:
-            shape = cur.shape
-            if shape is None or axis >= len(shape):
-                continue
-            dim = shape[axis]
-            if dim <= 0:
-                continue
-            row_b = max(1, cur.nbytes // dim)
-            need = min(dim, (rem + row_b - 1) // row_b)
-            for idx in range(need - 1, -1, -1):
-                sel = (slice(None),) * axis + (slice(idx, idx + 1),)
-                stack.append((cast("memoryview", cur[sel]), axis + 1))
-    return bytes(chunks)
+    try:
+        for coords in itertools.islice(itertools.product(*(range(d) for d in shape)), need):
+            val: Any = data[coords]
+            if fmt == "B" and isinstance(val, int):
+                chunks.append(val)
+            else:
+                chunks += struct.pack(fmt, val)
+    except (NotImplementedError, TypeError, ValueError, struct.error, IndexError) as exc:
+        logger.debug("Noncontiguous memoryview slice fallback (%s)", type(exc).__name__)
+        return data.tobytes()[:limit] if data.nbytes <= limit else b""
+    return bytes(chunks)[:limit]
 
 
 def parse_url_shortcut(data: bytes | bytearray | memoryview) -> dict[str, str]:

@@ -67,7 +67,7 @@ _WIN_USER_PATH_PREFIX_RE = re.compile(
     r"""(?i)(?:[a-z]:[\\/]+users[\\/]+|\\\\[^\\/\s"']+\\+(?:[a-z]\$\\+)?users\\+|/(?:home|users)/)"""
 )
 _WIN_USER_TRAIL_RE = re.compile(
-    r"""[\\/\r\n"<>|;:]|'(?=$|[\s,;)\]])|\s+(?:--?|/|[a-zA-Z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)"""
+    r"""[\\/\r\n"<>|;:]|'(?=$|[\s,;)\]])|(?<!\s)\s+(?:--?|/|[a-zA-Z]:[\\/]|\\\\|[a-zA-Z][a-zA-Z0-9+.-]*://)"""
 )
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
 
@@ -83,6 +83,11 @@ def _redact_user_paths(text: str) -> str:
         start, end = match.span()
         if start < pos:
             continue
+        if text[start] == "/":
+            tok_start = max(text.rfind(ch, 0, start) for ch in " \t\r\n\"'<>()[]{}=,") + 1
+            scheme_idx = text.find("://", tok_start, start)
+            if scheme_idx != -1 and text[tok_start:scheme_idx].lower() != "file":
+                continue
         quote_before = text[start - 1] if start > 0 and text[start - 1] in {"'", '"'} else ""
         stop_m = _WIN_USER_TRAIL_RE.search(text, end)
         seg_end = stop_m.start() if stop_m is not None else len(text)
@@ -1050,7 +1055,7 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
 
     raw_package = meta.get("package_name") or report.get("package_name")
     if redact and isinstance(raw_package, str):
-        raw_package = scrub_urls(scrub_pii(_redact_user_paths(raw_package))[0])[0]
+        raw_package = _redact_user_paths(scrub_pii(scrub_urls(raw_package)[0])[0])
 
     digest: dict[str, Any] = {
         "package": raw_package,
@@ -1227,8 +1232,10 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         def _scrub_win_text(text: str, limit: int, *, scrub_user_path: bool = True) -> str:
             if not redact:
                 return text[:limit]
-            cleaned = _redact_user_paths(text) if scrub_user_path else text
-            return scrub_urls(scrub_pii(cleaned)[0])[0][:limit]
+            cleaned = scrub_pii(scrub_urls(text)[0])[0]
+            if scrub_user_path:
+                cleaned = _redact_user_paths(cleaned)
+            return cleaned[:limit]
 
         for key in (
             "kind", "primary_member", "arch", "subsystem_name", "imphash",
