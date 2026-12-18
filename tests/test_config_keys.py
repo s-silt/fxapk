@@ -1095,3 +1095,36 @@ def test_split_apk_xml_binding_scopes_to_arsc_owner_split_via_loader(
     assert "BASE_XML_REF=@xml/base_xml" in leads_no_src
     assert "split_source_unknown" in leads_no_src["BASE_XML_REF=@xml/base_xml"].notes
     assert res_no_src.meta.get("config_keys_read_failed") == 1
+
+
+def test_default_strings_xml_filters_ui_noise_and_keeps_config_keys() -> None:
+    """默认 res/values/strings.xml 须与 locale strings.xml 一样过滤普通 UI 文案，仅保留配置/凭据键。"""
+    strings = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        "<resources>\n"
+        '  <string name="app_name">测试示例应用</string>\n'
+        '  <string name="btn_confirm">确认提交</string>\n'
+        '  <string name="app_id_hint">请输入应用ID</string>\n'
+        '  <string name="UMENG_APPKEY">5f0a1b2c3d4e9999</string>\n'
+        '  <string name="aliyun_access_key_id">SYNTH_ALIYUN_AK_ID_0001</string>\n'
+        '  <string name="API_SECRET_TOKEN">s3cr3t-v4lu3-synth-987654</string>\n'
+        '  <string name="startup_api_token">s3cr3t-st4rtup-t0k3n-9911</string>\n'
+        '  <string name="startup_mch_id">1600999888</string>\n'
+        '  <string name="mch_id">1600123456</string>\n'
+        '  <string name="custom_appid">app-synth-998877</string>\n'
+        '  <string name="oss_signed_cfg">https://bucket.example.test/c.json?OSSAccessKeyId=SYNTHTESTAK0000&amp;Signature=abc</string>\n'
+        "</resources>\n"
+    )
+    ctx = FakeContext(files={"res/values/strings.xml": strings.encode("utf-8")})
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+    assert "UMENG_APPKEY=5f0a1b2c3d4e9999" in leads
+    assert "aliyun_access_key_id=SYNTH_ALIYUN_AK_ID_0001" in leads
+    assert "API_SECRET_TOKEN=s3cr3t-v4lu3-synth-987654" in leads
+    assert "startup_api_token=s3cr3t-st4rtup-t0k3n-9911" in leads
+    assert "startup_mch_id=1600999888" in leads
+    assert "mch_id=1600123456" in leads
+    assert "custom_appid=app-synth-998877" in leads
+    assert any(v.startswith("oss_signed_cfg=https://bucket.example.test/") for v in leads)
+    assert any(f.category == "secret" and "startup_api_token" in f.title for f in result.findings)
+    assert not any(v.startswith(("app_name=", "btn_confirm=", "app_id_hint=")) for v in leads)
