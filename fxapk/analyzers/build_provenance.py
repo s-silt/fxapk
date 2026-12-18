@@ -448,6 +448,12 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
     name: str = "build_provenance"
     meta_key_categories = {
         'build_provenance': 'record',
+        'build_provenance_budget_exhausted': 'coverage',
+        'build_provenance_files_truncated': 'coverage',
+        'build_provenance_items_truncated': 'coverage',
+        'build_provenance_list_failed': 'coverage',
+        'build_provenance_oversize_skipped': 'coverage',
+        'build_provenance_read_failed': 'coverage',
         'dex_strings_truncated': 'coverage',
     }
     meta_keys = frozenset(meta_key_categories)
@@ -459,14 +465,28 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         hits: dict[str, tuple[str, str, str]] = {}
         # per-root 配额跨 DEX/native 两侧共享：预算是全样本一份的，配额也该是。
         per_root: dict[str, int] = {}
+        so_stats: dict[str, int] = {}
         try:
-            self._collect_dex(ctx, hits, result, per_root)
+            self._collect_dex(ctx, hits, result, per_root, stats=so_stats)
         except Exception:
             logger.exception("[%s] DEX 侧构建路径提取失败，仅据 .so 判定", self.name)
         try:
-            self._collect_native(ctx, hits, per_root)
+            self._collect_native(ctx, hits, per_root, stats=so_stats)
         except Exception:
             logger.exception("[%s] native 侧构建路径提取失败", self.name)
+
+        if so_stats.get("list_failed"):
+            result.meta["build_provenance_list_failed"] = True
+        if so_stats.get("files_truncated"):
+            result.meta["build_provenance_files_truncated"] = so_stats["files_truncated"]
+        if so_stats.get("read_failed"):
+            result.meta["build_provenance_read_failed"] = so_stats["read_failed"]
+        if so_stats.get("oversize_skipped"):
+            result.meta["build_provenance_oversize_skipped"] = so_stats["oversize_skipped"]
+        if so_stats.get("budget_exhausted"):
+            result.meta["build_provenance_budget_exhausted"] = True
+        if so_stats.get("items_truncated"):
+            result.meta["build_provenance_items_truncated"] = so_stats["items_truncated"]
 
         classified = [(classify_path(p), src, loc) for p, src, loc in hits.values()]
         meta, self_hosted_ev = self._summarize(classified)
@@ -510,23 +530,21 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         hits: dict[str, tuple[str, str, str]],
         result: AnalyzerResult,
         per_root: dict[str, int] | None = None,
+        stats: dict[str, int] | None = None,
     ) -> None:
-        """从 DEX 字符串里捞构建路径。
-
-        ★``result`` 是为了把"扫描被截断"这个事实带回去：本分析器扫 DEX 正是为了找构建标识，
-        截断意味着可能漏掉跨案锚点——而漏掉时报告若不吭声，读的人会以为"这个样本没有自建构建
-        路径"，实际只是没扫到那一段。
-        """
+        """从 DEX 字符串里捞构建路径。"""
         _ok, strings = collect_dex_strings(
             ctx, self.name, max_strings=_MAX_DEX_STRINGS, result=result
         )
-        # 预筛含分隔符的串再拼坨：字符串池绝大多数与路径无关，先筛掉省一遍正则扫描量。
         blob = "\n".join(s for s in strings if "/" in s or "\\" in s).encode("utf-8", "replace")
         counts = per_root if per_root is not None else {}
-        # 提取时不再按剩余全局名额收紧：per-root 配额才是决定收哪些的闸，
-        # 这里给足量以免同根前 N 条把别的根挤掉。
-        for path in extract_paths(blob, limit=_MAX_PATHS):
+        extracted = extract_paths(blob, limit=_MAX_PATHS + 1)
+        if len(extracted) > _MAX_PATHS and stats is not None:
+            stats["items_truncated"] = stats.get("items_truncated", 0) + 1
+        for path in extracted[:_MAX_PATHS]:
             if len(hits) >= _MAX_PATHS:
+                if stats is not None:
+                    stats["items_truncated"] = stats.get("items_truncated", 0) + 1
                 break
             self._accept(hits, counts, path, "dex", "dex-strings")
 
@@ -535,30 +553,38 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         ctx: "AnalysisContext",
         hits: dict[str, tuple[str, str, str]],
         per_root: dict[str, int] | None = None,
+        stats: dict[str, int] | None = None,
     ) -> None:
-        """全量（非采样）扫 App 自有 .so：__FILE__ 串散布于 .rodata 各处，三窗采样会漏。
-
-        有界：单库 ``_MAX_LIB_BYTES``（读前先查 zip 声明大小拦截炸弹）、累计
-        ``_MAX_TOTAL_LIB_BYTES``、库数 ``_MAX_LIBS``、路径总数 ``_MAX_PATHS``。绝不抛。
-        """
+        """全量（非采样）扫 App 自有 .so，记录覆盖缺口计数。"""
         counts = per_root if per_root is not None else {}
+        so_list = app_so_paths(ctx, self.name, max_libs=_MAX_LIBS, stats=stats)
         if len(hits) >= _MAX_PATHS:
+            if so_list and stats is not None:
+                stats["files_truncated"] = stats.get("files_truncated", 0) + len(so_list)
             return
+        so_index = {p: idx for idx, p in enumerate(so_list)}
         for so_path, data in iter_bounded_so_bytes(
             ctx,
             self.name,
-            app_so_paths(ctx, self.name, max_libs=_MAX_LIBS),
+            so_list,
             max_bytes=_MAX_LIB_BYTES,
             max_total_bytes=_MAX_TOTAL_LIB_BYTES,
+            stats=stats,
         ):
-            for path in extract_paths(data, limit=_MAX_PATHS):
+            extracted = extract_paths(data, limit=_MAX_PATHS + 1)
+            if len(extracted) > _MAX_PATHS and stats is not None:
+                stats["items_truncated"] = stats.get("items_truncated", 0) + 1
+            for path in extracted[:_MAX_PATHS]:
                 if len(hits) >= _MAX_PATHS:
+                    if stats is not None:
+                        stats["items_truncated"] = stats.get("items_truncated", 0) + 1
                     break
                 self._accept(hits, counts, path, "native", so_path)
-            # Go 产物：buildinfo 的 replace 指令直接给出开发机项目根。这条与 __FILE__ 提取
-            # 互为兜底——__FILE__ 可能被配额或截断挡掉，replace 只有一条、永远进得来。
             self._collect_go_buildinfo(data, so_path, hits, counts)
             if len(hits) >= _MAX_PATHS:
+                remaining = len(so_list) - 1 - so_index.get(so_path, len(so_list) - 1)
+                if remaining > 0 and stats is not None:
+                    stats["files_truncated"] = stats.get("files_truncated", 0) + remaining
                 break
 
     def _collect_go_buildinfo(

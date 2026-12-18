@@ -240,3 +240,29 @@ def test_bridge_hint_empty_vendor_subject_none(monkeypatch) -> None:
     leads = [l for l in r.leads if l.value == "JSBridge:my.custom.bridge"]
     assert leads
     assert leads[0].subject is None
+
+
+def test_webview_jsbridge_coverage_gaps_recorded(monkeypatch) -> None:
+    """A40: list_failed / oversize_skipped / content_truncated / read_failed 均须落 meta。"""
+    import fxapk.analyzers.webview_jsbridge as wv
+
+    class _ListFailCtx(FakeContext):
+        def list_files(self) -> list[str]:  # type: ignore[override]
+            raise RuntimeError("list boom")
+
+    r_list = WebViewJsBridgeAnalyzer().analyze(_ListFailCtx())
+    assert r_list.meta.get("webview_jsbridge_list_failed") is True
+
+    monkeypatch.setattr(wv, "_MAX_RESOURCE_BYTES", 32)
+    monkeypatch.setattr(wv, "_MAX_DECODE_RESOURCE_BYTES", 128)
+    ctx_cov = FakeContext(
+        files={
+            "assets/www/mid.js": b"x" * 64,
+            "assets/www/bomb.js": b"y" * 16,
+        },
+        declared_sizes={"assets/www/bomb.js": 512},
+    )
+    r_cov = WebViewJsBridgeAnalyzer().analyze(ctx_cov)
+    assert r_cov.meta.get("webview_jsbridge_content_truncated") == 1
+    assert r_cov.meta.get("webview_jsbridge_oversize_skipped") == 1
+
