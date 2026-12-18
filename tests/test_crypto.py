@@ -320,3 +320,22 @@ def test_fixture_ctx_not_flagged(fake_ctx) -> None:
     result = CryptoAnalyzer().analyze(fake_ctx)
     assert result.error is None
     assert result.findings == []
+
+
+def test_crypto_records_resource_coverage_gaps(monkeypatch) -> None:
+    """A39：crypto 资源扫描超单文件上限或文件数截断时必须写入对应覆盖度 meta 键。"""
+    import fxapk.analyzers.crypto as crypto_mod
+
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_BYTES", 32)
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_FILES", 2)
+    ctx = FakeContext(
+        files={
+            "assets/a.json": b"x" * 64,
+            "assets/b.json": b'{"ok":1}',
+            "assets/c.json": b'{"skip":1}',
+        }
+    )
+    res = CryptoAnalyzer().analyze(ctx)
+    assert res.meta.get("crypto_oversize_skipped") == 1
+    assert res.meta.get("crypto_files_truncated") == 1
+    assert res.meta.get("resources_scanned") == 1

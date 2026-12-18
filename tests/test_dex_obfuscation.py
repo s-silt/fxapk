@@ -158,3 +158,13 @@ def test_analyzer_always_records_metrics() -> None:
     result = _analyze([f"normal_string_{i}" for i in range(400)])
     stats = result.meta["dex_string_pool"]
     assert set(stats) >= {"sampled", "opaque", "readable", "opaque_ratio", "readable_ratio", "suspicious"}
+
+
+def test_dex_obfuscation_records_char_budget_exhausted(monkeypatch) -> None:
+    """A39：总字符量超 _MAX_TOTAL_CHARS 时必须落盘 dex_obfuscation_budget_exhausted=True。"""
+    import fxapk.analyzers.dex_obfuscation as mod
+
+    monkeypatch.setattr(mod, "_MAX_TOTAL_CHARS", 120)
+    result = _analyze([f"normal_long_business_string_{i:04d}" for i in range(20)])
+    assert result.meta.get("dex_obfuscation_budget_exhausted") is True
+    assert result.meta["dex_string_pool"]["truncated"] is True

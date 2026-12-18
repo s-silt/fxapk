@@ -25,7 +25,7 @@ import struct
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
-from fxapk.analyzers._common import NATIVE_LIB_BENIGN_SUBSTR, sample_so_bytes
+from fxapk.analyzers._common import NATIVE_LIB_BENIGN_SUBSTR, iter_bounded_so_bytes, sample_so_bytes
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Severity
 from fxapk.core.registry import BaseAnalyzer
 
@@ -77,6 +77,11 @@ class NativeObfuscationAnalyzer(BaseAnalyzer):
     name: str = "native_obfuscation"
     meta_key_categories = {
         'native_obfuscation': 'signal',
+        'native_obfuscation_budget_exhausted': 'coverage',
+        'native_obfuscation_files_truncated': 'coverage',
+        'native_obfuscation_list_failed': 'coverage',
+        'native_obfuscation_oversize_skipped': 'coverage',
+        'native_obfuscation_read_failed': 'coverage',
     }
     meta_keys = frozenset(meta_key_categories)
     requires: list[str] = ["apk"]  # Android 专属
@@ -88,28 +93,24 @@ class NativeObfuscationAnalyzer(BaseAnalyzer):
         try:
             so_paths = self._app_so_paths(ctx)
         except Exception:
+            result.meta["native_obfuscation_list_failed"] = True
             logger.exception("[%s] 枚举 .so 失败，跳过", self.name)
             return result
 
+        if len(so_paths) > _MAX_LIBS:
+            result.meta["native_obfuscation_files_truncated"] = len(so_paths) - _MAX_LIBS
+
         suspects: list[dict[str, Any]] = []
-        total_bytes = 0
-        for path in so_paths[:_MAX_LIBS]:
-            # ★累计预算：达上限即停止扫描剩余 .so（防多库累计撑爆内存，对齐 backend_credential 范式）。
-            if total_bytes >= _MAX_TOTAL_LIB_BYTES:
-                logger.info("[%s] 累计读入达上限 %d 字节，跳过剩余 .so", self.name, _MAX_TOTAL_LIB_BYTES)
-                break
-            try:
-                data = ctx.read_file(path)
-            except Exception:
-                logger.exception("[%s] 读入失败，跳过：%s", self.name, path)
-                continue
-            if not data:
-                continue
-            # ★单文件上限：超大/zip-bomb .so 跳过、不参与统计（读后判长；与仓内有界读范式一致）。
-            if len(data) > _MAX_LIB_BYTES:
-                logger.info("[%s] .so 超单文件上限 %d 字节，跳过：%s", self.name, _MAX_LIB_BYTES, path)
-                continue
-            total_bytes += len(data)
+        so_stats: dict[str, int] = {}
+        for path, data in iter_bounded_so_bytes(
+            ctx,
+            self.name,
+            so_paths[:_MAX_LIBS],
+            max_bytes=_MAX_LIB_BYTES,
+            max_total_bytes=_MAX_TOTAL_LIB_BYTES,
+            stats=so_stats,
+            budget_log_msg="[%s] 累计读入达上限，跳过剩余 .so",
+        ):
             try:
                 info = self._assess_lib(data, path)
             except Exception:
@@ -117,6 +118,13 @@ class NativeObfuscationAnalyzer(BaseAnalyzer):
                 continue
             if info is not None:
                 suspects.append(info)
+
+        if so_stats.get("read_failed"):
+            result.meta["native_obfuscation_read_failed"] = so_stats["read_failed"]
+        if so_stats.get("oversize_skipped"):
+            result.meta["native_obfuscation_oversize_skipped"] = so_stats["oversize_skipped"]
+        if so_stats.get("budget_exhausted"):
+            result.meta["native_obfuscation_budget_exhausted"] = True
 
         if not suspects:
             return result

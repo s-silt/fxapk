@@ -197,6 +197,7 @@ def assess_string_pool(strings: list[str]) -> dict[str, Any]:
         "opaque_ratio": round(opaque_ratio, 4),
         "readable_ratio": round(readable_ratio, 4),
         "suspicious": suspicious,
+        "truncated": truncated,
         "samples": [s[:_SNIPPET_LEN] for s in opaque_list[:_EVIDENCE_SAMPLES]],
     }
 
@@ -206,6 +207,7 @@ class DexObfuscationAnalyzer(BaseAnalyzer):
 
     name: str = "dex_obfuscation"
     meta_key_categories = {
+        'dex_obfuscation_budget_exhausted': 'coverage',
         'dex_string_pool': 'signal',
         'dex_strings_truncated': 'coverage',
     }
@@ -220,6 +222,8 @@ class DexObfuscationAnalyzer(BaseAnalyzer):
             return result
 
         stats = assess_string_pool(strings)
+        if stats.get("truncated"):
+            result.meta["dex_obfuscation_budget_exhausted"] = True
         result.meta["dex_string_pool"] = stats
         logger.info(
             "[%s] 字符串池：样本 %d、不透明 %.1f%%、可读 %.1f%%",

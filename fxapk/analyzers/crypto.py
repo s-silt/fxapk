@@ -33,8 +33,10 @@ from fxapk.core.models import (
 )
 from fxapk.analyzers._common import (
     DEX_TRUNCATED_META_KEY,
+    HBC_MAGICS,
     TEXT_RESOURCE_PREFIXES,
     is_text_resource,
+    read_member_bounded,
     record_evidence_source,
 )
 from fxapk.analyzers._common import (
@@ -88,8 +90,9 @@ _TEXT_SUFFIXES: tuple[str, ...] = (
 # 资源扫描时单文件读取上限（字节），防止超大文件拖慢。
 _MAX_RESOURCE_BYTES = 2_000_000
 
-# 资源文件总扫描数上限。
+# 资源文件总扫描数上限与累计字节预算。
 _MAX_RESOURCE_FILES = 2_000
+_MAX_TOTAL_RESOURCE_BYTES = 64 * 1024 * 1024
 
 # Base64 blob 识别正则：>= min_length 的连续 Base64 字符块（允许内部换行）。
 # 实际阈值由规则 min_length 控制，这里先抓候选再按长度过滤。
@@ -172,6 +175,11 @@ class CryptoAnalyzer(BaseAnalyzer):
 
     name: str = "crypto"
     meta_key_categories = {
+        'crypto_budget_exhausted': 'coverage',
+        'crypto_files_truncated': 'coverage',
+        'crypto_list_failed': 'coverage',
+        'crypto_oversize_skipped': 'coverage',
+        'crypto_read_failed': 'coverage',
         'dex_strings_truncated': 'coverage',
         'finding_ids': 'record',
         'findings': 'record',
@@ -192,7 +200,18 @@ class CryptoAnalyzer(BaseAnalyzer):
 
         # 收集待扫描的 (来源标签, location, 文本) 三元组。各数据源各自 try/except。
         dex_items, dex_count = self._collect_dex_strings(ctx, result)
-        res_items, res_count = self._collect_resource_texts(ctx)
+        res_cov: dict[str, int] = {}
+        res_items, res_count = self._collect_resource_texts(ctx, res_cov)
+        if res_cov.get("list_failed"):
+            result.meta["crypto_list_failed"] = True
+        if res_cov.get("files_truncated"):
+            result.meta["crypto_files_truncated"] = res_cov["files_truncated"]
+        if res_cov.get("read_failed"):
+            result.meta["crypto_read_failed"] = res_cov["read_failed"]
+        if res_cov.get("oversize_skipped"):
+            result.meta["crypto_oversize_skipped"] = res_cov["oversize_skipped"]
+        if res_cov.get("budget_exhausted"):
+            result.meta["crypto_budget_exhausted"] = True
         scan_items = dex_items + res_items
 
         # 1) 弱算法 / 不安全模式（明确字面量匹配）。
@@ -279,13 +298,15 @@ class CryptoAnalyzer(BaseAnalyzer):
         return items, count
 
     def _collect_resource_texts(
-        self, ctx: "AnalysisContext"
+        self, ctx: "AnalysisContext", coverage: dict[str, int] | None = None
     ) -> tuple[list[tuple[str, str, str]], int]:
         """收集文本资源内容。返回 ([(source, location, text)], 扫描文件数)。"""
         items: list[tuple[str, str, str]] = []
+        cov = coverage if coverage is not None else {}
         try:
             paths = list(ctx.list_files())
         except Exception:  # noqa: BLE001
+            cov["list_failed"] = 1
             logger.exception("[%s] 读取 list_files 失败", self.name)
             return items, 0
 
@@ -293,21 +314,58 @@ class CryptoAnalyzer(BaseAnalyzer):
 
         ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
         ios_incomplete_plists = ios_incomplete_plist_members(ctx)
-        scanned = 0
+        candidates: list[str] = []
         for path in paths:
             if not isinstance(path, str):
                 continue
-            if path in ios_hermes or path in ios_parsed_plists or path in ios_incomplete_plists:
+            if path in ios_hermes or path in ios_parsed_plists:
+                continue
+            if path in ios_incomplete_plists:
+                cov["read_failed"] = cov.get("read_failed", 0) + 1
                 continue
             if not self._is_text_resource(path):
                 continue
-            if scanned >= _MAX_RESOURCE_FILES:
-                logger.warning(
-                    "[%s] 文本资源数超过上限 %d，截断扫描", self.name, _MAX_RESOURCE_FILES
-                )
+            candidates.append(path)
+
+        if len(candidates) > _MAX_RESOURCE_FILES:
+            cov["files_truncated"] = len(candidates) - _MAX_RESOURCE_FILES
+            logger.warning(
+                "[%s] 文本资源数超过上限 %d，截断 %d 个文件",
+                self.name,
+                _MAX_RESOURCE_FILES,
+                cov["files_truncated"],
+            )
+
+        scanned = 0
+        total_bytes = 0
+        for path in candidates[:_MAX_RESOURCE_FILES]:
+            if total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
+                cov["budget_exhausted"] = 1
+                logger.warning("[%s] 文本资源累计读入达上限 %d，停止", self.name, _MAX_TOTAL_RESOURCE_BYTES)
                 break
-            text = self._read_text(ctx, path)
-            if text is None:
+            raw, gap, consumed = read_member_bounded(
+                ctx,
+                self.name,
+                path,
+                max_bytes=_MAX_RESOURCE_BYTES,
+            )
+            total_bytes += consumed
+            if gap == "oversize_skipped":
+                cov["oversize_skipped"] = cov.get("oversize_skipped", 0) + 1
+                continue
+            if gap == "budget_exhausted":
+                cov["budget_exhausted"] = 1
+                break
+            if gap == "read_failed":
+                cov["read_failed"] = cov.get("read_failed", 0) + 1
+                continue
+            if not raw or raw[:8] in HBC_MAGICS:
+                continue
+            try:
+                text = raw.decode("utf-8", errors="ignore")
+            except Exception:  # noqa: BLE001
+                cov["read_failed"] = cov.get("read_failed", 0) + 1
+                logger.debug("[%s] 资源解码失败，跳过：%s", self.name, path, exc_info=True)
                 continue
             items.append(("resource", path, text))
             scanned += 1
@@ -317,23 +375,6 @@ class CryptoAnalyzer(BaseAnalyzer):
         # 后缀 + assets/、res/raw/、res/xml/ 前缀（与 payment/contacts 口径一致）：弱加密密钥常
         # 落在 assets/config（无扩展名）、res/raw/keys 这类无后缀资源里，只看后缀会整片漏抽。
         return is_text_resource(path, suffixes=_TEXT_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES)
-
-    def _read_text(self, ctx: "AnalysisContext", path: str) -> str | None:
-        """读取并解码文本资源；失败 / 非文本返回 None，记 debug 不抛出。"""
-        try:
-            raw = ctx.read_file(path)
-        except Exception:  # noqa: BLE001 — 单文件读取失败不影响其余
-            logger.exception("[%s] 读取资源失败：%s", self.name, path)
-            return None
-        if not raw:
-            return None
-        if len(raw) > _MAX_RESOURCE_BYTES:
-            raw = raw[:_MAX_RESOURCE_BYTES]
-        try:
-            return raw.decode("utf-8", errors="ignore")
-        except Exception:  # noqa: BLE001
-            logger.debug("[%s] 资源解码失败，跳过：%s", self.name, path, exc_info=True)
-            return None
 
     # ------------------------------------------------------------------
     # 1) 弱算法 / 不安全模式

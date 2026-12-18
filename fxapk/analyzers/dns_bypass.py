@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING
 
 from fxapk.analyzers._common import (
     collect_dex_strings,
-    collect_so_paths,
     iter_bounded_so_bytes,
 )
 from fxapk.core.models import AnalyzerResult, Confidence, Evidence, Finding, Severity
@@ -38,7 +37,8 @@ logger = logging.getLogger(__name__)
 
 _MAX_DEX_STRINGS = 200_000
 
-#: 单个 .so 读入上限 / 全部 .so 累计上限（有界读，防超大库或多库累计撑爆内存）。
+#: 单个 .so 读入上限 / 全部 .so 累计上限 / 最大库数（有界读，防超大库或多库累计撑爆内存）。
+_MAX_SO_LIBS = 120
 _MAX_SO_BYTES = 64 * 1024 * 1024
 _MAX_TOTAL_SO_BYTES = 256 * 1024 * 1024
 
@@ -83,6 +83,11 @@ class DnsBypassAnalyzer(BaseAnalyzer):
     meta_key_categories = {
         'dex_strings_truncated': 'coverage',
         'dns_bypass': 'signal',
+        'dns_bypass_budget_exhausted': 'coverage',
+        'dns_bypass_files_truncated': 'coverage',
+        'dns_bypass_list_failed': 'coverage',
+        'dns_bypass_oversize_skipped': 'coverage',
+        'dns_bypass_read_failed': 'coverage',
     }
     meta_keys = frozenset(meta_key_categories)
     requires: list[str] = ["apk"]  # Android 专属（需扫 .so）
@@ -95,7 +100,7 @@ class DnsBypassAnalyzer(BaseAnalyzer):
             parts.append(" ".join(dex_strings))
         except Exception:
             logger.exception("[%s] 收集 dex 字符串失败，仅据 .so 判定", self.name)
-        so_hits = self._scan_native(ctx)
+        so_hits = self._scan_native(ctx, result)
 
         hits = assess_markers(" ".join(parts))
         for tier, found in so_hits.items():          # 合并 native 侧命中（去重保序）
@@ -111,32 +116,43 @@ class DnsBypassAnalyzer(BaseAnalyzer):
         result.findings.append(self._build_finding(hits))
         return result
 
-    def _scan_native(self, ctx: "AnalysisContext") -> dict[str, list[str]]:
-        """在 App 自有 ``.so`` 里**全量**搜这批固定标记（有界读，逐库直接按字节找）。
-
-        ★为什么不用共享的 ``collect_app_so_string_blobs``：它按头/中/尾窗口**采样**，30MB 的 .so
-        里位于中段的标记会漏。而本模块产出的是**可见性信号**——漏检等于错误地告诉办案人
-        「DNS 是可见的」，比误报更糟。标记都是固定 ASCII 串，直接按字节子串搜即可，
-        既不必抽 ASCII 串也更省：单库读入受 ``_MAX_SO_BYTES`` 限、累计受 ``_MAX_TOTAL_SO_BYTES`` 限，
-        且读前先查声明大小（不把超大库膨胀进内存）。绝不抛。
-        """
+    def _scan_native(
+        self, ctx: "AnalysisContext", result: AnalyzerResult | None = None
+    ) -> dict[str, list[str]]:
+        """在 ``.so`` 里**全量**搜这批固定标记（有界读，逐库直接按字节找，覆盖缺口落盘至 meta）。"""
         out: dict[str, list[str]] = {"protocol": [], "sdk": [], "resolver": []}
         needles = {
             "protocol": [(m, m.encode()) for m in _PROTOCOL_MARKERS],
             "sdk": [(m, m.encode()) for m in _SDK_MARKERS],
             "resolver": [(m, m.encode()) for m in _RESOLVER_MARKERS],
         }
-        try:
-            paths = collect_so_paths(ctx, self.name)
-        except Exception:
-            logger.exception("[%s] 枚举 .so 失败，仅据 dex 判定", self.name)
+        seen_so: set[str] = set()
+        list_errors = 0
+        for getter_name in ("native_libs", "list_files"):
+            try:
+                items = list(getattr(ctx, getter_name)() or [])
+            except Exception:
+                list_errors += 1
+                logger.exception("[%s] 读取 %s 失败（.so 路径采集）", self.name, getter_name)
+                items = []
+            for p in items:
+                if isinstance(p, str) and p.replace("\\", "/").lower().endswith(".so"):
+                    seen_so.add(p)
+        if list_errors > 0 and result is not None:
+            result.meta["dns_bypass_list_failed"] = True
+        if not seen_so:
             return out
+        paths = sorted(seen_so)
+        if len(paths) > _MAX_SO_LIBS and result is not None:
+            result.meta["dns_bypass_files_truncated"] = len(paths) - _MAX_SO_LIBS
+        so_stats: dict[str, int] = {}
         for _path, data in iter_bounded_so_bytes(
             ctx,
             self.name,
-            paths,
+            paths[:_MAX_SO_LIBS],
             max_bytes=_MAX_SO_BYTES,
             max_total_bytes=_MAX_TOTAL_SO_BYTES,
+            stats=so_stats,
             budget_log_msg="[%s] .so 扫描累计达上限，剩余库未扫——本次未命中不等于样本无此能力",
         ):
             low = data.lower()
@@ -144,6 +160,13 @@ class DnsBypassAnalyzer(BaseAnalyzer):
                 for text, raw in items:
                     if raw in low and text not in out[tier]:
                         out[tier].append(text)
+        if result is not None:
+            if so_stats.get("read_failed"):
+                result.meta["dns_bypass_read_failed"] = so_stats["read_failed"]
+            if so_stats.get("oversize_skipped"):
+                result.meta["dns_bypass_oversize_skipped"] = so_stats["oversize_skipped"]
+            if so_stats.get("budget_exhausted"):
+                result.meta["dns_bypass_budget_exhausted"] = True
         return out
 
     def _build_finding(self, hits: dict[str, list[str]]) -> Finding:

@@ -76,3 +76,22 @@ def test_assess_markers_pure_function():
     assert hits["sdk"] == ["httpdns.aliyuncs.com"]
     assert hits["resolver"] == ["doh.pub"]
     assert assess_markers("") == {"protocol": [], "sdk": [], "resolver": []}
+
+
+def test_dns_bypass_and_native_obfuscation_record_native_coverage_gaps(monkeypatch):
+    """A39：dns_bypass 与 native_obfuscation 在 .so 超单库上限或累计预算时必须写入对应覆盖度 meta 键。"""
+    import fxapk.analyzers.dns_bypass as db_mod
+    import fxapk.analyzers.native_obfuscation as no_mod
+    from fxapk.analyzers.native_obfuscation import NativeObfuscationAnalyzer
+
+    monkeypatch.setattr(db_mod, "_MAX_SO_BYTES", 32)
+    monkeypatch.setattr(no_mod, "_MAX_LIB_BYTES", 32)
+    ctx = FakeContext(
+        files={
+            "lib/arm64-v8a/liboversize.so": b"\x7fELF" + (b"A" * 64),
+        }
+    )
+    db_res = DnsBypassAnalyzer().analyze(ctx)
+    no_res = NativeObfuscationAnalyzer().analyze(ctx)
+    assert db_res.meta.get("dns_bypass_oversize_skipped") == 1
+    assert no_res.meta.get("native_obfuscation_oversize_skipped") == 1
