@@ -3318,35 +3318,93 @@ class _SocketSampler:
 #: shared_prefs 私有目录（<pkg> 占位）。
 _SHARED_PREFS_DIR = "/data/data/{pkg}/shared_prefs"
 
+#: Android 多用户 UID 编码：uid = user_id * 100000 + app_id。
+_ANDROID_PER_USER_RANGE = 100000
+
+
+def _app_data_roots(
+    package: str, serial: str | None = None, *, pid: int | None = None, uid: int | None = None
+) -> list[tuple[int, str, str]]:
+    """按目标 UID 推导应用私有数据根目录 ``[(user_id, 存储类别, 设备路径)]``。绝不抛。
+
+    ``user_id = uid // 100000``（工作资料 user 10+、MIUI 双开 user 999）。主用户始终先试
+    ``/data/data/<pkg>``（与 ``/data/user/0/<pkg>`` 为同一目录，不重复枚举），再试设备加密存储
+    ``/data/user_de/0/<pkg>``；其余用户枚举 ``/data/user/<n>/<pkg>`` 与 ``/data/user_de/<n>/<pkg>``。
+    取不到 UID 时回落主用户。
+    """
+    raw_uids: list[str] = []
+    if type(uid) is int and uid >= 0:
+        raw_uids.append(str(uid))
+    else:
+        try:
+            raw_uids.extend(u for u in _resolve_target_uids(package, serial, pid=pid) if isinstance(u, str))
+        except Exception:
+            logger.debug("[capture] 解析目标 UID 失败，回落主用户数据目录", exc_info=True)
+    user_ids: list[int] = []
+    for token in raw_uids:
+        if token.isdigit():
+            user_id = int(token) // _ANDROID_PER_USER_RANGE
+            if user_id not in user_ids:
+                user_ids.append(user_id)
+    if not user_ids:
+        user_ids = [0]
+    roots: list[tuple[int, str, str]] = []
+    for user_id in sorted(user_ids):
+        if user_id == 0:
+            candidates = [(0, "ce", f"/data/data/{package}"), (0, "de", f"/data/user_de/0/{package}")]
+        else:
+            candidates = [
+                (user_id, "ce", f"/data/user/{user_id}/{package}"),
+                (user_id, "de", f"/data/user_de/{user_id}/{package}"),
+            ]
+        for item in candidates:
+            if item not in roots:
+                roots.append(item)
+    return roots
+
+
+def _local_db_name(user_id: int, storage: str, fname: str) -> str:
+    """主用户普通存储保留原文件名；其余用户/设备加密存储加前缀防本地同名覆盖。"""
+    if user_id == 0 and storage == "ce":
+        return fname
+    prefix = f"u{user_id}_" if storage == "ce" else f"de{user_id}_"
+    return prefix + fname
+
 
 def _pull_shared_prefs_credentials(
     package: str, out_path: Path, sink: list[dict[str, Any]], serial: str | None = None
 ) -> None:
-    """adb 读取 ``/data/data/<pkg>/shared_prefs/*.xml``，抠登录态/凭据进 ``sink``。绝不抛。
+    """adb 读取应用各用户数据根下 ``shared_prefs/*.xml``，抠登录态/凭据进 ``sink``。绝不抛。
 
+    数据根按目标 UID 推导（``/data/data/<pkg>``、``/data/user{,_de}/<user_id>/<pkg>``）。
     通道（依次尝试，任一成功即用）：``run-as <pkg>``（debuggable）/ ``su -c``（root）。
     抠出的凭据经 ``extract_sharedprefs_credentials`` 脱敏/形态闸/截断；高敏，不落全文。
     serial 透传给底层 adb（多设备消歧）；None 时不带 -s（向后兼容）。
     """
     try:
-        prefs_dir = _SHARED_PREFS_DIR.format(pkg=package)
-        xml_files = _list_shared_prefs_files(package, prefs_dir, serial)
-        if not xml_files:
+        total = 0
+        listed_any = False
+        for _user_id, _storage, root in _app_data_roots(package, serial):
+            prefs_dir = f"{root}/shared_prefs"
+            xml_files = _list_shared_prefs_files(package, prefs_dir, serial)
+            if not xml_files:
+                continue
+            listed_any = True
+            for fname in xml_files:
+                xml_text = _read_shared_prefs_file(package, prefs_dir, fname, serial)
+                if not xml_text:
+                    continue
+                creds = cryptohook.extract_sharedprefs_credentials(xml_text, fname)
+                for c in creds:
+                    sink.append(c)
+                total += len(creds)
+        if not listed_any:
             logger.debug("[capture] 未列到 shared_prefs xml（无 root/非 debuggable/无凭据），跳过")
             return
-        total = 0
-        for fname in xml_files:
-            xml_text = _read_shared_prefs_file(package, prefs_dir, fname, serial)
-            if not xml_text:
-                continue
-            creds = cryptohook.extract_sharedprefs_credentials(xml_text, fname)
-            for c in creds:
-                sink.append(c)
-            total += len(creds)
         if total:
             logger.info(
                 "[capture] shared_prefs 抠出落地凭据 %d 条（含高敏个人信息，已脱敏截断，"
-                "按办案合规留存处置）",
+                "按合规留存处置）",
                 total,
             )
     except Exception:  # noqa: BLE001 — 收尾凭据抽取绝不影响抓包/报告写出
@@ -3496,7 +3554,8 @@ def _pull_exported_databases(
             if local:
                 ev["plain_path"] = str(local)
                 pulled_any = True
-        _pull_plain_sqlite_databases(package, dump_dir, serial)
+        plain_map = _pull_plain_sqlite_databases(package, dump_dir, serial) or {}
+        _bind_plain_sqlite_events(sqlcipher_events, plain_map)
         if active_tmp_dir is not None:
             _pull_exported_tmp_dir(dump_dir, serial, active_tmp_dir)
         if pulled_any:
@@ -3507,7 +3566,9 @@ def _pull_exported_databases(
         _cleanup_exported_db_tmp(active_tmp_dir, serial)
 
 
-def _adb_pull_db(device_path: str, dump_dir: Path, serial: str | None = None) -> Path | None:
+def _adb_pull_db(
+    device_path: str, dump_dir: Path, serial: str | None = None, *, local_name: str | None = None
+) -> Path | None:
     """把设备上单个 db 文件 adb pull 到 ``dump_dir``；超大/失败/无 adb → None（不抛）。
 
     防御：钉死只接受规范化后无 ``..`` 且以 .db/.plain.db 结尾的绝对路径。
@@ -3521,6 +3582,11 @@ def _adb_pull_db(device_path: str, dump_dir: Path, serial: str | None = None) ->
     ):
         logger.debug("[capture] 跳过形态可疑的 db 设备路径：%r", device_path)
         return None
+    if local_name is not None and (
+        not re.fullmatch(r"[A-Za-z0-9_.\-]+\.db", local_name) or ".." in local_name
+    ):
+        logger.debug("[capture] 跳过形态可疑的本地 db 文件名：%r", local_name)
+        return None
     # 大小闸（best-effort）：ls -l 第 5 列为字节数；拿不到不阻断（仍尝试 pull）。
     size = _adb_db_size(device_path, serial)
     if size is not None and size > _DB_PULL_MAX_BYTES:
@@ -3533,7 +3599,7 @@ def _adb_pull_db(device_path: str, dump_dir: Path, serial: str | None = None) ->
     except OSError:
         logger.exception("[capture] 创建 dump_db 目录失败：%s", dump_dir)
         return None
-    local = dump_dir / device_path.rsplit("/", 1)[-1]
+    local = dump_dir / (local_name if local_name else device_path.rsplit("/", 1)[-1])
     # ★codex 真机 BUG3：dump_dir 可能落在中文/OneDrive 目录，经 _adb_pull_to 的 ASCII 暂存中转规避
     #   Windows 下 adb 对非 ASCII 本地路径 pull 失败（超时/异常/非零退出均由 _adb 吞并记日志）。
     if not (_adb_pull_to(device_path, local, serial) and local.exists()):
@@ -3554,33 +3620,78 @@ def _adb_db_size(device_path: str, serial: str | None = None) -> int | None:
     return None
 
 
+def _is_plain_sqlite_event(ev: Mapping[str, Any]) -> bool:
+    """无密钥且来源为 Android 平台 ``SQLiteDatabase``（非 SQLCipher）的明文库打开事件。"""
+    where_low = str(ev.get("where") or "").lower()
+    return (
+        not ev.get("key")
+        and "sqlcipher" not in where_low
+        and "zetetic" not in where_low
+        and "sqlite" in where_low
+    )
+
+
+def _bind_plain_sqlite_events(
+    sqlcipher_events: list[dict[str, Any]], plain_map: Mapping[str, Path]
+) -> None:
+    """把已回拉的普通 SQLite 库本地路径回填到对应明文库事件的 ``plain_path``。绝不抛。
+
+    每条明文库事件显式写入 ``plain_bound`` 绑定结论：未绑定（含因本地同名冲突而跳过回拉）
+    时为 False，下游不得再按文件名把非本次读取的文件当作该库。
+    """
+    for ev in sqlcipher_events:
+        if not isinstance(ev, dict) or not _is_plain_sqlite_event(ev):
+            continue
+        db_path = ev.get("db_path")
+        local = plain_map.get(posixpath.normpath(db_path)) if isinstance(db_path, str) else None
+        ev["plain_bound"] = local is not None
+        ev["plain_path"] = str(local) if local is not None else None
+
+
 def _pull_plain_sqlite_databases(
     package: str, dump_dir: Path, serial: str | None = None
-) -> None:
-    """尽力把 app 私有 ``databases/*.db`` 普通 SQLite 库拉回（run-as 优先、回退 su）。
+) -> dict[str, Path]:
+    """尽力把应用各用户数据根下 ``databases/*.db`` 普通 SQLite 库拉回（run-as 优先、回退 su）。
 
-    普通（未加密）SQLite 库直接含可读物证；命中 run-as/su 通道即逐个 pull。无 root/非
-    debuggable → 列不到、跳过（预期降级）。绝不抛。
+    数据根按目标 UID 推导（见 :func:`_app_data_roots`）。普通（未加密）SQLite 库直接含可读物证；
+    无 root/非 debuggable → 列不到、跳过（预期降级）。返回 ``{设备路径: 本地路径}``（主用户同时登记
+    ``/data/user/0/<pkg>`` 别名）供回填明文库事件。绝不抛。
     """
-    db_dir = _DATABASES_DIR.format(pkg=package)
-    names: list[str] = []
-    for out in (
-        _adb_capture(["shell", "run-as", package, "ls", db_dir], serial),
-        _adb_root_capture(f"ls {db_dir}", serial),
-        _adb_capture(["shell", "su", "-c", f"ls {db_dir}"], serial),
-    ):
-        if out:
-            names = [
-                line.strip().rsplit("/", 1)[-1]
-                for line in out.splitlines()
-                if line.strip().lower().endswith(".db")
-            ]
-            if names:
-                break
-    for fname in names:
-        if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.db", fname):
-            continue
-        _adb_pull_db(f"{db_dir}/{fname}", dump_dir, serial)
+    pulled: dict[str, Path] = {}
+    used_local: set[str] = set()
+    for user_id, storage, root in _app_data_roots(package, serial):
+        db_dir = f"{root}/databases"
+        names: list[str] = []
+        for out in (
+            _adb_capture(["shell", "run-as", package, "ls", db_dir], serial),
+            _adb_root_capture(f"ls {db_dir}", serial),
+            _adb_capture(["shell", "su", "-c", f"ls {db_dir}"], serial),
+        ):
+            if out:
+                names = [
+                    line.strip().rsplit("/", 1)[-1]
+                    for line in out.splitlines()
+                    if line.strip().lower().endswith(".db")
+                ]
+                if names:
+                    break
+        for fname in names:
+            if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.db", fname):
+                continue
+            device_path = f"{db_dir}/{fname}"
+            local_name = _local_db_name(user_id, storage, fname)
+            # 本地同名（含跨用户前缀撞名或已存在文件）一律跳过，绝不覆盖已回拉物证。
+            if local_name.lower() in used_local or (dump_dir / local_name).exists():
+                logger.warning("[capture] 本地落地库文件名冲突，跳过回拉：%s", device_path)
+                continue
+            used_local.add(local_name.lower())
+            local = _adb_pull_db(device_path, dump_dir, serial, local_name=local_name)
+            if local is None:
+                continue
+            pulled[device_path] = local
+            if user_id == 0 and storage == "ce":
+                pulled[f"/data/user/0/{package}/databases/{fname}"] = local
+    return pulled
 
 
 def _pull_exported_tmp_dir(

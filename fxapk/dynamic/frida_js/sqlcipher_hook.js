@@ -78,12 +78,18 @@ _coverage.perform('sqlcipher', function () {
         }
     });
 
-    // --- 普通 SQLite：android.database.sqlite.SQLiteDatabase.openDatabase（无 key）---
-    // 普通库只记录路径；已有落盘材料的只读采集由宿主负责。
+    // --- 普通 SQLite：android.database.sqlite.SQLiteDatabase.openDatabase / openOrCreateDatabase（无 key）---
+    // 普通库只记录路径；已有落盘材料的只读采集由宿主负责。where 使用完整平台类名，
+    // 与 net.sqlcipher.* / net.zetetic.* 的 SQLCipher 来源显式区分。
     try {
         var ADB = Java.use('android.database.sqlite.SQLiteDatabase');
-        if (ADB.openDatabase) {
-            ADB.openDatabase.overloads.forEach(function (ov) {
+        ['openDatabase', 'openOrCreateDatabase'].forEach(function (method) {
+            var where = 'android.database.sqlite.SQLiteDatabase.' + method;
+            if (!ADB[method]) {
+                _coverage.registrationError('sqlcipher', 'sqlite_open');
+                return;
+            }
+            ADB[method].overloads.forEach(function (ov) {
                 _coverage.attempted('sqlcipher', 'sqlite_open');
                 ov.implementation = function () {
                     _coverage.trigger('sqlcipher', 'sqlite_open');
@@ -91,15 +97,15 @@ _coverage.perform('sqlcipher', function () {
                     try {
                         var dbPath = (arguments.length > 0) ? ('' + arguments[0]) : null;
                         if (dbPath && ('' + dbPath).indexOf('.db') >= 0) {
-                            handleOpen(db, dbPath, null, 'android.SQLiteDatabase.openDatabase');
+                            handleOpen(db, dbPath, null, where);
                         }
                     } catch (e) {}
                     return db;
                 };
                 _coverage.installed('sqlcipher', 'sqlite_open');
             });
-            console.log('[apkscan] android SQLiteDatabase.openDatabase hooked');
-        } else _coverage.registrationError('sqlcipher', 'sqlite_open');
+            console.log('[apkscan] ' + where + ' hooked');
+        });
     } catch (e) {
         _coverage.registrationError('sqlcipher', 'sqlite_open');
         console.log('[apkscan] android SQLiteDatabase hook skip: ' + e);

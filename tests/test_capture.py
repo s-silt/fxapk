@@ -5555,3 +5555,134 @@ def test_capture_cleans_isolated_exported_db_tmp_before_and_after_frida(
     teardown_idx = events_order.index(("teardown_frida", ""))
     last_cleanup = len(events_order) - 1 - events_order[::-1].index(("cleanup", remote))
     assert first_cleanup < start_idx < pull_idx < teardown_idx < last_cleanup
+
+
+def test_app_data_roots_derive_user_id_from_uid(monkeypatch) -> None:  # noqa: ANN001
+    """uid // 100000 推导多用户数据根：主用户先 /data/data，工作资料/双开走 /data/user{,_de}/<n>。"""
+    assert capture._app_data_roots("com.test.app", uid=10234) == [
+        (0, "ce", "/data/data/com.test.app"),
+        (0, "de", "/data/user_de/0/com.test.app"),
+    ]
+    assert capture._app_data_roots("com.test.app", uid=1010234) == [
+        (10, "ce", "/data/user/10/com.test.app"),
+        (10, "de", "/data/user_de/10/com.test.app"),
+    ]
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ())
+    assert capture._app_data_roots("com.test.app")[0] == (0, "ce", "/data/data/com.test.app")
+
+
+def test_pull_plain_sqlite_databases_multi_user_and_bind_plain_event(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """工作资料 user 10 的 databases/*.db 被回拉（本地加前缀防覆盖），并回填明文 SQLiteDatabase 事件。"""
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("1010234",))
+    user_db_dir = "/data/user/10/com.test.app/databases"
+
+    def _fake_capture(extra, serial=None):  # noqa: ANN001, ANN202
+        return "im.db\n" if extra[-1] == user_db_dir else None
+
+    pulled: list[tuple[str, str | None]] = []
+
+    def _fake_pull(device_path, dump_dir, serial=None, *, local_name=None):  # noqa: ANN001, ANN202
+        pulled.append((device_path, local_name))
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        local = dump_dir / (local_name or device_path.rsplit("/", 1)[-1])
+        local.write_bytes(b"SQLite format 3\x00")
+        return local
+
+    monkeypatch.setattr(capture, "_adb_capture", _fake_capture)
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda command, serial=None: None)
+    monkeypatch.setattr(capture, "_adb_pull_db", _fake_pull)
+    dump_dir = tmp_path / "dump_db"
+    mapping = capture._pull_plain_sqlite_databases("com.test.app", dump_dir, "dev-1")
+    assert pulled == [(f"{user_db_dir}/im.db", "u10_im.db")]
+    assert mapping == {f"{user_db_dir}/im.db": dump_dir / "u10_im.db"}
+
+    events = [
+        {"event": "key_only", "db_path": f"{user_db_dir}/im.db", "plain_path": None,
+         "where": "android.database.sqlite.SQLiteDatabase.openOrCreateDatabase"},
+        {"event": "key_only", "db_path": f"{user_db_dir}/im.db", "plain_path": None, "key": "k",
+         "where": "net.sqlcipher.database.SQLiteDatabase.openOrCreateDatabase"},
+    ]
+    capture._bind_plain_sqlite_events(events, mapping)
+    assert events[0]["plain_path"] == str(dump_dir / "u10_im.db")
+    assert events[1]["plain_path"] is None
+
+
+def test_pull_shared_prefs_reads_work_profile_user_root(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """目标仅装在 user 10 时，从 /data/user/10/<pkg>/shared_prefs 抠凭据。"""
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("1010234",))
+    prefs_dir = "/data/user/10/com.test.app/shared_prefs"
+    prefs_xml = "<?xml version='1.0'?><map><string name=\"token\">Abc123Xyz789Def456Ghi012</string></map>"
+
+    def _fake_capture(extra, serial=None):  # noqa: ANN001, ANN202
+        if extra[-2:] == ["ls", prefs_dir]:
+            return "user_prefs.xml\n"
+        if extra[-2:] == ["cat", f"{prefs_dir}/user_prefs.xml"]:
+            return prefs_xml
+        return None
+
+    monkeypatch.setattr(capture, "_adb_capture", _fake_capture)
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda command, serial=None: None)
+    sink: list[dict[str, Any]] = []
+    capture._pull_shared_prefs_credentials("com.test.app", tmp_path, sink)
+    assert {c["name"] for c in sink} == {"token"}
+
+
+def test_pull_plain_sqlite_databases_never_overwrites_on_local_name_collision(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """主用户普通存储的 de0_chat.db 与 DE 存储 chat.db 映射同名：后者跳过，不覆盖已回拉物证。"""
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("10234",))
+    listings = {
+        "/data/data/com.test.app/databases": "de0_chat.db\n",
+        "/data/user_de/0/com.test.app/databases": "chat.db\n",
+    }
+    monkeypatch.setattr(capture, "_adb_capture", lambda extra, serial=None: listings.get(extra[-1]))
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda command, serial=None: None)
+    pulled: list[str] = []
+
+    def _fake_pull(device_path, dump_dir, serial=None, *, local_name=None):  # noqa: ANN001, ANN202
+        pulled.append(device_path)
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        local = dump_dir / (local_name or device_path.rsplit("/", 1)[-1])
+        local.write_bytes(b"x")
+        return local
+
+    monkeypatch.setattr(capture, "_adb_pull_db", _fake_pull)
+    mapping = capture._pull_plain_sqlite_databases("com.test.app", tmp_path / "dump_db")
+    assert pulled == ["/data/data/com.test.app/databases/de0_chat.db"]
+    assert "/data/user_de/0/com.test.app/databases/chat.db" not in mapping
+
+
+def test_preexisting_local_db_marks_plain_event_unbound(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """dump_db/chat.db 已预先存在时跳过回拉，明文库事件显式标注 plain_bound=False。"""
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("10234",))
+    db_dir = "/data/data/com.test.app/databases"
+    monkeypatch.setattr(
+        capture, "_adb_capture", lambda extra, serial=None: "chat.db\n" if extra[-1] == db_dir else None
+    )
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda command, serial=None: None)
+
+    def _unexpected(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("pre-existing local file must not be overwritten")
+
+    monkeypatch.setattr(capture, "_adb_pull_db", _unexpected)
+    dump_dir = tmp_path / "dump_db"
+    dump_dir.mkdir()
+    (dump_dir / "chat.db").write_bytes(b"unrelated")
+    mapping = capture._pull_plain_sqlite_databases("com.test.app", dump_dir)
+    assert mapping == {}
+    events = [{"event": "key_only", "db_path": f"{db_dir}/chat.db", "plain_path": None,
+               "where": "android.database.sqlite.SQLiteDatabase.openDatabase"}]
+    capture._bind_plain_sqlite_events(events, mapping)
+    assert events[0]["plain_bound"] is False
+    assert events[0]["plain_path"] is None
+
+
+def test_adb_pull_db_rejects_unsafe_local_name(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """本地文件名须独立通过白名单，越界名在任何设备操作前即拒绝。"""
+    def _unexpected(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("unsafe local_name must be rejected before device access")
+
+    monkeypatch.setattr(capture, "_adb_db_size", _unexpected)
+    for bad in ("../x.db", "a/b.db", "x.txt", "..db.db"):
+        assert capture._adb_pull_db(
+            "/data/data/com.test.app/databases/a.db", tmp_path, local_name=bad
+        ) is None
