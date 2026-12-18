@@ -218,7 +218,7 @@ class PackingAnalyzer(BaseAnalyzer):
         # ★结构判据兜底（厂商没认出来 ≠ 没加固）：必须在「无任何命中」分支**之前**调用——
         #   实测多份真样本正是零厂商命中、直接走 not hits 分支返回，若放在后面永远到不了。
         try:
-            self._flag_stub_dex(result, file_paths, dex_strings)
+            self._flag_stub_dex(result, ctx, file_paths, so_basenames, dex_strings)
         except Exception:
             logger.exception("[%s] stub dex 结构判定失败，跳过", self.name)
 
@@ -228,6 +228,13 @@ class PackingAnalyzer(BaseAnalyzer):
             result.meta.setdefault("packer", None)
             result.meta.setdefault("packers", [])
             result.meta.setdefault("is_hardened", False)
+            return result
+
+        # 若结构判据已识别出壳桩加固形态，禁止被仅 DEX 弱串分支覆写为未加固。
+        if result.meta.get("is_hardened") is True:
+            result.meta["packed"] = None
+            result.meta["packer"] = None
+            result.meta["packers"] = []
             return result
 
         # 仅弱命中（无任何强证据）→ 不判已加固，产一条 LOW 透明说明 Finding。
@@ -366,31 +373,46 @@ class PackingAnalyzer(BaseAnalyzer):
         )
 
     def _flag_stub_dex(
-        self, result: AnalyzerResult, file_paths: list[str], dex_strings: list[str]
+        self,
+        result: AnalyzerResult,
+        ctx: "AnalysisContext",
+        file_paths: list[str],
+        so_basenames: dict[str, str],
+        dex_strings: list[str],
     ) -> None:
-        """结构判据：DEX 小到不像真 App（stub） + 有 App 自有 .so → 判「疑加固·厂商未识别」。
+        """结构判据：DEX 仅存壳桩（字符串极少且总大小小于阈值）+ 存在 native .so → 判疑加固。
 
-        ★为什么需要：厂商识别靠 so 名 / 特征文件 / 包名等**已知特征**，遇上未知壳或自研壳
-        就全部落空、报「未加固」——而真相是 Java 侧几乎什么都没抽到，报告却让人以为静态端点完整。
-        实测三个真样本正是如此：classes.dex 仅 1~3KB、DEX 字符串 15~57 条，却被判「未加固」。
-
-        ★阈值有实测依据（真实样本标定）：加固样本 DEX 字符串 15~440 条，正常 App 12867~299356 条，
-        **相差 29 倍**，故取 1000 有充足余量。第二判据取「dex 极小」或「有 App 自有 .so」二选一——
-        真 App 即便字符串少也不会只有几 KB dex；纯资源类小 App 无 .so 时不误伤。
-
-        ★只报手法不认厂商：不写 ``packed``（那是厂商归属，写了会误导"向该厂商调证"），
-        只置 ``is_hardened`` 与 ``hardening_structural``，并产 Finding 明说静态不完整。
+        仅报结构形态、不写具体厂商 ``packed``，置 ``is_hardened=True`` 与
+        ``hardening_structural``，并产出静态不完整告警。
         """
         n_str = len(dex_strings)
         if n_str >= _STUB_MAX_DEX_STRINGS:
             return
-        so_paths = [p for p in file_paths if isinstance(p, str) and p.lower().endswith(".so")]
-        dex_bytes = sum(1 for p in file_paths if isinstance(p, str) and p.endswith(".dex"))
-        if not so_paths and dex_bytes:
-            return          # 无 native、又确有 dex：可能只是极简 App，不误伤
+        so_paths: list[str] = []
+        seen_so: set[str] = set()
+        for path in (*file_paths, *so_basenames.values()):
+            if isinstance(path, str) and path.lower().endswith(".so") and path not in seen_so:
+                seen_so.add(path)
+                so_paths.append(path)
+        if not so_paths:
+            return  # 无 native .so：避免误伤纯 Java 极简应用
+
+        dex_paths = [p for p in file_paths if isinstance(p, str) and p.lower().endswith(".dex")]
+        dex_bytes = 0
+        for dex_path in dex_paths:
+            try:
+                declared = ctx.declared_size(dex_path)
+            except Exception:
+                logger.warning("[%s] 读取 DEX 声明体积失败，按 0 处理：%s", self.name, dex_path)
+                declared = None
+            if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0:
+                dex_bytes += declared
+        if dex_paths and dex_bytes >= _STUB_MAX_DEX_BYTES:
+            return
 
         result.meta["hardening_structural"] = {
             "dex_strings": n_str,
+            "dex_bytes": dex_bytes,
             "app_so_count": len(so_paths),
             "reason": "stub-dex",
         }
