@@ -80,6 +80,9 @@ _OTP_KV_RE = re.compile(
     r"""(?i)((?:["']?(?<![A-Za-z0-9_])(?:otp|sms_code|smscode|verify_code|verifycode|vcode|passcode)(?![A-Za-z0-9_])["']?\s*[:=]\s*["']?"""
     r"""|验证码\s*[:：=]?\s*["']?))\d{4,8}(?!\d)"""
 )
+_TELEGRAM_BOT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])((?i:bot))?\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"
+)
 _URL_TOK_DELIMS = frozenset(" \t\r\n\"'<>(){}=,")
 _MAX_SCRUB_DEPTH = 64
 _SCRUB_SKIP_KEYS = frozenset({
@@ -203,6 +206,7 @@ def _scrub_text_value(
         cleaned, _ = scrub_urls(cleaned)
         if _OBJECT_STORE_URL_RE.search(cleaned) is not None:
             cleaned = _redact_object_store_urls(cleaned)
+    cleaned = _TELEGRAM_BOT_TOKEN_RE.sub(r"\1[REDACTED]", cleaned)
     cleaned, otp_hits = _OTP_KV_RE.subn(r"\1[REDACTED]", cleaned)
     if otp_hits and pii_flag is not None:
         pii_flag[0] = True
@@ -281,6 +285,7 @@ def _scrub_structure(
                     and k in _SCRUB_SKIP_KEYS
                     and isinstance(v, str)
                     and _SKIP_SAFE_RE.fullmatch(v) is not None
+                    and _TELEGRAM_BOT_TOKEN_RE.search(v) is None
                 ):
                     out[k] = v
                 else:
@@ -394,6 +399,8 @@ def _compact_lead(
             value = redact_value(cat_upper, value)
             if isinstance(value, str) and "://" in value and any(ch in value for ch in ("?", "#", "@")):
                 value = redact_url(value)
+        if isinstance(value, str) and _TELEGRAM_BOT_TOKEN_RE.search(value) is not None:
+            value = _TELEGRAM_BOT_TOKEN_RE.sub(r"\1[REDACTED]", value)
         subject = _scrub_field(subject, pii_flag)
         where = _scrub_field(where, pii_flag)
         notes = _scrub_field(notes, pii_flag)

@@ -1258,3 +1258,68 @@ def test_b1_4_digest_redact_scrubs_all_blocks_and_runs_urls_before_pii() -> None
     assert d["closure"]["request_targets"][0]["service_operator"] == "Verified Ops Ltd."
     assert "remote_config_artifacts" not in d
     assert d.get("redaction_warning")
+
+
+def test_digest_redacts_telegram_bot_token_while_preserving_local_report() -> None:
+    """外发 digest(redact=True) 必须遮蔽各字段中的 Telegram bot token，但本地报告与 redact=False 保留原值。"""
+    tok = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz123456789"  # leak-scan: allow 脱敏回归测试合成 Telegram bot token
+    tok8 = "12345678:XYZdefGHIjklMNOpqrsTUVwxyz123456789"  # leak-scan: allow 脱敏回归测试合成 8 位前缀 Telegram bot token
+    report = {
+        "package_name": "com.example.tgbot",
+        "analysis_status": "complete",
+        "completeness": 1.0,
+        "leads": [
+            {
+                "category": "CHANNEL",
+                "value": tok,
+                "subject": "Telegram（境外平台，Bot 通信通道）",
+                "advice": "待核",
+                "confidence": "HIGH",
+                "where_to_request": "Telegram",
+                "notes": (
+                    f"getMe 在线验证通过：bot @pipeline_bot。"
+                    f"url=https://botapi.example.test/bot{tok}/getMe token:{tok} otp={tok8}"
+                ),
+                "source_refs": [
+                    {"source": "dex", "location": "classes.dex", "scope": "case_evidence"},
+                ],
+            },
+            {
+                "category": "CONFIG_KEY",
+                "value": f"tg_cfg={tok}",
+                "subject": "配置键",
+                "advice": "待核",
+                "confidence": "MEDIUM",
+                "where_to_request": "",
+                "notes": "",
+                "source_refs": [
+                    {"source": "resource", "location": "res/values/strings.xml", "scope": "case_evidence"},
+                ],
+            },
+        ],
+        "endpoints": [],
+        "findings": [],
+        "meta": {
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "checks": [{"id": tok, "status": "warn", "reason": "synthetic"}],
+                "gaps": [],
+            }
+        },
+    }
+    redacted = build_digest(report, redact=True)
+    blob = json.dumps(redacted, ensure_ascii=False)
+    assert tok not in blob
+    assert tok8 not in blob
+    assert "ABCdefGHIjklMNOpqrsTUVwxyz123456789" not in blob
+    assert "XYZdefGHIjklMNOpqrsTUVwxyz123456789" not in blob
+    assert redacted["leads"][0]["value"] == "[REDACTED]"
+    assert redacted["leads"][1]["value"] == "tg_cfg=[REDACTED]"
+    assert "bot[REDACTED]" in redacted["leads"][0]["notes"]
+    assert "token:[REDACTED]" in redacted["leads"][0]["notes"]
+    assert "otp=[REDACTED]" in redacted["leads"][0]["notes"]
+    assert report["leads"][0]["value"] == tok
+
+    raw = build_digest(report, redact=False)
+    assert raw["leads"][0]["value"] == tok

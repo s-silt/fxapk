@@ -1122,6 +1122,18 @@ def _stage_enrich(state: _PipelineState) -> None:
         two_phase=True,
         phases=allowed_phases,
     )
+    if mode == ANALYSIS_MODE_AUTHORIZED_ACTIVE and enrich_profile != "attribution-only" and not dry_run:
+        try:
+            from fxapk.analyzers.contacts import enrich_telegram_bot_leads
+
+            enrich_telegram_bot_leads(state.leads, config)
+        except Exception as exc:  # noqa: BLE001 - Telegram 主动核验失败不得中断端点富化阶段
+            from fxapk.core.enrichment import safe_error_type
+
+            logger.warning(
+                "授权主动富化阶段 Telegram getMe 核验失败，已保留静态线索：%s",
+                safe_error_type(exc),
+            )
     meta["enriched_target_count"] = len(targets)
     skipped_by_reason, provider_deferred = _enrichment_reason_counts(state.endpoints)
     failed_total = sum(int(item.get("failed", 0)) for item in state.enricher_status)

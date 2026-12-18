@@ -139,6 +139,17 @@ def _extract_cnames(payload: dict) -> list[str]:
     return cnames
 
 
+class _DohRcodeError(ValueError):
+    """DoH returned HTTP 200 with a non-NOERROR/non-NXDOMAIN DNS rcode (e.g. SERVFAIL/REFUSED)."""
+
+    def __init__(self, rcode: object) -> None:
+        if isinstance(rcode, int) and not isinstance(rcode, bool) and 0 <= rcode <= 15:
+            self.code = f"doh_rcode_{rcode}"
+        else:
+            self.code = "doh_rcode_invalid"
+        super().__init__(self.code)
+
+
 def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]], dict[str, Any]]:
     """逐个 DoH 提供方解析并返回值、拒绝项与解析器来源，首个 HTTP 成功即采用。
 
@@ -147,6 +158,7 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
     全部提供方都失败 → 抛最后一个异常，由调用方回退系统解析器。
     """
     last_exc: Exception | None = None
+    last_rcode_exc: _DohRcodeError | None = None
     for url in DOH_URLS:
         try:
             resp = requests.get(
@@ -161,6 +173,11 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
             payload = resp.json()
             if not isinstance(payload, dict):
                 raise ValueError(f"DoH 返回非对象：{type(payload).__name__}")
+            if "Status" not in payload:
+                raise ValueError("DoH 响应缺少 Status 字段")
+            raw_status = payload["Status"]
+            if isinstance(raw_status, bool) or not isinstance(raw_status, int) or raw_status not in (0, 3):
+                raise _DohRcodeError(raw_status)
             ips, rejected = _classify_a_records(payload)
             return ips, _extract_cnames(payload), rejected, {
                 "method": "doh",
@@ -170,6 +187,15 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
                 "independent_views": 1,
                 "cross_validated": False,
             }
+        except _DohRcodeError as exc:
+            last_rcode_exc = exc
+            last_exc = exc
+            logger.debug(
+                "DoH 返回异常响应码，试下一个：%s（%s）",
+                redact_url(url),
+                exc.code,
+            )
+            continue
         except Exception as exc:  # noqa: BLE001 - 单提供方失败试下一个，不中断
             last_exc = exc
             logger.debug(
@@ -178,6 +204,8 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
                 safe_exception_diagnostic(exc),
             )
             continue
+    if last_rcode_exc is not None:
+        raise last_rcode_exc
     if last_exc is not None:
         raise last_exc
     return [], [], [], {}
@@ -318,9 +346,19 @@ class DnsEnricher(BaseEnricher):
         doh_exc: str | None = None
         socket_exc: str | None = None
         doh_responded = False
+        doh_rcode_error: str | None = None
         try:
             ips, cnames, rejected_answers, resolution = _resolve_doh(domain)
             doh_responded = True
+        except _DohRcodeError as exc:
+            doh_responded = True
+            doh_rcode_error = exc.code
+            doh_exc = exc.code
+            logger.debug(
+                "DoH 返回异常响应码，不回退系统明文 UDP/53：%s（%s）",
+                domain,
+                doh_rcode_error,
+            )
         except Exception as exc:  # noqa: BLE001 — 富化失败不得炸主流程
             doh_exc = safe_error_type(exc)
             logger.debug(
@@ -373,6 +411,13 @@ class DnsEnricher(BaseEnricher):
                 if cnames:
                     data["cname"] = cnames
                 return EnrichmentResult(provider=self.name, ok=True, data=data)
+            if doh_rcode_error is not None:
+                return EnrichmentResult(
+                    provider=self.name,
+                    ok=False,
+                    data={"_source_status": "failed", "_error_type": doh_rcode_error},
+                    error=doh_rcode_error,
+                )
             return EnrichmentResult(
                 provider=self.name, ok=False, error="no_record"
             )

@@ -966,6 +966,7 @@ def test_isolated_review_uses_isolated_python_and_strips_host_secrets(tmp_path, 
 
     monkeypatch.setenv("SHODAN_API_KEY", "synthetic-secret-key")
     monkeypatch.setenv("PYTHONPATH", str(tmp_path / "untrusted-site"))
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path / "jdk-home"))
     captured: list[tuple[list[str], dict[str, str] | None]] = []
     real_run_owned = proctree.run_owned
 
@@ -983,6 +984,7 @@ def test_isolated_review_uses_isolated_python_and_strips_host_secrets(tmp_path, 
     assert env is not None
     assert "SHODAN_API_KEY" not in env
     assert "PYTHONPATH" not in env
+    assert env.get("JAVA_HOME") == str(tmp_path / "jdk-home")
     assert set(env) <= set(runner._WORKER_ENV_ALLOWLIST) | {runner._WORKER_ROOT_ENV}
 
 

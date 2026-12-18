@@ -828,3 +828,48 @@ def test_hosting_failure_log_does_not_include_raw_exception(
         "RESPONSE-CANARY",
     ):
         assert secret not in caplog.text
+
+
+def test_doh_servfail_rcode_is_failed_and_never_falls_back_to_udp53(
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """DoH 返回异常 rcode/非法 Status/缺失 Status 时均不得误记 no_record 或泄露原文。"""
+    from fxapk.core.enrichment import _source_status_from_payload
+
+    fake_requests.response = _FakeResponse({"Status": 2, "Answer": []})
+
+    def _forbid_socket(name: str) -> tuple[str, list, list[str]]:
+        pytest.fail("DoH 200 SERVFAIL must not fall back to system UDP/53")
+
+    monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", _forbid_socket)
+
+    result = DnsEnricher().enrich(_ep("servfail.example.test"))
+
+    assert result.ok is False
+    assert result.error == "doh_rcode_2"
+    assert _source_status_from_payload(dict(result.data)) == ("failed", "doh_rcode_2")
+    assert fake_lookup.calls == []
+
+    # 非法/超范围 Status（含 404 或敏感文本）统一映射为 doh_rcode_invalid 且绝不原文回显。
+    caplog.set_level(logging.DEBUG, logger=dns_mod.__name__)
+    for bad_status in (404, "SECRET-TOKEN-LEAK"):
+        fake_requests.response = _FakeResponse({"Status": bad_status, "Answer": []})
+        bad_res = DnsEnricher().enrich(_ep("bad-rcode.example.test"))
+        assert bad_res.ok is False
+        assert bad_res.error == "doh_rcode_invalid"
+        assert _source_status_from_payload(dict(bad_res.data)) == ("failed", "doh_rcode_invalid")
+    assert "SECRET-TOKEN-LEAK" not in caplog.text
+
+    # 缺失 Status 字段不默认按 Status=0 当作 no_record；全部 DoH 无 Status 且系统解析失败报 dns_resolution_failed。
+    fake_requests.response = _FakeResponse({"Answer": []})
+
+    def _fail_socket(name: str) -> tuple[str, list, list[str]]:
+        raise socket.gaierror("unavailable")
+
+    monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", _fail_socket)
+    missing_res = DnsEnricher().enrich(_ep("missing-status.example.test"))
+    assert missing_res.ok is False
+    assert missing_res.error == "dns_resolution_failed"

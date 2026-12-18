@@ -693,9 +693,12 @@ def _canonical_ip(value: str) -> str | None:
     if not text:
         return None
     try:
-        return str(ipaddress.ip_address(text))
+        addr = ipaddress.ip_address(text)
     except ValueError:
         return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
 
 
 def _runtime_remote_ips(runtime: Mapping[str, object]) -> set[str]:

@@ -431,3 +431,46 @@ def test_contacts_static_analyze_has_no_network_and_no_bare_requests(monkeypatch
         result.leads, AnalysisConfig(online=True, mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE)
     ) == 1
     assert "@verified_bot" in (tg[0].notes or "")
+    assert "未验证：静态分析阶段不发起网络请求" not in (tg[0].notes or "")
+
+
+def test_pipeline_stage_enrich_wires_authorized_active_telegram_getme(monkeypatch):
+    """pipeline._stage_enrich 仅在 online + authorized-active（非 attribution-only）调用 Telegram getMe 核验。"""
+    from fxapk.analyzers import contacts as contacts_mod
+    from fxapk.core import pipeline
+    from fxapk.core.models import ANALYSIS_MODE_AUTHORIZED_ACTIVE, ANALYSIS_MODE_PASSIVE, AnalysisConfig
+
+    monkeypatch.setattr(pipeline, "discover_enrichers", lambda: [])
+    called_tokens: list[str] = []
+
+    def _fake_getme(_self, token: str) -> str:
+        called_tokens.append(token)
+        return "pipeline_bot"
+
+    monkeypatch.setattr(ContactsAnalyzer, "_getme_username", _fake_getme)
+
+    # 1) passive 模式不触发 getMe
+    ctx_passive = FakeContext(dex_strings=[f"botToken={_VALID_BOT_TOKEN}"], online=True)
+    ctx_passive.config = AnalysisConfig(online=True, mode=ANALYSIS_MODE_PASSIVE)
+    res_passive = ContactsAnalyzer().analyze(ctx_passive)
+    st_passive = pipeline._PipelineState(
+        ctx=ctx_passive, config=ctx_passive.config, platform="android", capabilities=set()
+    )
+    st_passive.leads = list(res_passive.leads)
+    pipeline._stage_enrich(st_passive)
+    assert called_tokens == []
+
+    # 2) authorized-active 模式由 _stage_enrich 自动触发并替换静态待核验注记
+    ctx_active = FakeContext(dex_strings=[f"botToken={_VALID_BOT_TOKEN}"], online=True)
+    ctx_active.config = AnalysisConfig(online=True, mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE)
+    res_active = ContactsAnalyzer().analyze(ctx_active)
+    st_active = pipeline._PipelineState(
+        ctx=ctx_active, config=ctx_active.config, platform="android", capabilities=set()
+    )
+    st_active.leads = list(res_active.leads)
+    pipeline._stage_enrich(st_active)
+    assert called_tokens == [_VALID_BOT_TOKEN]
+    tg = [l for l in st_active.leads if "Telegram" in (l.subject or "")]
+    assert len(tg) == 1
+    assert "@pipeline_bot" in (tg[0].notes or "")
+    assert contacts_mod._AUTHORIZED_ACTIVE_PENDING_NOTE not in (tg[0].notes or "")
