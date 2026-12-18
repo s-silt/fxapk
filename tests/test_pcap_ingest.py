@@ -1771,8 +1771,47 @@ def test_tcp_dns_cross_segment_reassembly_ooo_wrap_and_64k_cap() -> None:
     assert len(matching) == 1
     assert any(big_txt in a["value"] for a in matching[0].answers)
 
-    # Oversized 65535-byte length prefix (2 + 65535 > 65536 = 64 KiB cap) kills the flow fail-closed.
+    # Full 65535-byte RFC 1035 max message split across 46 MTU segments (>32 segments) succeeds!
+    max_msg = b"\x12\x34\x81\x80\x00\x00\x00\x00\x00\x00\x00\x00" + (b"\x00" * (65535 - 12))
+    max_framed = struct.pack("!H", len(max_msg)) + max_msg
     dasm = pcap_ingest._TcpDnsReassembler()
-    fk = ("2001:db8::53", 53, "2001:db8::2", 53101)
-    assert dasm.feed(fk, 100, struct.pack("!H", 65535) + b"\x00" * 40) == []
-    assert fk in dasm.done
+    fk64 = ("2001:db8::53", 53, "2001:db8::2", 53102)
+    assembled_max: list[bytes] = []
+    cur_seq = 5000
+    for off in range(0, len(max_framed), 1460):
+        chunk = max_framed[off : off + 1460]
+        assembled_max.extend(dasm.feed(fk64, cur_seq, chunk))
+        cur_seq += len(chunk)
+    assert len(assembled_max) == 1 and len(assembled_max[0]) == 65535
+
+    # TCP Fast Open (SYN carrying DNS payload) + longer OOO repacketization + >32 pipelined burst + RST reuse:
+    tfo_qname = "tfo-check.example.test"
+    tfo_msg = _dns_response_txt(tfo_qname, "TFO=1")
+    tfo_framed = struct.pack("!H", len(tfo_msg)) + tfo_msg
+    tfo_pkts = [
+        _eth(_ipv6(_tcp_seq(tfo_framed, 53110, 53, 9000, flags=0x02), 6, "2001:db8::2", "2001:db8::53"), 0x86DD),
+        _eth(_ipv6(_tcp_seq(b"", 53110, 53, (9001 + len(tfo_framed)) & 0xFFFFFFFF, flags=0x04), 6, "2001:db8::2", "2001:db8::53"), 0x86DD),
+    ]
+    tfo_summ = pcap_ingest.parse_pcap_bytes(_pcap(tfo_pkts))
+    assert tfo_qname in tfo_summ.dns_queries
+
+    # Longer OOO repacketized retransmission at same offset + >32 pipelined short DNS messages in one burst:
+    dasm2 = pcap_ingest._TcpDnsReassembler()
+    fk_ooo = ("2001:db8::53", 53, "2001:db8::2", 53103)
+    dasm2.reset(fk_ooo, next_seq=100)
+    assert dasm2.feed(fk_ooo, 105, framed[5:10]) == []
+    assert dasm2.feed(fk_ooo, 105, framed[5:]) == []  # repacketized longer segment replaces 5B chunk
+    assert len(dasm2.feed(fk_ooo, 100, framed[:5])) == 1
+
+    short_dns = b"\xaa\xbb\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    burst40 = (struct.pack("!H", len(short_dns)) + short_dns) * 40
+    fk_burst = ("2001:db8::53", 53, "2001:db8::2", 53104)
+    assert len(dasm2.feed(fk_burst, 1000, burst40)) == 40
+
+    # Malformed length (< 12) or oversized single segment (> _MAX_TCP_DNS_BUF) kills flow fail-closed:
+    fk_bad = ("2001:db8::53", 53, "2001:db8::2", 53101)
+    assert dasm.feed(fk_bad, 100, struct.pack("!H", 8) + b"\x00" * 16) == []
+    assert fk_bad in dasm.done
+    fk_huge = ("2001:db8::53", 53, "2001:db8::2", 53105)
+    assert dasm.feed(fk_huge, 100, b"\x00" * (pcap_ingest._MAX_TCP_DNS_BUF + 1)) == []
+    assert fk_huge in dasm.done

@@ -1304,6 +1304,7 @@ def _process_frame(
                 sasm.reset(dkey)
             if dasm is not None and (dport == 53 or sport == 53):
                 dasm.reset(dkey, next_seq=(seq + 1) & 0xFFFFFFFF)
+                dasm.done.pop((dst_ip, dport, src_ip, sport), None)
         # TLS 握手 record：完整落在本段内 → 走今天原样快路径（现有用例字节级不变）；不完整或该方向
         # 已在跨段 stitch 中 → 交定向重组器凑齐 record 再解，让跨段 ClientHello 的 SNI/JA3 不丢。
         r: tuple[str | None, str | None, str | None] | None = None
@@ -1334,8 +1335,9 @@ def _process_frame(
                 f.ja4x |= s_ja4x
                 f.alpn |= s_alpn
         if (dport == 53 or sport == 53) and app:
+            data_seq = (seq + 1) & 0xFFFFFFFF if (tcp_flags & 0x02) else seq
             dns_msgs = (
-                dasm.feed(dkey, seq, app)
+                dasm.feed(dkey, data_seq, app)
                 if dasm is not None
                 else _iter_tcp_dns_messages(app)
             )
@@ -1346,6 +1348,16 @@ def _process_frame(
                 rec = _parse_dns(msg, ts)
                 if rec is not None:
                     summ.dns_records.append(rec)
+        if tcp_flags & 0x04:
+            rev_key = (dst_ip, dport, src_ip, sport)
+            asm.reset(dkey)
+            asm.reset(rev_key)
+            if sasm is not None:
+                sasm.reset(dkey)
+                sasm.reset(rev_key)
+            if dasm is not None and (dport == 53 or sport == 53):
+                dasm.reset(dkey)
+                dasm.reset(rev_key)
     if proto_num == 17 and app:
         # 内容优先派发：先看是不是 QUIC 长包头（严格 0xC0 门 + 版本白名单，真 DNS 命不中）——是则抽 QUIC
         # 元数据、**不**再当 DNS（哪怕在 UDP/53：反取证 C2 常把 QUIC 伪装到防火墙放行的 53，复审 #2）；
@@ -2022,7 +2034,9 @@ class _ServerHandshakeReassembler:
 #: 单个 TCP 段里最多取几条 DNS 消息。流水线查询会把多条塞进一段；封顶防构造出来的
 #: 「一段几万条」把解析拖死（与 _MAX_QUIC_CIDS 等上限同一条防线）。
 _MAX_TCP_DNS_PER_SEGMENT = 32
-_MAX_TCP_DNS_BUF = 65536  # TCP/53 DNS 单方向跨段重组留存缓冲硬帽（64 KiB）
+_MAX_TCP_DNS_MSG_LEN = 65535  # RFC 1035 §4.2.2 16-bit 无符号报文最大长度（线长 2 + 65535 = 65537）
+_MAX_TCP_DNS_BUF = 65537 + 16384  # 单方向跨段重组留存缓冲硬帽（容许最大 64 KiB 报文 + 流水线尾段余量）
+_MAX_TCP_DNS_STITCH_PKTS = 128  # 容许 IPv4/IPv6 标准 MTU 下 64 KiB 报文跨 35~60 段及少量重传
 _MAX_TCP_DNS_MSGS_PER_FLOW = 256
 
 
@@ -2041,7 +2055,7 @@ def _iter_tcp_dns_messages(app: bytes) -> list[bytes]:
 
 @dataclass
 class _TcpDnsState:
-    """TCP/53 单方向 64 KiB 有界跨段 DNS 重组暂存态（支持跨段拆分、流水线多报文、乱序与重传去重）。"""
+    """TCP/53 单方向有界跨段 DNS 重组暂存态（支持 64 KiB 跨段拆分、流水线多报文、乱序与重打包重传）。"""
 
     first_seq: int
     buf: bytearray
@@ -2053,7 +2067,7 @@ class _TcpDnsState:
 
 
 class _TcpDnsReassembler:
-    """按方向四元组有界重组 TCP/53 DNS 报文（总留存缓冲 ≤ 64 KiB，绝不抛、绝不半解截断报文）。"""
+    """按方向四元组有界重组 TCP/53 DNS 报文（单报文上限 65535B，总留存缓冲有界，绝不抛、绝不半解截断报文）。"""
 
     def __init__(self) -> None:
         self.pending: dict[tuple, _TcpDnsState] = {}
@@ -2080,12 +2094,12 @@ class _TcpDnsReassembler:
     def feed(self, key: tuple, seq: int, app: bytes) -> list[bytes]:
         if key in self.done or not app:
             return []
+        if len(app) > _MAX_TCP_DNS_BUF:
+            self._kill(key)
+            return []
         try:
             st = self.pending.get(key)
             if st is None:
-                if len(app) > _MAX_TCP_DNS_BUF:
-                    self._kill(key)
-                    return []
                 if len(self.pending) >= _MAX_PENDING:
                     self.pending.pop(next(iter(self.pending)), None)
                 isn = self.expected_isn.pop(key, None)
@@ -2093,7 +2107,7 @@ class _TcpDnsReassembler:
                 st = _TcpDnsState(first_seq=anchor_seq, buf=bytearray())
                 self.pending[key] = st
             st.pkts_since_msg += 1
-            if st.pkts_since_msg > _MAX_STITCH_PKTS:
+            if st.pkts_since_msg > _MAX_TCP_DNS_STITCH_PKTS:
                 self._kill(key)
                 return []
             self._place_from_seq(st, seq, app)
@@ -2133,19 +2147,23 @@ class _TcpDnsReassembler:
             if extra:
                 st.buf += extra
         elif (rel - st.buf_base) <= _MAX_TCP_DNS_BUF and app:
-            if rel not in st.ooo and len(st.ooo) < _MAX_OOO_CHUNKS:
+            prev = st.ooo.get(rel)
+            if prev is None:
+                if len(st.ooo) < _MAX_OOO_CHUNKS:
+                    st.ooo[rel] = app
+                    st.ooo_bytes += len(app)
+            elif len(app) > len(prev):
                 st.ooo[rel] = app
-                st.ooo_bytes += len(app)
+                st.ooo_bytes += len(app) - len(prev)
 
     def _drain(self, key: tuple, st: _TcpDnsState) -> list[bytes]:
         out: list[bytes] = []
         while len(st.buf) >= 2:
-            if st.msgs >= _MAX_TCP_DNS_MSGS_PER_FLOW or len(out) >= _MAX_TCP_DNS_PER_SEGMENT:
-                if st.msgs >= _MAX_TCP_DNS_MSGS_PER_FLOW:
-                    self._kill(key)
+            if st.msgs >= _MAX_TCP_DNS_MSGS_PER_FLOW:
+                self._kill(key)
                 break
             size = struct.unpack("!H", bytes(st.buf[:2]))[0]
-            if size < 12 or 2 + size > _MAX_TCP_DNS_BUF:
+            if size < 12 or size > _MAX_TCP_DNS_MSG_LEN:
                 self._kill(key)
                 break
             if len(st.buf) < 2 + size:

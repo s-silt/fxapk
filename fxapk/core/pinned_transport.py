@@ -21,8 +21,26 @@ def _strip_ipv6_brackets(value: str) -> str:
     return text
 
 
+_IDNA_DOTS: tuple[str, ...] = ("\u3002", "\uff0e", "\uff61")
+
+
+def _normalize_host_candidate(value: str) -> str:
+    candidate = value
+    for sep in _IDNA_DOTS:
+        if sep in candidate:
+            candidate = candidate.replace(sep, ".")
+    if not candidate.isascii():
+        try:
+            candidate = candidate.encode("idna").decode("ascii")
+        except UnicodeError:
+            raise ValueError("non_public_address") from None
+    return candidate
+
+
 def _split_host_and_optional_port(raw: str) -> tuple[str, int | None]:
     text = raw.strip()
+    if not text:
+        raise ValueError("non_public_address")
     if text.startswith("["):
         rb = text.find("]")
         if rb == -1:
@@ -41,6 +59,8 @@ def _split_host_and_optional_port(raw: str) -> tuple[str, int | None]:
     if text.count(":") == 1:
         h_cand, p_cand = text.split(":", 1)
         if p_cand.isascii() and p_cand.isdigit():
+            if not h_cand:
+                raise ValueError("non_public_address")
             port_val = int(p_cand)
             if 1 <= port_val <= 65535:
                 return h_cand, port_val
@@ -53,7 +73,8 @@ def _canonical_ip_literal(value: str) -> str | None:
         raise ValueError("non_public_address")
     candidate = _strip_ipv6_brackets(value)
     if not candidate:
-        return None
+        raise ValueError("non_public_address")
+    candidate = _normalize_host_candidate(candidate)
     try:
         return str(ipaddress.ip_address(candidate))
     except ValueError:
@@ -71,9 +92,9 @@ def _canonical_ip_literal(value: str) -> str | None:
 def public_ip(value: str) -> str:
     from fxapk.config.fetch import _ip_is_blocked
 
-    candidate = _strip_ipv6_brackets(value)
-    if "%" in candidate:
+    if "%" in value:
         raise ValueError("non_public_address")
+    candidate = _normalize_host_candidate(_strip_ipv6_brackets(value))
     address = ipaddress.ip_address(candidate)
     if _ip_is_blocked(address):
         raise ValueError("non_public_address")
@@ -251,10 +272,16 @@ class PinnedConnection(http.client.HTTPConnection):
         clean_host, parsed_port = _split_host_and_optional_port(str(request["host"]))
         _canonical_ip_literal(clean_host)
         req_port = request.get("port")
-        port = parsed_port if req_port is None else req_port
-        if port is None:
-            port = 443 if request.get("scheme") == "https" else 80
-        super().__init__(clean_host, port, timeout=timeout)
+        if req_port is not None and parsed_port is not None and int(req_port) != parsed_port:
+            raise ValueError("invalid_port")
+        raw_port = parsed_port if req_port is None else req_port
+        if raw_port is None:
+            eff_port = 443 if request.get("scheme") == "https" else 80
+        else:
+            eff_port = int(raw_port)
+            if not (1 <= eff_port <= 65535):
+                raise ValueError("invalid_port")
+        super().__init__(clean_host, eff_port, timeout=timeout)
         self.addresses = [address] if isinstance(address, str) else list(address)
         self.address = self.addresses[0] if self.addresses else ""
         self.tls = request["scheme"] == "https"
