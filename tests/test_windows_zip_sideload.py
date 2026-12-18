@@ -851,3 +851,116 @@ def test_pr4_codex_inc_regressions(tmp_path: Path) -> None:
     assert "[REDACTED]" in _redact_user_paths("/home/u" * 8000)
     assert time.monotonic() - t_ws < 0.5
 
+
+def test_a42_isolated_lazy_readback_for_ipa_and_windows_zip_beyond_24mib(tmp_path, monkeypatch) -> None:
+    """A42: .ipa 与 Windows .zip 超预取预算省略成员可在 parser_worker 隔离会话与单次 worker 中按需有界回读。"""
+    import hashlib
+    import json
+    import zipfile
+
+    from fxapk.core import parser_worker
+    from fxapk.core.models import AnalysisConfig, ComponentSet
+    from fxapk.core.parser_limits import ParserLimits
+    from fxapk.core.snapshot import SnapshotContext
+
+    # 1) iOS .ipa（附尾部签名 padding 字节）+ 预取期 decompression_budget 省略成员 + 越界成员封锁
+    ipa_path = tmp_path / "sample.ipa"
+    expected_js = b"const endpoint = 'node.synthetic.test';"
+    with zipfile.ZipFile(ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Payload/Demo.app/main.jsbundle", expected_js)
+        zf.writestr("Payload/Other.app/secret.js", b"forbidden")
+    ipa_path.write_bytes(ipa_path.read_bytes() + b"\x00SIGNPAD" * 8)
+    ipa_sha = hashlib.sha256(ipa_path.read_bytes()).hexdigest()
+
+    limits = ParserLimits(
+        timeout_sec=15,
+        memory_bytes=512 * 1024 * 1024,
+        max_output_bytes=32 * 1024 * 1024,
+        max_stderr_bytes=1 * 1024 * 1024,
+    )
+    ios_snap = SnapshotContext(
+        package_name="demo.ios.app",
+        manifest_xml="",
+        platform="ios",
+        config=AnalysisConfig(online=False),
+        apk_path=str(ipa_path),
+        extra_dex_paths=[],
+        jadx_cache_root=None,
+        jadx_baseline_index=None,
+        permissions=[],
+        components=ComponentSet(),
+        dex_strings=(),
+        file_list=["Payload/Demo.app/main.jsbundle"],
+        native_libs=[],
+        certificates=[],
+        files={"__fxapk_ios_bundle__.json": json.dumps({"input_kind": "ios_ipa"}).encode("utf-8")},
+        sample_sha256=ipa_sha,
+        parser_limits=limits.to_dict(),
+        read_failures={"Payload/Demo.app/main.jsbundle": "decompression_budget"},
+        declared_sizes={"Payload/Demo.app/main.jsbundle": len(expected_js)},
+    )
+    try:
+        data_bounded, reason = ios_snap.read_file_bounded("Payload/Demo.app/main.jsbundle", 1024)
+        assert reason is None and data_bounded == expected_js
+        assert ios_snap.file_read_ledger.failure_for("Payload/Demo.app/main.jsbundle") is None
+        # 越出 app_root 白名单的条目绝不允许回读
+        assert ios_snap.read_file("Payload/Other.app/secret.js") is None
+    finally:
+        ios_snap.close_read_session()
+
+    # 2) Windows .zip（含反斜杠原始条目名）走单次隔离 worker 回读 + windows_pe 非压缩包严格拒绝
+    win_zip = tmp_path / "app.zip"
+    win_js = b"export const host = 'win.synthetic.test';"
+    with zipfile.ZipFile(win_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("resources\\app\\bundle.js", win_js)
+    win_sha = hashlib.sha256(win_zip.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(parser_worker, "_use_persistent_session", lambda: False)
+    win_snap = SnapshotContext(
+        package_name="demo.win.app",
+        manifest_xml="",
+        platform="windows",
+        config=AnalysisConfig(online=False),
+        apk_path=str(win_zip),
+        extra_dex_paths=[],
+        jadx_cache_root=None,
+        jadx_baseline_index=None,
+        permissions=[],
+        components=ComponentSet(),
+        dex_strings=(),
+        file_list=["resources/app/bundle.js"],
+        native_libs=[],
+        certificates=[],
+        files={"__fxapk_windows_pe__.json": json.dumps({"input_kind": "windows_zip"}).encode("utf-8")},
+        sample_sha256=win_sha,
+        parser_limits=limits.to_dict(),
+        declared_sizes={"resources/app/bundle.js": len(win_js)},
+    )
+    assert win_snap.read_file("resources/app/bundle.js") == win_js
+    raw_over, over_reason = win_snap.read_file_bounded("resources/app/bundle.js", 8)
+    assert raw_over is None and over_reason == "declared_over_cap"
+
+    pe_snap = SnapshotContext(
+        package_name="demo.pe",
+        manifest_xml="",
+        platform="windows",
+        config=AnalysisConfig(online=False),
+        apk_path=str(win_zip),
+        extra_dex_paths=[],
+        jadx_cache_root=None,
+        jadx_baseline_index=None,
+        permissions=[],
+        components=ComponentSet(),
+        dex_strings=(),
+        file_list=["resources/app/bundle.js"],
+        native_libs=[],
+        certificates=[],
+        files={"__fxapk_windows_pe__.json": json.dumps({"input_kind": "windows_pe"}).encode("utf-8")},
+        sample_sha256=win_sha,
+        parser_limits=limits.to_dict(),
+        declared_sizes={"resources/app/bundle.js": len(win_js)},
+    )
+    assert pe_snap.read_file("resources/app/bundle.js") is None
+    assert pe_snap.file_read_ledger.failure_for("resources/app/bundle.js") == "unavailable_context"
+
+

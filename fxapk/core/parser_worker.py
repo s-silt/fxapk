@@ -204,7 +204,11 @@ def _read_request(path: str) -> dict[str, Any]:
             "version", "operation", "apk_path", "expected_sha256", "file_path",
             "declared_sizes", "parser_limits", "max_bytes",
         }
-        if set(value) != expected:
+        keys = set(value)
+        if not (expected <= keys <= (expected | {"platform"})):
+            raise ValueError("parser_invalid_request")
+        req_plat = value.get("platform", "android")
+        if not isinstance(req_plat, str) or req_plat not in {"android", "ios", "windows"}:
             raise ValueError("parser_invalid_request")
     return value
 
@@ -982,8 +986,10 @@ def run_parser_read(
     limits: ParserLimits,
     declared_sizes: dict[str, int],
     max_bytes: int | None = None,
+    platform: str = "android",
 ) -> tuple[bytes | None, str | None, str | None]:
-    request = {
+    norm_plat = (platform.strip().lower() if isinstance(platform, str) else "") or "android"
+    request: dict[str, Any] = {
         "version": IPC_VERSION,
         "operation": "read_file",
         "apk_path": apk_path,
@@ -996,6 +1002,8 @@ def run_parser_read(
         # Caller's per-member cap, enforced by the child at actual decode (None = generic limits).
         "max_bytes": max_bytes,
     }
+    if norm_plat != "android":
+        request["platform"] = norm_plat
     try:
         response = _run_operation(request, limits)
     except ParserBridgeError as exc:
@@ -1187,6 +1195,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         file_path = request.get("file_path")
         declared_sizes = request.get("declared_sizes")
         max_bytes = request.get("max_bytes")
+        raw_plat = request.get("platform", "android")
         if (
             not isinstance(apk_path, str)
             or not isinstance(expected_sha256, str)
@@ -1197,11 +1206,85 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 for key, size in declared_sizes.items()
             )
             or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0))
+            or not isinstance(raw_plat, str)
+            or raw_plat not in {"android", "ios", "windows"}
         ):
             raise ValueError("parser_invalid_request")
-        from fxapk.core.apk import _MEMBER_READ_CAP, _MemberReadCap
+        from fxapk.core.apk import _MEMBER_READ_CAP, _MemberReadCap, _open_shared_readonly
+        from fxapk.core.bounded_io import is_symlink_or_reparse_stat
         from fxapk.core.integrity import sha256_file
         from fxapk.core.snapshot import SnapshotContext
+
+        if raw_plat != "android":
+            try:
+                st_before = os.lstat(apk_path)
+                if is_symlink_or_reparse_stat(st_before) or not stat.S_ISREG(st_before.st_mode):
+                    raise OSError("non-regular sample path")
+                fh = _open_shared_readonly(apk_path)
+            except OSError:
+                return {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Sample input changed since the parser snapshot was created.",
+                }
+            try:
+                hasher = hashlib.sha256()
+                chunk_hashes: list[bytes] = []
+                fh.seek(0)
+                while True:
+                    chunk = _read_exact_up_to(fh, _SESSION_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    chunk_hashes.append(hashlib.sha256(chunk).digest())
+                fsize = fh.tell()
+                if not expected_sha256 or hasher.hexdigest() != expected_sha256:
+                    return {
+                        "version": IPC_VERSION,
+                        "kind": "error",
+                        "reason": "parser_input_changed",
+                        "message": "Sample input changed since the parser snapshot was created.",
+                    }
+                zip_stream = _open_zip_compat_stream(fh, fsize)
+                oneshot_norm_holder: list[dict[str, zipfile.ZipInfo | None] | None] = [None]
+                with zipfile.ZipFile(zip_stream, "r") as zf:
+                    data, failure_reason, decode_bytes = _session_extract_member(
+                        zf,
+                        zip_stream,
+                        [None],
+                        declared_sizes,
+                        file_path,
+                        max_bytes,
+                        chunk_hashes=chunk_hashes,
+                        file_size=fsize,
+                        cd_chunks_holder=set(),
+                        platform=raw_plat,
+                        norm_index_holder=oneshot_norm_holder,
+                    )
+            except (OSError, zipfile.BadZipFile):
+                data, failure_reason, decode_bytes = None, "read_failure", 0
+            finally:
+                fh.close()
+            try:
+                digest_after = sha256_file(apk_path)
+            except OSError:
+                digest_after = ""
+            if digest_after != expected_sha256:
+                return {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Sample input changed while the parser read was running.",
+                }
+            return {
+                "version": IPC_VERSION,
+                "kind": "read_file",
+                "data": base64.b64encode(data).decode("ascii") if data is not None else None,
+                "failure_reason": failure_reason,
+                "parser_limits": limits.to_dict(),
+                "decode_bytes": decode_bytes,
+            }
 
         try:
             digest = sha256_file(apk_path)
@@ -1465,6 +1548,149 @@ class _ChunkVerifiedBinaryStream:
         return bytes(out)
 
 
+class _TrimmedZipStream:
+    """Expose a prefix [0, limit) of a seekable binary stream for archives with trailing padding."""
+
+    def __init__(self, raw: Any, limit: int) -> None:
+        self._raw = raw
+        self._limit = max(0, int(limit))
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._limit + offset
+        else:
+            raise ValueError("invalid whence")
+        if target < 0:
+            raise OSError("negative seek")
+        self._pos = min(target, self._limit)
+        return self._pos
+
+    def read(self, n: int = -1) -> bytes:
+        rem = self._limit - self._pos
+        if rem <= 0:
+            return b""
+        want = rem if (n is None or n < 0 or n > rem) else n
+        if want <= 0:
+            return b""
+        self._raw.seek(self._pos)
+        data = _read_exact_up_to(self._raw, want)
+        self._pos += len(data)
+        return data
+
+
+def _open_zip_compat_stream(raw_fh: Any, file_size: int) -> Any:
+    if file_size >= 22:
+        raw_fh.seek(file_size - 22)
+        tail22 = _read_exact_up_to(raw_fh, 22)
+        if len(tail22) == 22 and tail22[:4] == b"PK\x05\x06":
+            comment_len = struct.unpack_from("<H", tail22, 20)[0]
+            if comment_len == 0:
+                raw_fh.seek(0)
+                return raw_fh
+        win_len = min(file_size, 2 * 1024 * 1024)
+        win_start = file_size - win_len
+        raw_fh.seek(win_start)
+        window = _read_exact_up_to(raw_fh, win_len)
+        pos = len(window) - 22
+        while pos >= 0:
+            idx = window.rfind(b"PK\x05\x06", 0, pos + 4)
+            if idx < 0:
+                break
+            pos = idx - 1
+            if idx + 22 > len(window):
+                continue
+            disk_no, cd_disk, _d_ent, total_ent, cd_size, cd_off, c_len = struct.unpack_from(
+                "<HHHHIIH", window, idx + 4
+            )
+            eocd_abs = win_start + idx
+            trimmed_end = eocd_abs + 22 + c_len
+            if trimmed_end > file_size:
+                continue
+            valid_anchor = False
+            if cd_off == 0xFFFFFFFF or cd_size == 0xFFFFFFFF or total_ent == 0xFFFF:
+                if eocd_abs >= 20:
+                    raw_fh.seek(eocd_abs - 20)
+                    loc = _read_exact_up_to(raw_fh, 20)
+                    if len(loc) == 20 and loc[:4] == b"PK\x06\x07":
+                        z64_off = struct.unpack_from("<Q", loc, 8)[0]
+                        if 0 <= z64_off <= eocd_abs - 56:
+                            raw_fh.seek(z64_off)
+                            z64 = _read_exact_up_to(raw_fh, 4)
+                            valid_anchor = z64 == b"PK\x06\x06"
+            elif disk_no == 0 and cd_disk == 0 and cd_off + cd_size <= eocd_abs:
+                if total_ent == 0 and cd_size == 0:
+                    valid_anchor = True
+                else:
+                    raw_fh.seek(cd_off)
+                    valid_anchor = _read_exact_up_to(raw_fh, 4) == b"PK\x01\x02"
+            if valid_anchor:
+                raw_fh.seek(0)
+                if trimmed_end < file_size:
+                    return _TrimmedZipStream(raw_fh, trimmed_end)
+                return raw_fh
+    raw_fh.seek(0)
+    return raw_fh
+
+
+def _normalize_non_android_zip_name(raw_name: str) -> str | None:
+    norm = raw_name.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    if not norm or norm.endswith("/") or norm.startswith("/"):
+        return None
+    parts = norm.split("/")
+    if any(not p or p in {".", ".."} for p in parts):
+        return None
+    return norm
+
+
+def _resolve_zip_member_info(
+    zf: zipfile.ZipFile,
+    file_path: str,
+    *,
+    platform: str = "android",
+    norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] | None = None,
+) -> tuple[zipfile.ZipInfo | None, str | None]:
+    if platform == "android":
+        try:
+            info = zf.getinfo(file_path)
+            return info, info.filename
+        except KeyError:
+            return None, None
+    default_holder: list[dict[str, zipfile.ZipInfo | None] | None] = [None]
+    holder = norm_index_holder if norm_index_holder is not None else default_holder
+    idx_map = holder[0]
+    if idx_map is None:
+        idx_map = {}
+        for item in zf.infolist():
+            norm = _normalize_non_android_zip_name(item.filename)
+            if norm is None:
+                continue
+            if norm in idx_map:
+                idx_map[norm] = None
+            else:
+                idx_map[norm] = item
+        holder[0] = idx_map
+    matched = idx_map.get(file_path)
+    if matched is None:
+        return None, None
+    return matched, matched.filename
+
+
 def _session_extract_member(
     zf: zipfile.ZipFile,
     fh: Any,
@@ -1476,6 +1702,8 @@ def _session_extract_member(
     chunk_hashes: list[bytes] | None = None,
     file_size: int | None = None,
     cd_chunks_holder: set[int] | None = None,
+    platform: str = "android",
+    norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] | None = None,
 ) -> tuple[bytes | None, str | None, int]:
     from fxapk.core.apk import (
         ApkInputChangedError,
@@ -1489,10 +1717,12 @@ def _session_extract_member(
         _measure_other_decoding,
     )
 
+    if platform != "android" and file_path not in declared_sizes:
+        return None, "unavailable_context", 0
     declared = declared_sizes.get(file_path)
     if declared is not None and declared > _MAX_DECOMPRESSED_FILE_BYTES:
         return None, "declared_limit", 0
-    is_dex = _is_dex_entry_name(file_path)
+    is_dex = (platform == "android") and _is_dex_entry_name(file_path)
     generic_cap = (
         _MAX_DECOMPRESSED_FILE_BYTES
         if is_dex
@@ -1505,17 +1735,23 @@ def _session_extract_member(
         cap = generic_cap
         member_bound = False
 
-    try:
-        info = zf.getinfo(file_path)
-    except KeyError:
+    info, actual_zip_name = _resolve_zip_member_info(
+        zf, file_path, platform=platform, norm_index_holder=norm_index_holder
+    )
+    if info is None or actual_zip_name is None:
         return None, "read_failure", 0
 
+    untrimmed_fh = fh._raw if isinstance(fh, _TrimmedZipStream) else fh
     vstream: _ChunkVerifiedBinaryStream | None = (
-        _ChunkVerifiedBinaryStream(fh, chunk_hashes, file_size)
+        _ChunkVerifiedBinaryStream(untrimmed_fh, chunk_hashes, file_size)
         if chunk_hashes is not None and file_size is not None
         else None
     )
-    read_fh: Any = vstream if vstream is not None else fh
+    read_fh: Any = (
+        _TrimmedZipStream(vstream, fh._limit)
+        if vstream is not None and isinstance(fh, _TrimmedZipStream)
+        else (vstream if vstream is not None else fh)
+    )
 
     # Fast path only when local header and central directory agree on method and sizes;
     # any disagreement delegates to the shared local-header-aware bounded extractor so
@@ -1655,8 +1891,8 @@ def _session_extract_member(
             try:
                 result_data, _ind = _bounded_extract_file_based_on_header_info(
                     read_fh,
-                    ze.get_local_header_dict(file_path),
-                    ze.get_central_directory_entry_dict(file_path),
+                    ze.get_local_header_dict(actual_zip_name),
+                    ze.get_central_directory_entry_dict(actual_zip_name),
                 )
             except ApkInputChangedError:
                 raise
@@ -1697,15 +1933,19 @@ def _verify_member_span_chunks(
     chunk_hashes: list[bytes],
     file_size: int,
     expected_sha256: str,
+    *,
+    platform: str = "android",
+    norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Verify the 256 KiB chunk(s) spanning *file_path* and return (ok, span_receipt)."""
     from fxapk.core.apk import _open_shared_readonly
     from fxapk.core.bounded_io import is_symlink_or_reparse_stat
     from fxapk.core.integrity import sha256_file
 
-    try:
-        info = zf.getinfo(file_path)
-    except KeyError:
+    info, _ = _resolve_zip_member_info(
+        zf, file_path, platform=platform, norm_index_holder=norm_index_holder
+    )
+    if info is None:
         return True, None
     lh_off = info.header_offset
     if lh_off < 0 or lh_off + 30 > file_size:
@@ -1815,24 +2055,28 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
             if not raw_cfg or len(raw_cfg) > _REQUEST_MAX_BYTES:
                 raise ValueError("parser_invalid_request")
             cfg = _loads(raw_cfg)
+            req_base_keys = {
+                "version",
+                "apk_path",
+                "expected_sha256",
+                "declared_sizes_path",
+                "temp_dir",
+                "parser_limits",
+            }
+            raw_session_plat = cfg.get("platform", "android") if isinstance(cfg, dict) else None
             if (
                 not isinstance(cfg, dict)
-                or set(cfg)
-                != {
-                    "version",
-                    "apk_path",
-                    "expected_sha256",
-                    "declared_sizes_path",
-                    "temp_dir",
-                    "parser_limits",
-                }
+                or not (req_base_keys <= set(cfg) <= (req_base_keys | {"platform"}))
                 or cfg.get("version") != IPC_VERSION
                 or not isinstance(cfg.get("apk_path"), str)
                 or not isinstance(cfg.get("expected_sha256"), str)
                 or not isinstance(cfg.get("declared_sizes_path"), str)
                 or not isinstance(cfg.get("temp_dir"), str)
+                or not isinstance(raw_session_plat, str)
+                or raw_session_plat not in {"android", "ios", "windows"}
             ):
                 raise ValueError("parser_invalid_request")
+            session_platform: str = raw_session_plat
             limits = _limits_from_request(cfg["parser_limits"])
             declared_raw = _loads(Path(cfg["declared_sizes_path"]).read_bytes())
             if not isinstance(declared_raw, dict) or any(
@@ -1916,8 +2160,10 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                     },
                 )
                 return 0
-            fh.seek(0)
-            zf = zipfile.ZipFile(fh, "r")
+            zip_stream = _open_zip_compat_stream(fh, file_size) if session_platform != "android" else fh
+            if zip_stream is fh:
+                fh.seek(0)
+            zf = zipfile.ZipFile(zip_stream, "r")
         except (OSError, zipfile.BadZipFile) as exc:
             fh.close()
             _write_session_line(
@@ -1933,6 +2179,7 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
 
         zip_entry_holder: list[Any] = [None]
         cd_chunks_holder: set[int] = set()
+        norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] = [None]
         limits_dict = limits.to_dict()
         try:
             _write_session_line(
@@ -1991,7 +2238,14 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                         raise ValueError("parser_invalid_request")
 
                     span_ok_before, _ = _verify_member_span_chunks(
-                        apk_path, zf, file_path, chunk_hashes, file_size, expected_sha256
+                        apk_path,
+                        zf,
+                        file_path,
+                        chunk_hashes,
+                        file_size,
+                        expected_sha256,
+                        platform=session_platform,
+                        norm_index_holder=norm_index_holder,
                     )
                     if not _check_apk_fresh(
                         apk_path, stat_sig, expected_sha256
@@ -2014,7 +2268,7 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                     try:
                         data, failure_reason, decode_bytes = _session_extract_member(
                             zf,
-                            fh,
+                            zip_stream,
                             zip_entry_holder,
                             declared_sizes,
                             file_path,
@@ -2022,6 +2276,8 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                             chunk_hashes=chunk_hashes,
                             file_size=file_size,
                             cd_chunks_holder=cd_chunks_holder,
+                            platform=session_platform,
+                            norm_index_holder=norm_index_holder,
                         )
                     except ApkInputChangedError:
                         data = None
@@ -2039,7 +2295,14 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                         continue
 
                     span_ok_after, span_receipt = _verify_member_span_chunks(
-                        apk_path, zf, file_path, chunk_hashes, file_size, expected_sha256
+                        apk_path,
+                        zf,
+                        file_path,
+                        chunk_hashes,
+                        file_size,
+                        expected_sha256,
+                        platform=session_platform,
+                        norm_index_holder=norm_index_holder,
                     )
                     if not _check_apk_fresh(
                         apk_path, stat_sig, expected_sha256
@@ -2233,6 +2496,7 @@ class ParserReadSession:
         declared_sizes: dict[str, int],
         limits: ParserLimits,
         deadline: float | None = None,
+        platform: str = "android",
     ) -> None:
         from fxapk.core.proctree import OwnedProcessSession, OwnedSessionError
 
@@ -2297,17 +2561,21 @@ class ParserReadSession:
                         separators=(",", ":"),
                     ).encode("utf-8")
                 )
+                norm_plat = (platform.strip().lower() if isinstance(platform, str) else "") or "android"
+                startup_payload: dict[str, Any] = {
+                    "version": IPC_VERSION,
+                    "apk_path": apk_path,
+                    "expected_sha256": expected_sha256,
+                    "declared_sizes_path": str(declared_path),
+                    "temp_dir": str(temp_root),
+                    "parser_limits": limits.to_dict(),
+                }
+                if norm_plat != "android":
+                    startup_payload["platform"] = norm_plat
                 startup_path = temp_root / "startup.json"
                 startup_path.write_bytes(
                     json.dumps(
-                        {
-                            "version": IPC_VERSION,
-                            "apk_path": apk_path,
-                            "expected_sha256": expected_sha256,
-                            "declared_sizes_path": str(declared_path),
-                            "temp_dir": str(temp_root),
-                            "parser_limits": limits.to_dict(),
-                        },
+                        startup_payload,
                         ensure_ascii=False,
                         allow_nan=False,
                         separators=(",", ":"),
