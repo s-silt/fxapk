@@ -841,12 +841,14 @@ def snippet_around(text: str, m: object, radius: int = 60) -> str:
     return f"{prefix}{seg}{suffix}"
 
 
-_CAP_OVER_REASONS: frozenset[str] = frozenset({
-    "declared_over_cap",
-    "actual_over_cap",
+_GLOBAL_LIMIT_REASONS: frozenset[str] = frozenset({
     "declared_limit",
     "extract_limit",
     "oversize",
+})
+_CAP_OVER_REASONS: frozenset[str] = frozenset({
+    "declared_over_cap",
+    "actual_over_cap",
 })
 
 
@@ -863,9 +865,11 @@ def read_member_bounded(
     返回 ``(data, gap_kind, consumed_bytes)``，其中 ``gap_kind`` 为 ``None``、
     ``"oversize_skipped"``、``"budget_exhausted"`` 或 ``"read_failed"``。
     """
-    cap = max_bytes if remaining_budget is None else min(max_bytes, remaining_budget)
-    if cap <= 0:
+    if remaining_budget is not None and remaining_budget <= 0:
         return None, "budget_exhausted", 0
+    if max_bytes <= 0:
+        return None, "oversize_skipped", 0
+    cap = max_bytes if remaining_budget is None else min(max_bytes, remaining_budget)
 
     declared: Any = None
     for getter_name in ("original_declared_size", "declared_size"):
@@ -893,7 +897,7 @@ def read_member_bounded(
             res = bounded_fn(path, cap)
         except Exception:
             logger.exception("[%s] 有界读取成员失败：%s", analyzer_name, path)
-            return None, "read_failed", cap
+            return None, "read_failed", 0
         if isinstance(res, tuple) and len(res) == 2:
             raw, reason = res
             reason_s = str(reason or "").strip().lower()
@@ -908,14 +912,26 @@ def read_member_bounded(
                 prefetched = getattr(ctx, "_files", None)
                 if isinstance(prefetched, dict) and path in prefetched:
                     pre_val = prefetched.get(path)
-                    if isinstance(pre_val, (bytes, bytearray)):
+                    if isinstance(pre_val, str):
+                        b = pre_val.encode("utf-8", errors="replace")
+                    elif isinstance(pre_val, (bytes, bytearray)):
                         b = bytes(pre_val)
-                        if len(b) > max_bytes:
-                            return None, "oversize_skipped", 0
-                        if remaining_budget is not None and len(b) > remaining_budget:
-                            return None, "budget_exhausted", 0
-                        return b, None, len(b)
+                    else:
+                        return None, None, 0
+                    if len(b) > max_bytes:
+                        return None, "oversize_skipped", 0
+                    if remaining_budget is not None and len(b) > remaining_budget:
+                        return None, "budget_exhausted", 0
+                    return b, None, len(b)
+                try:
+                    known_files = ctx.list_files()
+                    if isinstance(known_files, Iterable) and path not in set(known_files):
+                        return None, None, 0
+                except Exception:
+                    logger.debug("[%s] missing_declaration 核验路径存在性失败：%s", analyzer_name, path, exc_info=True)
                 return None, "read_failed", 0
+            if reason_s in _GLOBAL_LIMIT_REASONS:
+                return None, "oversize_skipped", 0
             if reason_s in _CAP_OVER_REASONS:
                 gap = "budget_exhausted" if (remaining_budget is not None and cap < max_bytes) else "oversize_skipped"
                 cost = cap if reason_s == "actual_over_cap" else 0
@@ -945,9 +961,9 @@ def read_member_bounded(
     else:
         return None, None, 0
     if len(b) > max_bytes:
-        return None, "oversize_skipped", len(b)
+        return None, "oversize_skipped", 0
     if remaining_budget is not None and len(b) > remaining_budget:
-        return None, "budget_exhausted", len(b)
+        return None, "budget_exhausted", 0
     return b, None, len(b)
 
 
@@ -1527,6 +1543,7 @@ def _read_so_windows_bounded(
     hard_cap = min(max_lib_bytes, _MAX_DECOMPRESSED_FILE_BYTES)
     if remaining_budget <= 0:
         return None, "budget_exhausted", 0
+    consumed = 0
     try:
         with zipfile.ZipFile(zip_path) as zf:
             info = zf.getinfo(entry)
@@ -1561,7 +1578,6 @@ def _read_so_windows_bounded(
                         return _sample_so(full, window), None, consumed
                     return buf, None, consumed
 
-                consumed = 0
                 head = fp.read(window)
                 consumed += len(head)
                 mid_start = size // 2
@@ -1574,16 +1590,19 @@ def _read_so_windows_bounded(
                 probe = fp.read(1)
                 if probe:
                     consumed += len(probe)
-                    if size >= hard_cap:
+                    if consumed > hard_cap:
                         return None, "oversize_skipped", consumed
-                    if size >= remaining_budget:
+                    if consumed > remaining_budget:
                         return None, "budget_exhausted", consumed
+                    return None, "fallback", consumed
+                if consumed < size:
+                    return None, "fallback", consumed
                 return head + mid + tail, None, consumed
     except KeyError:
         return None, "fallback", 0
     except Exception:
         logger.debug("[so] 流式三窗读失败，回退有界读：%s!%s", zip_path, entry, exc_info=True)
-        return None, "fallback", 0
+        return None, "fallback", consumed
 
 
 def _read_so_windows(zip_path: str, entry: str, window: int) -> bytes | None:

@@ -110,3 +110,43 @@ def test_collect_app_so_string_blobs_enforces_streaming_total_budget(tmp_path) -
     assert [p for p, _ in blobs] == ["lib/arm64-v8a/libcustom_a.so"]
     assert "alpha_marker_one" in blobs[0][1]
     assert stats == {"oversize_skipped": 1, "budget_exhausted": 1}
+
+
+def test_read_member_bounded_zero_cost_on_exception_and_missing_optional_path() -> None:
+    """A38 对抗回归：read_file_bounded 抛异常不得虚扣全额 cap 致盲后续库；不存在的可选路径 missing_declaration 不得误报 read_failed。"""
+    from fxapk.analyzers._common import iter_bounded_so_bytes, read_member_bounded
+
+    class _ExcCtx:
+        def list_files(self) -> list[str]:
+            return ["lib/arm64-v8a/lib00_bad.so", "lib/arm64-v8a/lib01_good.so"]
+
+        def declared_size(self, path: str) -> int | None:
+            return {"lib/arm64-v8a/lib00_bad.so": 16, "lib/arm64-v8a/lib01_good.so": 32}.get(path)
+
+        def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+            if path == "assets/optional_absent.json":
+                return None, "missing_declaration"
+            if path == "lib/arm64-v8a/lib00_bad.so":
+                raise OSError("corrupt member")
+            return b"GOOD_PAYLOAD_BYTES", None
+
+        def read_file(self, path: str) -> bytes | None:
+            return None
+
+    ctx = _ExcCtx()
+    assert read_member_bounded(ctx, "probe", "assets/optional_absent.json", max_bytes=1024) == (None, None, 0)  # type: ignore[arg-type]
+
+    so_stats: dict[str, int] = {}
+    yielded = list(
+        iter_bounded_so_bytes(
+            ctx,  # type: ignore[arg-type]
+            "probe",
+            ctx.list_files(),
+            max_bytes=64 * 1024 * 1024,
+            max_total_bytes=32 * 1024 * 1024,
+            stats=so_stats,
+        )
+    )
+    assert yielded == [("lib/arm64-v8a/lib01_good.so", b"GOOD_PAYLOAD_BYTES")]
+    assert so_stats == {"read_failed": 1}
+    assert "budget_exhausted" not in so_stats

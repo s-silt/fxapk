@@ -116,7 +116,7 @@ INSUFFICIENT = _INSUFFICIENT
 #: 运行时这一维是「跑了、但没有可读输入」，既不是纯静态，也不是「看过、无行为」。
 RUNTIME_REPORT_NOT_LISTED = "runtime_report_not_listed"
 
-_DEX_COVERAGE_ANALYZERS: list[str] = ["dex_obfuscation"]
+_DEX_COVERAGE_KEYS: tuple[str, ...] = ("dex_obfuscation_budget_exhausted",)
 _NATIVE_COVERAGE_ANALYZERS: list[str] = [
     "api_surface_native",
     "build_provenance",
@@ -139,10 +139,13 @@ _RESOURCE_COVERAGE_ANALYZERS: list[str] = [
     "sms_forwarding",
     "uniapp",
     "wallet_secret",
+    "web_inline_config",
+    "web_redirect_chain",
+    "web_request_recipe",
     "webview_jsbridge",
 ]
-_DEX_COVERAGE_PREFIXES: tuple[str, ...] = tuple(f"{a}_" for a in _DEX_COVERAGE_ANALYZERS)
 _NATIVE_COVERAGE_PREFIXES: tuple[str, ...] = tuple(f"{a}_" for a in _NATIVE_COVERAGE_ANALYZERS)
+_RESOURCE_COVERAGE_PREFIXES: tuple[str, ...] = tuple(f"{a}_" for a in _RESOURCE_COVERAGE_ANALYZERS)
 
 #: 每个可见性维度实际消费的 ``report.meta`` 原始信号键。快照会记录本轮见到的键集合，
 #: 让后续刷新能区分「合法新增信号」与「旧报告被裁掉了部分输入」。
@@ -152,7 +155,7 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
         "platform", "dex_available", "dex_parse_failed", "dex_scanned", "dex_strings_truncated", "dex_string_pool",
         "is_hardened", "hardening_structural", "extra_dex_visibility", "artifact_lineage", "unpacked",
         "main_dex_visibility", "dex_decode_visibility", "parser_execution",
-        *sorted(iter_coverage_meta_keys(_DEX_COVERAGE_ANALYZERS)),
+        *_DEX_COVERAGE_KEYS,
     ),
     "java": ("analyzer_receipts", "jadx_receipt", "jadx_scan_truncated", "jadx_status"),
     "native": (
@@ -456,7 +459,7 @@ def _dex_deobf_partial(meta: dict) -> dict | None:
 
 
 def _dex_coverage_gap_rule(meta: dict) -> dict | None:
-    gaps = {k: v for k, v in collect_coverage(meta).items() if k.startswith(_DEX_COVERAGE_PREFIXES)}
+    gaps = {k: v for k, v in collect_coverage(meta).items() if k in _DEX_COVERAGE_KEYS}
     if not gaps:
         return None
     detail = "、".join(f"{k}={v}" for k, v in sorted(gaps.items()))
@@ -1204,10 +1207,8 @@ def _resource_read_failed_rule(meta: dict) -> dict | None:
 
 
 def _resource_coverage_gap_rule(meta: dict) -> dict | None:
-    # ★各关键词/资源分析器自报的资源面覆盖缺口（core/coverage.py 的协议），必须先于「已扫描 N 个 →
-    #   COMPLETE」；排除专属于 DEX / native 维度的覆盖缺口键，防止跨源串味污染。
-    excluded_prefixes = (*_DEX_COVERAGE_PREFIXES, *_NATIVE_COVERAGE_PREFIXES)
-    gaps = {k: v for k, v in collect_coverage(meta).items() if not k.startswith(excluded_prefixes)}
+    # ★正向白名单匹配资源分析器覆盖缺口，严防非资源源覆盖度键跨源污染 resource 可见性。
+    gaps = {k: v for k, v in collect_coverage(meta).items() if k.startswith(_RESOURCE_COVERAGE_PREFIXES)}
     if not gaps:
         return None
     detail = "、".join(f"{key}={value}" for key, value in sorted(gaps.items()))
