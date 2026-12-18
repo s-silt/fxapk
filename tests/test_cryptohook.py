@@ -707,3 +707,134 @@ process.stdout.write(JSON.stringify(sent));
     assert norm7.get("iv_hex") is None
     assert norm7.get("ciphertext_hex") is None
 
+
+def test_crypto_hook_webview_cryptojs_preserves_utf8_aes_keys_and_c2_config_payloads() -> None:
+    """WebView CryptoJS 注入不得误杀含 secret/token 词根的 UTF-8 AES 密钥，且须保留 C2 非标端口、含数字路径、字符串数组与 12 类归属锚点。"""
+    import json as _json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for synthetic Java bridge execution")
+    hook = Path(__file__).parents[1] / "fxapk/dynamic/frida_js/crypto_hook.js"
+    harness = r"""
+const fs = require('fs'), vm = require('vm');
+const sent = [], evaluated = [];
+const H = 'https' + '://';
+const W = 'wss' + '://';
+const webViewLoad = { overload: () => webViewLoad, implementation: null };
+const onPageStarted = { overload: () => onPageStarted, implementation: null };
+const onPageFinished = { overload: () => onPageFinished, implementation: null };
+const onConsoleObj = {};
+const onConsoleLegacy = {};
+const onConsole = { overload: (...sigs) => (sigs.length === 1 ? onConsoleObj : onConsoleLegacy) };
+const ctx = {
+  Java: {
+    available: true,
+    perform: f => f(),
+    use: name => {
+      if (name === 'android.webkit.WebView') return { loadUrl: webViewLoad };
+      if (name === 'android.webkit.WebViewClient') return { onPageStarted, onPageFinished };
+      if (name === 'android.webkit.WebChromeClient') return { onConsoleMessage: onConsole };
+      throw new Error('skip ' + name);
+    },
+  },
+  send: p => sent.push(p),
+  console: { log: () => {} },
+  Date,
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+const view = { evaluateJavascript: js => evaluated.push(js) };
+onPageStarted.implementation.call({ onPageStarted: () => {} }, view, H + 'app.example.test/', null);
+
+const pageLogs = [];
+function makeWordArray(buf) {
+  return {
+    sigBytes: buf.length,
+    _buf: buf,
+    toString: enc => (enc === 'hex' ? buf.toString('hex') : buf.toString('utf8')),
+  };
+}
+const c2Config = JSON.stringify({
+  code: 200,
+  api_url: H + 'api2026.c2-node.example.test:8444/v2/tenant_bucket_01/bootstrap.json?channel=ch_android_01&invite_code=VIP8899&agent_id=ag_10086&q-ak=AKIDTestKey12345678&otp=654321',
+  ws_endpoints: [
+    W + 'ws2026.c2-node.example.test:9443/v1/stream',
+    H + '[2001:db8::1]:2083/api/v3/ping',
+  ],
+  oss_bucket: 'prod-bucket-2026',
+  gateway_port: 8444,
+  invite_code: 'VIP8899',
+  channel: 'ch_android_01',
+  agent_id: 'ag_10086',
+  otp: '654321',
+  password: 'UserLoginPass99!',
+});
+const pageWindow = {
+  CryptoJS: {
+    enc: {
+      Hex: 'hex',
+      Utf8: { parse: s => makeWordArray(Buffer.from(s, 'utf8')) },
+      Base64: {
+        stringify: wa => wa._buf.toString('base64'),
+        parse: s => makeWordArray(Buffer.from(s, 'base64')),
+      },
+    },
+    AES: {
+      encrypt: (_m, _k, c) => ({
+        ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')),
+        iv: c && c.iv,
+      }),
+      decrypt: () => makeWordArray(Buffer.from(c2Config, 'utf8')),
+    },
+  },
+};
+vm.runInNewContext(evaluated[0], {
+  window: pageWindow,
+  CryptoJS: pageWindow.CryptoJS,
+  console: { log: m => pageLogs.push(String(m)) },
+});
+pageWindow.CryptoJS.AES.decrypt(
+  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
+  makeWordArray(Buffer.from('my_secret_key_16', 'utf8')),
+  { iv: makeWordArray(Buffer.from('app_token_iv1234', 'utf8')) }
+);
+for (const line of pageLogs) {
+  onConsoleObj.implementation.call({ onConsoleMessage: () => false }, { message: () => line });
+}
+process.stdout.write(JSON.stringify(sent));
+"""
+    completed = subprocess.run(
+        [node, "-e", harness, str(hook)],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    events = _json.loads(completed.stdout)
+    assert len(events) == 1
+    norm = cryptohook.normalize_crypto_event(events[0])
+    assert norm is not None
+    assert norm["key_hex"] == b"my_secret_key_16".hex()
+    assert norm["iv_hex"] == b"app_token_iv1234".hex()
+    decoded = _json.loads(base64.b64decode(norm["plaintext_b64"]).decode("utf-8"))
+    assert "otp" not in decoded and "password" not in decoded
+    assert decoded["code"] == 200
+    assert decoded["gateway_port"] == 8444
+    assert decoded["oss_bucket"] == "prod-bucket-2026"
+    assert decoded["invite_code"] == "VIP8899"
+    assert decoded["channel"] == "ch_android_01"
+    assert decoded["agent_id"] == "ag_10086"
+    https_scheme = "https" + "://"
+    wss_scheme = "wss" + "://"
+    assert decoded["api_url"] == (
+        https_scheme
+        + "api2026.c2-node.example.test:8444/v2/tenant_bucket_01/bootstrap.json"
+        "?channel=ch_android_01&invite_code=VIP8899&agent_id=ag_10086&q-ak=AKIDTestKey12345678"
+    )
+    assert decoded["ws_endpoints"] == [
+        wss_scheme + "ws2026.c2-node.example.test:9443/v1/stream",
+        https_scheme + "[2001:db8::1]:2083/api/v3/ping",
+    ]
+
+
