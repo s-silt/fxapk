@@ -21,13 +21,50 @@ def _strip_ipv6_brackets(value: str) -> str:
     return text
 
 
+def _split_host_and_optional_port(raw: str) -> tuple[str, int | None]:
+    text = raw.strip()
+    if text.startswith("["):
+        rb = text.find("]")
+        if rb == -1:
+            raise ValueError("non_public_address")
+        inner = text[1:rb]
+        if ":" not in inner:
+            raise ValueError("non_public_address")
+        tail = text[rb + 1 :]
+        if not tail:
+            return inner, None
+        if tail.startswith(":") and tail[1:].isascii() and tail[1:].isdigit():
+            port_val = int(tail[1:])
+            if 1 <= port_val <= 65535:
+                return inner, port_val
+        raise ValueError("invalid_port")
+    if text.count(":") == 1:
+        h_cand, p_cand = text.split(":", 1)
+        if p_cand.isascii() and p_cand.isdigit():
+            port_val = int(p_cand)
+            if 1 <= port_val <= 65535:
+                return h_cand, port_val
+            raise ValueError("invalid_port")
+    return text, None
+
+
 def _canonical_ip_literal(value: str) -> str | None:
+    if "%" in value:
+        raise ValueError("non_public_address")
     candidate = _strip_ipv6_brackets(value)
-    if not candidate or "%" in candidate:
+    if not candidate:
         return None
     try:
         return str(ipaddress.ip_address(candidate))
     except ValueError:
+        last = candidate.rstrip(".").rsplit(".", 1)[-1].lower()
+        is_hex = (
+            last.startswith("0x")
+            and len(last) > 2
+            and all(c in "0123456789abcdef" for c in last[2:])
+        )
+        if any(c in candidate for c in ":[]") or last.isdigit() or is_hex:
+            raise ValueError("non_public_address") from None
         return None
 
 
@@ -211,18 +248,21 @@ class _DeadlineSocket:
 class PinnedConnection(http.client.HTTPConnection):
     def __init__(self, request: dict[str, Any], address: str | Sequence[str], *, timeout: float | None = None):
         timeout = 15 if timeout is None else timeout
-        raw_host = str(request["host"]).strip()
-        http_host = (
-            f"[{raw_host}]"
-            if (":" in raw_host and not raw_host.startswith("["))
-            else raw_host
-        )
-        super().__init__(http_host, request["port"], timeout=timeout)
+        clean_host, parsed_port = _split_host_and_optional_port(str(request["host"]))
+        _canonical_ip_literal(clean_host)
+        req_port = request.get("port")
+        port = parsed_port if req_port is None else req_port
+        if port is None:
+            port = 443 if request.get("scheme") == "https" else 80
+        super().__init__(clean_host, port, timeout=timeout)
         self.addresses = [address] if isinstance(address, str) else list(address)
         self.address = self.addresses[0] if self.addresses else ""
         self.tls = request["scheme"] == "https"
         raw_sni = request.get("sni")
-        sni_candidate = raw_sni.strip() if isinstance(raw_sni, str) and raw_sni.strip() else self.host
+        if isinstance(raw_sni, str) and raw_sni.strip():
+            sni_candidate, _ = _split_host_and_optional_port(raw_sni)
+        else:
+            sni_candidate = self.host
         sni_ip = _canonical_ip_literal(sni_candidate)
         self._verify_ip: str | None = sni_ip
         self.sni: str | None = None if sni_ip is not None else sni_candidate

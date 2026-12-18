@@ -80,6 +80,12 @@ def test_ipv6_url_host_validation_and_tail_stripping() -> None:
     assert parse_ipv6("[2001:DB8::1]") is not None
     assert str(parse_ip("[2001:DB8::1]")) == "2001:db8::1"
     assert host_is_private("[::1]") is True
+    assert host_is_private("[::1]:8443") is True
     assert host_is_private("[fe80::1]") is True
     assert host_is_private("[2001:db8::1]") is True
+    assert host_is_private("[2002:0a00:0001::1]:8443") is True
+    assert host_is_private("[64:ff9b::10.0.0.1]") is True  # leak-scan: allow RFC 6052 NAT64 内嵌私网自测
+    assert host_from_url(h + "[2001:db8::1] :8443/x") == ""
+    assert host_from_url(h + "[2001:db8::1]:80\u00b2/x") == ""
+    assert host_from_url(h + "example.com:99999/x") == ""
 

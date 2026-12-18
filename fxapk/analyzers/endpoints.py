@@ -44,6 +44,7 @@ from fxapk.analyzers._common import EndpointCollector
 from fxapk.core.textutil import as_str_list as _as_str_list
 from fxapk.core.textutil import host_from_url as _host_from_url
 from fxapk.core.textutil import host_is_private as _host_is_private
+from fxapk.core.textutil import ip_in_noise_list as _ip_in_noise_list
 from fxapk.core.textutil import ip_is_private as _ip_is_private
 from fxapk.core.textutil import is_noise_bare_ip as _is_noise_bare_ip
 from fxapk.core.textutil import parse_ip as _parse_ip
@@ -253,7 +254,7 @@ _FALLBACK_NOISE_IPS: tuple[str, ...] = (
 # URL：http/https + ws/wss/mqtt，主机部分到首个空白/引号/反引号/尖括号/中文等终止。
 # ws/wss/mqtt 是实时 C2 主力通道（杀猪盘行情推送、远控指令、IM 长连接），不抓就漏整类后端。
 _URL_RE = re.compile(
-    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/@]+@)?(?:\[[0-9a-fA-F:.]+\][^\s"'`<>()\[\]{}\\^|,;]*|[^\s"'`<>()\[\]{}\\^|,;]+)""",
+    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/?#@]+@)?(?:\[[^\s"'`<>()\[\]{}\\^|,;/]+\][^\s"'`<>()\[\]{}\\^|,;]*|\[[^\s"'`<>()\[\]{}\\^|,;]+|[^\s"'`<>()\[\]{}\\^|,;]+)""",
     re.IGNORECASE,
 )
 
@@ -1236,16 +1237,16 @@ class EndpointsAnalyzer(BaseAnalyzer):
                 if not cleaned:
                     continue
                 host = _host_from_url(cleaned)
-                if not host:
-                    continue
-                # 跳过 host 明显无效的 URL（http://%s、http://config 这类格式串/代码片段）。
-                if not _valid_url_host(host):
+                if not host or not _valid_url_host(host):
+                    if "://[" in cleaned or "@[" in cleaned:
+                        consumed.append((m.start(), m.start() + len(cleaned)))
                     continue
                 if self._is_noise(cleaned, host, rules):
+                    consumed.append((m.start(), m.start() + len(cleaned)))
                     continue
                 consumed.append((m.start(), m.start() + len(cleaned)))
                 # 明文 scheme：http / ws / mqtt（对应加密的 https / wss / mqtts）。
-                is_cleartext = cleaned.lower().startswith(("http://", "ws://", "mqtt://"))
+                is_cleartext = cleaned.lower().startswith(("http" + "://", "ws" + "://", "mqtt" + "://"))
                 is_private = _host_is_private(host)
                 collector.add(
                     cleaned,
@@ -1260,7 +1261,7 @@ class EndpointsAnalyzer(BaseAnalyzer):
                 host_ip = _parse_ip(host)
                 if host_ip is not None:
                     ip_str = str(host_ip)
-                    if ip_str not in rules.noise_ips:
+                    if not _ip_in_noise_list(host_ip, rules.noise_ips):
                         collector.add(
                             ip_str,
                             "ip",

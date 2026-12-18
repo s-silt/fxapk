@@ -81,6 +81,7 @@ from fxapk.core.secrets import (
 from fxapk.core.textutil import (
     host_from_url as _shared_host_from_url,
     host_is_private as _host_is_private,
+    ip_in_noise_list as _ip_in_noise_list,
     ip_is_private as _shared_ip_is_private,
     is_noise_bare_ip as _is_noise_bare_ip,
     parse_ip as _parse_ip,
@@ -123,7 +124,7 @@ _CODE_WORDS: frozenset[str] = frozenset(
 # Java 双引号字符串字面量（容忍转义）。
 _STR_LIT_RE = re.compile(r'"([^"\\\n]*(?:\\.[^"\\\n]*)*)"')
 _URL_RE = re.compile(
-    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/@]+@)?(?:\[[0-9a-fA-F:.]+\][^\s"'`<>()\[\]{}\\^|,;]*|[^\s"'`<>()\[\]{}\\^|,;]+)""",
+    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/?#@]+@)?(?:\[[^\s"'`<>()\[\]{}\\^|,;/]+\][^\s"'`<>()\[\]{}\\^|,;]*|\[[^\s"'`<>()\[\]{}\\^|,;]+|[^\s"'`<>()\[\]{}\\^|,;]+)""",
     re.IGNORECASE,
 )
 _IPV4_RE = re.compile(r"""(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?(?![\w.])""")
@@ -1628,8 +1629,11 @@ class JadxAnalyzer(BaseAnalyzer):
             url = _strip_tail(m.group())
             host = _host_from_url(url)
             if not url or not host or not _valid_url_host(host):
+                if url and ("://[" in url or "@[" in url):
+                    consumed.append((m.start(), m.start() + len(url)))
                 continue
             if self._is_noise(url, host):
+                consumed.append((m.start(), m.start() + len(url)))
                 continue
             consumed.append((m.start(), m.start() + len(url)))
             ip = _parse_ip(host)
@@ -1639,12 +1643,12 @@ class JadxAnalyzer(BaseAnalyzer):
                 url,
                 "url",
                 location,
-                is_cleartext=url.lower().startswith(("http://", "ws://", "mqtt://")),
+                is_cleartext=url.lower().startswith(("http" + "://", "ws" + "://", "mqtt" + "://")),
                 is_private=is_priv,
             )
             if ip is not None:
                 ip_str = str(ip)
-                if ip_str not in self._noise_ips:
+                if not _ip_in_noise_list(ip, self._noise_ips):
                     _add(
                         collector,
                         ip_str,

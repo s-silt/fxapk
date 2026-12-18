@@ -224,4 +224,28 @@ def test_pinned_connection_suppresses_ip_literals_from_tls_sni(monkeypatch):
             conn.connect()
             assert wrapped_calls[-1] == (chk, expected)
 
+    # Adversarial checks: no double-bracket Host header, port-suffixed host/sni cleaned,
+    # and octal/hex/decimal/%zone IP literals rejected fail-closed without calling getaddrinfo.
+    v6_conn = pt.PinnedConnection(
+        {"host": "[2001:db8::5]:8443", "port": None, "scheme": "https", "sni": "[2001:db8::5]:8443"},
+        "2001:db8::5",
+    )
+    assert v6_conn.host == "2001:db8::5"
+    assert v6_conn.port == 8443
+    assert v6_conn.sni is None
+    assert v6_conn._wrap_ipv6(v6_conn.host.encode("ascii")) == b"[2001:db8::5]"  # type: ignore[attr-defined]
+
+    dom_conn = pt.PinnedConnection(
+        {"host": "api2026.example.test:8443", "port": 8443, "scheme": "https", "sni": None},
+        "203.0.113.5",
+    )
+    assert dom_conn.host == "api2026.example.test"
+    assert dom_conn.sni == "api2026.example.test"
+
+    for bad_host in ("0177.0.0.1", "0x7f000001", "2130706433", "[203.0.113.5]", "fe80::1%eth0"):
+        with pytest.raises(ValueError, match="non_public_address"):
+            pt.resolve_public(bad_host, 443, timeout=1.0)
+        with pytest.raises(ValueError, match="non_public_address"):
+            pt.PinnedConnection({"host": bad_host, "port": 443, "scheme": "https"}, "203.0.113.5")
+
 

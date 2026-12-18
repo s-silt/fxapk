@@ -926,6 +926,14 @@ def test_doh_merges_a_and_aaaa_and_supports_ipv6_only_and_quarantines_blocked_v6
     assert v6_only.ok is True
     assert v6_only.data["ips"] == ["2001:db8::99"]
 
+    # Sticky A06 guard: once DoH returns HTTP 200 Status=0 empty on A, even if AAAA times out across
+    # all DoH providers, enrich() must return no_record and NEVER fall back to plaintext UDP/53.
+    fake_requests.responses_by_type["A"] = _FakeResponse({"Status": 0, "Answer": []})
+    fake_requests.responses_by_type["AAAA"] = TimeoutError("aaaa timed out")
+    sticky_res = DnsEnricher().enrich(_ep("sticky-doh200.example.test"))
+    assert sticky_res.ok is False
+    assert sticky_res.error == "no_record"
+
 
 def test_socket_fallback_supports_ipv6_only_domain(
     fake_requests: _FakeRequests,

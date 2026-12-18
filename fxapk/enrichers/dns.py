@@ -198,11 +198,18 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
     """逐个 DoH 提供方解析 A + AAAA 记录并返回值、拒绝项与解析器来源，首个成功提供方即采用。"""
     last_exc: Exception | None = None
     last_rcode_exc: _DohRcodeError | None = None
+    saw_http_200 = False
+    first_http_200_url: str | None = None
+    first_http_200_cnames: list[str] = []
     for url in DOH_URLS:
         try:
             payload_a = _doh_query_one(url, domain, "A")
+            saw_http_200 = True
             ips, rejected = _classify_address_records(payload_a, allowed_types=(_DNS_TYPE_A,))
             cnames = _extract_cnames(payload_a)
+            if first_http_200_url is None:
+                first_http_200_url = url
+                first_http_200_cnames = list(cnames)
             if payload_a.get("Status") == 0:
                 try:
                     payload_aaaa = _doh_query_one(url, domain, "AAAA")
@@ -254,6 +261,14 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
             continue
     if last_rcode_exc is not None:
         raise last_rcode_exc
+    if saw_http_200:
+        return [], first_http_200_cnames, [], {
+            "method": "doh",
+            "resolver": first_http_200_url or DOH_URLS[0],
+            "queried_at": time.time(),
+            "independent_views": 1,
+            "cross_validated": False,
+        }
     if last_exc is not None:
         raise last_exc
     return [], [], [], {}

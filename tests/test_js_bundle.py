@@ -708,4 +708,18 @@ def test_js_bundle_ipv6_mqtts_and_url_denoising_gates() -> None:
     assert "1.2.3.4" not in by_val
     assert "window.hortcut" not in by_val
     assert f"{http_s}{xml_host}/soap/envelope/" not in by_val
+    assert xml_host not in by_val
+
+    # IPv4-mapped noise_ips 与残缺方括号 IPv6 URL 内部不得漏提裸 IP 或路径伪域名。
+    adv_js = (
+        f'const mappedNoise = "{https_s}[::ffff:1.2.3.4]/ping";\n'
+        f'const brokenV6 = "{https_s}[2001:db8::1/leak.example.com";\n'
+        f'const zoneV6 = "{https_s}[fe80::1%eth0]:8443/zone.example.com";\n'
+    )
+    adv_res = _analyze(files={"assets/www/adv.js": adv_js.encode("utf-8")})
+    adv_vals = {ep.value for ep in adv_res.endpoints}
+    assert "::ffff:102:304" not in adv_vals
+    assert "1.2.3.4" not in adv_vals
+    assert "leak.example.com" not in adv_vals
+    assert "zone.example.com" not in adv_vals
 

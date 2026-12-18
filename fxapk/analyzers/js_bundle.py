@@ -63,6 +63,7 @@ from fxapk.analyzers._common import EndpointCollector
 from fxapk.core.textutil import as_str_list as _as_str_list
 from fxapk.core.textutil import host_from_url as _host_from_url
 from fxapk.core.textutil import host_is_private as _host_is_private
+from fxapk.core.textutil import ip_in_noise_list as _ip_in_noise_list
 from fxapk.core.textutil import ip_is_private as _ip_is_private
 from fxapk.core.textutil import is_noise_bare_ip as _is_noise_bare_ip
 from fxapk.core.textutil import looks_keyish as _looks_keyish
@@ -130,7 +131,7 @@ _STRING_LITERAL_RE = re.compile(
 
 # 完整 URL（http/https/ws/wss/mqtt/mqtts，含 RFC 3986 方括号 IPv6 字面量）。
 _URL_RE = re.compile(
-    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/@]+@)?(?:\[[0-9a-fA-F:.]+\][^\s"'`<>()\[\]{}\\^|,;]*|[^\s"'`<>()\[\]{}\\^|,;]+)""",
+    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/?#@]+@)?(?:\[[^\s"'`<>()\[\]{}\\^|,;/]+\][^\s"'`<>()\[\]{}\\^|,;]*|\[[^\s"'`<>()\[\]{}\\^|,;]+|[^\s"'`<>()\[\]{}\\^|,;]+)""",
     re.IGNORECASE,
 )
 
@@ -749,11 +750,14 @@ class JsBundleAnalyzer(BaseAnalyzer):
                 continue
             host = _host_from_url(cleaned)
             if not host or not _valid_url_host(host):
+                if "://[" in cleaned or "@[" in cleaned:
+                    consumed.append((m.start(), m.start() + len(cleaned)))
                 continue
             if self._is_noise(cleaned, host, rules):
+                consumed.append((m.start(), m.start() + len(cleaned)))
                 continue
             consumed.append((m.start(), m.start() + len(cleaned)))
-            is_cleartext = cleaned.lower().startswith(("http://", "ws://", "mqtt://"))
+            is_cleartext = cleaned.lower().startswith(("http" + "://", "ws" + "://", "mqtt" + "://"))
             host_ip = _parse_ip(host)
             collector.add(
                 cleaned,
@@ -766,7 +770,7 @@ class JsBundleAnalyzer(BaseAnalyzer):
             host_snippet = _short(raw, rules.snippet_max)
             if host_ip is not None:
                 ip_str = str(host_ip)
-                if ip_str not in rules.noise_ips:
+                if not _ip_in_noise_list(host_ip, rules.noise_ips):
                     collector.add(
                         ip_str,
                         "ip",

@@ -838,3 +838,118 @@ process.stdout.write(JSON.stringify(sent));
     ]
 
 
+def test_crypto_hook_webview_cryptojs_adversarial_redaction_and_preservation() -> None:
+    """对抗回归：拦截数值态手机号/OTP、passphrase/驼峰凭据、非 UTF-8 单字节伪装口令，同时保留 bootpage/url 数组/小整数归因键与带 JWT 参数的 C2 URL。"""
+    import json as _json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for synthetic Java bridge execution")
+    hook = Path(__file__).parents[1] / "fxapk/dynamic/frida_js/crypto_hook.js"
+    harness = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const sent = [], evaluated = [];
+const H = 'https' + '://';
+const M = 'mqtts' + '://';
+const webViewLoad = { overload: () => webViewLoad, implementation: null };
+const onPageStarted = { overload: () => onPageStarted, implementation: null };
+const onPageFinished = { overload: () => onPageFinished, implementation: null };
+const onConsoleObj = {};
+const onConsoleLegacy = {};
+const onConsole = { overload: (...sigs) => (sigs.length === 1 ? onConsoleObj : onConsoleLegacy) };
+const ctx = {
+  Java: {
+    available: true,
+    perform: f => f(),
+    use: name => {
+      if (name === 'android.webkit.WebView') return { loadUrl: webViewLoad };
+      if (name === 'android.webkit.WebViewClient') return { onPageStarted, onPageFinished };
+      if (name === 'android.webkit.WebChromeClient') return { onConsoleMessage: onConsole };
+      throw new Error('skip ' + name);
+    },
+  },
+  send: p => sent.push(p),
+  console: { log: () => {} },
+  Date,
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+onPageStarted.implementation.call({ onPageStarted: () => {} }, { evaluateJavascript: js => evaluated.push(js) }, H + 'app.example.test/', null);
+
+const pageLogs = [];
+function makeWordArray(buf) {
+  return { sigBytes: buf.length, _buf: buf, toString: enc => (enc === 'hex' ? buf.toString('hex') : buf.toString('utf8')) };
+}
+const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig987654321';
+const payload = JSON.stringify({
+  code: 654321,
+  ok_code: 200,
+  c2_port: 123456,
+  real_port: 8883,
+  phone_num: 13800138000,
+  nums: [1, 13800138000, 654321, 1700000000],
+  passphrase: 'DerivedPassphrase!',
+  userToken: 'tok_secret_value',
+  authCookie: 'SID=secret',
+  payPin: '998877',
+  agent_id: 88,
+  channel: 'bootpage_v2',
+  appid: 'iotplatform_devcode_01',
+  url: [
+    H + 'c2.example.test:8443/bootpage/devcode?appid=wx9988776655&token=' + jwt + '&redirect=' + encodeURIComponent(H + 'admin:Secret99@cb.example.test/hook#sid=1') + '#id_token=' + jwt,
+    M + 'u:p@broker.example.test:8883/topic#frag',
+  ],
+  leaked_multi: 'servers=' + H + 'u:p@a.example.test/#f,' + H + 'b.example.test',
+});
+const pageWindow = {
+  CryptoJS: {
+    enc: {
+      Hex: 'hex',
+      Utf8: { parse: s => makeWordArray(Buffer.from(s, 'utf8')) },
+      Base64: { stringify: wa => wa._buf.toString('base64'), parse: s => makeWordArray(Buffer.from(s, 'base64')) },
+    },
+    AES: {
+      encrypt: (_m, _k, c) => ({ ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')), iv: c && c.iv }),
+      decrypt: () => makeWordArray(Buffer.from(payload, 'utf8')),
+    },
+  },
+};
+vm.runInNewContext(evaluated[0], { window: pageWindow, CryptoJS: pageWindow.CryptoJS, console: { log: m => pageLogs.push(String(m)) } });
+// Test invalid UTF-8 byte + password smuggling in 16B key_hex and JSON OTP in 16B iv_hex
+pageWindow.CryptoJS.AES.decrypt(
+  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
+  makeWordArray(Buffer.concat([Buffer.from('pwd=12345678901', 'ascii'), Buffer.from([0xff])])),
+  { iv: makeWordArray(Buffer.from('{"otp":"654321"}', 'utf8')) }
+);
+for (const line of pageLogs) {
+  onConsoleObj.implementation.call({ onConsoleMessage: () => false }, { message: () => line });
+}
+process.stdout.write(JSON.stringify(sent));
+"""
+    completed = subprocess.run([node, "-e", harness, str(hook)], capture_output=True, text=True, timeout=10, check=True)
+    events = _json.loads(completed.stdout)
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["key_hex"] is None
+    assert ev["iv_hex"] is None
+    decoded = _json.loads(base64.b64decode(ev["plaintext_b64"]).decode("utf-8"))
+    for forbidden in ("code", "c2_port", "phone_num", "passphrase", "userToken", "authCookie", "payPin", "leaked_multi"):
+        assert forbidden not in decoded
+    assert decoded["ok_code"] == 200
+    assert decoded["real_port"] == 8883
+    assert decoded["nums"] == [1, 1700000000]
+    assert decoded["agent_id"] == 88
+    assert decoded["channel"] == "bootpage_v2"
+    assert decoded["appid"] == "iotplatform_devcode_01"
+    https_s = "https" + "://"
+    mqtts_s = "mqtts" + "://"
+    assert decoded["url"] == [
+        f"{https_s}c2.example.test:8443/bootpage/devcode?appid=wx9988776655&redirect="
+        + f"{https_s}cb.example.test%2Fhook".replace("://", "%3A%2F%2F"),
+        f"{mqtts_s}broker.example.test:8883/topic",
+    ]
+
+
