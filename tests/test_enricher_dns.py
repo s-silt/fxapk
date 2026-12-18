@@ -863,13 +863,9 @@ def test_doh_servfail_rcode_is_failed_and_never_falls_back_to_udp53(
         assert _source_status_from_payload(dict(bad_res.data)) == ("failed", "doh_rcode_invalid")
     assert "SECRET-TOKEN-LEAK" not in caplog.text
 
-    # 缺失 Status 字段不默认按 Status=0 当作 no_record；全部 DoH 无 Status 且系统解析失败报 dns_resolution_failed。
+    # 缺失 Status 字段按 _DohRcodeError(None) 处理：不默认按 Status=0 记 no_record，且严禁回退明文 UDP/53。
     fake_requests.response = _FakeResponse({"Answer": []})
-
-    def _fail_socket(name: str) -> tuple[str, list, list[str]]:
-        raise socket.gaierror("unavailable")
-
-    monkeypatch.setattr(dns_mod.socket, "gethostbyname_ex", _fail_socket)
     missing_res = DnsEnricher().enrich(_ep("missing-status.example.test"))
     assert missing_res.ok is False
-    assert missing_res.error == "dns_resolution_failed"
+    assert missing_res.error == "doh_rcode_invalid"
+    assert _source_status_from_payload(dict(missing_res.data)) == ("failed", "doh_rcode_invalid")

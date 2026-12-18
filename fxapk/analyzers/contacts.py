@@ -407,7 +407,7 @@ class ContactsAnalyzer(BaseAnalyzer):
         """
         import json as _json
 
-        if not token or any(ch in token for ch in "/?#\\ \t\r\n"):
+        if not isinstance(token, str) or not _is_valid_bot_token(token):
             return None
         url = f"https://{_TELEGRAM_API_HOST}/bot{token}/getMe"
         session: Any = None
@@ -667,6 +667,8 @@ def enrich_telegram_bot_leads(leads: list[Lead], config: Any) -> int:
     updated = 0
     for lead in leads:
         if lead.category != LeadCategory.CHANNEL or "Telegram" not in (lead.subject or ""):
+            continue
+        if not isinstance(lead.value, str) or not _is_valid_bot_token(lead.value):
             continue
         existing = lead.notes or ""
         if "getMe 在线验证" in existing:

@@ -173,9 +173,7 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
             payload = resp.json()
             if not isinstance(payload, dict):
                 raise ValueError(f"DoH 返回非对象：{type(payload).__name__}")
-            if "Status" not in payload:
-                raise ValueError("DoH 响应缺少 Status 字段")
-            raw_status = payload["Status"]
+            raw_status = payload.get("Status")
             if isinstance(raw_status, bool) or not isinstance(raw_status, int) or raw_status not in (0, 3):
                 raise _DohRcodeError(raw_status)
             ips, rejected = _classify_a_records(payload)
