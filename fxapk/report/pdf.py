@@ -15,12 +15,11 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
-from fxapk.core import tools
+from fxapk.core import proctree, tools
 
 if TYPE_CHECKING:
     from fxapk.core.models import Report
@@ -111,6 +110,8 @@ def html_to_pdf(html_path: str, pdf_path: str, *, timeout: float = _PRINT_TIMEOU
     out = out.resolve()
 
     udd = tempfile.mkdtemp(prefix="fxapk_pdf_")
+    tmp_out = out.with_name(f".{out.name}.{os.getpid()}.tmp.pdf")
+    tmp_out.unlink(missing_ok=True)
     cmd = [
         browser,
         "--headless=new",
@@ -124,32 +125,55 @@ def html_to_pdf(html_path: str, pdf_path: str, *, timeout: float = _PRINT_TIMEOU
     cmd += [
         "--no-pdf-header-footer",
         f"--user-data-dir={udd}",
-        f"--print-to-pdf={out}",
+        f"--print-to-pdf={tmp_out}",
         src.as_uri(),  # file:// URI，自动对中文路径做百分号编码
     ]
     logger.info("导出 PDF：%s → %s（%s）", src.name, out.name, Path(browser).name)
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, check=False,
+        try:
+            owned = proctree.run_owned(cmd, timeout=timeout)
+        except Exception:
+            logger.exception("调用浏览器导出 PDF 失败：%s", browser)
+            return False
+        finally:
+            shutil.rmtree(udd, ignore_errors=True)
+
+        if owned.timed_out:
+            logger.warning("浏览器导出 PDF 超时（%ss）：%s", timeout, src)
+            return False
+        if (
+            owned.returncode != 0
+            or "spawn_failed" in owned.reason_codes
+            or "internal_error" in owned.reason_codes
+            or owned.forced_tree_kill
+            or not owned.termination_complete
+        ):
+            logger.warning(
+                "调用浏览器导出 PDF 异常退出（returncode=%s, reasons=%s）：%s",
+                owned.returncode,
+                ",".join(owned.reason_codes),
+                (owned.stderr or "")[-500:],
+            )
+            return False
+
+        if tmp_out.is_file():
+            size = tmp_out.stat().st_size
+            if size > 8:
+                with tmp_out.open("rb") as fh:
+                    head = fh.read(5)
+                    fh.seek(max(0, size - 1024))
+                    tail = fh.read(1024)
+                if head == b"%PDF-" and b"%%EOF" in tail:
+                    os.replace(tmp_out, out)
+                    return True
+        logger.warning(
+            "浏览器未产出有效 PDF（returncode=%s）。stderr 尾部：%s",
+            owned.returncode,
+            (owned.stderr or "")[-500:],
         )
-    except subprocess.TimeoutExpired:
-        logger.warning("浏览器导出 PDF 超时（%ss）：%s", timeout, src)
-        return False
-    except Exception:
-        logger.exception("调用浏览器导出 PDF 失败：%s", browser)
         return False
     finally:
-        shutil.rmtree(udd, ignore_errors=True)
-
-    if out.is_file() and out.stat().st_size > 0:
-        return True
-    logger.warning(
-        "浏览器未产出有效 PDF（returncode=%s）。stderr 尾部：%s",
-        proc.returncode,
-        (proc.stderr or "")[-500:],
-    )
-    return False
+        tmp_out.unlink(missing_ok=True)
 
 
 def render(report: "Report", pdf_path: str, *, html_source: str | None = None) -> bool:

@@ -100,6 +100,7 @@ _SIGNAL_CONFIDENCE: MappingProxyType[RoleSignal, float] = MappingProxyType(
 _CDN_CATEGORIES = frozenset({CAT_CDN})
 _NON_PUBLIC_CDN_HOSTING = frozenset({CAT_CLOUD, CAT_IDC})
 _CONFIRMED_EDGE_TIERS = frozenset({"confirmed", "probable"})
+_SUBSEQUENT_OVERSEAS_WINDOW_SEC = 15.0
 
 
 # --------------------------------------------------------------------------- #
@@ -391,11 +392,19 @@ class NetworkObservations:
     business_api_paths: frozenset[str]
     login_paths: frozenset[str]
     has_cloaking_host: bool   # 任一请求 host 同时被重定向 + 挑战（同租户 cloaking 共现，非跨租户拼凑）
-    max_overseas_ts: float | None
+    max_overseas_ts: float | None = None
+    target_attributed: bool = False
+    observation_round: str | None = ""
+    overseas_contacts: tuple[tuple[str, float], ...] | None = None
 
     @classmethod
     def from_endpoint(
-        cls, ip: NetworkEntity, endpoint: Any, *, max_overseas_ts: float | None
+        cls,
+        ip: NetworkEntity,
+        endpoint: Any,
+        *,
+        max_overseas_ts: float | None = None,
+        overseas_contacts: tuple[tuple[str, float], ...] | None = None,
     ) -> NetworkObservations:
         # is_this_ip：端点须是 IP 端点、且其归一化 IP == 本归属条目 IP（与旧 endpoint_is_this_ip 逐位对齐）。
         matched = getattr(endpoint, "kind", None) == "ip" and _ip_entity(getattr(endpoint, "value", None))
@@ -413,6 +422,8 @@ class NetworkObservations:
                 runtime = {}
             edge_hosts = _as_dict(runtime.get("edge_hosts"))
             contact_observed = _runtime_contact_observed(endpoint)
+            target_attributed = runtime.get("target_attributed") is True and contact_observed
+            observation_round = _runtime_observation_round(endpoint) if contact_observed else ""
             first_contact_ts = _runtime_first_contact_ts(endpoint)
             business_api_paths = frozenset(
                 p for p in _as_list(runtime.get("business_api_paths")) if isinstance(p, str) and p
@@ -424,7 +435,8 @@ class NetworkObservations:
                 isinstance(h, dict) and h.get("r") and h.get("c") for h in edge_hosts.values()
             )
         else:
-            contact_observed = has_cloaking_host = False
+            contact_observed = has_cloaking_host = target_attributed = False
+            observation_round = ""
             first_contact_ts = None
             business_api_paths = login_paths = frozenset()
         return cls(
@@ -438,6 +450,9 @@ class NetworkObservations:
             login_paths=login_paths,
             has_cloaking_host=has_cloaking_host,
             max_overseas_ts=max_overseas_ts,
+            target_attributed=target_attributed,
+            observation_round=observation_round,
+            overseas_contacts=overseas_contacts,
         )
 
 
@@ -490,14 +505,33 @@ class RoleFeatureAdapter:
         if (
             observations.is_this_ip
             and is_domestic
-            and observations.max_overseas_ts is not None
             and observations.contact_observed
+            and observations.target_attributed
             and runtime_signal_ok  # 拦截节点不产该运行时行为信号（见上）
         ):
             t_dom = observations.first_contact_ts
-            if t_dom is not None and observations.max_overseas_ts > t_dom:
-                add(RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION, "runtime", True,
-                    f"endpoints[{ip.value}].enrichment.runtime.first_contact_ts<overseas_contact")
+            if t_dom is not None:
+                if observations.overseas_contacts is not None:
+                    matched_overseas = observations.observation_round is not None and any(
+                        ov_round == observations.observation_round
+                        and 0.0 < (t_ov - t_dom) <= _SUBSEQUENT_OVERSEAS_WINDOW_SEC
+                        for ov_round, t_ov in observations.overseas_contacts
+                    )
+                elif observations.max_overseas_ts is not None:
+                    matched_overseas = (
+                        0.0
+                        < (observations.max_overseas_ts - t_dom)
+                        <= _SUBSEQUENT_OVERSEAS_WINDOW_SEC
+                    )
+                else:
+                    matched_overseas = False
+                if matched_overseas:
+                    add(
+                        RoleSignal.SUBSEQUENT_OVERSEAS_CONNECTION,
+                        "runtime",
+                        True,
+                        f"endpoints[{ip.value}].enrichment.runtime.first_contact_ts<overseas_contact",
+                    )
 
         # BUSINESS_API / LOGIN_ENDPOINT（运行时行为信号，P0-2）：该 IP 在运行时被观测服务业务/登录 API 路径
         #   （capture 从 mitm 请求路径 per-IP 累积）→ origin_candidate 证据（app 直连该 IP 打 /api、/login=像真后端
@@ -553,17 +587,23 @@ class RoleFeatureAdapter:
 
 
 def _ip_signal_features(
-    ip: NetworkEntity, entry: dict[str, Any], *, endpoint: Any, max_overseas_ts: float | None = None
+    ip: NetworkEntity,
+    entry: dict[str, Any],
+    *,
+    endpoint: Any,
+    max_overseas_ts: float | None = None,
+    overseas_contacts: tuple[tuple[str, float], ...] | None = None,
 ) -> list[RoleFeature]:
     """保守的 事实→RoleSignal 编译器入口（一事实一信号）：把 system-1 五层 ``entry`` 与端点运行时观测各自
     解析成 typed 契约，再由 ``RoleFeatureAdapter`` 从 typed 字段发射角色特征——dict 读点全收敛进两个 ``from_*``。
-
-    ``max_overseas_ts``: latest runtime contact time to any OVERSEAS IP endpoint in the report
-    (pre-scanned across all endpoints) — licenses SUBSEQUENT_OVERSEAS_CONNECTION on a domestic
-    relay-candidate IP when the app contacted overseas AFTER contacting this IP.
     """
     attribution = InfrastructureAttribution.from_entry(entry)
-    observations = NetworkObservations.from_endpoint(ip, endpoint, max_overseas_ts=max_overseas_ts)
+    observations = NetworkObservations.from_endpoint(
+        ip,
+        endpoint,
+        max_overseas_ts=max_overseas_ts,
+        overseas_contacts=overseas_contacts,
+    )
     features = RoleFeatureAdapter.from_attribution(ip, attribution, observations)
     features.extend(_active_certificate_features(ip, endpoint, attribution))
     features.extend(_active_check_features(ip, endpoint, attribution))
@@ -738,29 +778,81 @@ def _runtime_first_contact_ts(ep: Any) -> float | None:
     return value
 
 
-def _overseas_contact_timestamps(endpoints: Sequence[Any]) -> list[float]:
-    """被运行时接触过的**明确境外** IP 端点的接触时刻列表（供 SUBSEQUENT_OVERSEAS 跨端点时序关联）。
-    仅取：IP 端点 + 有运行时接触 + 非已知反诈拦截节点 + first_contact_ts 可用 + 归因国家已知且非 CN
-    + **端点自身 asn 口径非 CN**。★后一条使本池与 is_domestic **互斥**：任一口径判境内（含 asn 回落路径）
-    即排除，防国别冲突 IP（如电信出海段 attribution=US 但 asn=CN）同时充当"境内主体"与"境外接触"自我授信。绝不抛。"""
-    out: list[float] = []
+def _runtime_target_attributed(ep: Any) -> bool:
+    runtime = _as_dict(_as_dict(getattr(ep, "enrichment", None)).get("runtime"))
+    if runtime.get("sequence_identity_unconfirmed") is True:
+        return False
+    return runtime.get("target_attributed") is True
+
+
+def _normalize_round_token(raw: str) -> str:
+    token = raw.split("::", 1)[0].strip()
+    if token.lower().startswith("round:"):
+        suffix = token[6:].strip()
+        return f"round-{suffix}" if suffix else ""
+    return token
+
+
+def _runtime_observation_round(ep: Any) -> str | None:
+    """提取端点运行时观测所属采集轮次标识（单轮无命名空间返回空串，多轮无消歧返回 None）。"""
+    runtime = _as_dict(_as_dict(getattr(ep, "enrichment", None)).get("runtime"))
+    sel = runtime.get("selected_observation_ref")
+    if isinstance(sel, str) and sel.strip():
+        return _normalize_round_token(sel)
+    cap_ref = runtime.get("capture_ref")
+    if isinstance(cap_ref, str) and cap_ref.strip():
+        return _normalize_round_token(cap_ref)
+    rnd = runtime.get("round")
+    if rnd is not None and not isinstance(rnd, bool) and isinstance(rnd, (int, str)):
+        text = str(rnd).strip()
+        if text:
+            norm = _normalize_round_token(text)
+            if not norm:
+                return ""
+            return norm if norm.lower().startswith("round-") else f"round-{norm}"
+    prefixes = {
+        prefix
+        for ev in (getattr(ep, "evidences", []) or [])
+        if getattr(ev, "scope", EvidenceScope.LEGACY_UNSPECIFIED) is EvidenceScope.CASE_EVIDENCE
+        and str(getattr(ev, "source", "")) in _OBSERVED_CONTACT_SOURCES
+        and isinstance((loc := getattr(ev, "location", None)), str)
+        and "::" in loc
+        and (prefix := _normalize_round_token(loc))
+    }
+    if len(prefixes) == 1:
+        return next(iter(prefixes))
+    if len(prefixes) > 1:
+        return None
+    return ""
+
+
+def _overseas_contact_windows(endpoints: Sequence[Any]) -> tuple[tuple[str, float], ...]:
+    """被目标应用（target_attributed is True）运行时接触过的明确境外 IP 端点 ``(轮次标识, first_contact_ts)`` 列表。"""
+    out: list[tuple[str, float]] = []
     for ep in endpoints:
         try:
             if getattr(ep, "kind", None) != "ip" or not _runtime_contact_observed(ep):
                 continue
+            if not _runtime_target_attributed(ep):
+                continue
             if is_known_intercept_ip(str(getattr(ep, "value", ""))):
-                continue  # 反诈拦截节点不是业务接触、绝不入时序池
+                continue
             ts = _runtime_first_contact_ts(ep)
             country = _ip_endpoint_country(ep)
             if ts is not None and country and country != "CN" and _endpoint_asn_country(ep) != "CN":
-                out.append(ts)
+                ov_round = _runtime_observation_round(ep)
+                if ov_round is not None:
+                    out.append((ov_round, ts))
         except Exception as exc:  # noqa: BLE001 - 一个坏端点不得沉掉时序预扫
-            # 跳过会让时序池少一个点，留 warning，避免「工具失败」被读成「无境外接触」。
             logger.warning(
                 "[attribution] 境外接触时序预扫跳过一个端点：%s", type(exc).__name__
             )
             continue
-    return out
+    return tuple(out)
+
+
+def _overseas_contact_timestamps(endpoints: Sequence[Any]) -> list[float]:
+    return [ts for _, ts in _overseas_contact_windows(endpoints)]
 
 
 # --------------------------------------------------------------------------- #
@@ -776,9 +868,8 @@ def build_network_attribution(
     endpoint_views: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
 
-    # 预扫：报告内被运行时接触过的境外 IP 端点的最晚接触时刻——供境内 IP 的 SUBSEQUENT_OVERSEAS 时序判据。
-    _overseas_ts = _overseas_contact_timestamps(endpoints)
-    max_overseas_ts = max(_overseas_ts) if _overseas_ts else None
+    overseas_contacts = _overseas_contact_windows(endpoints)
+    max_overseas_ts = max((ts for _, ts in overseas_contacts), default=None)
 
     for endpoint in endpoints:
         if getattr(endpoint, "kind", None) not in ("domain", "ip"):
@@ -786,11 +877,6 @@ def build_network_attribution(
         try:
             edges, contexts = _bridge_endpoint(endpoint)
             for evidence in edges:
-                # Permutation-invariant dedup of the same fact discovered via two
-                # endpoints: the fact-only id fixes source/type/target/value and
-                # confidence/timestamp are constant, so raw_reference is the only
-                # order-sensitive field — keep the lexicographically-smallest one
-                # so the serialized evidence list is independent of endpoint order.
                 existing = edge_evidence.get(evidence.id)
                 if existing is None or (evidence.raw_reference or "") < (existing.raw_reference or ""):
                     edge_evidence[evidence.id] = evidence
@@ -799,8 +885,13 @@ def build_network_attribution(
                 ip = _ip_entity(context["ip"])
                 if ip is None:
                     continue
-                features = _ip_signal_features(ip, context["_entry"], endpoint=endpoint,
-                                               max_overseas_ts=max_overseas_ts)
+                features = _ip_signal_features(
+                    ip,
+                    context["_entry"],
+                    endpoint=endpoint,
+                    max_overseas_ts=max_overseas_ts,
+                    overseas_contacts=overseas_contacts,
+                )
                 roles, eligible = _score_ip_roles(ip, features)
                 role_scores.extend(eligible)
                 ip_views.append({
