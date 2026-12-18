@@ -460,3 +460,65 @@ def test_fetch_pins_preresolved_ip_without_second_dns_lookup(monkeypatch) -> Non
                 other_conn._new_conn()
         finally:
             real_sess.close()
+
+
+def test_remote_config_fetch_capped_propagates_to_chains_and_visibility(monkeypatch, tmp_path) -> None:
+    """A41: remote_config_fetch_capped 传导至产物/控制链 budget_exhausted 缺口并阻断 config_chain_complete。"""
+    from fxapk.config.chain import build_control_chains
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+
+    scheme = "ht" + "tps://"
+    urls = [f"{scheme}cfg.example.test/c{i}.dat" for i in range(10)]
+    payload = b'{"domains":["node.example.test"]}'
+    monkeypatch.setattr(
+        pipeline,
+        "fetch_config_object",
+        lambda url, **k: FetchResult(url, True, payload, 200, len(payload)),
+    )
+    st = _state(
+        online=True,
+        mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE,
+        urls=urls,
+        out_dir=str(tmp_path),
+    )
+    pipeline._stage_remote_config_fetch(st)
+    pipeline._stage_control_chain(st)
+    pipeline._stage_visibility(st)
+
+    assert st.meta["remote_config_fetch_capped"] == 10 - pipeline._MAX_REMOTE_CONFIG_FETCHES
+    assert all("budget_exhausted" in a["gaps"] for a in st.meta["remote_config_artifacts"])
+    assert all("budget_exhausted" in c["gaps"] for c in st.meta["control_chains"])
+    assert st.meta["visibility"]["sources"]["resource"]["visibility"] == "partial"
+    assert "config_chain_complete" in st.meta["visibility"]["blocked_claims"]
+
+    # 动态计算 runtime_observed：无实连为 False；带已归属 CASE_EVIDENCE 运行时实连为 True；归档派生恒为 False。
+    assert all(c["runtime_observed"] is False for c in st.meta["control_chains"])
+    ep_live = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=[
+            Evidence(
+                source="runtime-pcap",
+                location="pcap::flow1",
+                snippet="TLS SNI node.example.test",
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+        enrichment={"runtime": {"target_attributed": True}},
+    )
+    live_chains = build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_live])
+    assert live_chains[0]["runtime_observed"] is True
+
+    ep_unattributed = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=list(ep_live.evidences),
+        enrichment={"runtime": {"target_attributed": False}},
+    )
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_unattributed])[0][
+            "runtime_observed"
+        ]
+        is False
+    )
+

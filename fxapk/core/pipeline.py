@@ -760,9 +760,15 @@ def _stage_remote_config_fetch(state: _PipelineState) -> None:
             "远程配置候选 %d 个超过单轮抓取上限 %d，剩余 %d 个本轮不下载",
             len(candidates), _MAX_REMOTE_CONFIG_FETCHES, skipped_fetch,
         )
+    else:
+        meta.pop("remote_config_fetch_capped", None)
     new_endpoints: list[Endpoint] = []
     artifacts = [_fetch_decode_one(getattr(lead, "value", ""), recipe, new_endpoints, archive_dir)
                  for lead in fetchable]
+    if skipped_fetch:
+        for art in artifacts:
+            existing_gaps = [g for g in (art.get("gaps") or []) if isinstance(g, str)]
+            art["gaps"] = sorted({*existing_gaps, "budget_exhausted"})
     meta["remote_config_artifacts"] = artifacts
     meta["remote_config_fetched"] = sum(1 for a in artifacts if a.get("decoded"))
     meta["remote_config_archived"] = sum(1 for a in artifacts if a.get("stored_path"))
@@ -1324,6 +1330,13 @@ def _stage_network_attribution(state: _PipelineState) -> None:
         state.meta["network_attribution"] = blob
 
 
+def _control_chain_extra_gaps(meta: dict) -> tuple[str, ...]:
+    capped = meta.get("remote_config_fetch_capped")
+    if isinstance(capped, int) and not isinstance(capped, bool) and capped > 0:
+        return ("budget_exhausted",)
+    return ()
+
+
 def _stage_control_chain(state: _PipelineState) -> None:
     """附加视图：把 config-chain 各段拼成**单一控制链对象**写 meta["control_chains"]——远程配置对象 →
     加密配方 → 解码 → 后端域名/IP + 五层归因（→ IDC）。纯从报告已有数据（remote_config_artifacts +
@@ -1354,6 +1367,7 @@ def _stage_control_chain(state: _PipelineState) -> None:
         state.meta.get("remote_config_artifacts"),
         state.meta.get("crypto_recipe"),
         state.endpoints,
+        extra_gaps=_control_chain_extra_gaps(state.meta),
     )
     if chains:
         state.meta["control_chains"] = chains
@@ -1626,7 +1640,12 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
     if "control_chains" in meta:
         artifacts = meta.get("remote_config_artifacts")
         if isinstance(artifacts, list) and artifacts:
-            chains = build_control_chains(artifacts, meta.get("crypto_recipe"), report.endpoints)
+            chains = build_control_chains(
+                artifacts,
+                meta.get("crypto_recipe"),
+                report.endpoints,
+                extra_gaps=_control_chain_extra_gaps(meta),
+            )
             if chains:
                 meta["control_chains"] = chains
             else:
