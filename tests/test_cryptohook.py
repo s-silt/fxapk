@@ -10,6 +10,8 @@ import base64
 import json
 from typing import Any
 
+import pytest
+
 from fxapk.dynamic import cryptohook
 
 # 合成 key（32 个 ASCII 字符，按 UTF-8 当 key —— CryptoJS enc.Utf8.parse 口径）。
@@ -470,3 +472,238 @@ def test_brand_hints_survive_deeply_nested_json() -> None:
     ev2 = {"plaintext_b64": base64.b64encode(_json.dumps(nested).encode()).decode()}
     hints = cryptohook.brand_hints_from_events([event, ev2])
     assert "某证券" in hints
+
+
+def test_crypto_hook_webview_cryptojs_bridges_via_page_lifecycle_and_console() -> None:
+    """crypto_hook.js 须在 onPageStarted/onPageFinished 注入 CryptoJS 包装并经 onConsoleMessage 回传 Frida send()（含 NFKC 脱敏与口令拒记）。"""
+    import json as _json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for synthetic Java bridge execution")
+    hook = Path(__file__).parents[1] / "fxapk/dynamic/frida_js/crypto_hook.js"
+    harness = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const sent = [], evaluated = [];
+let loadUrlEvalCalls = 0;
+const webViewLoad = { overload: () => webViewLoad, implementation: null };
+const onPageStarted = { overload: () => onPageStarted, implementation: null };
+const onPageFinished = { overload: () => onPageFinished, implementation: null };
+const onConsoleObj = {};
+const onConsoleLegacy = {};
+const onConsole = {
+  overload: (...sigs) => (sigs.length === 1 ? onConsoleObj : onConsoleLegacy),
+};
+const ctx = {
+  Java: {
+    available: true,
+    perform: f => f(),
+    use: name => {
+      if (name === 'android.webkit.WebView') return { loadUrl: webViewLoad };
+      if (name === 'android.webkit.WebViewClient') return { onPageStarted, onPageFinished };
+      if (name === 'android.webkit.WebChromeClient') return { onConsoleMessage: onConsole };
+      throw new Error('skip ' + name);
+    },
+  },
+  send: p => sent.push(p),
+  console: { log: () => {} },
+  Date,
+};
+ctx.globalThis = ctx;
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+// loadUrl must NOT call evaluateJavascript
+const viewForLoad = {
+  evaluateJavascript: () => { loadUrlEvalCalls++; },
+  loadUrl: () => 'loaded',
+};
+assert.equal(webViewLoad.implementation.call(viewForLoad, 'https://app.example.test/'), 'loaded');
+assert.equal(loadUrlEvalCalls, 0);
+
+// onPageStarted & onPageFinished both inject the wrapper script
+const view = { evaluateJavascript: (js) => evaluated.push(js) };
+onPageStarted.implementation.call({ onPageStarted: () => {} }, view, 'https://app.example.test/', null);
+onPageFinished.implementation.call({ onPageFinished: () => {} }, view, 'https://app.example.test/');
+assert.equal(evaluated.length, 2);
+
+// Run the injected snippet in a synthetic WebView page with CryptoJS.AES
+const pageLogs = [];
+function makeWordArray(buf) {
+  return {
+    sigBytes: buf.length,
+    _buf: buf,
+    toString: enc => (enc === 'hex' ? buf.toString('hex') : buf.toString('utf8')),
+  };
+}
+const pageWindow = {
+  CryptoJS: {
+    enc: {
+      Hex: 'hex',
+      Utf8: { parse: s => makeWordArray(Buffer.from(s, 'utf8')) },
+      Base64: {
+        stringify: wa => wa._buf.toString('base64'),
+        parse: s => makeWordArray(Buffer.from(s, 'base64')),
+      },
+    },
+    AES: {
+      encrypt: (m, k, c) => ({
+        ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')),
+        iv: c && c.iv,
+      }),
+      decrypt: () => makeWordArray(Buffer.from('{"host":"origin.example.test"}', 'utf8')),
+    },
+  },
+};
+const pageCtx = { window: pageWindow, CryptoJS: pageWindow.CryptoJS, console: { log: m => pageLogs.push(String(m)) } };
+vm.runInNewContext(evaluated[0], pageCtx);
+vm.runInNewContext(evaluated[1], pageCtx); // idempotent on second call
+pageWindow.CryptoJS.AES.encrypt(
+  '{"cfg":"ok"}',
+  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
+  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
+);
+pageWindow.CryptoJS.AES.decrypt(
+  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
+  makeWordArray(Buffer.from('0123456789abcdef0123456789abcdef', 'utf8')),
+  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
+);
+// Raw string passphrase mode must NOT hex-encode passphrase into console.log
+pageWindow.CryptoJS.AES.decrypt(
+  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
+  'UserPassphrase99!',
+  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
+);
+pageWindow.CryptoJS.AES.encrypt(
+  JSON.stringify({
+    host: 'origin.example.test',
+    mch_id: '90012345',
+    brand: '某证券',
+    title: '登录码：６５４３２１',
+    channel: 'one_time_code=654321',
+    invite_code: 'otp=884422',
+    url: 'https://oss.example.test/otp/654321/config.json?OSSAccessKeyId=LTAI5tSyntheticKey&otp=654321#frag',
+    '验证码654321': true,
+    verification_code: '123 456',
+    sms_code: '654321',
+    password: 'TestPass99!',
+    token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig123456789',
+  }),
+  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
+  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
+);
+pageWindow.CryptoJS.AES.encrypt(
+  JSON.stringify({
+    mch_id: 'one_time_code=654321',
+    appid: '654321',
+    otp: '654321',
+    host: 'otp-654321.example.test',
+    domain: 'sms-884422.example.test',
+    url: 'https://otp-654321.example.test/config.json?OSSAccessKeyId=LTAI5tSyntheticKey',
+  }),
+  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
+  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
+);
+pageWindow.CryptoJS.AES.encrypt(
+  'mch_id=90012345&verification_code=123+456&otp=654321',
+  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
+  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
+);
+assert.equal(pageLogs.length, 6);
+
+// Neither raw console.log lines nor decoded plaintext_b64 may contain OTP/fullwidth/passphrase/JWT values
+const passHex = Buffer.from('UserPassphrase99!', 'utf8').toString('hex');
+for (const line of pageLogs) {
+  const payload = JSON.parse(line.slice('[apkscan-cryptojs]'.length).trim());
+  const decoded = payload.plaintext_b64 ? Buffer.from(payload.plaintext_b64, 'base64').toString('utf8') : '';
+  for (const secret of ['123 456', '123+456', '654321', '884422', 'one_time_code=654321', 'otp-654321.example.test', 'sms-884422.example.test', '６５４３２１', 'TestPass99!', 'UserPassphrase99!', passHex, 'eyJhbGciOiJIUzI1NiJ9']) {
+    assert.ok(!line.includes(secret), 'raw console leaked ' + secret);
+    assert.ok(!decoded.includes(secret), 'decoded plaintext_b64 leaked ' + secret);
+  }
+}
+
+// Bridge console logs via WebChromeClient.onConsoleMessage -> Frida send()
+let passthroughCount = 0;
+const chromeSelf = { onConsoleMessage: () => { passthroughCount++; return false; } };
+for (const line of pageLogs) {
+  assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => line }), true);
+}
+// Spoofed console logs attempting to smuggle OTPs via plaintext_b64 or hex fields are scrubbed/nulled
+const spoofedLine = '[apkscan-cryptojs] ' + JSON.stringify({
+  src: 'cryptojs',
+  event: 'encrypt',
+  key_hex: '00112233445566778899aabbccddeeff',
+  iv_hex: '654321',
+  ciphertext_hex: '654321',
+  plaintext_b64: Buffer.from('{"mch_id":"90012345","title":"登录码：６５４３２１","otp":"654321"}', 'utf8').toString('base64'),
+  unexpected_extra: 'drop-me',
+});
+const spoofedHexOtpLine = '[apkscan-cryptojs] ' + JSON.stringify({
+  src: 'cryptojs',
+  event: 'encrypt',
+  key_hex: '654321',
+  iv_hex: Buffer.from('otp=654321abcdef', 'utf8').toString('hex'),
+  ciphertext_hex: Buffer.from('sms_code=654321_padding', 'utf8').toString('hex'),
+});
+assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => spoofedLine }), true);
+assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => spoofedHexOtpLine }), true);
+// Unrelated console message passes through
+assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => 'normal log' }), false);
+assert.equal(passthroughCount, 1);
+process.stdout.write(JSON.stringify(sent));
+"""
+    completed = subprocess.run(
+        [node, "-e", harness, str(hook)],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+    events = _json.loads(completed.stdout)
+    assert len(events) == 8
+    otp_hex = b"otp=654321abcdef".hex()
+    for ev in events:
+        for field in ("key_hex", "iv_hex", "ciphertext_hex"):
+            raw_val = ev.get(field) or ""
+            assert "654321" not in raw_val
+            assert otp_hex not in raw_val
+        if ev.get("plaintext_b64"):
+            decoded_ev = base64.b64decode(ev["plaintext_b64"]).decode("utf-8")
+            assert "654321" not in decoded_ev
+    norms = [cryptohook.normalize_crypto_event(ev) for ev in events]
+    assert all(n is not None for n in norms)
+    norm0, norm1, norm2, norm3, norm4, norm5, norm6, norm7 = (
+        norms[0], norms[1], norms[2], norms[3], norms[4], norms[5], norms[6], norms[7]
+    )
+    assert norm0 is not None and norm1 is not None and norm2 is not None and norm3 is not None
+    assert norm4 is not None and norm5 is not None and norm6 is not None and norm7 is not None
+    assert norm0["src"] == "cryptojs" and norm0["event"] == "encrypt" and norm0["opmode"] == 1
+    assert norm0["key_hex"] == "00112233445566778899aabbccddeeff"
+    assert norm0["iv_hex"] == "11223344556677889900aabbccddeeff"
+    assert norm0["ciphertext_hex"] == "deadbeefcafebabe0123456789abcdef"
+    assert base64.b64decode(norm0["plaintext_b64"]) == b'{"cfg":"ok"}'
+    assert norm1["src"] == "cryptojs" and norm1["event"] == "decrypt" and norm1["opmode"] == 2
+    assert norm1["key_hex"] == b"0123456789abcdef0123456789abcdef".hex()
+    assert base64.b64decode(norm1["plaintext_b64"]) == b'{"host":"origin.example.test"}'
+    # Raw string passphrase mode omits key_hex
+    assert norm2["key_hex"] is None
+    # Allowlist projection drops full-width OTP title & sensitive keys while preserving mch_id/AccessKeyId/host/brand
+    scrubbed_plain = base64.b64decode(norm3["plaintext_b64"]).decode("utf-8")
+    assert _json.loads(scrubbed_plain) == {
+        "host": "origin.example.test",
+        "mch_id": "90012345",
+        "brand": "某证券",
+        "url": "https://oss.example.test/[REDACTED]/[REDACTED]/config.json?OSSAccessKeyId=LTAI5tSyntheticKey",
+    }
+    # Rejected mch_id=one_time_code=654321 and short 6-digit appid yield plaintext_b64=None
+    assert norm4.get("plaintext_b64") is None
+    # Form-encoded mch_id preserved while OTP params dropped
+    assert base64.b64decode(norm5["plaintext_b64"]).decode("utf-8") == "mch_id=90012345"
+    # Spoofed console payload had extra keys stripped, short OTP iv/ciphertext hex nulled, and NFKC fullwidth OTP title dropped
+    assert "unexpected_extra" not in events[6]
+    assert norm6.get("iv_hex") is None
+    assert norm6.get("ciphertext_hex") is None
+    assert _json.loads(base64.b64decode(norm6["plaintext_b64"]).decode("utf-8")) == {"mch_id": "90012345"}
+    # Spoofed console payload with 6-digit key_hex and UTF-8 OTP cue encoded in iv_hex/ciphertext_hex yields None for all hex fields
+    assert norm7.get("key_hex") is None
+    assert norm7.get("iv_hex") is None
+    assert norm7.get("ciphertext_hex") is None
+

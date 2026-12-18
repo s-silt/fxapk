@@ -157,53 +157,95 @@
         return '';
     }
 
-    function filterProcContent(kind, text) {
-        var lines = text.split('\n');
-        var out = [];
+    var _TRACER_ZERO_BYTES = new Uint8Array([84, 114, 97, 99, 101, 114, 80, 105, 100, 58, 9, 48]);
+    var _TRACER_ZERO_LF_BYTES = new Uint8Array([84, 114, 97, 99, 101, 114, 80, 105, 100, 58, 9, 48, 10]);
+
+    function _asciiLine(bytes, start, end, toLower) {
+        var chars = [];
+        for (var i = start; i < end; i++) {
+            var b = bytes[i];
+            if (toLower && b >= 0x41 && b <= 0x5a) b += 32;
+            chars.push(String.fromCharCode(b < 0x80 ? b : 0x3f));
+        }
+        return chars.join('');
+    }
+
+    function filterProcBytes(kind, rawBytes) {
+        var kept = [];
+        var totalLen = 0;
         var hitKind = '';
-        for (var i = 0; i < lines.length; i++) {
-            var line = lines[i];
-            var low = line.toLowerCase();
+        var n = rawBytes ? rawBytes.length : 0;
+        var pos = 0;
+        while (pos < n) {
+            var nl = pos;
+            while (nl < n && rawBytes[nl] !== 0x0a) nl++;
+            var hasLf = nl < n && rawBytes[nl] === 0x0a;
+            var lineEndWithLf = hasLf ? nl + 1 : nl;
+            var low = _asciiLine(rawBytes, pos, nl, true);
             if (kind === 'maps') {
                 if (low.indexOf('frida') >= 0 || low.indexOf('gum-js') >= 0 ||
                     low.indexOf('gmain') >= 0 || low.indexOf('linjector') >= 0 ||
                     low.indexOf('re.frida.server') >= 0 || low.indexOf('fxapk_ad') >= 0) {
                     hitKind = 'frida';
+                    pos = lineEndWithLf;
                     continue;
                 }
                 if (low.indexOf('magisk') >= 0 || low.indexOf('lsposed') >= 0 ||
                     low.indexOf('xposed') >= 0 || low.indexOf('zygisk') >= 0) {
                     hitKind = hitKind || 'root';
+                    pos = lineEndWithLf;
                     continue;
                 }
-                out.push(line);
+                var mSlice = rawBytes.subarray(pos, lineEndWithLf);
+                kept.push(mSlice);
+                totalLen += mSlice.length;
             } else if (kind === 'status') {
-                if (/^TracerPid:\s*[1-9]\d*/.test(line)) {
+                var rawAscii = _asciiLine(rawBytes, pos, nl, false);
+                if (/^TracerPid:\s*[1-9]\d*/.test(rawAscii)) {
                     hitKind = 'frida';
-                    out.push('TracerPid:\t0');
+                    var rep = hasLf ? _TRACER_ZERO_LF_BYTES : _TRACER_ZERO_BYTES;
+                    kept.push(rep);
+                    totalLen += rep.length;
                 } else {
-                    out.push(line);
+                    var sSlice = rawBytes.subarray(pos, lineEndWithLf);
+                    kept.push(sSlice);
+                    totalLen += sSlice.length;
                 }
             } else if (kind === 'net_tcp') {
                 // 27042 = 0x69A2, 27043 = 0x69A3
                 if (low.indexOf(':69a2') >= 0 || low.indexOf(':69a3') >= 0) {
                     hitKind = 'frida';
+                    pos = lineEndWithLf;
                     continue;
                 }
-                out.push(line);
+                var tSlice = rawBytes.subarray(pos, lineEndWithLf);
+                kept.push(tSlice);
+                totalLen += tSlice.length;
             } else if (kind === 'mountinfo') {
                 if (low.indexOf('magisk') >= 0 || low.indexOf('zygisk') >= 0 ||
                     low.indexOf('apatch') >= 0 || low.indexOf('ksu') >= 0 ||
                     low.indexOf('frida') >= 0) {
                     hitKind = low.indexOf('frida') >= 0 ? 'frida' : (hitKind || 'root');
+                    pos = lineEndWithLf;
                     continue;
                 }
-                out.push(line);
+                var miSlice = rawBytes.subarray(pos, lineEndWithLf);
+                kept.push(miSlice);
+                totalLen += miSlice.length;
             } else {
-                out.push(line);
+                var dSlice = rawBytes.subarray(pos, lineEndWithLf);
+                kept.push(dSlice);
+                totalLen += dSlice.length;
             }
+            pos = lineEndWithLf;
         }
-        return { text: out.join('\n'), hitKind: hitKind };
+        var outBytes = new Uint8Array(totalLen);
+        var off = 0;
+        for (var j = 0; j < kept.length; j++) {
+            outBytes.set(kept[j], off);
+            off += kept[j].length;
+        }
+        return { bytes: outBytes, hitKind: hitKind };
     }
 
     var _inHelperTids = {};
@@ -242,42 +284,48 @@
             srcFd = _openRaw(Memory.allocUtf8String(origPath), _O_RDONLY, 0);
             if (srcFd < 0) return -1;
             var chunk = Memory.alloc(16384);
-            var parts = [];
+            var rawChunks = [];
             var total = 0;
             while (total < _MAX_PROC_READ) {
-                var n = _readRaw(srcFd, chunk, 16384);
+                var want = Math.min(16384, _MAX_PROC_READ - total);
+                var n = _readRaw(srcFd, chunk, want);
                 if (n <= 0) break;
-                var piece = chunk.readUtf8String(n);
-                if (piece) parts.push(piece);
-                total += n;
+                var ab = chunk.readByteArray(n);
+                if (!ab) break;
+                var piece = new Uint8Array(ab);
+                if (piece.length === 0) break;
+                rawChunks.push(piece);
+                total += piece.length;
             }
             _closeRaw(srcFd);
             srcFd = -1;
 
-            var filtered = filterProcContent(filterKind, parts.join(''));
+            var rawAll = new Uint8Array(total);
+            var rawOff = 0;
+            for (var rcIdx = 0; rcIdx < rawChunks.length; rcIdx++) {
+                rawAll.set(rawChunks[rcIdx], rawOff);
+                rawOff += rawChunks[rcIdx].length;
+            }
+            var filtered = filterProcBytes(filterKind, rawAll);
             if (filtered.hitKind) {
                 nadEmit(filtered.hitKind, 'proc_filter:' + origPath);
             }
             dstFd = _createMemfd('proc_view');
             if (dstFd < 0) return -1;
-            var outBuf = Memory.allocUtf8String(filtered.text);
-            var outLen = filtered.text.length;
-            if (_strlenRaw) {
-                try {
-                    var nLen = Number(_strlenRaw(outBuf));
-                    if (nLen >= 0 && nLen <= _MAX_PROC_READ) {
-                        outLen = nLen;
+            var outBytes = filtered.bytes;
+            var outLen = outBytes.length;
+            if (outLen > 0) {
+                var outBuf = Memory.alloc(outLen);
+                outBuf.writeByteArray(outBytes.buffer);
+                var written = 0;
+                while (written < outLen) {
+                    var w = _writeRaw(dstFd, outBuf.add(written), outLen - written);
+                    if (w <= 0) {
+                        _closeRaw(dstFd);
+                        return -1;
                     }
-                } catch (e) {}
-            }
-            var written = 0;
-            while (written < outLen) {
-                var w = _writeRaw(dstFd, outBuf.add(written), outLen - written);
-                if (w <= 0) {
-                    _closeRaw(dstFd);
-                    return -1;
+                    written += w;
                 }
-                written += w;
             }
             _lseekRaw(dstFd, 0, _SEEK_SET);
             return dstFd;

@@ -225,33 +225,60 @@ _coverage.perform('crypto', function () {
         console.log('[apkscan] Mac hook skip: ' + e);
     }
 
-    // --- WebView 内 CryptoJS（uni-app/H5 壳，纯 JS 加密不落 Cipher）-------
-    // best-effort 注入包装：onPageFinished 时 evaluateJavascript 包裹 CryptoJS.AES.encrypt，
-    // 把 key/iv/明文/密文经 console 回传（抓不到只 console.log，不阻断）。Java Cipher hook
-    // 为主路径，本段为补充（多数 uni-app 最终仍走 native Cipher）。
+    // WebView CryptoJS: page-lifecycle inject for runtime crypto parameter verification
+    var _CJP='[apkscan-cryptojs]';
+    var _BCUE=/(?:码|口令|密码|密钥|验证|校验|动态|短信|otp|totp|hotp|2fa|mfa|sms|captcha|pass|pwd|pin|code|vcode|verify|verification|token|auth|secret|jwt|cookie|session)/i;
+    var _JWT=/eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{4,}/;
+    function _scrubPlainText(s){
+      if(typeof s!=='string'||!s||s.length>4096||/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]/.test(s))return null;
+      var MCH={mch_id:1,sub_mch_id:1,merchant_no:1,partner_id:1,appid:1},AK={appkey:1,accesskeyid:1,ossaccesskeyid:1};
+      var AMZ=/^(?=.*[A-Za-z])[A-Za-z0-9]{16,64}\/\d{8}\/[a-z0-9-]{1,32}\/[a-z0-9-]{1,32}\/aws4_request$/i;
+      var B={webname:1,appname:1,platformname:1,sitename:1,companyname:1,brand:1,title:1,name:1,company:1,cfg:1};
+      var C={data:1,result:1,payload:1,info:1,config:1,merchant:1,params:1,body:1,item:1,items:1,list:1};
+      var BNUM=/[\d\p{N}零一二三四五六七八九〇壹贰叁肆伍陆柒捌玖]/u;
+      var IPV4=/^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+      var IPV6=/^\[[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}\]$/;
+      var DOM=/^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}$/;
+      function nfkc(x){try{return x.normalize('NFKC');}catch(_){return x;}}
+      function isA(k){return Boolean(MCH[k]||AK[k]||k==='x-amz-credential');}
+      function okH(r){if(typeof r!=='string')return false;var h=r.trim();if(!h||h.length>253||nfkc(h)!==h||_BCUE.test(h))return false;var b=h.replace(/:(?:80|443|8080|8443)$/,'');return IPV4.test(b)||IPV6.test(b)||(DOM.test(b)&&!/\d{4,}/.test(b));}
+      function okA(k,v){if(typeof v==='number'){if(!isFinite(v)||Math.floor(v)!==v||v<10000000||v>9007199254740991)return false;v=String(v);}if(typeof v!=='string')return false;var t=nfkc(v).trim();if(!t||_BCUE.test(t)||_JWT.test(t))return false;if(k==='x-amz-credential')return AMZ.test(t);if(AK[k])return /^(?=.*[A-Za-z])[A-Za-z0-9]{16,128}$/.test(t);return Boolean(MCH[k]&&(/^\d{8,32}$/.test(t)||/^(?=.*[A-Za-z])[A-Za-z0-9]{12,64}$/.test(t)));}
+      function scQ(q){for(var ps=q.split('&'),out=[],i=0;i<ps.length;i++){var eq=ps[i].indexOf('=');if(eq<=0)continue;var rk=ps[i].slice(0,eq),rv=ps[i].slice(eq+1),dk=rk,dv=rv;try{dk=decodeURIComponent(rk.replace(/\+/g,' '));}catch(_){}dk=nfkc(dk);var kl=dk.toLowerCase();if(!/^[A-Za-z0-9_.-]{1,64}$/.test(dk)||!isA(kl))continue;try{dv=decodeURIComponent(rv.replace(/\+/g,' '));}catch(_){}if(okA(kl,dv))out.push(dk+'='+encodeURIComponent(nfkc(dv).trim()));}return out.join('&');}
+      function scU(u){var t=u.trim();if(!/^https?:\/\/[^\s"']+$/i.test(t)||/^https?:\/\/[^\/]*@/i.test(t)||_JWT.test(nfkc(t)))return null;t=t.replace(/#.*$/,'');var qi=t.indexOf('?'),bs=qi>=0?t.slice(0,qi):t,qs=qi>=0?t.slice(qi+1):'',m=/^(https?:\/\/)([^\/]+)(\/.*)?$/i.exec(bs);if(!m||!okH(m[2]))return null;var pth='';if(m[3]){for(var segs=m[3].split('/'),ps=[''],i=1;i<segs.length;i++){var sg=segs[i].replace(/;.*$/,'');if(!sg){ps.push('');continue;}var ds=sg;try{ds=decodeURIComponent(sg);}catch(_){}var nd=nfkc(ds);ps.push((/^[A-Za-z_.-]{1,64}$/.test(sg)&&!BNUM.test(nd)&&!_BCUE.test(nd))?sg:'[REDACTED]');}pth=ps.join('/');}var cq=qs?scQ(qs):'';return m[1]+m[2]+pth+(cq?('?'+cq):'');}
+      function scV(v,d){if(d>8||!v||typeof v!=='object')return null;if(Array.isArray(v)){for(var a=[],i=0;i<v.length;i++){if(v[i]&&typeof v[i]==='object'&&!Array.isArray(v[i])){var cv=scV(v[i],d+1);if(cv)a.push(cv);}}return a.length?a:null;}var o={},n=0,ks=Object.keys(v);for(var j=0;j<ks.length;j++){var rk=ks[j];if(!/^[A-Za-z0-9_.-]{1,64}$/.test(rk))continue;var kl=rk.toLowerCase(),val=v[rk];if(isA(kl)){if(okA(kl,val)){o[rk]=typeof val==='string'?nfkc(val).trim():val;n++;}}else if(kl==='host'||kl==='domain'){if(okH(val)){o[rk]=val.trim();n++;}}else if(kl==='url'){if(typeof val==='string'){var u=scU(val);if(u){o[rk]=u;n++;}}}else if(B[kl]){if(typeof val==='string'){var bt=val.trim(),nb=nfkc(bt);if(bt&&bt.length<=128&&!BNUM.test(nb)&&!_BCUE.test(nb)&&!_JWT.test(nb)&&!/[:=\/\\&?;]/.test(nb)){o[rk]=bt;n++;}}}else if(C[kl]&&val&&typeof val==='object'){var sub=scV(val,d+1);if(sub){o[rk]=sub;n++;}}}return n?o:null;}
+      var tr=s.trim();if(!tr||tr[0]==='"')return null;
+      if(tr[0]==='{'||tr[0]==='['){try{var pr=scV(JSON.parse(tr),0);return pr?JSON.stringify(pr):null;}catch(_){return null;}}
+      if(/^https?:\/\/[^\s"']+$/i.test(tr))return scU(tr);
+      if(/^[A-Za-z0-9_.-]{1,64}=[^&\s]*(?:&[A-Za-z0-9_.-]{1,64}=[^&\s]*)*$/.test(tr)){var fq=scQ(tr);return fq||null;}
+      return null;
+    }
+    function _vHex(v,k){if(typeof v!=='string')return null;var l=v.length;if(k==='k'?(l!==32&&l!==48&&l!==64):k==='i'?(l!==24&&l!==32):(l<24||l>131072||l%2!==0))return null;if(!/^[0-9a-fA-F]+$/.test(v))return null;try{for(var p='',i=0;i<l;i+=2)p+='%'+v.slice(i,i+2);var u=decodeURIComponent(p),nu=u.normalize?u.normalize('NFKC'):u;if(_BCUE.test(nu)||_JWT.test(nu))return null;}catch(_){}return v.toLowerCase();}
+    var _CJ_INJ="(function(){try{if(window.__apkscanCJ||!window.CryptoJS||!CryptoJS.AES)return;window.__apkscanCJ=1;var _e0=CryptoJS.enc||{},_BCUE="+_BCUE.toString()+",_JWT="+_JWT.toString()+";"+_scrubPlainText.toString()+_vHex.toString()+
+      "function _hx(v,k){try{return (v&&typeof v.sigBytes==='number'&&_e0.Hex)?_vHex(v.toString(_e0.Hex),k):null;}catch(_){return null;}}"+
+      "function _b6(v){try{if(!v||!_e0.Utf8||!_e0.Base64)return null;var s=typeof v==='string'?v:(typeof v.sigBytes==='number'?v.toString(_e0.Utf8):null);var o=_scrubPlainText(s);return o===null?null:_e0.Base64.stringify(_e0.Utf8.parse(o));}catch(_){return null;}}"+
+      "var _e=CryptoJS.AES.encrypt;if(typeof _e==='function'){CryptoJS.AES.encrypt=function(m,k,c){var r=_e.apply(this,arguments);try{console.log('[apkscan-cryptojs] '+JSON.stringify({src:'cryptojs',event:'encrypt',transformation:'CryptoJS.AES',opmode:1,key_hex:_hx(k,'k'),iv_hex:_hx((c&&c.iv)||(r&&r.iv),'i'),plaintext_b64:_b6(m),ciphertext_hex:_hx(r&&r.ciphertext,'c')}));}catch(_){}return r;};}"+
+      "var _d=CryptoJS.AES.decrypt;if(typeof _d==='function'){CryptoJS.AES.decrypt=function(t,k,c){var r=_d.apply(this,arguments);try{var ch=_hx((t&&t.ciphertext)||((typeof t==='string'&&_e0.Base64)?_e0.Base64.parse(t):t),'c');console.log('[apkscan-cryptojs] '+JSON.stringify({src:'cryptojs',event:'decrypt',transformation:'CryptoJS.AES',opmode:2,key_hex:_hx(k,'k'),iv_hex:_hx((c&&c.iv)||(t&&t.iv),'i'),plaintext_b64:_b6(r),ciphertext_hex:ch}));}catch(_){}return r;};}}catch(_){}})();";
+    var _B64C='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    function _b64Dec(b){if(typeof b!=='string'||!b||b.length>8192)return null;var c=b.replace(/\s+/g,'');if(c.length%4!==0||!/^[A-Za-z0-9+/]*={0,2}$/.test(c))return null;for(var o='',i=0;i<c.length;i+=4){var x=_B64C.indexOf(c[i]),y=_B64C.indexOf(c[i+1]),z=c[i+2]==='='?-1:_B64C.indexOf(c[i+2]),w=c[i+3]==='='?-1:_B64C.indexOf(c[i+3]);if(x<0||y<0)return null;o+='%'+('0'+((x<<2)|(y>>4)).toString(16)).slice(-2);if(z>=0)o+='%'+('0'+(((y&15)<<4)|(z>>2)).toString(16)).slice(-2);if(w>=0)o+='%'+('0'+(((z&3)<<6)|w).toString(16)).slice(-2);}try{return decodeURIComponent(o);}catch(_){return null;}}
+    function _b64Enc(s){var e;try{e=encodeURIComponent(s);}catch(_){return null;}for(var bs=[],i=0;i<e.length;i++)bs.push(e[i]==='%'?parseInt(e.slice(i+1,(i+=2)+1),16):e.charCodeAt(i));for(var o='',j=0;j<bs.length;j+=3){var a=bs[j],h1=j+1<bs.length,h2=j+2<bs.length,b=h1?bs[j+1]:0,c=h2?bs[j+2]:0;o+=_B64C[(a>>2)&63]+_B64C[((a&3)<<4)|((b>>4)&15)]+(h1?_B64C[((b&15)<<2)|((c>>6)&3)]:'=')+(h2?_B64C[c&63]:'=');}return o;}
+    function _injectCJ(v){try{if(v&&typeof v.evaluateJavascript==='function')v.evaluateJavascript(_CJ_INJ,null);}catch(_){}}
+    function _onCJConsole(raw){try{if(raw===null||raw===undefined)return false;var msg=''+raw;if(msg.indexOf(_CJP)!==0)return false;var body=msg.slice(_CJP.length).trim();if(!body||body.length>_MAXB*4)return true;var p=JSON.parse(body);if(!p||typeof p!=='object'||Array.isArray(p)||p.src!=='cryptojs'||(p.event!=='encrypt'&&p.event!=='decrypt'))return true;var sc=(p.plaintext_b64===null||p.plaintext_b64===undefined)?null:_scrubPlainText(_b64Dec(p.plaintext_b64));emit({src:'cryptojs',event:p.event,transformation:'CryptoJS.AES',opmode:p.event==='encrypt'?1:2,key_hex:_vHex(p.key_hex,'k'),iv_hex:_vHex(p.iv_hex,'i'),plaintext_b64:sc===null?null:_b64Enc(sc),ciphertext_hex:_vHex(p.ciphertext_hex,'c'),ts:Date.now()});return true;}catch(_){return true;}}
+
     try {
         var WebView = Java.use('android.webkit.WebView');
-        var injectJs =
-            "(function(){try{" +
-            "if(window.__apkscanCJ||!window.CryptoJS||!CryptoJS.AES)return;" +
-            "window.__apkscanCJ=1;var _e=CryptoJS.AES.encrypt;" +
-            "CryptoJS.AES.encrypt=function(m,k,c){var r=_e.apply(this,arguments);try{" +
-            "console.log('[apkscan-cryptojs] '+JSON.stringify({" +
-            "key:(k&&k.toString)?k.toString():''," +
-            "iv:(c&&c.iv&&c.iv.toString)?c.iv.toString():''," +
-            "pt:(m&&m.toString)?m.toString():''}));}catch(e){}return r;};" +
-            "}catch(e){}})();";
         var webViewLoadUrl = WebView.loadUrl.overload('java.lang.String');
         _coverage.attempted('crypto', 'webview_load_url');
-        webViewLoadUrl.implementation = function (url) {
-            _coverage.trigger('crypto', 'webview_load_url');
-            try { this.evaluateJavascript(injectJs, null); } catch (e) {}
-            return this.loadUrl(url);
-        };
+        webViewLoadUrl.implementation = function (url) { _coverage.trigger('crypto', 'webview_load_url'); return this.loadUrl(url); };
         _coverage.installed('crypto', 'webview_load_url');
-        console.log('[apkscan] WebView CryptoJS wrapper armed');
-    } catch (e) {
-        _coverage.registrationError('crypto', 'webview_load_url');
-        console.log('[apkscan] WebView CryptoJS hook skip: ' + e);
-    }
+    } catch (e) { _coverage.registrationError('crypto', 'webview_load_url'); }
+    try {
+        var WVC = Java.use('android.webkit.WebViewClient');
+        try { WVC.onPageStarted.overload('android.webkit.WebView','java.lang.String','android.graphics.Bitmap').implementation = function(v,u,f){var r=this.onPageStarted(v,u,f);_injectCJ(v);return r;}; } catch(_){}
+        try { WVC.onPageFinished.overload('android.webkit.WebView','java.lang.String').implementation = function(v,u){var r=this.onPageFinished(v,u);_injectCJ(v);return r;}; } catch(_){}
+    } catch(_){}
+    try {
+        var WCC = Java.use('android.webkit.WebChromeClient');
+        try { WCC.onConsoleMessage.overload('android.webkit.ConsoleMessage').implementation = function(cm){if(cm){var t=null;try{t=cm.message();}catch(_){}if(_onCJConsole(t))return true;}return this.onConsoleMessage(cm);}; } catch(_){}
+        try { WCC.onConsoleMessage.overload('java.lang.String','int','java.lang.String').implementation = function(m,l,s){if(_onCJConsole(m))return;return this.onConsoleMessage(m,l,s);}; } catch(_){}
+    } catch(_){}
 });

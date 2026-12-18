@@ -2982,6 +2982,147 @@ def test_native_antidetect_js_thread_local_guard_strlen_and_v4mapped_prefix() ->
     assert "isV4Mapped" in js and "sa.add(8 + m).readU8() !== 0" in js
 
 
+def test_native_antidetect_build_filtered_memfd_preserves_utf8_across_16k_boundary() -> None:
+    """native_antidetect.js::buildFilteredMemfd 须以纯字节流按 0x0A 过滤，中文 UTF-8 跨 16 KiB 块边界不崩溃不乱码。"""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js required for synthetic Frida native bridge execution")
+    js_path = Path(__file__).parents[1] / "fxapk/dynamic/frida_js/native_antidetect.js"
+    harness = r"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+// Construct /proc/self/maps bytes where a 3-byte Chinese UTF-8 character straddles byte offset 16384!
+const zhLine = '7f00000000-7f00001000 r-xp 00000000 fd:01 123 /data/app/中文目录测试/libapp.so\n';
+const fridaLine = '7f00002000-7f00003000 r-xp 00000000 fd:01 124 /data/local/tmp/frida-agent-64.so\n';
+const tailLine = '7f00004000-7f00005000 r-xp 00000000 fd:01 125 /data/app/后续路径中文/libok.so\n';
+const padLen = 16384 - Buffer.from('7f00000000-7f00001000 r-xp 00000000 fd:01 123 /data/app/', 'utf8').length - 1;
+const padLine = 'a'.repeat(padLen - 1) + '\n';
+const mapsBuf = Buffer.concat([Buffer.from(padLine, 'utf8'), Buffer.from(zhLine, 'utf8'), Buffer.from(fridaLine, 'utf8'), Buffer.from(tailLine, 'utf8')]);
+// Verify byte 16383..16385 splits the first 3-byte UTF-8 sequence of '中' (0xE4 0xB8 0xAD)!
+assert.equal(mapsBuf[16383], 0xE4);
+assert.equal(mapsBuf[16384], 0xB8);
+
+const statusBuf = Buffer.from('Name:\tdemo\nTracerPid:\t4321\nState:\tS\n', 'utf8');
+const fdTable = { 10: { data: mapsBuf, pos: 0 }, 11: { data: statusBuf, pos: 0 } };
+const memfds = {};
+let nextMemfd = 50, openAttach = null, utf8ReadInMemfd = 0;
+
+function makePtr(buf, offset) {
+  const base = offset || 0;
+  return {
+    _buf: buf,
+    _off: base,
+    isNull: () => false,
+    add: n => makePtr(buf, base + Number(n)),
+    readUtf8String: n => {
+      if (n !== undefined) utf8ReadInMemfd++;
+      const end = n !== undefined ? Math.min(buf.length, base + Number(n)) : buf.indexOf(0, base);
+      return buf.slice(base, end >= 0 ? end : buf.length).toString('utf8');
+    },
+    readByteArray: n => {
+      const slice = buf.slice(base, base + Number(n));
+      return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+    },
+    writeByteArray: ab => {
+      const src = ab instanceof ArrayBuffer ? Buffer.from(ab) : Buffer.from(ab);
+      src.copy(buf, base);
+    },
+  };
+}
+
+const syms = {
+  open: ptr => ({ _sym: 'open' }),
+  openat: ptr => ({ _sym: 'openat' }),
+  read: ptr => ({ _sym: 'read' }),
+  write: ptr => ({ _sym: 'write' }),
+  close: ptr => ({ _sym: 'close' }),
+  lseek: ptr => ({ _sym: 'lseek' }),
+  strlen: ptr => ({ _sym: 'strlen' }),
+  syscall: ptr => ({ _sym: 'syscall' }),
+  memfd_create: ptr => ({ _sym: 'memfd_create' }),
+};
+const ctx = {
+  Process: { arch: 'arm64', getCurrentThreadId: () => 77 },
+  Module: {
+    findExportByName: (_mod, name) => (syms[name] ? { _sym: name } : null),
+    findGlobalExportByName: name => (syms[name] ? { _sym: name } : null),
+  },
+  Memory: {
+    alloc: n => makePtr(Buffer.alloc(Number(n)), 0),
+    allocUtf8String: s => makePtr(Buffer.from(String(s) + '\0', 'utf8'), 0),
+  },
+  NativeFunction: function(ptr) {
+    const sym = ptr._sym;
+    if (sym === 'open') return (pathPtr) => {
+      const p = pathPtr.readUtf8String();
+      if (p === '/proc/self/maps') { fdTable[10].pos = 0; return 10; }
+      if (p === '/proc/self/status') { fdTable[11].pos = 0; return 11; }
+      return -1;
+    };
+    if (sym === 'read') return (fd, bufPtr, want) => {
+      const st = fdTable[fd];
+      if (!st || st.pos >= st.data.length) return 0;
+      const take = Math.min(Number(want), st.data.length - st.pos);
+      st.data.copy(bufPtr._buf, bufPtr._off, st.pos, st.pos + take);
+      st.pos += take;
+      return take;
+    };
+    if (sym === 'memfd_create') return () => {
+      const id = nextMemfd++;
+      memfds[id] = [];
+      return id;
+    };
+    if (sym === 'write') return (fd, bufPtr, cnt) => {
+      const chunk = Buffer.from(bufPtr._buf.slice(bufPtr._off, bufPtr._off + Number(cnt)));
+      memfds[fd].push(chunk);
+      return chunk.length;
+    };
+    if (sym === 'close') return () => 0;
+    if (sym === 'lseek') return () => 0;
+    if (sym === 'strlen') return p => p._buf.indexOf(0, p._off) - p._off;
+    return () => -1;
+  },
+  Interceptor: {
+    attach: (ptr, callbacks) => {
+      if (ptr && ptr._sym === 'open') openAttach = callbacks;
+    },
+  },
+  ptr: v => ({ _val: v, toInt32: () => Number(v), isNull: () => Number(v) === 0 }),
+  send: () => {},
+  console: { log: () => {} },
+  Uint8Array, ArrayBuffer,
+};
+vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
+assert(openAttach, 'open hook must be installed');
+
+// 1) Trigger /proc/self/maps filtering across 16 KiB UTF-8 split boundary
+const callMaps = {};
+let mapsRet = 999;
+openAttach.onEnter.call(callMaps, [makePtr(Buffer.from('/proc/self/maps\0', 'utf8'), 0), { toInt32: () => 0 }]);
+openAttach.onLeave.call(callMaps, { toInt32: () => 999, replace: v => { mapsRet = Number(v._val); } });
+assert.equal(utf8ReadInMemfd, 0, 'buildFilteredMemfd must not call readUtf8String(n)');
+const filteredMaps = Buffer.concat(memfds[mapsRet]).toString('utf8');
+assert(filteredMaps.includes('/data/app/中文目录测试/libapp.so'), 'Chinese UTF-8 path split at 16KiB must survive intact');
+assert(filteredMaps.includes('/data/app/后续路径中文/libok.so'), 'trailing Chinese UTF-8 line must survive intact');
+assert(!filteredMaps.includes('frida-agent-64.so'), 'frida line must be dropped');
+
+// 2) Trigger /proc/self/status filtering -> TracerPid rewritten to 0
+const callStatus = {};
+let statusRet = 999;
+openAttach.onEnter.call(callStatus, [makePtr(Buffer.from('/proc/self/status\0', 'utf8'), 0), { toInt32: () => 0 }]);
+openAttach.onLeave.call(callStatus, { toInt32: () => 999, replace: v => { statusRet = Number(v._val); } });
+const filteredStatus = Buffer.concat(memfds[statusRet]).toString('utf8');
+assert(filteredStatus.includes('TracerPid:\t0\n'));
+assert(!filteredStatus.includes('4321'));
+"""
+    subprocess.run(
+        [node, "-e", harness, str(js_path)],
+        capture_output=True, text=True, timeout=10, check=True,
+    )
+
+
 def test_run_threads_behavior_flags_to_capture(monkeypatch, tmp_path):
     """★接线锁（走真入口 run）：run 必须把 allow_behavior_modification / antidetect 透传给 _capture。
 
