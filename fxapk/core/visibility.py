@@ -116,7 +116,10 @@ INSUFFICIENT = _INSUFFICIENT
 #: 运行时这一维是「跑了、但没有可读输入」，既不是纯静态，也不是「看过、无行为」。
 RUNTIME_REPORT_NOT_LISTED = "runtime_report_not_listed"
 
-_DEX_COVERAGE_KEYS: tuple[str, ...] = ("dex_obfuscation_budget_exhausted",)
+_DEX_COVERAGE_KEYS: tuple[str, ...] = (
+    "dex_build_provenance_items_truncated",
+    "dex_obfuscation_budget_exhausted",
+)
 _NATIVE_COVERAGE_ANALYZERS: list[str] = [
     "api_surface_native",
     "build_provenance",
@@ -160,7 +163,7 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
     "java": ("analyzer_receipts", "jadx_receipt", "jadx_scan_truncated", "jadx_status"),
     "native": (
         "native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis", "ios_bundle", "windows_pe",
-        *sorted(iter_coverage_meta_keys(_NATIVE_COVERAGE_ANALYZERS)),
+        *sorted(k for k in iter_coverage_meta_keys(_NATIVE_COVERAGE_ANALYZERS) if not k.startswith("dex_")),
     ),
     "resource": (
         "uni_encrypted", "crypto_recipe", "resource_files_scanned",

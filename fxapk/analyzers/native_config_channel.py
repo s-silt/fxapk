@@ -98,6 +98,8 @@ class NativeConfigChannelAnalyzer(BaseAnalyzer):
         try:
             channel = self._scan(ctx, so_stats)
         except Exception:
+            if not so_stats.get("list_failed"):
+                so_stats["read_failed"] = so_stats.get("read_failed", 0) + 1
             logger.exception("[%s] 扫描 native 控制面失败", self.name)
             return result
         finally:

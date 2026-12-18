@@ -454,6 +454,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         'build_provenance_list_failed': 'coverage',
         'build_provenance_oversize_skipped': 'coverage',
         'build_provenance_read_failed': 'coverage',
+        'dex_build_provenance_items_truncated': 'coverage',
         'dex_strings_truncated': 'coverage',
     }
     meta_keys = frozenset(meta_key_categories)
@@ -461,20 +462,30 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
-        # 去重键 = 归一化小写路径；值保留首见 (原样路径, source, location) 供证据引用。
-        hits: dict[str, tuple[str, str, str]] = {}
-        # per-root 配额跨 DEX/native 两侧共享：预算是全样本一份的，配额也该是。
+        # per-root 配额跨 DEX/native 两侧共享；单侧路径总名额各自独立防 DEX 占满饿死 .so 扫描。
         per_root: dict[str, int] = {}
+        dex_hits: dict[str, tuple[str, str, str]] = {}
+        native_hits: dict[str, tuple[str, str, str]] = {}
+        dex_stats: dict[str, int] = {}
         so_stats: dict[str, int] = {}
         try:
-            self._collect_dex(ctx, hits, result, per_root, stats=so_stats)
+            self._collect_dex(ctx, dex_hits, result, per_root, stats=dex_stats)
         except Exception:
+            dex_stats["items_truncated"] = dex_stats.get("items_truncated", 0) + 1
             logger.exception("[%s] DEX 侧构建路径提取失败，仅据 .so 判定", self.name)
         try:
-            self._collect_native(ctx, hits, per_root, stats=so_stats)
+            self._collect_native(ctx, native_hits, per_root, stats=so_stats)
         except Exception:
+            if not so_stats.get("list_failed"):
+                so_stats["read_failed"] = so_stats.get("read_failed", 0) + 1
             logger.exception("[%s] native 侧构建路径提取失败", self.name)
 
+        hits: dict[str, tuple[str, str, str]] = dict(dex_hits)
+        for key, item in native_hits.items():
+            hits.setdefault(key, item)
+
+        if dex_stats.get("items_truncated"):
+            result.meta["dex_build_provenance_items_truncated"] = dex_stats["items_truncated"]
         if so_stats.get("list_failed"):
             result.meta["build_provenance_list_failed"] = True
         if so_stats.get("files_truncated"):

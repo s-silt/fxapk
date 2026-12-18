@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from fxapk.core.admission import admitted_refs
 from fxapk.core.models import OBSERVED_CONTACT_SOURCES, EvidenceScope
@@ -154,6 +156,21 @@ def _endpoint_enrichment(endpoint: Any) -> dict[str, Any]:
     return dict(raw) if isinstance(raw, Mapping) else {}
 
 
+def _norm_chain_ep_key(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    s = value.strip()
+    if not s:
+        return ""
+    if "://" in s:
+        return s
+    cand = s[1:-1] if (s.startswith("[") and s.endswith("]") and ":" in s) else s
+    try:
+        return str(ipaddress.ip_address(cand))
+    except ValueError:
+        return s.lower().rstrip(".")
+
+
 def _endpoint_has_runtime_contact(endpoint: Any) -> bool:
     """判断后端端点是否具备已归属目标的 CASE_EVIDENCE 级直接运行时实连证据。"""
     if endpoint is None:
@@ -163,7 +180,7 @@ def _endpoint_has_runtime_contact(endpoint: Any) -> bool:
     if isinstance(runtime, Mapping):
         if runtime.get("sequence_identity_unconfirmed") is True:
             return False
-        if runtime.get("target_attributed") is False:
+        if "target_attributed" in runtime and runtime.get("target_attributed") is not True:
             return False
     raw_evs = (
         endpoint.get("evidences")
@@ -349,11 +366,19 @@ def build_control_chains(
     """
     if not isinstance(artifacts, list) or not artifacts:
         return []
-    ep_by_value = {
-        value: ep
-        for ep in (endpoints or [])
-        if (value := _endpoint_value(ep)) is not None
-    }
+    ep_by_value: dict[str, Any] = {}
+    ep_by_norm: dict[str, Any] = {}
+    ep_contact: dict[str, bool] = {}
+    for ep in (endpoints or []):
+        value = _endpoint_value(ep)
+        if not isinstance(value, str) or not value:
+            continue
+        ep_by_value[value] = ep
+        nkey = _norm_chain_ep_key(value)
+        if nkey:
+            if nkey not in ep_by_norm or _endpoint_enrichment(ep):
+                ep_by_norm[nkey] = ep
+            ep_contact[nkey] = ep_contact.get(nkey, False) or _endpoint_has_runtime_contact(ep)
     recipe_secrets = _collect_secret_strings(recipe)
     chains: list[dict[str, Any]] = []
     for art in artifacts:
@@ -408,10 +433,14 @@ def build_control_chains(
         backends: list[dict[str, Any]] = []
         for domain in art.get("domains") or []:
             if isinstance(domain, str) and domain:
-                backends.append(_backend("domain", domain, ep_by_value.get(domain)))
+                backends.append(
+                    _backend("domain", domain, ep_by_value.get(domain) or ep_by_norm.get(_norm_chain_ep_key(domain)))
+                )
         for ip in art.get("ips") or []:
             if isinstance(ip, str) and ip:
-                backends.append(_backend("ip", ip, ep_by_value.get(ip)))
+                backends.append(
+                    _backend("ip", ip, ep_by_value.get(ip) or ep_by_norm.get(_norm_chain_ep_key(ip)))
+                )
         fields = art.get("fields")
         fields = fields if isinstance(fields, list) else []
         gaps = {g for g in (art.get("gaps") or []) if isinstance(g, str)}
@@ -423,7 +452,7 @@ def build_control_chains(
                 f["path"] for f in fields if isinstance(f, dict)
                 and f.get("value") == backend["value"] and isinstance(f.get("path"), str)
             })
-            endpoint = ep_by_value.get(backend["value"])
+            endpoint = ep_by_value.get(backend["value"]) or ep_by_norm.get(_norm_chain_ep_key(backend["value"]))
             enrichment = _endpoint_enrichment(endpoint)
             bindings = enrichment.get("config_consumer_bindings", [])
             matching = [
@@ -469,14 +498,24 @@ def build_control_chains(
             if isinstance(raw_material, Mapping)
             else {"complete": "unknown"}
         )
+        source_host = urlsplit(source_url).hostname if isinstance(source_url, str) and source_url else None
+        url_nkey = _norm_chain_ep_key(source_url)
+        host_nkey = _norm_chain_ep_key(source_host)
+        if url_nkey and url_nkey in ep_contact:
+            src_contact_ok = ep_contact[url_nkey]
+        elif host_nkey and host_nkey in ep_contact:
+            src_contact_ok = ep_contact[host_nkey]
+        else:
+            src_contact_ok = True
         is_runtime_observed = (
             not is_archive_derived
             and any(
                 any(
                     isinstance(corr, Mapping) and corr.get("consumption") == "verified"
-                    for corr in (b.get("runtime_correlations") or [])
+                    for corr in corrs
                 )
-                or _endpoint_has_runtime_contact(ep_by_value.get(b["value"]))
+                if (corrs := (b.get("runtime_correlations") or []))
+                else (src_contact_ok and ep_contact.get(_norm_chain_ep_key(b["value"]), False))
                 for b in backends
             )
         )

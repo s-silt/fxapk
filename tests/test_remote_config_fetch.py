@@ -522,3 +522,78 @@ def test_remote_config_fetch_capped_propagates_to_chains_and_visibility(monkeypa
         is False
     )
 
+    # B3-1-01: target_attributed=None、candidate 血缘否定及未请求静态配置源均严禁误升 runtime_observed
+    ep_none_attr = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=list(ep_live.evidences),
+        enrichment={"runtime": {"target_attributed": None}},
+    )
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_none_attr])[0][
+            "runtime_observed"
+        ]
+        is False
+    )
+    art_sha = st.meta["remote_config_artifacts"][0]["sha256"]
+    ep_candidate = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=list(ep_live.evidences),
+        enrichment={
+            "runtime": {"target_attributed": True},
+            "config_runtime_bindings": [
+                {
+                    "artifact_sha256": art_sha,
+                    "field_path": "$.domains[0]",
+                    "correlations": [{"consumption": "candidate", "gaps": ["field_origin_unbound"]}],
+                }
+            ],
+        },
+    )
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_candidate])[0][
+            "runtime_observed"
+        ]
+        is False
+    )
+    ep_static_cfg = Endpoint(kind="domain", value="cfg.example.test", evidences=[])
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_static_cfg, ep_live])[
+            0
+        ]["runtime_observed"]
+        is False
+    )
+
+
+def test_build_provenance_dex_truncation_isolates_native_visibility_and_quota(monkeypatch) -> None:
+    """B3-1-02: 纯 DEX 构建路径超限仅降级 dex 可见性，不误降级 native 也不饿死 .so 扫描。"""
+    import fxapk.analyzers.build_provenance as bp
+    from fxapk.core import visibility
+    from tests.conftest import FakeContext
+
+    monkeypatch.setattr(bp, "_MAX_PATHS", 2)
+    ctx = FakeContext(
+        dex_strings=[
+            "/opt/work_a/team1/proj/a.c",
+            "/opt/work_b/team2/proj/b.c",
+            "/opt/work_c/team3/proj/c.c",
+        ],
+        files={"lib/arm64-v8a/libself.so": b"\x7fELF\x00/opt/work_d/team4/proj/d.c\x00"},
+        native_libs=["lib/arm64-v8a/libself.so"],
+    )
+    res = bp.BuildProvenanceAnalyzer().analyze(ctx)
+    assert res.meta.get("dex_build_provenance_items_truncated") is not None
+    assert "build_provenance_items_truncated" not in res.meta
+    assert "build_provenance_files_truncated" not in res.meta
+    # .so 路径未被 DEX 满额饿死
+    self_roots = {g["root"] for g in res.meta["build_provenance"]["self_hosted"]}
+    assert "/opt/work_d" in self_roots
+
+    vis = visibility.assess(
+        {"meta": {"platform": "android", "dex_available": True, "native_files_scanned": 1, **res.meta}}
+    )
+    assert vis["sources"]["dex"]["visibility"] == "partial"
+    assert vis["sources"]["native"]["visibility"] == "complete"
+
+
