@@ -8,7 +8,9 @@
 # 每条 packer 规则字段：
 #   name          : 加固产品名（展示用）
 #   vendor        : 加固厂商主体（=调证对象，写入 Lead.subject / where_to_request）
-#   so_names      : .so 库名特征（匹配 ctx.native_libs() 与 list_files() 的 basename，大小写不敏感）
+#   so_names             : .so 库名特征（匹配 ctx.native_libs() 与 list_files() 的 basename，大小写不敏感）
+#   weak_anchor_so_names : 可选；仅由 corpus._packer_so_names 消费用于跨样本共享 .so 弱锚降噪与策略摘要稳定，
+#                          不参与 PackingAnalyzer 加固判定（例如通用崩溃统计 SDK 运行时库）。
 #   files         : 特征文件（assets/资源等路径子串，匹配 ctx.list_files()，大小写不敏感）
 #   dex_prefixes  : DEX 类名/字符串前缀或子串特征（匹配 ctx.dex_strings()，大小写敏感保留原样比较时用子串）
 #   note          : 该厂商补充说明（写入 Lead.notes）
@@ -103,6 +105,8 @@ packers:
       - "libtxshell.so"
       - "libtup.so"
       - "libnsdkmctf.so"
+    weak_anchor_so_names:
+      - "libBugly.so"
     files:
       - "assets/libshell-super.2019.so"
       - "assets/libshella"
