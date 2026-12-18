@@ -1058,7 +1058,14 @@ def _strip_echoed_routes(text: str) -> str:
 def _extract_html_features(body: str, feats: set[str]) -> None:
     # Only use an inexpensive prefix. Avoid EOF recovery on incomplete markup.
     prefix = body[:_MAX_HTML_PREFIX]
-    if prefix.count("<") > 256 or prefix.count("&") > 256 or "<!" in prefix:
+    prefix_low = prefix.lower()
+    if (
+        prefix.count("<") > 256
+        or prefix.count("&") > 256
+        or "<!entity" in prefix_low
+        or "<!attlist" in prefix_low
+        or "<?xml" in prefix_low
+    ):
         return
     parser = _ResponseHTMLSkeletonParser()
     try:
