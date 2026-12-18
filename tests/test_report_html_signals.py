@@ -588,3 +588,155 @@ def test_html_without_new_signals_renders_clean() -> None:
     html = _render({"closure": {"status": "complete", "targets": []}})
     assert "结论的保留意见" not in html
     assert "看到了多少" not in html
+    assert 'id="review-domains"' not in html
+
+
+def test_html_separates_primary_need_and_pending_review_tables_preserving_provenance() -> None:
+    """A36：主控表（control-domains）与待复核表（review-domains）严格分区，且待复核线索保留原始 source_refs 出处。"""
+    from fxapk.core.models import Evidence, EvidenceScope
+
+    primary_host = "primary-node" + ".test"
+    review_host = "review-only-node" + ".test"
+    primary_lead = Lead(
+        category=LeadCategory.DOMAIN,
+        value=primary_host,
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.HIGH,
+        source_refs=[
+            Evidence(
+                source="dex",
+                location="classes.dex#primary-anchor",
+                snippet="primary-c2-anchor",
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+    review_lead = Lead(
+        category=LeadCategory.DOMAIN,
+        value=review_host,
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.MEDIUM,
+        source_refs=[
+            Evidence(
+                source="batch",
+                location="batch-feed.csv#row-17",
+                snippet="batch-provenance-marker",
+                scope=EvidenceScope.BATCH_REFERENCE,
+            )
+        ],
+    )
+    endpoint_review_lead = Lead(
+        category=LeadCategory.IP,
+        value="198.51.100.42:8443/tcp",
+        advice=infra.ADVICE_REVIEW,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.LOW,
+        source_refs=[],
+    )
+    endpoint_for_review = Endpoint(
+        value="198.51.100.42",
+        kind="ip",
+        evidences=[
+            Evidence(
+                source="resource",
+                location="res/raw/fallback.json#line-9",
+                snippet="endpoint-fallback-provenance",
+                scope=EvidenceScope.BATCH_REFERENCE,
+            )
+        ],
+    )
+    html = report_html.render_to_string(
+        _report([primary_lead, review_lead, endpoint_review_lead], [endpoint_for_review])
+    )
+    control_sec = html.split('<section id="control-domains">', 1)[1].split("</section>", 1)[0]
+    review_sec = html.split('<section id="review-domains">', 1)[1].split("</section>", 1)[0]
+
+    assert primary_host in control_sec
+    assert "classes.dex#primary-anchor" in control_sec
+    assert review_host not in control_sec
+    assert "198.51.100.42:8443/tcp" not in control_sec
+
+    assert review_host in review_sec
+    assert "batch-feed.csv#row-17" in review_sec
+    assert "batch-provenance-marker" in review_sec
+    assert "198.51.100.42:8443/tcp" in review_sec
+    assert "res/raw/fallback.json#line-9" in review_sec
+    assert "endpoint-fallback-provenance" in review_sec
+
+
+def test_html_enrichment_strips_port_proto_and_gates_on_provider_hit() -> None:
+    """A36：带 :port/proto 的 IPv4/IPv6 线索回查裸 IP 富化，且严格经 provider_payload_if_hit 过滤非 hit 槽位。"""
+    from fxapk.core.models import Evidence, EvidenceScope
+
+    stale_host = "stale-node" + ".test"
+    ipv4_lead = Lead(
+        category=LeadCategory.IP,
+        value="198.51.100.7:31861/tcp",
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.HIGH,
+        source_refs=[Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+    ipv6_lead = Lead(
+        category=LeadCategory.IP,
+        value="[2001:db8::7]:8443/tcp",
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.HIGH,
+        source_refs=[Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+    stale_domain_lead = Lead(
+        category=LeadCategory.DOMAIN,
+        value=stale_host,
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.HIGH,
+        source_refs=[Evidence(source="dex", location="classes.dex", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+    endpoints = [
+        Endpoint(
+            value="198.51.100.7",
+            kind="ip",
+            enrichment={
+                "source_status": {
+                    "asn": {"status": "hit"},
+                    "whois": {"status": "failed", "reason": "timeout"},
+                },
+                "asn": {"asn": "AS64500", "org": "SYNTH-V4-HOSTING", "country": "SG"},
+                "whois": {"registrant": "STALE-FAILED-WHOIS"},
+            },
+        ),
+        Endpoint(
+            value="2001:db8::7",
+            kind="ip",
+            enrichment={
+                "source_status": {"asn": {"status": "hit"}},
+                "asn": {"asn": "AS64501", "org": "SYNTH-V6-HOSTING", "country": "JP"},
+            },
+        ),
+        Endpoint(
+            value=stale_host,
+            kind="domain",
+            enrichment={
+                "source_status": {
+                    "rdap": {"status": "no_record"},
+                    "icp": {"status": "skipped"},
+                    "dns": {"status": "disabled"},
+                },
+                "rdap": {"registrant": "STALE-NO-RECORD-RDAP"},
+                "icp": {"subject": "STALE-SKIPPED-ICP"},
+                "dns": {"ips": ["203.0.113.99"]},
+            },
+        ),
+    ]
+    html = report_html.render_to_string(
+        _report([ipv4_lead, ipv6_lead, stale_domain_lead], endpoints)
+    )
+    assert "AS64500" in html and "SYNTH-V4-HOSTING" in html
+    assert "AS64501" in html and "SYNTH-V6-HOSTING" in html
+    assert "STALE-FAILED-WHOIS" not in html
+    assert "STALE-NO-RECORD-RDAP" not in html
+    assert "STALE-SKIPPED-ICP" not in html
+    assert "203.0.113.99" not in html

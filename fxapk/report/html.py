@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from fxapk.core import infra
 from fxapk.core.coverage import collect_coverage
+from fxapk.core.source_status import provider_payload_if_hit
 from fxapk.core.visibility import (
     PERSISTED_VISIBILITY_INVALID_NOTE,
     java_scan_counts,
@@ -218,9 +219,79 @@ def confidence_class(conf: Confidence | str | None) -> str:
     return f"conf-{value.lower()}" if value else "conf-medium"
 
 
-def _endpoint_enrichment(ep: Endpoint) -> dict[str, Any]:
-    """安全取出端点的富化字典（whois/icp/asn）。"""
+_HTML_ENRICHMENT_PROVIDERS: tuple[str, ...] = (
+    "whois",
+    "rdap",
+    "dns",
+    "icp",
+    "asn",
+    "ip_rdap",
+    "certs",
+    "shodan",
+    "dns_records",
+)
+
+
+def _raw_endpoint_enrichment(ep: Endpoint) -> dict[str, Any]:
+    """安全取出端点的原始富化字典（供五层 attribution 等派生字段读取）。"""
     return ep.enrichment if isinstance(ep.enrichment, dict) else {}
+
+
+def _endpoint_enrichment(ep: Endpoint) -> dict[str, Any]:
+    """仅提取经 source_status 许可（hit）的端点富化载荷（whois/rdap/dns/icp/asn 等）。"""
+    raw = _raw_endpoint_enrichment(ep)
+    if not raw:
+        return {}
+    out: dict[str, Any] = {}
+    for provider in _HTML_ENRICHMENT_PROVIDERS:
+        payload = provider_payload_if_hit(raw, provider)
+        if payload:
+            out[provider] = payload
+    return out
+
+
+def build_enrichment_by_endpoint(
+    endpoints: list[Endpoint], leads: list[Lead]
+) -> dict[str, dict[str, Any]]:
+    """建 ``{端点或线索原值: 命中的富化字典}``，对带 ``:port/proto`` 的 IP 线索剥离端口回查裸 IP 富化。"""
+    out: dict[str, dict[str, Any]] = {}
+    index: dict[tuple[str, str], dict[str, Any]] = {}
+    for ep in endpoints:
+        hit = _endpoint_enrichment(ep)
+        value = ep.value if isinstance(ep.value, str) else ""
+        if not value:
+            continue
+        if hit or value not in out:
+            out[value] = dict(hit)
+        if not hit:
+            continue
+        kind = ep.kind.strip().lower() if isinstance(ep.kind, str) else ""
+        norm_val = infra.match_key(kind, value) if kind else value.strip().lower()
+        if kind == "domain":
+            norm_val = norm_val.rstrip(".")
+        norm_key = (kind, norm_val)
+        merged = index.setdefault(norm_key, {})
+        for k, v in hit.items():
+            merged.setdefault(k, v)
+        if not kind:
+            ip_norm = infra.match_key("ip", value)
+            index.setdefault(("", ip_norm), merged)
+        if norm_val and norm_val not in out:
+            out[norm_val] = dict(merged)
+
+    for lead in leads:
+        raw = lead.value if isinstance(lead.value, str) else ""
+        category = lead.category.value if isinstance(lead.category, LeadCategory) else ""
+        if not raw or not category or out.get(raw):
+            continue
+        cat_lower = category.strip().lower()
+        key = infra.match_key(category, raw)
+        if cat_lower == "domain":
+            key = key.rstrip(".")
+        matched = index.get((cat_lower, key)) or index.get(("", key))
+        if matched:
+            out[raw] = dict(matched)
+    return out
 
 
 def attribution_by_lead(endpoints: list[Endpoint], leads: list[Lead]) -> dict[str, Any]:
@@ -239,7 +310,7 @@ def attribution_by_lead(endpoints: list[Endpoint], leads: list[Lead]) -> dict[st
     """
     index: dict[tuple[str, str], Any] = {}
     for ep in endpoints:
-        att = _endpoint_enrichment(ep).get("attribution")
+        att = _raw_endpoint_enrichment(ep).get("attribution")
         if not isinstance(att, dict):
             continue
         kind = ep.kind if isinstance(ep.kind, str) else ""
@@ -358,11 +429,7 @@ def split_leads_by_advice(leads: list[Lead]) -> dict[str, list[Lead]]:
 
 
 def network_leads_by_advice(leads: list[Lead]) -> dict[str, list[Lead]]:
-    """抽出 DOMAIN / IP 线索并按 advice 分组（建议调证 vs 无需调证）。
-
-    主控域名章节用 need + other（待核默认归入需关注），
-    通联域名/IP 章节用 skip（无需调证，弱化/可折叠）。
-    """
+    """抽出 DOMAIN / IP 线索并按 advice 分成主控（建议调证）、待复核与无需调证三桶。"""
     net = [
         lead
         for lead in leads
@@ -370,8 +437,11 @@ def network_leads_by_advice(leads: list[Lead]) -> dict[str, list[Lead]]:
         and lead.category in (LeadCategory.DOMAIN, LeadCategory.IP)
     ]
     buckets = split_leads_by_advice(net)
+    review = sort_leads_by_confidence(buckets["other"])
     return {
-        "need": sort_leads_by_confidence(buckets["need"] + buckets["other"]),
+        "need": sort_leads_by_confidence(buckets["need"]),
+        "review": review,
+        "other": review,
         "skip": sort_leads_by_confidence(buckets["skip"]),
     }
 
@@ -528,6 +598,7 @@ def _render_template(template: Any, report: Report) -> str:
     """用已加载的模板对象渲染（提出来便于在 as_file 作用域内调用）。"""
     from fxapk.core.admission import admitted_refs
     from fxapk.core.evidence_scope import (
+        evidence_identity,
         project_serialized_closure,
         serialized_lead_case_evidence_refs,
     )
@@ -537,6 +608,13 @@ def _render_template(template: Any, report: Report) -> str:
 
     report = replace(report, leads=deepcopy(report.leads))
     quarantine_reference_only_leads(report.leads, report.endpoints)
+    raw_endpoint_refs: dict[tuple[str, str], list[Any]] = {}
+    for ep in report.endpoints:
+        ep_kind = ep.kind.strip().lower() if isinstance(ep.kind, str) else ""
+        if ep_kind in {"domain", "ip"} and isinstance(ep.value, str) and ep.value:
+            raw_endpoint_refs.setdefault(
+                (ep_kind, infra.match_key(ep_kind, ep.value)), []
+            ).extend(ep.evidences or [])
     serialized_projection: dict[str, Any] = {
         "leads": [
             {
@@ -561,12 +639,38 @@ def _render_template(template: Any, report: Report) -> str:
         report.leads, serialized_projection["leads"], strict=True
     ):
         refs = serialized_lead_case_evidence_refs(serialized_projection, serialized_lead)
-        lead.source_refs = [
-            _evidence_from_dict(ref) for ref in admitted_refs(refs, "lead_priority")
-        ]
+        admitted = admitted_refs(refs, "lead_priority")
+        if admitted:
+            lead.source_refs = [_evidence_from_dict(ref) for ref in admitted]
+        elif _advice_of(lead) != ADVICE_NEED:
+            preserved = list(lead.source_refs)
+            seen_ids = {
+                evidence_identity(report_json._to_jsonable(ev)) for ev in preserved
+            }
+            for ref in refs:
+                ident = evidence_identity(ref)
+                if ident not in seen_ids:
+                    preserved.append(_evidence_from_dict(ref))
+                    seen_ids.add(ident)
+            if (
+                not preserved
+                and isinstance(lead.category, LeadCategory)
+                and lead.category in (LeadCategory.DOMAIN, LeadCategory.IP)
+            ):
+                ep_kind = lead.category.value.lower()
+                for ep_ev in raw_endpoint_refs.get(
+                    (ep_kind, infra.match_key(ep_kind, lead.value)), ()
+                ):
+                    ident = evidence_identity(report_json._to_jsonable(ep_ev))
+                    if ident not in seen_ids:
+                        preserved.append(deepcopy(ep_ev))
+                        seen_ids.add(ident)
+            lead.source_refs = preserved
+        else:
+            lead.source_refs = []
     lead_groups = group_leads_by_category(report.leads)
     endpoints = split_endpoints(report.endpoints)
-    enrichment_by_endpoint = {ep.value: _endpoint_enrichment(ep) for ep in report.endpoints}
+    enrichment_by_endpoint = build_enrichment_by_endpoint(report.endpoints, report.leads)
     raw_overseas_targets = (report.meta or {}).get("overseas_targets") or []
     overseas_targets = _project_overseas_profiles(raw_overseas_targets, report.leads)
     overseas_target_coverage = _overseas_target_coverage(
