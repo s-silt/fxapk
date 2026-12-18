@@ -89,6 +89,7 @@ def _build_registry() -> dict[str, MetaKeyContract]:
         "jadx_judgment_ledger",
         "file_read_visibility",
         "web_capture_visibility",
+        "remote_config_fetch_capped",
     ):
         if key in registry:
             owners = sorted(registry[key].owners)

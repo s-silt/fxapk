@@ -34,6 +34,7 @@ import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from fxapk.core.coverage import collect_coverage, iter_coverage_meta_keys
 from fxapk.core.coverage_lattice import (
     INPUT_GAP_RANK, STEP_GAP_RANK, VISIBILITY_GAP_RANK, OrderedVisibilityRule,
     evaluate_ordered_rules, join_receipts,
@@ -115,6 +116,34 @@ INSUFFICIENT = _INSUFFICIENT
 #: 运行时这一维是「跑了、但没有可读输入」，既不是纯静态，也不是「看过、无行为」。
 RUNTIME_REPORT_NOT_LISTED = "runtime_report_not_listed"
 
+_DEX_COVERAGE_ANALYZERS: list[str] = ["dex_obfuscation"]
+_NATIVE_COVERAGE_ANALYZERS: list[str] = [
+    "api_surface_native",
+    "build_provenance",
+    "dns_bypass",
+    "native_config_channel",
+    "native_obfuscation",
+]
+_RESOURCE_COVERAGE_ANALYZERS: list[str] = [
+    "admin_panel",
+    "api_surface_asset",
+    "backend_credential",
+    "card_merchant",
+    "config_keys",
+    "crypto",
+    "crypto_recipe",
+    "fourth_party_payment",
+    "js_bundle",
+    "remote_config",
+    "self_hosted_im",
+    "sms_forwarding",
+    "uniapp",
+    "wallet_secret",
+    "webview_jsbridge",
+]
+_DEX_COVERAGE_PREFIXES: tuple[str, ...] = tuple(f"{a}_" for a in _DEX_COVERAGE_ANALYZERS)
+_NATIVE_COVERAGE_PREFIXES: tuple[str, ...] = tuple(f"{a}_" for a in _NATIVE_COVERAGE_ANALYZERS)
+
 #: 每个可见性维度实际消费的 ``report.meta`` 原始信号键。快照会记录本轮见到的键集合，
 #: 让后续刷新能区分「合法新增信号」与「旧报告被裁掉了部分输入」。
 _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
@@ -123,15 +152,18 @@ _INPUT_KEYS_BY_SOURCE: dict[str, tuple[str, ...]] = {
         "platform", "dex_available", "dex_parse_failed", "dex_scanned", "dex_strings_truncated", "dex_string_pool",
         "is_hardened", "hardening_structural", "extra_dex_visibility", "artifact_lineage", "unpacked",
         "main_dex_visibility", "dex_decode_visibility", "parser_execution",
+        *sorted(iter_coverage_meta_keys(_DEX_COVERAGE_ANALYZERS)),
     ),
     "java": ("analyzer_receipts", "jadx_receipt", "jadx_scan_truncated", "jadx_status"),
-    "native": ("native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis", "ios_bundle", "windows_pe"),
+    "native": (
+        "native_obfuscation", "native_files_scanned", "file_read_visibility", "flutter_analysis", "ios_bundle", "windows_pe",
+        *sorted(iter_coverage_meta_keys(_NATIVE_COVERAGE_ANALYZERS)),
+    ),
     "resource": (
         "uni_encrypted", "crypto_recipe", "resource_files_scanned",
         "resource_files_read_failed", "resource_listing_failed",
-        "crypto_recipe_list_failed", "crypto_recipe_files_truncated",
-        "crypto_recipe_read_failed", "crypto_recipe_content_truncated",
-        "crypto_recipe_oversize_skipped", "crypto_recipe_budget_exhausted",
+        "remote_config_fetch_capped",
+        *sorted(iter_coverage_meta_keys(_RESOURCE_COVERAGE_ANALYZERS)),
         "file_read_visibility", "web_capture_visibility",
     ),
     "runtime": (
@@ -423,6 +455,14 @@ def _dex_deobf_partial(meta: dict) -> dict | None:
     return None
 
 
+def _dex_coverage_gap_rule(meta: dict) -> dict | None:
+    gaps = {k: v for k, v in collect_coverage(meta).items() if k.startswith(_DEX_COVERAGE_PREFIXES)}
+    if not gaps:
+        return None
+    detail = "、".join(f"{k}={v}" for k, v in sorted(gaps.items()))
+    return _hit(VIS_PARTIAL, f"DEX 分析器扫描覆盖未穷尽（{detail}）：后段字符或条目未完整参与评估")
+
+
 def _dex_opaque_pool(meta: dict) -> dict | None:
     pool = meta.get("dex_string_pool")
     if isinstance(pool, dict) and pool.get("suspicious"):
@@ -465,6 +505,7 @@ _DEX_RULES: tuple[OrderedVisibilityRule, ...] = (
     OrderedVisibilityRule("strings_truncated", _dex_truncated_rule),
     OrderedVisibilityRule("dex_not_scanned", _dex_not_scanned_rule),
     OrderedVisibilityRule("dex_deobf_partial", _dex_deobf_partial),
+    OrderedVisibilityRule("dex_coverage_gaps", _dex_coverage_gap_rule),
 )
 
 
@@ -918,6 +959,15 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
         read_reason = _NATIVE_READ_FAILED_NOTE.format(count=len(failed_paths))
         entries.append({"status": VIS_PARTIAL, "reason": read_reason})
 
+    native_cov_reason: str | None = None
+    native_cov_gaps = {
+        k: v for k, v in collect_coverage(meta).items() if k.startswith(_NATIVE_COVERAGE_PREFIXES)
+    }
+    if native_cov_gaps:
+        cov_detail = "、".join(f"{k}={v}" for k, v in sorted(native_cov_gaps.items()))
+        native_cov_reason = f"部分分析器的 native 面未扫全（{cov_detail}）：未覆盖的 .so 不代表样本无特征"
+        entries.append({"status": VIS_PARTIAL, "reason": native_cov_reason})
+
     flutter_reason = _flutter_native_gap_reason(meta)
     if flutter_reason is not None:
         entries.append({"status": VIS_PARTIAL, "reason": flutter_reason})
@@ -1069,6 +1119,8 @@ def _native_visibility(meta: dict) -> tuple[str, list[str]]:
     # 独立确证的缺口，保持当前档位的同时追加其理由（档位理由在前，独立缺口在后，顺序确定）。
     if status == VIS_OPAQUE and read_reason is not None and read_reason not in why:
         why = [*why, read_reason]
+    if status in (VIS_PARTIAL, VIS_OPAQUE) and native_cov_reason is not None and native_cov_reason not in why:
+        why = [*why, native_cov_reason]
     if status in (VIS_PARTIAL, VIS_OPAQUE) and flutter_reason is not None and flutter_reason not in why:
         why = [*why, flutter_reason]
     return status, why
@@ -1152,16 +1204,24 @@ def _resource_read_failed_rule(meta: dict) -> dict | None:
 
 
 def _resource_coverage_gap_rule(meta: dict) -> dict | None:
-    # ★各关键词分析器自报的资源面覆盖缺口（core/coverage.py 的协议），必须先于「已扫描 N 个 →
-    #   COMPLETE」：那一档只看 endpoints 成功计数，看不见业务分析器各自跳过的大 H5 bundle。
-    # 局部导入：本模块刻意不在顶层依赖 fxapk 内部模块（纯判据层、便于独立测试）。
-    from fxapk.core.coverage import collect_coverage
-
-    gaps = collect_coverage(meta)
+    # ★各关键词/资源分析器自报的资源面覆盖缺口（core/coverage.py 的协议），必须先于「已扫描 N 个 →
+    #   COMPLETE」；排除专属于 DEX / native 维度的覆盖缺口键，防止跨源串味污染。
+    excluded_prefixes = (*_DEX_COVERAGE_PREFIXES, *_NATIVE_COVERAGE_PREFIXES)
+    gaps = {k: v for k, v in collect_coverage(meta).items() if not k.startswith(excluded_prefixes)}
     if not gaps:
         return None
     detail = "、".join(f"{key}={value}" for key, value in sorted(gaps.items()))
     return _hit(VIS_PARTIAL, f"部分分析器的资源面未扫全（{detail}）：这些分析器的 count=0 不代表样本没有")
+
+
+def _resource_remote_config_capped_rule(meta: dict) -> dict | None:
+    capped = meta.get("remote_config_fetch_capped")
+    if not (isinstance(capped, int) and not isinstance(capped, bool) and capped > 0):
+        return None
+    return _hit(
+        VIS_PARTIAL,
+        f"远程配置对象抓取达条数上限，跳过 {capped} 个候选（remote_config_fetch_capped={capped}）：配置链未穷尽",
+    )
 
 
 def _resource_scanned_rule(meta: dict) -> dict | None:
@@ -1187,6 +1247,7 @@ _RESOURCE_RULES: tuple[OrderedVisibilityRule, ...] = (
     OrderedVisibilityRule("crypto_recipe", lambda m: _hit(
         VIS_PARTIAL, "资源层存在已识别的加密配置文件；在解密并入之前该部分不可读"
     ) if isinstance(m.get("crypto_recipe"), dict) and m.get("crypto_recipe") else None),
+    OrderedVisibilityRule("remote_config_fetch_capped", _resource_remote_config_capped_rule),
     OrderedVisibilityRule("files_read_failed", _resource_read_failed_rule),
     OrderedVisibilityRule("analyzer_coverage_gaps", _resource_coverage_gap_rule),
     OrderedVisibilityRule("files_scanned", _resource_scanned_rule),

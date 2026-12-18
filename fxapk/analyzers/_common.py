@@ -46,6 +46,7 @@ __all__ = [
     "is_text_resource",
     "decode_text_resource_bytes",
     "snippet_around",
+    "read_member_bounded",
     "scan_text_resources",
     "collect_text_resource_corpus",
     "iter_bounded_so_bytes",
@@ -840,6 +841,116 @@ def snippet_around(text: str, m: object, radius: int = 60) -> str:
     return f"{prefix}{seg}{suffix}"
 
 
+_CAP_OVER_REASONS: frozenset[str] = frozenset({
+    "declared_over_cap",
+    "actual_over_cap",
+    "declared_limit",
+    "extract_limit",
+    "oversize",
+})
+
+
+def read_member_bounded(
+    ctx: "AnalysisContext",
+    analyzer_name: str,
+    path: str,
+    *,
+    max_bytes: int,
+    remaining_budget: int | None = None,
+) -> tuple[bytes | None, str | None, int]:
+    """读前查声明大小并优先经 ``read_file_bounded`` 有界解压读取。绝不抛。
+
+    返回 ``(data, gap_kind, consumed_bytes)``，其中 ``gap_kind`` 为 ``None``、
+    ``"oversize_skipped"``、``"budget_exhausted"`` 或 ``"read_failed"``。
+    """
+    cap = max_bytes if remaining_budget is None else min(max_bytes, remaining_budget)
+    if cap <= 0:
+        return None, "budget_exhausted", 0
+
+    declared: Any = None
+    for getter_name in ("original_declared_size", "declared_size"):
+        decl_fn = getattr(ctx, getter_name, None)
+        if callable(decl_fn):
+            try:
+                cand = decl_fn(path)
+            except Exception:
+                logger.debug("[%s] 查 %s 失败：%s", analyzer_name, getter_name, path, exc_info=True)
+                cand = None
+            if cand is not None:
+                declared = cand
+                break
+    if declared is not None:
+        if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+            return None, "read_failed", 0
+        if declared > max_bytes:
+            return None, "oversize_skipped", 0
+        if remaining_budget is not None and declared > remaining_budget:
+            return None, "budget_exhausted", 0
+
+    bounded_fn = getattr(ctx, "read_file_bounded", None)
+    if callable(bounded_fn):
+        try:
+            res = bounded_fn(path, cap)
+        except Exception:
+            logger.exception("[%s] 有界读取成员失败：%s", analyzer_name, path)
+            return None, "read_failed", cap
+        if isinstance(res, tuple) and len(res) == 2:
+            raw, reason = res
+            reason_s = str(reason or "").strip().lower()
+            if isinstance(raw, (bytes, bytearray)):
+                b = bytes(raw)
+                if len(b) > max_bytes:
+                    return None, "oversize_skipped", len(b)
+                if remaining_budget is not None and len(b) > remaining_budget:
+                    return None, "budget_exhausted", len(b)
+                return b, None, len(b)
+            if reason_s == "missing_declaration":
+                prefetched = getattr(ctx, "_files", None)
+                if isinstance(prefetched, dict) and path in prefetched:
+                    pre_val = prefetched.get(path)
+                    if isinstance(pre_val, (bytes, bytearray)):
+                        b = bytes(pre_val)
+                        if len(b) > max_bytes:
+                            return None, "oversize_skipped", 0
+                        if remaining_budget is not None and len(b) > remaining_budget:
+                            return None, "budget_exhausted", 0
+                        return b, None, len(b)
+                return None, "read_failed", 0
+            if reason_s in _CAP_OVER_REASONS:
+                gap = "budget_exhausted" if (remaining_budget is not None and cap < max_bytes) else "oversize_skipped"
+                cost = cap if reason_s == "actual_over_cap" else 0
+                return None, gap, cost
+            if "budget" in reason_s:
+                return None, "budget_exhausted", 0
+            if reason_s in {"missing", ""}:
+                return None, None, 0
+            return None, "read_failed", 0
+        return None, "read_failed", 0
+
+    try:
+        raw_fallback = ctx.read_file(path)
+    except Exception:
+        logger.exception("[%s] 读取成员失败：%s", analyzer_name, path)
+        return None, "read_failed", 0
+    if raw_fallback is None:
+        ledger = getattr(ctx, "file_read_ledger", None)
+        failure_for = getattr(ledger, "failure_for", None)
+        if callable(failure_for) and failure_for(path):
+            return None, "read_failed", 0
+        return None, None, 0
+    if isinstance(raw_fallback, str):
+        b = raw_fallback.encode("utf-8", errors="replace")
+    elif isinstance(raw_fallback, (bytes, bytearray)):
+        b = bytes(raw_fallback)
+    else:
+        return None, None, 0
+    if len(b) > max_bytes:
+        return None, "oversize_skipped", len(b)
+    if remaining_budget is not None and len(b) > remaining_budget:
+        return None, "budget_exhausted", len(b)
+    return b, None, len(b)
+
+
 def scan_text_resources(
     ctx: "AnalysisContext",
     analyzer_name: str,
@@ -880,28 +991,29 @@ def scan_text_resources(
         is_ios_jsbundle = is_ios_platform and path.lower().endswith(".jsbundle")
         if not is_ios_jsbundle and not is_text_resource(path, suffixes=suffixes, prefixes=prefixes):
             continue
-        try:
-            data = ctx.read_file(path)
-        except Exception:
+        data, gap, consumed = read_member_bounded(
+            ctx, analyzer_name, path, max_bytes=max_bytes
+        )
+        if gap == "oversize_skipped":
+            oversize += 1
+            total += consumed
+            continue
+        if gap == "budget_exhausted":
+            budget_hit = True
+            break
+        if gap == "read_failed":
             read_failed += 1
-            logger.exception("[%s] 读取资源失败：%s", analyzer_name, path)
+            total += consumed
             continue
         if not data or bytes(data[:8]) in HBC_MAGICS:
             continue
-        if len(data) > max_bytes:
-            oversize += 1
-            continue
         total += len(data)
-        if isinstance(data, (bytes, bytearray)):
-            decoded = decode_text_resource_bytes(data)
-            if decoded is None:
-                read_failed += 1
-                logger.debug("[%s] BOM 文本资源解码失败：%s", analyzer_name, path)
-                continue
-            text = decoded
-        else:
-            text = str(data)
-        on_text(text, path)
+        decoded = decode_text_resource_bytes(data)
+        if decoded is None:
+            read_failed += 1
+            logger.debug("[%s] BOM 文本资源解码失败：%s", analyzer_name, path)
+            continue
+        on_text(decoded, path)
 
     return {
         key: value
@@ -922,40 +1034,74 @@ def collect_text_resource_corpus(
     max_files: int,
     max_bytes: int,
     is_text: Callable[[str], bool],
+    max_total_bytes: int = 64 * 1024 * 1024,
+    stats: dict[str, int] | None = None,
 ) -> list[tuple[str, str, str]]:
     """有界读取文本资源并构造 ``[("resource", path, text), ...]`` 语料。绝不抛。"""
     corpus: list[tuple[str, str, str]] = []
     ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
     ios_incomplete_plists = ios_incomplete_plist_members(ctx)
     scanned = 0
+    total_bytes = 0
+    files_truncated = 0
+    read_failed = 0
+    oversize = 0
+    budget_hit = False
     for path in file_paths:
-        if path in ios_hermes or path in ios_parsed_plists or path in ios_incomplete_plists:
+        if path in ios_hermes or path in ios_parsed_plists:
             continue
-        if scanned >= max_files:
-            logger.warning("[%s] 文本资源数超过上限 %d，截断扫描", analyzer_name, max_files)
-            break
+        if path in ios_incomplete_plists:
+            read_failed += 1
+            continue
         if not is_text(path):
             continue
-        try:
-            raw = ctx.read_file(path)
-        except Exception:
-            logger.exception("[%s] 读取资源失败，跳过：%s", analyzer_name, path)
+        if scanned >= max_files:
+            files_truncated += 1
             continue
-        if not raw:
+        if total_bytes >= max_total_bytes:
+            budget_hit = True
+            logger.warning("[%s] 文本资源语料扫描达总预算 %d，停止", analyzer_name, max_total_bytes)
+            break
+        raw, gap, consumed = read_member_bounded(
+            ctx, analyzer_name, path, max_bytes=max_bytes
+        )
+        if gap == "oversize_skipped":
+            oversize += 1
+            total_bytes += consumed
             continue
-        if not isinstance(raw, (bytes, bytearray)) or bytes(raw[:8]) in HBC_MAGICS:
+        if gap == "budget_exhausted":
+            budget_hit = True
+            break
+        if gap == "read_failed":
+            read_failed += 1
+            total_bytes += consumed
+            continue
+        if not raw or bytes(raw[:8]) in HBC_MAGICS:
             continue
         scanned += 1
+        total_bytes += len(raw)
         try:
             decoded = decode_text_resource_bytes(raw, max_bytes=max_bytes)
         except Exception:
+            read_failed += 1
             logger.exception("[%s] 解码资源失败，跳过：%s", analyzer_name, path)
             continue
         if decoded is None:
+            read_failed += 1
             logger.debug("[%s] BOM 文本资源解码失败，跳过：%s", analyzer_name, path)
             continue
-        text = decoded
-        corpus.append(("resource", path, text))
+        corpus.append(("resource", path, decoded))
+    if files_truncated:
+        logger.warning("[%s] 文本资源数超过上限 %d，截断 %d 个文件", analyzer_name, max_files, files_truncated)
+    if stats is not None:
+        if files_truncated:
+            stats["files_truncated"] = files_truncated
+        if read_failed:
+            stats["read_failed"] = read_failed
+        if oversize:
+            stats["oversize_skipped"] = oversize
+        if budget_hit:
+            stats["budget_exhausted"] = 1
     return corpus
 
 
@@ -969,7 +1115,7 @@ def iter_bounded_so_bytes(
     stats: dict[str, int] | None = None,
     budget_log_msg: str = "[%s] .so 累计读入达上限，剩余库未扫",
 ) -> Iterator[tuple[str, bytes]]:
-    """逐库有界整读 ``.so``（读前查声明大小、单库上限与累计预算）。绝不抛。
+    """逐库有界整读 ``.so``（读前查声明大小、有界解压防伪造小头膨胀、单库上限与累计预算）。绝不抛。
 
     ``stats`` 非 None 时写入非零覆盖缺口计数（``oversize_skipped`` / ``read_failed`` /
     ``budget_exhausted``），由调用方决定是否落入自身字面量 meta 键。
@@ -984,24 +1130,26 @@ def iter_bounded_so_bytes(
                 budget_hit = True
                 logger.info(budget_log_msg, analyzer_name)
                 break
-            try:
-                declared = ctx.declared_size(path)
-            except Exception:
-                logger.debug("[%s] 查声明大小失败：%s", analyzer_name, path, exc_info=True)
-                declared = None
-            if declared is not None and declared > max_bytes:
+            data, gap, consumed = read_member_bounded(
+                ctx,
+                analyzer_name,
+                path,
+                max_bytes=max_bytes,
+                remaining_budget=budget,
+            )
+            if gap == "oversize_skipped":
                 oversize += 1
+                budget -= consumed
                 continue
-            try:
-                data = ctx.read_file(path)
-            except Exception:
+            if gap == "budget_exhausted":
+                budget_hit = True
+                logger.info(budget_log_msg, analyzer_name)
+                break
+            if gap == "read_failed":
                 read_failed += 1
-                logger.debug("[%s] 读 .so 失败，跳过：%s", analyzer_name, path, exc_info=True)
+                budget -= consumed
                 continue
             if not data:
-                continue
-            if len(data) > max_bytes:
-                oversize += 1
                 continue
             budget -= len(data)
             yield path, data
@@ -1291,46 +1439,48 @@ NATIVE_LIB_BENIGN_SUBSTR: frozenset[str] = frozenset(
 _SO_STRING_RE = re.compile(rb"[\x20-\x7e]{4,}")
 _SO_SCAN_WINDOW = 256 * 1024
 _SO_SCAN_MAX_LIBS = 60
+_SO_STREAM_MAX_LIB_BYTES = 64 * 1024 * 1024
+_SO_STREAM_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 
 
 def app_so_paths(
-    ctx: "AnalysisContext", analyzer_name: str, *, max_libs: int = _SO_SCAN_MAX_LIBS
+    ctx: "AnalysisContext",
+    analyzer_name: str,
+    *,
+    max_libs: int = _SO_SCAN_MAX_LIBS,
+    stats: dict[str, int] | None = None,
 ) -> list[str]:
     """枚举 App 自有（非白名单）``.so`` 路径，保序去重，上限 ``max_libs``。绝不抛。"""
     seen: dict[str, None] = {}
+    list_failed = False
     try:
         libs = list(ctx.native_libs() or [])
     except Exception:
+        list_failed = True
         logger.exception("[%s] 读取 native_libs 失败（app .so 枚举）", analyzer_name)
         libs = []
     try:
         files = list(ctx.list_files() or [])
     except Exception:
+        list_failed = True
         logger.exception("[%s] 读取 list_files 失败（app .so 枚举）", analyzer_name)
         files = []
+    if stats is not None and list_failed and not libs and not files:
+        stats["list_failed"] = 1
     for p in libs + files:
         if isinstance(p, str) and p.lower().endswith(".so"):
             seen.setdefault(p, None)
     from fxapk.core.appframework import is_app_own_code
 
-    out: list[str] = []
+    eligible: list[str] = []
     for p in seen:
         base = posixpath.basename(p.replace("\\", "/")).lower()
-        # ★白名单按**子串**匹配，而 "libil2cpp" 就在里面——它在那儿是为了排除引擎运行时，
-        #   可 libil2cpp.so 恰恰是 Unity 把**本应用全部 C# 业务代码**编译成的那个文件。
-        #   照子串滤掉，等于让下游几个分析器（api_surface / build_provenance /
-        #   native_config_channel）**从来没读过** Unity 样本的业务代码。
-        #   本函数的名字就叫「App 自有 .so」，那就先问这一句。
-        #
-        #   验证边界：改动时逐个比对过样本库全部 36 份 APK 的 .so 清单，新旧口径输出
-        #   **完全一致**——库里没有 Unity 包，而 Flutter 的 libapp.so 本就不在白名单里。
-        #   即：对现有样本零影响，收益兑现在将来遇到 Unity 包时。判据本身由合成夹具锁住。
         if not is_app_own_code(base) and any(b in base for b in NATIVE_LIB_BENIGN_SUBSTR):
             continue
-        out.append(p)
-        if len(out) >= max_libs:
-            break
-    return out
+        eligible.append(p)
+    if stats is not None and len(eligible) > max_libs:
+        stats["files_truncated"] = len(eligible) - max_libs
+    return eligible[:max_libs]
 
 
 def _sample_so(data: bytes, window: int) -> bytes:
@@ -1345,45 +1495,107 @@ def _sample_so(data: bytes, window: int) -> bytes:
 sample_so_bytes = _sample_so
 
 
-def _discard(fp: "object", n: int) -> None:
-    """从 forward-only 流丢弃 n 字节（分块读，内存 O(chunk)——压缩条目不可 seek，只能读穿）。"""
+def _discard(fp: "object", n: int) -> int:
+    """从 forward-only 流丢弃至多 n 字节，返回实际读穿的解压字节数。"""
     remaining = max(0, n)
+    consumed = 0
     while remaining > 0:
         chunk = fp.read(min(remaining, 1 << 16))  # type: ignore[attr-defined]
         if not chunk:
             break
+        consumed += len(chunk)
         remaining -= len(chunk)
+    return consumed
 
 
-def _read_so_windows(zip_path: str, entry: str, window: int) -> bytes | None:
-    """流式读 zip 内 entry 的 head/mid/tail 三窗，内存 O(window)——不把 ≤500MB 大 .so 整解压进内存
-    （只为取 3 个小窗做字符串扫描）。窗口口径与 :func:`_sample_so` 一致。坏/缺/超上限 → None（调用方回退整读）。"""
-    from fxapk.core.apk import _MAX_DECOMPRESSED_FILE_BYTES  # 复用同口径 zip 炸弹上限
+def _read_so_windows_bounded(
+    zip_path: str,
+    entry: str,
+    window: int,
+    *,
+    max_lib_bytes: int,
+    remaining_budget: int,
+) -> tuple[bytes | None, str | None, int]:
+    """有界流式读取 zip 内 .so 的 head/mid/tail 三窗，严格计量实际解压字节并受单库与总预算双重约束。
 
+    返回 ``(sample_bytes, terminal_gap, consumed_bytes)``：
+    - ``terminal_gap == "fallback"`` 表示非 zip 或压缩算法需回退至 ``read_member_bounded``；
+    - ``terminal_gap in {"oversize_skipped", "budget_exhausted"}`` 表示已确证超限，严禁再回退整读！
+    """
+    from fxapk.core.apk import _MAX_DECOMPRESSED_FILE_BYTES
+
+    hard_cap = min(max_lib_bytes, _MAX_DECOMPRESSED_FILE_BYTES)
+    if remaining_budget <= 0:
+        return None, "budget_exhausted", 0
     try:
         with zipfile.ZipFile(zip_path) as zf:
             info = zf.getinfo(entry)
-            # ★zip bomb 防护：bzip2/LZMA 成员由 zipfile 无输出上限地整段解压，
-            #   声明的 file_size 可以说谎。Android APK 只用 STORED/DEFLATED；
-            #   其余压缩方式返回 None，调用方回退 ctx.read_file（走有界提取器）。
             if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-                return None
+                return None, "fallback", 0
             size = info.file_size
-            if size > _MAX_DECOMPRESSED_FILE_BYTES:  # 同 read_file 的前置拦截：超上限不解压
-                return None
+            if size < 0:
+                return None, "read_failed", 0
+            if size > hard_cap:
+                return None, "oversize_skipped", 0
+            if size > remaining_budget:
+                return None, "budget_exhausted", 0
             with zf.open(entry) as fp:
-                if size <= 3 * window:  # 小 .so 直接全读（本就 ≤3 窗，与 _sample_so 返回 data 等价）
-                    return fp.read(size)
+                if size <= 3 * window:
+                    probe_cap = min(hard_cap, remaining_budget, 3 * window) + 1
+                    buf = fp.read(probe_cap)
+                    consumed = len(buf)
+                    if consumed > hard_cap:
+                        return None, "oversize_skipped", consumed
+                    if consumed > remaining_budget:
+                        return None, "budget_exhausted", consumed
+                    if consumed > size:
+                        # 伪造小 file_size 膨胀条目：继续验证是否超单库或总预算，否则按实读三窗采样。
+                        extra_cap = min(hard_cap, remaining_budget) - consumed + 1
+                        more = fp.read(max(1, extra_cap))
+                        consumed += len(more)
+                        full = buf + more
+                        if consumed > hard_cap:
+                            return None, "oversize_skipped", consumed
+                        if consumed > remaining_budget:
+                            return None, "budget_exhausted", consumed
+                        return _sample_so(full, window), None, consumed
+                    return buf, None, consumed
+
+                consumed = 0
                 head = fp.read(window)
+                consumed += len(head)
                 mid_start = size // 2
-                _discard(fp, mid_start - len(head))  # 读穿到 mid
+                consumed += _discard(fp, mid_start - len(head))
                 mid = fp.read(window)
-                _discard(fp, (size - window) - (mid_start + len(mid)))  # 读穿到 tail
+                consumed += len(mid)
+                consumed += _discard(fp, (size - window) - (mid_start + len(mid)))
                 tail = fp.read(window)
-                return head + mid + tail
+                consumed += len(tail)
+                probe = fp.read(1)
+                if probe:
+                    consumed += len(probe)
+                    if size >= hard_cap:
+                        return None, "oversize_skipped", consumed
+                    if size >= remaining_budget:
+                        return None, "budget_exhausted", consumed
+                return head + mid + tail, None, consumed
+    except KeyError:
+        return None, "fallback", 0
     except Exception:
-        logger.debug("[so] 流式三窗读失败，回退整读：%s!%s", zip_path, entry, exc_info=True)
-        return None
+        logger.debug("[so] 流式三窗读失败，回退有界读：%s!%s", zip_path, entry, exc_info=True)
+        return None, "fallback", 0
+
+
+def _read_so_windows(zip_path: str, entry: str, window: int) -> bytes | None:
+    """兼容包装：按默认单库上限流式读取三窗，失败或超限返回 None。"""
+    sample, gap, _consumed = _read_so_windows_bounded(
+        zip_path,
+        entry,
+        window,
+        max_lib_bytes=_SO_STREAM_MAX_LIB_BYTES,
+        remaining_budget=_SO_STREAM_MAX_TOTAL_BYTES,
+    )
+    return sample if gap is None else None
 
 
 def collect_app_so_string_blobs(
@@ -1392,38 +1604,85 @@ def collect_app_so_string_blobs(
     *,
     max_libs: int = _SO_SCAN_MAX_LIBS,
     window: int = _SO_SCAN_WINDOW,
+    max_lib_bytes: int = _SO_STREAM_MAX_LIB_BYTES,
+    max_total_bytes: int = _SO_STREAM_MAX_TOTAL_BYTES,
+    stats: dict[str, int] | None = None,
 ) -> list[tuple[str, str]]:
-    """读 App 自有 ``.so``（采样），提取可打印 ASCII 串拼成一坨（小写），返回 ``[(so路径, 串坨)]``。
-
-    供需要匹配 ``.so`` 内符号 / 字符串的分析器复用（如识别以静态库编入宿主 .so、无独立
-    so 名 / dex 包名的 hook 框架，或抗改名的反检测特征串）。单库读取 / 提取异常 try/except
-    跳过、绝不炸整个 analyze。
-    """
+    """读 App 自有 ``.so``（采样），受单库与流式总解压预算双重约束，返回 ``[(so路径, 串坨)]``。"""
     blobs: list[tuple[str, str]] = []
     zip_path = getattr(ctx, "apk_path", "") or ""
-    for path in app_so_paths(ctx, analyzer_name, max_libs=max_libs):
-        # 优先流式三窗读（内存 O(window)，不把大 .so 整解压）；无 apk_path / 流式读失败 → 回退整读+采样。
-        sample = _read_so_windows(zip_path, path, window) if zip_path else None
+    budget = max_total_bytes
+    oversize = 0
+    read_failed = 0
+    budget_hit = False
+    paths = app_so_paths(ctx, analyzer_name, max_libs=max_libs, stats=stats)
+    for path in paths:
+        if budget <= 0:
+            budget_hit = True
+            logger.info("[%s] .so 流式采样累计解压达预算上限 %d，跳过剩余库", analyzer_name, max_total_bytes)
+            break
+        sample: bytes | None = None
+        if zip_path:
+            sample, gap, consumed = _read_so_windows_bounded(
+                zip_path,
+                path,
+                window,
+                max_lib_bytes=max_lib_bytes,
+                remaining_budget=budget,
+            )
+            budget -= consumed
+            if gap == "oversize_skipped":
+                oversize += 1
+                continue
+            if gap == "budget_exhausted":
+                budget_hit = True
+                logger.info("[%s] .so 流式采样达总预算 %d，停止", analyzer_name, max_total_bytes)
+                break
+            if gap == "read_failed":
+                read_failed += 1
+                continue
         if sample is None:
-            try:
-                data = ctx.read_file(path)
-            except Exception:
-                logger.exception("[%s] 读取 .so 失败：%s", analyzer_name, path)
+            data, gap, consumed = read_member_bounded(
+                ctx,
+                analyzer_name,
+                path,
+                max_bytes=max_lib_bytes,
+                remaining_budget=budget,
+            )
+            budget -= consumed
+            if gap == "oversize_skipped":
+                oversize += 1
+                continue
+            if gap == "budget_exhausted":
+                budget_hit = True
+                logger.info("[%s] .so 有界采样达总预算 %d，停止", analyzer_name, max_total_bytes)
+                break
+            if gap == "read_failed":
+                read_failed += 1
                 continue
             if not data:
                 continue
             try:
                 sample = _sample_so(data, window)
             except Exception:
+                read_failed += 1
                 logger.exception("[%s] 采样 .so 失败：%s", analyzer_name, path)
                 continue
         try:
             blob = b"\n".join(_SO_STRING_RE.findall(sample)).decode("ascii", "replace").lower()
         except Exception:
+            read_failed += 1
             logger.exception("[%s] 提取 .so 字符串失败：%s", analyzer_name, path)
             continue
         if blob:
             blobs.append((path, blob))
+    if stats is not None:
+        if oversize:
+            stats["oversize_skipped"] = oversize
+        if read_failed:
+            stats["read_failed"] = read_failed
+        if budget_hit:
+            stats["budget_exhausted"] = 1
     return blobs
 
 

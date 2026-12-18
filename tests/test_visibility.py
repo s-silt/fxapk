@@ -1327,3 +1327,61 @@ def test_crypto_recipe_coverage_gaps_mark_resource_partial_and_produce_gap() -> 
             ),
         )
         assert any("resource_visibility_partial" in g.reason_codes for g in gaps)
+
+
+def test_b3_1_source_scoped_coverage_gaps_route_to_dex_native_and_resource() -> None:
+    """A38：dex/native/resource 覆盖度键严格归入对应源维度并产出对应源 gap，不跨源串味。"""
+    from fxapk.core import gap_production, recognition_contract as rc
+
+    prod = rc.ProducerRef(
+        kind=rc.ProducerKind.SYSTEM,
+        producer_id="fxapk.pipeline",
+        version="test-1",
+        artifact_digest=None,
+        configuration_digest=None,
+    )
+    qid = "question-sha256:" + "cd" * 32
+
+    # 1) native 覆盖缺口：降级 native 为 partial，但绝不污染 resource（保持 complete）
+    vis_native = V.assess(
+        _report(
+            dex_available=True,
+            native_obfuscation=[],
+            resource_files_scanned=3,
+            native_obfuscation_oversize_skipped=1,
+        )
+    )
+    assert vis_native["sources"]["native"]["visibility"] == V.VIS_PARTIAL
+    assert "native_obfuscation_oversize_skipped" in vis_native["sources"]["native"]["inputs_seen"]
+    assert vis_native["sources"]["resource"]["visibility"] == V.VIS_COMPLETE
+    native_gaps = gap_production.build_visibility_gaps(vis_native, question_id=qid, producer=prod)
+    assert any("native_visibility_partial" in g.reason_codes for g in native_gaps)
+    assert not any("resource_visibility_partial" in g.reason_codes for g in native_gaps)
+
+    # 2) dex 覆盖缺口：dex_obfuscation_budget_exhausted 降级 dex 为 partial，且不污染 resource
+    vis_dex = V.assess(
+        _report(
+            dex_available=True,
+            resource_files_scanned=3,
+            dex_obfuscation_budget_exhausted=True,
+        )
+    )
+    assert vis_dex["sources"]["dex"]["visibility"] == V.VIS_PARTIAL
+    assert "dex_obfuscation_budget_exhausted" in vis_dex["sources"]["dex"]["inputs_seen"]
+    assert vis_dex["sources"]["resource"]["visibility"] == V.VIS_COMPLETE
+    dex_gaps = gap_production.build_visibility_gaps(vis_dex, question_id=qid, producer=prod)
+    assert any("dex_visibility_partial" in g.reason_codes for g in dex_gaps)
+
+    # 3) remote_config_fetch_capped：降级 resource 为 partial 并阻断 config_chain_complete
+    vis_rc = V.assess(
+        _report(
+            dex_available=True,
+            resource_files_scanned=3,
+            remote_config_fetch_capped=2,
+        )
+    )
+    assert vis_rc["sources"]["resource"]["visibility"] == V.VIS_PARTIAL
+    assert "remote_config_fetch_capped" in vis_rc["sources"]["resource"]["inputs_seen"]
+    assert "config_chain_complete" in vis_rc["blocked_claims"]
+    rc_gaps = gap_production.build_visibility_gaps(vis_rc, question_id=qid, producer=prod)
+    assert any("claim.config_chain_complete" in g.reason_codes for g in rc_gaps)
