@@ -1222,10 +1222,9 @@ def _safe_iter(value: object, *, max_items: int) -> list[Any]:
 def _strict_scope_str(raw_scope: object) -> str:
     if isinstance(raw_scope, str):
         return raw_scope
-    if raw_scope is None:
-        return ""
-    raw_val = _safe_field(raw_scope, "value", None)
-    return raw_val if isinstance(raw_val, str) else ""
+    if isinstance(raw_scope, Enum):
+        return raw_scope.value if isinstance(raw_scope.value, str) else ""
+    return ""
 
 
 def _safe_bool(value: object) -> bool:
@@ -1512,6 +1511,403 @@ def _lead_runtime_c2_status(lead: object) -> tuple[bool, bool]:
                 has_implant_attr = True
                 break
     return has_rt, has_implant_attr
+
+
+_RD6_GENERIC_BRAND_TOKENS: frozenset[str] = frozenset(
+    {
+        "com",
+        "net",
+        "org",
+        "cn",
+        "io",
+        "app",
+        "android",
+        "mobile",
+        "client",
+        "wallet",
+        "official",
+        "example",
+        "test",
+    }
+)
+_RD6_COMMON_SDK_PREFIXES: tuple[str, ...] = (
+    "android.",
+    "androidx.",
+    "java.",
+    "javax.",
+    "kotlin.",
+    "kotlinx.",
+    "dalvik.",
+    "com.android.",
+    "com.google.",
+    "com.firebase.",
+    "com.crashlytics.",
+    "com.facebook.",
+    "com.tencent.",
+    "com.tencentcloudapi.",
+    "com.trtc.",
+    "com.qq.",
+    "com.alipay.",
+    "com.alibaba.",
+    "com.aliyun.",
+    "com.taobao.",
+    "com.umeng.",
+    "com.huawei.",
+    "com.honor.",
+    "com.xiaomi.",
+    "com.heytap.",
+    "com.oppo.",
+    "com.coloros.",
+    "com.vivo.",
+    "com.meizu.",
+    "com.samsung.",
+    "com.bytedance.",
+    "com.pangle.",
+    "com.ss.android.",
+    "com.volcengine.",
+    "com.baidu.",
+    "com.amap.",
+    "com.autonavi.",
+    "com.squareup.",
+    "com.bumptech.",
+    "com.appsflyer.",  # leak-scan: allow public third-party SDK prefix
+    "com.adjust.",
+    "io.sentry.",
+    "com.amazonaws.",
+    "com.microsoft.",
+    "com.sina.",
+    "com.weibo.",
+    "com.netease.",
+    "com.kuaishou.",
+    "com.kwad.",
+    "com.meituan.",
+    "com.jd.",
+    "com.pdd.",
+    "com.xunmeng.",
+    "com.igexin.",
+    "com.getui.",
+    "cn.jpush.",
+    "cn.jiguang.",
+    "com.mob.",
+    "com.sharesdk.",
+    "com.geetest.",
+    "com.shumei.",
+    "com.ishumei.",
+    "com.talkingdata.",
+    "com.sensorsdata.",
+    "com.growingio.",
+    "com.qiniu.",
+    "com.qcloud.",
+    "io.agora.",
+    "com.agora.",
+    "com.zego.",
+    "im.zego.",
+    "io.rong.",
+    "com.hyphenate.",
+    "com.easemob.",
+    "io.flutter.",
+    "io.reactivex.",
+    "io.card.",
+    "org.opencv.",
+    "org.webrtc.",
+    "net.sqlcipher.",
+    "org.bouncycastle.",
+    "org.greenrobot.",
+    "org.jetbrains.",
+    "okhttp3.",
+    "okio.",
+    "retrofit2.",
+    "retrofit.",
+    "rx.",
+    "dagger.",
+    "butterknife.",
+    "timber.",
+    "com.airbnb.",
+    "com.fasterxml.",
+    "com.github.",
+    "com.jakewharton.",
+    "com.drakeet.",
+    "com.blankj.",
+    "com.unity3d.",
+    "com.flurry.",
+    "com.ironsource.",
+    "com.applovin.",
+    "com.vungle.",
+    "com.chartboost.",
+    "com.mbridge.",
+    "com.anythink.",
+    "com.sigmob.",
+    "com.stripe.",
+    "com.paypal.",
+    "com.braintreepayments.",
+    "com.twilio.",
+    "com.branch.",
+    "com.mixpanel.",
+    "com.amplitude.",
+    "com.segment.",
+    "com.onesignal.",
+    "com.braze.",
+    "com.zendesk.",
+    "com.intercom.",
+    "com.datadog.",
+    "com.newrelic.",
+    "com.bugsnag.",
+    "com.instabug.",
+    "com.mapbox.",
+    "com.iflytek.",
+    "com.megvii.",
+    "com.sensetime.",
+    "com.sun.",
+    "com.ibm.",
+    "com.oracle.",
+    "com.apple.",
+    "com.mozilla.",
+    "org.apache.",
+    "org.json.",
+    "org.slf4j.",
+    "org.chromium.",
+    "com.reactnative.",
+)
+_RD6_NON_ADMITTED_ISOLATED_SOURCES: frozenset[str] = (
+    _NON_DIRECT_CASE_SOURCES | frozenset({"static-dex-xref", "sdk"})
+)
+_RD6_URL_AUTHORITY_RE = re.compile(
+    r"^[a-z][a-z0-9+.-]*://(?P<auth>[^/?#\s]+)(?:[/?#]|$)"
+)
+_RD6_IPV6_LITERAL_RE = re.compile(r"^[0-9a-f:.]+$")
+_RD6_PORT_SUFFIX_RE = re.compile(r"^:\d{1,5}$")
+_RD6_YAML_DEX_PREFIX_RE = re.compile(r'^\s*-\s*["\']?([A-Za-z0-9_./$]+)["\']?\s*(?:#.*)?$')
+
+
+@functools.lru_cache(maxsize=1)
+def _all_rd6_sdk_prefixes() -> tuple[str, ...]:
+    """Union built-in SDK prefixes with ``dex_prefixes`` from ``fxapk/rules/sdks.yaml`` (stdlib-only)."""
+    prefixes: set[str] = set(_RD6_COMMON_SDK_PREFIXES)
+    try:
+        raw_yaml = importlib.resources.files("fxapk.rules").joinpath("sdks.yaml").read_text(
+            encoding="utf-8"
+        )
+    except Exception:
+        logger.debug("[rd6] failed to load sdks.yaml for SDK prefix exclusion", exc_info=True)
+        raw_yaml = ""
+    in_dex_prefixes = False
+    section_indent = 0
+    for line in raw_yaml.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if stripped.startswith("dex_prefixes:"):
+            in_dex_prefixes = True
+            section_indent = indent
+            continue
+        if in_dex_prefixes:
+            if indent <= section_indent and not stripped.startswith("-"):
+                in_dex_prefixes = False
+                continue
+            m = _RD6_YAML_DEX_PREFIX_RE.match(line)
+            if m is not None:
+                norm = m.group(1).strip().lstrip("L").rstrip(";").replace("/", ".").strip(".").lower()
+                if "." in norm:
+                    prefixes.add(f"{norm}.")
+    return tuple(sorted(prefixes))
+
+
+def _normalize_java_coord(coord: object) -> str:
+    if not isinstance(coord, str):
+        return ""
+    raw = coord.strip()
+    if not raw:
+        return ""
+    if raw.startswith("L") and ";" in raw:
+        raw = raw[1:].split(";", 1)[0]
+    if raw.lower().endswith((".java", ".kt")):
+        raw = raw.rsplit(".", 1)[0]
+    raw = raw.replace("\\", "/").replace("/", ".").replace(":", ".").strip(".")
+    low = raw.lower()
+    if low.startswith("sources."):
+        low = low[len("sources."):]
+    return low
+
+
+def _extract_url_host_bare(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip().lower()
+    if not val:
+        return ""
+    m = _RD6_URL_AUTHORITY_RE.match(val)
+    if m is None:
+        return ""
+    auth = m.group("auth").strip()
+    if not auth or "@" in auth:
+        return ""
+    if auth.startswith("["):
+        inner, close, rest = auth[1:].partition("]")
+        if not close:
+            return ""
+        if rest and _RD6_PORT_SUFFIX_RE.fullmatch(rest) is None:
+            return ""
+        inner = inner.strip().rstrip(".")
+        if ":" not in inner or _RD6_IPV6_LITERAL_RE.fullmatch(inner) is None:
+            return ""
+        return inner
+    if "[" in auth or "]" in auth:
+        return ""
+    if ":" in auth:
+        if auth.count(":") != 1:
+            return ""
+        host, port = auth.split(":", 1)
+        if not port.isdigit():
+            return ""
+        return host.rstrip(".")
+    return auth.rstrip(".")
+
+
+def _strip_host_port_proto(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    val = raw.strip().lower()
+    if not val or "://" in val:
+        return ""
+    head, proto_sep, _proto = val.partition("/")
+    head = head.strip()
+    if not head:
+        return ""
+    if head.startswith("["):
+        inner, close, _rest = head[1:].partition("]")
+        return inner.strip().rstrip(".") if close else ""
+    colons = head.count(":")
+    if colons == 0:
+        return head.rstrip(".")
+    if colons == 1:
+        host_part, port_part = head.rsplit(":", 1)
+        return (host_part if port_part.isdigit() else head).rstrip(".")
+    if not proto_sep:
+        return head.rstrip(".")
+    bare, _, port_s = head.rpartition(":")
+    return (bare if port_s.isdigit() else head).rstrip(".")
+
+
+def _extract_rd8_isolated_prefixes(
+    repack_obj: object, raw_meta: object
+) -> tuple[tuple[str, ...], tuple[str, ...], frozenset[str]]:
+    if not isinstance(repack_obj, Mapping):
+        return (), (), frozenset()
+    status = _safe_map_get(repack_obj, "prefix_isolation_status", None)
+    if isinstance(status, str) and status.startswith("unavailable"):
+        return (), (), frozenset()
+    raw_candidates = _safe_map_get(repack_obj, "isolated_package_prefix_candidates", None)
+    if not isinstance(raw_candidates, (list, tuple)):
+        return (), (), frozenset()
+    brand_tokens: set[str] = set()
+    brand_sources: list[str] = []
+    for key in ("host_package", "host_package_prefix", "matched_brand", "brand"):
+        val = _safe_map_get(repack_obj, key, None)
+        if isinstance(val, str) and val.strip():
+            brand_sources.append(val.strip().lower())
+    pkg = _safe_map_get(raw_meta, "package_name", None)
+    if isinstance(pkg, str) and pkg.strip():
+        brand_sources.append(pkg.strip().lower())
+    for src in brand_sources:
+        for seg in re.split(r"[._\-/]+", src):
+            if len(seg) >= 3 and seg not in _RD6_GENERIC_BRAND_TOKENS:
+                brand_tokens.add(seg)
+
+    sdk_prefixes = _all_rd6_sdk_prefixes()
+    allowed: list[str] = []
+    blocked: list[str] = []
+    for item in _safe_iter(raw_candidates, max_items=64):
+        if not isinstance(item, Mapping):
+            continue
+        raw_pref = _safe_map_get(item, "prefix", None)
+        if not isinstance(raw_pref, str) or not raw_pref.strip():
+            raw_pref = _safe_map_get(item, "package_prefix", None)
+        if not isinstance(raw_pref, str):
+            continue
+        pref = raw_pref.strip().lower().strip(".")
+        if not pref or "." not in pref:
+            continue
+        pref_dot = f"{pref}."
+        is_blocked = (
+            _safe_map_get(item, "isolation_action", None) != "review_pending_official_diff"
+            or any(pref_dot.startswith(sdk) for sdk in sdk_prefixes)
+            or bool(brand_tokens and (set(pref.split(".")) & brand_tokens))
+        )
+        if is_blocked:
+            if pref not in blocked:
+                blocked.append(pref)
+            continue
+        if pref not in allowed:
+            allowed.append(pref)
+    return tuple(allowed), tuple(blocked), frozenset(brand_tokens)
+
+
+def _evidence_matches_isolated_prefixes(
+    ev: object,
+    isolated_rules: tuple[tuple[str, ...], tuple[str, ...], frozenset[str]],
+) -> bool:
+    allowed_prefixes, blocked_prefixes, brand_tokens = isolated_rules
+    if not allowed_prefixes or ev is None:
+        return False
+    if not _evidence_item_is_direct(ev):
+        return False
+    raw_source = ev.get("source") if isinstance(ev, dict) else _safe_field(ev, "source", None)
+    if not isinstance(raw_source, str) or not raw_source.strip():
+        return False
+    if raw_source.strip().casefold() in _RD6_NON_ADMITTED_ISOLATED_SOURCES:
+        return False
+    raw_scope = ev.get("scope") if isinstance(ev, dict) else _safe_field(ev, "scope", None)
+    if _strict_scope_str(raw_scope) != "case_evidence":
+        return False
+    if _safe_has_field(ev, "provenance"):
+        if not isinstance(_safe_field(ev, "provenance", None), Mapping):
+            return False
+    if _safe_has_field(ev, "locator"):
+        if not isinstance(_safe_field(ev, "locator", None), Mapping):
+            return False
+    for field_name, blocked_set in (
+        ("structure_status", _ADMISSION_WEAK_STRUCTURE),
+        ("reference_status", _ADMISSION_WEAK_REFERENCE),
+        ("reachability", _ADMISSION_UNREACHABLE),
+    ):
+        if _safe_has_field(ev, field_name):
+            sval = _safe_field(ev, field_name, None)
+            if not isinstance(sval, str) or sval in blocked_set:
+                return False
+    if _safe_has_field(ev, "suspicions"):
+        susp = _safe_field(ev, "suspicions", None)
+        if susp is None or susp == "":
+            pass
+        elif isinstance(susp, list):
+            if len(susp) > 0:
+                return False
+        else:
+            return False
+
+    locator = ev.get("locator") if isinstance(ev, dict) else _safe_field(ev, "locator", None)
+    raw_desc = _safe_map_get(locator, "class_descriptor", None) if isinstance(locator, Mapping) else None
+    raw_loc = ev.get("location") if isinstance(ev, dict) else _safe_field(ev, "location", None)
+    coord = raw_desc if isinstance(raw_desc, str) and raw_desc.strip() else raw_loc
+    norm = _normalize_java_coord(coord)
+    if not norm:
+        return False
+    norm_dot = f"{norm}."
+    if any(norm_dot.startswith(sdk) for sdk in _all_rd6_sdk_prefixes()):
+        return False
+    if brand_tokens and (set(norm.split(".")) & brand_tokens):
+        return False
+    best_allowed = max(
+        (len(pref) for pref in allowed_prefixes if norm == pref or norm.startswith(f"{pref}.")),
+        default=-1,
+    )
+    if best_allowed < 0:
+        return False
+    best_blocked = max(
+        (len(pref) for pref in blocked_prefixes if norm == pref or norm.startswith(f"{pref}.")),
+        default=-1,
+    )
+    return best_allowed > best_blocked
 
 
 def _extract_repack_verdict(raw_repack: object) -> str:
@@ -1831,6 +2227,59 @@ def _build_signal_fields(
             c2_present = False
             rt_c2_present = False
             rt_implant_attr = False
+            repack_obj_eff = (
+                repack_identity
+                if repack_identity is not None
+                else _safe_map_get(raw_meta, "repack_identity")
+            )
+            repack_verdict_eff = _extract_repack_verdict(repack_obj_eff)
+            repack_obj_for_prefixes = (
+                repack_identity
+                if isinstance(repack_identity, Mapping)
+                else _safe_map_get(raw_meta, "repack_identity")
+            )
+            isolated_rules = (
+                _extract_rd8_isolated_prefixes(repack_obj_for_prefixes, raw_meta)
+                if repack_verdict_eff == "repack_suspected"
+                else ((), (), frozenset())
+            )
+            isolated_host_eps_by_kind: dict[str, set[str]] = {"domain": set(), "ip": set()}
+            isolated_url_hosts: set[str] = set()
+            if isolated_rules[0]:
+                for ep in endpoints:
+                    if not _endpoint_is_direct(ep):
+                        continue
+                    raw_kind = (
+                        ep.get("kind") if isinstance(ep, dict) else _safe_field(ep, "kind", None)
+                    )
+                    if isinstance(raw_kind, Enum):
+                        raw_kind = raw_kind.value
+                    ep_kind = raw_kind.strip().lower() if isinstance(raw_kind, str) else ""
+                    if ep_kind not in ("domain", "ip", "url"):
+                        continue
+                    ep_val_raw = (
+                        ep.get("value") if isinstance(ep, dict) else _safe_field(ep, "value", None)
+                    )
+                    host_bare = (
+                        _extract_url_host_bare(ep_val_raw)
+                        if ep_kind == "url"
+                        else _strip_host_port_proto(ep_val_raw)
+                    )
+                    if not host_bare:
+                        continue
+                    ep_evs = (
+                        ep.get("evidences")
+                        if isinstance(ep, dict)
+                        else _safe_field(ep, "evidences", None)
+                    )
+                    if any(
+                        _evidence_matches_isolated_prefixes(ev, isolated_rules)
+                        for ev in _safe_iter(ep_evs, max_items=MAX_SOURCE_REFS_PER_LEAD)
+                    ):
+                        if ep_kind == "url":
+                            isolated_url_hosts.add(host_bare)
+                        else:
+                            isolated_host_eps_by_kind[ep_kind].add(host_bare)
             for lead in leads:
                 if _is_prior_classifier_lead(lead):
                     continue
@@ -1895,6 +2344,32 @@ def _build_signal_fields(
                     if _lead_is_c2(lead):
                         c2_present = True
                         has_rt, has_imp = _lead_runtime_c2_status(lead)
+                        if has_rt and not has_imp and isolated_rules[0]:
+                            if any(
+                                _evidence_matches_isolated_prefixes(ev, isolated_rules)
+                                for ev in _safe_iter(l_refs, max_items=MAX_SOURCE_REFS_PER_LEAD)
+                            ):
+                                has_imp = True
+                            else:
+                                lead_val_raw = (
+                                    lead.get("value")
+                                    if isinstance(lead, dict)
+                                    else _safe_field(lead, "value", None)
+                                )
+                                raw_lcat = (
+                                    lead.get("category")
+                                    if isinstance(lead, dict)
+                                    else _safe_field(lead, "category", None)
+                                )
+                                if isinstance(raw_lcat, Enum):
+                                    raw_lcat = raw_lcat.value
+                                lcat = raw_lcat.strip().lower() if isinstance(raw_lcat, str) else ""
+                                lead_bare = _strip_host_port_proto(lead_val_raw)
+                                if lead_bare and (
+                                    lead_bare in isolated_host_eps_by_kind.get(lcat, set())
+                                    or lead_bare in isolated_url_hosts
+                                ):
+                                    has_imp = True
                         if has_rt:
                             rt_c2_present = True
                         if has_imp:

@@ -103,7 +103,6 @@ packers:
       - "libtxshell.so"
       - "libtup.so"
       - "libnsdkmctf.so"
-      - "libBugly.so"
     files:
       - "assets/libshell-super.2019.so"
       - "assets/libshella"
@@ -112,7 +111,6 @@ packers:
       - "tencent_stub"
     dex_prefixes:
       - "com.tencent.StubShell"
-      - "com.tencent.bugly"
       - "com.tencent.tup."
     note: "腾讯乐固以 libshell/libtxshell/libtup.so 与 com.tencent.StubShell 为典型特征。"
 

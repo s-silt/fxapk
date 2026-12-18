@@ -546,3 +546,346 @@ def test_repack_c2_exemption_adversarial_fail_closed_boundaries() -> None:
         cls_path = "L" + pfx.replace(".", "/") + "/Client;"
         lead.source_refs = [Evidence(source="dex", location=cls_path, scope=EvidenceScope.CASE_EVIDENCE)]
         assert is_independent_repack_c2_lead(lead, meta, []) is False
+
+
+def test_repack_c2_exemption_reads_class_descriptor_and_filters_isolation_action() -> None:
+    """Rule 2 优先读 locator['class_descriptor']，且 Mapping 候选仅放行 isolation_action=='review_pending_official_diff'。"""
+    from fxapk.core.leads import is_independent_repack_c2_lead
+    from fxapk.core.models import EvidenceScope
+
+    meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": [
+                {"prefix": "com.diverge.agent", "isolation_action": "review_pending_official_diff"},
+                {"prefix": "com.ignored.prefix", "isolation_action": "host_retained"},
+            ],
+        },
+    }
+    dom_ok = "agent-c2.example.net"
+    lead_ok = _lead(dom_ok)
+    lead_ok.source_refs = [
+        Evidence(
+            source="dex",
+            location="classes.dex",
+            locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+            scope=EvidenceScope.CASE_EVIDENCE,
+        )
+    ]
+    assert is_independent_repack_c2_lead(lead_ok, meta, []) is True
+
+    dom_skip = "ignored-c2.example.net"
+    lead_skip = _lead(dom_skip)
+    lead_skip.source_refs = [
+        Evidence(
+            source="dex",
+            location="classes.dex",
+            locator={"class_descriptor": "Lcom/ignored/prefix/Client;"},
+            scope=EvidenceScope.CASE_EVIDENCE,
+        )
+    ]
+    assert is_independent_repack_c2_lead(lead_skip, meta, []) is False
+
+
+def test_rd6_classifier_recognizes_isolated_class_descriptor_for_runtime_c2_implant_attribution() -> None:
+    """RD6 在 repack_suspected 下，若准入运行时 C2 线索或其直连端点携带 review_pending_official_diff 的 class_descriptor，须置 implant_attributed=True。"""
+    from fxapk.core import _rd6_classifier as rd6
+    from fxapk.core.models import EvidenceScope
+
+    meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": [
+                {"prefix": "com.diverge.agent", "isolation_action": "review_pending_official_diff"},
+                {"prefix": "com.ignored.prefix", "isolation_action": "host_retained"},
+            ],
+        },
+    }
+    dom = "rt-agent-c2.example.net"
+    rt_lead = _lead(dom)
+    rt_lead.source_refs = [
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    static_ep = Endpoint(
+        kind="domain",
+        value=dom,
+        evidences=[
+            Evidence(
+                source="dex",
+                location="classes.dex",
+                locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+    rep = _report_with([rt_lead], [static_ep], meta)
+    fields = rd6._build_signal_fields(rep)
+    assert fields["runtime_c2_confirmed"] is True
+    assert fields["implant_attributed"] is True
+
+    # Non-review_pending_official_diff prefix must NOT unlock implant_attributed
+    dom_blocked = "rt-ignored.example.net"
+    rt_blocked = _lead(dom_blocked)
+    rt_blocked.source_refs = [
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    ep_blocked = Endpoint(
+        kind="domain",
+        value=dom_blocked,
+        evidences=[
+            Evidence(
+                source="dex",
+                location="classes.dex",
+                locator={"class_descriptor": "Lcom/ignored/prefix/Client;"},
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+    rep_blocked = _report_with([rt_blocked], [ep_blocked], meta)
+    fields_blocked = rd6._build_signal_fields(rep_blocked)
+    assert fields_blocked["runtime_c2_confirmed"] is True
+    assert fields_blocked["implant_attributed"] is False
+
+    # comment-only ref must NOT exempt leads via Rule 2
+    from fxapk.core.leads import is_independent_repack_c2_lead
+
+    comment_lead = _lead("comment-only.example.net")
+    comment_lead.source_refs = [
+        Evidence(
+            source="dex",
+            location="classes.dex",
+            locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+            reference_status="comment-only",
+            scope=EvidenceScope.CASE_EVIDENCE,
+        )
+    ]
+    assert is_independent_repack_c2_lead(comment_lead, meta, []) is False
+
+    # Empty source, malformed provenance, static-dex-xref, stock SDK (com.stripe./com.sensorsdata.),
+    # and URL with '@' in query/fragment must all fail closed in RD6 isolated prefix matching.
+    bad_meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": [
+                {"prefix": "com.diverge.agent", "isolation_action": "review_pending_official_diff"},
+                {"prefix": "com.stripe.android", "isolation_action": "review_pending_official_diff"},
+                {"prefix": "com.sensorsdata.analytics", "isolation_action": "review_pending_official_diff"},
+            ],
+        },
+    }
+    bad_ev_cases = [
+        {"source": "", "location": "classes.dex", "locator": {"class_descriptor": "Lcom/diverge/agent/Beacon;"}, "scope": "case_evidence"},
+        {"source": "dex", "location": "classes.dex", "locator": {"class_descriptor": "Lcom/diverge/agent/Beacon;"}, "evidence_scope": "case_evidence"},
+        {"source": "dex", "location": "classes.dex", "locator": {"class_descriptor": "Lcom/diverge/agent/Beacon;"}, "provenance": "bad-str", "scope": "case_evidence"},
+        {"source": "static-dex-xref", "location": "classes.dex", "locator": {"class_descriptor": "Lcom/diverge/agent/Beacon;"}, "scope": "case_evidence"},
+        {"source": "dex", "location": "classes.dex", "locator": {"class_descriptor": "Lcom/stripe/android/Pay;"}, "scope": "case_evidence"},
+        {"source": "dex", "location": "classes.dex", "locator": {"class_descriptor": "Lcom/sensorsdata/analytics/Sdk;"}, "scope": "case_evidence"},
+    ]
+    for idx, bad_ev in enumerate(bad_ev_cases):
+        bad_dom = f"bad-case-{idx}.example.net"
+        bad_lead = _lead(bad_dom)
+        bad_lead.source_refs = [
+            Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+        ]
+        bad_ep = {"kind": "domain", "value": bad_dom, "evidences": [bad_ev]}
+        bad_rep = {"meta": bad_meta, "leads": [bad_lead], "endpoints": [bad_ep], "findings": []}
+        assert rd6._build_signal_fields(bad_rep)["implant_attributed"] is False
+
+    # Mismatched or unknown endpoint kind MUST NOT cross-attribute a C2 lead
+    mismatch_dom = "kind-mismatch.example.net"
+    mismatch_lead = _lead(mismatch_dom)
+    mismatch_lead.source_refs = [
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    for bad_kind in ("ip", "path", ""):
+        bad_kind_ep = {
+            "kind": bad_kind,
+            "value": mismatch_dom,
+            "evidences": [
+                {
+                    "source": "dex",
+                    "location": "classes.dex",
+                    "locator": {"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+                    "scope": "case_evidence",
+                }
+            ],
+        }
+        assert rd6._build_signal_fields({"meta": bad_meta, "leads": [mismatch_lead], "endpoints": [bad_kind_ep], "findings": []})["implant_attributed"] is False
+
+    # Runtime IP lead carrying :port/proto suffix MUST match bare IP endpoint normalized identically
+    syn_ip = ".".join(("45", "130", "22", "99"))
+    assert rd6._strip_host_port_proto(f"{syn_ip}:443/tcp") == syn_ip
+    assert rd6._strip_host_port_proto("[2001:db8::1]:443/udp") == "2001:db8::1"
+    ip_lead = _lead(f"{syn_ip}:443/tcp", LeadCategory.IP)
+    ip_lead.source_refs = [
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    ip_ep = Endpoint(
+        kind="ip",
+        value=syn_ip,
+        evidences=[
+            Evidence(
+                source="dex",
+                location="classes.dex",
+                locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+    assert rd6._build_signal_fields(_report_with([ip_lead], [ip_ep], bad_meta))["implant_attributed"] is True
+
+    # URL query/fragment '@' must NOT confuse host extraction across domains
+    assert rd6._extract_url_host_bare("https://benign.example.net/p?email=a@victim.example.net") == "benign.example.net"
+    assert rd6._extract_url_host_bare("https://benign.example.net/p#a@victim.example.net") == "benign.example.net"
+    query_at_lead = _lead("victim.example.net")
+    query_at_lead.source_refs = [
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    query_at_ep = Endpoint(
+        kind="url",
+        value="https://benign.example.net/p?email=a@victim.example.net",
+        evidences=[
+            Evidence(
+                source="dex",
+                location="classes.dex",
+                locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+    assert rd6._build_signal_fields(_report_with([query_at_lead], [query_at_ep], bad_meta))["implant_attributed"] is False
+
+    # Short parent candidate 'com.ss' MUST NOT exempt a child class under known SDK 'com.ss.android.*'
+    parent_sdk_meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": [
+                {"prefix": "com.ss", "isolation_action": "review_pending_official_diff"},
+            ],
+        },
+    }
+    ss_lead = _lead("ss-sdk.example.net")
+    ss_lead.source_refs = [
+        Evidence(
+            source="dex",
+            location="classes.dex",
+            locator={"class_descriptor": "Lcom/ss/android/socialbase/Downloader;"},
+            scope=EvidenceScope.CASE_EVIDENCE,
+        ),
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    assert is_independent_repack_c2_lead(ss_lead, parent_sdk_meta, []) is False
+    assert rd6._build_signal_fields(_report_with([ss_lead], [], parent_sdk_meta))["implant_attributed"] is False
+
+    # source='derived-dex' admitted by lead_priority MUST work consistently in leads Rule 2 and RD6
+    ddex_lead = _lead("derived-dex-c2.example.net")
+    ddex_lead.source_refs = [
+        Evidence(
+            source="derived-dex",
+            location="classes.dex",
+            locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+            scope=EvidenceScope.CASE_EVIDENCE,
+        ),
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    assert is_independent_repack_c2_lead(ddex_lead, bad_meta, []) is True
+    assert rd6._build_signal_fields(_report_with([ddex_lead], [], bad_meta))["implant_attributed"] is True
+
+    # IPv4-mapped IPv6 URL host extraction and lead matching
+    mapped_v6 = f"::ffff:{syn_ip}"
+    assert rd6._extract_url_host_bare(f"https://[{mapped_v6}]:8443/api") == mapped_v6
+    v6_lead = _lead(f"[{mapped_v6}]:8443/tcp", LeadCategory.IP)
+    v6_lead.source_refs = [
+        Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+    ]
+    v6_url_ep = Endpoint(
+        kind="url",
+        value=f"https://[{mapped_v6}]:8443/api",
+        evidences=[
+            Evidence(
+                source="dex",
+                location="classes.dex",
+                locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+    assert rd6._build_signal_fields(_report_with([v6_lead], [v6_url_ep], bad_meta))["implant_attributed"] is True
+
+    # Longest-prefix wins: parent 'com.diverge' admitted while child 'com.diverge.hostsub' blocked or brand-bearing
+    nested_meta = {
+        "package_name": "com.legitvendor.wallet",
+        "repack_identity": {
+            "verdict": VERDICT_REPACK_SUSPECTED,
+            "host_package": "com.legitvendor.wallet",
+            "prefix_isolation_status": "available",
+            "isolated_package_prefix_candidates": [
+                {"prefix": "com.diverge", "isolation_action": "review_pending_official_diff"},
+                {"prefix": "com.diverge.hostsub", "isolation_action": "host_retained"},
+            ],
+        },
+    }
+    for blocked_desc in ("Lcom/diverge/hostsub/Client;", "Lcom/diverge/legitvendor/Api;"):
+        sub_lead = _lead("blocked-sub.example.net")
+        sub_lead.source_refs = [
+            Evidence(
+                source="dex",
+                location="classes.dex",
+                locator={"class_descriptor": blocked_desc},
+                scope=EvidenceScope.CASE_EVIDENCE,
+            ),
+            Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE),
+        ]
+        assert is_independent_repack_c2_lead(sub_lead, nested_meta, []) is False
+        assert rd6._build_signal_fields(_report_with([sub_lead], [], nested_meta))["implant_attributed"] is False
+
+    # Malformed dict scope={"value": "case_evidence"} MUST NOT bypass admission
+    dict_scope_ev = {
+        "source": "dex",
+        "location": "classes.dex",
+        "locator": {"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+        "scope": {"value": "case_evidence"},
+    }
+    dict_scope_rt = {
+        "source": "runtime-pcap",
+        "location": "capture.pcap",
+        "scope": {"value": "case_evidence"},
+    }
+    dict_scope_lead = {
+        "category": "DOMAIN",
+        "value": "dict-scope.example.net",
+        "advice": "建议调证",
+        "source_refs": [dict_scope_ev, dict_scope_rt],
+    }
+    dict_scope_fields = rd6._build_signal_fields({"meta": bad_meta, "leads": [dict_scope_lead], "endpoints": [], "findings": []})
+    assert dict_scope_fields["runtime_c2_confirmed"] is False
+    assert dict_scope_fields["implant_attributed"] is False
+
+    # Ambiguous multi-'@' URL authority MUST return empty host and NOT cross-attribute
+    assert rd6._extract_url_host_bare("https://a@b@victim.example.net/p") == ""
+    assert rd6._extract_url_host_bare("https://user@victim.example.net/p") == ""
+    multi_at_ep = Endpoint(
+        kind="url",
+        value="https://a@b@victim.example.net/p",
+        evidences=[
+            Evidence(
+                source="dex",
+                location="classes.dex",
+                locator={"class_descriptor": "Lcom/diverge/agent/Beacon;"},
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+    )
+    assert rd6._build_signal_fields(_report_with([query_at_lead], [multi_at_ep], bad_meta))["implant_attributed"] is False
