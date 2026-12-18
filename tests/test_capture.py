@@ -1370,7 +1370,7 @@ def test_capture_tls_keylog_extracts_credentials_desensitized(monkeypatch, tmp_p
     tls_creds = [c for c in report["credential_events"] if c.get("source") == "tls-decrypted"]
     assert len(tls_creds) == 1
     assert "S" * 100 not in json.dumps(tls_creds[0], ensure_ascii=False)  # ★明文 token 不落报告（已脱敏）
-    assert tls_creds[0]["headers"]["Authorization"].startswith("Bearer S")
+    assert tls_creds[0]["headers"]["Authorization"] == "Bearer [REDACTED]"
 
 
 def test_capture_socket_attribution_falls_back_to_final_snapshot(monkeypatch, tmp_path):

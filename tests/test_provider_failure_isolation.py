@@ -38,7 +38,13 @@ def test_denied_refresh_does_not_reuse_old_hit_status(close):
     enrich_selected_targets([ep],[good],include_case_close=close,provider_limits={'healthy':0})
     assert good.calls==0
     assert ep.enrichment['source_status']['healthy']=={'status':'skipped','reason':'provider_budget_exhausted'}
-    assert ep.enrichment['healthy']=={'value':'old'}  # Historical payload preserved, not a current hit.
+    assert 'healthy' not in ep.enrichment  # B1-1 retires stale top-level payload into enrichment_history.
+    assert any(
+        item.get('provider') == 'healthy'
+        and item.get('payload') == {'value': 'old'}
+        and item.get('invalidated_because') == 'provider_budget_exhausted'
+        for item in ep.enrichment.get('enrichment_history', [])
+    )
 
 
 def test_authentication_failure_worklist_requires_access_resolution():

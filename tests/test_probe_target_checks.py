@@ -96,7 +96,7 @@ def test_bos_request_id_is_retained_even_when_object_is_missing(monkeypatch):
 def test_comparisons_need_complete_same_peer_and_single_variable():
     from fxapk.core.probe_checks import compare_http
     a = {"outcome": "observed", "body_complete": True, "representation_complete": True, "http_status": 200,
-         "body_sha256": "a" * 64, "peer_ip": "192.0.2.1", "sni": "api.example.test", "port": 443,
+         "body_bytes": 16, "body_sha256": "a" * 64, "peer_ip": "192.0.2.1", "sni": "api.example.test", "port": 443,
          "request_target": "/public", "method": "GET", "host_header": "api.example.test"}
     b = {**a, "body_sha256": "b" * 64, "host_header": "random.example.test"}
     assert compare_http("host-compare", [a, b])["outcome"] == "content_difference_observed"
@@ -259,6 +259,7 @@ def test_compare_http_and_run_http_check_preserve_computed_origin_status(monkeyp
         "body_complete": True,
         "representation_complete": True,
         "http_status": 200,
+        "body_bytes": 16,
         "body_sha256": "a" * 64,
         "peer_ip": "192.0.2.1",
         "sni": "api.example.test",

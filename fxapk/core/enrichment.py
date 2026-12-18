@@ -731,10 +731,11 @@ def _run_enrichers_on_endpoint(
             with stats_lock:
                 _note_fail(_stat(stats, provider), "invalid_result_payload")
             continue
+        explicit_non_hit = "_source_status" in data or bool(result.error or data.get("error"))
         if result.error:
             data.setdefault("error", result.error)
         status, error_type = _source_status_from_payload(data)
-        if not result.ok and status == "hit":
+        if not result.ok and (status == "hit" or not explicit_non_hit):
             status = "failed"
             error_type = error_type or "provider_reported_failure"
         with _admission_lock:

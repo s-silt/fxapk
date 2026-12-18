@@ -141,6 +141,7 @@ def test_provider_allocation_is_stable_and_round_robins_sources():
         ({"_source_status": "disabled"}, None, "disabled"),
         ({"_source_status": "skipped"}, None, "skipped"),
         ({}, "no_record", "no_record"),
+        ({}, None, "failed"),
         ({"value": "stale"}, "boom", "failed"),
     ],
 )
