@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import subprocess
 import tempfile
+from contextvars import ContextVar
 from enum import Enum
 from collections.abc import Callable
 from pathlib import Path
@@ -52,6 +53,9 @@ META_WRITE_CATEGORIES = {
 }
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
 
+# 脱壳回灌重分析沿用调用方的 Hermes 静态解析开关（默认 auto；显式 off 不被重新启用）。
+_ACTIVE_HERMES: ContextVar[str] = ContextVar("fxapk_unpack_hermes", default="auto")
+
 # frida-dexdump 在加固应用上要等壳解密、脱完所有 DEX，给足超时（秒）。
 _DEXDUMP_TIMEOUT = 300.0
 
@@ -67,6 +71,7 @@ def run(
     out: str | None = None,
     serial: str | None = None,
     on_reanalyzed: Callable[[Any], None] | None = None,
+    hermes: str = "auto",
 ) -> DynamicResult:
     """真机脱壳主入口（见模块 docstring）。
 
@@ -136,8 +141,13 @@ def run(
     report_paths: list[str] = []
     if reanalyze:
         # 4) 回灌失败保留 artifacts，但整条已请求链必须返回 error，不能只在 reason 写缺口。
+        hermes_mode = hermes if hermes in ("auto", "off", "required") else "auto"
+        hermes_token = _ACTIVE_HERMES.set(hermes_mode)
         try:
-            report_paths, reanalyzed = _reanalyze(apk_path, artifacts, out_dir)
+            try:
+                report_paths, reanalyzed = _reanalyze(apk_path, artifacts, out_dir)
+            finally:
+                _ACTIVE_HERMES.reset(hermes_token)
             if on_reanalyzed is not None:
                 on_reanalyzed(reanalyzed)
             playbook.append(
@@ -445,7 +455,7 @@ def _reanalyze(apk_path: str, extra_dex: list[str], out_dir: str) -> tuple[list[
     from fxapk.report import html as html_report
     from fxapk.report import json as json_report
 
-    config = AnalysisConfig(online=False, out_dir=out_dir, hermes="off")
+    config = AnalysisConfig(online=False, out_dir=out_dir, hermes=_ACTIVE_HERMES.get())
     ctx = load_apk(apk_path, config, extra_dex=extra_dex)
     # ApkContext 运行期满足 AnalysisContext 协议；pyright 对 cached_property→property
     # 协议匹配有已知局限，显式忽略（见 cli.analyze 同处说明）。
@@ -469,8 +479,33 @@ def _reanalyze(apk_path: str, extra_dex: list[str], out_dir: str) -> tuple[list[
         from fxapk.core.integrity import sample_fingerprint
 
         manifest = sample_fingerprint(apk_path, tool_version=__version__)
-        report.meta["evidence_manifest"] = manifest
-        report.meta["sample_sha256"] = manifest.get("sha256", "")
+        computed_sha = manifest.get("sha256", "")
+        snapshot_sha = getattr(ctx, "sample_sha256", "")
+        if not (isinstance(snapshot_sha, str) and snapshot_sha):
+            prior_sha = report.meta.get("sample_sha256")
+            snapshot_sha = prior_sha if isinstance(prior_sha, str) else ""
+        if snapshot_sha and computed_sha != snapshot_sha:
+            # 解析后检材字节发生变化：保留解析快照哈希，不以变化后的字节冒充样本身份。
+            manifest = {
+                **manifest,
+                "post_analysis_sha256": computed_sha,
+                "sha256": snapshot_sha,
+                "sha1": "",
+                "md5": "",
+                "size": 0,
+                "status": "input_changed",
+            }
+            report.meta["evidence_manifest"] = manifest
+            report.meta["sample_sha256"] = snapshot_sha
+            if hasattr(report, "analysis_status"):
+                report.analysis_status = "failed"
+            if hasattr(report, "completeness"):
+                report.completeness = 0.0
+            if hasattr(report, "endpoints") and hasattr(report, "leads"):
+                pipeline.reconcile_hermes_identity_mismatch(report)  # type: ignore[arg-type]
+        else:
+            report.meta["evidence_manifest"] = manifest
+            report.meta["sample_sha256"] = computed_sha
     except Exception:  # noqa: BLE001 - 指纹失败不影响脱壳产物本身
         logger.exception("[unpack] 写入检材指纹失败（已忽略，脱壳产物不受影响）")
 

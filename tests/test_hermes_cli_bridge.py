@@ -488,7 +488,7 @@ def test_cli_hermes_allows_online_and_gates_explicit_dynamic(
     assert res_online.exit_code == 0, res_online.output
     assert seen_cfgs[-1].online is True and seen_cfgs[-1].hermes == "auto"
 
-    # Explicit --hermes auto/required with --dynamic still fails closed with exit 2.
+    # Explicit --hermes auto with --dynamic now preserves hermes="auto" for static phase.
     res_dynamic_explicit = runner.invoke(
         cli.app,
         [
@@ -496,13 +496,17 @@ def test_cli_hermes_allows_online_and_gates_explicit_dynamic(
             str(apk),
             "--offline",
             "--dynamic",
+            "--no-companion",
+            "--fmt",
+            "json",
             "--hermes",
             "auto",
             "--out",
             str(tmp_path / "out2"),
         ],
     )
-    assert res_dynamic_explicit.exit_code == 2
+    assert res_dynamic_explicit.exit_code == 0, res_dynamic_explicit.output
+    assert seen_cfgs[-1].hermes == "auto"
 
     # Simulate Typer 0.27 bundled Click where ParameterSource is a distinct enum class
     # (not external click.core.ParameterSource) and external click context is absent.
@@ -515,19 +519,33 @@ def test_cli_hermes_allows_online_and_gates_explicit_dynamic(
         def get_parameter_source(self, name: str) -> Any:
             return _BundledSource.COMMANDLINE if name == "hermes" else None
 
-    with pytest.raises(cli.typer.Exit) as exc_info:
-        cli.analyze(
-            apk=apk,
-            online=False,
-            out=str(tmp_path / "out_bundled"),
-            fmt="json",
-            dynamic=True,
-            hermes="auto",
-            no_companion=True,
-            typer_ctx=_BundledCtx(),  # type: ignore[arg-type]
-        )
-    assert exc_info.value.exit_code == 2
+    cli.analyze(
+        apk=apk,
+        online=False,
+        out=str(tmp_path / "out_bundled"),
+        fmt="json",
+        extra_dex="",
+        jadx_cache_root=None,
+        jadx_baseline_index=None,
+        dynamic=True,
+        mode="passive",
+        enrich_max_targets=50,
+        enrich_static_ip_max_targets=20,
+        enrichment_dry_run=False,
+        deep_enrich=None,
+        web_supplement=None,
+        strict=False,
+        flutter="auto",
+        flutter_toolchain=None,
+        flutter_timeout=300,
+        hermes="auto",
+        with_offline_artifacts=False,
+        no_companion=True,
+        typer_ctx=_BundledCtx(),  # type: ignore[arg-type]
+    )
+    assert seen_cfgs[-1].hermes == "auto"
 
+    # --dynamic + --hermes required is accepted by CLI and enforces the required status gate (exit 4).
     res_dynamic_required = runner.invoke(
         cli.app,
         [
@@ -535,15 +553,19 @@ def test_cli_hermes_allows_online_and_gates_explicit_dynamic(
             str(apk),
             "--offline",
             "--dynamic",
+            "--no-companion",
+            "--fmt",
+            "json",
             "--hermes",
             "required",
             "--out",
             str(tmp_path / "out3"),
         ],
     )
-    assert res_dynamic_required.exit_code == 2
+    assert res_dynamic_required.exit_code == 4
+    assert seen_cfgs[-1].hermes == "required"
 
-    # Implicit default --hermes with --dynamic disables hermes cleanly without exiting 2.
+    # Implicit default --hermes with --dynamic preserves hermes="auto".
     res_dynamic_default = runner.invoke(
         cli.app,
         [
@@ -559,7 +581,7 @@ def test_cli_hermes_allows_online_and_gates_explicit_dynamic(
         ],
     )
     assert res_dynamic_default.exit_code == 0, res_dynamic_default.output
-    assert seen_cfgs[-1].hermes == "off"
+    assert seen_cfgs[-1].hermes == "auto"
 
 
 def test_cli_hermes_required_exits_4_and_retains_report(
@@ -1648,10 +1670,10 @@ def test_classify_app_ignores_failed_hermes_and_preserves_direct_evidence_positi
     assert all(ref.source == "analysis-derived" for ref in cls_lead.source_refs)
 
 
-def test_unpack_reanalyze_preserves_hermes_opt_out(
+def test_unpack_reanalyze_defaults_hermes_auto(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finding 4: dynamic unpack reanalysis explicitly disables Hermes."""
+    """Finding 4: package-name probing keeps Hermes off; unpack reanalysis defaults Hermes to auto."""
     from fxapk.core import apk as apk_mod
     from fxapk.core import pipeline
     from fxapk.dynamic import unpack
@@ -1683,8 +1705,8 @@ def test_unpack_reanalyze_preserves_hermes_opt_out(
     assert seen_load_cfgs[-1].hermes == "off"
 
     unpack._reanalyze(str(sample), [str(tmp_path / "dumped.dex")], str(tmp_path / "out"))
-    assert seen_load_cfgs[-1].hermes == "off"
-    assert seen_pipe_cfgs[-1].hermes == "off"
+    assert seen_load_cfgs[-1].hermes == "auto"
+    assert seen_pipe_cfgs[-1].hermes == "auto"
     assert seen_pipe_cfgs[-1].online is False
 
 
@@ -1828,10 +1850,10 @@ def test_pipeline_hermes_dedup_provenance_oversize_ipv6_and_strict_validator(
     assert hermes_analysis._is_private_host("gw.home.arpa") is True
 
 
-def test_dynamic_auto_and_adopt_unpacked_keep_hermes_disabled(
+def test_dynamic_auto_static_enables_hermes_and_adopt_strips_unverified(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finding 3: dynamic auto/batch/repackage disable Hermes and adopt excludes derived-hermes."""
+    """Finding 3: auto static phase uses Hermes auto; web/repackage probes stay off; adopt excludes unverified derived-hermes."""
     from fxapk.core import apk as apk_mod
     from fxapk.core import pipeline
     from fxapk.core.models import Endpoint, Evidence, Lead, LeadCategory
@@ -1861,7 +1883,7 @@ def test_dynamic_auto_and_adopt_unpacked_keep_hermes_disabled(
     dynamic_auto._run_static(
         str(sample), out_dir=str(tmp_path / "out"), online=False, formats=["json"], on_progress=None,
     )
-    assert seen_cfgs and all(cfg.hermes == "off" for cfg in seen_cfgs)
+    assert seen_cfgs and all(cfg.hermes == "auto" for cfg in seen_cfgs)
     assert dynamic_auto._web_config(str(tmp_path / "out"), None, None).hermes == "off"
 
     seen_cfgs.clear()
@@ -2126,6 +2148,267 @@ def test_hermes_sdk_constant_not_promoted_and_identity_mismatch_rebuilds_leads_a
     assert reconciled_lead.is_c2 is False
     assert all(ref.source != "derived-hermes" for ref in reconciled_lead.source_refs)
     assert pipeline.reconcile_hermes_identity_mismatch is not None
+
+
+def test_reconcile_hermes_identity_mismatch_is_self_contained_and_cleans_derived_views() -> None:
+    """直接调用 reconcile_hermes_identity_mismatch 须自包含剥离 derived-hermes 端点/线索并刷新下游视图。"""
+    from fxapk.analyzers.classify import _LEAD_VALUE_PREFIX
+    from fxapk.core import pipeline
+    from fxapk.core.models import ADVICE_INVESTIGATE, Endpoint, Evidence, Lead, LeadCategory
+
+    hermes_ep = Endpoint(
+        value="hermes-only.example.test",
+        kind="domain",
+        evidences=[Evidence(source="derived-hermes", location=f"hermes:{RN_BUNDLE}")],
+        enrichment={"attribution": {"ips": []}},
+    )
+    direct_ep = Endpoint(
+        value="direct.example.test",
+        kind="domain",
+        evidences=[
+            Evidence(source="dex", location="Lcom/example/Net;"),
+            Evidence(source="derived-hermes", location=f"hermes:{RN_BUNDLE}"),
+        ],
+    )
+    rc_lead = Lead(
+        category=LeadCategory.REMOTE_CONFIG,
+        value="https://cfg.example.test/app.json",
+        advice=ADVICE_INVESTIGATE,
+        base_advice=ADVICE_INVESTIGATE,
+        source_refs=[Evidence(source="dex", location="Lcom/example/Cfg;")],
+    )
+    mixed_cls_lead = Lead(
+        category=LeadCategory.CONFIG_KEY,
+        value=f"{_LEAD_VALUE_PREFIX}：远程配置",
+        notes="命中信号：Hermes 字节码特征",
+        source_refs=[
+            Evidence(source="dex", location="Lcom/example/Net;", snippet="直接信号"),
+            Evidence(source="derived-hermes", location=f"hermes:{RN_BUNDLE}", snippet="Hermes 字节码特征"),
+        ],
+    )
+    rep = Report(
+        package_name="com.example.directreconcile",
+        meta={
+            "online": True,
+            "hermes_analysis": {
+                "status": "ok",
+                "reason": "",
+                "host_candidates": ["hermes-only.example.test"],
+                "feature_candidates": ["HermesOnlyFeature"],
+            },
+            "repack_identity": {"verdict": "repack_suspected"},
+            "overseas_targets": [{"host": "hermes-only.example.test"}],
+            "control_chains": [{"source": "stale"}],
+            "asset_scores": [{"value": "hermes-only.example.test", "kind": "domain", "score": 90, "reasons": []}],
+            "config_probe_plan": {"candidates": ["https://hermes-only.example.test/cfg"]},
+            "network_attribution": {"nodes": [{"id": "hermes-only.example.test"}]},
+            "decode_provenance": [
+                {"framework": "hermes", "json_pointer": "/meta/hermes_analysis/inspected_members/0/status"},
+                {"framework": "unity_il2cpp", "json_pointer": "/meta/unity_il2cpp/status"},
+            ],
+            "visibility": {
+                "overall": "complete",
+                "sources": {},
+                "supplemental": {"hermes": {"visibility": "complete"}},
+            },
+        },
+        leads=[
+            Lead(
+                category=LeadCategory.DOMAIN,
+                value="hermes-only.example.test",
+                source_refs=[Evidence(source="derived-hermes", location=f"hermes:{RN_BUNDLE}")],
+            ),
+            Lead(
+                category=LeadCategory.DOMAIN,
+                value="stale-unbacked.example.test",
+                source_refs=[Evidence(source="dex", location="Lcom/example/Old;")],
+            ),
+            rc_lead,
+            mixed_cls_lead,
+        ],
+        endpoints=[hermes_ep, direct_ep],
+        findings=[],
+        analyzer_status=[{"name": "hermes", "status": "ran", "reason": ""}],
+    )
+
+    pipeline.reconcile_hermes_identity_mismatch(rep)
+
+    assert rep.meta["hermes_analysis"]["status"] == "failed"
+    assert rep.meta["hermes_analysis"]["reason"] == "sample_sha256_mismatch"
+    assert [ep.value for ep in rep.endpoints] == ["direct.example.test"]
+    assert all(ev.source != "derived-hermes" for ev in rep.endpoints[0].evidences)
+    lead_domains = {ld.value for ld in rep.leads if ld.category == LeadCategory.DOMAIN}
+    assert lead_domains == {"direct.example.test"}
+    assert all(
+        ref.source != "derived-hermes"
+        for ld in rep.leads
+        for ref in (ld.source_refs or [])
+    )
+    assert all("Hermes 字节码特征" not in (ld.notes or "") for ld in rep.leads)
+    assert rep.analyzer_status[0]["status"] == "error"
+    assert rep.analyzer_status[0]["reason"] == "sample_sha256_mismatch"
+    assert rep.meta["overseas_targets"] == []
+    assert "control_chains" not in rep.meta
+    assert all(row["value"] != "hermes-only.example.test" for row in rep.meta.get("asset_scores", []))
+    assert rep.meta["decode_provenance"] == [
+        {"framework": "unity_il2cpp", "json_pointer": "/meta/unity_il2cpp/status"}
+    ]
+    assert rep.meta["visibility"]["supplemental"]["hermes"]["visibility"] != "complete"
+    assert "https://cfg.example.test/app.json" in rep.meta["repack_quarantine"]["values"]
+    # 再次调用保持幂等（含已隔离 REMOTE_CONFIG 的 repack_quarantine 审计块不丢失）。
+    before_dp = list(rep.meta["decode_provenance"])
+    before_rq = dict(rep.meta["repack_quarantine"])
+    pipeline.reconcile_hermes_identity_mismatch(rep)
+    assert rep.meta["decode_provenance"] == before_dp
+    assert rep.meta["repack_quarantine"] == before_rq
+    assert {ld.value for ld in rep.leads if ld.category == LeadCategory.DOMAIN} == {"direct.example.test"}
+
+
+def test_hermes_identity_guards_cover_unpack_adopt_missing_receipt_and_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """身份失配四类边界：脱壳重分析快照哈希、跨样本继承、缺失回执补建与显式 off 透传。"""
+    from fxapk.core import apk as apk_mod
+    from fxapk.core import pipeline
+    from fxapk.core.models import Endpoint, Evidence, Lead, LeadCategory
+    from fxapk.dynamic import auto as dynamic_auto
+    from fxapk.dynamic import unpack
+    from fxapk.report import html as html_report
+    from fxapk.report import json as json_report
+
+    snapshot_sha = "a" * 64
+    sample = tmp_path / "toctou.apk"
+    sample.write_bytes(b"PK\x05\x06" + b"\x01" * 18)
+    assert _sha256(sample) != snapshot_sha
+
+    def _hermes_report(sha: str | None) -> Report:
+        meta: dict[str, Any] = {"hermes_analysis": {"status": "ok", "reason": ""}}
+        if sha is not None:
+            meta["sample_sha256"] = sha
+        return Report(
+            package_name="com.example.guard",
+            meta=meta,
+            leads=[
+                Lead(
+                    category=LeadCategory.DOMAIN,
+                    value="hermes-guard.example.test",
+                    source_refs=[Evidence(source="derived-hermes", location=f"hermes:{RN_BUNDLE}")],
+                ),
+            ],
+            endpoints=[
+                Endpoint(
+                    value="https://hermes-guard.example.test/v1",
+                    kind="url",
+                    evidences=[Evidence(source="derived-hermes", location=f"hermes:{RN_BUNDLE}")],
+                ),
+            ],
+            findings=[],
+            analyzer_status=[{"name": "hermes", "status": "ran", "reason": ""}],
+        )
+
+    # 1) 脱壳重分析：检材字节在解析后变化时保留快照哈希并回收 derived-hermes。
+    class _SnapCtx:
+        package_name = "com.example.guard"
+        sample_sha256 = snapshot_sha
+
+    seen_cfgs: list[AnalysisConfig] = []
+    monkeypatch.setattr(apk_mod, "load_apk", lambda *a, **k: _SnapCtx())
+    monkeypatch.setattr(
+        pipeline, "run", lambda ctx, cfg: seen_cfgs.append(cfg) or _hermes_report(None)
+    )
+    monkeypatch.setattr(json_report, "dump", lambda *a, **kw: None)
+    monkeypatch.setattr(html_report, "render", lambda *a, **kw: None)
+    _paths, reanalyzed = unpack._reanalyze(str(sample), [], str(tmp_path / "out_unpack"))
+    assert isinstance(reanalyzed, Report)
+    assert reanalyzed.meta["sample_sha256"] == snapshot_sha
+    assert reanalyzed.meta["evidence_manifest"]["status"] == "input_changed"
+    assert reanalyzed.meta["evidence_manifest"]["post_analysis_sha256"] == _sha256(sample)
+    assert reanalyzed.analysis_status == "failed"
+    assert reanalyzed.endpoints == []
+    assert all(ld.value != "hermes-guard.example.test" for ld in reanalyzed.leads)
+    assert reanalyzed.meta["hermes_analysis"]["reason"] == "sample_sha256_mismatch"
+
+    # 1b) auto 静态阶段：解析后检材字节变化时置失败并回收 Hermes 派生投影。
+    real_snapshot = hashlib.sha256(b"snapshot-bytes").hexdigest()
+
+    class _RealSnapCtx:
+        package_name = "com.example.guard"
+        sample_sha256 = real_snapshot
+
+    monkeypatch.setattr(apk_mod, "load_apk", lambda *a, **k: _RealSnapCtx())
+    monkeypatch.setattr(dynamic_auto, "_write_reports", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        dynamic_auto, "_apk_sha256", lambda _p: hashlib.sha256(b"changed-bytes").hexdigest()
+    )
+    _step, static_out, *_rest = dynamic_auto._run_static(
+        str(sample), out_dir=str(tmp_path / "out_static"), online=False, formats=["json"],
+        on_progress=None,
+    )
+    assert isinstance(static_out, Report)
+    assert seen_cfgs[-1].hermes == "auto"
+    assert static_out.analysis_status == "failed"
+    assert static_out.meta["hermes_analysis"]["reason"] == "sample_sha256_mismatch"
+    assert static_out.endpoints == []
+
+    # 2) 跨样本继承：两份报告哈希不同即使回执均为 ok 也不得继承 derived-hermes。
+    static_rep = _hermes_report("b" * 64)
+    unpacked_rep = Report(
+        package_name="com.example.guard",
+        meta={"unpacked": True, "sample_sha256": "c" * 64, "hermes_analysis": {"status": "ok"}},
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    adopted = dynamic_auto._adopt_unpacked_report(static_rep, unpacked_rep, apk_path=str(sample))
+    assert all(ep.value != "https://hermes-guard.example.test/v1" for ep in adopted.endpoints)
+    assert all(ld.value != "hermes-guard.example.test" for ld in adopted.leads)
+
+    # 2b) 同一样本且两侧回执均为 ok 时保留 derived-hermes 继承。
+    same_sha = hashlib.sha256(b"x").hexdigest()
+    same_static = _hermes_report(same_sha)
+    same_unpacked = Report(
+        package_name="com.example.guard",
+        meta={"unpacked": True, "sample_sha256": same_sha, "hermes_analysis": {"status": "ok"}},
+        leads=[], endpoints=[], findings=[], analyzer_status=[],
+    )
+    kept = dynamic_auto._adopt_unpacked_report(same_static, same_unpacked, apk_path=str(sample))
+    assert any(ep.value == "https://hermes-guard.example.test/v1" for ep in kept.endpoints)
+
+    # 3) 缺失回执但存在 Hermes 残留：补建失配失败回执并下调 Hermes 可见性。
+    no_receipt = _hermes_report(None)
+    no_receipt.meta.pop("hermes_analysis")
+    no_receipt.meta["visibility"] = {
+        "overall": "complete",
+        "sources": {},
+        "supplemental": {"hermes": {"visibility": "complete"}},
+    }
+    pipeline.reconcile_hermes_identity_mismatch(no_receipt)
+    assert no_receipt.meta["hermes_analysis"]["status"] == "failed"
+    assert no_receipt.meta["hermes_analysis"]["reason"] == "sample_sha256_mismatch"
+    assert no_receipt.meta["visibility"]["supplemental"]["hermes"]["visibility"] != "complete"
+
+    # 4) 显式 --hermes off 在 --dynamic 脱壳回灌中保持关闭，默认仍为 auto。
+    seen_hermes: list[str] = []
+    monkeypatch.setattr(unpack, "_check_capabilities", lambda *a, **k: None)
+    monkeypatch.setattr(unpack, "_resolve_package_name", lambda *a, **k: "com.example.guard")
+    monkeypatch.setattr(unpack, "_dexdump", lambda *a, **k: [tmp_path / "x.dex"])
+    monkeypatch.setattr(
+        unpack,
+        "_reanalyze",
+        lambda a, e, o: seen_hermes.append(unpack._ACTIVE_HERMES.get()) or ([], object()),
+    )
+    unpack.run(str(sample), out_dir=str(tmp_path / "o_off"), hermes="off")
+    unpack.run(str(sample), out_dir=str(tmp_path / "o_auto"))
+    assert seen_hermes == ["off", "auto"]
+    assert unpack._ACTIVE_HERMES.get() == "auto"
+
+    run_kwargs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        unpack, "run", lambda *a, **k: run_kwargs.append(k) or {"status": "skipped", "reason": ""}
+    )
+    cli._run_dynamic_after_static(
+        str(sample), "", str(tmp_path / "o_cli"), _hermes_report(None), ["json"], "demo",
+        hermes="off",
+    )
+    assert run_kwargs and run_kwargs[-1].get("hermes") == "off"
 
 
 def test_adopt_unpacked_report_strips_hermes_on_unavailable_and_cleans_mixed_classification_notes(

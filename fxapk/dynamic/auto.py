@@ -41,6 +41,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Final, Literal, NotRequired, TypedDict, TYPE_CHECKING
@@ -1084,7 +1085,7 @@ def _run_static(
             online=online, out_dir=out_dir, formats=list(formats), mode=mode,
             deep_enrich=deep_enrich,
             web_supplement=static_path, web_supplement_request=static_request,
-            hermes="off",
+            hermes="auto",
         )
         ctx = load_apk(apk_path, config)
         package_name = ctx.package_name or ""
@@ -1096,6 +1097,15 @@ def _run_static(
         # 把真实联网状态落到 meta：merge 生成运行时线索时据此决定 online 分级标注
         # （与 cli.analyze 一致，离线扫描下运行时端点不被当成已联网核实）。
         report.meta["online"] = config.online
+        # 解析后检材字节变化：保留快照哈希并回收 Hermes 派生投影（与 cli.analyze 口径一致）。
+        snapshot_sha = getattr(ctx, "sample_sha256", "") or report.meta.get("sample_sha256")
+        if _is_sha256_hex(snapshot_sha):
+            post_sha = _apk_sha256(apk_path)
+            if post_sha and post_sha != snapshot_sha:
+                # pipeline 已按解析快照写入 sample_sha256，此处不改写样本身份。
+                report.analysis_status = "failed"
+                report.completeness = 0.0
+                pipeline.reconcile_hermes_identity_mismatch(report)
 
         report_paths = _write_reports(
             report, out_dir=out_dir, formats=formats, base=base, delivery_sink=delivery_sink,
@@ -1407,11 +1417,17 @@ def _adopt_unpacked_report(
     if static_report is not None:
         carried_source = static_report
         unpacked_hermes = meta.get("hermes_analysis")
-        unpacked_hermes_ok = (
-            isinstance(unpacked_hermes, dict)
+        prior_hermes = prior.get("hermes_analysis")
+        static_sha = prior.get("sample_sha256")
+        same_sample = _is_sha256_hex(static_sha) and static_sha == meta.get("sample_sha256")
+        hermes_carry_ok = (
+            same_sample
+            and isinstance(prior_hermes, dict)
+            and prior_hermes.get("status") in ("ok", "partial")
+            and isinstance(unpacked_hermes, dict)
             and unpacked_hermes.get("status") in ("ok", "partial")
         )
-        if not unpacked_hermes_ok:
+        if not hermes_carry_ok:
             carried_source = _strip_derived_hermes_for_carry(static_report)
         merge_carried_evidence(unpacked, carried_source)
     lineage = {
@@ -1429,6 +1445,14 @@ def _adopt_unpacked_report(
         meta.get("unpacked_dex_count", 0), inherited or "无", apk_path,
     )
     return unpacked
+
+
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _is_sha256_hex(value: object) -> bool:
+    """是否为 64 位小写十六进制 SHA-256 样本身份。"""
+    return isinstance(value, str) and _SHA256_HEX_RE.fullmatch(value) is not None
 
 
 def _apk_sha256(path: str | None) -> str | None:

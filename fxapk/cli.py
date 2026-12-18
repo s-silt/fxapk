@@ -538,7 +538,7 @@ def analyze(
         str,
         typer.Option(
             "--hermes",
-            help="Offline static Hermes bytecode (.hbc) inspection: auto, off, required (runs in isolated offline subprocess; cannot combine explicitly with --dynamic).",
+            help="Offline static Hermes bytecode (.hbc) inspection: auto, off, required (runs in isolated offline subprocess during static phase and --dynamic unpack reanalysis).",
         ),
     ] = "auto",
     with_offline_artifacts: Annotated[
@@ -592,13 +592,7 @@ def analyze(
         else None
     )
     hermes_explicit = getattr(param_source, "name", "") in {"COMMANDLINE", "ENVIRONMENT"}
-    if dynamic and (hermes == "required" or (hermes != "off" and hermes_explicit)):
-        typer.echo(
-            "错误：--hermes 仅支持纯静态分析（不得与 --dynamic 同时启用）。",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    effective_hermes = "off" if dynamic else hermes
+    effective_hermes = hermes
 
     if dynamic:
         _require_single_apk(apk)
@@ -1004,6 +998,7 @@ def analyze(
                 # 重渲写 report.* 产两套报告。
                 _run_dynamic_after_static(
                     str(apk), ctx.package_name or "", out, report, formats, base,
+                    hermes=effective_hermes,
                     web_supplement=web_supplement,
                     delivery_sink=deliveries,
                 )
@@ -2837,6 +2832,7 @@ def _run_dynamic_after_static(
     apk_path: str, package: str, out: str, report: Report, formats: list[str], base: str,
     web_supplement: str | None = None,
     delivery_sink: list[object] | None = None,
+    hermes: str = "auto",
 ) -> None:
     """--dynamic：静态完成且有设备时，顺序执行 unpack + capture，并把运行时端点并回主报告。
 
@@ -2854,7 +2850,9 @@ def _run_dynamic_after_static(
         typer.echo("该功能未安装：fxapk.dynamic.unpack 不可用，跳过脱壳。")
     else:
         try:
-            _print_dynamic_result("脱壳", _unpack.run(apk_path, out=out, reanalyze=True))
+            _print_dynamic_result(
+                "脱壳", _unpack.run(apk_path, out=out, reanalyze=True, hermes=hermes)
+            )
         except Exception:
             logger.exception("动态脱壳执行异常（不影响已产出的静态报告）")
             typer.echo("脱壳执行异常（详见日志），已跳过。")
