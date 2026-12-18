@@ -740,3 +740,92 @@ def test_html_enrichment_strips_port_proto_and_gates_on_provider_hit() -> None:
     assert "STALE-NO-RECORD-RDAP" not in html
     assert "STALE-SKIPPED-ICP" not in html
     assert "203.0.113.99" not in html
+
+
+def test_html_uncompressed_ipv6_multi_endpoint_merge_and_review_c2_badge_cleared() -> None:
+    """B2-6 对抗回归：非压缩 IPv6 规范化匹配、同 IP 多端点富化合并，且待复核区未准入线索不误亮 C2/实连红标。"""
+    from fxapk.core.models import Evidence, EvidenceScope
+
+    v6_lead = Lead(
+        category=LeadCategory.IP,
+        value="[2001:db8::9]:8443/tcp",
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.HIGH,
+        source_refs=[Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+    multi_ip_lead = Lead(
+        category=LeadCategory.IP,
+        value="198.51.100.88",
+        advice=infra.ADVICE_INVESTIGATE,
+        base_advice=infra.ADVICE_INVESTIGATE,
+        confidence=Confidence.HIGH,
+        source_refs=[Evidence(source="runtime-pcap", location="capture.pcap", scope=EvidenceScope.CASE_EVIDENCE)],
+    )
+    dirty_review_host = "dirty-review" + ".test"
+    dirty_review_lead = Lead(
+        category=LeadCategory.DOMAIN,
+        value=dirty_review_host,
+        advice=infra.ADVICE_REVIEW,
+        base_advice=infra.ADVICE_REVIEW,
+        confidence=Confidence.LOW,
+        source_refs=[],
+    )
+    endpoints = [
+        Endpoint(
+            value="2001:0db8:0:0:0:0:0:9",
+            kind="ip",
+            enrichment={
+                "source_status": {"asn": {"status": "hit"}},
+                "asn": {"asn": "AS64509", "org": "UNCOMPRESSED-V6-ORG", "country": "SG"},
+            },
+        ),
+        Endpoint(
+            value="198.51.100.88:80",
+            kind="ip",
+            enrichment={
+                "source_status": {"asn": {"status": "hit"}},
+                "asn": {"asn": "AS64588", "org": "MULTI-EP-ASN-ORG", "country": "SG"},
+            },
+        ),
+        Endpoint(
+            value="198.51.100.88:443",
+            kind="ip",
+            enrichment={
+                "source_status": {"ip_rdap": {"status": "hit"}},
+                "ip_rdap": {"name": "MULTI-EP-RDAP-NET"},
+            },
+        ),
+        Endpoint(
+            value=dirty_review_host,
+            kind="domain",
+            enrichment={
+                "runtime": {"sequence_identity_unconfirmed": True},
+            },
+            evidences=[
+                Evidence(
+                    source="runtime",
+                    location="unconfirmed-round::flows.mitm",
+                    snippet="unconfirmed-runtime-provenance",
+                    scope=EvidenceScope.CASE_EVIDENCE,
+                )
+            ],
+        ),
+    ]
+    enriched_map = report_html.build_enrichment_by_endpoint(
+        endpoints, [v6_lead, multi_ip_lead, dirty_review_lead]
+    )
+    assert enriched_map["[2001:db8::9]:8443/tcp"]["asn"]["org"] == "UNCOMPRESSED-V6-ORG"
+    assert "asn" in enriched_map["198.51.100.88"] and "ip_rdap" in enriched_map["198.51.100.88"]
+
+    html = report_html.render_to_string(
+        _report([v6_lead, multi_ip_lead, dirty_review_lead], endpoints)
+    )
+    assert "UNCOMPRESSED-V6-ORG" in html
+    assert "MULTI-EP-ASN-ORG" in html
+    review_sec = html.split('<section id="review-domains">', 1)[1].split("</section>", 1)[0]
+    assert dirty_review_host in review_sec
+    assert "unconfirmed-round::flows.mitm" in review_sec
+    assert "c2-row" not in review_sec
+    assert "实连已观测" not in review_sec
+    assert "运行时出现" not in review_sec

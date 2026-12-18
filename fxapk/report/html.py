@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import importlib.resources
+import ipaddress
 from copy import deepcopy
 from dataclasses import replace
 from contextlib import ExitStack
@@ -250,64 +251,77 @@ def _endpoint_enrichment(ep: Endpoint) -> dict[str, Any]:
     return out
 
 
+def _canon_html_key(kind: str, raw: str) -> tuple[str, str]:
+    k = kind.strip().lower()
+    norm = infra.match_key(k, raw) if k else raw.strip().lower()
+    if k == "domain":
+        return k, norm.rstrip(".")
+    if k == "ip":
+        cand = norm.split("%", 1)[0]
+        if cand.startswith("[") and cand.endswith("]"):
+            cand = cand[1:-1]
+        try:
+            return k, str(ipaddress.ip_address(cand))
+        except ValueError:
+            return k, norm
+    return k, norm
+
+
 def build_enrichment_by_endpoint(
     endpoints: list[Endpoint], leads: list[Lead]
 ) -> dict[str, dict[str, Any]]:
-    """建 ``{端点或线索原值: 命中的富化字典}``，对带 ``:port/proto`` 的 IP 线索剥离端口回查裸 IP 富化。"""
+    """建 ``{端点或线索原值: 命中的富化字典}``，对带 ``:port/proto`` 或非压缩 IPv6 的线索回查裸 IP 富化并合并多端点富化。"""
     out: dict[str, dict[str, Any]] = {}
     index: dict[tuple[str, str], dict[str, Any]] = {}
+    ep_keys: list[tuple[str, tuple[str, str], str]] = []
     for ep in endpoints:
-        hit = _endpoint_enrichment(ep)
         value = ep.value if isinstance(ep.value, str) else ""
         if not value:
             continue
-        if hit or value not in out:
-            out[value] = dict(hit)
+        hit = _endpoint_enrichment(ep)
+        out.setdefault(value, {})
         if not hit:
             continue
-        kind = ep.kind.strip().lower() if isinstance(ep.kind, str) else ""
-        norm_val = infra.match_key(kind, value) if kind else value.strip().lower()
-        if kind == "domain":
-            norm_val = norm_val.rstrip(".")
-        norm_key = (kind, norm_val)
+        k, norm_val = _canon_html_key(ep.kind if isinstance(ep.kind, str) else "", value)
+        norm_key = (k, norm_val)
         merged = index.setdefault(norm_key, {})
-        for k, v in hit.items():
-            merged.setdefault(k, v)
-        if not kind:
-            ip_norm = infra.match_key("ip", value)
-            index.setdefault(("", ip_norm), merged)
-        if norm_val and norm_val not in out:
-            out[norm_val] = dict(merged)
+        for prov, payload in hit.items():
+            merged.setdefault(prov, payload)
+        if not k:
+            for guess_kind in ("ip", "domain"):
+                _, g_val = _canon_html_key(guess_kind, value)
+                g_merged = index.setdefault(("", g_val), {})
+                for prov, payload in hit.items():
+                    g_merged.setdefault(prov, payload)
+        ep_keys.append((value, norm_key, norm_val))
+
+    for value, norm_key, norm_val in ep_keys:
+        merged = index.get(norm_key, {})
+        if merged:
+            cur_val = dict(merged)
+            cur_val.update(out.get(value) or {})
+            out[value] = cur_val
+            if norm_val:
+                cur_norm = dict(merged)
+                cur_norm.update(out.get(norm_val) or {})
+                out[norm_val] = cur_norm
 
     for lead in leads:
         raw = lead.value if isinstance(lead.value, str) else ""
         category = lead.category.value if isinstance(lead.category, LeadCategory) else ""
-        if not raw or not category or out.get(raw):
+        if not raw or not category:
             continue
-        cat_lower = category.strip().lower()
-        key = infra.match_key(category, raw)
-        if cat_lower == "domain":
-            key = key.rstrip(".")
+        cat_lower, key = _canon_html_key(category, raw)
         matched = index.get((cat_lower, key)) or index.get(("", key))
         if matched:
-            out[raw] = dict(matched)
+            cur = dict(matched)
+            cur.update(out.get(raw) or {})
+            out[raw] = cur
     return out
 
 
 def attribution_by_lead(endpoints: list[Endpoint], leads: list[Lead]) -> dict[str, Any]:
-    """建 ``{Lead.value 原样: 该标的的五层归属链视图}``，供模板按 ``lead.value`` 直接查。
-
-    ★键必须走 :func:`infra.match_key`（IP 剥 ``:port/proto``）：运行时回灌的 Lead 值形如
-      ``198.51.100.7:31861/tcp``，而 Endpoint 一律裸 IP。letters 出口侧曾因按原值精确匹配，导致
-      **恰恰是 pcap 实测到的真后端**永远关联不上归属链（见 ``infra.match_key`` 的注释，
-      那里明写"三处必须用同一把钥匙"）。本函数是第四处，用同一把钥匙。
-
-    ★``category`` 取 ``.value``（``"IP"``）而非 ``str(enum)``（``"LeadCategory.IP"``）——
-      后者过不了 match_key 的 ``== "IP"`` 判断，端口尾缀就不会被剥，于是又回到上面那个 bug。
-
-    返回值按 **Lead.value 原样** 作键（模板里 ``lead.value`` 直接查得到，不必在 Jinja2 里
-    重做归一化）。escape 传 ``None``：Jinja2 autoescape 在渲染时转义，此处再转会双重转义。
-    """
+    """建 ``{Lead.value 原样: 该标的的五层归属链视图}``，供模板按 ``lead.value`` 直接查。"""
     index: dict[tuple[str, str], Any] = {}
     for ep in endpoints:
         att = _raw_endpoint_enrichment(ep).get("attribution")
@@ -318,9 +332,11 @@ def attribution_by_lead(endpoints: list[Endpoint], leads: list[Lead]) -> dict[st
         if not value:
             continue
         if kind.strip():
-            index[(kind.strip().lower(), infra.match_key(kind, value))] = att
+            index[_canon_html_key(kind, value)] = att
         else:
-            index[("", value.strip().lower())] = att
+            for guess_kind in ("ip", "domain"):
+                _, g_val = _canon_html_key(guess_kind, value)
+                index[("", g_val)] = att
 
     out: dict[str, Any] = {}
     for lead in leads:
@@ -328,8 +344,8 @@ def attribution_by_lead(endpoints: list[Endpoint], leads: list[Lead]) -> dict[st
         category = lead.category.value if isinstance(lead.category, LeadCategory) else ""
         if not raw or not category:
             continue
-        key = infra.match_key(category, raw)
-        att = index.get((category.strip().lower(), key)) or index.get(("", key))
+        cat_lower, key = _canon_html_key(category, raw)
+        att = index.get((cat_lower, key)) or index.get(("", key))
         if not isinstance(att, dict):
             continue
         views, remaining = letters.attribution_chain_view(att)
@@ -613,7 +629,7 @@ def _render_template(template: Any, report: Report) -> str:
         ep_kind = ep.kind.strip().lower() if isinstance(ep.kind, str) else ""
         if ep_kind in {"domain", "ip"} and isinstance(ep.value, str) and ep.value:
             raw_endpoint_refs.setdefault(
-                (ep_kind, infra.match_key(ep_kind, ep.value)), []
+                _canon_html_key(ep_kind, ep.value), []
             ).extend(ep.evidences or [])
     serialized_projection: dict[str, Any] = {
         "leads": [
@@ -643,7 +659,9 @@ def _render_template(template: Any, report: Report) -> str:
         if admitted:
             lead.source_refs = [_evidence_from_dict(ref) for ref in admitted]
         elif _advice_of(lead) != ADVICE_NEED:
-            preserved = list(lead.source_refs)
+            from fxapk.core.models import EvidenceScope
+
+            preserved = [deepcopy(ev) for ev in lead.source_refs]
             seen_ids = {
                 evidence_identity(report_json._to_jsonable(ev)) for ev in preserved
             }
@@ -659,12 +677,15 @@ def _render_template(template: Any, report: Report) -> str:
             ):
                 ep_kind = lead.category.value.lower()
                 for ep_ev in raw_endpoint_refs.get(
-                    (ep_kind, infra.match_key(ep_kind, lead.value)), ()
+                    _canon_html_key(ep_kind, lead.value), ()
                 ):
                     ident = evidence_identity(report_json._to_jsonable(ep_ev))
                     if ident not in seen_ids:
                         preserved.append(deepcopy(ep_ev))
                         seen_ids.add(ident)
+            for ev_item in preserved:
+                if getattr(ev_item, "scope", None) is EvidenceScope.CASE_EVIDENCE:
+                    ev_item.scope = EvidenceScope.LEGACY_UNSPECIFIED
             lead.source_refs = preserved
         else:
             lead.source_refs = []
