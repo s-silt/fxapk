@@ -53,3 +53,33 @@ def test_non_ipv4_returns_false():
     assert is_noise_bare_ip("not.an.ip") is False
     assert is_noise_bare_ip("1.2.3") is False
     assert is_noise_bare_ip("999.1.1.1") is False
+
+
+def test_ipv6_url_host_validation_and_tail_stripping() -> None:
+    """valid_url_host / host_from_url / strip_url_tail / host_is_private 须完整支持方括号 IPv6。"""
+    from fxapk.core.textutil import (
+        host_from_url,
+        host_is_private,
+        parse_ip,
+        parse_ipv6,
+        strip_url_tail,
+        valid_url_host,
+    )
+
+    h = "https" + "://"
+    assert strip_url_tail(h + "[2001:db8::1]") == h + "[2001:db8::1]"
+    assert strip_url_tail(h + "[2001:db8::1].") == h + "[2001:db8::1]"
+    assert strip_url_tail(h + "[2001:db8::1]].") == h + "[2001:db8::1]"
+    assert host_from_url(h + "[2001:DB8::1]:8443/api") == "[2001:db8::1]"
+    assert host_from_url(h + "[2001:db8::1") == ""
+    assert host_from_url(h + "[2001:db8::1]bad/x") == ""
+    assert valid_url_host("[2001:db8::1]") is True
+    assert valid_url_host("2001:db8::1") is True
+    assert valid_url_host("[not-ipv6]") is False
+    assert valid_url_host("[2001:db8::1") is False
+    assert parse_ipv6("[2001:DB8::1]") is not None
+    assert str(parse_ip("[2001:DB8::1]")) == "2001:db8::1"
+    assert host_is_private("[::1]") is True
+    assert host_is_private("[fe80::1]") is True
+    assert host_is_private("[2001:db8::1]") is True
+

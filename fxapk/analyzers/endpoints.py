@@ -46,6 +46,7 @@ from fxapk.core.textutil import host_from_url as _host_from_url
 from fxapk.core.textutil import host_is_private as _host_is_private
 from fxapk.core.textutil import ip_is_private as _ip_is_private
 from fxapk.core.textutil import is_noise_bare_ip as _is_noise_bare_ip
+from fxapk.core.textutil import parse_ip as _parse_ip
 from fxapk.core.textutil import parse_ipv4 as _parse_ipv4
 from fxapk.core.textutil import strip_url_tail as _strip_url_tail
 from fxapk.core.textutil import truncate as _truncate
@@ -252,7 +253,7 @@ _FALLBACK_NOISE_IPS: tuple[str, ...] = (
 # URL：http/https + ws/wss/mqtt，主机部分到首个空白/引号/反引号/尖括号/中文等终止。
 # ws/wss/mqtt 是实时 C2 主力通道（杀猪盘行情推送、远控指令、IM 长连接），不抓就漏整类后端。
 _URL_RE = re.compile(
-    r"""(?:https?|wss?|mqtt)://[^\s"'`<>()\[\]{}\\^|,;]+""",
+    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/@]+@)?(?:\[[0-9a-fA-F:.]+\][^\s"'`<>()\[\]{}\\^|,;]*|[^\s"'`<>()\[\]{}\\^|,;]+)""",
     re.IGNORECASE,
 )
 
@@ -1256,23 +1257,17 @@ class EndpointsAnalyzer(BaseAnalyzer):
                 # ★ 同时把 URL 的 host 作为独立 domain/ip 端点产出。否则 URL 里的域名/IP
                 #   永远拿不到 ICP/WHOIS/ASN 富化与归属 Lead（富化器只作用于 domain/ip）。
                 host_snippet = _truncate(raw, rules.snippet_max)
-                host_ip = _parse_ipv4(host)
+                host_ip = _parse_ip(host)
                 if host_ip is not None:
-                    # ★ URL 派生的 IP 也要过 noise_ips（实测：`https://1.12.12.12/dns-query` 里的
-                    #   公共 DoH 解析器 IP 从这条路绕过了裸 IP 的 denylist，仍被判"建议调证"）。
-                    #   与裸 IP 通道同口径，避免同一个值因来源不同而结论不一致。
-                    if host not in rules.noise_ips:
+                    ip_str = str(host_ip)
+                    if ip_str not in rules.noise_ips:
                         collector.add(
-                            host,
+                            ip_str,
                             "ip",
                             make_evidence(host_snippet, m.start()),
                             is_private=_ip_is_private(host_ip),
                         )
-                        # ★IP 与域名同样要标来源档，且这不只是「降档」的入口，也是「救回」的
-                        #   入口：pipeline 按 best_tier 合并多处出现，DEX/app 文件里的这次
-                        #   出现标上 app 档，才能把同值在某 vendor bundle 里的降档救回来。
-                        #   此前只有域名分支标，IP 整类两个方向都缺。
-                        collector.mark_tier(host, infra.domain_source_tier(location, bulk_len, context=self._tier_context))
+                        collector.mark_tier(ip_str, infra.domain_source_tier(location, bulk_len, context=self._tier_context))
                 elif _looks_like_domain(host) and _url_host_tld_ok(host):
                     collector.add(
                         host,

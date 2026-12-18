@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, cast
 
+from fxapk.config.discover import classify_dead_drop_url
 from fxapk.config.string_graph import StringChain, scan_java_source
 from fxapk.core.models import (
     FINDING_KIND_INFERENCE,
@@ -77,7 +78,15 @@ from fxapk.core.secrets import (
     load_secret_rules,
     looks_like_secret_value,
 )
-from fxapk.core.textutil import is_noise_bare_ip as _is_noise_bare_ip
+from fxapk.core.textutil import (
+    host_from_url as _shared_host_from_url,
+    host_is_private as _host_is_private,
+    ip_is_private as _shared_ip_is_private,
+    is_noise_bare_ip as _is_noise_bare_ip,
+    parse_ip as _parse_ip,
+    strip_url_tail as _shared_strip_url_tail,
+    valid_url_host as _valid_url_host,
+)
 
 if TYPE_CHECKING:
     from fxapk.core.context import AnalysisContext
@@ -113,7 +122,10 @@ _CODE_WORDS: frozenset[str] = frozenset(
 
 # Java 双引号字符串字面量（容忍转义）。
 _STR_LIT_RE = re.compile(r'"([^"\\\n]*(?:\\.[^"\\\n]*)*)"')
-_URL_RE = re.compile(r"""https?://[^\s"'`<>()\[\]{}\\^|,;]+""", re.IGNORECASE)
+_URL_RE = re.compile(
+    r"""(?:https?|wss?|mqtts?)://(?:[^\s"'`<>()\[\]{}\\^|,;/@]+@)?(?:\[[0-9a-fA-F:.]+\][^\s"'`<>()\[\]{}\\^|,;]*|[^\s"'`<>()\[\]{}\\^|,;]+)""",
+    re.IGNORECASE,
+)
 _IPV4_RE = re.compile(r"""(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?(?![\w.])""")
 _DOMAIN_RE = re.compile(
     r"""(?<![\w@./-])((?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24})(?![\w.-])"""
@@ -915,9 +927,9 @@ class JadxAnalyzer(BaseAnalyzer):
     requires: list[str] = ["jadx", "apk"]  # jadx 反编 DEX
 
     def __init__(self) -> None:
-        # 每次 analyze 重新加载（见下）；这里给默认值供类型检查与兜底。
+        # 每次 analyze 重新加载（见下）；构造期同步预载去噪规则供直调 _scan_literal 使用。
         self._secret_rules: SecretRules = SecretRules()
-        self._noise_ips: frozenset[str] = frozenset()
+        self._noise_ips, self._noise_hosts, self._noise_substrings = _load_endpoint_noise_rules()
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
@@ -951,7 +963,7 @@ class JadxAnalyzer(BaseAnalyzer):
 
         # C2/C4 规则一次性加载（缺失走内置兜底，离线不崩）。
         self._secret_rules = load_secret_rules()
-        self._noise_ips = _load_noise_ips()
+        self._noise_ips, self._noise_hosts, self._noise_substrings = _load_endpoint_noise_rules()
 
         # 脱壳 dump 的额外 DEX 路径：加固样本的真实代码只在这些 DEX 里，必须一并喂给 jadx
         # 反编译，否则只反编译出壳桩（jadx_java_files 停在个位数）、真实代码仅以字符串池可见。
@@ -1593,48 +1605,83 @@ class JadxAnalyzer(BaseAnalyzer):
         for m in _SECRET_KV_RE.finditer(text):
             self._consider_secret(m.group("key"), m.group("val"), location, secret_hits)
 
+    def _is_noise(self, full: str, host: str) -> bool:
+        if "://" in full and infra.is_xml_namespace_url(full):
+            return True
+        low_full = full.lower()
+        for sub in self._noise_substrings:
+            if sub.lower() in low_full:
+                return True
+        if "://" in full and classify_dead_drop_url(full) is not None:
+            return False
+        norm_host = host.lower().rstrip(".")
+        for nh in self._noise_hosts:
+            if norm_host == nh or norm_host.endswith("." + nh):
+                return True
+        return False
+
     def _scan_literal(
         self, lit: str, location: str, collector: dict[str, Endpoint]
     ) -> None:
+        consumed: list[tuple[int, int]] = []
         for m in _URL_RE.finditer(lit):
             url = _strip_tail(m.group())
             host = _host_from_url(url)
-            if not url or not host:
+            if not url or not host or not _valid_url_host(host):
                 continue
-            # B：XML 命名空间 / schema 声明（http://ns.adobe.com/xap/、xmlpull.org/v1/… 等）
-            #   是反编译代码里的命名空间标识符、非网络端点，整条丢弃（含其 url 与 host）。
-            if infra.is_xml_namespace_url(url):
+            if self._is_noise(url, host):
                 continue
-            _add(collector, url, "url", location,
-                 is_cleartext=url.lower().startswith("http://"))
-            ip = _parse_ipv4(host)
+            consumed.append((m.start(), m.start() + len(url)))
+            ip = _parse_ip(host)
+            is_priv = _ip_private(ip) if ip is not None else _host_is_private(host)
+            _add(
+                collector,
+                url,
+                "url",
+                location,
+                is_cleartext=url.lower().startswith(("http://", "ws://", "mqtt://")),
+                is_private=is_priv,
+            )
             if ip is not None:
-                # ★IP 同样标来源档：jadx 反编译源里的这次出现若在 app 包路径下标 app 档，
-                #   pipeline 的 best_tier 合并才能把同值在 vendor bundle 里的降档救回来；
-                #   反之在已知库包路径（*/com/squareup/* 等）下则降档。此前只有域名分支标。
-                _add(collector, host, "ip", location, is_private=_ip_private(ip),
-                     tier=infra.domain_source_tier(location, len(lit)))
-            elif url_host_tld_ok(host):
-                # C1：URL 派生 host 走**宽集**（tld_policy.URL_HOST_TLDS）——http(s):// 已
-                #   确立域名性，再过裸域名窄集会把 .top/.cc/.info 等真 C2 域名误杀。
-                #   下方 _DOMAIN_RE 裸域名分支仍走 _safe_domain 窄集，两档不许交叉。
-                _add(collector, host, "domain", location,
-                     tier=infra.domain_source_tier(location, len(lit)))
+                ip_str = str(ip)
+                if ip_str not in self._noise_ips:
+                    _add(
+                        collector,
+                        ip_str,
+                        "ip",
+                        location,
+                        is_private=_ip_private(ip),
+                        tier=infra.domain_source_tier(location, len(lit)),
+                    )
+            elif url_host_tld_ok(host) or host.rsplit(".", 1)[-1].lower().startswith("xn--"):
+                _add(
+                    collector,
+                    host,
+                    "domain",
+                    location,
+                    is_private=is_priv,
+                    tier=infra.domain_source_tier(location, len(lit)),
+                )
+
+        def _in_consumed(pos: int) -> bool:
+            return any(start <= pos < end for start, end in consumed)
+
         for m in _IPV4_RE.finditer(lit):
+            if _in_consumed(m.start()):
+                continue
             ip_str = m.group(1)
             ip = _parse_ipv4(ip_str)
             if ip is None:
                 continue
-            # C4：裸 IP 去噪，与 endpoints/js_bundle 共享判定（bogon/保留段 +
-            #   占位/版本号 denylist），消除三处不一致。URL 内 IP 走上面 host 通道不受限。
             if ip_str in self._noise_ips or _is_noise_bare_ip(ip_str):
                 continue
-            # 同上：裸 IP 也标来源档。
             _add(collector, ip_str, "ip", location, is_private=_ip_private(ip),
                  tier=infra.domain_source_tier(location, len(lit)))
         for m in _DOMAIN_RE.finditer(lit):
+            if _in_consumed(m.start()):
+                continue
             dom = m.group(1).rstrip(".").lower()
-            if _safe_domain(dom):
+            if _safe_domain(dom) and not self._is_noise(dom, dom):
                 _add(collector, dom, "domain", location,
                      tier=infra.domain_source_tier(location, len(lit)))
 
@@ -1887,27 +1934,69 @@ def _remove_tree_checked(path: str) -> dict:
     return {"complete": False, "reason_codes": ["temp_tree_still_exists"]}
 
 
-# 噪音 IP 兜底（C4：与 endpoints/js_bundle 同口径）。
+# 噪音 IP / Host / 子串兜底（与 endpoints 同口径）。
 _FALLBACK_NOISE_IPS: tuple[str, ...] = (
     "1.2.3.4", "0.0.0.0", "13.3.3.7", "2.1.5.1", "3.2.16.7",
 )
+_FALLBACK_NOISE_HOSTS: tuple[str, ...] = (
+    "schemas.android.com",
+    "www.w3.org",
+    "w3.org",
+    "ns.adobe.com",  # leak-scan: allow 标准 XML 命名空间噪音去噪清单
+    "java.sun.com",  # leak-scan: allow 标准 XML 命名空间噪音去噪清单
+    "xmlpull.org",  # leak-scan: allow 标准 XML 命名空间噪音去噪清单
+    "apache.org",
+    "github.com",
+    "developer.android.com",
+    "localhost",
+)
+_FALLBACK_NOISE_SUBSTRINGS: tuple[str, ...] = (
+    "schemas.android.com/apk",
+    "/apk/res/",
+    "/apk/res-auto",
+    "/2000/svg",
+    "/2001/XMLSchema",
+    "/1999/xhtml",
+    "/1999/xlink",
+    "www.w3.org/",
+)
 
 
-def _load_noise_ips() -> frozenset[str]:
-    """从 endpoints.yaml 读 noise_ips（C4 单一数据源；缺失走内置兜底）。"""
+def _load_endpoint_noise_rules() -> tuple[frozenset[str], frozenset[str], tuple[str, ...]]:
+    """从 endpoints.yaml 读取 noise_ips / noise_hosts / noise_substrings（缺失走内置兜底）。"""
+    noise_ips = list(_FALLBACK_NOISE_IPS)
+    noise_hosts = list(_FALLBACK_NOISE_HOSTS)
+    noise_subs = list(_FALLBACK_NOISE_SUBSTRINGS)
     try:
         from fxapk.core.registry import load_rules
         from fxapk.core.textutil import as_str_list
 
         data = load_rules("endpoints")
     except Exception:  # noqa: BLE001 — 规则读取失败不应炸掉 analyze
-        logger.exception("[jadx] 读取 endpoints 规则（noise_ips）失败，用兜底")
-        return frozenset(_FALLBACK_NOISE_IPS)
+        logger.exception("[jadx] 读取 endpoints 去噪规则失败，用兜底")
+        data = None
     if isinstance(data, dict):
+        from fxapk.core.textutil import as_str_list
+
         nips = as_str_list(data.get("noise_ips"))
         if nips:
-            return frozenset(ip.strip() for ip in nips)
-    return frozenset(_FALLBACK_NOISE_IPS)
+            noise_ips = nips
+        nhosts = as_str_list(data.get("noise_hosts"))
+        if nhosts:
+            noise_hosts = nhosts
+        nsubs = as_str_list(data.get("noise_substrings"))
+        if nsubs:
+            noise_subs = nsubs
+    return (
+        frozenset(ip.strip() for ip in noise_ips),
+        frozenset(h.lower().rstrip(".") for h in noise_hosts),
+        tuple(noise_subs),
+    )
+
+
+def _load_noise_ips() -> frozenset[str]:
+    """从 endpoints.yaml 读 noise_ips（兼容旧调用入口）。"""
+    return _load_endpoint_noise_rules()[0]
 
 
 def _add(
@@ -1963,32 +2052,16 @@ def _parse_ipv4(s: str) -> ipaddress.IPv4Address | None:
         return None
 
 
-def _ip_private(ip: ipaddress.IPv4Address) -> bool:
-    return bool(ip.is_private or ip.is_loopback or ip.is_link_local
-                or ip.is_unspecified or ip.is_reserved or ip.is_multicast)
+def _ip_private(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return _shared_ip_is_private(ip)
 
 
 def _host_from_url(url: str) -> str:
-    try:
-        after = url.split("://", 1)[1]
-    except IndexError:
-        return ""
-    for sep in ("/", "?", "#"):
-        idx = after.find(sep)
-        if idx != -1:
-            after = after[:idx]
-    if "@" in after:
-        after = after.rsplit("@", 1)[1]
-    if ":" in after:
-        after = after.split(":", 1)[0]
-    return after.strip().rstrip(".").lower()
+    return _shared_host_from_url(url)
 
 
 def _strip_tail(url: str) -> str:
-    url = url.strip()
-    while url and url[-1] in ".,;:'\")]}>":
-        url = url[:-1]
-    return url
+    return _shared_strip_url_tail(url)
 
 
 def _chain_finding(chain: StringChain) -> Finding:
