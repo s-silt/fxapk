@@ -254,6 +254,96 @@ def test_run_folder_empty_folder(
     assert res["failed"] == []
 
 
+def test_run_folder_pins_explicit_serial_for_auto_and_uninstall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """显式 serial 跳过自动选定，并透传给 auto.run 与逐个卸载。"""
+    folder = tmp_path / "samples"
+    _make_apk(folder, "a.apk")
+
+    def _no_select() -> str:
+        raise AssertionError("select_target_serial must not be called when serial is pinned")
+
+    monkeypatch.setattr(batch.device, "select_target_serial", _no_select)
+    seen: dict[str, object] = {}
+
+    def _run(apk_path: str, **kwargs: object) -> dict:
+        seen["auto_serial"] = kwargs.get("serial")
+        return _ok_result(str(kwargs["out_dir"]), pkg="com.evil.app")
+
+    def _uninstall(pkg: str, serial: object = None, **k: object) -> dict:
+        seen["uninstall_serial"] = serial
+        return {"ok": True, "detail": ""}
+
+    monkeypatch.setattr(batch.auto, "run", _run)
+    monkeypatch.setattr(batch.provision, "uninstall_app", _uninstall)
+    res = batch.run_folder(str(folder), out_dir=str(tmp_path / "out"), serial=" emulator-5556 ")
+    assert seen == {"auto_serial": "emulator-5556", "uninstall_serial": "emulator-5556"}
+    assert res["summary"]["had_device"] is True
+
+
+def test_run_folder_records_degraded_on_capture_drop_and_retries_with_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """有设备但抓包步骤失败/跳过（掉线）时记 degraded；下一轮有设备时自动重跑而非跳过。"""
+    folder = tmp_path / "samples"
+    a = _make_apk(folder, "a.apk")
+    ledger_path = tmp_path / "led.json"
+    monkeypatch.setattr(batch.device, "select_target_serial", lambda: "emulator-5554")
+    monkeypatch.setattr(
+        batch.provision, "uninstall_app", lambda *a, **k: {"ok": True, "detail": ""}
+    )
+    runs: list[str] = []
+
+    def _dropped(apk_path: str, **kwargs: object) -> dict:
+        runs.append(apk_path)
+        result = _ok_result(str(kwargs["out_dir"]))
+        result["steps"] = [{"name": batch.auto._STEP_CAPTURE, "status": "error", "detail": "device lost"}]
+        return result
+
+    monkeypatch.setattr(batch.auto, "run", _dropped)
+    res = batch.run_folder(str(folder), out_dir=str(tmp_path / "out"), ledger_path=str(ledger_path))
+    assert res["analyzed"][0]["status"] == "degraded"
+    entry = AnalyzedLedger(ledger_path).get(apk_sha256(str(a)))
+    assert entry is not None and entry["status"] == "degraded"
+
+    monkeypatch.setattr(batch.auto, "run", lambda apk_path, **k: runs.append(apk_path) or _ok_result(str(k["out_dir"])))
+    res2 = batch.run_folder(str(folder), out_dir=str(tmp_path / "out"), ledger_path=str(ledger_path))
+    assert len(runs) == 2
+    assert res2["skipped"] == []
+    assert res2["analyzed"][0]["status"] == "done"
+    entry2 = AnalyzedLedger(ledger_path).get(apk_sha256(str(a)))
+    assert entry2 is not None and entry2["status"] == "done"
+
+
+def test_run_folder_without_device_keeps_done_and_skips_degraded_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_device: None
+) -> None:
+    """无设备（纯静态）时抓包步骤 skipped 仍记 done；先前 degraded 条目在无设备时照常跳过。"""
+    folder = tmp_path / "samples"
+    a = _make_apk(folder, "a.apk")
+    ledger_path = tmp_path / "led.json"
+    AnalyzedLedger(ledger_path).record(
+        apk_sha256(str(a)), apk_name="a.apk", report_dir="x", status="degraded"
+    )
+    monkeypatch.setattr(batch.auto, "run", lambda apk_path, **k: pytest.fail("should be skipped"))
+    res = batch.run_folder(str(folder), out_dir=str(tmp_path / "out"), ledger_path=str(ledger_path))
+    assert len(res["skipped"]) == 1
+
+    b = _make_apk(folder, "b.apk")
+
+    def _static_only(apk_path: str, **kwargs: object) -> dict:
+        result = _ok_result(str(kwargs["out_dir"]))
+        result["steps"] = [{"name": batch.auto._STEP_CAPTURE, "status": "skipped", "detail": "no device"}]
+        return result
+
+    monkeypatch.setattr(batch.auto, "run", _static_only)
+    res2 = batch.run_folder(str(folder), out_dir=str(tmp_path / "out"), ledger_path=str(ledger_path))
+    assert [item["status"] for item in res2["analyzed"]] == ["done"]
+    entry_b = AnalyzedLedger(ledger_path).get(apk_sha256(str(b)))
+    assert entry_b is not None and entry_b["status"] == "done"
+
+
 # ---------------------------------------------------------------------------
 # 跨样本关联候选聚类接线（读各包主报告 → correlate → 写 case_correlation.json）
 # ---------------------------------------------------------------------------
