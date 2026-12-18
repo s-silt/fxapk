@@ -228,3 +228,120 @@ def test_malformed_strings_xml_does_not_crash() -> None:
     result = _analyzer().analyze(ctx)
     assert result.error is None
     assert result.leads == []
+
+
+def test_firebase_extracted_from_compiled_resources_arsc() -> None:
+    """编译后 APK 仅含 resources.arsc（无明文 strings.xml / google-services.json）仍须检出 Firebase 线索与端点。"""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    key_strings = [
+        "firebase_database_url",
+        "project_id",
+        "google_api_key",
+        "google_storage_bucket",
+    ]
+    global_strings = [
+        "https://arsc-proj-default-rtdb.example.test",
+        "arsc-proj-001",
+        "SYNTH-ARSC-API-KEY-123456",
+        "arsc-proj-001.example.test",
+    ]
+    type_chunk = _build_type_chunk(
+        type_id=1,
+        entries=[
+            (0, 0x03, 0, 0),
+            (1, 0x03, 1, 1),
+            (2, 0x03, 2, 2),
+            (3, 0x03, 3, 3),
+        ],
+    )
+    arsc_bytes = _build_arsc(
+        global_strings=global_strings,
+        key_strings=key_strings,
+        type_chunks=[type_chunk],
+    )
+    ctx = FakeContext(files={"resources.arsc": arsc_bytes})
+    result = _analyzer().analyze(ctx)
+    assert result.error is None
+    assert result.meta["firebase_project_id"] == "arsc-proj-001"
+    lead = _project_id_lead(result)
+    assert lead is not None
+    assert lead.value == "firebase_project_id=arsc-proj-001"
+    assert lead.source_refs
+    locs_by_snippet = {ev.snippet: ev.location for ev in lead.source_refs}
+    assert locs_by_snippet["firebase project_id=arsc-proj-001"] == "resources.arsc:string/project_id"
+    assert locs_by_snippet["firebase api_key=SYNTH-ARSC-API-KEY-123456"] == "resources.arsc:string/google_api_key"
+    ep_locs = {ep.value: ep.evidences[0].location for ep in result.endpoints if ep.kind == "domain"}
+    assert ep_locs["arsc-proj-default-rtdb.example.test"] == "resources.arsc:string/firebase_database_url"
+    assert ep_locs["arsc-proj-001.example.test"] == "resources.arsc:string/google_storage_bucket"
+
+
+def _build_synthetic_binary_strings_axml(entries: list[tuple[str, str]]) -> bytes:
+    """构造带真实 0x0001 字符串池、0x0102 START、0x0104 CDATA 文本块与 0x0103 END 的二进制 AXML。"""
+    import struct
+    from tests.test_arsc_strings import _build_string_pool
+
+    strings = ["resources", "string", "name"]
+    str_idx = {s: i for i, s in enumerate(strings)}
+
+    def _intern(val: str) -> int:
+        if val not in str_idx:
+            str_idx[val] = len(strings)
+            strings.append(val)
+        return str_idx[val]
+
+    entry_indices = [(_intern(k), _intern(v)) for k, v in entries]
+    pool = _build_string_pool(strings, utf8=True)
+    no_idx = 0xFFFFFFFF
+
+    def _start_elem(tag_idx: int, attrs: list[tuple[int, int]]) -> bytes:
+        hdr_size = 16
+        attr_bytes = b"".join(
+            struct.pack("<IIIHBBI", no_idx, a_name, a_val, 8, 0, 0x03, a_val)
+            for a_name, a_val in attrs
+        )
+        body = (
+            struct.pack("<IIHHHHHH", no_idx, tag_idx, 20, 20, len(attrs), 0, 0, 0)
+            + attr_bytes
+        )
+        return struct.pack("<HHIII", 0x0102, hdr_size, hdr_size + len(body), 1, no_idx) + body
+
+    def _cdata(text_idx: int) -> bytes:
+        hdr_size = 16
+        body = struct.pack("<IHBBI", text_idx, 8, 0, 0x03, text_idx)
+        return struct.pack("<HHIII", 0x0104, hdr_size, hdr_size + len(body), 1, no_idx) + body
+
+    def _end_elem(tag_idx: int) -> bytes:
+        hdr_size = 16
+        body = struct.pack("<II", no_idx, tag_idx)
+        return struct.pack("<HHIII", 0x0103, hdr_size, hdr_size + len(body), 1, no_idx) + body
+
+    chunks = [pool, _start_elem(str_idx["resources"], [])]
+    for k_idx, v_idx in entry_indices:
+        chunks.append(_start_elem(str_idx["string"], [(str_idx["name"], k_idx)]))
+        chunks.append(_cdata(v_idx))
+        chunks.append(_end_elem(str_idx["string"]))
+    chunks.append(_end_elem(str_idx["resources"]))
+    payload = b"".join(chunks)
+    return struct.pack("<HHI", 0x0003, 8, 8 + len(payload)) + payload
+
+
+def test_firebase_extracted_from_binary_axml_strings_xml() -> None:
+    """含真实 0x0104 文本块的二进制 AXML strings.xml 须不依赖 monkeypatch 直接解出 Firebase 配置。"""
+    binary_xml = _build_synthetic_binary_strings_axml(
+        [
+            ("project_id", "axml-proj-002"),
+            ("firebase_database_url", "https://axml-proj-rtdb.example.test"),
+            ("google_storage_bucket", "axml-proj-002.example.test"),
+        ]
+    )
+    ctx = FakeContext(files={"res/values/strings.xml": binary_xml})
+    result = _analyzer().analyze(ctx)
+    assert result.error is None
+    assert result.meta["firebase_project_id"] == "axml-proj-002"
+    lead = _project_id_lead(result)
+    assert lead is not None
+    assert lead.source_refs[0].location == "res/values/strings.xml"
+    domains = {ep.value for ep in result.endpoints if ep.kind == "domain"}
+    assert "axml-proj-rtdb.example.test" in domains
+    assert "axml-proj-002.example.test" in domains
