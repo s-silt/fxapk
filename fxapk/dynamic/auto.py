@@ -236,6 +236,7 @@ def run(
     android_ui_plugin: AndroidUiPlugin | None = None,
     web_supplement: str | None = None,
     web_supplement_request: dict | None = None,
+    serial: str | None = None,
 ) -> RunResult:
     """一键全自动：体检 → 静态 → 脱壳 → 抓包 → 合并，回一份结构化总报告。
 
@@ -303,7 +304,9 @@ def run(
         #    部署一连串失败。这里先钉定一个（emulator-* 优先），has_device 由它是否为 None 推出，
         #    并贯穿进体检与之后每一步（体检/装 CA 同样需要 serial，否则多设备下照样炸）。
         try:
-            target_serial = device.select_target_serial()
+            target_serial = (
+                (serial.strip() or None) if serial is not None else device.select_target_serial()
+            )
         except Exception:
             logger.exception("[auto] 设备探测/选定异常，按无设备处理")
             target_serial = None
@@ -739,7 +742,10 @@ def run(
 
             report.meta["capture_safety_comparison"] = compare_rounds(report.meta.get("capture_rounds", []))
             from fxapk.dynamic.capture_sequence import complement_decryption
-            original_round_records = [rec for rec in round_records if rec.get("kind") != "bypass"]
+            original_round_records = [
+                rec for rec in round_records
+                if rec.get("kind") != "bypass" and rec.get("identity_which") == "original"
+            ]
             report.meta["cross_round_decryption"] = complement_decryption(report, original_round_records)
             from fxapk.core.closure import evaluate_capture_quality, refresh_visibility_snapshot
             report.meta["capture_quality"] = evaluate_capture_quality(
