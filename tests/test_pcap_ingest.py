@@ -1683,3 +1683,96 @@ def test_wk01_failure_stays_visible_after_success_and_replay(tmp_path, monkeypat
     assert latest["historical_capture_gaps"] == ["truncated_capture"]
     assert merge(failed) == latest
     assert merge(successful) == latest
+
+
+def test_ipv6_extension_headers_walked_up_to_6_hops_and_non_first_fragments_isolated() -> None:
+    """_parse_ipv6 须有界步进 ≤6 跳扩展头（0/43/44/51/60），首片放行 L4、非首片绝不误解为 L4，第 7 跳安全停步。"""
+    import socket
+
+    src = "2001:db8::10"
+    dst = "2001:db8::20"
+    ch = _tls_client_hello("ext6.example.test")
+    tcp_seg = _tcp_seq(ch, 52000, 443, 1000)
+
+    # Chain 5 extension headers: Hop-by-Hop(0, 8B) -> Routing(43, 8B) -> Fragment(44, offset=0, M=1, 8B)
+    # -> AH(51, hdr_len=2 => 16B) -> DestOpts(60, 8B) -> TCP(6)
+    ext_hbh = bytes([43, 0]) + b"\x00" * 6
+    ext_rt = bytes([44, 0]) + b"\x00" * 6
+    ext_frag0 = struct.pack("!BBHI", 51, 0, (0 << 3) | 1, 0x11223344)
+    ext_ah = bytes([60, 2, 0, 0]) + b"\xaa" * 12  # (2 + 2) * 4 = 16B
+    ext_dst = bytes([6, 0]) + b"\x00" * 6
+    ext_chain = ext_hbh + ext_rt + ext_frag0 + ext_ah + ext_dst
+    ip6_pkt = (
+        struct.pack("!IHBB", 0x60000000, len(ext_chain) + len(tcp_seg), 0, 64)
+        + socket.inet_pton(socket.AF_INET6, src)
+        + socket.inet_pton(socket.AF_INET6, dst)
+        + ext_chain
+        + tcp_seg
+    )
+
+    # Non-first fragment (frag_offset = 185) carrying forged TCP+ClientHello bytes MUST NOT be parsed as TCP/TLS.
+    forged_l4 = _tcp_seq(_tls_client_hello("phantom-frag.example.test"), 52001, 443, 2000)
+    ext_frag_nonfirst = struct.pack("!BBHI", 6, 0, (185 << 3) | 0, 0x11223344)
+    ip6_nonfirst = (
+        struct.pack("!IHBB", 0x60000000, len(ext_frag_nonfirst) + len(forged_l4), 44, 64)
+        + socket.inet_pton(socket.AF_INET6, src)
+        + socket.inet_pton(socket.AF_INET6, dst)
+        + ext_frag_nonfirst
+        + forged_l4
+    )
+
+    # 7 chained DestOpts headers (> 6 hop cap) before TCP must stop at hop 6 without reaching TCP.
+    seven_exts = b"".join(bytes([60, 0]) + b"\x00" * 6 for _ in range(6)) + (bytes([6, 0]) + b"\x00" * 6)
+    forged_7hop = _tcp_seq(_tls_client_hello("too-deep.example.test"), 52002, 443, 3000)
+    ip6_7hop = (
+        struct.pack("!IHBB", 0x60000000, len(seven_exts) + len(forged_7hop), 60, 64)
+        + socket.inet_pton(socket.AF_INET6, src)
+        + socket.inet_pton(socket.AF_INET6, dst)
+        + seven_exts
+        + forged_7hop
+    )
+
+    summ = pcap_ingest.parse_pcap_bytes(
+        _pcap([_eth(ip6_pkt, 0x86DD), _eth(ip6_nonfirst, 0x86DD), _eth(ip6_7hop, 0x86DD)])
+    )
+    all_snis = {s for fl in summ.flows for s in fl.sni}
+    assert all_snis == {"ext6.example.test"}
+    assert len(summ.flows) == 1
+
+
+def test_tcp_dns_cross_segment_reassembly_ooo_wrap_and_64k_cap() -> None:
+    """pcap_ingest 须支持 TCP/53 跨段（含拆开 2B 长度头、乱序、重传去重与 32 位 seq 回绕）且严守 64 KiB 上限。"""
+    qname = "big-txt.example.test"
+    big_txt = "C2CFG=" + ("A" * 200)
+    msg = _dns_response_txt(qname, big_txt)
+    framed = struct.pack("!H", len(msg)) + msg
+
+    # Split across 3 segments: 1-byte length prefix across 0xFFFFFFFF wrap, middle chunk out-of-order, and retransmission!
+    base_seq = 0xFFFFFFFE
+    s1 = framed[:1]
+    s2 = framed[1:40]
+    s3 = framed[40:]
+    seq_syn = (base_seq - 1) & 0xFFFFFFFF
+    seq1 = base_seq
+    seq2 = (base_seq + len(s1)) & 0xFFFFFFFF
+    seq3 = (base_seq + len(s1) + len(s2)) & 0xFFFFFFFF
+
+    pkts = [
+        _eth(_ipv6(_tcp_seq(b"", 53, 53100, seq_syn, flags=0x12), 6, "2001:db8::53", "2001:db8::2"), 0x86DD),
+        # Out-of-order s3 arrives BEFORE s1 and s2!
+        _eth(_ipv6(_tcp_seq(s3, 53, 53100, seq3), 6, "2001:db8::53", "2001:db8::2"), 0x86DD),
+        _eth(_ipv6(_tcp_seq(s1, 53, 53100, seq1), 6, "2001:db8::53", "2001:db8::2"), 0x86DD),
+        _eth(_ipv6(_tcp_seq(s2, 53, 53100, seq2), 6, "2001:db8::53", "2001:db8::2"), 0x86DD),
+        # Retransmission of s2+s3 must NOT emit a duplicate DNS record!
+        _eth(_ipv6(_tcp_seq(s2 + s3, 53, 53100, seq2), 6, "2001:db8::53", "2001:db8::2"), 0x86DD),
+    ]
+    summ = pcap_ingest.parse_pcap_bytes(_pcap(pkts))
+    matching = [r for r in summ.dns_records if r.qname == qname]
+    assert len(matching) == 1
+    assert any(big_txt in a["value"] for a in matching[0].answers)
+
+    # Oversized 65535-byte length prefix (2 + 65535 > 65536 = 64 KiB cap) kills the flow fail-closed.
+    dasm = pcap_ingest._TcpDnsReassembler()
+    fk = ("2001:db8::53", 53, "2001:db8::2", 53101)
+    assert dasm.feed(fk, 100, struct.pack("!H", 65535) + b"\x00" * 40) == []
+    assert fk in dasm.done
