@@ -72,11 +72,19 @@ class _FakeRequests:
         self.calls: list[tuple[str, dict]] = []
         self.post_calls: list[tuple[str, dict]] = []
         self.response: _FakeResponse | None = None
+        self.responses_by_type: dict[str, _FakeResponse | Exception] = {}
         self.post_response: _FakeResponse | None = None
         self.raises: Exception | None = None
 
     def get(self, url: str, **kwargs: object) -> _FakeResponse:
         self.calls.append((url, dict(kwargs)))
+        params = kwargs.get("params")
+        qtype = params.get("type") if isinstance(params, dict) else None
+        if isinstance(qtype, str) and qtype in self.responses_by_type:
+            item = self.responses_by_type[qtype]
+            if isinstance(item, Exception):
+                raise item
+            return item
         if self.raises is not None:
             raise self.raises
         assert self.response is not None, "测试未配置 response"
@@ -172,11 +180,12 @@ def test_doh_success_aggregates_hosting(
     assert hosting["198.51.100.21"]["org"] == "Org B"
 
     # DoH 走 HTTPS dns.google。
-    assert len(fake_requests.calls) == 1
+    assert len(fake_requests.calls) == 2
     url, kwargs = fake_requests.calls[0]
-    assert url.startswith("https://")
+    assert url.startswith("https" + "://")
     assert kwargs["params"]["name"] == "pay.fraud-gw.com"
     assert kwargs["params"]["type"] == "A"
+    assert fake_requests.calls[1][1]["params"]["type"] == "AAAA"
 
 
 def test_doh_fake_ip_is_quarantined_and_resolver_is_recorded(
@@ -326,13 +335,13 @@ def test_dns_cache_hit_skips_network(
 
     first = enr.enrich(_ep("repeat.com"))
     assert first.ok is True
-    assert len(fake_requests.calls) == 1
+    assert len(fake_requests.calls) == 2
 
     fake_requests.response = _FakeResponse(_doh_payload(["198.51.100.47"]))
     second = enr.enrich(_ep("repeat.com"))
     assert second.ok is True
     assert second.data["ips"] == ["198.51.100.29"]  # 仍是首查结果
-    assert len(fake_requests.calls) == 1
+    assert len(fake_requests.calls) == 2
 
 
 def test_failed_query_not_cached(
@@ -391,7 +400,7 @@ def test_expired_cache_triggers_requery(
     second = enr.enrich(_ep("ttl.com"))
     assert second.ok is True
     assert second.data["ips"] == ["8.8.8.8"]  # 拿到重查后的新结果
-    assert len(fake_requests.calls) == 2
+    assert len(fake_requests.calls) == 4
 
 
 def test_fresh_cache_within_ttl_skips_network(
@@ -408,12 +417,12 @@ def test_fresh_cache_within_ttl_skips_network(
     monkeypatch.setattr(dns_mod.time, "time", lambda: now["t"])
 
     enr.enrich(_ep("fresh.com"))
-    assert len(fake_requests.calls) == 1
+    assert len(fake_requests.calls) == 2
 
     now["t"] = 2_000.0 + dns_mod.CACHE_TTL_SECONDS - 1  # 仍在 TTL 内
     second = enr.enrich(_ep("fresh.com"))
     assert second.ok is True
-    assert len(fake_requests.calls) == 1  # 未重查
+    assert len(fake_requests.calls) == 2  # 未重查
 
 
 # --- 限速/托管失败：不固化空 hosting -------------------------------------
@@ -869,3 +878,77 @@ def test_doh_servfail_rcode_is_failed_and_never_falls_back_to_udp53(
     assert missing_res.ok is False
     assert missing_res.error == "doh_rcode_invalid"
     assert _source_status_from_payload(dict(missing_res.data)) == ("failed", "doh_rcode_invalid")
+
+
+def test_doh_merges_a_and_aaaa_and_supports_ipv6_only_and_quarantines_blocked_v6(
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DoH 须同时拉取 A + AAAA，支持纯 IPv6 域名，并拦截链路本地/内嵌私网 IPv6。"""
+    fake_requests.responses_by_type["A"] = _FakeResponse({
+        "Status": 0,
+        "Answer": [{"name": "dual.example.test.", "type": 1, "TTL": 300, "data": "198.51.100.21"}],
+    })
+    fake_requests.responses_by_type["AAAA"] = _FakeResponse({
+        "Status": 0,
+        "Answer": [
+            {"name": "dual.example.test.", "type": 28, "TTL": 300, "data": "2001:DB8::42"},
+            {"name": "dual.example.test.", "type": 28, "TTL": 300, "data": "fe80::1"},
+            {"name": "dual.example.test.", "type": 28, "TTL": 300, "data": "::ffff:169.254.169.254"},
+        ],
+    })
+    fake_lookup.table["198.51.100.21"] = {"isp": "I4", "org": "O4", "asn": "AS4", "country": "SG"}
+    fake_lookup.table["2001:db8::42"] = {"isp": "I6", "org": "O6", "asn": "AS6", "country": "SG"}
+
+    dual = DnsEnricher().enrich(_ep("dual.example.test"))
+    assert dual.ok is True
+    assert dual.data["ips"] == ["198.51.100.21", "2001:db8::42"]
+    assert [h["ip"] for h in dual.data["hosting"]] == ["198.51.100.21", "2001:db8::42"]
+    assert {"value": "fe80::1", "reason": "non_public_or_blocked_ip"} in dual.data["rejected_answers"]
+    assert {
+        "value": str(ipaddress.ip_address("::ffff:169.254.169.254")),
+        "reason": "non_public_or_blocked_ip",
+    } in dual.data["rejected_answers"]
+
+    # 纯 IPv6 域名（A 返回 Status=0 空 Answer，AAAA 命中公网 IPv6）：零明文 UDP/53 回退且成功产出 IPv6。
+    fake_requests.responses_by_type["A"] = _FakeResponse({"Status": 0, "Answer": []})
+    fake_requests.responses_by_type["AAAA"] = _FakeResponse({
+        "Status": 0,
+        "Answer": [{"name": "v6only.example.test.", "type": 28, "TTL": 120, "data": "2001:db8::99"}],
+    })
+    monkeypatch.setattr(
+        dns_mod.socket,
+        "gethostbyname_ex",
+        lambda _n: pytest.fail("IPv6-only DoH hit must not fall back to UDP/53"),
+    )
+    v6_only = DnsEnricher().enrich(_ep("v6only.example.test"))
+    assert v6_only.ok is True
+    assert v6_only.data["ips"] == ["2001:db8::99"]
+
+
+def test_socket_fallback_supports_ipv6_only_domain(
+    fake_requests: _FakeRequests,
+    fake_lookup: _FakeBatchLookup,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DoH 全挂时，系统解析器回退须支持纯 IPv6 域名（gethostbyname_ex 抛错但 getaddrinfo AF_INET6 命中）。"""
+    fake_requests.raises = TimeoutError("doh unreachable")
+    monkeypatch.setattr(
+        dns_mod.socket,
+        "gethostbyname_ex",
+        lambda _n: (_ for _ in ()).throw(socket.gaierror("no ipv4 record")),
+    )
+    monkeypatch.setattr(
+        dns_mod.socket,
+        "getaddrinfo",
+        lambda host, port, family=0, socktype=0: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:db8::77", 0, 0, 0)),
+        ],
+    )
+    fake_lookup.table["2001:db8::77"] = {"isp": "ISP6", "org": "Cloud6", "asn": "AS66", "country": "JP"}
+
+    res = DnsEnricher().enrich(_ep("sys-v6.example.test"))
+    assert res.ok is True
+    assert res.data["ips"] == ["2001:db8::77"]
+    assert res.data["hosting"][0]["org"] == "Cloud6"

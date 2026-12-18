@@ -62,16 +62,19 @@ DOH_URLS: tuple[str, ...] = (
     "https://dns.google/resolve",        # Google（海外兜底，国内常被墙）
 )
 
-#: DNS A 记录类型码（RFC 1035）。
+#: DNS A / AAAA 记录类型码（RFC 1035 / RFC 3596）。
 _DNS_TYPE_A = 1
+_DNS_TYPE_AAAA = 28
 _DNS_TYPE_CNAME = 5  # CNAME 记录（DoH Answer 里 type=5），构成 CDN 边缘判定的链路信号。
 _BENCHMARK_NET = ipaddress.ip_network("198.18.0.0/15")
+_ORIG_GETHOSTBYNAME_EX = socket.gethostbyname_ex
+_ORIG_GETADDRINFO = socket.getaddrinfo
 
 #: 本地缓存目录与文件。
 CACHE_DIR = _cache.cache_root() / "enrichment"
 CACHE_FILE = CACHE_DIR / "dns.json"
 
-#: DNS 富化缓存 TTL（秒）。DNS 解析（A 记录 + 托管归属）会随诈骗后端换 IP / 迁云而变，
+#: DNS 富化缓存 TTL（秒）。DNS 解析（A/AAAA 记录 + 托管归属）会随后端换 IP / 迁云而变，
 #: 无 TTL 的缓存会把首次解析永久固化，导致后续再查还看到旧 IP（辖区/托管判定失真）。
 #: 取 24h：既省掉同批次重复查询，又保证跨天/换基础设施时能重新解析。缓存条目写入时打
 #: ``_cached_at`` 时间戳，命中时超过本 TTL 即视为过期、丢弃并重查。
@@ -81,52 +84,72 @@ CACHE_TTL_SECONDS = 24 * 60 * 60
 _CACHED_AT_KEY = "_cached_at"
 
 
-def _classify_a_records(payload: dict) -> tuple[list[str], list[dict[str, str]]]:
-    """抽取并校验 A 记录，将代理 Fake-IP 与非公网/受限地址隔离至 rejected_answers。
+def _classify_address_records(
+    payload: dict,
+    *,
+    allowed_types: tuple[int, ...] = (_DNS_TYPE_A, _DNS_TYPE_AAAA),
+) -> tuple[list[str], list[dict[str, str]]]:
+    """抽取并校验 A/AAAA 地址记录，将代理 Fake-IP 与非公网/受限地址隔离至 rejected_answers。
 
     ``198.18.0.0/15``（RFC 2544 基准网段 / 透明代理 Fake-IP 池）记为 ``benchmark_or_proxy_fake_ip``；
     其余经 ``_ip_is_blocked`` 判定的私网、回环、链路本地（含云元数据 ``169.254.169.254``）、
-    CGNAT 及保留地址记为 ``non_public_or_blocked_ip``，均不进入托管批量查询。
+    CGNAT、IPv6 受限段及内嵌非公网 IPv4 地址记为 ``non_public_or_blocked_ip``，均不进入托管批量查询。
     """
     ips: list[str] = []
     rejected: list[dict[str, str]] = []
     answers = payload.get("Answer")
     if isinstance(answers, list):
         for ans in answers:
-            if not isinstance(ans, dict) or ans.get("type") != _DNS_TYPE_A:
+            if not isinstance(ans, dict):
+                continue
+            ans_type = ans.get("type")
+            if isinstance(ans_type, bool) or ans_type not in allowed_types:
                 continue
             raw = ans.get("data")
             if not isinstance(raw, str) or not raw.strip():
                 continue
+            raw_text = raw.strip()
+            if "%" in raw_text:
+                rejected.append({"value": raw_text, "reason": "invalid_ip_literal"})
+                continue
             try:
-                addr = ipaddress.ip_address(raw.strip())
+                addr = ipaddress.ip_address(raw_text)
             except ValueError:
-                rejected.append({"value": raw.strip(), "reason": "invalid_ip_literal"})
+                rejected.append({"value": raw_text, "reason": "invalid_ip_literal"})
+                continue
+            if (ans_type == _DNS_TYPE_A and addr.version != 4) or (
+                ans_type == _DNS_TYPE_AAAA and addr.version != 6
+            ):
+                rejected.append({"value": raw_text, "reason": "invalid_ip_literal"})
                 continue
             value = str(addr)
             if addr.version == 4 and addr in _BENCHMARK_NET:
-                rejected.append({"value": value, "reason": "benchmark_or_proxy_fake_ip"})
+                entry = {"value": value, "reason": "benchmark_or_proxy_fake_ip"}
+                if entry not in rejected:
+                    rejected.append(entry)
                 continue
             if _ip_is_blocked(addr):
-                rejected.append({"value": value, "reason": "non_public_or_blocked_ip"})
+                entry = {"value": value, "reason": "non_public_or_blocked_ip"}
+                if entry not in rejected:
+                    rejected.append(entry)
                 continue
             if value not in ips:
                 ips.append(value)
     return ips, rejected
 
 
+def _classify_a_records(payload: dict) -> tuple[list[str], list[dict[str, str]]]:
+    """抽取并校验 DoH/系统解析地址记录（兼容 A + AAAA）。"""
+    return _classify_address_records(payload)
+
+
 def _extract_a_records(payload: dict) -> list[str]:
-    """向后兼容 helper：只返回可进入归属链的 A 记录。"""
+    """向后兼容 helper：只返回可进入归属链的地址记录。"""
     return _classify_a_records(payload)[0]
 
 
 def _extract_cnames(payload: dict) -> list[str]:
-    """从 DoH JSON 响应抽取 CNAME 链（type=5 记录的 data），供 CDN 边缘判定。
-
-    纯被动——CNAME 就在同一次 A 记录查询的响应里，**不额外发任何包、不碰目标**。诈骗后端
-    常把 A 记录藏在 CDN 调度域名之后（A 记录看似普通 IDC，CNAME 直指 ``*.kunlungr.com`` /
-    ``*.alicdn.com``），这条链是最可靠的边缘信号之一（见 ``forensic._cname_cdn_marker``）。
-    """
+    """从 DoH JSON 响应抽取 CNAME 链（type=5 记录的 data），供 CDN 边缘判定。"""
     cnames: list[str] = []
     answers = payload.get("Answer")
     if isinstance(answers, list):
@@ -135,7 +158,9 @@ def _extract_cnames(payload: dict) -> list[str]:
                 continue
             c = ans.get("data")
             if isinstance(c, str) and c.strip():
-                cnames.append(c.strip().rstrip("."))  # 去 DNS 末点，便于子串匹配
+                norm = c.strip().rstrip(".")  # 去 DNS 末点，便于子串匹配
+                if norm and norm not in cnames:
+                    cnames.append(norm)
     return cnames
 
 
@@ -150,34 +175,59 @@ class _DohRcodeError(ValueError):
         super().__init__(self.code)
 
 
-def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]], dict[str, Any]]:
-    """逐个 DoH 提供方解析并返回值、拒绝项与解析器来源，首个 HTTP 成功即采用。
+def _doh_query_one(url: str, domain: str, qtype: str) -> dict[str, Any]:
+    resp = requests.get(
+        url,
+        params={"name": domain, "type": qtype},
+        headers={"accept": "application/dns-json"},
+        timeout=DNS_TIMEOUT,
+        allow_redirects=False,
+    )
+    _http.reject_redirect(resp)
+    resp.raise_for_status()
+    payload = resp.json()
+    if not isinstance(payload, dict):
+        raise ValueError(f"DoH 返回非对象：{type(payload).__name__}")
+    raw_status = payload.get("Status")
+    if isinstance(raw_status, bool) or not isinstance(raw_status, int) or raw_status not in (0, 3):
+        raise _DohRcodeError(raw_status)
+    return payload
 
-    单个提供方网络/HTTP/解析失败 → 记 debug 后试下一个（国内 dns.google 常被墙，自动落到
-    阿里/腾讯）。首个成功响应（即便 ``Answer`` 为空 = 该域无 A 记录）即返回，不再试其余。
-    全部提供方都失败 → 抛最后一个异常，由调用方回退系统解析器。
-    """
+
+def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]], dict[str, Any]]:
+    """逐个 DoH 提供方解析 A + AAAA 记录并返回值、拒绝项与解析器来源，首个成功提供方即采用。"""
     last_exc: Exception | None = None
     last_rcode_exc: _DohRcodeError | None = None
     for url in DOH_URLS:
         try:
-            resp = requests.get(
-                url,
-                params={"name": domain, "type": "A"},
-                headers={"accept": "application/dns-json"},
-                timeout=DNS_TIMEOUT,
-                allow_redirects=False,
-            )
-            _http.reject_redirect(resp)
-            resp.raise_for_status()
-            payload = resp.json()
-            if not isinstance(payload, dict):
-                raise ValueError(f"DoH 返回非对象：{type(payload).__name__}")
-            raw_status = payload.get("Status")
-            if isinstance(raw_status, bool) or not isinstance(raw_status, int) or raw_status not in (0, 3):
-                raise _DohRcodeError(raw_status)
-            ips, rejected = _classify_a_records(payload)
-            return ips, _extract_cnames(payload), rejected, {
+            payload_a = _doh_query_one(url, domain, "A")
+            ips, rejected = _classify_address_records(payload_a, allowed_types=(_DNS_TYPE_A,))
+            cnames = _extract_cnames(payload_a)
+            if payload_a.get("Status") == 0:
+                try:
+                    payload_aaaa = _doh_query_one(url, domain, "AAAA")
+                except (_DohRcodeError, Exception) as aaaa_exc:
+                    if not ips and not rejected:
+                        raise
+                    logger.debug(
+                        "DoH AAAA 补充查询失败，保留已获 A 记录：%s（%s）",
+                        redact_url(url),
+                        aaaa_exc.code if isinstance(aaaa_exc, _DohRcodeError) else safe_exception_diagnostic(aaaa_exc),
+                    )
+                else:
+                    ips_aaaa, rejected_aaaa = _classify_address_records(
+                        payload_aaaa, allowed_types=(_DNS_TYPE_AAAA,)
+                    )
+                    for ip in ips_aaaa:
+                        if ip not in ips:
+                            ips.append(ip)
+                    for item in rejected_aaaa:
+                        if item not in rejected:
+                            rejected.append(item)
+                    for cname in _extract_cnames(payload_aaaa):
+                        if cname not in cnames:
+                            cnames.append(cname)
+            return ips, cnames, rejected, {
                 "method": "doh",
                 "resolver": url,
                 "queried_at": time.time(),
@@ -210,22 +260,46 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
 
 
 def _resolve_socket(domain: str) -> tuple[list[str], list[str], list[dict[str, str]], dict[str, Any]]:
-    """回退：本机系统解析器；异常向上抛由调用方兜底。
+    """回退：本机系统解析器（A + AAAA）；异常向上抛由调用方兜底。"""
+    v6_enabled = (
+        socket.gethostbyname_ex is _ORIG_GETHOSTBYNAME_EX
+        or socket.getaddrinfo is not _ORIG_GETADDRINFO
+    )
+    cnames: list[str] = []
+    answer_rows: list[dict[str, object]] = []
+    v4_exc: Exception | None = None
+    try:
+        name, aliases, addrs = socket.gethostbyname_ex(domain)
+        cnames = [c for c in aliases if isinstance(c, str) and c]
+        if isinstance(name, str) and name and name.lower().rstrip(".") != domain.lower().rstrip("."):
+            cnames.insert(0, name)
+        answer_rows.extend({"type": _DNS_TYPE_A, "data": a} for a in addrs if a)
+    except Exception as exc:  # noqa: BLE001
+        if not v6_enabled:
+            raise
+        v4_exc = exc
 
-    ``gethostbyname_ex`` → ``(canonical_name, aliases, addrs)``，CNAME 链两处都可能出现：
-    **规范名(第一元素)常就是 CDN 落点**（``api.foo`` → ``api.foo.w.kunlungr.com``，此时 aliases
-    可能为空/只含原查询名），aliases 是其余别名。两者都回带供 CDN 边缘判定（纯本地解析，被动）。
-    """
-    name, aliases, addrs = socket.gethostbyname_ex(domain)
-    cnames = [c for c in aliases if isinstance(c, str) and c]
-    # 规范名与查询域不同 → 它是 CNAME 目标，补进链首（codex review P2：只回 aliases 会漏掉它）。
-    if isinstance(name, str) and name and name.lower().rstrip(".") != domain.lower().rstrip("."):
-        cnames.insert(0, name)
-    payload = {"Answer": [{"type": _DNS_TYPE_A, "data": a} for a in addrs if a]}
-    ips, rejected = _classify_a_records(payload)
+    if v6_enabled:
+        try:
+            infos = socket.getaddrinfo(domain, None, socket.AF_INET6, socket.SOCK_STREAM)
+            for row in infos:
+                sockaddr = row[4]
+                if isinstance(sockaddr, tuple) and sockaddr:
+                    raw_v6 = str(sockaddr[0]).strip()
+                    if raw_v6:
+                        answer_rows.append({"type": _DNS_TYPE_AAAA, "data": raw_v6})
+        except Exception as exc:  # noqa: BLE001
+            if v4_exc is not None and not answer_rows:
+                raise v4_exc from None
+            logger.debug("系统 IPv6 getaddrinfo 未命中：%s（%s）", domain, safe_exception_diagnostic(exc))
+
+    if v4_exc is not None and not answer_rows:
+        raise v4_exc
+
+    ips, rejected = _classify_address_records({"Answer": answer_rows})
     return ips, cnames, rejected, {
         "method": "system",
-        "resolver": "system:gethostbyname_ex",
+        "resolver": "system:gethostbyname_ex" if v4_exc is None else "system:getaddrinfo",
         "queried_at": time.time(),
         "independent_views": 1,
         "cross_validated": False,

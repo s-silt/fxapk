@@ -12,10 +12,32 @@ import threading
 from typing import Any, cast
 
 
+def _strip_ipv6_brackets(value: str) -> str:
+    text = value.strip()
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1]
+        if ":" in inner:
+            return inner
+    return text
+
+
+def _canonical_ip_literal(value: str) -> str | None:
+    candidate = _strip_ipv6_brackets(value)
+    if not candidate or "%" in candidate:
+        return None
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
 def public_ip(value: str) -> str:
     from fxapk.config.fetch import _ip_is_blocked
 
-    address = ipaddress.ip_address(value)
+    candidate = _strip_ipv6_brackets(value)
+    if "%" in candidate:
+        raise ValueError("non_public_address")
+    address = ipaddress.ip_address(candidate)
     if _ip_is_blocked(address):
         raise ValueError("non_public_address")
     return str(address)
@@ -25,13 +47,12 @@ _DNS_SLOTS = threading.BoundedSemaphore(4)
 
 
 def _resolve_public(host: str, port: int, *, socktype: int = socket.SOCK_STREAM) -> list[str]:
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        answers = socket.getaddrinfo(host, port, type=socktype)
-        addresses = list(dict.fromkeys(public_ip(str(row[4][0])) for row in answers))
-    else:
-        addresses = [public_ip(host)]
+    if _canonical_ip_literal(host) is not None:
+        return [public_ip(host)]
+    if "%" in host:
+        raise ValueError("non_public_address")
+    answers = socket.getaddrinfo(host, port, type=socktype)
+    addresses = list(dict.fromkeys(public_ip(str(row[4][0])) for row in answers))
     if not addresses:
         raise ValueError("no_public_address")
     return addresses
@@ -40,9 +61,15 @@ def _resolve_public(host: str, port: int, *, socktype: int = socket.SOCK_STREAM)
 def resolve_public(
     host: str, port: int, *, timeout: float | None = None, socktype: int = socket.SOCK_STREAM
 ) -> list[str]:
+    if timeout is not None and timeout <= 0:
+        raise TimeoutError("resolver_budget_unavailable")
+    if _canonical_ip_literal(host) is not None:
+        return [public_ip(host)]
+    if "%" in host:
+        raise ValueError("non_public_address")
     if timeout is None:
         return _resolve_public(host, port, socktype=socktype)
-    if timeout <= 0 or not _DNS_SLOTS.acquire(blocking=False):
+    if not _DNS_SLOTS.acquire(blocking=False):
         raise TimeoutError("resolver_budget_unavailable")
     done = threading.Event()
     results: list[list[str] | Exception] = []
@@ -184,12 +211,21 @@ class _DeadlineSocket:
 class PinnedConnection(http.client.HTTPConnection):
     def __init__(self, request: dict[str, Any], address: str | Sequence[str], *, timeout: float | None = None):
         timeout = 15 if timeout is None else timeout
-        super().__init__(request["host"], request["port"], timeout=timeout)
+        raw_host = str(request["host"]).strip()
+        http_host = (
+            f"[{raw_host}]"
+            if (":" in raw_host and not raw_host.startswith("["))
+            else raw_host
+        )
+        super().__init__(http_host, request["port"], timeout=timeout)
         self.addresses = [address] if isinstance(address, str) else list(address)
         self.address = self.addresses[0] if self.addresses else ""
         self.tls = request["scheme"] == "https"
         raw_sni = request.get("sni")
-        self.sni = raw_sni if isinstance(raw_sni, str) and raw_sni else self.host
+        sni_candidate = raw_sni.strip() if isinstance(raw_sni, str) and raw_sni.strip() else self.host
+        sni_ip = _canonical_ip_literal(sni_candidate)
+        self._verify_ip: str | None = sni_ip
+        self.sni: str | None = None if sni_ip is not None else sni_candidate
         self._deadline = time.monotonic() + timeout
         deadline = self._deadline
 
@@ -206,7 +242,15 @@ class PinnedConnection(http.client.HTTPConnection):
             if self.tls:
                 context = ssl.create_default_context()
                 context.minimum_version = ssl.TLSVersion.TLSv1_2
-                self.sock = context.wrap_socket(sock, server_hostname=self.sni)
+                if self.sni is not None:
+                    server_hostname: str | None = self.sni
+                elif getattr(context, "check_hostname", False):
+                    # Bare unbracketed IP activates OpenSSL iPAddress SAN verification
+                    # while omitting the wire TLS SNI extension per RFC 6066 §3.
+                    server_hostname = self._verify_ip
+                else:
+                    server_hostname = None
+                self.sock = context.wrap_socket(sock, server_hostname=server_hostname)
             else:
                 self.sock = sock
         except Exception:
