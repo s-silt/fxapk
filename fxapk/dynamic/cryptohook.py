@@ -597,6 +597,30 @@ _BENIGN_NUMERIC_KEYS: frozenset[str] = frozenset(
         "lang",
     }
 )
+#: 明确是普通数值配置的键（端口/超时）；仅 4–8 位纯数字不足以把它们误判成 OTP。
+_BENIGN_CONFIG_NUMERIC_KEYS: frozenset[str] = frozenset(
+    {
+        "apiport",
+        "serverport",
+        "listenport",
+        "localport",
+        "remoteport",
+        "hostport",
+        "proxyport",
+        "clientport",
+        "serviceport",
+        "timeout",
+        "apitimeout",
+        "connecttimeout",
+        "connectiontimeout",
+        "requesttimeout",
+        "readtimeout",
+        "writetimeout",
+        "sockettimeout",
+        "timeout_ms",
+        "timeoutms",
+    }
+)
 _SENSITIVE_HEADER_KEYS: frozenset[str] = frozenset(
     {"authorization", "cookie", "token", "access-token", "x-token", "x-auth-token", "x-access-token"}
 )
@@ -724,6 +748,10 @@ def _is_otp_kv(low_key: str, raw_val: str) -> bool:
     if not _OTP_DIGITS_RE.fullmatch(v):
         return False
     if low_key in _RESOURCE_ATTRIBUTION_KEYS or low_key in _BENIGN_NUMERIC_KEYS:
+        return False
+    # 仅豁免明确的普通配置键（端口/超时）本身；不得用 _port/_timeout 后缀放行
+    # otp_port/pin_timeout 这类带 OTP 特征的键，也不放行未知短键（如 x_port）。
+    if low_key in _BENIGN_CONFIG_NUMERIC_KEYS:
         return False
     if any(tok in low_key for tok in ("otp", "sms_code", "smscode", "verify", "vcode", "passcode", "pin")):
         return True

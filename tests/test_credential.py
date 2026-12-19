@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from fxapk.core.models import LeadCategory, Report
@@ -558,3 +559,48 @@ def test_b1_4_cryptohook_preserves_attribution_allowlist_and_masks_auth_otp_jwt_
         assert secret not in chan_ev["url"]
         assert secret not in chan_ev["headers"]["channel"]
         assert secret not in chan_ev["body"]
+
+
+def test_normalize_credential_keeps_ordinary_numeric_config_fields() -> None:
+    """A17 回归：普通配置键的纯数字值（端口/超时）不是 OTP，不得被误抹成 [REDACTED]。
+
+    仅 4–8 位纯数字不足以构成一次性验证码；明确的 OTP/校验码键与未知短键仍须掩码。
+    """
+    ev = cryptohook.normalize_credential_event(
+        _okhttp_payload(
+            body=(
+                "apiPort=8443&timeout=3000&label=Library&otp=654321&x=123456&report=123456"
+                "&otp_port=654321&pin_timeout=1234&x_port=123456&connect_timeout=5000"
+            ),
+            headers={"apiPort": "8443", "timeout": "3000"},
+        )
+    )
+    assert ev is not None
+    # 反例：带 _port/_timeout 后缀的 OTP 键与未知短键不得借"普通配置"豁免逃过掩码。
+    assert (
+        ev["body"]
+        == "apiPort=8443&timeout=3000&label=Library&otp=[REDACTED]&x=[REDACTED]&report=[REDACTED]"
+        "&otp_port=[REDACTED]&pin_timeout=[REDACTED]&x_port=[REDACTED]&connect_timeout=5000"
+    )
+    assert ev["headers"]["apiPort"] == "8443"
+    assert ev["headers"]["timeout"] == "3000"
+
+    # JSON 数字与字符串两种形态同样保留普通配置键，OTP 键仍掩码。
+    json_ev = cryptohook.normalize_credential_event(
+        _okhttp_payload(
+            body='{"apiPort":8443,"timeout":3000,"apiTimeout":"5000","smsCode":"1234"}',
+        )
+    )
+    assert json_ev is not None
+    parsed = json.loads(json_ev["body"])
+    assert parsed["apiPort"] == 8443
+    assert parsed["timeout"] == 3000
+    assert parsed["apiTimeout"] == "5000"
+    assert parsed["smsCode"] == "[REDACTED]"
+
+    # URL query 形态同样不误抹端口/超时配置。
+    url_ev = cryptohook.normalize_credential_event(
+        _okhttp_payload(url="https://api.example.test/v1/config?apiPort=8443&timeout=3000")
+    )
+    assert url_ev is not None
+    assert url_ev["url"].endswith("apiPort=8443&timeout=3000")
