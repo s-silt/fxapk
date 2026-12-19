@@ -260,13 +260,16 @@ def test_pinned_connection_suppresses_ip_literals_from_tls_sni(monkeypatch):
             pt.PinnedConnection({"host": bad_host, "port": 443, "scheme": "https"}, "203.0.113.5")
 
     # IDNA 点号公网 IP 仍须被识别为纯 IP 字面量（禁填 TLS SNI，且标准化为 ASCII IP）。
+    # 夹具使用公网地址 1.1.1.1：203.0.113.0/24 属保留文档段，按 A06/A34 地址策略必须拒绝。
     idna_ip_conn = pt.PinnedConnection(
-        {"host": "203\u30020\uff0e113\uff615", "port": None, "scheme": "https"},
-        "203.0.113.5",
+        {"host": "1\u30021\uff0e1\uff611", "port": None, "scheme": "https"},
+        "1.1.1.1",
     )
     assert idna_ip_conn.port == 443
     assert idna_ip_conn.sni is None
-    assert pt.resolve_public("203\u30020\uff0e113\uff615", 443, timeout=1.0) == ["203.0.113.5"]
+    assert pt.resolve_public("1\u30021\uff0e1\uff611", 443, timeout=1.0) == ["1.1.1.1"]
+    with pytest.raises(ValueError, match="non_public_address"):
+        pt.resolve_public("203.0.113.5", 443, timeout=1.0)
 
     # host 内嵌端口与 request["port"] 冲突时必须显式拒绝。
     with pytest.raises(ValueError, match="invalid_port"):
