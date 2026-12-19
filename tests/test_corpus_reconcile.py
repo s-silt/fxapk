@@ -80,6 +80,7 @@ def test_reconcile_never_infers_case_id_from_parent_directory(tmp_path: Path) ->
     result = corpus.reconcile_inventory(tmp_path / "corpus", inventory, apply=True)
 
     assert result["counts"]["invalid_report"] == 1
+    assert result["applied"] is False
     assert not (tmp_path / "corpus" / "manifest.jsonl").exists()
 
 
@@ -95,6 +96,7 @@ def test_reconcile_rejects_non_string_case_id(tmp_path: Path) -> None:
     result = corpus.reconcile_inventory(tmp_path / "corpus", inventory, apply=True)
 
     assert result["counts"]["invalid_report"] == 1
+    assert result["applied"] is False
     assert "字符串" in str(result["items"][0]["reason"])
     assert not corpus.manifest_path(tmp_path / "corpus").exists()
 
@@ -112,6 +114,7 @@ def test_reconcile_rejects_nonstandard_json_constants(tmp_path: Path) -> None:
     result = corpus.reconcile_inventory(corpus_root, inventory, apply=True)
 
     assert result["counts"]["invalid_report"] == 1
+    assert result["applied"] is False
     assert "non-finite JSON number" in str(result["items"][0]["reason"])
     assert not corpus.manifest_path(corpus_root).exists()
 
@@ -454,6 +457,7 @@ def test_b1_7_reconcile_bounds_size_and_refuses_unverified_rea_intake(
     )
     res_mixed = corpus.reconcile_inventory(tmp_path / "corpus-mixed", mixed_inv, apply=True)
     assert res_mixed["added"] == 0
+    assert res_mixed["applied"] is False
     assert res_mixed["counts"]["invalid_report"] == 1
     assert res_mixed["counts"]["missing_record"] == 1
     assert not corpus.manifest_path(tmp_path / "corpus-mixed").exists()
