@@ -16,6 +16,17 @@ from fxapk.dynamic import capture, probe_coverage
 from fxapk.dynamic.merge import merge_capture_quality
 
 
+def _run_node_program(node: str, program: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [node, "-"],
+        input=program,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
 def _probe_state(*, frida_requested: bool = True) -> dict[str, Any]:
     return probe_coverage.new_probe_state(
         package="com.example.synthetic",
@@ -321,13 +332,7 @@ partial.coverage.perform('okhttp', function () {{
 }});
 assert(partial.messages.some(message => message.status === 'partial'));
 """
-    result = subprocess.run(
-        [node, "-e", program],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    result = _run_node_program(node, program)
     assert result.returncode == 0, result.stderr
 
 
@@ -395,11 +400,5 @@ assert(!coverage.some(message =>
 ));
 assert.equal(coverage.filter(message => message.status === 'api_unavailable').length > 0, true);
 """
-    result = subprocess.run(
-        [node, "-e", program],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
+    result = _run_node_program(node, program)
     assert result.returncode == 0, result.stderr
