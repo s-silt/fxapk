@@ -1323,3 +1323,35 @@ def test_digest_redacts_telegram_bot_token_while_preserving_local_report() -> No
 
     raw = build_digest(report, redact=False)
     assert raw["leads"][0]["value"] == tok
+
+
+def test_a16_digest_redact_preserves_distinct_keys_after_path_scrub() -> None:
+    """A16 回归：不同原键经脱敏收敛到同一占位时，dict 条目不得互相覆盖（计数与合计须保留）。"""
+    report = {
+        "meta": {
+            "package_name": "com.example.synthetic",
+            "online": False,
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "source_summary": {
+                    r"C:\Users\alice\work\a.apk": {"total": 2, "admitted": 2},
+                    r"C:\Users\bob\work\b.apk": {"total": 3, "admitted": 3},
+                    "pcap": {"total": 1, "admitted": 1},
+                },
+                "checks": [],
+                "gaps": [],
+            },
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+        "analyzer_status": [],
+    }
+    redacted = build_digest(report, redact=True)
+    summary = redacted["closure"]["source_summary"]
+    assert len(summary) == 3
+    assert "alice" not in json.dumps(redacted, ensure_ascii=False)
+    assert "bob" not in json.dumps(redacted, ensure_ascii=False)
+    assert sum(v["total"] for v in summary.values()) == 6
+    assert summary["pcap"] == {"total": 1, "admitted": 1}
