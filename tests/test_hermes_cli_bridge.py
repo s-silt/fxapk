@@ -546,24 +546,38 @@ def test_cli_hermes_allows_online_and_gates_explicit_dynamic(
     assert seen_cfgs[-1].hermes == "auto"
 
     # --dynamic + --hermes required is accepted by CLI and enforces the required status gate (exit 4).
-    res_dynamic_required = runner.invoke(
-        cli.app,
-        [
-            "analyze",
-            str(apk),
-            "--offline",
-            "--dynamic",
-            "--no-companion",
-            "--fmt",
-            "json",
-            "--hermes",
-            "required",
-            "--out",
-            str(tmp_path / "out3"),
-        ],
-    )
+    with monkeypatch.context() as failed_hermes:
+        failed_hermes.setattr(
+            hermes_bridge,
+            "run_offline_hermes_analysis",
+            lambda *args, **kwargs: hermes_bridge._base_receipt(
+                status="failed",
+                reason="unsupported_version",
+                coverage_gaps=["unsupported_version"],
+            ),
+        )
+        res_dynamic_required = runner.invoke(
+            cli.app,
+            [
+                "analyze",
+                str(apk),
+                "--offline",
+                "--dynamic",
+                "--no-companion",
+                "--fmt",
+                "json",
+                "--hermes",
+                "required",
+                "--out",
+                str(tmp_path / "out3"),
+            ],
+        )
     assert res_dynamic_required.exit_code == 4
     assert seen_cfgs[-1].hermes == "required"
+    kept_reports = sorted((tmp_path / "out3").glob("*.json"))
+    assert kept_reports
+    kept_meta = json.loads(kept_reports[0].read_text(encoding="utf-8"))["meta"]
+    assert kept_meta["hermes_analysis"]["status"] == "failed"
 
     # Implicit default --hermes with --dynamic preserves hermes="auto".
     res_dynamic_default = runner.invoke(
@@ -582,6 +596,65 @@ def test_cli_hermes_allows_online_and_gates_explicit_dynamic(
     )
     assert res_dynamic_default.exit_code == 0, res_dynamic_default.output
     assert seen_cfgs[-1].hermes == "auto"
+
+
+@_REQUIRES_INSTALLED_HERMES
+def test_cli_hermes_required_with_dynamic_passes_when_plugin_analysis_ok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apk = _make_zip(tmp_path / "sample.apk", [("assets/index.hbc", V89, None)])
+    apk_sha256 = _sha256(apk)
+
+    class _FakeCtx:
+        package_name = "com.example.synthetic"
+        sample_sha256 = apk_sha256
+        main_dex_report: dict[str, Any] = {}
+        extra_dex_report = None
+
+    seen_cfgs: list[AnalysisConfig] = []
+    from fxapk.core import pipeline
+
+    monkeypatch.setattr(cli, "load_apk", lambda *args, **kwargs: _FakeCtx())
+    monkeypatch.setattr(cli.device, "has_device", lambda: False)
+    monkeypatch.setattr(cli, "_adb_owned_at_start", lambda: None)
+    monkeypatch.setattr(
+        pipeline,
+        "run",
+        lambda ctx, cfg: (
+            seen_cfgs.append(cfg)
+            or Report(
+                package_name=ctx.package_name,
+                meta={"stage_status": [{"name": "hermes", "status": "ran"}]},
+                leads=[],
+                endpoints=[],
+                findings=[],
+                analyzer_status=[],
+            )
+        ),
+    )
+
+    res = runner.invoke(
+        cli.app,
+        [
+            "analyze",
+            str(apk),
+            "--offline",
+            "--dynamic",
+            "--no-companion",
+            "--fmt",
+            "json",
+            "--hermes",
+            "required",
+            "--out",
+            str(tmp_path / "out_ok"),
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen_cfgs[-1].hermes == "required"
+    reports = sorted((tmp_path / "out_ok").glob("*.json"))
+    assert reports
+    meta = json.loads(reports[0].read_text(encoding="utf-8"))["meta"]
+    assert meta["hermes_analysis"]["status"] == "ok"
 
 
 def test_cli_hermes_required_exits_4_and_retains_report(
