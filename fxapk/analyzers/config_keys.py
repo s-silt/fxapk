@@ -944,15 +944,21 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         if self._match_pattern(clean_key, patterns) is not None:
             return True
         upper = clean_key.upper()
-        # 默认 strings.xml 此前整份保留：其中的真凭据须在样板过滤前保留（如 startup_api_token 虽含 startup
-        # 子串仍应触发 HIGH 凭据告警）。resources.arsc 与 values-xx/strings.xml 沿用原有顺序，样板键名
-        # 不走凭据判定，避免把键名含 KEY/TOKEN 的 UI 文案报成硬编码凭据。
-        if (
-            (secret_before_boilerplate or self._advice_for(clean_key, None) != _ADVICE_SKIP)
-            and any(tok in upper for tok in _SECRET_TOKENS)
-            and is_real_secret(clean_key, clean_val, secret_rules)
+        # 真凭据须在样板过滤前保留（如 startup_api_token 虽含 startup 子串仍应触发 HIGH 凭据告警）。
+        # 默认 strings.xml 此前整份保留，其中的真凭据一律保留；resources.arsc 与 values-xx/strings.xml 里
+        # 样板键名下只保留单个标识符形态的取值，带空白或中文的界面文案不报成硬编码凭据。
+        if any(tok in upper for tok in _SECRET_TOKENS) and is_real_secret(
+            clean_key, clean_val, secret_rules
         ):
-            return True
+            if (
+                secret_before_boilerplate
+                or self._advice_for(clean_key, None) != _ADVICE_SKIP
+                or not (
+                    any(ch.isspace() for ch in clean_val)
+                    or any("\u4e00" <= ch <= "\u9fff" for ch in clean_val)
+                )
+            ):
+                return True
         low_key = clean_key.lower()
         low_val = clean_val.lower()
         # 预签名云存储 URL 与样本编译路径属明确资源归属锚点，在样板过滤前保留。

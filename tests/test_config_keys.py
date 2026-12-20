@@ -1131,20 +1131,24 @@ def test_default_strings_xml_filters_ui_noise_and_keeps_config_keys() -> None:
 
 
 def test_boilerplate_named_ui_text_in_arsc_and_locale_strings_is_not_reported_as_secret() -> None:
-    """resources.arsc 与 values-xx/strings.xml 里样板键名下的 UI 文案不因键名含凭据词被报成硬编码凭据；非样板键名的真凭据照常保留。"""
+    """resources.arsc 与 values-xx/strings.xml 里样板键名下的 UI 文案不因键名含凭据词被报成硬编码凭据；单个标识符形态的真凭据（含样板键名）照常保留。"""
     from tests.test_arsc_strings import _build_arsc, _build_type_chunk
 
     raw_arsc = _build_arsc(
         global_strings=[
             "如果 %1$s 的屏幕上的表情符号相同，则此通话是 100% 安全的。",
             "s3cr3t-v4lu3-synth-987654",
+            "s3cr3t-st4rtup-t0k3n-9911",
         ],
-        key_strings=["CallEmojiKeyTooltip", "API_SECRET_TOKEN"],
-        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0), (1, 0x03, 1, 1)])],
+        key_strings=["CallEmojiKeyTooltip", "API_SECRET_TOKEN", "startup_api_token"],
+        type_chunks=[
+            _build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0), (1, 0x03, 1, 1), (2, 0x03, 2, 2)])
+        ],
     )
     zh_strings = (
         "<resources>"
         '<string name="startup_token_tip">Token 将在 30 秒后刷新</string>'
+        '<string name="emoji_api_key">k3y-synth-emoji-55667788</string>'
         '<string name="UMENG_APPKEY">SYNTH_UMENG_LOCALE_7777</string>'
         "</resources>"
     )
@@ -1165,3 +1169,7 @@ def test_boilerplate_named_ui_text_in_arsc_and_locale_strings_is_not_reported_as
     assert "API_SECRET_TOKEN=s3cr3t-v4lu3-synth-987654" in leads
     assert any(f.category == "secret" and "API_SECRET_TOKEN" in f.title for f in result.findings)
     assert "UMENG_APPKEY=SYNTH_UMENG_LOCALE_7777" in leads
+    assert "startup_api_token=s3cr3t-st4rtup-t0k3n-9911" in leads
+    assert "emoji_api_key=k3y-synth-emoji-55667788" in leads
+    assert any(f.category == "secret" and "startup_api_token" in f.title for f in result.findings)
+    assert any(f.category == "secret" and "emoji_api_key" in f.title for f in result.findings)
