@@ -49,6 +49,7 @@ __all__ = [
     "read_member_bounded",
     "scan_text_resources",
     "collect_text_resource_corpus",
+    "PREFIX_READ_HARD_CAP_BYTES",
     "iter_bounded_so_bytes",
     "match_signature_features",
     "EndpointCollector",
@@ -80,6 +81,11 @@ __all__ = [
     "is_single_structured_url_candidate",
     "record_evidence_source",
 ]
+
+#: 前缀扫描型文本读取的单成员解压硬顶：声明或实际解压超过此值的成员整件跳过（记 oversize_skipped）；
+#: 不超过时有界读入后只扫描调用方要求的前缀字节（恢复 v2.8.0 的大文件前缀可见）。
+#: 调用方自己的 max_bytes 大于该值时，以调用方上限为准（不会比调用方要求的读得更少）。
+PREFIX_READ_HARD_CAP_BYTES = 64 * 1024 * 1024
 
 HBC_MAGICS: tuple[bytes, bytes] = (
     (0x1F1903C103BC1FC6).to_bytes(8, "little"),
@@ -1053,7 +1059,13 @@ def collect_text_resource_corpus(
     max_total_bytes: int = 64 * 1024 * 1024,
     stats: dict[str, int] | None = None,
 ) -> list[tuple[str, str, str]]:
-    """有界读取文本资源并构造 ``[("resource", path, text), ...]`` 语料。绝不抛。"""
+    """有界读取文本资源并构造 ``[("resource", path, text), ...]`` 语料。绝不抛。
+
+    声明或实际解压超过 ``PREFIX_READ_HARD_CAP_BYTES`` 的成员整件跳过；其余成员有界读入后
+    只解码前 ``max_bytes`` 字节（前缀），被截断的文件计入 ``content_truncated``。
+    调用方 ``max_bytes`` 大于硬顶时，以调用方上限为准（不会比调用方要求的读得更少）。
+    累计预算剩余不足 ``max_bytes`` 时，本成员只解码剩余预算以内的前缀，并记 ``budget_exhausted``。
+    """
     corpus: list[tuple[str, str, str]] = []
     ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
     ios_incomplete_plists = ios_incomplete_plist_members(ctx)
@@ -1062,6 +1074,7 @@ def collect_text_resource_corpus(
     files_truncated = 0
     read_failed = 0
     oversize = 0
+    content_truncated = 0
     budget_hit = False
     for path in file_paths:
         if path in ios_hermes or path in ios_parsed_plists:
@@ -1078,26 +1091,35 @@ def collect_text_resource_corpus(
             budget_hit = True
             logger.warning("[%s] 文本资源语料扫描达总预算 %d，停止", analyzer_name, max_total_bytes)
             break
+        # 本成员可解码与计费的上限：单成员前缀上限与剩余累计预算取小。
+        effective_max = min(max_bytes, max_total_bytes - total_bytes)
         raw, gap, consumed = read_member_bounded(
-            ctx, analyzer_name, path, max_bytes=max_bytes
+            ctx,
+            analyzer_name,
+            path,
+            max_bytes=max_bytes if max_bytes <= 0 else max(max_bytes, PREFIX_READ_HARD_CAP_BYTES),
         )
         if gap == "oversize_skipped":
             oversize += 1
-            total_bytes += consumed
+            total_bytes += max(0, min(consumed, effective_max))
             continue
         if gap == "budget_exhausted":
             budget_hit = True
             break
         if gap == "read_failed":
             read_failed += 1
-            total_bytes += consumed
+            total_bytes += max(0, min(consumed, effective_max))
             continue
         if not raw or bytes(raw[:8]) in HBC_MAGICS:
             continue
         scanned += 1
-        total_bytes += len(raw)
+        if len(raw) > effective_max:
+            content_truncated += 1
+            if effective_max < max_bytes:
+                budget_hit = True
+        total_bytes += min(len(raw), effective_max)
         try:
-            decoded = decode_text_resource_bytes(raw, max_bytes=max_bytes)
+            decoded = decode_text_resource_bytes(raw, max_bytes=effective_max)
         except Exception:
             read_failed += 1
             logger.exception("[%s] 解码资源失败，跳过：%s", analyzer_name, path)
@@ -1109,6 +1131,15 @@ def collect_text_resource_corpus(
         corpus.append(("resource", path, decoded))
     if files_truncated:
         logger.warning("[%s] 文本资源数超过上限 %d，截断 %d 个文件", analyzer_name, max_files, files_truncated)
+    if content_truncated or oversize:
+        logger.warning(
+            "[%s] 文本资源仅扫描前 %d 字节的文件 %d 个，超单成员解压硬顶 %d 整件跳过 %d 个",
+            analyzer_name,
+            max_bytes,
+            content_truncated,
+            PREFIX_READ_HARD_CAP_BYTES,
+            oversize,
+        )
     if stats is not None:
         if files_truncated:
             stats["files_truncated"] = files_truncated
@@ -1116,6 +1147,8 @@ def collect_text_resource_corpus(
             stats["read_failed"] = read_failed
         if oversize:
             stats["oversize_skipped"] = oversize
+        if content_truncated:
+            stats["content_truncated"] = content_truncated
         if budget_hit:
             stats["budget_exhausted"] = 1
     return corpus

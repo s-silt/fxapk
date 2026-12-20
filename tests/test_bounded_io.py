@@ -150,3 +150,247 @@ def test_read_member_bounded_zero_cost_on_exception_and_missing_optional_path() 
     assert yielded == [("lib/arm64-v8a/lib01_good.so", b"GOOD_PAYLOAD_BYTES")]
     assert so_stats == {"read_failed": 1}
     assert "budget_exhausted" not in so_stats
+
+def _prefix_bulk(head: bytes, size: int) -> bytes:
+    pad = b"\n// padding line for synthetic bulk content 0123456789\n"
+    return (head + pad * ((size - len(head)) // len(pad) + 1))[:size]
+
+
+def test_collect_text_resource_corpus_keeps_prefix_of_oversize_member() -> None:
+    """A38：超 max_bytes 但未超硬顶的成员只扫前缀（不整件跳过），并记 content_truncated；经 read_file_bounded 且 cap 取 max(max_bytes, 硬顶)。"""
+    from fxapk.analyzers._common import PREFIX_READ_HARD_CAP_BYTES, collect_text_resource_corpus
+    from tests.conftest import FakeContext
+
+    marker = b"PREFIX-MARKER-ALPHA\n"
+    blob = _prefix_bulk(marker, 600 * 1024)
+    ctx = FakeContext(files={"assets/config.json": blob})
+    stats: dict[str, int] = {}
+    corpus = collect_text_resource_corpus(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        ctx.list_files(),
+        max_files=10,
+        max_bytes=512 * 1024,
+        is_text=lambda p: p.endswith(".json"),
+        stats=stats,
+    )
+    assert len(corpus) == 1
+    _kind, path, text = corpus[0]
+    assert path == "assets/config.json"
+    assert text.startswith("PREFIX-MARKER-ALPHA")
+    assert len(text) == 512 * 1024
+    assert stats == {"content_truncated": 1}
+
+    bounded_calls: list[tuple[str, int]] = []
+
+    class _BoundedCtx(FakeContext):
+        def read_file_bounded(self, path: str, max_bytes: int):  # type: ignore[no-untyped-def]
+            bounded_calls.append((path, max_bytes))
+            data = super().read_file(path)
+            if data is not None and len(data) > max_bytes:
+                return None, "actual_over_cap"
+            return data, None
+
+        def read_file(self, path: str):  # type: ignore[override]
+            raise AssertionError("read_file must not be used when read_file_bounded exists")
+
+    bctx = _BoundedCtx(files={"assets/config.json": blob})
+    corpus = collect_text_resource_corpus(
+        bctx,  # type: ignore[arg-type]
+        "probe",
+        ["assets/config.json"],
+        max_files=10,
+        max_bytes=512 * 1024,
+        is_text=lambda p: True,
+    )
+    assert len(corpus) == 1
+    assert bounded_calls == [("assets/config.json", max(512 * 1024, PREFIX_READ_HARD_CAP_BYTES))]
+
+
+def test_collect_text_resource_corpus_skips_member_over_hard_cap(monkeypatch) -> None:
+    """A38：声明大小超过解压硬顶的成员整件跳过并记 oversize_skipped。"""
+    from fxapk.analyzers import _common
+    from tests.conftest import FakeContext
+
+    monkeypatch.setattr(_common, "PREFIX_READ_HARD_CAP_BYTES", 1024)
+    ctx = FakeContext(files={"assets/big.json": b"a" * 2048})
+    stats: dict[str, int] = {}
+    corpus = _common.collect_text_resource_corpus(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        ctx.list_files(),
+        max_files=10,
+        max_bytes=256,
+        is_text=lambda p: True,
+        stats=stats,
+    )
+    assert corpus == []
+    assert stats == {"oversize_skipped": 1}
+
+
+def test_collect_text_resource_corpus_truncated_utf16_prefix_still_decodes() -> None:
+    """A38：UTF-16LE BOM 文本超 max_bytes 时前缀截断后仍能解码并以原文开头。"""
+    from fxapk.analyzers._common import collect_text_resource_corpus
+    from tests.conftest import FakeContext
+
+    original = "HEAD-MARKER-BETA " + "x" * 400
+    raw = b"\xff\xfe" + original.encode("utf-16-le")
+    ctx = FakeContext(files={"assets/u16.txt": raw})
+    stats: dict[str, int] = {}
+    corpus = collect_text_resource_corpus(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        ctx.list_files(),
+        max_files=10,
+        max_bytes=128,
+        is_text=lambda p: True,
+        stats=stats,
+    )
+    assert len(corpus) == 1
+    assert corpus[0][2].startswith("HEAD-MARKER-BETA")
+    assert stats == {"content_truncated": 1}
+
+
+def test_contacts_and_payment_see_prefix_of_large_text_resource() -> None:
+    """A38：600 KiB（超 512 KiB 前缀上限）文本资源开头的联系方式/支付标记仍须命中。"""
+    from fxapk.analyzers.contacts import ContactsAnalyzer
+    from fxapk.analyzers.payment import PaymentAnalyzer
+    from tests.conftest import FakeContext
+
+    head = (
+        b'{"support":"https://t.me/synthetic_support_channel","tg":"@synthetic_support_channel",'  # leak-scan: allow Telegram 链接提取夹具，频道名为合成值
+        b'"qq":"QQ:123456789","wallet":"TXYZsyntheticPlaceholder","pay":"alipay.trade.app.pay usdt trc20"}\n'  # leak-scan: allow QQ 提取夹具，号码为合成值
+    )
+    ctx = FakeContext(files={"assets/config.json": _prefix_bulk(head, 600 * 1024)})
+    assert ContactsAnalyzer().analyze(ctx).meta["contacts"] == {"qq": 1, "telegram": 1}
+    assert PaymentAnalyzer().analyze(ctx).meta["payment_keywords"] == ["USDT / 虚拟货币 (crypto)"]
+
+class _OverCapFirstContext:
+    """第一个成员声明很小、实际解压超限（read_file_bounded 返回 actual_over_cap），其余正常。"""
+
+    platform = "android"
+
+    def __init__(self, over_cap_path: str, files: dict[str, bytes]) -> None:
+        self._over_cap_path = over_cap_path
+        self._files = {over_cap_path: b"x", **files}
+
+    def list_files(self) -> list[str]:
+        return list(self._files)
+
+    def declared_size(self, path: str) -> int | None:
+        return len(self._files[path]) if path in self._files else None
+
+    def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+        if path == self._over_cap_path:
+            return None, "actual_over_cap"
+        return self._files[path], None
+
+
+@pytest.mark.parametrize("max_total_bytes", [64 * 1024 * 1024, 2 * 512 * 1024])
+def test_collect_text_resource_corpus_over_cap_member_does_not_starve_later_members(
+    max_total_bytes: int,
+) -> None:
+    """A38：伪造小声明的超限成员只扣 max_bytes（而非读取硬顶），不得耗尽累计预算饿死后续成员。"""
+    from fxapk.analyzers._common import collect_text_resource_corpus
+
+    ctx = _OverCapFirstContext("assets/bomb.json", {"assets/ok.json": b'{"status":"ready"}'})
+    stats: dict[str, int] = {}
+    corpus = collect_text_resource_corpus(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        ctx.list_files(),
+        max_files=10,
+        max_bytes=512 * 1024,
+        is_text=lambda p: True,
+        max_total_bytes=max_total_bytes,
+        stats=stats,
+    )
+    assert [(path, text) for _kind, path, text in corpus] == [("assets/ok.json", '{"status":"ready"}')]
+    assert stats == {"oversize_skipped": 1}
+
+
+@pytest.mark.parametrize("max_bytes", [0, -1])
+def test_collect_text_resource_corpus_non_positive_max_bytes_reads_nothing(max_bytes: int) -> None:
+    """A38：max_bytes<=0 不抬到硬顶，沿用既有规则整件记 oversize_skipped 且不以正数上限读取。"""
+    from fxapk.analyzers._common import collect_text_resource_corpus
+    from tests.conftest import FakeContext
+
+    bounded_calls: list[tuple[str, int]] = []
+
+    class _Ctx(FakeContext):
+        def read_file_bounded(self, path: str, cap: int):  # type: ignore[no-untyped-def]
+            bounded_calls.append((path, cap))
+            return self._files[path], None
+
+    ctx = _Ctx(files={"assets/a.json": b'{"k":1}'})
+    stats: dict[str, int] = {}
+    corpus = collect_text_resource_corpus(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        ctx.list_files(),
+        max_files=10,
+        max_bytes=max_bytes,
+        is_text=lambda p: True,
+        stats=stats,
+    )
+    assert corpus == []
+    assert stats == {"oversize_skipped": 1}
+    assert all(cap <= 0 for _path, cap in bounded_calls)
+
+def _budget_prefix_files(b_size: int) -> dict[str, bytes]:
+    head, tail = b"MARK-HEAD", b"MARK-TAIL"
+    body = bytearray(b"-" * b_size)
+    body[: len(head)] = head
+    if b_size > 160:
+        body[150 : 150 + len(tail)] = tail
+    return {"assets/a.txt": b"a" * 500, "assets/b.txt": bytes(body), "assets/c.txt": b"MARK-C"}
+
+
+def test_collect_text_resource_corpus_prefix_respects_remaining_total_budget() -> None:
+    """A38：剩余累计预算不足 max_bytes 时，本成员只解码剩余预算以内的前缀并记 budget_exhausted。"""
+    from fxapk.analyzers._common import collect_text_resource_corpus
+    from tests.conftest import FakeContext
+
+    read_paths: list[str] = []
+
+    class _RecordingCtx(FakeContext):
+        def read_file_bounded(self, path: str, cap: int):  # type: ignore[no-untyped-def]
+            read_paths.append(path)
+            return self._files[path], None
+
+    for b_size in (2000, 400):
+        read_paths.clear()
+        ctx = _RecordingCtx(files=_budget_prefix_files(b_size))
+        stats: dict[str, int] = {}
+        corpus = collect_text_resource_corpus(
+            ctx,  # type: ignore[arg-type]
+            "probe",
+            ctx.list_files(),
+            max_files=10,
+            max_bytes=512,
+            is_text=lambda p: True,
+            max_total_bytes=600,
+            stats=stats,
+        )
+        assert [path for _kind, path, _text in corpus] == ["assets/a.txt", "assets/b.txt"]
+        b_text = corpus[1][2]
+        assert len(b_text) == 100
+        assert "MARK-HEAD" in b_text and "MARK-TAIL" not in b_text
+        assert stats == {"content_truncated": 1, "budget_exhausted": 1}
+        assert "assets/c.txt" not in read_paths
+
+    ctx = FakeContext(files=_budget_prefix_files(2000))
+    stats = {}
+    corpus = collect_text_resource_corpus(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        ctx.list_files(),
+        max_files=10,
+        max_bytes=512,
+        is_text=lambda p: True,
+        max_total_bytes=64 * 1024 * 1024,
+        stats=stats,
+    )
+    assert [path for _kind, path, _text in corpus] == ["assets/a.txt", "assets/b.txt", "assets/c.txt"]
+    assert len(corpus[1][2]) == 512 and "MARK-TAIL" in corpus[1][2]
+    assert stats == {"content_truncated": 1}

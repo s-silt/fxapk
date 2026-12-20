@@ -424,13 +424,14 @@ def test_pr1_r6_polish_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
         file_list=["bad1.ps1", "good.ps1"], native_libs=[], certificates=[],
         files={"bad1.ps1": b"\xff\xfeA", "good.ps1": b"hello"}, dex_available=False,
     )
-    orig_read = ctx_bom.read_file
+    # 监视有界读取入口 read_file_bounded（A38 后共享读取不再经 read_file）。
+    orig_bounded = ctx_bom.read_file_bounded
 
-    def _spy(p: str) -> bytes | None:
+    def _spy_bounded(p: str, max_bytes: int) -> tuple[bytes | None, str | None]:
         reads.append(p)
-        return orig_read(p)
+        return orig_bounded(p, max_bytes)
 
-    monkeypatch.setattr(ctx_bom, "read_file", _spy)
+    monkeypatch.setattr(ctx_bom, "read_file_bounded", _spy_bounded)
     corpus = _common.collect_text_resource_corpus(
         ctx_bom, "test", ["bad1.ps1", "good.ps1"], max_files=1, max_bytes=1024, is_text=lambda _p: True
     )
