@@ -126,6 +126,7 @@ _NATIVE_COVERAGE_ANALYZERS: list[str] = [
     "dns_bypass",
     "native_config_channel",
     "native_obfuscation",
+    "native_struct",
 ]
 _RESOURCE_COVERAGE_ANALYZERS: list[str] = [
     "admin_panel",
@@ -137,14 +138,18 @@ _RESOURCE_COVERAGE_ANALYZERS: list[str] = [
     "crypto_recipe",
     "fourth_party_payment",
     "js_bundle",
+    "json_endpoints",
     "remote_config",
+    "rtc_screen_share",
     "self_hosted_im",
     "sms_forwarding",
     "uniapp",
     "wallet_secret",
+    "web_har",
     "web_inline_config",
     "web_redirect_chain",
     "web_request_recipe",
+    "web_sideload_surface",
     "webview_jsbridge",
 ]
 _NATIVE_COVERAGE_PREFIXES: tuple[str, ...] = tuple(f"{a}_" for a in _NATIVE_COVERAGE_ANALYZERS)
@@ -1211,6 +1216,7 @@ def _resource_read_failed_rule(meta: dict) -> dict | None:
 
 def _resource_coverage_gap_rule(meta: dict) -> dict | None:
     # ★正向白名单匹配资源分析器覆盖缺口，严防非资源源覆盖度键跨源污染 resource 可见性。
+    # 白名单必须覆盖全部已声明的覆盖度协议键族（见测试），漏一个族等于把它的缺口静默丢掉。
     gaps = {k: v for k, v in collect_coverage(meta).items() if k.startswith(_RESOURCE_COVERAGE_PREFIXES)}
     if not gaps:
         return None

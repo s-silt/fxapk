@@ -1544,8 +1544,11 @@ def _sample_so(data: bytes, window: int) -> bytes:
 sample_so_bytes = _sample_so
 
 
-def _discard(fp: "object", n: int) -> int:
-    """从 forward-only 流丢弃至多 n 字节，返回实际读穿的解压字节数。"""
+def _discard(fp: "object", n: int, tally: list[int] | None = None) -> int:
+    """从 forward-only 流丢弃至多 n 字节，返回实际读穿的解压字节数。
+
+    传入 ``tally`` 时逐块累计到 ``tally[0]``：中途抛异常，已读穿的字节也不会从调用方的计量里丢失。
+    """
     remaining = max(0, n)
     consumed = 0
     while remaining > 0:
@@ -1553,6 +1556,8 @@ def _discard(fp: "object", n: int) -> int:
         if not chunk:
             break
         consumed += len(chunk)
+        if tally is not None:
+            tally[0] += len(chunk)
         remaining -= len(chunk)
     return consumed
 
@@ -1614,10 +1619,20 @@ def _read_so_windows_bounded(
                 head = fp.read(window)
                 consumed += len(head)
                 mid_start = size // 2
-                consumed += _discard(fp, mid_start - len(head))
+                skipped = [0]
+                try:
+                    _discard(fp, mid_start - len(head), skipped)
+                finally:
+                    # 丢弃途中抛异常时，已读穿的字节同样计入（逐块累计，不随异常丢失）。
+                    consumed += skipped[0]
                 mid = fp.read(window)
                 consumed += len(mid)
-                consumed += _discard(fp, (size - window) - (mid_start + len(mid)))
+                skipped = [0]
+                try:
+                    _discard(fp, (size - window) - (mid_start + len(mid)), skipped)
+                finally:
+                    # 丢弃途中抛异常时，已读穿的字节同样计入（逐块累计，不随异常丢失）。
+                    consumed += skipped[0]
                 tail = fp.read(window)
                 consumed += len(tail)
                 probe = fp.read(1)

@@ -1385,3 +1385,66 @@ def test_b3_1_source_scoped_coverage_gaps_route_to_dex_native_and_resource() -> 
     assert "config_chain_complete" in vis_rc["blocked_claims"]
     rc_gaps = gap_production.build_visibility_gaps(vis_rc, question_id=qid, producer=prod)
     assert any("claim.config_chain_complete" in g.reason_codes for g in rc_gaps)
+
+
+@pytest.mark.parametrize("key", [
+    "json_endpoints_files_truncated",
+    "json_endpoints_budget_exhausted",
+    "json_endpoints_read_failed",
+    "rtc_screen_share_budget_exhausted",
+    "rtc_screen_share_read_failed",
+    "web_har_read_failed",
+    "web_har_files_truncated",
+    "web_har_content_truncated",
+    "web_har_items_truncated",
+    "web_har_list_failed",
+    "web_sideload_surface_read_failed",
+    "web_sideload_surface_files_truncated",
+    "web_sideload_surface_content_truncated",
+    "web_sideload_surface_list_failed",
+])
+def test_restored_coverage_families_downgrade_their_visibility_source(key: str) -> None:
+    """A38：json_endpoints / rtc_screen_share / web_har / web_sideload_surface 的覆盖缺口须让资源维度降为 partial。"""
+    assert V._resource_visibility({"resource_files_scanned": 5})[0] == V.VIS_COMPLETE
+    status, why = V._resource_visibility({"resource_files_scanned": 5, key: 1})
+    assert status == V.VIS_PARTIAL
+    assert any(key in reason for reason in why)
+
+
+def test_native_struct_coverage_gap_downgrades_native_not_resource() -> None:
+    """A38：native_struct_budget_exhausted 按来源分流到 native 维度，不让资源维度降级。"""
+    status, why = V._native_visibility(
+        {"native_files_scanned": 2, "native_obfuscation": [], "native_struct_budget_exhausted": True}
+    )
+    assert status == V.VIS_PARTIAL
+    assert any("native_struct_budget_exhausted" in reason for reason in why)
+    assert V._native_visibility({"native_files_scanned": 2, "native_obfuscation": []})[0] == V.VIS_COMPLETE
+    assert V._resource_visibility(
+        {"resource_files_scanned": 5, "native_struct_budget_exhausted": True}
+    )[0] == V.VIS_COMPLETE
+
+
+def test_every_declared_coverage_protocol_key_feeds_a_visibility_source() -> None:
+    """分析器声明的每个覆盖度协议键（``<族>_<后缀>``）都必须进入某一维可见性判据，不能被白名单漏掉。"""
+    from fxapk.core.coverage import COVERAGE_SUFFIXES
+    from fxapk.core.registry import discover_analyzers
+
+    suffixes = tuple(f"_{suffix}" for suffix in COVERAGE_SUFFIXES)
+    #: 由专用规则直接消费、不走族前缀白名单的键。
+    dedicated = {"resource_files_read_failed"}
+    declared = {
+        key
+        for analyzer in discover_analyzers()
+        for key in (getattr(analyzer, "meta_key_categories", None) or {})
+        if isinstance(key, str) and key.endswith(suffixes)
+    }
+    assert declared, "没有发现任何覆盖度协议键，本条失去意义"
+    unrouted = sorted(
+        key
+        for key in declared
+        if key not in dedicated
+        and key not in V._DEX_COVERAGE_KEYS
+        and not key.startswith(V._NATIVE_COVERAGE_PREFIXES)
+        and not key.startswith(V._RESOURCE_COVERAGE_PREFIXES)
+    )
+    assert unrouted == []

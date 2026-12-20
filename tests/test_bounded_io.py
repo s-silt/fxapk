@@ -394,3 +394,37 @@ def test_collect_text_resource_corpus_prefix_respects_remaining_total_budget() -
     assert [path for _kind, path, _text in corpus] == ["assets/a.txt", "assets/b.txt", "assets/c.txt"]
     assert len(corpus[1][2]) == 512 and "MARK-TAIL" in corpus[1][2]
     assert stats == {"content_truncated": 1}
+
+
+def test_so_window_stream_counts_bytes_read_before_a_mid_stream_failure(tmp_path) -> None:
+    """A38：三窗流式读取在首窗之后、中窗之前的丢弃阶段解压报错（压缩数据 40% 处起 70 KiB 被清零）时，已读穿的字节仍计入 consumed。"""
+    import random
+    import struct
+    import zipfile
+
+    from fxapk.analyzers import _common
+
+    entry = "lib/arm64-v8a/libbroken.so"
+    apk = tmp_path / "broken.apk"
+    with zipfile.ZipFile(apk, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(entry, random.Random(0).randbytes(1024 * 1024))
+    with zipfile.ZipFile(apk) as zf:
+        info = zf.getinfo(entry)
+    blob = bytearray(apk.read_bytes())
+    name_len, extra_len = struct.unpack_from("<HH", blob, info.header_offset + 26)
+    data_start = info.header_offset + 30 + name_len + extra_len
+    corrupt_start = data_start + info.compress_size * 40 // 100
+    corrupt_len = 70 * 1024
+    assert corrupt_start + corrupt_len <= data_start + info.compress_size
+    blob[corrupt_start : corrupt_start + corrupt_len] = bytes(corrupt_len)
+    apk.write_bytes(bytes(blob))
+
+    sample, gap, consumed = _common._read_so_windows_bounded(
+        str(apk),
+        entry,
+        4096,
+        max_lib_bytes=8 * 1024 * 1024,
+        remaining_budget=8 * 1024 * 1024,
+    )
+    assert (sample, gap) == (None, "fallback")
+    assert consumed >= 256 * 1024
