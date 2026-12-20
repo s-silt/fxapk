@@ -931,6 +931,8 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         patterns: list[_Pattern],
         secret_rules: SecretRules,
         protected_cloud_keys: frozenset[str],
+        *,
+        secret_before_boilerplate: bool = False,
     ) -> bool:
         """resources.arsc 与 res/values*/strings.xml 过滤器：仅保留前缀规则 / 受保护云键 / 有效归属锚点 / 真凭据。"""
         clean_key = key_name.strip()
@@ -942,9 +944,13 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
         if self._match_pattern(clean_key, patterns) is not None:
             return True
         upper = clean_key.upper()
-        # 真凭据须在样板过滤前保留（如 startup_api_token 虽含 startup 子串仍应触发 HIGH 凭据告警）。
-        if any(tok in upper for tok in _SECRET_TOKENS) and is_real_secret(
-            clean_key, clean_val, secret_rules
+        # 默认 strings.xml 此前整份保留：其中的真凭据须在样板过滤前保留（如 startup_api_token 虽含 startup
+        # 子串仍应触发 HIGH 凭据告警）。resources.arsc 与 values-xx/strings.xml 沿用原有顺序，样板键名
+        # 不走凭据判定，避免把键名含 KEY/TOKEN 的 UI 文案报成硬编码凭据。
+        if (
+            (secret_before_boilerplate or self._advice_for(clean_key, None) != _ADVICE_SKIP)
+            and any(tok in upper for tok in _SECRET_TOKENS)
+            and is_real_secret(clean_key, clean_val, secret_rules)
         ):
             return True
         low_key = clean_key.lower()
@@ -1091,7 +1097,12 @@ class ConfigKeysAnalyzer(BaseAnalyzer):
                     ck
                     for ck in extracted
                     if self._passes_resource_string_filter(
-                        ck.name, ck.value, patterns, secret_rules, protected_cloud_keys
+                        ck.name,
+                        ck.value,
+                        patterns,
+                        secret_rules,
+                        protected_cloud_keys,
+                        secret_before_boilerplate=matched_target == "res/values/strings.xml",
                     )
                 ]
             keys.extend(extracted)

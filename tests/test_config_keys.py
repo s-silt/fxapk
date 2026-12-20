@@ -1128,3 +1128,40 @@ def test_default_strings_xml_filters_ui_noise_and_keeps_config_keys() -> None:
     assert any(v.startswith("oss_signed_cfg=https://bucket.example.test/") for v in leads)
     assert any(f.category == "secret" and "startup_api_token" in f.title for f in result.findings)
     assert not any(v.startswith(("app_name=", "btn_confirm=", "app_id_hint=")) for v in leads)
+
+
+def test_boilerplate_named_ui_text_in_arsc_and_locale_strings_is_not_reported_as_secret() -> None:
+    """resources.arsc 与 values-xx/strings.xml 里样板键名下的 UI 文案不因键名含凭据词被报成硬编码凭据；非样板键名的真凭据照常保留。"""
+    from tests.test_arsc_strings import _build_arsc, _build_type_chunk
+
+    raw_arsc = _build_arsc(
+        global_strings=[
+            "如果 %1$s 的屏幕上的表情符号相同，则此通话是 100% 安全的。",
+            "s3cr3t-v4lu3-synth-987654",
+        ],
+        key_strings=["CallEmojiKeyTooltip", "API_SECRET_TOKEN"],
+        type_chunks=[_build_type_chunk(type_id=1, entries=[(0, 0x03, 0, 0), (1, 0x03, 1, 1)])],
+    )
+    zh_strings = (
+        "<resources>"
+        '<string name="startup_token_tip">Token 将在 30 秒后刷新</string>'
+        '<string name="UMENG_APPKEY">SYNTH_UMENG_LOCALE_7777</string>'
+        "</resources>"
+    )
+    ctx = FakeContext(
+        package_name="com.example.synthetic",
+        files={
+            "resources.arsc": raw_arsc,
+            "res/values-zh-rCN/strings.xml": zh_strings.encode("utf-8"),
+        },
+    )
+    result = _analyzer().analyze(ctx)
+    leads = _leads_by_value(result)
+    assert not any(v.startswith("CallEmojiKeyTooltip=") for v in leads)
+    assert not any(v.startswith("startup_token_tip=") for v in leads)
+    assert not any(
+        "CallEmojiKeyTooltip" in f.title or "startup_token_tip" in f.title for f in result.findings
+    )
+    assert "API_SECRET_TOKEN=s3cr3t-v4lu3-synth-987654" in leads
+    assert any(f.category == "secret" and "API_SECRET_TOKEN" in f.title for f in result.findings)
+    assert "UMENG_APPKEY=SYNTH_UMENG_LOCALE_7777" in leads
