@@ -59,17 +59,26 @@ _LDFLAGS_X_RE = re.compile(
 _RECORD_TAG_PREFIXES: tuple[str, ...] = ("go\t", "path\t", "mod\t", "dep\t", "=>\t", "build\t")
 
 
-def _iter_ldflags_x_spans(setting: str):
-    """产出 ``(var, value, val_start, val_end)``；先匹配外层引号再按首个 ``=`` 切分。"""
+def _iter_ldflags_x_spans(setting: str, protected: tuple[tuple[int, int], ...] = ()):
+    """产出 ``(var, value, val_start, val_end)``；先匹配外层引号再按首个不在私钥区间内的 ``=`` 切分。
+
+    起点落在 ``protected``（私钥区间）内的匹配属于密钥材料，不作为注入产出。
+    """
     for m in _LDFLAGS_X_RE.finditer(setting):
+        if any(ps <= m.start() < pe for ps, pe in protected):
+            continue
         outer_idx = 1 if m.group(1) is not None else (2 if m.group(2) is not None else None)
         if outer_idx is not None:
             outer = m.group(outer_idx)
-            var, sep, value = outer.partition("=")
-            stripped_var = var.strip()
-            if sep == "=" and stripped_var:
-                val_start = m.start(outer_idx) + len(var) + 1
-                yield stripped_var, value, val_start, m.end(outer_idx)
+            base = m.start(outer_idx)
+            # 按首个不在私钥区间内的 "=" 切分：区间内的 "="（如 base64 填充）属于密钥材料，不是分隔符。
+            eq = outer.find("=")
+            while eq >= 0 and any(ps <= base + eq < pe for ps, pe in protected):
+                eq = outer.find("=", eq + 1)
+            if eq >= 0:
+                stripped_var = outer[:eq].strip()
+                if stripped_var:
+                    yield stripped_var, outer[eq + 1 :], base + eq + 1, m.end(outer_idx)
             continue
         var = m.group(3)
         for val_idx in (4, 5, 6):
@@ -105,7 +114,10 @@ _PEM_PRIVATE_TRUNC_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^'\"]
 
 
 def _find_pem_spans(text: str) -> list[tuple[int, int, str]]:
-    """在原文上先识别完整 PEM 私钥块区间，再补收不重叠的未闭合残块区间。"""
+    """在原文上先识别完整 PEM 私钥块区间，再补收不重叠的未闭合残块区间。
+
+    未闭合残块到其后首个引号为止（私钥材料不含引号），没有引号则到文本结束。
+    """
     if "PRIVATE KEY" not in text:
         return []
     spans: list[tuple[int, int, str]] = [
@@ -138,14 +150,49 @@ def _redact_pem_blocks(text: str) -> str:
     return cleaned
 
 
+#: PEM 私钥块的首尾标记与引号（按出现顺序判定记录内的私钥块是否已结束）。
+_PEM_PRIVATE_BOUNDARY_RE = re.compile(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----|['\"]")
+
+
+def _pem_block_open_after(chunk: str, is_open: bool) -> bool:
+    """顺序扫描 ``chunk``，返回扫描结束时是否仍处于未结束的私钥块内。
+
+    口径与 :func:`_find_pem_spans` 一致：私钥块自 BEGIN 标记起，到 END 标记或其后首个引号为止。
+    """
+    if not is_open and "PRIVATE KEY" not in chunk:
+        return False
+    for m in _PEM_PRIVATE_BOUNDARY_RE.finditer(chunk):
+        is_open = m.group(1) == "BEGIN"
+    return is_open
+
+
 def _split_modinfo_records(text: str) -> list[str]:
-    """按 Go buildinfo 记录前缀切分；保留续行原始行结束符（如 CRLF），仅剥离记录末尾换行。"""
+    """按 Go buildinfo 记录前缀切分；保留续行原始行结束符（如 CRLF），仅剥离记录末尾换行。
+
+    任一位置的 PEM 私钥块未结束期间（口径见 :func:`_pem_block_open_after`），
+    后续各行即使以记录前缀开头也不作为新记录：并入当前记录，或随被丢弃的续行一并丢弃；
+    直到出现 END 标记或引号的那一行为止，两者都没有时一直到文本结束。
+    """
     records: list[str] = []
+    pem_open = False
+    dropping = False
     for chunk in text.splitlines(keepends=True):
-        if chunk.startswith(_RECORD_TAG_PREFIXES):
+        if pem_open:
+            # 取舍：私钥块未闭合时宁可把后续记录并入待脱敏块，也不让密钥正文按记录前缀拆出外泄。
+            if not dropping:
+                records[-1] += chunk
+            pem_open = _pem_block_open_after(chunk, True)
+        elif chunk.startswith(_RECORD_TAG_PREFIXES):
             records.append(chunk)
+            dropping = False
+            pem_open = _pem_block_open_after(chunk, False)
         elif records and records[-1].startswith("build\t"):
             records[-1] += chunk
+            pem_open = _pem_block_open_after(chunk, False)
+        else:
+            # 不属于任何记录的续行本就丢弃；其中起始的私钥块整块丢弃，块内以记录前缀开头的行不成为新记录。
+            dropping = True
+            pem_open = _pem_block_open_after(chunk, False)
     out: list[str] = []
     for rec in records:
         if rec.endswith("\r\n"):
@@ -179,15 +226,18 @@ def fingerprint_embedded_secret(var_name: str, value: str) -> dict[str, object]:
     import binascii
 
     raw = value[:_MAX_FIELD]
+    # PEM 私钥的 decoded 指纹按完整值计算（受 modinfo 总预算约束）；展示类字段仍按 raw 限长。
+    full = value[:_MAX_MODINFO]
     encoded_sha = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
     kind = "opaque"
     decoded_len: int | None = None
     decoded_sha = ""
 
-    if _PEM_PRIVATE_RE.search(raw):
+    if _PEM_PRIVATE_RE.search(full):
         kind = "private_key_pem"
-        decoded_len = len(raw.encode("utf-8", "replace"))
-        decoded_sha = encoded_sha
+        full_bytes = full.encode("utf-8", "replace")
+        decoded_len = len(full_bytes)
+        decoded_sha = hashlib.sha256(full_bytes).hexdigest()
     else:
         try:
             decoded = base64.b64decode(raw, validate=True)
@@ -198,6 +248,18 @@ def fingerprint_embedded_secret(var_name: str, value: str) -> dict[str, object]:
             decoded_sha = hashlib.sha256(decoded).hexdigest()
             if _PEM_PRIVATE_RE.search(decoded.decode("utf-8", "replace")[:512]):
                 kind = "private_key_pem_base64"
+                if len(full) > len(raw):
+                    try:
+                        full_decoded = base64.b64decode(full, validate=True)
+                    except (binascii.Error, ValueError):
+                        full_decoded = b""
+                    if full_decoded:
+                        decoded_len = len(full_decoded)
+                        decoded_sha = hashlib.sha256(full_decoded).hexdigest()
+                    else:
+                        # decoded_sha256 只在覆盖完整值时给出；前缀级比对由始终存在的 sha256（按展示截断值
+                        # 计算）承担，二者对 base64 形态一一对应，不损失聚类信息，故不回退为前缀解码的指纹。
+                        decoded_len = None
 
     if kind == "opaque" and _SENSITIVE_VAR_RE.search(var_name):
         kind = "sensitive_by_name"
@@ -250,14 +312,27 @@ def parse_go_buildinfo(blob: bytes) -> GoBuildInfo | None:
                 info.replaces.append(_redact_pem_blocks(parts[1])[:_MAX_FIELD])
             elif tag == "build" and len(parts) >= 2:
                 setting = "\t".join(parts[1:])
-                key, _, val = setting.partition("=")
+                # 键值按首个不在私钥区间内的 "=" 切分：区间内的 "=" 属于密钥材料，不是分隔符。
+                setting_spans = _find_pem_spans(setting)
+                eq = setting.find("=")
+                while eq >= 0 and any(ps <= eq < pe for ps, pe, _ in setting_spans):
+                    eq = setting.find("=", eq + 1)
+                key, val = (setting[:eq], setting[eq + 1 :]) if eq >= 0 else (setting, "")
                 raw_val = val.strip()
                 pem_spans = _find_pem_spans(raw_val)
-                pem_by_start = {s: (s, e, raw_pem) for s, e, raw_pem in pem_spans}
+                original_pem_spans = tuple(pem_spans)
                 x_replacements: list[tuple[int, int, str]] = []
-                for var, raw_value, val_start, val_end in _iter_ldflags_x_spans(raw_val):
-                    if val_start in pem_by_start and pem_by_start[val_start][1] > val_end:
-                        _, val_end, raw_value = pem_by_start[val_start]
+                for var, raw_value, val_start, val_end in _iter_ldflags_x_spans(
+                    raw_val, tuple((ps, pe) for ps, pe, _ in original_pem_spans)
+                ):
+                    # 值起点落在私钥区间内部的匹配同样属于密钥材料（如整体引号包裹、变量名一侧带私钥头），不作为独立注入解析。
+                    if any(ps < val_start < pe for ps, pe, _ in original_pem_spans):
+                        continue
+                    # 无引号值在首个空白处截断，而私钥头含空格：值内起始、越过值末尾的私钥区间并入该值。
+                    straddling = [pe for ps, pe, _ in original_pem_spans if val_start <= ps < val_end < pe]
+                    if straddling:
+                        val_end = max(straddling)
+                        raw_value = raw_val[val_start:val_end]
                     fp = fingerprint_embedded_secret(var, raw_value)
                     kind_str = str(fp["kind"])
                     # 非敏感的注入值（版本号、构建号）留明文有用；敏感的只留指纹。
@@ -288,6 +363,12 @@ def parse_go_buildinfo(blob: bytes) -> GoBuildInfo | None:
         info.build_settings = {
             _redact_pem_blocks(k): _redact_pem_blocks(v) for k, v in info.build_settings.items()
         }
+        # 兜底覆盖全部输出字段：注入的变量名与留存明文同样不得带出私钥块。
+        for entry in info.ldflags_x:
+            for field_name in ("var", "value"):
+                field_value = entry.get(field_name)
+                if isinstance(field_value, str):
+                    entry[field_name] = _redact_pem_blocks(field_value)
         return info
     except Exception:  # noqa: BLE001 - 解析器绝不抛，坏输入按"读不出"处理
         logger.debug("[gobuildinfo] 解析失败，按无 buildinfo 处理", exc_info=True)
