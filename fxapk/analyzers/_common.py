@@ -970,7 +970,31 @@ def read_member_bounded(
                         return None, None, 0
                 except Exception:
                     logger.debug("[%s] missing_declaration 核验路径存在性失败：%s", analyzer_name, path, exc_info=True)
-                return None, "read_failed", 0
+                # 查不到声明大小不等于读不到（如 Windows 上成员名含反斜杠时，声明大小表按规范化后的名字建键）：
+                # 与 read_file 的既有口径一致按“无法判断”放行。解压产出以调用方的单成员上限为界；
+                # 判定与计费同上面的预读字节出口，串行与并行得到相同结果。
+                from fxapk.core.apk import _MEMBER_READ_CAP, _MemberReadCap
+
+                cell = _MemberReadCap(max_bytes)
+                token = _MEMBER_READ_CAP.set(cell)
+                try:
+                    unknown_raw = ctx.read_file(path)
+                except Exception:
+                    logger.exception("[%s] 读取成员失败：%s", analyzer_name, path)
+                    return None, "read_failed", 0
+                finally:
+                    _MEMBER_READ_CAP.reset(token)
+                if isinstance(unknown_raw, str):
+                    unknown_raw = unknown_raw.encode("utf-8", errors="replace")
+                if cell.hit or (isinstance(unknown_raw, (bytes, bytearray)) and len(unknown_raw) > max_bytes):
+                    return None, "oversize_skipped", 0
+                if isinstance(unknown_raw, (bytes, bytearray)):
+                    b = bytes(unknown_raw)
+                    if remaining_budget is not None and len(b) > remaining_budget:
+                        return None, "budget_exhausted", 0
+                    return b, None, len(b)
+                failure_for = getattr(getattr(ctx, "file_read_ledger", None), "failure_for", None)
+                reason_s = str((failure_for(path) if callable(failure_for) else None) or "unavailable_context").strip().lower()
             if reason_s in _GLOBAL_LIMIT_REASONS:
                 return None, "oversize_skipped", 0
             if reason_s in _CAP_OVER_REASONS:

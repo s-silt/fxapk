@@ -151,6 +151,147 @@ def test_read_member_bounded_zero_cost_on_exception_and_missing_optional_path() 
     assert so_stats == {"read_failed": 1}
     assert "budget_exhausted" not in so_stats
 
+def test_read_member_bounded_reads_known_member_when_declaration_is_unknown() -> None:
+    """声明大小查不到的已知成员按“无法判断”放行：读到则返回原字节，超限与读不到分别如实归类，不直接记读取失败。"""
+    from fxapk.analyzers._common import read_member_bounded, scan_text_resources
+
+    sep = chr(92)
+    small, big, gone = f"assets/cfg{sep}a.json", f"assets/big{sep}b.json", f"assets/gone{sep}c.json"
+    payload = b'{"k":"UNKNOWN-DECL-MARKER"}'
+
+    class _UnknownDeclCtx:
+        platform = "android"
+        data = {small: payload, big: b"x" * 2048}
+
+        def list_files(self) -> list[str]:
+            return [small, big, gone]
+
+        def declared_size(self, path: str) -> int | None:
+            return None
+
+        def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+            return None, "missing_declaration"
+
+        def read_file(self, path: str) -> bytes | None:
+            return self.data.get(path)
+
+    ctx = _UnknownDeclCtx()
+    assert read_member_bounded(ctx, "probe", small, max_bytes=1024) == (payload, None, len(payload))  # type: ignore[arg-type]
+    assert read_member_bounded(ctx, "probe", big, max_bytes=1024) == (None, "oversize_skipped", 0)  # type: ignore[arg-type]
+    assert read_member_bounded(  # type: ignore[arg-type]
+        ctx, "probe", big, max_bytes=4096, remaining_budget=1000
+    ) == (None, "budget_exhausted", 0)
+    assert read_member_bounded(ctx, "probe", gone, max_bytes=1024) == (None, "read_failed", 0)  # type: ignore[arg-type]
+    assert read_member_bounded(ctx, "probe", "assets/absent.json", max_bytes=1024) == (None, None, 0)  # type: ignore[arg-type]
+
+    seen: list[tuple[str, str]] = []
+    coverage = scan_text_resources(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        lambda text, path: seen.append((path, text)),
+        max_bytes=1024,
+        max_total_bytes=1 << 20,
+    )
+    assert seen == [(small, payload.decode("utf-8"))]
+    assert coverage == {"read_failed": 1, "oversize_skipped": 1}
+
+
+@pytest.mark.parametrize("prefetched", [True, False], ids=["prefetched", "read_file"])
+def test_over_limit_member_with_unknown_declaration_does_not_starve_later_member(prefetched: bool) -> None:
+    """声明大小查不到的超限成员排在前面时不占累计预算：预读字节出口与整件读取出口的判定、计费和后续成员的扫描结果相同。"""
+    from fxapk.analyzers._common import read_member_bounded, scan_text_resources
+
+    sep = chr(92)
+    big, small = f"assets/big{sep}b.json", f"assets/cfg{sep}a.json"
+    payload = b'{"k":"UNKNOWN-DECL-MARKER"}'
+    data = {big: b"x" * 2048, small: payload}
+
+    class _Ctx:
+        platform = "android"
+
+        def list_files(self) -> list[str]:
+            return [big, small]
+
+        def declared_size(self, path: str) -> int | None:
+            return None
+
+        def read_file_bounded(self, path: str, max_bytes: int) -> tuple[bytes | None, str | None]:
+            return None, "missing_declaration"
+
+        def read_file(self, path: str) -> bytes | None:
+            if prefetched:
+                raise AssertionError("prefetched bytes must be used")
+            return data.get(path)
+
+    ctx = _Ctx()
+    if prefetched:
+        ctx._files = dict(data)  # type: ignore[attr-defined]
+    assert read_member_bounded(ctx, "probe", big, max_bytes=1024) == (None, "oversize_skipped", 0)  # type: ignore[arg-type]
+    assert read_member_bounded(  # type: ignore[arg-type]
+        ctx, "probe", big, max_bytes=4096, remaining_budget=1000
+    ) == (None, "budget_exhausted", 0)
+    assert read_member_bounded(ctx, "probe", small, max_bytes=1024) == (payload, None, len(payload))  # type: ignore[arg-type]
+
+    seen: list[str] = []
+    coverage = scan_text_resources(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        lambda text, path: seen.append(path),
+        max_bytes=1024,
+        max_total_bytes=1000,
+    )
+    assert seen == [small]
+    assert coverage == {"oversize_skipped": 1}
+
+
+def test_scan_text_resources_reads_backslash_named_member_of_real_apk(tmp_path) -> None:
+    """成员名含反斜杠的真实归档：主进程上下文里照常读到并扫描；超过单成员上限的解压被截停，不缓存、不记台账失败。"""
+    import zipfile
+
+    from fxapk.analyzers._common import read_member_bounded, scan_text_resources
+    from fxapk.core import apk as apk_module
+    from fxapk.core.models import AnalysisConfig
+
+    sep = chr(92)
+    small, big = f"assets/cfg{sep}a.json", f"assets/big{sep}b.json"
+    big_body = b'{"pad":"' + b"y" * 300_000 + b'"}'
+    apk_path = tmp_path / "backslash.apk"
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("AndroidManifest.xml", b'<?xml version="1.0"?><manifest package="com.test.synthetic"/>')
+        for name, body in ((small, b'{"k":"BACKSLASH-MEMBER-MARKER"}'), (big, big_body)):
+            info = zipfile.ZipInfo("placeholder")
+            info.filename = name
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, body)
+        archive.writestr("assets/plain.json", b'{"k":"PLAIN-MEMBER-MARKER"}')
+    with zipfile.ZipFile(apk_path) as archive:
+        assert {small, big} <= {item.orig_filename for item in archive.infolist()}
+
+    ctx = apk_module.load_apk(str(apk_path), AnalysisConfig(online=False))
+    assert {small, big} <= set(ctx.list_files())
+    assert read_member_bounded(ctx, "probe", big, max_bytes=4096) == (None, "oversize_skipped", 0)  # type: ignore[arg-type]
+    assert big not in ctx._read_cache
+    assert ctx.file_read_ledger.failure_for(big) is None
+
+    seen: dict[str, str] = {}
+
+    def _on_text(text: str, path: str) -> None:
+        seen[path] = text
+
+    coverage = scan_text_resources(
+        ctx,  # type: ignore[arg-type]
+        "probe",
+        _on_text,
+        max_bytes=4096,
+        max_total_bytes=1 << 20,
+    )
+    assert seen.get(small) == '{"k":"BACKSLASH-MEMBER-MARKER"}'
+    assert seen.get("assets/plain.json") == '{"k":"PLAIN-MEMBER-MARKER"}'
+    assert big not in seen
+    assert coverage == {"oversize_skipped": 1}
+    assert ctx.read_file(big) == big_body
+
+
 def _prefix_bulk(head: bytes, size: int) -> bytes:
     pad = b"\n// padding line for synthetic bulk content 0123456789\n"
     return (head + pad * ((size - len(head)) // len(pad) + 1))[:size]
