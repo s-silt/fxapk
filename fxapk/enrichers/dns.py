@@ -175,6 +175,14 @@ class _DohRcodeError(ValueError):
         super().__init__(self.code)
 
 
+class _DohIncompleteError(Exception):
+    """A 已得到 HTTP 200 无记录应答，但 AAAA 在所有提供方都未查成（超时/传输错误）。"""
+
+    def __init__(self, error_type: str) -> None:
+        self.error_type = error_type
+        super().__init__(error_type)
+
+
 def _doh_query_one(url: str, domain: str, qtype: str) -> dict[str, Any]:
     resp = requests.get(
         url,
@@ -195,26 +203,43 @@ def _doh_query_one(url: str, domain: str, qtype: str) -> dict[str, Any]:
 
 
 def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]], dict[str, Any]]:
-    """逐个 DoH 提供方解析 A + AAAA 记录并返回值、拒绝项与解析器来源，首个成功提供方即采用。"""
+    """逐个 DoH 提供方解析 A + AAAA 记录并返回值、拒绝项与解析器来源，首个成功提供方即采用。
+
+    A 的响应码只要不是 NXDOMAIN，就向同一提供方独立查询 AAAA；A 为异常响应码时，仅当 AAAA
+    给出地址或拒绝项才采用该提供方。A 无记录而 AAAA 在所有提供方都未查成时抛
+    ``_DohIncompleteError``，不按“无记录”返回。
+
+    A 在传输层失败（超时、连接或 HTTP 错误）时视该提供方不可用，直接换下一个提供方并由其查询
+    A 与 AAAA，不在刚失败的提供方上追加 AAAA 请求（失败链预算按每个提供方一次超时计，见
+    ``DNS_TIMEOUT``）。
+    """
     last_exc: Exception | None = None
     last_rcode_exc: _DohRcodeError | None = None
-    saw_http_200 = False
-    first_http_200_url: str | None = None
-    first_http_200_cnames: list[str] = []
+    aaaa_unresolved_exc: Exception | None = None
     for url in DOH_URLS:
         try:
-            payload_a = _doh_query_one(url, domain, "A")
-            saw_http_200 = True
-            ips, rejected = _classify_address_records(payload_a, allowed_types=(_DNS_TYPE_A,))
-            cnames = _extract_cnames(payload_a)
-            if first_http_200_url is None:
-                first_http_200_url = url
-                first_http_200_cnames = list(cnames)
-            if payload_a.get("Status") == 0:
+            a_rcode_exc: _DohRcodeError | None = None
+            ips: list[str] = []
+            rejected: list[dict[str, str]] = []
+            cnames: list[str] = []
+            try:
+                payload_a = _doh_query_one(url, domain, "A")
+            except _DohRcodeError as exc:
+                a_rcode_exc = exc
+                query_aaaa = True
+            else:
+                ips, rejected = _classify_address_records(payload_a, allowed_types=(_DNS_TYPE_A,))
+                cnames = _extract_cnames(payload_a)
+                query_aaaa = payload_a.get("Status") == 0
+            if query_aaaa:
                 try:
                     payload_aaaa = _doh_query_one(url, domain, "AAAA")
                 except (_DohRcodeError, Exception) as aaaa_exc:
+                    if a_rcode_exc is not None:
+                        raise a_rcode_exc
                     if not ips and not rejected:
+                        if not isinstance(aaaa_exc, _DohRcodeError):
+                            aaaa_unresolved_exc = aaaa_exc
                         raise
                     logger.debug(
                         "DoH AAAA 补充查询失败，保留已获 A 记录：%s（%s）",
@@ -234,6 +259,9 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
                     for cname in _extract_cnames(payload_aaaa):
                         if cname not in cnames:
                             cnames.append(cname)
+                    if a_rcode_exc is not None and not ips and not rejected:
+                        # A 未查成时，AAAA 的空应答不足以认定“无记录”。
+                        raise a_rcode_exc
             return ips, cnames, rejected, {
                 "method": "doh",
                 "resolver": url,
@@ -261,14 +289,8 @@ def _resolve_doh(domain: str) -> tuple[list[str], list[str], list[dict[str, str]
             continue
     if last_rcode_exc is not None:
         raise last_rcode_exc
-    if saw_http_200:
-        return [], first_http_200_cnames, [], {
-            "method": "doh",
-            "resolver": first_http_200_url or DOH_URLS[0],
-            "queried_at": time.time(),
-            "independent_views": 1,
-            "cross_validated": False,
-        }
+    if aaaa_unresolved_exc is not None:
+        raise _DohIncompleteError(safe_error_type(aaaa_unresolved_exc))
     if last_exc is not None:
         raise last_exc
     return [], [], [], {}
@@ -434,9 +456,19 @@ class DnsEnricher(BaseEnricher):
         socket_exc: str | None = None
         doh_responded = False
         doh_rcode_error: str | None = None
+        doh_incomplete_error: str | None = None
         try:
             ips, cnames, rejected_answers, resolution = _resolve_doh(domain)
             doh_responded = True
+        except _DohIncompleteError as exc:
+            doh_responded = True
+            doh_incomplete_error = exc.error_type
+            doh_exc = exc.error_type
+            logger.debug(
+                "DoH A 无记录但 AAAA 未查成，不回退系统明文 UDP/53：%s（%s）",
+                domain,
+                doh_incomplete_error,
+            )
         except _DohRcodeError as exc:
             doh_responded = True
             doh_rcode_error = exc.code
@@ -504,6 +536,13 @@ class DnsEnricher(BaseEnricher):
                     ok=False,
                     data={"_source_status": "failed", "_error_type": doh_rcode_error},
                     error=doh_rcode_error,
+                )
+            if doh_incomplete_error is not None:
+                return EnrichmentResult(
+                    provider=self.name,
+                    ok=False,
+                    data={"_source_status": "failed", "_error_type": doh_incomplete_error},
+                    error="dns_resolution_failed",
                 )
             return EnrichmentResult(
                 provider=self.name, ok=False, error="no_record"
