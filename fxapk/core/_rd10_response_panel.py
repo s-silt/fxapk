@@ -1064,7 +1064,6 @@ def _extract_html_features(body: str, feats: set[str]) -> None:
         or prefix.count("&") > 256
         or "<!entity" in prefix_low
         or "<!attlist" in prefix_low
-        or "<?xml" in prefix_low
     ):
         return
     parser = _ResponseHTMLSkeletonParser()
