@@ -116,7 +116,7 @@ def _item_status(result: object, *, had_device: bool) -> str:
     for step in result.get("steps") or []:
         if (
             isinstance(step, dict)
-            and step.get("name") == auto._STEP_CAPTURE
+            and step.get("name") in (auto._STEP_CAPTURE, auto._STEP_BYPASS_CAPTURE)
             and step.get("status") in ("error", "degraded", "skipped")
         ):
             return "degraded"
