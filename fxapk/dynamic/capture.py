@@ -3533,7 +3533,9 @@ def _pull_exported_databases(
         else None
     )
     try:
-        dump_dir = out_path / "dump_db"
+        # 回填到事件里的本地路径须为绝对路径：合并阶段只采信位于本 run dump_db/ 内的绝对路径，
+        # --out 为相对路径时不得因此把已回拉的库误报为未回拉。
+        dump_dir = Path(os.path.abspath(out_path / "dump_db"))
         pulled_any = False
         for ev in sqlcipher_events:
             if not isinstance(ev, dict):

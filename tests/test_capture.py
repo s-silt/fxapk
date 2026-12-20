@@ -5676,6 +5676,43 @@ def test_preexisting_local_db_marks_plain_event_unbound(monkeypatch, tmp_path: P
     assert events[0]["plain_path"] is None
 
 
+def test_relative_out_dir_binds_absolute_plain_path_and_merge_carves(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """--out 为相对路径时，回填的 plain_path 为绝对路径，合并阶段能抠出库内数据而不是误报未回拉。"""
+    from fxapk.core.models import LeadCategory
+    from fxapk.dynamic import merge
+    from tests import test_victim_db
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(capture, "_resolve_target_uids", lambda pkg, serial=None, pid=None: ("10234",))
+    db_dir = "/data/data/com.test.app/databases"
+    monkeypatch.setattr(
+        capture, "_adb_capture", lambda extra, serial=None: "chat.db\n" if extra[-1] == db_dir else None
+    )
+    monkeypatch.setattr(capture, "_adb_root_capture", lambda command, serial=None: None)
+    monkeypatch.setattr(capture, "_adb", lambda *a, **k: True)
+
+    def _fake_pull(device_path, dump_dir, serial=None, *, local_name=None):  # noqa: ANN001, ANN202
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        local = dump_dir / (local_name or device_path.rsplit("/", 1)[-1])
+        test_victim_db._build_plain_db(local)
+        return local
+
+    monkeypatch.setattr(capture, "_adb_pull_db", _fake_pull)
+    events = [{"event": "key_only", "db_path": f"{db_dir}/chat.db", "plain_path": None,
+               "where": "android.database.sqlite.SQLiteDatabase.openDatabase"}]
+    capture._pull_exported_databases("com.test.app", Path("rel_out"), events, "dev-1")
+    assert events[0]["plain_bound"] is True
+    assert Path(events[0]["plain_path"]).is_absolute()
+    assert Path(events[0]["plain_path"]).resolve() == (tmp_path / "rel_out" / "dump_db" / "chat.db").resolve()
+
+    runtime_report = test_victim_db._write_runtime_report(Path("rel_out"), sqlcipher_events=events)
+    report = test_victim_db._make_report()
+    merge.merge_runtime_databases(report, runtime_report)
+    values = [lead.value for lead in report.leads if lead.category == LeadCategory.VICTIM_DATA]
+    assert any(v.startswith("DB:chat.db/") for v in values)
+    assert "DB(明文库未回拉):chat.db" not in values
+
+
 def test_adb_pull_db_rejects_unsafe_local_name(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
     """本地文件名须独立通过白名单，越界名在任何设备操作前即拒绝。"""
     def _unexpected(*_a, **_k):  # noqa: ANN002, ANN003, ANN202
