@@ -1235,3 +1235,27 @@ def test_load_web_evidence_decodes_gbk_meta_and_skips_reparse_point(
     assert ctx.read_file(WEB_PREFIX + "utf8_meta.html") == utf8_with_gbk_meta
     assert (WEB_PREFIX + "junction.html") not in ctx.list_files()
     assert any("junction.html" in err for err in ctx.load_errors)
+
+
+def test_load_web_evidence_honours_gbk_declaration_for_utf8_ambiguous_bytes(tmp_path: Path) -> None:
+    """GBK 双字节恰好也是合法 2 字节 UTF-8 序列（如“系统”= CF B5 CD B3）时，显式 GBK 声明仍须生效。"""
+    body = "系统"
+    assert body.encode("gbk") == b"\xcf\xb5\xcd\xb3"
+    declared = f'<html><head><meta charset="gbk"></head><body>{body}</body></html>'.encode("gbk")
+    undeclared = f"<html><head></head><body>{body}</body></html>".encode("gbk")
+    # 前提：两份字节都能按严格 UTF-8 解码，且解出的非 ASCII 码点全部小于 U+0800（不含真中文）。
+    for page in (declared, undeclared):
+        as_utf8 = page.decode("utf-8", errors="strict")
+        assert body not in as_utf8
+        assert not as_utf8.isascii() and max(as_utf8) < "\u0800"
+    (tmp_path / "landing.html").write_bytes(declared)
+    (tmp_path / "undeclared.html").write_bytes(undeclared)
+
+    ctx = load_web_evidence(tmp_path, AnalysisConfig(online=False))
+
+    loaded = ctx.read_file(WEB_PREFIX + "landing.html")
+    assert loaded is not None
+    assert body in loaded.decode("utf-8", errors="strict")
+    # 没有显式 GB 声明的同形字节不做编码猜测，原样保留。
+    assert ctx.read_file(WEB_PREFIX + "undeclared.html") == undeclared
+    assert not any("landing.html" in err or "undeclared.html" in err for err in ctx.load_errors)
