@@ -31,6 +31,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from fxapk.analyzers._common import PREFIX_READ_HARD_CAP_BYTES
 from fxapk.analyzers._common import as_str_list as _as_str_list
 from fxapk.analyzers._common import collect_dex_strings as _collect_dex_strings
 from fxapk.analyzers._common import parse_severity as _severity_from
@@ -56,10 +57,10 @@ logger = logging.getLogger(__name__)
 _RULES_NAME = "webview_jsbridge"
 _MAX_DEX_STRINGS = 200_000
 
-# 资源扫描上限：避免极端样本读太多/太大文件（4MB 前缀扫描阈值 + 16MB 有界解压硬顶防膨胀炸弹）。
+# 资源扫描上限：避免极端样本读太多/太大文件（4MB 前缀扫描阈值 + 64MB 有界解压硬顶防膨胀炸弹）。
 _MAX_RESOURCE_FILES = 500
 _MAX_RESOURCE_BYTES = 4 * 1024 * 1024
-_MAX_DECODE_RESOURCE_BYTES = 16 * 1024 * 1024
+_MAX_DECODE_RESOURCE_BYTES = PREFIX_READ_HARD_CAP_BYTES
 # 全部资源累计读入预算（字节）：达此停止读剩余文件。
 _MAX_TOTAL_RESOURCE_BYTES = 64 * 1024 * 1024
 _RESOURCE_SUFFIXES = (".js", ".html", ".htm")
@@ -200,7 +201,8 @@ class WebViewJsBridgeAnalyzer(BaseAnalyzer):
             raw, gap, consumed = read_member_bounded(
                 ctx, self.name, path, max_bytes=_MAX_DECODE_RESOURCE_BYTES
             )
-            total_bytes += consumed
+            if gap is not None:
+                total_bytes += min(consumed, _MAX_RESOURCE_BYTES)
             if gap == "oversize_skipped":
                 cov["oversize_skipped"] = cov.get("oversize_skipped", 0) + 1
                 continue
@@ -213,7 +215,7 @@ class WebViewJsBridgeAnalyzer(BaseAnalyzer):
             if not raw:
                 continue
             if len(raw) > _MAX_RESOURCE_BYTES:
-                # 4MB~16MB 截断前段继续扫 → 记 content_truncated；>16MB 已在解压前记 oversize_skipped。
+                # 4MB~64MB 截断前段继续扫 → 记 content_truncated；>64MB 已在解压前记 oversize_skipped。
                 cov["content_truncated"] = cov.get("content_truncated", 0) + 1
                 logger.debug(
                     "[%s] 资源超 %d 字节，截断前段扫描（尾部桥接调用可能漏）：%s",
@@ -222,6 +224,7 @@ class WebViewJsBridgeAnalyzer(BaseAnalyzer):
                     path,
                 )
                 raw = bytes(raw[:_MAX_RESOURCE_BYTES])
+            total_bytes += len(raw)
             try:
                 out.append((path, bytes(raw).decode("utf-8", errors="ignore")))
             except Exception:  # noqa: BLE001 — errors=ignore 几乎不抛，仅防御
