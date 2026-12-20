@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -474,7 +475,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
             dex_stats["items_truncated"] = dex_stats.get("items_truncated", 0) + 1
             logger.exception("[%s] DEX 侧构建路径提取失败，仅据 .so 判定", self.name)
         try:
-            self._collect_native(ctx, native_hits, per_root, stats=so_stats)
+            self._collect_native(ctx, native_hits, per_root, stats=so_stats, already=dex_hits)
         except Exception:
             if not so_stats.get("list_failed"):
                 so_stats["read_failed"] = so_stats.get("read_failed", 0) + 1
@@ -520,14 +521,18 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         path: str,
         source: str,
         location: str,
+        *,
+        already: Mapping[str, object] | None = None,
     ) -> None:
         """按 per-root 配额收路径：同根收够 ``_MAX_PATHS_PER_ROOT`` 条后不再收该根的。
 
         没有这道闸，一个第三方库的近重复路径就能吃光全局预算，让后面的库（可能正是
         团伙自建的那个）一条都轮不到。
+
+        ``already`` 是另一来源已收的路径表，重复路径不再占同根配额。
         """
         key = path.lower()
-        if key in hits:
+        if key in hits or (already is not None and key in already):
             return
         root = _split_root(path)[0]
         if per_root.get(root, 0) >= _MAX_PATHS_PER_ROOT:
@@ -565,6 +570,8 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         hits: dict[str, tuple[str, str, str]],
         per_root: dict[str, int] | None = None,
         stats: dict[str, int] | None = None,
+        *,
+        already: Mapping[str, object] | None = None,
     ) -> None:
         """全量（非采样）扫 App 自有 .so，记录覆盖缺口计数。"""
         counts = per_root if per_root is not None else {}
@@ -590,8 +597,8 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
                     if stats is not None:
                         stats["items_truncated"] = stats.get("items_truncated", 0) + 1
                     break
-                self._accept(hits, counts, path, "native", so_path)
-            self._collect_go_buildinfo(data, so_path, hits, counts)
+                self._accept(hits, counts, path, "native", so_path, already=already)
+            self._collect_go_buildinfo(data, so_path, hits, counts, already)
             if len(hits) >= _MAX_PATHS:
                 remaining = len(so_list) - 1 - so_index.get(so_path, len(so_list) - 1)
                 if remaining > 0 and stats is not None:
@@ -604,6 +611,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         so_path: str,
         hits: dict[str, tuple[str, str, str]],
         per_root: dict[str, int],
+        already: Mapping[str, object] | None = None,
     ) -> None:
         """Go 产物的 buildinfo：把 ``replace`` 指令里的本地路径收成构建路径。
 
@@ -626,7 +634,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
                 # buildinfo 的 replace 常只到项目根（D:/a/b，比 __FILE__ 少一层），
                 # 放宽一层：它是显式声明的目录，不像正则提取那样需要深度做真伪判据。
                 continue
-            self._accept(hits, per_root, path, "native", f"{so_path}#go.buildinfo")
+            self._accept(hits, per_root, path, "native", f"{so_path}#go.buildinfo", already=already)
 
     # ---- 聚合 ----
 

@@ -723,3 +723,146 @@ def test_js_bundle_ipv6_mqtts_and_url_denoising_gates() -> None:
     assert "leak.example.com" not in adv_vals
     assert "zone.example.com" not in adv_vals
 
+
+def test_framework_manifest_preread_is_charged_to_the_cumulative_budget(monkeypatch) -> None:
+    """A40：框架识别阶段的清单预读计入累计预算，主扫描从预读已消耗的字节数起算。"""
+    import fxapk.analyzers.js_bundle as js_bundle_mod
+
+    manifest = b'{"name":"demo","versionCode":100,"description":"plain synthetic manifest entry"}'
+    assert len(manifest) == 80
+    files = {
+        "assets/apps/demo/www/manifest.json": manifest,
+        "assets/www/a.js": b"var u='https://a.synthetic.test/x';",
+    }
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(js_bundle_mod, "_MAX_TOTAL_BYTES", 100)
+        result = _analyze(files)
+    assert result.meta["js_files_scanned"] == 1
+    assert result.meta["js_bundle_budget_exhausted"] is True
+    assert not any("a.synthetic.test" in value for value in _values(result))
+
+    result = _analyze(files)
+    assert result.meta["js_files_scanned"] == 2
+    assert "a.synthetic.test" in _values(result)
+    assert "js_bundle_budget_exhausted" not in result.meta
+
+
+def test_framework_manifest_preread_gap_on_non_target_is_recorded() -> None:
+    """A40：只被框架识别预读、不属于主扫描目标的清单读取失败时，仍须记 js_bundle_read_failed。"""
+    path = "pandora/apps/demo/manifest.json"
+    files = {path: b'{"name":"demo"}'}
+    read_paths: list[str] = []
+
+    class _RecordingCtx(FakeContext):
+        def read_file(self, member: str):  # type: ignore[override]
+            read_paths.append(member)
+            return super().read_file(member)
+
+    class _FailingCtx(FakeContext):
+        def read_file(self, member: str):  # type: ignore[override]
+            raise RuntimeError("boom read_file")
+
+    assert JsBundleAnalyzer._is_target(path) is False
+    JsBundleAnalyzer()._detect_framework(_RecordingCtx(files=files), [path])
+    assert read_paths == [path]
+
+    result = JsBundleAnalyzer().analyze(_FailingCtx(files=files))
+    assert result.meta["js_bundle_read_failed"] == 1
+
+    result = JsBundleAnalyzer().analyze(_RecordingCtx(files=files))
+    assert "js_bundle_read_failed" not in result.meta
+
+
+def test_framework_manifest_preread_budget_gap_on_non_target_is_recorded() -> None:
+    """A40：只被框架识别预读、不属于主扫描目标的清单在底层有界读取时报解压预算耗尽，须记 js_bundle_budget_exhausted。"""
+    path = "pandora/apps/demo/manifest.json"
+
+    class _BudgetCtx(FakeContext):
+        def read_file_bounded(self, member: str, cap: int):  # type: ignore[no-untyped-def]
+            return None, "decompression_budget"
+
+    assert JsBundleAnalyzer._is_target(path) is False
+    result = JsBundleAnalyzer().analyze(_BudgetCtx(files={path: b'{"name":"demo"}'}))
+    assert result.meta["js_bundle_budget_exhausted"] is True
+    assert "js_bundle_read_failed" not in result.meta
+    assert "js_bundle_oversize_skipped" not in result.meta
+
+
+def test_framework_manifest_preread_gap_survives_main_scan_truncation(monkeypatch) -> None:
+    """A40：清单预读失败、且主扫描因文件数上限提前截断而没有处理到该清单时，预读缺口仍须留痕；主扫描处理到时不重复计。"""
+    import fxapk.analyzers.js_bundle as js_bundle_mod
+
+    manifest_path = "assets/apps/demo/www/manifest.json"
+    files = {
+        "assets/www/a.js": b"var u='https://a.synthetic.test/x';",
+        manifest_path: b'{"name":"demo"}',
+    }
+
+    class _ManifestFailingCtx(FakeContext):
+        def read_file(self, member: str):  # type: ignore[override]
+            if member == manifest_path:
+                raise RuntimeError("boom read_file")
+            return super().read_file(member)
+
+    assert JsBundleAnalyzer._is_target(manifest_path) is True
+    with monkeypatch.context() as scoped:
+        scoped.setattr(js_bundle_mod, "_MAX_FILES", 1)
+        result = JsBundleAnalyzer().analyze(_ManifestFailingCtx(files=files))
+    assert result.meta["js_files_scanned"] == 1
+    assert result.meta["js_bundle_files_truncated"] == 1
+    assert result.meta["js_bundle_read_failed"] == 1
+
+    result = JsBundleAnalyzer().analyze(_ManifestFailingCtx(files=files))
+    assert result.meta["js_files_scanned"] == 1
+    assert "js_bundle_files_truncated" not in result.meta
+    assert result.meta["js_bundle_read_failed"] == 1
+
+
+def test_framework_manifest_preread_keeps_distinct_gaps_for_the_same_path(monkeypatch) -> None:
+    """A40：同一路径先后遇到不同的预读缺口（先读取失败、后因累计预算耗尽未读）时，两种缺口都须留痕，不互相覆盖。"""
+    import fxapk.analyzers.js_bundle as js_bundle_mod
+
+    failing = "pandora/apps/a/manifest.json"
+    filler = "pandora/apps/b/manifest.json"
+    files = {failing: b'{"name":"a"}', filler: b'{"name":"plain synthetic manifest b"}'}
+
+    class _DuplicateListingCtx(FakeContext):
+        def list_files(self):  # type: ignore[override]
+            return [failing, filler, failing]
+
+        def read_file(self, member: str):  # type: ignore[override]
+            if member == failing:
+                raise RuntimeError("boom read_file")
+            return super().read_file(member)
+
+    assert JsBundleAnalyzer._is_target(failing) is False and JsBundleAnalyzer._is_target(filler) is False
+    with monkeypatch.context() as scoped:
+        scoped.setattr(js_bundle_mod, "_MAX_TOTAL_BYTES", len(files[filler]))
+        result = JsBundleAnalyzer().analyze(_DuplicateListingCtx(files=files))
+    assert result.meta["js_bundle_read_failed"] == 1
+    assert result.meta["js_bundle_budget_exhausted"] is True
+
+    result = JsBundleAnalyzer().analyze(_DuplicateListingCtx(files=files))
+    assert result.meta["js_bundle_read_failed"] == 1
+    assert "js_bundle_budget_exhausted" not in result.meta
+
+
+def test_framework_manifest_preread_gap_of_another_kind_is_not_hidden_by_main_scan_gap() -> None:
+    """A40：同一目标清单预读时超限、主扫描再读时读取失败，两种缺口类型不同，都须留痕。"""
+    manifest_path = "assets/apps/demo/www/manifest.json"
+    calls: list[str] = []
+
+    class _TwoPhaseCtx(FakeContext):
+        def read_file_bounded(self, member: str, cap: int):  # type: ignore[no-untyped-def]
+            calls.append(member)
+            if len(calls) == 1:
+                return None, "actual_over_cap"
+            raise OSError("boom read_file_bounded")
+
+    assert JsBundleAnalyzer._is_target(manifest_path) is True
+    result = JsBundleAnalyzer().analyze(_TwoPhaseCtx(files={manifest_path: b'{"name":"demo"}'}))
+    assert calls == [manifest_path, manifest_path]
+    assert result.meta["js_bundle_oversize_skipped"] == 1
+    assert result.meta["js_bundle_read_failed"] == 1
+

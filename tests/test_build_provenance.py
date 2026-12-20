@@ -551,3 +551,19 @@ def test_total_budget_stops_scanning_remaining_libs(monkeypatch: pytest.MonkeyPa
     )
     meta = result.meta["build_provenance"]
     assert meta["self_hosted"] and meta["third_party"] == []
+
+
+def test_paths_seen_in_dex_do_not_consume_root_quota_again_on_native_side() -> None:
+    """A40：DEX 已收的路径在 native 侧重复出现时不再占同根配额，native 侧新增的同根路径不被挤掉。"""
+    root = "/opt/work/Env9901-Zdemo-Wallet/DemoPrj/src"
+    seen_in_dex = [f"{root}/shared{i:02d}.c" for i in range(20)]
+    native_only = [f"{root}/fresh{i:02d}.c" for i in range(12)]
+    so = b"\x7fELF\x00\x00" + b"\x00".join(p.encode() for p in seen_in_dex + native_only) + b"\x00"
+    result = _run(
+        dex_strings=seen_in_dex,
+        files={"lib/arm64-v8a/libdemo.so": so},
+        native_libs=["lib/arm64-v8a/libdemo.so"],
+    )
+    groups = [g for g in result.meta["build_provenance"]["self_hosted"] if g["root"] == "/opt/work"]
+    assert len(groups) == 1
+    assert groups[0]["count"] == 32
