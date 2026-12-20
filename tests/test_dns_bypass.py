@@ -95,3 +95,14 @@ def test_dns_bypass_and_native_obfuscation_record_native_coverage_gaps(monkeypat
     no_res = NativeObfuscationAnalyzer().analyze(ctx)
     assert db_res.meta.get("dns_bypass_oversize_skipped") == 1
     assert no_res.meta.get("native_obfuscation_oversize_skipped") == 1
+
+def test_dns_bypass_scans_all_native_libs_without_count_cap():
+    """A39：不设 .so 数量上限，排序后最后一个库里的协议标记也须命中，且不出现 files_truncated。"""
+    from fxapk.analyzers.dns_bypass import _PROTOCOL_MARKERS
+
+    marker = _PROTOCOL_MARKERS[0]
+    files = {f"lib/arm64-v8a/lib{i:03d}.so": b"\x7fELF" + b"\x00" * 16 for i in range(130)}
+    files["lib/arm64-v8a/lib129.so"] = b"\x7fELF\x00" + marker.encode() + b"\x00"
+    result = _analyze(files=files)
+    assert result.meta["dns_bypass"]["protocol"] == [marker]
+    assert "dns_bypass_files_truncated" not in result.meta

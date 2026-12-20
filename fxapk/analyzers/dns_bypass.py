@@ -37,8 +37,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_DEX_STRINGS = 200_000
 
-#: 单个 .so 读入上限 / 全部 .so 累计上限 / 最大库数（有界读，防超大库或多库累计撑爆内存）。
-_MAX_SO_LIBS = 120
+#: 单个 .so 读入上限 / 全部 .so 累计上限（有界读，防超大库或多库累计撑爆内存）。
 _MAX_SO_BYTES = 64 * 1024 * 1024
 _MAX_TOTAL_SO_BYTES = 256 * 1024 * 1024
 
@@ -84,7 +83,6 @@ class DnsBypassAnalyzer(BaseAnalyzer):
         'dex_strings_truncated': 'coverage',
         'dns_bypass': 'signal',
         'dns_bypass_budget_exhausted': 'coverage',
-        'dns_bypass_files_truncated': 'coverage',
         'dns_bypass_list_failed': 'coverage',
         'dns_bypass_oversize_skipped': 'coverage',
         'dns_bypass_read_failed': 'coverage',
@@ -143,13 +141,11 @@ class DnsBypassAnalyzer(BaseAnalyzer):
         if not seen_so:
             return out
         paths = sorted(seen_so)
-        if len(paths) > _MAX_SO_LIBS and result is not None:
-            result.meta["dns_bypass_files_truncated"] = len(paths) - _MAX_SO_LIBS
         so_stats: dict[str, int] = {}
         for _path, data in iter_bounded_so_bytes(
             ctx,
             self.name,
-            paths[:_MAX_SO_LIBS],
+            paths,
             max_bytes=_MAX_SO_BYTES,
             max_total_bytes=_MAX_TOTAL_SO_BYTES,
             stats=so_stats,

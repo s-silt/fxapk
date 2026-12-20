@@ -34,6 +34,7 @@ from fxapk.core.models import (
 from fxapk.analyzers._common import (
     DEX_TRUNCATED_META_KEY,
     HBC_MAGICS,
+    PREFIX_READ_HARD_CAP_BYTES,
     TEXT_RESOURCE_PREFIXES,
     is_text_resource,
     read_member_bounded,
@@ -89,6 +90,8 @@ _TEXT_SUFFIXES: tuple[str, ...] = (
 
 # 资源扫描时单文件读取上限（字节），防止超大文件拖慢。
 _MAX_RESOURCE_BYTES = 2_000_000
+# 单文件解压硬顶，超过整件跳过；不超过时只扫描前 _MAX_RESOURCE_BYTES 字节。
+_MAX_DECODE_RESOURCE_BYTES = PREFIX_READ_HARD_CAP_BYTES
 
 # 资源文件总扫描数上限与累计字节预算。
 _MAX_RESOURCE_FILES = 2_000
@@ -176,6 +179,7 @@ class CryptoAnalyzer(BaseAnalyzer):
     name: str = "crypto"
     meta_key_categories = {
         'crypto_budget_exhausted': 'coverage',
+        'crypto_content_truncated': 'coverage',
         'crypto_files_truncated': 'coverage',
         'crypto_list_failed': 'coverage',
         'crypto_oversize_skipped': 'coverage',
@@ -204,6 +208,8 @@ class CryptoAnalyzer(BaseAnalyzer):
         res_items, res_count = self._collect_resource_texts(ctx, res_cov)
         if res_cov.get("list_failed"):
             result.meta["crypto_list_failed"] = True
+        if res_cov.get("content_truncated"):
+            result.meta["crypto_content_truncated"] = res_cov["content_truncated"]
         if res_cov.get("files_truncated"):
             result.meta["crypto_files_truncated"] = res_cov["files_truncated"]
         if res_cov.get("read_failed"):
@@ -327,18 +333,18 @@ class CryptoAnalyzer(BaseAnalyzer):
                 continue
             candidates.append(path)
 
-        if len(candidates) > _MAX_RESOURCE_FILES:
-            cov["files_truncated"] = len(candidates) - _MAX_RESOURCE_FILES
-            logger.warning(
-                "[%s] 文本资源数超过上限 %d，截断 %d 个文件",
-                self.name,
-                _MAX_RESOURCE_FILES,
-                cov["files_truncated"],
-            )
-
         scanned = 0
         total_bytes = 0
-        for path in candidates[:_MAX_RESOURCE_FILES]:
+        for index, path in enumerate(candidates):
+            if scanned >= _MAX_RESOURCE_FILES:
+                cov["files_truncated"] = len(candidates) - index
+                logger.warning(
+                    "[%s] 文本资源数超过上限 %d，截断 %d 个文件",
+                    self.name,
+                    _MAX_RESOURCE_FILES,
+                    cov["files_truncated"],
+                )
+                break
             if total_bytes >= _MAX_TOTAL_RESOURCE_BYTES:
                 cov["budget_exhausted"] = 1
                 logger.warning("[%s] 文本资源累计读入达上限 %d，停止", self.name, _MAX_TOTAL_RESOURCE_BYTES)
@@ -347,9 +353,10 @@ class CryptoAnalyzer(BaseAnalyzer):
                 ctx,
                 self.name,
                 path,
-                max_bytes=_MAX_RESOURCE_BYTES,
+                max_bytes=_MAX_DECODE_RESOURCE_BYTES,
             )
-            total_bytes += consumed
+            if gap is not None:
+                total_bytes += min(consumed, _MAX_RESOURCE_BYTES)
             if gap == "oversize_skipped":
                 cov["oversize_skipped"] = cov.get("oversize_skipped", 0) + 1
                 continue
@@ -361,6 +368,10 @@ class CryptoAnalyzer(BaseAnalyzer):
                 continue
             if not raw or raw[:8] in HBC_MAGICS:
                 continue
+            if len(raw) > _MAX_RESOURCE_BYTES:
+                cov["content_truncated"] = cov.get("content_truncated", 0) + 1
+                raw = raw[:_MAX_RESOURCE_BYTES]
+            total_bytes += len(raw)
             try:
                 text = raw.decode("utf-8", errors="ignore")
             except Exception:  # noqa: BLE001
