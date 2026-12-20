@@ -604,3 +604,58 @@ def test_normalize_credential_keeps_ordinary_numeric_config_fields() -> None:
     )
     assert url_ev is not None
     assert url_ev["url"].endswith("apiPort=8443&timeout=3000")
+
+
+def test_embedded_url_attribution_anchor_is_not_phone_masked() -> None:
+    """内嵌 URL 查询串里的白名单归属键（含百分号编码的键名、带斜杠的取值）保留原值；URL 之外、URL 路径、参数名与紧跟在取值后面的手机号照常打码。"""
+    anchor = "13800138000"
+    header = cryptohook._desensitize_header(
+        "X-Note", f"go https://pay.example.test/cb?mch_id={anchor}&mobile={anchor}&x=1 now, call {anchor}"
+    )
+    assert header == (
+        f"go https://pay.example.test/cb?mch_id={anchor}&mobile=[REDACTED]&x=1 now, call 138****8000"
+    )
+
+    body = json.loads(cryptohook._desensitize_body(json.dumps({
+        "notify_url": f"https://pay.example.test/cb?mch_id={anchor}&mobile={anchor}",
+        "phone": anchor,
+    })))
+    assert body == {
+        "notify_url": f"https://pay.example.test/cb?mch_id={anchor}&mobile=[REDACTED]",
+        "phone": "138****8000",
+    }
+
+    form = cryptohook._desensitize_body(
+        f"mch_id={anchor}&mobile={anchor}"
+        f"&return_url=https%3A%2F%2Fpay.example.test%2Fcb%3Fmch_id%3D{anchor}%26tel%3D{anchor}"
+    )
+    assert form == (
+        f"mch_id={anchor}&mobile=138****8000"
+        f"&return_url=https://pay.example.test/cb?mch_id={anchor}&tel=[REDACTED]"
+    )
+
+    path_text = cryptohook._desensitize_header(
+        "X-Note", f"see https://pay.example.test/u/{anchor}/p?agent_id={anchor}"
+    )
+    assert path_text == f"see https://pay.example.test/u/138****8000/p?agent_id={anchor}"
+
+    other = "13900139000"
+    key_text = cryptohook._desensitize_header(
+        "X-Note", f"go https://pay.example.test/cb?mch_id={anchor}&{other}=1 x"
+    )
+    assert key_text == f"go https://pay.example.test/cb?mch_id={anchor}&139****9000=1 x"
+
+    glued_text = cryptohook._desensitize_header(
+        "X-Note", f"[链接](https://pay.example.test/?mch_id={anchor})，电话{other}"
+    )
+    assert glued_text == f"[链接](https://pay.example.test/?mch_id={anchor})，电话139****9000"
+
+    encoded_key_text = cryptohook._desensitize_header(
+        "X-Note", f"enc https://pay.example.test/cb?mch%5Fid={anchor}&x={other}"
+    )
+    assert encoded_key_text == f"enc https://pay.example.test/cb?mch%5Fid={anchor}&x=[REDACTED]"
+
+    slash_value_text = cryptohook._desensitize_header(
+        "X-Note", f"via https://pay.example.test/cb?channel=store/{anchor}&x=1"
+    )
+    assert slash_value_text == f"via https://pay.example.test/cb?channel=store/{anchor}&x=1"
