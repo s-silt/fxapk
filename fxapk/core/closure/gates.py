@@ -34,6 +34,75 @@ def _non_negative_int(value: object) -> int:
     return 0
 
 
+def _is_sha256_hex(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def _report_sample_sha(report: Report) -> str | None:
+    """报告级样本绑定：``meta.sample_sha256`` 优先，其次 ``capture_apk_identity.original.sha256``。"""
+    sample_sha = report.meta.get("sample_sha256")
+    if _is_sha256_hex(sample_sha):
+        return str(sample_sha)
+    identity = report.meta.get("capture_apk_identity")
+    if isinstance(identity, Mapping):
+        original = identity.get("original")
+        if isinstance(original, Mapping) and _is_sha256_hex(original.get("sha256")):
+            return str(original["sha256"])
+    return None
+
+
+def _ebpf_sticky_constraints(
+    report: Report, quality: Mapping[str, Any]
+) -> tuple[str, str]:
+    """eBPF 合并显式留下的粘滞标记 ``(身份, 变体)``，来源仅为生效回执与质量字典的 ``sticky_*`` 键。
+
+    各轮自身的 ``runtime_variant`` / ``identity_which`` 才是该轮的事实；报告级标签与摘要字段
+    不是粘滞约束，不在此汇总。
+    """
+    sources: list[Mapping[str, Any]] = [quality]
+    receipt = report.meta.get("runtime_ebpf_ingest")
+    if isinstance(receipt, Mapping) and (
+        receipt.get("provenance_verified") is True or receipt.get("sticky_carried") is True
+    ):
+        sources.append(receipt)
+    names = {
+        value
+        for value in (s.get("sticky_capture_apk_identity_which") for s in sources)
+        if isinstance(value, str)
+    }
+    if "unknown" in names:
+        which = "unknown"
+    elif "wrapper" in names:
+        which = "wrapper"
+    else:
+        which = ""
+    variant = (
+        "modified-runtime"
+        if any(s.get("sticky_runtime_variant") == "modified-runtime" for s in sources)
+        else ""
+    )
+    return which, variant
+
+
+def _bind_sequence_meta(report: Report, quality_input: dict[str, Any]) -> None:
+    """对含 ``sequence_rounds`` 的质量输入就地施加报告样本绑定与 eBPF 粘滞约束（各入口共用）。"""
+    quality_input["sample_binding_required"] = True
+    report_sha = _report_sample_sha(report)
+    if report_sha is not None:
+        quality_input["sample_sha256"] = report_sha
+    else:
+        quality_input.pop("sample_sha256", None)
+    which, variant = _ebpf_sticky_constraints(report, quality_input)
+    if which:
+        quality_input["sticky_capture_apk_identity_which"] = which
+    if variant:
+        quality_input["sticky_runtime_variant"] = variant
+
+
 def evaluate_capture_quality(
     meta: Mapping[str, object],
     *,
@@ -48,6 +117,13 @@ def evaluate_capture_quality(
                 row, strict_unmodified_closure=strict_unmodified_closure
             ),
             strict_unmodified_closure=strict_unmodified_closure,
+            expected_sample_sha256=meta.get("sample_sha256"),
+            runtime_variant_override=meta.get("sticky_runtime_variant"),
+            identity_which_override=meta.get("sticky_capture_apk_identity_which"),
+            require_sample_binding=(
+                meta.get("sample_binding_required") is True
+                or ("sample_sha256" in meta and not _is_sha256_hex(meta.get("sample_sha256")))
+            ),
         )
     raw = _mapping(meta.get("quality"))
     raw.update({key: value for key, value in meta.items() if key not in raw})
@@ -211,8 +287,22 @@ def _capture_meta(report: Report) -> dict[str, Any]:
       采集输入"判断这是纯静态报告，给它塞键会让静态报告凭空要求动态证据。
     """
     if report.meta.get("capture_rounds"):
-        return {"sequence_rounds": report.meta["capture_rounds"],
-                "quality_input_source": "capture_rounds"}
+        seq_meta: dict[str, Any] = {"sequence_rounds": report.meta["capture_rounds"],
+                                    "quality_input_source": "capture_rounds",
+                                    "sample_binding_required": True}
+        existing_q_raw = report.meta.get("capture_quality")
+        if not isinstance(existing_q_raw, Mapping):
+            existing_q_raw = report.meta.get("runtime_capture_quality")
+        existing_q: Mapping[str, Any] = existing_q_raw if isinstance(existing_q_raw, Mapping) else {}
+        sample_sha = _report_sample_sha(report)
+        if sample_sha is not None:
+            seq_meta["sample_sha256"] = sample_sha
+        which, variant = _ebpf_sticky_constraints(report, existing_q)
+        if variant:
+            seq_meta["sticky_runtime_variant"] = variant
+        if which:
+            seq_meta["sticky_capture_apk_identity_which"] = which
+        return seq_meta
     for key in ("capture_quality", "runtime_capture_quality"):
         value = report.meta.get(key)
         if isinstance(value, Mapping):
@@ -225,6 +315,8 @@ def _capture_meta(report: Report) -> dict[str, Any]:
                 merged.get("quality_input_source") == "unknown"
             ):
                 merged["quality_input_source"] = key
+            if "sequence_rounds" in merged:
+                _bind_sequence_meta(report, merged)
             return merged
 
     derived: dict[str, Any] = dict(derive_capture_quality(read_inventory(report.meta)))
@@ -236,6 +328,8 @@ def _capture_meta(report: Report) -> dict[str, Any]:
         overlay["quality_input_source"] = (
             "capture_signals+inventory" if derived else "capture_signals"
         )
+        if "sequence_rounds" in overlay:
+            _bind_sequence_meta(report, overlay)
         return overlay
 
     if derived:
