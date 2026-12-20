@@ -638,6 +638,40 @@ def test_codex_r8_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         "input_kind": "windows_dir", "in_root_excluded_count": 1, "directory_enum_only_gap_count": 1,
     })) == 2
 
+    # A42: 隔离会话按需回读成功的预载排除成员不再计入资源读取失败；读不出的仍计缺口。
+    reclaimed_bundle = {
+        "input_kind": "windows_pe", "primary_member": "demo.exe",
+        "zip_excluded_count": 1, "zip_excluded_declared": ["resources/app/late.js"],
+        "zip_budget_excluded_count": 1,
+        "zip_budget_excluded_tokens": [windows_loader.zip_member_token("resources/app/late.js")],
+    }
+    reclaimed_ctx = _ctx_with_win_bundle(
+        reclaimed_bundle,
+        file_list=["resources/app/late.js"],
+        extra_files={"resources/app/late.js": b'const lateUrl = "https://late.synthetic.test/x";'},
+    )
+    reclaimed_res = EndpointsAnalyzer().analyze(reclaimed_ctx)
+    assert reclaimed_res.meta["resource_files_read_failed"] == 0
+    assert visibility._resource_visibility(reclaimed_res.meta)[0] == visibility.VIS_COMPLETE
+    assert "https://late.synthetic.test/x" in {e.value for e in reclaimed_res.endpoints}
+    failed_ctx = _ctx_with_win_bundle(reclaimed_bundle, file_list=["resources/app/late.js"])
+    failed_res = EndpointsAnalyzer().analyze(failed_ctx)
+    assert failed_res.meta["resource_files_read_failed"] == 1
+
+    # A42：加载阶段因 CRC/读取失败被排除的成员，即使隔离回读返回了字节，也不得冲销失败计数。
+    integrity_bundle = {
+        "input_kind": "windows_pe", "primary_member": "demo.exe",
+        "zip_excluded_count": 1, "zip_excluded_declared": ["resources/app/crc.js"],
+    }
+    integrity_ctx = _ctx_with_win_bundle(
+        integrity_bundle,
+        file_list=["resources/app/crc.js"],
+        extra_files={"resources/app/crc.js": b'const badUrl = "https://crc.synthetic.test/x";'},
+    )
+    integrity_res = EndpointsAnalyzer().analyze(integrity_ctx)
+    assert integrity_res.meta["resource_files_read_failed"] == 1
+    assert visibility._resource_visibility(integrity_res.meta)[0] != visibility.VIS_COMPLETE
+
     # GBK Windows scripts decode cleanly (preserving C2 URLs without Latin-1 mojibake),
     # and invalid mixed bytes still extract ASCII C2 URLs without fabricating caf.synthetic.test.
     gbk_ctx = _ctx_with_win_bundle(
@@ -685,3 +719,339 @@ def test_windows_system_notepad_positive_control() -> None:
         assert "WIN-FILENAME-MASQUERADE" not in {f.id for f in rep.findings}
         for ep in rep.endpoints:
             assert all(ev.source != "dex" for ev in ep.evidences)
+
+def _lazy_win_ctx(
+    bundle: dict[str, Any], lazy: dict[str, bytes | None], *, prefetched: dict[str, bytes] | None = None
+) -> SnapshotContext:
+    ctx = _ctx_with_win_bundle(
+        bundle,
+        file_list=[*lazy, *(prefetched or {})],
+        extra_files=prefetched,
+    )
+    original_read = ctx.read_file
+    original_declared = ctx.declared_size
+    ctx.read_file = lambda path: lazy[path] if path in lazy else original_read(path)  # type: ignore[method-assign]
+    ctx.declared_size = lambda path: (  # type: ignore[method-assign]
+        len(blob) if (blob := lazy.get(path)) is not None else original_declared(path)
+    )
+    return ctx
+
+
+def _budget_members(count: int) -> dict[str, bytes]:
+    return {f"resources/app/m{i:05d}.js": b"var a = 1;" for i in range(count)}
+
+
+def _failed_count(ctx: SnapshotContext) -> int:
+    from fxapk.analyzers.endpoints import EndpointsAnalyzer
+
+    return int(EndpointsAnalyzer().analyze(ctx).meta["resource_files_read_failed"])
+
+
+def test_a42_budget_exclusions_beyond_list_cap_are_reclaimed() -> None:
+    tok = windows_loader.zip_member_token
+    members = _budget_members(4097)
+    names = sorted(members)
+    bundle = {
+        "input_kind": "windows_zip", "primary_member": "demo.exe",
+        "zip_excluded_count": 4097, "zip_excluded_declared": names[:4096],
+        "zip_budget_excluded_count": 4097, "zip_budget_excluded_tokens": [tok(n) for n in names],
+    }
+    assert _failed_count(_lazy_win_ctx(bundle, members)) == 0
+
+
+def test_a42_integrity_exclusion_is_never_reclaimed() -> None:
+    tok = windows_loader.zip_member_token
+    members = _budget_members(4097)
+    names = sorted(members)
+    members["resources/app/zz_crc.js"] = b"var b = 2;"
+    bundle = {
+        "input_kind": "windows_zip", "primary_member": "demo.exe",
+        "zip_excluded_count": 4098, "zip_excluded_declared": names[:4096],
+        "zip_budget_excluded_count": 4097, "zip_budget_excluded_tokens": [tok(n) for n in names],
+    }
+    assert _failed_count(_lazy_win_ctx(bundle, members)) == 1
+
+
+def test_a42_snapshot_without_budget_index_reclaims_nothing() -> None:
+    tok = windows_loader.zip_member_token
+    members = {f"resources/app/n{i}.js": b"var a = 1;" for i in range(3)}
+    names = sorted(members)
+    base = {
+        "input_kind": "windows_zip", "primary_member": "demo.exe",
+        "zip_excluded_count": 3, "zip_excluded_declared": names,
+    }
+    assert _failed_count(_lazy_win_ctx(base, members)) == 3
+    tokens_only = dict(base, zip_budget_excluded_tokens=[tok(n) for n in names])
+    assert _failed_count(_lazy_win_ctx(tokens_only, members)) == 3
+
+
+def test_a42_reclaim_is_capped_by_budget_count_and_ignores_unindexed_members() -> None:
+    tok = windows_loader.zip_member_token
+    lazy: dict[str, bytes | None] = {"resources/app/a.js": b"var a = 1;", "resources/app/b.js": b"var b = 1;"}
+    prefetched = {"resources/app/p.js": b"var p = 1;"}
+    bundle = {
+        "input_kind": "windows_zip", "primary_member": "demo.exe",
+        "zip_excluded_count": 3, "zip_excluded_declared": ["resources/app/a.js"],
+        "zip_budget_excluded_count": 1, "zip_budget_excluded_tokens": [tok("resources/app/a.js")],
+    }
+    assert _failed_count(_lazy_win_ctx(bundle, lazy, prefetched=prefetched)) == 2
+
+    many: dict[str, bytes | None] = {f"resources/app/c{i}.js": b"var c = 1;" for i in range(3)}
+    capped = {
+        "input_kind": "windows_zip", "primary_member": "demo.exe",
+        "zip_excluded_count": 3, "zip_budget_excluded_count": 1,
+        "zip_budget_excluded_tokens": [tok(n) for n in many],
+    }
+    assert _failed_count(_lazy_win_ctx(capped, many)) == 2
+
+
+def test_a42_unlisted_budget_member_failing_readback_counts_once() -> None:
+    from fxapk.analyzers.endpoints import EndpointsAnalyzer
+
+    tok = windows_loader.zip_member_token
+    members: dict[str, bytes | None] = dict(_budget_members(4097))
+    names = sorted(members)
+    bundle = {
+        "input_kind": "windows_zip", "primary_member": "demo.exe",
+        "zip_excluded_count": 4097, "zip_excluded_declared": names[:4096],
+        "zip_budget_excluded_count": 4097, "zip_budget_excluded_tokens": [tok(n) for n in names],
+    }
+    unlisted_failing = dict(members)
+    unlisted_failing[names[4096]] = None
+    assert _failed_count(_lazy_win_ctx(bundle, unlisted_failing)) == 1
+
+    listed_failing = dict(members)
+    listed_failing[names[7]] = None
+    assert _failed_count(_lazy_win_ctx(bundle, listed_failing)) == 1
+
+    blob_path = "assets/blob.unknownext"
+    assert EndpointsAnalyzer()._is_resource_target(blob_path, EndpointsAnalyzer()._load_rules(), is_windows=True)
+    with_blob = dict(listed_failing)
+    with_blob[blob_path] = b"opaque-bytes"
+    assert _failed_count(_lazy_win_ctx(bundle, with_blob)) == 1
+
+
+def test_a42_real_zip_loader_emits_complete_budget_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+
+    from fxapk.analyzers.endpoints import EndpointsAnalyzer
+
+    tok = windows_loader.zip_member_token
+    archive = tmp_path / "many.zip"
+    member_names = [f"resources/app/m{i:05d}.js" for i in range(4200)]
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("resources/app/package.json", b'{"name":"demo"}')
+        for name in member_names:
+            zf.writestr(name, b"var a = 1;")
+    monkeypatch.setattr(windows_loader, "MAX_FILES_SNAPSHOT_BYTES", 64)
+    snap = windows_loader.load_windows_sample(archive, AnalysisConfig(online=False), "windows_zip")
+    try:
+        index = json.loads(snap._files[windows_loader.WINDOWS_BUNDLE_META_KEY].decode("utf-8"))
+        excluded = [n for n in ["resources/app/package.json", *member_names] if n not in snap._files]
+        assert index["zip_budget_excluded_count"] > 4096
+        assert len(index["zip_budget_excluded_tokens"]) == index["zip_budget_excluded_count"]
+        assert len(index["zip_excluded_declared"]) == 4096
+        assert index["zip_budget_excluded_tokens"] == sorted(tok(n) for n in excluded)
+        for gone in ("zip_budget_excluded_declared", "zip_integrity_excluded_declared", "zip_integrity_excluded_count"):
+            assert gone not in index
+        assert "zip_other_excluded_tokens" not in index
+
+        original_read = snap.read_file
+        with zipfile.ZipFile(archive) as zf_read:
+            snap.read_file = lambda path: (  # type: ignore[method-assign]
+                original_read(path) if path in snap._files else zf_read.read(path)
+            )
+            res = EndpointsAnalyzer().analyze(snap)
+        assert res.meta["resource_files_read_failed"] == 0
+    finally:
+        snap.close_read_session()
+
+def test_a42_long_member_names_keep_budget_index_when_bundle_json_is_capped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+
+    from fxapk.analyzers.endpoints import EndpointsAnalyzer
+
+    tok = windows_loader.zip_member_token
+    archive = tmp_path / "long_names.zip"
+    member_names = [f"resources/app/{'长' * 160}{i:05d}.js" for i in range(4097)]
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("resources/app/package.json", b'{"name":"demo"}')
+        for name in member_names:
+            zf.writestr(name, b"var a = 1;")
+    monkeypatch.setattr(windows_loader, "MAX_FILES_SNAPSHOT_BYTES", 64)
+    snap = windows_loader.load_windows_sample(archive, AnalysisConfig(online=False), "windows_zip")
+    try:
+        index = json.loads(snap._files[windows_loader.WINDOWS_BUNDLE_META_KEY].decode("utf-8"))
+        excluded = [n for n in ["resources/app/package.json", *member_names] if n not in snap._files]
+        assert index["omitted_keys"] == ["member_notes"]
+        assert "omitted" not in index
+        assert "zip_excluded_declared" not in index
+        assert index["zip_budget_excluded_count"] == len(index["zip_budget_excluded_tokens"])
+        assert index["zip_budget_excluded_tokens"] == sorted(tok(n) for n in excluded)
+        assert index["zip_excluded_count"] >= index["zip_budget_excluded_count"]
+
+        original_read = snap.read_file
+        with zipfile.ZipFile(archive) as zf_read:
+            snap.read_file = lambda path: (  # type: ignore[method-assign]
+                original_read(path) if path in snap._files else zf_read.read(path)
+            )
+            res = EndpointsAnalyzer().analyze(snap)
+        assert res.meta["resource_files_read_failed"] == 0
+    finally:
+        snap.close_read_session()
+
+def test_a42_capped_bundle_dedupes_non_budget_exclusions_by_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import struct
+    import zipfile
+
+    from fxapk.analyzers.endpoints import EndpointsAnalyzer
+
+    tok = windows_loader.zip_member_token
+    archive = tmp_path / "long_names_crc.zip"
+    crc_name = "resources/app/aaa_crc.js"
+    member_names = [f"resources/app/{'长' * 160}{i:05d}.js" for i in range(4097)]
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("resources/app/package.json", b'{"name":"demo"}')
+        crc_info = zipfile.ZipInfo(crc_name)
+        crc_info.compress_type = zipfile.ZIP_STORED
+        zf.writestr(crc_info, b"var c = 3;")
+        for name in member_names:
+            zf.writestr(name, b"var a = 1;")
+    raw = bytearray(archive.read_bytes())
+    with zipfile.ZipFile(archive) as zf_probe:
+        header_offset = zf_probe.getinfo(crc_name).header_offset
+    name_len, extra_len = struct.unpack_from("<HH", raw, header_offset + 26)
+    data_start = header_offset + 30 + name_len + extra_len
+    raw[data_start] = (raw[data_start] + 1) % 256
+    archive.write_bytes(bytes(raw))
+
+    monkeypatch.setattr(windows_loader, "MAX_FILES_SNAPSHOT_BYTES", 64)
+    snap = windows_loader.load_windows_sample(archive, AnalysisConfig(online=False), "windows_zip")
+    try:
+        index = json.loads(snap._files[windows_loader.WINDOWS_BUNDLE_META_KEY].decode("utf-8"))
+        excluded = [
+            n for n in ["resources/app/package.json", *member_names] if n not in snap._files
+        ]
+        assert index["omitted_keys"] == ["member_notes"]
+        assert "omitted" not in index
+        assert "zip_excluded_declared" not in index
+        assert index["zip_other_excluded_tokens"] == [tok(crc_name)]
+        assert index["zip_budget_excluded_count"] == len(index["zip_budget_excluded_tokens"])
+        assert index["zip_budget_excluded_tokens"] == sorted(tok(n) for n in excluded)
+        assert index["zip_excluded_count"] == index["zip_budget_excluded_count"] + 1
+
+        original_read = snap.read_file
+        with zipfile.ZipFile(archive) as zf_read:
+            snap.read_file = lambda path: (  # type: ignore[method-assign]
+                original_read(path)
+                if path in snap._files
+                else (None if path == crc_name else zf_read.read(path))
+            )
+            res = EndpointsAnalyzer().analyze(snap)
+        assert res.meta["resource_files_read_failed"] == 1
+    finally:
+        snap.close_read_session()
+
+
+def test_a42_capped_bundle_drops_name_list_before_budget_tokens() -> None:
+    names = [f"resources/app/{'x' * 600}{i:05d}.js" for i in range(4096)]
+    tokens = sorted(windows_loader.zip_member_token(f"resources/app/b{i}.js") for i in range(8))
+    data = windows_loader._encode_bundle({
+        "platform": "windows", "input_kind": "windows_zip", "zip_excluded_count": 4104,
+        "zip_excluded_declared": names, "zip_budget_excluded_count": 8,
+        "zip_budget_excluded_tokens": tokens,
+        "zip_other_excluded_tokens": sorted(windows_loader.zip_member_token(n) for n in names),
+    })
+    assert len(data) <= windows_loader.MAX_BUNDLE_JSON_BYTES
+    index = json.loads(data.decode("utf-8"))
+    assert index["omitted_keys"] == ["*"]
+    assert "zip_excluded_declared" not in index
+    assert index["zip_budget_excluded_tokens"] == tokens
+    assert index["zip_budget_excluded_count"] == 8
+    assert index["zip_excluded_count"] == 4104
+    assert index["zip_other_excluded_tokens"] == sorted(windows_loader.zip_member_token(n) for n in names)
+
+
+def test_a42_readback_index_never_displaces_baseline_bundle_content() -> None:
+    def summary_with_imports(dll_count: int) -> dict[str, Any]:
+        names = [f"resources/app/n{i:05d}.js" for i in range(3000)]
+        return {
+            "platform": "windows", "input_kind": "windows_zip",
+            "pe": {
+                "imports": {f"lib{i:04d}.dll": ["f" * 40 for _ in range(40)] for i in range(dll_count)},
+                "exports": [],
+            },
+            "zip_excluded_count": 3000, "zip_excluded_declared": names,
+            "zip_budget_excluded_count": 3000,
+            "zip_budget_excluded_tokens": sorted(windows_loader.zip_member_token(n) for n in names),
+        }
+
+    def baseline_encoding(summary: dict[str, Any]) -> bytes:
+        return windows_loader._encode_bundle(
+            {k: v for k, v in summary.items() if k not in windows_loader._ZIP_READBACK_INDEX_KEYS}
+        )
+
+    summary = summary_with_imports(1130)
+    baseline = baseline_encoding(summary)
+    assert len(baseline) <= windows_loader.MAX_BUNDLE_JSON_BYTES
+    assert len(baseline) + 3000 * 35 > windows_loader.MAX_BUNDLE_JSON_BYTES
+    data = windows_loader._encode_bundle(summary)
+    assert len(data) <= windows_loader.MAX_BUNDLE_JSON_BYTES
+    index = json.loads(data.decode("utf-8"))
+    assert "omitted_keys" not in index
+    assert len(index["pe"]["imports"]) == 1130
+    assert "zip_excluded_declared" not in index
+    assert len(index["zip_budget_excluded_tokens"]) == 3000
+    assert index["zip_budget_excluded_count"] == 3000
+
+    summary = summary_with_imports(1155)
+    baseline = baseline_encoding(summary)
+    data = windows_loader._encode_bundle(summary)
+    assert data == baseline
+    index = json.loads(data.decode("utf-8"))
+    assert len(index["pe"]["imports"]) == 1155
+    assert len(index["zip_excluded_declared"]) == 3000
+    for key in windows_loader._ZIP_READBACK_INDEX_KEYS:
+        assert key not in index
+
+
+def test_a42_many_long_named_integrity_exclusions_keep_both_token_lists() -> None:
+    tok = windows_loader.zip_member_token
+    names = [f"resources/app/{'长' * 160}{i:05d}.js" for i in range(4096)]
+    budget = [f"resources/app/zz{i:05d}.js" for i in range(1000)]
+    data = windows_loader._encode_bundle({
+        "platform": "windows", "input_kind": "windows_zip", "zip_excluded_count": 5096,
+        "zip_excluded_declared": names, "zip_budget_excluded_count": 1000,
+        "zip_budget_excluded_tokens": sorted(tok(n) for n in budget),
+        "zip_other_excluded_tokens": sorted(tok(n) for n in names),
+    })
+    assert len(data) <= windows_loader.MAX_BUNDLE_JSON_BYTES
+    index = json.loads(data.decode("utf-8"))
+    assert "omitted_keys" not in index
+    assert "zip_excluded_declared" not in index
+    assert index["zip_budget_excluded_tokens"] == sorted(tok(n) for n in budget)
+    assert index["zip_other_excluded_tokens"] == sorted(tok(n) for n in names)
+    assert index["zip_budget_excluded_count"] == 1000
+    assert index["zip_excluded_count"] == 5096
+
+
+def test_a42_non_budget_exclusions_are_deduped_by_token_and_never_reclaimed() -> None:
+    tok = windows_loader.zip_member_token
+    bundle = {
+        "input_kind": "windows_zip", "primary_member": "demo.exe",
+        "zip_excluded_count": 3, "zip_budget_excluded_count": 1,
+        "zip_budget_excluded_tokens": [tok("resources/app/a.js")],
+        "zip_other_excluded_tokens": sorted([tok("resources/app/crc1.js"), tok("resources/app/crc2.js")]),
+    }
+    members: dict[str, bytes | None] = {
+        "resources/app/a.js": b"var a = 1;",
+        "resources/app/crc1.js": None,
+        "resources/app/crc2.js": b"var c = 2;",
+    }
+    assert _failed_count(_lazy_win_ctx(bundle, members)) == 2

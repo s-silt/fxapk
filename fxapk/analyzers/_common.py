@@ -68,6 +68,9 @@ __all__ = [
     "ios_directory_resource_gap_count",
     "ios_known_bundle_identifiers",
     "windows_zip_excluded_members",
+    "windows_zip_member_token",
+    "windows_zip_budget_excluded_index",
+    "windows_zip_other_excluded_tokens",
     "windows_resource_gap_count",
     "windows_known_binary_identifiers",
     "mask_windows_version_text",
@@ -224,6 +227,38 @@ def windows_zip_excluded_members(ctx: Any) -> frozenset[str]:
     parsed = _read_windows_bundle_index(ctx)
     raw = parsed.get("zip_excluded_declared")
     return frozenset(m for m in raw if isinstance(m, str)) if isinstance(raw, list) else frozenset()
+
+
+def windows_zip_member_token(path: str) -> str:
+    """Return the fixed-length name digest used by the Windows ZIP budget-exclusion index."""
+    from fxapk.core import windows_loader
+
+    return windows_loader.zip_member_token(path)
+
+
+def windows_zip_budget_excluded_index(ctx: Any) -> tuple[frozenset[str], int]:
+    """Return ``(tokens, count)`` for declared Windows ZIP members excluded ONLY by size/count budget.
+
+    The token set is complete (one name digest per member). Integrity failures
+    (``read_failed``/``member_size_mismatch`` and the like) are never part of it, so an isolated
+    readback can only reclaim budget gaps. Snapshots without the index yield ``(frozenset(), 0)``.
+    """
+    parsed = _read_windows_bundle_index(ctx)
+    raw = parsed.get("zip_budget_excluded_tokens")
+    tokens = frozenset(t for t in raw if isinstance(t, str)) if isinstance(raw, list) else frozenset()
+    count = parsed.get("zip_budget_excluded_count")
+    return tokens, (count if type(count) is int and count > 0 else 0)
+
+
+def windows_zip_other_excluded_tokens(ctx: Any) -> frozenset[str]:
+    """Return name digests of declared Windows ZIP members excluded for non-budget reasons.
+
+    Used only to de-duplicate read failures already counted in ``zip_excluded_count``; these
+    members are never reclaimed by an isolated readback.
+    """
+    parsed = _read_windows_bundle_index(ctx)
+    raw = parsed.get("zip_other_excluded_tokens")
+    return frozenset(t for t in raw if isinstance(t, str)) if isinstance(raw, list) else frozenset()
 
 
 def windows_resource_gap_count(ctx: Any) -> int:
