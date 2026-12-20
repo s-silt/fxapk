@@ -349,6 +349,8 @@ class CryptoAnalyzer(BaseAnalyzer):
                 cov["budget_exhausted"] = 1
                 logger.warning("[%s] 文本资源累计读入达上限 %d，停止", self.name, _MAX_TOTAL_RESOURCE_BYTES)
                 break
+            # 本文件可扫描与计费的上限：单文件前缀上限与剩余累计预算取小。
+            effective_max = min(_MAX_RESOURCE_BYTES, _MAX_TOTAL_RESOURCE_BYTES - total_bytes)
             raw, gap, consumed = read_member_bounded(
                 ctx,
                 self.name,
@@ -356,7 +358,7 @@ class CryptoAnalyzer(BaseAnalyzer):
                 max_bytes=_MAX_DECODE_RESOURCE_BYTES,
             )
             if gap is not None:
-                total_bytes += min(consumed, _MAX_RESOURCE_BYTES)
+                total_bytes += min(consumed, effective_max)
             if gap == "oversize_skipped":
                 cov["oversize_skipped"] = cov.get("oversize_skipped", 0) + 1
                 continue
@@ -368,9 +370,11 @@ class CryptoAnalyzer(BaseAnalyzer):
                 continue
             if not raw or raw[:8] in HBC_MAGICS:
                 continue
-            if len(raw) > _MAX_RESOURCE_BYTES:
+            if len(raw) > effective_max:
                 cov["content_truncated"] = cov.get("content_truncated", 0) + 1
-                raw = raw[:_MAX_RESOURCE_BYTES]
+                if effective_max < _MAX_RESOURCE_BYTES:
+                    cov["budget_exhausted"] = 1
+                raw = raw[:effective_max]
             total_bytes += len(raw)
             try:
                 text = raw.decode("utf-8", errors="ignore")

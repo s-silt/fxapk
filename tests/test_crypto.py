@@ -428,3 +428,39 @@ def test_crypto_over_cap_member_does_not_starve_later_members() -> None:
     assert "CRYPTO-MD5" in {f.id for f in res.findings}
     assert res.meta.get("crypto_oversize_skipped") == 1
     assert "crypto_budget_exhausted" not in res.meta
+
+
+def test_crypto_prefix_respects_remaining_total_budget(monkeypatch) -> None:
+    """A39：剩余累计预算小于单文件前缀上限时，跨界文件只扫剩余预算以内的前缀并记 budget_exhausted，其后的文件不再读取。"""
+    import fxapk.analyzers.crypto as crypto_mod
+
+    head_marker = b'Cipher.getInstance("MD5")'
+    late_marker = b'Cipher.getInstance("RC4")'
+    b_body = bytearray(b"-" * 2000)
+    b_body[: len(head_marker)] = head_marker
+    b_body[150 : 150 + len(late_marker)] = late_marker
+    files = {
+        "assets/a.js": b"-" * 500,
+        "assets/b.js": bytes(b_body),
+        "assets/c.js": b'MessageDigest.getInstance("SHA-1")',
+    }
+    read_paths: list[str] = []
+
+    class _RecordingCtx(FakeContext):
+        def read_file(self, path: str):  # type: ignore[override]
+            read_paths.append(path)
+            return super().read_file(path)
+
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_BYTES", 512)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(crypto_mod, "_MAX_TOTAL_RESOURCE_BYTES", 600)
+        res = CryptoAnalyzer().analyze(_RecordingCtx(files=files))
+    assert _finding_ids(res) == {"CRYPTO-MD5"}
+    assert {ev.location for f in res.findings for ev in f.evidences} == {"assets/b.js"}
+    assert res.meta["crypto_content_truncated"] == 1
+    assert res.meta["crypto_budget_exhausted"] is True
+    assert "assets/c.js" not in read_paths
+
+    res = CryptoAnalyzer().analyze(FakeContext(files=files))
+    assert _finding_ids(res) == {"CRYPTO-MD5", "CRYPTO-RC4", "CRYPTO-SHA1"}
+    assert "crypto_budget_exhausted" not in res.meta
