@@ -498,7 +498,11 @@ def build_control_chains(
             if isinstance(raw_material, Mapping)
             else {"complete": "unknown"}
         )
-        source_host = urlsplit(source_url).hostname if isinstance(source_url, str) and source_url else None
+        try:
+            source_host = urlsplit(source_url).hostname if isinstance(source_url, str) and source_url else None
+        except ValueError:
+            # 畸形 URL（如未闭合的 IPv6 字面量）取不到主机：记为缺失，本条其余字段照常产出。
+            source_host = None
         url_nkey = _norm_chain_ep_key(source_url)
         host_nkey = _norm_chain_ep_key(source_host)
         if url_nkey and url_nkey in ep_contact:
