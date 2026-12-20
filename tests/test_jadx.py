@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,17 @@ def _patch_run_owned(monkeypatch: pytest.MonkeyPatch, handler) -> list[dict]:  #
 
     monkeypatch.setattr(jadx.proctree, "run_owned", _run)
     return calls
+
+
+def _source_identity(path: Path) -> tuple[int, int]:
+    """源文件的完整权限位与（Windows 上的）文件属性，用于比对暂存前后是否被改动。"""
+    info = os.stat(path)
+    return info.st_mode, getattr(info, "st_file_attributes", 0)
+
+
+def _is_write_protected(path: Path) -> bool:
+    """任何身份都没有写权限位（Windows 上即只读属性已置位）。"""
+    return not (os.stat(path).st_mode & 0o222)
 
 
 def _writes(java_body: str, returncode: int = 0, stderr: str = "", *, stdout: str = ""):
@@ -1189,52 +1202,66 @@ def test_run_jadx_windows_bat_uses_direct_java_when_jar_present(
 def test_run_jadx_staging_falls_back_to_bounded_copy_without_mutating_source(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """硬链接跨卷失败时回退为有界流式复制，不改动源文件权限且超限时 fail-closed。"""
+    """只读源的硬链接跨卷失败时回退为有界流式复制，不改动源文件权限且超限时 fail-closed。"""
     import errno
     import stat
 
     sample = tmp_path / "sample.apk"
     sample.write_bytes(b"PK\x03\x04" + b"A" * 64)
-    before_mode = stat.S_IMODE(sample.stat().st_mode)
+    # 仅只读源在非 Windows 口径下才尝试硬链接：固定该口径，使任意宿主都走到回退分支。
+    sample.chmod(stat.S_IREAD)
+    monkeypatch.setattr(jadx, "_is_windows", lambda: False)
+    before = _source_identity(sample)
     out_dir = tmp_path / "out"
     out_dir.mkdir()
+    link_attempts: list[str] = []
 
-    def _fail_link(_src: Any, _dst: Any) -> None:
+    def _fail_link(_src: Any, dst: Any) -> None:
+        link_attempts.append(Path(dst).name)
         raise OSError(errno.EXDEV, "cross-device link")
 
     monkeypatch.setattr(jadx.os, "link", _fail_link)
     copied_seen: list[bytes] = []
+    staged_state: list[tuple[bool, bool]] = []
 
     def _handler(cmd: list[str]) -> proctree.OwnedRun:
-        copied_seen.append(Path(cmd[-1]).read_bytes())
+        staged = Path(cmd[-1])
+        copied_seen.append(staged.read_bytes())
+        staged_state.append((os.path.samefile(staged, sample), _is_write_protected(staged)))
         return _owned(0)
 
-    _patch_run_owned(monkeypatch, _handler)
-    run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
-    assert run.status == "ok"
-    assert copied_seen == [sample.read_bytes()]
-    assert stat.S_IMODE(sample.stat().st_mode) == before_mode
-    assert not (out_dir / "inputs").exists()
+    try:
+        _patch_run_owned(monkeypatch, _handler)
+        run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+        assert run.status == "ok"
+        assert link_attempts == ["input.apk"]
+        assert copied_seen == [sample.read_bytes()]
+        assert staged_state == [(False, True)]
+        assert _source_identity(sample) == before
+        assert not (out_dir / "inputs").exists()
 
-    monkeypatch.setattr(jadx, "_MAX_STAGED_APK_BYTES", 16)
-    called = False
+        monkeypatch.setattr(jadx, "_MAX_STAGED_APK_BYTES", 16)
+        called = False
 
-    def _should_not_run(cmd: list[str]) -> proctree.OwnedRun:
-        nonlocal called
-        called = True
-        return _owned(0)
+        def _should_not_run(cmd: list[str]) -> proctree.OwnedRun:
+            nonlocal called
+            called = True
+            return _owned(0)
 
-    _patch_run_owned(monkeypatch, _should_not_run)
-    failed = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
-    assert failed.status == "failed"
-    assert called is False
-    assert not (out_dir / "inputs").exists()
+        _patch_run_owned(monkeypatch, _should_not_run)
+        failed = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+        assert failed.status == "failed"
+        assert called is False
+        assert not (out_dir / "inputs").exists()
+        assert _source_identity(sample) == before
+    finally:
+        sample.chmod(stat.S_IWRITE | stat.S_IREAD)
 
 
 def test_run_jadx_missing_and_readonly_source_handling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """缺失输入应安全失败；只读源文件走独立复制，不改源属性且能干净清理。"""
+    """缺失输入应安全失败；Windows 口径下只读源文件走独立复制，不改源属性且能干净清理。"""
     import stat
 
     out_dir = tmp_path / "out"
@@ -1255,18 +1282,353 @@ def test_run_jadx_missing_and_readonly_source_handling(
     ro_apk = tmp_path / "readonly.apk"
     ro_apk.write_bytes(b"PK\x03\x04readonly")
     ro_apk.chmod(stat.S_IREAD)
+    before = _source_identity(ro_apk)
+    # 非 Windows 的只读源改走硬链接（见下方 POSIX 用例）；此处固定 Windows 口径。
+    monkeypatch.setattr(jadx, "_is_windows", lambda: True)
+    staged_state: list[tuple[bool, bool, bytes]] = []
+
+    def _inspect(cmd: list[str]) -> proctree.OwnedRun:
+        nonlocal invoked
+        invoked = True
+        staged = Path(cmd[-1])
+        staged_state.append(
+            (os.path.samefile(staged, ro_apk), _is_write_protected(staged), staged.read_bytes())
+        )
+        return _owned(0)
+
     try:
         def _forbid_link(_src: Any, _dst: Any) -> None:
-            raise AssertionError("只读源文件不应走硬链接")
+            raise AssertionError("Windows 口径下只读源文件不应走硬链接")
 
         monkeypatch.setattr(jadx.os, "link", _forbid_link)
+        _patch_run_owned(monkeypatch, _inspect)
         ro_run = JadxAnalyzer()._run_jadx(str(ro_apk), str(out_dir))
         assert ro_run.status == "ok"
         assert invoked is True
+        assert staged_state == [(False, True, b"PK\x03\x04readonly")]
         assert not (out_dir / "inputs").exists()
         assert not (ro_apk.stat().st_mode & stat.S_IWRITE)
+        assert _source_identity(ro_apk) == before
     finally:
         ro_apk.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_run_jadx_writable_source_is_staged_as_readonly_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """可写源不得以硬链接暂存：暂存件是独立的只读副本，源文件权限位与属性保持原样。"""
+    sample = tmp_path / "writable.apk"
+    payload = b"PK\x03\x04" + b"W" * 96
+    sample.write_bytes(payload)
+    before = _source_identity(sample)
+    assert not _is_write_protected(sample)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def _forbid_link(_src: Any, _dst: Any) -> None:
+        raise AssertionError("可写源文件不应走硬链接")
+
+    monkeypatch.setattr(jadx.os, "link", _forbid_link)
+    staged_state: list[tuple[bool, bool, bytes, tuple[int, int]]] = []
+
+    def _handler(cmd: list[str]) -> proctree.OwnedRun:
+        staged = Path(cmd[-1])
+        staged_state.append(
+            (
+                os.path.samefile(staged, sample),
+                _is_write_protected(staged),
+                staged.read_bytes(),
+                _source_identity(sample),
+            )
+        )
+        return _owned(0)
+
+    _patch_run_owned(monkeypatch, _handler)
+    run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+    assert run.status == "ok"
+    assert staged_state == [(False, True, payload, before)]
+    assert not (out_dir / "inputs").exists()
+    assert _source_identity(sample) == before
+    assert sample.read_bytes() == payload
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="只读源硬链接仅用于非 Windows")
+def test_run_jadx_readonly_source_is_hardlinked_on_posix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """POSIX 只读源走硬链接：暂存件与源是同一文件，源权限位不变，清理只移除链接。"""
+    import stat
+
+    sample = tmp_path / "readonly.apk"
+    payload = b"PK\x03\x04" + b"R" * 96
+    sample.write_bytes(payload)
+    sample.chmod(stat.S_IREAD)
+    before = _source_identity(sample)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    staged_state: list[tuple[bool, bytes, tuple[int, int]]] = []
+
+    def _handler(cmd: list[str]) -> proctree.OwnedRun:
+        staged = Path(cmd[-1])
+        staged_state.append(
+            (os.path.samefile(staged, sample), staged.read_bytes(), _source_identity(sample))
+        )
+        return _owned(0)
+
+    try:
+        _patch_run_owned(monkeypatch, _handler)
+        run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+        assert run.status == "ok"
+        assert staged_state == [(True, payload, before)]
+        assert not (out_dir / "inputs").exists()
+        assert _source_identity(sample) == before
+        assert sample.stat().st_nlink == 1
+        assert sample.read_bytes() == payload
+    finally:
+        sample.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="验证 Windows 只读属性")
+def test_run_jadx_readonly_source_is_copied_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Windows 只读源走复制：源的只读属性不变，清理后暂存副本已删除。"""
+    import stat
+
+    sample = tmp_path / "readonly.apk"
+    payload = b"PK\x03\x04" + b"R" * 96
+    sample.write_bytes(payload)
+    sample.chmod(stat.S_IREAD)
+    before = _source_identity(sample)
+    assert before[1] & stat.FILE_ATTRIBUTE_READONLY
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    staged_paths: list[Path] = []
+    staged_state: list[tuple[bool, bool, bytes, tuple[int, int]]] = []
+
+    def _handler(cmd: list[str]) -> proctree.OwnedRun:
+        staged = Path(cmd[-1])
+        staged_paths.append(staged)
+        staged_state.append(
+            (
+                os.path.samefile(staged, sample),
+                _is_write_protected(staged),
+                staged.read_bytes(),
+                _source_identity(sample),
+            )
+        )
+        return _owned(0)
+
+    try:
+        _patch_run_owned(monkeypatch, _handler)
+        run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+        assert run.status == "ok"
+        assert staged_state == [(False, True, payload, before)]
+        assert len(staged_paths) == 1 and not os.path.lexists(staged_paths[0])
+        assert not (out_dir / "inputs").exists()
+        assert _source_identity(sample) == before
+        assert sample.stat().st_nlink == 1
+    finally:
+        sample.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_stage_copy_readonly_marking_failure_aborts_and_removes_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """副本置只读失败必须中止暂存并清掉副本，不得带着可写副本继续执行。"""
+    sample = tmp_path / "writable.apk"
+    sample.write_bytes(b"PK\x03\x04" + b"C" * 32)
+    before = _source_identity(sample)
+    real_chmod = os.chmod
+    chmod_calls: list[tuple[str, int]] = []
+
+    def _chmod_fail_first_staged(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        if Path(path).parent.name == "inputs":
+            chmod_calls.append((Path(path).name, mode))
+            if len(chmod_calls) == 1:
+                raise PermissionError("staged copy cannot be marked read-only")
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(jadx.os, "chmod", _chmod_fail_first_staged)
+    inputs_dir = tmp_path / "direct" / "inputs"
+    inputs_dir.mkdir(parents=True)
+    dst = inputs_dir / "input.apk"
+    with pytest.raises(jadx._StageInputError, match="failed to mark staged copy read-only"):
+        jadx._stage_jadx_input(str(sample), dst, max_bytes=1024, remaining_budget=1024)
+    assert chmod_calls[0] == ("input.apk", 0o444)
+    assert not os.path.lexists(dst)
+    assert _source_identity(sample) == before
+
+    chmod_calls.clear()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    _patch_run_owned(
+        monkeypatch, lambda _cmd: (_ for _ in ()).throw(AssertionError("置只读失败后不应启动"))
+    )
+    run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+    assert run.status == "failed"
+    assert chmod_calls[0] == ("input.apk", 0o444)
+    assert not (out_dir / "inputs").exists()
+    assert _source_identity(sample) == before
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        (0o100444, True),
+        (0o100644, False),
+        (0o100464, False),
+        (0o100446, False),
+    ],
+    ids=["0o444", "0o644", "0o464", "0o446"],
+)
+def test_is_readonly_file_treats_any_write_bit_as_writable(mode: int, expected: bool) -> None:
+    """只读判定看属主/属组/其他三类写位：任一可写即为可写源，不得据此走硬链接。"""
+    import types
+
+    assert jadx._is_readonly_file(types.SimpleNamespace(st_mode=mode)) is expected
+
+
+def test_is_readonly_file_keeps_windows_readonly_attribute_rule() -> None:
+    """Windows 只读属性的判定不变：属性置位即只读，未置位时仍按写位判定。"""
+    import stat
+    import types
+
+    flagged = types.SimpleNamespace(
+        st_mode=0o100666, st_file_attributes=stat.FILE_ATTRIBUTE_READONLY
+    )
+    assert jadx._is_readonly_file(flagged) is True
+    cleared = types.SimpleNamespace(st_mode=0o100666, st_file_attributes=0)
+    assert jadx._is_readonly_file(cleared) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="属组/其他写位仅 POSIX 文件系统可构造")
+def test_run_jadx_group_writable_source_is_copied_on_posix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """POSIX 源权限 0o464（属主不可写、属组可写）仍是可写源：走只读副本而非硬链接。"""
+    import stat
+
+    sample = tmp_path / "group-writable.apk"
+    payload = b"PK\x03\x04" + b"G" * 96
+    sample.write_bytes(payload)
+    sample.chmod(0o464)
+    before = _source_identity(sample)
+    assert stat.S_IMODE(before[0]) == 0o464
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def _forbid_link(_src: Any, _dst: Any) -> None:
+        raise AssertionError("属组可写的源文件不应走硬链接")
+
+    monkeypatch.setattr(jadx.os, "link", _forbid_link)
+    staged_state: list[tuple[bool, bool, bytes, tuple[int, int]]] = []
+
+    def _handler(cmd: list[str]) -> proctree.OwnedRun:
+        staged = Path(cmd[-1])
+        staged_state.append(
+            (
+                os.path.samefile(staged, sample),
+                _is_write_protected(staged),
+                staged.read_bytes(),
+                _source_identity(sample),
+            )
+        )
+        return _owned(0)
+
+    try:
+        _patch_run_owned(monkeypatch, _handler)
+        run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir))
+        assert run.status == "ok"
+        assert staged_state == [(False, True, payload, before)]
+        assert not (out_dir / "inputs").exists()
+        assert _source_identity(sample) == before
+        assert sample.stat().st_nlink == 1
+    finally:
+        sample.chmod(stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_stage_copy_is_removed_even_when_every_chmod_on_it_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """对暂存副本的每次 chmod 都失败（置只读、清理前恢复可写）时，仍须删掉副本再中止。"""
+    sample = tmp_path / "writable.apk"
+    sample.write_bytes(b"PK\x03\x04" + b"P" * 32)
+    before = _source_identity(sample)
+    inputs_dir = tmp_path / "direct" / "inputs"
+    inputs_dir.mkdir(parents=True)
+    dst = inputs_dir / "input.apk"
+    real_chmod = os.chmod
+    denied_modes: list[int] = []
+
+    def _chmod_always_fails_on_staged(path: Any, mode: int, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == dst:
+            denied_modes.append(mode)
+            raise PermissionError("chmod on staged copy is denied")
+        real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(jadx.os, "chmod", _chmod_always_fails_on_staged)
+    with pytest.raises(jadx._StageInputError, match="failed to mark staged copy read-only"):
+        jadx._stage_jadx_input(str(sample), dst, max_bytes=1024, remaining_budget=1024)
+    # 置只读与清理前恢复可写两次 chmod 都被拒，删除仍然执行。
+    assert denied_modes == [0o444, 0o600]
+    assert not os.path.lexists(dst)
+    assert _source_identity(sample) == before
+
+
+@pytest.mark.parametrize("scenario", ["after_run", "after_staging_failure", "stale_leftover"])
+def test_run_jadx_inputs_cleanup_succeeds_on_first_attempt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str
+) -> None:
+    """inputs/ 里是只读副本：三处清理前都先恢复可写，首次删除即成功，不消耗退避重试。"""
+    sample = tmp_path / "writable.apk"
+    payload = b"PK\x03\x04" + b"S" * 64
+    sample.write_bytes(payload)
+    out_dir = tmp_path / "out"
+    inputs_dir = out_dir / "inputs"
+    extra_dex: list[str] = []
+    if scenario == "stale_leftover":
+        # 上次运行异常退出留下的只读副本。
+        inputs_dir.mkdir(parents=True)
+        stale = inputs_dir / "input.apk"
+        stale.write_bytes(b"stale")
+        stale.chmod(0o444)
+    else:
+        out_dir.mkdir()
+    if scenario == "after_staging_failure":
+        extra_dex.append(str(tmp_path / "missing.dex"))
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(jadx.time, "sleep", sleeps.append)
+    staged: list[tuple[str, bool]] = []
+    real_stage = jadx._stage_jadx_input
+
+    def _stage_spy(src: str, dst: Path, **kwargs: Any) -> int:
+        used = real_stage(src, dst, **kwargs)
+        staged.append((dst.name, _is_write_protected(dst)))
+        return used
+
+    monkeypatch.setattr(jadx, "_stage_jadx_input", _stage_spy)
+    seen: list[bytes] = []
+
+    def _handler(cmd: list[str]) -> proctree.OwnedRun:
+        seen.append(Path(cmd[-1]).read_bytes())
+        return _owned(0)
+
+    calls = _patch_run_owned(monkeypatch, _handler)
+    run = JadxAnalyzer()._run_jadx(str(sample), str(out_dir), extra_dex)
+
+    # 前提：清理开始时 inputs/ 里确有只读副本。
+    assert staged == [("input.apk", True)]
+    if scenario == "after_staging_failure":
+        assert run.status == "failed"
+        assert calls == []
+    else:
+        assert run.status == "ok"
+        assert seen == [payload]
+    assert not inputs_dir.exists()
+    # _remove_tree_checked 只在一次删除失败后才退避等待：零次 sleep 即首次删除就成功。
+    assert sleeps == []
 
 
 def test_staging_rejection_skips_degraded_rerun_and_stale_inputs_cleanup(

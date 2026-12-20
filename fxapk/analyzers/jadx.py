@@ -351,11 +351,16 @@ def _is_windows() -> bool:
 
 def _is_readonly_file(info: os.stat_result) -> bool:
     readonly_attr = getattr(stat, "FILE_ATTRIBUTE_READONLY", 0)
-    return bool(getattr(info, "st_file_attributes", 0) & readonly_attr) or not (info.st_mode & stat.S_IWRITE)
+    return bool(getattr(info, "st_file_attributes", 0) & readonly_attr) or not (info.st_mode & 0o222)
 
 
 def _stage_jadx_input(src: str, dst: Path, *, max_bytes: int, remaining_budget: int) -> int:
-    """将单个输入以只读语义暂存到固定安全路径；硬链接不改动源文件权限位。"""
+    """将单个输入以只读语义暂存到固定安全路径，全程不改动源文件的权限位与属性。
+
+    硬链接与源文件共享同一 inode 与属性：可写源的硬链接同样可写，而在 Windows 上给硬链接
+    置只读属性会连带改到源文件。因此仅在源文件本身只读且非 Windows 时使用硬链接；其余情况
+    （源文件可写，或 Windows）走有界流式复制并把副本置为只读，置只读失败即中止并清理副本。
+    """
     try:
         info = os.lstat(src)
     except FileNotFoundError as exc:
@@ -368,16 +373,16 @@ def _stage_jadx_input(src: str, dst: Path, *, max_bytes: int, remaining_budget: 
     limit = min(max_bytes, remaining_budget)
     if limit < 0 or info.st_size > limit:
         raise _StageInputError("input exceeds staging size limit")
-    if _is_readonly_file(info):
-        logger.debug("[jadx] 源文件为只读属性，改为有界流式复制以保障清理：%s", dst.name)
-    else:
+    if _is_readonly_file(info) and not _is_windows():
         try:
             os.link(src, dst)
             return info.st_size
         except FileExistsError as exc:
             raise _StageInputError("staged destination already exists") from exc
         except OSError as exc:
-            logger.debug("[jadx] 硬链接不可用（%s），回退至有界流式复制：%s", type(exc).__name__, dst.name)
+            logger.debug("[jadx] 只读源硬链接不可用（%s），回退至有界流式复制：%s", type(exc).__name__, dst.name)
+    else:
+        logger.debug("[jadx] 源文件可写或处于 Windows，改用有界流式复制并置只读：%s", dst.name)
     written = 0
     try:
         with open(src, "rb") as reader, open(dst, "xb") as writer:
@@ -393,10 +398,14 @@ def _stage_jadx_input(src: str, dst: Path, *, max_bytes: int, remaining_budget: 
             os.chmod(dst, 0o444)
         except OSError as exc:
             logger.warning("[jadx] 设置暂存副本只读权限失败（%s）：%s", type(exc).__name__, dst.name)
+            raise _StageInputError("failed to mark staged copy read-only") from exc
     except Exception:
         if os.path.lexists(dst):
             try:
                 os.chmod(dst, 0o600)
+            except OSError as chmod_exc:
+                logger.debug("[jadx] 失败暂存副本恢复可写异常（%s），仍尝试删除：%s", type(chmod_exc).__name__, dst.name)
+            try:
                 os.unlink(dst)
             except OSError as cleanup_exc:
                 logger.warning("[jadx] 清理失败暂存副本异常（%s）：%s", type(cleanup_exc).__name__, dst.name)
@@ -1365,6 +1374,7 @@ class JadxAnalyzer(BaseAnalyzer):
                 if _is_link_or_reparse(prev_info) or not stat.S_ISDIR(prev_info.st_mode):
                     raise _StageInputError("unsafe pre-existing inputs path")
                 else:
+                    _make_tree_writable(str(inputs_dir))
                     prev_cleanup = _remove_tree_checked(str(inputs_dir))
                     if not prev_cleanup.get("complete") or os.path.lexists(inputs_dir):
                         raise _StageInputError("stale inputs directory cleanup failed")
@@ -1375,6 +1385,7 @@ class JadxAnalyzer(BaseAnalyzer):
             reason = str(exc) if isinstance(exc, _StageInputError) else type(exc).__name__
             logger.warning("[jadx] 输入安全暂存失败（%s），中止本次反编译", reason)
             if created_inputs and os.path.lexists(inputs_dir):
+                _make_tree_writable(str(inputs_dir))
                 _remove_tree_checked(str(inputs_dir))
             return _JadxRun(status="failed", options_digest=digest, process=None)
         launch_cmd = _resolve_jadx_command(jadx_cmd, extra_env)
@@ -1400,6 +1411,7 @@ class JadxAnalyzer(BaseAnalyzer):
             owned = proctree.run_owned(cmd, timeout=timeout, env=env)
         finally:
             if os.path.lexists(inputs_dir):
+                _make_tree_writable(str(inputs_dir))
                 _remove_tree_checked(str(inputs_dir))
         if not owned.ownership_complete:
             # fail closed：没拿到进程树所有权（Job assign/spawn 失败）就没放行 jadx，
