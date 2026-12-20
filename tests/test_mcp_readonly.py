@@ -20,6 +20,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from threading import Barrier, Lock
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -3458,6 +3459,247 @@ def test_mcp_detects_same_length_restored_mtime_source_updates(
         corpus_dir, sample_sha256=ACTIVE_SHA, evidence_id=EVIDENCE_ID
     ) == {"status": "unavailable", "reason": "corpus read failed"}
     assert _snapshot_tree_with_mtime(corpus_dir) == before_corrupt
+
+
+def _open_change_time_ns(mcp_modules: SimpleNamespace, path: Path) -> int | None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        return mcp_modules.corpus_io._file_change_time_ns(fd, os.fstat(fd))
+    finally:
+        os.close(fd)
+
+
+def _wait_for_digest_cache_settle(mcp_modules: SimpleNamespace, *paths: Path) -> None:
+    """Leave ``paths`` untouched for longer than the digest-cache settle window."""
+    for path in paths:
+        assert _open_change_time_ns(mcp_modules, path) is not None, (
+            "kernel change time unavailable on the test filesystem"
+        )
+    time.sleep(mcp_modules.corpus_io._FILE_HASH_SETTLE_NS / 1_000_000_000 + 0.25)
+
+
+def _lstat_signature(path: Path) -> tuple[int, int, int, int]:
+    st = os.lstat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def test_mcp_file_digest_cache_reuses_only_settled_unchanged_files(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Digests are cached by (st_dev, st_ino, st_size, st_mtime_ns) and reused only while the kernel change time agrees."""
+    cio = mcp_modules.corpus_io
+    cio._clear_file_hash_cache()
+    corpus_dir = _make_corpus_dir(tmp_path, "mcp_digest_cache")
+    target = corpus_dir / "manifest.jsonl"
+    target.write_bytes(b'{"case":"case-alpha"}\n' * 64)
+    extras: list[Path] = []
+    for index in range(cio._FILE_HASH_CACHE_MAX + 2):
+        extra = corpus_dir / f"extra_{index:02d}.jsonl"
+        extra.write_bytes(f'{{"n":{index}}}\n'.encode("ascii"))
+        extras.append(extra)
+
+    def _digest(
+        name: str = "manifest.jsonl",
+        *,
+        max_line_bytes: int | None = cio.MAX_LINE_BYTES,
+    ) -> str | None:
+        return cio._hash_bounded_regular_file(
+            corpus_dir,
+            (name,),
+            max_bytes=cio.MAX_MANIFEST_BYTES,
+            max_line_bytes=max_line_bytes,
+            missing_ok=True,
+        )
+
+    def _actual(path: Path = target) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    # 1. A file changed within the settle window is never cached: every call rehashes.
+    assert _digest() == _actual()
+    assert _digest() == _actual()
+    assert len(cio._FILE_HASH_CACHE) == 0
+
+    # 2. Once settled, the digest is cached under the stat tuple plus the read limits,
+    #    and a repeat call returns the cached value without rereading the file.
+    _wait_for_digest_cache_settle(mcp_modules, target)
+    first = _digest()
+    assert first == _actual()
+    signature = _lstat_signature(target)
+    key = (signature, cio.MAX_MANIFEST_BYTES, cio.MAX_LINE_BYTES)
+    assert list(cio._FILE_HASH_CACHE) == [key]
+    change_ns, cached = cio._FILE_HASH_CACHE[key]
+    assert cached == first
+    assert change_ns == _open_change_time_ns(mcp_modules, target)
+    sentinel = "0" * 64
+    cio._FILE_HASH_CACHE[key] = (change_ns, sentinel)
+    assert _digest() == sentinel
+    cio._FILE_HASH_CACHE[key] = (change_ns, first)
+
+    #    A cached digest is returned only after the same end-of-read identity check
+    #    as a full hash and an unchanged change time; anything else fails closed.
+    real_change_time = cio._file_change_time_ns
+    real_lstat_strict = cio._lstat_strict
+    with monkeypatch.context() as scoped:
+        hit_change_time_calls = 0
+
+        def _change_time_moving_on_recheck(fileno: int, fst: os.stat_result) -> int | None:
+            nonlocal hit_change_time_calls
+            hit_change_time_calls += 1
+            value = real_change_time(fileno, fst)
+            return value + 1 if hit_change_time_calls == 2 and value is not None else value
+
+        scoped.setattr(cio, "_file_change_time_ns", _change_time_moving_on_recheck)
+        with pytest.raises(cio.CorpusReadError, match="corpus file modified during read"):
+            _digest()
+        assert hit_change_time_calls == 2
+    with monkeypatch.context() as scoped:
+
+        def _lstat_with_moved_mtime(path: Path, error_cls: type[Exception], msg: str) -> Any:
+            st = real_lstat_strict(path, error_cls, msg)
+            if Path(path) != target:
+                return st
+            return SimpleNamespace(
+                st_mode=st.st_mode,
+                st_nlink=st.st_nlink,
+                st_dev=st.st_dev,
+                st_ino=st.st_ino,
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns + 1,
+                st_file_attributes=getattr(st, "st_file_attributes", 0),
+            )
+
+        scoped.setattr(cio, "_lstat_strict", _lstat_with_moved_mtime)
+        with pytest.raises(cio.CorpusReadError, match="corpus file modified during read"):
+            _digest()
+    assert _digest() == first
+
+    # 3. Different read limits never share an entry.
+    assert _digest(max_line_bytes=None) == first
+    assert len(cio._FILE_HASH_CACHE) == 2
+
+    # 4. Same-length in-place rewrite with a restored mtime: the stat tuple is identical,
+    #    the kernel change time moved, so the file is rehashed and the stale entry dropped.
+    _overwrite_in_place_preserving_stat(target, b"case-alpha", b"case-bravo")
+    assert _lstat_signature(target) == signature
+    rewritten = _digest()
+    assert rewritten == _actual()
+    assert rewritten != first
+    assert key not in cio._FILE_HASH_CACHE
+
+    # 5. The cache stays bounded.
+    for extra in extras:
+        assert _digest(extra.name) == _actual(extra)
+    assert len(cio._FILE_HASH_CACHE) == cio._FILE_HASH_CACHE_MAX
+
+    # 6. A change time that moves while the file is being hashed keeps the digest
+    #    out of the cache.
+    cio._clear_file_hash_cache()
+    change_time_calls = 0
+
+    def _moving_change_time(fileno: int, fst: os.stat_result) -> int | None:
+        nonlocal change_time_calls
+        change_time_calls += 1
+        value = real_change_time(fileno, fst)
+        return value if change_time_calls == 1 or value is None else value + 1
+
+    monkeypatch.setattr(cio, "_file_change_time_ns", _moving_change_time)
+    assert _digest(extras[0].name) == _actual(extras[0])
+    assert change_time_calls == 2
+    assert len(cio._FILE_HASH_CACHE) == 0
+
+
+@pytest.mark.parametrize("derived", [False, True], ids=["jsonl", "derived_sqlite"])
+def test_mcp_settled_digest_cache_still_detects_same_length_restored_mtime_updates(
+    tmp_path: Path,
+    mcp_modules: SimpleNamespace,
+    derived: bool,
+) -> None:
+    """With every source digest cached, same-length restored-mtime edits are still detected."""
+    from fxapk.core import corpus
+
+    cio = mcp_modules.corpus_io
+    cio._clear_file_hash_cache()
+    cio._clear_verified_authority_cache()
+
+    def _make(name: str) -> Path:
+        if derived:
+            corpus_dir = _make_private_derived_corpus_dir(tmp_path, name)
+            _populate_modern_derived_corpus(corpus_dir)
+            corpus.load_materialized_manifest(corpus_dir, use_derived_index=True)
+        else:
+            corpus_dir = _make_corpus_dir(tmp_path, name)
+            _populate_synthetic_corpus(corpus_dir)
+        return corpus_dir
+
+    cross_call_dir = _make("mcp_cached_cross_call")
+    token_dir = _make("mcp_cached_token")
+    sources = [
+        corpus_dir / fname
+        for corpus_dir in (cross_call_dir, token_dir)
+        for fname in ("manifest.jsonl", "catalog.jsonl")
+    ]
+    _wait_for_digest_cache_settle(mcp_modules, *sources)
+
+    def _cached_signatures() -> set[tuple[int, int, int, int]]:
+        return {key[0] for key in cio._FILE_HASH_CACHE}
+
+    # Warm both corpora: repeat reads agree and all four source digests are cached.
+    initial_entries = cio.read_manifest_entries(cross_call_dir)
+    assert cio.read_manifest_entries(cross_call_dir) == initial_entries
+    snap_entries, snap_token = cio.read_manifest_entries_with_snapshot(token_dir)
+    assert cio.read_manifest_entries(token_dir) == snap_entries
+    assert _cached_signatures() == {_lstat_signature(path) for path in sources}
+
+    # 1. Cross-call: same-length in-place catalog.jsonl update with restored mtime_ns.
+    _overwrite_in_place_preserving_stat(
+        cross_call_dir / "catalog.jsonl",
+        b"case-alpha",
+        b"case-bravo",
+    )
+    after_cat_entries = cio.read_manifest_entries(cross_call_dir)
+    active_after_cat = next(
+        r for r in after_cat_entries if r["sample_sha256"] == ACTIVE_SHA
+    )
+    assert "case-bravo" in active_after_cat["case_ids"]
+    assert "case-alpha" not in active_after_cat["case_ids"]
+
+    # 2. Cross-call: same-length in-place manifest.jsonl update with restored mtime_ns
+    #    while the manifest digest is still cached.
+    updated_pkg = "com.example.fixture.actv02"
+    assert len(updated_pkg) == len(ACTIVE_PKG)
+    assert _lstat_signature(cross_call_dir / "manifest.jsonl") in _cached_signatures()
+    _overwrite_in_place_preserving_stat(
+        cross_call_dir / "manifest.jsonl",
+        ACTIVE_PKG.encode("utf-8"),
+        updated_pkg.encode("utf-8"),
+    )
+    after_man_entries = cio.read_manifest_entries(cross_call_dir)
+    assert (
+        mcp_modules.projection.corpus_match(after_man_entries, package_name=updated_pkg)[
+            "match_count"
+        ]
+        == 1
+    )
+    assert (
+        mcp_modules.projection.corpus_match(after_man_entries, package_name=ACTIVE_PKG)[
+            "match_count"
+        ]
+        == 0
+    )
+
+    # 3. Between snapshot capture and verified_report_bytes: an unchanged corpus still
+    #    reads, a same-length restored-mtime change fails closed.
+    selected_active = next(r for r in snap_entries if r["sample_sha256"] == ACTIVE_SHA)
+    assert cio.verified_report_bytes(token_dir, selected_active, _snapshot=snap_token)
+    _overwrite_in_place_preserving_stat(
+        token_dir / "catalog.jsonl",
+        b"case-alpha",
+        b"case-delta",
+    )
+    with pytest.raises(cio.CorpusReadError, match="corpus modified during read"):
+        cio.verified_report_bytes(token_dir, selected_active, _snapshot=snap_token)
 
 
 @pytest.mark.parametrize(
