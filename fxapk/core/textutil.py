@@ -68,6 +68,9 @@ def strip_url_tail(url: str) -> str:
     return url if end == len(url) else url[:end]
 
 
+#: 端口最多 5 位十进制数字（上限 65535）；先限长再 int()，超长数字串不触发整数转换长度上限。
+_MAX_PORT_DIGITS = 5
+
 
 def host_from_url(url: str) -> str:
     """从 URL 取 host（去 scheme / userinfo / port / path）。失败返回空。"""
@@ -90,6 +93,7 @@ def host_from_url(url: str) -> str:
         rest = after[end + 1 :]
         if rest and not (
             rest.startswith(":")
+            and 1 <= len(rest) - 1 <= _MAX_PORT_DIGITS
             and rest[1:].isascii()
             and rest[1:].isdigit()
             and 1 <= int(rest[1:]) <= 65535
@@ -99,7 +103,10 @@ def host_from_url(url: str) -> str:
     if ":" in after:
         host_part, port_part = after.split(":", 1)
         if port_part and not (
-            port_part.isascii() and port_part.isdigit() and 1 <= int(port_part) <= 65535
+            len(port_part) <= _MAX_PORT_DIGITS
+            and port_part.isascii()
+            and port_part.isdigit()
+            and 1 <= int(port_part) <= 65535
         ):
             return ""
         after = host_part

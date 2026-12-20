@@ -89,3 +89,24 @@ def test_ipv6_url_host_validation_and_tail_stripping() -> None:
     assert host_from_url(h + "[2001:db8::1]:80\u00b2/x") == ""
     assert host_from_url(h + "example.com:99999/x") == ""
 
+
+def test_host_from_url_rejects_overlong_port_digits_without_raising() -> None:
+    """端口数字串超过 5 位直接判无效：5000 位数字既不触发整数转换长度上限异常，也不被当成合法端口。"""
+    from fxapk.core.textutil import host_from_url
+
+    h = "https" + "://"
+    # 带前导零、数值为 443 的 5000 位端口串：不限长就 int() 的实现在解释器设有整数转换位数上限时
+    # 抛异常，上限关闭时则按端口 443 误收主机——两种解释器配置下都能检出。
+    overlong = "0" * 4997 + "443"
+    assert host_from_url(f"{h}[2001:db8::1]:{overlong}/api") == ""
+    assert host_from_url(f"{h}host.example.test:{overlong}/api") == ""
+    assert host_from_url(f"{h}[2001:db8::1]:{overlong}") == ""
+    assert host_from_url(f"{h}host.example.test:{overlong}") == ""
+    # 6 位数字即超长（含前导零写法），5 位以内仍按数值范围判定。
+    assert host_from_url(f"{h}[2001:db8::1]:165535/api") == ""
+    assert host_from_url(f"{h}host.example.test:065535/api") == ""
+    assert host_from_url(f"{h}[2001:db8::1]:65535/api") == "[2001:db8::1]"
+    assert host_from_url(f"{h}host.example.test:65535/api") == "host.example.test"
+    assert host_from_url(f"{h}host.example.test:00443/api") == "host.example.test"
+    assert host_from_url(f"{h}host.example.test:65536/api") == ""
+    assert host_from_url(f"{h}[2001:db8::1]:0/api") == ""
