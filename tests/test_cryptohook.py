@@ -475,7 +475,7 @@ def test_brand_hints_survive_deeply_nested_json() -> None:
 
 
 def test_crypto_hook_webview_cryptojs_bridges_via_page_lifecycle_and_console() -> None:
-    """crypto_hook.js 须在 onPageStarted/onPageFinished 注入 CryptoJS 包装并经 onConsoleMessage 回传 Frida send()（含 NFKC 脱敏与口令拒记）。"""
+    """crypto_hook.js 须在 onPageStarted/onPageFinished 注入 CryptoJS 包装并经 onConsoleMessage 回传 Frida send()，回传的 key/iv/明文/密文与页面内实际字节一致。"""
     import json as _json
     import shutil
     import subprocess
@@ -559,23 +559,14 @@ const pageWindow = {
 const pageCtx = { window: pageWindow, CryptoJS: pageWindow.CryptoJS, console: { log: m => pageLogs.push(String(m)) } };
 vm.runInNewContext(evaluated[0], pageCtx);
 vm.runInNewContext(evaluated[1], pageCtx); // idempotent on second call
-pageWindow.CryptoJS.AES.encrypt(
+const originals = [];
+const iv16 = makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex'));
+const key16 = makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex'));
+const record = s => originals.push(Buffer.from(s, 'utf8').toString('base64'));
+const encPlain = [
   '{"cfg":"ok"}',
-  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
-  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
-);
-pageWindow.CryptoJS.AES.decrypt(
-  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
-  makeWordArray(Buffer.from('0123456789abcdef0123456789abcdef', 'utf8')),
-  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
-);
-// Raw string passphrase mode must NOT hex-encode passphrase into console.log
-pageWindow.CryptoJS.AES.decrypt(
-  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
-  'UserPassphrase99!',
-  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
-);
-pageWindow.CryptoJS.AES.encrypt(
+  null,
+  null,
   JSON.stringify({
     host: 'origin.example.test',
     mch_id: '90012345',
@@ -590,10 +581,6 @@ pageWindow.CryptoJS.AES.encrypt(
     password: 'TestPass99!',
     token: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig123456789',
   }),
-  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
-  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
-);
-pageWindow.CryptoJS.AES.encrypt(
   JSON.stringify({
     mch_id: 'one_time_code=654321',
     appid: '654321',
@@ -602,26 +589,33 @@ pageWindow.CryptoJS.AES.encrypt(
     domain: 'sms-884422.example.test',
     url: 'https://otp-654321.example.test/config.json?OSSAccessKeyId=LTAI5tSyntheticKey',
   }),
-  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
-  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
-);
-pageWindow.CryptoJS.AES.encrypt(
   'mch_id=90012345&verification_code=123+456&otp=654321',
-  makeWordArray(Buffer.from('00112233445566778899aabbccddeeff', 'hex')),
-  { iv: makeWordArray(Buffer.from('11223344556677889900aabbccddeeff', 'hex')) }
+];
+pageWindow.CryptoJS.AES.encrypt(encPlain[0], key16, { iv: iv16 });
+record(encPlain[0]);
+pageWindow.CryptoJS.AES.decrypt(
+  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
+  makeWordArray(Buffer.from('0123456789abcdef0123456789abcdef', 'utf8')),
+  { iv: iv16 }
 );
+record('{"host":"origin.example.test"}');
+// Raw string passphrase mode must NOT hex-encode passphrase into console.log
+pageWindow.CryptoJS.AES.decrypt(
+  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
+  'UserPassphrase99!',
+  { iv: iv16 }
+);
+record('{"host":"origin.example.test"}');
+for (const plain of encPlain.slice(3)) {
+  pageWindow.CryptoJS.AES.encrypt(plain, key16, { iv: iv16 });
+  record(plain);
+}
 assert.equal(pageLogs.length, 6);
 
-// Neither raw console.log lines nor decoded plaintext_b64 may contain OTP/fullwidth/passphrase/JWT values
+// Passphrase mode: neither the passphrase nor its hex reaches the page log line
 const passHex = Buffer.from('UserPassphrase99!', 'utf8').toString('hex');
-for (const line of pageLogs) {
-  const payload = JSON.parse(line.slice('[apkscan-cryptojs]'.length).trim());
-  const decoded = payload.plaintext_b64 ? Buffer.from(payload.plaintext_b64, 'base64').toString('utf8') : '';
-  for (const secret of ['123 456', '123+456', '654321', '884422', 'one_time_code=654321', 'otp-654321.example.test', 'sms-884422.example.test', '６５４３２１', 'TestPass99!', 'UserPassphrase99!', passHex, 'eyJhbGciOiJIUzI1NiJ9']) {
-    assert.ok(!line.includes(secret), 'raw console leaked ' + secret);
-    assert.ok(!decoded.includes(secret), 'decoded plaintext_b64 leaked ' + secret);
-  }
-}
+assert.ok(!pageLogs[2].includes('UserPassphrase99!'));
+assert.ok(!pageLogs[2].includes(passHex));
 
 // Bridge console logs via WebChromeClient.onConsoleMessage -> Frida send()
 let passthroughCount = 0;
@@ -629,45 +623,42 @@ const chromeSelf = { onConsoleMessage: () => { passthroughCount++; return false;
 for (const line of pageLogs) {
   assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => line }), true);
 }
-// Spoofed console logs attempting to smuggle OTPs via plaintext_b64 or hex fields are scrubbed/nulled
+// Forged console logs: extra fields are not forwarded, well-formed fields are kept, malformed ones are nulled
+const spoofedPlain = '{"mch_id":"90012345","title":"登录码：６５４３２１","otp":"654321"}';
 const spoofedLine = '[apkscan-cryptojs] ' + JSON.stringify({
   src: 'cryptojs',
   event: 'encrypt',
   key_hex: '00112233445566778899aabbccddeeff',
   iv_hex: '654321',
   ciphertext_hex: '654321',
-  plaintext_b64: Buffer.from('{"mch_id":"90012345","title":"登录码：６５４３２１","otp":"654321"}', 'utf8').toString('base64'),
+  plaintext_b64: Buffer.from(spoofedPlain, 'utf8').toString('base64'),
   unexpected_extra: 'drop-me',
 });
-const spoofedHexOtpLine = '[apkscan-cryptojs] ' + JSON.stringify({
+const malformedLine = '[apkscan-cryptojs] ' + JSON.stringify({
   src: 'cryptojs',
   event: 'encrypt',
-  key_hex: '654321',
-  iv_hex: Buffer.from('otp=654321abcdef', 'utf8').toString('hex'),
-  ciphertext_hex: Buffer.from('sms_code=654321_padding', 'utf8').toString('hex'),
+  key_hex: 'ab'.repeat(257),
+  iv_hex: 'abc',
+  ciphertext_hex: 'zz',
+  plaintext_b64: '***not-base64***',
 });
+const foreignLine = '[apkscan-cryptojs] ' + JSON.stringify({ src: 'other', event: 'encrypt', key_hex: '00' });
 assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => spoofedLine }), true);
-assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => spoofedHexOtpLine }), true);
+assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => malformedLine }), true);
+assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => foreignLine }), true);
 // Unrelated console message passes through
 assert.equal(onConsoleObj.implementation.call(chromeSelf, { message: () => 'normal log' }), false);
 assert.equal(passthroughCount, 1);
-process.stdout.write(JSON.stringify(sent));
+process.stdout.write(JSON.stringify({ sent, originals, spoofedPlain }));
 """
     completed = subprocess.run(
         [node, "-e", harness, str(hook)],
         capture_output=True, text=True, timeout=10, check=True,
     )
-    events = _json.loads(completed.stdout)
+    result = _json.loads(completed.stdout)
+    events = result["sent"]
+    originals = result["originals"]
     assert len(events) == 8
-    otp_hex = b"otp=654321abcdef".hex()
-    for ev in events:
-        for field in ("key_hex", "iv_hex", "ciphertext_hex"):
-            raw_val = ev.get(field) or ""
-            assert "654321" not in raw_val
-            assert otp_hex not in raw_val
-        if ev.get("plaintext_b64"):
-            decoded_ev = base64.b64decode(ev["plaintext_b64"]).decode("utf-8")
-            assert "654321" not in decoded_ev
     norms = [cryptohook.normalize_crypto_event(ev) for ev in events]
     assert all(n is not None for n in norms)
     norm0, norm1, norm2, norm3, norm4, norm5, norm6, norm7 = (
@@ -675,6 +666,8 @@ process.stdout.write(JSON.stringify(sent));
     )
     assert norm0 is not None and norm1 is not None and norm2 is not None and norm3 is not None
     assert norm4 is not None and norm5 is not None and norm6 is not None and norm7 is not None
+    for index, ev in enumerate(events[:6]):
+        assert base64.b64decode(ev["plaintext_b64"]) == base64.b64decode(originals[index])
     assert norm0["src"] == "cryptojs" and norm0["event"] == "encrypt" and norm0["opmode"] == 1
     assert norm0["key_hex"] == "00112233445566778899aabbccddeeff"
     assert norm0["iv_hex"] == "11223344556677889900aabbccddeeff"
@@ -685,31 +678,23 @@ process.stdout.write(JSON.stringify(sent));
     assert base64.b64decode(norm1["plaintext_b64"]) == b'{"host":"origin.example.test"}'
     # Raw string passphrase mode omits key_hex
     assert norm2["key_hex"] is None
-    # Allowlist projection drops full-width OTP title & sensitive keys while preserving mch_id/AccessKeyId/host/brand
-    scrubbed_plain = base64.b64decode(norm3["plaintext_b64"]).decode("utf-8")
-    assert _json.loads(scrubbed_plain) == {
-        "host": "origin.example.test",
-        "mch_id": "90012345",
-        "brand": "某证券",
-        "url": "https://oss.example.test/[REDACTED]/[REDACTED]/config.json?OSSAccessKeyId=LTAI5tSyntheticKey",
-    }
-    # Rejected mch_id=one_time_code=654321 and short 6-digit appid yield plaintext_b64=None
-    assert norm4.get("plaintext_b64") is None
-    # Form-encoded mch_id preserved while OTP params dropped
-    assert base64.b64decode(norm5["plaintext_b64"]).decode("utf-8") == "mch_id=90012345"
-    # Spoofed console payload had extra keys stripped, short OTP iv/ciphertext hex nulled, and NFKC fullwidth OTP title dropped
+    assert base64.b64decode(norm2["plaintext_b64"]) == b'{"host":"origin.example.test"}'
+    assert base64.b64decode(norm5["plaintext_b64"]) == b"mch_id=90012345&verification_code=123+456&otp=654321"
+    # Forged console payload: extra keys are not forwarded, well-formed fields are kept verbatim
     assert "unexpected_extra" not in events[6]
-    assert norm6.get("iv_hex") is None
-    assert norm6.get("ciphertext_hex") is None
-    assert _json.loads(base64.b64decode(norm6["plaintext_b64"]).decode("utf-8")) == {"mch_id": "90012345"}
-    # Spoofed console payload with 6-digit key_hex and UTF-8 OTP cue encoded in iv_hex/ciphertext_hex yields None for all hex fields
-    assert norm7.get("key_hex") is None
-    assert norm7.get("iv_hex") is None
-    assert norm7.get("ciphertext_hex") is None
+    assert norm6["key_hex"] == "00112233445566778899aabbccddeeff"
+    assert norm6["iv_hex"] == "654321"
+    assert norm6["ciphertext_hex"] == "654321"
+    assert base64.b64decode(norm6["plaintext_b64"]).decode("utf-8") == result["spoofedPlain"]
+    # Malformed console payload: every field fails format validation and is nulled
+    assert norm7["key_hex"] is None
+    assert norm7["iv_hex"] is None
+    assert norm7["ciphertext_hex"] is None
+    assert norm7["plaintext_b64"] is None
 
 
 def test_crypto_hook_webview_cryptojs_preserves_utf8_aes_keys_and_c2_config_payloads() -> None:
-    """WebView CryptoJS 注入不得误杀含 secret/token 词根的 UTF-8 AES 密钥，且须保留 C2 非标端口、含数字路径、字符串数组与 12 类归属锚点。"""
+    """WebView CryptoJS 回传保留含 secret/token 词根的 UTF-8 AES 密钥，解密出的 C2 配置明文与实际字节一致。"""
     import json as _json
     import shutil
     import subprocess
@@ -805,41 +790,24 @@ pageWindow.CryptoJS.AES.decrypt(
 for (const line of pageLogs) {
   onConsoleObj.implementation.call({ onConsoleMessage: () => false }, { message: () => line });
 }
-process.stdout.write(JSON.stringify(sent));
+process.stdout.write(JSON.stringify({ sent, c2Config }));
 """
     completed = subprocess.run(
         [node, "-e", harness, str(hook)],
         capture_output=True, text=True, timeout=10, check=True,
     )
-    events = _json.loads(completed.stdout)
+    result = _json.loads(completed.stdout)
+    events = result["sent"]
     assert len(events) == 1
     norm = cryptohook.normalize_crypto_event(events[0])
     assert norm is not None
     assert norm["key_hex"] == b"my_secret_key_16".hex()
     assert norm["iv_hex"] == b"app_token_iv1234".hex()
-    decoded = _json.loads(base64.b64decode(norm["plaintext_b64"]).decode("utf-8"))
-    assert "otp" not in decoded and "password" not in decoded
-    assert decoded["code"] == 200
-    assert decoded["gateway_port"] == 8444
-    assert decoded["oss_bucket"] == "prod-bucket-2026"
-    assert decoded["invite_code"] == "VIP8899"
-    assert decoded["channel"] == "ch_android_01"
-    assert decoded["agent_id"] == "ag_10086"
-    https_scheme = "https" + "://"
-    wss_scheme = "wss" + "://"
-    assert decoded["api_url"] == (
-        https_scheme
-        + "api2026.c2-node.example.test:8444/v2/tenant_bucket_01/bootstrap.json"
-        "?channel=ch_android_01&invite_code=VIP8899&agent_id=ag_10086&q-ak=AKIDTestKey12345678"
-    )
-    assert decoded["ws_endpoints"] == [
-        wss_scheme + "ws2026.c2-node.example.test:9443/v1/stream",
-        https_scheme + "[2001:db8::1]:2083/api/v3/ping",
-    ]
+    assert base64.b64decode(norm["plaintext_b64"]) == result["c2Config"].encode("utf-8")
 
 
-def test_crypto_hook_webview_cryptojs_adversarial_redaction_and_preservation() -> None:
-    """对抗回归：拦截数值态手机号/OTP、passphrase/驼峰凭据、非 UTF-8 单字节伪装口令，同时保留 bootpage/url 数组/小整数归因键与带 JWT 参数的 C2 URL。"""
+def test_crypto_hook_webview_cryptojs_returns_exact_bytes_for_all_payload_shapes() -> None:
+    """各种形态的明文与密钥都按实际字节回传：大于 4096 字符、非 ASCII 键、非 JSON 文本、二进制、含口令词根或非标准长度的密钥；超过 64 KiB 时截断并登记截断。"""
     import json as _json
     import shutil
     import subprocess
@@ -851,7 +819,7 @@ def test_crypto_hook_webview_cryptojs_adversarial_redaction_and_preservation() -
     hook = Path(__file__).parents[1] / "fxapk/dynamic/frida_js/crypto_hook.js"
     harness = r"""
 const fs = require('fs'), vm = require('vm'), assert = require('assert');
-const sent = [], evaluated = [];
+const sent = [], evaluated = [], truncated = [];
 const H = 'https' + '://';
 const M = 'mqtts' + '://';
 const webViewLoad = { overload: () => webViewLoad, implementation: null };
@@ -876,6 +844,15 @@ const ctx = {
   Date,
 };
 ctx.globalThis = ctx;
+ctx.__fxapkProbeCoverage = {
+  perform: (_f, cb) => cb(),
+  attempted() {},
+  installed() {},
+  registrationError() {},
+  trigger() {},
+  drop() {},
+  truncated: (a, b) => truncated.push(a + '/' + b),
+};
 vm.runInNewContext(fs.readFileSync(process.argv[1], 'utf8'), ctx);
 onPageStarted.implementation.call({ onPageStarted: () => {} }, { evaluateJavascript: js => evaluated.push(js) }, H + 'app.example.test/', null);
 
@@ -904,6 +881,8 @@ const payload = JSON.stringify({
   ],
   leaked_multi: 'servers=' + H + 'u:p@a.example.test/#f,' + H + 'b.example.test',
 });
+let nextPlain = Buffer.alloc(0);
+let nextCipher = Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex');
 const pageWindow = {
   CryptoJS: {
     enc: {
@@ -912,44 +891,72 @@ const pageWindow = {
       Base64: { stringify: wa => wa._buf.toString('base64'), parse: s => makeWordArray(Buffer.from(s, 'base64')) },
     },
     AES: {
-      encrypt: (_m, _k, c) => ({ ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')), iv: c && c.iv }),
-      decrypt: () => makeWordArray(Buffer.from(payload, 'utf8')),
+      encrypt: (_m, _k, c) => ({ ciphertext: makeWordArray(nextCipher), iv: c && c.iv }),
+      decrypt: () => makeWordArray(nextPlain),
     },
   },
 };
 vm.runInNewContext(evaluated[0], { window: pageWindow, CryptoJS: pageWindow.CryptoJS, console: { log: m => pageLogs.push(String(m)) } });
-// Test invalid UTF-8 byte + password smuggling in 16B key_hex and JSON OTP in 16B iv_hex
-pageWindow.CryptoJS.AES.decrypt(
-  { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) },
-  makeWordArray(Buffer.concat([Buffer.from('pwd=12345678901', 'ascii'), Buffer.from([0xff])])),
-  { iv: makeWordArray(Buffer.from('{"otp":"654321"}', 'utf8')) }
-);
-for (const line of pageLogs) {
-  onConsoleObj.implementation.call({ onConsoleMessage: () => false }, { message: () => line });
+const defKey = Buffer.from('0123456789abcdef', 'utf8');
+const defIv = Buffer.from('abcdef0123456789', 'utf8');
+const cipherIn = { ciphertext: makeWordArray(Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex')) };
+const originals = [], truncLens = [];
+let fed = 0;
+function feed() {
+  for (; fed < pageLogs.length; fed++) {
+    onConsoleObj.implementation.call({ onConsoleMessage: () => false }, { message: () => pageLogs[fed] });
+  }
+  truncLens.push(truncated.length);
 }
-process.stdout.write(JSON.stringify(sent));
+function decrypt(plain, key, iv) {
+  nextPlain = plain;
+  originals.push(plain.toString('base64'));
+  pageWindow.CryptoJS.AES.decrypt(cipherIn, makeWordArray(key || defKey), { iv: makeWordArray(iv || defIv) });
+  feed();
+}
+function encrypt(message, cipher) {
+  nextCipher = cipher || Buffer.from('deadbeefcafebabe0123456789abcdef', 'hex');
+  originals.push(Buffer.from(message, 'utf8').toString('base64'));
+  pageWindow.CryptoJS.AES.encrypt(message, makeWordArray(defKey), { iv: makeWordArray(defIv) });
+  feed();
+}
+const domains = Array.from({ length: 150 }, (_, i) => H + 'api' + i + '.cdn-node.example.test/v1/gw');
+const bigJson = JSON.stringify({ code: 0, data: { domains } });
+assert.ok(bigJson.length > 4096);
+const smuggleKey = Buffer.concat([Buffer.from('pwd=12345678901', 'ascii'), Buffer.from([0xff])]);
+const smuggleIv = Buffer.from('{"otp":"654321"}', 'utf8');
+decrypt(Buffer.from(payload, 'utf8'), smuggleKey, smuggleIv);
+decrypt(Buffer.from(bigJson, 'utf8'));
+decrypt(Buffer.from(JSON.stringify({ '主域名': 'origin.example.test', '备用': ['b1.example.test'], uid: 1234567, room_id: 88231 }), 'utf8'));
+decrypt(Buffer.from('server=im.example.test;port=9443;path=/ws', 'utf8'));
+decrypt(Buffer.from(Array.from({ length: 300 }, (_, i) => (i * 37 + 0x80) & 0xff)));
+decrypt(Buffer.from('{"a":1}', 'utf8'), Buffer.from('1234567890', 'utf8'));
+encrypt('{"名称":"某证券"}');
+decrypt(Buffer.alloc(100000, 0x41));
+encrypt('{"a":1}', Buffer.alloc(70000, 0xab));
+assert.deepEqual(truncLens.slice(0, 7), [0, 0, 0, 0, 0, 0, 0]);
+process.stdout.write(JSON.stringify({ sent, originals, truncLens, truncated, smuggleKey: smuggleKey.toString('hex'), smuggleIv: smuggleIv.toString('hex') }));
 """
-    completed = subprocess.run([node, "-e", harness, str(hook)], capture_output=True, text=True, timeout=10, check=True)
-    events = _json.loads(completed.stdout)
-    assert len(events) == 1
-    ev = events[0]
-    assert ev["key_hex"] is None
-    assert ev["iv_hex"] is None
-    decoded = _json.loads(base64.b64decode(ev["plaintext_b64"]).decode("utf-8"))
-    for forbidden in ("code", "c2_port", "phone_num", "passphrase", "userToken", "authCookie", "payPin", "leaked_multi"):
-        assert forbidden not in decoded
-    assert decoded["ok_code"] == 200
-    assert decoded["real_port"] == 8883
-    assert decoded["nums"] == [1, 1700000000]
-    assert decoded["agent_id"] == 88
-    assert decoded["channel"] == "bootpage_v2"
-    assert decoded["appid"] == "iotplatform_devcode_01"
-    https_s = "https" + "://"
-    mqtts_s = "mqtts" + "://"
-    assert decoded["url"] == [
-        f"{https_s}c2.example.test:8443/bootpage/devcode?appid=wx9988776655&redirect="
-        + f"{https_s}cb.example.test%2Fhook".replace("://", "%3A%2F%2F"),
-        f"{mqtts_s}broker.example.test:8883/topic",
-    ]
-
-
+    completed = subprocess.run([node, "-e", harness, str(hook)], capture_output=True, text=True, timeout=20, check=True)
+    result = _json.loads(completed.stdout)
+    events = result["sent"]
+    originals = [base64.b64decode(item) for item in result["originals"]]
+    assert len(events) == 9
+    assert result["truncLens"] == [0, 0, 0, 0, 0, 0, 0, 1, 2]
+    assert result["truncated"] == ["crypto/events", "crypto/events"]
+    for ev in events:
+        assert cryptohook.normalize_crypto_event(ev) is not None
+    for index in range(7):
+        assert base64.b64decode(events[index]["plaintext_b64"]) == originals[index]
+    assert len(originals[1].decode("utf-8")) > 4096
+    assert events[0]["key_hex"] == result["smuggleKey"]
+    assert events[0]["iv_hex"] == result["smuggleIv"]
+    assert events[5]["key_hex"] == b"1234567890".hex()
+    assert events[6]["event"] == "encrypt"
+    assert base64.b64decode(events[6]["plaintext_b64"]) == '{"名称":"某证券"}'.encode("utf-8")
+    assert len(originals[7]) == 100000
+    assert base64.b64decode(events[7]["plaintext_b64"]) == originals[7][:65535]
+    assert len(base64.b64decode(events[7]["plaintext_b64"])) == 65535
+    assert base64.b64decode(events[8]["plaintext_b64"]) == b'{"a":1}'
+    assert len(events[8]["ciphertext_hex"]) == 131072
+    assert events[8]["ciphertext_hex"] == "ab" * 65536
