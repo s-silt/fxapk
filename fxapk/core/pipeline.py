@@ -338,10 +338,18 @@ def _init_pipeline_state(ctx: "AnalysisContext", config: AnalysisConfig) -> _Pip
     )
 
 
+#: 非 Android 证据来源回查的子串扫描预算：单个分析器结果内允许的采样记录比对次数，相当于对
+#: 2 万条采样记录做 2,000 次全量扫描。精确匹配不占预算；用尽后其余证据按兜底来源标注。
+_NON_ANDROID_LOOKUP_SCAN_BUDGET = 40_000_000
+
+
 def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> None:
     """Rewrite generic ``source='dex'`` labels emitted by shared analyzers on iOS/Windows."""
     from fxapk.analyzers._common import record_evidence_source
 
+    scan_budget = _NON_ANDROID_LOOKUP_SCAN_BUDGET
+    scan_budget_exhausted = False
+    scan_cache: dict[str, tuple[str, str] | None] = {}
     index_built = False
     fallback_src = "native"
     fallback_loc = "binary_strings"
@@ -383,6 +391,7 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
             fallback_loc = "unresolved_static_strings"
 
     def _lookup(text: str) -> tuple[str, str] | None:
+        nonlocal scan_budget, scan_budget_exhausted
         cleaned = text.strip()
         if not cleaned:
             return None
@@ -390,17 +399,22 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
             return exact_map[cleaned]
         if len(cleaned) < 8:
             return None
-        matched_src: str | None = None
-        matched_loc: str | None = None
+        if cleaned in scan_cache:
+            return scan_cache[cleaned]
+        if scan_budget < len(sample_records):
+            scan_budget_exhausted = True
+            return None
+        scan_budget -= len(sample_records)
+        matched: tuple[str, str] | None = None
         for val, r_src, r_loc in sample_records:
             if cleaned in val:
-                if matched_src is None:
-                    matched_src, matched_loc = r_src, r_loc
-                elif matched_src != r_src:
-                    return None
-        if matched_src is not None and matched_loc is not None:
-            return matched_src, matched_loc
-        return None
+                if matched is None:
+                    matched = (r_src, r_loc)
+                elif matched[0] != r_src:
+                    matched = None
+                    break
+        scan_cache[cleaned] = matched
+        return matched
 
     def _fix(ev: Any) -> None:
         if getattr(ev, "source", None) != "dex":
@@ -436,6 +450,12 @@ def _normalize_non_android_evidence(result: AnalyzerResult, ctx: Any = None) -> 
     for finding in result.findings:
         for ev in finding.evidences:
             _fix(ev)
+    if scan_budget_exhausted:
+        logger.warning(
+            "非 Android 证据来源回查达到上限（%d 次记录比对），其余证据按兜底来源标注：%s",
+            _NON_ANDROID_LOOKUP_SCAN_BUDGET,
+            getattr(result, "analyzer", ""),
+        )
 
 
 def _merge_file_read_gaps(meta: dict, raw_gaps: object) -> None:

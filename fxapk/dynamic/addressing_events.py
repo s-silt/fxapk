@@ -25,13 +25,17 @@ _EVENT_KEYS = ("event_id", "kind", "observed_at", "sequence", "artifact_sha256",
 
 
 class AddressingEventCollector:
-    def __init__(self, directory: Path, context: dict[str, Any]):
+    def __init__(self, directory: Path, context: dict[str, Any], sessions: list[AddressingEventCollector] | None = None):
         self.directory, self.context = directory, deepcopy(context)
         self._rows: list[dict] = []
         self._total, self.dropped = 0, 0
         self._lock = threading.Lock()
+        self._sessions = sessions
 
     def on_message(self, message: object, data: object) -> None:
+        sessions = self._sessions
+        if sessions is not None and (not sessions or sessions[-1] is not self):
+            sessions.append(self)
         if not isinstance(message, dict) or message.get("type") != "send":
             return
         payload = message.get("payload")
@@ -56,13 +60,16 @@ class AddressingEventCollector:
             except (OSError, ValueError, TypeError, RecursionError):
                 self.dropped += 1
 
-    def records(self) -> list[dict[str, Any]]:
+    def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = deepcopy(self._rows)
             if self.dropped:
                 for row in rows:
                     row["capture_gaps"] = ["observer_event_budget_exceeded"]
-            return sorted(rows, key=lambda r: json.dumps(r, sort_keys=True))
+            return rows
+
+    def records(self) -> list[dict[str, Any]]:
+        return sorted(self.snapshot(), key=lambda r: json.dumps(r, sort_keys=True))
 
 
 def verify_event_record(row: dict, directory: Path) -> bool:

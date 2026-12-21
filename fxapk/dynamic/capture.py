@@ -1031,7 +1031,7 @@ def _capture(
     # ★ launch-only 抓不到，多数需引导式人工动态——多数情况下此 sink 为空，属预期。
     remote_control_events: list[dict[str, Any]] = []
     config_body_artifacts: list[dict[str, Any]] = []
-    addressing_events: list[dict[str, Any]] = []
+    addressing_sessions: list[Any] = []
     proxy_set = False
     proxy_attempted = False  # 是否尝试过写设备代理（读回未确认也要在 finally 清理，避免遗留死代理）
     reverse_set = False
@@ -1196,7 +1196,7 @@ def _capture(
                 probe_state=probe_state,
                 enable_tls_unpinning=allow_tls_unpinning,
                 **({"selected_hooks": selected_hooks} if selected_hooks is not None else {}),
-                **({"config_body_sink": config_body_artifacts, "config_body_directory": out_path, "addressing_event_sink": addressing_events}
+                **({"config_body_sink": config_body_artifacts, "config_body_directory": out_path, "addressing_event_sink": addressing_sessions}
                    if selected_hooks and "config_body" in selected_hooks else {}),
             )
             if frida_session is not None:
@@ -1830,6 +1830,7 @@ def _capture(
         pass_tag=pass_tag,
         apk_sha256=sample_sha256,
     )]
+    addressing_events = addressing_sessions[-1].snapshot() if addressing_sessions else []
     report_path = _write_runtime_report(
         package,
         out_path,
@@ -2281,7 +2282,7 @@ def _start_frida_session(
     enable_tls_unpinning: bool = True,
     config_body_sink: list[dict[str, Any]] | None = None,
     config_body_directory: Path | None = None,
-    addressing_event_sink: list[dict[str, Any]] | None = None,
+    addressing_event_sink: list[Any] | None = None,
 ) -> tuple[Any, Any]:
     """用 frida-core（``import frida``）spawn 目标 app 并注入 unpinning + 运行时 hook 套件。
 
@@ -2378,11 +2379,10 @@ def _start_frida_session(
             if addressing_event_sink is not None:
                 from fxapk.dynamic.addressing_events import AddressingEventCollector
 
-                event_collector = AddressingEventCollector(config_body_directory, scope)
+                event_collector = AddressingEventCollector(config_body_directory, scope, sessions=addressing_event_sink)
 
                 def _addressing_event_handler(message: Any, data: Any) -> None:
                     event_collector.on_message(message, data)
-                    addressing_event_sink[:] = event_collector.records()
 
                 script.on("message", _addressing_event_handler)
         # ★Frida 17+：Java bridge 不再内置，运行时会在 load 期间索取。应答器必须**先于
