@@ -132,9 +132,6 @@ def review(data: bytes, options: dict) -> dict:
         reason = []
 
         def hook(engine, address, size, user):
-            if counts["instructions"] >= budget:
-                engine.emu_stop()
-                return
             counts["instructions"] += 1
             if address in stub_map:
                 return_address = engine.reg_read(reg.UC_ARM64_REG_LR)

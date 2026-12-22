@@ -1075,14 +1075,13 @@ def test_emulation_16kb_elf_congruent_offset_and_base_alignment(tmp_path: Path) 
     assert bad["state"] == "failed" and "emulation_code_alignment" in bad["reason_codes"]
 
 
-def _emulate_direct(code: bytes, stubs: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+def _emulate_stubbed(code: bytes, stubs: list[dict[str, Any]], tmp_path: Path, **extra: Any) -> dict[str, Any]:
+    # 与生产一致走隔离 worker：unicorn 在进程内会触发 Windows 首次机会访问冲突（faulthandler 会打印）。
     pytest.importorskip("unicorn")
-    from fxapk.core.offline_review import emulate
-
     options = {"format": "raw_aarch64", "entry": 0, "stubs": stubs,
                "vectors": [{"args": [1], "expected_return": 42}, {"args": [2], "expected_return": 42}],
                **extra}
-    return emulate.review(code, options)
+    return execute(code, options, tmp_path)
 
 
 def _calls_external(stub_offset: int) -> bytes:
@@ -1091,37 +1090,42 @@ def _calls_external(stub_offset: int) -> bytes:
     return b"".join(struct.pack("<I", word) for word in words)
 
 
-def test_emulation_stub_outside_load_segments_returns_declared_value() -> None:
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_emulation_stub_outside_load_segments_returns_declared_value(tmp_path: Path) -> None:
     """A47：PT_LOAD 之外的导入桩映射执行页，先判桩再读指令，不再取指缺页失败。"""
-    result = _emulate_direct(_calls_external(0x10000),
-                             [{"address": 0x10000, "return_value": 42, "reason": "import"}])
+    result = _emulate_stubbed(_calls_external(0x10000),
+                              [{"address": 0x10000, "return_value": 42, "reason": "import"}], tmp_path)
     assert result["state"] == "partial"
     assert result["reason_codes"] == ["declared_stubs_limit_equivalence"]
     assert all(row["returned"] and row["output_matches"] and row["stub_calls"] == 1
                for row in result["vectors"])
 
 
-def test_emulation_stub_alignment_and_fixed_region_overlap_fail_closed() -> None:
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_emulation_stub_alignment_and_fixed_region_overlap_fail_closed(tmp_path: Path) -> None:
     code = _calls_external(0x10000)
-    with pytest.raises(ValueError, match="emulation_stub_alignment"):
-        _emulate_direct(code, [{"address": 0x10002, "return_value": 42, "reason": "import"}])
-    with pytest.raises(ValueError, match="emulation_mapping_overlap"):
-        _emulate_direct(code, [{"address": 0x7000000000 - 0x100000, "return_value": 42, "reason": "x"}])
+    unaligned = _emulate_stubbed(code, [{"address": 0x10002, "return_value": 42, "reason": "import"}], tmp_path)
+    assert unaligned["state"] == "failed" and "emulation_stub_alignment" in unaligned["reason_codes"]
+    overlap = _emulate_stubbed(code, [{"address": 0x7000000000 - 0x100000, "return_value": 42, "reason": "x"}],
+                               tmp_path)
+    assert overlap["state"] == "failed" and "emulation_mapping_overlap" in overlap["reason_codes"]
 
 
-def test_emulation_stub_returning_to_itself_stops_with_reason() -> None:
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_emulation_stub_returning_to_itself_stops_with_reason(tmp_path: Path) -> None:
     # movz x30,#0x11,lsl#16 (= base 0x100000 + 0x10000); br x30
     code = struct.pack("<II", 0xd2a0023e, 0xd61f03c0)
-    result = _emulate_direct(code, [{"address": 0x10000, "return_value": 1, "reason": "self"}])
+    result = _emulate_stubbed(code, [{"address": 0x10000, "return_value": 1, "reason": "self"}], tmp_path)
     assert result["state"] == "failed"
     assert all(row["reason_codes"] == ["emulation_stub_self_return"] and row["stub_calls"] == 0
                for row in result["vectors"])
 
 
-def test_emulation_instruction_budget_counts_stub_hits_and_never_overruns() -> None:
-    result = _emulate_direct(_calls_external(0x10000),
-                             [{"address": 0x10000, "return_value": 42, "reason": "import"}],
-                             instruction_limit=2)
+@pytest.mark.skipif(sys.platform == "darwin", reason="bounded workers require enforceable memory limits")
+def test_emulation_instruction_budget_counts_stub_hits_and_never_overruns(tmp_path: Path) -> None:
+    result = _emulate_stubbed(_calls_external(0x10000),
+                              [{"address": 0x10000, "return_value": 42, "reason": "import"}], tmp_path,
+                              instruction_limit=2)
     assert result["state"] == "failed"
     assert all(row["instructions"] <= 2 and row["stub_calls"] == 0
                and row["reason_codes"] == ["emulation_budget_exhausted"] for row in result["vectors"])

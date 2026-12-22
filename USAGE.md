@@ -183,6 +183,8 @@
 
 `enrich batch` 可显式选择 `--providers fofa_profile,fofa_host,daydaymap_profile`，先 dry-run 核对服务、披露范围与预算，再加 `--no-dry-run`。搜索只取有界首屏，记录已报告总量、实际返回量与覆盖状态；未知总量、缺字段和权限失败不等于"没有资产"。产品、证书和测绘时间帮助判断服务类型，不能单独确认云实例、租户或运营者。
 
+`--retain-responses` 把原始响应正文写到输出目录的 `raw-responses/`（可能含敏感内容，未脱敏）。上限按每次“目标 × 富化器”调用计：单件 4 MiB、累计 32 MiB、256 件，超限条目只记 `bytes` 与 `sha256` 并标 `skipped`，该来源的留存记为不完整。一次 batch 最坏占用约为 目标数 × 富化器数 × 32 MiB。
+
 结果按目标追加写 `enrich.ndjson`，`enrich.csv` 是重建投影。响应哈希是核对锚点，归一化字段在节点与字节预算内保留被动目标响应头、Cookie 与完整目标 URL（同时严格剥离本机 `.env` 富化 API 密钥与错误回执敏感头），不是完整原始响应存档。权限/额度错误及连续失败熔断后本轮其余目标标跳过。`--credential-slot 2` 支持 Quake、DayDayMap 及其画像，不自动换号。
 
 配置 `https://fofoapi.com` 时，HTTP 200 中明确标注的“官方错误信息 [-403] 访问权限不足” <!-- leak-scan: allow public relay API hostname required for provider-specific protocol compatibility -->

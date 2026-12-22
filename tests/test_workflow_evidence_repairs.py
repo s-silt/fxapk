@@ -200,3 +200,127 @@ def test_retention_limits_skip_bodies_visibly(tmp_path, monkeypatch) -> None:
     assert skipped[0]["bytes"] == evidence.MAX_ARTIFACT_BYTES + 1 and len(skipped[0]["sha256"]) == 64
     assert sorted(p.read_bytes() for p in root.iterdir()) == [b"12", b"1234"]
     assert not evidence.verify_retention({"status": "retained", "artifacts": records}, tmp_path)
+
+
+def _retain_all(root, bodies):
+    from fxapk.core.response_evidence import retain_response
+    with capture_responses(root) as records:
+        for body in bodies:
+            retain_response(_response(body))
+    return records
+
+
+def _assert_skipped(record, size) -> None:
+    assert record["status"] == "skipped"
+    assert record["reason"] == "response_evidence_limit_exceeded"
+    assert record["bytes"] == size and len(record["sha256"]) == 64
+    assert "relpath" not in record
+
+
+def test_single_artifact_limit_alone_with_default_total_budget(tmp_path) -> None:
+    """A47 单件上限独立验证：总量与件数均充足（默认 32 MiB / 256），只有单件判断能拦 4 MiB + 1。"""
+    from fxapk.core import response_evidence as evidence
+    root = tmp_path / "raw-responses"
+    limit = evidence.MAX_ARTIFACT_BYTES
+    assert limit == 4 * 1024**2 and evidence.MAX_RETAINED_BYTES >= 2 * limit + 1
+    records = _retain_all(root, [b"a" * limit, b"b" * (limit + 1)])
+    assert records[0]["status"] == "retained" and records[0]["bytes"] == limit
+    assert (tmp_path / records[0]["relpath"]).stat().st_size == limit
+    _assert_skipped(records[1], limit + 1)
+    assert len(list(root.iterdir())) == 1
+    assert not evidence.verify_retention({"status": "retained", "artifacts": records}, tmp_path)
+
+
+def test_total_budget_limit_alone_boundary(tmp_path, monkeypatch) -> None:
+    """总量上限独立验证：单件与件数充足，累计恰好等于预算可留存，再多 1 字节跳过。"""
+    from fxapk.core import response_evidence as evidence
+    monkeypatch.setattr(evidence, "MAX_RETAINED_BYTES", 10)
+    root = tmp_path / "raw-responses"
+    records = _retain_all(root, [b"123456", b"7890", b"x", b""])
+    assert [r["status"] for r in records] == ["retained", "retained", "skipped", "retained"]
+    _assert_skipped(records[2], 1)
+    assert sum(p.stat().st_size for p in root.iterdir()) == 10
+
+
+def test_artifact_count_limit_alone_boundary(tmp_path, monkeypatch) -> None:
+    """件数上限独立验证：单件与总量充足，第 N 件留存、第 N+1 件跳过。"""
+    from fxapk.core import response_evidence as evidence
+    monkeypatch.setattr(evidence, "MAX_RETAINED_ARTIFACTS", 3)
+    root = tmp_path / "raw-responses"
+    records = _retain_all(root, [b"1", b"2", b"3", b"4"])
+    assert [r["status"] for r in records] == ["retained", "retained", "retained", "skipped"]
+    _assert_skipped(records[3], 1)
+    assert len(list(root.iterdir())) == 3
+
+
+def test_retention_limits_hold_under_concurrent_retains_in_one_context(tmp_path, monkeypatch) -> None:
+    """同一 capture_responses 上下文被多线程共享时，计数在锁内进行，不会超出件数与总量。"""
+    import contextvars
+    import threading
+    from fxapk.core import response_evidence as evidence
+    monkeypatch.setattr(evidence, "MAX_RETAINED_ARTIFACTS", 7)
+    monkeypatch.setattr(evidence, "MAX_RETAINED_BYTES", 40)
+    root = tmp_path / "raw-responses"
+    barrier = threading.Barrier(16)
+    with capture_responses(root) as records:
+        context = contextvars.copy_context()
+
+        def worker(index: int) -> None:
+            barrier.wait()
+            evidence.retain_response(_response(bytes([65 + index]) * 5))
+
+        threads = [threading.Thread(target=context.copy().run, args=(worker, i)) for i in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+    retained = [r for r in records if r["status"] == "retained"]
+    assert len(records) == 16
+    assert len(retained) == 7 and sum(r["bytes"] for r in retained) == 35
+    assert all(r["status"] in {"retained", "skipped"} for r in records)
+    assert len(list(root.iterdir())) == 7
+
+
+def test_retention_budget_restarts_per_capture_context(tmp_path, monkeypatch) -> None:
+    """预算按每个 capture_responses 上下文（一次 provider 调用）重新计数：两次调用各自可留满。"""
+    from fxapk.core import response_evidence as evidence
+    monkeypatch.setattr(evidence, "MAX_RETAINED_ARTIFACTS", 1)
+    root = tmp_path / "raw-responses"
+    first = _retain_all(root, [b"1", b"2"])
+    second = _retain_all(root, [b"3", b"4"])
+    assert [r["status"] for r in first + second] == ["retained", "skipped", "retained", "skipped"]
+    assert len(list(root.iterdir())) == 2
+
+
+from hypothesis import given, settings, strategies as st  # noqa: E402
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    sizes=st.lists(st.integers(min_value=0, max_value=12), max_size=24),
+    per_item=st.integers(min_value=0, max_value=10),
+    total=st.integers(min_value=0, max_value=40),
+    count=st.integers(min_value=0, max_value=8),
+)
+def test_retention_limits_property(tmp_path_factory, sizes, per_item, total, count) -> None:
+    """任意件数与大小序列：每件留存 ≤ 单件上限、累计 ≤ 总量、件数 ≤ 上限；判定与贪心参考模型一致。"""
+    from fxapk.core import response_evidence as evidence
+    root = tmp_path_factory.mktemp("prop") / "raw-responses"
+    saved = (evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS)
+    evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS = per_item, total, count
+    try:
+        records = _retain_all(root, [b"z" * size for size in sizes])
+    finally:
+        evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS = saved
+    used = kept = 0
+    for size, record in zip(sizes, records, strict=True):
+        fits = size <= per_item and kept < count and used + size <= total
+        assert record["status"] == ("retained" if fits else "skipped")
+        assert record["bytes"] == size
+        if fits:
+            used += size
+            kept += 1
+        else:
+            assert record["reason"] == "response_evidence_limit_exceeded" and "relpath" not in record
+    files = list(root.iterdir()) if root.exists() else []
+    assert len(files) == kept and sum(p.stat().st_size for p in files) == used

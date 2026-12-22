@@ -273,8 +273,7 @@ def wait_interruptible(seconds: float) -> None:
                 raise KeyboardInterrupt
             if remaining <= 0:
                 return
-            if _cancel_sleep.wait(min(_SLEEP_SLICE_SECONDS, remaining)):
-                raise KeyboardInterrupt
+            _cancel_sleep.wait(min(_SLEEP_SLICE_SECONDS, remaining))
     except KeyboardInterrupt:
         _request_cancel()
         raise
