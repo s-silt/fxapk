@@ -38,7 +38,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 |---|---|---|
 | `analyze` 默认联网 | 筛选后的域名/IP 交给 WHOIS、RDAP、备案、测绘等第三方；DNS 查询可能被解析器观察。不主动访问样本业务 URL，但不能说"零流量" | `--offline`；预演用 `--enrichment-dry-run` |
 | `doctor` / `auto` 默认改设备 | `doctor` 部署 frida-server、装抓包 CA；`auto` 安装样本、尝试脱壳、跑原版基线。去壳重打包另受双门约束（见 §4） | `doctor --no-fix`；`auto` 只在已授权的专用测试机跑 |
-| `digest` 默认有限脱敏 | 高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏 `CONFIG_KEY` `key=[REDACTED]`、带查询串/片段/凭据的 URL）和线索自由文本里的固定形态隐私（邮箱/手机号/证件号/长数字串）被遮蔽；姓名、地址、境外号码和 findings/visibility/closure/overseas_targets 的说明文字不遮蔽 | 要原值加 `--no-redact`，那份输出别再贴给第三方 |
+| `digest` 默认有限脱敏 | 高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏 `CONFIG_KEY` `key=[REDACTED]`、带查询串/片段/凭据的 URL）被遮蔽；线索自由文本、findings 标题与 visibility/closure/overseas_targets/control_chains 投影里的 URL 和固定形态隐私（邮箱/手机号/证件号/长数字串）也被遮蔽（id/status/哈希等标识字段原样，整体为手机号/证件号形态的除外）；姓名、地址、境外号码等无固定形态内容不遮蔽 | 要原值加 `--no-redact`，那份输出别再贴给第三方 |
 
 设备排查默认先 `fxapk doctor --no-fix`；修复前核对该设备和操作类别的授权。专用测试机身份不等于清数据、替换样本或行为修改授权。
 
@@ -101,7 +101,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 
 读 leads 之前先过两道闸：
 
-1. **`visibility`**：本次实际看到了什么。`sources` 给 dex/native/resource/runtime 各自可见性（`complete`/`partial`/`stub_only`/`opaque`/`unavailable`/`unknown`）；`blocked_claims` 列出无资格下的穷尽性结论——对应的「未发现」不得写成「不存在」；`next_actions` 说明怎么补。它与 `analysis_status`（工具跑没跑好）是两码事。
+1. **`visibility`**：本次实际看到了什么。`sources` 给 manifest/dex/java/native/resource/runtime 各自可见性（`complete`/`partial`/`stub_only`/`opaque`/`unavailable`/`unknown`，java 另有 `timeout`/`failed`）；`blocked_claims` 列出无资格下的穷尽性结论——对应的「未发现」不得写成「不存在」；`next_actions` 说明怎么补。它与 `analysis_status`（工具跑没跑好）是两码事。
 2. **`repack_identity`**：`self_built` 逐资产排除公共组件后才作候选；`repack_suspected` 默认隔离可能继承的原厂/SDK 资产（降档为 `待核`），仅对具备明确独立植入/C2 特征的线索选择性豁免隔离；`unknown` 人工核。工具只说「疑似重签名」，永远不说「植入了什么」。
 
 然后：`findings`（CRITICAL/HIGH/MEDIUM 事实判断，`counts.omitted` 告诉你省了多少）→ **leads**（`category`/`value`/`subject`/`advice`/`where_to_request`/`evidence_to_obtain`/`notes`，优先 advice=建议调证）。
@@ -114,7 +114,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 
 - `fxapk-rea` 网页观察按 `skills/fxapk-web-evidence/SKILL.md` 执行：先读 `meta.web_observation_plan.agent_handoff` 与最新补采回执，handoff 不是授权；无网页信号且无明示材料不动作，`mode=off` 保持关闭。真实 Android WebView 尚未实机验收。
 - 证据档位：未绑定上下文的网页观察、无卷宗佐证的 Native 恢复、`derived-native`（Flutter）与 `derived-hermes` 静态候选都不是直接证据，维持 `待核`/`review` 档，不触发自动联网富化、不晋级闭环。Flutter 仅合成回归与产物级验收，未做真实样本验收；其 `query` 与证据包未脱敏。
-- `fxapk-ebpf`：解读缺事件前须先查回执 `registered_probes`；单向/共享 5-tuple 保持 `review_only`。
+- `fxapk-ebpf`：解读缺事件前须先查回执 `registered_probes`；单向/共享 5-tuple 保持 `review_only`。`collect` 在隔离实例 `tracefs/instances/fxapk_<nonce>` 中启用探针，`finally` 卸载，超时与卸载失败记入回执 `gaps`；回执 `closure_status_effect="none"`。
 - `fxapk-mcp`：仅暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），不补造观测、不提升闭环。
 
 ## 7. 环境准备

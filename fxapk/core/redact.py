@@ -22,13 +22,18 @@ fxapk 会提取个人隐私数据 / 钱包私钥助记词 / 后端凭据 / 运�
 ★脱敏是**尽力而为**，不是完整的 DLP。确切的保证只有两条：
 
   1. 高敏类别（见 :data:`SENSITIVE_CATEGORIES`）的 ``value`` 按类别 mask；
-  2. **lead 自身**的若干自由文本字段（见 ``report.digest._compact_lead``）里，邮箱 / 国内手机号
-     / 身份证号 / 长数字串这几类**有固定形态**的东西被 :func:`scrub_pii` 抹掉。
+  2. **lead 自身**的若干自由文本字段（见 ``report.digest._compact_lead``），以及 digest 投影段里
+     这些文本：``findings`` 的标题、``visibility`` 的 notes / next_actions、``closure`` 的
+     gaps / next_actions / source_summary / checks、``overseas_targets`` 与 ``control_chains``，
+     先经 :func:`scrub_urls` 处理 URL，再经 :func:`scrub_pii` 抹掉邮箱 / 国内手机号 / 身份证号 /
+     长数字串这几类**有固定形态**的东西。例外：``control_chains`` 的 ``source_url`` 先整体经
+     :func:`redact_url` 去掉 userinfo、查询串与片段，再做除 URL 外的同一套清洗；``id``、``status``、
+     ``check_id``、各类哈希等标识 / 枚举键（``report.digest._SCRUB_SKIP_KEYS``）的取值若只含
+     字母数字与少量符号且不含 Telegram bot token，则原样保留；取值整体为国内手机号或 18 位
+     证件号形态时仍遮蔽。``remote_config_artifacts`` 不进入 digest，只留在本地报告。
 
-  这两条之外一律原样，包括：``findings[].title``、``visibility`` 的 notes 与 next_actions、
-  ``closure`` 的 gaps / next_actions / source_summary、以及整个 ``overseas_targets``。
-  姓名、地址、护照号、境外号码这类没有稳定形态的东西任何位置都抹不掉。
-  把覆盖面铺到 digest 的全部字符串叶节点是待办，**在那之前别把它当成「输出已净化」**。
+  这两条之外不保证脱敏（digest 另会遮蔽 OTP 键值、宿主机用户目录路径等少数固定形态）。姓名、
+  地址、护照号、境外号码这类没有稳定形态的东西任何位置都抹不掉，**别把它当成「输出已净化」**。
 """
 
 from __future__ import annotations
