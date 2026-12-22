@@ -1073,3 +1073,55 @@ def test_emulation_16kb_elf_congruent_offset_and_base_alignment(tmp_path: Path) 
     # base=0x101000 is only 4KB-aligned, not 16KB-aligned -> rejected
     bad = execute(elf_16k, {"format": "elf", "base": 0x101000, "entry": 0x5240, "vectors": vectors}, tmp_path)
     assert bad["state"] == "failed" and "emulation_code_alignment" in bad["reason_codes"]
+
+
+def _emulate_direct(code: bytes, stubs: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    pytest.importorskip("unicorn")
+    from fxapk.core.offline_review import emulate
+
+    options = {"format": "raw_aarch64", "entry": 0, "stubs": stubs,
+               "vectors": [{"args": [1], "expected_return": 42}, {"args": [2], "expected_return": 42}],
+               **extra}
+    return emulate.review(code, options)
+
+
+def _calls_external(stub_offset: int) -> bytes:
+    # stp x29,x30,[sp,#-16]!; bl stub; ldp x29,x30,[sp],#16; ret
+    words = [0xa9bf7bfd, 0x94000000 | ((stub_offset - 4) // 4 & 0x3ffffff), 0xa8c17bfd, 0xd65f03c0]
+    return b"".join(struct.pack("<I", word) for word in words)
+
+
+def test_emulation_stub_outside_load_segments_returns_declared_value() -> None:
+    """A47：PT_LOAD 之外的导入桩映射执行页，先判桩再读指令，不再取指缺页失败。"""
+    result = _emulate_direct(_calls_external(0x10000),
+                             [{"address": 0x10000, "return_value": 42, "reason": "import"}])
+    assert result["state"] == "partial"
+    assert result["reason_codes"] == ["declared_stubs_limit_equivalence"]
+    assert all(row["returned"] and row["output_matches"] and row["stub_calls"] == 1
+               for row in result["vectors"])
+
+
+def test_emulation_stub_alignment_and_fixed_region_overlap_fail_closed() -> None:
+    code = _calls_external(0x10000)
+    with pytest.raises(ValueError, match="emulation_stub_alignment"):
+        _emulate_direct(code, [{"address": 0x10002, "return_value": 42, "reason": "import"}])
+    with pytest.raises(ValueError, match="emulation_mapping_overlap"):
+        _emulate_direct(code, [{"address": 0x7000000000 - 0x100000, "return_value": 42, "reason": "x"}])
+
+
+def test_emulation_stub_returning_to_itself_stops_with_reason() -> None:
+    # movz x30,#0x11,lsl#16 (= base 0x100000 + 0x10000); br x30
+    code = struct.pack("<II", 0xd2a0023e, 0xd61f03c0)
+    result = _emulate_direct(code, [{"address": 0x10000, "return_value": 1, "reason": "self"}])
+    assert result["state"] == "failed"
+    assert all(row["reason_codes"] == ["emulation_stub_self_return"] and row["stub_calls"] == 0
+               for row in result["vectors"])
+
+
+def test_emulation_instruction_budget_counts_stub_hits_and_never_overruns() -> None:
+    result = _emulate_direct(_calls_external(0x10000),
+                             [{"address": 0x10000, "return_value": 42, "reason": "import"}],
+                             instruction_limit=2)
+    assert result["state"] == "failed"
+    assert all(row["instructions"] <= 2 and row["stub_calls"] == 0
+               and row["reason_codes"] == ["emulation_budget_exhausted"] for row in result["vectors"])

@@ -237,8 +237,8 @@ def _enrich_endpoints(
 
 _SLEEP_SLICE_SECONDS = 0.05
 _real_sleep = time.sleep
-_sleep_patch_depth = 0
-_sleep_patch_lock = threading.Lock()
+_cancel_window_depth = 0
+_cancel_window_lock = threading.Lock()
 _admission_lock = threading.Lock()
 _cancel_sleep = threading.Event()
 
@@ -248,24 +248,33 @@ def _request_cancel() -> None:
         _cancel_sleep.set()
 
 
-def _sliced_sleep(seconds: float) -> None:
-    """把一次长 sleep 切成短片。
+def wait_interruptible(seconds: float) -> None:
+    """富化调度期间可被取消打断的等待，不改写 ``time.sleep``。
 
-    Windows 上 ``_thread.interrupt_main`` 不会提前结束正在进行的 ``time.sleep``，
-    只在它返回后的下一条字节码抛出。工作线程收不到这个中断，改看 ``_cancel_sleep``。
+    调度窗口内按短片等 ``_cancel_sleep``：Windows 上 ``_thread.interrupt_main`` 不会提前
+    结束正在进行的等待，工作线程也收不到这个中断，取消只能靠事件。窗口外、非法时长或
+    ``time.sleep`` 已被外部替身替换时，直接调用当前的 ``time.sleep``。
     """
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0:
-        _real_sleep(seconds)
+    sleep = time.sleep
+    if (
+        sleep is not _real_sleep
+        or _cancel_window_depth == 0
+        or isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or seconds <= 0
+    ):
+        sleep(seconds)
         return
     deadline = time.monotonic() + float(seconds)
     try:
         while True:
+            remaining = deadline - time.monotonic()
             if _cancel_sleep.is_set():
                 raise KeyboardInterrupt
-            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
-            _real_sleep(min(_SLEEP_SLICE_SECONDS, remaining))
+            if _cancel_sleep.wait(min(_SLEEP_SLICE_SECONDS, remaining)):
+                raise KeyboardInterrupt
     except KeyboardInterrupt:
         _request_cancel()
         raise
@@ -273,23 +282,15 @@ def _sliced_sleep(seconds: float) -> None:
 
 @contextmanager
 def _interruptible_sleep():
-    """只在 sleep 仍是解释器原函数时切片。外部替身保持原样。"""
-    global _sleep_patch_depth
-    owns_patch = False
-    with _sleep_patch_lock:
-        owns_patch = time.sleep is _real_sleep or time.sleep is _sliced_sleep
-        if time.sleep is _real_sleep:
-            time.sleep = _sliced_sleep
-        if owns_patch:
-            _sleep_patch_depth += 1
+    """标记富化调度窗口；窗口内 ``wait_interruptible`` 响应取消。不改写 ``time.sleep``。"""
+    global _cancel_window_depth
+    with _cancel_window_lock:
+        _cancel_window_depth += 1
     try:
         yield
     finally:
-        if owns_patch:
-            with _sleep_patch_lock:
-                _sleep_patch_depth -= 1
-                if _sleep_patch_depth == 0 and time.sleep is _sliced_sleep:
-                    time.sleep = _real_sleep
+        with _cancel_window_lock:
+            _cancel_window_depth -= 1
 
 
 def _dispatch_on_caller(
@@ -334,7 +335,7 @@ def _dispatch_bounded(
         return
     _cancel_sleep.clear()
     workers = max(1, min(ENRICH_MAX_WORKERS, len(endpoints)))
-    # 一个端点窗口放在调用线程上。多端点仍用线程池，但 sleep 会看取消事件，避免退出时一直 join。
+    # 一个端点窗口放在调用线程上。多端点仍用线程池；wait_interruptible 看取消事件，避免退出时一直 join。
     if workers == 1:
         _dispatch_on_caller(endpoints, run_one, on_unstarted)
         return

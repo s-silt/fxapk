@@ -165,3 +165,38 @@ def test_resume_verifies_retained_response_bytes(tmp_path, monkeypatch):
     state = coverage["targets"][0]["source_status"]["synthetic"]
     assert state["raw_response_evidence"]["status"] == "invalid"
     assert calls == ["a.example"]
+
+
+def _response(body: bytes, url: str = "https://api.example/v1/lookup") -> SimpleNamespace:
+    return SimpleNamespace(content=body, status_code=200, url=url)
+
+
+def test_retained_relpath_resolves_from_parent_for_any_root_name(tmp_path) -> None:
+    """A47：根目录不叫 raw-responses 时也写到 <root>/raw-responses，relpath 相对 <root> 可回查。"""
+    from fxapk.core.response_evidence import retain_response, verify_retention
+    root = tmp_path / "evidence"
+    with capture_responses(root) as records:
+        retain_response(_response(b"payload"))
+    (record,) = records
+    assert record["status"] == "retained"
+    assert (root / record["relpath"]).read_bytes() == b"payload"
+    assert verify_retention({"status": "retained", "artifacts": records}, root)
+
+
+def test_retention_limits_skip_bodies_visibly(tmp_path, monkeypatch) -> None:
+    from fxapk.core import response_evidence as evidence
+    monkeypatch.setattr(evidence, "MAX_RETAINED_ARTIFACTS", 2)
+    monkeypatch.setattr(evidence, "MAX_RETAINED_BYTES", 10)
+    root = tmp_path / "raw-responses"
+    with capture_responses(root) as records:
+        evidence.retain_response(_response(b"x" * (evidence.MAX_ARTIFACT_BYTES + 1)))
+        evidence.retain_response(_response(b"1234"))
+        evidence.retain_response(_response(b"1234567"))  # 4 + 7 > 10
+        evidence.retain_response(_response(b"12"))
+        evidence.retain_response(_response(b"3"))  # 第 3 份留存超过数量上限
+    assert [r["status"] for r in records] == ["skipped", "retained", "skipped", "retained", "skipped"]
+    skipped = [r for r in records if r["status"] == "skipped"]
+    assert all(r["reason"] == "response_evidence_limit_exceeded" and "relpath" not in r for r in skipped)
+    assert skipped[0]["bytes"] == evidence.MAX_ARTIFACT_BYTES + 1 and len(skipped[0]["sha256"]) == 64
+    assert sorted(p.read_bytes() for p in root.iterdir()) == [b"12", b"1234"]
+    assert not evidence.verify_retention({"status": "retained", "artifacts": records}, tmp_path)

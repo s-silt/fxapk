@@ -25,7 +25,7 @@ import threading
 import time
 from typing import Any
 
-from fxapk.core.enrichment import ProviderResponseError
+from fxapk.core.enrichment import ProviderResponseError, wait_interruptible
 from fxapk.enrichers import _http
 
 #: 本模块 ``requests`` 符号 = 有界 shim（http=None 默认路径的 get/post 均流式限体，codex B1）。
@@ -54,9 +54,9 @@ IPINFO_BATCH_MIN_INTERVAL = 4.0
 #: 单次 /batch 最多 IP 数（ip-api 上限 100）。
 IPINFO_BATCH_MAX = 100
 
-# 限速走模块级可替换的间接函数 _SLEEP / _MONOTONIC（默认指向 stdlib time）：测试只 monkeypatch
-# 本模块这两个名字即可禁/控限速，不污染全进程 time.sleep（避免误把别处的 time.sleep 也置空）。
-_SLEEP = time.sleep
+# 限速走模块级可替换的间接函数 _SLEEP / _MONOTONIC（默认为可取消等待与 stdlib 时钟）：测试只
+# monkeypatch 本模块这两个名字即可禁/控限速，不污染全进程 time.sleep（避免误把别处的 time.sleep 也置空）。
+_SLEEP = wait_interruptible
 _MONOTONIC = time.monotonic
 
 # 进程级共享状态：单查/批量各一把限速锁与时钟（端点限额不同，独立计时互不挤占）；内存缓存

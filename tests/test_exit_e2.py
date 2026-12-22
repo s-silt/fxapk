@@ -10,7 +10,7 @@ import time
 import psutil
 import pytest
 
-from fxapk.core.enrichment import enrich_selected_targets
+from fxapk.core.enrichment import enrich_selected_targets, wait_interruptible
 from fxapk.core.enrichment_budget import EnrichmentBudget
 from fxapk.core.models import Endpoint, EnrichmentResult
 from fxapk.core.registry import BaseEnricher
@@ -30,7 +30,7 @@ class _Blocking(BaseEnricher):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         self.pid = proc.pid
         self.started.set()
-        time.sleep(6)
+        wait_interruptible(6)
         return EnrichmentResult(
             provider=self.name, ok=True, data={"org": "SYNTHETIC-LATE", "_source_status": "hit"},
         )
@@ -116,7 +116,7 @@ def test_parallel_cancel_stops_each_blocking_provider(monkeypatch: pytest.Monkey
                 pids.append(proc.pid)
                 if len(pids) >= 2:
                     ready.set()
-            time.sleep(6)
+            wait_interruptible(6)
             return EnrichmentResult(
                 provider=self.name, ok=True, data={"org": "SYNTHETIC-LATE", "_source_status": "hit"},
             )

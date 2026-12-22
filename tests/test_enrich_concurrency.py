@@ -394,3 +394,77 @@ def test_asn_enrich_concurrent_no_silent_cache_loss(
     assert len(data) == n
     for ip in ips:
         assert data[ip]["isp"] == f"isp-{ip}"
+
+
+def test_wait_interruptible_honours_cancel_inside_dispatch_window_without_patching_sleep() -> None:
+    """A47：调度窗口内的等待由取消事件打断，time.sleep 全程是解释器原函数。"""
+    original = time.sleep
+    enrichment._cancel_sleep.clear()
+    timer = threading.Timer(0.1, enrichment._cancel_sleep.set)
+    try:
+        with enrichment._interruptible_sleep():
+            assert time.sleep is original
+            timer.start()
+            started = time.monotonic()
+            with pytest.raises(KeyboardInterrupt):
+                enrichment.wait_interruptible(5)
+            assert time.monotonic() - started < 2
+        assert time.sleep is original
+    finally:
+        timer.cancel()
+        enrichment._cancel_sleep.clear()
+
+
+def test_wait_interruptible_outside_window_ignores_stale_cancel() -> None:
+    enrichment._cancel_sleep.set()
+    try:
+        started = time.monotonic()
+        enrichment.wait_interruptible(0.05)
+        assert time.monotonic() - started >= 0.04
+    finally:
+        enrichment._cancel_sleep.clear()
+
+
+def test_default_rate_controller_wait_is_cancellable() -> None:
+    from fxapk.enrichers import _rate_limit as rates
+
+    gate = rates.RateController(rates.RatePolicy(requests=1, period_seconds=30, max_wait_seconds=60))
+    gate.acquire()
+    gate.release()
+    enrichment._cancel_sleep.clear()
+    timer = threading.Timer(0.1, enrichment._cancel_sleep.set)
+    try:
+        with enrichment._interruptible_sleep():
+            timer.start()
+            started = time.monotonic()
+            with pytest.raises(KeyboardInterrupt):
+                gate.acquire()
+            assert time.monotonic() - started < 2
+    finally:
+        timer.cancel()
+        enrichment._cancel_sleep.clear()
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_dispatch_never_replaces_process_sleep(monkeypatch: pytest.MonkeyPatch, workers: int) -> None:
+    """A47：调用线程与线程池两条调度路径里，富化器看到的 time.sleep 都是解释器原函数。"""
+    from fxapk.core.enrichment import enrich_selected_targets
+    from fxapk.core.enrichment_budget import EnrichmentBudget
+
+    monkeypatch.setattr("fxapk.core.enrichment.ENRICH_MAX_WORKERS", workers)
+    original = time.sleep
+    seen: list[bool] = []
+
+    class _Probe(BaseEnricher):
+        name = "sleep-probe"
+        applies_to = ["domain"]
+
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            seen.append(time.sleep is original)
+            return EnrichmentResult(provider=self.name, ok=True, data={"_source_status": "no_record"})
+
+    endpoints = [Endpoint(kind="domain", value=f"probe-{index}.example.invalid") for index in range(2)]
+    enrich_selected_targets(endpoints, [_Probe()], include_case_close=True,
+                            budget=EnrichmentBudget(total=4))
+    assert seen == [True, True]
+    assert time.sleep is original
