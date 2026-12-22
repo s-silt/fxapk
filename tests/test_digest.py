@@ -1355,3 +1355,131 @@ def test_a16_digest_redact_preserves_distinct_keys_after_path_scrub() -> None:
     assert "bob" not in json.dumps(redacted, ensure_ascii=False)
     assert sum(v["total"] for v in summary.values()) == 6
     assert summary["pcap"] == {"total": 1, "admitted": 1}
+
+
+def test_a16_digest_redact_covers_chain_recipe_selection_and_package_fields() -> None:
+    """A16 补强（变异存活 DG2/DG6/DG7/DG15/DG21）：这些投影字段里的固定形态隐私须遮蔽。
+
+    - control_chains.source_url 路径段里的手机号（redact_url 保留路径，靠后续 PII 清洗）；
+    - control_chains.decode_chain / crypto_recipe 文本里的邮箱与 URL 查询串；
+    - closure.target_selection 计数值以外的文本；
+    - 包名中的手机号形态片段。
+    本地 report 原值不变，redact=False 保留原值。
+    """
+    phone = "139" + "0" * 8  # 合成号码，运行时拼接
+    email = "ops@example.test"
+    report: dict[str, object] = {
+        "meta": {
+            "package_name": f"com.example.u{phone}",
+            "control_chains": [
+                {
+                    "source_url": f"https://cfg.example.test/u/{phone}/cfg.bin?token=PATHTOK",
+                    "artifact_sha256": "d" * 64,
+                    "backends": [],
+                    "decode_chain": [f"base64 from {email}", "https://k.example.test/x?sig=DCSIG"],
+                    "crypto_recipe": {"note": f"key from {email}", "source": "https://k.example.test/r?k=CRSIG"},
+                },
+            ],
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "gaps": [],
+                "target_selection": {"scope_excluded": [f"contact {email}"], "truncated": 2},
+            },
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    import copy
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (phone, email, "PATHTOK", "DCSIG", "CRSIG"):
+        assert leaked not in blob, f"leaked {leaked!r}"
+    chain = d["control_chains"][0]
+    assert chain["source_url"].startswith("https://cfg.example.test/u/")
+    assert chain["decode_chain"][0].startswith("base64 from ")
+    assert d["closure"]["target_selection"]["truncated"] == 2
+    assert d["package"].startswith("com.example.u")
+    assert report == original
+    raw = build_digest(report, redact=False)
+    raw_blob = json.dumps(raw, ensure_ascii=False)
+    assert phone in raw["package"] and email in raw_blob
+
+
+def test_a16_remote_config_artifacts_stay_local_and_never_reach_digest() -> None:
+    """remote_config_artifacts 只留在本地报告（用户确认维持原设计）：digest 不输出该段，也不出现其中任何值。
+
+    其 URL、后端、解码链与加密配方经 control_chains 投影并清洗（见上一用例）。
+    """
+    import copy
+    report: dict[str, object] = {
+        "meta": {
+            "package_name": "app.example.test",
+            "remote_config_artifacts": [
+                {
+                    "source_url": "https://cfg.example.test/c.bin?token=RCATOKEN",
+                    "sha256": "e" * 64,
+                    "size": 42,
+                    "decoded": True,
+                    "decode_chain": ["aes-cbc"],
+                    "domains": ["backend-rca.example.test"],
+                    "ips": [],
+                    "stored_path": r"C:\Users\analyst_rca\out\cfg.bin",
+                    "fields": {"api_secret": "RCAFIELDSECRET", "admin_mail": "rca@example.test"},
+                    "transforms": [],
+                    "material": {"key_hex": "RCAKEYMATERIAL"},
+                    "gaps": [],
+                }
+            ],
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    original = copy.deepcopy(report)
+    for redact in (True, False):
+        d = build_digest(report, redact=redact)
+        assert "remote_config_artifacts" not in d
+        blob = json.dumps(d, ensure_ascii=False)
+        for value in ("RCATOKEN", "RCAFIELDSECRET", "rca@example.test", "RCAKEYMATERIAL", "analyst_rca"):
+            assert value not in blob, (redact, value)
+    assert report == original
+
+
+def test_a16_identifier_keys_mask_phone_or_id_shaped_values_but_keep_hashes() -> None:
+    """标识键（id/status/check_id/哈希）取值整体为手机号或 18 位证件号形态时照常遮蔽；哈希与枚举原样。"""
+    phone = "138" + "0" * 8  # 合成号码，运行时拼接
+    id_card = "1" * 17 + "X"
+    sha = "1234567890123456" + "a" * 48
+    report: dict[str, object] = {
+        "meta": {
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "gaps": [],
+                "checks": [
+                    {"id": phone, "status": "warn", "reason": "synthetic"},
+                    {"id": id_card, "status": "ok", "check_id": sha},
+                    {"id": "B1-2.origin", "status": "fail", "sha256": sha},
+                    {"id": "check.20261222123456", "status": "ok", "license_no": "LIC-12345678901234"},
+                ],
+            }
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    assert phone not in blob and id_card not in blob
+    checks = d["closure"]["checks"]
+    assert [c["status"] for c in checks] == ["warn", "ok", "fail", "ok"]
+    assert checks[1]["check_id"] == sha and checks[2]["sha256"] == sha
+    assert checks[2]["id"] == "B1-2.origin"
+    # 含长数字串但非手机号/证件号整体形态的标识仍原样（放行规则本身仍生效）。
+    assert checks[3]["id"] == "check.20261222123456"
+    assert checks[3]["license_no"] == "LIC-12345678901234"
+    raw = build_digest(report, redact=False)
+    assert raw["closure"]["checks"][0]["id"] == phone

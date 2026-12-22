@@ -71,6 +71,8 @@ _WIN_USER_TRAIL_RE = re.compile(
 )
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
 _SKIP_SAFE_RE = re.compile(r"[A-Za-z0-9_.:+\-\u4e00-\u9fff]{1,160}")
+# 标识键取值整体为国内手机号或 18 位证件号形态时不放行（邮箱含 @，已不在放行字符集内）。
+_SKIP_PII_VALUE_RE = re.compile(r"1[3-9]\d{9}|\d{17}[\dXx]")
 _OBJECT_STORE_URL_RE = re.compile(r'(?i)(?<![A-Za-z0-9_])(?:s3|gs|oss|cos|obs)://[^\s"<>\`]+')
 _OTP_KEY_NAMES = frozenset({
     "otp", "sms_code", "smscode", "verify_code", "verifycode", "vcode", "passcode",
@@ -285,6 +287,7 @@ def _scrub_structure(
                     and k in _SCRUB_SKIP_KEYS
                     and isinstance(v, str)
                     and _SKIP_SAFE_RE.fullmatch(v) is not None
+                    and _SKIP_PII_VALUE_RE.fullmatch(v) is None
                     and _TELEGRAM_BOT_TOKEN_RE.search(v) is None
                 ):
                     out[k] = v
@@ -1793,10 +1796,6 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         digest["runtime_diagnostics"] = diagnostics
     if (rtc_view := _compact_rtc_screen_share(meta.get("rtc_screen_share"))) is not None:
         digest["rtc_screen_share"] = rtc_view
-    if redact and "remote_config_artifacts" in digest:
-        digest["remote_config_artifacts"] = _scrub_structure(
-            digest["remote_config_artifacts"], pii_flag
-        )
     return digest
 
 
