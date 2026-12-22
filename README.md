@@ -29,7 +29,7 @@ fxapk digest out/app.json
 - **使用与环境**：[USAGE.md](https://github.com/s-silt/fxapk/blob/master/USAGE.md) · [工具准备](https://github.com/s-silt/fxapk/blob/master/tools/TOOLCHAIN.md) · [AI 操作指南](https://github.com/s-silt/fxapk/blob/master/AGENTS.md)
 - **证据与工作流**：[证据归档](https://github.com/s-silt/fxapk/blob/master/EVIDENCE-ARCHIVE.md) · [离线复核](https://github.com/s-silt/fxapk/blob/master/OFFLINE-REVIEW.md) · [定点恢复](https://github.com/s-silt/fxapk/blob/master/RECOVERY-PIPELINE.md) · [报告前工作流](https://github.com/s-silt/fxapk/blob/master/PRE-REPORT-WORKFLOW.md)
 - **插件与配套**：[可选插件与配套工具](https://github.com/s-silt/fxapk/blob/master/COMPANION-TOOLS.md) · [fxapk-hermes](https://github.com/s-silt/fxapk/blob/master/plugins/fxapk-hermes/README.md) · [fxapk-mcp](https://github.com/s-silt/fxapk/blob/master/plugins/fxapk-mcp/README.md)
-- **项目与声明**：[开发架构](https://github.com/s-silt/fxapk/blob/master/ARCHITECTURE.md) · [更新记录](https://github.com/s-silt/fxapk/blob/master/CHANGELOG.md) · [第三方声明](https://github.com/s-silt/fxapk/blob/master/fxapk/rules/THIRD_PARTY_NOTICES.md)
+- **项目与声明**：[开发架构](https://github.com/s-silt/fxapk/blob/master/ARCHITECTURE.md) · [开发约定与流程](https://github.com/s-silt/fxapk/blob/master/DEVELOPMENT.md) · [更新记录](https://github.com/s-silt/fxapk/blob/master/CHANGELOG.md) · [第三方声明](https://github.com/s-silt/fxapk/blob/master/fxapk/rules/THIRD_PARTY_NOTICES.md)
 
 ## 安全与隐私
 

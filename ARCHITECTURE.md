@@ -38,6 +38,7 @@
 - `hit` 与 `completeness` 是两件事：有效且绑定的已发布路由可为 `hit` 而 `completeness=partial`。network-info 没有文档化的观测时间，顶层 `observed_at` 恒为 `null` 并记缺口；RIPEstat 响应信封 `time` 不是路由观测时间。IRR 与 ASN 邻接两条腿只取各自文档化的 `query_endtime`/`query_time`（`irr.observed_at`、`upstream_observed_at`）。
 - 源站候选人工复核（`origin_candidate_review`）：只读取报告中已提供的元数据，不发现、不查询、不关联、不绑定。投影 `core/origin_projection.project_origin_candidate_review` 恒为 `status=no_verifiable_source`、`source_binding=unverified`、`authorization=unverified`（授权仅为报告自述依据，未核验），只保留有界计数 `unbound_reference_count`（≤8）与 `truncated`；不读取或复制候选地址、主机名、备注，不填 `origin.ip/ips/status/confirmed`；未核验的候选复核不能把 `missing` 的 origin 升级，也不改变任何已独立确认的 origin。
 - 不变量：一个来源的失败、无记录或权限不足不能被另一来源的成功抹掉；非法状态值只记该来源失败；本轮预算拒绝不沿用旧 hit。
+- 两遍门控：第①遍归属（rdap/whois/dns/asn/icp）形成辖区候选；第②遍只对境外+未知端点收集承载、边缘、Origin 候选（Shodan 为 `case_close_only`，由 `case close` 或 `enrich batch` 调用；crt.sh 免 key 默认开）。不向目标业务服务主动探测。境外/辖区未知基础设施只做被动归属（RDAP/DNS/ASN/CT + 端口与技术栈作识别信号）；`exposure` 技术栈指纹是零网络映射，只作弱候选。
 
 ## 动态与 AI 辅助
 
@@ -49,10 +50,12 @@
 - `capture_adaptation` 为 AI/人工提供有限信号与缺口；建议选择器只接受证据支持的内置观察器 ID，不接受脚本、shell 或外部地址。反调试、证书绑定、native 自定义协议及坏 DEX 都可能留下未解决缺口。
 - 真机 `auto`/`capture` 默认惰性启用已安装的 `fxapk-android-ui`（纯离线命令零插件开销，可用 `--no-android-ui` 关闭）并采集目标 UID WebView CDP DOM 回灌侧载评估；UI 截图与布局不在 digest 脱敏范围内。
 - 定点恢复是独立入口：`commands/evidence_review` → `dynamic/recovery` → 有界采集子进程 → `analyze --offline --extra-dex` → `core/offline_review/runner`。DEX、模拟与字段恢复使用有界 worker，JADX 另有进程预算。`proc_mem` 不采 JNI；`frida` 仅观察显式 PID/范围与所选模块，不安装或启动样本。
+- 采集前置与 root 探测：`capture --mode floor-only` 可不用 Frida 采 floor PCAP，但仍需 adb、root 与设备侧 tcpdump；默认 `capture`/`auto` 要 Frida，亦可通过 `--tls-backend auto|frida|ecapture` 在已部署 `eCapture` 的 Root 真机选用零注入 TLS/QUIC 明文后端。统一 root `su` 探测按 `adbd` → `su 0 sh -c` → `su -c` → `su 0 -c` → `su root sh -c` 兼容多机型，并解析含 MIUI 双开 user 999 与工作资料在内的多用户 UID。
+- 自动旁路：Root 设备上 Pass 1（含 3-round 的 baseline `pcap` 与 `probe` 轮）基线可读且判据建议旁路时，默认开启 `--auto-bypass` 自动执行 Pass-2（`antidetect=both`，可用 `--no-auto-bypass` 或显式 `--antidetect off` 关闭），重打包为 best-effort（跳过/失败时直接在原包跑 Pass-2），并将 Pass-2 `runtime_report.json` 经 `capture:<sha256>` 核验并回主报告。`--antidetect` 支持内置 `off`/`java`/`native`/`both`（`native`/`both` 注入纯 Native `native_antidetect.js`）；只有实际注入行为修改 shim 的证据才标 `modified-runtime`（且绝不混入 `OBSERVED_CONTACT_SOURCES`）。
 
 ## 公共名称与真实连接目标
 
-域名的排除理由不能自动扩散到连接 IP：公共域名可被排除，独立承载 IP 仍进入自己的研判与富化路径。SNI/Host 是客户端声明，DNS、证书、代理、CDN、NAT 和抓包位置都可能影响对应关系；不一致应保留并按同连接、同时间、同采集来源复核。离线后缀快照（`core/tld_policy` 读取 `rules/cdn_provider_snapshot.yaml`、`rules/private_suffix_providers.yaml` 与独立分发的 `rules/public_suffix_list.dat`）仅做确定性产品角色与租户标注，不推断 Origin、运营者或账户归属；离线受保护云/SaaS 凭据快照（`rules/cloud_credential_providers.yaml`）覆盖 Android DEX、配置与源码资源，本地报告按 `provider:key=<原值>` 保留原始凭据并路由至云厂商调证受文主体，默认 `digest` 与只读 MCP 投影仍固定脱敏。
+域名的排除理由不能自动扩散到连接 IP：公共域名可被排除，独立承载 IP 仍进入自己的研判与富化路径。SNI/Host 是客户端声明，DNS、证书、代理、CDN、NAT 和抓包位置都可能影响对应关系；不一致应保留并按同连接、同时间、同采集来源复核。离线后缀快照（`core/tld_policy` 读取 `rules/cdn_provider_snapshot.yaml`、`rules/private_suffix_providers.yaml` 与独立分发的 `rules/public_suffix_list.dat`）仅做确定性产品角色与租户标注，不推断 Origin、运营者或账户归属；离线受保护云/SaaS 凭据快照（`rules/cloud_credential_providers.yaml`）覆盖 Android DEX、配置与源码资源（含 JSON/TOML/INI/YAML/JS/TS/HTML、`res/xml/*.xml`、`res/values*/strings.xml` 与 `resources.arsc`），本地报告按 `provider:key=<原值>` 保留原始凭据并路由至云厂商调证受文主体，默认 `digest` 与只读 MCP 投影仍固定脱敏。
 
 ## 材料契约
 
@@ -61,7 +64,7 @@
 - 阶段二 Survey 区分旧式 `unassessed` 与绑定完整的 `phase2-survey/1.0`，字段与资源限制见 [PRE-REPORT-WORKFLOW.md](PRE-REPORT-WORKFLOW.md#survey-输入完整性契约)。
 - 网页观察（REA / CDP trace）、DEX 查询回执、native 恢复各自保留原件、哈希与 JSON Pointer；静态线索、xref 和网页候选不晋级为运行时观察。
 - `core/fetch_intake` 经可信本机 fxfetch CLI 消费 `fxfetch.analysis-handoff.v1`，验证 ZIP 副本并分路处理网页和原 APK；不导入 fxfetch 内部模块。`core/offline_review/runner` 统一任务依赖、回执、反馈和报告投影，详细值留在任务回执，`meta.offline_evidence_review` 仅投影元数据。
-- 恢复链读取报告顶层 `analysis_status`；子进程错误、不完整报告、零命中和未执行分别保留。`source_binding_verified=false` 不因哈希一致、JADX 输出或模拟成功变真，恢复状态不重算 closure 或 Phase-2 接受。被动 JA4 仅由 `dynamic/_pcap_wire` / `dynamic/pcap_ingest` 从严格长度校验的完整 ClientHello（TLS/QUIC）经 `network/fingerprints.ja4_client` 提取，并由 `core/corpus` 仅从 `location="pcap"` 且 `scope="case_evidence"` 的证据投影入 `manifest_entry.passive_ja4`；跨案重叠（`shared_ja4_sightings`）仅产出弱关联（`strength="weak"`、`meaning="descriptive_compatibility_only"`）并抑制高频指纹与默认栈；被动服务端 `JA4S`/`JA4X` 同理经 `manifest_entry.passive_ja4s`/`passive_ja4x` 投影并通过 `shared_ja4s_sightings`/`shared_ja4x_sightings` 输出弱关联（严禁在 TLS 1.3 加密记录或 QUIC 上伪造被动 `JA4X`）。
+- 恢复链读取报告顶层 `analysis_status`；子进程错误、不完整报告、零命中和未执行分别保留。`source_binding_verified=false` 不因哈希一致、JADX 输出或模拟成功变真，恢复状态不重算 closure 或 Phase-2 接受。被动 JA4 仅由 `dynamic/_pcap_wire` / `dynamic/pcap_ingest` 从严格长度校验的完整 ClientHello（TLS/QUIC）经 `network/fingerprints.ja4_client` 提取，并由 `core/corpus` 仅从 `location="pcap"` 且 `scope="case_evidence"` 的证据投影入 `manifest_entry.passive_ja4`；跨案重叠（`shared_ja4_sightings`）仅产出弱关联（`strength="weak"`、`meaning="descriptive_compatibility_only"`）并默认抑制常见指纹（`>5` 样本）与默认栈（OkHttp/Cronet/system）；被动服务端 `JA4S`/`JA4X` 同理经 `manifest_entry.passive_ja4s`/`passive_ja4x` 投影并通过 `shared_ja4s_sightings`/`shared_ja4x_sightings` 输出弱关联（严禁在 TLS 1.3 加密记录或 QUIC 上伪造被动 `JA4X`）。
 
 ## 验收状态
 

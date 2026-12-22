@@ -30,7 +30,7 @@ This reference lists public core top-level commands and groups. Use each entry�
 | Device health check | `fxapk doctor --no-fix` checks only; `fxapk doctor` **makes repairs** (installs frida-server / CA) |
 | Environment self-check (`--offline` / `--no-probe` skip outward connectivity and adb device probes; installed `rea`/`ebpf` plugins are enabled by default and can be opted out via `--disable-rea`/`--disable-ebpf` or `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1`) | `fxapk selfcheck --offline` (default `--online --probe`) |
 | Batch target lists (default `--dry-run` only estimates quota; `--resume` supported) | `fxapk enrich batch -t targets.txt -o enrich_out` |
-| Report ingest / cross-version regression / reverse lookup / shared build environment | `fxapk corpus add out/app.json` / `regress` / `seen <value>` / `shared-build-env` (all need `--corpus <dir>`) |
+| Report ingest / cross-version regression / reverse lookup / shared build environment | `fxapk corpus add out/app.json` / `regress` / `seen <value>` (optionally `--by sign_sha256\|so_sha256` or another field) / `shared-build-env` (all need `--corpus <dir>`) |
 | Cross-case candidates (raw values; scores are not probabilities) | `fxapk corpus link-candidates --corpus <dir> [--model <model.json>]` |
 | Label validation / offline evaluation / duplicate-anchor discovery (aggregate output; discover emits no raw values by default) | `fxapk corpus link-labels-validate --labels <jsonl>` / `link-evaluate` / `link-discover` |
 | Explain a candidate / anonymous relationship graph | `fxapk corpus link-explain <SHA> <SHA>` / `link-groups` (default `--evidence-values omit`) |
@@ -50,9 +50,9 @@ This reference lists public core top-level commands and groups. Use each entry�
 | Multi-signal resource and candidate origin check; plan by default, explicit authorization to execute | `fxapk origin-check --help` |
 | Build a ledger from existing probe logs (raw output) | `fxapk probe-leads --help` |
 | Extract a ledger from an existing PCAP (raw output) | `fxapk pcap-leads --help` |
-| Enumerate date-derived configuration-channel candidates offline | `fxapk config-channel --help` |
+| Enumerate date-derived configuration-channel candidates offline | `fxapk config-channel --prefix … --domain …` (see `--help` for the other options) |
 | Retrieve configuration objects; execution requires explicit authorization flags | `fxapk config-probe --help` |
-| Compare declared and observed port normalization | `fxapk port-normalize --help` |
+| Compare declared and observed port normalization | `fxapk port-normalize --declared <json> --report <report.json>` (see `--help` for the other options) |
 | Merge verified web observations into a new derived report | `fxapk supplement-web --help` |
 | Compatibility entry point; prefer `fxapk case phase2` | `fxapk phase2 --help` |
 | Device unpacking; authorized devices only, help does not execute | `fxapk unpack --help` |
@@ -278,7 +278,7 @@ to the same value. Static candidates are not runtime observations or proof of bu
 ### Two field groups not to confuse
 
 - `visibility` (was the sample's content visible) vs `analysis_status` (did the tooling run healthy): every analyzer succeeding while the DEX is a stub and six conclusions cannot be made can both be true at once. `blocked_claims` names the conclusions that cannot be made; `next_actions` says how to close the gap.
-- `repack_identity`: `self_built` still requires excluding public SDKs, packers and shared infrastructure; under `repack_suspected` the inherited vs added scope is unresolved and must be diffed against the official package of the same version. The tool only says "suspected re-signing", not "what was injected".
+- `repack_identity`: `self_built` still requires excluding public SDKs, packers and shared infrastructure; under `repack_suspected` the inherited vs added scope is unresolved and must be diffed against the official package of the same version. By default `repack_suspected` quarantines assets that may be inherited from the original vendor or SDKs (their advice is downgraded to `待核`, pending review) and selectively exempts only leads with explicit independent implant/C2 traits (such as `implant_attributed` provenance, RD8-isolated fork package prefixes that are neither brand nor SDK, decrypted encrypted remote-control configuration / `runtime-decrypted`, non-CDN bare public IPs, or explicit remote-control paths); `unknown` needs manual review. The tool only says "suspected re-signing", not "what was injected".
 
 ## Output
 
@@ -286,6 +286,8 @@ to the same value. Static candidates are not runtime observations or proof of bu
 - `out/app.json` — full data; `report.meta.closure` holds the acceptance verdict, five-layer evidence, source coverage, gaps and next steps
 - `case-package.json` / `case-review.json` — Phase-1 package and Phase-2 review record
 - `--fmt pdf` exports PDF (needs local Chrome or Edge)
+
+Output is written for agents: subpoena-relevant information goes into `evidence_to_obtain` / `notes` / `report.meta`, and `digest` condenses it into a low-token summary.
 
 Both `digest` and `letters` require top-level JSON object report inputs; non-object JSON is rejected on stderr with exit code 1 before emitting or writing output. Offline runs (`analyze --offline`, `selfcheck --offline`/`--no-probe`) omit third-party attribution enrichment, `bgp_topology`, and live device checks, leaving those attribution/runtime layers unqueried or unavailable rather than closed.
 
@@ -337,6 +339,8 @@ git config core.hooksPath .githooks
 The hook scans staged added lines and by default blocks suspected real IPs, credentials, case names, contact identifiers, secondary package names, and unjustified or bulk exemptions. An inline exception must be written as `leak-scan:` + `allow` + a per-line reason. For committed changes use `fxapk leak-scan --base origin/master --strict` to check the entire candidate diff. Prefer the reserved ranges for test data — `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`, `example.com`; when a reserved value cannot trigger the code path, use a mock or a justified synthetic fixture. A real address cannot be taken back once pushed.
 
 Code behavior changes pass `python -m ruff check fxapk tests`, `python -m pyright fxapk` and `python -m pytest -q` locally (the `dev` extra includes `hypothesis` and `z3-solver` for deterministic property tests and Z3 formal invariant cross-checks).
+
+The full development conventions and workflows (CI install modes, the fixed JADX regression, candidate submission, the release-evidence rehearsal and leak-scan details) are in [DEVELOPMENT.md](DEVELOPMENT.md) (Chinese).
 
 ## Compliance boundaries
 

@@ -1,0 +1,68 @@
+# 开发约定与流程
+
+[返回项目首页](README.md) · [AI 操作指南](AGENTS.md)
+
+底线规则在 [AGENTS.md](AGENTS.md) 的「开发约定」一节（三关、类型与测试约定、串并行逐字节一致、合并纪律）；在本仓库写代码的智能体只自动读取那一份。本文放其余开发流程细节，新增的开发流程说明写在这里，不写回 AGENTS.md。
+
+## 文档分工
+
+- `AGENTS.md` 只放行为规则和入口，落盘不超过 16,384 字节，只在行为规则变化时修改。智能体读取项目规则有字节上限（Codex 的 `project_doc_max_bytes` 为 32,768，Devin 为 16,384），超出的部分会被直接截掉。
+- 命令参数、限额、退出码与插件细节写进 [USAGE.md](USAGE.md)、[ARCHITECTURE.md](ARCHITECTURE.md)、[SECURITY_MODEL.md](SECURITY_MODEL.md)、[INVARIANTS.md](INVARIANTS.md)、[COMPANION-TOOLS.md](COMPANION-TOOLS.md) 与各插件 README；开发流程细节写进本文。
+
+## 环境准备
+
+```bash
+pip install -e .                       # Python >= 3.11
+cp .env.example .env                   # 本地密钥，绝不入库
+fxapk selfcheck --offline              # 仅查本机工具路径与静态 extra/插件元数据，跳过出网与 adb 设备探测（--no-probe 同效）
+git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
+```
+
+未装时用 `python -m fxapk.cli <cmd>` 等价调用。
+
+## 本地检查与编码约定
+
+下面四条是原约定连同细则；每条的底线部分与 `AGENTS.md` 相同，改动时两处同步。
+
+- 文档/指令变更只做格式、引用、契约与泄漏检查；代码行为变更必过本地三关：`python -m ruff check fxapk tests` + `python -m pyright fxapk` + `python -m pytest -q`（`dev` extra 包含 `hypothesis` 与 `z3-solver`，用于确定性属性测试与 Z3 不变量交叉校验；CI 另有锁定的 Linux 进程所有权回归检查）。`-m "not slow"` 排除需要 `FXAPK_TEST_APK` 的真 spawn 等价测试。
+- Python type hints；pytest，不用 unittest。富化器继承 `BaseEnricher`，失败返回 `EnrichmentResult(ok=False)`，不裸 except、不吞 log（只含 pass/continue/break 的 except 由 `tests/contracts/test_silent_except_baseline.py` 按基线拦截新增）。
+- 分析器并行（`core/pipeline.py` + `snapshot.py`）守「串行 == 并行 逐字节一致」；set 派生顺序显式排序。逃生开关：`FXAPK_NO_PARALLEL=1`、`FXAPK_MAX_WORKERS=N`、`FXAPK_WORKER_BASE_MB`、`FXAPK_MEM_SAFETY`。
+- 合并前等 CI 绿（`gh run watch <id> --exit-status`）；不 `--no-verify`，不 force push master；未经指示不主动 commit。
+
+## CI 安装方式
+
+- CI 装 `pip install -e "."`：可选依赖进 `pyproject` extra，需要它的 CI job 要装；依赖 extra 的测试 `pytest.importorskip`。可选插件默认发现不得让坏插件拖垮核心命令。
+- `fixed-jadx-snapshot` 作业例外：按锁安装运行依赖与 pytest，不可编辑安装项目；隔离 worker 直接从暂存树导入项目，刻意不加载 `.pth` 可编辑映射。
+
+## 发布证据演练与 wheel 冒烟
+
+- 发布证据演练（`release-evidence-check.yml`）也不安装核心包：构建作业只装构建工具，预检直接读取源码并核对由 [发行包清单](tools/release_preflight.py) 声明的 8 个发行包共 16 份归档与 `SHA256SUMS.txt`（含 `fxapk-hermes`、`fxapk-mcp` 与 `fxapk-ebpf`；演练仅上传核验清单、不发布也不打标签，正式 PyPI 仍仅发布核心包）；独立回读作业只用 `gh` 和 SHA-256 核验清单。离线 wheel 冒烟用隔离 venv 下的 `python -I tools/release_smoke.py --expect-version <版本>` 与 `python -I tools/release_plugin_smoke.py --expect-version <版本> core|registered|full`（`full` 覆盖 8 份本地预构建 wheel 与合成离线流水线，不联网、不发布）。
+
+构建清单的留存与回读约定见 [.github/RELEASE-EVIDENCE.md](.github/RELEASE-EVIDENCE.md)。
+
+## JADX 报告固定回归
+
+走 JADX 报告固定回归时，在仓库根目录暂存候选后运行 `sh .githooks/pre-commit --fixed-jadx`。需要已装 pytest 和项目测试依赖；默认临时目录有 Git 祖先时，用 `--scratch <目录>` 指定可写的独立临时目录。命令只在暂存快照上执行 18 个合成 JADX JSON、HTML、digest 用例和 1 个 Java 可见性用例，通过回执含 `index_tree`。退出码 0 为通过，1 为回归拒绝或暂存快照发生变化，2 为准备失败。仅在可信仓库中运行，提交前核对回执树仍是待提交树。
+
+## 单机 Linux 候选提交
+
+单机 Linux 候选提交用 `python -I tools/local_candidate_commit.py --state-dir <私有账本目录> submit --task-id <ID> --source <本地Git对象库> --base <完整父SHA> --tree <预期树SHA> --patch <可信补丁> --patch-sha256 <补丁SHA256> --message <说明> --scratch <无Git祖先的独立目录>`。只运行预先审查的本地合成候选与固定门禁，支持相同任务重放。保留临时仓以便重验。同 ID 换输入返回 3，锁被占用返回 75，已通过返回 0，拒绝返回 1，输入或候选不可核验返回 2，门禁进程超时返回 124，派发器期限到期返回 125，中断返回 130。`--timeout` 和 `--deadline` 分别默认 120 秒、130 秒，停止信号另有最多 4 秒的等待。将 `submit` 换成 `status` 并去掉其参数可看历史状态和失败原因。通过证明以重新核对本地 Git 对象的成功 `submit` 回执为准。超时或中断保留现场且不自动重派，临时仓可能残留提交。只支持单机本地账本，清理范围限受控进程组，未验证掉电恢复。
+
+历史任务需保留原 `task_id`、原输入、同一套经审计的调度器和门禁源码，以及原 Git 基线与结果树。门禁源码升级后，即使其他参数不变，同一 ID 重放也会返回 3（输入冲突）；`status` 只查询已保存状态，不代表重新验收。不要覆盖或重新标记旧记录。只有明确决定重跑并核实当前 base 和 tree 后，才用新的任务 ID 建立独立记录。
+
+## 泄漏扫描
+
+提交前泄漏扫描由上文「环境准备」里的 `git config core.hooksPath .githooks` 开启。
+
+hook 扫已 staged 新增行，默认阻断疑似真实地址/凭据、中文人名+案、QQ/微信/Telegram 联系方式、二开包名，finding 值自动脱敏。公开第三方库误判应登记到 `rules/`（`bank_packages`/`sdks`），不加行内豁免；豁免（行内注释 `leak-scan:` 后接 `allow` 与理由）只给判据要求真值字面的夹具，同一理由 ≥20 行触发 `bulk_exemption`。分支已有 commit 时用 `leak-scan --base origin/master --strict`（= CI），`--staged` 看不到已提交改动。文档里不要把豁免 token 连写成完整形态。夹具优先用保留地址和域名；必须具备公网语义时用 mock 或可审计合成夹具。
+
+## 行为规则对应的守门测试
+
+`AGENTS.md` 里的下列规则由测试锁定；改规则或改实现时一并核对：
+
+- CDN 没有 Origin 必须保持 `partial`：`tests/test_closure.py::test_cdn_without_origin_cannot_be_complete`。
+- `auto --strict-case` 的 5/6 由 `tests/test_auto.py`、`case close` 的 0/5/6 由 `tests/test_case_cli.py` 锁定。
+- `service_operator` 只采信三类正向核验来源、其余恒 unknown：`tests/test_attribution.py` 与 `tests/formal/test_z3_wk01_eight_invariants.py`。
+- 不脱敏出口名单的接线与文档同步：`tests/test_redact.py` 按完整命令比对 `AGENTS.md` 中含 `UNREDACTED_AGENT_COMMANDS` 的那一行，改动时整行同步。
+- `AGENTS.md` 自身：`tests/test_agents_development_visibility.py` 要求「### 开发约定」标题恰好出现一次、该节在文件前 16 KiB 内结束，且全文按 CRLF 换行计不超过 16,384 字节（LF 检出按每行多 1 字节折算）；`tests/test_doc_single_source_inventory.py` 要求其中的 MCP 工具清单、发行包数量、归档数量和 `SHA256SUMS.txt` 与源码一致。
+- 直接读取文档的测试还有 `tests/test_usage_command_reference.py`（`USAGE.md` 与 `USAGE.en.md` 的命令表）和 `tests/test_doc_install_versions.py`（安装文档不手写具体版本）。

@@ -29,7 +29,7 @@ Core package is published on PyPI; available optional plugin wheels (including `
 - **Usage & setup**: [USAGE.en.md](https://github.com/s-silt/fxapk/blob/master/USAGE.en.md) · [Toolchain](https://github.com/s-silt/fxapk/blob/master/tools/TOOLCHAIN.en.md) · [Agent guide](https://github.com/s-silt/fxapk/blob/master/AGENTS.md)
 - **Evidence & workflows**: [Evidence archives](https://github.com/s-silt/fxapk/blob/master/EVIDENCE-ARCHIVE.md) · [Offline review](https://github.com/s-silt/fxapk/blob/master/OFFLINE-REVIEW.md) · [Targeted recovery](https://github.com/s-silt/fxapk/blob/master/RECOVERY-PIPELINE.md) · [Pre-report workflow](https://github.com/s-silt/fxapk/blob/master/PRE-REPORT-WORKFLOW.md)
 - **Plugins & companions**: [Companion tools](https://github.com/s-silt/fxapk/blob/master/COMPANION-TOOLS.en.md) · [fxapk-hermes](https://github.com/s-silt/fxapk/blob/master/plugins/fxapk-hermes/README.md) · [fxapk-mcp](https://github.com/s-silt/fxapk/blob/master/plugins/fxapk-mcp/README.md)
-- **Project & notices**: [Architecture](https://github.com/s-silt/fxapk/blob/master/ARCHITECTURE.md) · [Changelog](https://github.com/s-silt/fxapk/blob/master/CHANGELOG.md) · [Third-party notices](https://github.com/s-silt/fxapk/blob/master/fxapk/rules/THIRD_PARTY_NOTICES.md)
+- **Project & notices**: [Architecture](https://github.com/s-silt/fxapk/blob/master/ARCHITECTURE.md) · [Development](https://github.com/s-silt/fxapk/blob/master/DEVELOPMENT.md) · [Changelog](https://github.com/s-silt/fxapk/blob/master/CHANGELOG.md) · [Third-party notices](https://github.com/s-silt/fxapk/blob/master/fxapk/rules/THIRD_PARTY_NOTICES.md)
 
 ## Safety & privacy
 
