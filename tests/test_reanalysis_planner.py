@@ -102,8 +102,8 @@ _PCAP = rxc.AnalysisType.PCAP_RUNTIME
 
 
 def test_default_policy_is_versioned_and_production_populated():
-    """P3-E3 语义演进：生产映射从「刻意空表」翻转为 v2 实表（21 键，见
-    test_production_mapping_v2_shape 的逐键锁）；whitelist 仍空。"""
+    """P3-E3 语义演进：生产映射从「刻意空表」翻转为实表；A46 扩为 v3（42 键，见
+    test_production_mapping_v3_shape 的逐键锁）；whitelist 仍空。"""
     policy = rp.DEFAULT_ADMISSION_POLICY
     assert policy.predicate_version and policy.mapping_version
     assert policy.reason_mapping  # 空表时代结束（P3-E3）
@@ -404,28 +404,48 @@ def test_planner_validates_context_fail_closed():
         _plan(broken, _policy())
 
 
-# --------------------------------------------- P3-E3：生产映射 v2（空表→实表）
+# ------------------------- P3-E3 生产映射 v2（空表→实表）；A46 扩为 v3（补 dex/manifest/resource）
 
-_V2_SOURCES = {
-    "java": _CALLPATH,
-    "native": rxc.AnalysisType.NATIVE_BUILDINFO,
-    "runtime": _PCAP,
-}
-_V2_LEVELS = ("partial", "stub_only", "opaque", "unavailable", "unknown", "timeout", "failed")
+_STRUCTURAL = rxc.AnalysisType.JADX_STRUCTURAL_DIFF
+_WEB = rxc.AnalysisType.WEB_EVIDENCE
+_LEVELS = ("partial", "stub_only", "opaque", "unavailable", "unknown", "timeout", "failed")
+# dex 面不可见到「只剩桩 / 不透明 / 不可得」时，静态重读之外还要运行时观测。
+_DEX_RUNTIME_LEVELS = frozenset({"stub_only", "opaque", "unavailable"})
 
 
-def test_production_mapping_v2_shape():
-    """T1 表形状锁：21 键全展开、值合法、版本号 v2、whitelist 仍空。"""
+def _v3_expected_types(source: str, level: str) -> tuple[rxc.AnalysisType, ...]:
+    if source == "dex":
+        return (_CALLPATH, _PCAP) if level in _DEX_RUNTIME_LEVELS else (_CALLPATH,)
+    return {
+        "java": (_CALLPATH,),
+        "native": (rxc.AnalysisType.NATIVE_BUILDINFO,),
+        "runtime": (_PCAP,),
+        "manifest": (_STRUCTURAL,),
+        "resource": (_WEB,),
+    }[source]
+
+
+_V3_SOURCES = ("dex", "java", "manifest", "native", "resource", "runtime")
+
+
+def test_production_mapping_v3_shape():
+    """T1 表形状锁：六个来源 × 七档共 42 键全展开、版本号 v3、whitelist 仍空。
+
+    v2 的 21 键（java/native/runtime）逐键原值保留；A46 新增 dex/manifest/resource 21 键。
+    """
     policy = rp.DEFAULT_ADMISSION_POLICY
-    assert policy.mapping_version == "p3-mapping-v2"
+    assert policy.mapping_version == "p3-mapping-v3"
     assert policy.predicate_version == "p3-admit-v1"  # 谓词没动
     assert not policy.reduces_confidence_whitelist
     expected = {
-        f"{source}_visibility_{level}": (analysis,)
-        for source, analysis in _V2_SOURCES.items()
-        for level in _V2_LEVELS
+        f"{source}_visibility_{level}": _v3_expected_types(source, level)
+        for source in _V3_SOURCES
+        for level in _LEVELS
     }
     assert dict(policy.reason_mapping) == expected
+    granted = {t for types in policy.reason_mapping.values() for t in types}
+    assert rxc.AnalysisType.OFFICIAL_BASELINE_DIFF not in granted  # 无执行器的类型不授予
+    assert all(rxc.EXECUTOR_AVAILABLE[t] for t in granted)
 
 
 def test_java_gap_yields_callpath_proposal():
@@ -476,18 +496,53 @@ def test_bookkeeping_gap_still_low_value():
     assert planning.receipt.suppressed_low_value == 1
 
 
-def test_dex_resource_gaps_stay_unknown():
-    """T7 无执行器可补的面不虚授。"""
-    for reason in ("dex_visibility_partial", "resource_visibility_unknown"):
-        gap = _gap(effect=GapEffect.BLOCKS_CLAIM, reasons=(reason,))
-        planning = _plan(_context([gap]), rp.DEFAULT_ADMISSION_POLICY)
-        assert not planning.planned, reason
-        assert planning.receipt.suppressed_unknown_reason == 1, reason
+@pytest.mark.parametrize(
+    ("reason", "expected"),
+    [
+        ("dex_visibility_partial", [_CALLPATH.value]),
+        ("dex_visibility_timeout", [_CALLPATH.value]),
+        ("dex_visibility_opaque", sorted([_CALLPATH.value, _PCAP.value])),
+        ("manifest_visibility_failed", [_STRUCTURAL.value]),
+        ("resource_visibility_unknown", [_WEB.value]),
+    ],
+)
+def test_dex_manifest_resource_gaps_yield_mapped_proposals(reason, expected):
+    """T7（A46 起）：dex/manifest/resource 缺口按 v3 映射出动作，不再计 unknown 抑制。"""
+    gap = _gap(effect=GapEffect.BLOCKS_CLAIM, reasons=("claim.fixture", reason))
+    planning = _plan(_context([gap]), rp.DEFAULT_ADMISSION_POLICY)
+    assert [p.action.action_type for p in planning.planned] == expected
+    assert planning.receipt.suppressed_unknown_reason == 0
+    for planned in planning.planned:
+        assert planned.meta.expected_information_gain == 0.5
+        assert type(planned.meta.expected_information_gain) is float
 
 
-def test_real_producer_multisource_leaves_residual_trace():
-    """E3 复审 P1 锁：真 gap 生产器多源输出——已授予源出动作且 criteria 恰可兑现、
-    未授予源（dex）独立成 gap 计入 unknown 留痕。"""
+def test_dex_runtime_level_respects_ceiling():
+    """dex 不透明档的 PCAP 授予仍受授权上限过滤；静态 JADX 动作照常放行。"""
+    gap = _gap(effect=GapEffect.BLOCKS_CLAIM, reasons=("dex_visibility_stub_only",))
+    planning = _plan(
+        _context([gap], ceiling=AuthorizationLevel.OFFLINE), rp.DEFAULT_ADMISSION_POLICY
+    )
+    assert [p.action.action_type for p in planning.planned] == [_CALLPATH.value]
+    assert dict(planning.receipt.suppressed_by_ceiling) == {_PCAP.value: 1}
+
+
+@pytest.mark.parametrize(
+    "reason",
+    ["dex_visibility_partial", "manifest_visibility_unknown", "resource_visibility_failed"],
+)
+def test_new_v3_reasons_stay_low_value_when_reducing_confidence(reason):
+    """whitelist 仍空：新增映射只作用于 BLOCKS_*，降置信度缺口不因此出动作。"""
+    gap = _gap(effect=GapEffect.REDUCES_CONFIDENCE, reasons=(reason,))
+    planning = _plan(_context([gap]), rp.DEFAULT_ADMISSION_POLICY)
+    assert not planning.planned
+    assert planning.receipt.suppressed_low_value == 1
+
+
+def test_real_producer_multisource_keeps_per_source_gaps():
+    """E3 复审 P1 锁（A46 起按 v3 映射更新）：真 gap 生产器按来源各产一个 gap。
+    dex 与 java 同映射到 JADX_CALLPATH，按同 dedupe 规则并成一个动作，两个 gap 都在
+    gap_ids 里，criteria 是两者所需观测类型的并集；无来源被计入 unknown 抑制。"""
     from fxapk.core.gap_production import build_visibility_gaps
 
     sources = {
@@ -522,5 +577,6 @@ def test_real_producer_multisource_leaves_residual_trace():
     planning = _plan(context, rp.DEFAULT_ADMISSION_POLICY)
     assert [p.action.action_type for p in planning.planned] == [_CALLPATH.value]
     (planned,) = planning.planned
-    assert all("dex" not in c for c in planned.action.success_criteria)
-    assert planning.receipt.suppressed_unknown_reason == 1
+    assert planned.action.gap_ids == tuple(sorted(gap.gap_id for gap in gaps))
+    assert planned.action.success_criteria == ("dex_string_surface", "jadx_java_surface")
+    assert planning.receipt.suppressed_unknown_reason == 0
