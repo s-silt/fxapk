@@ -40,6 +40,12 @@ class SplitPlan:
     #: 搬迁后随位置失效的注释 / 文档措辞：{模块全名: ((原文, 新文), …)}，每条原文在该模块里必须恰好出现一次。
     #: 只用于注释与文档字符串，不改符号名与 import。
     text_edits: Mapping[str, tuple[tuple[str, str], ...]] = field(default_factory=dict)
+    #: 拆出模块所在的包；缺省为门面所在包（同目录私有模块）。
+    target_package: str | None = None
+    #: 注册型装饰器的根名（如 Typer 的 ``app``）。带这类装饰器的搬迁函数拆成两半：门面原位置保留装饰器、
+    #: 签名（含参数默认值）与文档字符串，函数体换成 ``return <名>_impl(参数=参数, …)``；拆出模块得到
+    #: 无默认值、同注解的 ``<名>_impl``，函数体原样搬迁。命令注册顺序、参数与帮助文本都留在门面。
+    registrars: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -210,6 +216,35 @@ def _apply(lines: list[str], edits: Iterable[tuple[int, int, int, str]]) -> list
     return out
 
 
+def _shell_body(node: ast.FunctionDef) -> list[ast.stmt]:
+    """函数体去掉文档字符串（文档字符串留在门面签名壳里，供 Typer 生成帮助）。"""
+    first = node.body[0]
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        if len(node.body) == 1:
+            raise SystemExit(f"{node.name}: command shell has no body besides its docstring")
+        return node.body[1:]
+    return node.body
+
+
+def _shell_body_from(node: ast.FunctionDef) -> int:
+    """搬走部分的起始行（0-based）：文档字符串之后；无文档字符串时为首条语句所在行。"""
+    first = node.body[0]
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        return first.end_lineno or first.lineno
+    return first.lineno - 1
+
+
+def _impl_header(source: str, node: ast.FunctionDef) -> str:
+    """``def <名>_impl(参数: 注解, …) -> 返回注解:``：同注解、无默认值，默认值只在门面签名里求值。"""
+    def one(arg: ast.arg) -> str:
+        return arg.arg + (f": {ast.get_source_segment(source, arg.annotation)}" if arg.annotation else "")
+    params = [one(a) for a in node.args.args]
+    if node.args.kwonlyargs:
+        params += ["*", *(one(a) for a in node.args.kwonlyargs)]
+    returns = f" -> {ast.get_source_segment(source, node.returns)}" if node.returns else ""
+    return f"def {node.name}_impl(\n" + "".join(f"    {p},\n" for p in params) + f"){returns}:\n"
+
+
 def run(plan: SplitPlan) -> dict[str, str]:
     """返回 {模块全名: 新源码}；不写盘。"""
     source = plan.facade_path.read_text(encoding="utf-8")
@@ -217,7 +252,7 @@ def run(plan: SplitPlan) -> dict[str, str]:
     tree = ast.parse(source)
     stmts = _top_level(tree, lines)
     by_name = {name: s for s in stmts for name in s.names}
-    package = plan.facade_module.rsplit(".", 1)[0]
+    package = plan.target_package or plan.facade_module.rsplit(".", 1)[0]
 
     modules: dict[str, _Module] = {}
     owner: dict[int, str] = {}
@@ -236,8 +271,26 @@ def run(plan: SplitPlan) -> dict[str, str]:
             modules[owner[id(stmt)]].stmts.append(stmt)
     moved_ids = set(owner)
 
-    staying = {name for s in stmts if id(s) not in moved_ids for name in s.names}
-    moved_names = {name for s in stmts if id(s) in moved_ids for name in s.names}
+    def _root(expr: ast.expr) -> str | None:
+        while isinstance(expr, (ast.Call, ast.Attribute)):
+            expr = expr.func if isinstance(expr, ast.Call) else expr.value
+        return expr.id if isinstance(expr, ast.Name) else None
+
+    #: 拆成“门面签名壳 + 拆出实现”的注册函数：{语句 id: 函数节点}。
+    shells: dict[int, ast.FunctionDef] = {}
+    for stmt in stmts:
+        node = stmt.node
+        if id(stmt) not in moved_ids or not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not any(_root(d) in plan.registrars for d in node.decorator_list):
+            continue
+        if isinstance(node, ast.AsyncFunctionDef) or node.args.posonlyargs or node.args.vararg or node.args.kwarg:
+            raise SystemExit(f"{node.name}: command shell needs a plain def with named parameters only")
+        shells[id(stmt)] = node
+    shell_names = {node.name for node in shells.values()}
+
+    staying = {name for s in stmts if id(s) not in moved_ids for name in s.names} | shell_names
+    moved_names = {name for s in stmts if id(s) in moved_ids for name in s.names} - shell_names
     mutated = {name for s in stmts if id(s) in moved_ids for node in ast.walk(s.node)
                if isinstance(node, ast.Global) for name in node.names}
     if mutated & moved_names:
@@ -260,11 +313,24 @@ def run(plan: SplitPlan) -> dict[str, str]:
         annotation_refs: set[str] = set()
         used: set[str] = set()
         any_edit = False
-        own = {name for s in module.stmts for name in s.names}
+        own = {name for s in module.stmts for name in s.names} - shell_names
         module_facade_names = facade_names | (moved_names - own)
         for stmt in module.stmts:
             rewriter = _Rewriter(module_facade_names, tables, module_table, annotations, module_functions)
-            rewriter.visit(stmt.node)
+            shell = shells.get(id(stmt))
+            if shell is not None:
+                body_nodes = _shell_body(shell)
+                rewriter._scoped(shell, shell.name, body_nodes, True)
+                params = [*shell.args.args, *shell.args.kwonlyargs]
+                for arg in params:
+                    if arg.annotation is not None:
+                        rewriter.annotation_refs |= {n.id for n in ast.walk(arg.annotation)
+                                                     if isinstance(n, ast.Name) and n.id in module_facade_names}
+                if shell.returns is not None:
+                    rewriter.annotation_refs |= {n.id for n in ast.walk(shell.returns)
+                                                 if isinstance(n, ast.Name) and n.id in module_facade_names}
+            else:
+                rewriter.visit(stmt.node)
             if rewriter.import_time_refs:
                 raise SystemExit(f"{module.name}: import-time use of facade attributes {rewriter.import_time_refs}")
             annotation_refs |= rewriter.annotation_refs
@@ -277,13 +343,36 @@ def run(plan: SplitPlan) -> dict[str, str]:
                 if lines[node.lineno - 1].strip() != ast.unparse(node):
                     raise SystemExit(f"{module.name}: `global` shares line {node.lineno}")
                 drop.add(node.lineno - 1)
+            if shell is not None:
+                body_from = _shell_body_from(shell)
+                chunk = _apply(lines, rewriter.edits)[body_from:stmt.end + 1]
+                body.append(_impl_header(source, shell)
+                            + "".join(line for offset, line in enumerate(chunk) if body_from + offset not in drop))
+                used |= {n.id for n in ast.walk(stmt.node) if isinstance(n, ast.Name)}
+                continue
             chunk = _apply(lines, rewriter.edits)[stmt.start:stmt.end + 1]
             body.append("".join(line for offset, line in enumerate(chunk) if stmt.start + offset not in drop))
         parts = [f'"""{module.doc}"""\n\n', "from __future__ import annotations\n\n"]
         if any_edit:
             parts.append("import importlib\n")
         header_imports = [s for s in imports if not (isinstance(s.node, ast.ImportFrom) and s.node.module == "__future__")]
-        parts += [ast.get_source_segment(source, s.node) + "\n" for s in header_imports]
+        for s in header_imports:
+            # 门面里 ``名 as 名`` 形式的显式 re-export 不会被 ruff F401 删；若该名经 ``_facade()`` 取，
+            # 拆出模块里这条导入只是另一份导入时绑定，去掉。其余导入原文照抄，未用到的交给 F401。
+            node = s.node
+            stale = [a for a in node.names  # type: ignore[attr-defined]
+                     if a.asname is not None and a.asname == a.name and a.name in module_facade_names]
+            if not stale:
+                parts.append(ast.get_source_segment(source, node) + "\n")
+                continue
+            # 重建的导入里 ``名 as 名`` 改回 ``名``：拆出模块不是 re-export 方，没用到的由 F401 删除。
+            kept = [a.name if a.asname in (None, a.name) else f"{a.name} as {a.asname}"
+                    for a in node.names if a not in stale]  # type: ignore[attr-defined]
+            if kept and isinstance(node, ast.ImportFrom):
+                parts.append(f"from {'.' * node.level}{node.module or ''} import (\n"
+                             + "".join(f"    {k},\n" for k in kept) + ")\n")
+            elif kept:
+                parts += [f"import {k}\n" for k in kept]
         header_names = {(a.asname or a.name).split(".")[0] for s in header_imports
                         for a in s.node.names}  # type: ignore[attr-defined]
         tc_lines = [f"    from {node.module} import {alias.name}{f' as {alias.asname}' if alias.asname else ''}\n"
@@ -316,12 +405,29 @@ def run(plan: SplitPlan) -> dict[str, str]:
     removed = {i for s in stmts if id(s) in moved_ids for i in range(s.start, s.end + 1)}
     insert_after = imports[-1].end
     reexports = "".join(
-        f"from {package}.{m.name} import (\n" + "".join(f"    {n} as {n},\n" for s in m.stmts for n in s.names) + ")\n"
+        f"from {package}.{m.name} import (\n"
+        + "".join(f"    {n} as {n},\n" for s in m.stmts
+                  for n in ((f"{s.names[0]}_impl",) if id(s) in shells else s.names))
+        + ")\n"
         for m in modules.values()
     )
+    # 注册函数的签名壳留在门面原位置（装饰器、签名、文档字符串原文不动）。
+    shell_at: dict[int, str] = {}
+    for stmt in stmts:
+        shell = shells.get(id(stmt))
+        if shell is not None:
+            params = [a.arg for a in (*shell.args.args, *shell.args.kwonlyargs)]
+            call = f"{shell.name}_impl({', '.join(f'{p}={p}' for p in params)})"
+            shell_at[stmt.start] = "".join(lines[stmt.start:_shell_body_from(shell)]) + f"    return {call}\n"
     facade_lines = [line for i, line in enumerate(lines[:insert_after + 1]) if i not in removed]
     facade_lines.append(reexports)
-    facade_lines += [line for i, line in enumerate(lines) if i > insert_after and i not in removed]
+    for i, line in enumerate(lines):
+        if i <= insert_after:
+            continue
+        if i in shell_at:
+            facade_lines.append(shell_at[i])
+        if i not in removed:
+            facade_lines.append(line)
     outputs[plan.facade_module] = "".join(facade_lines)
     for module_name, edits in plan.text_edits.items():
         text = outputs[module_name]

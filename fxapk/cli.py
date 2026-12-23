@@ -14,19 +14,19 @@ import logging
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any as Any
 
-import click
+import click as click
 import typer
 
 from fxapk.core.redact import safe_exception_text
-from fxapk.core import device
-from fxapk.core.apk import ApkParseError
-from fxapk.core.apk import _split_input, load_apk
+from fxapk.core import device as device
+from fxapk.core.apk import ApkParseError as ApkParseError
+from fxapk.core.apk import _split_input as _split_input, load_apk as load_apk
 from fxapk.core.models import (
     ANALYSIS_MODE_AUTHORIZED_ACTIVE,
     ANALYSIS_MODE_PASSIVE,
-    ANALYSIS_MODES,
+    ANALYSIS_MODES as ANALYSIS_MODES,
     ANALYSIS_STATUS_COMPLETE,
     DEFAULT_ANALYZE_ENRICH_MAX_TARGETS,
     DEFAULT_ANALYZE_STATIC_IP_MAX_TARGETS,
@@ -35,7 +35,7 @@ from fxapk.core.models import (
     AnalysisConfig,
     Report,
 )
-from fxapk.core.report_delivery import ReportDelivery, combine_deliveries
+from fxapk.core.report_delivery import ReportDelivery as ReportDelivery, combine_deliveries
 from fxapk.core.report_naming import report_base
 from fxapk.core.evidence_archive import Compression
 
@@ -53,16 +53,16 @@ from fxapk.commands._shared import (
     _write_sha256_sidecar as _write_sha256_sidecar,
 )
 from fxapk.commands._result_display import (
-    _echo_extra_dex_result,
-    _print_auto_result,
-    _print_batch_result,
-    _print_doctor_result,
+    _echo_extra_dex_result as _echo_extra_dex_result,
+    _print_auto_result as _print_auto_result,
+    _print_batch_result as _print_batch_result,
+    _print_doctor_result as _print_doctor_result,
     _print_dynamic_result,
 )
 
 # 样本库 / 案件子命令已物理拆到 fxapk/commands/（纯搬移）；add_typer 留此处以引用主 app。
 from fxapk.commands.corpus import corpus_app
-from fxapk.commands.case import case_app, closure_exit_code
+from fxapk.commands.case import case_app, closure_exit_code as closure_exit_code
 from fxapk.commands.enrich import enrich_app
 from fxapk.commands.dex_query import dex_app
 from fxapk.commands.jadx_query import jadx_app
@@ -75,6 +75,50 @@ from fxapk.commands.probe_target import probe_target
 from fxapk.commands.addressing_evaluate import addressing_evaluate
 from fxapk.commands.evidence_review import evidence_review, intake_fetch, recover_runtime
 from fxapk.commands.evidence_archive import app as evidence_archive_app
+from fxapk.commands.analyze_cmd import (
+    _validate_mode as _validate_mode,
+    _invalidate_hermes_after_identity_change as _invalidate_hermes_after_identity_change,
+    _SINGLE_APK_REQUIRED as _SINGLE_APK_REQUIRED,
+    _require_single_apk as _require_single_apk,
+    batch_impl as batch_impl,
+    selfcheck_impl as selfcheck_impl,
+    _resolve_extra_dex as _resolve_extra_dex,
+    leak_scan_cmd_impl as leak_scan_cmd_impl,
+)
+from fxapk.commands.dynamic_cmd import (
+    _adb_owned_at_start as _adb_owned_at_start,
+    _cleanup_adb_quiet as _cleanup_adb_quiet,
+    unpack_impl as unpack_impl,
+    repackage_impl as repackage_impl,
+    capture_impl as capture_impl,
+    doctor_impl as doctor_impl,
+    auto_impl as auto_impl,
+    capture_plan_cmd_impl as capture_plan_cmd_impl,
+    _report_aliases_runtime_artifact as _report_aliases_runtime_artifact,
+    _directory_folds_case as _directory_folds_case,
+    _merge_runtime_into_report as _merge_runtime_into_report,
+    _resolve_runtime_report_path as _resolve_runtime_report_path,
+    _report_from_json_dict as _report_from_json_dict,
+    _rerender_html_if_present as _rerender_html_if_present,
+)
+from fxapk.commands.probe_cmd import (
+    probe_leads_impl as probe_leads_impl,
+    _SOCKET_SNAPSHOT_GLOBS as _SOCKET_SNAPSHOT_GLOBS,
+    _discover_socket_snapshots as _discover_socket_snapshots,
+    pcap_leads_impl as pcap_leads_impl,
+    config_channel_cmd_impl as config_channel_cmd_impl,
+    _config_probe_evidence_key as _config_probe_evidence_key,
+    port_normalize_cmd_impl as port_normalize_cmd_impl,
+)
+from fxapk.commands.case_cmd import (
+    diff_impl as diff_impl,
+    jsonl_impl as jsonl_impl,
+    _read_report_json as _read_report_json,
+    _read_report_object as _read_report_object,
+    export_impl as export_impl,
+    digest_impl as digest_impl,
+    letters_impl as letters_impl,
+)
 
 _ORIG_LOAD_APK = load_apk
 
@@ -289,37 +333,8 @@ def _main(
         ctx.call_on_close(lambda: set_cli_disabled_plugins(previous))
 
 
-def _adb_owned_at_start() -> bool:
-    """命令**起手**判本次 adb server 是否归本进程收：起手时无 server 在跑 → 本次动态动作会起
-    一个、归我们收（True）；起手时已有 server（外部 / 先前已在跑，可能仍要用于 pull）→ 不归我们、
-    收尾不杀（False）。惰性 import、绝不抛（探测失败保守视作外部、不杀）。
-    """
-    try:
-        from fxapk.core import tools
-
-        return not tools.adb_server_running()
-    except Exception:
-        logger.exception("[cli] 判定 adb server 归属失败（保守：收尾不杀）")
-        return False
 
 
-def _cleanup_adb_quiet(owned: bool = True) -> None:
-    """命令收尾：**仅当本次进程自起**的 adb server（owned=True）才收掉（惰性 import tools，绝不抛）。
-
-    adb server 是 adb 全局单例：analyze 的设备探测、doctor/auto/capture 的动态动作都会经 adb 起
-    一个常驻 server。GUI 分析走子进程，退出时若不收、adb.exe 残留下次重打 exe 被锁——故收尾要收。
-    但 ★P0-5：``owned=False``（命令起手时已有外部 / 先前 server 在跑，可能仍要用于 pull）时**绝不杀**，
-    避免误杀外部或仍在 pull 落盘 floor.pcap 的 adb。kill-server 幂等、仅在 adb 可用时执行。
-    """
-    if not owned:
-        logger.info("[cli] adb server 起手时已存在（外部/先前），收尾不杀（避免误杀外部或正在 pull 的 adb）")
-        return
-    try:
-        from fxapk.core import tools
-
-        tools.kill_adb_server()
-    except Exception:
-        logger.exception("[cli] 收尾清理 adb server 失败（已忽略）")
 
 
 def _resolve_out(out: str | None, apk: Path) -> str:
@@ -384,60 +399,8 @@ def _strict_exit_code(report: Report) -> int | None:
     return None
 
 
-def _validate_mode(mode: str) -> None:
-    """校验 --mode 值合法（analyze / auto / batch 共用）；非法值 → typer.Exit(2)。"""
-    if mode not in ANALYSIS_MODES:
-        typer.echo(
-            f"错误：--mode 只能是 {' | '.join(ANALYSIS_MODES)}（收到 {mode!r}）", err=True
-        )
-        raise typer.Exit(code=2)
 
 
-def _invalidate_hermes_after_identity_change(report: Report) -> None:
-    """Drop derived-hermes projections when post-analysis APK identity mismatches."""
-    from fxapk.analyzers.classify import _LEAD_VALUE_PREFIX
-    from fxapk.core.models import LeadCategory
-    from fxapk.core.pipeline import reconcile_hermes_identity_mismatch
-
-    def _is_hermes_ref(ref: object) -> bool:
-        src = getattr(ref, "source", None)
-        return isinstance(src, str) and src.strip().casefold() == "derived-hermes"
-
-    surviving_endpoints = []
-    for ep in report.endpoints:
-        evidences = list(getattr(ep, "evidences", []) or [])
-        if any(_is_hermes_ref(ev) for ev in evidences):
-            kept = [ev for ev in evidences if not _is_hermes_ref(ev)]
-            if not kept:
-                continue
-            ep.evidences = kept
-        surviving_endpoints.append(ep)
-    report.endpoints = surviving_endpoints
-
-    classification_prefix = f"{_LEAD_VALUE_PREFIX}："
-    surviving_leads = []
-    for lead in report.leads:
-        if (
-            getattr(lead, "category", None) == LeadCategory.CONFIG_KEY
-            and isinstance(getattr(lead, "value", None), str)
-            and lead.value.startswith(classification_prefix)
-        ):
-            continue
-        refs = list(getattr(lead, "source_refs", []) or [])
-        if any(_is_hermes_ref(ref) for ref in refs):
-            kept_refs = [ref for ref in refs if not _is_hermes_ref(ref)]
-            if not kept_refs:
-                continue
-            lead.source_refs = kept_refs
-        surviving_leads.append(lead)
-    report.leads = surviving_leads
-
-    for row in report.analyzer_status:
-        if isinstance(row, dict) and row.get("name") == "hermes":
-            row["status"] = "error"
-            row["reason"] = "sample_sha256_mismatch"
-
-    reconcile_hermes_identity_mismatch(report)
 
 
 @app.command()
@@ -1146,147 +1109,7 @@ def diff(
     ★★**本命令不脱敏，原样输出**：新增 / 删除的线索条目整条带出来，配对键本身就含 ``value``。
       与 ``jsonl`` 同理，它不受 ``digest`` 默认脱敏的保护。
     """
-    import hashlib as _hashlib
-    import re as _re
-
-    from fxapk.core.redact import warn_unredacted_agent_output
-
-    # 全部结构参数校验在读操作数**之前**：index 组合下 APK 不能进入 _report_dict_for
-    # 的分析分支，key 也不能在语法不合法时触碰文件系统。
-    index_args = (jadx_cache_root, jadx_index_old, jadx_index_new)
-    has_any_index_arg = any(value is not None for value in index_args)
-    if has_any_index_arg and not all(value is not None for value in index_args):
-        typer.echo(
-            "错误：--jadx-cache-root、--jadx-index-old、--jadx-index-new 必须同时提供。",
-            err=True,
-        )
-        raise typer.Exit(code=2)
-    if has_any_index_arg:
-        if any(path.suffix.lower() != ".json" or path.is_dir() for path in (old, new)):
-            typer.echo(
-                "错误：提供 jadx 索引参数时，两个操作数必须是 report.json。", err=True
-            )
-            raise typer.Exit(code=2)
-        key_pattern = _re.compile(r"^[0-9a-f]{64}$")
-        assert isinstance(jadx_index_old, str) and isinstance(jadx_index_new, str)
-        if not key_pattern.fullmatch(jadx_index_old):
-            typer.echo("错误：--jadx-index-old 必须是 64 位小写十六进制 key。", err=True)
-            raise typer.Exit(code=2)
-        if not key_pattern.fullmatch(jadx_index_new):
-            typer.echo("错误：--jadx-index-new 必须是 64 位小写十六进制 key。", err=True)
-            raise typer.Exit(code=2)
-
-    warn_unredacted_agent_output("diff")
-
-    from fxapk.core.diff import diff_reports, report_package_identity
-
-    old_dict = _report_dict_for(old, online=online)
-    new_dict = _report_dict_for(new, online=online)
-    output = diff_reports(old_dict, new_dict)
-    old_identity = report_package_identity(old_dict)
-    new_identity = report_package_identity(new_dict)
-    identity_states = (old_identity.state, new_identity.state)
-    if "conflict" in identity_states:
-        typer.echo(
-            "⚠ 报告的应用包名记录冲突。差异仅代表报告内容，不能当作同一应用的版本变化。",
-            err=True,
-        )
-    elif "invalid" in identity_states and (old_identity.has_valid_alias or new_identity.has_valid_alias):
-        typer.echo(
-            "⚠ 报告的应用包名记录不可用。差异仅代表报告内容，不能当作同一应用的版本变化。",
-            err=True,
-        )
-    elif old_identity.name is not None and new_identity.name is not None and old_identity.name != new_identity.name:
-        typer.echo(
-            "⚠ 两份报告记录的应用包名不同。差异仅代表报告内容，不能当作同一应用的版本变化。",
-            err=True,
-        )
-    if report_details:
-        from fxapk.core.visibility import java_coverage_observation
-
-        output["coverage_observations"] = {"java": {
-            "old": java_coverage_observation(old_dict),
-            "new": java_coverage_observation(new_dict),
-        }}
-    else:
-        output.pop("manifest_declarations")
-        output.pop("analysis_notes")
-
-    if has_any_index_arg:
-        assert isinstance(jadx_cache_root, Path)
-        assert isinstance(jadx_index_old, str) and isinstance(jadx_index_new, str)
-
-        from fxapk.core.jadx_index import (
-            CacheMiss,
-            CacheUnavailable,
-            JadxIndexError,
-            JadxIndexStore,
-            LoadedIndex,
-        )
-        from fxapk.core.jadx_structure_diff import diff_index_structure
-        from fxapk.core.structure_diff_report import project_structure_diff
-
-        class _IndexUnavailable(Exception):
-            """内部控制流异常；异常文本绝不直接进 JSON。"""
-
-            def __init__(self, reason: str) -> None:
-                super().__init__(reason)
-                self.reason = reason
-
-        def _stable_reason(value: object) -> str:
-            """把缓存/异常原因收敛为不泄露路径与异常文本的稳定 code。"""
-            if not isinstance(value, str):
-                return "index_unavailable"
-            lowered = value.lower()
-            if _re.fullmatch(r"[a-z][a-z0-9_]{0,63}", lowered):
-                return lowered
-            return "index_unavailable"
-
-        def _manifest_digest(index_key: str) -> str:
-            """读 cache 内 canonical manifest 字节算 digest（cache root 是信任边界，
-            不是真实性证据——输出只带 digest，绝不带路径或"官方"语义）。"""
-            from fxapk.core.json_io import SMALL_JSON_MAX_BYTES, read_bytes_bounded
-
-            manifest_path = jadx_cache_root / index_key / "manifest.json"
-            manifest_bytes = read_bytes_bounded(manifest_path, SMALL_JSON_MAX_BYTES)
-            return "sha256:" + _hashlib.sha256(manifest_bytes).hexdigest()
-
-        def _load_one(index_key: str) -> LoadedIndex:
-            store = JadxIndexStore(jadx_cache_root)
-            loaded = store.load_index(index_key)
-            if isinstance(loaded, (CacheMiss, CacheUnavailable)):
-                raise _IndexUnavailable(_stable_reason(loaded.reason))
-            if not isinstance(loaded, LoadedIndex):
-                raise _IndexUnavailable("index_unavailable")
-            return loaded
-
-        structure_section: dict[str, object]
-        try:
-            old_index = _load_one(jadx_index_old)
-            new_index = _load_one(jadx_index_new)
-            old_manifest_digest = _manifest_digest(jadx_index_old)
-            new_manifest_digest = _manifest_digest(jadx_index_new)
-            structural_diff = diff_index_structure(old_index, new_index)
-            structure_section = project_structure_diff(
-                structural_diff,
-                left_index_key=jadx_index_old,
-                right_index_key=jadx_index_new,
-                left_manifest_digest=old_manifest_digest,
-                right_manifest_digest=new_manifest_digest,
-            )
-        except _IndexUnavailable as exc:
-            structure_section = {"status": "unavailable", "reason": exc.reason}
-        except JadxIndexError as exc:
-            structure_section = {
-                "status": "unavailable",
-                "reason": _stable_reason(exc.code),
-            }
-        except Exception:  # noqa: BLE001 — 结构索引失败必须 fail-open
-            logger.exception("[diff] 结构 diff 分支异常（fail-open）")
-            structure_section = {"status": "unavailable", "reason": "index_unavailable"}
-        output["structure_diff"] = structure_section
-
-    _echo_pretty_json(output)
+    return diff_impl(old=old, new=new, online=online, report_details=report_details, jadx_cache_root=jadx_cache_root, jadx_index_old=jadx_index_old, jadx_index_new=jadx_index_new)
 
 
 @app.command()
@@ -1302,32 +1125,11 @@ def jsonl(
       在 ``digest`` 一条路径上，本命令走的是 :mod:`fxapk.core.jsonl` 的另一条。要把内容交给
       第三方服务，请改用 ``fxapk digest``（默认已脱敏）。给本命令补脱敏选项是待办。
     """
-    from fxapk.core.redact import warn_unredacted_agent_output
-
-    warn_unredacted_agent_output("jsonl")
-    import json as _json
-
-    from fxapk.core.json_io import REPORT_JSON_MAX_BYTES, load_json_file
-    from fxapk.core.jsonl import report_to_events
-
-    try:
-        # parse_constant：NaN/Infinity → None，保证每行输出严格合法 JSON（见 _report_dict_for）。
-        data = load_json_file(
-            report, limit=REPORT_JSON_MAX_BYTES, parse_constant=lambda _c: None
-        )
-    except Exception as exc:  # noqa: BLE001 — 坏 JSON → 友好报错而非 traceback
-        typer.echo(f"错误：无法读取报告 JSON：{report}（{safe_exception_text(exc)}）", err=True)
-        raise typer.Exit(code=3) from exc
-    for event in report_to_events(data):
-        typer.echo(_json.dumps(event, ensure_ascii=False))
+    return jsonl_impl(report=report)
 
 
-_SINGLE_APK_REQUIRED = "Dynamic collection requires a single APK; split inputs are static-only."
 
 
-def _require_single_apk(apk: Path) -> None:
-    if _split_input(apk):
-        raise typer.BadParameter(_SINGLE_APK_REQUIRED)
 
 
 @app.command()
@@ -1350,19 +1152,7 @@ def unpack(
 
     实现由 fxapk.dynamic.unpack 提供；未安装时打印提示并退出，不崩。
     """
-    _require_single_apk(apk)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    try:
-        from fxapk.dynamic import unpack as _unpack
-    except ImportError:
-        typer.echo("该功能未安装：fxapk.dynamic.unpack 不可用（动态脱壳模块尚未就绪）。")
-        raise typer.Exit(code=1) from None
-
-    out = _resolve_out(out, apk)  # 未给 --out → 默认落到 APK 同目录下的 out/
-    result = _unpack.run(str(apk), out=out, reanalyze=reanalyze)
-    _print_dynamic_result("脱壳", result)
-    # 业务失败返回非零退出码：error→1 / skipped（缺 root/frida 等前置）→2，正常→0。
-    _raise_exit_for_status(result.get("status") if isinstance(result, dict) else None)
+    return unpack_impl(apk=apk, out=out, reanalyze=reanalyze)
 
 
 @app.command()
@@ -1381,19 +1171,7 @@ def repackage(
     前置：先 unpack 出脱壳 DEX（落 <out>/dump）+ apksigner/zipalign + 在线设备。需 unpack
     先成功；缺工具/设备则 skipped 给手册。实现由 fxapk.dynamic.repackage 提供，未安装优雅退出。
     """
-    _require_single_apk(apk)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    try:
-        from fxapk.dynamic import repackage as _repackage
-    except ImportError:
-        typer.echo("该功能未安装：fxapk.dynamic.repackage 不可用。")
-        raise typer.Exit(code=1) from None
-
-    out = _resolve_out(out, apk)  # 未给 --out → 默认落到 APK 同目录下的 out/
-    result = _repackage.run(str(apk), out=out)
-    _print_dynamic_result("去壳重打包", result)
-    # 业务失败返回非零退出码：error→1 / skipped（缺 unpack 产物/apksigner/设备）→2，正常→0。
-    _raise_exit_for_status(result.get("status") if isinstance(result, dict) else None)
+    return repackage_impl(apk=apk, out=out)
 
 
 @app.command()
@@ -1439,57 +1217,7 @@ def capture(
     实现由 fxapk.dynamic.capture 提供；未安装时打印提示并退出，不崩。业务失败按 status
     返回非零退出码（error→1 / skipped→2），便于脚本区分「跑错了」与「缺前置没跑起来」。
     """
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    # 抓包必经 adb（frida -U / mitmproxy 走设备），finally 收掉自起的 adb server。
-    _adb_owned = _adb_owned_at_start()  # ★P0-5：起手判 adb server 归属（外部/仍在 pull 则收尾不杀）
-    try:
-        try:
-            from fxapk.dynamic import capture as _capture
-        except ImportError:
-            typer.echo("该功能未安装：fxapk.dynamic.capture 不可用（动态抓包模块尚未就绪）。")
-            raise typer.Exit(code=1) from None
-
-        from fxapk.dynamic.capabilities import ANTIDETECT_MODES, CAPTURE_MODES, TLS_BACKENDS
-
-        if mode not in CAPTURE_MODES:
-            typer.echo(f"--mode 取值非法：{mode!r}（可选 {' / '.join(CAPTURE_MODES)}）")
-            raise typer.Exit(code=2)
-        if antidetect not in ANTIDETECT_MODES:
-            typer.echo(
-                f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}）"
-            )
-            raise typer.Exit(code=2)
-        if tls_backend not in TLS_BACKENDS:
-            typer.echo(
-                f"--tls-backend 取值非法：{tls_backend!r}（可选 {' / '.join(TLS_BACKENDS)}）"
-            )
-            raise typer.Exit(code=2)
-        from fxapk.core.evidence_archive import ArchiveError
-        from fxapk.core.evidence_output import EvidenceOutput
-
-        directory = Path(_resolve_out_cwd(out)) if archive_out is None or out is not None else None
-        try:
-            with EvidenceOutput(directory, archive_out, lambda event: typer.echo(json.dumps(event), err=True),
-                                compression=archive_compression.value) as destination:
-                tls_extra: dict[str, Any] = {"tls_backend": tls_backend} if tls_backend != "auto" else {}
-                result = _capture.run(
-                    package, out=str(destination.path), duration=duration, serial=serial,
-                    mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect,
-                    android_ui=android_ui, **tls_extra,
-                )
-            if archive_out:
-                result = destination.display(result)
-                typer.echo(json.dumps({"archive": str(archive_out), "storage": destination.storage}))
-        except ArchiveError as error:
-            typer.echo(json.dumps({"state": "failed", "reason_codes": [str(error)]}), err=True)
-            raise typer.Exit(2 if str(error) == "choose_output_directory_or_archive" else 6) from error
-        _print_dynamic_result("抓包", result)
-        # 业务失败返回非零退出码（在 adb 清理 finally 之前抛，仍会穿过 finally 收 server）。
-        _raise_exit_for_status(result.get("status") if isinstance(result, dict) else None)
-        if destination.storage and destination.storage["state"] != "verified":
-            raise typer.Exit(5)
-    finally:
-        _cleanup_adb_quiet(_adb_owned)
+    return capture_impl(package=package, out=out, duration=duration, serial=serial, mode=mode, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect, tls_backend=tls_backend, android_ui=android_ui, archive_out=archive_out, archive_compression=archive_compression)
 
 
 @app.command()
@@ -1510,31 +1238,7 @@ def doctor(
     ),
 ) -> None:
     """设备体检。可用模式均可能启动并清理本机 adb 服务。"""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    try:
-        from fxapk.dynamic import doctor as _doctor
-    except ImportError:
-        typer.echo("该功能未安装：fxapk.dynamic.doctor 不可用（环境体检模块尚未就绪）。")
-        raise typer.Exit(code=1) from None
-
-    # The Python API retains its historical fallback to full. A CLI typo must not run fixes.
-    if profile not in _doctor.DOCTOR_PROFILES:
-        raise typer.BadParameter("--profile 仅支持 " + ", ".join(_doctor.DOCTOR_PROFILES))
-    device_only = profile == "device-only"
-    _adb_owned = _adb_owned_at_start()
-    try:
-        typer.echo("===== 设备基础信息 =====" if device_only else "===== 动态环境体检 =====")
-        result = _doctor.run(
-            serial=serial or None,
-            auto_fix=auto_fix and not device_only,
-            profile=profile,
-            on_progress=lambda m: typer.echo(f"... {m}"),
-        )
-        _print_doctor_result(result)
-        if not result.get("ok", False):
-            raise typer.Exit(code=1)
-    finally:
-        _cleanup_adb_quiet(_adb_owned)
+    return doctor_impl(serial=serial, auto_fix=auto_fix, profile=profile)
 
 
 @app.command()
@@ -1631,114 +1335,7 @@ def auto(
     （纯结构化返回 + 回调）；本命令是唯一打印 / 交互（提示操作 app）的薄包装。只有第一遍基线已产出、
     判据建议旁路且行为修改双门已显式给出时，才尝试去壳重打包并重抓。
     """
-    _require_single_apk(apk)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    # auto 流水线含体检/脱壳/抓包，全经 adb；finally 收掉自起的 adb server。
-    _adb_owned = _adb_owned_at_start()  # ★P0-5：起手判 adb server 归属（外部/先前存在则收尾不杀）
-    try:
-        try:
-            from fxapk.dynamic import auto as _auto
-        except ImportError:
-            typer.echo("该功能未安装：fxapk.dynamic.auto 不可用（一键全自动模块尚未就绪）。")
-            raise typer.Exit(code=1) from None
-
-        formats = _parse_formats(fmt)
-        _validate_mode(mode)
-
-        def _confirm(msg: str) -> bool:
-            """交互终端才读确认。非交互在读取前跳过，按本次已有授权继续。
-
-            交互下拒绝、Abort 或 Ctrl+C 都是取消，不再当成 EOF 继续抓包。
-            """
-            from fxapk.dynamic.cancel import AutoCancelled
-
-            typer.echo("")
-            typer.echo(f">>> {msg}")
-            interactive = False
-            try:
-                import sys
-
-                interactive = sys.stdin is not None and bool(sys.stdin.isatty())
-            except Exception:
-                logger.exception("[cli] 无法判断是否交互终端，按非交互继续")
-                interactive = False
-            if not interactive:
-                typer.echo("（非交互运行：确认前已跳过交互，按本次授权继续）")
-                return True
-            try:
-                accepted = typer.confirm("已准备好，开始抓包？", default=True)
-            except (click.Abort, EOFError, KeyboardInterrupt) as exc:
-                raise AutoCancelled("confirm_cancelled") from exc
-            if accepted is False:
-                raise AutoCancelled("confirm_refused")
-            return True
-
-        from fxapk.dynamic.capabilities import ANTIDETECT_MODES, TLS_BACKENDS
-
-        if antidetect not in ANTIDETECT_MODES:
-            typer.echo(
-                f"--antidetect 取值非法：{antidetect!r}（可选 {' / '.join(ANTIDETECT_MODES)}）"
-            )
-            raise typer.Exit(code=2)
-        if tls_backend not in TLS_BACKENDS:
-            typer.echo(
-                f"--tls-backend 取值非法：{tls_backend!r}（可选 {' / '.join(TLS_BACKENDS)}）"
-            )
-            raise typer.Exit(code=2)
-        antidetect_source = (
-            typer_ctx.get_parameter_source("antidetect")
-            if typer_ctx is not None
-            else None
-        )
-        antidetect_explicit = getattr(antidetect_source, "name", "") in {"COMMANDLINE", "ENVIRONMENT"}
-        effective_auto_bypass = auto_bypass
-        if antidetect_explicit and antidetect == "off" and not allow_behavior_modification:
-            effective_auto_bypass = False
-        out = _resolve_out(out, apk)  # 未给 --out → 默认落到 APK 同目录下的 out/
-        typer.echo(f"===== 一键全自动：{apk} =====")
-        tls_extra: dict[str, Any] = {"tls_backend": tls_backend} if tls_backend != "auto" else {}
-        result = _auto.run(
-            str(apk),
-            out_dir=out,
-            online=online,
-            auto_fix=auto_fix,
-            capture_duration=duration,
-            three_rounds=three_rounds,
-            formats=formats,
-            mode=mode,
-            deep_enrich=deep_enrich,
-            repackage=repackage,
-            strict_case=strict_case,
-            on_progress=lambda m: typer.echo(f"... {m}"),
-            confirm=_confirm,
-            allow_behavior_modification=allow_behavior_modification,
-            antidetect=antidetect,
-            auto_bypass=effective_auto_bypass,
-            strict_unmodified_closure=strict_unmodified_closure,
-            android_ui=android_ui,
-            web_supplement=web_supplement,
-            **tls_extra,
-        )
-        if isinstance(result, dict) and result.get("status") == "cancelled":
-            _print_auto_result(result)
-            if result.get("cancel_reason") == "closure_interrupted":
-                typer.echo("已取消：案件闭环未完成。", err=True)
-            else:
-                typer.echo("已取消：停止后续抓包、旁路和闭环。", err=True)
-            from fxapk.dynamic.cancel import CANCEL_EXIT_CODE
-
-            raise typer.Exit(code=CANCEL_EXIT_CODE)
-        _print_auto_result(result)
-        _exit_if_report_delivery_failed(
-            result.get("report_delivery") if isinstance(result, dict) else None
-        )
-        if strict_case:
-            status = result.get("status") if isinstance(result, dict) else "failed"
-            code = closure_exit_code(status)
-            if code:
-                raise typer.Exit(code=code)
-    finally:
-        _cleanup_adb_quiet(_adb_owned)
+    return auto_impl(apk=apk, out=out, online=online, auto_fix=auto_fix, three_rounds=three_rounds, duration=duration, fmt=fmt, repackage=repackage, allow_behavior_modification=allow_behavior_modification, antidetect=antidetect, tls_backend=tls_backend, auto_bypass=auto_bypass, strict_unmodified_closure=strict_unmodified_closure, android_ui=android_ui, strict_case=strict_case, mode=mode, deep_enrich=deep_enrich, web_supplement=web_supplement, typer_ctx=typer_ctx)
 
 
 @app.command()
@@ -1779,83 +1376,11 @@ def batch(
     APK 内容 sha256：同一样本改名也跳过；``--force`` 强制重跑。实现由 fxapk.dynamic.batch
     提供（纯结构化返回 + 回调），本命令是打印薄包装。
     """
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    # 批量逐个走 auto（含体检/脱壳/抓包），全经 adb；finally 收掉自起的 adb server。
-    _adb_owned = _adb_owned_at_start()  # ★P0-5：起手判 adb server 归属（外部/先前存在则收尾不杀）
-    try:
-        try:
-            from fxapk.dynamic import batch as _batch
-        except ImportError:
-            typer.echo("该功能未安装：fxapk.dynamic.batch 不可用（批量分析模块尚未就绪）。")
-            raise typer.Exit(code=1) from None
-
-        formats = _parse_formats(fmt)
-        _validate_mode(mode)
-        typer.echo(f"===== 批量分析文件夹：{folder} =====")
-        result = _batch.run_folder(
-            str(folder),
-            out_dir=out,
-            online=online,
-            capture_duration=duration,
-            formats=formats,
-            force=force,
-            mode=mode,
-            on_progress=lambda m: typer.echo(f"... {m}"),
-        )
-        _print_batch_result(result)
-    finally:
-        _cleanup_adb_quiet(_adb_owned)
+    return batch_impl(folder=folder, out=out, online=online, duration=duration, fmt=fmt, force=force, mode=mode)
 
 
-def _read_report_json(
-    path: Path, *, digest_hints: bool = False, read_error: str = "读取报告文件失败",
-) -> Any:
-    """保留读取与解析两阶段的错误口径；export 和 capture-plan 容忍非对象。"""
-    from fxapk.core.json_io import (
-        REPORT_JSON_MAX_BYTES,
-        BoundedJsonError,
-        loads_bounded,
-        read_text_bounded,
-    )
-
-    try:
-        raw = read_text_bounded(path, REPORT_JSON_MAX_BYTES)
-    except FileNotFoundError:
-        message = f"错误：找不到报告文件：{path}"
-        if digest_hints:
-            message += "。下一步（离线）：请核对 report.json 路径，或先运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。"
-        typer.echo(message, err=True)
-        raise typer.Exit(code=1) from None
-    except (BoundedJsonError, OSError) as exc:
-        typer.echo(f"错误：{read_error}：{path}（{safe_exception_text(exc)}）", err=True)
-        raise typer.Exit(code=1) from exc
-
-    try:
-        return loads_bounded(raw)
-    except (ValueError, UnicodeDecodeError) as exc:
-        message = f"错误：报告 JSON 解析失败：{path}（{safe_exception_text(exc)}）"
-        if digest_hints:
-            message += (
-                "。下一步（离线）：请检查报告文件是否为完整的 UTF-8 JSON，"
-                "或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。"
-            )
-        typer.echo(message, err=True)
-        raise typer.Exit(code=1) from exc
 
 
-def _read_report_object(path: Path, *, digest_hints: bool = False) -> dict[str, Any]:
-    """digest 和 letters 只接受对象，校验通过才显示修订提示。"""
-    report = _read_report_json(path, digest_hints=digest_hints)
-    if not isinstance(report, dict):
-        typer.echo(
-            "错误：报告 JSON 必须为对象。"
-            "下一步（离线）：请传入 fxapk 产出的顶层 JSON 对象报告，或重新运行 `fxapk analyze <apk> --offline --out <dir>` 生成报告。",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
-    _warn_report_revision(report)
-    return report
 
 
 @app.command()
@@ -1880,32 +1405,7 @@ def export(
     薄包装：读 report.json → leads_to_ioc_rows → write_csv。绝不抛——读不到文件 / 坏 JSON
     都打印友好提示并退出码 1。CSV 为 UTF-8 with BOM（Excel 打开中文不乱码）。
     """
-    try:
-        report = _read_report_json(report_json)
-
-        from fxapk.report import ioc
-
-        rows = ioc.leads_to_ioc_rows(report, only_investigate=only_investigate)
-
-        # 默认 out = 与 report.json 同目录的 <base>.ioc.csv（base = 去掉 .json 后缀的名）。
-        out_path = Path(out) if out else report_json.with_suffix("").with_suffix(".ioc.csv")
-        if out_path.parent and not out_path.parent.exists():
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        try:
-            ioc.write_csv(rows, str(out_path))
-        except OSError as exc:
-            typer.echo(f"错误：写出 CSV 失败：{out_path}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-
-        scope = "（仅 建议调证）" if only_investigate else ""
-        typer.echo(f"已导出 IOC CSV：{out_path}（{len(rows)} 行{scope}）")
-    except typer.Exit:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 兜底任何意外，转友好提示而非 traceback
-        logger.exception("[cli] export 导出 IOC CSV 异常")
-        typer.echo(f"错误：导出失败：{safe_exception_text(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
+    return export_impl(report_json=report_json, out=out, only_investigate=only_investigate)
 
 
 @app.command()
@@ -1938,18 +1438,7 @@ def digest(
       翻转之后两类失误的后果也不对称：忘了加 --no-redact 只是少看见几个值（回头补跑即可），
       忘了加 --redact 则是高敏原值已经出去了、收不回来。
     """
-    try:
-        report = _read_report_object(report_json, digest_hints=True)
-
-        from fxapk.report.digest import build_digest
-
-        _echo_pretty_json(build_digest(report, redact=redact))
-    except typer.Exit:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 兜底任何意外，转友好提示而非 traceback
-        logger.exception("[cli] digest 生成摘要异常")
-        typer.echo(f"错误：生成摘要失败：{safe_exception_text(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
+    return digest_impl(report_json=report_json, redact=redact)
 
 
 @app.command()
@@ -1973,14 +1462,7 @@ def selfcheck(
     默认 --online --probe 会做网络连通性与 adb 设备探测；传入 --offline 或 --no-probe 时零出网、
     零 adb/设备请求（online-enrichment 与 device 均报 disabled）。每项给 status + 一句话修复指引。绝不抛。
     """
-    from fxapk import selfcheck as _selfcheck
-
-    payload = _selfcheck.run_selfcheck(
-        online=online,
-        probe_network=probe,
-        _static_inventory=True,
-    )
-    _echo_pretty_json(payload)
+    return selfcheck_impl(online=online, probe=probe)
 
 
 @app.command()
@@ -2001,33 +1483,7 @@ def letters(
     且 where_to_request 为真实受文机关的线索成文（证书指纹/解密配方等占位 Lead 自动跳过）。
     绝不抛——读不到文件 / 坏 JSON 都打印友好提示并退出码 1。每份文书顶部带免责声明草稿标注。
     """
-    try:
-        report = _read_report_object(report_json)
-
-        from fxapk.report import letters as letters_mod
-
-        drafts = letters_mod.build_letters(report)
-
-        # 默认 out = report.json 同目录（其下再建 letters/ 子目录）。
-        out_dir = out or str(report_json.parent)
-        try:
-            paths = letters_mod.write_letters(drafts, out_dir)
-        except OSError as exc:
-            typer.echo(f"错误：写出文书失败：{out_dir}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-
-        letters_dir = Path(out_dir) / "letters"
-        typer.echo(f"已生成 {len(drafts)} 份调证 / 协查文书草稿：{letters_dir}（含 index.md）")
-        if not drafts:
-            typer.echo("提示：本样本无可套打的调证线索（仅生成空索引 index.md）。")
-        else:
-            logger.info("[cli] letters 写出 %d 个文件", len(paths))
-    except typer.Exit:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 兜底任何意外，转友好提示而非 traceback
-        logger.exception("[cli] letters 套打调证文书异常")
-        typer.echo(f"错误：套打失败：{safe_exception_text(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
+    return letters_impl(report_json=report_json, out=out)
 
 
 @app.command(name="probe-leads")
@@ -2050,105 +1506,11 @@ def probe_leads(
     build_ledger_md / to_ledger_dict / merge_into_report_json。绝不抛——读不到 / 坏文件打印
     友好提示并退出码 1。线索带合规提示（含高敏个人信息按办案合规留存处置）。
     """
-    import json as _json
-
-    from fxapk.core.redact import warn_unredacted_agent_output
-
-    warn_unredacted_agent_output("probe-leads")
-
-    from fxapk.dynamic import probe_ingest
-
-    try:
-        try:
-            parsed_leads = probe_ingest.load_probe_log(log)
-        except probe_ingest.ProbeLogLimitError as exc:
-            typer.echo(f"错误：探针日志超过导入预算，未生成部分线索：{exc}", err=True)
-            raise typer.Exit(code=2) from exc
-        except FileNotFoundError:
-            typer.echo(f"错误：找不到探针日志：{log}", err=True)
-            raise typer.Exit(code=1) from None
-        except OSError as exc:
-            typer.echo(f"错误：读取探针日志失败：{log}（{safe_exception_text(exc)}）", err=True)
-            raise typer.Exit(code=1) from exc
-
-        leads = probe_ingest.dedup(parsed_leads)
-        typer.echo(f"解析出 {len(leads)} 条去重调证线索。")
-
-        ledger_md = probe_ingest.build_ledger_md(leads)
-        if md:
-            try:
-                Path(md).write_text(ledger_md, encoding="utf-8")
-                typer.echo(f"台账(markdown) → {md}")
-            except OSError as exc:
-                typer.echo(f"错误：写台账失败：{md}（{safe_exception_text(exc)}）", err=True)
-                raise typer.Exit(code=1) from exc
-        if json_out:
-            try:
-                Path(json_out).write_text(
-                    _json.dumps(probe_ingest.to_ledger_dict(leads), ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                typer.echo(f"台账(JSON) → {json_out}")
-            except OSError as exc:
-                typer.echo(f"错误：写台账 JSON 失败：{json_out}（{safe_exception_text(exc)}）", err=True)
-                raise typer.Exit(code=1) from exc
-        if into:
-            # ★样本身份门（fail-closed）：探针日志本身不含任何样本标识（[LEAD] 行无 sha/包名），
-            #   无法自证归属，只能由操作者用 --sample-sha 显式断言、再与目标报告核对。
-            #   不核对就合并的后果不止"混进别人的线索"——merge_into_report_json 对命中已有
-            #   (category, value) 的线索会升 confidence 到 HIGH（两源印证语义），跨样本回灌
-            #   等于制造假印证。校验必须在 _warn_report_path_revision / 合并之前。
-            their = _sample_id_of(into)  # 读 into 的 meta.sample_sha256，读不到返回 ""
-            if not sample_sha:
-                typer.echo(
-                    "错误：--into 需配 --sample-sha 显式声明日志所属样本"
-                    "（探针日志本身不含样本标识）。",
-                    err=True,
-                )
-                raise typer.Exit(code=2)
-            if not their or str(their) != str(sample_sha):
-                typer.echo(
-                    f"错误：--sample-sha 与目标报告不符（报告={their or '缺失'}）。"
-                    f"探针线索只能写回同一样本的报告。",
-                    err=True,
-                )
-                raise typer.Exit(code=2)
-            _warn_report_path_revision(into)
-            added = probe_ingest.merge_into_report_json(into, leads)
-            typer.echo(f"已追加 {added} 条探针线索进 {into}（去重）。")
-            # report.json 被改后，若同目录有 report.html 则重渲，让人读报告随台账更新。
-            rerendered = _rerender_html_if_present(into)
-            if rerendered:
-                typer.echo(f"已重渲 HTML 报告：{rerendered}")
-        if not (md or json_out or into):
-            typer.echo("")
-            typer.echo(ledger_md)
-    except typer.Exit:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 兜底任何意外，转友好提示而非 traceback
-        logger.exception("[cli] probe-leads 聚合台账异常")
-        typer.echo(f"错误：聚合台账失败：{safe_exception_text(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
+    return probe_leads_impl(log=log, md=md, json_out=json_out, into=into, sample_sha=sample_sha)
 
 
-#: capture 落在 pcap 旁边的 socket 快照文件名（含时间线采样）。
-_SOCKET_SNAPSHOT_GLOBS = ("uid_sockets.txt", "socket_timeline.*")
 
 
-def _discover_socket_snapshots(where: Path) -> list[Path]:
-    """在 pcap 同目录找 socket 快照。找不到返回空列表——**绝不向上级目录递归**。
-
-    ★不递归是有意的：往上翻可能捞到**另一次采集**的快照，把 A 次的 UID 表配到 B 次的 pcap 上，
-      归因结果看着齐全、实则张冠李戴。这类错误比"没归因"严重得多——没归因只是缺信息，
-      配错则是**造出一条不存在的归属**。宁可让人显式传 --uid-sockets。
-    """
-    try:
-        found: list[Path] = []
-        for pattern in _SOCKET_SNAPSHOT_GLOBS:
-            found.extend(sorted(p for p in where.glob(pattern) if p.is_file()))
-        return found
-    except OSError:
-        return []
 
 
 @app.command(name="pcap-leads")
@@ -2177,119 +1539,7 @@ def pcap_leads(
       光看 pcap 分不出真后端与背景噪音。快照通常就在 pcap 旁边（capture 一起落的），
       所以默认会自动探测——**探到什么会明确打印出来**，不做无声的事。
     """
-    import json as _json
-
-    from fxapk.core.redact import warn_unredacted_agent_output
-
-    warn_unredacted_agent_output("pcap-leads")
-
-    try:
-        from fxapk.core.models import LeadCategory
-        from fxapk.dynamic import pcap_ingest
-
-        summary = pcap_ingest.parse_pcap(str(pcap))
-
-        # ── UID 归因：把整机 pcap 里的接入节点绑到目标 app ─────────────────
-        # ★``None`` = 本次**没做** UID 归因；``{}`` = 做了、但这份 pcap 里没有可归因的远端
-        #   （例如纯 DNS 采集）。两者含义相反，不能都塌成假值——下游的 "uid_attributed" 与
-        #   台账抬头那句警示全靠这个区别，塌了就会出现"终端说归因了 0 个接入节点、
-        #   台账却写本次未做归因"的自相矛盾。
-        app_attr: dict[str, dict] | None = None
-        snap_paths = [Path(p) for p in (uid_sockets or [])]
-        if not snap_paths and auto_uid_sockets:
-            # capture 把 pcap 与快照落在同一个目录，这是最常见的形态。
-            if "::" in str(pcap):
-                from fxapk.core.evidence_archive import archived_siblings
-
-                snap_paths = archived_siblings(pcap, _SOCKET_SNAPSHOT_GLOBS)
-            else:
-                snap_paths = _discover_socket_snapshots(pcap.parent)
-            if snap_paths:
-                typer.echo(f"自动探测到 socket 快照：{', '.join(p.name for p in snap_paths)}"
-                           f"（--no-uid-sockets 可关闭探测）")
-        if snap_paths:
-            from fxapk.dynamic import socket_attr
-
-            table, used = socket_attr.load_socket_tables(snap_paths)
-            if table is None:
-                typer.echo("警告：给定的 socket 快照解析不出任何记录，本次不做 UID 归因。", err=True)
-            else:
-                app_attr = socket_attr.attribute_remote_endpoints(
-                    pcap_ingest.remote_endpoints(summary), table
-                )
-                c = socket_attr.attribution_counts(app_attr)
-                typer.echo(
-                    f"UID 归因（来源 {'+'.join(used)}，目标 uid={table.target_uid}）："
-                    f"{c['total']} 个接入节点 → confirmed {c['confirmed']} / probable {c['probable']} / "
-                    f"ambiguous {c['ambiguous']} / unattributed {c['unattributed']}；"
-                    f"其中 {c['target_app']} 个属目标 app"
-                    + (f"，另有 {c['target_among_candidates']} 个目标也连过（歧义未定夺）"
-                       if c["target_among_candidates"] else "")
-                )
-        else:
-            typer.echo(
-                "提示：未给 socket 快照 → **不做 UID 归因**。带外 pcap 抓的是整机流量，"
-                "无快照时无法区分目标 app 的真后端与背景噪音；报告里这些端点将不带 "
-                "target_attributed —— 那是「未归因」，不是「不属目标」。"
-            )
-
-        # ★三处产物（计数 / md 台账 / json 台账）必须与 --into 用**同一份**归因结论。
-        #   此前只有 --into 传了 app_attr，于是一条命令同时带 --md --into 时，
-        #   报告里已判非目标的节点，台账里仍列在调证锚点下——两份产物结论相反。
-        leads = pcap_ingest.to_report_leads(summary, app_attr)
-        n_ip = sum(1 for lead in leads if lead.category == LeadCategory.IP)
-        n_dom = sum(1 for lead in leads if lead.category == LeadCategory.DOMAIN)
-        n_unattributed = sum(1 for lead in leads if pcap_ingest.is_attribution_denied(lead))
-        typer.echo(
-            f"解析出 {len(summary.flows)} 条流、{n_ip} 个公网接入节点、{n_dom} 个域名、"
-            f"{len(summary.dns_queries)} 条 DNS 查询。"
-            + (f"其中 {n_unattributed} 条经归因判定不属于目标应用（台账已标注）。"
-               if app_attr is not None and n_unattributed else "")
-        )
-        if getattr(summary, "parse_status", "ok") != "ok":
-            typer.echo(
-                f"警告：pcap 解析未成功（{summary.parse_status}：{summary.error}）——"
-                "空结果**不代表零流量**，请核对文件完整性/格式后重抓。",
-                err=True,
-            )
-        elif not summary.flows and not summary.dns_queries:
-            typer.echo("提示：没解析出流量——确认是 pcap/pcapng、且为 Ethernet/RAW/Linux-SLL 链路（pcapng 也支持）。")
-
-        ledger = pcap_ingest.build_ledger_md(summary, app_attr)
-        if md:
-            try:
-                Path(md).write_text(ledger, encoding="utf-8")
-                typer.echo(f"台账(markdown) → {md}")
-            except OSError as exc:
-                typer.echo(f"错误：写台账失败：{md}（{safe_exception_text(exc)}）", err=True)
-                raise typer.Exit(code=1) from exc
-        if json_out:
-            try:
-                Path(json_out).write_text(
-                    _json.dumps(pcap_ingest.to_ledger_dict(summary, app_attr), ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                typer.echo(f"台账(JSON) → {json_out}")
-            except OSError as exc:
-                typer.echo(f"错误：写台账 JSON 失败：{json_out}（{safe_exception_text(exc)}）", err=True)
-                raise typer.Exit(code=1) from exc
-        if into:
-            _warn_report_path_revision(into)
-            added = pcap_ingest.merge_into_report_json(into, summary, app_attr)
-            typer.echo(f"已追加 {added} 条带外线索进 {into}（去重）。")
-            # report.json 被改后，若同目录有 report.html 则重渲，让人读报告随台账更新。
-            rerendered = _rerender_html_if_present(into)
-            if rerendered:
-                typer.echo(f"已重渲 HTML 报告：{rerendered}")
-        if not (md or json_out or into):
-            typer.echo("")
-            typer.echo(ledger)
-    except typer.Exit:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 兜底任何意外，转友好提示而非 traceback
-        logger.exception("[cli] pcap-leads 聚合台账异常")
-        typer.echo(f"错误：聚合台账失败：{safe_exception_text(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
+    return pcap_leads_impl(pcap=pcap, md=md, json_out=json_out, into=into, uid_sockets=uid_sockets, auto_uid_sockets=auto_uid_sockets)
 
 
 @app.command(name="capture-plan")
@@ -2308,28 +1558,7 @@ def capture_plan_cmd(
     打印友好提示并退出码 1。供办案人/Codex 决定"这个样本该怎么抓"。``--json`` 则改出与文本同源的
     结构化决策（decide_capture），供自动编排读。
     """
-    try:
-        report = _read_report_json(report_json, read_error="读取报告失败")
-
-        from fxapk.dynamic import capture_plan
-
-        if as_json:
-            import dataclasses
-
-            decision = capture_plan.decide_capture(report)
-            _echo_pretty_json(dataclasses.asdict(decision))
-            return
-
-        steps = capture_plan.plan_capture(report)
-        typer.echo("# 抓包打法（据静态报告规避信号 + 方法目录决策树）\n")
-        for i, step in enumerate(steps, 1):
-            typer.echo(f"{i}. {step}\n")
-    except typer.Exit:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 兜底任何意外，转友好提示而非 traceback
-        logger.exception("[cli] capture-plan 生成打法异常")
-        typer.echo(f"错误：生成打法失败：{safe_exception_text(exc)}", err=True)
-        raise typer.Exit(code=1) from exc
+    return capture_plan_cmd_impl(report_json=report_json, as_json=as_json)
 
 
 @app.command(name="config-channel")
@@ -2347,20 +1576,7 @@ def config_channel_cmd(
     枚举候选子域/URL（**同时**产日历年与 ISO 周年两种，堵 Java SimpleDateFormat 大写 YYYY 的 week-year 坑），
     供被动查历史解析 / passive DNS / 证书透明度反查真实下发。纯离线生成，绝不联网。
     """
-    from datetime import date as _date
-
-    from fxapk.config.algo_channel import date_window, md5_date_subdomains
-
-    try:
-        center = _date.fromisoformat(day.strip()) if day.strip() else _date.today()
-    except ValueError:
-        typer.echo(f"错误：--date 格式应为 YYYY-MM-DD：{day!r}", err=True)
-        raise typer.Exit(code=2) from None
-    days = date_window(center, back=back, fwd=fwd)
-    candidates = md5_date_subdomains(prefix, domain, days, path=path)
-    _echo_pretty_json(
-        {"center": center.isoformat(), "count": len(candidates), "candidates": candidates}
-    )
+    return config_channel_cmd_impl(prefix=prefix, domain=domain, path=path, day=day, back=back, fwd=fwd)
 
 
 @app.command(name="config-probe")
@@ -2502,16 +1718,6 @@ def _sample_id_of(report_json_path: str) -> str:
     return str(value) if value else ""
 
 
-def _config_probe_evidence_key(evidence: dict) -> tuple:
-    """Exact observation identity for this merge; provenance/locator order is immaterial."""
-    import json
-
-    return (
-        evidence.get("source"), evidence.get("location"), evidence.get("snippet"),
-        evidence.get("scope"), evidence.get("observed_at"),
-        json.dumps(evidence.get("provenance") or {}, sort_keys=True),
-        json.dumps(evidence.get("locator") or {}, sort_keys=True),
-    )
 
 
 def _merge_config_probe_into_report(report_json_path: str, result: object) -> tuple[int, int]:
@@ -2718,97 +1924,9 @@ def port_normalize_cmd(
     ★ 不产生任何端点：observed 侧全是实测值，输出是**可证伪的变换假设**。配对太少或过于齐整时判
     degenerate、拒绝给结论——宁可说数据不足，也不给凑出来的公式。纯离线，绝不联网。
     """
-    from pathlib import Path as _Path
-
-    from fxapk.config.port_norm import (
-        build_pairs,
-        infer_port_transform,
-        observed_ports_from_report,
-    )
-
-    from fxapk.core.json_io import SMALL_JSON_MAX_BYTES, load_json_file
-
-    def _load(path: str, what: str) -> object:
-        try:
-            return load_json_file(_Path(path), limit=SMALL_JSON_MAX_BYTES)
-        except Exception as exc:  # noqa: BLE001 — CLI 边界：坏输入give 明确退出码
-            typer.echo(f"错误：读取{what}失败（{path}）：{safe_exception_text(exc)}", err=True)
-            raise typer.Exit(code=2) from None
-
-    raw_declared = _load(declared_path, "--declared")
-    declared: dict[str, int] = {}
-    if isinstance(raw_declared, dict):
-        declared = {str(k): v for k, v in raw_declared.items() if isinstance(v, int)}
-    elif isinstance(raw_declared, list):
-        for item in raw_declared:
-            if isinstance(item, dict) and isinstance(item.get("port"), int):
-                declared[str(item.get("ip") or "")] = item["port"]
-    if not declared:
-        typer.echo('错误：--declared 应为 {"IP": 端口} 或 [{"ip":…,"port":…}]，且端口为整数。', err=True)
-        raise typer.Exit(code=2)
-
-    if observed_path:
-        raw_obs = _load(observed_path, "--observed")
-        observed = {
-            str(k): {p for p in v if isinstance(p, int)}
-            for k, v in (raw_obs or {}).items()
-            if isinstance(v, list)
-        } if isinstance(raw_obs, dict) else {}
-    elif report_path:
-        observed = observed_ports_from_report(_load(report_path, "--report"))
-    else:
-        typer.echo("错误：须给 --report 或 --observed 之一（实测端口来源）。", err=True)
-        raise typer.Exit(code=2)
-
-    pairs, ambiguous, unmatched = build_pairs(declared, observed)
-    res = infer_port_transform(pairs, min_support=min_support)
-    best = res.best
-    _echo_pretty_json({
-        "pair_count": len(res.pairs),
-        "degenerate": res.degenerate,
-        "degenerate_reason": res.degenerate_reason,
-        "ambiguous_ips": ambiguous,
-        "unmatched_ips": unmatched,
-        "notes": res.notes,
-        "confirmed": None if best is None else {
-            "form": best.form, "constant": best.constant,
-            "formula": best.formula, "support": best.support_count,
-        },
-        "candidates": [
-            {
-                "form": c.form, "constant": c.constant, "formula": c.formula,
-                "support": c.support_count, "contradicted": len(c.contradicted),
-                "confirmed": c.confirmed,
-            }
-            for c in res.candidates
-        ],
-    })
+    return port_normalize_cmd_impl(declared_path=declared_path, report_path=report_path, observed_path=observed_path, min_support=min_support)
 
 
-def _resolve_extra_dex(spec: str) -> list[str]:
-    """解析 --extra-dex（逗号分隔的 .dex 路径或目录）为 .dex 文件路径列表。
-
-    - 目录：递归收集其下所有 .dex 文件（frida-dexdump 常把 dump 放子目录，
-      与 unpack._collect_dex 的 rglob 行为对齐，避免子目录 dex 静默漏掉）。
-    - 文件：原样保留。
-    - 不存在的条目记 warning 跳过（不静默吞错），交由 load_apk 对单个失败再降级。
-    """
-    files: list[str] = []
-    for raw in spec.split(","):
-        item = raw.strip()
-        if not item:
-            continue
-        p = Path(item)
-        if p.is_dir():
-            dexes = sorted(p.rglob("*.dex"))
-            if not dexes:
-                logger.warning("--extra-dex 目录内无 .dex 文件：%s", p)
-            files.extend(str(d) for d in dexes)
-        elif p.is_file():
-            files.append(str(p))
-        else:
-            logger.warning("--extra-dex 路径不存在，跳过：%s", item)
-    return files
 
 
 def _defer_cdp_pre_observer(
@@ -2913,162 +2031,16 @@ def _run_dynamic_after_static(
     )
 
 
-def _report_aliases_runtime_artifact(out: str, formats: list[str], base: str) -> bool:
-    """``<base>.json`` 与 capture 写在同目录的 runtime_report.json 是否同一文件。
-
-    同名时静态报告会被原始产物覆盖，重渲又会覆盖原始产物。只看实际文件身份：
-    名字完全相同必冲突；两者都存在时按 samefile 认（覆盖不区分大小写的目录与硬链接/符号链接）；
-    仅大小写不同且都不存在时，探测输出目录是否区分大小写。区分大小写的目录里
-    ``Runtime_Report.json`` 与 ``runtime_report.json`` 是两个文件，不算冲突。
-    """
-    if "json" not in formats:
-        return False
-    rendered = Path(out) / f"{base}.json"
-    raw = Path(out) / "runtime_report.json"
-    if rendered.name == raw.name:
-        return True
-    folded = rendered.name.casefold() == raw.name.casefold()
-    try:
-        rendered_exists, raw_exists = rendered.exists(), raw.exists()
-        if rendered_exists and raw_exists:
-            return rendered.samefile(raw)
-        if rendered_exists or raw_exists or not folded:
-            # 一个在、一个不在：两个名字指向不同目录项。
-            return False
-        return _directory_folds_case(Path(out))
-    except OSError:
-        # 无法确认身份时只对仅大小写不同的名字保守拒绝。
-        return folded
 
 
-def _directory_folds_case(directory: Path) -> bool:
-    """在 ``directory`` 里独占创建一个探测文件，看换大小写的名字能否访问到它；用完即删。"""
-    import uuid
-
-    probe = directory / f".fxapk-case-probe-{uuid.uuid4().hex}"
-    with open(probe, "x", encoding="utf-8"):
-        pass
-    try:
-        return probe.with_name(probe.name.upper()).exists()
-    finally:
-        probe.unlink(missing_ok=True)
 
 
-def _merge_runtime_into_report(
-    capture_result: object, out: str, report: Report, formats: list[str], base: str,
-    delivery_sink: list[object] | None = None,
-) -> None:
-    """把 capture 抓到的运行时端点并回主报告并重渲；任何失败不破坏已产出的静态报告。"""
-    # 只认本次 capture 列出的产物：目录里的同名旧文件可能来自上一次运行或别的样本。
-    runtime_path = _resolve_runtime_report_path(capture_result)
-
-    try:
-        from fxapk.dynamic import merge as _merge
-    except ImportError:
-        typer.echo("该功能未安装：fxapk.dynamic.merge 不可用，跳过运行时端点并入。")
-        return
-
-    receipts: list[object] = delivery_sink if delivery_sink is not None else []
-    if not runtime_path:
-        typer.echo(
-            "抓包未列出本次写出的 runtime_report.json，不并入（目录里的旧文件不算本次证据）；"
-            "报告的运行时输入记为不可用。"
-        )
-        try:
-            stats = _merge.record_runtime_report_not_listed(
-                report, out, base, formats=formats, on_progress=lambda m: typer.echo(f"... {m}"),
-            )
-            delivery = stats.get("report_delivery")
-            if delivery is not None:
-                receipts.append(delivery)
-            if isinstance(delivery, ReportDelivery) and delivery.blocks_success():
-                typer.echo("报告重渲未完成。", err=True)
-        except Exception:
-            logger.exception("记录运行时输入缺口/重渲异常（不影响已产出的静态报告）")
-            typer.echo("运行时输入缺口未能写入报告（详见日志），静态报告不受影响。")
-            required = tuple(fmt for fmt in formats if fmt in ("json", "html"))
-            receipts.append(ReportDelivery(required, (), required, ()))
-    else:
-        try:
-            stats = _merge.merge_and_rerender(
-                report,
-                None,
-                out,
-                base,
-                formats=formats,
-                on_progress=lambda m: typer.echo(f"... {m}"),
-                runtime_report_path=runtime_path,
-            )
-            merged = stats.get("merged", 0)
-            new_leads = stats.get("new_leads", 0)
-            report_paths = stats.get("report_paths") or []
-            typer.echo(
-                f"运行时端点并入：新增端点 {merged}，新增线索 {new_leads}；"
-                f"重渲报告 {len(report_paths)} 份"
-            )
-            for p in report_paths:
-                typer.echo(f"  - {p}")
-            delivery = stats.get("report_delivery")
-            if delivery is not None:
-                receipts.append(delivery)
-            if isinstance(delivery, ReportDelivery) and delivery.blocks_success():
-                typer.echo("报告重渲未完成。", err=True)
-        except Exception:
-            logger.exception("运行时端点并入/重渲异常（不影响已产出的静态报告）")
-            typer.echo("运行时端点并入异常（详见日志），静态报告不受影响。")
-            required = tuple(fmt for fmt in formats if fmt in ("json", "html"))
-            receipts.append(ReportDelivery(required, (), required, ()))
-    # 旁文件按最终落盘内容重算，不留覆盖前的哈希。json/html 都经同目录暂存再原子替换：
-    # 重渲失败时目录里仍是本次更早写成的完整产物，哈希的是它；回执里的 failed 照常保留。
-    _write_sha256_sidecar(
-        Path(out), base,
-        [Path(out) / f"{base}.{fmt}" for fmt in ("json", "html", "pdf")
-         if any(isinstance(item, ReportDelivery) and fmt in item.written for item in receipts)],
-    )
 
 
-def _resolve_runtime_report_path(capture_result: object) -> str:
-    """只认 capture 返回的 report_paths 里列出的 runtime_report.json；没列出 → 空串（不回退旧文件）。"""
-    if isinstance(capture_result, dict):
-        for p in capture_result.get("report_paths") or []:
-            if isinstance(p, str) and Path(p).name == "runtime_report.json":
-                return p
-    return ""
 
 
-def _report_from_json_dict(payload: dict) -> Report:
-    """Backward-compatible wrapper around the shared report loader."""
-    from fxapk.core.report_io import report_from_dict
-
-    return report_from_dict(payload)
 
 
-def _rerender_html_if_present(report_json_path: str) -> str:
-    """``--into`` 回灌改了 report.json 后：若**同目录同名** ``<base>.html`` 存在，则据改后的
-    report.json 复用 report.html 渲染入口重渲该 html，让台账新增线索同步进人读报告。
-
-    返回重渲的 html 路径；同目录无对应 html 则不重渲、不新建（返回空串）。绝不抛——读/解析/
-    渲染失败只 logging 并返回空串，不影响已回灌的 report.json（--into 主产物）。
-    """
-    from fxapk.core.json_io import REPORT_JSON_MAX_BYTES, load_json_file
-
-    rp = Path(report_json_path)
-    html_path = rp.with_suffix(".html")
-    if not html_path.is_file():
-        return ""  # 无对应 report.html：不主动生成（尊重用户只要 JSON 的场景）
-    try:
-        payload = load_json_file(rp, limit=REPORT_JSON_MAX_BYTES)
-        if not isinstance(payload, dict):
-            logger.warning("[cli] --into 重渲跳过：report.json 顶层非对象：%s", rp)
-            return ""
-        report = _report_from_json_dict(payload)
-        from fxapk.report import html as report_html
-
-        report_html.render(report, str(html_path))
-        return str(html_path)
-    except Exception:
-        logger.exception("[cli] --into 后重渲 report.html 失败（已忽略，不影响 report.json）：%s", html_path)
-        return ""
 
 
 @app.command(name="leak-scan")
@@ -3118,90 +2090,7 @@ def leak_scan_cmd(
 
     退出码：0 = 无阻断项；1 = 有阻断项；2 = 取不到 diff / 目标路径枚举失败。纯本地，绝不联网。
     """
-    import subprocess
-    import sys
-
-    from fxapk.core import leakscan
-
-    if tracked and not paths:
-        typer.echo("错误：--tracked 需要至少一个 --path 指定扫描根。", err=True)
-        raise typer.Exit(code=2)
-
-    if paths:
-        scan_errors: list[str] = []
-        if tracked:
-            targets = leakscan.tracked_files(list(paths), errors=scan_errors)
-        else:
-            targets = leakscan.expand_paths(list(paths), scan_errors)
-        if scan_errors:
-            for message in scan_errors:
-                typer.echo(f"错误：{message}", err=True)
-            typer.echo("错误：扫描目标不完整，拒绝给出「未发现」结论。", err=True)
-            raise typer.Exit(code=2)
-        if not targets:
-            typer.echo("错误：没有枚举到任何待扫文件，拒绝假绿。", err=True)
-            raise typer.Exit(code=2)
-        findings = leakscan.scan_paths(targets, scan_errors)
-        if scan_errors:
-            for message in scan_errors:
-                typer.echo(f"错误：{message}", err=True)
-            raise typer.Exit(code=2)
-        typer.echo(f"leak-scan: 已扫描 {len(targets)} 个文件。")
-    else:
-        if diff_path == "-":
-            diff_text = sys.stdin.read()
-        elif diff_path:
-            try:
-                diff_text = Path(diff_path).read_bytes().decode("utf-8", errors="replace")
-            except OSError as exc:
-                typer.echo(f"错误：读不到 diff 文件 {diff_path}：{safe_exception_text(exc)}", err=True)
-                raise typer.Exit(code=2) from None
-        else:
-            # 无 -U 上下文行：只要新增行，少读一大截无关内容。
-            cmd = ["git", "diff", "--unified=0"]
-            if staged:
-                cmd.append("--cached")
-            if base:
-                cmd.append(f"{base}...HEAD")
-                # ★`base...HEAD` 是三点：只比**已提交**的 commit，工作树里未提交的改动一律不进
-                #   diff。不提示的话，改完直接跑本地校验会看到与改动前一模一样的结果——
-                #   人会以为「豁免没生效 / 判据有 bug」，实际是根本没扫到。踩过一次，故显式说明。
-                dirty = leakscan.uncommitted_paths()
-                if dirty:
-                    typer.echo(
-                        f"提示：检测到 {len(dirty)} 个未提交改动，本次按 {base}...HEAD 扫描、"
-                        f"**不含它们**；要校验未提交内容请先 commit（或改用 --path / --diff）。",
-                        err=True,
-                    )
-            try:
-                proc = subprocess.run(cmd, capture_output=True, timeout=120, check=False)
-            except (OSError, subprocess.SubprocessError) as exc:
-                typer.echo(f"错误：取 git diff 失败（{' '.join(cmd)}）：{safe_exception_text(exc)}", err=True)
-                raise typer.Exit(code=2) from None
-            if proc.returncode != 0:
-                detail = proc.stderr.decode("utf-8", errors="replace").strip()
-                typer.echo(f"错误：git diff 退出码 {proc.returncode}：{detail}", err=True)
-                raise typer.Exit(code=2)
-            diff_text = proc.stdout.decode("utf-8", errors="replace")
-        # diff 自身只有新增行；用当前 HEAD 工作树的完整文件做 Python token 映射。
-        # 行号/内容不吻合或 tokenize 失败时 scan_diff 会回退原始正则（保守多报）。
-        findings = leakscan.scan_diff(diff_text, source_root=Path.cwd())
-        # ★把"这次按掉了多少护栏"如实打出来。此前完全不可见：加 1 条豁免与加 30 条，
-        #   在输出里同形，review 时也不会被顶到眼前——而批量按掉正是护栏失效的主要形态。
-        exemptions = leakscan.iter_exemptions(diff_text)
-        if exemptions:
-            reasons = sorted({" ".join(r.split()) for _p, _l, r in exemptions})
-            typer.echo(
-                f"leak-scan: 本次改动新增 {len(exemptions)} 条行内豁免"
-                f"（{len(reasons)} 种理由，跨 {len({p for p, _l, _r in exemptions})} 个文件）"
-            )
-            for reason in reasons:
-                count = sum(1 for _p, _l, r in exemptions if " ".join(r.split()) == reason)
-                typer.echo(f"  ×{count}  {reason[:88]}")
-
-    typer.echo(leakscan.format_findings(findings, strict=strict))
-    if leakscan.blocking(findings, strict=strict):
-        raise typer.Exit(code=1)
+    return leak_scan_cmd_impl(diff_path=diff_path, base=base, staged=staged, paths=paths, tracked=tracked, strict=strict)
 
 
 def main() -> None:
