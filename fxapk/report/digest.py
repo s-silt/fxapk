@@ -77,7 +77,7 @@ _SKIP_HASH_FORM_RE = re.compile(
 )
 _SKIP_PII_VALUE_RE = re.compile(
     r"(?<!\d)(?:(?:00)?86)?1[3-9]\d{9}(?!\d)"
-    r"|(?<![A-Za-z0-9])(?:\d{17}[\dXx]|\d{16,19})(?![A-Za-z0-9])"
+    r"|(?<!\d)(?:\d{17}[\dXx]|\d{16,19})(?!\d)"
 )
 _OBJECT_STORE_URL_RE = re.compile(r'(?i)(?<![A-Za-z0-9_])(?:s3|gs|oss|cos|obs)://[^\s"<>\`]+')
 _OTP_KEY_NAMES = frozenset({
@@ -226,6 +226,27 @@ def _scrub_text_value(
     return cleaned
 
 
+def _is_url_like(text: str) -> bool:
+    return "://" in text or text.lstrip().startswith("//")
+
+
+def _redact_url_like(text: str) -> str:
+    """含 ``?``/``#``/``@``/``;`` 的 URL（含协议相对 URL）经 ``redact_url``；其余原样。"""
+    stripped = text.strip()
+    if any(ch in stripped for ch in "?#@;"):
+        if stripped.startswith("//"):
+            rendered = redact_url("https:" + stripped)
+            return rendered[len("https:"):] if rendered.startswith("https://") else rendered
+        if "://" in stripped:
+            return redact_url(stripped)
+    return text
+
+
+def _scrub_url_like_value(text: str, pii_flag: list[bool] | None) -> str:
+    """线索 value：URL 先经 ``_redact_url_like``，再做除 URL 外的同一套清洗。"""
+    return _scrub_text_value(_redact_url_like(text), pii_flag, scrub_url=False)
+
+
 def _strip_invalid_service_operators(raw_closure: object, scrubbed_closure: object) -> None:
     """Drop ``actual_service_operator`` from a scrubbed target if the raw evidence failed validation."""
     from fxapk.core.attribution import validate_verified_service_operator
@@ -284,16 +305,16 @@ def _scrub_structure(
         try:
             out: dict[Any, Any] = {}
             for k, v in obj.items():
-                if (
+                otp_value = (
                     isinstance(k, str)
                     and (k.strip().lower() in _OTP_KEY_NAMES or k.strip().endswith("验证码"))
                     and _is_structured_otp_value(v)
-                ):
-                    if pii_flag is not None:
-                        pii_flag[0] = True
-                    out[k] = "[REDACTED]"
-                elif (
-                    isinstance(k, str)
+                )
+                if otp_value and pii_flag is not None:
+                    pii_flag[0] = True
+                if (
+                    not otp_value
+                    and isinstance(k, str)
                     and k in _SCRUB_SKIP_KEYS
                     and isinstance(v, str)
                     and _SKIP_SAFE_RE.fullmatch(v) is not None
@@ -313,7 +334,9 @@ def _scrub_structure(
                             suffix += 1
                             candidate = f"{clean_k}#{suffix}"
                         clean_k = candidate
-                    out[clean_k] = _scrub_structure(v, pii_flag, _depth=_depth + 1, _seen=seen)
+                    out[clean_k] = (
+                        "[REDACTED]" if otp_value else _scrub_structure(v, pii_flag, _depth=_depth + 1, _seen=seen)
+                    )
             return out
         finally:
             seen.discard(obj_id)
@@ -412,18 +435,25 @@ def _compact_lead(
                 value = value.strip()
             else:
                 value = redact_value(cat_upper, value)
-        elif cat_upper == "CONFIG_KEY" and isinstance(value, str) and "=" in value:
-            cfg_key, _, cfg_val = value.partition("=")
-            if is_secret_config_value(cfg_key, cfg_val):
-                value = f"{cfg_key}=[REDACTED]"
-            elif "://" in cfg_val and any(ch in cfg_val for ch in ("?", "#", "@")):
-                value = f"{cfg_key}={redact_url(cfg_val)}"
+        elif cat_upper == "CONFIG_KEY" and isinstance(value, str):
+            cfg_key, sep, cfg_val = value.partition("=")
+            if sep and not _is_url_like(cfg_key):
+                if is_secret_config_value(cfg_key, cfg_val):
+                    value = f"{_scrub_text_value(cfg_key, pii_flag)}=[REDACTED]"
+                else:
+                    value = _scrub_text_value(f"{cfg_key}={_redact_url_like(cfg_val)}", pii_flag, scrub_url=False)
+            else:
+                value = _scrub_url_like_value(value, pii_flag)
         else:
             value = redact_value(cat_upper, value)
-            if isinstance(value, str) and "://" in value and any(ch in value for ch in ("?", "#", "@")):
-                value = redact_url(value)
+            if isinstance(value, str) and _is_url_like(value):
+                value = _scrub_url_like_value(value, pii_flag)
         if isinstance(value, str) and _TELEGRAM_BOT_TOKEN_RE.search(value) is not None:
             value = _TELEGRAM_BOT_TOKEN_RE.sub(r"\1[REDACTED]", value)
+        if isinstance(value, str):
+            value, otp_hits = _OTP_KV_RE.subn(r"\1[REDACTED]", value)
+            if otp_hits:
+                pii_flag[0] = True
         subject = _scrub_field(subject, pii_flag)
         where = _scrub_field(where, pii_flag)
         notes = _scrub_field(notes, pii_flag)

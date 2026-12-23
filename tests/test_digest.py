@@ -1562,6 +1562,7 @@ def test_a48_digest_redacts_cn_otp_keys_and_control_chain_passthrough_fields() -
     """结构化 / JSON 文本里的中文验证码键值，以及 control_chains 的 artifact_sha256、material.complete 都经清洗；合法哈希原样。"""
     otp_struct, otp_json, otp_sha, otp_material = "1" * 6, "2" * 6, "3" * 6, "4" * 6
     otp_sms_key = "6" * 6
+    otp_in_key, otp_under_key = "7" * 6, "8" * 6
     sha = "c" * 64
     report: dict[str, object] = {
         "meta": {
@@ -1569,7 +1570,8 @@ def test_a48_digest_redacts_cn_otp_keys_and_control_chain_passthrough_fields() -
                 "status": "partial",
                 "targets": [],
                 "gaps": ['{"验证码":"' + otp_json + '"}'],
-                "checks": [{"id": "otp-check", "status": "warn", "验证码": otp_struct, "短信验证码": otp_sms_key}],
+                "checks": [{"id": "otp-check", "status": "warn", "验证码": otp_struct, "短信验证码": otp_sms_key,
+                            f"otp:{otp_in_key}短信验证码": otp_under_key}],
             },
             "control_chains": [
                 {"source_url": "https://cfg.example.test/c.bin", "artifact_sha256": "otp:" + otp_sha,
@@ -1587,7 +1589,7 @@ def test_a48_digest_redacts_cn_otp_keys_and_control_chain_passthrough_fields() -
     original = copy.deepcopy(report)
     d = build_digest(report, redact=True)
     blob = json.dumps(d, ensure_ascii=False)
-    for leaked in (otp_struct, otp_json, otp_sha, otp_material, otp_sms_key):
+    for leaked in (otp_struct, otp_json, otp_sha, otp_material, otp_sms_key, otp_in_key, otp_under_key):
         assert leaked not in blob, leaked
     assert d["closure"]["checks"][0]["id"] == "otp-check"
     assert d["control_chains"][1]["artifact_sha256"] == sha
@@ -1595,3 +1597,98 @@ def test_a48_digest_redacts_cn_otp_keys_and_control_chain_passthrough_fields() -
     assert report == original
     raw = json.dumps(build_digest(report, redact=False), ensure_ascii=False)
     assert otp_sha in raw and otp_material in raw
+
+
+def test_a48_digest_masks_letter_bounded_id_lead_url_path_pii_and_matrix_params() -> None:
+    """标识键里字母相邻的证件号、非高敏线索 URL 路径中的 OTP/手机号、URL 路径段矩阵参数都不外发；本地原值不变。"""
+    import copy
+
+    from fxapk.core.redact import redact_url
+
+    id_card = "1" * 17 + "X"
+    phone = "137" + "0" * 8
+    otp = "9" * 6
+    report: dict[str, object] = {
+        "meta": {
+            "control_chains": [
+                {"source_url": "https://cfg.example.test/app;jsessionid=MATRIXSECRET/c.bin",
+                 "artifact_sha256": "ID" + id_card, "material": {"complete": True}, "gaps": [], "backends": []},
+            ],
+        },
+        "leads": [
+            {"category": "REMOTE_CONFIG", "value": f"https://cfg.example.test/otp:{otp}/u/{phone}/config.json",
+             "advice": "待核", "confidence": "LOW"},
+            {"category": "REMOTE_CONFIG", "value": "https://cfg.example.test/s;jsessionid=LEADMATRIX/x.json",
+             "advice": "待核", "confidence": "LOW"},
+        ],
+        "endpoints": [],
+        "findings": [],
+    }
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (id_card, otp, phone, "MATRIXSECRET", "LEADMATRIX"):
+        assert leaked not in blob, leaked
+    values = sorted(lead["value"] for lead in d["leads"])
+    assert all(v.startswith("https://cfg.example.test/") for v in values)
+    assert d["control_chains"][0]["source_url"].startswith("https://cfg.example.test/app;")
+    assert report == original
+    raw_blob = json.dumps(build_digest(report, redact=False), ensure_ascii=False)
+    assert "MATRIXSECRET" in raw_blob and otp in raw_blob
+    assert redact_url("https://h.example.test/a;sid=S1/b;v=2?q=1", include_fingerprint=False) == (
+        "https://h.example.test/a;***/b;***?***"
+    )
+
+
+def test_a48_config_key_url_values_are_scrubbed_including_protocol_relative_and_key_side_urls() -> None:
+    """CONFIG_KEY：值里的 URL 路径 OTP、首个等号前的 URL 矩阵参数、协议相对 URL 的矩阵参数与查询串都不外发。"""
+    import copy
+
+    otp = "5" * 6
+    leads = [
+        {"category": "CONFIG_KEY", "value": f"apiUrl=https://cfg.example.test/otp:{otp}/a;sid=SIDONE",
+         "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "https://cfg.example.test/config;sid=SIDTWO",
+         "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "apiUrl=//cfg.example.test/a;sid=SIDTHREE?q=QVALUE",
+         "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "channel=huawei", "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "otp=" + "3" * 6, "advice": "待核", "confidence": "LOW"},
+    ]
+    report: dict[str, object] = {"meta": {}, "leads": leads, "endpoints": [], "findings": []}
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (otp, "SIDONE", "SIDTWO", "SIDTHREE", "QVALUE", "3" * 6):
+        assert leaked not in blob, leaked
+    values = {lead["value"] for lead in d["leads"]}
+    assert "channel=huawei" in values
+    assert any(v.startswith("apiUrl=//cfg.example.test/a;***?***") for v in values)
+    assert any(v.startswith("https://cfg.example.test/config;***") for v in values)
+    assert report == original
+    raw_blob = json.dumps(build_digest(report, redact=False), ensure_ascii=False)
+    assert "SIDTWO" in raw_blob and otp in raw_blob
+
+
+def test_a48_lead_values_mask_otp_but_keep_investigation_anchors() -> None:
+    """各类别线索 value 中的字面 OTP 键值遮蔽；转发目标号码与运营方邮箱等调证锚点按现行约定保留。"""
+    import copy
+
+    otp = "6" * 6
+    forward_to = "1" + "3" * 2 + "0" * 8  # 合成号码，运行时拼接
+    leads = [
+        {"category": "SMS_FORWARDING", "value": f"正文命中6位验证码={otp}  → 转发", "advice": "待核", "confidence": "LOW"},
+        {"category": "SMS_FORWARDING", "value": f"destinationAddress={forward_to}", "advice": "待核", "confidence": "LOW"},
+        {"category": "CONTACT", "value": "邮箱：ops@example.test", "advice": "待核", "confidence": "LOW"},
+    ]
+    report: dict[str, object] = {"meta": {}, "leads": leads, "endpoints": [], "findings": []}
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    values = [lead["value"] for lead in d["leads"]]
+    assert all(otp not in v for v in values)
+    assert any(v.startswith("正文命中6位验证码=[REDACTED]") for v in values)
+    assert f"destinationAddress={forward_to}" in values
+    assert "邮箱：ops@example.test" in values
+    assert report == original
+    raw_values = [lead["value"] for lead in build_digest(report, redact=False)["leads"]]
+    assert any(otp in v for v in raw_values)

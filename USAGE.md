@@ -101,7 +101,7 @@
 
 ## 隐私与输出
 
-`digest` 默认有限脱敏：遮蔽高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏/受保护 `CONFIG_KEY` `key=[REDACTED]`、含 `?`/`#`/`@` 的 URL）；线索自由文本、findings 标题与 visibility/closure/overseas_targets/control_chains 投影中的 URL 及固定形态的邮箱、国内手机号、证件号和长数字串同样遮蔽（`id`、`status`、哈希等标识字段的取值只含字母数字与少量符号且不含 Telegram bot token 时原样保留，取值中含手机号（可带 86/+86 前缀）、证件号、16–19 位卡号形态数字段或 OTP 键值的除外；整串为合法哈希（可带 md5/sha1/sha256/sha384/sha512 前缀）时仍原样）；姓名、地址、境外号码等无固定形态内容不保证移除。`--no-redact` 恢复原值。
+`digest` 默认有限脱敏：遮蔽高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏/受保护 `CONFIG_KEY` `key=[REDACTED]`、含 `?`/`#`/`@`/`;` 的 URL，矩阵参数一并遮蔽）；线索自由文本、findings 标题与 visibility/closure/overseas_targets/control_chains 投影中的 URL 及固定形态的邮箱、国内手机号、证件号和长数字串同样遮蔽（`id`、`status`、哈希等标识字段的取值只含字母数字与少量符号且不含 Telegram bot token 时原样保留，取值中含手机号（可带 86/+86 前缀）、证件号、16–19 位卡号形态数字段或 OTP 键值的除外；整串为合法哈希（可带 md5/sha1/sha256/sha384/sha512 前缀）时仍原样）；姓名、地址、境外号码等无固定形态内容不保证移除。`--no-redact` 恢复原值。
 
 `digest` 和成功的 MCP `blocked_claims`、`five_layer_attribution` 响应按需附带 `offline_model_review`，仅供人工复核。
 
