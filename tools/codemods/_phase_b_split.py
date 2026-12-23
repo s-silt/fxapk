@@ -15,7 +15,7 @@
 语句按 AST 给出的行区间搬迁（含装饰器与紧邻上方的注释行）；``ast.get_source_segment`` 只取节点
 本身，会丢掉这些注释。改写按 AST 节点位置拼接源码，不用正则。注解里的门面名不改写，改为在私有模块的
 ``if TYPE_CHECKING:`` 里从门面导入。导入时就求值的代码（模块级、类体、默认值、装饰器）
-引用门面属性会直接报错：那会在门面尚未初始化完时访问它。
+引用门面属性、或调用本模块的函数，会直接报错：那会在门面尚未初始化完时访问它。
 """
 
 from __future__ import annotations
@@ -119,8 +119,10 @@ class _Rewriter(ast.NodeVisitor):
     """收集一条搬迁语句里需要改写成 ``_facade().X`` 的全局引用。"""
 
     def __init__(self, facade_names: set[str], tables: dict[tuple[str, int], symtable.SymbolTable],
-                 module_table: symtable.SymbolTable, annotations: set[int]) -> None:
+                 module_table: symtable.SymbolTable, annotations: set[int],
+                 module_functions: frozenset[str] = frozenset()) -> None:
         self.facade_names = facade_names
+        self.module_functions = module_functions
         self.tables = tables
         self.stack: list[symtable.SymbolTable] = [module_table]
         self.annotations = annotations
@@ -174,6 +176,12 @@ class _Rewriter(ast.NodeVisitor):
 
     def visit_Global(self, node: ast.Global) -> None:
         self.globals.append(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        # 导入时调用本模块的函数：函数体可能经 _facade() 读门面，而门面此时尚未初始化完。
+        if not self.in_function and isinstance(node.func, ast.Name) and node.func.id in self.module_functions:
+            self.import_time_refs.append(f"call {node.func.id}()@{node.lineno}")
+        self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name) -> None:
         if node.id not in self.facade_names:
@@ -235,6 +243,8 @@ def run(plan: SplitPlan) -> dict[str, str]:
     if mutated & moved_names:
         raise SystemExit(f"module state rebound via `global` must stay in the facade: {sorted(mutated & moved_names)}")
     facade_names = (staying | plan.patched | mutated) - {"logger"}
+    module_functions = frozenset(name for s in stmts if isinstance(s.node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                 for name in s.names)
 
     module_table = symtable.symtable(source, str(plan.facade_path), "exec")
     tables = _tables(module_table)
@@ -253,7 +263,7 @@ def run(plan: SplitPlan) -> dict[str, str]:
         own = {name for s in module.stmts for name in s.names}
         module_facade_names = facade_names | (moved_names - own)
         for stmt in module.stmts:
-            rewriter = _Rewriter(module_facade_names, tables, module_table, annotations)
+            rewriter = _Rewriter(module_facade_names, tables, module_table, annotations, module_functions)
             rewriter.visit(stmt.node)
             if rewriter.import_time_refs:
                 raise SystemExit(f"{module.name}: import-time use of facade attributes {rewriter.import_time_refs}")
