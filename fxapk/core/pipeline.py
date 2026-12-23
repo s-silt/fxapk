@@ -9,7 +9,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -44,9 +43,11 @@ from fxapk.core.meta_contract import (
     MERGE_BOOLEAN_OR,
     MISSING_ANALYZERS_KEY,
     META_KEY_REGISTRY,
+    PIPELINE_OWNER,
     allowed_meta_keys,
     validate_registry_owners,
 )
+from fxapk.core.hub import StageHub, StageRegistry, StageSpec
 from fxapk.core.registry import (
     detect_capabilities,
     discover_analyzers,
@@ -292,6 +293,8 @@ class _PipelineState:
     #: 每个 pipeline 阶段的执行状态：{name, status: ran|error, error?}。阶段级故障不中断流水线
     #: （延续「绝不让单点故障中断整条流水线」到阶段粒度），记于此供报告审计 + 反馈 analysis_status。
     stage_status: list[dict] = field(default_factory=list)
+    #: 本次运行的阶段执行器（计时、异常隔离、meta 写入核对、取消检查）；不进报告。
+    stage_hub: StageHub = field(default_factory=lambda: StageHub(STAGES, logger), repr=False, compare=False)
     analysis_status: str = ANALYSIS_STATUS_COMPLETE
     completeness: float = 1.0
     critical_failures: list = field(default_factory=list)
@@ -1737,28 +1740,83 @@ def _run_stage(state: _PipelineState, name: str, fn: "Callable[[_PipelineState],
     **绝不让单阶段故障中断整条流水线**（把模块「单点故障不中断流水线」的铁律从分析器/富化器粒度
     延伸到阶段粒度：一个阶段崩了，其余阶段照跑、仍产出部分报告，而非整个分析炸掉丢全部产出）。
 
-    计时只记 log、**不入报告**（timing 非确定，入报告会破坏串行==并行逐字节一致的不变量）。
+    执行委托 ``state.stage_hub``（见 :mod:`fxapk.core.hub`）。计时只记 log、**不入报告**（timing
+    非确定，入报告会破坏串行==并行逐字节一致的不变量）。阶段内 ``KeyboardInterrupt`` 视为取消：
+    不发布条目、原样上抛。
     """
-    t0 = time.perf_counter()
-    try:
-        fn(state)
-        entry: dict = {"name": name, "status": "ran"}
-    except Exception as exc:  # noqa: BLE001 — 阶段级兜底：记录后继续，绝不炸整条流水线
-        logger.exception("pipeline 阶段异常：%s", name)
-        entry = {"name": name, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
-    logger.info(
-        "pipeline 阶段 %s：%s（%dms）", name, entry["status"], int((time.perf_counter() - t0) * 1000)
-    )
-    state.stage_status.append(entry)
+    state.stage_hub.run(state, name, fn)
 
 
-# 附加/纯视图阶段：故障只记入 stage_status 供审计，**不反哺 analysis_status / --strict 退出码**。
-# network_attribution 是纯被动附加视图（见 _stage_network_attribution docstring 与设计 spec Boundaries：
-# PR9 不 create/mutate 任何 Lead/advice/exit code），其组装故障不该污染 --strict 门禁——与 closure.py 里
-# close 阶段同一视图已自带 guard、不下沉 case closure 的既定语义对齐（只有 analyze 侧接线漏了这层豁免）。
+# 阶段声明：名字与 run() 中 _run_stage 的字面序列一一对应；writes_meta 为该阶段获准写入的顶层
+# meta 键（须已登记：分析器声明、本模块或被委托模块的 META_WRITE_KEYS）。被委托模块仍在阶段内
+# 延迟导入（导入失败记为该阶段 error，不打断整条流水线），所以它们的键在这里按字面声明，
+# 与模块声明逐项一致由 tests/contracts/test_stage_specs.py 锁定。
+_FLUTTER_META_KEYS = frozenset({"flutter_analysis"})
+_HERMES_META_KEYS = frozenset({"decode_provenance", "hermes_analysis"})
+_WEB_SUPPLEMENT_META_KEYS = frozenset({
+    "_web_supplement_raws", "sideload_assessment", "web_observation_plan", "web_supplement",
+    "web_supplement_runtime",
+})
+# additive=True 的附加/纯视图阶段：故障只记入 stage_status 供审计，**不反哺 analysis_status /
+# --strict 退出码**。network_attribution 是纯被动附加视图（见 _stage_network_attribution docstring 与
+# 设计 spec Boundaries：PR9 不 create/mutate 任何 Lead/advice/exit code），其组装故障不该污染 --strict
+# 门禁——与 closure.py 里 close 阶段同一视图已自带 guard、不下沉 case closure 的既定语义对齐。
 # 故障仍完整记录于 meta.stage_status（保留 error 审计痕迹），仅切断降级传导。
-_ADDITIVE_STAGES: frozenset[str] = frozenset(
-    {"network_attribution", "control_chain", "asset_score", "judgment_ledger"}
+#: analyze 阶段：分析器声明的键（经聚合门合并），加上本阶段自己派生的 4 个 pipeline 键。
+_ANALYZER_META_KEYS: frozenset[str] = frozenset(
+    key for key, contract in META_KEY_REGISTRY.items() if PIPELINE_OWNER not in contract.owners
+)
+_ANALYZE_META_KEYS = _ANALYZER_META_KEYS | {
+    "analyzer_receipts", MISSING_ANALYZERS_KEY, "dex_strings_truncated_by", "file_read_visibility",
+}
+_CREDIBILITY_META_KEYS = frozenset({
+    "analysis_environment", "dependency_versions", "ruleset_digest", "tool_version", "tool_version_provenance",
+})
+STAGES = StageRegistry(
+    (
+        StageSpec("analyze", writes_meta=_ANALYZE_META_KEYS),
+        StageSpec("degradation_flags", writes_meta=frozenset({
+            "apk_validation_ok", "apk_validation_warning", "dex_decode_visibility", "dex_parse_failed",
+            "extra_dex_visibility", "main_dex_visibility", "parser_execution", "web_capture_visibility",
+        })),
+        StageSpec("flutter", writes_meta=_FLUTTER_META_KEYS),
+        StageSpec("hermes", writes_meta=_HERMES_META_KEYS),
+        StageSpec(
+            "web_supplement",
+            writes_meta=_WEB_SUPPLEMENT_META_KEYS,
+            required_outputs=frozenset({"web_observation_plan"}),
+        ),
+        StageSpec("remote_config_fetch", writes_meta=frozenset({
+            "remote_config_archived", "remote_config_artifacts", "remote_config_fetch_capped",
+            "remote_config_fetch_skipped", "remote_config_fetch_skipped_passive_mode", "remote_config_fetched",
+        })),
+        StageSpec(
+            "enrich",
+            writes_meta=frozenset({
+                "active_enrichers_enabled", "active_enrichers_skipped_passive_mode", "enriched_target_count",
+                "enrichment_execution", "enrichment_plan", "enrichment_skipped_offline",
+            }),
+            required_outputs=frozenset({"enrichment_execution", "enrichment_plan"}),
+        ),
+        StageSpec("attribution"),
+        StageSpec("build_leads", writes_meta=frozenset({"repack_quarantine"})),
+        StageSpec("overseas_targets", writes_meta=frozenset({"overseas_targets"})),
+        StageSpec("credibility", writes_meta=_CREDIBILITY_META_KEYS, required_outputs=_CREDIBILITY_META_KEYS),
+        StageSpec("network_attribution", additive=True, writes_meta=frozenset({"network_attribution"})),
+        StageSpec("control_chain", additive=True, writes_meta=frozenset({"control_chains"})),
+        StageSpec("asset_score", additive=True, writes_meta=frozenset({"asset_scores"})),
+        StageSpec("config_probe_plan", writes_meta=frozenset({"config_probe_plan"})),
+        StageSpec(
+            "visibility",
+            writes_meta=frozenset({"manifest_analysis_failed", "visibility"}),
+            required_outputs=frozenset({"visibility"}),
+        ),
+        StageSpec("judgment_ledger", additive=True, writes_meta=frozenset({"jadx_judgment_ledger"})),
+    ),
+    registered_meta_keys=(
+        frozenset(META_KEY_REGISTRY) | META_WRITE_KEYS | _FLUTTER_META_KEYS | _HERMES_META_KEYS
+        | _WEB_SUPPLEMENT_META_KEYS
+    ),
 )
 
 
@@ -1767,12 +1825,12 @@ def _apply_stage_failures(state: _PipelineState) -> None:
     （而非只看分析器）：``analyze`` 阶段崩 → failed **且 completeness 归零**（analyze 崩时
     analyzer_status 为空、_analysis_health 会按"无可跑→1.0"算出误导性的满完整度，须校正）；其它阶段崩
     → 至少 partial（分析器已跑完，completeness 仍如实反映分析器层，partial 表征后续阶段故障）。
-    ★``_ADDITIVE_STAGES``（附加/纯视图阶段，如 network_attribution）例外：其故障只记 stage_status、
+    ★附加/纯视图阶段（``StageSpec.additive``，如 network_attribution）例外：其故障只记 stage_status、
     不参与降级判定，避免纯被动视图的组装故障污染 analysis_status / --strict 退出码。不上调已判 failed 的结果。"""
     errored = [
         s["name"]
         for s in state.stage_status
-        if s.get("status") == "error" and s["name"] not in _ADDITIVE_STAGES
+        if s.get("status") == "error" and not STAGES.is_additive(s["name"])
     ]
     if not errored:
         return
