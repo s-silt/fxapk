@@ -435,3 +435,82 @@ def test_guarded_get_cancel_during_dns_preresolution_is_not_reported_as_unresolv
                 _http.guarded_get(_http.capped_requests, "https://rdap.example.test/domain/x.test", timeout=5)
         finally:
             enrichment._cancel_sleep.clear()
+
+
+def test_cancel_wins_over_local_rate_limit_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from fxapk.core import enrichment
+    from fxapk.enrichers._rate_limit import RequestThrottled
+
+    @contextmanager
+    def _rejecting_slot(url, *, allow_redirects):  # noqa: ANN001, ANN202
+        del url, allow_redirects
+        raise RequestThrottled("local_rate_limit_wait_exceeded")
+        yield None
+
+    monkeypatch.setattr(_http, "request_slot", _rejecting_slot)
+    with enrichment._interruptible_sleep():
+        enrichment._request_cancel()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._capped_request(lambda url, **kwargs: _FakeResp([b"{}"]), "https://api.example.test/v1")
+        finally:
+            enrichment._cancel_sleep.clear()
+
+
+def test_cancel_while_acquiring_rate_slot_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from fxapk.core import enrichment
+
+    @contextmanager
+    def _slot_then_cancel(url, *, allow_redirects):  # noqa: ANN001, ANN202
+        del url, allow_redirects
+        enrichment._request_cancel()
+        yield None
+
+    sent: list[object] = []
+
+    def _sender(url, **kwargs):  # noqa: ANN001, ANN202
+        sent.append(url)
+        return _FakeResp([b"{}"])
+
+    monkeypatch.setattr(_http, "request_slot", _slot_then_cancel)
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._capped_request(_sender, "https://api.example.test/v1")
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert sent == []
+
+
+def test_cap_body_reads_nothing_when_already_cancelled() -> None:
+    from fxapk.core import enrichment
+
+    resp = _CountingResp([b"a" * 4, b"b" * 4], lambda: None)
+    with enrichment._interruptible_sleep():
+        enrichment._request_cancel()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._cap_body(resp, 1000)  # type: ignore[arg-type]
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert resp.read == 0
+    assert resp.closed
+
+
+def test_guarded_get_does_not_resolve_when_already_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fxapk.core import enrichment
+
+    resolved: list[str] = []
+    monkeypatch.setattr(_http, "_resolve_public_ips", lambda host: resolved.append(host) or [])
+    with enrichment._interruptible_sleep():
+        enrichment._request_cancel()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http.guarded_get(_http.capped_requests, "https://rdap.example.test/domain/x.test", timeout=5)
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert resolved == []
