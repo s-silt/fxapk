@@ -290,3 +290,148 @@ def test_guarded_get_mock_session_spec_triggers_zero_dns(monkeypatch: pytest.Mon
         assert _http._is_real_http_client(real_session) is True
     got = _http.guarded_get(mock_session, "https://offline-mock.example.test/ok")
     assert got is fake_resp
+
+
+class _CountingResp(_FakeResp):
+    """逐块产出时记录已读块数；读出第一块时由回调请求取消。"""
+
+    def __init__(self, chunks: list[bytes], after_first) -> None:  # noqa: ANN001
+        super().__init__(chunks)
+        self.read = 0
+        self._after_first = after_first
+
+    def iter_content(self, _n: int):  # noqa: ANN201
+        for chunk in self._chunks:
+            self.read += 1
+            if self.read == 1:
+                self._after_first()
+            yield chunk
+
+
+def test_capped_request_sends_nothing_after_cancel_in_enrichment_window() -> None:
+    from fxapk.core import enrichment
+
+    sent: list[object] = []
+
+    def _sender(url, **kwargs):  # noqa: ANN001, ANN202
+        sent.append(url)
+        return _FakeResp([b"{}"])
+
+    with enrichment._interruptible_sleep():
+        enrichment._request_cancel()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._capped_request(_sender, "https://api.example.test/v1")
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert sent == []
+
+
+def test_capped_request_ignores_cancel_flag_outside_enrichment_window() -> None:
+    from fxapk.core import enrichment
+
+    sent: list[object] = []
+
+    def _sender(url, **kwargs):  # noqa: ANN001, ANN202
+        sent.append(url)
+        return _FakeResp([b"{}"])
+
+    enrichment._request_cancel()
+    try:
+        out = _http._capped_request(_sender, "https://api.example.test/v1")
+    finally:
+        enrichment._cancel_sleep.clear()
+    assert sent == ["https://api.example.test/v1"]
+    assert out._content == b"{}"
+
+
+def test_cap_body_stops_reading_chunks_after_cancel_and_closes() -> None:
+    from fxapk.core import enrichment
+
+    resp = _CountingResp([b"a" * 4, b"b" * 4, b"c" * 4], enrichment._request_cancel)
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._cap_body(resp, 1000)  # type: ignore[arg-type]
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert resp.read == 1
+    assert resp.closed
+
+
+def test_request_error_after_cancel_surfaces_as_cancel_not_provider_error() -> None:
+    import requests as _rq
+
+    from fxapk.core import enrichment
+
+    def _sender(url, **kwargs):  # noqa: ANN001, ANN202
+        enrichment._request_cancel()
+        raise _rq.ConnectionError("connection reset")
+
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._capped_request(_sender, "https://api.example.test/v1")
+        finally:
+            enrichment._cancel_sleep.clear()
+
+
+def test_body_read_error_after_cancel_surfaces_as_cancel_and_closes() -> None:
+    import requests as _rq
+
+    from fxapk.core import enrichment
+
+    class _BrokenResp(_FakeResp):
+        def iter_content(self, _n: int):  # noqa: ANN201
+            yield b"a"
+            enrichment._request_cancel()
+            raise _rq.exceptions.ChunkedEncodingError("truncated")
+
+    resp = _BrokenResp([])
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._cap_body(resp, 1000)  # type: ignore[arg-type]
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert resp.closed
+
+
+@pytest.mark.parametrize("tail", ["eof", "oversized"])
+def test_cancel_during_chunk_read_wins_over_eof_and_size_cap(tail: str) -> None:
+    from fxapk.core import enrichment
+
+    class _Resp(_FakeResp):
+        def iter_content(self, _n: int):  # noqa: ANN201
+            yield b"a"
+            enrichment._request_cancel()
+            if tail == "oversized":
+                yield b"x" * 64
+
+    resp = _Resp([])
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http._cap_body(resp, 16)  # type: ignore[arg-type]
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert resp.closed
+
+
+def test_guarded_get_cancel_during_dns_preresolution_is_not_reported_as_unresolvable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fxapk.core import enrichment
+
+    def _resolve(host: str) -> list[str]:
+        del host
+        enrichment._request_cancel()
+        return []
+
+    monkeypatch.setattr(_http, "_resolve_public_ips", _resolve)
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _http.guarded_get(_http.capped_requests, "https://rdap.example.test/domain/x.test", timeout=5)
+        finally:
+            enrichment._cancel_sleep.clear()

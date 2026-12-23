@@ -446,3 +446,47 @@ def test_rdap_and_whois_errors_sanitize_exception_text(
     combined = f"{result.error}\n{caplog.text}"
     for secret in ("user:SECRET", "canary.example.test", "token=TOKEN", canary):
         assert secret not in combined
+
+
+@pytest.mark.parametrize("rdap_outcome", ["empty", "error"])
+def test_cancel_during_rdap_stops_before_whois_fallback(
+    monkeypatch: pytest.MonkeyPatch, fake_whois: _FakeWhoisModule, rdap_outcome: str,
+) -> None:
+    from fxapk.core import enrichment
+
+    def _query_rdap(self: RdapEnricher, domain: str) -> dict:
+        del self, domain
+        enrichment._request_cancel()
+        if rdap_outcome == "error":
+            raise ValueError("rdap payload")
+        return {}
+
+    monkeypatch.setattr(RdapEnricher, "_query_rdap", _query_rdap)
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                RdapEnricher().enrich(_ep())
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert fake_whois.calls == []
+
+
+def test_cancel_before_legacy_whois_retry_skips_second_query(
+    monkeypatch: pytest.MonkeyPatch, fake_whois: _FakeWhoisModule,
+) -> None:
+    from fxapk.core import enrichment
+    from fxapk.enrichers.whois import query_whois
+
+    def _legacy(domain: str, **kwargs: object) -> object:
+        fake_whois.calls.append((domain, dict(kwargs)))
+        enrichment._request_cancel()
+        raise TypeError("unexpected keyword argument 'ignore_socket_errors'")
+
+    monkeypatch.setattr(fake_whois, "whois", _legacy)
+    with enrichment._interruptible_sleep():
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                query_whois("node.example.test")
+        finally:
+            enrichment._cancel_sleep.clear()
+    assert len(fake_whois.calls) == 1

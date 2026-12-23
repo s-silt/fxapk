@@ -399,3 +399,71 @@ def test_enricher_declares_passive_no_credential() -> None:
     assert enricher.active is False          # 不直连目标业务服务
     assert enricher.required_env == ()       # 零 key
     assert enricher.applies_to == ["ip"]
+
+
+@pytest.mark.parametrize("stage", ["download", "save_cache"])
+def test_cancelled_refresh_releases_refresh_slot(monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    def _interrupted(*args: object, **kwargs: object) -> None:
+        del args, kwargs
+        raise KeyboardInterrupt
+
+    original_save = SpamhausDropEnricher.__dict__["_save_cache"]
+    if stage == "download":
+        monkeypatch.setattr(spamhaus._http, "capped_get", _interrupted)
+    else:
+        _install(monkeypatch, _FakeHttp(_lines(_R1)))
+        monkeypatch.setattr(SpamhausDropEnricher, "_save_cache", classmethod(_interrupted))
+    with pytest.raises(KeyboardInterrupt):
+        SpamhausDropEnricher().enrich(_ip("192.0.2.10"))
+
+    monkeypatch.setattr(SpamhausDropEnricher, "_save_cache", original_save)
+    SpamhausDropEnricher._table = None
+    _install(monkeypatch, _FakeHttp(_lines(_R1)))
+    results: list[EnrichmentResult] = []
+    worker = threading.Thread(
+        target=lambda: results.append(SpamhausDropEnricher().enrich(_ip("192.0.2.10"))),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert results and results[0].data["network_listed"] is True
+
+
+def test_waiting_for_other_refresh_observes_enrichment_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fxapk.core import enrichment
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _slow(url: str, timeout: float | None = None, *, allow_redirects: bool) -> _FakeResponse:
+        del url, timeout, allow_redirects
+        started.set()
+        release.wait(10)
+        return _FakeResponse(_lines(_R1))
+
+    monkeypatch.setattr(spamhaus._http, "capped_get", _slow)
+    downloader = threading.Thread(target=SpamhausDropEnricher._get_table, daemon=True)
+    downloader.start()
+    assert started.wait(timeout=5)
+    outcome: list[str] = []
+
+    def _wait_for_table() -> None:
+        try:
+            SpamhausDropEnricher._get_table()
+            outcome.append("returned")
+        except KeyboardInterrupt:
+            outcome.append("cancelled")
+
+    try:
+        with enrichment._interruptible_sleep():
+            waiter = threading.Thread(target=_wait_for_table, daemon=True)
+            waiter.start()
+            time.sleep(0.2)
+            enrichment._request_cancel()
+            waiter.join(timeout=2)
+            assert outcome == ["cancelled"]
+    finally:
+        enrichment._cancel_sleep.clear()
+        release.set()
+        downloader.join(timeout=5)

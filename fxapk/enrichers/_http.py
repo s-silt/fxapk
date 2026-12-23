@@ -40,11 +40,26 @@ def reject_redirect(response: Any) -> None:
 
 
 def _cap_body(resp: requests.Response, max_bytes: int) -> requests.Response:
-    """流式读 resp body、累计超 max_bytes 即中止连接；回填 _content 让 resp.json()/.text/.status_code 照常用。"""
+    """流式读 resp body、累计超 max_bytes 即中止连接；回填 _content 让 resp.json()/.text/.status_code 照常用。
+
+    富化调度期间请求取消后，不再读后续分块；读取出错时取消优先于该错误上抛。
+    """
+    from fxapk.core.enrichment import raise_if_cancelled
+
     total = 0
     chunks: list[bytes] = []
     try:
-        for chunk in resp.iter_content(65536):
+        pieces = resp.iter_content(65536)
+        while True:
+            raise_if_cancelled()
+            try:
+                chunk = next(pieces, None)
+            except Exception:
+                raise_if_cancelled()
+                raise
+            raise_if_cancelled()
+            if chunk is None:
+                break
             if not chunk:
                 continue
             total += len(chunk)
@@ -66,10 +81,21 @@ def _capped_request(
     url: str | bytes,
     **kwargs: Any,
 ) -> requests.Response:
-    """限速槽 + 流式响应体硬上限的共用请求包装。"""
+    """限速槽 + 流式响应体硬上限的共用请求包装。
+
+    富化调度期间请求取消后不再发起新请求；请求出错时取消优先于该错误上抛，调用方不会据此转入回退查询。
+    """
+    from fxapk.core.enrichment import raise_if_cancelled
+
+    raise_if_cancelled()
     kwargs.setdefault("stream", True)
     with request_slot(url, allow_redirects=kwargs.get("allow_redirects", True)) as slot:
-        response = sender(url, **kwargs)
+        raise_if_cancelled()
+        try:
+            response = sender(url, **kwargs)
+        except Exception:
+            raise_if_cancelled()
+            raise
         if slot is not None:
             slot.observe(response)
         return _cap_body(response, _MAX_RESPONSE_BYTES)
@@ -198,11 +224,14 @@ def guarded_get(client: Any, url: str, *, timeout: Any = None,
     当 ``client`` 为真实 HTTP 客户端（``capped_requests`` / ``requests`` / ``requests.Session``）时，
     将预解析通过的公网 IP 经 ``pinned_transport``（``trust_env=False``、``allow_redirects=False``、
     流式响应体硬上限）直接钉定到底层 Socket，消除 TOCTOU DNS 重绑定窗口；离线测试注入的假
-    ``client`` 保留原有非重定向零 DNS 兼容行为。
+    ``client`` 保留原有非重定向零 DNS 兼容行为。富化调度期间请求取消后，每跳 DNS 预解析前后都停下。
     """
+    from fxapk.core.enrichment import raise_if_cancelled
+
     current = url
     real_client = _is_real_http_client(client)
     for hop in range(max_redirects + 1):
+        raise_if_cancelled()
         if real_client:
             parsed = urlparse(current)
             if parsed.scheme not in ("http", "https"):
@@ -210,9 +239,13 @@ def guarded_get(client: Any, url: str, *, timeout: Any = None,
             host = parsed.hostname
             if not host:
                 raise SSRFBlocked(f"拒绝缺少主机的目标：{redact_url(current)!r}")
-            if _host_is_public is not _DEFAULT_HOST_IS_PUBLIC and not _host_is_public(host):
-                raise SSRFBlocked(f"拒绝请求私网/保留/不可解析目标：{redact_url(current)!r}")
+            if _host_is_public is not _DEFAULT_HOST_IS_PUBLIC:
+                host_public = _host_is_public(host)
+                raise_if_cancelled()
+                if not host_public:
+                    raise SSRFBlocked(f"拒绝请求私网/保留/不可解析目标：{redact_url(current)!r}")
             pinned_ips = _resolve_public_ips(host)
+            raise_if_cancelled()
             if not pinned_ips:
                 raise SSRFBlocked(f"拒绝请求私网/保留/不可解析目标：{redact_url(current)!r}")
             host_key = host.lower().strip("[]")
@@ -237,7 +270,9 @@ def guarded_get(client: Any, url: str, *, timeout: Any = None,
         else:
             if hop > 0:
                 host = urlparse(current).hostname
-                if not host or not _host_is_public(host):
+                host_public = bool(host and _host_is_public(host))
+                raise_if_cancelled()
+                if not host_public:
                     raise SSRFBlocked(
                         f"拒绝跟随重定向到私网/保留/不可解析目标：{redact_url(current)!r}"
                     )

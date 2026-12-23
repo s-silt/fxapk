@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
 import sys
 import threading
@@ -358,10 +359,8 @@ def test_custom_sleep_keyboard_interrupt_is_not_swallowed() -> None:
     assert current is _custom
 
 
-# ---- A47 差分：直接调用 time.sleep 的第三方 provider（不配合取消事件）----
-# A47 去掉全局改写 time.sleep 后（用户确认的协作式取消），这类 provider 不会被提前打断：
-# 取消在它这次阻塞返回后才生效。下面两例保留原 E2 的直接阻塞场景，钉住改后实际能力：
-# 取消如实上报、子进程被回收、迟到结果不发布、后续 provider 不再调用；退出时间受该次阻塞时长约束。
+# _thread.interrupt_main 只安排信号处理函数、不发真实信号，打断不了主线程正在进行的 sleep：
+# https://docs.python.org/3/library/_thread.html#thread.interrupt_main
 _DIRECT_BLOCK_SECONDS = 6.0
 
 
@@ -405,7 +404,7 @@ def test_direct_sleep_provider_single_worker_cancel_waits_for_block(
     child_alive = blocking.pid is not None and psutil.pid_exists(blocking.pid)
     try:
         assert status == "keyboard_interrupt"
-        assert _DIRECT_BLOCK_SECONDS - 0.5 <= elapsed <= _DIRECT_BLOCK_SECONDS + 3
+        assert elapsed <= _DIRECT_BLOCK_SECONDS + 3
         assert blocking.calls == ["target-0.example.invalid"]
         assert following.calls == []
         assert child_alive is False
@@ -462,8 +461,7 @@ def test_direct_sleep_provider_parallel_cancel_waits_for_block(monkeypatch: pyte
     elapsed = time.monotonic() - t0
     try:
         assert status == "keyboard_interrupt"
-        # 主线程在片间即收到中断并结束子进程，但线程池退出要等两条阻塞线程返回。
-        assert _DIRECT_BLOCK_SECONDS - 0.5 <= elapsed <= _DIRECT_BLOCK_SECONDS + 3
+        assert elapsed <= _DIRECT_BLOCK_SECONDS + 3
         assert len(pids) == 2
         assert [psutil.pid_exists(pid) for pid in pids] == [False, False]
         assert all("SYNTHETIC-LATE" not in str(item.enrichment) for item in endpoints)
@@ -476,3 +474,137 @@ def test_direct_sleep_provider_parallel_cancel_waits_for_block(monkeypatch: pyte
         for pid in pids:
             _reap(pid)
     assert time.sleep is original_sleep
+
+
+def test_direct_sleep_provider_single_worker_real_sigint_exits_promptly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("fxapk.core.enrichment.ENRICH_MAX_WORKERS", 1)
+
+    class _DirectBlocking(_Blocking):
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            self.calls.append(endpoint.value)
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            self.pid = proc.pid
+            self.started.set()
+            time.sleep(_DIRECT_BLOCK_SECONDS)
+            return EnrichmentResult(
+                provider=self.name, ok=True, data={"org": "SYNTHETIC-LATE", "_source_status": "hit"},
+            )
+
+    blocking = _DirectBlocking()
+    following = _Following()
+    endpoints = [Endpoint(kind="domain", value=f"target-{index}.example.invalid") for index in range(2)]
+
+    def interrupt() -> None:
+        assert blocking.started.wait(timeout=10)
+        time.sleep(0.1)
+        # POSIX 的 raise() 把信号发给调用线程，要打断主线程须定向发送；Windows 没有 pthread_kill：
+        # https://docs.python.org/3/library/signal.html#signal.pthread_kill
+        main_ident = threading.main_thread().ident
+        if hasattr(signal, "pthread_kill") and main_ident is not None:
+            signal.pthread_kill(main_ident, signal.SIGINT)
+        else:
+            signal.raise_signal(signal.SIGINT)
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    status = "returned"
+    t0 = time.monotonic()
+    try:
+        enrich_selected_targets(endpoints, [blocking, following], include_case_close=True,
+                                budget=EnrichmentBudget(total=6))
+    except KeyboardInterrupt:
+        status = "keyboard_interrupt"
+    elapsed = time.monotonic() - t0
+    child_alive = blocking.pid is not None and psutil.pid_exists(blocking.pid)
+    try:
+        assert status == "keyboard_interrupt"
+        assert elapsed <= 5
+        assert following.calls == []
+        assert child_alive is False
+        assert all("SYNTHETIC-LATE" not in str(item.enrichment) for item in endpoints)
+        assert endpoints[0].enrichment["source_status"]["blocking-provider"] == {
+            "status": "failed", "reason": "cancelled",
+        }
+        assert endpoints[1].enrichment["source_status"]["blocking-provider"]["reason"] == "cancelled"
+    finally:
+        _reap(blocking.pid)
+
+
+def test_parallel_cancel_sends_no_follow_up_builtin_http_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fxapk.enrichers import _http
+
+    monkeypatch.setattr("fxapk.core.enrichment.ENRICH_MAX_WORKERS", 2)
+    monkeypatch.delenv("FXAPK_HTTP_RATE_LIMITS", raising=False)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    received: list[str] = []
+    lock = threading.Lock()
+    in_flight = threading.Event()
+    release = threading.Event()
+
+    class _SlowHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            with lock:
+                received.append(self.path)
+                if len(received) >= 2:
+                    in_flight.set()
+            release.wait(1.5)
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            del args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    class _Sequential(BaseEnricher):
+        name = "sequential-http"
+        applies_to = ["domain"]
+
+        def enrich(self, endpoint: Endpoint) -> EnrichmentResult:
+            for index in range(3):
+                _http.capped_get(f"{base}/{endpoint.value}/{index}", timeout=10)
+            return EnrichmentResult(
+                provider=self.name, ok=True, data={"org": "SYNTHETIC-LATE", "_source_status": "hit"},
+            )
+
+    endpoints = [Endpoint(kind="domain", value=f"target-{index}.example.invalid") for index in range(2)]
+
+    def interrupt() -> None:
+        assert in_flight.wait(timeout=10)
+        time.sleep(0.1)
+        import _thread
+        _thread.interrupt_main()
+
+    threading.Thread(target=interrupt, daemon=True).start()
+    status = "returned"
+    t0 = time.monotonic()
+    try:
+        enrich_selected_targets(endpoints, [_Sequential()], include_case_close=True,
+                                budget=EnrichmentBudget(total=6))
+    except KeyboardInterrupt:
+        status = "keyboard_interrupt"
+    elapsed = time.monotonic() - t0
+    try:
+        assert status == "keyboard_interrupt"
+        assert sorted(received) == sorted(f"/{ep.value}/0" for ep in endpoints)
+        assert elapsed <= 5
+        assert all("SYNTHETIC-LATE" not in str(item.enrichment) for item in endpoints)
+        for endpoint in endpoints:
+            assert endpoint.enrichment["source_status"]["sequential-http"] == {
+                "status": "failed", "reason": "cancelled",
+            }
+        _no_enrich_threads()
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()

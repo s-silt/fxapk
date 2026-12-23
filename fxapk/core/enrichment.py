@@ -279,6 +279,12 @@ def wait_interruptible(seconds: float) -> None:
         raise
 
 
+def raise_if_cancelled() -> None:
+    """富化调度窗口内已请求取消时抛 ``KeyboardInterrupt``；窗口外不做任何事。"""
+    if _cancel_window_depth and _cancel_sleep.is_set():
+        raise KeyboardInterrupt
+
+
 @contextmanager
 def _interruptible_sleep():
     """标记富化调度窗口；窗口内 ``wait_interruptible`` 响应取消。不改写 ``time.sleep``。"""
