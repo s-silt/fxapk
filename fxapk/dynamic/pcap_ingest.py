@@ -16,14 +16,14 @@ import hashlib
 import ipaddress
 import json
 import logging
-import math
+import math as math
 import re as _re
-import socket
+import socket as socket
 import struct
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path as Path
 
-from fxapk.core import infra
+from fxapk.core import infra as infra
 from fxapk.core import runtime_inventory as _inv
 
 # ★同包相对导入：runtime_evidence 是纯函数模块、不 import 任何兄弟模块，
@@ -42,7 +42,7 @@ from ._pcap_wire import (  # noqa: F401 — re-export
     _CaptureBudgetExceeded,
     _CaptureReadError,
     _bytes_reader,
-    _iter_frames,
+    _iter_frames as _iter_frames,
     _iter_frames_reader,
     _iter_pcapng,
     _parse_ipv4,
@@ -50,21 +50,21 @@ from ._pcap_wire import (  # noqa: F401 — re-export
     _parse_tcp,
     _parse_udp,
     _pcapng_if_tsresol,
-    _strip_link,
-    ja4_from_observed_client_hello,
+    _strip_link as _strip_link,
+    ja4_from_observed_client_hello as ja4_from_observed_client_hello,
 )
 from fxapk.core.atomic import atomic_write_text
 from fxapk.core.models import (
-    DOWNGRADE_SNI_MASQUERADE,
-    SNI_MASQUERADE_KEY,
+    DOWNGRADE_SNI_MASQUERADE as DOWNGRADE_SNI_MASQUERADE,
+    SNI_MASQUERADE_KEY as SNI_MASQUERADE_KEY,
     SUPERSEDED_EVIDENCE_SOURCES,
-    Confidence,
-    Endpoint,
+    Confidence as Confidence,
+    Endpoint as Endpoint,
     Evidence,
     EvidenceScope,
     Lead,
-    LeadCategory,
-    apply_downgrade,
+    LeadCategory as LeadCategory,
+    apply_downgrade as apply_downgrade,
     merge_runtime_into_lead_dict,
 )
 from fxapk.core.restore import restore_index, strip_restored_downgrades
@@ -72,10 +72,102 @@ from fxapk.core.report_schema import ensure_writable_report_version
 from fxapk.network.fingerprints import KNOWN_INTERCEPT_IPS as _KNOWN_FANZHA
 from fxapk.network.fingerprints import (  # noqa: F401 — public re-export (capture/closure/tests use pcap_ingest.is_known_intercept_ip)
     extract_tls12_leaf_cert_der,
-    is_infrastructure_endpoint,
-    is_known_intercept_ip,
+    is_infrastructure_endpoint as is_infrastructure_endpoint,
+    is_known_intercept_ip as is_known_intercept_ip,
     ja4x_cert,
     parse_tls_server_hello,
+)
+from fxapk.dynamic._pcap_tls_quic import (
+    _MAX_QUIC_CIDS as _MAX_QUIC_CIDS,
+    _QUIC_KNOWN_VERSIONS as _QUIC_KNOWN_VERSIONS,
+    _is_quic_version as _is_quic_version,
+    _parse_quic_long_header as _parse_quic_long_header,
+    _ingest_quic as _ingest_quic,
+    _QUIC_INITIAL_SALT as _QUIC_INITIAL_SALT,
+    _MAX_QUIC_CRYPTO as _MAX_QUIC_CRYPTO,
+    _MAX_QUIC_PENDING as _MAX_QUIC_PENDING,
+    _MAX_QUIC_DONE as _MAX_QUIC_DONE,
+    _MAX_QUIC_KEYS as _MAX_QUIC_KEYS,
+    _quic_crypto_available as _quic_crypto_available,
+    _read_quic_varint as _read_quic_varint,
+    _quic_derive_initial_keys as _quic_derive_initial_keys,
+    _quic_client_initial_keys as _quic_client_initial_keys,
+    _quic_server_initial_keys as _quic_server_initial_keys,
+    _quic_try_decrypt as _quic_try_decrypt,
+    _parse_quic_v1_initial_header as _parse_quic_v1_initial_header,
+    _decrypt_quic_initial as _decrypt_quic_initial,
+    _decrypt_quic_server_initial as _decrypt_quic_server_initial,
+    _collect_crypto_frames as _collect_crypto_frames,
+    _QuicCryptoState as _QuicCryptoState,
+    _QuicCryptoReassembler as _QuicCryptoReassembler,
+    _QuicDecryptor as _QuicDecryptor,
+    _ingest_quic_initial as _ingest_quic_initial,
+    _u16_list as _u16_list,
+    _parse_sni_ext as _parse_sni_ext,
+    _ja3 as _ja3,
+    _parse_alpn_ext as _parse_alpn_ext,
+    _parse_hs_client_hello as _parse_hs_client_hello,
+    _parse_client_hello as _parse_client_hello,
+    _ja4_alpn_strict as _ja4_alpn_strict,
+    _ja4_sni_valid as _ja4_sni_valid,
+    _ja4_observed_from_hs as _ja4_observed_from_hs,
+    _ja4_from_tls_record as _ja4_from_tls_record,
+    _MAX_HELLO_BUF as _MAX_HELLO_BUF,
+    _MAX_STITCH_PKTS as _MAX_STITCH_PKTS,
+    _ANCHOR_MAX_PAYLOAD as _ANCHOR_MAX_PAYLOAD,
+    _HelloState as _HelloState,
+    _HelloReassembler as _HelloReassembler,
+    _MAX_SERVER_HS_BUF as _MAX_SERVER_HS_BUF,
+    _ServerHsState as _ServerHsState,
+    _ServerHandshakeReassembler as _ServerHandshakeReassembler,
+)
+from fxapk.dynamic._pcap_dns import (
+    _MAX_TCP_DNS_PER_SEGMENT as _MAX_TCP_DNS_PER_SEGMENT,
+    _MAX_TCP_DNS_MSG_LEN as _MAX_TCP_DNS_MSG_LEN,
+    _MAX_TCP_DNS_BUF as _MAX_TCP_DNS_BUF,
+    _MAX_TCP_DNS_STITCH_PKTS as _MAX_TCP_DNS_STITCH_PKTS,
+    _MAX_TCP_DNS_MSGS_PER_FLOW as _MAX_TCP_DNS_MSGS_PER_FLOW,
+    _iter_tcp_dns_messages as _iter_tcp_dns_messages,
+    _TcpDnsState as _TcpDnsState,
+    _TcpDnsReassembler as _TcpDnsReassembler,
+    _parse_dns_qname as _parse_dns_qname,
+    _read_name as _read_name,
+    _decode_rdata as _decode_rdata,
+    _parse_dns as _parse_dns,
+)
+from fxapk.dynamic._pcap_flows import (
+    _IP_WHERE as _IP_WHERE,
+    _DOMAIN_WHERE as _DOMAIN_WHERE,
+    _classify_state as _classify_state,
+    remote_endpoints as remote_endpoints,
+    _STANDARD_TLS_PORTS as _STANDARD_TLS_PORTS,
+    format_peer as format_peer,
+    sni_camouflage_carriers as sni_camouflage_carriers,
+    _pcap_fp_provenance as _pcap_fp_provenance,
+    _pcap_tls_enrichment as _pcap_tls_enrichment,
+    to_report_leads as to_report_leads,
+    to_runtime_endpoints as to_runtime_endpoints,
+)
+from fxapk.dynamic._pcap_ledger import (
+    _ATTRIBUTION_LEDGER_VERSION as _ATTRIBUTION_LEDGER_VERSION,
+    _MAX_LEDGER_ATTRIBUTION_LENGTH as _MAX_LEDGER_ATTRIBUTION_LENGTH,
+    _ATTRIBUTION_RUNTIME_KEYS as _ATTRIBUTION_RUNTIME_KEYS,
+    _AttributionLedgerRejected as _AttributionLedgerRejected,
+    _safe_ledger_verdict as _safe_ledger_verdict,
+    _parse_carrier as _parse_carrier,
+    _carrier_ip as _carrier_ip,
+    _carrier_set_target_flag as _carrier_set_target_flag,
+    _canonical_ip_text as _canonical_ip_text,
+    _sanitize_ledger_capture as _sanitize_ledger_capture,
+    _apply_inventory_attribution_projection as _apply_inventory_attribution_projection,
+    _sni_carriers as _sni_carriers,
+    _MD_SPECIAL_CHARS as _MD_SPECIAL_CHARS,
+    _md_escape as _md_escape,
+    is_attribution_denied as is_attribution_denied,
+    _attribution_mark as _attribution_mark,
+    build_ledger_md as build_ledger_md,
+    _rd12_ledger_review as _rd12_ledger_review,
+    to_ledger_dict as to_ledger_dict,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,163 +193,21 @@ RUNTIME_PCAP_SOURCE = _SOURCE
 RUNTIME_UNATTRIBUTED_SOURCE = _UNATTRIBUTED_SOURCE
 
 _ATTRIBUTION_LEDGER_KEY = "runtime_pcap_attribution_ledger"
-_ATTRIBUTION_LEDGER_VERSION = 1
 _MAX_ATTRIBUTION_LEDGER_FINGERPRINTS = 4096
-_MAX_LEDGER_ATTRIBUTION_LENGTH = 128
-_ATTRIBUTION_RUNTIME_KEYS = (
-    "target_attributed",
-    "attribution",
-    "target_among_candidates",
-    "attribution_score",
-)
 
 
-class _AttributionLedgerRejected(ValueError):
-    """账本版本/资源边界不受当前实现支持；整次落盘须 fail-closed。"""
 
 
-def _safe_ledger_verdict(result: object) -> dict[str, object]:
-    """只保留 ledger 投影需要的有界字段；详细 socket 证据不在此复制。
-
-    ★``is_target_app`` 按 :mod:`runtime_evidence` 的口径存**三态**：``True`` / ``False`` /
-      ``None``（ambiguous、unattributed 或坏值一律归一成 ``None``）。三者都是"问过了"，
-      在表内且不为 True 即 DENIED——不能像旧私库草稿那样只认显式 bool，
-      否则 ambiguous 记录经账本一转手就丢了降档结论。
-    """
-    if not isinstance(result, dict):
-        return {}
-    is_target = result.get("is_target_app")
-    out: dict[str, object] = {
-        "is_target_app": is_target if isinstance(is_target, bool) else None,
-    }
-    attribution = result.get("attribution")
-    if isinstance(attribution, str):
-        out["attribution"] = attribution[:_MAX_LEDGER_ATTRIBUTION_LENGTH]
-    score = result.get("score")
-    if (
-        isinstance(score, (int, float))
-        and not isinstance(score, bool)
-        and math.isfinite(score)
-    ):
-        out["score"] = score
-    among = result.get("target_uid_among_candidates")
-    if isinstance(among, bool):
-        out["target_uid_among_candidates"] = among
-    return out
 
 
-def _parse_carrier(carrier: object) -> tuple[str, str] | None:
-    """校验 ``tcp|udp/ip:port``，返回（规范 carrier，规范 IP）。"""
-    if not isinstance(carrier, str) or carrier.count("/") != 1:
-        return None
-    proto, endpoint = carrier.split("/", 1)
-    if proto not in {"tcp", "udp"}:
-        return None
-    try:
-        if endpoint.startswith("["):
-            close = endpoint.find("]")
-            if close <= 1 or endpoint[close + 1 : close + 2] != ":":
-                return None
-            host = endpoint[1:close]
-            port_text = endpoint[close + 2 :]
-        else:
-            host, port_text = endpoint.rsplit(":", 1)
-        port = int(port_text)
-        if not 1 <= port <= 65535:
-            return None
-        address = ipaddress.ip_address(host)
-    except (ValueError, TypeError):
-        return None
-    canonical_ip = str(address)
-    return f"{proto}/{canonical_ip}:{port}", canonical_ip
 
 
-def _carrier_ip(carrier: str) -> str:
-    """从合法 carrier 取规范 IP；兼容裸/方括号 IPv6，坏值返回空串。"""
-    parsed = _parse_carrier(carrier)
-    return parsed[1] if parsed is not None else ""
 
 
-def _carrier_set_target_flag(
-    app_attr: dict[str, dict] | None,
-    carriers: set[str],
-) -> bool | None:
-    """一组 carrier 的 IP 级目标归属：True / False / None（缺信息）。
-
-    量词全部来自 :mod:`runtime_evidence`（唯一真源），此处只做组合，不自定判据：
-
-    - 任一 carrier 单独判为 TARGET → ``True``。目标连过该 IP 的任一端口，该 IP 即算
-      被目标连过（与 has_payload/state 的聚合哲学一致）；个别端口缺结论不掩盖已确认的
-      TARGET——这也是既有 ``_attr_block`` 逐端口 or-合并的既有语义。
-    - 整组按保守量词判 DENIED（全部在表内、无一 TARGET）→ ``False``。
-    - 其余 → ``None``：缺任一结论且无 TARGET 时保持 MISSING，不得用部分否定盖信息缺口。
-    """
-    if not carriers:
-        return None
-    if any(
-        runtime_evidence.verdict_for_carriers(app_attr, (carrier,))
-        is runtime_evidence.AttributionVerdict.TARGET
-        for carrier in carriers
-    ):
-        return True
-    if runtime_evidence.is_denied(
-        runtime_evidence.verdict_for_carriers(app_attr, carriers)
-    ):
-        return False
-    return None
 
 
-def _canonical_ip_text(value: object) -> str | None:
-    """只接受 IP 文本；账本按原值校验，DNS 由调用方先去首尾空白。"""
-    if not isinstance(value, str):
-        return None
-    try:
-        return str(ipaddress.ip_address(value))
-    except ValueError:
-        return None
 
 
-def _sanitize_ledger_capture(capture: object) -> dict | None:
-    """把历史 capture 收窄到版本 1 的可投影形状；坏对象直接隔离。"""
-    if not isinstance(capture, dict):
-        return None
-    carrier_ips: dict[str, str] = {}
-    raw_ips = capture.get("carrier_ips")
-    if isinstance(raw_ips, dict):
-        for carrier, value in raw_ips.items():
-            parsed = _parse_carrier(carrier)
-            if parsed is not None and _canonical_ip_text(value) == parsed[1]:
-                carrier_ips[parsed[0]] = parsed[1]
-
-    verdicts: dict[str, dict[str, object]] = {}
-    raw_verdicts = capture.get("verdicts")
-    if isinstance(raw_verdicts, dict):
-        for carrier, result in raw_verdicts.items():
-            parsed = _parse_carrier(carrier)
-            safe = _safe_ledger_verdict(result)
-            if parsed is None or not safe:
-                continue
-            verdicts[parsed[0]] = safe
-            carrier_ips.setdefault(parsed[0], parsed[1])
-
-    sni_carriers: dict[str, list[str]] = {}
-    raw_sni = capture.get("sni_carriers")
-    if isinstance(raw_sni, dict):
-        for name, carriers in raw_sni.items():
-            if not isinstance(name, str) or not isinstance(carriers, list):
-                continue
-            valid = sorted({
-                parsed[0]
-                for carrier in carriers
-                if (parsed := _parse_carrier(carrier)) is not None
-            })
-            if valid:
-                sni_carriers[name[:253]] = valid
-    return {
-        "carrier_ips": dict(sorted(carrier_ips.items())),
-        "sni_carriers": dict(sorted(sni_carriers.items())),
-        "verdicts": dict(sorted(verdicts.items())),
-    }
 
 
 def _load_attribution_ledger(meta: dict) -> dict:
@@ -449,50 +399,8 @@ def _update_attribution_ledger(
     return carrier_projection, ip_projection, target_ips
 
 
-def _apply_inventory_attribution_projection(meta: dict, target_ips: list[str]) -> None:
-    """以 ledger 投影替换 pcap 那本目标账，并保留 probe 与 legacy floor。
-
-    ★这是全模块唯一允许**收缩**目标集的地方：``_inv.accumulate_values`` 的集合语义
-      只增不减（幂等所需），但显式 DENIED 是新证据、必须能把 IP 撤出目标集——
-      收缩的依据是账本全量投影，不是"本次没看到"。
-    """
-    meta[_inv.TARGET_ATTRIBUTED_SET_KEYS["pcap"]] = list(target_ips)
-    known: set[str] = set()
-    for key in _inv.TARGET_ATTRIBUTED_SET_KEYS.values():
-        values = meta.get(key)
-        if isinstance(values, list):
-            known.update(value for value in values if isinstance(value, str) and value)
-    ledger = meta.get(_ATTRIBUTION_LEDGER_KEY)
-    floor = (
-        ledger.get("legacy_target_count_floor", 0)
-        if isinstance(ledger, dict)
-        else 0
-    )
-    inventory = meta.get(_inv.INVENTORY_META_KEY)
-    if isinstance(inventory, dict):
-        inventory["target_attributed"] = max(
-            floor if isinstance(floor, int) and floor >= 0 else 0,
-            len(known),
-        )
 
 
-def _sni_carriers(summary: PcapSummary) -> dict[str, set[str]]:
-    """SNI 域名 → 承载它的归因键（``proto/ip:port``）集合。
-
-    ★键必须由 :func:`remote_endpoints` 产出，不能自己按 ``flow.dst`` 拼——那等于**重新假定**
-      哪一端是远端。出站流里 dst 确实是服务器，但设备上的应用监听 TLS、外部主动连入时，
-      ClientHello 在 ``公网源 → 本机目的`` 方向，按 dst 拼会得到本机地址；归因表的键是远端，
-      查表必然落空，于是被当作"未完全归因"而保留 observed-contact——**保守的方向恰好是
-      本次要消除的过度断言**。``remote_endpoints`` 对出站/入站/双公网三种形态都判过方向，
-      且归因表本身就是它的产出喂进 ``socket_attr.attribute_remote_endpoints`` 得来的，同源必对齐。
-
-    DNS 查询出来的域名没有承载连接，不进本表——那是"查过这个名字"，不是"连过这台机器"。
-    """
-    carriers: dict[str, set[str]] = {}
-    for re_ in remote_endpoints(summary):
-        for name in re_.sni:
-            carriers.setdefault(name, set()).add(f"{re_.proto}/{re_.ip}:{re_.port}")
-    return carriers
 
 
 # TLS GREASE 值（JA3 计算须剔除）：0x0a0a, 0x1a1a, …, 0xfafa。
@@ -749,71 +657,12 @@ def _parse_reader(reader: _BoundedReader) -> PcapSummary:
 # 任何密钥即可抽取：拿来做 h3 归因、按连接 ID 跨 IP 迁移/NAT 重绑关联（五元组做不到）、发现 QUIC-only
 # 后端。★Initial 解密→SNI 是下一步（需惰性 cryptography），本层只做明文元数据、保住模块"零依赖"承诺。
 
-_MAX_QUIC_CIDS = 8  # 每 Flow 各 QUIC set 上限（防海量连接 ID 撑内存）
-#: 已知 QUIC 版本：v1(RFC 9000) / v2(RFC 9369)。★不收 vneg(0)：它由服务端在版本不匹配时回、无 h3 归因
-#: 增量（同连接的客户端 Initial 是 v1、照样标 QUIC），且收录 0 会让 NTP 等全零填充协议包假阳（复审 #1/#3）。
-_QUIC_KNOWN_VERSIONS = frozenset({0x00000001, 0x6B3343CF})
 
 
-def _is_quic_version(v: int) -> bool:
-    """v 是否像合法 QUIC 版本（挡随机 UDP 假阳）：已知版本 / draft(0xff0000xx) / GREASE(0x?a?a?a?a)。"""
-    if v in _QUIC_KNOWN_VERSIONS:
-        return True
-    if (v & 0xFFFFFF00) == 0xFF000000:  # draft-ietf-quic-transport-xx
-        return True
-    return (v & 0x0F0F0F0F) == 0x0A0A0A0A  # GREASE（强制版本协商的保留版本）
 
 
-def _parse_quic_long_header(app: bytes) -> tuple[str, str, str] | None:
-    """解析 QUIC 长包头 → (version_hex, dcid_hex, scid_hex)；非 QUIC 长包头 → None。绝不抛。
-
-    只读明文字段（version + 单字节 CID 长度 + CID）——token/length/包号/frame 是解密层的事（本层不碰）。
-    """
-    try:
-        if len(app) < 7:
-            return None
-        if (app[0] & 0xC0) != 0xC0:  # QUIC 长包头恒 11xxxxxx（长包头位 0x80 + fixed bit 0x40）
-            return None
-        version = int.from_bytes(app[1:5], "big")
-        if not _is_quic_version(version):  # 挡随机 UDP 假阳
-            return None
-        p = 5
-        dcid_len = app[p]
-        if dcid_len > 20 or p + 1 + dcid_len > len(app):  # RFC 9000：CID ≤ 20 字节
-            return None
-        p += 1
-        dcid = app[p : p + dcid_len]
-        p += dcid_len
-        if p >= len(app):
-            return None
-        scid_len = app[p]
-        if scid_len > 20 or p + 1 + scid_len > len(app):
-            return None
-        p += 1
-        scid = app[p : p + scid_len]
-        return f"{version:08x}", dcid.hex(), scid.hex()
-    except Exception:  # noqa: BLE001 - 坏 QUIC 头不抛
-        return None
 
 
-def _ingest_quic(app: bytes, f: Flow, qdec: "_QuicDecryptor", flow_key: tuple) -> bool:
-    """是 QUIC 长包头则抽元数据（+ v1 Initial 尝试解密→SNI/ALPN）填进 Flow、返回 True；否则 False
-    （供调用方决定是否再当 DNS 解——内容优先派发）。"""
-    meta = _parse_quic_long_header(app)
-    if meta is None:
-        return False
-    version, dcid, scid = meta
-    if len(f.quic_versions) < _MAX_QUIC_CIDS:
-        f.quic_versions.add(version)
-    if dcid and len(f.quic_dcids) < _MAX_QUIC_CIDS:
-        f.quic_dcids.add(dcid)
-    if scid and len(f.quic_scids) < _MAX_QUIC_CIDS:
-        f.quic_scids.add(scid)
-    # v1 Initial（type 位 00）且 cryptography 可用 → 解密取 ClientHello 的 SNI/ALPN（QUIC 全密文时唯一
-    # 应用层线索，与 TCP「SNI 不丢」对等）。Initial 密钥仅依赖明文 DCID，无需任何会话密钥。
-    if version == "00000001" and (app[0] & 0x30) == 0 and qdec.available:
-        _ingest_quic_initial(app, f, qdec, flow_key)
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -823,383 +672,34 @@ def _ingest_quic(app: bytes, f: Flow, qdec: "_QuicDecryptor", flow_key: tuple) -
 # 密钥）。cryptography 惰性引入（非 fxapk 声明依赖）——缺库则本层静默禁用、只落 QUIC 元数据，模块其余
 # 保持零依赖、绝不抛。密钥派生已对 RFC 9001 §A.1 官方向量（iv/hp）逐字节验证。
 
-_QUIC_INITIAL_SALT = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")  # RFC 9001 §5.2 v1
-_MAX_QUIC_CRYPTO = 65536   # 单连接 CRYPTO 重组缓冲上限（真实 ClientHello <16KB，封 64KiB）
-_MAX_QUIC_PENDING = 512    # 并发 CRYPTO 重组连接上限（超出 FIFO 淘汰最老）
-_MAX_QUIC_DONE = 4096      # tombstone 上限
-_MAX_QUIC_KEYS = 4096      # Initial 密钥缓存上限（DCID 明文可随时重派生，FIFO 淘汰无正确性代价；防无界 DoS）
 
 
-def _quic_crypto_available() -> bool:
-    """探 cryptography 是否可用（一次性，缺库则 QUIC 解密静默禁用、只落元数据）。"""
-    try:
-        import cryptography.hazmat.primitives.ciphers.aead  # noqa: F401
-        return True
-    except Exception:  # noqa: BLE001
-        return False
 
 
-def _read_quic_varint(b: bytes, p: int) -> tuple[int, int] | None:
-    """RFC 9000 §16 变长整数 → (value, new_offset)；越界 → None。"""
-    if p >= len(b):
-        return None
-    ln = 1 << (b[p] >> 6)
-    if p + ln > len(b):
-        return None
-    val = b[p] & 0x3F
-    for i in range(1, ln):
-        val = (val << 8) | b[p + i]
-    return val, p + ln
 
 
-def _quic_derive_initial_keys(
-    dcid: bytes, label: bytes, cache: dict
-) -> tuple[bytes, bytes, bytes] | None:
-    """RFC 9001 §5.2：由客户端原始 DCID 与标签（client in / server in）派生 Initial (key, iv, hp)。"""
-    if dcid in cache:
-        return cache[dcid]
-    keys: tuple[bytes, bytes, bytes] | None = None
-    try:
-        from cryptography.hazmat.primitives.hashes import SHA256
-        from cryptography.hazmat.primitives.hmac import HMAC
-        from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
-
-        def expand(secret: bytes, lbl: bytes, length: int) -> bytes:
-            full = b"tls13 " + lbl  # RFC 8446 HKDF-Expand-Label 前缀
-            info = struct.pack("!H", length) + bytes([len(full)]) + full + b"\x00"
-            return HKDFExpand(algorithm=SHA256(), length=length, info=info).derive(secret)
-
-        h = HMAC(_QUIC_INITIAL_SALT, SHA256())
-        h.update(dcid)
-        secret = expand(h.finalize(), label, 32)
-        keys = (
-            expand(secret, b"quic key", 16),
-            expand(secret, b"quic iv", 12),
-            expand(secret, b"quic hp", 16),
-        )
-    except Exception:  # noqa: BLE001 - 密钥派生失败静默降级
-        keys = None
-    if len(cache) >= _MAX_QUIC_KEYS:
-        cache.pop(next(iter(cache)), None)  # FIFO 淘汰最老（复审 #B：防唯一 DCID 洪水撑爆缓存）
-    cache[dcid] = keys
-    return keys
 
 
-def _quic_client_initial_keys(dcid: bytes, cache: dict) -> tuple[bytes, bytes, bytes] | None:
-    """RFC 9001 §5.2：客户端原始 DCID → client Initial (key, iv, hp)。缺 cryptography / 失败 → None。缓存。"""
-    return _quic_derive_initial_keys(dcid, b"client in", cache)
 
 
-def _quic_server_initial_keys(dcid: bytes, cache: dict) -> tuple[bytes, bytes, bytes] | None:
-    """RFC 9001 §5.2：客户端原始 DCID → server Initial (key, iv, hp)。缺 cryptography / 失败 → None。缓存。"""
-    return _quic_derive_initial_keys(dcid, b"server in", cache)
 
 
-def _quic_try_decrypt(
-    app: bytes, pn_off: int, length: int, keys: tuple[bytes, bytes, bytes]
-) -> bytes | None:
-    """用给定 (key,iv,hp) 对一个 v1 Initial 去头保护 + AES-128-GCM 解密 → 明文 frames；tag 不符 → None。"""
-    try:
-        key, iv, hp = keys
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-        sample = app[pn_off + 4 : pn_off + 4 + 16]
-        # ★AES-ECB 仅用于 RFC 9001 §5.4.1 规定的**头保护掩码**派生（对单个 16B sample 出 5B mask），
-        #   非数据加密——QUIC 协议要求，勿按"ECB 泄露结构"误报。
-        mask = Cipher(algorithms.AES(hp), modes.ECB()).encryptor().update(sample)[:5]  # noqa: S305
-        first = app[0] ^ (mask[0] & 0x0F)
-        pnl = (first & 0x03) + 1
-        if pn_off + pnl > len(app):
-            return None
-        pn_bytes = bytes(app[pn_off + i] ^ mask[1 + i] for i in range(pnl))
-        header = bytes([first]) + app[1:pn_off] + pn_bytes  # AAD = 去保护后的完整头
-        ct = app[pn_off + pnl : pn_off + length]
-        nonce = bytes(x ^ y for x, y in zip(iv, b"\x00" * (12 - pnl) + pn_bytes))
-        return AESGCM(key).decrypt(nonce, ct, header)  # tag 不符则抛 → None（天然过滤坏包/错密钥）
-    except Exception:  # noqa: BLE001
-        return None
 
 
-def _parse_quic_v1_initial_header(app: bytes) -> tuple[bytes, int, int] | None:
-    """解析 QUIC v1 Initial 长包头明文段 → (dcid, pn_off, length)；非 Initial 或截断返回 None。"""
-    if (
-        len(app) < 7
-        or (app[0] & 0xF0) != 0xC0  # 长包头(0x80) + fixed(0x40) + type=Initial(0x00)
-        or int.from_bytes(app[1:5], "big") != 1
-    ):
-        return None
-    p = 5
-    dl = app[p]
-    p += 1
-    if dl > 20 or p + dl > len(app):
-        return None
-    dcid = app[p : p + dl]
-    p += dl
-    if p >= len(app):
-        return None
-    sl = app[p]
-    p += 1
-    if sl > 20 or p + sl > len(app):
-        return None
-    p += sl
-    tv = _read_quic_varint(app, p)
-    if tv is None:
-        return None
-    token_len, p = tv
-    p += token_len
-    lv = _read_quic_varint(app, p)
-    if lv is None:
-        return None
-    length, p = lv
-    pn_off = p
-    if pn_off + 4 + 16 > len(app) or pn_off + length > len(app) or length < 20:
-        return None
-    return dcid, pn_off, length
 
 
-def _decrypt_quic_initial(
-    app: bytes, qdec: "_QuicDecryptor", flow_key: tuple
-) -> tuple[tuple, bytes] | None:
-    """解客户端 v1 Initial → (重组桶键=flow_key, 明文 frames)。AEAD 失败/非 v1/坏包 → None。绝不抛。
-
-    ★RFC 9001 §5.2：整条连接的 Initial 密钥固定由客户端**首个** DCID 派生（DCID 切换后不变，仅 Retry
-    重算）。故按候选序试：已记录的连接原始 DCID 优先（覆盖 §7.2 服务端回包后切 DCID 的重传），回退本包
-    DCID（覆盖首包 / Retry 重派生）；某候选 AEAD 成功即记住它。重组按 flow_key 分桶（非 per-packet DCID，
-    否则切换后同连接被劈成两桶永不凑齐，复审 #A）。
-    """
-    try:
-        parsed = _parse_quic_v1_initial_header(app)
-        if parsed is None:
-            return None
-        dcid, pn_off, length = parsed
-        prior = qdec.conn_dcid.get(flow_key)
-        seen: set[bytes] = set()
-        for cand in (prior, dcid):  # 连接原始 DCID 优先，回退本包 DCID
-            if cand is None or cand in seen:
-                continue
-            seen.add(cand)
-            keys = _quic_client_initial_keys(cand, qdec.key_cache)
-            if keys is None:
-                continue
-            plain = _quic_try_decrypt(app, pn_off, length, keys)
-            if plain is not None:
-                if len(qdec.conn_dcid) >= _MAX_QUIC_PENDING:
-                    qdec.conn_dcid.pop(next(iter(qdec.conn_dcid)), None)  # FIFO 有界
-                qdec.conn_dcid[flow_key] = cand  # 记住成功的连接 DCID（Retry 回退成功时自动更新）
-                return flow_key, plain
-        return None
-    except Exception:  # noqa: BLE001 - 解密失败（服务端包/非 v1/坏包/无 cryptography）静默 None
-        return None
 
 
-def _decrypt_quic_server_initial(
-    app: bytes, qdec: "_QuicDecryptor", flow_key: tuple
-) -> tuple[tuple, bytes] | None:
-    """解服务端 v1 Initial（按反向 5 元组查客户端原始 DCID 派生 'server in' 密钥）→ ((flow_key, orig_dcid), 明文 frames)。"""
-    try:
-        if len(flow_key) != 4:
-            return None
-        rev_key = (flow_key[2], flow_key[3], flow_key[0], flow_key[1])
-        orig_dcid = qdec.conn_dcid.get(rev_key)
-        if orig_dcid is None:
-            return None
-        parsed = _parse_quic_v1_initial_header(app)
-        if parsed is None:
-            return None
-        _dcid, pn_off, length = parsed
-        keys = _quic_server_initial_keys(orig_dcid, qdec.server_key_cache)
-        if keys is None:
-            return None
-        plain = _quic_try_decrypt(app, pn_off, length, keys)
-        if plain is None:
-            return None
-        return (flow_key, orig_dcid), plain
-    except Exception:  # noqa: BLE001 - 解密失败静默 None
-        return None
 
 
-def _collect_crypto_frames(plain: bytes) -> dict[int, bytes]:
-    """遍历 QUIC frame 收 CRYPTO(0x06) → {offset: data}。跳 PADDING/PING/ACK；未知 frame 停。绝不抛。"""
-    chunks: dict[int, bytes] = {}
-    try:
-        p = 0
-        n = len(plain)
-        while p < n and len(chunks) < _MAX_OOO_CHUNKS:
-            ft = plain[p]
-            p += 1
-            if ft in (0x00, 0x01):  # PADDING / PING
-                continue
-            if ft in (0x02, 0x03):  # ACK / ACK_ECN (RFC 9000 §19.3)：服务端 Initial 常先发 ACK 再发 CRYPTO
-                for _ in range(2):  # largest_acknowledged, ack_delay
-                    v = _read_quic_varint(plain, p)
-                    if v is None:
-                        return chunks
-                    _, p = v
-                cnt_v = _read_quic_varint(plain, p)
-                if cnt_v is None:
-                    return chunks
-                cnt, p = cnt_v
-                if cnt > 1024:
-                    return chunks
-                first_v = _read_quic_varint(plain, p)
-                if first_v is None:
-                    return chunks
-                _, p = first_v
-                for _ in range(cnt):
-                    for _ in range(2):  # gap, ack_range_length
-                        v = _read_quic_varint(plain, p)
-                        if v is None:
-                            return chunks
-                        _, p = v
-                if ft == 0x03:  # ect0, ect1, ecn_ce
-                    for _ in range(3):
-                        v = _read_quic_varint(plain, p)
-                        if v is None:
-                            return chunks
-                        _, p = v
-                continue
-            if ft != 0x06:  # 其它复杂 frame → 停
-                break
-            ov = _read_quic_varint(plain, p)
-            if ov is None:
-                break
-            off, p = ov
-            lv = _read_quic_varint(plain, p)
-            if lv is None:
-                break
-            clen, p = lv
-            if p + clen > n or clen > _MAX_QUIC_CRYPTO:
-                break
-            chunks[off] = plain[p : p + clen]
-            p += clen
-    except Exception:  # noqa: BLE001 - 坏 frame 不抛
-        return chunks
-    return chunks
 
 
-@dataclass
-class _QuicCryptoState:
-    """某 DCID 的 CRYPTO 流重组暂存：自 offset 0 起连续前缀 buf + 乱序段 ooo。"""
-
-    buf: bytearray = field(default_factory=bytearray)
-    ooo: dict[int, bytes] = field(default_factory=dict)
-    ooo_bytes: int = 0
-    needed: int | None = None
 
 
-class _QuicCryptoReassembler:
-    """按流键重组跨 Initial 包/乱序的 CRYPTO 流 → 完整 ClientHello/ServerHello handshake。有界，绝不 OOM。"""
-
-    def __init__(self, expected_hs_type: int = 0x01) -> None:
-        self.expected_hs_type = expected_hs_type
-        self.pending: dict[object, _QuicCryptoState] = {}
-        self.done: dict[object, None] = {}
-
-    def _kill(self, dcid: object) -> None:
-        self.pending.pop(dcid, None)
-        self.done[dcid] = None
-        if len(self.done) > _MAX_QUIC_DONE:
-            self.done.pop(next(iter(self.done)), None)
-
-    def feed(self, dcid: object, chunks: dict[int, bytes]) -> bytes | None:
-        """喂一个 Initial 解出的 CRYPTO 片段集；凑齐 ClientHello 返回其字节，否则 None。绝不抛。"""
-        if not chunks or dcid in self.done:
-            return None
-        st = self.pending.get(dcid)
-        if st is None:
-            if len(self.pending) >= _MAX_QUIC_PENDING:
-                self.pending.pop(next(iter(self.pending)), None)  # FIFO 淘汰最老
-            st = _QuicCryptoState()
-            self.pending[dcid] = st
-        for off in sorted(chunks):
-            self._place(st, off, chunks[off])
-            if st.ooo_bytes + len(st.buf) > _MAX_QUIC_CRYPTO:
-                self._kill(dcid)
-                return None
-        return self._try_complete(dcid, st)
-
-    def _place(self, st: _QuicCryptoState, off: int, data: bytes) -> None:
-        blen = len(st.buf)
-        if off == blen:
-            st.buf += data
-            while len(st.buf) in st.ooo:  # 补洞
-                seg = st.ooo.pop(len(st.buf))
-                st.ooo_bytes -= len(seg)
-                st.buf += seg
-        elif off < blen:  # 重叠：first-writer-wins，掐已覆盖前缀
-            extra = data[blen - off :]
-            if extra:
-                st.buf += extra
-        elif off <= _MAX_QUIC_CRYPTO and data:  # 乱序超前段（空段不占坑）
-            if off not in st.ooo and len(st.ooo) < _MAX_OOO_CHUNKS:
-                st.ooo[off] = data
-                st.ooo_bytes += len(data)
-
-    def _try_complete(self, dcid: object, st: _QuicCryptoState) -> bytes | None:
-        if st.needed is None and len(st.buf) >= 4:
-            if st.buf[0] != self.expected_hs_type:  # 非目标握手消息 → 弃
-                self._kill(dcid)
-                return None
-            st.needed = 4 + int.from_bytes(bytes(st.buf[1:4]), "big")
-            if st.needed > _MAX_QUIC_CRYPTO:
-                self._kill(dcid)
-                return None
-        if st.needed is not None and len(st.buf) >= st.needed:
-            hs = bytes(st.buf[: st.needed])
-            self._kill(dcid)
-            return hs
-        return None
 
 
-class _QuicDecryptor:
-    """每份 pcap 一个：QUIC Initial 密钥缓存（客户端+服务端）+ CRYPTO 重组器 + cryptography 可用性（无模块级态）。"""
-
-    def __init__(self) -> None:
-        self.key_cache: dict[bytes, tuple[bytes, bytes, bytes] | None] = {}
-        self.server_key_cache: dict[bytes, tuple[bytes, bytes, bytes] | None] = {}
-        self.conn_dcid: dict[tuple, bytes] = {}  # 客户端→服务端流键 → 连接原始 DCID（RFC 9001 §5.2）
-        self.reasm = _QuicCryptoReassembler(0x01)
-        self.server_reasm = _QuicCryptoReassembler(0x02)
-        self.available = _quic_crypto_available()
 
 
-def _ingest_quic_initial(app: bytes, f: Flow, qdec: "_QuicDecryptor", flow_key: tuple) -> None:
-    """解 v1 Initial → CRYPTO 重组 → 客户端 SNI/ALPN/JA4 或服务端 ServerHello JA4S 填 Flow。任何失败静默降级。"""
-    try:
-        dec = _decrypt_quic_initial(app, qdec, flow_key)
-        if dec is not None:
-            bucket, plain = dec
-            hs = qdec.reasm.feed(bucket, _collect_crypto_frames(plain))
-            if hs is None:
-                return
-            sni, _ja3v, alpn = _parse_hs_client_hello(hs)
-            if sni:
-                f.sni.add(sni)
-            for a in alpn[:8]:
-                f.alpn.add(a)
-            ja4v = _ja4_observed_from_hs(hs, "quic")  # hs 是 CRYPTO 重组出的完整裸 handshake——同一条完整解析路径
-            if ja4v:
-                f.ja4.add(ja4v)
-            return
-        sdec = _decrypt_quic_server_initial(app, qdec, flow_key)
-        if sdec is None:
-            return
-        sbucket, splain = sdec
-        shs = qdec.server_reasm.feed(sbucket, _collect_crypto_frames(splain))
-        if shs is None:
-            return
-        parsed = parse_tls_server_hello(shs, "quic")
-        if parsed is None:
-            return
-        ja4s_val = parsed.get("ja4s")
-        if isinstance(ja4s_val, str) and ja4s_val:
-            f.ja4s.add(ja4s_val)
-        alpn_val = parsed.get("alpn")
-        if isinstance(alpn_val, str) and alpn_val:
-            f.alpn.add(alpn_val)
-    except Exception:  # noqa: BLE001 - QUIC 解密任何异常不抛
-        logger.debug("[pcap] QUIC Initial 处理异常（忽略）", exc_info=True)
 
 
 def _process_frame(
@@ -1376,289 +876,24 @@ def _process_frame(
 # ---------------------------------------------------------------------------
 
 
-def _u16_list(b: bytes) -> list[int]:
-    return [struct.unpack("!H", b[i : i + 2])[0] for i in range(0, len(b) - 1, 2)]
 
 
-def _parse_sni_ext(ev: bytes) -> str | None:
-    if len(ev) < 5:
-        return None
-    p = 2  # 跳 server_name_list 长度
-    while p + 3 <= len(ev):
-        ntype = ev[p]
-        nlen = struct.unpack("!H", ev[p + 1 : p + 3])[0]
-        name = ev[p + 3 : p + 3 + nlen]
-        p += 3 + nlen
-        if ntype == 0:  # host_name
-            try:
-                return name.decode("ascii")
-            except UnicodeDecodeError:
-                return name.decode("utf-8", "replace")
-    return None
 
 
-def _ja3(ver: int, ciphers: list[int], exts: list[int], curves: list[int], formats: list[int]) -> str:
-    def j(lst: list[int]) -> str:
-        return "-".join(str(x) for x in lst if x not in _GREASE)
-
-    s = f"{ver},{j(ciphers)},{j(exts)},{j(curves)},{j(formats)}"
-    return hashlib.md5(s.encode()).hexdigest()  # noqa: S324 - JA3 规范就是 md5，非安全用途
 
 
-def _parse_alpn_ext(ev: bytes) -> list[str]:
-    """解 ALPN 扩展（RFC 7301）ProtocolNameList → 协议名列表（如 ['h3','h2']）。绝不抛。"""
-    out: list[str] = []
-    try:
-        if len(ev) < 2:
-            return out
-        total = struct.unpack("!H", ev[:2])[0]
-        p = 2
-        end = min(2 + total, len(ev))
-        while p < end:
-            ln = ev[p]
-            p += 1
-            if ln == 0 or p + ln > end:
-                break
-            name = ev[p : p + ln].decode("ascii", "replace")
-            if name:
-                out.append(name)
-            p += ln
-            if len(out) >= 16:
-                break
-    except Exception:  # noqa: BLE001 - 坏 ALPN 不抛
-        return out
-    return out
 
 
-def _parse_hs_client_hello(hs: bytes) -> tuple[str | None, str | None, list[str]]:
-    """解析**裸** TLS handshake ClientHello 消息（无 5 字节 record 头）→ (sni, ja3, alpn)。绝不抛。
-
-    QUIC 的 CRYPTO 流里是裸 handshake（无 record 层）；TCP 侧剥掉 record 头后也复用此函数。
-    """
-    try:
-        if len(hs) < 4 or hs[0] != 0x01:  # client_hello
-            return None, None, []
-        hs_len = int.from_bytes(hs[1:4], "big")
-        body = hs[4 : 4 + hs_len]
-        p = 0
-        client_ver = struct.unpack("!H", body[p : p + 2])[0]
-        p += 2 + 32  # version + random
-        sid_len = body[p]
-        p += 1 + sid_len
-        cs_len = struct.unpack("!H", body[p : p + 2])[0]
-        p += 2
-        ciphers = _u16_list(body[p : p + cs_len])
-        p += cs_len
-        comp_len = body[p]
-        p += 1 + comp_len
-        sni: str | None = None
-        alpn: list[str] = []
-        curves: list[int] = []
-        formats: list[int] = []
-        ext_types: list[int] = []
-        if p + 2 <= len(body):
-            ext_total = struct.unpack("!H", body[p : p + 2])[0]
-            p += 2
-            end = min(p + ext_total, len(body))
-            while p + 4 <= end:
-                et = struct.unpack("!H", body[p : p + 2])[0]
-                el = struct.unpack("!H", body[p + 2 : p + 4])[0]
-                ev = body[p + 4 : p + 4 + el]
-                p += 4 + el
-                ext_types.append(et)
-                if et == 0x0000:
-                    sni = _parse_sni_ext(ev)
-                elif et == 0x0010:  # ALPN（h3/h2 归因）
-                    alpn = _parse_alpn_ext(ev)
-                elif et == 0x000A and len(ev) >= 2:
-                    curves = _u16_list(ev[2:])
-                elif et == 0x000B and ev:
-                    formats = list(ev[1:])
-        return sni, _ja3(client_ver, ciphers, ext_types, curves, formats), alpn
-    except Exception:  # noqa: BLE001 - 解析坏 ClientHello 不抛
-        return None, None, []
 
 
-def _parse_client_hello(rec: bytes) -> tuple[str | None, str | None]:
-    """TLS **record** 层 ClientHello → (sni, ja3)（剥 5 字节 record 头后复用 _parse_hs_client_hello）。"""
-    try:
-        if len(rec) < 5 or rec[0] != 0x16:
-            return None, None
-        rec_len = struct.unpack("!H", rec[3:5])[0]
-        sni, ja3, _alpn = _parse_hs_client_hello(rec[5 : 5 + rec_len])
-        return sni, ja3
-    except Exception:  # noqa: BLE001 - 解析坏 record 不抛
-        return None, None
 
 
-def _ja4_alpn_strict(ev: bytes) -> tuple[bytes, ...] | None:
-    """ALPN 扩展严格解析 → 原始字节协议名元组（JA4 要首协议的首尾字节）。任何长度不符 → None（不猜）。"""
-    if len(ev) < 2:
-        return None
-    total = struct.unpack("!H", ev[:2])[0]
-    if total < 2 or len(ev) != 2 + total:
-        return None  # 至少一条协议名（1 长度字节 + ≥1 字节），且列表须恰好占满扩展体
-    out: list[bytes] = []
-    q = 2
-    end = 2 + total
-    while q < end:
-        ln = ev[q]
-        if ln < 1 or q + 1 + ln > end:
-            return None
-        out.append(bytes(ev[q + 1 : q + 1 + ln]))
-        q += 1 + ln
-    return tuple(out) if out else None
 
 
-def _ja4_sni_valid(ev: bytes) -> bool:
-    """SNI 扩展（RFC 6066 §3）严格校验：须为合法非空 ServerNameList，含唯一 host_name(0) 且为非 IP 域名。"""
-    if len(ev) < 5:
-        return False
-    total = struct.unpack("!H", ev[:2])[0]
-    if total < 4 or len(ev) != 2 + total:
-        return False
-    q = 2
-    end = 2 + total
-    seen_types: set[int] = set()
-    has_host_name = False
-    while q < end:
-        if q + 3 > end:
-            return False
-        ntype = ev[q]
-        nlen = struct.unpack("!H", ev[q + 1 : q + 3])[0]
-        if nlen < 1 or q + 3 + nlen > end or ntype in seen_types:
-            return False
-        seen_types.add(ntype)
-        raw = ev[q + 3 : q + 3 + nlen]
-        q += 3 + nlen
-        if ntype != 0:
-            return False
-        try:
-            host = raw.decode("ascii")
-        except UnicodeDecodeError:
-            return False
-        if len(host) > 253 or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in host):
-            return False
-        if host.startswith(".") or host.endswith(".") or ".." in host:
-            return False
-        if any(len(lbl) > 63 for lbl in host.split(".")):
-            return False
-        try:
-            ipaddress.ip_address(host.strip("[]"))
-            is_ip = True
-        except ValueError:
-            is_ip = False
-        if is_ip:
-            return False
-        has_host_name = True
-    return has_host_name
 
 
-def _ja4_observed_from_hs(hs: bytes, transport: str) -> str | None:
-    """严格长度校验的**裸** ClientHello → JA4（经 _pcap_wire 桥）。任一必填字段截断/畸形 → None，绝不猜。
-
-    与 :func:`_parse_hs_client_hello` 的宽松口径**故意分开**：那条喂 SNI/JA3 的存量行为一字节不动；
-    JA4 是交叉核验指纹，宁可没有、不可算错——扩展块必须恰好占满 handshake 尾部，
-    supported_versions/signature_algorithms/ALPN 的内部长度必须自洽，否则整条放弃。
-    """
-    try:
-        if len(hs) < 4 or hs[0] != 0x01:  # client_hello
-            return None
-        hs_len = int.from_bytes(hs[1:4], "big")
-        if len(hs) < 4 + hs_len:
-            return None  # handshake 未完整捕获 → 无 JA4
-        body = hs[4 : 4 + hs_len]
-        if len(body) < 2 + 32 + 1:
-            return None
-        legacy_version = struct.unpack("!H", body[:2])[0]
-        p = 2 + 32  # version + random
-        sid_len = body[p]
-        p += 1
-        if len(body) < p + sid_len + 2 + 1:  # sid + cipher_suites 长度 + compression 长度字节
-            return None
-        p += sid_len
-        cs_len = struct.unpack("!H", body[p : p + 2])[0]
-        p += 2
-        if cs_len < 2 or cs_len % 2 or len(body) < p + cs_len + 1:
-            return None
-        cipher_suites = tuple(_u16_list(body[p : p + cs_len]))
-        p += cs_len
-        comp_len = body[p]
-        p += 1
-        if comp_len < 1 or len(body) < p + comp_len:
-            return None
-        p += comp_len
-        extensions: list[int] = []
-        seen_exts: set[int] = set()
-        supported_versions: tuple[int, ...] = ()
-        signature_algorithms: tuple[int, ...] = ()
-        alpn_protocols: tuple[bytes, ...] = ()
-        if len(body) != p:  # 无扩展时 body 恰好用完；否则必须有完整扩展块
-            if len(body) < p + 2:
-                return None
-            ext_total = struct.unpack("!H", body[p : p + 2])[0]
-            p += 2
-            end = p + ext_total
-            if end != len(body):
-                return None  # 扩展总长必须恰好等于剩余字节：截断/错位/填充垃圾都不猜
-            while p < end:
-                if p + 4 > end:
-                    return None
-                et, el = struct.unpack("!HH", body[p : p + 4])
-                if p + 4 + el > end or et in seen_exts:
-                    return None
-                seen_exts.add(et)
-                ev = body[p + 4 : p + 4 + el]
-                p += 4 + el
-                extensions.append(et)
-                if et == 0x0000:  # SNI：坏载荷不得推断为 JA4 'd'
-                    if not _ja4_sni_valid(ev):
-                        return None
-                elif et == 0x002B:  # supported_versions（ClientHello 形态：1 字节列表长 + u16 对）
-                    if len(ev) < 3 or ev[0] % 2 or len(ev) != 1 + ev[0]:
-                        return None
-                    supported_versions = tuple(_u16_list(ev[1 : 1 + ev[0]]))
-                elif et == 0x000D:  # signature_algorithms（2 字节列表长 + ≥1 个 u16 对）
-                    if len(ev) < 4:
-                        return None
-                    sl = struct.unpack("!H", ev[:2])[0]
-                    if sl < 2 or sl % 2 or len(ev) != 2 + sl:
-                        return None
-                    signature_algorithms = tuple(_u16_list(ev[2 : 2 + sl]))
-                elif et == 0x0010:  # ALPN
-                    protos = _ja4_alpn_strict(ev)
-                    if protos is None:
-                        return None
-                    alpn_protocols = protos
-        return ja4_from_observed_client_hello({
-            "transport": transport,
-            "legacy_version": legacy_version,
-            "supported_versions": supported_versions,
-            "cipher_suites": cipher_suites,
-            "extensions": tuple(extensions),
-            "signature_algorithms": signature_algorithms,
-            "alpn_protocols": alpn_protocols,
-            "complete": True,  # 走到这里即本条 handshake 已完整捕获且长度自洽
-        })
-    except Exception as exc:  # noqa: BLE001 - 坏 ClientHello 不抛
-        logger.debug("[pcap] JA4 handshake parse unexpected error (%s)", type(exc).__name__)
-        return None
 
 
-def _ja4_from_tls_record(rec: bytes) -> str | None:
-    """完整 TLS record（起点对齐、可带后续 record 字节）→ TCP ClientHello 的 JA4；不完整/非 CH/畸形 → None。"""
-    try:
-        if len(rec) < 5 or rec[0] != 0x16:
-            return None
-        if rec[1] != 0x03 or rec[2] > 0x03:  # 仅接受合法 SSLv3/TLS1.0–1.2 record 头版本
-            return None
-        rec_len = struct.unpack("!H", rec[3:5])[0]
-        if rec_len < 1 or rec_len > 16384 or len(rec) < 5 + rec_len:
-            return None
-        return _ja4_observed_from_hs(rec[5 : 5 + rec_len], "tcp")
-    except Exception as exc:  # noqa: BLE001 - 坏 record 不抛
-        logger.debug("[pcap] JA4 TLS record parse unexpected error (%s)", type(exc).__name__)
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -1671,630 +906,35 @@ def _ja4_from_tls_record(rec: bytes) -> str | None:
 # **错** JA3（扩展区没读全就提前退出），凑齐才解析天然消除之。
 # ★不做（P1/授权动态分析）：通用双向流重组、HTTP 明文、跨多 record 的握手分片、ServerHello、QUIC。
 
-_MAX_HELLO_BUF = 5 + 16384       # 单 stitch 缓冲上限（TLS 明文 record 上限；buf+ooo 合并计费）
 _MAX_OOO_CHUNKS = 64             # 单 stitch 乱序段数上限（防碎段洪水撑 dict）
-_MAX_STITCH_PKTS = 256           # 单 stitch 喂段数上限（封死慢速滴灌占坑；MSS≥536 时最大 record ~31 段）
 _MAX_PENDING = 512               # 并发 stitch 上限（超出按插入序 FIFO 淘汰最老）
 _MAX_DONE = 4096                 # tombstone 上限（防百万连接 pcap 撑爆）
-_ANCHOR_MAX_PAYLOAD = 64 * 1024  # 锚窗：某方向累计载荷超此不再当锚（握手只在连接头部，挡长流密文伪锚）
 
 
-@dataclass
-class _HelloState:
-    """某方向 ClientHello 跨段重组的暂存态：自 first_seq 起的连续前缀 buf + 乱序段 ooo 补洞。"""
-
-    first_seq: int
-    buf: bytearray
-    needed: int | None = None  # 5 + rec_len；锚段不足 5 字节读不到时暂 None
-    ooo: dict[int, bytes] = field(default_factory=dict)  # 乱序段：相对偏移 → payload
-    ooo_bytes: int = 0
-    pkts: int = 0
 
 
-class _HelloReassembler:
-    """按方向四元组 (src_ip,sport,dst_ip,dport) 重组跨 TCP 段的 TLS ClientHello（每份 pcap 一个实例）。
-
-    唯一入口 :meth:`feed`：完整落在单段内的 CH 不进这里（调用方走快路径）；只有 record 不完整、或该方向
-    已在 stitch 时才进来。重叠段 **first-writer-wins**（取证口径：确定性优先；重传内容一致，构造性不一致
-    重叠只让本连接解析失败、不外溢）。任一上限超出 → 判死该状态、退回今天的单段行为，绝不抛、绝不 OOM。
-    """
-
-    def __init__(self) -> None:
-        self.pending: dict[tuple, _HelloState] = {}
-        self.done: dict[tuple, None] = {}
-        self.salvaged: list[tuple[tuple, str]] = []  # 判死/EOF 对截断缓冲 best-effort 捞出的 SNI
-
-    def reset(self, key: tuple) -> None:
-        """纯 SYN 见新连接 → 清该方向重组残留（四元组复用，旧 stitch/tombstone 必失效，复审 #1/#5）。"""
-        self.pending.pop(key, None)
-        self.done.pop(key, None)
-
-    def _kill(self, key: tuple) -> None:
-        """杀死某方向的 stitch 并落 tombstone（一方向只试一次；tombstone 有上限、满则 FIFO 丢最老）。"""
-        self.pending.pop(key, None)
-        self.done[key] = None
-        if len(self.done) > _MAX_DONE:
-            self.done.pop(next(iter(self.done)), None)
-
-    def _salvage(self, key: tuple, st: _HelloState) -> None:
-        """record 凑不齐（snaplen 截断/丢续段）前，对已缓冲字节 best-effort 捞 SNI（弃 JA3，避免算错）。"""
-        try:
-            sni, _ja3 = _parse_client_hello(bytes(st.buf))
-        except Exception:  # noqa: BLE001 - 捞 SNI 失败不影响主流程
-            sni = None
-        if sni:
-            self.salvaged.append((key, sni))
-
-    def _abandon(self, key: tuple, st: _HelloState) -> None:
-        """判死未完成的 stitch：先 best-effort 捞 SNI 再落 tombstone（超限/丢段路径用）。"""
-        self._salvage(key, st)
-        self._kill(key)
-
-    def drain(self) -> None:
-        """解析结束：对 pending 里所有未完成 stitch best-effort 捞 SNI（不再落 tombstone）。"""
-        for key, st in list(self.pending.items()):
-            self._salvage(key, st)
-        self.pending.clear()
-
-    def feed(
-        self, key: tuple, seq: int, app: bytes, flow_payload_bytes: int
-    ) -> tuple[str | None, str | None, str | None] | None:
-        """喂一个 TCP 段。返回 (sni, ja3, ja4)（record 凑齐并解析）或 None（还没齐/判死/非 CH）。绝不抛。"""
-        try:
-            if key in self.done:
-                return None  # tombstone 短路：防长流密文里的 0x16 反复重开
-            st = self.pending.get(key)
-            if st is None:
-                return self._anchor(key, seq, app, flow_payload_bytes)
-            return self._absorb(key, st, seq, app)
-        except Exception:  # noqa: BLE001 - 重组坏包不抛（外层已双保险，这里再兜一层）
-            logger.debug("[pcap] ClientHello 重组异常（弃该方向）", exc_info=True)
-            self._kill(key)
-            return None
-
-    def _anchor(
-        self, key: tuple, seq: int, app: bytes, flow_payload_bytes: int
-    ) -> tuple[str | None, str | None, str | None] | None:
-        """锚门：仅当本段是某方向首个 TLS client_hello record（且跨段放不下）才建 stitch。"""
-        if len(app) < 2 or app[0] != 0x16 or app[1] != 0x03:
-            return None
-        # 锚窗：握手只发生在连接头部；本段之前该方向累计载荷已超阈值 → 长流密文伪 0x16，不锚。
-        if flow_payload_bytes - len(app) > _ANCHOR_MAX_PAYLOAD:
-            return None
-        if len(app) >= 6 and app[5] != 0x01:  # 非 client_hello（ServerHello/证书等）从不缓冲
-            return None
-        needed: int | None = None
-        if len(app) >= 5:
-            rec_len = struct.unpack("!H", app[3:5])[0]
-            if rec_len > 16384:
-                return None
-            needed = 5 + rec_len
-        if len(self.pending) >= _MAX_PENDING:
-            old_key = next(iter(self.pending))  # FIFO 淘汰最老 stitch（淘汰前 best-effort 捞 SNI）
-            self._salvage(old_key, self.pending.pop(old_key))
-        st = _HelloState(first_seq=seq, buf=bytearray(app), needed=needed, pkts=1)
-        self.pending[key] = st
-        return self._try_complete(key, st)
-
-    def _absorb(
-        self, key: tuple, st: _HelloState, seq: int, app: bytes
-    ) -> tuple[str | None, str | None, str | None] | None:
-        """吸收续段/重传/乱序段。"""
-        st.pkts += 1
-        if st.pkts > _MAX_STITCH_PKTS:
-            self._abandon(key, st)
-            return None
-        rel = (seq - st.first_seq) & 0xFFFFFFFF  # mod 2^32 天然处理 seq 回绕
-        self._place(st, rel, app)
-        # 补洞：弹出所有起点已被 buf 覆盖/衔接的乱序段（≤ 而非 ==；重叠前缀由 _place 的 rel<blen 掐掉，
-        # 否则 repacketize 重传使 buf 一步越过某 ooo key 时该段永不 drain → 记账泄漏/永久洞，复审 #3）。
-        while st.ooo:
-            k = min(st.ooo)
-            if k > len(st.buf):
-                break
-            seg = st.ooo.pop(k)
-            st.ooo_bytes -= len(seg)
-            self._place(st, k, seg)
-        # 先试完成：本次 feed 已凑齐则切 record 解析，绝不因补洞后总账越限把已完整的 CH 误杀（复审 #4）。
-        r = self._try_complete(key, st)
-        if r is None and st.ooo_bytes + len(st.buf) > _MAX_HELLO_BUF:
-            self._abandon(key, st)
-        return r
-
-    def _place(self, st: _HelloState, rel: int, app: bytes) -> None:
-        """把一段按相对偏移放入缓冲：contiguous 追加 / 重叠掐前缀 / 超前存 ooo / 窗外丢弃。"""
-        blen = len(st.buf)
-        if rel == blen:
-            st.buf += app
-        elif rel < blen:  # 重传/重叠：first-writer-wins，掐掉已覆盖前缀
-            extra = app[blen - rel:]
-            if extra:
-                st.buf += extra
-        elif rel <= _MAX_HELLO_BUF and app:  # 乱序超前段：暂存补洞（空段不占坑，否则挡真数据，复审 #6）
-            if rel not in st.ooo and len(st.ooo) < _MAX_OOO_CHUNKS:
-                st.ooo[rel] = app
-                st.ooo_bytes += len(app)
-        # rel > _MAX_HELLO_BUF：垃圾/窗外/回绕旧段 → 丢弃
-
-    def _try_complete(
-        self, key: tuple, st: _HelloState
-    ) -> tuple[str | None, str | None, str | None] | None:
-        """buf 够长即读 needed、凑齐即切完整 record 喂 _parse_client_hello（一方向只试一次）。"""
-        if st.needed is None and len(st.buf) >= 5:
-            rec_len = struct.unpack("!H", bytes(st.buf[3:5]))[0]
-            if rec_len > 16384:
-                self._kill(key)
-                return None
-            st.needed = 5 + rec_len
-        if st.needed is not None and len(st.buf) >= st.needed:
-            rec = bytes(st.buf[: st.needed])
-            self._kill(key)  # 重协商/多 CH 不管：现实客户端 CH 是一个大 record 跨多段
-            sni, ja3 = _parse_client_hello(rec)
-            return sni, ja3, _ja4_from_tls_record(rec)  # rec 恰好是完整 record → JA4 严格重解析
-        return None
 
 
-_MAX_SERVER_HS_BUF = 65536  # 服务端 TLS 握手重组缓冲上限（ServerHello + TLS<=1.2 证书链 ≤ 64 KiB）
 
 
-@dataclass
-class _ServerHsState:
-    """服务端 TCP 方向握手重组态（支持单段合并及多段/多 record 分片，总留存缓冲上限 64 KiB）。"""
-
-    first_seq: int
-    buf: bytearray
-    buf_base: int = 0
-    ooo: dict[int, bytes] = field(default_factory=dict)
-    ooo_bytes: int = 0
-    pkts: int = 0
-    hs_buf: bytearray = field(default_factory=bytearray)
-    seen_hrr: bool = False
-    seen_ccs: bool = False
-    seen_server_hello: bool = False
-    is_tls13: bool = False
 
 
-class _ServerHandshakeReassembler:
-    """按方向四元组重组服务端 TLS ServerHello（JA4S）与 TLS <=1.2 明文 Certificate（JA4X）。
-
-    严格不解析 TLS 1.3 加密 0x17 记录，不伪造被动 JA4X；上限 64 KiB，绝不抛、绝不 OOM。
-    """
-
-    def __init__(self) -> None:
-        self.pending: dict[tuple, _ServerHsState] = {}
-        self.done: dict[tuple, None] = {}
-
-    def reset(self, key: tuple) -> None:
-        self.pending.pop(key, None)
-        self.done.pop(key, None)
-
-    def _kill(self, key: tuple) -> None:
-        self.pending.pop(key, None)
-        self.done[key] = None
-        if len(self.done) > _MAX_DONE:
-            self.done.pop(next(iter(self.done)), None)
-
-    def feed(
-        self, key: tuple, seq: int, app: bytes, flow_payload_bytes: int
-    ) -> tuple[set[str], set[str], set[str]] | None:
-        try:
-            if key in self.done or not app:
-                return None
-            st = self.pending.get(key)
-            if st is None:
-                if len(app) < 2 or app[0] != 0x16 or app[1] != 0x03:
-                    return None
-                if flow_payload_bytes - len(app) > _ANCHOR_MAX_PAYLOAD:
-                    return None
-                if len(app) >= 3 and app[2] > 0x03:
-                    return None
-                if len(app) >= 6 and app[5] != 0x02:  # 非 ServerHello 不锚
-                    return None
-                if len(self.pending) >= _MAX_PENDING:
-                    self.pending.pop(next(iter(self.pending)), None)
-                st = _ServerHsState(first_seq=seq, buf=bytearray(app), pkts=1)
-                self.pending[key] = st
-            else:
-                st.pkts += 1
-                if st.pkts > _MAX_STITCH_PKTS:
-                    self._kill(key)
-                    return None
-                rel = (seq - st.first_seq) & 0xFFFFFFFF
-                self._place(st, rel, app)
-                while st.ooo:
-                    k = min(st.ooo)
-                    if k > st.buf_base + len(st.buf):
-                        break
-                    seg = st.ooo.pop(k)
-                    st.ooo_bytes -= len(seg)
-                    self._place(st, k, seg)
-            if st.ooo_bytes + len(st.buf) + len(st.hs_buf) > _MAX_SERVER_HS_BUF:
-                self._kill(key)
-                return None
-            return self._scan(key, st)
-        except Exception:  # noqa: BLE001 - 坏服务端握手不抛
-            logger.debug("[pcap] ServerHello 重组异常（弃该方向）", exc_info=True)
-            self._kill(key)
-            return None
-
-    def _place(self, st: _ServerHsState, rel: int, app: bytes) -> None:
-        abs_end = st.buf_base + len(st.buf)
-        if rel == abs_end:
-            st.buf += app
-        elif rel < abs_end:
-            extra = app[abs_end - rel :]
-            if extra:
-                st.buf += extra
-        elif rel <= _MAX_SERVER_HS_BUF and app:
-            if rel not in st.ooo and len(st.ooo) < _MAX_OOO_CHUNKS:
-                st.ooo[rel] = app
-                st.ooo_bytes += len(app)
-
-    def _drain_handshake(
-        self, st: _ServerHsState, out_ja4s: set[str], out_ja4x: set[str], out_alpn: set[str]
-    ) -> bool:
-        """消费 st.hs_buf 中已完整的握手消息；返回 True 表示应停止并墓碑化该流。"""
-        while len(st.hs_buf) >= 4:
-            htype = st.hs_buf[0]
-            hlen = int.from_bytes(bytes(st.hs_buf[1:4]), "big")
-            if hlen > _MAX_SERVER_HS_BUF:
-                return True
-            if 4 + hlen > len(st.hs_buf):
-                break
-            msg = bytes(st.hs_buf[: 4 + hlen])
-            del st.hs_buf[: 4 + hlen]
-            if htype == 0x02:
-                parsed = parse_tls_server_hello(msg, "tcp")
-                if parsed is None:
-                    return True
-                if parsed.get("is_hrr") is True:
-                    if st.seen_hrr or st.seen_server_hello:
-                        return True
-                    st.seen_hrr = True
-                    continue
-                st.seen_server_hello = True
-                ja4s_val = parsed.get("ja4s")
-                if isinstance(ja4s_val, str) and ja4s_val:
-                    out_ja4s.add(ja4s_val)
-                alpn_val = parsed.get("alpn")
-                if isinstance(alpn_val, str) and alpn_val:
-                    out_alpn.add(alpn_val)
-                if parsed.get("selected_version") == 0x0304:
-                    # TLS 1.3：Certificate 密文位于 0x17 记录内，绝不宣称被动 JA4X。
-                    st.is_tls13 = True
-                    return True
-            elif htype == 0x0B:
-                if st.seen_server_hello and not st.is_tls13:
-                    leaf_der = extract_tls12_leaf_cert_der(msg)
-                    if leaf_der is not None:
-                        ja4x_val = ja4x_cert(leaf_der)
-                        if ja4x_val:
-                            out_ja4x.add(ja4x_val)
-                return True
-            elif htype == 0x0E:  # ServerHelloDone
-                return True
-        return False
-
-    def _scan(
-        self, key: tuple, st: _ServerHsState
-    ) -> tuple[set[str], set[str], set[str]] | None:
-        if st.buf_base == 0 and len(st.buf) >= 6 and st.buf[5] != 0x02:
-            self._kill(key)
-            return None
-        out_ja4s: set[str] = set()
-        out_ja4x: set[str] = set()
-        out_alpn: set[str] = set()
-        stop = False
-        while len(st.buf) >= 5:
-            ctype = st.buf[0]
-            maj, minor = st.buf[1], st.buf[2]
-            rlen = struct.unpack("!H", bytes(st.buf[3:5]))[0]
-            if maj != 0x03 or minor > 0x03 or rlen < 1 or rlen > 16384:
-                stop = True
-                break
-            if ctype == 0x14:
-                # RFC 8446 §5 兼容模式：仅允许在 HelloRetryRequest 之后、真实 ServerHello 之前跳过单条 1B CCS(0x01)。
-                if not (st.seen_hrr and not st.seen_server_hello and not st.seen_ccs and rlen == 1 and not st.hs_buf):
-                    stop = True
-                    break
-                if len(st.buf) < 6:
-                    break
-                if st.buf[5] != 0x01:
-                    stop = True
-                    break
-                del st.buf[:6]
-                st.buf_base += 6
-                st.seen_ccs = True
-                continue
-            if ctype != 0x16:
-                stop = True
-                break
-            if 5 + rlen > len(st.buf):
-                break
-            if (len(st.buf) - 5) + len(st.hs_buf) > _MAX_SERVER_HS_BUF:
-                stop = True
-                break
-            rec = bytes(st.buf[5 : 5 + rlen])
-            del st.buf[: 5 + rlen]
-            st.buf_base += 5 + rlen
-            st.hs_buf += rec
-            if len(st.buf) + len(st.hs_buf) > _MAX_SERVER_HS_BUF:
-                stop = True
-                break
-            if self._drain_handshake(st, out_ja4s, out_ja4x, out_alpn):
-                stop = True
-                break
-        if stop or st.ooo_bytes + len(st.buf) + len(st.hs_buf) > _MAX_SERVER_HS_BUF or st.buf_base > _MAX_SERVER_HS_BUF:
-            self._kill(key)
-        if out_ja4s or out_ja4x or out_alpn:
-            return out_ja4s, out_ja4x, out_alpn
-        return None
 
 
-#: 单个 TCP 段里最多取几条 DNS 消息。流水线查询会把多条塞进一段；封顶防构造出来的
-#: 「一段几万条」把解析拖死（与 _MAX_QUIC_CIDS 等上限同一条防线）。
-_MAX_TCP_DNS_PER_SEGMENT = 32
-_MAX_TCP_DNS_MSG_LEN = 65535  # RFC 1035 §4.2.2 16-bit 无符号报文最大长度（线长 2 + 65535 = 65537）
-_MAX_TCP_DNS_BUF = 65537 + 16384  # 单方向跨段重组留存缓冲硬帽（容许最大 64 KiB 报文 + 流水线尾段余量）
-_MAX_TCP_DNS_STITCH_PKTS = 128  # 容许 IPv4/IPv6 标准 MTU 下 64 KiB 报文跨 35~60 段及少量重传
-_MAX_TCP_DNS_MSGS_PER_FLOW = 256
 
 
-def _iter_tcp_dns_messages(app: bytes) -> list[bytes]:
-    """从单个 TCP 段字节流切出完整 DNS 报文（剥除 RFC 1035 2 字节长度前缀，保留兼容单段入口）。"""
-    out: list[bytes] = []
-    pos = 0
-    while pos + 2 <= len(app) and len(out) < _MAX_TCP_DNS_PER_SEGMENT:
-        size = struct.unpack("!H", app[pos:pos + 2])[0]
-        if size < 12 or pos + 2 + size > len(app):
-            break
-        out.append(app[pos + 2:pos + 2 + size])
-        pos += 2 + size
-    return out
 
 
-@dataclass
-class _TcpDnsState:
-    """TCP/53 单方向有界跨段 DNS 重组暂存态（支持 64 KiB 跨段拆分、流水线多报文、乱序与重打包重传）。"""
-
-    first_seq: int
-    buf: bytearray
-    buf_base: int = 0
-    ooo: dict[int, bytes] = field(default_factory=dict)
-    ooo_bytes: int = 0
-    pkts_since_msg: int = 0
-    msgs: int = 0
 
 
-class _TcpDnsReassembler:
-    """按方向四元组有界重组 TCP/53 DNS 报文（单报文上限 65535B，总留存缓冲有界，绝不抛、绝不半解截断报文）。"""
-
-    def __init__(self) -> None:
-        self.pending: dict[tuple, _TcpDnsState] = {}
-        self.done: dict[tuple, None] = {}
-        self.expected_isn: dict[tuple, int] = {}
-
-    def reset(self, key: tuple, *, next_seq: int | None = None) -> None:
-        self.pending.pop(key, None)
-        self.done.pop(key, None)
-        if next_seq is not None:
-            if len(self.expected_isn) >= _MAX_PENDING:
-                self.expected_isn.pop(next(iter(self.expected_isn)), None)
-            self.expected_isn[key] = next_seq
-        else:
-            self.expected_isn.pop(key, None)
-
-    def _kill(self, key: tuple) -> None:
-        self.pending.pop(key, None)
-        self.expected_isn.pop(key, None)
-        self.done[key] = None
-        if len(self.done) > _MAX_DONE:
-            self.done.pop(next(iter(self.done)), None)
-
-    def feed(self, key: tuple, seq: int, app: bytes) -> list[bytes]:
-        if key in self.done or not app:
-            return []
-        if len(app) > _MAX_TCP_DNS_BUF:
-            self._kill(key)
-            return []
-        try:
-            st = self.pending.get(key)
-            if st is None:
-                if len(self.pending) >= _MAX_PENDING:
-                    self.pending.pop(next(iter(self.pending)), None)
-                isn = self.expected_isn.pop(key, None)
-                anchor_seq = isn if isn is not None else seq
-                st = _TcpDnsState(first_seq=anchor_seq, buf=bytearray())
-                self.pending[key] = st
-            st.pkts_since_msg += 1
-            if st.pkts_since_msg > _MAX_TCP_DNS_STITCH_PKTS:
-                self._kill(key)
-                return []
-            self._place_from_seq(st, seq, app)
-            while st.ooo:
-                k = min(st.ooo)
-                if k > st.buf_base + len(st.buf):
-                    break
-                seg = st.ooo.pop(k)
-                st.ooo_bytes -= len(seg)
-                self._place_rel(st, k, seg)
-            out = self._drain(key, st)
-            if key in self.pending and st.ooo_bytes + len(st.buf) > _MAX_TCP_DNS_BUF:
-                self._kill(key)
-            return out
-        except Exception:  # noqa: BLE001
-            logger.debug("[pcap] TCP DNS 重组异常（弃该方向）", exc_info=True)
-            self._kill(key)
-            return []
-
-    def _place_from_seq(self, st: _TcpDnsState, seq: int, app: bytes) -> None:
-        head_seq = (st.first_seq + st.buf_base) & 0xFFFFFFFF
-        delta = (seq - head_seq) & 0xFFFFFFFF
-        if delta >= 0x80000000:
-            back = 0x100000000 - delta
-            if back >= len(app):
-                return
-            app = app[back:]
-            delta = 0
-        self._place_rel(st, st.buf_base + delta, app)
-
-    def _place_rel(self, st: _TcpDnsState, rel: int, app: bytes) -> None:
-        abs_end = st.buf_base + len(st.buf)
-        if rel == abs_end:
-            st.buf += app
-        elif rel < abs_end:
-            extra = app[abs_end - rel :]
-            if extra:
-                st.buf += extra
-        elif (rel - st.buf_base) <= _MAX_TCP_DNS_BUF and app:
-            prev = st.ooo.get(rel)
-            if prev is None:
-                if len(st.ooo) < _MAX_OOO_CHUNKS:
-                    st.ooo[rel] = app
-                    st.ooo_bytes += len(app)
-            elif len(app) > len(prev):
-                st.ooo[rel] = app
-                st.ooo_bytes += len(app) - len(prev)
-
-    def _drain(self, key: tuple, st: _TcpDnsState) -> list[bytes]:
-        out: list[bytes] = []
-        while len(st.buf) >= 2:
-            if st.msgs >= _MAX_TCP_DNS_MSGS_PER_FLOW:
-                self._kill(key)
-                break
-            size = struct.unpack("!H", bytes(st.buf[:2]))[0]
-            if size < 12 or size > _MAX_TCP_DNS_MSG_LEN:
-                self._kill(key)
-                break
-            if len(st.buf) < 2 + size:
-                break
-            out.append(bytes(st.buf[2 : 2 + size]))
-            del st.buf[: 2 + size]
-            st.buf_base += 2 + size
-            st.msgs += 1
-            st.pkts_since_msg = 0
-        if out and not st.buf and not st.ooo:
-            st.first_seq = (st.first_seq + st.buf_base) & 0xFFFFFFFF
-            st.buf_base = 0
-        return out
 
 
-def _parse_dns_qname(b: bytes) -> str | None:
-    if len(b) < 13:
-        return None
-    p = 12
-    labels: list[str] = []
-    while p < len(b):
-        ln = b[p]
-        if ln == 0:
-            break
-        if ln & 0xC0:  # 问题段里出现压缩指针（罕见）→ 放弃
-            return None
-        p += 1
-        labels.append(b[p : p + ln].decode("ascii", "replace"))
-        p += ln
-        if len(labels) > 127:
-            return None
-    return ".".join(labels) if labels else None
 
 
-def _read_name(msg: bytes, p: int) -> tuple[str, int]:
-    """读 DNS 域名（支持 0xC0 压缩指针）；返回 (name, 指针后的偏移)。坏则返回 ("", p)。"""
-    labels: list[str] = []
-    jumped = False
-    resume = p
-    steps = 0
-    while 0 <= p < len(msg):
-        ln = msg[p]
-        if ln == 0:
-            p += 1
-            break
-        if ln & 0xC0 == 0xC0:  # 压缩指针
-            if p + 1 >= len(msg):
-                return "", resume
-            ptr = ((ln & 0x3F) << 8) | msg[p + 1]
-            if not jumped:
-                resume = p + 2
-            jumped = True
-            p = ptr
-            steps += 1
-            if steps > 128:
-                return ".".join(labels), resume
-            continue
-        p += 1
-        labels.append(msg[p : p + ln].decode("ascii", "replace"))
-        p += ln
-        if len(labels) > 127:
-            break
-    return ".".join(labels), (resume if jumped else p)
 
 
-def _decode_rdata(rtype: int, rdata: bytes, msg: bytes, rdata_off: int) -> str:
-    """按 RR 类型解码 rdata → 可读值：A/AAAA=IP、CNAME/NS=域名、TXT=文本、其它=hex。绝不抛。"""
-    try:
-        if rtype == 1 and len(rdata) == 4:  # A
-            return socket.inet_ntoa(rdata)
-        if rtype == 28 and len(rdata) == 16:  # AAAA
-            return socket.inet_ntop(socket.AF_INET6, rdata)
-        if rtype in (5, 2, 12):  # CNAME / NS / PTR（可能含压缩指针，须在整包里读）
-            name, _ = _read_name(msg, rdata_off)
-            return name
-        if rtype == 16:  # TXT：一或多段 长度前缀字符串
-            out: list[str] = []
-            i = 0
-            while i < len(rdata):
-                ln = rdata[i]
-                i += 1
-                out.append(rdata[i : i + ln].decode("ascii", "replace"))
-                i += ln
-            return "".join(out)
-    except Exception:  # noqa: BLE001 - 单条 rdata 解码坏不抛
-        return rdata.hex()
-    return rdata.hex()
 
 
-def _parse_dns(b: bytes, ts: float = 0.0) -> DnsRecord | None:
-    """解析一条 DNS 报文（查询或应答）→ 结构化 DnsRecord（txid/qtype/rcode/answers）。绝不抛。
-
-    保留 QTYPE/RCODE 与每条 answer 的 type/value/TTL——本案 TXT 配置下发通道(ClientCore 经
-    DNS TXT 下发动态服务器 IP:端口)须能把 TXT 内容直接进报告，仅留 qname 会丢关键证据。
-    """
-    try:
-        if len(b) < 12:
-            return None
-        txid, flags, qd, an, _ns, _ar = struct.unpack("!HHHHHH", b[:12])
-        if qd < 1:
-            return None
-        rcode = flags & 0x000F
-        qname, p = _read_name(b, 12)
-        if p + 4 > len(b):
-            return None
-        qtype, _qclass = struct.unpack("!HH", b[p : p + 4])
-        p += 4
-        # 跳过其余问题段（通常 qd==1）。
-        for _ in range(qd - 1):
-            _n, p = _read_name(b, p)
-            p += 4
-            if p > len(b):
-                return DnsRecord(qname=qname, qtype=qtype, rcode=rcode, txid=txid, ts=ts)
-        answers: list[dict] = []
-        for _ in range(an):
-            if p >= len(b):
-                break
-            answer_name, p = _read_name(b, p)
-            if p + 10 > len(b):
-                break
-            rtype, _rclass, ttl, rdlen = struct.unpack("!HHIH", b[p : p + 10])
-            p += 10
-            rdata = b[p : p + rdlen]
-            value = _decode_rdata(rtype, rdata, b, p)
-            p += rdlen
-            # RR owner name 是还原 CNAME **边**所必需的。只留 value 只能得到一串目标名，
-            # 无法证明哪一个名字指向哪一个名字；旧消费方仍可忽略这个纯追加字段。
-            answers.append({"name": answer_name, "type": rtype, "value": value, "ttl": ttl})
-        return DnsRecord(qname=qname, qtype=qtype, rcode=rcode, txid=txid, answers=answers, ts=ts)
-    except Exception:  # noqa: BLE001 - 坏 DNS 报文不抛
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -2332,790 +972,38 @@ def _ip_public(ip: str) -> bool:
         return False
 
 
-_IP_WHERE = "向云厂商 / IDC 调该 IP 的主机租户实名 + 入站连接日志（native/自建协议接入节点，穿透真源站锚点）。"
-_DOMAIN_WHERE = "向注册商 / ICP 备案 / 云厂商调域名归属与租户实名。"
 
 
-def _classify_state(re: "RemoteEndpoint") -> str:
-    """据双向载荷 + 握手标志判连接态。双向载荷=established；仅 SYN 无应答无载荷=syn_only（待核）。"""
-    if re.out_bytes > 0 and re.in_bytes > 0:
-        return STATE_ESTABLISHED
-    if re.has_payload:
-        return STATE_UNKNOWN  # 单向有载荷：观测到数据但非双向（仍作线索，不降为待核）
-    if "rst" in re.flags:
-        return STATE_RESET
-    if "syn" in re.flags and "synack" not in re.flags:
-        return STATE_SYN_ONLY
-    return STATE_UNKNOWN
 
 
-def remote_endpoints(summary: PcapSummary) -> list[RemoteEndpoint]:
-    """把 flows 按**公网远端** (ip:port/proto) 跨多条 5 元组聚合成接入节点，并分级连接态。
-
-    本机↔远端两个方向（client→server / server→client）各自是一条 5 元组 Flow；此处按远端归并：
-    - 本机→远端方向贡献 ``out_bytes`` + 本机侧标志（syn/rst）+ 连接尝试次数（不同本机源端口）;
-    - 远端→本机方向贡献 ``in_bytes`` + 远端侧握手标志（synack）。
-    仅公网远端入选（私网/回环远端跳过）。绝不抛。
-    """
-    agg: dict[tuple[str, str, int], RemoteEndpoint] = {}
-    conn_src: dict[tuple[str, str, int], set[tuple[str, int]]] = {}
-    #: A2：key → {本机端口: [first_ts, last_ts]}——按本机临时端口聚合两方向 Flow 的时间区间。
-    conn_win: dict[tuple[str, str, int], dict[int, list[float]]] = {}
-
-    def _touch(key: tuple[str, str, int], ip: str, port: int, proto: str) -> RemoteEndpoint:
-        re = agg.get(key)
-        if re is None:
-            re = RemoteEndpoint(ip=ip, port=port, proto=proto)
-            agg[key] = re
-        return re
-
-    def _touch_win(key: tuple[str, str, int], local_port: int, first_ts: float, last_ts: float) -> None:
-        w = conn_win.setdefault(key, {}).get(local_port)
-        if w is None:
-            conn_win[key][local_port] = [first_ts, last_ts]
-            return
-        if first_ts and (w[0] == 0.0 or first_ts < w[0]):
-            w[0] = first_ts
-        if last_ts > w[1]:
-            w[1] = last_ts
-
-    for f in summary.flows:
-        dst_pub = _ip_public(f.dst_ip)
-        src_pub = _ip_public(f.src_ip)
-        if dst_pub and not src_pub:
-            remote_is_dst = True  # 本机(私)→远端(公)：出站
-        elif src_pub and not dst_pub:
-            remote_is_dst = False  # 远端(公)→本机(私)：入站
-        elif dst_pub and src_pub:
-            # 两端都公网（如移动网 IPv6 GUA 直连）——不丢弃：SYN 方向/端口启发式判哪端是远端。
-            if "syn" in f.flags and "synack" not in f.flags:
-                remote_is_dst = True  # 本机发起 SYN → dst 是远端
-            elif "synack" in f.flags:
-                remote_is_dst = False  # 见 SYN-ACK → src 是远端（服务端）
-            else:
-                remote_is_dst = f.dst_port <= f.src_port  # 端口小的一端更像服务端/远端
-        else:
-            continue  # 两端都私网：不产接入节点
-        if remote_is_dst:  # 本机→远端：出站
-            key = (f.proto, f.dst_ip, f.dst_port)
-            re = _touch(key, f.dst_ip, f.dst_port, f.proto)
-            re.out_bytes += f.payload_bytes
-            re.flags |= {x for x in f.flags if x in ("syn", "rst", "fin", "ack", "psh")}
-            re.sni |= f.sni
-            re.ja3 |= f.ja3
-            re.ja4 |= f.ja4
-            conn_src.setdefault(key, set()).add((f.src_ip, f.src_port))
-            _touch_win(key, f.src_port, f.first_ts, f.last_ts)  # 出站：本机端口 = src_port
-        else:  # 远端→本机：入站
-            key = (f.proto, f.src_ip, f.src_port)
-            re = _touch(key, f.src_ip, f.src_port, f.proto)
-            re.in_bytes += f.payload_bytes
-            if "synack" in f.flags:
-                re.flags.add("synack")
-            if "rst" in f.flags:
-                re.flags.add("rst")
-            re.sni |= f.sni
-            re.ja3 |= f.ja3
-            re.ja4 |= f.ja4
-            re.ja4s |= f.ja4s  # 服务端 JA4S 仅归属远端发出的流（绝不把本机服务端握手贴到远端客户端 IP）
-            re.ja4x |= f.ja4x  # 服务端 TLS<=1.2 明文证书 JA4X 仅归属远端发出的流
-            conn_src.setdefault(key, set()).add((f.dst_ip, f.dst_port))  # 入站方向也计本机端口(P1)
-            _touch_win(key, f.dst_port, f.first_ts, f.last_ts)  # 入站：本机端口 = dst_port
-        re.packets += f.packets
-        re.quic_versions |= f.quic_versions  # QUIC 版本聚合到远端（两方向共用）
-        re.alpn |= f.alpn  # ALPN 聚合到远端
-        if f.first_ts and (re.first_ts == 0.0 or f.first_ts < re.first_ts):
-            re.first_ts = f.first_ts
-        if f.last_ts > re.last_ts:
-            re.last_ts = f.last_ts
-
-    for key, re in agg.items():
-        re.connection_count = len(conn_src.get(key, set()))
-        re.connections = [
-            ConnObs(local_port=p, first_ts=w[0], last_ts=w[1])
-            for p, w in sorted(conn_win.get(key, {}).items())
-        ]
-        re.state = _classify_state(re)
-    # ★按 (ip, port, proto) 排序输出：dict 保插入序＝flow 序，同一组观测换个输入顺序
-    #   就产生报告 diff。聚合键本身是 (proto, ip, port)，这里显式重排——读报告的人按 IP
-    #   找端点，同 IP 的多端口要挨在一起，不能被 tcp/udp 分栏拆开（codex 复审 P2）。
-    return [
-        agg[key]
-        for key in sorted(agg, key=lambda key: (key[1], key[2], key[0]))
-    ]
 
 
-#: SNI→运营方这条推断成立的前提：该 TLS 服务跑在**约定端口**上。
-#: 只收公认的 TLS 端口——名单越长判据越弱，这里刻意保持窄。
-_STANDARD_TLS_PORTS: frozenset[int] = frozenset({
-    443,    # HTTPS / QUIC
-    8443,   # 备用 HTTPS
-    853,    # DNS-over-TLS
-    993, 995, 465, 587,  # IMAPS / POP3S / SMTPS / submission
-    636,    # LDAPS
-    989, 990,  # FTPS
-    5223,   # XMPP over TLS
-})
 
 
-def format_peer(ip: str, port: int, proto: str = "") -> str:
-    """把 ``(ip, port[, proto])`` 拼成**无歧义**的端点字面。
-
-    ★IPv6 必须加方括号（RFC 3986）：裸拼出来的 ``2001:db8::1:443/tcp`` 在字面上无法与
-      「末段是 443 的裸地址」区分，下游 ``infra._strip_port_suffix`` 剥不掉端口，于是
-      IPv6 的运行时 Lead 永远匹配不上裸 IPv6 Endpoint —— target 选择、closure 回写、
-      letters 归属链三处同时击穿（codex P1）。IPv4 保持原样，不动既有形态。
-    """
-    hostport = infra.format_hostport(ip, port)
-    return f"{hostport}/{proto}" if proto else hostport
 
 
-def sni_camouflage_carriers(summary: PcapSummary) -> dict[str, list[str]]:
-    """``{SNI 域名: [承载它的非标端点 ip:port/proto, ...]}``——只收**全部**承载端点都在非标端口的。
-
-    ★为什么按端口判、而不是维护一份"知名域名"白名单：实测样本在 30135/tcp 的自建协议连接上
-      打出网易云音乐、jsDelivr 镜像、有道、BootCDN 的 SNI。回灌把这些域名一并当业务线索，
-      于是生成的是一封指名网易/有道的调证函——把无关企业写成了嫌疑方，本项目最重的那类错误。
-      白名单挡不住：团伙下次换个域名就绕过去了。而**推断链**本身是可以判的——「ClientHello
-      里写着 X，所以这台机器归 X 的运营方」不能单凭 SNI 成立。非标端口是本规则沿用的
-      实战降档线索；标准端口同样不证明域名、承载 IP 与运营主体一致。
-
-    ★只在**全部**承载端点都非标时才算：只要该域名在某个标准端口上也出现过，就说明它确实作为
-      TLS 名称使用过，不因另有一条非标连接而按本启发式整体降级。实际承载 IP 仍独立保留，
-      该例外不代表名称真实性、DNS 对应关系或运营者身份已核验。
-
-    绝不抛；无 SNI / 无 flows → 空 dict。
-    """
-    carriers: dict[str, list[tuple[str, int, str]]] = {}
-    for re_ in remote_endpoints(summary):
-        for s in re_.sni:
-            name = str(s).strip().lower().rstrip(".")
-            if name:
-                carriers.setdefault(name, []).append((re_.ip, re_.port, re_.proto))
-    out: dict[str, list[str]] = {}
-    for name, eps in carriers.items():
-        if any(port in _STANDARD_TLS_PORTS for _ip, port, _proto in eps):
-            continue
-        out[name] = sorted(format_peer(ip, port, proto) for ip, port, proto in eps)
-    return out
 
 
-def _pcap_fp_provenance(
-    ja4: set[str], ja4s: set[str], ja4x: set[str]
-) -> dict[str, list[str]]:
-    prov: dict[str, list[str]] = {}
-    if ja4:
-        prov["passive_ja4"] = sorted(ja4)[:16]
-    if ja4s:
-        prov["passive_ja4s"] = sorted(ja4s)[:16]
-    if ja4x:
-        prov["passive_ja4x"] = sorted(ja4x)[:16]
-    return prov
 
 
-def _pcap_tls_enrichment(ja4s: set[str], ja4x: set[str]) -> dict[str, object]:
-    tls: dict[str, object] = {}
-    if ja4s:
-        ordered_s = sorted(ja4s)[:16]
-        tls["ja4s"] = ordered_s[0]
-        tls["ja4s_values"] = ordered_s
-    if ja4x:
-        ordered_x = sorted(ja4x)[:16]
-        tls["ja4x"] = ordered_x[0]
-        tls["ja4x_values"] = ordered_x
-    return tls
 
 
-def to_report_leads(
-    summary: PcapSummary,
-    app_attr: dict[str, dict] | None = None,
-    *,
-    fp_app_attr: dict[str, dict] | None = None,
-) -> list[Lead]:
-    """把 pcap summary 转成 report 的 Lead（公网接入节点 IP + SNI/DNS 域名，source=runtime-pcap）。"""
-    leads: list[Lead] = []
-    seen: set[tuple[str, str]] = set()
-    camouflage = sni_camouflage_carriers(summary)
-
-    for re in remote_endpoints(summary):
-        value = format_peer(re.ip, re.port, re.proto)
-        masked = sorted(s for s in re.sni if str(s).strip().lower().rstrip(".") in camouflage)
-        key = (LeadCategory.IP.value, value)
-        if key in seen:
-            continue
-        seen.add(key)
-        ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
-        ja4 = ("，JA4=" + "/".join(sorted(re.ja4))) if re.ja4 else ""
-        sni = ("，SNI=" + "/".join(sorted(re.sni))) if re.sni else ""
-        quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
-        if re.alpn:
-            quic += "，ALPN=" + "/".join(sorted(re.alpn))
-        if re.ip in _KNOWN_FANZHA:
-            # 反诈拦截节点即便有双向载荷（拦截页会回数据）也非业务接入/落地机——标『无需调证』，
-            # 不静默丢（仍留台账作拦截证据），但严禁当接入节点升"建议调证"、污染归因。
-            advice, confidence = infra.ADVICE_SKIP, Confidence.HIGH
-            notes = "反诈拦截节点（涉诈域名被拦后解析至此的拦截页）——非业务接入/落地机，排除，勿据此调证。"
-        elif re.has_payload:
-            advice, confidence = infra.ADVICE_INVESTIGATE, Confidence.HIGH
-            if re.state == STATE_ESTABLISHED:
-                notes = "带外 pcap 实测接入节点（双向载荷=已通信后端）；凭此 IP 调证穿透真源站。"
-            else:
-                notes = "带外 pcap 观测到应用层载荷（单向，未见回程）；作接入节点调证。"
-        else:
-            advice, confidence = infra.ADVICE_REVIEW, Confidence.MEDIUM
-            notes = (
-                "带外 pcap 仅见连接尝试（SYN-only / 无双向载荷 / RST），待核——"
-                "可能为 ClientCore 轮询/容灾池或背景噪音，勿当实测接入节点直接调证。"
-            )
-        if masked and advice != infra.ADVICE_SKIP:
-            # ★域名是戏服，这个 IP 才是实体。非标端口上借用知名域名做 SNI，是自建协议在混入
-            #   背景流量——它**加重**而非削弱本端点的可疑度，同时把调证方向钉死在本 IP:端口上：
-            #   被冒充的那家公司与本案无关，向它发函是把无关方写成嫌疑方。
-            notes += (
-                f"★该连接以 {'、'.join(masked)} 的名义握手，但端口非标准 TLS 端口——"
-                "SNI 系伪装、不代表运营方；调证对象是本 IP:端口（向其 IDC/云厂商调租户实名与访问日志），"
-                "**不是**被冒充域名的运营方。伪装本身是自建协议混流的加重信号。"
-            )
-        lead_source = _endpoint_source(re.proto, re.ip, re.port, app_attr)
-        lead_fp_denied = lead_source == _UNATTRIBUTED_SOURCE or (
-            fp_app_attr is not None
-            and runtime_evidence.is_denied(
-                runtime_evidence.verdict_for_endpoint(fp_app_attr, re.proto, re.ip, re.port)
-            )
-        )
-        leads.append(
-            Lead(
-                category=LeadCategory.IP,
-                value=value,
-                where_to_request=_IP_WHERE,
-                confidence=confidence,
-                advice=advice,
-                source_refs=[
-                    Evidence(
-                        # 归因判定不属于目标应用时降为 runtime-derived，见 _endpoint_source。
-                        source=lead_source,
-                        location="pcap",
-                        snippet=(
-                            f"->{value} state={re.state} out={re.out_bytes}B in={re.in_bytes}B "
-                            f"conns={re.connection_count} pkts={re.packets}{sni}{ja3}{ja4}{quic}"
-                        )[:200],
-                        observed_at=re.first_ts or None,  # 首包时间 → 观测时刻（0.0 视作未知留 None）
-                        provenance=(
-                            _pcap_fp_provenance(re.ja4, set(), set())
-                            if lead_fp_denied
-                            else _pcap_fp_provenance(re.ja4, re.ja4s, re.ja4x)
-                        ),
-                    )
-                ],
-                # 结构化回带，让 letters 能自己渲染警示——上面那段 notes 文案下游出口读不到。
-                sni_masquerade=masked if advice != infra.ADVICE_SKIP else [],
-                notes=notes,
-            )
-        )
-
-    domains: dict[str, str] = {}
-    domain_ts: dict[str, float] = {}  # SNI 域名 → 承载它的最早 flow 首包时间（DNS 域名无 per-query ts，留空）
-    for f in summary.flows:
-        for s in f.sni:
-            domains.setdefault(s, "TLS SNI")
-            if f.first_ts and (s not in domain_ts or f.first_ts < domain_ts[s]):
-                domain_ts[s] = f.first_ts
-    for q in summary.dns_queries:
-        domains.setdefault(q, "DNS 查询")
-
-    camouflage = sni_camouflage_carriers(summary)
-    sni_carriers = _sni_carriers(summary)
-    for dom, src in sorted(domains.items()):
-        key = (LeadCategory.DOMAIN.value, dom)
-        if key in seen:
-            continue
-        seen.add(key)
-        try:
-            advice, _reason = infra.classify_domain(dom)
-        except Exception:  # noqa: BLE001 - 分级失败给默认
-            advice = "建议调证"
-        notes = f"带外 pcap 捕获（{src}）。"
-        confidence = Confidence.HIGH
-        carriers = camouflage.get(dom)
-        base = advice or infra.ADVICE_INVESTIGATE
-        # SNI 只出现在非标准 TLS 端口上 → 它证明不了这台机器归谁运营，降档待核。
-        # ★只在判据链本判最高档时才记这笔抑制：base 本来就是最低档的（已知第三方基础设施）
-        #   压了也没有意义，撤销时也不会因此升档，记上去只是给账本添噪。
-        masq_note = (
-            f"⚠ 该域名仅作为 SNI 出现在非标准 TLS 端口（{'、'.join(carriers)}）上。"
-            "标准端口之外，ClientHello 里的 SNI 不构成「该域名运营方即此端点运营方」的证据——"
-            "自建协议用知名域名做 SNI 混入背景流量是常见手法。"
-            "★标的应是承载它的 IP:端口，不是该域名的运营方；如需以此域名为标的，先核实证书/Host 一致。"
-        ) if carriers and base == infra.ADVICE_INVESTIGATE else ""
-        lead = Lead(
-            category=LeadCategory.DOMAIN,
-            value=dom,
-            where_to_request=_DOMAIN_WHERE,
-            confidence=confidence,
-            advice=base,
-            base_advice=base,
-            source_refs=[
-                Evidence(
-                    # 承载该 SNI 的连接全被判非目标应用时降档，见 _aggregate_source。
-                    source=_aggregate_source(sni_carriers.get(dom), app_attr),
-                    location="pcap",
-                    snippet=f"{src}: {dom}",
-                    observed_at=domain_ts.get(dom),  # SNI 域名带首包时间，DNS 域名留 None
-                )
-            ],
-                # ★被冒用的域名，其 Lead 的标的**就是**被借用的那个名字——故填自身。
-                #   与 IP 侧填「本连接借用了谁」方向相反，但字段语义一致：这条线索上出现的
-                #   这些名字，其持有方与本次分析无关，不得作为文书的受文方。
-                #
-                #   为什么必须是结构化字段、而不是上面那段 notes：notes 在合并与出口两处都
-                #   丢失。实测（1.4.0）——该域名同时被 core.leads._domain_lead 产出一条
-                #   ``ADVICE_INVESTIGATE`` 的同键 Lead，合并时 notes 不搬运，于是报告里活下来
-                #   的是没有任何警示的那条，letters 照单套打出指向被冒用服务的文书。
-                #   merge_runtime_into_lead_dict 早已实现该字段的并集搬运，此前**只有 IP 侧
-                #   填了它**，域名侧一直空着，那套搬运逻辑完全落空。
-            sni_masquerade=[dom] if carriers else [],
-            notes=notes,
-        )
-        if masq_note:
-            apply_downgrade(lead, DOWNGRADE_SNI_MASQUERADE, masq_note)
-        leads.append(lead)
-    return leads
 
 
-def to_runtime_endpoints(
-    summary: PcapSummary,
-    *,
-    stats: dict[str, object] | None = None,
-    app_attr: dict[str, dict] | None = None,
-) -> list[Endpoint]:
-    """把 pcap summary 转成 runtime_report 的 ``Endpoint``（公网接入节点 IP + SNI/DNS 域名，
-    ``source=runtime-pcap``）——供 capture 把带外 pcap 的接入节点【自动并入】``runtime_report.endpoints``，
-    随后经 merge → asn 富化 → infra 归属分级（Google/云 IP 自动判为第三方基础设施并在报告里折叠）。
-
-    与 :func:`to_report_leads` 同源（同样只收 public dst IP + SNI/DNS 域名），但产 ``Endpoint`` 而非
-    ``Lead``；**此处不做噪音判定**——IP 侧交下游 asn/infra 分级，域名侧的 OS/GMS/连通性噪音由调用方
-    （capture）按 host 名单折叠。绝不抛（坏 summary 退化为空列表由调用方兜底）。
-    """
-    endpoints: list[Endpoint] = []
-    seen: set[str] = set()
-    dropped = 0
-    intercept_dropped: list[str] = []
-    remotes = remote_endpoints(summary)
-    # ★本函数按**裸 IP** 折叠（同 IP 的后续端口直接 continue），故来源标签必须按该 IP 的
-    #   全部端口聚合判定。若只看首个被迭代到的端口，同一 IP 的 :443 属目标、:9000 属他进程时，
-    #   结论会随 flow 顺序摇摆——443 先出现就是 runtime-pcap、9000 先出现就是 runtime-derived。
-    ip_carriers: dict[str, set[str]] = {}
-    ip_ja4: dict[str, set[str]] = {}
-    ip_ja4s: dict[str, set[str]] = {}
-    ip_ja4x: dict[str, set[str]] = {}
-    for re_ in remotes:
-        ip_carriers.setdefault(re_.ip, set()).add(f"{re_.proto}/{re_.ip}:{re_.port}")
-        if re_.ip not in _KNOWN_FANZHA and re_.has_payload:
-            if re_.ja4:
-                ip_ja4.setdefault(re_.ip, set()).update(re_.ja4)
-            # 显式否定（非目标 UID）承载连接的服务端指纹不得混入目标归属（runtime-pcap）provenance 与 enrichment["tls"]。
-            carrier_denied = runtime_evidence.is_denied(
-                runtime_evidence.verdict_for_endpoint(app_attr, re_.proto, re_.ip, re_.port)
-            )
-            if not carrier_denied:
-                if re_.ja4s:
-                    ip_ja4s.setdefault(re_.ip, set()).update(re_.ja4s)
-                if re_.ja4x:
-                    ip_ja4x.setdefault(re_.ip, set()).update(re_.ja4x)
-    for re in remotes:
-        # ★反诈拦截节点排除（Codex fengzhixin 案抓包交接 §6）：涉诈域名被拦后解析至此的拦截页，即便
-        #   有双向载荷也非业务接入/落地机，绝不升为 runtime 端点（会污染归因）；仍在 pcap 台账留证。
-        #
-        # ★这条排除必须**可见**：它是全仓降噪纪律里唯一直接判「无需调证」的通道，而名单命中与否
-        #   取决于一份人工维护的常量表。此前它与下面的「无载荷」共用一个计数、日志只提无载荷，
-        #   于是「有个端点被当拦截节点吞了」在报告里完全看不出来。名单若哪天收错（某 IP 改作
-        #   普通业务地址并被后端租用），静默丢弃会让人永远发现不了。
-        if re.ip in _KNOWN_FANZHA:
-            if re.ip not in intercept_dropped:
-                intercept_dropped.append(re.ip)
-            continue
-        # ★自动并入护栏：无载荷（SYN-only/reset/仅握手）节点不升为主报告"公网 IP 建议调证"——
-        # 下游 _ip_lead 对 pcap Endpoint 只按公私网给 advice、会绕过这里的态分级，故直接过滤；
-        # 它们仍在 pcap 台账（to_report_leads）与原始 floor.pcap 中作"待核"，不静默丢弃。
-        if not re.has_payload:
-            dropped += 1
-            continue
-        if re.ip in seen:
-            continue
-        seen.add(re.ip)
-        ip_ja4_set = ip_ja4.get(re.ip, set())
-        ip_ja4s_set = ip_ja4s.get(re.ip, set())
-        ip_ja4x_set = ip_ja4x.get(re.ip, set())
-        ip_ja4_sorted = sorted(ip_ja4_set)[:16]
-        ja3 = ("，JA3=" + "/".join(sorted(re.ja3))) if re.ja3 else ""
-        ja4 = ("，JA4=" + "/".join(ip_ja4_sorted)) if ip_ja4_sorted else ""
-        sni = ("，SNI=" + "/".join(sorted(re.sni))) if re.sni else ""
-        quic = ("，QUIC=" + "/".join(sorted(re.quic_versions))) if re.quic_versions else ""
-        if re.alpn:
-            quic += "，ALPN=" + "/".join(sorted(re.alpn))
-        tls_enr = _pcap_tls_enrichment(ip_ja4s_set, ip_ja4x_set)
-        endpoints.append(
-            Endpoint(
-                value=re.ip,
-                kind="ip",
-                evidences=[
-                    Evidence(
-                        # 端点按裸 IP 折叠，故按该 IP 的全部端口聚合判定，见 _aggregate_source。
-                        source=_aggregate_source(ip_carriers.get(re.ip), app_attr),
-                        location="pcap",
-                        snippet=(
-                            f"->{format_peer(re.ip, re.port, re.proto)} state={re.state} "
-                            f"out={re.out_bytes}B in={re.in_bytes}B pkts={re.packets}"
-                            f"{sni}{ja3}{ja4}{quic}"
-                        )[:200],
-                        observed_at=re.first_ts or None,
-                        provenance=_pcap_fp_provenance(ip_ja4_set, ip_ja4s_set, ip_ja4x_set),
-                    )
-                ],
-                enrichment={"tls": tls_enr} if tls_enr else {},
-            )
-        )
-    if dropped:
-        logger.info(
-            "[pcap] 自动并入过滤无载荷接入节点 %d 个（SYN-only/连接尝试，留 pcap 台账作待核，不升'建议调证'）",
-            dropped,
-        )
-    if intercept_dropped:
-        logger.info(
-            "[pcap] 自动并入排除已知反诈拦截节点 %d 个：%s（非业务接入/落地机，留 pcap 台账留证）",
-            len(intercept_dropped), "、".join(intercept_dropped),
-        )
-    if stats is not None:
-        # ★两类丢弃分开记：性质完全不同——「无载荷」是形态判据，「拦截节点」是名单判据。
-        #   合在一起数就等于把后者藏进前者里。
-        stats["no_payload_dropped"] = dropped
-        stats["intercept_excluded"] = list(intercept_dropped)
-    # SNI / DNS 域名端点（DNS 域名无 per-query ts，留 None）。
-    domain_ts: dict[str, float] = {}
-    domains: dict[str, str] = {}
-    for f in summary.flows:
-        for s in f.sni:
-            domains.setdefault(s, "TLS SNI")
-            if f.first_ts and (s not in domain_ts or f.first_ts < domain_ts[s]):
-                domain_ts[s] = f.first_ts
-    for q in summary.dns_queries:
-        domains.setdefault(q, "DNS 查询")
-    # ★伪装判定必须随端点一起走：域名端点并入主报告后，由 core.leads._domain_lead 重新产 Lead，
-    #   而那个生产者只看得到 Endpoint 自身——它不知道这个名字是从哪个端口的握手里抠出来的，
-    #   于是把被冒用的域名判成 ``ADVICE_INVESTIGATE``。实测（1.4.0）由此对两个知名服务各套打出
-    #   一份文书；同批未并入 endpoints 的两个伪装域名反而因走不到这条路径而幸免——决定安全与否
-    #   的竟是「有没有进 endpoints」这条与伪装判断毫不相干的分叉。
-    camouflage = sni_camouflage_carriers(summary)
-    sni_carriers = _sni_carriers(summary)
-    for dom, src in sorted(domains.items()):
-        if dom in seen:
-            continue
-        seen.add(dom)
-        ep = Endpoint(
-            value=dom,
-            kind="domain",
-            evidences=[
-                Evidence(
-                    # 与 to_report_leads 的域名 Lead 同一判据，见 _aggregate_source。
-                    source=_aggregate_source(sni_carriers.get(dom), app_attr),
-                    location="pcap",
-                    snippet=f"{src}: {dom}",
-                    observed_at=domain_ts.get(dom),
-                )
-            ],
-        )
-        carriers = camouflage.get(str(dom).strip().lower().rstrip("."))
-        if carriers:
-            ep.enrichment[SNI_MASQUERADE_KEY] = {"carriers": list(carriers)}
-        endpoints.append(ep)
-    return endpoints
 
 
-#: markdown 结构/行内语法字符：嵌不可信字段前逐字符反斜杠转义（含反引号，堵逃逸 inline-code 注入 HTML/链接）。
-#: 无正则实现——本模块把 `re` 用作 RemoteEndpoint 循环变量，不引入 re 模块避免撞名。
-_MD_SPECIAL_CHARS = frozenset("\\`*_{}[]()#+-.!|>&<~")
 
 
-def _md_escape(value: object) -> str:
-    """markdown 台账里嵌可能含不可信内容的字段（如 error 里的文件路径/解析异常串）前转义：折叠空白 +
-    反斜杠转义 markdown 结构/行内语法字符（含反引号），防被渲染成结构/链接或逃逸注入原始 HTML。"""
-    collapsed = " ".join(str(value).split())  # 折叠所有空白（含换行）为单空格，堵伪造新行/标题
-    return "".join("\\" + ch if ch in _MD_SPECIAL_CHARS else ch for ch in collapsed)
 
 
-def is_attribution_denied(lead: Lead) -> bool:
-    """该 lead 是否**经归因明确判定**不属于目标应用。
-
-    ★判据是"存在 ``runtime-derived`` 证据"，不是 ``not lead.is_runtime_contact``。
-      **在本函数当前的输入上两者等价**（实测：``to_report_leads`` 产的每条 lead 都带
-      runtime 证据，纯 DNS 域名同样带 ``runtime-pcap``，故 ``not is_runtime_contact``
-      不会把它算进来）。分开写是因为两者的**语义**不同，而语义差会在别处显形：
-      合并后的报告里，同一个值可能积累多次采集的证据、一次判是一次判否，
-      那时 ``is_runtime_contact`` 仍为真而本函数为真——谁对取决于问的是
-      "有没有被目标连过"还是"这次归因否掉了它"。
-
-    展示层（台账标注、CLI 计数）共用本函数，是为了让"两处必须同口径"这件事显式成立，
-    而不是靠两边各自写的表达式碰巧相等。
-    """
-    return any(ev.source == _UNATTRIBUTED_SOURCE for ev in lead.source_refs)
 
 
-def _attribution_mark(lead: Lead) -> str:
-    """台账行尾的归因标记。空串 = 本次没做归因，或归因认了它。
-
-    ★台账**不删行**：它是"这次抓包看见了什么"的全量留证，无载荷节点、被排除的拦截节点
-      都照列不误。归因判否的节点同样留着——但必须**标出来**，否则读台账的人会把整机流量
-      里别的应用的连接当成本样本的调证锚点。
-    """
-    if is_attribution_denied(lead):
-        return "  ⚠ **归因：不属目标应用**（整机抓包里的其他进程流量，不作本样本的调证锚点）"
-    return ""
 
 
-def build_ledger_md(summary: PcapSummary, app_attr: dict[str, dict] | None = None) -> str:
-    """把 pcap 线索聚成调证台账（markdown），按 IP 接入节点 / 域名 分组。
-
-    ``app_attr``：可选的 UID 归因表。给了就在行尾标出"不属目标应用"的节点——
-    此前本函数不接归因，于是同一条命令里 ``--into`` 的报告已把某节点降档，
-    ``--md`` 的台账却仍把它列在调证锚点下，两份产物结论相反。
-    """
-    leads = to_report_leads(summary, app_attr)
-    ips = [l for l in leads if l.category == LeadCategory.IP]
-    doms = [l for l in leads if l.category == LeadCategory.DOMAIN]
-    lines: list[str] = [
-        "# pcap 调证台账（带外抓包线索聚合）",
-        "",
-    ]
-    if summary.parse_status != "ok":
-        # error 可能含文件路径/解析异常串（潜在不可信）→ 转义后再嵌 markdown，别自己开注入面（同 probe-leads 的教训）。
-        lines += [
-            f"> ⚠ pcap 解析未成功（{_md_escape(summary.parse_status)}：{_md_escape(summary.error)}）——"
-            "空结果**不代表零流量**，请核对 pcap 文件完整性/格式后重抓。",
-            "",
-        ]
-    unattributed = sum(1 for l in ips + doms if _attribution_mark(l))
-    lines += [
-        f"接入节点 {len(ips)} 个、域名 {len(doms)} 个、DNS 查询 {len(summary.dns_queries)} 条。",
-        "解不开密文也能办案：下列接入节点 IP/SNI 即穿透真源站的调证锚点。",
-    ]
-    if app_attr is not None:
-        lines.append(
-            f"> UID 归因已做：其中 **{unattributed}** 条经归因判定**不属于目标应用**，"
-            "已在行尾标注——带外抓的是整机流量，那些是别的进程的连接，不作本样本的调证锚点。"
-            if unattributed else
-            "> UID 归因已做：未发现判定为「不属于目标应用」的节点。"
-        )
-    else:
-        lines.append(
-            "> ⚠ **本次未做 UID 归因**（没给 socket 快照）。带外抓的是整机流量，"
-            "下列节点里可能混有其他应用的连接——那是「未归因」，不是「已确认属本样本」。"
-        )
-    lines += [
-        "",
-        "## 接入节点（IP:port）",
-        "> 调证落点：" + _IP_WHERE,
-        "",
-    ]
-    for l in ips:
-        snippet = l.source_refs[0].snippet if l.source_refs else ""
-        lines.append(f"- `{l.value}`  {snippet}{_attribution_mark(l)}")
-    lines.append("")
-    lines.append("## 域名（TLS SNI / DNS）")
-    lines.append("> 调证落点：" + _DOMAIN_WHERE)
-    lines.append("")
-    for l in doms:
-        lines.append(f"- `{l.value}`  [{l.advice}]  {l.notes}{_attribution_mark(l)}")
-    lines.append("")
-    return "\n".join(lines)
 
 
-def _rd12_ledger_review(
-    summary: PcapSummary, remotes: list[RemoteEndpoint],
-    app_attr: dict[str, dict] | None,
-) -> dict[str, object]:
-    """Review this offline capture only; never reuse a historical UID verdict."""
-    from itertools import pairwise
-
-    from fxapk.network._rd12_cross_session import Flow as ReviewFlow
-    from fxapk.network._rd12_cross_session import review_window
-
-    refusal: dict[str, object] = {
-        "kind": "auxiliary_review",
-        "confidence_bp": None,
-        "review_candidate": False,
-        "closure_upgrade_allowed": False,
-        "uid_override_allowed": False,
-    }
-    if summary.parse_status != "ok":
-        return {**refusal, "status": summary.parse_status, "capture_complete": False}
-    if len(remotes) > 64 or len(summary.flows) > 128:
-        return {**refusal, "status": "budget_exceeded"}
-    # Do not cherry-pick an eligible prefix or infer a flow count for an incomplete window.
-    if len(remotes) not in {16, 64}:
-        return {**refusal, "status": "short_window" if len(remotes) < 16 else "unsupported_window",
-                "observed_peer_groups": len(remotes)}
-    if not isinstance(app_attr, dict):
-        return {**refusal, "status": "uid_unbound"}
-
-    directional = {(f.proto, f.src_ip, f.src_port, f.dst_ip, f.dst_port): f for f in summary.flows}
-    if len(directional) != len(summary.flows):
-        return {**refusal, "status": "ambiguous_flow"}
-    target_uid = None
-    capture_hour = None
-    rows: list[tuple[tuple[float, str, str, int], Flow, Flow]] = []
-    for remote in remotes:
-        carrier = f"{remote.proto}/{remote.ip}:{remote.port}"
-        receipt = app_attr.get(carrier)
-        if not isinstance(receipt, dict):
-            return {**refusal, "status": "uid_unbound"}
-        uid = receipt.get("uid")
-        matched = receipt.get("matched_by")
-        if (
-            type(uid) is not int or not 0 <= uid < (1 << 31)
-            or receipt.get("attribution") != "confirmed" or receipt.get("is_target_app") is not True
-            or type(matched) is not list or len(matched) > 8
-            or "local_port" not in matched or "time_window" not in matched
-            or (target_uid is not None and uid != target_uid)
-        ):
-            return {**refusal, "status": "uid_unbound"}
-        target_uid = uid
-        if remote.connection_count != 1 or len(remote.connections) != 1:
-            return {**refusal, "status": "ambiguous_flow"}
-        local_port = remote.connections[0].local_port
-        outbound = [
-            f for f in summary.flows if f.proto == remote.proto and f.dst_ip == remote.ip
-            and f.dst_port == remote.port and f.src_port == local_port
-        ]
-        if len(outbound) != 1:
-            return {**refusal, "status": "ambiguous_flow"}
-        flow = outbound[0]
-        reverse = directional.get((flow.proto, flow.dst_ip, flow.dst_port, flow.src_ip, flow.src_port))
-        if reverse is None:
-            return {**refusal, "status": "incomplete_flow"}
-        for direction in (flow, reverse):
-            start, end = direction.first_ts, direction.last_ts
-            if not (math.isfinite(start) and math.isfinite(end) and 0 < start <= end < (1 << 42)):
-                return {**refusal, "status": "time_unavailable"}
-            if capture_hour is None:
-                capture_hour = int(start // 3600)
-            if int(start // 3600) != capture_hour or int(end // 3600) != capture_hour:
-                return {**refusal, "status": "cross_hour_window"}
-            if len(direction.flow_shape_lengths) > 32:
-                return {**refusal, "status": "budget_exceeded"}
-            for ts, length in direction.flow_shape_lengths:
-                if (not math.isfinite(ts) or not start <= ts <= end
-                        or int(ts // 3600) != capture_hour
-                        or type(length) is not int or not 1 <= length <= 65535):
-                    return {**refusal, "status": "invalid_sample_span"}
-        first = min(flow.first_ts, reverse.first_ts)
-        rows.append(((first, remote.proto, remote.ip, remote.port), flow, reverse))
-
-    from fxapk.network._rd2_flow_protocol import classify_metadata
-
-    records: list[ReviewFlow] = []
-    attempts = 0
-    for key, out, back in sorted(rows, key=lambda row: row[0]):
-        ordered = sorted(
-            [(ts, 1, length) for ts, length in out.flow_shape_lengths[:32]]
-            + [(ts, -1, length) for ts, length in back.flow_shape_lengths[:32]]
-        )[:32]
-        samples = tuple((direction, length) for _, direction, length in ordered)
-        lengths = sorted(length for _, length in samples)
-        bp = None
-        # Keep the preexisting 16-evaluation ceiling; the other rows remain unassessed.
-        if (attempts < 16 and not out.sni and not back.sni
-                and not any(a[0] == b[0] and a[1] != b[1] for a, b in pairwise(ordered))
-                and len(samples) >= 6 and len({direction for direction, _ in samples}) == 2):
-            attempts += 1
-            candidate = classify_metadata(samples, out.proto)
-            confidence = candidate.get("confidence_lower_bound") if candidate else None
-            if isinstance(confidence, float) and math.isfinite(confidence) and 0 <= confidence <= 1:
-                bp = int(confidence * 10000)
-        # Session zero identifies this capture-local window only, never another file.
-        records.append(ReviewFlow(
-            0, int(key[0] * 1000), target_uid, "assessed" if bp is not None else "unassessed",
-            bp, out.payload_bytes, back.payload_bytes, lengths[len(lengths) // 2] if lengths else 0,
-        ))
-    return review_window(tuple(records), target_uid=target_uid)
 
 
-def to_ledger_dict(
-    summary: PcapSummary, app_attr: dict[str, dict] | None = None
-) -> dict[str, object]:
-    """台账的程序化形态。``app_attr`` 给了就带上归因状态。
-
-    ★``uid_attributed`` 是**顶层**字段，让消费者一眼分得清"没做归因"与"做了归因、都属目标"：
-      两种情形下逐条的 ``target_attributed`` 都可能不为 True，但含义相反。此前本函数
-      整个不接归因，消费者拿不到任何归因线索，只能把整机流量里的背景连接当案件线索。
-    """
-    leads = to_report_leads(summary, app_attr)
-    res = remote_endpoints(summary)
-    endpoints = [
-        {
-            "value": format_peer(re.ip, re.port, re.proto),
-            "ip": re.ip,
-            "port": re.port,
-            "proto": re.proto,
-            "state": re.state,  # established / syn_only / reset / unknown —— SYN-only 为连接尝试待核
-            "out_bytes": re.out_bytes,
-            "in_bytes": re.in_bytes,
-            "packets": re.packets,
-            "connection_count": re.connection_count,
-            "first_ts": re.first_ts or None,
-            "last_ts": re.last_ts or None,
-            "sni_identity_verified": False,
-            "sni": sorted(re.sni),
-            "no_sni": not re.sni,
-            "quic_versions": sorted(re.quic_versions),  # h3 归因（明文长包头元数据）
-            "alpn": sorted(re.alpn),  # ALPN 协商协议（QUIC Initial / ServerHello 解出）
-            "ja4": sorted(re.ja4),  # JA4 指纹（完整严格校验的 ClientHello 才有；无则为空列表）
-            "ja4s": sorted(re.ja4s),  # 服务端 JA4S 指纹（严格 ServerHello；无则为空列表）
-            "ja4x": sorted(re.ja4x),  # TLS <=1.2 明文叶证书 JA4X（TLS 1.3/QUIC 绝不伪造）
-            # 归因摘要（做了才有键，见 _attr_block：缺失≠否定）
-            **_attr_block(app_attr, re),
-        }
-        for re in res
-    ]
-    return {
-        # 解析状态先行：程序化消费者据此区分「解析/采集失败」与「真实零业务流量」（失败态空 endpoints 不当零流量）。
-        "flow_window_review": _rd12_ledger_review(summary, res, app_attr),
-        "parse_status": summary.parse_status,
-        "error": summary.error,
-        # 本次到底问没问过"这条流属不属于目标应用"。False 时下面所有 target_attributed 的缺失
-        # 都只表示**没问过**，消费者不得据此判"不属目标"。
-        "uid_attributed": app_attr is not None,
-        "endpoints": [
-            {
-                "value": l.value,
-                "advice": l.advice,
-                "snippet": (l.source_refs[0].snippet if l.source_refs else ""),
-                # runtime-pcap = 观测到接触；runtime-derived = 已归因、判定不属目标应用。
-                "source": (l.source_refs[0].source if l.source_refs else ""),
-                "runtime_contact": l.is_runtime_contact,
-            }
-            for l in leads
-            if l.category == LeadCategory.IP
-        ],
-        "remote_endpoints": endpoints,
-        # 按累计字节 / 连接尝试次数排序的 Top（供研判先看谁通信最多、谁被反复拨号）。
-        "top_bytes": sorted(
-            endpoints, key=lambda e: e["out_bytes"] + e["in_bytes"], reverse=True
-        )[:10],
-        "top_connections": sorted(endpoints, key=lambda e: e["connection_count"], reverse=True)[:10],
-        "domains": [{"value": l.value, "advice": l.advice} for l in leads if l.category == LeadCategory.DOMAIN],
-        "dns_queries": sorted(summary.dns_queries),
-        "dns_records": [
-            {
-                "qname": r.qname,
-                "qtype": r.qtype,
-                "rcode": r.rcode,
-                "txid": r.txid,
-                "observed_at": r.ts or None,
-                "answers": r.answers,
-            }
-            for r in summary.dns_records
-        ],
-    }
 
 
 def _attr_block(app_attr: dict[str, dict] | None, re_: "RemoteEndpoint") -> dict:
