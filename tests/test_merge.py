@@ -1210,11 +1210,13 @@ def test_merge_module_has_no_print_or_typer() -> None:
     避免误伤 docstring / 注释里对这些禁用项的说明性提及。
     """
     import ast
-    import inspect
+    from pathlib import Path
 
-    tree = ast.parse(inspect.getsource(merge))
+    # PB-2e 门面瘦身后，merge.py 的实现分布在同目录 _merge_*.py：一并扫描，防止门面变薄后成为空检查。
+    merge_path = Path(merge.__file__)
+    sources = [merge_path, *sorted(merge_path.parent.glob("_merge_*.py"))]
     called_names: set[str] = set()
-    for node in ast.walk(tree):
+    for node in (n for src in sources for n in ast.walk(ast.parse(src.read_text(encoding="utf-8")))):
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name):
