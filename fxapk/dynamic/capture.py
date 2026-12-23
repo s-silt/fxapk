@@ -36,11 +36,11 @@ import math
 import os
 import posixpath
 import re
-import shlex
-import shutil
+import shlex as shlex
+import shutil as shutil
 import stat
 import subprocess
-import tempfile
+import tempfile as tempfile
 import threading
 import socket
 import time
@@ -72,12 +72,100 @@ from fxapk.dynamic import (
     runtime_evidence,
     socket_attr,
 )
-from fxapk.dynamic.capture_plan import CaptureDecision, decide_capture
+from fxapk.dynamic.capture_plan import CaptureDecision, decide_capture as decide_capture
 from fxapk.dynamic._capture_procs import _path_is_ascii as _path_is_ascii
 from fxapk.dynamic._capture_quality import _build_capture_quality as _build_capture_quality_base
 from fxapk.report import json as report_json
 
 from fxapk.core.redact import redact_url
+from fxapk.dynamic._capture_proxy import (
+    _start_mitmdump as _start_mitmdump,
+    _proxy_settings_residue as _proxy_settings_residue,
+    _proxy_readback as _proxy_readback,
+    _ProxyWriteReceipt as _ProxyWriteReceipt,
+    _adb_set_proxy as _adb_set_proxy,
+    _adb_clear_proxy as _adb_clear_proxy,
+    _INACTIVE_PROXY_VALUES as _INACTIVE_PROXY_VALUES,
+    _proxy_inactive as _proxy_inactive,
+    _is_capture_proxy_value as _is_capture_proxy_value,
+    _is_capture_proxy as _is_capture_proxy,
+    _references_capture_proxy as _references_capture_proxy,
+    _restore_proxy as _restore_proxy,
+    _proxy_startup_notice as _proxy_startup_notice,
+    _device_cleanup_serial as _device_cleanup_serial,
+    _adb_reverse as _adb_reverse,
+    _reverse_destination as _reverse_destination,
+    _adb_remove_reverse as _adb_remove_reverse,
+)
+from fxapk.dynamic._capture_floor import (
+    _FloorPcap as _FloorPcap,
+    _NET_FIELDS as _NET_FIELDS,
+    _FLOOR_NETSTATE_NAME as _FLOOR_NETSTATE_NAME,
+    _snapshot_netstate as _snapshot_netstate,
+    _write_floor_netstate as _write_floor_netstate,
+    _find_device_tcpdump as _find_device_tcpdump,
+    _push_tcpdump as _push_tcpdump,
+    _start_floor_pcap as _start_floor_pcap,
+    _PCAP_MAGICS as _PCAP_MAGICS,
+    _floor_pcap_valid as _floor_pcap_valid,
+    _stop_floor_pcap as _stop_floor_pcap,
+)
+from fxapk.dynamic._capture_frida import (
+    FRIDA_UNPINNING_JS as FRIDA_UNPINNING_JS,
+    _start_frida_unpinning as _start_frida_unpinning,
+    CHANNELS as CHANNELS,
+    _BRIDGE_REQUEST as _BRIDGE_REQUEST,
+    _BRIDGE_RESPONSE as _BRIDGE_RESPONSE,
+    _BRIDGE_EVAL_ERROR as _BRIDGE_EVAL_ERROR,
+    _FRIDA_JAVA_BRIDGE_LOADER_JS as _FRIDA_JAVA_BRIDGE_LOADER_JS,
+    _bridge_source as _bridge_source,
+    _make_bridge_loader as _make_bridge_loader,
+    _SELECTABLE_HOOKS as _SELECTABLE_HOOKS,
+    _build_injection_source as _build_injection_source,
+    _frida_device_serial as _frida_device_serial,
+    _addressing_context as _addressing_context,
+    _start_frida_session as _start_frida_session,
+    _teardown_frida_session as _teardown_frida_session,
+    _kill_spawned_app as _kill_spawned_app,
+    _FRIDA_SERVER_REMOTE as _FRIDA_SERVER_REMOTE,
+    _device_frida_version as _device_frida_version,
+    _frida_device_reachable as _frida_device_reachable,
+    _check_frida_version_match as _check_frida_version_match,
+    _frida_bridge_status as _frida_bridge_status,
+    _extract_bridge_failures as _extract_bridge_failures,
+    _FRIDA_DEPENDENT_LAYERS as _FRIDA_DEPENDENT_LAYERS,
+    _frida_readiness_projection as _frida_readiness_projection,
+    _finalize_frida_readiness as _finalize_frida_readiness,
+    _frida_hook_status as _frida_hook_status,
+    _frida_session_alive as _frida_session_alive,
+)
+from fxapk.dynamic._capture_pull import (
+    _short_path_if_ascii as _short_path_if_ascii,
+    _ascii_staging_dir as _ascii_staging_dir,
+    _adb_pull_to as _adb_pull_to,
+    _SHARED_PREFS_DIR as _SHARED_PREFS_DIR,
+    _ANDROID_PER_USER_RANGE as _ANDROID_PER_USER_RANGE,
+    _app_data_roots as _app_data_roots,
+    _local_db_name as _local_db_name,
+    _pull_shared_prefs_credentials as _pull_shared_prefs_credentials,
+    _list_shared_prefs_files as _list_shared_prefs_files,
+    _read_shared_prefs_file as _read_shared_prefs_file,
+    _DATABASES_DIR as _DATABASES_DIR,
+    _EXPORTED_DB_TMP_PREFIX as _EXPORTED_DB_TMP_PREFIX,
+    _EXPORTED_DB_TMP_RE as _EXPORTED_DB_TMP_RE,
+    _PLAIN_DB_NAME_RE as _PLAIN_DB_NAME_RE,
+    _new_exported_db_tmp as _new_exported_db_tmp,
+    _cleanup_exported_db_tmp as _cleanup_exported_db_tmp,
+    _is_safe_plain_db_name as _is_safe_plain_db_name,
+    _validated_exported_plain_path as _validated_exported_plain_path,
+    _pull_exported_databases as _pull_exported_databases,
+    _adb_pull_db as _adb_pull_db,
+    _adb_db_size as _adb_db_size,
+    _is_plain_sqlite_event as _is_plain_sqlite_event,
+    _bind_plain_sqlite_events as _bind_plain_sqlite_events,
+    _pull_plain_sqlite_databases as _pull_plain_sqlite_databases,
+    _pull_exported_tmp_dir as _pull_exported_tmp_dir,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -150,69 +238,6 @@ _SOCKET_TIMELINE_NAME = "socket_timeline.jsonl"
 class _MitmStartupError(RuntimeError):
     """mitmdump 启动后立即退出（端口占用/证书目录不可写/参数不支持等）。"""
 
-# 内置通用 frida SSL unpinning 脚本：覆盖 OkHttp3 CertificatePinner、
-# javax.net.ssl.X509TrustManager（自定义 TrustManager 全放行）、TrustManagerImpl
-# （Android N+ 系统校验入口）。best-effort：单个 hook 失败不影响其它。
-FRIDA_UNPINNING_JS: str = r"""
-// fxapk 内置通用 SSL unpinning（best-effort，覆盖最常见的 pinning 路径）。
-if (typeof Java !== "undefined" && Java && Java.available) {
-Java.perform(function () {
-    // 1) 自定义 TrustManager：替换为全放行的 X509TrustManager。
-    try {
-        var X509TrustManager = Java.use('javax.net.ssl.X509TrustManager');
-        var SSLContext = Java.use('javax.net.ssl.SSLContext');
-        var TrustManager = Java.registerClass({
-            name: 'org.apkscan.TrustAllManager',
-            implements: [X509TrustManager],
-            methods: {
-                checkClientTrusted: function (chain, authType) {},
-                checkServerTrusted: function (chain, authType) {},
-                getAcceptedIssuers: function () { return []; }
-            }
-        });
-        var TrustManagers = [TrustManager.$new()];
-        var SSLContextInit = SSLContext.init.overload(
-            '[Ljavax.net.ssl.KeyManager;',
-            '[Ljavax.net.ssl.TrustManager;',
-            'java.security.SecureRandom'
-        );
-        SSLContextInit.implementation = function (km, tm, sr) {
-            SSLContextInit.call(this, km, TrustManagers, sr);
-        };
-        console.log('[apkscan] SSLContext TrustManager hooked');
-    } catch (e) {
-        console.log('[apkscan] SSLContext hook skip: ' + e);
-    }
-
-    // 2) OkHttp3 CertificatePinner.check：直接返回（放行）。
-    try {
-        var CertificatePinner = Java.use('okhttp3.CertificatePinner');
-        CertificatePinner.check.overload('java.lang.String', 'java.util.List')
-            .implementation = function (host, peerCertificates) {
-                console.log('[apkscan] OkHttp3 CertificatePinner.check bypass: ' + host);
-                return;
-            };
-        console.log('[apkscan] OkHttp3 CertificatePinner hooked');
-    } catch (e) {
-        console.log('[apkscan] OkHttp3 hook skip: ' + e);
-    }
-
-    // 3) Android N+ TrustManagerImpl.verifyChain：返回原始链（跳过 pin 校验）。
-    try {
-        var TrustManagerImpl = Java.use('com.android.org.conscrypt.TrustManagerImpl');
-        TrustManagerImpl.verifyChain.implementation = function (
-            untrustedChain, trustAnchorChain, host, clientAuth, ocspData, tlsSctData
-        ) {
-            console.log('[apkscan] TrustManagerImpl.verifyChain bypass: ' + host);
-            return untrustedChain;
-        };
-        console.log('[apkscan] TrustManagerImpl hooked');
-    } catch (e) {
-        console.log('[apkscan] TrustManagerImpl hook skip: ' + e);
-    }
-});
-}
-"""
 
 # ★#8 合法抓包模式（both=mitm+floor；floor-only/no-proxy=不设代理只带外抓；mitm-only=不起 floor）。
 _CAPTURE_MODES = frozenset(capabilities.CAPTURE_MODES)
@@ -1929,66 +1954,8 @@ def _cleanup_diag(out_path: Path) -> None:
         logger.debug("[capture] 清理 .diag 目录失败（忽略）", exc_info=True)
 
 
-def _start_mitmdump(flows_file: Path) -> subprocess.Popen[bytes]:
-    """启动 mitmdump 子进程（-w flows_file）。失败抛异常由上层 finally 兜底清理。
-
-    frozen 时经 tools.frida_invocation 自调用内置 mitmdump；源码时用 PATH。
-    """
-    inv = tools.frida_invocation("mitmdump")
-    if not inv:  # _detect_missing 已确认存在，此处防御
-        raise RuntimeError("mitmdump/mitmproxy 不可用")
-    args = [
-        *inv,
-        "-w",
-        str(flows_file),
-        "--listen-host",
-        _PROXY_HOST,
-        "--listen-port",
-        str(_PROXY_PORT),
-    ]
-    logger.info("[capture] 启动 mitmdump：%s", " ".join(args))
-    return _spawn_logged(args, flows_file.parent / ".diag" / "mitmdump.stderr.log")
 
 
-def _start_frida_unpinning(
-    package: str, out_path: Path, serial: str | None = None
-) -> subprocess.Popen[bytes] | None:
-    """写出内置 unpinning 脚本，frida 注入并 spawn 目标 app。
-
-    设备选择：serial 非空时用 ``-D <serial>`` 钉定那台（多设备/一机多 transport 下，
-    ``-U`` 会因有多个可达设备而 ambiguous）；serial=None 退回 ``-U``（向后兼容无设备
-    选择的旧路径/测试）。
-
-    frida 缺失/启动失败 → 记 warning 返回 None（不抛，抓包仍可在无 unpinning 下进行）。
-    frozen 时经 tools.frida_invocation 自调用内置 frida；源码时用 PATH。
-
-    注意：frida-tools ≥14 删除了 ``--no-pause``（不暂停已是默认，传它会
-    ``unrecognized arguments`` 让 frida 秒退、unpinning 永不注入）；故只对老版本(<14)
-    才补 ``--no-pause``，版本拿不到则按新版处理（不加）。
-    """
-    inv = tools.frida_invocation("frida")
-    if not inv:
-        logger.warning("[capture] frida 不可用，跳过 unpinning 注入")
-        return None
-
-    js_path = out_path / "unpinning.js"
-    try:
-        js_path.write_text(FRIDA_UNPINNING_JS, encoding="utf-8")
-    except Exception:
-        logger.exception("[capture] 写出 frida unpinning 脚本失败，跳过注入")
-        return None
-
-    device_flags = ["-D", serial] if serial else ["-U"]
-    args = [*inv, *device_flags, "-f", package, "-l", str(js_path), "-q"]
-    host_major = re.match(r"(\d+)\.", provision.host_frida_version())
-    if host_major is not None and int(host_major.group(1)) < 14:
-        args.append("--no-pause")  # 仅老版 frida-tools(<14) 需要；新版默认不暂停
-    logger.info("[capture] frida 注入 unpinning 并启动 app：%s", " ".join(args))
-    try:
-        return _spawn_logged(args, out_path / ".diag" / "frida.stderr.log")
-    except Exception:
-        logger.exception("[capture] 启动 frida 失败，跳过注入")
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -2000,635 +1967,38 @@ def _start_frida_unpinning(
 _FRIDA_USB_TIMEOUT = 10
 
 
-# 表驱动的运行时事件通道：(name, msg_type, normalize)。crypto 主通道单独走
-# make_message_handler（含 error 诊断），其余 7 路统一用 make_typed_handler 注册，避免 8 段
-# 近乎相同的 script.on 复制粘贴（改一处即全通道生效）。sink 由调用方按 name 顺序传入。
-CHANNELS: tuple[tuple[str, str, Any], ...] = (
-    ("jsbridge", cryptohook.JSBRIDGE_MSG_TYPE, cryptohook.normalize_jsbridge_event),
-    ("sensitive_api", cryptohook.SENSITIVE_API_MSG_TYPE, cryptohook.normalize_sensitive_api_event),
-    ("antidetect", cryptohook.ANTIDETECT_MSG_TYPE, cryptohook.normalize_antidetect_event),
-    ("credential", cryptohook.CREDENTIAL_MSG_TYPE, cryptohook.normalize_credential_event),
-    ("sqlcipher", cryptohook.SQLCIPHER_MSG_TYPE, cryptohook.normalize_sqlcipher_event),
-    # ★ 隐私护栏：normalize_clipboard_event 抽地址丢全文，sink 只留链上地址、绝不落剪贴板原文。
-    ("clipboard", cryptohook.CLIPBOARD_MSG_TYPE, cryptohook.normalize_clipboard_event),
-    # 无障碍远控：多数需引导式人工动态，launch-only 常为空——属预期。
-    ("remote_control", cryptohook.ACCESSIBILITY_MSG_TYPE, cryptohook.normalize_remote_control_event),
-)
-
-#: Frida 17 起 GumJS 不再内置 Java/ObjC bridge：脚本一引用 ``Java``，运行时就 send 一条
-#: ``frida:load-bridge`` 向宿主要源码，宿主回 ``frida:bridge-loaded``。frida-tools 的 REPL/CLI
-#: 自带这个应答器，Python API 没有——于是同一份脚本在 CLI 下能跑、用 ``create_script`` 就
-#: ``Java is not defined``。实测正是这条：CLI/REPL attach 成功而 Python runner 一个事件都收不到。
-_BRIDGE_REQUEST = "frida:load-bridge"
-_BRIDGE_RESPONSE = "frida:bridge-loaded"
-_BRIDGE_EVAL_ERROR = "fxapk_bridge_eval_error"
-
-#: ★注入端的另一半：Python ``create_script()`` 不会像 frida-tools REPL 那样自动安装语言桥的
-#: lazy global，于是脚本里的 ``Java`` 既不存在、也**永远不会发出** ``frida:load-bridge``。
-#: 只做宿主应答器是修了一半——实测表现为 bridge_status 恒 ``requested=[]``、
-#: 会话建立、进程存活、仍报 ``ReferenceError: 'Java' is not defined``，酷似样本反检测。
-#: 这段前导复刻 REPL 的公开协议：首次读取 ``Java`` 时向宿主索取源码，收到后由
-#: ``Script.evaluate`` 装成真正的全局值。**必须排在任何 ``Java.perform`` 之前。**
-_FRIDA_JAVA_BRIDGE_LOADER_JS = r"""
-(() => {
-  function defineBridge(name) {
-    if (typeof globalThis[name] !== "undefined") return;
-    let loaded = false;
-    let value;
-    function setMissing() {
-      value = undefined;
-      loaded = true;
-      Object.defineProperty(globalThis, name, {
-        value: undefined,
-        enumerable: true,
-        configurable: true,
-        writable: true
-      });
-      return undefined;
-    }
-    Object.defineProperty(globalThis, name, {
-      enumerable: true,
-      configurable: true,
-      get() {
-        if (loaded) return value;
-        loaded = true;
-        value = undefined;
-        let filename = "";
-        let source = "";
-        send({ type: "frida:load-bridge", name: name });
-        recv("frida:bridge-loaded", message => {
-          filename = (message && message.filename) ? String(message.filename) : (name.toLowerCase() + ".js");
-          source = (message && typeof message.source === "string") ? message.source : "";
-        }).wait();
-        if (!source) {
-          return setMissing();
-        }
-        try {
-          value = Script.evaluate(
-            "/frida/bridges/" + filename,
-            "(function () { " + [
-              source,
-              'Object.defineProperty(globalThis, ' + JSON.stringify(name) + ', { value: bridge, enumerable: true, configurable: true });',
-              "return bridge;"
-            ].join("\n") + " })();"
-          );
-          return value;
-        } catch (err) {
-          console.error("[capture] failed to evaluate Frida " + name + " bridge: " + err);
-          try {
-            send({ type: "fxapk_bridge_eval_error", bridge: name, error: String(err && err.message || err) });
-          } catch (_sendErr) {
-            console.error("[capture] failed to send bridge eval error: " + _sendErr);
-          }
-          return setMissing();
-        }
-      }
-    });
-  }
-  defineBridge("Java");
-})();
-"""
 
 
-def _bridge_source(name: str) -> tuple[str, str] | None:
-    """取 frida-tools 随包的 bridge 源码 ``(文件名, 源码)``；找不到 → None。绝不抛。
-
-    直接复用 frida-tools 的 ``bridges/*.js``：与 CLI/REPL 用的是同一份，版本随 frida-tools 走，
-    不在本仓库另存一份 237KB 的副本去承担版本漂移。
-    """
-    try:
-        import importlib.util
-        from pathlib import Path as _Path
-
-        spec = importlib.util.find_spec("frida_tools")
-        if spec is None or not spec.submodule_search_locations:
-            return None
-        root = _Path(next(iter(spec.submodule_search_locations)))
-        for cand in (root / "bridges").glob("*.js"):
-            if cand.stem.lower() == str(name).lower():
-                if not cand.is_file():
-                    continue
-                text = cand.read_text(encoding="utf-8")
-                if not text.strip():
-                    logger.warning("[capture] frida bridge 文件 %s 为空，视作缺失", cand.name)
-                    return None
-                return cand.name, text
-    except Exception:  # noqa: BLE001 — 取 bridge 失败不得阻断注入
-        logger.debug("[capture] 读取 frida bridge 源码失败", exc_info=True)
-    return None
 
 
-def _make_bridge_loader(script: Any, state: dict[str, Any]) -> Any:
-    """应答 GumJS 的 bridge 请求（Frida 17+）。把结果记进 ``state`` 供收尾如实呈现。
-
-    ★不静默失败：拿不到 bridge 就把原因记下来。否则表现是"会话建好了、hook 一个没装上、
-      事件全空"——正是本模块反复要避免的假成功。
-    """
-    def _handler(message: Any, _data: Any) -> None:
-        matched_name: str | None = None
-        responded = False
-        try:
-            if not isinstance(message, dict) or message.get("type") != "send":
-                return
-            payload = message.get("payload")
-            if not isinstance(payload, dict):
-                return
-            msg_type = payload.get("type")
-            if msg_type == _BRIDGE_EVAL_ERROR:
-                bridge_name = str(payload.get("bridge") or payload.get("name") or "")
-                err_text = str(payload.get("error") or "unknown evaluation error")[:1024]
-                if bridge_name:
-                    failed = state.get("failed")
-                    if not isinstance(failed, dict):
-                        failed = {}
-                        state["failed"] = failed
-                    failed[bridge_name] = err_text
-                    loaded = state.get("loaded")
-                    if isinstance(loaded, list):
-                        state["loaded"] = [
-                            item for item in loaded if str(item).lower() != bridge_name.lower()
-                        ]
-                    logger.warning(
-                        "[capture] 运行时 %s bridge 求值失败：%s——该语言桥 hook 将失效",
-                        bridge_name,
-                        err_text,
-                    )
-                return
-            if msg_type != _BRIDGE_REQUEST:
-                return
-            name = str(payload.get("name") or "")
-            matched_name = name
-            state.setdefault("requested", []).append(name)
-            found = _bridge_source(name)
-            if found is None:
-                state.setdefault("missing", []).append(name)
-                logger.warning(
-                    "[capture] 运行时索取 %s bridge 但本机取不到（frida-tools 未安装或版本不带该 bridge）"
-                    "——Java hook 将全部失效，事件会是空的",
-                    name,
-                )
-                script.post({"type": _BRIDGE_RESPONSE, "name": name, "source": ""})
-                responded = True
-                return
-            filename, source = found
-            script.post({"type": _BRIDGE_RESPONSE, "name": name, "filename": filename, "source": source})
-            responded = True
-            state.setdefault("loaded", []).append(name)
-            logger.info("[capture] 已向运行时提供 %s bridge（%s，Frida 17+ 不再内置）", name, filename)
-        except Exception:
-            logger.debug("[capture] bridge 应答异常（忽略）", exc_info=True)
-            if matched_name is not None and not responded:
-                if matched_name not in state.get("missing", []):
-                    state.setdefault("missing", []).append(matched_name)
-                try:
-                    script.post({"type": _BRIDGE_RESPONSE, "name": matched_name, "source": ""})
-                except Exception:
-                    logger.debug("[capture] bridge 异常兜底空应答失败（忽略）", exc_info=True)
-
-    return _handler
 
 
-_SELECTABLE_HOOKS = frozenset({
-    "crypto", "jsbridge", "sensitive_api", "okhttp", "sqlcipher", "clipboard", "accessibility", "config_body", "config_consumer",
-})
 
 
-def _build_injection_source(
-    *,
-    allow_behavior_modification: bool = False,
-    antidetect: str = "off",
-    selected_hooks: tuple[str, ...] | None = None,
-    enable_tls_unpinning: bool = True,
-) -> str:
-    """Use bundled observers only; sample strings are never executable script."""
-    hooks = {
-        "crypto": cryptohook.FRIDA_CRYPTO_HOOK_JS,
-        "jsbridge": cryptohook.FRIDA_JSBRIDGE_HOOK_JS,
-        "sensitive_api": cryptohook.FRIDA_SENSITIVE_API_HOOK_JS,
-        "okhttp": cryptohook.FRIDA_OKHTTP_HOOK_JS,
-        "sqlcipher": cryptohook.FRIDA_SQLCIPHER_HOOK_JS,
-        "clipboard": cryptohook.FRIDA_CLIPBOARD_HOOK_JS,
-        "accessibility": cryptohook.FRIDA_ACCESSIBILITY_HOOK_JS,
-        "config_body": cryptohook._load_frida_js("config_body_hook.js"),
-        "config_consumer": cryptohook._load_frida_js("config_consumer_hook.js"),
-    }
-    if selected_hooks is not None and (
-        not isinstance(selected_hooks, tuple) or not selected_hooks
-        or any(not isinstance(name, str) or name not in hooks for name in selected_hooks)
-    ):
-        raise ValueError("invalid requested hook profile")
-    selected = set(hooks) - {"config_body", "config_consumer"} if selected_hooks is None else set(selected_hooks)
-    if "config_consumer" in selected and "config_body" not in selected:
-        raise ValueError("config_consumer_requires_config_body")
-    parts: list[str] = []
-    if allow_behavior_modification is True and antidetect in ("native", "both"):
-        parts.append(cryptohook.FRIDA_NATIVE_ANTIDETECT_JS)
-    parts.extend([_FRIDA_JAVA_BRIDGE_LOADER_JS, probe_coverage.load_bootstrap()])
-    if enable_tls_unpinning:
-        parts.append(FRIDA_UNPINNING_JS)
-    for name in ("crypto", "jsbridge", "sensitive_api"):
-        if name in selected:
-            parts.append(hooks[name])
-    if allow_behavior_modification is True and antidetect in ("java", "both"):
-        parts.append(cryptohook.FRIDA_ANTIDETECT_JS)
-    for name in ("okhttp", "sqlcipher", "clipboard", "accessibility", "config_consumer", "config_body"):
-        if name in selected:
-            parts.append(hooks[name])
-    return "\n".join(parts)
 
 
-def _frida_device_serial(handle: Any) -> str | None:
-    if getattr(handle, "type", None) != "usb":
-        return None
-    device_id = getattr(handle, "id", None)
-    if isinstance(device_id, str) and 0 < len(device_id) <= 128 and re.fullmatch(r"[A-Za-z0-9._:-]+", device_id):
-        return device_id
-    return None
 
 
-def _addressing_context(context: dict[str, Any], serial: str | None, *, modified: bool) -> dict[str, Any]:
-    scope = {**context, "capture_ref": "observer:" + uuid.uuid4().hex,
-             "runtime_variant": "modified-runtime" if modified else "original-runtime",
-             "process_start": None, "target_attributed": False}
-    if serial and type(context.get("pid")) is int and context["pid"] > 0:
-        try:
-            from fxapk.dynamic.recovery import _identity
-
-            identity = _identity(serial, context["pid"], context["package"])
-            if str(identity["start_ticks"]).isdigit():
-                scope.update(process_start=str(identity["start_ticks"]), target_attributed=True)
-        except (OSError, ValueError, KeyError, IndexError):
-            logger.debug("addressing process identity unavailable", exc_info=True)
-    return scope
 
 
-def _start_frida_session(
-    package: str,
-    sink: list[dict[str, Any]],
-    jsbridge_sink: list[dict[str, Any]] | None = None,
-    api_sink: list[dict[str, Any]] | None = None,
-    antidetect_sink: list[dict[str, Any]] | None = None,
-    credential_sink: list[dict[str, Any]] | None = None,
-    sqlcipher_sink: list[dict[str, Any]] | None = None,
-    clipboard_sink: list[dict[str, Any]] | None = None,
-    remote_control_sink: list[dict[str, Any]] | None = None,
-    serial: str | None = None,
-    *,
-    allow_behavior_modification: bool = False,
-    antidetect: str = "off",
-    shim_state: dict[str, bool] | None = None,
-    probe_state: dict[str, Any] | None = None,
-    selected_hooks: tuple[str, ...] | None = None,
-    enable_tls_unpinning: bool = True,
-    config_body_sink: list[dict[str, Any]] | None = None,
-    config_body_directory: Path | None = None,
-    addressing_event_sink: list[Any] | None = None,
-) -> tuple[Any, Any]:
-    """用 frida-core（``import frida``）spawn 目标 app 并注入 unpinning + 运行时 hook 套件。
-
-    与 subprocess 路径（``_start_frida_unpinning``）的关键差异：frida-core 提供
-    ``send()``/``on_message`` 双向通道，能把活体 AES key/iv/明文（P0）+ JS-bridge 暴露面/
-    敏感 API 调用（P1）**结构化回传** Python，这是 subprocess 单向 console.log 做不到的。
-
-    Args:
-        package: 目标应用包名（spawn）。
-        sink: 收集 crypto 事件的共享列表（``make_message_handler`` 写入）。
-        jsbridge_sink: 收集 JS-bridge 事件（None 则不注册该通道）。
-        api_sink: 收集敏感 API 调用事件（None 则不注册该通道）。
-        serial: 目标设备 serial。非空时经 ``frida.get_device(serial)`` 钉定那台（多设备/
-                一机多 transport 下 ``get_usb_device`` 会因多个可达设备 ambiguous）；
-                None 退回 ``get_usb_device``（向后兼容无设备选择的旧路径/测试）。
-
-    Returns:
-        ``(session, script)``：成功 → 两者非 None（脚本已 load、app 已 resume）；
-        frida-core 不可用 / spawn / attach / load 任一失败 → ``(None, None)`` + warning，
-        由调用方回退 subprocess 路径。**绝不抛**：失败必清理已 spawn 的进程，避免回退路径
-        二次 spawn 冲突（同包名 already running）。
-    """
-    try:
-        import frida  # type: ignore[import-not-found]  # lazy：缺库时回退 subprocess
-    except Exception as exc:  # noqa: BLE001 — 缺 frida-core 不阻断，回退 subprocess
-        logger.warning(
-            "[capture] frida-core（import frida）不可用，回退 subprocess unpinning"
-            "（无运行时密钥回传）：%s",
-            exc,
-        )
-        return None, None
-
-    device_handle: Any = None
-    pid: Any = None
-    session: Any = None
-    try:
-        # ★在保护性 try 内构建注入脚本：万一某 JS 片段异常（非 str 等）也降级为 (None, None)，
-        #   守住本函数「绝不抛」契约（拼接异常不该穿透给调用方）。
-        source = _build_injection_source(
-            allow_behavior_modification=allow_behavior_modification,
-            antidetect=antidetect,
-            enable_tls_unpinning=enable_tls_unpinning,
-            **({"selected_hooks": selected_hooks} if selected_hooks is not None else {}),
-        )
-        script_sha256 = hashlib.sha256(source.encode("utf-8")).hexdigest()
-        if probe_state is not None:
-            probe_state["script_sha256"] = script_sha256
-            probe_state["script_sha256_source"] = "assembled_injection_source"
-        # serial 钉定那台（-D 等价）；None 退回 USB（向后兼容）。
-        if serial:
-            device_handle = frida.get_device(serial, timeout=_FRIDA_USB_TIMEOUT)
-        else:
-            device_handle = frida.get_usb_device(timeout=_FRIDA_USB_TIMEOUT)
-        pid = device_handle.spawn([package])
-        valid_spawned_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-        if probe_state is not None and valid_spawned_pid:
-            probe_state["observed_pid"] = pid
-            probe_state["observed_pid_source"] = "frida_spawn"
-        capture_context: dict[str, Any] = {
-            "script_sha256": script_sha256,
-            "package": package,
-            "pid": pid if valid_spawned_pid else None,
-            "uid": None,
-            "round": None,
-            "pass_tag": None,
-            "sample_sha256": None,
-        }
-        if probe_state is not None:
-            for name in ("round", "pass_tag", "sample_sha256"):
-                value = probe_state.get(name)
-                if probe_state.get(f"{name}_source") == "caller_declared" and (
-                    type(value) is int or isinstance(value, str) and len(value) <= 512
-                ):
-                    capture_context[name] = value
-        session = device_handle.attach(pid)
-        # 在会话上寄存 device 句柄，供 _frida_session_alive 用 enumerate_processes 复验 pid 存活。
-        try:
-            session._fxapk_device = device_handle  # type: ignore[attr-defined]
-        except Exception:
-            logger.debug("[capture] 无法在会话上寄存 device 句柄（忽略，liveness 退化为仅看 detached）", exc_info=True)
-        script = session.create_script(source)
-        if config_body_sink is not None and config_body_directory is not None:
-            from fxapk.dynamic.config_artifacts import ConfigBodyCollector
-
-            scope = _addressing_context(capture_context, serial or _frida_device_serial(device_handle),
-                                       modified=allow_behavior_modification is True and antidetect != "off")
-            collector = ConfigBodyCollector(config_body_directory, scope)
-
-            def _config_body_handler(message: Any, data: Any) -> None:
-                collector.on_message(message, data)
-                config_body_sink[:] = collector.records()
-
-            script.on("message", _config_body_handler)
-            if addressing_event_sink is not None:
-                from fxapk.dynamic.addressing_events import AddressingEventCollector
-
-                event_collector = AddressingEventCollector(config_body_directory, scope, sessions=addressing_event_sink)
-
-                def _addressing_event_handler(message: Any, data: Any) -> None:
-                    event_collector.on_message(message, data)
-
-                script.on("message", _addressing_event_handler)
-        # ★Frida 17+：Java bridge 不再内置，运行时会在 load 期间索取。应答器必须**先于
-        #   script.load() 注册**——请求就是 load 过程中发出来的，晚一步就赶不上。
-        bridge_state: dict[str, Any] = {}
-        script.on("message", _make_bridge_loader(script, bridge_state))
-        if probe_state is not None:
-            def _probe_status_handler(message: Any, _data: Any) -> None:
-                try:
-                    if isinstance(message, dict) and message.get("type") == "send":
-                        probe_coverage.record_status(probe_state, message.get("payload"))
-                except Exception:
-                    logger.debug("[capture] probe coverage message failed", exc_info=True)
-
-            script.on("message", _probe_status_handler)
-        try:
-            session._fxapk_bridge_state = bridge_state  # type: ignore[attr-defined]
-        except Exception:
-            logger.debug("[capture] 无法在会话寄存 bridge 状态（忽略）", exc_info=True)
-        # crypto 主通道（含 error 诊断）单独走 make_message_handler。
-        script.on(
-            "message",
-            cryptohook.make_message_handler(sink, capture_context=capture_context),
-        )
-        # 其余 7 路运行时事件通道表驱动注册（sink 顺序与 CHANNELS 严格对齐；None 则跳过该通道）。
-        channel_sinks = (
-            jsbridge_sink,
-            api_sink,
-            antidetect_sink,
-            credential_sink,
-            sqlcipher_sink,
-            clipboard_sink,
-            remote_control_sink,
-        )
-        for (name, msg_type, normalize), chan_sink in zip(CHANNELS, channel_sinks):
-            if chan_sink is None:
-                continue
-            script.on(
-                "message",
-                cryptohook.make_typed_handler(
-                    chan_sink,
-                    msg_type,
-                    normalize,
-                    capture_context=capture_context,
-                ),
-            )
-        script.load()
-        # ★P0-a：shim 一旦 load 进目标进程，样本行为即可能被改写、流量即可能被诱导。此处**立刻**把
-        #   事实写进调用方持有的 shim_state（而不是靠返回值）——resume 之后到 return 之间的任何异常都会
-        #   让本函数返回 (None, None)，若 sticky 只在调用方按返回值置位，那段已被诱导的流量就会被标成
-        #   original-runtime（假 original，放行诱导证据升"实连已观测"/complete）。
-        if shim_state is not None and allow_behavior_modification is True and antidetect != "off":
-            shim_state["injected"] = True
-        device_handle.resume(pid)
-        logger.info("[capture] frida-core spawn+attach 成功：pid=%s package=%s", pid, package)
-        return session, script
-    except Exception as exc:  # noqa: BLE001 — frida-core 任一环节失败 → 回退 subprocess
-        logger.warning(
-            "[capture] frida-core 注入失败，回退 subprocess unpinning：%s%s",
-            exc,
-            device.frida_spawn_hint(str(exc)),
-        )
-        # 清理已 spawn 的进程/会话，避免 subprocess 回退 `-f` 二次 spawn 冲突。
-        if session is not None:
-            try:
-                session.detach()
-            except Exception:
-                logger.debug("[capture] 清理 frida-core 会话失败（忽略）", exc_info=True)
-        if pid is not None and device_handle is not None:
-            try:
-                device_handle.kill(pid)
-            except Exception:
-                logger.debug("[capture] 清理 frida-core spawned 进程失败（忽略）", exc_info=True)
-        return None, None
 
 
-def _teardown_frida_session(
-    session: Any, script: Any, serial: str | None = None
-) -> None:
-    """best-effort 收尾 frida-core 会话：unload → detach → kill 目标设备 spawned 进程。
-
-    优先复用会话寄存的 ``_fxapk_device`` 句柄；缺失时仅在提供 ``serial`` 时按目标
-    ``serial`` 解析设备，避免多设备环境下误触其他 USB 设备。异常记日志不抛。
-    """
-    pid = getattr(session, "pid", None) if session is not None else None
-    device_handle = getattr(session, "_fxapk_device", None) if session is not None else None
-    if script is not None:
-        try:
-            script.unload()
-        except Exception:
-            logger.debug("[capture] frida-core script.unload 失败（忽略）", exc_info=True)
-    if session is not None:
-        try:
-            session.detach()
-        except Exception:
-            logger.debug("[capture] frida-core session.detach 失败（忽略）", exc_info=True)
-    # 仅当拿到真实正整数 pid 才 kill（测试替身的 object() 会话无 pid → 跳过，不触真 frida）。
-    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
-        if device_handle is not None:
-            try:
-                device_handle.kill(pid)
-                logger.debug("[capture] 收尾已通过会话设备句柄 kill spawned app：pid=%s", pid)
-            except Exception:
-                logger.debug(
-                    "[capture] 收尾经会话设备句柄 kill spawned app 失败（忽略）：pid=%s",
-                    pid,
-                    exc_info=True,
-                )
-        elif serial:
-            _kill_spawned_app(pid, serial)
-        else:
-            _kill_spawned_app(pid)
 
 
-def _kill_spawned_app(pid: int, serial: str | None = None) -> None:
-    """best-effort kill 指定 ``serial`` 设备上 frida spawn 的目标进程。绝不抛。"""
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return
-    if not serial:
-        logger.debug("[capture] 收尾缺少目标设备 serial，跳过 kill spawned app：pid=%s", pid)
-        return
-    try:
-        import frida  # type: ignore[import-not-found]
 
-        frida.get_device(serial, timeout=_FRIDA_USB_TIMEOUT).kill(pid)
-        logger.debug("[capture] 收尾已 kill spawned app：serial=%s pid=%s", serial, pid)
-    except Exception:
-        logger.debug(
-            "[capture] 收尾 kill spawned app 失败（忽略）：serial=%s pid=%s",
-            serial,
-            pid,
-            exc_info=True,
-        )
+
 
 
 # ---------------------------------------------------------------------------
 # frida 主机/设备版本一致性校验（best-effort，不阻断）
 # ---------------------------------------------------------------------------
 
-# frida-server 在设备上的常驻路径（与 provision 部署口径一致）。
-_FRIDA_SERVER_REMOTE = "/data/local/tmp/frida-server"
 
 
-def _device_frida_version(serial: str | None = None) -> str:
-    """best-effort 取设备端 frida-server 版本。
-
-    尝试 ``adb shell <frida-server> --version`` 解析 semver；缺 adb / 设备拿不到
-    （非常见，frida-server 路径不定 / 无 root / 不支持 --version）→ ''（不抛）。
-    设计为"拿不到只校在跑、不阻断"，故空串由调用方按"无法比对"处理。
-    """
-    exe = tools.adb_path()
-    if not exe:
-        logger.debug("[capture] adb 不可用，无法取设备 frida-server 版本")
-        return ""
-    args = [exe]
-    if serial:
-        args += ["-s", serial]
-    args += ["shell", _FRIDA_SERVER_REMOTE, "--version"]
-    try:
-        proc = subprocess.run(
-            args,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=device._DEFAULT_TIMEOUT,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning("[capture] 取设备 frida-server 版本超时")
-        return ""
-    except Exception:
-        logger.exception("[capture] 取设备 frida-server 版本异常")
-        return ""
-
-    text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    match = re.search(r"(\d+\.\d+\.\d+)", text)
-    if match is None:
-        logger.debug("[capture] 无法从设备解析 frida-server 版本：%r", text.strip())
-        return ""
-    return match.group(1)
 
 
-def _frida_device_reachable(serial: str | None = None) -> bool | None:
-    """用 frida-core（``import frida``）连设备并 ``enumerate_processes()`` 实测验收 frida 是否真可用。
-
-    Returns: ``True``=可枚举进程（frida 就绪）/ ``False``=连上设备但枚举失败（frida-server 未起/
-    版本不配）/ ``None``=frida-core 不可用或连不上设备（无法判定）。best-effort、绝不抛。
-    """
-    try:
-        import frida  # type: ignore[import-not-found]  # lazy：缺库时无法验收
-    except Exception:
-        return None
-    try:
-        dev = (
-            frida.get_device(serial, timeout=_FRIDA_USB_TIMEOUT)
-            if serial
-            else frida.get_usb_device(timeout=_FRIDA_USB_TIMEOUT)
-        )
-    except Exception:
-        logger.debug("[capture] frida 连设备失败，无法枚举验收", exc_info=True)
-        return None
-    try:
-        dev.enumerate_processes()
-        return True
-    except Exception:
-        logger.debug("[capture] frida enumerate_processes 失败（frida-server 未起/版本不配）", exc_info=True)
-        return False
 
 
-def _check_frida_version_match(serial: str | None = None) -> tuple[bool, str]:
-    """校验主机 frida 与设备 frida-server 版本是否一致（best-effort，不阻断注入）。
-
-    Returns:
-        (ok, msg)。一致 → (True, '')；明确不一致 → (False, 警告文案)。
-        ★P1(#6)：任一版本取不到时不再静默按通过（PATH 混用/frida-server 未起会掩盖真不配），
-        改用 ``_frida_device_reachable`` 实测 ``enumerate_processes`` 验收：可枚举→静默通过；
-        连上但枚举失败→(False, 警告)；无法验收(缺 frida-core/连不上)→不阻断但只 debug。
-    """
-    host_ver = provision.host_frida_version()
-    dev_ver = _device_frida_version(serial)
-    # 任一取不到 → 版本不可比对：用 frida 实测枚举验收，而非静默通过。
-    if not host_ver or not dev_ver:
-        reachable = _frida_device_reachable(serial)
-        if reachable is False:
-            msg = (
-                "frida 版本无法比对，且设备进程枚举验收失败"
-                "（frida-server 可能未起或与主机版本不配），注入可能失败"
-            )
-            logger.warning("[capture] %s", msg)
-            return False, msg
-        logger.debug(
-            "[capture] frida 版本无法比对（主机=%r 设备=%r），枚举验收=%r，不阻断",
-            host_ver,
-            dev_ver,
-            reachable,
-        )
-        return True, ""
-    if host_ver != dev_ver:
-        msg = (
-            f"主机 frida {host_ver} 与设备 frida-server {dev_ver} 版本不一致，"
-            "注入可能失败"
-        )
-        logger.warning("[capture] %s", msg)
-        return False, msg
-    return True, ""
 
 
 # ---------------------------------------------------------------------------
@@ -2636,104 +2006,14 @@ def _check_frida_version_match(serial: str | None = None) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def _proxy_settings_residue(serial: str | None = None) -> tuple[bool, dict[str, str]]:
-    """读回**整组**全局代理键。返回 ``(读取是否全部成功, 仍有值的键→值)``。
-
-    ★只读 ``http_proxy`` 会漏：清它之后 ConnectivityService 仍按
-    ``global_http_proxy_host``/``global_http_proxy_port`` 走回环代理。
-
-    ★``read_ok`` 必须单独回报：``_adb_capture`` 用 ``None`` 表示超时/非零退出，
-    把它和真正的 ``null`` 一起压成"没值"，会让"命令根本没跑成"伪装成"设备很干净"——
-    清理后的验证一旦这样误判，就会在设备仍挂着代理时报告清理成功。
-    """
-    residue: dict[str, str] = {}
-    read_ok = True
-    for key in _PROXY_SETTING_KEYS:
-        out = _adb_capture(["shell", "settings", "get", "global", key], serial)
-        if not out:
-            read_ok = False  # 读不到 ≠ 没设置
-            continue
-        value = out.rstrip("\r\n")
-        if "\n" in value or "\r" in value:
-            read_ok = False
-        elif value != "null":
-            residue[key] = value
-    return read_ok, residue
 
 
-def _proxy_readback(serial: str | None = None) -> str:
-    """读回设备全局 HTTP 代理值（``settings get global http_proxy``，去空白）；取不到/未设返回空串。"""
-    out = _adb_capture(["shell", "settings", "get", "global", "http_proxy"], serial)
-    val = (out or "").strip()
-    return "" if val in ("", "null") else val
 
 
-@dataclass
-class _ProxyWriteReceipt:
-    acknowledged: bool = False
 
 
-def _adb_set_proxy(serial: str | None = None, *, receipt: _ProxyWriteReceipt | None = None) -> bool:
-    """Return immediate readback separately from the device's write acknowledgement."""
-    target = f"{_PROXY_HOST}:{_PROXY_PORT}"
-    acknowledged = _adb(["shell", "settings", "put", "global", "http_proxy", target], serial)
-    if receipt is not None:
-        receipt.acknowledged = acknowledged
-    current = _proxy_readback(serial)
-    if current == target:
-        return True
-    if current not in _INACTIVE_PROXY_VALUES["http_proxy"]:
-        # Avoid replaying a write over an observed external change.
-        return False
-    # Do not replay the write over unreadable or externally configured companion keys.
-    known, settings = _proxy_settings_residue(serial)
-    if not known or not _proxy_inactive(settings):
-        return False
-    root_written = provision._adb_root_shell(f"settings put global http_proxy {target}", serial)
-    if receipt is not None:
-        receipt.acknowledged = acknowledged or root_written
-    if _proxy_readback(serial) == target:
-        logger.info("[capture] 设备全局代理经 root 兜底设置成功（读回确认 %s）", target)
-        return True
-    logger.warning("[capture] 设置设备全局代理失败/读回未确认（降级：MITM 可能不可用）")
-    return False
 
 
-def _adb_clear_proxy(serial: str | None = None) -> bool:
-    """还原设备全局代理（``settings delete global http_proxy``），**读回确认**后才算成功。
-
-    ★返回值必须可信：调用方据此写审计记录。只看 ``settings delete`` 的退出码不够——
-    退出 0 不代表真删掉（同 ``settings put`` 那侧的已知问题：可能被策略拦、需 root）。
-    若谎称已清，设备实际仍挂着死代理、持续无网，报告却写"已恢复"。
-    """
-    failed_keys: list[str] = []
-    for key in _PROXY_SETTING_KEYS:
-        if not _adb(["shell", "settings", "delete", "global", key], serial):
-            failed_keys.append(key)
-    if len(failed_keys) == len(_PROXY_SETTING_KEYS):
-        # ★adb 层面整个不通（设备掉线/adb 不可用）时，后面的读回同样拿不到真实状态，
-        #   空结果会被误读成"已清干净"。这种情况必须直接判失败，不能靠读回背书。
-        logger.warning(
-            "[capture] 清除设备全局代理失败：adb 命令全部未成功，设备状态未知（请手动还原）"
-        )
-        return False
-    if failed_keys:
-        logger.warning("[capture] 清除设备全局代理键失败：%s（请手动还原）", failed_keys)
-    # ★读回确认必须查整组：只查 http_proxy 会在 global_http_proxy_host/port 仍在时
-    #   给出"已清干净"的假结论，而那正是设备继续走回环代理的原因。
-    read_ok, residue = _proxy_settings_residue(serial)
-    if residue:
-        logger.warning(
-            "[capture] 清除后设备仍残留代理键 %r——部分应用/系统组件可能仍无法联网"
-            "（请手动执行 settings delete global 逐个清除）",
-            residue,
-        )
-        return False
-    if not read_ok:
-        # 读回本身没跑成 → 设备当前状态未知，不能宣称已清干净。
-        logger.warning("[capture] 清除后读回未全部成功，设备代理状态未知（请手动确认）")
-        return False
-    return True
 
 
 def _mitm_port_ready(timeout: float = _MITM_PORT_READY_TIMEOUT) -> bool:
@@ -2757,143 +2037,26 @@ def _mitm_port_ready(timeout: float = _MITM_PORT_READY_TIMEOUT) -> bool:
             time.sleep(0.2)
 
 
-_INACTIVE_PROXY_VALUES = {
-    "http_proxy": frozenset({"", ":0"}),
-    "global_http_proxy_host": frozenset({""}),
-    "global_http_proxy_port": frozenset({"", "0"}),
-    "global_http_proxy_exclusion_list": frozenset({""}),
-    "global_proxy_pac_url": frozenset({""}),
-}
 
 
-def _proxy_inactive(settings: dict[str, str]) -> bool:
-    return all(value in _INACTIVE_PROXY_VALUES[key] for key, value in settings.items())
 
 
-def _is_capture_proxy_value(key: str, value: str) -> bool:
-    return (
-        (key == "http_proxy" and value == f"{_PROXY_HOST}:{_PROXY_PORT}")
-        or (key == "global_http_proxy_host" and value == _PROXY_HOST)
-        or (key == "global_http_proxy_port" and value == str(_PROXY_PORT))
-    )
 
 
-def _is_capture_proxy(settings: dict[str, str]) -> bool:
-    """Require the legacy target and allow only known Android-derived companion keys."""
-    return settings.get("http_proxy") == f"{_PROXY_HOST}:{_PROXY_PORT}" and all(
-        value in _INACTIVE_PROXY_VALUES[key] or _is_capture_proxy_value(key, value)
-        for key, value in settings.items()
-    )
 
 
-def _references_capture_proxy(settings: dict[str, str]) -> bool:
-    return (
-        settings.get("http_proxy") == f"{_PROXY_HOST}:{_PROXY_PORT}"
-        or (
-            settings.get("global_http_proxy_host") == _PROXY_HOST
-            and settings.get("global_http_proxy_port") == str(_PROXY_PORT)
-        )
-    )
 
 
-def _restore_proxy(
-    serial: str | None, original: dict[str, str], write_acknowledged: bool
-) -> str:
-    """Only remove values proven to belong to this run; unknown is never success."""
-    ok, current = _proxy_settings_residue(serial)
-    if not ok:
-        return "unverified"
-    if current == original:
-        return "restored"
-    if not write_acknowledged or not _is_capture_proxy(current):
-        return "unverified" if _references_capture_proxy(current) else "external_preserved"
-    # Only known disabled defaults can be replayed; never interpolate arbitrary
-    # settings in a device shell command. Re-read after the legacy key, which
-    # Android may apply to the companion keys as a group.
-    if not _proxy_inactive(original):
-        return "unverified"
-    for key in _PROXY_SETTING_KEYS:
-        ok, current = _proxy_settings_residue(serial)
-        if not ok:
-            return "unverified"
-        if any(
-            original.get(k) != value and value not in _INACTIVE_PROXY_VALUES[k]
-            and not _is_capture_proxy_value(k, value)
-            for k, value in current.items()
-        ):
-            return "unverified" if _references_capture_proxy(current) else "external_preserved"
-        if current.get(key) == original.get(key):
-            continue
-        if key in original:
-            value = original[key]
-            _adb(["shell", "settings", "put", "global", key, shlex.quote(value)], serial)
-        else:
-            _adb(["shell", "settings", "delete", "global", key], serial)
-    ok, current = _proxy_settings_residue(serial)
-    return "restored" if ok and current == original else "unverified"
 
 
-def _proxy_startup_notice(serial: str | None) -> str:
-    """A matching loopback value is not provenance, including at early exit."""
-    ok, settings = _proxy_settings_residue(serial)
-    if not ok:
-        return "起手：全局代理状态无法核验，未自动改动"
-    if _references_capture_proxy(settings):
-        if serial is not None and _reverse_destination(serial) == (True, None):
-            state = "未见对应 ADB 反向转发，系统代理可能导致设备无法联网"
-        else:
-            state = "若对应 ADB 反向转发不可用，设备可能无法联网"
-        keys = "、".join(_PROXY_SETTING_KEYS)
-        return (
-            f"起手：发现指向抓包端口的全局代理，归属未确认，保留原样。{state}。"
-            f"请在同一设备用 adb reverse --list 核对转发，再用 adb shell settings get global <键>"
-            f" 逐项核对 {keys}；只按已知的抓包前配置恢复，勿整组清除。"
-        )
-    return ""
 
 
-def _device_cleanup_serial(serial: str | None) -> str | None:
-    if serial:
-        return serial
-    resolved = (_adb_capture(["get-serialno"]) or "").strip()
-    return resolved if resolved != "unknown" and len(resolved.split()) == 1 else None
 
 
-def _adb_reverse(serial: str | None = None) -> bool:
-    endpoint = f"tcp:{_PROXY_PORT}"
-    # ADB enforces ownership at creation. A list-then-bind check alone races.
-    return _adb(["reverse", "--no-rebind", endpoint, endpoint], serial)
 
 
-def _reverse_destination(serial: str | None) -> tuple[bool, str | None]:
-    raw = _adb_capture(["reverse", "--list"], serial)
-    if raw is None:
-        return False, None
-    endpoint = f"tcp:{_PROXY_PORT}"
-    remotes: list[str] = []
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split()
-        if len(parts) != 3:
-            return False, None
-        if parts[1] == endpoint:
-            remotes.append(parts[2])
-    return (False, None) if len(remotes) > 1 else (True, remotes[0] if remotes else None)
 
 
-def _adb_remove_reverse(serial: str | None = None) -> str:
-    endpoint = f"tcp:{_PROXY_PORT}"
-    known, destination = _reverse_destination(serial)
-    if not known:
-        return "unverified"
-    if destination is None:
-        return "removed"
-    if destination != endpoint:
-        return "external_preserved"
-    _adb(["reverse", "--remove", endpoint], serial)
-    known, destination = _reverse_destination(serial)
-    return "removed" if known and destination is None else "unverified"
 
 
 def _adb(extra: list[str], serial: str | None = None) -> bool:
@@ -2929,80 +2092,10 @@ def _adb(extra: list[str], serial: str | None = None) -> bool:
     return True
 
 
-def _short_path_if_ascii(p: Path) -> Path | None:
-    """Windows 上取 ``p`` 的 8.3 短路径；短路径纯 ASCII 才返回，否则 None（非 Windows/取不到/仍非 ASCII → None）。
-
-    系统卷默认启用 8.3 短名，中文/非 ASCII 目录段会呈 ``XXXXXX~1`` 纯 ASCII 形式——用它做 adb pull 的
-    本地目标即可绕开非 ASCII 路径失败。指向的仍是同一物理目录（清理不受影响）。
-    """
-    if os.name != "nt":
-        return None
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        fn = ctypes.windll.kernel32.GetShortPathNameW  # type: ignore[attr-defined]
-        fn.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        fn.restype = wintypes.DWORD
-        buf = ctypes.create_unicode_buffer(512)
-        if fn(str(p), buf, 512) and buf.value:
-            short = Path(buf.value)
-            if _path_is_ascii(short):
-                return short
-    except Exception:
-        logger.debug("[capture] GetShortPathNameW 取 8.3 短路径失败（忽略）", exc_info=True)
-    return None
 
 
-def _ascii_staging_dir() -> Path:
-    """建一个**尽量 ASCII** 的临时暂存目录（供 _adb_pull_to 中转，规避 adb 对非 ASCII 本地路径失败）。
-
-    ★codex 真机 BUG3 复审加固：``tempfile.mkdtemp`` 跟随 ``%TEMP%``，而中文 Windows 账户下 ``%TEMP%``
-    （位于 ``%USERPROFILE%`` 内）本身非 ASCII——只靠它中转对**非 ASCII 用户名**机器仍失败。故 mkdtemp 后
-    若路径非 ASCII，用 8.3 短路径兜底（:func:`_short_path_if_ascii`，同一物理目录）；仍不可得（卷禁用 8.3）
-    则记一次告警后回落原路径（不抛、不比修复前更差）。
-    """
-    d = Path(tempfile.mkdtemp(prefix="fxapk_pull_"))
-    if _path_is_ascii(d):
-        return d
-    short = _short_path_if_ascii(d)
-    if short is not None:
-        return short
-    logger.warning(
-        "[capture] 临时暂存目录含非 ASCII 且无 8.3 短路径可用，adb pull 中转可能仍失败；"
-        "可设环境变量 TMP 指向纯 ASCII 目录规避。路径=%s",
-        d,
-    )
-    return d
 
 
-def _adb_pull_to(remote: str, dest: Path, serial: str | None = None) -> bool:
-    """adb pull 设备文件 ``remote`` → 本地 ``dest``（已含最终文件名）；成功 True，任何失败 → False（不抛）。
-
-    ★codex 真机 BUG3（Windows 中文/OneDrive 路径 adb pull 失败）：adb.exe 在 Windows 上对含非 ASCII
-    的本地目标路径 pull 会失败。故 ``dest`` 路径非 ASCII 时，先 pull 到**尽量 ASCII** 的临时暂存目录
-    （:func:`_ascii_staging_dir`，用 ASCII 占位文件名规避文件名本身非 ASCII），校验拉到后再 ``shutil.move``
-    到 ``dest``（Python 处理 Unicode 路径无碍）；``dest`` 纯 ASCII 时直接 pull。``dest`` 父目录按需创建。
-    """
-    if _path_is_ascii(dest):
-        return _adb(["pull", remote, str(dest)], serial)
-    staging = _ascii_staging_dir()
-    staged = staging / "pulled.bin"  # ASCII 占位名：暂存目录与文件名全 ASCII，adb 才拉得动
-    try:
-        if not (_adb(["pull", remote, str(staged)], serial) and staged.exists()):
-            return False
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            logger.exception("[capture] adb pull：创建目标目录失败 %s", dest.parent)
-            return False
-        shutil.move(str(staged), str(dest))
-        return True
-    except Exception:
-        logger.exception("[capture] adb pull 经 ASCII 暂存中转失败：%s → %s", remote, dest)
-        return False
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
 
 
 def _adb_capture(extra: list[str], serial: str | None = None) -> str | None:
@@ -3315,140 +2408,17 @@ class _SocketSampler:
 # 无 adb）只记 debug、不影响抓包与其它事件——这正是反诈样本常见的封堵，属预期降级。
 # 拉回的 xml 走 cryptohook.extract_sharedprefs_credentials（脱敏/形态闸/截断），不落全文。
 
-#: shared_prefs 私有目录（<pkg> 占位）。
-_SHARED_PREFS_DIR = "/data/data/{pkg}/shared_prefs"
-
-#: Android 多用户 UID 编码：uid = user_id * 100000 + app_id。
-_ANDROID_PER_USER_RANGE = 100000
 
 
-def _app_data_roots(
-    package: str, serial: str | None = None, *, pid: int | None = None, uid: int | None = None
-) -> list[tuple[int, str, str]]:
-    """按目标 UID 推导应用私有数据根目录 ``[(user_id, 存储类别, 设备路径)]``。绝不抛。
-
-    ``user_id = uid // 100000``（工作资料 user 10+、MIUI 双开 user 999）。主用户始终先试
-    ``/data/data/<pkg>``（与 ``/data/user/0/<pkg>`` 为同一目录，不重复枚举），再试设备加密存储
-    ``/data/user_de/0/<pkg>``；其余用户枚举 ``/data/user/<n>/<pkg>`` 与 ``/data/user_de/<n>/<pkg>``。
-    取不到 UID 时回落主用户。
-    """
-    raw_uids: list[str] = []
-    if type(uid) is int and uid >= 0:
-        raw_uids.append(str(uid))
-    else:
-        try:
-            raw_uids.extend(u for u in _resolve_target_uids(package, serial, pid=pid) if isinstance(u, str))
-        except Exception:
-            logger.debug("[capture] 解析目标 UID 失败，回落主用户数据目录", exc_info=True)
-    user_ids: list[int] = []
-    for token in raw_uids:
-        if token.isdigit():
-            user_id = int(token) // _ANDROID_PER_USER_RANGE
-            if user_id not in user_ids:
-                user_ids.append(user_id)
-    if not user_ids:
-        user_ids = [0]
-    roots: list[tuple[int, str, str]] = []
-    for user_id in sorted(user_ids):
-        if user_id == 0:
-            candidates = [(0, "ce", f"/data/data/{package}"), (0, "de", f"/data/user_de/0/{package}")]
-        else:
-            candidates = [
-                (user_id, "ce", f"/data/user/{user_id}/{package}"),
-                (user_id, "de", f"/data/user_de/{user_id}/{package}"),
-            ]
-        for item in candidates:
-            if item not in roots:
-                roots.append(item)
-    return roots
 
 
-def _local_db_name(user_id: int, storage: str, fname: str) -> str:
-    """主用户普通存储保留原文件名；其余用户/设备加密存储加前缀防本地同名覆盖。"""
-    if user_id == 0 and storage == "ce":
-        return fname
-    prefix = f"u{user_id}_" if storage == "ce" else f"de{user_id}_"
-    return prefix + fname
 
 
-def _pull_shared_prefs_credentials(
-    package: str, out_path: Path, sink: list[dict[str, Any]], serial: str | None = None
-) -> None:
-    """adb 读取应用各用户数据根下 ``shared_prefs/*.xml``，抠登录态/凭据进 ``sink``。绝不抛。
-
-    数据根按目标 UID 推导（``/data/data/<pkg>``、``/data/user{,_de}/<user_id>/<pkg>``）。
-    通道（依次尝试，任一成功即用）：``run-as <pkg>``（debuggable）/ ``su -c``（root）。
-    抠出的凭据经 ``extract_sharedprefs_credentials`` 脱敏/形态闸/截断；高敏，不落全文。
-    serial 透传给底层 adb（多设备消歧）；None 时不带 -s（向后兼容）。
-    """
-    try:
-        total = 0
-        listed_any = False
-        for _user_id, _storage, root in _app_data_roots(package, serial):
-            prefs_dir = f"{root}/shared_prefs"
-            xml_files = _list_shared_prefs_files(package, prefs_dir, serial)
-            if not xml_files:
-                continue
-            listed_any = True
-            for fname in xml_files:
-                xml_text = _read_shared_prefs_file(package, prefs_dir, fname, serial)
-                if not xml_text:
-                    continue
-                creds = cryptohook.extract_sharedprefs_credentials(xml_text, fname)
-                for c in creds:
-                    sink.append(c)
-                total += len(creds)
-        if not listed_any:
-            logger.debug("[capture] 未列到 shared_prefs xml（无 root/非 debuggable/无凭据），跳过")
-            return
-        if total:
-            logger.info(
-                "[capture] shared_prefs 抠出落地凭据 %d 条（含高敏个人信息，已脱敏截断，"
-                "按合规留存处置）",
-                total,
-            )
-    except Exception:  # noqa: BLE001 — 收尾凭据抽取绝不影响抓包/报告写出
-        logger.exception("[capture] adb pull shared_prefs 抽凭据异常（已忽略）")
 
 
-def _list_shared_prefs_files(
-    package: str, prefs_dir: str, serial: str | None = None
-) -> list[str]:
-    """列出 shared_prefs 目录下的 *.xml 文件名（run-as 优先，回退统一 root shell）。失败 → []。"""
-    candidates = [
-        _adb_capture(["shell", "run-as", package, "ls", prefs_dir], serial),
-        _adb_root_capture(f"ls {prefs_dir}", serial),
-        _adb_capture(["shell", "su", "-c", f"ls {prefs_dir}"], serial),
-    ]
-    for out in candidates:
-        if out:
-            names = [
-                line.strip().rsplit("/", 1)[-1]
-                for line in out.splitlines()
-                if line.strip().lower().endswith(".xml")
-            ]
-            if names:
-                return names
-    return []
 
 
-def _read_shared_prefs_file(
-    package: str, prefs_dir: str, fname: str, serial: str | None = None
-) -> str:
-    """读取单个 shared_prefs xml 文本（run-as 优先，回退统一 root shell）。失败 → 空串。"""
-    # 防御：文件名取自设备 ls 输出，钉死只接受简单文件名，杜绝路径穿越/命令注入。
-    if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.xml", fname):
-        logger.debug("[capture] 跳过形态可疑的 prefs 文件名：%r", fname)
-        return ""
-    path = f"{prefs_dir}/{fname}"
-    for out in (
-        _adb_capture(["shell", "run-as", package, "cat", path], serial),
-        _adb_root_capture(f"cat {path}", serial),
-        _adb_capture(["shell", "su", "-c", f"cat {path}"], serial),
-    ):
-        if out and "<map" in out:
-            return out
-    return ""
+
 
 
 # ---------------------------------------------------------------------------
@@ -3461,254 +2431,30 @@ def _read_shared_prefs_file(
 # （/data/data/<pkg>/databases/*.db）作为补充物证。pull 限大小/超时，失败只记日志、不影响抓包。
 # 拉回的 .plain.db 是受害人高敏明文——SHA256 留存由 merge 落盘时算（取证完整性）。
 
-#: app 私有 databases 目录（<pkg> 占位）。
-_DATABASES_DIR = "/data/data/{pkg}/databases"
-#: 导出明文库的每轮隔离远端临时目录前缀（/data/local/tmp/fxapk_db_<16-hex>）。
-_EXPORTED_DB_TMP_PREFIX = "/data/local/tmp/fxapk_db_"
-_EXPORTED_DB_TMP_RE = re.compile(r"^/data/local/tmp/fxapk_db_[0-9a-f]{16}\Z")
-_PLAIN_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.plain\.db\Z")
 #: 单个 db 文件 adb pull 的大小上限（字节）：超大库多为缓存/媒体，跳过避免拖垮收尾。
 _DB_PULL_MAX_BYTES = 200 * 1024 * 1024
 
 
-def _new_exported_db_tmp() -> str:
-    """生成本次采集专用的远端临时导出目录路径，隔离历史样本残留。"""
-    return f"{_EXPORTED_DB_TMP_PREFIX}{uuid.uuid4().hex[:16]}"
 
 
-def _cleanup_exported_db_tmp(remote_tmp_dir: str | None, serial: str | None = None) -> bool:
-    """清理通过正则校验的每轮远端导出临时目录；返回清理命令是否成功。绝不抛。"""
-    if not remote_tmp_dir or not _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir):
-        return False
-    try:
-        return bool(_adb(["shell", "rm", "-rf", remote_tmp_dir], serial))
-    except Exception:  # noqa: BLE001 — 清理失败仅记日志，不影响收尾
-        logger.debug("[capture] 清理远端导出临时目录失败（忽略）：%s", remote_tmp_dir, exc_info=True)
-        return False
 
 
-def _is_safe_plain_db_name(name: str) -> bool:
-    """校验导出明文库文件名：仅允许安全字符、不得含 ``..`` 或路径分隔符。"""
-    return (
-        bool(name)
-        and "/" not in name
-        and "\\" not in name
-        and ".." not in name
-        and _PLAIN_DB_NAME_RE.fullmatch(name) is not None
-    )
 
 
-def _validated_exported_plain_path(dev_plain: str, remote_tmp_dir: str | None) -> str | None:
-    """仅接受位于当次隔离远端临时目录直接子级的 ``*.plain.db``，拒绝任意路径与穿越。"""
-    if not dev_plain or not remote_tmp_dir or not _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir):
-        return None
-    prefix = remote_tmp_dir + "/"
-    if not dev_plain.startswith(prefix):
-        return None
-    rel = dev_plain[len(prefix) :]
-    if not _is_safe_plain_db_name(rel):
-        return None
-    if posixpath.normpath(dev_plain) != dev_plain:
-        return None
-    return f"{remote_tmp_dir}/{rel}"
 
 
-def _pull_exported_databases(
-    package: str,
-    out_path: Path,
-    sqlcipher_events: list[dict[str, Any]],
-    serial: str | None = None,
-    *,
-    remote_tmp_dir: str | None = None,
-) -> None:
-    """从当次隔离远端目录回拉 ``*.plain.db`` 及应用私有 ``databases/*`` 至 ``out/dump_db/``。
-
-    不信任 Frida 事件 ``ev["plain_path"]`` 指向的任意路径：仅允许严格位于
-    ``remote_tmp_dir`` 直接子级的安全文件名，越界一律拒拉并清空 ``plain_path``。
-    绝不抛；收尾 ``finally`` 清理本次远端隔离目录。
-    """
-    active_tmp_dir = (
-        remote_tmp_dir
-        if (remote_tmp_dir and _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir))
-        else None
-    )
-    try:
-        # 回填到事件里的本地路径须为绝对路径：合并阶段只采信位于本 run dump_db/ 内的绝对路径，
-        # --out 为相对路径时不得因此把已回拉的库误报为未回拉。
-        dump_dir = Path(os.path.abspath(out_path / "dump_db"))
-        pulled_any = False
-        for ev in sqlcipher_events:
-            if not isinstance(ev, dict):
-                continue
-            raw_plain = ev.get("plain_path")
-            if "plain_path" in ev:
-                ev["plain_path"] = ""
-            if not isinstance(raw_plain, str) or not raw_plain:
-                continue
-            safe_path = _validated_exported_plain_path(raw_plain, active_tmp_dir)
-            if safe_path is None:
-                logger.warning(
-                    "[capture] 拒绝回拉非当次隔离目录的 plain_path：%s",
-                    posixpath.basename(raw_plain),
-                )
-                continue
-            local = _adb_pull_db(safe_path, dump_dir, serial)
-            if local:
-                ev["plain_path"] = str(local)
-                pulled_any = True
-        plain_map = _pull_plain_sqlite_databases(package, dump_dir, serial) or {}
-        _bind_plain_sqlite_events(sqlcipher_events, plain_map)
-        if active_tmp_dir is not None:
-            _pull_exported_tmp_dir(dump_dir, serial, active_tmp_dir)
-        if pulled_any:
-            logger.info("[capture] 导出数据库已回拉至 %s（仅限本地隔离留存）", dump_dir)
-    except Exception:  # noqa: BLE001 — 收尾落地库回拉绝不影响抓包/报告写出
-        logger.exception("[capture] adb pull 落地库异常（已忽略）")
-    finally:
-        _cleanup_exported_db_tmp(active_tmp_dir, serial)
 
 
-def _adb_pull_db(
-    device_path: str, dump_dir: Path, serial: str | None = None, *, local_name: str | None = None
-) -> Path | None:
-    """把设备上单个 db 文件 adb pull 到 ``dump_dir``；超大/失败/无 adb → None（不抛）。
-
-    防御：钉死只接受规范化后无 ``..`` 且以 .db/.plain.db 结尾的绝对路径。
-    pull 前用 ``ls -l`` 估大小，超 _DB_PULL_MAX_BYTES 跳过。
-    serial 透传（多设备消歧）；None 不带 -s（向后兼容）。
-    """
-    if (
-        not re.fullmatch(r"/[A-Za-z0-9_./\-]+\.db", device_path)
-        or ".." in device_path.split("/")
-        or posixpath.normpath(device_path) != device_path
-    ):
-        logger.debug("[capture] 跳过形态可疑的 db 设备路径：%r", device_path)
-        return None
-    if local_name is not None and (
-        not re.fullmatch(r"[A-Za-z0-9_.\-]+\.db", local_name) or ".." in local_name
-    ):
-        logger.debug("[capture] 跳过形态可疑的本地 db 文件名：%r", local_name)
-        return None
-    # 大小闸（best-effort）：ls -l 第 5 列为字节数；拿不到不阻断（仍尝试 pull）。
-    size = _adb_db_size(device_path, serial)
-    if size is not None and size > _DB_PULL_MAX_BYTES:
-        logger.info("[capture] 落地库超大（%d 字节）跳过回拉：%s", size, device_path)
-        return None
-    if not tools.adb_path():
-        return None
-    try:
-        dump_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        logger.exception("[capture] 创建 dump_db 目录失败：%s", dump_dir)
-        return None
-    local = dump_dir / (local_name if local_name else device_path.rsplit("/", 1)[-1])
-    # ★codex 真机 BUG3：dump_dir 可能落在中文/OneDrive 目录，经 _adb_pull_to 的 ASCII 暂存中转规避
-    #   Windows 下 adb 对非 ASCII 本地路径 pull 失败（超时/异常/非零退出均由 _adb 吞并记日志）。
-    if not (_adb_pull_to(device_path, local, serial) and local.exists()):
-        logger.debug("[capture] adb pull 落地库失败（无 root/不存在）：%s", device_path)
-        return None
-    return local
 
 
-def _adb_db_size(device_path: str, serial: str | None = None) -> int | None:
-    """best-effort 取设备上 db 文件字节数（ls -l 第 5 列）；拿不到 → None（不阻断 pull）。"""
-    out = _adb_capture(["shell", "ls", "-l", device_path], serial)
-    if not out:
-        return None
-    parts = out.split()
-    for token in parts:
-        if token.isdigit() and int(token) > 0:
-            return int(token)
-    return None
 
 
-def _is_plain_sqlite_event(ev: Mapping[str, Any]) -> bool:
-    """无密钥且来源为 Android 平台 ``SQLiteDatabase``（非 SQLCipher）的明文库打开事件。"""
-    where_low = str(ev.get("where") or "").lower()
-    return (
-        not ev.get("key")
-        and "sqlcipher" not in where_low
-        and "zetetic" not in where_low
-        and "sqlite" in where_low
-    )
 
 
-def _bind_plain_sqlite_events(
-    sqlcipher_events: list[dict[str, Any]], plain_map: Mapping[str, Path]
-) -> None:
-    """把已回拉的普通 SQLite 库本地路径回填到对应明文库事件的 ``plain_path``。绝不抛。
-
-    每条明文库事件显式写入 ``plain_bound`` 绑定结论：未绑定（含因本地同名冲突而跳过回拉）
-    时为 False，下游不得再按文件名把非本次读取的文件当作该库。
-    """
-    for ev in sqlcipher_events:
-        if not isinstance(ev, dict) or not _is_plain_sqlite_event(ev):
-            continue
-        db_path = ev.get("db_path")
-        local = plain_map.get(posixpath.normpath(db_path)) if isinstance(db_path, str) else None
-        ev["plain_bound"] = local is not None
-        ev["plain_path"] = str(local) if local is not None else None
 
 
-def _pull_plain_sqlite_databases(
-    package: str, dump_dir: Path, serial: str | None = None
-) -> dict[str, Path]:
-    """尽力把应用各用户数据根下 ``databases/*.db`` 普通 SQLite 库拉回（run-as 优先、回退 su）。
-
-    数据根按目标 UID 推导（见 :func:`_app_data_roots`）。普通（未加密）SQLite 库直接含可读物证；
-    无 root/非 debuggable → 列不到、跳过（预期降级）。返回 ``{设备路径: 本地路径}``（主用户同时登记
-    ``/data/user/0/<pkg>`` 别名）供回填明文库事件。绝不抛。
-    """
-    pulled: dict[str, Path] = {}
-    used_local: set[str] = set()
-    for user_id, storage, root in _app_data_roots(package, serial):
-        db_dir = f"{root}/databases"
-        names: list[str] = []
-        for out in (
-            _adb_capture(["shell", "run-as", package, "ls", db_dir], serial),
-            _adb_root_capture(f"ls {db_dir}", serial),
-            _adb_capture(["shell", "su", "-c", f"ls {db_dir}"], serial),
-        ):
-            if out:
-                names = [
-                    line.strip().rsplit("/", 1)[-1]
-                    for line in out.splitlines()
-                    if line.strip().lower().endswith(".db")
-                ]
-                if names:
-                    break
-        for fname in names:
-            if not re.fullmatch(r"[A-Za-z0-9_.\-]+\.db", fname):
-                continue
-            device_path = f"{db_dir}/{fname}"
-            local_name = _local_db_name(user_id, storage, fname)
-            # 本地同名（含跨用户前缀撞名或已存在文件）一律跳过，绝不覆盖已回拉物证。
-            if local_name.lower() in used_local or (dump_dir / local_name).exists():
-                logger.warning("[capture] 本地落地库文件名冲突，跳过回拉：%s", device_path)
-                continue
-            used_local.add(local_name.lower())
-            local = _adb_pull_db(device_path, dump_dir, serial, local_name=local_name)
-            if local is None:
-                continue
-            pulled[device_path] = local
-            if user_id == 0 and storage == "ce":
-                pulled[f"/data/user/0/{package}/databases/{fname}"] = local
-    return pulled
 
 
-def _pull_exported_tmp_dir(
-    dump_dir: Path, serial: str | None = None, remote_tmp_dir: str | None = None
-) -> None:
-    """仅从当次隔离远端导出目录回拉匹配安全名的 ``*.plain.db``。绝不抛。"""
-    if not remote_tmp_dir or not _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir):
-        return
-    out = _adb_capture(["shell", "ls", remote_tmp_dir], serial)
-    if not out:
-        return
-    for line in out.splitlines():
-        name = line.strip()
-        if _is_safe_plain_db_name(name):
-            _adb_pull_db(f"{remote_tmp_dir}/{name}", dump_dir, serial)
 
 
 # ---------------------------------------------------------------------------
@@ -3756,205 +2502,18 @@ def _budget_remaining(started_at: float, total_budget_sec: int) -> float:
 # ---------------------------------------------------------------------------
 
 
-def _frida_bridge_status(session: Any) -> dict[str, Any]:
-    """本次会话的 Java/ObjC bridge 供给与求值情况（Frida 17+）。绝不抛。
-
-    Java bridge 供给/求值与家族级 hook 注册状态分开记录；unsupported API 本身不证明反检测。
-    """
-    empty: dict[str, Any] = {"requested": [], "loaded": [], "missing": [], "failed": {}, "eval_failed": []}
-    if session is None:
-        return empty
-    try:
-        st = getattr(session, "_fxapk_bridge_state", None)
-        if isinstance(st, dict):
-            failed_raw = st.get("failed")
-            failed = (
-                {str(k): str(v) for k, v in failed_raw.items()}
-                if isinstance(failed_raw, Mapping)
-                else {}
-            )
-            failed_lower = {k.lower() for k in failed}
-            loaded = [x for x in (st.get("loaded") or []) if str(x).lower() not in failed_lower]
-            return {
-                "requested": list(st.get("requested") or []),
-                "loaded": loaded,
-                "missing": list(st.get("missing") or []),
-                "failed": failed,
-                "eval_failed": sorted(failed),
-            }
-    except Exception:
-        logger.debug("[capture] 读取 bridge 状态失败（忽略）", exc_info=True)
-    return empty
 
 
-def _extract_bridge_failures(bridge_status: Mapping[str, Any] | None) -> tuple[dict[str, str], list[str]]:
-    if not isinstance(bridge_status, Mapping):
-        return {}, []
-    failed_raw = bridge_status.get("failed")
-    failed = (
-        {str(k): str(v) for k, v in failed_raw.items()}
-        if isinstance(failed_raw, Mapping)
-        else {}
-    )
-    eval_failed = sorted(failed)
-    if not eval_failed and isinstance(bridge_status.get("eval_failed"), list):
-        eval_failed = sorted({str(x) for x in bridge_status["eval_failed"] if str(x)})
-    return failed, eval_failed
 
 
-#: frida 未就绪时受影响的既有证据层（仅列名，不采集/不暴露其内容）。
-_FRIDA_DEPENDENT_LAYERS: tuple[str, ...] = ("function_level_call", "business_plaintext")
 
 
-def _frida_readiness_projection(
-    *,
-    frida_requested: bool,
-    version_match_ok: bool | None,
-    session_alive: bool,
-    subprocess_started: bool,
-    subprocess_exited: bool,
-    retreated: bool,
-    observed: bool = True,
-    pre_window_hook_status: str | None = None,
-    bridge_status: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """把动态窗口前已测得的 frida 状态投影成纯状态元数据。不新增任何探测。
-
-    pre_window_status：``not_requested`` / ``unobserved``（未走到测量点）/ ``session_alive``（会话或子进程
-    在 grace 后仍存活，hook 安装待收尾确认）/ ``not_ready``（已测得：秒退、熔断、或未能启动）。
-
-    pre_window_hook_readiness：窗口前已测得的 hook 注册状态，与进程/会话存活分开记录：
-    ``confirmed``（窗口前 probe_state 已报全部家族 installed）/ ``not_ready`` / ``unobserved`` /
-    ``not_requested``。``pre_window_*`` 字段一经投影不随收尾 hook 状态改写。
-    """
-    failed, eval_failed = _extract_bridge_failures(bridge_status)
-    if not frida_requested:
-        status = "not_requested"
-    elif not observed:
-        status = "unobserved"
-    elif session_alive or (subprocess_started and not subprocess_exited):
-        status = "session_alive"
-    else:
-        status = "not_ready"
-    if status in ("not_requested", "not_ready", "unobserved"):
-        hook = status
-    elif eval_failed or pre_window_hook_status == "java-unavailable":
-        hook = "not_ready"
-    elif pre_window_hook_status == "confirmed":
-        hook = "confirmed"
-    else:
-        hook = "unobserved"
-    layers = list(_FRIDA_DEPENDENT_LAYERS) if hook in ("not_ready", "unobserved") else []
-    return {
-        "pre_window_status": status,
-        "pre_window_hook_readiness": hook,
-        "pre_window_affected_evidence_layers": layers,
-        "status": status,
-        "version_match_ok": version_match_ok,
-        "retreated": retreated,
-        "subprocess_exited": subprocess_exited,
-        "hook_ready_status": None,
-        "failed": failed,
-        "eval_failed": eval_failed,
-        "affected_evidence_layers": list(layers),
-    }
 
 
-def _finalize_frida_readiness(
-    readiness: dict[str, Any],
-    *,
-    hook_status: str | None,
-    bridge_status: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """并入收尾已测得的 hook_ready_status 与 bridge 求值失败状态。"""
-    out = dict(readiness)
-    out["hook_ready_status"] = hook_status
-    pre = out.get("pre_window_status")
-    if pre == "session_alive":
-        out["status"] = "ready" if hook_status == "confirmed" else "unobserved"
-    else:
-        out["status"] = pre
-    failed, eval_failed = _extract_bridge_failures(bridge_status if bridge_status is not None else out)
-    out["failed"] = failed
-    out["eval_failed"] = eval_failed
-    if eval_failed and out.get("status") in ("session_alive", "ready", "unobserved"):
-        out["status"] = "not_ready"
-    out["affected_evidence_layers"] = (
-        list(_FRIDA_DEPENDENT_LAYERS) if out["status"] in ("not_ready", "unobserved") else []
-    )
-    return out
 
 
-def _frida_hook_status(session: Any, probe_state: dict[str, Any] | None = None) -> str:
-    """Return confirmed only when each requested family reported installed registrations."""
-    if session is None:
-        return "none"
-    try:
-        if isinstance(probe_state, dict):
-            if probe_state.get("java_bridge_ready") is False:
-                return "java-unavailable"
-            requested = probe_state.get("requested_hooks")
-            families = probe_state.get("families")
-            if (
-                isinstance(requested, list)
-                and requested
-                and isinstance(families, dict)
-                and all(
-                    isinstance(families.get(name), dict)
-                    and families[name].get("registration_status") == "installed"
-                    for name in requested
-                )
-            ):
-                return "confirmed"
-            return "unconfirmed"
-        flag = getattr(session, "_fxapk_hook_ready", None)
-        if isinstance(flag, dict):
-            ready = flag.get("ready")
-            if ready is False:
-                return "java-unavailable"
-    except Exception:
-        logger.debug("[capture] 读 hook_ready 标志异常", exc_info=True)
-    return "unconfirmed"
 
 
-def _frida_session_alive(session: Any) -> bool:
-    """判定 frida-core 会话对应的 spawned 进程是否仍存活（resume 后未秒退）。
-
-    优先看 ``session.is_detached``（frida 在目标进程退出/崩溃时把会话标 detached）；
-    再尽力用会话的 device+pid 重新 ``enumerate_processes`` 确认 pid 仍在。任一确凿判死 →
-    False；拿不到判据（测试替身/接口缺失）→ 保守判 True（不误降级正常会话）。绝不抛。
-
-    真机上 detached / 进程消失才是"秒退"的确证；单测 monkeypatch 本函数直接给期望结果。
-    """
-    # TODO(real-device): 需真机验证后方可依赖——is_detached / enumerate_processes 只有真机可信。
-    if session is None:
-        return False
-    # 1) 会话是否已 detached（进程崩溃/退出时 frida 置位）。
-    is_detached = getattr(session, "is_detached", None)
-    try:
-        detached = is_detached() if callable(is_detached) else bool(is_detached)
-    except Exception:
-        logger.debug("[capture] 读取 session.is_detached 失败（忽略）", exc_info=True)
-        detached = False
-    if detached:
-        logger.warning("[capture] frida-core 会话已 detached（spawned 进程疑似秒退）")
-        return False
-    # 2) 重新 enumerate 确认 spawned pid 仍在（拿不到设备/pid → 不据此判死）。
-    pid = getattr(session, "pid", None)
-    device_handle = getattr(session, "_fxapk_device", None)
-    if isinstance(pid, int) and device_handle is not None:
-        enum = getattr(device_handle, "enumerate_processes", None)
-        if callable(enum):
-            try:
-                procs: Any = enum()
-                live_pids = {getattr(p, "pid", None) for p in procs}
-            except Exception:
-                logger.debug("[capture] enumerate_processes 失败（忽略，不据此判死）", exc_info=True)
-                return True
-            if pid not in live_pids:
-                logger.warning("[capture] spawned pid=%s 不在设备进程表（秒退）", pid)
-                return False
-    return True
 
 
 # ---------------------------------------------------------------------------
@@ -3966,288 +2525,24 @@ def _frida_session_alive(session: Any) -> bool:
 # 或旁路抓包）封在 _start_floor_pcap/_stop_floor_pcap，单测一律 mock，不触真机/真子进程。
 
 
-@dataclass
-class _FloorPcap:
-    """floor 带外 pcap 句柄：设备上 tcpdump 落盘路径 + 记录其 PID 的文件 + serial。
-
-    tcpdump 以 ``nohup ... &`` 在设备后台运行（脱离 adb-shell 会话存活），PID 写进 ``pid_path``，
-    收尾按 PID 精确 SIGINT（root）——比 ``pkill -INT tcpdump`` 更可靠（真机实测：非 root 的
-    ``adb shell pkill`` 杀不动 root 的 tcpdump，报 Operation not permitted；且按名杀有误伤/漏杀风险）。
-    """
-
-    remote_path: str
-    pid_path: str
-    serial: str | None
-    net_start: dict[str, str] | None = None  # 开抓时的出站网络态快照（漂移检测基线）。
 
 
-# 网络态漂移检测（Codex fengzhixin 案抓包交接 §5.1）：开抓/停抓各快照一次出站网络态，跨网络/接口
-# 漂移则本轮带外 pcap 掺入非目标网络流量、接入节点须按污染核。比对字段（两端都采到才参与判定）。
-_NET_FIELDS = ("iface", "src", "gateway", "ssid")
-_FLOOR_NETSTATE_NAME = "floor.netstate.json"  # 网络态留痕 + 漂移判定 sidecar（与 floor.pcap 同目录）。
 
 
-def _snapshot_netstate(serial: str | None = None) -> dict[str, str]:
-    """快照设备出站网络态：默认路由 iface/src/gateway（``ip route get``）+ 当前 SSID（best-effort）。
-
-    非 root 即可取；取不到的字段留空。绝不抛（失败返回已采到的部分/空 dict，调用方据空判"未采集"）。
-    """
-    state: dict[str, str] = {}
-    try:
-        route = _adb_capture(["shell", "ip", "route", "get", "8.8.8.8"], serial) or ""
-        for name, pat in (
-            ("iface", r"\bdev\s+(\S+)"),
-            ("src", r"\bsrc\s+(\S+)"),
-            ("gateway", r"\bvia\s+(\S+)"),
-        ):
-            m = re.search(pat, route)
-            if m:
-                state[name] = m.group(1)
-    except Exception:  # noqa: BLE001 - 网络态快照失败不影响抓包
-        logger.debug("[capture] floor：ip route 网络态快照失败（忽略）", exc_info=True)
-    try:
-        wifi = _adb_capture(["shell", "dumpsys", "wifi"], serial) or ""
-        m = re.search(r'SSID:\s*"?([^",\r\n]+)', wifi)
-        if m:
-            ssid = m.group(1).strip()
-            if ssid and ssid.lower() not in ("<unknown ssid>", "unknown ssid", "none", "null"):
-                state["ssid"] = ssid
-    except Exception:  # noqa: BLE001 - SSID 取不到（新版 Android 限制）属预期降级
-        logger.debug("[capture] floor：SSID 快照失败（忽略）", exc_info=True)
-    return state
 
 
-def _write_floor_netstate(
-    out_path: Path, net_start: dict[str, str] | None, net_end: dict[str, str]
-) -> bool:
-    """写 floor 网络态留痕 + 漂移检测 sidecar（``floor.netstate.json``）；漂移则 WARNING。返回是否漂移。
-
-    只比对两端**都采到**的字段（避免"未采集"误报漂移）。绝不抛。
-    """
-    import json
-
-    from fxapk.core.atomic import atomic_write_text
-
-    start = net_start or {}
-    end = net_end or {}
-    changed = (
-        sorted(f for f in _NET_FIELDS if f in start and f in end and start[f] != end[f])
-        if start and end
-        else []
-    )
-    drifted = bool(changed)
-    if not (start and end):
-        note = "网络态未完整采集（设备/命令不支持时留空），本轮不做漂移判定。"
-    elif drifted:
-        note = (
-            "开抓与停抓的出站网络态不一致（默认路由/源IP/SSID 变化）——本轮 floor pcap 可能跨网络/"
-            "接口、掺入非目标网络流量；接入节点须按『网络漂移污染』核，勿直接当目标 App 真实链路。"
-        )
-    else:
-        note = "开抓与停抓出站网络态一致（未见漂移）。"
-    payload = {
-        "drifted": drifted,
-        "changed_fields": changed,
-        "start": start,
-        "end": end,
-        "note": note,
-    }
-    try:
-        atomic_write_text(
-            out_path / _FLOOR_NETSTATE_NAME,
-            json.dumps(payload, ensure_ascii=False, indent=2),
-        )
-    except OSError:
-        logger.warning("[capture] floor：写网络态 sidecar 失败（忽略）", exc_info=True)
-    if drifted:
-        logger.warning(
-            "[capture] floor：★网络漂移（%s）——开抓 %s → 停抓 %s；本轮带外 pcap 可能掺入其它网络流量，"
-            "接入节点须按污染核（见 %s）。",
-            changed, start, end, _FLOOR_NETSTATE_NAME,
-        )
-    return drifted
 
 
-def _find_device_tcpdump(serial: str | None) -> str | None:
-    """在设备上找可执行 tcpdump（root 上下文）；PATH 里有 → ``"tcpdump"``，已装的 → 其路径；无 → None。
-
-    经 ``provision._adb_root_shell``（adbd-root 直执 / 多形态 su 兜底），不再用天真 ``su -c``。绝不抛。
-    """
-    if provision._adb_root_shell("command -v tcpdump >/dev/null 2>&1", serial):
-        return "tcpdump"
-    for p in _TCPDUMP_KNOWN_PATHS:
-        if provision._adb_root_shell(f"test -x {p}", serial):
-            return p
-    return None
 
 
-def _push_tcpdump(serial: str | None) -> str | None:
-    """设备无 tcpdump 时，push 用户经 ``FXAPK_TCPDUMP_BIN`` 指定的二进制（须与设备 ABI 匹配）+ chmod。
-
-    返回设备上可执行路径或 None（未配置 env / 文件不存在 / push / chmod 失败 → None，优雅降级）。绝不抛。
-    仿 ``provision`` 的 frida-server 部署：``adb push`` + ``_adb_root_shell chmod 755``。
-    """
-    try:
-        src = os.environ.get(_TCPDUMP_ENV)
-        if not src or not Path(src).is_file():
-            return None
-        if not _adb(["push", src, _TCPDUMP_REMOTE], serial):
-            logger.warning("[capture] floor：push tcpdump 失败（设备离线 / 路径不可写？）")
-            return None
-        if not provision._adb_root_shell(f"chmod 755 {_TCPDUMP_REMOTE}", serial):
-            logger.warning("[capture] floor：chmod tcpdump 失败（设备未 root？）")
-            return None
-        logger.info("[capture] floor：已 push tcpdump → %s（来源 %s）", _TCPDUMP_REMOTE, src)
-        return _TCPDUMP_REMOTE
-    except Exception:
-        logger.exception("[capture] floor：push tcpdump 异常（降级）")
-        return None
 
 
-def _start_floor_pcap(
-    package: str, out_path: Path, serial: str | None = None, *, pass_tag: str = ""
-) -> _FloorPcap | None:
-    """起设备侧带外 pcap 保底（tcpdump -w 到设备 tmp）。返回句柄；起不来 → None，绝不阻断抓包。
-
-    带外 pcap 对反 frida / TLS pinning / native 自建协议全无效化——加固样本 frida/mitm 零产出
-    时它仍拿得到接入节点 IP:port（穿透锚点）。真机依赖封在此，单测 mock 掉 provision/adb/spawn。
-    root 与 su 语法复用 ``provision`` 的健壮处理（adbd-root / 多形态 su / 单引号包裹）。
-    """
-    # TODO(real-device): 接口名(-i any) 与部分机型 tcpdump/AF_PACKET 权限仍需真机对齐；无 tcpdump/root → 降级。
-    #
-    # ★证据防丢（P0-c）：设备侧路径必须按 pass 区分。`_stop_floor_pcap` 承诺"pull 失败/本地无效时
-    #   **绝不删除**远端 pcap，留在设备上供手动重拉"——若两遍共用同一个固定远端路径，第二遍起手的
-    #   `rm -f` 就会把第一遍特意保留的那份原始 pcap 删掉，造成**不可恢复的 original 基线证据丢失**。
-    #   pass_tag 为空时沿用原路径（单遍调用/向后兼容）。
-    #   ★已知边界（预存在、非本机制引入）：pass_tag 只在**同一次运行内**消歧。跨运行时，下一次 run 的
-    #   pass1 起手 rm 仍会清掉上一次 run 因 pull 失败保留在设备上的 `.pass1`。仅影响"手动重拉"这一兜底
-    #   （本地 pull 成功的证据按各自 out_dir 隔离、不受影响）。若要根治需再叠 run 级标识（时间戳/case id），
-    #   代价是远端路径不再可预期、手动重拉要先列目录——本片不做。
-    if _validate_pass_tag(pass_tag) is None:
-        logger.warning("[capture] floor：非法 pass_tag=%r，拒绝启动", pass_tag)
-        return None
-    remote_pcap = f"{_FLOOR_REMOTE_PCAP}.{pass_tag}" if pass_tag else _FLOOR_REMOTE_PCAP
-    remote_pid = f"{_FLOOR_PID_PATH}.{pass_tag}" if pass_tag else _FLOOR_PID_PATH
-    try:
-        if not tools.adb_path():
-            return None
-        tcpdump = _find_device_tcpdump(serial) or _push_tcpdump(serial)
-        if not tcpdump:
-            logger.info(
-                "[capture] floor：设备无 tcpdump 且未提供可 push 的二进制（设 %s），带外 pcap 不可用（降级）",
-                _TCPDUMP_ENV,
-            )
-            return None
-        # 后台起 tcpdump（nohup + &，脱离 adb-shell 会话存活），PID 写文件供收尾精确 SIGINT。
-        # -U 每包即刷盘（中断不丢缓冲）；-i any 抓全部接口；-s 0 抓全长。经 provision._adb_root_shell
-        # 以 root 起（adbd-root 直执 / 多形态 su / 单引号包裹）。两处防"非 root 假成功"（codex review P1）:
-        #   ① `[ "$(id -u)" = 0 ] || exit 1`：非 root 的 adb shell 路径直接失败退出，逼 _adb_root_shell
-        #      改走 su（否则非 root shell 里 tcpdump 因无抓包权限秒退，但末尾 echo $! 仍 exit 0 → 假成功、
-        #      floor 报已起却产出空 pcap）。
-        #   ② 起后台后 `sleep 1; kill -0 <pid>`：验 tcpdump 仍活；死了（无 AF_PACKET/坏接口/无权限）→ 命令
-        #      非零 → floor 判失败降级，绝不假成功。
-        launch = (
-            '[ "$(id -u)" = 0 ] || exit 1; '
-            f"rm -f {remote_pcap} {remote_pid}; "
-            f"nohup {tcpdump} -i any -s 0 -U -w {remote_pcap} >/dev/null 2>&1 & "
-            f"echo $! > {remote_pid}; "
-            f"sleep 1; kill -0 $(cat {remote_pid} 2>/dev/null) 2>/dev/null"
-        )
-        if not provision._adb_root_shell(launch, serial):
-            logger.info("[capture] floor：tcpdump 未能以 root 起或起后即退（无 root / 无抓包权限），带外 pcap 不可用（降级）")
-            return None
-        logger.info("[capture] floor：设备侧 tcpdump 已起（%s → %s，后台+pidfile）", tcpdump, remote_pcap)
-        return _FloorPcap(
-            remote_path=remote_pcap,
-            pid_path=remote_pid,
-            serial=serial,
-            net_start=_snapshot_netstate(serial),  # 开抓网络态基线（漂移检测）
-        )
-    except Exception:
-        logger.exception("[capture] floor：起设备侧 tcpdump 失败（降级，不阻断）")
-        return None
 
 
-# 有效 pcap/pcapng 文件的起始 magic（判本地 floor.pcap 是否真拉回、可解析）。
-_PCAP_MAGICS = (
-    b"\xa1\xb2\xc3\xd4",
-    b"\xa1\xb2\x3c\x4d",
-    b"\xd4\xc3\xb2\xa1",
-    b"\x4d\x3c\xb2\xa1",
-    b"\x0a\x0d\x0d\x0a",
-)
 
 
-def _floor_pcap_valid(local: Path) -> bool:
-    """本地 floor.pcap 是否有效——size ≥ pcap 头 + 起始 magic 认得（拉回 0 字节/半截不算数）。"""
-    try:
-        if not local.is_file() or local.stat().st_size < 24:
-            return False
-        with local.open("rb") as fh:
-            return fh.read(4) in _PCAP_MAGICS
-    except OSError:
-        return False
 
 
-def _stop_floor_pcap(handle: _FloorPcap, out_path: Path) -> Path | None:
-    """停设备侧 tcpdump、adb pull 落盘 ``out/floor.pcap``、**仅在本地有效后**才清设备残留。绝不抛。
-
-    ★证据防丢（P0-3）：pull 失败 / 本地为空 / magic 不认（不可解析）时【绝不删除远端 pcap】——
-    保留在设备侧供手动重拉，只有本地文件 size 有效且 magic 认得后才 rm 远端 pcap。
-    """
-    try:
-        serial = handle.serial
-        # 1) 按 PID 精确 SIGINT（root）令 tcpdump flush 落盘并退出（-INT 留全 pcap 尾）；拿不到
-        #    PID 再退 pkill 兜底。前置 `[ "$(id -u)" = 0 ] || exit 1` 守卫：非 root 的 adb shell 路径
-        #    直接退出，逼 _adb_root_shell 走 su。
-        provision._adb_root_shell(
-            '[ "$(id -u)" = 0 ] || exit 1; '
-            f"kill -INT $(cat {handle.pid_path} 2>/dev/null) 2>/dev/null || pkill -INT tcpdump",
-            serial,
-        )
-        _wait(_FLOOR_FLUSH_GRACE)  # 给 flush + 落盘一点时间
-        # 停抓后再快照网络态，与开抓基线比对 → 漂移则本轮 pcap 可能掺入非目标网络流量（落 sidecar）。
-        _write_floor_netstate(out_path, handle.net_start, _snapshot_netstate(serial))
-        # 2) adb pull 到**唯一临时文件**：要求 _adb 返回成功【且】临时文件 magic/size 有效——
-        #    ★防旧证据误判（P0-3 复审）：若直接拉到固定 floor.pcap，本轮 pull 失败不覆盖旧文件时，
-        #    旧 floor.pcap 会被当本轮成功、随后误删本轮远端证据。临时文件+校验通过才原子替换。
-        local = out_path / _FLOOR_LOCAL_NAME
-        tmp = out_path / (_FLOOR_LOCAL_NAME + ".tmp")
-        try:
-            tmp.unlink(missing_ok=True)  # 清掉上一轮可能残留的临时文件
-        except OSError:
-            logger.debug("[capture] floor：清临时文件失败（忽略）", exc_info=True)
-        pulled_ok = _adb_pull_to(handle.remote_path, tmp, serial) and _floor_pcap_valid(tmp)
-        if not pulled_ok:  # 首拉失败/无效 → chmod 644 兜底再拉（root tcpdump 写的文件常 0600 拉不动）
-            provision._adb_root_shell(f"chmod 644 {handle.remote_path} 2>/dev/null", serial)
-            pulled_ok = _adb_pull_to(handle.remote_path, tmp, serial) and _floor_pcap_valid(tmp)
-        # 3) 本轮确实拉到有效文件才原子替换 floor.pcap + 清远端；否则保留远端供手动重拉（绝不删证据）。
-        if pulled_ok:
-            try:
-                os.replace(tmp, local)
-            except OSError:
-                logger.exception("[capture] floor：替换 floor.pcap 失败（保留远端 pcap）")
-                provision._adb_root_shell(f"rm -f {handle.pid_path}", serial)
-                return None
-            logger.info("[capture] floor：带外 pcap 已拉回 %s（%d 字节）", local, local.stat().st_size)
-            provision._adb_root_shell(f"rm -f {handle.remote_path} {handle.pid_path}", serial)
-            return local
-        try:
-            tmp.unlink(missing_ok=True)  # 失败的临时文件不留
-        except OSError:
-            logger.debug("[capture] floor：清失败临时文件失败（忽略）", exc_info=True)
-        logger.warning(
-            "[capture] floor：带外 pcap 拉回失败/为空/不可解析——【已保留设备侧 %s 未删除】，"
-            "可手动 `adb -s %s pull %s`；仅清 pidfile。",
-            handle.remote_path,
-            serial,
-            handle.remote_path,
-        )
-        provision._adb_root_shell(f"rm -f {handle.pid_path}", serial)  # 只清 pidfile，保留远端 pcap
-        return None
-    except Exception:
-        logger.exception("[capture] floor：收尾设备侧 tcpdump 异常（忽略）")
-        return None
 
 
 # ---------------------------------------------------------------------------
