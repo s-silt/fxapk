@@ -86,7 +86,7 @@ _OTP_KEY_NAMES = frozenset({
 _OTP_DIGITS_RE = re.compile(r"^\s*\d{4,8}\s*$")
 _OTP_KV_RE = re.compile(
     r"""(?i)((?:["']?(?<![A-Za-z0-9_])(?:otp|sms_code|smscode|verify_code|verifycode|vcode|passcode)(?![A-Za-z0-9_])["']?\s*[:=]\s*["']?"""
-    r"""|验证码\s*[:：=]?\s*["']?))\d{4,8}(?!\d)"""
+    r"""|验证码["']?\s*[:：=]?\s*["']?))\d{4,8}(?!\d)"""
 )
 _TELEGRAM_BOT_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])((?i:bot))?\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"
@@ -284,7 +284,11 @@ def _scrub_structure(
         try:
             out: dict[Any, Any] = {}
             for k, v in obj.items():
-                if isinstance(k, str) and k.strip().lower() in _OTP_KEY_NAMES and _is_structured_otp_value(v):
+                if (
+                    isinstance(k, str)
+                    and (k.strip().lower() in _OTP_KEY_NAMES or k.strip().endswith("验证码"))
+                    and _is_structured_otp_value(v)
+                ):
                     if pii_flag is not None:
                         pii_flag[0] = True
                     out[k] = "[REDACTED]"
@@ -295,6 +299,7 @@ def _scrub_structure(
                     and _SKIP_SAFE_RE.fullmatch(v) is not None
                     and (_SKIP_HASH_FORM_RE.fullmatch(v) is not None or _SKIP_PII_VALUE_RE.search(v) is None)
                     and _TELEGRAM_BOT_TOKEN_RE.search(v) is None
+                    and _OTP_KV_RE.search(v) is None
                 ):
                     out[k] = v
                 else:
@@ -1060,17 +1065,21 @@ def _compact_control_chains(
         transforms = [{"step": t.get("step")} for t in (chain.get("transforms") or []) if isinstance(t, dict)]
         decode_chain = [str(s) for s in (chain.get("decode_chain") or [])]
         crypto_recipe = chain.get("crypto_recipe")
+        artifact_sha256 = chain.get("artifact_sha256")
+        material = {"complete": (chain.get("material") or {}).get("complete", "unknown")}
         if redact:
             backends = _scrub_structure(backends, pii_flag)
             gaps = _scrub_structure(gaps, pii_flag)
             transforms = _scrub_structure(transforms, pii_flag)
             decode_chain = _scrub_structure(decode_chain, pii_flag)
             crypto_recipe = _scrub_structure(crypto_recipe, pii_flag)
+            artifact_sha256 = _scrub_structure({"artifact_sha256": artifact_sha256}, pii_flag)["artifact_sha256"]
+            material = _scrub_structure(material, pii_flag)
         out.append({
             "source_url": source_url,
-            "artifact_sha256": chain.get("artifact_sha256"),
+            "artifact_sha256": artifact_sha256,
             "gaps": gaps,
-            "material": {"complete": (chain.get("material") or {}).get("complete", "unknown")},
+            "material": material,
             "transforms": transforms,
             "decoded": bool(chain.get("decoded")),
             "decode_chain": decode_chain,

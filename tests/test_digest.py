@@ -1511,6 +1511,8 @@ def test_a16_identifier_keys_mask_embedded_phone_plus86_and_card_shaped_digits()
         "id_in_token": f"id.{id_card}",
         "fake_algo_prefix": f"user{phone}x:" + "a" * 32,
         "wrong_hash_length": "sha256:" + "a" * 10 + phone + "b" * 11,
+        "otp_kv": "otp:" + "4" * 6,
+        "otp_cn": "验证码:" + "5" * 6,
     }
     checks: list[dict[str, str]] = [
         {"id": value, "status": "warn", "reason": "synthetic"} for value in leaky.values()
@@ -1535,7 +1537,7 @@ def test_a16_identifier_keys_mask_embedded_phone_plus86_and_card_shaped_digits()
     original = copy.deepcopy(report)
     d = build_digest(report, redact=True)
     leaked_blob = json.dumps(d["closure"]["checks"][: len(leaky)], ensure_ascii=False)
-    for leaked in (phone, card16, card19, id_card):
+    for leaked in (phone, card16, card19, id_card, "4" * 6, "5" * 6):
         assert leaked not in leaked_blob, leaked
     out = d["closure"]["checks"]
     assert len(out) == len(checks)
@@ -1554,3 +1556,42 @@ def test_a16_identifier_keys_mask_embedded_phone_plus86_and_card_shaped_digits()
     assert report == original
     raw = build_digest(report, redact=False)
     assert [c["id"] for c in raw["closure"]["checks"][: len(leaky)]] == list(leaky.values())
+
+
+def test_a48_digest_redacts_cn_otp_keys_and_control_chain_passthrough_fields() -> None:
+    """结构化 / JSON 文本里的中文验证码键值，以及 control_chains 的 artifact_sha256、material.complete 都经清洗；合法哈希原样。"""
+    otp_struct, otp_json, otp_sha, otp_material = "1" * 6, "2" * 6, "3" * 6, "4" * 6
+    otp_sms_key = "6" * 6
+    sha = "c" * 64
+    report: dict[str, object] = {
+        "meta": {
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "gaps": ['{"验证码":"' + otp_json + '"}'],
+                "checks": [{"id": "otp-check", "status": "warn", "验证码": otp_struct, "短信验证码": otp_sms_key}],
+            },
+            "control_chains": [
+                {"source_url": "https://cfg.example.test/c.bin", "artifact_sha256": "otp:" + otp_sha,
+                 "material": {"complete": "otp=" + otp_material}, "gaps": [], "backends": []},
+                {"source_url": "https://cfg.example.test/d.bin", "artifact_sha256": sha,
+                 "material": {"complete": True}, "gaps": [], "backends": []},
+            ],
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    import copy
+
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (otp_struct, otp_json, otp_sha, otp_material, otp_sms_key):
+        assert leaked not in blob, leaked
+    assert d["closure"]["checks"][0]["id"] == "otp-check"
+    assert d["control_chains"][1]["artifact_sha256"] == sha
+    assert d["control_chains"][1]["material"] == {"complete": True}
+    assert report == original
+    raw = json.dumps(build_digest(report, redact=False), ensure_ascii=False)
+    assert otp_sha in raw and otp_material in raw
