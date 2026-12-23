@@ -10,7 +10,7 @@ favicon mmh3 可用于 FOFA/Quake/Shodan/Censys 候选检索，但它只是 32 �
 
 ★ 经典踩坑点：必须用 ``base64.encodebytes``（RFC2045 每 76 字符插 ``\\n``），
   不是 ``base64.b64encode``（无换行）——否则算出来的 hash 与测绘平台对不上，
-  丢过去的查询串就是废线索。
+  构造出的测绘查询串就检索不到目标。
 """
 
 from __future__ import annotations
@@ -1038,7 +1038,7 @@ def mmh3_x86_32(data: bytes, seed: int = 0) -> int:
     """纯 Python 实现 MurmurHash3 x86 32-bit，返回**有符号** 32-bit int。
 
     与 C 实现 / Python ``mmh3.hash`` 口径一致（seed=0 时 ``b""→0``、``b"foo"→-156908512``）。
-    这是 Shodan/FOFA favicon hash 所用的有符号口径，办案查询串依赖此值正确。
+    这是 Shodan/FOFA favicon hash 所用的有符号口径，测绘平台查询串依赖此值正确。
     """
     length = len(data)
     h1 = seed & _MASK32
