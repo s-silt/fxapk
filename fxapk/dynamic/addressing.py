@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from fxapk.config.chain import build_control_chains
+from fxapk.config.chain import build_control_chains, control_chain_extra_gaps
 from fxapk.config.runtime_chain import compare_material, review_runtime
 from fxapk.core.jadx_sources import contained
 from fxapk.core.models import Report
@@ -106,7 +106,10 @@ def project_addressing(report: Report, payload: RuntimePayload) -> int:
         old = endpoint.enrichment.get("config_runtime_bindings", [])
         rows = [b for b in old if isinstance(b, dict) and b.get("capture_ref") != namespace] if isinstance(old, list) else []
         endpoint.enrichment["config_runtime_bindings"] = sorted(rows + own, key=lambda b: json.dumps(b, sort_keys=True))
-    report.meta["control_chains"] = build_control_chains(artifacts, report.meta.get("crypto_recipe"), report.endpoints)
+    report.meta["control_chains"] = build_control_chains(
+        artifacts, report.meta.get("crypto_recipe"), report.endpoints,
+        extra_gaps=control_chain_extra_gaps(report.meta),
+    )
     return len(bindings)
 
 

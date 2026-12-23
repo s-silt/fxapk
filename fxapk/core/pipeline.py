@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from fxapk.analyzers.classify import classify_app
 from fxapk.config.asset_score import rank_assets
-from fxapk.config.chain import build_control_chains
+from fxapk.config.chain import build_control_chains, control_chain_extra_gaps
 from fxapk.config.decode import decode_config_blob
 from fxapk.config.fetch import fetch_config_object
 from fxapk.core import appframework, config_probe_run
@@ -1350,13 +1350,6 @@ def _stage_network_attribution(state: _PipelineState) -> None:
         state.meta["network_attribution"] = blob
 
 
-def _control_chain_extra_gaps(meta: dict) -> tuple[str, ...]:
-    capped = meta.get("remote_config_fetch_capped")
-    if isinstance(capped, int) and not isinstance(capped, bool) and capped > 0:
-        return ("budget_exhausted",)
-    return ()
-
-
 def _stage_control_chain(state: _PipelineState) -> None:
     """附加视图：把 config-chain 各段拼成**单一控制链对象**写 meta["control_chains"]——远程配置对象 →
     加密配方 → 解码 → 后端域名/IP + 五层归因（→ IDC）。纯从报告已有数据（remote_config_artifacts +
@@ -1387,7 +1380,7 @@ def _stage_control_chain(state: _PipelineState) -> None:
         state.meta.get("remote_config_artifacts"),
         state.meta.get("crypto_recipe"),
         state.endpoints,
-        extra_gaps=_control_chain_extra_gaps(state.meta),
+        extra_gaps=control_chain_extra_gaps(state.meta),
     )
     if chains:
         state.meta["control_chains"] = chains
@@ -1664,7 +1657,7 @@ def reconcile_hermes_identity_mismatch(report: Report) -> None:
                 artifacts,
                 meta.get("crypto_recipe"),
                 report.endpoints,
-                extra_gaps=_control_chain_extra_gaps(meta),
+                extra_gaps=control_chain_extra_gaps(meta),
             )
             if chains:
                 meta["control_chains"] = chains

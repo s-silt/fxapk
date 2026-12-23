@@ -681,3 +681,70 @@ def test_build_provenance_dex_truncation_isolates_native_visibility_and_quota(mo
     assert vis["sources"]["native"]["visibility"] == "complete"
 
 
+
+
+def _chain_rebuild_report(capped: int | None, art_gaps: list[str]):  # noqa: ANN202
+    from fxapk.config.chain import build_control_chains, control_chain_extra_gaps
+    from fxapk.core.models import Endpoint, Report
+
+    artifact = {
+        "source_url": "https://cfg.example.test/c0.dat",
+        "sha256": "a" * 64,
+        "decoded": True,
+        "domains": ["node.example.test"],
+        "ips": [],
+        "fields": [{"path": "$.domains[0]", "value": "node.example.test"}],
+        "gaps": list(art_gaps),
+    }
+    meta: dict[str, object] = {"remote_config_artifacts": [artifact]}
+    if capped is not None:
+        meta["remote_config_fetch_capped"] = capped
+    endpoints = [Endpoint(kind="domain", value="node.example.test")]
+    meta["control_chains"] = build_control_chains(
+        meta["remote_config_artifacts"], None, endpoints, extra_gaps=control_chain_extra_gaps(meta),
+    )
+    from fxapk.core.visibility import assess
+
+    meta["visibility"] = assess({"meta": meta})
+    return Report(package_name="com.example.synthetic", meta=meta, leads=[], endpoints=endpoints,
+                  findings=[], analyzer_status=[{"name": "manifest", "status": "ran"}])
+
+
+@pytest.mark.parametrize(
+    ("capped", "art_gaps", "expected_gaps"),
+    [
+        (2, [], ["budget_exhausted"]),
+        (None, ["decode_partial"], ["decode_partial"]),
+        (None, ["budget_exhausted"], ["budget_exhausted"]),
+        (2, ["budget_exhausted", "decode_partial"], ["budget_exhausted", "decode_partial"]),
+        (None, [], []),
+        (0, [], []),
+    ],
+    ids=["global-flag-only", "artifact-gap-only", "artifact-budget-only", "both", "neither", "zero-cap"],
+)
+def test_close_report_rebuild_keeps_control_chain_budget_gap(capped, art_gaps, expected_gaps) -> None:  # noqa: ANN001
+    """M2 非阻断项：closure 重建 control_chains 与 pipeline 用同一判定传 extra_gaps，不丢、不重复、不凭空造缺口。"""
+    import copy
+    import json
+
+    from fxapk.core.closure import ClosureConfig, close_report
+    from fxapk.report.json import to_dict
+
+    report = _chain_rebuild_report(capped, art_gaps)
+    before = copy.deepcopy(report.meta["control_chains"])
+    visibility_before = copy.deepcopy(report.meta["visibility"])
+    assert before[0]["gaps"] == expected_gaps
+    artifacts_before = copy.deepcopy(report.meta["remote_config_artifacts"])
+
+    config = ClosureConfig(online=False, require_dynamic=False)
+    close_report(report, config, enrichers=[])
+    first = json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False)
+    close_report(report, config, enrichers=[])
+
+    assert report.meta["control_chains"] == before
+    assert report.meta["control_chains"][0]["gaps"] == expected_gaps
+    assert report.meta["remote_config_artifacts"] == artifacts_before
+    assert json.dumps(to_dict(report), sort_keys=True, ensure_ascii=False) == first
+    assert report.meta["visibility"] == visibility_before
+    resource_partial = report.meta["visibility"]["sources"]["resource"]["visibility"] == "partial"
+    assert resource_partial is bool(capped)

@@ -350,6 +350,14 @@ def _matched_recipe_for_artifact(
     return matched_recipe_id, None
 
 
+def control_chain_extra_gaps(meta: Mapping[str, Any]) -> tuple[str, ...]:
+    """报告级缺口：远程配置抓取达条数上限时，每条控制链都记 ``budget_exhausted``。"""
+    capped = meta.get("remote_config_fetch_capped")
+    if isinstance(capped, int) and not isinstance(capped, bool) and capped > 0:
+        return ("budget_exhausted",)
+    return ()
+
+
 def build_control_chains(
     artifacts: Any,
     recipe: Any,
@@ -609,4 +617,4 @@ def _layer_label(layer: Any, fallback_key: str) -> Any:
     return layer.get("name") or layer.get(fallback_key)
 
 
-__all__ = ["build_control_chains"]
+__all__ = ["build_control_chains", "control_chain_extra_gaps"]
