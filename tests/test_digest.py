@@ -1483,3 +1483,74 @@ def test_a16_identifier_keys_mask_phone_or_id_shaped_values_but_keep_hashes() ->
     assert checks[3]["license_no"] == "LIC-12345678901234"
     raw = build_digest(report, redact=False)
     assert raw["closure"]["checks"][0]["id"] == phone
+
+
+def test_a16_identifier_keys_mask_embedded_phone_plus86_and_card_shaped_digits() -> None:
+    """标识键取值中以分隔符隔开的手机号（含 86/+86/0086 前缀）、18 位证件号和 16–19 位卡号形态数字段照常遮蔽。
+
+    合法哈希、规则编号、枚举、统一社会信用代码与备案号原样；本地报告原值与 redact=False 输出不变。
+    """
+    phone = "139" + "0" * 8  # 合成号码，运行时拼接
+    card16 = "6222" + "0" * 12
+    card19 = "6217" + "1" * 15
+    id_card = "1" * 17 + "X"
+    sha = "1234567890123456" + "a" * 48
+    algo_digest = "sha256:" + "b" * 10 + "1234567890123" + "c" * 41
+    phone_in_hash = "sha256:" + "a" * 10 + phone + "b" * 43
+    md5_with_card = "md5:" + "e" * 8 + card16 + "f" * 8
+    uscc = "91350100M000100Y43"
+    icp = "京ICP备12345678号-1"
+    leaky = {
+        "embedded_dot": f"check.{phone}",
+        "embedded_cjk": f"号码{phone}",
+        "embedded_letter": f"user{phone}x",
+        "plus86": f"+86{phone}",
+        "prefix0086": f"0086{phone}",
+        "card16": f"card-{card16}",
+        "card19": card19,
+        "id_in_token": f"id.{id_card}",
+        "fake_algo_prefix": f"user{phone}x:" + "a" * 32,
+        "wrong_hash_length": "sha256:" + "a" * 10 + phone + "b" * 11,
+    }
+    checks: list[dict[str, str]] = [
+        {"id": value, "status": "warn", "reason": "synthetic"} for value in leaky.values()
+    ]
+    checks += [
+        {"id": "B1-2.origin", "status": "ok", "check_id": sha, "sha256": sha},
+        {"id": "check.20261222123456", "status": "fail", "digest": algo_digest},
+        {"id": "license", "status": "ok", "license_no": uscc},
+        {"id": "icp", "status": "ok", "license_no": icp},
+        {"id": "ts", "status": "ok", "return_id": "ret-1798000000000"},
+        {"id": "hash-forms", "status": "ok", "digest": phone_in_hash, "chain_hash": md5_with_card,
+         "prev_hash": "a" * 10 + phone + "b" * 43},
+    ]
+    report: dict[str, object] = {
+        "meta": {"closure": {"status": "partial", "targets": [], "gaps": [], "checks": checks}},
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    import copy
+
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    leaked_blob = json.dumps(d["closure"]["checks"][: len(leaky)], ensure_ascii=False)
+    for leaked in (phone, card16, card19, id_card):
+        assert leaked not in leaked_blob, leaked
+    out = d["closure"]["checks"]
+    assert len(out) == len(checks)
+    assert [c["status"] for c in out] == [c["status"] for c in checks]
+    assert out[0]["id"].startswith("check.")
+    assert out[3]["id"].startswith("+")
+    tail = out[len(leaky):]
+    assert tail[0] == {"id": "B1-2.origin", "status": "ok", "check_id": sha, "sha256": sha}
+    assert tail[1]["id"] == "check.20261222123456" and tail[1]["digest"] == algo_digest
+    assert tail[2]["license_no"] == uscc
+    assert tail[3]["license_no"] == icp
+    assert tail[4]["return_id"] == "ret-1798000000000"
+    assert tail[5]["digest"] == phone_in_hash
+    assert tail[5]["chain_hash"] == md5_with_card
+    assert tail[5]["prev_hash"] == "a" * 10 + phone + "b" * 43
+    assert report == original
+    raw = build_digest(report, redact=False)
+    assert [c["id"] for c in raw["closure"]["checks"][: len(leaky)]] == list(leaky.values())

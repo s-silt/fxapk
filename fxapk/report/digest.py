@@ -71,8 +71,14 @@ _WIN_USER_TRAIL_RE = re.compile(
 )
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
 _SKIP_SAFE_RE = re.compile(r"[A-Za-z0-9_.:+\-\u4e00-\u9fff]{1,160}")
-# 标识键取值整体为国内手机号或 18 位证件号形态时不放行（邮箱含 @，已不在放行字符集内）。
-_SKIP_PII_VALUE_RE = re.compile(r"1[3-9]\d{9}|\d{17}[\dXx]")
+_SKIP_HASH_FORM_RE = re.compile(
+    r"(?i:md5:)?[0-9a-fA-F]{32}|(?i:sha-?1:)?[0-9a-fA-F]{40}|(?i:sha-?256:)?[0-9a-fA-F]{64}"
+    r"|(?i:sha-?384:)?[0-9a-fA-F]{96}|(?i:sha-?512:)?[0-9a-fA-F]{128}"
+)
+_SKIP_PII_VALUE_RE = re.compile(
+    r"(?<!\d)(?:(?:00)?86)?1[3-9]\d{9}(?!\d)"
+    r"|(?<![A-Za-z0-9])(?:\d{17}[\dXx]|\d{16,19})(?![A-Za-z0-9])"
+)
 _OBJECT_STORE_URL_RE = re.compile(r'(?i)(?<![A-Za-z0-9_])(?:s3|gs|oss|cos|obs)://[^\s"<>\`]+')
 _OTP_KEY_NAMES = frozenset({
     "otp", "sms_code", "smscode", "verify_code", "verifycode", "vcode", "passcode",
@@ -287,7 +293,7 @@ def _scrub_structure(
                     and k in _SCRUB_SKIP_KEYS
                     and isinstance(v, str)
                     and _SKIP_SAFE_RE.fullmatch(v) is not None
-                    and _SKIP_PII_VALUE_RE.fullmatch(v) is None
+                    and (_SKIP_HASH_FORM_RE.fullmatch(v) is not None or _SKIP_PII_VALUE_RE.search(v) is None)
                     and _TELEGRAM_BOT_TOKEN_RE.search(v) is None
                 ):
                     out[k] = v

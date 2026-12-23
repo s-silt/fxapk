@@ -29,8 +29,9 @@ fxapk 会提取个人隐私数据 / 钱包私钥助记词 / 后端凭据 / 运�
      长数字串这几类**有固定形态**的东西。例外：``control_chains`` 的 ``source_url`` 先整体经
      :func:`redact_url` 去掉 userinfo、查询串与片段，再做除 URL 外的同一套清洗；``id``、``status``、
      ``check_id``、各类哈希等标识 / 枚举键（``report.digest._SCRUB_SKIP_KEYS``）的取值若只含
-     字母数字与少量符号且不含 Telegram bot token，则原样保留；取值整体为国内手机号或 18 位
-     证件号形态时仍遮蔽。``remote_config_artifacts`` 不进入 digest，只留在本地报告。
+     字母数字与少量符号且不含 Telegram bot token，则原样保留；取值中含国内手机号（可带 86 /
+     0086 / +86 前缀，前后不接数字）、或前后不接字母数字的 18 位证件号与 16–19 位卡号形态数字段时
+     仍遮蔽。``remote_config_artifacts`` 不进入 digest，只留在本地报告。
 
   这两条之外不保证脱敏（digest 另会遮蔽 OTP 键值、宿主机用户目录路径等少数固定形态）。姓名、
   地址、护照号、境外号码这类没有稳定形态的东西任何位置都抹不掉，**别把它当成「输出已净化」**。

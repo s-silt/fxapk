@@ -38,7 +38,7 @@ fxapk 是跨平台（Android/iOS/Windows）调证取证分析 CLI：按能力门
 |---|---|---|
 | `analyze` 默认联网 | 筛选后的域名/IP 交给 WHOIS、RDAP、备案、测绘等第三方；DNS 查询可能被解析器观察。不主动访问样本业务 URL，但不能说"零流量" | `--offline`；预演用 `--enrichment-dry-run` |
 | `doctor` / `auto` 默认改设备 | `doctor` 部署 frida-server、装抓包 CA；`auto` 安装样本、尝试脱壳、跑原版基线。去壳重打包另受双门约束（见 §4） | `doctor --no-fix`；`auto` 只在已授权的专用测试机跑 |
-| `digest` 默认有限脱敏 | 高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏 `CONFIG_KEY` `key=[REDACTED]`、带查询串/片段/凭据的 URL）被遮蔽；线索自由文本、findings 标题与 visibility/closure/overseas_targets/control_chains 投影里的 URL 和固定形态隐私（邮箱/手机号/证件号/长数字串）也被遮蔽（id/status/哈希等标识字段原样，整体为手机号/证件号形态的除外）；姓名、地址、境外号码等无固定形态内容不遮蔽 | 要原值加 `--no-redact`，那份输出别再贴给第三方 |
+| `digest` 默认有限脱敏 | 高敏类别值（含云凭据 `provider:key=[REDACTED]`、高敏 `CONFIG_KEY` `key=[REDACTED]`、带查询串/片段/凭据的 URL）被遮蔽；线索自由文本、findings 标题与 visibility/closure/overseas_targets/control_chains 投影里的 URL 和固定形态隐私（邮箱/手机号/证件号/长数字串）也被遮蔽（id/status/哈希等标识字段原样，含手机号/证件号/卡号形态数字段的除外）；姓名、地址、境外号码等无固定形态内容不遮蔽 | 要原值加 `--no-redact`，那份输出别再贴给第三方 |
 
 设备排查默认先 `fxapk doctor --no-fix`；修复前核对该设备和操作类别的授权。专用测试机身份不等于清数据、替换样本或行为修改授权。
 
