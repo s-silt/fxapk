@@ -152,6 +152,7 @@ META_WRITE_CATEGORIES = {
     'runtime_sensitive_apis': 'signal',
     'runtime_traced': 'coverage',
     'runtime_variant': 'signal',
+    'device_clock_skew_ms': 'record',
     'ui_observations': 'record',
 }
 META_WRITE_KEYS = frozenset(META_WRITE_CATEGORIES)
@@ -353,6 +354,21 @@ def merge_runtime_variant(report: Report, runtime_report_path: str) -> str:
         return ""
     report.meta["runtime_variant"] = variant
     return variant
+
+
+def merge_device_clock_skew(report: Report, runtime_report_path: str) -> int | None:
+    """把 ``runtime_report.json`` 的 ``device_clock_skew_ms``（设备减宿主机，整数毫秒）拷进报告 meta。
+
+    只作时间对齐注记，不参与任何闭环门控。本轮缺失或不是整数 → 清掉旧值、返回 None：
+    上一轮的偏移不能套到本轮的观测上。
+    """
+    payload = _read_runtime_payload(runtime_report_path)
+    skew = payload.get("device_clock_skew_ms") if isinstance(payload, Mapping) else None
+    if type(skew) is not int:
+        report.meta.pop("device_clock_skew_ms", None)
+        return None
+    report.meta["device_clock_skew_ms"] = skew
+    return skew
 
 
 def load_runtime_endpoints(runtime_report_path: str) -> list[Endpoint]:
@@ -2751,6 +2767,7 @@ def _merge_and_rerender(
         variant = merge_runtime_variant(report, rr_path)  # P0-a：original/modified 轮标注 → report.meta
         if variant:
             stats["runtime_variant"] = variant
+        merge_device_clock_skew(report, rr_path)
         payload = _read_runtime_payload(rr_path)
         report.meta["runtime_report_input"] = _retain_input_receipt(
             report.meta.get("runtime_report_input"), input_receipt(payload),

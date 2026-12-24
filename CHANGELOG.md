@@ -18,6 +18,10 @@
 - 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
 - 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口（#414）。
 
+### 推送/RTC 目录与文书时间窗注记（C4a）
+- 厂商受理目录新增 `push_saas`、`rtc_saas` 通用清单与极光、个推、友盟推送、即构 ZEGO 条目，声网 Agora 改用 `rtc_saas`。
+- `capture` 测量设备时钟偏移写入运行时报告，合并为 `meta.device_clock_skew_ms`；本地文书末尾新增「观测时间窗与时钟校准」小节（UTC+8），不进 `digest`。
+
 ### 历史解析隔离、NRD 与离线源站计划（C3）
 - `case close` 新增 `--incident-at`。被动 DNS 历史解析 IP 只进 `historical_resolution_targets`，按时间窗区分当前案件证据与批次参考，闭环恒 `partial`；当前解析字段不受影响。
 - 结案目标新增 `registration_age`（短命 NRD 标记）与 `ct_related`；`meta.closure.origin_check_plan` 汇总候选源站 IP，纯离线不执行。
