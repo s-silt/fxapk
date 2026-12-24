@@ -12,7 +12,12 @@ readable regions prioritizing `(deleted)` DEX/jar/apk/vdex, `memfd:`, app-privat
 anonymous mappings (excluding `/system/`, `/apex/`, `/vendor/`, `boot.art/oat/vdex`), chunks
 regions `> 8 MiB` into page-aligned slices within the 32-chunk / 32 MiB budget, inventories
 CompactDEX (`cdex001`) alongside carved standard DEX, and feeds unique DEX files into offline
-`analyze --offline --extra-dex`. JSON `<plan>` and manual `ranges` remain fully supported as an
+`analyze --offline --extra-dex`. For CompactDEX it also reads the string table through the shared
+data section (`begin + data_off`, Android 12–16 vdex layout) when those bytes fall inside the captured
+ranges, writing `capture/cdex_strings/<address>.json` (64 Ki strings / 4 MiB per run); entries outside
+the captured bytes are counted as `out_of_range` and flagged `cdex_shared_data_outside_selected_range`.
+When `.so` files are mapped straight from `base.apk` (`extractNativeLibs="false"`), the capture stage
+records `apk_mapped_native_libs` (APK member, member offset, mapping start) from `maps.txt`. JSON `<plan>` and manual `ranges` remain fully supported as an
 optional override.
 
 The original APK and every supplied offline input require SHA-256. Output must
@@ -116,8 +121,13 @@ Example function task (`add.bin`: `0000018bc0035fd6`, add x0,x0,x1; ret):
 ```
 
 `format: "elf"` maps AArch64 little-endian PT_LOAD segments with permissions;
-entry is an ELF virtual address and `base` is the load bias. Dynamic-linker/TLS
-segments are explicitly unsupported. Raw mode requires explicit function bytes
+entry is an ELF virtual address and `base` is the load bias. TLS segments are
+unsupported. Shared objects with `PT_DYNAMIC` get their RELA relocations applied
+(`R_AARCH64_RELATIVE`, and `ABS64`/`GLOB_DAT`/`JUMP_SLOT` against local symbols);
+external imports point at trap slots. A stub declared as `{"symbol": "<import>",
+"return_value": n, "reason": "..."}` answers that import; calling any other import
+stops with `unresolved_import_called` and lists it in `unresolved_imports`. `.bss`
+(memory beyond file size) is zero-filled. Raw mode requires explicit function bytes
 and entry offset. AAPCS64 x0–x7 arguments support integers or bounded buffers:
 `{"hex":"00","size":1,"expected_hex":"07"}`. SP/LR and a return sentinel
 are initialized. Missing memory/imports, system instructions, budget exhaustion

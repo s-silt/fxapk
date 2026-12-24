@@ -657,6 +657,9 @@ def analyze(
         if (split_input or dir_bundle_input) and dynamic:
             typer.echo(_SINGLE_APK_REQUIRED, err=True)
             raise typer.Exit(code=2)
+        if split_input and split_receipt.get("input_kind") != "directory":
+            # Hermes 阶段据此重读外层容器、按 sample_sha256 绑定后暂存含 HBC 的分包。
+            setattr(ctx, "_split_container_path", str(apk))
         # adb_path() blocks commands, but the ownership check itself opens a socket.
         probe_device = (
             ctx_platform == "android"
@@ -773,6 +776,29 @@ def analyze(
                         coverage_gaps=["sample_sha256_mismatch"],
                     )
                     _invalidate_hermes_after_identity_change(report)
+            elif split_input:
+                split_receipt_hermes = report.meta.get("hermes_analysis")
+                # split 上只有带双哈希的回执可信：ok/partial 却缺 member_sha256 同样作废。
+                if isinstance(split_receipt_hermes, dict) and (
+                    "member_sha256" in split_receipt_hermes
+                    or split_receipt_hermes.get("status") in ("ok", "partial")
+                ):
+                    raw_sources = split_receipt.get("file_sources")
+                    verified_file_sources = {
+                        src.get("split_sha256")
+                        for src in (raw_sources.values() if isinstance(raw_sources, dict) else ())
+                        if isinstance(src, dict)
+                    }
+                    if not (
+                        split_receipt_hermes.get("container_sha256") == report.meta.get("sample_sha256")
+                        and split_receipt_hermes.get("member_sha256") in verified_file_sources
+                    ):
+                        report.meta["hermes_analysis"] = _hermes_base_receipt(
+                            status="failed",
+                            reason="sample_sha256_mismatch",
+                            coverage_gaps=["sample_sha256_mismatch"],
+                        )
+                        _invalidate_hermes_after_identity_change(report)
             elif "hermes_analysis" not in report.meta:
                 if hermes_explicit or (
                     not hermes_ran_in_pipeline and any(probe_hermes_candidates(apk, limit=1))

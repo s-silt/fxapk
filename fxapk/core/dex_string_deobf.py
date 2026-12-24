@@ -340,6 +340,57 @@ class _CmpInfo:
     rb_deps: _Deps
     target: int
 
+#: 内联解密循环里“元素 → 结果”可识别的算术链总步数上限（含与密钥的那一步 xor）。
+_MAX_CHAIN_STEPS = 3
+#: add / sub（含 2addr、lit16、lit8 与 rsub）：(r2a, l16, rr, lit8) 四种编码。
+_ADD_OPS, _SUB_OPS = (0xB0, 0xD0, 0x90, 0xD8), (0xB1, 0xD1, 0x91, 0xD9)
+_KEY_STEP = ("K",)
+
+
+def _elem_parts(val: Any) -> tuple[Any, ...] | None:
+    """``("elem", arr, ew, idx, pc[, pre])`` → ``(arr, ew, idx, pc, pre)``；其余返回 None。"""
+    if isinstance(val, tuple) and val and val[0] == "elem" and len(val) in (5, 6):
+        return (*val[1:5], val[5] if len(val) == 6 else ())
+    return None
+
+
+def _apply_chain(x: int, key: int, chain: tuple[tuple[Any, ...], ...], mask: int) -> int:
+    for step in chain:
+        kind = step[0]
+        x = (x ^ key) if kind == "K" else (x + step[1]) if kind == "a" else (step[1] - x) if kind == "r" else (x ^ step[1])
+        x &= mask
+    return x
+
+
+def _arith_step(op: int, lit: int, lit_is_left: bool) -> tuple[str, int]:
+    """把 ``v ⊕ lit`` 规范成链上的一步：add → ("a", lit)，sub → ("a", -lit)，rsub / ``lit - v`` → ("r", lit)。"""
+    if op in _ADD_OPS:
+        return ("a", lit)
+    return ("r", lit) if (op in (0xD1, 0xD9) or lit_is_left) else ("a", -lit)
+
+
+def _chain_extend(op: int, parts: tuple[int, int, int, Any], regs: dict[int, Any], kdeps: dict[int, _Deps]) -> tuple[int, Any] | None:
+    """在元素（前置步）或已与密钥 xor 的候选（后置步）上追加一步 ``± 常量`` / ``^ 常量``。
+
+    另一操作数须为不依赖数组的纯常量；不适用时返回 None，交回原有处理（下标自增等不受影响）。
+    """
+    dst, lr, rreg, rval = parts
+    lv = regs.get(lr)
+    if isinstance(lv, tuple) and lv and lv[0] in ("elem", "xor") and type(rval) is int and (rreg < 0 or not kdeps.get(rreg)):
+        sym, const, const_left = lv, rval, False
+    elif rreg >= 0 and isinstance(rval, tuple) and rval and rval[0] in ("elem", "xor") and type(lv) is int and not kdeps.get(lr):
+        sym, const, const_left = rval, lv, True
+    else:
+        return None
+    step = ("x", const) if op in _XOR_OPS else _arith_step(op, const, const_left)
+    if sym[0] == "xor" and len(sym) == 2:
+        kept = tuple((*c[:7], (*c[7], step)) for c in sym[1] if len(c[7]) < _MAX_CHAIN_STEPS)
+        return dst, (("xor", kept) if kept else None)
+    if op in _XOR_OPS or (el := _elem_parts(sym)) is None:
+        return None  # 元素与常量的 xor 就是密钥那一步，交回原处理。
+    return dst, (("elem", el[0], el[1], el[2], el[3], (*el[4], step)) if len(el[4]) + 2 <= _MAX_CHAIN_STEPS else None)
+
+
 @dataclass(frozen=True, slots=True)
 class _LoopCand:
     aput_pc: int
@@ -356,6 +407,7 @@ class _LoopCand:
     key_spec: bytes | int
     key_deps: _Deps
     width: int
+    chain: tuple[tuple[Any, ...], ...] = (_KEY_STEP,)
 
 @dataclass(frozen=True, slots=True)
 class _LoopEnv:
@@ -388,7 +440,7 @@ def _binop_lr(op: int, w0: int, words: tuple[int, ...], pc: int, regs: dict[int,
     return dst, lreg, rreg, rval
 
 def _pair_xor(a: tuple[Any, ...], b: tuple[Any, ...], xpc: int) -> tuple[Any, ...] | None:
-    if type(a[2]) is not int:
+    if type(a[2]) is not int or a[4] or b[4]:
         return None
     if isinstance(b[2], tuple) and len(b[2]) == 5 and b[2][0] == "rem" and b[2][1] == a[2] and b[2][2] == len(b[0]):
         kids = frozenset(((id(b[0]), b[3]),)) | b[2][4]
@@ -396,7 +448,7 @@ def _pair_xor(a: tuple[Any, ...], b: tuple[Any, ...], xpc: int) -> tuple[Any, ..
         kids = frozenset(((id(b[0]), b[3]),))
     else:
         return None
-    return (a[0], bytes(b[0]), kids, a[2], min(a[3], b[3]), 1, xpc)
+    return (a[0], bytes(b[0]), kids, a[2], min(a[3], b[3]), 1, xpc, (_KEY_STEP,))
 
 def _has_any_in(pcs: list[int], lo: int, hi: int) -> bool:
     return bisect_left(pcs, lo) < bisect_right(pcs, hi)
@@ -644,8 +696,8 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         sget_live.add(id(ba))
         return ba
 
-    def _add_conf(snap: bytes | tuple[int, ...], ks: bytes | int, wd: int, coff: int) -> None:
-        (setattr(b, "budget_exhausted", True) if len(confirmed) >= 64 else confirmed.append((snap, ks, wd, coff))) if len(snap) >= 4 else None
+    def _add_conf(snap: bytes | tuple[int, ...], ks: bytes | int, wd: int, coff: int, chain: tuple[tuple[Any, ...], ...] = (_KEY_STEP,)) -> None:
+        (setattr(b, "budget_exhausted", True) if len(confirmed) >= 64 else confirmed.append((snap, ks, wd, coff, chain))) if len(snap) >= 4 else None
 
     def _emit(raw: bytes, kind: str, coff: int) -> None:
         if b.recovered_count >= b.max_recovered:
@@ -736,7 +788,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 _unk_write(pc)
             elif (dw := 1 if isinstance(arr, bytearray) else 2) == ew and isinstance(val, tuple) and len(val) == 2 and val[0] == "xor":
                 if in_loop and type(idx) is not int:
-                    grp = tuple(_LoopCand(pc, agp, xpc, ir, isinstance(sa, bytearray), id(sa), len(sa), bytes(sa) if isinstance(sa, bytearray) else tuple(sa), dw == 1, id(arr), len(arr), ks, kids, wd) for sa, ks, kids, xir, agp, wd, xpc in val[1] if ir == xir and wd == dw and len(sa) >= 4 and id(sa) not in dirty and not (isinstance(ks, bytes) and any(ka in dirty for ka, _ in kids)))
+                    grp = tuple(_LoopCand(pc, agp, xpc, ir, isinstance(sa, bytearray), id(sa), len(sa), bytes(sa) if isinstance(sa, bytearray) else tuple(sa), dw == 1, id(arr), len(arr), ks, kids, wd, ch) for sa, ks, kids, xir, agp, wd, xpc, ch in val[1] if ir == xir and wd == dw and len(sa) >= 4 and id(sa) not in dirty and not (isinstance(ks, bytes) and any(ka in dirty for ka, _ in kids)))
                     if grp:
                         lcands.append(grp)
                 _, _ = _drop_clinit_enc(arr), _mark(arr, 1 if in_loop else 2, True, pc)
@@ -796,11 +848,13 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         elif op in _REM_OPS:
             dst, lr, rreg, rv = _binop_lr(op, w0, words, pc, regs, 0xB4, 0xD4, 0x94)
             _put(dst, ("rem", lr, rv, pc, kdeps.get(rreg, _NO_DEPS)) if (type(rv) is int and rv > 0 and type(regs.get(lr)) is not int) else None)
+        elif (op in _XOR_OPS or op in _ADD_OPS or op in _SUB_OPS) and (ext := _chain_extend(op, _binop_lr(op, w0, words, pc, regs, *((0xB7, 0xD7, 0x97) if op in _XOR_OPS else _ADD_OPS[:3] if op in _ADD_OPS else _SUB_OPS[:3])), regs, kdeps)) is not None:
+            _put(*ext)
         elif op in _XOR_OPS:
             dst, lr, rreg, rv = _binop_lr(op, w0, words, pc, regs, 0xB7, 0xD7, 0x97)
             lv, ld, rd = regs.get(lr), kdeps.get(lr, _NO_DEPS), kdeps.get(rreg, _NO_DEPS)
-            el, er = (lv[1:] if (isinstance(lv, tuple) and len(lv) == 5 and lv[0] == "elem") else None), (rv[1:] if (isinstance(rv, tuple) and len(rv) == 5 and rv[0] == "elem") else None)
-            _put(dst, ("xor", ((el[0], rv, rd, el[2], el[3], el[1], pc),)) if (el and type(el[2]) is int and type(rv) is int) else (("xor", ((er[0], lv, ld, er[2], er[3], er[1], pc),)) if (er and type(er[2]) is int and type(lv) is int) else ((("xor", opts) if (opts := tuple(c for c in (_pair_xor(el, er, pc), _pair_xor(er, el, pc)) if c is not None)) else None) if (el and er and el[1] == er[1] == 1 and isinstance(el[0], bytearray) and isinstance(er[0], bytearray)) else ((lv ^ rv) if (type(lv) is int and type(rv) is int) else None))), type(lv) is int and type(rv) is int, (ld | rd) if (type(lv) is int and type(rv) is int) else _NO_DEPS)
+            el, er = _elem_parts(lv), _elem_parts(rv)
+            _put(dst, ("xor", ((el[0], rv, rd, el[2], el[3], el[1], pc, (*el[4], _KEY_STEP)),)) if (el and type(el[2]) is int and type(rv) is int) else (("xor", ((er[0], lv, ld, er[2], er[3], er[1], pc, (*er[4], _KEY_STEP)),)) if (er and type(er[2]) is int and type(lv) is int) else ((("xor", opts) if (opts := tuple(c for c in (_pair_xor(el, er, pc), _pair_xor(er, el, pc)) if c is not None)) else None) if (el and er and el[1] == er[1] == 1 and isinstance(el[0], bytearray) and isinstance(er[0], bytearray)) else ((lv ^ rv) if (type(lv) is int and type(rv) is int) else None))), type(lv) is int and type(rv) is int, (ld | rd) if (type(lv) is int and type(rv) is int) else _NO_DEPS)
         elif op in _INV_ALL or op in _ESC_INV:
             mid, aregs = _inv_args(op, words, pc)
             cregs, h, keep_ar, is_pure_std = (aregs if op in _INV_STATIC else aregs[1:]), (helpers.get(mid) if (op in _INV_ALL and not clinit) else None), set(), False
@@ -880,10 +934,20 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 break
             hit = next((c for c in grp if _loop_ok(c, env)), None)
             if hit is not None:
-                _add_conf(hit.src_snap, hit.key_spec, hit.width, hit.xor_pc)
-        for data_arr, key_spec, width, coff in confirmed:
+                _add_conf(hit.src_snap, hit.key_spec, hit.width, hit.xor_pc, hit.chain)
+        for data_arr, key_spec, width, coff, chain in confirmed:
             if _over(b, dl):
                 break
+            if chain != (_KEY_STEP,):
+                mask = 0xFF if width == 1 else 0xFFFF
+                keys: bytes | tuple[int] = key_spec if isinstance(key_spec, bytes) else (int(key_spec),)
+                if not keys:
+                    continue
+                vals = [_apply_chain(c, keys[i % len(keys)], chain, mask) for i, c in enumerate(data_arr[:cap])]
+                raw = bytes(vals) if width == 1 else ("".join(chr(c) for c in vals).encode("utf-8") if not any(0xD800 <= c <= 0xDFFF for c in vals) else b"")
+                if raw:
+                    _emit(raw, "inline_arith_xor", coff)
+                continue
             if raw := (_cxor(data_arr, key_spec if isinstance(key_spec, bytes) else bytes([key_spec & 0xFF]), cap) if (width == 1 and isinstance(data_arr, (bytes, bytearray))) else ("".join(chr((c ^ key_spec) & 0xFFFF) for c in data_arr).encode("utf-8") if (width == 2 and isinstance(data_arr, (list, tuple)) and len(data_arr) <= cap and type(key_spec) is int and not any(0xD800 <= ((c ^ key_spec) & 0xFFFF) <= 0xDFFF for c in data_arr)) else b"")):
                 _emit(raw, "inline_xor", coff)
 

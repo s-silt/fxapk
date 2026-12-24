@@ -79,7 +79,11 @@ canonical string extraction (`status="partial"`, `mode="aot_static_only"`,
 snapshot heuristic static extraction (`status="partial"`,
 `mode="aot_static_only"`, outer `reason="toolchain_not_configured_aot_static_fallback"`,
 nested `aot_static.reason="ios_isolate_heuristic_scan"`,
-`runtime_observed=false`). Missing plugins, APK/IPA identity mismatches, or
+`runtime_observed=false`). For Windows desktop ZIP inputs with exactly one
+`<root>/data/app.so` (ELF, x86-64 or AArch64) next to `<root>/flutter_windows.dll`,
+`auto` runs the same bounded isolate-snapshot heuristic on `app.so`
+(`aot_static.reason="windows_isolate_heuristic_scan"`, `basis="heuristic_static"`);
+EXE, MSI and directory inputs are not scanned. Missing plugins, APK/IPA identity mismatches, or
 incompatible explicit toolchains still record explicit coverage errors while
 other analyzers continue. `off` skips deep analysis. `required` strictly
 requires a full Blutter run (`status="ok"`) and returns a nonzero exit after

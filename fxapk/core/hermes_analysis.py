@@ -903,23 +903,128 @@ def _verify_apk_identity(apk_path: Path, expected_sha256: str) -> str | None:
     return None
 
 
+def _split_hermes_member(ctx: Any) -> tuple[str, str, int] | None:
+    """Pick the split APK (container path, sha256, other holder count) that holds HBC / RN bundle members.
+
+    Only split *archives* qualify: their outer container hash is ``sample_sha256``.
+    The member hash comes from the verified ``file_sources`` table, never from disk.
+    """
+    report = getattr(ctx, "main_dex_report", None) or {}
+    split = report.get("split_bundle")
+    if not isinstance(split, dict) or split.get("input_kind") == "directory":
+        return None
+    sources = split.get("file_sources")
+    members = split.get("members")
+    if not isinstance(sources, dict) or not isinstance(members, list):
+        return None
+    holders: dict[str, str] = {}
+    rank: dict[str, int] = {}
+    for src in sources.values():
+        if not isinstance(src, dict):
+            continue
+        name = src.get("split_member_path")
+        if isinstance(name, str) and (name.lower().endswith(".hbc") or name == _RN_BUNDLE
+                                      or (name.startswith("assets/") and name.lower().endswith(".bundle"))):
+            sid = str(src.get("split_id", ""))
+            holders.setdefault(sid, str(src.get("split_sha256", "")))
+            # 显式 .hbc 与默认 RN bundle 优先于其它 .bundle（后者常是普通 JS）。
+            rank[sid] = min(rank.get(sid, 2), 0 if name.lower().endswith(".hbc") else 1 if name == _RN_BUNDLE else 2)
+    for split_id in sorted(holders, key=lambda sid: (rank[sid], sid)):
+        for member in members:
+            if (isinstance(member, dict) and member.get("split_id") == split_id
+                    and member.get("sha256") == holders[split_id] and isinstance(member.get("path"), str)):
+                return member["path"], holders[split_id], len(holders) - 1
+    return None
+
+
+def _materialize_split_member(
+    container: Path, container_sha256: str, member_path: str, member_sha256: str, scratch: Path,
+) -> Path | str:
+    """Re-read the container, bind it to ``sample_sha256`` and stage one verified split APK."""
+    import fxapk.core.apk as apk_facade
+    from fxapk.core.evidence_archive import BoundedApkZip, Limits, read_bounded_regular_file
+
+    try:
+        raw = read_bounded_regular_file(container, apk_facade._SPLIT_TOTAL_BYTES)
+    except (OSError, ArchiveError, ValueError):
+        return "apk_read_failed"
+    if hashlib.sha256(raw).hexdigest() != container_sha256:
+        return "sample_sha256_mismatch"
+    try:
+        archive = BoundedApkZip(raw, Limits(
+            archive_bytes=apk_facade._SPLIT_TOTAL_BYTES, total_bytes=apk_facade._SPLIT_TOTAL_BYTES,
+            member_bytes=apk_facade._SPLIT_APK_BYTES, members=512, metadata_bytes=1024**2,
+        ), time.monotonic() + 30)
+        data = archive.read(member_path, apk_facade._SPLIT_APK_BYTES)
+    except (ArchiveError, zipfile.BadZipFile, KeyError, UnicodeError, zlib.error, EOFError, NotImplementedError):
+        return "archive_decode_failed"
+    if hashlib.sha256(data).hexdigest() != member_sha256:
+        return "split_member_sha256_mismatch"
+    staged = scratch / "split-member.apk"
+    staged.write_bytes(data)
+    return staged
+
+
 def run_hermes_stage(state: Any) -> None:
-    """Run offline isolated Hermes bytecode intake when HBC members exist or required."""
+    """Run offline isolated Hermes bytecode intake when HBC members exist or required.
+
+    Split archives: the split APK holding HBC members is staged to a temp file and handed to the
+    worker with ``expected_sha256`` = its ``file_sources`` member hash; the receipt and evidence
+    carry ``container_sha256`` (== ``meta.sample_sha256``) and ``member_sha256``.
+    """
     mode = getattr(state.config, "hermes", "auto")
     if mode not in {"auto", "off", "required"}:
         raise ValueError("invalid_hermes_mode")
+    if state.platform != "android" or mode == "off":
+        _run_hermes_stage(state)
+        return
+    member = _split_hermes_member(state.ctx)
+    container = getattr(state.ctx, "_split_container_path", "")
+    container_sha256 = getattr(state.ctx, "sample_sha256", "")
+    if member is None or not isinstance(container, str) or not container or not _is_valid_sha256(container_sha256):
+        _run_hermes_stage(state)
+        return
+    member_path, member_sha256, unscanned = member
+    identity = {"container_sha256": container_sha256, "member_sha256": member_sha256}
+    first_new = len(state.endpoints)
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="fxapk-hermes-split-") as tmp:
+        staged = _materialize_split_member(Path(container), container_sha256, member_path, member_sha256, Path(tmp))
+        if isinstance(staged, str):
+            _record_stage_outcome(state, mode=mode, metadata=_base_metadata(
+                status="failed", reason=staged, coverage_gaps=[staged]))
+        else:
+            _run_hermes_stage(state, staged=(staged, member_sha256))
+    receipt = state.meta.get("hermes_analysis")
+    if isinstance(receipt, dict) and unscanned:
+        # 只暂存一个分包：其余含 HBC / bundle 的分包未扫，不得报完整。
+        receipt["coverage_gaps"] = sorted({*receipt.get("coverage_gaps", []), "split_hermes_members_not_scanned"})
+        if receipt.get("status") == "ok":
+            receipt["status"] = "partial"
+    if isinstance(receipt, dict):
+        receipt.update(identity)
+    for endpoint in state.endpoints[first_new:]:
+        for ev in endpoint.evidences:
+            if ev.source == "derived-hermes" and isinstance(ev.provenance, dict):
+                ev.provenance.update(apk_sha256=container_sha256, container_sha256=container_sha256,
+                                     member_sha256=member_sha256)
+
+
+def _run_hermes_stage(state: Any, *, staged: tuple[Path, str] | None = None) -> None:
+    mode = getattr(state.config, "hermes", "auto")
     if state.platform not in {"android", "ios"} or mode == "off":
         return
 
     main_dex_rep = getattr(state.ctx, "main_dex_report", None) or {}
     split_receipt = main_dex_rep.get("split_bundle")
     dir_receipt = main_dex_rep.get("directory_bundle")
-    split_input = split_receipt is not None or (
+    split_input = staged is None and (split_receipt is not None or (
         isinstance(dir_receipt, dict) and dir_receipt.get("input_kind") == "directory"
-    )
+    ))
     apk_path_raw = getattr(state.ctx, "apk_path", "")
     has_apk = isinstance(apk_path_raw, str) and bool(apk_path_raw.strip())
-    apk_path = Path(apk_path_raw) if has_apk else None
+    apk_path = staged[0] if staged is not None else (Path(apk_path_raw) if has_apk else None)
 
     ios_allowed_members: frozenset[str] | None = None
     if state.platform == "ios":
@@ -992,7 +1097,7 @@ def run_hermes_stage(state: Any) -> None:
         )
         return
 
-    expected_sha256 = getattr(state.ctx, "sample_sha256", "")
+    expected_sha256 = staged[1] if staged is not None else getattr(state.ctx, "sample_sha256", "")
     if not _is_valid_sha256(expected_sha256):
         _record_stage_outcome(
             state,
