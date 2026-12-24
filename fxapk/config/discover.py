@@ -49,6 +49,10 @@ _FALLBACK_STORE_FAMILIES: dict[str, tuple[str, ...]] = {
     "qiniu": ("*.clouddn.com", "*.qiniucdn.com", "*.qbox.me", "*.qnssl.com"),
     "upyun": ("*.b0.upaiyun.com", "*.upaiyun.com", "*.upcdn.net"),  # leak-scan: allow Upyun fallback family
     "cloudflare-r2": ("*.r2.cloudflarestorage.com", "*.r2.dev"),
+    "baidu-bos": ("*.*.bcebos.com", "*.bcebos.com"),
+    "ctyun-zos": ("*.*.zos.ctyun.cn", "*.zos.ctyun.cn"),
+    "volcengine-tos": ("*.tos-*.volces.com", "tos-*.volces.com"),
+    "kingsoft-ks3": ("*.ks3-*.ksyuncs.com", "ks3-*.ksyuncs.com", "*.ks3-*.ksyun.com", "ks3-*.ksyun.com"),
 }
 _FALLBACK_CONFIG_EXTS: tuple[str, ...] = (
     ".dat", ".json", ".bin", ".conf", ".cfg", ".config", ".data", ".db", ".enc", ".txt", ".key",
@@ -99,6 +103,11 @@ _PATH_STYLE_STORE_RES: dict[str, re.Pattern[str]] = {
     "tencent-cos": re.compile(r"^cos\.[a-z0-9-]+\.myqcloud\.com$"),
     "huawei-obs": re.compile(r"^obs[.-][a-z0-9-]+\.myhuaweicloud\.com$"),
     "aws-s3": re.compile(r"^s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com(?:\.cn)?$"),
+    # 区域端点只有一段区域标签（``<区域>.bcebos.com``）；多一段即虚拟主机式 ``<桶>.<区域>.bcebos.com``。
+    "baidu-bos": re.compile(r"^[a-z0-9-]+\.bcebos\.com$"),
+    "ctyun-zos": re.compile(r"^[a-z0-9-]+\.zos\.ctyun\.cn$"),
+    "volcengine-tos": re.compile(r"^tos-(?:s3-)?[a-z0-9-]+\.volces\.com$"),
+    "kingsoft-ks3": re.compile(r"^ks3-[a-z0-9-]+\.ksyun(?:cs)?\.com$"),
 }
 _DEFAULT_RULES_CACHE: DiscoveryRules | None = None
 
@@ -283,7 +292,8 @@ def classify_dead_drop_url(url: str, rules: "DiscoveryRules | None" = None) -> s
 
     命中返回平台/对象存储类型标识（``github-raw`` / ``github-gist`` / ``gitee-raw`` /
     ``telegraph`` / ``pastebin-raw`` / ``aliyun-oss`` / ``tencent-cos`` / ``huawei-obs`` /
-    ``qiniu`` / ``upyun`` / ``aws-s3`` / ``cloudflare-r2``）；否则返回 ``None``。
+    ``qiniu`` / ``upyun`` / ``aws-s3`` / ``cloudflare-r2`` / ``baidu-bos`` / ``ctyun-zos`` /
+    ``volcengine-tos`` / ``kingsoft-ks3``）；否则返回 ``None``。
     严格拒绝裸仓库/主页、``/blob/`` HTML 预览页、README/LICENSE/docs 文档与常见开源 SDK 链接。
     绝不抛。
     """

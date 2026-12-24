@@ -34,7 +34,7 @@ from fxapk.network.categories import (  # 网络类别规范取值（与角色�
     CAT_UNKNOWN,
 )
 from fxapk.network.fingerprints import parse_asn as _parse_asn  # 共享 ASN 解析契约（与角色层同一份）
-from fxapk.core.infra import tenant_distribution
+from fxapk.core.infra import tenant_distribution, tenant_distribution_product
 from fxapk.core.source_status import provider_payload_if_hit
 
 logger = logging.getLogger(__name__)
@@ -1290,12 +1290,21 @@ def tenant_distribution_edge(domain: str, dns: object = None) -> dict[str, Any] 
         return None
 
     request_target, distribution_domain = distribution
+    product = tenant_distribution_product(distribution_domain)
+    is_cloudfront = product.get("id") == "aws.cloudfront.tenant_distribution"
     request_fields = [
         *_CLOUDFRONT_REQUEST_FIELDS,
         (
             "CloudFront Distribution lookup key (complete distribution domain): "
             f"{distribution_domain}"
         ),
+    ] if is_cloudfront else [
+        "租户账户实名与付款记录",
+        f"{product.get('lookup', '租户资源')}配置及变更记录",
+        "绑定的自定义域名及域名/账户绑定关系",
+        "后端/回源配置（如有）",
+        "涉案时间段访问日志与控制面审计日志",
+        f"检索键（完整默认域名）：{distribution_domain}",
     ]
     matched_signals = [f"distribution_domain:{distribution_domain}"]
     extra: dict[str, Any] = {}
@@ -1309,12 +1318,14 @@ def tenant_distribution_edge(domain: str, dns: object = None) -> dict[str, Any] 
             f"dns_cname:{custom_hostname}->{distribution_domain}"
         )
 
+    serverless = product.get("kind") == "serverless"
     return _layer(
-        name="Amazon CloudFront",
-        id="aws.cloudfront.tenant_distribution",
-        product="Amazon CloudFront",
-        role="cdn",
-        category=CAT_CDN,
+        name=product.get("product", "Amazon CloudFront"),
+        id=product.get("id", "aws.cloudfront.tenant_distribution"),
+        product=product.get("product", "Amazon CloudFront"),
+        # 函数计算直接承载业务：按云承载记，不要求另取 Origin；网关/边缘平台另有后端，按分发记。
+        role="serverless_function" if serverless else "cdn",
+        category=CAT_CLOUD if serverless else CAT_CDN,
         source=source,
         matched_signals=matched_signals,
         weak_signals=[],
@@ -1327,6 +1338,8 @@ def tenant_distribution_edge(domain: str, dns: object = None) -> dict[str, Any] 
         boundary=(
             "provider-issued tenant distribution hostname; it does not identify "
             "the customer, Origin, or service operator"
+        ) if is_cloudfront else (
+            "服务商分配给租户的默认域名：可定位租户资源，但不单独识别租户主体、后端或运营者"
         ),
         **extra,
     )

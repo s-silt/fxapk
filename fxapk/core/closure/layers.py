@@ -151,6 +151,9 @@ def _edge_provider(enrichment: Mapping[str, object]) -> str | None:
 def _origin_status(enrichment: Mapping[str, object]) -> dict[str, object]:
     edge_details = _edge_details(enrichment)
     edge = edge_details.get("name")
+    if edge_details.get("role") == "serverless_function":
+        # 函数计算直接承载业务代码：请求落点就是该函数，没有另需取得的回源地址。
+        return {"required": False, "status": "not_applicable", "reason": "serverless function serves the request directly"}
     if not edge:
         shodan = _provider_payload(enrichment, "shodan")
         shodan_org = shodan.get("org")

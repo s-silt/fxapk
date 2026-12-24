@@ -18,6 +18,11 @@
 - 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
 - 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口（#414）。
 
+### 五类服务商分层核查路由（C4b）
+- `meta.closure.provider_routing` 按注册商、权威 DNS、边缘/Serverless、对象存储/支付/OV-EV、上游承载五层列出检索键；第 5 层只取非边缘 IP。
+- 租户默认域新增腾讯云 API 网关、阿里云函数计算、Cloudflare Workers/Pages、Vercel；对象存储新增火山 TOS 桶与百度 BOS / 天翼 ZOS / 火山 TOS / 金山 KS3 远程配置发现，支持路径式桶名。
+- 支付分析器从显式赋值里取 `mch_id=` / `sub_mch_id=` / `alipay_pid=` 真值线索；Top-N 选标优先有代码消费者绑定的远程配置后端。
+
 ### 推送/RTC 目录与文书时间窗注记（C4a）
 - 厂商受理目录新增 `push_saas`、`rtc_saas` 通用清单与极光、个推、友盟推送、即构 ZEGO 条目，声网 Agora 改用 `rtc_saas`。
 - `capture` 测量设备时钟偏移写入运行时报告，合并为 `meta.device_clock_skew_ms`；本地文书末尾新增「观测时间窗与时钟校准」小节（UTC+8），不进 `digest`。

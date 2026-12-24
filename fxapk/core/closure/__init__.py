@@ -84,6 +84,7 @@ from fxapk.core.closure.expansion import (
     signing_reference_epoch,
     tls_pair_clusters,
 )
+from fxapk.core.closure.routing import build_provider_routing
 from fxapk.core.closure.sources import (
     _MAX_RESOLVED_IPS_PER_TARGET as _MAX_RESOLVED_IPS_PER_TARGET,
     _build_historical_resolution_targets as _build_historical_resolution_targets,
@@ -359,6 +360,7 @@ def close_report(
         closure["source_budget"] = budget.snapshot()
     closure["origin_check_plan"] = build_origin_check_plan(targets, list(report.endpoints), mode=config.mode)
     closure["reverse_proxy_clusters"] = tls_pair_clusters(list(report.endpoints))
+    closure["provider_routing"] = build_provider_routing(selected, targets, report.meta, report.leads)
     report.meta["closure"] = closure
     _refresh_derived_views(report, online=config.online)
     _update_target_leads(report, targets)

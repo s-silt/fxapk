@@ -1751,18 +1751,28 @@ def _domain_lead(ep: Endpoint, online: bool = True) -> Lead:
         provider = str(distribution_edge.get("request_target") or "")
         distribution_domain = str(distribution_edge.get("distribution_domain") or "")
         custom_hostname = str(distribution_edge.get("custom_hostname") or "")
-        where = f"CDN / 分发服务商：{provider}"
+        product = infra.tenant_distribution_product(distribution_domain)
         cname_evidence = (
             f"DNS CNAME 将自定义域名 {custom_hostname} 指向完整分发域名 "
             f"{distribution_domain}；"
             if custom_hostname
             else f"根据完整分发域名 {distribution_domain} "
         )
-        evidence_to_obtain.append(
-            f"{cname_evidence}检索对应 CloudFront Distribution；"
-            "依法调取 AWS 账号、Distribution ID/配置、Alternate Domain Names、Origin 及 "
-            "OAC/OAI、访问日志、CloudTrail 与关联 AWS 资源；边缘地址不得写成 Origin"
-        )
+        if product.get("id") == "aws.cloudfront.tenant_distribution":
+            where = f"CDN / 分发服务商：{provider}"
+            evidence_to_obtain.append(
+                f"{cname_evidence}检索对应 CloudFront Distribution；"
+                "依法调取 AWS 账号、Distribution ID/配置、Alternate Domain Names、Origin 及 "
+                "OAC/OAI、访问日志、CloudTrail 与关联 AWS 资源；边缘地址不得写成 Origin"
+            )
+        else:
+            kind = "Serverless / 函数计算服务商" if product.get("kind") == "serverless" else "边缘 / 网关服务商"
+            where = f"{kind}：{provider}（{product.get('product', '')}）"
+            evidence_to_obtain.append(
+                f"{cname_evidence}检索对应{product.get('lookup', '租户资源')}；"
+                "依法调取租户账户实名与付款记录、资源配置及变更、绑定的自定义域名、后端/回源配置、"
+                "访问日志与控制面审计日志；网关/边缘地址不得写成源站"
+            )
     elif cdn:
         request_provider = (
             "Amazon Web Services, Inc."

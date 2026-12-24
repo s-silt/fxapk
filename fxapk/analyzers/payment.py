@@ -85,6 +85,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: 商户号键 = 数字 的显式赋值（JSON / properties / 代码常量 / 中文标签）。
+_MERCHANT_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?P<key>sub_?mch_?id|mch_?id|merchant_?(?:id|no)|partner_?id|seller_?id|商户号|子商户号)"
+    # 值须是完整赋值：引号成对闭合，其后只能是结束或分隔符——不截取更长串的数字前缀。
+    r"[\"']?\s*[:=：]\s*(?P<q>[\"']?)(?P<value>\d{8,16})(?P=q)(?=$|[\s,;&)\]}<])",
+    re.IGNORECASE,
+)
+#: 支付宝合作伙伴 PID：2088 开头 16 位。
+_ALIPAY_PID_RE = re.compile(r"2088\d{12}")
+#: 单样本最多保留的商户标识条数。
+_MAX_MERCHANT_IDS = 16
+
 # 关键字匹配器类型：text -> re.Match|None（正则）或子串替身。
 _Matcher = Callable[[str], "re.Match | None"]
 
@@ -235,6 +247,8 @@ class PaymentAnalyzer(BaseAnalyzer):
 
         # 2b) 链上钱包地址：过 chainaddr 校验和 + 判链，每地址一条 Lead（随机串被校验和滤掉）。
         crypto_leads = self._crypto_address_leads(corpus, kw_rules, defaults)
+        # 2c) 商户号 / 合作伙伴 PID 的结构化真值：只认「键 = 数字」的显式赋值，每个值一条 Lead。
+        merchant_leads = self._merchant_id_leads(corpus, kw_rules, defaults)
 
         for hit in sdk_hits:
             result.leads.append(self._sdk_lead(hit, defaults))
@@ -246,6 +260,7 @@ class PaymentAnalyzer(BaseAnalyzer):
             if hit.rule.strong:
                 result.leads.append(self._keyword_lead(hit, defaults))
         result.leads.extend(crypto_leads)
+        result.leads.extend(merchant_leads)
 
         result.meta["payment_sdks"] = [h.rule.name for h in sdk_hits]
         result.meta["payment_keywords"] = [h.rule.name for h in kw_hits]
@@ -464,6 +479,57 @@ class PaymentAnalyzer(BaseAnalyzer):
                     confidence=conf,
                     source_refs=[Evidence(source=source, location=loc, snippet=addr.value)],
                     notes=note,
+                )
+        return list(seen.values())
+
+    def _merchant_id_leads(
+        self,
+        corpus: list[tuple[str, str, str]],
+        kw_rules: list["_KeywordRule"],
+        defaults: dict[str, object],
+    ) -> list[Lead]:
+        """从「商户号键 = 数字」显式赋值里取结构化真值（``mch_id=<商户号>`` / ``alipay_pid=<PID>``）。
+
+        只认键名与值同处一条赋值（``mch_id":"1234567890"`` / ``商户号：1234567890``）；单独出现的
+        数字串不当商户号。支付宝合作伙伴 PID 固定 2088 开头 16 位。元数据沿用对应关键字规则。
+        """
+        templates = {
+            "mch_id": next((r for r in kw_rules if "mch_id" in r.patterns), None),
+            "alipay_pid": next((r for r in kw_rules if "partner_id" in r.patterns), None),
+        }
+        seen: dict[str, Lead] = {}
+        for source, location, text in corpus:
+            for match in _MERCHANT_ASSIGN_RE.finditer(text):
+                key = match.group("key").lower().replace("_", "")
+                value = match.group("value")
+                if key in {"partnerid", "sellerid"}:
+                    if not _ALIPAY_PID_RE.fullmatch(value):
+                        continue
+                    kind = "alipay_pid"
+                elif _ALIPAY_PID_RE.fullmatch(value) or not 8 <= len(value) <= 12:
+                    continue
+                else:
+                    kind = "sub_mch_id" if key in {"submchid", "子商户号"} else "mch_id"
+                lead_value = f"{kind}={value}"
+                if lead_value in seen or len(seen) >= _MAX_MERCHANT_IDS:
+                    continue
+                rule = templates["alipay_pid" if kind == "alipay_pid" else "mch_id"]
+                loc = _truncate(text) if source == "dex" and not location else location
+                seen[lead_value] = Lead(
+                    category=LeadCategory.PAYMENT,
+                    value=lead_value,
+                    subject=(rule.subject if rule and rule.subject else str(defaults["default_subject"])),
+                    where_to_request=(
+                        rule.where_to_request if rule and rule.where_to_request
+                        else str(defaults["default_where_to_request"])
+                    ),
+                    evidence_to_obtain=(
+                        list(rule.evidence_to_obtain) if rule and rule.evidence_to_obtain
+                        else list(defaults["evidence_to_obtain"])  # type: ignore[arg-type]
+                    ),
+                    confidence=Confidence.HIGH,
+                    source_refs=[Evidence(source=source, location=loc, snippet=match.group(0))],
+                    notes="样本内显式赋值的商户标识；须向支付 / 清算机构核实进件主体与结算账户。",
                 )
         return list(seen.values())
 

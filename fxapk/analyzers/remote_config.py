@@ -130,6 +130,10 @@ _DOMESTIC_DEAD_DROP_RECIPIENTS: dict[str, str] = {
     "huawei-obs": "华为云计算技术有限公司",
     "qiniu": "上海七牛信息技术有限公司（七牛云）",
     "upyun": "杭州又拍云科技有限公司（又拍云）",
+    "baidu-bos": "北京百度网讯科技有限公司（百度智能云）",
+    "ctyun-zos": "天翼云科技有限公司",
+    "volcengine-tos": "北京火山引擎科技有限公司",
+    "kingsoft-ks3": "北京金山云网络技术有限公司",
 }
 
 _OVERSEAS_DEAD_DROP_RECIPIENTS: dict[str, str] = {

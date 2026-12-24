@@ -17,6 +17,7 @@ import ipaddress
 import logging
 import math
 import re
+from urllib.parse import urlsplit
 from collections import Counter
 from fnmatch import fnmatch
 from typing import NamedTuple
@@ -639,13 +640,60 @@ def _normalize_domain(domain: str) -> str:
 
 #: 云分发服务分配给租户的专属域名形态。它与厂商官网/公共静态资源不同：
 #: 完整分发域名可由服务商定位到具体分发配置与账户，不得被整域 KNOWN_INFRA 豁免吞掉。
-#: 当前只收已有稳定形态的 CloudFront 默认分发域；自定义域另由 DNS CNAME 候选处理。
+#: 收已有稳定形态的 CloudFront 默认分发域，以及 Serverless 网关 / 边缘平台分配给租户的默认域；
+#: 自定义域另由 DNS CNAME 候选处理。产品级字段（检索说明、角色）见 :data:`TENANT_DISTRIBUTION_PRODUCTS`。
 _TENANT_DISTRIBUTION_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
     (
         "Amazon Web Services, Inc.",
         re.compile(r"^(?P<resource>d[a-z0-9]{13})\.cloudfront\.net$"),  # leak-scan: allow 公开 CDN 分发域形态判据，非案件 IOC
     ),
+    (
+        "腾讯云计算（北京）有限责任公司",
+        re.compile(r"^(?P<resource>service-[a-z0-9]+-\d+)\.[a-z0-9\-]+\.apigw\.tencentcs\.com$"),  # leak-scan: allow 公开 API 网关默认域形态判据，非案件 IOC
+    ),
+    (
+        "阿里云计算有限公司",
+        re.compile(r"^(?P<resource>[a-z0-9][a-z0-9\-]*)\.[a-z0-9\-]+\.fcapp\.run$"),  # leak-scan: allow 公开函数计算默认域形态判据，非案件 IOC
+    ),
+    (
+        "Cloudflare, Inc.",
+        re.compile(r"^(?P<resource>(?:[a-z0-9][a-z0-9\-]*\.)?[a-z0-9][a-z0-9\-]*)\.workers\.dev$"),  # leak-scan: allow 公开边缘函数默认域形态判据，非案件 IOC
+    ),
+    (
+        "Cloudflare, Inc.",
+        re.compile(r"^(?P<resource>(?:[a-z0-9][a-z0-9\-]*\.)?[a-z0-9][a-z0-9\-]*)\.pages\.dev$"),  # leak-scan: allow 公开静态站点默认域形态判据，非案件 IOC
+    ),
+    (
+        "Vercel Inc.",
+        re.compile(r"^(?P<resource>[a-z0-9][a-z0-9\-]*)\.vercel\.app$"),  # leak-scan: allow 公开部署默认域形态判据，非案件 IOC
+    ),
 )
+
+#: 租户默认域所属产品（按域名后缀）。``kind``：``cdn`` 为分发/边缘（Origin 另需取得），
+#: ``serverless`` 为函数直接承载业务（网关/函数本身即请求落点）。``lookup`` 是服务商据以定位租户资源的检索说明。
+TENANT_DISTRIBUTION_PRODUCTS: dict[str, dict[str, str]] = {
+    ".cloudfront.net": {"product": "Amazon CloudFront", "id": "aws.cloudfront.tenant_distribution",
+                        "kind": "cdn", "lookup": "CloudFront Distribution（完整分发域名）"},
+    ".apigw.tencentcs.com": {"product": "腾讯云 API 网关", "id": "tencent.apigw.tenant_service",
+                             "kind": "cdn", "lookup": "API 网关服务（service-ID 与 APPID 即默认域首段）"},
+    ".fcapp.run": {"product": "阿里云函数计算 FC", "id": "aliyun.fc.tenant_function",
+                   "kind": "serverless", "lookup": "函数计算 HTTP 触发器（完整默认域名）"},
+    ".workers.dev": {"product": "Cloudflare Workers", "id": "cloudflare.workers.tenant_worker",
+                     "kind": "cdn", "lookup": "Workers 脚本与账户子域（完整默认域名）"},
+    ".pages.dev": {"product": "Cloudflare Pages", "id": "cloudflare.pages.tenant_project",
+                   "kind": "cdn", "lookup": "Pages 项目（完整默认域名）"},
+    ".vercel.app": {"product": "Vercel", "id": "vercel.tenant_deployment",
+                    "kind": "cdn", "lookup": "Vercel 项目 / 部署（完整默认域名）"},
+}
+
+
+def tenant_distribution_product(distribution_domain: str) -> dict[str, str]:
+    """租户默认域所属产品的描述；不在表里时返回空 dict。"""
+    host = distribution_domain.lower()
+    for suffix, product in TENANT_DISTRIBUTION_PRODUCTS.items():
+        if host.endswith(suffix):
+            return product
+    return {}
 
 
 def tenant_distribution(domain: str) -> tuple[str, str] | None:
@@ -820,6 +868,10 @@ _TENANT_BUCKET_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
     ("天翼云 ZOS", re.compile(
         rf"^(?P<bucket>{_BUCKET})\.[a-z0-9\-]+\.zos\.ctyun\.cn$"
     )),
+    # 桶名段之后固定是 tos-<区域>（S3 兼容端点多一段 s3-）。
+    ("火山引擎 TOS", re.compile(
+        rf"^(?P<bucket>{_BUCKET})\.tos-(?:s3-)?[a-z0-9\-]+\.volces\.com$"
+    )),
     # 该厂商有两个端点域并存（正则里的可选 ``cs`` 段），桶名段之后固定是 ks3-<区域>。
     ("金山云 KS3", re.compile(
         rf"^(?P<bucket>{_BUCKET})\.ks3-[a-z0-9\-]+\.ksyun(?:cs)?\.com$"
@@ -865,6 +917,41 @@ _TENANT_BUCKET_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
         rf"^(?P<bucket>{_BUCKET_DOTTED})\.storage\.yandexcloud\.net$"
     )),
 )
+
+
+#: 路径式（Path-Style）访问的区域端点：桶名在 URL 路径首段而不在主机名里。只收公开文档给出的
+#: 区域端点形态；内网端点不收（不是公网检索对象）。
+#: 第三元为该厂商桶名是否允许含点（与虚拟主机式表同一口径）。
+_PATH_STYLE_ENDPOINTS: tuple[tuple[str, "re.Pattern[str]", bool], ...] = (
+    ("阿里云 OSS", re.compile(r"^oss-[a-z0-9\-]+\.aliyuncs\.com$"), False),
+    ("华为云 OBS", re.compile(r"^obs\.[a-z0-9\-]+\.myhuaweicloud\.com$"), True),
+    ("AWS S3", re.compile(r"^s3(?:[.\-][a-z0-9\-]+)?\.amazonaws\.com(?:\.cn)?$"), True),
+    ("百度智能云 BOS", re.compile(r"^[a-z0-9\-]+\.bcebos\.com$"), False),
+    ("天翼云 ZOS", re.compile(r"^[a-z0-9\-]+\.zos\.ctyun\.cn$"), False),
+    ("火山引擎 TOS", re.compile(r"^tos-(?:s3-)?[a-z0-9\-]+\.volces\.com$"), False),
+    ("金山云 KS3", re.compile(r"^ks3-[a-z0-9\-]+\.ksyun(?:cs)?\.com$"), False),
+)
+
+
+def path_style_bucket(url: str) -> tuple[str, str, str] | None:
+    """路径式对象存储 URL 的 ``(云厂商, 桶名, 区域端点)``；不是路径式或桶名不合法 → None。"""
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in {"http", "https"} or not host or "internal" in host:
+        return None
+    # 桶名按原样校验、原样作检索键（不改大小写）：大写不是合法桶名。
+    segment = parts.path.lstrip("/").split("/", 1)[0]
+    for provider, pattern, dotted in _PATH_STYLE_ENDPOINTS:
+        if not pattern.fullmatch(host):
+            continue
+        # 与虚拟主机式同一套桶名形态（3–63 位，首尾字母数字，按厂商是否允许含点）再加语法校验。
+        if re.fullmatch(_BUCKET_DOTTED if dotted else _BUCKET, segment) and _is_valid_bucket_name(segment):
+            return provider, segment, host
+        return None
+    return None
 
 
 def tenant_bucket(domain: str) -> tuple[str, str] | None:
@@ -1237,10 +1324,17 @@ def classify_domain(domain: str) -> tuple[str, str]:
     distribution = tenant_distribution(domain)
     if distribution is not None:
         provider, distribution_domain = distribution
+        product = tenant_distribution_product(distribution_domain).get("product", "")
+        if product == "Amazon CloudFront":
+            return ADVICE_INVESTIGATE, (
+                f"租户级 CDN 分发域名（{provider}）：{distribution_domain} 是可由服务商定位"
+                "具体分发配置的检索键；可依法调取账户、分发、绑定域名、回源配置、访问日志"
+                "与控制面审计记录；该域名不是 Distribution ID，也不单独证明 App 运营者"
+            )
         return ADVICE_INVESTIGATE, (
-            f"租户级 CDN 分发域名（{provider}）：{distribution_domain} 是可由服务商定位"
-            "具体分发配置的检索键；可依法调取账户、分发、绑定域名、回源配置、访问日志"
-            "与控制面审计记录；该域名不是 Distribution ID，也不单独证明 App 运营者"
+            f"租户级默认域名（{product}，{provider}）：{distribution_domain} 是可由服务商定位"
+            "具体租户资源的检索键；可依法调取账户、资源配置、绑定域名、后端/回源配置、访问日志"
+            "与控制面审计记录；该域名不单独证明 App 运营者"
         )
 
     # ★必须排在 KNOWN_INFRA 之前：桶域名的后缀正是云厂商域，先走那条就被整域豁免吃掉了。
