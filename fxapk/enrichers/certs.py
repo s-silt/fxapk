@@ -158,6 +158,7 @@ class CertsEnricher(BaseEnricher):
     """
 
     name = "certs"
+    zero_key_public = True
     applies_to = ["domain"]
     #: 境外归属阶段（两遍富化的第二遍）；active=False 标记被动（不向目标发连接）。
     phase = "overseas"

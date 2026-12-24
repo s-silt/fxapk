@@ -18,6 +18,10 @@
 - 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
 - 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口（#414）。
 
+### 免凭据公开被动富化（C1）
+- 普通 `analyze --online` 现在默认查询 Shodan InternetDB（`internetdb`，复用既有适配器、免 Key、只对境外与辖区未知 IP 运行），不再记 `deferred_case_close`；`--offline` 下仍不运行。asn、certs、rdap、ip_rdap、dns 同样标为免凭据公开源，行为不变。
+- `bgp_topology` 改为只在 `case close` 与 `enrich batch` 运行：普通 `analyze`（含深度富化）记 `deferred_case_close`，`origin-check --enrich-providers` 不再接受它；结案时缺 `FXAPK_HTTP_RATE_LIMITS` 在预算准入前记 `disabled`，不占用结案预算。
+
 ### 发行与打包清单
 - 核心版本升级为 `2.8.0`，7 个可选插件维持各自独立版本；GitHub Release 附件包含全部 8 个发行包共 16 份归档及 `SHA256SUMS.txt`（共 17 项），仅核心包 `fxapk` 发布至 PyPI（#414、#415）。
 

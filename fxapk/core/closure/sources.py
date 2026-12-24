@@ -26,8 +26,8 @@ from fxapk.core.closure.layers import _normalize_source_status
 
 _MAX_RESOLVED_IPS_PER_TARGET = 8
 
-#: 路由拓扑是纯信息性被动富化：不进结案源调度、不消耗结案预算、不参与结案严格核算。
-#: 它在 analyze 期的普通被动富化（CappedSession 直连）里独立运行；这里只保真它已有的观测。
+#: 路由拓扑是纯信息性被动富化：只在 case close / enrich batch 调度（普通 analyze 记 deferred_case_close），
+#: 缺速率策略时在预算准入前记 disabled；它的非 hit 状态隔离到补充状态，不参与结案严格核算。
 _TOPOLOGY_PROVIDER = "bgp_topology"
 
 
@@ -61,8 +61,6 @@ def _enrichers_to_run(
         enricher
         for enricher in enrichers
         if endpoint.kind in (getattr(enricher, "applies_to", []) or [])
-        # 信息性拓扑不进结案重跑调度：它的缺失不得触发结案期请求或预算消耗。
-        and str(getattr(enricher, "name", "")) != _TOPOLOGY_PROVIDER
     ]
     if refresh:
         return applicable
@@ -99,6 +97,12 @@ def _ensure_source_status_coverage(
         topology = normalize_source_status(raw_statuses[_TOPOLOGY_PROVIDER])
         if topology.get("status") == "hit":
             raw_statuses[_TOPOLOGY_PROVIDER] = topology
+            # 本轮命中取代此前隔离的非 hit 观测，避免旧补充状态继续遮蔽拓扑投影。
+            supplemental = endpoint.enrichment.get("supplemental_source_status")
+            if isinstance(supplemental, dict):
+                supplemental.pop(_TOPOLOGY_PROVIDER, None)
+                if not supplemental:
+                    del endpoint.enrichment["supplemental_source_status"]
         else:
             del raw_statuses[_TOPOLOGY_PROVIDER]
             supplemental = endpoint.enrichment.setdefault("supplemental_source_status", {})

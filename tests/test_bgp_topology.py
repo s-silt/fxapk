@@ -634,16 +634,15 @@ def _closure_modules():
 
 
 @pytest.mark.parametrize("refresh", [False, True])
-def test_closure_never_schedules_optional_topology(refresh):
+def test_closure_schedules_topology_like_other_case_close_sources(refresh):
+    # 路线图 C1：bgp_topology 只在 case close / enrich batch 运行，结案重跑调度不再排除它。
     sources, _ = _closure_modules()
     from fxapk.core.models import ANALYSIS_MODE_PASSIVE
-    other = _FakeEnricher("ref_provider")
+    topology, other = _FakeEnricher("bgp_topology"), _FakeEnricher("ref_provider")
     ep = _ep()
     ep.enrichment["source_status"] = {"bgp_topology": {"status": "failed"}}
-    picked = sources._enrichers_to_run(
-        ep, [_FakeEnricher("bgp_topology"), other], mode=ANALYSIS_MODE_PASSIVE, refresh=refresh,
-    )
-    assert picked == [other]
+    picked = sources._enrichers_to_run(ep, [topology, other], mode=ANALYSIS_MODE_PASSIVE, refresh=refresh)
+    assert picked == [topology, other]
 
 
 def test_absent_topology_does_not_synthesize_missing_outcome(monkeypatch):

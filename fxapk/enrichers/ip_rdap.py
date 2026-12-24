@@ -158,6 +158,7 @@ class IpRdapEnricher(BaseEnricher):
     """对 IP 端点做 RDAP 富化（资源持有方 netname/登记机构/国家）——填 attribution resource_holder 层。"""
 
     name = "ip_rdap"
+    zero_key_public = True
     applies_to = ["ip"]
 
     def __init__(self) -> None:
