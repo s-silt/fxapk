@@ -37,6 +37,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: 支付 / 社交支付 App 自己的 URL Scheme（第三方应用注册即抢注）。SDK 回调用的 ``wx<AppID>`` /
+#: ``ap<AppID>`` 等带应用号的 Scheme 不在内——那是正常接入。
+_PAYMENT_APP_SCHEMES: frozenset[str] = frozenset({
+    "alipay", "alipays", "alipayshare", "weixin", "wechat", "mqq", "mqqapi", "mqqwallet",
+    "uppaywallet", "uppaysdk", "unionpay", "cmbmobilebank", "paypal",
+})
+
 _META_KEY = "ios_bundle"
 _ASSOC_DOMAIN_PREFIXES: tuple[str, ...] = (
     "applinks:",
@@ -1003,6 +1010,25 @@ class IosBundleAnalyzer(BaseAnalyzer):
                         for sc in cast("list[Any]", schemes):
                             if isinstance(sc, str) and sc.strip() and sc.strip() not in url_schemes:
                                 url_schemes.append(sc.strip())
+
+        hijacked = sorted({sc for sc in url_schemes if sc.lower() in _PAYMENT_APP_SCHEMES})
+        if hijacked:
+            result.findings.append(
+                Finding(
+                    id="IOS-PAYMENT-SCHEME-HIJACK",
+                    title="iOS 应用注册了支付类 App 的 URL Scheme",
+                    severity=Severity.HIGH,
+                    category="behavior",
+                    description=(
+                        f"Info.plist 的 CFBundleURLSchemes 注册了 {', '.join(hijacked)}。这些 Scheme 属于支付 / 社交支付 App，"
+                        "第三方应用注册它们可截获本应回到正版 App 的支付回调或拉起请求。"
+                    ),
+                    recommendation="核对样本是否仿冒支付 App 或截获支付回调；结合签名与 Bundle ID 判断是否为正版应用。",
+                    evidences=[Evidence(source="manifest", location=f"{info_loc}#CFBundleURLTypes",
+                                        snippet=", ".join(hijacked))],
+                    confidence=Confidence.MEDIUM,
+                )
+            )
 
         assoc_domains: list[str] = []
         for dom in _extract_associated_domains(macho_dict.get("entitlements")):

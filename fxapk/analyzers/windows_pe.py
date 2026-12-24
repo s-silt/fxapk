@@ -25,6 +25,7 @@ from fxapk.core.models import (
     ADVICE_REVIEW,
     AnalyzerResult,
     Confidence,
+    Endpoint,
     Evidence,
     Finding,
     Lead,
@@ -111,6 +112,85 @@ _SUSPICIOUS_LAUNCH_RE = re.compile(
     r"|-nop(?:rofile)?\b|javascript:|vbscript:|https?://|\\\\[a-zA-Z0-9_.-]+\\)",
     re.I,
 )
+#: 持久化写入的命令形态：注册表 Run/RunOnce、计划任务、启动文件夹、服务创建。
+_PERSISTENCE_PATTERNS: tuple[tuple[str, str], ...] = (
+    # 只认写入：reg add / New-/Set-ItemProperty / WScript RegWrite 后接 Run 键；reg query/delete 不算。
+    ("registry_run_key", r"(?:\breg(?:\.exe)?\s+add\b|\b(?:New|Set)-ItemProperty\b|\.RegWrite\b)[^\r\n]{0,300}"
+                         r"\\CurrentVersion\\Run(?:Once)?\b"),
+    ("scheduled_task", r"\bschtasks(?:\.exe)?\s+/create\b|\b(?:Register|New)-ScheduledTask\b"),
+    # 启动文件夹只认写入（复制 / 移动 / 新建 / 写文件 / 建快捷方式）；仅打开目录不算。
+    ("startup_folder", r"(?:\b(?:x?copy|move)\b|\b(?:Copy|Move|New)-Item\b|\bSet-Content\b|\bOut-File\b"
+                       r"|\.CreateShortcut\b|>)[^\r\n]{0,300}"
+                       r"(?:\\Start Menu\\Programs\\Startup\b|\bshell:(?:common )?startup\b)"),
+    ("service_create", r"\bsc(?:\.exe)?\s+create\b|\bNew-Service\b"),
+)
+_PERSISTENCE_RE: dict[str, re.Pattern[str]] = {k: re.compile(p, re.I) for k, p in _PERSISTENCE_PATTERNS}
+#: PowerShell 接受 -EncodedCommand 的任意前缀缩写（-e / -ec / -enc …）；只在同段文本出现 PowerShell 宿主时解。
+_POWERSHELL_HOST_RE = re.compile(r"\b(?:powershell|pwsh)(?:\.exe)?\b", re.I)
+#: -EncodedCommand 的合法缩写只有它的前缀（加上官方别名 -ec）；``-encodedcat`` 之类不是。
+_ENCODED_FLAGS = "|".join(sorted({"ec", *("encodedcommand"[:n] for n in range(1, 15))}, key=len, reverse=True))
+_ENCODED_COMMAND_RE = re.compile(
+    rf"(?<![\w-])-(?:{_ENCODED_FLAGS})\s+[\"']?([A-Za-z0-9+/]{{16,}}={{0,2}})[\"']?(?![A-Za-z0-9+/=])",
+    re.I,
+)
+_DECODED_URL_RE = re.compile(r"https?://[^\s'\"`<>()]{4,512}", re.I)
+_MAX_DECODED_URLS = 16
+_MAX_ENCODED_BYTES = 64 * 1024
+_SCRIPT_SUFFIXES = (".ps1", ".bat", ".cmd", ".vbs", ".js")
+_MAX_SCRIPT_FILES = 64
+_MAX_SCRIPT_BYTES = 256 * 1024
+
+
+def _decode_encoded_command(token: str) -> str | None:
+    """-EncodedCommand 的参数是 UTF-16LE 文本的 base64；解不出可打印文本 → None。"""
+    import base64
+    import binascii
+
+    if len(token) > _MAX_ENCODED_BYTES:
+        return None
+    try:
+        raw = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+        text = raw.decode("utf-16-le")
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    printable = sum(ch.isprintable() or ch in "\r\n\t" for ch in text)
+    return text if text and printable >= 0.95 * len(text) else None
+
+
+def _script_persistence_and_decoded(
+    texts: list[tuple[str, str]],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    persistence: list[tuple[str, str]] = []
+    decoded: list[tuple[str, str]] = []
+    for location, text in texts:
+        candidates = [text]
+        if _POWERSHELL_HOST_RE.search(text):
+            for token in _ENCODED_COMMAND_RE.findall(text):
+                script = _decode_encoded_command(token)
+                if script is not None:
+                    decoded.append((location, script))
+                    candidates.append(script)
+        if any(rx.search(c) for c in candidates for rx in _PERSISTENCE_RE.values()):
+            persistence.append((location, text))
+    return persistence, decoded
+
+
+def _script_file_texts(ctx: "AnalysisContext") -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for path in sorted(p for p in ctx.list_files() if p.lower().endswith(_SCRIPT_SUFFIXES))[:_MAX_SCRIPT_FILES]:
+        blob = ctx.read_file(path)
+        if not blob or len(blob) > _MAX_SCRIPT_BYTES:
+            continue
+        for encoding in ("utf-8", "utf-16"):
+            try:
+                out.append((path, blob.decode(encoding)))
+                break
+            except UnicodeDecodeError:
+                logger.debug("[windows_pe] 脚本文件 %s 不是 %s 文本，换下一种编码", path, encoding)
+                continue
+    return out
+
+
 _INCOMPLETE_PE_WARN_EXACT: frozenset[str] = frozenset({
     "pe_data_directories_truncated",
     "security_dir_out_of_bounds",
@@ -570,6 +650,7 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                     and not is_go
                     and not is_rust
                     and raw_bundle.get("has_unrecognized_overlay") is not True
+                    and raw_bundle.get("installer_overlay") is None
                     and not has_path_pdb
                 )
                 ev = Evidence(
@@ -785,6 +866,9 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                 for d in unsigned_siblings[:8]
             )
             ambig_note = "（注意：归档中存在大小写同名 DLL 冲突，已逐一检查并按保守置信度标注）" if has_ambig else ""
+            dir_unverified = any(d.get("same_directory") == "unverified" for d in unsigned_siblings)
+            if dir_unverified:
+                ambig_note += "（MSI 部署目录未经 Directory 表核实，同目录为推定）"
             ev = Evidence(
                 source="native",
                 location=f"{loc_member}#sideload",
@@ -799,7 +883,7 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                     description=f"携带 Authenticode 签名的主程序 {primary_member} 直接导入了同目录未签名非系统 DLL：{sib_desc}，高度符合白加黑 DLL 侧载特征。{ambig_note}",
                     recommendation="重点提取未签名伴生 DLL 的导出表、恶意载荷与外联 C2，并核对主程序是否为正版白文件。",
                     evidences=[ev],
-                    confidence=Confidence.MEDIUM if has_ambig else Confidence.HIGH,
+                    confidence=Confidence.MEDIUM if (has_ambig or dir_unverified) else Confidence.HIGH,
                 )
             )
 
@@ -888,7 +972,51 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                 )
             )
 
+        # 13) 脚本持久化与 PowerShell -EncodedCommand：命令文本来自 MSI CustomAction、.lnk 参数与样本内脚本文件。
+        command_texts: list[tuple[str, str]] = [
+            (f"{container_name}#$/MSI/CustomAction/{_str(ca.get('action')) or 'unnamed'}",
+             f"{_str(ca.get('source'))} {_str(ca.get('target'))}")
+            for ca in msi_cas
+        ]
+        command_texts += [
+            (_str(lnk.get("member")) or "shortcut.lnk", f"{_str(lnk.get('target_path'))} {_str(lnk.get('arguments'))}")
+            for lnk in all_lnk_files
+        ]
+        command_texts += _script_file_texts(ctx)
+        persistence, decoded = _script_persistence_and_decoded(command_texts)
+        for location, script in decoded:
+            for url in sorted(set(_DECODED_URL_RE.findall(script)))[:_MAX_DECODED_URLS]:
+                result.endpoints.append(Endpoint(
+                    value=url.rstrip(".,;'\")"),
+                    kind="url",
+                    evidences=[Evidence(source="resource", location=location, snippet=script[:300])],
+                ))
+        if persistence or decoded:
+            evidences = [
+                Evidence(source="resource", location=loc, snippet=text[:300])
+                for loc, text in [*persistence, *decoded][:6]
+            ]
+            kinds = sorted({kind for kind, _ in _PERSISTENCE_PATTERNS
+                            for _, text in [*persistence, *decoded] if _PERSISTENCE_RE[kind].search(text)})
+            result.findings.append(
+                Finding(
+                    id="WIN-SCRIPT-PERSISTENCE",
+                    title="检测到脚本持久化或编码 PowerShell 命令",
+                    severity=Severity.HIGH,
+                    category="behavior",
+                    description=(
+                        f"命令文本中发现持久化写入（{('、'.join(kinds)) or '无'}），"
+                        f"解码 {len(decoded)} 条 -EncodedCommand 载荷。"
+                    ),
+                    recommendation="核对持久化项写入的程序路径与解码后脚本里的下载地址、C2 与落盘路径。",
+                    evidences=evidences,
+                    confidence=Confidence.HIGH,
+                )
+            )
+
         # Coverage gap accounting.
+        if raw_bundle.get("installer_overlay") in {"nsis", "inno_setup", "7z_sfx"}:
+            coverage_gaps.append("pe_installer_overlay_unextracted")
         if pe_errors or pe_ok is False:
             coverage_gaps.append("pe_parse_incomplete")
         if mapped_section_count == 0 and pe_dict and not pe_omitted:
@@ -1065,6 +1193,9 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                 }
         if sideload_candidates:
             summary["sideload_candidates"] = sideload_candidates
+        extracted = raw_bundle.get("sideload_strings_extracted")
+        if isinstance(extracted, list):
+            summary["sideload_strings_extracted"] = [m for m in cast("list[Any]", extracted) if isinstance(m, str)][:2]
         if lnk_files:
             summary["lnk_files"] = lnk_files
             summary["lnk_file_count"] = len(all_lnk_files)

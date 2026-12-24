@@ -18,6 +18,11 @@
 - 新增纯标准库 `fxapk/core/msi_ole_loader.py`，实现有界 MS-CFB v3/v4（OLE2）、MSI 6-bit 流名解码、字符串池与列主序表（`_Columns`、`Property`、`CustomAction`、`Media`、`File`）、`\x05SummaryInformation`、`\x05DigitalSignature` Authenticode、微软 `.cab`（`NONE` 与 32 KiB 滑动窗口 `MSZIP`，含重叠切片与解压总预算防炸弹）、`.lnk`（MS-SHLLINK）及 `.url` 快捷方式静态解析（支持 UTF-8 / UTF-16 / GB18030）。
 - 在 `windows_loader.py`、`windows_pe.py`、`digest.py`、`visibility.py` 与 HTML 模板中启用 `windows_msi` 与 `windows_zip` 后端：复用单描述符与 EOCD 截断校验，区分外层 MSI 与内嵌 PE 签名状态，支持 `windows_dir` 与 `windows_zip` 同目录伴生非系统导入 DLL 侧载检查（`WIN-DLL-SIDELOADING-PAIR`，绝不将 `cms_unexamined` DLL 误判为未签名），新增 `WIN-MSI-CUSTOM-ACTION-SCRIPT` 与 `WIN-LNK-SUSPICIOUS-LAUNCH` 检测，并完整登记 MSI/CAB/ZIP 截断、外部 CAB 缺失、不支持压缩与加密成员覆盖缺口（#414）。
 
+### Windows / iOS 静态补齐（C4c）
+- MSI 伴生 DLL 侧载检测；目录 / ZIP / MSI 提取前 2 个未签名或异签伴生 DLL 的字符串。
+- 识别 NSIS / Inno Setup / 7z 自解压载荷（覆盖缺口 `pe_installer_overlay_unextracted`）；新增 `WIN-SCRIPT-PERSISTENCE` 与 PowerShell `-EncodedCommand` 解码。
+- 云/SaaS 凭据识别覆盖 iOS 与 Windows；文本资源新增 `.yaml/.yml/.toml/.env` 与 `asar/`；新增 `IOS-PAYMENT-SCHEME-HIJACK`。
+
 ### 五类服务商分层核查路由（C4b）
 - `meta.closure.provider_routing` 按注册商、权威 DNS、边缘/Serverless、对象存储/支付/OV-EV、上游承载五层列出检索键；第 5 层只取非边缘 IP。
 - 租户默认域新增腾讯云 API 网关、阿里云函数计算、Cloudflare Workers/Pages、Vercel；对象存储新增火山 TOS 桶与百度 BOS / 天翼 ZOS / 火山 TOS / 金山 KS3 远程配置发现，支持路径式桶名。

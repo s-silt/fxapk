@@ -704,8 +704,10 @@ TEXT_RESOURCE_SUFFIXES: tuple[str, ...] = (
     ".cfg", ".conf", ".config", ".ini", ".csv", ".kv", ".plist",
     ".strings", ".url",
     ".ps1", ".bat", ".cmd", ".vbs",
+    ".yaml", ".yml", ".toml", ".env",
 )
-TEXT_RESOURCE_PREFIXES: tuple[str, ...] = ("assets/", "res/raw/", "res/xml/")
+#: ``asar/``：Electron app.asar 解出的成员（windows_loader 已按文本准入过滤，如 ``.env.production``）。
+TEXT_RESOURCE_PREFIXES: tuple[str, ...] = ("assets/", "res/raw/", "res/xml/", "asar/")
 
 # 已知二进制资源后缀：即使落在文本前缀目录（assets/ 等）下也**绝不**按文本扫描。
 # 把字体/图片/音视频/原生库/压缩包解码成 utf-8 去跑正则既错（在字体里"找邮箱"）又危险——
@@ -719,7 +721,7 @@ BINARY_RESOURCE_SUFFIXES: tuple[str, ...] = (
     # 音视频
     ".mp3", ".mp4", ".wav", ".ogg", ".webm", ".aac", ".m4a", ".flac", ".mov", ".avi", ".mkv",
     # 原生库 / 可执行 / 字节码
-    ".so", ".dex", ".jar", ".class", ".arsc",
+    ".so", ".dex", ".jar", ".class", ".arsc", ".node", ".dll", ".exe", ".dylib",
     # 压缩 / 二进制数据
     ".zip", ".gz", ".tar", ".7z", ".bin", ".dat", ".pak", ".lottie", ".pdf",
 )

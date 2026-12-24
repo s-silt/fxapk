@@ -1125,9 +1125,13 @@ def _select_cloud_candidates(
         return _xml_cloud_candidates(text, provider_rules)
     return _regex_cloud_candidates(text, provider_rules)
 
-def _is_android_context(ctx: object) -> bool:
-    """云/SaaS 识别只对 Android APK 证据生效；缺 platform / 空串按 android 兼容（同 registry 兜底）。"""
-    return str(getattr(ctx, "platform", "android") or "android").strip().lower() == "android"
+#: 云/SaaS 凭据识别覆盖的应用样本平台（Android / iOS / Windows）；网页观测等外部材料不在内。
+_CLOUD_SCAN_PLATFORMS = frozenset({"android", "ios", "windows"})
+
+
+def _is_app_sample_context(ctx: object) -> bool:
+    """云/SaaS 识别对三端应用样本生效；缺 platform / 空串按 android 兼容（同 registry 兜底）。"""
+    return str(getattr(ctx, "platform", "android") or "android").strip().lower() in _CLOUD_SCAN_PLATFORMS
 
 
 class BackendCredentialAnalyzer(BaseAnalyzer):
@@ -1149,8 +1153,8 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
         patterns, where, evidence = self._load_rules()
-        # 非 Android 上下文：云规则为空即不扫云候选、不枚举仅云新增读取，legacy 路径照旧。
-        provider_rules = self._load_cloud_provider_rules() if _is_android_context(ctx) else []
+        # 非应用样本上下文（如网页观测）：云规则为空即不扫云候选、不枚举仅云新增读取，legacy 路径照旧。
+        provider_rules = self._load_cloud_provider_rules() if _is_app_sample_context(ctx) else []
         if not patterns and not provider_rules:
             logger.info("[%s] 无可用后端凭据规则，跳过", self.name)
             return result
