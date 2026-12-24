@@ -59,6 +59,7 @@ from yaml.constructor import ConstructorError
 from fxapk.analyzers._common import (
     BINARY_RESOURCE_SUFFIXES,
     TEXT_RESOURCE_PREFIXES,
+    ios_extensionless_text,
     TEXT_RESOURCE_SUFFIXES,
     collect_dex_strings,
     is_text_resource,
@@ -1382,7 +1383,9 @@ class BackendCredentialAnalyzer(BaseAnalyzer):
             low_path = path.replace("\\", "/").lower()
             if low_path == "resources.arsc":
                 has_arsc = True
-            if is_text_resource(path, suffixes=TEXT_RESOURCE_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES):
+            if ios_extensionless_text(ctx, path) or is_text_resource(
+                path, suffixes=TEXT_RESOURCE_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
+            ):
                 legacy_files.append(path)
             elif cloud_rules and _is_cloud_only_resource(low_path):
                 cloud_only_files.append(path)

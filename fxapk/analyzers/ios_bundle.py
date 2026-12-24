@@ -13,6 +13,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any, cast
 
 from fxapk.core.ios_loader import (
@@ -1221,6 +1222,14 @@ class IosBundleAnalyzer(BaseAnalyzer):
         }
         if isinstance(has_mapped_segments, bool):
             bundle_summary["has_mapped_segments"] = has_mapped_segments
+        exec_sha = raw_bundle.get("main_executable_sha256")
+        exec_size = raw_bundle.get("main_executable_size")
+        exec_member = raw_bundle.get("main_executable")
+        if (
+            isinstance(exec_sha, str) and re.fullmatch(r"[0-9a-f]{64}", exec_sha)
+            and type(exec_size) is int and exec_size > 0 and isinstance(exec_member, str) and exec_member
+        ):
+            bundle_summary["main_executable"] = {"member": exec_member, "sha256": exec_sha, "size": exec_size}
         if mp_dict:
             bundle_summary["mobileprovision"] = mp_dict
         if all_profiles:

@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fxapk.analyzers._common import (
     HBC_MAGICS,
     TEXT_RESOURCE_PREFIXES,
+    ios_extensionless_text,
     TEXT_RESOURCE_SUFFIXES,
     app_so_paths,
     collect_dex_strings,
@@ -606,7 +607,7 @@ class ApiSurfaceAnalyzer(BaseAnalyzer):
                 and path.lower().endswith(TEXT_RESOURCE_SUFFIXES)
             )
             is_ios_jsbundle = is_ios_platform and path.lower().endswith(".jsbundle")
-            if not is_web_text and not is_ios_jsbundle and not is_text_resource(
+            if not is_web_text and not is_ios_jsbundle and not ios_extensionless_text(ctx, path) and not is_text_resource(
                 path, suffixes=TEXT_RESOURCE_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
             ):
                 continue

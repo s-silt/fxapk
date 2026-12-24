@@ -21,7 +21,9 @@ The adapter calls the installed **fxfetch CLI**, without importing its Python in
 It consumes `fxfetch.analysis-handoff.v1`, including task-evidence v1/v2 archives supported
 by that CLI. It validates the copied source hash, preserves the source archive, uses
 fxfetch's provenance-aware offline web analysis, and separately analyzes each validated
-original APK with `fxapk analyze --offline`. IPA, rejected originals, missing external
+original package (APK / IPA / EXE / MSI / ZIP) with `fxapk analyze --offline`; same-archive
+config decoding, sideload assessment and cross-stage correlation use APKs only. Other package
+kinds (`unsupported / package_kind_not_supported`), rejected originals, missing external
 package bytes, missing tools, timeouts and incomplete child reports remain explicit.
 Certificates remain original archive attachments and are counted; they are not treated
 as application content. Generated WebView APKs are not substituted for original packages.
@@ -32,8 +34,9 @@ not evidence contents. CLI process success is checked against report hashes, sam
 offline flags and analysis status. Source authenticity and full case closure remain unverified.
 
 `--timeout` is a shared process budget (default 600 seconds, maximum 3600), with process-tree
-ownership, a 2 GiB subprocess memory limit and 1 MiB per output stream. At most eight APKs
-are analyzed, each at most 512 MiB. Other packages are recorded as not run. The input ZIP
+ownership, a 2 GiB subprocess memory limit and 1 MiB per output stream. At most eight original
+packages are analyzed, each at most 512 MiB; APKs take slots first and other kinds use the
+remainder. The rest are recorded as not run. The input ZIP
 limit is 2 GiB; fxfetch also enforces its own archive and projection budgets. The budget
 also bounds targeted review workers; cleanup and report publication can extend wall time.
 macOS cannot enforce the requested address-space limit: these bounded stages are

@@ -57,6 +57,12 @@ MAX_READ_LENGTH = 4096
 MAX_JSON_DEPTH = 48
 _SHA = re.compile(r"[0-9a-f]{64}")
 _MEMBER = re.compile(r"lib/(armeabi-v7a|arm64-v8a|x86|x86_64)/[A-Za-z0-9._-]{1,80}\.so")
+_IPA_SEG = r"[^/\\\x00-\x1f\x7f]{1,80}"
+_IPA_MEMBER = re.compile(
+    rf"Payload/{_IPA_SEG}\.app/(?:{_IPA_SEG}|Frameworks/{_IPA_SEG}\.framework/{_IPA_SEG}|Frameworks/{_IPA_SEG}\.dylib)"
+)
+_MACHO_CPU = {7: "x86", 0x01000007: "x86_64", 12: "arm", 0x0100000C: "arm64"}
+MAX_FAT_ARCHS = 16
 _ABI_ARCH = {
     "armeabi-v7a": "arm",
     "arm64-v8a": "arm64",
@@ -275,8 +281,41 @@ def _hash_file(path: Path, limit: int) -> str:
     return digest.hexdigest()
 
 
+def _classify_macho(data: bytes) -> dict[str, Any] | None:
+    magic = data[:4]
+    if magic in {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"} and len(data) >= 28:
+        cpu = struct.unpack_from("<I", data, 4)[0]
+        return {"format": "macho", "architecture": _MACHO_CPU.get(cpu, "other"),
+                "executable_role": "unknown", "managed": None}
+    if magic in {b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"} and len(data) >= 8:
+        # 0xCAFEBABE is also the Java class magic; there bytes 4-7 are the class version (>= 45):
+        # https://docs.oracle.com/javase/specs/jvms/se21/html/jvms-4.html#jvms-4.1  leak-scan: allow 外部规范链接
+        count = struct.unpack_from(">I", data, 4)[0]
+        wide = magic == b"\xca\xfe\xba\xbf"
+        width = 32 if wide else 20
+        if not 0 < count <= MAX_FAT_ARCHS or 8 + count * width > len(data):
+            raise NativeError("unsupported_target")
+        found: set[str] = set()
+        for i in range(count):
+            pos = 8 + i * width
+            cpu = struct.unpack_from(">I", data, pos)[0]
+            offset, size = struct.unpack_from(">QQ" if wide else ">II", data, pos + 8)
+            if size < 28 or offset + size > len(data) or data[offset:offset + 4] not in {
+                b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe"
+            } or struct.unpack_from("<I", data, offset + 4)[0] != cpu:
+                raise NativeError("unsupported_target")
+            found.add(_MACHO_CPU.get(cpu, "other"))
+        slices = sorted(found)
+        return {"format": "macho", "architecture": "universal", "slices": slices,
+                "executable_role": "unknown", "managed": None}
+    return None
+
+
 def classify_binary(data: bytes) -> dict[str, Any]:
-    """PE/ELF header only. Does not execute the file."""
+    """PE/ELF/Mach-O header only. Does not execute the file."""
+    macho = _classify_macho(data)
+    if macho is not None:
+        return macho
     if data.startswith(b"\x7fELF") and len(data) >= 20:
         if data[4] not in {1, 2} or data[5] != 1:
             raise NativeError("unsupported_target")
@@ -327,6 +366,7 @@ def _host_limits() -> dict[str, Any]:
         "host_platform": sys.platform,
         "windows_ghidra_p0": "x86_x64_native_pe_only",
         "android_elf": "unsupported_on_this_host" if windows else "ghidra_structural_only_live_unverified",
+        "ios_macho": "unsupported_on_this_host" if windows else "ghidra_structural_only_live_unverified",
         "ida_hopper_target_support": "not_claimed",
         "linux_ghidra_elf_live_run": "unverified",
         "live_target_verified": False,
@@ -348,6 +388,15 @@ def _target_gate(header: dict[str, Any], provider: str) -> str | None:
         if sys.platform in {"linux", "darwin"}:
             return None
         return "elf_not_claimed"
+    if header["format"] == "macho":
+        archs = set(header.get("slices") or [header["architecture"]])
+        if not archs & {"arm64", "x86_64"}:
+            return "target_format_unsupported"
+        if sys.platform == "win32":
+            return "unsupported_on_this_host"
+        if sys.platform in {"linux", "darwin"}:
+            return None
+        return "macho_not_claimed"
     if header["format"] != "pe" or header["architecture"] not in {"x86", "x86_64"}:
         return "target_format_unsupported"
     if header["managed"] is not False:
@@ -1381,7 +1430,20 @@ def _bind(report: dict[str, Any], binary_sha: str) -> str:
                 size = item.get("size")
                 if type(size) is int and size >= 0:
                     return "native_lib_hashes"
+    if _ios_executable(meta).get("sha256") == binary_sha:
+        return "ios_main_executable"
     raise NativeError("sample_binding_mismatch")
+
+
+def _ios_executable(meta: dict[str, Any]) -> dict[str, Any]:
+    ios = meta.get("ios_bundle")
+    exe = ios.get("main_executable") if isinstance(ios, dict) else None
+    if (
+        isinstance(exe, dict) and isinstance(exe.get("member"), str) and isinstance(exe.get("sha256"), str)
+        and _SHA.fullmatch(exe["sha256"]) and type(exe.get("size")) is int
+    ):
+        return exe
+    return {}
 
 
 def _history_groups(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -1406,7 +1468,7 @@ def _history_groups(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
             raise NativeError("history_snapshot_mismatch")
         if not isinstance(binary_sha, str) or _SHA.fullmatch(binary_sha) is None:
             raise NativeError("history_snapshot_mismatch")
-        if binding not in {"sample_sha256", "native_lib_hashes"}:
+        if binding not in {"sample_sha256", "native_lib_hashes", "ios_main_executable"}:
             raise NativeError("history_snapshot_mismatch")
         names: list[tuple[str, str, str, int]] = []
         for entry in files:
@@ -1581,6 +1643,11 @@ def _bind_extract(
 ) -> None:
     meta = report.get("meta")
     if not isinstance(meta, dict) or meta.get("sample_sha256") != apk_sha:
+        raise NativeError("sample_binding_mismatch")
+    if member.startswith("Payload/"):
+        exe = _ios_executable(meta)
+        if exe.get("member") == member and exe.get("sha256") == member_sha and exe.get("size") == size:
+            return
         raise NativeError("sample_binding_mismatch")
     hashes = meta.get("native_lib_hashes")
     if not isinstance(hashes, list):
@@ -1889,10 +1956,13 @@ def attach(bundle: Path, report_path: Path, out: Path) -> dict[str, Any]:
 
 
 def extract_native(apk: Path, member: str, out: Path, report: Path | None = None) -> dict[str, Any]:
-    """Copy one exact lib/<abi>/<name>.so into binary.bin. No bulk unzip and no engine."""
-    if not isinstance(member, str) or _MEMBER.fullmatch(member) is None or "\\" in member:
+    """Copy one exact APK ``lib/<abi>/<name>.so`` or IPA Mach-O into binary.bin. No bulk unzip and no engine."""
+    if not isinstance(member, str) or "\\" in member:
         raise NativeError("invalid_member")
-    abi = member.split("/")[1]
+    is_ipa = _IPA_MEMBER.fullmatch(member) is not None and not {".", ".."} & set(member.split("/"))
+    if not is_ipa and _MEMBER.fullmatch(member) is None:
+        raise NativeError("invalid_member")
+    abi = None if is_ipa else member.split("/")[1]
     # ★TOCTOU 修复：APK 只读一次进内存（≤MAX_APK_BYTES），哈希与 zip 解析共用同一份
     #   字节。旧实现先 _hash_file 再 ZipFile(apk) 二次打开——共享盘上文件可在两次打开
     #   之间被替换，manifest 的 apk_sha256 就不再绑定实际产出 binary.bin 的来源。
@@ -1920,10 +1990,10 @@ def extract_native(apk: Path, member: str, out: Path, report: Path | None = None
     if len(blob) != info.file_size:
         raise NativeError("invalid_zip")
     header = classify_binary(blob)
-    if header["format"] != "elf":
+    if header["format"] != ("macho" if is_ipa else "elf"):
         raise NativeError("unsupported_target")
     member_sha = _sha(blob)
-    if header["architecture"] != _ABI_ARCH.get(abi):
+    if abi is not None and header["architecture"] != _ABI_ARCH.get(abi):
         raise NativeError("abi_mismatch")
     if report is not None:
         payload = _loads(_read_file(report, 32 * 1024 * 1024), 32 * 1024 * 1024)
@@ -1939,6 +2009,7 @@ def extract_native(apk: Path, member: str, out: Path, report: Path | None = None
         "size": len(blob),
         "format": header["format"],
         "architecture": header["architecture"],
+        **({"slices": header["slices"]} if "slices" in header else {}),
         "engine_required": False,
     }
     _claim(out)

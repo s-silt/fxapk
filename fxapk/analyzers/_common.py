@@ -42,6 +42,7 @@ __all__ = [
     "compile_rule_regex",
     "TEXT_RESOURCE_SUFFIXES",
     "TEXT_RESOURCE_PREFIXES",
+    "ios_extensionless_text",
     "BINARY_RESOURCE_SUFFIXES",
     "is_text_resource",
     "decode_text_resource_bytes",
@@ -820,6 +821,19 @@ def is_text_resource(
     return low.startswith(prefixes)
 
 
+def ios_extensionless_text(ctx: object, path: str) -> bool:
+    """iOS 预读快照里的无扩展名成员：ios_loader 已按内容准入（排除 Mach-O 等二进制）。
+
+    只认预读命中：惰性回读（A42 隔离会话）可能取到同名二进制，不能凭文件名当文本。
+    """
+    from fxapk.core.asar_pyinstaller import is_extensionless
+
+    if str(getattr(ctx, "platform", "") or "").strip().lower() != "ios" or not is_extensionless(path):
+        return False
+    is_prefetched = getattr(ctx, "is_prefetched", None)
+    return bool(is_prefetched(path)) if callable(is_prefetched) else False
+
+
 def decode_text_resource_bytes(
     raw: bytes | bytearray | memoryview,
     *,
@@ -1072,7 +1086,10 @@ def scan_text_resources(
             logger.warning("[%s] 文本资源扫描达总预算，停止", analyzer_name)
             break
         is_ios_jsbundle = is_ios_platform and path.lower().endswith(".jsbundle")
-        if not is_ios_jsbundle and not is_text_resource(path, suffixes=suffixes, prefixes=prefixes):
+        if (
+            not is_ios_jsbundle and not ios_extensionless_text(ctx, path)
+            and not is_text_resource(path, suffixes=suffixes, prefixes=prefixes)
+        ):
             continue
         data, gap, consumed = read_member_bounded(
             ctx, analyzer_name, path, max_bytes=max_bytes

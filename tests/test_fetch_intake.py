@@ -81,8 +81,8 @@ def test_web_failure_does_not_swallow_independent_apk(tmp_path, monkeypatch):
     assert result["stages"][0]["state"] == "failed" and result["stages"][3]["state"] == "ok"
 
 
-@pytest.mark.parametrize("kind,validation,expected", [("ipa", "passed", "unsupported"), ("apk", "failed", "not_run")])
-def test_ipa_and_invalid_original_have_visible_states(tmp_path, monkeypatch, kind, validation, expected):
+@pytest.mark.parametrize("kind,validation,expected", [("dmg", "passed", "unsupported"), ("apk", "failed", "not_run")])
+def test_unsupported_and_invalid_original_have_visible_states(tmp_path, monkeypatch, kind, validation, expected):
     archive, commands = fake_fetch(tmp_path, monkeypatch, packages=[{
         "kind": "package", "package_kind": kind, "path": "attachments/original.bin", "size": 26,
         "sha256": "a" * 64, "complete": True, "validation": {"status": validation}}])
@@ -263,3 +263,68 @@ def test_run_sanitizes_lone_surrogates_in_returned_receipt(tmp_path, monkeypatch
     assert b"tagclean" in encoded
     cfg_raw = (out_dir / "config-decode" / "results.json").read_bytes()
     assert b"badval" in cfg_raw
+
+
+
+@pytest.mark.parametrize("kind", ["ipa", "exe", "msi", "zip"])
+def test_cross_platform_original_is_analyzed_but_not_sideload_assessed(tmp_path, monkeypatch, kind):
+    data = b"synthetic original package"
+    archive, commands = fake_fetch(tmp_path, monkeypatch, packages=[{
+        "kind": "package", "package_kind": kind, "path": f"attachments/original.{kind}", "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(), "complete": True, "validation": {"status": "passed"}}])
+    result = fetch_intake.run(archive, tmp_path / "out")
+    stage = result["stages"][3]
+    assert stage["state"] == "ok" and stage["json_report_path"] == "package-001/report/original.json"
+    # analyze 按后缀识别平台：落盘名保留原始包类型。
+    assert Path(commands[1][commands[1].index("analyze") + 1]).name == f"original.{kind}"
+    # 侧载评估只对 APK：非 APK 原件不进入候选。
+    assert "no_analyzed_apk_packages" in result["sideload_assessment"]["reason_codes"]
+
+
+def test_cross_platform_partial_report_keeps_package_reason(tmp_path, monkeypatch):
+    data = b"synthetic original package"
+    archive, _ = fake_fetch(tmp_path, monkeypatch, report_health="partial", packages=[{
+        "kind": "package", "package_kind": "ipa", "path": "attachments/original.ipa", "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(), "complete": True, "validation": {"status": "passed"}}])
+    stage = fetch_intake.run(archive, tmp_path / "out")["stages"][3]
+    assert stage["state"] == "partial" and stage["reason_codes"] == ["package_analysis_incomplete"]
+
+
+
+def test_apks_keep_analysis_slots_ahead_of_other_kinds(tmp_path, monkeypatch):
+    data = b"synthetic original package"
+    sha = hashlib.sha256(data).hexdigest()
+    pkg = lambda kind, i: {"kind": "package", "package_kind": kind, "path": f"attachments/p{i}.{kind}",  # noqa: E731
+                           "size": len(data), "sha256": sha, "complete": True, "validation": {"status": "passed"}}
+    packages = [pkg("ipa", i) for i in range(fetch_intake.MAX_PACKAGES)] + [pkg("apk", 99)]
+    archive, _ = fake_fetch(tmp_path, monkeypatch, packages=packages)
+    result = fetch_intake.run(archive, tmp_path / "out")
+    stages = [row for row in result["stages"] if row["id"].startswith("package-")]
+    budget = [row["package_kind"] for row in stages if "package_analysis_budget" in row["reason_codes"]]
+    # 9 个原件只有 8 个名额：被挤掉的是最后一个 IPA，不是排在末尾的 APK。
+    assert budget == ["ipa"] and stages[-1]["package_kind"] == "apk" and stages[-1]["state"] == "ok"
+
+
+
+def test_over_budget_packages_do_not_shrink_later_time_shares(tmp_path, monkeypatch):
+    import time
+
+    data = b"synthetic original package"
+    sha = hashlib.sha256(data).hexdigest()
+    pkg = lambda kind, i: {"kind": "package", "package_kind": kind, "path": f"attachments/p{i}.{kind}",  # noqa: E731
+                           "size": len(data), "sha256": sha, "complete": True, "validation": {"status": "passed"}}
+    packages = [pkg("ipa", i) for i in range(7)] + [pkg("apk", 7), pkg("apk", 8)]
+    archive, _ = fake_fetch(tmp_path, monkeypatch, packages=packages)
+    inner = fetch_intake._process
+    shares: list[tuple[str, float]] = []
+
+    def timed(command, prefix, deadline):
+        if "analyze" in command:
+            shares.append((Path(command[command.index("analyze") + 1]).suffix, deadline - time.monotonic()))
+        return inner(command, prefix, deadline)
+
+    monkeypatch.setattr(fetch_intake, "_process", timed)
+    fetch_intake.run(archive, tmp_path / "out", timeout=600)
+    apk_shares = [left for suffix, left in shares if suffix == ".apk"]
+    # 约 585 秒可分（600 − 15 秒收尾预留）。名额外的第 7 个 IPA 不分时限：第 1 个 APK 只拿两份中的一份（约 292 秒）。
+    assert len(apk_shares) == 2 and 250 < apk_shares[0] < 350

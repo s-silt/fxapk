@@ -36,6 +36,7 @@ from fxapk.analyzers._common import (
     HBC_MAGICS,
     PREFIX_READ_HARD_CAP_BYTES,
     TEXT_RESOURCE_PREFIXES,
+    ios_extensionless_text,
     is_text_resource,
     read_member_bounded,
     record_evidence_source,
@@ -329,7 +330,7 @@ class CryptoAnalyzer(BaseAnalyzer):
             if path in ios_incomplete_plists:
                 cov["read_failed"] = cov.get("read_failed", 0) + 1
                 continue
-            if not self._is_text_resource(path):
+            if not ios_extensionless_text(ctx, path) and not self._is_text_resource(path):
                 continue
             candidates.append(path)
 

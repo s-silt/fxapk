@@ -23,6 +23,7 @@ from urllib.parse import parse_qs
 from fxapk.analyzers._common import (
     BINARY_RESOURCE_SUFFIXES,
     TEXT_RESOURCE_PREFIXES,
+    ios_extensionless_text,
     TEXT_RESOURCE_SUFFIXES,
     EndpointCollector,
     app_so_paths,
@@ -590,7 +591,7 @@ class RemoteConfigAnalyzer(BaseAnalyzer):
             if web_mode:
                 if not low.endswith(_EXTRA_TEXT_SUFFIXES):
                     continue
-            elif not (is_ios_platform and low.endswith(".jsbundle")) and not is_text_resource(
+            elif not (is_ios_platform and low.endswith(".jsbundle")) and not ios_extensionless_text(ctx, path) and not is_text_resource(
                 low, suffixes=_EXTRA_TEXT_SUFFIXES, prefixes=TEXT_RESOURCE_PREFIXES
             ):
                 continue
