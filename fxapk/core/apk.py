@@ -830,10 +830,11 @@ class ApkContext:
 
     @cached_property
     def _dex_records_tuple(self) -> tuple[DexStringRecord, ...]:
+        from fxapk.core.dex_string_deobf import merge_deobf_stats
+
         sources = []
         deobf_records: list[DexStringRecord] = []
-        deobf_elapsed_ms = 0.0
-        deobf_budget_exhausted = False
+        deobf_stats: dict[str, Any] = {}
         for kind, objects in (("main", self._dex_objs), ("extra", self._extra_dex_objs)):
             for index, dex in enumerate(objects):
                 origin = getattr(dex, "_fxapk_provenance", None)
@@ -848,9 +849,7 @@ class ApkContext:
                     deobf_records.extend(extra_recs)
                 stats = getattr(dex, "_fxapk_deobf_stats", None)
                 if isinstance(stats, dict):
-                    deobf_elapsed_ms += float(stats.get("elapsed_ms", 0.0) or 0.0)
-                    if stats.get("budget_exhausted"):
-                        deobf_budget_exhausted = True
+                    merge_deobf_stats(deobf_stats, stats)
         limits = DecodeLimits()
         records, decode_report = collect_dex_records(sources, limits)
         records, self.dex_decode_report = _merge_deobf_records(
@@ -858,8 +857,7 @@ class ApkContext:
             decode_report,
             deobf_records,
             limits,
-            elapsed_ms=deobf_elapsed_ms,
-            budget_exhausted=deobf_budget_exhausted,
+            stats=deobf_stats,
         )
         return records
 

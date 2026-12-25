@@ -9,7 +9,7 @@ import struct
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from fxapk.core.observations import DexStringRecord
@@ -25,26 +25,44 @@ _D4 = frozenset({0x01, 0x04, 0x07, 0x12, 0x20, 0x21, 0x23, *range(0x52, 0x59), *
 _D8 = frozenset({0x02, 0x05, 0x08, *range(0x0A, 0x0E), *range(0x13, 0x1D), 0x22, *range(0x2D, 0x32), *range(0x44, 0x4B), *range(0x60, 0x67), *range(0x90, 0xB0), *range(0xD8, 0xE3), 0xFE, 0xFF})
 _DW = frozenset({0x04, 0x05, 0x06, 0x0B, *range(0x16, 0x1A), 0x45, 0x53, 0x61, 0x7D, 0x7E, 0x80, 0x81, 0x83, 0x86, 0x88, 0x89, 0x8B, *range(0x9B, 0xA6), *range(0xAB, 0xB0), *range(0xBB, 0xC6), *range(0xCB, 0xD0)})
 _PAY = frozenset({0x0100, 0x0200, 0x0300})
+_APUT_OPS = frozenset({0x4F, 0x50, 0x51})
+_MAX_INLINE_CONFIRMED = 64
 
 @dataclass
 class DeobfBudget:
-    """Shared cumulative wall-clock and resource budget across all DEX files of an APK."""
+    """Shared cumulative wall-clock and resource budget across all DEX files of an APK.
+
+    ``gaps`` counts everything the pass could not fully process, as ``{scope: {reason: count}}`` with
+    scope in ``dex`` / ``classes`` / ``methods`` / ``budget``; any entry also sets ``budget_exhausted``.
+    """
     max_wall_sec: float = 0.250
     max_methods: int = 4096
-    max_code_units: int = 512
+    max_code_units: int = 65536
     max_recovered: int = 2048
     max_string_bytes: int = 4096
+    max_tracked_elems: int = 1 << 20
     deadline: float | None = None
     spent_sec: float = 0.0
     methods_scanned: int = 0
     recovered_count: int = 0
     budget_exhausted: bool = False
+    gaps: dict[str, dict[str, int]] = field(default_factory=dict[str, dict[str, int]])
+    largest_skipped_code_units: int = 0
 
     def call_deadline(self, t0: float) -> float:
         return min(dl := t0 + max(0.0, float(self.max_wall_sec) - self.spent_sec), self.deadline if self.deadline is not None else dl)
 
+    def note_gap(self, scope: str, reason: str, count: int = 1) -> None:
+        if count > 0:
+            bucket = self.gaps.setdefault(scope, {})
+            bucket[reason] = bucket.get(reason, 0) + count
+            self.budget_exhausted = True
+
+def _now() -> float:
+    return time.monotonic()
+
 def _over(b: DeobfBudget, dl: float, hit: bool = False) -> bool:
-    if hit or time.monotonic() >= dl:
+    if hit or _now() >= dl:
         b.budget_exhausted = True
         return True
     return False
@@ -97,12 +115,15 @@ class _DexView:
         c_i, p_i, n_i = struct.unpack_from("<HHI", self.data, self.hdr[9] + idx * 8) if 0 <= idx < self.hdr[8] else (-1, -1, -1)
         return (cd, nm, sg[0], sg[1]) if (c_i >= 0 and (cd := self.type_desc(c_i)) and (nm := self.string(n_i, 256)) and (sg := self.proto_sig(p_i))) else None
 
+    def code_units(self, off: int) -> int | None:
+        return cnt if (0x70 <= off and off + 16 <= self.size and 0 < (cnt := struct.unpack_from("<I", self.data, off + 12)[0]) and off + 16 + cnt * 2 <= self.size) else None
+
     def read_code(self, off: int, max_u: int) -> tuple[int, tuple[int, ...]] | None:
         return (off + 16, struct.unpack_from(f"<{cnt}H", self.data, off + 16)) if (0x70 <= off and off + 16 <= self.size and 0 < (cnt := struct.unpack_from("<I", self.data, off + 12)[0]) <= max_u and off + 16 + cnt * 2 <= self.size) else None
 
 def _enc_val(v: _DexView, pos: int, max_s: int, steps: list[int], dl: float, depth: int = 0) -> tuple[Any, int] | None:
     steps[0] -= 1
-    if steps[0] < 0 or pos >= v.size or ((steps[0] & 0xFF) == 0 and time.monotonic() >= dl):
+    if steps[0] < 0 or pos >= v.size or ((steps[0] & 0xFF) == 0 and _now() >= dl):
         return None
     vt, va, pos = v.data[pos] & 0x1F, v.data[pos] >> 5, pos + 1
     if vt in (0x1E, 0x1F, 0x00, 0x02, 0x04, 0x06):
@@ -118,7 +139,7 @@ def _enc_val(v: _DexView, pos: int, max_s: int, steps: list[int], dl: float, dep
         pos = sub[1] if items.append(sub[0]) is None else sub[1]
     return (bytes(x & 0xFF for x in items) if items and all(type(x) is int and -128 <= x <= 255 for x in items) else None), pos
 
-def _class_data(v: _DexView, off: int, max_m: int, dl: float) -> tuple[list[int], list[tuple[int, int]], bool] | None:
+def _class_data(v: _DexView, off: int, max_m: int, dl: float) -> tuple[list[int], list[tuple[int, int]], str] | None:
     pos, counts = off, []
     for _ in range(4):
         if (u := _uleb128(v.data, pos, v.size)) is None or u[0] > 65536:
@@ -128,8 +149,12 @@ def _class_data(v: _DexView, off: int, max_m: int, dl: float) -> tuple[list[int]
     for grp, cnt in enumerate(counts):
         acc = 0
         for _ in range(cnt):
-            if (grp >= 2 and len(methods) >= max_m) or (ticks := ticks + 1) > tick_cap or ((ticks & 0xFF) == 0 and time.monotonic() >= dl):
-                return sfields, methods, True
+            if grp >= 2 and len(methods) >= max_m:
+                return sfields, methods, "method_cap"
+            if (ticks := ticks + 1) > tick_cap:
+                return sfields, methods, "class_data_limit"
+            if (ticks & 0xFF) == 0 and _now() >= dl:
+                return sfields, methods, "wall_clock"
             if not (u1 := _uleb128(v.data, pos, v.size)) or not (u2 := _uleb128(v.data, u1[1], v.size)):
                 return None
             acc, pos = acc + u1[0], u2[1]
@@ -139,7 +164,7 @@ def _class_data(v: _DexView, off: int, max_m: int, dl: float) -> tuple[list[int]
                 return None
             elif grp >= 2:
                 pos = u3[1] if (not u3[0] or methods.append((acc, u3[0])) is None) else u3[1]
-    return sfields, methods, False
+    return sfields, methods, ""
 
 def _step_w(words: tuple[int, ...], pc: int) -> int:
     w0 = words[pc]
@@ -156,7 +181,9 @@ def _inv_args(op: int, words: tuple[int, ...], pc: int) -> tuple[int, list[int]]
     return (mid, list(range(w2, w2 + ((w0 >> 8) & 0xFF)))) if op in _INV_RANGE else (mid, [w2 & 0xF, (w2 >> 4) & 0xF, (w2 >> 8) & 0xF, (w2 >> 12) & 0xF, (w0 >> 8) & 0xF][: (w0 >> 12) & 0xF])
 
 def _cxor(data: bytes | bytearray, key: bytes, cap: int) -> bytes:
-    return bytes(b ^ key[i % len(key)] for i, b in enumerate(data)) if (0 < len(data) <= cap and 0 < len(key) <= cap) else b""
+    if not (0 < (n := len(data)) <= cap and 0 < len(key) <= cap):
+        return b""
+    return (int.from_bytes(data, "big") ^ int.from_bytes((key * (n // len(key) + 1))[:n], "big")).to_bytes(n, "big")
 
 def _b64(text: str, cap: int) -> bytes | None:
     for fn in ((base64.b64decode, base64.urlsafe_b64decode) if ((s := text.strip()) and len(s) <= cap * 2) else ()):
@@ -195,11 +222,11 @@ def _is_pure_stdlib_call(mi: tuple[str, str, tuple[str, ...], str] | None, *, al
 
 _HELPER_PARAMS = frozenset({("[B", "[B"), ("[B",), ("Ljava/lang/String;", "Ljava/lang/String;"), ("Ljava/lang/String;",)})
 
-def _classify_helper(v: _DexView, ioff: int, words: tuple[int, ...], params: tuple[str, ...], ret: str, cap: int, regs_sz: int, ins_sz: int) -> tuple[str, Any, tuple[int, ...] | None, bool] | None:
+def _classify_helper(v: _DexView, ioff: int, words: tuple[int, ...], params: tuple[str, ...], ret: str, cap: int, regs_sz: int, ins_sz: int, *, dl: float = float("inf")) -> tuple[str, Any, tuple[int, ...] | None, bool] | None:
     if ret not in ("Ljava/lang/String;", "[B") or params not in _HELPER_PARAMS:
         return None
     aget, xor, store, b64, side_eff = False, False, False, False, False
-    sf, ik, lk, cm, impure_cm, pc, n = [], [], [], [], [], 0, len(words)
+    sf, ik, lk, cm, impure_cm, pc, n, ticks = [], [], [], [], [], 0, len(words), 0
     writes_of: dict[int, int] = {}
     new_arr_regs: set[int] = set()
     mv_any: list[tuple[int, int]] = []
@@ -207,6 +234,8 @@ def _classify_helper(v: _DexView, ioff: int, words: tuple[int, ...], params: tup
     mut_targets: list[int] = []
     esc_regs: set[int] = set()
     while pc < n and (step := _step_w(words, pc)) > 0 and pc + step <= n:
+        if ((ticks := ticks + 1) & 0xFF) == 0 and _now() >= dl:
+            return None
         if (w0 := words[pc]) not in _PAY:
             op = w0 & 0xFF
             for dr in _def_regs(words, pc):
@@ -291,7 +320,7 @@ def _def_regs(words: tuple[int, ...], pc: int) -> tuple[int, ...]:
 def _cfg_info(words: tuple[int, ...], dl: float) -> tuple[Any, ...] | None:
     fwd, loops, defs, rdefs, cf, inc1, pc, n, ticks = set(), [], {}, {}, {}, {}, 0, len(words), 0
     while pc < n and (step := _step_w(words, pc)) > 0 and pc + step <= n:
-        if (ticks & 0x3F) == 0 and time.monotonic() >= dl:
+        if (ticks & 0x3F) == 0 and _now() >= dl:
             return None
         ticks += 1
         if (w0 := words[pc]) not in _PAY:
@@ -307,7 +336,7 @@ def _cfg_info(words: tuple[int, ...], dl: float) -> tuple[Any, ...] | None:
             elif op in (0x0E, 0x0F, 0x10, 0x11, 0x27, 0x2B, 0x2C):
                 cf[pc] = (op, -1)
                 if op in (0x2B, 0x2C) and 0 <= (po := pc + _sx(words[pc + 1] | (words[pc + 2] << 16), 32)) and po + 2 <= n and (tb := po + 4 if (op == 0x2B and words[po] == 0x0100 and (sz := words[po + 1]) <= 4096 and po + 4 + sz * 2 <= n) else (po + 2 + words[po + 1] * 2 if (op == 0x2C and words[po] == 0x0200 and (sz := words[po + 1]) <= 4096 and po + 2 + sz * 4 <= n) else -1)) >= 0:
-                    if sz > 64 and time.monotonic() >= dl:
+                    if sz > 64 and _now() >= dl:
                         return None
                     fwd.update(t for i in range(sz) if 0 <= (t := pc + _sx(words[tb + i * 2] | (words[tb + i * 2 + 1] << 16), 32)) < n)
         pc += step
@@ -318,7 +347,7 @@ def _cfg_info(words: tuple[int, ...], dl: float) -> tuple[Any, ...] | None:
     for lo, hi in merged:
         acc: set[int] = set()
         for q in range(hi, lo - 1, -1):
-            if (q & 0x3F) == 0 and time.monotonic() >= dl:
+            if (q & 0x3F) == 0 and _now() >= dl:
                 return None
             acc.update(defs.get(q, ()))
             if q in tgts:
@@ -422,6 +451,16 @@ class _LoopEnv:
     unk_writes: list[int]
     alloc_pc: dict[int, int]
     merged_loops: list[tuple[int, int]]
+    loop_starts: list[int]
+
+def _refs_any(rv: Any, oids: set[int]) -> bool:
+    if id(rv) in oids:
+        return True
+    if not isinstance(rv, tuple) or not rv:
+        return False
+    if rv[0] == "elem":
+        return id(rv[1]) in oids
+    return rv[0] == "xor" and any(id(c[0]) in oids or any(ka in oids for ka, _ in c[2]) for c in rv[1])
 
 def _refs(rv: Any, oid: int) -> bool:
     if id(rv) == oid:
@@ -484,7 +523,7 @@ def _index_step_ok(cand: _LoopCand, tgt: int, br: int, env: _LoopEnv) -> int | N
     return inc_pc if (env.inc1.get(inc_pc) == cand.idx_reg and cand.aput_pc < inc_pc < br) else None
 
 def _loop_arrays_clean(cand: _LoopCand, tgt: int, br: int, env: _LoopEnv) -> bool:
-    if any(lo <= tgt and br <= hi and (lo, hi) != (tgt, br) for lo, hi in env.merged_loops):
+    if (mi := bisect_right(env.loop_starts, tgt) - 1) >= 0 and br <= env.merged_loops[mi][1] and env.merged_loops[mi] != (tgt, br):
         return False
     if _has_any_in(env.unk_writes, tgt, br):
         return False
@@ -537,10 +576,11 @@ def _loop_ok(cand: _LoopCand, env: _LoopEnv) -> bool:
             return True
     return False
 
-def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True, clinit_fids: set[int] | None = None) -> None:
+def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str, str, str, int], pctx: tuple[str, str, dict[str, Any]], sfields: dict[int, Any], helpers: dict[int, tuple[str, Any, bool, bool]], b: DeobfBudget, dl: float, seen: set[tuple[str, str, int, str, int]], out: list[DexStringRecord], *, clinit: bool = False, inline: bool = True, clinit_fids: set[int] | None = None) -> bool:
+    """Scan one method; ``False`` when the wall-clock deadline cut the scan short."""
     if (cfg := _cfg_info(words, dl)) is None:
         b.budget_exhausted = True
-        return
+        return False
     cls_desc, m_name, proto_str, mid_self, dex_name, mkey, prov_base, fwd, hdr_w, loop_ends, m_starts, merged, cf, cfp, rdefs, inc1 = *m_id, *pctx, *cfg
     tries_sz = struct.unpack_from("<H", v.data, ioff - 10)[0] if clinit else 0
     clinit_lin_end = (0 if tries_sz else min([len(words), *cfp, *fwd, *m_starts])) if clinit else 0
@@ -559,13 +599,29 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
     sf_bytes_all_tainted = False
     unk_mut: list[int] = []
     lcands: list[tuple[_LoopCand, ...]] = []
-    confirmed, pending, pc, n, cap, ticks = [], None, 0, len(words), b.max_string_bytes, 0
+    confirmed, pending, pc, n, cap, ticks, next_chk, tracked, cut = [], None, 0, len(words), b.max_string_bytes, 0, 64, 0, False
+    noted: set[str] = set()
+
+    def _note_once(reason: str) -> None:
+        if reason not in noted:
+            noted.add(reason)
+            b.note_gap("methods", reason)
+
+    def _track(n_el: int) -> bool:
+        nonlocal tracked
+        if tracked + n_el > b.max_tracked_elems:
+            _note_once("tracked_array_budget")
+            return False
+        tracked += n_el
+        return True
 
     def _drop(keys: set[int], track_alias: bool = False) -> None:
+        nonlocal ticks
         dropped = [regs.get(rk) for rk in keys if rk in regs] if track_alias else ()
         for rk in keys:
             _, _, _, _ = regs.pop(rk, None), xregs.discard(rk), kdeps.pop(rk, None), sget_rf.pop(rk, None)
         if track_alias and dropped:
+            ticks += len(regs) >> 4
             live = {id(rv) for rv in regs.values() if isinstance(rv, (bytearray, list))}
             killed_arr.update(id(dv) for dv in dropped if isinstance(dv, (bytearray, list)) and id(dv) in live)
 
@@ -581,6 +637,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             pin[id(val)] = val
 
     def _mark(obj: Any, mode: int, dirty_add: bool, at_pc: int) -> None:
+        nonlocal ticks
         if not isinstance(obj, (bytearray, list)):
             return
         oid = id(obj)
@@ -593,6 +650,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 sf_tainted.add(fid)
                 sf_cache.pop(fid, None) if sf_cache.get(fid) is obj else None
         if mode:
+            ticks += len(regs) >> 4
             _drop({k for k, rv in regs.items() if _refs(rv, oid) and (mode == 2 or id(rv) != oid)})
 
     def _drop_clinit_enc(obj: Any) -> None:
@@ -687,7 +745,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         sv = sfields.get(fid)
         if isinstance(sv, str):
             return sv
-        if sf_bytes_all_tainted or not isinstance(sv, bytes):
+        if sf_bytes_all_tainted or not isinstance(sv, bytes) or not _track(len(sv)):
             return None
         ba = bytearray(sv)
         pin[id(ba)] = ba
@@ -697,22 +755,27 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         return ba
 
     def _add_conf(snap: bytes | tuple[int, ...], ks: bytes | int, wd: int, coff: int, chain: tuple[tuple[Any, ...], ...] = (_KEY_STEP,)) -> None:
-        (setattr(b, "budget_exhausted", True) if len(confirmed) >= 64 else confirmed.append((snap, ks, wd, coff, chain))) if len(snap) >= 4 else None
+        if len(snap) >= 4:
+            _note_once("inline_candidate_cap") if len(confirmed) >= _MAX_INLINE_CONFIRMED else confirmed.append((snap, ks, wd, coff, chain))
 
     def _emit(raw: bytes, kind: str, coff: int) -> None:
         if b.recovered_count >= b.max_recovered:
-            b.budget_exhausted = True
+            _note_once("recovered_cap")
         elif (dec := _filter_utf8(raw, cap)) is not None and (k := (dec, mkey, mid_self, proto_str, coff)) not in seen:
             seen.add(k) if out.append(DexStringRecord(dec, {**prov_base, "kind": "dex_static_deobf", "extractor": "dex-string-deobf-v1", "deobf_kind": kind, "dex_name": dex_name}, {"class_descriptor": cls_desc, "method_name": m_name, "method_proto": proto_str, "method_idx": mid_self, "code_offset": coff, "offset_unit": "dex-code-units"})) is None else None
             b.recovered_count += 1
 
     while pc < n and (step := _step_w(words, pc)) > 0 and pc + step <= n:
-        if ((ticks := ticks + 1) & 0x3F) == 0 and _over(b, dl):
-            break
+        if (ticks := ticks + 1) >= next_chk:
+            next_chk = ticks + 64
+            if _over(b, dl):
+                cut = True
+                break
         if pc in fwd:
             _reset_flow(True)
             pending = None
         elif (kill := hdr_w.get(pc)) is not None:
+            ticks += len(regs) >> 4
             hdr_arrs[pc] = [rv for rv in regs.values() if isinstance(rv, (bytearray, list))]
             pz[pc] = {k for k, rv in regs.items() if type(rv) is int and rv == 0}
             if clinit and sget_rf:
@@ -749,7 +812,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
         elif op == 0x23:
             sr = (w0 >> 12) & 0xF
             sv2, td = regs.get(sr), v.type_desc(words[pc + 1])
-            na: bytearray | list[int] | None = (bytearray(sv2) if td == "[B" else [0] * sv2) if (type(sv2) is int and 0 < sv2 <= cap and td in ("[B", "[C", "[S")) else None
+            na: bytearray | list[int] | None = (bytearray(sv2) if td == "[B" else [0] * sv2) if (type(sv2) is int and 0 < sv2 <= cap and td in ("[B", "[C", "[S") and _track(sv2)) else None
             if na is not None:
                 alloc[id(na)] = pc
                 if sd := kdeps.get(sr):
@@ -788,7 +851,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 _unk_write(pc)
             elif (dw := 1 if isinstance(arr, bytearray) else 2) == ew and isinstance(val, tuple) and len(val) == 2 and val[0] == "xor":
                 if in_loop and type(idx) is not int:
-                    grp = tuple(_LoopCand(pc, agp, xpc, ir, isinstance(sa, bytearray), id(sa), len(sa), bytes(sa) if isinstance(sa, bytearray) else tuple(sa), dw == 1, id(arr), len(arr), ks, kids, wd, ch) for sa, ks, kids, xir, agp, wd, xpc, ch in val[1] if ir == xir and wd == dw and len(sa) >= 4 and id(sa) not in dirty and not (isinstance(ks, bytes) and any(ka in dirty for ka, _ in kids)))
+                    grp = tuple(_LoopCand(pc, agp, xpc, ir, isinstance(sa, bytearray), id(sa), len(sa), bytes(sa) if isinstance(sa, bytearray) else tuple(sa), dw == 1, id(arr), len(arr), ks, kids, wd, ch) for sa, ks, kids, xir, agp, wd, xpc, ch in val[1] if ir == xir and wd == dw and len(sa) >= 4 and id(sa) not in dirty and not (isinstance(ks, bytes) and any(ka in dirty for ka, _ in kids)) and _track(len(sa)))
                     if grp:
                         lcands.append(grp)
                 _, _ = _drop_clinit_enc(arr), _mark(arr, 1 if in_loop else 2, True, pc)
@@ -866,7 +929,7 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                     keep_ar.update(r for r in cregs[1:] if isinstance(rv := regs.get(r), str) or (h_pure and key_ro and rv is not arg0 and id(rv) not in dirty))
                     if kb and isinstance(arg0, (bytes, bytearray)) and id(arg0) not in dirty and (arg1 is None or id(arg1) not in dirty) and (x := _cxor(arg0, kb, cap)):
                         _emit(x, "stringfog_xor" if hk == "xor_bb" else "static_key_xor", pc)
-                        nxt = bytearray(x)
+                        nxt = bytearray(x) if _track(len(x)) else None
                 elif hk in ("b64_xor_ss", "b64_xor_s_key") and kb and isinstance(arg0, str) and (arg1 is None or id(arg1) not in dirty) and (raw := _b64(arg0, cap)):
                     _emit(_cxor(raw, kb, cap), "base64_xor" if hk == "b64_xor_ss" else "base64_static_key_xor", pc)
                 if not h_pure or (hk == "xor_bb" and not key_ro) or (hk in ("xor_bb", "xor_b_key") and not isinstance(arg0, (bytearray, list))):
@@ -875,10 +938,10 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                     _rec_unk(pc)
             elif op in _INV_ALL and (mi := v.method_info(mid)) is not None:
                 if mi[0] == "Ljava/lang/String;" and mi[1] == "getBytes" and len(mi[2]) <= 1:
-                    if aregs and isinstance(sv := regs.get(aregs[0]), str) and len(rb := sv.encode("utf-8")) <= cap:
+                    if aregs and isinstance(sv := regs.get(aregs[0]), str) and len(rb := sv.encode("utf-8")) <= cap and _track(len(rb)):
                         nxt = bytearray(rb)
                 elif mi[1] == "decode" or "base64" in mi[0].lower():
-                    if cregs and isinstance(sv := regs.get(cregs[0]), str) and (rw := _b64(sv, cap)):
+                    if cregs and isinstance(sv := regs.get(cregs[0]), str) and (rw := _b64(sv, cap)) and _track(len(rw)):
                         nxt = bytearray(rw)
                 is_pure_std = _is_pure_stdlib_call(mi, allow_str_init=True)
                 if not is_pure_std:
@@ -922,21 +985,26 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
             if tgt >= 0 and _has_any_in(unk_mut, tgt, pc):
                 for arr in [*hdr_arrs.get(tgt, ()), *(rv for rv in list(regs.values()) if isinstance(rv, (bytearray, list)))]:
                     _mark(arr, 2, True, pc)
-            dead = ({k for k, rv in regs.items() if any(_refs(rv, oid) for oid in dirty)} if dirty else set()) | hdr_w.get(tgt, set())
+            ticks += len(regs) >> 4
+            dead = ({k for k, rv in regs.items() if _refs_any(rv, dirty)} if dirty else set()) | hdr_w.get(tgt, set())
             _drop(dead, track_alias=True)
             _flush_sf(dirty)
         pending, pc = nxt, pc + step
 
     if inline and not clinit:
-        env = _LoopEnv(sorted(fwd), cf, cfp, rdefs, inc1, pz, cmps, aw, unk_mut, alloc, merged)
+        env = _LoopEnv(sorted(fwd), cf, cfp, rdefs, inc1, pz, cmps, aw, unk_mut, alloc, merged, m_starts)
         for grp in lcands:
             if _over(b, dl):
+                cut = True
                 break
             hit = next((c for c in grp if _loop_ok(c, env)), None)
             if hit is not None:
                 _add_conf(hit.src_snap, hit.key_spec, hit.width, hit.xor_pc, hit.chain)
+                if "inline_candidate_cap" in noted:
+                    break
         for data_arr, key_spec, width, coff, chain in confirmed:
             if _over(b, dl):
+                cut = True
                 break
             if chain != (_KEY_STEP,):
                 mask = 0xFF if width == 1 else 0xFFFF
@@ -950,45 +1018,125 @@ def _scan_method(v: _DexView, ioff: int, words: tuple[int, ...], m_id: tuple[str
                 continue
             if raw := (_cxor(data_arr, key_spec if isinstance(key_spec, bytes) else bytes([key_spec & 0xFF]), cap) if (width == 1 and isinstance(data_arr, (bytes, bytearray))) else ("".join(chr((c ^ key_spec) & 0xFFFF) for c in data_arr).encode("utf-8") if (width == 2 and isinstance(data_arr, (list, tuple)) and len(data_arr) <= cap and type(key_spec) is int and not any(0xD800 <= ((c ^ key_spec) & 0xFFFF) <= 0xDFFF for c in data_arr)) else b"")):
                 _emit(raw, "inline_xor", coff)
+    return not cut
+
+def _target_words(v: _DexView, ioff: int, cnt: int, helper_ids: frozenset[int], inline: bool, dl: float) -> tuple[int, ...] | None:
+    """Code units of a method that can still emit a record; ``()`` when it cannot, ``None`` on deadline.
+
+    A record needs an invoke of a resolved helper (its method index is then one of the code units)
+    or, for inline loops, both an xor and an array-store instruction.
+    """
+    if inline:
+        lows = v.data[ioff : ioff + cnt * 2 : 2]
+        inline = (0x97 in lows or 0xB7 in lows or 0xD7 in lows or 0xDF in lows) and (0x4F in lows or 0x50 in lows or 0x51 in lows)
+    if not inline and not helper_ids:
+        return ()
+    words = struct.unpack_from(f"<{cnt}H", v.data, ioff)
+    if helper_ids and not helper_ids.isdisjoint(words):
+        return words
+    if not inline:
+        return ()
+    pc, has_xor, has_put, ticks = 0, False, False, 0
+    while pc < cnt and (step := _step_w(words, pc)) > 0 and pc + step <= cnt:
+        if (ticks & 0xFF) == 0 and _now() >= dl:
+            return None
+        ticks += 1
+        if (w0 := words[pc]) not in _PAY:
+            op = w0 & 0xFF
+            has_xor, has_put = has_xor or op in _XOR_OPS, has_put or op in _APUT_OPS
+            if has_xor and has_put:
+                return words
+        pc += step
+    return ()
+
+def _gaps_since(b: DeobfBudget, before: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    for scope, reasons in b.gaps.items():
+        seen_before = before.get(scope, {})
+        if delta := {r: n - seen_before.get(r, 0) for r, n in reasons.items() if n > seen_before.get(r, 0)}:
+            out[scope] = delta
+    return out
+
+def merge_deobf_stats(acc: dict[str, Any], stats: Mapping[str, Any]) -> dict[str, Any]:
+    """Fold one per-DEX stats mapping into an APK-level accumulator (``acc`` is updated and returned)."""
+    acc["elapsed_ms"] = float(acc.get("elapsed_ms", 0.0)) + float(stats.get("elapsed_ms", 0.0) or 0.0)
+    acc["budget_exhausted"] = bool(acc.get("budget_exhausted")) or bool(stats.get("budget_exhausted"))
+    acc["methods_scanned"] = int(acc.get("methods_scanned", 0)) + int(stats.get("methods_scanned", 0) or 0)
+    acc["largest_skipped_code_units"] = max(int(acc.get("largest_skipped_code_units", 0)), int(stats.get("largest_skipped_code_units", 0) or 0))
+    gaps: dict[str, dict[str, int]] = acc.setdefault("coverage_gaps", {})
+    raw_gaps = stats.get("coverage_gaps")
+    for scope, reasons in (raw_gaps.items() if isinstance(raw_gaps, Mapping) else ()):
+        if isinstance(scope, str) and isinstance(reasons, Mapping):
+            bucket = gaps.setdefault(scope, {})
+            for reason, count in reasons.items():
+                if isinstance(reason, str) and type(count) is int and count > 0:
+                    bucket[reason] = bucket.get(reason, 0) + count
+    return acc
 
 def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", budget: DeobfBudget | None = None, base_provenance: Mapping[str, Any] | None = None) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
-    """Statically recover obfuscated strings from raw DEX bytes within hard cumulative budgets."""
-    t0, b = time.monotonic(), (budget if budget is not None else DeobfBudget())
-    if b.recovered_count >= b.max_recovered or b.methods_scanned >= b.max_methods or t0 >= (dl := b.call_deadline(t0)):
-        b.budget_exhausted = True
-        return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": True}
+    """Statically recover obfuscated strings from raw DEX bytes within hard cumulative budgets.
+
+    Stats carry ``methods_scanned`` / ``coverage_gaps`` / ``largest_skipped_code_units`` for this call;
+    every method, class or DEX left unprocessed is counted there under its reason.
+    """
+    t0, b = _now(), (budget if budget is not None else DeobfBudget())
+    before, scanned0, largest = {s: dict(r) for s, r in b.gaps.items()}, b.methods_scanned, 0
+    dl = b.call_deadline(t0)
+    if stop := ("recovered_cap" if b.recovered_count >= b.max_recovered else ("method_cap" if b.methods_scanned >= b.max_methods else ("wall_clock" if t0 >= dl else ""))):
+        b.note_gap("dex", stop)
+        return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": True, "methods_scanned": 0, "coverage_gaps": _gaps_since(b, before), "largest_skipped_code_units": 0}
     pb = {k: val for k, val in base_provenance.items() if isinstance(k, str)} if base_provenance is not None else {}
     pctx, records = (dex_name, "\0".join((str(pb.get("member_sha256") or pb.get("entry_sha256") or ""), str(pb.get("source_kind") or ""), str(pb.get("member_path") or pb.get("member_name") or dex_name), str(pb.get("split_id") or pb.get("container") or ""))), pb), []
     try:
-        if (v := _DexView.open(dex_bytes)) is not None:
-            sfields, helpers, targets, seen = {}, {}, [], set()
-            for ci in range(v.hdr[10]):
+        if (v := _DexView.open(dex_bytes)) is None:
+            b.note_gap("dex", "unsupported_format")
+        else:
+            sfields, helpers, targets, seen, n_cls = {}, {}, [], set(), v.hdr[10]
+            for ci in range(n_cls):
                 if _over(b, dl, b.methods_scanned >= b.max_methods):
+                    b.note_gap("classes", "method_cap" if b.methods_scanned >= b.max_methods else "wall_clock", n_cls - ci)
                     break
                 c_idx, _, _, _, _, _, cd_off, sv_off = struct.unpack_from("<8I", v.data, v.hdr[11] + ci * 32)
-                if not cd_off or cd_off >= v.size or (cdesc := v.type_desc(c_idx)) is None or (parsed := _class_data(v, cd_off, b.max_methods - b.methods_scanned, dl)) is None:
+                if not cd_off:
                     continue
-                sf_ids, methods, b.budget_exhausted = parsed[0], parsed[1], b.budget_exhausted or parsed[2]
+                if cd_off >= v.size or (cdesc := v.type_desc(c_idx)) is None or (parsed := _class_data(v, cd_off, b.max_methods - b.methods_scanned, dl)) is None:
+                    b.note_gap("classes", "class_data_unreadable")
+                    continue
+                sf_ids, methods, cut_why = parsed
+                if cut_why:
+                    b.note_gap("classes", cut_why)
                 if sv_off and sv_off < v.size and sf_ids and (u := _uleb128(v.data, sv_off, v.size)):
                     pos, enc_steps = u[1], [8192]
                     for i in range(min(u[0], len(sf_ids), 1024)):
                         if (dec := _enc_val(v, pos, b.max_string_bytes, enc_steps, dl)) is None:
                             break
                         pos = dec[1] if (not (isinstance(dec[0], (bytes, str, int)) and not isinstance(dec[0], bool)) or sfields.__setitem__(sf_ids[i], dec[0]) is None) else dec[1]
-                for mid, coff in methods:
+                for m_pos, (mid, coff) in enumerate(methods):
                     if _over(b, dl, b.methods_scanned >= b.max_methods):
+                        b.note_gap("methods", "method_cap" if b.methods_scanned >= b.max_methods else "wall_clock", len(methods) - m_pos)
                         break
                     b.methods_scanned += 1
-                    if (code := v.read_code(coff, b.max_code_units)) is None or (mi := v.method_info(mid)) is None:
+                    if (cnt := v.code_units(coff)) is None:
+                        b.note_gap("methods", "code_unreadable")
                         continue
-                    ioff, words, proto = code[0], code[1], f"({''.join(mi[2])}){mi[3]}"
-                    if mi[1] == "<clinit>":
-                        _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False, clinit_fids={fid for fid in sf_ids if isinstance(sfields.get(fid), bytes)})
-                    if mi[3] in ("Ljava/lang/String;", "[B") and mi[2] in _HELPER_PARAMS:
-                        regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
-                        if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes, regs_sz, ins_sz)) is not None:
-                            helpers[mid] = h
-                    targets.append((cdesc, mid, mi[1], proto, ioff, words))
+                    if (mi := v.method_info(mid)) is None:
+                        b.note_gap("methods", "method_ref_unresolved")
+                        continue
+                    if cnt > b.max_code_units:
+                        b.note_gap("methods", "code_units_over_limit")
+                        largest = max(largest, cnt)
+                        continue
+                    ioff, proto = coff + 16, f"({''.join(mi[2])}){mi[3]}"
+                    is_clinit, is_helper_sig = mi[1] == "<clinit>", (mi[3] in ("Ljava/lang/String;", "[B") and mi[2] in _HELPER_PARAMS)
+                    if is_clinit or is_helper_sig:
+                        words = struct.unpack_from(f"<{cnt}H", v.data, ioff)
+                        if is_clinit:
+                            _scan_method(v, ioff, words, (cdesc, mi[1], proto, mid), pctx, sfields, {}, b, dl, seen, records, clinit=True, inline=False, clinit_fids={fid for fid in sf_ids if isinstance(sfields.get(fid), bytes)})
+                        if is_helper_sig:
+                            regs_sz, ins_sz = struct.unpack_from("<2H", v.data, coff)
+                            if (h := _classify_helper(v, ioff, words, mi[2], mi[3], b.max_string_bytes, regs_sz, ins_sz, dl=dl)) is not None:
+                                helpers[mid] = h
+                    targets.append((cdesc, mid, mi[1], proto, ioff, cnt))
             xor_bb = {m for m, (k, _, _, _) in helpers.items() if k == "xor_bb"}
             pure_xor_bb = {m for m, (k, _, deps, kro) in helpers.items() if k == "xor_bb" and deps == () and kro}
             pure_helpers = {m for m, (_, _, deps, _) in helpers.items() if deps is not None and all(cm in pure_xor_bb for cm in deps)}
@@ -1002,13 +1150,21 @@ def deobfuscate_dex_bytes(dex_bytes: bytes, *, dex_name: str = "classes.dex", bu
                         resolved[mid] = ("b64_xor_ss", None, mid in pure_helpers, kro)
                 else:
                     resolved[mid] = (hk, harg, mid in pure_helpers, kro)
-            for cdesc, mid, m_name, proto, ioff, words in targets:
+            helper_ids = frozenset(resolved)
+            for t_pos, (cdesc, mid, m_name, proto, ioff, cnt) in enumerate(targets):
                 if _over(b, dl, b.recovered_count >= b.max_recovered):
+                    b.note_gap("methods", "recovered_cap" if b.recovered_count >= b.max_recovered else "wall_clock", len(targets) - t_pos)
                     break
-                _scan_method(v, ioff, words, (cdesc, m_name, proto, mid), pctx, sfields, resolved, b, dl, seen, records, clinit=False, inline=(mid not in resolved))
+                words = _target_words(v, ioff, cnt, helper_ids, mid not in resolved, dl)
+                if words is None or (words and not _scan_method(v, ioff, words, (cdesc, m_name, proto, mid), pctx, sfields, resolved, b, dl, seen, records, clinit=False, inline=(mid not in resolved))):
+                    b.note_gap("methods", "wall_clock", len(targets) - t_pos)
+                    break
     finally:
-        now, b.budget_exhausted = (now_t := time.monotonic()), b.budget_exhausted or now_t >= dl
+        now = _now()
+        if now >= dl:
+            b.note_gap("budget", "wall_clock")
         b.spent_sec += max(0.0, now - t0)
-    return tuple(records), {"recovered_count": len(records), "elapsed_ms": round(max(0.0, now - t0) * 1000.0, 2), "budget_exhausted": bool(b.budget_exhausted)}
+        b.largest_skipped_code_units = max(b.largest_skipped_code_units, largest)
+    return tuple(records), {"recovered_count": len(records), "elapsed_ms": round(max(0.0, now - t0) * 1000.0, 2), "budget_exhausted": bool(b.budget_exhausted), "methods_scanned": b.methods_scanned - scanned0, "coverage_gaps": _gaps_since(b, before), "largest_skipped_code_units": largest}
 
-__all__ = ["DeobfBudget", "deobfuscate_dex_bytes"]
+__all__ = ["DeobfBudget", "deobfuscate_dex_bytes", "merge_deobf_stats"]

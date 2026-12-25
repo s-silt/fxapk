@@ -940,7 +940,7 @@ def test_merge_deobf_records_prioritizes_deobf_strings_at_200k_raw_limit() -> No
         "reserved_chars": limits.records * len(raw_rec.value),
     }
     merged, out_report = _merge_deobf_records(
-        raw_records, report, deobf, limits, elapsed_ms=12.5, budget_exhausted=False,
+        raw_records, report, deobf, limits, stats={"elapsed_ms": 12.5, "budget_exhausted": False},
     )
     assert len(merged) == limits.records
     assert [r.value for r in merged[-3:]] == [r.value for r in deobf]

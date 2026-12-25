@@ -459,10 +459,43 @@ def _dex_decode_partial(meta: dict) -> dict | None:
     return None
 
 
+_DEX_DEOBF_GAP_PREFIX = "DEX 静态反混淆覆盖缺口："
+_DEOBF_GAP_REASONS = {
+    "code_units_over_limit": "超出单方法代码单元上限未扫描",
+    "wall_clock": "墙钟预算截断",
+    "method_cap": "方法数上限截断",
+    "recovered_cap": "还原条数上限截断",
+    "inline_candidate_cap": "单方法内联候选超过 64 组截断",
+    "tracked_array_budget": "单方法数组跟踪预算截断",
+    "class_data_limit": "类数据条目上限截断",
+    "class_data_unreadable": "类数据不可读",
+    "code_unreadable": "方法代码不可读",
+    "method_ref_unresolved": "方法引用不可解析",
+    "unsupported_format": "DEX 格式不受支持",
+    "internal_error": "异常中止",
+    "decode_limit": "超出 DecodeLimits 未并入",
+}
+_DEOBF_GAP_UNITS = {"dex": "个 DEX", "classes": "个类", "methods": "个方法", "budget": "次 DEX 调用", "records": "条已还原记录"}
+
+
+def _dex_deobf_gap_detail(decoded: dict) -> list[str]:
+    gaps = decoded.get("deobf_coverage_gaps")
+    parts: list[str] = []
+    for scope, reasons in sorted(gaps.items()) if isinstance(gaps, dict) else ():
+        for reason, count in sorted(reasons.items()) if isinstance(reasons, dict) else ():
+            if type(count) is int and count > 0:
+                text = f"{_DEOBF_GAP_REASONS.get(reason, reason)} {count} {_DEOBF_GAP_UNITS.get(scope, scope)}"
+                largest = decoded.get("deobf_largest_skipped_code_units")
+                if reason == "code_units_over_limit" and type(largest) is int and largest > 0:
+                    text += f"（最长 {largest} 代码单元）"
+                parts.append(text)
+    return [_DEX_DEOBF_GAP_PREFIX + "；".join(parts)] if parts else []
+
+
 def _dex_deobf_partial(meta: dict) -> dict | None:
     decoded = meta.get("dex_decode_visibility")
     if isinstance(decoded, dict) and decoded.get("deobf_budget_exhausted") is True:
-        return _hit(VIS_PARTIAL, _DEX_DEOBF_PARTIAL_REASON)
+        return _hit(VIS_PARTIAL, _DEX_DEOBF_PARTIAL_REASON, *_dex_deobf_gap_detail(decoded))
     return None
 
 
@@ -1516,7 +1549,7 @@ def _next_actions(sources: dict, remediation: str, meta: dict) -> list[str]:
             and not any(
                 isinstance(w, str)
                 and w not in (_DEX_DEOBF_PARTIAL_REASON, RESTORED_SOURCE_NOTE)
-                and not w.startswith("原包加固")
+                and not w.startswith(("原包加固", _DEX_DEOBF_GAP_PREFIX))
                 for w in dex_why
             )
             and not meta.get("dex_strings_truncated")

@@ -307,9 +307,14 @@ isolate parser processes; isolation is enabled separately through the settings b
 Loading main DEX, extra unpacked DEX, and split-bundle DEX members also runs bounded
 pure-stdlib static string deobfuscation (StringFog `byte[]`/`byte[]` XOR, static keys,
 Base64+XOR, inline `fill-array-data` byte-array XOR, and `<=3`-step inline arithmetic+XOR
-loops tagged `inline_arith_xor` within a 250ms / 4096-method / 2048-record per-APK budget),
-merging standard `DexStringRecord` items and reporting counts inside existing
-`meta.dex_decode_visibility` without adding top-level `meta` keys.
+loops tagged `inline_arith_xor` within a 250ms / 4096-method / 2048-record per-APK budget,
+at most 65536 code units and 64 inline candidates per method), merging standard
+`DexStringRecord` items and reporting counts inside existing `meta.dex_decode_visibility`
+without adding top-level `meta` keys. Over-long methods, wall-clock cuts,
+method/record/candidate caps and unreadable or unsupported DEX are never skipped silently:
+they are counted by reason in `meta.dex_decode_visibility.deobf_coverage_gaps` (with
+`deobf_methods_scanned` and `deobf_largest_skipped_code_units`), downgrade DEX visibility to
+`partial`, and are listed in its reasons.
 
 Parser process limits are opt-in. Set both `FXAPK_PARSER_TIMEOUT_SEC` and
 `FXAPK_PARSER_MEMORY_MB`; `FXAPK_PARSER_OUTPUT_MB` is optional and defaults to a 64 MiB

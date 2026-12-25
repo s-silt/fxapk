@@ -180,8 +180,11 @@ def _run_dex_string_deobf(
             raw_bytes, dex_name=dex_name, budget=budget, base_provenance=base_provenance,
         )
     except Exception:  # noqa: BLE001 - static deobf must never fail DEX loading
-        logger.debug("[apk] DEX 静态字符串反混淆跳过：%s", dex_name, exc_info=True)
-        return (), {"recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": False}
+        logger.warning("[apk] DEX 静态字符串反混淆异常中止，已记覆盖缺口：%s", dex_name, exc_info=True)
+        return (), {
+            "recovered_count": 0, "elapsed_ms": 0.0, "budget_exhausted": True, "methods_scanned": 0,
+            "coverage_gaps": {"dex": {"internal_error": 1}}, "largest_skipped_code_units": 0,
+        }
 
 
 def _attach_deobf(
@@ -203,10 +206,15 @@ def _merge_deobf_records(
     deobf_records: list[DexStringRecord],
     limits: DecodeLimits,
     *,
-    elapsed_ms: float,
-    budget_exhausted: bool,
+    stats: Mapping[str, Any],
 ) -> tuple[tuple[DexStringRecord, ...], dict[str, Any]]:
-    """Merge statically deobfuscated DEX records with priority under DecodeLimits."""
+    """Merge statically deobfuscated DEX records with priority under DecodeLimits.
+
+    ``stats`` is the APK-level :func:`merge_deobf_stats` aggregate; its coverage gaps, scanned-method
+    count and largest skipped method are copied into the decode report next to the recovered count.
+    """
+    budget_exhausted = bool(stats.get("budget_exhausted"))
+    gaps = {scope: dict(reasons) for scope, reasons in dict(stats.get("coverage_gaps") or {}).items()}
     visited = int(decode_report.get("visited", len(records)))
     reserved = int(decode_report.get("reserved_chars", 0))
     kept: list[DexStringRecord] = []
@@ -219,6 +227,7 @@ def _merge_deobf_records(
             or deobf_chars + val_len > limits.total_chars
         ):
             budget_exhausted = True
+            gaps.setdefault("records", {})["decode_limit"] = len(deobf_records) - len(kept)
             break
         kept.append(rec)
         deobf_chars += val_len
@@ -247,8 +256,11 @@ def _merge_deobf_records(
     decode_report["visited"] = visited
     decode_report["reserved_chars"] = reserved
     decode_report["deobf_recovered_count"] = len(kept)
-    decode_report["deobf_elapsed_ms"] = round(elapsed_ms, 2)
-    decode_report["deobf_budget_exhausted"] = bool(budget_exhausted)
+    decode_report["deobf_elapsed_ms"] = round(float(stats.get("elapsed_ms", 0.0) or 0.0), 2)
+    decode_report["deobf_budget_exhausted"] = budget_exhausted
+    decode_report["deobf_methods_scanned"] = int(stats.get("methods_scanned", 0) or 0)
+    decode_report["deobf_coverage_gaps"] = gaps
+    decode_report["deobf_largest_skipped_code_units"] = int(stats.get("largest_skipped_code_units", 0) or 0)
     return merged, decode_report
 
 

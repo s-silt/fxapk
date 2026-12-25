@@ -644,12 +644,11 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
         claimed_parents: set[str] = set()
         dex_sources: list[tuple[Any, dict[str, Any]]] = []
         failures: list[dict[str, str]] = []
-        from fxapk.core.dex_string_deobf import DeobfBudget
+        from fxapk.core.dex_string_deobf import DeobfBudget, merge_deobf_stats
 
         split_deobf_budget = DeobfBudget()
         split_deobf_records: list[DexStringRecord] = []
-        split_deobf_elapsed_ms = 0.0
-        split_deobf_exhausted = False
+        split_deobf_stats: dict[str, Any] = {}
         for split in splits:
             for name, data in split.files.items():
                 if _key(name.split("/", 1)[0]) == _key(_SPLIT_PREFIX):
@@ -691,9 +690,7 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
                         )
                         if d_recs:
                             split_deobf_records.extend(d_recs)
-                        split_deobf_elapsed_ms += float(d_stats.get("elapsed_ms", 0.0) or 0.0)
-                        if d_stats.get("budget_exhausted"):
-                            split_deobf_exhausted = True
+                        merge_deobf_stats(split_deobf_stats, d_stats)
         split_limits = DecodeLimits()
         records, decode_report = collect_dex_records(dex_sources, split_limits)
         records, decode_report = _facade()._merge_deobf_records(
@@ -701,8 +698,7 @@ def _load_split_bundle(path: Path, config: AnalysisConfig) -> SnapshotContext:
             decode_report,
             split_deobf_records,
             split_limits,
-            elapsed_ms=split_deobf_elapsed_ms,
-            budget_exhausted=split_deobf_exhausted,
+            stats=split_deobf_stats,
         )
         manifest, permissions, components = _split_static_manifest(splits, package)
         file_list = sorted(files)

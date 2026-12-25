@@ -270,6 +270,11 @@ def test_pr1_5_emulate_elf_aligned_default_base_for_2mib_segment(tmp_path: Path)
     assert huge["state"] == "failed" and "emulation_code_alignment" in huge["reason_codes"]
 
 
+def frozen_clock(monkeypatch: pytest.MonkeyPatch, now: float = 1000.0) -> None:
+    """Pin the deobfuscator clock so functional assertions never depend on host speed."""
+    monkeypatch.setattr(dex_string_deobf, "_now", lambda: now)
+
+
 def _append_fill_payload(words: list[int], fill_pc: int, reg: int, payload: bytes) -> None:
     if len(words) & 1:
         words.append(0x0000)
@@ -943,7 +948,8 @@ def test_rereview_3_cfg_info_dense_overlapping_branches_bounded(monkeypatch: pyt
     for i in range(250):
         off = -min(len(w), 120 if i % 2 == 0 else 2)
         w.extend(_op_if_eqz(0, off))
-    w.append(0x000E)
+    # xor + aput keep the method an inline-XOR candidate, so the dense CFG is really analysed.
+    w.extend([*_op_xor_lit8(0, 0, 1), *_op_aput_byte(0, 1, 2), 0x000E])
     assert len(w) <= 512
     spec.methods[0].words = w
     raw = b.build()
@@ -970,12 +976,14 @@ def test_rereview_3_cfg_info_dense_overlapping_branches_bounded(monkeypatch: pyt
 
     def fake_mono() -> float:
         calls["n"] += 1
-        return 10.0 if calls["n"] <= 5 else 20.0
+        return 10.0 if calls["n"] == 1 else 20.0
 
     monkeypatch.setattr(dex_string_deobf.time, "monotonic", fake_mono)
     recs2, stats2 = deobfuscate_dex_bytes(raw, budget=DeobfBudget(max_wall_sec=0.5))
     assert recs2 == ()
     assert stats2["budget_exhausted"] is True
+    assert stats2["coverage_gaps"]["classes"] == {"wall_clock": 1}
+    assert stats2["coverage_gaps"]["budget"] == {"wall_clock": 1}
 
 
 def test_rereview_4_deobf_budget_preserves_stronger_dex_visibility() -> None:
@@ -1002,7 +1010,7 @@ def test_rereview_4_deobf_budget_preserves_stronger_dex_visibility() -> None:
     assert "截断" in why_trunc[0]
 
 
-def test_rereview_5_short_candidates_skip_cap_and_65th_marks_exhausted() -> None:
+def test_rereview_5_short_candidates_skip_cap_and_65th_marks_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
     """Re-review #5 [P2]: 64 1-byte XOR writes do not exhaust confirmed cap; 65th eligible loop does."""
     secret = "https://cap.example.test/ok"
     key = 0x5A
@@ -1047,8 +1055,12 @@ def test_rereview_5_short_candidates_skip_cap_and_65th_marks_exhausted() -> None
     w2.append(0x000E)
     _append_fill_payload(w2, fp2, 0, enc)
     s2.methods[0].words = w2
-    _recs2, stats2 = deobfuscate_dex_bytes(b2.build(), budget=DeobfBudget(max_code_units=2048))
+    assert len(w2) > 512
+    frozen_clock(monkeypatch)
+    recs2, stats2 = deobfuscate_dex_bytes(b2.build())
+    assert len(recs2) == 64
     assert stats2["budget_exhausted"] is True
+    assert stats2["coverage_gaps"] == {"methods": {"inline_candidate_cap": 1}}
 
 
 def test_rereview_6_recovery_persists_probe_fallback_before_ranges_raises(
@@ -1203,7 +1215,7 @@ def test_round3_2_loop_local_allocation_rejected() -> None:
     assert _run("preloop_alias") == {secret}
 
 
-def test_round3_3_equal_length_inplace_xor_both_operand_orders() -> None:
+def test_round3_3_equal_length_inplace_xor_both_operand_orders(monkeypatch: pytest.MonkeyPatch) -> None:
     """Round-3 #3 [P2]: equal-length key[i] ^ data[i] and data[i] ^ key[i] both decode; cap is not doubled."""
     secret = "https://eqord.example.test/ok"
     raw_s = secret.encode("utf-8")
@@ -1243,9 +1255,13 @@ def test_round3_3_equal_length_inplace_xor_both_operand_orders() -> None:
         _append_fill_payload(w, fp0, 0, enc)
         _append_fill_payload(w, fp1, 4, mkey)
         spec.methods[0].words = w
-        recs, stats = deobfuscate_dex_bytes(b.build(), budget=DeobfBudget(max_code_units=2048))
+        recs, stats = deobfuscate_dex_bytes(b.build())
+        assert stats["coverage_gaps"] == {}
+        assert len(recs) == (0 if order == "self" else count)
         return {r.value for r in recs}, bool(stats["budget_exhausted"])
 
+    # Functional check on the production defaults; wall-clock behaviour lives in test_dex_deobf_coverage.
+    frozen_clock(monkeypatch)
     assert _run("fwd") == ({secret}, False)
     assert _run("rev") == ({secret}, False)
     assert _run("self") == (set(), False)
