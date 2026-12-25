@@ -21,7 +21,7 @@
 ### 三端同源强锚聚类（C4e）
 - Authenticode 本地验签（`pe_static.authenticode_verification`）：叶子证书签名、`messageDigest` 与 PE 映像摘要逐项核对；嫁接证书判 `unverified:image_digest_mismatch`。
 - corpus `platform_anchors` 与 linkage 新家族 `build_identity` / `payment` / `device`、签名家族扩展、`passive_ja4` 有界弱佐证；`batch` 的 `case_correlation.json` 新增 `weak_shared`（公共通道主机与 RD11 公共脚手架签名不再成簇）。
-- 规则合约 `feature_schema_version` 1.3→1.4、配对特征 1.2→1.3：仓内 RD7 校准与已训练挑战者模型失效，须重新生成。
+- 规则合约 `feature_schema_version` 1.3→1.4、配对特征 1.2→1.3；RD7 规则校准与 ML 挑战者模型按新合约在合成基准上重训，advisory 评估覆盖新家族（固定基线权重，不参与校准）。
 
 ### 跨平台原件接入与 Mach-O 恢复（C4d）
 - `intake-fetch` 离线分析 IPA / EXE / MSI / ZIP 原件（同包配置解码、侧载评估与跨阶段关联仍只用 APK；其他类型记 `package_kind_not_supported`）。

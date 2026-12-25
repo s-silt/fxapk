@@ -398,3 +398,65 @@ def test_go_build_from_different_native_bytes_still_counts() -> None:
         rows.append(row)
     pair = _pair(linkage.rank_link_candidates(rows), "a", "b")
     assert pair is not None and [s["family"] for s in pair["supporting_evidence"]] == ["build_identity"]
+
+
+def _rd7_baseline(candidate: dict[str, Any]) -> dict[str, Any]:
+    from fxapk.core import _rd7_linkage as rd7
+
+    policy = {
+        "baseline_weights": rd7._baseline_weights_plain(),  # pyright: ignore[reportPrivateUsage]
+        "calibrated_weights": rd7._baseline_weights_plain(),  # pyright: ignore[reportPrivateUsage]
+        "baseline_caps": dict(rd7.BASELINE_RULE_CAPS),
+        "calibrated_caps": dict(rd7.BASELINE_RULE_CAPS),
+    }
+    state, declared = rd7.extract_candidate_rule_state(candidate)
+    evaluated = rd7.evaluate_calibrated_rule_state(state, policy, use_calibrated=False)
+    assert evaluated["final_score"] <= declared
+    return evaluated
+
+
+def _c4e_corpus() -> list[dict[str, Any]]:
+    merchant = "mch_id=1234567890"
+    rows = [
+        _row("sig1", ("authenticode_signer", SIGNER, "")), _row("sig2", ("authenticode_signer", SIGNER, "")),
+        _row("two1", ("pdb_guid", GUID, ""), ("merchant_id", merchant, "")),
+        _row("two2", ("pdb_guid", GUID, ""), ("merchant_id", merchant, "")),
+        _row("bld1", ("ios_udid_set", "d" * 64, ""), builds=[{"identifier": "build-root-1"}]),
+        _row("bld2", ("ios_udid_set", "d" * 64, ""), builds=[{"identifier": "build-root-1"}]),
+        _row("w1", ("authenticode_signer", "2" * 64, ""), builds=[{"identifier": "build-root-2"}]),
+        _row("w2", ("authenticode_signer", "2" * 64, "authenticode_unverified"), builds=[{"identifier": "build-root-2"}]),
+    ]
+    rows += [_row(f"e{i}", ("apple_enterprise_team_id", "TEAM123456", ""),
+                  ("pdb_guid", "99999999-9999-9999-9999-999999999999", ""),
+                  cases=(f"case-{i}",), iocs=["shared.synthetic.test"] if i < 2 else None) for i in range(4)]
+    rows += [_row(f"g{i}", ("go_build", "7" * 64, ""), ("merchant_id", "mch_id=1234598765", ""),
+                  cases=(f"case-g{i}",), builds=[{"identifier": "build-root-g"}] if i < 2 else None) for i in range(4)]
+    rows += [_row(f"t{i}", ("apple_team_id", "TEAM654321", ""), cases=(f"case-t{i}",)) for i in range(4)]
+    rows += [_row(f"n{i}", ("apple_enterprise_team_id", "TEAMNAT001", ""), cases=(f"case-n{i}",),
+                  native=[{"name": "libshared_kit.so", "sha256": "5" * 64}],
+                  iocs=["kit.synthetic.test"] if i < 2 else None) for i in range(4)]
+    rows += [_row(f"k{i}", ("apple_enterprise_team_id", "TEAMKIT001", ""), ("ios_udid_set", "e" * 64, ""),
+                  cases=(f"case-k{i}",), builds=[{"identifier": "build-root-k"}] if i < 2 else None,
+                  repack_verdict="repack_suspected" if i == 0 else "unknown") for i in range(4)]
+    for name in ("sig1", "sig2", "bld1", "bld2"):
+        next(r for r in rows if r["sample_sha256"] == _sample(name))["passive_ja4"] = [JA4]
+    return rows
+
+
+def test_rd7_baseline_evaluation_reproduces_c4e_rule_scores() -> None:
+    result = linkage.rank_link_candidates(_c4e_corpus(), limit=50)
+    families = {s["family"] for c in result["candidates"] for s in c["supporting_evidence"]}
+    assert {"signing", "build_identity", "payment", "device", "build", "ioc"} <= families
+    assert any(c.get("supplemental_evidence") for c in result["candidates"])
+    assert any(cap["code"] == "broad_shared_anchor_only" for c in result["candidates"] for cap in c["score_caps"])
+    multi_broad = [c for c in result["candidates"] if c["strong_family_count"] > 1
+                   and any(cap["code"] == "single_strong_family" for cap in c["score_caps"])]
+    assert len(multi_broad) >= 2
+    assert any(any(cap["code"] == "repack_suspected" for cap in c["score_caps"]) for c in multi_broad)
+    assert any({s["family"] for s in c["supporting_evidence"]} >= {"native", "signing", "ioc"} for c in multi_broad)
+    for candidate in result["candidates"]:
+        evaluated = _rd7_baseline(candidate)
+        assert evaluated["uncapped_score"] == candidate["uncapped_score"], candidate["candidate_id"]
+        assert evaluated["final_score"] == candidate["review_priority_score"], candidate["candidate_id"]
+        assert evaluated["strong_family_count"] == candidate["strong_family_count"]
+        assert evaluated["support_family_count"] == candidate["support_family_count"]
