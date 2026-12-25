@@ -59,10 +59,28 @@ _HOSTNAME_RE = re.compile(r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])
 
 def _ip_literal(name: str) -> str | None:
     """IP 字面量的规范形式；不是 IP → None（主机名、邮箱等走主机名校验）。"""
+    if "%" in name:
+        return None
     try:
         return str(ipaddress.ip_address(name))
     except ValueError:
         return None
+
+
+def _parse_endpoint_ip(raw: object) -> str | None:
+    from fxapk.core import infra
+
+    s = str(raw).strip()
+    if not s or "%" in s:
+        return None
+    direct = _ip_literal(s)
+    if direct is not None:
+        return direct
+    if re.fullmatch(r"[^/]+:[0-9]{1,5}(?:/(?:tcp|udp))?\Z", s, re.I):
+        hp = infra.split_hostport(s.partition("/")[0])
+        if hp is not None:
+            return _ip_literal(hp[0])
+    return None
 
 
 def _covers(name: str, host: str) -> bool:
@@ -154,7 +172,6 @@ def _http_titles(enrichment: Mapping[str, Any]) -> set[str]:
 
 def _current_resolution(endpoint: Endpoint | None) -> set[str]:
     """该域名当前解析到的全部 IP：dns.ips / addresses、dns_records 与逐 IP 富化结果的并集。"""
-    from fxapk.core import infra
     from fxapk.core.closure.sources import _extract_dns_records_ips
 
     if endpoint is None:
@@ -169,12 +186,11 @@ def _current_resolution(endpoint: Endpoint | None) -> set[str]:
     return {
         ip
         for item in values.union(resolved if isinstance(resolved, Mapping) else ())
-        if (ip := _ip_literal(infra.match_key("ip", str(item)))) is not None
+        if (ip := _parse_endpoint_ip(item)) is not None
     }
 
 
 def _ip_views(endpoints: Sequence[Endpoint]) -> list[tuple[str, Mapping[str, Any]]]:
-    from fxapk.core import infra
     from fxapk.core.closure.sources import _normalized_public_ip
 
     views: list[tuple[str, Mapping[str, Any]]] = []
@@ -187,7 +203,8 @@ def _ip_views(endpoints: Sequence[Endpoint]) -> list[tuple[str, Mapping[str, Any
     return [
         (ip, view)
         for raw, view in views
-        if (ip := _normalized_public_ip(infra.match_key("ip", str(raw)))) is not None
+        if (parsed := _parse_endpoint_ip(raw)) is not None
+        and (ip := _normalized_public_ip(parsed)) is not None
     ]
 
 
@@ -196,6 +213,17 @@ def _named_edge(enrichment: Mapping[str, Any]) -> bool:
     from fxapk.core.attribution import is_edge_layer
 
     return any(edge.get("tier") != "clustered" and is_edge_layer(edge) for edge in _edge_layers(enrichment))
+
+
+def _with_readonly_attribution(ep: Endpoint) -> Endpoint:
+    if ep.kind == "domain" and not ep.enrichment.get("attribution"):
+        from dataclasses import replace
+        from fxapk.core.closure.sources import _set_attribution
+
+        copied = replace(ep, enrichment=dict(ep.enrichment))
+        _set_attribution(copied)
+        return copied
+    return ep
 
 
 def _domain_level_edge_ips(endpoint: Endpoint) -> set[str]:
@@ -207,17 +235,17 @@ def _domain_level_edge_ips(endpoint: Endpoint) -> set[str]:
 
 
 def _named_domain_edge_ips(endpoints: Sequence[Endpoint]) -> set[str]:
-    from fxapk.core import infra
     from fxapk.core.closure.routing import _parent_edge_ips
 
     named: set[str] = set()
     for ep in endpoints:
-        if _named_edge(ep.enrichment):
-            for raw in _parent_edge_ips(ep):
-                ip = _ip_literal(infra.match_key("ip", raw))
+        ep_view = _with_readonly_attribution(ep)
+        if _named_edge(ep_view.enrichment):
+            for raw in _parent_edge_ips(ep_view):
+                ip = _parse_endpoint_ip(raw)
                 if ip is not None:
                     named.add(ip)
-        named.update(_domain_level_edge_ips(ep))
+        named.update(_domain_level_edge_ips(ep_view))
     return named
 
 
@@ -300,17 +328,17 @@ def build_origin_check_plan(
     IP；与该域名同 TLS 叶子公钥的 IP；与该域名当前解析节点同 HTTP 标题的 IP。授权模式下
     逐个列出非标端口与 ``/favicon.ico`` 的核对命令（favicon 以响应体 SHA-256 比对）。
     """
-    from fxapk.core import infra
     from fxapk.core.closure.routing import _parent_edge_ips
 
     ip_views = _ip_views(endpoints)
     edge_ips = {ip for ip, view in ip_views if _is_edge_view(view)}
     for ep in endpoints:
-        for raw in _parent_edge_ips(ep):
-            canon = _ip_literal(infra.match_key("ip", raw))
+        ep_view = _with_readonly_attribution(ep)
+        for raw in _parent_edge_ips(ep_view):
+            canon = _parse_endpoint_ip(raw)
             if canon is not None:
                 edge_ips.add(canon)
-        edge_ips.update(_domain_level_edge_ips(ep))
+        edge_ips.update(_domain_level_edge_ips(ep_view))
     by_value = {endpoint.value: endpoint for endpoint in endpoints}
     authorized = mode == ANALYSIS_MODE_AUTHORIZED_ACTIVE
     ports = [443, *AUTHORIZED_EXTRA_PORTS] if authorized else [443]
@@ -322,7 +350,7 @@ def build_origin_check_plan(
         value = str(target.get("value") or "")
         endpoint = by_value.get(value)
         resolved_ips = {
-            _ip_literal(infra.match_key("ip", str(ip))) or str(ip)
+            _parse_endpoint_ip(ip) or str(ip)
             for ip in target.get("resolved_ips") or []
         }
         current = _current_resolution(endpoint) | resolved_ips

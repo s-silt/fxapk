@@ -2118,6 +2118,8 @@ _NONPUBLIC_LOCAL_NETS = (
 
 
 def _is_excluded_passive_dns_ip(value: str) -> bool:
+    if "%" in value:
+        return True
     try:
         addr = ipaddress.ip_address(value)
     except ValueError:
@@ -2156,7 +2158,8 @@ def _passive_dns_records(enrichment: dict) -> list[dict]:
     merged: dict[str, dict] = {}
     for source in _PASSIVE_DNS_SOURCES:
         block = provider_payload_if_hit(enrichment, source)
-        for record in block.get("passive_dns") or []:
+        rows = block.get("passive_dns")
+        for record in rows if isinstance(rows, list) else ():
             if not isinstance(record, dict):
                 continue
             value = str(record.get("value") or "").strip()

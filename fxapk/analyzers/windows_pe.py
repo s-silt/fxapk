@@ -1008,8 +1008,9 @@ class WindowsPeAnalyzer(BaseAnalyzer):
         ):
             coverage_gaps.append("windows_script_scan_incomplete")
         persistence, decoded = _script_persistence_and_decoded(command_texts)
+        from urllib.parse import urlsplit
         from fxapk.analyzers._common import is_valid_network_url
-        from fxapk.core.textutil import host_from_url, host_is_private
+        from fxapk.core.textutil import host_is_private
 
         for location, script in decoded:
             urls = sorted({
@@ -1023,7 +1024,7 @@ class WindowsPeAnalyzer(BaseAnalyzer):
                 result.endpoints.append(Endpoint(
                     value=url,
                     kind="url",
-                    is_private=host_is_private(host_from_url(url)),
+                    is_private=host_is_private(urlsplit(url).hostname or ""),
                     is_cleartext=url.lower().startswith("http://"),
                     evidences=[Evidence(source="resource", location=location, snippet="PowerShell -EncodedCommand")],
                 ))

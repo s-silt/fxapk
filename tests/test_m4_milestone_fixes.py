@@ -504,3 +504,58 @@ def test_windows_script_precheck_url_validation_and_caps() -> None:
 
     res_over = _run_encoded("https://over.example.test/" + ("q" * 25000))
     assert "windows_script_scan_incomplete" in res_over.meta["windows_pe"]["coverage_gaps"]
+
+
+def test_round3_malformed_pdns_unselected_edge_scoped_ipv6_bad_ports_and_leading_zero_port() -> None:
+    from fxapk.core.closure.expansion import _ip_views
+    from fxapk.core.closure.sources import _normalized_public_ip
+    from tests import test_closure as cl
+
+    ep_ok = cl._endpoint("ok.synthetic.test", kind="domain", enrichment={"rdap": {"created": "2026-01-01"}})
+    ep_bad = cl._endpoint(
+        "bad.synthetic.test",
+        kind="domain",
+        enrichment={
+            "historical_resolution_targets": {"targets": [], "summary": {}},
+            "otx": {"passive_dns": 1},
+        },
+    )
+    report_pdns = cl._report(ep_ok, ep_bad)
+    close_report(report_pdns, ClosureConfig(online=False, max_targets=1, incident_at=INCIDENT), enrichers=[])
+
+    ip_ep = cl._complete_ip_endpoint("8.8.8.8")
+    ip_ep.enrichment["fofa"]["records"][0][1] = "8.8.8.8"
+    ip_ep.enrichment["asn"] = {"asn": "AS64512", "org": "Example Cloud Ltd", "country": "US"}
+    ip_ep.enrichment["source_status"]["asn"] = {"status": "hit"}
+    dom_unselected = cl._endpoint("tenant-a.pages.dev", kind="domain", enrichment={"dns": {"ips": ["8.8.8.8"]}})
+    closure_one = close_report(cl._report(ip_ep, dom_unselected), ClosureConfig(online=False, max_targets=1), enrichers=[])
+    assert not any(
+        tier["lookup_keys"]
+        for row in closure_one["provider_routing"]["targets"]
+        for tier in row["tiers"]
+        if tier["tier"] == 5
+    )
+    assert "attribution" not in dom_unselected.enrichment
+
+    assert _normalized_public_ip("2001:4860:4860::8888%eth0") is None  # leak-scan: allow 公开 DNS IPv6 作用域拒绝夹具，非案件 IOC
+    bad_eps = [
+        cl._endpoint("8.8.4.4/24", enrichment={"tls": {"spki_sha256": "a" * 64}}),
+        cl._endpoint("8.8.4.4:invalid", enrichment={"tls": {"spki_sha256": "a" * 64}}),
+    ]
+    assert _ip_views(bad_eps) == []
+
+    base_meta = json.dumps({
+        "input_kind": "windows_dir",
+        "main_name": "client.exe",
+        "pe": {"ok": True, "sections": [{"name": ".text", "raw_size": 100}], "imports": {}},
+    }).encode("utf-8")
+    encoded = base64.b64encode("http://127.0.0.1:000080/cfg".encode("utf-16-le")).decode("ascii")
+    res_lz = WindowsPeAnalyzer().analyze(
+        FakeContext(
+            files={"install.ps1": f"powershell -enc {encoded}".encode("utf-8"), ".fxapk-internal/windows_pe.json": base_meta},
+            platform="windows",
+        )
+    )
+    (ep_lz,) = [ep for ep in res_lz.endpoints if ep.kind == "url"]
+    assert ep_lz.value == "http://127.0.0.1:000080/cfg"
+    assert ep_lz.is_private is True and ep_lz.is_cleartext is True

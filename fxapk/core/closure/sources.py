@@ -153,7 +153,7 @@ def _ensure_source_status_coverage(
 
 def _normalized_public_ip(value: object) -> str | None:
     text = str(value).strip()
-    if not text:
+    if not text or "%" in text:
         return None
     try:
         address = ipaddress.ip_address(text)
@@ -406,7 +406,8 @@ def _build_historical_resolution_targets(endpoint: Endpoint, incident_at: int | 
     }
     by_ip: dict[str, dict[str, object]] = {}
     for provider in _HISTORICAL_DNS_PROVIDERS:
-        for record in provider_payload_if_hit(endpoint.enrichment, provider).get("passive_dns") or []:
+        rows = provider_payload_if_hit(endpoint.enrichment, provider).get("passive_dns")
+        for record in rows if isinstance(rows, list) else ():
             if not isinstance(record, Mapping):
                 continue
             summary["records_seen"] += 1
