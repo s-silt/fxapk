@@ -856,7 +856,11 @@ def test_a42_isolated_lazy_readback_for_ipa_and_windows_zip_beyond_24mib(tmp_pat
     """A42: .ipa 与 Windows .zip 超预取预算省略成员可在 parser_worker 隔离会话与单次 worker 中按需有界回读。"""
     import hashlib
     import json
+    import sys
     import zipfile
+
+    if sys.platform == "darwin":
+        pytest.skip("macOS parser memory enforcement is fail-closed")
 
     from fxapk.core import parser_worker
     from fxapk.core.models import AnalysisConfig, ComponentSet

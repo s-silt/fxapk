@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from hypothesis import given, strategies as st
+import pytest
 
 from fxapk.core.closure.historical import window_scope
 from fxapk.core.models import EvidenceScope
+
+hypothesis = pytest.importorskip("hypothesis")
+given, st = hypothesis.given, hypothesis.strategies
 
 _T = st.one_of(st.none(), st.integers(min_value=0, max_value=2**40))
 

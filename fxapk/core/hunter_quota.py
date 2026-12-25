@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -179,6 +180,8 @@ def _lock(path: Path) -> Iterator[None]:
         open_deadline = min(deadline, time.monotonic() + 0.5)
         while True:
             try:
+                if path.is_dir():
+                    raise IsADirectoryError(errno.EISDIR, "quota lock path is a directory", str(path))
                 _restrict_to_owner(path, create=True)
                 handle = path.open("a+b")
                 break

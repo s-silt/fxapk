@@ -2254,7 +2254,6 @@ def _passive_dns_note(enrichment: dict) -> str:
                 f"历史解析（被动 DNS{src_label}）：{'、'.join(parts_t)}{more_t}"
                 "——取证时点的解析未必是案发时点的落点，发函前请按案发日核对时间窗"
             )
-        return ""
 
     created = to_epoch_seconds(provider_payload_if_hit(enrichment, "rdap").get("created"))
     records: list[dict] = []

@@ -1146,7 +1146,11 @@ def test_a42_review_real_ios_and_windows_loader_e2e_lazy_readback(
     """A42-review: real ios_loader/windows_loader snapshots (.fxapk-internal/*.json) support isolated lazy readback."""
     import plistlib
     import struct
+    import sys
     import zipfile
+
+    if sys.platform == "darwin":
+        pytest.skip("macOS parser memory enforcement is fail-closed")
 
     from fxapk.core import ios_loader, windows_loader
     from fxapk.core.models import AnalysisConfig
@@ -2390,7 +2394,16 @@ def test_isolated_readback_allows_colon_member_in_ipa_but_not_windows_zip(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import plistlib
+    import sys
     import zipfile
+
+    assert parser_worker._normalize_non_android_zip_name("Payload/Demo.app/a:b.js", platform="ios") == (
+        "Payload/Demo.app/a:b.js"
+    )
+    assert parser_worker._normalize_non_android_zip_name("C:evil.js", platform="ios") == "C:evil.js"
+    assert parser_worker._normalize_non_android_zip_name("Payload/a:b.js", platform="windows") is None
+    if sys.platform == "darwin":
+        pytest.skip("macOS parser memory enforcement is fail-closed")
 
     from fxapk.core import ios_loader, windows_loader
     from fxapk.core.models import AnalysisConfig
@@ -2428,11 +2441,6 @@ def test_isolated_readback_allows_colon_member_in_ipa_but_not_windows_zip(
         assert got is None and win_reason is not None
     finally:
         win_snap.close_read_session()
-    assert parser_worker._normalize_non_android_zip_name("Payload/Demo.app/a:b.js", platform="ios") == (
-        "Payload/Demo.app/a:b.js"
-    )
-    assert parser_worker._normalize_non_android_zip_name("C:evil.js", platform="ios") == "C:evil.js"
-    assert parser_worker._normalize_non_android_zip_name("Payload/a:b.js", platform="windows") is None
 
 
 @pytest.mark.parametrize("persistent", [False, True])

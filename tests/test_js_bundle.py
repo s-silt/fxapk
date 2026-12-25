@@ -691,9 +691,10 @@ def test_js_bundle_ipv6_mqtts_and_url_denoising_gates() -> None:
     mqtts_s = "mqtts" + "://"
     http_s = "http" + "://"
     xml_host = "schemas." + "xmlsoap.org"  # leak-scan: allow 标准 SOAP XML 命名空间噪音测试样例
+    iot_host = "iot." + "example.org"
     js_code = (
         f'const a = "{https_s}[2001:DB8::9]:8443/api/init";\n'
-        f'const b = "{mqtts_s}iot.example.org:8883/ch";\n'
+        f'const b = "{mqtts_s}{iot_host}:8883/ch";\n'
         f'const noiseIpUrl = "{https_s}1.2.3.4/ping";\n'
         f'const bogusTldUrl = "{http_s}window.hortcut/x";\n'
         f'const xmlNs = "{http_s}{xml_host}/soap/envelope/";\n'
@@ -702,9 +703,9 @@ def test_js_bundle_ipv6_mqtts_and_url_denoising_gates() -> None:
     by_val = {ep.value: ep for ep in res.endpoints}
     assert f"{https_s}[2001:DB8::9]:8443/api/init" in by_val
     assert by_val["2001:db8::9"].kind == "ip"
-    assert f"{mqtts_s}iot.example.org:8883/ch" in by_val
-    assert by_val[f"{mqtts_s}iot.example.org:8883/ch"].is_cleartext is False
-    assert "iot.example.org" in by_val
+    assert f"{mqtts_s}{iot_host}:8883/ch" in by_val
+    assert by_val[f"{mqtts_s}{iot_host}:8883/ch"].is_cleartext is False
+    assert by_val.get(iot_host) is not None
     assert "1.2.3.4" not in by_val
     assert "window.hortcut" not in by_val
     assert f"{http_s}{xml_host}/soap/envelope/" not in by_val

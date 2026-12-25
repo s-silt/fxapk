@@ -962,6 +962,8 @@ def test_hash_mismatch_never_retains_unverified_input(tmp_path):
 
 def test_isolated_review_uses_isolated_python_and_strips_host_secrets(tmp_path, monkeypatch):
     """isolated_review 子进程必须以 -I 启动且仅透传最小白名单环境变量，隔离 API Key 与 PYTHONPATH。"""
+    import sys
+
     from fxapk.core import proctree
 
     monkeypatch.setenv("SHODAN_API_KEY", "synthetic-secret-key")
@@ -977,7 +979,9 @@ def test_isolated_review_uses_isolated_python_and_strips_host_secrets(tmp_path, 
     monkeypatch.setattr(proctree, "run_owned", _spy)
     data = encoded([event(1)])
     detail = runner.isolated_review(data, {"id": "iso-trace", "kind": "trace", **TRACE}, tmp_path)
-    assert detail["state"] == "ok"
+    assert detail["state"] == ("unsupported" if sys.platform == "darwin" else "ok")
+    if sys.platform == "darwin":
+        assert detail["reason_codes"] == ["platform_memory_limit_unavailable"]
     assert len(captured) == 1
     cmd, env = captured[0]
     assert "-I" in cmd

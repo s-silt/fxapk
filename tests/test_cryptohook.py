@@ -653,7 +653,7 @@ process.stdout.write(JSON.stringify({ sent, originals, spoofedPlain }));
 """
     completed = subprocess.run(
         [node, "-e", harness, str(hook)],
-        capture_output=True, text=True, timeout=10, check=True,
+        capture_output=True, text=True, encoding="utf-8", timeout=10, check=True,
     )
     result = _json.loads(completed.stdout)
     events = result["sent"]
@@ -794,7 +794,7 @@ process.stdout.write(JSON.stringify({ sent, c2Config }));
 """
     completed = subprocess.run(
         [node, "-e", harness, str(hook)],
-        capture_output=True, text=True, timeout=10, check=True,
+        capture_output=True, text=True, encoding="utf-8", timeout=10, check=True,
     )
     result = _json.loads(completed.stdout)
     events = result["sent"]
@@ -937,7 +937,10 @@ encrypt('{"a":1}', Buffer.alloc(70000, 0xab));
 assert.deepEqual(truncLens.slice(0, 7), [0, 0, 0, 0, 0, 0, 0]);
 process.stdout.write(JSON.stringify({ sent, originals, truncLens, truncated, smuggleKey: smuggleKey.toString('hex'), smuggleIv: smuggleIv.toString('hex') }));
 """
-    completed = subprocess.run([node, "-e", harness, str(hook)], capture_output=True, text=True, timeout=20, check=True)
+    completed = subprocess.run(
+        [node, "-e", harness, str(hook)],
+        capture_output=True, text=True, encoding="utf-8", timeout=20, check=True,
+    )
     result = _json.loads(completed.stdout)
     events = result["sent"]
     originals = [base64.b64decode(item) for item in result["originals"]]

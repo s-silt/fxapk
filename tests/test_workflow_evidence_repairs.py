@@ -292,35 +292,38 @@ def test_retention_budget_restarts_per_capture_context(tmp_path, monkeypatch) ->
     assert len(list(root.iterdir())) == 2
 
 
-from hypothesis import given, settings, strategies as st  # noqa: E402
-
-
-@settings(max_examples=150, deadline=None)
-@given(
-    sizes=st.lists(st.integers(min_value=0, max_value=12), max_size=24),
-    per_item=st.integers(min_value=0, max_value=10),
-    total=st.integers(min_value=0, max_value=40),
-    count=st.integers(min_value=0, max_value=8),
-)
-def test_retention_limits_property(tmp_path_factory, sizes, per_item, total, count) -> None:
-    """任意件数与大小序列：每件留存 ≤ 单件上限、累计 ≤ 总量、件数 ≤ 上限；判定与贪心参考模型一致。"""
-    from fxapk.core import response_evidence as evidence
-    root = tmp_path_factory.mktemp("prop") / "raw-responses"
-    saved = (evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS)
-    evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS = per_item, total, count
-    try:
-        records = _retain_all(root, [b"z" * size for size in sizes])
-    finally:
-        evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS = saved
-    used = kept = 0
-    for size, record in zip(sizes, records, strict=True):
-        fits = size <= per_item and kept < count and used + size <= total
-        assert record["status"] == ("retained" if fits else "skipped")
-        assert record["bytes"] == size
-        if fits:
-            used += size
-            kept += 1
-        else:
-            assert record["reason"] == "response_evidence_limit_exceeded" and "relpath" not in record
-    files = list(root.iterdir()) if root.exists() else []
-    assert len(files) == kept and sum(p.stat().st_size for p in files) == used
+try:
+    from hypothesis import given, settings, strategies as st  # noqa: E402
+except ModuleNotFoundError as exc:
+    if exc.name != "hypothesis":
+        raise
+else:
+    @settings(max_examples=150, deadline=None)
+    @given(
+        sizes=st.lists(st.integers(min_value=0, max_value=12), max_size=24),
+        per_item=st.integers(min_value=0, max_value=10),
+        total=st.integers(min_value=0, max_value=40),
+        count=st.integers(min_value=0, max_value=8),
+    )
+    def test_retention_limits_property(tmp_path_factory, sizes, per_item, total, count) -> None:
+        """任意件数与大小序列：每件留存 ≤ 单件上限、累计 ≤ 总量、件数 ≤ 上限；判定与贪心参考模型一致。"""
+        from fxapk.core import response_evidence as evidence
+        root = tmp_path_factory.mktemp("prop") / "raw-responses"
+        saved = (evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS)
+        evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS = per_item, total, count
+        try:
+            records = _retain_all(root, [b"z" * size for size in sizes])
+        finally:
+            evidence.MAX_ARTIFACT_BYTES, evidence.MAX_RETAINED_BYTES, evidence.MAX_RETAINED_ARTIFACTS = saved
+        used = kept = 0
+        for size, record in zip(sizes, records, strict=True):
+            fits = size <= per_item and kept < count and used + size <= total
+            assert record["status"] == ("retained" if fits else "skipped")
+            assert record["bytes"] == size
+            if fits:
+                used += size
+                kept += 1
+            else:
+                assert record["reason"] == "response_evidence_limit_exceeded" and "relpath" not in record
+        files = list(root.iterdir()) if root.exists() else []
+        assert len(files) == kept and sum(p.stat().st_size for p in files) == used
