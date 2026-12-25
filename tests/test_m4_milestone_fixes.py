@@ -559,3 +559,69 @@ def test_round3_malformed_pdns_unselected_edge_scoped_ipv6_bad_ports_and_leading
     (ep_lz,) = [ep for ep in res_lz.endpoints if ep.kind == "url"]
     assert ep_lz.value == "http://127.0.0.1:000080/cfg"
     assert ep_lz.is_private is True and ep_lz.is_cleartext is True
+
+
+def test_round4_invalid_tier5_keys_legacy_attribution_clustered_edge_and_cached_scoped_ipv6() -> None:
+    from tests import test_closure as cl
+
+    for bad_val in ("8.8.4.4/24", "8.8.4.4:invalid"):
+        bad_ip = cl._complete_ip_endpoint(bad_val)
+        bad_ip.enrichment["asn"] = {"asn": "AS64512", "org": "Example Cloud Ltd", "country": "US"}
+        bad_ip.enrichment["source_status"]["asn"] = {"status": "hit"}
+        c_bad = close_report(cl._report(bad_ip), ClosureConfig(online=False), enrichers=[])
+        tier5 = [t for row in c_bad["provider_routing"]["targets"] for t in row["tiers"] if t["tier"] == 5]
+        assert tier5 and all(t["status"] == "unknown" and t["lookup_keys"] == [] for t in tier5)
+
+    ip_ep = cl._complete_ip_endpoint("8.8.8.8")
+    ip_ep.enrichment["fofa"]["records"][0][1] = "8.8.8.8"
+    ip_ep.enrichment["asn"] = {"asn": "AS64512", "org": "Example Cloud Ltd", "country": "US"}
+    ip_ep.enrichment["source_status"]["asn"] = {"status": "hit"}
+    legacy_dom = cl._endpoint(
+        "tenant-a.pages.dev",
+        kind="domain",
+        enrichment={
+            "dns": {"ips": ["8.8.8.8"]},
+            "attribution": {"ips": [{"ip": "8.8.8.8", "edge_provider": {"name": None}}]},
+        },
+    )
+    c_legacy = close_report(cl._report(ip_ep, legacy_dom), ClosureConfig(online=False, max_targets=1), enrichers=[])
+    assert not any(
+        tier["lookup_keys"]
+        for row in c_legacy["provider_routing"]["targets"]
+        for tier in row["tiers"]
+        if tier["tier"] == 5
+    )
+
+    ip_cl = cl._complete_ip_endpoint("8.8.4.4")
+    ip_cl.enrichment["fofa"]["records"][0][1] = "8.8.4.4"
+    ip_cl.enrichment["asn"] = {"asn": "AS64512", "org": "Example Cloud Ltd", "country": "US"}
+    ip_cl.enrichment["source_status"]["asn"] = {"status": "hit"}
+    dom_cl = cl._endpoint(
+        "clustered.synthetic.test",
+        kind="domain",
+        enrichment={
+            "dns": {"ips": ["8.8.4.4"]},
+            "resolved_ip_enrichment": {"8.8.4.4": {"tls": {"spki_sha256": "a" * 64}}},
+        },
+    )
+    c_cl = close_report(cl._report(ip_cl, dom_cl), ClosureConfig(online=False, max_targets=1), enrichers=[])
+    assert not any(
+        tier["lookup_keys"]
+        for row in c_cl["provider_routing"]["targets"]
+        for tier in row["tiers"]
+        if tier["tier"] == 5
+    )
+
+    scoped = "2001:4860:4860::8888%eth0"  # leak-scan: allow 公开 DNS IPv6 作用域缓存清理夹具，非案件 IOC
+    dom_scoped = cl._endpoint(
+        "scoped.synthetic.test",
+        kind="domain",
+        enrichment={
+            "dns": {"ips": [scoped]},
+            "resolved_ip_enrichment": {scoped: {"asn": {"asn": "AS64512"}}},
+        },
+    )
+    c_scoped = close_report(cl._report(dom_scoped), ClosureConfig(online=False), enrichers=[])
+    assert scoped not in str(c_scoped["targets"][0].get("resolved_ips") or [])
+    assert "resolved_ip_enrichment" not in dom_scoped.enrichment
+    assert all("%" not in str(row.get("ip") or "") for row in (dom_scoped.enrichment.get("attribution") or {}).get("ips") or [])

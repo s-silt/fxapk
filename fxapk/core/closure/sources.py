@@ -372,6 +372,12 @@ def _enrich_resolved_ips(
         resolved[transient.value] = transient.enrichment
     if resolved:
         endpoint.enrichment["resolved_ip_enrichment"] = resolved
+    elif any("%" in str(ip) for ip in existing):
+        cleaned = {k: v for k, v in existing.items() if "%" not in str(k)}
+        if cleaned:
+            endpoint.enrichment["resolved_ip_enrichment"] = cleaned
+        else:
+            endpoint.enrichment.pop("resolved_ip_enrichment", None)
 
 
 #: 带被动 DNS 历史的富化源（各自写 ``enrichment[<源>]["passive_dns"]``）。

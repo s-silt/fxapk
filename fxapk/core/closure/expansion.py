@@ -229,18 +229,22 @@ def _with_readonly_attribution(ep: Endpoint) -> Endpoint:
 def _domain_level_edge_ips(endpoint: Endpoint) -> set[str]:
     attr = endpoint.enrichment.get("attribution")
     domain_edge = attr.get("domain_edge_provider") if isinstance(attr, Mapping) else None
+    if endpoint.kind == "domain" and not (isinstance(domain_edge, Mapping) and domain_edge.get("name")):
+        from fxapk.core.attribution import tenant_distribution_edge
+
+        domain_edge = tenant_distribution_edge(endpoint.value, provider_payload_if_hit(endpoint.enrichment, "dns"))
     if isinstance(domain_edge, Mapping) and domain_edge.get("name") and domain_edge.get("role") != "serverless_function":
         return _current_resolution(endpoint)
     return set()
 
 
-def _named_domain_edge_ips(endpoints: Sequence[Endpoint]) -> set[str]:
+def _named_domain_edge_ips(endpoints: Sequence[Endpoint], *, include_clustered: bool = False) -> set[str]:
     from fxapk.core.closure.routing import _parent_edge_ips
 
-    named: set[str] = set()
+    named: set[str] = {ip for ip, view in _ip_views(endpoints) if _is_edge_view(view)} if include_clustered else set()
     for ep in endpoints:
         ep_view = _with_readonly_attribution(ep)
-        if _named_edge(ep_view.enrichment):
+        if include_clustered or _named_edge(ep_view.enrichment):
             for raw in _parent_edge_ips(ep_view):
                 ip = _parse_endpoint_ip(raw)
                 if ip is not None:

@@ -703,7 +703,7 @@ def _canonical_ip(value: str) -> str | None:
     text = value.strip()
     if text.startswith("[") and text.endswith("]"):
         text = text[1:-1].strip()
-    if not text:
+    if not text or "%" in text:
         return None
     try:
         addr = ipaddress.ip_address(text)

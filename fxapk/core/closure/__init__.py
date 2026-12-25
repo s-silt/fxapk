@@ -369,7 +369,7 @@ def close_report(
     closure["provider_routing"] = build_provider_routing(selected, targets, report.meta, eligible_leads)
     from fxapk.core.closure.expansion import _named_domain_edge_ips, _parse_endpoint_ip
 
-    blocked_edge_ips = _named_domain_edge_ips(report.endpoints)
+    blocked_edge_ips = _named_domain_edge_ips(report.endpoints, include_clustered=True)
     for row in _mapping(closure["provider_routing"]).get("targets") or []:
         if not isinstance(row, Mapping):
             continue
@@ -377,7 +377,7 @@ def close_report(
             if isinstance(tier_entry, dict) and tier_entry.get("tier") == 5:
                 filtered_keys = [
                     k for k in (tier_entry.get("lookup_keys") or [])
-                    if _parse_endpoint_ip(k) not in blocked_edge_ips
+                    if (ip := _parse_endpoint_ip(k)) is not None and ip not in blocked_edge_ips
                 ]
                 tier_entry["lookup_keys"] = filtered_keys
                 if not filtered_keys:

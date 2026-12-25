@@ -1389,14 +1389,14 @@ def build_endpoint_attribution(kind: str, value: str, enrichment: dict[str, Any]
         for h in _as_list(dns_e.get("hosting")):
             if isinstance(h, dict):
                 hk = _s(h.get("ip"))
-                if hk:
+                if hk and "%" not in hk:
                     host_by_ip.setdefault(hk, h)
         # 主列表 = dns.ips ∪ hosting 里的 IP（去重保序）——每个解析到的 IP 都产一条五层，一个不丢。
         ordered: list[str] = []
         seen_ip: set[str] = set()
         for ip in list(_as_list(dns_e.get("ips"))) + list(host_by_ip):
             k = _s(ip)
-            if k and k not in seen_ip:
+            if k and "%" not in k and k not in seen_ip:
                 seen_ip.add(k)
                 ordered.append(k)
         # case close 会对每个解析 IP 单独富化（ip_rdap 资源登记方 / asn / 在线源 as_org），落在
