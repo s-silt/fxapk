@@ -13,6 +13,7 @@ S3：确定性枚举、bounded postings、结构提取（P1-B）与 find_value_u
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import stat
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import NoReturn
 
 from fxapk.core.atomic import AtomicCreateUnsupportedError, atomic_create_bytes
+from fxapk.core.bounded_io import is_symlink_or_reparse_stat
 from fxapk.core.recognition_codec import canonical_json_v1, parse_json_v1
 from fxapk.core.recognition_contract import CanonicalCodecError
 
@@ -45,6 +47,7 @@ from fxapk.core.recognition_contract import CanonicalCodecError
 # 同一 index_key 静默复用含伪边、缺类或错 scope 的旧 1.5 shard。
 INDEX_SCHEMA_VERSION = "1.6"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+logger = logging.getLogger(__name__)
 
 
 # CacheMiss 的稳定 reason code。
@@ -593,9 +596,7 @@ class _StorageUnavailableError(Exception):
 
 def _is_reparse_or_symlink(path: Path) -> bool:
     info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    return getattr(info, "st_reparse_tag", 0) != 0
+    return is_symlink_or_reparse_stat(info) or getattr(info, "st_reparse_tag", 0) != 0
 
 
 def _components_contain(outer: tuple[str, ...], inner: tuple[str, ...]) -> bool:
@@ -1992,6 +1993,12 @@ def scan_java_sources(
     if not root.is_absolute():
         _fail(REASON_INVALID_SOURCE_ROOT, "$.jadx_output_root")
     try:
+        raw_root_st = os.lstat(root)
+    except OSError as exc:
+        raise JadxIndexError(REASON_INVALID_SOURCE_ROOT, "$.jadx_output_root") from exc
+    if is_symlink_or_reparse_stat(raw_root_st) or getattr(raw_root_st, "st_reparse_tag", 0) != 0:
+        _fail(REASON_INVALID_SOURCE_ROOT, "$.jadx_output_root")
+    try:
         root = root.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise JadxIndexError(REASON_INVALID_SOURCE_ROOT, "$.jadx_output_root") from exc
@@ -2009,10 +2016,40 @@ def scan_java_sources(
     query_values = sorted(set(query_values))
 
     paths: list[tuple[str, Path]] = []
-    try:
-        candidates = tuple(item for item in root.rglob("*.java") if item.is_file())
-    except (OSError, RuntimeError):
-        candidates = ()
+    candidates_list: list[Path] = []
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            cur_st = os.lstat(current)
+            if (
+                is_symlink_or_reparse_stat(cur_st)
+                or getattr(cur_st, "st_reparse_tag", 0) != 0
+                or not stat.S_ISDIR(cur_st.st_mode)
+                or not current.resolve(strict=False).is_relative_to(root)
+            ):
+                continue
+            with os.scandir(current) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except (OSError, RuntimeError) as exc:
+            logger.debug("[jadx_index] 跳过不可遍历目录（%s）", type(exc).__name__)
+            continue
+        for entry in entries:
+            entry_path = Path(entry.path)
+            try:
+                st = os.lstat(entry_path)
+                if is_symlink_or_reparse_stat(st) or getattr(st, "st_reparse_tag", 0) != 0:
+                    continue
+                if not entry_path.resolve(strict=False).is_relative_to(root):
+                    continue
+            except (OSError, RuntimeError) as exc:
+                logger.debug("[jadx_index] 跳过不可校验目录项（%s）", type(exc).__name__)
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(entry_path)
+            elif stat.S_ISREG(st.st_mode) and entry.name.endswith(".java"):
+                candidates_list.append(entry_path)
+    candidates = tuple(candidates_list)
 
     seen_normalized: dict[str, str] = {}
     for path in candidates:
@@ -2072,9 +2109,18 @@ def scan_java_sources(
             byte_budget_hit = True
             break
         try:
+            st = os.lstat(path)
+            if (
+                is_symlink_or_reparse_stat(st)
+                or getattr(st, "st_reparse_tag", 0) != 0
+                or not stat.S_ISREG(st.st_mode)
+                or not path.resolve(strict=False).is_relative_to(root)
+            ):
+                read_failed += 1
+                continue
             with path.open("rb") as stream:
                 data = stream.read(limits.max_file_bytes + 1)
-        except OSError:
+        except (OSError, RuntimeError):
             read_failed += 1
             continue
 

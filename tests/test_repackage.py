@@ -375,3 +375,79 @@ def test_verdict_quotes_component_for_am_start(monkeypatch: pytest.MonkeyPatch) 
     assert am_calls, "未发起 am start"
     # 组件实参必须是单引号包裹后的单个 argv（adb 重拼后设备 shell 不再分词）。
     assert am_calls[0] == ["shell", "am", "start", "-n", "'com.fraud.app/.A'"]
+
+
+def test_replace_dex_in_zip_blocks_forged_file_size_bomb_and_cleans_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """伪造 file_size=64 但实际膨胀 64 KiB 的条目必须流式阻断且不留残留输出文件。"""
+    from fxapk.core import apk as apk_mod
+    from tests.test_zip_bomb_bounded_extract import _patch_headers
+
+    base = tmp_path / "bomb.apk"
+    with zipfile.ZipFile(base, "w") as zf:
+        zf.writestr("classes.dex", b"dex\n035\x00OLD")
+        zf.writestr("res/payload.bin", b"\x00" * (64 * 1024), compress_type=zipfile.ZIP_DEFLATED)
+    _patch_headers(base, "res/payload.bin", uncompressed_size=64)
+    new_dex = tmp_path / "new.dex"
+    new_dex.write_bytes(b"dex\n035\x00NEW")
+    out = tmp_path / "out.apk"
+    monkeypatch.setattr(apk_mod, "_MAX_DECOMPRESSED_FILE_BYTES", 4096)
+    with pytest.raises(ValueError):
+        repackage._replace_dex_in_zip(base, {new_dex: "classes.dex"}, out)
+    assert not out.exists()
+
+
+def test_replace_dex_in_zip_blocks_cumulative_archive_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单条目未超限但整包累计超过 _MAX_REPACK_TOTAL_BYTES 时必须中止并清理输出。"""
+    base = tmp_path / "multi.apk"
+    with zipfile.ZipFile(base, "w") as zf:
+        zf.writestr("classes.dex", b"dex\n035\x00OLD")
+        zf.writestr("res/a.bin", b"a" * 3000)
+        zf.writestr("res/b.bin", b"b" * 3000)
+    new_dex = tmp_path / "new.dex"
+    new_dex.write_bytes(b"dex\n035\x00NEW")
+    out = tmp_path / "out.apk"
+    monkeypatch.setattr(repackage, "_MAX_REPACK_TOTAL_BYTES", 4096)
+    with pytest.raises(ValueError):
+        repackage._replace_dex_in_zip(base, {new_dex: "classes.dex"}, out)
+    assert not out.exists()
+
+
+def test_process_alive_requires_exact_package_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ps -A 回退必须精确匹配末列进程名，且 pidof 非数字输出不得误判存活。"""
+    ps_other = "USER PID PPID VSZ RSS WCHAN ADDR S NAME\nu0_a1 200 1 0 0 0 0 S com.example.app.helper\n"
+    ps_exact = "USER PID PPID VSZ RSS WCHAN ADDR S NAME\nu0_a1 201 1 0 0 0 0 S com.example.app\n"
+
+    def _adb_other(sub: list[str], serial: object) -> str:
+        return "pidof: not found\n" if sub[:2] == ["shell", "pidof"] else ps_other
+
+    monkeypatch.setattr(repackage, "_adb", _adb_other)
+    assert repackage._process_alive("com.example.app", None) is False
+
+    def _adb_exact(sub: list[str], serial: object) -> str:
+        return "" if sub[:2] == ["shell", "pidof"] else ps_exact
+
+    monkeypatch.setattr(repackage, "_adb", _adb_exact)
+    assert repackage._process_alive("com.example.app", None) is True
+
+    monkeypatch.setattr(repackage, "_adb", lambda sub, serial: "321 654\n")
+    assert repackage._process_alive("com.example.app", None) is True
+
+
+def test_replace_dex_in_zip_preserves_multichunk_deflate_entry(tmp_path: Path) -> None:
+    """合法 65,537 字节（跨 64 KiB 块边界）DEFLATE 条目在流式有界解压后必须逐字节保留。"""
+    payload = b"A" * (65537)
+    base = tmp_path / "valid_large.apk"
+    with zipfile.ZipFile(base, "w") as zf:
+        zf.writestr("classes.dex", b"dex\n035\x00OLD")
+        zf.writestr("assets/data.bin", payload, compress_type=zipfile.ZIP_DEFLATED)
+    new_dex = tmp_path / "new.dex"
+    new_dex.write_bytes(b"dex\n035\x00NEW")
+    out = tmp_path / "out.apk"
+    repackage._replace_dex_in_zip(base, {new_dex: "classes.dex"}, out)
+    with zipfile.ZipFile(out, "r") as zf:
+        assert zf.read("assets/data.bin") == payload
+        assert zf.read("classes.dex") == b"dex\n035\x00NEW"

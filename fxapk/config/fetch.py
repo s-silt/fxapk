@@ -16,6 +16,7 @@ import logging
 import socket
 import threading
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -84,7 +85,7 @@ def _checked_addresses(url: str) -> tuple[list[_IpAddr], str]:
         try:
             for info in socket.getaddrinfo(host, None):
                 try:
-                    candidates.append(ipaddress.ip_address(info[4][0]))
+                    candidates.append(ipaddress.ip_address(str(info[4][0]).split("%", 1)[0]))
                 except ValueError:
                     continue
         except (socket.gaierror, OSError):
@@ -148,13 +149,26 @@ try:
         timeout: Any
         source_address: Any
         socket_options: Any
+        _pinned_hosts: Mapping[str, tuple[str, ...]] | None = None
 
         def _new_conn(self):  # type: ignore[no-untyped-def]
-            from fxapk.core.pinned_transport import connect_first, resolve_public
+            from fxapk.core.pinned_transport import connect_first, public_ip, resolve_public
 
-            addresses = resolve_public(self.host, self.port)
-            sock = connect_first(addresses, self.port, timeout=self.timeout,
-                                 source_address=self.source_address, socket_options=self.socket_options)
+            if self._pinned_hosts is not None:
+                key = (self.host or "").lower().strip("[]")
+                raw_pinned = self._pinned_hosts.get(key)
+                if not raw_pinned:
+                    raise _BlockedPeerError("unpinned_host")
+                addresses = [public_ip(addr) for addr in raw_pinned]
+            else:
+                addresses = resolve_public(self.host, self.port)
+            sock = connect_first(
+                addresses,
+                self.port,
+                timeout=self.timeout,
+                source_address=self.source_address,
+                socket_options=self.socket_options,
+            )
             self.peer_ip = str(sock.getpeername()[0])
             return sock
 
@@ -171,17 +185,69 @@ try:
         ConnectionCls = _GuardedHTTPSConnection  # type: ignore[assignment]
 
     class _GuardedPoolManager(_U3PoolManager):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+        def __init__(
+            self,
+            *args: Any,
+            pinned_hosts: Mapping[str, tuple[str, ...]] | None = None,
+            **kwargs: Any,
+        ) -> None:  # noqa: ANN401
             super().__init__(*args, **kwargs)
-            self.pool_classes_by_scheme = {
-                "http": _GuardedHTTPConnectionPool,
-                "https": _GuardedHTTPSConnectionPool,
-            }
+            if pinned_hosts is not None:
+                pinned_map = dict(pinned_hosts)
+                http_conn = type(
+                    "_PinnedHTTPConnection",
+                    (_GuardedHTTPConnection,),
+                    {"_pinned_hosts": pinned_map},
+                )
+                https_conn = type(
+                    "_PinnedHTTPSConnection",
+                    (_GuardedHTTPSConnection,),
+                    {"_pinned_hosts": pinned_map},
+                )
+                http_pool = type(
+                    "_PinnedHTTPConnectionPool",
+                    (_U3HTTPPool,),
+                    {"ConnectionCls": http_conn},
+                )
+                https_pool = type(
+                    "_PinnedHTTPSConnectionPool",
+                    (_U3HTTPSPool,),
+                    {"ConnectionCls": https_conn},
+                )
+                self.pool_classes_by_scheme = {
+                    "http": http_pool,
+                    "https": https_pool,
+                }
+            else:
+                self.pool_classes_by_scheme = {
+                    "http": _GuardedHTTPConnectionPool,
+                    "https": _GuardedHTTPSConnectionPool,
+                }
 
     class _GuardedAdapter(_RequestsHTTPAdapter):
+        def __init__(
+            self,
+            *args: Any,
+            pinned_hosts: Mapping[str, Sequence[str]] | None = None,
+            **kwargs: Any,
+        ) -> None:  # noqa: ANN401
+            self._pinned_hosts: dict[str, tuple[str, ...]] | None = (
+                {
+                    k.lower().strip("[]"): tuple(str(ip) for ip in v)
+                    for k, v in pinned_hosts.items()
+                }
+                if pinned_hosts is not None
+                else None
+            )
+            super().__init__(*args, **kwargs)
+
         def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):  # type: ignore[no-untyped-def]
             self.poolmanager = _GuardedPoolManager(
-                num_pools=connections, maxsize=maxsize, block=block, **pool_kwargs
+                num_pools=connections,
+                maxsize=maxsize,
+                block=block,
+                pinned_hosts=self._pinned_hosts,
+                **pool_kwargs,
             )
 
     _GUARDED_ADAPTER_CLS: type | None = _GuardedAdapter
@@ -189,19 +255,27 @@ except Exception:  # noqa: BLE001 — 守卫不可用时关闭下载，不回落
     _GUARDED_ADAPTER_CLS = None
 
 
-def _build_guarded_session() -> Any:  # noqa: ANN401 — requests.Session | None（懒加载）
-    """构建 IP 钉定会话；依赖或守卫不可用、挂载失败均返回 None。"""
+def _build_guarded_session(
+    pinned_hosts: Mapping[str, Sequence[str]] | None = None,
+) -> Any:  # noqa: ANN401 — requests.Session | None（懒加载）
+    """构建 IP 钉定会话（``trust_env=False``）；依赖或守卫不可用、挂载失败均返回 None。"""
     try:
         import requests
     except ImportError:
         return None
     if _GUARDED_ADAPTER_CLS is None:
         return None
-    session = requests.Session()
+    class _GuardedSession(requests.Session):
+        """禁用 requests 在 allow_redirects=False 下通过 resolve_redirects 隐式预读 resp.content。"""
+
+        def resolve_redirects(self, *args: Any, **kwargs: Any):  # type: ignore[override]
+            return iter(())
+
+    session = _GuardedSession()
     session.trust_env = False  # 不读环境代理/.netrc/CA 变量，确保实连 peer 是目标而非代理
     if _GUARDED_ADAPTER_CLS is not None:
         try:
-            adapter = _GUARDED_ADAPTER_CLS(max_retries=0)
+            adapter = _GUARDED_ADAPTER_CLS(max_retries=0, pinned_hosts=pinned_hosts)
             session.mount("http://", adapter)
             session.mount("https://", adapter)
         except Exception:  # noqa: BLE001 — fail closed
@@ -231,15 +305,19 @@ def fetch_config_object(
     """流式下载 ``url`` 的原始字节，带超时 + 墙钟总时限 + 大小硬帽 + SSRF 双层防护。任何失败 → ok=False。"""
     if not isinstance(url, str) or not url.lower().startswith(("http://", "https://")):
         return FetchResult(url, False, None, None, "非 http(s) URL")
-    safe, why = _target_is_safe(url)  # 第一层：预解析校验
-    if not safe:
+    candidates, why = _checked_addresses(url)  # 第一层：单次预解析校验
+    if not candidates:
         logger.warning(
             "[remote_config] 拒绝下载（SSRF 预解析防护）%s：%s",
             redact_url(url),
             why,
         )
         return FetchResult(url, False, None, None, f"目标被 SSRF 防护拒绝：{why}")
-    session = _build_guarded_session()  # 第二层：连接层实连 IP 校验（防 DNS-rebinding）
+    host_key = (urlsplit(url).hostname or "").lower().strip("[]")
+    # 第二层：将预解析通过的公网 IP 直接钉定到底层 Socket（零二次 DNS 解析，trust_env=False）
+    session = _build_guarded_session(
+        pinned_hosts={host_key: tuple(str(ip) for ip in candidates)}
+    )
     if session is None:
         return FetchResult(url, False, None, None, "requests 或 IP 钉定守卫不可用，停止下载")
 

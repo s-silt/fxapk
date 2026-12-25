@@ -36,6 +36,7 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1021,6 +1022,8 @@ def _capture(
     credential_events: list[dict[str, Any]] = []
     # P2：运行时落地库导出（SQLCipher hook 导明文 .plain.db + 收尾 adb pull databases 回 dump_db/）。
     sqlcipher_events: list[dict[str, Any]] = []
+    exported_db_tmp: str | None = _new_exported_db_tmp() if frida else None
+    exported_db_tmp_ready = False
     # 第二波：运行时剪贴板链上地址（受害人复制转账入口）。★ 隐私护栏：normalize 抽地址丢全文，
     # 此 sink 只存抽出的链上地址，剪贴板全文绝不入此 sink/落盘。
     clipboard_events: list[dict[str, Any]] = []
@@ -1173,6 +1176,8 @@ def _capture(
         # TODO(real-device): 需真机验证后方可依赖——liveness/秒退计数只有真机才有真实副作用。
         if not frida:  # ★floor-only：纯带外 pcap，不注入 frida（契合反 frida/加固场景、不触发样本自检）。
             playbook.append("floor-only 模式：跳过 frida 注入（仅带外 pcap，不触发反 frida 检测）")
+        else:
+            exported_db_tmp_ready = _cleanup_exported_db_tmp(exported_db_tmp, serial)
         while frida:  # floor-only（frida=False）跳过整段注入；其余模式等价 while True（靠内部 break 退出）
             frida_session, frida_script = _start_frida_session(
                 package,
@@ -1221,7 +1226,7 @@ def _capture(
                 )
                 break
             # 会话秒退：清理这次的死会话，计一次秒退。
-            _teardown_frida_session(frida_session, frida_script)
+            _teardown_frida_session(frida_session, frida_script, serial)
             frida_session, frida_script = None, None
             retreat_count += 1
             warn = (
@@ -1373,14 +1378,24 @@ def _capture(
             except Exception:
                 logger.exception("[capture] 清理 socket 时间线采样失败（忽略）")
             socket_sampler = None
-        # P2：收尾在 kill app 前 adb pull shared_prefs（app 活着时 prefs 多已 flush 到磁盘），
-        #     抠登录态/凭据进 credential_events（best-effort，失败不影响抓包/其它事件）。
-        _pull_shared_prefs_credentials(package, out_path, credential_events, serial)
-        # P2：把 SQLCipher hook 导出的 *.plain.db（及普通 SQLite databases/*）adb pull 回
-        #     out/dump_db/，并把回拉后的本地路径回填 sqlcipher_events.plain_path（供 merge 只读抠值）。
-        _pull_exported_databases(package, out_path, sqlcipher_events, serial)
-        _terminate(frida_proc, "frida")
-        _teardown_frida_session(frida_session, frida_script)
+        try:
+            # P2：收尾在 kill app 前 adb pull shared_prefs（app 活着时 prefs 多已 flush 到磁盘），
+            #     抠登录态/凭据进 credential_events（best-effort，失败不影响抓包/其它事件）。
+            _pull_shared_prefs_credentials(package, out_path, credential_events, serial)
+            # P2：把 SQLCipher hook 导出的 *.plain.db（及普通 SQLite databases/*）adb pull 回
+            #     out/dump_db/，并把回拉后的本地路径回填 sqlcipher_events.plain_path（供 merge 只读抠值）。
+            _pull_exported_databases(
+                package,
+                out_path,
+                sqlcipher_events,
+                serial,
+                remote_tmp_dir=(exported_db_tmp if exported_db_tmp_ready else None),
+            )
+            _terminate(frida_proc, "frida")
+            _teardown_frida_session(frida_session, frida_script, serial)
+        finally:
+            if exported_db_tmp is not None:
+                _cleanup_exported_db_tmp(exported_db_tmp, serial)
         # ① floor：收尾停带外 pcap（起手起过才停；handle=None 说明没起、无需停）。
         if floor_handle is not None:
             floor_pcap = _stop_floor_pcap(floor_handle, out_path)
@@ -2444,13 +2459,16 @@ def _start_frida_session(
         return None, None
 
 
-def _teardown_frida_session(session: Any, script: Any) -> None:
-    """best-effort 收尾 frida-core 会话：unload → detach → kill spawned app。异常记日志不抛。
+def _teardown_frida_session(
+    session: Any, script: Any, serial: str | None = None
+) -> None:
+    """best-effort 收尾 frida-core 会话：unload → detach → kill 目标设备 spawned 进程。
 
-    收尾还会 kill 掉 spawn 出来的目标 app（与失败路径对称）：否则反复跑 auto 会在设备上堆叠同
-    包名进程，下次 spawn 可能 ``already running``。pid 在 detach 前取（detach 后可能失效）。
+    优先复用会话寄存的 ``_fxapk_device`` 句柄；缺失时仅在提供 ``serial`` 时按目标
+    ``serial`` 解析设备，避免多设备环境下误触其他 USB 设备。异常记日志不抛。
     """
     pid = getattr(session, "pid", None) if session is not None else None
+    device_handle = getattr(session, "_fxapk_device", None) if session is not None else None
     if script is not None:
         try:
             script.unload()
@@ -2461,20 +2479,43 @@ def _teardown_frida_session(session: Any, script: Any) -> None:
             session.detach()
         except Exception:
             logger.debug("[capture] frida-core session.detach 失败（忽略）", exc_info=True)
-    # 仅当拿到真实 int pid 才 kill（测试替身的 object() 会话无 pid → 跳过，不触真 frida）。
-    if isinstance(pid, int):
-        _kill_spawned_app(pid)
+    # 仅当拿到真实正整数 pid 才 kill（测试替身的 object() 会话无 pid → 跳过，不触真 frida）。
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        if device_handle is not None:
+            try:
+                device_handle.kill(pid)
+                logger.debug("[capture] 收尾已通过会话设备句柄 kill spawned app：pid=%s", pid)
+            except Exception:
+                logger.debug(
+                    "[capture] 收尾经会话设备句柄 kill spawned app 失败（忽略）：pid=%s",
+                    pid,
+                    exc_info=True,
+                )
+        elif serial:
+            _kill_spawned_app(pid, serial)
+        else:
+            _kill_spawned_app(pid)
 
 
-def _kill_spawned_app(pid: int) -> None:
-    """best-effort kill frida spawn 出来的目标 app 进程（重新取设备句柄）。绝不抛。"""
+def _kill_spawned_app(pid: int, serial: str | None = None) -> None:
+    """best-effort kill 指定 ``serial`` 设备上 frida spawn 的目标进程。绝不抛。"""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return
+    if not serial:
+        logger.debug("[capture] 收尾缺少目标设备 serial，跳过 kill spawned app：pid=%s", pid)
+        return
     try:
         import frida  # type: ignore[import-not-found]
 
-        frida.get_usb_device(timeout=_FRIDA_USB_TIMEOUT).kill(pid)
-        logger.debug("[capture] 收尾已 kill spawned app：pid=%s", pid)
+        frida.get_device(serial, timeout=_FRIDA_USB_TIMEOUT).kill(pid)
+        logger.debug("[capture] 收尾已 kill spawned app：serial=%s pid=%s", serial, pid)
     except Exception:
-        logger.debug("[capture] 收尾 kill spawned app 失败（忽略）：pid=%s", pid, exc_info=True)
+        logger.debug(
+            "[capture] 收尾 kill spawned app 失败（忽略）：serial=%s pid=%s",
+            serial,
+            pid,
+            exc_info=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2785,7 +2826,7 @@ def _restore_proxy(
             continue
         if key in original:
             value = original[key]
-            _adb(["shell", f"settings put global {key} '{value}'"], serial)
+            _adb(["shell", "settings", "put", "global", key, shlex.quote(value)], serial)
         else:
             _adb(["shell", "settings", "delete", "global", key], serial)
     ok, current = _proxy_settings_residue(serial)
@@ -3356,18 +3397,62 @@ def _read_shared_prefs_file(
 # P2：收尾 adb pull 落地库（SQLCipher 导出的 *.plain.db + 普通 SQLite databases/*）
 # ---------------------------------------------------------------------------
 #
-# 机制：SQLCipher hook 在设备 /data/local/tmp/apkscan_db/ 导出明文 *.plain.db（sqlcipher_events
-# 记其设备路径）；收尾把这些 .plain.db **adb pull** 回 out/dump_db/，并把回拉后的本地路径回填进
+# 机制：sqlcipher_hook.js 当前为只读观测模式（plain_path=null）；如存在导出明文 *.plain.db，
+# 仅允许从当次隔离目录 /data/local/tmp/fxapk_db_<run_nonce>/ 回拉至 out/dump_db/。同时尽力 pull
 # 事件的 plain_path（供 merge 用标准库 sqlite3 只读抠值）。同时尽力 pull 普通 SQLite 库
 # （/data/data/<pkg>/databases/*.db）作为补充物证。pull 限大小/超时，失败只记日志、不影响抓包。
 # 拉回的 .plain.db 是受害人高敏明文——SHA256 留存由 merge 落盘时算（取证完整性）。
 
 #: app 私有 databases 目录（<pkg> 占位）。
 _DATABASES_DIR = "/data/data/{pkg}/databases"
-#: SQLCipher hook 在设备上导出明文库的临时目录（与 FRIDA_SQLCIPHER_HOOK_JS 的 _TMP_DIR 一致）。
-_EXPORTED_DB_TMP = "/data/local/tmp/apkscan_db"
+#: 导出明文库的每轮隔离远端临时目录前缀（/data/local/tmp/fxapk_db_<16-hex>）。
+_EXPORTED_DB_TMP_PREFIX = "/data/local/tmp/fxapk_db_"
+_EXPORTED_DB_TMP_RE = re.compile(r"^/data/local/tmp/fxapk_db_[0-9a-f]{16}\Z")
+_PLAIN_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.plain\.db\Z")
 #: 单个 db 文件 adb pull 的大小上限（字节）：超大库多为缓存/媒体，跳过避免拖垮收尾。
 _DB_PULL_MAX_BYTES = 200 * 1024 * 1024
+
+
+def _new_exported_db_tmp() -> str:
+    """生成本次采集专用的远端临时导出目录路径，隔离历史样本残留。"""
+    return f"{_EXPORTED_DB_TMP_PREFIX}{uuid.uuid4().hex[:16]}"
+
+
+def _cleanup_exported_db_tmp(remote_tmp_dir: str | None, serial: str | None = None) -> bool:
+    """清理通过正则校验的每轮远端导出临时目录；返回清理命令是否成功。绝不抛。"""
+    if not remote_tmp_dir or not _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir):
+        return False
+    try:
+        return bool(_adb(["shell", "rm", "-rf", remote_tmp_dir], serial))
+    except Exception:  # noqa: BLE001 — 清理失败仅记日志，不影响收尾
+        logger.debug("[capture] 清理远端导出临时目录失败（忽略）：%s", remote_tmp_dir, exc_info=True)
+        return False
+
+
+def _is_safe_plain_db_name(name: str) -> bool:
+    """校验导出明文库文件名：仅允许安全字符、不得含 ``..`` 或路径分隔符。"""
+    return (
+        bool(name)
+        and "/" not in name
+        and "\\" not in name
+        and ".." not in name
+        and _PLAIN_DB_NAME_RE.fullmatch(name) is not None
+    )
+
+
+def _validated_exported_plain_path(dev_plain: str, remote_tmp_dir: str | None) -> str | None:
+    """仅接受位于当次隔离远端临时目录直接子级的 ``*.plain.db``，拒绝任意路径与穿越。"""
+    if not dev_plain or not remote_tmp_dir or not _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir):
+        return None
+    prefix = remote_tmp_dir + "/"
+    if not dev_plain.startswith(prefix):
+        return None
+    rel = dev_plain[len(prefix) :]
+    if not _is_safe_plain_db_name(rel):
+        return None
+    if posixpath.normpath(dev_plain) != dev_plain:
+        return None
+    return f"{remote_tmp_dir}/{rel}"
 
 
 def _pull_exported_databases(
@@ -3375,51 +3460,65 @@ def _pull_exported_databases(
     out_path: Path,
     sqlcipher_events: list[dict[str, Any]],
     serial: str | None = None,
+    *,
+    remote_tmp_dir: str | None = None,
 ) -> None:
-    """adb pull SQLCipher 导出的 ``*.plain.db``（及普通 SQLite ``databases/*``）回 ``out/dump_db/``。
+    """从当次隔离远端目录回拉 ``*.plain.db`` 及应用私有 ``databases/*`` 至 ``out/dump_db/``。
 
-    回填每条 exported 事件的 ``plain_path`` 为回拉后的**本地**路径（供 merge 只读抠值）；
-    设备上回拉不到的事件保持原样（merge 端按缺文件跳过）。绝不抛——单库失败/无 root/无 adb
-    只记日志，不影响抓包与其它事件。serial 透传给底层 adb（多设备消歧）；None 不带 -s。
+    不信任 Frida 事件 ``ev["plain_path"]`` 指向的任意路径：仅允许严格位于
+    ``remote_tmp_dir`` 直接子级的安全文件名，越界一律拒拉并清空 ``plain_path``。
+    绝不抛；收尾 ``finally`` 清理本次远端隔离目录。
     """
+    active_tmp_dir = (
+        remote_tmp_dir
+        if (remote_tmp_dir and _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir))
+        else None
+    )
     try:
         dump_dir = out_path / "dump_db"
-        # 1) 回拉 SQLCipher hook 导出的明文 .plain.db（事件里记了设备路径）。
         pulled_any = False
         for ev in sqlcipher_events:
             if not isinstance(ev, dict):
                 continue
-            dev_plain = str(ev.get("plain_path") or "")
-            if not dev_plain or not dev_plain.endswith(".plain.db"):
-                continue
-            local = _adb_pull_db(dev_plain, dump_dir, serial)
-            if local:
-                ev["plain_path"] = str(local)  # 回填本地路径供 merge
-                pulled_any = True
-            else:
-                # 回拉未成功：清掉设备侧 plain_path——merge 端只认 out/dump_db 内的
-                # 本地路径，残留的设备路径（可能是 UNC/任意本地路径）绝不能带进报告。
+            raw_plain = ev.get("plain_path")
+            if "plain_path" in ev:
                 ev["plain_path"] = ""
-        # 2) 补充：尽力把 app 私有 databases/*.db（普通 SQLite）一并拉回（best-effort）。
+            if not isinstance(raw_plain, str) or not raw_plain:
+                continue
+            safe_path = _validated_exported_plain_path(raw_plain, active_tmp_dir)
+            if safe_path is None:
+                logger.warning(
+                    "[capture] 拒绝回拉非当次隔离目录的 plain_path：%s",
+                    posixpath.basename(raw_plain),
+                )
+                continue
+            local = _adb_pull_db(safe_path, dump_dir, serial)
+            if local:
+                ev["plain_path"] = str(local)
+                pulled_any = True
         _pull_plain_sqlite_databases(package, dump_dir, serial)
-        # 3) 兜底：把导出临时目录里所有 .plain.db 拉回（事件可能漏记某些库）。
-        _pull_exported_tmp_dir(dump_dir, serial)
+        if active_tmp_dir is not None:
+            _pull_exported_tmp_dir(dump_dir, serial, active_tmp_dir)
         if pulled_any:
-            logger.info(
-                "[capture] 落地库已回拉至 %s（含受害人高敏明文，按办案合规留存处置）", dump_dir
-            )
+            logger.info("[capture] 导出数据库已回拉至 %s（仅限本地隔离留存）", dump_dir)
     except Exception:  # noqa: BLE001 — 收尾落地库回拉绝不影响抓包/报告写出
         logger.exception("[capture] adb pull 落地库异常（已忽略）")
+    finally:
+        _cleanup_exported_db_tmp(active_tmp_dir, serial)
 
 
 def _adb_pull_db(device_path: str, dump_dir: Path, serial: str | None = None) -> Path | None:
     """把设备上单个 db 文件 adb pull 到 ``dump_dir``；超大/失败/无 adb → None（不抛）。
 
-    防御：device_path 来自 Frida 事件（不完全可信），钉死只接受 .db/.plain.db 结尾的
-    绝对路径，杜绝把任意设备文件拉回。pull 前用 ``ls -l`` 估大小，超 _DB_PULL_MAX_BYTES 跳过。
+    防御：钉死只接受规范化后无 ``..`` 且以 .db/.plain.db 结尾的绝对路径。
+    pull 前用 ``ls -l`` 估大小，超 _DB_PULL_MAX_BYTES 跳过。
     serial 透传（多设备消歧）；None 不带 -s（向后兼容）。
     """
-    if not re.fullmatch(r"/[A-Za-z0-9_./\-]+\.db", device_path):
+    if (
+        not re.fullmatch(r"/[A-Za-z0-9_./\-]+\.db", device_path)
+        or ".." in device_path.split("/")
+        or posixpath.normpath(device_path) != device_path
+    ):
         logger.debug("[capture] 跳过形态可疑的 db 设备路径：%r", device_path)
         return None
     # 大小闸（best-effort）：ls -l 第 5 列为字节数；拿不到不阻断（仍尝试 pull）。
@@ -3484,15 +3583,19 @@ def _pull_plain_sqlite_databases(
         _adb_pull_db(f"{db_dir}/{fname}", dump_dir, serial)
 
 
-def _pull_exported_tmp_dir(dump_dir: Path, serial: str | None = None) -> None:
-    """兜底：把 SQLCipher 导出临时目录里所有 ``*.plain.db`` 拉回（事件漏记时的补网）。绝不抛。"""
-    out = _adb_capture(["shell", "ls", _EXPORTED_DB_TMP], serial)
+def _pull_exported_tmp_dir(
+    dump_dir: Path, serial: str | None = None, remote_tmp_dir: str | None = None
+) -> None:
+    """仅从当次隔离远端导出目录回拉匹配安全名的 ``*.plain.db``。绝不抛。"""
+    if not remote_tmp_dir or not _EXPORTED_DB_TMP_RE.fullmatch(remote_tmp_dir):
+        return
+    out = _adb_capture(["shell", "ls", remote_tmp_dir], serial)
     if not out:
         return
     for line in out.splitlines():
-        name = line.strip().rsplit("/", 1)[-1]
-        if name.endswith(".plain.db") and re.fullmatch(r"[A-Za-z0-9_.\-]+\.plain\.db", name):
-            _adb_pull_db(f"{_EXPORTED_DB_TMP}/{name}", dump_dir, serial)
+        name = line.strip()
+        if _is_safe_plain_db_name(name):
+            _adb_pull_db(f"{remote_tmp_dir}/{name}", dump_dir, serial)
 
 
 # ---------------------------------------------------------------------------

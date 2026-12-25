@@ -176,3 +176,90 @@ def test_failed_child_report_cannot_become_partial_success(tmp_path, monkeypatch
     archive, _ = fake_fetch(tmp_path, monkeypatch, web_state="failed", report_health="failed")
     receipt = fetch_intake.run(archive, tmp_path / "out")
     assert receipt["state"] == "failed" and receipt["stages"][3]["state"] == "failed"
+
+
+def test_duplicate_archive_member_is_rejected(tmp_path, monkeypatch):
+    payload = b"synthetic original package"
+    sha = hashlib.sha256(payload).hexdigest()
+    packages = [{
+        "kind": "package", "package_kind": "apk", "path": "attachments/original.apk",
+        "sha256": sha, "size": len(payload), "complete": True,
+        "validation": {"status": "passed", "reason_code": None},
+    }]
+    archive, commands = fake_fetch(tmp_path, monkeypatch, packages=packages)
+    with zipfile.ZipFile(archive, "a") as bundle:
+        bundle.writestr("attachments/original.apk", b"second duplicate copy")
+    receipt = fetch_intake.run(archive, tmp_path / "out")
+    pkg_stage = next(row for row in receipt["stages"] if row["id"] == "package-001")
+    assert pkg_stage["state"] == "failed"
+    assert "archive_member_duplicate" in pkg_stage["reason_codes"]
+    assert len(commands) == 1
+
+
+def test_cumulative_archive_extraction_budget_enforced(tmp_path, monkeypatch):
+    import shutil
+
+    blob = b"\x00" * 4096
+    sha = hashlib.sha256(blob).hexdigest()
+    packages = [
+        {"kind": "package", "package_kind": "apk", "path": "attachments/a.apk",
+         "sha256": sha, "size": len(blob), "complete": True, "validation": {"status": "passed"}},
+        {"kind": "package", "package_kind": "apk", "path": "attachments/b.apk",
+         "sha256": sha, "size": len(blob), "complete": True, "validation": {"status": "passed"}},
+    ]
+    archive = tmp_path / "budget.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("attachments/a.apk", blob)
+        bundle.writestr("attachments/b.apk", blob)
+    assert archive.stat().st_size < 1000
+    monkeypatch.setattr(fetch_intake, "_resolve_executable", lambda value: value)
+    monkeypatch.setattr(fetch_intake, "_default_fxapk", lambda: "synthetic-fxapk")
+    monkeypatch.setattr(fetch_intake, "MAX_ARCHIVE", 5000)
+
+    def execute(command, prefix, deadline):
+        out = Path(command[command.index("--out") + 1])
+        out.mkdir(parents=True)
+        if command[1] == "analyze-data":
+            shutil.copyfile(archive, out / "source.zip")
+            (out / "report").mkdir()
+            write_json(out / "report/input.json", {"analysis_status": "complete", "meta": {"online": False}})
+            write_json(out / "analysis.json", {
+                "schema_version": "fxfetch.analysis-handoff.v1",
+                "source_archive": {"sha256": fetch_intake.file_hash(archive, 5000), "integrity_verified": True},
+                "source_manifest": {"attachments": packages, "external_packages": []},
+                "analysis": {"state": "completed", "reason_code": None,
+                             "report": {"sha256": fetch_intake.file_hash(out / "report/input.json", 100000), "load_errors": []}},
+            })
+        else:
+            write_json(out / "original.json", {"schema_version": "1.2", "package_name": "synthetic",
+                       "meta": {"sample_sha256": sha, "online": False},
+                       "leads": [], "endpoints": [], "findings": [], "analyzer_status": [],
+                       "analysis_status": "complete"})
+            (out / "original.html").write_text("ok", encoding="utf-8")
+        return {"state": "ok", "reason_codes": [], "returncode": 0, "timed_out": False, "process_tree_complete": True}
+
+    monkeypatch.setattr(fetch_intake, "_process", execute)
+    receipt = fetch_intake.run(archive, tmp_path / "out")
+    second = next(row for row in receipt["stages"] if row["id"] == "package-002")
+    assert second["state"] == "failed"
+    assert "attachment_byte_budget" in second["reason_codes"]
+
+
+def test_run_sanitizes_lone_surrogates_in_returned_receipt(tmp_path, monkeypatch):
+    archive, _ = fake_fetch(tmp_path, monkeypatch, packages=[])
+    monkeypatch.setattr(
+        fetch_intake,
+        "decode_same_archive_configs",
+        lambda *a, **k: {
+            "state": "ok",
+            "reason_codes": ["tag\ud800clean"],
+            "items": [{"state": "ok", "note": "bad\ud800val"}],
+            "control_chains": [],
+        },
+    )
+    out_dir = tmp_path / "out_surr"
+    receipt = fetch_intake.run(archive, out_dir)
+    encoded = json.dumps(receipt, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    assert b"tagclean" in encoded
+    cfg_raw = (out_dir / "config-decode" / "results.json").read_bytes()
+    assert b"badval" in cfg_raw

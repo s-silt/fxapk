@@ -1071,3 +1071,22 @@ def test_xref_verify_caps_exact_hit_count(monkeypatch) -> None:
     check = dq._verify_xref_hits(b"apk", receipt)
     assert check.verified is False
     assert check.status == "parse_unavailable"
+
+
+def test_stable_snapshot_rejects_unsafe_links_and_oversize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_stable_snapshot 必须通过安全链接链检查、句柄 fstat 校验与大小上限控制。"""
+    import fxapk.core.dex_query as dq
+
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"hello")
+    assert dq._stable_snapshot(sample, 16) == b"hello"
+    with pytest.raises(DexQueryError) as over:
+        dq._stable_snapshot(sample, 4)
+    assert str(over.value) == "oversize"
+
+    monkeypatch.setattr(dq, "has_unsafe_link_in_chain", lambda _p: True)
+    with pytest.raises(DexQueryError) as rej:
+        dq._stable_snapshot(sample, 16)
+    assert str(rej.value) == "input_rejected"

@@ -151,3 +151,100 @@ def test_never_raises_on_garbage() -> None:
     for blob in (b"", b"go1.25.0", _INFO_START, _INFO_END + _INFO_START,
                  _INFO_START + b"\xff\xfe" * 100 + _INFO_END):
         parse_go_buildinfo(blob)  # 不抛即通过
+
+
+def test_multiline_and_spaced_quoted_ldflags_pem_fully_redacted() -> None:
+    """外层引号包裹的含空格/跨行 PEM 私钥须零字节残留并保留 decoded_sha256 指纹。"""
+    spaced_pem = "-----BEGIN RSA PRIVATE KEY----- AAAA BBBB CCCC== -----END RSA PRIVATE KEY-----"
+    spaced_pem_dq = "-----BEGIN EC PRIVATE KEY----- DDDD EEEE FFFF== -----END EC PRIVATE KEY-----"
+    cases = [
+        (f"build\t-ldflags=-X 'main.pem={spaced_pem}'\n", ("AAAA", "BBBB", "CCCC=="), spaced_pem),
+        (f'build\t-ldflags=-X="main.pem={spaced_pem_dq}"\n', ("DDDD", "EEEE", "FFFF=="), spaced_pem_dq),
+        (f"build\t-ldflags=-X 'main.pem={_FAKE_PEM}'\n", ("QUJDREVGR0h",), _FAKE_PEM),
+    ]
+    for modinfo, forbidden_tokens, raw_pem in cases:
+        info = parse_go_buildinfo(_make_blob(modinfo))
+        assert info is not None
+        assert info.ldflags_x
+        entry = info.ldflags_x[0]
+        assert entry["var"] == "main.pem"
+        assert entry["kind"] == "private_key_pem"
+        assert entry["decoded_sha256"] == hashlib.sha256(raw_pem.encode("utf-8")).hexdigest()
+        assert "value" not in entry
+        serialized = json.dumps(
+            {"build_settings": info.build_settings, "ldflags_x": info.ldflags_x},
+            ensure_ascii=False,
+        )
+        assert "PRIVATE KEY" not in serialized
+        assert "<redacted:pem-private-key:sha256=" in info.build_settings["-ldflags"]
+        for tok in forbidden_tokens:
+            assert tok not in serialized
+
+
+def test_build_settings_pem_block_guard_redacts_non_ldflags_and_truncated() -> None:
+    """任意 build_settings 字段及截断未闭合 PEM 块均被兜底替换，零私钥正文残留。"""
+    truncated_pem = "-----BEGIN PRIVATE KEY----- SECRETBODY12345"
+    modinfo = (
+        f"build\tCGO_CFLAGS={_FAKE_PEM}\n"
+        f"build\tEXTRA_FLAG={truncated_pem}\n"
+    )
+    info = parse_go_buildinfo(_make_blob(modinfo))
+    assert info is not None
+    assert "<redacted:pem-private-key:sha256=" in info.build_settings["CGO_CFLAGS"]
+    assert "QUJDREVGR0h" not in info.build_settings["CGO_CFLAGS"]
+    assert "PRIVATE KEY" not in info.build_settings["CGO_CFLAGS"]
+    assert "<redacted:pem-private-key:sha256=" in info.build_settings["EXTRA_FLAG"]
+    assert "SECRETBODY12345" not in info.build_settings["EXTRA_FLAG"]
+
+
+def test_header_only_and_full_pem_coexist_and_crlf_digest_preserved() -> None:
+    """首个 -X 仅含 PEM 头时不得破坏后续完整私钥头；CRLF 私钥摘要须与原始字节一致。"""
+    crlf_pem = _FAKE_PEM.replace("\n", "\r\n")
+    modinfo = (
+        "build\t-ldflags=-X 'main.hdr=-----BEGIN RSA PRIVATE KEY-----' "
+        f"EXTRA={crlf_pem}\r\n"
+    )
+    info = parse_go_buildinfo(_make_blob(modinfo))
+    assert info is not None
+    ldflags = info.build_settings["-ldflags"]
+    assert "QUJDREVGR0h" not in ldflags
+    assert "PRIVATE KEY" not in ldflags
+    assert ldflags.count("<redacted:pem-private-key:sha256=") == 2
+
+    crlf_mod = f"build\t-ldflags=-X 'main.crlf={crlf_pem}'\r\n"
+    crlf_info = parse_go_buildinfo(_make_blob(crlf_mod))
+    assert crlf_info is not None and crlf_info.ldflags_x
+    expected_sha = hashlib.sha256(crlf_pem.encode("utf-8")).hexdigest()
+    assert crlf_info.ldflags_x[0]["decoded_sha256"] == expected_sha
+    assert crlf_info.ldflags_x[0]["sha256"] == expected_sha
+    assert "QUJDREVGR0h" not in crlf_info.build_settings["-ldflags"]
+
+    unquoted_pem = "-----BEGIN RSA PRIVATE KEY----- AAAA BBBB -----END RSA PRIVATE KEY-----"
+    unquoted_mod = f"build\t-ldflags=-X main.secret={unquoted_pem}\n"
+    unquoted_info = parse_go_buildinfo(_make_blob(unquoted_mod))
+    assert unquoted_info is not None and unquoted_info.ldflags_x
+    assert unquoted_info.ldflags_x[0]["kind"] == "private_key_pem"
+    assert (
+        unquoted_info.ldflags_x[0]["decoded_sha256"]
+        == hashlib.sha256(unquoted_pem.encode("utf-8")).hexdigest()
+    )
+    unquoted_out = json.dumps(
+        {"build_settings": unquoted_info.build_settings, "ldflags_x": unquoted_info.ldflags_x},
+        ensure_ascii=False,
+    )
+    assert "AAAA" not in unquoted_out and "BBBB" not in unquoted_out and "PRIVATE KEY" not in unquoted_out
+    assert "<redacted:pem-private-key:sha256=" in unquoted_info.build_settings["-ldflags"]
+
+    # 敏感 -X 值内 PEM 前缀/后缀须随整值一并抹除；完整 PEM 后紧跟截断 PEM 亦须独立脱敏。
+    mixed_mod = (
+        f"build\t-ldflags=-X 'main.secret=PREFIXPASS {unquoted_pem} SUFFIXPASS'\n"
+        f"build\tBOTH={unquoted_pem} -----BEGIN PRIVATE KEY----- TAILSECRET999\n"
+    )
+    mixed_info = parse_go_buildinfo(_make_blob(mixed_mod))
+    assert mixed_info is not None
+    mixed_ldflags = mixed_info.build_settings["-ldflags"]
+    assert "PREFIXPASS" not in mixed_ldflags and "SUFFIXPASS" not in mixed_ldflags
+    assert "PRIVATE KEY" not in mixed_ldflags and "AAAA" not in mixed_ldflags
+    both_val = mixed_info.build_settings["BOTH"]
+    assert "TAILSECRET999" not in both_val and "PRIVATE KEY" not in both_val
+    assert both_val.count("<redacted:pem-private-key:sha256=") == 2

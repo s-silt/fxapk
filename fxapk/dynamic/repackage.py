@@ -32,10 +32,12 @@ import logging
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
 import zipfile
+import zlib
 from pathlib import Path
 
 from fxapk.core.logsetup import log_evidence
@@ -66,6 +68,9 @@ _SPAWN_GRACE = 2.0
 _STDOUT_TAIL = 2000
 # dex 文件 magic 前缀（dex\n + 版本）。
 _DEX_MAGIC = b"dex\n"
+# 重打包流式拷贝分块大小与整包累计解压/写入字节预算（防聚合 zip 炸弹与伪造 file_size）。
+_COPY_CHUNK_BYTES = 64 * 1024
+_MAX_REPACK_TOTAL_BYTES = 1024 * 1024 * 1024
 # 去壳 debug keystore 缓存位置（仓库外，复用一次生成）。
 _KEYSTORE_PATH = Path.home() / ".apkscan" / "repack-debug.keystore"
 _KS_PASS = "android"
@@ -294,38 +299,175 @@ def _map_dump_to_classes(dump_dex: list[Path]) -> dict[Path, str] | None:
 
 
 def _replace_dex_in_zip(base_apk: Path, mapping: dict[Path, str], out_apk: Path) -> None:
-    """用映射后的脱壳 DEX 覆盖原 APK 的 classes*.dex，删旧签名 META-INF/*，其余原样保留。
+    """用映射后的脱壳 DEX 覆盖原 APK 的 classes*.dex，删旧签名 META-INF/*，其余流式有界保留。
 
-    新签名由后续 apksigner 重签生成。异常上抛由调用方转 error。
+    新签名由后续 apksigner 重签生成。异常上抛前清理残留 ``out_apk``，由调用方转 error。
     """
     from fxapk.core.apk import _MAX_DECOMPRESSED_FILE_BYTES  # 复用同口径 zip 炸弹解压上限
 
+    max_entry = _MAX_DECOMPRESSED_FILE_BYTES
+    max_total = _MAX_REPACK_TOTAL_BYTES
     new_names = set(mapping.values())
-    with zipfile.ZipFile(base_apk, "r") as zin, zipfile.ZipFile(
-        out_apk, "w", zipfile.ZIP_DEFLATED
-    ) as zout:
-        for item in zin.infolist():
-            name = item.filename
-            # 跳过：要替换的 classes*.dex、所有 classes*.dex（避免残留多余旧 dex）、旧签名。
-            low = name.lower()
-            if low in new_names or (low.startswith("classes") and low.endswith(".dex")):
-                continue
-            if name.startswith("META-INF/") and (
-                low.endswith(".sf") or low.endswith(".rsa") or low.endswith(".dsa")
-                or low.endswith(".ec") or low == "meta-inf/manifest.mf"
-            ):
-                continue
-            # zip 炸弹前置拦截：某条目声明解压体积超上限 → 中止重打包（zin.read 会全量解压致 OOM；
-            # 且 partial repack 本就无效，宁停不炸）。与 read_file 同口径信任声明大小（Level 1）。
-            if item.file_size > _MAX_DECOMPRESSED_FILE_BYTES:
-                raise ValueError(
-                    f"重打包中止：原 APK 条目 {name} 声明解压 {item.file_size} 字节超 "
-                    f"{_MAX_DECOMPRESSED_FILE_BYTES} 上限（疑 zip 炸弹）"
-                )
-            zout.writestr(item, zin.read(name))
-        # 写入新 DEX。
-        for src, arc in mapping.items():
-            zout.writestr(arc, src.read_bytes())
+    total_bytes = 0
+
+    def _copy_plain(src_stream: object, dst_stream: object, label: str) -> None:
+        nonlocal total_bytes
+        read_fn = getattr(src_stream, "read")
+        write_fn = getattr(dst_stream, "write")
+        entry_bytes = 0
+        while True:
+            remaining_entry = max_entry + 1 - entry_bytes
+            remaining_total = max_total + 1 - total_bytes
+            chunk = read_fn(min(_COPY_CHUNK_BYTES, max(1, remaining_entry), max(1, remaining_total)))
+            if not chunk:
+                break
+            entry_bytes += len(chunk)
+            total_bytes += len(chunk)
+            if entry_bytes > max_entry:
+                raise ValueError(f"重打包中止：条目 {label} 实际解压超 {max_entry} 字节上限")
+            if total_bytes > max_total:
+                raise ValueError(f"重打包中止：归档累计写入超 {max_total} 字节预算")
+            write_fn(chunk)
+
+    def _copy_zip_entry(raw_fh: object, item: zipfile.ZipInfo, dst_stream: object) -> None:
+        nonlocal total_bytes
+        name = item.filename
+        if item.flag_bits & 0x01:
+            raise ValueError(f"重打包中止：不支持加密条目 {name}")
+        if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise ValueError(f"重打包中止：条目 {name} 压缩方法不受支持（{item.compress_type}）")
+        comp_left = item.compress_size
+        if comp_left < 0:
+            raise ValueError(f"重打包中止：条目 {name} 压缩长度非法")
+        seek_fn = getattr(raw_fh, "seek")
+        read_fn = getattr(raw_fh, "read")
+        write_fn = getattr(dst_stream, "write")
+        if item.header_offset < 0:
+            raise ValueError(f"重打包中止：条目 {name} 本地文件头偏移非法")
+        seek_fn(item.header_offset)
+        lh = read_fn(30)
+        if len(lh) != 30 or lh[:4] != b"PK\x03\x04":
+            raise ValueError(f"重打包中止：条目 {name} 本地文件头损坏")
+        lf_flags, lf_method = struct.unpack_from("<HH", lh, 6)
+        if (lf_flags & 0x01) or (lf_flags & 0x01) != (item.flag_bits & 0x01):
+            raise ValueError(f"重打包中止：条目 {name} 本地文件头加密标志异常")
+        if lf_method != item.compress_type:
+            raise ValueError(
+                f"重打包中止：条目 {name} 本地文件头压缩方法（{lf_method}）与中央目录（{item.compress_type}）不一致"
+            )
+        fn_len, extra_len = struct.unpack_from("<HH", lh, 26)
+        seek_fn(item.header_offset + 30 + fn_len + extra_len)
+
+        entry_bytes = 0
+        crc = 0
+
+        def _emit(data: bytes) -> None:
+            nonlocal entry_bytes, total_bytes, crc
+            entry_bytes += len(data)
+            total_bytes += len(data)
+            if entry_bytes > max_entry:
+                raise ValueError(f"重打包中止：条目 {name} 实际解压超 {max_entry} 字节上限")
+            if total_bytes > max_total:
+                raise ValueError(f"重打包中止：归档累计写入超 {max_total} 字节预算")
+            crc = zlib.crc32(data, crc)
+            write_fn(data)
+
+        if item.compress_type == zipfile.ZIP_STORED:
+            if comp_left > max_entry or total_bytes + comp_left > max_total:
+                raise ValueError(f"重打包中止：条目 {name} 实际长度超上限")
+            while comp_left > 0:
+                chunk = read_fn(min(_COPY_CHUNK_BYTES, comp_left))
+                if not chunk:
+                    raise ValueError(f"重打包中止：条目 {name} 数据流截断")
+                comp_left -= len(chunk)
+                _emit(chunk)
+        else:
+            decomp = zlib.decompressobj(-15)
+            try:
+                while not decomp.eof:
+                    if decomp.unconsumed_tail:
+                        buf = decomp.unconsumed_tail
+                    elif comp_left > 0:
+                        buf = read_fn(min(_COPY_CHUNK_BYTES, comp_left))
+                        if not buf:
+                            raise ValueError(f"重打包中止：条目 {name} 压缩流截断")
+                        comp_left -= len(buf)
+                    else:
+                        buf = b""
+                    limit_now = min(
+                        _COPY_CHUNK_BYTES,
+                        max_entry + 1 - entry_bytes,
+                        max_total + 1 - total_bytes,
+                    )
+                    out = decomp.decompress(buf, max(1, limit_now))
+                    if out:
+                        _emit(out)
+                    elif not buf and not decomp.eof:
+                        break
+                if not decomp.eof:
+                    raise ValueError(f"重打包中止：条目 {name} 压缩流未正常结束")
+                tail_out = decomp.flush()
+                if tail_out:
+                    _emit(tail_out)
+            except zlib.error as exc:
+                raise ValueError(f"重打包中止：条目 {name} DEFLATE 解压失败") from exc
+
+        if entry_bytes != item.file_size:
+            raise ValueError(
+                f"重打包中止：条目 {name} 实际解压 {entry_bytes} 字节与声明 {item.file_size} 不一致"
+            )
+        if (crc & 0xFFFFFFFF) != (item.CRC & 0xFFFFFFFF):
+            raise ValueError(f"重打包中止：条目 {name} CRC-32 校验失败")
+
+    try:
+        with base_apk.open("rb") as raw_fh, zipfile.ZipFile(
+            base_apk, "r"
+        ) as zin, zipfile.ZipFile(out_apk, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                name = item.filename
+                # 跳过：要替换的 classes*.dex、所有 classes*.dex（避免残留多余旧 dex）、旧签名。
+                low = name.lower()
+                if low in new_names or (low.startswith("classes") and low.endswith(".dex")):
+                    continue
+                if name.startswith("META-INF/") and (
+                    low.endswith(".sf") or low.endswith(".rsa") or low.endswith(".dsa")
+                    or low.endswith(".ec") or low == "meta-inf/manifest.mf"
+                ):
+                    continue
+                if item.file_size > max_entry:
+                    raise ValueError(
+                        f"重打包中止：原 APK 条目 {name} 声明解压 {item.file_size} 字节超 "
+                        f"{max_entry} 上限（疑 zip 炸弹）"
+                    )
+                if total_bytes + item.file_size > max_total:
+                    raise ValueError(
+                        f"重打包中止：原 APK 条目 {name} 声明累计超 {max_total} 字节预算"
+                    )
+                dst_info = zipfile.ZipInfo(filename=name, date_time=item.date_time)
+                dst_info.compress_type = item.compress_type
+                dst_info.external_attr = item.external_attr
+                dst_info.create_system = item.create_system
+                dst_info.comment = item.comment
+                if item.flag_bits & 0x01:
+                    raise ValueError(f"重打包中止：不支持加密条目 {name}")
+                if item.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ValueError(
+                        f"重打包中止：条目 {name} 压缩方法不受支持（{item.compress_type}）"
+                    )
+                with zout.open(dst_info, "w") as dst_stream:
+                    _copy_zip_entry(raw_fh, item, dst_stream)
+            # 写入新 DEX（同样受单条目与整包累计预算约束）。
+            for src, arc in mapping.items():
+                src_size = src.stat().st_size
+                if src_size > max_entry:
+                    raise ValueError(f"重打包中止：新 DEX {arc} 大小超 {max_entry} 字节上限")
+                if total_bytes + src_size > max_total:
+                    raise ValueError(f"重打包中止：新 DEX {arc} 累计超 {max_total} 字节预算")
+                with src.open("rb") as src_stream, zout.open(arc, "w") as dst_stream:
+                    _copy_plain(src_stream, dst_stream, arc)
+    except BaseException:
+        out_apk.unlink(missing_ok=True)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -546,11 +688,17 @@ def _adb(sub: list[str], serial: str | None) -> str:
 
 
 def _process_alive(package: str, serial: str | None) -> bool:
-    """设备上目标进程是否存活（pidof 优先，回退 ps 匹配包名）。"""
+    """设备上目标进程是否存活（pidof 优先，回退 ps -A 精确匹配末列进程名）。"""
+    if not package:
+        return False
     pid = _adb(["shell", "pidof", package], serial).strip()
-    if pid:
+    if pid and all(tok.isdigit() for tok in pid.split()):
         return True
-    return package in _adb(["shell", "ps", "-A"], serial)
+    for line in _adb(["shell", "ps", "-A"], serial).splitlines():
+        parts = line.split()
+        if parts and parts[-1] == package:
+            return True
+    return False
 
 
 def _logcat_has_fatal(package: str, serial: str | None) -> bool:

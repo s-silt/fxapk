@@ -124,23 +124,29 @@ def review(data: bytes, options: dict) -> dict:
                 codes.append("jadx_timeout")
             if not run.ownership_complete or not run.termination_complete or run.forced_tree_kill:
                 codes.append("jadx_process_tree_incomplete")
-            source_rows, total = [], 0
+            source_rows, total, total_replacements = [], 0, 0
             # Generated names are not used as exact DEX descriptor proof.
             for path in sorted((folder / "jadx").rglob("*.java")):
                 total += path.stat().st_size
                 if len(source_rows) >= 10000 or total > 32 * 1024**2:
                     codes.append("jadx_output_budget")
                     break
-                text = path.read_text(encoding="utf-8", errors="strict")
+                raw_java = path.read_bytes()
+                text = raw_java.decode("utf-8", errors="replace")
+                replacements = max(0, text.count("\ufffd") - raw_java.count(b"\xef\xbf\xbd"))
+                total_replacements += replacements
                 bad = bool(re.search(r"JADX (?:ERROR|WARN)|Method not decompiled|throw new UnsupportedOperationException", text))
-                source_rows.append({"path": str(path.relative_to(folder)), "sha256": sha256(path.read_bytes()),
-                                    "decompilation_gap": bad})
+                source_rows.append({"path": str(path.relative_to(folder)), "sha256": sha256(raw_java),
+                                    "decompilation_gap": bad, "utf8_replacements": replacements})
                 if bad:
                     codes.append("jadx_decompilation_gap")
+                if replacements > 0:
+                    codes.append("jadx_utf8_replaced")
             if not source_rows:
                 codes.append("jadx_no_sources")
             jadx = {"state": "partial" if codes else "ok", "reason_codes": sorted(set(codes)),
                     "source_files": source_rows, "returncode": run.returncode,
+                    "utf8_replacement_count": total_replacements,
                     "descriptor_coverage_source": "dex_parser", "semantic_equivalence": "not_proven"}
         reasons.update(jadx["reason_codes"])
     else:

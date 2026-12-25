@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -104,17 +105,28 @@ def test_import_rejects_unexecuted_forged_receipt(tmp_path: Path) -> None:
 def test_snapshot_rejects_a_changed_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "sample.bin"
     path.write_bytes(b"abc")
-    real_stat = Path.stat
+    target_stat = path.stat()
+    target_id = (target_stat.st_dev, target_stat.st_ino)
+    real_fstat = os.fstat
     calls = {"n": 0}
 
-    def stat(self: Path, *args: object, **kwargs: object) -> object:
-        calls["n"] += 1
-        result = real_stat(self, *args, **kwargs)
-        if self == path and calls["n"] >= 2:
-            return type("Changed", (), {"st_size": result.st_size + 1})()
+    class _ChangedStat:
+        def __init__(self, inner: os.stat_result) -> None:
+            self._inner = inner
+            self.st_size = inner.st_size + 1
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._inner, name)
+
+    def fstat(fd: int) -> object:
+        result = real_fstat(fd)
+        if (result.st_dev, result.st_ino) == target_id:
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                return _ChangedStat(result)
         return result
 
-    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr(os, "fstat", fstat)
     with pytest.raises(DexQueryError) as caught:
         _stable_snapshot(path, 100)
     assert caught.value.reason == "input_rejected"

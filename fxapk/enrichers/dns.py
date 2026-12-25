@@ -32,6 +32,7 @@ import threading
 import time
 from typing import Any
 
+from fxapk.config.fetch import _ip_is_blocked
 from fxapk.core.redact import redact_url, safe_exception_diagnostic
 from fxapk.core.enrichment import safe_error_type
 from fxapk.core.models import Endpoint, EnrichmentResult
@@ -81,11 +82,11 @@ _CACHED_AT_KEY = "_cached_at"
 
 
 def _classify_a_records(payload: dict) -> tuple[list[str], list[dict[str, str]]]:
-    """抽取并校验 A 记录，把代理 Fake-IP/基准测试地址隔离。
+    """抽取并校验 A 记录，将代理 Fake-IP 与非公网/受限地址隔离至 rejected_answers。
 
-    ``198.18.0.0/15`` 是 RFC 2544 基准测试网段，也被多种透明代理用作 Fake-IP 池；它不能
-    作为公网基础设施候选进入托管归属。其它私网/保留地址仍保留原值，由更上层按场景判断（例如
-    sinkhole/内网配置本身可能是证据），本层只处理已确认会伪造公网归属的这一段。
+    ``198.18.0.0/15``（RFC 2544 基准网段 / 透明代理 Fake-IP 池）记为 ``benchmark_or_proxy_fake_ip``；
+    其余经 ``_ip_is_blocked`` 判定的私网、回环、链路本地（含云元数据 ``169.254.169.254``）、
+    CGNAT 及保留地址记为 ``non_public_or_blocked_ip``，均不进入托管批量查询。
     """
     ips: list[str] = []
     rejected: list[dict[str, str]] = []
@@ -105,6 +106,9 @@ def _classify_a_records(payload: dict) -> tuple[list[str], list[dict[str, str]]]
             value = str(addr)
             if addr.version == 4 and addr in _BENCHMARK_NET:
                 rejected.append({"value": value, "reason": "benchmark_or_proxy_fake_ip"})
+                continue
+            if _ip_is_blocked(addr):
+                rejected.append({"value": value, "reason": "non_public_or_blocked_ip"})
                 continue
             if value not in ips:
                 ips.append(value)
@@ -313,8 +317,10 @@ class DnsEnricher(BaseEnricher):
         #   完整 URL（含 key）与响应片段，而 error 会进 report.json 与 enricher_status。
         doh_exc: str | None = None
         socket_exc: str | None = None
+        doh_responded = False
         try:
             ips, cnames, rejected_answers, resolution = _resolve_doh(domain)
+            doh_responded = True
         except Exception as exc:  # noqa: BLE001 — 富化失败不得炸主流程
             doh_exc = safe_error_type(exc)
             logger.debug(
@@ -324,7 +330,8 @@ class DnsEnricher(BaseEnricher):
                 doh_exc,
             )
 
-        if not ips:
+        # DoH 已返回 HTTP 200（即使 Answer 为空或全为被拒止地址）时禁止回退系统明文 UDP/53。
+        if not ips and not doh_responded:
             try:
                 socket_ips, socket_cnames, socket_rejected, socket_resolution = _resolve_socket(domain)
                 ips = socket_ips

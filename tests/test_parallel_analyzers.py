@@ -1300,3 +1300,32 @@ def test_memory_cap_input_equals_full_pickle_size_on_both_fallback_branches(
     expected = "SnapshotContext" if workers > 1 else "FakeContext"
     assert [row[1].meta["ctx_type"] for row in rows] == [expected] * 3
     assert pool_calls == ([workers] if workers > 1 else [])
+
+
+def test_worker_init_installs_logsetup_redacting_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_worker_init 必须调用 logsetup.setup_logging，而非裸 logging.basicConfig。"""
+    import logging
+
+    from fxapk.core.logsetup import EvidenceOnlyFilter, LocatingFormatter
+
+    root = logging.getLogger()
+    orig_handlers = list(root.handlers)
+    orig_level = root.level
+    monkeypatch.setattr(parallel, "discover_analyzers", lambda: [])
+    try:
+        for h in list(root.handlers):
+            root.removeHandler(h)
+        parallel._worker_init(object())
+        assert root.level == logging.INFO
+        assert any(
+            getattr(h, "_fxapk_locating_handler", False)
+            and isinstance(h.formatter, LocatingFormatter)
+            and any(isinstance(f, EvidenceOnlyFilter) for f in h.filters)
+            for h in root.handlers
+        )
+    finally:
+        for h in list(root.handlers):
+            root.removeHandler(h)
+        for h in orig_handlers:
+            root.addHandler(h)
+        root.setLevel(orig_level)

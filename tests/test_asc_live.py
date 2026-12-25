@@ -186,3 +186,46 @@ def test_live_installed_provider_matches_independent_manifest() -> None:
     assert caps["reason"] is None
     assert caps["provider_version"] == dq.PINNED_VERSION
     assert caps["provider_revision"] == _ASC_RELEASES[version]["revision"]
+
+
+def test_asc_worker_accepts_dex_040_and_enforces_regular_file_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """fxapk_asc/worker.py 必须接受 dex\\n040\\x00 魔数并对成员/请求执行常规文件与大小上限检查。"""
+    import importlib.util
+
+    worker_path = Path(__file__).parents[1] / "plugins/fxapk-asc/src/fxapk_asc/worker.py"
+    spec = importlib.util.spec_from_file_location("fxapk_asc_worker_unit", worker_path)
+    assert spec is not None and spec.loader is not None
+    worker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker)
+
+    assert b"040" in worker._SUPPORTED_MAGIC
+    assert worker._query_member(b"dex\n041\x00" + b"\x00" * 16, [], 10)["reason"] == "dex_unsupported"
+
+    imported: list[str] = []
+
+    class _FakeDex:
+        def __init__(self, _data: bytes) -> None:
+            raise RuntimeError("sentinel-reached")
+
+    class _FakeMod:
+        DEX = _FakeDex
+        FindRefManager = object
+
+    def _fake_import(name: str):  # noqa: ANN202
+        imported.append(name)
+        return _FakeMod
+
+    monkeypatch.setattr(worker.importlib, "import_module", _fake_import)
+    res_040 = worker._query_member(b"dex\n040\x00" + b"\x00" * 16, [], 10)
+    assert res_040["reason"] == "input_rejected"
+    assert "droidasc.asc_core.utils.tinydex" in imported
+
+    regular = tmp_path / "m.dex"
+    regular.write_bytes(b"dex\n040\x00")
+    assert worker._read_regular_file(regular, 16) == b"dex\n040\x00"
+    with pytest.raises(ValueError, match="input_rejected"):
+        worker._read_regular_file(regular, 4)
+    with pytest.raises(ValueError, match="input_rejected"):
+        worker._read_regular_file(tmp_path, 1024)

@@ -29,7 +29,9 @@ import threading
 import time
 from typing import Any
 
+from fxapk.core.enrichment import safe_error_type
 from fxapk.core.models import Endpoint, EnrichmentResult
+from fxapk.core.redact import safe_exception_diagnostic
 from fxapk.core.registry import BaseEnricher
 from fxapk.enrichers import _cache, _http
 from fxapk.enrichers.whois import query_whois
@@ -306,15 +308,15 @@ class RdapEnricher(BaseEnricher):
                 return EnrichmentResult(provider=self.name, ok=True, data=data)
             logger.debug("RDAP 返回无有效字段，回退 whois：%s", domain)
         except Exception as exc:  # noqa: BLE001 — 富化失败不得炸主流程
-            rdap_err = f"{type(exc).__name__}: {exc}"
-            logger.debug("RDAP 查询失败，回退 whois：%s（%s）", domain, exc)
+            rdap_err = safe_error_type(exc)
+            logger.debug("RDAP 查询失败，回退 whois：%s（%s）", domain, safe_exception_diagnostic(exc))
 
         # 3) whois 兜底。
         try:
             data = self._query_whois_fallback(domain)
         except Exception as exc:  # noqa: BLE001 — 富化失败不得炸主流程
-            logger.debug("RDAP 的 whois 兜底也失败：%s（%s）", domain, exc)
-            err = f"RDAP+whois 均失败: {rdap_err or 'RDAP 无结果'}; whois: {type(exc).__name__}: {exc}"
+            logger.debug("RDAP 的 whois 兜底也失败：%s（%s）", domain, safe_exception_diagnostic(exc))
+            err = f"RDAP+whois 均失败: {rdap_err or 'RDAP 无结果'}; whois: {safe_error_type(exc)}"
             return EnrichmentResult(provider=self.name, ok=False, error=err)
 
         # 4) 兜底成功但全空 → 视为查无记录（不缓存，便于重试），区分"没查到"与"查到了"。
