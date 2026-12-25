@@ -2102,8 +2102,52 @@ _PASSIVE_DNS_SOURCES = ("virustotal", "otx")
 _PASSIVE_DNS_NOTE_MAX = 8
 
 
+_NONPUBLIC_LOCAL_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _is_excluded_passive_dns_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if any(addr in net for net in _NONPUBLIC_LOCAL_NETS):
+        return True
+    from fxapk.network.fingerprints import is_known_intercept_ip
+
+    return is_known_intercept_ip(str(addr))
+
+
+def _format_epoch_utc(epoch: int) -> str:
+    from datetime import UTC, datetime
+
+    dt = datetime.fromtimestamp(epoch, tz=UTC)
+    return dt.strftime("%Y-%m-%d") if epoch % 86400 == 0 else dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _format_obs_window(first: object, last: object) -> str:
+    fs = _format_epoch_utc(first) if type(first) is int else (str(first) if first else "")
+    ls = _format_epoch_utc(last) if type(last) is int else (str(last) if last else "")
+    if fs and ls and fs != ls:
+        return f"{fs}→{ls}"
+    return f"至 {ls}" if ls else (f"自 {fs}" if fs else "时间未知")
+
+
 def _passive_dns_records(enrichment: dict) -> list[dict]:
     """汇总各源的被动 DNS 记录，按对端值去重（多源命中同一值时合并来源）。"""
+    from fxapk.core.closure.historical import to_epoch_seconds
+
     merged: dict[str, dict] = {}
     for source in _PASSIVE_DNS_SOURCES:
         block = provider_payload_if_hit(enrichment, source)
@@ -2118,11 +2162,23 @@ def _passive_dns_records(enrichment: dict) -> list[dict]:
                 merged[value] = {**record, "sources": [source]}
             elif source not in existing["sources"]:
                 existing["sources"].append(source)
-                # 时间窗取更全的那份：先到的源可能只给了一半。
-                for key in ("first_seen", "last_seen", "record_type"):
-                    if not existing.get(key) and record.get(key):
-                        existing[key] = record[key]
+                if not existing.get("record_type") and record.get("record_type"):
+                    existing["record_type"] = record["record_type"]
+                for key in ("first_seen", "last_seen"):
+                    if existing.get(key) or not record.get(key):
+                        continue
+                    cand_first = record["first_seen"] if key == "first_seen" else existing.get("first_seen")
+                    cand_last = record["last_seen"] if key == "last_seen" else existing.get("last_seen")
+                    ef, el = to_epoch_seconds(cand_first), to_epoch_seconds(cand_last)
+                    if ef is not None and el is not None and ef > el:
+                        continue
+                    existing[key] = record[key]
     return list(merged.values())
+
+
+def _obs_int_field(obs: Mapping[str, Any], key: str) -> int:
+    raw = obs.get(key)
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) else -1
 
 
 def _passive_dns_note(enrichment: dict) -> str:
@@ -2132,7 +2188,78 @@ def _passive_dns_note(enrichment: dict) -> str:
       涉案域名换 IP 很快，取证时点解析到的往往已经不是案发时点那台机器——可能是换过的机器，
       也可能是被拦截后指向的拦截页。只写当前解析，等于把发函落点押在一个未必相关的地址上。
     """
-    records = _passive_dns_records(enrichment)
+    from fxapk.core.closure.historical import predates_registration, to_epoch_seconds
+
+    historical = enrichment.get("historical_resolution_targets")
+    if isinstance(historical, Mapping) and isinstance(historical.get("targets"), list):
+        raw_summary = historical.get("summary")
+        summary: Mapping[str, Any] = raw_summary if isinstance(raw_summary, Mapping) else {}
+        targets = [t for t in historical["targets"] if isinstance(t, Mapping) and str(t.get("value") or "").strip()]
+        if summary.get("incident_at") is not None:
+            parts: list[str] = []
+            for target in targets:
+                if target.get("scope") != "case_evidence":
+                    continue
+                ip = str(target["value"]).strip()
+                covering = [
+                    obs for obs in (target.get("observations") or [])
+                    if isinstance(obs, Mapping)
+                    and isinstance(obs.get("evidence"), Mapping)
+                    and isinstance(obs["evidence"].get("provenance"), Mapping)
+                    and obs["evidence"]["provenance"].get("window_covers_incident") is True
+                ]
+                if covering:
+                    best = max(covering, key=lambda o: _obs_int_field(o, "last_seen"))
+                    parts.append(f"{ip}({_format_obs_window(best.get('first_seen'), best.get('last_seen'))})")
+                else:
+                    parts.append(ip)
+            shown = parts[:_PASSIVE_DNS_NOTE_MAX]
+            more = f"，另有 {len(parts) - len(shown)} 条见报告明细" if len(parts) > len(shown) else ""
+            body = f"{'、'.join(shown)}{more}" if shown else "无可核实区间"
+            return f"历史解析（被动 DNS，覆盖观测时点）：{body}"
+        if targets:
+            ordered_targets: list[tuple[int, str, str, set[str]]] = []
+            for target in targets:
+                ip = str(target["value"]).strip()
+                obs_list = [o for o in (target.get("observations") or []) if isinstance(o, Mapping)]
+                provs = {str(o["provider"]) for o in obs_list if o.get("provider")}
+                if obs_list:
+                    best = max(
+                        obs_list,
+                        key=lambda o: (
+                            1 if (_obs_int_field(o, "first_seen") >= 0 and _obs_int_field(o, "last_seen") >= 0) else 0,
+                            _obs_int_field(o, "last_seen"),
+                        ),
+                    )
+                    sort_ts = _obs_int_field(best, "last_seen")
+                    win = _format_obs_window(best.get("first_seen"), best.get("last_seen"))
+                else:
+                    sort_ts, win = -1, "时间未知"
+                ordered_targets.append((sort_ts, ip, win, provs))
+            ordered_targets.sort(key=lambda item: (item[0], item[1]), reverse=True)
+            shown_t = ordered_targets[:_PASSIVE_DNS_NOTE_MAX]
+            parts_t = [f"{ip}({win})" for _ts, ip, win, _p in shown_t]
+            more_t = f"，另有 {len(ordered_targets) - len(shown_t)} 条见报告明细" if len(ordered_targets) > len(shown_t) else ""
+            sources_t = sorted({p for _ts, _ip, _win, ps in ordered_targets for p in ps})
+            src_label = f"，来源 {'/'.join(sources_t)}" if sources_t else ""
+            return (
+                f"历史解析（被动 DNS{src_label}）：{'、'.join(parts_t)}{more_t}"
+                "——取证时点的解析未必是案发时点的落点，发函前请按案发日核对时间窗"
+            )
+        if summary.get("excluded_pre_registration") or summary.get("excluded_intercept"):
+            return ""
+
+    created = to_epoch_seconds(provider_payload_if_hit(enrichment, "rdap").get("created"))
+    records: list[dict] = []
+    for rec in _passive_dns_records(enrichment):
+        if rec.get("is_intercept_page") is True:
+            continue
+        if rec.get("kind") == "ip" and _is_excluded_passive_dns_ip(str(rec.get("value") or "")):
+            continue
+        last_ep = to_epoch_seconds(rec.get("last_seen_utc") or rec.get("last_seen"))
+        if predates_registration(last_ep, created):
+            continue
+        records.append(rec)
     if not records:
         return ""
 

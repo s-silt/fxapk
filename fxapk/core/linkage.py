@@ -2085,9 +2085,14 @@ def _score_pair(
 
     signs = _intersection(left.sign_sha256, right.sign_sha256)
     platform_matches: dict[str, list[tuple[str, str]]] = {}
-    shared_native_bytes = (
-        set(left.native_sha256).union(dict(left.weak_native)) & set(right.native_sha256).union(dict(right.weak_native))
-    )
+    def _native_source_digests(sample: SampleFeatures) -> set[str]:
+        return (
+            set(sample.native_sha256)
+            | set(dict(sample.weak_native))
+            | {src for _kind, _val, src in sample.platform_sources}
+        )
+
+    shared_native_bytes = _native_source_digests(left) & _native_source_digests(right)
     source_echo: list[tuple[str, str]] = []
     for kind, value in sorted(set(left.platform_anchors).intersection(right.platform_anchors)):
         sources = {src for k, v, src in (*left.platform_sources, *right.platform_sources) if (k, v) == (kind, value)}

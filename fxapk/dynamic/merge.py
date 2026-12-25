@@ -1017,7 +1017,7 @@ def _merge_websocket_frames(report: Report, frames: list[dict[str, Any]]) -> dic
                 confidence=Confidence.MEDIUM,
                 advice="建议调证",
                 source_refs=[scoped_evidence(source=_RUNTIME_SOURCE, location=str(ev.get("url", "")) or "runtime",
-                                             snippet=f"{key}={value}", runtime_event=ev)],
+                                             snippet=f"{key}=[REDACTED]", runtime_event=ev)],
                 notes=f"服务端经长连接下发的字段 {key}；按键名识别，账户类型与真伪需人工核实。",
             ))
             accounts += 1

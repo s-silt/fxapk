@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 import ipaddress
 import re
@@ -185,6 +186,25 @@ def _named_edge(enrichment: Mapping[str, Any]) -> bool:
     return any(edge.get("tier") != "clustered" and is_edge_layer(edge) for edge in _edge_layers(enrichment))
 
 
+def _domain_level_edge_ips(endpoint: Endpoint) -> set[str]:
+    attr = endpoint.enrichment.get("attribution")
+    domain_edge = attr.get("domain_edge_provider") if isinstance(attr, Mapping) else None
+    if isinstance(domain_edge, Mapping) and domain_edge.get("name") and domain_edge.get("role") != "serverless_function":
+        return _current_resolution(endpoint)
+    return set()
+
+
+def _named_domain_edge_ips(endpoints: Sequence[Endpoint]) -> set[str]:
+    from fxapk.core.closure.routing import _parent_edge_ips
+
+    named: set[str] = set()
+    for ep in endpoints:
+        if _named_edge(ep.enrichment):
+            named.update(_parent_edge_ips(ep))
+        named.update(_domain_level_edge_ips(ep))
+    return named
+
+
 def tls_pair_clusters(endpoints: Sequence[Endpoint]) -> list[dict[str, Any]]:
     """按被动 ``(JA4S, JA4X)`` 成对指纹把 ≥2 个不同 IP 聚成待复核簇（每个 IP 须只观测到唯一一对）。
 
@@ -192,29 +212,41 @@ def tls_pair_clusters(endpoints: Sequence[Endpoint]) -> list[dict[str, Any]]:
     edge_provider 归因（JA4S/JA4X 单独或成对都不能凭空产生防红前置归属），也不参与闭环。
     """
     groups: dict[tuple[str, str], set[str]] = {}
+    disqualified: set[str] = _named_domain_edge_ips(endpoints)
     for ip, view in _ip_views(endpoints):
         # 只认 source_status 许可的被动观测：失败来源的残留指纹、合入的主动核验 TLS 不进被动聚簇。
+        if _named_edge(view):
+            disqualified.add(ip)
+            continue
         tls = _tls_payload(view)
-        if not tls or tls.get("tls_verified") is True or _named_edge(view):
+        if not tls:
+            continue
+        if tls.get("tls_verified") is True:
+            disqualified.add(ip)
             continue
         # 只取该 IP 恰好观测到一个 JA4S、一个 JA4X 的情形：多值时 ``ja4s``/``ja4x`` 各自取排序首值，
         # 拼起来可能是从未在同一握手里出现过的组合。
         ja4s_values = tls.get("ja4s_values") or [tls.get("ja4s")]
         ja4x_values = tls.get("ja4x_values") or [tls.get("ja4x")]
+        if len(ja4s_values) > 1 or len(ja4x_values) > 1:
+            disqualified.add(ip)
+            continue
         if len(ja4s_values) != 1 or len(ja4x_values) != 1:
             continue
         ja4s, ja4x = ja4s_values[0], ja4x_values[0]
         if isinstance(ja4s, str) and ja4s.strip() and isinstance(ja4x, str) and ja4x.strip():
             groups.setdefault((ja4s.strip(), ja4x.strip()), set()).add(ip)
+    counts = Counter(ip for ips in groups.values() for ip in ips)
     clusters: list[dict[str, Any]] = []
     for (ja4s, ja4x), members in sorted(groups.items()):
-        if len(members) < 2:
+        eligible = {ip for ip in members if counts[ip] == 1 and ip not in disqualified}
+        if len(eligible) < 2:
             continue
         clusters.append({
             "cluster_id": f"tls-pair-cluster-{len(clusters) + 1:04d}",
             "ja4s": ja4s,
             "ja4x": ja4x,
-            "members": sorted(members),
+            "members": sorted(eligible),
             "basis": "passive_ja4s_ja4x_pair",
             "review_only": True,
         })
@@ -239,8 +271,13 @@ def build_origin_check_plan(
     IP；与该域名同 TLS 叶子公钥的 IP；与该域名当前解析节点同 HTTP 标题的 IP。授权模式下
     逐个列出非标端口与 ``/favicon.ico`` 的核对命令（favicon 以响应体 SHA-256 比对）。
     """
+    from fxapk.core.closure.routing import _parent_edge_ips
+
     ip_views = _ip_views(endpoints)
     edge_ips = {ip for ip, view in ip_views if _is_edge_view(view)}
+    for ep in endpoints:
+        edge_ips.update(_parent_edge_ips(ep))
+        edge_ips.update(_domain_level_edge_ips(ep))
     by_value = {endpoint.value: endpoint for endpoint in endpoints}
     authorized = mode == ANALYSIS_MODE_AUTHORIZED_ACTIVE
     ports = [443, *AUTHORIZED_EXTRA_PORTS] if authorized else [443]
@@ -274,7 +311,7 @@ def build_origin_check_plan(
             if isinstance(view, Mapping):
                 titles |= _http_titles(view)
         for ip, view in ip_views:
-            if ip in current or _is_edge_view(view):
+            if ip in current or ip in edge_ips or _offline_edge_ip(ip):
                 continue
             if identities & _tls_identities(view):
                 add(ip, "same_tls_leaf_certificate")

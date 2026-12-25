@@ -1123,6 +1123,8 @@ def _matched_infra(domain: str) -> str | None:
     d = _normalize_domain(domain)
     if not d:
         return None
+    if any(pattern.fullmatch(d) for _, pattern, _ in _PATH_STYLE_ENDPOINTS):
+        return d
     if d in KNOWN_INFRA_EXACT:
         return d
     for marker in _INFRA_SUFFIXES:

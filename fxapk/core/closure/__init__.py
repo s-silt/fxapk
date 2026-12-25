@@ -360,7 +360,13 @@ def close_report(
         closure["source_budget"] = budget.snapshot()
     closure["origin_check_plan"] = build_origin_check_plan(targets, list(report.endpoints), mode=config.mode)
     closure["reverse_proxy_clusters"] = tls_pair_clusters(list(report.endpoints))
-    closure["provider_routing"] = build_provider_routing(selected, targets, report.meta, report.leads)
+    from fxapk.core.admission import admitted_refs
+
+    eligible_leads = [
+        lead for lead in report.leads
+        if admitted_refs(lead.source_refs, "lead_priority")
+    ]
+    closure["provider_routing"] = build_provider_routing(selected, targets, report.meta, eligible_leads)
     report.meta["closure"] = closure
     _refresh_derived_views(report, online=config.online)
     _update_target_leads(report, targets)
@@ -381,17 +387,18 @@ def _sync_passive_dns_evidence(report: Report, endpoints: Sequence[object]) -> N
     """
     from fxapk.core.leads import _passive_dns_note
 
-    by_key = {}
+    by_key: dict[tuple[str, str], str] = {}
     for endpoint in endpoints:
         kind = str(getattr(endpoint, "kind", ""))
         if kind not in ("domain", "ip"):
             continue
+        enrichment = getattr(endpoint, "enrichment", {}) or {}
         try:
-            note = _passive_dns_note(getattr(endpoint, "enrichment", {}) or {})
+            note = _passive_dns_note(enrichment)
         except Exception:  # noqa: BLE001 — 补注记失败不得让结案失败
             logger.debug("被动 DNS 注记生成失败：%s", getattr(endpoint, "value", "?"), exc_info=True)
             continue
-        if note:
+        if note or isinstance(enrichment.get("historical_resolution_targets"), Mapping):
             by_key[(kind, infra.match_key(kind, str(getattr(endpoint, "value", ""))))] = note
 
     if not by_key:
@@ -407,7 +414,8 @@ def _sync_passive_dns_evidence(report: Report, endpoints: Sequence[object]) -> N
         lead.evidence_to_obtain[:] = [
             line for line in lead.evidence_to_obtain if not str(line).startswith("历史解析（被动 DNS")
         ]
-        lead.evidence_to_obtain.append(note)
+        if note:
+            lead.evidence_to_obtain.append(note)
 
 
 def _populate_network_attribution(report: Report) -> None:

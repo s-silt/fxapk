@@ -175,20 +175,29 @@ def _script_persistence_and_decoded(
     return persistence, decoded
 
 
-def _script_file_texts(ctx: "AnalysisContext") -> list[tuple[str, str]]:
+def _script_file_texts(ctx: "AnalysisContext") -> tuple[list[tuple[str, str]], bool]:
     out: list[tuple[str, str]] = []
-    for path in sorted(p for p in ctx.list_files() if p.lower().endswith(_SCRIPT_SUFFIXES))[:_MAX_SCRIPT_FILES]:
+    paths = sorted(p for p in ctx.list_files() if p.lower().endswith(_SCRIPT_SUFFIXES))
+    incomplete = len(paths) > _MAX_SCRIPT_FILES
+    for path in paths[:_MAX_SCRIPT_FILES]:
         blob = ctx.read_file(path)
-        if not blob or len(blob) > _MAX_SCRIPT_BYTES:
+        if blob is None or len(blob) > _MAX_SCRIPT_BYTES:
+            incomplete = True
             continue
+        if not blob:
+            continue
+        decoded_ok = False
         for encoding in ("utf-8", "utf-16"):
             try:
                 out.append((path, blob.decode(encoding)))
+                decoded_ok = True
                 break
             except UnicodeDecodeError:
                 logger.debug("[windows_pe] 脚本文件 %s 不是 %s 文本，换下一种编码", path, encoding)
                 continue
-    return out
+        if not decoded_ok:
+            incomplete = True
+    return out, incomplete
 
 
 _INCOMPLETE_PE_WARN_EXACT: frozenset[str] = frozenset({
@@ -982,18 +991,21 @@ class WindowsPeAnalyzer(BaseAnalyzer):
             (_str(lnk.get("member")) or "shortcut.lnk", f"{_str(lnk.get('target_path'))} {_str(lnk.get('arguments'))}")
             for lnk in all_lnk_files
         ]
-        command_texts += _script_file_texts(ctx)
+        scripts, script_scan_incomplete = _script_file_texts(ctx)
+        if script_scan_incomplete:
+            coverage_gaps.append("windows_script_scan_incomplete")
+        command_texts += scripts
         persistence, decoded = _script_persistence_and_decoded(command_texts)
         for location, script in decoded:
             for url in sorted(set(_DECODED_URL_RE.findall(script)))[:_MAX_DECODED_URLS]:
                 result.endpoints.append(Endpoint(
                     value=url.rstrip(".,;'\")"),
                     kind="url",
-                    evidences=[Evidence(source="resource", location=location, snippet=script[:300])],
+                    evidences=[Evidence(source="resource", location=location, snippet="PowerShell -EncodedCommand")],
                 ))
         if persistence or decoded:
             evidences = [
-                Evidence(source="resource", location=loc, snippet=text[:300])
+                Evidence(source="resource", location=loc, snippet="脚本持久化或编码命令")
                 for loc, text in [*persistence, *decoded][:6]
             ]
             kinds = sorted({kind for kind, _ in _PERSISTENCE_PATTERNS
