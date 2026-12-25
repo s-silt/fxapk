@@ -31,7 +31,7 @@ EVALUATION_SCHEMA_VERSION = "1.1"
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _ENGINE_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
-_SAFE_SUPPORT_FAMILIES = frozenset({"remote_config", "native", "signing", "build", "ioc"})
+_SAFE_SUPPORT_FAMILIES = LINKAGE_FEATURE_FAMILIES
 
 #: rules-v2 回归档：与生产训练门槛**平行、永不相通**的一档。它只 gate「规则封顶正确性」
 #: （独立确认的 hard negative 不得进入高优先复核档）这一条声明；ready 不解锁模型训练、

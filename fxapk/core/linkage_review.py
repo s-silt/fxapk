@@ -171,6 +171,21 @@ def _omit_candidate(
             }
         )
 
+    raw_supplemental = candidate.get("supplemental_evidence")
+    if raw_supplemental is not None and not isinstance(raw_supplemental, list):
+        raise LinkageReviewError("candidate supplemental_evidence must be a list")
+    safe_supplemental = [
+        {
+            "family": item.get("family"),
+            "strength": item.get("strength"),
+            "weight": item.get("weight"),
+            "match_count": item.get("match_count"),
+            "values_omitted": True,
+        }
+        for item in raw_supplemental or []
+        if isinstance(item, Mapping)
+    ]
+
     safe_caps: list[dict[str, object]] = []
     for cap in caps:
         if not isinstance(cap, Mapping):
@@ -202,6 +217,7 @@ def _omit_candidate(
         "strong_family_count": candidate.get("strong_family_count"),
         "support_family_count": candidate.get("support_family_count"),
         "supporting_evidence": safe_supports,
+        **({"supplemental_evidence": safe_supplemental} if raw_supplemental is not None else {}),
         "score_caps": safe_caps,
         "excluded_evidence": safe_excluded,
         "coverage_gaps": safe_gaps,

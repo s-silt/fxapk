@@ -658,7 +658,8 @@ _PASSIVE_JA4_MAX_EVIDENCE = 10000
 # bytes and can only be refreshed by add/reindex after digest/scope checks.
 _REPORT_DERIVED_MANIFEST_FIELDS = (
     frozenset(manifest_entry({})) | {
-        "repack_identity_verdict", "passive_ja4", "passive_ja4s", "passive_ja4x",
+        "repack_identity_verdict", "passive_ja4", "passive_ja4s", "passive_ja4x", "platform_anchors", "sign_public_scaffold",
+        "sign_authenticode_unverified",
         "native_input_truncated", "native_alias_coverage",
         "native_struct_budget_exhausted", "native_structure_unavailable",
     }

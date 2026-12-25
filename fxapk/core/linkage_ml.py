@@ -29,11 +29,13 @@ from fxapk.core.linkage import (
 
 
 MODEL_ARTIFACT_SCHEMA_VERSION = "1.2"
-PAIR_FEATURE_SCHEMA_VERSION = "1.2"
+PAIR_FEATURE_SCHEMA_VERSION = "1.3"
 LINKAGE_ML_MODEL_ID = "fxapk-linkage-logreg-v1"
 ML_SCORE_SEMANTICS = "ml_rank_score_not_probability"
 
-_SUPPORT_FAMILIES = ("remote_config", "native", "signing", "build", "ioc")
+_SUPPORT_FAMILIES = (
+    "remote_config", "native", "signing", "build_identity", "payment", "device", "build", "ioc", "tls_fingerprint",
+)
 _CAP_CODES = (
     "no_strong_anchor",
     "single_strong_family",
@@ -264,6 +266,14 @@ def extract_pair_features(candidate: Mapping[str, object]) -> dict[str, float]:
         support_values[family] = (match_count, weight)
     if support_count != len(support_values) or strong_count > support_count:
         raise PairFeatureError("support family counts are inconsistent")
+    raw_supplemental = candidate.get("supplemental_evidence")
+    for raw_support in _list(raw_supplemental, "supplemental_evidence") if raw_supplemental is not None else []:
+        support = _mapping(raw_support, "supplemental_evidence item")
+        if support.get("family") == "tls_fingerprint":
+            support_values["tls_fingerprint"] = (
+                _nonnegative_int(support.get("match_count"), "match_count"),
+                _finite_number(support.get("weight"), "support weight"),
+            )
 
     excluded_counts = {family: 0 for family in _SUPPORT_FAMILIES}
     for raw_excluded in _list(candidate.get("excluded_evidence"), "excluded_evidence"):

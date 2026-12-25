@@ -1108,12 +1108,17 @@ class WindowsPeAnalyzer(BaseAnalyzer):
             "imphash": imphash,
             "is_signed": is_signed if has_pe else msi_is_signed,
             "authenticode_status": auth_status if has_pe else (msi_auth_status or "not_applicable"),
+            "authenticode_verification": _str(pe_dict.get("authenticode_verification")) if has_pe else "",
+            "authenticode_verified_signer_sha256": (
+                _str(pe_dict.get("authenticode_verified_signer_sha256")) if has_pe else ""
+            ),
             "is_packed": is_packed,
             "is_dotnet": is_dotnet,
             "dotnet_runtime_version": dotnet_runtime_version,
             "dotnet_mvid": dotnet_mvid,
             "is_go": is_go,
             "go_version": go_version,
+            "go_build_sha256": _str(pe_dict.get("go_build_sha256")) if has_pe else "",
             "is_rust": is_rust,
             "packager": packager,
             "requested_execution_level": req_level,

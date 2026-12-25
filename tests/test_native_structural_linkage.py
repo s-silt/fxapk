@@ -3086,7 +3086,8 @@ def test_evidence_values_omit_hides_structural_digests(monkeypatch: pytest.Monke
     omitted_text = json.dumps(omitted)
     for secret in (_BYTE_A, _STRUCT_1, _STRUCT_2, packer_struct):
         assert secret not in omitted_text
-    assert "supplemental_evidence" not in omitted["candidate"]
+    assert all(item["values_omitted"] is True and "matches" not in item
+               for item in omitted["candidate"].get("supplemental_evidence", []))
     assert omitted["candidate"]["excluded_evidence"] == [
         {
             "family": "native",

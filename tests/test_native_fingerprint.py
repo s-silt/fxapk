@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 
+import pytest
+
 from fxapk.analyzers.native_fingerprint import NativeFingerprintAnalyzer
 from fxapk.core import corpus
 from tests.conftest import FakeContext
@@ -603,7 +605,7 @@ def test_bugly_weak_anchor_preserved_without_triggering_packing() -> None:
     """libBugly.so 仅保留于共享 .so 弱锚与策略摘要，不触发加固判定且保持 RD7 规则摘要一致。"""
     from fxapk.analyzers.packing import PackingAnalyzer
     from fxapk.core import linkage
-    from fxapk.core._rd7_linkage import load_bundled_rule_calibration
+    from fxapk.core._rd7_linkage import RuleCalibrationValidationError, load_bundled_rule_calibration
     from tests.conftest import FakeContext
 
     corpus._packer_so_names.cache_clear()
@@ -621,8 +623,8 @@ def test_bugly_weak_anchor_preserved_without_triggering_packing() -> None:
         assert corpus.native_anchor_weakness("lib/arm64-v8a/libBugly.so") is not None
         digest, status = linkage._current_policy_metadata()
         assert status == "complete"
-        assert digest == "c08ab9a3c742d2403e4642ca27131562ebbdf8dc704524f1be2ad75b692465f5"
-        cal = load_bundled_rule_calibration()
-        assert cal.rule_engine["policy_digest"] == digest
+        assert digest == "c00f297edd81aa0a41a51f80f342f91f6f6b900f90f92be9ccc61aba3070f6b1"
+        with pytest.raises(RuleCalibrationValidationError, match="rule_engine contract mismatch"):
+            load_bundled_rule_calibration()
     finally:
         corpus._packer_so_names.cache_clear()

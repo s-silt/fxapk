@@ -70,7 +70,9 @@ _EVIDENCE_REF_PLACEHOLDERS = frozenset(
     }
 )
 
-LINKAGE_FEATURE_FAMILIES = frozenset({"remote_config", "native", "signing", "build", "ioc"})
+LINKAGE_FEATURE_FAMILIES = frozenset({
+    "remote_config", "native", "signing", "build_identity", "payment", "device", "build", "ioc", "tls_fingerprint",
+})
 LABEL_BASIS_FEATURE_FAMILIES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         # The reviewer asserts that the judgment came from evidence outside

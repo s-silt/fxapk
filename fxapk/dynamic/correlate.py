@@ -12,13 +12,21 @@
 
 分析只纳入当前案件直接证据范围内、达到“建议调证”档的对应 Lead，并排除海量样本共用的
 调试证书。这些门槛用于降低误报，不会把候选指纹升级为主体归属证据。
+
+公共通道防投毒：落在已知共享基础设施上的 C2 / 后台 / IM 主机（租户专属的桶与默认域除外）、
+RD11 判为公共脚手架模板的签名证书，以及 Windows 上未通过本地验签的 Authenticode 签名者（可被
+嫁接），任何人都能写进样本，只作弱共享列出，不参与成簇。
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+from urllib.parse import urlsplit
+
+from fxapk.core import infra
+from fxapk.core._corpus_manifest import platform_anchors
 from fxapk.core.evidence_scope import project_serialized_leads
 
 logger = logging.getLogger(__name__)
@@ -28,6 +36,7 @@ __all__ = [
     "Fingerprint",
     "Cluster",
     "extract_fingerprints",
+    "extract_weak_fingerprints",
     "correlate",
 ]
 
@@ -47,6 +56,10 @@ _LEAD_FP_KINDS = {
     "WALLET_SECRET": "wallet_secret",
 }
 _ADVICE_INVESTIGATE = "建议调证"
+_HOST_KINDS = frozenset({"c2", "admin_host", "im_server"})
+_PUBLIC_CHANNEL = "public_channel"
+_RD11_PUBLIC_SCAFFOLD = "rd11_public_scaffold"
+_AUTHENTICODE_UNVERIFIED = "authenticode_unverified"
 
 
 @dataclass(frozen=True)
@@ -65,6 +78,8 @@ class Cluster:
     cluster_id: int
     members: list[str]
     shared: list[Fingerprint]
+    #: 簇内 ≥2 个成员共有、但只作弱共享的指纹及原因（不参与成簇）。
+    weak_shared: list[tuple[Fingerprint, str]] = field(default_factory=list[tuple[Fingerprint, str]])
 
 
 def extract_fingerprints(report: dict) -> set[Fingerprint]:
@@ -110,6 +125,46 @@ def extract_fingerprints(report: dict) -> set[Fingerprint]:
     return fps
 
 
+def _host_of(value: str) -> str:
+    text = value.strip().lower()
+    if "://" in text:
+        return (urlsplit(text).hostname or "").strip(".")
+    split = infra.split_hostport(text)
+    return split[0] if split else text.split("/", 1)[0].strip(".")
+
+
+def _is_public_channel(value: str) -> bool:
+    host = _host_of(value)
+    return bool(host) and infra.is_known_infra(host) and infra.tenant_bucket(host) is None and (
+        infra.tenant_distribution(host) is None
+    ) and infra.path_style_bucket(value.strip()) is None
+
+
+def extract_weak_fingerprints(report: dict) -> dict[Fingerprint, str]:
+    """:func:`extract_fingerprints` 里易被投毒的那部分 → 原因（公共通道 / RD11 脚手架 / 未验签）。绝不抛。"""
+    weak: dict[Fingerprint, str] = {}
+    meta = report.get("meta")
+    certs = meta.get("certificates") if isinstance(meta, dict) else None
+    first = certs[0] if isinstance(certs, list) and certs and isinstance(certs[0], dict) else {}
+    hint = first.get("template_review_hint")
+    windows = isinstance(meta, dict) and (
+        isinstance(meta.get("windows_pe"), dict) or str(meta.get("platform") or "").strip().lower() == "windows"
+    )
+    signer_reasons = {
+        a["value"]: a.get("weak_reason", "") for a in platform_anchors(report) if a["kind"] == "authenticode_signer"
+    } if windows else {}
+    for fp in extract_fingerprints(report):
+        if fp.kind == "sign" and windows:
+            reason = signer_reasons.get(fp.value.lower(), _AUTHENTICODE_UNVERIFIED)
+            if reason:
+                weak[fp] = reason
+        elif fp.kind == "sign" and isinstance(hint, dict) and hint.get("predicted_label") == "public_scaffold_default":
+            weak[fp] = _RD11_PUBLIC_SCAFFOLD
+        elif fp.kind in _HOST_KINDS and _is_public_channel(fp.value):
+            weak[fp] = _PUBLIC_CHANNEL
+    return weak
+
+
 def correlate(samples: list[tuple[str, dict]]) -> list[Cluster]:
     """按共享指纹召回成员 ≥2 的关联候选簇（cluster_id 从 1）。绝不抛。
 
@@ -120,18 +175,24 @@ def correlate(samples: list[tuple[str, dict]]) -> list[Cluster]:
         samples: ``[(sample_id, report_dict)]``。sample_id 通常用 sha256 或文件名。
     """
     sample_fps: dict[str, set[Fingerprint]] = {}
+    sample_weak: dict[str, dict[Fingerprint, str]] = {}
     for sid, report in samples:
         try:
-            sample_fps[sid] = extract_fingerprints(report)
+            sample_weak[sid] = extract_weak_fingerprints(report)
+            sample_fps[sid] = extract_fingerprints(report) - sample_weak[sid].keys()
         except Exception:
             logger.exception("[correlate] 抽指纹异常，跳过样本：%s", sid)
             sample_fps[sid] = set()
+            sample_weak[sid] = {}
 
     # 倒排索引：指纹 -> 出现它的样本列表。
     index: dict[Fingerprint, list[str]] = {}
-    for sid, fps in sample_fps.items():
-        for fp in fps:
+    holders: dict[Fingerprint, set[str]] = {}
+    for sid in sample_fps:
+        for fp in sample_fps[sid]:
             index.setdefault(fp, []).append(sid)
+        for fp in sample_fps[sid] | sample_weak[sid].keys():
+            holders.setdefault(fp, set()).add(sid)
 
     # 并查集：对出现在 ≥2 样本的指纹连边。
     parent: dict[str, str] = {sid: sid for sid, _ in samples}
@@ -170,5 +231,13 @@ def correlate(samples: list[tuple[str, dict]]) -> list[Cluster]:
             (fp for fp, sids in index.items() if len(member_set.intersection(sids)) >= 2),
             key=lambda f: (f.kind, f.value),
         )
-        clusters.append(Cluster(cluster_id=cid, members=members, shared=shared))
+        weak_shared = sorted(
+            (
+                (fp, next(sample_weak[sid][fp] for sid in sorted(member_set & sids) if fp in sample_weak[sid]))
+                for fp, sids in holders.items()
+                if len(member_set & sids) >= 2 and any(fp in sample_weak[sid] for sid in member_set & sids)
+            ),
+            key=lambda item: (item[0].kind, item[0].value),
+        )
+        clusters.append(Cluster(cluster_id=cid, members=members, shared=shared, weak_shared=weak_shared))
     return clusters
