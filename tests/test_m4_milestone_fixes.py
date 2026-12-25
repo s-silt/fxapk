@@ -309,3 +309,198 @@ def test_runtime_meta_keys_registered_in_meta_key_registry() -> None:
         assert contract is not None
         assert contract.owners == frozenset({PIPELINE_OWNER})
         assert contract.category == META_CATEGORY_RECORD
+
+
+def test_websocket_accounts_reject_merchant_and_masked_and_keep_idempotent_timestamps() -> None:
+    from fxapk.core._corpus_manifest import platform_anchors
+    from fxapk.dynamic.event_origin import RuntimePayload, bind_event
+    from fxapk.report.letters import _observation_window_lines
+
+    raw = [
+        {
+            "source": "okhttp-websocket",
+            "url": "wss://ws.example.test/push",
+            "direction": "in",
+            "opcode": "text",
+            "ts": ts,
+            "body": json.dumps({
+                "payee_account": "bank-example",
+                "bankcard": "mch_id=1234567890",
+                "alipay": "138****5678",
+            }),
+        }
+        for ts in (1767225600000, 1767229200000)
+    ]
+    payload = RuntimePayload({"credential_events": raw}, json.dumps({"credential_events": raw}).encode(), "r.json")
+    events = [bind_event(payload, "credential_events", idx, ev) for idx, ev in enumerate(raw)]
+    report = _report(_endpoint())
+    with patch.object(merge, "_load_events_field", return_value=events):
+        for _ in range(2):
+            merge.merge_runtime_credentials(report, "runtime.json")
+            assert report.meta["runtime_websocket_frames"]["websocket_accounts"] == 1
+    (lead_dict,) = [ld for ld in to_dict(report)["leads"] if ld["category"] == "PAYMENT"]
+    assert lead_dict["value"] == "bank-example"
+    assert len(lead_dict["source_refs"]) == 2
+    assert platform_anchors(to_dict(report)) == []
+    window_lines = _observation_window_lines(lead_dict, None)
+    assert any("2026-01-01 08:00:00 至 2026-01-01 09:00:00（UTC+8）" in line for line in window_lines)
+
+
+def test_reclose_refreshes_failed_and_unselected_historical_notes() -> None:
+    from fxapk.core.leads import build_endpoint_leads
+    from fxapk.report.letters import build_letters
+    from tests import test_closure as cl
+
+    eps = [
+        cl._endpoint(host, kind="domain", enrichment={"rdap": {"created": "2026-01-01"}, **_history()})
+        for host in ("a.synthetic.test", "b.synthetic.test")
+    ]
+    report = cl._report(*eps)
+    report.leads = build_endpoint_leads(report.endpoints, online=False)
+    for ld in report.leads:
+        ld.downgrades.clear()
+        ld.base_advice = "建议调证"
+        ld.advice = "建议调证"
+    assert len(close_report(report, ClosureConfig(online=False, max_targets=2, incident_at=INCIDENT), enrichers=[])["targets"]) == 2
+    assert not any("9.9.9.9" in (ld.notes or "") for ld in report.leads)
+
+    for provider in ("otx", "virustotal"):
+        report.endpoints[0].enrichment.setdefault("source_status", {})[provider] = {"status": "failed"}
+    close_report(report, ClosureConfig(online=False, max_targets=1, incident_at=INCIDENT + 365 * 86400), enrichers=[])
+    assert not any("8.8.8.8" in ((ld.notes or "") + str(ld.evidence_to_obtain)) for ld in report.leads)
+    assert not any("8.8.8.8" in letter["body_md"] for letter in build_letters(to_dict(report)))
+
+
+def test_historical_iso_bounds_and_windows_max_epoch_formatting() -> None:
+    from fxapk.core.leads import _format_epoch_utc
+
+    assert to_epoch_seconds("1969-12-31T23:59:59.900Z") is None
+    assert to_epoch_seconds("9999-12-31T23:59:59-01:00") is None
+    assert to_epoch_seconds("9999-12-31T23:59:59.999999Z") == 253402300799
+    assert _format_epoch_utc(253402300799) == "9999-12-31T23:59:59Z"
+
+
+def test_historical_blocks_multicast_and_mapped_without_raw_fallback() -> None:
+    for bad_ip in ("::ffff:127.0.0.1", "224.0.0.1", "ff02::1", "64:ff9b::7f00:1"):  # leak-scan: allow RFC 6052/多播非公网夹具，非案件 IOC
+        report = _report(_endpoint(otx={"passive_dns": [
+            {"kind": "ip", "value": bad_ip, "first_seen": "2026-05-01", "last_seen": "2026-06-30"},
+        ]}))
+        closure = close_report(report, ClosureConfig(online=False, incident_at=None), enrichers=[])
+        assert closure["targets"][0]["historical_resolution_targets"]["targets"] == []
+        assert bad_ip not in str(report.leads[0].evidence_to_obtain)
+
+
+def test_standalone_ip_matching_domain_edge_excluded_from_tier5_routing() -> None:
+    from tests import test_closure as cl
+
+    ip_ep = cl._complete_ip_endpoint("8.8.8.8")
+    ip_ep.enrichment["fofa"]["records"][0][1] = "8.8.8.8"
+    ip_ep.enrichment["asn"] = {"asn": "AS64512", "org": "Example Cloud Ltd", "country": "US"}
+    ip_ep.enrichment["source_status"]["asn"] = {"status": "hit"}
+    dom_ep = cl._endpoint("tenant-a.pages.dev", kind="domain", enrichment={"dns": {"ips": ["8.8.8.8"]}})
+    closure = close_report(cl._report(ip_ep, dom_ep), ClosureConfig(online=False), enrichers=[])
+    assert not any(
+        tier["lookup_keys"]
+        for row in closure["provider_routing"]["targets"]
+        for tier in row["tiers"]
+        if tier["tier"] == 5
+    )
+
+
+def test_expansion_canonicalizes_ports_ipv6_and_detects_single_component_conflict() -> None:
+    from tests import test_closure as cl
+
+    pair = {"ja4s": "t130200_1301_aaaa", "ja4x": "bbbb_cccc_dddd"}
+    for values in (
+        ("8.8.8.8:443/tcp", "8.8.8.8:8443/tcp"),
+        ("2001:4860:4860::8888", "2001:4860:4860:0:0:0:0:8888"),  # leak-scan: allow 公开 DNS IPv6 规范化等价夹具，非案件 IOC
+    ):
+        eps = [cl._endpoint(v, enrichment={"tls": dict(pair)}) for v in values]
+        assert close_report(cl._report(*eps), ClosureConfig(online=False), enrichers=[])["reverse_proxy_clusters"] == []
+
+    conflict_eps = [
+        cl._endpoint("8.8.8.8", enrichment={"tls": dict(pair)}),
+        cl._endpoint("8.8.4.4", enrichment={"tls": dict(pair)}),
+        _endpoint(resolved_ip_enrichment={"8.8.8.8": {"tls": {"ja4s": "t130200_1302_eeee"}}}),
+    ]
+    assert tls_pair_clusters(conflict_eps) == []
+
+    target_dom = cl._endpoint(
+        "site.pages.dev",
+        kind="domain",
+        runtime=True,
+        target=True,
+        payload=True,
+        enrichment={"dns": {"ips": ["8.8.8.8"]}, "tls": {"spki_sha256": "a" * 64}},
+    )
+    cand_eps = [cl._endpoint(v, enrichment={"tls": {"spki_sha256": "a" * 64}}) for v in ("8.8.8.8:443/tcp", "127.0.0.1", "8.8.4.4")]
+    plan = close_report(cl._report(target_dom, *cand_eps), ClosureConfig(online=False, max_targets=1), enrichers=[])["origin_check_plan"]
+    assert [row["candidate_ip"] for row in plan["entries"]] == ["8.8.4.4"]
+
+
+def test_bare_tenant_distribution_roots_do_not_cluster() -> None:
+    for host, should_cluster in (
+        ("workers.dev", False),
+        ("pages.dev", False),
+        ("vercel.app", False),
+        ("cn-hangzhou.fcapp.run", False),
+        ("tenant.pages.dev", True),
+        ("tenant.cn-hangzhou.fcapp.run", True),
+    ):
+        clusters = correlate([(sid, {"meta": {}, "leads": [_c2(host)]}) for sid in ("x", "y")])
+        assert bool(clusters) is should_cluster
+
+
+def test_windows_script_precheck_url_validation_and_caps() -> None:
+    base_meta = json.dumps({
+        "input_kind": "windows_dir",
+        "main_name": "client.exe",
+        "pe": {"ok": True, "sections": [{"name": ".text", "raw_size": 100}], "imports": {}},
+    }).encode("utf-8")
+
+    class _PrecheckCtx(FakeContext):
+        def __init__(self) -> None:
+            super().__init__(
+                files={"huge.ps1": b"echo hi", ".fxapk-internal/windows_pe.json": base_meta},
+                platform="windows",
+            )
+            self.read_calls: list[str] = []
+
+        def declared_size(self, path: str) -> int | None:
+            return _MAX_SCRIPT_BYTES + 10 if path == "huge.ps1" else None
+
+        def read_file(self, path: str) -> bytes | None:
+            self.read_calls.append(path)
+            return super().read_file(path)
+
+    pre_ctx = _PrecheckCtx()
+    pre_res = WindowsPeAnalyzer().analyze(pre_ctx)
+    assert "huge.ps1" not in pre_ctx.read_calls
+    assert "windows_script_scan_incomplete" in pre_res.meta["windows_pe"]["coverage_gaps"]
+
+    def _run_encoded(inner: str):
+        encoded = base64.b64encode(inner.encode("utf-16-le")).decode("ascii")
+        ctx = FakeContext(
+            files={
+                "install.ps1": f"powershell -enc {encoded}".encode("utf-8"),
+                ".fxapk-internal/windows_pe.json": base_meta,
+            },
+            platform="windows",
+        )
+        return WindowsPeAnalyzer().analyze(ctx)
+
+    long_url = "https://long.example.test/" + ("q" * 600)
+    res_long = _run_encoded(f"{long_url} https://.... http://127.0.0.1/cfg")
+    by_url = {ep.value: ep for ep in res_long.endpoints if ep.kind == "url"}
+    assert set(by_url) == {long_url, "http://127.0.0.1/cfg"}
+    assert by_url["http://127.0.0.1/cfg"].is_private is True
+    assert by_url["http://127.0.0.1/cfg"].is_cleartext is True
+    assert by_url[long_url].is_private is False
+
+    many_urls = " ".join(f"https://h{i}.example.test/p" for i in range(17))
+    res_many = _run_encoded(many_urls)
+    assert len([ep for ep in res_many.endpoints if ep.kind == "url"]) == 16
+    assert "windows_script_scan_incomplete" in res_many.meta["windows_pe"]["coverage_gaps"]
+
+    res_over = _run_encoded("https://over.example.test/" + ("q" * 25000))
+    assert "windows_script_scan_incomplete" in res_over.meta["windows_pe"]["coverage_gaps"]

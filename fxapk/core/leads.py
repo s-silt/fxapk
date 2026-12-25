@@ -2122,17 +2122,22 @@ def _is_excluded_passive_dns_ip(value: str) -> bool:
         addr = ipaddress.ip_address(value)
     except ValueError:
         return False
-    if any(addr in net for net in _NONPUBLIC_LOCAL_NETS):
+    if addr.is_multicast or any(addr in net for net in _NONPUBLIC_LOCAL_NETS):
         return True
+    from fxapk.config.fetch import _embedded_ipv4
+
+    for embedded in _embedded_ipv4(addr):
+        if embedded.is_multicast or any(embedded in net for net in _NONPUBLIC_LOCAL_NETS):
+            return True
     from fxapk.network.fingerprints import is_known_intercept_ip
 
     return is_known_intercept_ip(str(addr))
 
 
 def _format_epoch_utc(epoch: int) -> str:
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
-    dt = datetime.fromtimestamp(epoch, tz=UTC)
+    dt = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=epoch)
     return dt.strftime("%Y-%m-%d") if epoch % 86400 == 0 else dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -2246,8 +2251,7 @@ def _passive_dns_note(enrichment: dict) -> str:
                 f"历史解析（被动 DNS{src_label}）：{'、'.join(parts_t)}{more_t}"
                 "——取证时点的解析未必是案发时点的落点，发函前请按案发日核对时间窗"
             )
-        if summary.get("excluded_pre_registration") or summary.get("excluded_intercept"):
-            return ""
+        return ""
 
     created = to_epoch_seconds(provider_payload_if_hit(enrichment, "rdap").get("created"))
     records: list[dict] = []

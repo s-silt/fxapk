@@ -954,7 +954,8 @@ def _websocket_accounts(body: str) -> list[tuple[str, str]]:
     pairs, _truncated = _walk_json_strings(parsed)
     return [(k, v.strip()) for k, v in pairs
             if re.sub(r"[_\-\s]", "", k).casefold() in _WS_ACCOUNT_KEYS
-            and 4 <= len(v.strip()) <= 64 and "[REDACTED]" not in v]
+            and 4 <= len(v.strip()) <= 64 and "[REDACTED]" not in v and "****" not in v
+            and not re.match(r"(?:sub_mch_id|mch_id|alipay_pid)(?:=|$)", v.strip(), re.I)]
 
 
 def _merge_websocket_frames(report: Report, frames: list[dict[str, Any]]) -> dict[str, int]:
@@ -978,10 +979,11 @@ def _merge_websocket_frames(report: Report, frames: list[dict[str, Any]]) -> dic
     if found:
         merge_runtime_endpoints(report, list(found.values()))
     existing = {(lead.category.value, lead.value) for lead in report.leads}
-    added = 0
+    chains: set[str] = set()
     for ev in frames:
         body = str(ev.get("body", ""))
         for addr in chainaddr.find_addresses(body):
+            chains.add(addr.value)
             evidence = scoped_evidence(source=_RUNTIME_SOURCE, location=str(ev.get("url", "")) or "runtime",
                                        snippet=addr.value, runtime_event=ev)
             if (LeadCategory.PAYMENT.value, addr.value) in existing:
@@ -1000,13 +1002,16 @@ def _merge_websocket_frames(report: Report, frames: list[dict[str, Any]]) -> dic
                        + ("" if addr.checksum_verified else "全小写/全大写未通过大小写校验，低可信、需人工复核。")
                        + "区分收款地址与链 RPC / 官方合约 / SDK 内置地址需人工核实。"),
             ))
-            added += 1
-    accounts = 0
+    payees: set[str] = set()
     for ev in frames:
         if ev.get("direction") != "in":
             continue
         for key, value in _websocket_accounts(str(ev.get("body", ""))):
+            payees.add(value)
+            evidence = scoped_evidence(source=_RUNTIME_SOURCE, location=str(ev.get("url", "")) or "runtime",
+                                       snippet=f"{key}=[REDACTED]", runtime_event=ev)
             if (LeadCategory.PAYMENT.value, value) in existing:
+                append_capture_ref(report, LeadCategory.PAYMENT, value, evidence)
                 continue
             existing.add((LeadCategory.PAYMENT.value, value))
             report.leads.append(Lead(
@@ -1016,12 +1021,10 @@ def _merge_websocket_frames(report: Report, frames: list[dict[str, Any]]) -> dic
                 where_to_request="凭账户向开户行 / 支付机构调取实名、绑定手机号与交易流水。",
                 confidence=Confidence.MEDIUM,
                 advice="建议调证",
-                source_refs=[scoped_evidence(source=_RUNTIME_SOURCE, location=str(ev.get("url", "")) or "runtime",
-                                             snippet=f"{key}=[REDACTED]", runtime_event=ev)],
+                source_refs=[evidence],
                 notes=f"服务端经长连接下发的字段 {key}；按键名识别，账户类型与真伪需人工核实。",
             ))
-            accounts += 1
-    return {"websocket_endpoints": len(found), "websocket_chain_addresses": added, "websocket_accounts": accounts}
+    return {"websocket_endpoints": len(found), "websocket_chain_addresses": len(chains), "websocket_accounts": len(payees)}
 
 
 def _add_runtime_credential_leads(report: Report, events: list[dict[str, Any]]) -> int:

@@ -159,7 +159,9 @@ def _normalized_public_ip(value: object) -> str | None:
         address = ipaddress.ip_address(text)
     except ValueError:
         return None
-    return str(address) if address.is_global else None
+    from fxapk.config.fetch import _ip_is_blocked
+
+    return None if _ip_is_blocked(address) else str(address)
 
 
 def _is_known_intercept_ip(value: str) -> bool:

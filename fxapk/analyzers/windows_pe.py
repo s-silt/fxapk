@@ -133,7 +133,7 @@ _ENCODED_COMMAND_RE = re.compile(
     rf"(?<![\w-])-(?:{_ENCODED_FLAGS})\s+[\"']?([A-Za-z0-9+/]{{16,}}={{0,2}})[\"']?(?![A-Za-z0-9+/=])",
     re.I,
 )
-_DECODED_URL_RE = re.compile(r"https?://[^\s'\"`<>()]{4,512}", re.I)
+_DECODED_URL_RE = re.compile(r"https?://[^\s'\"`<>()]+", re.I)
 _MAX_DECODED_URLS = 16
 _MAX_ENCODED_BYTES = 64 * 1024
 _SCRIPT_SUFFIXES = (".ps1", ".bat", ".cmd", ".vbs", ".js")
@@ -179,9 +179,11 @@ def _script_file_texts(ctx: "AnalysisContext") -> tuple[list[tuple[str, str]], b
     out: list[tuple[str, str]] = []
     paths = sorted(p for p in ctx.list_files() if p.lower().endswith(_SCRIPT_SUFFIXES))
     incomplete = len(paths) > _MAX_SCRIPT_FILES
+    from fxapk.analyzers._common import read_member_bounded
+
     for path in paths[:_MAX_SCRIPT_FILES]:
-        blob = ctx.read_file(path)
-        if blob is None or len(blob) > _MAX_SCRIPT_BYTES:
+        blob, gap, _ = read_member_bounded(ctx, "windows_pe", path, max_bytes=_MAX_SCRIPT_BYTES)
+        if blob is None or gap:
             incomplete = True
             continue
         if not blob:
@@ -995,12 +997,34 @@ class WindowsPeAnalyzer(BaseAnalyzer):
         if script_scan_incomplete:
             coverage_gaps.append("windows_script_scan_incomplete")
         command_texts += scripts
+        if (
+            any(
+                len(t) > _MAX_ENCODED_BYTES
+                for _, s in command_texts
+                if _POWERSHELL_HOST_RE.search(s)
+                for t in _ENCODED_COMMAND_RE.findall(s)
+            )
+            and "windows_script_scan_incomplete" not in coverage_gaps
+        ):
+            coverage_gaps.append("windows_script_scan_incomplete")
         persistence, decoded = _script_persistence_and_decoded(command_texts)
+        from fxapk.analyzers._common import is_valid_network_url
+        from fxapk.core.textutil import host_from_url, host_is_private
+
         for location, script in decoded:
-            for url in sorted(set(_DECODED_URL_RE.findall(script)))[:_MAX_DECODED_URLS]:
+            urls = sorted({
+                cleaned
+                for raw_u in _DECODED_URL_RE.findall(script)
+                if is_valid_network_url(cleaned := raw_u.rstrip(".,;'\""))
+            })
+            if len(urls) > _MAX_DECODED_URLS and "windows_script_scan_incomplete" not in coverage_gaps:
+                coverage_gaps.append("windows_script_scan_incomplete")
+            for url in urls[:_MAX_DECODED_URLS]:
                 result.endpoints.append(Endpoint(
-                    value=url.rstrip(".,;'\")"),
+                    value=url,
                     kind="url",
+                    is_private=host_is_private(host_from_url(url)),
+                    is_cleartext=url.lower().startswith("http://"),
                     evidences=[Evidence(source="resource", location=location, snippet="PowerShell -EncodedCommand")],
                 ))
         if persistence or decoded:

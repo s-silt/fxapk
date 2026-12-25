@@ -46,8 +46,10 @@ def to_epoch_seconds(value: object) -> int | None:
                 parsed = parsed.replace(tzinfo=UTC)
     except ValueError:
         return None
-    seconds = int(parsed.timestamp())
-    return seconds if seconds >= 0 else None
+    delta = parsed - datetime(1970, 1, 1, tzinfo=UTC)
+    if delta.days < 0:
+        return None
+    return to_epoch_seconds(delta.days * 86400 + delta.seconds)
 
 
 def window_covers_incident(
