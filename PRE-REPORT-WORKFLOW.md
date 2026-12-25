@@ -12,10 +12,10 @@ fxapk auto inputs/sample.apk --online --three-rounds --out outputs/run
 
 从工作树外的专用分析目录运行；示例域名不可用。
 
-- `capture-web` 只发 GET，同主机跳转自动跟随，额外主机须 `--allow-host`；不继承代理、netrc、浏览器登录态或 cookie；不执行 JS，不捕获全部 XHR/WebSocket 或子资源。HAR 原文是私有证据，默认过滤敏感头并记录过滤状态。
+- `capture-web` 只发 GET，同主机跳转自动跟随，额外主机须 `--allow-host`（显式传 `--follow-cross-host` 时可逐跳经 SSRF 守卫跟随跨主机跳转）；不继承代理、netrc、浏览器登录态或 cookie；不执行 JS，不捕获全部 XHR/WebSocket 或子资源。HAR 原文是私有证据，默认过滤敏感头并记录过滤状态。
 - `auto` CLI 默认三轮（`--single-round` 保留单轮；程序化 `auto.run` 需显式 `three_rounds=True`）：先脱壳重分析，再 PCAP → 通用探针 → 定向采集。`--duration` 是每轮时长，每轮封顶 1200 s。定向轮只按脱壳结果选择内置 crypto/OkHttp/JSBridge/SQLCipher 能力，不把样本代码拼成注入脚本。
 - PCAP 单文件上限 256 MiB，超限明确 `resource_limit`，不静默截断。三轮目录互不覆盖，运行时文件哈希与原样本 SHA 绑定；派生端点带来源命名空间。跨轮复用实测配方解既有支持的信封报文时保留密文原件，解出的端点仍是派生证据，不升格为实连或运营者确认。
-- 已保存 fxfetch ZIP 用 `intake-fetch` 分路离线分析；定点材料用 `evidence-review`，已授权运行窗口用 `recover-runtime`。这些独立入口不自动加入三轮 `auto`，不自行启动样本、部署采集环境或重访 URL；详见 [离线复核](OFFLINE-REVIEW.md) 与 [恢复链](RECOVERY-PIPELINE.md)。
+- 已保存 fxfetch ZIP 用 `intake-fetch` 分路离线分析网页与原始包（APK/IPA/EXE/MSI/ZIP）；定点材料用 `evidence-review`，已授权运行窗口用 `recover-runtime`。这些独立入口不自动加入三轮 `auto`，不自行启动样本、部署采集环境或重访 URL；详见 [离线复核](OFFLINE-REVIEW.md) 与 [恢复链](RECOVERY-PIPELINE.md)。
 
 ## 报告前材料入口
 
@@ -38,7 +38,7 @@ fxapk case prepare-materials cases/CASE-001 --coverage phase2/coverage.json --cl
 
 ## 服务商按角色落实
 
-每个目标分别保留 `resource_holder`（登记持有者）、`origin_network`（BGP 起源）、`hosting_provider`（托管/交付）、`edge_provider`（CDN/反代）、`service_operator`（实际运营方）。服务商计划只把已有结果投影成核验任务，所有角色 `verified=false`。ASN、地址登记、ICP、共用 IP、相同证书、家族关联都不能单独证明运营者；同一域名的不同 IP 可由不同服务商承载，保留资源和时间范围，不用多数票消解。
+每个目标分别保留 `resource_holder`（登记持有者）、`origin_network`（BGP 起源）、`hosting_provider`（托管/交付）、`edge_provider`（CDN/反代）、`service_operator`（实际运营方）。服务商计划只把已有结果投影成核验任务，所有角色 `verified=false`。`case close` 同步生成五层服务商检索路由 `meta.closure.provider_routing`（第 5 层仅收非边缘 IP）与按 `--incident-at` 时间窗隔离的历史解析槽位 `historical_resolution_targets`（历史目标恒 `partial`），仅供核查对照，不自动升级运营者或闭环。ASN、地址登记、ICP、共用 IP、相同证书、家族关联都不能单独证明运营者；同一域名的不同 IP 可由不同服务商承载，保留资源和时间范围，不用多数票消解。
 
 FOFA 多个 API 视图归同一来源族，Shodan/InternetDB 亦然；不同来源族也未必独立，`independence_verified` 始终 false。`hit/no_record/failed/skipped/disabled` 保留不同下一步；鉴权、权限、配额、限流故障不得当成"无记录"。
 

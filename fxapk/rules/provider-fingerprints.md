@@ -36,7 +36,7 @@
 | 腾讯 COS | Server: tencent-cos、X-Cos-Request-Id | [GET Object](https://intl.cloud.tencent.com/document/product/436/7753)；EdgeOne 官方明确可透传 COS Server 头 | <!-- leak-scan: allow 公开厂商文档或产品地址约定说明，非案件值：intl.cloud.tencent.com -->
 | 华为 OBS | Server: OBS、X-Obs-Request-Id | [API 文档](https://support.huaweicloud.com/intl/en-us/api-obs/obs-api-en-pdf.pdf)；结合 OBS 访问地址和请求记录，避免单独使用短通用 Server 值 | <!-- leak-scan: allow 公开厂商文档或产品地址约定说明，非案件值：support.huaweicloud.com -->
 
-存储产品地址现由 `core/origin_check.py` 分别识别，并接入下述候选核验流程；不会混入 CDN 规则。通用 S3 错误结构或
+存储产品地址现由 `core/origin_check.py` 分别识别，并接入下述候选核验流程；不会混入 CDN 规则。`case close` 亦在 `meta.closure.provider_routing`（覆盖虚拟主机式与路径式对象存储桶及租户默认域的五层检索键，第 5 层严格排除边缘 IP）与 `meta.closure.origin_check_plan` 中输出纯离线候选源站计划，不自动发包。通用 S3 错误结构或
 X-Amz-* 也可能来自兼容实现，不能仅凭接口兼容性确认 AWS。
 X-Cache、Age、X-Cache-Lookup、nginx/openresty、泛化的 volces.com/bcebos.com 不单独用于锁定 CDN。 <!-- leak-scan: allow 公开厂商文档或产品地址约定说明，非案件值：bcebos.com, volces.com -->
 管理 API 文档中的示例头不是业务数据面指纹：例如百度域名配置 API 的 Server: BCE-CDN，

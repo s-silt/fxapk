@@ -12,9 +12,11 @@ ARM64 `libapp.so` file and does not require the APK or `libflutter.so`.
 In `fxapk analyze --flutter auto` Docker-free fallback, the plugin also
 supports bounded heuristic static candidate extraction on paired iOS `.ipa`
 `Payload/<App>.app/Frameworks/App.framework/App` (paired with
-`Flutter.framework/Flutter`, not unpacked `.app` directories). It does not
-execute the sample, contact its servers, inject the generated Frida template,
-or claim full Dart source recovery.
+`Flutter.framework/Flutter`, not unpacked `.app` directories) and on Windows
+desktop portable `.zip` `<root>/data/app.so` (paired with
+`<root>/flutter_windows.dll`). It does not execute the sample, contact its
+servers, inject the generated Frida template, or claim full Dart source
+recovery.
 
 ## Local installation and toolchain
 
@@ -174,7 +176,11 @@ and ASCII heuristics (`aot_static.reason="ios_isolate_heuristic_scan"` and
 `aot_unicode.reason="ios_isolate_heuristic_scan"`, outer
 `reason="toolchain_not_configured_aot_static_fallback"`,
 `canonical_strings=0`, `runtime_observed=false`), emitting URL and Chinese
-business phrase candidates subject to the same budgets and digest exclusions.
+business phrase candidates subject to the same budgets and digest exclusions;
+paired Windows desktop `.zip` inputs (`<root>/data/app.so` +
+`<root>/flutter_windows.dll`) follow the same bounded isolate-snapshot
+heuristic path (`aot_static.reason="windows_isolate_heuristic_scan"`,
+`basis="heuristic_static"`).
 See Dart 3.10.9 [snapshot boundaries](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/snapshot.h),
 [cluster order and StringSerializationCluster](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/app_snapshot.cc)
 and [integer encoding](https://github.com/dart-lang/sdk/blob/3.10.9/runtime/vm/datastream.h).

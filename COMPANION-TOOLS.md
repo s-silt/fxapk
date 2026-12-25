@@ -64,8 +64,8 @@ fxapk enrich batch -t targets.txt -o enrich_out
 | Android UI 插件 | 独立 `fxapk-android-ui`（核心 2.0.0+）；外部 Android CLI、adb 与授权设备；见 [完整指南](ANDROID-UI.md) |
 | mitmproxy | 按工具链文档安装在独立环境，并显式映射可执行文件 |
 | JADX 结构解析可选依赖 | 在本分支/源码检出目录下执行 `python -m pip install ".[jadx]"` 安装 `tree-sitter` 与 `tree-sitter-java`；默认仍为正则，仅 API `structure_backend="tree_sitter"` 可选并带回退（无公开 CLI 参数） |
-| Hermes 字节码静态检查 | [fxapk-hermes](plugins/fxapk-hermes/README.md)：显式 `fxapk hermes inspect local.hbc`（3 键 host-only 契约）及 `analyze --hermes auto|off|required`（默认 `auto`，已装插件且在 Android APK 或 iOS `.ipa` 检测到 HBC 字节码时自动离线静态提取），支持 HBC v84–v99，纯本机静态、`python -I` 有界执行；`derived-hermes` 静态候选（`runtime_observed=false`）与直接证据隔离；不发布 PyPI（无普通 PyPI 安装命令），可从已发布的 GitHub Release 获取 wheel，或从源码安装 |
-| Flutter AOT / REA / eBPF 可选插件 | [fxapk-flutter](plugins/fxapk-flutter/README.md)（Android ARM64 离线 Blutter 容器分析，以及 Android ARM64 `libapp.so` 与配对 iOS `.ipa` `Frameworks/App.framework/App` 的免 Docker 静态候选回退）、[fxapk-rea](plugins/fxapk-rea/README.md) 与 [fxapk-ebpf](plugins/fxapk-ebpf/README.md)（安装后默认按命令懒加载启用，可用 `--disable-rea` / `--disable-ebpf` 或 `FXAPK_DISABLE_REA=1` / `FXAPK_DISABLE_EBPF=1` 关闭；`ebpf capabilities` 与 `locate-offsets` 纯离线，`ebpf collect` 须授权 Root 真机）；均不发布 PyPI，可从 GitHub Release 附件或源码安装 |
+| Hermes 字节码静态检查 | [fxapk-hermes](plugins/fxapk-hermes/README.md)：显式 `fxapk hermes inspect local.hbc`（3 键 host-only 契约）及 `analyze --hermes auto|off|required`（默认 `auto`，已装插件且在 Android APK、Split（`.xapk`/`.apks`）或 iOS `.ipa` 检测到 HBC 字节码时自动离线静态提取），支持 HBC v84–v99，纯本机静态、`python -I` 有界执行；`derived-hermes` 静态候选（`runtime_observed=false`）与直接证据隔离；不发布 PyPI（无普通 PyPI 安装命令），可从已发布的 GitHub Release 获取 wheel，或从源码安装 |
+| Flutter AOT / REA / eBPF 可选插件 | [fxapk-flutter](plugins/fxapk-flutter/README.md)（Android ARM64 离线 Blutter 容器分析，以及 Android ARM64 `libapp.so`、配对 iOS `.ipa` `Frameworks/App.framework/App` 与 Windows 桌面便携 `.zip` `<root>/data/app.so` + `<root>/flutter_windows.dll` 的免 Docker 静态候选回退）、[fxapk-rea](plugins/fxapk-rea/README.md) 与 [fxapk-ebpf](plugins/fxapk-ebpf/README.md)（安装后默认按命令懒加载启用，可用 `--disable-rea` / `--disable-ebpf` 或 `FXAPK_DISABLE_REA=1` / `FXAPK_DISABLE_EBPF=1` 关闭；`ebpf capabilities` 与 `locate-offsets` 纯离线，`ebpf collect` 须授权 Root 真机）；均不发布 PyPI，可从 GitHub Release 附件或源码安装 |
 | 本机只读语料库 MCP 服务 | [fxapk-mcp](plugins/fxapk-mcp/README.md)：本机只读 stdio 服务，启动需 `--corpus-root`，无网络、无写入，零写入核验复用既有已完成 checkpoint 的派生 SQLite 索引（`mode=ro&immutable=1`）并透明回退权威 JSONL；暴露 8 个只读脱敏工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），严格白名单投影、不回显敏感原值/密钥/保管编号/路径且对报告级回执保持 fail-closed，建议搭配同源匹配核心（旧核心缺少对应 API 时相关新工具返回 `unavailable`）。不发布 PyPI，源码安装见其 README |
 
 默认 `capture`/`auto` 仍要求 Frida；显式 `capture --mode floor-only` 不用 Frida，
@@ -73,7 +73,7 @@ fxapk enrich batch -t targets.txt -o enrich_out
 先用 `fxapk selfcheck` 查看总体能力，再在设备检查已授权时用 `fxapk doctor --no-fix`。
 selfcheck 不逐个验证 API Key 或账户权益；doctor 默认修设备，不能把它当成只读自检。
 
-恢复链不依赖 REA 启用开关。`proc_mem` 后端需 adb 与 root，`frida` 后端还需兼容的主机/设备 Frida；调用前须已有授权观察窗口。文件事件仅支持离线复核，Unicorn 仅支持 AArch64 且不支持动态链接或 TLS 段；缺依赖记录 `unsupported`，不会自动安装或据零命中判断不存在。见 [恢复链](RECOVERY-PIPELINE.md)。
+恢复链不依赖 REA 启用开关。`proc_mem` 后端需 adb 与 root，`frida` 后端还需兼容的主机/设备 Frida；调用前须已有授权观察窗口。文件事件仅支持离线复核，Unicorn 仅支持 AArch64，支持 `PT_DYNAMIC` 共享库（RELA 重定位、`.bss` 零页与按符号声明的外部导入桩），不支持 TLS 段；缺依赖记录 `unsupported`，不会自动安装或据零命中判断不存在。见 [恢复链](RECOVERY-PIPELINE.md)。
 
 ## 导出与外部集成
 

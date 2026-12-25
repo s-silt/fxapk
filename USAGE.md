@@ -18,7 +18,7 @@
 | 已授权的定点 DEX/JNI 恢复 | `fxapk recover-runtime [<计划.json> \| --package <包名>] --out <新目录>`；支持包名自动寻 PID、`pm path` 拉包与 maps 自动筛选，兼容显式 JSON 计划 |
 | 批量 | `fxapk batch <目录>` |
 | 一把梭（接了 root 机才跑动态；**会改设备**） | `fxapk auto app.apk --out out`（默认开启 `--auto-bypass` / `--android-ui`、`--antidetect off\|java\|native\|both`、`--tls-backend auto\|frida\|ecapture`，支持 `--deep-enrich/--no-deep-enrich`；加 `--strict-unmodified-closure` 严格限制 modified-runtime 结案；验收门加 `--strict-case`，退出码 0/5/6 = complete/partial/failed） |
-| 已有报告补多源查询与五层归属 | `fxapk case close out/app.json [--strict-unmodified-closure]` |
+| 已有报告补多源查询与五层归属 | `fxapk case close out/app.json [--incident-at <时点>] [--strict-unmodified-closure]` |
 | 离线导入调证回执并独占原子生成新报告（Linux/Windows；哈希封签核验，链完整且门禁全过时晋升闭环） | `fxapk case ingest-return out/app.json return-manifest.json --out out/app-return.json` |
 | 显式授权的有界主动核验（默认只出计划；支持 `tls`/`tls-random-sni` 服务端指纹与拒连形态、`quic` 单包 Initial 探测等检查项） | `fxapk probe-target out/app.json --target <IP或域名> --business-host <域名> --allow <IP或域名>`；执行需加 `--execute --mode authorized-active`，最多 6 次请求，归档未脱敏 |
 | 寻址链离线评估（只读） | `fxapk addressing-evaluate <清单.json> --out <结果.json>` |
@@ -78,7 +78,7 @@
 
 在 JSON 报告的 `meta.file_read_visibility` 中，`reason: decompression_budget` 表示累计解压预算已用完，该文件未读取。这不是文件损坏，也不是“未发现”；以 `visibility` 中对应来源的状态为准。部分隔离读取失败还会带一项可选的 `diagnostic`，旧报告没有该项也正常。`digest` 和 HTML 只为已判为部分可见的来源显示预算跳过文件数，不显示路径。计数只含开始读取前因累计预算耗尽而跳过的文件；读取过程中才触及解压上限（`actual_decompression_limit`）的文件不计入。若报告因裁剪而沿用某来源的历史快照，则保留历史说明，不用剩余明细重算这个计数。只读取已保存报告时也保留已有计数；只有重新评估该来源时才按当前明细更新。
 
-有界离线 UniApp/DCloud 分析器只读取 `assets/apps/__UNI__*/www/` 下的 `manifest.json`、`app-service.js`、`__uniappservice.html`，受文件数、节点、单文件字节与总字节预算约束；在预算内遍历配置子树并保留完整 URL 路径与查询参数（仍拒绝含 userinfo `@`、畸形 URL 与不安全控制字符）；超预算、读取失败或加密内容记为显式覆盖缺口。针对编译态 `uni-app x`（UTS 编译至 Kotlin/DEX、无传统 `assets/apps/__UNI__*/www/` 目录），分析器在不额外打开 ZIP 成员的前提下仅从内存 DEX 字符串检测 `io.dcloud.uniapp` / `uts.sdk.` 标记，补充提取 `__UNI__` AppID（并产出 DCloud `CONFIG_KEY` 调证线索）、`uniCloud` 空间与端点、`uts.sdk.modules.*` 模块及业务 URL。远程配置分析器（`remote_config`）离线扫描 DEX、APK 文本资源、有界 native `.so` 以及 `WebContext` 文件与 HAR 正文，识别死信箱（MITRE T1481.001：GitHub raw/Gist、Gitee raw、Telegraph、Pastebin raw 与 OSS/COS/OBS/七牛/又拍/S3/R2 显式对象路径）及自定义 DoH（`/dns-query`）与 DNS-TXT 配置引导（`DEAD-DROP-DOH-TXT-BOOTSTRAP`）；境内可控平台直出 `建议调证` 与企业受文主体供 `fxapk letters` 套打，授权档（`--online --mode authorized-active`）抓取并经 HTML 正文剥离与多层解码回灌 `Endpoint(source="remote-config")`。离线厂商调证受理目录 `fxapk/rules/provider_subpoena_catalog.yaml` 将受理参考分为「已核验官方」（含核验日期、不含链接）与「未核实线索」两类，文书附录对基础设施及云厂商凭据线索附对应受理参考与取证清单，未观测时不作认定。来源可见性采用声明式规则与单调最坏缺口归约，无任何信号记为 `unknown`（未评估），后续观察不抹掉前置缺口。
+有界离线 UniApp/DCloud 分析器只读取 `assets/apps/__UNI__*/www/` 下的 `manifest.json`、`app-service.js`、`__uniappservice.html`，受文件数、节点、单文件字节与总字节预算约束；在预算内遍历配置子树并保留完整 URL 路径与查询参数（仍拒绝含 userinfo `@`、畸形 URL 与不安全控制字符）；超预算、读取失败或加密内容记为显式覆盖缺口。针对编译态 `uni-app x`（UTS 编译至 Kotlin/DEX、无传统 `assets/apps/__UNI__*/www/` 目录），分析器在不额外打开 ZIP 成员的前提下仅从内存 DEX 字符串检测 `io.dcloud.uniapp` / `uts.sdk.` 标记，补充提取 `__UNI__` AppID（并产出 DCloud `CONFIG_KEY` 调证线索）、`uniCloud` 空间与端点、`uts.sdk.modules.*` 模块及业务 URL。远程配置分析器（`remote_config`）离线扫描 DEX、APK 文本资源、有界 native `.so` 以及 `WebContext` 文件与 HAR 正文，识别死信箱（MITRE T1481.001：GitHub raw/Gist、Gitee raw、Telegraph、Pastebin raw 与 OSS/COS/OBS/七牛/又拍/S3/R2 显式对象路径）及自定义 DoH（`/dns-query`）与 DNS-TXT 配置引导（`DEAD-DROP-DOH-TXT-BOOTSTRAP`）；境内可控平台直出 `建议调证` 与企业受文主体供 `fxapk letters` 套打，授权档（`--online --mode authorized-active`）抓取并经 HTML 正文剥离与多层解码回灌 `Endpoint(source="remote-config")`，当回包为加密信封时优先结合运行时活体密钥或静态 `crypto_recipe` 解密后再提取二级端点；Unity IL2CPP 的 `global-metadata.dat` 字面量表亦在 8 MiB / 10 万条内解码，将单个合法网络 URL 字面量回灌为端点并计数于 `meta.unity_il2cpp_literals`。离线厂商调证受理目录 `fxapk/rules/provider_subpoena_catalog.yaml` 将受理参考分为「已核验官方」（含核验日期、不含链接）与「未核实线索」两类，文书附录对基础设施及云厂商凭据线索附对应受理参考与取证清单，未观测时不作认定。来源可见性采用声明式规则与单调最坏缺口归约，无任何信号记为 `unknown`（未评估），后续观察不抹掉前置缺口。
 
 ## 比较两份报告
 
@@ -110,7 +110,7 @@
 - RD10 归档响应分类器独立运行，结果没有对应的已保存报告字段。
 - RD7 排序器仅在显式启用的合成评测中使用。
 
-受保护 Android 云/SaaS 凭据（精确上下文键名）仅做离线提取、不联网验密，本地 `report.json` 与 `letters` 保留原始凭据并路由至对应云厂商企业受文主体；默认 `digest` 与只读 MCP 投影仍固定脱敏为 `provider:key=[REDACTED]` / `key=[REDACTED]`。
+受保护跨平台（Android / iOS / Windows）云/SaaS 凭据（精确上下文键名）仅做离线提取、不联网验密，本地 `report.json` 与 `letters` 保留原始凭据并路由至对应云厂商企业受文主体；默认 `digest` 与只读 MCP 投影仍固定脱敏为 `provider:key=[REDACTED]` / `key=[REDACTED]`。
 
 跨平台 WebRTC 屏幕共享与商业 RTC 调证分析（`rtc_screen_share`，覆盖 APK 与 `analyze-web` HTML/JS/HAR）同样遵循本地原值留存与默认脱敏分离：商业 RTC 配置键（`provider:key=value`，`CONFIG_KEY`）与硬编码 TURN 中继凭据（`webrtc_turn:<host>=<user>:<pass>`，`BACKEND_CREDENTIAL`）在本地 `report.json`、HTML、CSV、`letters` 与 `digest --no-redact` 中原样保留并路由至对应境内法律主体；默认 `digest` 将 TURN 凭据遮蔽为 `webrtc_turn:<host>=[REDACTED]`、将 ZEGO `app_sign` 遮蔽为 `zego:app_sign=[REDACTED]`，`meta.rtc_screen_share` 仅投影无密文计数摘要。
 
@@ -291,7 +291,7 @@ closure 的 origin 层若带 `candidate_review`，未绑定报告内核验证据
 ## 解析预算
 
 DEX 解码预算复用既有数量、字符数和快照容量边界；这些边界本身不提供解析进程隔离，
-隔离通过以下环境变量单独启用。加载主 DEX、脱壳额外 DEX 与 Split Bundle DEX 时同步执行有界纯标准库静态字符串反混淆（覆盖 StringFog `byte[]`/`byte[]` XOR、静态密钥、Base64+XOR 及内联 `fill-array-data` 字节数组 XOR，单 APK 硬预算 250ms / 4096 方法 / 2048 条），恢复记录以标准 `DexStringRecord` 并入既有 `meta.dex_decode_visibility` 计数，不新增顶层 `meta` 键。
+隔离通过以下环境变量单独启用。加载主 DEX、脱壳额外 DEX 与 Split Bundle DEX 时同步执行有界纯标准库静态字符串反混淆（覆盖 StringFog `byte[]`/`byte[]` XOR、静态密钥、Base64+XOR、内联 `fill-array-data` 字节数组 XOR 及 ≤3 步内联算术+密钥 XOR 循环 `inline_arith_xor`，单 APK 硬预算 250ms / 4096 方法 / 2048 条），恢复记录以标准 `DexStringRecord` 并入既有 `meta.dex_decode_visibility` 计数，不新增顶层 `meta` 键。
 
 可选解析器进程限制通过环境变量启用：必须同时设置 `FXAPK_PARSER_TIMEOUT_SEC` 与
 `FXAPK_PARSER_MEMORY_MB`；`FXAPK_PARSER_OUTPUT_MB` 可选，未设置时 IPC 输出上限为 64 MiB。
@@ -361,7 +361,7 @@ python -m pip install . ./plugins/fxapk-hermes ./plugins/fxapk-flutter
 
 ## 可选 Flutter AOT 插件
 
-`fxapk-flutter` 对识别为 Flutter 的样本做离线 AOT 静态分析：完整 Blutter/Docker 离线容器反汇编仅支持 Android ARM64 APK；在 `--flutter auto` 免 Docker 静态回退（`mode="aot_static_only"`）下，支持 Android ARM64 `libapp.so`（未配置工具链时）及配对 iOS `.ipa` 内 `Payload/<App>.app/Frameworks/App.framework/App`（配对 `Flutter.framework/Flutter`，不含解包 `.app` 目录）的有界启发式静态 URL 与中文业务词候选提取。`analyze` 的 `--flutter auto`（默认）/ `off` / `required` 控制该阶段，`required` 未成功时保留报告并退出 4；`--flutter-toolchain` 指定本地 toolchain.json（缺省读 `FXAPK_FLUTTER_TOOLCHAIN` 或 `~/.fxapk/flutter/toolchain.json`）；`--flutter-timeout` 范围 1–1800 秒、默认 300，只约束单次容器运行，不是整条流水线的时限。`auto` 命令没有 Flutter 选项。缺插件或工具链时记录覆盖缺口，不自动安装。`analyze` 还会核对解析期快照与最终指纹：输入文件在分析期间被改写时，保留快照绑定的报告并以退出码 4 结束（`--flutter auto` 同样适用）。
+`fxapk-flutter` 对识别为 Flutter 的样本做离线 AOT 静态分析：完整 Blutter/Docker 离线容器反汇编仅支持 Android ARM64 APK；在 `--flutter auto` 免 Docker 静态回退（`mode="aot_static_only"`）下，支持 Android ARM64 `libapp.so`（未配置工具链时）、配对 iOS `.ipa` 内 `Payload/<App>.app/Frameworks/App.framework/App`（配对 `Flutter.framework/Flutter`，不含解包 `.app` 目录）以及 Windows 桌面便携 `.zip` 内 `<root>/data/app.so`（配对 `<root>/flutter_windows.dll`，`windows_isolate_heuristic_scan`）的有界启发式静态 URL 与中文业务词候选提取。`analyze` 的 `--flutter auto`（默认）/ `off` / `required` 控制该阶段，`required` 未成功时保留报告并退出 4；`--flutter-toolchain` 指定本地 toolchain.json（缺省读 `FXAPK_FLUTTER_TOOLCHAIN` 或 `~/.fxapk/flutter/toolchain.json`）；`--flutter-timeout` 范围 1–1800 秒、默认 300，只约束单次容器运行，不是整条流水线的时限。`auto` 命令没有 Flutter 选项。缺插件或工具链时记录覆盖缺口，不自动安装。`analyze` 还会核对解析期快照与最终指纹：输入文件在分析期间被改写时，保留快照绑定的报告并以退出码 4 结束（`--flutter auto` 同样适用）。
 
 ```text
 fxapk analyze sample.apk --offline --flutter auto --out analysis
@@ -380,8 +380,8 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 
 `fxapk analyze <路径> --offline --out out` 按单文件描述符与魔数自动识别并路由以下非 Android 形态（纯标准库有界静态解析，不执行样本，零 `adb` 探测，拒绝符号链接/重解析点，`--dynamic` 与 `--extra-dex` 退出码 2）：
 
-- **iOS**：`.ipa`、`.app` 目录、Mach-O（含 Fat 通用二进制）、`.mobileprovision` / `.mobileconfig` 描述文件；输出 `meta.ios_bundle`、证书、URL Scheme / Associated Domains 与跨端候选。
-- **Windows**：`.exe`/`.dll`（PE32/PE32+/.NET/Go/Rust/Electron ASAR/PyInstaller）、解包目录、`.msi`（MS-CFB v3/v4、MSI 表、CAB `NONE`/`MSZIP`、`\x05DigitalSignature`）与便携 `.zip`（含 `.lnk`/`.url` 快捷方式及同目录伴生非系统导入 DLL 侧载检测）；输出 `meta.windows_pe`、`WIN-DLL-SIDELOADING-PAIR`、`WIN-MSI-CUSTOM-ACTION-SCRIPT`、`WIN-LNK-SUSPICIOUS-LAUNCH` 等发现与 Authenticode `SIGNING` 线索（诚实标注 `cms_envelope_unverified`，正式发函前须用 `Get-AuthenticodeSignature` 或 `osslsigncode` 复核）。
+- **iOS**：`.ipa`、`.app` 目录、Mach-O（含 Fat 通用二进制）、`.mobileprovision` / `.mobileconfig` 描述文件；输出 `meta.ios_bundle`（含 `main_executable` 成员、SHA-256 与大小）、证书、URL Scheme / Associated Domains、`IOS-PAYMENT-SCHEME-HIJACK`、无扩展名文本按内容准入与跨端候选。
+- **Windows**：`.exe`/`.dll`（PE32/PE32+/.NET/Go/Rust/Electron ASAR/PyInstaller）、解包目录、`.msi`（MS-CFB v3/v4、MSI 表、CAB `NONE`/`MSZIP`、`\x05DigitalSignature`）与便携 `.zip`（含 `.lnk`/`.url` 快捷方式、同目录/MSI 伴生非系统导入 DLL 侧载检测与前 2 个未签名/异签伴生 DLL 字符串提取）；输出 `meta.windows_pe`、`WIN-DLL-SIDELOADING-PAIR`、`WIN-MSI-CUSTOM-ACTION-SCRIPT`、`WIN-LNK-SUSPICIOUS-LAUNCH`、`WIN-SCRIPT-PERSISTENCE`（含 PowerShell `-EncodedCommand` 解码）与自解压覆盖缺口 `pe_installer_overlay_unextracted`，以及 Authenticode `SIGNING` 线索（PE 执行本地映像摘要与叶子证书公钥验签 `pe_static.authenticode_verification`，嫁接证书判 `unverified:image_digest_mismatch`，仍不在线查 CA 信任链/吊销；MSI 外层 `\x05DigitalSignature` 仍标 `cms_envelope_unverified`，正式核查前请用 `Get-AuthenticodeSignature` 或 `osslsigncode` 复核）。
 - 本地 `report.json`、HTML、CSV 与 `letters` 保留全部提取原值；默认有限脱敏仅适用于 `digest`（`--redact`）与只读 `fxapk-mcp`。
 
 ## 可选 Hermes 与本地 MCP 插件
@@ -389,7 +389,7 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 `fxapk-hermes` 不发布到 PyPI。见[同源安装](#flutter-与-hermes-安装)和[支持的 HBC 版本](plugins/fxapk-hermes/README.md)。
 
 - **单个文件**：`fxapk hermes inspect local.hbc`。`python -I` 隔离子进程静态解析字符串表，不执行字节码；`--timeout` 默认 30 秒（1–300 秒）。
-- **单个归档样本（APK / IPA）**：`fxapk analyze sample.apk --hermes auto --out rn-out`。默认 `auto`（已安装 `fxapk-hermes` 且在 Android APK 或 iOS `.ipa` 检测到 HBC v84–v99 字节码时通过离线 `python -I` 子进程自动静态解析，允许与默认 `--online` 同用但不触发在线富化；`--hermes off` 关闭；与 `--dynamic` 同用时，静态阶段与脱壳重分析沿用同一 `--hermes` 取值（显式 `off` 不被重新启用；`fxapk auto` 命令无此选项，固定 `auto`）；`required` 在该阶段非 `ok` 时保留报告并退出 4）。
+- **单个归档样本（APK / Split / IPA）**：`fxapk analyze sample.apk --hermes auto --out rn-out`。默认 `auto`（已安装 `fxapk-hermes` 且在 Android APK、Split（`.xapk`/`.apks`，按 `split_bundle.file_sources` 定位含 HBC 分包并核验 `container_sha256` / `member_sha256`）或 iOS `.ipa` 检测到 HBC v84–v99 字节码时通过离线 `python -I` 子进程自动静态解析，允许与默认 `--online` 同用但不触发在线富化；`--hermes off` 关闭；与 `--dynamic` 同用时，静态阶段与脱壳重分析沿用同一 `--hermes` 取值（显式 `off` 不被重新启用；`fxapk auto` 命令无此选项，固定 `auto`）；`required` 在该阶段非 `ok` 时保留报告并退出 4）。
 - 优先检查 `.hbc`，再检查 Android APK 中的 `assets/index.android.bundle`、`assets/**/*.bundle` 与 iOS `.ipa` 中 `Payload/<App>.app/` 下的 `.jsbundle` / `.bundle`（须通过 HBC 头校验，跳过普通 JS）。`meta.hermes_analysis` 记录检查结果、版本和主机候选（`host_only=true`，`digest` 仅投影计数与白名单缺口码、不输出原始 URL/查询串），同时向本地 `report.json` 的 `endpoints` 写入保留完整 `scheme://host:port/path?query`（仅剥离 `#fragment`）的 URL 与伴生 `domain`/`ip` 静态候选（`derived-hermes`，`runtime_observed=false`），自动映射为 `review` 档 Lead，始终与直接证据隔离，不作为运行时、自动富化或闭环证据。
 
 - `fxapk-mcp`：本机只读 MCP stdio 服务，启动时必须由操作者显式传入 `--corpus-root <语料库目录>`（如 `fxapk-mcp --corpus-root /path/to/corpus`），仅暴露 8 个只读脱敏查询工具（`corpus_match`、`evidence_slice`、`blocked_claims`、`five_layer_attribution`、`provider_roles`、`evidenced_actionability`、`subpoena_receipts`、`decode_provenance`），无网络监听、无写操作，严格白名单投影且不返回原始目标、受文方、保管编号、路径或密钥/IV/AAD/明文，并通过独立校验在 `mode=ro&immutable=1` 下零写入复用既有已完成 checkpoint 的派生 SQLite 索引（缺证明、存在 WAL/SHM/journal 旁文件或任意不一致时透明回退权威 JSONL）。建议搭配同源匹配核心以使用全部 8 个工具（旧核心缺少对应 API 时 `provider_roles`、`evidenced_actionability` 或 `subpoena_receipts` 返回 `unavailable`，其余工具不受影响）。不发布到 PyPI，安装与约束见 [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md)。
