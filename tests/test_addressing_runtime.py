@@ -323,3 +323,28 @@ assert.strictEqual(messages[0].meta.body_complete,false);assert.strictEqual(mess
 """.replace("SOURCE", json.dumps(source))
     result = subprocess.run([node], input=program, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("capped", [3, None])
+def test_project_addressing_rebuild_keeps_report_level_budget_gap(tmp_path, capped):
+    import json
+    from fxapk.core.models import Endpoint, Report
+    from fxapk.dynamic.addressing import project_addressing
+    from fxapk.dynamic.event_origin import RuntimePayload
+
+    payload = {"package_name": "test.example.app", "runtime_variant": "original-runtime",
+               "addressing_events": [], "config_body_artifacts": []}
+    raw = json.dumps(payload).encode()
+    path = tmp_path / "runtime_report.json"
+    path.write_bytes(raw)
+    art = {**ART, "source_url": "https://cfg.example.test/config", "domains": ["api.example.test"], "gaps": []}
+    meta = {"sample_sha256": SAMPLE, "remote_config_artifacts": [art]}
+    if capped is not None:
+        meta["remote_config_fetch_capped"] = capped
+    report = Report(package_name="test.example.app", meta=meta, leads=[],
+                    endpoints=[Endpoint(kind="domain", value="api.example.test")], findings=[], analyzer_status=[])
+    project_addressing(report, RuntimePayload(payload, raw, str(path)))
+    project_addressing(report, RuntimePayload(payload, raw, str(path)))
+    gaps = report.meta["control_chains"][0]["gaps"]
+    assert gaps.count("budget_exhausted") == (1 if capped else 0)
+    assert art["gaps"] == []

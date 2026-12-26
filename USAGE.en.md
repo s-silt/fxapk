@@ -30,7 +30,7 @@ This reference lists public core top-level commands and groups. Use each entry�
 | Device health check | `fxapk doctor --no-fix` checks only; `fxapk doctor` **makes repairs** (installs frida-server / CA) |
 | Environment self-check (`--offline` / `--no-probe` skip outward connectivity and adb device probes; installed `rea`/`ebpf` plugins are enabled by default and can be opted out via `--disable-rea`/`--disable-ebpf` or `FXAPK_DISABLE_REA=1`/`FXAPK_DISABLE_EBPF=1`) | `fxapk selfcheck --offline` (default `--online --probe`) |
 | Batch target lists (default `--dry-run` only estimates quota; `--resume` supported) | `fxapk enrich batch -t targets.txt -o enrich_out` |
-| Report ingest / cross-version regression / reverse lookup / shared build environment | `fxapk corpus add out/app.json` / `regress` / `seen <value>` / `shared-build-env` (all need `--corpus <dir>`) |
+| Report ingest / cross-version regression / reverse lookup / shared build environment | `fxapk corpus add out/app.json` / `regress` / `seen <value>` (optionally `--by sign_sha256\|so_sha256` or another field) / `shared-build-env` (all need `--corpus <dir>`) |
 | Cross-case candidates (raw values; scores are not probabilities) | `fxapk corpus link-candidates --corpus <dir> [--model <model.json>]` |
 | Label validation / offline evaluation / duplicate-anchor discovery (aggregate output; discover emits no raw values by default) | `fxapk corpus link-labels-validate --labels <jsonl>` / `link-evaluate` / `link-discover` |
 | Explain a candidate / anonymous relationship graph | `fxapk corpus link-explain <SHA> <SHA>` / `link-groups` (default `--evidence-values omit`) |
@@ -50,9 +50,9 @@ This reference lists public core top-level commands and groups. Use each entry�
 | Multi-signal resource and candidate origin check; plan by default, explicit authorization to execute | `fxapk origin-check --help` |
 | Build a ledger from existing probe logs (raw output) | `fxapk probe-leads --help` |
 | Extract a ledger from an existing PCAP (raw output) | `fxapk pcap-leads --help` |
-| Enumerate date-derived configuration-channel candidates offline | `fxapk config-channel --help` |
+| Enumerate date-derived configuration-channel candidates offline | `fxapk config-channel --prefix … --domain …` (see `--help` for the other options) |
 | Retrieve configuration objects; execution requires explicit authorization flags | `fxapk config-probe --help` |
-| Compare declared and observed port normalization | `fxapk port-normalize --help` |
+| Compare declared and observed port normalization | `fxapk port-normalize --declared <json> --report <report.json>` (see `--help` for the other options) |
 | Merge verified web observations into a new derived report | `fxapk supplement-web --help` |
 | Compatibility entry point; prefer `fxapk case phase2` | `fxapk phase2 --help` |
 | Device unpacking; authorized devices only, help does not execute | `fxapk unpack --help` |
@@ -100,7 +100,7 @@ Use `--report-details` to include the fields below. Without it, the top-level ke
 
 ## Privacy and output
 
-`digest` provides limited redaction: sensitive-category values (including cloud `BACKEND_CREDENTIAL` as `provider:key=[REDACTED]`, secret/protected `CONFIG_KEY` as `key=[REDACTED]`, and URLs with `?`/`#`/`@`) and fixed patterns for email addresses, domestic phone numbers, identity numbers and long digit strings in lead text. Names, addresses, international phone numbers and explanatory text in findings/visibility/closure/overseas_targets are not guaranteed to be removed. `--no-redact` restores raw values.
+`digest` provides limited redaction: sensitive-category values (including cloud `BACKEND_CREDENTIAL` as `provider:key=[REDACTED]`, secret/protected `CONFIG_KEY` as `key=[REDACTED]`, and URLs with `?`/`#`/`@`/`;`, including path matrix parameters) are redacted. URLs and fixed patterns for email addresses, domestic phone numbers, identity numbers and long digit strings are also redacted in lead text, finding titles and the visibility/closure/overseas_targets/control_chains projections (identifier fields such as `id`, `status` and hashes are kept as-is when the value contains only letters, digits and a few symbols and no Telegram bot token, unless it contains a phone-number (optionally prefixed with 86/+86), identity-number or 16–19 digit card-number shaped digit run, or an OTP key-value; a value that is entirely a well-formed hash, optionally prefixed with md5/sha1/sha256/sha384/sha512, is still kept as-is). Names, addresses, international phone numbers and other content without a fixed pattern are not guaranteed to be removed. `--no-redact` restores raw values.
 
 `offline_model_review` is an optional section for human review in `digest` and successful MCP `blocked_claims` and `five_layer_attribution` responses.
 
@@ -193,6 +193,8 @@ not successful zero-finding reports.
 
 `enrich batch` can explicitly select `--providers fofa_profile,fofa_host,daydaymap_profile`. Dry-run first to verify the services, disclosure scope and budget, then add `--no-dry-run`. Search returns a bounded first page only and records reported totals, actual returns and coverage status; unknown totals, missing fields and permission failures do not mean "no assets". Product, certificate and survey times help judge the service type; they cannot alone confirm a cloud instance, tenant or operator.
 
+`--retain-responses` writes raw response bodies to `raw-responses/` in the output directory (they may contain sensitive content and are not redacted). Limits apply per target × provider call: 4 MiB per body, 32 MiB and 256 bodies in total. Over-limit bodies keep only `bytes` and `sha256`, are marked `skipped`, and that source's retention is recorded as incomplete. A batch can use up to roughly targets × providers × 32 MiB.
+
 Results append per target to `enrich.ndjson`; `enrich.csv` is a rebuilt projection. Response hashes are reconciliation anchors and normalized fields preserve bounded passive target evidence (target headers, cookies, dict fields, and target URLs) while scrubbing local `.env` enricher API credentials and provider error notes — not raw-response archives. After permission/quota errors and consecutive-failure breakers, the remaining targets of that run are marked skipped. `--credential-slot 2` supports Quake, DayDayMap and their profiles; it does not rotate credentials automatically.
 
 When `https://fofoapi.com` is configured, an HTTP 200 explicitly marked "official error message [-403] insufficient access permission" <!-- leak-scan: allow public relay API hostname required for provider-specific protocol compatibility -->
@@ -278,7 +280,7 @@ to the same value. Static candidates are not runtime observations or proof of bu
 ### Two field groups not to confuse
 
 - `visibility` (was the sample's content visible) vs `analysis_status` (did the tooling run healthy): every analyzer succeeding while the DEX is a stub and six conclusions cannot be made can both be true at once. `blocked_claims` names the conclusions that cannot be made; `next_actions` says how to close the gap.
-- `repack_identity`: `self_built` still requires excluding public SDKs, packers and shared infrastructure; under `repack_suspected` the inherited vs added scope is unresolved and must be diffed against the official package of the same version. The tool only says "suspected re-signing", not "what was injected".
+- `repack_identity`: `self_built` still requires excluding public SDKs, packers and shared infrastructure; under `repack_suspected` the inherited vs added scope is unresolved and must be diffed against the official package of the same version. By default `repack_suspected` quarantines assets that may be inherited from the original vendor or SDKs (their advice is downgraded to `待核`, pending review) and selectively exempts only leads with explicit independent implant/C2 traits (such as `implant_attributed` provenance, RD8-isolated fork package prefixes that are neither brand nor SDK, decrypted encrypted remote-control configuration / `runtime-decrypted`, non-CDN bare public IPs, or explicit remote-control paths); `unknown` needs manual review. The tool only says "suspected re-signing", not "what was injected".
 
 ## Output
 
@@ -286,6 +288,8 @@ to the same value. Static candidates are not runtime observations or proof of bu
 - `out/app.json` — full data; `report.meta.closure` holds the acceptance verdict, five-layer evidence, source coverage, gaps and next steps
 - `case-package.json` / `case-review.json` — Phase-1 package and Phase-2 review record
 - `--fmt pdf` exports PDF (needs local Chrome or Edge)
+
+Output is written for agents: subpoena-relevant information goes into `evidence_to_obtain` / `notes` / `report.meta`, and `digest` condenses it into a low-token summary.
 
 Both `digest` and `letters` require top-level JSON object report inputs; non-object JSON is rejected on stderr with exit code 1 before emitting or writing output. Offline runs (`analyze --offline`, `selfcheck --offline`/`--no-probe`) omit third-party attribution enrichment, `bgp_topology`, and live device checks, leaving those attribution/runtime layers unqueried or unavailable rather than closed.
 
@@ -347,6 +351,8 @@ The hook scans staged added lines and by default blocks suspected real IPs, cred
 
 Code behavior changes pass `python -m ruff check fxapk tests`, `python -m pyright fxapk` and `python -m pytest -q` locally (the `dev` extra includes `hypothesis` and `z3-solver` for deterministic property tests and Z3 formal invariant cross-checks).
 
+The full development conventions and workflows (CI install modes, the fixed JADX regression, candidate submission, the release-evidence rehearsal and leak-scan details) are in [DEVELOPMENT.md](DEVELOPMENT.md) (Chinese).
+
 ## Compliance boundaries
 
 For authorized security research and analysis only; no offensive or exploitation capability is provided. Passive by default: overseas servers get passive attribution only (RDAP / WHOIS / DNS / ASN / CT), sample business URLs are not actively fetched, but DNS queries may be observed. The few capabilities that send requests to a target are off by default and enabled only by explicit authorization flags; `capture-web` needs `--authorized` and performs bounded GETs only on targets inside the allowlist. Unpacking applies to the sample itself and runs on an authorized analysis machine.
@@ -406,7 +412,7 @@ fxapk flutter attach flutter-result --report analysis/sample.json --out new-revi
 `fxapk-hermes` is not published to PyPI. See [setup](#flutter-and-hermes-setup) and [supported HBC versions](plugins/fxapk-hermes/README.md).
 
 - **One file:** `fxapk hermes inspect local.hbc`. An isolated `python -I` worker reads the string table without executing bytecode. `--timeout` defaults to 30 seconds (range 1–300).
-- **One archive sample (APK / IPA):** `fxapk analyze sample.apk --hermes auto --out rn-out`. Hermes defaults to `auto` (when `fxapk-hermes` is installed and HBC v84–v99 bytecode is detected in an Android APK or iOS `.ipa`, it runs offline in an isolated `python -I` subprocess; compatible with default `--online` without triggering automatic enrichment; pass `--hermes off` to disable; explicit `--hermes auto|required` excludes `--dynamic`; in `required` mode, a non-`ok` Hermes result preserves the report and exits 4).
+- **One archive sample (APK / IPA):** `fxapk analyze sample.apk --hermes auto --out rn-out`. Hermes defaults to `auto` (when `fxapk-hermes` is installed and HBC v84–v99 bytecode is detected in an Android APK or iOS `.ipa`, it runs offline in an isolated `python -I` subprocess; compatible with default `--online` without triggering automatic enrichment; pass `--hermes off` to disable; with `--dynamic`, the static stage and unpack reanalysis keep the same `--hermes` value (an explicit `off` is not re-enabled; the `fxapk auto` command has no such option and always uses `auto`); in `required` mode, a non-`ok` Hermes result preserves the report and exits 4).
 - The check prioritizes `.hbc` members, then considers `assets/index.android.bundle` and `assets/**/*.bundle` in Android APKs or `.jsbundle` / `.bundle` files under `Payload/<App>.app/` in iOS `.ipa` archives only if the HBC header passes (plain JS is skipped). `meta.hermes_analysis` records inspection results, bytecode versions, and host-only candidates (`host_only=true`; `digest` projects counts and allowlisted coverage gaps only, never raw URLs or queries), while local `report.json` `endpoints` receive full `scheme://host:port/path?query` URLs (stripping `#fragment` only) plus companion `domain`/`ip` `derived-hermes` static candidates (`runtime_observed=false`), generating `review`-tier leads while staying strictly isolated from direct, runtime, auto-enrichment, or closure evidence.
 
 - `fxapk-mcp`: local read-only MCP stdio server requiring `--corpus-root <corpus-dir>` at startup (e.g., `fxapk-mcp --corpus-root /path/to/corpus`). Exposes eight redacted read-only tools (`corpus_match`, `evidence_slice`, `blocked_claims`, `five_layer_attribution`, `provider_roles`, `evidenced_actionability`, `subpoena_receipts`, `decode_provenance`) with no network listener, no writes, strict allowlist projection (no raw targets, recipients, custody refs, paths, or keys/IVs/AAD/plaintext), and zero-write verified reuse of a pre-existing checkpointed derived SQLite index (`mode=ro&immutable=1`) after bounded JSONL+catalog validation, row-by-row digest authentication, and verifying no `-wal`/`-shm`/`-journal` sidecars (falling back transparently to authoritative JSONL otherwise). Pair with a matching core checkout for all eight tools (`provider_roles`, `evidenced_actionability`, and `subpoena_receipts` return `unavailable` on older cores lacking those APIs). Not published to PyPI; see [plugins/fxapk-mcp/README.md](plugins/fxapk-mcp/README.md).

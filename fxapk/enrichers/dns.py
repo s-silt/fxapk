@@ -34,7 +34,7 @@ from typing import Any
 
 from fxapk.config.fetch import _ip_is_blocked
 from fxapk.core.redact import redact_url, safe_exception_diagnostic
-from fxapk.core.enrichment import safe_error_type
+from fxapk.core.enrichment import raise_if_cancelled, safe_error_type
 from fxapk.core.models import Endpoint, EnrichmentResult
 from fxapk.core.registry import BaseEnricher
 from fxapk.enrichers import _cache, _http
@@ -306,6 +306,7 @@ def _resolve_socket(domain: str) -> tuple[list[str], list[str], list[dict[str, s
     answer_rows: list[dict[str, object]] = []
     v4_exc: Exception | None = None
     try:
+        raise_if_cancelled()
         name, aliases, addrs = socket.gethostbyname_ex(domain)
         cnames = [c for c in aliases if isinstance(c, str) and c]
         if isinstance(name, str) and name and name.lower().rstrip(".") != domain.lower().rstrip("."):
@@ -318,6 +319,7 @@ def _resolve_socket(domain: str) -> tuple[list[str], list[str], list[dict[str, s
 
     if v6_enabled:
         try:
+            raise_if_cancelled()
             infos = socket.getaddrinfo(domain, None, socket.AF_INET6, socket.SOCK_STREAM)
             for row in infos:
                 sockaddr = row[4]

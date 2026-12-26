@@ -1355,3 +1355,340 @@ def test_a16_digest_redact_preserves_distinct_keys_after_path_scrub() -> None:
     assert "bob" not in json.dumps(redacted, ensure_ascii=False)
     assert sum(v["total"] for v in summary.values()) == 6
     assert summary["pcap"] == {"total": 1, "admitted": 1}
+
+
+def test_a16_digest_redact_covers_chain_recipe_selection_and_package_fields() -> None:
+    """A16 补强（变异存活 DG2/DG6/DG7/DG15/DG21）：这些投影字段里的固定形态隐私须遮蔽。
+
+    - control_chains.source_url 路径段里的手机号（redact_url 保留路径，靠后续 PII 清洗）；
+    - control_chains.decode_chain / crypto_recipe 文本里的邮箱与 URL 查询串；
+    - closure.target_selection 计数值以外的文本；
+    - 包名中的手机号形态片段。
+    本地 report 原值不变，redact=False 保留原值。
+    """
+    phone = "139" + "0" * 8  # 合成号码，运行时拼接
+    email = "ops@example.test"
+    report: dict[str, object] = {
+        "meta": {
+            "package_name": f"com.example.u{phone}",
+            "control_chains": [
+                {
+                    "source_url": f"https://cfg.example.test/u/{phone}/cfg.bin?token=PATHTOK",
+                    "artifact_sha256": "d" * 64,
+                    "backends": [],
+                    "decode_chain": [f"base64 from {email}", "https://k.example.test/x?sig=DCSIG"],
+                    "crypto_recipe": {"note": f"key from {email}", "source": "https://k.example.test/r?k=CRSIG"},
+                },
+            ],
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "gaps": [],
+                "target_selection": {"scope_excluded": [f"contact {email}"], "truncated": 2},
+            },
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    import copy
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (phone, email, "PATHTOK", "DCSIG", "CRSIG"):
+        assert leaked not in blob, f"leaked {leaked!r}"
+    chain = d["control_chains"][0]
+    assert chain["source_url"].startswith("https://cfg.example.test/u/")
+    assert chain["decode_chain"][0].startswith("base64 from ")
+    assert d["closure"]["target_selection"]["truncated"] == 2
+    assert d["package"].startswith("com.example.u")
+    assert report == original
+    raw = build_digest(report, redact=False)
+    raw_blob = json.dumps(raw, ensure_ascii=False)
+    assert phone in raw["package"] and email in raw_blob
+
+
+def test_a16_remote_config_artifacts_stay_local_and_never_reach_digest() -> None:
+    """remote_config_artifacts 只留在本地报告（用户确认维持原设计）：digest 不输出该段，也不出现其中任何值。
+
+    其 URL、后端、解码链与加密配方经 control_chains 投影并清洗（见上一用例）。
+    """
+    import copy
+    report: dict[str, object] = {
+        "meta": {
+            "package_name": "app.example.test",
+            "remote_config_artifacts": [
+                {
+                    "source_url": "https://cfg.example.test/c.bin?token=RCATOKEN",
+                    "sha256": "e" * 64,
+                    "size": 42,
+                    "decoded": True,
+                    "decode_chain": ["aes-cbc"],
+                    "domains": ["backend-rca.example.test"],
+                    "ips": [],
+                    "stored_path": r"C:\Users\analyst_rca\out\cfg.bin",
+                    "fields": {"api_secret": "RCAFIELDSECRET", "admin_mail": "rca@example.test"},
+                    "transforms": [],
+                    "material": {"key_hex": "RCAKEYMATERIAL"},
+                    "gaps": [],
+                }
+            ],
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    original = copy.deepcopy(report)
+    for redact in (True, False):
+        d = build_digest(report, redact=redact)
+        assert "remote_config_artifacts" not in d
+        blob = json.dumps(d, ensure_ascii=False)
+        for value in ("RCATOKEN", "RCAFIELDSECRET", "rca@example.test", "RCAKEYMATERIAL", "analyst_rca"):
+            assert value not in blob, (redact, value)
+    assert report == original
+
+
+def test_a16_identifier_keys_mask_phone_or_id_shaped_values_but_keep_hashes() -> None:
+    """标识键（id/status/check_id/哈希）取值整体为手机号或 18 位证件号形态时照常遮蔽；哈希与枚举原样。"""
+    phone = "138" + "0" * 8  # 合成号码，运行时拼接
+    id_card = "1" * 17 + "X"
+    sha = "1234567890123456" + "a" * 48
+    report: dict[str, object] = {
+        "meta": {
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "gaps": [],
+                "checks": [
+                    {"id": phone, "status": "warn", "reason": "synthetic"},
+                    {"id": id_card, "status": "ok", "check_id": sha},
+                    {"id": "B1-2.origin", "status": "fail", "sha256": sha},
+                    {"id": "check.20261222123456", "status": "ok", "license_no": "LIC-12345678901234"},
+                ],
+            }
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    assert phone not in blob and id_card not in blob
+    checks = d["closure"]["checks"]
+    assert [c["status"] for c in checks] == ["warn", "ok", "fail", "ok"]
+    assert checks[1]["check_id"] == sha and checks[2]["sha256"] == sha
+    assert checks[2]["id"] == "B1-2.origin"
+    # 含长数字串但非手机号/证件号整体形态的标识仍原样（放行规则本身仍生效）。
+    assert checks[3]["id"] == "check.20261222123456"
+    assert checks[3]["license_no"] == "LIC-12345678901234"
+    raw = build_digest(report, redact=False)
+    assert raw["closure"]["checks"][0]["id"] == phone
+
+
+def test_a16_identifier_keys_mask_embedded_phone_plus86_and_card_shaped_digits() -> None:
+    """标识键取值中以分隔符隔开的手机号（含 86/+86/0086 前缀）、18 位证件号和 16–19 位卡号形态数字段照常遮蔽。
+
+    合法哈希、规则编号、枚举、统一社会信用代码与备案号原样；本地报告原值与 redact=False 输出不变。
+    """
+    phone = "139" + "0" * 8  # 合成号码，运行时拼接
+    card16 = "6222" + "0" * 12
+    card19 = "6217" + "1" * 15
+    id_card = "1" * 17 + "X"
+    sha = "1234567890123456" + "a" * 48
+    algo_digest = "sha256:" + "b" * 10 + "1234567890123" + "c" * 41
+    phone_in_hash = "sha256:" + "a" * 10 + phone + "b" * 43
+    md5_with_card = "md5:" + "e" * 8 + card16 + "f" * 8
+    uscc = "91350100M000100Y43"
+    icp = "京ICP备12345678号-1"
+    leaky = {
+        "embedded_dot": f"check.{phone}",
+        "embedded_cjk": f"号码{phone}",
+        "embedded_letter": f"user{phone}x",
+        "plus86": f"+86{phone}",
+        "prefix0086": f"0086{phone}",
+        "card16": f"card-{card16}",
+        "card19": card19,
+        "id_in_token": f"id.{id_card}",
+        "fake_algo_prefix": f"user{phone}x:" + "a" * 32,
+        "wrong_hash_length": "sha256:" + "a" * 10 + phone + "b" * 11,
+        "otp_kv": "otp:" + "4" * 6,
+        "otp_cn": "验证码:" + "5" * 6,
+    }
+    checks: list[dict[str, str]] = [
+        {"id": value, "status": "warn", "reason": "synthetic"} for value in leaky.values()
+    ]
+    checks += [
+        {"id": "B1-2.origin", "status": "ok", "check_id": sha, "sha256": sha},
+        {"id": "check.20261222123456", "status": "fail", "digest": algo_digest},
+        {"id": "license", "status": "ok", "license_no": uscc},
+        {"id": "icp", "status": "ok", "license_no": icp},
+        {"id": "ts", "status": "ok", "return_id": "ret-1798000000000"},
+        {"id": "hash-forms", "status": "ok", "digest": phone_in_hash, "chain_hash": md5_with_card,
+         "prev_hash": "a" * 10 + phone + "b" * 43},
+    ]
+    report: dict[str, object] = {
+        "meta": {"closure": {"status": "partial", "targets": [], "gaps": [], "checks": checks}},
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    import copy
+
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    leaked_blob = json.dumps(d["closure"]["checks"][: len(leaky)], ensure_ascii=False)
+    for leaked in (phone, card16, card19, id_card, "4" * 6, "5" * 6):
+        assert leaked not in leaked_blob, leaked
+    out = d["closure"]["checks"]
+    assert len(out) == len(checks)
+    assert [c["status"] for c in out] == [c["status"] for c in checks]
+    assert out[0]["id"].startswith("check.")
+    assert out[3]["id"].startswith("+")
+    tail = out[len(leaky):]
+    assert tail[0] == {"id": "B1-2.origin", "status": "ok", "check_id": sha, "sha256": sha}
+    assert tail[1]["id"] == "check.20261222123456" and tail[1]["digest"] == algo_digest
+    assert tail[2]["license_no"] == uscc
+    assert tail[3]["license_no"] == icp
+    assert tail[4]["return_id"] == "ret-1798000000000"
+    assert tail[5]["digest"] == phone_in_hash
+    assert tail[5]["chain_hash"] == md5_with_card
+    assert tail[5]["prev_hash"] == "a" * 10 + phone + "b" * 43
+    assert report == original
+    raw = build_digest(report, redact=False)
+    assert [c["id"] for c in raw["closure"]["checks"][: len(leaky)]] == list(leaky.values())
+
+
+def test_a48_digest_redacts_cn_otp_keys_and_control_chain_passthrough_fields() -> None:
+    """结构化 / JSON 文本里的中文验证码键值，以及 control_chains 的 artifact_sha256、material.complete 都经清洗；合法哈希原样。"""
+    otp_struct, otp_json, otp_sha, otp_material = "1" * 6, "2" * 6, "3" * 6, "4" * 6
+    otp_sms_key = "6" * 6
+    otp_in_key, otp_under_key = "7" * 6, "8" * 6
+    sha = "c" * 64
+    report: dict[str, object] = {
+        "meta": {
+            "closure": {
+                "status": "partial",
+                "targets": [],
+                "gaps": ['{"验证码":"' + otp_json + '"}'],
+                "checks": [{"id": "otp-check", "status": "warn", "验证码": otp_struct, "短信验证码": otp_sms_key,
+                            f"otp:{otp_in_key}短信验证码": otp_under_key}],
+            },
+            "control_chains": [
+                {"source_url": "https://cfg.example.test/c.bin", "artifact_sha256": "otp:" + otp_sha,
+                 "material": {"complete": "otp=" + otp_material}, "gaps": [], "backends": []},
+                {"source_url": "https://cfg.example.test/d.bin", "artifact_sha256": sha,
+                 "material": {"complete": True}, "gaps": [], "backends": []},
+            ],
+        },
+        "leads": [],
+        "endpoints": [],
+        "findings": [],
+    }
+    import copy
+
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (otp_struct, otp_json, otp_sha, otp_material, otp_sms_key, otp_in_key, otp_under_key):
+        assert leaked not in blob, leaked
+    assert d["closure"]["checks"][0]["id"] == "otp-check"
+    assert d["control_chains"][1]["artifact_sha256"] == sha
+    assert d["control_chains"][1]["material"] == {"complete": True}
+    assert report == original
+    raw = json.dumps(build_digest(report, redact=False), ensure_ascii=False)
+    assert otp_sha in raw and otp_material in raw
+
+
+def test_a48_digest_masks_letter_bounded_id_lead_url_path_pii_and_matrix_params() -> None:
+    """标识键里字母相邻的证件号、非高敏线索 URL 路径中的 OTP/手机号、URL 路径段矩阵参数都不外发；本地原值不变。"""
+    import copy
+
+    from fxapk.core.redact import redact_url
+
+    id_card = "1" * 17 + "X"
+    phone = "137" + "0" * 8
+    otp = "9" * 6
+    report: dict[str, object] = {
+        "meta": {
+            "control_chains": [
+                {"source_url": "https://cfg.example.test/app;jsessionid=MATRIXSECRET/c.bin",
+                 "artifact_sha256": "ID" + id_card, "material": {"complete": True}, "gaps": [], "backends": []},
+            ],
+        },
+        "leads": [
+            {"category": "REMOTE_CONFIG", "value": f"https://cfg.example.test/otp:{otp}/u/{phone}/config.json",
+             "advice": "待核", "confidence": "LOW"},
+            {"category": "REMOTE_CONFIG", "value": "https://cfg.example.test/s;jsessionid=LEADMATRIX/x.json",
+             "advice": "待核", "confidence": "LOW"},
+        ],
+        "endpoints": [],
+        "findings": [],
+    }
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (id_card, otp, phone, "MATRIXSECRET", "LEADMATRIX"):
+        assert leaked not in blob, leaked
+    values = sorted(lead["value"] for lead in d["leads"])
+    assert all(v.startswith("https://cfg.example.test/") for v in values)
+    assert d["control_chains"][0]["source_url"].startswith("https://cfg.example.test/app;")
+    assert report == original
+    raw_blob = json.dumps(build_digest(report, redact=False), ensure_ascii=False)
+    assert "MATRIXSECRET" in raw_blob and otp in raw_blob
+    assert redact_url("https://h.example.test/a;sid=S1/b;v=2?q=1", include_fingerprint=False) == (
+        "https://h.example.test/a;***/b;***?***"
+    )
+
+
+def test_a48_config_key_url_values_are_scrubbed_including_protocol_relative_and_key_side_urls() -> None:
+    """CONFIG_KEY：值里的 URL 路径 OTP、首个等号前的 URL 矩阵参数、协议相对 URL 的矩阵参数与查询串都不外发。"""
+    import copy
+
+    otp = "5" * 6
+    leads = [
+        {"category": "CONFIG_KEY", "value": f"apiUrl=https://cfg.example.test/otp:{otp}/a;sid=SIDONE",
+         "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "https://cfg.example.test/config;sid=SIDTWO",
+         "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "apiUrl=//cfg.example.test/a;sid=SIDTHREE?q=QVALUE",
+         "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "channel=huawei", "advice": "待核", "confidence": "LOW"},
+        {"category": "CONFIG_KEY", "value": "otp=" + "3" * 6, "advice": "待核", "confidence": "LOW"},
+    ]
+    report: dict[str, object] = {"meta": {}, "leads": leads, "endpoints": [], "findings": []}
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    blob = json.dumps(d, ensure_ascii=False)
+    for leaked in (otp, "SIDONE", "SIDTWO", "SIDTHREE", "QVALUE", "3" * 6):
+        assert leaked not in blob, leaked
+    values = {lead["value"] for lead in d["leads"]}
+    assert "channel=huawei" in values
+    assert any(v.startswith("apiUrl=//cfg.example.test/a;***?***") for v in values)
+    assert any(v.startswith("https://cfg.example.test/config;***") for v in values)
+    assert report == original
+    raw_blob = json.dumps(build_digest(report, redact=False), ensure_ascii=False)
+    assert "SIDTWO" in raw_blob and otp in raw_blob
+
+
+def test_a48_lead_values_mask_otp_but_keep_investigation_anchors() -> None:
+    """各类别线索 value 中的字面 OTP 键值遮蔽；转发目标号码与运营方邮箱等调证锚点按现行约定保留。"""
+    import copy
+
+    otp = "6" * 6
+    forward_to = "1" + "3" * 2 + "0" * 8  # 合成号码，运行时拼接
+    leads = [
+        {"category": "SMS_FORWARDING", "value": f"正文命中6位验证码={otp}  → 转发", "advice": "待核", "confidence": "LOW"},
+        {"category": "SMS_FORWARDING", "value": f"destinationAddress={forward_to}", "advice": "待核", "confidence": "LOW"},
+        {"category": "CONTACT", "value": "邮箱：ops@example.test", "advice": "待核", "confidence": "LOW"},
+    ]
+    report: dict[str, object] = {"meta": {}, "leads": leads, "endpoints": [], "findings": []}
+    original = copy.deepcopy(report)
+    d = build_digest(report, redact=True)
+    values = [lead["value"] for lead in d["leads"]]
+    assert all(otp not in v for v in values)
+    assert any(v.startswith("正文命中6位验证码=[REDACTED]") for v in values)
+    assert f"destinationAddress={forward_to}" in values
+    assert "邮箱：ops@example.test" in values
+    assert report == original
+    raw_values = [lead["value"] for lead in build_digest(report, redact=False)["leads"]]
+    assert any(otp in v for v in raw_values)

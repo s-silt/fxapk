@@ -2,6 +2,8 @@
 
 Offline Flutter AOT analysis with a prepared Blutter executable. Installed as an
 optional `fxapk.plugins` distribution; core analysis remains usable without it.
+It requires fxapk core 2.0.0 or later and is installed from a GitHub Release
+attachment wheel or the editable source install below.
 Full Blutter/Docker disassembly analyzes Android ARM64 `libapp.so`, using the
 same APK's `libflutter.so` to identify Dart. Android APK `--flutter auto`
 Docker-free fallback also requires the paired `libflutter.so` ELF in the APK,

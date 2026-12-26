@@ -67,12 +67,17 @@ def query_whois(domain: str) -> dict[str, str | None]:
     （区分"网络失败"与"查无记录"是铁律要求）。
 
     传 ``ignore_socket_errors=False`` 让网络失败真正抛异常；老版库无此形参则退回默认调用。
+    富化调度期间请求取消后不再发起查询（含旧版形参重试）。
     """
+    from fxapk.core.enrichment import raise_if_cancelled
+
+    raise_if_cancelled()
     import whois  # 延迟导入：缓存命中或离线时无需该依赖
 
     try:
         record = whois.whois(domain, timeout=WHOIS_TIMEOUT, ignore_socket_errors=False)
     except TypeError:  # 旧版 python-whois 无 ignore_socket_errors 形参
+        raise_if_cancelled()
         record = whois.whois(domain, timeout=WHOIS_TIMEOUT)
     return _extract(record)
 

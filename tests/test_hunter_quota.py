@@ -378,3 +378,146 @@ def test_readonly_and_permanent_permission_error_fail_fast_as_store_unavailable(
             pass
     assert time.monotonic() - t2 < 2.0
     assert acl_exc.value.category == "hunter_quota_store_unavailable"
+
+
+@pytest.mark.parametrize("phone", ["138****0000", "+86138****0000", "1380013****"])
+def test_masked_account_phone_is_a_usable_account_identity(phone):
+    """平台只返回打码手机号时仍能识别账号并记账；打码值本身不落库、不进回执。"""
+    session = Session(account(phone=phone))
+    result, receipt = run(session)
+    assert result.data["_source_status"] == "no_record"
+    assert len(session.calls) == 2
+    assert used() == 10
+    assert phone not in json.dumps(receipt)
+    assert phone.encode() not in quota.quota_path().read_bytes()
+
+
+def test_account_fingerprint_is_stable_per_identity_and_unchanged_for_full_numbers():
+    """同一打码值得到同一指纹、不同打码值互不相同；完整手机号的指纹算法不变（已有配额库继续可用）。"""
+    import hashlib
+
+    full = quota.account_balance(account(phone="10000000000"))[0]
+    assert full == hashlib.sha256(b"hunter-personal:10000000000").hexdigest()
+    masked = quota.account_balance(account(phone=" 138****0000 "))[0]
+    assert masked == hashlib.sha256(b"hunter-personal:138****0000").hexdigest()
+    assert masked == quota.account_balance(account(phone="138****0000"))[0]
+    assert len({full, masked, quota.account_balance(account(phone="139****0000"))[0]}) == 3
+
+
+@pytest.mark.parametrize("phone", ["***********", "13*********", "138****", "138****0000****1", "138 **** 0000", "abc****0000"])
+def test_identity_without_enough_visible_digits_or_phone_shape_is_unknown(phone):
+    """全部打码、可见数字不足 4 位、长度或字符不符合手机号形态的值都不算账号标识。"""
+    with pytest.raises(quota.HunterQuotaError) as error:
+        quota.account_balance(account(phone=phone))
+    assert error.value.category == "hunter_account_identity_unknown"
+    session = Session(account(phone=phone))
+    assert run(session)[0].data["_source_status"] == "failed"
+    assert len(session.calls) == 1
+
+
+def test_owner_only_mode_strips_everything_but_owner_read_write():
+    assert quota._owner_only_mode(0o100644) == 0o600
+    assert quota._owner_only_mode(0o664) == 0o600
+    assert quota._owner_only_mode(0o755) == 0o600
+    assert quota._owner_only_mode(0o600) == 0o600
+    assert quota._owner_only_mode(0o400) == 0o400
+    assert quota._owner_only_mode(0o040) == 0
+
+
+def test_restrict_to_owner_only_tightens_and_never_adds_bits(tmp_path, monkeypatch):
+    """权限收紧的判定逻辑（用替身 os 驱动，任何平台都能跑）：POSIX 上新建文件用独占创建加 0600；文件已存在时不重新打开、只减不加（只读的 0444 也收紧成 0400）；目录等非普通文件不改权限、直接报错；非 POSIX 不动。"""
+    from types import SimpleNamespace
+
+    calls: list[tuple] = []
+    state = {"mode": 0o100600, "exists": False}
+
+    def _open(path, flags, mode=0o777):
+        calls.append(("open", flags, mode))
+        if state["exists"]:
+            raise FileExistsError(path)
+        return 99
+
+    def _fake_os(name: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            name=name, O_RDWR=os.O_RDWR, O_CREAT=os.O_CREAT, O_EXCL=os.O_EXCL,
+            open=_open,
+            close=lambda fd: calls.append(("close", fd)),
+            stat=lambda path: SimpleNamespace(st_mode=state["mode"]),
+            chmod=lambda path, mode: calls.append(("chmod", mode)),
+        )
+
+    target = tmp_path / "quota.sqlite3"
+    exclusive = ("open", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    monkeypatch.setattr(quota, "os", _fake_os("posix"))
+    quota._restrict_to_owner(target, create=True)
+    assert calls == [exclusive, ("close", 99)]
+    state["exists"] = True
+    for mode, expected in ((0o100644, [("chmod", 0o600)]), (0o100444, [("chmod", 0o400)]),
+                           (0o100755, [("chmod", 0o600)]), (0o100600, []), (0o100400, [])):
+        for create in (True, False):
+            calls.clear()
+            state["mode"] = mode
+            quota._restrict_to_owner(target, create=create)
+            assert calls == ([exclusive] if create else []) + expected
+    for mode in (0o040755, 0o010644):
+        for create in (True, False):
+            calls.clear()
+            state["mode"] = mode
+            with pytest.raises(OSError) as error:
+                quota._restrict_to_owner(target, create=create)
+            assert type(error.value) is OSError
+            assert calls == ([exclusive] if create else [])
+    calls.clear()
+    state["mode"] = 0o100666
+    monkeypatch.setattr(quota, "os", _fake_os("nt"))
+    quota._restrict_to_owner(target, create=True)
+    assert calls == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 权限位只在 POSIX 文件系统上可验证")
+def test_quota_store_files_are_owner_only_on_posix(tmp_path, monkeypatch):
+    """配额库与锁文件创建即为 0600；已存在且权限更宽的文件在下次使用时被收紧。"""
+    import stat
+
+    db_path = tmp_path / "private" / "quota.sqlite3"
+    lock_path = db_path.with_suffix(".lock")
+    monkeypatch.setenv("FXAPK_HUNTER_QUOTA_DB", str(db_path))
+    previous = os.umask(0o022)
+    try:
+        assert run()[0].data["_source_status"] == "no_record"
+        assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(lock_path).st_mode) == 0o600
+        os.chmod(db_path, 0o644)
+        os.chmod(lock_path, 0o664)
+        assert run()[0].data["_source_status"] == "no_record"
+        assert stat.S_IMODE(os.stat(db_path).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(lock_path).st_mode) == 0o600
+        os.chmod(lock_path, 0o444)
+        quota._restrict_to_owner(lock_path, create=True)
+        assert stat.S_IMODE(os.stat(lock_path).st_mode) == 0o400
+        folder = tmp_path / "private" / "folder"
+        folder.mkdir(mode=0o755)
+        with pytest.raises(OSError):
+            quota._restrict_to_owner(folder, create=True)
+        assert stat.S_IMODE(os.stat(folder).st_mode) == 0o755
+    finally:
+        os.umask(previous)
+
+
+def test_quota_store_restricts_lock_file_then_database_before_use(monkeypatch):
+    """接线：每次打开配额库都先以“可新建”方式处理锁文件（此时锁文件还没有被创建或打开）、再同样处理数据库文件，然后才连接数据库。"""
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        quota, "_restrict_to_owner",
+        lambda path, *, create=False: calls.append((path.name, create, path.exists())),
+    )
+    real_connect = sqlite3.connect
+
+    def _connect(path, *args, **kwargs):
+        calls.append(("connect",))
+        return real_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(quota.sqlite3, "connect", _connect)
+    with quota.quota_store():
+        pass
+    assert calls == [("quota.lock", True, False), ("quota.sqlite3", True, False), ("connect",)]

@@ -3,20 +3,42 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
+import threading
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-_SINK: ContextVar[tuple[Path, list[dict[str, Any]]] | None] = ContextVar("response_evidence", default=None)
+RAW_RESPONSES_DIR = "raw-responses"
+MAX_ARTIFACT_BYTES = 4 * 1024**2
+MAX_RETAINED_BYTES = 32 * 1024**2
+MAX_RETAINED_ARTIFACTS = 256
+
+
+@dataclass
+class _Sink:
+    directory: Path
+    artifacts: list[dict[str, Any]]
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    retained_bytes: int = 0
+    retained_count: int = 0
+
+
+_SINK: ContextVar[_Sink | None] = ContextVar("response_evidence", default=None)
 
 
 @contextmanager
 def capture_responses(root: Path | None) -> Iterator[list[dict[str, Any]]]:
+    """Collect retained bodies under ``<parent>/raw-responses``; ``relpath`` is relative to that parent."""
     artifacts: list[dict[str, Any]] = []
-    token = _SINK.set((root, artifacts) if root is not None else None)
+    sink = None
+    if root is not None:
+        directory = root if root.name == RAW_RESPONSES_DIR else root / RAW_RESPONSES_DIR
+        sink = _Sink(directory, artifacts)
+    token = _SINK.set(sink)
     try:
         yield artifacts
     finally:
@@ -27,7 +49,6 @@ def retain_response(response: Any) -> None:
     sink = _SINK.get()
     if sink is None:
         return
-    root, artifacts = sink
     body = response.content
     if not isinstance(body, bytes):
         return
@@ -38,15 +59,22 @@ def retain_response(response: Any) -> None:
     parsed = urlsplit(str(getattr(response, "url", "")))
     # Paths, query strings, userinfo and headers can contain credentials.
     entry["source_origin"] = f"{parsed.scheme}://{parsed.hostname}" if parsed.hostname else ""
-    try:
-        root.mkdir(parents=True, exist_ok=True)
-        name = f"{entry['sha256']}-{uuid4().hex}.body"
-        with (root / name).open("xb") as stream:
-            stream.write(body)
-        entry.update(status="retained", relpath=f"raw-responses/{name}")
-    except OSError:
-        entry.update(status="failed", reason="response_evidence_write_failed")
-    artifacts.append(entry)
+    with sink.lock:
+        if (len(body) > MAX_ARTIFACT_BYTES or sink.retained_count >= MAX_RETAINED_ARTIFACTS
+                or sink.retained_bytes + len(body) > MAX_RETAINED_BYTES):
+            entry.update(status="skipped", reason="response_evidence_limit_exceeded")
+        else:
+            try:
+                sink.directory.mkdir(parents=True, exist_ok=True)
+                name = f"{entry['sha256']}-{uuid4().hex}.body"
+                with (sink.directory / name).open("xb") as stream:
+                    stream.write(body)
+                entry.update(status="retained", relpath=f"{RAW_RESPONSES_DIR}/{name}")
+                sink.retained_bytes += len(body)
+                sink.retained_count += 1
+            except OSError:
+                entry.update(status="failed", reason="response_evidence_write_failed")
+        sink.artifacts.append(entry)
 
 
 def verify_retention(evidence: object, directory: Path) -> bool:

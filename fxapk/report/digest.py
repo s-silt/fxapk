@@ -71,6 +71,14 @@ _WIN_USER_TRAIL_RE = re.compile(
 )
 _HEX_FP_RE = re.compile(r"^[0-9a-fA-F]+$")
 _SKIP_SAFE_RE = re.compile(r"[A-Za-z0-9_.:+\-\u4e00-\u9fff]{1,160}")
+_SKIP_HASH_FORM_RE = re.compile(
+    r"(?i:md5:)?[0-9a-fA-F]{32}|(?i:sha-?1:)?[0-9a-fA-F]{40}|(?i:sha-?256:)?[0-9a-fA-F]{64}"
+    r"|(?i:sha-?384:)?[0-9a-fA-F]{96}|(?i:sha-?512:)?[0-9a-fA-F]{128}"
+)
+_SKIP_PII_VALUE_RE = re.compile(
+    r"(?<!\d)(?:(?:00)?86)?1[3-9]\d{9}(?!\d)"
+    r"|(?<!\d)(?:\d{17}[\dXx]|\d{16,19})(?!\d)"
+)
 _OBJECT_STORE_URL_RE = re.compile(r'(?i)(?<![A-Za-z0-9_])(?:s3|gs|oss|cos|obs)://[^\s"<>\`]+')
 _OTP_KEY_NAMES = frozenset({
     "otp", "sms_code", "smscode", "verify_code", "verifycode", "vcode", "passcode",
@@ -78,7 +86,7 @@ _OTP_KEY_NAMES = frozenset({
 _OTP_DIGITS_RE = re.compile(r"^\s*\d{4,8}\s*$")
 _OTP_KV_RE = re.compile(
     r"""(?i)((?:["']?(?<![A-Za-z0-9_])(?:otp|sms_code|smscode|verify_code|verifycode|vcode|passcode)(?![A-Za-z0-9_])["']?\s*[:=]\s*["']?"""
-    r"""|验证码\s*[:：=]?\s*["']?))\d{4,8}(?!\d)"""
+    r"""|验证码["']?\s*[:：=]?\s*["']?))\d{4,8}(?!\d)"""
 )
 _TELEGRAM_BOT_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])((?i:bot))?\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"
@@ -218,6 +226,27 @@ def _scrub_text_value(
     return cleaned
 
 
+def _is_url_like(text: str) -> bool:
+    return "://" in text or text.lstrip().startswith("//")
+
+
+def _redact_url_like(text: str) -> str:
+    """含 ``?``/``#``/``@``/``;`` 的 URL（含协议相对 URL）经 ``redact_url``；其余原样。"""
+    stripped = text.strip()
+    if any(ch in stripped for ch in "?#@;"):
+        if stripped.startswith("//"):
+            rendered = redact_url("https:" + stripped)
+            return rendered[len("https:"):] if rendered.startswith("https://") else rendered
+        if "://" in stripped:
+            return redact_url(stripped)
+    return text
+
+
+def _scrub_url_like_value(text: str, pii_flag: list[bool] | None) -> str:
+    """线索 value：URL 先经 ``_redact_url_like``，再做除 URL 外的同一套清洗。"""
+    return _scrub_text_value(_redact_url_like(text), pii_flag, scrub_url=False)
+
+
 def _strip_invalid_service_operators(raw_closure: object, scrubbed_closure: object) -> None:
     """Drop ``actual_service_operator`` from a scrubbed target if the raw evidence failed validation."""
     from fxapk.core.attribution import validate_verified_service_operator
@@ -276,16 +305,22 @@ def _scrub_structure(
         try:
             out: dict[Any, Any] = {}
             for k, v in obj.items():
-                if isinstance(k, str) and k.strip().lower() in _OTP_KEY_NAMES and _is_structured_otp_value(v):
-                    if pii_flag is not None:
-                        pii_flag[0] = True
-                    out[k] = "[REDACTED]"
-                elif (
+                otp_value = (
                     isinstance(k, str)
+                    and (k.strip().lower() in _OTP_KEY_NAMES or k.strip().endswith("验证码"))
+                    and _is_structured_otp_value(v)
+                )
+                if otp_value and pii_flag is not None:
+                    pii_flag[0] = True
+                if (
+                    not otp_value
+                    and isinstance(k, str)
                     and k in _SCRUB_SKIP_KEYS
                     and isinstance(v, str)
                     and _SKIP_SAFE_RE.fullmatch(v) is not None
+                    and (_SKIP_HASH_FORM_RE.fullmatch(v) is not None or _SKIP_PII_VALUE_RE.search(v) is None)
                     and _TELEGRAM_BOT_TOKEN_RE.search(v) is None
+                    and _OTP_KV_RE.search(v) is None
                 ):
                     out[k] = v
                 else:
@@ -299,7 +334,9 @@ def _scrub_structure(
                             suffix += 1
                             candidate = f"{clean_k}#{suffix}"
                         clean_k = candidate
-                    out[clean_k] = _scrub_structure(v, pii_flag, _depth=_depth + 1, _seen=seen)
+                    out[clean_k] = (
+                        "[REDACTED]" if otp_value else _scrub_structure(v, pii_flag, _depth=_depth + 1, _seen=seen)
+                    )
             return out
         finally:
             seen.discard(obj_id)
@@ -398,18 +435,25 @@ def _compact_lead(
                 value = value.strip()
             else:
                 value = redact_value(cat_upper, value)
-        elif cat_upper == "CONFIG_KEY" and isinstance(value, str) and "=" in value:
-            cfg_key, _, cfg_val = value.partition("=")
-            if is_secret_config_value(cfg_key, cfg_val):
-                value = f"{cfg_key}=[REDACTED]"
-            elif "://" in cfg_val and any(ch in cfg_val for ch in ("?", "#", "@")):
-                value = f"{cfg_key}={redact_url(cfg_val)}"
+        elif cat_upper == "CONFIG_KEY" and isinstance(value, str):
+            cfg_key, sep, cfg_val = value.partition("=")
+            if sep and not _is_url_like(cfg_key):
+                if is_secret_config_value(cfg_key, cfg_val):
+                    value = f"{_scrub_text_value(cfg_key, pii_flag)}=[REDACTED]"
+                else:
+                    value = _scrub_text_value(f"{cfg_key}={_redact_url_like(cfg_val)}", pii_flag, scrub_url=False)
+            else:
+                value = _scrub_url_like_value(value, pii_flag)
         else:
             value = redact_value(cat_upper, value)
-            if isinstance(value, str) and "://" in value and any(ch in value for ch in ("?", "#", "@")):
-                value = redact_url(value)
+            if isinstance(value, str) and _is_url_like(value):
+                value = _scrub_url_like_value(value, pii_flag)
         if isinstance(value, str) and _TELEGRAM_BOT_TOKEN_RE.search(value) is not None:
             value = _TELEGRAM_BOT_TOKEN_RE.sub(r"\1[REDACTED]", value)
+        if isinstance(value, str):
+            value, otp_hits = _OTP_KV_RE.subn(r"\1[REDACTED]", value)
+            if otp_hits:
+                pii_flag[0] = True
         subject = _scrub_field(subject, pii_flag)
         where = _scrub_field(where, pii_flag)
         notes = _scrub_field(notes, pii_flag)
@@ -1051,17 +1095,21 @@ def _compact_control_chains(
         transforms = [{"step": t.get("step")} for t in (chain.get("transforms") or []) if isinstance(t, dict)]
         decode_chain = [str(s) for s in (chain.get("decode_chain") or [])]
         crypto_recipe = chain.get("crypto_recipe")
+        artifact_sha256 = chain.get("artifact_sha256")
+        material = {"complete": (chain.get("material") or {}).get("complete", "unknown")}
         if redact:
             backends = _scrub_structure(backends, pii_flag)
             gaps = _scrub_structure(gaps, pii_flag)
             transforms = _scrub_structure(transforms, pii_flag)
             decode_chain = _scrub_structure(decode_chain, pii_flag)
             crypto_recipe = _scrub_structure(crypto_recipe, pii_flag)
+            artifact_sha256 = _scrub_structure({"artifact_sha256": artifact_sha256}, pii_flag)["artifact_sha256"]
+            material = _scrub_structure(material, pii_flag)
         out.append({
             "source_url": source_url,
-            "artifact_sha256": chain.get("artifact_sha256"),
+            "artifact_sha256": artifact_sha256,
             "gaps": gaps,
-            "material": {"complete": (chain.get("material") or {}).get("complete", "unknown")},
+            "material": material,
             "transforms": transforms,
             "decoded": bool(chain.get("decoded")),
             "decode_chain": decode_chain,
@@ -1793,10 +1841,6 @@ def build_digest(report: object, *, redact: bool = True) -> dict[str, Any]:
         digest["runtime_diagnostics"] = diagnostics
     if (rtc_view := _compact_rtc_screen_share(meta.get("rtc_screen_share"))) is not None:
         digest["rtc_screen_share"] = rtc_view
-    if redact and "remote_config_artifacts" in digest:
-        digest["remote_config_artifacts"] = _scrub_structure(
-            digest["remote_config_artifacts"], pii_flag
-        )
     return digest
 
 

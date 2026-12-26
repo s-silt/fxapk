@@ -58,10 +58,17 @@ class RatePolicy:
                 raise ValueError("invalid_rate_window")
 
 
+def _wait_interruptible(seconds: float) -> None:
+    from fxapk.core.enrichment import wait_interruptible
+
+    wait_interruptible(seconds)
+
+
 class RateController:
-    def __init__(self, policy: RatePolicy, *, clock=time.monotonic, wall_clock=time.time, sleep=time.sleep):
+    def __init__(self, policy: RatePolicy, *, clock=time.monotonic, wall_clock=time.time, sleep=None):
         self.policy = policy
-        self.clock, self.wall_clock, self.sleep = clock, wall_clock, sleep
+        self.clock, self.wall_clock = clock, wall_clock
+        self.sleep = sleep if sleep is not None else _wait_interruptible
         self._starts: deque[float] = deque()
         self._active = 0
         self._cooldown = 0.0
