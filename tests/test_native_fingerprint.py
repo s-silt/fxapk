@@ -621,7 +621,7 @@ def test_bugly_weak_anchor_preserved_without_triggering_packing() -> None:
         assert corpus.native_anchor_weakness("lib/arm64-v8a/libBugly.so") is not None
         digest, status = linkage._current_policy_metadata()
         assert status == "complete"
-        assert digest == "c08ab9a3c742d2403e4642ca27131562ebbdf8dc704524f1be2ad75b692465f5"
+        assert digest == "c00f297edd81aa0a41a51f80f342f91f6f6b900f90f92be9ccc61aba3070f6b1"
         cal = load_bundled_rule_calibration()
         assert cal.rule_engine["policy_digest"] == digest
     finally:

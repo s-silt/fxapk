@@ -115,6 +115,19 @@ class ParsedCertDetail:
 
 
 @dataclass(frozen=True)
+class CmsSignerRecord:
+    """Raw SignerInfo fields needed to check the signature; parsing never verifies them."""
+
+    digest_oid: str
+    #: DER of ``signedAttrs`` re-tagged as ``SET OF`` (the bytes the signature covers), if present.
+    signed_attrs: bytes | None
+    signature_oid: str
+    signature: bytes
+    #: DER of the certificate matched to ``sid``; ``None`` when absent or ambiguous.
+    cert_der: bytes | None
+
+
+@dataclass(frozen=True)
 class CmsParseResult:
     content_type_oid: str
     encap_content: bytes | None
@@ -129,6 +142,8 @@ class CmsParseResult:
     #: Subset of ``certificates`` matched to ``SignerInfo.sid`` (order-independent of cert set).
     signer_certificates: tuple[CertInfo, ...] = ()
     signer_cert_details: tuple[ParsedCertDetail, ...] = ()
+    #: One entry per parsed SignerInfo, in ``signerInfos`` order.
+    signer_records: tuple[CmsSignerRecord, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -778,6 +793,13 @@ def _validate_der_subtree(
             )
 
 
+def _algorithm_oid(buf: memoryview, alg: _Tlv) -> str:
+    """OID of an already-validated ``AlgorithmIdentifier``."""
+    _tag, _tlv, start, end, _next = alg
+    oid_tag, oid_start, oid_end, _ = read_der_tlv(buf, start, end, depth=0, allow_ber=True)
+    return decode_oid(bytes(buf[oid_start:oid_end])) if oid_tag == _TAG_OID else ""
+
+
 def _failure(reason: str) -> CmsParseResult:
     return CmsParseResult("", None, (), (), errors=(reason,))
 
@@ -866,6 +888,8 @@ def parse_cms_signed_data(
         seen: set[str] = set()
         signer_count = 0
         signer_ids: list[tuple[str, tuple[str, str] | bytes]] = []
+        signer_raw: list[tuple[str, bytes | None, str, bytes]] = []
+        cert_ders: list[bytes] = []
         stage = 0  # RFC 5652 5.1: [0] certificates, then [1] crls, then signerInfos SET.
         for f_tag, _tlv, f_start, f_end, _n in fields[3:]:
             rank = {_TAG_CTX0: 1, _TAG_CTX1: 2, _TAG_SET: 3}.get(f_tag)
@@ -928,8 +952,13 @@ def parse_cms_signed_data(
                             budget=budget, allow_ber=allow_ber,
                             err_code="cms_signer_info_bad_digest_alg",
                         )
+                        digest_oid = _algorithm_oid(buf, si_kids[k_idx])
                         k_idx += 1
+                        signed_attrs: bytes | None = None
                         if k_idx < len(si_kids) and si_kids[k_idx][0] == _TAG_CTX0:  # signedAttrs
+                            _a_tag, a_tlv, a_start, a_end, a_next = si_kids[k_idx]
+                            if a_next == a_end:  # definite length: re-tag [0] IMPLICIT as SET OF
+                                signed_attrs = b"\x31" + bytes(buf[a_tlv + 1:a_next])
                             k_idx += 1
                         if k_idx + 1 >= len(si_kids):
                             raise DerError("cms_signer_info_truncated")
@@ -938,10 +967,12 @@ def parse_cms_signed_data(
                             budget=budget, allow_ber=allow_ber,
                             err_code="cms_signer_info_bad_sig_alg",
                         )
+                        signature_oid = _algorithm_oid(buf, si_kids[k_idx])
                         sig_tlv = si_kids[k_idx + 1]
                         if sig_tlv[0] == _TAG_OCTET_STRING:
                             if sig_tlv[3] <= sig_tlv[2]:
                                 raise DerError("cms_signer_info_bad_signature")
+                            signature = bytes(buf[sig_tlv[2]:sig_tlv[3]])
                         elif allow_ber and sig_tlv[0] == _TAG_CONSTRUCTED_OCTET_STRING:
                             sig_chunks: list[bytes] = []
                             _octet_chunks(
@@ -950,6 +981,7 @@ def parse_cms_signed_data(
                             )
                             if sum(len(chunk) for chunk in sig_chunks) == 0:
                                 raise DerError("cms_signer_info_bad_signature")
+                            signature = b"".join(sig_chunks)
                         else:
                             raise DerError("cms_signer_info_bad_signature")
                         k_idx += 2
@@ -959,6 +991,7 @@ def parse_cms_signed_data(
                             raise DerError("cms_signer_info_trailing_field")
                         signer_count += 1
                         signer_ids.append(parsed_sid)
+                        signer_raw.append((digest_oid, signed_attrs, signature_oid, signature))
                     except DerError as exc:
                         warnings["cms_signer_info_malformed"] = None
                         logger.debug("Skipping malformed SignerInfo (%s)", exc)
@@ -987,6 +1020,7 @@ def parse_cms_signed_data(
                 seen.add(parsed[1].sha256)
                 certs.append(parsed[0])
                 details.append(parsed[1])
+                cert_ders.append(cert_der)
                 cert_ias_ski.append(_cert_stdlib_ias_and_ski(cert_der))
         if stage < 3:
             warnings["cms_signer_infos_missing"] = None
@@ -995,10 +1029,11 @@ def parse_cms_signed_data(
         return _failure(str(exc))
     signer_certs: list[CertInfo] = []
     signer_details: list[ParsedCertDetail] = []
+    signer_cert_ders: list[bytes | None] = [None] * len(signer_ids)
     if signer_ids and details:
-        by_ias: dict[tuple[str, str], tuple[CertInfo, ParsedCertDetail] | None] = {}
-        by_ski: dict[bytes, tuple[CertInfo, ParsedCertDetail] | None] = {}
-        for c, d, (std_ias, ski) in zip(certs, details, cert_ias_ski):
+        by_ias: dict[tuple[str, str], tuple[CertInfo, ParsedCertDetail, bytes] | None] = {}
+        by_ski: dict[bytes, tuple[CertInfo, ParsedCertDetail, bytes] | None] = {}
+        for c, d, (std_ias, ski), der in zip(certs, details, cert_ias_ski, cert_ders):
             ias_key = std_ias if std_ias is not None else (
                 d.issuer.lower(), d.serial_number.lower().lstrip("0") or "0"
             )
@@ -1007,17 +1042,17 @@ def parse_cms_signed_data(
                 if prev_ias is not None and prev_ias[1].sha256 != d.sha256:
                     by_ias[ias_key] = None
             else:
-                by_ias[ias_key] = (c, d)
+                by_ias[ias_key] = (c, d, der)
             if ski is not None:
                 if ski in by_ski:
                     prev_ski = by_ski[ski]
                     if prev_ski is not None and prev_ski[1].sha256 != d.sha256:
                         by_ski[ski] = None
                 else:
-                    by_ski[ski] = (c, d)
+                    by_ski[ski] = (c, d, der)
         seen_signers: set[str] = set()
-        for sid_kind, sid_val in signer_ids:
-            hit: tuple[CertInfo, ParsedCertDetail] | None = None
+        for signer_index, (sid_kind, sid_val) in enumerate(signer_ids):
+            hit: tuple[CertInfo, ParsedCertDetail, bytes] | None = None
             if sid_kind == "ias" and isinstance(sid_val, tuple):
                 if sid_val in by_ias:
                     hit = by_ias[sid_val]
@@ -1030,6 +1065,8 @@ def parse_cms_signed_data(
                     if hit is None:
                         warnings["cms_signer_cert_ambiguous"] = None
                         continue
+            if hit is not None:
+                signer_cert_ders[signer_index] = hit[2]
             if hit is not None and hit[1].sha256 not in seen_signers:
                 seen_signers.add(hit[1].sha256)
                 signer_certs.append(hit[0])
@@ -1038,4 +1075,8 @@ def parse_cms_signed_data(
         content_type_oid=content_oid, encap_content=encap, certificates=tuple(certs),
         cert_details=tuple(details), warnings=tuple(warnings), signer_count=signer_count,
         signer_certificates=tuple(signer_certs), signer_cert_details=tuple(signer_details),
+        signer_records=tuple(
+            CmsSignerRecord(digest, attrs, sig_oid, sig, der)
+            for (digest, attrs, sig_oid, sig), der in zip(signer_raw, signer_cert_ders)
+        ),
     )

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, cast
 
 from fxapk.core import cms_pkcs7, macho_static
+from fxapk.core.asar_pyinstaller import is_extensionless, looks_like_text
 from fxapk.core.apk import ApkParseError
 from fxapk.core.bounded_io import has_unsafe_link_in_chain, is_symlink_or_reparse_stat, read_limited
 from fxapk.core.models import AnalysisConfig, CertInfo, ComponentSet
@@ -927,6 +928,15 @@ def _text_payload(path: str, data: bytes, out: _Out) -> bytes | None:
     return None if b"\x00" in data[:8192] else data
 
 
+def _extensionless_text_member(member: str, root: str, executable: str | None) -> bool:
+    """``.app`` 内可按内容准入的无扩展名成员：排除主程序、框架/扩展内部与签名目录。"""
+    inner = member[len(root):] if member.startswith(root) else ""
+    return (
+        bool(inner) and member != executable and is_extensionless(inner)
+        and not any(seg in inner for seg in (".framework/", ".appex/", "_CodeSignature/", "SC_Info/"))
+    )
+
+
 def _analyze_app(bundle: _Bundle, out: _Out, *, directory: bool) -> None:
     names = sorted(bundle.sizes)
     summary = out.summary
@@ -1018,6 +1028,8 @@ def _analyze_app(bundle: _Bundle, out: _Out, *, directory: bool) -> None:
                 res = macho_static.parse_macho(data)
                 out.add_macho(res, exec_path)
                 summary["main_executable"] = exec_path
+                summary["main_executable_sha256"] = hashlib.sha256(data).hexdigest()
+                summary["main_executable_size"] = len(data)
                 if not out.package_name and res.code_directory:
                     out.package_name = str(res.code_directory.get("identifier", ""))
     else:
@@ -1110,8 +1122,13 @@ def _analyze_app(bundle: _Bundle, out: _Out, *, directory: bool) -> None:
             if low.endswith(".jsbundle")
             else (MAX_PLIST_BYTES if low.endswith((".plist", ".entitlements")) else MAX_SINGLE_TEXT_FILE)
         )
-        if not low.endswith(_TEXT_ELIGIBLE) or size > size_cap:
+        extless = not low.endswith(_TEXT_ELIGIBLE)
+        if (extless and not _extensionless_text_member(member, root, root + str(summary.get("executable") or ""))) or size > size_cap:
             continue
+        if extless and not directory:
+            head = bundle.head(member, 4096)
+            if head is None or not looks_like_text(head):
+                continue
         if out.files_bytes >= MAX_FILES_SNAPSHOT_BYTES:
             out.summary["files_omitted_budget"] = out.summary.get("files_omitted_budget", 0) + 1
             out.read_failures[member] = "decompression_budget"
@@ -1389,7 +1406,8 @@ def _load_dir(path: Path, config: AnalysisConfig) -> SnapshotContext:
     hashed: list[str] = []
     excluded: list[str] = []
 
-    def wanted(rel: str, size: int) -> bool:
+    def wanted(rel: str, data: bytes) -> bool:
+        size = len(data)
         low = rel.lower()
         if rel == state["exec"]:
             return size <= MAX_MACHO_BYTES
@@ -1404,7 +1422,11 @@ def _load_dir(path: Path, config: AnalysisConfig) -> SnapshotContext:
             return size <= MAX_JSBUNDLE_TEXT_FILE and bundle.heads.get(rel, b"")[:8] not in _HBC_MAGICS
         if low.endswith((".plist", ".entitlements")):
             return size <= MAX_PLIST_BYTES
-        return size <= MAX_SINGLE_TEXT_FILE and low.endswith(_TEXT_ELIGIBLE)
+        if size > MAX_SINGLE_TEXT_FILE:
+            return False
+        if low.endswith(_TEXT_ELIGIBLE):
+            return True
+        return root is not None and _extensionless_text_member(rel, root, state["exec"]) and looks_like_text(data)
 
     def captured() -> Iterator[tuple[str, bytes]]:
         for rel, member, st_entry in entries:
@@ -1434,7 +1456,7 @@ def _load_dir(path: Path, config: AnalysisConfig) -> SnapshotContext:
                     state["exec"] = f"{root}{exe}"
             if rel.lower().endswith((".jsbundle", ".bundle", ".hbc")):
                 bundle.heads[rel] = data[:8]
-            if wanted(rel, len(data)) and state["kept_bytes"] + len(data) <= max_kept:
+            if wanted(rel, data) and state["kept_bytes"] + len(data) <= max_kept:
                 bundle.kept[rel] = data
                 state["kept_bytes"] += len(data)
             hashed.append(rel)

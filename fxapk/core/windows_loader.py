@@ -593,6 +593,11 @@ def _inspect_overlay(data: bytes, pe_res: pe_static.PeParseResult, member: str, 
                 ):
                     unrecognized = True
                 continue
+        installer = _installer_overlay_kind(data, lo, hi)
+        if installer is not None:
+            # 已识别的安装器载荷：内部文件未展开，可见性记 partial（另有覆盖缺口），不再当未知附加数据。
+            out.summary["installer_overlay"] = installer
+            continue
         unrecognized = True
     if unrecognized:
         out.summary["has_unrecognized_overlay"] = True
@@ -739,6 +744,126 @@ def _inspect_sideload_dlls(
             entry["ambiguous_case_collision"] = True
         hits.append(entry)
     return hits
+
+
+#: 伴生 DLL 字符串最多提取几个（未签名 / 签名方与主程序不同者优先）。
+MAX_SIDELOAD_STRING_DLLS = 2
+
+
+def _attach_sideload_strings(
+    out: _WinOut,
+    primary: pe_static.PeParseResult,
+    sideload: list[dict[str, Any]],
+    read_fn: Callable[[str, int], bytes | None],
+) -> None:
+    """把可疑伴生 DLL（未签名，或签名方与主程序不同）的字符串并入取证语料，最多前两个。
+
+    侧载场景里白文件主程序本身可信，恶意逻辑与外联地址在伴生 DLL 里；不提取它们的字符串，
+    端点与凭据分析器就看不到这部分。签名状态未知（未解析出 CMS）的不算可疑。
+    """
+    primary_signers = {d.sha256 for d in primary.cert_details if d.sha256}
+    picked: list[str] = []
+    for entry in sideload:
+        if len(picked) >= MAX_SIDELOAD_STRING_DLLS:
+            break
+        # 明确未签名：没有任何 Authenticode 数据；签名证书缺失 / CMS 损坏不算「未签名」。
+        unsigned = entry.get("is_signed") is False and entry.get("authenticode_status") == "unsigned"
+        dll_signers = set(entry.get("signer_sha256s") or [])
+        # 异签：双方签名证书都已解析出来且没有交集；任一方证书缺失都不判异签。
+        foreign = entry.get("is_signed") is True and bool(primary_signers) and bool(dll_signers) and not (
+            dll_signers & primary_signers
+        )
+        if not (unsigned or foreign):
+            continue
+        blob = read_fn(str(entry["member"]), MAX_PE_BYTES)
+        if not blob:
+            continue
+        dll_pe = pe_static.parse_pe(blob, extract_strings=True)
+        if not dll_pe.ok:
+            continue
+        member = str(entry["member"])
+        picked.append(member)
+        for s in dll_pe.strings:
+            if not out.add_record(
+                s.value,
+                provenance={"source": "pe", "kind": "pe_sideload", "binary": member,
+                            "section": s.section, "encoding": s.encoding},
+                locator={"member": member, "section": s.section, "file_offset": s.file_offset},
+            ):
+                break
+    if picked:
+        out.summary["sideload_strings_extracted"] = picked
+
+
+#: 安装器自解压载荷的识别特征（只识别、不展开）：NSIS 首部签名、Inno Setup 数据块、7z 归档头。
+_INSTALLER_OVERLAY_MAGICS: tuple[tuple[str, bytes], ...] = (
+    ("nsis", b"\xef\xbe\xad\xdeNullsoftInst"),
+    ("inno_setup", b"Inno Setup Setup Data"),
+    ("7z_sfx", b"7z\xbc\xaf\x27\x1c"),
+)
+#: 只在附加数据开头这一段里找特征（NSIS 首部可能前置 4 字节标志与对齐填充）。
+_INSTALLER_MAGIC_WINDOW = 4096
+
+
+def _inspect_msi_sideload(
+    out: _WinOut, pe_res: pe_static.PeParseResult, primary_logical: str, cab_files: dict[str, bytes],
+    logical_name: Callable[[str], str],
+) -> None:
+    """MSI 内嵌 CAB 里与主程序同装的伴生 DLL：按部署文件名（逻辑名）比对主程序导入表。
+
+    CAB 成员是扁平的文件键，同一安装包的文件按逻辑名部署到同一目录；同一逻辑名出现多次
+    （不同组件）时按大小写冲突同样标注歧义。
+    """
+    # 部署文件名按大小写不敏感分组（Windows 文件系统不区分大小写）；同名多份逐份核验。
+    by_logical: dict[str, list[str]] = {}
+    for cab_key in sorted(cab_files):
+        by_logical.setdefault(logical_name(cab_key).rsplit("/", 1)[-1].lower(), []).append(cab_key)
+    members = [name for name in sorted(by_logical) for _ in by_logical[name]]
+    pending = {name: list(keys) for name, keys in by_logical.items()}
+    read_keys: list[str] = []
+
+    def read(name: str, limit: int) -> bytes | None:
+        # 按顺序取同名的下一份 CAB 成员：同名多份时逐份核验。
+        keys = pending.get(name.lower()) or []
+        key = keys.pop(0) if keys else None
+        if key is not None:
+            read_keys.append(key)
+        blob = cab_files.get(key) if key else None
+        return blob if blob is not None and len(blob) <= limit else None
+
+    unreadable: list[str] = []
+    primary_name = primary_logical.rsplit("/", 1)[-1].lower()
+    sideload = _inspect_sideload_dlls(
+        primary_name, pe_res, members, read,
+        unreadable=unreadable,
+        is_ambiguous=lambda name: len(by_logical.get(name) or []) > 1,
+        warnings_out=out.summary["warnings"],
+    )
+    if unreadable:
+        out.summary["warnings"].extend(f"sideload_dll_unreadable:{u}" for u in unreadable[:8])
+    by_sha = {hashlib.sha256(cab_files[k]).hexdigest(): k for k in read_keys if k in cab_files}
+    for entry in sideload:
+        # 成员身份用 CAB 键（同名多份可区分）；部署目录未经 Directory 表核实，不断言同目录。
+        cab_key = by_sha.get(str(entry.get("sha256")))
+        entry["deployed_name"] = entry["dll"]
+        if cab_key is not None:
+            entry["member"] = cab_key
+        entry["same_directory"] = "unverified"
+    if sideload:
+        out.summary["sideload_candidates"] = sideload
+        out.summary["sideload_candidate_count"] = len(sideload)
+        _attach_sideload_strings(
+            out, pe_res, sideload,
+            lambda key, limit: blob if (blob := cab_files.get(key)) is not None and len(blob) <= limit else None,
+        )
+
+
+def _installer_overlay_kind(data: bytes, lo: int, hi: int) -> str | None:
+    window = bytes(data[lo:min(hi, lo + _INSTALLER_MAGIC_WINDOW)])
+    for kind, magic in _INSTALLER_OVERLAY_MAGICS:
+        if magic in window:
+            return kind
+    return None
 
 
 def _attach_shortcut(out: _WinOut, rel: str, data: bytes) -> None:
@@ -1070,6 +1195,10 @@ def _load_dir(path: Path, config: AnalysisConfig) -> SnapshotContext:
             if sideload:
                 out.summary["sideload_candidates"] = sideload
                 out.summary["sideload_candidate_count"] = len(sideload)
+                _attach_sideload_strings(
+                    out, pe_res, sideload,
+                    lambda r, lim: bundle.kept.get(r) if len(bundle.kept.get(r, b"")) <= lim else None,
+                )
     elif intended_primary_pe is not None:
         out.summary["primary_member"] = intended_primary_pe
         out.summary["sample_filename"] = intended_primary_pe.rsplit("/", 1)[-1]
@@ -1217,6 +1346,8 @@ def _load_msi(path: Path, config: AnalysisConfig) -> SnapshotContext:
             out.attach_pe(pe_res, primary_member, pe_filename)
             if pe_res.ok:
                 _inspect_overlay(pblob, pe_res, primary_member, out)
+                if source_rank == 0:
+                    _inspect_msi_sideload(out, pe_res, logical, msi_res.cab_files, _logical_name)
         else:
             out.summary["primary_member"] = primary_member
             if pe_filename:
@@ -1436,6 +1567,10 @@ def _load_zip(path: Path, config: AnalysisConfig) -> SnapshotContext:
                             if sideload:
                                 out.summary["sideload_candidates"] = sideload
                                 out.summary["sideload_candidate_count"] = len(sideload)
+                                _attach_sideload_strings(
+                                    out, pe_res, sideload,
+                                    lambda r, lim: bundle.read(r, min(lim, MAX_TOTAL_DIR_BYTES)),
+                                )
                     else:
                         out.summary["primary_member"] = intended_primary_pe
                         out.summary["sample_filename"] = intended_primary_pe.rsplit("/", 1)[-1]

@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -278,6 +279,58 @@ def fingerprint_embedded_secret(var_name: str, value: str) -> dict[str, object]:
 
 def _is_sensitive(kind: str) -> bool:
     return kind != "opaque"
+
+
+def _is_local_path(replacement: str) -> bool:
+    target = replacement.split(" ", 1)[0].replace("\\", "/")
+    return target.startswith("/") or bool(re.match(r"[A-Za-z]:/", target))
+
+
+_CREDENTIAL_WORDS = frozenset({
+    "priv", "private", "secret", "key", "apikey", "token", "password", "passwd", "credential", "credentials",
+    "cert", "pwd",
+})
+
+
+def _credential_like_name(var: str) -> bool:
+    """变量名末段按驼峰 / 下划线切词后含凭据词（``MonkeyVersion`` 不算，``apiKey`` 算）。"""
+    tail = var.rsplit(".", 1)[-1]
+    words = re.findall(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+", tail)
+    return any(word.lower() in _CREDENTIAL_WORDS for word in words)
+
+
+def _is_private_injection(entry: dict[str, object]) -> bool:
+    """凭据类注入：私钥，或变量名像凭据且值长度落在 8 到单字段上限之间（超限的摘要只覆盖前缀）。"""
+    kind = str(entry.get("kind", ""))
+    length = entry.get("length")
+    if not isinstance(length, int) or not 8 <= length < _MAX_FIELD:
+        return False
+    if kind in {"private_key_pem", "private_key_pem_base64"}:
+        return True
+    return kind == "sensitive_by_name" and _credential_like_name(str(entry.get("var", "")))
+
+
+def build_identity_sha256(info: GoBuildInfo) -> str | None:
+    """构建身份指纹：主模块 + 本地 replace + 敏感 ``-ldflags -X`` 注入值指纹。
+
+    只认构建者私有的输入：本地目录 replace（开发机项目路径）与凭据类注入值。公开 fork 的
+    replace、版本号一类非敏感注入任何人照着公开 go.mod / Makefile 都能复现，不进指纹；
+    没有私有输入（如公开工具的官方发布版）返回 ``None``。
+    """
+    main = info.main_path.strip()
+    local = sorted({r for r in info.replaces if _is_local_path(r)})
+    secrets = sorted(
+        (str(e.get("var", "")), str(e.get("sha256", "")))
+        for e in info.ldflags_x
+        if _is_private_injection(e)
+    )
+    if not main or main == "command-line-arguments" or not (local or secrets):
+        return None
+    payload = json.dumps(
+        {"main": main, "replaces": local, "ldflags_x": secrets},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def parse_go_buildinfo(blob: bytes) -> GoBuildInfo | None:

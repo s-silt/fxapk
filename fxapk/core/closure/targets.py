@@ -343,9 +343,21 @@ def _name_vendor_hinted(endpoint: Endpoint) -> bool:
     return bool(locations) and all(infra.name_vendor_hint(loc) for loc in locations)
 
 
+def _has_code_consumer(endpoint: Endpoint) -> bool:
+    """远程配置下发的后端值在代码里有网络调用消费者（``bind_config_consumers`` 同方法绑定）。"""
+    bindings = endpoint.enrichment.get("config_consumer_bindings")
+    return isinstance(bindings, list) and any(
+        isinstance(row, dict) and any(
+            isinstance(c, dict) and c.get("status") == "consumer_candidate"
+            for c in row.get("candidates") or []
+        )
+        for row in bindings
+    )
+
+
 def _target_rank(
     endpoint: Endpoint, confidence_rank: int, shape_uncertain: bool = False
-) -> tuple[int, int, int, int, int, int, int, str]:
+) -> tuple[int, int, int, int, int, int, int, int, str]:
     runtime = _runtime_info(endpoint)
     has_name = bool(runtime.get("sni") or runtime.get("http_host") or runtime.get("host"))
     return (
@@ -353,6 +365,8 @@ def _target_rank(
         0 if runtime.get("has_payload") is True else 1,
         0 if has_name else 1,
         0 if runtime.get("observed") else 1,
+        # 静态候选里，有代码消费者绑定的远程配置后端排在死代码字面之前（防诱饵挤占 Top-N）。
+        0 if _has_code_consumer(endpoint) else 1,
         confidence_rank,
         # 文件名像第三方 vendor bundle 的排在同档之后（弱信号、不排除，见 _name_vendor_hinted）。
         1 if _name_vendor_hinted(endpoint) else 0,

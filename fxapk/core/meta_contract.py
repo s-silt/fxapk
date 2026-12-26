@@ -98,6 +98,14 @@ def _build_registry() -> dict[str, MetaKeyContract]:
             owners=frozenset({PIPELINE_OWNER}),
             category=META_CATEGORY_COVERAGE,
         )
+    for key in ("device_clock_skew_ms", "runtime_websocket_frames"):
+        if key in registry:
+            owners = sorted(registry[key].owners)
+            raise RuntimeError(f"运行时保留 meta 键 {key!r} 被分析器声明：{owners!r}")
+        registry[key] = MetaKeyContract(
+            owners=frozenset({PIPELINE_OWNER}),
+            category=META_CATEGORY_RECORD,
+        )
     return registry
 
 

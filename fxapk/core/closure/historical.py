@@ -17,6 +17,7 @@ HISTORICAL_DNS_SOURCE = "historical-passive-dns"
 
 _DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 _DIGITS_RE = re.compile(r"\d{1,12}\Z")
+_MAX_EPOCH_SECONDS = 253402300799
 
 
 def to_epoch_seconds(value: object) -> int | None:
@@ -27,14 +28,14 @@ def to_epoch_seconds(value: object) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value >= 0 else None
+        return value if 0 <= value <= _MAX_EPOCH_SECONDS else None
     if not isinstance(value, str):
         return None
     text = value.strip()
     if not text:
         return None
     if _DIGITS_RE.fullmatch(text):
-        return int(text)
+        return to_epoch_seconds(int(text))
     try:
         if _DAY_RE.fullmatch(text):
             day = date.fromisoformat(text)
@@ -45,8 +46,10 @@ def to_epoch_seconds(value: object) -> int | None:
                 parsed = parsed.replace(tzinfo=UTC)
     except ValueError:
         return None
-    seconds = int(parsed.timestamp())
-    return seconds if seconds >= 0 else None
+    delta = parsed - datetime(1970, 1, 1, tzinfo=UTC)
+    if delta.days < 0:
+        return None
+    return to_epoch_seconds(delta.days * 86400 + delta.seconds)
 
 
 def window_covers_incident(

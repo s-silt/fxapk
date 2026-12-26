@@ -1327,7 +1327,7 @@ def _platform_gate_ctx(platform: str) -> _Ctx:
         "web/config.json": json.dumps(
             {"aliyun_access_key_secret": _PLATFORM_JSON_DECOY, "auth_header": legacy_basic}
         ).encode("utf-8"),
-        # 仅云新增读取面（.toml）：非 Android 不得读取
+        # .toml：通用文本资源（C4c 起），非应用样本上下文只走 legacy 规则、不产云候选
         "web/cloud.toml": f'aliyun_access_key_secret = "{_PLATFORM_TOML_DECOY}"\n'.encode("utf-8"),
     }
     return _Ctx(
@@ -1338,16 +1338,20 @@ def _platform_gate_ctx(platform: str) -> _Ctx:
     )
 
 
-def test_cloud_recognition_gated_to_android_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    android_ctx = _platform_gate_ctx("android")
-    android = BackendCredentialAnalyzer().analyze(android_ctx)
-    assert {lead.value: sorted(e.location for e in lead.source_refs) for lead in android.leads} == {
+@pytest.mark.parametrize("platform", ["android", "ios", "windows"])
+def test_cloud_recognition_covers_app_sample_platforms(platform: str) -> None:
+    ctx = _platform_gate_ctx(platform)
+    result = BackendCredentialAnalyzer().analyze(ctx)
+    assert {lead.value: sorted(e.location for e in lead.source_refs) for lead in result.leads} == {
         "Basic admin:LegacyPass123": ["web/config.json"],
         f"aliyun:aliyun_access_key_secret={_PLATFORM_JSON_DECOY}": ["web/config.json"],
         f"aliyun:aliyun_access_key_secret={_PLATFORM_TOML_DECOY}": ["web/cloud.toml"],
         f"qiniu:qiniu_secret_key={_PLATFORM_DEX_DECOY}": ["dex_strings"],
     }
-    assert android_ctx.reads == ["web/config.json", "web/cloud.toml"]
+    assert ctx.reads == ["web/config.json", "web/cloud.toml"]
+
+
+def test_cloud_recognition_skips_web_observation_context(monkeypatch: pytest.MonkeyPatch) -> None:
 
     loads: list[int] = []
     real_load = BackendCredentialAnalyzer._load_cloud_provider_rules
@@ -1360,9 +1364,9 @@ def test_cloud_recognition_gated_to_android_platform(monkeypatch: pytest.MonkeyP
     web_ctx = _platform_gate_ctx("web")
     web = BackendCredentialAnalyzer().analyze(web_ctx)
     assert loads == []
-    # legacy 照旧命中同一 web/*.json；云精确键诱饵不产候选，仅云 .toml 不读
+    # legacy 照旧命中同一 web/*.json；云精确键诱饵不产候选。.toml 已是通用文本资源，按 legacy 读取。
     assert [lead.value for lead in web.leads] == ["Basic admin:LegacyPass123"]
-    assert web_ctx.reads == ["web/config.json"]
+    assert web_ctx.reads == ["web/config.json", "web/cloud.toml"]
     assert web.meta["backend_credential_count"] == 1
     assert "dex_strings_truncated" not in web.meta
     assert "backend_credential_budget_exhausted" not in web.meta
@@ -1382,7 +1386,7 @@ def test_android_empty_cloud_rules_do_not_enumerate_cloud_only_reads(monkeypatch
     ctx = _platform_gate_ctx("android")
     result = BackendCredentialAnalyzer().analyze(ctx)
     assert [lead.value for lead in result.leads] == ["Basic admin:LegacyPass123"]
-    assert ctx.reads == ["web/config.json"]
+    assert ctx.reads == ["web/config.json", "web/cloud.toml"]
 
 
 def test_manifest_reference_only_protected_cloud_keys_emit_nothing() -> None:

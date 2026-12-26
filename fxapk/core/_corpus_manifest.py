@@ -600,6 +600,132 @@ def _native_lib_hashes(report: dict) -> list[dict]:
     return _native_lib_projection(report)[0]
 
 
+_SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}\Z")
+_PDB_GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_APPLE_TEAM_RE = re.compile(r"[A-Z0-9]{10}\Z")
+_UDID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{8}-[0-9a-f]{16})\Z")
+_MERCHANT_LEAD_RE = re.compile(r"(?:mch_id|sub_mch_id|alipay_pid)=[0-9]{8,16}\Z")
+_MAX_PLATFORM_ANCHORS = 64
+
+
+def _authenticode_template_label(cert: Mapping[str, Any]) -> str | None:
+    from fxapk.core._rd11_cert_template import CertTemplatePolicyError, classify_certificate
+
+    shape = {k: cert[k][:2048] for k in ("subject", "issuer", "not_before", "not_after") if isinstance(cert.get(k), str)}
+    try:
+        return str(classify_certificate(shape)["predicted_label"])
+    except (CertTemplatePolicyError, OSError):
+        return None
+
+
+def _android_sign_public_scaffold(report: dict) -> bool:
+    """首张签名证书被 RD11 判为公共脚手架模板（HBuilder 云打包默认证书、全 Unknown keystore 等）。"""
+    certs = _facade()._meta(report).get("certificates")
+    first = certs[0] if isinstance(certs, list) and certs and isinstance(certs[0], dict) else {}
+    hint = first.get("template_review_hint")
+    return isinstance(hint, dict) and hint.get("predicted_label") == "public_scaffold_default"
+
+
+def _windows_sign_unverified(report: dict) -> bool:
+    """Windows 报告的通用 ``sign_sha256``（首张签名证书）不是本地验签通过的签名者。
+
+    MSI 外层签名、旧报告（无验签字段）与验签失败一律算未验签：证书本身可被嫁接。
+    """
+    meta = _facade()._meta(report)
+    win = meta.get("windows_pe")
+    if not isinstance(win, dict) and _facade()._s(meta.get("platform")).strip().lower() != "windows":
+        return False
+    win = win if isinstance(win, dict) else {}
+    sign = _facade()._s(meta.get("sign_sha256")).strip().lower()
+    return bool(sign) and not (
+        win.get("authenticode_verification") == "verified"
+        and _facade()._s(win.get("authenticode_verified_signer_sha256")).strip().lower() == sign
+    )
+
+
+def platform_anchors(report: dict) -> list[dict[str, str]]:
+    """跨平台主体锚：Authenticode 验签签名者、PDB GUID、Go 构建身份、Apple Team、UDID 集合、商户号。
+
+    ``weak_reason`` 有值的只作排除证据：未验签（可被嫁接）、RD11 公共脚手架证书、白加黑宿主
+    （被侧载的正版程序，其签名 / PDB 属于原厂而非样本作者）。
+    """
+    meta = _facade()._meta(report)
+    out: dict[tuple[str, str], str] = {}
+
+    sources: dict[tuple[str, str], str] = {}
+
+    def add(kind: str, value: str, weak_reason: str = "", source_sha256: str = "") -> None:
+        key = (kind, value)
+        if key in out:
+            out[key] = out[key] or weak_reason
+        elif len(out) < _MAX_PLATFORM_ANCHORS:
+            out[key] = weak_reason
+        if key in out and source_sha256:
+            sources.setdefault(key, source_sha256)
+
+    win = meta.get("windows_pe")
+    if isinstance(win, dict):
+        host = "sideload_host" if "WIN-DLL-SIDELOADING-PAIR" in _finding_ids(report) else ""
+        verified = _facade()._s(win.get("authenticode_verified_signer_sha256")).strip().lower()
+        if win.get("authenticode_verification") == "verified" and _SHA256_HEX_RE.fullmatch(verified):
+            cert = next(
+                (c for c in win.get("cert_details") or [] if isinstance(c, dict) and c.get("sha256") == verified), {}
+            )
+            scaffold = _authenticode_template_label(cert) == "public_scaffold_default"
+            add("authenticode_signer", verified, "rd11_public_scaffold" if scaffold else host)
+        elif win.get("authenticode_verification"):
+            for sha in win.get("signer_sha256s") or []:
+                if isinstance(sha, str) and _SHA256_HEX_RE.fullmatch(sha.strip().lower()):
+                    add("authenticode_signer", sha.strip().lower(), "authenticode_unverified")
+        for guid in win.get("pdb_guids") or []:
+            if isinstance(guid, str) and _PDB_GUID_RE.fullmatch(g := guid.strip().lower()) and g.strip("0-"):
+                add("pdb_guid", g, host)
+        go = _facade()._s(win.get("go_build_sha256")).strip().lower()
+        if _SHA256_HEX_RE.fullmatch(go):
+            add("go_build", go, host)
+    prov = meta.get("build_provenance")
+    if isinstance(prov, dict):
+        for item in prov.get("go_builds") or []:
+            if not isinstance(item, dict):
+                continue
+            sha = _facade()._s(item.get("sha256")).strip().lower()
+            lib_sha = _facade()._s(item.get("lib_sha256")).strip().lower()
+            if _SHA256_HEX_RE.fullmatch(sha):
+                add("go_build", sha, source_sha256=lib_sha if _SHA256_HEX_RE.fullmatch(lib_sha) else "")
+    ios = meta.get("ios_bundle")
+    if isinstance(ios, dict):
+        team = _facade()._s(ios.get("team_id")).strip()
+        if _APPLE_TEAM_RE.fullmatch(team):
+            enterprise = _facade()._s(ios.get("provision_type")).strip().lower() == "enterprise"
+            add("apple_enterprise_team_id" if enterprise else "apple_team_id", team)
+        profile = ios.get("mobileprovision")
+        profile = profile if isinstance(profile, dict) else {}
+        devices = profile.get("ProvisionedDevices")
+        if isinstance(devices, list) and devices and not profile.get("provisioned_devices_truncated"):
+            raw = [d.strip().lower() if isinstance(d, str) else "" for d in devices]
+            udids = sorted(set(raw))
+            if all(_UDID_RE.fullmatch(u) for u in raw):
+                add("ios_udid_set", hashlib.sha256("\n".join(udids).encode("utf-8")).hexdigest())
+    from fxapk.core.admission import admitted_refs
+
+    for lead in project_serialized_leads(report):
+        if (
+            isinstance(lead, dict) and lead.get("category") == "PAYMENT" and lead.get("advice") == "建议调证"
+            and admitted_refs(lead.get("source_refs") or [], "corpus_relation")
+        ):
+            value = _facade()._s(lead.get("value")).strip()
+            if _MERCHANT_LEAD_RE.fullmatch(value):
+                add("merchant_id", value)
+    return [
+        {
+            "kind": kind, "value": value,
+            **({"weak_reason": reason} if reason else {}),
+            **({"source_sha256": sources[(kind, value)]} if (kind, value) in sources else {}),
+        }
+        for (kind, value), reason in sorted(out.items())
+    ]
+
+
 def _finding_ids(report: dict) -> list[str]:
     """报告命中的规则 id 去重排序（供规则库命中反查，Finding 的 id 即规则 id）。"""
     findings = report.get("findings")
@@ -924,6 +1050,13 @@ def manifest_entry(report: dict, case_id: str | None = None) -> dict:
         entry["native_struct_budget_exhausted"] = True
     if meta.get("native_structure_unavailable") is True:
         entry["native_structure_unavailable"] = True
+    if _android_sign_public_scaffold(report):
+        entry["sign_public_scaffold"] = True
+    if _windows_sign_unverified(report):
+        entry["sign_authenticode_unverified"] = True
+    anchors = platform_anchors(report)
+    if anchors:
+        entry["platform_anchors"] = anchors
     passive_ja4 = _passive_ja4_fingerprints(report)
     if passive_ja4:
         entry["passive_ja4"] = passive_ja4

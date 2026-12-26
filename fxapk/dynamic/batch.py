@@ -74,6 +74,7 @@ def _run_correlation(analyzed: list[dict], out_dir: str) -> list[dict]:
             "cluster_id": c.cluster_id,
             "members": c.members,
             "shared": [{"kind": f.kind, "value": f.value} for f in c.shared],
+            "weak_shared": [{"kind": f.kind, "value": f.value, "reason": reason} for f, reason in c.weak_shared],
         }
         for c in clusters
     ]

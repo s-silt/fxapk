@@ -444,6 +444,8 @@ def _compact_lead(
                     value = _scrub_text_value(f"{cfg_key}={_redact_url_like(cfg_val)}", pii_flag, scrub_url=False)
             else:
                 value = _scrub_url_like_value(value, pii_flag)
+        elif cat_upper == "PAYMENT" and isinstance(value, str):
+            value = _scrub_url_like_value(value, pii_flag) if _is_url_like(value) else _scrub_text_value(value, pii_flag)
         else:
             value = redact_value(cat_upper, value)
             if isinstance(value, str) and _is_url_like(value):

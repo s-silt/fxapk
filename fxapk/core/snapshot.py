@@ -306,6 +306,10 @@ class SnapshotContext:
     def certificates(self) -> list:
         return self._certificates
 
+    def is_prefetched(self, path: str) -> bool:
+        """成员是否由加载器收进预读快照（不计费、不触发惰性读）。"""
+        return path in self._files
+
     def read_file(self, path: str) -> bytes | None:
         """命中预读按同一额度计费；未命中惰性重开 APK。"""
         self.file_read_ledger.request(path)

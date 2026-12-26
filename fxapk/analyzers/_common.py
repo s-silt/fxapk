@@ -42,6 +42,7 @@ __all__ = [
     "compile_rule_regex",
     "TEXT_RESOURCE_SUFFIXES",
     "TEXT_RESOURCE_PREFIXES",
+    "ios_extensionless_text",
     "BINARY_RESOURCE_SUFFIXES",
     "is_text_resource",
     "decode_text_resource_bytes",
@@ -704,8 +705,10 @@ TEXT_RESOURCE_SUFFIXES: tuple[str, ...] = (
     ".cfg", ".conf", ".config", ".ini", ".csv", ".kv", ".plist",
     ".strings", ".url",
     ".ps1", ".bat", ".cmd", ".vbs",
+    ".yaml", ".yml", ".toml", ".env",
 )
-TEXT_RESOURCE_PREFIXES: tuple[str, ...] = ("assets/", "res/raw/", "res/xml/")
+#: ``asar/``：Electron app.asar 解出的成员（windows_loader 已按文本准入过滤，如 ``.env.production``）。
+TEXT_RESOURCE_PREFIXES: tuple[str, ...] = ("assets/", "res/raw/", "res/xml/", "asar/")
 
 # 已知二进制资源后缀：即使落在文本前缀目录（assets/ 等）下也**绝不**按文本扫描。
 # 把字体/图片/音视频/原生库/压缩包解码成 utf-8 去跑正则既错（在字体里"找邮箱"）又危险——
@@ -719,7 +722,7 @@ BINARY_RESOURCE_SUFFIXES: tuple[str, ...] = (
     # 音视频
     ".mp3", ".mp4", ".wav", ".ogg", ".webm", ".aac", ".m4a", ".flac", ".mov", ".avi", ".mkv",
     # 原生库 / 可执行 / 字节码
-    ".so", ".dex", ".jar", ".class", ".arsc",
+    ".so", ".dex", ".jar", ".class", ".arsc", ".node", ".dll", ".exe", ".dylib",
     # 压缩 / 二进制数据
     ".zip", ".gz", ".tar", ".7z", ".bin", ".dat", ".pak", ".lottie", ".pdf",
 )
@@ -816,6 +819,19 @@ def is_text_resource(
     if low.endswith(suffixes):
         return True
     return low.startswith(prefixes)
+
+
+def ios_extensionless_text(ctx: object, path: str) -> bool:
+    """iOS 预读快照里的无扩展名成员：ios_loader 已按内容准入（排除 Mach-O 等二进制）。
+
+    只认预读命中：惰性回读（A42 隔离会话）可能取到同名二进制，不能凭文件名当文本。
+    """
+    from fxapk.core.asar_pyinstaller import is_extensionless
+
+    if str(getattr(ctx, "platform", "") or "").strip().lower() != "ios" or not is_extensionless(path):
+        return False
+    is_prefetched = getattr(ctx, "is_prefetched", None)
+    return bool(is_prefetched(path)) if callable(is_prefetched) else False
 
 
 def decode_text_resource_bytes(
@@ -1070,7 +1086,10 @@ def scan_text_resources(
             logger.warning("[%s] 文本资源扫描达总预算，停止", analyzer_name)
             break
         is_ios_jsbundle = is_ios_platform and path.lower().endswith(".jsbundle")
-        if not is_ios_jsbundle and not is_text_resource(path, suffixes=suffixes, prefixes=prefixes):
+        if (
+            not is_ios_jsbundle and not ios_extensionless_text(ctx, path)
+            and not is_text_resource(path, suffixes=suffixes, prefixes=prefixes)
+        ):
             continue
         data, gap, consumed = read_member_bounded(
             ctx, analyzer_name, path, max_bytes=max_bytes

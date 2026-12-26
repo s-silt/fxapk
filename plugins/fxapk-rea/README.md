@@ -111,7 +111,7 @@ Chrome 明确报告脚本 length 超限时不取源码、记 `source_unavailable
 
 ## Native 地址恢复
 
-只读，不跑样本，不闭环。`digest.native_recovery` 只给固定命令。只识别 PE 与 ELF（无 Mach-O，不抽 IPA）。Windows 上 Ghidra 只收 x86/x64 原生 PE，不要拿 Android `.so` 去 inspect；Linux/macOS 上 `fxapk rea native extract <apk> --member lib/<abi>/<name>.so --out <新目录>` 抽出单个 `.so` 再 inspect（Linux 实跑未验收）。IDA / Hopper 未支持。`--toolchain` 文件只读取 `ghidra` / `java`（写入该次子进程的 `GHIDRA_INSTALL_DIR` / `JAVA_HOME`），`node` 键不用，node 用 `--node`。
+只读，不跑样本，不闭环。`digest.native_recovery` 只给固定命令。识别 PE、ELF 与 Mach-O（含 FAT）。Windows 上 Ghidra 只收 x86/x64 原生 PE，不要拿 Android `.so` 或 iOS Mach-O 去 inspect；Linux/macOS 上 `fxapk rea native extract <apk> --member lib/<abi>/<name>.so --out <新目录>` 抽出单个 `.so`，或 `fxapk rea native extract <ipa> --member Payload/<App>.app/<主程序> --out <新目录>`（也收 `Frameworks/*.framework/<名>` 与 `Frameworks/*.dylib`）抽出单个 Mach-O 再 inspect（Mach-O 只收含 arm64/x86_64 的切片；Linux/macOS 实跑均未验收）。带 `--report` 时 IPA 只能抽报告 `meta.ios_bundle.main_executable` 登记的主程序（成员名、SHA-256、大小都须一致），`attach` 也按该指纹绑定；框架与 dylib 未登记指纹，只能不带报告抽取。IDA / Hopper 未支持。`--toolchain` 文件只读取 `ghidra` / `java`（写入该次子进程的 `GHIDRA_INSTALL_DIR` / `JAVA_HOME`），`node` 键不用，node 用 `--node`。
 
 ```powershell
 fxapk rea native capabilities --provider ghidra --rea <rea.mjs> --node <node> --toolchain <local-toolchain.json>

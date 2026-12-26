@@ -21,6 +21,7 @@ Go 工具链、GitHub Actions 公共 CI 等在实测中大量出现（同一位�
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections.abc import Mapping
@@ -32,7 +33,7 @@ from fxapk.analyzers._common import (
     collect_dex_strings,
     iter_bounded_so_bytes,
 )
-from fxapk.core.gobuildinfo import parse_go_buildinfo
+from fxapk.core.gobuildinfo import build_identity_sha256, parse_go_buildinfo
 from fxapk.core.models import (
     AnalyzerResult,
     Confidence,
@@ -469,13 +470,14 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         native_hits: dict[str, tuple[str, str, str]] = {}
         dex_stats: dict[str, int] = {}
         so_stats: dict[str, int] = {}
+        go_builds: dict[str, tuple[str, str]] = {}
         try:
             self._collect_dex(ctx, dex_hits, result, per_root, stats=dex_stats)
         except Exception:
             dex_stats["items_truncated"] = dex_stats.get("items_truncated", 0) + 1
             logger.exception("[%s] DEX 侧构建路径提取失败，仅据 .so 判定", self.name)
         try:
-            self._collect_native(ctx, native_hits, per_root, stats=so_stats, already=dex_hits)
+            self._collect_native(ctx, native_hits, per_root, stats=so_stats, already=dex_hits, go_builds=go_builds)
         except Exception:
             if not so_stats.get("list_failed"):
                 so_stats["read_failed"] = so_stats.get("read_failed", 0) + 1
@@ -501,7 +503,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
             result.meta["build_provenance_items_truncated"] = so_stats["items_truncated"]
 
         classified = [(classify_path(p), src, loc) for p, src, loc in hits.values()]
-        meta, self_hosted_ev = self._summarize(classified)
+        meta, self_hosted_ev = self._summarize(classified, go_builds)
         result.meta["build_provenance"] = meta
 
         if not classified:
@@ -572,6 +574,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         stats: dict[str, int] | None = None,
         *,
         already: Mapping[str, object] | None = None,
+        go_builds: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         """全量（非采样）扫 App 自有 .so，记录覆盖缺口计数。"""
         counts = per_root if per_root is not None else {}
@@ -598,7 +601,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
                         stats["items_truncated"] = stats.get("items_truncated", 0) + 1
                     break
                 self._accept(hits, counts, path, "native", so_path, already=already)
-            self._collect_go_buildinfo(data, so_path, hits, counts, already)
+            self._collect_go_buildinfo(data, so_path, hits, counts, already, go_builds)
             if len(hits) >= _MAX_PATHS:
                 remaining = len(so_list) - 1 - so_index.get(so_path, len(so_list) - 1)
                 if remaining > 0 and stats is not None:
@@ -612,6 +615,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
         hits: dict[str, tuple[str, str, str]],
         per_root: dict[str, int],
         already: Mapping[str, object] | None = None,
+        go_builds: dict[str, tuple[str, str]] | None = None,
     ) -> None:
         """Go 产物的 buildinfo：把 ``replace`` 指令里的本地路径收成构建路径。
 
@@ -625,6 +629,9 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
             return
         if info is None:
             return
+        identity = build_identity_sha256(info)
+        if identity is not None and go_builds is not None:
+            go_builds.setdefault(identity, (so_path, hashlib.sha256(data).hexdigest()))
         for raw in info.replaces:
             path = raw.replace("\\", "/").rstrip("./")
             if not path or path.startswith("."):
@@ -639,7 +646,7 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
     # ---- 聚合 ----
 
     def _summarize(
-        self, classified: list[tuple[ClassifiedPath, str, str]]
+        self, classified: list[tuple[ClassifiedPath, str, str]], go_builds: Mapping[str, tuple[str, str]] | None = None,
     ) -> tuple[dict, list[Evidence]]:
         """按 (tier, root, identifier) 聚合出 meta；顺带收集 self-hosted 证据（含来源定位）。"""
         groups: dict[tuple[str, str, str], dict] = {}
@@ -695,6 +702,9 @@ class BuildProvenanceAnalyzer(BaseAnalyzer):
             ],
             # 用户名只进 meta 供人核，不进 Finding 正文（可能是第三方 SDK 开发者的名字）。
             "usernames": [usernames[k] for k in sorted(usernames)],
+            **({"go_builds": [
+                {"sha256": sha, "lib": lib, "lib_sha256": lib_sha} for sha, (lib, lib_sha) in sorted(go_builds.items())
+            ]} if go_builds else {}),
         }
         return meta, self_hosted_ev
 
