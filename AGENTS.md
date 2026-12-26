@@ -5,6 +5,10 @@ fxapk 是跨平台调证取证分析 CLI（支持 Android APK/XAPK/APKS、iOS `.
 - 案件分析由一个 agent 在本次授权范围内独立完成并自检；资料要么在仓库内、要么由用户提供，不依赖隐含的仓库外资料。
 - 不打包 exe/GUI。密钥放项目根 `.env`（已 gitignore）。输出面向 agent：调证信息进 `evidence_to_obtain` / `notes` / `report.meta`，`digest` 压成低 token 摘要。
 
+## Code Review Rules
+
+每轮 GitHub Codex Review（含复审）都须先阅读并遵循 [REVIEW.md](REVIEW.md)。
+
 ## 1. 执行、授权与完成边界
 
 - 用户已要求实施且范围明确时，完成必要调查后直接执行；用户要求先审后改时等批准。已有授权在同一对象、操作类别、数据范围和交付终点内持续有效；只问会改变目标、公共接口、权限、费用或不可逆后果的缺失信息。
