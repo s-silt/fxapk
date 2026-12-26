@@ -283,6 +283,22 @@ def _set_attribution(endpoint: Endpoint) -> None:
         endpoint.enrichment.pop("domain_control", None)
 
 
+def _run_budget_covers(budget: "EnrichmentBudget | None", planned: Mapping[str, int]) -> bool:
+    """运行预算能否容下全部计划调用（容得下时准入结果与调用先后无关）。"""
+    if budget is None:
+        return True
+    snapshot = budget.snapshot()
+    total = snapshot.get("total_limit")
+    if isinstance(total, int) and total - snapshot.get("admitted", 0) < sum(planned.values()):
+        return False
+    limits = snapshot.get("provider_limits") or {}
+    used = snapshot.get("by_provider") or {}
+    return all(
+        not isinstance(limits.get(provider), int) or limits[provider] - used.get(provider, 0) >= count
+        for provider, count in planned.items()
+    )
+
+
 def _enrich_resolved_ips(
     endpoint: Endpoint,
     enrichers: Sequence[object],
@@ -293,7 +309,9 @@ def _enrich_resolved_ips(
 
     existing = _mapping(endpoint.enrichment.get("resolved_ip_enrichment"))
     runtime = _mapping(endpoint.enrichment.get("runtime"))
-    resolved: dict[str, object] = {}
+    typed_enrichers = [enricher for enricher in enrichers if hasattr(enricher, "enrich")]
+    work: list[tuple[Endpoint, list[object]]] = []
+    planned: dict[str, int] = {}
     for ip in _resolved_ips(endpoint):
         cached = existing.get(ip)
         enrichment = dict(cached) if isinstance(cached, Mapping) else {}
@@ -306,24 +324,39 @@ def _enrich_resolved_ips(
             is_suspicious=True,
             enrichment=enrichment,
         )
-        typed_enrichers = [enricher for enricher in enrichers if hasattr(enricher, "enrich")]
         pending = _enrichers_to_run(
             transient,
             typed_enrichers,
             mode=config.mode,
             refresh=config.refresh,
+        ) if config.online else []
+        work.append((transient, pending))
+        for enricher in pending:
+            provider = str(getattr(enricher, "name", "") or type(enricher).__name__)
+            planned[provider] = planned.get(provider, 0) + 1
+    # 解析 IP 之间互不依赖：待跑富化源相同的地址合成一批，交给富化层并发执行。运行预算容不下
+    # 全部计划调用时保持逐地址顺序，预算按地址排序依次准入，哪个地址被预算挡下是确定的。
+    if _run_budget_covers(budget, planned):
+        batches: dict[tuple[int, ...], tuple[list[object], list[Endpoint]]] = {}
+        for transient, pending in work:
+            if pending:
+                batches.setdefault(tuple(id(e) for e in pending), (pending, []))[1].append(transient)
+        calls = list(batches.values())
+    else:
+        calls = [(pending, [transient]) for transient, pending in work if pending]
+    for pending, targets in calls:
+        enrich_selected_targets(
+            targets,
+            pending,  # type: ignore[arg-type]
+            mode=config.mode,
+            include_case_close=True,
+            budget=budget,
         )
-        if config.online and pending:
-            enrich_selected_targets(
-                [transient],
-                pending,  # type: ignore[arg-type]
-                mode=config.mode,
-                include_case_close=True,
-                budget=budget,
-            )
+    resolved: dict[str, object] = {}
+    for transient, _pending in work:
         _ensure_source_status_coverage(transient, typed_enrichers, config)
         _set_attribution(transient)
         transient.enrichment.pop("runtime", None)
-        resolved[ip] = transient.enrichment
+        resolved[transient.value] = transient.enrichment
     if resolved:
         endpoint.enrichment["resolved_ip_enrichment"] = resolved

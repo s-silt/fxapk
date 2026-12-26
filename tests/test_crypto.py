@@ -320,3 +320,147 @@ def test_fixture_ctx_not_flagged(fake_ctx) -> None:
     result = CryptoAnalyzer().analyze(fake_ctx)
     assert result.error is None
     assert result.findings == []
+
+
+def test_crypto_records_resource_coverage_gaps(monkeypatch) -> None:
+    """A39：超单文件前缀上限只扫前缀并记 content_truncated，超解压硬顶整件跳过，文件数截断各记覆盖度 meta 键。"""
+    import fxapk.analyzers.crypto as crypto_mod
+
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_BYTES", 32)
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_FILES", 2)
+    ctx = FakeContext(
+        files={
+            "assets/a.json": b"x" * 64,
+            "assets/b.json": b'{"ok":1}',
+            "assets/c.json": b'{"skip":1}',
+        }
+    )
+    res = CryptoAnalyzer().analyze(ctx)
+    assert res.meta.get("crypto_files_truncated") == 1
+    assert "crypto_oversize_skipped" not in res.meta
+    assert res.meta.get("crypto_content_truncated") == 1
+    assert res.meta.get("resources_scanned") == 2
+
+    monkeypatch.setattr(crypto_mod, "_MAX_DECODE_RESOURCE_BYTES", 48)
+    res = CryptoAnalyzer().analyze(ctx)
+    assert res.meta.get("crypto_oversize_skipped") == 1
+    assert "crypto_content_truncated" not in res.meta
+
+
+def test_crypto_scans_prefix_of_large_resource() -> None:
+    """A39：2.5 MB 资源（超 2,000,000 单文件前缀上限）开头的弱加密仍须命中并记截断。"""
+    pad = b"\n// padding line for synthetic bulk content 0123456789\n"
+    head = (
+        b'var c = Cipher.getInstance("AES/ECB/PKCS5Padding"); var k = "DES"; '
+        b'MessageDigest.getInstance("MD5");\n'
+    )
+    size = 2_500_000
+    blob = (head + pad * ((size - len(head)) // len(pad) + 1))[:size]
+    res = CryptoAnalyzer().analyze(FakeContext(files={"assets/app.js": blob}))
+    ids = {f.id for f in res.findings}
+    assert {"CRYPTO-ECB", "CRYPTO-MD5"} <= ids
+    assert res.meta.get("crypto_content_truncated") == 1
+    assert "crypto_oversize_skipped" not in res.meta
+
+
+def test_crypto_failed_reads_do_not_consume_file_quota(monkeypatch) -> None:
+    """A39：读取失败的候选不占用文件数名额，其后正常文件仍被扫描。"""
+    import fxapk.analyzers.crypto as crypto_mod
+
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_FILES", 2)
+    failing = {"assets/f1.json", "assets/f2.json", "assets/f3.json"}
+
+    class _Ctx(FakeContext):
+        def read_file(self, path: str):  # type: ignore[override]
+            if path in failing:
+                raise RuntimeError("boom read_file")
+            return super().read_file(path)
+
+    ctx = _Ctx(
+        files={
+            "assets/f1.json": b"x",
+            "assets/f2.json": b"x",
+            "assets/f3.json": b"x",
+            "assets/g1.json": b'Cipher.getInstance("MD5")',
+            "assets/g2.json": b'Cipher.getInstance("DES")',
+        }
+    )
+    res = CryptoAnalyzer().analyze(ctx)
+    assert res.meta.get("resources_scanned") == 2
+    assert res.meta.get("crypto_read_failed") == 3
+    assert "crypto_files_truncated" not in res.meta
+    assert {"CRYPTO-MD5", "CRYPTO-DES-CIPHER"} <= {f.id for f in res.findings}
+
+def test_crypto_oversize_hbc_is_not_counted_as_truncated_text(monkeypatch) -> None:
+    """A39：超前缀上限的 HBC 不是文本，不记 content_truncated、不占扫描名额。"""
+    import fxapk.analyzers.crypto as crypto_mod
+    from fxapk.analyzers._common import HBC_MAGICS
+
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_BYTES", 32)
+    ctx = FakeContext(
+        files={
+            "assets/a.json": HBC_MAGICS[0] + b"\x00" * 120,
+            "assets/b.json": b'Cipher.getInstance("MD5")',
+        }
+    )
+    res = CryptoAnalyzer().analyze(ctx)
+    assert "crypto_content_truncated" not in res.meta
+    assert res.meta.get("resources_scanned") == 1
+    assert "CRYPTO-MD5" in {f.id for f in res.findings}
+
+
+def test_crypto_over_cap_member_does_not_starve_later_members() -> None:
+    """A39：伪造小声明的超限成员只扣单文件前缀上限，不得耗尽累计预算。"""
+
+    class _Ctx(FakeContext):
+        def read_file_bounded(self, path: str, max_bytes: int):  # type: ignore[no-untyped-def]
+            if path == "assets/a_bomb.json":
+                return None, "actual_over_cap"
+            return self._files[path], None
+
+    ctx = _Ctx(
+        files={
+            "assets/a_bomb.json": b"x",
+            "assets/b.json": b'Cipher.getInstance("MD5")',
+        }
+    )
+    res = CryptoAnalyzer().analyze(ctx)
+    assert "CRYPTO-MD5" in {f.id for f in res.findings}
+    assert res.meta.get("crypto_oversize_skipped") == 1
+    assert "crypto_budget_exhausted" not in res.meta
+
+
+def test_crypto_prefix_respects_remaining_total_budget(monkeypatch) -> None:
+    """A39：剩余累计预算小于单文件前缀上限时，跨界文件只扫剩余预算以内的前缀并记 budget_exhausted，其后的文件不再读取。"""
+    import fxapk.analyzers.crypto as crypto_mod
+
+    head_marker = b'Cipher.getInstance("MD5")'
+    late_marker = b'Cipher.getInstance("RC4")'
+    b_body = bytearray(b"-" * 2000)
+    b_body[: len(head_marker)] = head_marker
+    b_body[150 : 150 + len(late_marker)] = late_marker
+    files = {
+        "assets/a.js": b"-" * 500,
+        "assets/b.js": bytes(b_body),
+        "assets/c.js": b'MessageDigest.getInstance("SHA-1")',
+    }
+    read_paths: list[str] = []
+
+    class _RecordingCtx(FakeContext):
+        def read_file(self, path: str):  # type: ignore[override]
+            read_paths.append(path)
+            return super().read_file(path)
+
+    monkeypatch.setattr(crypto_mod, "_MAX_RESOURCE_BYTES", 512)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(crypto_mod, "_MAX_TOTAL_RESOURCE_BYTES", 600)
+        res = CryptoAnalyzer().analyze(_RecordingCtx(files=files))
+    assert _finding_ids(res) == {"CRYPTO-MD5"}
+    assert {ev.location for f in res.findings for ev in f.evidences} == {"assets/b.js"}
+    assert res.meta["crypto_content_truncated"] == 1
+    assert res.meta["crypto_budget_exhausted"] is True
+    assert "assets/c.js" not in read_paths
+
+    res = CryptoAnalyzer().analyze(FakeContext(files=files))
+    assert _finding_ids(res) == {"CRYPTO-MD5", "CRYPTO-RC4", "CRYPTO-SHA1"}
+    assert "crypto_budget_exhausted" not in res.meta

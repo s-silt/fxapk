@@ -424,13 +424,14 @@ def test_pr1_r6_polish_regressions(monkeypatch: pytest.MonkeyPatch) -> None:
         file_list=["bad1.ps1", "good.ps1"], native_libs=[], certificates=[],
         files={"bad1.ps1": b"\xff\xfeA", "good.ps1": b"hello"}, dex_available=False,
     )
-    orig_read = ctx_bom.read_file
+    # 监视有界读取入口 read_file_bounded（A38 后共享读取不再经 read_file）。
+    orig_bounded = ctx_bom.read_file_bounded
 
-    def _spy(p: str) -> bytes | None:
+    def _spy_bounded(p: str, max_bytes: int) -> tuple[bytes | None, str | None]:
         reads.append(p)
-        return orig_read(p)
+        return orig_bounded(p, max_bytes)
 
-    monkeypatch.setattr(ctx_bom, "read_file", _spy)
+    monkeypatch.setattr(ctx_bom, "read_file_bounded", _spy_bounded)
     corpus = _common.collect_text_resource_corpus(
         ctx_bom, "test", ["bad1.ps1", "good.ps1"], max_files=1, max_bytes=1024, is_text=lambda _p: True
     )
@@ -2485,3 +2486,80 @@ def test_pr2_codex_r13_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert "UDID" in f_udid.title
     ld_no_udid = next(ld for ld in r13_rep.leads if ld.value == "https://ota-noudid.synthetic.test/enroll")
     assert all("UDID" not in item for item in ld_no_udid.evidence_to_obtain)
+
+
+def test_non_android_evidence_lookup_scans_once_per_text_and_stops_at_budget(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """非 Android 证据来源回查：相同文本只扫一遍采样记录；子串扫描有预算上限，用尽后按兜底来源标注，精确匹配不受影响。"""
+    import logging
+
+    from fxapk.core import pipeline
+    from fxapk.core.models import AnalyzerResult, Endpoint, Evidence
+    from fxapk.core.observations import DexStringRecord
+
+    class _CountingStr(str):
+        checks = 0
+
+        def __contains__(self, item: object) -> bool:
+            type(self).checks += 1
+            return super().__contains__(item)  # type: ignore[arg-type]
+
+    def _record(index: int) -> DexStringRecord:
+        if index % 2:
+            member = f"Payload/A.app/p{index}.plist"
+            return DexStringRecord(
+                _CountingStr(f"https://h{index}.synthetic.test/path/{index}"),
+                provenance={"source": "plist", "member": member},
+                locator={"member": member, "plist_path": "$/Url"},
+            )
+        return DexStringRecord(
+            _CountingStr(f"https://h{index}.synthetic.test/path/{index}"),
+            provenance={"source": "macho", "member": "Payload/A.app/A"},
+            locator={"member": "Payload/A.app/A", "section": "__cstring"},
+        )
+
+    records = tuple(_record(index) for index in range(10))
+    ctx = _ctx_with_ios_bundle({"input_kind": "ios_ipa"}, records=records)
+
+    def _result(snippets: list[str]) -> AnalyzerResult:
+        return AnalyzerResult(analyzer="dummy", endpoints=[
+            Endpoint(value=f"e{position}.synthetic.test", kind="domain", evidences=[
+                Evidence(source="dex", location="dex_strings", snippet=snippet),
+            ])
+            for position, snippet in enumerate(snippets)
+        ])
+
+    assert pipeline._NON_ANDROID_LOOKUP_SCAN_BUDGET == 40_000_000
+
+    # 1. 六条证据的片段相同（都是记录 3 的子串）：只扫一遍 10 条采样记录，六条都拿到精确出处。
+    repeated = _result(["h3.synthetic.test/path"] * 6)
+    _CountingStr.checks = 0
+    pipeline._normalize_non_android_evidence(repeated, ctx)
+    assert _CountingStr.checks == len(records)
+    assert [(ep.evidences[0].source, ep.evidences[0].location) for ep in repeated.endpoints] == [
+        ("resource", "Payload/A.app/p3.plist#$/Url")
+    ] * 6
+
+    # 2. 预算只够扫两遍：前两个不同片段拿到精确出处，其后的按兜底来源标注并记一条告警；
+    #    与记录完全相同的片段走精确匹配，不占预算。
+    monkeypatch.setattr(pipeline, "_NON_ANDROID_LOOKUP_SCAN_BUDGET", 2 * len(records) + 5)
+    bounded = _result([
+        "h1.synthetic.test/path",
+        "h4.synthetic.test/path",
+        "h5.synthetic.test/path",
+        "h6.synthetic.test/path",
+        "https://h7.synthetic.test/path/7",
+    ])
+    _CountingStr.checks = 0
+    with caplog.at_level(logging.WARNING, logger=pipeline.logger.name):
+        pipeline._normalize_non_android_evidence(bounded, ctx)
+    assert _CountingStr.checks == 2 * len(records)
+    assert [(ep.evidences[0].source, ep.evidences[0].location) for ep in bounded.endpoints] == [
+        ("resource", "Payload/A.app/p1.plist#$/Url"),
+        ("native", "Payload/A.app/A#__cstring"),
+        ("static", "unresolved_static_strings"),
+        ("static", "unresolved_static_strings"),
+        ("resource", "Payload/A.app/p7.plist#$/Url"),
+    ]
+    assert sum("回查达到上限" in record.getMessage() for record in caplog.records) == 1

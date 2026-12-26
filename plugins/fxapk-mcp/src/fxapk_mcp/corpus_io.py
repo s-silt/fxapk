@@ -16,6 +16,11 @@ Invariants:
   with current bounded content digests and no ``-wal``/``-shm``/``-journal``
   sidecar; any missing proof, mismatch, staleness, unsafe database, or
   unsupported SQLite transparently falls back to authoritative JSONL.
+- Manifest/catalog content digests are cached by ``(st_dev, st_ino, st_size,
+  st_mtime_ns)``. A cached digest is reused only while the kernel-maintained
+  change time of the file is also unchanged, and is recorded only after the
+  file has been left untouched for the settle window; every other state is
+  rehashed, so a same-size rewrite with a restored mtime is still detected.
 - Catalog authority is enforced on corpus queries: corrupt or incomplete
   catalogs fail closed; missing both manifest and catalog is a valid cold empty
   corpus.
@@ -36,6 +41,8 @@ import secrets
 import stat
 import struct
 import sys
+import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -55,6 +62,9 @@ REPORTS_DIR = "reports"
 _DERIVED_INDEX_DIR = ".derived_index"
 _DERIVED_INDEX_DB = "corpus_index.sqlite3"
 _VERIFIED_AUTHORITY_CACHE_MAX = 8
+_FILE_HASH_CACHE_MAX = 16
+_FILE_HASH_SETTLE_NS = 2_000_000_000
+_FILETIME_UNIX_EPOCH_TICKS = 116_444_736_000_000_000
 _MAX_CANONICAL_JSON_DEPTH = 16
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _DRIVE_LOCAL_TYPES = frozenset({2, 3, 6})  # REMOVABLE, FIXED, RAMDISK
@@ -127,6 +137,73 @@ def _put_verified_authority_proof(
 
 def _evict_verified_authority_proof(key: _AuthorityCacheKey) -> None:
     _VERIFIED_AUTHORITY_CACHE.pop(key, None)
+
+
+class _FileBasicInfo(ctypes.Structure):
+    _fields_ = [
+        ("CreationTime", ctypes.c_longlong),
+        ("LastAccessTime", ctypes.c_longlong),
+        ("LastWriteTime", ctypes.c_longlong),
+        ("ChangeTime", ctypes.c_longlong),
+        ("FileAttributes", ctypes.c_ulong),
+    ]
+
+
+_FileHashCacheKey = tuple[_FileStatSignature, int, int | None]
+_FILE_HASH_CACHE: OrderedDict[_FileHashCacheKey, tuple[int, str]] = OrderedDict()
+_FILE_HASH_CACHE_LOCK = threading.Lock()
+
+
+def _clear_file_hash_cache() -> None:
+    with _FILE_HASH_CACHE_LOCK:
+        _FILE_HASH_CACHE.clear()
+
+
+def _get_cached_file_hash(key: _FileHashCacheKey, change_ns: int) -> str | None:
+    with _FILE_HASH_CACHE_LOCK:
+        entry = _FILE_HASH_CACHE.get(key)
+        if entry is None:
+            return None
+        if entry[0] != change_ns:
+            del _FILE_HASH_CACHE[key]
+            return None
+        _FILE_HASH_CACHE.move_to_end(key)
+        return entry[1]
+
+
+def _put_cached_file_hash(key: _FileHashCacheKey, change_ns: int, digest: str) -> None:
+    with _FILE_HASH_CACHE_LOCK:
+        _FILE_HASH_CACHE[key] = (change_ns, digest)
+        _FILE_HASH_CACHE.move_to_end(key)
+        while len(_FILE_HASH_CACHE) > _FILE_HASH_CACHE_MAX:
+            _FILE_HASH_CACHE.popitem(last=False)
+
+
+def _file_change_time_ns(fileno: int, fst: os.stat_result) -> int | None:
+    """Kernel-maintained change time of an open file (Unix ns), or ``None`` when unavailable.
+
+    Unlike ``st_mtime``, the POSIX ``st_ctime`` and the NTFS change time move on
+    every content write and every timestamp update and cannot be put back with
+    ``os.utime``. Windows ``st_ctime`` is the creation time, so the change time is
+    read from the open handle.
+    """
+    if sys.platform != "win32":
+        return int(fst.st_ctime_ns)
+    try:
+        import msvcrt
+
+        info = _FileBasicInfo()
+        ok = ctypes.windll.kernel32.GetFileInformationByHandleEx(
+            ctypes.c_void_p(msvcrt.get_osfhandle(fileno)),
+            ctypes.c_int(0),
+            ctypes.byref(info),
+            ctypes.c_ulong(ctypes.sizeof(info)),
+        )
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
+    if not ok or info.ChangeTime <= 0:
+        return None
+    return (int(info.ChangeTime) - _FILETIME_UNIX_EPOCH_TICKS) * 100
 
 
 class CorpusRootError(ValueError):
@@ -702,6 +779,51 @@ def _hash_bounded_regular_file(
             if fst_before.st_size > max_bytes:
                 raise CorpusReadError("corpus file exceeds size budget")
 
+            # Digest cache keyed by (st_dev, st_ino, st_size, st_mtime_ns). A cached
+            # digest is reused only while the kernel-maintained change time is also
+            # unchanged, and is recorded only once the file has been left untouched
+            # for ``_FILE_HASH_SETTLE_NS``, so a later write within the same clock
+            # tick or a same-size rewrite with a restored mtime is always rehashed.
+            cache_key: _FileHashCacheKey = (
+                (
+                    int(fst_before.st_dev),
+                    int(fst_before.st_ino),
+                    int(fst_before.st_size),
+                    int(fst_before.st_mtime_ns),
+                ),
+                max_bytes,
+                max_line_bytes,
+            )
+            change_before = (
+                _file_change_time_ns(fh.fileno(), fst_before) if fst_before.st_ino else None
+            )
+
+            def _assert_unchanged(expected_size: int) -> os.stat_result:
+                fst_after = os.fstat(fh.fileno())
+                lst_after = _lstat_strict(target, CorpusReadError, "corpus file modified during read")
+                _assert_not_linklike_stat(lst_after, CorpusReadError, "corpus file link refused")
+                if (
+                    fst_after.st_nlink != 1
+                    or (fst_after.st_dev, fst_after.st_ino) != (fst_before.st_dev, fst_before.st_ino)
+                    or (lst_after.st_dev, lst_after.st_ino) != (fst_before.st_dev, fst_before.st_ino)
+                    or fst_after.st_size != fst_before.st_size
+                    or fst_after.st_size != expected_size
+                    or lst_after.st_size != expected_size
+                    or fst_after.st_mtime_ns != fst_before.st_mtime_ns
+                    or lst_after.st_mtime_ns != fst_before.st_mtime_ns
+                ):
+                    raise CorpusReadError("corpus file modified during read")
+                return fst_after
+
+            if change_before is not None:
+                cached_digest = _get_cached_file_hash(cache_key, change_before)
+                if cached_digest is not None:
+                    fst_hit = _assert_unchanged(int(fst_before.st_size))
+                    if _file_change_time_ns(fh.fileno(), fst_hit) != change_before:
+                        raise CorpusReadError("corpus file modified during read")
+                    return cached_digest
+            started_ns = time.time_ns()
+
             digest = hashlib.sha256()
             total = 0
             if max_line_bytes is not None:
@@ -725,21 +847,15 @@ def _hash_bounded_regular_file(
                         raise CorpusReadError("corpus file exceeds size budget")
                     digest.update(chunk)
 
-            fst_after = os.fstat(fh.fileno())
-            lst_after = _lstat_strict(target, CorpusReadError, "corpus file modified during read")
-            _assert_not_linklike_stat(lst_after, CorpusReadError, "corpus file link refused")
+            fst_after = _assert_unchanged(total)
+            hexdigest = digest.hexdigest()
             if (
-                fst_after.st_nlink != 1
-                or (fst_after.st_dev, fst_after.st_ino) != (fst_before.st_dev, fst_before.st_ino)
-                or (lst_after.st_dev, lst_after.st_ino) != (fst_before.st_dev, fst_before.st_ino)
-                or fst_after.st_size != fst_before.st_size
-                or fst_after.st_size != total
-                or lst_after.st_size != total
-                or fst_after.st_mtime_ns != fst_before.st_mtime_ns
-                or lst_after.st_mtime_ns != fst_before.st_mtime_ns
+                change_before is not None
+                and started_ns - change_before >= _FILE_HASH_SETTLE_NS
+                and _file_change_time_ns(fh.fileno(), fst_after) == change_before
             ):
-                raise CorpusReadError("corpus file modified during read")
-            return digest.hexdigest()
+                _put_cached_file_hash(cache_key, change_before, hexdigest)
+            return hexdigest
     except CorpusReadError:
         raise
     except OSError as exc:

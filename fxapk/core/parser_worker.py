@@ -205,7 +205,11 @@ def _read_request(path: str) -> dict[str, Any]:
             "version", "operation", "apk_path", "expected_sha256", "file_path",
             "declared_sizes", "parser_limits", "max_bytes",
         }
-        if set(value) != expected:
+        keys = set(value)
+        if not (expected <= keys <= (expected | {"platform"})):
+            raise ValueError("parser_invalid_request")
+        req_plat = value.get("platform", "android")
+        if not isinstance(req_plat, str) or req_plat not in {"android", "ios", "windows"}:
             raise ValueError("parser_invalid_request")
     return value
 
@@ -1010,8 +1014,10 @@ def run_parser_read(
     limits: ParserLimits,
     declared_sizes: dict[str, int],
     max_bytes: int | None = None,
+    platform: str = "android",
 ) -> tuple[bytes | None, str | None, str | None]:
-    request = {
+    norm_plat = (platform.strip().lower() if isinstance(platform, str) else "") or "android"
+    request: dict[str, Any] = {
         "version": IPC_VERSION,
         "operation": "read_file",
         "apk_path": apk_path,
@@ -1024,6 +1030,8 @@ def run_parser_read(
         # Caller's per-member cap, enforced by the child at actual decode (None = generic limits).
         "max_bytes": max_bytes,
     }
+    if norm_plat != "android":
+        request["platform"] = norm_plat
     try:
         response = _run_operation(request, limits)
     except ParserBridgeError as exc:
@@ -1215,6 +1223,7 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
         file_path = request.get("file_path")
         declared_sizes = request.get("declared_sizes")
         max_bytes = request.get("max_bytes")
+        raw_plat = request.get("platform", "android")
         if (
             not isinstance(apk_path, str)
             or not isinstance(expected_sha256, str)
@@ -1225,11 +1234,135 @@ def _handle_request(request: dict[str, Any]) -> dict[str, Any]:
                 for key, size in declared_sizes.items()
             )
             or (max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0))
+            or not isinstance(raw_plat, str)
+            or raw_plat not in {"android", "ios", "windows"}
         ):
             raise ValueError("parser_invalid_request")
-        from fxapk.core.apk import _MEMBER_READ_CAP, _MemberReadCap
+        from fxapk.core.apk import (
+            ApkInputChangedError,
+            _MEMBER_READ_CAP,
+            _MemberReadCap,
+            _open_shared_readonly,
+        )
+        from fxapk.core.bounded_io import has_unsafe_link_in_chain, is_symlink_or_reparse_stat
         from fxapk.core.integrity import sha256_file
         from fxapk.core.snapshot import SnapshotContext
+
+        if raw_plat != "android":
+            try:
+                st_before = os.lstat(apk_path)
+                if (
+                    is_symlink_or_reparse_stat(st_before)
+                    or has_unsafe_link_in_chain(Path(apk_path))
+                    or not stat.S_ISREG(st_before.st_mode)
+                ):
+                    raise OSError("non-regular sample path")
+                stat_sig_before = _stat_signature(st_before)
+                fh = _open_shared_readonly(apk_path)
+                try:
+                    fst_open = os.fstat(fh.fileno())
+                    if (
+                        not stat.S_ISREG(fst_open.st_mode)
+                        or is_symlink_or_reparse_stat(fst_open)
+                        or fst_open.st_size != st_before.st_size
+                        or (fst_open.st_dev, fst_open.st_ino) != (st_before.st_dev, st_before.st_ino)
+                    ):
+                        raise OSError("sample identity changed on open")
+                except OSError:
+                    fh.close()
+                    raise
+            except OSError:
+                return {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Sample input changed since the parser snapshot was created.",
+                }
+            try:
+                hasher = hashlib.sha256()
+                chunk_hashes: list[bytes] = []
+                fh.seek(0)
+                while True:
+                    chunk = _read_exact_up_to(fh, _SESSION_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    chunk_hashes.append(hashlib.sha256(chunk).digest())
+                fsize = fh.tell()
+                if (
+                    fsize != st_before.st_size
+                    or not expected_sha256
+                    or hasher.hexdigest() != expected_sha256
+                ):
+                    return {
+                        "version": IPC_VERSION,
+                        "kind": "error",
+                        "reason": "parser_input_changed",
+                        "message": "Sample input changed since the parser snapshot was created.",
+                    }
+                init_vstream = _ChunkVerifiedBinaryStream(fh, chunk_hashes, fsize)
+                zip_stream = _open_zip_compat_stream(init_vstream, fsize, raw_fd=fh.fileno())
+                if zip_stream is init_vstream:
+                    init_vstream.seek(0)
+                oneshot_norm_holder: list[dict[str, zipfile.ZipInfo | None] | None] = [None]
+                with _open_verified_zip(zip_stream) as zf:
+                    cd_chunks = set(init_vstream.touched_chunks)
+                    init_vstream.verify_chunks(cd_chunks)
+                    init_vstream._cache.clear()
+                    init_vstream._cache_order.clear()
+                    data, failure_reason, decode_bytes = _session_extract_member(
+                        zf,
+                        zip_stream,
+                        [None],
+                        declared_sizes,
+                        file_path,
+                        max_bytes,
+                        chunk_hashes=chunk_hashes,
+                        file_size=fsize,
+                        cd_chunks_holder=cd_chunks,
+                        platform=raw_plat,
+                        norm_index_holder=oneshot_norm_holder,
+                    )
+            except ApkInputChangedError:
+                return {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Sample input changed while the parser read was running.",
+                }
+            except (OSError, zipfile.BadZipFile):
+                data, failure_reason, decode_bytes = None, "read_failure", 0
+            finally:
+                fh.close()
+            try:
+                st_after = os.lstat(apk_path)
+                if (
+                    is_symlink_or_reparse_stat(st_after)
+                    or has_unsafe_link_in_chain(Path(apk_path))
+                    or not stat.S_ISREG(st_after.st_mode)
+                    or _stat_signature(st_after) != stat_sig_before
+                    or st_after.st_size != st_before.st_size
+                ):
+                    digest_after = ""
+                else:
+                    digest_after = sha256_file(apk_path)
+            except OSError:
+                digest_after = ""
+            if digest_after != expected_sha256:
+                return {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "Sample input changed while the parser read was running.",
+                }
+            return {
+                "version": IPC_VERSION,
+                "kind": "read_file",
+                "data": base64.b64encode(data).decode("ascii") if data is not None else None,
+                "failure_reason": failure_reason,
+                "parser_limits": limits.to_dict(),
+                "decode_bytes": decode_bytes,
+            }
 
         try:
             digest = sha256_file(apk_path)
@@ -1445,6 +1578,18 @@ class _ChunkVerifiedBinaryStream:
         for cidx in sorted(indices):
             self._read_verified_chunk(cidx, bypass_cache=True)
 
+    def fileno(self) -> int:
+        return self._fd
+
+    def readable(self) -> bool:
+        return self._fh.readable()
+
+    def seekable(self) -> bool:
+        return self._fh.seekable()
+
+    def writable(self) -> bool:
+        return False
+
     def tell(self) -> int:
         return self._pos
 
@@ -1493,6 +1638,275 @@ class _ChunkVerifiedBinaryStream:
         return bytes(out)
 
 
+class _TrimmedZipStream:
+    """Expose a prefix [0, limit) of a seekable binary stream for archives with trailing bytes."""
+
+    def __init__(
+        self, raw: Any, limit: int, *, comment_len_off: int | None = None
+    ) -> None:
+        self._raw = raw
+        self._limit = max(0, int(limit))
+        self._comment_len_off = comment_len_off
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def writable(self) -> bool:
+        return False
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        if whence == os.SEEK_SET:
+            target = offset
+        elif whence == os.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == os.SEEK_END:
+            target = self._limit + offset
+        else:
+            raise ValueError("invalid whence")
+        if target < 0:
+            raise ValueError("negative seek")
+        self._pos = target
+        return self._pos
+
+    def read(self, n: int | None = -1) -> bytes:
+        if self._pos >= self._limit:
+            return b""
+        rem = self._limit - self._pos
+        want = rem if (n is None or n < 0 or n > rem) else n
+        if want <= 0:
+            return b""
+        start = self._pos
+        self._raw.seek(start)
+        data = _read_exact_up_to(self._raw, want)
+        self._pos += len(data)
+        if self._comment_len_off is not None and data:
+            c_lo = self._comment_len_off
+            c_hi = min(c_lo + 2, self._limit)
+            end = start + len(data)
+            if start < c_hi and end > c_lo:
+                buf = bytearray(data)
+                for idx in range(max(start, c_lo), min(end, c_hi)):
+                    buf[idx - start] = 0
+                return bytes(buf)
+        return data
+
+
+def _zip_preflight_from_stream(
+    stream: Any, file_size: int
+) -> tuple[list[tuple[str, int]], int] | None:
+    """Use the intake EOCD and ZIP64 parsers with the worker's verified reads."""
+    from types import FunctionType
+
+    from fxapk.core import sample_intake
+
+    def read_at(source: Any, offset: int, size: int) -> bytes:
+        source.seek(offset)
+        return _read_exact_up_to(source, size)
+
+    # Both intake functions use a module-level fd-only _pread. Bind it locally so
+    # every candidate consumes verified bytes without changing other intake calls.
+    scope = dict(vars(sample_intake), _pread=read_at)
+    scope["_zip64_directory"] = FunctionType(sample_intake._zip64_directory.__code__, scope)
+    scan = FunctionType(sample_intake._zip_entries_with_eocd.__code__, scope)
+    return scan(stream, file_size)
+
+
+def _open_zip_compat_stream(
+    raw_fh: Any, file_size: int, *, raw_fd: int | None = None
+) -> Any:
+    try:
+        if file_size >= 22 and (raw_fd is not None or isinstance(raw_fh, _ChunkVerifiedBinaryStream)):
+            try:
+                preflight = _zip_preflight_from_stream(raw_fh, file_size)
+            except ValueError as exc:
+                raise zipfile.BadZipFile(str(exc)) from exc
+            if preflight is not None:
+                _entries, eocd_off = preflight
+                raw_fh.seek(eocd_off)
+                eocd_bytes = _read_exact_up_to(raw_fh, 22)
+                raw_fh.seek(0)
+                if len(eocd_bytes) == 22 and eocd_bytes[:4] == b"PK\x05\x06":
+                    if eocd_off + 22 < file_size:
+                        return _TrimmedZipStream(
+                            raw_fh, eocd_off + 22, comment_len_off=eocd_off + 20
+                        )
+                    return raw_fh
+        if file_size >= 22:
+            raw_fh.seek(file_size - 22)
+            tail22 = _read_exact_up_to(raw_fh, 22)
+            if len(tail22) == 22 and tail22[:4] == b"PK\x05\x06":
+                comment_len = struct.unpack_from("<H", tail22, 20)[0]
+                if comment_len == 0:
+                    raw_fh.seek(0)
+                    return raw_fh
+            win_len = min(file_size, 2 * 1024 * 1024)
+            win_start = file_size - win_len
+            raw_fh.seek(win_start)
+            window = _read_exact_up_to(raw_fh, win_len)
+            pos = len(window) - 22
+            while pos >= 0:
+                idx = window.rfind(b"PK\x05\x06", 0, pos + 4)
+                if idx < 0:
+                    break
+                pos = idx - 1
+                if idx + 22 > len(window):
+                    continue
+                disk_no, cd_disk, _d_ent, total_ent, cd_size, cd_off, c_len = struct.unpack_from(
+                    "<HHHHIIH", window, idx + 4
+                )
+                eocd_abs = win_start + idx
+                trimmed_end = eocd_abs + 22 + c_len
+                if trimmed_end > file_size:
+                    continue
+                valid_anchor = False
+                if cd_off == 0xFFFFFFFF or cd_size == 0xFFFFFFFF or total_ent == 0xFFFF:
+                    if eocd_abs >= 20:
+                        raw_fh.seek(eocd_abs - 20)
+                        loc = _read_exact_up_to(raw_fh, 20)
+                        if len(loc) == 20 and loc[:4] == b"PK\x06\x07":
+                            z64_off = struct.unpack_from("<Q", loc, 8)[0]
+                            if 0 <= z64_off <= eocd_abs - 56:
+                                raw_fh.seek(z64_off)
+                                z64 = _read_exact_up_to(raw_fh, 4)
+                                valid_anchor = z64 == b"PK\x06\x06"
+                elif disk_no == 0 and cd_disk == 0 and cd_off + cd_size <= eocd_abs:
+                    if total_ent == 0 and cd_size == 0:
+                        valid_anchor = True
+                    else:
+                        raw_fh.seek(cd_off)
+                        valid_anchor = _read_exact_up_to(raw_fh, 4) == b"PK\x01\x02"
+                if valid_anchor:
+                    raw_fh.seek(0)
+                    if eocd_abs + 22 < file_size:
+                        return _TrimmedZipStream(
+                            raw_fh, eocd_abs + 22, comment_len_off=eocd_abs + 20
+                        )
+                    return raw_fh
+        raw_fh.seek(0)
+        return raw_fh
+    finally:
+        if isinstance(raw_fh, _ChunkVerifiedBinaryStream):
+            raw_fh.verify_chunks(set(raw_fh.touched_chunks))
+
+
+def _open_verified_zip(stream: Any) -> zipfile.ZipFile:
+    # The ZIP64 probe seeks 20 bytes before the 22-byte EOCD, even for an empty archive.
+    size = stream.seek(0, io.SEEK_END)
+    stream.seek(0)
+    return zipfile.ZipFile(io.BytesIO(stream.read(size)) if size < 42 else stream, "r")
+
+
+def _normalize_non_android_zip_name(
+    raw_name: str, *, platform: str, info: zipfile.ZipInfo | None = None
+) -> str | None:
+    if "\x00" in raw_name:
+        return None
+    if info is not None:
+        if "\x00" in info.orig_filename or info.orig_filename.replace("\\", "/") != raw_name.replace("\\", "/"):
+            return None
+        mode = stat.S_IFMT(info.external_attr >> 16)
+        if mode == stat.S_IFLNK:
+            return None
+        if mode not in (0, stat.S_IFREG, stat.S_IFDIR) or (info.external_attr & 0x400):
+            return None
+    if platform == "windows" and re.match(r"^[A-Za-z]:", raw_name):
+        return None
+    norm = raw_name.replace("\\", "/")
+    if not norm or norm.endswith("/") or norm.startswith("/"):
+        return None
+    if norm.lower().startswith(".fxapk-internal/"):
+        return None
+    parts = norm.split("/")
+    if any(
+        not p
+        or p in {".", ".."}
+        or (platform == "windows" and ":" in p)
+        or p.lower() == ".fxapk-internal"
+        for p in parts
+    ):
+        return None
+    return norm
+
+
+def _resolve_zip_member_info(
+    zf: zipfile.ZipFile,
+    file_path: str,
+    *,
+    platform: str = "android",
+    norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] | None = None,
+) -> tuple[zipfile.ZipInfo | None, str | None]:
+    if platform == "android":
+        try:
+            info = zf.getinfo(file_path)
+            return info, info.filename
+        except KeyError:
+            return None, None
+    default_holder: list[dict[str, zipfile.ZipInfo | None] | None] = [None]
+    holder = norm_index_holder if norm_index_holder is not None else default_holder
+    idx_map = holder[0]
+    if idx_map is None:
+        idx_map = {}
+        fold_groups: dict[str, list[zipfile.ZipInfo]] = {}
+        for item in zf.infolist():
+            norm = _normalize_non_android_zip_name(item.filename, platform=platform)
+            if norm is not None:
+                fold_groups.setdefault(norm.casefold(), []).append(item)
+        # A rejected member still makes its normalized name ambiguous.
+        for group in fold_groups.values():
+            if len(group) != 1:
+                continue
+            item = group[0]
+            norm = _normalize_non_android_zip_name(item.filename, platform=platform, info=item)
+            if norm is not None:
+                idx_map[norm] = item
+        holder[0] = idx_map
+    matched = idx_map.get(file_path)
+    if matched is None:
+        return None, None
+    return matched, matched.orig_filename
+
+
+def _parse_zip64_lh_sizes(
+    extra: bytes, l_comp: int, l_uncomp: int
+) -> tuple[int, int] | None:
+    """Resolve 0xFFFFFFFF ZIP64 sentinel sizes from a local header extra field (tag 0x0001)."""
+    need_uncomp = l_uncomp == 0xFFFFFFFF
+    need_comp = l_comp == 0xFFFFFFFF
+    if not need_uncomp and not need_comp:
+        return l_comp, l_uncomp
+    pos = 0
+    end = len(extra)
+    while pos + 4 <= end:
+        tag, sz = struct.unpack_from("<HH", extra, pos)
+        pos += 4
+        if pos + sz > end:
+            return None
+        if tag == 0x0001:
+            off = pos
+            out_uncomp = l_uncomp
+            out_comp = l_comp
+            if need_uncomp:
+                if off + 8 > pos + sz:
+                    return None
+                out_uncomp = struct.unpack_from("<Q", extra, off)[0]
+                off += 8
+            if need_comp:
+                if off + 8 > pos + sz:
+                    return None
+                out_comp = struct.unpack_from("<Q", extra, off)[0]
+                off += 8
+            return out_comp, out_uncomp
+        pos += sz
+    return None
+
+
 def _session_extract_member(
     zf: zipfile.ZipFile,
     fh: Any,
@@ -1504,6 +1918,8 @@ def _session_extract_member(
     chunk_hashes: list[bytes] | None = None,
     file_size: int | None = None,
     cd_chunks_holder: set[int] | None = None,
+    platform: str = "android",
+    norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] | None = None,
 ) -> tuple[bytes | None, str | None, int]:
     from fxapk.core.apk import (
         ApkInputChangedError,
@@ -1517,83 +1933,203 @@ def _session_extract_member(
         _measure_other_decoding,
     )
 
-    declared = declared_sizes.get(file_path)
-    if declared is not None and declared > _MAX_DECOMPRESSED_FILE_BYTES:
-        return None, "declared_limit", 0
-    is_dex = _is_dex_entry_name(file_path)
-    generic_cap = (
-        _MAX_DECOMPRESSED_FILE_BYTES
-        if is_dex
-        else min(_MAX_DECOMPRESSED_FILE_BYTES, _OTHER_TOTAL_LIMIT_BYTES)
+    untrimmed_fh = fh._raw if isinstance(fh, _TrimmedZipStream) else fh
+    base_fh = (
+        untrimmed_fh._fh
+        if isinstance(untrimmed_fh, _ChunkVerifiedBinaryStream)
+        else untrimmed_fh
     )
-    if max_bytes is not None and not is_dex and max_bytes <= generic_cap:
-        cap = max_bytes
-        member_bound = True
-    else:
-        cap = generic_cap
-        member_bound = False
-
-    try:
-        info = zf.getinfo(file_path)
-    except KeyError:
-        return None, "read_failure", 0
-
     vstream: _ChunkVerifiedBinaryStream | None = (
-        _ChunkVerifiedBinaryStream(fh, chunk_hashes, file_size)
+        _ChunkVerifiedBinaryStream(base_fh, chunk_hashes, file_size)
         if chunk_hashes is not None and file_size is not None
         else None
     )
-    read_fh: Any = vstream if vstream is not None else fh
+    read_fh: Any = (
+        _TrimmedZipStream(vstream, fh._limit, comment_len_off=fh._comment_len_off)
+        if vstream is not None and isinstance(fh, _TrimmedZipStream)
+        else (vstream if vstream is not None else fh)
+    )
 
-    # Fast path only when local header and central directory agree on method and sizes;
-    # any disagreement delegates to the shared local-header-aware bounded extractor so
-    # isolated reads produce identical bytes to ApkContext.
-    lh_compatible = False
-    l_fname_len = 0
-    l_extra_len = 0
-    if (
-        info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
-        and not (info.flag_bits & 0x01)
-    ):
-        try:
-            read_fh.seek(info.header_offset)
-            lh = _read_exact_up_to(read_fh, 30)
-        except ApkInputChangedError:
-            raise
-        except OSError:
-            lh = b""
-        if len(lh) == 30 and lh[:4] == b"PK\x03\x04":
-            l_flags, l_method = struct.unpack_from("<HH", lh, 6)
-            l_comp, l_uncomp = struct.unpack_from("<II", lh, 18)
-            l_fname_len, l_extra_len = struct.unpack_from("<HH", lh, 26)
-            sizes_match = (
-                (l_comp == info.compress_size and l_uncomp == info.file_size)
-                or (
-                    bool(l_flags & 0x08)
-                    and l_comp == 0
-                    and l_uncomp == 0
-                    and info.compress_size > 0
+    try:
+        if platform != "android" and file_path not in declared_sizes:
+            return None, "unavailable_context", 0
+        declared = declared_sizes.get(file_path)
+        if declared is not None and declared > _MAX_DECOMPRESSED_FILE_BYTES:
+            return None, "declared_limit", 0
+        is_dex = (platform == "android") and _is_dex_entry_name(file_path)
+        generic_cap = (
+            _MAX_DECOMPRESSED_FILE_BYTES
+            if is_dex
+            else min(_MAX_DECOMPRESSED_FILE_BYTES, _OTHER_TOTAL_LIMIT_BYTES)
+        )
+        if max_bytes is not None and not is_dex and max_bytes <= generic_cap:
+            cap = max_bytes
+            member_bound = True
+        else:
+            cap = generic_cap
+            member_bound = False
+
+        info, actual_zip_name = _resolve_zip_member_info(
+            zf, file_path, platform=platform, norm_index_holder=norm_index_holder
+        )
+        if info is None or actual_zip_name is None:
+            return None, "read_failure", 0
+
+        def _checked_return(data: bytes, decoded_bytes: int) -> tuple[bytes | None, str | None, int]:
+            if platform != "android" and (
+                len(data) != info.file_size or (zlib.crc32(data) & 0xFFFFFFFF) != info.CRC
+            ):
+                return None, "read_failure", decoded_bytes
+            return data, None, decoded_bytes
+
+        effective_limit: int | None = (
+            fh._limit if isinstance(fh, _TrimmedZipStream) else file_size
+        )
+        if info.header_offset < 0 or (
+            effective_limit is not None and info.header_offset + 30 > effective_limit
+        ):
+            return None, "read_failure", 0
+
+        expected_lh_name: bytes | None = None
+        if platform != "android":
+            # 非 Android 回读的全部成功出口共用这一道校验：本地头必须存在，其文件名与中央目录
+            # 原始文件名（按中央目录标志位 bit 11 选 UTF-8 或 cp437 编码）逐字节一致。
+            try:
+                expected_lh_name = info.orig_filename.encode(
+                    "utf-8" if info.flag_bits & 0x800 else "cp437"
                 )
-            )
-            stored_consistent = (
-                l_method != zipfile.ZIP_STORED or info.compress_size == info.file_size
-            )
-            lh_compatible = (
-                l_method == info.compress_type
-                and not (l_flags & 0x01)
-                and sizes_match
-                and stored_consistent
-            )
+                read_fh.seek(info.header_offset)
+                name_lh = _read_exact_up_to(read_fh, 30)
+                if len(name_lh) != 30 or name_lh[:4] != b"PK\x03\x04":
+                    return None, "read_failure", 0
+                (name_lh_len,) = struct.unpack_from("<H", name_lh, 26)
+                if (
+                    name_lh_len != len(expected_lh_name)
+                    or _read_exact_up_to(read_fh, name_lh_len) != expected_lh_name
+                ):
+                    return None, "read_failure", 0
+            except ApkInputChangedError:
+                raise
+            except (OSError, UnicodeEncodeError):
+                return None, "read_failure", 0
 
-    if lh_compatible:
-        comp_size = info.compress_size
-        decoded = 0
-        try:
-            read_fh.seek(info.header_offset + 30 + l_fname_len + l_extra_len)
-            if info.compress_type == zipfile.ZIP_STORED:
+        # Fast path only when local header and central directory agree on method and sizes;
+        # any disagreement delegates to the shared local-header-aware bounded extractor so
+        # isolated reads produce identical bytes to ApkContext.
+        lh_compatible = False
+        l_fname_len = 0
+        l_extra_len = 0
+        if (
+            info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+            and not (info.flag_bits & 0x01)
+        ):
+            try:
+                read_fh.seek(info.header_offset)
+                lh = _read_exact_up_to(read_fh, 30)
+            except ApkInputChangedError:
+                raise
+            except OSError:
+                lh = b""
+            if len(lh) == 30 and lh[:4] == b"PK\x03\x04":
+                l_flags, l_method = struct.unpack_from("<HH", lh, 6)
+                l_comp, l_uncomp = struct.unpack_from("<II", lh, 18)
+                l_fname_len, l_extra_len = struct.unpack_from("<HH", lh, 26)
+                data_start_off = info.header_offset + 30 + l_fname_len + l_extra_len
+                if effective_limit is not None and data_start_off > effective_limit:
+                    return None, "read_failure", 0
+                if l_comp == 0xFFFFFFFF or l_uncomp == 0xFFFFFFFF:
+                    try:
+                        read_fh.seek(info.header_offset + 30 + l_fname_len)
+                        extra_bytes = _read_exact_up_to(read_fh, l_extra_len)
+                    except ApkInputChangedError:
+                        raise
+                    except OSError:
+                        return None, "read_failure", 0
+                    if len(extra_bytes) != l_extra_len:
+                        return None, "read_failure", 0
+                    resolved_sizes = _parse_zip64_lh_sizes(extra_bytes, l_comp, l_uncomp)
+                    # 没有 ZIP64 扩展信息时保留原始取值：与中央目录不一致，交回退路径按声明上限读取。
+                    if resolved_sizes is not None:
+                        l_comp, l_uncomp = resolved_sizes
+                sizes_match = (
+                    (l_comp == info.compress_size and l_uncomp == info.file_size)
+                    or (
+                        bool(l_flags & 0x08)
+                        and l_comp == 0
+                        and l_uncomp == 0
+                        and info.compress_size > 0
+                    )
+                )
+                stored_consistent = (
+                    l_method != zipfile.ZIP_STORED or info.compress_size == info.file_size
+                )
+                eff_comp = info.compress_size if (l_comp == 0 or l_uncomp == 0) else l_comp
+                eff_uncomp = info.file_size if (l_comp == 0 or l_uncomp == 0) else l_uncomp
+                # DEFLATE 以流结束为准，声明的压缩长度只是读取上限，不据此拒读（读取流自身不会越过
+                # 已校验边界）。按 STORED 读取（方法 0，或非标准方法且两长度相等）时读取字节数就是声明的
+                # 未压缩长度：非 Android 越界即拒（注定通不过长度 / CRC 校验）；Android 交给共享提取器，
+                # 与一次性请求的读取结果保持一致。
+                if (
+                    platform != "android"
+                    and effective_limit is not None
+                    and (
+                        l_method == zipfile.ZIP_STORED
+                        or (l_method != zipfile.ZIP_DEFLATED and eff_comp == eff_uncomp)
+                    )
+                    and data_start_off + eff_uncomp > effective_limit
+                ):
+                    return None, "read_failure", 0
+                lh_compatible = (
+                    l_method == info.compress_type
+                    and not (l_flags & 0x01)
+                    and sizes_match
+                    and stored_consistent
+                )
+
+        if lh_compatible:
+            comp_size = info.compress_size
+            decoded = 0
+            try:
+                read_fh.seek(info.header_offset + 30 + l_fname_len + l_extra_len)
+                if info.compress_type == zipfile.ZIP_STORED:
+                    buf = bytearray()
+                    rem = comp_size
+                    while rem > 0:
+                        room = cap + 1 - decoded
+                        if room <= 0:
+                            if member_bound:
+                                return None, "member_cap", decoded
+                            if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
+                                return None, "decompression_budget", decoded
+                            return None, "actual_decompression_limit", decoded
+                        chunk = read_fh.read(min(65_536, rem, room))
+                        if not chunk:
+                            return None, "read_failure", decoded
+                        decoded += len(chunk)
+                        rem -= len(chunk)
+                        buf.extend(chunk)
+                        if decoded > cap:
+                            if member_bound:
+                                return None, "member_cap", decoded
+                            if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
+                                return None, "decompression_budget", decoded
+                            return None, "actual_decompression_limit", decoded
+                    return _checked_return(bytes(buf), decoded)
+
+                # Inflate the COMPLETE raw DEFLATE stream without truncating at CD uncompressed_size.
+                decomp = zlib.decompressobj(-15)
                 buf = bytearray()
                 rem = comp_size
-                while rem > 0:
+                pending = b""
+                while not decomp.eof:
+                    if not pending:
+                        if rem <= 0:
+                            break
+                        raw_in = read_fh.read(min(65_536, rem))
+                        if not raw_in:
+                            return None, "read_failure", decoded
+                        rem -= len(raw_in)
+                        pending = raw_in
                     room = cap + 1 - decoded
                     if room <= 0:
                         if member_bound:
@@ -1601,111 +2137,159 @@ def _session_extract_member(
                         if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
                             return None, "decompression_budget", decoded
                         return None, "actual_decompression_limit", decoded
-                    chunk = read_fh.read(min(65_536, rem, room))
-                    if not chunk:
-                        return None, "read_failure", decoded
-                    decoded += len(chunk)
-                    rem -= len(chunk)
-                    buf.extend(chunk)
-                    if decoded > cap:
-                        if member_bound:
-                            return None, "member_cap", decoded
-                        if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
-                            return None, "decompression_budget", decoded
-                        return None, "actual_decompression_limit", decoded
-                if vstream is not None:
-                    vstream.verify_chunks(vstream.touched_chunks)
-                return bytes(buf), None, decoded
-
-            # Inflate the COMPLETE raw DEFLATE stream without truncating at CD uncompressed_size.
-            decomp = zlib.decompressobj(-15)
-            buf = bytearray()
-            rem = comp_size
-            pending = b""
-            while not decomp.eof:
-                if not pending:
-                    if rem <= 0:
-                        break
-                    raw_in = read_fh.read(min(65_536, rem))
-                    if not raw_in:
-                        return None, "read_failure", decoded
-                    rem -= len(raw_in)
-                    pending = raw_in
-                room = cap + 1 - decoded
-                if room <= 0:
-                    if member_bound:
-                        return None, "member_cap", decoded
-                    if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
-                        return None, "decompression_budget", decoded
-                    return None, "actual_decompression_limit", decoded
-                out = decomp.decompress(pending, min(65_536, room))
-                pending = decomp.unconsumed_tail
-                if out:
-                    decoded += len(out)
-                    buf.extend(out)
-                    if decoded > cap:
-                        if member_bound:
-                            return None, "member_cap", decoded
-                        if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
-                            return None, "decompression_budget", decoded
-                        return None, "actual_decompression_limit", decoded
-            # Never call decomp.flush(cap): CPython treats length as an initial allocation size.
-            # Unconsumed output was drained via unconsumed_tail; non-EOF here is a truncated stream.
-            if not decomp.eof:
-                return None, "read_failure", decoded
-            if vstream is not None:
-                vstream.verify_chunks(vstream.touched_chunks)
-            return bytes(buf), None, decoded
-        except ApkInputChangedError:
-            raise
-        except (zlib.error, OSError, EOFError, RuntimeError, ValueError) as exc:
-            logger.debug("Session raw ZIP read failed (%s): %s", type(exc).__name__, file_path)
-            return None, "read_failure", decoded
-
-    # Non-standard/tampered compression method or header disagreement: fall back to apkInspector
-    # bounded extractor over the chunk-verified stream so ZERO unverified bytes can be consumed.
-    member = None if max_bytes is None or is_dex else _MemberReadCap(max_bytes)
-    token = _MEMBER_READ_CAP.set(member)
-    try:
-        if zip_entry_holder[0] is None:
-            from apkInspector.headers import ZipEntry
-
-            before_chunks = set(vstream.touched_chunks) if vstream is not None else set()
-            zip_entry_holder[0] = ZipEntry.parse(read_fh, True)
-            if vstream is not None and cd_chunks_holder is not None:
-                cd_chunks_holder.update(vstream.touched_chunks - before_chunks)
-        elif vstream is not None and cd_chunks_holder:
-            vstream.verify_chunks(cd_chunks_holder)
-        ze = zip_entry_holder[0]
-        result_data: bytes | None = None
-        result_reason: str | None = None
-        with _measure_other_decoding(0) as work:
-            try:
-                result_data, _ind = _bounded_extract_file_based_on_header_info(
-                    read_fh,
-                    ze.get_local_header_dict(file_path),
-                    ze.get_central_directory_entry_dict(file_path),
-                )
+                    out = decomp.decompress(pending, min(65_536, room))
+                    pending = decomp.unconsumed_tail
+                    if out:
+                        decoded += len(out)
+                        buf.extend(out)
+                        if decoded > cap:
+                            if member_bound:
+                                return None, "member_cap", decoded
+                            if not is_dex and decoded > _OTHER_TOTAL_LIMIT_BYTES:
+                                return None, "decompression_budget", decoded
+                            return None, "actual_decompression_limit", decoded
+                # Never call decomp.flush(cap): CPython treats length as an initial allocation size.
+                # Unconsumed output was drained via unconsumed_tail; non-EOF here is a truncated stream.
+                if not decomp.eof:
+                    return None, "read_failure", decoded
+                return _checked_return(bytes(buf), decoded)
             except ApkInputChangedError:
                 raise
-            except ZipEntryTooLargeError as exc:
-                result_reason = (
-                    "member_cap"
-                    if exc.member_cap
-                    else "decompression_budget"
-                    if exc.resource_budget
-                    else "actual_decompression_limit"
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Session fallback read failed (%s)", type(exc).__name__)
-                result_reason = "read_failure"
-        if vstream is not None:
-            vstream.verify_chunks(vstream.touched_chunks)
-            if cd_chunks_holder:
+            except (zlib.error, OSError, EOFError, RuntimeError, ValueError) as exc:
+                logger.debug("Session raw ZIP read failed (%s): %s", type(exc).__name__, file_path)
+                return None, "read_failure", decoded
+
+        # Non-standard/tampered compression method or header disagreement: fall back to apkInspector
+        # bounded extractor over the chunk-verified stream so ZERO unverified bytes can be consumed.
+        member = None if max_bytes is None or is_dex else _MemberReadCap(max_bytes)
+        token = _MEMBER_READ_CAP.set(member)
+        try:
+            if zip_entry_holder[0] is None:
+                from apkInspector.headers import ZipEntry
+
+                zip_entry_holder[0] = ZipEntry.parse(read_fh, True)
+                if vstream is not None and cd_chunks_holder is not None:
+                    cd_chunks_holder.update(vstream.touched_chunks)
+            elif vstream is not None and cd_chunks_holder:
                 vstream.verify_chunks(cd_chunks_holder)
-        return result_data, result_reason, work.bytes_used
+            ze = zip_entry_holder[0]
+            try:
+                try:
+                    lh_dict = ze.get_local_header_dict(actual_zip_name)
+                except KeyError:
+                    lh_dict = None
+                else:
+                    if not isinstance(lh_dict, dict):
+                        return None, "read_failure", 0
+                cd_dict = ze.get_central_directory_entry_dict(actual_zip_name)
+                if not isinstance(cd_dict, dict):
+                    return None, "read_failure", 0
+                raw_fb_off = int(cd_dict["relative_offset_of_local_file_header"])
+                fb_off = info.header_offset if raw_fb_off == 0xFFFFFFFF else raw_fb_off
+                if lh_dict is None:
+                    # apkInspector seeks to the raw ZIP64 sentinel instead of the resolved offset.
+                    if raw_fb_off != 0xFFFFFFFF:
+                        return None, "read_failure", 0
+                    read_fh.seek(fb_off)
+                    header = _read_exact_up_to(read_fh, 30)
+                    if len(header) != 30 or header[:4] != b"PK\x03\x04":
+                        return None, "read_failure", 0
+                    flags, method = struct.unpack_from("<HH", header, 6)
+                    compressed, uncompressed = struct.unpack_from("<II", header, 18)
+                    name_len, extra_len = struct.unpack_from("<HH", header, 26)
+                    if effective_limit is not None and fb_off + 30 + name_len > effective_limit:
+                        return None, "read_failure", 0
+                    expected_name = (
+                        expected_lh_name
+                        if expected_lh_name is not None
+                        else actual_zip_name.encode("utf-8" if flags & 0x800 else "cp437")
+                    )
+                    if len(expected_name) != name_len or _read_exact_up_to(read_fh, name_len) != expected_name:
+                        return None, "read_failure", 0
+                    lh_dict = {
+                        "file_name_length": name_len, "extra_field_length": extra_len,
+                        "compression_method": method, "compressed_size": compressed,
+                        "uncompressed_size": uncompressed,
+                    }
+                fb_fname_len = int(lh_dict["file_name_length"])
+                fb_extra_len = int(lh_dict["extra_field_length"])
+                fb_start = fb_off + 30 + fb_fname_len + fb_extra_len
+                if min(fb_off, fb_fname_len, fb_extra_len) < 0 or (
+                    effective_limit is not None and fb_start > effective_limit
+                ):
+                    return None, "read_failure", 0
+                fb_l_comp = int(lh_dict["compressed_size"])
+                fb_l_uncomp = int(lh_dict["uncompressed_size"])
+                raw_cd_comp = int(cd_dict["compressed_size"])
+                raw_cd_uncomp = int(cd_dict["uncompressed_size"])
+                if min(fb_l_comp, fb_l_uncomp, raw_cd_comp, raw_cd_uncomp) < 0:
+                    return None, "read_failure", 0
+                if fb_l_comp == 0xFFFFFFFF or fb_l_uncomp == 0xFFFFFFFF:
+                    read_fh.seek(fb_off + 30 + fb_fname_len)
+                    fb_extra_bytes = _read_exact_up_to(read_fh, fb_extra_len)
+                    if len(fb_extra_bytes) != fb_extra_len:
+                        return None, "read_failure", 0
+                    fb_resolved = _parse_zip64_lh_sizes(fb_extra_bytes, fb_l_comp, fb_l_uncomp)
+                    if fb_resolved is not None:
+                        fb_l_comp, fb_l_uncomp = fb_resolved
+                fb_cd_comp = info.compress_size if raw_cd_comp == 0xFFFFFFFF else raw_cd_comp
+                fb_cd_uncomp = info.file_size if raw_cd_uncomp == 0xFFFFFFFF else raw_cd_uncomp
+                if fb_l_comp == 0 or fb_l_uncomp == 0:
+                    fb_comp = fb_cd_comp
+                    fb_uncomp = fb_cd_uncomp
+                else:
+                    fb_comp = fb_l_comp
+                    fb_uncomp = fb_l_uncomp
+                fb_method = int(lh_dict["compression_method"])
+                # 与预检块同一口径：只有非 Android 按 STORED 读取时，声明的未压缩范围越界才提前拒读。
+                if (
+                    platform != "android"
+                    and effective_limit is not None
+                    and (fb_method == 0 or (fb_method != 8 and fb_comp == fb_uncomp))
+                    and fb_start + fb_uncomp > effective_limit
+                ):
+                    return None, "read_failure", 0
+                eff_lh_dict = dict(lh_dict)
+                eff_lh_dict["compressed_size"] = fb_l_comp
+                eff_lh_dict["uncompressed_size"] = fb_l_uncomp
+                eff_cd_dict = dict(cd_dict)
+                eff_cd_dict["relative_offset_of_local_file_header"] = fb_off
+                eff_cd_dict["compressed_size"] = fb_cd_comp
+                eff_cd_dict["uncompressed_size"] = fb_cd_uncomp
+            except ApkInputChangedError:
+                raise
+            except (KeyError, ValueError, TypeError, OverflowError, OSError):
+                return None, "read_failure", 0
+            result_data: bytes | None = None
+            result_reason: str | None = None
+            with _measure_other_decoding(0) as work:
+                try:
+                    result_data, _ind = _bounded_extract_file_based_on_header_info(
+                        read_fh,
+                        eff_lh_dict,
+                        eff_cd_dict,
+                    )
+                except ApkInputChangedError:
+                    raise
+                except ZipEntryTooLargeError as exc:
+                    result_reason = (
+                        "member_cap"
+                        if exc.member_cap
+                        else "decompression_budget"
+                        if exc.resource_budget
+                        else "actual_decompression_limit"
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Session fallback read failed (%s)", type(exc).__name__)
+                    result_reason = "read_failure"
+            if result_data is not None and result_reason is None:
+                return _checked_return(result_data, work.bytes_used)
+            return result_data, result_reason, work.bytes_used
+        finally:
+            _MEMBER_READ_CAP.reset(token)
     finally:
-        _MEMBER_READ_CAP.reset(token)
+        if vstream is not None:
+            vstream.verify_chunks(vstream.touched_chunks | (cd_chunks_holder or set()))
 
 
 def _read_exact_up_to(stream: Any, n: int) -> bytes:
@@ -1725,15 +2309,19 @@ def _verify_member_span_chunks(
     chunk_hashes: list[bytes],
     file_size: int,
     expected_sha256: str,
+    *,
+    platform: str = "android",
+    norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Verify the 256 KiB chunk(s) spanning *file_path* and return (ok, span_receipt)."""
     from fxapk.core.apk import _open_shared_readonly
     from fxapk.core.bounded_io import is_symlink_or_reparse_stat
     from fxapk.core.integrity import sha256_file
 
-    try:
-        info = zf.getinfo(file_path)
-    except KeyError:
+    info, _ = _resolve_zip_member_info(
+        zf, file_path, platform=platform, norm_index_holder=norm_index_holder
+    )
+    if info is None:
         return True, None
     lh_off = info.header_offset
     if lh_off < 0 or lh_off + 30 > file_size:
@@ -1843,24 +2431,28 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
             if not raw_cfg or len(raw_cfg) > _REQUEST_MAX_BYTES:
                 raise ValueError("parser_invalid_request")
             cfg = _loads(raw_cfg)
+            req_base_keys = {
+                "version",
+                "apk_path",
+                "expected_sha256",
+                "declared_sizes_path",
+                "temp_dir",
+                "parser_limits",
+            }
+            raw_session_plat = cfg.get("platform", "android") if isinstance(cfg, dict) else None
             if (
                 not isinstance(cfg, dict)
-                or set(cfg)
-                != {
-                    "version",
-                    "apk_path",
-                    "expected_sha256",
-                    "declared_sizes_path",
-                    "temp_dir",
-                    "parser_limits",
-                }
+                or not (req_base_keys <= set(cfg) <= (req_base_keys | {"platform"}))
                 or cfg.get("version") != IPC_VERSION
                 or not isinstance(cfg.get("apk_path"), str)
                 or not isinstance(cfg.get("expected_sha256"), str)
                 or not isinstance(cfg.get("declared_sizes_path"), str)
                 or not isinstance(cfg.get("temp_dir"), str)
+                or not isinstance(raw_session_plat, str)
+                or raw_session_plat not in {"android", "ios", "windows"}
             ):
                 raise ValueError("parser_invalid_request")
+            session_platform: str = raw_session_plat
             limits = _limits_from_request(cfg["parser_limits"])
             declared_raw = _loads(Path(cfg["declared_sizes_path"]).read_bytes())
             if not isinstance(declared_raw, dict) or any(
@@ -1884,15 +2476,34 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
             )
             return 0
 
-        from fxapk.core.apk import _open_shared_readonly
-        from fxapk.core.bounded_io import is_symlink_or_reparse_stat
+        from fxapk.core.apk import ApkInputChangedError, _open_shared_readonly
+        from fxapk.core.bounded_io import has_unsafe_link_in_chain, is_symlink_or_reparse_stat
 
         try:
             st = os.lstat(apk_path)
-            if is_symlink_or_reparse_stat(st) or not stat.S_ISREG(st.st_mode):
+            if (
+                is_symlink_or_reparse_stat(st)
+                or has_unsafe_link_in_chain(Path(apk_path))
+                or not stat.S_ISREG(st.st_mode)
+            ):
                 raise OSError("APK path is symlink or non-regular file")
             stat_sig = _stat_signature(st)
             fh = _open_shared_readonly(apk_path)
+            try:
+                fst_open = os.fstat(fh.fileno())
+                if (
+                    not stat.S_ISREG(fst_open.st_mode)
+                    or is_symlink_or_reparse_stat(fst_open)
+                    or fst_open.st_size != st.st_size
+                    or (
+                        (session_platform != "android" or st.st_ino != 0)
+                        and (fst_open.st_dev, fst_open.st_ino) != (st.st_dev, st.st_ino)
+                    )
+                ):
+                    raise OSError("APK identity changed on open")
+            except OSError:
+                fh.close()
+                raise
         except OSError:
             _write_session_line(
                 proto_out,
@@ -1917,7 +2528,8 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                 chunk_hashes.append(hashlib.sha256(chunk).digest())
             file_size = fh.tell()
             digest = hasher.hexdigest()
-            if not expected_sha256 or digest != expected_sha256:
+            if file_size != st.st_size or not expected_sha256 or digest != expected_sha256:
+                fh.close()
                 _write_session_line(
                     proto_out,
                     {
@@ -1931,9 +2543,11 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
             st_after = os.lstat(apk_path)
             if (
                 is_symlink_or_reparse_stat(st_after)
+                or has_unsafe_link_in_chain(Path(apk_path))
                 or _stat_signature(st_after) != stat_sig
                 or st_after.st_size != file_size
             ):
+                fh.close()
                 _write_session_line(
                     proto_out,
                     {
@@ -1944,8 +2558,31 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                     },
                 )
                 return 0
-            fh.seek(0)
-            zf = zipfile.ZipFile(fh, "r")
+            init_vstream = _ChunkVerifiedBinaryStream(fh, chunk_hashes, file_size)
+            zip_stream = (
+                _open_zip_compat_stream(init_vstream, file_size, raw_fd=fh.fileno())
+                if session_platform != "android"
+                else init_vstream
+            )
+            if zip_stream is init_vstream:
+                init_vstream.seek(0)
+            zf = _open_verified_zip(zip_stream)
+            cd_chunks_holder: set[int] = set(init_vstream.touched_chunks)
+            init_vstream.verify_chunks(cd_chunks_holder)
+            init_vstream._cache.clear()
+            init_vstream._cache_order.clear()
+        except ApkInputChangedError:
+            fh.close()
+            _write_session_line(
+                proto_out,
+                {
+                    "version": IPC_VERSION,
+                    "kind": "error",
+                    "reason": "parser_input_changed",
+                    "message": "APK changed during session initialization.",
+                },
+            )
+            return 0
         except (OSError, zipfile.BadZipFile) as exc:
             fh.close()
             _write_session_line(
@@ -1960,7 +2597,7 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
             return 0
 
         zip_entry_holder: list[Any] = [None]
-        cd_chunks_holder: set[int] = set()
+        norm_index_holder: list[dict[str, zipfile.ZipInfo | None] | None] = [None]
         limits_dict = limits.to_dict()
         try:
             _write_session_line(
@@ -2019,7 +2656,14 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                         raise ValueError("parser_invalid_request")
 
                     span_ok_before, _ = _verify_member_span_chunks(
-                        apk_path, zf, file_path, chunk_hashes, file_size, expected_sha256
+                        apk_path,
+                        zf,
+                        file_path,
+                        chunk_hashes,
+                        file_size,
+                        expected_sha256,
+                        platform=session_platform,
+                        norm_index_holder=norm_index_holder,
                     )
                     if not _check_apk_fresh(
                         apk_path, stat_sig, expected_sha256
@@ -2042,7 +2686,7 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                     try:
                         data, failure_reason, decode_bytes = _session_extract_member(
                             zf,
-                            fh,
+                            zip_stream,
                             zip_entry_holder,
                             declared_sizes,
                             file_path,
@@ -2050,6 +2694,8 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                             chunk_hashes=chunk_hashes,
                             file_size=file_size,
                             cd_chunks_holder=cd_chunks_holder,
+                            platform=session_platform,
+                            norm_index_holder=norm_index_holder,
                         )
                     except ApkInputChangedError:
                         data = None
@@ -2067,7 +2713,14 @@ def _run_session_worker_loop(startup_path: str, proto_in: Any, proto_out: Any) -
                         continue
 
                     span_ok_after, span_receipt = _verify_member_span_chunks(
-                        apk_path, zf, file_path, chunk_hashes, file_size, expected_sha256
+                        apk_path,
+                        zf,
+                        file_path,
+                        chunk_hashes,
+                        file_size,
+                        expected_sha256,
+                        platform=session_platform,
+                        norm_index_holder=norm_index_holder,
                     )
                     if not _check_apk_fresh(
                         apk_path, stat_sig, expected_sha256
@@ -2261,6 +2914,7 @@ class ParserReadSession:
         declared_sizes: dict[str, int],
         limits: ParserLimits,
         deadline: float | None = None,
+        platform: str = "android",
     ) -> None:
         from fxapk.core.proctree import OwnedProcessSession, OwnedSessionError
 
@@ -2325,17 +2979,21 @@ class ParserReadSession:
                         separators=(",", ":"),
                     ).encode("utf-8")
                 )
+                norm_plat = (platform.strip().lower() if isinstance(platform, str) else "") or "android"
+                startup_payload: dict[str, Any] = {
+                    "version": IPC_VERSION,
+                    "apk_path": apk_path,
+                    "expected_sha256": expected_sha256,
+                    "declared_sizes_path": str(declared_path),
+                    "temp_dir": str(temp_root),
+                    "parser_limits": limits.to_dict(),
+                }
+                if norm_plat != "android":
+                    startup_payload["platform"] = norm_plat
                 startup_path = temp_root / "startup.json"
                 startup_path.write_bytes(
                     json.dumps(
-                        {
-                            "version": IPC_VERSION,
-                            "apk_path": apk_path,
-                            "expected_sha256": expected_sha256,
-                            "declared_sizes_path": str(declared_path),
-                            "temp_dir": str(temp_root),
-                            "parser_limits": limits.to_dict(),
-                        },
+                        startup_payload,
                         ensure_ascii=False,
                         allow_nan=False,
                         separators=(",", ":"),

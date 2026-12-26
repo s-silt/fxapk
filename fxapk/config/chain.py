@@ -10,12 +10,16 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
+from fxapk.core.admission import admitted_refs
+from fxapk.core.models import OBSERVED_CONTACT_SOURCES, EvidenceScope
 from fxapk.core.redact import redact_url
 
 logger = logging.getLogger(__name__)
@@ -150,6 +154,54 @@ def _endpoint_enrichment(endpoint: Any) -> dict[str, Any]:
     else:
         raw = getattr(endpoint, "enrichment", None)
     return dict(raw) if isinstance(raw, Mapping) else {}
+
+
+def _norm_chain_ep_key(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    s = value.strip()
+    if not s:
+        return ""
+    if "://" in s:
+        return s
+    cand = s[1:-1] if (s.startswith("[") and s.endswith("]") and ":" in s) else s
+    try:
+        return str(ipaddress.ip_address(cand))
+    except ValueError:
+        return s.lower().rstrip(".")
+
+
+def _endpoint_has_runtime_contact(endpoint: Any) -> bool:
+    """判断后端端点是否具备已归属目标的 CASE_EVIDENCE 级直接运行时实连证据。"""
+    if endpoint is None:
+        return False
+    enrichment = _endpoint_enrichment(endpoint)
+    runtime = enrichment.get("runtime")
+    if isinstance(runtime, Mapping):
+        if runtime.get("sequence_identity_unconfirmed") is True:
+            return False
+        if "target_attributed" in runtime and runtime.get("target_attributed") is not True:
+            return False
+    raw_evs = (
+        endpoint.get("evidences")
+        if isinstance(endpoint, Mapping)
+        else getattr(endpoint, "evidences", None)
+    )
+    if not isinstance(raw_evs, Sequence) or isinstance(raw_evs, (str, bytes)):
+        return False
+    for ev in admitted_refs(raw_evs, "passive_enrichment"):
+        if isinstance(ev, Mapping):
+            scope = ev.get("scope")
+            src = str(ev.get("source") or "")
+            if scope == EvidenceScope.CASE_EVIDENCE.value and src in OBSERVED_CONTACT_SOURCES:
+                return True
+        else:
+            if (
+                getattr(ev, "scope", None) is EvidenceScope.CASE_EVIDENCE
+                and str(getattr(ev, "source", "")) in OBSERVED_CONTACT_SOURCES
+            ):
+                return True
+    return False
 
 
 def _indexed_recipe(recipe: Any, ref: object) -> Mapping[str, Any] | None:
@@ -299,7 +351,11 @@ def _matched_recipe_for_artifact(
 
 
 def build_control_chains(
-    artifacts: Any, recipe: Any, endpoints: list[Any]
+    artifacts: Any,
+    recipe: Any,
+    endpoints: list[Any],
+    *,
+    extra_gaps: Sequence[str] = (),
 ) -> list[dict[str, Any]]:
     """据下载或离线归档解码产出的 ConfigArtifact 列表拼控制链。绝不抛：坏条目跳过。
 
@@ -310,11 +366,19 @@ def build_control_chains(
     """
     if not isinstance(artifacts, list) or not artifacts:
         return []
-    ep_by_value = {
-        value: ep
-        for ep in (endpoints or [])
-        if (value := _endpoint_value(ep)) is not None
-    }
+    ep_by_value: dict[str, Any] = {}
+    ep_by_norm: dict[str, Any] = {}
+    ep_contact: dict[str, bool] = {}
+    for ep in (endpoints or []):
+        value = _endpoint_value(ep)
+        if not isinstance(value, str) or not value:
+            continue
+        ep_by_value[value] = ep
+        nkey = _norm_chain_ep_key(value)
+        if nkey:
+            if nkey not in ep_by_norm or _endpoint_enrichment(ep):
+                ep_by_norm[nkey] = ep
+            ep_contact[nkey] = ep_contact.get(nkey, False) or _endpoint_has_runtime_contact(ep)
     recipe_secrets = _collect_secret_strings(recipe)
     chains: list[dict[str, Any]] = []
     for art in artifacts:
@@ -356,7 +420,11 @@ def build_control_chains(
         has_art_sha = isinstance(art_sha, str) and bool(art_sha)
         # Existing report chains retain provenance for the digest's explicit raw view.
         # The new archive-derived projection is always redacted before serialization.
-        if any(value is not None for value in (raw_archive_sha, raw_member, raw_pointer, raw_member_sha, raw_derived_sha)):
+        is_archive_derived = any(
+            value is not None
+            for value in (raw_archive_sha, raw_member, raw_pointer, raw_member_sha, raw_derived_sha)
+        )
+        if is_archive_derived:
             source_url = _redact_source_url(raw_url)
         else:
             source_url = raw_url if isinstance(raw_url, str) and raw_url else None
@@ -365,13 +433,18 @@ def build_control_chains(
         backends: list[dict[str, Any]] = []
         for domain in art.get("domains") or []:
             if isinstance(domain, str) and domain:
-                backends.append(_backend("domain", domain, ep_by_value.get(domain)))
+                backends.append(
+                    _backend("domain", domain, ep_by_value.get(domain) or ep_by_norm.get(_norm_chain_ep_key(domain)))
+                )
         for ip in art.get("ips") or []:
             if isinstance(ip, str) and ip:
-                backends.append(_backend("ip", ip, ep_by_value.get(ip)))
+                backends.append(
+                    _backend("ip", ip, ep_by_value.get(ip) or ep_by_norm.get(_norm_chain_ep_key(ip)))
+                )
         fields = art.get("fields")
         fields = fields if isinstance(fields, list) else []
         gaps = {g for g in (art.get("gaps") or []) if isinstance(g, str)}
+        gaps.update(g for g in extra_gaps if isinstance(g, str) and g)
         if "fields" not in art and art.get("decoded"):
             gaps.add("field_path_unavailable")
         for backend in backends:
@@ -379,7 +452,7 @@ def build_control_chains(
                 f["path"] for f in fields if isinstance(f, dict)
                 and f.get("value") == backend["value"] and isinstance(f.get("path"), str)
             })
-            endpoint = ep_by_value.get(backend["value"])
+            endpoint = ep_by_value.get(backend["value"]) or ep_by_norm.get(_norm_chain_ep_key(backend["value"]))
             enrichment = _endpoint_enrichment(endpoint)
             bindings = enrichment.get("config_consumer_bindings", [])
             matching = [
@@ -392,7 +465,7 @@ def build_control_chains(
             )
             backend["consumer_gaps"] = sorted({g for b in matching for g in b.get("gaps", [])}) if matching else ["consumer_unbound_no_jadx"]
             # Offline archive-derived artifacts must never be promoted to observed runtime.
-            if source_archive_sha256 is not None or source_member is not None:
+            if is_archive_derived:
                 runtime: list[dict[str, Any]] = []
             else:
                 raw_runtime = enrichment.get("config_runtime_bindings", [])
@@ -425,12 +498,37 @@ def build_control_chains(
             if isinstance(raw_material, Mapping)
             else {"complete": "unknown"}
         )
+        try:
+            source_host = urlsplit(source_url).hostname if isinstance(source_url, str) and source_url else None
+        except ValueError:
+            # 畸形 URL（如未闭合的 IPv6 字面量）取不到主机：记为缺失，本条其余字段照常产出。
+            source_host = None
+        url_nkey = _norm_chain_ep_key(source_url)
+        host_nkey = _norm_chain_ep_key(source_host)
+        if url_nkey and url_nkey in ep_contact:
+            src_contact_ok = ep_contact[url_nkey]
+        elif host_nkey and host_nkey in ep_contact:
+            src_contact_ok = ep_contact[host_nkey]
+        else:
+            src_contact_ok = True
+        is_runtime_observed = (
+            not is_archive_derived
+            and any(
+                any(
+                    isinstance(corr, Mapping) and corr.get("consumption") == "verified"
+                    for corr in corrs
+                )
+                if (corrs := (b.get("runtime_correlations") or []))
+                else (src_contact_ok and ep_contact.get(_norm_chain_ep_key(b["value"]), False))
+                for b in backends
+            )
+        )
         chain_entry: dict[str, Any] = {
             "source_url": source_url,
             "artifact_sha256": art.get("sha256"),
             "source_archive_sha256": source_archive_sha256,
             "recipe_id": matched_recipe_id,
-            "runtime_observed": False,
+            "runtime_observed": is_runtime_observed,
             "transforms": transforms,
             "material": material,
             "gaps": sorted(gaps),

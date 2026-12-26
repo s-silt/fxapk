@@ -83,17 +83,36 @@ class NativeConfigChannelAnalyzer(BaseAnalyzer):
     name: str = "native_config_channel"
     meta_key_categories = {
         'native_config_channel': 'signal',
+        'native_config_channel_budget_exhausted': 'coverage',
+        'native_config_channel_files_truncated': 'coverage',
+        'native_config_channel_list_failed': 'coverage',
+        'native_config_channel_oversize_skipped': 'coverage',
+        'native_config_channel_read_failed': 'coverage',
     }
     meta_keys = frozenset(meta_key_categories)
     requires: list[str] = ["apk"]
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
+        so_stats: dict[str, int] = {}
         try:
-            channel = self._scan(ctx)
+            channel = self._scan(ctx, so_stats)
         except Exception:
+            if not so_stats.get("list_failed"):
+                so_stats["read_failed"] = so_stats.get("read_failed", 0) + 1
             logger.exception("[%s] 扫描 native 控制面失败", self.name)
             return result
+        finally:
+            if so_stats.get("list_failed"):
+                result.meta["native_config_channel_list_failed"] = True
+            if so_stats.get("files_truncated"):
+                result.meta["native_config_channel_files_truncated"] = so_stats["files_truncated"]
+            if so_stats.get("read_failed"):
+                result.meta["native_config_channel_read_failed"] = so_stats["read_failed"]
+            if so_stats.get("oversize_skipped"):
+                result.meta["native_config_channel_oversize_skipped"] = so_stats["oversize_skipped"]
+            if so_stats.get("budget_exhausted"):
+                result.meta["native_config_channel_budget_exhausted"] = True
         if channel is None:
             logger.info("[%s] 未发现 native 控制面通道", self.name)
             return result
@@ -106,13 +125,14 @@ class NativeConfigChannelAnalyzer(BaseAnalyzer):
         )
         return result
 
-    def _scan(self, ctx: "AnalysisContext") -> dict | None:
+    def _scan(self, ctx: "AnalysisContext", stats: dict[str, int] | None = None) -> dict | None:
         for so_path, data in iter_bounded_so_bytes(
             ctx,
             self.name,
-            app_so_paths(ctx, self.name, max_libs=_MAX_LIBS),
+            app_so_paths(ctx, self.name, max_libs=_MAX_LIBS, stats=stats),
             max_bytes=_MAX_LIB_BYTES,
             max_total_bytes=_MAX_TOTAL_LIB_BYTES,
+            stats=stats,
         ):
             control_hits = [s.decode() for s in _CONTROL_SYMBOLS if s in data]
             if len(control_hits) < _MIN_CONTROL_SYMBOLS:

@@ -460,3 +460,224 @@ def test_fetch_pins_preresolved_ip_without_second_dns_lookup(monkeypatch) -> Non
                 other_conn._new_conn()
         finally:
             real_sess.close()
+
+
+def test_remote_config_fetch_capped_propagates_to_chains_and_visibility(monkeypatch, tmp_path) -> None:
+    """A41: remote_config_fetch_capped 传导至产物/控制链 budget_exhausted 缺口并阻断 config_chain_complete。"""
+    from fxapk.config.chain import build_control_chains
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+
+    scheme = "ht" + "tps://"
+    urls = [f"{scheme}cfg.example.test/c{i}.dat" for i in range(10)]
+    payload = b'{"domains":["node.example.test"]}'
+    monkeypatch.setattr(
+        pipeline,
+        "fetch_config_object",
+        lambda url, **k: FetchResult(url, True, payload, 200, len(payload)),
+    )
+    st = _state(
+        online=True,
+        mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE,
+        urls=urls,
+        out_dir=str(tmp_path),
+    )
+    pipeline._stage_remote_config_fetch(st)
+    pipeline._stage_control_chain(st)
+    pipeline._stage_visibility(st)
+
+    assert st.meta["remote_config_fetch_capped"] == 10 - pipeline._MAX_REMOTE_CONFIG_FETCHES
+    assert all("budget_exhausted" in a["gaps"] for a in st.meta["remote_config_artifacts"])
+    assert all("budget_exhausted" in c["gaps"] for c in st.meta["control_chains"])
+    assert st.meta["visibility"]["sources"]["resource"]["visibility"] == "partial"
+    assert "config_chain_complete" in st.meta["visibility"]["blocked_claims"]
+
+    # 动态计算 runtime_observed：无实连为 False；带已归属 CASE_EVIDENCE 运行时实连为 True；归档派生恒为 False。
+    assert all(c["runtime_observed"] is False for c in st.meta["control_chains"])
+    ep_live = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=[
+            Evidence(
+                source="runtime-pcap",
+                location="pcap::flow1",
+                snippet="TLS SNI node.example.test",
+                scope=EvidenceScope.CASE_EVIDENCE,
+            )
+        ],
+        enrichment={"runtime": {"target_attributed": True}},
+    )
+    live_chains = build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_live])
+    assert live_chains[0]["runtime_observed"] is True
+
+    ep_unattributed = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=list(ep_live.evidences),
+        enrichment={"runtime": {"target_attributed": False}},
+    )
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_unattributed])[0][
+            "runtime_observed"
+        ]
+        is False
+    )
+
+    # B3-1-01: target_attributed=None、candidate 血缘否定及未请求静态配置源均严禁误升 runtime_observed
+    ep_none_attr = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=list(ep_live.evidences),
+        enrichment={"runtime": {"target_attributed": None}},
+    )
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_none_attr])[0][
+            "runtime_observed"
+        ]
+        is False
+    )
+    art_sha = st.meta["remote_config_artifacts"][0]["sha256"]
+    ep_candidate = Endpoint(
+        kind="domain",
+        value="node.example.test",
+        evidences=list(ep_live.evidences),
+        enrichment={
+            "runtime": {"target_attributed": True},
+            "config_runtime_bindings": [
+                {
+                    "artifact_sha256": art_sha,
+                    "field_path": "$.domains[0]",
+                    "correlations": [{"consumption": "candidate", "gaps": ["field_origin_unbound"]}],
+                }
+            ],
+        },
+    )
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_candidate])[0][
+            "runtime_observed"
+        ]
+        is False
+    )
+    ep_static_cfg = Endpoint(kind="domain", value="cfg.example.test", evidences=[])
+    assert (
+        build_control_chains([st.meta["remote_config_artifacts"][0]], None, [ep_static_cfg, ep_live])[
+            0
+        ]["runtime_observed"]
+        is False
+    )
+
+
+@pytest.mark.parametrize(
+    "malformed_tail",
+    ["[::1", "[::1/app/c.dat", "cfg.example.test]/c.dat"],
+    ids=["unclosed-ipv6", "unclosed-ipv6-with-path", "stray-closing-bracket"],
+)
+def test_malformed_source_url_does_not_abort_control_chain_batch(
+    malformed_tail: str, monkeypatch, tmp_path
+) -> None:
+    """A41: 单条畸形 source_url 不中断整批控制链；其余控制链与 budget_exhausted 缺口照常产出。"""
+    from urllib.parse import urlsplit
+
+    from fxapk.config.chain import build_control_chains
+    from fxapk.core.models import Endpoint, Evidence, EvidenceScope
+
+    scheme = "ht" + "tp://"
+    malformed_url = scheme + malformed_tail
+    with pytest.raises(ValueError):
+        urlsplit(malformed_url).hostname  # 前提自检：该 URL 确实会让标准库解析抛错
+
+    good_urls = [f"{scheme}cfg.example.test/c{i}.dat" for i in range(9)]
+    urls = [*good_urls[:2], malformed_url, *good_urls[2:]]
+    payloads = {
+        url: json.dumps({"domains": [f"node{i}.example.test"]}).encode()
+        for i, url in enumerate(urls)
+    }
+    monkeypatch.setattr(
+        pipeline,
+        "fetch_config_object",
+        lambda url, **k: FetchResult(url, True, payloads[url], 200, len(payloads[url])),
+    )
+    st = _state(
+        online=True,
+        mode=ANALYSIS_MODE_AUTHORIZED_ACTIVE,
+        urls=urls,
+        out_dir=str(tmp_path),
+    )
+    pipeline._stage_remote_config_fetch(st)
+    pipeline._stage_control_chain(st)
+    pipeline._stage_visibility(st)
+
+    fetched_urls = urls[: pipeline._MAX_REMOTE_CONFIG_FETCHES]
+    assert malformed_url in fetched_urls
+    chains = st.meta["control_chains"]
+    # 每个已抓取产物各有一条控制链，顺序与产物一致，畸形 URL 那条没有被丢弃。
+    assert [c["source_url"] for c in chains] == fetched_urls
+    for index, chain in enumerate(chains):
+        assert chain["decoded"] is True
+        assert [b["value"] for b in chain["backends"]] == [f"node{index}.example.test"]
+        assert "budget_exhausted" in chain["gaps"]
+        assert chain["runtime_observed"] is False
+    assert st.meta["remote_config_fetch_capped"] == len(urls) - pipeline._MAX_REMOTE_CONFIG_FETCHES
+    assert all("budget_exhausted" in a["gaps"] for a in st.meta["remote_config_artifacts"])
+    assert st.meta["visibility"]["sources"]["resource"]["visibility"] == "partial"
+    assert "config_chain_complete" in st.meta["visibility"]["blocked_claims"]
+
+    # 直接调用构建入口：畸形条目与正常条目混排时，后端实连判定仍逐条生效。
+    artifacts = st.meta["remote_config_artifacts"]
+    malformed_index = fetched_urls.index(malformed_url)
+    live_endpoints = [
+        Endpoint(
+            kind="domain",
+            value=f"node{index}.example.test",
+            evidences=[
+                Evidence(
+                    source="runtime-pcap",
+                    location="pcap::flow1",
+                    snippet=f"TLS SNI node{index}.example.test",
+                    scope=EvidenceScope.CASE_EVIDENCE,
+                )
+            ],
+            enrichment={"runtime": {"target_attributed": True}},
+        )
+        for index in (malformed_index, malformed_index + 1)
+    ]
+    direct = build_control_chains(
+        artifacts, None, live_endpoints, extra_gaps=("budget_exhausted",)
+    )
+    assert [c["source_url"] for c in direct] == fetched_urls
+    assert all("budget_exhausted" in c["gaps"] for c in direct)
+    assert [c["runtime_observed"] for c in direct] == [
+        index in (malformed_index, malformed_index + 1) for index in range(len(fetched_urls))
+    ]
+
+
+def test_build_provenance_dex_truncation_isolates_native_visibility_and_quota(monkeypatch) -> None:
+    """B3-1-02: 纯 DEX 构建路径超限仅降级 dex 可见性，不误降级 native 也不饿死 .so 扫描。"""
+    import fxapk.analyzers.build_provenance as bp
+    from fxapk.core import visibility
+    from tests.conftest import FakeContext
+
+    monkeypatch.setattr(bp, "_MAX_PATHS", 2)
+    ctx = FakeContext(
+        dex_strings=[
+            "/opt/work_a/team1/proj/a.c",
+            "/opt/work_b/team2/proj/b.c",
+            "/opt/work_c/team3/proj/c.c",
+        ],
+        files={"lib/arm64-v8a/libself.so": b"\x7fELF\x00/opt/work_d/team4/proj/d.c\x00"},
+        native_libs=["lib/arm64-v8a/libself.so"],
+    )
+    res = bp.BuildProvenanceAnalyzer().analyze(ctx)
+    assert res.meta.get("dex_build_provenance_items_truncated") is not None
+    assert "build_provenance_items_truncated" not in res.meta
+    assert "build_provenance_files_truncated" not in res.meta
+    # .so 路径未被 DEX 满额饿死
+    self_roots = {g["root"] for g in res.meta["build_provenance"]["self_hosted"]}
+    assert "/opt/work_d" in self_roots
+
+    vis = visibility.assess(
+        {"meta": {"platform": "android", "dex_available": True, "native_files_scanned": 1, **res.meta}}
+    )
+    assert vis["sources"]["dex"]["visibility"] == "partial"
+    assert vis["sources"]["native"]["visibility"] == "complete"
+
+

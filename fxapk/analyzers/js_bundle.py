@@ -59,7 +59,7 @@ from fxapk.core.secrets import (
     load_secret_rules,
     looks_like_secret_value as _looks_like_secret_value,
 )
-from fxapk.analyzers._common import EndpointCollector
+from fxapk.analyzers._common import EndpointCollector, read_member_bounded
 from fxapk.core.textutil import as_str_list as _as_str_list
 from fxapk.core.textutil import host_from_url as _host_from_url
 from fxapk.core.textutil import host_is_private as _host_is_private
@@ -91,8 +91,10 @@ _SCAN_OVERLAP_CHARS = 8 * 1024
 # 触发分块的文件字符阈值：<= 此值整体扫（小文件零行为变化）。
 _CHUNK_THRESHOLD_CHARS = _SCAN_CHUNK_BYTES
 
-# 参与扫描的文件数上限，防止资源极多的样本拖垮。
+# 参与扫描的文件数上限、单文件硬上限（兼容大 RN/uni-app bundle 分块全扫，阻断超 64MB 膨胀炸弹）与累计字节预算。
 _MAX_FILES = 3000
+_MAX_FILE_BYTES = 64 * 1024 * 1024
+_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 
 # snippet 截断长度（规则可覆盖）。
 _DEFAULT_SNIPPET_MAX = 200
@@ -394,6 +396,11 @@ class JsBundleAnalyzer(BaseAnalyzer):
 
     name: str = "js_bundle"
     meta_key_categories = {
+        'js_bundle_budget_exhausted': 'coverage',
+        'js_bundle_files_truncated': 'coverage',
+        'js_bundle_list_failed': 'coverage',
+        'js_bundle_oversize_skipped': 'coverage',
+        'js_bundle_read_failed': 'coverage',
         'js_domain_count': 'record',
         'js_endpoint_count': 'record',
         'js_files_scanned': 'coverage',
@@ -407,27 +414,34 @@ class JsBundleAnalyzer(BaseAnalyzer):
     requires: list[str] = []  # 纯静态，永远可用
     #: 来源档判据语境（analyze 按 ctx.platform 覆写；类级默认兜底直调扫描函数的路径）。
     _tier_context: str = "apk"
+    #: 框架识别阶段清单预读已消耗的字节数（analyze 开头清零；与主扫描共用累计预算）。
+    _preread_bytes: int = 0
 
     def analyze(self, ctx: "AnalysisContext") -> AnalyzerResult:
         result = AnalyzerResult(analyzer=self.name)
         rules = self._load_rules()
         collector = EndpointCollector()
 
+        list_failed = False
         try:
             all_files = [p for p in ctx.list_files() if isinstance(p, str)]
         except Exception:  # noqa: BLE001 — list_files 失败不应炸掉 analyze
+            list_failed = True
             logger.exception("[%s] 读取 list_files 失败", self.name)
             all_files = []
 
+        self._preread_bytes = 0
+        self._preread_gaps: set[tuple[str, str]] = set()
         framework = self._detect_framework(ctx, all_files)
         platform = str(getattr(ctx, "platform", "android") or "android")
         # 来源档判据语境（理由见 infra.domain_source_tier / endpoints.analyze 同款注释）。
         self._tier_context = "web" if platform == "web" else "apk"
         targets = self._collect_targets(all_files, platform=platform)
 
-        from fxapk.analyzers._common import ios_bundle_member_sets
+        from fxapk.analyzers._common import ios_bundle_member_sets, ios_incomplete_plist_members
 
         ios_hermes, _ios_plists = ios_bundle_member_sets(ctx)
+        ios_incomplete_plists = ios_incomplete_plist_members(ctx)
         hbc_magics = (
             (0x1F1903C103BC1FC6).to_bytes(8, "little"),
             (0x1F1903C103BC1FC6 ^ 0xFFFF_FFFF_FFFF_FFFF).to_bytes(8, "little"),
@@ -435,21 +449,52 @@ class JsBundleAnalyzer(BaseAnalyzer):
         # 逐文件累积密钥命中（去重后再产 Finding）。
         secret_hits: dict[tuple[str, str], _SecretHit] = {}
         scanned = 0
+        total_bytes = self._preread_bytes
+        files_truncated = 0
+        read_failed = 0
+        oversize_skipped = 0
+        budget_hit = False
+        # 主循环已记账的读取缺口，按（路径, 缺口类型）记录（预读缺口汇总时只对同类型去重）。
+        accounted_gaps: set[tuple[str, str]] = set()
         duplicate_targets = {path for path, count in Counter(all_files).items() if count > 1}
-        for path in targets:
-            if path in ios_hermes:
+        eligible_targets = [p for p in targets if p not in ios_hermes]
+        for path in eligible_targets:
+            if path in ios_incomplete_plists:
+                read_failed += 1
+                accounted_gaps.add((path, "read_failed"))
                 continue
             if scanned >= _MAX_FILES:
-                logger.warning(
-                    "[%s] JS 文件数超过上限 %d，截断扫描", self.name, _MAX_FILES
-                )
+                files_truncated += 1
+                continue
+            if total_bytes >= _MAX_TOTAL_BYTES:
+                budget_hit = True
+                logger.warning("[%s] JS 资源累计读入达总预算 %d，停止", self.name, _MAX_TOTAL_BYTES)
                 break
-            raw = self._read_bytes(ctx, path)
+            raw, gap, consumed = read_member_bounded(
+                ctx, self.name, path, max_bytes=_MAX_FILE_BYTES
+            )
+            total_bytes += consumed
+            if gap == "oversize_skipped":
+                oversize_skipped += 1
+                accounted_gaps.add((path, "oversize_skipped"))
+                continue
+            if gap == "budget_exhausted":
+                budget_hit = True
+                break
+            if gap == "read_failed":
+                read_failed += 1
+                accounted_gaps.add((path, "read_failed"))
+                continue
             if raw is None or raw[:8] in hbc_magics:
                 continue
             raw_b = bytes(raw)
             if platform == "windows":
                 text = self._decode_windows_strict(raw_b, path)
+                if text is None:
+                    if raw_b:
+                        read_failed += 1
+                        accounted_gaps.add((path, "read_failed"))
+                    continue
                 if not text:
                     continue
                 low_js = path.lower()
@@ -465,13 +510,38 @@ class JsBundleAnalyzer(BaseAnalyzer):
             self._scan_file_chunked(
                 text, path, collector, secret_hits, rules,
                 provenance={"extractor": "js-bundle-v1", "member_path": path,
-                            "member_sha256": hashlib.sha256(raw).hexdigest()},
+                            "member_sha256": hashlib.sha256(raw_b).hexdigest()},
                 locator_enabled=path not in duplicate_targets,
             )
+        if files_truncated:
+            logger.warning("[%s] JS 文件数超过上限 %d，截断 %d 个文件", self.name, _MAX_FILES, files_truncated)
 
         endpoints = collector.endpoints({"url": 0, "domain": 1, "ip": 2, "path": 3})
         result.endpoints = endpoints
         result.findings = self._build_findings(secret_hits)
+
+        # 预读遇到的缺口：主循环已为同一文件记过同类型缺口的不重复计；其余（不是主扫描目标、
+        # 主循环提前截断而没有处理到的，或两次读取遇到的缺口类型不同的）在此补记，避免无痕。
+        for pre_path, pre_gap in sorted(self._preread_gaps):
+            if pre_gap == "budget_exhausted":
+                budget_hit = True
+            elif (pre_path, pre_gap) in accounted_gaps:
+                continue
+            elif pre_gap == "oversize_skipped":
+                oversize_skipped += 1
+            else:
+                read_failed += 1
+
+        if list_failed:
+            result.meta["js_bundle_list_failed"] = True
+        if files_truncated:
+            result.meta["js_bundle_files_truncated"] = files_truncated
+        if read_failed:
+            result.meta["js_bundle_read_failed"] = read_failed
+        if oversize_skipped:
+            result.meta["js_bundle_oversize_skipped"] = oversize_skipped
+        if budget_hit:
+            result.meta["js_bundle_budget_exhausted"] = True
 
         kinds: dict[str, int] = {}
         for ep in endpoints:
@@ -1041,18 +1111,19 @@ class JsBundleAnalyzer(BaseAnalyzer):
             return None
 
     def _read_bytes(self, ctx: "AnalysisContext", path: str) -> bytes | None:
-        """Read one bundle member once, preserving bytes for provenance hashing."""
-        try:
-            raw = ctx.read_file(path)
-        except Exception:  # noqa: BLE001 — 单文件读取失败不影响其余
-            logger.exception("[%s] 读取文件失败，跳过：%s", self.name, path)
+        """Read one manifest candidate via the bounded reader, charging the shared cumulative budget."""
+        gaps = getattr(self, "_preread_gaps", None)
+        if self._preread_bytes >= _MAX_TOTAL_BYTES:
+            if gaps is not None:
+                gaps.add((path, "budget_exhausted"))
             return None
-        if raw is None:
-            return None
-        if not isinstance(raw, (bytes, bytearray)):
-            logger.warning("[%s] read_file 返回非 bytes，跳过：%s", self.name, path)
-            return None
-        return bytes(raw)
+        raw, gap, consumed = read_member_bounded(
+            ctx, self.name, path, max_bytes=_MAX_FILE_BYTES
+        )
+        self._preread_bytes += consumed
+        if gaps is not None and gap in ("oversize_skipped", "read_failed", "budget_exhausted"):
+            gaps.add((path, gap))
+        return raw
 
     # ------------------------------------------------------------------
     # 规则加载

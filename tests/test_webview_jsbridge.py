@@ -240,3 +240,80 @@ def test_bridge_hint_empty_vendor_subject_none(monkeypatch) -> None:
     leads = [l for l in r.leads if l.value == "JSBridge:my.custom.bridge"]
     assert leads
     assert leads[0].subject is None
+
+
+def test_webview_jsbridge_coverage_gaps_recorded(monkeypatch) -> None:
+    """A40: list_failed / oversize_skipped / content_truncated / read_failed 均须落 meta。"""
+    import fxapk.analyzers.webview_jsbridge as wv
+
+    class _ListFailCtx(FakeContext):
+        def list_files(self) -> list[str]:  # type: ignore[override]
+            raise RuntimeError("list boom")
+
+    r_list = WebViewJsBridgeAnalyzer().analyze(_ListFailCtx())
+    assert r_list.meta.get("webview_jsbridge_list_failed") is True
+
+    monkeypatch.setattr(wv, "_MAX_RESOURCE_BYTES", 32)
+    monkeypatch.setattr(wv, "_MAX_DECODE_RESOURCE_BYTES", 128)
+    ctx_cov = FakeContext(
+        files={
+            "assets/www/mid.js": b"x" * 64,
+            "assets/www/bomb.js": b"y" * 16,
+        },
+        declared_sizes={"assets/www/bomb.js": 512},
+    )
+    r_cov = WebViewJsBridgeAnalyzer().analyze(ctx_cov)
+    assert r_cov.meta.get("webview_jsbridge_content_truncated") == 1
+    assert r_cov.meta.get("webview_jsbridge_oversize_skipped") == 1
+
+def test_webview_jsbridge_scans_prefix_of_17mib_resource() -> None:
+    """A40：17 MiB（超旧 16 MiB 硬顶、超 4 MiB 前缀阈值）H5 资源开头的桥接调用仍须命中并记 content_truncated。"""
+    pad = b"\n// padding line for synthetic bulk content 0123456789\n"
+    head = (
+        b'window.WebViewJavascriptBridge.callHandler("pay"); window.android.postMessage("x"); '
+        b'prompt("jsbridge://call");\n'
+    )
+    size = 17 * 1024 * 1024
+    blob = (head + pad * ((size - len(head)) // len(pad) + 1))[:size]
+    r = _run(
+        dex_strings=["addJavascriptInterface", "Landroid/webkit/WebView;"],
+        files={"assets/www/app.js": blob},
+    )
+    assert "WV-H5-BRIDGE-CALL" in r.meta["webview_signals"]
+    assert r.meta.get("webview_jsbridge_content_truncated") == 1
+    assert "webview_jsbridge_oversize_skipped" not in r.meta
+
+
+def test_webview_jsbridge_budget_counts_truncated_bytes(monkeypatch) -> None:
+    """A40：累计预算按截断后的字节计，4 个 64 字节资源（各截到 32）合计 128 字节不触发 100 字节预算外的整件消耗。"""
+    import fxapk.analyzers.webview_jsbridge as wv
+
+    monkeypatch.setattr(wv, "_MAX_RESOURCE_BYTES", 32)
+    monkeypatch.setattr(wv, "_MAX_TOTAL_RESOURCE_BYTES", 100)
+    r = _run(files={f"assets/www/{i}.js": b"x" * 64 for i in range(4)})
+    assert r.meta.get("webview_jsbridge_content_truncated") == 4
+    assert "webview_jsbridge_budget_exhausted" not in r.meta
+
+def test_webview_jsbridge_over_cap_member_does_not_starve_later_members() -> None:
+    """A40：伪造小声明的超限成员只扣单文件前缀上限，不得耗尽累计预算。"""
+
+    class _Ctx(FakeContext):
+        def read_file_bounded(self, path: str, max_bytes: int):  # type: ignore[no-untyped-def]
+            if path == "assets/www/a_bomb.js":
+                return None, "actual_over_cap"
+            return self._files[path], None
+
+    ctx = _Ctx(
+        dex_strings=["addJavascriptInterface", "Landroid/webkit/WebView;"],
+        files={
+            "assets/www/a_bomb.js": b"x",
+            "assets/www/b.js": (
+                b'window.WebViewJavascriptBridge.callHandler("pay"); '
+                b'window.android.postMessage("x"); prompt("jsbridge://call");'
+            ),
+        },
+    )
+    r = WebViewJsBridgeAnalyzer().analyze(ctx)
+    assert "WV-H5-BRIDGE-CALL" in r.meta["webview_signals"]
+    assert r.meta.get("webview_jsbridge_oversize_skipped") == 1
+    assert "webview_jsbridge_budget_exhausted" not in r.meta

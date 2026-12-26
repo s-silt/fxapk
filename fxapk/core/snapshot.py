@@ -17,6 +17,7 @@ read_file 正确性保证：预读与惰性读取同用逐分析器预算；未�
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -68,6 +69,25 @@ _MAX_BAD_PREREAD_READS = 64
 #: Single-APK binary dedup cache limits for SnapshotContext lazy reads.
 _MAX_LAZY_CACHE_MEMBER_BYTES = 32 * 1024 * 1024
 _MAX_LAZY_CACHE_TOTAL_BYTES = 128 * 1024 * 1024
+_NON_ANDROID_LAZY_ZIP_KINDS = frozenset({"ios_ipa", "windows_zip"})
+
+
+def _extract_input_kind_from_meta(raw: bytes) -> str | None:
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    direct = doc.get("input_kind")
+    if isinstance(direct, str) and direct:
+        return direct
+    summary = doc.get("summary")
+    if isinstance(summary, dict):
+        nested = summary.get("input_kind")
+        if isinstance(nested, str) and nested:
+            return nested
+    return None
 
 
 def _finalize_snapshot_session(holder: list[Any]) -> None:
@@ -245,6 +265,7 @@ class SnapshotContext:
             "_lazy_stat_sig",
             "_last_session_cleanup_diagnostic",
             "_file_set",
+            "_cached_non_android_zip_kind",
         ):
             state.pop(transient, None)
         return state
@@ -331,9 +352,17 @@ class SnapshotContext:
 
         known = self._files.get(path)
         overhead = self._prefetch_decode_overhead.get(path, 0)
+        cap_failure = self._bounded_capture_failures.get(path)
+        if (
+            known is None
+            and cap_failure is not None
+            and cap_failure[0] == "decompression_budget"
+            and self._can_lazy_read_non_android_member(path)
+        ):
+            cap_failure = None
         return _read_member_bounded(
             self, path, max_bytes, self.original_declared_size(path), known,
-            overhead if known is not None else 0, self._bounded_capture_failures.get(path),
+            overhead if known is not None else 0, cap_failure,
             failed_work=overhead if known is None else 0,
         )
 
@@ -342,21 +371,93 @@ class SnapshotContext:
         norm = (raw.strip().lower() if isinstance(raw, str) else "") or "android"
         return norm != "android"
 
-    def _lazy_read(self, path: str) -> bytes | None:
-        if self._is_non_android():
-            existing = self.file_read_ledger.failure_for(path)
-            file_set = getattr(self, "_file_set", None)
-            if file_set is None:
-                file_set = frozenset(getattr(self, "_file_list", ()) or ())
-                self._file_set = file_set
-            declared = getattr(self, "declared_sizes", None)
-            if (
-                existing is not None
-                or path in file_set
-                or (declared is not None and path in declared)
-            ):
-                self.file_read_ledger.record_failure(path, existing or "unavailable_context")
+    def _is_directory_bundle(self) -> bool:
+        report = getattr(self, "main_dex_report", None) or {}
+        if not isinstance(report, dict):
+            return False
+        for key in ("split_bundle", "directory_bundle"):
+            sub = report.get(key)
+            if isinstance(sub, dict) and sub.get("input_kind") == "directory":
+                return True
+        return False
+
+    def _resolve_non_android_zip_kind(self) -> str | None:
+        if not self._is_non_android():
             return None
+        if getattr(self, "parser_limits", None) is None or not getattr(self, "apk_path", "") or self._is_directory_bundle():
+            return None
+        cached = getattr(self, "_cached_non_android_zip_kind", False)
+        if cached is None or isinstance(cached, str):
+            return cached
+        raw_platform = getattr(self, "platform", "")
+        norm_platform = raw_platform.strip().lower() if isinstance(raw_platform, str) else ""
+        resolved: str | None = None
+        if norm_platform == "ios":
+            meta_bytes = self._files.get(".fxapk-internal/ios_bundle.json")
+            if meta_bytes is None:
+                meta_bytes = self._files.get("__fxapk_ios_bundle__.json")
+            if meta_bytes is not None:
+                if _extract_input_kind_from_meta(meta_bytes) == "ios_ipa":
+                    resolved = "ios_ipa"
+            elif str(self.apk_path).lower().endswith(".ipa"):
+                resolved = "ios_ipa"
+        elif norm_platform == "windows":
+            meta_bytes = self._files.get(".fxapk-internal/windows_pe.json")
+            if meta_bytes is None:
+                meta_bytes = self._files.get("__fxapk_windows_pe__.json")
+            if meta_bytes is not None:
+                if _extract_input_kind_from_meta(meta_bytes) == "windows_zip":
+                    resolved = "windows_zip"
+            elif str(self.apk_path).lower().endswith(".zip"):
+                resolved = "windows_zip"
+        self._cached_non_android_zip_kind = resolved
+        return resolved
+
+    def _can_lazy_read_non_android_member(self, path: str) -> bool:
+        if not path or path.startswith("__fxapk_"):
+            return False
+        norm_low = path.replace("\\", "/").lower()
+        if norm_low.startswith(".fxapk-internal/") or "/.fxapk-internal/" in norm_low:
+            return False
+        if self._resolve_non_android_zip_kind() not in _NON_ANDROID_LAZY_ZIP_KINDS:
+            return False
+        existing = self.file_read_ledger.failure_for(path)
+        if existing is not None and existing != "decompression_budget":
+            return False
+        file_set = getattr(self, "_file_set", None)
+        if file_set is None:
+            file_set = frozenset(getattr(self, "_file_list", ()) or ())
+            self._file_set = file_set
+        declared = getattr(self, "declared_sizes", None)
+        return path in file_set and isinstance(declared, dict) and path in declared
+
+    def _clear_prefetch_budget_failure(self, path: str) -> None:
+        failures = getattr(self.file_read_ledger, "_failures", None)
+        if isinstance(failures, dict) and failures.get(path) == "decompression_budget":
+            failures.pop(path, None)
+        cap_failure = self._bounded_capture_failures.get(path)
+        if cap_failure is not None and cap_failure[0] == "decompression_budget":
+            self._bounded_capture_failures.pop(path, None)
+
+    def _lazy_read(self, path: str) -> bytes | None:
+        non_android = self._is_non_android()
+        had_prefetch_budget_gap = False
+        if non_android:
+            existing = self.file_read_ledger.failure_for(path)
+            if not self._can_lazy_read_non_android_member(path):
+                file_set = getattr(self, "_file_set", None)
+                if file_set is None:
+                    file_set = frozenset(getattr(self, "_file_list", ()) or ())
+                    self._file_set = file_set
+                declared = getattr(self, "declared_sizes", None)
+                if (
+                    existing is not None
+                    or path in file_set
+                    or (declared is not None and path in declared)
+                ):
+                    self.file_read_ledger.record_failure(path, existing or "unavailable_context")
+                return None
+            had_prefetch_budget_gap = existing == "decompression_budget"
         from fxapk.core.apk import (
             ZipEntryTooLargeError,
             _MEMBER_READ_CAP,
@@ -371,7 +472,8 @@ class SnapshotContext:
         if budget is not None and budget.exhausted:
             self.file_read_ledger.record_failure(path, "decompression_budget")
             return None
-        if self.parser_limits is not None:
+        raw_limits = getattr(self, "parser_limits", None)
+        if raw_limits is not None:
             from fxapk.core.parser_limits import ParserLimits
             from fxapk.core.parser_worker import (
                 ParserReadSession,
@@ -381,9 +483,14 @@ class SnapshotContext:
                 run_parser_read,
             )
 
-            limits_obj = ParserLimits(**self.parser_limits)
+            limits_obj = ParserLimits(
+                timeout_sec=raw_limits["timeout_sec"],
+                memory_bytes=raw_limits["memory_bytes"],
+                max_output_bytes=raw_limits.get("max_output_bytes", 64 * 1024 * 1024),
+                max_stderr_bytes=raw_limits.get("max_stderr_bytes", 64 * 1024),
+            )
             max_member_bytes = (
-                None if member is None or _is_dex_entry_name(path) else member.limit
+                None if member is None or (not non_android and _is_dex_entry_name(path)) else member.limit
             )
             if _use_persistent_session():
                 deadline = time.monotonic() + limits_obj.timeout_sec
@@ -413,6 +520,10 @@ class SnapshotContext:
                         ):
                             self.file_read_ledger.record_failure(path, "decompression_budget")
                             return None
+                        if had_prefetch_budget_gap and (
+                            member is None or (not member.hit and len(cached) <= member.limit)
+                        ):
+                            self._clear_prefetch_budget_failure(path)
                         return cached
                     with self._session_lock:
                         self._lazy_cache.clear()
@@ -438,6 +549,7 @@ class SnapshotContext:
                                 declared_sizes=self.declared_sizes or {},
                                 limits=limits_obj,
                                 deadline=deadline,
+                                **({"platform": self.platform} if non_android else {}),
                             )
                             if session.startup_error_reason is not None or not session.is_alive():
                                 self._read_session = None
@@ -518,6 +630,10 @@ class SnapshotContext:
                     self.file_read_ledger.record_failure(
                         path, reason or "unavailable_context", diagnostic=diagnostic
                     )
+                elif had_prefetch_budget_gap and (
+                    member is None or (not member.hit and len(data) <= member.limit)
+                ):
+                    self._clear_prefetch_budget_failure(path)
                 return data
 
             try:
@@ -528,6 +644,7 @@ class SnapshotContext:
                     limits=limits_obj,
                     declared_sizes=self.declared_sizes or {},
                     max_bytes=max_member_bytes,
+                    **({"platform": self.platform} if non_android else {}),
                 )
             except Exception:  # noqa: BLE001 — isolated read failures become explicit ledger gaps
                 logger.exception("snapshot isolated read worker failed: %s", path)
@@ -546,7 +663,14 @@ class SnapshotContext:
                 self.file_read_ledger.record_failure(
                     path, reason or "unavailable_context", diagnostic=diagnostic
                 )
+            elif had_prefetch_budget_gap and (
+                member is None or (not member.hit and len(data) <= member.limit)
+            ):
+                self._clear_prefetch_budget_failure(path)
             return data
+        if non_android:
+            self.file_read_ledger.record_failure(path, "unavailable_context")
+            return None
         # zip 炸弹前置拦截（与串行 ApkContext.read_file 同口径）：声明解压后大小超上限即跳过、不解压。
         # 并行 worker 惰性读 .so（native_obfuscation / re_toolkit 的 .so 扫描）走本路，必须复刻此闸——
         # 否则 zip 炸弹 .so（小压缩、巨解压）会在 worker 内被 androguard get_file 全量解压致 OOM。
@@ -616,13 +740,13 @@ class SnapshotContext:
         if self._worker_declared_sizes is not None:
             return self._worker_declared_sizes
         if self._is_non_android():
-            self._worker_declared_sizes = dict(self.declared_sizes or {})
+            self._worker_declared_sizes = dict(getattr(self, "declared_sizes", None) or {})
             return self._worker_declared_sizes
-        if self.parser_limits is not None:
-            self._worker_declared_sizes = dict(self.declared_sizes or {})
+        if getattr(self, "parser_limits", None) is not None:
+            self._worker_declared_sizes = dict(getattr(self, "declared_sizes", None) or {})
             return self._worker_declared_sizes
         sizes: dict[str, int] = {}
-        if self.apk_path:
+        if getattr(self, "apk_path", ""):
             try:
                 with zipfile.ZipFile(self.apk_path) as zf:
                     sizes = {info.filename: info.file_size for info in zf.infolist()}

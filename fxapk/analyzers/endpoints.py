@@ -849,7 +849,10 @@ class EndpointsAnalyzer(BaseAnalyzer):
             ios_directory_resource_gap_count,
             ios_incomplete_plist_members,
             windows_resource_gap_count,
+            windows_zip_budget_excluded_index,
             windows_zip_excluded_members,
+            windows_zip_member_token,
+            windows_zip_other_excluded_tokens,
         )
 
         ios_hermes, ios_parsed_plists = ios_bundle_member_sets(ctx)
@@ -859,21 +862,37 @@ class EndpointsAnalyzer(BaseAnalyzer):
         failed = ios_directory_resource_gap_count(ctx) + windows_resource_gap_count(ctx)
         is_windows_ctx = str(getattr(ctx, "platform", "") or "").strip().lower() == "windows"
         win_zip_excluded = windows_zip_excluded_members(ctx) if is_windows_ctx else frozenset()
+        budget_tokens, budget_count = (
+            windows_zip_budget_excluded_index(ctx) if is_windows_ctx else (frozenset(), 0)
+        )
+        other_tokens = windows_zip_other_excluded_tokens(ctx) if is_windows_ctx else frozenset()
         deduped_zip_excluded: set[str] = set()
+        zip_excluded_read_ok: set[str] = set()
         for path in files:
             if not self._is_resource_target(path, rules, is_windows=is_windows_ctx):
                 continue
             if path in ios_hermes:
                 continue
+            token = windows_zip_member_token(path) if (budget_tokens or other_tokens) else ""
+            in_budget_index = token in budget_tokens
             data = self._safe_read(ctx, path)
             if data is None:
                 # 命中了资源目标却读不出来（坏 CRC / 畸形局部头 / 超尺寸闸）——这是本次分析的
                 # 实测缺口，必须计数，不能无痕 continue；已在 Windows ZIP 排除计数内的条目仅去重一次。
-                if path in win_zip_excluded and path not in deduped_zip_excluded:
+                if (path in win_zip_excluded or in_budget_index or token in other_tokens) and path not in deduped_zip_excluded:
                     deduped_zip_excluded.add(path)
                 else:
                     failed += 1
                 continue
+            if in_budget_index:
+                # A42：仅对加载阶段记入预算排除索引、且本次完整回读（长度与声明一致）的成员冲销缺口；
+                # CRC/读取失败等完整性异常成员不在索引内，不会借"返回了字节"被抹掉。
+                try:
+                    declared_len = ctx.declared_size(path)
+                except Exception:
+                    declared_len = None
+                if type(declared_len) is int and declared_len == len(data):
+                    zip_excluded_read_ok.add(path)
             if bytes(data[:8]) in HBC_MAGICS:
                 continue
             if path in ios_parsed_plists:
@@ -988,6 +1007,8 @@ class EndpointsAnalyzer(BaseAnalyzer):
                 allow_bare_ip=(not is_windows_js),
                 allow_bare_domain=(not is_windows_js),
             )
+        if zip_excluded_read_ok:
+            failed = max(0, failed - min(len(zip_excluded_read_ok), budget_count))
         return scanned, failed, False
 
     def _scan_native(
