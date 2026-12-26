@@ -100,10 +100,15 @@ Z3 校验有限谓词；生产对拍是合成回归，不代表真实设备验�
 
 ## 9. 跨平台静态分析边界（iOS / Windows）
 
-- **纯静态与单描述符防篡改**：`ios_loader`、`windows_loader`、`msi_ole_loader`、`pe_static` 与 `macho_static` 仅执行有界只读解析，绝不执行样本代码、不调用 `adb`，且通过 `O_NOFOLLOW` / 重解析点拒绝与读写前后 `fstat`（ZIP 配合 EOCD 截断视图）防 TOCTOU。
-- **预算与重叠切片防炸弹**：ZIP、ASAR、PyInstaller、MS-CFB 扇区链、MSI 字符串池与 CAB 解压/文件切片均受固定字节、条目与深度上限约束；超限、不支持的 CAB 压缩（`LZX`/`QUANTUM`）、缺失外部 CAB 或加密 ZIP 成员均显式落入 `coverage_gaps` 与 `visibility`（`partial`），绝不静默丢弃。
-- **签名与侧载诚实口径**：PE 与 MSI 外层 Authenticode（及 iOS CMS）仅做结构化信封解析（`cms_envelope_unverified`），未执行哈希绑定或证书链/吊销校验；`cms_unexamined` 与 `unknown` 伴生 DLL 绝不误判为未签名侧载。
+- **纯静态与单描述符防篡改**：`ios_loader`、`windows_loader`、`msi_ole_loader`、`pe_static` 与 `macho_static` 仅执行有界只读解析，绝不执行样本代码、不调用 `adb`，且通过 `O_NOFOLLOW` / 重解析点拒绝与读写前后 `fstat`（ZIP 配合 EOCD 截断视图）防 TOCTOU；超出 24 MiB 预取预算的 `.ipa` 与便携 `.zip` 成员仅在启用 `parser_worker` 隔离会话时按需有界回读（校验长度、CRC、本地头与大小写折叠唯一性）。
+- **预算与重叠切片防炸弹**：ZIP、ASAR、PyInstaller、MS-CFB 扇区链、MSI 字符串池与 CAB 解压/文件切片均受固定字节、条目与深度上限约束；超限、不支持的 CAB 压缩（`LZX`/`QUANTUM`）、缺失外部 CAB、加密 ZIP 成员或未展开的 NSIS/Inno/7z 自解压附加层（`pe_installer_overlay_unextracted`）均显式落入 `coverage_gaps` 与 `visibility`（`partial`），绝不静默丢弃。
+- **签名与侧载诚实口径**：PE Authenticode 执行纯本地验签（`pe_static.authenticode_verification`：逐项核对叶子证书公钥签名、`messageDigest` 与 PE 映像摘要，嫁接证书判 `unverified:image_digest_mismatch`，仅本地验签通过时方可进入语料库强锚，仍不在线校验 CA 信任链与吊销）；MSI 外层 `\x05DigitalSignature` 与 iOS CMS 仍为结构化信封解析（`cms_envelope_unverified`）；`cms_unexamined` 与 `unknown` 伴生 DLL 绝不误判为未签名侧载。
 - **原始物证保留与脱敏边界**：本地 `report.json`、HTML、CSV 与 `letters` 保留提取到的完整明文属性、URL、PDB 路径与快捷方式参数；默认有限脱敏严格收敛于 `digest`（`--redact`）与只读 `fxapk-mcp`。
+
+## 10. 管线取消检查点与历史解析隔离（PB-1 / C3）
+
+- **StageHub 取消检查点与单调发布**（`tests/formal/test_z3_stage_cancellation.py`，被测 `fxapk.core.hub.StageHub`）：任一阶段发生自身或嵌套 `KeyboardInterrupt` 取消后，该阶段及所有后续阶段均不向 `stage_status` 发布运行或成功记录（反例 UNSAT），取消前正常结束的阶段照常发布。
+- **历史解析时间窗隔离**（`tests/formal/test_z3_historical_isolation.py`，被测 `fxapk.core.closure.historical.window_covers_incident`、`fxapk.core.closure.sources._build_historical_resolution_targets`）：被动 DNS 历史记录仅在时间四元组齐全且 `created <= first_seen <= incident_at <= last_seen` 时判 `case_evidence`（反例 UNSAT，有限域边界点逐点对拍一致）；无论时间窗是否覆盖，历史记录绝不写入 `dns`、`resolved_ip_enrichment` 或 `resolved_ip_selection` 当前解析字段，历史目标闭环恒封顶 `partial`。
 
 ## 2.4 离线候选复核门
 

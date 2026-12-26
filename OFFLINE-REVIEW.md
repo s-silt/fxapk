@@ -44,18 +44,18 @@ macOS cannot enforce the requested address-space limit: these bounded stages are
 with no usable result is `failed`, including when every stage is unsupported.
 
 By default the fxfetch handoff uses the console entry point belonging to the current
-Python interpreter, while original-APK analysis uses that interpreter with `-m fxapk.cli`.
+Python interpreter, while original-package analysis uses that interpreter with `-m fxapk.cli`.
 Source-only installations without that console entry point must supply `--fxapk`. An
 explicit override is trusted configuration. Offline children set `FXAPK_NO_DEVICE_PROBE=1`
 to suppress incidental adb probing and cleanup; the parent environment is unchanged.
 
-To continue directly into a targeted review of one matching APK:
+To continue directly into a targeted review of one matching analyzed original package:
 
 ```powershell
 fxapk intake-fetch task-evidence.zip --fxfetch <trusted-fxfetch-executable> --out intake-002 --review-manifest review-plan.json
 ```
 
-The manifest sample hash must match exactly one analyzed APK. The review creates another
+The manifest sample hash must match exactly one analyzed original package. The review creates another
 report revision and is included in the intake index. Without a manifest, targeted review
 is visibly `not_run / explicit_review_manifest_required`.
 
