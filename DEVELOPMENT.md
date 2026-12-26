@@ -34,6 +34,12 @@ git config core.hooksPath .githooks    # 提交前泄漏扫描，改代码必开
 - CI 装 `pip install -e "."`：可选依赖进 `pyproject` extra，需要它的 CI job 要装；依赖 extra 的测试 `pytest.importorskip`。可选插件默认发现不得让坏插件拖垮核心命令。
 - `fixed-jadx-snapshot` 作业例外：按锁安装运行依赖与 pytest，不可编辑安装项目；隔离 worker 直接从暂存树导入项目，刻意不加载 `.pth` 可编辑映射。
 
+## CI 计时
+
+- `test` 作业每次打印 CPU 型号、核数与 xdist `-n auto` 实际 worker 数（`Report runner CPU and xdist worker count` 步骤），各平台 pytest 带 `--durations=50 --durations-min=1`，JUnit 上传为 `junit-<os>-py<ver>-<attempt>` artifact（保留 30 天）。Linux 覆盖率步骤日志里的 `ci-phase` 行是各阶段的起止时间戳。
+- 改 CI 调度或环境前先用 `CI bench` 工作流（`.github/workflows/ci-bench.yml`，仅手动触发，不是门禁）测：同一台 runner 按 A-B-B-A 顺序各跑一次完整用例，可并行开多台。例：`gh workflow run ci-bench.yml -f os=windows-latest -f a_args="-n auto" -f b_args="-n logical" -f replicas="[1,2,3]"`；覆盖率方式对比用 `a_args`/`b_args` 带 `--cov=fxapk`、`b_env="COVERAGE_CORE=sysmon"`。
+- 下载各台的 `ci-bench-<run_id>-<n>` artifact 后用 `python tools/ci_bench.py summarize <result-*.json>` 汇总：给出 B−A 配对差的中位数与 bootstrap 90% 区间，少于 6 对不下结论；任一运行失败、用例集合或 skip 集合不一致、覆盖率逐文件已执行行变化都会列出并 exit 1。Linux 基础命令排除 ci.yml 在并行阶段外单独跑的节点，结果里的 `base_excluded` 列出这些节点。
+
 ## 发布证据演练与 wheel 冒烟
 
 - 发布证据演练（`release-evidence-check.yml`）也不安装核心包：构建作业只装构建工具，预检直接读取源码并核对由 [发行包清单](tools/release_preflight.py) 声明的 8 个发行包共 16 份归档与 `SHA256SUMS.txt`（含 `fxapk-hermes`、`fxapk-mcp` 与 `fxapk-ebpf`；演练仅上传核验清单、不发布也不打标签，正式 PyPI 仍仅发布核心包）；独立回读作业只用 `gh` 和 SHA-256 核验清单。离线 wheel 冒烟用隔离 venv 下的 `python -I tools/release_smoke.py --expect-version <版本>` 与 `python -I tools/release_plugin_smoke.py --expect-version <版本> core|registered|full`（`full` 覆盖 8 份本地预构建 wheel 与合成离线流水线，不联网、不发布）。
